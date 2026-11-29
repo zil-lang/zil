@@ -45,7 +45,7 @@ const BASELINE_MAX_RECORDS: usize = 16_384;
 /// Explicit typeck/lowering semantic cache ABI version. Bump whenever typeck,
 /// lowering, or semantic-candidate representation changes even if `WIRE_VERSION`
 /// stays unchanged.
-pub const SEMANTIC_CACHE_ABI_VERSION: u32 = 2;
+pub const SEMANTIC_CACHE_ABI_VERSION: u32 = 3;
 
 /// Canonical fingerprint of the complete source module graph, compiler/ABI
 /// identity, target, and limits.

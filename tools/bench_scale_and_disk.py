@@ -1267,9 +1267,129 @@ def _dag_rust_svc_src(i: int, n_dom: int, *, salt: int = 0, extra_param: bool = 
     )
 
 
+def _dag_zil_dom_src(i: int, n_core: int, *, salt: int = 0) -> str:
+    c1 = i % n_core
+    c2 = (i * 7 + 3) % n_core
+    if c2 == c1:
+        c2 = (c1 + 1) % n_core
+    return (
+        f"import core_{c1}\nimport core_{c2}\n"
+        f"fn dom_priv_{i}(x: i64) -> i64 {{ return x + {i + 1 + salt} }}\n"
+        f"pub fn dom_eval_{i}(x: i64) -> i64 {{\n"
+        f"  let r1 = core_{c1}.make_{c1}(dom_priv_{i}(x))\n"
+        f"  let r2 = core_{c2}.make_{c2}(x + 1)\n"
+        f"  return core_{c1}.fold_{c1}(r1) + core_{c2}.fold_{c2}(r2)\n"
+        f"}}\n"
+    )
+
+
+def _dag_rust_dom_src(i: int, n_core: int, *, salt: int = 0) -> str:
+    c1 = i % n_core
+    c2 = (i * 7 + 3) % n_core
+    if c2 == c1:
+        c2 = (c1 + 1) % n_core
+    return (
+        f"fn dom_priv_{i}(x: i64) -> i64 {{ x + {i + 1 + salt} }}\n"
+        f"pub fn dom_eval_{i}(x: i64) -> i64 {{\n"
+        f"  let r1 = crate::core_{c1}::make_{c1}(dom_priv_{i}(x));\n"
+        f"  let r2 = crate::core_{c2}::make_{c2}(x + 1);\n"
+        f"  crate::core_{c1}::fold_{c1}(r1) + crate::core_{c2}::fold_{c2}(r2)\n"
+        f"}}\n"
+    )
+
+
+def _select_cross_layer_targets(
+    n_core: int,
+    n_dom: int,
+    n_svc: int,
+    n_feat: int,
+    pct: float,
+    *,
+    clustered: bool = True,
+) -> tuple[list[int], list[int], list[int]]:
+    """Selects `round(total_mods * pct)` modules proportionally across dom/svc/feat layers."""
+    total_mods = 1 + n_core + n_dom + n_svc + n_feat
+    target = max(1, min(n_dom + n_svc + n_feat, round(total_mods * pct)))
+    editable = n_dom + n_svc + n_feat
+    k_dom = min(n_dom, round(target * (n_dom / editable)))
+    k_svc = min(n_svc, round(target * (n_svc / editable)))
+    k_feat = min(n_feat, max(0, target - k_dom - k_svc))
+    while k_dom + k_svc + k_feat < target:
+        if k_feat < n_feat:
+            k_feat += 1
+        elif k_svc < n_svc:
+            k_svc += 1
+        elif k_dom < n_dom:
+            k_dom += 1
+        else:
+            break
+    while k_dom + k_svc + k_feat > target:
+        if k_feat > 0:
+            k_feat -= 1
+        elif k_svc > 0:
+            k_svc -= 1
+        else:
+            k_dom -= 1
+
+    def pick(limit: int, k: int) -> list[int]:
+        if k <= 0:
+            return []
+        if clustered or k >= limit:
+            return list(range(k))
+        # Deterministic even spread across [0, limit)
+        return sorted({(j * limit) // k for j in range(k)})
+
+    return pick(n_dom, k_dom), pick(n_svc, k_svc), pick(n_feat, k_feat)
+
+
+def read_proc_peak_rss_mb(pid: int) -> float | None:
+    """Reads kernel-tracked peak RSS (`VmHWM`) in MiB for a live Linux process."""
+    status_path = Path(f"/proc/{pid}/status")
+    if not status_path.exists():
+        return None
+    try:
+        for line in status_path.read_text().splitlines():
+            if line.startswith("VmHWM:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    return round(int(parts[1]) / 1024.0, 2)
+    except OSError:
+        return None
+    return None
+
+
+def run_binary_stdout(exe: Path) -> str:
+    """Runs a compiled benchmark binary and returns its exact stripped stdout checksum."""
+    p = subprocess.run([str(exe)], capture_output=True, text=True)
+    if p.returncode != 0:
+        raise RuntimeError(f"binary {exe} exited with {p.returncode}: {p.stderr}")
+    return p.stdout.strip()
+
+
+def bench_binary_runtime_ms(exe: Path, reps: int = 5) -> tuple[float, str]:
+    """Runs `exe` `reps` times, checks consistent stdout, and returns `(median_ms, stdout)`."""
+    times: list[float] = []
+    out_ref: str | None = None
+    for _ in range(reps):
+        t0 = time.perf_counter()
+        p = subprocess.run([str(exe)], capture_output=True, text=True)
+        dt = (time.perf_counter() - t0) * 1000.0
+        if p.returncode != 0:
+            raise RuntimeError(f"binary {exe} exited with {p.returncode}: {p.stderr}")
+        out = p.stdout.strip()
+        if out_ref is None:
+            out_ref = out
+        elif out != out_ref:
+            raise RuntimeError(f"non-deterministic binary output: {out_ref!r} vs {out!r}")
+        times.append(dt)
+    return round(statistics.median(times), 3), (out_ref or "")
+
+
 def generate_realistic_dag_projects(work: Path, n_mods: int) -> tuple[Path, Path, tuple[int, int, int, int], list[int]]:
     """Generates semantically identical 4-layer engineering DAG projects in ZIL and Rust.
 
+    Both ZIL (`--entry run_bench`, printing exact 64-bit `i64` via `printf`) and Rust
+    (`println!("{}", acc)`) emit the exact full 64-bit checksum to stdout.
     Returns `(z_src, r_src, (n_core, n_dom, n_svc, n_feat), svc1_callers)`.
     """
     n_core, n_dom, n_svc, n_feat = _dag_layer_counts(n_mods)
@@ -1291,27 +1411,8 @@ def generate_realistic_dag_projects(work: Path, n_mods: int) -> tuple[Path, Path
         )
 
     for i in range(n_dom):
-        c1 = i % n_core
-        c2 = (i * 7 + 3) % n_core
-        if c2 == c1:
-            c2 = (c1 + 1) % n_core
-        (z_src / f"dom_{i}.zil").write_text(
-            f"import core_{c1}\nimport core_{c2}\n"
-            f"fn dom_priv_{i}(x: i64) -> i64 {{ return x + {i + 1} }}\n"
-            f"pub fn dom_eval_{i}(x: i64) -> i64 {{\n"
-            f"  let r1 = core_{c1}.make_{c1}(dom_priv_{i}(x))\n"
-            f"  let r2 = core_{c2}.make_{c2}(x + 1)\n"
-            f"  return core_{c1}.fold_{c1}(r1) + core_{c2}.fold_{c2}(r2)\n"
-            f"}}\n"
-        )
-        (r_src / f"dom_{i}.rs").write_text(
-            f"fn dom_priv_{i}(x: i64) -> i64 {{ x + {i + 1} }}\n"
-            f"pub fn dom_eval_{i}(x: i64) -> i64 {{\n"
-            f"  let r1 = crate::core_{c1}::make_{c1}(dom_priv_{i}(x));\n"
-            f"  let r2 = crate::core_{c2}::make_{c2}(x + 1);\n"
-            f"  crate::core_{c1}::fold_{c1}(r1) + crate::core_{c2}::fold_{c2}(r2)\n"
-            f"}}\n"
-        )
+        (z_src / f"dom_{i}.zil").write_text(_dag_zil_dom_src(i, n_core))
+        (r_src / f"dom_{i}.rs").write_text(_dag_rust_dom_src(i, n_core))
 
     for i in range(n_svc):
         (z_src / f"svc_{i}.zil").write_text(_dag_zil_svc_src(i, n_dom))
@@ -1329,11 +1430,11 @@ def generate_realistic_dag_projects(work: Path, n_mods: int) -> tuple[Path, Path
         (r_src / f"feat_{i}.rs").write_text(_dag_rust_feat_src(i, n_svc))
 
     z_main_lines = [f"import feat_{i}" for i in range(n_feat)]
-    z_main_lines.append("fn main() -> i32 {")
+    z_main_lines.append("pub fn run_bench() -> i64 {")
     z_main_lines.append("  var acc: i64 = 0")
     for i in range(n_feat):
         z_main_lines.append(f"  acc = acc + feat_{i}.feat_go_{i}(1)")
-    z_main_lines.append("  return i32(acc % 127)")
+    z_main_lines.append("  return acc")
     z_main_lines.append("}")
     (z_src / "main.zil").write_text("\n".join(z_main_lines) + "\n")
 
@@ -1347,7 +1448,7 @@ def generate_realistic_dag_projects(work: Path, n_mods: int) -> tuple[Path, Path
     r_main_lines.append("  let mut acc: i64 = 0;")
     for i in range(n_feat):
         r_main_lines.append(f"  acc += feat_{i}::feat_go_{i}(1);")
-    r_main_lines.append("  std::process::exit((acc % 127) as i32);")
+    r_main_lines.append('  println!("{}", acc);')
     r_main_lines.append("}")
     (r_src / "main.rs").write_text("\n".join(r_main_lines) + "\n")
 
@@ -1401,9 +1502,15 @@ def run_realistic_dag_suite(
     samples: int,
     env: dict[str, str],
 ) -> dict[str, object]:
-    """Experiment G: Realistic 4-layer engineering DAG (Core -> Domain -> Services -> Features -> Main)
-    comparing rustc (-C incremental) vs ZIL (plain CLI, --semantic-cache, --resident) across
-    7 real-world developer & LLM agent edit scenarios + peak RSS + disk usage + exit-code parity.
+    """Experiment G (P11.1 hardened): Realistic 4-layer engineering DAG comparing
+    rustc (-C incremental) vs ZIL (plain CLI, --semantic-cache, --resident) across
+    7 edit scenarios with:
+      - Identical edit salts across all 4 modes
+      - Exact 64-bit stdout checksum parity verified after EVERY scenario (+ fresh no-cache ZIL check)
+      - Cross-layer 10% total-module bulk edits (dom + svc + feat)
+      - Uniform clean re-baseline across all 4 modes (including zil_plain_cli)
+      - Honest resident startup_plus_cold_ms, VmHWM Peak RSS, and separate oc_res disk size
+      - Compiled binary size comparison
     """
     cgu = 16
     rs_opt = "0" if opt == "O0" else "2"
@@ -1424,14 +1531,17 @@ def run_realistic_dag_suite(
         mode: {sc: [] for sc in scenarios}
         for mode in ("rustc", "zil_plain_cli", "zil_semantic_cache", "zil_resident")
     }
+    resident_startup_plus_cold_ms: list[float] = []
     peak_rss_mb: dict[str, list[float]] = {
         "rustc": [],
         "zil_plain_cli": [],
         "zil_semantic_cache": [],
+        "zil_resident": [],
     }
     disk_bytes: dict[str, int] = {}
+    binary_size_bytes: dict[str, int] = {}
     telemetry: dict[str, object] = {}
-    layers_info: dict[str, int] = {}
+    layers_info: dict[str, object] = {}
 
     for s in range(samples):
         work = Path(tempfile.mkdtemp(prefix=f"zil_bench_g_{n_mods}_{s}_"))
@@ -1439,18 +1549,32 @@ def run_realistic_dag_suite(
             z_src, r_src, (n_core, n_dom, n_svc, n_feat), svc1_callers = (
                 generate_realistic_dag_projects(work, n_mods)
             )
+            bulk_doms, bulk_svcs, bulk_feats = _select_cross_layer_targets(
+                n_core, n_dom, n_svc, n_feat, 0.10, clustered=True
+            )
+            total_mods = 1 + n_core + n_dom + n_svc + n_feat
+            bulk_total = len(bulk_doms) + len(bulk_svcs) + len(bulk_feats)
             layers_info = {
                 "core": n_core,
                 "dom": n_dom,
                 "svc": n_svc,
                 "feat": n_feat,
-                "total_modules": 1 + n_core + n_dom + n_svc + n_feat,
+                "total_modules": total_mods,
                 "svc1_direct_callers": len(svc1_callers),
+                "bulk_10pct_edited_modules": bulk_total,
+                "bulk_10pct_breakdown": {
+                    "dom": len(bulk_doms),
+                    "svc": len(bulk_svcs),
+                    "feat": len(bulk_feats),
+                },
+                "bulk_10pct_of_total_pct": round(bulk_total / total_mods * 100.0, 2),
             }
             entry = z_src / "main.zil"
             z_out = work / "z_dag_app"
+            z_fresh_out = work / "z_dag_fresh"
             rs_out = work / "rs_dag_app"
-            bulk_n = max(1, round(n_feat * 0.10))
+            # Identical deterministic edit salt across ALL 4 modes for sample `s`.
+            shared_tag = 100 + s
 
             def reset_zil_edits() -> None:
                 (z_src / "feat_0.zil").write_text(_dag_zil_feat_src(0, n_svc))
@@ -1458,8 +1582,12 @@ def run_realistic_dag_suite(
                 (z_src / "svc_1.zil").write_text(_dag_zil_svc_src(1, n_dom))
                 for ci in svc1_callers:
                     (z_src / f"feat_{ci}.zil").write_text(_dag_zil_feat_src(ci, n_svc))
-                for bi in range(bulk_n):
-                    (z_src / f"feat_{bi}.zil").write_text(_dag_zil_feat_src(bi, n_svc))
+                for di in bulk_doms:
+                    (z_src / f"dom_{di}.zil").write_text(_dag_zil_dom_src(di, n_core))
+                for si in bulk_svcs:
+                    (z_src / f"svc_{si}.zil").write_text(_dag_zil_svc_src(si, n_dom))
+                for fi in bulk_feats:
+                    (z_src / f"feat_{fi}.zil").write_text(_dag_zil_feat_src(fi, n_svc))
 
             def apply_zil_scenario(sc: str, tag: int) -> None:
                 if sc == "leaf_priv_edit":
@@ -1479,19 +1607,78 @@ def run_realistic_dag_suite(
                             _dag_zil_feat_src(ci, n_svc, svc1_extra_arg=True)
                         )
                 elif sc == "bulk_10pct_edit":
-                    for bi in range(bulk_n):
-                        (z_src / f"feat_{bi}.zil").write_text(
-                            _dag_zil_feat_src(bi, n_svc, salt=50 + tag + bi)
+                    for di in bulk_doms:
+                        (z_src / f"dom_{di}.zil").write_text(
+                            _dag_zil_dom_src(di, n_core, salt=50 + tag + di)
+                        )
+                    for si in bulk_svcs:
+                        (z_src / f"svc_{si}.zil").write_text(
+                            _dag_zil_svc_src(si, n_dom, salt=60 + tag + si)
+                        )
+                    for fi in bulk_feats:
+                        (z_src / f"feat_{fi}.zil").write_text(
+                            _dag_zil_feat_src(fi, n_svc, salt=70 + tag + fi)
+                        )
+
+            def reset_rs_edits() -> None:
+                (r_src / "feat_0.rs").write_text(_dag_rust_feat_src(0, n_svc))
+                (r_src / "svc_0.rs").write_text(_dag_rust_svc_src(0, n_dom))
+                (r_src / "svc_1.rs").write_text(_dag_rust_svc_src(1, n_dom))
+                for ci in svc1_callers:
+                    (r_src / f"feat_{ci}.rs").write_text(_dag_rust_feat_src(ci, n_svc))
+                for di in bulk_doms:
+                    (r_src / f"dom_{di}.rs").write_text(_dag_rust_dom_src(di, n_core))
+                for si in bulk_svcs:
+                    (r_src / f"svc_{si}.rs").write_text(_dag_rust_svc_src(si, n_dom))
+                for fi in bulk_feats:
+                    (r_src / f"feat_{fi}.rs").write_text(_dag_rust_feat_src(fi, n_svc))
+
+            def apply_rs_scenario(sc: str, tag: int) -> None:
+                if sc == "leaf_priv_edit":
+                    (r_src / "feat_0.rs").write_text(_dag_rust_feat_src(0, n_svc, salt=10 + tag))
+                elif sc == "leaf_new_helper":
+                    (r_src / "feat_0.rs").write_text(
+                        _dag_rust_feat_src(0, n_svc, salt=20 + tag, extra_helper=True)
+                    )
+                elif sc == "mid_dag_priv_edit":
+                    (r_src / "svc_0.rs").write_text(_dag_rust_svc_src(0, n_dom, salt=30 + tag))
+                elif sc == "mid_dag_pub_edit":
+                    (r_src / "svc_1.rs").write_text(
+                        _dag_rust_svc_src(1, n_dom, salt=40 + tag, extra_param=True)
+                    )
+                    for ci in svc1_callers:
+                        (r_src / f"feat_{ci}.rs").write_text(
+                            _dag_rust_feat_src(ci, n_svc, svc1_extra_arg=True)
+                        )
+                elif sc == "bulk_10pct_edit":
+                    for di in bulk_doms:
+                        (r_src / f"dom_{di}.rs").write_text(
+                            _dag_rust_dom_src(di, n_core, salt=50 + tag + di)
+                        )
+                    for si in bulk_svcs:
+                        (r_src / f"svc_{si}.rs").write_text(
+                            _dag_rust_svc_src(si, n_dom, salt=60 + tag + si)
+                        )
+                    for fi in bulk_feats:
+                        (r_src / f"feat_{fi}.rs").write_text(
+                            _dag_rust_feat_src(fi, n_svc, salt=70 + tag + fi)
                         )
 
             def run_zil_cli(
-                obj_cache: Path, sem_cache: Path | None = None, measure_rss: bool = False
+                obj_cache: Path | None,
+                sem_cache: Path | None = None,
+                *,
+                measure_rss: bool = False,
+                out_bin: Path = z_out,
             ) -> tuple[float, float | None, dict]:
                 cmd = [
                     str(zil_bin), "build", str(entry),
+                    "--entry", "run_bench",
                     "--opt", opt, "--codegen-units", str(cgu), "--codegen-jobs", str(jobs),
-                    "--object-cache", str(obj_cache), "--json", "-o", str(z_out),
+                    "--json", "-o", str(out_bin),
                 ]
+                if obj_cache is not None:
+                    cmd += ["--object-cache", str(obj_cache)]
                 if sem_cache is not None:
                     cmd += ["--semantic-cache", str(sem_cache)]
                 if measure_rss:
@@ -1508,20 +1695,29 @@ def run_realistic_dag_suite(
                     raise RuntimeError(f"zil DAG report error: {rep.get('diagnostics')}")
                 return dt, rss, rep
 
-            # 1. ZIL plain CLI (--object-cache)
+            outputs: dict[str, dict[str, str]] = {
+                m: {} for m in ("zil_plain_cli", "zil_semantic_cache", "zil_resident", "rustc")
+            }
+
+            # 1. ZIL plain CLI (--object-cache) — uniformly re-baselined before every scenario!
             oc_plain = work / "oc_plain"
             dt_c, rss_c, _ = run_zil_cli(oc_plain, None, measure_rss=True)
             res["zil_plain_cli"]["cold"].append(dt_c)
             if rss_c is not None:
                 peak_rss_mb["zil_plain_cli"].append(rss_c)
-            z_exit = subprocess.run([str(z_out)], capture_output=True).returncode
+            outputs["zil_plain_cli"]["cold"] = run_binary_stdout(z_out)
+            if s == 0:
+                binary_size_bytes["zil"] = z_out.stat().st_size
             dt_w, _, _ = run_zil_cli(oc_plain, None)
             res["zil_plain_cli"]["warm"].append(dt_w)
+            outputs["zil_plain_cli"]["warm"] = run_binary_stdout(z_out)
             for sc in scenarios[2:]:
                 reset_zil_edits()
-                apply_zil_scenario(sc, 100 + s)
+                run_zil_cli(oc_plain, None)
+                apply_zil_scenario(sc, shared_tag)
                 dt_e, _, _ = run_zil_cli(oc_plain, None)
                 res["zil_plain_cli"][sc].append(dt_e)
+                outputs["zil_plain_cli"][sc] = run_binary_stdout(z_out)
             reset_zil_edits()
 
             # 2. ZIL CLI + --semantic-cache + --object-cache (P8+P9)
@@ -1531,19 +1727,21 @@ def run_realistic_dag_suite(
             res["zil_semantic_cache"]["cold"].append(dt_c)
             if rss_c is not None:
                 peak_rss_mb["zil_semantic_cache"].append(rss_c)
+            outputs["zil_semantic_cache"]["cold"] = run_binary_stdout(z_out)
             dt_w, _, jw = run_zil_cli(oc_sem, sc_sem)
             res["zil_semantic_cache"]["warm"].append(dt_w)
+            outputs["zil_semantic_cache"]["warm"] = run_binary_stdout(z_out)
             sem_sc_telemetry: dict[str, object] = {
                 "warm_verify_runs": jw.get("verification_runs"),
                 "warm_link_skipped": jw.get("native_codegen", {}).get("link_skipped"),
             }
             for sc in scenarios[2:]:
                 reset_zil_edits()
-                # Re-baseline clean state so each scenario measures an isolated edit from baseline
                 run_zil_cli(oc_sem, sc_sem)
-                apply_zil_scenario(sc, 200 + s)
+                apply_zil_scenario(sc, shared_tag)
                 dt_e, _, je = run_zil_cli(oc_sem, sc_sem)
                 res["zil_semantic_cache"][sc].append(dt_e)
+                outputs["zil_semantic_cache"][sc] = run_binary_stdout(z_out)
                 sem_sc_telemetry[sc] = {
                     "reused_typeck_fns": je.get("reused_typeck_fns"),
                     "total_typeck_fns": je.get("total_typeck_fns"),
@@ -1552,6 +1750,20 @@ def run_realistic_dag_suite(
                     "actual_units": je.get("native_codegen", {}).get("actual_units"),
                     "verification_runs": je.get("verification_runs"),
                 }
+                # Fresh no-cache build parity check on the heaviest edit (bulk_10pct_edit)
+                if s == 0 and sc == "bulk_10pct_edit":
+                    run_zil_cli(None, None, out_bin=z_fresh_out)
+                    fresh_out = run_binary_stdout(z_fresh_out)
+                    if fresh_out != outputs["zil_semantic_cache"][sc]:
+                        raise RuntimeError(
+                            f"ZIL incremental vs fresh mismatch on {sc}: "
+                            f"inc={outputs['zil_semantic_cache'][sc]} vs fresh={fresh_out}"
+                        )
+                    telemetry["fresh_vs_incremental_parity"] = {
+                        "scenario": sc,
+                        "checksum": fresh_out,
+                        "matched": True,
+                    }
             reset_zil_edits()
             disk_bytes["zil_object_cache"] = dir_stats(oc_sem)[0]
             disk_bytes["zil_semantic_cache"] = dir_stats(sc_sem)[0]
@@ -1560,11 +1772,13 @@ def run_realistic_dag_suite(
             )
             telemetry["zil_semantic_cache"] = sem_sc_telemetry
 
-            # 3. ZIL --resident + --object-cache (P8+P9 in-RAM baseline)
+            # 3. ZIL --resident + --object-cache (honest startup+cold, VmHWM RSS, separate oc_res disk)
             oc_res = work / "oc_res"
+            t_spawn = time.perf_counter()
             proc = subprocess.Popen(
                 [
                     str(zil_bin), "build", str(entry),
+                    "--entry", "run_bench",
                     "--opt", opt, "--codegen-units", str(cgu), "--codegen-jobs", str(jobs),
                     "--object-cache", str(oc_res), "-o", str(z_out),
                     "--resident", "--resident-capacity", "4096", "--json",
@@ -1590,16 +1804,21 @@ def run_realistic_dag_suite(
                 return dt, rep
 
             dt_rc, _ = res_compile()
+            startup_plus_cold = (time.perf_counter() - t_spawn) * 1000.0
+            resident_startup_plus_cold_ms.append(startup_plus_cold)
             res["zil_resident"]["cold"].append(dt_rc)
+            outputs["zil_resident"]["cold"] = run_binary_stdout(z_out)
             dt_rw, _ = res_compile()
             res["zil_resident"]["warm"].append(dt_rw)
+            outputs["zil_resident"]["warm"] = run_binary_stdout(z_out)
             res_sc_telemetry: dict[str, object] = {}
             for sc in scenarios[2:]:
                 reset_zil_edits()
                 res_compile()
-                apply_zil_scenario(sc, 300 + s)
+                apply_zil_scenario(sc, shared_tag)
                 dt_re, jre = res_compile()
                 res["zil_resident"][sc].append(dt_re)
+                outputs["zil_resident"][sc] = run_binary_stdout(z_out)
                 res_sc_telemetry[sc] = {
                     "reused_typeck_fns": jre.get("reused_typeck_fns"),
                     "total_typeck_fns": jre.get("total_typeck_fns"),
@@ -1607,45 +1826,17 @@ def run_realistic_dag_suite(
                     "obj_hits": jre.get("native_codegen", {}).get("cache_hits"),
                     "verification_runs": jre.get("verification_runs"),
                 }
+            res_rss = read_proc_peak_rss_mb(proc.pid)
+            if res_rss is not None:
+                peak_rss_mb["zil_resident"].append(res_rss)
             proc.stdin.write("quit\n")
             proc.stdin.flush()
             proc.wait(timeout=10)
+            disk_bytes["zil_resident_object_cache"] = dir_stats(oc_res)[0]
             telemetry["zil_resident"] = res_sc_telemetry
 
-            # 4. Rust baseline (-C incremental, identical 4-layer DAG)
+            # 4. Rust baseline (-C incremental, identical 4-layer DAG & identical salts)
             rs_inc = work / "rs_inc"
-
-            def reset_rs_edits() -> None:
-                (r_src / "feat_0.rs").write_text(_dag_rust_feat_src(0, n_svc))
-                (r_src / "svc_0.rs").write_text(_dag_rust_svc_src(0, n_dom))
-                (r_src / "svc_1.rs").write_text(_dag_rust_svc_src(1, n_dom))
-                for ci in svc1_callers:
-                    (r_src / f"feat_{ci}.rs").write_text(_dag_rust_feat_src(ci, n_svc))
-                for bi in range(bulk_n):
-                    (r_src / f"feat_{bi}.rs").write_text(_dag_rust_feat_src(bi, n_svc))
-
-            def apply_rs_scenario(sc: str, tag: int) -> None:
-                if sc == "leaf_priv_edit":
-                    (r_src / "feat_0.rs").write_text(_dag_rust_feat_src(0, n_svc, salt=10 + tag))
-                elif sc == "leaf_new_helper":
-                    (r_src / "feat_0.rs").write_text(
-                        _dag_rust_feat_src(0, n_svc, salt=20 + tag, extra_helper=True)
-                    )
-                elif sc == "mid_dag_priv_edit":
-                    (r_src / "svc_0.rs").write_text(_dag_rust_svc_src(0, n_dom, salt=30 + tag))
-                elif sc == "mid_dag_pub_edit":
-                    (r_src / "svc_1.rs").write_text(
-                        _dag_rust_svc_src(1, n_dom, salt=40 + tag, extra_param=True)
-                    )
-                    for ci in svc1_callers:
-                        (r_src / f"feat_{ci}.rs").write_text(
-                            _dag_rust_feat_src(ci, n_svc, svc1_extra_arg=True)
-                        )
-                elif sc == "bulk_10pct_edit":
-                    for bi in range(bulk_n):
-                        (r_src / f"feat_{bi}.rs").write_text(
-                            _dag_rust_feat_src(bi, n_svc, salt=50 + tag + bi)
-                        )
 
             def run_rs(measure_rss: bool = False) -> tuple[float, float | None]:
                 cmd = [
@@ -1668,33 +1859,53 @@ def run_realistic_dag_suite(
             res["rustc"]["cold"].append(dt_rc)
             if rss_rc is not None:
                 peak_rss_mb["rustc"].append(rss_rc)
-            rs_exit = subprocess.run([str(rs_out)], capture_output=True).returncode
-            if z_exit != rs_exit:
-                raise RuntimeError(
-                    f"DAG exit code mismatch: zil={z_exit} vs rustc={rs_exit}"
-                )
-            telemetry["exit_code_parity"] = {"zil": z_exit, "rustc": rs_exit, "matched": True}
+            outputs["rustc"]["cold"] = run_binary_stdout(rs_out)
+            if s == 0:
+                binary_size_bytes["rustc"] = rs_out.stat().st_size
             dt_rw, _ = run_rs()
             res["rustc"]["warm"].append(dt_rw)
+            outputs["rustc"]["warm"] = run_binary_stdout(rs_out)
             for sc in scenarios[2:]:
                 reset_rs_edits()
                 run_rs()
-                apply_rs_scenario(sc, 400 + s)
+                apply_rs_scenario(sc, shared_tag)
                 dt_re, _ = run_rs()
                 res["rustc"][sc].append(dt_re)
+                outputs["rustc"][sc] = run_binary_stdout(rs_out)
             disk_bytes["rustc_incremental_cache"] = dir_stats(rs_inc)[0]
+
+            # Assert exact 64-bit stdout checksum parity across ALL 4 modes on EVERY scenario!
+            checksum_parity: dict[str, str] = {}
+            for sc in scenarios:
+                ref = outputs["rustc"][sc]
+                for mode in ("zil_plain_cli", "zil_semantic_cache", "zil_resident"):
+                    got = outputs[mode][sc]
+                    if got != ref:
+                        raise RuntimeError(
+                            f"DAG 64-bit checksum mismatch on {sc}: {mode}={got!r} vs rustc={ref!r}"
+                        )
+                checksum_parity[sc] = ref
+            telemetry["stdout_64bit_parity"] = {
+                "all_7_scenarios_matched": True,
+                "checksums": checksum_parity,
+            }
         finally:
             shutil.rmtree(work, ignore_errors=True)
 
     summary: dict[str, dict[str, float]] = {}
     for mode, buckets in res.items():
         summary[mode] = {k: round(statistics.median(v), 2) for k, v in buckets.items()}
+    summary["zil_resident"]["startup_plus_cold"] = round(
+        statistics.median(resident_startup_plus_cold_ms), 2
+    )
     rss_summary = {
         k: round(statistics.median(v), 2) for k, v in peak_rss_mb.items() if v
     }
 
     rs_m = summary["rustc"]
-    print(f"  Layers: {layers_info} | Exit parity: {telemetry.get('exit_code_parity')}")
+    print(
+        f"  Layers: {layers_info} | 64-bit checksum parity: 7/7 scenarios matched"
+    )
     for sc in scenarios:
         print(
             f"  {sc:18s} | rustc={rs_m[sc]:6.1f}ms"
@@ -1703,9 +1914,14 @@ def run_realistic_dag_suite(
             f" | res={summary['zil_resident'][sc]:6.1f}ms ({summary['zil_resident'][sc]/rs_m[sc]:.2f}x)"
         )
     print(
-        f"  Peak RSS (cold): {rss_summary} MiB | Disk: ZIL={fmt_mb(disk_bytes.get('zil_total_cache', 0))} "
+        f"  Resident startup+cold: {summary['zil_resident']['startup_plus_cold']}ms "
+        f"| Peak RSS: {rss_summary} MiB | Binary size: ZIL={binary_size_bytes.get('zil', 0)}B vs rustc={binary_size_bytes.get('rustc', 0)}B"
+    )
+    print(
+        f"  Disk: ZIL_sem={fmt_mb(disk_bytes.get('zil_total_cache', 0))} "
         f"(obj={fmt_mb(disk_bytes.get('zil_object_cache', 0))}, sem={fmt_mb(disk_bytes.get('zil_semantic_cache', 0))}) "
-        f"vs rustc={fmt_mb(disk_bytes.get('rustc_incremental_cache', 0))}"
+        f"| ZIL_res_obj={fmt_mb(disk_bytes.get('zil_resident_object_cache', 0))} "
+        f"| rustc={fmt_mb(disk_bytes.get('rustc_incremental_cache', 0))}"
     )
     return {
         "n_mods": n_mods,
@@ -1715,8 +1931,1274 @@ def run_realistic_dag_suite(
         "median_ms": summary,
         "raw_ms": res,
         "peak_rss_mb": rss_summary,
+        "binary_size_bytes": binary_size_bytes,
         "disk_bytes": disk_bytes,
         "telemetry": telemetry,
+    }
+
+
+def run_llm_multi_edit_suite(
+    zil_bin: Path,
+    rustc_bin: Path,
+    n_mods: int,
+    rounds: int,
+    opt: str,
+    jobs: int,
+    samples: int,
+    env: dict[str, str],
+) -> dict[str, object]:
+    """Experiment H (P11.2): LLM Agent multi-point cross-layer edits
+    (1%, 10%, 30%, 50% × clustered & scattered across dom+svc+feat) + 100-round continuous stability.
+    """
+    cgu = 16
+    rs_opt = "0" if opt == "O0" else "2"
+    matrix = [
+        ("edit_1pct_clustered", 0.01, True),
+        ("edit_1pct_scattered", 0.01, False),
+        ("edit_10pct_clustered", 0.10, True),
+        ("edit_10pct_scattered", 0.10, False),
+        ("edit_30pct_clustered", 0.30, True),
+        ("edit_30pct_scattered", 0.30, False),
+        ("edit_50pct_clustered", 0.50, True),
+        ("edit_50pct_scattered", 0.50, False),
+    ]
+    print(
+        f"\n=== Experiment H: LLM Cross-Layer Multi-Point Edits ({n_mods} mods, {opt}, jobs={jobs}, samples={samples}, rounds={rounds}) ==="
+    )
+    samples = max(1, samples)
+    res: dict[str, dict[str, list[float]]] = {
+        mode: {name: [] for name, _, _ in matrix}
+        for mode in ("rustc", "zil_semantic_cache", "zil_resident")
+    }
+    edit_counts: dict[str, int] = {}
+    continuous_summary: dict[str, object] = {}
+
+    for s in range(samples):
+        work = Path(tempfile.mkdtemp(prefix=f"zil_bench_h_{n_mods}_{s}_"))
+        try:
+            z_src, r_src, (n_core, n_dom, n_svc, n_feat), _ = generate_realistic_dag_projects(
+                work, n_mods
+            )
+            entry = z_src / "main.zil"
+            z_out = work / "z_llm_app"
+            rs_out = work / "rs_llm_app"
+            targets_map = {
+                name: _select_cross_layer_targets(
+                    n_core, n_dom, n_svc, n_feat, pct, clustered=clustered
+                )
+                for name, pct, clustered in matrix
+            }
+            for name, (ds, ss, fs) in targets_map.items():
+                edit_counts[name] = len(ds) + len(ss) + len(fs)
+
+            def reset_all_zil(ds: list[int], ss: list[int], fs: list[int]) -> None:
+                for di in ds:
+                    (z_src / f"dom_{di}.zil").write_text(_dag_zil_dom_src(di, n_core))
+                for si in ss:
+                    (z_src / f"svc_{si}.zil").write_text(_dag_zil_svc_src(si, n_dom))
+                for fi in fs:
+                    (z_src / f"feat_{fi}.zil").write_text(_dag_zil_feat_src(fi, n_svc))
+
+            def apply_zil(ds: list[int], ss: list[int], fs: list[int], salt: int) -> None:
+                for di in ds:
+                    (z_src / f"dom_{di}.zil").write_text(_dag_zil_dom_src(di, n_core, salt=salt + di))
+                for si in ss:
+                    (z_src / f"svc_{si}.zil").write_text(_dag_zil_svc_src(si, n_dom, salt=salt + si))
+                for fi in fs:
+                    (z_src / f"feat_{fi}.zil").write_text(_dag_zil_feat_src(fi, n_svc, salt=salt + fi))
+
+            def reset_all_rs(ds: list[int], ss: list[int], fs: list[int]) -> None:
+                for di in ds:
+                    (r_src / f"dom_{di}.rs").write_text(_dag_rust_dom_src(di, n_core))
+                for si in ss:
+                    (r_src / f"svc_{si}.rs").write_text(_dag_rust_svc_src(si, n_dom))
+                for fi in fs:
+                    (r_src / f"feat_{fi}.rs").write_text(_dag_rust_feat_src(fi, n_svc))
+
+            def apply_rs(ds: list[int], ss: list[int], fs: list[int], salt: int) -> None:
+                for di in ds:
+                    (r_src / f"dom_{di}.rs").write_text(_dag_rust_dom_src(di, n_core, salt=salt + di))
+                for si in ss:
+                    (r_src / f"svc_{si}.rs").write_text(_dag_rust_svc_src(si, n_dom, salt=salt + si))
+                for fi in fs:
+                    (r_src / f"feat_{fi}.rs").write_text(_dag_rust_feat_src(fi, n_svc, salt=salt + fi))
+
+            def run_zil_sem(oc: Path | None, sc: Path | None, out_bin: Path = z_out) -> float:
+                cmd = [
+                    str(zil_bin), "build", str(entry), "--entry", "run_bench",
+                    "--opt", opt, "--codegen-units", str(cgu), "--codegen-jobs", str(jobs),
+                    "--json", "-o", str(out_bin),
+                ]
+                if oc is not None:
+                    cmd += ["--object-cache", str(oc)]
+                if sc is not None:
+                    cmd += ["--semantic-cache", str(sc)]
+                t0 = time.perf_counter()
+                p = subprocess.run(cmd, env=env, capture_output=True, text=True)
+                dt = (time.perf_counter() - t0) * 1000.0
+                if p.returncode != 0:
+                    raise RuntimeError(f"zil LLM bench failed: {p.stderr}\n{p.stdout}")
+                return dt
+
+            def run_rs(rs_inc: Path) -> float:
+                cmd = [
+                    str(rustc_bin), str(r_src / "main.rs"), "-o", str(rs_out),
+                    "-C", f"opt-level={rs_opt}", "-C", "debuginfo=0",
+                    "-C", "overflow-checks=yes", "-C", "panic=abort",
+                    "-C", f"codegen-units={cgu}", "-C", f"incremental={rs_inc}",
+                ]
+                t0 = time.perf_counter()
+                p = subprocess.run(cmd, env=env, capture_output=True, text=True)
+                dt = (time.perf_counter() - t0) * 1000.0
+                if p.returncode != 0:
+                    raise RuntimeError(f"rustc LLM bench failed: {p.stderr}")
+                return dt
+
+            # 1. ZIL semantic cache
+            oc_sem = work / "oc_sem"
+            sc_sem = work / "sc_sem"
+            run_zil_sem(oc_sem, sc_sem)
+            outs_sem: dict[str, str] = {}
+            for idx, (name, _, _) in enumerate(matrix):
+                ds, ss, fs = targets_map[name]
+                salt = 100 + s * 50 + idx
+                apply_zil(ds, ss, fs, salt)
+                res["zil_semantic_cache"][name].append(run_zil_sem(oc_sem, sc_sem))
+                outs_sem[name] = run_binary_stdout(z_out)
+                reset_all_zil(ds, ss, fs)
+                run_zil_sem(oc_sem, sc_sem)
+
+            # 2. ZIL resident
+            oc_res = work / "oc_res"
+            proc = subprocess.Popen(
+                [
+                    str(zil_bin), "build", str(entry), "--entry", "run_bench",
+                    "--opt", opt, "--codegen-units", str(cgu), "--codegen-jobs", str(jobs),
+                    "--object-cache", str(oc_res), "-o", str(z_out),
+                    "--resident", "--resident-capacity", "4096", "--json",
+                ],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, env=env, bufsize=1,
+            )
+            assert proc.stdin is not None and proc.stdout is not None
+            assert json.loads(proc.stdout.readline()).get("ready")
+
+            def res_compile() -> float:
+                t0 = time.perf_counter()
+                proc.stdin.write("compile\n")
+                proc.stdin.flush()
+                rep = json.loads(proc.stdout.readline())
+                rep = rep.get("report", rep)
+                if rep.get("status") != "Success":
+                    raise RuntimeError(f"resident LLM failed: {rep.get('diagnostics')}")
+                return (time.perf_counter() - t0) * 1000.0
+
+            res_compile()
+            outs_res: dict[str, str] = {}
+            for idx, (name, _, _) in enumerate(matrix):
+                ds, ss, fs = targets_map[name]
+                salt = 100 + s * 50 + idx
+                apply_zil(ds, ss, fs, salt)
+                res["zil_resident"][name].append(res_compile())
+                outs_res[name] = run_binary_stdout(z_out)
+                reset_all_zil(ds, ss, fs)
+                res_compile()
+            proc.stdin.write("quit\n")
+            proc.stdin.flush()
+            proc.wait(timeout=10)
+
+            # 3. Rust baseline + 64-bit checksum parity on all 8 scenarios
+            rs_inc = work / "rs_inc"
+            run_rs(rs_inc)
+            for idx, (name, _, _) in enumerate(matrix):
+                ds, ss, fs = targets_map[name]
+                salt = 100 + s * 50 + idx
+                apply_rs(ds, ss, fs, salt)
+                res["rustc"][name].append(run_rs(rs_inc))
+                r_out = run_binary_stdout(rs_out)
+                if outs_sem[name] != r_out or outs_res[name] != r_out:
+                    raise RuntimeError(
+                        f"LLM edit checksum mismatch on {name}: sem={outs_sem[name]} res={outs_res[name]} rust={r_out}"
+                    )
+                reset_all_rs(ds, ss, fs)
+                run_rs(rs_inc)
+
+            # 4. Continuous N-round LLM edit stability loop (only once on sample 0)
+            if s == 0 and rounds > 0:
+                oc_cont = work / "oc_cont"
+                sc_cont = work / "sc_cont"
+                run_zil_sem(oc_cont, sc_cont)
+                round_times: list[float] = []
+                for rd in range(rounds):
+                    # Rotate 1%–3% cross-layer edits each round across shifting module windows
+                    di = rd % n_dom
+                    si1 = rd % n_svc
+                    si2 = (rd * 3 + 1) % n_svc
+                    fi1 = rd % n_feat
+                    fi2 = (rd * 7 + 2) % n_feat
+                    fi3 = (rd * 11 + 5) % n_feat
+                    salt = 1000 + rd
+                    (z_src / f"dom_{di}.zil").write_text(_dag_zil_dom_src(di, n_core, salt=salt))
+                    (z_src / f"svc_{si1}.zil").write_text(_dag_zil_svc_src(si1, n_dom, salt=salt))
+                    (z_src / f"svc_{si2}.zil").write_text(_dag_zil_svc_src(si2, n_dom, salt=salt))
+                    (z_src / f"feat_{fi1}.zil").write_text(_dag_zil_feat_src(fi1, n_svc, salt=salt))
+                    (z_src / f"feat_{fi2}.zil").write_text(_dag_zil_feat_src(fi2, n_svc, salt=salt))
+                    (z_src / f"feat_{fi3}.zil").write_text(_dag_zil_feat_src(fi3, n_svc, salt=salt))
+                    round_times.append(run_zil_sem(oc_cont, sc_cont))
+                final_inc_out = run_binary_stdout(z_out)
+                fresh_bin = work / "z_cont_fresh"
+                run_zil_sem(None, None, out_bin=fresh_bin)
+                final_fresh_out = run_binary_stdout(fresh_bin)
+                if final_inc_out != final_fresh_out:
+                    raise RuntimeError(
+                        f"100-round continuous edit checksum diverged: inc={final_inc_out} vs fresh={final_fresh_out}"
+                    )
+                sorted_rt = sorted(round_times)
+                p95_idx = min(len(sorted_rt) - 1, int(len(sorted_rt) * 0.95))
+                oc_b, oc_f = dir_stats(oc_cont)
+                sc_b, sc_f = dir_stats(sc_cont)
+                continuous_summary = {
+                    "rounds": rounds,
+                    "round_1_ms": round(round_times[0], 2),
+                    "round_mid_ms": round(round_times[len(round_times) // 2], 2),
+                    "round_last_ms": round(round_times[-1], 2),
+                    "median_ms": round(statistics.median(round_times), 2),
+                    "p95_ms": round(sorted_rt[p95_idx], 2),
+                    "end_object_cache_bytes": oc_b,
+                    "end_object_cache_files": oc_f,
+                    "end_semantic_cache_bytes": sc_b,
+                    "end_semantic_cache_files": sc_f,
+                    "final_fresh_vs_incremental_matched": True,
+                    "final_checksum": final_inc_out,
+                }
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+    summary = {
+        mode: {k: round(statistics.median(v), 2) for k, v in buckets.items()}
+        for mode, buckets in res.items()
+    }
+    for name, _, _ in matrix:
+        rm = summary["rustc"][name]
+        sm = summary["zil_semantic_cache"][name]
+        resm = summary["zil_resident"][name]
+        print(
+            f"  {name:22s} ({edit_counts[name]:3d} mods) | rustc={rm:6.1f}ms"
+            f" | sem={sm:6.1f}ms ({sm/rm:.2f}x) | res={resm:6.1f}ms ({resm/rm:.2f}x)"
+        )
+    if continuous_summary:
+        print(
+            f"  Continuous {rounds} rounds: r1={continuous_summary['round_1_ms']}ms "
+            f"med={continuous_summary['median_ms']}ms p95={continuous_summary['p95_ms']}ms "
+            f"r{rounds}={continuous_summary['round_last_ms']}ms | "
+            f"obj={fmt_mb(int(continuous_summary['end_object_cache_bytes']))} "
+            f"sem={fmt_mb(int(continuous_summary['end_semantic_cache_bytes']))} | parity=OK"
+        )
+    return {
+        "n_mods": n_mods,
+        "opt": opt,
+        "samples": samples,
+        "edit_counts": edit_counts,
+        "median_ms": summary,
+        "continuous_stability": continuous_summary,
+    }
+
+
+def run_mega_dag_suite(
+    zil_bin: Path,
+    rustc_bin: Path,
+    mega_mods: int,
+    opt: str,
+    jobs: int,
+    env: dict[str, str],
+) -> dict[str, object]:
+    """Experiment I (P11.3): Mega-scale & graph topology stress suite:
+      1. Deep linear dependency chain (200 levels: c0 -> c1 -> ... -> c199)
+      2. High-density fan-in/fan-out DAG (200 modules x 16 imports ~= 3,000 edges)
+      3. Mega-scale 4-layer engineering DAG (default 5,000 modules)
+    """
+    rs_opt = "0" if opt == "O0" else "2"
+    print(
+        f"\n=== Experiment I: Mega-Scale ({mega_mods} mods) & Graph Topologies ({opt}, jobs={jobs}) ==="
+    )
+    out_report: dict[str, object] = {"opt": opt, "jobs": jobs}
+
+    def run_zil(entry: Path, out_bin: Path, oc: Path, sc: Path, cgu: int, measure_rss: bool = False) -> tuple[float, float | None]:
+        cmd = [
+            str(zil_bin), "build", str(entry), "--entry", "run_bench",
+            "--opt", opt, "--codegen-units", str(cgu), "--codegen-jobs", str(jobs),
+            "--object-cache", str(oc), "--semantic-cache", str(sc), "--json", "-o", str(out_bin),
+        ]
+        if measure_rss:
+            dt, rss, stdout = run_with_peak_rss(cmd, env)
+        else:
+            t0 = time.perf_counter()
+            p = subprocess.run(cmd, env=env, capture_output=True, text=True)
+            dt = (time.perf_counter() - t0) * 1000.0
+            if p.returncode != 0:
+                raise RuntimeError(f"zil mega failed: {p.stderr}\n{p.stdout}")
+            rss, stdout = None, p.stdout
+        rep = json.loads(stdout)
+        if rep.get("status") != "Success":
+            raise RuntimeError(f"zil mega report error: {rep.get('diagnostics')}")
+        return dt, rss
+
+    def run_rs(entry: Path, out_bin: Path, rs_inc: Path, cgu: int, measure_rss: bool = False) -> tuple[float, float | None]:
+        cmd = [
+            str(rustc_bin), str(entry), "-o", str(out_bin),
+            "-C", f"opt-level={rs_opt}", "-C", "debuginfo=0",
+            "-C", "overflow-checks=yes", "-C", "panic=abort",
+            "-C", f"codegen-units={cgu}", "-C", f"incremental={rs_inc}",
+        ]
+        if measure_rss:
+            dt, rss, _ = run_with_peak_rss(cmd, env)
+            return dt, rss
+        t0 = time.perf_counter()
+        p = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        dt = (time.perf_counter() - t0) * 1000.0
+        if p.returncode != 0:
+            raise RuntimeError(f"rustc mega failed: {p.stderr}")
+        return dt, None
+
+    # --- Sub-test 1: Deep 200-level chain (c0 -> c1 -> ... -> c199) ---
+    depth = 200
+    with tempfile.TemporaryDirectory(prefix="zil_deep_chain_") as td:
+        root = Path(td)
+        zs, rs = root / "z", root / "r"
+        zs.mkdir(); rs.mkdir()
+
+        def write_chain_node(i: int, salt: int = 0, extra_arg: bool = False) -> None:
+            if i == depth - 1:
+                if extra_arg:
+                    (zs / f"c{i}.zil").write_text(f"pub fn step(x: i64, b: i64) -> i64 {{ return x + {i + 1 + salt} + b }}\n")
+                    (rs / f"c{i}.rs").write_text(f"pub fn step(x: i64, b: i64) -> i64 {{ x + {i + 1 + salt} + b }}\n")
+                else:
+                    (zs / f"c{i}.zil").write_text(f"fn priv_k(x: i64) -> i64 {{ return x + {i + 1 + salt} }}\npub fn step(x: i64) -> i64 {{ return priv_k(x) }}\n")
+                    (rs / f"c{i}.rs").write_text(f"fn priv_k(x: i64) -> i64 {{ x + {i + 1 + salt} }}\npub fn step(x: i64) -> i64 {{ priv_k(x) }}\n")
+            else:
+                call_z = f"c{i+1}.step(x + 1, 1)" if (extra_arg and i == depth - 2) else f"c{i+1}.step(x + 1)"
+                call_r = f"crate::c{i+1}::step(x + 1, 1)" if (extra_arg and i == depth - 2) else f"crate::c{i+1}::step(x + 1)"
+                (zs / f"c{i}.zil").write_text(f"import c{i+1}\npub fn step(x: i64) -> i64 {{ return {call_z} + {(i % 7) + 1} }}\n")
+                (rs / f"c{i}.rs").write_text(f"pub fn step(x: i64) -> i64 {{ {call_r} + {(i % 7) + 1} }}\n")
+
+        for i in range(depth):
+            write_chain_node(i)
+        (zs / "main.zil").write_text("import c0\npub fn run_bench() -> i64 { return c0.step(1) }\n")
+        (rs / "main.rs").write_text(
+            "\n".join(f"mod c{i};" for i in range(depth)) + '\nfn main() { println!("{}", c0::step(1)); }\n'
+        )
+        oc, sc, rs_inc = root / "oc", root / "sc", root / "rs_inc"
+        z_out, r_out = root / "z_app", root / "r_app"
+        zc, _ = run_zil(zs / "main.zil", z_out, oc, sc, 16)
+        rc, _ = run_rs(rs / "main.rs", r_out, rs_inc, 16)
+        assert run_binary_stdout(z_out) == run_binary_stdout(r_out)
+        zw, _ = run_zil(zs / "main.zil", z_out, oc, sc, 16)
+        rw, _ = run_rs(rs / "main.rs", r_out, rs_inc, 16)
+        # Sink private edit (c199): must NOT cascade across 200 levels!
+        write_chain_node(depth - 1, salt=17)
+        z_sink_priv, _ = run_zil(zs / "main.zil", z_out, oc, sc, 16)
+        r_sink_priv, _ = run_rs(rs / "main.rs", r_out, rs_inc, 16)
+        assert run_binary_stdout(z_out) == run_binary_stdout(r_out)
+        # Sink public signature edit (c199 + direct caller c198)
+        write_chain_node(depth - 1, salt=23, extra_arg=True)
+        write_chain_node(depth - 2, extra_arg=True)
+        z_sink_pub, _ = run_zil(zs / "main.zil", z_out, oc, sc, 16)
+        r_sink_pub, _ = run_rs(rs / "main.rs", r_out, rs_inc, 16)
+        assert run_binary_stdout(z_out) == run_binary_stdout(r_out)
+        out_report["deep_chain_200"] = {
+            "depth": depth,
+            "cold": {"zil_ms": round(zc, 2), "rust_ms": round(rc, 2), "ratio": round(zc / rc, 3)},
+            "warm": {"zil_ms": round(zw, 2), "rust_ms": round(rw, 2), "ratio": round(zw / rw, 3)},
+            "sink_priv_edit": {"zil_ms": round(z_sink_priv, 2), "rust_ms": round(r_sink_priv, 2), "ratio": round(z_sink_priv / r_sink_priv, 3)},
+            "sink_pub_sig_edit": {"zil_ms": round(z_sink_pub, 2), "rust_ms": round(r_sink_pub, 2), "ratio": round(z_sink_pub / r_sink_pub, 3)},
+            "parity_matched": True,
+        }
+        print(
+            f"  deep_chain_200   | cold ZIL={zc:.1f}ms Rust={rc:.1f}ms ({zc/rc:.2f}x)"
+            f" | sink_priv ZIL={z_sink_priv:.1f}ms Rust={r_sink_priv:.1f}ms ({z_sink_priv/r_sink_priv:.2f}x)"
+            f" | sink_pub ZIL={z_sink_pub:.1f}ms Rust={r_sink_pub:.1f}ms ({z_sink_pub/r_sink_pub:.2f}x)"
+        )
+
+    # --- Sub-test 2: High-density fan-in/fan-out DAG (200 mods x up to 16 imports ~= 3000 edges) ---
+    dense_n = 200
+    fan_in = 16
+    with tempfile.TemporaryDirectory(prefix="zil_dense_dag_") as td:
+        root = Path(td)
+        zs, rs = root / "z", root / "r"
+        zs.mkdir(); rs.mkdir()
+        edge_count = 0
+
+        def write_dense_mod(i: int, salt: int = 0) -> int:
+            deps = sorted({(i - 1 - k * 3) % i for k in range(min(fan_in, i))}) if i > 0 else []
+            z_imps = "".join(f"import d{d}\n" for d in deps)
+            z_expr = " + ".join(f"d{d}.leaf(x)" for d in deps) if deps else "x"
+            r_expr = " + ".join(f"crate::d{d}::leaf(x)" for d in deps) if deps else "x"
+            (zs / f"d{i}.zil").write_text(
+                f"{z_imps}fn priv_d(x: i64) -> i64 {{ return (x + {i + 1 + salt}) % 997 }}\n"
+                f"pub fn leaf(x: i64) -> i64 {{ return priv_d(x) }}\n"
+                f"pub fn val(x: i64) -> i64 {{ return (priv_d(x) + {z_expr}) % 1000003 }}\n"
+            )
+            (rs / f"d{i}.rs").write_text(
+                f"fn priv_d(x: i64) -> i64 {{ (x + {i + 1 + salt}) % 997 }}\n"
+                f"pub fn leaf(x: i64) -> i64 {{ priv_d(x) }}\n"
+                f"pub fn val(x: i64) -> i64 {{ (priv_d(x) + {r_expr}) % 1000003 }}\n"
+            )
+            return len(deps)
+
+        for i in range(dense_n):
+            edge_count += write_dense_mod(i)
+        (zs / "main.zil").write_text(
+            "".join(f"import d{i}\n" for i in range(dense_n))
+            + "pub fn run_bench() -> i64 {\n  var s: i64 = 0\n"
+            + "".join(f"  s = (s + d{i}.val(3)) % 1000000007\n" for i in range(dense_n))
+            + "  return s\n}\n"
+        )
+        (rs / "main.rs").write_text(
+            "".join(f"mod d{i};\n" for i in range(dense_n))
+            + "fn main() {\n  let mut s: i64 = 0;\n"
+            + "".join(f"  s = (s + d{i}::val(3)) % 1000000007;\n" for i in range(dense_n))
+            + '  println!("{}", s);\n}\n'
+        )
+        oc, sc, rs_inc = root / "oc", root / "sc", root / "rs_inc"
+        z_out, r_out = root / "z_app", root / "r_app"
+        zc, _ = run_zil(zs / "main.zil", z_out, oc, sc, 16)
+        rc, _ = run_rs(rs / "main.rs", r_out, rs_inc, 16)
+        assert run_binary_stdout(z_out) == run_binary_stdout(r_out)
+        zw, _ = run_zil(zs / "main.zil", z_out, oc, sc, 16)
+        rw, _ = run_rs(rs / "main.rs", r_out, rs_inc, 16)
+        # Private edit on high-fan-out hub d0 (imported directly/transitively by all 199 other modules!)
+        write_dense_mod(0, salt=19)
+        z_hub, _ = run_zil(zs / "main.zil", z_out, oc, sc, 16)
+        r_hub, _ = run_rs(rs / "main.rs", r_out, rs_inc, 16)
+        assert run_binary_stdout(z_out) == run_binary_stdout(r_out)
+        out_report["high_density_200"] = {
+            "modules": dense_n,
+            "import_edges": edge_count,
+            "cold": {"zil_ms": round(zc, 2), "rust_ms": round(rc, 2), "ratio": round(zc / rc, 3)},
+            "warm": {"zil_ms": round(zw, 2), "rust_ms": round(rw, 2), "ratio": round(zw / rw, 3)},
+            "hub_priv_edit": {"zil_ms": round(z_hub, 2), "rust_ms": round(r_hub, 2), "ratio": round(z_hub / r_hub, 3)},
+            "parity_matched": True,
+        }
+        print(
+            f"  high_density_200 ({edge_count} edges) | cold ZIL={zc:.1f}ms Rust={rc:.1f}ms ({zc/rc:.2f}x)"
+            f" | hub_priv ZIL={z_hub:.1f}ms Rust={r_hub:.1f}ms ({z_hub/r_hub:.2f}x)"
+        )
+
+    # --- Sub-test 3: Mega-scale 4-layer DAG (default 5,000 modules) ---
+    mega_cgu = 32
+    with tempfile.TemporaryDirectory(prefix=f"zil_mega_{mega_mods}_") as td:
+        root = Path(td)
+        z_src, r_src, (n_core, n_dom, n_svc, n_feat), _ = generate_realistic_dag_projects(
+            root, mega_mods
+        )
+        b_doms, b_svcs, b_feats = _select_cross_layer_targets(
+            n_core, n_dom, n_svc, n_feat, 0.01, clustered=False
+        )
+        oc, sc, rs_inc = root / "oc", root / "sc", root / "rs_inc"
+        z_out, r_out = root / "z_mega", root / "r_mega"
+        zc, z_rss = run_zil(z_src / "main.zil", z_out, oc, sc, mega_cgu, measure_rss=True)
+        rc, r_rss = run_rs(r_src / "main.rs", r_out, rs_inc, mega_cgu, measure_rss=True)
+        assert run_binary_stdout(z_out) == run_binary_stdout(r_out)
+        zw, _ = run_zil(z_src / "main.zil", z_out, oc, sc, mega_cgu)
+        rw, _ = run_rs(r_src / "main.rs", r_out, rs_inc, mega_cgu)
+        # 1. Leaf private edit
+        (z_src / "feat_0.zil").write_text(_dag_zil_feat_src(0, n_svc, salt=11))
+        (r_src / "feat_0.rs").write_text(_dag_rust_feat_src(0, n_svc, salt=11))
+        z_leaf, _ = run_zil(z_src / "main.zil", z_out, oc, sc, mega_cgu)
+        r_leaf, _ = run_rs(r_src / "main.rs", r_out, rs_inc, mega_cgu)
+        assert run_binary_stdout(z_out) == run_binary_stdout(r_out)
+        # 2. Mid-DAG private edit
+        (z_src / "svc_0.zil").write_text(_dag_zil_svc_src(0, n_dom, salt=22))
+        (r_src / "svc_0.rs").write_text(_dag_rust_svc_src(0, n_dom, salt=22))
+        z_mid, _ = run_zil(z_src / "main.zil", z_out, oc, sc, mega_cgu)
+        r_mid, _ = run_rs(r_src / "main.rs", r_out, rs_inc, mega_cgu)
+        assert run_binary_stdout(z_out) == run_binary_stdout(r_out)
+        # 3. 1% scattered cross-layer edit (50 modules on 5000-mod project)
+        for di in b_doms:
+            (z_src / f"dom_{di}.zil").write_text(_dag_zil_dom_src(di, n_core, salt=33 + di))
+            (r_src / f"dom_{di}.rs").write_text(_dag_rust_dom_src(di, n_core, salt=33 + di))
+        for si in b_svcs:
+            (z_src / f"svc_{si}.zil").write_text(_dag_zil_svc_src(si, n_dom, salt=33 + si))
+            (r_src / f"svc_{si}.rs").write_text(_dag_rust_svc_src(si, n_dom, salt=33 + si))
+        for fi in b_feats:
+            (z_src / f"feat_{fi}.zil").write_text(_dag_zil_feat_src(fi, n_svc, salt=33 + fi))
+            (r_src / f"feat_{fi}.rs").write_text(_dag_rust_feat_src(fi, n_svc, salt=33 + fi))
+        z_bulk, _ = run_zil(z_src / "main.zil", z_out, oc, sc, mega_cgu)
+        r_bulk, _ = run_rs(r_src / "main.rs", r_out, rs_inc, mega_cgu)
+        assert run_binary_stdout(z_out) == run_binary_stdout(r_out)
+
+        # Also measure resident steady-state on mega_mods
+        oc_res = root / "oc_res"
+        proc = subprocess.Popen(
+            [
+                str(zil_bin), "build", str(z_src / "main.zil"), "--entry", "run_bench",
+                "--opt", opt, "--codegen-units", str(mega_cgu), "--codegen-jobs", str(jobs),
+                "--object-cache", str(oc_res), "-o", str(z_out),
+                "--resident", "--resident-capacity", "8192", "--json",
+            ],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, env=env, bufsize=1,
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+        assert json.loads(proc.stdout.readline()).get("ready")
+
+        def res_c() -> float:
+            t0 = time.perf_counter()
+            proc.stdin.write("compile\n")
+            proc.stdin.flush()
+            rep = json.loads(proc.stdout.readline())
+            rep = rep.get("report", rep)
+            if rep.get("status") != "Success":
+                raise RuntimeError(f"resident mega failed: {rep.get('diagnostics')}")
+            return (time.perf_counter() - t0) * 1000.0
+
+        res_cold = res_c()
+        res_warm = res_c()
+        (z_src / "feat_0.zil").write_text(_dag_zil_feat_src(0, n_svc, salt=99))
+        res_leaf = res_c()
+        res_rss = read_proc_peak_rss_mb(proc.pid)
+        proc.stdin.write("quit\n")
+        proc.stdin.flush()
+        proc.wait(timeout=10)
+
+        z_disk = dir_stats(oc)[0] + dir_stats(sc)[0]
+        r_disk = dir_stats(rs_inc)[0]
+        out_report["mega_dag"] = {
+            "modules": 1 + n_core + n_dom + n_svc + n_feat,
+            "bulk_1pct_edited": len(b_doms) + len(b_svcs) + len(b_feats),
+            "cold": {"zil_sem_ms": round(zc, 2), "zil_res_ms": round(res_cold, 2), "rust_ms": round(rc, 2), "ratio_sem_over_rust": round(zc / rc, 3)},
+            "warm": {"zil_sem_ms": round(zw, 2), "zil_res_ms": round(res_warm, 2), "rust_ms": round(rw, 2), "ratio_sem_over_rust": round(zw / rw, 3)},
+            "leaf_priv_edit": {"zil_sem_ms": round(z_leaf, 2), "zil_res_ms": round(res_leaf, 2), "rust_ms": round(r_leaf, 2), "ratio_sem_over_rust": round(z_leaf / r_leaf, 3)},
+            "mid_dag_priv_edit": {"zil_sem_ms": round(z_mid, 2), "rust_ms": round(r_mid, 2), "ratio_sem_over_rust": round(z_mid / r_mid, 3)},
+            "bulk_1pct_scattered": {"zil_sem_ms": round(z_bulk, 2), "rust_ms": round(r_bulk, 2), "ratio_sem_over_rust": round(z_bulk / r_bulk, 3)},
+            "peak_rss_mb": {"zil_sem": z_rss, "zil_res": res_rss, "rustc": r_rss},
+            "disk_bytes": {"zil_total": z_disk, "rustc_incremental": r_disk},
+            "parity_matched": True,
+        }
+        print(
+            f"  mega_{mega_mods}_dag     | cold ZIL={zc:.1f}ms Rust={rc:.1f}ms ({zc/rc:.2f}x)"
+            f" | warm ZIL={zw:.1f}ms(res={res_warm:.1f}ms) Rust={rw:.1f}ms"
+            f" | leaf ZIL={z_leaf:.1f}ms(res={res_leaf:.1f}ms) Rust={r_leaf:.1f}ms"
+            f" | 1%({len(b_doms)+len(b_svcs)+len(b_feats)}m) ZIL={z_bulk:.1f}ms Rust={r_bulk:.1f}ms"
+            f" | RSS ZIL={z_rss}MiB Rust={r_rss}MiB"
+        )
+    return out_report
+
+
+def run_complex_semantics_suite(
+    zil_bin: Path,
+    rustc_bin: Path,
+    n_mods: int,
+    opt: str,
+    jobs: int,
+    samples: int,
+    env: dict[str, str],
+) -> dict[str, object]:
+    """Experiment J (P11.4 + P11.6 runtime parity): Complex mixed-feature project combining
+    generics, traits + impls, capturing FnMut closures, owning heap containers (ByteBuffer/Vec<u8>,
+    Store<i64>/Vec<i64>), enums + match, const array sizing, and defer cleanup across N modules,
+    plus real O2/O0 runtime execution speed and binary size comparison.
+    """
+    cgu = 16
+    rs_opt = "0" if opt == "O0" else "2"
+    runtime_iters = 25000 if opt == "O2" else 300
+    scenarios = ("cold", "warm", "leaf_priv_edit", "trait_impl_body_edit", "bulk_10pct_edit")
+    print(
+        f"\n=== Experiment J: Complex Mixed Semantics ({n_mods} mods, {opt}, jobs={jobs}, samples={samples}) ==="
+    )
+    samples = max(1, samples)
+    res: dict[str, dict[str, list[float]]] = {
+        mode: {sc: [] for sc in scenarios}
+        for mode in ("rustc", "zil_semantic_cache", "zil_resident")
+    }
+    peak_rss_mb: dict[str, list[float]] = {"rustc": [], "zil_semantic_cache": [], "zil_resident": []}
+    runtime_perf: dict[str, object] = {}
+    binary_sizes: dict[str, int] = {}
+
+    for s in range(samples):
+        work = Path(tempfile.mkdtemp(prefix=f"zil_complex_{n_mods}_{s}_"))
+        try:
+            zs, rs = work / "z", work / "r"
+            zs.mkdir(); rs.mkdir()
+            (zs / "core_sem.zil").write_text(
+                "pub const LANE_W: usize = 4\n"
+                "pub enum Mode { Add(i64), Mul(i64), Mix(i64, i64) }\n"
+                "pub trait Scorer {\n"
+                "    fn score(self: &Self, seed: i64) -> i64;\n"
+                "}\n"
+                "pub struct Pair<A: Value, B: Value> { pub first: A; pub second: B }\n"
+                "pub fn make_pair<A: Value, B: Value>(a: A, b: B) -> Pair<A, B> {\n"
+                "    return Pair { first: a, second: b }\n"
+                "}\n"
+                "pub fn apply_scorer<T: Scorer>(item: &T, seed: i64) -> i64 {\n"
+                "    return item.score(seed)\n"
+                "}\n"
+                "pub fn fold_twice<F: FnMut(i64) -> i64>(f: &mut F, x: i64) -> i64 {\n"
+                "    return f(x) + f(x + 1)\n"
+                "}\n"
+                "pub fn eval_mode(m: Mode, base: i64) -> i64 {\n"
+                "    match m {\n"
+                "        Mode.Add(v) => { return base + v }\n"
+                "        Mode.Mul(v) => { return base * v }\n"
+                "        Mode.Mix(a, b) => { return base + a * 3 + b }\n"
+                "    }\n"
+                "}\n"
+            )
+            (rs / "core_sem.rs").write_text(
+                "pub const LANE_W: usize = 4;\n"
+                "pub enum Mode { Add(i64), Mul(i64), Mix(i64, i64) }\n"
+                "pub trait Scorer {\n"
+                "    fn score(&self, seed: i64) -> i64;\n"
+                "}\n"
+                "pub struct Pair<A, B> { pub first: A, pub second: B }\n"
+                "pub fn make_pair<A, B>(a: A, b: B) -> Pair<A, B> { Pair { first: a, second: b } }\n"
+                "pub fn apply_scorer<T: Scorer>(item: &T, seed: i64) -> i64 { item.score(seed) }\n"
+                "pub fn fold_twice<F: FnMut(i64) -> i64>(f: &mut F, x: i64) -> i64 { f(x) + f(x + 1) }\n"
+                "pub fn eval_mode(m: Mode, base: i64) -> i64 {\n"
+                "    match m {\n"
+                "        Mode::Add(v) => base + v,\n"
+                "        Mode::Mul(v) => base * v,\n"
+                "        Mode::Mix(a, b) => base + a * 3 + b,\n"
+                "    }\n"
+                "}\n"
+            )
+
+            def write_mod(i: int, *, priv_salt: int = 0, impl_salt: int = 0) -> None:
+                (zs / f"w{i}.zil").write_text(
+                    f"import core_sem\n"
+                    f"const LOCAL_BIAS: i64 = {i + 3}\n"
+                    f"pub struct Worker{i} {{ pub lanes: [i64; core_sem.LANE_W]; pub tag: i64 }}\n"
+                    f"impl core_sem.Scorer for Worker{i} {{\n"
+                    f"    fn score(self: &Self, seed: i64) -> i64 {{\n"
+                    f"        return self.lanes[0] + self.lanes[1] * 2 + self.lanes[2] + self.lanes[3] + self.tag + seed + {impl_salt}\n"
+                    f"    }}\n"
+                    f"}}\n"
+                    f"fn helper_w{i}(x: i64) -> i64 {{\n"
+                    f"    var buf = bytes_new()\n"
+                    f"    bytes_reserve(buf, 4)\n"
+                    f"    bytes_push(buf, u8((x + {priv_salt}) % 251))\n"
+                    f"    bytes_push(buf, u8((x + {i + 7}) % 251))\n"
+                    f"    var st: Store<i64> = store_new()\n"
+                    f"    store_reserve(st, 2)\n"
+                    f"    store_push(st, x + LOCAL_BIAS + {priv_salt})\n"
+                    f"    store_push(st, x * 2 + {i})\n"
+                    f"    let bonus = i64(bytes_len(buf)) + i64(store_len(st))\n"
+                    f"    return bonus + x + LOCAL_BIAS + {priv_salt}\n"
+                    f"}}\n"
+                    f"pub fn run(x: i64) -> i64 {{\n"
+                    f"    var cleanup_mark: i64 = 0\n"
+                    f"    defer {{ cleanup_mark = cleanup_mark + 1 }}\n"
+                    f"    let h = helper_w{i}(x)\n"
+                    f"    let w = Worker{i} {{ lanes: [h, x + 1, x + 2, {i + 1}], tag: {i % 13} }}\n"
+                    f"    let p = core_sem.make_pair::<Worker{i}, i64>(w, h)\n"
+                    f"    let s0 = core_sem.apply_scorer::<Worker{i}>(&p.first, p.second)\n"
+                    f"    var acc: i64 = s0\n"
+                    f"    var cl = move (v: i64) -> i64 => {{\n"
+                    f"        acc = acc + v + {i + 1}\n"
+                    f"        return acc\n"
+                    f"    }}\n"
+                    f"    let folded = core_sem.fold_twice(&mut cl, x % 17)\n"
+                    f"    let m = core_sem.eval_mode(core_sem.Mode.Mix(x % 11, {i % 7}), folded)\n"
+                    f"    return m % 1000003\n"
+                    f"}}\n"
+                )
+                (rs / f"w{i}.rs").write_text(
+                    f"use crate::core_sem::{{LANE_W, Mode, Scorer, apply_scorer, eval_mode, fold_twice, make_pair}};\n"
+                    f"const LOCAL_BIAS: i64 = {i + 3};\n"
+                    f"pub struct Worker{i} {{ pub lanes: [i64; LANE_W], pub tag: i64 }}\n"
+                    f"impl Scorer for Worker{i} {{\n"
+                    f"    fn score(&self, seed: i64) -> i64 {{\n"
+                    f"        self.lanes[0] + self.lanes[1] * 2 + self.lanes[2] + self.lanes[3] + self.tag + seed + {impl_salt}\n"
+                    f"    }}\n"
+                    f"}}\n"
+                    f"fn helper_w{i}(x: i64) -> i64 {{\n"
+                    f"    let mut buf: Vec<u8> = Vec::with_capacity(4);\n"
+                    f"    buf.push(((x + {priv_salt}) % 251) as u8);\n"
+                    f"    buf.push(((x + {i + 7}) % 251) as u8);\n"
+                    f"    let mut st: Vec<i64> = Vec::with_capacity(2);\n"
+                    f"    st.push(x + LOCAL_BIAS + {priv_salt});\n"
+                    f"    st.push(x * 2 + {i});\n"
+                    f"    let bonus = (buf.len() as i64) + (st.len() as i64);\n"
+                    f"    bonus + x + LOCAL_BIAS + {priv_salt}\n"
+                    f"}}\n"
+                    f"pub fn run(x: i64) -> i64 {{\n"
+                    f"    let h = helper_w{i}(x);\n"
+                    f"    let w = Worker{i} {{ lanes: [h, x + 1, x + 2, {i + 1}], tag: {i % 13} }};\n"
+                    f"    let p = make_pair::<Worker{i}, i64>(w, h);\n"
+                    f"    let s0 = apply_scorer::<Worker{i}>(&p.first, p.second);\n"
+                    f"    let mut acc: i64 = s0;\n"
+                    f"    let mut cl = move |v: i64| -> i64 {{\n"
+                    f"        acc += v + {i + 1};\n"
+                    f"        acc\n"
+                    f"    }};\n"
+                    f"    let folded = fold_twice(&mut cl, x % 17);\n"
+                    f"    let m = eval_mode(Mode::Mix(x % 11, {i % 7}), folded);\n"
+                    f"    m % 1000003\n"
+                    f"}}\n"
+                )
+
+            for i in range(n_mods):
+                write_mod(i)
+
+            (zs / "main.zil").write_text(
+                "import core_sem\n"
+                + "".join(f"import w{i}\n" for i in range(n_mods))
+                + f"pub fn run_bench() -> i64 {{\n"
+                + f"    var acc: i64 = 1\n"
+                + f"    var it: i64 = 0\n"
+                + f"    while it < {runtime_iters} {{\n"
+                + "".join(f"        acc = (acc + w{i}.run((acc + it) % 97)) % 1000000007\n" for i in range(n_mods))
+                + "        it = it + 1\n"
+                + "    }\n"
+                + "    return acc\n"
+                + "}\n"
+            )
+            (rs / "main.rs").write_text(
+                "mod core_sem;\n"
+                + "".join(f"mod w{i};\n" for i in range(n_mods))
+                + f"fn main() {{\n"
+                + f"    let mut acc: i64 = 1;\n"
+                + f"    let mut it: i64 = 0;\n"
+                + f"    while it < {runtime_iters} {{\n"
+                + "".join(f"        acc = (acc + w{i}::run((acc + it) % 97)) % 1000000007;\n" for i in range(n_mods))
+                + "        it += 1;\n"
+                + "    }\n"
+                + '    println!("{}", acc);\n'
+                + "}\n"
+            )
+
+            z_out, r_out = work / "z_cplx", work / "r_cplx"
+            bulk_n = max(1, round(n_mods * 0.10))
+            shared_tag = 10 + s
+
+            def reset_edits() -> None:
+                for i in range(max(2, bulk_n)):
+                    write_mod(i)
+
+            def apply_edit(sc: str) -> None:
+                if sc == "leaf_priv_edit":
+                    write_mod(0, priv_salt=shared_tag)
+                elif sc == "trait_impl_body_edit":
+                    write_mod(1, impl_salt=shared_tag)
+                elif sc == "bulk_10pct_edit":
+                    for i in range(bulk_n):
+                        write_mod(i, priv_salt=shared_tag + i)
+
+            def run_zil_sem(oc: Path, sc_dir: Path, measure_rss: bool = False) -> tuple[float, float | None]:
+                cmd = [
+                    str(zil_bin), "build", str(zs / "main.zil"), "--entry", "run_bench",
+                    "--opt", opt, "--codegen-units", str(cgu), "--codegen-jobs", str(jobs),
+                    "--object-cache", str(oc), "--semantic-cache", str(sc_dir), "--json", "-o", str(z_out),
+                ]
+                if measure_rss:
+                    dt, rss, stdout = run_with_peak_rss(cmd, env)
+                else:
+                    t0 = time.perf_counter()
+                    p = subprocess.run(cmd, env=env, capture_output=True, text=True)
+                    dt = (time.perf_counter() - t0) * 1000.0
+                    if p.returncode != 0:
+                        raise RuntimeError(f"zil complex failed: {p.stderr}\n{p.stdout}")
+                    rss, stdout = None, p.stdout
+                rep = json.loads(stdout)
+                if rep.get("status") != "Success":
+                    raise RuntimeError(f"zil complex report error: {rep.get('diagnostics')}")
+                return dt, rss
+
+            def run_rs(rs_inc: Path, measure_rss: bool = False) -> tuple[float, float | None]:
+                cmd = [
+                    str(rustc_bin), str(rs / "main.rs"), "-o", str(r_out),
+                    "-C", f"opt-level={rs_opt}", "-C", "debuginfo=0",
+                    "-C", "overflow-checks=yes", "-C", "panic=abort",
+                    "-C", f"codegen-units={cgu}", "-C", f"incremental={rs_inc}",
+                ]
+                if measure_rss:
+                    dt, rss, _ = run_with_peak_rss(cmd, env)
+                    return dt, rss
+                t0 = time.perf_counter()
+                p = subprocess.run(cmd, env=env, capture_output=True, text=True)
+                dt = (time.perf_counter() - t0) * 1000.0
+                if p.returncode != 0:
+                    raise RuntimeError(f"rustc complex failed: {p.stderr}")
+                return dt, None
+
+            outs: dict[str, dict[str, str]] = {m: {} for m in ("zil_semantic_cache", "zil_resident", "rustc")}
+
+            # 1. ZIL semantic cache
+            oc_s, sc_s = work / "oc_s", work / "sc_s"
+            dt, rss = run_zil_sem(oc_s, sc_s, measure_rss=True)
+            res["zil_semantic_cache"]["cold"].append(dt)
+            if rss is not None:
+                peak_rss_mb["zil_semantic_cache"].append(rss)
+            if s == 0:
+                binary_sizes["zil"] = z_out.stat().st_size
+                z_run_ms, z_chk = bench_binary_runtime_ms(z_out, reps=5)
+                outs["zil_semantic_cache"]["cold"] = z_chk
+                runtime_perf["zil_ms"] = z_run_ms
+            else:
+                outs["zil_semantic_cache"]["cold"] = run_binary_stdout(z_out)
+            dt, _ = run_zil_sem(oc_s, sc_s)
+            res["zil_semantic_cache"]["warm"].append(dt)
+            outs["zil_semantic_cache"]["warm"] = run_binary_stdout(z_out)
+            for sc in scenarios[2:]:
+                reset_edits()
+                run_zil_sem(oc_s, sc_s)
+                apply_edit(sc)
+                dt, _ = run_zil_sem(oc_s, sc_s)
+                res["zil_semantic_cache"][sc].append(dt)
+                outs["zil_semantic_cache"][sc] = run_binary_stdout(z_out)
+            reset_edits()
+
+            # 2. ZIL resident
+            oc_r = work / "oc_r"
+            proc = subprocess.Popen(
+                [
+                    str(zil_bin), "build", str(zs / "main.zil"), "--entry", "run_bench",
+                    "--opt", opt, "--codegen-units", str(cgu), "--codegen-jobs", str(jobs),
+                    "--object-cache", str(oc_r), "-o", str(z_out),
+                    "--resident", "--resident-capacity", "4096", "--json",
+                ],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, env=env, bufsize=1,
+            )
+            assert proc.stdin is not None and proc.stdout is not None
+            assert json.loads(proc.stdout.readline()).get("ready")
+
+            def res_c() -> float:
+                t0 = time.perf_counter()
+                proc.stdin.write("compile\n")
+                proc.stdin.flush()
+                rep = json.loads(proc.stdout.readline())
+                rep = rep.get("report", rep)
+                if rep.get("status") != "Success":
+                    raise RuntimeError(f"resident complex failed: {rep.get('diagnostics')}")
+                return (time.perf_counter() - t0) * 1000.0
+
+            res["zil_resident"]["cold"].append(res_c())
+            outs["zil_resident"]["cold"] = run_binary_stdout(z_out)
+            res["zil_resident"]["warm"].append(res_c())
+            outs["zil_resident"]["warm"] = run_binary_stdout(z_out)
+            for sc in scenarios[2:]:
+                reset_edits()
+                res_c()
+                apply_edit(sc)
+                res["zil_resident"][sc].append(res_c())
+                outs["zil_resident"][sc] = run_binary_stdout(z_out)
+            rrss = read_proc_peak_rss_mb(proc.pid)
+            if rrss is not None:
+                peak_rss_mb["zil_resident"].append(rrss)
+            proc.stdin.write("quit\n")
+            proc.stdin.flush()
+            proc.wait(timeout=10)
+            reset_edits()
+
+            # 3. Rust baseline
+            rs_inc = work / "rs_inc"
+            dt, rss = run_rs(rs_inc, measure_rss=True)
+            res["rustc"]["cold"].append(dt)
+            if rss is not None:
+                peak_rss_mb["rustc"].append(rss)
+            if s == 0:
+                binary_sizes["rustc"] = r_out.stat().st_size
+                r_run_ms, r_chk = bench_binary_runtime_ms(r_out, reps=5)
+                outs["rustc"]["cold"] = r_chk
+                runtime_perf["rustc_ms"] = r_run_ms
+                runtime_perf["iters"] = runtime_iters
+                runtime_perf["speedup_rust_over_zil"] = (
+                    round(r_run_ms / float(runtime_perf["zil_ms"]), 3)
+                    if float(runtime_perf["zil_ms"]) > 0
+                    else 0.0
+                )
+            else:
+                outs["rustc"]["cold"] = run_binary_stdout(r_out)
+            dt, _ = run_rs(rs_inc)
+            res["rustc"]["warm"].append(dt)
+            outs["rustc"]["warm"] = run_binary_stdout(r_out)
+            for sc in scenarios[2:]:
+                reset_edits()
+                run_rs(rs_inc)
+                apply_edit(sc)
+                dt, _ = run_rs(rs_inc)
+                res["rustc"][sc].append(dt)
+                outs["rustc"][sc] = run_binary_stdout(r_out)
+
+            for sc in scenarios:
+                ref = outs["rustc"][sc]
+                if outs["zil_semantic_cache"][sc] != ref or outs["zil_resident"][sc] != ref:
+                    raise RuntimeError(
+                        f"complex semantics checksum mismatch on {sc}: "
+                        f"sem={outs['zil_semantic_cache'][sc]} res={outs['zil_resident'][sc]} rust={ref}"
+                    )
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+    summary = {
+        mode: {k: round(statistics.median(v), 2) for k, v in buckets.items()}
+        for mode, buckets in res.items()
+    }
+    rss_summary = {k: round(statistics.median(v), 2) for k, v in peak_rss_mb.items() if v}
+    for sc in scenarios:
+        rm = summary["rustc"][sc]
+        sm = summary["zil_semantic_cache"][sc]
+        resm = summary["zil_resident"][sc]
+        print(
+            f"  {sc:22s} | rustc={rm:6.1f}ms"
+            f" | sem={sm:6.1f}ms ({sm/rm:.2f}x) | res={resm:6.1f}ms ({resm/rm:.2f}x)"
+        )
+    print(
+        f"  Runtime ({runtime_iters} iters): ZIL={runtime_perf.get('zil_ms')}ms vs Rust={runtime_perf.get('rustc_ms')}ms "
+        f"(T_Rust/T_ZIL={runtime_perf.get('speedup_rust_over_zil')}x) | "
+        f"Binary: ZIL={binary_sizes.get('zil', 0)}B vs Rust={binary_sizes.get('rustc', 0)}B | Peak RSS: {rss_summary} MiB"
+    )
+    return {
+        "n_mods": n_mods,
+        "opt": opt,
+        "samples": samples,
+        "median_ms": summary,
+        "peak_rss_mb": rss_summary,
+        "runtime_perf": runtime_perf,
+        "binary_size_bytes": binary_sizes,
+        "parity_matched": True,
+    }
+
+
+def run_cargo_workspace_suite(
+    zil_bin: Path,
+    n_mods: int,
+    opt: str,
+    jobs: int,
+    samples: int,
+    env: dict[str, str],
+) -> dict[str, object]:
+    """Experiment K (P11.6): Real 4-crate Cargo workspace (`core_crate` -> `dom_crate` ->
+    `svc_crate` -> `app_crate`) comparing `cargo check` / `cargo build` vs `zil check` / `zil build`
+    (with `--semantic-cache` & `--resident`), verifying exact 64-bit stdout parity and disk usage.
+    """
+    cargo_bin = shutil.which("cargo")
+    if not cargo_bin:
+        raise RuntimeError("cargo not found in PATH")
+    cgu = 16
+    scenarios = ("cold", "warm", "leaf_priv_edit", "mid_crate_priv_edit", "mid_crate_pub_edit")
+    print(
+        f"\n=== Experiment K: Real 4-Crate Cargo Workspace vs ZIL ({n_mods} mods, {opt}, jobs={jobs}, samples={samples}) ==="
+    )
+    samples = max(1, samples)
+    check_res: dict[str, dict[str, list[float]]] = {
+        m: {sc: [] for sc in scenarios}
+        for m in ("cargo_check", "zil_check_sem", "zil_check_res")
+    }
+    build_res: dict[str, dict[str, list[float]]] = {
+        m: {sc: [] for sc in scenarios}
+        for m in ("cargo_build", "zil_build_sem", "zil_build_res")
+    }
+    disk_bytes: dict[str, int] = {}
+
+    for s in range(samples):
+        work = Path(tempfile.mkdtemp(prefix=f"zil_cargo_ws_{n_mods}_{s}_"))
+        try:
+            z_src, _, (n_core, n_dom, n_svc, n_feat), svc1_callers = (
+                generate_realistic_dag_projects(work, n_mods)
+            )
+            ws = work / "cargo_ws"
+            ws.mkdir()
+            profile_block = (
+                "[profile.dev]\ndebug = 0\noverflow-checks = true\npanic = \"abort\"\ncodegen-units = 16\n"
+                "[profile.release]\ndebug = 0\nopt-level = 2\noverflow-checks = true\npanic = \"abort\"\ncodegen-units = 16\n"
+            )
+            (ws / "Cargo.toml").write_text(
+                '[workspace]\nresolver = "2"\nmembers = ["core_crate", "dom_crate", "svc_crate", "app_crate"]\n\n'
+                + profile_block
+            )
+
+            def mk_crate(name: str, deps: list[str], is_bin: bool = False) -> Path:
+                cdir = ws / name
+                (cdir / "src").mkdir(parents=True)
+                dep_lines = "\n".join(f'{d} = {{ path = "../{d}" }}' for d in deps)
+                (cdir / "Cargo.toml").write_text(
+                    f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\n{dep_lines}\n'
+                )
+                return cdir / "src"
+
+            c_src = mk_crate("core_crate", [])
+            d_src = mk_crate("dom_crate", ["core_crate"])
+            s_src = mk_crate("svc_crate", ["dom_crate"])
+            a_src = mk_crate("app_crate", ["svc_crate"], is_bin=True)
+
+            # Populate 4 crates with identical math to generate_realistic_dag_projects
+            for i in range(n_core):
+                (c_src / f"core_{i}.rs").write_text(
+                    f"pub struct CoreRec{i} {{ pub a: i64, pub b: i64 }}\n"
+                    f"pub fn make_{i}(x: i64) -> CoreRec{i} {{ CoreRec{i} {{ a: x + {i + 1}, b: x * 2 + {i} }} }}\n"
+                    f"pub fn fold_{i}(r: CoreRec{i}) -> i64 {{ r.a + r.b }}\n"
+                )
+            (c_src / "lib.rs").write_text("".join(f"pub mod core_{i};\n" for i in range(n_core)))
+
+            for i in range(n_dom):
+                c1 = i % n_core
+                c2 = (i * 7 + 3) % n_core
+                if c2 == c1:
+                    c2 = (c1 + 1) % n_core
+                (d_src / f"dom_{i}.rs").write_text(
+                    f"fn dom_priv_{i}(x: i64) -> i64 {{ x + {i + 1} }}\n"
+                    f"pub fn dom_eval_{i}(x: i64) -> i64 {{\n"
+                    f"  let r1 = core_crate::core_{c1}::make_{c1}(dom_priv_{i}(x));\n"
+                    f"  let r2 = core_crate::core_{c2}::make_{c2}(x + 1);\n"
+                    f"  core_crate::core_{c1}::fold_{c1}(r1) + core_crate::core_{c2}::fold_{c2}(r2)\n"
+                    f"}}\n"
+                )
+            (d_src / "lib.rs").write_text("".join(f"pub mod dom_{i};\n" for i in range(n_dom)))
+
+            def write_ws_svc(i: int, *, salt: int = 0, extra_param: bool = False) -> None:
+                d1 = i % n_dom
+                d2 = (i * 11 + 5) % n_dom
+                if d2 == d1:
+                    d2 = (d1 + 1) % n_dom
+                if extra_param:
+                    (s_src / f"svc_{i}.rs").write_text(
+                        f"fn svc_priv_{i}(x: i64) -> i64 {{ x * 3 + {i + salt} }}\n"
+                        f"pub fn svc_run_{i}(x: i64, bonus: i64) -> i64 {{\n"
+                        f"  dom_crate::dom_{d1}::dom_eval_{d1}(svc_priv_{i}(x) + bonus) + dom_crate::dom_{d2}::dom_eval_{d2}(x)\n"
+                        f"}}\n"
+                    )
+                else:
+                    (s_src / f"svc_{i}.rs").write_text(
+                        f"fn svc_priv_{i}(x: i64) -> i64 {{ x * 3 + {i + salt} }}\n"
+                        f"pub fn svc_run_{i}(x: i64) -> i64 {{\n"
+                        f"  dom_crate::dom_{d1}::dom_eval_{d1}(svc_priv_{i}(x)) + dom_crate::dom_{d2}::dom_eval_{d2}(x)\n"
+                        f"}}\n"
+                    )
+
+            for i in range(n_svc):
+                write_ws_svc(i)
+            (s_src / "lib.rs").write_text("".join(f"pub mod svc_{i};\n" for i in range(n_svc)))
+
+            def write_ws_feat(i: int, *, salt: int = 0, svc1_extra_arg: bool = False) -> None:
+                s1 = i % n_svc
+                s2 = (i * 13 + 7) % n_svc
+                if s2 == s1:
+                    s2 = (s1 + 1) % n_svc
+                c1 = f"svc_crate::svc_{s1}::svc_run_{s1}(feat_priv_{i}(x), 1)" if (svc1_extra_arg and s1 == 1) else f"svc_crate::svc_{s1}::svc_run_{s1}(feat_priv_{i}(x))"
+                c2 = f"svc_crate::svc_{s2}::svc_run_{s2}(x, 1)" if (svc1_extra_arg and s2 == 1) else f"svc_crate::svc_{s2}::svc_run_{s2}(x)"
+                (a_src / f"feat_{i}.rs").write_text(
+                    f"fn feat_priv_{i}(x: i64) -> i64 {{ x + {i + 2 + salt} }}\n"
+                    f"pub fn feat_go_{i}(x: i64) -> i64 {{ {c1} + {c2} }}\n"
+                )
+
+            for i in range(n_feat):
+                write_ws_feat(i)
+            (a_src / "main.rs").write_text(
+                "".join(f"mod feat_{i};\n" for i in range(n_feat))
+                + "fn main() {\n  let mut acc: i64 = 0;\n"
+                + "".join(f"  acc += feat_{i}::feat_go_{i}(1);\n" for i in range(n_feat))
+                + '  println!("{}", acc);\n}\n'
+            )
+
+            tag = 200 + s
+            entry = z_src / "main.zil"
+            z_out = work / "z_ws_app"
+            cargo_profile_flag = ["--release"] if opt == "O2" else []
+            cargo_bin_path = ws / "target" / ("release" if opt == "O2" else "debug") / "app_crate"
+
+            def reset_zil() -> None:
+                (z_src / "feat_0.zil").write_text(_dag_zil_feat_src(0, n_svc))
+                (z_src / "svc_0.zil").write_text(_dag_zil_svc_src(0, n_dom))
+                (z_src / "svc_1.zil").write_text(_dag_zil_svc_src(1, n_dom))
+                for ci in svc1_callers:
+                    (z_src / f"feat_{ci}.zil").write_text(_dag_zil_feat_src(ci, n_svc))
+
+            def apply_zil(sc: str) -> None:
+                if sc == "leaf_priv_edit":
+                    (z_src / "feat_0.zil").write_text(_dag_zil_feat_src(0, n_svc, salt=tag))
+                elif sc == "mid_crate_priv_edit":
+                    (z_src / "svc_0.zil").write_text(_dag_zil_svc_src(0, n_dom, salt=tag))
+                elif sc == "mid_crate_pub_edit":
+                    (z_src / "svc_1.zil").write_text(_dag_zil_svc_src(1, n_dom, salt=tag, extra_param=True))
+                    for ci in svc1_callers:
+                        (z_src / f"feat_{ci}.zil").write_text(_dag_zil_feat_src(ci, n_svc, svc1_extra_arg=True))
+
+            def reset_ws() -> None:
+                write_ws_feat(0)
+                write_ws_svc(0)
+                write_ws_svc(1)
+                for ci in svc1_callers:
+                    write_ws_feat(ci)
+
+            def apply_ws(sc: str) -> None:
+                if sc == "leaf_priv_edit":
+                    write_ws_feat(0, salt=tag)
+                elif sc == "mid_crate_priv_edit":
+                    write_ws_svc(0, salt=tag)
+                elif sc == "mid_crate_pub_edit":
+                    write_ws_svc(1, salt=tag, extra_param=True)
+                    for ci in svc1_callers:
+                        write_ws_feat(ci, svc1_extra_arg=True)
+
+            def run_cargo(subcmd: str, target_dir: Path) -> float:
+                c_env = dict(env)
+                c_env["CARGO_TARGET_DIR"] = str(target_dir)
+                cmd = [cargo_bin, subcmd, "--offline", "--quiet", "-p", "app_crate"] + cargo_profile_flag
+                t0 = time.perf_counter()
+                p = subprocess.run(cmd, cwd=ws, env=c_env, capture_output=True, text=True)
+                dt = (time.perf_counter() - t0) * 1000.0
+                if p.returncode != 0:
+                    raise RuntimeError(f"cargo {subcmd} failed: {p.stderr}")
+                return dt
+
+            def run_zil_cmd(subcmd: str, sc_dir: Path, oc_dir: Path | None = None) -> float:
+                cmd = [str(zil_bin), subcmd, str(entry), "--semantic-cache", str(sc_dir), "--json"]
+                if subcmd == "build":
+                    assert oc_dir is not None
+                    cmd += [
+                        "--entry", "run_bench", "--opt", opt,
+                        "--codegen-units", str(cgu), "--codegen-jobs", str(jobs),
+                        "--object-cache", str(oc_dir), "-o", str(z_out),
+                    ]
+                t0 = time.perf_counter()
+                p = subprocess.run(cmd, env=env, capture_output=True, text=True)
+                dt = (time.perf_counter() - t0) * 1000.0
+                if p.returncode != 0:
+                    raise RuntimeError(f"zil {subcmd} failed: {p.stderr}\n{p.stdout}")
+                return dt
+
+            # --- Part 1: cargo check vs zil check ---
+            td_chk = work / "cargo_target_chk"
+            check_res["cargo_check"]["cold"].append(run_cargo("check", td_chk))
+            check_res["cargo_check"]["warm"].append(run_cargo("check", td_chk))
+            for sc in scenarios[2:]:
+                reset_ws()
+                run_cargo("check", td_chk)
+                apply_ws(sc)
+                check_res["cargo_check"][sc].append(run_cargo("check", td_chk))
+            reset_ws()
+
+            sc_chk = work / "z_sc_chk"
+            check_res["zil_check_sem"]["cold"].append(run_zil_cmd("check", sc_chk))
+            check_res["zil_check_sem"]["warm"].append(run_zil_cmd("check", sc_chk))
+            for sc in scenarios[2:]:
+                reset_zil()
+                run_zil_cmd("check", sc_chk)
+                apply_zil(sc)
+                check_res["zil_check_sem"][sc].append(run_zil_cmd("check", sc_chk))
+            reset_zil()
+
+            proc_chk = subprocess.Popen(
+                [str(zil_bin), "check", str(entry), "--resident", "--resident-capacity", "4096", "--json"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, env=env, bufsize=1,
+            )
+            assert proc_chk.stdin is not None and proc_chk.stdout is not None
+            assert json.loads(proc_chk.stdout.readline()).get("ready")
+
+            def res_exec(p_obj: subprocess.Popen) -> float:
+                t0 = time.perf_counter()
+                p_obj.stdin.write("compile\n")
+                p_obj.stdin.flush()
+                rep = json.loads(p_obj.stdout.readline())
+                rep = rep.get("report", rep)
+                if rep.get("status") != "Success":
+                    raise RuntimeError(f"resident ws failed: {rep.get('diagnostics')}")
+                return (time.perf_counter() - t0) * 1000.0
+
+            check_res["zil_check_res"]["cold"].append(res_exec(proc_chk))
+            check_res["zil_check_res"]["warm"].append(res_exec(proc_chk))
+            for sc in scenarios[2:]:
+                reset_zil()
+                res_exec(proc_chk)
+                apply_zil(sc)
+                check_res["zil_check_res"][sc].append(res_exec(proc_chk))
+            proc_chk.stdin.write("quit\n")
+            proc_chk.stdin.flush()
+            proc_chk.wait(timeout=10)
+            reset_zil()
+
+            # --- Part 2: cargo build vs zil build (with 64-bit output parity on EVERY scenario) ---
+            td_bld = work / "cargo_target_bld"
+            cargo_exe = td_bld / ("release" if opt == "O2" else "debug") / "app_crate"
+            c_outs: dict[str, str] = {}
+            build_res["cargo_build"]["cold"].append(run_cargo("build", td_bld))
+            c_outs["cold"] = run_binary_stdout(cargo_exe)
+            build_res["cargo_build"]["warm"].append(run_cargo("build", td_bld))
+            c_outs["warm"] = run_binary_stdout(cargo_exe)
+            for sc in scenarios[2:]:
+                reset_ws()
+                run_cargo("build", td_bld)
+                apply_ws(sc)
+                build_res["cargo_build"][sc].append(run_cargo("build", td_bld))
+                c_outs[sc] = run_binary_stdout(cargo_exe)
+            reset_ws()
+
+            sc_bld, oc_bld = work / "z_sc_bld", work / "z_oc_bld"
+            build_res["zil_build_sem"]["cold"].append(run_zil_cmd("build", sc_bld, oc_bld))
+            assert run_binary_stdout(z_out) == c_outs["cold"]
+            build_res["zil_build_sem"]["warm"].append(run_zil_cmd("build", sc_bld, oc_bld))
+            assert run_binary_stdout(z_out) == c_outs["warm"]
+            for sc in scenarios[2:]:
+                reset_zil()
+                run_zil_cmd("build", sc_bld, oc_bld)
+                apply_zil(sc)
+                build_res["zil_build_sem"][sc].append(run_zil_cmd("build", sc_bld, oc_bld))
+                z_chk_out = run_binary_stdout(z_out)
+                if z_chk_out != c_outs[sc]:
+                    raise RuntimeError(f"Cargo workspace vs ZIL mismatch on {sc}: zil={z_chk_out} cargo={c_outs[sc]}")
+            reset_zil()
+
+            oc_res = work / "z_oc_res"
+            proc_bld = subprocess.Popen(
+                [
+                    str(zil_bin), "build", str(entry), "--entry", "run_bench",
+                    "--opt", opt, "--codegen-units", str(cgu), "--codegen-jobs", str(jobs),
+                    "--object-cache", str(oc_res), "-o", str(z_out),
+                    "--resident", "--resident-capacity", "4096", "--json",
+                ],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, env=env, bufsize=1,
+            )
+            assert proc_bld.stdin is not None and proc_bld.stdout is not None
+            assert json.loads(proc_bld.stdout.readline()).get("ready")
+            build_res["zil_build_res"]["cold"].append(res_exec(proc_bld))
+            assert run_binary_stdout(z_out) == c_outs["cold"]
+            build_res["zil_build_res"]["warm"].append(res_exec(proc_bld))
+            assert run_binary_stdout(z_out) == c_outs["warm"]
+            for sc in scenarios[2:]:
+                reset_zil()
+                res_exec(proc_bld)
+                apply_zil(sc)
+                build_res["zil_build_res"][sc].append(res_exec(proc_bld))
+                assert run_binary_stdout(z_out) == c_outs[sc]
+            proc_bld.stdin.write("quit\n")
+            proc_bld.stdin.flush()
+            proc_bld.wait(timeout=10)
+
+            disk_bytes["cargo_target_build"] = dir_stats(td_bld)[0]
+            disk_bytes["zil_build_total_cache"] = dir_stats(oc_bld)[0] + dir_stats(sc_bld)[0]
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+    chk_med = {m: {k: round(statistics.median(v), 2) for k, v in b.items()} for m, b in check_res.items()}
+    bld_med = {m: {k: round(statistics.median(v), 2) for k, v in b.items()} for m, b in build_res.items()}
+    print("  [check] cargo check vs zil check:")
+    for sc in scenarios:
+        cm = chk_med["cargo_check"][sc]
+        zm = chk_med["zil_check_sem"][sc]
+        rm = chk_med["zil_check_res"][sc]
+        print(f"    {sc:20s} | cargo={cm:6.1f}ms | zil_sem={zm:6.1f}ms ({zm/cm:.2f}x) | zil_res={rm:6.1f}ms ({rm/cm:.2f}x)")
+    print("  [build] cargo build vs zil build (5/5 64-bit checksum parity OK):")
+    for sc in scenarios:
+        cm = bld_med["cargo_build"][sc]
+        zm = bld_med["zil_build_sem"][sc]
+        rm = bld_med["zil_build_res"][sc]
+        print(f"    {sc:20s} | cargo={cm:6.1f}ms | zil_sem={zm:6.1f}ms ({zm/cm:.2f}x) | zil_res={rm:6.1f}ms ({rm/cm:.2f}x)")
+    print(
+        f"  Disk: Cargo target={fmt_mb(disk_bytes.get('cargo_target_build', 0))} vs "
+        f"ZIL cache={fmt_mb(disk_bytes.get('zil_build_total_cache', 0))}"
+    )
+    return {
+        "n_mods": n_mods,
+        "opt": opt,
+        "samples": samples,
+        "check_median_ms": chk_med,
+        "build_median_ms": bld_med,
+        "disk_bytes": disk_bytes,
+        "parity_matched": True,
     }
 
 
@@ -1746,7 +3228,7 @@ def main() -> None:
     ap.add_argument("--scales", default="100,500,1000", help="Comma-separated module counts for Experiment A")
     ap.add_argument("--opt", default="O0", choices=["O0", "O2"])
     ap.add_argument("--jobs", type=int, default=default_jobs, help=f"ZIL codegen jobs (default: CPU count = {default_jobs})")
-    ap.add_argument("--samples", type=int, default=1, help="Paired repetitions per Experiment A scenario (median reported)")
+    ap.add_argument("--samples", type=int, default=1, help="Paired repetitions per scenario (median reported)")
     ap.add_argument("--rounds", type=int, default=100)
     ap.add_argument("--disk-mods", type=int, default=100, help="Module count for Experiment B multi-round disk suite")
     ap.add_argument(
@@ -1774,6 +3256,15 @@ def main() -> None:
     ap.add_argument("--fc-mods", type=int, default=1000, help="Module count for Experiment F")
     ap.add_argument("--with-realistic-dag", action="store_true", help="Run Experiment G realistic 4-layer engineering DAG suite")
     ap.add_argument("--dag-mods", type=int, default=500, help="Module count for Experiment G realistic DAG suite")
+    ap.add_argument("--with-llm-edits", action="store_true", help="Run Experiment H LLM cross-layer multi-point & 100-round suite")
+    ap.add_argument("--llm-mods", type=int, default=500, help="Module count for Experiment H")
+    ap.add_argument("--llm-rounds", type=int, default=100, help="Continuous edit rounds for Experiment H")
+    ap.add_argument("--with-mega-dag", action="store_true", help="Run Experiment I mega-scale & topology stress suite")
+    ap.add_argument("--mega-mods", type=int, default=5000, help="Module count for Experiment I mega DAG")
+    ap.add_argument("--with-complex-semantics", action="store_true", help="Run Experiment J complex mixed semantics & runtime perf suite")
+    ap.add_argument("--complex-mods", type=int, default=80, help="Module count for Experiment J")
+    ap.add_argument("--with-cargo-workspace", action="store_true", help="Run Experiment K real 4-crate Cargo workspace & cargo check suite")
+    ap.add_argument("--cargo-mods", type=int, default=400, help="Total modules across 4 crates for Experiment K")
     ap.add_argument("--extra", action="append", default=[])
     ap.add_argument("--json-out", help="Optional path to save structured JSON report")
     args = ap.parse_args()
@@ -1824,6 +3315,22 @@ def main() -> None:
     if args.with_realistic_dag:
         report["experiment_g_realistic_dag"] = run_realistic_dag_suite(
             zil_bin, rustc_bin, args.dag_mods, args.opt, args.jobs, args.samples, env
+        )
+    if args.with_llm_edits:
+        report["experiment_h_llm_edits"] = run_llm_multi_edit_suite(
+            zil_bin, rustc_bin, args.llm_mods, args.llm_rounds, args.opt, args.jobs, args.samples, env
+        )
+    if args.with_mega_dag:
+        report["experiment_i_mega_dag"] = run_mega_dag_suite(
+            zil_bin, rustc_bin, args.mega_mods, args.opt, args.jobs, env
+        )
+    if args.with_complex_semantics:
+        report["experiment_j_complex_semantics"] = run_complex_semantics_suite(
+            zil_bin, rustc_bin, args.complex_mods, args.opt, args.jobs, args.samples, env
+        )
+    if args.with_cargo_workspace:
+        report["experiment_k_cargo_workspace"] = run_cargo_workspace_suite(
+            zil_bin, args.cargo_mods, args.opt, args.jobs, args.samples, env
         )
     if args.json_out:
         out_path = Path(args.json_out)
