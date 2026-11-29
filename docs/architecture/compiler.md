@@ -81,8 +81,8 @@ Syntax → CoreAST → TypedCFG / Body IR → 候选证书（Solve） → Verifi
 
 - **常驻 AST 解析缓存**：`CompilationSession` 以完整 `ParseCacheKey { text_fp, file_id, module_id, max_source_bytes, max_tokens, max_nodes, max_call_depth }` 为键，避免同文本不同文件/模块身份串用或放宽限额误命中；一次性 CLI 使用 `CompilationSession::ephemeral()`（`capacity = 0`）避免多余 AST/IR 克隆。
 - **可信本地语义候选缓存（`--semantic-cache DIR`）与模块级增量 `typeck`（`ZBAS` + `FnRemapper`）**：
-  - **整程序快照（`zil-sem-cache-v2`，`ZSEM`）**：绑定显式 `SEMANTIC_CACHE_ABI_VERSION = 2`、`CARGO_PKG_VERSION`、`WIRE_VERSION`、`TargetProfile`、`Limits` 与完整模块源图指纹，以 SHA-256 封装保存整程序 `(Module, SourceMap, Certificate)` 候选（滚动上限 8 份快照）。
-  - **导出签名依赖图与跨编辑增量基线（`ZBAS`）**：对每模块计算与行号/字节偏移无关的导出签名指纹 `export_sig_fp`、全局 trait/impl/extern 一致性指纹 `global_coherence_fp` 与传递导入接口指纹 `dep_iface_fp`；未变模块通过事务性 `FnRemapper` 直接把基线的 Body IR、`FunctionSourceMap` 与候选 `FunctionCertificate` 重映射到当前 `Module`（免疫增删函数引发的 `FnId`/`TyTable` 偏移），在常驻会话（`--resident`）与一次性 CLI（`--semantic-cache`）中共同跳过未变模块的 `infer_fn`、`Mono::lower_fn`、`drop_elab` 与 `solve_function`。
+  - **整程序快照（`zil-sem-cache-v2`，`ZSEM`）**：绑定显式 `SEMANTIC_CACHE_ABI_VERSION = 3`、`CARGO_PKG_VERSION`、`WIRE_VERSION`、`TargetProfile`、`Limits` 与完整模块源图指纹，以 SHA-256 封装保存整程序 `(Module, SourceMap, Certificate)` 候选（滚动上限 8 份快照）。
+  - **导出签名依赖图与跨编辑增量基线（`ZBAS`）**：对每模块计算与行号/字节偏移无关的导出签名指纹 `export_sig_fp`（包含全部 `const` 项与模块内函数/私有辅助函数向导出函数的传递 `task_yield`/`suspend` 可达位）、全局 trait/impl/extern 一致性指纹 `global_coherence_fp`，并通过迭代 Tarjan 强连通分量缩点 DAG 记忆化以严格线性复杂度 $O(V+E)$ 计算传递导入接口指纹 `dep_iface_fp`；未变模块通过事务性 `FnRemapper` 直接把基线的 Body IR、`FunctionSourceMap` 与候选 `FunctionCertificate` 重映射到当前 `Module`（免疫增删函数引发的 `FnId`/`TyTable` 偏移），在常驻会话（`--resident`）与一次性 CLI（`--semantic-cache`）中共同跳过未变模块的 `infer_fn`、`Mono::lower_fn`、`drop_elab` 与 `solve_function`。
   - **严格信任边界**：`--semantic-cache DIR` 与 `--object-cache DIR`、`rustc -C incremental` 属于同一**可信本地构建缓存**模型。每次命中仍强制执行新鲜 `verify_ct_original_definitions`、`check_fidelity` 与 `check_module`（`verification_runs == 1`），绝不绕过内存/借用/协议安全验证；任何 `.zsem`/`.zbase` 损坏、篡改或核验失败都会清除对应范围缓存并自动回退完整源码重建。因 `check_fidelity` 不重跑全部纯常量表达式类型检查，不得将该目录暴露给不可信远端写入者。
 
 ### 3.2 稳定编译身份与结构化 CGU

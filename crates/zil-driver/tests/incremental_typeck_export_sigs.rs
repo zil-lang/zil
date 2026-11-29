@@ -446,3 +446,276 @@ pub fn run_b(x: i64) -> i64 {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn private_const_change_invalidates_public_type_and_const_dependents() {
+    let dir = temp_dir("priv-const");
+    let sem_cache = dir.join("sem-cache");
+    let exe_path = dir.join(format!("app{}", std::env::consts::EXE_SUFFIX));
+
+    fs::write(
+        dir.join("cfg.zil"),
+        r#"
+const BASE: usize = 3
+pub const DOUBLE: usize = BASE * 2
+pub struct FixedBuf { pub slots: [i64; BASE] }
+pub fn make_buf(v: i64) -> FixedBuf {
+    return FixedBuf { slots: [v, v + 1, v + 2] }
+}
+"#,
+    )
+    .expect("write cfg.zil");
+
+    let main_path = dir.join("main.zil");
+    fs::write(
+        &main_path,
+        r#"
+import cfg
+fn main() -> i32 {
+    let b = cfg.make_buf(10)
+    return i32(b.slots[0] + i64(cfg.DOUBLE))
+}
+"#,
+    )
+    .expect("write main.zil");
+
+    let opts = CompileOptions {
+        stop_after: Stage::Build,
+        output: Some(exe_path.clone()),
+        semantic_cache: Some(sem_cache.clone()),
+        ..Default::default()
+    };
+
+    let rep1 = zil_driver::compile_path(&main_path, &opts);
+    assert_eq!(
+        rep1.status,
+        ResultCategory::Success,
+        "cold build: {:?}",
+        rep1.diagnostics
+    );
+    assert_eq!(rep1.verification_runs, 1);
+    assert_eq!(
+        Command::new(&exe_path).status().expect("run 1").code(),
+        Some(16)
+    );
+
+    // Change private `const BASE: usize = 3` -> `4` (keeping `pub const DOUBLE` expression text identical!).
+    // `main.zil` MUST invalidate and rebuild with the new array layout & `DOUBLE = 8` (10 + 8 = 18)!
+    fs::write(
+        dir.join("cfg.zil"),
+        r#"
+const BASE: usize = 4
+pub const DOUBLE: usize = BASE * 2
+pub struct FixedBuf { pub slots: [i64; BASE] }
+pub fn make_buf(v: i64) -> FixedBuf {
+    return FixedBuf { slots: [v, v + 1, v + 2, v + 3] }
+}
+"#,
+    )
+    .expect("edit cfg.zil private const");
+
+    let rep2 = zil_driver::compile_path(&main_path, &opts);
+    assert_eq!(
+        rep2.status,
+        ResultCategory::Success,
+        "rebuild after private const change: {:?}",
+        rep2.diagnostics
+    );
+    assert_eq!(rep2.verification_runs, 1);
+    assert_eq!(
+        rep2.reused_typeck_fns, 0,
+        "dependent main.zil must NOT reuse stale typeck/IR when private const changes"
+    );
+    assert_eq!(
+        Command::new(&exe_path).status().expect("run 2").code(),
+        Some(18)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn private_helper_adding_task_yield_invalidates_transitive_defer_caller() {
+    let dir = temp_dir("priv-suspend");
+    let sem_cache = dir.join("sem-cache");
+
+    // 3-module chain: main (defer { mid.call_api() }) -> mid -> leaf (pub api -> priv helper).
+    fs::write(
+        dir.join("leaf.zil"),
+        r#"
+fn priv_helper(x: i64) -> i64 {
+    return x + 1
+}
+pub fn api(x: i64) -> i64 {
+    return priv_helper(x)
+}
+"#,
+    )
+    .expect("write leaf.zil");
+
+    fs::write(
+        dir.join("mid.zil"),
+        r#"
+import leaf
+pub fn call_api(x: i64) -> i64 {
+    return leaf.api(x)
+}
+"#,
+    )
+    .expect("write mid.zil");
+
+    let main_path = dir.join("main.zil");
+    fs::write(
+        &main_path,
+        r#"
+import mid
+fn main() -> i32 {
+    defer {
+        let _ = mid.call_api(5)
+    }
+    return 0
+}
+"#,
+    )
+    .expect("write main.zil");
+
+    let opts = CompileOptions {
+        stop_after: Stage::Verify,
+        semantic_cache: Some(sem_cache.clone()),
+        ..Default::default()
+    };
+
+    let mut session = CompilationSession::with_capacity(64);
+    let rep1 = session.compile_path(&main_path, &opts);
+    assert_eq!(
+        rep1.status,
+        ResultCategory::Success,
+        "initial non-suspending build must succeed: {:?}",
+        rep1.diagnostics
+    );
+    assert_eq!(rep1.verification_runs, 1);
+
+    // Add `task_yield()` inside leaf's PRIVATE helper WITHOUT touching leaf.pub api's signature or body!
+    // Both `mid` and `main` MUST invalidate and `main`'s `defer { mid.call_api(5) }` MUST be rejected!
+    fs::write(
+        dir.join("leaf.zil"),
+        r#"
+fn priv_helper(x: i64) -> i64 {
+    task_yield()
+    return x + 1
+}
+pub fn api(x: i64) -> i64 {
+    return priv_helper(x)
+}
+"#,
+    )
+    .expect("edit leaf.zil private helper with task_yield");
+
+    // Test both resident session AND fresh CLI session reading disk baseline!
+    let rep_res = session.compile_path(&main_path, &opts);
+    assert_eq!(
+        rep_res.status,
+        ResultCategory::SafeReject,
+        "resident session must reject defer calling transitively suspending private helper"
+    );
+    assert_eq!(rep_res.phase, Phase::Types);
+
+    let rep_cli = zil_driver::compile_path(&main_path, &opts);
+    assert_eq!(
+        rep_cli.status,
+        ResultCategory::SafeReject,
+        "fresh CLI session with disk baseline must reject defer calling transitively suspending private helper"
+    );
+    assert_eq!(rep_cli.phase, Phase::Types);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn incremental_edit_binary_matches_fresh_build_across_edits() {
+    let dir = temp_dir("inc-vs-fresh");
+    let main_path = write_dag_fixture(&dir);
+    let sem_cache = dir.join("sem-cache");
+    let obj_cache = dir.join("obj-cache");
+    let inc_exe = dir.join(format!("app_inc{}", std::env::consts::EXE_SUFFIX));
+    let fresh_exe = dir.join(format!("app_fresh{}", std::env::consts::EXE_SUFFIX));
+
+    let inc_opts = CompileOptions {
+        stop_after: Stage::Build,
+        output: Some(inc_exe.clone()),
+        semantic_cache: Some(sem_cache.clone()),
+        object_cache: Some(obj_cache.clone()),
+        ..Default::default()
+    };
+    let fresh_opts = CompileOptions {
+        stop_after: Stage::Build,
+        output: Some(fresh_exe.clone()),
+        ..Default::default()
+    };
+
+    // Edit sequence: cold -> private leaf edit -> private mid edit -> public signature edit.
+    let edits: Vec<(&str, &str)> = vec![
+        ("", ""),
+        (
+            "feat_b.zil",
+            r#"
+import svc_b
+fn helper_b(x: i64) -> i64 {
+    return x + 7
+}
+pub fn eval_b(x: i64) -> i64 {
+    return svc_b.run_b(helper_b(x))
+}
+"#,
+        ),
+        (
+            "svc_a.zil",
+            r#"
+import core
+fn priv_a(x: i64) -> i64 {
+    return x + 9
+}
+pub fn run_a(x: i64) -> i64 {
+    let d = core.make_core(priv_a(x))
+    return core.score_core(d)
+}
+"#,
+        ),
+    ];
+
+    for (idx, (file, content)) in edits.iter().enumerate() {
+        if !file.is_empty() {
+            fs::write(dir.join(file), content).expect("apply edit");
+        }
+        let r_inc = zil_driver::compile_path(&main_path, &inc_opts);
+        assert_eq!(
+            r_inc.status,
+            ResultCategory::Success,
+            "inc edit {idx}: {:?}",
+            r_inc.diagnostics
+        );
+        assert_eq!(r_inc.verification_runs, 1);
+
+        let r_fresh = zil_driver::compile_path(&main_path, &fresh_opts);
+        assert_eq!(
+            r_fresh.status,
+            ResultCategory::Success,
+            "fresh edit {idx}: {:?}",
+            r_fresh.diagnostics
+        );
+
+        let out_inc = Command::new(&inc_exe).output().expect("run inc");
+        let out_fresh = Command::new(&fresh_exe).output().expect("run fresh");
+        assert_eq!(
+            out_inc.status.code(),
+            out_fresh.status.code(),
+            "edit {idx}: incremental exit code diverged from fresh build"
+        );
+        assert_eq!(
+            out_inc.stdout, out_fresh.stdout,
+            "edit {idx}: incremental stdout diverged from fresh build"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

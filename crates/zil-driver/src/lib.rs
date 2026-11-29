@@ -1047,7 +1047,9 @@ impl CompilationSession {
                 imports: imps.as_slice(),
             })
             .collect();
-        let mut ct_meter = zil_check::ct_original::CtVerificationMeter::new(1_000_000);
+        let mut ct_meter = zil_check::ct_original::CtVerificationMeter::new(
+            options.limits.max_analysis_steps as u64,
+        );
         if let Err(ct_diags) = zil_check::ct_original::verify_ct_original_definitions(
             &ct_mods,
             &[],
@@ -1097,10 +1099,17 @@ impl CompilationSession {
                         .map(|(m, sm, c)| (Vec::new(), m, sm, c))
                 })
             });
+            let analysis_steps = options.limits.max_analysis_steps as u64;
             if let Some((cand_deps, cand_mod, cand_smap, cand_cert)) = candidate {
                 let fidelity_ok = check_fidelity(&cand_mod, &cand_smap, &ast_refs).is_ok();
                 if fidelity_ok {
-                    match check_module(cand_mod, &cand_cert, CheckBudget { steps: 1_000_000 }) {
+                    match check_module(
+                        cand_mod,
+                        &cand_cert,
+                        CheckBudget {
+                            steps: analysis_steps,
+                        },
+                    ) {
                         Ok(v) => {
                             let fn_cnt = v.module().functions.len();
                             report.reused_typeck_fns = fn_cnt;
@@ -1234,6 +1243,10 @@ impl CompilationSession {
                 })
             };
 
+            let typeck_limits = TypeckLimits {
+                instances: options.limits.max_functions,
+            };
+            let analysis_steps = options.limits.max_analysis_steps as u64;
             let mut used_incremental = false;
             let mut lowered =
                 if let Some((ref base_recs, ref base_mod, ref base_smap, ref base_cert)) = baseline
@@ -1243,7 +1256,7 @@ impl CompilationSession {
                     if !reusable.is_empty() {
                         match zil_typeck::lower_program_incremental(
                             &mod_inputs,
-                            TypeckLimits::default(),
+                            typeck_limits,
                             Some(&mut ct),
                             Some(zil_typeck::IncrementalBaseline {
                                 prev_module: base_mod,
@@ -1267,11 +1280,7 @@ impl CompilationSession {
                                         inc_scope_key,
                                     );
                                 }
-                                match lower_program(
-                                    &mod_inputs,
-                                    TypeckLimits::default(),
-                                    Some(&mut ct),
-                                ) {
+                                match lower_program(&mod_inputs, typeck_limits, Some(&mut ct)) {
                                     Ok(l) => l,
                                     Err(diags) => {
                                         report.phase = Phase::Types;
@@ -1284,7 +1293,7 @@ impl CompilationSession {
                             }
                         }
                     } else {
-                        match lower_program(&mod_inputs, TypeckLimits::default(), Some(&mut ct)) {
+                        match lower_program(&mod_inputs, typeck_limits, Some(&mut ct)) {
                             Ok(l) => l,
                             Err(diags) => {
                                 report.phase = Phase::Types;
@@ -1296,7 +1305,7 @@ impl CompilationSession {
                         }
                     }
                 } else {
-                    match lower_program(&mod_inputs, TypeckLimits::default(), Some(&mut ct)) {
+                    match lower_program(&mod_inputs, typeck_limits, Some(&mut ct)) {
                         Ok(l) => l,
                         Err(diags) => {
                             report.phase = Phase::Types;
@@ -1325,17 +1334,16 @@ impl CompilationSession {
                     if let Some(dir) = options.semantic_cache.as_deref() {
                         semantic_cache::remove_disk_incremental_baseline(dir, inc_scope_key);
                     }
-                    lowered =
-                        match lower_program(&mod_inputs, TypeckLimits::default(), Some(&mut ct)) {
-                            Ok(l) => l,
-                            Err(diags) => {
-                                report.phase = Phase::Types;
-                                report.status = highest_category(&diags);
-                                report.diagnostics = diags;
-                                report.seconds = start.elapsed().as_secs_f64();
-                                return report;
-                            }
-                        };
+                    lowered = match lower_program(&mod_inputs, typeck_limits, Some(&mut ct)) {
+                        Ok(l) => l,
+                        Err(diags) => {
+                            report.phase = Phase::Types;
+                            report.status = highest_category(&diags);
+                            report.diagnostics = diags;
+                            report.seconds = start.elapsed().as_secs_f64();
+                            return report;
+                        }
+                    };
                     if let Err(e2) = check_fidelity(&lowered.module, &lowered.source_map, &ast_refs)
                     {
                         report.phase = Phase::Verify;
@@ -1377,7 +1385,9 @@ impl CompilationSession {
 
             let (mut cert, mut cert_hits) = match zil_solve::solve_module_with_prebuilt_and_cache(
                 &lowered.module,
-                SolveBudget { steps: 1_000_000 },
+                SolveBudget {
+                    steps: analysis_steps,
+                },
                 &lowered.reused_certs,
                 if use_cert_cache {
                     Some(&cert_cache)
@@ -1395,11 +1405,7 @@ impl CompilationSession {
                         if let Some(dir) = options.semantic_cache.as_deref() {
                             semantic_cache::remove_disk_incremental_baseline(dir, inc_scope_key);
                         }
-                        lowered = match lower_program(
-                            &mod_inputs,
-                            TypeckLimits::default(),
-                            Some(&mut ct),
-                        ) {
+                        lowered = match lower_program(&mod_inputs, typeck_limits, Some(&mut ct)) {
                             Ok(l) => l,
                             Err(diags) => {
                                 report.phase = Phase::Types;
@@ -1409,7 +1415,12 @@ impl CompilationSession {
                                 return report;
                             }
                         };
-                        match solve_module(&lowered.module, SolveBudget { steps: 1_000_000 }) {
+                        match solve_module(
+                            &lowered.module,
+                            SolveBudget {
+                                steps: analysis_steps,
+                            },
+                        ) {
                             Ok(fresh_cert) => (fresh_cert, 0),
                             Err(se) => {
                                 report.phase = Phase::Analyze;
@@ -1453,93 +1464,101 @@ impl CompilationSession {
             } else {
                 None
             };
-            let verified =
-                match check_module(lowered.module, &cert, CheckBudget { steps: 1_000_000 }) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        if let Some(fallback_mod) = lowered_for_fallback {
-                            cert_cache.purge_all();
-                            let fresh_mod = if used_incremental {
-                                self.semantic_snapshots
-                                    .retain(|s| s.scope_key != inc_scope_key);
-                                if let Some(dir) = options.semantic_cache.as_deref() {
-                                    semantic_cache::remove_disk_incremental_baseline(
-                                        dir,
-                                        inc_scope_key,
-                                    );
+            let verified = match check_module(
+                lowered.module,
+                &cert,
+                CheckBudget {
+                    steps: analysis_steps,
+                },
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    if let Some(fallback_mod) = lowered_for_fallback {
+                        cert_cache.purge_all();
+                        let fresh_mod = if used_incremental {
+                            self.semantic_snapshots
+                                .retain(|s| s.scope_key != inc_scope_key);
+                            if let Some(dir) = options.semantic_cache.as_deref() {
+                                semantic_cache::remove_disk_incremental_baseline(
+                                    dir,
+                                    inc_scope_key,
+                                );
+                            }
+                            match lower_program(&mod_inputs, typeck_limits, Some(&mut ct)) {
+                                Ok(l) => {
+                                    lowered.source_map = l.source_map;
+                                    lowered.reused_fns = 0;
+                                    l.module
                                 }
-                                match lower_program(
-                                    &mod_inputs,
-                                    TypeckLimits::default(),
-                                    Some(&mut ct),
-                                ) {
-                                    Ok(l) => {
-                                        lowered.source_map = l.source_map;
-                                        lowered.reused_fns = 0;
-                                        l.module
-                                    }
-                                    Err(diags) => {
-                                        report.phase = Phase::Types;
-                                        report.status = highest_category(&diags);
-                                        report.diagnostics = diags;
-                                        report.seconds = start.elapsed().as_secs_f64();
-                                        return report;
-                                    }
-                                }
-                            } else {
-                                fallback_mod
-                            };
-                            cert_hits = 0;
-                            match solve_module(&fresh_mod, SolveBudget { steps: 1_000_000 }) {
-                                Ok(fresh_cert) => {
-                                    cert = fresh_cert;
-                                    match check_module(
-                                        fresh_mod,
-                                        &cert,
-                                        CheckBudget { steps: 1_000_000 },
-                                    ) {
-                                        Ok(v) => v,
-                                        Err(e2) => {
-                                            report.phase = Phase::Verify;
-                                            report.status = ResultCategory::SafeReject;
-                                            report.diagnostics.push(Diagnostic::error(
-                                                Phase::Verify,
-                                                "E-SAFETY-CHECK",
-                                                None,
-                                                format!("checker rejected: {e2:?}"),
-                                            ));
-                                            report.seconds = start.elapsed().as_secs_f64();
-                                            return report;
-                                        }
-                                    }
-                                }
-                                Err(se) => {
-                                    report.phase = Phase::Analyze;
-                                    report.status = ResultCategory::SafeReject;
-                                    report.diagnostics.push(Diagnostic::error(
-                                        Phase::Analyze,
-                                        "E-SAFETY-SOLVE",
-                                        None,
-                                        format!("solver rejected: {se:?}"),
-                                    ));
+                                Err(diags) => {
+                                    report.phase = Phase::Types;
+                                    report.status = highest_category(&diags);
+                                    report.diagnostics = diags;
                                     report.seconds = start.elapsed().as_secs_f64();
                                     return report;
                                 }
                             }
                         } else {
-                            report.phase = Phase::Verify;
-                            report.status = ResultCategory::SafeReject;
-                            report.diagnostics.push(Diagnostic::error(
-                                Phase::Verify,
-                                "E-SAFETY-CHECK",
-                                None,
-                                format!("checker rejected: {e:?}"),
-                            ));
-                            report.seconds = start.elapsed().as_secs_f64();
-                            return report;
+                            fallback_mod
+                        };
+                        cert_hits = 0;
+                        match solve_module(
+                            &fresh_mod,
+                            SolveBudget {
+                                steps: analysis_steps,
+                            },
+                        ) {
+                            Ok(fresh_cert) => {
+                                cert = fresh_cert;
+                                match check_module(
+                                    fresh_mod,
+                                    &cert,
+                                    CheckBudget {
+                                        steps: analysis_steps,
+                                    },
+                                ) {
+                                    Ok(v) => v,
+                                    Err(e2) => {
+                                        report.phase = Phase::Verify;
+                                        report.status = ResultCategory::SafeReject;
+                                        report.diagnostics.push(Diagnostic::error(
+                                            Phase::Verify,
+                                            "E-SAFETY-CHECK",
+                                            None,
+                                            format!("checker rejected: {e2:?}"),
+                                        ));
+                                        report.seconds = start.elapsed().as_secs_f64();
+                                        return report;
+                                    }
+                                }
+                            }
+                            Err(se) => {
+                                report.phase = Phase::Analyze;
+                                report.status = ResultCategory::SafeReject;
+                                report.diagnostics.push(Diagnostic::error(
+                                    Phase::Analyze,
+                                    "E-SAFETY-SOLVE",
+                                    None,
+                                    format!("solver rejected: {se:?}"),
+                                ));
+                                report.seconds = start.elapsed().as_secs_f64();
+                                return report;
+                            }
                         }
+                    } else {
+                        report.phase = Phase::Verify;
+                        report.status = ResultCategory::SafeReject;
+                        report.diagnostics.push(Diagnostic::error(
+                            Phase::Verify,
+                            "E-SAFETY-CHECK",
+                            None,
+                            format!("checker rejected: {e:?}"),
+                        ));
+                        report.seconds = start.elapsed().as_secs_f64();
+                        return report;
                     }
-                };
+                }
+            };
 
             report.reused_typeck_fns = lowered.reused_fns;
             report.total_typeck_fns = lowered.total_root_fns;

@@ -110,6 +110,37 @@ jobs:
               --evict-mods "${{ inputs.disk_mods }}" \
               --evict-budgets "${{ inputs.evict_budgets }}" \
               --json-out "$OUT/disk_and_lru.json"
+
+            python3 tools/bench_scale_and_disk.py \
+              --zil "$ZIL_BIN" \
+              --llvm-dir "$HOME/.cache/zil-llvm/23.1.4" \
+              --opt O0 \
+              --samples "${{ inputs.samples }}" \
+              --skip-scale \
+              --skip-disk \
+              --with-llm-edits \
+              --llm-mods 500 \
+              --llm-rounds 100 \
+              --with-mega-dag \
+              --mega-mods 5000 \
+              --with-complex-semantics \
+              --complex-mods 80 \
+              --with-cargo-workspace \
+              --cargo-mods 400 \
+              --json-out "$OUT/p11_extended_o0.json"
+
+            python3 tools/bench_scale_and_disk.py \
+              --zil "$ZIL_BIN" \
+              --llvm-dir "$HOME/.cache/zil-llvm/23.1.4" \
+              --opt O2 \
+              --samples "${{ inputs.samples }}" \
+              --skip-scale \
+              --skip-disk \
+              --with-complex-semantics \
+              --complex-mods 80 \
+              --with-cargo-workspace \
+              --cargo-mods 400 \
+              --json-out "$OUT/p11_extended_o2.json"
           } | tee "$OUT/benchmark.log"
       - name: Upload raw benchmark JSON artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

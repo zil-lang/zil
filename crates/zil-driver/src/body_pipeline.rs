@@ -232,12 +232,14 @@ pub fn verify_body_program(sources: &[(&str, &str)]) -> Result<VerifiedModule, B
             imports: imps.as_slice(),
         })
         .collect();
-    let mut ct_meter = zil_check::ct_original::CtVerificationMeter::new(1_000_000);
+    let ct_limits = zil_base::Limits::default();
+    let mut ct_meter =
+        zil_check::ct_original::CtVerificationMeter::new(ct_limits.max_analysis_steps as u64);
     zil_check::ct_original::verify_ct_original_definitions(
         &ct_mods,
         &[],
         &zil_base::TargetProfile::host_llvm(),
-        &zil_base::Limits::default(),
+        &ct_limits,
         &mut ct_meter,
     )
     .map_err(|diags| BodyCompileError {

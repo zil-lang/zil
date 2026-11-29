@@ -21,7 +21,7 @@ use crate::ModuleInput;
 use crate::build::Mono;
 use crate::items::FnRoleSpec;
 use crate::thir::FnRef;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use zil_base::{Fingerprint, FingerprintBuilder, Span};
 use zil_ir::body::{
     AdtDef, AdtId, AggregateKind, ArgsId, Block, BlockInvariant, Body, Callee, Certificate,
@@ -51,7 +51,8 @@ pub struct IncrementalBaseline<'b> {
     pub reusable_modules: &'b HashSet<usize>,
 }
 
-/// Computes per-module export-signature and transitive dependency fingerprints.
+/// Computes per-module export-signature and transitive dependency fingerprints
+/// in strictly linear `O(V + E)` time via iterative Tarjan SCC condensation.
 ///
 /// `source_texts[i]` is the raw UTF-8 text for `modules[i]` (used to slice exact
 /// span-offset-invariant bytes for exported generic/CT/const expressions).
@@ -64,58 +65,188 @@ pub fn compute_module_dep_records(
     import_edges: &[Vec<usize>],
 ) -> Vec<ModuleDepRecord> {
     let n = modules.len();
+    let mut suspend_summaries = Vec::with_capacity(n);
     let mut export_fps = Vec::with_capacity(n);
     let mut has_comptimes = Vec::with_capacity(n);
 
     for (i, m) in modules.iter().enumerate() {
         let src = source_texts.get(i).copied().unwrap_or("");
-        export_fps.push(module_export_signature_fp(&m.path, m.ast, src));
+        let susp = compute_module_suspend_summary(m.ast, src);
+        export_fps.push(module_export_signature_fp_with_suspend(
+            &m.path, m.ast, src, &susp,
+        ));
+        suspend_summaries.push(susp);
         has_comptimes.push(module_has_comptime(m.ast));
     }
 
-    let global_coherence = global_coherence_fp(modules, source_texts);
+    let global_coherence = global_coherence_fp(modules, source_texts, &suspend_summaries);
 
-    let mut records = Vec::with_capacity(n);
-    let mut visited = vec![false; n];
-    let mut queue = VecDeque::new();
-    let mut deps = Vec::new();
+    // 1. Iterative Tarjan's SCC algorithm: stack-safe on 10k+ deep chains, O(V + E).
+    //    Tarjan emits SCCs in reverse topological order (sink SCCs first).
+    struct TarjanFrame {
+        v: usize,
+        edge_idx: usize,
+    }
+    let mut index_counter = 0usize;
+    let mut indices = vec![usize::MAX; n];
+    let mut lowlink = vec![0usize; n];
+    let mut on_stack = vec![false; n];
+    let mut tarjan_stack = Vec::with_capacity(n);
+    let mut call_stack: Vec<TarjanFrame> = Vec::new();
+    let mut sccs: Vec<Vec<usize>> = Vec::new();
+    let mut scc_of = vec![0usize; n];
 
-    for i in 0..n {
-        visited.fill(false);
-        queue.clear();
-        deps.clear();
-        visited[i] = true;
-        if let Some(edges) = import_edges.get(i) {
-            for &to in edges {
-                if to < n && !visited[to] {
-                    visited[to] = true;
-                    queue.push_back(to);
+    for start in 0..n {
+        if indices[start] != usize::MAX {
+            continue;
+        }
+        indices[start] = index_counter;
+        lowlink[start] = index_counter;
+        index_counter += 1;
+        tarjan_stack.push(start);
+        on_stack[start] = true;
+        call_stack.push(TarjanFrame {
+            v: start,
+            edge_idx: 0,
+        });
+
+        while let Some(frame) = call_stack.last_mut() {
+            let v = frame.v;
+            let edges = import_edges.get(v).map(Vec::as_slice).unwrap_or(&[]);
+            if frame.edge_idx < edges.len() {
+                let w = edges[frame.edge_idx];
+                frame.edge_idx += 1;
+                if w >= n {
+                    continue;
+                }
+                if indices[w] == usize::MAX {
+                    indices[w] = index_counter;
+                    lowlink[w] = index_counter;
+                    index_counter += 1;
+                    tarjan_stack.push(w);
+                    on_stack[w] = true;
+                    call_stack.push(TarjanFrame { v: w, edge_idx: 0 });
+                } else if on_stack[w] {
+                    lowlink[v] = lowlink[v].min(indices[w]);
+                }
+            } else {
+                call_stack.pop();
+                if let Some(parent) = call_stack.last() {
+                    lowlink[parent.v] = lowlink[parent.v].min(lowlink[v]);
+                }
+                if lowlink[v] == indices[v] {
+                    let scc_id = sccs.len();
+                    let mut members = Vec::new();
+                    while let Some(w) = tarjan_stack.pop() {
+                        on_stack[w] = false;
+                        scc_of[w] = scc_id;
+                        members.push(w);
+                        if w == v {
+                            break;
+                        }
+                    }
+                    sccs.push(members);
                 }
             }
         }
-        while let Some(cur) = queue.pop_front() {
-            deps.push(cur);
-            if let Some(edges) = import_edges.get(cur) {
-                for &to in edges {
-                    if to < n && !visited[to] {
-                        visited[to] = true;
-                        queue.push_back(to);
+    }
+
+    // 2. Bottom-up condensed DAG memoization: every outgoing child SCC has a
+    //    strictly smaller SCC id and is already hashed.
+    let num_sccs = sccs.len();
+    let mut scc_min_path: Vec<&str> = vec![""; num_sccs];
+    let mut scc_export_fp: Vec<Fingerprint> = vec![Fingerprint::ZERO; num_sccs];
+    let mut scc_text_fp: Vec<Fingerprint> = vec![Fingerprint::ZERO; num_sccs];
+    let mut child_sccs: Vec<usize> = Vec::new();
+
+    for scc_id in 0..num_sccs {
+        sccs[scc_id].sort_by(|&a, &b| modules[a].path.cmp(&modules[b].path));
+        if let Some(&first) = sccs[scc_id].first() {
+            scc_min_path[scc_id] = modules[first].path.as_str();
+        }
+
+        child_sccs.clear();
+        for &u in &sccs[scc_id] {
+            if let Some(edges) = import_edges.get(u) {
+                for &v in edges {
+                    if v < n {
+                        let child = scc_of[v];
+                        if child != scc_id {
+                            child_sccs.push(child);
+                        }
                     }
                 }
             }
         }
-        deps.sort_by(|&a, &b| modules[a].path.cmp(&modules[b].path));
+        child_sccs.sort_by(|&a, &b| scc_min_path[a].cmp(scc_min_path[b]));
+        child_sccs.dedup();
+
+        let mut he = FingerprintBuilder::new();
+        he.update(b"zil-scc-export-v2\0");
+        he.update(&(sccs[scc_id].len() as u64).to_le_bytes());
+        for &u in &sccs[scc_id] {
+            hash_str(&mut he, &modules[u].path);
+            he.update(&export_fps[u].0);
+        }
+        he.update(&(child_sccs.len() as u64).to_le_bytes());
+        for &c in &child_sccs {
+            he.update(&scc_export_fp[c].0);
+        }
+        scc_export_fp[scc_id] = he.digest();
+
+        let mut ht = FingerprintBuilder::new();
+        ht.update(b"zil-scc-text-v2\0");
+        ht.update(&(sccs[scc_id].len() as u64).to_le_bytes());
+        for &u in &sccs[scc_id] {
+            hash_str(&mut ht, &modules[u].path);
+            ht.update(&text_fps[u].0);
+        }
+        ht.update(&(child_sccs.len() as u64).to_le_bytes());
+        for &c in &child_sccs {
+            ht.update(&scc_text_fp[c].0);
+        }
+        scc_text_fp[scc_id] = ht.digest();
+    }
+
+    // 3. Per-module dep_iface_fp combines global coherence, sorted direct imports
+    //    (each carrying its entire transitive SCC export digest), and if the module
+    //    belongs to a cycle (SCC size > 1), its own SCC export digest.
+    let mut records = Vec::with_capacity(n);
+    let mut direct_imports: Vec<usize> = Vec::new();
+    for i in 0..n {
+        direct_imports.clear();
+        if let Some(edges) = import_edges.get(i) {
+            for &d in edges {
+                if d < n && d != i {
+                    direct_imports.push(d);
+                }
+            }
+        }
+        direct_imports.sort_by(|&a, &b| modules[a].path.cmp(&modules[b].path));
+        direct_imports.dedup();
 
         let mut h = FingerprintBuilder::new();
-        h.update(b"zil-mod-dep-v1\0");
+        h.update(b"zil-mod-dep-v2\0");
         h.update(&global_coherence.0);
-        h.update(&(deps.len() as u64).to_le_bytes());
-        for &d in &deps {
-            h.update(modules[d].path.as_bytes());
-            h.update(b"\0");
+        let my_scc = scc_of[i];
+        if sccs[my_scc].len() > 1 {
+            h.update(b"CYC");
+            h.update(&scc_export_fp[my_scc].0);
+            if has_comptimes[i] {
+                h.update(&scc_text_fp[my_scc].0);
+            }
+        } else {
+            h.update(b"DAG");
+        }
+        h.update(&(direct_imports.len() as u64).to_le_bytes());
+        for &d in &direct_imports {
+            hash_str(&mut h, &modules[d].path);
             h.update(&export_fps[d].0);
+            let dscc = scc_of[d];
+            h.update(&scc_export_fp[dscc].0);
             if has_comptimes[i] {
                 h.update(&text_fps[d].0);
+                h.update(&scc_text_fp[dscc].0);
             }
         }
 
@@ -490,6 +621,142 @@ fn hash_contracts(h: &mut FingerprintBuilder, clauses: &[ast::ContractClause], s
     }
 }
 
+/// Intra-module conservative transitive suspend reachability summary.
+///
+/// Keyed by AST function node pointer (`*const ast::Function as usize`) valid
+/// for the lifetime of `&ast::Module`. If any function or private helper in the
+/// module invokes `task_yield`/`suspend`, reachability is propagated backward
+/// across all intra-module function/method identifier references to a fixpoint.
+#[derive(Default)]
+struct ModuleSuspendSummary {
+    suspending_fns: HashSet<usize>,
+}
+
+impl ModuleSuspendSummary {
+    fn may_suspend(&self, f: &ast::Function) -> bool {
+        self.suspending_fns
+            .contains(&(f as *const ast::Function as usize))
+    }
+}
+
+fn fn_body_text<'a>(f: &ast::Function, src: &'a str) -> &'a str {
+    match &f.body {
+        ast::FunctionBody::Block(b) => src.get(b.span.start..b.span.end).unwrap_or(""),
+        ast::FunctionBody::Expression(e) => src.get(e.span.start..e.span.end).unwrap_or(""),
+        ast::FunctionBody::Declaration => "",
+    }
+}
+
+fn collect_body_idents<'a>(body: &'a str, out: &mut HashSet<&'a str>) {
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            out.insert(&body[start..i]);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn compute_module_suspend_summary(ast_mod: &ast::Module, src: &str) -> ModuleSuspendSummary {
+    // Fast path: if the module source contains neither `task_yield` nor `suspend`,
+    // no function in this module can directly suspend.
+    if !src.contains("task_yield") && !src.contains("suspend") {
+        return ModuleSuspendSummary::default();
+    }
+
+    let mut fns: Vec<&ast::Function> = Vec::new();
+    for item in &ast_mod.items {
+        match &item.kind {
+            ast::ItemKind::Function(f) => fns.push(f),
+            ast::ItemKind::Aggregate(agg) => {
+                for m in &agg.methods {
+                    if let ast::ItemKind::Function(f) = &m.kind {
+                        fns.push(f);
+                    }
+                }
+            }
+            ast::ItemKind::Impl(imp) => {
+                for m in &imp.members {
+                    if let ast::ItemKind::Function(f) = &m.kind {
+                        fns.push(f);
+                    }
+                }
+            }
+            ast::ItemKind::Trait(tr) => {
+                for m in &tr.members {
+                    if let ast::ItemKind::Function(f) = &m.kind {
+                        fns.push(f);
+                    }
+                }
+            }
+            ast::ItemKind::Import(_)
+            | ast::ItemKind::Enum(_)
+            | ast::ItemKind::TypeAlias(_)
+            | ast::ItemKind::Const(_)
+            | ast::ItemKind::Extern { .. }
+            | ast::ItemKind::Meta(_) => {}
+        }
+    }
+
+    let count = fns.len();
+    let mut by_name: HashMap<&str, Vec<usize>> = HashMap::with_capacity(count);
+    for (idx, f) in fns.iter().enumerate() {
+        by_name.entry(f.name.as_str()).or_default().push(idx);
+    }
+
+    let mut may_suspend = vec![false; count];
+    let mut worklist: Vec<usize> = Vec::new();
+    let mut callers_of: Vec<Vec<usize>> = vec![Vec::new(); count];
+    let mut idents: HashSet<&str> = HashSet::new();
+
+    for (caller_idx, f) in fns.iter().enumerate() {
+        let body = fn_body_text(f, src);
+        if body.is_empty() {
+            continue;
+        }
+        if body.contains("task_yield") || body.contains("suspend") {
+            may_suspend[caller_idx] = true;
+            worklist.push(caller_idx);
+        }
+        idents.clear();
+        collect_body_idents(body, &mut idents);
+        for ident in &idents {
+            if let Some(callees) = by_name.get(ident) {
+                for &callee_idx in callees {
+                    if callee_idx != caller_idx {
+                        callers_of[callee_idx].push(caller_idx);
+                    }
+                }
+            }
+        }
+    }
+
+    while let Some(callee_idx) = worklist.pop() {
+        for &caller_idx in &callers_of[callee_idx] {
+            if !may_suspend[caller_idx] {
+                may_suspend[caller_idx] = true;
+                worklist.push(caller_idx);
+            }
+        }
+    }
+
+    let mut suspending_fns = HashSet::new();
+    for (idx, f) in fns.iter().enumerate() {
+        if may_suspend[idx] {
+            suspending_fns.insert((*f) as *const ast::Function as usize);
+        }
+    }
+    ModuleSuspendSummary { suspending_fns }
+}
+
 fn hash_fn_signature(
     h: &mut FingerprintBuilder,
     f: &ast::Function,
@@ -497,6 +764,7 @@ fn hash_fn_signature(
     attrs: &[ast::Attribute],
     src: &str,
     include_body: bool,
+    susp: &ModuleSuspendSummary,
 ) {
     h.update(b"FN");
     h.update(&[u8::from(public)]);
@@ -518,16 +786,8 @@ fn hash_fn_signature(
     }
     hash_bound_clauses(h, &f.where_clause, src);
     hash_contracts(h, &f.contract, src);
-    // Conservative suspend bit: if a pub fn's body mentions suspend/yield, mark it.
-    let body_has_suspend = match &f.body {
-        ast::FunctionBody::Block(b) => src
-            .get(b.span.start..b.span.end)
-            .is_some_and(|s| s.contains("suspend") || s.contains("task_yield")),
-        ast::FunctionBody::Expression(e) => src
-            .get(e.span.start..e.span.end)
-            .is_some_and(|s| s.contains("suspend") || s.contains("task_yield")),
-        ast::FunctionBody::Declaration => false,
-    };
+    // Conservative transitive suspend bit (covers private intra-module helpers too).
+    let body_has_suspend = susp.may_suspend(f);
     h.update(&[u8::from(body_has_suspend)]);
     if include_body {
         match &f.body {
@@ -563,6 +823,7 @@ fn hash_aggregate(
     public: bool,
     attrs: &[ast::Attribute],
     src: &str,
+    susp: &ModuleSuspendSummary,
 ) {
     h.update(b"AGG");
     h.update(&[
@@ -585,7 +846,7 @@ fn hash_aggregate(
         if let ast::ItemKind::Function(f) = &m.kind {
             let inc_body =
                 !agg.generics.is_empty() || !f.generics.is_empty() || fn_is_ct_type_ast(f);
-            hash_fn_signature(h, f, m.public, &m.attributes, src, inc_body);
+            hash_fn_signature(h, f, m.public, &m.attributes, src, inc_body, susp);
         }
     }
 }
@@ -633,6 +894,7 @@ fn hash_trait(
     public: bool,
     attrs: &[ast::Attribute],
     src: &str,
+    susp: &ModuleSuspendSummary,
 ) {
     h.update(b"TR");
     h.update(&[u8::from(public)]);
@@ -648,7 +910,7 @@ fn hash_trait(
         match &m.kind {
             ast::ItemKind::Function(f) => {
                 // Default method bodies affect callers/implementors, so include body.
-                hash_fn_signature(h, f, m.public, &m.attributes, src, true);
+                hash_fn_signature(h, f, m.public, &m.attributes, src, true, susp);
             }
             ast::ItemKind::TypeAlias(ta) => {
                 h.update(b"TA");
@@ -692,6 +954,7 @@ fn hash_impl(
     imp: &ast::ImplBlock,
     attrs: &[ast::Attribute],
     src: &str,
+    susp: &ModuleSuspendSummary,
 ) {
     h.update(b"IMP");
     hash_attrs(h, attrs, src);
@@ -717,7 +980,7 @@ fn hash_impl(
             ast::ItemKind::Function(f) => {
                 let inc_body =
                     !imp.generics.is_empty() || !f.generics.is_empty() || fn_is_ct_type_ast(f);
-                hash_fn_signature(h, f, m.public, &m.attributes, src, inc_body);
+                hash_fn_signature(h, f, m.public, &m.attributes, src, inc_body, susp);
             }
             ast::ItemKind::TypeAlias(ta) => {
                 h.update(b"ITA");
@@ -755,8 +1018,18 @@ pub fn module_export_signature_fp(
     ast_mod: &ast::Module,
     src: &str,
 ) -> Fingerprint {
+    let susp = compute_module_suspend_summary(ast_mod, src);
+    module_export_signature_fp_with_suspend(logical_path, ast_mod, src, &susp)
+}
+
+fn module_export_signature_fp_with_suspend(
+    logical_path: &str,
+    ast_mod: &ast::Module,
+    src: &str,
+    susp: &ModuleSuspendSummary,
+) -> Fingerprint {
     let mut h = FingerprintBuilder::new();
-    h.update(b"zil-mod-export-v1\0");
+    h.update(b"zil-mod-export-v2\0");
     hash_str(&mut h, logical_path);
 
     for item in &ast_mod.items {
@@ -774,24 +1047,34 @@ pub fn module_export_signature_fp(
             }
             ast::ItemKind::Function(f) => {
                 if !item.public {
-                    // Private non-exported function: does NOT affect other modules' exports!
+                    // Private non-exported function: its body does NOT affect other modules'
+                    // exports directly; any transitive suspend effect is already reflected in
+                    // exported callers via `susp`.
                     continue;
                 }
                 let inc_body = !f.generics.is_empty() || fn_is_ct_type_ast(f);
-                hash_fn_signature(&mut h, f, item.public, &item.attributes, src, inc_body);
+                hash_fn_signature(
+                    &mut h,
+                    f,
+                    item.public,
+                    &item.attributes,
+                    src,
+                    inc_body,
+                    susp,
+                );
             }
             ast::ItemKind::Aggregate(agg) => {
                 // Hash all aggregates (even private ones may appear in public type aliases or impls).
-                hash_aggregate(&mut h, agg, item.public, &item.attributes, src);
+                hash_aggregate(&mut h, agg, item.public, &item.attributes, src, susp);
             }
             ast::ItemKind::Enum(en) => {
                 hash_enum(&mut h, en, item.public, &item.attributes, src);
             }
             ast::ItemKind::Trait(tr) => {
-                hash_trait(&mut h, tr, item.public, &item.attributes, src);
+                hash_trait(&mut h, tr, item.public, &item.attributes, src, susp);
             }
             ast::ItemKind::Impl(imp) => {
-                hash_impl(&mut h, imp, &item.attributes, src);
+                hash_impl(&mut h, imp, &item.attributes, src, susp);
             }
             ast::ItemKind::TypeAlias(ta) => {
                 h.update(b"TYA");
@@ -810,10 +1093,10 @@ pub fn module_export_signature_fp(
                 }
             }
             ast::ItemKind::Const(c) => {
-                if !item.public {
-                    continue;
-                }
+                // Hash ALL consts (including private consts) because private consts may feed
+                // exported array lengths (`[T; N]`) or `pub const` expressions.
                 h.update(b"CN");
+                h.update(&[u8::from(item.public)]);
                 hash_attrs(&mut h, &item.attributes, src);
                 hash_str(&mut h, &c.name);
                 if let Some(t) = &c.ty {
@@ -832,7 +1115,15 @@ pub fn module_export_signature_fp(
             ast::ItemKind::Extern { abi, function } => {
                 h.update(b"EXT");
                 hash_str(&mut h, abi);
-                hash_fn_signature(&mut h, function, item.public, &item.attributes, src, false);
+                hash_fn_signature(
+                    &mut h,
+                    function,
+                    item.public,
+                    &item.attributes,
+                    src,
+                    false,
+                    susp,
+                );
             }
             ast::ItemKind::Meta(_) => {
                 h.update(b"META");
@@ -843,26 +1134,40 @@ pub fn module_export_signature_fp(
     h.digest()
 }
 
-fn global_coherence_fp(modules: &[ModuleInput<'_>], source_texts: &[&str]) -> Fingerprint {
+fn global_coherence_fp(
+    modules: &[ModuleInput<'_>],
+    source_texts: &[&str],
+    suspend_summaries: &[ModuleSuspendSummary],
+) -> Fingerprint {
     let mut h = FingerprintBuilder::new();
-    h.update(b"zil-global-coherence-v1\0");
+    h.update(b"zil-global-coherence-v2\0");
+    let empty_susp = ModuleSuspendSummary::default();
     for (i, m) in modules.iter().enumerate() {
         let src = source_texts.get(i).copied().unwrap_or("");
+        let susp = suspend_summaries.get(i).unwrap_or(&empty_susp);
         for item in &m.ast.items {
             match &item.kind {
                 ast::ItemKind::Trait(tr) => {
                     hash_str(&mut h, &m.path);
-                    hash_trait(&mut h, tr, item.public, &item.attributes, src);
+                    hash_trait(&mut h, tr, item.public, &item.attributes, src, susp);
                 }
                 ast::ItemKind::Impl(imp) => {
                     hash_str(&mut h, &m.path);
-                    hash_impl(&mut h, imp, &item.attributes, src);
+                    hash_impl(&mut h, imp, &item.attributes, src, susp);
                 }
                 ast::ItemKind::Extern { abi, function } => {
                     hash_str(&mut h, &m.path);
                     h.update(b"EXT");
                     hash_str(&mut h, abi);
-                    hash_fn_signature(&mut h, function, item.public, &item.attributes, src, false);
+                    hash_fn_signature(
+                        &mut h,
+                        function,
+                        item.public,
+                        &item.attributes,
+                        src,
+                        false,
+                        susp,
+                    );
                 }
                 ast::ItemKind::Import(_)
                 | ast::ItemKind::Function(_)
@@ -1790,3 +2095,117 @@ pub(crate) fn pre_register_non_generic_items(
 
 #[allow(dead_code)]
 fn _keep_imports(_: (OpLocation, Function)) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zil_base::{FileId, ModuleId, SourceUnit};
+
+    fn parse_mod(src: &str) -> ast::Module {
+        let unit = SourceUnit::new(FileId(0), ModuleId(0), "test.zil", src);
+        zil_syntax::parse(&unit)
+            .into_result()
+            .expect("parse test module")
+    }
+
+    #[test]
+    fn private_const_and_private_helper_suspend_change_export_sig_fp() {
+        let src_const_a = "const N: usize = 4\npub struct Buf { pub data: [i64; N] }\n";
+        let src_const_b = "const N: usize = 8\npub struct Buf { pub data: [i64; N] }\n";
+        let m_a = parse_mod(src_const_a);
+        let m_b = parse_mod(src_const_b);
+        assert_ne!(
+            module_export_signature_fp("leaf", &m_a, src_const_a),
+            module_export_signature_fp("leaf", &m_b, src_const_b),
+            "changing private const N must change export_sig_fp"
+        );
+
+        let src_pure_a = "fn deep(x: i64) -> i64 { return x + 1 }\nfn mid(x: i64) -> i64 { return deep(x) }\npub fn api(x: i64) -> i64 { return mid(x) }\n";
+        let src_pure_b = "fn deep(x: i64) -> i64 { return x + 2 }\nfn mid(x: i64) -> i64 { return deep(x) }\npub fn api(x: i64) -> i64 { return mid(x) }\n";
+        let src_susp = "fn deep(x: i64) -> i64 { task_yield()\n return x + 2 }\nfn mid(x: i64) -> i64 { return deep(x) }\npub fn api(x: i64) -> i64 { return mid(x) }\n";
+        let mp_a = parse_mod(src_pure_a);
+        let mp_b = parse_mod(src_pure_b);
+        let ms = parse_mod(src_susp);
+        let fp_pure_a = module_export_signature_fp("leaf", &mp_a, src_pure_a);
+        let fp_pure_b = module_export_signature_fp("leaf", &mp_b, src_pure_b);
+        let fp_susp = module_export_signature_fp("leaf", &ms, src_susp);
+        assert_eq!(
+            fp_pure_a, fp_pure_b,
+            "pure private helper edit must preserve export_sig_fp"
+        );
+        assert_ne!(
+            fp_pure_a, fp_susp,
+            "adding task_yield inside private transitive helper must change export_sig_fp"
+        );
+    }
+
+    #[test]
+    fn tarjan_scc_dep_records_handles_deep_chain_and_cycles_linearly() {
+        let n = 5_000usize;
+        let base_src = "pub fn f(x: i64) -> i64 { return x + 1 }\n";
+        let edited_sig_src = "pub fn f(x: i64, y: i64) -> i64 { return x + y }\n";
+        let base_ast = parse_mod(base_src);
+        let edited_ast = parse_mod(edited_sig_src);
+
+        let paths: Vec<String> = (0..n).map(|i| format!("m{i:04}")).collect();
+        let file_ids: Vec<u32> = (0..n as u32).collect();
+        let text_fps: Vec<Fingerprint> =
+            (0..n).map(|i| Fingerprint::of(&i.to_le_bytes())).collect();
+        let source_texts: Vec<&str> = vec![base_src; n];
+        // Deep chain 0 -> 1 -> 2 -> ... -> 4999 plus a 3-cycle at (4997, 4998, 4999 -> 4997).
+        let mut import_edges: Vec<Vec<usize>> = (0..n)
+            .map(|i| if i + 1 < n { vec![i + 1] } else { Vec::new() })
+            .collect();
+        import_edges[n - 1].push(n - 3);
+
+        let build_inputs = |override_idx: Option<usize>| {
+            (0..n)
+                .map(|i| ModuleInput {
+                    path: paths[i].clone(),
+                    ast: if override_idx == Some(i) {
+                        &edited_ast
+                    } else {
+                        &base_ast
+                    },
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let inputs_a = build_inputs(None);
+        let rec_a = compute_module_dep_records(
+            &inputs_a,
+            &file_ids,
+            &text_fps,
+            &source_texts,
+            &import_edges,
+        );
+        assert_eq!(rec_a.len(), n);
+
+        // Mutate the deepest sink module (4999)'s export signature: every ancestor 0..n must change dep_iface_fp!
+        let inputs_b = build_inputs(Some(n - 1));
+        let mut texts_b = source_texts.clone();
+        texts_b[n - 1] = edited_sig_src;
+        let rec_b =
+            compute_module_dep_records(&inputs_b, &file_ids, &text_fps, &texts_b, &import_edges);
+
+        assert_ne!(
+            rec_a[0].dep_iface_fp, rec_b[0].dep_iface_fp,
+            "root of 5000-deep chain must observe sink export signature change"
+        );
+        assert_ne!(
+            rec_a[n - 3].dep_iface_fp,
+            rec_b[n - 3].dep_iface_fp,
+            "cycle member must observe peer export signature change"
+        );
+        // Meanwhile, mutating module 0's signature must NOT perturb module 100's dep_iface_fp!
+        let inputs_c = build_inputs(Some(0));
+        let mut texts_c = source_texts;
+        texts_c[0] = edited_sig_src;
+        let rec_c =
+            compute_module_dep_records(&inputs_c, &file_ids, &text_fps, &texts_c, &import_edges);
+        assert_eq!(
+            rec_a[100].dep_iface_fp, rec_c[100].dep_iface_fp,
+            "downstream module must stay invariant when upstream root changes"
+        );
+    }
+}
