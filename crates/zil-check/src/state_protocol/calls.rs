@@ -859,7 +859,9 @@ impl ProtocolVerifier<'_> {
                 }
             }
             Callee::Intrinsic(IntrinsicOp::StoreLen | IntrinsicOp::StoreCapacity) => {}
-            Callee::Intrinsic(IntrinsicOp::StoreBorrow { .. }) => {
+            Callee::Intrinsic(
+                IntrinsicOp::StoreBorrow { .. } | IntrinsicOp::StoreSliceBorrow { .. },
+            ) => {
                 // Borrowing an element (`&E` or `&mut E`) is NOT an actual modification:
                 // do not invalidate the store at borrow creation. Propagate `param_alias`
                 // and `store_borrow_parents` so only actual writes through the borrow

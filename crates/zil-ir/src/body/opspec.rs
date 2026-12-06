@@ -1468,6 +1468,18 @@ fn intrinsic_sig(
                 })?,
             ))
         }
+        IntrinsicOp::StoreSliceBorrow { mutability } => {
+            let (d, element) = store()?;
+            let slice_ty = cx.lookup(TyKind::Slice(element))?;
+            Ok((
+                vec![d],
+                cx.lookup(TyKind::Ref {
+                    region: super::ty::Region::Static,
+                    mutability,
+                    pointee: slice_ty,
+                })?,
+            ))
+        }
         IntrinsicOp::ByteBufferBorrow => {
             let d = bytes()?;
             let u8_ty = cx.lookup(TyKind::Int(IntTy::U8))?;
@@ -2263,6 +2275,12 @@ pub const fn intrinsic_name(op: IntrinsicOp) -> &'static str {
         IntrinsicOp::StoreBorrow {
             mutability: Mutability::Exclusive,
         } => "store.at_mut",
+        IntrinsicOp::StoreSliceBorrow {
+            mutability: Mutability::Shared,
+        } => "store.view",
+        IntrinsicOp::StoreSliceBorrow {
+            mutability: Mutability::Exclusive,
+        } => "store.view_mut",
         IntrinsicOp::ByteBufferNew => "bytes.new",
         IntrinsicOp::ByteBufferReserve => "bytes.reserve",
         IntrinsicOp::ByteBufferPush => "bytes.push",

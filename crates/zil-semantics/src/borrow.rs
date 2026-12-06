@@ -237,13 +237,13 @@ impl Kernel<'_> {
         if state.carries.is_empty() {
             return Ok(());
         }
-        for id in state.carries.all().iter() {
+        let Some(root_mask) = self.loans.loans_for_root(place.root) else {
+            return Ok(());
+        };
+        for id in state.carries.all_intersecting(root_mask).iter() {
             let Some(loan) = self.loans.get(id) else {
                 continue;
             };
-            if loan.place.root != place.root {
-                continue;
-            }
             if place.relation(&loan.place) == PlaceRelation::Disjoint {
                 continue;
             }
@@ -268,14 +268,14 @@ impl Kernel<'_> {
         if state.carries.is_empty() {
             return Ok(());
         }
+        let Some(root_mask) = self.loans.anchored_loans_for_local(local) else {
+            return Ok(());
+        };
         let place = Place::local(local);
-        for id in state.carries.all().iter() {
+        for id in state.carries.all_intersecting(root_mask).iter() {
             let Some(loan) = self.loans.get(id) else {
                 continue;
             };
-            if !loan.anchored || loan.place.root != place.root {
-                continue;
-            }
             if place.relation(&loan.place) == PlaceRelation::Disjoint {
                 continue;
             }
@@ -816,7 +816,10 @@ impl Kernel<'_> {
             ),
             Terminator::Call {
                 callee:
-                    zil_ir::body::Callee::Intrinsic(zil_ir::body::IntrinsicOp::StoreBorrow { .. }),
+                    zil_ir::body::Callee::Intrinsic(
+                        zil_ir::body::IntrinsicOp::StoreBorrow { .. }
+                        | zil_ir::body::IntrinsicOp::StoreSliceBorrow { .. },
+                    ),
                 ..
             } => {
                 let mut rl = loans.clone();
@@ -967,7 +970,8 @@ impl Kernel<'_> {
                         | zil_ir::body::IntrinsicOp::StorePop
                         | zil_ir::body::IntrinsicOp::StoreLen
                         | zil_ir::body::IntrinsicOp::StoreCapacity
-                        | zil_ir::body::IntrinsicOp::StoreBorrow { .. },
+                        | zil_ir::body::IntrinsicOp::StoreBorrow { .. }
+                        | zil_ir::body::IntrinsicOp::StoreSliceBorrow { .. },
                     ),
                 ..
             } => false,
@@ -1703,7 +1707,10 @@ impl Kernel<'_> {
     ) -> Result<(), ViolationKind> {
         let Terminator::Call {
             callee:
-                zil_ir::body::Callee::Intrinsic(zil_ir::body::IntrinsicOp::StoreBorrow { mutability }),
+                zil_ir::body::Callee::Intrinsic(
+                    zil_ir::body::IntrinsicOp::StoreBorrow { mutability }
+                    | zil_ir::body::IntrinsicOp::StoreSliceBorrow { mutability },
+                ),
             ..
         } = term
         else {

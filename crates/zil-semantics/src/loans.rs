@@ -67,6 +67,12 @@ pub struct LoanTable {
     region_count: u32,
     loans: Vec<Option<Loan>>,
     by_origin: std::collections::HashMap<OpLocation, usize>,
+    /// Per-local bitset of loan ids whose `place.root == PlaceRoot::Local(l)`.
+    loans_by_local: Vec<BitSet>,
+    /// Per-local bitset of anchored loan ids whose `place.root == PlaceRoot::Local(l)`.
+    anchored_loans_by_local: Vec<BitSet>,
+    /// Per-capture bitset of loan ids whose `place.root == PlaceRoot::Capture(c)`.
+    loans_by_capture: Vec<BitSet>,
 }
 
 fn resolve_store_borrow_place(body: &Body, arg_place: &Place) -> Place {
@@ -237,9 +243,10 @@ impl LoanTable {
             }
             if let Terminator::Call {
                 callee:
-                    zil_ir::body::Callee::Intrinsic(zil_ir::body::IntrinsicOp::StoreBorrow {
-                        mutability,
-                    }),
+                    zil_ir::body::Callee::Intrinsic(
+                        zil_ir::body::IntrinsicOp::StoreBorrow { mutability }
+                        | zil_ir::body::IntrinsicOp::StoreSliceBorrow { mutability },
+                    ),
                 args,
                 ..
             } = &block.terminator
@@ -286,18 +293,49 @@ impl LoanTable {
                 }));
             }
         }
+        let loan_len = loans.len();
         let mut by_origin = std::collections::HashMap::with_capacity(
-            loans.len().saturating_sub(1 + region_count as usize),
+            loan_len.saturating_sub(1 + region_count as usize),
         );
+        let mut loans_by_local = vec![BitSet::new(loan_len); body.locals.len()];
+        let mut anchored_loans_by_local = vec![BitSet::new(loan_len); body.locals.len()];
+        let capture_len = body
+            .closure
+            .and_then(|c| tys.closure(c))
+            .map_or(0, |c| c.captures.len());
+        let mut loans_by_capture = vec![BitSet::new(loan_len); capture_len];
         for (idx, loan) in loans.iter().enumerate() {
             if let Some(l) = loan {
                 by_origin.entry(l.origin).or_insert(idx);
+                match l.place.root {
+                    PlaceRoot::Local(loc) => {
+                        let li = loc.index();
+                        if li >= loans_by_local.len() {
+                            loans_by_local.resize(li + 1, BitSet::new(loan_len));
+                            anchored_loans_by_local.resize(li + 1, BitSet::new(loan_len));
+                        }
+                        loans_by_local[li].insert(idx);
+                        if l.anchored {
+                            anchored_loans_by_local[li].insert(idx);
+                        }
+                    }
+                    PlaceRoot::Capture(cap) => {
+                        let ci = cap as usize;
+                        if ci >= loans_by_capture.len() {
+                            loans_by_capture.resize(ci + 1, BitSet::new(loan_len));
+                        }
+                        loans_by_capture[ci].insert(idx);
+                    }
+                }
             }
         }
         LoanTable {
             region_count,
             loans,
             by_origin,
+            loans_by_local,
+            anchored_loans_by_local,
+            loans_by_capture,
         }
     }
 
@@ -320,6 +358,21 @@ impl LoanTable {
     }
     pub fn get(&self, id: usize) -> Option<&Loan> {
         self.loans.get(id).and_then(Option::as_ref)
+    }
+    /// All loan ids rooted at `root`, if any exist in this table.
+    #[inline]
+    pub fn loans_for_root(&self, root: PlaceRoot) -> Option<&BitSet> {
+        let mask = match root {
+            PlaceRoot::Local(l) => self.loans_by_local.get(l.index())?,
+            PlaceRoot::Capture(c) => self.loans_by_capture.get(c as usize)?,
+        };
+        (!mask.is_empty()).then_some(mask)
+    }
+    /// All anchored loan ids rooted at `local`, if any exist in this table.
+    #[inline]
+    pub fn anchored_loans_for_local(&self, local: Local) -> Option<&BitSet> {
+        let mask = self.anchored_loans_by_local.get(local.index())?;
+        (!mask.is_empty()).then_some(mask)
     }
     pub fn resolve(&self, origin: LoanOrigin) -> Option<usize> {
         match origin {

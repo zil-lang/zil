@@ -936,6 +936,7 @@ fn intrinsic_rule(op: zil_ir::body::IntrinsicOp) -> Result<(), &'static str> {
         | I::StoreLen
         | I::StoreCapacity
         | I::StoreBorrow { .. }
+        | I::StoreSliceBorrow { .. }
         | I::ByteBufferNew
         | I::ByteBufferReserve
         | I::ByteBufferPush

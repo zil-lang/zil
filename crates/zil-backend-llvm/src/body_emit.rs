@@ -165,9 +165,9 @@ pub fn prepare_verified_body_units<'a>(
     let mut header = String::with_capacity(2048);
     header.push_str("; ZIL Verified Body IR -> LLVM 23 IR\n");
     let _ = writeln!(header, "target triple = \"{target_triple}\"\n");
-    header.push_str("declare ptr @calloc(i64, i64) nobuiltin\n");
-    header.push_str("declare ptr @realloc(ptr, i64) nobuiltin\n");
-    header.push_str("declare void @free(ptr) nobuiltin\n");
+    header.push_str("declare ptr @calloc(i64, i64)\n");
+    header.push_str("declare ptr @realloc(ptr, i64)\n");
+    header.push_str("declare void @free(ptr)\n");
     header.push_str("declare void @abort() noreturn\n");
     header.push_str("declare i32 @printf(ptr, ...)\n");
     if is_windows {
@@ -688,7 +688,7 @@ done:\n\
     let _ = runtime_linkage;
     if reach.uses_bytes_grow {
         header.push_str(
-            "define internal i1 @__zil_bytes_grow(ptr %h, i64 %cap) noinline {\n\
+            "define internal i1 @__zil_bytes_grow(ptr nocapture %h, i64 %cap) {\n\
 entry:\n\
   %is_zero = icmp eq i64 %cap, 0\n\
   %doubled = shl i64 %cap, 1\n\
@@ -3135,7 +3135,7 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  store i1 {ok}, ptr {d_ptr}");
                 Ok(())
             }
-            IntrinsicOp::ByteBufferBorrow => {
+            IntrinsicOp::ByteBufferBorrow | IntrinsicOp::StoreSliceBorrow { .. } => {
                 let (h, _, _) = self.emit_operand(&args[0])?;
                 let data_slot = self.fresh();
                 let _ = writeln!(
@@ -6297,6 +6297,7 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                             | IntrinsicOp::StoreLen
                             | IntrinsicOp::StoreCapacity
                             | IntrinsicOp::StoreBorrow { .. }
+                            | IntrinsicOp::StoreSliceBorrow { .. }
                             | IntrinsicOp::ByteBufferNew
                             | IntrinsicOp::ByteBufferReserve
                             | IntrinsicOp::ByteBufferTruncate

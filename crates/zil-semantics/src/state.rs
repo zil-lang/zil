@@ -132,6 +132,13 @@ impl BitSet {
     }
 
     #[inline]
+    pub fn intersect_with(&mut self, other: &BitSet) {
+        for (a, b) in self.words_mut().iter_mut().zip(other.words()) {
+            *a &= *b;
+        }
+    }
+
+    #[inline]
     pub fn union_with_changed(&mut self, other: &BitSet) -> bool {
         let mut changed = false;
         for (a, b) in self.words_mut().iter_mut().zip(other.words()) {
@@ -493,6 +500,18 @@ impl Carries {
         for l in self.non_empty.iter() {
             out.union_with(&self.sets[l]);
         }
+        out
+    }
+    /// Every loan carried by any local that is also present in `mask`.
+    pub fn all_intersecting(&self, mask: &BitSet) -> BitSet {
+        let mut out = BitSet::new(self.loans);
+        if self.non_empty.is_empty() || mask.is_empty() {
+            return out;
+        }
+        for l in self.non_empty.iter() {
+            out.union_with(&self.sets[l]);
+        }
+        out.intersect_with(mask);
         out
     }
     fn join_with_changed(&mut self, other: &Carries) -> bool {

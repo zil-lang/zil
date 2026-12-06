@@ -222,6 +222,7 @@ fn verify_sealed_thread_callable(
                         | IntrinsicOp::ByteBufferBorrow
                         | IntrinsicOp::StoreLen
                         | IntrinsicOp::StoreBorrow { .. }
+                        | IntrinsicOp::StoreSliceBorrow { .. }
                         | IntrinsicOp::SyncLoad
                         | IntrinsicOp::SyncStore
                         | IntrinsicOp::SyncFetchAdd

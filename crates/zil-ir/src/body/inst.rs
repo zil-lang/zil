@@ -240,6 +240,9 @@ pub enum IntrinsicOp {
     StoreBorrow {
         mutability: Mutability,
     },
+    StoreSliceBorrow {
+        mutability: Mutability,
+    },
     ByteBufferNew,
     ByteBufferReserve,
     ByteBufferPush,

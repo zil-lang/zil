@@ -1245,6 +1245,10 @@ fn encode_intrinsic(w: &mut Writer, op: IntrinsicOp) {
         }
         IntrinsicOp::CNull => w.u8(48),
         IntrinsicOp::CCallback => w.u8(49),
+        IntrinsicOp::StoreSliceBorrow { mutability } => {
+            w.u8(50);
+            encode_mutability(w, mutability);
+        }
     }
 }
 fn encode_memory_order(w: &mut Writer, o: super::inst::MemoryOrder) {
@@ -1325,6 +1329,9 @@ fn decode_intrinsic(r: &mut Reader<'_>) -> Result<IntrinsicOp, WireError> {
         }),
         48 => Ok(IntrinsicOp::CNull),
         49 => Ok(IntrinsicOp::CCallback),
+        50 => Ok(IntrinsicOp::StoreSliceBorrow {
+            mutability: decode_mutability(r)?,
+        }),
         t => Err(WireError::InvalidTag("IntrinsicOp", t)),
     }
 }

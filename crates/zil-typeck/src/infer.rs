@@ -2507,7 +2507,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 }
                 TyData::Opaque(o) => match o {
                     OpaqueKind::ByteBuffer => single == Some("ByteBuffer"),
-                    OpaqueKind::OwnedStore(_) => single == Some("Store"),
+                    OpaqueKind::OwnedStore(_) => matches!(single, Some("Store" | "Vec")),
                     OpaqueKind::Mutex(_) => single == Some("Mutex"),
                     OpaqueKind::MutexGuard(_) => single == Some("MutexGuard"),
                     OpaqueKind::Task { .. } => single == Some("Task"),
@@ -6161,7 +6161,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         arguments: &[ast::Argument],
         span: Span,
     ) -> Option<Expr> {
-        if name == "owned_dyn" {
+        if name == "owned_dyn" || name == "box_new" {
             let (t, ctx_ast) = match explicit {
                 Some([ast::GenericArg::Type(t)]) => (t, None),
                 Some([ast::GenericArg::Type(t), ast::GenericArg::Type(c)]) => (t, Some(c)),
@@ -6697,6 +6697,12 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             "store_at_mut" => IntrinsicOp::StoreBorrow {
                 mutability: Mutability::Exclusive,
             },
+            "store_view" => IntrinsicOp::StoreSliceBorrow {
+                mutability: Mutability::Shared,
+            },
+            "store_view_mut" => IntrinsicOp::StoreSliceBorrow {
+                mutability: Mutability::Exclusive,
+            },
             "bytes_view" | "bytes_view_mut" => IntrinsicOp::ByteBufferBorrow,
             "mutex_create" => IntrinsicOp::MutexCreate,
             "mutex_lock" => IntrinsicOp::MutexLock,
@@ -6986,6 +6992,20 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     pointee: elem,
                 });
                 (vec![desc, i64_ty], res)
+            }
+            IntrinsicOp::StoreSliceBorrow { mutability } => {
+                let elem = self.types.fresh(VarKind::General);
+                let inner = self
+                    .types
+                    .intern(TyData::Opaque(OpaqueKind::OwnedStore(elem)));
+                let desc = self.types.intern(TyData::Desc(inner));
+                let slice_elem = self.types.intern(TyData::Slice(elem));
+                let res = self.types.intern(TyData::Ref {
+                    region: None,
+                    mutable: mutability == Mutability::Exclusive,
+                    pointee: slice_elem,
+                });
+                (vec![desc], res)
             }
             IntrinsicOp::ByteBufferBorrow => {
                 let slice_u8 = self.types.intern(TyData::Slice(u8_ty));
@@ -11039,6 +11059,7 @@ fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::ArrowBody) -> Cl
                                 | "store_len"
                                 | "store_capacity"
                                 | "store_at"
+                                | "store_view"
                                 | "mutex_lock"
                                 | "atomic_load"
                                 | "atomic_load_ordered"
@@ -11056,6 +11077,7 @@ fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::ArrowBody) -> Cl
                                 | "store_push"
                                 | "store_pop"
                                 | "store_at_mut"
+                                | "store_view_mut"
                                 | "mutex_value"
                                 | "atomic_store"
                                 | "atomic_fetch_add"

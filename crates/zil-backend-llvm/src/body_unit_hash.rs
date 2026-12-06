@@ -1036,6 +1036,10 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
             }
             IntrinsicOp::CNull => self.tag(&[48]),
             IntrinsicOp::CCallback => self.tag(&[49]),
+            IntrinsicOp::StoreSliceBorrow { mutability } => {
+                self.tag(&[50]);
+                self.hash_mutability(mutability);
+            }
         }
     }
 

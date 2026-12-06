@@ -2075,7 +2075,13 @@ fn apply_single_bound(
                 path.as_slice(),
                 [s] if matches!(
                     s.as_str(),
-                    "Value" | "ClosedEnvironment" | "Transfer" | "Share" | "ThreadCallable"
+                    "Value"
+                        | "ClosedEnvironment"
+                        | "Transfer"
+                        | "Share"
+                        | "Send"
+                        | "Sync"
+                        | "ThreadCallable"
                 )
             )
         {
@@ -2298,6 +2304,8 @@ fn apply_where_clause(
                                             | "ClosedEnvironment"
                                             | "Transfer"
                                             | "Share"
+                                            | "Send"
+                                            | "Sync"
                                             | "ThreadCallable"
                                     )
                                 )
@@ -2385,7 +2393,7 @@ fn collect_trait<'a>(
                     [s] if matches!(
                         s.as_str(),
                         "Copy" | "StoreElement" | "SyncDrop" | "Value" | "ClosedEnvironment"
-                            | "Transfer" | "Share" | "ThreadCallable"
+                            | "Transfer" | "Share" | "Send" | "Sync" | "ThreadCallable"
                     )
                 )
             {
@@ -3833,7 +3841,14 @@ fn collect_impl<'a>(
         && let [trait_name] = path.as_slice()
         && matches!(
             trait_name.as_str(),
-            "Transfer" | "Share" | "Copy" | "SyncDrop" | "ClosedEnvironment" | "ThreadCallable"
+            "Transfer"
+                | "Share"
+                | "Send"
+                | "Sync"
+                | "Copy"
+                | "SyncDrop"
+                | "ClosedEnvironment"
+                | "ThreadCallable"
         )
     {
         diags.push(diag::error(
@@ -4265,6 +4280,8 @@ fn collect_inherent_impl<'a>(
                                             | "ClosedEnvironment"
                                             | "Transfer"
                                             | "Share"
+                                            | "Send"
+                                            | "Sync"
                                             | "ThreadCallable"
                                     )
                                 )
@@ -5200,12 +5217,12 @@ fn resolve_type_with_lifetimes(
                     let inner = types.intern(TyData::Opaque(OpaqueKind::ByteBuffer));
                     return Ok(types.intern(TyData::Desc(inner)));
                 }
-                if name == "Store" {
+                if name == "Store" || name == "Vec" {
                     let [ast::GenericArg::Type(elem)] = args.as_slice() else {
                         return Err(diag::error(
                             diag::TYPE_ARGUMENT,
                             t.span,
-                            "`Store<T>` takes one type argument",
+                            format!("`{name}<T>` takes one type argument"),
                         ));
                     };
                     let elem = resolve_type_with_lifetimes(
@@ -5223,7 +5240,9 @@ fn resolve_type_with_lifetimes(
                     let inner = types.intern(TyData::Opaque(OpaqueKind::OwnedStore(elem)));
                     return Ok(types.intern(TyData::Desc(inner)));
                 }
-                if name == "OwnedDyn" {
+                let is_builtin_box =
+                    name == "Box" && lookup_item_in(modules, mod_by_path, from, path).is_none();
+                if name == "OwnedDyn" || is_builtin_box {
                     let (inner_ast, ctx_ast) = match args.as_slice() {
                         [ast::GenericArg::Type(inner_ast)] => (inner_ast, None),
                         [
@@ -5234,7 +5253,9 @@ fn resolve_type_with_lifetimes(
                             return Err(diag::error(
                                 diag::TYPE_ARGUMENT,
                                 t.span,
-                                "`OwnedDyn<dyn Trait[, Context]>` takes one or two type arguments",
+                                format!(
+                                    "`{name}<dyn Trait[, Context]>` takes one or two type arguments"
+                                ),
                             ));
                         }
                     };

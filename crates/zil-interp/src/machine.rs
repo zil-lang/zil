@@ -225,6 +225,7 @@ fn intrinsic_name(op: IntrinsicOp) -> &'static str {
         IntrinsicOp::ByteBufferLen => "intrinsic ByteBufferLen",
         IntrinsicOp::ByteBufferCapacity => "intrinsic ByteBufferCapacity",
         IntrinsicOp::ByteBufferBorrow => "intrinsic ByteBufferBorrow",
+        IntrinsicOp::StoreSliceBorrow { .. } => "intrinsic StoreSliceBorrow",
         IntrinsicOp::MutexCreate => "intrinsic MutexCreate",
         IntrinsicOp::MutexLock => "intrinsic MutexLock",
         IntrinsicOp::MutexValue => "intrinsic MutexValue",
