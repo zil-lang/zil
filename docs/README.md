@@ -1,10 +1,23 @@
 # ZIL 文档导航
 
-ZIL 文档按四层清晰分离，语言规则与编译器内部实现不再混写：
+ZIL 文档按四层清晰分离，避免语言规则、编译器内部实现与验收记录混写：
 
-1. **语言规范与参考（权威）**：[`_zil_design.md`](../_zil_design.md)（`ZIL-LANG-1.5` 唯一语言语义权威源，含附录 A 形式语义模型）与 [`spec/README.md`](../spec/README.md)（文法、属性、诊断与细则附件分类索引）。
-2. **编译器架构与设计决定**：[`architecture/compiler.md`](architecture/compiler.md)（编译器架构、分析/核验算法、增量缓存与 LLVM 后端合同）、[`decisions/README.md`](decisions/README.md)（设计目标、信任边界与长期决策）以及 [`spec/semantic-kernel.md`](../spec/semantic-kernel.md) / [`spec/source-lowering.md`](../spec/source-lowering.md)。
-3. **开发者指南**：[语言导览](guide/language-tour.md)（可运行 ZIL 实践教程）、[标准库参考](guide/stdlib-reference.md)（从 `lib/std/` 自动抽取）、[快速开始](guide/quickstart.md)、[支持范围](guide/supported-language.md)、[构建说明](guide/build.md)（Rust / LLVM 23 / Clang / CLI）。
-4. **产品验证与符合性**：[`validation/README.md`](../validation/README.md)（产品门、计量原则、证据等级与真实输入）与 [`conformance/`](../conformance/index.json)。
+1. **语言规范与参考（权威）**
+   - [`_zil_design.md`](../_zil_design.md)：当前现行语言规范（`ZIL-LANG-1.5`，含附录 A 形式语义模型；下一代精简规范尚未定稿）。
+   - [`spec/README.md`](../spec/README.md)：文法（`grammar.ebnf`）、属性注册表、诊断码及语言细则索引。
+2. **编译器架构与设计决定**
+   - [`architecture/compiler.md`](architecture/compiler.md)：编译器架构、中段语义核、增量缓存与 LLVM 后端合同。
+   - [`architecture/notes/`](architecture/notes/compiler-cost-contract.md)：专项实现笔记（编译优化边界、常驻缓存、增量类型、资源清理代码共享与分区策略）。
+   - [`decisions/README.md`](decisions/README.md)：设计目标、信任边界与长期架构决策。
+   - [`spec/semantic-kernel.md`](../spec/semantic-kernel.md) / [`spec/source-lowering.md`](../spec/source-lowering.md)：中段语义核与降低合同。
+3. **开发者指南**
+   - [语言导览](guide/language-tour.md)：面向系统程序员的可运行 ZIL 实践教程（全部示例由 CI 实跑校验）。
+   - [快速开始](guide/quickstart.md)：5 分钟构建与运行第一个 ZIL 程序。
+   - [当前支持范围](guide/supported-language.md)：当前开发预览已支持与尚未开放的语言能力总览。
+   - [标准库参考](guide/stdlib-reference.md)：从 `lib/std/` 源码自动抽取的公开 API 参考。
+   - [构建与工具链](guide/build.md)：Rust / LLVM 23 / Clang 工具链安装、缓存开关与回归测试。
+4. **产品验证与符合性**
+   - [`validation/README.md`](../validation/README.md) 与 [`validation/product-gates.json`](../validation/product-gates.json)：产品量化门禁、证据等级与真实输入资产。
+   - [`conformance/index.json`](../conformance/index.json)：语言符合性用例索引。
 
 任务排期、工作流与交付协调位于独立 [`goal` 分支](https://github.com/zil-lang/zil/blob/goal/goal.md)。历史施工与研究快照见主线提交 `28b3e37bb4d8a1fe8b146c72cf891fc99de32440`。
