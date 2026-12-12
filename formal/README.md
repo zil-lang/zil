@@ -4,10 +4,11 @@
 
 | 主题 | 审查对象 | 证据和复现 |
 | --- | --- | --- |
+| [所有权、借用与域模型 v0.9](ownership/v0.9/README.md) | [修订版 v0.9 快照](ownership/v0.9/zil_scope.md) | [复核表](ownership/v0.9/review.md) · [验证范围](ownership/v0.9/verification.md) · [zil-check 清单](ownership/v0.9/zil-check.md) |
 | [所有权、借用与域模型 v0.8](ownership/v0.8/README.md) | [修订版 v0.8 快照](ownership/v0.8/zil_scope.md) | [三组 Lean 证明与验证范围](ownership/v0.8/verification.md) · [判例](ownership/v0.8/cases.md) · [zil-check 清单](ownership/v0.8/zil-check.md) |
 | [所有权、借用与域模型](ownership/v7.7/README.md) | [终态设计 v7.7 快照](ownership/v7.7/zil_scope.md) | [Lean 引理](ownership/v7.7/Kernel.lean) · [判例](ownership/v7.7/cases.md) · [验证范围](ownership/v7.7/verification.md) |
 
-**适用范围**　v7.7 与后续修订版 v0.8 均指各自的所有权设计快照。仓库主线的 [ZIL-LANG-1.5](https://github.com/zil-lang/zil/blob/main/_zil_design.md) 有独立的版本和规范来源。这里的条件证明和有限模型不直接构成主线编译器的安全证明。若应用于其他规范，请另列条款对应关系、额外假设和不再成立的引理。
+**适用范围**　v7.7 与后续修订版 v0.8、v0.9 均指各自的所有权设计快照。仓库主线的 [ZIL-LANG-1.5](https://github.com/zil-lang/zil/blob/main/_zil_design.md) 有独立的版本和规范来源。这里的条件证明和有限模型不直接构成主线编译器的安全证明。若应用于其他规范，请另列条款对应关系、额外假设和不再成立的引理。
 
 ## 复现
 
@@ -16,6 +17,7 @@
 ```bash
 bash formal/ownership/v7.7/check.sh
 bash formal/ownership/v0.8/check.sh
+bash formal/ownership/v0.9/check.sh
 ```
 
 ## 多人协作
@@ -30,5 +32,5 @@ bash formal/ownership/v0.8/check.sh
 保留分支从原库继承的目录。研究提交只维护 `formal/`，便于与上游比较、选择性移植和逐项复核。移除其他目录会在共同历史上记录批量删除。若只需本轮材料，可在此分支的仓库根目录导出独立压缩包。
 
 ```bash
-git archive --format=zip --output=zil-ownership-v0.8.zip HEAD:formal/ownership/v0.8/
+git archive --format=zip --output=zil-ownership-v0.9.zip HEAD:formal/ownership/v0.9/
 ```
