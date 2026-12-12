@@ -1,6 +1,6 @@
 # 异步与任务 v0.6
 
-[v0.6 快照](zil_async.md)，SHA-256 为 `d1fe327568a9d1afbf4d87d6b83528a3ffeed1d0ce6a065304472688565c9337`。本版由 [v0.5 输入](input_v0.5.md)（SHA-256 `cc80bce25edfae184a9afb3a63849a196e00fc542f6cf53117cefbee7709528b`）按域模型的风格重写。术语与 [域模型 v0.11](../../ownership/v0.11/zil_scope.md) 共用，本目录目前只有设计输入。
+[v0.6 快照](zil_async.md)，SHA-256 为 `d1fe327568a9d1afbf4d87d6b83528a3ffeed1d0ce6a065304472688565c9337`。本版由 [v0.5 输入](input_v0.5.md) 按域模型的风格重写。输入原件为 CRLF 换行，SHA-256 为 `cc80bce25edfae184a9afb3a63849a196e00fc542f6cf53117cefbee7709528b`；仓库按 LF 保存，SHA-256 为 `c80309afef3f12a3d0b4caecbfb7281254aa5811ebb9949703a24378cc475eb0`。术语与 [域模型 v0.11](../../ownership/v0.11/zil_scope.md) 共用，本目录目前只有设计输入。
 
 ## 相对 v0.5 的主要变化
 
