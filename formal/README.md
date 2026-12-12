@@ -4,9 +4,10 @@
 
 | 主题 | 审查对象 | 证据和复现 |
 | --- | --- | --- |
+| [所有权、借用与域模型 v0.8](ownership/v0.8/README.md) | [修订版 v0.8 快照](ownership/v0.8/zil_scope.md) | [三组 Lean 证明与验证范围](ownership/v0.8/verification.md) · [判例](ownership/v0.8/cases.md) · [zil-check 清单](ownership/v0.8/zil-check.md) |
 | [所有权、借用与域模型](ownership/v7.7/README.md) | [终态设计 v7.7 快照](ownership/v7.7/zil_scope.md) | [Lean 引理](ownership/v7.7/Kernel.lean) · [判例](ownership/v7.7/cases.md) · [验证范围](ownership/v7.7/verification.md) |
 
-**适用范围**　v7.7 指这份所有权设计的版本。仓库主线的 [ZIL-LANG-1.5](https://github.com/zil-lang/zil/blob/main/_zil_design.md) 有独立的版本和规范来源。这里的条件证明和有限模型不直接构成主线编译器的安全证明。若应用于其他规范，请另列条款对应关系、额外假设和不再成立的引理。
+**适用范围**　v7.7 与后续修订版 v0.8 均指各自的所有权设计快照。仓库主线的 [ZIL-LANG-1.5](https://github.com/zil-lang/zil/blob/main/_zil_design.md) 有独立的版本和规范来源。这里的条件证明和有限模型不直接构成主线编译器的安全证明。若应用于其他规范，请另列条款对应关系、额外假设和不再成立的引理。
 
 ## 复现
 
@@ -14,6 +15,7 @@
 
 ```bash
 bash formal/ownership/v7.7/check.sh
+bash formal/ownership/v0.8/check.sh
 ```
 
 ## 多人协作
@@ -22,3 +24,11 @@ bash formal/ownership/v7.7/check.sh
 - 从本研究分支的同一提交拆分任务分支和独立工作树。不同任务尽量分别修改所属章节和证明模块，共享定义及总表由集成者汇总。提交和审查均以本研究分支为目标。
 - 证明应注明规范条款、结论等级、前提和未覆盖部分。给出反例时说明具体被推翻的命题，区分原规则与删减检查的模型。模型或证明改动附可复现命令。
 - 实时任务和协调索引沿用 [goal 看板](https://github.com/zil-lang/zil/blob/goal/goal.md)。登记时引用研究分支的固定提交、目录和未决项。原始运行输出保存在各自的工作区。拟进入主线的规范修正或回归测试另行审查。
+
+## 分支内容
+
+保留分支从原库继承的目录。研究提交只维护 `formal/`，便于与上游比较、选择性移植和逐项复核。移除其他目录会在共同历史上记录批量删除。若只需本轮材料，可在此分支的仓库根目录导出独立压缩包。
+
+```bash
+git archive --format=zip --output=zil-ownership-v0.8.zip HEAD:formal/ownership/v0.8/
+```
