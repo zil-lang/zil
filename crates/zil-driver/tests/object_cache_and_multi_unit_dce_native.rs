@@ -1461,7 +1461,7 @@ fn generics_monomorphization_cgu_sharding_and_link_skip_self_healing() {
                 "import core_gen;\n\
                  pub struct Rec{i} {{ a: i64, b: i64 }}\n\
                  impl core_gen.Reducer for Rec{i} {{\n\
-                 \tfn reduce(self: &Self, acc: i64) -> i64 {{\n\
+                 \tfn reduce(self: Self^, acc: i64) -> i64 {{\n\
                  \t\treturn acc + self.a + self.b + {}\n\
                  \t}}\n\
                  }}\n\
