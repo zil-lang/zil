@@ -57,6 +57,16 @@ pub fn check_module(
     check_contracts(&module, &can_suspend, budget)?;
     let fn_sigs = module.fn_sigs();
     let return_summaries = zil_semantics::compute_return_summaries(&module);
+    if let Err((function, _field, _write)) =
+        zil_semantics::verify_receiver_contracts(&module, &return_summaries)
+    {
+        return Err(CheckError {
+            function,
+            kind: CheckErrorKind::CertificateShape(
+                "function body violates declared receiver field contract",
+            ),
+        });
+    }
     let sigs = Sigs {
         functions: &fn_sigs,
         foreigns: &module.foreigns,

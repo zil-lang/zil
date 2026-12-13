@@ -186,6 +186,7 @@ fn verify_sealed_thread_callable(
                     }
                     InstructionKind::Assign { .. }
                     | InstructionKind::Replace { .. }
+                    | InstructionKind::Swap { .. }
                     | InstructionKind::StorageLive(_)
                     | InstructionKind::StorageDead(_)
                     | InstructionKind::ScopeEnter(_)
@@ -624,6 +625,10 @@ fn compute_task_ops_only_refs(body: &zil_ir::body::Body) -> Vec<bool> {
                         *slot = false;
                     }
                 }
+                InstructionKind::Swap { left, right } => {
+                    disqualify_place(left, &mut eligible);
+                    disqualify_place(right, &mut eligible);
+                }
                 InstructionKind::Drop { place } => {
                     if !place.projections.is_empty() {
                         disqualify_place(place, &mut eligible);
@@ -808,6 +813,25 @@ fn step_provenance_inst(
                 state.kill(*old);
                 if let PlaceRoot::Local(pl) = place.root {
                     state.kill(pl);
+                }
+            }
+        }
+        InstructionKind::Swap { left, right } => {
+            if left.projections.is_empty()
+                && right.projections.is_empty()
+                && let (PlaceRoot::Local(ll), PlaceRoot::Local(rl)) = (left.root, right.root)
+            {
+                let li = ll.index();
+                let ri = rl.index();
+                state.fn_ref.swap(li, ri);
+                state.foreign_ref.swap(li, ri);
+                state.task_transfer.swap(li, ri);
+            } else {
+                if let PlaceRoot::Local(ll) = left.root {
+                    state.kill(ll);
+                }
+                if let PlaceRoot::Local(rl) = right.root {
+                    state.kill(rl);
                 }
             }
         }

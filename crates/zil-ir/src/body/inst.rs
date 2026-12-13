@@ -221,6 +221,13 @@ pub enum InstructionKind {
         value: Operand,
         old: Local,
     },
+    /// Swap the live values at `left` and `right` (`zil_scope.md §2.3`).
+    /// Both places must be mutable, initialized, of identical type, and either
+    /// disjoint or dynamically equal (no-op when equal; ancestor/descendant overlap rejected).
+    Swap {
+        left: Place,
+        right: Place,
+    },
     StorageLive(Local),
     StorageDead(Local),
     ScopeEnter(ScopeId),
@@ -722,6 +729,27 @@ pub enum StateContractClause {
     Invalidates { param: u32, path: ContractFieldPath },
     /// `effects(rollback(param))` — explicitly permits transient history rollback `H` on `param`.
     AllowsRollback { param: u32 },
+    /// Marker indicating `with self{...}` was explicitly declared as a closed receiver field contract (`zil_scope.md §7.3`).
+    ReceiverFieldsBounded,
+    /// One receiver field permitted by `with self{...}` (`write == true` for `~`, `false` for `^`).
+    ReceiverFieldAccess { field: FieldIdx, write: bool },
+    /// Marks a `pub` exported method without an explicit `with self{...}` contract:
+    /// cross-package callers must treat unannotated `self~`/`self^` as whole-receiver (`zil_scope.md §7.3`).
+    ExportedReceiverWhole,
+    /// `with @p^` / `with @p~` / `with @p{..., @}` scope access contract (`zil_scope.md §7.3`).
+    ScopeAccess {
+        scope_region: u32,
+        write: bool,
+        place: bool,
+    },
+}
+
+/// One receiver field access entry in an inferred or declared field-level summary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FieldAccessSpec {
+    pub field: FieldIdx,
+    /// `true` = write (`~`), `false` = read (`^`).
+    pub write: bool,
 }
 
 /// Declared task resume locality contract (`contract { resume(local | transfer) }`).
@@ -815,6 +843,10 @@ pub struct ReturnSummary {
     /// Closure capture indices (`0..64`) through which this closure (directly or
     /// transitively) may store an address-holding value.
     pub addr_store_captures: u64,
+    /// Field-level access summary on receiver param 0 (when param 0 is `Ref { pointee: Adt }`).
+    /// `None` means whole receiver accessed (or not an ADT ref);
+    /// `Some(fields)` lists every `(FieldIdx, write)` accessed directly or transitively (`zil_scope.md §7.3`).
+    pub receiver_fields: Option<Vec<FieldAccessSpec>>,
 }
 
 /// The signatures a body may refer to.

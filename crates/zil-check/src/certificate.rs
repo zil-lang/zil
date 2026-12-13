@@ -90,7 +90,8 @@ pub fn check_function(
                 + inv.variants.len()
                 + inv.tags.len()
                 + inv.flags.len()
-                + inv.loans.len()) as u64,
+                + inv.loans.len()
+                + inv.neq.len()) as u64,
         )?;
         let mut state = State::claims_base(&kernel.paths, body.locals.len(), kernel.loans.len());
         for claim in &inv.loans {
@@ -137,6 +138,23 @@ pub fn check_function(
                 return Err(err(CheckErrorKind::UnknownPlace));
             }
             state.flags.insert(f.flag, f.place.clone());
+        }
+        for n in &inv.neq {
+            cx.local_ty(n.left)
+                .ok_or(err(CheckErrorKind::UnknownPlace))?;
+            cx.local_ty(n.right)
+                .ok_or(err(CheckErrorKind::UnknownPlace))?;
+            if n.left == n.right {
+                return Err(err(CheckErrorKind::CertificateShape(
+                    "reflexive inequality claim",
+                )));
+            }
+            let pair = if n.left <= n.right {
+                (n.left, n.right)
+            } else {
+                (n.right, n.left)
+            };
+            state.neq.insert(pair, ());
         }
         invariant[inv.block.index()] = Some(state);
     }

@@ -1837,6 +1837,8 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | ExprKind::Continue
             | ExprKind::Return(_)
             | ExprKind::Assign { .. }
+            | ExprKind::Swap { .. }
+            | ExprKind::Replace { .. }
             | ExprKind::Trap => {
                 let ty = self.ty(e.ty, e.span);
                 let t = self.temp(ty);
@@ -2170,6 +2172,8 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | ExprKind::Continue
             | ExprKind::Return(_)
             | ExprKind::Assign { .. }
+            | ExprKind::Swap { .. }
+            | ExprKind::Replace { .. }
             | ExprKind::Trap => Rvalue::Use(self.operand(e)),
         }
     }
@@ -2846,11 +2850,40 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | ExprKind::Break
             | ExprKind::Continue
             | ExprKind::Return(_)
-            | ExprKind::Assign { .. } => {
+            | ExprKind::Assign { .. }
+            | ExprKind::Swap { .. } => {
                 self.effect(e);
                 let unit = self.tys().lookup(&TyKind::Unit);
                 if Some(self.ty(e.ty, span)) == unit {
                     self.assign(dest, Rvalue::Use(Operand::Const(ConstValue::Unit)), span);
+                }
+            }
+            ExprKind::Replace { place, value } => {
+                let ty = self.ty(place.ty, place.span);
+                let p = self.place(place);
+                let rv = self.rvalue(value);
+                let v = self.temp(ty);
+                self.assign(Place::local(v), rv, span);
+                if let Some(dl) = dest.as_local() {
+                    self.push(
+                        InstructionKind::Replace {
+                            place: p,
+                            value: Operand::Move(Place::local(v)),
+                            old: dl,
+                        },
+                        span,
+                    );
+                } else {
+                    let old = self.temp(ty);
+                    self.push(
+                        InstructionKind::Replace {
+                            place: p,
+                            value: Operand::Move(Place::local(v)),
+                            old,
+                        },
+                        span,
+                    );
+                    self.assign(dest, Rvalue::Use(Operand::Move(Place::local(old))), span);
                 }
             }
             ExprKind::Lit(_)
@@ -3362,12 +3395,24 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     self.assign(p, Rvalue::Use(Operand::Move(Place::local(v))), span);
                 }
             }
+            ExprKind::Swap { left, right } => {
+                let lp = self.place(left);
+                let rp = self.place(right);
+                self.push(
+                    InstructionKind::Swap {
+                        left: lp,
+                        right: rp,
+                    },
+                    span,
+                );
+            }
             ExprKind::Lit(_)
             | ExprKind::ConstGeneric(_)
             | ExprKind::StaticUtf(_)
             | ExprKind::Local(_)
             | ExprKind::Capture(_) => {}
             ExprKind::Call { .. }
+            | ExprKind::Replace { .. }
             | ExprKind::IndirectCall { .. }
             | ExprKind::Closure { .. }
             | ExprKind::ClosureFnRef(_)

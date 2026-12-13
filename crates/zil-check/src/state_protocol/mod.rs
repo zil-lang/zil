@@ -369,6 +369,10 @@ impl<'a> ProtocolVerifier<'a> {
                         ));
                     }
                 }
+                StateContractClause::ReceiverFieldsBounded
+                | StateContractClause::ReceiverFieldAccess { .. }
+                | StateContractClause::ExportedReceiverWhole
+                | StateContractClause::ScopeAccess { .. } => {}
             }
         }
         if has_poll_post && !is_poll_ty(tys, func.sig.result) {
@@ -678,6 +682,10 @@ impl<'a> ProtocolVerifier<'a> {
             InstructionKind::Replace { place, value, old } => {
                 self.step_replace(st, place, value, *old);
             }
+            InstructionKind::Swap { left, right } => {
+                st.record_place_invalidation(left);
+                st.record_place_invalidation(right);
+            }
             InstructionKind::StorageDead(dl) => {
                 st.clear_local(*dl);
             }
@@ -971,6 +979,10 @@ impl<'a> ProtocolVerifier<'a> {
                         );
                     }
                 }
+                StateContractClause::ReceiverFieldsBounded
+                | StateContractClause::ReceiverFieldAccess { .. }
+                | StateContractClause::ExportedReceiverWhole
+                | StateContractClause::ScopeAccess { .. } => {}
             }
         }
         // Verify declared exported projection-invalidation upper bound (`actual ⊆ upper`).

@@ -60,6 +60,7 @@ fn step_instruction(
         InstructionKind::Assign { .. }
         | InstructionKind::Drop { .. }
         | InstructionKind::Replace { .. }
+        | InstructionKind::Swap { .. }
         | InstructionKind::RegisterDefer { .. } => {}
     }
     for a in kind.accesses() {
@@ -807,7 +808,13 @@ pub fn elaborate(body: &mut Body, tys: &mut TyTable, auto_drops: &HashSet<(Block
         };
         let bid = BlockId::from_index(b_idx);
         for (i, inst) in block.instructions.iter().enumerate() {
-            if let InstructionKind::Replace { place, .. } = &inst.kind
+            if let InstructionKind::Replace { place, old, .. } = &inst.kind
+                && block
+                    .instructions
+                    .get(i + 1)
+                    .is_some_and(|next| {
+                        matches!(&next.kind, InstructionKind::Drop { place: dp } if dp.as_local() == Some(*old))
+                    })
                 && (ufields.contains(place)
                     || place
                         .as_local()
@@ -1632,6 +1639,7 @@ pub fn elaborate(body: &mut Body, tys: &mut TyTable, auto_drops: &HashSet<(Block
                 InstructionKind::Assign { .. }
                 | InstructionKind::Drop { .. }
                 | InstructionKind::Replace { .. }
+                | InstructionKind::Swap { .. }
                 | InstructionKind::RegisterDefer { .. } => {
                     for a in inst.kind.accesses() {
                         match a.access {

@@ -51,6 +51,42 @@ fn deref_count(place: &Place) -> usize {
         .count()
 }
 
+/// Whether `a` and `b` are proven disjoint in `state`, combining structural
+/// disjointness (`Place::relation`) with flow-sensitive guarded index
+/// inequalities (`i != j`, `i < j`, etc., `zil_scope.md §12 L508–L509`).
+/// Any `Projection::Deref` after the differing `Index` prevents proving
+/// disjointness because distinct element slots may hold aliasing references.
+pub(crate) fn places_disjoint_in_state(state: &State, a: &Place, b: &Place) -> bool {
+    if a.relation(b) == PlaceRelation::Disjoint {
+        return true;
+    }
+    if a.root != b.root || state.neq.iter().next().is_none() {
+        return false;
+    }
+    for (idx, (pa, pb)) in a.projections.iter().zip(&b.projections).enumerate() {
+        if pa == pb {
+            continue;
+        }
+        if let (Projection::Index(ia), Projection::Index(ib)) = (pa, pb)
+            && ia != ib
+        {
+            let pair = if *ia <= *ib { (*ia, *ib) } else { (*ib, *ia) };
+            if state.neq.get(&pair).is_some()
+                && !a.projections[idx + 1..]
+                    .iter()
+                    .any(|p| matches!(p, Projection::Deref))
+                && !b.projections[idx + 1..]
+                    .iter()
+                    .any(|p| matches!(p, Projection::Deref))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+    false
+}
+
 /// Whether an access conflicts with a live loan of `kind` on overlapping
 /// storage. Exhaustive in the access kind.
 fn conflicts(access: PlaceAccess, kind: LoanKind) -> bool {
@@ -246,7 +282,22 @@ impl Kernel<'_> {
             let Some(loan) = self.loans.get(id) else {
                 continue;
             };
-            if place.relation(&loan.place) == PlaceRelation::Disjoint {
+            if let Some(fields) = &loan.field_mask {
+                for (fref, fkind) in fields {
+                    let fp = loan.place.clone().field(*fref);
+                    if places_disjoint_in_state(state, place, &fp) {
+                        continue;
+                    }
+                    if conflicts(access, *fkind) {
+                        return Err(ViolationKind::LoanConflict {
+                            place: place.clone(),
+                            loan: loan.origin,
+                        });
+                    }
+                }
+                continue;
+            }
+            if places_disjoint_in_state(state, place, &loan.place) {
                 continue;
             }
             if conflicts(access, loan.kind) {
@@ -471,6 +522,34 @@ impl Kernel<'_> {
                     place: Place::local(*old),
                     loans: outgoing,
                     field_loans: None,
+                });
+            }
+            InstructionKind::Swap { left, right } => {
+                let left_loans = if self.place_holds_address(left) {
+                    self.reach_place(state, left)
+                } else {
+                    self.empty_loans()
+                };
+                let right_loans = if self.place_holds_address(right) {
+                    self.reach_place(state, right)
+                } else {
+                    self.empty_loans()
+                };
+                let left_fields = left
+                    .as_local()
+                    .and_then(|l| state.carries.fields_of(l).map(|s| s.to_vec()));
+                let right_fields = right
+                    .as_local()
+                    .and_then(|r| state.carries.fields_of(r).map(|s| s.to_vec()));
+                flows.push(Flow::Write {
+                    place: left.clone(),
+                    loans: right_loans,
+                    field_loans: right_fields,
+                });
+                flows.push(Flow::Write {
+                    place: right.clone(),
+                    loans: left_loans,
+                    field_loans: left_fields,
                 });
             }
             InstructionKind::Drop { .. }
@@ -1762,7 +1841,20 @@ impl Kernel<'_> {
                         continue;
                     }
                 }
-            } else if new_loan.place.relation(&loan.place) == PlaceRelation::Disjoint {
+            } else if let Some(fields) = &loan.field_mask {
+                for (fref, fkind) in fields {
+                    let fp = loan.place.clone().field(*fref);
+                    if !places_disjoint_in_state(state, &new_loan.place, &fp)
+                        && conflicts(PlaceAccess::Borrow(*mutability), *fkind)
+                    {
+                        return Err(ViolationKind::LoanConflict {
+                            place: new_loan.place.clone(),
+                            loan: loan.origin,
+                        });
+                    }
+                }
+                continue;
+            } else if places_disjoint_in_state(state, &new_loan.place, &loan.place) {
                 continue;
             }
             if conflicts(PlaceAccess::Borrow(*mutability), loan.kind) {

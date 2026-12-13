@@ -98,7 +98,7 @@ impl<'a> Kernel<'a> {
             tys,
             sigs,
             paths: MovePaths::build(body),
-            loans: LoanTable::build(body, tys),
+            loans: LoanTable::build(body, tys, &sigs),
             live: Liveness::compute(body),
         }
     }
@@ -273,6 +273,8 @@ impl<'a> Kernel<'a> {
             variants: MustFacts::default(),
             tags: MustFacts::default(),
             flags: MustFacts::default(),
+            neq: MustFacts::default(),
+            neq_conds: MustFacts::default(),
             carries,
         };
         self.prune(&mut state, self.live.entry(BlockId(0)));
@@ -319,6 +321,47 @@ impl<'a> Kernel<'a> {
                     "deferred cleanup registration",
                 )));
             }
+            InstructionKind::Swap { left, right } => {
+                // `zil_scope.md §2.3`: `swap(a, b)` requires `a` and `b` to be
+                // disjoint or identical on every execution; strict ancestor/descendant
+                // overlap (`swap(s, s.f)`) or ambiguous cross-deref overlap is rejected.
+                let rel = left.relation(right);
+                match rel {
+                    PlaceRelation::Contains | PlaceRelation::ContainedBy => {
+                        return Err(fail(ViolationKind::LoanConflict {
+                            place: left.clone(),
+                            loan: at,
+                        }));
+                    }
+                    PlaceRelation::MayOverlap => {
+                        let same_depth_index_only = left.root == right.root
+                            && left.projections.len() == right.projections.len()
+                            && left
+                                .projections
+                                .iter()
+                                .zip(&right.projections)
+                                .enumerate()
+                                .all(|(idx, (pa, pb))| {
+                                    pa == pb
+                                        || (matches!(
+                                            (pa, pb),
+                                            (Projection::Index(_), Projection::Index(_))
+                                        ) && !left.projections[idx + 1..]
+                                            .iter()
+                                            .any(|p| matches!(p, Projection::Deref)))
+                                });
+                        if !same_depth_index_only
+                            && !crate::borrow::places_disjoint_in_state(state, left, right)
+                        {
+                            return Err(fail(ViolationKind::LoanConflict {
+                                place: left.clone(),
+                                loan: at,
+                            }));
+                        }
+                    }
+                    PlaceRelation::Disjoint | PlaceRelation::Equal => {}
+                }
+            }
             InstructionKind::Assign { .. }
             | InstructionKind::Drop { .. }
             | InstructionKind::Replace { .. } => {}
@@ -326,11 +369,130 @@ impl<'a> Kernel<'a> {
         // Loans flowing into written places are read from the state before
         // the operation consumes its operands.
         let flows = self.instruction_flows(state, kind, at);
+        let borrow_field_mask = self
+            .loans
+            .created_at(at)
+            .and_then(|id| self.loans.get(id))
+            .and_then(|l| l.field_mask.as_deref());
+        // Capture source inequality facts before `dest` overwrite kills `dest`!
+        let int_injective = |from: zil_ir::body::IntTy, to: zil_ir::body::IntTy| -> bool {
+            use zil_ir::body::IntTy as I;
+            let bounds = |it: I| -> (u8, u8) {
+                match it {
+                    I::I8 | I::U8 => (8, 8),
+                    I::I16 | I::U16 => (16, 16),
+                    I::I32 | I::U32 => (32, 32),
+                    I::I64 | I::U64 => (64, 64),
+                    I::Isize | I::Usize => (32, 64),
+                }
+            };
+            let same_ptr_size = matches!((from, to), (I::Isize | I::Usize, I::Isize | I::Usize));
+            same_ptr_size || bounds(from).1 <= bounds(to).0
+        };
+        let copy_convert_src = if let InstructionKind::Assign { dest, value } = kind {
+            match value {
+                Rvalue::Use(Operand::Copy(p) | Operand::Move(p)) => {
+                    dest.as_local().zip(p.as_local())
+                }
+                Rvalue::Convert {
+                    operand: Operand::Copy(p) | Operand::Move(p),
+                    to,
+                } => {
+                    let src_int = p
+                        .as_local()
+                        .and_then(|sl| self.body.locals.get(sl.index()))
+                        .and_then(|d| match self.tys.get(d.ty) {
+                            Some(TyKind::Int(it)) => Some(*it),
+                            _ => None,
+                        });
+                    let dst_int = match self.tys.get(*to) {
+                        Some(TyKind::Int(it)) => Some(*it),
+                        _ => None,
+                    };
+                    if let (Some(si), Some(di)) = (src_int, dst_int)
+                        && int_injective(si, di)
+                    {
+                        dest.as_local().zip(p.as_local())
+                    } else {
+                        None
+                    }
+                }
+                Rvalue::Use(Operand::Const(_) | Operand::Pooled(_))
+                | Rvalue::Ref { .. }
+                | Rvalue::SliceRef { .. }
+                | Rvalue::AddrOf { .. }
+                | Rvalue::PtrCast { .. }
+                | Rvalue::PtrAdd { .. }
+                | Rvalue::Describe { .. }
+                | Rvalue::Aggregate { .. }
+                | Rvalue::ErrorUnion { .. }
+                | Rvalue::Unary { .. }
+                | Rvalue::Binary { .. }
+                | Rvalue::Convert { .. }
+                | Rvalue::Discriminant(_)
+                | Rvalue::ErrorArm(_)
+                | Rvalue::Len(_)
+                | Rvalue::FnRef(_)
+                | Rvalue::ForeignFnRef(_)
+                | Rvalue::StaticUtf(_) => None,
+            }
+        } else {
+            None
+        };
+        let propagated_neq: Vec<(Local, Local)> = copy_convert_src
+            .filter(|(d, s)| d != s)
+            .map(|(d, s)| {
+                state
+                    .neq
+                    .iter()
+                    .filter_map(|((a, b), _)| {
+                        if *a == s {
+                            Some(if d <= *b { (d, *b) } else { (*b, d) })
+                        } else if *b == s {
+                            Some(if d <= *a { (d, *a) } else { (*a, d) })
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let propagated_cond = copy_convert_src
+            .filter(|(d, s)| d != s)
+            .and_then(|(d, s)| state.neq_conds.get(&s).copied().map(|v| (d, v)))
+            .or_else(|| {
+                if let InstructionKind::Assign {
+                    dest,
+                    value:
+                        Rvalue::Unary {
+                            op: zil_ir::body::UnOp::Not,
+                            operand: Operand::Copy(p) | Operand::Move(p),
+                        },
+                } = kind
+                    && let (Some(d), Some(s)) = (dest.as_local(), p.as_local())
+                    && let Some((lo, hi, on_true)) = state.neq_conds.get(&s).copied()
+                {
+                    Some((d, (lo, hi, !on_true)))
+                } else {
+                    None
+                }
+            });
         for access in kind.accesses() {
-            self.access(state, &access).map_err(fail)?;
+            let mask = if matches!(access.access, PlaceAccess::Borrow(_)) {
+                borrow_field_mask
+            } else {
+                None
+            };
+            self.access_with_mask(state, &access, mask).map_err(fail)?;
         }
         self.apply_flows(state, flows).map_err(fail)?;
         // Facts established by the completed operation.
+        for pair in propagated_neq {
+            state.neq.insert(pair, ());
+        }
+        if let Some((d, cond)) = propagated_cond {
+            state.neq_conds.insert(d, cond);
+        }
         if let InstructionKind::Assign { dest, value } = kind {
             match value {
                 Rvalue::Aggregate {
@@ -349,6 +511,25 @@ impl<'a> Kernel<'a> {
                 }
                 Rvalue::Use(Operand::Const(zil_ir::body::ConstValue::Bool(set))) => {
                     self.establish_flag(state, dest, *set);
+                }
+                Rvalue::Binary {
+                    op:
+                        op @ (zil_ir::body::BinOp::Ne
+                        | zil_ir::body::BinOp::Eq
+                        | zil_ir::body::BinOp::Lt
+                        | zil_ir::body::BinOp::Gt),
+                    lhs: Operand::Copy(lp) | Operand::Move(lp),
+                    rhs: Operand::Copy(rp) | Operand::Move(rp),
+                } => {
+                    if let (Some(d), Some(a), Some(b)) =
+                        (dest.as_local(), lp.as_local(), rp.as_local())
+                        && a != b
+                    {
+                        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                        state
+                            .neq_conds
+                            .insert(d, (lo, hi, *op != zil_ir::body::BinOp::Eq));
+                    }
                 }
                 Rvalue::Use(_)
                 | Rvalue::Ref { .. }
@@ -406,6 +587,23 @@ impl<'a> Kernel<'a> {
             | Terminator::Unreachable
             | Terminator::Trap(_) => None,
         };
+        let discr_neq = match term {
+            Terminator::Switch {
+                discr: Operand::Copy(p) | Operand::Move(p),
+                ..
+            }
+            | Terminator::Assert {
+                cond: Operand::Copy(p) | Operand::Move(p),
+                ..
+            } => p.as_local().and_then(|d| state.neq_conds.get(&d).copied()),
+            Terminator::Switch { .. }
+            | Terminator::Goto { .. }
+            | Terminator::Return { .. }
+            | Terminator::Call { .. }
+            | Terminator::Assert { .. }
+            | Terminator::Unreachable
+            | Terminator::Trap(_) => None,
+        };
         match term {
             Terminator::Unreachable => return Err(fail(ViolationKind::ReachableUnreachable)),
             Terminator::Trap(_) => return Ok(Vec::new()),
@@ -425,7 +623,8 @@ impl<'a> Kernel<'a> {
         self.check_store_mutation_conflict(&state, term, at)
             .map_err(fail)?;
         for access in term.accesses() {
-            self.access(&mut state, &access).map_err(fail)?;
+            self.access_with_mask(&mut state, &access, None)
+                .map_err(fail)?;
         }
         self.apply_terminator_flows(&mut state, term, &flows)
             .map_err(fail)?;
@@ -443,13 +642,47 @@ impl<'a> Kernel<'a> {
         for (kind, target) in term.edges() {
             let mut s = state.clone();
             for access in term.edge_accesses(kind) {
-                self.access(&mut s, &access).map_err(fail)?;
+                self.access_with_mask(&mut s, &access, None).map_err(fail)?;
             }
             self.apply_edge_flows(&mut s, term, kind, &flows)
                 .map_err(fail)?;
             self.prune(&mut s, &self.live.entry(target).clone());
             if let (Some(q), Terminator::Switch { arms, .. }) = (&discr_flag, term) {
                 self.refine_by_flag(&mut s, q, arms, kind);
+            }
+            if let Some((lo, hi, on_true)) = discr_neq {
+                match term {
+                    Terminator::Switch { arms, .. } => {
+                        let edge_val = match kind {
+                            EdgeKind::SwitchArm(v) => Some(v),
+                            EdgeKind::SwitchOtherwise => {
+                                let covered = |v: u128| arms.iter().any(|(a, _)| *a == v);
+                                match (covered(0), covered(1)) {
+                                    (true, false) => Some(1),
+                                    (false, true) => Some(0),
+                                    (true, true) | (false, false) => None,
+                                }
+                            }
+                            EdgeKind::Goto
+                            | EdgeKind::CallReturn
+                            | EdgeKind::CallCancel
+                            | EdgeKind::AssertOk => None,
+                        };
+                        if edge_val == Some(u128::from(on_true)) {
+                            s.neq.insert((lo, hi), ());
+                        }
+                    }
+                    Terminator::Assert { expected, .. } => {
+                        if *expected == on_true {
+                            s.neq.insert((lo, hi), ());
+                        }
+                    }
+                    Terminator::Goto { .. }
+                    | Terminator::Return { .. }
+                    | Terminator::Call { .. }
+                    | Terminator::Unreachable
+                    | Terminator::Trap(_) => {}
+                }
             }
             let feasible = match (&discr_tag, kind) {
                 (Some(q), EdgeKind::SwitchArm(v)) => {
@@ -522,9 +755,27 @@ impl<'a> Kernel<'a> {
 
     // ---- access rule ---------------------------------------------------------
 
-    fn access(&self, state: &mut State, access: &Access<'_>) -> Result<(), ViolationKind> {
+    fn access_with_mask(
+        &self,
+        state: &mut State,
+        access: &Access<'_>,
+        field_mask: Option<&[(FieldRef, crate::loans::LoanKind)]>,
+    ) -> Result<(), ViolationKind> {
         let place: &Place = &access.place;
-        self.loan_conflict(state, place, access.access)?;
+        if let Some(fields) = field_mask {
+            for (fref, fk) in fields {
+                let fp = place.clone().field(*fref);
+                let fa = PlaceAccess::Borrow(match fk {
+                    crate::loans::LoanKind::Shared => zil_ir::body::Mutability::Shared,
+                    crate::loans::LoanKind::Exclusive | crate::loans::LoanKind::Desc => {
+                        zil_ir::body::Mutability::Exclusive
+                    }
+                });
+                self.loan_conflict(state, &fp, fa)?;
+            }
+        } else {
+            self.loan_conflict(state, place, access.access)?;
+        }
         self.check_variant_steps(state, place)?;
         let path = self
             .paths
@@ -728,6 +979,12 @@ impl<'a> Kernel<'a> {
                     || written.relation(p) == PlaceRelation::Disjoint
                     || same_enum_sibling_variant(written, p))
         });
+        state
+            .neq
+            .retain(|(a, b), _| !key_written(a) && !key_written(b));
+        state
+            .neq_conds
+            .retain(|k, (a, b, _)| !key_written(k) && !key_written(a) && !key_written(b));
     }
 
     fn invalidate_root(&self, state: &mut State, root: PlaceRoot) {
@@ -738,6 +995,12 @@ impl<'a> Kernel<'a> {
         state
             .flags
             .retain(|l, p| p.root != root && PlaceRoot::Local(*l) != root);
+        if let PlaceRoot::Local(rl) = root {
+            state.neq.retain(|(a, b), _| *a != rl && *b != rl);
+            state
+                .neq_conds
+                .retain(|k, (a, b, _)| *k != rl && *a != rl && *b != rl);
+        }
     }
 
     /// After `flag = set`: if `flag` is declared for a place whose whole

@@ -176,6 +176,7 @@ impl Cell {
 /// an uninitialized parent (`WriteIntoUninitParent`), so a write never
 /// needs to invent the shape of a missing aggregate; reaching one is an
 /// internal error.
+#[derive(PartialEq, Eq)]
 struct Resolved {
     ptr: Ptr,
     ty: TyId,
@@ -774,6 +775,17 @@ impl<'m> Machine<'m> {
                 let previous = self.take(&r)?;
                 self.set_local(*old, previous)?;
                 self.write(&r, v)
+            }
+            InstructionKind::Swap { left, right } => {
+                let rl = self.resolve(left)?;
+                let rr = self.resolve(right)?;
+                if rl != rr {
+                    let vl = self.take(&rl)?;
+                    let vr = self.take(&rr)?;
+                    self.write(&rl, vr)?;
+                    self.write(&rr, vl)?;
+                }
+                Ok(())
             }
             InstructionKind::StorageLive(l) | InstructionKind::StorageDead(l) => {
                 self.set_local(*l, Cell::Uninit)

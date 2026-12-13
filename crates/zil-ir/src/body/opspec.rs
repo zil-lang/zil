@@ -298,6 +298,20 @@ impl InstructionKind {
                     role: OperandRole::ReplacedOld,
                 });
             }
+            InstructionKind::Swap { left, right } => {
+                push_place(
+                    &mut out,
+                    left,
+                    PlaceAccess::ReplaceInstance,
+                    OperandRole::Lhs,
+                );
+                push_place(
+                    &mut out,
+                    right,
+                    PlaceAccess::ReplaceInstance,
+                    OperandRole::Rhs,
+                );
+            }
             InstructionKind::RegisterDefer { closure, .. } => {
                 push_operand(&mut out, closure, OperandRole::DeferClosure)
             }
@@ -314,7 +328,9 @@ impl InstructionKind {
     pub fn effects(&self) -> EffectSet {
         let base = match self {
             InstructionKind::Assign { value, .. } => rvalue_effects(value),
-            InstructionKind::Drop { .. } | InstructionKind::Replace { .. } => EffectSet::EMPTY,
+            InstructionKind::Drop { .. }
+            | InstructionKind::Replace { .. }
+            | InstructionKind::Swap { .. } => EffectSet::EMPTY,
             InstructionKind::StorageLive(_) | InstructionKind::StorageDead(_) => {
                 EffectSet::EMPTY.with(Effect::Storage)
             }
@@ -1092,6 +1108,11 @@ pub fn check_instruction(
             let ty = cx.place_ty(place)?;
             cx.expect(ty, operand_ty(value, cx)?)?;
             cx.expect(ty, local(*old)?)
+        }
+        InstructionKind::Swap { left, right } => {
+            let lty = cx.place_ty(left)?;
+            let rty = cx.place_ty(right)?;
+            cx.expect(lty, rty)
         }
         InstructionKind::StorageLive(l) | InstructionKind::StorageDead(l) => local(*l).map(|_| ()),
         InstructionKind::ScopeEnter(_)
