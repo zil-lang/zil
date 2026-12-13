@@ -323,25 +323,27 @@ fn type_ref_mentions_ct_type(ty: &ast::TypeRef) -> bool {
             (path.len() == 1 && path[0] == "Type")
                 || args.iter().any(|a| match a {
                     ast::GenericArg::Type(t) => type_ref_mentions_ct_type(t),
-                    ast::GenericArg::Lifetime(_)
+                    ast::GenericArg::Scope(_)
                     | ast::GenericArg::Const(_)
                     | ast::GenericArg::AssociatedBinding(_) => false,
                 })
         }
-        ast::TypeKind::Reference { inner, .. }
+        ast::TypeKind::Ref { ty: inner, .. }
+        | ast::TypeKind::ScopePtr { ty: inner, .. }
+        | ast::TypeKind::RawPtr { ty: inner, .. }
         | ast::TypeKind::Group(inner)
         | ast::TypeKind::Array { element: inner, .. }
-        | ast::TypeKind::Optional(inner)
-        | ast::TypeKind::ForLifetime { inner, .. } => type_ref_mentions_ct_type(inner),
+        | ast::TypeKind::Optional { ty: inner }
+        | ast::TypeKind::ForScope { ty: inner, .. } => type_ref_mentions_ct_type(inner),
         ast::TypeKind::Tuple(ts) | ast::TypeKind::Union(ts) | ast::TypeKind::Impl(ts) => {
             ts.iter().any(type_ref_mentions_ct_type)
         }
-        ast::TypeKind::Function { params, result }
+        ast::TypeKind::Function { params, result, .. }
         | ast::TypeKind::ForeignFunction { params, result, .. } => {
             params.iter().any(type_ref_mentions_ct_type) || type_ref_mentions_ct_type(result)
         }
-        ast::TypeKind::Error { error, result } => {
-            type_ref_mentions_ct_type(error) || type_ref_mentions_ct_type(result)
+        ast::TypeKind::ErrorUnion { ok, err } => {
+            type_ref_mentions_ct_type(ok) || type_ref_mentions_ct_type(err)
         }
         ast::TypeKind::Dyn { .. } => false,
         ast::TypeKind::MetaEval(_) | ast::TypeKind::MetaSplice(_) | ast::TypeKind::MetaBlock(_) => {
@@ -374,11 +376,31 @@ fn hash_attrs(h: &mut FingerprintBuilder, attrs: &[ast::Attribute], src: &str) {
     }
 }
 
+fn hash_scope_ref(h: &mut FingerprintBuilder, scope: &ast::ScopeRef) {
+    hash_path(h, &scope.path);
+}
+
+fn hash_source_ref(h: &mut FingerprintBuilder, source: &ast::SourceRef) {
+    match source {
+        ast::SourceRef::Path(path) => {
+            h.update(b"P");
+            hash_path(h, path);
+        }
+        ast::SourceRef::Set(items) => {
+            h.update(b"S");
+            h.update(&(items.len() as u64).to_le_bytes());
+            for item in items {
+                hash_source_ref(h, item);
+            }
+        }
+    }
+}
+
 fn hash_generic_arg(h: &mut FingerprintBuilder, arg: &ast::GenericArg, src: &str) {
     match arg {
-        ast::GenericArg::Lifetime(l) => {
+        ast::GenericArg::Scope(s) => {
             h.update(b"L");
-            hash_str(h, l);
+            hash_scope_ref(h, s);
         }
         ast::GenericArg::Type(t) => {
             h.update(b"T");
@@ -429,19 +451,34 @@ fn hash_type_ref(h: &mut FingerprintBuilder, ty: &ast::TypeRef, src: &str) {
                 hash_generic_arg(h, a, src);
             }
         }
-        ast::TypeKind::Reference {
-            lifetime,
-            mutable,
-            inner,
+        ast::TypeKind::Ref {
+            ty: inner,
+            unique,
+            source,
         } => {
             h.update(b"TR");
-            h.update(&[u8::from(*mutable)]);
-            if let Some(l) = lifetime {
+            h.update(&[u8::from(*unique)]);
+            if let Some(src_ref) = source {
                 h.update(b"1");
-                hash_str(h, l);
+                hash_source_ref(h, src_ref);
             } else {
                 h.update(b"0");
             }
+            hash_type_ref(h, inner, src);
+        }
+        ast::TypeKind::ScopePtr { ty: inner, scope } => {
+            h.update(b"TS");
+            if let Some(scope_ref) = scope {
+                h.update(b"1");
+                hash_scope_ref(h, scope_ref);
+            } else {
+                h.update(b"0");
+            }
+            hash_type_ref(h, inner, src);
+        }
+        ast::TypeKind::RawPtr { ty: inner, write } => {
+            h.update(b"TP");
+            h.update(&[u8::from(*write)]);
             hash_type_ref(h, inner, src);
         }
         ast::TypeKind::Tuple(ts) => {
@@ -465,13 +502,23 @@ fn hash_type_ref(h: &mut FingerprintBuilder, ty: &ast::TypeRef, src: &str) {
                 h.update(b"0");
             }
         }
-        ast::TypeKind::Function { params, result } => {
+        ast::TypeKind::Function {
+            params,
+            result,
+            contract,
+        } => {
             h.update(b"TF");
             h.update(&(params.len() as u64).to_le_bytes());
             for p in params {
                 hash_type_ref(h, p, src);
             }
             hash_type_ref(h, result, src);
+            if let Some(c) = contract {
+                h.update(b"1");
+                hash_span_slice(h, src, c.span);
+            } else {
+                h.update(b"0");
+            }
         }
         ast::TypeKind::ForeignFunction {
             abi,
@@ -486,14 +533,14 @@ fn hash_type_ref(h: &mut FingerprintBuilder, ty: &ast::TypeRef, src: &str) {
             }
             hash_type_ref(h, result, src);
         }
-        ast::TypeKind::Optional(inner) => {
+        ast::TypeKind::Optional { ty: inner } => {
             h.update(b"TO");
             hash_type_ref(h, inner, src);
         }
-        ast::TypeKind::Error { error, result } => {
+        ast::TypeKind::ErrorUnion { ok, err } => {
             h.update(b"TE");
-            hash_type_ref(h, error, src);
-            hash_type_ref(h, result, src);
+            hash_type_ref(h, ok, src);
+            hash_type_ref(h, err, src);
         }
         ast::TypeKind::Union(ts) => {
             h.update(b"TU");
@@ -518,9 +565,9 @@ fn hash_type_ref(h: &mut FingerprintBuilder, ty: &ast::TypeRef, src: &str) {
                 hash_dyn_binding(h, b, src);
             }
         }
-        ast::TypeKind::ForLifetime { lifetime, inner } => {
+        ast::TypeKind::ForScope { scope, ty: inner } => {
             h.update(b"TL");
-            hash_str(h, lifetime);
+            hash_str(h, scope);
             hash_type_ref(h, inner, src);
         }
         ast::TypeKind::Impl(ts) => {
@@ -557,7 +604,7 @@ fn hash_generic_params(h: &mut FingerprintBuilder, gs: &[ast::GenericParam], src
                     hash_type_ref(h, b, src);
                 }
             }
-            ast::GenericParamKind::Lifetime => h.update(b"GL"),
+            ast::GenericParamKind::Scope => h.update(b"GL"),
             ast::GenericParamKind::Const(ty) => {
                 h.update(b"GC");
                 hash_type_ref(h, ty, src);
@@ -574,7 +621,7 @@ fn hash_bound_clauses(h: &mut FingerprintBuilder, clauses: &[ast::BoundClause], 
                 h.update(b"BT");
                 hash_type_ref(h, t, src);
             }
-            ast::BoundSubject::Lifetime(l) => {
+            ast::BoundSubject::Scope(l) => {
                 h.update(b"BL");
                 hash_str(h, l);
             }
@@ -583,9 +630,9 @@ fn hash_bound_clauses(h: &mut FingerprintBuilder, clauses: &[ast::BoundClause], 
         for b in &c.bounds {
             hash_type_ref(h, b, src);
         }
-        if let Some(lb) = &c.lifetime_bound {
+        if let Some(sb) = &c.scope_bound {
             h.update(b"1");
-            hash_str(h, lb);
+            hash_str(h, sb);
         } else {
             h.update(b"0");
         }
@@ -1258,9 +1305,9 @@ fn stmt_has_comptime(stmt: &ast::Stmt) -> bool {
         ast::StmtKind::Return(e) => e.as_ref().is_some_and(expr_has_comptime),
         ast::StmtKind::Yield(e) => expr_has_comptime(e),
         ast::StmtKind::Break | ast::StmtKind::Continue => false,
-        ast::StmtKind::Defer(b) | ast::StmtKind::Loop(b) | ast::StmtKind::Unsafe(b) => {
-            block_has_comptime(b)
-        }
+        ast::StmtKind::Defer(b)
+        | ast::StmtKind::Loop { body: b, .. }
+        | ast::StmtKind::Unsafe(b) => block_has_comptime(b),
         ast::StmtKind::If {
             condition,
             then_body,
@@ -1273,9 +1320,9 @@ fn stmt_has_comptime(stmt: &ast::Stmt) -> bool {
                     ast::ElseBranch::If(s) => stmt_has_comptime(s),
                 })
         }
-        ast::StmtKind::While { condition, body } => {
-            cond_has_comptime(condition) || block_has_comptime(body)
-        }
+        ast::StmtKind::While {
+            condition, body, ..
+        } => cond_has_comptime(condition) || block_has_comptime(body),
         ast::StmtKind::For { iterable, body, .. } => {
             expr_has_comptime(iterable) || block_has_comptime(body)
         }
@@ -1289,10 +1336,9 @@ fn stmt_has_comptime(stmt: &ast::Stmt) -> bool {
                         }
                 })
         }
-        ast::StmtKind::With { value, body, .. } => {
-            expr_has_comptime(value) || block_has_comptime(body)
-        }
-        ast::StmtKind::Assign { target, value, .. } => {
+        ast::StmtKind::Assign { target, value, .. }
+        | ast::StmtKind::XorAssign { target, value }
+        | ast::StmtKind::CoalesceAssign { target, value } => {
             expr_has_comptime(target) || expr_has_comptime(value)
         }
         ast::StmtKind::Expression(e) => expr_has_comptime(e),
@@ -1307,25 +1353,66 @@ fn cond_has_comptime(c: &ast::Condition) -> bool {
     }
 }
 
+fn chain_step_has_comptime(step: &ast::ChainStep) -> bool {
+    match step {
+        ast::ChainStep::Member { .. }
+        | ast::ChainStep::Propagate { .. }
+        | ast::ChainStep::Deref { .. }
+        | ast::ChainStep::Borrow { .. }
+        | ast::ChainStep::AddrOf { .. }
+        | ast::ChainStep::Place { .. } => false,
+        ast::ChainStep::Index { index, .. } => expr_has_comptime(index),
+        ast::ChainStep::Slice { start, end, .. } => {
+            start.as_ref().is_some_and(|x| expr_has_comptime(x))
+                || end.as_ref().is_some_and(|x| expr_has_comptime(x))
+        }
+        ast::ChainStep::Call { arguments, .. } => {
+            arguments.iter().any(|a| expr_has_comptime(&a.value))
+        }
+        ast::ChainStep::TypeApply { arguments, .. } => arguments.iter().any(|a| match a {
+            ast::GenericArg::Type(t) => type_ref_mentions_ct_type(t),
+            ast::GenericArg::Const(ce) => expr_has_comptime(ce),
+            ast::GenericArg::Scope(_) | ast::GenericArg::AssociatedBinding(_) => false,
+        }),
+    }
+}
+
 fn expr_has_comptime(e: &ast::Expr) -> bool {
     match &e.kind {
         ast::ExprKind::MetaEval(_)
         | ast::ExprKind::MetaSplice(_)
         | ast::ExprKind::MetaBlock(_)
         | ast::ExprKind::Quote { .. }
-        | ast::ExprKind::SyntaxIsland { .. } => true,
-        ast::ExprKind::Literal(_) | ast::ExprKind::Name(_) | ast::ExprKind::ReceiverMember(_) => {
-            false
-        }
+        | ast::ExprKind::SyntaxExt { .. } => true,
+        ast::ExprKind::Literal(_)
+        | ast::ExprKind::Name(_)
+        | ast::ExprKind::ReceiverMember(_)
+        | ast::ExprKind::Break
+        | ast::ExprKind::Continue => false,
+        ast::ExprKind::Return(inner) => inner.as_ref().is_some_and(|e| expr_has_comptime(e)),
         ast::ExprKind::Group(inner)
-        | ast::ExprKind::Unary { operand: inner, .. }
-        | ast::ExprKind::Try(inner)
+        | ast::ExprKind::Not { expr: inner }
+        | ast::ExprKind::Neg { expr: inner }
+        | ast::ExprKind::Borrow { expr: inner, .. }
+        | ast::ExprKind::Deref { expr: inner }
+        | ast::ExprKind::Place { expr: inner, .. }
+        | ast::ExprKind::AddrOf { expr: inner, .. }
+        | ast::ExprKind::Propagate { expr: inner }
+        | ast::ExprKind::Give { expr: inner }
         | ast::ExprKind::Member { object: inner, .. } => expr_has_comptime(inner),
+        ast::ExprKind::OptionalChain { expr, postfix } => {
+            expr_has_comptime(expr) || postfix.iter().any(chain_step_has_comptime)
+        }
         ast::ExprKind::Ascribed { ty, value } => {
             type_ref_mentions_ct_type(ty) || expr_has_comptime(value)
         }
         ast::ExprKind::Tuple(es) | ast::ExprKind::Array(es) => es.iter().any(expr_has_comptime),
         ast::ExprKind::Binary { left, right, .. }
+        | ast::ExprKind::Xor { left, right }
+        | ast::ExprKind::Coalesce {
+            expr: left,
+            else_expr: right,
+        }
         | ast::ExprKind::Pipeline {
             input: left,
             target: right,
@@ -1344,7 +1431,7 @@ fn expr_has_comptime(e: &ast::Expr) -> bool {
                 || arguments.iter().any(|a| match a {
                     ast::GenericArg::Type(t) => type_ref_mentions_ct_type(t),
                     ast::GenericArg::Const(ce) => expr_has_comptime(ce),
-                    ast::GenericArg::Lifetime(_) | ast::GenericArg::AssociatedBinding(_) => false,
+                    ast::GenericArg::Scope(_) | ast::GenericArg::AssociatedBinding(_) => false,
                 })
         }
         ast::ExprKind::Call { callee, arguments } => {
@@ -1370,6 +1457,20 @@ fn expr_has_comptime(e: &ast::Expr) -> bool {
                 || expr_has_comptime(then_value)
                 || expr_has_comptime(else_value)
         }
+        ast::ExprKind::Merge { body: block, .. }
+        | ast::ExprKind::SyncBlock { block }
+        | ast::ExprKind::Block { block, .. } => block_has_comptime(block),
+        ast::ExprKind::Go { body, .. } => match body {
+            ast::GoBody::Expr(ex) => expr_has_comptime(ex),
+            ast::GoBody::Block(b) => block_has_comptime(b),
+        },
+        ast::ExprKind::Select { arms } => arms.iter().any(|arm| {
+            expr_has_comptime(&arm.candidate)
+                || match &arm.handler {
+                    ast::ArrowBody::Expression(ex) => expr_has_comptime(ex),
+                    ast::ArrowBody::Block(b) => block_has_comptime(b),
+                }
+        }),
     }
 }
 

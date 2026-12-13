@@ -1,6 +1,8 @@
-//! Unverified, source-shaped syntax. No node in this module grants a capability.
-//! `Span` always refers to the original UTF-8 byte range. Sugar is preserved here;
-//! zil-expand, not the parser, is responsible for explicit core temporaries.
+//! Unverified, source-shaped named semantic AST (`zil_scope.md §2.5`, `zil_async.md §2`).
+//!
+//! No node in this module grants a capability. `Span` always refers to the original
+//! UTF-8 byte range. Surface syntax symbols live solely in `crate::syntax_table`;
+//! downstream stages consume only these named AST nodes.
 
 use zil_base::{ModuleId, Span};
 
@@ -50,7 +52,10 @@ pub struct Function {
     pub params: Vec<Param>,
     pub return_type: Option<TypeRef>,
     pub where_clause: Vec<BoundClause>,
+    /// Legacy 1.5 `contract { ... }` clauses (retired in Stage 3).
     pub contract: Vec<ContractClause>,
+    /// ZIL 2.0 `with ...` contract (`Contract` node from `zil_scope.md §2.5`, `zil_async.md §2`).
+    pub with_contract: Option<Contract>,
     pub body: FunctionBody,
     pub span: Span,
 }
@@ -81,7 +86,8 @@ pub struct GenericParam {
 #[derive(Clone, Debug, PartialEq)]
 pub enum GenericParamKind {
     Type(Vec<TypeRef>),
-    Lifetime,
+    /// `ScopeParam{s}` (`<@s>`).
+    Scope,
     Const(TypeRef),
 }
 
@@ -89,14 +95,107 @@ pub enum GenericParamKind {
 pub struct BoundClause {
     pub subject: BoundSubject,
     pub bounds: Vec<TypeRef>,
-    pub lifetime_bound: Option<String>,
+    pub scope_bound: Option<String>,
     pub span: Span,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum BoundSubject {
     Type(TypeRef),
-    Lifetime(String),
+    Scope(String),
+}
+
+/// Scope target reference (`p`, `self`, `self.live`) used in `T@p`, `x@p`, `@g { ... }`, `go@s`, `<@s>`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ScopeRef {
+    pub path: Vec<String>,
+}
+
+impl ScopeRef {
+    pub fn single(name: impl Into<String>) -> Self {
+        Self {
+            path: vec![name.into()],
+        }
+    }
+    pub fn as_single_name(&self) -> Option<&str> {
+        (self.path.len() == 1).then(|| self.path[0].as_str())
+    }
+}
+
+/// Borrow source reference (`a`, `self.src`, `(a, b)`) used in `Ref{ty, unique, source}`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum SourceRef {
+    Path(Vec<String>),
+    Set(Vec<SourceRef>),
+}
+
+impl SourceRef {
+    pub fn single(name: impl Into<String>) -> Self {
+        Self::Path(vec![name.into()])
+    }
+    pub fn as_single_name(&self) -> Option<&str> {
+        match self {
+            Self::Path(path) if path.len() == 1 => Some(path[0].as_str()),
+            _ => None,
+        }
+    }
+}
+
+/// Compact/native addressing mode for `ScopeStruct` (`struct @S`, `struct @S: u32`, `struct @S: u16`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ScopeAddr {
+    Native,
+    U32,
+    U16,
+}
+
+/// ZIL 2.0 `Contract` (`with ...`) attached to functions and function types.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Contract {
+    pub items: Vec<ContractItem>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ContractItem {
+    /// `with sync` (`Contract{sync}`).
+    Sync(Span),
+    /// `with @p^`, `with @p~`, `with @p{T.f~, T.g^, @}`, `with self{stats~, _^}`.
+    Access(Access),
+}
+
+/// `Access{scope, mode}` (`zil_scope.md §2.5, §7.3`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Access {
+    pub scope: AccessTarget,
+    pub mode: AccessMode,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AccessTarget {
+    Scope(ScopeRef),
+    SelfReceiver,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AccessMode {
+    Read,
+    Write,
+    Fields(Vec<FieldAccess>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum FieldAccess {
+    /// `@` placement permission inside `@p{ ..., @ }`.
+    Place(Span),
+    /// Field path (`T.f~`, `T.g^`, `stats~`, `_^`, `_~`).
+    Field {
+        path: Vec<String>,
+        wildcard: bool,
+        unique: bool,
+        span: Span,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -111,10 +210,21 @@ pub enum TypeKind {
         path: Vec<String>,
         args: Vec<GenericArg>,
     },
-    Reference {
-        lifetime: Option<String>,
-        mutable: bool,
-        inner: Box<TypeRef>,
+    /// `Ref{ty, unique, source}` (`T^`, `T^p`, `T~`, `T~p`).
+    Ref {
+        ty: Box<TypeRef>,
+        unique: bool,
+        source: Option<SourceRef>,
+    },
+    /// `ScopePtr{ty, scope}` (`T@`, `T@p`).
+    ScopePtr {
+        ty: Box<TypeRef>,
+        scope: Option<ScopeRef>,
+    },
+    /// `RawPtr{ty, write}` (`T^&`, `T~&`).
+    RawPtr {
+        ty: Box<TypeRef>,
+        write: bool,
     },
     Tuple(Vec<TypeRef>),
     Group(Box<TypeRef>),
@@ -125,16 +235,21 @@ pub enum TypeKind {
     Function {
         params: Vec<TypeRef>,
         result: Box<TypeRef>,
+        contract: Option<Contract>,
     },
     ForeignFunction {
         abi: String,
         params: Vec<TypeRef>,
         result: Box<TypeRef>,
     },
-    Optional(Box<TypeRef>),
-    Error {
-        error: Box<TypeRef>,
-        result: Box<TypeRef>,
+    /// `Optional{ty}` (`T?`).
+    Optional {
+        ty: Box<TypeRef>,
+    },
+    /// `ErrorUnion{ok, err}` (`T!E`).
+    ErrorUnion {
+        ok: Box<TypeRef>,
+        err: Box<TypeRef>,
     },
     Union(Vec<TypeRef>),
     Dyn {
@@ -143,9 +258,10 @@ pub enum TypeKind {
         /// Explicit closed binding/finite slot list; never inferred from uses.
         bindings: Vec<DynBinding>,
     },
-    ForLifetime {
-        lifetime: String,
-        inner: Box<TypeRef>,
+    /// `ForScope{scope, ty}` (`for<@a> T`).
+    ForScope {
+        scope: String,
+        ty: Box<TypeRef>,
     },
     Impl(Vec<TypeRef>),
     MetaEval(Box<Expr>),
@@ -158,6 +274,7 @@ pub struct DynBinding {
     pub kind: DynBindingKind,
     pub span: Span,
 }
+
 #[derive(Clone, Debug, PartialEq)]
 // Variants are parser output consumed once; boxing would ripple through the parser.
 #[allow(clippy::large_enum_variant)]
@@ -179,11 +296,11 @@ pub enum DynBindingKind {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum GenericArg {
-    /// Explicit lifetime actual, resolved against its lexical declaration.
-    Lifetime(String),
+    /// Explicit scope actual (`@a`, `@self.live`), resolved against its lexical declaration.
+    Scope(ScopeRef),
     Type(TypeRef),
     Const(Expr),
-    /// A trait-application premise, never an ordinary Type/Const/Life actual.
+    /// A trait-application premise, never an ordinary Type/Const/Scope actual.
     /// Only type equations and explicitly typed constant equations are legal.
     AssociatedBinding(DynBinding),
 }
@@ -198,6 +315,8 @@ pub enum AggregateKind {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Aggregate {
     pub kind: AggregateKind,
+    /// `Some(addr)` marks `ScopeStruct{S, addr}` (`struct @S`, `struct @S: u32`, `struct @S: u16`).
+    pub scope_addr: Option<ScopeAddr>,
     pub name: String,
     pub generics: Vec<GenericParam>,
     pub fields: Vec<Field>,
@@ -346,28 +465,38 @@ pub enum StmtKind {
         else_body: Option<ElseBranch>,
     },
     While {
+        label: Option<String>,
         condition: Condition,
         body: Block,
     },
     For {
+        label: Option<String>,
         pattern: Pattern,
         iterable: Expr,
         body: Block,
     },
-    Loop(Block),
+    Loop {
+        label: Option<String>,
+        body: Block,
+    },
     Match {
         value: Expr,
         arms: Vec<MatchArm>,
-    },
-    With {
-        name: String,
-        value: Expr,
-        body: Block,
     },
     Unsafe(Block),
     Assign {
         target: Expr,
         op: AssignOp,
+        value: Expr,
+    },
+    /// `CoalesceAssign{target, value}` (`a ??= v`).
+    CoalesceAssign {
+        target: Expr,
+        value: Expr,
+    },
+    /// `XorAssign{target, value}` (`a |^= v`).
+    XorAssign {
+        target: Expr,
         value: Expr,
     },
     Expression(Expr),
@@ -404,7 +533,6 @@ pub enum AssignOp {
     Remainder,
     BitAnd,
     BitOr,
-    BitXor,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -418,12 +546,16 @@ pub enum PatternKind {
     Name(String),
     Wildcard,
     Literal(Literal),
-    Reference {
-        mutable: bool,
+    /// Borrow-binding pattern `p^` (`unique = false`) / `p~` (`unique = true`).
+    BindRef {
+        unique: bool,
         pattern: Box<Pattern>,
     },
-    /// Dereference pattern `&pat` (`mutable = false`) or `&mut pat` (`mutable = true`),
-    /// projecting through a reference scrutinee and matching `pattern` against the pointee.
+    /// Non-empty optional pattern `p?` (`zil_scope.md §2.3`).
+    BindSome {
+        pattern: Box<Pattern>,
+    },
+    /// Dereference pattern matching through a reference scrutinee.
     Deref {
         mutable: bool,
         pattern: Box<Pattern>,
@@ -513,6 +645,65 @@ impl PartialEq for ClosureContextMarker {
     }
 }
 
+/// Single step in an `OptionalChain{expr, postfix}` (`zil_scope.md §2.5, §2.6`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ChainStep {
+    /// `?.f` or `.f` inside a short-circuiting chain (`optional = true` for `?.`).
+    Member {
+        member: MemberName,
+        optional: bool,
+        span: Span,
+    },
+    /// `?[i]` or `[i]` inside a short-circuiting chain (`optional = true` for `?[`).
+    Index {
+        index: Box<Expr>,
+        optional: bool,
+        span: Span,
+    },
+    /// `[start..end]` slice inside a chain.
+    Slice {
+        start: Option<Box<Expr>>,
+        end: Option<Box<Expr>>,
+        span: Span,
+    },
+    /// `(args)` call inside a chain.
+    Call {
+        arguments: Vec<Argument>,
+        span: Span,
+    },
+    /// `::<>` type application inside a chain.
+    TypeApply {
+        arguments: Vec<GenericArg>,
+        span: Span,
+    },
+    /// `!` propagate inside a chain (`a?.b()!.c`).
+    Propagate { span: Span },
+    /// `.*` dereference inside a chain.
+    Deref { span: Span },
+    /// `^` / `~` borrow inside a chain.
+    Borrow { unique: bool, span: Span },
+    /// `.^&` / `.~&` raw addr-of inside a chain.
+    AddrOf { write: bool, span: Span },
+    /// `@` / `@p` placement inside a chain.
+    Place { scope: Option<ScopeRef>, span: Span },
+}
+
+/// Body of `Go{scope, body}` (`zil_async.md §2`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum GoBody {
+    Expr(Box<Expr>),
+    Block(Block),
+}
+
+/// Arm of `Select{arms}` (`zil_async.md §2, §7`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SelectArm {
+    pub pattern: Pattern,
+    pub candidate: Expr,
+    pub handler: ArrowBody,
+    pub span: Span,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExprKind {
     Literal(Literal),
@@ -527,9 +718,55 @@ pub enum ExprKind {
     },
     Tuple(Vec<Expr>),
     Array(Vec<Expr>),
-    Unary {
-        op: UnaryOp,
-        operand: Box<Expr>,
+    /// `Not{expr}` (`!x`: boolean logical NOT and integer bitwise NOT).
+    Not {
+        expr: Box<Expr>,
+    },
+    /// `Neg{expr}` (`-x`).
+    Neg {
+        expr: Box<Expr>,
+    },
+    /// `Borrow{expr, unique}` (`x^` / `x~`).
+    Borrow {
+        expr: Box<Expr>,
+        unique: bool,
+    },
+    /// `Deref{expr}` (`x.*`).
+    Deref {
+        expr: Box<Expr>,
+    },
+    /// `Place{expr, scope}` (`x@` / `x@p`).
+    Place {
+        expr: Box<Expr>,
+        scope: Option<ScopeRef>,
+    },
+    /// `AddrOf{expr, write}` (`x.^&` / `x.~&`).
+    AddrOf {
+        expr: Box<Expr>,
+        write: bool,
+    },
+    /// `Propagate{expr}` (`x!`).
+    Propagate {
+        expr: Box<Expr>,
+    },
+    /// `OptionalChain{expr, postfix}` (`x?.f`, `x?.m(a)`, `x?[i]`, `a?.b()!.c`).
+    OptionalChain {
+        expr: Box<Expr>,
+        postfix: Vec<ChainStep>,
+    },
+    /// `Coalesce{expr, else_expr}` (`x ?? d`).
+    Coalesce {
+        expr: Box<Expr>,
+        else_expr: Box<Expr>,
+    },
+    /// `Xor{left, right}` (`a |^ b`).
+    Xor {
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+    /// Legacy `give expr` (retained temporarily during Stages 1–2; deleted in Stage 3).
+    Give {
+        expr: Box<Expr>,
     },
     Binary {
         op: BinaryOp,
@@ -561,7 +798,6 @@ pub enum ExprKind {
         start: Option<Box<Expr>>,
         end: Option<Box<Expr>>,
     },
-    Try(Box<Expr>),
     Record {
         ty: Option<Box<Expr>>,
         base: Option<Box<Expr>>,
@@ -579,6 +815,34 @@ pub enum ExprKind {
         then_value: Box<Expr>,
         else_value: Box<Expr>,
     },
+    /// `Merge{label, scope, body}` (`@g { ... }`, `name: @g { ... }`).
+    Merge {
+        label: Option<String>,
+        scope: ScopeRef,
+        body: Block,
+    },
+    /// `Go{scope, body}` (`go f(a)`, `go { ... }`, `go@s f(a)`, `go@s { ... }`).
+    Go {
+        scope: Option<ScopeRef>,
+        body: GoBody,
+    },
+    /// `Select{arms}` (`select { p = e => h, ... }`).
+    Select {
+        arms: Vec<SelectArm>,
+    },
+    /// `SyncBlock{block}` (`sync { ... }`).
+    SyncBlock {
+        block: Block,
+    },
+    /// Labeled or value block expression (`name: { ... }`).
+    Block {
+        label: Option<String>,
+        block: Block,
+    },
+    /// Diverging control expressions (used e.g. as RHS of `??`: `m.get(k) ?? continue`).
+    Return(Option<Box<Expr>>),
+    Break,
+    Continue,
     MetaEval(Box<Expr>),
     MetaSplice(Box<Expr>),
     Quote {
@@ -586,7 +850,8 @@ pub enum ExprKind {
         template: QuoteTemplate,
     },
     MetaBlock(Block),
-    SyntaxIsland {
+    /// `SyntaxExt{path, tree}` (`#name { ... }`).
+    SyntaxExt {
         path: Vec<String>,
         tree: TokenTree,
     },
@@ -672,7 +937,7 @@ pub enum QuoteTokenTreeEntry {
 }
 
 /// Literal spelling is retained verbatim, including quotes and escape sequences.
-/// Numeric interpretation and the expected type belong to zil-types.
+/// Numeric interpretation and the expected type belong to zil-typeck.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Literal {
     Integer(String),
@@ -680,17 +945,6 @@ pub enum Literal {
     String(String),
     Char(String),
     Bool(bool),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UnaryOp {
-    Not,
-    Negate,
-    BitNot,
-    Dereference,
-    Borrow,
-    BorrowMut,
-    Give,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -706,7 +960,6 @@ pub enum BinaryOp {
     ShiftLeft,
     ShiftRight,
     BitAnd,
-    BitXor,
     BitOr,
     Range,
     RangeInclusive,

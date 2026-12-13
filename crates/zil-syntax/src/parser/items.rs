@@ -196,6 +196,7 @@ impl Parser<'_> {
             return_type,
             where_clause,
             contract,
+            with_contract: None,
             body,
             span: self.span_from(start),
         })
@@ -268,6 +269,7 @@ impl Parser<'_> {
             p.expect(Symbol::RBrace)?;
             Ok(Aggregate {
                 kind,
+                scope_addr: None,
                 name,
                 generics,
                 fields,

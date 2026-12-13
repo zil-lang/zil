@@ -275,7 +275,11 @@ impl Parser<'_> {
             let condition = self.condition()?;
             self.newlines();
             let body = self.block(false)?;
-            StmtKind::While { condition, body }
+            StmtKind::While {
+                label: None,
+                condition,
+                body,
+            }
         } else if self.eat_word("for") {
             let pattern = self.pattern()?;
             self.expect_word("in")?;
@@ -283,13 +287,17 @@ impl Parser<'_> {
             self.newlines();
             let body = self.block(false)?;
             StmtKind::For {
+                label: None,
                 pattern,
                 iterable,
                 body,
             }
         } else if self.eat_word("loop") {
             self.newlines();
-            StmtKind::Loop(self.block(false)?)
+            StmtKind::Loop {
+                label: None,
+                body: self.block(false)?,
+            }
         } else if self.eat_word("match") {
             let value = self.expr(false)?;
             self.newlines();
@@ -321,14 +329,11 @@ impl Parser<'_> {
                 Ok(arms)
             })?;
             StmtKind::Match { value, arms }
-        } else if self.eat_word("with") {
-            let name = self.ident_kind(QuoteNameNamespace::Value, QuoteNameRole::Binding)?;
-            self.expect(Symbol::Eq)?;
-            self.newlines();
-            let value = self.expr(false)?;
-            self.newlines();
-            let body = self.block(false)?;
-            StmtKind::With { name, value, body }
+        } else if self.at_word("with") {
+            return self.fail(
+                "E-PARSE-WITH-REMOVED",
+                "`with x = expr { ... }` has been removed; use a lexical block `{ let x = expr; ... }` (`with` is reserved for contract clauses)",
+            );
         } else if self.eat_word("unsafe") {
             self.newlines();
             StmtKind::Unsafe(self.block(false)?)
@@ -338,25 +343,32 @@ impl Parser<'_> {
             StmtKind::Meta(self.meta_statement()?)
         } else {
             let target = self.expr(true)?;
+            enum AssignKind {
+                Op(AssignOp),
+                Xor,
+                Coalesce,
+            }
             let assignment = match self.peek().kind {
-                TokenKind::Symbol(Symbol::Eq) => Some(AssignOp::Set),
-                TokenKind::Symbol(Symbol::PlusEq) => Some(AssignOp::Add),
-                TokenKind::Symbol(Symbol::MinusEq) => Some(AssignOp::Subtract),
-                TokenKind::Symbol(Symbol::StarEq) => Some(AssignOp::Multiply),
-                TokenKind::Symbol(Symbol::SlashEq) => Some(AssignOp::Divide),
-                TokenKind::Symbol(Symbol::PercentEq) => Some(AssignOp::Remainder),
-                TokenKind::Symbol(Symbol::AmpEq) => Some(AssignOp::BitAnd),
-                TokenKind::Symbol(Symbol::BarEq) => Some(AssignOp::BitOr),
-                TokenKind::Symbol(Symbol::CaretEq) => Some(AssignOp::BitXor),
+                TokenKind::Symbol(Symbol::Eq) => Some(AssignKind::Op(AssignOp::Set)),
+                TokenKind::Symbol(Symbol::PlusEq) => Some(AssignKind::Op(AssignOp::Add)),
+                TokenKind::Symbol(Symbol::MinusEq) => Some(AssignKind::Op(AssignOp::Subtract)),
+                TokenKind::Symbol(Symbol::StarEq) => Some(AssignKind::Op(AssignOp::Multiply)),
+                TokenKind::Symbol(Symbol::SlashEq) => Some(AssignKind::Op(AssignOp::Divide)),
+                TokenKind::Symbol(Symbol::PercentEq) => Some(AssignKind::Op(AssignOp::Remainder)),
+                TokenKind::Symbol(Symbol::AmpEq) => Some(AssignKind::Op(AssignOp::BitAnd)),
+                TokenKind::Symbol(Symbol::BarEq) => Some(AssignKind::Op(AssignOp::BitOr)),
+                TokenKind::Symbol(Symbol::CaretEq | Symbol::BarCaretEq) => Some(AssignKind::Xor),
+                TokenKind::Symbol(Symbol::QuestionQuestionEq) => Some(AssignKind::Coalesce),
                 _ => None,
             };
-            let result = if let Some(op) = assignment {
+            let result = if let Some(kind) = assignment {
                 self.bump();
                 self.newlines();
-                StmtKind::Assign {
-                    target,
-                    op,
-                    value: self.expr(true)?,
+                let value = self.expr(true)?;
+                match kind {
+                    AssignKind::Op(op) => StmtKind::Assign { target, op, value },
+                    AssignKind::Xor => StmtKind::XorAssign { target, value },
+                    AssignKind::Coalesce => StmtKind::CoalesceAssign { target, value },
                 }
             } else {
                 StmtKind::Expression(target)
@@ -401,9 +413,9 @@ impl Parser<'_> {
             } else if p.eat_word("_") {
                 PatternKind::Wildcard
             } else if p.eat_word("ref") {
-                let mutable = p.eat_word("mut");
-                PatternKind::Reference {
-                    mutable,
+                let unique = p.eat_word("mut");
+                PatternKind::BindRef {
+                    unique,
                     pattern: Box::new(p.pattern()?),
                 }
             } else if p.eat(Symbol::AmpAmp) {

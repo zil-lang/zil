@@ -51,6 +51,23 @@ test('module-scoped syntax use outside allowed modules rejected',()=>{
   fs.rmSync(dir,{recursive:true});
 });
 test('missing member manifest rejected',()=>assert.equal(checkMetadata({packages:[],workspace_members:['missing']},policy).ok,false));
+test('operator literal matching and TokenKind outside zil-syntax rejected',()=>{
+  const dir=fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),'zil-op-arch-'));
+  fs.mkdirSync(path.join(dir,'src'),{recursive:true});
+  const meta=mk([['zil-typeck',['zil-base','zil-syntax','zil-ir']],['zil-base',[]],['zil-syntax',['zil-base']],['zil-ir',['zil-base']]]);
+  meta.packages[0].manifest_path=path.join(dir,'Cargo.toml');
+  fs.writeFileSync(path.join(dir,'src/ok.rs'),'pub fn clean() -> bool { true }\n');
+  assert.equal(checkMetadata(meta,policy).ok,true);
+  fs.writeFileSync(path.join(dir,'src/bad_op.rs'),'pub fn bad(s: &str) -> bool { s == "??" }\n');
+  assert.equal(checkMetadata(meta,policy).ok,false);
+  fs.rmSync(path.join(dir,'src/bad_op.rs'));
+  fs.writeFileSync(path.join(dir,'src/bad_arm.rs'),'pub fn bad(s: &str) -> i32 { match s { "^" => 1, _ => 0 } }\n');
+  assert.equal(checkMetadata(meta,policy).ok,false);
+  fs.rmSync(path.join(dir,'src/bad_arm.rs'));
+  fs.writeFileSync(path.join(dir,'src/bad_tok.rs'),'pub fn bad(_: zil_syntax::token::TokenKind) {}\n');
+  assert.equal(checkMetadata(meta,policy).ok,false);
+  fs.rmSync(dir,{recursive:true});
+});
 const report={scope:'synthetic Cargo-metadata fixture tests only; not Rust code or ZIL semantic validation',node:process.version,total:results.length,passed:results.length,results};
 writeReport('architecture-tests.json',report);
 console.log(JSON.stringify(report,null,2));

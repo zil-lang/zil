@@ -154,7 +154,7 @@ fn syntax_is_contextual_in_standard_paths_aliases_and_ordinary_names() {
 }
 #[test]
 fn name_holes_have_exact_binding_namespaces() {
-    let ExprKind::Quote{template,..}=expression("quote<ItemList>{import $(module) as $(alias)\nfn f<$(ty),life $(lft),#$(constant):i32>(){let c=($(param):i32)=>$(body);with $(guard)=a{work()}}}").kind else {panic!()};
+    let ExprKind::Quote{template,..}=expression("quote<ItemList>{import $(module) as $(alias)\nfn f<$(ty),life $(lft),#$(constant):i32>(){let c=($(param):i32)=>$(body);let $(guard)=a;work()}}").kind else {panic!()};
     let expected = [
         (QuoteNameNamespace::Module, QuoteNameRole::Reference),
         (QuoteNameNamespace::Module, QuoteNameRole::Binding),
@@ -251,7 +251,7 @@ fn unknown_island_keeps_raw_dollars_comments_delimiters_and_utf8() {
     let StmtKind::Binding { value, .. } = &b.statements[0].kind else {
         panic!()
     };
-    let ExprKind::SyntaxIsland { tree, .. } = &value.kind else {
+    let ExprKind::SyntaxExt { tree, .. } = &value.kind else {
         panic!()
     };
     assert_eq!(&text[tree.span.start..tree.span.end], raw);

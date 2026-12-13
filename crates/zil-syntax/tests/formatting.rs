@@ -247,11 +247,11 @@ fn item_shape(item: &Item) -> String {
 fn ty_shape(ty: &TypeRef) -> String {
     match &ty.kind {
         TypeKind::Named { path, args } if args.is_empty() => path.join("."),
-        TypeKind::Reference {
-            lifetime,
-            mutable,
-            inner,
-        } => format!("ref:{lifetime:?}:{mutable}:{}", ty_shape(inner)),
+        TypeKind::Ref {
+            source,
+            unique,
+            ty: inner,
+        } => format!("ref:{source:?}:{unique}:{}", ty_shape(inner)),
         other => panic!("oracle fixture type {other:?}"),
     }
 }
@@ -317,7 +317,7 @@ fn expr_shape(expr: &Expr) -> String {
                 ArrowBody::Block(b) => block_shape(b),
             }
         ),
-        ExprKind::SyntaxIsland { path, tree } => format!("island:{path:?}:{}", tree_shape(tree)),
+        ExprKind::SyntaxExt { path, tree } => format!("island:{path:?}:{}", tree_shape(tree)),
         other => panic!("oracle fixture expression {other:?}"),
     }
 }

@@ -450,7 +450,7 @@ mod tests {
             panic!("type premise");
         };
         assert!(
-            matches!(&binding.kind, DynBindingKind::Type { member, value: TypeRef { kind: TypeKind::Reference { .. }, .. } } if member == &["Item"])
+            matches!(&binding.kind, DynBindingKind::Type { member, value: TypeRef { kind: TypeKind::Ref { .. }, .. } } if member == &["Item"])
         );
         let GenericArg::AssociatedBinding(binding) = &args[2] else {
             panic!("constant premise");
@@ -592,7 +592,7 @@ mod tests {
         let StmtKind::Expression(expr) = &body.statements[0].kind else {
             panic!();
         };
-        let ExprKind::SyntaxIsland { tree, .. } = &expr.kind else {
+        let ExprKind::SyntaxExt { tree, .. } = &expr.kind else {
             panic!();
         };
         fn text(tree: &TokenTree) -> String {

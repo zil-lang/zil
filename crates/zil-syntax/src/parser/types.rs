@@ -38,7 +38,11 @@ impl Parser<'_> {
             self.newlines();
             let result = Box::new(self.ty()?);
             return Ok(TypeRef {
-                kind: TypeKind::Function { params, result },
+                kind: TypeKind::Function {
+                    params,
+                    result,
+                    contract: None,
+                },
                 span: self.span_from(start),
             });
         }
@@ -59,9 +63,9 @@ impl Parser<'_> {
             self.newlines();
             let result = self.ty()?;
             value = TypeRef {
-                kind: TypeKind::Error {
-                    error: Box::new(value),
-                    result: Box::new(result),
+                kind: TypeKind::ErrorUnion {
+                    ok: Box::new(result),
+                    err: Box::new(value),
                 },
                 span: self.span_from(start),
             };
@@ -73,7 +77,9 @@ impl Parser<'_> {
         if self.eat(Symbol::Question) {
             let span = value.span.join(self.last);
             Ok(TypeRef {
-                kind: TypeKind::Optional(Box::new(value)),
+                kind: TypeKind::Optional {
+                    ty: Box::new(value),
+                },
                 span,
             })
         } else {
@@ -97,19 +103,15 @@ impl Parser<'_> {
         }
         let kind = if self.eat(Symbol::Amp) {
             self.newlines();
-            let lifetime = if self.peek().kind == TokenKind::Lifetime {
+            let source = if self.peek().kind == TokenKind::Lifetime {
                 let token = self.bump();
-                Some(self.text(&token)[1..].to_owned())
+                Some(SourceRef::single(&self.text(&token)[1..]))
             } else {
                 None
             };
-            let mutable = self.eat_word("mut");
-            let inner = Box::new(self.type_primary()?);
-            TypeKind::Reference {
-                lifetime,
-                mutable,
-                inner,
-            }
+            let unique = self.eat_word("mut");
+            let ty = Box::new(self.type_primary()?);
+            TypeKind::Ref { ty, unique, source }
         } else if self.eat(Symbol::LParen) {
             self.scoped(true, |p| {
                 if p.eat(Symbol::RParen) {
@@ -152,14 +154,14 @@ impl Parser<'_> {
             }
         } else if self.eat_word("for") {
             self.expect(Symbol::Lt)?;
-            let lifetime = self.scoped(true, |p| {
+            let scope = self.scoped(true, |p| {
                 p.expect_word("life")?;
-                let lifetime = p.ident_kind(QuoteNameNamespace::Label, QuoteNameRole::Binding)?;
+                let scope = p.ident_kind(QuoteNameNamespace::Label, QuoteNameRole::Binding)?;
                 p.close_angle()?;
-                Ok(lifetime)
+                Ok(scope)
             })?;
-            let inner = Box::new(self.ty()?);
-            TypeKind::ForLifetime { lifetime, inner }
+            let ty = Box::new(self.ty()?);
+            TypeKind::ForScope { scope, ty }
         } else if self.eat(Symbol::Hash) {
             let kind = if self.splice_ahead() {
                 self.bump();
@@ -267,7 +269,7 @@ impl Parser<'_> {
                     }));
                 } else if p.peek().kind == TokenKind::Lifetime {
                     let token = p.bump();
-                    args.push(GenericArg::Lifetime(p.text(&token)[1..].to_owned()));
+                    args.push(GenericArg::Scope(ScopeRef::single(&p.text(&token)[1..])));
                 } else if p.eat(Symbol::Minus) {
                     let value = match p.literal() {
                         Some(Literal::Integer(text)) => Literal::Integer(format!("-{text}")),
@@ -341,7 +343,7 @@ impl Parser<'_> {
                 let (name, kind) = if p.eat_word("life") {
                     (
                         p.ident_kind(QuoteNameNamespace::Label, QuoteNameRole::Binding)?,
-                        GenericParamKind::Lifetime,
+                        GenericParamKind::Scope,
                     )
                 } else if p.eat(Symbol::Hash) {
                     let name = p.ident_kind(QuoteNameNamespace::Value, QuoteNameRole::Binding)?;
@@ -417,16 +419,16 @@ impl Parser<'_> {
         let mut clauses = Vec::new();
         loop {
             let start = self.peek().span;
-            let (subject, bounds, lifetime_bound) = if self.peek().kind == TokenKind::Lifetime {
+            let (subject, bounds, scope_bound) = if self.peek().kind == TokenKind::Lifetime {
                 let token = self.bump();
                 let name = self.text(&token)[1..].to_owned();
                 self.expect(Symbol::Colon)?;
                 if self.peek().kind != TokenKind::Lifetime {
-                    return self.fail("E-PARSE-LIFETIME", "expected lifetime bound");
+                    return self.fail("E-PARSE-LIFETIME", "expected scope bound");
                 }
                 let token = self.bump();
                 (
-                    BoundSubject::Lifetime(name),
+                    BoundSubject::Scope(name),
                     Vec::new(),
                     Some(self.text(&token)[1..].to_owned()),
                 )
@@ -438,7 +440,7 @@ impl Parser<'_> {
             clauses.push(BoundClause {
                 subject,
                 bounds,
-                lifetime_bound,
+                scope_bound,
                 span: self.span_from(start),
             });
             if !self.eat(Symbol::Comma) {

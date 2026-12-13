@@ -1659,7 +1659,7 @@ pub fn collect_program<'a>(
             let lt_names: Vec<String> = ta
                 .generics
                 .iter()
-                .filter(|g| g.kind == ast::GenericParamKind::Lifetime)
+                .filter(|g| g.kind == ast::GenericParamKind::Scope)
                 .map(|g| g.name.clone())
                 .collect();
             match resolve_type_with_lifetimes(
@@ -1881,7 +1881,7 @@ fn resolve_callable_bound(
     types: &mut Types,
     diags: &mut Vec<Diagnostic>,
 ) -> Option<(ClosureKind, Vec<Ty>, Ty)> {
-    let b = if let ast::TypeKind::ForLifetime { inner, .. } = &b.kind {
+    let b = if let ast::TypeKind::ForScope { ty: inner, .. } = &b.kind {
         inner.as_ref()
     } else {
         b
@@ -2035,7 +2035,7 @@ fn resolve_trait_bound_args(
                     ));
                 }
             },
-            ast::GenericArg::Lifetime(_) => {}
+            ast::GenericArg::Scope(_) => {}
             ast::GenericArg::Const(_) => {
                 diags.push(diag::unsupported("non-type trait arguments", span));
             }
@@ -2156,7 +2156,7 @@ fn type_generics_in_scope(
     );
     let mut regions = Vec::new();
     for g in generics {
-        if matches!(g.kind, ast::GenericParamKind::Lifetime) {
+        if matches!(g.kind, ast::GenericParamKind::Scope) {
             regions.push(g.name.clone());
         }
     }
@@ -2192,7 +2192,7 @@ fn type_generics_in_scope(
                 }
                 out.push(info);
             }
-            ast::GenericParamKind::Lifetime => {}
+            ast::GenericParamKind::Scope => {}
             ast::GenericParamKind::Const(ty_ref) => {
                 let cty = match resolve_type_with_lifetimes(
                     ty_ref,
@@ -2251,7 +2251,7 @@ fn apply_where_clause(
     let mut extra = Vec::new();
     for clause in where_clause {
         match &clause.subject {
-            ast::BoundSubject::Lifetime(_) => {}
+            ast::BoundSubject::Scope(_) => {}
             ast::BoundSubject::Type(subj_ty) => {
                 if let ast::TypeKind::Named { path, args } = &subj_ty.kind
                     && args.is_empty()
@@ -4340,9 +4340,9 @@ fn collect_inherent_impl<'a>(
                     ));
                 }
             }
-            ast::BoundSubject::Lifetime(_) => {
+            ast::BoundSubject::Scope(_) => {
                 diags.push(diag::unsupported(
-                    "lifetime where clause on inherent impl",
+                    "scope where clause on inherent impl",
                     clause.span,
                 ));
             }
@@ -4680,7 +4680,7 @@ fn collect_trait_impl<'a>(
                     }),
                 );
             }
-            ast::GenericArg::Lifetime(_) => {}
+            ast::GenericArg::Scope(_) => {}
             ast::GenericArg::Const(_) | ast::GenericArg::AssociatedBinding(_) => {
                 diags.push(diag::unsupported("non-type trait arguments", trait_ty.span));
             }
@@ -5441,8 +5441,10 @@ fn resolve_type_with_lifetimes(
                                 None,
                                 types,
                             )?),
-                            ast::GenericArg::Lifetime(lt) => {
-                                let r = lifetimes.iter().rposition(|l| l == lt).map(|i| i as u32);
+                            ast::GenericArg::Scope(scope_ref) => {
+                                let r = scope_ref.as_single_name().and_then(|lt| {
+                                    lifetimes.iter().rposition(|l| l == lt).map(|i| i as u32)
+                                });
                                 regions.push(r);
                             }
                             ast::GenericArg::Const(expr) => {
@@ -5496,7 +5498,7 @@ fn resolve_type_with_lifetimes(
                                 None,
                                 types,
                             )?),
-                            ast::GenericArg::Lifetime(_) => {}
+                            ast::GenericArg::Scope(_) => {}
                             ast::GenericArg::Const(expr) => {
                                 if let Some(n) = eval_const_u32(expr, from, modules, mod_by_path) {
                                     tys.push(types.intern(TyData::ConstU32(n)));
@@ -5614,10 +5616,10 @@ fn resolve_type_with_lifetimes(
                 "array length must be a usize literal or const generic parameter",
             ))
         }
-        ast::TypeKind::Reference {
-            lifetime,
-            mutable,
-            inner,
+        ast::TypeKind::Ref {
+            ty: inner,
+            unique,
+            source,
         } => {
             let mut pointee = resolve_type_with_lifetimes(
                 inner,
@@ -5631,7 +5633,7 @@ fn resolve_type_with_lifetimes(
                 None,
                 types,
             )?;
-            if *mutable
+            if *unique
                 && let TyData::Desc(inner_ty) = *types.data(pointee)
                 && matches!(
                     types.data(inner_ty),
@@ -5644,17 +5646,29 @@ fn resolve_type_with_lifetimes(
             {
                 pointee = types.intern(TyData::Managed(inner_ty));
             }
-            let region = lifetime.as_deref().and_then(|lt| {
-                let name = lt.strip_prefix('\'').unwrap_or(lt);
-                lifetimes.iter().rposition(|r| r == name).map(|i| i as u32)
-            });
+            let region = source
+                .as_ref()
+                .and_then(|s| s.as_single_name())
+                .and_then(|lt| {
+                    let name = lt.strip_prefix('\'').unwrap_or(lt);
+                    lifetimes.iter().rposition(|r| r == name).map(|i| i as u32)
+                });
             Ok(types.intern(TyData::Ref {
                 region,
-                mutable: *mutable,
+                mutable: *unique,
                 pointee,
             }))
         }
-        ast::TypeKind::Function { params, result } => {
+        ast::TypeKind::ScopePtr { .. } => Err(diag::unsupported("scope pointer types", t.span)),
+        ast::TypeKind::RawPtr { .. } => Err(diag::unsupported("raw pointer types", t.span)),
+        ast::TypeKind::Function {
+            params,
+            result,
+            contract,
+        } => {
+            if contract.is_some() {
+                return Err(diag::unsupported("function type contracts", t.span));
+            }
             let mut ps = Vec::with_capacity(params.len());
             for p in params {
                 ps.push(resolve_type_with_lifetimes(
@@ -5687,9 +5701,9 @@ fn resolve_type_with_lifetimes(
                 result: r,
             }))
         }
-        ast::TypeKind::Error { error, result } => {
+        ast::TypeKind::ErrorUnion { ok, err } => {
             let err = resolve_type_with_lifetimes(
-                error,
+                err,
                 from,
                 generics,
                 lifetimes,
@@ -5701,7 +5715,7 @@ fn resolve_type_with_lifetimes(
                 types,
             )?;
             let ok = resolve_type_with_lifetimes(
-                result,
+                ok,
                 from,
                 generics,
                 lifetimes,
@@ -5758,7 +5772,7 @@ fn resolve_type_with_lifetimes(
                 result: r,
             })))
         }
-        ast::TypeKind::Optional(inner) => {
+        ast::TypeKind::Optional { ty: inner } => {
             let elem = resolve_type_with_lifetimes(
                 inner,
                 from,
@@ -5857,8 +5871,10 @@ fn resolve_type_with_lifetimes(
                                 ));
                             }
                         },
-                        ast::GenericArg::Lifetime(lt) => {
-                            let r = lifetimes.iter().rposition(|l| l == lt).map(|i| i as u32);
+                        ast::GenericArg::Scope(scope_ref) => {
+                            let r = scope_ref.as_single_name().and_then(|lt| {
+                                lifetimes.iter().rposition(|l| l == lt).map(|i| i as u32)
+                            });
                             trait_regions.push(r);
                         }
                         ast::GenericArg::Const(_) => {
@@ -5911,9 +5927,7 @@ fn resolve_type_with_lifetimes(
                 ))
             }
         }
-        ast::TypeKind::ForLifetime { .. } => {
-            Err(diag::unsupported("higher-ranked lifetimes", t.span))
-        }
+        ast::TypeKind::ForScope { .. } => Err(diag::unsupported("higher-ranked scopes", t.span)),
         ast::TypeKind::Impl(bounds) => {
             let Some(owner) = owner_fn else {
                 return Err(diag::unsupported(

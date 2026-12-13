@@ -445,17 +445,19 @@ fn collect_ast_impl_methods<'a>(sources: &[&'a ast::Module]) -> Vec<AstImplMetho
                 let target_path = match &imp.target.kind {
                     ast::TypeKind::Named { path, .. } if !path.is_empty() => Some(path.as_slice()),
                     ast::TypeKind::Named { .. }
-                    | ast::TypeKind::Reference { .. }
+                    | ast::TypeKind::Ref { .. }
+                    | ast::TypeKind::ScopePtr { .. }
+                    | ast::TypeKind::RawPtr { .. }
                     | ast::TypeKind::Tuple(_)
                     | ast::TypeKind::Group(_)
                     | ast::TypeKind::Array { .. }
                     | ast::TypeKind::Function { .. }
                     | ast::TypeKind::ForeignFunction { .. }
-                    | ast::TypeKind::Optional(_)
-                    | ast::TypeKind::Error { .. }
+                    | ast::TypeKind::Optional { .. }
+                    | ast::TypeKind::ErrorUnion { .. }
                     | ast::TypeKind::Union(_)
                     | ast::TypeKind::Dyn { .. }
-                    | ast::TypeKind::ForLifetime { .. }
+                    | ast::TypeKind::ForScope { .. }
                     | ast::TypeKind::Impl(_)
                     | ast::TypeKind::MetaEval(_)
                     | ast::TypeKind::MetaSplice(_)
@@ -533,7 +535,9 @@ fn collect_block_selects<'a>(b: &'a ast::Block, map: &mut FileFieldSelects<'a>) 
             ast::StmtKind::Binding { value, .. } | ast::StmtKind::Yield(value) => {
                 collect_expr_selects(value, map);
             }
-            ast::StmtKind::Assign { target, value, .. } => {
+            ast::StmtKind::Assign { target, value, .. }
+            | ast::StmtKind::CoalesceAssign { target, value }
+            | ast::StmtKind::XorAssign { target, value } => {
                 collect_expr_selects(target, map);
                 collect_expr_selects(value, map);
             }
@@ -563,20 +567,17 @@ fn collect_block_selects<'a>(b: &'a ast::Block, map: &mut FileFieldSelects<'a>) 
                     }
                 }
             }
-            ast::StmtKind::While { condition, body } => {
+            ast::StmtKind::While {
+                condition, body, ..
+            } => {
                 collect_cond_selects(condition, map);
                 collect_block_selects(body, map);
             }
-            ast::StmtKind::For { iterable, body, .. }
-            | ast::StmtKind::With {
-                value: iterable,
-                body,
-                ..
-            } => {
+            ast::StmtKind::For { iterable, body, .. } => {
                 collect_expr_selects(iterable, map);
                 collect_block_selects(body, map);
             }
-            ast::StmtKind::Loop(body)
+            ast::StmtKind::Loop { body, .. }
             | ast::StmtKind::Unsafe(body)
             | ast::StmtKind::Defer(body) => {
                 collect_block_selects(body, map);
@@ -625,6 +626,11 @@ fn collect_expr_selects<'a>(e: &'a ast::Expr, map: &mut FileFieldSelects<'a>) {
             }
         }
         ast::ExprKind::Binary { left, right, .. }
+        | ast::ExprKind::Xor { left, right }
+        | ast::ExprKind::Coalesce {
+            expr: left,
+            else_expr: right,
+        }
         | ast::ExprKind::Pipeline {
             input: left,
             target: right,
@@ -636,13 +642,51 @@ fn collect_expr_selects<'a>(e: &'a ast::Expr, map: &mut FileFieldSelects<'a>) {
             collect_expr_selects(left, map);
             collect_expr_selects(right, map);
         }
-        ast::ExprKind::Unary { operand, .. }
+        ast::ExprKind::Not { expr: operand }
+        | ast::ExprKind::Neg { expr: operand }
+        | ast::ExprKind::Borrow { expr: operand, .. }
+        | ast::ExprKind::Deref { expr: operand }
+        | ast::ExprKind::Place { expr: operand, .. }
+        | ast::ExprKind::AddrOf { expr: operand, .. }
+        | ast::ExprKind::Propagate { expr: operand }
+        | ast::ExprKind::Give { expr: operand }
         | ast::ExprKind::Group(operand)
-        | ast::ExprKind::Try(operand)
         | ast::ExprKind::Ascribed { value: operand, .. }
         | ast::ExprKind::TypeApply {
             callee: operand, ..
         } => collect_expr_selects(operand, map),
+        ast::ExprKind::OptionalChain { expr, postfix } => {
+            collect_expr_selects(expr, map);
+            for step in postfix {
+                match step {
+                    ast::ChainStep::Member { member, span, .. } => {
+                        if let ast::MemberName::Name(name) = member
+                            && let (Ok(start), Ok(end)) =
+                                (u32::try_from(span.start), u32::try_from(span.end))
+                        {
+                            map.entry(span.file)
+                                .or_default()
+                                .push((start, end, name.as_str()));
+                        }
+                    }
+                    ast::ChainStep::Index { index, .. } => collect_expr_selects(index, map),
+                    ast::ChainStep::Slice { start, end, .. } => {
+                        if let Some(s) = start {
+                            collect_expr_selects(s, map);
+                        }
+                        if let Some(en) = end {
+                            collect_expr_selects(en, map);
+                        }
+                    }
+                    ast::ChainStep::Call { arguments, .. } => {
+                        for a in arguments {
+                            collect_expr_selects(&a.value, map);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         ast::ExprKind::Call { callee, arguments } => {
             collect_expr_selects(callee, map);
             for a in arguments {
@@ -671,6 +715,23 @@ fn collect_expr_selects<'a>(e: &'a ast::Expr, map: &mut FileFieldSelects<'a>) {
             ast::ArrowBody::Expression(ex) => collect_expr_selects(ex, map),
             ast::ArrowBody::Block(b) => collect_block_selects(b, map),
         },
+        ast::ExprKind::Merge { body, .. }
+        | ast::ExprKind::SyncBlock { block: body }
+        | ast::ExprKind::Block { block: body, .. } => collect_block_selects(body, map),
+        ast::ExprKind::Go { body, .. } => match body {
+            ast::GoBody::Expr(ex) => collect_expr_selects(ex, map),
+            ast::GoBody::Block(b) => collect_block_selects(b, map),
+        },
+        ast::ExprKind::Select { arms } => {
+            for arm in arms {
+                collect_expr_selects(&arm.candidate, map);
+                match &arm.handler {
+                    ast::ArrowBody::Expression(ex) => collect_expr_selects(ex, map),
+                    ast::ArrowBody::Block(b) => collect_block_selects(b, map),
+                }
+            }
+        }
+        ast::ExprKind::Return(Some(ex)) => collect_expr_selects(ex, map),
         ast::ExprKind::Tuple(xs) | ast::ExprKind::Array(xs) => {
             for x in xs {
                 collect_expr_selects(x, map);

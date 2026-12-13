@@ -2111,3 +2111,82 @@ pub fn discover_tests(path: &Path, options: &CompileOptions) -> CompileResult<Ve
     }
     Ok(names)
 }
+
+/// Result of running parser-based `zil fix` migration on a single `.zil` file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FixFileOutcome {
+    pub path: PathBuf,
+    pub changed: bool,
+    pub output: String,
+}
+
+/// Migrates a single in-memory source unit using the parser-based AST migrator
+/// (`zil_syntax::fix`, driven by `zil_syntax::syntax_table`).
+pub fn fix_source(source: &SourceUnit, limits: &Limits) -> CompileResult<String> {
+    zil_syntax::fix::migrate_15_to_20_with_limits(source, limits)
+}
+
+fn collect_zil_files(path: &Path, out: &mut Vec<PathBuf>) -> CompileResult<()> {
+    if path.is_file() {
+        out.push(path.to_path_buf());
+        return Ok(());
+    }
+    if !path.is_dir() {
+        return Err(vec![Diagnostic::error(
+            Phase::Driver,
+            "E-FIX-PATH",
+            None,
+            format!("path not found: {}", path.display()),
+        )]);
+    }
+    let mut entries: Vec<PathBuf> = fs::read_dir(path)
+        .map_err(|error| {
+            vec![Diagnostic::error(
+                Phase::Driver,
+                "E-FIX-IO",
+                None,
+                format!("cannot read directory {}: {error}", path.display()),
+            )]
+        })?
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .collect();
+    entries.sort();
+    for entry in entries {
+        if entry.is_dir() {
+            collect_zil_files(&entry, out)?;
+        } else if entry.extension().and_then(|ext| ext.to_str()) == Some("zil") {
+            out.push(entry);
+        }
+    }
+    Ok(())
+}
+
+/// Runs parser-based `zil fix` across a file or directory of `.zil` files.
+/// When `write` is true, modified files are updated in place.
+pub fn fix_path(path: &Path, write: bool, limits: &Limits) -> CompileResult<Vec<FixFileOutcome>> {
+    let mut files = Vec::new();
+    collect_zil_files(path, &mut files)?;
+    let mut outcomes = Vec::with_capacity(files.len());
+    for (idx, file) in files.into_iter().enumerate() {
+        let source = read_source_unit(&file, FileId(idx as u32), ModuleId(idx as u32), limits)
+            .map_err(|diag| vec![diag])?;
+        let migrated = fix_source(&source, limits)?;
+        let changed = migrated != source.text;
+        if write && changed {
+            fs::write(&file, &migrated).map_err(|error| {
+                vec![Diagnostic::error(
+                    Phase::Driver,
+                    "E-FIX-WRITE",
+                    None,
+                    format!("cannot write {}: {error}", file.display()),
+                )]
+            })?;
+        }
+        outcomes.push(FixFileOutcome {
+            path: file,
+            changed,
+            output: migrated,
+        });
+    }
+    Ok(outcomes)
+}

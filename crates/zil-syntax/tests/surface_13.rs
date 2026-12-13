@@ -330,23 +330,26 @@ fn explicit_reference_and_option_parentheses_remain_distinct_while_shorthand_is_
     let module = parsed(
         "type Current = &i32?\ntype OptionalAddress = (&i32)?\ntype AddressOfOption = &(i32?)\ntype MutableOption = &mut (i64?)",
     );
-    let TypeKind::Optional(inner) = &alias(&module, 0).kind else {
+    let TypeKind::Optional { ty: inner } = &alias(&module, 0).kind else {
         panic!("existing &T? meaning")
     };
-    assert!(matches!(inner.kind, TypeKind::Reference { .. }));
-    let TypeKind::Optional(inner) = &alias(&module, 1).kind else {
+    assert!(matches!(inner.kind, TypeKind::Ref { .. }));
+    let TypeKind::Optional { ty: inner } = &alias(&module, 1).kind else {
         panic!("optional address")
     };
     assert!(matches!(inner.kind, TypeKind::Group(_)));
     for index in [2, 3] {
-        let TypeKind::Reference { inner, mutable, .. } = &alias(&module, index).kind else {
+        let TypeKind::Ref {
+            ty: inner, unique, ..
+        } = &alias(&module, index).kind
+        else {
             panic!("reference to option")
         };
-        assert_eq!(*mutable, index == 3);
+        assert_eq!(*unique, index == 3);
         let TypeKind::Group(inner) = &inner.kind else {
             panic!("explicit group")
         };
-        assert!(matches!(inner.kind, TypeKind::Optional(_)));
+        assert!(matches!(inner.kind, TypeKind::Optional { .. }));
     }
 }
 

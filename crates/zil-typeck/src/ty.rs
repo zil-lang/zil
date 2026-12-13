@@ -254,6 +254,10 @@ fn opaque_rank(o: &OpaqueKind) -> u8 {
 }
 
 impl Types {
+    pub fn var_kind(&self, id: VarId) -> VarKind {
+        self.vars[id.0 as usize].0
+    }
+
     pub fn intern(&mut self, data: TyData) -> Ty {
         if let Some(t) = self.by_data.get(&data) {
             return *t;

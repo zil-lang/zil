@@ -1,0 +1,1015 @@
+//! Parser-based AST migrator (`zil fix`): ZIL 1.5 surface -> ZIL 2.0 surface.
+//!
+//! Driven exclusively by the real parser AST and `crate::syntax_table` — never
+//! regex-rewrites type or expression positions. Comments, blank lines, and
+//! untouched source slices are preserved verbatim via recursive span splicing.
+
+use crate::ast::*;
+use crate::syntax_table::{NodeForm, surface};
+use zil_base::{CompileResult, Limits, SourceUnit, Span};
+
+/// Migrate a ZIL 1.5 source unit into ZIL 2.0 surface syntax using the parser AST
+/// and `crate::syntax_table`.
+pub fn migrate_15_to_20(source: &SourceUnit) -> CompileResult<String> {
+    migrate_15_to_20_with_limits(source, &Limits::default())
+}
+
+pub fn migrate_15_to_20_with_limits(source: &SourceUnit, limits: &Limits) -> CompileResult<String> {
+    let parsed = crate::parse_with_limits(source, limits);
+    if !parsed.is_ok() {
+        return Err(parsed.diagnostics);
+    }
+    let mut edits = Vec::new();
+    let migrator = Migrator { src: &source.text };
+    migrator.collect_module(&parsed.module, &mut edits);
+    Ok(apply_edits(&source.text, 0, source.text.len(), &edits))
+}
+
+#[derive(Clone, Debug)]
+struct Edit {
+    start: usize,
+    end: usize,
+    replacement: String,
+}
+
+fn apply_edits(src: &str, base_start: usize, base_end: usize, edits: &[Edit]) -> String {
+    let mut sorted: Vec<&Edit> = edits
+        .iter()
+        .filter(|e| e.start >= base_start && e.end <= base_end)
+        .collect();
+    sorted.sort_by_key(|e| (e.start, e.end));
+    let mut out = String::with_capacity(base_end.saturating_sub(base_start));
+    let mut cursor = base_start;
+    for edit in sorted {
+        if edit.start < cursor {
+            continue;
+        }
+        out.push_str(&src[cursor..edit.start]);
+        out.push_str(&edit.replacement);
+        cursor = edit.end;
+    }
+    if cursor < base_end {
+        out.push_str(&src[cursor..base_end]);
+    }
+    out
+}
+
+struct Migrator<'a> {
+    src: &'a str,
+}
+
+impl<'a> Migrator<'a> {
+    fn slice(&self, span: Span) -> &'a str {
+        &self.src[span.start..span.end]
+    }
+
+    fn rewrite_span(&self, span: Span, collect: impl FnOnce(&mut Vec<Edit>)) -> String {
+        let mut child_edits = Vec::new();
+        collect(&mut child_edits);
+        apply_edits(self.src, span.start, span.end, &child_edits)
+    }
+
+    fn collect_module(&self, module: &Module, edits: &mut Vec<Edit>) {
+        for item in &module.items {
+            self.collect_item(item, edits);
+        }
+    }
+
+    fn collect_item(&self, item: &Item, edits: &mut Vec<Edit>) {
+        for attr in &item.attributes {
+            for arg in &attr.arguments {
+                self.collect_expr(arg, edits);
+            }
+        }
+        match &item.kind {
+            ItemKind::Import(_) => {}
+            ItemKind::Function(f) => self.collect_fn(f, edits),
+            ItemKind::Aggregate(a) => {
+                self.collect_generics(&a.generics, edits);
+                for f in &a.fields {
+                    self.collect_field(f, edits);
+                }
+                for m in &a.methods {
+                    self.collect_item(m, edits);
+                }
+            }
+            ItemKind::Enum(e) => {
+                self.collect_generics(&e.generics, edits);
+                for v in &e.variants {
+                    for attr in &v.attributes {
+                        for arg in &attr.arguments {
+                            self.collect_expr(arg, edits);
+                        }
+                    }
+                    match &v.fields {
+                        VariantFields::Unit => {}
+                        VariantFields::Tuple(fs) => {
+                            for f in fs {
+                                self.collect_ty(&f.ty, edits);
+                            }
+                        }
+                        VariantFields::Record(fs) => {
+                            for f in fs {
+                                self.collect_field(f, edits);
+                            }
+                        }
+                    }
+                }
+            }
+            ItemKind::Trait(t) => {
+                self.collect_generics(&t.generics, edits);
+                for b in &t.bounds {
+                    self.collect_bound_ty(b, edits);
+                }
+                for m in &t.members {
+                    self.collect_item(m, edits);
+                }
+            }
+            ItemKind::Impl(i) => {
+                self.collect_generics(&i.generics, edits);
+                if let Some(tr) = &i.trait_type {
+                    self.collect_bound_ty(tr, edits);
+                }
+                self.collect_ty(&i.target, edits);
+                if let Some(p) = &i.receiver_default {
+                    self.collect_param(p, edits);
+                }
+                for w in &i.where_clause {
+                    self.collect_where(w, edits);
+                }
+                for m in &i.members {
+                    self.collect_item(m, edits);
+                }
+            }
+            ItemKind::TypeAlias(ta) => {
+                self.collect_generics(&ta.generics, edits);
+                for b in &ta.bounds {
+                    self.collect_bound_ty(b, edits);
+                }
+                if let Some(v) = &ta.value {
+                    self.collect_ty(v, edits);
+                }
+            }
+            ItemKind::Const(c) => {
+                if let Some(t) = &c.ty {
+                    self.collect_ty(t, edits);
+                }
+                if let Some(v) = &c.value {
+                    self.collect_expr(v, edits);
+                }
+            }
+            ItemKind::Extern { function, .. } => self.collect_fn(function, edits),
+            ItemKind::Meta(m) => match m {
+                MetaItem::If {
+                    condition,
+                    then_items,
+                    else_items,
+                } => {
+                    self.collect_expr(condition, edits);
+                    for it in then_items {
+                        self.collect_item(it, edits);
+                    }
+                    for it in else_items {
+                        self.collect_item(it, edits);
+                    }
+                }
+                MetaItem::For {
+                    iterable, items, ..
+                } => {
+                    self.collect_expr(iterable, edits);
+                    for it in items {
+                        self.collect_item(it, edits);
+                    }
+                }
+                MetaItem::Emit(e) => self.collect_expr(e, edits),
+            },
+        }
+    }
+
+    fn collect_fn(&self, f: &Function, edits: &mut Vec<Edit>) {
+        self.collect_generics(&f.generics, edits);
+        for p in &f.params {
+            self.collect_param(p, edits);
+        }
+        if let Some(ret) = &f.return_type {
+            self.collect_ty(ret, edits);
+        }
+        for w in &f.where_clause {
+            self.collect_where(w, edits);
+        }
+        for c in &f.contract {
+            for t in &c.terms {
+                self.collect_contract_term(t, edits);
+            }
+        }
+        match &f.body {
+            FunctionBody::Block(b) => self.collect_block(b, edits),
+            FunctionBody::Expression(e) => self.collect_expr(e, edits),
+            FunctionBody::Declaration => {}
+        }
+    }
+
+    fn collect_contract_term(&self, t: &ContractTerm, edits: &mut Vec<Edit>) {
+        self.collect_generic_args(&t.type_args, edits);
+        for a in &t.arguments {
+            self.collect_contract_term(a, edits);
+        }
+        if let Some(i) = &t.index {
+            self.collect_contract_term(i, edits);
+        }
+    }
+
+    fn collect_param(&self, p: &Param, edits: &mut Vec<Edit>) {
+        for attr in &p.attributes {
+            for arg in &attr.arguments {
+                self.collect_expr(arg, edits);
+            }
+        }
+        self.collect_ty(&p.ty, edits);
+    }
+
+    fn collect_field(&self, f: &Field, edits: &mut Vec<Edit>) {
+        for attr in &f.attributes {
+            for arg in &attr.arguments {
+                self.collect_expr(arg, edits);
+            }
+        }
+        self.collect_ty(&f.ty, edits);
+        if let Some(d) = &f.default {
+            self.collect_expr(d, edits);
+        }
+    }
+
+    fn collect_generics(&self, params: &[GenericParam], edits: &mut Vec<Edit>) {
+        for g in params {
+            match &g.kind {
+                GenericParamKind::Scope => {
+                    let raw = self.slice(g.span);
+                    if raw.starts_with("life") {
+                        edits.push(Edit {
+                            start: g.span.start,
+                            end: g.span.end,
+                            replacement: format!("{}{}", surface(NodeForm::ScopeParam), g.name),
+                        });
+                    }
+                }
+                GenericParamKind::Type(bounds) => {
+                    for b in bounds {
+                        self.collect_bound_ty(b, edits);
+                    }
+                }
+                GenericParamKind::Const(ty) => self.collect_ty(ty, edits),
+            }
+        }
+    }
+
+    fn collect_where(&self, w: &BoundClause, edits: &mut Vec<Edit>) {
+        match &w.subject {
+            BoundSubject::Scope(name) => {
+                if let Some(bound) = &w.scope_bound
+                    && self.slice(w.span).starts_with('\'')
+                {
+                    let sp = surface(NodeForm::ScopeParam);
+                    edits.push(Edit {
+                        start: w.span.start,
+                        end: w.span.end,
+                        replacement: format!("{sp}{name}: {sp}{bound}"),
+                    });
+                }
+            }
+            BoundSubject::Type(ty) => {
+                self.collect_ty(ty, edits);
+                for b in &w.bounds {
+                    self.collect_bound_ty(b, edits);
+                }
+            }
+        }
+    }
+
+    fn collect_bound_ty(&self, ty: &TypeRef, edits: &mut Vec<Edit>) {
+        if let TypeKind::Named { path, args } = &ty.kind
+            && path.len() == 1
+            && args.is_empty()
+        {
+            match path[0].as_str() {
+                "Transfer" => {
+                    edits.push(Edit {
+                        start: ty.span.start,
+                        end: ty.span.end,
+                        replacement: "Send".to_owned(),
+                    });
+                    return;
+                }
+                "Sync" => {
+                    edits.push(Edit {
+                        start: ty.span.start,
+                        end: ty.span.end,
+                        replacement: "Share".to_owned(),
+                    });
+                    return;
+                }
+                _ => {}
+            }
+        }
+        self.collect_ty(ty, edits);
+    }
+
+    fn collect_generic_args(&self, args: &[GenericArg], edits: &mut Vec<Edit>) {
+        for a in args {
+            match a {
+                GenericArg::Scope(_) => {
+                    // Scope arg spans are handled at the enclosing `<...>` container below.
+                }
+                GenericArg::Type(t) => self.collect_ty(t, edits),
+                GenericArg::Const(e) => self.collect_expr(e, edits),
+                GenericArg::AssociatedBinding(b) => self.collect_dyn_binding(b, edits),
+            }
+        }
+    }
+
+    fn collect_dyn_binding(&self, b: &DynBinding, edits: &mut Vec<Edit>) {
+        match &b.kind {
+            DynBindingKind::Type { value, .. } => self.collect_ty(value, edits),
+            DynBindingKind::Constant { ty, value, .. } => {
+                self.collect_ty(ty, edits);
+                self.collect_expr(value, edits);
+            }
+            DynBindingKind::Method { arguments, .. } => {
+                self.collect_generic_args(arguments, edits);
+            }
+        }
+    }
+
+    fn rewrite_generic_arg_list(&self, span: Span, args: &[GenericArg], edits: &mut Vec<Edit>) {
+        let has_scope = args.iter().any(|a| matches!(a, GenericArg::Scope(_)));
+        if !has_scope {
+            self.collect_generic_args(args, edits);
+            return;
+        }
+        // Rewrite `'a` lifetime actuals inside `<...>` to `@a` by locating the
+        // `<` after the path and rebuilding the argument list cleanly from AST nodes.
+        let slice = self.slice(span);
+        let Some(lt_rel) = slice.find('<') else {
+            self.collect_generic_args(args, edits);
+            return;
+        };
+        let lt_abs = span.start + lt_rel;
+        let mut parts = Vec::with_capacity(args.len());
+        for a in args {
+            match a {
+                GenericArg::Scope(s) => {
+                    parts.push(format!(
+                        "{}{}",
+                        surface(NodeForm::ScopeParam),
+                        s.path.join(".")
+                    ));
+                }
+                GenericArg::Type(t) => {
+                    parts.push(self.rewrite_span(t.span, |e| self.collect_ty(t, e)));
+                }
+                GenericArg::Const(c) => {
+                    parts.push(self.rewrite_span(c.span, |e| self.collect_expr(c, e)));
+                }
+                GenericArg::AssociatedBinding(b) => {
+                    parts.push(self.rewrite_span(b.span, |e| self.collect_dyn_binding(b, e)));
+                }
+            }
+        }
+        edits.push(Edit {
+            start: lt_abs,
+            end: span.end,
+            replacement: format!("<{}>", parts.join(", ")),
+        });
+    }
+
+    fn ty_needs_parens_for_postfix(kind: &TypeKind) -> bool {
+        matches!(
+            kind,
+            TypeKind::Union(_)
+                | TypeKind::ErrorUnion { .. }
+                | TypeKind::Function { .. }
+                | TypeKind::ForeignFunction { .. }
+                | TypeKind::ForScope { .. }
+                | TypeKind::Impl(_)
+        )
+    }
+
+    fn render_source_ref(src: &SourceRef) -> String {
+        match src {
+            SourceRef::Path(p) => p.join("."),
+            SourceRef::Set(items) => {
+                let inner: Vec<String> = items.iter().map(Self::render_source_ref).collect();
+                format!("({})", inner.join(", "))
+            }
+        }
+    }
+
+    fn collect_ty(&self, ty: &TypeRef, edits: &mut Vec<Edit>) {
+        match &ty.kind {
+            TypeKind::Named { args, .. } => {
+                if !args.is_empty() {
+                    self.rewrite_generic_arg_list(ty.span, args, edits);
+                }
+            }
+            TypeKind::Ref {
+                ty: inner,
+                unique,
+                source,
+            } => {
+                let raw = self.slice(ty.span);
+                if raw.starts_with('&') {
+                    let inner_txt = self.rewrite_span(inner.span, |e| self.collect_ty(inner, e));
+                    let wrapped = if Self::ty_needs_parens_for_postfix(&inner.kind) {
+                        format!("({inner_txt})")
+                    } else {
+                        inner_txt
+                    };
+                    let op = surface(if *unique {
+                        NodeForm::RefUnique
+                    } else {
+                        NodeForm::RefShared
+                    });
+                    let src_suffix = source
+                        .as_ref()
+                        .map(Self::render_source_ref)
+                        .unwrap_or_default();
+                    edits.push(Edit {
+                        start: ty.span.start,
+                        end: ty.span.end,
+                        replacement: format!("{wrapped}{op}{src_suffix}"),
+                    });
+                } else {
+                    self.collect_ty(inner, edits);
+                }
+            }
+            TypeKind::ScopePtr { ty: inner, .. }
+            | TypeKind::RawPtr { ty: inner, .. }
+            | TypeKind::Optional { ty: inner }
+            | TypeKind::Group(inner) => {
+                self.collect_ty(inner, edits);
+            }
+            TypeKind::ErrorUnion { ok, err } => {
+                // In 1.5, source order was `err!ok` (err.span.start < ok.span.start).
+                // Swap to ZIL 2.0 `ok!err`!
+                if err.span.start < ok.span.start {
+                    let ok_txt = self.rewrite_span(ok.span, |e| self.collect_ty(ok, e));
+                    let err_txt = self.rewrite_span(err.span, |e| self.collect_ty(err, e));
+                    let ok_wrapped = if matches!(ok.kind, TypeKind::ErrorUnion { .. }) {
+                        format!("({ok_txt})")
+                    } else {
+                        ok_txt
+                    };
+                    let err_wrapped = if matches!(err.kind, TypeKind::ErrorUnion { .. }) {
+                        format!("({err_txt})")
+                    } else {
+                        err_txt
+                    };
+                    edits.push(Edit {
+                        start: ty.span.start,
+                        end: ty.span.end,
+                        replacement: format!(
+                            "{ok_wrapped}{}{err_wrapped}",
+                            surface(NodeForm::ErrorUnion)
+                        ),
+                    });
+                } else {
+                    self.collect_ty(ok, edits);
+                    self.collect_ty(err, edits);
+                }
+            }
+            TypeKind::Union(members) => {
+                for m in members {
+                    self.collect_ty(m, edits);
+                }
+            }
+            TypeKind::Tuple(elems) => {
+                for el in elems {
+                    self.collect_ty(el, edits);
+                }
+            }
+            TypeKind::Array { element, length } => {
+                self.collect_ty(element, edits);
+                if let Some(l) = length {
+                    self.collect_expr(l, edits);
+                }
+            }
+            TypeKind::Function { params, result, .. }
+            | TypeKind::ForeignFunction { params, result, .. } => {
+                for p in params {
+                    self.collect_ty(p, edits);
+                }
+                self.collect_ty(result, edits);
+            }
+            TypeKind::Dyn { args, bindings, .. } => {
+                if !args.is_empty() && bindings.is_empty() {
+                    self.rewrite_generic_arg_list(ty.span, args, edits);
+                } else {
+                    self.collect_generic_args(args, edits);
+                    for b in bindings {
+                        self.collect_dyn_binding(b, edits);
+                    }
+                }
+            }
+            TypeKind::ForScope { scope, ty: inner } => {
+                let raw = self.slice(ty.span);
+                if raw.contains("life") {
+                    let inner_txt = self.rewrite_span(inner.span, |e| self.collect_ty(inner, e));
+                    edits.push(Edit {
+                        start: ty.span.start,
+                        end: ty.span.end,
+                        replacement: format!("{}{scope}> {inner_txt}", surface(NodeForm::ForScope)),
+                    });
+                } else {
+                    self.collect_ty(inner, edits);
+                }
+            }
+            TypeKind::Impl(bounds) => {
+                for b in bounds {
+                    self.collect_bound_ty(b, edits);
+                }
+            }
+            TypeKind::MetaEval(e) | TypeKind::MetaSplice(e) => self.collect_expr(e, edits),
+            TypeKind::MetaBlock(b) => self.collect_block(b, edits),
+        }
+    }
+
+    fn collect_block(&self, b: &Block, edits: &mut Vec<Edit>) {
+        for s in &b.statements {
+            self.collect_stmt(s, edits);
+        }
+    }
+
+    fn collect_stmt(&self, s: &Stmt, edits: &mut Vec<Edit>) {
+        match &s.kind {
+            StmtKind::Binding {
+                pattern, ty, value, ..
+            } => {
+                self.collect_pattern(pattern, edits);
+                if let Some(t) = ty {
+                    self.collect_ty(t, edits);
+                }
+                self.collect_expr(value, edits);
+            }
+            StmtKind::Return(v) => {
+                if let Some(e) = v {
+                    self.collect_expr(e, edits);
+                }
+            }
+            StmtKind::Yield(e) | StmtKind::Expression(e) => self.collect_expr(e, edits),
+            StmtKind::Break | StmtKind::Continue => {}
+            StmtKind::Defer(body) => {
+                if let [
+                    Stmt {
+                        kind:
+                            StmtKind::Expression(Expr {
+                                kind:
+                                    ExprKind::Closure {
+                                        body: ArrowBody::Block(inner),
+                                        ..
+                                    },
+                                ..
+                            }),
+                        ..
+                    },
+                ] = body.statements.as_slice()
+                {
+                    self.collect_block(inner, edits);
+                } else {
+                    self.collect_block(body, edits);
+                }
+            }
+            StmtKind::If {
+                condition,
+                then_body,
+                else_body,
+            } => {
+                self.collect_cond(condition, edits);
+                self.collect_block(then_body, edits);
+                if let Some(eb) = else_body {
+                    match eb {
+                        ElseBranch::Block(b) => self.collect_block(b, edits),
+                        ElseBranch::If(nested) => self.collect_stmt(nested, edits),
+                    }
+                }
+            }
+            StmtKind::While {
+                condition, body, ..
+            } => {
+                self.collect_cond(condition, edits);
+                self.collect_block(body, edits);
+            }
+            StmtKind::For {
+                pattern,
+                iterable,
+                body,
+                ..
+            } => {
+                self.collect_pattern(pattern, edits);
+                self.collect_expr(iterable, edits);
+                self.collect_block(body, edits);
+            }
+            StmtKind::Loop { body, .. } | StmtKind::Unsafe(body) => self.collect_block(body, edits),
+            StmtKind::Match { value, arms } => {
+                self.collect_expr(value, edits);
+                for arm in arms {
+                    self.collect_pattern(&arm.pattern, edits);
+                    if let Some(g) = &arm.guard {
+                        self.collect_expr(g, edits);
+                    }
+                    self.collect_arrow(&arm.body, edits);
+                }
+            }
+            StmtKind::Assign { target, value, .. } | StmtKind::CoalesceAssign { target, value } => {
+                self.collect_expr(target, edits);
+                self.collect_expr(value, edits);
+            }
+            StmtKind::XorAssign { target, value } => {
+                let between = &self.src[target.span.end..value.span.start];
+                if let Some(pos) = between.find("^=")
+                    && !between[..pos].ends_with('|')
+                {
+                    let abs = target.span.end + pos;
+                    edits.push(Edit {
+                        start: abs,
+                        end: abs + 2,
+                        replacement: surface(NodeForm::XorAssign).to_owned(),
+                    });
+                }
+                self.collect_expr(target, edits);
+                self.collect_expr(value, edits);
+            }
+            StmtKind::Meta(m) => match m {
+                MetaStatement::If {
+                    condition,
+                    then_body,
+                    else_body,
+                } => {
+                    self.collect_expr(condition, edits);
+                    self.collect_block(then_body, edits);
+                    if let Some(eb) = else_body {
+                        self.collect_block(eb, edits);
+                    }
+                }
+                MetaStatement::For { iterable, body, .. } => {
+                    self.collect_expr(iterable, edits);
+                    self.collect_block(body, edits);
+                }
+                MetaStatement::Emit(e) => self.collect_expr(e, edits),
+            },
+        }
+    }
+
+    fn collect_cond(&self, c: &Condition, edits: &mut Vec<Edit>) {
+        match c {
+            Condition::Expression(e) => self.collect_expr(e, edits),
+            Condition::Let { pattern, value } => {
+                self.collect_pattern(pattern, edits);
+                self.collect_expr(value, edits);
+            }
+        }
+    }
+
+    fn collect_arrow(&self, a: &ArrowBody, edits: &mut Vec<Edit>) {
+        match a {
+            ArrowBody::Expression(e) => self.collect_expr(e, edits),
+            ArrowBody::Block(b) => self.collect_block(b, edits),
+        }
+    }
+
+    fn collect_pattern(&self, p: &Pattern, edits: &mut Vec<Edit>) {
+        match &p.kind {
+            PatternKind::Name(_) | PatternKind::Wildcard | PatternKind::Literal(_) => {}
+            PatternKind::BindRef { unique, pattern } => {
+                let raw = self.slice(p.span);
+                if raw.starts_with("ref") {
+                    let inner_txt =
+                        self.rewrite_span(pattern.span, |e| self.collect_pattern(pattern, e));
+                    let op = surface(if *unique {
+                        NodeForm::BindRefUnique
+                    } else {
+                        NodeForm::BindRefShared
+                    });
+                    edits.push(Edit {
+                        start: p.span.start,
+                        end: p.span.end,
+                        replacement: format!("{inner_txt}{op}"),
+                    });
+                } else {
+                    self.collect_pattern(pattern, edits);
+                }
+            }
+            PatternKind::BindSome { pattern }
+            | PatternKind::Deref { pattern, .. }
+            | PatternKind::ErrorArm { pattern, .. } => self.collect_pattern(pattern, edits),
+            PatternKind::Tuple(ps) | PatternKind::Constructor { arguments: ps, .. } => {
+                for x in ps {
+                    self.collect_pattern(x, edits);
+                }
+            }
+            PatternKind::RecordConstructor { fields, .. } => {
+                for f in fields {
+                    self.collect_pattern(&f.pattern, edits);
+                }
+            }
+        }
+    }
+
+    fn expr_needs_parens_for_postfix(kind: &ExprKind) -> bool {
+        matches!(
+            kind,
+            ExprKind::Binary { .. }
+                | ExprKind::Xor { .. }
+                | ExprKind::Coalesce { .. }
+                | ExprKind::Pipeline { .. }
+                | ExprKind::Not { .. }
+                | ExprKind::Neg { .. }
+                | ExprKind::Give { .. }
+                | ExprKind::Closure { .. }
+                | ExprKind::Go { .. }
+                | ExprKind::Return(_)
+        )
+    }
+
+    fn rewrite_postfix_operand(&self, inner: &Expr) -> String {
+        let txt = self.rewrite_span(inner.span, |e| self.collect_expr(inner, e));
+        if Self::expr_needs_parens_for_postfix(&inner.kind) {
+            format!("({txt})")
+        } else {
+            txt
+        }
+    }
+
+    fn collect_expr(&self, e: &Expr, edits: &mut Vec<Edit>) {
+        match &e.kind {
+            ExprKind::Literal(_)
+            | ExprKind::Name(_)
+            | ExprKind::ReceiverMember(_)
+            | ExprKind::Break
+            | ExprKind::Continue => {}
+            ExprKind::Group(inner)
+            | ExprKind::Neg { expr: inner }
+            | ExprKind::Give { expr: inner }
+            | ExprKind::Place { expr: inner, .. }
+            | ExprKind::AddrOf { expr: inner, .. }
+            | ExprKind::MetaEval(inner)
+            | ExprKind::MetaSplice(inner) => self.collect_expr(inner, edits),
+            ExprKind::Return(opt) => {
+                if let Some(inner) = opt {
+                    self.collect_expr(inner, edits);
+                }
+            }
+            ExprKind::Ascribed { ty, value } => {
+                self.collect_ty(ty, edits);
+                self.collect_expr(value, edits);
+            }
+            ExprKind::Tuple(xs) | ExprKind::Array(xs) => {
+                for x in xs {
+                    self.collect_expr(x, edits);
+                }
+            }
+            ExprKind::Not { expr: inner } => {
+                let raw = self.slice(e.span);
+                if raw.starts_with('~') {
+                    edits.push(Edit {
+                        start: e.span.start,
+                        end: e.span.start + 1,
+                        replacement: surface(NodeForm::Not).to_owned(),
+                    });
+                }
+                self.collect_expr(inner, edits);
+            }
+            ExprKind::Borrow {
+                expr: inner,
+                unique,
+            } => {
+                let raw = self.slice(e.span);
+                if raw.starts_with('&') {
+                    let base = self.rewrite_postfix_operand(inner);
+                    let op = surface(if *unique {
+                        NodeForm::BorrowUnique
+                    } else {
+                        NodeForm::BorrowShared
+                    });
+                    edits.push(Edit {
+                        start: e.span.start,
+                        end: e.span.end,
+                        replacement: format!("{base}{op}"),
+                    });
+                } else {
+                    self.collect_expr(inner, edits);
+                }
+            }
+            ExprKind::Deref { expr: inner } => {
+                let raw = self.slice(e.span);
+                if raw.starts_with('*') {
+                    let base = self.rewrite_postfix_operand(inner);
+                    edits.push(Edit {
+                        start: e.span.start,
+                        end: e.span.end,
+                        replacement: format!("{base}{}", surface(NodeForm::Deref)),
+                    });
+                } else {
+                    self.collect_expr(inner, edits);
+                }
+            }
+            ExprKind::Propagate { expr: inner } => {
+                let raw = self.slice(e.span);
+                if raw.ends_with('?') {
+                    let base = self.rewrite_postfix_operand(inner);
+                    // Avoid forming `!=` if the immediately following byte is `=`.
+                    let need_space = self.src.as_bytes().get(e.span.end) == Some(&b'=');
+                    let op = surface(NodeForm::Propagate);
+                    let suffix = if need_space { " " } else { "" };
+                    edits.push(Edit {
+                        start: e.span.start,
+                        end: e.span.end,
+                        replacement: format!("{base}{op}{suffix}"),
+                    });
+                } else {
+                    self.collect_expr(inner, edits);
+                }
+            }
+            ExprKind::OptionalChain { expr, postfix } => {
+                self.collect_expr(expr, edits);
+                for step in postfix {
+                    match step {
+                        ChainStep::Index { index, .. } => self.collect_expr(index, edits),
+                        ChainStep::Slice { start, end, .. } => {
+                            if let Some(s) = start {
+                                self.collect_expr(s, edits);
+                            }
+                            if let Some(en) = end {
+                                self.collect_expr(en, edits);
+                            }
+                        }
+                        ChainStep::Call { arguments, .. } => {
+                            for a in arguments {
+                                self.collect_expr(&a.value, edits);
+                            }
+                        }
+                        ChainStep::TypeApply { arguments, .. } => {
+                            self.collect_generic_args(arguments, edits);
+                        }
+                        ChainStep::Member { .. }
+                        | ChainStep::Propagate { .. }
+                        | ChainStep::Deref { .. }
+                        | ChainStep::Borrow { .. }
+                        | ChainStep::AddrOf { .. }
+                        | ChainStep::Place { .. } => {}
+                    }
+                }
+            }
+            ExprKind::Coalesce { expr, else_expr } => {
+                self.collect_expr(expr, edits);
+                self.collect_expr(else_expr, edits);
+            }
+            ExprKind::Xor { left, right } => {
+                let between = &self.src[left.span.end..right.span.start];
+                if let Some(pos) = between.find('^')
+                    && !between[..pos].ends_with('|')
+                {
+                    let abs = left.span.end + pos;
+                    edits.push(Edit {
+                        start: abs,
+                        end: abs + 1,
+                        replacement: surface(NodeForm::Xor).to_owned(),
+                    });
+                }
+                self.collect_expr(left, edits);
+                self.collect_expr(right, edits);
+            }
+            ExprKind::Binary { left, right, .. } => {
+                self.collect_expr(left, edits);
+                self.collect_expr(right, edits);
+            }
+            ExprKind::Pipeline { input, target } => {
+                self.collect_expr(input, edits);
+                self.collect_expr(target, edits);
+            }
+            ExprKind::Member { object, .. } => self.collect_expr(object, edits),
+            ExprKind::TypeApply { callee, arguments } => {
+                self.collect_expr(callee, edits);
+                if !arguments.is_empty() {
+                    self.rewrite_generic_arg_list(e.span, arguments, edits);
+                }
+            }
+            ExprKind::Call { callee, arguments } => {
+                // Rewrite legacy `error_ok::<E, T>(v)` / `error_err::<E, T>(e)` to `.ok(v)` / `.err(e)`.
+                let legacy_err_ctor = match &callee.kind {
+                    ExprKind::TypeApply { callee: inner, .. } => match &inner.kind {
+                        ExprKind::Name(n) if n == "error_ok" => Some(".ok"),
+                        ExprKind::Name(n) if n == "error_err" => Some(".err"),
+                        _ => None,
+                    },
+                    ExprKind::Name(n) if n == "error_ok" => Some(".ok"),
+                    ExprKind::Name(n) if n == "error_err" => Some(".err"),
+                    _ => None,
+                };
+                if let Some(ctor) = legacy_err_ctor
+                    && arguments.len() == 1
+                {
+                    let arg_txt = self.rewrite_span(arguments[0].value.span, |ed| {
+                        self.collect_expr(&arguments[0].value, ed)
+                    });
+                    edits.push(Edit {
+                        start: e.span.start,
+                        end: e.span.end,
+                        replacement: format!("{ctor}({arg_txt})"),
+                    });
+                    return;
+                }
+                self.collect_expr(callee, edits);
+                for a in arguments {
+                    self.collect_expr(&a.value, edits);
+                }
+            }
+            ExprKind::Index { object, index } => {
+                self.collect_expr(object, edits);
+                self.collect_expr(index, edits);
+            }
+            ExprKind::Slice { object, start, end } => {
+                self.collect_expr(object, edits);
+                if let Some(s) = start {
+                    self.collect_expr(s, edits);
+                }
+                if let Some(en) = end {
+                    self.collect_expr(en, edits);
+                }
+            }
+            ExprKind::Record { ty, base, fields } => {
+                if let Some(t) = ty {
+                    self.collect_expr(t, edits);
+                }
+                if let Some(b) = base {
+                    self.collect_expr(b, edits);
+                }
+                for f in fields {
+                    if let Some(v) = &f.value {
+                        self.collect_expr(v, edits);
+                    }
+                }
+            }
+            ExprKind::Closure {
+                params,
+                return_type,
+                body,
+                ..
+            } => {
+                for p in params {
+                    if let Some(t) = &p.ty {
+                        self.collect_ty(t, edits);
+                    }
+                }
+                if let Some(r) = return_type {
+                    self.collect_ty(r, edits);
+                }
+                self.collect_arrow(body, edits);
+            }
+            ExprKind::If {
+                condition,
+                then_value,
+                else_value,
+            } => {
+                self.collect_expr(condition, edits);
+                self.collect_expr(then_value, edits);
+                self.collect_expr(else_value, edits);
+            }
+            ExprKind::Merge { body, .. }
+            | ExprKind::SyncBlock { block: body }
+            | ExprKind::Block { block: body, .. }
+            | ExprKind::MetaBlock(body) => self.collect_block(body, edits),
+            ExprKind::Go { body, .. } => match body {
+                GoBody::Expr(inner) => self.collect_expr(inner, edits),
+                GoBody::Block(b) => self.collect_block(b, edits),
+            },
+            ExprKind::Select { arms } => {
+                for arm in arms {
+                    self.collect_pattern(&arm.pattern, edits);
+                    self.collect_expr(&arm.candidate, edits);
+                    self.collect_arrow(&arm.handler, edits);
+                }
+            }
+            ExprKind::Quote { template, .. } => {
+                for h in &template.holes {
+                    self.collect_expr(&h.value, edits);
+                }
+            }
+            ExprKind::SyntaxExt { path, tree } => {
+                // Rewrite legacy `alias! { ... }` to `#alias { ... }`.
+                let raw = self.slice(e.span);
+                if !raw.starts_with('#') {
+                    let body = self.slice(tree.span);
+                    edits.push(Edit {
+                        start: e.span.start,
+                        end: e.span.end,
+                        replacement: format!(
+                            "{}{} {body}",
+                            surface(NodeForm::SyntaxExt),
+                            path.join(".")
+                        ),
+                    });
+                }
+            }
+        }
+    }
+}

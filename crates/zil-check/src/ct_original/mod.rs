@@ -144,14 +144,20 @@ struct Constant {
     carrier: Scalar,
     term: Term,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CtUnOp {
+    Not,
+    Neg,
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Term {
     Parameter(Binder),
     Integer(i128),
     Bool(bool),
     Literal(String),
-    Unary(s::UnaryOp, Box<Constant>),
+    Unary(CtUnOp, Box<Constant>),
     Binary(s::BinaryOp, Box<Constant>, Box<Constant>),
+    Xor(Box<Constant>, Box<Constant>),
     Convert(Box<Constant>),
 }
 #[derive(Clone)]

@@ -129,10 +129,14 @@ impl<'a> Checker<'a, '_, '_> {
                 Ok(result)
             }
             s::TypeKind::Group(inner)
-            | s::TypeKind::Reference { inner, .. }
+            | s::TypeKind::Ref { ty: inner, .. }
+            | s::TypeKind::ScopePtr { ty: inner, .. }
+            | s::TypeKind::RawPtr { ty: inner, .. }
             | s::TypeKind::Array { element: inner, .. }
-            | s::TypeKind::Optional(inner)
-            | s::TypeKind::ForLifetime { inner, .. } => self.ct_type(env, inner, active, depth + 1),
+            | s::TypeKind::Optional { ty: inner }
+            | s::TypeKind::ForScope { ty: inner, .. } => {
+                self.ct_type(env, inner, active, depth + 1)
+            }
             s::TypeKind::Tuple(fields) | s::TypeKind::Union(fields) => {
                 let mut yes = false;
                 for field in fields {
@@ -140,7 +144,7 @@ impl<'a> Checker<'a, '_, '_> {
                 }
                 Ok(yes)
             }
-            s::TypeKind::Function { params, result }
+            s::TypeKind::Function { params, result, .. }
             | s::TypeKind::ForeignFunction { params, result, .. } => {
                 let mut yes = self.ct_type(env, result, active, depth + 1)?;
                 for field in params {
@@ -148,10 +152,8 @@ impl<'a> Checker<'a, '_, '_> {
                 }
                 Ok(yes)
             }
-            s::TypeKind::Error { error, result } => {
-                Ok(self.ct_type(env, error, active, depth + 1)?
-                    | self.ct_type(env, result, active, depth + 1)?)
-            }
+            s::TypeKind::ErrorUnion { ok, err } => Ok(self.ct_type(env, err, active, depth + 1)?
+                | self.ct_type(env, ok, active, depth + 1)?),
             _ => Ok(false),
         }
     }
@@ -179,7 +181,7 @@ impl<'a> Checker<'a, '_, '_> {
             let binder = Binder { owner: id, ordinal };
             let actual = match formal.kind {
                 s::GenericParamKind::Type(_) => Actual::Type(Ty::Parameter(binder)),
-                s::GenericParamKind::Lifetime => Actual::Life(binder),
+                s::GenericParamKind::Scope => Actual::Life(binder),
                 s::GenericParamKind::Const(_) => Actual::Const(Constant {
                     carrier: Scalar::Unit,
                     term: Term::Parameter(binder),
@@ -229,7 +231,7 @@ impl<'a> Checker<'a, '_, '_> {
             let binder = Binder { owner: id, ordinal };
             let actual = match &parameter.kind {
                 s::GenericParamKind::Type(_) => Actual::Type(Ty::Parameter(binder)),
-                s::GenericParamKind::Lifetime => Actual::Life(binder),
+                s::GenericParamKind::Scope => Actual::Life(binder),
                 s::GenericParamKind::Const(ty) => {
                     let Ty::Scalar(carrier) = self.ty(&mut env, ty, false, depth + 1)? else {
                         return Err(bad(
@@ -319,7 +321,7 @@ impl<'a> Checker<'a, '_, '_> {
                     "pure CT where clause has no Type formal subject",
                 ));
             };
-            if clause.lifetime_bound.is_some()
+            if clause.scope_bound.is_some()
                 || clause.bounds.is_empty()
                 || !matches!(&subject.kind,s::TypeKind::Named{path,args}if path.len()==1&&args.is_empty()&&parameters.iter().any(|p|p.name==path[0]&&matches!(p.kind,s::GenericParamKind::Type(_))))
             {
@@ -351,7 +353,10 @@ impl<'a> Checker<'a, '_, '_> {
                 "CT call cannot execute an external or nonfunction declaration",
             ));
         };
-        if !row.item.attributes.is_empty() || !function.contract.is_empty() {
+        if !row.item.attributes.is_empty()
+            || !function.contract.is_empty()
+            || function.with_contract.is_some()
+        {
             return Err(bad(
                 row.item.span,
                 "pure CT original function has runtime declaration attributes or contracts",
@@ -459,13 +464,16 @@ impl<'a> Checker<'a, '_, '_> {
                     self.copy_argument(&ty, span, depth + 1)?;
                     Actual::Type(ty)
                 }
-                (s::GenericParamKind::Lifetime, s::GenericArg::Lifetime(name)) => {
-                    match caller.actual(name) {
+                (s::GenericParamKind::Scope, s::GenericArg::Scope(scope_ref)) => {
+                    match scope_ref
+                        .as_single_name()
+                        .and_then(|name| caller.actual(name))
+                    {
                         Some(Actual::Life(binder)) => Actual::Life(*binder),
                         _ => {
                             return Err(bad(
                                 span,
-                                "CT Life actual has no exact original lifetime binder",
+                                "CT Scope actual has no exact original scope binder",
                             ));
                         }
                     }
@@ -643,25 +651,31 @@ impl<'a> Checker<'a, '_, '_> {
             s::TypeKind::Named { path, args } => {
                 self.named_type(env, path, args, represented, source.span, depth + 1)?
             }
-            s::TypeKind::Reference {
-                mutable,
-                inner,
-                lifetime,
+            s::TypeKind::Ref {
+                unique,
+                ty,
+                source: ref_source,
             } if represented => {
                 let mut args = self.vector(2, source.span)?;
-                args.push(Actual::Type(self.ty(env, inner, true, depth + 1)?));
-                if let Some(name) = lifetime {
-                    let Some(Actual::Life(binder)) = env.actual(name) else {
+                args.push(Actual::Type(self.ty(env, ty, true, depth + 1)?));
+                if let Some(src) = ref_source {
+                    let Some(Actual::Life(binder)) =
+                        src.as_single_name().and_then(|name| env.actual(name))
+                    else {
                         return Err(bad(
                             source.span,
-                            "represented CT Address lifetime has no original binder",
+                            "represented CT Address scope source has no original binder",
                         ));
                     };
                     args.push(Actual::Life(*binder));
                 }
-                Ty::Runtime(if *mutable { "AddressMut" } else { "Address" }, args)
+                Ty::Runtime(if *unique { "AddressMut" } else { "Address" }, args)
             }
-            s::TypeKind::Function { params, result } if represented => {
+            s::TypeKind::Function {
+                params,
+                result,
+                contract,
+            } if represented && contract.is_none() => {
                 let mut args = self.vector(params.len().saturating_add(1), source.span)?;
                 for ty in params {
                     args.push(Actual::Type(self.ty(env, ty, true, depth + 1)?));
@@ -669,13 +683,19 @@ impl<'a> Checker<'a, '_, '_> {
                 args.push(Actual::Type(self.ty(env, result, true, depth + 1)?));
                 Ty::Runtime("Function", args)
             }
-            s::TypeKind::ForLifetime { lifetime, inner } if represented => {
-                let ordinal=env.generics.iter().filter(|(_,actual)|matches!(actual,Actual::Life(binder)if binder.owner==usize::MAX)).count();
-                self.alloc(lifetime.len(), source.span)?;
+            s::TypeKind::ForScope { scope, ty } if represented => {
+                let ordinal = env
+                    .generics
+                    .iter()
+                    .filter(|(_, actual)| {
+                        matches!(actual, Actual::Life(binder) if binder.owner == usize::MAX)
+                    })
+                    .count();
+                self.alloc(scope.len(), source.span)?;
                 self.append(
                     &mut env.generics,
                     (
-                        lifetime.clone(),
+                        scope.clone(),
                         Actual::Life(Binder {
                             owner: usize::MAX,
                             ordinal,
@@ -683,17 +703,22 @@ impl<'a> Checker<'a, '_, '_> {
                     ),
                     source.span,
                 )?;
-                let result = self.ty(env, inner, true, depth + 1);
+                let result = self.ty(env, ty, true, depth + 1);
                 env.generics.pop();
                 let mut args = self.vector(1, source.span)?;
                 args.push(Actual::Type(result?));
                 Ty::Runtime("ForLife", args)
             }
-            s::TypeKind::Error { error, result } if represented => {
+            s::TypeKind::ErrorUnion { ok, err } if represented => {
                 let mut args = self.vector(2, source.span)?;
-                args.push(Actual::Type(self.ty(env, error, true, depth + 1)?));
-                args.push(Actual::Type(self.ty(env, result, true, depth + 1)?));
+                args.push(Actual::Type(self.ty(env, ok, true, depth + 1)?));
+                args.push(Actual::Type(self.ty(env, err, true, depth + 1)?));
                 Ty::Runtime("ErrorUnion", args)
+            }
+            s::TypeKind::Optional { ty } if represented => {
+                let mut args = self.vector(1, source.span)?;
+                args.push(Actual::Type(self.ty(env, ty, true, depth + 1)?));
+                Ty::Runtime("Optional", args)
             }
             s::TypeKind::MetaEval(expr) | s::TypeKind::MetaSplice(expr) => {
                 let value = self.expression(env, expr, Some(&Ty::Meta(Meta::Type)), depth + 1)?;

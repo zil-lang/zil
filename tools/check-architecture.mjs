@@ -78,6 +78,7 @@ export function checkMetadata(meta, policy) {
   }
   errors.push(...graphCycles(graph));
   errors.push(...checkScopedUses(members, policy));
+  errors.push(...checkNoOperatorLiteralMatching(members));
   return { ok:errors.length===0, errors, checkedCrates:members.length, checkedEdges };
 }
 
@@ -113,6 +114,44 @@ export function checkScopedUses(members, policy) {
         const ok = allowed.some(a => rel === a || rel === `${a}.rs` || rel.startsWith(`${a}/`));
         if (!ok && ident.test(fs.readFileSync(f, 'utf8')))
           errors.push(`module-scoped dependency ${crate} -> ${dep} referenced outside ${allowed.join(', ')}: ${rel}`);
+      }
+    }
+  }
+  return errors;
+}
+
+const OPERATOR_TOKEN_REF = /\b(?:TokenKind|zil_syntax::token)\b/;
+const OPERATOR_LITERAL_MATCH = /(?:(?:==|!=)\s*"(?:&|&mut|\^|~|\|\^|\|\^=|\?\?|\?\?=|\?\.|\?\[|\.\*|\.\^&|\.~&|@|!|\?|\+|-|\*|\/|%|&&|\|\||<<|>>|==|!=|<=|>=|\.\.|\.\.=)"|"(?:&|&mut|\^|~|\|\^|\|\^=|\?\?|\?\?=|\?\.|\?\[|\.\*|\.\^&|\.~&|@|!|\?|\+|-|\*|\/|%|&&|\|\||<<|>>|==|!=|<=|>=|\.\.|\.\.=)"\s*(?:\||=>))/;
+
+function stripRustComments(src) {
+  return src
+    .replace(/\/\*[\s\S]*?\*\//g, m => m.replace(/[^\n]/g, ' '))
+    .replace(/\/\/[^\n]*/g, '');
+}
+
+/**
+ * Enforces the named-semantics boundary: crates outside `zil-syntax` must
+ * match only named AST/IR nodes and must never inspect lexer tokens or match
+ * raw surface operator string literals.
+ */
+export function checkNoOperatorLiteralMatching(members) {
+  const errors = [];
+  for (const pkg of members) {
+    if (pkg.name === 'zil-syntax') continue;
+    if (typeof pkg.manifest_path !== 'string') continue;
+    const srcDir = path.join(path.dirname(pkg.manifest_path), 'src');
+    for (const file of rustFiles(srcDir)) {
+      const stripped = stripRustComments(fs.readFileSync(file, 'utf8'));
+      const rel = path.relative(path.dirname(pkg.manifest_path), file).split(path.sep).join('/');
+      const lines = stripped.split('\n');
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        if (OPERATOR_TOKEN_REF.test(line)) {
+          errors.push(`forbidden token-level reference outside zil-syntax in ${pkg.name}/${rel}:${i + 1}`);
+        }
+        if (OPERATOR_LITERAL_MATCH.test(line)) {
+          errors.push(`forbidden operator literal match outside zil-syntax in ${pkg.name}/${rel}:${i + 1}`);
+        }
       }
     }
   }
