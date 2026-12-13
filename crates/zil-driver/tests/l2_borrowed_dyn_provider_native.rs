@@ -175,22 +175,22 @@ impl Drop for Token {
     }
 }
 
-struct Context<life a> { leaf: &'a mut i32 }
-package Provider<life a> { pointer: &'a mut i32; manages token: Token }
+struct Context<@a> { leaf: i32~a }
+package Provider<@a> { pointer: i32~a; manages token: Token }
 
 trait Change {
-    fn step(self: &mut Self) -> i32;
+    fn step(self: Self~) -> i32;
 }
 
-impl<life a> Change for Provider<'a> {
-    fn step(self: &mut Self) -> i32 {
-        *self.pointer += 1
-        return *self.pointer
+impl<@a> Change for Provider<@a> {
+    fn step(self: Self~) -> i32 {
+        self.pointer.* += 1
+        return self.pointer.*
     }
 }
 
-fn run<life a>(value: &'a mut i32) -> i32 {
-    match owned_dyn::<dyn Change, Context<'a>>(Provider::<'a> { pointer: value, token: Token { code: 68 } }) {
+fn run<@a>(value: i32~a) -> i32 {
+    match owned_dyn::<dyn Change, Context<@a>>(Provider::<@a> { pointer: value, token: Token { code: 68 } }) {
         .err(_) => { return 99 },
         .ok(owner) => {
             var handle = owner
@@ -203,7 +203,7 @@ fn run<life a>(value: &'a mut i32) -> i32 {
 
 fn main() -> i32 {
     var value = 10
-    let sum = run(&mut value)
+    let sum = run(value~)
     if sum == 99 {
         return 99
     }
@@ -256,19 +256,19 @@ fn borrowed_dyn_provider_safety_negatives_are_rejected() {
         &dir,
         "local_borrow_escape",
         r#"
-struct Context<life a> { leaf: &'a mut i32 }
-struct Provider<life a> { pointer: &'a mut i32 }
-trait Change { fn step(self: &mut Self) -> i32; }
-impl<life a> Change for Provider<'a> {
-    fn step(self: &mut Self) -> i32 { *self.pointer += 1; return *self.pointer }
+struct Context<@a> { leaf: i32~a }
+struct Provider<@a> { pointer: i32~a }
+trait Change { fn step(self: Self~) -> i32; }
+impl<@a> Change for Provider<@a> {
+    fn step(self: Self~) -> i32 { self.pointer.* += 1; return self.pointer.* }
 }
-fn escape<life a>(_unused: &'a mut i32) -> DynCreateError!OwnedDyn<dyn Change, Context<'a>> {
+fn escape<@a>(_unused: i32~a) -> OwnedDyn<dyn Change, Context<@a>>!DynCreateError {
     var local = 7
-    return owned_dyn::<dyn Change, Context<'a>>(Provider::<'a> { pointer: &mut local })
+    return owned_dyn::<dyn Change, Context<@a>>(Provider::<@a> { pointer: local~ })
 }
 fn main() -> i32 {
     var x = 1
-    match escape(&mut x) { .err(_) => { return 0 }, .ok(_) => { return 1 } }
+    match escape(x~) { .err(_) => { return 0 }, .ok(_) => { return 1 } }
 }
 "#,
         "E-SAFETY-SOLVE",
@@ -279,15 +279,15 @@ fn main() -> i32 {
         &dir,
         "conflicting_write_while_live",
         r#"
-struct Context<life a> { leaf: &'a mut i32 }
-struct Provider<life a> { pointer: &'a mut i32 }
-trait Change { fn step(self: &mut Self) -> i32; }
-impl<life a> Change for Provider<'a> {
-    fn step(self: &mut Self) -> i32 { *self.pointer += 1; return *self.pointer }
+struct Context<@a> { leaf: i32~a }
+struct Provider<@a> { pointer: i32~a }
+trait Change { fn step(self: Self~) -> i32; }
+impl<@a> Change for Provider<@a> {
+    fn step(self: Self~) -> i32 { self.pointer.* += 1; return self.pointer.* }
 }
 fn main() -> i32 {
     var x = 10
-    match owned_dyn::<dyn Change, Context<'a>>(Provider { pointer: &mut x }) {
+    match owned_dyn::<dyn Change, Context<@a>>(Provider { pointer: x~ }) {
         .err(_) => { return 1 }
         .ok(owner) => {
             var h = owner
@@ -305,28 +305,28 @@ fn main() -> i32 {
         &dir,
         "invariant_region_mismatch",
         r#"
-struct Context<life a> { value: &'a i32 }
-struct Pointer<life a> { value: &'a i32 }
-trait Set<life a> {
-    fn set(self: &mut Self, next: &'a i32);
-    fn read(self: &Self) -> i32;
+struct Context<@a> { value: i32^a }
+struct Pointer<@a> { value: i32^a }
+trait Set<@a> {
+    fn set(self: Self~, next: i32^a);
+    fn read(self: Self^) -> i32;
 }
-impl<life p> Set<'p> for Pointer<'p> {
-    fn set(self: &mut Self, next: &'p i32) { self.value = next }
-    fn read(self: &Self) -> i32 { return *self.value }
+impl<@p> Set<@p> for Pointer<@p> {
+    fn set(self: Self~, next: i32^p) { self.value = next }
+    fn read(self: Self^) -> i32 { return self.value.* }
 }
-fn create<life a>(initial: &'a i32) -> DynCreateError!OwnedDyn<dyn Set<'a>, Context<'a>> {
-    return owned_dyn::<dyn Set<'a>, Context<'a>>(Pointer::<'a> { value: initial })
+fn create<@a>(initial: i32^a) -> OwnedDyn<dyn Set<@a>, Context<@a>>!DynCreateError {
+    return owned_dyn::<dyn Set<@a>, Context<@a>>(Pointer::<@a> { value: initial })
 }
-fn update<life a>(owner: &mut OwnedDyn<dyn Set<'a>, Context<'a>>, next: &'a i32) {
+fn update<@a>(owner: OwnedDyn<dyn Set<@a>, Context<@a>>~, next: i32^a) {
     owner.set(next)
 }
-fn bad<life a, life b>(initial: &'a i32, shorter: &'b i32) -> i32 {
+fn bad<@a, @b>(initial: i32^a, shorter: i32^b) -> i32 {
     match create(initial) {
         .err(_) => { return 0 }
         .ok(owner) => {
             var h = owner
-            update(&mut h, shorter)
+            update(h~, shorter)
             return h.read()
         }
     }
@@ -334,7 +334,7 @@ fn bad<life a, life b>(initial: &'a i32, shorter: &'b i32) -> i32 {
 fn main() -> i32 {
     let a = 1
     let b = 2
-    return bad(&a, &b)
+    return bad(a^, b^)
 }
 "#,
         "E-SAFETY-SOLVE",
@@ -345,17 +345,17 @@ fn main() -> i32 {
         &dir,
         "erasing_borrow_without_context",
         r#"
-struct Provider<life a> { pointer: &'a mut i32 }
-trait Change { fn step(self: &mut Self) -> i32; }
-impl<life a> Change for Provider<'a> {
-    fn step(self: &mut Self) -> i32 { *self.pointer += 1; return *self.pointer }
+struct Provider<@a> { pointer: i32~a }
+trait Change { fn step(self: Self~) -> i32; }
+impl<@a> Change for Provider<@a> {
+    fn step(self: Self~) -> i32 { self.pointer.* += 1; return self.pointer.* }
 }
-fn bad<life a>(value: &'a mut i32) -> DynCreateError!OwnedDyn<dyn Change> {
-    return owned_dyn::<dyn Change>(Provider::<'a> { pointer: value })
+fn bad<@a>(value: i32~a) -> OwnedDyn<dyn Change>!DynCreateError {
+    return owned_dyn::<dyn Change>(Provider::<@a> { pointer: value })
 }
 fn main() -> i32 {
     var x = 1
-    match bad(&mut x) { .err(_) => { return 0 }, .ok(_) => { return 1 } }
+    match bad(x~) { .err(_) => { return 0 }, .ok(_) => { return 1 } }
 }
 "#,
         "E-SAFETY-SOLVE",
@@ -366,19 +366,19 @@ fn main() -> i32 {
         &dir,
         "provider_region_exceeds_context",
         r#"
-struct Context<life a> { leaf: &'a i32 }
-struct Provider<life a, life b> { first: &'a i32, second: &'b i32 }
-trait Read { fn read(self: &Self) -> i32; }
-impl<life a, life b> Read for Provider<'a, 'b> {
-    fn read(self: &Self) -> i32 { return *self.first + *self.second }
+struct Context<@a> { leaf: i32^a }
+struct Provider<@a, @b> { first: i32^a, second: i32^b }
+trait Read { fn read(self: Self^) -> i32; }
+impl<@a, @b> Read for Provider<@a, @b> {
+    fn read(self: Self^) -> i32 { return self.first.* + self.second.* }
 }
-fn bad<life a, life b>(x: &'a i32, y: &'b i32) -> DynCreateError!OwnedDyn<dyn Read, Context<'a>> {
-    return owned_dyn::<dyn Read, Context<'a>>(Provider::<'a, 'b> { first: x, second: y })
+fn bad<@a, @b>(x: i32^a, y: i32^b) -> OwnedDyn<dyn Read, Context<@a>>!DynCreateError {
+    return owned_dyn::<dyn Read, Context<@a>>(Provider::<@a, @b> { first: x, second: y })
 }
 fn main() -> i32 {
     let a = 1
     let b = 2
-    match bad(&a, &b) { .err(_) => { return 0 }, .ok(_) => { return 1 } }
+    match bad(a^, b^) { .err(_) => { return 0 }, .ok(_) => { return 1 } }
 }
 "#,
         "E-SAFETY-SOLVE",
@@ -389,18 +389,18 @@ fn main() -> i32 {
         &dir,
         "double_move_owned_dyn",
         r#"
-struct Context<life a> { leaf: &'a mut i32 }
-struct Provider<life a> { pointer: &'a mut i32 }
-trait Change { fn step(self: &mut Self) -> i32; }
-impl<life a> Change for Provider<'a> {
-    fn step(self: &mut Self) -> i32 { *self.pointer += 1; return *self.pointer }
+struct Context<@a> { leaf: i32~a }
+struct Provider<@a> { pointer: i32~a }
+trait Change { fn step(self: Self~) -> i32; }
+impl<@a> Change for Provider<@a> {
+    fn step(self: Self~) -> i32 { self.pointer.* += 1; return self.pointer.* }
 }
-fn take<life a>(h: OwnedDyn<dyn Change, Context<'a>>) -> i32 {
+fn take<@a>(h: OwnedDyn<dyn Change, Context<@a>>) -> i32 {
     var owned = h
     return owned.step()
 }
-fn run<life a>(value: &'a mut i32) -> i32 {
-    match owned_dyn::<dyn Change, Context<'a>>(Provider::<'a> { pointer: value }) {
+fn run<@a>(value: i32~a) -> i32 {
+    match owned_dyn::<dyn Change, Context<@a>>(Provider::<@a> { pointer: value }) {
         .err(_) => { return 0 }
         .ok(owner) => {
             let a = take(owner)
@@ -409,7 +409,7 @@ fn run<life a>(value: &'a mut i32) -> i32 {
         }
     }
 }
-fn main() -> i32 { var x = 1; return run(&mut x) }
+fn main() -> i32 { var x = 1; return run(x~) }
 "#,
         "E-SAFETY-SOLVE",
     );
@@ -419,16 +419,16 @@ fn main() -> i32 { var x = 1; return run(&mut x) }
         &dir,
         "context_vs_contextless_type_mismatch",
         r#"
-struct Context<life a> { leaf: &'a i32 }
+struct Context<@a> { leaf: i32^a }
 struct Plain { value: i32 }
-trait Read { fn read(self: &Self) -> i32; }
-impl Read for Plain { fn read(self: &Self) -> i32 { return self.value } }
-fn bad<life a>(_unused: &'a i32) -> DynCreateError!OwnedDyn<dyn Read, Context<'a>> {
+trait Read { fn read(self: Self^) -> i32; }
+impl Read for Plain { fn read(self: Self^) -> i32 { return self.value } }
+fn bad<@a>(_unused: i32^a) -> OwnedDyn<dyn Read, Context<@a>>!DynCreateError {
     return owned_dyn::<dyn Read>(Plain { value: 1 })
 }
 fn main() -> i32 {
     let x = 1
-    match bad(&x) { .err(_) => { return 0 }, .ok(_) => { return 1 } }
+    match bad(x^) { .err(_) => { return 0 }, .ok(_) => { return 1 } }
 }
 "#,
         "E-TYPE-MISMATCH",
@@ -673,27 +673,27 @@ impl Drop for DropTag {
     }
 }
 
-struct Context<life a> { leaf: &'a i32 }
+struct Context<@a> { leaf: i32^a }
 
-package Provider<life a> {
+package Provider<@a> {
     manages tag: DropTag,
-    pointer: &'a i32,
+    pointer: i32^a,
 }
 
 trait Read {
-    fn read(self: &Self) -> i32;
+    fn read(self: Self^) -> i32;
 }
 
-impl<life a> Read for Provider<'a> {
-    fn read(self: &Self) -> i32 {
-        return *self.pointer
+impl<@a> Read for Provider<@a> {
+    fn read(self: Self^) -> i32 {
+        return self.pointer.*
     }
 }
 
-fn run<life a>(x: &'a i32, y: &'a i32) -> i32 {
-    let items: Store<OwnedDyn<dyn Read, Context<'a>>> = store_new();
+fn run<@a>(x: i32^a, y: i32^a) -> i32 {
+    let items: Store<OwnedDyn<dyn Read, Context<@a>>> = store_new();
     if !store_reserve(items, 2) { return 90 }
-    match owned_dyn::<dyn Read, Context<'a>>(Provider::<'a> {
+    match owned_dyn::<dyn Read, Context<@a>>(Provider::<@a> {
         tag: DropTag { code: 65 },
         pointer: x,
     }) {
@@ -708,7 +708,7 @@ fn run<life a>(x: &'a i32, y: &'a i32) -> i32 {
             match store_pop(items) {
                 .err(_) => { return 93 }
                 .ok(popped) => {
-                    match owned_dyn::<dyn Read, Context<'a>>(Provider::<'a> {
+                    match owned_dyn::<dyn Read, Context<@a>>(Provider::<@a> {
                         tag: DropTag { code: 66 },
                         pointer: y,
                     }) {
@@ -732,7 +732,7 @@ fn run<life a>(x: &'a i32, y: &'a i32) -> i32 {
 fn main() -> i32 {
     let a: i32 = 10;
     let b: i32 = 32;
-    return run(&a, &b)
+    return run(a^, b^)
 }
 "#;
     let pos_entry = write_source(&dir, "coborrowed_store_pop.zil", pos_src);
@@ -750,17 +750,17 @@ fn main() -> i32 {
         &dir,
         "store_owned_dyn_mutate_provider_conflict",
         r#"
-struct Context<life a> { leaf: &'a i32 }
-struct Provider<life a> { pointer: &'a i32 }
-trait Read { fn read(self: &Self) -> i32; }
-impl<life a> Read for Provider<'a> {
-    fn read(self: &Self) -> i32 { return *self.pointer }
+struct Context<@a> { leaf: i32^a }
+struct Provider<@a> { pointer: i32^a }
+trait Read { fn read(self: Self^) -> i32; }
+impl<@a> Read for Provider<@a> {
+    fn read(self: Self^) -> i32 { return self.pointer.* }
 }
 fn main() -> i32 {
     var data: i32 = 42;
-    let items: Store<OwnedDyn<dyn Read, Context<'a>>> = store_new();
+    let items: Store<OwnedDyn<dyn Read, Context<@a>>> = store_new();
     if !store_reserve(items, 1) { return 1 }
-    match owned_dyn::<dyn Read, Context<'a>>(Provider::<'a> { pointer: &data }) {
+    match owned_dyn::<dyn Read, Context<@a>>(Provider::<@a> { pointer: data^ }) {
         .err(_) => { return 2 }
         .ok(owner) => {
             match store_push(items, owner) {
@@ -782,17 +782,17 @@ fn main() -> i32 {
         &dir,
         "store_owned_dyn_pop_mutate_provider_conflict",
         r#"
-struct Context<life a> { leaf: &'a i32 }
-struct Provider<life a> { pointer: &'a i32 }
-trait Read { fn read(self: &Self) -> i32; }
-impl<life a> Read for Provider<'a> {
-    fn read(self: &Self) -> i32 { return *self.pointer }
+struct Context<@a> { leaf: i32^a }
+struct Provider<@a> { pointer: i32^a }
+trait Read { fn read(self: Self^) -> i32; }
+impl<@a> Read for Provider<@a> {
+    fn read(self: Self^) -> i32 { return self.pointer.* }
 }
 fn main() -> i32 {
     var data: i32 = 42;
-    let items: Store<OwnedDyn<dyn Read, Context<'a>>> = store_new();
+    let items: Store<OwnedDyn<dyn Read, Context<@a>>> = store_new();
     if !store_reserve(items, 1) { return 1 }
-    match owned_dyn::<dyn Read, Context<'a>>(Provider::<'a> { pointer: &data }) {
+    match owned_dyn::<dyn Read, Context<@a>>(Provider::<@a> { pointer: data^ }) {
         .err(_) => { return 2 }
         .ok(owner) => {
             match store_push(items, owner) {
@@ -819,17 +819,17 @@ fn main() -> i32 {
         &dir,
         "exclusive_provider_into_shared_context_rejected",
         r#"
-struct SharedCtx<life a> { leaf: &'a i32 }
-struct MutProvider<life a> { pointer: &'a mut i32 }
-trait Bump { fn bump(self: &mut Self) -> i32; }
-impl<life a> Bump for MutProvider<'a> {
-    fn bump(self: &mut Self) -> i32 {
-        *self.pointer += 1;
-        return *self.pointer
+struct SharedCtx<@a> { leaf: i32^a }
+struct MutProvider<@a> { pointer: i32~a }
+trait Bump { fn bump(self: Self~) -> i32; }
+impl<@a> Bump for MutProvider<@a> {
+    fn bump(self: Self~) -> i32 {
+        self.pointer.* += 1;
+        return self.pointer.*
     }
 }
-fn bad<life a>(x: &'a mut i32) -> i32 {
-    match owned_dyn::<dyn Bump, SharedCtx<'a>>(MutProvider::<'a> { pointer: x }) {
+fn bad<@a>(x: i32~a) -> i32 {
+    match owned_dyn::<dyn Bump, SharedCtx<@a>>(MutProvider::<@a> { pointer: x }) {
         .ok(owner) => {
             var current = owner;
             return current.bump()
@@ -839,7 +839,7 @@ fn bad<life a>(x: &'a mut i32) -> i32 {
 }
 fn main() -> i32 {
     var v: i32 = 1;
-    return bad(&mut v)
+    return bad(v~)
 }
 "#,
         "E-SAFETY",
@@ -1096,59 +1096,59 @@ impl Drop for DropTag {
     }
 }
 
-struct Context<life a> { text: &'a [u8] }
-package LeftProvider<life a> { text: &'a [u8]; manages tag: DropTag }
-package RightProvider<life a> { prefix: i32; text: &'a [u8]; manages tag: DropTag }
+struct Context<@a> { text: [u8]^a }
+package LeftProvider<@a> { text: [u8]^a; manages tag: DropTag }
+package RightProvider<@a> { prefix: i32; text: [u8]^a; manages tag: DropTag }
 
-trait Text<life a> {
-    fn text(self: &Self) -> &'a [u8];
+trait Text<@a> {
+    fn text(self: Self^) -> [u8]^a;
 }
 
-impl<life a> Text<'a> for LeftProvider<'a> {
-    fn text(self: &Self) -> &'a [u8] { return self.text }
+impl<@a> Text<@a> for LeftProvider<@a> {
+    fn text(self: Self^) -> [u8]^a { return self.text }
 }
 
-impl<life a> Text<'a> for RightProvider<'a> {
-    fn text(self: &Self) -> &'a [u8] { return self.text }
+impl<@a> Text<@a> for RightProvider<@a> {
+    fn text(self: Self^) -> [u8]^a { return self.text }
 }
 
-fn make_provider<life a>(
+fn make_provider<@a>(
     pick_left: bool,
-    left: &'a [u8],
-    right: &'a [u8],
-) -> DynCreateError!OwnedDyn<dyn Text<'a>, Context<'a>> {
+    left: [u8]^a,
+    right: [u8]^a,
+) -> OwnedDyn<dyn Text<@a>, Context<@a>>!DynCreateError {
     if pick_left {
-        return owned_dyn::<dyn Text<'a>, Context<'a>>(LeftProvider::<'a> {
+        return owned_dyn::<dyn Text<@a>, Context<@a>>(LeftProvider::<@a> {
             text: left,
             tag: DropTag { code: 76 },
         });
     }
-    return owned_dyn::<dyn Text<'a>, Context<'a>>(RightProvider::<'a> {
+    return owned_dyn::<dyn Text<@a>, Context<@a>>(RightProvider::<@a> {
         prefix: 7,
         text: right,
         tag: DropTag { code: 82 },
     });
 }
 
-fn extract_after_drop<life a>(pick_left: bool, left: &'a [u8], right: &'a [u8]) -> &'a [u8] {
+fn extract_after_drop<@a>(pick_left: bool, left: [u8]^a, right: [u8]^a) -> [u8]^a {
     match make_provider(pick_left, left, right) {
         .err(_) => { return left },
         .ok(owner) => { return owner.text() }
     }
 }
 
-fn pick_second_region<life x, life y>(_first: &'x [u8], second: &'y [u8]) -> &'y [u8] {
+fn pick_second_region<@x, @y>(_first: [u8]^x, second: [u8]^y) -> [u8]^y {
     match make_provider(false, second, second) {
         .err(_) => { return second },
         .ok(owner) => { return owner.text() }
     }
 }
 
-fn forward_owner_ref<life a>(owner: &OwnedDyn<dyn Text<'a>, Context<'a>>) -> &'a [u8] {
+fn forward_owner_ref<@a>(owner: OwnedDyn<dyn Text<@a>, Context<@a>>^) -> [u8]^a {
     return owner.text()
 }
 
-fn forward_dyn_ref<life a>(v: &dyn Text<'a>) -> &'a [u8] {
+fn forward_dyn_ref<@a>(v: dyn Text<@a>^) -> [u8]^a {
     return v.text()
 }
 
@@ -1160,7 +1160,7 @@ fn main() -> i32 {
     match make_provider(true, "beta", "gamma") {
         .err(_) => { return 99 },
         .ok(owner) => {
-            let s = forward_owner_ref(&owner);
+            let s = forward_owner_ref(owner^);
             d_byte = i32(s[0]);
         }
     }
@@ -1194,22 +1194,22 @@ fn dyn_trait_lifetime_return_safety_negatives_rejected() {
         &dir,
         "self_tied_borrow_after_owner_drop",
         r#"
-struct Context<life a> { text: &'a [u8] }
+struct Context<@a> { text: [u8]^a }
 struct Provider { local: i32 }
-trait LocalView { fn view(self: &Self) -> &i32; }
+trait LocalView { fn view(self: Self^) -> i32^; }
 impl LocalView for Provider {
-    fn view(self: &Self) -> &i32 { return &self.local }
+    fn view(self: Self^) -> i32^ { return self.local^ }
 }
-fn bad<life a>(seed: &'a [u8]) -> &'a i32 {
-    match owned_dyn::<dyn LocalView, Context<'a>>(Provider { local: 42 }) {
+fn bad<@a>(seed: [u8]^a) -> i32^a {
+    match owned_dyn::<dyn LocalView, Context<@a>>(Provider { local: 42 }) {
         .err(_) => { return bad(seed) },
         .ok(owner) => {
-            let p: &'a i32 = owner.view();
+            let p: i32^a = owner.view();
             return p
         }
     }
 }
-fn main() -> i32 { let p = bad("abc"); return *p }
+fn main() -> i32 { let p = bad("abc"); return p.* }
 "#,
         "E-SAFETY",
     );
@@ -1219,19 +1219,19 @@ fn main() -> i32 { let p = bad("abc"); return *p }
         &dir,
         "impl_returns_self_field_as_trait_lifetime",
         r#"
-struct Context<life a> { text: &'a [u8] }
-struct Provider<life a> { text: &'a [u8], local: i32 }
-trait Bad<life a> { fn get_local(self: &Self) -> &'a i32; }
-impl<life a> Bad<'a> for Provider<'a> {
-    fn get_local(self: &Self) -> &'a i32 { return &self.local }
+struct Context<@a> { text: [u8]^a }
+struct Provider<@a> { text: [u8]^a, local: i32 }
+trait Bad<@a> { fn get_local(self: Self^) -> i32^a; }
+impl<@a> Bad<@a> for Provider<@a> {
+    fn get_local(self: Self^) -> i32^a { return self.local^ }
 }
-fn bad<life a>(seed: &'a [u8]) -> &'a i32 {
-    match owned_dyn::<dyn Bad<'a>, Context<'a>>(Provider::<'a> { text: seed, local: 42 }) {
+fn bad<@a>(seed: [u8]^a) -> i32^a {
+    match owned_dyn::<dyn Bad<@a>, Context<@a>>(Provider::<@a> { text: seed, local: 42 }) {
         .err(_) => { return bad(seed) },
         .ok(owner) => { return owner.get_local() }
     }
 }
-fn main() -> i32 { let p = bad("abc"); return *p }
+fn main() -> i32 { let p = bad("abc"); return p.* }
 "#,
         "E-SAFETY",
     );
@@ -1242,14 +1242,14 @@ fn main() -> i32 { let p = bad("abc"); return *p }
         &dir,
         "owned_dyn_wrong_trait_lifetime_return",
         r#"
-struct Context<life a> { text: &'a [u8] }
-struct Provider<life a> { text: &'a [u8] }
-trait Text<life a> { fn text(self: &Self) -> &'a [u8]; }
-impl<life a> Text<'a> for Provider<'a> {
-    fn text(self: &Self) -> &'a [u8] { return self.text }
+struct Context<@a> { text: [u8]^a }
+struct Provider<@a> { text: [u8]^a }
+trait Text<@a> { fn text(self: Self^) -> [u8]^a; }
+impl<@a> Text<@a> for Provider<@a> {
+    fn text(self: Self^) -> [u8]^a { return self.text }
 }
-fn bad<life a, life b>(first: &'a [u8], second: &'b [u8]) -> &'a [u8] {
-    match owned_dyn::<dyn Text<'b>, Context<'b>>(Provider::<'b> { text: second }) {
+fn bad<@a, @b>(first: [u8]^a, second: [u8]^b) -> [u8]^a {
+    match owned_dyn::<dyn Text<@b>, Context<@b>>(Provider::<@b> { text: second }) {
         .err(_) => { return first },
         .ok(owner) => { return owner.text() }
     }
@@ -1264,8 +1264,8 @@ fn main() -> i32 { let t = bad("xyz", "abc"); return i32(t[0]) - 97 }
         &dir,
         "ref_dyn_wrong_trait_lifetime_return",
         r#"
-trait Text<life a> { fn text(self: &Self) -> &'a [u8]; }
-fn bad<life a, life b>(_first: &'a [u8], v: &dyn Text<'b>) -> &'a [u8] {
+trait Text<@a> { fn text(self: Self^) -> [u8]^a; }
+fn bad<@a, @b>(_first: [u8]^a, v: dyn Text<@b>^) -> [u8]^a {
     return v.text()
 }
 fn main() -> i32 { return 0 }
@@ -1279,16 +1279,16 @@ fn main() -> i32 { return 0 }
         &dir,
         "mutate_external_referent_while_returned_trait_life_ref_live",
         r#"
-struct Context<life a> { val: &'a i32 }
-struct Provider<life a> { val: &'a i32 }
-trait View<life a> { fn view(self: &Self) -> &'a i32; }
-impl<life a> View<'a> for Provider<'a> {
-    fn view(self: &Self) -> &'a i32 { return self.val }
+struct Context<@a> { val: i32^a }
+struct Provider<@a> { val: i32^a }
+trait View<@a> { fn view(self: Self^) -> i32^a; }
+impl<@a> View<@a> for Provider<@a> {
+    fn view(self: Self^) -> i32^a { return self.val }
 }
-fn create<life a>(v: &'a i32) -> DynCreateError!OwnedDyn<dyn View<'a>, Context<'a>> {
-    return owned_dyn::<dyn View<'a>, Context<'a>>(Provider::<'a> { val: v })
+fn create<@a>(v: i32^a) -> OwnedDyn<dyn View<@a>, Context<@a>>!DynCreateError {
+    return owned_dyn::<dyn View<@a>, Context<@a>>(Provider::<@a> { val: v })
 }
-fn extract<life a>(v: &'a i32) -> &'a i32 {
+fn extract<@a>(v: i32^a) -> i32^a {
     match create(v) {
         .err(_) => { return v },
         .ok(owner) => { return owner.view() }
@@ -1296,9 +1296,9 @@ fn extract<life a>(v: &'a i32) -> &'a i32 {
 }
 fn main() -> i32 {
     var data: i32 = 10;
-    let r = extract(&data);
+    let r = extract(data^);
     data = 99;
-    return *r
+    return r.*
 }
 "#,
         "E-SAFETY",
@@ -1309,23 +1309,23 @@ fn main() -> i32 {
         &dir,
         "local_buffer_escapes_via_trait_lifetime_return",
         r#"
-struct Context<life a> { val: &'a i32 }
-struct Provider<life a> { val: &'a i32 }
-trait View<life a> { fn view(self: &Self) -> &'a i32; }
-impl<life a> View<'a> for Provider<'a> {
-    fn view(self: &Self) -> &'a i32 { return self.val }
+struct Context<@a> { val: i32^a }
+struct Provider<@a> { val: i32^a }
+trait View<@a> { fn view(self: Self^) -> i32^a; }
+impl<@a> View<@a> for Provider<@a> {
+    fn view(self: Self^) -> i32^a { return self.val }
 }
-fn create<life a>(v: &'a i32) -> DynCreateError!OwnedDyn<dyn View<'a>, Context<'a>> {
-    return owned_dyn::<dyn View<'a>, Context<'a>>(Provider::<'a> { val: v })
+fn create<@a>(v: i32^a) -> OwnedDyn<dyn View<@a>, Context<@a>>!DynCreateError {
+    return owned_dyn::<dyn View<@a>, Context<@a>>(Provider::<@a> { val: v })
 }
-fn escape() -> &i32 {
+fn escape() -> i32^ {
     let local: i32 = 42;
-    match create(&local) {
+    match create(local^) {
         .err(_) => { return escape() },
         .ok(owner) => { return owner.view() }
     }
 }
-fn main() -> i32 { let r = escape(); return *r }
+fn main() -> i32 { let r = escape(); return r.* }
 "#,
         "E-SAFETY",
     );

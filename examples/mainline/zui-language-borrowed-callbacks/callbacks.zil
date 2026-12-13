@@ -18,9 +18,9 @@ pub fn run() -> i32 {
     var old = handlers[0]
     handlers[0] = wrap(67)
     if old() != 66 || old() != 67 { return 1 }
-    let first = &mut handlers[0]
+    let first = handlers[0]~
     if first() != 68 { return 2 }
-    let second = &mut handlers[1]
+    let second = handlers[1]~
     if second() != 67 { return 3 }
     return 0
 }

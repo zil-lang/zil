@@ -1,8 +1,8 @@
 import model
 import storage
 
-fn main() -> model.Item!i32 {
+fn main() -> i32!model.Item {
     let value = storage.empty()
-    store_push(value, model.lossy(90))?
+    store_push(value, model.lossy(90))!
     return 0
 }

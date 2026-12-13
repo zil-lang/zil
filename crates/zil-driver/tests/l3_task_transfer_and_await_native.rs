@@ -231,9 +231,9 @@ fn local_worker(seed: i32) -> i32 contract { effects(suspend); resume(local) } {
 }
 fn drive(give input: Task<i32>) -> i32 {
     var task = give input
-    task_request_cancel(&mut task)
+    task_request_cancel(task~)
     loop {
-        match task_poll_close(&mut task) {
+        match task_poll_close(task~) {
             Poll.Pending() => { continue },
             Poll.Ready(_) => { break }
         }
@@ -241,14 +241,14 @@ fn drive(give input: Task<i32>) -> i32 {
     task_finish_destroy(give task)
     return 0
 }
-fn main() -> TaskCreateError!i32 {
-    let task = task_create(local_worker, 1)?
+fn main() -> i32!TaskCreateError {
+    let task = task_create(local_worker, 1)!
     match thread_scope(drive, give task, () => 0) {
         TaskThreadScopeResult.Failed(input) => {
             var rem = give input
-            task_request_cancel(&mut rem)
+            task_request_cancel(rem~)
             loop {
-                match task_poll_close(&mut rem) {
+                match task_poll_close(rem~) {
                     Poll.Pending() => { continue },
                     Poll.Ready(_) => { break }
                 }
@@ -268,15 +268,15 @@ fn main() -> TaskCreateError!i32 {
         &dir,
         "borrowed_context_task_transfer_rejected",
         r#"
-fn worker<life a>(p: &'a i32) -> i32 {
+fn worker<@a>(p: i32^a) -> i32 {
     task_yield()
-    return *p
+    return p.*
 }
-fn drive<life a>(give input: Task<i32, &'a i32>) -> i32 {
+fn drive<@a>(give input: Task<i32, i32^a>) -> i32 {
     var task = give input
-    task_request_cancel(&mut task)
+    task_request_cancel(task~)
     loop {
-        match task_poll_close(&mut task) {
+        match task_poll_close(task~) {
             Poll.Pending() => { continue },
             Poll.Ready(_) => { break }
         }
@@ -284,14 +284,14 @@ fn drive<life a>(give input: Task<i32, &'a i32>) -> i32 {
     task_finish_destroy(give task)
     return 0
 }
-fn run<life a>(p: &'a i32) -> TaskCreateError!i32 {
-    let task = task_create(worker, p)?
+fn run<@a>(p: i32^a) -> i32!TaskCreateError {
+    let task = task_create(worker, p)!
     match thread_scope(drive, give task, () => 0) {
         TaskThreadScopeResult.Failed(input) => {
             var rem = give input
-            task_request_cancel(&mut rem)
+            task_request_cancel(rem~)
             loop {
-                match task_poll_close(&mut rem) {
+                match task_poll_close(rem~) {
                     Poll.Pending() => { continue },
                     Poll.Ready(_) => { break }
                 }
@@ -302,7 +302,7 @@ fn run<life a>(p: &'a i32) -> TaskCreateError!i32 {
         TaskThreadScopeResult.Completed(a, b) => { return a + b }
     }
 }
-fn main() -> TaskCreateError!i32 { let x = 1; return run(&x) }
+fn main() -> i32!TaskCreateError { let x = 1; return run(x^) }
 "#,
         "E-SAFETY-SOLVE",
     );
@@ -344,9 +344,9 @@ fn main() -> i32 {
 fn child() { task_yield() }
 fn worker(seed: i32) -> i32 contract { effects(suspend); resume(transfer) } {
     let x = seed
-    let p = &x
+    let p = x^
     task_await(child)
-    return *p
+    return p.*
 }
 fn main() -> i32 { return 0 }
 "#,

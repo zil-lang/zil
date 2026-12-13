@@ -114,11 +114,11 @@ struct Counter {
         return Self { val: start }
     }
 
-    fn get(self: &Self) -> i32 {
+    fn get(self: Self^) -> i32 {
         return self.val
     }
 
-    fn add(self: &mut Self, delta: i32) {
+    fn add(self: Self~, delta: i32) {
         self.val += delta
     }
 
@@ -127,18 +127,18 @@ struct Counter {
     }
 }
 
-struct GenericHost<T: Copy, #N: i32, life a> {
+struct GenericHost<T: Copy, #N: i32, @a> {
     item: T
 
-    fn identity<T: Copy, #N: i32, life a>(value: T) -> T {
+    fn identity<T: Copy, #N: i32, @a>(value: T) -> T {
         return value
     }
 
-    fn number<T: Copy, #N: i32, life a>() -> i32 {
+    fn number<T: Copy, #N: i32, @a>() -> i32 {
         return N
     }
 
-    fn read(self: &Self) -> T {
+    fn read(self: Self^) -> T {
         return self.item
     }
 }
@@ -151,19 +151,19 @@ package BufHolder {
         return Self { data: bytes_new(), tag: tag }
     }
 
-    fn push_byte(self: &mut Self, b: u8) {
-        bytes_push(&mut self.data, b)
+    fn push_byte(self: Self~, b: u8) {
+        bytes_push(self.data~, b)
     }
 
-    fn check_len(self: &Self, expected: i64) -> i32 {
-        if bytes_len(&self.data) == expected {
+    fn check_len(self: Self^, expected: i64) -> i32 {
+        if bytes_len(self.data^) == expected {
             return self.tag
         }
         return 0
     }
 
     fn consume_and_tag(self: Self) -> i32 {
-        if bytes_len(&self.data) == 2 {
+        if bytes_len(self.data^) == 2 {
             return self.tag + 1
         }
         return 0
@@ -178,9 +178,9 @@ fn main() -> i32 {
     let d = c.into_doubled()
 
     // 2. Generic host + method generic/const/life shadowing
-    let flag: bool = GenericHost::<i32, 7, '_>.identity::<bool, 11, '_>(true)
-    let shadowed_n: i32 = GenericHost::<i32, 7, '_>.number::<bool, 11, '_>()
-    let h = GenericHost::<i32, 7, '_> { item: 3 }
+    let flag: bool = GenericHost::<i32, 7, @_>.identity::<bool, 11, @_>(true)
+    let shadowed_n: i32 = GenericHost::<i32, 7, @_>.number::<bool, 11, @_>()
+    let h = GenericHost::<i32, 7, @_> { item: 3 }
     let host_item = h.read()
 
     // 3. Managed package inline methods + deterministic cleanup
@@ -216,11 +216,11 @@ pub struct Vault {
         return Self { v: v }
     }
 
-    pub fn read(self: &Self) -> i32 {
+    pub fn read(self: Self^) -> i32 {
         return self.v
     }
 
-    fn secret(self: &Self) -> i32 {
+    fn secret(self: Self^) -> i32 {
         return self.v + 100
     }
 
@@ -284,7 +284,7 @@ fn inline_methods_safety_and_receiver_rejections() {
         r#"
 struct Counter {
     v: i32
-    fn inc(self: &mut Self) {
+    fn inc(self: Self~) {
         self.v += 1
     }
 }
@@ -305,16 +305,16 @@ fn main() -> i32 {
         r#"
 struct Counter {
     v: i32
-    fn inc(self: &mut Self) {
+    fn inc(self: Self~) {
         self.v += 1
     }
 }
 
 fn main() -> i32 {
     var c = Counter { v: 1 }
-    let r = &c.v
+    let r = c.v^
     c.inc()
-    return *r
+    return r.*
 }
 "#,
         "E-SAFETY",
@@ -328,7 +328,7 @@ fn main() -> i32 {
 package Holder {
     manages data: ByteBuffer
     fn consume(self: Self) -> i64 {
-        return bytes_len(&self.data)
+        return bytes_len(self.data^)
     }
 }
 
@@ -348,16 +348,16 @@ fn main() -> i32 {
         "neg_dangling_method_return",
         r#"
 struct S {
-    fn bad<life a>(self: &Self) -> &'a i32 {
+    fn bad<@a>(self: Self^) -> i32^a {
         let local: i32 = 7
-        return &local
+        return local^
     }
 }
 
 fn main() -> i32 {
     let s = S {}
     let r = s.bad()
-    return *r
+    return r.*
 }
 "#,
         "E-SAFETY",
@@ -389,8 +389,8 @@ fn main() -> i32 {
         "neg_duplicate_method",
         r#"
 struct S {
-    fn dup(self: &Self) -> i32 { return 1 }
-    fn dup(self: &Self) -> i32 { return 2 }
+    fn dup(self: Self^) -> i32 { return 1 }
+    fn dup(self: Self^) -> i32 { return 2 }
 }
 
 fn main() -> i32 {

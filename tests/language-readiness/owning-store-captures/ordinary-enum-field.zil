@@ -13,7 +13,7 @@ fn result()->u64 {
     let choice=carrier.choice
     if stamp!=7 { return 1u64 }
     match choice {
-        Choice.First(values)=>{return *store_at(values,0)},
-        Choice.Second(values)=>{return *store_at(values,0)}
+        Choice.First(values)=>{return store_at(values,0).*},
+        Choice.Second(values)=>{return store_at(values,0).*}
     }
 }

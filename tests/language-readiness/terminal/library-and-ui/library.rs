@@ -105,7 +105,7 @@ fn ordinary_library_source_identity_and_private_helpers() {
     );
     let mut private = project();
     private.modules[0].text =
-        "import std.utf8\nfn main()->i32{let b=[65u8];return i32(utf8.next(&b[..],0))}".into();
+        "import std.utf8\nfn main()->i32{let b=[65u8];return i32(utf8.next(b[..]^,0))}".into();
     let denied = session.compile_project(&private, &options);
     assert_eq!(
         denied.status,
@@ -401,7 +401,7 @@ fn ordinary_iterators_keep_callback_order_short_circuit_and_option_results() {
         ),
         (
             "alias",
-            "import std.iter\nfn main()->i32{var values=[1,2];var callback=(value:i32)=>{values[0]+=value};iter.for_each(&values[..],&mut callback);return values[0]}",
+            "import std.iter\nfn main()->i32{var values=[1,2];var callback=(value:i32)=>{values[0]+=value};iter.for_each(values[..]^,callback~);return values[0]}",
         ),
     ] {
         let dir = directory(&format!("iterator-invalid-{label}"));
@@ -1611,15 +1611,15 @@ fn ordinary_ui_input_allocation_failures_keep_preedit_document_and_cleanup() {
     use std::{os::unix::fs::PermissionsExt, path::Path};
     let extra = r#"
 extern "C" fn probe_fail_next() contract{effects(ffi);};
-fn fail_update(session:&mut input.Composition,continued:&mut bool)->string.Error!void {
+fn fail_update(session:input.Composition~,continued:bool~)->void!string.Error {
     let text=[65u8,66u8,67u8,68u8,69u8,70u8,71u8,72u8,73u8,74u8,75u8,76u8]
     unsafe{probe_fail_next()}
-    input.update(session,&text[..],3,64)?;*continued=true;return ()
+    input.update(session,text[..]^,3,64)!;continued.*=true;return ()
 }
-fn fail_commit(session:&mut input.Composition,document:&mut string.String,continued:&mut bool)->string.Error!void {
+fn fail_commit(session:input.Composition~,document:string.String~,continued:bool~)->void!string.Error {
     let text=[65u8,66u8,67u8,68u8,69u8,70u8,71u8,72u8,73u8,74u8,75u8,76u8]
     unsafe{probe_fail_next()}
-    input.commit(session,document,7u64,&text[..],64)?;*continued=true;return ()
+    input.commit(session,document,7u64,text[..]^,64)!;continued.*=true;return ()
 }
 "#;
     let input = format!("{}\n{extra}", include_str!("ui_input.zil").replace(

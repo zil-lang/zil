@@ -88,7 +88,7 @@ fn touch_large_stack_frame(seed: i64) -> i64 {
     return s0 + s1
 }
 
-fn call_twice<F: FnMut(i64) -> i64>(f: &mut F, x: i64) -> i64 {
+fn call_twice<F: FnMut(i64) -> i64>(f: F~, x: i64) -> i64 {
     let r1 = f(x)
     let r2 = f(x + 1)
     return r1 + r2
@@ -127,7 +127,7 @@ fn main() -> i32 {
         acc = acc + x + k0 + k1 + k2 + k3 + k4 + k5 + k6 + k7 + bytes_len(buf)
         return acc
     }
-    let total = call_twice(&mut large_cb, 1)
+    let total = call_twice(large_cb~, 1)
     if total != 1087 { return 4 }
     return 0
 }
@@ -179,7 +179,7 @@ fn main() -> i32 {
 const ATOMICS_ORDERED_SRC: &str = r#"
 fn main() -> i32 {
     let init64: i64 = 10
-    let (ok1, r1) = atomic_scope(init64, (cell: &AtomicI64) -> i32 => {
+    let (ok1, r1) = atomic_scope(init64, (cell: AtomicI64^) -> i32 => {
         if atomic_load_ordered(cell, MemoryOrder.Acquire) != 10 { return 1 }
         atomic_store_ordered(cell, 25, MemoryOrder.Release)
         let prev = atomic_fetch_add_ordered(cell, 5, MemoryOrder.AcqRel)
@@ -196,7 +196,7 @@ fn main() -> i32 {
     if !ok1 || r1 != 0 { return 10 + r1 }
 
     let init_u: usize = 42
-    let (ok2, r2) = atomic_scope(init_u, (cell: &AtomicUsize) -> i32 => {
+    let (ok2, r2) = atomic_scope(init_u, (cell: AtomicUsize^) -> i32 => {
         let s: usize = 100
         let d: usize = 23
         let bad: usize = 999
@@ -222,7 +222,7 @@ extern "C" fn oom_drop_count() -> i64;
 extern "C" fn oom_reset_drops();
 
 trait Worker {
-    fn work(self: &Self) -> i64;
+    fn work(self: Self^) -> i64;
 }
 
 resource Item {
@@ -240,7 +240,7 @@ package DynItem {
 }
 
 impl Worker for DynItem {
-    fn work(self: &Self) -> i64 {
+    fn work(self: Self^) -> i64 {
         return self.item.weight * 2
     }
 }
@@ -376,7 +376,7 @@ fn win64_c_abi_safety_negatives_rejected_before_codegen() {
             r#"
 resource Owned { fd: i32; }
 impl Drop for Owned { fn drop(self: Self) { let _ = self.fd } }
-extern "C" fn bad_ref(p: &Owned) -> i32 contract { provides(noescape(p)); effects(ffi); };
+extern "C" fn bad_ref(p: Owned^) -> i32 contract { provides(noescape(p)); effects(ffi); };
 fn main() -> i32 { return 0 }
 "#,
         ),
@@ -384,7 +384,7 @@ fn main() -> i32 { return 0 }
             "missing_noescape_on_pod_ref",
             r#"
 struct Pod { x: i32; }
-extern "C" fn bad_escape(p: &Pod) -> i32;
+extern "C" fn bad_escape(p: Pod^) -> i32;
 fn main() -> i32 { return 0 }
 "#,
         ),

@@ -24,11 +24,11 @@ fn cancel_edge_unwinds_nested_suspending_calls_and_preserves_readonly_protocol_n
 enum ConnState { Open, Closing, Closed }
 struct Conn { state: ConnState, steps: i32 }
 
-fn require_open(c: &Conn)
+fn require_open(c: Conn^)
     contract { requires(state(c, ConnState.Open)); effects(invalidates()); }
 {}
 
-fn require_any_and_close(c: &mut Conn, log: &mut i32)
+fn require_any_and_close(c: Conn~, log: i32~)
     contract {
         requires(state(c, ConnState.Open, ConnState.Closing, ConnState.Closed));
         provides(state(c, ConnState.Closed));
@@ -36,23 +36,23 @@ fn require_any_and_close(c: &mut Conn, log: &mut i32)
     }
 {
     match c.state {
-        ConnState.Open() => { *log = *log * 10 + 1 }
-        ConnState.Closing() => { *log = *log * 10 + 2 }
-        ConnState.Closed() => { *log = *log * 10 + 3 }
+        ConnState.Open() => { log.* = log.* * 10 + 1 }
+        ConnState.Closing() => { log.* = log.* * 10 + 2 }
+        ConnState.Closed() => { log.* = log.* * 10 + 3 }
     }
     c.state = ConnState.Closed
 }
 
 // Suspending helper that mutates `c` from Open -> Closing BEFORE suspending,
 // and only reaches Closed on normal return.
-fn transition_and_yield(c: &mut Conn, log: &mut i32)
+fn transition_and_yield(c: Conn~, log: i32~)
     contract {
         requires(state(c, ConnState.Open));
         provides(state(c, ConnState.Closed));
         effects(invalidates(c, log));
     }
 {
-    defer { *log = *log * 10 + 7 }
+    defer { log.* = log.* * 10 + 7 }
     c.state = ConnState.Closing
     c.steps += 1
     task_yield()
@@ -61,7 +61,7 @@ fn transition_and_yield(c: &mut Conn, log: &mut i32)
 }
 
 // Pure read-only suspending helper: does not mutate `c`, so `Open` holds even on cancel.
-fn peek_and_yield(c: &Conn) -> i32
+fn peek_and_yield(c: Conn^) -> i32
     contract {
         requires(state(c, ConnState.Open));
         provides(state(c, ConnState.Open));
@@ -74,54 +74,54 @@ fn peek_and_yield(c: &Conn) -> i32
 }
 
 // Consuming suspending helper: receives ownership of a ByteBuffer by move before yielding.
-fn consume_buf_and_yield(buf: ByteBuffer, log: &mut i32) {
-    defer { *log = *log * 10 + 5 }
+fn consume_buf_and_yield(buf: ByteBuffer, log: i32~) {
+    defer { log.* = log.* * 10 + 5 }
     if bytes_len(buf) > 0 {
         task_yield()
     }
-    *log = *log * 10 + 9
+    log.* = log.* * 10 + 9
 }
 
 // Worker 1: calls mutating suspending helper, gets cancelled mid-flight.
 // Outer defer accepts any state (Open|Closing|Closed), sees Closing (digit 2),
 // and post-call code (*log = ... + 9) MUST NOT execute after nested cancel!
-fn nested_mutating_worker(log: &mut i32) -> i32 {
+fn nested_mutating_worker(log: i32~) -> i32 {
     var c = Conn { state: ConnState.Open, steps: 0 }
-    defer { require_any_and_close(&mut c, log) }
-    transition_and_yield(&mut c, log)
-    *log = *log * 10 + 9
+    defer { require_any_and_close(c~, log) }
+    transition_and_yield(c~, log)
+    log.* = log.* * 10 + 9
     return c.steps
 }
 
 // Worker 2: calls read-only `effects(invalidates())` suspending helper.
 // Outer defer requiring `Open` is sound because `peek_and_yield` cannot mutate `c`.
-fn nested_readonly_worker(log: &mut i32) -> i32 {
+fn nested_readonly_worker(log: i32~) -> i32 {
     var c = Conn { state: ConnState.Open, steps: 4 }
     defer {
-        require_open(&c)
-        *log = *log * 10 + 4
+        require_open(c^)
+        log.* = log.* * 10 + 4
     }
-    let v = peek_and_yield(&c)
-    *log = *log * 10 + 9
+    let v = peek_and_yield(c^)
+    log.* = log.* * 10 + 9
     return v
 }
 
 // Worker 3: moves owned ByteBuffer into suspending callee before cancel.
 // Ownership transferred to callee; callee unwinds once (digit 5), caller runs
 // its own defer (digit 6) without double-dropping `buf` or running post-call code!
-fn moved_owner_worker(log: &mut i32) -> i32 {
+fn moved_owner_worker(log: i32~) -> i32 {
     let b = bytes_new()
     bytes_reserve(b, 4)
     bytes_push(b, 65u8)
-    defer { *log = *log * 10 + 6 }
+    defer { log.* = log.* * 10 + 6 }
     consume_buf_and_yield(give b, log)
-    *log = *log * 10 + 9
+    log.* = log.* * 10 + 9
     return 1
 }
 
-fn drive_mutating(log: &mut i32) -> std.task.TaskCreateError!i32 {
-    var t = task_create(nested_mutating_worker, log)?
-    match task_poll(&mut t) {
+fn drive_mutating(log: i32~) -> i32!std.task.TaskCreateError {
+    var t = task_create(nested_mutating_worker, log)!
+    match task_poll(t~) {
         .ok(p) => {
             match p {
                 std.task.Poll.Pending() => {}
@@ -136,20 +136,20 @@ fn drive_mutating(log: &mut i32) -> std.task.TaskCreateError!i32 {
             return -2
         }
     }
-    task_request_cancel(&mut t)
+    task_request_cancel(t~)
     loop {
-        match task_poll_close(&mut t) {
+        match task_poll_close(t~) {
             std.task.Poll.Pending() => { continue }
             std.task.Poll.Ready(_) => { break }
         }
     }
     task_finish_destroy(give t)
-    return *log
+    return log.*
 }
 
-fn drive_readonly(log: &mut i32) -> std.task.TaskCreateError!i32 {
-    var t = task_create(nested_readonly_worker, log)?
-    match task_poll(&mut t) {
+fn drive_readonly(log: i32~) -> i32!std.task.TaskCreateError {
+    var t = task_create(nested_readonly_worker, log)!
+    match task_poll(t~) {
         .ok(p) => {
             match p {
                 std.task.Poll.Pending() => {}
@@ -164,20 +164,20 @@ fn drive_readonly(log: &mut i32) -> std.task.TaskCreateError!i32 {
             return -2
         }
     }
-    task_request_cancel(&mut t)
+    task_request_cancel(t~)
     loop {
-        match task_poll_close(&mut t) {
+        match task_poll_close(t~) {
             std.task.Poll.Pending() => { continue }
             std.task.Poll.Ready(_) => { break }
         }
     }
     task_finish_destroy(give t)
-    return *log
+    return log.*
 }
 
-fn drive_moved(log: &mut i32) -> std.task.TaskCreateError!i32 {
-    var t = task_create(moved_owner_worker, log)?
-    match task_poll(&mut t) {
+fn drive_moved(log: i32~) -> i32!std.task.TaskCreateError {
+    var t = task_create(moved_owner_worker, log)!
+    match task_poll(t~) {
         .ok(p) => {
             match p {
                 std.task.Poll.Pending() => {}
@@ -192,20 +192,20 @@ fn drive_moved(log: &mut i32) -> std.task.TaskCreateError!i32 {
             return -2
         }
     }
-    task_request_cancel(&mut t)
+    task_request_cancel(t~)
     loop {
-        match task_poll_close(&mut t) {
+        match task_poll_close(t~) {
             std.task.Poll.Pending() => { continue }
             std.task.Poll.Ready(_) => { break }
         }
     }
     task_finish_destroy(give t)
-    return *log
+    return log.*
 }
 
 fn main() -> i32 {
     var log1 = 0
-    match drive_mutating(&mut log1) {
+    match drive_mutating(log1~) {
         .err(_) => { return 1 }
         .ok(v) => {
             // Inner defer ran (7), then outer defer saw ConnState.Closing (2).
@@ -214,7 +214,7 @@ fn main() -> i32 {
         }
     }
     var log2 = 0
-    match drive_readonly(&mut log2) {
+    match drive_readonly(log2~) {
         .err(_) => { return 2 }
         .ok(v) => {
             // Outer defer ran require_open(&c) and logged 4; post-call (9) skipped.
@@ -222,7 +222,7 @@ fn main() -> i32 {
         }
     }
     var log3 = 0
-    match drive_moved(&mut log3) {
+    match drive_moved(log3~) {
         .err(_) => { return 3 }
         .ok(v) => {
             // Callee defer logged 5 (and dropped moved ByteBuffer once),
@@ -250,11 +250,11 @@ fn cancel_edge_protocol_source_negative_controls_are_rejected() {
 enum ConnState { Open, Closing, Closed }
 struct Conn { state: ConnState }
 
-fn require_open(c: &Conn)
+fn require_open(c: Conn^)
     contract { requires(state(c, ConnState.Open)); effects(invalidates()); }
 {}
 
-fn transition_and_yield(c: &mut Conn)
+fn transition_and_yield(c: Conn~)
     contract {
         requires(state(c, ConnState.Open));
         provides(state(c, ConnState.Closed));
@@ -268,8 +268,8 @@ fn transition_and_yield(c: &mut Conn)
 
 fn bad_worker() {
     var c = Conn { state: ConnState.Open }
-    defer { require_open(&c) }
-    transition_and_yield(&mut c)
+    defer { require_open(c^) }
+    transition_and_yield(c~)
 }
 
 fn main() -> i32 {
@@ -277,9 +277,9 @@ fn main() -> i32 {
         .err(_) => { return 1 }
         .ok(t) => {
             var owned = give t
-            task_request_cancel(&mut owned)
+            task_request_cancel(owned~)
             loop {
-                match task_poll_close(&mut owned) {
+                match task_poll_close(owned~) {
                     std.task.Poll.Pending() => { continue }
                     std.task.Poll.Ready(_) => { break }
                 }
@@ -304,11 +304,11 @@ fn main() -> i32 {
 enum ConnState { Open, Closing, Closed }
 struct Conn { state: ConnState }
 
-fn require_closed(c: &Conn)
+fn require_closed(c: Conn^)
     contract { requires(state(c, ConnState.Closed)); effects(invalidates()); }
 {}
 
-fn transition_and_yield(c: &mut Conn)
+fn transition_and_yield(c: Conn~)
     contract {
         requires(state(c, ConnState.Open));
         provides(state(c, ConnState.Closed));
@@ -322,8 +322,8 @@ fn transition_and_yield(c: &mut Conn)
 
 fn bad_worker() {
     var c = Conn { state: ConnState.Open }
-    defer { require_closed(&c) }
-    transition_and_yield(&mut c)
+    defer { require_closed(c^) }
+    transition_and_yield(c~)
 }
 
 fn main() -> i32 {
@@ -331,9 +331,9 @@ fn main() -> i32 {
         .err(_) => { return 1 }
         .ok(t) => {
             var owned = give t
-            task_request_cancel(&mut owned)
+            task_request_cancel(owned~)
             loop {
-                match task_poll_close(&mut owned) {
+                match task_poll_close(owned~) {
                     std.task.Poll.Pending() => { continue }
                     std.task.Poll.Ready(_) => { break }
                 }
@@ -358,19 +358,19 @@ fn main() -> i32 {
 enum ConnState { Open, Closing, Closed }
 struct Conn { state: ConnState }
 
-fn require_open(c: &Conn)
+fn require_open(c: Conn^)
     contract { requires(state(c, ConnState.Open)); effects(invalidates()); }
 {}
 
-fn uncontracted_mut_yield(c: &mut Conn) {
+fn uncontracted_mut_yield(c: Conn~) {
     c.state = ConnState.Closing
     task_yield()
 }
 
 fn bad_worker() {
     var c = Conn { state: ConnState.Open }
-    defer { require_open(&c) }
-    uncontracted_mut_yield(&mut c)
+    defer { require_open(c^) }
+    uncontracted_mut_yield(c~)
 }
 
 fn main() -> i32 {
@@ -378,9 +378,9 @@ fn main() -> i32 {
         .err(_) => { return 1 }
         .ok(t) => {
             var owned = give t
-            task_request_cancel(&mut owned)
+            task_request_cancel(owned~)
             loop {
-                match task_poll_close(&mut owned) {
+                match task_poll_close(owned~) {
                     std.task.Poll.Pending() => { continue }
                     std.task.Poll.Ready(_) => { break }
                 }
@@ -407,11 +407,11 @@ fn dummy_child() {
     task_yield()
 }
 
-fn require_task_open(t: &mut Task<()>)
+fn require_task_open(t: Task<()>~)
     contract { requires(state(t, Open)); effects(invalidates()); }
 {}
 
-fn cancel_child_and_yield(t: &mut Task<()>)
+fn cancel_child_and_yield(t: Task<()>~)
     contract {
         requires(state(t, Open));
         provides(state(t, Closing));
@@ -422,20 +422,20 @@ fn cancel_child_and_yield(t: &mut Task<()>)
     task_yield()
 }
 
-fn bad_parent() -> std.task.TaskCreateError!() {
-    var child = task_create(dummy_child)?
+fn bad_parent() -> ()!std.task.TaskCreateError {
+    var child = task_create(dummy_child)!
     defer {
-        require_task_open(&mut child)
-        task_request_cancel(&mut child)
+        require_task_open(child~)
+        task_request_cancel(child~)
         loop {
-            match task_poll_close(&mut child) {
+            match task_poll_close(child~) {
                 std.task.Poll.Pending() => { continue }
                 std.task.Poll.Ready(_) => { break }
             }
         }
         task_finish_destroy(give child)
     }
-    cancel_child_and_yield(&mut child)
+    cancel_child_and_yield(child~)
     return ()
 }
 
@@ -444,9 +444,9 @@ fn main() -> i32 {
         .err(_) => { return 1 }
         .ok(t) => {
             var owned = give t
-            task_request_cancel(&mut owned)
+            task_request_cancel(owned~)
             loop {
-                match task_poll_close(&mut owned) {
+                match task_poll_close(owned~) {
                     std.task.Poll.Pending() => { continue }
                     std.task.Poll.Ready(_) => { break }
                 }

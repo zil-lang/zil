@@ -1,33 +1,33 @@
 import std.store
 
 // Synchronous Copy-element iteration; callbacks retain their actual caller effects.
-pub fn for_each<T:Copy,F:FnMut(T)->void>(values:&[T],callback:&mut F) {
+pub fn for_each<T:Copy,F:FnMut(T)->void>(values:[T]^,callback:F~) {
     var index:i64=0
     while index<values.len(){callback(values[index]);index+=1}
 }
-pub fn fold<T:Copy,F:FnMut(T,T)->T>(values:&[T],initial:T,callback:&mut F)->T {
+pub fn fold<T:Copy,F:FnMut(T,T)->T>(values:[T]^,initial:T,callback:F~)->T {
     var result=initial
     var index:i64=0
     while index<values.len(){result=callback(result,values[index]);index+=1}
     return result
 }
 
-pub fn any<T:Copy,F:FnMut(T)->bool>(values:&[T],predicate:&mut F)->bool {
+pub fn any<T:Copy,F:FnMut(T)->bool>(values:[T]^,predicate:F~)->bool {
     var index:i64=0
     while index<values.len(){if predicate(values[index]){return true};index+=1}
     return false
 }
-pub fn all<T:Copy,F:FnMut(T)->bool>(values:&[T],predicate:&mut F)->bool {
+pub fn all<T:Copy,F:FnMut(T)->bool>(values:[T]^,predicate:F~)->bool {
     var index:i64=0
     while index<values.len(){if !predicate(values[index]){return false};index+=1}
     return true
 }
-pub fn position<T:Copy,F:FnMut(T)->bool>(values:&[T],predicate:&mut F)->i64? {
+pub fn position<T:Copy,F:FnMut(T)->bool>(values:[T]^,predicate:F~)->i64? {
     var index:i64=0
     while index<values.len(){if predicate(values[index]){return Option.Some(index)};index+=1}
     return Option.None
 }
-pub fn find<T:Copy,F:FnMut(T)->bool>(values:&[T],predicate:&mut F)->T? {
+pub fn find<T:Copy,F:FnMut(T)->bool>(values:[T]^,predicate:F~)->T? {
     var index:i64=0
     while index<values.len(){let value=values[index];if predicate(value){return Option.Some(value)};index+=1}
     return Option.None
@@ -35,7 +35,7 @@ pub fn find<T:Copy,F:FnMut(T)->bool>(values:&[T],predicate:&mut F)->T? {
 
 // In-place heapsort for Copy slices. Equal elements may change order.
 // The caller's comparison must define a consistent strict order.
-pub fn sort_unstable_by<T:Copy,F:FnMut(T,T)->bool>(values:&mut [T],less:&mut F) {
+pub fn sort_unstable_by<T:Copy,F:FnMut(T,T)->bool>(values:[T]~,less:F~) {
     let length=values.len()
     if length<2 { return }
     var start=length/2
@@ -76,14 +76,14 @@ pub fn sort_unstable_by<T:Copy,F:FnMut(T,T)->bool>(values:&mut [T],less:&mut F) 
 // Each next result borrows this invocation of the receiver until its last use.
 pub trait LendingIterator {
     type Item;
-    fn next<life a>(self:&'a mut Self)->Option<&'a Self.Item>;
+    fn next<@a>(self:Self~a)->Option<Self.Item^a>;
 }
 
 // Copy the yielded item before releasing the receiver loan.
 
-pub fn next_copy<I:LendingIterator>(cursor:&mut I)->Option<I.Item> where I.Item:Copy {
+pub fn next_copy<I:LendingIterator>(cursor:I~)->Option<I.Item> where I.Item:Copy {
     match cursor.next(){
-        Option.Some(value)=>{return Option::<I.Item>.Some(*value)},
+        Option.Some(value)=>{return Option::<I.Item>.Some(value.*)},
         Option.None()=>{return Option::<I.Item>.None()}
     }
 }
@@ -92,16 +92,16 @@ pub fn next_copy<I:LendingIterator>(cursor:&mut I)->Option<I.Item> where I.Item:
 // transfers its complete ownership from the iterator to the caller.
 pub trait Iterator {
     type Item:Value+SyncDrop;
-    fn next(self:&mut Self)->void!Self.Item;
+    fn next(self:Self~)->Self.Item!void;
 }
 
 // Ordinary callback protocols keep both their input and output identities.
 pub trait Mapper<T:Value+SyncDrop> {
     type Output:Value+SyncDrop;
-    fn map(self:&mut Self,value:T)->Self.Output;
+    fn map(self:Self~,value:T)->Self.Output;
 }
 pub trait Predicate<T:Value+SyncDrop> {
-    fn keep(self:&mut Self,value:&T)->bool;
+    fn keep(self:Self~,value:T^)->bool;
 }
 
 // Drain visits the last stored element first and never allocates on next.
@@ -111,16 +111,16 @@ pub fn drain<T:StoreElement+SyncDrop>(give items:Store<T>)->Drain<T> {
 }
 impl<T:StoreElement+SyncDrop> Iterator for Drain<T> {
     type Item:StoreElement=T;
-    fn next(self:&mut Self)->void!T { return store_pop(self.items) }
+    fn next(self:Self~)->T!void { return store_pop(self.items) }
 }
 
 // Prepare the reverse stack once, so its subsequent owning traversal retains
 // the source insertion order. Preparation failure drops all acquired owners.
-pub fn into_iter<T:StoreElement+SyncDrop>(give items:Store<T>)->void!Drain<T> {
+pub fn into_iter<T:StoreElement+SyncDrop>(give items:Store<T>)->Drain<T>!void {
     let reversed:Store<T>=store_new()
     if !store_reserve(reversed,store_len(items)) {return ()}
     while store_len(items)>0 {
-        let value=store_pop(items)?
+        let value=store_pop(items)!
         store_push(reversed,value)
     }
     return Drain::<T>{items:give reversed}
@@ -134,8 +134,8 @@ pub fn map<I:Iterator+Value+SyncDrop,M:Mapper<I.Item>+Value+SyncDrop>(input:I,ca
 }
 impl<I:Iterator+Value+SyncDrop,M:Mapper<I.Item>+Value+SyncDrop> Iterator for Map<I,M> {
     type Item:Value+SyncDrop=M.Output;
-    fn next(self:&mut Self)->void!M.Output {
-        let value=self.input.next()?
+    fn next(self:Self~)->M.Output!void {
+        let value=self.input.next()!
         return self.callback.map(value)
     }
 }
@@ -146,20 +146,20 @@ pub fn filter<I:Iterator+Value+SyncDrop,P:Predicate<I.Item>+Value+SyncDrop>(inpu
 }
 impl<I:Iterator+Value+SyncDrop,P:Predicate<I.Item>+Value+SyncDrop> Iterator for Filter<I,P> {
     type Item:Value+SyncDrop=I.Item;
-    fn next(self:&mut Self)->void!I.Item {
+    fn next(self:Self~)->I.Item!void {
         while true {
-            let value=self.input.next()?
-            if self.predicate.keep(&value) {return value}
+            let value=self.input.next()!
+            if self.predicate.keep(value^) {return value}
         }
     }
 }
 
-pub fn next<I:Iterator>(cursor:&mut I)->void!I.Item { return cursor.next() }
+pub fn next<I:Iterator>(cursor:I~)->I.Item!void { return cursor.next() }
 
 pub package Collected<T:StoreElement+SyncDrop> { manages items:Store<T> }
 // A failed allocation drops the yielded element, the partial result and the
 // remaining source exactly once. Success transfers the complete result.
-pub fn collect<I:Iterator+Value+SyncDrop>(input:I)->void!Collected<I.Item> where I.Item:StoreElement {
+pub fn collect<I:Iterator+Value+SyncDrop>(input:I)->Collected<I.Item>!void where I.Item:StoreElement {
     var cursor=input
     let items:Store<I.Item>=store_new()
     while true {
@@ -175,7 +175,7 @@ pub fn collect<I:Iterator+Value+SyncDrop>(input:I)->void!Collected<I.Item> where
     }
 }
 
-pub fn for_each_owned<I:Iterator+Value,F:FnMut(I.Item)->void>(cursor:&mut I,callback:&mut F) {
+pub fn for_each_owned<I:Iterator+Value,F:FnMut(I.Item)->void>(cursor:I~,callback:F~) {
     while true {
         match cursor.next() {
             .ok(value)=>{callback(value)},
@@ -184,7 +184,7 @@ pub fn for_each_owned<I:Iterator+Value,F:FnMut(I.Item)->void>(cursor:&mut I,call
     }
 }
 
-pub fn for_each_lent<I:LendingIterator+Value,F:for<life a> FnMut(&'a I.Item)->void>(cursor:&mut I,callback:&mut F) {
+pub fn for_each_lent<I:LendingIterator+Value,F:for<@a> FnMut(I.Item^a)->void>(cursor:I~,callback:F~) {
     while true {
         match cursor.next() {
             Option.Some(value)=>{callback(value)},
@@ -198,7 +198,7 @@ pub fn into_store<T:StoreElement+SyncDrop>(values:Collected<T>)->Store<T> contra
 
 // The accumulator may itself own storage. Each callback consumes its previous
 // accumulator and the yielded element, then returns the next complete owner.
-pub fn fold_owned<I:Iterator+Value+SyncDrop,A:Value+SyncDrop,F:FnMut(A,I.Item)->A>(input:I,initial:A,callback:&mut F)->A {
+pub fn fold_owned<I:Iterator+Value+SyncDrop,A:Value+SyncDrop,F:FnMut(A,I.Item)->A>(input:I,initial:A,callback:F~)->A {
     var cursor=input
     var result=initial
     while true {

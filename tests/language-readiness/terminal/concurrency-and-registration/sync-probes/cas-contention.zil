@@ -1,4 +1,4 @@
-fn increment(cell:&AtomicI32)->i32 {
+fn increment(cell:AtomicI32^)->i32 {
     var count=0
     var expected=atomic_load(cell)
     while count<128 {
@@ -8,7 +8,7 @@ fn increment(cell:&AtomicI32)->i32 {
     return 0
 }
 fn main()->i32 {
-    let (ok,value)=atomic_scope(0,(cell:&AtomicI32)->i32=>{
+    let (ok,value)=atomic_scope(0,(cell:AtomicI32^)->i32=>{
         let (created,child,parent)=thread_scope(increment,cell,()->i32=>increment(cell))
         if !created {return 2} return atomic_load(cell)-256+child+parent
     })

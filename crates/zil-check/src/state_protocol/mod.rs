@@ -684,6 +684,8 @@ impl<'a> ProtocolVerifier<'a> {
             InstructionKind::StorageLive(_)
             | InstructionKind::ScopeEnter(_)
             | InstructionKind::ScopeExit { .. }
+            | InstructionKind::UnsafeEnter
+            | InstructionKind::UnsafeExit
             | InstructionKind::RegisterDefer { .. } => {}
             InstructionKind::Assign { dest, value } => {
                 self.step_assign(st, dest, value);

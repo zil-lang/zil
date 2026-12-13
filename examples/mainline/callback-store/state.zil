@@ -16,7 +16,7 @@ package Item<T,F> {
     tag: T
 }
 
-pub fn pack<T: Copy, F: FnMut(&mut [u8]) -> i32>(
+pub fn pack<T: Copy, F: FnMut([u8]~) -> i32>(
     first: F, second: F, tag: T
 ) -> Pair<T,F> {
     return Pair::<T,F> {
@@ -24,8 +24,8 @@ pub fn pack<T: Copy, F: FnMut(&mut [u8]) -> i32>(
     }
 }
 
-fn invoke<F: FnMut(&mut [u8]) -> i32>(
-    callback: &mut F, values: &mut [u8], expected: i32
+fn invoke<F: FnMut([u8]~) -> i32>(
+    callback: F~, values: [u8]~, expected: i32
 ) -> i32 {
     let result = callback(values)
     if result < 0 { return 1 }
@@ -33,9 +33,9 @@ fn invoke<F: FnMut(&mut [u8]) -> i32>(
     return 0
 }
 
-pub fn drive<T: Copy, G: FnMut(&mut [u8]) -> i32>(
-    pair: Pair<T,G>, values: &mut [u8], count: i32
-) -> void!(i32, T) {
+pub fn drive<T: Copy, G: FnMut([u8]~) -> i32>(
+    pair: Pair<T,G>, values: [u8]~, count: i32
+) -> (i32, T)!void {
     let tag = pair.tag
     let items: Store<Item<T,G>> = store_new()
     if !store_reserve(items, 2) { return (1, tag) }
@@ -54,16 +54,16 @@ pub fn drive<T: Copy, G: FnMut(&mut [u8]) -> i32>(
         }
         if at == 4 { break }
         let a = store_at_mut(items, 0)
-        let first = invoke(&mut a.callback, values, completed * 2 + 1)
+        let first = invoke(a.callback~, values, completed * 2 + 1)
         if first != 0 { return (first, tag) }
         let b = store_at_mut(items, 1)
-        let second = invoke(&mut b.callback, values, completed * 2 + 1)
+        let second = invoke(b.callback~, values, completed * 2 + 1)
         if second != 0 { return (second, tag) }
         let reverse_b = store_at_mut(items, 1)
-        let third = invoke(&mut reverse_b.callback, values, completed * 2 + 2)
+        let third = invoke(reverse_b.callback~, values, completed * 2 + 2)
         if third != 0 { return (third, tag) }
         let reverse_a = store_at_mut(items, 0)
-        let fourth = invoke(&mut reverse_a.callback, values, completed * 2 + 2)
+        let fourth = invoke(reverse_a.callback~, values, completed * 2 + 2)
         if fourth != 0 { return (fourth, tag) }
         completed += 1
         at += 1
@@ -73,10 +73,10 @@ pub fn drive<T: Copy, G: FnMut(&mut [u8]) -> i32>(
         return (1, tag)
     }
     if store_len(items) != 2 || store_capacity(items) != 4 { return (8, tag) }
-    var last = store_pop(items)?
+    var last = store_pop(items)!
     if store_len(items) != 1 { return (8, tag) }
     if count > 0 {
-        let final = invoke(&mut last.callback, values, completed * 2 + 1)
+        let final = invoke(last.callback~, values, completed * 2 + 1)
         if final != 0 { return (final, tag) }
     }
     return (0, last.tag)

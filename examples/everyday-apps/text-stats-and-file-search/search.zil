@@ -9,28 +9,28 @@ pub enum SearchError {
     Io,
 }
 
-fn map_print(s: &[u8]) -> SearchError!void {
+fn map_print(s: [u8]^) -> void!SearchError {
     match io.print(s) {
         .ok(_) => { return () },
         .err(_) => { return SearchError.Io }
     }
 }
 
-fn map_println(s: &[u8]) -> SearchError!void {
+fn map_println(s: [u8]^) -> void!SearchError {
     match io.println(s) {
         .ok(_) => { return () },
         .err(_) => { return SearchError.Io }
     }
 }
 
-fn map_print_i64(n: i64) -> SearchError!void {
+fn map_print_i64(n: i64) -> void!SearchError {
     match io.print_i64(n) {
         .ok(_) => { return () },
         .err(_) => { return SearchError.Io }
     }
 }
 
-fn split_lines(content: &string.String, byte_limit: i64) -> SearchError!Store<string.String>
+fn split_lines(content: string.String^, byte_limit: i64) -> Store<string.String>!SearchError
     contract { result(create) }
 {
     match string.lines(content, byte_limit) {
@@ -39,14 +39,14 @@ fn split_lines(content: &string.String, byte_limit: i64) -> SearchError!Store<st
     }
 }
 
-fn line_contains(line: &string.String, query: &[u8]) -> SearchError!bool {
+fn line_contains(line: string.String^, query: [u8]^) -> bool!SearchError {
     match string.contains(line, query) {
         .ok(v) => { return v },
         .err(_) => { return SearchError.InvalidUtf8 }
     }
 }
 
-fn line_trim(line: &string.String, byte_limit: i64) -> SearchError!string.String {
+fn line_trim(line: string.String^, byte_limit: i64) -> string.String!SearchError {
     match string.trim(line, byte_limit) {
         .ok(v) => { return v },
         .err(_) => { return SearchError.Capacity }
@@ -54,29 +54,29 @@ fn line_trim(line: &string.String, byte_limit: i64) -> SearchError!string.String
 }
 
 pub fn search_content(
-    display_path: &[u8],
-    content: &string.String,
-    query: &[u8],
+    display_path: [u8]^,
+    content: string.String^,
+    query: [u8]^,
     byte_limit: i64,
-) -> SearchError!i64 {
+) -> i64!SearchError {
     if query.len() == 0 {
         return SearchError.InvalidQuery
     }
-    let lines = split_lines(content, byte_limit)?
+    let lines = split_lines(content, byte_limit)!
     var matches: i64 = 0
     var idx: i64 = 0
     let total_lines = store_len(lines)
     while idx < total_lines {
         let line = store_at(lines, idx)
-        let found = line_contains(line, query)?
+        let found = line_contains(line, query)!
         if found {
-            let trimmed = line_trim(line, byte_limit)?
-            map_print("MATCH ")?
-            map_print(display_path)?
-            map_print(":")?
-            map_print_i64(idx + 1)?
-            map_print(":")?
-            map_println(string.as_bytes(&trimmed))?
+            let trimmed = line_trim(line, byte_limit)!
+            map_print("MATCH ")!
+            map_print(display_path)!
+            map_print(":")!
+            map_print_i64(idx + 1)!
+            map_print(":")!
+            map_println(string.as_bytes(trimmed^))!
             matches += 1
         }
         idx += 1

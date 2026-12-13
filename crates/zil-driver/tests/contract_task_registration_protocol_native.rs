@@ -23,7 +23,7 @@ fn worker(seed: i32) -> i32 contract { effects(suspend); } {
     return seed + 30
 }
 
-fn require_task_open(t: &Task<i32>)
+fn require_task_open(t: Task<i32>^)
     contract { requires(state(t, Open)); effects(invalidates()); }
 {}
 
@@ -40,9 +40,9 @@ fn close_and_retire_task(give t: Task<i32>)
     }
 {
     var cur = give t
-    task_request_cancel(&mut cur)
+    task_request_cancel(cur~)
     loop {
-        match task_poll_close(&mut cur) {
+        match task_poll_close(cur~) {
             Poll.Pending() => { continue },
             Poll.Ready(_) => { break }
         }
@@ -50,17 +50,17 @@ fn close_and_retire_task(give t: Task<i32>)
     task_finish_destroy(give cur)
 }
 
-fn run_task_protocol() -> TaskCreateError!i32
+fn run_task_protocol() -> i32!TaskCreateError
     contract { effects(invalidates()); }
 {
-    var cur = task_create(worker, 12)?
+    var cur = task_create(worker, 12)!
     // `.ok(cur)` proves `Open` directly!
-    require_task_open(&cur)
+    require_task_open(cur^)
     let was_valid = check_valid_readonly(cur)
     var out = 0
     if was_valid {
         loop {
-            match task_poll(&mut cur) {
+            match task_poll(cur~) {
                 .ok(p) => {
                     match p {
                         Poll.Pending() => { continue },
@@ -72,7 +72,7 @@ fn run_task_protocol() -> TaskCreateError!i32
         }
     }
     // Polling preserves monotonicity (no spurious rollback) and still requires close!
-    require_task_open(&cur)
+    require_task_open(cur^)
     close_and_retire_task(give cur)
     if was_valid && out == 42 { return 0 }
     return 3
@@ -102,7 +102,7 @@ fn task_and_registration_protocol_negative_controls_are_rejected() {
         &dir,
         "task_valid_false_does_not_prove_closed",
         r#"
-fn bad(t: &mut Task<i32>)
+fn bad(t: Task<i32>~)
     contract {
         requires(state(t, Open, Closing, Closed));
         provides(state(t, Closed));
@@ -131,7 +131,7 @@ fn main() -> i32 { return 0 }
         &dir,
         "async_registration_valid_false_does_not_prove_closed",
         r#"
-fn bad(r: &mut AsyncRegistration<i32>)
+fn bad(r: AsyncRegistration<i32>~)
     contract {
         requires(state(r, Open, Closing, Closed));
         provides(state(r, Closed));
@@ -160,9 +160,9 @@ fn main() -> i32 { return 0 }
         "task_poll_does_not_prove_closed_for_destroy",
         r#"
 fn worker() -> i32 { return 7 }
-fn bad() -> TaskCreateError!i32 contract { effects(invalidates()); } {
-    var cur = task_create(worker)?
-    let _ = task_poll(&mut cur)
+fn bad() -> i32!TaskCreateError contract { effects(invalidates()); } {
+    var cur = task_create(worker)!
+    let _ = task_poll(cur~)
     task_finish_destroy(give cur)
     return 0
 }
@@ -181,16 +181,16 @@ fn main() -> i32 {
         &dir,
         "task_create_captured_mut_ref_polled_violates_empty_invalidates",
         r#"
-fn bump(p: &mut i32) -> i32 {
-    *p = *p + 1
-    return *p
+fn bump(p: i32~) -> i32 {
+    p.* = p.* + 1
+    return p.*
 }
-fn bad(x: &mut i32) -> TaskCreateError!i32 contract { effects(invalidates()); } {
-    var cur = task_create(bump, x)?
-    let _ = task_poll(&mut cur)
-    task_request_cancel(&mut cur)
+fn bad(x: i32~) -> i32!TaskCreateError contract { effects(invalidates()); } {
+    var cur = task_create(bump, x)!
+    let _ = task_poll(cur~)
+    task_request_cancel(cur~)
     loop {
-        match task_poll_close(&mut cur) {
+        match task_poll_close(cur~) {
             Poll.Pending() => { continue },
             Poll.Ready(_) => { break }
         }
@@ -200,7 +200,7 @@ fn bad(x: &mut i32) -> TaskCreateError!i32 contract { effects(invalidates()); } 
 }
 fn main() -> i32 {
     var v = 0
-    let _ = bad(&mut v)
+    let _ = bad(v~)
     return 0
 }
 "#,

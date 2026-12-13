@@ -11,12 +11,12 @@ fn parent(give token:Token)->Token contract {result(give); effects(suspend); res
     task_yield();
     return give result;
 }
-fn main()->std.task.TaskCreateError!i32 {
+fn main()->i32!std.task.TaskCreateError {
     let input=Token{code:65};
-    var task=task_create(parent,give input)?;
+    var task=task_create(parent,give input)!;
     // POLLS
-    task_request_cancel(&mut task);
-    task_poll_close(&mut task);
+    task_request_cancel(task~);
+    task_poll_close(task~);
     task_finish_destroy(give task);
     return 0;
 }

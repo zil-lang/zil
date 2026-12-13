@@ -11,7 +11,7 @@ pub fn valid(rect:Rect)->bool {
 pub fn contains(rect:Rect,x:i64,y:i64)->bool {
     return valid(rect) && x>=rect.x && x<rect.x+rect.width && y>=rect.y && y<rect.y+rect.height
 }
-pub fn intersect(a:Rect,b:Rect)->Error!Rect {
+pub fn intersect(a:Rect,b:Rect)->Rect!Error {
     if !valid(a) || !valid(b){return Error.Invalid}
     let x=larger(a.x,b.x);let y=larger(a.y,b.y)
     let right=smaller(a.x+a.width,b.x+b.width)
@@ -20,7 +20,7 @@ pub fn intersect(a:Rect,b:Rect)->Error!Rect {
 }
 // Sum of flexible growth at one water level. Stop at the caller's limit before
 // addition; all values are nonnegative and the subtraction is safe.
-fn growth(tracks:&[Track],level:i64,limit:i64)->i64 {
+fn growth(tracks:[Track]^,level:i64,limit:i64)->i64 {
     var total:i64=0;var i:i64=0
     while i<tracks.len(){
         let track=tracks[i]
@@ -33,7 +33,7 @@ fn growth(tracks:&[Track],level:i64,limit:i64)->i64 {
     }
     return total
 }
-fn arrange(bounds:Rect,tracks:&[Track],gap:i64,output:&mut [Rect],vertical:bool)->Error!void {
+fn arrange(bounds:Rect,tracks:[Track]^,gap:i64,output:[Rect]~,vertical:bool)->void!Error {
     if !valid(bounds) || gap<0 || gap>2147483647{return Error.Invalid}
     if output.len()!=tracks.len(){return Error.Output}
     let count=tracks.len()
@@ -73,5 +73,5 @@ fn arrange(bounds:Rect,tracks:&[Track],gap:i64,output:&mut [Rect],vertical:bool)
     }
     return ()
 }
-pub fn row(bounds:Rect,tracks:&[Track],gap:i64,output:&mut [Rect])->Error!void {return arrange(bounds,tracks,gap,output,false)}
-pub fn column(bounds:Rect,tracks:&[Track],gap:i64,output:&mut [Rect])->Error!void {return arrange(bounds,tracks,gap,output,true)}
+pub fn row(bounds:Rect,tracks:[Track]^,gap:i64,output:[Rect]~)->void!Error {return arrange(bounds,tracks,gap,output,false)}
+pub fn column(bounds:Rect,tracks:[Track]^,gap:i64,output:[Rect]~)->void!Error {return arrange(bounds,tracks,gap,output,true)}

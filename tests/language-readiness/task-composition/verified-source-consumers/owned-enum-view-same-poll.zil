@@ -7,30 +7,30 @@ fn worker(flag:bool,give token:Token)->i32 {
     let packet=if flag{Packet.Left(give token)}else{Packet.Right(give token)};
     var seen=0;
     match packet {
-        Packet.Left(ref left)=>{seen=left.code+100;},
-        Packet.Right(ref right)=>{seen=right.code+200;}
+        Packet.Left(left^)=>{seen=left.code+100;},
+        Packet.Right(right^)=>{seen=right.code+200;}
     }
     task_yield();
     return seen;
 }
-fn drive(task:&mut Task<i32>)->TaskPollState!i32 {
-    match task_poll(task)? {
+fn drive(task:Task<i32>~)->i32!TaskPollState {
+    match task_poll(task)! {
         std.task.Poll.Pending()=>{unsafe{putchar(80);}return 0;},
         std.task.Poll.Ready(value)=>{unsafe{putchar(82);}return value;}
     }
 }
-fn main()->TaskCreateError!i32 {
+fn main()->i32!TaskCreateError {
     var selector=0;
     unsafe{selector=getchar();}
     let flag=selector==76;
     let answer=if flag{165}else{265};
     let input=Token{code:65};
-    var task=task_create(worker,flag,give input)?;
-    match drive(&mut task){.ok(value)=>{if value!=0{unsafe{putchar(88);}return 91;}},.err(_)=>{return 92;}}
-    match drive(&mut task){.ok(value)=>{if value!=answer{unsafe{putchar(88);}return 91;}},.err(_)=>{return 92;}}
-    task_request_cancel(&mut task);
-    task_poll_close(&mut task);
-    match task_poll(&mut task){.ok(_)=>{unsafe{putchar(88);}return 93;},.err(_)=>{}}
+    var task=task_create(worker,flag,give input)!;
+    match drive(task~){.ok(value)=>{if value!=0{unsafe{putchar(88);}return 91;}},.err(_)=>{return 92;}}
+    match drive(task~){.ok(value)=>{if value!=answer{unsafe{putchar(88);}return 91;}},.err(_)=>{return 92;}}
+    task_request_cancel(task~);
+    task_poll_close(task~);
+    match task_poll(task~){.ok(_)=>{unsafe{putchar(88);}return 93;},.err(_)=>{}}
     task_finish_destroy(give task);
     return 0;
 }

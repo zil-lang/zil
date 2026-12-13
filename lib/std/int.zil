@@ -2,7 +2,7 @@
 pub enum ParseError { Empty, InvalidDigit, Overflow }
 pub struct Decimal { pub bytes:[u8;20]; pub len:i64 }
 
-pub fn parse_i64(source:&[u8])->ParseError!i64 {
+pub fn parse_i64(source:[u8]^)->i64!ParseError {
     if source.len()==0 {return ParseError.Empty}
     var at:i64=0
     var negative:bool=false
@@ -55,7 +55,7 @@ pub fn format_i64(value:i64)->Decimal {
 
 // Full-width unsigned decimal, with an optional leading plus; minus, whitespace
 // and separators are rejected. Cutoff checks precede arithmetic at every digit.
-pub fn parse_u64(source:&[u8])->ParseError!u64 {
+pub fn parse_u64(source:[u8]^)->u64!ParseError {
     if source.len()==0 {return ParseError.Empty}
     var at:i64=0
     if source[0]==43u8 {at=1}
@@ -89,49 +89,49 @@ pub fn format_u64(value:u64)->Decimal {
     return Decimal{bytes:output,len:length}
 }
 
-pub fn parse_u8(source:&[u8])->ParseError!u8 {
-    let value=parse_u64(source)?
+pub fn parse_u8(source:[u8]^)->u8!ParseError {
+    let value=parse_u64(source)!
     if value>255u64 {return ParseError.Overflow}
     return u8(value)
 }
-pub fn parse_u16(source:&[u8])->ParseError!u16 {
-    let value=parse_u64(source)?
+pub fn parse_u16(source:[u8]^)->u16!ParseError {
+    let value=parse_u64(source)!
     if value>65535u64 {return ParseError.Overflow}
     return u16(value)
 }
-pub fn parse_usize(source:&[u8])->ParseError!usize {
-    let value=parse_u64(source)?
-    if value>u64(~0usize) {return ParseError.Overflow}
+pub fn parse_usize(source:[u8]^)->usize!ParseError {
+    let value=parse_u64(source)!
+    if value>u64(!0usize) {return ParseError.Overflow}
     return usize(value)
 }
 pub fn format_u8(value:u8)->Decimal {return format_u64(u64(value))}
 pub fn format_u16(value:u16)->Decimal {return format_u64(u64(value))}
 pub fn format_usize(value:usize)->Decimal {return format_u64(u64(value))}
-pub fn parse_i32(source:&[u8])->ParseError!i32 {
-    let value=parse_i64(source)?
+pub fn parse_i32(source:[u8]^)->i32!ParseError {
+    let value=parse_i64(source)!
     if value< -2147483648 || value>2147483647 {return ParseError.Overflow}
     return i32(value)
 }
 pub fn format_i32(value:i32)->Decimal {return format_i64(i64(value))}
 
-pub fn parse_u32(source:&[u8])->ParseError!u32 {
-    let value=parse_u64(source)?
+pub fn parse_u32(source:[u8]^)->u32!ParseError {
+    let value=parse_u64(source)!
     if value>4294967295u64 {return ParseError.Overflow}
     return u32(value)
 }
-pub fn parse_i8(source:&[u8])->ParseError!i8 {
-    let value=parse_i64(source)?
+pub fn parse_i8(source:[u8]^)->i8!ParseError {
+    let value=parse_i64(source)!
     if value< -128 || value>127 {return ParseError.Overflow}
     return i8(value)
 }
-pub fn parse_i16(source:&[u8])->ParseError!i16 {
-    let value=parse_i64(source)?
+pub fn parse_i16(source:[u8]^)->i16!ParseError {
+    let value=parse_i64(source)!
     if value< -32768 || value>32767 {return ParseError.Overflow}
     return i16(value)
 }
-pub fn parse_isize(source:&[u8])->ParseError!isize {
-    let value=parse_i64(source)?
-    let upper=i64((~0usize)>>1usize)
+pub fn parse_isize(source:[u8]^)->isize!ParseError {
+    let value=parse_i64(source)!
+    let upper=i64((!0usize)>>1usize)
     if value< -upper-1 || value>upper {return ParseError.Overflow}
     return isize(value)
 }

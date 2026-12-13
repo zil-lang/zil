@@ -364,7 +364,7 @@ enum ErrKind {
     Fail;
 }
 
-fn run_with_early_error(fail: bool) -> ErrKind!i32 {
+fn run_with_early_error(fail: bool) -> i32!ErrKind {
     let g = Guard { tag: 10 }
     if fail {
         return ErrKind.Fail
@@ -493,9 +493,9 @@ fn byte_buf_check() -> i32 {
 
 fn worker(m: Mutex<i32>) -> i32 {
     var guard = mutex_lock(m);
-    let p = mutex_value(&mut guard);
-    *p = *p + 4;
-    return *p;
+    let p = mutex_value(guard~);
+    p.* = p.* + 4;
+    return p.*;
 }
 
 fn main() -> i32 {

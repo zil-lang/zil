@@ -24,6 +24,7 @@
       "spec/semantic-scopes.md",
       "spec/shared-dyn-dispatch.md",
       "spec/store-growth.md",
+      "spec/syntax.md",
       "spec/task-owned-aggregates.md",
       "spec/threaded-foreign-registration.md",
       "spec/trait-method-lending.md"

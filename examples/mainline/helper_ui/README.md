@@ -5,7 +5,7 @@
 `helpers.zil` 导出一个具体环境参数的有限通用函数，经过真实模板实例化产生独立函数。`&F` 保留原环境，`&mut F` 更新原环境，按值 `F: FnOnce` 转移责任。公共合同含 Hold、Call、保守 writes 上界、Owned/Borrowed Cleanup 和有限调用轨迹，独立 Verify 后才进入接口。调用者不以强制内联 helper 私有正文来获得权限。
 
 ```zil
-pub fn sample_twice<F: Fn() -> i32>(f: &F) -> i32 {
+pub fn sample_twice<F: Fn() -> i32>(f: F^) -> i32 {
     f()
     return f()
 }

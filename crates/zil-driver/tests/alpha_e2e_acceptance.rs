@@ -375,12 +375,12 @@ fn main() -> i32 {
     match created {
         .ok(t) => {
             var task = give t
-            match task_poll(&mut task) {
+            match task_poll(task~) {
                 .ok(v) => { match v { Poll.Pending() => {}, Poll.Ready(_) => { return 11 } } },
                 .err(_) => { return 12 }
             }
-            task_request_cancel(&mut task)
-            match task_poll_close(&mut task) {
+            task_request_cancel(task~)
+            match task_poll_close(task~) {
                 Poll.Ready(_) => {},
                 Poll.Pending() => { return 13 }
             }
@@ -452,13 +452,13 @@ fn parent_worker(x: i32) -> i32 {
     match created {
         .ok(t) => {
             var child = give t
-            match task_poll(&mut child) {
+            match task_poll(child~) {
                 .ok(v) => { match v { Poll.Pending() => {}, Poll.Ready(_) => { return -2 } } },
                 .err(_) => { return -3 }
             }
             task_yield()
             unsafe { putchar(89) }
-            match task_poll_close(&mut child) {
+            match task_poll_close(child~) {
                 Poll.Ready(_) => {},
                 Poll.Pending() => {}
             }
@@ -474,17 +474,17 @@ fn main() -> i32 {
     match created {
         .ok(t) => {
             var parent = give t
-            match task_poll(&mut parent) {
+            match task_poll(parent~) {
                 .ok(v) => { match v { Poll.Pending() => {}, Poll.Ready(_) => { return 11 } } },
                 .err(_) => { return 12 }
             }
-            task_request_cancel(&mut parent)
-            match task_poll_close(&mut parent) {
+            task_request_cancel(parent~)
+            match task_poll_close(parent~) {
                 Poll.Pending() => {},
                 Poll.Ready(_) => { return 13 }
             }
             unsafe { putchar(77) }
-            match task_poll_close(&mut parent) {
+            match task_poll_close(parent~) {
                 Poll.Ready(_) => {},
                 Poll.Pending() => { return 14 }
             }
@@ -544,7 +544,7 @@ fn main() -> i32 {
     match created {
         .ok(t) => {
             var task = give t
-            match task_poll(&mut task) {
+            match task_poll(task~) {
                 .ok(v) => { match v { Poll.Pending() => {}, Poll.Ready(_) => { return 11 } } },
                 .err(_) => { return 12 }
             }
@@ -700,7 +700,7 @@ fn main() -> i32 {
     match created {
         .ok(t) => {
             var task = give t
-            match task_poll(&mut task) {
+            match task_poll(task~) {
                 .ok(v) => { match v { Poll.Ready(res) => { return res }, Poll.Pending() => { return 11 } } },
                 .err(_) => { return 12 }
             }
@@ -733,7 +733,7 @@ fn main() -> i32 {
         .ok(t) => {
             var task = give t
             unsafe { probe_fail_next_mprotect() }
-            match task_poll(&mut task) {
+            match task_poll(task~) {
                 .ok(_) => { return 21 },
                 .err(st) => {
                     match st {
@@ -742,7 +742,7 @@ fn main() -> i32 {
                     }
                 }
             }
-            match task_poll_close(&mut task) {
+            match task_poll_close(task~) {
                 Poll.Ready(_) => {},
                 Poll.Pending() => { return 23 }
             }
@@ -872,7 +872,7 @@ fn run_task(seed: i32) -> i32 {
             var result = -1
             var done = false
             while !done {
-                match task_poll(&mut task) {
+                match task_poll(task~) {
                     .ok(v) => {
                         match v {
                             Poll.Pending() => {},
@@ -885,7 +885,7 @@ fn run_task(seed: i32) -> i32 {
                     .err(_) => { return -11 }
                 }
             }
-            match task_poll_close(&mut task) {
+            match task_poll_close(task~) {
                 Poll.Ready(_) => {},
                 Poll.Pending() => { return -12 }
             }
@@ -986,11 +986,11 @@ void free(void *p) {
     std::fs::write(
         &src,
         r#"
-fn entry() -> MutexCreateError!i32 {
-    let cell = mutex_create(42)?
+fn entry() -> i32!MutexCreateError {
+    let cell = mutex_create(42)!
     var guard = mutex_lock(cell)
-    let value = mutex_value(&mut guard)
-    *value += 1
+    let value = mutex_value(guard~)
+    value.* += 1
     return 0
 }
 
@@ -1044,7 +1044,7 @@ resource Tag { code: i32 }
 impl Drop for Tag { fn drop(self: Self) { unsafe { putchar(.code) } } }
 
 struct Counter { cur: i32, limit: i32 }
-trait Next { fn next(self: &mut Self) -> Option<i32>; }
+trait Next { fn next(self: Self~) -> Option<i32>; }
 impl Next for Counter {
     fn next() -> Option<i32> {
         if .cur >= .limit {
@@ -1180,8 +1180,8 @@ fn borrowed_enums_positive_native_and_negative_safety_checks() {
     std::fs::write(
         &neg_escape,
         r#"
-enum Mix<life a, life b> { First(&'a i32), Other(&'b i32) }
-fn bad<life a, life b>(m: Mix<'a, 'b>) -> &'a i32 {
+enum Mix<@a, @b> { First(i32^a), Other(i32^b) }
+fn bad<@a, @b>(m: Mix<@a, @b>) -> i32^a {
     match m {
         Mix.First(p) => { return p },
         Mix.Other(q) => { return q }
@@ -1190,8 +1190,8 @@ fn bad<life a, life b>(m: Mix<'a, 'b>) -> &'a i32 {
 fn main() -> i32 {
     let x = 1
     let y = 2
-    let p = bad(Mix::<'_, '_>.Other(&y))
-    return *p + x - 3
+    let p = bad(Mix::<@_, @_>.Other(y^))
+    return p.* + x - 3
 }
 "#,
     )
@@ -1223,20 +1223,20 @@ fn main() -> i32 {
     std::fs::write(
         &neg_conflict,
         r#"
-enum Choice<life a, life b> { Left(&'a i32), Right(&'b i32) }
-fn select_right<life a, life b>(left: &'a i32, right: &'b i32) -> Choice<'a, 'b> {
-    return Choice::<'a, 'b>.Right(right)
+enum Choice<@a, @b> { Left(i32^a), Right(i32^b) }
+fn select_right<@a, @b>(left: i32^a, right: i32^b) -> Choice<@a, @b> {
+    return Choice::<@a, @b>.Right(right)
 }
-fn read<life a, life b>(c: Choice<'a, 'b>) -> i32 {
+fn read<@a, @b>(c: Choice<@a, @b>) -> i32 {
     match c {
-        Choice.Left(p) => { return *p },
-        Choice.Right(p) => { return *p }
+        Choice.Left(p) => { return p.* },
+        Choice.Right(p) => { return p.* }
     }
 }
 fn main() -> i32 {
     let a = 10
     var b = 20
-    let c = select_right(&a, &b)
+    let c = select_right(a^, b^)
     b = 99
     return read(c)
 }
@@ -1374,29 +1374,29 @@ fn main() -> i32 {
     std::fs::write(
         &neg_task,
         r#"
-fn worker(input: &mut i32) -> i32 { *input += 5; task_yield(); return *input }
-fn drive<life a>(give original: Task<i32, &'a mut i32>) -> i32 {
+fn worker(input: i32~) -> i32 { input.* += 5; task_yield(); return input.* }
+fn drive<@a>(give original: Task<i32, i32~a>) -> i32 {
     var task = give original
     var answer = 0
     loop {
-        match task_poll(&mut task) {
+        match task_poll(task~) {
             .ok(p) => { match p { Poll.Pending() => { continue }, Poll.Ready(v) => { answer = v; break } } },
             .err(_) => { break }
         }
     }
-    task_request_cancel(&mut task)
-    loop { match task_poll_close(&mut task) { Poll.Pending() => { continue }, Poll.Ready(_) => { break } } }
+    task_request_cancel(task~)
+    loop { match task_poll_close(task~) { Poll.Pending() => { continue }, Poll.Ready(_) => { break } } }
     task_finish_destroy(give task)
     return answer
 }
-fn keep_first<life a, life b>(give original: Task<i32, &'a mut i32>, give second: Task<i32, &'b mut i32>) -> impl FnOnce() -> Managed<Task<i32, &'a mut i32>> {
+fn keep_first<@a, @b>(give original: Task<i32, i32~a>, give second: Task<i32, i32~b>) -> impl FnOnce() -> Managed<Task<i32, i32~a>> {
     return move () => { drive(give second); return give original }
 }
-fn main() -> TaskCreateError!i32 {
+fn main() -> i32!TaskCreateError {
     var number = 37
     var other = 41
-    let original = task_create(worker, &mut number)?
-    let second = task_create(worker, &mut other)?
+    let original = task_create(worker, number~)!
+    let second = task_create(worker, other~)!
     let cb = keep_first(give original, give second)
     let restored = cb()
     number = 9
@@ -1539,16 +1539,16 @@ struct FixedBuf<T, #N: usize> {
     data: [T; N]
 }
 
-fn sum_arr<#N: usize>(a: &[i32; N]) -> i32 {
+fn sum_arr<#N: usize>(a: [i32; N]^) -> i32 {
     var total = 0
     for i in 0..N {
-        total += (*a)[i]
+        total += (a.*)[i]
     }
     return total
 }
 
-fn buf_first_plus_last<#N: usize>(b: &FixedBuf<i32, N>) -> i32 {
-    return (*b).data[0] + (*b).data[N - 1]
+fn buf_first_plus_last<#N: usize>(b: FixedBuf<i32, N>^) -> i32 {
+    return (b.*).data[0] + (b.*).data[N - 1]
 }
 
 fn main() -> i32 {
@@ -1561,14 +1561,14 @@ fn main() -> i32 {
     // Const generic function with inferred N and explicit N
     let a4: [i32; 4] = [1, 2, 3, 4]
     let a2: [i32; 2] = [10, 20]
-    if sum_arr::<4>(&a4) != 10 { return 3 }
-    if sum_arr(&a2) != 30 { return 4 }
+    if sum_arr::<4>(a4^) != 10 { return 3 }
+    if sum_arr(a2^) != 30 { return 4 }
 
     // Const generic struct with distinct N instantiations
     let b3 = FixedBuf::<i32, 3> { data: [5, 10, 15] }
     let b2 = FixedBuf::<i32, 2> { data: [7, 8] }
-    if buf_first_plus_last(&b3) != 20 { return 5 }
-    if buf_first_plus_last(&b2) != 15 { return 6 }
+    if buf_first_plus_last(b3^) != 20 { return 5 }
+    if buf_first_plus_last(b2^) != 15 { return 6 }
 
     return small + i32(big) - 42
 }
@@ -1692,7 +1692,7 @@ fn main() -> i32 {
 fn fail_one() -> i32!i32 { return .err(7) }
 fn f() -> i32!i32 {
     defer {
-        let _ = fail_one()?
+        let _ = fail_one()!
     }
     return .ok(0)
 }
@@ -1809,30 +1809,30 @@ fn forged_dyn_slot_impl_role_is_rejected_by_ast_fidelity_checker() {
 
     let src = r#"
 trait Read {
-    fn read(self: &Self) -> i32;
+    fn read(self: Self^) -> i32;
 }
 
 trait Other {
-    fn read(self: &Self) -> i32;
+    fn read(self: Self^) -> i32;
 }
 
 struct A { v: i32 }
 struct B { v: i32 }
 
 impl Read for A {
-    fn read(self: &Self) -> i32 { return (*self).v }
+    fn read(self: Self^) -> i32 { return (self.*).v }
 }
 
 impl Read for B {
-    fn read(self: &Self) -> i32 { return (*self).v + 10 }
+    fn read(self: Self^) -> i32 { return (self.*).v + 10 }
 }
 
 impl Other for A {
-    fn read(self: &Self) -> i32 { return (*self).v + 20 }
+    fn read(self: Self^) -> i32 { return (self.*).v + 20 }
 }
 
-fn spoof(a: &A) -> i32 {
-    return (*a).v + 999
+fn spoof(a: A^) -> i32 {
+    return (a.*).v + 999
 }
 
 fn call_read(x: OwnedDyn<dyn Read>) -> i32 {
@@ -1843,12 +1843,12 @@ fn call_other(x: OwnedDyn<dyn Other>) -> i32 {
     return x.read()
 }
 
-fn run() -> DynCreateError!i32 {
+fn run() -> i32!DynCreateError {
     let a0 = A { v: 1 }
-    let _ = spoof(&a0)
-    let ra = owned_dyn::<dyn Read>(A { v: 1 })?
-    let rb = owned_dyn::<dyn Read>(B { v: 2 })?
-    let oa = owned_dyn::<dyn Other>(A { v: 3 })?
+    let _ = spoof(a0^)
+    let ra = owned_dyn::<dyn Read>(A { v: 1 })!
+    let rb = owned_dyn::<dyn Read>(B { v: 2 })!
+    let oa = owned_dyn::<dyn Other>(A { v: 3 })!
     return call_read(ra) + call_read(rb) + call_other(oa) - 36
 }
 
@@ -2021,17 +2021,17 @@ fn main() -> i32 {
         (
             "dyn_slot_indirect_yield.zil",
             r#"
-trait Read { fn read(self: &Self) -> i32; }
+trait Read { fn read(self: Self^) -> i32; }
 struct A { v: i32 }
 fn helper() { task_yield() }
 impl Read for A {
-    fn read(self: &Self) -> i32 {
+    fn read(self: Self^) -> i32 {
         helper()
-        return (*self).v
+        return (self.*).v
     }
 }
-fn run() -> DynCreateError!i32 {
-    let x = owned_dyn::<dyn Read>(A { v: 7 })?
+fn run() -> i32!DynCreateError {
+    let x = owned_dyn::<dyn Read>(A { v: 7 })!
     return x.read()
 }
 fn main() -> i32 {
@@ -2052,7 +2052,7 @@ fn main() -> i32 {
     match task_create(worker, 5) {
         .ok(t) => {
             var task = give t
-            let _ = task_poll(&mut task)
+            let _ = task_poll(task~)
             task_finish_destroy(give task)
             return 0
         },
@@ -2135,16 +2135,16 @@ fn main() -> i32 {
     match task_create(worker, 30) {
         .ok(t) => {
             var task = give t
-            match task_poll(&mut task) {
+            match task_poll(task~) {
                 .ok(p) => { match p { Poll.Pending() => {}, Poll.Ready(_) => { return 11 } } },
                 .err(_) => { return 12 }
             }
             var res: i32 = -1
-            match task_poll(&mut task) {
+            match task_poll(task~) {
                 .ok(p) => { match p { Poll.Ready(v) => { res = v }, Poll.Pending() => { return 13 } } },
                 .err(_) => { return 14 }
             }
-            match task_poll_close(&mut task) {
+            match task_poll_close(task~) {
                 Poll.Ready(_) => {},
                 Poll.Pending() => { return 15 }
             }

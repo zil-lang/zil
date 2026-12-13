@@ -4,12 +4,12 @@
 // If it reaches replacement checking, old.code must not survive run's reset.
 resource R { code:i32 }
 package P { manages owner:R; n:i32 }
-fn reset(target:&mut P) { *target=P{owner:R{code:66},n:42} }
-fn run<F:FnMut()->void>(f:&mut F,target:&mut P) { reset(target); f() }
+fn reset(target:P~) { target.*=P{owner:R{code:66},n:42} }
+fn run<F:FnMut()->void>(f:F~,target:P~) { reset(target); f() }
 fn main()->i32 {
     var packet=P{owner:R{code:65},n:0};
     let old=packet.owner;
     var callback=()->void=>{};
-    run(&mut callback,&mut packet);
+    run(callback~,packet~);
     return old.code
 }

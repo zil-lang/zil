@@ -23,11 +23,11 @@ fn create() -> Window {
 fn refresh(give old: Surface) -> Surface contract { result(create) } {
     return Surface { width: old.width + 1 }
 }
-pub fn handler() -> impl FnMut(i32) -> events.Fault!i32 {
+pub fn handler() -> impl FnMut(i32) -> i32!events.Fault {
     var app = create()
     return move (code) => {
         if code == 35 { return app.model.frames }
-        let command = events.decode(code)?
+        let command = events.decode(code)!
         let state = app.model
         if command == 43 && state.count < 50 { state.count += 1; state.dirty = true }
         if command == 45 && state.count > -50 { state.count -= 1; state.dirty = true }
@@ -47,7 +47,7 @@ pub fn handler() -> impl FnMut(i32) -> events.Fault!i32 {
         }
         if command == 102 {
             // Error exits while the original field is still complete.
-            app.surface = Surface { width: 80 + events.prepare(command, 102)? }
+            app.surface = Surface { width: 80 + events.prepare(command, 102)! }
         }
         if state.dirty && app.surface.width > 0 && app.subscription.active {
             state.frames += 1

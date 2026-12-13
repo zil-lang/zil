@@ -1,6 +1,6 @@
 import model
 import dispatch
-fn once(cancel:bool)->model.Fault!i32{
+fn once(cancel:bool)->i32!model.Fault{
     model.emit(83)
     defer{model.emit(81)}
     let active=model.Mark{code:72}
@@ -11,10 +11,10 @@ fn once(cancel:bool)->model.Fault!i32{
         let seen=spare.code
         return model.reply(event,1)
     }
-    let reply=dispatch.dispatch(handler,model.prepare(cancel,65,41)?)
+    let reply=dispatch.dispatch(handler,model.prepare(cancel,65,41)!)
     return model.render(reply,42)
 }
-fn later(cancel:bool)->model.Fault!i32{
+fn later(cancel:bool)->i32!model.Fault{
     model.emit(83)
     defer{model.emit(81)}
     let active=model.Mark{code:72}
@@ -25,10 +25,10 @@ fn later(cancel:bool)->model.Fault!i32{
         let seen=spare.code
         return model.reply(first,1)
     }
-    let reply=handler(model.prepare(false,65,41)?,model.prepare(cancel,66,99)?)
+    let reply=handler(model.prepare(false,65,41)!,model.prepare(cancel,66,99)!)
     return model.render(reply,42)
 }
-fn repeated(mutate:bool)->model.Fault!i32{
+fn repeated(mutate:bool)->i32!model.Fault{
     model.emit(83)
     defer{model.emit(81)}
     if mutate{
@@ -38,61 +38,61 @@ fn repeated(mutate:bool)->model.Fault!i32{
             model.emit(48+count)
             return model.reply(event,count)
         }
-        let first=handler(model.prepare(false,65,41)?)
+        let first=handler(model.prepare(false,65,41)!)
         let a=model.render(first,42)
-        let second=handler(model.prepare(false,66,40)?)
+        let second=handler(model.prepare(false,66,40)!)
         return a+model.render(second,42)
     }
     let handler=(event:model.Event)->model.Reply=>{
         model.emit(67)
         return model.reply(event,1)
     }
-    let first=handler(model.prepare(false,65,41)?)
+    let first=handler(model.prepare(false,65,41)!)
     let a=model.render(first,42)
-    let second=handler(model.prepare(false,66,41)?)
+    let second=handler(model.prepare(false,66,41)!)
     return a+model.render(second,42)
 }
-fn sum(empty:bool)->model.Fault!i32{
+fn sum(empty:bool)->i32!model.Fault{
     model.emit(83)
     defer{model.emit(81)}
     let handler=(event:model.Packet)->model.Packet=>{model.emit(67);return event}
-    let event=if empty{model.Packet.Empty}else{model.Packet.Data(model.prepare(false,65,41)?)}
+    let event=if empty{model.Packet.Empty}else{model.Packet.Data(model.prepare(false,65,41)!)}
     return model.packet(dispatch.packet(handler,event))
 }
-fn error_data()->model.Fault!i32{
+fn error_data()->i32!model.Fault{
     model.emit(83)
     defer{model.emit(81)}
-    let handler=(event:model.Fault!model.Packet)->model.Fault!model.Packet=>{
+    let handler=(event:model.Packet!model.Fault)->model.Packet!model.Fault=>{
         model.emit(67)
-        let packet=event?
+        let packet=event!
         return packet
     }
-    let event:model.Fault!model.Packet=model.Packet.Data(model.prepare(false,65,41)?)
-    let packet=dispatch.fallible(handler,event)?
+    let event:model.Packet!model.Fault=model.Packet.Data(model.prepare(false,65,41)!)
+    let packet=dispatch.fallible(handler,event)!
     return model.packet(packet)
 }
-fn store_data()->model.Fault!i32{
+fn store_data()->i32!model.Fault{
     model.emit(83)
     defer{model.emit(81)}
     let handler=(event:model.Items)->model.Items=>{model.emit(67);return event}
-    return model.render_items(dispatch.items(handler,model.items()?))
+    return model.render_items(dispatch.items(handler,model.items()!))
 }
-fn body_error()->model.Fault!i32{
+fn body_error()->i32!model.Fault{
     model.emit(83)
     defer{model.emit(81)}
     let active=model.Mark{code:72}
     let spare=model.Mark{code:104}
-    let handler=move(event:model.Event)->model.Fault!model.Reply=>{
+    let handler=move(event:model.Event)->model.Reply!model.Fault=>{
         model.emit(67)
         let held=give active
         let seen=spare.code
         if event.code==41{return model.Fault.Cancelled}
         return model.reply(event,1)
     }
-    let reply=handler(model.prepare(false,65,41)?)?
+    let reply=handler(model.prepare(false,65,41)!)!
     return model.render(reply,42)
 }
-fn capture_result()->model.Fault!i32{
+fn capture_result()->i32!model.Fault{
     model.emit(83)
     defer{model.emit(81)}
     let active=model.Mark{code:72}
@@ -106,10 +106,10 @@ fn capture_result()->model.Fault!i32{
         let seen=spare.code
         return model.capture_reply(event,give payload)
     }
-    let reply=dispatch.dispatch(handler,model.prepare(false,65,41)?)
+    let reply=dispatch.dispatch(handler,model.prepare(false,65,41)!)
     return model.render_capture(reply)
 }
-fn main()->model.Fault!i32{
+fn main()->i32!model.Fault{
     let mode=model.read()-48
     if mode==0{return once(false)}
     if mode==1{return once(true)}

@@ -15,16 +15,16 @@ fn work(flip:bool)->i32 contract { effects(suspend); resume(local) } {
     task_yield();
     return 0;
 }
-fn main()->std.task.TaskCreateError!i32 {
-    var first=task_create(work,false)?;
-    task_poll(&mut first);
-    task_request_cancel(&mut first);
-    task_poll_close(&mut first);
+fn main()->i32!std.task.TaskCreateError {
+    var first=task_create(work,false)!;
+    task_poll(first~);
+    task_request_cancel(first~);
+    task_poll_close(first~);
     task_finish_destroy(give first);
-    var second=task_create(work,true)?;
-    task_poll(&mut second);
-    task_request_cancel(&mut second);
-    task_poll_close(&mut second);
+    var second=task_create(work,true)!;
+    task_poll(second~);
+    task_request_cancel(second~);
+    task_poll_close(second~);
     task_finish_destroy(give second);
     return 0;
 }

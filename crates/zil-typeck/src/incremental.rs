@@ -1710,6 +1710,10 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
                 mutability: *mutability,
                 pointee: self.remap_ty(*pointee)?,
             },
+            TyKind::RawPtr { write, pointee } => TyKind::RawPtr {
+                write: *write,
+                pointee: self.remap_ty(*pointee)?,
+            },
             TyKind::Managed(inner) => TyKind::Managed(self.remap_ty(*inner)?),
             TyKind::Desc(inner) => TyKind::Desc(self.remap_ty(*inner)?),
             TyKind::ErrorUnion { ok, err } => TyKind::ErrorUnion {
@@ -1848,6 +1852,18 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
                 mutability: *mutability,
                 place: self.remap_place(place)?,
             },
+            Rvalue::AddrOf { write, place } => Rvalue::AddrOf {
+                write: *write,
+                place: self.remap_place(place)?,
+            },
+            Rvalue::PtrCast { operand, to } => Rvalue::PtrCast {
+                operand: self.remap_operand(operand)?,
+                to: self.remap_ty(*to)?,
+            },
+            Rvalue::PtrAdd { ptr, count } => Rvalue::PtrAdd {
+                ptr: self.remap_operand(ptr)?,
+                count: self.remap_operand(count)?,
+            },
             Rvalue::SliceRef {
                 region,
                 mutability,
@@ -1959,6 +1975,8 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
                         scope: *scope,
                         exit: *exit,
                     },
+                    InstructionKind::UnsafeEnter => InstructionKind::UnsafeEnter,
+                    InstructionKind::UnsafeExit => InstructionKind::UnsafeExit,
                     InstructionKind::RegisterDefer { scope, closure } => {
                         InstructionKind::RegisterDefer {
                             scope: *scope,

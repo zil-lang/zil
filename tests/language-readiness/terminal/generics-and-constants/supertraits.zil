@@ -1,9 +1,9 @@
 trait Base {
-    fn base(self: &Self) -> i32;
+    fn base(self: Self^) -> i32;
 }
 
 trait Child: Base {
-    fn child(self: &Self) -> i32 { return self.base() }
+    fn child(self: Self^) -> i32 { return self.base() }
 }
 
 struct Point { n: i32 }
@@ -14,9 +14,9 @@ impl Base for Point {
     fn base() -> i32 { return .n }
 }
 
-fn consume<T: Child>(point: &T) -> i32 { return point.child() }
+fn consume<T: Child>(point: T^) -> i32 { return point.child() }
 
 fn main() -> i32 {
     let point = Point { n: 7 }
-    return consume(&point) - 7
+    return consume(point^) - 7
 }

@@ -19,7 +19,7 @@ enum Packet { Value(manages Answer) }
 package Leaf { manages mark:Mark; adjustment:i32 }
 package Bundle { leaf:Leaf; adjustment:i32 }
 enum WorkerFailure { Stopped }
-fn worker(seed:i32)->WorkerFailure!Packet {
+fn worker(seed:i32)->Packet!WorkerFailure {
     let mark=Mark{code:37};
     let bundle=Bundle{leaf:Leaf{mark:give mark,adjustment:1},adjustment:2};
     var count=seed;
@@ -35,19 +35,19 @@ fn worker(seed:i32)->WorkerFailure!Packet {
     }
 }
 extern "C" fn async_seen(value:i32) contract{effects(ffi);};
-fn drive(task:&mut Task<WorkerFailure!Packet>)->TaskPollState!i32 {
-    match task_poll(task)? {
+fn drive(task:Task<Packet!WorkerFailure>~)->i32!TaskPollState {
+    match task_poll(task)! {
         std.task.Poll.Pending()=>{unsafe{async_seen(0);}return 0;},
         std.task.Poll.Ready(result)=>{ match result { .ok(_)=>{return 71;}, .err(_)=>{unsafe{async_seen(17);}return 17;} } }
     }
 }
-fn main()->std.task.TaskCreateError!i32 {
-    var task=task_create(worker,37)?;
-    drive(&mut task);
-    drive(&mut task);
+fn main()->i32!std.task.TaskCreateError {
+    var task=task_create(worker,37)!;
+    drive(task~);
+    drive(task~);
     unsafe {if async_pump()!=0 {task_finish_destroy(give task);return 3}}
-    drive(&mut task);
-    match task_poll_close(&mut task) {
+    drive(task~);
+    match task_poll_close(task~) {
         std.task.Poll.Pending()=>{task_finish_destroy(give task);return 4;},
         std.task.Poll.Ready(_)=>{}
     }

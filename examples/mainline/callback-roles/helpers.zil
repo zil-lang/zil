@@ -1,5 +1,5 @@
-pub fn leaf<F: FnMut(&mut [u8]) -> i32>(
-    first: &mut F, second: &mut F, values: &mut [u8], expected: i32
+pub fn leaf<F: FnMut([u8]~) -> i32>(
+    first: F~, second: F~, values: [u8]~, expected: i32
 ) -> i32 {
     let a = first(values)
     if a < 0 { return 1 }
@@ -10,8 +10,8 @@ pub fn leaf<F: FnMut(&mut [u8]) -> i32>(
     return 0
 }
 
-pub fn drive<T: Copy, F: FnMut(&mut [u8]) -> i32>(
-    first: &mut F, second: &mut F, values: &mut [u8], count: i32, tag: T
+pub fn drive<T: Copy, F: FnMut([u8]~) -> i32>(
+    first: F~, second: F~, values: [u8]~, count: i32, tag: T
 ) -> (i32, T) {
     var at = 0
     var completed = 0

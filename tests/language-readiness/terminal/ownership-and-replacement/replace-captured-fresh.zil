@@ -4,8 +4,8 @@ impl Drop for R{fn drop(self:Self){unsafe{putchar(.code)}}}
 package P{manages owner:R;n:i32}
 fn make()->R contract{result(create)}{
     var pair=(P{owner:R{code:65},n:0},0);
-    let target=&mut pair;
-    var replace=()->void=>{let(ref mut packet,_)=*target;packet.owner=R{code:66}};
+    let target=pair~;
+    var replace=()->void=>{let(packet~,_)=target.*;packet.owner=R{code:66}};
     replace();
     let(packet,_)=pair;
     return give packet.owner

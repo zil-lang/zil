@@ -28,24 +28,24 @@ struct WsaDataBuf {
     w48: u64; w49: u64; w50: u64; w51: u64
 }
 
-extern "C" fn WSAStartup(version_requested: u16, wsa_data: &mut WsaDataBuf) -> i32
+extern "C" fn WSAStartup(version_requested: u16, wsa_data: WsaDataBuf~) -> i32
 contract { provides(noescape(wsa_data)); effects(ffi); };
 extern "C" fn WSACleanup() -> i32;
 extern "C" fn WSAGetLastError() -> i32;
 extern "C" fn socket(domain: i32, sock_type: i32, protocol: i32) -> i64;
-extern "C" fn setsockopt(sock: i64, level: i32, optname: i32, optval: &i32, optlen: i32) -> i32
+extern "C" fn setsockopt(sock: i64, level: i32, optname: i32, optval: i32^, optlen: i32) -> i32
 contract { provides(noescape(optval)); effects(ffi); };
-extern "C" fn bind(sock: i64, addr: &SockAddrIn, addrlen: i32) -> i32
+extern "C" fn bind(sock: i64, addr: SockAddrIn^, addrlen: i32) -> i32
 contract { provides(noescape(addr)); effects(ffi); };
 extern "C" fn listen(sock: i64, backlog: i32) -> i32;
 extern "C" fn accept(sock: i64, addr: c_handle, addrlen: c_handle) -> i64;
-extern "C" fn connect(sock: i64, addr: &SockAddrIn, addrlen: i32) -> i32
+extern "C" fn connect(sock: i64, addr: SockAddrIn^, addrlen: i32) -> i32
 contract { provides(noescape(addr)); effects(ffi); };
-extern "C" fn getsockname(sock: i64, addr: &mut SockAddrIn, addrlen: &mut i32) -> i32
+extern "C" fn getsockname(sock: i64, addr: SockAddrIn~, addrlen: i32~) -> i32
 contract { provides(noescape(addr), noescape(addrlen)); effects(ffi); };
-extern "C" fn recv(sock: i64, buf: &mut u8, len: i32, flags: i32) -> i32
+extern "C" fn recv(sock: i64, buf: u8~, len: i32, flags: i32) -> i32
 contract { provides(noescape(buf)); effects(ffi); };
-extern "C" fn send(sock: i64, buf: &u8, len: i32, flags: i32) -> i32
+extern "C" fn send(sock: i64, buf: u8^, len: i32, flags: i32) -> i32
 contract { provides(noescape(buf)); effects(ffi); };
 extern "C" fn shutdown(sock: i64, how: i32) -> i32;
 extern "C" fn closesocket(sock: i64) -> i32;
@@ -79,11 +79,11 @@ fn zero_wsa_data() -> WsaDataBuf {
 
 // Acquires one thread-safe Winsock 2.2 reference via WSAStartup(MAKEWORD(2,2)).
 // Every successful call MUST be matched 1:1 by release_winsock() / WSACleanup().
-fn acquire_winsock() -> io.Error!void {
+fn acquire_winsock() -> void!io.Error {
     var data = zero_wsa_data()
     var rc: i32 = -1
     // MAKEWORD(2, 2) = 0x0202 (514)
-    unsafe { rc = WSAStartup(514u16, &mut data) }
+    unsafe { rc = WSAStartup(514u16, data~) }
     if rc != 0 { return io.Error.Open }
     return ()
 }
@@ -158,7 +158,7 @@ impl Drop for TcpStream {
     }
 }
 
-fn read_sock(sock: i64, buf: &mut [u8]) -> io.Error!i64 {
+fn read_sock(sock: i64, buf: [u8]~) -> i64!io.Error {
     if sock == -1 {
         return io.Error.Read
     }
@@ -173,7 +173,7 @@ fn read_sock(sock: i64, buf: &mut [u8]) -> io.Error!i64 {
     var count: i32 = 0
     loop {
         unsafe {
-            count = recv(sock, &mut buf[0], i32(req), 0)
+            count = recv(sock, buf[0]~, i32(req), 0)
         }
         if count < 0 {
             var err: i32 = 0
@@ -193,7 +193,7 @@ fn read_sock(sock: i64, buf: &mut [u8]) -> io.Error!i64 {
     return c64
 }
 
-fn write_sock(sock: i64, data: &[u8]) -> io.Error!i64 {
+fn write_sock(sock: i64, data: [u8]^) -> i64!io.Error {
     if sock == -1 {
         return io.Error.Write
     }
@@ -208,7 +208,7 @@ fn write_sock(sock: i64, data: &[u8]) -> io.Error!i64 {
     var written: i32 = 0
     loop {
         unsafe {
-            written = send(sock, &data[0], i32(req), 0)
+            written = send(sock, data[0]^, i32(req), 0)
         }
         if written < 0 {
             var err: i32 = 0
@@ -232,11 +232,11 @@ fn write_sock(sock: i64, data: &[u8]) -> io.Error!i64 {
 }
 
 impl TcpStream {
-    pub fn connect(addr: Ipv4Addr, port: i32) -> io.Error!TcpStream contract { result(create) } {
+    pub fn connect(addr: Ipv4Addr, port: i32) -> TcpStream!io.Error contract { result(create) } {
         if port < 0 || port > 65535 {
             return io.Error.InvalidPath
         }
-        acquire_winsock()?
+        acquire_winsock()!
         var sock: i64 = -1
         // AF_INET = 2, SOCK_STREAM = 1, protocol = 0
         unsafe { sock = socket(2, 1, 0) }
@@ -246,7 +246,7 @@ impl TcpStream {
         }
         let sa = make_sockaddr_in(addr, port)
         var status: i32 = -1
-        unsafe { status = connect(sock, &sa, 16) }
+        unsafe { status = connect(sock, sa^, 16) }
         if status != 0 {
             unsafe { closesocket(sock) }
             release_winsock()
@@ -255,7 +255,7 @@ impl TcpStream {
         return TcpStream { sock: sock, wsa_active: true }
     }
 
-    pub fn close(self: &mut TcpStream) -> io.Error!void {
+    pub fn close(self: TcpStream~) -> void!io.Error {
         var close_err = false
         if self.sock != -1 {
             let sock = self.sock
@@ -276,11 +276,11 @@ impl TcpStream {
         return ()
     }
 
-    pub fn read(self: &mut TcpStream, buf: &mut [u8]) -> io.Error!i64 {
+    pub fn read(self: TcpStream~, buf: [u8]~) -> i64!io.Error {
         return read_sock(self.sock, buf)
     }
 
-    pub fn read_to_end(self: &mut TcpStream, byte_limit: i64) -> io.Error!ByteBuffer contract { result(create) } {
+    pub fn read_to_end(self: TcpStream~, byte_limit: i64) -> ByteBuffer!io.Error contract { result(create) } {
         let sock = self.sock
         if sock == -1 {
             return io.Error.Read
@@ -291,7 +291,7 @@ impl TcpStream {
         let data = bytes_new()
         var chunk = empty_chunk()
         loop {
-            let count = read_sock(sock, &mut chunk[0..256])?
+            let count = read_sock(sock, chunk[0..256]~)!
             if count == 0 {
                 break
             }
@@ -330,11 +330,11 @@ impl TcpStream {
         return give data
     }
 
-    pub fn write(self: &mut TcpStream, data: &[u8]) -> io.Error!i64 {
+    pub fn write(self: TcpStream~, data: [u8]^) -> i64!io.Error {
         return write_sock(self.sock, data)
     }
 
-    pub fn write_all(self: &mut TcpStream, data: &[u8]) -> io.Error!void {
+    pub fn write_all(self: TcpStream~, data: [u8]^) -> void!io.Error {
         let sock = self.sock
         if sock == -1 {
             return io.Error.Write
@@ -342,13 +342,13 @@ impl TcpStream {
         let total = data.len()
         var at: i64 = 0
         while at < total {
-            let written = write_sock(sock, &data[at..total])?
+            let written = write_sock(sock, data[at..total]^)!
             at += written
         }
         return ()
     }
 
-    pub fn shutdown_write(self: &mut TcpStream) -> io.Error!void {
+    pub fn shutdown_write(self: TcpStream~) -> void!io.Error {
         if self.sock == -1 {
             return io.Error.Write
         }
@@ -379,11 +379,11 @@ impl Drop for TcpListener {
 }
 
 impl TcpListener {
-    pub fn bind(addr: Ipv4Addr, port: i32) -> io.Error!TcpListener contract { result(create) } {
+    pub fn bind(addr: Ipv4Addr, port: i32) -> TcpListener!io.Error contract { result(create) } {
         if port < 0 || port > 65535 {
             return io.Error.InvalidPath
         }
-        acquire_winsock()?
+        acquire_winsock()!
         var sock: i64 = -1
         // AF_INET = 2, SOCK_STREAM = 1, protocol = 0
         unsafe { sock = socket(2, 1, 0) }
@@ -394,7 +394,7 @@ impl TcpListener {
         let reuse: i32 = 1
         var opt_status: i32 = -1
         // SOL_SOCKET = 0xFFFF (65535), SO_REUSEADDR = 4 on Winsock2
-        unsafe { opt_status = setsockopt(sock, 65535, 4, &reuse, 4) }
+        unsafe { opt_status = setsockopt(sock, 65535, 4, reuse^, 4) }
         if opt_status != 0 {
             unsafe { closesocket(sock) }
             release_winsock()
@@ -402,7 +402,7 @@ impl TcpListener {
         }
         let sa = make_sockaddr_in(addr, port)
         var bind_status: i32 = -1
-        unsafe { bind_status = bind(sock, &sa, 16) }
+        unsafe { bind_status = bind(sock, sa^, 16) }
         if bind_status != 0 {
             unsafe { closesocket(sock) }
             release_winsock()
@@ -418,21 +418,21 @@ impl TcpListener {
         return TcpListener { sock: sock, wsa_active: true }
     }
 
-    pub fn local_port(self: &TcpListener) -> io.Error!i32 {
+    pub fn local_port(self: TcpListener^) -> i32!io.Error {
         if self.sock == -1 {
             return io.Error.Read
         }
         var sa = zero_sockaddr_in()
         var len: i32 = 16
         var status: i32 = -1
-        unsafe { status = getsockname(self.sock, &mut sa, &mut len) }
+        unsafe { status = getsockname(self.sock, sa~, len~) }
         if status != 0 || len < 4 {
             return io.Error.Read
         }
         return i32(sa.sin_port_hi) * 256 + i32(sa.sin_port_lo)
     }
 
-    pub fn accept(self: &TcpListener) -> io.Error!TcpStream contract { result(create) } {
+    pub fn accept(self: TcpListener^) -> TcpStream!io.Error contract { result(create) } {
         if self.sock == -1 {
             return io.Error.Open
         }
@@ -464,7 +464,7 @@ impl TcpListener {
         return TcpStream { sock: client_sock, wsa_active: true }
     }
 
-    pub fn close(self: &mut TcpListener) -> io.Error!void {
+    pub fn close(self: TcpListener~) -> void!io.Error {
         var close_err = false
         if self.sock != -1 {
             let sock = self.sock

@@ -51,7 +51,7 @@ package SharedBox {
 
 fn worker(m: Mutex<SharedBox>) -> i32 {
     var g = mutex_lock(m)
-    let p = mutex_value(&mut g)
+    let p = mutex_value(g~)
     p.count = p.count + 15
     let out = p.count
     mutex_unlock(g)
@@ -63,7 +63,7 @@ fn main() -> i32 {
     match mutex_create(Vault { val: 11 }) {
         .ok(mv) => {
             var gv = mutex_lock(mv)
-            let pv = mutex_value(&mut gv)
+            let pv = mutex_value(gv~)
             pv.val = pv.val + 11
             local_val = pv.val
             mutex_unlock(gv)
@@ -100,21 +100,21 @@ fn hammer(cell: Mutex<i32>) -> i32 {
     var i: i32 = 0
     while i < 10000 {
         var g = mutex_lock(cell)
-        let p = mutex_value(&mut g)
-        *p = *p + 1
+        let p = mutex_value(g~)
+        p.* = p.* + 1
         mutex_unlock(g)
         i = i + 1
     }
     return 0
 }
 
-fn main() -> MutexCreateError!i32 {
-    let cell = mutex_create(0)?
+fn main() -> i32!MutexCreateError {
+    let cell = mutex_create(0)!
     let (created, child, parent) = thread_scope(hammer, cell, () -> i32 => hammer(cell))
     if !created {
         return 1
     }
-    let total = mutex_with(cell, (v: &mut i32) -> i32 => *v)
+    let total = mutex_with(cell, (v: i32~) -> i32 => v.*)
     if total != 20000 || child != 0 || parent != 0 {
         return 2
     }
@@ -166,14 +166,14 @@ fn outer_parent() -> i32 {
     match task_create(inner_child, 13) {
         .ok(child) => {
             var c = give child
-            match task_poll(&mut c) {
+            match task_poll(c~) {
                 .ok(_) => {}
                 .err(_) => {}
             }
             task_yield()
-            task_request_cancel(&mut c)
+            task_request_cancel(c~)
             loop {
-                match task_poll_close(&mut c) {
+                match task_poll_close(c~) {
                     Poll.Pending() => { continue }
                     Poll.Ready(_) => { break }
                 }
@@ -198,7 +198,7 @@ fn main() -> i32 {
         .ok(t) => {
             var h = give t
             loop {
-                match task_poll(&mut h) {
+                match task_poll(h~) {
                     .ok(p) => {
                         match p {
                             Poll.Pending() => { continue }
@@ -213,9 +213,9 @@ fn main() -> i32 {
                     .err(_) => { break }
                 }
             }
-            task_request_cancel(&mut h)
+            task_request_cancel(h~)
             loop {
-                match task_poll_close(&mut h) {
+                match task_poll_close(h~) {
                     Poll.Pending() => { continue }
                     Poll.Ready(_) => { break }
                 }
@@ -233,13 +233,13 @@ fn main() -> i32 {
     match task_create(cancel_owned_worker, 7) {
         .ok(t) => {
             var h = give t
-            match task_poll(&mut h) {
+            match task_poll(h~) {
                 .ok(_) => {}
                 .err(_) => { return 2 }
             }
-            task_request_cancel(&mut h)
+            task_request_cancel(h~)
             loop {
-                match task_poll_close(&mut h) {
+                match task_poll_close(h~) {
                     Poll.Pending() => { continue }
                     Poll.Ready(_) => { break }
                 }
@@ -264,13 +264,13 @@ fn main() -> i32 {
     match task_create(outer_parent) {
         .ok(t) => {
             var h = give t
-            match task_poll(&mut h) {
+            match task_poll(h~) {
                 .ok(_) => {}
                 .err(_) => { return 5 }
             }
-            task_request_cancel(&mut h)
+            task_request_cancel(h~)
             loop {
-                match task_poll_close(&mut h) {
+                match task_poll_close(h~) {
                     Poll.Pending() => { continue }
                     Poll.Ready(_) => { break }
                 }
@@ -297,12 +297,12 @@ fn main() -> i32 {
         match task_create(stress_worker, round) {
             .ok(t) => {
                 var h = give t
-                match task_poll(&mut h) {
+                match task_poll(h~) {
                     .ok(_) => {}
                     .err(_) => { return 8 }
                 }
                 if (round % 2) == 0 {
-                    match task_poll(&mut h) {
+                    match task_poll(h~) {
                         .ok(p) => {
                             match p {
                                 Poll.Pending() => { return 9 }
@@ -312,9 +312,9 @@ fn main() -> i32 {
                         .err(_) => { return 10 }
                     }
                 }
-                task_request_cancel(&mut h)
+                task_request_cancel(h~)
                 loop {
-                    match task_poll_close(&mut h) {
+                    match task_poll_close(h~) {
                         Poll.Pending() => { continue }
                         Poll.Ready(_) => { break }
                     }
@@ -388,10 +388,10 @@ fn async_worker(base: i32) -> i32 {
     return 0
 }
 
-fn main() -> std.task.TaskCreateError!i32 {
-    var task = task_create(async_worker, 5)?
+fn main() -> i32!std.task.TaskCreateError {
+    var task = task_create(async_worker, 5)!
     // First poll registers async callback on background Win32 thread and yields.
-    match task_poll(&mut task) {
+    match task_poll(task~) {
         .ok(_) => {}
         .err(_) => {
             task_finish_destroy(give task)
@@ -401,7 +401,7 @@ fn main() -> std.task.TaskCreateError!i32 {
     // Second poll resumes past task_yield, initiating async registration close.
     // The background thread holds the queued event until win32_areg_release_bg(),
     // so __zil_areg_drop_frame yields via SwitchToFiber (Poll.Pending).
-    match task_poll(&mut task) {
+    match task_poll(task~) {
         .ok(p) => {
             match p {
                 std.task.Poll.Pending() => {}
@@ -421,7 +421,7 @@ fn main() -> std.task.TaskCreateError!i32 {
     unsafe { win32_areg_release_bg() }
     // Resume task until __zil_areg_drop_frame finishes draining and drops RegMark once.
     loop {
-        match task_poll(&mut task) {
+        match task_poll(task~) {
             .ok(p) => {
                 match p {
                     std.task.Poll.Pending() => { continue }
@@ -434,7 +434,7 @@ fn main() -> std.task.TaskCreateError!i32 {
             }
         }
     }
-    match task_poll_close(&mut task) {
+    match task_poll_close(task~) {
         std.task.Poll.Pending() => {
             task_finish_destroy(give task)
             return 14
@@ -535,9 +535,9 @@ fn local_worker(seed: i32) -> i32 contract { effects(suspend); resume(local) } {
 }
 fn drive(give input: Task<i32>) -> i32 {
     var task = give input
-    task_request_cancel(&mut task)
+    task_request_cancel(task~)
     loop {
-        match task_poll_close(&mut task) {
+        match task_poll_close(task~) {
             Poll.Pending() => { continue }
             Poll.Ready(_) => { break }
         }
@@ -545,14 +545,14 @@ fn drive(give input: Task<i32>) -> i32 {
     task_finish_destroy(give task)
     return 0
 }
-fn main() -> TaskCreateError!i32 {
-    let task = task_create(local_worker, 1)?
+fn main() -> i32!TaskCreateError {
+    let task = task_create(local_worker, 1)!
     match thread_scope(drive, give task, () => 0) {
         TaskThreadScopeResult.Failed(input) => {
             var rem = give input
-            task_request_cancel(&mut rem)
+            task_request_cancel(rem~)
             loop {
-                match task_poll_close(&mut rem) {
+                match task_poll_close(rem~) {
                     Poll.Pending() => { continue }
                     Poll.Ready(_) => { break }
                 }
@@ -572,17 +572,17 @@ fn worker(x: i32) -> i32 {
     task_yield()
     return x + 1
 }
-fn main() -> TaskCreateError!i32 {
-    var t = task_create(worker, 5)?
-    task_request_cancel(&mut t)
+fn main() -> i32!TaskCreateError {
+    var t = task_create(worker, 5)!
+    task_request_cancel(t~)
     loop {
-        match task_poll_close(&mut t) {
+        match task_poll_close(t~) {
             Poll.Pending() => { continue }
             Poll.Ready(_) => { break }
         }
     }
     task_finish_destroy(give t)
-    match task_poll(&mut t) {
+    match task_poll(t~) {
         .ok(_) => { return 0 }
         .err(_) => { return 1 }
     }

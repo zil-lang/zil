@@ -3,7 +3,7 @@ import model
 import collections
 import session
 
-fn main() -> void!i32 {
+fn main() -> i32!void {
     let count_input = portable.read()
     let mode_input = portable.read()
     if count_input < 48 || count_input > 51 || mode_input < 48 || mode_input > 52 { return 9 }
@@ -20,7 +20,7 @@ fn main() -> void!i32 {
     // This branch leaves its lexical scope by normal fallthrough.
     if mode == 0 { defer { portable.emit(78) } }
     if mode == 1 { portable.emit(69); return 0 }
-    if mode == 2 { portable.fail()?; return 8 }
+    if mode == 2 { portable.fail()!; return 8 }
     if mode == 3 {
         current = session.grow(current, i64(count + 1))
         if !current.ready { return 1 }

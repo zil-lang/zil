@@ -5,7 +5,7 @@
 // -5 invalid command, -6 growth allocation failed. Receive empty is -4.
 package Queue {manages data:ByteBuffer; head:i64; count:i64; closed:bool; ready:bool}
 
-fn reverse(data:&mut[u8],start:i64,end:i64) {
+fn reverse(data:[u8]~,start:i64,end:i64) {
     var left=start
     var right=end
     while left<right {
@@ -16,7 +16,7 @@ fn reverse(data:&mut[u8],start:i64,end:i64) {
         left+=1
     }
 }
-fn rotate(data:&mut[u8],head:i64) {
+fn rotate(data:[u8]~,head:i64) {
     if head==0 {return}
     let length=data.len()
     reverse(data,0,head)

@@ -4,8 +4,8 @@ import sequence
 // The same ordinary function also accepts a different backing-array length.
 fn probe() -> bool {
     var short = [97u8, 98u8, 0u8]
-    sequence.uppercase_ascii(&mut short[..])
-    let tail = sequence.relay(&short[..], 1)
+    sequence.uppercase_ascii(short[..]~)
+    let tail = sequence.relay(short[..]^, 1)
     return tail.len() == 2 && sequence.sum(tail) == 66
 }
 
@@ -23,9 +23,9 @@ fn main() -> i32 {
             buffer[count] = u8(byte)
             count += 1
         }
-        let window = &mut buffer[..count]
+        let window = buffer[..count]~
         sequence.uppercase_ascii(window)
-        if io.emit(&*window) != 0 { return 2 }
+        if io.emit(window.*^) != 0 { return 2 }
     }
     return 0
 }

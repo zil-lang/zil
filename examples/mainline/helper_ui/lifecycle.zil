@@ -9,21 +9,21 @@ fn accept<F: FnOnce() -> i32>(f: F, give item: Token, code: i32) -> i32 {
     io.emit(72)
     return f() + item.count + code
 }
-fn check(stop: bool) -> events.Fault!i32 {
+fn check(stop: bool) -> i32!events.Fault {
     if stop { return events.Fault.Prepare(1) }
     return 0
 }
 fn shared() -> i32 {
     let a = Token { code: 65, count: 1 }
     let f = move () => a.count
-    io.number(helpers.sample_twice(&f))
+    io.number(helpers.sample_twice(f^))
     io.number(f())
     return 0
 }
 fn exclusive() -> i32 {
     let a = Token { code: 65, count: 0 }
     var f = move () => { a.count = a.count + 1; return a.count }
-    io.number(helpers.update_twice(&mut f))
+    io.number(helpers.update_twice(f~))
     io.number(f())
     return 0
 }
@@ -48,7 +48,7 @@ fn adaptation(exclusive: bool) -> i32 {
 fn shared_as_mut() -> i32 {
     let a = Token { code: 65, count: 3 }
     var f = move () => a.count
-    io.number(helpers.update_twice(&mut f))
+    io.number(helpers.update_twice(f~))
     io.number(f())
     return 0
 }
@@ -58,44 +58,44 @@ fn copy_as_once() -> i32 {
     io.number(helpers.run_if(f, true))
     return 0
 }
-fn prepared(stop: bool) -> events.Fault!i32 {
+fn prepared(stop: bool) -> i32!events.Fault {
     let outer = Token { code: 90, count: 0 }
     let a = Token { code: 65, count: 1 }
     let f = move () => consume(give a)
     let b = Token { code: 66, count: 2 }
-    let result = accept(f, give b, check(stop)?)
+    let result = accept(f, give b, check(stop)!)
     io.number(result)
     return 0
 }
-fn errors(stop: i32) -> events.Fault!i32 {
+fn errors(stop: i32) -> i32!events.Fault {
     let a = Token { code: 65, count: 0 }
-    var f = move () -> events.Fault!i32 => {
+    var f = move () -> i32!events.Fault => {
         a.count = a.count + 1
         io.number(a.count)
         if a.count == stop { return events.Fault.Prepare(stop) }
         return a.count
     }
-    let result = helpers.try_twice_mut(&mut f)?
+    let result = helpers.try_twice_mut(f~)!
     io.emit(58)
     io.number(result)
     io.emit(58)
-    io.number(f()?)
+    io.number(f()!)
     return 0
 }
-fn shared_errors(stop: i32) -> events.Fault!i32 {
+fn shared_errors(stop: i32) -> i32!events.Fault {
     let a = Token { code: 65, count: 0 }
-    let f = () -> events.Fault!i32 => {
+    let f = () -> i32!events.Fault => {
         a.count = a.count + 1
         io.number(a.count)
         if a.count == stop { return events.Fault.Prepare(stop) }
         return a.count
     }
-    let result = helpers.try_twice(&f)?
+    let result = helpers.try_twice(f^)!
     io.emit(58)
     io.number(result)
     return 0
 }
-fn main() -> events.Fault!i32 {
+fn main() -> i32!events.Fault {
     let code = io.read()
     if code == 115 { return shared() }
     if code == 109 { return exclusive() }

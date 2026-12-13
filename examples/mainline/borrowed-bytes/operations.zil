@@ -7,7 +7,7 @@ fn clear_inner(buffer:ByteBuffer)->bool{return bytes_truncate(buffer,0)}
 pub fn clear(buffer:ByteBuffer)->bool{return clear_inner(buffer)}
 pub fn consume(give buffer:ByteBuffer){}
 
-pub fn append(buffer:ByteBuffer)->bool!i32{
+pub fn append(buffer:ByteBuffer)->i32!bool{
     let old_length=bytes_len(buffer);
     let old_capacity=bytes_capacity(buffer);
     var old_last=0;

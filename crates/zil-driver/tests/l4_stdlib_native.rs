@@ -219,7 +219,7 @@ pub fn make(v: i32, h: i32) -> Boxed {
     return Boxed { visible: v, hidden: h }
 }
 
-pub fn hidden_val(b: &Boxed) -> i32 {
+pub fn hidden_val(b: Boxed^) -> i32 {
     return b.hidden
 }
 "#,
@@ -236,7 +236,7 @@ fn main() -> i32 {
     var b = secret.make(10, 32)
     b.visible = b.visible + 1
     if b.visible != 11 { return 1 }
-    if secret.hidden_val(&b) != 32 { return 2 }
+    if secret.hidden_val(b^) != 32 { return 2 }
     return 0
 }
 "#,
@@ -295,13 +295,13 @@ import std.utf8
 import std.string
 import std.store
 
-fn main() -> string.Error!i32 {
+fn main() -> i32!string.Error {
     let bytes = [65u8, 66u8, 67u8]
-    let bounds = utf8.locate(&bytes[..], 0, 2)
+    let bounds = utf8.locate(bytes[..]^, 0, 2)
     if bounds.error >= 0 || bounds.count != 3 { return 1 }
 
-    let s = string.from_utf8("hello", 32)?
-    if string.byte_len(&s) != 5 { return 2 }
+    let s = string.from_utf8("hello", 32)!
+    if string.byte_len(s^) != 5 { return 2 }
 
     let st: Store<i64> = store_new()
     if !store_reserve(st, 4) { return 3 }
@@ -356,7 +356,7 @@ fn main() -> i32 {
 import std.utf8
 fn main() -> i32 {
     let bytes = [65u8, 66u8]
-    let bounds = utf8.locate(&bytes[..], 0, 1)
+    let bounds = utf8.locate(bytes[..]^, 0, 1)
     if bounds.error >= 0 || bounds.count != 2 { return 1 }
     return 0
 }
@@ -372,7 +372,7 @@ fn main() -> i32 {
 import std.utf8
 fn main() -> i32 {
     let bytes = [65u8]
-    let b = utf8.locate(&bytes[..], 0, 0)
+    let b = utf8.locate(bytes[..]^, 0, 0)
     if b.error >= 0 { return 1 }
     return 0
 }
@@ -544,7 +544,7 @@ fn main() -> i32 {
 import std.utf8
 fn main() -> i32 {
     let bytes = [65u8, 66u8, 67u8]
-    let bounds = utf8.locate(&bytes[..], 0, 2)
+    let bounds = utf8.locate(bytes[..]^, 0, 2)
     if bounds.error >= 0 || bounds.count != 3 { return 1 }
     return 0
 }

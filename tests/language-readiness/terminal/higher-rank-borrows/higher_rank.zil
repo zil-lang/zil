@@ -1,12 +1,12 @@
-fn identity<life a>(p:&'a mut i64)->&'a mut i64{return p}
-fn invoke(f:for<life a> fn(&'a mut i64)->&'a mut i64,p:&mut i64)->&mut i64{
+fn identity<@a>(p:i64~a)->i64~a{return p}
+fn invoke(f:for<@a> fn(i64~a)->i64~a,p:i64~)->i64~{
     return f(p)
 }
 fn result()->i64{
-    let f:for<life a> fn(&'a mut i64)->&'a mut i64=identity;
+    let f:for<@a> fn(i64~a)->i64~a=identity;
     let copy=f;
     var first:i64=40;
-    let p=invoke(copy,&mut first);
-    *p=*p+2;
+    let p=invoke(copy,first~);
+    p.*=p.*+2;
     return first
 }

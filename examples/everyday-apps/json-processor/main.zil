@@ -14,14 +14,14 @@ enum CliError {
     Json(lexer.JsonError),
 }
 
-fn require_arg(index: i64) -> CliError!Managed<ByteBuffer> {
+fn require_arg(index: i64) -> Managed<ByteBuffer>!CliError {
     match env.arg(index) {
         Option.Some(v) => { return v },
         Option.None() => { return CliError.BadArgs }
     }
 }
 
-fn read_json_bytes(path: &[u8]) -> lexer.JsonError!ByteBuffer
+fn read_json_bytes(path: [u8]^) -> ByteBuffer!lexer.JsonError
     contract { result(create) }
 {
     match fs.read_to_bytes(path) {
@@ -30,27 +30,27 @@ fn read_json_bytes(path: &[u8]) -> lexer.JsonError!ByteBuffer
     }
 }
 
-fn write_json_bytes(path: &[u8], data: &[u8]) -> lexer.JsonError!void {
+fn write_json_bytes(path: [u8]^, data: [u8]^) -> void!lexer.JsonError {
     match fs.write_bytes(path, data) {
         .ok(_) => { return () },
         .err(_) => { return lexer.JsonError.Io }
     }
 }
 
-fn out_println(s: &[u8]) -> lexer.JsonError!void {
+fn out_println(s: [u8]^) -> void!lexer.JsonError {
     match io.println(s) {
         .ok(_) => { return () },
         .err(_) => { return lexer.JsonError.Io }
     }
 }
 
-fn load_document(path: &[u8], byte_limit: i64) -> lexer.JsonError!value.JsonDocument {
-    let raw = read_json_bytes(path)?
+fn load_document(path: [u8]^, byte_limit: i64) -> value.JsonDocument!lexer.JsonError {
+    let raw = read_json_bytes(path)!
     return value.parse(bytes_view(raw), byte_limit)
 }
 
-fn run_validate(file_path: &[u8], byte_limit: i64) -> lexer.JsonError!void {
-    let doc = load_document(file_path, byte_limit)?
+fn run_validate(file_path: [u8]^, byte_limit: i64) -> void!lexer.JsonError {
+    let doc = load_document(file_path, byte_limit)!
     if doc.root < 0 {
         return lexer.JsonError.UnexpectedToken
     }
@@ -58,33 +58,33 @@ fn run_validate(file_path: &[u8], byte_limit: i64) -> lexer.JsonError!void {
 }
 
 fn run_format(
-    file_path: &[u8],
+    file_path: [u8]^,
     has_out: bool,
-    out_path: &[u8],
+    out_path: [u8]^,
     byte_limit: i64,
-) -> lexer.JsonError!void {
-    let doc = load_document(file_path, byte_limit)?
-    let serialized = value.serialize_node(&doc, doc.root)?
+) -> void!lexer.JsonError {
+    let doc = load_document(file_path, byte_limit)!
+    let serialized = value.serialize_node(doc^, doc.root)!
     if has_out {
         return write_json_bytes(out_path, bytes_view(serialized))
     }
     return out_println(bytes_view(serialized))
 }
 
-fn run_query(file_path: &[u8], query: &[u8], byte_limit: i64) -> lexer.JsonError!void {
-    let doc = load_document(file_path, byte_limit)?
-    let target_idx = value.query_path(&doc, query)?
-    let serialized = value.serialize_node(&doc, target_idx)?
+fn run_query(file_path: [u8]^, query: [u8]^, byte_limit: i64) -> void!lexer.JsonError {
+    let doc = load_document(file_path, byte_limit)!
+    let target_idx = value.query_path(doc^, query)!
+    let serialized = value.serialize_node(doc^, target_idx)!
     return out_println(bytes_view(serialized))
 }
 
-fn run_cli() -> CliError!void {
+fn run_cli() -> void!CliError {
     let argc = env.arg_count()
     if argc < 3 {
         return CliError.BadArgs
     }
-    let cmd_arg = require_arg(1)?
-    let file_arg = require_arg(2)?
+    let cmd_arg = require_arg(1)!
+    let file_arg = require_arg(2)!
     let cmd = bytes_view(cmd_arg)
     let file_path = bytes_view(file_arg)
     let byte_limit: i64 = 16777216
@@ -104,7 +104,7 @@ fn run_cli() -> CliError!void {
             return CliError.BadArgs
         }
         if argc == 4 {
-            let out_arg = require_arg(3)?
+            let out_arg = require_arg(3)!
             match run_format(file_path, true, bytes_view(out_arg), byte_limit) {
                 .ok(_) => { return () },
                 .err(e) => { return CliError.Json(e) }
@@ -120,7 +120,7 @@ fn run_cli() -> CliError!void {
         if argc != 4 {
             return CliError.BadArgs
         }
-        let query_arg = require_arg(3)?
+        let query_arg = require_arg(3)!
         match run_query(file_path, bytes_view(query_arg), byte_limit) {
             .ok(_) => { return () },
             .err(e) => { return CliError.Json(e) }

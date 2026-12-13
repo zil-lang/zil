@@ -21,11 +21,11 @@ pub package TransformedFile {
     pub stats: FileStats
 }
 
-pub fn content_bytes(file: &TransformedFile) -> &[u8] {
+pub fn content_bytes(file: TransformedFile^) -> [u8]^ {
     return bytes_view(file.content)
 }
 
-pub fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+pub fn bytes_eq(a: [u8]^, b: [u8]^) -> bool {
     if a.len() != b.len() { return false }
     var i: i64 = 0
     while i < a.len() {
@@ -35,7 +35,7 @@ pub fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
     return true
 }
 
-pub fn bytes_cmp(a: &[u8], b: &[u8]) -> i32 {
+pub fn bytes_cmp(a: [u8]^, b: [u8]^) -> i32 {
     var i: i64 = 0
     while i < a.len() && i < b.len() {
         if a[i] < b[i] { return -1 }
@@ -47,7 +47,7 @@ pub fn bytes_cmp(a: &[u8], b: &[u8]) -> i32 {
     return 0
 }
 
-pub fn is_target_file(name: &[u8]) -> bool {
+pub fn is_target_file(name: [u8]^) -> bool {
     if name.len() == 0 || name[0] == 46u8 {
         return false
     }
@@ -59,7 +59,7 @@ fn is_space(b: u8) -> bool {
     return b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8
 }
 
-fn count_words(line: &[u8]) -> i64 {
+fn count_words(line: [u8]^) -> i64 {
     var count: i64 = 0
     var in_word = false
     var i: i64 = 0
@@ -75,7 +75,7 @@ fn count_words(line: &[u8]) -> i64 {
     return count
 }
 
-fn count_occurrences(text: &string.String, needle: &[u8]) -> i64 {
+fn count_occurrences(text: string.String^, needle: [u8]^) -> i64 {
     var count: i64 = 0
     var pos: i64 = 0
     let total_scalars = string.scalar_len(text)
@@ -92,7 +92,7 @@ fn count_occurrences(text: &string.String, needle: &[u8]) -> i64 {
     return count
 }
 
-fn append_bytes(buf: ByteBuffer, data: &[u8]) -> TransformError!void {
+fn append_bytes(buf: ByteBuffer, data: [u8]^) -> void!TransformError {
     let cur = bytes_len(buf)
     let needed = cur + data.len()
     if needed > bytes_capacity(buf) {
@@ -111,7 +111,7 @@ fn append_bytes(buf: ByteBuffer, data: &[u8]) -> TransformError!void {
     return ()
 }
 
-fn uppercase_ascii(src: &[u8]) -> TransformError!ByteBuffer contract { result(create) } {
+fn uppercase_ascii(src: [u8]^) -> ByteBuffer!TransformError contract { result(create) } {
     let out = bytes_new()
     if !bytes_reserve(out, src.len()) { return TransformError.Allocation }
     var i: i64 = 0
@@ -126,7 +126,7 @@ fn uppercase_ascii(src: &[u8]) -> TransformError!ByteBuffer contract { result(cr
     return give out
 }
 
-fn compute_checksum(data: &[u8]) -> u64 {
+fn compute_checksum(data: [u8]^) -> u64 {
     var hash: u64 = 17u64
     var i: i64 = 0
     while i < data.len() {
@@ -136,7 +136,7 @@ fn compute_checksum(data: &[u8]) -> u64 {
     return hash
 }
 
-pub fn process_text(raw: &[u8]) -> TransformError!TransformedFile {
+pub fn process_text(raw: [u8]^) -> TransformedFile!TransformError {
     let byte_limit: i64 = 1048576
     var doc = string.empty()
     match string.from_utf8(raw, byte_limit) {
@@ -150,7 +150,7 @@ pub fn process_text(raw: &[u8]) -> TransformError!TransformedFile {
         .ok(s) => { doc = s }
     }
 
-    match string.lines(&doc, byte_limit) {
+    match string.lines(doc^, byte_limit) {
         .err(_) => { return TransformError.Capacity },
         .ok(line_store) => {
             let out = bytes_new()
@@ -163,20 +163,20 @@ pub fn process_text(raw: &[u8]) -> TransformError!TransformedFile {
                 match string.trim(raw_line, byte_limit) {
                     .err(_) => { return TransformError.Capacity },
                     .ok(trimmed) => {
-                        if !string.is_empty(&trimmed) {
-                            let upper_buf = uppercase_ascii(string.as_bytes(&trimmed))?
+                        if !string.is_empty(trimmed^) {
+                            let upper_buf = uppercase_ascii(string.as_bytes(trimmed^))!
                             match string.from_utf8(bytes_view(upper_buf), byte_limit) {
                                 .err(_) => { return TransformError.InvalidUtf8 },
                                 .ok(upper_str) => {
-                                    let secret_hits = count_occurrences(&upper_str, "SECRET")
+                                    let secret_hits = count_occurrences(upper_str^, "SECRET")
                                     total_redacted += secret_hits
-                                    match string.replace_all(&upper_str, "SECRET", "[REDACTED]", byte_limit) {
+                                    match string.replace_all(upper_str^, "SECRET", "[REDACTED]", byte_limit) {
                                         .err(_) => { return TransformError.Capacity },
                                         .ok(redacted_str) => {
-                                            let line_bytes = string.as_bytes(&redacted_str)
+                                            let line_bytes = string.as_bytes(redacted_str^)
                                             total_words += count_words(line_bytes)
-                                            append_bytes(out, line_bytes)?
-                                            append_bytes(out, "\n")?
+                                            append_bytes(out, line_bytes)!
+                                            append_bytes(out, "\n")!
                                             kept_lines += 1
                                         }
                                     }

@@ -1,4 +1,4 @@
-trait Read { fn read(self: &Self) -> i32 { return 7 } }
+trait Read { fn read(self: Self^) -> i32 { return 7 } }
 struct Point { value: i32 }
 impl Read for Point {}
 fn main() -> i32 {

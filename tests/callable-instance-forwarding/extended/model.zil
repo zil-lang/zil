@@ -9,7 +9,7 @@ pub package Leaf{manages mark:Mark;manages bytes:ByteBuffer;pub code:i32}
 pub package Items{manages values:Store<Leaf>}
 pub enum Packet{Empty,Stored(Items)}
 pub package FaultData{pub packet:Packet}
-pub fn prepare(base:i32,cancel:bool)->Fault!Items{
+pub fn prepare(base:i32,cancel:bool)->Items!Fault{
     let values:Store<Leaf>=store_new()
     if !store_reserve(values,2){return Fault.NoMemory}
     for i in 0..2{

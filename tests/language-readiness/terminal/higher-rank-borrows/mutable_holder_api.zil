@@ -1,10 +1,10 @@
-pub struct MutableHolder<life a> { pointer: &'a mut i64 }
+pub struct MutableHolder<@a> { pointer: i64~a }
 
-pub fn make<life a>(pointer: &'a mut i64) -> MutableHolder<'a> {
-    return MutableHolder::<'a> { pointer: pointer };
+pub fn make<@a>(pointer: i64~a) -> MutableHolder<@a> {
+    return MutableHolder::<@a> { pointer: pointer };
 }
 
-pub fn increment<life a>(holder: &mut MutableHolder<'a>) {
+pub fn increment<@a>(holder: MutableHolder<@a>~) {
     let pointer = holder.pointer;
-    *pointer = *pointer + 1;
+    pointer.* = pointer.* + 1;
 }

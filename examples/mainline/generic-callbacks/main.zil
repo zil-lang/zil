@@ -16,13 +16,13 @@ fn main() -> i32 {
     while count < input - 48 {
         var observed = 0
         if count % 2 == 0 {
-            let response = helpers.stamp(&mut callback, count, &mut values[..])
+            let response = helpers.stamp(callback~, count, values[..]~)
             if response.1 != count { return 8 }
             observed = response.0
         } else {
             let response = helpers.stamp(
-                &mut callback, helpers.Tag { sequence: i64(count), valid: true },
-                &mut values[..]
+                callback~, helpers.Tag { sequence: i64(count), valid: true },
+                values[..]~
             )
             if response.1.sequence != i64(count) || !response.1.valid { return 8 }
             observed = response.0

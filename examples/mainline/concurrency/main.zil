@@ -1,7 +1,7 @@
 import worker
 import component
 import observer
-fn main()->void!i32 {
+fn main()->i32!void {
     let mode=observer.mode()
     let(created,child,parent)=thread_scope(worker.compute,observer.payload(),component.prepare(mode))
     if created { observer.after(1,child,parent) } else { observer.after(0,child,parent) }

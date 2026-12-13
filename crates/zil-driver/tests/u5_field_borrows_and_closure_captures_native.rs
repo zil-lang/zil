@@ -135,23 +135,23 @@ fn check_rejected(dir: &Path, name: &str, src: &str, expected_code_prefix: &str)
 fn per_field_borrow_tracking_struct_package_tuple_and_negatives() {
     let dir = temp_dir("per-field-borrows");
     let pos_src = r#"
-struct Pair<life a, life b> {
-    first: &'a i32,
-    second: &'b i32,
+struct Pair<@a, @b> {
+    first: i32^a,
+    second: i32^b,
 }
 
-package Session<life a, life b> {
+package Session<@a, @b> {
     manages bytes: ByteBuffer
-    reader: &'a i32
-    writer: &'b mut i32
+    reader: i32^a
+    writer: i32~b
 }
 
-fn make_session<life a, life b>(reader: &'a i32, writer: &'b mut i32) -> Session<'a, 'b> {
+fn make_session<@a, @b>(reader: i32^a, writer: i32~b) -> Session<@a, @b> {
     var bytes = bytes_new()
     bytes_reserve(bytes, 4)
     bytes_push(bytes, 1u8)
     bytes_push(bytes, 2u8)
-    return Session::<'a, 'b> {
+    return Session::<@a, @b> {
         bytes: give bytes,
         reader: reader,
         writer: writer,
@@ -163,11 +163,11 @@ fn main() -> i32 {
     var x: i32 = 10
     let y: i32 = 7
     let z: i32 = 3
-    var p = Pair::<'_, '_> { first: &x, second: &y }
-    p.first = &z
+    var p = Pair::<@_, @_> { first: x^, second: y^ }
+    p.first = z^
     // `x` is no longer borrowed by `p`, while `p.second` still borrows `y`.
     x += 5
-    let s1 = *p.first + *p.second + x // 3 + 7 + 15 = 25
+    let s1 = p.first.* + p.second.* + x // 3 + 7 + 15 = 25
 
     // 2. Package with owned ByteBuffer + shared & exclusive borrowed fields.
     var a: i32 = 4
@@ -175,23 +175,23 @@ fn main() -> i32 {
     let c: i32 = 2
     var s2: i32 = 0
     if true {
-        var sess = make_session(&a, &mut b)
-        sess.reader = &c
+        var sess = make_session(a^, b~)
+        sess.reader = c^
         // `a` is released by overwriting `sess.reader`, while `sess.writer` stays live!
         a += 8
-        *sess.writer += 3
+        sess.writer.* += 3
         let blen: i32 = if bytes_len(sess.bytes) == 2 { 2 } else { 0 }
-        s2 = *sess.reader + a + blen // 2 + 12 + 2 = 16
+        s2 = sess.reader.* + a + blen // 2 + 12 + 2 = 16
     }
 
     // 3. Tuple of two borrows: overwriting `.0` releases `u` while `.1` stays live.
     var u: i32 = 1
     let v: i32 = 2
     let w: i32 = 3
-    var tup = (&u, &v)
-    tup.0 = &w
+    var tup = (u^, v^)
+    tup.0 = w^
     u += 4
-    let s3 = *tup.0 + *tup.1 + u // 3 + 2 + 5 = 10
+    let s3 = tup.0.* + tup.1.* + u // 3 + 2 + 5 = 10
 
     // s1 (25) + s2 (16) + b (9) + s3 (10) = 60
     return s1 + s2 + b + s3
@@ -206,20 +206,20 @@ fn main() -> i32 {
         &dir,
         "neg_dangling_field_escape",
         r#"
-struct Pair<life a, life b> {
-    first: &'a i32,
-    second: &'b i32,
+struct Pair<@a, @b> {
+    first: i32^a,
+    second: i32^b,
 }
 
-fn bad<life a>(ext: &'a i32) -> Pair<'a, 'a> {
+fn bad<@a>(ext: i32^a) -> Pair<@a, @a> {
     let local_val: i32 = 99
-    let p = Pair::<'_, '_> { first: ext, second: &local_val }
+    let p = Pair::<@_, @_> { first: ext, second: local_val^ }
     return p
 }
 
 fn main() -> i32 {
     let x: i32 = 1
-    let _p = bad(&x)
+    let _p = bad(x^)
     return 0
 }
 "#,
@@ -232,19 +232,19 @@ fn main() -> i32 {
         &dir,
         "neg_mutate_still_borrowed_second_field",
         r#"
-struct Pair<life a, life b> {
-    first: &'a i32,
-    second: &'b i32,
+struct Pair<@a, @b> {
+    first: i32^a,
+    second: i32^b,
 }
 
 fn main() -> i32 {
     var x: i32 = 10
     var y: i32 = 20
     let z: i32 = 30
-    var p = Pair::<'_, '_> { first: &x, second: &y }
-    p.first = &z
+    var p = Pair::<@_, @_> { first: x^, second: y^ }
+    p.first = z^
     y += 1
-    return *p.first + *p.second
+    return p.first.* + p.second.*
 }
 "#,
         "E-SAFETY",
@@ -292,11 +292,11 @@ fn consume_dc(d: Managed<DropCounter>) -> i32 {
     return d.delta
 }
 
-fn call_fn<F: Fn() -> i32>(f: &F) -> i32 {
+fn call_fn<F: Fn() -> i32>(f: F^) -> i32 {
     return f() + f()
 }
 
-fn call_fn_mut<F: FnMut() -> i32>(f: &mut F) -> i32 {
+fn call_fn_mut<F: FnMut() -> i32>(f: F~) -> i32 {
     let a = f()
     let b = f()
     return a + b
@@ -311,7 +311,7 @@ fn main() -> i32 {
     var count: i32 = 10
     let r1 = () -> i32 => count + 1
     let r2 = () -> i32 => count + 2
-    let ro_sum = count + call_fn(&r1) + call_fn(&r2) // 10 + 22 + 24 = 56
+    let ro_sum = count + call_fn(r1^) + call_fn(r2^) // 10 + 22 + 24 = 56
     // After read-only closures end (NLL), `count` can be mutated again.
     count += 5
 
@@ -322,7 +322,7 @@ fn main() -> i32 {
     bytes_push(ro_buf, 20u8)
     let rb = () -> i32 => if bytes_len(ro_buf) == 2 { 2 } else { 0 }
     let direct_len: i32 = if bytes_len(ro_buf) == 2 { 2 } else { 0 }
-    let buf_ro_sum = direct_len + call_fn(&rb) // 2 + 4 = 6
+    let buf_ro_sum = direct_len + call_fn(rb^) // 2 + 4 = 6
 
     // 3. FnMut closure mutating a `var` outer local.
     var acc: i32 = 1
@@ -330,7 +330,7 @@ fn main() -> i32 {
         acc += 3
         return acc
     }
-    let mut_sum = call_fn_mut(&mut mut_c) // 4 + 7 = 11
+    let mut_sum = call_fn_mut(mut_c~) // 4 + 7 = 11
 
     // 4. Non-`move` closure consuming an owned `ByteBuffer` (`FnOnce`).
     var owned_buf = bytes_new()
@@ -835,7 +835,7 @@ impl Drop for Token {
 }
 package Holder { manages item: Token }
 
-fn call_twice<F: FnMut() -> i64>(f: &mut F) -> i64 {
+fn call_twice<F: FnMut() -> i64>(f: F~) -> i64 {
     return f() + f()
 }
 
@@ -846,7 +846,7 @@ fn main() -> i32 {
         let old = give h.item
         return old.id
     }
-    let total = call_twice(&mut f)
+    let total = call_twice(f~)
     return i32(total)
 }
 "#,
@@ -865,7 +865,7 @@ impl Drop for Token {
 }
 package Holder { manages item: Token }
 
-fn call_twice<F: FnMut(bool) -> i64>(f: &mut F) -> i64 {
+fn call_twice<F: FnMut(bool) -> i64>(f: F~) -> i64 {
     return f(true) + f(false)
 }
 
@@ -880,7 +880,7 @@ fn main() -> i32 {
             return 0
         }
     }
-    let total = call_twice(&mut f)
+    let total = call_twice(f~)
     return i32(total)
 }
 "#,
@@ -899,7 +899,7 @@ impl Drop for Token {
 }
 package Holder { manages item: Token }
 
-fn call_twice<F: FnMut(bool) -> i64>(f: &mut F) -> i64 {
+fn call_twice<F: FnMut(bool) -> i64>(f: F~) -> i64 {
     return f(true) + f(false)
 }
 
@@ -913,7 +913,7 @@ fn main() -> i32 {
         h.item = Token { id: 2 }
         return old.id + 10
     }
-    let total = call_twice(&mut f)
+    let total = call_twice(f~)
     return i32(total)
 }
 "#,
@@ -935,14 +935,14 @@ impl Drop for Token {
 }
 package Holder { manages item: Token }
 
-fn maybe_fail(flag: bool) -> Fail!i64 {
+fn maybe_fail(flag: bool) -> i64!Fail {
     if flag {
         return Fail.Boom
     }
     return 5
 }
 
-fn call_twice<F: FnMut(bool) -> Fail!i64>(f: &mut F) -> i64 {
+fn call_twice<F: FnMut(bool) -> i64!Fail>(f: F~) -> i64 {
     let _ = f(true)
     let _ = f(false)
     return 0
@@ -950,13 +950,13 @@ fn call_twice<F: FnMut(bool) -> Fail!i64>(f: &mut F) -> i64 {
 
 fn main() -> i32 {
     var h = Holder { item: Token { id: 1 } }
-    var f = move (flag: bool) -> Fail!i64 => {
+    var f = move (flag: bool) -> i64!Fail => {
         let old = give h.item
-        let v = maybe_fail(flag)?
+        let v = maybe_fail(flag)!
         h.item = Token { id: 2 }
         return old.id + v
     }
-    let _ = call_twice(&mut f)
+    let _ = call_twice(f~)
     return 0
 }
 "#,
@@ -981,7 +981,7 @@ package Holder {
     manages item: Token,
 }
 
-fn run_twice<F: FnMut(bool) -> i64>(f: &mut F) -> i64 {
+fn run_twice<F: FnMut(bool) -> i64>(f: F~) -> i64 {
     let a = f(true)
     let b = f(false)
     return a + b
@@ -999,7 +999,7 @@ fn main() -> i32 {
         }
         return v
     }
-    let sum = run_twice(&mut f)
+    let sum = run_twice(f~)
     if sum != 30 { return 1 }
     return 0
 }
@@ -1236,7 +1236,7 @@ enum Slot {
 }
 struct Holder { slot: Slot }
 
-fn call_mut<F: FnMut() -> i64>(f: &mut F) -> i64 {
+fn call_mut<F: FnMut() -> i64>(f: F~) -> i64 {
     return f() + f()
 }
 
@@ -1248,7 +1248,7 @@ fn main() -> i32 {
             Slot.None() => { return 0 }
         }
     }
-    return i32(call_mut(&mut f))
+    return i32(call_mut(f~))
 }
 "#,
         "E-GENERIC-ARGUMENT",
@@ -1268,7 +1268,7 @@ enum Slot {
 }
 struct Holder { slot: Slot }
 
-fn call_fn<F: Fn() -> i64>(f: &F) -> i64 {
+fn call_fn<F: Fn() -> i64>(f: F^) -> i64 {
     return f() + f()
 }
 
@@ -1280,7 +1280,7 @@ fn main() -> i32 {
             Slot.None() => { return 0 }
         }
     }
-    return i32(call_fn(&f))
+    return i32(call_fn(f^))
 }
 "#,
         "E-GENERIC-ARGUMENT",
@@ -1451,7 +1451,7 @@ enum Slot {
 }
 struct Holder { slot: Slot }
 
-fn call_mut<F: FnMut(bool) -> i64>(f: &mut F) -> i64 {
+fn call_mut<F: FnMut(bool) -> i64>(f: F~) -> i64 {
     return f(true) + f(false)
 }
 
@@ -1471,7 +1471,7 @@ fn main() -> i32 {
             }
         }
     }
-    return i32(call_mut(&mut f))
+    return i32(call_mut(f~))
 }
 "#,
         "E-GENERIC-ARGUMENT",
@@ -1496,7 +1496,7 @@ package Holder {
     manages item: Token,
 }
 
-fn call_twice<F: FnMut(bool) -> i64>(f: &mut F) -> i64 {
+fn call_twice<F: FnMut(bool) -> i64>(f: F~) -> i64 {
     let a = f(true)
     let b = f(false)
     return a + b
@@ -1517,7 +1517,7 @@ fn main() -> i32 {
             }
         }
     }
-    let sum = call_twice(&mut f)
+    let sum = call_twice(f~)
     if sum != 30 { return 1 }
     return 0
 }
@@ -1551,7 +1551,7 @@ struct Holder {
     slot: Slot,
 }
 
-fn call_fn_twice<F: Fn() -> i64>(f: &F) -> i64 {
+fn call_fn_twice<F: Fn() -> i64>(f: F^) -> i64 {
     return f() + f()
 }
 
@@ -1559,11 +1559,11 @@ fn main() -> i32 {
     let h = Holder { slot: Slot.Some(Token { tag: 65, val: 21 }) }
     let f = move () -> i64 => {
         match h.slot {
-            Slot.Some(ref tok) => { return tok.val }
+            Slot.Some(tok^) => { return tok.val }
             Slot.None() => { return 0 }
         }
     }
-    let sum = call_fn_twice(&f)
+    let sum = call_fn_twice(f^)
     if sum != 42 { return 1 }
     return 0
 }
@@ -1599,7 +1599,7 @@ package Holder {
     manages item: Token,
 }
 
-fn run_twice<F: FnMut(i32) -> i64>(f: &mut F) -> i64 {
+fn run_twice<F: FnMut(i32) -> i64>(f: F~) -> i64 {
     let a = f(66)
     let b = f(67)
     return a + b
@@ -1618,7 +1618,7 @@ fn main() -> i32 {
         h.item = Token { tag: next_tag, val: 20 }
         return extracted
     }
-    let sum = run_twice(&mut f)
+    let sum = run_twice(f~)
     if sum != 30 { return 1 }
     return 0
 }
@@ -1642,7 +1642,7 @@ impl Drop for Token {
 }
 package Holder { manages item: Token }
 
-fn run_twice<F: FnMut() -> i64>(f: &mut F) -> i64 {
+fn run_twice<F: FnMut() -> i64>(f: F~) -> i64 {
     return f() + f()
 }
 
@@ -1658,7 +1658,7 @@ fn main() -> i32 {
         }
         return extracted
     }
-    return i32(run_twice(&mut f))
+    return i32(run_twice(f~))
 }
 "#,
         "E-GENERIC-ARGUMENT",
@@ -1681,7 +1681,7 @@ impl Drop for Token {
 }
 package Holder { manages item: Token }
 
-fn run_twice<F: FnMut() -> i64>(f: &mut F) -> i64 {
+fn run_twice<F: FnMut() -> i64>(f: F~) -> i64 {
     return f() + f()
 }
 
@@ -1691,7 +1691,7 @@ fn main() -> i32 {
         let Holder { item: tok } = h
         return tok.id
     }
-    return i32(run_twice(&mut f))
+    return i32(run_twice(f~))
 }
 "#,
         "E-GENERIC-ARGUMENT",
@@ -1712,7 +1712,7 @@ package PairHolder {
     manages second: Token,
 }
 
-fn run_twice<F: FnMut() -> i64>(f: &mut F) -> i64 {
+fn run_twice<F: FnMut() -> i64>(f: F~) -> i64 {
     return f() + f()
 }
 
@@ -1724,7 +1724,7 @@ fn main() -> i32 {
         h.first = Token { id: 3 }
         return v
     }
-    return i32(run_twice(&mut f))
+    return i32(run_twice(f~))
 }
 "#,
         "E-GENERIC-ARGUMENT",
@@ -1748,7 +1748,7 @@ package Holder {
     manages item: Token,
 }
 
-fn run_twice<F: FnMut(i32) -> i64>(f: &mut F) -> i64 {
+fn run_twice<F: FnMut(i32) -> i64>(f: F~) -> i64 {
     let a = f(66)
     let b = f(67)
     return a + b
@@ -1762,7 +1762,7 @@ fn main() -> i32 {
         h.item = Token { tag: next_tag, val: 20 }
         return v
     }
-    let sum = run_twice(&mut f)
+    let sum = run_twice(f~)
     if sum != 30 { return 1 }
     return 0
 }

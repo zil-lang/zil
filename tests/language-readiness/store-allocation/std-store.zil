@@ -12,7 +12,7 @@ fn main()->i32{
     if store.reserve(items,-1) || store.reserve(items,9223372036854775807){return 5}
     if store.len(items)!=2 || store.capacity(items)!=2{return 6}
     let view=store_at(items,0)
-    if !intact(*view,1.25f32){return 7}
+    if !intact(view.*,1.25f32){return 7}
     if !store.reserve(items,3){return 8}
     match store.pop(items){.ok(value)=>{if !intact(value,3.75f32){return 9}},.err(())=>{return 10}}
     match store.pop(items){.ok(value)=>{if !intact(value,1.25f32){return 11}},.err(())=>{return 12}}

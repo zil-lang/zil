@@ -187,7 +187,7 @@ fn callable_transfer_premise_survives_source_and_compile_time_reconstruction() {
             .callable_parameters[0];
         assert_eq!(after, bound);
     }
-    let input = source("fn bad<F:FnMut(i32)->i32 + Transfer>(f:F)->i32 {return 0}fn main(){}");
+    let input = source("fn bad<F:FnMut(i32)->i32 + Send>(f:F)->i32 {return 0}fn main(){}");
     assert!(zil_expand::expand(&input, &zil_syntax::parse(&input).into_result().unwrap()).is_err());
 }
 

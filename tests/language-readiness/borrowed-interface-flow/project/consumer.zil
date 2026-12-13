@@ -1,8 +1,8 @@
 import api
 
-pub fn next_copy<I:api.LendingIterator>(cursor:&mut I)->Option<I.Item>{
+pub fn next_copy<I:api.LendingIterator>(cursor:I~)->Option<I.Item>{
     match cursor.next(){
-        Option.Some(value)=>{return Option::<I.Item>.Some(*value)},
+        Option.Some(value)=>{return Option::<I.Item>.Some(value.*)},
         Option.None()=>{return Option::<I.Item>.None()}
     }
 }

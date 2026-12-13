@@ -1,4 +1,4 @@
 import events
-pub fn apply<F: FnMut(i32) -> events.Fault!i32>(f: &mut F, command: i32) -> events.Fault!i32 {
+pub fn apply<F: FnMut(i32) -> i32!events.Fault>(f: F~, command: i32) -> i32!events.Fault {
     return f(command)
 }

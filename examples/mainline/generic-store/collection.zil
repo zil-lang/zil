@@ -4,10 +4,10 @@ pub fn empty<T: StoreElement>() -> Store<T> contract { result(create) } {
 pub fn reserve<T: StoreElement>(items: Store<T>, capacity: i64) -> bool {
     return store_reserve(items, capacity)
 }
-pub fn push<T: StoreElement>(items: Store<T>, item: T) -> T!void {
+pub fn push<T: StoreElement>(items: Store<T>, item: T) -> void!T {
     return store_push(items, item)
 }
-pub fn pop<T: StoreElement>(items: Store<T>) -> void!T {
+pub fn pop<T: StoreElement>(items: Store<T>) -> T!void {
     return store_pop(items)
 }
 pub fn len<T: StoreElement>(items: Store<T>) -> i64 { return store_len(items) }

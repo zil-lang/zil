@@ -8,5 +8,5 @@ pub fn item(code: i32) -> Item {
 }
 
 pub resource Controller { pub count: i32 }
-pub trait Read { fn read(self: &Self) -> i32; }
+pub trait Read { fn read(self: Self^) -> i32; }
 impl Read for Controller { fn read() -> i32 => .count }

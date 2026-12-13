@@ -1,5 +1,5 @@
-fn escape() -> &i32 {
+fn escape() -> i32^ {
     let value = 7
-    return &value
+    return value^
 }
-fn main() -> i32 { return *escape() - 7 }
+fn main() -> i32 { return escape().* - 7 }

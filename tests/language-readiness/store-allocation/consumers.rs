@@ -118,7 +118,7 @@ fn original_pod_mutable_source_is_accepted_without_banning_record_mutability() {
     assert!(!report.artifacts.contains_key("executable"));
     pass(
         "store-allocation-ordinary-mut",
-        "struct Cell{value:i32}fn update(value:&mut Cell){value.value=42}fn main()->i32{var value=Cell{value:41};update(&mut value);return value.value-42}",
+        "struct Cell{value:i32}fn update(value:Cell~){value.value=42}fn main()->i32{var value=Cell{value:41};update(value~);return value.value-42}",
     );
 }
 

@@ -123,6 +123,9 @@ fn resolve_store_borrow_place(body: &Body, arg_place: &Place) -> Place {
                 Rvalue::Use(zil_ir::body::Operand::Const(_) | zil_ir::body::Operand::Pooled(_))
                 | Rvalue::Ref { .. }
                 | Rvalue::SliceRef { .. }
+                | Rvalue::AddrOf { .. }
+                | Rvalue::PtrCast { .. }
+                | Rvalue::PtrAdd { .. }
                 | Rvalue::Aggregate { .. }
                 | Rvalue::ErrorUnion { .. }
                 | Rvalue::Unary { .. }
@@ -165,6 +168,8 @@ impl LoanTable {
                     | InstructionKind::StorageDead(_)
                     | InstructionKind::ScopeEnter(_)
                     | InstructionKind::ScopeExit { .. }
+                    | InstructionKind::UnsafeEnter
+                    | InstructionKind::UnsafeExit
                     | InstructionKind::RegisterDefer { .. } => continue,
                 };
                 let (place, kind) = match value {
@@ -182,6 +187,9 @@ impl LoanTable {
                     ),
                     Rvalue::Describe { place } => (place, LoanKind::Desc),
                     Rvalue::Use(_)
+                    | Rvalue::AddrOf { .. }
+                    | Rvalue::PtrCast { .. }
+                    | Rvalue::PtrAdd { .. }
                     | Rvalue::Aggregate { .. }
                     | Rvalue::ErrorUnion { .. }
                     | Rvalue::Unary { .. }
@@ -416,10 +424,12 @@ fn step_back(live: &mut BitSet, place: &Place, access: PlaceAccess) {
     let Some(l) = root_local(place) else { return };
     match access {
         PlaceAccess::Init if place.projections.is_empty() => live.remove(l.index()),
+        PlaceAccess::AddrOf { .. } if place.first_deref().is_none() => {}
         PlaceAccess::Init
         | PlaceAccess::Copy
         | PlaceAccess::Move
         | PlaceAccess::Borrow(_)
+        | PlaceAccess::AddrOf { .. }
         | PlaceAccess::Describe
         | PlaceAccess::Drop
         | PlaceAccess::ReplaceInstance
@@ -438,10 +448,12 @@ fn step_back_gen_kill(uses: &mut BitSet, kill: &mut BitSet, place: &Place, acces
             uses.remove(idx);
             kill.insert(idx);
         }
+        PlaceAccess::AddrOf { .. } if place.first_deref().is_none() => {}
         PlaceAccess::Init
         | PlaceAccess::Copy
         | PlaceAccess::Move
         | PlaceAccess::Borrow(_)
+        | PlaceAccess::AddrOf { .. }
         | PlaceAccess::Describe
         | PlaceAccess::Drop
         | PlaceAccess::ReplaceInstance
@@ -465,6 +477,8 @@ fn instruction_back(live: &mut BitSet, kind: &InstructionKind) {
         | InstructionKind::Replace { .. }
         | InstructionKind::ScopeEnter(_)
         | InstructionKind::ScopeExit { .. }
+        | InstructionKind::UnsafeEnter
+        | InstructionKind::UnsafeExit
         | InstructionKind::RegisterDefer { .. } => {}
     }
     for a in kind.accesses().iter().rev() {
@@ -485,6 +499,8 @@ fn instruction_back_gen_kill(uses: &mut BitSet, kill: &mut BitSet, kind: &Instru
         | InstructionKind::Replace { .. }
         | InstructionKind::ScopeEnter(_)
         | InstructionKind::ScopeExit { .. }
+        | InstructionKind::UnsafeEnter
+        | InstructionKind::UnsafeExit
         | InstructionKind::RegisterDefer { .. } => {}
     }
     for a in kind.accesses().iter().rev() {

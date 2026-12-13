@@ -45,14 +45,14 @@ cargo build --locked --no-default-features -p zil-cli
 
 | 能力域 | 当前可用能力 | 已知边界 / Post-Alpha |
 | --- | --- | --- |
-| **标量与基础值** | 10 种整数（`i8`..`i64`/`isize`、`u8`..`u64`/`usize`）、`f32`/`f64`、`bool`、`char`；checked 默认算术 + 显式回绕（`+%`/`-%`/`*%`）；显式检查转换（`u8(x)`..`f64(x)`）；定长数组 `[T; N]`、切片 `&[T]`/`&mut [T]`、元组 | 浮点字面量模式匹配（`float literal patterns`） |
-| **聚合与错误模型** | `struct`、`package`、`resource`、`enum`、`Option<T>`（`T?`）、错误联合 `E!T` 与 `?` 早退传播、匿名 Sum `A \| B`、具名/位置解构与确定性 `defer { ... }` | `struct`/`package`/`resource` 统一简化与 `match` 表达式化属于演进路线 |
-| **所有权与借用** | 仿射移动与确定性 `Drop`；共享/独占持续借用（`&T`/`&mut T`）与显式生命周期 `<life a>`；多输入借用返回、泛型 trait 与容器 lending；固定共享地址数组 `[&'a T; N]`；资源描述 `Desc` 与有限状态协议合同 | 高阶生命周期 `for<'a>`；超过 4 层嵌套路径或 64 态的用户状态协议 |
-| **泛型、Trait 与动态派发** | 类型/常量/生命周期泛型、trait/supertrait、关联类型/常量投影（`T.Item`）、默认/泛型方法、定义期义务检查；借入 `&dyn Trait<'a>`/`&mut dyn Trait<'a>`；拥有动态存储 `OwnedDyn<dyn Trait[, Context]>`（同时支持 `Box<dyn Trait[, Context]>` 别名） | 非可调用或多约束 `impl Trait` 返回类型、`dyn` 常量泛型实参、开放泛型 `dyn` 方法槽 |
+| **标量与基础值** | 10 种整数（`i8`..`i64`/`isize`、`u8`..`u64`/`usize`）、`f32`/`f64`、`bool`、`char`；checked 默认算术 + 显式回绕（`+%`/`-%`/`*%`）；统一取反 `!x`、异或 `\|^`/`\|^=`；显式检查转换（`u8(x)`..`f64(x)`）；定长数组 `[T; N]`、切片 `[T]^`/`[T]~`、元组；裸指针 `T^&`/`T~&`/`c_void`（含 `Option<RawPtr>` 空指针 niche） | 浮点字面量模式匹配（`float literal patterns`） |
+| **聚合与错误模型** | `struct`、`package`、`resource`、`enum`、`Option<T>`（`T?`）、错误联合 `T!E`（成功在前，显式 `.ok`/`.err`）；完整链式处理（`!` 传播含联合错误自动注入、`?.`/`?[` 可选链、`??`/`??=` 空替代与写回、`a?.f = rhs`）、匿名 Sum `A \| B`、具名/位置/后缀借用/非空解构（`p^`/`p~`/`p?`）与确定性 `defer { ... }` | `struct`/`package`/`resource` 统一与域模型核心（`T@p`/`struct @S`/线性类型）在下一阶段合入 |
+| **所有权与借用** | 仿射移动与确定性 `Drop`；后缀共享/独占借用（`T^`/`T~`、`x^`/`x~`、`x.*`）与域参数 `<@a>`；多输入借用返回、泛型 trait 与容器 lending；固定共享地址数组 `[T^a; N]`；裸地址 `.^&`/`.~&`（不建立借用）与 `unsafe` 独立核验；资源描述 `Desc` 与有限状态协议合同 | 高阶域参数 `for<@a>`、域安置 `x@p`、并入块 `@g { ... }` 与旧类别退出在后续阶段合入 |
+| **泛型、Trait 与动态派发** | 类型/常量/域参数泛型、trait/supertrait、关联类型/常量投影（`T.Item`）、默认/泛型方法、定义期义务检查；借入 `(dyn Trait<@a>)^`/`(dyn Trait<@a>)~`；拥有动态存储 `OwnedDyn<dyn Trait[, Context]>`（同时支持 `Box<dyn Trait[, Context]>` 别名） | 非可调用或多约束 `impl Trait` 返回类型、`dyn` 常量泛型实参、开放泛型 `dyn` 方法槽 |
 | **容器与标准库** | `Store<T>`（同时支持 `Vec<T>` 别名，含 `store_view`/`store_view_mut` 切片视图）、`ByteBuffer`、`std.string`（UTF-8）、`std.utf8`、`std.int`/`std.float`、`std.iter`（Copy 与 owning 惰性适配器）、POD/owning `HashMap`/`HashSet`、`std.graph`（受检票据图）、`std.io`/`std.buffered_io`/`std.fs`/`std.path`/`std.env`/`std.time`/`std.net`（Linux POSIX 与 Windows Win32/Winsock2） | 完整 Unicode 排版/locale、TLS/UDP/异步非阻塞网络 |
-| **并发、异步与 FFI** | 结构化线程 `thread_scope`、仿射 `Mutex<T>`/`MutexGuard`、`AtomicI32`/`I64`/`U64`/`Usize` 与有序原子/强 CAS、`Send`/`Sync`（与 `Transfer`/`Share` 兼容）；协作任务 `Task<T>`（创建、轮询、取消与关闭协议）；C FFI（标量/地址结构/静态回调）与 `Registration`/`AsyncRegistration` | 无锁工作窃取运行时、跨线程任务迁移、非标量 `pub Suspend` 跨模块 ABI、通用跨语言 ABI 生成器 |
-| **编译期计算** | `#(expr)` / `#{ ... }` 纯编译期求值与常量泛型 `#N: Type` | `#emit`/`#splice`/`#if`/`#for` 宏展开、`#[cfg]` 条件编译、运行期 `Type` 值 |
-| **工程工具与原生交付** | `Zil.toml` 清单与路径依赖、`zil check`/`build`/`run`/`test`、独立安全核验器 `zil-check`、语义缓存与对象缓存、Linux x86_64 与 Windows x64 原生 O0/O2 代码生成 | 集中式包注册表、macOS / ARM64 发布、GPU/IME/ZUI、Managed GC/RC 模式 |
+| **并发、异步与 FFI** | 结构化线程 `thread_scope`、仿射 `Mutex<T>`/`MutexGuard`、`AtomicI32`/`I64`/`U64`/`Usize` 与有序原子/强 CAS、保留能力 trait `Send`/`Share`/`Linear`/`StableAddr`/`SyncOnly`；协作任务 `Task<T>`（创建、轮询、取消与关闭协议）；C FFI（标量/裸指针 `T^&`/`T~&`/`c_void~&`/空指针 niche/静态回调）与 `Registration`/`AsyncRegistration` | 无栈非染色异步（`go`/`select`/`sync`）、无锁工作窃取运行时、跨线程任务迁移 |
+| **编译期计算与扩展** | `#(expr)` / `#{ ... }` 纯编译期求值、常量泛型 `#N: Type` 与 `#name { ... }` 语法扩展 | `#emit`/`#splice`/`#if`/`#for` 宏展开、`#[cfg]` 条件编译、运行期 `Type` 值 |
+| **工程工具与原生交付** | `Zil.toml` 清单与路径依赖、`zil check`/`build`/`run`/`test`/`fix`、具名 AST 往返打印与独立安全核验器 `zil-check`、语义缓存与对象缓存、Linux x86_64 与 Windows x64 原生 O0/O2 代码生成 | 集中式包注册表、macOS / ARM64 发布、GPU/IME/ZUI |
 
 ---
 

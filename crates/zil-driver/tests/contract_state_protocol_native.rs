@@ -34,11 +34,11 @@ fn transfer_worker(seed: i32) -> i32 contract { effects(suspend); resume(transfe
     return saved + 4
 }
 
-fn main() -> TaskCreateError!i32 {
-    var t1 = task_create(transfer_worker, 37)?
+fn main() -> i32!TaskCreateError {
+    var t1 = task_create(transfer_worker, 37)!
     var ans = 0
     loop {
-        match task_poll(&mut t1) {
+        match task_poll(t1~) {
             .ok(p) => {
                 match p {
                     Poll.Pending() => { continue },
@@ -48,9 +48,9 @@ fn main() -> TaskCreateError!i32 {
             .err(_) => { break }
         }
     }
-    task_request_cancel(&mut t1)
+    task_request_cancel(t1~)
     loop {
-        match task_poll_close(&mut t1) {
+        match task_poll_close(t1~) {
             Poll.Pending() => { continue },
             Poll.Ready(_) => { break }
         }
@@ -58,9 +58,9 @@ fn main() -> TaskCreateError!i32 {
     task_finish_destroy(give t1)
 
     let input = Token { code: 65 }
-    var t2 = task_create(local_worker, give input)?
+    var t2 = task_create(local_worker, give input)!
     loop {
-        match task_poll(&mut t2) {
+        match task_poll(t2~) {
             .ok(p) => {
                 match p {
                     Poll.Pending() => { continue },
@@ -73,9 +73,9 @@ fn main() -> TaskCreateError!i32 {
             .err(_) => { break }
         }
     }
-    task_request_cancel(&mut t2)
+    task_request_cancel(t2~)
     loop {
-        match task_poll_close(&mut t2) {
+        match task_poll_close(t2~) {
             Poll.Pending() => { continue },
             Poll.Ready(_) => { break }
         }
@@ -150,7 +150,7 @@ extern "C" fn p_request_close(tok: c_handle)
 extern "C" fn p_poll_drain(tok: c_handle) -> i32
     contract { provides(static_callbacks(), thread_async_callback_poll_drain(), thread_async_driver_transfer()); effects(ffi); };
 
-fn close_step<T>(owner: &mut AsyncRegistration<T>) -> Poll<void>
+fn close_step<T>(owner: AsyncRegistration<T>~) -> Poll<void>
     contract { requires(state(owner, Closing, Closed)); provides(on_pending(state(owner, Closing)), on_ready(state(owner, Closed))); }
 {
     return async_registration_poll_close(owner)
@@ -160,9 +160,9 @@ fn retire_owner<T>(give owner: AsyncRegistration<T>)
     contract { requires(state(owner, Open, Closing, Closed)); provides(retired(owner)); }
 {
     var cur = give owner
-    async_registration_request_close(&mut cur)
+    async_registration_request_close(cur~)
     loop {
-        match close_step(&mut cur) {
+        match close_step(cur~) {
             Poll.Pending() => { continue },
             Poll.Ready(_) => { break }
         }
@@ -184,11 +184,11 @@ fn worker(seed: i32) -> i32 contract { effects(suspend); resume(transfer) } {
     return seed + 40
 }
 
-fn main() -> TaskCreateError!i32 {
-    var t = task_create(worker, 2)?
+fn main() -> i32!TaskCreateError {
+    var t = task_create(worker, 2)!
     var out = 0
     loop {
-        match task_poll(&mut t) {
+        match task_poll(t~) {
             .ok(p) => {
                 match p {
                     Poll.Pending() => { continue },
@@ -198,9 +198,9 @@ fn main() -> TaskCreateError!i32 {
             .err(_) => { break }
         }
     }
-    task_request_cancel(&mut t)
+    task_request_cancel(t~)
     loop {
-        match task_poll_close(&mut t) {
+        match task_poll_close(t~) {
             Poll.Pending() => { continue },
             Poll.Ready(_) => { break }
         }
@@ -238,8 +238,8 @@ fn main() -> i32 { return f() }
         &dir,
         "resume_transfer_borrowed_param",
         r#"
-fn f(x: &i32) -> i32 contract { resume(transfer) } { return *x }
-fn main() -> i32 { let v = 1; return f(&v) }
+fn f(x: i32^) -> i32 contract { resume(transfer) } { return x.* }
+fn main() -> i32 { let v = 1; return f(v^) }
 "#,
         ResultCategory::SafeReject,
         "E-SAFETY-CHECK",
@@ -252,9 +252,9 @@ fn main() -> i32 { let v = 1; return f(&v) }
         r#"
 fn f(seed: i32) -> i32 contract { effects(suspend); resume(transfer) } {
     let x = seed
-    let p = &x
+    let p = x^
     task_yield()
-    return *p
+    return p.*
 }
 fn main() -> i32 { return 0 }
 "#,
@@ -357,9 +357,9 @@ fn main() -> i32 {
     let cb = move (v: i32) -> i32 => v + 1
     unsafe {
         var r = c_register_async(p_reg, p_req, p_drain, cb)
-        async_registration_request_close(&mut r)
+        async_registration_request_close(r~)
         loop {
-            match async_registration_poll_close(&mut r) {
+            match async_registration_poll_close(r~) {
                 Poll.Pending() => { continue },
                 Poll.Ready(_) => { break }
             }
@@ -388,9 +388,9 @@ fn main() -> i32 {
     let cb = move (v: i32) -> i32 => v + 1
     unsafe {
         var r = c_register_async(p_reg, p_req, p_drain, cb)
-        async_registration_request_close(&mut r)
+        async_registration_request_close(r~)
         loop {
-            match async_registration_poll_close(&mut r) {
+            match async_registration_poll_close(r~) {
                 Poll.Pending() => { continue },
                 Poll.Ready(_) => { break }
             }
@@ -420,9 +420,9 @@ fn worker() -> i32 contract { effects(suspend); resume(transfer) } {
     unsafe {
         var r = c_register_async(p_reg, p_req, p_drain, cb)
         task_yield()
-        async_registration_request_close(&mut r)
+        async_registration_request_close(r~)
         loop {
-            match async_registration_poll_close(&mut r) {
+            match async_registration_poll_close(r~) {
                 Poll.Pending() => { continue },
                 Poll.Ready(_) => { break }
             }
@@ -445,9 +445,9 @@ fn main() -> i32 { return 0 }
 fn helper() { task_yield() }
 fn worker(seed: i32) -> i32 contract { effects(suspend); resume(transfer) } {
     let x = seed
-    let p = &x
+    let p = x^
     helper()
-    return *p
+    return p.*
 }
 fn main() -> i32 { return 0 }
 "#,
@@ -460,13 +460,13 @@ fn main() -> i32 { return 0 }
         &dir,
         "resume_transfer_indirect_helper_borrowed_param",
         r#"
-fn helper(p: &i32) -> i32 {
+fn helper(p: i32^) -> i32 {
     task_yield()
-    return *p
+    return p.*
 }
 fn worker(seed: i32) -> i32 contract { effects(suspend); resume(transfer) } {
     let x = seed
-    return helper(&x)
+    return helper(x^)
 }
 fn main() -> i32 { return 0 }
 "#,
@@ -487,9 +487,9 @@ fn worker() -> i32 contract { effects(suspend); resume(transfer) } {
     unsafe {
         var r = c_register_async(p_reg, p_req, p_drain, cb)
         task_yield()
-        async_registration_request_close(&mut r)
+        async_registration_request_close(r~)
         loop {
-            match async_registration_poll_close(&mut r) {
+            match async_registration_poll_close(r~) {
                 Poll.Pending() => { continue },
                 Poll.Ready(_) => { break }
             }
@@ -520,9 +520,9 @@ fn worker() -> i32 contract { effects(suspend); resume(transfer) } {
     unsafe {
         var r = c_register_async(p_reg, p_req, p_drain, cb)
         task_yield()
-        async_registration_request_close(&mut r)
+        async_registration_request_close(r~)
         loop {
-            match async_registration_poll_close(&mut r) {
+            match async_registration_poll_close(r~) {
                 Poll.Pending() => { continue },
                 Poll.Ready(_) => { break }
             }
@@ -554,7 +554,7 @@ fn main() -> i32 { return bad(0) }
         &dir,
         "fabricated_poll_ready_violates_closed_contract",
         r#"
-fn bad<T>(owner: &mut AsyncRegistration<T>) -> Poll<void>
+fn bad<T>(owner: AsyncRegistration<T>~) -> Poll<void>
     contract { requires(state(owner, Open)); provides(on_ready(state(owner, Closed))); }
 {
     return Poll.Ready(())
@@ -566,10 +566,10 @@ fn main() -> i32 {
     let cb = move (v: i32) -> i32 => v + 1
     unsafe {
         var r = c_register_async(p_reg, p_req, p_drain, cb)
-        let _ = bad(&mut r)
-        async_registration_request_close(&mut r)
+        let _ = bad(r~)
+        async_registration_request_close(r~)
         loop {
-            match async_registration_poll_close(&mut r) {
+            match async_registration_poll_close(r~) {
                 Poll.Pending() => { continue },
                 Poll.Ready(_) => { break }
             }
@@ -592,7 +592,7 @@ fn bad<T>(give owner: AsyncRegistration<T>)
     contract { requires(state(owner, Open)); provides(retired(owner)); }
 {
     var cur = give owner
-    async_registration_request_close(&mut cur)
+    async_registration_request_close(cur~)
     async_registration_finish_destroy_checked(give cur)
 }
 extern "C" fn p_reg(cb: extern "C" fn(c_handle, i32) -> i64, ctx: c_handle) -> c_handle;
@@ -757,7 +757,7 @@ struct Conn {
     fd: i32,
 }
 
-fn open(c: &mut Conn, fail: bool) -> ConnErr!void
+fn open(c: Conn~, fail: bool) -> void!ConnErr
     contract {
         requires(state(c, ConnState.Init));
         provides(on_ok(state(c, ConnState.Open)), on_err(state(c, ConnState.Init)));
@@ -770,7 +770,7 @@ fn open(c: &mut Conn, fail: bool) -> ConnErr!void
     return ()
 }
 
-fn send(c: &mut Conn, byte: i32)
+fn send(c: Conn~, byte: i32)
     contract {
         requires(state(c, ConnState.Open));
         provides(state(c, ConnState.Open));
@@ -779,7 +779,7 @@ fn send(c: &mut Conn, byte: i32)
     unsafe { putchar(byte) }
 }
 
-fn close(c: &mut Conn)
+fn close(c: Conn~)
     contract {
         requires(state(c, ConnState.Open));
         provides(state(c, ConnState.Closed));
@@ -788,7 +788,7 @@ fn close(c: &mut Conn)
     c.state = ConnState.Closed
 }
 
-fn ensure_open(c: &mut Conn) -> ConnErr!void
+fn ensure_open(c: Conn~) -> void!ConnErr
     contract {
         requires(state(c, ConnState.Init, ConnState.Open, ConnState.Closed));
         provides(on_ok(state(c, ConnState.Open)), on_err(state(c, ConnState.Init, ConnState.Closed)));
@@ -796,7 +796,7 @@ fn ensure_open(c: &mut Conn) -> ConnErr!void
 {
     match c.state {
         ConnState.Init() => {
-            open(c, false)?
+            open(c, false)!
             return ()
         },
         ConnState.Open() => {
@@ -808,7 +808,7 @@ fn ensure_open(c: &mut Conn) -> ConnErr!void
     }
 }
 
-fn transfer_pair(src: &mut Conn, dst: &mut Conn)
+fn transfer_pair(src: Conn~, dst: Conn~)
     contract {
         requires(state(src, ConnState.Open), state(dst, ConnState.Init), apart(src, dst));
         provides(state(src, ConnState.Closed), state(dst, ConnState.Open));
@@ -818,7 +818,7 @@ fn transfer_pair(src: &mut Conn, dst: &mut Conn)
     dst.state = ConnState.Open
 }
 
-fn compare_distinct(a: &Conn, b: &Conn) -> i32
+fn compare_distinct(a: Conn^, b: Conn^) -> i32
     contract {
         requires(state(a, ConnState.Open), state(b, ConnState.Closed), apart(a, b));
     }
@@ -831,30 +831,30 @@ fn main() -> i32 {
     var c2 = Conn { state: ConnState.Init, fd: 52 }
 
     // Failed open preserves Init state via on_err.
-    match open(&mut c1, true) {
+    match open(c1~, true) {
         .ok(_) => { return 1 },
         .err(_) => {}
     }
 
     // Branch-refined ensure_open transitions Init -> Open.
-    match ensure_open(&mut c1) {
+    match ensure_open(c1~) {
         .ok(_) => {},
         .err(_) => { return 2 }
     }
-    send(&mut c1, 65)
+    send(c1~, 65)
 
     // Calling ensure_open again when already Open stays Open.
-    match ensure_open(&mut c1) {
+    match ensure_open(c1~) {
         .ok(_) => {},
         .err(_) => { return 3 }
     }
-    send(&mut c1, 66)
+    send(c1~, 66)
 
     // Multi-role protocol transition with apart(src, dst).
-    transfer_pair(&mut c1, &mut c2)
-    let diff = compare_distinct(&c2, &c1)
-    send(&mut c2, 67)
-    close(&mut c2)
+    transfer_pair(c1~, c2~)
+    let diff = compare_distinct(c2^, c1^)
+    send(c2~, 67)
+    close(c2~)
 
     if diff == 42 {
         return 0
@@ -880,10 +880,10 @@ fn user_state_protocol_violations_are_rejected() {
         r#"
 enum ConnState { Init, Open, Closed }
 struct Conn { state: ConnState, fd: i32 }
-fn send(c: &mut Conn) contract { requires(state(c, ConnState.Open)); provides(state(c, ConnState.Open)); } {}
+fn send(c: Conn~) contract { requires(state(c, ConnState.Open)); provides(state(c, ConnState.Open)); } {}
 fn main() -> i32 {
     var c = Conn { state: ConnState.Init, fd: 1 }
-    send(&mut c)
+    send(c~)
     return 0
 }
 "#,
@@ -899,7 +899,7 @@ fn main() -> i32 {
 enum ConnState { Init, Open, Closed }
 enum ConnErr { Busy }
 struct Conn { state: ConnState }
-fn open(c: &mut Conn) -> ConnErr!void
+fn open(c: Conn~) -> void!ConnErr
     contract {
         requires(state(c, ConnState.Init));
         provides(on_ok(state(c, ConnState.Open)), on_err(state(c, ConnState.Init)));
@@ -907,12 +907,12 @@ fn open(c: &mut Conn) -> ConnErr!void
 {
     return ConnErr.Busy
 }
-fn send(c: &mut Conn) contract { requires(state(c, ConnState.Open)); } {}
+fn send(c: Conn~) contract { requires(state(c, ConnState.Open)); } {}
 fn main() -> i32 {
     var c = Conn { state: ConnState.Init }
-    match open(&mut c) {
-        .ok(_) => { send(&mut c) },
-        .err(_) => { send(&mut c) }
+    match open(c~) {
+        .ok(_) => { send(c~) },
+        .err(_) => { send(c~) }
     }
     return 0
 }
@@ -928,7 +928,7 @@ fn main() -> i32 {
         r#"
 enum ConnState { Init, Open, Closed }
 struct Conn { state: ConnState }
-fn broken_open(c: &mut Conn, flag: bool)
+fn broken_open(c: Conn~, flag: bool)
     contract {
         requires(state(c, ConnState.Init));
         provides(state(c, ConnState.Open));
@@ -940,7 +940,7 @@ fn broken_open(c: &mut Conn, flag: bool)
 }
 fn main() -> i32 {
     var c = Conn { state: ConnState.Init }
-    broken_open(&mut c, false)
+    broken_open(c~, false)
     return 0
 }
 "#,
@@ -956,7 +956,7 @@ fn main() -> i32 {
 enum ConnState { Init, Open, Closed }
 enum ConnErr { Busy }
 struct Conn { state: ConnState }
-fn lying_open(c: &mut Conn) -> ConnErr!void
+fn lying_open(c: Conn~) -> void!ConnErr
     contract {
         requires(state(c, ConnState.Init));
         provides(on_ok(state(c, ConnState.Open)), on_err(state(c, ConnState.Init)));
@@ -966,7 +966,7 @@ fn lying_open(c: &mut Conn) -> ConnErr!void
 }
 fn main() -> i32 {
     var c = Conn { state: ConnState.Init }
-    let _ = lying_open(&mut c)
+    let _ = lying_open(c~)
     return 0
 }
 "#,
@@ -981,14 +981,14 @@ fn main() -> i32 {
         r#"
 enum ConnState { Init, Open, Closed }
 struct Conn { state: ConnState }
-fn pair_check(a: &Conn, b: &Conn) -> i32
+fn pair_check(a: Conn^, b: Conn^) -> i32
     contract { requires(state(a, ConnState.Open), state(b, ConnState.Open), apart(a, b)); }
 {
     return 0
 }
 fn main() -> i32 {
     let c = Conn { state: ConnState.Open }
-    return pair_check(&c, &c)
+    return pair_check(c^, c^)
 }
 "#,
         ResultCategory::SafeReject,
@@ -1002,19 +1002,19 @@ fn main() -> i32 {
         r#"
 enum ConnState { Init, Open, Closed }
 struct Conn { state: ConnState }
-fn pair_check(a: &Conn, b: &Conn) -> i32
+fn pair_check(a: Conn^, b: Conn^) -> i32
     contract { requires(state(a, ConnState.Open), state(b, ConnState.Open), apart(a, b)); }
 {
     return 0
 }
-fn leaky_wrapper(a: &Conn, b: &Conn) -> i32
+fn leaky_wrapper(a: Conn^, b: Conn^) -> i32
     contract { requires(state(a, ConnState.Open), state(b, ConnState.Open)); }
 {
     return pair_check(a, b)
 }
 fn main() -> i32 {
     let c = Conn { state: ConnState.Open }
-    return leaky_wrapper(&c, &c)
+    return leaky_wrapper(c^, c^)
 }
 "#,
         ResultCategory::SafeReject,
@@ -1028,14 +1028,14 @@ fn main() -> i32 {
         r#"
 enum ConnState { Init, Open, Closed }
 struct Conn { state: ConnState }
-fn mutate_unknown(c: &mut Conn) {
+fn mutate_unknown(c: Conn~) {
     c.state = ConnState.Closed
 }
-fn send(c: &mut Conn) contract { requires(state(c, ConnState.Open)); } {}
+fn send(c: Conn~) contract { requires(state(c, ConnState.Open)); } {}
 fn main() -> i32 {
     var c = Conn { state: ConnState.Open }
-    mutate_unknown(&mut c)
-    send(&mut c)
+    mutate_unknown(c~)
+    send(c~)
     return 0
 }
 "#,
@@ -1050,7 +1050,7 @@ fn main() -> i32 {
         r#"
 enum ConnState { Init, Open, Closed }
 struct Conn { state: ConnState }
-fn bad(c: &mut Conn) contract { requires(state(c, ConnState.Bogus)); } {}
+fn bad(c: Conn~) contract { requires(state(c, ConnState.Bogus)); } {}
 fn main() -> i32 { return 0 }
 "#,
         ResultCategory::SafeReject,

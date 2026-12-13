@@ -4,7 +4,7 @@ extern "C" fn thread_drain(token:c_handle)->i32 contract{provides(static_callbac
 extern "C" fn thread_race()->i32 contract{effects(ffi);};
 extern "C" fn thread_release()->i32 contract{effects(ffi);};
 extern "C" fn thread_complete(failed:i32)->i32 contract{effects(ffi);};
-fn closed<F:FnMut(i32)->i32 + ClosedEnvironment>(owner:&mut AsyncRegistration<F>)->std.task.Poll<()> contract{requires(state(owner,Closing,Closed));provides(on_pending(state(owner,Closing)),on_ready(state(owner,Closed)));} {
+fn closed<F:FnMut(i32)->i32 + ClosedEnvironment>(owner:AsyncRegistration<F>~)->std.task.Poll<()> contract{requires(state(owner,Closing,Closed));provides(on_pending(state(owner,Closing)),on_ready(state(owner,Closed)));} {
     return async_registration_poll_close(owner)
 }
 package Payload {manages bytes:ByteBuffer;pub code:i32}
@@ -22,20 +22,20 @@ fn main()->i32 {
         unsafe{return thread_complete(1)}
     }
     unsafe {thread_race();}
-    async_registration_request_close(&mut owner);
-    async_registration_request_close(&mut owner);
-    match closed(&mut owner) {
+    async_registration_request_close(owner~);
+    async_registration_request_close(owner~);
+    match closed(owner~) {
         std.task.Poll.Ready(_)=>{async_registration_finish_destroy(give owner);return 10;},
         std.task.Poll.Pending()=>{}
     }
     unsafe {thread_release();}
     loop {
-        match closed(&mut owner) {
+        match closed(owner~) {
             std.task.Poll.Pending()=>{continue;},
             std.task.Poll.Ready(_)=>{break;}
         }
     }
-    async_registration_request_close(&mut owner);
+    async_registration_request_close(owner~);
     async_registration_finish_destroy_checked(give owner);
     unsafe{return thread_complete(0)}
 }

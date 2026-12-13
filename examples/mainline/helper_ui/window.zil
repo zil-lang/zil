@@ -43,7 +43,7 @@ pub fn frame(window: Window, command: i32) -> Window {
     // Capture an actual field description. No package enters the environment.
     let view = () => state.count
     if state.dirty && subscription.active && surface.width > 0 && surface.height > 0 {
-        io.number(helpers.sample_twice(&view))
+        io.number(helpers.sample_twice(view^))
         io.emit(10)
         state.frames = state.frames + 1
         state.dirty = false

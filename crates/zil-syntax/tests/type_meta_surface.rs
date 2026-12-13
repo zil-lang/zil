@@ -8,7 +8,7 @@ fn type_meta_candidates_follow_type_productions_in_every_position() {
         "type Word=#splice(make_type())",
         "type Word=#{yield i64}",
         "fn f(x:#(i64))->#(i64){let y:#(i64)=x;return y}",
-        "struct S { value: [&#(i64); 4] }",
+        "struct S { value: [#(i64)^; 4] }",
         "enum E { Value(#(i64)) }",
         "type F=fn(#(i64))->i64",
         "type R=Box<(i32,#(i64))>",

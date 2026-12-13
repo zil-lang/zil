@@ -7,8 +7,8 @@ fn main()->i32 {
     unsafe {
         var owner=c_register_async(async_register,async_request,async_drain,callback);
         async_registration_valid(owner);
-        async_registration_request_close(&mut owner);
-        async_registration_poll_close(&mut owner);
+        async_registration_request_close(owner~);
+        async_registration_poll_close(owner~);
         async_registration_finish_destroy(give owner);
     }
     return 0

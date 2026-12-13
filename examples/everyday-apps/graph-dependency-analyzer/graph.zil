@@ -23,18 +23,18 @@ pub fn queue_new<T: StoreElement>() -> Queue<T> {
     }
 }
 
-pub fn queue_is_empty<T: StoreElement>(q: &Queue<T>) -> bool {
+pub fn queue_is_empty<T: StoreElement>(q: Queue<T>^) -> bool {
     return store_len(q.inbox) == 0 && store_len(q.outbox) == 0
 }
 
-pub fn queue_push<T: StoreElement>(q: &mut Queue<T>, item: T) -> T!void {
+pub fn queue_push<T: StoreElement>(q: Queue<T>~, item: T) -> void!T {
     return store.push_growing(q.inbox, item)
 }
 
-pub fn queue_pop<T: StoreElement>(q: &mut Queue<T>) -> void!T {
+pub fn queue_pop<T: StoreElement>(q: Queue<T>~) -> T!void {
     if store_len(q.outbox) == 0 {
         while store_len(q.inbox) > 0 {
-            let moved = store_pop(q.inbox)?
+            let moved = store_pop(q.inbox)!
             match store.push_growing(q.outbox, moved) {
                 .ok(_) => {},
                 .err(_) => { return () }
@@ -56,7 +56,7 @@ pub package DepGraph {
     name_to_id: string_map.StringMap
 }
 
-pub fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+pub fn bytes_eq(a: [u8]^, b: [u8]^) -> bool {
     if a.len() != b.len() { return false }
     var i: i64 = 0
     while i < a.len() {
@@ -66,7 +66,7 @@ pub fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
     return true
 }
 
-pub fn bytes_cmp(a: &[u8], b: &[u8]) -> i32 {
+pub fn bytes_cmp(a: [u8]^, b: [u8]^) -> i32 {
     var i: i64 = 0
     while i < a.len() && i < b.len() {
         if a[i] < b[i] { return -1 }
@@ -86,30 +86,30 @@ pub fn new_graph() -> DepGraph {
     }
 }
 
-pub fn node_count(g: &DepGraph) -> i64 {
+pub fn node_count(g: DepGraph^) -> i64 {
     return store_len(g.names)
 }
 
-pub fn edge_count(g: &DepGraph) -> i64 {
+pub fn edge_count(g: DepGraph^) -> i64 {
     return store_len(g.edges)
 }
 
-pub fn node_name(g: &DepGraph, id: i64) -> &[u8] {
+pub fn node_name(g: DepGraph^, id: i64) -> [u8]^ {
     return string.as_bytes(store_at(g.names, id))
 }
 
-pub fn edge_at(g: &DepGraph, index: i64) -> DepEdge {
-    return *store_at(g.edges, index)
+pub fn edge_at(g: DepGraph^, index: i64) -> DepEdge {
+    return store_at(g.edges, index).*
 }
 
-pub fn find_node(g: &DepGraph, name: &[u8]) -> Option<i64> {
+pub fn find_node(g: DepGraph^, name: [u8]^) -> Option<i64> {
     match string.from_utf8(name, 4096) {
         .err(_) => { return Option::<i64>.None() },
-        .ok(key) => { return string_map.get(&g.name_to_id, &key) }
+        .ok(key) => { return string_map.get(g.name_to_id^, key^) }
     }
 }
 
-fn ensure_node(g: &mut DepGraph, name: &[u8]) -> GraphError!i64 {
+fn ensure_node(g: DepGraph~, name: [u8]^) -> i64!GraphError {
     if name.len() == 0 { return GraphError.ParseError }
     var i: i64 = 0
     while i < name.len() {
@@ -122,14 +122,14 @@ fn ensure_node(g: &mut DepGraph, name: &[u8]) -> GraphError!i64 {
     match string.from_utf8(name, 4096) {
         .err(_) => { return GraphError.ParseError },
         .ok(key) => {
-            match string_map.get(&g.name_to_id, &key) {
+            match string_map.get(g.name_to_id^, key^) {
                 Option.Some(existing_id) => { return existing_id },
                 Option.None() => {
                     let next_id = store_len(g.names)
-                    match string.clone(&key, 4096) {
+                    match string.clone(key^, 4096) {
                         .err(_) => { return GraphError.Allocation },
                         .ok(key_copy) => {
-                            match string_map.insert(&mut g.name_to_id, key_copy, next_id) {
+                            match string_map.insert(g.name_to_id~, key_copy, next_id) {
                                 .err(_) => { return GraphError.Allocation },
                                 .ok(_) => {}
                             }
@@ -145,10 +145,10 @@ fn ensure_node(g: &mut DepGraph, name: &[u8]) -> GraphError!i64 {
     }
 }
 
-fn has_edge(g: &DepGraph, dependent: i64, prerequisite: i64) -> bool {
+fn has_edge(g: DepGraph^, dependent: i64, prerequisite: i64) -> bool {
     var i: i64 = 0
     while i < store_len(g.edges) {
-        let e = *store_at(g.edges, i)
+        let e = store_at(g.edges, i).*
         if e.dependent == dependent && e.prerequisite == prerequisite {
             return true
         }
@@ -157,7 +157,7 @@ fn has_edge(g: &DepGraph, dependent: i64, prerequisite: i64) -> bool {
     return false
 }
 
-fn add_edge(g: &mut DepGraph, dependent: i64, prerequisite: i64) -> GraphError!void {
+fn add_edge(g: DepGraph~, dependent: i64, prerequisite: i64) -> void!GraphError {
     if has_edge(g, dependent, prerequisite) {
         return ()
     }
@@ -170,7 +170,7 @@ fn add_edge(g: &mut DepGraph, dependent: i64, prerequisite: i64) -> GraphError!v
     }
 }
 
-fn trim_ascii(s: &[u8]) -> &[u8] {
+fn trim_ascii(s: [u8]^) -> [u8]^ {
     var start: i64 = 0
     var end = s.len()
     while start < end && (s[start] == 32u8 || s[start] == 9u8 || s[start] == 13u8) {
@@ -179,10 +179,10 @@ fn trim_ascii(s: &[u8]) -> &[u8] {
     while end > start && (s[end - 1] == 32u8 || s[end - 1] == 9u8 || s[end - 1] == 13u8) {
         end -= 1
     }
-    return &s[start..end]
+    return s[start..end]^
 }
 
-fn find_arrow(s: &[u8]) -> i64 {
+fn find_arrow(s: [u8]^) -> i64 {
     var i: i64 = 0
     while i + 1 < s.len() {
         if s[i] == 45u8 && s[i + 1] == 62u8 {
@@ -193,7 +193,7 @@ fn find_arrow(s: &[u8]) -> i64 {
     return -1
 }
 
-fn starts_with_bytes(s: &[u8], prefix: &[u8]) -> bool {
+fn starts_with_bytes(s: [u8]^, prefix: [u8]^) -> bool {
     if s.len() < prefix.len() { return false }
     var i: i64 = 0
     while i < prefix.len() {
@@ -207,7 +207,7 @@ fn starts_with_bytes(s: &[u8], prefix: &[u8]) -> bool {
 //   # comment
 //   node <name>
 //   dep <dependent> -> <prerequisite>
-pub fn parse_spec(raw: &[u8]) -> GraphError!DepGraph {
+pub fn parse_spec(raw: [u8]^) -> DepGraph!GraphError {
     let limit: i64 = 1048576
     var doc = string.empty()
     match string.from_utf8(raw, limit) {
@@ -216,7 +216,7 @@ pub fn parse_spec(raw: &[u8]) -> GraphError!DepGraph {
     }
 
     var g = new_graph()
-    match string.lines(&doc, limit) {
+    match string.lines(doc^, limit) {
         .err(_) => { return GraphError.ParseError },
         .ok(line_store) => {
             var i: i64 = 0
@@ -226,19 +226,19 @@ pub fn parse_spec(raw: &[u8]) -> GraphError!DepGraph {
                 if line.len() == 0 || line[0] == 35u8 {
                     // Blank or comment line.
                 } else if starts_with_bytes(line, "node ") {
-                    let rest = trim_ascii(&line[5..line.len()])
-                    let _id = ensure_node(&mut g, rest)?
+                    let rest = trim_ascii(line[5..line.len()]^)
+                    let _id = ensure_node(g~, rest)!
                 } else if starts_with_bytes(line, "dep ") {
-                    let rest = trim_ascii(&line[4..line.len()])
+                    let rest = trim_ascii(line[4..line.len()]^)
                     let arrow = find_arrow(rest)
                     if arrow <= 0 || arrow + 2 >= rest.len() {
                         return GraphError.ParseError
                     }
-                    let left = trim_ascii(&rest[0..arrow])
-                    let right = trim_ascii(&rest[arrow + 2..rest.len()])
-                    let dep_id = ensure_node(&mut g, left)?
-                    let pre_id = ensure_node(&mut g, right)?
-                    add_edge(&mut g, dep_id, pre_id)?
+                    let left = trim_ascii(rest[0..arrow]^)
+                    let right = trim_ascii(rest[arrow + 2..rest.len()]^)
+                    let dep_id = ensure_node(g~, left)!
+                    let pre_id = ensure_node(g~, right)!
+                    add_edge(g~, dep_id, pre_id)!
                 } else {
                     return GraphError.ParseError
                 }
@@ -247,7 +247,7 @@ pub fn parse_spec(raw: &[u8]) -> GraphError!DepGraph {
         }
     }
 
-    if node_count(&g) == 0 {
+    if node_count(g^) == 0 {
         return GraphError.EmptySpec
     }
     return g

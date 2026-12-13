@@ -73,37 +73,38 @@ inspect_then_destroy(node, alias)
 
 ## 2. 词法结构与源面语法
 
-完整文法产生式由 [`spec/grammar.ebnf`](spec/grammar.ebnf) 固定；本节规定词法规则、语句终止与源面歧义消除。
+完整文法产生式由 [`spec/grammar.ebnf`](spec/grammar.ebnf) 固定；具名语义节点、表面符号终态、链式处理（`!`、`?.`、`?[`、`??`、`??=`）、裸指针（`T^&`、`T~&`、`c_void`）与 `#name { ... }` 语法扩展由 [`spec/syntax.md`](spec/syntax.md) 规范。本节概括词法规则、语句终止、优先级与模式绑定。
 
 ### 2.1 词法、注释、标识符与换行
 
-- **编码与注释**：源码为 UTF-8。支持单行注释 `//` 与可嵌套块注释 `/* ... */`。`#` 是编译期指令族前缀，不是注释符。
-- **标识符**：`IDENT` 遵循 Unicode `XID_Start` / `XID_Continue` 加 `_`；生命周期标识符写 `'name`（`LIFEIDENT`）。
-- **语句终止与续行**：分号 `;` 与逻辑换行 `NEWLINE` 均可终止语句。行末出现二元运算符、`,`、`.`、`=`、`->`、`=>`、前缀 `&`/`give` 或 `|>` 时自动续行；行首 `(`、`[`、`.` 不向上一行反向拼接。`return` 与其操作数必须在同一逻辑行开始；普通具名函数没有隐式尾表达式返回。
-- **泛型实参**：类型位置写 `T<A, B>`；值与表达式位置统一写 `make::<u8, 32>(...)` 与 `Buffer::<u8>.new(...)`，消除 `<` 与比较运算的歧义。
+- **编码与注释**：源码为 UTF-8。支持单行注释 `//` 与可嵌套块注释 `/* ... */`。`#` 是编译期指令与语法扩展前缀，不是注释符。
+- **标识符与域参数**：`IDENT` 遵循 Unicode `XID_Start` / `XID_Continue` 加 `_`；域/来源参数统一写作 `<@a>`、`for<@a>`，类型后缀写作 `T^a`、`T~a`、`T@p`（旧 `LIFEIDENT` 记号 `'a` 与 `<life a>` 已退出）。
+- **最长匹配与语句终止**：`!=`、`??`、`??=`、`?.`、`?[`、`.*`、`.^&`、`.~&`、`|^`、`|^=` 按最长匹配切分为独立记号。分号 `;` 与逻辑换行 `NEWLINE` 均可终止语句。行末出现二元运算符、`,`、`.`、`=`、`->`、`=>`、前缀 `give` 或 `|>` 时自动续行；行首 `(`、`[`、`.` 不向上一行反向拼接。`return` 与其操作数必须在同一逻辑行开始；普通具名函数没有隐式尾表达式返回。
+- **泛型实参**：类型位置写 `T<A, B>`、`S<@a, T>`；值与表达式位置统一写 `make::<u8, 32>(...)` 与 `Buffer::<u8>.new(...)`，消除 `<` 与比较运算的歧义。
 
 ### 2.2 字面量与运算符优先级
 
 - **整数与浮点字面量**：十进制/进制整数字面量无上下文约束时默认 `i32`，可带显式后缀（`u8`..`usize`、`i8`..`isize`）表达完整值域（含最小负值）。浮点字面量无上下文约束时默认 `f64`，十进制字面量按 IEEE-754 nearest ties-to-even 舍入一次，有限字面量溢出至无穷诊断为错误。
-- **字符串字面量**：运行期普通字符串字面量具有程序静态存储期，类型为不可变字节切片 `&[u8]`；允许内嵌 NUL，不追加终止符，不隐式堆分配。拥有可变字符串通过标准库 `std.string` 显式构造。
-- **运算符优先级（高 → 低）**：
-  1. 后缀：`.`、`::<>`、`()`、`[]`、`?`
-  2. 前缀：`!`、`-`、`~`、`*`、`&`、`&mut`、`give`
+- **字符串字面量**：运行期普通字符串字面量具有程序静态存储期，类型为不可变字节切片 `[u8]^`（静态来源）；允许内嵌 NUL，不追加终止符，不隐式堆分配。拥有可变字符串通过标准库 `std.string` 显式构造。
+- **运算符优先级（高 → 低）**（完整对照见 [`spec/syntax.md`](spec/syntax.md)）：
+  1. 后缀：`.`、`.*`、`.^&`、`.~&`、`?.`、`?[`、`::<>`、`()`、`[]`、`^`、`~`、`@`、`!`
+  2. 前缀：`!`（布尔逻辑非 / 整数按位取反）、`-`、`give`
   3. 乘除余：`*`、`/`、`%`、`*%`
   4. 加减：`+`、`-`、`+%`、`-%`
   5. 移位：`<<`、`>>`
-  6. 按位：`&` → `^` → `|`
-  7. 范围：`..`
-  8. 比较与相等：`==`、`!=`、`<`、`<=`、`>`、`>=`
-  9. 逻辑：`&&` → `||`
-  10. 管道：`|>`（左结合）
-  11. 闭包箭头体：`=>`
+  6. 按位：`&` → `|^` → `|`
+  7. 范围：`..`、`..=`
+  8. 空替代：`??`（右结合，惰性求值右侧）
+  9. 比较与相等：`==`、`!=`、`<`、`<=`、`>`、`>=`
+  10. 逻辑：`&&` → `||`
+  11. 管道：`|>`（左结合）
+  12. 闭包箭头体：`=>`
 
 ### 2.3 绑定、赋值与模式
 
-- **绑定**：`let` 声明不可重绑定局部变量；允许重绑定、写入字段、形成 `&mut` 或对 `Managed` 载体执行整值替换的变量必须声明为 `var`。绑定性与所指目标的外部访问权限分开判定。
-- **赋值语句**：`=` 及复合赋值运算符为语句，不产生值。执行顺序固定：先各求值一次左值接收者与索引，再求值右值表达式，准备全部成功后写入目标并结算旧值（右侧已发生的副作用不因失败回滚）。
-- **模式**：支持标识符、字面量、通配 `_`、元组 `(a, b)`、具名记录 `S { field: pat }`、记录式/元组式枚举 `E.V { ... }` / `E.V(...)`、`Option`、错误联合 `.ok(pat)` / `.err(pat)` 与引用绑定 `ref pat` / `ref mut pat`。`ref` / `ref mut` 直接取得真实活动位置地址，不复制载荷到临时值。
+- **绑定**：`let` 声明不可重绑定局部变量；允许重绑定、写入字段、形成 `x~` / `x.~&` 或对 `Managed` 载体执行整值替换的变量必须声明为 `var`。绑定性与所指目标的外部访问权限分开判定。
+- **赋值语句**：`=`、复合赋值（`+=`..`|^=`）、空写回 `a ??= v` 与可选链写入 `a?.f = rhs` 均为语句，不产生值。执行顺序固定：先各求值一次左值接收者与索引，再求值右值表达式（`??=` 与 `a?.f = rhs` 仅在非短路分支求值右值），准备全部成功后写入目标并结算旧值。
+- **模式**：支持标识符、字面量、通配 `_`、元组 `(a, b)`、具名记录 `S { field: pat }`、记录式/元组式枚举 `E.V { ... }` / `E.V(...)`、`Option`、错误联合 `.ok(pat)` / `.err(pat)`、后缀借用/解引用模式 `p^` / `p~` 以及非空绑定 `p?`（可组合为 `p^?`、`p~?`）。`p^` / `p~` 直接取得真实活动位置地址，不复制载荷到临时值。
 
 ---
 
@@ -411,7 +412,7 @@ ZIL 的全部源语言类型均唯一归属以下四个类别之一，不允许�
 ### 10.1 并发与内存访问规则
 
 - **执行资格与数据竞争自由**：读资格可分份，任何非原子写要求无任何相交读/写持有者。任意两个未同步相交访问若有一方为写，即要求同一份不可复制的执行资格同时存在于两处，静态规则禁止该状态。复制描述不复制或拆分执行资格；同步交接必须经真实 happens-before 建立。
-- **跨线程资格**：`Transfer`（跨线程安全迁移）与 `Share`（跨线程安全共享）由数据、闭包环境、Cleanup、Resume、allocator、TLS 与 driver 合同联合决定；`Pinned` 不推导线程安全。仅在父线程存活且不由子线程操作/清理的对象不得伪装为子线程载荷。
+- **跨线程资格**：`Send`（跨线程安全迁移）与 `Share`（跨线程安全共享）由数据、闭包环境、Cleanup、Resume、allocator、TLS 与 driver 合同联合决定（与 `Linear`、`StableAddr`、`SyncOnly` 同属编译器保留能力 trait，见 [`spec/syntax.md`](spec/syntax.md)）；`Pinned` 不推导线程安全。仅在父线程存活且不由子线程操作/清理的对象不得伪装为子线程载荷。
 - **结构化线程（`thread_scope`）**：`thread_scope(worker, payload, body)`（语法为普通调用，语义保留不可遮蔽）创建真实 OS 线程执行静态 `worker`，父线程执行 `FnOnce` `body` 并在返回前强制 `join`（创建失败时清理已准备 `body` 环境且不运行 `worker`；`join` 无法保证静止时固定 `abort`）。共享借入载荷在创建至 `join` 期间保持活动共享窗口，阻挡父侧相交写、移动或失效扩容；`create`/`join` 建立真实 happens-before。
 - **互斥锁与原子原语**：`Mutex<T>` / `mutex_scope` 基于真实 OS 锁保护临界区，`MutexGuard` 遵循仿射借用与跨线程限制（不可跨越 `thread_scope` 迁移），锁/解锁失败固定 `abort`。`SyncCell` / `atomic_scope` 提供真实硬件原子 load/store/fetch_add 与强 `compare_exchange`，显式核验 `Relaxed`/`Acquire`/`Release`/`AcqRel`/`SeqCst` 内存序矩阵，不使外围非原子字段自动安全。细则见 [`spec/affine-mutex.md`](spec/affine-mutex.md)。
 
@@ -420,16 +421,16 @@ ZIL 的全部源语言类型均唯一归属以下四个类别之一，不允许�
 ### 10.2 异步任务、取消、外部登记与 FFI
 
 - **Direct vs Suspend 与拥有 `Task<T>`**：无挂起函数使用普通 Direct ABI；可能挂起的函数（显式 `effects(suspend)`、`resume(...)` 或可达 `task_yield()`）使用显式 SABI（`init`/`poll`/`request_cancel`/`poll_close`/`finish_destroy`）。同步入口、普通函数指针、裸 OS 线程 worker 与 FFI 回调不得直接进入 Suspend 图或隐式阻塞。无环子帧按并存区间静态布局；挂起递归环须使用显式间接存储，不隐式堆装箱。
-  - `task_create(worker, args...) -> TaskCreateError!Task<T>` 显式可失败创建拥有任务（分配失败清理已转交输入恰一次）；
-  - `task_poll(&mut task) -> TaskPollState!Poll<T>` 推进任务，`Ready(T)` 仅移出结果一次；
-  - `task_request_cancel(&mut task)` 幂等请求取消；
-  - `task_poll_close(&mut task) -> Poll<()>` 按创建序排空子帧与外部根；
+  - `task_create(worker, args...) -> Task<T>!TaskCreateError` 显式可失败创建拥有任务（分配失败清理已转交输入恰一次）；
+  - `task_poll(task~) -> Poll<T>!TaskPollState` 推进任务，`Ready(T)` 仅移出结果一次；
+  - `task_request_cancel(task~)` 幂等请求取消；
+  - `task_poll_close(task~) -> Poll<()>` 按创建序排空子帧与外部根；
   - `task_finish_destroy(give task)` 仅消费已达 `Closed` 的任务头（未 `Closed` 固定中止）。Direct 默认 `Drop` 仅在已证 `Closed` 或关闭必同步完成时合法。细则见 [`spec/task-owned-aggregates.md`](spec/task-owned-aggregates.md)。
 - **异常与 `PendingExit`**：不得先展开直接调用栈再声称其局部缓冲已移交异步 draining；发布给外部的地址必须位于稳定帧、稳定包或结构化同步作用域覆盖的存储内。Suspend 边界将 panic 转为 `PendingExit(Panic)`，与 `Error`/`Cancel` 共用确定性收口（主体异常优先，其次按创建序选择未观察子错误），清理期二次 panic 按固定策略进入 Faulted/abort。
 - **外部用户与登记对象**：全部外部使用者（callback、timer、waker、DMA、OS 登记）均纳入静止条件；`active == 0` 单独不证明未来无新回调，须取得提供者 no-future / drain 保证后方能回收。
   - **同线程登记**：`unsafe c_register(register, close, callback)` 产出 `Registration<F>`，`registration_valid` 只读观察，`registration_close(give owner)` 强关闭后销毁环境。
-  - **跨线程可轮询登记**：`unsafe c_register_async(register, request_close, poll_drain, callback)` 产出 `AsyncRegistration<F>`，绑定 `Open`/`Closing`/`Closed` 三态协议，经 `async_registration_request_close`、`async_registration_poll_close`（`Ready` 证明 `Closed`）与 `async_registration_finish_destroy` 守住回收边界；`FnMut`、`ClosedEnvironment`、`Transfer`、`SyncDrop` 与密封 `ThreadCallable` 各自独立核验。细则见 [`spec/threaded-foreign-registration.md`](spec/threaded-foreign-registration.md)。
-- **设备与 C FFI**：CPU release/acquire 不替代 DMA 映射与设备屏障。FFI 调用与登记必须位于 `unsafe` 块内；`provides(noescape(...))`、`provides(static_callbacks())` 与 `effects(ffi)` 均为显式 `unsafe` 承诺，不得跨界 unwind、`longjmp` 或挂起。`c_handle`（`c_null()`）、`c_wstr`（静态 UTF-16 NUL 终结只读指针）、`extern "C" fn(...) -> T` 与标量类型按目标 C ABI 传递。`unsafe c_with_callback(register, close, &mut f, body)` 在稳定栈槽上运行同步外部回调循环，关闭确保 no-future 后释放独占借用，无隐式堆分配。
+  - **跨线程可轮询登记**：`unsafe c_register_async(register, request_close, poll_drain, callback)` 产出 `AsyncRegistration<F>`，绑定 `Open`/`Closing`/`Closed` 三态协议，经 `async_registration_request_close`、`async_registration_poll_close`（`Ready` 证明 `Closed`）与 `async_registration_finish_destroy` 守住回收边界；`FnMut`、`ClosedEnvironment`、`Send`、`SyncDrop` 与密封 `ThreadCallable` 各自独立核验。细则见 [`spec/threaded-foreign-registration.md`](spec/threaded-foreign-registration.md)。
+- **设备与 C FFI**：CPU release/acquire 不替代 DMA 映射与设备屏障。FFI 调用、裸指针解引用/偏移与登记必须位于 `unsafe` 块内（裸指针规则见 [`spec/syntax.md`](spec/syntax.md)）；`provides(noescape(...))`、`provides(static_callbacks())` 与 `effects(ffi)` 均为显式 `unsafe` 承诺，不得跨界 unwind、`longjmp` 或挂起。`T^&`、`T~&`、`c_void^&`、`c_void~&`、`T^&?`（空指针 niche）、`c_handle`（`c_null()`）、`c_wstr`（静态 UTF-16 NUL 终结只读指针）、`extern "C" fn(...) -> T` 与标量类型按目标 C ABI 传递。`unsafe c_with_callback(register, close, f~, body)` 在稳定栈槽上运行同步外部回调循环，关闭确保 no-future 后释放独占借用，无隐式堆分配。
 
 ---
 

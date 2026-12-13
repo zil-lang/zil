@@ -22,15 +22,15 @@ fn store_push_pop_recovery_and_readonly_mut_borrow_execute_natively_on_dual_back
 enum ChanState { Init, Open, Closed }
 struct Channel { state: ChanState, id: i32 }
 
-fn require_open(ch: &Channel)
+fn require_open(ch: Channel^)
     contract { requires(state(ch, ChanState.Open)); effects(invalidates()); }
 {}
 
-fn require_closed(ch: &Channel)
+fn require_closed(ch: Channel^)
     contract { requires(state(ch, ChanState.Closed)); effects(invalidates()); }
 {}
 
-fn close_channel(ch: &mut Channel)
+fn close_channel(ch: Channel~)
     contract {
         requires(state(ch, ChanState.Open));
         provides(state(ch, ChanState.Closed));
@@ -65,10 +65,10 @@ fn push_open_with_oom_recovery(reserve_cap: i64) -> i32 {
     match store_push(s, incoming) {
         .err(returned) => {
             // OOM recovery: returned handle is still proved Open, and store still holds only Closed!
-            require_open(&returned)
+            require_open(returned^)
             match store_pop(s) {
                 .ok(prev) => {
-                    require_closed(&prev)
+                    require_closed(prev^)
                     if prev.id + returned.id == 30 {
                         return 0
                     }
@@ -102,7 +102,7 @@ fn push_open_with_oom_recovery(reserve_cap: i64) -> i32 {
                     }
                     match store_pop(s) {
                         .ok(last) => {
-                            require_closed(&last)
+                            require_closed(last^)
                             return last.id - 30
                         }
                         .err(_) => { return 11 }
@@ -128,9 +128,9 @@ fn push_pop_exact_open_and_readonly_borrow() -> i32 {
     match store_pop(s) {
         .ok(ch) => {
             var c = ch
-            require_open(&c)
-            close_channel(&mut c)
-            require_closed(&c)
+            require_open(c^)
+            close_channel(c~)
+            require_closed(c^)
             return 0
         }
         .err(_) => { return 15 }
@@ -185,13 +185,13 @@ fn main() -> i32 {
         r#"
 enum ChanState { Init, Open, Closed }
 struct Channel { state: ChanState }
-fn require_closed(ch: &Channel) contract { requires(state(ch, ChanState.Closed)); } {}
+fn require_closed(ch: Channel^) contract { requires(state(ch, ChanState.Closed)); } {}
 fn bad() {
     let s = store_new()
     match store_push(s, Channel { state: ChanState.Open }) {
         .ok(_) => {}
         .err(returned) => {
-            require_closed(&returned)
+            require_closed(returned^)
         }
     }
 }
@@ -211,12 +211,12 @@ fn main() -> i32 {
         r#"
 enum ChanState { Init, Open, Closed }
 struct Channel { state: ChanState }
-fn require_closed(ch: &Channel) contract { requires(state(ch, ChanState.Closed)); } {}
+fn require_closed(ch: Channel^) contract { requires(state(ch, ChanState.Closed)); } {}
 fn bad() {
     let s = store_new()
     match store_pop(s) {
         .ok(ch) => {
-            require_closed(&ch)
+            require_closed(ch^)
         }
         .err(_) => {}
     }
@@ -237,7 +237,7 @@ fn main() -> i32 {
         r#"
 enum ChanState { Init, Open, Closed }
 struct Channel { state: ChanState }
-fn require_open(ch: &Channel) contract { requires(state(ch, ChanState.Open)); } {}
+fn require_open(ch: Channel^) contract { requires(state(ch, ChanState.Open)); } {}
 fn bad() {
     let s = store_new()
     match store_push(s, Channel { state: ChanState.Open }) {
@@ -249,7 +249,7 @@ fn bad() {
         .err(_) => {}
     }
     match store_pop(s) {
-        .ok(ch) => { require_open(&ch) }
+        .ok(ch) => { require_open(ch^) }
         .err(_) => {}
     }
 }
@@ -269,10 +269,10 @@ fn main() -> i32 {
         r#"
 enum ChanState { Init, Open, Closed }
 struct Channel { state: ChanState }
-fn require_closed(ch: &Channel) contract { requires(state(ch, ChanState.Closed)); } {}
+fn require_closed(ch: Channel^) contract { requires(state(ch, ChanState.Closed)); } {}
 fn bad(s: Store<Channel>) {
     match store_pop(s) {
-        .ok(ch) => { require_closed(&ch) }
+        .ok(ch) => { require_closed(ch^) }
         .err(_) => {}
     }
 }
@@ -319,7 +319,7 @@ fn main() -> i32 {
         r#"
 enum ChanState { Init, Open, Closed }
 struct Channel { state: ChanState }
-fn require_open(ch: &Channel) contract { requires(state(ch, ChanState.Open)); } {}
+fn require_open(ch: Channel^) contract { requires(state(ch, ChanState.Open)); } {}
 fn bad() {
     let s = store_new()
     match store_push(s, Channel { state: ChanState.Open }) {
@@ -329,7 +329,7 @@ fn bad() {
     let b = store_at_mut(s, 0)
     b.state = ChanState.Closed
     match store_pop(s) {
-        .ok(ch) => { require_open(&ch) }
+        .ok(ch) => { require_open(ch^) }
         .err(_) => {}
     }
 }

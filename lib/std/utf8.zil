@@ -1,7 +1,7 @@
 // UTF-8 scalar validation. No allocation, normalization or grapheme segmentation.
 pub struct Bounds { pub first:i64; pub last:i64; pub count:i64; pub error:i64 }
 
-fn next(bytes:&[u8], at:i64)->i64 {
+fn next(bytes:[u8]^, at:i64)->i64 {
     let first=i64(bytes[at])
     if first<128 { return at+1 }
     var width:i64=0
@@ -25,7 +25,7 @@ fn next(bytes:&[u8], at:i64)->i64 {
 
 // Scan the ENTIRE input even if both requested boundaries are already found.
 // error reports the first byte of the malformed scalar; -1 means valid UTF-8.
-pub fn locate(bytes:&[u8], begin:i64, end:i64)->Bounds {
+pub fn locate(bytes:[u8]^, begin:i64, end:i64)->Bounds {
     var first:i64=-1
     var last:i64=-1
     var count:i64=0
@@ -45,7 +45,7 @@ pub fn locate(bytes:&[u8], begin:i64, end:i64)->Bounds {
 
 // Explicit UTF-8 scalar cursor. status: 0=end, 1=value, 2=invalid position/input.
 pub struct Scalar { pub status:i32; pub value:i32; pub next:i64 }
-pub fn decode(bytes:&[u8], at:i64)->Scalar {
+pub fn decode(bytes:[u8]^, at:i64)->Scalar {
     if at<0 || at>bytes.len() { return Scalar{status:2,value:0,next:at} }
     if at==bytes.len() { return Scalar{status:0,value:0,next:at} }
     let end=next(bytes,at)
@@ -71,7 +71,7 @@ pub fn encoded_len(value:i32)->i64 {
 
 // Returns written bytes, -1 for a non-scalar or -2 for insufficient output.
 // Both failures leave every output byte unchanged.
-pub fn encode(value:i32, output:&mut [u8])->i64 {
+pub fn encode(value:i32, output:[u8]~)->i64 {
     let width=encoded_len(value)
     if width==0 { return -1 }
     if output.len()<width { return -2 }

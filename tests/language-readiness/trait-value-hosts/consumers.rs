@@ -19,7 +19,7 @@ impl Equal for bool {fn same(self:&Self,other:&Self)->bool{return *self==*other}
 "#;
 const QUERIES: &str = r#"
 import keys;
-pub fn score<T:keys.HashKey+keys.Equal>(a:&T,b:&T)->i64{
+pub fn score<T:keys.HashKey+keys.Equal>(a:T^,b:T^)->i64{
     if a.same(b){return a.doubled()}return 0
 }
 "#;
@@ -218,7 +218,7 @@ fn same_spelled_scalar_traits_keep_distinct_actual_providers() {
         }
     }
     let wrong =
-        "pub trait Key{fn hash(self:&Self)->i64;}pub fn read<T:Key>(v:&T)->i64{return v.hash()}";
+        "pub trait Key{fn hash(self:Self^)->i64;}pub fn read<T:Key>(v:T^)->i64{return v.hash()}";
     let report = compile_project(
         &project(&[("main", main), ("left", wrong), ("right", &right)]),
         &CompileOptions::default(),
@@ -233,7 +233,7 @@ fn same_spelled_scalar_traits_keep_distinct_actual_providers() {
 
 #[test]
 fn scalar_impls_keep_orphan_signature_duplicate_and_unused_definition_checks() {
-    let api = "pub trait Key{fn hash(self:&Self)->i64;}";
+    let api = "pub trait Key{fn hash(self:Self^)->i64;}";
     let orphan =
         "import api;impl api.Key for i64{fn hash(self:&Self)->i64{return *self}}fn main(){}";
     let report = compile_project(

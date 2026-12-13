@@ -24,7 +24,7 @@ struct Channel {
     tag: i32,
 }
 
-fn open(ch: &mut Channel)
+fn open(ch: Channel~)
     contract {
         requires(state(ch, ChanState.Init));
         provides(state(ch, ChanState.Open));
@@ -34,7 +34,7 @@ fn open(ch: &mut Channel)
     ch.state = ChanState.Open
 }
 
-fn send(ch: &mut Channel, byte: i32)
+fn send(ch: Channel~, byte: i32)
     contract {
         requires(state(ch, ChanState.Open));
         provides(state(ch, ChanState.Open));
@@ -44,7 +44,7 @@ fn send(ch: &mut Channel, byte: i32)
     unsafe { putchar(byte) }
 }
 
-fn bump_counter(ch: &mut Channel)
+fn bump_counter(ch: Channel~)
     contract {
         effects(invalidates(ch.counter));
     }
@@ -52,7 +52,7 @@ fn bump_counter(ch: &mut Channel)
     ch.counter = ch.counter + 1
 }
 
-fn reset_all(ch: &mut Channel)
+fn reset_all(ch: Channel~)
     contract {
         effects(invalidates(ch));
     }
@@ -61,7 +61,7 @@ fn reset_all(ch: &mut Channel)
     ch.tag = 42
 }
 
-fn reconnect(ch: &mut Channel)
+fn reconnect(ch: Channel~)
     contract {
         requires(state(ch, ChanState.Open));
         provides(state(ch, ChanState.Open));
@@ -72,7 +72,7 @@ fn reconnect(ch: &mut Channel)
     ch.state = ChanState.Open
 }
 
-fn read_tag(ch: &Channel) -> i32
+fn read_tag(ch: Channel^) -> i32
     contract {
         effects(invalidates());
     }
@@ -82,16 +82,16 @@ fn read_tag(ch: &Channel) -> i32
 
 fn main() -> i32 {
     var ch = Channel { state: ChanState.Init, counter: 0, tag: 7 }
-    open(&mut ch)
+    open(ch~)
     // Projection-scoped invalidation on `ch.counter` preserves `ch.state == Open`!
-    bump_counter(&mut ch)
-    send(&mut ch, 65)
+    bump_counter(ch~)
+    send(ch~, 65)
     // Explicit history rollback `effects(rollback(ch))` permits Open -> Closed -> Open.
-    reconnect(&mut ch)
-    send(&mut ch, 66)
+    reconnect(ch~)
+    send(ch~, 66)
     // Hierarchical upper bound `effects(invalidates(ch))` covers all subfields.
-    reset_all(&mut ch)
-    let t = read_tag(&ch)
+    reset_all(ch~)
+    let t = read_tag(ch^)
     if t == 42 {
         return 0
     }
@@ -116,12 +116,12 @@ fn projection_invalidation_and_rollback_violations_are_rejected() {
         r#"
 enum ChanState { Init, Open, Closed }
 struct Channel { state: ChanState, counter: i32, tag: i32 }
-fn bad(ch: &mut Channel) contract { effects(invalidates(ch.counter)); } {
+fn bad(ch: Channel~) contract { effects(invalidates(ch.counter)); } {
     ch.tag = 99
 }
 fn main() -> i32 {
     var ch = Channel { state: ChanState.Init, counter: 0, tag: 0 }
-    bad(&mut ch)
+    bad(ch~)
     return 0
 }
 "#,
@@ -135,12 +135,12 @@ fn main() -> i32 {
         "empty_invalidation_upper_bound_rejects_mutation",
         r#"
 struct Boxed { x: i32 }
-fn bad(b: &mut Boxed) contract { effects(invalidates()); } {
+fn bad(b: Boxed~) contract { effects(invalidates()); } {
     b.x = 1
 }
 fn main() -> i32 {
     var b = Boxed { x: 0 }
-    bad(&mut b)
+    bad(b~)
     return 0
 }
 "#,
@@ -155,7 +155,7 @@ fn main() -> i32 {
         r#"
 enum ChanState { Init, Open, Closed }
 struct Channel { state: ChanState }
-fn sneaky_reset(ch: &mut Channel)
+fn sneaky_reset(ch: Channel~)
     contract {
         requires(state(ch, ChanState.Open));
         provides(state(ch, ChanState.Open));
@@ -166,7 +166,7 @@ fn sneaky_reset(ch: &mut Channel)
 }
 fn main() -> i32 {
     var ch = Channel { state: ChanState.Open }
-    sneaky_reset(&mut ch)
+    sneaky_reset(ch~)
     return 0
 }
 "#,
@@ -180,15 +180,15 @@ fn main() -> i32 {
         "uncontracted_callee_violates_empty_invalidation_upper_bound",
         r#"
 struct Boxed { x: i32 }
-fn unknown_mut(b: &mut Boxed) {
+fn unknown_mut(b: Boxed~) {
     b.x = 42
 }
-fn bad(b: &mut Boxed) contract { effects(invalidates()); } {
+fn bad(b: Boxed~) contract { effects(invalidates()); } {
     unknown_mut(b)
 }
 fn main() -> i32 {
     var b = Boxed { x: 0 }
-    bad(&mut b)
+    bad(b~)
     return 0
 }
 "#,
@@ -202,7 +202,7 @@ fn main() -> i32 {
         "unknown_field_in_invalidates_rejected",
         r#"
 struct Boxed { x: i32 }
-fn bad(b: &mut Boxed) contract { effects(invalidates(b.nonexistent)); } {}
+fn bad(b: Boxed~) contract { effects(invalidates(b.nonexistent)); } {}
 fn main() -> i32 { return 0 }
 "#,
         ResultCategory::SafeReject,
@@ -347,23 +347,23 @@ fn unified_call_effects_and_apart_desc_execute_natively_on_dual_backends() {
 struct Pair { a: i32, b: i32 }
 
 trait Reader {
-    fn read(self: &Self) -> i32;
+    fn read(self: Self^) -> i32;
 }
 
 impl Reader for Pair {
-    fn read(self: &Self) -> i32 {
+    fn read(self: Self^) -> i32 {
         return self.a + self.b
     }
 }
 
-fn read_via_closure(p: &Pair) -> i32
+fn read_via_closure(p: Pair^) -> i32
     contract { effects(invalidates()); }
 {
     let f = () -> i32 => p.a + p.b
     return f()
 }
 
-fn read_via_dyn(r: &OwnedDyn<dyn Reader>) -> i32
+fn read_via_dyn(r: OwnedDyn<dyn Reader>^) -> i32
     contract { effects(invalidates()); }
 {
     return r.read()
@@ -381,12 +381,12 @@ fn push_apart_store(a: Store<i64>, b: Store<i64>) -> i64
 
 fn main() -> i32 {
     var p = Pair { a: 10, b: 32 }
-    let c = read_via_closure(&p)
+    let c = read_via_closure(p^)
     var d1: i32 = 0
     match owned_dyn::<dyn Reader>(Pair { a: 10, b: 32 }) {
         .err(_) => { return 89 }
         .ok(owner) => {
-            d1 = read_via_dyn(&owner)
+            d1 = read_via_dyn(owner^)
         }
     }
     let s1: Store<i64> = store_new()
@@ -418,7 +418,7 @@ fn unified_call_effects_closure_dynslot_and_desc_alias_are_rejected() {
         "closure_mut_capture_violates_empty_invalidates",
         r#"
 struct Pair { a: i32, b: i32 }
-fn bad(p: &mut Pair) contract { effects(invalidates()); } {
+fn bad(p: Pair~) contract { effects(invalidates()); } {
     var f = () -> i32 => {
         p.a = 1
         return p.a
@@ -427,7 +427,7 @@ fn bad(p: &mut Pair) contract { effects(invalidates()); } {
 }
 fn main() -> i32 {
     var p = Pair { a: 0, b: 0 }
-    bad(&mut p)
+    bad(p~)
     return 0
 }
 "#,
@@ -442,7 +442,7 @@ fn main() -> i32 {
         r#"
 enum ChanState { Init, Open, Closed }
 struct Channel { state: ChanState }
-fn sneaky(ch: &mut Channel)
+fn sneaky(ch: Channel~)
     contract {
         requires(state(ch, ChanState.Open));
         provides(state(ch, ChanState.Open));
@@ -457,7 +457,7 @@ fn sneaky(ch: &mut Channel)
 }
 fn main() -> i32 {
     var ch = Channel { state: ChanState.Open }
-    sneaky(&mut ch)
+    sneaky(ch~)
     return 0
 }
 "#,
@@ -472,15 +472,15 @@ fn main() -> i32 {
         r#"
 struct Counter { n: i32 }
 trait Mutator {
-    fn bump(self: &mut Self) -> i32;
+    fn bump(self: Self~) -> i32;
 }
 impl Mutator for Counter {
-    fn bump(self: &mut Self) -> i32 {
+    fn bump(self: Self~) -> i32 {
         self.n = self.n + 1
         return self.n
     }
 }
-fn bad(m: &mut OwnedDyn<dyn Mutator>) contract { effects(invalidates()); } {
+fn bad(m: OwnedDyn<dyn Mutator>~) contract { effects(invalidates()); } {
     let _ = m.bump()
 }
 fn main() -> i32 {
@@ -488,7 +488,7 @@ fn main() -> i32 {
         .err(_) => { return 1 }
         .ok(c) => {
             var mc = c
-            bad(&mut mc)
+            bad(mc~)
         }
     }
     return 0
@@ -505,19 +505,19 @@ fn main() -> i32 {
         "dynslot_borrowed_provider_mut_param_violates_empty_invalidates",
         r#"
 struct Pair { a: i32, b: i32 }
-struct Context<life a> { leaf: &'a mut Pair }
-struct Provider<life a> { target: &'a mut Pair }
+struct Context<@a> { leaf: Pair~a }
+struct Provider<@a> { target: Pair~a }
 trait Mutator {
-    fn bump(self: &mut Self) -> i32;
+    fn bump(self: Self~) -> i32;
 }
-impl<life a> Mutator for Provider<'a> {
-    fn bump(self: &mut Self) -> i32 {
+impl<@a> Mutator for Provider<@a> {
+    fn bump(self: Self~) -> i32 {
         self.target.a = self.target.a + 1
         return self.target.a
     }
 }
-fn bad<life a>(p: &'a mut Pair) contract { effects(invalidates()); } {
-    match owned_dyn::<dyn Mutator, Context<'a>>(Provider::<'a> { target: p }) {
+fn bad<@a>(p: Pair~a) contract { effects(invalidates()); } {
+    match owned_dyn::<dyn Mutator, Context<@a>>(Provider::<@a> { target: p }) {
         .err(_) => {}
         .ok(m) => {
             var mm = m
@@ -527,7 +527,7 @@ fn bad<life a>(p: &'a mut Pair) contract { effects(invalidates()); } {
 }
 fn main() -> i32 {
     var p = Pair { a: 0, b: 0 }
-    bad(&mut p)
+    bad(p~)
     return 0
 }
 "#,
@@ -543,25 +543,25 @@ fn main() -> i32 {
         r#"
 enum ChanState { Init, Open, Closed }
 struct Channel { state: ChanState }
-struct Context<life a> { leaf: &'a mut Channel }
-struct ChanProvider<life a> { target: &'a mut Channel }
+struct Context<@a> { leaf: Channel~a }
+struct ChanProvider<@a> { target: Channel~a }
 trait Mutator {
-    fn flip(self: &mut Self) -> i32;
+    fn flip(self: Self~) -> i32;
 }
-impl<life a> Mutator for ChanProvider<'a> {
-    fn flip(self: &mut Self) -> i32 {
+impl<@a> Mutator for ChanProvider<@a> {
+    fn flip(self: Self~) -> i32 {
         self.target.state = ChanState.Closed
         self.target.state = ChanState.Open
         return 0
     }
 }
-fn bad<life a>(ch: &'a mut Channel)
+fn bad<@a>(ch: Channel~a)
     contract {
         requires(state(ch, ChanState.Open));
         provides(state(ch, ChanState.Open));
     }
 {
-    match owned_dyn::<dyn Mutator, Context<'a>>(ChanProvider::<'a> { target: ch }) {
+    match owned_dyn::<dyn Mutator, Context<@a>>(ChanProvider::<@a> { target: ch }) {
         .err(_) => {}
         .ok(m) => {
             var mm = m
@@ -571,7 +571,7 @@ fn bad<life a>(ch: &'a mut Channel)
 }
 fn main() -> i32 {
     var ch = Channel { state: ChanState.Open }
-    bad(&mut ch)
+    bad(ch~)
     return 0
 }
 "#,
@@ -1157,24 +1157,24 @@ fn preconstructed_aggregate_mut_cap_controls_execute_natively_on_dual_backends()
     let dir = temp_dir("entry-aggregate-mut-cap-native");
     let src = r#"
 struct Pair { a: i32, b: i32 }
-struct ReadContext<life a> { ptr: &'a Pair, tag: i32 }
-struct MutContext<life a> { ptr: &'a mut Pair, tag: i32 }
+struct ReadContext<@a> { ptr: Pair^a, tag: i32 }
+struct MutContext<@a> { ptr: Pair~a, tag: i32 }
 
-fn inspect_readonly<life a>(rc: ReadContext<'a>) -> i32 {
+fn inspect_readonly<@a>(rc: ReadContext<@a>) -> i32 {
     return rc.ptr.a + rc.tag
 }
 
-fn read_only_ok<life a>(rc: ReadContext<'a>) -> i32
+fn read_only_ok<@a>(rc: ReadContext<@a>) -> i32
     contract { effects(invalidates()); }
 {
     return inspect_readonly(rc)
 }
 
-fn change<life a>(c: MutContext<'a>) {
+fn change<@a>(c: MutContext<@a>) {
     c.ptr.a = c.ptr.a + c.tag
 }
 
-fn precise_projection_ok<life a>(c: MutContext<'a>)
+fn precise_projection_ok<@a>(c: MutContext<@a>)
     contract { effects(invalidates(c.ptr)); }
 {
     change(c)
@@ -1182,8 +1182,8 @@ fn precise_projection_ok<life a>(c: MutContext<'a>)
 
 fn main() -> i32 {
     var p = Pair { a: 10, b: 20 }
-    let r = read_only_ok(ReadContext { ptr: &p, tag: 5 })
-    precise_projection_ok(MutContext { ptr: &mut p, tag: 32 })
+    let r = read_only_ok(ReadContext { ptr: p^, tag: 5 })
+    precise_projection_ok(MutContext { ptr: p~, tag: 32 })
     if r == 15 && p.a == 42 && p.b == 20 {
         return 0
     }
@@ -1208,14 +1208,14 @@ fn preconstructed_aggregate_mut_cap_violations_are_rejected() {
         "preconstructed_context_direct_call_violates_empty_invalidates",
         r#"
 struct Pair { a: i32 }
-struct Context<life a> { ptr: &'a mut Pair, tag: i32 }
-fn change<life a>(c: Context<'a>) { c.ptr.a = 1 }
-fn bad<life a>(c: Context<'a>) contract { effects(invalidates()); } {
+struct Context<@a> { ptr: Pair~a, tag: i32 }
+fn change<@a>(c: Context<@a>) { c.ptr.a = 1 }
+fn bad<@a>(c: Context<@a>) contract { effects(invalidates()); } {
     change(c)
 }
 fn main() -> i32 {
     var p = Pair { a: 0 }
-    bad(Context { ptr: &mut p, tag: 7 })
+    bad(Context { ptr: p~, tag: 7 })
     return 0
 }
 "#,
@@ -1229,14 +1229,14 @@ fn main() -> i32 {
         "preconstructed_context_direct_call_violates_disjoint_tag_invalidates",
         r#"
 struct Pair { a: i32 }
-struct Context<life a> { ptr: &'a mut Pair, tag: i32 }
-fn change<life a>(c: Context<'a>) { c.ptr.a = 1 }
-fn bad<life a>(c: Context<'a>) contract { effects(invalidates(c.tag)); } {
+struct Context<@a> { ptr: Pair~a, tag: i32 }
+fn change<@a>(c: Context<@a>) { c.ptr.a = 1 }
+fn bad<@a>(c: Context<@a>) contract { effects(invalidates(c.tag)); } {
     change(c)
 }
 fn main() -> i32 {
     var p = Pair { a: 0 }
-    bad(Context { ptr: &mut p, tag: 7 })
+    bad(Context { ptr: p~, tag: 7 })
     return 0
 }
 "#,
@@ -1251,8 +1251,8 @@ fn main() -> i32 {
         "preconstructed_context_closure_capture_violates_empty_invalidates",
         r#"
 struct Pair { a: i32 }
-struct Context<life a> { ptr: &'a mut Pair, tag: i32 }
-fn bad<life a>(c: Context<'a>) contract { effects(invalidates()); } {
+struct Context<@a> { ptr: Pair~a, tag: i32 }
+fn bad<@a>(c: Context<@a>) contract { effects(invalidates()); } {
     let p = c.ptr
     var f = () -> i32 => {
         p.a = 1
@@ -1262,7 +1262,7 @@ fn bad<life a>(c: Context<'a>) contract { effects(invalidates()); } {
 }
 fn main() -> i32 {
     var p = Pair { a: 0 }
-    bad(Context { ptr: &mut p, tag: 7 })
+    bad(Context { ptr: p~, tag: 7 })
     return 0
 }
 "#,
@@ -1277,18 +1277,18 @@ fn main() -> i32 {
         "preconstructed_context_dyn_provider_violates_empty_invalidates",
         r#"
 struct Pair { a: i32 }
-struct Context<life a> { ptr: &'a mut Pair, tag: i32 }
+struct Context<@a> { ptr: Pair~a, tag: i32 }
 trait Mutator {
-    fn bump(self: &mut Self) -> i32;
+    fn bump(self: Self~) -> i32;
 }
-impl<life a> Mutator for Context<'a> {
-    fn bump(self: &mut Self) -> i32 {
+impl<@a> Mutator for Context<@a> {
+    fn bump(self: Self~) -> i32 {
         self.ptr.a = self.ptr.a + 1
         return self.ptr.a
     }
 }
-fn bad<life a>(c: Context<'a>) contract { effects(invalidates()); } {
-    match owned_dyn::<dyn Mutator, Context<'a>>(c) {
+fn bad<@a>(c: Context<@a>) contract { effects(invalidates()); } {
+    match owned_dyn::<dyn Mutator, Context<@a>>(c) {
         .err(_) => {}
         .ok(m) => {
             var mm = m
@@ -1298,7 +1298,7 @@ fn bad<life a>(c: Context<'a>) contract { effects(invalidates()); } {
 }
 fn main() -> i32 {
     var p = Pair { a: 0 }
-    bad(Context { ptr: &mut p, tag: 7 })
+    bad(Context { ptr: p~, tag: 7 })
     return 0
 }
 "#,
@@ -1509,17 +1509,17 @@ fn complete_type_graph_dyn_desc_and_readonly_controls_checked() {
 package StoreWriter { manages target: Store<i64>; }
 
 trait Reader {
-    fn read(self: &Self) -> i64;
+    fn read(self: Self^) -> i64;
 }
 
 impl Reader for StoreWriter {
-    fn read(self: &Self) -> i64 {
+    fn read(self: Self^) -> i64 {
         store_push(self.target, 1)
         return store_len(self.target)
     }
 }
 
-fn bad(r: &OwnedDyn<dyn Reader>) -> i64
+fn bad(r: OwnedDyn<dyn Reader>^) -> i64
     contract { effects(invalidates()); }
 {
     return r.read()
@@ -1531,7 +1531,7 @@ fn main() -> i32 {
     match owned_dyn::<dyn Reader>(StoreWriter { target: give s }) {
         .err(_) => { return 2 }
         .ok(owner) => {
-            let _ = bad(&owner)
+            let _ = bad(owner^)
         }
     }
     return 0
@@ -1549,11 +1549,11 @@ fn main() -> i32 {
         r#"
 package DescBox { manages s: Store<i64>; pub tag: i32; }
 
-fn touch_store(b: &DescBox) {
+fn touch_store(b: DescBox^) {
     store_push(b.s, 7)
 }
 
-fn bad(b: &DescBox)
+fn bad(b: DescBox^)
     contract { effects(invalidates()); }
 {
     touch_store(b)
@@ -1563,7 +1563,7 @@ fn main() -> i32 {
     let s: Store<i64> = store_new()
     if !store_reserve(s, 2) { return 1 }
     let box_val = DescBox { s: give s, tag: 3 }
-    bad(&box_val)
+    bad(box_val^)
     return 0
 }
 "#,
@@ -1579,26 +1579,26 @@ struct PureBox { x: i64 }
 package DescBox { manages s: Store<i64>; pub tag: i32; }
 
 trait PureReader {
-    fn read(self: &Self) -> i64;
+    fn read(self: Self^) -> i64;
 }
 
 impl PureReader for PureBox {
-    fn read(self: &Self) -> i64 {
+    fn read(self: Self^) -> i64 {
         return self.x
     }
 }
 
-fn read_pure_dyn(r: &OwnedDyn<dyn PureReader>) -> i64
+fn read_pure_dyn(r: OwnedDyn<dyn PureReader>^) -> i64
     contract { effects(invalidates()); }
 {
     return r.read()
 }
 
-fn push_via_box(b: &DescBox) {
+fn push_via_box(b: DescBox^) {
     store_push(b.s, 42)
 }
 
-fn precise_desc_box_projection(b: &DescBox)
+fn precise_desc_box_projection(b: DescBox^)
     contract { effects(invalidates(b.s)); }
 {
     push_via_box(b)
@@ -1609,13 +1609,13 @@ fn main() -> i32 {
     match owned_dyn::<dyn PureReader>(PureBox { x: 10 }) {
         .err(_) => { return 90 }
         .ok(owner) => {
-            got = read_pure_dyn(&owner)
+            got = read_pure_dyn(owner^)
         }
     }
     let s: Store<i64> = store_new()
     if !store_reserve(s, 2) { return 91 }
     let b = DescBox { s: give s, tag: 5 }
-    precise_desc_box_projection(&b)
+    precise_desc_box_projection(b^)
     if got == 10 && store_len(b.s) == 1 && b.tag == 5 {
         return 0
     }

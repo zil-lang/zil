@@ -1,4 +1,4 @@
 pub struct Value{pub number:i32}
-pub fn worker<life worker_bound>(pointer:&'worker_bound Value)->&'worker_bound Value{
+pub fn worker<@worker_bound>(pointer:Value^worker_bound)->Value^worker_bound{
  return pointer
 }

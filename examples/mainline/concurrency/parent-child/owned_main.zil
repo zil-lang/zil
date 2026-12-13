@@ -1,7 +1,7 @@
 import worker
 import component
 import observer
-fn main()->void!i32 {
+fn main()->i32!void {
     let mode=observer.mode()
     let payload=observer.payload()
     let body=component.prepare(mode)

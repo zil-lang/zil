@@ -10,19 +10,19 @@ fn worker(give token:Token)->i32 {
         Packet.Item(value)=>{return value.code;}
     }
 }
-fn drive(task:&mut Task<i32>)->TaskPollState!i32 {
-    match task_poll(task)? {
+fn drive(task:Task<i32>~)->i32!TaskPollState {
+    match task_poll(task)! {
         std.task.Poll.Pending()=>{unsafe{putchar(80);}return 0;},
         std.task.Poll.Ready(value)=>{unsafe{putchar(82);}return value;}
     }
 }
-fn main()->TaskCreateError!i32 {
+fn main()->i32!TaskCreateError {
     let input=Token{code:65};
-    var task=task_create(worker,give input)?;
-    drive(&mut task);
-    drive(&mut task);
-    task_request_cancel(&mut task);
-    task_poll_close(&mut task);
+    var task=task_create(worker,give input)!;
+    drive(task~);
+    drive(task~);
+    task_request_cancel(task~);
+    task_poll_close(task~);
     task_finish_destroy(give task);
     return 0;
 }

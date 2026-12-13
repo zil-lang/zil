@@ -1,8 +1,8 @@
 resource Token{value:i32}
 fn consume(give token:Token){}
-fn make(give token:Token)->impl FnOnce(&[u8])->&[u8]{
+fn make(give token:Token)->impl FnOnce([u8]^)->[u8]^{
  let text="abc"
- return move(ignored:&[u8])=>{let size=ignored.len();consume(give token);return text}
+ return move(ignored:[u8]^)=>{let size=ignored.len();consume(give token);return text}
 }
 fn main()->i32{
  let f=make(Token{value:1})

@@ -15,22 +15,22 @@ fn is_ascii_alpha(b: u8) -> bool {
     return (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
 }
 
-fn has_drive_prefix(path: &[u8]) -> bool {
+fn has_drive_prefix(path: [u8]^) -> bool {
     return path.len() >= 2 && is_ascii_alpha(path[0]) && path[1] == 58u8
 }
 
-fn is_unc_prefix(path: &[u8]) -> bool {
+fn is_unc_prefix(path: [u8]^) -> bool {
     return path.len() >= 3 && is_sep(path[0]) && is_sep(path[1]) && !is_sep(path[2])
 }
 
-fn is_absolute(path: &[u8]) -> bool {
+fn is_absolute(path: [u8]^) -> bool {
     if path.len() == 0 { return false }
     if is_sep(path[0]) { return true }
     if has_drive_prefix(path) { return true }
     return false
 }
 
-fn copy_bytes(src: &[u8]) -> io.Error!ByteBuffer contract { result(create) } {
+fn copy_bytes(src: [u8]^) -> ByteBuffer!io.Error contract { result(create) } {
     let out = bytes_new()
     if !bytes_reserve(out, src.len()) { return io.Error.Allocation }
     var at: i64 = 0
@@ -41,13 +41,13 @@ fn copy_bytes(src: &[u8]) -> io.Error!ByteBuffer contract { result(create) } {
     return give out
 }
 
-fn seg_is_dotdot(path: &[u8], seg: Segment) -> bool {
+fn seg_is_dotdot(path: [u8]^, seg: Segment) -> bool {
     return seg.end - seg.start == 2 && path[seg.start] == 46u8 && path[seg.start + 1] == 46u8
 }
 
 // Joins base and child with a single '/' separator.
 // An absolute child replaces base; empty inputs return the other side.
-pub fn join(base: &[u8], child: &[u8]) -> io.Error!ByteBuffer contract { result(create) } {
+pub fn join(base: [u8]^, child: [u8]^) -> ByteBuffer!io.Error contract { result(create) } {
     if is_absolute(child) { return copy_bytes(child) }
     if base.len() == 0 { return copy_bytes(child) }
     if child.len() == 0 { return copy_bytes(base) }
@@ -79,56 +79,56 @@ pub fn join(base: &[u8], child: &[u8]) -> io.Error!ByteBuffer contract { result(
 
 // Returns the last non-empty path component after stripping trailing '/' and '\',
 // or an empty slice for "/", "\", "C:\", "C:", or "".
-pub fn file_name(path: &[u8]) -> &[u8] {
+pub fn file_name(path: [u8]^) -> [u8]^ {
     var min_start: i64 = 0
     if has_drive_prefix(path) { min_start = 2 }
     var end = path.len()
     while end > min_start && is_sep(path[end - 1]) { end -= 1 }
-    if end <= min_start { return &path[0..0] }
+    if end <= min_start { return path[0..0]^ }
     var start = end
     while start > min_start && !is_sep(path[start - 1]) { start -= 1 }
-    return &path[start..end]
+    return path[start..end]^
 }
 
 // Returns the parent directory slice: "/" for "/foo", "C:\" for "C:\foo", "" for "foo", "/", or "C:\".
-pub fn parent(path: &[u8]) -> &[u8] {
+pub fn parent(path: [u8]^) -> [u8]^ {
     var min_start: i64 = 0
     if has_drive_prefix(path) { min_start = 2 }
     var end = path.len()
     while end > min_start && is_sep(path[end - 1]) { end -= 1 }
-    if end <= min_start { return &path[0..0] }
+    if end <= min_start { return path[0..0]^ }
     var cut = end
     while cut > min_start && !is_sep(path[cut - 1]) { cut -= 1 }
     if cut <= min_start {
         if min_start > 0 {
-            return &path[0..min_start]
+            return path[0..min_start]^
         }
-        return &path[0..0]
+        return path[0..0]^
     }
     var parent_end = cut
     while parent_end > min_start + 1 && is_sep(path[parent_end - 1]) { parent_end -= 1 }
-    return &path[0..parent_end]
+    return path[0..parent_end]^
 }
 
 // Returns the extension after the last '.' in file_name, excluding leading dot files
 // such as ".gitignore".
-pub fn extension(path: &[u8]) -> &[u8] {
+pub fn extension(path: [u8]^) -> [u8]^ {
     let name = file_name(path)
-    if name.len() <= 1 { return &name[0..0] }
+    if name.len() <= 1 { return name[0..0]^ }
     var at = name.len() - 1
     while at > 0 {
         if name[at] == 46u8 {
-            return &name[at + 1..name.len()]
+            return name[at + 1..name.len()]^
         }
         at -= 1
     }
-    return &name[0..0]
+    return name[0..0]^
 }
 
 // Collapses repeated '/' and '\', resolves '.' segments, and resolves safe '..'
 // segments (clamping at root/drive-root for absolute paths and preserving leading '..'
 // for relative paths).
-pub fn normalize(path: &[u8]) -> io.Error!ByteBuffer contract { result(create) } {
+pub fn normalize(path: [u8]^) -> ByteBuffer!io.Error contract { result(create) } {
     if path.len() == 0 {
         let empty = bytes_new()
         return give empty
@@ -162,7 +162,7 @@ pub fn normalize(path: &[u8]) -> io.Error!ByteBuffer contract { result(create) }
         } else if seg_len == 2 && path[start] == 46u8 && path[start + 1] == 46u8 {
             let depth = store_len(stack)
             if depth > 0 {
-                let top = *store_at(stack, depth - 1)
+                let top = store_at(stack, depth - 1).*
                 if seg_is_dotdot(path, top) {
                     match store.push_growing(stack, seg) {
                         .err(_) => { return io.Error.Allocation },
@@ -227,7 +227,7 @@ pub fn normalize(path: &[u8]) -> io.Error!ByteBuffer contract { result(create) }
             if total == 9223372036854775807 { return io.Error.Capacity }
             total += 1
         }
-        let seg = *store_at(stack, idx)
+        let seg = store_at(stack, idx).*
         let len = seg.end - seg.start
         if total > 9223372036854775807 - len { return io.Error.Capacity }
         total += len
@@ -253,7 +253,7 @@ pub fn normalize(path: &[u8]) -> io.Error!ByteBuffer contract { result(create) }
         if idx > 0 {
             if !bytes_push(out, 47u8) { return io.Error.InvalidResult }
         }
-        let seg = *store_at(stack, idx)
+        let seg = store_at(stack, idx).*
         var pos = seg.start
         while pos < seg.end {
             if !bytes_push(out, path[pos]) { return io.Error.InvalidResult }

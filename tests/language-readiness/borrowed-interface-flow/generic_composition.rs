@@ -1,7 +1,7 @@
 //! Ordinary lending helpers retain independent type and life binders.
 use super::*;
 
-const HELPER: &str = "import api;pub fn next_tagged<life a,I:api.LendingIterator+api.Tag,T:Copy>(cursor:&'a mut I,tag:T)->Option<&'a I.Item>{let kind=cursor.tag();let copied=tag;let again=tag;return cursor.next()}";
+const HELPER: &str = "import api;pub fn next_tagged<@a,I:api.LendingIterator+api.Tag,T:Copy>(cursor:I~a,tag:T)->Option<I.Item^a>{let kind=cursor.tag();let copied=tag;let again=tag;return cursor.next()}";
 
 fn declarations() -> (String, String) {
     let api = format!("{API}\npub trait Tag{{fn tag(self:&Self)->i32;}}");
@@ -97,7 +97,7 @@ fn ordinary_extra_copy_binder_and_multiple_nominal_bounds() {
 
 #[test]
 fn unused_composed_helper_cannot_merge_distinct_life_sources() {
-    let helper = "import api;pub fn next_tagged<life a,life b,I:api.LendingIterator+api.Tag,T:Copy>(cursor:&'b mut I,tag:T,wrong:&'a I.Item)->Option<&'a I.Item>{return cursor.next()}";
+    let helper = "import api;pub fn next_tagged<@a,@b,I:api.LendingIterator+api.Tag,T:Copy>(cursor:I~b,tag:T,wrong:I.Item^a)->Option<I.Item^a>{return cursor.next()}";
     let good = composition(HELPER, "fn main(){}");
     assert_eq!(good.status, ResultCategory::Success, "{}", good.to_json());
     let report = composition(helper, "fn main(){}");
@@ -173,8 +173,8 @@ fn composed_helper_requires_every_definition_and_instance_bound() {
     );
     assert_eq!(report.phase, Phase::Expand, "{}", report.to_json());
     let ambiguous = api.replace(
-        "fn tag(self:&Self)->i32;",
-        "fn tag(self:&Self)->i32;fn next<life x>(self:&'x mut Self)->Option<&'x i32>;",
+        "fn tag(self:Self^)->i32;",
+        "fn tag(self:Self^)->i32;fn next<@x>(self:Self~x)->Option<i32^x>;",
     );
     let report = source_report("fn main(){}", &ambiguous, &cursor, HELPER, OTHER);
     assert_eq!(

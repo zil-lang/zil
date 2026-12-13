@@ -11,10 +11,10 @@ pub fn observer() -> impl Fn() -> i32 {
     return move () => { return child() }
 }
 
-pub fn active(label: i32) -> impl FnMut(&mut [u8]) -> i32 {
+pub fn active(label: i32) -> impl FnMut([u8]~) -> i32 {
     let items: Store<Item> = store_new()
     let bag = Bag { items: give items, side: Ticket { code: label + 32 } }
-    return move (values: &mut [u8]) => {
+    return move (values: [u8]~) => {
         let prior = store_len(bag.items)
         if !store_reserve(bag.items, prior + 1) { return -1 }
         store_push(bag.items, Item {

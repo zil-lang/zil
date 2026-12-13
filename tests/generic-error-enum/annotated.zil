@@ -1,6 +1,6 @@
 enum Fault{NoMemory}
-fn fail()->Fault!i32{return Fault.NoMemory}
-fn run<F:Fn()->i32>(f:F)->Fault!i32{
+fn fail()->i32!Fault{return Fault.NoMemory}
+fn run<F:Fn()->i32>(f:F)->i32!Fault{
     if f()!=0{let error:Fault=Fault.NoMemory;return error}
     return 7
 }

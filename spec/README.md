@@ -49,11 +49,12 @@
 
 | 文件 | 所属主规范规则 | 主题 |
 | --- | --- | --- |
+| [`syntax.md`](syntax.md) | `ZIL-SYNTAX` | 具名语义节点、表面符号终态、链式处理（`!` / `?.` / `?[ ` / `??` / `??=`）、裸指针与保留能力 trait |
 | [`ordinary-values-and-cleanup.md`](ordinary-values-and-cleanup.md) | `ZIL-PACKAGE` / `ZIL-CLEANUP` | 普通拥有值组合与同步迭代清理细则 |
 | [`ordinary-store-ownership.md`](ordinary-store-ownership.md) | `ZIL-PACKAGE` | `OwnedStore<T>` 元素拥有与前缀不变量 |
 | [`store-growth.md`](store-growth.md) | `ZIL-PACKAGE` / `ZIL-ACCESS` | `OwnedStore<T>` 按需增长追加边界 |
 | [`pod-store-elements.md`](pod-store-elements.md) | `ZIL-PACKAGE` | POD `StoreElement` 结构元素规则 |
-| [`error-union-construction.md`](error-union-construction.md) | `ZIL-SYNTAX` / `ZIL-PACKAGE` | `E!T` 显式构造（`error_ok` / `error_err`）与模式匹配 |
+| [`error-union-construction.md`](error-union-construction.md) | `ZIL-SYNTAX` / `ZIL-PACKAGE` | `T!E` 显式构造（`.ok` / `.err`）与模式匹配 |
 | [`closure-receiver-borrows.md`](closure-receiver-borrows.md) | `ZIL-CAPTURE` | 闭包接收者与混合借用捕获 |
 | [`returned-capture-provenance.md`](returned-capture-provenance.md) | `ZIL-CAPTURE` | 返回闭包环境的来源与拥有动态清理 |
 | [`shared-dyn-dispatch.md`](shared-dyn-dispatch.md) | `ZIL-CAPTURE` / `ZIL-TRAIT` | 借入动态派发（`&dyn Trait` / `&mut dyn Trait`） |

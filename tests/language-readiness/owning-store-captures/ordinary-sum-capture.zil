@@ -12,7 +12,7 @@ fn produce()->impl FnOnce()->u64 {
     return move()=>{
         let owned=relay(carrier)
         let choice=owned.choice
-        match choice { Choice.Value(values)=>{return *store_at(values,0)} }
+        match choice { Choice.Value(values)=>{return store_at(values,0).*} }
     }
 }
 fn result()->u64 { let f=produce();return f() }

@@ -1,8 +1,8 @@
 import model
 import panel
 
-fn main() -> model.Fault!i32 {
-    let state = panel.prepare()?
+fn main() -> i32!model.Fault {
+    let state = panel.prepare()!
     let children = state.children
     return model.Fault.Prepare
 }

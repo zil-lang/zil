@@ -1,6 +1,6 @@
 resource Token{value:i32}
 fn consume(give token:Token){}
-fn make(give token:Token)->impl FnOnce()->&[u8]{
+fn make(give token:Token)->impl FnOnce()->[u8]^{
  let text="abc"
  return move()=>{consume(give token);return text}
 }

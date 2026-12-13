@@ -1,4 +1,4 @@
-fn fail()->Store<u64>!i32 {
+fn fail()->i32!Store<u64> {
     let values:Store<u64>=store_new()
     store_reserve(values,1)
     store_push(values,18446744073709551610u64)
@@ -7,6 +7,6 @@ fn fail()->Store<u64>!i32 {
 fn result()->u64 {
     match fail() {
         .ok(_)=>{return 1u64},
-        .err(values)=>{return *store_at(values,0)}
+        .err(values)=>{return store_at(values,0).*}
     }
 }

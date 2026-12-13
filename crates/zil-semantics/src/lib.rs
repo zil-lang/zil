@@ -72,6 +72,7 @@ pub(crate) fn ty_holds_reference(tys: &zil_ir::body::TyTable, ty: zil_ir::body::
             | TyKind::Bool
             | TyKind::Int(_)
             | TyKind::Float(_)
+            | TyKind::RawPtr { .. }
             | TyKind::Param(_)
             | TyKind::FnPtr { .. }
             | TyKind::Opaque(_) => false,
@@ -130,6 +131,7 @@ pub(crate) fn ty_holds_store_or_bytes_desc(
             | TyKind::Bool
             | TyKind::Int(_)
             | TyKind::Float(_)
+            | TyKind::RawPtr { .. }
             | TyKind::Param(_)
             | TyKind::FnPtr { .. }
             | TyKind::Opaque(_)
@@ -270,6 +272,9 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
                         Rvalue::Use(_)
                         | Rvalue::Ref { .. }
                         | Rvalue::SliceRef { .. }
+                        | Rvalue::AddrOf { .. }
+                        | Rvalue::PtrCast { .. }
+                        | Rvalue::PtrAdd { .. }
                         | Rvalue::Describe { .. }
                         | Rvalue::Aggregate { .. }
                         | Rvalue::ErrorUnion { .. }
@@ -559,6 +564,9 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
                                             | Rvalue::ErrorUnion { .. }
                                             | Rvalue::Ref { .. }
                                             | Rvalue::SliceRef { .. }
+                                            | Rvalue::AddrOf { .. }
+                                            | Rvalue::PtrCast { .. }
+                                            | Rvalue::PtrAdd { .. }
                                             | Rvalue::Describe { .. }
                                             | Rvalue::Unary { .. }
                                             | Rvalue::Binary { .. }
@@ -666,6 +674,8 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
                             | InstructionKind::StorageDead(_)
                             | InstructionKind::ScopeEnter(_)
                             | InstructionKind::ScopeExit { .. }
+                            | InstructionKind::UnsafeEnter
+                            | InstructionKind::UnsafeExit
                             | InstructionKind::RegisterDefer { .. } => {}
                         }
                     }

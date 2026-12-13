@@ -871,7 +871,7 @@ impl EntryCapScan<'_> {
                 );
             }
             TyKind::Opaque(opaque) => match opaque {
-                OpaqueTy::ForeignHandle | OpaqueTy::ForeignCallback { .. } => {}
+                OpaqueTy::ForeignHandle | OpaqueTy::CVoid | OpaqueTy::ForeignCallback { .. } => {}
                 OpaqueTy::OwnedStore { element } => {
                     out_params.insert((self.param_idx, prefix.clone()));
                     self.scan_container_member(
@@ -928,6 +928,7 @@ impl EntryCapScan<'_> {
             TyKind::Unit
             | TyKind::Bool
             | TyKind::Never
+            | TyKind::RawPtr { .. }
             | TyKind::Int(_)
             | TyKind::Float(_)
             | TyKind::FnPtr { .. } => {}

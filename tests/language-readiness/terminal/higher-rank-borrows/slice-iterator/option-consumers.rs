@@ -511,7 +511,7 @@ fn option_actual_none_and_mixed_variants_forward_without_invented_targets() {
 
 #[test]
 fn option_none_cannot_hide_recursive_ungrounded_some_input() {
-    let good = "fn seed<life s>(slice:&'s [i64])->&'s i64{return &slice[0];}fn missing<life s>(slice:&'s [i64])->&'s i64{return seed(slice);}fn next<life s>(slice:&'s [i64],flag:bool)->Option<&'s i64>{if flag{return Option::<&'s i64>.None();}return Option::<&'s i64>.Some(missing(slice));}fn main(){}";
+    let good = "fn seed<@s>(slice:[i64]^s)->i64^s{return slice[0]^;}fn missing<@s>(slice:[i64]^s)->i64^s{return seed(slice);}fn next<@s>(slice:[i64]^s,flag:bool)->Option<i64^s>{if flag{return Option::<i64^s>.None();}return Option::<i64^s>.Some(missing(slice));}fn main(){}";
     let positive = typed(good);
     let mut plan = accept(&positive);
     let bad = typed(&good.replace("return seed(slice);", "return missing(slice);"));
@@ -526,7 +526,7 @@ fn option_none_cannot_hide_recursive_ungrounded_some_input() {
 
 #[test]
 fn option_none_join_does_not_hide_a_constructorless_recursive_producer() {
-    let good = "fn seed<life s>(slice:&'s [i64])->Option<&'s i64>{return Option::<&'s i64>.Some(&slice[0]);}fn missing<life s>(slice:&'s [i64])->Option<&'s i64>{return seed(slice);}fn next<life s>(slice:&'s [i64],flag:bool)->Option<&'s i64>{var value:Option<&'s i64> = Option::<&'s i64>.None();if flag{value=missing(slice);}return value;}fn main(){}";
+    let good = "fn seed<@s>(slice:[i64]^s)->Option<i64^s>{return Option::<i64^s>.Some(slice[0]^);}fn missing<@s>(slice:[i64]^s)->Option<i64^s>{return seed(slice);}fn next<@s>(slice:[i64]^s,flag:bool)->Option<i64^s>{var value:Option<i64^s> = Option::<i64^s>.None();if flag{value=missing(slice);}return value;}fn main(){}";
     let positive = typed(good);
     let mut plan = accept(&positive);
     let bad = typed(&good.replace("return seed(slice);", "return missing(slice);"));
@@ -541,7 +541,7 @@ fn option_none_join_does_not_hide_a_constructorless_recursive_producer() {
 
 #[test]
 fn option_none_join_forwarding_does_not_retain_transient_empty_leaves() {
-    let text = "fn id<life s>(value:Option<&'s i64>)->Option<&'s i64>{return value;}fn next<life s>(slice:&'s [i64],flag:bool)->Option<&'s i64>{var value:Option<&'s i64> = Option::<&'s i64>.None();if flag{value=Option::<&'s i64>.None();}else{value=Option::<&'s i64>.None();}let forwarded=id(value);return forwarded;}fn main(){}";
+    let text = "fn id<@s>(value:Option<i64^s>)->Option<i64^s>{return value;}fn next<@s>(slice:[i64]^s,flag:bool)->Option<i64^s>{var value:Option<i64^s> = Option::<i64^s>.None();if flag{value=Option::<i64^s>.None();}else{value=Option::<i64^s>.None();}let forwarded=id(value);return forwarded;}fn main(){}";
     let module = typed(text);
     let plan = accept(&module);
     let f = module.functions.iter().find(|f| f.name == "next").unwrap();

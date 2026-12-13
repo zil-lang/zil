@@ -1,7 +1,7 @@
 // Headless layout/display-list consumer. Concrete trait dispatch only.
 trait Measure {
-    fn width(self:&Self)->i64;
-    fn height(self:&Self)->i64;
+    fn width(self:Self^)->i64;
+    fn height(self:Self^)->i64;
 }
 struct Label { columns:i64; line:i64 }
 struct Panel { w:i64; h:i64 }
@@ -13,7 +13,7 @@ impl Measure for Panel {
     fn width()->i64 { return .w }
     fn height()->i64 { return .h }
 }
-trait Position { fn move_to(self:&mut Self,x:i64,y:i64); }
+trait Position { fn move_to(self:Self~,x:i64,y:i64); }
 struct Rect { x:i64; y:i64; w:i64; h:i64 }
 impl Position for Rect { fn move_to(x:i64,y:i64) { .x=x; .y=y; } }
 fn emit_number(out:ByteBuffer,n:i64)->bool {
@@ -22,7 +22,7 @@ fn emit_number(out:ByteBuffer,n:i64)->bool {
     while shift<8 { if !bytes_push(out,u8(value%256)){return false}; value=value/256; shift+=1 }
     return true
 }
-fn append(out:ByteBuffer,r:&Rect)->bool {
+fn append(out:ByteBuffer,r:Rect^)->bool {
     return emit_number(out,r.x)&&emit_number(out,r.y)&&emit_number(out,r.w)&&emit_number(out,r.h)
 }
 fn main()->i32 {
@@ -38,7 +38,7 @@ fn main()->i32 {
             if column%2==1 {width=panel.width()}
             var r=Rect{x:0,y:0,w:width,h:label.height()}
             r.move_to(column*64,row*24)
-            if !append(out,&r){return 2}
+            if !append(out,r^){return 2}
             column+=1
         }
         row+=1

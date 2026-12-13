@@ -271,6 +271,47 @@ impl Parser<'_> {
                 then_body,
                 else_body,
             }
+        } else if self.peek().kind == TokenKind::Identifier
+            && self
+                .tokens
+                .get(self.pos + 1)
+                .is_some_and(|t| t.kind == TokenKind::Symbol(Symbol::Colon))
+            && self.tokens.get(self.pos + 2).is_some_and(|t| {
+                t.kind == TokenKind::Identifier
+                    && matches!(t.text(&self.source.text), "while" | "for" | "loop")
+            })
+        {
+            let label = Some(self.ident_kind(QuoteNameNamespace::Label, QuoteNameRole::Binding)?);
+            self.expect(Symbol::Colon)?;
+            if self.eat_word("while") {
+                let condition = self.condition()?;
+                self.newlines();
+                let body = self.block(false)?;
+                StmtKind::While {
+                    label,
+                    condition,
+                    body,
+                }
+            } else if self.eat_word("for") {
+                let pattern = self.pattern()?;
+                self.expect_word("in")?;
+                let iterable = self.expr(false)?;
+                self.newlines();
+                let body = self.block(false)?;
+                StmtKind::For {
+                    label,
+                    pattern,
+                    iterable,
+                    body,
+                }
+            } else {
+                self.expect_word("loop")?;
+                self.newlines();
+                StmtKind::Loop {
+                    label,
+                    body: self.block(false)?,
+                }
+            }
         } else if self.eat_word("while") {
             let condition = self.condition()?;
             self.newlines();
@@ -348,6 +389,16 @@ impl Parser<'_> {
                 Xor,
                 Coalesce,
             }
+            if self.at(Symbol::CaretEq)
+                || (self.at(Symbol::Eq)
+                    && matches!(target.kind, ExprKind::Borrow { unique: false, .. })
+                    && target.span.end == self.peek().span.start)
+            {
+                let hint =
+                    crate::syntax_table::migration_hint(crate::syntax_table::NodeForm::XorAssign)
+                        .unwrap_or("`^=` has been replaced by `|^=`");
+                return self.fail("E-PARSE-LEGACY-XOR-ASSIGN", hint);
+            }
             let assignment = match self.peek().kind {
                 TokenKind::Symbol(Symbol::Eq) => Some(AssignKind::Op(AssignOp::Set)),
                 TokenKind::Symbol(Symbol::PlusEq) => Some(AssignKind::Op(AssignOp::Add)),
@@ -357,7 +408,7 @@ impl Parser<'_> {
                 TokenKind::Symbol(Symbol::PercentEq) => Some(AssignKind::Op(AssignOp::Remainder)),
                 TokenKind::Symbol(Symbol::AmpEq) => Some(AssignKind::Op(AssignOp::BitAnd)),
                 TokenKind::Symbol(Symbol::BarEq) => Some(AssignKind::Op(AssignOp::BitOr)),
-                TokenKind::Symbol(Symbol::CaretEq | Symbol::BarCaretEq) => Some(AssignKind::Xor),
+                TokenKind::Symbol(Symbol::BarCaretEq) => Some(AssignKind::Xor),
                 TokenKind::Symbol(Symbol::QuestionQuestionEq) => Some(AssignKind::Coalesce),
                 _ => None,
             };
@@ -412,32 +463,19 @@ impl Parser<'_> {
                 PatternKind::Literal(value)
             } else if p.eat_word("_") {
                 PatternKind::Wildcard
-            } else if p.eat_word("ref") {
-                let unique = p.eat_word("mut");
-                PatternKind::BindRef {
-                    unique,
-                    pattern: Box::new(p.pattern()?),
-                }
-            } else if p.eat(Symbol::AmpAmp) {
-                let inner_mutable = p.eat_word("mut");
-                let inner_pat = p.pattern()?;
-                let inner_span = p.span_from(start);
-                PatternKind::Deref {
-                    mutable: false,
-                    pattern: Box::new(Pattern {
-                        kind: PatternKind::Deref {
-                            mutable: inner_mutable,
-                            pattern: Box::new(inner_pat),
-                        },
-                        span: inner_span,
-                    }),
-                }
-            } else if p.eat(Symbol::Amp) {
-                let mutable = p.eat_word("mut");
-                PatternKind::Deref {
-                    mutable,
-                    pattern: Box::new(p.pattern()?),
-                }
+            } else if p.at_word("ref") {
+                let hint = crate::syntax_table::migration_hint(
+                    crate::syntax_table::NodeForm::BindRefShared,
+                )
+                .unwrap_or(
+                    "pattern `ref p` / `ref mut p` has been replaced by postfix `p^` / `p~`",
+                );
+                return p.fail("E-PARSE-LEGACY-REF-PAT", hint);
+            } else if p.at(Symbol::Amp) || p.at(Symbol::AmpAmp) {
+                return p.fail(
+                    "E-PARSE-LEGACY-DEREF-PAT",
+                    "prefix `&p` / `&mut p` patterns have been replaced by postfix `p^` / `p~`",
+                );
             } else if p.eat(Symbol::Dot) {
                 let is_error = if p.eat_word("ok") {
                     false
@@ -507,10 +545,39 @@ impl Parser<'_> {
                     );
                 }
             };
-            Ok(Pattern {
+            let mut pat = Pattern {
                 kind,
                 span: p.span_from(start),
-            })
+            };
+            loop {
+                if p.eat(Symbol::Caret) {
+                    pat = Pattern {
+                        kind: PatternKind::BindRef {
+                            unique: false,
+                            pattern: Box::new(pat),
+                        },
+                        span: p.span_from(start),
+                    };
+                } else if p.eat(Symbol::Tilde) {
+                    pat = Pattern {
+                        kind: PatternKind::BindRef {
+                            unique: true,
+                            pattern: Box::new(pat),
+                        },
+                        span: p.span_from(start),
+                    };
+                } else if p.eat(Symbol::Question) {
+                    pat = Pattern {
+                        kind: PatternKind::BindSome {
+                            pattern: Box::new(pat),
+                        },
+                        span: p.span_from(start),
+                    };
+                } else {
+                    break;
+                }
+            }
+            Ok(pat)
         })
     }
     fn pattern_list(&mut self) -> P<Vec<Pattern>> {

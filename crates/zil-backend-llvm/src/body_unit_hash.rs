@@ -427,6 +427,11 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
                 self.hash_mutability(*mutability);
                 self.hash_ty(*pointee);
             }
+            TyKind::RawPtr { write, pointee } => {
+                self.tag(b"TRP");
+                self.tag(&[u8::from(*write)]);
+                self.hash_ty(*pointee);
+            }
             TyKind::Managed(inner) => {
                 self.tag(b"TM");
                 self.hash_ty(*inner);
@@ -522,6 +527,7 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
                     }
                     OpaqueTy::ForeignHandle => self.tag(b"FH"),
                     OpaqueTy::CWideString => self.tag(b"CW"),
+                    OpaqueTy::CVoid => self.tag(b"CV"),
                     OpaqueTy::ForeignCallback { params, result } => {
                         self.tag(b"FC");
                         self.u64(params.len() as u64);
@@ -669,6 +675,21 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
             Rvalue::Describe { place } => {
                 self.tag(b"VD");
                 self.hash_place(place);
+            }
+            Rvalue::AddrOf { write, place } => {
+                self.tag(b"VAO");
+                self.tag(&[u8::from(*write)]);
+                self.hash_place(place);
+            }
+            Rvalue::PtrCast { operand, to } => {
+                self.tag(b"VPC");
+                self.hash_operand(operand);
+                self.hash_ty(*to);
+            }
+            Rvalue::PtrAdd { ptr, count } => {
+                self.tag(b"VPA");
+                self.hash_operand(ptr);
+                self.hash_operand(count);
             }
             Rvalue::Aggregate { kind, operands } => {
                 self.tag(b"VA");
@@ -832,6 +853,8 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
                     self.tag(b"SE");
                     self.u32(s.0);
                 }
+                InstructionKind::UnsafeEnter => self.tag(b"UE"),
+                InstructionKind::UnsafeExit => self.tag(b"UX"),
                 InstructionKind::ScopeExit { scope, exit } => {
                     self.tag(b"SX");
                     self.u32(scope.0);

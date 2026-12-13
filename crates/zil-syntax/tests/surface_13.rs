@@ -328,10 +328,10 @@ fn loops_defer_and_named_function_blocks_do_not_gain_tail_returns() {
 #[test]
 fn explicit_reference_and_option_parentheses_remain_distinct_while_shorthand_is_pending() {
     let module = parsed(
-        "type Current = &i32?\ntype OptionalAddress = (&i32)?\ntype AddressOfOption = &(i32?)\ntype MutableOption = &mut (i64?)",
+        "type Current = i32^?\ntype OptionalAddress = (i32^)?\ntype AddressOfOption = (i32?)^\ntype MutableOption = (i64?)~",
     );
     let TypeKind::Optional { ty: inner } = &alias(&module, 0).kind else {
-        panic!("existing &T? meaning")
+        panic!("existing T^? meaning")
     };
     assert!(matches!(inner.kind, TypeKind::Ref { .. }));
     let TypeKind::Optional { ty: inner } = &alias(&module, 1).kind else {

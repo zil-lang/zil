@@ -111,23 +111,23 @@ fn swap_pair<A: Value, B: Value>(pair: (A, B)) -> (B, A) {
     return (b, a)
 }
 
-fn combine<life a, life b>(first: &'a i32, second: &'b i32) -> i32 {
-    let pair = identity::<(&'a i32, &'b i32)>((first, second))
-    let (right, left) = swap_pair::<&'a i32, &'b i32>(pair)
-    return *left + *right
+fn combine<@a, @b>(first: i32^a, second: i32^b) -> i32 {
+    let pair = identity::<(i32^a, i32^b)>((first, second))
+    let (right, left) = swap_pair::<i32^a, i32^b>(pair)
+    return left.* + right.*
 }
 
-fn bump<life a>(slot: &'a mut i32) -> i32 {
-    let r = identity::<&'a mut i32>(slot)
-    *r += 7
-    return *r
+fn bump<@a>(slot: i32~a) -> i32 {
+    let r = identity::<i32~a>(slot)
+    r.* += 7
+    return r.*
 }
 
 fn main() -> i32 {
     var a: i32 = 15
     var b: i32 = 20
-    let s = combine(&a, &b)
-    let bumped = bump(&mut a)
+    let s = combine(a^, b^)
+    let bumped = bump(a~)
     return s + bumped
 }
 "#;
@@ -145,9 +145,9 @@ fn identity<T: Value>(value: T) -> T {
     return value
 }
 
-fn bad<life a>() -> &'a i32 {
+fn bad<@a>() -> i32^a {
     let local: i32 = 9
-    return identity::<&'a i32>(&local)
+    return identity::<i32^a>(local^)
 }
 
 fn main() -> i32 {
@@ -169,10 +169,10 @@ fn identity<T: Value>(value: T) -> T {
 fn main() -> i32 {
     var x: i32 = 10
     var y: i32 = 20
-    let pair = identity::<(&'_ i32, &'_ i32)>((&x, &y))
+    let pair = identity::<(i32^_, i32^_)>((x^, y^))
     x = 99
     let (left, right) = pair
-    return *left + *right
+    return left.* + right.*
 }
 "#,
         "E-SAFETY",
@@ -188,10 +188,10 @@ fn inc(x: i32) -> i32 {
 }
 
 trait Factory {
-    fn base(self: &Self) -> i32 {
+    fn base(self: Self^) -> i32 {
         return 10
     }
-    fn handler(self: &Self) -> fn(i32) -> i32 {
+    fn handler(self: Self^) -> fn(i32) -> i32 {
         return inc
     }
 }
@@ -201,7 +201,7 @@ impl Factory for DefaultOnly {}
 
 struct OverrideBase {}
 impl Factory for OverrideBase {
-    fn base(self: &Self) -> i32 {
+    fn base(self: Self^) -> i32 {
         return 30
     }
 }
@@ -225,9 +225,9 @@ fn main() -> i32 {
         "neg_default_method_dangling",
         r#"
 trait BadTrait {
-    fn leak<life a>(self: &Self) -> &'a i32 {
+    fn leak<@a>(self: Self^) -> i32^a {
         let local: i32 = 5
-        return &local
+        return local^
     }
 }
 
@@ -237,7 +237,7 @@ impl BadTrait for S {}
 fn main() -> i32 {
     let s = S {}
     let r = s.leak()
-    return *r
+    return r.*
 }
 "#,
         "E-",
@@ -249,7 +249,7 @@ fn main() -> i32 {
         "neg_default_method_mut_alias",
         r#"
 trait Mutator {
-    fn touch(self: &mut Self) -> i32 {
+    fn touch(self: Self~) -> i32 {
         return 1
     }
 }
@@ -261,9 +261,9 @@ impl Mutator for Boxed {}
 
 fn main() -> i32 {
     var b = Boxed { v: 7 }
-    let r = &b.v
+    let r = b.v^
     let _ = b.touch()
-    return *r
+    return r.*
 }
 "#,
         "E-SAFETY",

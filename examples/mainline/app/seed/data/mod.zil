@@ -19,4 +19,4 @@ pub fn build() -> Dataset {
 
 pub fn weights() -> [i64; 2] => [2, 3]
 
-pub fn checksum(data: &Dataset) -> &i64 => &data.checksum
+pub fn checksum(data: Dataset^) -> i64^ => data.checksum^

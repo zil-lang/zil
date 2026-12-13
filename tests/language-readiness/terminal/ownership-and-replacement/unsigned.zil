@@ -11,7 +11,7 @@ fn result()->i64{
     if n>>63u64!=1u64{return 4}
     if n+%1u64!=0u64{return 5}
     if 1u64<<63u64!=9223372036854775808u64{return 6}
-    if ~(0u64)!=n{return 7}
+    if !(0u64)!=n{return 7}
     let folded:u64=#(divide(18446744073709551615u64));
     if folded!=6148914691236517205u64{return 8}
     let pointer_size:usize=18446744073709551615usize;

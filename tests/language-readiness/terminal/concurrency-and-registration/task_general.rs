@@ -38,25 +38,25 @@ fn main()->TaskCreateError!i32 {
 }"#;
 const ARRAY_SLICE_RECORD_PORTS: &str = r#"extern "C" fn putchar(code:i32)->i32;
 struct Pair { x:i32; y:i32 }
-fn worker(a:&[i32;2],s:&[i32],b:&mut Pair)->i32 {
+fn worker(a:[i32;2]^,s:[i32]^,b:Pair~)->i32 {
     task_yield();
     b.x=a[0]+s[1];
     return b.x+b.y;
 }
-fn main()->TaskCreateError!i32 {
+fn main()->i32!TaskCreateError {
     let a=[2,3];
     let s=[4,5];
     var b=Pair{x:0,y:11};
-    var task=task_create(worker,&a,&s[..],&mut b)?;
-    match task_poll(&mut task) {
+    var task=task_create(worker,a^,s[..]^,b~)!;
+    match task_poll(task~) {
         .ok(_)=>{},
         .err(_)=>{return 96;}
     }
-    match task_poll(&mut task) {
+    match task_poll(task~) {
         .ok(_)=>{},
         .err(_)=>{return 97;}
     }
-    match task_poll_close(&mut task) {
+    match task_poll_close(task~) {
         Poll.Pending()=>{return 98;},
         Poll.Ready(_)=>{}
     }
@@ -67,19 +67,19 @@ fn main()->TaskCreateError!i32 {
 }"#;
 fn mixed_shared_input() -> String {
     let holder = r#"
-struct MutableHolder<life a> { pointer:&'a mut i32 }
-fn hold<life a>(pointer:&'a mut i32)->MutableHolder<'a> {
-    return MutableHolder::<'a>{pointer:pointer};
+struct MutableHolder<@a> { pointer:i32~a }
+fn hold<@a>(pointer:i32~a)->MutableHolder<@a> {
+    return MutableHolder::<@a>{pointer:pointer};
 }
-fn increment<life a>(holder:&mut MutableHolder<'a>) {
+fn increment<@a>(holder:MutableHolder<@a>~) {
     let pointer=holder.pointer;
-    *pointer=*pointer+1;
+    pointer.*=pointer.*+1;
 }
 fn bump(value:i32)->i32 {
     var result=value;
     if true {
-        var holder=hold(&mut result);
-        increment(&mut holder);
+        var holder=hold(result~);
+        increment(holder~);
     }
     return result;
 }
@@ -202,23 +202,23 @@ fn array_slice_record_retained_ports_native_match_both_backends() {
 #[test]
 fn same_life_ports_reject_swapped_actual_bindings_in_raw_and_wire() {
     use zil_ir::InstructionKind;
-    let text = r#"fn worker<life x>(a:&'x i32,b:&'x i32)->i32 {
+    let text = r#"fn worker<@x>(a:i32^x,b:i32^x)->i32 {
     task_yield();
-    return *a+*b;
+    return a.*+b.*;
 }
-fn bridge<life x>(a:&'x i32,b:&'x i32)->TaskCreateError!i32 {
-    var task=task_create(worker,a,b)?;
-    match task_poll_close(&mut task) {
+fn bridge<@x>(a:i32^x,b:i32^x)->i32!TaskCreateError {
+    var task=task_create(worker,a,b)!;
+    match task_poll_close(task~) {
         Poll.Pending()=>{return 97;},
         Poll.Ready(_)=>{}
     }
     task_finish_destroy(give task);
     return 0;
 }
-fn main()->TaskCreateError!i32 {
+fn main()->i32!TaskCreateError {
     let a=1;
     let b=2;
-    return bridge(&a,&b);
+    return bridge(a^,b^);
 }"#;
     let limits = Limits::default();
     let target = zil_base::TargetProfile::default();

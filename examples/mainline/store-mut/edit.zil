@@ -1,6 +1,6 @@
 import model
 
-pub fn translate(view: &mut model.Item, delta: i32) -> i32 {
+pub fn translate(view: model.Item~, delta: i32) -> i32 {
     view.metadata.code += delta
     view.metadata.coordinates[0] += delta
     view.metadata.coordinates[1] += delta
@@ -21,4 +21,4 @@ pub fn apply(items: Store<model.Item>, delta: i32) -> i32 {
     return total
 }
 
-pub fn code(view: &model.Item) -> i32 { return view.metadata.code }
+pub fn code(view: model.Item^) -> i32 { return view.metadata.code }

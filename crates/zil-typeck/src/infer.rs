@@ -971,6 +971,60 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             return out;
         }
 
+        // 1b. Safe raw pointer coercions (§4.4):
+        //     `T~& -> T^&`, `T^ -> T^&`, `T~ -> T~&`/`T^&`, and `-> c_void^&`/`c_void~&`.
+        if let TyData::RawPtr {
+            write: want_write,
+            pointee: want_pt,
+        } = ed
+        {
+            let want_void = matches!(
+                self.types.data(self.types.shallow(want_pt)),
+                TyData::Opaque(OpaqueKind::CVoid)
+            );
+            if let TyData::RawPtr {
+                write: got_write,
+                pointee: got_pt,
+            } = vd
+                && (got_write || !want_write)
+                && (want_void || self.types.can_unify(got_pt, want_pt))
+            {
+                if !want_void {
+                    let _ = self.types.unify(got_pt, want_pt);
+                }
+                if got_write != want_write || want_void {
+                    let vspan = value.span;
+                    return Expr {
+                        kind: ExprKind::PtrCast {
+                            operand: Box::new(value),
+                        },
+                        ty: expected,
+                        span: vspan,
+                    };
+                }
+                return value;
+            } else if let TyData::Ref {
+                mutable: got_mut,
+                pointee: got_pt,
+                ..
+            } = vd
+                && (got_mut || !want_write)
+                && (want_void || self.types.can_unify(got_pt, want_pt))
+            {
+                if !want_void {
+                    let _ = self.types.unify(got_pt, want_pt);
+                }
+                let vspan = value.span;
+                return Expr {
+                    kind: ExprKind::PtrCast {
+                        operand: Box::new(value),
+                    },
+                    ty: expected,
+                    span: vspan,
+                };
+            }
+        }
+
         // 2. Auto-describe: `Managed<R>` or `&Managed<R>` -> `Desc<R>`, and `&Managed<R>` -> `&Desc<R>`.
         if let TyData::Desc(want_inner) = ed {
             if let TyData::Managed(got_inner) = vd {
@@ -1086,6 +1140,34 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     return self.err_expr(span);
                 }
                 (false, false) => {
+                    let err_norm = self.items.normalize_ty(err, self.types);
+                    if let TyData::Union(members) = self.types.data(err_norm).clone()
+                        && !matches!(vd, TyData::Union(_) | TyData::Never)
+                    {
+                        let matched: Vec<Ty> = members
+                            .into_iter()
+                            .filter(|&m| self.types.can_unify(value.ty, m))
+                            .collect();
+                        if let [target] = matched.as_slice() {
+                            let _ = self.types.unify(value.ty, *target);
+                            let vspan = value.span;
+                            let union_val = Expr {
+                                kind: ExprKind::UnionInject {
+                                    value: Box::new(value),
+                                },
+                                ty: err,
+                                span: vspan,
+                            };
+                            return Expr {
+                                kind: ExprKind::ErrorInject {
+                                    ok: false,
+                                    value: Box::new(union_val),
+                                },
+                                ty: expected,
+                                span: vspan,
+                            };
+                        }
+                    }
                     self.error(
                         diag::ERROR_INJECTION,
                         span,
@@ -1663,8 +1745,6 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 )
             }
             ast::StmtKind::Assign { target, op, value } => {
-                let place = self.infer(target);
-                self.check_assignable(&place);
                 let bin = match op {
                     ast::AssignOp::Set => None,
                     ast::AssignOp::Add => Some(BinOp::Add),
@@ -1675,6 +1755,13 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     ast::AssignOp::BitAnd => Some(BinOp::BitAnd),
                     ast::AssignOp::BitOr => Some(BinOp::BitOr),
                 };
+                if let ast::ExprKind::OptionalChain { expr, postfix } = &target.kind {
+                    let assigned =
+                        self.infer_optional_chain_assign(expr, postfix, bin, value, span);
+                    return Some(Stmt::Expr(assigned));
+                }
+                let place = self.infer(target);
+                self.check_assignable(&place);
                 let rhs = if bin.is_none() {
                     let v = self.infer_expected(value, place.ty);
                     self.coerce_value(v, place.ty, value.span)
@@ -1706,9 +1793,141 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     unit,
                 )
             }
-            ast::StmtKind::CoalesceAssign { .. } => {
-                self.unsupported("coalesce assignment", span);
-                None
+            ast::StmtKind::CoalesceAssign { target, value } => {
+                let place = self.infer(target);
+                self.check_assignable(&place);
+                let pt = self.types.shallow(place.ty);
+                let TyData::Adt {
+                    adt: AdtRef(0),
+                    args,
+                    ..
+                } = self.types.data(pt).clone()
+                else {
+                    if !matches!(self.types.data(pt), TyData::Error) {
+                        self.error(
+                            diag::OPERATOR_TYPE,
+                            span,
+                            "coalesce assignment `??=` requires an optional `T?` target",
+                        );
+                    }
+                    return None;
+                };
+                if args.len() != 1 {
+                    return None;
+                }
+                let inner_ty = args[0];
+                let rhs = self.infer_expected(value, inner_ty);
+                let rhs = self.coerce_value(rhs, inner_ty, value.span);
+                let ref_ty = self.types.intern(TyData::Ref {
+                    region: None,
+                    mutable: true,
+                    pointee: pt,
+                });
+                self.scopes.push(Vec::new());
+                let ref_local = self.declare("__coalesce_assign_ref", ref_ty, false, target.span);
+                self.scopes.pop();
+                let ref_expr = Expr {
+                    kind: ExprKind::Local(ref_local),
+                    ty: ref_ty,
+                    span: target.span,
+                };
+                let deref_scrut = Expr {
+                    kind: ExprKind::Deref(Box::new(ref_expr.clone())),
+                    ty: pt,
+                    span: target.span,
+                };
+                let deref_dst = Expr {
+                    kind: ExprKind::Deref(Box::new(ref_expr)),
+                    ty: pt,
+                    span: target.span,
+                };
+                let some_rhs = Expr {
+                    kind: ExprKind::Adt {
+                        adt: AdtRef(0),
+                        variant: 1,
+                        args: args.clone(),
+                        fields: vec![rhs],
+                    },
+                    ty: pt,
+                    span: value.span,
+                };
+                let assign_expr = Expr {
+                    kind: ExprKind::Assign {
+                        place: Box::new(deref_dst),
+                        op: None,
+                        value: Box::new(some_rhs),
+                    },
+                    ty: unit,
+                    span,
+                };
+                let match_expr = Expr {
+                    kind: ExprKind::Match {
+                        scrutinee: Box::new(deref_scrut),
+                        arms: vec![
+                            Arm {
+                                pattern: Pat {
+                                    kind: PatKind::Adt {
+                                        adt: AdtRef(0),
+                                        variant: 1,
+                                        args: args.clone(),
+                                        fields: vec![self.wild(inner_ty, span)],
+                                    },
+                                    ty: pt,
+                                    span,
+                                },
+                                guard: None,
+                                guard_refs: Vec::new(),
+                                body: Expr {
+                                    kind: ExprKind::Block(Vec::new()),
+                                    ty: unit,
+                                    span,
+                                },
+                                span,
+                            },
+                            Arm {
+                                pattern: Pat {
+                                    kind: PatKind::Adt {
+                                        adt: AdtRef(0),
+                                        variant: 0,
+                                        args,
+                                        fields: Vec::new(),
+                                    },
+                                    ty: pt,
+                                    span,
+                                },
+                                guard: None,
+                                guard_refs: Vec::new(),
+                                body: assign_expr,
+                                span,
+                            },
+                        ],
+                    },
+                    ty: unit,
+                    span,
+                };
+                let block_expr = Expr {
+                    kind: ExprKind::Block(vec![
+                        Stmt::Let {
+                            pattern: Pat {
+                                kind: PatKind::Binding(ref_local),
+                                ty: ref_ty,
+                                span: target.span,
+                            },
+                            init: Expr {
+                                kind: ExprKind::Borrow {
+                                    mutable: true,
+                                    place: Box::new(place),
+                                },
+                                ty: ref_ty,
+                                span: target.span,
+                            },
+                        },
+                        Stmt::Expr(match_expr),
+                    ]),
+                    ty: unit,
+                    span,
+                };
+                Some(Stmt::Expr(block_expr))
             }
             ast::StmtKind::Expression(x) => Some(Stmt::Expr(self.infer(x))),
             ast::StmtKind::Yield(val_expr) => {
@@ -1979,7 +2198,12 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 self.in_unsafe += 1;
                 let expr = self.block(b);
                 self.in_unsafe -= 1;
-                Some(Stmt::Expr(expr))
+                let ty = expr.ty;
+                Some(Stmt::Expr(Expr {
+                    kind: ExprKind::UnsafeBlock(Box::new(expr)),
+                    ty,
+                    span,
+                }))
             }
             ast::StmtKind::Meta(_) => {
                 self.unsupported("meta statements", span);
@@ -2124,7 +2348,15 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         self.error(
                             diag::ASSIGN_IMMUTABLE,
                             place.span,
-                            format!("a place behind a shared address cannot be {what}"),
+                            format!("a place behind a shared reference cannot be {what}"),
+                        );
+                    } else if let TyData::RawPtr { write: false, .. } = self.types.data(bt) {
+                        self.error(
+                            diag::ASSIGN_IMMUTABLE,
+                            place.span,
+                            format!(
+                                "cannot write through a read-only raw pointer (place cannot be {what})"
+                            ),
                         );
                     } else if let ExprKind::Capture(idx) = base.kind
                         && let Some(env) = self.capture_stack.last_mut()
@@ -2135,6 +2367,10 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     return;
                 }
                 ExprKind::Borrow { .. }
+                | ExprKind::AddrOf { .. }
+                | ExprKind::PtrCast { .. }
+                | ExprKind::PtrAdd { .. }
+                | ExprKind::UnsafeBlock(_)
                 | ExprKind::SliceBorrow { .. }
                 | ExprKind::Len(_)
                 | ExprKind::Give(_)
@@ -2228,6 +2464,13 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     let unit = self.types.unit();
                     self.unify(unit, expected, span);
                     PatKind::Wild
+                } else if items.len() == 1
+                    && !matches!(
+                        self.types.data(self.types.shallow(expected)),
+                        TyData::Tuple(ts) if ts.len() == 1
+                    )
+                {
+                    return self.pattern_with_ref(&items[0], expected, mutable, ref_mode);
                 } else {
                     let tys: Vec<Ty> = items
                         .iter()
@@ -2411,18 +2654,71 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 unique: is_mut,
                 pattern: inner,
             } => {
-                if ref_mode == Some(false) && *is_mut {
+                let et = self.types.shallow(expected);
+                if !matches!(
+                    inner.kind,
+                    ast::PatternKind::Name(_) | ast::PatternKind::Wildcard
+                ) && let TyData::Ref {
+                    mutable: ty_mut,
+                    pointee,
+                    ..
+                } = self.types.data(et).clone()
+                {
+                    if *is_mut && !ty_mut {
+                        self.error(
+                            diag::TYPE_MISMATCH,
+                            span,
+                            "cannot match exclusive reference pattern against a shared reference",
+                        );
+                        PatKind::Wild
+                    } else if !*is_mut && ty_mut {
+                        self.error(
+                            diag::TYPE_MISMATCH,
+                            span,
+                            "cannot match shared reference pattern against an exclusive reference",
+                        );
+                        PatKind::Wild
+                    } else {
+                        let inner_pat = self.pattern_with_ref(inner, pointee, mutable, ref_mode);
+                        PatKind::Deref(Box::new(inner_pat))
+                    }
+                } else {
+                    if ref_mode == Some(false) && *is_mut {
+                        self.error(
+                            diag::TYPE_MISMATCH,
+                            span,
+                            "cannot bind an exclusive reference pattern inside a shared reference pattern",
+                        );
+                    }
+                    return self.pattern_with_ref(inner, expected, mutable, Some(*is_mut));
+                }
+            }
+            ast::PatternKind::BindSome { pattern } => {
+                let et = self.types.shallow(expected);
+                if let TyData::Adt {
+                    adt: AdtRef(0),
+                    args,
+                    ..
+                } = self.types.data(et).clone()
+                    && args.len() == 1
+                {
+                    let inner = self.pattern_with_ref(pattern, args[0], mutable, ref_mode);
+                    PatKind::Adt {
+                        adt: AdtRef(0),
+                        variant: 1,
+                        args,
+                        fields: vec![inner],
+                    }
+                } else if matches!(self.types.data(et), TyData::Error) {
+                    PatKind::Wild
+                } else {
                     self.error(
                         diag::TYPE_MISMATCH,
                         span,
-                        "cannot bind an exclusive reference pattern inside a shared reference pattern",
+                        "non-null binding pattern requires an optional type",
                     );
+                    PatKind::Wild
                 }
-                return self.pattern_with_ref(inner, expected, mutable, Some(*is_mut));
-            }
-            ast::PatternKind::BindSome { .. } => {
-                self.unsupported("non-null binding patterns", span);
-                PatKind::Wild
             }
             ast::PatternKind::Deref {
                 mutable: pat_mut,
@@ -2439,14 +2735,14 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         self.error(
                             diag::TYPE_MISMATCH,
                             span,
-                            "cannot match `&mut` pattern against a shared reference",
+                            "cannot match exclusive reference pattern against a shared reference",
                         );
                         PatKind::Wild
                     } else if !*pat_mut && ty_mut {
                         self.error(
                             diag::TYPE_MISMATCH,
                             span,
-                            "cannot match `&` pattern against a `&mut` reference",
+                            "cannot match shared reference pattern against an exclusive reference",
                         );
                         PatKind::Wild
                     } else {
@@ -2459,7 +2755,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     self.error(
                         diag::TYPE_MISMATCH,
                         span,
-                        "reference pattern `&` requires a reference type",
+                        "reference dereference pattern requires a reference type",
                     );
                     PatKind::Wild
                 }
@@ -2545,7 +2841,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     OpaqueKind::Registration(_) => single == Some("Registration"),
                     OpaqueKind::AsyncRegistration(_) => single == Some("AsyncRegistration"),
                     OpaqueKind::ForeignHandle => single == Some("ForeignHandle"),
-                    OpaqueKind::ForeignCallback { .. } | OpaqueKind::SyncCell(_) => false,
+                    OpaqueKind::CVoid
+                    | OpaqueKind::ForeignCallback { .. }
+                    | OpaqueKind::SyncCell(_) => false,
                 },
                 TyData::Adt { adt, .. } => target_adt == Some(*adt),
                 TyData::Never
@@ -2554,6 +2852,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 | TyData::Array { .. }
                 | TyData::Slice(_)
                 | TyData::Ref { .. }
+                | TyData::RawPtr { .. }
                 | TyData::Managed(_)
                 | TyData::Desc(_)
                 | TyData::ErrorUnion { .. }
@@ -2823,6 +3122,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     | TyData::Adt { .. }
                     | TyData::Tuple(_)
                     | TyData::Ref { .. }
+                    | TyData::RawPtr { .. }
                     | TyData::Managed(_)
                     | TyData::Desc(_)
                     | TyData::Opaque(_)
@@ -2995,11 +3295,35 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     let ret_t = self.types.shallow(self.ret_ty);
                     if let TyData::ErrorUnion { err: ret_err, .. } = self.types.data(ret_t).clone()
                     {
-                        if self.types.unify(err_ty, ret_err).is_err() {
+                        let ret_err_s = self.types.shallow(ret_err);
+                        let err_s = self.types.shallow(err_ty);
+                        let matched = if self.types.can_unify(err_s, ret_err_s) {
+                            let _ = self.types.unify(err_s, ret_err_s);
+                            true
+                        } else if let TyData::Union(ret_members) =
+                            self.types.data(ret_err_s).clone()
+                        {
+                            if let TyData::Union(src_members) = self.types.data(err_s).clone() {
+                                src_members.iter().all(|&sm| {
+                                    ret_members.iter().any(|&rm| self.types.can_unify(sm, rm))
+                                })
+                            } else if let Some(&rm) = ret_members
+                                .iter()
+                                .find(|&&rm| self.types.can_unify(err_s, rm))
+                            {
+                                let _ = self.types.unify(err_s, rm);
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if !matched {
                             self.error(
                                 diag::TRY_ERROR_TYPE,
                                 span,
-                                "propagation error type does not match the enclosing function's error type",
+                                "propagation error type does not match or belong to the enclosing function's error type",
                             );
                         }
                     } else if !matches!(self.types.data(ret_t), TyData::Error) {
@@ -3019,10 +3343,21 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 {
                     let ok_ty = args[0];
                     let ret_t = self.types.shallow(self.ret_ty);
-                    if !matches!(
-                        self.types.data(ret_t),
-                        TyData::Adt { adt: AdtRef(0), .. } | TyData::Error
-                    ) {
+                    let ret_data = self.types.data(ret_t).clone();
+                    if matches!(ret_data, TyData::Adt { adt: AdtRef(0), .. } | TyData::Error) {
+                    } else if let TyData::ErrorUnion { ok: ret_ok, .. } = ret_data {
+                        let ret_ok_s = self.types.shallow(ret_ok);
+                        if !matches!(
+                            self.types.data(ret_ok_s),
+                            TyData::Adt { adt: AdtRef(0), .. } | TyData::Error
+                        ) {
+                            self.error(
+                                diag::TRY_RETURN_TYPE,
+                                span,
+                                "optional propagation requires an optional return type; convert to an error with `x.ok_or(e)!`",
+                            );
+                        }
+                    } else {
                         self.error(
                             diag::TRY_RETURN_TYPE,
                             span,
@@ -3045,17 +3380,38 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 self.unsupported("scope placement expressions", span);
                 self.err_expr(span)
             }
-            ast::ExprKind::AddrOf { .. } => {
-                self.unsupported("raw address-of expressions", span);
-                self.err_expr(span)
+            ast::ExprKind::AddrOf { expr: inner, write } => {
+                let place = self.infer(inner);
+                if !is_place(&place.kind) {
+                    if !matches!(self.types.data(self.types.shallow(place.ty)), TyData::Error) {
+                        self.error(
+                            diag::ASSIGN_TARGET,
+                            span,
+                            "raw address-of requires a place expression",
+                        );
+                    }
+                    return self.err_expr(span);
+                }
+                if *write {
+                    self.check_mutable_place(&place, "taken as a writable raw pointer");
+                }
+                let ty = self.types.intern(TyData::RawPtr {
+                    write: *write,
+                    pointee: place.ty,
+                });
+                mk(
+                    ExprKind::AddrOf {
+                        write: *write,
+                        place: Box::new(place),
+                    },
+                    ty,
+                )
             }
-            ast::ExprKind::OptionalChain { .. } => {
-                self.unsupported("optional chaining expressions", span);
-                self.err_expr(span)
+            ast::ExprKind::OptionalChain { expr, postfix } => {
+                self.infer_optional_chain(expr, postfix, span)
             }
-            ast::ExprKind::Coalesce { .. } => {
-                self.unsupported("coalesce expressions", span);
-                self.err_expr(span)
+            ast::ExprKind::Coalesce { expr, else_expr } => {
+                self.infer_coalesce(expr, else_expr, None, span)
             }
             ast::ExprKind::Merge { .. } => {
                 self.unsupported("scope merge blocks", span);
@@ -3077,9 +3433,68 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 self.unsupported("labeled block expressions", span);
                 self.err_expr(span)
             }
-            ast::ExprKind::Return(_) | ast::ExprKind::Break | ast::ExprKind::Continue => {
-                self.unsupported("control-flow expressions", span);
-                self.err_expr(span)
+            ast::ExprKind::Return(val_opt) => {
+                if self.defer_depth > 0 {
+                    self.error(
+                        diag::LOOP_CONTROL,
+                        span,
+                        "cannot `return` out of a `defer` block",
+                    );
+                    return self.err_expr(span);
+                }
+                let ret_ty = self.ret_ty;
+                let value = match val_opt {
+                    Some(v) => {
+                        let e = self.infer_expected(v, ret_ty);
+                        Some(Box::new(self.coerce_value(e, ret_ty, v.span)))
+                    }
+                    None => {
+                        let unit = self.types.unit();
+                        let u = Expr {
+                            kind: ExprKind::Block(Vec::new()),
+                            ty: unit,
+                            span,
+                        };
+                        self.coerce(&u, ret_ty, span);
+                        None
+                    }
+                };
+                mk(ExprKind::Return(value), self.types.never())
+            }
+            ast::ExprKind::Break | ast::ExprKind::Continue => {
+                let is_break = matches!(e.kind, ast::ExprKind::Break);
+                if self.defer_depth > 0 {
+                    self.error(
+                        diag::LOOP_CONTROL,
+                        span,
+                        if is_break {
+                            "cannot `break` out of a `defer` block"
+                        } else {
+                            "cannot `continue` out of a `defer` block"
+                        },
+                    );
+                    return self.err_expr(span);
+                }
+                if self.loop_depth == 0 {
+                    self.error(
+                        diag::LOOP_CONTROL,
+                        span,
+                        if is_break {
+                            "`break` outside of a loop"
+                        } else {
+                            "`continue` outside of a loop"
+                        },
+                    );
+                    return self.err_expr(span);
+                }
+                mk(
+                    if is_break {
+                        ExprKind::Break
+                    } else {
+                        ExprKind::Continue
+                    },
+                    self.types.never(),
+                )
             }
             ast::ExprKind::Closure {
                 move_capture,
@@ -3254,6 +3669,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         | TyData::Int(_)
                         | TyData::Float(_)
                         | TyData::Ref { .. }
+                        | TyData::RawPtr { .. }
                         | TyData::Managed(_)
                         | TyData::Desc(_)
                         | TyData::Tuple(_)
@@ -3481,6 +3897,44 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             ast::ExprKind::MetaBlock(block) => {
                 self.infer_meta_block(block, expr.span, Some(expected))
             }
+            ast::ExprKind::Coalesce {
+                expr: lhs,
+                else_expr,
+            } => self.infer_coalesce(lhs, else_expr, Some(expected), expr.span),
+            ast::ExprKind::Call { callee, arguments }
+                if matches!(ed, TyData::ErrorUnion { .. })
+                    && matches!(
+                        &callee.kind,
+                        ast::ExprKind::ReceiverMember(name) if name == "ok" || name == "err"
+                    ) =>
+            {
+                let TyData::ErrorUnion { ok, err } = ed else {
+                    unreachable!()
+                };
+                let ast::ExprKind::ReceiverMember(name) = &callee.kind else {
+                    unreachable!()
+                };
+                if arguments.len() != 1 {
+                    self.error(
+                        diag::CALL_ARITY,
+                        expr.span,
+                        format!("`.{name}` takes 1 argument"),
+                    );
+                    return self.err_expr(expr.span);
+                }
+                let is_ok = name == "ok";
+                let target_ty = if is_ok { ok } else { err };
+                let v = self.infer_expected(&arguments[0].value, target_ty);
+                let v = self.coerce_value(v, target_ty, arguments[0].span);
+                Expr {
+                    kind: ExprKind::ErrorInject {
+                        ok: is_ok,
+                        value: Box::new(v),
+                    },
+                    ty: expected,
+                    span: expr.span,
+                }
+            }
             ast::ExprKind::Literal(_)
             | ast::ExprKind::Name(_)
             | ast::ExprKind::ReceiverMember(_)
@@ -3494,7 +3948,6 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | ast::ExprKind::AddrOf { .. }
             | ast::ExprKind::Propagate { .. }
             | ast::ExprKind::OptionalChain { .. }
-            | ast::ExprKind::Coalesce { .. }
             | ast::ExprKind::Xor { .. }
             | ast::ExprKind::Give { .. }
             | ast::ExprKind::Binary { .. }
@@ -3800,6 +4253,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | TyData::Array { .. }
             | TyData::Slice(_)
             | TyData::Ref { .. }
+            | TyData::RawPtr { .. }
             | TyData::Managed(_)
             | TyData::Desc(_)
             | TyData::Opaque(_)
@@ -3837,6 +4291,27 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         let xt = self.types.shallow(x.ty);
         match self.types.data(xt).clone() {
             TyData::Ref { pointee, .. } => mk(ExprKind::Deref(Box::new(x)), pointee),
+            TyData::RawPtr { pointee, .. } => {
+                if self.in_unsafe == 0 {
+                    self.error(
+                        "E-UNSAFE-REQUIRED",
+                        span,
+                        "dereferencing a raw pointer requires an `unsafe` block",
+                    );
+                }
+                if matches!(
+                    self.types.data(self.types.shallow(pointee)),
+                    TyData::Opaque(OpaqueKind::CVoid)
+                ) {
+                    self.error(
+                        diag::OPERATOR_TYPE,
+                        span,
+                        "cannot dereference a `c_void` raw pointer",
+                    );
+                    return self.err_expr(span);
+                }
+                mk(ExprKind::Deref(Box::new(x)), pointee)
+            }
             TyData::Error => self.err_expr(span),
             TyData::Var(_) => {
                 self.error(
@@ -4841,6 +5316,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             | TyData::ArrayConst { .. }
                             | TyData::Slice(_)
                             | TyData::Ref { .. }
+                            | TyData::RawPtr { .. }
                             | TyData::Managed(_)
                             | TyData::Opaque(_)
                             | TyData::ErrorUnion { .. }
@@ -4942,6 +5418,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                 | TyData::ArrayConst { .. }
                                 | TyData::Slice(_)
                                 | TyData::Ref { .. }
+                                | TyData::RawPtr { .. }
                                 | TyData::Managed(_)
                                 | TyData::Opaque(_)
                                 | TyData::ErrorUnion { .. }
@@ -5107,6 +5584,175 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         {
             let receiver = self.infer(object);
             let rec_ty = self.types.shallow(receiver.ty);
+            if matches!(
+                mname.as_str(),
+                "addr" | "add" | "cast" | "cast_mut" | "cast_const"
+            ) {
+                let derefed = self.auto_deref(receiver.clone());
+                let bt = self.types.shallow(derefed.ty);
+                if let TyData::RawPtr { write, pointee } = self.types.data(bt).clone() {
+                    match mname.as_str() {
+                        "addr" => {
+                            if explicit.is_some() || !arguments.is_empty() {
+                                self.error(
+                                    diag::CALL_ARITY,
+                                    span,
+                                    "raw pointer `.addr()` takes 0 arguments",
+                                );
+                                return self.err_expr(span);
+                            }
+                            let usize_ty = self.types.int(IntTy::Usize);
+                            return Expr {
+                                kind: ExprKind::PtrCast {
+                                    operand: Box::new(derefed),
+                                },
+                                ty: usize_ty,
+                                span,
+                            };
+                        }
+                        "add" => {
+                            if explicit.is_some() || arguments.len() != 1 {
+                                self.error(
+                                    diag::CALL_ARITY,
+                                    span,
+                                    "raw pointer `.add(n)` takes 1 argument",
+                                );
+                                return self.err_expr(span);
+                            }
+                            if self.in_unsafe == 0 {
+                                self.error(
+                                    "E-UNSAFE-REQUIRED",
+                                    span,
+                                    "raw pointer arithmetic `.add()` requires an `unsafe` block",
+                                );
+                            }
+                            if matches!(
+                                self.types.data(self.types.shallow(pointee)),
+                                TyData::Opaque(OpaqueKind::CVoid)
+                            ) {
+                                self.error(
+                                    diag::OPERATOR_TYPE,
+                                    span,
+                                    "cannot perform pointer arithmetic on a `c_void` raw pointer",
+                                );
+                                return self.err_expr(span);
+                            }
+                            let usize_ty = self.types.int(IntTy::Usize);
+                            let count = self.infer_expected(&arguments[0].value, usize_ty);
+                            let count = self.coerce_value(count, usize_ty, arguments[0].span);
+                            return Expr {
+                                kind: ExprKind::PtrAdd {
+                                    ptr: Box::new(derefed),
+                                    count: Box::new(count),
+                                },
+                                ty: bt,
+                                span,
+                            };
+                        }
+                        "cast_const" => {
+                            if explicit.is_some() || !arguments.is_empty() {
+                                self.error(
+                                    diag::CALL_ARITY,
+                                    span,
+                                    "raw pointer `.cast_const()` takes 0 arguments",
+                                );
+                                return self.err_expr(span);
+                            }
+                            let dst = self.types.intern(TyData::RawPtr {
+                                write: false,
+                                pointee,
+                            });
+                            return Expr {
+                                kind: ExprKind::PtrCast {
+                                    operand: Box::new(derefed),
+                                },
+                                ty: dst,
+                                span,
+                            };
+                        }
+                        "cast_mut" => {
+                            if explicit.is_some() || !arguments.is_empty() {
+                                self.error(
+                                    diag::CALL_ARITY,
+                                    span,
+                                    "raw pointer `.cast_mut()` takes 0 arguments",
+                                );
+                                return self.err_expr(span);
+                            }
+                            if !write && self.in_unsafe == 0 {
+                                self.error(
+                                    "E-UNSAFE-REQUIRED",
+                                    span,
+                                    "casting a read-only raw pointer to writable requires an `unsafe` block",
+                                );
+                            }
+                            let dst = self.types.intern(TyData::RawPtr {
+                                write: true,
+                                pointee,
+                            });
+                            return Expr {
+                                kind: ExprKind::PtrCast {
+                                    operand: Box::new(derefed),
+                                },
+                                ty: dst,
+                                span,
+                            };
+                        }
+                        "cast" => {
+                            if !arguments.is_empty() {
+                                self.error(
+                                    diag::CALL_ARITY,
+                                    span,
+                                    "raw pointer `.cast::<U>()` takes 0 arguments",
+                                );
+                                return self.err_expr(span);
+                            }
+                            let Some([ast::GenericArg::Type(t)]) = explicit.map(Vec::as_slice)
+                            else {
+                                self.error(
+                                    diag::TYPE_ARGUMENT,
+                                    span,
+                                    "raw pointer `.cast::<U>()` requires 1 type argument",
+                                );
+                                return self.err_expr(span);
+                            };
+                            let target_pt = if let ast::TypeKind::Named { path, args } = &t.kind
+                                && path.as_slice() == ["c_void"]
+                                && args.is_empty()
+                            {
+                                self.types.intern(TyData::Opaque(OpaqueKind::CVoid))
+                            } else {
+                                self.resolve_written(t)
+                            };
+                            let target_void = matches!(
+                                self.types.data(self.types.shallow(target_pt)),
+                                TyData::Opaque(OpaqueKind::CVoid)
+                            );
+                            let same_pt =
+                                self.types.shallow(target_pt) == self.types.shallow(pointee);
+                            if !target_void && !same_pt && self.in_unsafe == 0 {
+                                self.error(
+                                    "E-UNSAFE-REQUIRED",
+                                    span,
+                                    "raw pointer `.cast::<U>()` requires an `unsafe` block",
+                                );
+                            }
+                            let dst = self.types.intern(TyData::RawPtr {
+                                write,
+                                pointee: target_pt,
+                            });
+                            return Expr {
+                                kind: ExprKind::PtrCast {
+                                    operand: Box::new(derefed),
+                                },
+                                ty: dst,
+                                span,
+                            };
+                        }
+                        _ => {}
+                    }
+                }
+            }
             if explicit.is_none() && mname == "len" && arguments.is_empty() {
                 let derefed = self.auto_deref(receiver.clone());
                 let bt = self.types.shallow(derefed.ty);
@@ -5122,7 +5768,14 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             if explicit.is_none()
                 && matches!(
                     mname.as_str(),
-                    "is_some" | "is_none" | "is_ok" | "is_err" | "unwrap" | "unwrap_or"
+                    "is_some"
+                        | "is_none"
+                        | "is_ok"
+                        | "is_err"
+                        | "unwrap"
+                        | "expect"
+                        | "unwrap_or"
+                        | "ok_or"
                 )
             {
                 let derefed = self.auto_deref(receiver.clone());
@@ -5136,7 +5789,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     && args.len() == 1
                     && matches!(
                         mname.as_str(),
-                        "is_some" | "is_none" | "unwrap" | "unwrap_or"
+                        "is_some" | "is_none" | "unwrap" | "expect" | "unwrap_or" | "ok_or"
                     )
                 {
                     let args = args.clone();
@@ -5204,14 +5857,18 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                 span,
                             };
                         }
-                        "unwrap" => {
-                            if !arguments.is_empty() {
+                        "unwrap" | "expect" => {
+                            let want_args = usize::from(mname == "expect");
+                            if arguments.len() != want_args {
                                 self.error(
                                     diag::CALL_ARITY,
                                     span,
-                                    "`Option.unwrap` takes 0 arguments",
+                                    format!("`Option.{mname}` takes {want_args} argument(s)"),
                                 );
                                 return self.err_expr(span);
+                            }
+                            if let Some(msg_arg) = arguments.first() {
+                                let _ = self.infer(&msg_arg.value);
                             }
                             self.scopes.push(Vec::new());
                             let val_local = self.declare("__opt_val", ok_ty, false, span);
@@ -5267,6 +5924,121 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                     ],
                                 },
                                 ty: ok_ty,
+                                span,
+                            };
+                        }
+                        "ok_or" => {
+                            if arguments.len() != 1 {
+                                self.error(
+                                    diag::CALL_ARITY,
+                                    span,
+                                    "`Option.ok_or` takes 1 argument",
+                                );
+                                return self.err_expr(span);
+                            }
+                            let err_arg = &arguments[0].value;
+                            let err_expr = self.infer(err_arg);
+                            let err_ty = err_expr.ty;
+                            let res_ty = self.types.intern(TyData::ErrorUnion {
+                                ok: ok_ty,
+                                err: err_ty,
+                            });
+                            self.scopes.push(Vec::new());
+                            let scrut_local = self.declare("__opt_scrut", bt, false, span);
+                            let err_local = self.declare("__opt_err", err_ty, false, err_arg.span);
+                            let val_local = self.declare("__opt_val", ok_ty, false, span);
+                            self.scopes.pop();
+                            return Expr {
+                                kind: ExprKind::Block(vec![
+                                    Stmt::Let {
+                                        pattern: Pat {
+                                            kind: PatKind::Binding(scrut_local),
+                                            ty: bt,
+                                            span,
+                                        },
+                                        init: derefed,
+                                    },
+                                    Stmt::Let {
+                                        pattern: Pat {
+                                            kind: PatKind::Binding(err_local),
+                                            ty: err_ty,
+                                            span: err_arg.span,
+                                        },
+                                        init: err_expr,
+                                    },
+                                    Stmt::Expr(Expr {
+                                        kind: ExprKind::Match {
+                                            scrutinee: Box::new(Expr {
+                                                kind: ExprKind::Local(scrut_local),
+                                                ty: bt,
+                                                span,
+                                            }),
+                                            arms: vec![
+                                                Arm {
+                                                    pattern: Pat {
+                                                        kind: PatKind::Adt {
+                                                            adt: AdtRef(0),
+                                                            variant: 1,
+                                                            args: args.clone(),
+                                                            fields: vec![Pat {
+                                                                kind: PatKind::Binding(val_local),
+                                                                ty: ok_ty,
+                                                                span,
+                                                            }],
+                                                        },
+                                                        ty: bt,
+                                                        span,
+                                                    },
+                                                    guard: None,
+                                                    guard_refs: Vec::new(),
+                                                    body: Expr {
+                                                        kind: ExprKind::ErrorInject {
+                                                            ok: true,
+                                                            value: Box::new(Expr {
+                                                                kind: ExprKind::Local(val_local),
+                                                                ty: ok_ty,
+                                                                span,
+                                                            }),
+                                                        },
+                                                        ty: res_ty,
+                                                        span,
+                                                    },
+                                                    span,
+                                                },
+                                                Arm {
+                                                    pattern: Pat {
+                                                        kind: PatKind::Adt {
+                                                            adt: AdtRef(0),
+                                                            variant: 0,
+                                                            args,
+                                                            fields: Vec::new(),
+                                                        },
+                                                        ty: bt,
+                                                        span,
+                                                    },
+                                                    guard: None,
+                                                    guard_refs: Vec::new(),
+                                                    body: Expr {
+                                                        kind: ExprKind::ErrorInject {
+                                                            ok: false,
+                                                            value: Box::new(Expr {
+                                                                kind: ExprKind::Local(err_local),
+                                                                ty: err_ty,
+                                                                span: err_arg.span,
+                                                            }),
+                                                        },
+                                                        ty: res_ty,
+                                                        span: err_arg.span,
+                                                    },
+                                                    span,
+                                                },
+                                            ],
+                                        },
+                                        ty: res_ty,
+                                        span,
+                                    }),
+                                ]),
+                                ty: res_ty,
                                 span,
                             };
                         }
@@ -5374,7 +6146,10 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     ok: ok_ty,
                     err: err_ty,
                 } = bt_data
-                    && matches!(mname.as_str(), "is_ok" | "is_err" | "unwrap" | "unwrap_or")
+                    && matches!(
+                        mname.as_str(),
+                        "is_ok" | "is_err" | "unwrap" | "expect" | "unwrap_or"
+                    )
                 {
                     let bool_ty = self.types.bool();
                     let never_ty = self.types.never();
@@ -5435,14 +6210,18 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                 span,
                             };
                         }
-                        "unwrap" => {
-                            if !arguments.is_empty() {
+                        "unwrap" | "expect" => {
+                            let want_args = usize::from(mname == "expect");
+                            if arguments.len() != want_args {
                                 self.error(
                                     diag::CALL_ARITY,
                                     span,
-                                    "error union `.unwrap` takes 0 arguments",
+                                    format!("error union `.{mname}` takes {want_args} argument(s)"),
                                 );
                                 return self.err_expr(span);
+                            }
+                            if let Some(msg_arg) = arguments.first() {
+                                let _ = self.infer(&msg_arg.value);
                             }
                             self.scopes.push(Vec::new());
                             let val_local = self.declare("__ok_val", ok_ty, false, span);
@@ -6295,6 +7074,16 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         arguments: &[ast::Argument],
         span: Span,
     ) -> Option<Expr> {
+        if name == "error_ok" || name == "error_err" {
+            self.error(
+                "E-LEGACY-SYNTAX",
+                span,
+                format!(
+                    "`{name}` has been removed; use `.ok(v)` or `.err(e)` with an expected error union type"
+                ),
+            );
+            return Some(self.err_expr(span));
+        }
         if name == "owned_dyn" || name == "box_new" {
             let (t, ctx_ast) = match explicit {
                 Some([ast::GenericArg::Type(t)]) => (t, None),
@@ -8030,6 +8819,1443 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         self.direct_call_with_args(f, type_args, None, arguments, span)
     }
 
+    fn infer_coalesce(
+        &mut self,
+        lhs_ast: &ast::Expr,
+        rhs_ast: &ast::Expr,
+        expected: Option<Ty>,
+        span: Span,
+    ) -> Expr {
+        let lhs = self.infer(lhs_ast);
+        let lt = self.types.shallow(lhs.ty);
+        enum LhsKind {
+            Opt { args: Vec<Ty>, ok_ty: Ty },
+            ErrUnion { ok_ty: Ty, err_ty: Ty },
+        }
+        let lt_data = self.types.data(lt).clone();
+        let lhs_kind = if let TyData::Adt {
+            adt: AdtRef(0),
+            ref args,
+            ..
+        } = lt_data
+            && args.len() == 1
+        {
+            let ok_ty = args[0];
+            LhsKind::Opt {
+                args: args.clone(),
+                ok_ty,
+            }
+        } else if let TyData::ErrorUnion { ok, err } = lt_data {
+            LhsKind::ErrUnion {
+                ok_ty: ok,
+                err_ty: err,
+            }
+        } else if matches!(lt_data, TyData::Error) {
+            return self.err_expr(span);
+        } else {
+            self.error(
+                diag::OPERATOR_TYPE,
+                span,
+                "coalesce `??` requires an optional `T?` or error union `T!E` left-hand operand",
+            );
+            return self.err_expr(span);
+        };
+        let ok_ty = match &lhs_kind {
+            LhsKind::Opt { ok_ty, .. } | LhsKind::ErrUnion { ok_ty, .. } => *ok_ty,
+        };
+        let rhs = match expected {
+            Some(exp) => self.infer_expected(rhs_ast, exp),
+            None => self.infer(rhs_ast),
+        };
+        let rt = self.types.shallow(rhs.ty);
+        let rd = self.types.data(rt).clone();
+        self.scopes.push(Vec::new());
+        let val_local = self.declare("__coalesce_val", ok_ty, false, lhs_ast.span);
+        self.scopes.pop();
+        let val_expr = Expr {
+            kind: ExprKind::Local(val_local),
+            ty: ok_ty,
+            span: lhs_ast.span,
+        };
+        let (res_ty, ok_body, else_body) = if self.types.is_never(rt) || matches!(rd, TyData::Error)
+        {
+            (ok_ty, val_expr, rhs)
+        } else if self.types.can_unify(rt, ok_ty) {
+            let rhs = self.coerce_value(rhs, ok_ty, rhs_ast.span);
+            (ok_ty, val_expr, rhs)
+        } else if let TyData::Adt {
+            adt: AdtRef(0),
+            args: ref r_args,
+            ..
+        } = rd
+            && r_args.len() == 1
+            && self.types.can_unify(ok_ty, r_args[0])
+        {
+            let _ = self.types.unify(ok_ty, r_args[0]);
+            let wrapped = Expr {
+                kind: ExprKind::Adt {
+                    adt: AdtRef(0),
+                    variant: 1,
+                    args: r_args.clone(),
+                    fields: vec![val_expr],
+                },
+                ty: rt,
+                span: lhs_ast.span,
+            };
+            (rt, wrapped, rhs)
+        } else if let TyData::ErrorUnion {
+            ok: r_ok,
+            err: _r_err,
+        } = rd
+        {
+            let r_ok_s = self.types.shallow(r_ok);
+            if let TyData::Adt {
+                adt: AdtRef(0),
+                args: r_opt_args,
+                ..
+            } = self.types.data(r_ok_s).clone()
+                && r_opt_args.len() == 1
+                && self.types.can_unify(ok_ty, r_opt_args[0])
+            {
+                let _ = self.types.unify(ok_ty, r_opt_args[0]);
+                let some_v = Expr {
+                    kind: ExprKind::Adt {
+                        adt: AdtRef(0),
+                        variant: 1,
+                        args: r_opt_args,
+                        fields: vec![val_expr],
+                    },
+                    ty: r_ok_s,
+                    span: lhs_ast.span,
+                };
+                let wrapped = Expr {
+                    kind: ExprKind::ErrorInject {
+                        ok: true,
+                        value: Box::new(some_v),
+                    },
+                    ty: rt,
+                    span: lhs_ast.span,
+                };
+                (rt, wrapped, rhs)
+            } else if self.types.can_unify(ok_ty, r_ok) {
+                let _ = self.types.unify(ok_ty, r_ok);
+                let wrapped = Expr {
+                    kind: ExprKind::ErrorInject {
+                        ok: true,
+                        value: Box::new(val_expr),
+                    },
+                    ty: rt,
+                    span: lhs_ast.span,
+                };
+                (rt, wrapped, rhs)
+            } else {
+                let rhs = self.coerce_value(rhs, ok_ty, rhs_ast.span);
+                (ok_ty, val_expr, rhs)
+            }
+        } else {
+            let rhs = self.coerce_value(rhs, ok_ty, rhs_ast.span);
+            (ok_ty, val_expr, rhs)
+        };
+        let (ok_pat, else_pat) = match lhs_kind {
+            LhsKind::Opt { args, ok_ty } => (
+                Pat {
+                    kind: PatKind::Adt {
+                        adt: AdtRef(0),
+                        variant: 1,
+                        args: args.clone(),
+                        fields: vec![Pat {
+                            kind: PatKind::Binding(val_local),
+                            ty: ok_ty,
+                            span: lhs_ast.span,
+                        }],
+                    },
+                    ty: lt,
+                    span: lhs_ast.span,
+                },
+                Pat {
+                    kind: PatKind::Adt {
+                        adt: AdtRef(0),
+                        variant: 0,
+                        args,
+                        fields: Vec::new(),
+                    },
+                    ty: lt,
+                    span,
+                },
+            ),
+            LhsKind::ErrUnion { ok_ty, err_ty } => (
+                Pat {
+                    kind: PatKind::ErrorArm {
+                        ok: true,
+                        inner: Box::new(Pat {
+                            kind: PatKind::Binding(val_local),
+                            ty: ok_ty,
+                            span: lhs_ast.span,
+                        }),
+                    },
+                    ty: lt,
+                    span: lhs_ast.span,
+                },
+                Pat {
+                    kind: PatKind::ErrorArm {
+                        ok: false,
+                        inner: Box::new(self.wild(err_ty, span)),
+                    },
+                    ty: lt,
+                    span,
+                },
+            ),
+        };
+        Expr {
+            kind: ExprKind::Match {
+                scrutinee: Box::new(lhs),
+                arms: vec![
+                    Arm {
+                        pattern: ok_pat,
+                        guard: None,
+                        guard_refs: Vec::new(),
+                        body: ok_body,
+                        span: lhs_ast.span,
+                    },
+                    Arm {
+                        pattern: else_pat,
+                        guard: None,
+                        guard_refs: Vec::new(),
+                        body: else_body,
+                        span: rhs_ast.span,
+                    },
+                ],
+            },
+            ty: res_ty,
+            span,
+        }
+    }
+
+    fn build_chain_segment_ast(
+        base_name: &str,
+        seg: &[&ast::ChainStep],
+        base_span: Span,
+    ) -> ast::Expr {
+        let mk = |kind, span| ast::Expr {
+            kind,
+            span,
+            semantic: Default::default(),
+        };
+        let mut cur = mk(ast::ExprKind::Name(base_name.to_owned()), base_span);
+        for step in seg {
+            cur = match step {
+                ast::ChainStep::Member { member, span, .. } => mk(
+                    ast::ExprKind::Member {
+                        object: Box::new(cur),
+                        member: member.clone(),
+                    },
+                    *span,
+                ),
+                ast::ChainStep::Index { index, span, .. } => mk(
+                    ast::ExprKind::Index {
+                        object: Box::new(cur),
+                        index: index.clone(),
+                    },
+                    *span,
+                ),
+                ast::ChainStep::Slice { start, end, span } => mk(
+                    ast::ExprKind::Slice {
+                        object: Box::new(cur),
+                        start: start.clone(),
+                        end: end.clone(),
+                    },
+                    *span,
+                ),
+                ast::ChainStep::Call { arguments, span } => mk(
+                    ast::ExprKind::Call {
+                        callee: Box::new(cur),
+                        arguments: arguments.clone(),
+                    },
+                    *span,
+                ),
+                ast::ChainStep::TypeApply { arguments, span } => mk(
+                    ast::ExprKind::TypeApply {
+                        callee: Box::new(cur),
+                        arguments: arguments.clone(),
+                    },
+                    *span,
+                ),
+                ast::ChainStep::Propagate { span } => mk(
+                    ast::ExprKind::Propagate {
+                        expr: Box::new(cur),
+                    },
+                    *span,
+                ),
+                ast::ChainStep::Deref { span } => mk(
+                    ast::ExprKind::Deref {
+                        expr: Box::new(cur),
+                    },
+                    *span,
+                ),
+                ast::ChainStep::Borrow { unique, span } => mk(
+                    ast::ExprKind::Borrow {
+                        expr: Box::new(cur),
+                        unique: *unique,
+                    },
+                    *span,
+                ),
+                ast::ChainStep::AddrOf { write, span } => mk(
+                    ast::ExprKind::AddrOf {
+                        expr: Box::new(cur),
+                        write: *write,
+                    },
+                    *span,
+                ),
+                ast::ChainStep::Place { scope, span } => mk(
+                    ast::ExprKind::Place {
+                        expr: Box::new(cur),
+                        scope: scope.clone(),
+                    },
+                    *span,
+                ),
+            };
+        }
+        cur
+    }
+
+    fn split_chain_segments<'s>(postfix: &'s [ast::ChainStep]) -> Vec<Vec<&'s ast::ChainStep>> {
+        let mut segments: Vec<Vec<&'s ast::ChainStep>> = Vec::new();
+        for step in postfix {
+            let is_opt = matches!(
+                step,
+                ast::ChainStep::Member { optional: true, .. }
+                    | ast::ChainStep::Index { optional: true, .. }
+            );
+            if is_opt || segments.is_empty() {
+                segments.push(vec![step]);
+            } else if let Some(last) = segments.last_mut() {
+                last.push(step);
+            }
+        }
+        segments
+    }
+
+    fn chain_wrap_err(
+        &mut self,
+        err_expr: Expr,
+        src_err_ty: Ty,
+        final_ty: Ty,
+        final_err_ty: Ty,
+        span: Span,
+    ) -> Expr {
+        let src_s = self.types.shallow(src_err_ty);
+        let dst_s = self.types.shallow(final_err_ty);
+        let injected = if src_s == dst_s {
+            err_expr
+        } else if let TyData::Union(dst_members) = self.types.data(dst_s).clone() {
+            if let TyData::Union(src_members) = self.types.data(src_s).clone() {
+                let mut arms = Vec::with_capacity(src_members.len());
+                for &sm in &src_members {
+                    self.scopes.push(Vec::new());
+                    let m_local = self.declare("__chain_err_m", sm, false, span);
+                    self.scopes.pop();
+                    arms.push(Arm {
+                        pattern: Pat {
+                            kind: PatKind::UnionArm {
+                                member_ty: sm,
+                                inner: Box::new(Pat {
+                                    kind: PatKind::Binding(m_local),
+                                    ty: sm,
+                                    span,
+                                }),
+                            },
+                            ty: src_s,
+                            span,
+                        },
+                        guard: None,
+                        guard_refs: Vec::new(),
+                        body: Expr {
+                            kind: ExprKind::UnionInject {
+                                value: Box::new(Expr {
+                                    kind: ExprKind::Local(m_local),
+                                    ty: sm,
+                                    span,
+                                }),
+                            },
+                            ty: dst_s,
+                            span,
+                        },
+                        span,
+                    });
+                }
+                let _ = dst_members;
+                Expr {
+                    kind: ExprKind::Match {
+                        scrutinee: Box::new(err_expr),
+                        arms,
+                    },
+                    ty: dst_s,
+                    span,
+                }
+            } else {
+                Expr {
+                    kind: ExprKind::UnionInject {
+                        value: Box::new(err_expr),
+                    },
+                    ty: dst_s,
+                    span,
+                }
+            }
+        } else {
+            err_expr
+        };
+        Expr {
+            kind: ExprKind::ErrorInject {
+                ok: false,
+                value: Box::new(injected),
+            },
+            ty: final_ty,
+            span,
+        }
+    }
+
+    fn infer_optional_chain(
+        &mut self,
+        base_ast: &ast::Expr,
+        postfix: &[ast::ChainStep],
+        span: Span,
+    ) -> Expr {
+        let segments = Self::split_chain_segments(postfix);
+        if segments.is_empty() {
+            return self.infer(base_ast);
+        }
+
+        enum ChainFrame {
+            Opt {
+                scrut: Expr,
+                scrut_ty: Ty,
+                opt_args: Vec<Ty>,
+                payload_ty: Ty,
+                ref_mut: Option<bool>,
+                local: LocalId,
+                span: Span,
+            },
+            Err {
+                scrut: Expr,
+                scrut_ty: Ty,
+                ok_ty: Ty,
+                err_ty: Ty,
+                ref_mut: Option<bool>,
+                local: LocalId,
+                span: Span,
+            },
+            ErrOpt {
+                scrut: Expr,
+                scrut_ty: Ty,
+                ok_ty: Ty,
+                err_ty: Ty,
+                opt_args: Vec<Ty>,
+                payload_ty: Ty,
+                ref_mut: Option<bool>,
+                local: LocalId,
+                span: Span,
+            },
+        }
+
+        let mut frames: Vec<ChainFrame> = Vec::with_capacity(segments.len());
+        let mut saw_opt = false;
+        let mut err_tys: Vec<Ty> = Vec::new();
+        let mut cur_expr = self.infer(base_ast);
+
+        for (seg_idx, seg) in segments.iter().enumerate() {
+            let step_span = cur_expr.span;
+            let mut scrut = cur_expr;
+            let mut ref_mut: Option<bool> = None;
+            let mut scrut_ty = self.types.shallow(scrut.ty);
+            if let TyData::Ref {
+                mutable, pointee, ..
+            } = self.types.data(scrut_ty).clone()
+            {
+                let pt_s = self.types.shallow(pointee);
+                if matches!(
+                    self.types.data(pt_s),
+                    TyData::Adt { adt: AdtRef(0), .. } | TyData::ErrorUnion { .. }
+                ) {
+                    scrut = Expr {
+                        kind: ExprKind::Deref(Box::new(scrut)),
+                        ty: pt_s,
+                        span: step_span,
+                    };
+                    scrut_ty = pt_s;
+                    ref_mut = Some(mutable);
+                }
+            }
+            let bind_name = format!("__chain_v_{seg_idx}");
+            let scrut_data = self.types.data(scrut_ty).clone();
+            let (frame, bind_ty) = if let TyData::Adt {
+                adt: AdtRef(0),
+                ref args,
+                ..
+            } = scrut_data
+                && args.len() == 1
+            {
+                saw_opt = true;
+                let payload_ty = args[0];
+                let bty = match ref_mut {
+                    Some(m) => self.types.intern(TyData::Ref {
+                        region: None,
+                        mutable: m,
+                        pointee: payload_ty,
+                    }),
+                    None => payload_ty,
+                };
+                self.scopes.push(Vec::new());
+                let local = self.declare(&bind_name, bty, false, step_span);
+                (
+                    ChainFrame::Opt {
+                        scrut,
+                        scrut_ty,
+                        opt_args: args.clone(),
+                        payload_ty,
+                        ref_mut,
+                        local,
+                        span: step_span,
+                    },
+                    bty,
+                )
+            } else if let TyData::ErrorUnion { ok, err } = scrut_data {
+                err_tys.push(err);
+                let ok_s = self.types.shallow(ok);
+                if let TyData::Adt {
+                    adt: AdtRef(0),
+                    args,
+                    ..
+                } = self.types.data(ok_s).clone()
+                    && args.len() == 1
+                {
+                    saw_opt = true;
+                    let payload_ty = args[0];
+                    let bty = match ref_mut {
+                        Some(m) => self.types.intern(TyData::Ref {
+                            region: None,
+                            mutable: m,
+                            pointee: payload_ty,
+                        }),
+                        None => payload_ty,
+                    };
+                    self.scopes.push(Vec::new());
+                    let local = self.declare(&bind_name, bty, false, step_span);
+                    (
+                        ChainFrame::ErrOpt {
+                            scrut,
+                            scrut_ty,
+                            ok_ty: ok_s,
+                            err_ty: err,
+                            opt_args: args,
+                            payload_ty,
+                            ref_mut,
+                            local,
+                            span: step_span,
+                        },
+                        bty,
+                    )
+                } else {
+                    let bty = match ref_mut {
+                        Some(m) => self.types.intern(TyData::Ref {
+                            region: None,
+                            mutable: m,
+                            pointee: ok_s,
+                        }),
+                        None => ok_s,
+                    };
+                    self.scopes.push(Vec::new());
+                    let local = self.declare(&bind_name, bty, false, step_span);
+                    (
+                        ChainFrame::Err {
+                            scrut,
+                            scrut_ty,
+                            ok_ty: ok_s,
+                            err_ty: err,
+                            ref_mut,
+                            local,
+                            span: step_span,
+                        },
+                        bty,
+                    )
+                }
+            } else if matches!(scrut_data, TyData::Error) {
+                for _ in 0..frames.len() {
+                    self.scopes.pop();
+                }
+                return self.err_expr(span);
+            } else {
+                self.error(
+                    diag::OPERATOR_TYPE,
+                    step_span,
+                    "optional chaining requires an optional `T?` or error union `T!E` operand",
+                );
+                for _ in 0..frames.len() {
+                    self.scopes.pop();
+                }
+                return self.err_expr(span);
+            };
+            let _ = bind_ty;
+            frames.push(frame);
+            let seg_ast = Self::build_chain_segment_ast(&bind_name, seg, step_span);
+            cur_expr = self.infer(&seg_ast);
+        }
+
+        // Pop all chain binding scopes now that all segments have been inferred.
+        for _ in 0..frames.len() {
+            self.scopes.pop();
+        }
+
+        // Statically flatten leaf Option / ErrorUnion layers ONLY (never peel TyData::Param).
+        enum LeafKind {
+            Plain,
+            Opt {
+                opt_args: Vec<Ty>,
+                payload_ty: Ty,
+            },
+            Err {
+                ok_ty: Ty,
+                err_ty: Ty,
+            },
+            ErrOpt {
+                ok_ty: Ty,
+                err_ty: Ty,
+                opt_args: Vec<Ty>,
+                payload_ty: Ty,
+            },
+        }
+        let leaf_ty = self.types.shallow(cur_expr.ty);
+        let leaf_data = self.types.data(leaf_ty).clone();
+        let (leaf_kind, final_payload) = if let TyData::Adt {
+            adt: AdtRef(0),
+            ref args,
+            ..
+        } = leaf_data
+            && args.len() == 1
+        {
+            saw_opt = true;
+            let p = args[0];
+            (
+                LeafKind::Opt {
+                    opt_args: args.clone(),
+                    payload_ty: p,
+                },
+                p,
+            )
+        } else if let TyData::ErrorUnion { ok, err } = leaf_data {
+            err_tys.push(err);
+            let ok_s = self.types.shallow(ok);
+            if let TyData::Adt {
+                adt: AdtRef(0),
+                args,
+                ..
+            } = self.types.data(ok_s).clone()
+                && args.len() == 1
+            {
+                saw_opt = true;
+                let p = args[0];
+                (
+                    LeafKind::ErrOpt {
+                        ok_ty: ok_s,
+                        err_ty: err,
+                        opt_args: args,
+                        payload_ty: p,
+                    },
+                    p,
+                )
+            } else {
+                (
+                    LeafKind::Err {
+                        ok_ty: ok_s,
+                        err_ty: err,
+                    },
+                    ok_s,
+                )
+            }
+        } else {
+            (LeafKind::Plain, leaf_ty)
+        };
+
+        let final_err_ty = if err_tys.is_empty() {
+            None
+        } else {
+            let mut flat = Vec::new();
+            for et in err_tys {
+                let s = self.types.shallow(et);
+                if let TyData::Union(ms) = self.types.data(s).clone() {
+                    flat.extend(ms);
+                } else {
+                    flat.push(s);
+                }
+            }
+            Some(self.types.canonicalize_union_raw(flat))
+        };
+
+        let final_opt_ty = if saw_opt {
+            Some(self.types.intern(TyData::Adt {
+                adt: AdtRef(0),
+                args: vec![final_payload],
+                regions: Vec::new(),
+            }))
+        } else {
+            None
+        };
+        let final_ty = match (final_opt_ty, final_err_ty) {
+            (Some(opt_ty), None) => opt_ty,
+            (None, Some(e_ty)) => self.types.intern(TyData::ErrorUnion {
+                ok: final_payload,
+                err: e_ty,
+            }),
+            (Some(opt_ty), Some(e_ty)) => self.types.intern(TyData::ErrorUnion {
+                ok: opt_ty,
+                err: e_ty,
+            }),
+            (None, None) => final_payload,
+        };
+
+        let make_some = |val: Expr, sp: Span| -> Expr {
+            match (final_opt_ty, final_err_ty) {
+                (Some(opt_ty), None) => Expr {
+                    kind: ExprKind::Adt {
+                        adt: AdtRef(0),
+                        variant: 1,
+                        args: vec![final_payload],
+                        fields: vec![val],
+                    },
+                    ty: opt_ty,
+                    span: sp,
+                },
+                (None, Some(_)) => Expr {
+                    kind: ExprKind::ErrorInject {
+                        ok: true,
+                        value: Box::new(val),
+                    },
+                    ty: final_ty,
+                    span: sp,
+                },
+                (Some(opt_ty), Some(_)) => {
+                    let s = Expr {
+                        kind: ExprKind::Adt {
+                            adt: AdtRef(0),
+                            variant: 1,
+                            args: vec![final_payload],
+                            fields: vec![val],
+                        },
+                        ty: opt_ty,
+                        span: sp,
+                    };
+                    Expr {
+                        kind: ExprKind::ErrorInject {
+                            ok: true,
+                            value: Box::new(s),
+                        },
+                        ty: final_ty,
+                        span: sp,
+                    }
+                }
+                (None, None) => val,
+            }
+        };
+
+        let make_none = |sp: Span| -> Expr {
+            let opt_ty = final_opt_ty.expect("make_none requires saw_opt");
+            let none_e = Expr {
+                kind: ExprKind::Adt {
+                    adt: AdtRef(0),
+                    variant: 0,
+                    args: vec![final_payload],
+                    fields: Vec::new(),
+                },
+                ty: opt_ty,
+                span: sp,
+            };
+            if final_err_ty.is_some() {
+                Expr {
+                    kind: ExprKind::ErrorInject {
+                        ok: true,
+                        value: Box::new(none_e),
+                    },
+                    ty: final_ty,
+                    span: sp,
+                }
+            } else {
+                none_e
+            }
+        };
+
+        let leaf_span = cur_expr.span;
+        let mut body = match leaf_kind {
+            LeafKind::Plain => make_some(cur_expr, leaf_span),
+            LeafKind::Opt {
+                opt_args,
+                payload_ty,
+            } => {
+                if final_err_ty.is_none() {
+                    cur_expr
+                } else {
+                    self.scopes.push(Vec::new());
+                    let lv = self.declare("__chain_leaf", payload_ty, false, leaf_span);
+                    self.scopes.pop();
+                    Expr {
+                        kind: ExprKind::Match {
+                            scrutinee: Box::new(cur_expr),
+                            arms: vec![
+                                Arm {
+                                    pattern: Pat {
+                                        kind: PatKind::Adt {
+                                            adt: AdtRef(0),
+                                            variant: 1,
+                                            args: opt_args.clone(),
+                                            fields: vec![Pat {
+                                                kind: PatKind::Binding(lv),
+                                                ty: payload_ty,
+                                                span: leaf_span,
+                                            }],
+                                        },
+                                        ty: leaf_ty,
+                                        span: leaf_span,
+                                    },
+                                    guard: None,
+                                    guard_refs: Vec::new(),
+                                    body: make_some(
+                                        Expr {
+                                            kind: ExprKind::Local(lv),
+                                            ty: payload_ty,
+                                            span: leaf_span,
+                                        },
+                                        leaf_span,
+                                    ),
+                                    span: leaf_span,
+                                },
+                                Arm {
+                                    pattern: Pat {
+                                        kind: PatKind::Adt {
+                                            adt: AdtRef(0),
+                                            variant: 0,
+                                            args: opt_args,
+                                            fields: Vec::new(),
+                                        },
+                                        ty: leaf_ty,
+                                        span: leaf_span,
+                                    },
+                                    guard: None,
+                                    guard_refs: Vec::new(),
+                                    body: make_none(leaf_span),
+                                    span: leaf_span,
+                                },
+                            ],
+                        },
+                        ty: final_ty,
+                        span: leaf_span,
+                    }
+                }
+            }
+            LeafKind::Err { ok_ty, err_ty } => {
+                let fe = final_err_ty.expect("final_err_ty");
+                if !saw_opt && self.types.shallow(err_ty) == self.types.shallow(fe) {
+                    cur_expr
+                } else {
+                    self.scopes.push(Vec::new());
+                    let lv = self.declare("__chain_leaf_ok", ok_ty, false, leaf_span);
+                    let le = self.declare("__chain_leaf_err", err_ty, false, leaf_span);
+                    self.scopes.pop();
+                    let err_body = self.chain_wrap_err(
+                        Expr {
+                            kind: ExprKind::Local(le),
+                            ty: err_ty,
+                            span: leaf_span,
+                        },
+                        err_ty,
+                        final_ty,
+                        fe,
+                        leaf_span,
+                    );
+                    Expr {
+                        kind: ExprKind::Match {
+                            scrutinee: Box::new(cur_expr),
+                            arms: vec![
+                                Arm {
+                                    pattern: Pat {
+                                        kind: PatKind::ErrorArm {
+                                            ok: true,
+                                            inner: Box::new(Pat {
+                                                kind: PatKind::Binding(lv),
+                                                ty: ok_ty,
+                                                span: leaf_span,
+                                            }),
+                                        },
+                                        ty: leaf_ty,
+                                        span: leaf_span,
+                                    },
+                                    guard: None,
+                                    guard_refs: Vec::new(),
+                                    body: make_some(
+                                        Expr {
+                                            kind: ExprKind::Local(lv),
+                                            ty: ok_ty,
+                                            span: leaf_span,
+                                        },
+                                        leaf_span,
+                                    ),
+                                    span: leaf_span,
+                                },
+                                Arm {
+                                    pattern: Pat {
+                                        kind: PatKind::ErrorArm {
+                                            ok: false,
+                                            inner: Box::new(Pat {
+                                                kind: PatKind::Binding(le),
+                                                ty: err_ty,
+                                                span: leaf_span,
+                                            }),
+                                        },
+                                        ty: leaf_ty,
+                                        span: leaf_span,
+                                    },
+                                    guard: None,
+                                    guard_refs: Vec::new(),
+                                    body: err_body,
+                                    span: leaf_span,
+                                },
+                            ],
+                        },
+                        ty: final_ty,
+                        span: leaf_span,
+                    }
+                }
+            }
+            LeafKind::ErrOpt {
+                ok_ty,
+                err_ty,
+                opt_args,
+                payload_ty,
+            } => {
+                let fe = final_err_ty.expect("final_err_ty");
+                if self.types.shallow(err_ty) == self.types.shallow(fe) {
+                    cur_expr
+                } else {
+                    self.scopes.push(Vec::new());
+                    let lv = self.declare("__chain_leaf_ok", payload_ty, false, leaf_span);
+                    let le = self.declare("__chain_leaf_err", err_ty, false, leaf_span);
+                    self.scopes.pop();
+                    let err_body = self.chain_wrap_err(
+                        Expr {
+                            kind: ExprKind::Local(le),
+                            ty: err_ty,
+                            span: leaf_span,
+                        },
+                        err_ty,
+                        final_ty,
+                        fe,
+                        leaf_span,
+                    );
+                    Expr {
+                        kind: ExprKind::Match {
+                            scrutinee: Box::new(cur_expr),
+                            arms: vec![
+                                Arm {
+                                    pattern: Pat {
+                                        kind: PatKind::ErrorArm {
+                                            ok: true,
+                                            inner: Box::new(Pat {
+                                                kind: PatKind::Adt {
+                                                    adt: AdtRef(0),
+                                                    variant: 1,
+                                                    args: opt_args.clone(),
+                                                    fields: vec![Pat {
+                                                        kind: PatKind::Binding(lv),
+                                                        ty: payload_ty,
+                                                        span: leaf_span,
+                                                    }],
+                                                },
+                                                ty: ok_ty,
+                                                span: leaf_span,
+                                            }),
+                                        },
+                                        ty: leaf_ty,
+                                        span: leaf_span,
+                                    },
+                                    guard: None,
+                                    guard_refs: Vec::new(),
+                                    body: make_some(
+                                        Expr {
+                                            kind: ExprKind::Local(lv),
+                                            ty: payload_ty,
+                                            span: leaf_span,
+                                        },
+                                        leaf_span,
+                                    ),
+                                    span: leaf_span,
+                                },
+                                Arm {
+                                    pattern: Pat {
+                                        kind: PatKind::ErrorArm {
+                                            ok: true,
+                                            inner: Box::new(Pat {
+                                                kind: PatKind::Adt {
+                                                    adt: AdtRef(0),
+                                                    variant: 0,
+                                                    args: opt_args,
+                                                    fields: Vec::new(),
+                                                },
+                                                ty: ok_ty,
+                                                span: leaf_span,
+                                            }),
+                                        },
+                                        ty: leaf_ty,
+                                        span: leaf_span,
+                                    },
+                                    guard: None,
+                                    guard_refs: Vec::new(),
+                                    body: make_none(leaf_span),
+                                    span: leaf_span,
+                                },
+                                Arm {
+                                    pattern: Pat {
+                                        kind: PatKind::ErrorArm {
+                                            ok: false,
+                                            inner: Box::new(Pat {
+                                                kind: PatKind::Binding(le),
+                                                ty: err_ty,
+                                                span: leaf_span,
+                                            }),
+                                        },
+                                        ty: leaf_ty,
+                                        span: leaf_span,
+                                    },
+                                    guard: None,
+                                    guard_refs: Vec::new(),
+                                    body: err_body,
+                                    span: leaf_span,
+                                },
+                            ],
+                        },
+                        ty: final_ty,
+                        span: leaf_span,
+                    }
+                }
+            }
+        };
+
+        let make_bind_pat = |local: LocalId, payload_ty: Ty, ref_mut: Option<bool>, sp: Span| {
+            let kind = match ref_mut {
+                Some(mutable) => PatKind::RefBinding { mutable, local },
+                None => PatKind::Binding(local),
+            };
+            Pat {
+                kind,
+                ty: payload_ty,
+                span: sp,
+            }
+        };
+
+        for frame in frames.into_iter().rev() {
+            body = match frame {
+                ChainFrame::Opt {
+                    scrut,
+                    scrut_ty,
+                    opt_args,
+                    payload_ty,
+                    ref_mut,
+                    local,
+                    span: fspan,
+                } => Expr {
+                    kind: ExprKind::Match {
+                        scrutinee: Box::new(scrut),
+                        arms: vec![
+                            Arm {
+                                pattern: Pat {
+                                    kind: PatKind::Adt {
+                                        adt: AdtRef(0),
+                                        variant: 1,
+                                        args: opt_args.clone(),
+                                        fields: vec![make_bind_pat(
+                                            local, payload_ty, ref_mut, fspan,
+                                        )],
+                                    },
+                                    ty: scrut_ty,
+                                    span: fspan,
+                                },
+                                guard: None,
+                                guard_refs: Vec::new(),
+                                body,
+                                span: fspan,
+                            },
+                            Arm {
+                                pattern: Pat {
+                                    kind: PatKind::Adt {
+                                        adt: AdtRef(0),
+                                        variant: 0,
+                                        args: opt_args,
+                                        fields: Vec::new(),
+                                    },
+                                    ty: scrut_ty,
+                                    span: fspan,
+                                },
+                                guard: None,
+                                guard_refs: Vec::new(),
+                                body: make_none(fspan),
+                                span: fspan,
+                            },
+                        ],
+                    },
+                    ty: final_ty,
+                    span: fspan,
+                },
+                ChainFrame::Err {
+                    scrut,
+                    scrut_ty,
+                    ok_ty,
+                    err_ty,
+                    ref_mut,
+                    local,
+                    span: fspan,
+                } => {
+                    let fe = final_err_ty.expect("final_err_ty");
+                    self.scopes.push(Vec::new());
+                    let err_local = self.declare("__chain_err", err_ty, false, fspan);
+                    self.scopes.pop();
+                    let err_body = self.chain_wrap_err(
+                        Expr {
+                            kind: ExprKind::Local(err_local),
+                            ty: err_ty,
+                            span: fspan,
+                        },
+                        err_ty,
+                        final_ty,
+                        fe,
+                        fspan,
+                    );
+                    Expr {
+                        kind: ExprKind::Match {
+                            scrutinee: Box::new(scrut),
+                            arms: vec![
+                                Arm {
+                                    pattern: Pat {
+                                        kind: PatKind::ErrorArm {
+                                            ok: true,
+                                            inner: Box::new(make_bind_pat(
+                                                local, ok_ty, ref_mut, fspan,
+                                            )),
+                                        },
+                                        ty: scrut_ty,
+                                        span: fspan,
+                                    },
+                                    guard: None,
+                                    guard_refs: Vec::new(),
+                                    body,
+                                    span: fspan,
+                                },
+                                Arm {
+                                    pattern: Pat {
+                                        kind: PatKind::ErrorArm {
+                                            ok: false,
+                                            inner: Box::new(Pat {
+                                                kind: PatKind::Binding(err_local),
+                                                ty: err_ty,
+                                                span: fspan,
+                                            }),
+                                        },
+                                        ty: scrut_ty,
+                                        span: fspan,
+                                    },
+                                    guard: None,
+                                    guard_refs: Vec::new(),
+                                    body: err_body,
+                                    span: fspan,
+                                },
+                            ],
+                        },
+                        ty: final_ty,
+                        span: fspan,
+                    }
+                }
+                ChainFrame::ErrOpt {
+                    scrut,
+                    scrut_ty,
+                    ok_ty,
+                    err_ty,
+                    opt_args,
+                    payload_ty,
+                    ref_mut,
+                    local,
+                    span: fspan,
+                } => {
+                    let fe = final_err_ty.expect("final_err_ty");
+                    self.scopes.push(Vec::new());
+                    let err_local = self.declare("__chain_err", err_ty, false, fspan);
+                    self.scopes.pop();
+                    let err_body = self.chain_wrap_err(
+                        Expr {
+                            kind: ExprKind::Local(err_local),
+                            ty: err_ty,
+                            span: fspan,
+                        },
+                        err_ty,
+                        final_ty,
+                        fe,
+                        fspan,
+                    );
+                    Expr {
+                        kind: ExprKind::Match {
+                            scrutinee: Box::new(scrut),
+                            arms: vec![
+                                Arm {
+                                    pattern: Pat {
+                                        kind: PatKind::ErrorArm {
+                                            ok: true,
+                                            inner: Box::new(Pat {
+                                                kind: PatKind::Adt {
+                                                    adt: AdtRef(0),
+                                                    variant: 1,
+                                                    args: opt_args.clone(),
+                                                    fields: vec![make_bind_pat(
+                                                        local, payload_ty, ref_mut, fspan,
+                                                    )],
+                                                },
+                                                ty: ok_ty,
+                                                span: fspan,
+                                            }),
+                                        },
+                                        ty: scrut_ty,
+                                        span: fspan,
+                                    },
+                                    guard: None,
+                                    guard_refs: Vec::new(),
+                                    body,
+                                    span: fspan,
+                                },
+                                Arm {
+                                    pattern: Pat {
+                                        kind: PatKind::ErrorArm {
+                                            ok: true,
+                                            inner: Box::new(Pat {
+                                                kind: PatKind::Adt {
+                                                    adt: AdtRef(0),
+                                                    variant: 0,
+                                                    args: opt_args,
+                                                    fields: Vec::new(),
+                                                },
+                                                ty: ok_ty,
+                                                span: fspan,
+                                            }),
+                                        },
+                                        ty: scrut_ty,
+                                        span: fspan,
+                                    },
+                                    guard: None,
+                                    guard_refs: Vec::new(),
+                                    body: make_none(fspan),
+                                    span: fspan,
+                                },
+                                Arm {
+                                    pattern: Pat {
+                                        kind: PatKind::ErrorArm {
+                                            ok: false,
+                                            inner: Box::new(Pat {
+                                                kind: PatKind::Binding(err_local),
+                                                ty: err_ty,
+                                                span: fspan,
+                                            }),
+                                        },
+                                        ty: scrut_ty,
+                                        span: fspan,
+                                    },
+                                    guard: None,
+                                    guard_refs: Vec::new(),
+                                    body: err_body,
+                                    span: fspan,
+                                },
+                            ],
+                        },
+                        ty: final_ty,
+                        span: fspan,
+                    }
+                }
+            };
+        }
+        body
+    }
+
+    fn infer_optional_chain_assign(
+        &mut self,
+        base_ast: &ast::Expr,
+        postfix: &[ast::ChainStep],
+        bin: Option<BinOp>,
+        value: &ast::Expr,
+        span: Span,
+    ) -> Expr {
+        let unit = self.types.unit();
+        let segments = Self::split_chain_segments(postfix);
+        if segments.is_empty() {
+            return self.err_expr(span);
+        }
+
+        struct AssignFrame {
+            scrut: Expr,
+            scrut_ty: Ty,
+            opt_args: Vec<Ty>,
+            payload_ty: Ty,
+            local: LocalId,
+            span: Span,
+        }
+
+        let mut frames: Vec<AssignFrame> = Vec::with_capacity(segments.len());
+        let mut cur_place = self.infer(base_ast);
+        for (seg_idx, seg) in segments.iter().enumerate() {
+            let fspan = cur_place.span;
+            let cur_deref = self.auto_deref(cur_place);
+            let scrut_ty = self.types.shallow(cur_deref.ty);
+            let TyData::Adt {
+                adt: AdtRef(0),
+                args,
+                ..
+            } = self.types.data(scrut_ty).clone()
+            else {
+                if !matches!(self.types.data(scrut_ty), TyData::Error) {
+                    self.error(
+                        diag::OPERATOR_TYPE,
+                        fspan,
+                        "optional assignment target requires an optional `T?` intermediate value",
+                    );
+                }
+                for _ in 0..frames.len() {
+                    self.scopes.pop();
+                }
+                return self.err_expr(span);
+            };
+            if args.len() != 1 {
+                for _ in 0..frames.len() {
+                    self.scopes.pop();
+                }
+                return self.err_expr(span);
+            }
+            let payload_ty = args[0];
+            // If payload itself is not a mutable ref, the Option container must be assignable.
+            let payload_is_ref = matches!(
+                self.types.data(self.types.shallow(payload_ty)),
+                TyData::Ref { .. }
+            );
+            let (bind_ty, use_mut_ref_pat) = if payload_is_ref {
+                (payload_ty, false)
+            } else {
+                self.check_assignable(&cur_deref);
+                (
+                    self.types.intern(TyData::Ref {
+                        region: None,
+                        mutable: true,
+                        pointee: payload_ty,
+                    }),
+                    true,
+                )
+            };
+            let bind_name = format!("__chain_assign_{seg_idx}");
+            self.scopes.push(Vec::new());
+            let local = self.declare(&bind_name, bind_ty, false, fspan);
+            let _ = use_mut_ref_pat;
+            frames.push(AssignFrame {
+                scrut: cur_deref,
+                scrut_ty,
+                opt_args: args,
+                payload_ty,
+                local,
+                span: fspan,
+            });
+            let seg_ast = Self::build_chain_segment_ast(&bind_name, seg, fspan);
+            cur_place = self.infer(&seg_ast);
+        }
+
+        // Leaf assignment (rhs evaluated ONLY when all optional guards succeed).
+        self.check_assignable(&cur_place);
+        let rhs = if bin.is_none() {
+            let v = self.infer_expected(value, cur_place.ty);
+            self.coerce_value(v, cur_place.ty, value.span)
+        } else {
+            let v = self.infer(value);
+            self.coerce(&v, cur_place.ty, value.span);
+            v
+        };
+        for _ in 0..frames.len() {
+            self.scopes.pop();
+        }
+        let mut body = Expr {
+            kind: ExprKind::Assign {
+                place: Box::new(cur_place),
+                op: bin,
+                value: Box::new(rhs),
+            },
+            ty: unit,
+            span,
+        };
+        for frame in frames.into_iter().rev() {
+            let payload_is_ref = matches!(
+                self.types.data(self.types.shallow(frame.payload_ty)),
+                TyData::Ref { .. }
+            );
+            let bind_pat = if payload_is_ref {
+                Pat {
+                    kind: PatKind::Binding(frame.local),
+                    ty: frame.payload_ty,
+                    span: frame.span,
+                }
+            } else {
+                Pat {
+                    kind: PatKind::RefBinding {
+                        mutable: true,
+                        local: frame.local,
+                    },
+                    ty: frame.payload_ty,
+                    span: frame.span,
+                }
+            };
+            body = Expr {
+                kind: ExprKind::Match {
+                    scrutinee: Box::new(frame.scrut),
+                    arms: vec![
+                        Arm {
+                            pattern: Pat {
+                                kind: PatKind::Adt {
+                                    adt: AdtRef(0),
+                                    variant: 1,
+                                    args: frame.opt_args.clone(),
+                                    fields: vec![bind_pat],
+                                },
+                                ty: frame.scrut_ty,
+                                span: frame.span,
+                            },
+                            guard: None,
+                            guard_refs: Vec::new(),
+                            body,
+                            span: frame.span,
+                        },
+                        Arm {
+                            pattern: Pat {
+                                kind: PatKind::Adt {
+                                    adt: AdtRef(0),
+                                    variant: 0,
+                                    args: frame.opt_args,
+                                    fields: Vec::new(),
+                                },
+                                ty: frame.scrut_ty,
+                                span: frame.span,
+                            },
+                            guard: None,
+                            guard_refs: Vec::new(),
+                            body: Expr {
+                                kind: ExprKind::Block(Vec::new()),
+                                ty: unit,
+                                span: frame.span,
+                            },
+                            span: frame.span,
+                        },
+                    ],
+                },
+                ty: unit,
+                span: frame.span,
+            };
+        }
+        body
+    }
+
     fn ty_contains_ref(&mut self, ty: Ty) -> bool {
         fn walk(types: &mut Types, ty: Ty, depth: u32) -> bool {
             if depth > 32 {
@@ -8075,6 +10301,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 | TyData::Never
                 | TyData::Param(_)
                 | TyData::Var(_)
+                | TyData::RawPtr { .. }
                 | TyData::FnPtr { .. }
                 | TyData::Closure { .. }
                 | TyData::Dyn { .. } => false,
@@ -8084,6 +10311,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 TyData::Opaque(
                     OpaqueKind::ByteBuffer
                     | OpaqueKind::ForeignHandle
+                    | OpaqueKind::CVoid
                     | OpaqueKind::ForeignCallback { .. }
                     | OpaqueKind::SyncCell(_),
                 )
@@ -8127,6 +10355,9 @@ fn contains_break(e: &Expr) -> bool {
             }
             ExprKind::Deref(inner)
             | ExprKind::Borrow { place: inner, .. }
+            | ExprKind::AddrOf { place: inner, .. }
+            | ExprKind::PtrCast { operand: inner }
+            | ExprKind::UnsafeBlock(inner)
             | ExprKind::Len(inner)
             | ExprKind::Give(inner)
             | ExprKind::Describe(inner)
@@ -8134,6 +10365,7 @@ fn contains_break(e: &Expr) -> bool {
             | ExprKind::UnionInject { value: inner }
             | ExprKind::Try(inner)
             | ExprKind::CtEval(inner) => walk(inner),
+            ExprKind::PtrAdd { ptr, count } => walk(ptr) || walk(count),
             ExprKind::Lit(_)
             | ExprKind::ConstGeneric(_)
             | ExprKind::StaticUtf(_)
@@ -8393,6 +10625,7 @@ impl Finalizer<'_, '_> {
             | TyData::Var(_)
             | TyData::Slice(_)
             | TyData::Ref { .. }
+            | TyData::RawPtr { .. }
             | TyData::FnPtr { .. }
             | TyData::Closure { .. }
             | TyData::ImplCallable { .. }
@@ -8437,6 +10670,7 @@ impl Finalizer<'_, '_> {
             | TyData::Var(_)
             | TyData::Slice(_)
             | TyData::Ref { .. }
+            | TyData::RawPtr { .. }
             | TyData::FnPtr { .. }
             | TyData::Dyn { .. }
             | TyData::OwnedDyn { .. }
@@ -8598,6 +10832,7 @@ impl Finalizer<'_, '_> {
                     | TyData::Bool
                     | TyData::Unit
                     | TyData::Type
+                    | TyData::RawPtr { .. }
                     | TyData::Opaque(OpaqueKind::ForeignHandle)
             ),
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
@@ -8659,6 +10894,9 @@ impl Finalizer<'_, '_> {
             }
             ExprKind::Deref(inner)
             | ExprKind::Borrow { place: inner, .. }
+            | ExprKind::AddrOf { place: inner, .. }
+            | ExprKind::PtrCast { operand: inner }
+            | ExprKind::UnsafeBlock(inner)
             | ExprKind::Len(inner)
             | ExprKind::Give(inner)
             | ExprKind::Describe(inner)
@@ -8666,6 +10904,10 @@ impl Finalizer<'_, '_> {
             | ExprKind::UnionInject { value: inner }
             | ExprKind::Try(inner)
             | ExprKind::CtEval(inner) => self.expr(inner),
+            ExprKind::PtrAdd { ptr, count } => {
+                self.expr(ptr);
+                self.expr(count);
+            }
             ExprKind::Index { base, index } => {
                 self.expr(base);
                 self.expr(index);
@@ -8887,6 +11129,9 @@ fn expr_contains_suspend(e: &Expr) -> bool {
         | ExprKind::Deref(base)
         | ExprKind::Give(base)
         | ExprKind::Borrow { place: base, .. }
+        | ExprKind::AddrOf { place: base, .. }
+        | ExprKind::PtrCast { operand: base }
+        | ExprKind::UnsafeBlock(base)
         | ExprKind::Describe(base)
         | ExprKind::Unary { operand: base, .. }
         | ExprKind::Convert { operand: base }
@@ -8904,6 +11149,10 @@ fn expr_contains_suspend(e: &Expr) -> bool {
                 || end.as_deref().is_some_and(expr_contains_suspend)
         }
         ExprKind::Index { base, index }
+        | ExprKind::PtrAdd {
+            ptr: base,
+            count: index,
+        }
         | ExprKind::Binary {
             lhs: base,
             rhs: index,
@@ -8979,6 +11228,10 @@ fn unwrap_local_ref(e: &Expr) -> Option<LocalId> {
         | ExprKind::Index { .. }
         | ExprKind::Deref(_)
         | ExprKind::Borrow { .. }
+        | ExprKind::AddrOf { .. }
+        | ExprKind::PtrCast { .. }
+        | ExprKind::PtrAdd { .. }
+        | ExprKind::UnsafeBlock(_)
         | ExprKind::SliceBorrow { .. }
         | ExprKind::Len(_)
         | ExprKind::Describe(_)
@@ -9040,6 +11293,10 @@ fn unwrap_local_or_borrow_ref(e: &Expr) -> Option<LocalId> {
         | ExprKind::TupleField { .. }
         | ExprKind::Index { .. }
         | ExprKind::Deref(_)
+        | ExprKind::AddrOf { .. }
+        | ExprKind::PtrCast { .. }
+        | ExprKind::PtrAdd { .. }
+        | ExprKind::UnsafeBlock(_)
         | ExprKind::SliceBorrow { .. }
         | ExprKind::Len(_)
         | ExprKind::Describe(_)
@@ -9120,6 +11377,9 @@ fn expr_any(e: &Expr, pred: &mut impl FnMut(&Expr) -> bool) -> bool {
         | ExprKind::Deref(base)
         | ExprKind::Give(base)
         | ExprKind::Borrow { place: base, .. }
+        | ExprKind::AddrOf { place: base, .. }
+        | ExprKind::PtrCast { operand: base }
+        | ExprKind::UnsafeBlock(base)
         | ExprKind::Describe(base)
         | ExprKind::Unary { operand: base, .. }
         | ExprKind::Convert { operand: base }
@@ -9137,6 +11397,10 @@ fn expr_any(e: &Expr, pred: &mut impl FnMut(&Expr) -> bool) -> bool {
                 || end.as_deref().is_some_and(|x| expr_any(x, pred))
         }
         ExprKind::Index { base, index }
+        | ExprKind::PtrAdd {
+            ptr: base,
+            count: index,
+        }
         | ExprKind::Binary {
             lhs: base,
             rhs: index,
@@ -9238,6 +11502,7 @@ fn propagate_tainted_locals(
                     }
                 }
             }
+            ExprKind::UnsafeBlock(inner) => walk(inner, tainted, may_suspend),
             ExprKind::Assign { place, value, .. } => {
                 walk(value, tainted, may_suspend);
                 if let Some(dst) = unwrap_local_ref(place)
@@ -9290,6 +11555,9 @@ fn propagate_tainted_locals(
             | ExprKind::Deref(_)
             | ExprKind::Give(_)
             | ExprKind::Borrow { .. }
+            | ExprKind::AddrOf { .. }
+            | ExprKind::PtrCast { .. }
+            | ExprKind::PtrAdd { .. }
             | ExprKind::SliceBorrow { .. }
             | ExprKind::Len(_)
             | ExprKind::Describe(_)
@@ -9363,6 +11631,10 @@ fn local_is_called(e: &Expr, target: LocalId) -> bool {
         | ExprKind::Deref(_)
         | ExprKind::Give(_)
         | ExprKind::Borrow { .. }
+        | ExprKind::AddrOf { .. }
+        | ExprKind::PtrCast { .. }
+        | ExprKind::PtrAdd { .. }
+        | ExprKind::UnsafeBlock(_)
         | ExprKind::SliceBorrow { .. }
         | ExprKind::Len(_)
         | ExprKind::Describe(_)
@@ -9411,6 +11683,10 @@ fn unwrap_capture_ref(e: &Expr) -> Option<u32> {
         | ExprKind::Index { .. }
         | ExprKind::Deref(_)
         | ExprKind::Borrow { .. }
+        | ExprKind::AddrOf { .. }
+        | ExprKind::PtrCast { .. }
+        | ExprKind::PtrAdd { .. }
+        | ExprKind::UnsafeBlock(_)
         | ExprKind::SliceBorrow { .. }
         | ExprKind::Len(_)
         | ExprKind::Describe(_)
@@ -9521,7 +11797,10 @@ fn value_is_consumed(e: &Expr, root_local: Option<LocalId>, root_cap: Option<u32
             ExprKind::ErrorInject { value, .. } | ExprKind::UnionInject { value } => {
                 is_alias(value, aliases) || walk(value, aliases, root_cap)
             }
-            ExprKind::Borrow { .. } | ExprKind::SliceBorrow { .. } | ExprKind::Describe(_) => false,
+            ExprKind::Borrow { .. }
+            | ExprKind::AddrOf { .. }
+            | ExprKind::SliceBorrow { .. }
+            | ExprKind::Describe(_) => false,
             ExprKind::If {
                 cond,
                 then,
@@ -9542,6 +11821,7 @@ fn value_is_consumed(e: &Expr, root_local: Option<LocalId>, root_cap: Option<u32
                             .all(|a| walk(&a.body, &mut aliases.clone(), root_cap)))
             }
             ExprKind::Loop(inner)
+            | ExprKind::UnsafeBlock(inner)
             | ExprKind::CtEval(inner)
             | ExprKind::Try(inner)
             | ExprKind::Give(inner)
@@ -9549,9 +11829,14 @@ fn value_is_consumed(e: &Expr, root_local: Option<LocalId>, root_cap: Option<u32
             | ExprKind::Len(inner)
             | ExprKind::Unary { operand: inner, .. }
             | ExprKind::Convert { operand: inner }
+            | ExprKind::PtrCast { operand: inner }
             | ExprKind::Field { base: inner, .. }
             | ExprKind::TupleField { base: inner, .. } => walk(inner, aliases, root_cap),
             ExprKind::Index { base, index }
+            | ExprKind::PtrAdd {
+                ptr: base,
+                count: index,
+            }
             | ExprKind::Binary {
                 lhs: base,
                 rhs: index,
@@ -9600,6 +11885,7 @@ pub(crate) fn resolve_closure_for_suspend(types: &Types, mut ty: Ty) -> Option<(
             | TyData::Tuple(_)
             | TyData::Array { .. }
             | TyData::Slice(_)
+            | TyData::RawPtr { .. }
             | TyData::Managed(_)
             | TyData::Desc(_)
             | TyData::Opaque(_)
@@ -9699,6 +11985,9 @@ fn expr_suspends(
         | ExprKind::TupleField { base: x, .. }
         | ExprKind::Deref(x)
         | ExprKind::Borrow { place: x, .. }
+        | ExprKind::AddrOf { place: x, .. }
+        | ExprKind::PtrCast { operand: x }
+        | ExprKind::UnsafeBlock(x)
         | ExprKind::Len(x)
         | ExprKind::Give(x)
         | ExprKind::Describe(x)
@@ -9721,6 +12010,7 @@ fn expr_suspends(
                     .is_some_and(|s| expr_suspends(s, items, types, fn_susp, cl_susp))
         }
         ExprKind::Index { base: a, index: b }
+        | ExprKind::PtrAdd { ptr: a, count: b }
         | ExprKind::Binary { lhs: a, rhs: b, .. }
         | ExprKind::Logical { lhs: a, rhs: b, .. }
         | ExprKind::While { cond: a, body: b }
@@ -9956,6 +12246,9 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
             | ExprKind::TupleField { base: x, .. }
             | ExprKind::Deref(x)
             | ExprKind::Borrow { place: x, .. }
+            | ExprKind::AddrOf { place: x, .. }
+            | ExprKind::PtrCast { operand: x }
+            | ExprKind::UnsafeBlock(x)
             | ExprKind::Len(x)
             | ExprKind::Give(x)
             | ExprKind::Describe(x)
@@ -9980,6 +12273,7 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
                 }
             }
             ExprKind::Index { base: a, index: b }
+            | ExprKind::PtrAdd { ptr: a, count: b }
             | ExprKind::Binary { lhs: a, rhs: b, .. }
             | ExprKind::Logical { lhs: a, rhs: b, .. }
             | ExprKind::While { cond: a, body: b }
@@ -10064,6 +12358,7 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
                     }
                 }
             }
+            ExprKind::UnsafeBlock(x) => walk_for_defers(x, items, types, fn_susp, cl_susp, diags),
             ExprKind::If {
                 cond,
                 then,
@@ -10099,6 +12394,9 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
             | ExprKind::Index { .. }
             | ExprKind::Deref(_)
             | ExprKind::Borrow { .. }
+            | ExprKind::AddrOf { .. }
+            | ExprKind::PtrCast { .. }
+            | ExprKind::PtrAdd { .. }
             | ExprKind::SliceBorrow { .. }
             | ExprKind::Len(_)
             | ExprKind::Give(_)
@@ -10157,6 +12455,7 @@ fn ty_is_non_copy(items: &Items, types: &mut crate::ty::Types, ty: Ty) -> bool {
             | TyData::Slice(_) => true,
             TyData::Opaque(
                 OpaqueKind::ByteBuffer
+                | OpaqueKind::CVoid
                 | OpaqueKind::OwnedStore(_)
                 | OpaqueKind::Mutex(_)
                 | OpaqueKind::MutexGuard(_)
@@ -10196,6 +12495,7 @@ fn ty_is_non_copy(items: &Items, types: &mut crate::ty::Types, ty: Ty) -> bool {
             | TyData::Int(_)
             | TyData::Float(_)
             | TyData::Ref { .. }
+            | TyData::RawPtr { .. }
             | TyData::Desc(_)
             | TyData::FnPtr { .. }
             | TyData::Opaque(OpaqueKind::ForeignHandle | OpaqueKind::ForeignCallback { .. })
@@ -10250,6 +12550,10 @@ fn capture_place_field(expr: &Expr) -> Option<(u32, Option<u32>)> {
             | ExprKind::Logical { .. }
             | ExprKind::Convert { .. }
             | ExprKind::Borrow { .. }
+            | ExprKind::AddrOf { .. }
+            | ExprKind::PtrCast { .. }
+            | ExprKind::PtrAdd { .. }
+            | ExprKind::UnsafeBlock(_)
             | ExprKind::SliceBorrow { .. }
             | ExprKind::Deref(_)
             | ExprKind::Describe(_)
@@ -10310,6 +12614,10 @@ fn direct_capture_assign_target(expr: &Expr) -> Option<(u32, Option<u32>)> {
             | ExprKind::TupleField { .. }
             | ExprKind::Index { .. }
             | ExprKind::Borrow { .. }
+            | ExprKind::AddrOf { .. }
+            | ExprKind::PtrCast { .. }
+            | ExprKind::PtrAdd { .. }
+            | ExprKind::UnsafeBlock(_)
             | ExprKind::SliceBorrow { .. }
             | ExprKind::Deref(_)
             | ExprKind::Describe(_)
@@ -10359,6 +12667,10 @@ fn direct_capture_assign_target(expr: &Expr) -> Option<(u32, Option<u32>)> {
             | ExprKind::TupleField { .. }
             | ExprKind::Index { .. }
             | ExprKind::Borrow { .. }
+            | ExprKind::AddrOf { .. }
+            | ExprKind::PtrCast { .. }
+            | ExprKind::PtrAdd { .. }
+            | ExprKind::UnsafeBlock(_)
             | ExprKind::SliceBorrow { .. }
             | ExprKind::Deref(_)
             | ExprKind::Describe(_)
@@ -10404,6 +12716,10 @@ fn direct_capture_assign_target(expr: &Expr) -> Option<(u32, Option<u32>)> {
         | ExprKind::Convert { .. }
         | ExprKind::Index { .. }
         | ExprKind::Borrow { .. }
+        | ExprKind::AddrOf { .. }
+        | ExprKind::PtrCast { .. }
+        | ExprKind::PtrAdd { .. }
+        | ExprKind::UnsafeBlock(_)
         | ExprKind::SliceBorrow { .. }
         | ExprKind::Deref(_)
         | ExprKind::Describe(_)
@@ -10558,6 +12874,10 @@ fn analyze_capture_moves(
             | ExprKind::Logical { .. }
             | ExprKind::Convert { .. }
             | ExprKind::Borrow { .. }
+            | ExprKind::AddrOf { .. }
+            | ExprKind::PtrCast { .. }
+            | ExprKind::PtrAdd { .. }
+            | ExprKind::UnsafeBlock(_)
             | ExprKind::SliceBorrow { .. }
             | ExprKind::Describe(_)
             | ExprKind::Give(_)
@@ -10613,6 +12933,7 @@ fn analyze_capture_moves(
             }
             ExprKind::Deref(base)
             | ExprKind::Borrow { place: base, .. }
+            | ExprKind::AddrOf { place: base, .. }
             | ExprKind::Describe(base)
             | ExprKind::Len(base) => {
                 walk_place(ctx, base, state, res, break_uninit);
@@ -10657,10 +12978,14 @@ fn analyze_capture_moves(
             ExprKind::ErrorInject { value: inner, .. }
             | ExprKind::UnionInject { value: inner }
             | ExprKind::Unary { operand: inner, .. }
-            | ExprKind::Convert { operand: inner, .. } => {
-                walk_expr(ctx, inner, state, res, break_uninit)
-            }
-            ExprKind::Binary { lhs, rhs, .. } => {
+            | ExprKind::Convert { operand: inner, .. }
+            | ExprKind::PtrCast { operand: inner }
+            | ExprKind::UnsafeBlock(inner) => walk_expr(ctx, inner, state, res, break_uninit),
+            ExprKind::Binary { lhs, rhs, .. }
+            | ExprKind::PtrAdd {
+                ptr: lhs,
+                count: rhs,
+            } => {
                 let l_div = walk_expr(ctx, lhs, state, res, break_uninit.as_deref_mut());
                 if l_div {
                     return true;

@@ -34,7 +34,7 @@ fn direct_main() -> String {
 }
 
 const UNUSED_LENDING: &str =
-    "pub trait UnusedLending{type Item;fn next<life a>(self:&'a mut Self)->Option<&'a Self.Item>;}";
+    "pub trait UnusedLending{type Item;fn next<@a>(self:Self~a)->Option<Self.Item^a>;}";
 
 #[test]
 fn unrelated_life_trait_preserves_concrete_owned_provider_bodies() {
@@ -188,12 +188,12 @@ fn unrelated_life_trait_preserves_native_owned_results_and_cleanup() {
 
 #[test]
 fn concrete_provider_keeps_generic_helper_selected_error_arms() {
-    let protocol = "pub trait Read{fn read(self:&Self,fail:bool)->i32;}";
+    let protocol = "pub trait Read{fn read(self:Self^,fail:bool)->i32;}";
     let main = "import model;fn main()->i32{if model.run(true)!=13{return 1}if model.run(false)!=25{return 2}return 0}";
-    let library = "import protocol;pub fn read<P:protocol.Read>(value:&P,fail:bool)->i32{return value.read(fail)}";
+    let library = "import protocol;pub fn read<P:protocol.Read>(value:P^,fail:bool)->i32{return value.read(fail)}";
     for helper in [
-        "fn choose<E:Copy,T:Copy>(first:E,second:T,fail:bool)->E!T{if fail{return first}return second}",
-        "fn relay<E:Copy,T:Copy>(value:E!T)->E!T{return value}fn choose<E:Copy,T:Copy>(first:E,second:T,fail:bool)->E!T{if fail{return relay::<E,T>(first)}return relay::<E,T>(second)}",
+        "fn choose<E:Copy,T:Copy>(first:E,second:T,fail:bool)->T!E{if fail{return first}return second}",
+        "fn relay<E:Copy,T:Copy>(value:T!E)->T!E{return value}fn choose<E:Copy,T:Copy>(first:E,second:T,fail:bool)->T!E{if fail{return relay::<E,T>(first)}return relay::<E,T>(second)}",
     ] {
         let model = format!(
             "import protocol;import library;package Item{{manages data:ByteBuffer}}{helper}impl protocol.Read for Item{{fn read(self:&Item,fail:bool)->i32{{let result:i32!i32=choose::<i32,i32>(3,5,fail);match result{{.err(value)=>{{return value+10}},.ok(value)=>{{return value+20}}}}}}}}pub fn run(fail:bool)->i32{{let value=Item{{data:bytes_new()}};return library.read(&value,fail)}}"

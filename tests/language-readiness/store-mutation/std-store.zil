@@ -1,7 +1,7 @@
 import std.store
 extern "C" fn putchar(value:i32)->i32;
 struct Cell { value:i32; other:i32 }
-fn add(value:&mut Cell, amount:i32)->i32 { value.value+=amount; return value.value }
+fn add(value:Cell~, amount:i32)->i32 { value.value+=amount; return value.value }
 fn main()->i32 {
     let items:Store<Cell>=store.new::<Cell>()
     if !store.reserve(items,2) { return 1 }

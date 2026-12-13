@@ -14,7 +14,7 @@ pub fn step<F:FnMut(i32)->i32>(f:F,delta:i32)->F{
     current(delta)
     return identity(current)
 }
-pub fn with_union<F:FnOnce(i32)->i32>(f:F,data:model.Meta!model.Packet)->F{return f}
+pub fn with_union<F:FnOnce(i32)->i32>(f:F,data:model.Packet!model.Meta)->F{return f}
 pub fn with_product<F:FnOnce(i32)->i32>(f:F,data:model.Event)->F{return f}
 pub fn owned_identity<F:FnOnce(model.Event)->model.Reply>(f:F)->F{return f}
 pub fn owned_branch<F:FnOnce(model.Event)->model.Reply>(f:F,data:model.Packet,right:bool)->F{

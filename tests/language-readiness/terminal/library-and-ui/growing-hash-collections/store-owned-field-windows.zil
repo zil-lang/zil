@@ -1,7 +1,7 @@
 package Pair { manages left:Store<i64>; manages right:Store<i64> }
-fn inspect(pair:&mut Pair)->i64 {
+fn inspect(pair:Pair~)->i64 {
     let left=store_at(pair.left,0)
-    let value=*left
+    let value=left.*
     return value+store_len(pair.left)-1
 }
 fn main()->i32 {
@@ -13,8 +13,8 @@ fn main()->i32 {
     var pair=Pair{left:give left,right:give right}
     let previous=store_at(pair.left,0)
     let next=store_at_mut(pair.right,0)
-    *next=22
-    let value=*previous
-    if inspect(&mut pair)!=11 {return 2}
+    next.*=22
+    let value=previous.*
+    if inspect(pair~)!=11 {return 2}
     return i32(value)-11
 }

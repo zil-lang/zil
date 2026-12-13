@@ -4,7 +4,7 @@ import inspection
 
 extern "C" fn getchar() -> i32;
 
-fn main() -> model.Fault!i32 {
+fn main() -> i32!model.Fault {
     var count: i32 = 0
     var index: i32 = 0
     unsafe { count = getchar() - 48; index = getchar() - 48 }
@@ -13,7 +13,7 @@ fn main() -> model.Fault!i32 {
         return 9
     }
     let items = storage.empty()
-    storage.fill(items, count)?
+    storage.fill(items, count)!
     let view = store_at(items, i64(index))
     let code = inspection.code(view)
     let expected = count * 65 + count * (count - 1) / 2

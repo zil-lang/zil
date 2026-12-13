@@ -136,6 +136,21 @@ pub enum Rvalue {
         start: Option<Operand>,
         end: Option<Operand>,
     },
+    /// Take a raw pointer (`x.^&` / `x.~&`) to `place` without creating a borrow loan (`zil_scope.md §4.4`).
+    AddrOf {
+        write: bool,
+        place: Place,
+    },
+    /// Convert a pointer or reference (`T~& -> T^&`, `T^ -> T^&`, `T~ -> T~&`, `RawPtr -> usize`, or unsafe `T^& -> T~&` / `c_void` cast).
+    PtrCast {
+        operand: Operand,
+        to: TyId,
+    },
+    /// Unsafe element pointer offset (`p.add(n)`).
+    PtrAdd {
+        ptr: Operand,
+        count: Operand,
+    },
     /// Describe the resource reached by `place` (a `Managed` carrier, a
     /// descriptor, or its payload). Copies no responsibility.
     Describe {
@@ -213,6 +228,10 @@ pub enum InstructionKind {
         scope: ScopeId,
         exit: ScopeExit,
     },
+    /// Enter an `unsafe` lexical block (`zil_scope.md §4.4`).
+    UnsafeEnter,
+    /// Exit an `unsafe` lexical block.
+    UnsafeExit,
     /// Register a deferred closure on `scope`; the operand is moved.
     RegisterDefer {
         scope: ScopeId,

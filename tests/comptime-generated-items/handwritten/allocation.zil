@@ -4,7 +4,7 @@ pub package WorkItem {
     manages data:ByteBuffer;
     pub code:i32;
 }
-pub fn make_generated(stop:bool)->void!WorkItem {
+pub fn make_generated(stop:bool)->WorkItem!void {
     let ticket=model.Ticket{code:70};
     let data=bytes_new();
     if stop { return () }

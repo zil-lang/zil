@@ -9,7 +9,7 @@ fn failure(code:i32, source_error:i64, insert_error:i64)->Edit {
     return Edit{value:bytes_new(),code:code,source_error:source_error,insert_error:insert_error}
 }
 
-pub fn replace(source:&[u8], begin:i64, end:i64, insertion:&[u8], byte_limit:i64)->Edit {
+pub fn replace(source:[u8]^, begin:i64, end:i64, insertion:[u8]^, byte_limit:i64)->Edit {
     let bounds=utf8.locate(source,begin,end)
     if bounds.error>=0 { return failure(1,bounds.error,-1) }
     let inserted=utf8.locate(insertion,0,0)
@@ -53,7 +53,7 @@ fn status(code:i32, source_error:i64, insert_error:i64)->Status {
 
 // Both intervals lie in the initialized prefix. Direction is the same as
 // memmove: right-to-left for growth, left-to-right for shrinkage.
-fn rewrite(data:&mut [u8], first:i64, last:i64, old_length:i64, insertion:&[u8]) {
+fn rewrite(data:[u8]~, first:i64, last:i64, old_length:i64, insertion:[u8]^) {
     let delta=insertion.len()-(last-first)
     if delta>0 {
         var at=old_length
@@ -66,7 +66,7 @@ fn rewrite(data:&mut [u8], first:i64, last:i64, old_length:i64, insertion:&[u8])
     while at<insertion.len() { data[first+at]=insertion[at]; at+=1 }
 }
 
-pub fn replace_in_place(value:ByteBuffer, begin:i64, end:i64, insertion:&[u8], byte_limit:i64)->Status {
+pub fn replace_in_place(value:ByteBuffer, begin:i64, end:i64, insertion:[u8]^, byte_limit:i64)->Status {
     let old_length=bytes_len(value)
     let bounds=utf8.locate(bytes_view(value),begin,end)
     if bounds.error>=0 { return status(1,bounds.error,-1) }

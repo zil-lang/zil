@@ -1,12 +1,12 @@
 //! Universally declared callback operations and invocation-local returned loans.
 use super::*;
 use zil_driver::{NativeBackend, Optimization};
-const PAIR: &str = "fn pair<F:for<life a> for<life b> Fn(&'a i64,&'b i64)->&'a i64,G:for<life a> Fn(&'a i64,&'a i64)->&'a i64>(f:&F,g:&G,p:&i64,q:&i64)->i64{let left=f(p,q);let right=g(p,q);return *left+*right}fn result()->i64{let n:i64=21;let other:i64=41;let f=(p:&i64,q:&i64)=>p;return pair(&f,&f,&n,&other)}";
+const PAIR: &str = "fn pair<F:for<@a> for<@b> Fn(i64^a,i64^b)->i64^a,G:for<@a> Fn(i64^a,i64^a)->i64^a>(f:F^,g:G^,p:i64^,q:i64^)->i64{let left=f(p,q);let right=g(p,q);return left.*+right.*}fn result()->i64{let n:i64=21;let other:i64=41;let f=(p:i64^,q:i64^)=>p;return pair(f^,f^,n^,other^)}";
 
-const STORAGE: &str = "fn invoke<F:for<life a> Fn(&'a [u8])->i32>(f:&F,v:&[u8])->i32{return f(v)}fn result()->i32{let read=bytes_new();let edit=bytes_new();bytes_reserve(read,1);bytes_reserve(edit,1);bytes_push(read,42u8);bytes_push(edit,1u8);let f=(v:&[u8])->i32=>{bytes_reserve(edit,8);return i32(v[0])};return invoke(&f,bytes_view(read))}";
-const OWNED: &str = "fn invoke<F:for<life a> FnMut(&'a [u8])->i32>(f:&mut F,v:&[u8])->i32{return f(v)}fn result()->i32{let a=bytes_new();let b=bytes_new();bytes_reserve(a,1);bytes_reserve(b,1);bytes_push(a,42u8);bytes_push(b,1u8);let view=bytes_view(a);var f=move(v:&[u8])->i32=>{bytes_reserve(b,8);return i32(v[0])};return invoke(&mut f,view)}";
-const PARENT: &str = "fn apply<F:for<life a> FnMut(&'a mut i64)->&'a mut i64>(f:&mut F,p:&mut i64)->&mut i64{return f(p)}fn result()->i64{var n:i64=40;let parent=&mut n;var f=(p:&mut i64)=>p;let child=apply(&mut f,&mut *parent);let answer=*child;*parent=42;return *parent}";
-const MULTI: &str = "fn apply<F:for<life a> FnMut(&'a mut i64,&'a mut i64)->&'a mut i64>(f:&mut F,p:&mut i64,q:&mut i64)->&mut i64{return f(p,q)}fn result()->i64{var a:i64=40;var b:i64=2;var f=(p:&mut i64,q:&mut i64)=>{*p+=*q;return p};let answer=apply(&mut f,&mut a,&mut b);return *answer}";
+const STORAGE: &str = "fn invoke<F:for<@a> Fn([u8]^a)->i32>(f:F^,v:[u8]^)->i32{return f(v)}fn result()->i32{let read=bytes_new();let edit=bytes_new();bytes_reserve(read,1);bytes_reserve(edit,1);bytes_push(read,42u8);bytes_push(edit,1u8);let f=(v:[u8]^)->i32=>{bytes_reserve(edit,8);return i32(v[0])};return invoke(f^,bytes_view(read))}";
+const OWNED: &str = "fn invoke<F:for<@a> FnMut([u8]^a)->i32>(f:F~,v:[u8]^)->i32{return f(v)}fn result()->i32{let a=bytes_new();let b=bytes_new();bytes_reserve(a,1);bytes_reserve(b,1);bytes_push(a,42u8);bytes_push(b,1u8);let view=bytes_view(a);var f=move(v:[u8]^)->i32=>{bytes_reserve(b,8);return i32(v[0])};return invoke(f~,view)}";
+const PARENT: &str = "fn apply<F:for<@a> FnMut(i64~a)->i64~a>(f:F~,p:i64~)->i64~{return f(p)}fn result()->i64{var n:i64=40;let parent=n~;var f=(p:i64~)=>p;let child=apply(f~,parent.*~);let answer=child.*;parent.*=42;return parent.*}";
+const MULTI: &str = "fn apply<F:for<@a> FnMut(i64~a,i64~a)->i64~a>(f:F~,p:i64~,q:i64~)->i64~{return f(p,q)}fn result()->i64{var a:i64=40;var b:i64=2;var f=(p:i64~,q:i64~)=>{p.*+=q.*;return p};let answer=apply(f~,a~,b~);return answer.*}";
 
 #[test]
 fn hrtb_callbacks_use_actual_fresh_arguments_and_fixed_environment() {
@@ -16,14 +16,14 @@ fn hrtb_callbacks_use_actual_fresh_arguments_and_fixed_environment() {
         backends.push(NativeBackend::LlvmApi);
     }
     for text in [
-        "fn apply<F:for<life a> Fn(&'a i64)->i64>(f:&F,p:&i64)->i64{return f(p)}fn result()->i64{let n:i64=40;let offset:i64=2;let f=(p:&i64)=>*p+offset;return apply(&f,&n)}",
-        "fn apply<F:for<life a> Fn(&'a i64)->&'a i64>(f:&F,p:&i64)->&i64{return f(p)}fn result()->i64{let n:i64=42;let f=(p:&i64)=>p;let p=apply(&f,&n);return *p}",
-        "fn apply<F:for<life a> FnMut(&'a mut i64)->&'a mut i64>(f:&mut F,p:&mut i64)->&mut i64{return f(p)}fn result()->i64{var n:i64=40;var f=(p:&mut i64)=>{*p+=2;return p};let p=apply(&mut f,&mut n);return *p}",
-        "fn apply<F:for<life a> Fn(&'a i64)->&'a i64>(f:&F,p:&i64)->&i64{return f(p)}fn lift(p:&i64)->&i64{let offset:i64=0;let f=(q:&i64)=>{let seen=offset;return q};return apply(&f,p)}fn result()->i64{let n:i64=42;return *lift(&n)}",
-        "fn apply<F:for<life a> FnOnce(&'a i64)->&'a i64>(f:F,p:&i64)->&i64{return f(p)}fn result()->i64{let n:i64=42;let f=(p:&i64)=>p;let p=apply(f,&n);return *p}",
-        "fn apply<F:for<life a> FnMut(&'a mut i64)->&'a mut i64>(f:&mut F,p:&mut i64)->&mut i64{return f(p)}fn result()->i64{var a:i64=20;var b:i64=20;var f=(p:&mut i64)=>{*p+=1;return p};let left=apply(&mut f,&mut a);let right=apply(&mut f,&mut b);return *left+*right}",
-        "fn apply<T:Copy,F:for<life a> Fn(&'a T)->&'a T>(f:&F,p:&T)->&T{return f(p)}fn result()->i64{let n:i64=42;let f=(p:&i64)=>p;return *apply(&f,&n)}",
-        "fn apply<F:for<life a> Fn(&'a [i64])->&'a [i64]>(f:&F,p:&[i64])->&[i64]{return f(p)}fn result()->i64{let n:[i64;1]=[42];let f=(p:&[i64])=>p;let answer=apply(&f,&n[..]);return answer[0]}",
+        "fn apply<F:for<@a> Fn(i64^a)->i64>(f:F^,p:i64^)->i64{return f(p)}fn result()->i64{let n:i64=40;let offset:i64=2;let f=(p:i64^)=>p.*+offset;return apply(f^,n^)}",
+        "fn apply<F:for<@a> Fn(i64^a)->i64^a>(f:F^,p:i64^)->i64^{return f(p)}fn result()->i64{let n:i64=42;let f=(p:i64^)=>p;let p=apply(f^,n^);return p.*}",
+        "fn apply<F:for<@a> FnMut(i64~a)->i64~a>(f:F~,p:i64~)->i64~{return f(p)}fn result()->i64{var n:i64=40;var f=(p:i64~)=>{p.*+=2;return p};let p=apply(f~,n~);return p.*}",
+        "fn apply<F:for<@a> Fn(i64^a)->i64^a>(f:F^,p:i64^)->i64^{return f(p)}fn lift(p:i64^)->i64^{let offset:i64=0;let f=(q:i64^)=>{let seen=offset;return q};return apply(f^,p)}fn result()->i64{let n:i64=42;return lift(n^).*}",
+        "fn apply<F:for<@a> FnOnce(i64^a)->i64^a>(f:F,p:i64^)->i64^{return f(p)}fn result()->i64{let n:i64=42;let f=(p:i64^)=>p;let p=apply(f,n^);return p.*}",
+        "fn apply<F:for<@a> FnMut(i64~a)->i64~a>(f:F~,p:i64~)->i64~{return f(p)}fn result()->i64{var a:i64=20;var b:i64=20;var f=(p:i64~)=>{p.*+=1;return p};let left=apply(f~,a~);let right=apply(f~,b~);return left.*+right.*}",
+        "fn apply<T:Copy,F:for<@a> Fn(T^a)->T^a>(f:F^,p:T^)->T^{return f(p)}fn result()->i64{let n:i64=42;let f=(p:i64^)=>p;return apply(f^,n^).*}",
+        "fn apply<F:for<@a> Fn([i64]^a)->[i64]^a>(f:F^,p:[i64]^)->[i64]^{return f(p)}fn result()->i64{let n:[i64;1]=[42];let f=(p:[i64]^)=>p;let answer=apply(f^,n[..]^);return answer[0]}",
         PAIR,
         STORAGE,
         OWNED,
@@ -58,10 +58,10 @@ fn hrtb_callbacks_use_actual_fresh_arguments_and_fixed_environment() {
 #[test]
 fn unused_hrtb_definitions_cannot_invent_invocation_loans() {
     for text in [
-        "fn bad<F:for<life a> FnMut(&'a mut i64)->&'a mut i64>(f:&mut F,p:&mut i64)->i64{let first=f(&mut *p);let second=f(&mut *p);return *first+*second}fn main(){}",
-        "fn bad<F:for<life a> Fn(&'a i64)->&'a i64>(f:&F)->&i64{let n:i64=0;return f(&n)}fn main(){}",
-        "fn bad<F:for<life a> FnOnce(&'a i64)->i64>(f:F,p:&i64)->i64{let one=f(p);return one+f(p)}fn main(){}",
-        "fn narrow<H:for<life a> for<life b> Fn(&'a i64,&'b i64)->&'a i64>(h:&H,p:&i64,q:&i64)->&i64{return h(p,q)}fn bad<F:for<life a> for<life b> Fn(&'a i64,&'b i64)->&'b i64>(f:&F,p:&i64,q:&i64)->&i64{return narrow(f,p,q)}fn main(){}",
+        "fn bad<F:for<@a> FnMut(i64~a)->i64~a>(f:F~,p:i64~)->i64{let first=f(p.*~);let second=f(p.*~);return first.*+second.*}fn main(){}",
+        "fn bad<F:for<@a> Fn(i64^a)->i64^a>(f:F^)->i64^{let n:i64=0;return f(n^)}fn main(){}",
+        "fn bad<F:for<@a> FnOnce(i64^a)->i64>(f:F,p:i64^)->i64{let one=f(p);return one+f(p)}fn main(){}",
+        "fn narrow<H:for<@a> for<@b> Fn(i64^a,i64^b)->i64^a>(h:H^,p:i64^,q:i64^)->i64^{return h(p,q)}fn bad<F:for<@a> for<@b> Fn(i64^a,i64^b)->i64^b>(f:F^,p:i64^,q:i64^)->i64^{return narrow(f,p,q)}fn main(){}",
     ] {
         let report = compile_source(&source(text), &CompileOptions::default());
         assert_eq!(
@@ -161,7 +161,7 @@ fn each_hrtb_role_checks_actual_callback_roots_on_raw_and_wire() {
 
 #[test]
 fn fixed_capture_cannot_become_an_invocation_result() {
-    let text = "fn apply<F:for<life a> Fn(&'a i64)->&'a i64>(f:&F,p:&i64)->&i64{return f(p)}fn result()->i64{let n:i64=42;let outside:i64=7;let f=(p:&i64)=>{let note=outside;return p};return *apply(&f,&n)}";
+    let text = "fn apply<F:for<@a> Fn(i64^a)->i64^a>(f:F^,p:i64^)->i64^{return f(p)}fn result()->i64{let n:i64=42;let outside:i64=7;let f=(p:i64^)=>{let note=outside;return p};return apply(f^,n^).*}";
     let module = typed(text);
     let plan = zil_analyze::analyze(&module, &Limits::default()).unwrap();
     zil_verify::verify_module(
@@ -558,7 +558,7 @@ fn hrtb_budget_is_one_fresh_phase_ledger() {
 
 #[test]
 fn hrtb_module_cache_and_interfaces_keep_numeric_relations() {
-    let api = "pub fn invoke<F:for<life a> for<life b> Fn(&'a i64,&'b i64)->&'a i64>(f:&F,p:&i64,q:&i64)->&i64{return f(p,q)}";
+    let api = "pub fn invoke<F:for<@a> for<@b> Fn(i64^a,i64^b)->i64^a>(f:F^,p:i64^,q:i64^)->i64^{return f(p,q)}";
     let main = "import api;fn number()->i64{return 42}fn result()->i64{let n:i64=#(number());let other:i64=7;let f=(p:&i64,q:&i64)=>p;return *api.invoke(&f,&n,&other)}";
     let project = |api: &str, main: &str| zil_driver::ProjectSources {
         root: ModuleId(0),
@@ -885,7 +885,7 @@ fn hrtb_raw_mixed_headers_preflight_before_recursive_relation() {
 
 #[test]
 fn hrtb_project_identity_uses_remaining_type_budget() {
-    let api = "pub fn invoke<F:for<life a> Fn(&'a i64)->&'a i64>(f:&F,p:&i64)->&i64{return f(p)}";
+    let api = "pub fn invoke<F:for<@a> Fn(i64^a)->i64^a>(f:F^,p:i64^)->i64^{return f(p)}";
     let main =
         "import api;fn main()->i64{let n:i64=42;let f=(p:&i64)=>p;return *api.invoke(&f,&n)}";
     let units = vec![
@@ -949,7 +949,7 @@ fn hrtb_project_identity_uses_remaining_type_budget() {
 
 #[test]
 fn hrtb_inline_parameter_window_and_capture_field_stay_distinct() {
-    let prefix = "struct Pair{left:i64;right:i64}fn apply<F:for<life a> Fn(&'a Pair)->&'a i64>(f:&F,p:&Pair)->&i64{return f(p)}";
+    let prefix = "struct Pair{left:i64;right:i64}fn apply<F:for<@a> Fn(Pair^a)->i64^a>(f:F^,p:Pair^)->i64^{return f(p)}";
     let direct = format!(
         "{prefix}fn result()->i64{{let pair=Pair{{left:42,right:7}};let f=(p:&Pair)=>&p.left;return *apply(&f,&pair)}}"
     );

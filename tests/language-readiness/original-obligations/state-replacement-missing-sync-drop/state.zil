@@ -45,7 +45,7 @@ pub fn consume_replace<T: Copy, F: FnOnce(i32) -> i32>(
     return next
 }
 
-pub fn invoke<F: FnMut(i32) -> i32>(callback: &mut F, expected: i32) -> i32 {
+pub fn invoke<F: FnMut(i32) -> i32>(callback: F~, expected: i32) -> i32 {
     let result = callback(0)
     if result < 0 { return 1 }
     if result != expected { return 8 }

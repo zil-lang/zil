@@ -1,4 +1,4 @@
-pub fn uppercase(items: &mut [u8]) {
+pub fn uppercase(items: [u8]~) {
     var index: i64 = 0
     while index < items.len() {
         let byte = items[index]

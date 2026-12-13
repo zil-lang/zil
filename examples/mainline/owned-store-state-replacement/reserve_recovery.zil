@@ -1,5 +1,5 @@
 import state
 
-fn main() -> void!i32 {
-    return state.reserve_recovery(state.make()?)
+fn main() -> i32!void {
+    return state.reserve_recovery(state.make()!)
 }

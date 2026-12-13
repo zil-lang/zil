@@ -6,7 +6,7 @@ import collection
 import callbacks
 extern "C" fn getchar() -> i32;
 
-fn main() -> void!i32 {
+fn main() -> i32!void {
     var input = 0
     unsafe { input = getchar() }
     if input < 48 || input > 52 { return 9 }
@@ -29,7 +29,7 @@ fn main() -> void!i32 {
     if store_len(storage) != i64(count) { return 2 }
     var sum = 0
     while store_len(storage) > 0 {
-        let last = collection.take_last(storage)?
+        let last = collection.take_last(storage)!
         sum += last.code
     }
     if sum != count * 68 + count * (count - 1) / 2 { return 3 }

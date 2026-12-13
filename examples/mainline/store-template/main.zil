@@ -2,7 +2,7 @@ import factory
 import state
 import portable
 
-fn main() -> void!i32 {
+fn main() -> i32!void {
     let input = portable.read()
     if input < 48 || input > 55 { return 9 }
     let count = input - 48
@@ -11,7 +11,7 @@ fn main() -> void!i32 {
         factory.make(65), factory.make(66),
         portable.Tag { sequence: i64(count), valid: true }
     )
-    let response = state.drive(component, &mut values[..], count)?
+    let response = state.drive(component, values[..]~, count)!
     if response.1.sequence != i64(count) || !response.1.valid { return 8 }
     if response.0 != 0 { return response.0 }
     if count == 6 {

@@ -1,4 +1,4 @@
-fn worker(cell:&AtomicI32)->i32 {
+fn worker(cell:AtomicI32^)->i32 {
     var index=0
     while index<25000 {
         atomic_fetch_add(cell,1)
@@ -7,7 +7,7 @@ fn worker(cell:&AtomicI32)->i32 {
     return 0
 }
 fn main()->i32 {
-    let(initialized, result)=atomic_scope(0,(cell:&AtomicI32)->i32=>{
+    let(initialized, result)=atomic_scope(0,(cell:AtomicI32^)->i32=>{
         let(created, child, parent)=thread_scope(worker,cell,()->i32=>{
             var index=0
             while index<25000 {

@@ -28,16 +28,16 @@ fn main()->i32 {
     if !task_valid(task) {return 10}
     var count=0
     while count<8 {
-        let (status,value)=task_poll(&mut task)
+        let (status,value)=task_poll(task~)
         if status!=0 || value!=0 {return 11}
         count=count+1
     }
-    let (status,value)=task_poll(&mut task)
+    let (status,value)=task_poll(task~)
     if status!=1 || value!=26 {return 12}
-    task_request_cancel(&mut task)
-    let (complete,empty)=task_poll(&mut task)
+    task_request_cancel(task~)
+    let (complete,empty)=task_poll(task~)
     if complete!=2 || empty!=0 {return 13}
-    if !task_poll_close(&mut task) {return 14}
+    if !task_poll_close(task~) {return 14}
     task_finish_destroy(give task)
     return 0
 }

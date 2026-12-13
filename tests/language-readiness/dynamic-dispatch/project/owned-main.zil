@@ -1,11 +1,11 @@
 import a;
 import b;
-fn select(which:bool)->DynCreateError!OwnedDyn<dyn a.Read>{
+fn select(which:bool)->OwnedDyn<dyn a.Read>!DynCreateError{
     if which{return a.first()}
     return b.second()
 }
-fn read_one(which:bool)->DynCreateError!i32{
-    let owned=select(which)?;
+fn read_one(which:bool)->i32!DynCreateError{
+    let owned=select(which)!;
     return a.read_owned(owned)
 }
 fn main()->i32{

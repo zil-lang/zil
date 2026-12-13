@@ -10,5 +10,5 @@ fn result()->u64 {
     let parent=make()
     let view=store_at(parent.values,0)
     let transferred=relay(parent)
-    return *view+u64(store_len(transferred.values))
+    return view.*+u64(store_len(transferred.values))
 }

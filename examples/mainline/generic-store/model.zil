@@ -10,7 +10,7 @@ pub fn item(code: i32) -> Item {
     return Item { ticket: Ticket { code: code }, value: code }
 }
 
-pub fn other(code: i32) -> void!Other {
+pub fn other(code: i32) -> Other!void {
     let bytes = bytes_new()
     if !bytes_reserve(bytes, 1) { return () }
     if !bytes_push(bytes, u8(code)) { return () }

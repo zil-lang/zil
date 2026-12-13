@@ -68,6 +68,8 @@ pub enum PlaceRelation {
 pub enum DerefBase {
     SharedRef,
     ExclusiveRef,
+    RawRead,
+    RawWrite,
     Managed,
     Desc,
     OwnedDyn,
@@ -368,6 +370,20 @@ pub fn type_place(place: &Place, cx: &dyn PlaceTypes) -> Result<PlaceTyping, Pla
                 derefs.push(match mutability {
                     super::ty::Mutability::Shared => DerefBase::SharedRef,
                     super::ty::Mutability::Exclusive => DerefBase::ExclusiveRef,
+                });
+                *pointee
+            }
+            (Projection::Deref, TyKind::RawPtr { write, pointee }) => {
+                if matches!(
+                    tys.get(*pointee),
+                    Some(TyKind::Opaque(super::ty::OpaqueTy::CVoid))
+                ) {
+                    return Err(mismatch);
+                }
+                derefs.push(if *write {
+                    DerefBase::RawWrite
+                } else {
+                    DerefBase::RawRead
                 });
                 *pointee
             }

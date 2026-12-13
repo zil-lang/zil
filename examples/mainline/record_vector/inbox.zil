@@ -44,7 +44,7 @@ pub fn make(capacity:i64)->impl FnMut(i32)->i64 {
         var index=state.count-remaining
         if state.count<remaining {index=state.head+state.count}
         let item=[u8(command)]
-        if !records.set(state.data,1,index,&item[..]) {return -5}
+        if !records.set(state.data,1,index,item[..]^) {return -5}
         state.count+=1
         return state.count
     }

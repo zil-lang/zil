@@ -17,7 +17,7 @@ fn main()->i32 {
         calls+=1
         return next
     }
-    let total=iter.fold_owned(cursor,Total{mark:Mark{code:90},value:0},&mut add)
+    let total=iter.fold_owned(cursor,Total{mark:Mark{code:90},value:0},add~)
     if calls!=2{return 2}
     return total.value-42
 }

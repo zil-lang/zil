@@ -3,7 +3,7 @@ resource Token { code:i32 }
 impl Drop for Token { fn drop(self:Self) { unsafe { putchar(.code) } } }
 package Good { manages token:Token; n:i32 }
 package Failure { manages token:Token; n:i32 }
-fn make(ok:bool)->Failure!Good {
+fn make(ok:bool)->Good!Failure {
     if ok { return Good { token:Token { code:65 }, n:20 } }
     return Failure { token:Token { code:66 }, n:22 }
 }

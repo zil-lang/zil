@@ -8,16 +8,16 @@ use zil_solve::{Budget as SolveBudget, solve_module};
 #[test]
 fn mutual_recursion_scc_matching_region_contract_is_admitted() {
     let src = r#"
-fn even<life a, life b>(n: i32, x: &'a i32, y: &'b i32) -> &'a i32 {
+fn even<@a, @b>(n: i32, x: i32^a, y: i32^b) -> i32^a {
     if n <= 0 {
-        return &*x
+        return x.*^
     }
     return odd(n - 1, x, y)
 }
 
-fn odd<life a, life b>(n: i32, x: &'a i32, y: &'b i32) -> &'a i32 {
+fn odd<@a, @b>(n: i32, x: i32^a, y: i32^b) -> i32^a {
     if n <= 0 {
-        return &*x
+        return x.*^
     }
     return even(n - 1, x, y)
 }
@@ -25,7 +25,7 @@ fn odd<life a, life b>(n: i32, x: &'a i32, y: &'b i32) -> &'a i32 {
 fn main() -> i32 {
     let a: i32 = 10
     let b: i32 = 20
-    return *even(3, &a, &b)
+    return even(3, a^, b^).*
 }
 "#;
     let lowered = zil_typeck::lower_source("mutual_scc_ok.zil", src).expect("lowers");
@@ -42,16 +42,16 @@ fn main() -> i32 {
 #[test]
 fn mutual_recursion_scc_region_escape_is_rejected_even_with_forged_certificate() {
     let src = r#"
-fn even<life a, life b>(n: i32, x: &'a i32, y: &'b i32) -> &'a i32 {
+fn even<@a, @b>(n: i32, x: i32^a, y: i32^b) -> i32^a {
     if n <= 0 {
-        return &*x
+        return x.*^
     }
     return odd(n - 1, x, y)
 }
 
-fn odd<life a, life b>(n: i32, x: &'a i32, y: &'b i32) -> &'a i32 {
+fn odd<@a, @b>(n: i32, x: i32^a, y: i32^b) -> i32^a {
     if n <= 0 {
-        return &*y
+        return y.*^
     }
     return even(n - 1, x, y)
 }
@@ -59,7 +59,7 @@ fn odd<life a, life b>(n: i32, x: &'a i32, y: &'b i32) -> &'a i32 {
 fn main() -> i32 {
     let a: i32 = 10
     let b: i32 = 20
-    return *even(3, &a, &b)
+    return even(3, a^, b^).*
 }
 "#;
     let lowered = zil_typeck::lower_source("mutual_scc_bad.zil", src).expect("lowers");
@@ -123,8 +123,8 @@ fn main() -> i32 {
 #[test]
 fn undeclared_region_parameter_in_signature_is_rejected_by_checker() {
     let src = r#"
-fn id<life a>(x: &'a i32) -> &'a i32 {
-    return &*x
+fn id<@a>(x: i32^a) -> i32^a {
+    return x.*^
 }
 "#;
     let mut lowered = zil_typeck::lower_source("bad_region_sig.zil", src).expect("lowers");

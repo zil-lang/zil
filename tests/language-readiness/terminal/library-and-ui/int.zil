@@ -1,6 +1,6 @@
 import std.int
 
-fn check(value:i64,expected:&[u8])->i32 {
+fn check(value:i64,expected:[u8]^)->i32 {
     let rendered=int.format_i64(value)
     if rendered.len!=expected.len() {return 1}
     var at:i64=0
@@ -8,7 +8,7 @@ fn check(value:i64,expected:&[u8])->i32 {
         if rendered.bytes[at]!=expected[at] {return 2}
         at+=1
     }
-    match int.parse_i64(&rendered.bytes[..rendered.len]) {
+    match int.parse_i64(rendered.bytes[..rendered.len]^) {
         .err(_)=>{return 3},
         .ok(parsed)=>{if parsed!=value {return 4}}
     }

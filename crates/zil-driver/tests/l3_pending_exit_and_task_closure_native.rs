@@ -225,9 +225,9 @@ fn worker() -> Managed<ResultToken> {
     return give tok;
 }
 
-fn main() -> TaskCreateError!i32 {
-    var task = task_create(worker)?;
-    match task_poll(&mut task) {
+fn main() -> i32!TaskCreateError {
+    var task = task_create(worker)!;
+    match task_poll(task~) {
         .err(_) => { return 90; }
         .ok(p) => {
             match p {
@@ -236,9 +236,9 @@ fn main() -> TaskCreateError!i32 {
             }
         }
     }
-    task_request_cancel(&mut task);
+    task_request_cancel(task~);
     loop {
-        match task_poll_close(&mut task) {
+        match task_poll_close(task~) {
             Poll.Pending() => { continue; }
             Poll.Ready(_) => { break; }
         }
@@ -292,9 +292,9 @@ fn worker() -> Managed<ResultToken> {
     return give tok;
 }
 
-fn main() -> TaskCreateError!i32 {
-    var task = task_create(worker)?;
-    match task_poll(&mut task) {
+fn main() -> i32!TaskCreateError {
+    var task = task_create(worker)!;
+    match task_poll(task~) {
         .err(_) => { return 90; }
         .ok(p) => {
             match p {
@@ -303,9 +303,9 @@ fn main() -> TaskCreateError!i32 {
             }
         }
     }
-    task_request_cancel(&mut task);
+    task_request_cancel(task~);
     loop {
-        match task_poll_close(&mut task) {
+        match task_poll_close(task~) {
             Poll.Pending() => { continue; }
             Poll.Ready(_) => { break; }
         }
@@ -363,9 +363,9 @@ fn main() -> i32 {
         }
         .ok(t) => {
             var task = give t;
-            task_request_cancel(&mut task);
+            task_request_cancel(task~);
             loop {
-                match task_poll_close(&mut task) {
+                match task_poll_close(task~) {
                     Poll.Pending() => { continue; }
                     Poll.Ready(_) => { break; }
                 }
@@ -427,9 +427,9 @@ fn main() -> i32 {
         }
         .ok(t) => {
             var task = give t;
-            task_request_cancel(&mut task);
+            task_request_cancel(task~);
             loop {
-                match task_poll_close(&mut task) {
+                match task_poll_close(task~) {
                     Poll.Pending() => { continue; }
                     Poll.Ready(_) => { break; }
                 }
@@ -487,7 +487,7 @@ fn main() -> i32 { return 0; }
 fn keep(give original: Task<i32>) -> impl FnMut() -> i32 {
     var task = give original;
     return move() -> i32 => {
-        match task_poll(&mut task) {
+        match task_poll(task~) {
             .ok(p) => { match p { Poll.Pending() => { return -1; }, Poll.Ready(v) => { return v; } } },
             .err(_) => { return -2; }
         }

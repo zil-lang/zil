@@ -1,12 +1,12 @@
 import common.io as io
 import providers.support as library_support
 pub fn from_provider()->i32 { return 7 }
-fn next(count:&mut i32)->i32 { *count+=1; return 65 }
+fn next(count:i32~)->i32 { count.*+=1; return 65 }
 fn main()->i32 {
     var count=0;
     let tmp=90;
     let support=999;
-    let generated_tmp=next(&mut count);
+    let generated_tmp=next(count~);
     library_support.emit(generated_tmp);
     library_support.emit(generated_tmp);
     io.emit(tmp);

@@ -32,27 +32,27 @@ pub fn reserve(storage:ByteBuffer,width:i64,additional:i64,byte_limit:i64)->bool
 }
 
 // Empty means invalid index/representation; valid records always have width>0.
-pub fn at(storage:ByteBuffer,width:i64,index:i64)->&[u8] {
+pub fn at(storage:ByteBuffer,width:i64,index:i64)->[u8]^ {
     let n=count(storage,width)
     let data=bytes_view(storage)
-    if n<0 || index<0 || index>=n {return &data[0..0]}
+    if n<0 || index<0 || index>=n {return data[0..0]^}
     let first=index*width
-    return &data[first..first+width]
+    return data[first..first+width]^
 }
 
-fn copy_to(data:&mut[u8],offset:i64,item:&[u8]) {
+fn copy_to(data:[u8]~,offset:i64,item:[u8]^) {
     var at:i64=0
     while at<item.len() {data[offset+at]=item[at];at+=1}
 }
 
-pub fn set(storage:ByteBuffer,width:i64,index:i64,item:&[u8])->bool {
+pub fn set(storage:ByteBuffer,width:i64,index:i64,item:[u8]^)->bool {
     let n=count(storage,width)
     if n<0 || index<0 || index>=n || item.len()!=width {return false}
     copy_to(bytes_view_mut(storage),index*width,item)
     return true
 }
 
-pub fn push(storage:ByteBuffer,width:i64,item:&[u8],byte_limit:i64)->bool {
+pub fn push(storage:ByteBuffer,width:i64,item:[u8]^,byte_limit:i64)->bool {
     if width<=0 || item.len()!=width {return false}
     if !prepare(storage,width,1,byte_limit) {return false}
     // The checked reservation established enough capacity. Each primitive
@@ -62,13 +62,13 @@ pub fn push(storage:ByteBuffer,width:i64,item:&[u8],byte_limit:i64)->bool {
     return true
 }
 
-fn shift_right(data:&mut[u8],start:i64,old_length:i64,width:i64,item:&[u8]) {
+fn shift_right(data:[u8]~,start:i64,old_length:i64,width:i64,item:[u8]^) {
     var at=old_length
     while at>start {at-=1;data[at+width]=data[at]}
     copy_to(data,start,item)
 }
 
-pub fn insert(storage:ByteBuffer,width:i64,index:i64,item:&[u8],byte_limit:i64)->bool {
+pub fn insert(storage:ByteBuffer,width:i64,index:i64,item:[u8]^,byte_limit:i64)->bool {
     let n=count(storage,width)
     if n<0 || index<0 || index>n || item.len()!=width {return false}
     let old_length=bytes_len(storage)
@@ -79,7 +79,7 @@ pub fn insert(storage:ByteBuffer,width:i64,index:i64,item:&[u8],byte_limit:i64)-
     return true
 }
 
-fn shift_left(data:&mut[u8],first:i64,width:i64) {
+fn shift_left(data:[u8]~,first:i64,width:i64) {
     var at=first+width
     while at<data.len() {data[at-width]=data[at];at+=1}
 }
@@ -93,7 +93,7 @@ pub fn remove(storage:ByteBuffer,width:i64,index:i64)->bool {
     return bytes_truncate(storage,new_length)
 }
 
-fn move_last(data:&mut[u8],first:i64,width:i64) {
+fn move_last(data:[u8]~,first:i64,width:i64) {
     let last=data.len()-width
     var at:i64=0
     while at<width {data[first+at]=data[last+at];at+=1}

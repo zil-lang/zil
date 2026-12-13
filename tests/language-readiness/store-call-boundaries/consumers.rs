@@ -31,7 +31,7 @@ fn real_std_store_and_scalar_alias() {
 }
 #[test]
 fn scalar_windows_retain_actual_parent() {
-    let legal = "fn main()->i32{let values:Store<i32>=store_new();store_reserve(values,2);store_push(values,41);let view=store_at_mut(values,0);*view=42;return *view}";
+    let legal = "fn main()->i32{let values:Store<i32>=store_new();store_reserve(values,2);store_push(values,41);let view=store_at_mut(values,0);view.*=42;return view.*}";
     assert_eq!(
         check("scalar-baseline", legal, Stage::Verify).status,
         ResultCategory::Success
@@ -69,6 +69,6 @@ fn unsigned_value_above_signed_range_reaches_actual_stdout() {
 #[test]
 fn scalar_source_derived_raw_wire_parent_conflict() {
     super::pod_collection_consumers::source_derived_receiver_conflict(
-        "fn main()->u64{let first:Store<u64>=store_new();let second:Store<u64>=store_new();store_reserve(first,1);store_reserve(second,1);store_push(first,20u64);store_push(second,22u64);let a=store_at_mut(first,0);let b=store_at_mut(second,0);*b=23u64;return *a+*b}",
+        "fn main()->u64{let first:Store<u64>=store_new();let second:Store<u64>=store_new();store_reserve(first,1);store_reserve(second,1);store_push(first,20u64);store_push(second,22u64);let a=store_at_mut(first,0);let b=store_at_mut(second,0);b.*=23u64;return a.*+b.*}",
     );
 }

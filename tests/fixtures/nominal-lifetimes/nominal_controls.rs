@@ -132,7 +132,7 @@ fn core_named_fields_and_actuals_get_resolved_physical_checks() {
 
 #[test]
 fn same_child_distinct_outer_relations_coexist() {
-    let text = "struct Phantom<life a>{n:i32}struct Wrap<T:Copy,U:Copy>{n:i32}fn same<life s>(p:&'s i32)->i32{let w=Wrap::<Phantom<'s>,Phantom<'s>>{n:20};return w.n}fn apart<life a,life b>(p:&'a i32,q:&'b i32)->i32{let w=Wrap::<Phantom<'a>,Phantom<'b>>{n:22};return w.n}fn main()->i32{let p=0;let q=1;return same(&p)+apart(&p,&q)}";
+    let text = "struct Phantom<@a>{n:i32}struct Wrap<T:Copy,U:Copy>{n:i32}fn same<@s>(p:i32^s)->i32{let w=Wrap::<Phantom<@s>,Phantom<@s>>{n:20};return w.n}fn apart<@a,@b>(p:i32^a,q:i32^b)->i32{let w=Wrap::<Phantom<@a>,Phantom<@b>>{n:22};return w.n}fn main()->i32{let p=0;let q=1;return same(p^)+apart(p^,q^)}";
     let source = zil_base::SourceUnit::new(
         zil_base::FileId(0),
         zil_base::ModuleId(0),
@@ -352,7 +352,7 @@ fn actual_core_nested_type_metadata_controls() {
         zil_base::FileId(0),
         zil_base::ModuleId(0),
         "nominal-lifetime-core.zil",
-        "struct Phantom<life a,life b,T:Copy,#N:i32>{n:i32}\nstruct Wrap<T:Copy>{n:i32}\nfn result<life s>(p:&'s i32)->i32{let value=Wrap::<Phantom<'s,'s,i32,42>>{n:42};return value.n}\nfn main()->i32{let n=0;return result(&n)}",
+        "struct Phantom<@a,@b,T:Copy,#N:i32>{n:i32}\nstruct Wrap<T:Copy>{n:i32}\nfn result<@s>(p:i32^s)->i32{let value=Wrap::<Phantom<@s, @s, i32, 42>>{n:42};return value.n}\nfn main()->i32{let n=0;return result(n^)}",
     );
     let limits = Limits::default();
     let target = zil_base::TargetProfile::host_llvm();

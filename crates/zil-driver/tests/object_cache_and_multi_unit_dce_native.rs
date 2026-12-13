@@ -1167,8 +1167,8 @@ fn small_module_count_below_cgu_count_stays_stable_across_add_delete_and_import_
 fn static_string_symbols_use_full_sha256_hex_without_truncation() {
     let src = r#"
 pub fn main() -> i32 {
-    let a: &[u8] = "alpha_payload";
-    let b: &[u8] = "beta_payload";
+    let a: [u8]^ = "alpha_payload";
+    let b: [u8]^ = "beta_payload";
     return i32(a.len() + b.len());
 }
 "#;
@@ -1450,15 +1450,7 @@ fn generics_monomorphization_cgu_sharding_and_link_skip_self_healing() {
 
     std::fs::write(
         dir.join("core_gen.zil"),
-        "pub trait Reducer {\n\
-         \tfn reduce(self: &Self, acc: i64) -> i64;\n\
-         }\n\
-         pub fn identity<T: Value>(v: T) -> T {\n\
-         \treturn v\n\
-         }\n\
-         pub fn apply_pair<A: Value, B: Value>(a: A, b: B) -> (B, A) {\n\
-         \treturn (b, a)\n\
-         }\n",
+        "pub trait Reducer {\n\tfn reduce(self: Self^, acc: i64) -> i64;\n}\npub fn identity<T: Value>(v: T) -> T {\n\treturn v\n}\npub fn apply_pair<A: Value, B: Value>(a: A, b: B) -> (B, A) {\n\treturn (b, a)\n}\n",
     )
     .expect("write core_gen");
 

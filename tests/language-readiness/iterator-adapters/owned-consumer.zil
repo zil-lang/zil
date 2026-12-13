@@ -11,6 +11,6 @@ fn main()->i32 {
     var cursor=iter.drain::<Item>(give values)
     var total:i32=0
     var visit=(item:Item)=>{total+=item.value}
-    iter.for_each_owned(&mut cursor,&mut visit)
+    iter.for_each_owned(cursor~,visit~)
     return total-42
 }

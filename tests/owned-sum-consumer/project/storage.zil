@@ -1,5 +1,5 @@
 import model
-pub fn set(count:i32,base:i32)->model.Fault!model.Items{
+pub fn set(count:i32,base:i32)->model.Items!model.Fault{
     let values:Store<model.Leaf>=store_new()
     if !store_reserve(values,i64(count)){
         return model.failure(model.items(give values))
@@ -15,9 +15,9 @@ pub fn set(count:i32,base:i32)->model.Fault!model.Items{
     }
     return model.items(give values)
 }
-pub fn session(count:i32,fail:bool,left:i32,right:i32)->model.Fault!model.Session{
-    let subscriptions=set(count,left)?
+pub fn session(count:i32,fail:bool,left:i32,right:i32)->model.Session!model.Fault{
+    let subscriptions=set(count,left)!
     if fail{return model.failure(subscriptions)}
-    let nodes=set(count,right)?
+    let nodes=set(count,right)!
     return model.complete(subscriptions,nodes)
 }

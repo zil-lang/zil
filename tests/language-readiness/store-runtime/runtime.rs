@@ -194,7 +194,7 @@ fn two_module_static_returns_publish_explicit_verified_origin() {
     }
     // Changing an export body to a local address cannot acquire static origin
     // from its unchanged signature or this warm session's previously published interface.
-    fs::write(&library,"pub fn title()->&[u8]{let local=[65u8];return &local[..]}pub fn forward(value:&[u8])->&[u8]{return value}pub fn empty()->&[u8]{return \"\"}").unwrap();
+    fs::write(&library,"pub fn title()->[u8]^{let local=[65u8];return local[..]^}pub fn forward(value:[u8]^)->[u8]^{return value}pub fn empty()->[u8]^{return \"\"}").unwrap();
     let denied = session.compile_path(&entry, &CompileOptions::default());
     assert_eq!(
         denied.status,
@@ -243,7 +243,7 @@ fn mutability_local_escape_and_ct_are_not_granted_by_literal_type() {
 
 #[test]
 fn source_byte_budget_exact_and_fresh_retry() {
-    let input = source("fn result()->&[u8]{return \"按钮🙂\"}");
+    let input = source("fn result()->[u8]^{return \"按钮🙂\"}");
     let boundary = input.text.len();
     for n in [boundary, boundary - 1, boundary] {
         let report = compile_source(

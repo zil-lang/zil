@@ -9,6 +9,6 @@ fn result()->u64 {
     let parent=Pair{first:give a,second:give b}
     let first=store_at_mut(parent.first,0)
     let second=store_at_mut(parent.second,0)
-    *second=3u64
-    return *first+*second
+    second.*=3u64
+    return first.*+second.*
 }

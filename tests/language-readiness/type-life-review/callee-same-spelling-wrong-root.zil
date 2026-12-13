@@ -1,3 +1,3 @@
-fn keep<T:Copy,life a,life b>(first:&'a T,second:&'b T)->&'a T{return first}
-fn wrong<U:Copy,life a,life b>(first:&'a U,second:&'b U)->&'a U{return keep(second,first)}
+fn keep<T:Copy,@a,@b>(first:T^a,second:T^b)->T^a{return first}
+fn wrong<U:Copy,@a,@b>(first:U^a,second:U^b)->U^a{return keep(second,first)}
 fn main()->i32{return 0}

@@ -1,15 +1,15 @@
 // Windows x64 UCRT floating-point text conversion using explicit C numeric
 // locale (_create_locale / _strtod_l / _strtof_l / _snprintf_l).
-extern "C" fn _create_locale(category: i32, locale: &u8) -> c_handle
+extern "C" fn _create_locale(category: i32, locale: u8^) -> c_handle
 contract { provides(noescape(locale)); effects(ffi); };
 extern "C" fn _free_locale(locale: c_handle);
-extern "C" fn _strtod_l(source: &u8, end: c_handle, locale: c_handle) -> f64
+extern "C" fn _strtod_l(source: u8^, end: c_handle, locale: c_handle) -> f64
 contract { provides(noescape(source)); effects(ffi); };
-extern "C" fn _strtof_l(source: &u8, end: c_handle, locale: c_handle) -> f32
+extern "C" fn _strtof_l(source: u8^, end: c_handle, locale: c_handle) -> f32
 contract { provides(noescape(source)); effects(ffi); };
 // On Win64 x64 ABI, args 0..3 occupy RCX/RDX/R8/R9 and arg 4 (`value: f64`)
 // occupies stack slot [rsp+32] identically for variadic and non-variadic calls.
-extern "C" fn _snprintf_l(output: &mut [u8; 64], size: usize, format: &u8, locale: c_handle, value: f64) -> i32
+extern "C" fn _snprintf_l(output: [u8; 64]~, size: usize, format: u8^, locale: c_handle, value: f64) -> i32
 contract { provides(noescape(output), noescape(format)); effects(ffi); };
 extern "C" fn zil_glibc_errno_exchange(next: i32) -> i32;
 import std.io
@@ -27,16 +27,16 @@ fn errno() -> Errno contract { result(create) } {
 
 resource Locale { handle: c_handle }
 impl Drop for Locale { fn drop(self: Self) { unsafe { _free_locale(.handle) } } }
-fn locale() -> Error!Locale contract { result(create) } {
+fn locale() -> Locale!Error contract { result(create) } {
     let name = [67u8, 0u8]
     var handle = c_null()
     // LC_NUMERIC = 4 on Windows UCRT
-    unsafe { handle = _create_locale(4, &name[0]) }
+    unsafe { handle = _create_locale(4, name[0]^) }
     if handle == c_null() { return Error.Locale }
     return Locale { handle: handle }
 }
 
-fn validate(source: &[u8]) -> Error!bool {
+fn validate(source: [u8]^) -> bool!Error {
     if source.len() == 0 { return Error.Empty }
     var at: i64 = 0
     if source[0] == 43u8 || source[0] == 45u8 { at = 1 }
@@ -68,7 +68,7 @@ fn validate(source: &[u8]) -> Error!bool {
     return nonzero
 }
 
-fn terminated(source: &[u8]) -> Error!ByteBuffer contract { result(create) } {
+fn terminated(source: [u8]^) -> ByteBuffer!Error contract { result(create) } {
     if source.len() == 9223372036854775807 { return Error.Allocation }
     let bytes = bytes_new()
     if !bytes_reserve(bytes, source.len() + 1) { return Error.Allocation }
@@ -81,7 +81,7 @@ fn terminated(source: &[u8]) -> Error!ByteBuffer contract { result(create) } {
     return give bytes
 }
 
-fn special(source: &[u8]) -> i32 {
+fn special(source: [u8]^) -> i32 {
     var at: i64 = 0
     var negative = false
     if source.len() > 0 && (source[0] == 43u8 || source[0] == 45u8) {
@@ -99,21 +99,21 @@ fn special(source: &[u8]) -> i32 {
     return 0
 }
 
-pub fn parse_f64(source: &[u8]) -> Error!f64 {
+pub fn parse_f64(source: [u8]^) -> f64!Error {
     let kind = special(source)
     var zero: f64 = 0.0
     if kind == 1 { return 1.0 / zero }
     if kind == 2 { return -1.0 / zero }
     if kind == 3 { return zero / zero }
-    let nonzero = validate(source)?
+    let nonzero = validate(source)!
     let saved_errno = errno()
-    let bytes = terminated(source)?
-    let scope = locale()?
+    let bytes = terminated(source)!
+    let scope = locale()!
     var value: f64 = 0.0
     var status: i32 = 0
     unsafe {
         zil_glibc_errno_exchange(0)
-        value = _strtod_l(&bytes_view(bytes)[0], c_null(), scope.handle)
+        value = _strtod_l(bytes_view(bytes)[0]^, c_null(), scope.handle)
         status = zil_glibc_errno_exchange(0)
     }
     if value > 1.7976931348623157e308 || value < -1.7976931348623157e308 || (nonzero && value == 0.0) || (status == 34 && (value == 1.7976931348623157e308 || value == -1.7976931348623157e308)) {
@@ -122,21 +122,21 @@ pub fn parse_f64(source: &[u8]) -> Error!f64 {
     return value
 }
 
-pub fn parse_f32(source: &[u8]) -> Error!f32 {
+pub fn parse_f32(source: [u8]^) -> f32!Error {
     let kind = special(source)
     var zero: f32 = 0.0f32
     if kind == 1 { return 1.0f32 / zero }
     if kind == 2 { return -1.0f32 / zero }
     if kind == 3 { return zero / zero }
-    let nonzero = validate(source)?
+    let nonzero = validate(source)!
     let saved_errno = errno()
-    let bytes = terminated(source)?
-    let scope = locale()?
+    let bytes = terminated(source)!
+    let scope = locale()!
     var value: f32 = 0.0f32
     var status: i32 = 0
     unsafe {
         zil_glibc_errno_exchange(0)
-        value = _strtof_l(&bytes_view(bytes)[0], c_null(), scope.handle)
+        value = _strtof_l(bytes_view(bytes)[0]^, c_null(), scope.handle)
         status = zil_glibc_errno_exchange(0)
     }
     if value > 3.4028234663852886e38f32 || value < -3.4028234663852886e38f32 || (nonzero && value == 0.0f32) || (status == 34 && (value == 3.4028234663852886e38f32 || value == -3.4028234663852886e38f32)) {
@@ -145,24 +145,24 @@ pub fn parse_f32(source: &[u8]) -> Error!f32 {
     return value
 }
 
-pub fn format_f64(value: f64) -> Error!Decimal {
+pub fn format_f64(value: f64) -> Decimal!Error {
     let saved_errno = errno()
-    let scope = locale()?
+    let scope = locale()!
     let format = [37u8, 46u8, 49u8, 55u8, 103u8, 0u8]
     var bytes = io.empty_buffer()
     var count: i32 = 0
-    unsafe { count = _snprintf_l(&mut bytes, 64usize, &format[0], scope.handle, value) }
+    unsafe { count = _snprintf_l(bytes~, 64usize, format[0]^, scope.handle, value) }
     if count < 0 || count >= 64 { return Error.Format }
     return Decimal { bytes: bytes, len: i64(count) }
 }
 
-pub fn format_f32(value: f32) -> Error!Decimal {
+pub fn format_f32(value: f32) -> Decimal!Error {
     let saved_errno = errno()
-    let scope = locale()?
+    let scope = locale()!
     let format = [37u8, 46u8, 57u8, 103u8, 0u8]
     var bytes = io.empty_buffer()
     var count: i32 = 0
-    unsafe { count = _snprintf_l(&mut bytes, 64usize, &format[0], scope.handle, f64(value)) }
+    unsafe { count = _snprintf_l(bytes~, 64usize, format[0]^, scope.handle, f64(value)) }
     if count < 0 || count >= 64 { return Error.Format }
     return Decimal { bytes: bytes, len: i64(count) }
 }

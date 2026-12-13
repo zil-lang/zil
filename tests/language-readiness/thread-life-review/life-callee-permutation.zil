@@ -1,3 +1,3 @@
-fn select<life b,life a>(right:&'b mut i32,left:&'a mut i32)->&'a mut i32{return &mut *left}
-fn relay<life left,life right>(x:&'left mut i32,y:&'right mut i32)->&'left mut i32{return select(y,x)}
-fn main()->i32{var x=2;var y=9;let p=relay(&mut x,&mut y);*p+=3;return x+y-14}
+fn select<@b,@a>(right:i32~b,left:i32~a)->i32~a{return left.*~}
+fn relay<@left,@right>(x:i32~left,y:i32~right)->i32~left{return select(y,x)}
+fn main()->i32{var x=2;var y=9;let p=relay(x~,y~);p.*+=3;return x+y-14}

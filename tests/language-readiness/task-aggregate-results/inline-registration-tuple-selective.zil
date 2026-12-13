@@ -34,22 +34,22 @@ fn worker(seed:i32)->Packet {
     }
 }
 extern "C" fn async_seen(value:i32) contract{effects(ffi);};
-fn drive(task:&mut Task<Packet>)->TaskPollState!i32 {
-    match task_poll(task)? {
+fn drive(task:Task<Packet>~)->i32!TaskPollState {
+    match task_poll(task)! {
         std.task.Poll.Pending()=>{unsafe{async_seen(0);}return 0;},
         std.task.Poll.Ready(packet)=>{match packet {Packet.Value(value)=>{unsafe{async_seen(value.code);}return value.code;}}}
     }
 }
-fn main()->std.task.TaskCreateError!i32 {
-    var task=task_create(worker,37)?;
-    drive(&mut task);
-    task_request_cancel(&mut task);
-    match task_poll_close(&mut task) {
+fn main()->i32!std.task.TaskCreateError {
+    var task=task_create(worker,37)!;
+    drive(task~);
+    task_request_cancel(task~);
+    match task_poll_close(task~) {
         std.task.Poll.Pending()=>{}
         std.task.Poll.Ready(_)=>{task_finish_destroy(give task);return 6;}
     }
     unsafe {if async_pump()!=0 {task_finish_destroy(give task);return 3}}
-    match task_poll_close(&mut task) {
+    match task_poll_close(task~) {
         std.task.Poll.Pending()=>{task_finish_destroy(give task);return 4;}
         std.task.Poll.Ready(_)=>{}
     }

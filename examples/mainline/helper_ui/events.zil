@@ -1,10 +1,10 @@
 pub enum Fault { Invalid(i32), Limit, Prepare(i32) }
 
-pub fn decode(code: i32) -> Fault!i32 {
+pub fn decode(code: i32) -> i32!Fault {
     if code == 43 || code == 45 || code == 114 || code == 61 { return code }
     return Fault.Invalid(code)
 }
-pub fn prepare(stage: i32, stop: i32) -> Fault!i32 {
+pub fn prepare(stage: i32, stop: i32) -> i32!Fault {
     if stage == stop { return Fault.Prepare(stop) }
     return 0
 }

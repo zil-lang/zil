@@ -7,7 +7,7 @@ fn zil_fix_migrates_file_check_stdout_and_write() {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create temp dir");
     let file = dir.join("sample.zil");
-    let original = "fn add_ref<life a>(x: &'a i32, y: i32) -> E!i32 {\n    let v = *x ^ y;\n    return v;\n}\n";
+    let original = "fn add_ref<T: Transfer + Sync>(x: i32^, y: i32) -> i32!E {\n    if y > 0 {\n        return error_ok(x.* + y);\n    }\n    return error_err(E {});\n}\n";
     fs::write(&file, original).expect("write sample.zil");
 
     let bin = env!("CARGO_BIN_EXE_zil");
@@ -35,10 +35,11 @@ fn zil_fix_migrates_file_check_stdout_and_write() {
     assert!(preview_out.status.success(), "{preview_out:?}");
     let migrated = String::from_utf8_lossy(&preview_out.stdout);
     assert!(
-        migrated.contains("fn add_ref<@a>(x: i32^a, y: i32) -> i32!E"),
+        migrated.contains("fn add_ref<T: Send + Share>(x: i32^, y: i32) -> i32!E"),
         "{migrated}"
     );
-    assert!(migrated.contains("let v = x.* |^ y;"), "{migrated}");
+    assert!(migrated.contains("return .ok(x.* + y);"), "{migrated}");
+    assert!(migrated.contains("return .err(E {});"), "{migrated}");
     assert_eq!(fs::read_to_string(&file).expect("read"), original);
 
     // 3. --write updates the file in place.

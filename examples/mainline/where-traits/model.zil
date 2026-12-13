@@ -1,4 +1,4 @@
-pub trait Read { fn get(self:&Self)->i32; }
+pub trait Read { fn get(self:Self^)->i32; }
 
 pub struct Counter { n:i32 }
 

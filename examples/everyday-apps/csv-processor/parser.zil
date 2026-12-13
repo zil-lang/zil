@@ -24,7 +24,7 @@ pub package CsvTable {
     manages rows: Store<CsvRow>;
 }
 
-pub fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+pub fn bytes_eq(a: [u8]^, b: [u8]^) -> bool {
     if a.len() != b.len() {
         return false
     }
@@ -38,20 +38,20 @@ pub fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
     return true
 }
 
-pub fn row_len(row: &CsvRow) -> i64 {
+pub fn row_len(row: CsvRow^) -> i64 {
     return store_len(row.fields)
 }
 
-pub fn row_field_bytes(row: &CsvRow, index: i64) -> &[u8] {
+pub fn row_field_bytes(row: CsvRow^, index: i64) -> [u8]^ {
     let cell = store_at(row.fields, index)
     return string.as_bytes(cell)
 }
 
-pub fn row_field_str(row: &CsvRow, index: i64) -> &string.String {
+pub fn row_field_str(row: CsvRow^, index: i64) -> string.String^ {
     return store_at(row.fields, index)
 }
 
-pub fn row_field_clone(row: &CsvRow, index: i64, byte_limit: i64) -> CsvError!string.String {
+pub fn row_field_clone(row: CsvRow^, index: i64, byte_limit: i64) -> string.String!CsvError {
     if index < 0 || index >= store_len(row.fields) {
         return CsvError.MissingColumn
     }
@@ -62,11 +62,11 @@ pub fn row_field_clone(row: &CsvRow, index: i64, byte_limit: i64) -> CsvError!st
     }
 }
 
-pub fn header_count(table: &CsvTable) -> i64 {
+pub fn header_count(table: CsvTable^) -> i64 {
     return store_len(table.headers)
 }
 
-pub fn header_clone(table: &CsvTable, index: i64, byte_limit: i64) -> CsvError!string.String {
+pub fn header_clone(table: CsvTable^, index: i64, byte_limit: i64) -> string.String!CsvError {
     if index < 0 || index >= store_len(table.headers) {
         return CsvError.MissingColumn
     }
@@ -77,11 +77,11 @@ pub fn header_clone(table: &CsvTable, index: i64, byte_limit: i64) -> CsvError!s
     }
 }
 
-pub fn row_count(table: &CsvTable) -> i64 {
+pub fn row_count(table: CsvTable^) -> i64 {
     return store_len(table.rows)
 }
 
-pub fn row_at(table: &CsvTable, index: i64) -> &CsvRow {
+pub fn row_at(table: CsvTable^, index: i64) -> CsvRow^ {
     return store_at(table.rows, index)
 }
 
@@ -96,7 +96,7 @@ pub fn make_table(give headers: Store<string.String>, give rows: Store<CsvRow>) 
     }
 }
 
-pub fn push_byte(buf: ByteBuffer, byte: u8) -> CsvError!void {
+pub fn push_byte(buf: ByteBuffer, byte: u8) -> void!CsvError {
     let cur = bytes_len(buf)
     if cur >= bytes_capacity(buf) {
         var next: i64 = 16
@@ -116,34 +116,34 @@ pub fn push_byte(buf: ByteBuffer, byte: u8) -> CsvError!void {
     return ()
 }
 
-pub fn push_string(items: Store<string.String>, value: string.String) -> CsvError!void {
+pub fn push_string(items: Store<string.String>, value: string.String) -> void!CsvError {
     match store.push_growing(items, value) {
         .ok(_) => { return () },
         .err(_) => { return CsvError.Allocation }
     }
 }
 
-pub fn push_row(items: Store<CsvRow>, row: CsvRow) -> CsvError!void {
+pub fn push_row(items: Store<CsvRow>, row: CsvRow) -> void!CsvError {
     match store.push_growing(items, row) {
         .ok(_) => { return () },
         .err(_) => { return CsvError.Allocation }
     }
 }
 
-fn decode_cell(raw: &[u8], byte_limit: i64) -> CsvError!string.String {
+fn decode_cell(raw: [u8]^, byte_limit: i64) -> string.String!CsvError {
     match string.from_utf8(raw, byte_limit) {
         .ok(s) => { return s },
         .err(_) => { return CsvError.InvalidUtf8 }
     }
 }
 
-fn parse_record(input: &[u8], pos: &mut i64, byte_limit: i64) -> CsvError!Store<string.String>
+fn parse_record(input: [u8]^, pos: i64~, byte_limit: i64) -> Store<string.String>!CsvError
     contract { result(create) }
 {
     let fields: Store<string.String> = store_new()
     loop {
         let cell_buf = bytes_new()
-        let at = *pos
+        let at = pos.*
         if at < input.len() && input[at] == 34u8 {
             // Quoted field.
             var cursor = at + 1
@@ -152,7 +152,7 @@ fn parse_record(input: &[u8], pos: &mut i64, byte_limit: i64) -> CsvError!Store<
                 let ch = input[cursor]
                 if ch == 34u8 {
                     if cursor + 1 < input.len() && input[cursor + 1] == 34u8 {
-                        push_byte(cell_buf, 34u8)?
+                        push_byte(cell_buf, 34u8)!
                         cursor += 2
                     } else {
                         cursor += 1
@@ -160,14 +160,14 @@ fn parse_record(input: &[u8], pos: &mut i64, byte_limit: i64) -> CsvError!Store<
                         break
                     }
                 } else {
-                    push_byte(cell_buf, ch)?
+                    push_byte(cell_buf, ch)!
                     cursor += 1
                 }
             }
             if !closed {
                 return CsvError.UnterminatedQuote
             }
-            *pos = cursor
+            pos.* = cursor
             if cursor < input.len() {
                 let next = input[cursor]
                 if next != 44u8 && next != 10u8 && next != 13u8 {
@@ -185,31 +185,31 @@ fn parse_record(input: &[u8], pos: &mut i64, byte_limit: i64) -> CsvError!Store<
                 if ch == 34u8 {
                     return CsvError.InvalidQuoteEscape
                 }
-                push_byte(cell_buf, ch)?
+                push_byte(cell_buf, ch)!
                 cursor += 1
             }
-            *pos = cursor
+            pos.* = cursor
         }
 
-        let cell_str = decode_cell(bytes_view(cell_buf), byte_limit)?
-        push_string(fields, cell_str)?
+        let cell_str = decode_cell(bytes_view(cell_buf), byte_limit)!
+        push_string(fields, cell_str)!
 
-        let end = *pos
+        let end = pos.*
         if end >= input.len() {
             break
         }
         let delim = input[end]
         if delim == 44u8 {
-            *pos = end + 1
+            pos.* = end + 1
         } else if delim == 13u8 {
             if end + 1 < input.len() && input[end + 1] == 10u8 {
-                *pos = end + 2
+                pos.* = end + 2
             } else {
-                *pos = end + 1
+                pos.* = end + 1
             }
             break
         } else if delim == 10u8 {
-            *pos = end + 1
+            pos.* = end + 1
             break
         } else {
             return CsvError.InvalidQuoteEscape
@@ -218,23 +218,23 @@ fn parse_record(input: &[u8], pos: &mut i64, byte_limit: i64) -> CsvError!Store<
     return give fields
 }
 
-pub fn parse_csv(input: &[u8], byte_limit: i64) -> CsvError!CsvTable {
+pub fn parse_csv(input: [u8]^, byte_limit: i64) -> CsvTable!CsvError {
     if input.len() == 0 {
         return CsvError.EmptyInput
     }
     var pos: i64 = 0
-    let headers = parse_record(input, &mut pos, byte_limit)?
+    let headers = parse_record(input, pos~, byte_limit)!
     let col_count = store_len(headers)
     if col_count == 0 {
         return CsvError.EmptyInput
     }
     let rows: Store<CsvRow> = store_new()
     while pos < input.len() {
-        let fields = parse_record(input, &mut pos, byte_limit)?
+        let fields = parse_record(input, pos~, byte_limit)!
         if store_len(fields) != col_count {
             return CsvError.ColumnCountMismatch
         }
-        push_row(rows, CsvRow { fields: give fields })?
+        push_row(rows, CsvRow { fields: give fields })!
     }
     return CsvTable {
         headers: give headers,
@@ -242,7 +242,7 @@ pub fn parse_csv(input: &[u8], byte_limit: i64) -> CsvError!CsvTable {
     }
 }
 
-pub fn find_column(table: &CsvTable, name: &[u8]) -> CsvError!i64 {
+pub fn find_column(table: CsvTable^, name: [u8]^) -> i64!CsvError {
     var idx: i64 = 0
     let count = store_len(table.headers)
     while idx < count {
@@ -255,7 +255,7 @@ pub fn find_column(table: &CsvTable, name: &[u8]) -> CsvError!i64 {
     return CsvError.MissingColumn
 }
 
-fn needs_quoting(field: &[u8]) -> bool {
+fn needs_quoting(field: [u8]^) -> bool {
     var at: i64 = 0
     while at < field.len() {
         let ch = field[at]
@@ -267,56 +267,56 @@ fn needs_quoting(field: &[u8]) -> bool {
     return false
 }
 
-fn format_field(out: ByteBuffer, field: &[u8]) -> CsvError!void {
+fn format_field(out: ByteBuffer, field: [u8]^) -> void!CsvError {
     if needs_quoting(field) {
-        push_byte(out, 34u8)?
+        push_byte(out, 34u8)!
         var at: i64 = 0
         while at < field.len() {
             let ch = field[at]
             if ch == 34u8 {
-                push_byte(out, 34u8)?
-                push_byte(out, 34u8)?
+                push_byte(out, 34u8)!
+                push_byte(out, 34u8)!
             } else {
-                push_byte(out, ch)?
+                push_byte(out, ch)!
             }
             at += 1
         }
-        push_byte(out, 34u8)?
+        push_byte(out, 34u8)!
     } else {
         var at: i64 = 0
         while at < field.len() {
-            push_byte(out, field[at])?
+            push_byte(out, field[at])!
             at += 1
         }
     }
     return ()
 }
 
-fn format_fields(out: ByteBuffer, fields: Store<string.String>) -> CsvError!void {
+fn format_fields(out: ByteBuffer, fields: Store<string.String>) -> void!CsvError {
     var idx: i64 = 0
     let count = store_len(fields)
     while idx < count {
         if idx > 0 {
-            push_byte(out, 44u8)?
+            push_byte(out, 44u8)!
         }
         let cell = store_at(fields, idx)
-        format_field(out, string.as_bytes(cell))?
+        format_field(out, string.as_bytes(cell))!
         idx += 1
     }
-    push_byte(out, 10u8)?
+    push_byte(out, 10u8)!
     return ()
 }
 
-pub fn format_csv(table: &CsvTable) -> CsvError!ByteBuffer
+pub fn format_csv(table: CsvTable^) -> ByteBuffer!CsvError
     contract { result(create) }
 {
     let out = bytes_new()
-    format_fields(out, table.headers)?
+    format_fields(out, table.headers)!
     var row_idx: i64 = 0
     let row_count = store_len(table.rows)
     while row_idx < row_count {
         let row = store_at(table.rows, row_idx)
-        format_fields(out, row.fields)?
+        format_fields(out, row.fields)!
         row_idx += 1
     }
     return give out

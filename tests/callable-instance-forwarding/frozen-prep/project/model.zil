@@ -9,7 +9,7 @@ pub package Event{manages mark:Mark;manages bytes:ByteBuffer;pub code:i32}
 pub package Reply{manages mark:Mark;manages bytes:ByteBuffer;pub code:i32}
 pub enum Packet{Empty,Data(Event)}
 pub package Meta{pub packet:Packet}
-pub fn prepare(label:i32,code:i32,cancel:bool)->Fault!Event{
+pub fn prepare(label:i32,code:i32,cancel:bool)->Event!Fault{
     let mark=Mark{code:label}
     let bytes=bytes_new()
     if !bytes_reserve(bytes,1){return Fault.NoMemory}

@@ -37,7 +37,7 @@ package WorkItem {
     manages file_name: ByteBuffer
 }
 
-fn copy_bytes(src: &[u8]) -> BatchError!ByteBuffer contract { result(create) } {
+fn copy_bytes(src: [u8]^) -> ByteBuffer!BatchError contract { result(create) } {
     let out = bytes_new()
     if !bytes_reserve(out, src.len()) { return BatchError.Allocation }
     var i: i64 = 0
@@ -48,7 +48,7 @@ fn copy_bytes(src: &[u8]) -> BatchError!ByteBuffer contract { result(create) } {
     return give out
 }
 
-fn make_temp_name(file_name: &[u8]) -> BatchError!ByteBuffer contract { result(create) } {
+fn make_temp_name(file_name: [u8]^) -> ByteBuffer!BatchError contract { result(create) } {
     let suffix = ".tmp"
     let out = bytes_new()
     if !bytes_reserve(out, 1 + file_name.len() + suffix.len()) {
@@ -69,10 +69,10 @@ fn make_temp_name(file_name: &[u8]) -> BatchError!ByteBuffer contract { result(c
 }
 
 fn process_single_file(
-    input_dir: &[u8],
-    output_dir: &[u8],
-    file_name: &[u8]
-) -> BatchError!transform.FileStats {
+    input_dir: [u8]^,
+    output_dir: [u8]^,
+    file_name: [u8]^
+) -> transform.FileStats!BatchError {
     var in_path = bytes_new()
     match path.join(input_dir, file_name) {
         .err(_) => { return BatchError.ProcessFailed },
@@ -83,7 +83,7 @@ fn process_single_file(
         .err(_) => { return BatchError.WriteFailed },
         .ok(p) => { out_path = give p }
     }
-    let tmp_name = make_temp_name(file_name)?
+    let tmp_name = make_temp_name(file_name)!
     var tmp_path = bytes_new()
     match path.join(output_dir, bytes_view(tmp_name)) {
         .err(_) => { return BatchError.WriteFailed },
@@ -99,7 +99,7 @@ fn process_single_file(
     match transform.process_text(bytes_view(raw)) {
         .err(_) => { return BatchError.ProcessFailed },
         .ok(transformed) => {
-            match fs.write_bytes(bytes_view(tmp_path), transform.content_bytes(&transformed)) {
+            match fs.write_bytes(bytes_view(tmp_path), transform.content_bytes(transformed^)) {
                 .err(_) => {
                     match fs.remove_file(bytes_view(tmp_path)) {
                         .ok(_) => {},
@@ -124,13 +124,13 @@ fn process_single_file(
     }
 }
 
-fn copy_file_name_at(files: Store<Managed<ByteBuffer>>, idx: i64) -> BatchError!ByteBuffer contract { result(create) } {
+fn copy_file_name_at(files: Store<Managed<ByteBuffer>>, idx: i64) -> ByteBuffer!BatchError contract { result(create) } {
     let name_ref = store_at(files, idx)
-    return copy_bytes(bytes_view(*name_ref))
+    return copy_bytes(bytes_view(name_ref.*))
 }
 
 fn take_next_work(cell: Mutex<SharedBatch>) -> WorkItem {
-    return mutex_with(cell, (state: &mut SharedBatch) -> WorkItem => {
+    return mutex_with(cell, (state: SharedBatch~) -> WorkItem => {
         if state.failed_code != 0 || state.next_index >= store_len(state.files) {
             return WorkItem {
                 has_work: false,
@@ -189,7 +189,7 @@ fn take_next_work(cell: Mutex<SharedBatch>) -> WorkItem {
     })
 }
 
-fn push_report_locked(state: &mut SharedBatch, report: FileReport) -> i32 {
+fn push_report_locked(state: SharedBatch~, report: FileReport) -> i32 {
     match store.push_growing(state.reports, report) {
         .err(_) => {
             state.failed_code = 3
@@ -201,7 +201,7 @@ fn push_report_locked(state: &mut SharedBatch, report: FileReport) -> i32 {
 
 fn record_report(cell: Mutex<SharedBatch>, report: FileReport) -> i32 {
     var guard = mutex_lock(cell)
-    let state = mutex_value(&mut guard)
+    let state = mutex_value(guard~)
     let rc = push_report_locked(state, report)
     mutex_unlock(guard)
     return rc
@@ -224,7 +224,7 @@ fn worker(cell: Mutex<SharedBatch>) -> i32 {
                     BatchError.WriteFailed() => { code = 2 },
                     _ => { code = 1 }
                 }
-                let ignored = mutex_with(cell, (state: &mut SharedBatch) -> i32 => {
+                let ignored = mutex_with(cell, (state: SharedBatch~) -> i32 => {
                     if state.failed_code == 0 {
                         state.failed_code = code
                     }
@@ -251,12 +251,12 @@ fn worker(cell: Mutex<SharedBatch>) -> i32 {
     return 0
 }
 
-fn print_u64(val: u64) -> io.Error!void {
+fn print_u64(val: u64) -> void!io.Error {
     let dec = int.format_u64(val)
-    return io.print(&dec.bytes[0..dec.len])
+    return io.print(dec.bytes[0..dec.len]^)
 }
 
-fn print_sorted_reports(reports: Store<FileReport>) -> BatchError!void {
+fn print_sorted_reports(reports: Store<FileReport>) -> void!BatchError {
     let count = store_len(reports)
     let order: Store<i64> = store_new()
     var i: i64 = 0
@@ -271,24 +271,24 @@ fn print_sorted_reports(reports: Store<FileReport>) -> BatchError!void {
     // Insertion sort indices by filename for deterministic output across threads.
     var a: i64 = 1
     while a < count {
-        let key_idx = *store_at(order, a)
+        let key_idx = store_at(order, a).*
         var b = a - 1
         while b >= 0 {
-            let cur_idx = *store_at(order, b)
+            let cur_idx = store_at(order, b).*
             let cmp = transform.bytes_cmp(
                 bytes_view(store_at(reports, cur_idx).name),
                 bytes_view(store_at(reports, key_idx).name)
             )
             if cmp > 0 {
                 let dst = store_at_mut(order, b + 1)
-                *dst = cur_idx
+                dst.* = cur_idx
                 b -= 1
             } else {
                 break
             }
         }
         let place = store_at_mut(order, b + 1)
-        *place = key_idx
+        place.* = key_idx
         a += 1
     }
 
@@ -298,7 +298,7 @@ fn print_sorted_reports(reports: Store<FileReport>) -> BatchError!void {
     var total_bytes: i64 = 0
     var pos: i64 = 0
     while pos < count {
-        let idx = *store_at(order, pos)
+        let idx = store_at(order, pos).*
         let rep = store_at(reports, idx)
         total_lines += rep.stats.lines
         total_words += rep.stats.words
@@ -334,7 +334,7 @@ fn print_sorted_reports(reports: Store<FileReport>) -> BatchError!void {
     return ()
 }
 
-fn is_target_in_dir(input_dir: &[u8], name: &[u8]) -> BatchError!bool {
+fn is_target_in_dir(input_dir: [u8]^, name: [u8]^) -> bool!BatchError {
     if !transform.is_target_file(name) {
         return false
     }
@@ -344,7 +344,7 @@ fn is_target_in_dir(input_dir: &[u8], name: &[u8]) -> BatchError!bool {
     }
 }
 
-pub fn run_batch(input_dir: &[u8], output_dir: &[u8]) -> BatchError!void {
+pub fn run_batch(input_dir: [u8]^, output_dir: [u8]^) -> void!BatchError {
     if !fs.is_dir(input_dir) {
         return BatchError.MissingInputDir
     }
@@ -360,9 +360,9 @@ pub fn run_batch(input_dir: &[u8], output_dir: &[u8]) -> BatchError!void {
             var idx: i64 = 0
             while idx < store_len(raw_entries) {
                 let entry_ref = store_at(raw_entries, idx)
-                let keep = is_target_in_dir(input_dir, bytes_view(*entry_ref))?
+                let keep = is_target_in_dir(input_dir, bytes_view(entry_ref.*))!
                 if keep {
-                    let copied = copy_bytes(bytes_view(*entry_ref))?
+                    let copied = copy_bytes(bytes_view(entry_ref.*))!
                     match store.push_growing(targets, give copied) {
                         .err(_) => { return BatchError.Allocation },
                         .ok(_) => {}
@@ -373,8 +373,8 @@ pub fn run_batch(input_dir: &[u8], output_dir: &[u8]) -> BatchError!void {
         }
     }
 
-    let in_copy = copy_bytes(input_dir)?
-    let out_copy = copy_bytes(output_dir)?
+    let in_copy = copy_bytes(input_dir)!
+    let out_copy = copy_bytes(output_dir)!
     let reports: Store<FileReport> = store_new()
     match mutex_create(SharedBatch {
         input_dir: give in_copy,
@@ -397,7 +397,7 @@ pub fn run_batch(input_dir: &[u8], output_dir: &[u8]) -> BatchError!void {
                 return BatchError.ProcessFailed
             }
 
-            let failed = mutex_with(cell, (state: &mut SharedBatch) -> i32 => {
+            let failed = mutex_with(cell, (state: SharedBatch~) -> i32 => {
                 return state.failed_code
             })
             if failed != 0 {
@@ -406,7 +406,7 @@ pub fn run_batch(input_dir: &[u8], output_dir: &[u8]) -> BatchError!void {
             }
 
             var guard = mutex_lock(cell)
-            let state = mutex_value(&mut guard)
+            let state = mutex_value(guard~)
             let res = print_sorted_reports(state.reports)
             mutex_unlock(guard)
             return res

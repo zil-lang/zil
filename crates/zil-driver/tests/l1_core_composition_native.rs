@@ -102,28 +102,28 @@ fn check_rejected(dir: &Path, name: &str, src: &str, expected_code_prefix: &str)
 fn explicit_lifetime_record_construction_native_and_safety() {
     let dir = temp_dir("lifetime-record");
     let pos_src = r#"
-struct View<life a> {
-    x: &'a i32
+struct View<@a> {
+    x: i32^a
 }
 
-struct PairView<life a, T> {
-    first: &'a T
+struct PairView<@a, T> {
+    first: T^a
     bonus: i32
 }
 
-fn read_view<life a>(v: View<'a>) -> i32 {
-    return *v.x
+fn read_view<@a>(v: View<@a>) -> i32 {
+    return v.x.*
 }
 
-fn make_pair<life a>(r: &'a i32, bonus: i32) -> PairView<'a, i32> {
-    return PairView::<'a, i32> { first: r, bonus: bonus }
+fn make_pair<@a>(r: i32^a, bonus: i32) -> PairView<@a, i32> {
+    return PairView::<@a, i32> { first: r, bonus: bonus }
 }
 
 fn main() -> i32 {
     let base: i32 = 19
-    let v = View::<'_> { x: &base }
-    let p = make_pair(&base, 23)
-    return read_view(v) + *p.first + p.bonus
+    let v = View::<@_> { x: base^ }
+    let p = make_pair(base^, 23)
+    return read_view(v) + p.first.* + p.bonus
 }
 "#;
     let entry = write_source(&dir, "pos.zil", pos_src);
@@ -135,13 +135,13 @@ fn main() -> i32 {
         &dir,
         "neg_dangling",
         r#"
-struct View<life a> {
-    x: &'a i32
+struct View<@a> {
+    x: i32^a
 }
 
-fn bad<life a>() -> View<'a> {
+fn bad<@a>() -> View<@a> {
     let local: i32 = 7
-    return View::<'a> { x: &local }
+    return View::<@a> { x: local^ }
 }
 
 fn main() -> i32 {
@@ -156,15 +156,15 @@ fn main() -> i32 {
         &dir,
         "neg_alias_mut",
         r#"
-struct View<life a> {
-    x: &'a i32
+struct View<@a> {
+    x: i32^a
 }
 
 fn main() -> i32 {
     var base: i32 = 10
-    let v = View::<'_> { x: &base }
+    let v = View::<@_> { x: base^ }
     base = 20
-    return *v.x
+    return v.x.*
 }
 "#,
         "E-SAFETY",
@@ -175,14 +175,14 @@ fn main() -> i32 {
         &dir,
         "neg_wrong_type_arity",
         r#"
-struct PairView<life a, T> {
-    first: &'a T
+struct PairView<@a, T> {
+    first: T^a
     bonus: i32
 }
 
 fn main() -> i32 {
     let base: i32 = 1
-    let _p = PairView::<'_, i32, i32> { first: &base, bonus: 2 }
+    let _p = PairView::<@_, i32, i32> { first: base^, bonus: 2 }
     return 0
 }
 "#,
@@ -204,19 +204,19 @@ fn inspect_and_consume(flag: bool) -> i32 {
     var h: Holder = Holder.Empty
     if flag {
         var buf: ByteBuffer = bytes_new()
-        bytes_push(&mut buf, 11)
-        bytes_push(&mut buf, 31)
+        bytes_push(buf~, 11)
+        bytes_push(buf~, 31)
         h = Holder.Owned(buf)
     }
     match h {
         Holder.Owned(b) => {
-            if bytes_len(&b) == 2 {
+            if bytes_len(b^) == 2 {
                 return 42
             }
             return 1
         },
         Holder.Pair(b1, _) => {
-            if bytes_len(&b1) == 1 {
+            if bytes_len(b1^) == 1 {
                 return 10
             }
             return 2
@@ -229,14 +229,14 @@ fn inspect_and_consume(flag: bool) -> i32 {
 
 fn partial_move_pair() -> i32 {
     var a: ByteBuffer = bytes_new()
-    bytes_push(&mut a, 1)
+    bytes_push(a~, 1)
     var b: ByteBuffer = bytes_new()
-    bytes_push(&mut b, 2)
-    bytes_push(&mut b, 3)
+    bytes_push(b~, 2)
+    bytes_push(b~, 3)
     let h: Holder = Holder.Pair(a, b)
     match h {
         Holder.Pair(first, _) => {
-            if bytes_len(&first) == 1 {
+            if bytes_len(first^) == 1 {
                 return 10
             }
             return 0
@@ -248,7 +248,7 @@ fn partial_move_pair() -> i32 {
 
 fn drop_without_match() -> i32 {
     var buf: ByteBuffer = bytes_new()
-    bytes_push(&mut buf, 99)
+    bytes_push(buf~, 99)
     let _h: Holder = Holder.Owned(buf)
     return 5
 }
@@ -320,11 +320,11 @@ enum BufBox {
     None
 }
 
-fn mutate_entry(e: &mut Entry) -> i32 {
-    match *e {
-        Entry.Val(ref mut x) => {
-            *x += 15
-            return *x
+fn mutate_entry(e: Entry~) -> i32 {
+    match e.* {
+        Entry.Val(x~) => {
+            x.* += 15
+            return x.*
         },
         Entry.Empty() => {
             return 0
@@ -332,9 +332,9 @@ fn mutate_entry(e: &mut Entry) -> i32 {
     }
 }
 
-fn read_buf_len(b: &BufBox) -> i32 {
-    match *b {
-        BufBox.Has(ref buf) => {
+fn read_buf_len(b: BufBox^) -> i32 {
+    match b.* {
+        BufBox.Has(buf^) => {
             if bytes_len(buf) == 3 {
                 return 3
             }
@@ -349,26 +349,26 @@ fn read_buf_len(b: &BufBox) -> i32 {
 fn main() -> i32 {
     // 1. `ref mut x` mutates payload in place without moving enum.
     var e: Entry = Entry.Val(10)
-    let _ = mutate_entry(&mut e)
+    let _ = mutate_entry(e~)
     var after_mut: i32 = 0
     match e {
-        Entry.Val(ref x) => { after_mut = *x },
+        Entry.Val(x^) => { after_mut = x.* },
         Entry.Empty() => { after_mut = 0 }
     }
 
     // 2. `ref buf` borrows a managed ByteBuffer inside an enum without moving it.
     var buf: ByteBuffer = bytes_new()
-    bytes_push(&mut buf, 1)
-    bytes_push(&mut buf, 2)
-    bytes_push(&mut buf, 3)
+    bytes_push(buf~, 1)
+    bytes_push(buf~, 2)
+    bytes_push(buf~, 3)
     let box_val: BufBox = BufBox.Has(buf)
-    let first_len: i32 = read_buf_len(&box_val)
-    let second_len: i32 = read_buf_len(&box_val)
+    let first_len: i32 = read_buf_len(box_val^)
+    let second_len: i32 = read_buf_len(box_val^)
 
     // 3. Irrefutable `let` destructuring with `ref` and `ref mut`.
     var pair: (i32, i32) = (4, 6)
-    let (ref a, ref mut b) = pair
-    *b += *a
+    let (a^, b~) = pair
+    b.* += a.*
     let sum_pair: i32 = pair.0 + pair.1
 
     return after_mut + first_len + second_len + sum_pair
@@ -389,11 +389,11 @@ enum Entry {
     Empty
 }
 
-fn bad(e: &Entry) -> i32 {
-    match *e {
-        Entry.Val(ref mut x) => {
-            *x = 20
-            return *x
+fn bad(e: Entry^) -> i32 {
+    match e.* {
+        Entry.Val(x~) => {
+            x.* = 20
+            return x.*
         },
         Entry.Empty() => {
             return 0
@@ -421,9 +421,9 @@ enum Entry {
 fn main() -> i32 {
     var e: Entry = Entry.Val(10)
     match e {
-        Entry.Val(ref x) => {
+        Entry.Val(x^) => {
             e = Entry.Empty
-            return *x
+            return x.*
         },
         Entry.Empty() => {
             return 0
@@ -444,13 +444,13 @@ enum Entry {
     Empty
 }
 
-fn bad<life a>() -> &'a i32 {
+fn bad<@a>() -> i32^a {
     let e: Entry = Entry.Val(5)
     match e {
-        Entry.Val(ref x) => { return x },
+        Entry.Val(x^) => { return x },
         Entry.Empty() => {
             let z: i32 = 0
-            return &z
+            return z^
         }
     }
 }

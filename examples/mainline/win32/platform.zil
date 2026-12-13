@@ -21,7 +21,7 @@ struct WindowClass {
 
 extern "C" fn GetModuleHandleW(name: c_wstr) -> c_handle;
 extern "C" fn GetLastError() -> i32;
-extern "C" fn RegisterClassExW(value: &WindowClass) -> u16
+extern "C" fn RegisterClassExW(value: WindowClass^) -> u16
 contract { provides(noescape(value), static_callbacks()); effects(ffi); };
 extern "C" fn UnregisterClassW(name: c_wstr, instance: c_handle) -> i32
 contract { provides(static_callbacks()); effects(ffi); };
@@ -31,11 +31,11 @@ extern "C" fn CreateWindowExW(ex_style: i32, class_name: c_wstr, title: c_wstr,
 contract { provides(static_callbacks()); effects(ffi); };
 extern "C" fn DefWindowProcW(window: c_handle, message: i32, wparam: i64, lparam: i64) -> i64
 contract { provides(static_callbacks()); effects(ffi); };
-extern "C" fn GetMessageW(message: &mut Message, window: c_handle, first: i32, last: i32) -> i32
+extern "C" fn GetMessageW(message: Message~, window: c_handle, first: i32, last: i32) -> i32
 contract { provides(noescape(message), static_callbacks()); effects(ffi); };
-extern "C" fn TranslateMessage(message: &Message) -> i32
+extern "C" fn TranslateMessage(message: Message^) -> i32
 contract { provides(noescape(message), static_callbacks()); effects(ffi); };
-extern "C" fn DispatchMessageW(message: &Message) -> i64
+extern "C" fn DispatchMessageW(message: Message^) -> i64
 contract { provides(noescape(message), static_callbacks()); effects(ffi); };
 extern "C" fn ShowWindow(window: c_handle, show: i32) -> i32
 contract { provides(static_callbacks()); effects(ffi); };
@@ -52,11 +52,11 @@ contract { provides(static_callbacks()); effects(ffi); };
 // Only NULL is passed for this optional RECT pointer; no ZIL address is erased.
 extern "C" fn InvalidateRect(window: c_handle, rect: c_handle, erase: i32) -> i32
 contract { provides(static_callbacks()); effects(ffi); };
-extern "C" fn BeginPaint(window: c_handle, paint: &mut Paint) -> c_handle
+extern "C" fn BeginPaint(window: c_handle, paint: Paint~) -> c_handle
 contract { provides(noescape(paint), static_callbacks()); effects(ffi); };
-extern "C" fn EndPaint(window: c_handle, paint: &Paint) -> i32
+extern "C" fn EndPaint(window: c_handle, paint: Paint^) -> i32
 contract { provides(noescape(paint), static_callbacks()); effects(ffi); };
-extern "C" fn FillRect(dc: c_handle, area: &Rect, brush: c_handle) -> i32
+extern "C" fn FillRect(dc: c_handle, area: Rect^, brush: c_handle) -> i32
 contract { provides(noescape(area)); effects(ffi); };
 extern "C" fn CreateSolidBrush(color: i32) -> c_handle;
 extern "C" fn DeleteObject(value: c_handle) -> i32;
@@ -104,7 +104,7 @@ fn paint_window(window: c_handle) {
         area: Rect { left: 0, top: 0, right: 0, bottom: 0 }, restore: 0, update: 0,
         reserved: [0u8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0] }
     unsafe {
-        let dc = BeginPaint(window, &mut paint)
+        let dc = BeginPaint(window, paint~)
         if dc == c_null() { trace(70, 21); PostQuitMessage(21); return }
         let state = GetWindowLongPtrW(window, 0)
         let raw_background = CreateSolidBrush(0x00F8F8F8)
@@ -113,19 +113,19 @@ fn paint_window(window: c_handle) {
         if raw_background == c_null() || raw_button == c_null() {
             if raw_background != c_null() { DeleteObject(raw_background) }
             if raw_button != c_null() { DeleteObject(raw_button) }
-            EndPaint(window, &paint); trace(70, 22); PostQuitMessage(22); return
+            EndPaint(window, paint^); trace(70, 22); PostQuitMessage(22); return
         }
         let background = Brush { raw: raw_background }
         let button = Brush { raw: raw_button }
         let raw_font = CreateFontW(-20, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0,
             c_wstr("WenQuanYi Zen Hei"))
-        if raw_font == c_null() { EndPaint(window, &paint); trace(70, 24); PostQuitMessage(24); return }
+        if raw_font == c_null() { EndPaint(window, paint^); trace(70, 24); PostQuitMessage(24); return }
         let font = Font { raw: raw_font }
         let old_font = SelectObject(dc, font.raw)
-        if old_font == c_null() { EndPaint(window, &paint); trace(70, 25); PostQuitMessage(25); return }
+        if old_font == c_null() { EndPaint(window, paint^); trace(70, 25); PostQuitMessage(25); return }
         let button_area = Rect { left: 36, top: 104, right: 404, bottom: 162 }
-        var okay = FillRect(dc, &paint.area, background.raw) != 0
-        okay = FillRect(dc, &button_area, button.raw) != 0 && okay
+        var okay = FillRect(dc, paint.area^, background.raw) != 0
+        okay = FillRect(dc, button_area^, button.raw) != 0 && okay
         SetBkMode(dc, 1); SetTextColor(dc, 0x00352D28)
         okay = TextOutW(dc, 36, 28, c_wstr("ZIL / ZUI — 首窗"), 14) != 0 && okay
         if state == 0 {
@@ -138,7 +138,7 @@ fn paint_window(window: c_handle) {
         okay = TextOutW(dc, 52, 124, c_wstr("Click here / Space to update"), 28) != 0 && okay
         okay = TextOutW(dc, 36, 200, c_wstr("Esc or Close to release resources"), 33) != 0 && okay
         SelectObject(dc, old_font)
-        if EndPaint(window, &paint) == 0 || !okay { trace(70, 23); PostQuitMessage(23) }
+        if EndPaint(window, paint^) == 0 || !okay { trace(70, 23); PostQuitMessage(23) }
         trace(80, state)
     }
 }
@@ -187,12 +187,12 @@ pub fn run(mode: i32) -> i32 {
             procedure: c_callback(window_proc), class_extra: 0, window_extra: 8,
             instance: instance, icon: c_null(), cursor: GetCursor(), background: c_null(),
             menu_name: c_wstr_null(), class_name: class_name, small_icon: c_null() }
-        let atom = RegisterClassExW(&class)
+        let atom = RegisterClassExW(class^)
         if atom == 0u16 { trace(70, i64(GetLastError())); return 11 }
         let registered = RegisteredClass { instance: instance, name: class_name }
         trace(82, 1)
         if mode == 2 {
-            let duplicate = RegisterClassExW(&class)
+            let duplicate = RegisterClassExW(class^)
             if duplicate != 0u16 { trace(70, 40); return 40 }
             trace(88, i64(GetLastError())); return 43
         }
@@ -206,11 +206,11 @@ pub fn run(mode: i32) -> i32 {
         var message = Message { window: c_null(), message: 0, wparam: 0, lparam: 0,
             time: 0, point: Point { x: 0, y: 0 }, private_data: 0 }
         loop {
-            let available = GetMessageW(&mut message, c_null(), 0, 0)
+            let available = GetMessageW(message~, c_null(), 0, 0)
             if available == -1 { trace(70, i64(GetLastError())); return 15 }
             if available == 0 { return i32(message.wparam) }
-            TranslateMessage(&message)
-            DispatchMessageW(&message)
+            TranslateMessage(message^)
+            DispatchMessageW(message^)
         }
     }
 }

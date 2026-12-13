@@ -3,7 +3,7 @@ import protocol
 import std.int
 
 pub trait Handler {
-    fn handle(self: &Self, req: &protocol.HttpRequest) -> protocol.ProtocolError!protocol.HttpResponse;
+    fn handle(self: Self^, req: protocol.HttpRequest^) -> protocol.HttpResponse!protocol.ProtocolError;
 }
 
 pub struct HealthHandler {
@@ -11,7 +11,7 @@ pub struct HealthHandler {
 }
 
 impl Handler for HealthHandler {
-    fn handle(self: &Self, req: &protocol.HttpRequest) -> protocol.ProtocolError!protocol.HttpResponse {
+    fn handle(self: Self^, req: protocol.HttpRequest^) -> protocol.HttpResponse!protocol.ProtocolError {
         let out = bytes_new()
         let prefix = "ok:v"
         var i: i64 = 0
@@ -34,8 +34,8 @@ pub package EchoHandler {
 }
 
 impl Handler for EchoHandler {
-    fn handle(self: &Self, req: &protocol.HttpRequest) -> protocol.ProtocolError!protocol.HttpResponse {
-        match protocol.query_param(protocol.request_query(req), "msg")? {
+    fn handle(self: Self^, req: protocol.HttpRequest^) -> protocol.HttpResponse!protocol.ProtocolError {
+        match protocol.query_param(protocol.request_query(req), "msg")! {
             Option.None() => {
                 return protocol.make_response(400, "Bad Request", "missing msg")
             },
@@ -65,7 +65,7 @@ impl Handler for EchoHandler {
 pub struct UpperHandler {}
 
 impl Handler for UpperHandler {
-    fn handle(self: &Self, req: &protocol.HttpRequest) -> protocol.ProtocolError!protocol.HttpResponse {
+    fn handle(self: Self^, req: protocol.HttpRequest^) -> protocol.HttpResponse!protocol.ProtocolError {
         let src = protocol.request_body(req)
         let out = bytes_new()
         if !bytes_reserve(out, src.len()) {
@@ -87,12 +87,12 @@ impl Handler for UpperHandler {
 pub struct NotFoundHandler {}
 
 impl Handler for NotFoundHandler {
-    fn handle(self: &Self, req: &protocol.HttpRequest) -> protocol.ProtocolError!protocol.HttpResponse {
+    fn handle(self: Self^, req: protocol.HttpRequest^) -> protocol.HttpResponse!protocol.ProtocolError {
         return protocol.make_response(404, "Not Found", "not found")
     }
 }
 
-fn make_echo_prefix() -> protocol.ProtocolError!ByteBuffer contract { result(create) } {
+fn make_echo_prefix() -> ByteBuffer!protocol.ProtocolError contract { result(create) } {
     let text = "echo:"
     let buf = bytes_new()
     if !bytes_reserve(buf, text.len()) { return protocol.ProtocolError.Allocation }
@@ -104,7 +104,7 @@ fn make_echo_prefix() -> protocol.ProtocolError!ByteBuffer contract { result(cre
     return give buf
 }
 
-fn select_handler(method: &[u8], path: &[u8]) -> protocol.ProtocolError!OwnedDyn<dyn Handler> {
+fn select_handler(method: [u8]^, path: [u8]^) -> OwnedDyn<dyn Handler>!protocol.ProtocolError {
     if protocol.bytes_eq(method, "GET") && protocol.bytes_eq(path, "/health") {
         match owned_dyn::<dyn Handler>(HealthHandler { version: 1 }) {
             .ok(h) => { return h },
@@ -112,7 +112,7 @@ fn select_handler(method: &[u8], path: &[u8]) -> protocol.ProtocolError!OwnedDyn
         }
     }
     if protocol.bytes_eq(method, "GET") && protocol.bytes_eq(path, "/echo") {
-        let prefix = make_echo_prefix()?
+        let prefix = make_echo_prefix()!
         match owned_dyn::<dyn Handler>(EchoHandler { prefix: give prefix }) {
             .ok(h) => { return h },
             .err(_) => { return protocol.ProtocolError.Allocation }
@@ -130,7 +130,7 @@ fn select_handler(method: &[u8], path: &[u8]) -> protocol.ProtocolError!OwnedDyn
     }
 }
 
-pub fn dispatch(req: &protocol.HttpRequest) -> protocol.ProtocolError!protocol.HttpResponse {
-    let handler = select_handler(protocol.request_method(req), protocol.request_path(req))?
+pub fn dispatch(req: protocol.HttpRequest^) -> protocol.HttpResponse!protocol.ProtocolError {
+    let handler = select_handler(protocol.request_method(req), protocol.request_path(req))!
     return handler.handle(req)
 }

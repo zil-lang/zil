@@ -4,11 +4,11 @@ pub fn emit(value: i32) { unsafe { putchar(value) } }
 resource Iteration { code: i32 }
 impl Drop for Iteration { fn drop(self: Self) { emit(.code) } }
 
-pub fn append<F: FnMut(&mut i32) -> i32>(callback: &mut F, value: &mut i32) -> i32 {
+pub fn append<F: FnMut(i32~) -> i32>(callback: F~, value: i32~) -> i32 {
     return callback(value)
 }
 
-pub fn repeat<F: FnMut(&mut i32) -> i32>(callback: &mut F, value: &mut i32, observed: ByteBuffer, count: i64) -> i32 {
+pub fn repeat<F: FnMut(i32~) -> i32>(callback: F~, value: i32~, observed: ByteBuffer, count: i64) -> i32 {
     var complete: i64 = 0
     for index in 0..count {
         let guard = Iteration { code: 48 + i32(index) }
@@ -23,8 +23,8 @@ pub fn repeat<F: FnMut(&mut i32) -> i32>(callback: &mut F, value: &mut i32, obse
         if length < 0 { return 1 }
         if i64(length) != complete + 1 { return 7 }
         if !bytes_reserve(observed, complete + 1) { return 1 }
-        if !bytes_push(observed, u8(*value - 1)) { return 2 }
-        emit(*value - 1)
+        if !bytes_push(observed, u8(value.* - 1)) { return 2 }
+        emit(value.* - 1)
         complete += 1
     }
     return 0

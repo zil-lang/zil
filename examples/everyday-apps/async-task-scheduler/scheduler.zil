@@ -20,9 +20,9 @@ pub struct ScheduleReport {
 
 fn close_and_destroy_task(t: Managed<Task<i32>>) {
     var owned = give t
-    task_request_cancel(&mut owned)
+    task_request_cancel(owned~)
     loop {
-        match task_poll_close(&mut owned) {
+        match task_poll_close(owned~) {
             std.task.Poll.Pending() => { continue },
             std.task.Poll.Ready(_) => { break }
         }
@@ -59,7 +59,7 @@ fn notify_cancel(
     }
 }
 
-fn push_handle(dst: Store<jobs.JobHandle>, h: jobs.JobHandle) -> jobs.SchedulerError!void {
+fn push_handle(dst: Store<jobs.JobHandle>, h: jobs.JobHandle) -> void!jobs.SchedulerError {
     if !store_reserve(dst, store_len(dst) + 1) {
         return jobs.SchedulerError.Allocation
     }
@@ -79,8 +79,8 @@ enum SlotOutcome {
 // that callers only poll jobs proved `Running`, transitioning them to
 // `Running`, `Completed`, or `Cancelled`.
 fn step_running_slot(
-    task: &mut Task<i32>,
-    handle: &mut jobs.JobHandle,
+    task: Task<i32>~,
+    handle: jobs.JobHandle~,
     per_job_budget: i32,
 ) -> SlotOutcome
     contract {
@@ -118,24 +118,24 @@ fn step_running_slot(
 }
 
 fn dispatch_slot_step(
-    task: &mut Task<i32>,
-    handle: &mut jobs.JobHandle,
+    task: Task<i32>~,
+    handle: jobs.JobHandle~,
     sinks: Store<OwnedDyn<dyn jobs.EventSink>>,
     per_job_budget: i32,
-    completed: &mut i32,
-    cancelled: &mut i32,
+    completed: i32~,
+    cancelled: i32~,
 ) -> bool {
     match handle.state {
         jobs.JobPhase.Running() => {
             match step_running_slot(task, handle, per_job_budget) {
                 SlotOutcome.Pending() => { return true },
                 SlotOutcome.Completed(val) => {
-                    *completed += 1
+                    completed.* += 1
                     notify_complete(sinks, handle.id, val, handle.ticks_used)
                     return false
                 },
                 SlotOutcome.Cancelled() => {
-                    *cancelled += 1
+                    cancelled.* += 1
                     notify_cancel(sinks, handle.id, handle.ticks_used)
                     return false
                 }
@@ -148,19 +148,19 @@ fn dispatch_slot_step(
 }
 
 fn cancel_if_running(
-    handle: &mut jobs.JobHandle,
+    handle: jobs.JobHandle~,
     sinks: Store<OwnedDyn<dyn jobs.EventSink>>,
-    cancelled: &mut i32,
+    cancelled: i32~,
 ) {
     match handle.state {
         jobs.JobPhase.Running() => {
             jobs.mark_job_cancelled(handle)
-            *cancelled += 1
+            cancelled.* += 1
             notify_cancel(sinks, handle.id, handle.ticks_used)
         },
         jobs.JobPhase.Queued() => {
             jobs.mark_job_cancelled(handle)
-            *cancelled += 1
+            cancelled.* += 1
             notify_cancel(sinks, handle.id, handle.ticks_used)
         },
         jobs.JobPhase.Completed() => {},
@@ -175,11 +175,11 @@ fn run_wave1(
     i0: i64,
     per_job_budget: i32,
     global_budget: i32,
-    total_ticks: &mut i32,
-    completed: &mut i32,
-    cancelled: &mut i32,
-) -> jobs.SchedulerError!void {
-    let sp0 = *store_at(specs, i0)
+    total_ticks: i32~,
+    completed: i32~,
+    cancelled: i32~,
+) -> void!jobs.SchedulerError {
+    let sp0 = store_at(specs, i0).*
     match task_create(jobs.cooperative_worker, sp0.id, sp0.steps, sp0.weight) {
         .err(_) => { return jobs.SchedulerError.TaskSpawn },
         .ok(raw0) => {
@@ -192,25 +192,25 @@ fn run_wave1(
                 ticks_used: 0,
                 result: 0,
             }
-            jobs.mark_job_running(&mut h0)
+            jobs.mark_job_running(h0~)
             var alive0 = true
             while alive0 {
-                if global_budget > 0 && *total_ticks >= global_budget {
+                if global_budget > 0 && total_ticks.* >= global_budget {
                     break
                 }
-                *total_ticks += 1
+                total_ticks.* += 1
                 alive0 = dispatch_slot_step(
-                    &mut t0,
-                    &mut h0,
+                    t0~,
+                    h0~,
                     sinks,
                     per_job_budget,
                     completed,
                     cancelled,
                 )
             }
-            cancel_if_running(&mut h0, sinks, cancelled)
+            cancel_if_running(h0~, sinks, cancelled)
             close_and_destroy_task(give t0)
-            push_handle(handles, h0)?
+            push_handle(handles, h0)!
             return ()
         }
     }
@@ -224,12 +224,12 @@ fn run_wave2(
     i1: i64,
     per_job_budget: i32,
     global_budget: i32,
-    total_ticks: &mut i32,
-    completed: &mut i32,
-    cancelled: &mut i32,
-) -> jobs.SchedulerError!void {
-    let sp0 = *store_at(specs, i0)
-    let sp1 = *store_at(specs, i1)
+    total_ticks: i32~,
+    completed: i32~,
+    cancelled: i32~,
+) -> void!jobs.SchedulerError {
+    let sp0 = store_at(specs, i0).*
+    let sp1 = store_at(specs, i1).*
     match task_create(jobs.cooperative_worker, sp0.id, sp0.steps, sp0.weight) {
         .err(_) => { return jobs.SchedulerError.TaskSpawn },
         .ok(raw0) => {
@@ -257,19 +257,19 @@ fn run_wave2(
                         ticks_used: 0,
                         result: 0,
                     }
-                    jobs.mark_job_running(&mut h0)
-                    jobs.mark_job_running(&mut h1)
+                    jobs.mark_job_running(h0~)
+                    jobs.mark_job_running(h1~)
                     var alive0 = true
                     var alive1 = true
                     while alive0 || alive1 {
-                        if global_budget > 0 && *total_ticks >= global_budget {
+                        if global_budget > 0 && total_ticks.* >= global_budget {
                             break
                         }
-                        *total_ticks += 1
+                        total_ticks.* += 1
                         if alive0 {
                             alive0 = dispatch_slot_step(
-                                &mut t0,
-                                &mut h0,
+                                t0~,
+                                h0~,
                                 sinks,
                                 per_job_budget,
                                 completed,
@@ -278,8 +278,8 @@ fn run_wave2(
                         }
                         if alive1 {
                             alive1 = dispatch_slot_step(
-                                &mut t1,
-                                &mut h1,
+                                t1~,
+                                h1~,
                                 sinks,
                                 per_job_budget,
                                 completed,
@@ -287,12 +287,12 @@ fn run_wave2(
                             )
                         }
                     }
-                    cancel_if_running(&mut h0, sinks, cancelled)
-                    cancel_if_running(&mut h1, sinks, cancelled)
+                    cancel_if_running(h0~, sinks, cancelled)
+                    cancel_if_running(h1~, sinks, cancelled)
                     close_and_destroy_task(give t1)
                     close_and_destroy_task(give t0)
-                    push_handle(handles, h0)?
-                    push_handle(handles, h1)?
+                    push_handle(handles, h0)!
+                    push_handle(handles, h1)!
                     return ()
                 }
             }
@@ -309,13 +309,13 @@ fn run_wave3(
     i2: i64,
     per_job_budget: i32,
     global_budget: i32,
-    total_ticks: &mut i32,
-    completed: &mut i32,
-    cancelled: &mut i32,
-) -> jobs.SchedulerError!void {
-    let sp0 = *store_at(specs, i0)
-    let sp1 = *store_at(specs, i1)
-    let sp2 = *store_at(specs, i2)
+    total_ticks: i32~,
+    completed: i32~,
+    cancelled: i32~,
+) -> void!jobs.SchedulerError {
+    let sp0 = store_at(specs, i0).*
+    let sp1 = store_at(specs, i1).*
+    let sp2 = store_at(specs, i2).*
     match task_create(jobs.cooperative_worker, sp0.id, sp0.steps, sp0.weight) {
         .err(_) => { return jobs.SchedulerError.TaskSpawn },
         .ok(raw0) => {
@@ -359,21 +359,21 @@ fn run_wave3(
                                 ticks_used: 0,
                                 result: 0,
                             }
-                            jobs.mark_job_running(&mut h0)
-                            jobs.mark_job_running(&mut h1)
-                            jobs.mark_job_running(&mut h2)
+                            jobs.mark_job_running(h0~)
+                            jobs.mark_job_running(h1~)
+                            jobs.mark_job_running(h2~)
                             var alive0 = true
                             var alive1 = true
                             var alive2 = true
                             while alive0 || alive1 || alive2 {
-                                if global_budget > 0 && *total_ticks >= global_budget {
+                                if global_budget > 0 && total_ticks.* >= global_budget {
                                     break
                                 }
-                                *total_ticks += 1
+                                total_ticks.* += 1
                                 if alive0 {
                                     alive0 = dispatch_slot_step(
-                                        &mut t0,
-                                        &mut h0,
+                                        t0~,
+                                        h0~,
                                         sinks,
                                         per_job_budget,
                                         completed,
@@ -382,8 +382,8 @@ fn run_wave3(
                                 }
                                 if alive1 {
                                     alive1 = dispatch_slot_step(
-                                        &mut t1,
-                                        &mut h1,
+                                        t1~,
+                                        h1~,
                                         sinks,
                                         per_job_budget,
                                         completed,
@@ -392,8 +392,8 @@ fn run_wave3(
                                 }
                                 if alive2 {
                                     alive2 = dispatch_slot_step(
-                                        &mut t2,
-                                        &mut h2,
+                                        t2~,
+                                        h2~,
                                         sinks,
                                         per_job_budget,
                                         completed,
@@ -401,15 +401,15 @@ fn run_wave3(
                                     )
                                 }
                             }
-                            cancel_if_running(&mut h0, sinks, cancelled)
-                            cancel_if_running(&mut h1, sinks, cancelled)
-                            cancel_if_running(&mut h2, sinks, cancelled)
+                            cancel_if_running(h0~, sinks, cancelled)
+                            cancel_if_running(h1~, sinks, cancelled)
+                            cancel_if_running(h2~, sinks, cancelled)
                             close_and_destroy_task(give t2)
                             close_and_destroy_task(give t1)
                             close_and_destroy_task(give t0)
-                            push_handle(handles, h0)?
-                            push_handle(handles, h1)?
-                            push_handle(handles, h2)?
+                            push_handle(handles, h0)!
+                            push_handle(handles, h1)!
+                            push_handle(handles, h2)!
                             return ()
                         }
                     }
@@ -424,7 +424,7 @@ fn print_i32(v: i32) {
     let _ = io.print(dec.bytes[0..dec.len])
 }
 
-fn print_job_summary(h: &jobs.JobHandle) {
+fn print_job_summary(h: jobs.JobHandle^) {
     match h.state {
         jobs.JobPhase.Completed() => {
             let _ = io.print("JOB ")
@@ -463,14 +463,14 @@ pub fn run_schedule(
     per_job_budget: i32,
     global_budget: i32,
     verbose: bool,
-) -> jobs.SchedulerError!ScheduleReport {
+) -> ScheduleReport!jobs.SchedulerError {
     let total = store_len(specs)
     let handles: Store<jobs.JobHandle> = store_new()
     if !store_reserve(handles, total) {
         return jobs.SchedulerError.Allocation
     }
 
-    let sinks = jobs.build_default_sinks()?
+    let sinks = jobs.build_default_sinks()!
     var completed = 0
     var cancelled = 0
     var total_ticks = 0
@@ -478,7 +478,7 @@ pub fn run_schedule(
 
     while cursor < total {
         if global_budget > 0 && total_ticks >= global_budget {
-            let sp = *store_at(specs, cursor)
+            let sp = store_at(specs, cursor).*
             var h = jobs.JobHandle {
                 state: jobs.JobPhase.Queued,
                 id: sp.id,
@@ -487,10 +487,10 @@ pub fn run_schedule(
                 ticks_used: 0,
                 result: 0,
             }
-            jobs.mark_job_cancelled(&mut h)
+            jobs.mark_job_cancelled(h~)
             cancelled += 1
             notify_cancel(sinks, h.id, 0)
-            push_handle(handles, h)?
+            push_handle(handles, h)!
             cursor += 1
             continue
         }
@@ -505,10 +505,10 @@ pub fn run_schedule(
                 cursor + 2,
                 per_job_budget,
                 global_budget,
-                &mut total_ticks,
-                &mut completed,
-                &mut cancelled,
-            )?
+                total_ticks~,
+                completed~,
+                cancelled~,
+            )!
             cursor += 3
         } else {
             if remaining == 2 {
@@ -520,10 +520,10 @@ pub fn run_schedule(
                     cursor + 1,
                     per_job_budget,
                     global_budget,
-                    &mut total_ticks,
-                    &mut completed,
-                    &mut cancelled,
-                )?
+                    total_ticks~,
+                    completed~,
+                    cancelled~,
+                )!
                 cursor += 2
             } else {
                 run_wave1(
@@ -533,10 +533,10 @@ pub fn run_schedule(
                     cursor,
                     per_job_budget,
                     global_budget,
-                    &mut total_ticks,
-                    &mut completed,
-                    &mut cancelled,
-                )?
+                    total_ticks~,
+                    completed~,
+                    cancelled~,
+                )!
                 cursor += 1
             }
         }
@@ -564,7 +564,7 @@ pub fn run_schedule(
 
 // Stress-tests repeated spawn -> partial poll -> cancel -> close -> destroy cycles
 // to verify deterministic teardown and zero leaked task frames or buffers.
-pub fn run_cancel_stress(rounds: i32) -> jobs.SchedulerError!i32 {
+pub fn run_cancel_stress(rounds: i32) -> i32!jobs.SchedulerError {
     var cancelled = 0
     var r = 0
     while r < rounds {
@@ -573,7 +573,7 @@ pub fn run_cancel_stress(rounds: i32) -> jobs.SchedulerError!i32 {
             .ok(task) => {
                 var t = give task
                 // Poll once so the task actually allocates its scratch buffer and suspends mid-loop.
-                match task_poll(&mut t) {
+                match task_poll(t~) {
                     .err(_) => {},
                     .ok(p) => {
                         match p {

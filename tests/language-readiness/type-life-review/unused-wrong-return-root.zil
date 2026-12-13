@@ -1,2 +1,2 @@
-fn wrong<life a,T:Copy,life b>(first:&'a T,second:&'b T)->&'a T{return second}
+fn wrong<@a,T:Copy,@b>(first:T^a,second:T^b)->T^a{return second}
 fn main()->i32{return 0}

@@ -3,7 +3,7 @@ struct Counter {
 }
 fn check() -> i64 {
     var counter = Counter { value: 1 }
-    let address = &mut counter
+    let address = counter~
     var next = () => {
         address.value += 1
         return address.value

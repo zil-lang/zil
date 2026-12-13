@@ -48,6 +48,7 @@ pub(crate) fn check_contracts(
                 | TyKind::Tuple(_)
                 | TyKind::Array { .. }
                 | TyKind::Slice(_)
+                | TyKind::RawPtr { .. }
                 | TyKind::Adt { .. }
                 | TyKind::Managed(_)
                 | TyKind::Desc(_)

@@ -2,7 +2,7 @@ import io
 import events
 import window
 
-fn main() -> events.Fault!i32 {
+fn main() -> i32!events.Fault {
     var app = window.relay(window.create())
     app = window.frame(app, 61)
     for i in 0..128 {
@@ -11,7 +11,7 @@ fn main() -> events.Fault!i32 {
         if code == 10 || code == 13 || code == 32 { continue }
         // The package argument is staged before decoding. Invalid input must
         // clean that prepared package exactly once when ? exits this scope.
-        app = window.frame(app, events.decode(code)?)
+        app = window.frame(app, events.decode(code)!)
     }
     return events.Fault.Limit
 }

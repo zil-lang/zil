@@ -100,6 +100,22 @@ pub enum ExprKind {
         mutable: bool,
         place: Box<Expr>,
     },
+    /// `place.^&` / `place.~&`: raw pointer without borrow loan (`zil_scope.md §4.4`).
+    AddrOf {
+        write: bool,
+        place: Box<Expr>,
+    },
+    /// Raw pointer / reference conversion (`T~& -> T^&`, `T^ -> T^&`, `p.addr()`, `cast_mut`, `cast`).
+    PtrCast {
+        operand: Box<Expr>,
+    },
+    /// Unsafe raw pointer element offset (`p.add(n)`).
+    PtrAdd {
+        ptr: Box<Expr>,
+        count: Box<Expr>,
+    },
+    /// `unsafe { ... }` block emitted with balanced `UnsafeEnter`/`UnsafeExit` instructions.
+    UnsafeBlock(Box<Expr>),
     /// `&place[start..end]` / `&mut place[start..end]`.
     SliceBorrow {
         mutable: bool,
@@ -246,6 +262,10 @@ pub fn is_place(kind: &ExprKind) -> bool {
         | ExprKind::ConstGeneric(_)
         | ExprKind::StaticUtf(_)
         | ExprKind::Borrow { .. }
+        | ExprKind::AddrOf { .. }
+        | ExprKind::PtrCast { .. }
+        | ExprKind::PtrAdd { .. }
+        | ExprKind::UnsafeBlock(_)
         | ExprKind::SliceBorrow { .. }
         | ExprKind::Len(_)
         | ExprKind::Give(_)

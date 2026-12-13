@@ -9,7 +9,7 @@ pub package Leaf {
     tail: u16
 }
 
-pub fn make(code: i32, capacity: i64) -> void!Leaf {
+pub fn make(code: i32, capacity: i64) -> Leaf!void {
     let mark = portable.Marker { code: code }
     let bytes = bytes_new()
     if !bytes_reserve(bytes, capacity) { portable.emit(70); return () }

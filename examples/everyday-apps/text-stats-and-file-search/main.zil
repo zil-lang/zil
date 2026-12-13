@@ -21,7 +21,7 @@ enum AppError {
     Io,
 }
 
-fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+fn bytes_eq(a: [u8]^, b: [u8]^) -> bool {
     if a.len() != b.len() {
         return false
     }
@@ -35,7 +35,7 @@ fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
     return true
 }
 
-fn bytes_less(a: &[u8], b: &[u8]) -> bool {
+fn bytes_less(a: [u8]^, b: [u8]^) -> bool {
     var at: i64 = 0
     while at < a.len() && at < b.len() {
         if a[at] < b[at] {
@@ -49,42 +49,42 @@ fn bytes_less(a: &[u8], b: &[u8]) -> bool {
     return a.len() < b.len()
 }
 
-fn out_print(s: &[u8]) -> AppError!void {
+fn out_print(s: [u8]^) -> void!AppError {
     match io.print(s) {
         .ok(_) => { return () },
         .err(_) => { return AppError.Io }
     }
 }
 
-fn out_print_i64(n: i64) -> AppError!void {
+fn out_print_i64(n: i64) -> void!AppError {
     match io.print_i64(n) {
         .ok(_) => { return () },
         .err(_) => { return AppError.Io }
     }
 }
 
-fn out_println_i64(n: i64) -> AppError!void {
+fn out_println_i64(n: i64) -> void!AppError {
     match io.println_i64(n) {
         .ok(_) => { return () },
         .err(_) => { return AppError.Io }
     }
 }
 
-fn require_arg(index: i64) -> AppError!Managed<ByteBuffer> {
+fn require_arg(index: i64) -> Managed<ByteBuffer>!AppError {
     match env.arg(index) {
         Option.Some(v) => { return v },
         Option.None() => { return AppError.BadArgs }
     }
 }
 
-fn remove_entry(names: Store<Managed<ByteBuffer>>, index: i64) -> AppError!Managed<ByteBuffer> {
+fn remove_entry(names: Store<Managed<ByteBuffer>>, index: i64) -> Managed<ByteBuffer>!AppError {
     match store.remove::<Managed<ByteBuffer>>(names, index) {
         .ok(v) => { return v },
         .err(_) => { return AppError.Allocation }
     }
 }
 
-fn sort_names(give names: Store<Managed<ByteBuffer>>) -> AppError!Store<Managed<ByteBuffer>>
+fn sort_names(give names: Store<Managed<ByteBuffer>>) -> Store<Managed<ByteBuffer>>!AppError
     contract { result(create) }
 {
     let sorted: Store<Managed<ByteBuffer>> = store_new()
@@ -106,7 +106,7 @@ fn sort_names(give names: Store<Managed<ByteBuffer>>) -> AppError!Store<Managed<
             }
             idx += 1
         }
-        let chosen = remove_entry(names, best)?
+        let chosen = remove_entry(names, best)!
         match store_push(sorted, chosen) {
             .ok(_) => {},
             .err(_) => { return AppError.Allocation }
@@ -115,7 +115,7 @@ fn sort_names(give names: Store<Managed<ByteBuffer>>) -> AppError!Store<Managed<
     return give sorted
 }
 
-fn read_file_bytes(full_path: &[u8]) -> AppError!ByteBuffer
+fn read_file_bytes(full_path: [u8]^) -> ByteBuffer!AppError
     contract { result(create) }
 {
     match fs.read_to_bytes(full_path) {
@@ -124,7 +124,7 @@ fn read_file_bytes(full_path: &[u8]) -> AppError!ByteBuffer
     }
 }
 
-fn read_dir_entries(full_path: &[u8]) -> AppError!Store<Managed<ByteBuffer>>
+fn read_dir_entries(full_path: [u8]^) -> Store<Managed<ByteBuffer>>!AppError
     contract { result(create) }
 {
     match fs.read_dir(full_path) {
@@ -133,7 +133,7 @@ fn read_dir_entries(full_path: &[u8]) -> AppError!Store<Managed<ByteBuffer>>
     }
 }
 
-fn join_paths(base: &[u8], child: &[u8]) -> AppError!ByteBuffer
+fn join_paths(base: [u8]^, child: [u8]^) -> ByteBuffer!AppError
     contract { result(create) }
 {
     match path.join(base, child) {
@@ -142,14 +142,14 @@ fn join_paths(base: &[u8], child: &[u8]) -> AppError!ByteBuffer
     }
 }
 
-fn decode_utf8(raw: &[u8], byte_limit: i64) -> AppError!string.String {
+fn decode_utf8(raw: [u8]^, byte_limit: i64) -> string.String!AppError {
     match string.from_utf8(raw, byte_limit) {
         .ok(s) => { return s },
         .err(_) => { return AppError.InvalidUtf8 }
     }
 }
 
-fn compute_stats(content: &string.String, byte_limit: i64) -> AppError!stats.FileStats {
+fn compute_stats(content: string.String^, byte_limit: i64) -> stats.FileStats!AppError {
     match stats.count_text(content, byte_limit) {
         .ok(s) => { return s },
         .err(_) => { return AppError.InvalidUtf8 }
@@ -157,11 +157,11 @@ fn compute_stats(content: &string.String, byte_limit: i64) -> AppError!stats.Fil
 }
 
 fn run_search(
-    display_path: &[u8],
-    content: &string.String,
-    query: &[u8],
+    display_path: [u8]^,
+    content: string.String^,
+    query: [u8]^,
     byte_limit: i64,
-) -> AppError!i64 {
+) -> i64!AppError {
     match search.search_content(display_path, content, query, byte_limit) {
         .ok(n) => { return n },
         .err(e) => {
@@ -175,52 +175,52 @@ fn run_search(
     }
 }
 
-fn print_file_stats(display_path: &[u8], one: stats.FileStats) -> AppError!void {
-    out_print("FILE ")?
-    out_print(display_path)?
-    out_print(" lines=")?
-    out_print_i64(one.lines)?
-    out_print(" words=")?
-    out_print_i64(one.words)?
-    out_print(" bytes=")?
-    out_println_i64(one.bytes)?
+fn print_file_stats(display_path: [u8]^, one: stats.FileStats) -> void!AppError {
+    out_print("FILE ")!
+    out_print(display_path)!
+    out_print(" lines=")!
+    out_print_i64(one.lines)!
+    out_print(" words=")!
+    out_print_i64(one.words)!
+    out_print(" bytes=")!
+    out_println_i64(one.bytes)!
     return ()
 }
 
 fn process_file(
-    full_path: &[u8],
-    display_path: &[u8],
+    full_path: [u8]^,
+    display_path: [u8]^,
     do_stats: bool,
     do_search: bool,
-    query: &[u8],
-    totals: &mut stats.TotalStats,
-    total_matches: &mut i64,
-) -> AppError!void {
-    let raw = read_file_bytes(full_path)?
+    query: [u8]^,
+    totals: stats.TotalStats~,
+    total_matches: i64~,
+) -> void!AppError {
+    let raw = read_file_bytes(full_path)!
     let byte_limit: i64 = 16777216
-    let content = decode_utf8(bytes_view(raw), byte_limit)?
+    let content = decode_utf8(bytes_view(raw), byte_limit)!
     if do_stats {
-        let one = compute_stats(&content, byte_limit)?
+        let one = compute_stats(content^, byte_limit)!
         stats.add_file_stats(totals, one)
-        print_file_stats(display_path, one)?
+        print_file_stats(display_path, one)!
     }
     if do_search {
-        let matched = run_search(display_path, &content, query, byte_limit)?
-        *total_matches += matched
+        let matched = run_search(display_path, content^, query, byte_limit)!
+        total_matches.* += matched
     }
     return ()
 }
 
 fn walk_path(
-    full_path: &[u8],
-    display_path: &[u8],
+    full_path: [u8]^,
+    display_path: [u8]^,
     do_stats: bool,
     do_search: bool,
-    query: &[u8],
-    totals: &mut stats.TotalStats,
-    total_matches: &mut i64,
+    query: [u8]^,
+    totals: stats.TotalStats~,
+    total_matches: i64~,
     depth: i64,
-) -> AppError!void {
+) -> void!AppError {
     if depth > 32 {
         return AppError.Io
     }
@@ -238,14 +238,14 @@ fn walk_path(
     if !fs.is_dir(full_path) {
         return AppError.MissingPath
     }
-    let raw_entries = read_dir_entries(full_path)?
-    let entries = sort_names(give raw_entries)?
+    let raw_entries = read_dir_entries(full_path)!
+    let entries = sort_names(give raw_entries)!
     var idx: i64 = 0
     let count = store_len(entries)
     while idx < count {
         let name = store_at(entries, idx)
-        let child_full = join_paths(full_path, bytes_view(name))?
-        let child_display = join_paths(display_path, bytes_view(name))?
+        let child_full = join_paths(full_path, bytes_view(name))!
+        let child_display = join_paths(display_path, bytes_view(name))!
         walk_path(
             bytes_view(child_full),
             bytes_view(child_display),
@@ -255,19 +255,19 @@ fn walk_path(
             totals,
             total_matches,
             depth + 1,
-        )?
+        )!
         idx += 1
     }
     return ()
 }
 
-fn run_cli() -> AppError!void {
+fn run_cli() -> void!AppError {
     let argc = env.arg_count()
     if argc < 3 {
         return AppError.BadArgs
     }
-    let mode_arg = require_arg(1)?
-    let target_arg = require_arg(2)?
+    let mode_arg = require_arg(1)!
+    let target_arg = require_arg(2)!
     let mode = bytes_view(mode_arg)
     let target = bytes_view(target_arg)
 
@@ -287,26 +287,26 @@ fn run_cli() -> AppError!void {
         }
         var totals = stats.empty_totals()
         var matches: i64 = 0
-        var root_label: &[u8] = path.file_name(target)
+        var root_label: [u8]^ = path.file_name(target)
         if fs.is_dir(target) {
             root_label = ""
         }
-        walk_path(target, root_label, true, false, "", &mut totals, &mut matches, 0)?
-        out_print("TOTAL files=")?
-        out_print_i64(totals.files)?
-        out_print(" lines=")?
-        out_print_i64(totals.lines)?
-        out_print(" words=")?
-        out_print_i64(totals.words)?
-        out_print(" bytes=")?
-        out_println_i64(totals.bytes)?
+        walk_path(target, root_label, true, false, "", totals~, matches~, 0)!
+        out_print("TOTAL files=")!
+        out_print_i64(totals.files)!
+        out_print(" lines=")!
+        out_print_i64(totals.lines)!
+        out_print(" words=")!
+        out_print_i64(totals.words)!
+        out_print(" bytes=")!
+        out_println_i64(totals.bytes)!
         return ()
     }
 
     if argc != 4 {
         return AppError.BadArgs
     }
-    let query_arg = require_arg(3)?
+    let query_arg = require_arg(3)!
     let query = bytes_view(query_arg)
     if query.len() == 0 {
         return AppError.EmptyQuery
@@ -317,26 +317,26 @@ fn run_cli() -> AppError!void {
 
     var totals = stats.empty_totals()
     var matches: i64 = 0
-    var root_label: &[u8] = path.file_name(target)
+    var root_label: [u8]^ = path.file_name(target)
     if fs.is_dir(target) {
         root_label = ""
     }
-    walk_path(target, root_label, is_summary, true, query, &mut totals, &mut matches, 0)?
+    walk_path(target, root_label, is_summary, true, query, totals~, matches~, 0)!
 
     if is_summary {
-        out_print("TOTAL files=")?
-        out_print_i64(totals.files)?
-        out_print(" lines=")?
-        out_print_i64(totals.lines)?
-        out_print(" words=")?
-        out_print_i64(totals.words)?
-        out_print(" bytes=")?
-        out_print_i64(totals.bytes)?
-        out_print(" matches=")?
-        out_println_i64(matches)?
+        out_print("TOTAL files=")!
+        out_print_i64(totals.files)!
+        out_print(" lines=")!
+        out_print_i64(totals.lines)!
+        out_print(" words=")!
+        out_print_i64(totals.words)!
+        out_print(" bytes=")!
+        out_print_i64(totals.bytes)!
+        out_print(" matches=")!
+        out_println_i64(matches)!
     } else {
-        out_print("TOTAL_MATCHES ")?
-        out_println_i64(matches)?
+        out_print("TOTAL_MATCHES ")!
+        out_println_i64(matches)!
     }
     return ()
 }

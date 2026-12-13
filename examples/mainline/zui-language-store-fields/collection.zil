@@ -10,7 +10,7 @@ pub fn fill(items: Store<model.Item>, count: i32, start: i32) -> bool {
     return store_len(items) == i64(count)
 }
 
-pub fn read(item: &model.Item) -> i32 { return item.code }
+pub fn read(item: model.Item^) -> i32 { return item.code }
 pub fn sum(items: Store<model.Item>) -> i32 {
     var index: i64 = 0
     var total = 0

@@ -30,7 +30,7 @@ pub fn create<F: FnMut() -> i32>(callback: F, count: i32) -> State<F> {
 
 pub fn tick<G: FnMut() -> i32>(state: State<G>) -> State<G> {
     var next = state
-    let callback = &mut next.callback
+    let callback = next.callback~
     next.hits = callback()
     return next
 }

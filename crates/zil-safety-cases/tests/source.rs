@@ -246,53 +246,49 @@ fn complete_domains_without_ct() {
 
 // ---- addresses -----------------------------------------------------------
 
-const POINT: &str = "struct P { x:i32; y:i32 }\n\
-    fn bump(p:&mut P) {p.x += 1}\n\
-    fn read(p:&P)->i32 {return p.x}\n";
+const POINT: &str =
+    "struct P { x:i32; y:i32 }\nfn bump(p:P~) {p.x += 1}\nfn read(p:P^)->i32 {return p.x}\n";
 
 #[test]
 fn exclusive_address_parameters_write_through() {
     admit(&format!(
-        "{POINT}fn f()->i32 {{\n var p = P{{x:1, y:2}}\n bump(&mut p)\n bump(&mut p)\n return p.x\n }}"
+        "{POINT}fn f()->i32 {{\n var p = P{{x:1, y:2}}\n bump(p~)\n bump(p~)\n return p.x\n }}"
     ));
 }
 
 #[test]
 fn an_exclusive_address_is_reborrowed_at_each_call() {
     admit(&format!(
-        "{POINT}fn g(r:&mut P)->i32 {{\n bump(r)\n bump(r)\n return r.x\n }}"
+        "{POINT}fn g(r:P~)->i32 {{\n bump(r)\n bump(r)\n return r.x\n }}"
     ));
 }
 
 #[test]
 fn an_exclusive_address_coerces_to_a_shared_one() {
-    admit(&format!(
-        "{POINT}fn h(r:&mut P)->i32 {{\n return read(r)\n }}"
-    ));
+    admit(&format!("{POINT}fn h(r:P~)->i32 {{\n return read(r)\n }}"));
 }
 
 #[test]
 fn shared_addresses_index_arrays() {
     admit(
-        "fn sum(a:&[i32;3])->i32 {return a[0] + a[1] + a[2]}\n\
-         fn f()->i32 {\n let v = [1, 2, 3]\n return sum(&v) + sum(&v)\n }",
+        "fn sum(a:[i32;3]^)->i32 {return a[0] + a[1] + a[2]}\nfn f()->i32 {\n let v = [1, 2, 3]\n return sum(v^) + sum(v^)\n }",
     );
 }
 
 #[test]
 fn explicit_dereference_reads_and_writes() {
-    admit("fn f()->i32 {\n var x = 1\n let r = &mut x\n *r = *r + 1\n return x\n }");
+    admit("fn f()->i32 {\n var x = 1\n let r = x~\n r.* = r.* + 1\n return x\n }");
 }
 
 #[test]
 fn borrowing_a_value_materialises_a_temporary() {
-    admit("fn f()->i32 {\n let r = &(1 + 2)\n return *r\n }");
+    admit("fn f()->i32 {\n let r = (1 + 2)^\n return r.*\n }");
 }
 
 #[test]
 fn returning_the_address_of_a_local_is_unsafe() {
     unsafe_program(
-        "fn bad()->&i32 {\n let x = 1\n return &x\n }",
+        "fn bad()->i32^ {\n let x = 1\n return x^\n }",
         // The scope exit ends `x`'s storage while the returned loan is
         // still live; that conflict comes before the return itself.
         "LoanConflict",
@@ -302,7 +298,7 @@ fn returning_the_address_of_a_local_is_unsafe() {
 #[test]
 fn reading_while_an_exclusive_address_is_live_is_unsafe() {
     unsafe_program(
-        "fn f()->i32 {\n var x = 1\n let a = &mut x\n let b = &x\n *a = 2\n return *b\n }",
+        "fn f()->i32 {\n var x = 1\n let a = x~\n let b = x^\n a.* = 2\n return b.*\n }",
         "LoanConflict",
     );
 }
@@ -310,7 +306,7 @@ fn reading_while_an_exclusive_address_is_live_is_unsafe() {
 #[test]
 fn a_moved_exclusive_address_cannot_be_used() {
     unsafe_program(
-        "fn f()->i32 {\n var x = 1\n let a = &mut x\n let b = a\n *a = 2\n return *b\n }",
+        "fn f()->i32 {\n var x = 1\n let a = x~\n let b = a\n a.* = 2\n return b.*\n }",
         "Uninit",
     );
 }
@@ -318,7 +314,7 @@ fn a_moved_exclusive_address_cannot_be_used() {
 #[test]
 fn exclusive_borrow_of_a_let_binding_is_rejected() {
     reject(
-        "fn f()->i32 {\n let x = 1\n let r = &mut x\n return *r\n }",
+        "fn f()->i32 {\n let x = 1\n let r = x~\n return r.*\n }",
         "E-ASSIGN-IMMUTABLE",
     );
 }
@@ -326,7 +322,7 @@ fn exclusive_borrow_of_a_let_binding_is_rejected() {
 #[test]
 fn writing_through_a_shared_address_is_rejected() {
     reject(
-        &format!("{POINT}fn w(p:&P) {{p.x = 3}}"),
+        &format!("{POINT}fn w(p:P^) {{p.x = 3}}"),
         "E-ASSIGN-IMMUTABLE",
     );
 }
@@ -409,20 +405,7 @@ fn duplicate_impl_drop_is_rejected() {
 #[test]
 fn error_union_try_propagates_and_matches_arms() {
     admit(
-        "fn fail_or(ok: bool) -> void!i32 {\n\
-             if ok { return 42 }\n\
-             return ()\n\
-         }\n\
-         fn caller(ok: bool) -> void!i32 {\n\
-             let v = fail_or(ok)?\n\
-             return v + 1\n\
-         }\n\
-         fn inspect(ok: bool) -> i32 {\n\
-             match caller(ok) {\n\
-                 .ok(x) => { return x }\n\
-                 .err(_) => { return -1 }\n\
-             }\n\
-         }",
+        "fn fail_or(ok: bool) -> i32!void {\nif ok { return 42 }\nreturn ()\n}\nfn caller(ok: bool) -> i32!void {\nlet v = fail_or(ok)!\nreturn v + 1\n}\nfn inspect(ok: bool) -> i32 {\nmatch caller(ok) {\n.ok(x) => { return x }\n.err(_) => { return -1 }\n}\n}",
     );
 }
 
@@ -437,8 +420,7 @@ fn ambiguous_error_union_injection_is_rejected() {
 #[test]
 fn try_outside_error_union_return_is_rejected() {
     reject(
-        "fn fail_or() -> void!i32 { return () }\n\
-         fn bad() -> i32 { return fail_or()? }",
+        "fn fail_or() -> i32!void { return () }\nfn bad() -> i32 { return fail_or()! }",
         "E-TRY-RETURN-TYPE",
     );
 }
@@ -1154,13 +1136,13 @@ fn foreign_thread_registration_unused_install_missing_sync_drop_is_rejected() {
 #[test]
 fn region_contract_returning_wrong_region_is_rejected() {
     let src = r#"
-fn bad<life a, life b>(x: &'a i32, _y: &'b i32) -> &'b i32 {
-    return &*x
+fn bad<@a, @b>(x: i32^a, _y: i32^b) -> i32^b {
+    return x.*^
 }
 fn main() -> i32 {
     let a: i32 = 1
     let b: i32 = 2
-    return *bad(&a, &b)
+    return bad(a^, b^).*
 }
 "#;
     let lowered = zil_typeck::lower_source("region_bad.zil", src).expect("lowers");
@@ -1174,19 +1156,19 @@ fn main() -> i32 {
 #[test]
 fn region_contract_call_site_propagates_input_regions_and_rejects_mismatch() {
     let src = r#"
-fn choose<life a>(cond: bool, x: &'a i32, y: &'a i32) -> &'a i32 {
+fn choose<@a>(cond: bool, x: i32^a, y: i32^a) -> i32^a {
     if cond {
-        return &*x
+        return x.*^
     }
-    return &*y
+    return y.*^
 }
-fn bad<life a, life b>(cond: bool, x: &'a i32, y: &'b i32) -> &'a i32 {
+fn bad<@a, @b>(cond: bool, x: i32^a, y: i32^b) -> i32^a {
     return choose(cond, x, y)
 }
 fn main() -> i32 {
     let a: i32 = 1
     let b: i32 = 2
-    return *bad(true, &a, &b)
+    return bad(true, a^, b^).*
 }
 "#;
     let lowered = zil_typeck::lower_source("region_choose_bad.zil", src).expect("lowers");
@@ -1200,13 +1182,13 @@ fn main() -> i32 {
 #[test]
 fn region_contract_returning_matching_region_is_accepted() {
     let src = r#"
-fn good<life a, life b>(x: &'a i32, _y: &'b i32) -> &'a i32 {
-    return &*x
+fn good<@a, @b>(x: i32^a, _y: i32^b) -> i32^a {
+    return x.*^
 }
 fn main() -> i32 {
     let a: i32 = 42
     let b: i32 = 7
-    return *good(&a, &b)
+    return good(a^, b^).*
 }
 "#;
     let lowered = zil_typeck::lower_source("region_good.zil", src).expect("lowers");
@@ -1216,16 +1198,16 @@ fn main() -> i32 {
 #[test]
 fn region_contract_recursive_scc_matching_region_is_accepted() {
     let src = r#"
-fn rec<life a, life b>(n: i32, x: &'a i32, y: &'b i32) -> &'a i32 {
+fn rec<@a, @b>(n: i32, x: i32^a, y: i32^b) -> i32^a {
     if n <= 0 {
-        return &*x
+        return x.*^
     }
     return rec(n - 1, x, y)
 }
 fn main() -> i32 {
     let a: i32 = 9
     let b: i32 = 3
-    return *rec(2, &a, &b)
+    return rec(2, a^, b^).*
 }
 "#;
     let lowered = zil_typeck::lower_source("region_rec_good.zil", src).expect("lowers");
@@ -1235,16 +1217,16 @@ fn main() -> i32 {
 #[test]
 fn region_contract_recursive_scc_wrong_region_is_rejected() {
     let src = r#"
-fn rec_bad<life a, life b>(n: i32, x: &'a i32, y: &'b i32) -> &'a i32 {
+fn rec_bad<@a, @b>(n: i32, x: i32^a, y: i32^b) -> i32^a {
     if n <= 0 {
-        return &*y
+        return y.*^
     }
     return rec_bad(n - 1, x, y)
 }
 fn main() -> i32 {
     let a: i32 = 9
     let b: i32 = 3
-    return *rec_bad(2, &a, &b)
+    return rec_bad(2, a^, b^).*
 }
 "#;
     let lowered = zil_typeck::lower_source("region_rec_bad.zil", src).expect("lowers");

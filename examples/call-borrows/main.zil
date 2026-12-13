@@ -3,7 +3,7 @@ import select
 pub fn answer() -> i64 {
     var left: i64 = 40
     var right: i64 = 2
-    let chosen = select.relay(&left, &right, 5)
+    let chosen = select.relay(left^, right^, 5)
     let snapshot: i64 = 3
     let read = move () => select.read(chosen) + snapshot
     let first = read()

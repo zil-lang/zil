@@ -20,13 +20,13 @@ fn main()->i32 {
     if !task_valid(task) {return 10}
     var count=0
     while count<4 {
-        let (status,value)=task_poll(&mut task)
+        let (status,value)=task_poll(task~)
         if status!=0 || value!=0 { return 11 }
         count=count+1
     }
-    let (status,value)=task_poll(&mut task)
+    let (status,value)=task_poll(task~)
     if status!=1 || value!=73 { return 12 }
-    if !task_poll_close(&mut task) {return 13}
+    if !task_poll_close(task~) {return 13}
     task_finish_destroy(give task)
     return 0
 }

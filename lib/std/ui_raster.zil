@@ -18,7 +18,7 @@ fn channel(source:u8,destination:u8,alpha:u8)->u8 {
 }
 // Validate all public inputs before mutation. Clip rectangles to the surface;
 // an empty intersection succeeds without touching any pixel or padding byte.
-pub fn fill(data:&mut [u8],width:i64,height:i64,stride:i64,rect:layout.Rect,color:Color,blend:bool)->Error!void {
+pub fn fill(data:[u8]~,width:i64,height:i64,stride:i64,rect:layout.Rect,color:Color,blend:bool)->void!Error {
     if !layout.valid(rect) || !valid_color(color){return Error.Invalid}
     if !valid_buffer(data.len(),width,height,stride){return Error.Buffer}
     var left=rect.x;var top=rect.y

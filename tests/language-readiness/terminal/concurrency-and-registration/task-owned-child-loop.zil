@@ -9,9 +9,9 @@ fn parent()->i32 contract{effects(suspend);resume(local)}{
     while count<3 {token=task_await(child,give token);count=count+1;}
     return 0;
 }
-fn main()->std.task.TaskCreateError!i32{
-    var task=task_create(parent)?;
+fn main()->i32!std.task.TaskCreateError{
+    var task=task_create(parent)!;
     // POLLS
-    task_request_cancel(&mut task);task_poll_close(&mut task);task_finish_destroy(give task);
+    task_request_cancel(task~);task_poll_close(task~);task_finish_destroy(give task);
     return 0;
 }

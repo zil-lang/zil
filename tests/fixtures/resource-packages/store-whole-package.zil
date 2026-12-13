@@ -9,7 +9,7 @@ fn work()->i32{
         .ok(_)=>{},.err(_)=>{return 2}
     }
     let target=store_at_mut(items,0);
-    *target=P{owner:R{code:66},n:42};
+    target.*=P{owner:R{code:66},n:42};
     return target.n;
 }
 fn main()->i32{let n=work();unsafe{putchar(48+n/10);putchar(48+n%10);putchar(10)}return 0}

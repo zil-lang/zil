@@ -3,7 +3,7 @@ use super::*;
 use zil_driver::{NativeBackend, Optimization};
 use zil_ir::{Type, ValueId};
 const HIGHER_RANK: &str = include_str!("higher_rank.zil");
-const SELECT: &str = "fn first(p:&mut i64,q:&mut i64)->&mut i64{return p}fn result()->i64{let f:for<life a> for<life b> fn(&'a mut i64,&'b mut i64)->&'a mut i64=first;var x:i64=40;var y:i64=1;let p=f(&mut x,&mut y);y=2;*p=*p+y;return x}";
+const SELECT: &str = "fn first(p:i64~,q:i64~)->i64~{return p}fn result()->i64{let f:for<@a> for<@b> fn(i64~a,i64~b)->i64~a=first;var x:i64=40;var y:i64=1;let p=f(x~,y~);y=2;p.*=p.*+y;return x}";
 #[test]
 fn borrowed_pointer_invocation_retains_source_relation() {
     let temp = Temp::new();
@@ -14,13 +14,13 @@ fn borrowed_pointer_invocation_retains_source_relation() {
     for text in [
         HIGHER_RANK,
         SELECT,
-        "type Handler=for<life a> fn(&'a mut i64)->&'a mut i64;fn selected()->Type{return Handler}fn id(p:&mut i64)->&mut i64{return p}fn result()->i64{let f:#(selected())=id;var x:i64=40;let p=f(&mut x);*p=*p+2;return x}",
+        "type Handler=for<@a> fn(i64~a)->i64~a;fn selected()->Type{return Handler}fn id(p:i64~)->i64~{return p}fn result()->i64{let f:#(selected())=id;var x:i64=40;let p=f(x~);p.*=p.*+2;return x}",
         "import std.syntax as syntax;type Handler=for<life a> fn(&'a mut i64)->&'a mut i64;fn selected()->Syntax<Type>{return syntax.type_ref(Handler)}fn id(p:&mut i64)->&mut i64{return p}fn result()->i64{let f:#splice(selected())=id;var x:i64=40;let p=f(&mut x);*p=*p+2;return x}",
-        "fn identity(p:&i64)->&i64{return p}fn result()->i64{let f:for<life a> fn(&'a i64)->&'a i64=identity;let x:i64=40;let y:i64=2;return *f(&x)+*f(&y)}",
-        "fn tail(p:&mut [i64])->&mut [i64]{return &mut p[1..]}fn result()->i64{let f:for<life a> fn(&'a mut [i64])->&'a mut [i64]=tail;var x:[i64;3]=[7,20,20];let p=f(&mut x[..]);p[1]=22;return p[0]+p[1]}",
-        "fn result()->i64{let f:for<life a> fn(&'a mut i64)->&'a mut i64=(p:&mut i64)=>p;var x:i64=40;let p=f(&mut x);*p=*p+2;return x}",
+        "fn identity(p:i64^)->i64^{return p}fn result()->i64{let f:for<@a> fn(i64^a)->i64^a=identity;let x:i64=40;let y:i64=2;return f(x^).*+f(y^).*}",
+        "fn tail(p:[i64]~)->[i64]~{return p[1..]~}fn result()->i64{let f:for<@a> fn([i64]~a)->[i64]~a=tail;var x:[i64;3]=[7,20,20];let p=f(x[..]~);p[1]=22;return p[0]+p[1]}",
+        "fn result()->i64{let f:for<@a> fn(i64~a)->i64~a=(p:i64~)=>p;var x:i64=40;let p=f(x~);p.*=p.*+2;return x}",
         "struct Handler{call:for<life a> fn(&'a mut i64)->&'a mut i64}fn id(p:&mut i64)->&mut i64{return p}fn make()->Handler{return Handler{call:id}}fn result()->i64{let h=make();let f=h.call;var x:i64=40;let p=f(&mut x);*p=*p+2;return x}",
-        "fn id(p:&mut i64)->&mut i64{return p}fn factory()->for<life a> fn(&'a mut i64)->&'a mut i64{return id}fn result()->i64{let f=factory();var x:i64=40;let p=f(&mut x);*p=*p+2;return x}",
+        "fn id(p:i64~)->i64~{return p}fn factory()->for<@a> fn(i64~a)->i64~a{return id}fn result()->i64{let f=factory();var x:i64=40;let p=f(x~);p.*=p.*+2;return x}",
     ] {
         for backend in &backends {
             for optimization in [Optimization::O0, Optimization::O2] {
@@ -57,17 +57,17 @@ fn borrowed_pointer_wrong_target_and_call_windows_reject() {
         SELECT.replace("return p}","return q}"),
         HIGHER_RANK.replace("*p=*p+2;", "first=2;*p=*p+2;"),
         "fn pair(p:&mut i64,q:&mut i64){}fn result()->i64{let f:for<life a> fn(&'a mut i64,&'a mut i64)=pair;var x:i64=1;f(&mut x,&mut x);return x}".into(),
-        "fn id(p:&mut i64)->&mut i64{return p}fn result()->i64{let f:for<life a> fn(&'a mut i64)->&'a mut i64=id;var x:i64=40;let p=f(&mut x);let q=f(&mut x);*p=*q;return x}".into(),
-        "fn id(p:&i64)->&i64{return p}fn result()->i64{let f:for<life a> fn(&'a mut i64)->&'a mut i64=id;return 0}".into(),
-        "fn result()->i64{var x:i64=42;let f:for<life a> fn(&'a i64)->&'a i64=(p:&i64)=>&x;return *f(&x)}".into(),
+        "fn id(p:i64~)->i64~{return p}fn result()->i64{let f:for<@a> fn(i64~a)->i64~a=id;var x:i64=40;let p=f(x~);let q=f(x~);p.*=q.*;return x}".into(),
+        "fn id(p:i64^)->i64^{return p}fn result()->i64{let f:for<@a> fn(i64~a)->i64~a=id;return 0}".into(),
+        "fn result()->i64{var x:i64=42;let f:for<@a> fn(i64^a)->i64^a=(p:i64^)=>x^;return f(x^).*}".into(),
     ] {
         let report=compile_source(&source(&text),&CompileOptions::default());
         assert_eq!(report.status,ResultCategory::SafeReject,"{text}: {}",report.to_json());
         assert!(report.artifacts.is_empty());
     }
     for text in [
-        "fn main(){let x:for<life a> i64=1;}",
-        "fn id(p:&i64)->&i64{return p}fn main(){let f:for<life a> fn(&'a i64)->&'b i64=id;}",
+        "fn main(){let x:for<@a> i64=1;}",
+        "fn id(p:i64^)->i64^{return p}fn main(){let f:for<@a> fn(i64^a)->i64^b=id;}",
     ] {
         let report = compile_source(&source(text), &CompileOptions::default());
         assert_ne!(
@@ -224,7 +224,7 @@ fn borrowed_pointer_phase_budgets_are_exact_and_fresh() {
 #[test]
 fn borrowed_pointer_module_cache_rechecks_contracts_and_callers() {
     let temp = Temp::new();
-    let api = "pub fn invoke(f:for<life a> for<life b> fn(&'a mut i64,&'b mut i64)->&'a mut i64,p:&mut i64,q:&mut i64)->&mut i64{return f(p,q)}";
+    let api = "pub fn invoke(f:for<@a> for<@b> fn(i64~a,i64~b)->i64~a,p:i64~,q:i64~)->i64~{return f(p,q)}";
     let main = "import api;fn first(p:&mut i64,q:&mut i64)->&mut i64{return p}fn constant()->i64{return 2}fn result()->i64{let f:for<life a> for<life b> fn(&'a mut i64,&'b mut i64)->&'a mut i64=first;var x:i64=40;var y:i64=1;let p=api.invoke(f,&mut x,&mut y);y=#(constant());*p=*p+y;return x}";
     let project = |api: &str, main: &str| zil_driver::ProjectSources {
         root: ModuleId(0),
@@ -319,7 +319,7 @@ fn borrowed_pointer_binders_are_canonical_and_invocation_local() {
             report.to_json()
         );
     }
-    let vacuous = "fn id(p:i64)->i64{return p}fn result()->i64{let f:for<life unused> fn(i64)->i64=id;return f(42)}";
+    let vacuous = "fn id(p:i64)->i64{return p}fn result()->i64{let f:for<@unused> fn(i64)->i64=id;return f(42)}";
     assert_eq!(
         compile_source(&source(vacuous), &CompileOptions::default()).status,
         ResultCategory::Success

@@ -418,6 +418,7 @@ fn encode_opaque(w: &mut Writer, o: &OpaqueTy) {
             w.u8(10);
             encode_sync_cell(w, *k);
         }
+        OpaqueTy::CVoid => w.u8(11),
     }
 }
 fn decode_opaque(r: &mut Reader<'_>) -> Result<OpaqueTy, WireError> {
@@ -450,6 +451,7 @@ fn decode_opaque(r: &mut Reader<'_>) -> Result<OpaqueTy, WireError> {
             result: TyId(r.u32()?),
         }),
         10 => Ok(OpaqueTy::SyncCell(decode_sync_cell(r)?)),
+        11 => Ok(OpaqueTy::CVoid),
         t => Err(WireError::InvalidTag("OpaqueTy", t)),
     }
 }
@@ -547,6 +549,11 @@ fn encode_ty_kind(w: &mut Writer, k: &TyKind) {
             w.u8(18);
             encode_opaque(w, o);
         }
+        TyKind::RawPtr { write, pointee } => {
+            w.u8(19);
+            w.bool(*write);
+            w.u32(pointee.0);
+        }
     }
 }
 fn decode_ty_kind(r: &mut Reader<'_>) -> Result<TyKind, WireError> {
@@ -605,6 +612,10 @@ fn decode_ty_kind(r: &mut Reader<'_>) -> Result<TyKind, WireError> {
         }
         17 => Ok(TyKind::Param(r.u32()?)),
         18 => Ok(TyKind::Opaque(decode_opaque(r)?)),
+        19 => Ok(TyKind::RawPtr {
+            write: r.bool()?,
+            pointee: TyId(r.u32()?),
+        }),
         t => Err(WireError::InvalidTag("TyKind", t)),
     }
 }
@@ -987,6 +998,21 @@ fn encode_rvalue(w: &mut Writer, rv: &Rvalue) {
             w.u8(14);
             w.u32(id.0);
         }
+        Rvalue::AddrOf { write, place } => {
+            w.u8(15);
+            w.bool(*write);
+            encode_place(w, place);
+        }
+        Rvalue::PtrCast { operand, to } => {
+            w.u8(16);
+            encode_operand(w, operand);
+            w.u32(to.0);
+        }
+        Rvalue::PtrAdd { ptr, count } => {
+            w.u8(17);
+            encode_operand(w, ptr);
+            encode_operand(w, count);
+        }
     }
 }
 fn decode_rvalue(r: &mut Reader<'_>) -> Result<Rvalue, WireError> {
@@ -1083,6 +1109,18 @@ fn decode_rvalue(r: &mut Reader<'_>) -> Result<Rvalue, WireError> {
         12 => Ok(Rvalue::FnRef(FnId(r.u32()?))),
         13 => Ok(Rvalue::ForeignFnRef(ForeignId(r.u32()?))),
         14 => Ok(Rvalue::StaticUtf(StaticId(r.u32()?))),
+        15 => Ok(Rvalue::AddrOf {
+            write: r.bool()?,
+            place: decode_place(r)?,
+        }),
+        16 => Ok(Rvalue::PtrCast {
+            operand: decode_operand(r)?,
+            to: TyId(r.u32()?),
+        }),
+        17 => Ok(Rvalue::PtrAdd {
+            ptr: decode_operand(r)?,
+            count: decode_operand(r)?,
+        }),
         t => Err(WireError::InvalidTag("Rvalue", t)),
     }
 }
@@ -1132,6 +1170,8 @@ fn encode_inst(w: &mut Writer, i: &Instruction) {
             w.u32(scope.0);
             encode_operand(w, closure);
         }
+        InstructionKind::UnsafeEnter => w.u8(8),
+        InstructionKind::UnsafeExit => w.u8(9),
     }
     encode_span(w, i.span);
 }
@@ -1168,6 +1208,8 @@ fn decode_inst(r: &mut Reader<'_>) -> Result<Instruction, WireError> {
             scope: ScopeId(r.u32()?),
             closure: decode_operand(r)?,
         },
+        8 => InstructionKind::UnsafeEnter,
+        9 => InstructionKind::UnsafeExit,
         t => return Err(WireError::InvalidTag("InstructionKind", t)),
     };
     let span = decode_span(r)?;

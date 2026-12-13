@@ -1,1 +1,1 @@
-fn bad<T:Copy>(x:&mut T)->&mut T{let a=&mut *x;let b=&mut *x;*a=*b;return x}fn main(){}
+fn bad<T:Copy>(x:T~)->T~{let a=x.*~;let b=x.*~;a.*=b.*;return x}fn main(){}

@@ -1,4 +1,4 @@
-fn bad<T:Copy,#N:i32,life a>(value:T)->Type {
+fn bad<T:Copy,#N:i32,@a>(value:T)->Type {
     if false { let sum=value+value; }
     return i32
 }

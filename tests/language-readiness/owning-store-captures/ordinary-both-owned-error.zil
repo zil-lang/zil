@@ -1,5 +1,5 @@
 struct Cell { n:u64; tag:i32 }
-fn make(ok:bool)->Store<u64>!Store<Cell> contract{result(create)} {
+fn make(ok:bool)->Store<Cell>!Store<u64> contract{result(create)} {
     if ok {
         let records:Store<Cell>=store_new()
         store_reserve(records,1)
@@ -24,6 +24,6 @@ fn result()->u64 {
     if observed!=18446744073709551610u64 { return 3u64 }
     match make(false) {
         .ok(_)=>{return 4u64},
-        .err(numbers)=>{return *store_at(numbers,0)}
+        .err(numbers)=>{return store_at(numbers,0).*}
     }
 }

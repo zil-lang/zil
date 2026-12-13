@@ -1,13 +1,13 @@
 // The same generic algorithms accept fixed arrays and dynamic storage windows.
-pub fn tail<T: Copy>(items: &[T], start: i64) -> &[T] {
-    return &items[start..]
+pub fn tail<T: Copy>(items: [T]^, start: i64) -> [T]^ {
+    return items[start..]^
 }
 
-pub fn tail_mut<T: Copy>(items: &mut [T], start: i64) -> &mut [T] {
-    return &mut items[start..]
+pub fn tail_mut<T: Copy>(items: [T]~, start: i64) -> [T]~ {
+    return items[start..]~
 }
 
-pub fn put<T: SyncDrop>(items: &mut [T], index: i64, value: T) {
+pub fn put<T: SyncDrop>(items: [T]~, index: i64, value: T) {
     items[index] = value
 }
 
@@ -20,7 +20,7 @@ pub fn ascii_upper(byte: u8) -> u8 {
 }
 
 // Every element of the explicitly mutable window is assigned its mapped value.
-pub fn uppercase(items: &mut [u8]) {
+pub fn uppercase(items: [u8]~) {
     var index: i64 = 0
     while index < items.len() {
         let byte = items[index]

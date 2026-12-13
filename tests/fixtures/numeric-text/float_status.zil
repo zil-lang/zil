@@ -3,7 +3,7 @@ extern "C" fn probe_float_begin(rounding:i32,pollution:i32)->i32;
 extern "C" fn probe_float64(value:f64,index:i32)->i32;
 extern "C" fn probe_float32(value:f32,index:i32)->i32;
 extern "C" fn probe_float_end()->i32;
-fn check64(text:&[u8],index:i32,mode:i32,seed:i32,range:bool)->i32 {
+fn check64(text:[u8]^,index:i32,mode:i32,seed:i32,range:bool)->i32 {
     var ok:i32=0
     unsafe{ok=probe_float_begin(mode,seed)}
     if ok!=1 {return 1}
@@ -15,7 +15,7 @@ fn check64(text:&[u8],index:i32,mode:i32,seed:i32,range:bool)->i32 {
     if ok!=1 {return 6}
     return 0
 }
-fn check32(text:&[u8],index:i32,mode:i32,seed:i32,range:bool)->i32 {
+fn check32(text:[u8]^,index:i32,mode:i32,seed:i32,range:bool)->i32 {
     var ok:i32=0
     unsafe{ok=probe_float_begin(mode,seed)}
     if ok!=1 {return 1}

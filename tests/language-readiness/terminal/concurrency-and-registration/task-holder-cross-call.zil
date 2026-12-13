@@ -1,19 +1,19 @@
-struct Holder<life a> { pointer:&'a i32 }
-fn hold<life a>(pointer:&'a i32)->Holder<'a> {
-    return Holder::<'a>{pointer:pointer};
+struct Holder<@a> { pointer:i32^a }
+fn hold<@a>(pointer:i32^a)->Holder<@a> {
+    return Holder::<@a>{pointer:pointer};
 }
 fn bump(first:i32, second:i32)->i32 {
     let value = first+second;
-    let holder = hold(&value);
-    return *holder.pointer+1;
+    let holder = hold(value^);
+    return holder.pointer.*+1;
 }
 fn worker(x:i32)->i32 { task_yield(); return x; }
-fn main()->TaskCreateError!i32 {
+fn main()->i32!TaskCreateError {
     let base = 31;
     let computed = bump(30, 1);
-    var task = task_create(worker, computed)?;
-    task_request_cancel(&mut task);
-    match task_poll_close(&mut task) {
+    var task = task_create(worker, computed)!;
+    task_request_cancel(task~);
+    match task_poll_close(task~) {
         Poll.Pending() => {return 99;},
         Poll.Ready(_) => {}
     }

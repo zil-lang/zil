@@ -12,5 +12,5 @@ fn result()->u64 {
     let data=carrier.data
     let (values,tag)=data
     if stamp!=9 || tag!=7 { return 1u64 }
-    return *store_at(values,0)
+    return store_at(values,0).*
 }

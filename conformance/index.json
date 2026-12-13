@@ -106,7 +106,7 @@
         "noncopy_reason": "Token contains an exclusive Address"
       },
       "status": "NotRun",
-      "source_sha256": "86350ca5f55d4c35f0a73462049ef4997e39b21df180ef46e75615978d80acdc"
+      "source_sha256": "434891dc9d15bea0b107cddfb5ed943a224de6d741fdc329013951e02c876f28"
     },
     {
       "id": "CL05",
@@ -129,7 +129,7 @@
         "reason": "token 已在 consume 环境创建时移动。"
       },
       "status": "NotRun",
-      "source_sha256": "3960e2ce796fadfe8e3721399e99aa9e0507bdb4cfa34ace462549e9d04aff1f"
+      "source_sha256": "2b63e3b38086b4a9a3cd57286d91c4d1ee8721fda2e16a48a1b0e29aec8e25ed"
     },
     {
       "id": "CL06",
@@ -155,7 +155,7 @@
         "address_lifetime": "bounded by counter; no escape"
       },
       "status": "NotRun",
-      "source_sha256": "1433c6991efc7d7188c06cf9d2fb1334989daf39aee077ec9bbf4f1e3ce16293"
+      "source_sha256": "af41d4661f08c96683c0fdfc0d8b84e412ebed00191946418104923015539871"
     },
     {
       "id": "CL07",
@@ -178,7 +178,7 @@
         "reason": "第一次调用已消费 consume 环境中的 token。"
       },
       "status": "NotRun",
-      "source_sha256": "8214d9e7e5a483f2b87c7b6a52b970c163db87398273bcc1f79a75f808068818"
+      "source_sha256": "6c86e1ac00a2a9f9625bb2c2db5824db2bc7fcdc3929743a5c0babd96e8b8672"
     },
     {
       "id": "CL08",
@@ -430,7 +430,7 @@
         "reason": "地址仍借自 make 的局部 counter。"
       },
       "status": "NotRun",
-      "source_sha256": "72081c932ecfdccb3050fe4617eec7427f522dbbf4291dd493844466f3e48763"
+      "source_sha256": "9358517441dd196a52a081c14bbffc9109913e1c0173cc20425918258549ebdf"
     },
     {
       "id": "CL18",
@@ -479,7 +479,7 @@
         "call_kind": "FnMut"
       },
       "status": "NotRun",
-      "source_sha256": "45a0fb56d99a2e47cc0386b2c65a23c42460ea2466a296d838343ff300bb94f5"
+      "source_sha256": "f6f4e4ca42ae33df1c89cd60b497e4b34c2cc1d39502dcc344a4238d57d3f34f"
     },
     {
       "id": "CL20",
@@ -502,7 +502,7 @@
         "reason": "next 的独占重借尚未结束，父 address 的相交访问暂停。"
       },
       "status": "NotRun",
-      "source_sha256": "1fa8f9b82b59ded247c9678e96e637e8ddff01ef7e22bae8a2aaa379cd213e79"
+      "source_sha256": "9ecdfa7331e334a1c26df32997e99cda3fe929cdf3c5740c5dc436bc2c48b596"
     },
     {
       "id": "CL21",
@@ -822,7 +822,7 @@
         }
       },
       "status": "NotRun",
-      "source_sha256": "625b5e9a586b5a27410c36fa32290a84025b69d87eb146aad73c1862b5554757"
+      "source_sha256": "eae6b74a861609dd4571327f78253a52d53aa76fbae289359700120fa4522dfd"
     },
     {
       "id": "RX02",
@@ -847,7 +847,7 @@
         "exercise_return_if_executed": 4
       },
       "status": "NotRun",
-      "source_sha256": "2a9bbbb4d96ed54b6ae6cdc4fdc458f7751d64a8cafac5f0572f38b4a027374d"
+      "source_sha256": "71e725b3c19c37f29095058827dfa5f793d0d8b92cd0b393bfa28352ebee6c9e"
     },
     {
       "id": "RX03",
@@ -869,7 +869,7 @@
         "receiver_mode": "value"
       },
       "status": "NotRun",
-      "source_sha256": "330649a7ac1db451fe1c6ac362fd412922c6cffa434412b7af9ea02f4d3a7309"
+      "source_sha256": "443a390cb5b2653911a4fd3c2bba20c7128c6e6010b8e7675fe21ea490a9b86a"
     },
     {
       "id": "RX04",
@@ -935,7 +935,7 @@
         "body_use_affects_receiver": false
       },
       "status": "NotRun",
-      "source_sha256": "ea5cb61e79c470c05e95256236aa7775111a1a43575378b8869afa8576f624c1"
+      "source_sha256": "6165f4b2939dbdb7d4daa0df98b69cf7a8445c11f29eea44101d94a6933ff6a2"
     },
     {
       "id": "RX07",
@@ -957,7 +957,7 @@
         "receiver_type": "&Point"
       },
       "status": "NotRun",
-      "source_sha256": "33b1301c0f94bc20a385ad216e2116c9aabd23d272f924f8ff245654bad40cce"
+      "source_sha256": "d5969ab988284021d3ccf379cf7c4a76697dc3a9308dc84855ced13093e8db20"
     },
     {
       "id": "RX08",
@@ -981,7 +981,7 @@
         }
       },
       "status": "NotRun",
-      "source_sha256": "87300c748a694309ec691af5cd0728571a89d4e244f00cf2e8e584b1ba48f986"
+      "source_sha256": "e407c6b517d8ac58aa3d85ade4b8510826c6589915b24ac05fbe5ccf3d5149b7"
     },
     {
       "id": "RX09",
@@ -1003,7 +1003,7 @@
         "trait_receiver_mode_preserved": true
       },
       "status": "NotRun",
-      "source_sha256": "70d5d9db5e875d670db99a1b8512f72b6f5aafb38b432e8a412974b779ff5d88"
+      "source_sha256": "741cbe9cfda9202fa24387c8fdb88b2db9c6421e2122898cb26e3b5fa0d34760"
     },
     {
       "id": "RX10",
@@ -1025,7 +1025,7 @@
         "trait_signature_matches": true
       },
       "status": "NotRun",
-      "source_sha256": "726b634f1d28505a6975fe872eee6fcae5aea376a4471672b415731959f7bfcf"
+      "source_sha256": "fe306c160bec33817af76345af609e3328ff10585b95c1d160514c919abdd3b1"
     },
     {
       "id": "RX11",
@@ -1048,7 +1048,7 @@
         "must_not_retry_other_impl": true
       },
       "status": "NotRun",
-      "source_sha256": "cf312d347f331294ca7a6d582a2b46f36012b01634a3092fead43dc9f6e948a5"
+      "source_sha256": "fa659c858819e5af9dcb1674f6e5c6bcb6cf7791a02a7d79e49eebfd1bf94ae7"
     },
     {
       "id": "RX12",
@@ -1069,7 +1069,7 @@
         "offending_tokens": "impl Measure for Point(self: &Self)"
       },
       "status": "NotRun",
-      "source_sha256": "b8f7576347ffdedf40887e7ca33ed2bcf94889b9e132b669d0c2e11322765156"
+      "source_sha256": "e071ca37a10bbe71ca098a4d1b9facca71caf7abd4938a0721b5701fa60040bf"
     },
     {
       "id": "RX13",
@@ -1146,7 +1146,7 @@
         "receiver_rebound_at_call": false
       },
       "status": "NotRun",
-      "source_sha256": "27d08d3357e219732ca05dd01c63318edd58e9e3a79eb1799447c597e2bda8e8"
+      "source_sha256": "2d97bfdcb9cbc620d1abb05d3fe909345c8555c071c1bb7d284607f2400c93fb"
     },
     {
       "id": "RX16",
@@ -1168,7 +1168,7 @@
         "all_nested_environment_dependencies_checked": true
       },
       "status": "NotRun",
-      "source_sha256": "45bc6c4aa46be9336a352fc19f0ce6f00117c10410925fe82cd64c00a6d00013"
+      "source_sha256": "7a24296036d84596d73fd9eefc045c8b43f8bf7680d2255ba52b6b8ff11ba322"
     },
     {
       "id": "RX17",
@@ -1191,7 +1191,7 @@
         "distinct_bindings": true
       },
       "status": "NotRun",
-      "source_sha256": "37343136ca10cd6073a95809181c3ae088cc162c6e17cfb2587e9a792436eedb"
+      "source_sha256": "174208aa0f2b0f392ae6c1c4525758698e931c8f29fa72ce36e470f4e8f91f0a"
     },
     {
       "id": "RX18",
@@ -1212,7 +1212,7 @@
         "offending_binding": "let self = 1"
       },
       "status": "NotRun",
-      "source_sha256": "0c8afa69428a0bad64bde77ad3386e1194c69eb5e12d076410e152ad14e5a79d"
+      "source_sha256": "a578238bdfbe0595635fff14f37df6bd8bf38705c1195ac875952e94346088bb"
     },
     {
       "id": "RX19",
@@ -1233,7 +1233,7 @@
         "offending_binding": "closure_parameter_self"
       },
       "status": "NotRun",
-      "source_sha256": "cdf52b990d96aef9c86576ffe384c61fa5a3570de531f466315f1400ad188b78"
+      "source_sha256": "84bfe554429315f8f5a371f2ad31e1aa9201fa118baa32ccb60ebc591e4c4507"
     },
     {
       "id": "RX20",
@@ -1255,7 +1255,7 @@
         "must_not_rewrite_as_closure": true
       },
       "status": "NotRun",
-      "source_sha256": "395050500952328dc1427411e490ecd75cc18d293db74be6099ab09b502ef024"
+      "source_sha256": "0aa5e8f904da577c952501e8de754af6dba5e052e29b6928f878c114e782bda3"
     },
     {
       "id": "RX21",
@@ -1277,7 +1277,7 @@
         "bound_receiver_environment": false
       },
       "status": "NotRun",
-      "source_sha256": "ad0228fc8aa838b3b4036dc4a979c506f4854607c450705c2ff64cff3fa01362"
+      "source_sha256": "de97c13fbd52b8e2ce036c3a26da75857ccb762d26e70d1c76ae2142d7a741bc"
     },
     {
       "id": "RX22",
@@ -1299,7 +1299,7 @@
         "suggestion": "() => p.read()"
       },
       "status": "NotRun",
-      "source_sha256": "19428f136299a94cb035b7783c46f784ba1d767cd31d1b4a0c5e52dbf73208df"
+      "source_sha256": "de1920614fed6c39329929d8c5a7f6d4dd5c339228a0287a6c6e2764bb46cc74"
     },
     {
       "id": "RX23",
@@ -1321,7 +1321,7 @@
         "suggestion": "() => .read()"
       },
       "status": "NotRun",
-      "source_sha256": "0752b6ef3413e180a5e859855a2df4830d9dc691d84144e23584653ce138ca07"
+      "source_sha256": "b0a77ea85f809c0f9643813cfc1494a598c6bcfb4e61274ce288ffc9cd5d9cb5"
     },
     {
       "id": "RX24",
@@ -1344,7 +1344,7 @@
         "all_environment_contracts_checked": true
       },
       "status": "NotRun",
-      "source_sha256": "bbfb766c19a0581e1b790e1753d75a1f320bbc8166633cf3cfd887fd3e183b4b"
+      "source_sha256": "3e7db4e25debf91b09a6a3cbc59a27bfee18e66443a21f153d6e414b119276b0"
     },
     {
       "id": "RX25",
@@ -1366,7 +1366,7 @@
         "enum_inference": false
       },
       "status": "NotRun",
-      "source_sha256": "9ed6cb8f2cc66eb6d3af75cb59aa22b3f28fa60e521980e5579df4a947a5a1fc"
+      "source_sha256": "b304ca2e3bca22d9939c6392f2866ad2f7fceaf313200abf1a2d8e36e0866e8d"
     },
     {
       "id": "RX26",
@@ -1389,7 +1389,7 @@
         "must_not_resolve_to": "Alignment.Center"
       },
       "status": "NotRun",
-      "source_sha256": "3c4396958eefc5da98e03abc4eca98060e008d6a427f6c053a9bcb9999bf88da"
+      "source_sha256": "be844c9a5a508742f0d269eda430ce64899050541cb30efd4216344fac878ba2"
     },
     {
       "id": "RX27",
@@ -1412,7 +1412,7 @@
         "exercise_return_if_executed": 6
       },
       "status": "NotRun",
-      "source_sha256": "aa36e00ccb753b34a9357ddfe793951f2643164a45e62c1b602d6d224dda110e"
+      "source_sha256": "7be47df2c530e1921623d6ea83f88fd34a24cb4add6aa0b91e9bceddae9d682b"
     },
     {
       "id": "RX28",
@@ -1454,7 +1454,7 @@
         "extends_target_lifetime": false
       },
       "status": "NotRun",
-      "source_sha256": "56b88764b89d149961f91c8fdc054954aa8558db2db23b1eff64b643e12338f4"
+      "source_sha256": "b68c10eddd28cf52908a05984c483f0be616cf53ab901468aa0e9100ded0df51"
     },
     {
       "id": "RC01",
@@ -1516,7 +1516,7 @@
         "hidden_clone": false
       },
       "status": "NotRun",
-      "source_sha256": "e44971780b49e5098835ce650983aa1257cdaf7cb5a2c2f0d5a6ef12917ce5db"
+      "source_sha256": "3f13180dfa810f544fc5fc127ea6a44500bc84646e351bb9e845033b7d814dd7"
     },
     {
       "id": "RC04",
@@ -1536,7 +1536,7 @@
         "reason": "value was moved into update temporary"
       },
       "status": "NotRun",
-      "source_sha256": "7627b26dfda58162108d41f9af4414878c1eb55cc207d924f2ee3bfec00853a5"
+      "source_sha256": "bd68a5886583bed84f26d4cb2712812ea77867acbd2588f722e86d3c455e49bb"
     },
     {
       "id": "RC05",
@@ -1641,7 +1641,7 @@
         ]
       },
       "status": "NotRun",
-      "source_sha256": "367600a2ccd380ac23c46b76985b6a8f74fd51687f198b9e901b50f461301347"
+      "source_sha256": "9aa710441f121446ef44ec00d209778c2b920f57c28930663379959719f5a11a"
     },
     {
       "id": "RC10",
@@ -1804,7 +1804,7 @@
         "target_evaluations": 1
       },
       "status": "NotRun",
-      "source_sha256": "29a665e2c70b829cbffee848f40e58c1bd9656ddc949b87bcc6f3b83e1b6c044"
+      "source_sha256": "72f6a9b23e373e581ca014985db6a893e1876686ee77ecd86702c4465e91920d"
     },
     {
       "id": "PP03",
@@ -2005,7 +2005,7 @@
         "reason": "error union is not i32"
       },
       "status": "NotRun",
-      "source_sha256": "ee81c7dbf203243ef6a3d226702f8425240586b8e2ec7fa16941ac24f6ca0b50"
+      "source_sha256": "406520bf3f091d8fe16046dde2c53d631080d2aedbf5fd9a2d7fff5cb072a193"
     },
     {
       "id": "PP13",
@@ -2026,7 +2026,7 @@
         "call_count": 1
       },
       "status": "NotRun",
-      "source_sha256": "889df262b0f6e2e43f7813c2d9ebf1bcf27e9d7a2c3695c48a7b5d2b9e76f645"
+      "source_sha256": "e4486d6203efef6c5a0456cfa8723f166ecae57b0cc5cdd8773501e8affbd910"
     },
     {
       "id": "PP14",
@@ -2046,7 +2046,7 @@
         "reason": "function pointer itself is not an error union"
       },
       "status": "NotRun",
-      "source_sha256": "17901655e48476aa52470eeb297be64b472815d20ee6a3f7a1e925aef91532a8"
+      "source_sha256": "939530d9ddddf6ead3010f2d2c8041ebd30b2bbc065dcd7d3acdd592a0677612"
     },
     {
       "id": "SC01",

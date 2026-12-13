@@ -10,24 +10,24 @@ fn accept<F: FnOnce() -> i32>(f: F, give guard: Guard, code: i32) -> i32 {
     io.emit(72)
     return f() + guard.value + code
 }
-fn prepared(stop: bool) -> events.Fault!i32 {
+fn prepared(stop: bool) -> i32!events.Fault {
     let outer = Guard { code: 90, value: 0 }
     let f = factories.once(1)
     let item = Guard { code: 66, value: 2 }
-    let value = accept(f, give item, events.check(stop)?)
+    let value = accept(f, give item, events.check(stop)!)
     io.number(value)
     return 0
 }
-fn errors(stop: i32) -> events.Fault!i32 {
+fn errors(stop: i32) -> i32!events.Fault {
     var f = factories.fallible(stop)
-    let value = helpers.try_twice(&mut f)?
+    let value = helpers.try_twice(f~)!
     io.emit(58)
     io.number(value)
     io.emit(58)
-    io.number(f()?)
+    io.number(f()!)
     return 0
 }
-fn event_loop() -> events.Fault!i32 {
+fn event_loop() -> i32!events.Fault {
     // The factory has returned before any event arrives. The inline environment
     // is retained by this invocation across the complete synchronous event loop.
     var update = factories.counter(0)
@@ -37,17 +37,17 @@ fn event_loop() -> events.Fault!i32 {
         let code = io.read()
         if code < 0 || code == 113 { return 0 }
         if code == 10 || code == 32 { continue }
-        io.number(update(events.delta(code)?))
+        io.number(update(events.delta(code)!))
         io.emit(10)
     }
     return events.Fault.Limit
 }
-fn main() -> events.Fault!i32 {
+fn main() -> i32!events.Fault {
     let mode = io.read()
     if mode == 108 { return event_loop() }
     if mode == 115 {
         let f = factories.reader(21)
-        io.number(helpers.sample_twice(&f))
+        io.number(helpers.sample_twice(f^))
         let moved = f
         io.number(moved())
         return 0
@@ -59,7 +59,7 @@ fn main() -> events.Fault!i32 {
     }
     if mode == 109 {
         var f = factories.counter(0)
-        io.number(helpers.update_twice(&mut f))
+        io.number(helpers.update_twice(f~))
         io.number(f(1))
         return 0
     }

@@ -22,7 +22,7 @@ fn main() -> i32 {
     let count = input()
     if count < 1 || count > 2 { return 9 }
     var current = pack(callbacks.make(65))
-    let callback = &mut current.callback
+    let callback = current.callback~
     if !collection.reserve(current.items, i64(count)) { return callback() + 20 }
     var i = 0
     while i < count {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::syntax_table::{NodeForm, migration_hint};
 
 impl Parser<'_> {
     pub(super) fn ty(&mut self) -> P<TypeRef> {
@@ -37,19 +38,20 @@ impl Parser<'_> {
             self.expect(Symbol::Arrow)?;
             self.newlines();
             let result = Box::new(self.ty()?);
+            let contract = self.with_contract()?;
             return Ok(TypeRef {
                 kind: TypeKind::Function {
                     params,
                     result,
-                    contract: None,
+                    contract,
                 },
                 span: self.span_from(start),
             });
         }
-        let mut members = vec![self.optional_type()?];
+        let mut members = vec![self.postfix_type()?];
         while self.eat(Symbol::Bar) {
             self.newlines();
-            members.push(self.optional_type()?);
+            members.push(self.postfix_type()?);
         }
         let mut value = if members.len() == 1 {
             members.pop().expect("one type member")
@@ -61,29 +63,161 @@ impl Parser<'_> {
         };
         if self.eat(Symbol::Bang) {
             self.newlines();
-            let result = self.ty()?;
+            let err = self.ty()?;
             value = TypeRef {
                 kind: TypeKind::ErrorUnion {
-                    ok: Box::new(result),
-                    err: Box::new(value),
+                    ok: Box::new(value),
+                    err: Box::new(err),
                 },
                 span: self.span_from(start),
             };
         }
         Ok(value)
     }
-    fn optional_type(&mut self) -> P<TypeRef> {
-        let value = self.type_primary()?;
-        if self.eat(Symbol::Question) {
-            let span = value.span.join(self.last);
-            Ok(TypeRef {
-                kind: TypeKind::Optional {
-                    ty: Box::new(value),
-                },
-                span,
-            })
+    fn postfix_type(&mut self) -> P<TypeRef> {
+        let mut value = self.type_primary()?;
+        loop {
+            let start = value.span;
+            if self.eat(Symbol::Caret) {
+                let sigil_end = self.last.end;
+                if self.peek().kind == TokenKind::Symbol(Symbol::Amp)
+                    && self.peek().span.start == sigil_end
+                {
+                    self.bump();
+                    value = TypeRef {
+                        kind: TypeKind::RawPtr {
+                            ty: Box::new(value),
+                            write: false,
+                        },
+                        span: self.span_from(start),
+                    };
+                } else {
+                    let source = self.adjacent_source_ref(sigil_end)?;
+                    value = TypeRef {
+                        kind: TypeKind::Ref {
+                            ty: Box::new(value),
+                            unique: false,
+                            source,
+                        },
+                        span: self.span_from(start),
+                    };
+                }
+            } else if self.eat(Symbol::Tilde) {
+                let sigil_end = self.last.end;
+                if self.peek().kind == TokenKind::Symbol(Symbol::Amp)
+                    && self.peek().span.start == sigil_end
+                {
+                    self.bump();
+                    value = TypeRef {
+                        kind: TypeKind::RawPtr {
+                            ty: Box::new(value),
+                            write: true,
+                        },
+                        span: self.span_from(start),
+                    };
+                } else {
+                    let source = self.adjacent_source_ref(sigil_end)?;
+                    value = TypeRef {
+                        kind: TypeKind::Ref {
+                            ty: Box::new(value),
+                            unique: true,
+                            source,
+                        },
+                        span: self.span_from(start),
+                    };
+                }
+            } else if self.eat(Symbol::At) {
+                let sigil_end = self.last.end;
+                let scope = self.adjacent_scope_ref(sigil_end)?;
+                value = TypeRef {
+                    kind: TypeKind::ScopePtr {
+                        ty: Box::new(value),
+                        scope,
+                    },
+                    span: self.span_from(start),
+                };
+            } else if self.eat(Symbol::Question) {
+                value = TypeRef {
+                    kind: TypeKind::Optional {
+                        ty: Box::new(value),
+                    },
+                    span: self.span_from(start),
+                };
+            } else if self.eat(Symbol::QuestionQuestion) {
+                // Longest-match lexer produces `??` for `T??`; in type position
+                // this denotes two nested optional layers `Option<Option<T>>`.
+                let first = TypeRef {
+                    kind: TypeKind::Optional {
+                        ty: Box::new(value),
+                    },
+                    span: self.span_from(start),
+                };
+                value = TypeRef {
+                    kind: TypeKind::Optional {
+                        ty: Box::new(first),
+                    },
+                    span: self.span_from(start),
+                };
+            } else {
+                break;
+            }
+        }
+        Ok(value)
+    }
+    pub(super) fn adjacent_scope_ref(&mut self, sigil_end: usize) -> P<Option<ScopeRef>> {
+        if self.peek().kind == TokenKind::Identifier && self.peek().span.start == sigil_end {
+            let path = self.dotted_scope_path()?;
+            Ok(Some(ScopeRef { path }))
         } else {
-            Ok(value)
+            Ok(None)
+        }
+    }
+    pub(super) fn dotted_scope_path(&mut self) -> P<Vec<String>> {
+        let mut path = vec![self.ident_kind(QuoteNameNamespace::Label, QuoteNameRole::Reference)?];
+        while self.eat(Symbol::Dot) {
+            path.push(self.ident_kind(QuoteNameNamespace::Member, QuoteNameRole::Reference)?);
+        }
+        Ok(path)
+    }
+    fn adjacent_source_ref(&mut self, sigil_end: usize) -> P<Option<SourceRef>> {
+        if self.peek().span.start != sigil_end {
+            return Ok(None);
+        }
+        if self.eat(Symbol::LParen) {
+            let items = self.scoped(true, |p| {
+                let mut items = Vec::new();
+                while !p.at(Symbol::RParen) {
+                    items.push(p.source_ref_atom()?);
+                    if !p.eat(Symbol::Comma) {
+                        break;
+                    }
+                }
+                p.expect(Symbol::RParen)?;
+                Ok(items)
+            })?;
+            Ok(Some(SourceRef::Set(items)))
+        } else if self.peek().kind == TokenKind::Identifier {
+            Ok(Some(SourceRef::Path(self.dotted_scope_path()?)))
+        } else {
+            Ok(None)
+        }
+    }
+    fn source_ref_atom(&mut self) -> P<SourceRef> {
+        if self.eat(Symbol::LParen) {
+            let items = self.scoped(true, |p| {
+                let mut items = Vec::new();
+                while !p.at(Symbol::RParen) {
+                    items.push(p.source_ref_atom()?);
+                    if !p.eat(Symbol::Comma) {
+                        break;
+                    }
+                }
+                p.expect(Symbol::RParen)?;
+                Ok(items)
+            })?;
+            Ok(SourceRef::Set(items))
+        } else {
+            Ok(SourceRef::Path(self.dotted_scope_path()?))
         }
     }
     fn type_primary(&mut self) -> P<TypeRef> {
@@ -101,17 +235,10 @@ impl Parser<'_> {
                 span: self.span_from(start),
             });
         }
-        let kind = if self.eat(Symbol::Amp) {
-            self.newlines();
-            let source = if self.peek().kind == TokenKind::Lifetime {
-                let token = self.bump();
-                Some(SourceRef::single(&self.text(&token)[1..]))
-            } else {
-                None
-            };
-            let unique = self.eat_word("mut");
-            let ty = Box::new(self.type_primary()?);
-            TypeKind::Ref { ty, unique, source }
+        let kind = if self.at(Symbol::Amp) {
+            let hint = migration_hint(NodeForm::RefShared)
+                .unwrap_or("use postfix `T^` / `T~` instead of prefix `&T` / `&mut T`");
+            return self.fail("E-PARSE-LEGACY-REF-TYPE", hint);
         } else if self.eat(Symbol::LParen) {
             self.scoped(true, |p| {
                 if p.eat(Symbol::RParen) {
@@ -155,7 +282,12 @@ impl Parser<'_> {
         } else if self.eat_word("for") {
             self.expect(Symbol::Lt)?;
             let scope = self.scoped(true, |p| {
-                p.expect_word("life")?;
+                if p.eat_word("life") {
+                    let hint = migration_hint(NodeForm::ForScope)
+                        .unwrap_or("use `for<@a>` instead of `for<life a>`");
+                    return p.fail("E-PARSE-LEGACY-LIFE", hint);
+                }
+                p.expect(Symbol::At)?;
                 let scope = p.ident_kind(QuoteNameNamespace::Label, QuoteNameRole::Binding)?;
                 p.close_angle()?;
                 Ok(scope)
@@ -267,9 +399,9 @@ impl Parser<'_> {
                         kind: DynBindingKind::Constant { member, ty, value },
                         span: p.span_from(start),
                     }));
-                } else if p.peek().kind == TokenKind::Lifetime {
-                    let token = p.bump();
-                    args.push(GenericArg::Scope(ScopeRef::single(&p.text(&token)[1..])));
+                } else if p.eat(Symbol::At) {
+                    let path = p.dotted_scope_path()?;
+                    args.push(GenericArg::Scope(ScopeRef { path }));
                 } else if p.eat(Symbol::Minus) {
                     let value = match p.literal() {
                         Some(Literal::Integer(text)) => Literal::Integer(format!("-{text}")),
@@ -341,6 +473,10 @@ impl Parser<'_> {
             loop {
                 let start = p.peek().span;
                 let (name, kind) = if p.eat_word("life") {
+                    let hint = migration_hint(NodeForm::ScopeParam)
+                        .unwrap_or("use `<@a>` instead of `<life a>`");
+                    return p.fail("E-PARSE-LEGACY-LIFE", hint);
+                } else if p.eat(Symbol::At) {
                     (
                         p.ident_kind(QuoteNameNamespace::Label, QuoteNameRole::Binding)?,
                         GenericParamKind::Scope,
@@ -419,19 +555,13 @@ impl Parser<'_> {
         let mut clauses = Vec::new();
         loop {
             let start = self.peek().span;
-            let (subject, bounds, scope_bound) = if self.peek().kind == TokenKind::Lifetime {
-                let token = self.bump();
-                let name = self.text(&token)[1..].to_owned();
+            let (subject, bounds, scope_bound) = if self.eat(Symbol::At) {
+                let name = self.ident_kind(QuoteNameNamespace::Label, QuoteNameRole::Reference)?;
                 self.expect(Symbol::Colon)?;
-                if self.peek().kind != TokenKind::Lifetime {
-                    return self.fail("E-PARSE-LIFETIME", "expected scope bound");
-                }
-                let token = self.bump();
-                (
-                    BoundSubject::Scope(name),
-                    Vec::new(),
-                    Some(self.text(&token)[1..].to_owned()),
-                )
+                self.expect(Symbol::At)?;
+                let target =
+                    self.ident_kind(QuoteNameNamespace::Label, QuoteNameRole::Reference)?;
+                (BoundSubject::Scope(name), Vec::new(), Some(target))
             } else {
                 let ty = self.ty()?;
                 self.expect(Symbol::Colon)?;

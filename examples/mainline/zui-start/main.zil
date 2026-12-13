@@ -2,7 +2,7 @@ import portable
 import state
 import factory
 import collection
-fn main()->void!i32{
+fn main()->i32!void{
     let input=portable.read()
     if input<48||input>52{return 9}
     let mode=input-48
@@ -32,7 +32,7 @@ fn main()->void!i32{
         round+=1
     }
     if mode>0{
-        let result=collection.erase(items,1)?
+        let result=collection.erase(items,1)!
         if result!=0{portable.emit(70);return result}
         if store_len(items)!=2{return 8}
         if store_at(items,0).id!=1||store_at(items,1).id!=3{return 8}
@@ -42,7 +42,7 @@ fn main()->void!i32{
         portable.emit(68)
         if mode==3{portable.emit(69);return 0}
         if mode==2{
-            var selected=collection.pop(items)?
+            var selected=collection.pop(items)!
             selected.active=factory.active(9)
             collection.push(items,selected)
             portable.emit(82)
@@ -56,7 +56,7 @@ fn main()->void!i32{
         if last!=expected{return 8}
     }
     while store_len(items)>0{
-        let value=collection.pop(items)?
+        let value=collection.pop(items)!
         let result=state.finish(value)
         if result!=0{return result}
     }

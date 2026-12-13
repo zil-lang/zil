@@ -286,7 +286,7 @@ fn main() -> i32 {
 enum JobPhase { Queued, Running, Completed }
 struct JobHandle { state: JobPhase }
 
-fn complete_job(j: &mut JobHandle)
+fn complete_job(j: JobHandle~)
     contract {
         requires(state(j, JobPhase.Running));
         provides(state(j, JobPhase.Completed));
@@ -298,7 +298,7 @@ fn complete_job(j: &mut JobHandle)
 
 fn main() -> i32 {
     var h = JobHandle { state: JobPhase.Queued }
-    complete_job(&mut h)
+    complete_job(h~)
     return 0
 }
 "#,
@@ -323,9 +323,9 @@ fn main() -> i32 {
         .err(_) => { return 1 }
         .ok(t) => {
             var owned = give t
-            task_request_cancel(&mut owned)
+            task_request_cancel(owned~)
             loop {
-                match task_poll_close(&mut owned) {
+                match task_poll_close(owned~) {
                     std.task.Poll.Pending() => { continue }
                     std.task.Poll.Ready(_) => { break }
                 }
@@ -342,20 +342,20 @@ fn main() -> i32 {
     expect_safe_reject(
         "transfer_worker_captures_borrowed_ref",
         r#"
-fn bad_transfer(r: &i32) -> i32 contract { resume(transfer); } {
+fn bad_transfer(r: i32^) -> i32 contract { resume(transfer); } {
     task_yield()
-    return *r
+    return r.*
 }
 
 fn main() -> i32 {
     let x = 7
-    match task_create(bad_transfer, &x) {
+    match task_create(bad_transfer, x^) {
         .err(_) => { return 1 }
         .ok(t) => {
             var owned = give t
-            task_request_cancel(&mut owned)
+            task_request_cancel(owned~)
             loop {
-                match task_poll_close(&mut owned) {
+                match task_poll_close(owned~) {
                     std.task.Poll.Pending() => { continue }
                     std.task.Poll.Ready(_) => { break }
                 }

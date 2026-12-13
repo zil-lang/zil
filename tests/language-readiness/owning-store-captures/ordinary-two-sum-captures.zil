@@ -13,7 +13,7 @@ fn dual_mutator()->impl FnMut()->u64 {
         left=Choice.Value(make(17u64))
         let old_right=right
         right=Choice.Value(make(19u64))
-        match old_left { Choice.Value(values)=>{return *store_at(values,0)} }
+        match old_left { Choice.Value(values)=>{return store_at(values,0).*} }
     }
 }
 fn result()->u64 {

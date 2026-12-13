@@ -11,7 +11,7 @@ extern "C" fn putchar(c: i32) -> i32;
 extern "C" fn zil_glibc_errno_exchange(next: i32) -> i32;
 
 trait Scorer {
-    fn score(self: &Self) -> i32;
+    fn score(self: Self^) -> i32;
 }
 
 struct Counter {
@@ -19,12 +19,12 @@ struct Counter {
 }
 
 impl Scorer for Counter {
-    fn score(self: &Self) -> i32 {
+    fn score(self: Self^) -> i32 {
         return self.base * 2
     }
 }
 
-fn eval_dyn(item: &OwnedDyn<dyn Scorer>) -> i32 {
+fn eval_dyn(item: OwnedDyn<dyn Scorer>^) -> i32 {
     return item.score()
 }
 
@@ -46,7 +46,7 @@ enum ErrKind {
     Bad;
 }
 
-fn maybe_compute(fail: bool) -> ErrKind!i32 {
+fn maybe_compute(fail: bool) -> i32!ErrKind {
     let t = Token { id: 4 }
     if fail {
         return ErrKind.Bad
@@ -57,7 +57,7 @@ fn maybe_compute(fail: bool) -> ErrKind!i32 {
 fn main() -> i32 {
     var s: i32 = 0
     match owned_dyn::<dyn Scorer>(Counter { base: 7 }) {
-        .ok(obj) => { s = eval_dyn(&obj) }
+        .ok(obj) => { s = eval_dyn(obj^) }
         .err(_) => { s = 0 }
     }
     let three: i32 = 3
@@ -104,7 +104,7 @@ extern "C" fn win64_obs_total() -> i32;
 extern "C" fn zil_glibc_errno_exchange(next: i32) -> i32;
 
 trait Value {
-    fn value(self: &Self) -> i32;
+    fn value(self: Self^) -> i32;
 }
 
 struct Boxed {
@@ -112,12 +112,12 @@ struct Boxed {
 }
 
 impl Value for Boxed {
-    fn value(self: &Self) -> i32 {
+    fn value(self: Self^) -> i32 {
         return self.n + 5
     }
 }
 
-fn read_dyn(v: &OwnedDyn<dyn Value>) -> i32 {
+fn read_dyn(v: OwnedDyn<dyn Value>^) -> i32 {
     return v.value()
 }
 
@@ -135,7 +135,7 @@ enum Fail {
     Boom;
 }
 
-fn scoped_cleanup(should_fail: bool) -> Fail!i32 {
+fn scoped_cleanup(should_fail: bool) -> i32!Fail {
     let a = DropTag { tag: 7 }
     if should_fail {
         return Fail.Boom
@@ -146,7 +146,7 @@ fn scoped_cleanup(should_fail: bool) -> Fail!i32 {
 fn main() -> i32 {
     var d: i32 = 0
     match owned_dyn::<dyn Value>(Boxed { n: 10 }) {
-        .ok(obj) => { d = read_dyn(&obj) }
+        .ok(obj) => { d = read_dyn(obj^) }
         .err(_) => { d = 0 }
     }
 
@@ -237,9 +237,9 @@ fn win64_concurrency_and_tasks_emit_win32_runtime_without_posix() {
     let concurrency_src = r#"
 fn worker(m: Mutex<i32>) -> i32 {
     var g = mutex_lock(m)
-    let p = mutex_value(&mut g)
-    *p = *p + 3
-    return *p
+    let p = mutex_value(g~)
+    p.* = p.* + 3
+    return p.*
 }
 
 fn task_body(x: i32) -> i32 {
@@ -261,7 +261,7 @@ fn main() -> i32 {
     match task_create(task_body, acc) {
         .ok(t) => {
             var handle = give t
-            match task_poll(&mut handle) {
+            match task_poll(handle~) {
                 .ok(p) => {
                     match p {
                         Poll.Pending() => {}
@@ -270,7 +270,7 @@ fn main() -> i32 {
                 }
                 .err(_) => {}
             }
-            match task_poll(&mut handle) {
+            match task_poll(handle~) {
                 .ok(p) => {
                     match p {
                         Poll.Pending() => {}

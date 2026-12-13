@@ -16,19 +16,19 @@ struct SockAddrIn {
 }
 
 extern "C" fn socket(domain: i32, sock_type: i32, protocol: i32) -> i32;
-extern "C" fn setsockopt(fd: i32, level: i32, optname: i32, optval: &i32, optlen: u32) -> i32
+extern "C" fn setsockopt(fd: i32, level: i32, optname: i32, optval: i32^, optlen: u32) -> i32
 contract { provides(noescape(optval)); effects(ffi); };
-extern "C" fn bind(fd: i32, addr: &SockAddrIn, addrlen: u32) -> i32
+extern "C" fn bind(fd: i32, addr: SockAddrIn^, addrlen: u32) -> i32
 contract { provides(noescape(addr)); effects(ffi); };
 extern "C" fn listen(fd: i32, backlog: i32) -> i32;
 extern "C" fn accept(fd: i32, addr: c_handle, addrlen: c_handle) -> i32;
-extern "C" fn connect(fd: i32, addr: &SockAddrIn, addrlen: u32) -> i32
+extern "C" fn connect(fd: i32, addr: SockAddrIn^, addrlen: u32) -> i32
 contract { provides(noescape(addr)); effects(ffi); };
-extern "C" fn getsockname(fd: i32, addr: &mut SockAddrIn, addrlen: &mut u32) -> i32
+extern "C" fn getsockname(fd: i32, addr: SockAddrIn~, addrlen: u32~) -> i32
 contract { provides(noescape(addr), noescape(addrlen)); effects(ffi); };
-extern "C" fn recv(fd: i32, buf: &mut u8, len: usize, flags: i32) -> i64
+extern "C" fn recv(fd: i32, buf: u8~, len: usize, flags: i32) -> i64
 contract { provides(noescape(buf)); effects(ffi); };
-extern "C" fn send(fd: i32, buf: &u8, len: usize, flags: i32) -> i64
+extern "C" fn send(fd: i32, buf: u8^, len: usize, flags: i32) -> i64
 contract { provides(noescape(buf)); effects(ffi); };
 extern "C" fn shutdown(fd: i32, how: i32) -> i32;
 extern "C" fn close(fd: i32) -> i32;
@@ -111,7 +111,7 @@ impl Drop for TcpStream {
     }
 }
 
-fn read_fd(fd: i32, buf: &mut [u8]) -> io.Error!i64 {
+fn read_fd(fd: i32, buf: [u8]~) -> i64!io.Error {
     if fd < 0 {
         return io.Error.Read
     }
@@ -123,7 +123,7 @@ fn read_fd(fd: i32, buf: &mut [u8]) -> io.Error!i64 {
     loop {
         unsafe {
             zil_glibc_errno_exchange(0)
-            count = recv(fd, &mut buf[0], usize(len), 0)
+            count = recv(fd, buf[0]~, usize(len), 0)
         }
         if count < 0 {
             var err: i32 = 0
@@ -142,7 +142,7 @@ fn read_fd(fd: i32, buf: &mut [u8]) -> io.Error!i64 {
     return count
 }
 
-fn write_fd(fd: i32, data: &[u8]) -> io.Error!i64 {
+fn write_fd(fd: i32, data: [u8]^) -> i64!io.Error {
     if fd < 0 {
         return io.Error.Write
     }
@@ -155,7 +155,7 @@ fn write_fd(fd: i32, data: &[u8]) -> io.Error!i64 {
         unsafe {
             zil_glibc_errno_exchange(0)
             // MSG_NOSIGNAL = 0x4000 (16384) on Linux x86_64 prevents SIGPIPE.
-            written = send(fd, &data[0], usize(len), 16384)
+            written = send(fd, data[0]^, usize(len), 16384)
         }
         if written < 0 {
             var err: i32 = 0
@@ -178,7 +178,7 @@ fn write_fd(fd: i32, data: &[u8]) -> io.Error!i64 {
 }
 
 impl TcpStream {
-    pub fn connect(addr: Ipv4Addr, port: i32) -> io.Error!TcpStream contract { result(create) } {
+    pub fn connect(addr: Ipv4Addr, port: i32) -> TcpStream!io.Error contract { result(create) } {
         if port < 0 || port > 65535 {
             return io.Error.InvalidPath
         }
@@ -190,7 +190,7 @@ impl TcpStream {
         }
         let sa = make_sockaddr_in(addr, port)
         var status: i32 = -1
-        unsafe { status = connect(fd, &sa, 16u32) }
+        unsafe { status = connect(fd, sa^, 16u32) }
         if status < 0 {
             unsafe { close(fd) }
             return io.Error.Open
@@ -198,7 +198,7 @@ impl TcpStream {
         return TcpStream { fd: fd }
     }
 
-    pub fn close(self: &mut TcpStream) -> io.Error!void {
+    pub fn close(self: TcpStream~) -> void!io.Error {
         if self.fd < 0 {
             return ()
         }
@@ -212,11 +212,11 @@ impl TcpStream {
         return ()
     }
 
-    pub fn read(self: &mut TcpStream, buf: &mut [u8]) -> io.Error!i64 {
+    pub fn read(self: TcpStream~, buf: [u8]~) -> i64!io.Error {
         return read_fd(self.fd, buf)
     }
 
-    pub fn read_to_end(self: &mut TcpStream, byte_limit: i64) -> io.Error!ByteBuffer contract { result(create) } {
+    pub fn read_to_end(self: TcpStream~, byte_limit: i64) -> ByteBuffer!io.Error contract { result(create) } {
         let fd = self.fd
         if fd < 0 {
             return io.Error.Read
@@ -227,7 +227,7 @@ impl TcpStream {
         let data = bytes_new()
         var chunk = empty_chunk()
         loop {
-            let count = read_fd(fd, &mut chunk[0..256])?
+            let count = read_fd(fd, chunk[0..256]~)!
             if count == 0 {
                 break
             }
@@ -266,11 +266,11 @@ impl TcpStream {
         return give data
     }
 
-    pub fn write(self: &mut TcpStream, data: &[u8]) -> io.Error!i64 {
+    pub fn write(self: TcpStream~, data: [u8]^) -> i64!io.Error {
         return write_fd(self.fd, data)
     }
 
-    pub fn write_all(self: &mut TcpStream, data: &[u8]) -> io.Error!void {
+    pub fn write_all(self: TcpStream~, data: [u8]^) -> void!io.Error {
         let fd = self.fd
         if fd < 0 {
             return io.Error.Write
@@ -278,13 +278,13 @@ impl TcpStream {
         let total = data.len()
         var at: i64 = 0
         while at < total {
-            let written = write_fd(fd, &data[at..total])?
+            let written = write_fd(fd, data[at..total]^)!
             at += written
         }
         return ()
     }
 
-    pub fn shutdown_write(self: &mut TcpStream) -> io.Error!void {
+    pub fn shutdown_write(self: TcpStream~) -> void!io.Error {
         if self.fd < 0 {
             return io.Error.Write
         }
@@ -311,7 +311,7 @@ impl Drop for TcpListener {
 }
 
 impl TcpListener {
-    pub fn bind(addr: Ipv4Addr, port: i32) -> io.Error!TcpListener contract { result(create) } {
+    pub fn bind(addr: Ipv4Addr, port: i32) -> TcpListener!io.Error contract { result(create) } {
         if port < 0 || port > 65535 {
             return io.Error.InvalidPath
         }
@@ -324,14 +324,14 @@ impl TcpListener {
         let reuse: i32 = 1
         var opt_status: i32 = -1
         // SOL_SOCKET = 1, SO_REUSEADDR = 2 on Linux x86_64
-        unsafe { opt_status = setsockopt(fd, 1, 2, &reuse, 4u32) }
+        unsafe { opt_status = setsockopt(fd, 1, 2, reuse^, 4u32) }
         if opt_status < 0 {
             unsafe { close(fd) }
             return io.Error.Open
         }
         let sa = make_sockaddr_in(addr, port)
         var bind_status: i32 = -1
-        unsafe { bind_status = bind(fd, &sa, 16u32) }
+        unsafe { bind_status = bind(fd, sa^, 16u32) }
         if bind_status < 0 {
             unsafe { close(fd) }
             return io.Error.Open
@@ -345,21 +345,21 @@ impl TcpListener {
         return TcpListener { fd: fd }
     }
 
-    pub fn local_port(self: &TcpListener) -> io.Error!i32 {
+    pub fn local_port(self: TcpListener^) -> i32!io.Error {
         if self.fd < 0 {
             return io.Error.Read
         }
         var sa = zero_sockaddr_in()
         var len: u32 = 16u32
         var status: i32 = -1
-        unsafe { status = getsockname(self.fd, &mut sa, &mut len) }
+        unsafe { status = getsockname(self.fd, sa~, len~) }
         if status < 0 || len < 4u32 {
             return io.Error.Read
         }
         return i32(sa.sin_port_hi) * 256 + i32(sa.sin_port_lo)
     }
 
-    pub fn accept(self: &TcpListener) -> io.Error!TcpStream contract { result(create) } {
+    pub fn accept(self: TcpListener^) -> TcpStream!io.Error contract { result(create) } {
         if self.fd < 0 {
             return io.Error.Open
         }
@@ -383,7 +383,7 @@ impl TcpListener {
         return TcpStream { fd: client_fd }
     }
 
-    pub fn close(self: &mut TcpListener) -> io.Error!void {
+    pub fn close(self: TcpListener~) -> void!io.Error {
         if self.fd < 0 {
             return ()
         }

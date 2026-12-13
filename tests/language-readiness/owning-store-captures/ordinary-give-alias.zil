@@ -9,5 +9,5 @@ fn result()->u64 {
     var parent=make()
     let alias=parent.values
     parent.values=give alias
-    return *store_at(parent.values,0)
+    return store_at(parent.values,0).*
 }

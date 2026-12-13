@@ -3,11 +3,11 @@ import leaf
 import product
 import transitions
 
-fn main() -> void!i32 {
+fn main() -> i32!void {
     let input = portable.read()
     if input < 48 || input > 55 { return 9 }
     let mode = input - 48
-    var root = product.wrap(product.middle(leaf.make(65, 8)?, leaf.make(66, 16)?, 73))
+    var root = product.wrap(product.middle(leaf.make(65, 8)!, leaf.make(66, 16)!, 73))
     var left_data = 65
     var left_mark = 65
     var left_capacity = i64(8)
@@ -19,7 +19,7 @@ fn main() -> void!i32 {
         root = transitions.take_refill(root)
         left_mark = 88
     } else if mode == 2 {
-        root.child = product.middle(leaf.make(67, 24)?, leaf.make(68, 32)?, 76)
+        root.child = product.middle(leaf.make(67, 24)!, leaf.make(68, 32)!, 76)
         left_data = 67
         left_mark = 67
         left_capacity = 24
@@ -27,7 +27,7 @@ fn main() -> void!i32 {
         right_capacity = 32
         base = 76
     } else if mode == 3 {
-        root.child = product.middle(leaf.make(67, 24)?, leaf.make(68, 32)?, portable.fail_tag()?)
+        root.child = product.middle(leaf.make(67, 24)!, leaf.make(68, 32)!, portable.fail_tag()!)
         return 8
     } else if mode == 4 {
         let middle = root.child
@@ -42,7 +42,7 @@ fn main() -> void!i32 {
         (root) = transitions.relay(root)
     } else if mode == 7 {
         var middle = root.child
-        middle.left = leaf.make(67, 24)?
+        middle.left = leaf.make(67, 24)!
         root.child = middle
         left_data = 67
         left_mark = 67

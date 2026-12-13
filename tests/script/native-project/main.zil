@@ -1,10 +1,10 @@
 import app
 import io
 import lifetime
-fn main() -> app.Fault!i32 {
+fn main() -> i32!app.Fault {
     let root = lifetime.token(90)
     io.emit(83)
-    let result = app.work(io.read())?
+    let result = app.work(io.read())!
     io.emit(69)
     return result
 }

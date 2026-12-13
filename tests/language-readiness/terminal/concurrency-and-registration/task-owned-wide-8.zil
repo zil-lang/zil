@@ -5,7 +5,7 @@ fn worker(give a0:Token,give a1:Token,give a2:Token,give a3:Token,give a4:Token,
     task_yield();
     return 0;
 }
-fn main()->std.task.TaskCreateError!i32{
+fn main()->i32!std.task.TaskCreateError{
     let a0=Token{code:0};
     let a1=Token{code:1};
     let a2=Token{code:2};
@@ -14,9 +14,9 @@ fn main()->std.task.TaskCreateError!i32{
     let a5=Token{code:5};
     let a6=Token{code:6};
     let a7=Token{code:7};
-    var task=task_create(worker,give a0,give a1,give a2,give a3,give a4,give a5,give a6,give a7)?;
-    task_poll(&mut task);
-    task_poll_close(&mut task);
+    var task=task_create(worker,give a0,give a1,give a2,give a3,give a4,give a5,give a6,give a7)!;
+    task_poll(task~);
+    task_poll_close(task~);
     task_finish_destroy(give task);
     return 0;
 }

@@ -14,16 +14,16 @@ fn finish(group: Group, extra: i32) -> i32 {
     io.emit(88)
     return group.count + extra - 3
 }
-fn prepare(stage: i32) -> events.Fault!i32 {
+fn prepare(stage: i32) -> i32!events.Fault {
     let outer = Token { code: 90 }
     let group = Group {
-        third: Token { code: 67 + events.prepare(stage, 0)? },
-        first: Token { code: 65 + events.prepare(stage, 1)? },
-        second: Token { code: 66 + events.prepare(stage, 2)? },
-        count: 3 + events.prepare(stage, 3)?
+        third: Token { code: 67 + events.prepare(stage, 0)! },
+        first: Token { code: 65 + events.prepare(stage, 1)! },
+        second: Token { code: 66 + events.prepare(stage, 2)! },
+        count: 3 + events.prepare(stage, 3)!
     }
     let moved = relay(group)
-    return finish(moved, events.prepare(stage, 4)?)
+    return finish(moved, events.prepare(stage, 4)!)
 }
 fn loops() -> i32 {
     for i in 0..3 {
@@ -37,7 +37,7 @@ fn loops() -> i32 {
     }
     return 0
 }
-fn main() -> events.Fault!i32 {
+fn main() -> i32!events.Fault {
     let command = io.read()
     if command == 108 { return loops() }
     return prepare(command - 48)

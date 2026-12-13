@@ -19,7 +19,7 @@ package Node { ticket:i64; value:i64; alive:bool; manages payload:ByteBuffer }
 struct Edge { from:i64; to:i64 }
 pub package Graph { manages nodes:Store<Node>; manages edges:Store<Edge>; manages locations:Store<i64>; next_ticket:i64; issued:i64 }
 
-pub fn with_capacity(node_capacity:i64,edge_capacity:i64,ticket_capacity:i64)->Error!Graph {
+pub fn with_capacity(node_capacity:i64,edge_capacity:i64,ticket_capacity:i64)->Graph!Error {
     if node_capacity<0 || edge_capacity<0 || ticket_capacity<0 {return Error.Capacity}
     let nodes:Store<Node>=store_new()
     let edges:Store<Edge>=store_new()
@@ -35,27 +35,27 @@ pub fn with_capacity(node_capacity:i64,edge_capacity:i64,ticket_capacity:i64)->E
     return Graph{nodes:give nodes,edges:give edges,locations:give locations,next_ticket:0,issued:0}
 }
 
-fn slot(graph:&Graph,key:NodeKey)->i64 {
+fn slot(graph:Graph^,key:NodeKey)->i64 {
     if key.ticket<0 || store_len(graph.locations)==0 {return -1}
-    let position=*store_at(graph.locations,key.ticket%store_len(graph.locations))
+    let position=store_at(graph.locations,key.ticket%store_len(graph.locations)).*
     if position<0 || position>=store_len(graph.nodes) {return -1}
     let node=store_at(graph.nodes,position)
     if !node.alive || node.ticket!=key.ticket {return -1}
     return position
 }
-pub fn contains(graph:&Graph,key:NodeKey)->bool {return slot(graph,key)>=0}
-pub fn get(graph:&Graph,key:NodeKey)->Option<NodeSnapshot> {
+pub fn contains(graph:Graph^,key:NodeKey)->bool {return slot(graph,key)>=0}
+pub fn get(graph:Graph^,key:NodeKey)->Option<NodeSnapshot> {
     let position=slot(graph,key)
     if position<0 {return Option.None}
     let node=store_at(graph.nodes,position)
     return Option.Some(NodeSnapshot{key:key,value:node.value})
 }
-pub fn physical_slot(graph:&Graph,key:NodeKey)->Option<i64> {
+pub fn physical_slot(graph:Graph^,key:NodeKey)->Option<i64> {
     let position=slot(graph,key)
     if position<0 {return Option.None}
     return Option.Some(position)
 }
-pub fn node_count(graph:&Graph)->i64 {
+pub fn node_count(graph:Graph^)->i64 {
     var count:i64=0
     var at:i64=0
     while at<store_len(graph.nodes) {
@@ -64,11 +64,11 @@ pub fn node_count(graph:&Graph)->i64 {
     }
     return count
 }
-pub fn issued_count(graph:&Graph)->i64 {return graph.issued}
+pub fn issued_count(graph:Graph^)->i64 {return graph.issued}
 // Bounded metadata count, independent of the number of past insertions.
-pub fn ticket_slots(graph:&Graph)->i64 {return store_len(graph.locations)}
+pub fn ticket_slots(graph:Graph^)->i64 {return store_len(graph.locations)}
 
-pub fn add_with_payload(graph:&mut Graph,value:i64,give payload:ByteBuffer)->AddError!NodeKey {
+pub fn add_with_payload(graph:Graph~,value:i64,give payload:ByteBuffer)->NodeKey!AddError {
     let count=store_len(graph.locations)
     if store_len(graph.nodes)>=store_capacity(graph.nodes) || count==0 || graph.issued==9223372036854775807 {
         return AddError{payload:give payload,reason:AddFailure.Capacity}
@@ -77,7 +77,7 @@ pub fn add_with_payload(graph:&mut Graph,value:i64,give payload:ByteBuffer)->Add
     var seen:i64=0
     while seen<count {
         if ticket==9223372036854775807 {return AddError{payload:give payload,reason:AddFailure.Capacity}}
-        if *store_at(graph.locations,ticket%count)<0 {break}
+        if store_at(graph.locations,ticket%count).*<0 {break}
         ticket+=1
         seen+=1
     }
@@ -95,7 +95,7 @@ pub fn add_with_payload(graph:&mut Graph,value:i64,give payload:ByteBuffer)->Add
     graph.issued+=1
     return NodeKey{ticket:ticket}
 }
-pub fn add(graph:&mut Graph,value:i64)->Error!NodeKey {
+pub fn add(graph:Graph~,value:i64)->NodeKey!Error {
     let payload=bytes_new()
     match add_with_payload(graph,value,give payload) {
         .err(failed)=>{
@@ -110,13 +110,13 @@ pub fn add(graph:&mut Graph,value:i64)->Error!NodeKey {
 pub fn recover_payload(failed:AddError)->ByteBuffer contract {result(give)} {
     return give failed.payload
 }
-pub fn payload_len(graph:&Graph,key:NodeKey)->Option<i64> {
+pub fn payload_len(graph:Graph^,key:NodeKey)->Option<i64> {
     let position=slot(graph,key)
     if position<0 {return Option.None}
     let node=store_at(graph.nodes,position)
     return Option::<i64>.Some(bytes_len(node.payload))
 }
-pub fn payload_byte(graph:&Graph,key:NodeKey,index:i64)->Option<u8> {
+pub fn payload_byte(graph:Graph^,key:NodeKey,index:i64)->Option<u8> {
     let position=slot(graph,key)
     if position<0 {return Option.None}
     let node=store_at(graph.nodes,position)
@@ -126,18 +126,18 @@ pub fn payload_byte(graph:&Graph,key:NodeKey,index:i64)->Option<u8> {
     return Option::<u8>.Some(value)
 }
 
-pub fn remove(graph:&mut Graph,key:NodeKey)->bool {
+pub fn remove(graph:Graph~,key:NodeKey)->bool {
     let position=slot(graph,key)
     if position<0 {return false}
     let place=store_at_mut(graph.locations,key.ticket%store_len(graph.locations))
-    *place=-1
+    place.*=-1
     let node=store_at_mut(graph.nodes,position)
     node.alive=false
     return true
 }
 
 // Explicit O(nodes) compaction. No address into a Store may remain live here.
-pub fn collect(graph:&mut Graph)->Error!i64 {
+pub fn collect(graph:Graph~)->i64!Error {
     let length=store_len(graph.nodes)
     let scratch:Store<Node>=store_new()
     if !store_reserve(scratch,length) {return Error.Allocation}
@@ -176,26 +176,26 @@ pub fn collect(graph:&mut Graph)->Error!i64 {
     // a live last edge may move into the removed edge's old position.
     var edge_at:i64=0
     while edge_at<store_len(graph.edges) {
-        let raw=*store_at(graph.edges,edge_at)
+        let raw=store_at(graph.edges,edge_at).*
         let from=NodeKey{ticket:raw.from}
         let to=NodeKey{ticket:raw.to}
         if contains(graph,from) && contains(graph,to) {edge_at+=1}
         else {
             match store_pop(graph.edges) {
                 .err(_)=>{return Error.Invalid},
-                .ok(last)=>{if edge_at<store_len(graph.edges) {let place=store_at_mut(graph.edges,edge_at);*place=last}}
+                .ok(last)=>{if edge_at<store_len(graph.edges) {let place=store_at_mut(graph.edges,edge_at);place.*=last}}
             }
         }
     }
     return removed
 }
-fn ticket_at(graph:&Graph,position:i64)->i64 {return store_at(graph.nodes,position).ticket}
-fn set_location(graph:&mut Graph,ticket:i64,position:i64) {
+fn ticket_at(graph:Graph^,position:i64)->i64 {return store_at(graph.nodes,position).ticket}
+fn set_location(graph:Graph~,ticket:i64,position:i64) {
     let place=store_at_mut(graph.locations,ticket%store_len(graph.locations))
-    *place=position
+    place.*=position
 }
 
-pub fn link(graph:&mut Graph,from:NodeKey,to:NodeKey)->Error!i64 {
+pub fn link(graph:Graph~,from:NodeKey,to:NodeKey)->i64!Error {
     if !contains(graph,from) || !contains(graph,to) {return Error.Invalid}
     if store_len(graph.edges)>=store_capacity(graph.edges) {return Error.Capacity}
     let index=store_len(graph.edges)
@@ -205,15 +205,15 @@ pub fn link(graph:&mut Graph,from:NodeKey,to:NodeKey)->Error!i64 {
     }
     return index
 }
-pub fn edge(graph:&Graph,index:i64)->Option<EdgeSnapshot> {
+pub fn edge(graph:Graph^,index:i64)->Option<EdgeSnapshot> {
     if index<0 || index>=store_len(graph.edges) {return Option.None}
-    let raw=*store_at(graph.edges,index)
+    let raw=store_at(graph.edges,index).*
     let from=NodeKey{ticket:raw.from}
     let to=NodeKey{ticket:raw.to}
     if !contains(graph,from) || !contains(graph,to) {return Option.None}
     return Option.Some(EdgeSnapshot{from:from,to:to})
 }
-pub fn edge_count(graph:&Graph)->i64 {
+pub fn edge_count(graph:Graph^)->i64 {
     var count:i64=0
     var at:i64=0
     while at<store_len(graph.edges) {
@@ -228,7 +228,7 @@ pub fn edge_count(graph:&Graph)->i64 {
 
 // Transfer the actual owned payload. Suffix preparation can fail before any
 // mutation; success invalidates the key and updates all moved physical slots.
-pub fn take_payload(graph:&mut Graph,key:NodeKey)->Error!ByteBuffer contract {result(give)} {
+pub fn take_payload(graph:Graph~,key:NodeKey)->ByteBuffer!Error contract {result(give)} {
     let position=slot(graph,key)
     if position<0 {return Error.Invalid}
     match store.remove::<Node>(graph.nodes,position) {
@@ -249,11 +249,11 @@ pub fn take_payload(graph:&mut Graph,key:NodeKey)->Error!ByteBuffer contract {re
 }
 // Drop all remaining physical nodes and edges without allocating. Metadata,
 // backing capacities and the monotonic ticket counter survive for reuse.
-pub fn clear(graph:&mut Graph)->i64 {
+pub fn clear(graph:Graph~)->i64 {
     let count=node_count(graph)
     while store_len(graph.nodes)>0 {store_pop(graph.nodes)}
     while store_len(graph.edges)>0 {store_pop(graph.edges)}
     var at:i64=0
-    while at<store_len(graph.locations) {let place=store_at_mut(graph.locations,at);*place=-1;at+=1}
+    while at<store_len(graph.locations) {let place=store_at_mut(graph.locations,at);place.*=-1;at+=1}
     return count
 }

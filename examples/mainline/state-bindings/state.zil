@@ -10,7 +10,7 @@ pub package State<T,F,G> {
     tag: T
 }
 
-pub fn pack<T: Copy, F: FnMut(&mut [u8]) -> i32, G: FnOnce() -> i32>(
+pub fn pack<T: Copy, F: FnMut([u8]~) -> i32, G: FnOnce() -> i32>(
     active: F, once: G, tag: T, marker: i32
 ) -> State<T,F,G> {
     return State::<T,F,G> {
@@ -18,8 +18,8 @@ pub fn pack<T: Copy, F: FnMut(&mut [u8]) -> i32, G: FnOnce() -> i32>(
     }
 }
 
-pub fn invoke<F: FnMut(&mut [u8]) -> i32>(
-    callback: &mut F, values: &mut [u8], expected: i32
+pub fn invoke<F: FnMut([u8]~) -> i32>(
+    callback: F~, values: [u8]~, expected: i32
 ) -> i32 {
     let result = callback(values)
     if result < 0 { return 1 }
@@ -27,8 +27,8 @@ pub fn invoke<F: FnMut(&mut [u8]) -> i32>(
     return 0
 }
 
-pub fn finish<T: Copy, F: FnMut(&mut [u8]) -> i32, G: FnOnce() -> i32>(
-    state: State<T,F,G>, values: &mut [u8], expected: i32
+pub fn finish<T: Copy, F: FnMut([u8]~) -> i32, G: FnOnce() -> i32>(
+    state: State<T,F,G>, values: [u8]~, expected: i32
 ) -> (i32, T) {
     let tag = state.tag
     var last = state
