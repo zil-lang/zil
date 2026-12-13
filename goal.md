@@ -1,13 +1,37 @@
 # ZIL 语言功能全景与 Alpha 路线图（Goal）
 
-> 更新：2026-11-26（Asia/Shanghai） · 沿用全仓统一的 **`G1`–`G10` 功能域编号**（直接对齐历史提交、PR、规范与 `validation/language-release-gates.json` 的 12 个基础能力门，不再引入第二套编号），采用「总览索引 → 分域已完成/待完成明细 → 8 类日常程序综合验收 → 非 Alpha 阻断专项」结构。
+> 更新：2026-12-13 · **ZIL 2.0 重构专项已启动**（基于权威快照 `research/formal-verification@9ce91a95ee67`：`zil_scope.md v0.14` + `zil_async.md v0.10` + `v0.9/zil-check.md`）；历史 `G1`–`G10`（ZIL-LANG-1.5 Alpha）记录保留于下方供基线对照。
 >
-> 规范权威：[`_zil_design.md`](https://github.com/zil-lang/zil/blob/main/_zil_design.md) · [`docs/guide/supported-language.md`](https://github.com/zil-lang/zil/blob/main/docs/guide/supported-language.md) · [`validation/language-release-gates.json`](https://github.com/zil-lang/zil/blob/main/validation/language-release-gates.json) · [`validation/language-alpha-profile.json`](https://github.com/zil-lang/zil/blob/main/validation/language-alpha-profile.json) · [`validation/product-gates.json`](https://github.com/zil-lang/zil/blob/main/validation/product-gates.json)  
-> 协作规则：[工作流规则](workflow.md) · [源码与恢复参考](README.md) · [分支与备份规则](AGENTS.md) · 历史快照：[`goal@e8faf57b2`](https://github.com/zil-lang/zil/blob/e8faf57b2/goal.md)
+> 规范权威：[`research/formal-verification@9ce91a95ee67`](https://github.com/zil-lang/zil/tree/9ce91a95ee67b9ce1cb2d12e327da2c83a2c46c6)（只读） · [`_zil_design.md`](https://github.com/zil-lang/zil/blob/main/_zil_design.md) · [`docs/guide/supported-language.md`](https://github.com/zil-lang/zil/blob/main/docs/guide/supported-language.md) · [`validation/product-gates.json`](https://github.com/zil-lang/zil/blob/main/validation/product-gates.json)
+> 协作规则：[工作流规则](workflow.md) · [阶段 0 盘点与基线明细](records/zil2-refactor-stage0-audit.md) · [源码与恢复参考](README.md) · [分支与备份规则](AGENTS.md)
 
 ---
 
-## 0. 执行摘要与已完成合入总表
+## ZIL 2.0 重构总看板（阶段 0–5）
+
+状态图例：`✅ 已合入 main`｜`🔄 进行中`｜`⏳ 待开工`｜`🔴 阻断/待规范澄清`。
+
+| 任务 | 阶段 | 功能链分支 | 核心范围与对应条款 | 当前态 | PR / SHA / 证据 |
+| --- | --- | --- | --- | --- | --- |
+| **Stage 0 盘点与基线** | 0 | `goal`（不改 `main`） | 第 5 节全量映射（2,239 `.zil` + 15 crate）、测试数（637 = 634 pass + 3 `3a66763` 既发回归）、云端 Rust 性能基线（`#46212093682`）、功能链拆解 | ✅ 已完成 | [stage0-audit](records/zil2-refactor-stage0-audit.md) |
+| **R0 主线 CI 止血** | 0.5 | `fix/baseline-ci-llvm-api` | 修复 `main@c8e7462` 上 `3a66763` 引入的双回归：`zil-llvm-api` 参数属性（`nocapture`/`noalias` 基础）与 `calloc`/`realloc`/`free` `nobuiltin`（恢复 3 项 O2 OOM/零泄漏测试） | 🔄 进行中 | — |
+| **R1A 具名节点与单一对照表** | 1 | `feat/named-ast-syntax-table` | `zil-syntax` 单一写法↔节点表、规范 §2.5/异步 §2 具名 AST 节点、表驱动 AST 打印器、删 `with x =`、`check-architecture.mjs` 禁止下游运算符字面量匹配、`zil fix` 解析器迁移引擎 | ⏳ 待开工 | — |
+| **R1B 符号终态、链式与裸指针、全仓迁移** | 1 | `feat/zil2-surface-syntax-and-chaining` | 切至 2.0 终态语法（`give` 暂留）；`T!E`（成功在前）+ `.ok`/`.err`；`!`/`?.`/`?[`/`??`/`??=` 与 `T^&`/`T~&`/`.^&`/`.~&`/`unsafe` 解引用与 FFI 全链双后端原生；保留 trait 统一为 `Send`/`Share` + 新增 `Linear`/`StableAddr`/`SyncOnly`；`#name { ... }`；`zil fix` 迁移全仓 `.zil`/测试/文档/示例；旧拼写报错提示；合入 `spec/syntax.md` | ⏳ 待开工 | — |
+| **R2A 安全律、路径与字段摘要** | 2 | `feat/scope-safety-law-and-summaries` | `zil-check.md` B1–B2：CFG/存活区间、规范路径、安全律、不相交证明（`a != b`/`i != j`/字段）、包内 SCC 字段摘要、`with @p`/`with self` 合同、`StableAddr` 兄弟借用、`swap`/`replace`/`take` | ⏳ 待开工 | — |
+| **R2B 域身份、安置、紧凑域与 Pool** | 2 | `feat/scope-identity-placement-compact` | `zil_scope §3, §5, §6.2, §7, §8.1, §8.3`：流敏感域身份 $\rho$、`x@p`/`try_place`、`struct @S`、紧凑域 `: u32/: u16`、`<@s>`、§6.2 省略 `@`、分段 bump/帧内槽/紧凑偏移双后端代码生成、`Pool<T>`/`Key<@p>` | ⏳ 待开工 | — |
+| **R2C 并入块、线性类型与跨线程** | 2 | `feat/scope-merge-linear-threads` | `zil-check.md` B3.1–B3.3（`§5.1, §8.2, §9`）：`@g { ... }` 暂存/交出/撤销/并行子段、`Linear`/`?Linear`/`abandon`/`for` `close`、跨线程 `Send`/`Share` 与 `impl !Send`/`impl !Share` | ⏳ 待开工 | — |
+| **R2D 跨包有效签名、TBAA/noalias 与全量判例** | 2 | `feat/scope-cross-pkg-tbaa-conformance` | `zil-check.md` B3.4（`§7.3, §11.1, §12`）：跨包有效签名与兼容、`_` 可见性分区、§11.1 TBAA/noalias（核对 v0.14 README 两项待复核）、移植 §12 与 formal v0.9 全部判例、合入 `spec/scope.md` | ⏳ 待开工 | — |
+| **R3A 标准库与日常应用 2.0 迁移** | 3 | `feat/stdlib-and-apps-zil2-migration` | 重写 `lib/std/`（`Vec<T>`、`Pool<T>`、`Vec<u8>` 等）、8 类日常应用、示例与测试 | ⏳ 待开工 | — |
+| **R3B 旧概念退出与复用逻辑改名接入** | 3 | `refactor/retire-legacy-ownership` | 改名接入可复用分析逻辑；删除第 5 节旧机制（除异步）及 `give`/`Give`；重写 `_zil_design.md` §1.2；附零引用脚本证明；验证相对 Rust 基线性能不退化 | ⏳ 待开工 | — |
+| **R4A 无栈非染色异步（宿主路径）** | 4 | `feat/stackless-async-host` | `zil_async §1–§9, §10.1–§10.2, §10.5, §11–§12`：挂起推导与有效签名、直接/可恢复双 ABI、稳定帧、`go`/`select`/`sync`/`with sync`、`SyncOnly`、自动固定、域退出等待/取消/静止、`for` 自动 `close`、标准库异步原语、删除旧异步、合入 `spec/async.md` | ⏳ 待开工 | — |
+| **R4B 容量、预留、裸机与零堆** | 4 | `feat/async-capacity-baremetal` | `zil_async §4.5–§4.6, §10.3–§10.4`：`task.try_reserve`/`start`、有界任务组容量归还、裸机/零堆/容量耗尽核验与 RAM 报告，零宿主路径成本（§10.2） | ⏳ 待开工 | — |
+| **R5 产品门与 2.0-alpha** | 5 | `release/zil-lang-2.0-alpha` | Rust 对照基准、8 类日常应用 Linux & Windows 双后端、`validation/product-gates.json` 全过、`_zil_design.md` 升为 `ZIL-LANG-2.0` | ⏳ 待开工 | — |
+
+**共存期限登记**：Stage 2（域模型核心）与 Stage 3（旧概念退出）之间的短暂共存期限仅限于 `R2A`–`R3B` 窗口，必须在 `R3B` 合入 `main` 时完全清零（零兼容层残留）。
+
+---
+
+## 0. 历史执行摘要与已完成合入总表（ZIL-LANG-1.5 Alpha 基线）
 
 - **最新统一双平台 Pre-release（Linux x86_64 & Windows x64 同提交签发）**：[**`v1.0.0-alpha.2`**](https://github.com/zil-lang/zil/releases/tag/v1.0.0-alpha.2)（严格绑定同一提交 `main@4b1bbf8` / `4b1bbf892f1f35824d2bea60343e6803ecb959d6`，树哈希 `c0ed0789def464dafcb64f7c8d5e77fa49383191`，`--prerelease --latest=false`，共 10 份无冲突平台后缀资产）：
   - **同提交 Linux 12+8 全门冻结验收**（[`alpha-acceptance.yml` #45795233795](https://github.com/zil-lang/zil/actions/runs/45795233795)，6m18s 全绿）：Native API State/Store `16/128/56` ✅、Fixed Projects `21/21`（`152/152 required` / `196 historical`，`44 archival`）✅、Roam `42/42` ✅、Roam `24/24` ✅、**Everyday Apps `8/8`（16 项双后端测试）** ✅、**Basic-Language Capabilities `12/12`（双后端测试）** ✅。
