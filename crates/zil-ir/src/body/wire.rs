@@ -6,7 +6,7 @@
 
 use super::cert::{
     BlockInvariant, Certificate, FlagClaim, FunctionCertificate, InitClaim, LoanClaim, LoanOrigin,
-    PlaceInit, TagClaim, VariantClaim,
+    NeqClaim, PlaceInit, TagClaim, VariantClaim,
 };
 use super::ids::{
     AdtId, ArgsId, BlockId, ClosureId, ConstId, DynId, FieldIdx, FnId, ForeignId, Local, RegionVid,
@@ -1172,6 +1172,11 @@ fn encode_inst(w: &mut Writer, i: &Instruction) {
         }
         InstructionKind::UnsafeEnter => w.u8(8),
         InstructionKind::UnsafeExit => w.u8(9),
+        InstructionKind::Swap { left, right } => {
+            w.u8(10);
+            encode_place(w, left);
+            encode_place(w, right);
+        }
     }
     encode_span(w, i.span);
 }
@@ -1210,6 +1215,10 @@ fn decode_inst(r: &mut Reader<'_>) -> Result<Instruction, WireError> {
         },
         8 => InstructionKind::UnsafeEnter,
         9 => InstructionKind::UnsafeExit,
+        10 => InstructionKind::Swap {
+            left: decode_place(r)?,
+            right: decode_place(r)?,
+        },
         t => return Err(WireError::InvalidTag("InstructionKind", t)),
     };
     let span = decode_span(r)?;
@@ -1660,6 +1669,17 @@ fn decode_function(r: &mut Reader<'_>) -> Result<Function, WireError> {
             })
         }
         10 => Ok(StateContractClause::AllowsRollback { param: r.u32()? }),
+        11 => Ok(StateContractClause::ReceiverFieldsBounded),
+        12 => Ok(StateContractClause::ReceiverFieldAccess {
+            field: FieldIdx(r.u32()?),
+            write: r.bool()?,
+        }),
+        13 => Ok(StateContractClause::ExportedReceiverWhole),
+        14 => Ok(StateContractClause::ScopeAccess {
+            scope_region: r.u32()?,
+            write: r.bool()?,
+            place: r.bool()?,
+        }),
         t => Err(WireError::InvalidTag("StateContractClause", t)),
     })?;
     let param_count = r.u32()?;
@@ -1805,6 +1825,10 @@ fn encode_fn_cert(w: &mut Writer, c: &FunctionCertificate) {
                 }
             }
         });
+        w.vec(&inv.neq, |w, n| {
+            w.u32(n.left.0);
+            w.u32(n.right.0);
+        });
     });
 }
 fn decode_fn_cert(r: &mut Reader<'_>) -> Result<FunctionCertificate, WireError> {
@@ -1852,6 +1876,12 @@ fn decode_fn_cert(r: &mut Reader<'_>) -> Result<FunctionCertificate, WireError> 
             };
             Ok(LoanClaim { holder, origin })
         })?;
+        let neq = r.vec(|r| {
+            Ok(NeqClaim {
+                left: Local(r.u32()?),
+                right: Local(r.u32()?),
+            })
+        })?;
         Ok(BlockInvariant {
             block,
             init,
@@ -1859,6 +1889,7 @@ fn decode_fn_cert(r: &mut Reader<'_>) -> Result<FunctionCertificate, WireError> 
             tags,
             flags,
             loans,
+            neq,
         })
     })?;
     Ok(FunctionCertificate {
@@ -2096,6 +2127,27 @@ fn encode_state_contract_clause(w: &mut Writer, c: &StateContractClause) {
         StateContractClause::AllowsRollback { param } => {
             w.u8(10);
             w.u32(param);
+        }
+        StateContractClause::ReceiverFieldsBounded => {
+            w.u8(11);
+        }
+        StateContractClause::ReceiverFieldAccess { field, write } => {
+            w.u8(12);
+            w.u32(field.0);
+            w.bool(write);
+        }
+        StateContractClause::ExportedReceiverWhole => {
+            w.u8(13);
+        }
+        StateContractClause::ScopeAccess {
+            scope_region,
+            write,
+            place,
+        } => {
+            w.u8(14);
+            w.u32(scope_region);
+            w.bool(write);
+            w.bool(place);
         }
     }
 }

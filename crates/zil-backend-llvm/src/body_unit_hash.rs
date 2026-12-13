@@ -841,6 +841,11 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
                     self.hash_operand(value);
                     self.u32(old.0);
                 }
+                InstructionKind::Swap { left, right } => {
+                    self.tag(b"IS");
+                    self.hash_place(left);
+                    self.hash_place(right);
+                }
                 InstructionKind::StorageLive(l) => {
                     self.tag(b"SL");
                     self.u32(l.0);

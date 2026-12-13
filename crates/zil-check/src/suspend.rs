@@ -294,6 +294,7 @@ pub(crate) fn check_suspend_effects(
                         | InstructionKind::UnsafeExit => {}
                         InstructionKind::Assign { .. }
                         | InstructionKind::Replace { .. }
+                        | InstructionKind::Swap { .. }
                         | InstructionKind::RegisterDefer { .. } => {
                             if inst.kind.accesses().iter().any(|a| a.place.root == s_root) {
                                 return Err(fail(

@@ -6,7 +6,7 @@
 
 use zil_ir::body::{
     BlockId, BlockInvariant, Body, Certificate, FlagClaim, FnId, FunctionCertificate, InitClaim,
-    LoanClaim, Local, Module, OpLocation, PlaceInit, Sigs, TagClaim, VariantClaim,
+    LoanClaim, Local, Module, NeqClaim, OpLocation, PlaceInit, Sigs, TagClaim, VariantClaim,
 };
 use zil_semantics::{BitSet, Kernel, State, Violation};
 
@@ -92,6 +92,24 @@ pub fn solve_module_with_prebuilt_and_cache(
     }
     let fn_sigs = module.fn_sigs();
     let return_summaries = zil_semantics::compute_return_summaries(module);
+    if let Err((function, _field, _write)) =
+        zil_semantics::verify_receiver_contracts(module, &return_summaries)
+    {
+        return Err(vec![SolveError::Violation {
+            function,
+            violation: Violation {
+                at: OpLocation {
+                    block: BlockId(0),
+                    instruction: None,
+                },
+                kind: zil_semantics::ViolationKind::Constraint(
+                    zil_ir::body::ConstraintError::Operator {
+                        reason: "function body violates declared `with self{...}` field contract",
+                    },
+                ),
+            },
+        }]);
+    }
     let sigs = Sigs {
         functions: &fn_sigs,
         foreigns: &module.foreigns,
@@ -488,6 +506,14 @@ pub fn invariant(kernel: &Kernel<'_>, block: BlockId, state: &State) -> BlockInv
                     holder,
                     origin: kernel.loans.origin(id),
                 })
+            })
+            .collect(),
+        neq: state
+            .neq
+            .iter()
+            .map(|((left, right), _)| NeqClaim {
+                left: *left,
+                right: *right,
             })
             .collect(),
     }

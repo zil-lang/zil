@@ -1968,6 +1968,10 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
                         value: self.remap_operand(value)?,
                         old: *old,
                     },
+                    InstructionKind::Swap { left, right } => InstructionKind::Swap {
+                        left: self.remap_place(left)?,
+                        right: self.remap_place(right)?,
+                    },
                     InstructionKind::StorageLive(l) => InstructionKind::StorageLive(*l),
                     InstructionKind::StorageDead(l) => InstructionKind::StorageDead(*l),
                     InstructionKind::ScopeEnter(s) => InstructionKind::ScopeEnter(*s),
@@ -2147,6 +2151,7 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
                 tags,
                 flags,
                 loans: inv.loans.clone(),
+                neq: inv.neq.clone(),
             });
         }
         Some(FunctionCertificate {

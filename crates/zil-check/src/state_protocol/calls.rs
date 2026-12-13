@@ -350,7 +350,11 @@ impl ProtocolVerifier<'_> {
                         match *c {
                             StateContractClause::RequiresState { .. }
                             | StateContractClause::RequiresApart { .. }
-                            | StateContractClause::InvalidationUpperBound => {}
+                            | StateContractClause::InvalidationUpperBound
+                            | StateContractClause::ReceiverFieldsBounded
+                            | StateContractClause::ReceiverFieldAccess { .. }
+                            | StateContractClause::ExportedReceiverWhole
+                            | StateContractClause::ScopeAccess { .. } => {}
                             StateContractClause::Invalidates { param, path } => {
                                 callee_invalidated_targets.push((param as usize, path));
                                 if let Some(Operand::Copy(p) | Operand::Move(p)) =
@@ -1247,7 +1251,11 @@ impl ProtocolVerifier<'_> {
                     | StateContractClause::ProvidesOnErr { .. }
                     | StateContractClause::InvalidationUpperBound
                     | StateContractClause::Invalidates { .. }
-                    | StateContractClause::AllowsRollback { .. } => {}
+                    | StateContractClause::AllowsRollback { .. }
+                    | StateContractClause::ReceiverFieldsBounded
+                    | StateContractClause::ReceiverFieldAccess { .. }
+                    | StateContractClause::ExportedReceiverWhole
+                    | StateContractClause::ScopeAccess { .. } => {}
                 }
             }
             // 2. Apply postconditions & projection-scoped invalidation upper bounds.
@@ -1261,7 +1269,11 @@ impl ProtocolVerifier<'_> {
                 match *c {
                     StateContractClause::RequiresState { .. }
                     | StateContractClause::RequiresApart { .. }
-                    | StateContractClause::InvalidationUpperBound => {}
+                    | StateContractClause::InvalidationUpperBound
+                    | StateContractClause::ReceiverFieldsBounded
+                    | StateContractClause::ReceiverFieldAccess { .. }
+                    | StateContractClause::ExportedReceiverWhole
+                    | StateContractClause::ScopeAccess { .. } => {}
                     StateContractClause::Invalidates { param, path } => {
                         callee_invalidated_targets.push((param as usize, path));
                         if let Some(Operand::Copy(p) | Operand::Move(p)) = args.get(param as usize)

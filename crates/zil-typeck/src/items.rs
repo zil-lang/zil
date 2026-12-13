@@ -1750,12 +1750,14 @@ pub fn collect_program<'a>(
     }
     check_supertrait_cycles(&items.traits, diags);
     let mut adt_method_asts: Vec<(ModIdx, AdtRef, &'a ast::Aggregate)> = Vec::new();
+    let mut agg_field_asts: Vec<(AdtRef, &'a ast::Aggregate)> = Vec::new();
     for (mid, item) in adt_asts {
         let adt_ref = AdtRef(items.adts.len() as u32);
-        if let AdtAst::Aggregate(agg, _) = item
-            && !agg.methods.is_empty()
-        {
-            adt_method_asts.push((mid, adt_ref, agg));
+        if let AdtAst::Aggregate(agg, _) = item {
+            agg_field_asts.push((adt_ref, agg));
+            if !agg.methods.is_empty() {
+                adt_method_asts.push((mid, adt_ref, agg));
+            }
         }
         let decl = collect_adt(
             mid,
@@ -1768,6 +1770,7 @@ pub fn collect_program<'a>(
         );
         items.adts.push(decl);
     }
+    validate_sibling_field_borrows(&agg_field_asts, &items.adts, types, diags);
     for (fi, (mid, f)) in fn_asts.into_iter().enumerate() {
         let decl = collect_fn(
             mid,
@@ -2958,6 +2961,17 @@ fn collect_adt_methods<'a>(
                     None => types.unit(),
                 };
                 let has_self = f.params.first().is_some_and(|p| p.name == "self");
+                let mut state_contracts = Vec::new();
+                resolve_with_contract(
+                    f.with_contract.as_ref(),
+                    member.public,
+                    &params,
+                    &combined_lifetimes,
+                    &items.adts,
+                    types,
+                    &mut state_contracts,
+                    diags,
+                );
                 items.fns.push(FnDecl {
                     module: mid,
                     name: format!("{adt_name}::{}", f.name),
@@ -2968,7 +2982,7 @@ fn collect_adt_methods<'a>(
                     self_ty: Some(self_ty),
                     role: FnRoleSpec::Normal,
                     resume_mode: zil_ir::body::ResumeMode::Local,
-                    state_contracts: Vec::new(),
+                    state_contracts,
                     ast: f,
                 });
                 items.adts[adt_ref.0 as usize]
@@ -3503,6 +3517,348 @@ fn parse_fn_contracts(
     )
 }
 
+/// Whether `ty` implements the built-in `StableAddr` contract (`zil_scope.md §6.1`):
+/// moving the owner does not move the borrowed heap/indirect payload, and
+/// shared borrows observe a stable address.
+pub(crate) fn is_stable_addr(ty: Ty, types: &Types, adts: &[AdtDecl]) -> bool {
+    match types.data(ty) {
+        TyData::Opaque(OpaqueKind::ByteBuffer | OpaqueKind::OwnedStore(_)) => true,
+        TyData::OwnedDyn { .. } => true,
+        TyData::Managed(inner) | TyData::Desc(inner) => is_stable_addr(*inner, types, adts),
+        TyData::Adt { adt, .. } => {
+            if let Some(decl) = adts.get(adt.0 as usize) {
+                let name = decl.name.as_str();
+                name == "String"
+                    || name.ends_with(".String")
+                    || name == "Vec"
+                    || name.ends_with(".Vec")
+                    || name == "Box"
+                    || name.ends_with(".Box")
+            } else {
+                false
+            }
+        }
+        TyData::Unit
+        | TyData::Type
+        | TyData::ConstParam(_)
+        | TyData::ConstU32(_)
+        | TyData::Bool
+        | TyData::Never
+        | TyData::Int(_)
+        | TyData::Float(_)
+        | TyData::Tuple(_)
+        | TyData::Array { .. }
+        | TyData::Slice(_)
+        | TyData::Ref { .. }
+        | TyData::RawPtr { .. }
+        | TyData::ErrorUnion { .. }
+        | TyData::Union(_)
+        | TyData::FnPtr { .. }
+        | TyData::Closure { .. }
+        | TyData::ImplCallable { .. }
+        | TyData::Dyn { .. }
+        | TyData::Param(_)
+        | TyData::SelfParam
+        | TyData::Assoc { .. }
+        | TyData::ArrayConst { .. }
+        | TyData::Opaque(_)
+        | TyData::Var(_)
+        | TyData::Error => false,
+    }
+}
+
+fn collect_ref_sources_in_type<'a>(t: &'a ast::TypeRef, out: &mut Vec<(&'a str, Span)>) {
+    fn collect_source<'a>(src: &'a ast::SourceRef, span: Span, out: &mut Vec<(&'a str, Span)>) {
+        match src {
+            ast::SourceRef::Path(path) => {
+                if let Some(first) = path.first() {
+                    out.push((first.as_str(), span));
+                }
+            }
+            ast::SourceRef::Set(items) => {
+                for item in items {
+                    collect_source(item, span, out);
+                }
+            }
+        }
+    }
+    match &t.kind {
+        ast::TypeKind::Ref { ty, source, .. } => {
+            if let Some(src) = source {
+                collect_source(src, t.span, out);
+            }
+            collect_ref_sources_in_type(ty, out);
+        }
+        ast::TypeKind::Named { args, .. } | ast::TypeKind::Dyn { args, .. } => {
+            for arg in args {
+                if let ast::GenericArg::Type(ty) = arg {
+                    collect_ref_sources_in_type(ty, out);
+                }
+            }
+        }
+        ast::TypeKind::ScopePtr { ty, .. }
+        | ast::TypeKind::RawPtr { ty, .. }
+        | ast::TypeKind::Group(ty)
+        | ast::TypeKind::Optional { ty }
+        | ast::TypeKind::ForScope { ty, .. }
+        | ast::TypeKind::Array { element: ty, .. } => collect_ref_sources_in_type(ty, out),
+        ast::TypeKind::Tuple(tys) | ast::TypeKind::Union(tys) | ast::TypeKind::Impl(tys) => {
+            for ty in tys {
+                collect_ref_sources_in_type(ty, out);
+            }
+        }
+        ast::TypeKind::ErrorUnion { ok, err } => {
+            collect_ref_sources_in_type(ok, out);
+            collect_ref_sources_in_type(err, out);
+        }
+        ast::TypeKind::Function { params, result, .. }
+        | ast::TypeKind::ForeignFunction { params, result, .. } => {
+            for p in params {
+                collect_ref_sources_in_type(p, out);
+            }
+            collect_ref_sources_in_type(result, out);
+        }
+        ast::TypeKind::MetaEval(_) | ast::TypeKind::MetaSplice(_) | ast::TypeKind::MetaBlock(_) => {
+        }
+    }
+}
+
+/// Validates sibling-field borrow sources (`struct S { buf: ..., v: u8^buf }`,
+/// `zil_scope.md §6.1, §12 L550`): any sibling field referenced as a borrow
+/// source must implement `StableAddr` and cannot be the same field.
+fn validate_sibling_field_borrows(
+    agg_asts: &[(AdtRef, &ast::Aggregate)],
+    adts: &[AdtDecl],
+    types: &Types,
+    diags: &mut Vec<Diagnostic>,
+) {
+    for &(adt_ref, agg) in agg_asts {
+        let Some(decl) = adts.get(adt_ref.0 as usize) else {
+            continue;
+        };
+        let Some(variant) = decl.variants.first() else {
+            continue;
+        };
+        let scope_params: HashSet<&str> = agg
+            .generics
+            .iter()
+            .filter(|g| matches!(g.kind, ast::GenericParamKind::Scope))
+            .map(|g| g.name.as_str())
+            .collect();
+        for (fi, ast_field) in agg.fields.iter().enumerate() {
+            let mut sources = Vec::new();
+            collect_ref_sources_in_type(&ast_field.ty, &mut sources);
+            for (src_name, span) in sources {
+                if scope_params.contains(src_name) {
+                    continue;
+                }
+                let Some(src_idx) = variant.fields.iter().position(|f| f.name == src_name) else {
+                    continue;
+                };
+                if src_idx == fi {
+                    diags.push(diag::error(
+                        "E-SELF-BORROW-FIELD",
+                        span,
+                        format!("field `{src_name}` cannot borrow from itself"),
+                    ));
+                } else if !is_stable_addr(variant.fields[src_idx].ty, types, adts) {
+                    diags.push(diag::error(
+                        "E-STABLE-ADDR-REQUIRED",
+                        span,
+                        format!(
+                            "sibling field borrow source `{src_name}` must implement `StableAddr` (inline storage moves with the enclosing struct)"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// Resolves ZIL 2.0 `with ...` contracts (`zil_scope.md §7.3–§7.4`, `§12 L518–519, L551`)
+/// into IR `StateContractClause` entries verified independently by `zil-solve` and `zil-check`.
+#[allow(clippy::too_many_arguments)]
+fn resolve_with_contract(
+    with_contract: Option<&ast::Contract>,
+    is_pub: bool,
+    params: &[ParamInfo],
+    region_params: &[String],
+    adts: &[AdtDecl],
+    types: &Types,
+    state_contracts: &mut Vec<zil_ir::body::StateContractClause>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    use zil_ir::body::{FieldIdx, StateContractClause};
+
+    let recv_info: Option<(bool, AdtRef)> =
+        params.first().filter(|p| p.name == "self").and_then(|p| {
+            if let TyData::Ref {
+                mutable, pointee, ..
+            } = types.data(p.ty)
+                && let TyData::Adt { adt, .. } = types.data(*pointee)
+                && matches!(
+                    adts.get(adt.0 as usize).map(|d| d.kind),
+                    Some(AdtKind::Record | AdtKind::Package | AdtKind::Resource)
+                )
+            {
+                Some((*mutable, *adt))
+            } else {
+                None
+            }
+        });
+
+    let mut saw_self_contract = false;
+    if let Some(contract) = with_contract {
+        for item in &contract.items {
+            match item {
+                ast::ContractItem::Sync(_) => {}
+                ast::ContractItem::Access(access) => match &access.scope {
+                    ast::AccessTarget::SelfReceiver => {
+                        saw_self_contract = true;
+                        let Some((recv_mut, recv_adt)) = recv_info else {
+                            diags.push(diag::error(
+                                "E-WITH-CONTRACT",
+                                access.span,
+                                "`with self...` requires a `self: Self^` or `self: Self~` struct receiver",
+                            ));
+                            continue;
+                        };
+                        let fields = &adts[recv_adt.0 as usize].variants[0].fields;
+                        match &access.mode {
+                            ast::AccessMode::Read => {
+                                if !state_contracts
+                                    .contains(&StateContractClause::ReceiverFieldsBounded)
+                                {
+                                    state_contracts
+                                        .push(StateContractClause::ReceiverFieldsBounded);
+                                }
+                                for fi in 0..fields.len() {
+                                    state_contracts.push(
+                                        StateContractClause::ReceiverFieldAccess {
+                                            field: FieldIdx(fi as u32),
+                                            write: false,
+                                        },
+                                    );
+                                }
+                            }
+                            ast::AccessMode::Write => {
+                                if !recv_mut {
+                                    diags.push(diag::error(
+                                        "E-WITH-CONTRACT",
+                                        access.span,
+                                        "`with self~` requires an exclusive receiver `self: Self~`",
+                                    ));
+                                }
+                            }
+                            ast::AccessMode::Fields(field_accesses) => {
+                                if !state_contracts
+                                    .contains(&StateContractClause::ReceiverFieldsBounded)
+                                {
+                                    state_contracts
+                                        .push(StateContractClause::ReceiverFieldsBounded);
+                                }
+                                for fa in field_accesses {
+                                    match fa {
+                                        ast::FieldAccess::Place(sp) => {
+                                            diags.push(diag::error(
+                                                "E-WITH-CONTRACT",
+                                                *sp,
+                                                "placement `@` is only valid in scope contracts `with @p{...}`, not `with self{...}`",
+                                            ));
+                                        }
+                                        ast::FieldAccess::Field {
+                                            path,
+                                            wildcard,
+                                            unique,
+                                            span,
+                                        } => {
+                                            if *unique && !recv_mut {
+                                                diags.push(diag::error(
+                                                    "E-WITH-CONTRACT",
+                                                    *span,
+                                                    "exclusive field access `~` in `with self{...}` requires `self: Self~`",
+                                                ));
+                                                continue;
+                                            }
+                                            if *wildcard {
+                                                for (fi, f) in fields.iter().enumerate() {
+                                                    if !f.public {
+                                                        state_contracts.push(
+                                                            StateContractClause::ReceiverFieldAccess {
+                                                                field: FieldIdx(fi as u32),
+                                                                write: *unique,
+                                                            },
+                                                        );
+                                                    }
+                                                }
+                                            } else if let Some(fname) = path.first() {
+                                                let Some(fi) =
+                                                    fields.iter().position(|f| f.name == *fname)
+                                                else {
+                                                    diags.push(diag::error(
+                                                        "E-WITH-CONTRACT",
+                                                        *span,
+                                                        format!(
+                                                            "unknown field `{fname}` on receiver `{}`",
+                                                            adts[recv_adt.0 as usize].name
+                                                        ),
+                                                    ));
+                                                    continue;
+                                                };
+                                                if is_pub && !fields[fi].public {
+                                                    diags.push(diag::error(
+                                                        "E-WITH-PRIVATE-FIELD",
+                                                        *span,
+                                                        format!(
+                                                            "public function `with self{{...}}` cannot name private field `{fname}`; summarize non-public fields with `_`"
+                                                        ),
+                                                    ));
+                                                    continue;
+                                                }
+                                                state_contracts.push(
+                                                    StateContractClause::ReceiverFieldAccess {
+                                                        field: FieldIdx(fi as u32),
+                                                        write: *unique,
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ast::AccessTarget::Scope(scope_ref) => {
+                        if let Some(sname) = scope_ref.as_single_name()
+                            && let Some(ridx) = region_params.iter().rposition(|r| r == sname)
+                        {
+                            let (write, place) = match &access.mode {
+                                ast::AccessMode::Read => (false, false),
+                                ast::AccessMode::Write => (true, true),
+                                ast::AccessMode::Fields(fas) => (
+                                    fas.iter().any(|fa| {
+                                        matches!(fa, ast::FieldAccess::Field { unique: true, .. })
+                                    }),
+                                    fas.iter()
+                                        .any(|fa| matches!(fa, ast::FieldAccess::Place(_))),
+                                ),
+                            };
+                            state_contracts.push(StateContractClause::ScopeAccess {
+                                scope_region: ridx as u32,
+                                write,
+                                place,
+                            });
+                        }
+                    }
+                },
+            }
+        }
+    }
+    if is_pub && !saw_self_contract && recv_info.is_some() {
+        state_contracts.push(StateContractClause::ExportedReceiverWhole);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_fn<'a>(
     mid: ModIdx,
@@ -3577,8 +3933,19 @@ fn collect_fn<'a>(
             span: p.span,
         });
     }
-    let (result_mode, resume_mode, state_contracts) =
+    let (result_mode, resume_mode, mut state_contracts) =
         parse_fn_contracts(&f.contract, &params, adts, types, diags);
+    let is_pub = modules[mid.0 as usize].publics.contains(&f.name);
+    resolve_with_contract(
+        f.with_contract.as_ref(),
+        is_pub,
+        &params,
+        &region_params,
+        adts,
+        types,
+        &mut state_contracts,
+        diags,
+    );
     let raw_result = match &f.return_type {
         Some(t) => resolve_type_with_lifetimes(
             t,
@@ -4646,6 +5013,17 @@ fn collect_inherent_impl<'a>(
                     }
                 };
                 let has_self = params.first().is_some_and(|p| p.name == "self");
+                let mut state_contracts = Vec::new();
+                resolve_with_contract(
+                    f.with_contract.as_ref(),
+                    m.public,
+                    &params,
+                    &combined_lifetimes,
+                    &items.adts,
+                    types,
+                    &mut state_contracts,
+                    diags,
+                );
                 items.fns.push(FnDecl {
                     module: mid,
                     name: format!("{target_label}::{}", f.name),
@@ -4656,7 +5034,7 @@ fn collect_inherent_impl<'a>(
                     self_ty: Some(target),
                     role: FnRoleSpec::Normal,
                     resume_mode: zil_ir::body::ResumeMode::Local,
-                    state_contracts: Vec::new(),
+                    state_contracts,
                     ast: f,
                 });
                 methods.push(InherentMethodDecl {
@@ -4926,6 +5304,17 @@ fn collect_trait_impl<'a>(
                     None => types.unit(),
                 };
                 let fn_ref = FnRef(items.fns.len() as u32);
+                let mut state_contracts = Vec::new();
+                resolve_with_contract(
+                    f.with_contract.as_ref(),
+                    true,
+                    &params,
+                    &fn_lifetimes,
+                    &items.adts,
+                    types,
+                    &mut state_contracts,
+                    diags,
+                );
                 items.fns.push(FnDecl {
                     module: mid,
                     name: format!("{impl_target_label}::{trait_name}::{}", f.name),
@@ -4936,7 +5325,7 @@ fn collect_trait_impl<'a>(
                     self_ty: Some(target),
                     role: FnRoleSpec::Normal,
                     resume_mode: zil_ir::body::ResumeMode::Local,
-                    state_contracts: Vec::new(),
+                    state_contracts,
                     ast: f,
                 });
                 methods.push((f.name.clone(), fn_ref));
@@ -5010,6 +5399,17 @@ fn collect_trait_impl<'a>(
         }
         let result = types.subst_with_self(tm_result, &subst_vec, target);
         let fn_ref = FnRef(items.fns.len() as u32);
+        let mut state_contracts = Vec::new();
+        resolve_with_contract(
+            default_f.with_contract.as_ref(),
+            true,
+            &params,
+            &fn_regions,
+            &items.adts,
+            types,
+            &mut state_contracts,
+            diags,
+        );
         items.fns.push(FnDecl {
             module: trait_module,
             name: format!("{impl_target_label}::{trait_name}::{mname}"),
@@ -5020,7 +5420,7 @@ fn collect_trait_impl<'a>(
             self_ty: Some(target),
             role: FnRoleSpec::Normal,
             resume_mode: zil_ir::body::ResumeMode::Local,
-            state_contracts: Vec::new(),
+            state_contracts,
             ast: default_f,
         });
         methods.push((mname, fn_ref));

@@ -10,8 +10,9 @@
 
 use crate::state::BitSet;
 use zil_ir::body::{
-    Body, InstructionKind, LoanOrigin, Local, Mutability, OpLocation, Place, PlaceAccess,
-    PlaceRoot, Rvalue, Terminator, TyTable, type_place,
+    AdtKind, Body, Callee, FieldAccessSpec, FieldRef, FnId, InstructionKind, LoanOrigin, Local,
+    Mutability, OpLocation, Operand, Place, PlaceAccess, PlaceRoot, Rvalue, Sigs,
+    StateContractClause, Terminator, TyKind, TyTable, VariantIdx, type_place,
 };
 
 /// Loan id 0 is the pseudo-loan standing for storage outside the body.
@@ -59,6 +60,11 @@ pub struct Loan {
     /// if any. `None` for anchored local loans or derefs through an unannotated
     /// (`Region::Static`) reference.
     pub deref_region: Option<u32>,
+    /// When this loan is a single-use receiver borrow passed to a method with a
+    /// bounded field-level contract (`with self{...}`) or intra-package SCC
+    /// summary, lists the exact `(FieldRef, LoanKind)` footprint on `place`
+    /// (`zil_scope.md §7.3–§7.4`). `None` covers the entire `place`.
+    pub field_mask: Option<Vec<(FieldRef, LoanKind)>>,
 }
 
 #[derive(Clone, Debug)]
@@ -143,8 +149,103 @@ fn resolve_store_borrow_place(body: &Body, arg_place: &Place) -> Place {
     cur
 }
 
+/// Effective receiver field-access summary for `callee`, combining explicit
+/// `with self{...}` contracts, cross-package export rules, and intra-package
+/// SCC summaries (`zil_scope.md §7.3`).
+pub fn effective_receiver_fields(sigs: &Sigs<'_>, callee: FnId) -> Option<Vec<FieldAccessSpec>> {
+    let sig = sigs.functions.get(callee.index())?;
+    let bounded = sig
+        .state_contracts
+        .contains(&StateContractClause::ReceiverFieldsBounded);
+    if bounded {
+        let mut fields = Vec::new();
+        for c in &sig.state_contracts {
+            if let StateContractClause::ReceiverFieldAccess { field, write } = *c {
+                fields.push(FieldAccessSpec { field, write });
+            }
+        }
+        return Some(fields);
+    }
+    if sig
+        .state_contracts
+        .contains(&StateContractClause::ExportedReceiverWhole)
+    {
+        return None;
+    }
+    sigs.return_summaries
+        .and_then(|s| s.get(callee.index()))
+        .and_then(|s| s.receiver_fields.clone())
+}
+
+fn local_used_only_as_call_arg0(
+    body: &Body,
+    block_idx: usize,
+    def_inst_idx: usize,
+    tmp: Local,
+) -> Option<FnId> {
+    let mut target_fn: Option<FnId> = None;
+    for (bi, b) in body.blocks.iter().enumerate() {
+        for (ii, inst) in b.instructions.iter().enumerate() {
+            if bi == block_idx && ii == def_inst_idx {
+                continue;
+            }
+            if matches!(
+                inst.kind,
+                InstructionKind::StorageLive(l) | InstructionKind::StorageDead(l) if l == tmp
+            ) {
+                continue;
+            }
+            for acc in inst.kind.accesses() {
+                if acc.place.root == PlaceRoot::Local(tmp) {
+                    return None;
+                }
+            }
+        }
+        let mut matched_call = false;
+        if let Terminator::Call {
+            callee: Callee::Direct(fid),
+            args,
+            dest: call_dest,
+            ..
+        } = &b.terminator
+            && matches!(
+                args.first(),
+                Some(Operand::Copy(p) | Operand::Move(p)) if p.as_local() == Some(tmp)
+            )
+        {
+            if target_fn.is_some() || call_dest.root == PlaceRoot::Local(tmp) {
+                return None;
+            }
+            for arg in args.iter().skip(1) {
+                if let Operand::Copy(p) | Operand::Move(p) = arg
+                    && p.root == PlaceRoot::Local(tmp)
+                {
+                    return None;
+                }
+            }
+            target_fn = Some(*fid);
+            matched_call = true;
+        }
+        if !matched_call {
+            for acc in b.terminator.accesses() {
+                if acc.place.root == PlaceRoot::Local(tmp) {
+                    return None;
+                }
+            }
+        }
+        for (kind, _) in b.terminator.edges() {
+            for acc in b.terminator.edge_accesses(kind) {
+                if acc.place.root == PlaceRoot::Local(tmp) {
+                    return None;
+                }
+            }
+        }
+    }
+    target_fn
+}
+
 impl LoanTable {
-    pub fn build(body: &Body, tys: &TyTable) -> Self {
+    pub fn build(body: &Body, tys: &TyTable, sigs: &Sigs<'_>) -> Self {
         let mut region_count = 0u32;
         for p in body.params() {
             if let Some(d) = body.locals.get(p.index()) {
@@ -160,10 +261,11 @@ impl LoanTable {
         let cx = body.cx(tys);
         for (b, block) in body.blocks.iter().enumerate() {
             for (i, inst) in block.instructions.iter().enumerate() {
-                let value = match &inst.kind {
-                    InstructionKind::Assign { value, .. } => value,
+                let (dest_place, value) = match &inst.kind {
+                    InstructionKind::Assign { dest, value } => (dest, value),
                     InstructionKind::Drop { .. }
                     | InstructionKind::Replace { .. }
+                    | InstructionKind::Swap { .. }
                     | InstructionKind::StorageLive(_)
                     | InstructionKind::StorageDead(_)
                     | InstructionKind::ScopeEnter(_)
@@ -235,6 +337,40 @@ impl LoanTable {
                             _ => None,
                         }
                     });
+                let field_mask = if matches!(value, Rvalue::Ref { .. })
+                    && let Some(tmp) = dest_place.as_local()
+                    && let Some(fid) = local_used_only_as_call_arg0(body, b, i, tmp)
+                    && let Some(pt) = place_ty
+                    && let Some(&TyKind::Adt { adt, args }) = tys.get(pt)
+                    && matches!(
+                        tys.adt(adt).kind,
+                        AdtKind::Record | AdtKind::Package | AdtKind::Resource
+                    )
+                    && let Some(specs) = effective_receiver_fields(sigs, fid)
+                {
+                    let mask: Vec<(FieldRef, LoanKind)> = specs
+                        .into_iter()
+                        .map(|sp| {
+                            let fk = if sp.write && kind == LoanKind::Exclusive {
+                                LoanKind::Exclusive
+                            } else {
+                                LoanKind::Shared
+                            };
+                            (
+                                FieldRef {
+                                    adt,
+                                    variant: VariantIdx(0),
+                                    field: sp.field,
+                                    args,
+                                },
+                                fk,
+                            )
+                        })
+                        .collect();
+                    Some(mask)
+                } else {
+                    None
+                };
                 loans.push(Some(Loan {
                     origin: OpLocation {
                         block: zil_ir::body::BlockId::from_index(b),
@@ -247,6 +383,7 @@ impl LoanTable {
                     is_store_borrow: false,
                     proven_unique_owner,
                     deref_region,
+                    field_mask,
                 }));
             }
             if let Terminator::Call {
@@ -298,6 +435,7 @@ impl LoanTable {
                     is_store_borrow: true,
                     proven_unique_owner,
                     deref_region: None,
+                    field_mask: None,
                 }));
             }
         }
@@ -475,6 +613,7 @@ fn instruction_back(live: &mut BitSet, kind: &InstructionKind) {
         InstructionKind::Assign { .. }
         | InstructionKind::Drop { .. }
         | InstructionKind::Replace { .. }
+        | InstructionKind::Swap { .. }
         | InstructionKind::ScopeEnter(_)
         | InstructionKind::ScopeExit { .. }
         | InstructionKind::UnsafeEnter
@@ -497,6 +636,7 @@ fn instruction_back_gen_kill(uses: &mut BitSet, kill: &mut BitSet, kind: &Instru
         InstructionKind::Assign { .. }
         | InstructionKind::Drop { .. }
         | InstructionKind::Replace { .. }
+        | InstructionKind::Swap { .. }
         | InstructionKind::ScopeEnter(_)
         | InstructionKind::ScopeExit { .. }
         | InstructionKind::UnsafeEnter

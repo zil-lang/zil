@@ -67,6 +67,14 @@ pub struct FlagClaim {
     pub place: Place,
 }
 
+/// Locals `left` and `right` are proven unequal (`left != right`) on every path
+/// reaching this block entry (`zil_scope.md §4.2`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NeqClaim {
+    pub left: Local,
+    pub right: Local,
+}
+
 /// Entry invariant of one block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlockInvariant {
@@ -76,6 +84,7 @@ pub struct BlockInvariant {
     pub tags: Vec<TagClaim>,
     pub flags: Vec<FlagClaim>,
     pub loans: Vec<LoanClaim>,
+    pub neq: Vec<NeqClaim>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

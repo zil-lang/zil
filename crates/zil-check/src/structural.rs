@@ -189,6 +189,7 @@ pub(crate) fn check_unsafe_raw_pointer_ops(module: &Module) -> Result<(), CheckE
                     InstructionKind::Assign { .. }
                     | InstructionKind::Drop { .. }
                     | InstructionKind::Replace { .. }
+                    | InstructionKind::Swap { .. }
                     | InstructionKind::StorageLive(_)
                     | InstructionKind::StorageDead(_)
                     | InstructionKind::ScopeEnter(_)

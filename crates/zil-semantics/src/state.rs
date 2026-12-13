@@ -564,6 +564,11 @@ pub struct State {
     pub tags: MustFacts<Local, Place>,
     /// The declared drop flag `local` equals "`place` is fully initialized".
     pub flags: MustFacts<Local, Place>,
+    /// Canonical pairs `(a, b)` with `a < b` proven unequal (`a != b`) on every path (`zil_scope.md §4.2`).
+    pub neq: MustFacts<(Local, Local), ()>,
+    /// Intra-block boolean comparison facts: `cond` equals `(a != b)` if `on_true`,
+    /// or `(a == b)` if `!on_true` (transient; not part of certificate claims).
+    pub neq_conds: MustFacts<Local, (Local, Local, bool)>,
     /// Loans each local may keep alive.
     pub carries: Carries,
 }
@@ -577,6 +582,8 @@ impl State {
             variants: MustFacts::default(),
             tags: MustFacts::default(),
             flags: MustFacts::default(),
+            neq: MustFacts::default(),
+            neq_conds: MustFacts::default(),
             carries: Carries::empty(locals, loans),
         }
     }
@@ -597,6 +604,8 @@ impl State {
         changed |= self.variants.meet_with_changed(&other.variants);
         changed |= self.tags.meet_with_changed(&other.tags);
         changed |= self.flags.meet_with_changed(&other.flags);
+        changed |= self.neq.meet_with_changed(&other.neq);
+        changed |= self.neq_conds.meet_with_changed(&other.neq_conds);
         changed |= self.carries.join_with_changed(&other.carries);
         changed
     }
@@ -607,6 +616,7 @@ impl State {
             && self.variants.covers(&other.variants)
             && self.tags.covers(&other.tags)
             && self.flags.covers(&other.flags)
+            && self.neq.covers(&other.neq)
             && self.carries.leq(&other.carries)
     }
 }

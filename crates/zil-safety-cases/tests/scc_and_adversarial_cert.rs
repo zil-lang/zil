@@ -87,6 +87,7 @@ fn main() -> i32 {
                             tags: Vec::new(),
                             flags: Vec::new(),
                             loans: Vec::new(),
+                            neq: Vec::new(),
                         })
                         .collect(),
                 }

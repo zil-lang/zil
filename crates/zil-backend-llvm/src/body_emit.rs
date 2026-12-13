@@ -1820,6 +1820,20 @@ impl<'a> FnEmitter<'a> {
                 }
                 Ok(())
             }
+            InstructionKind::Swap { left, right } => {
+                let (l_ptr, l_ty) = self.emit_place_ptr(left)?;
+                let (r_ptr, _) = self.emit_place_ptr(right)?;
+                let lt = llvm_ty(self.tys(), l_ty)?;
+                if lt != "void" {
+                    let lv = self.fresh();
+                    let rv = self.fresh();
+                    let _ = writeln!(self.out, "  {lv} = load {lt}, ptr {l_ptr}");
+                    let _ = writeln!(self.out, "  {rv} = load {lt}, ptr {r_ptr}");
+                    let _ = writeln!(self.out, "  store {lt} {rv}, ptr {l_ptr}");
+                    let _ = writeln!(self.out, "  store {lt} {lv}, ptr {r_ptr}");
+                }
+                Ok(())
+            }
             InstructionKind::StorageLive(_)
             | InstructionKind::StorageDead(_)
             | InstructionKind::ScopeEnter(_)
@@ -6354,6 +6368,7 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                         },
                         InstructionKind::Drop { .. }
                         | InstructionKind::Replace { .. }
+                        | InstructionKind::Swap { .. }
                         | InstructionKind::StorageLive(_)
                         | InstructionKind::StorageDead(_)
                         | InstructionKind::ScopeEnter(_)

@@ -15,7 +15,7 @@ pub mod protocol;
 mod state;
 mod transfer;
 
-pub use loans::{EXTERNAL, Liveness, Loan, LoanKind, LoanTable};
+pub use loans::{EXTERNAL, Liveness, Loan, LoanKind, LoanTable, effective_receiver_fields};
 pub use paths::{MovePaths, PathId, tracked_len};
 pub use protocol::{
     HandleProtocolSlot, ProtoHandleInfo, StoreProtocolSummary, TASK_OR_ASYNC_REG_POLL_CLOSE_STATES,
@@ -412,7 +412,9 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
                     for inst in &block.instructions {
                         if !matches!(
                             &inst.kind,
-                            InstructionKind::Assign { .. } | InstructionKind::Replace { .. }
+                            InstructionKind::Assign { .. }
+                                | InstructionKind::Replace { .. }
+                                | InstructionKind::Swap { .. }
                         ) {
                             continue;
                         }
@@ -665,6 +667,70 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
                                         local_changed = true;
                                     }
                                     if local_fields[old.index()].join_with(&FieldFlow::Top) {
+                                        local_changed = true;
+                                    }
+                                }
+                            }
+                            InstructionKind::Swap { left, right } => {
+                                let mark_store =
+                                    |p: &zil_ir::body::Place, sp: &mut u64, sc: &mut u64| {
+                                        if place_holds_addr(p)
+                                            && (p.first_deref().is_some()
+                                                || matches!(p.root, PlaceRoot::Capture(_)))
+                                        {
+                                            match p.root {
+                                                PlaceRoot::Local(l) if l.index() < deps.len() => {
+                                                    *sp |= deps[l.index()];
+                                                    *sc |= cap_deps[l.index()];
+                                                }
+                                                PlaceRoot::Capture(ci) => {
+                                                    *sc |=
+                                                        if ci < 64 { 1u64 << ci } else { u64::MAX };
+                                                }
+                                                PlaceRoot::Local(_) => {}
+                                            }
+                                        }
+                                    };
+                                mark_store(left, &mut addr_store_param, &mut addr_store_cap);
+                                mark_store(right, &mut addr_store_param, &mut addr_store_cap);
+                                let root_bits = |root: PlaceRoot| -> (u64, u64) {
+                                    match root {
+                                        PlaceRoot::Local(l) if l.index() < deps.len() => {
+                                            (deps[l.index()], cap_deps[l.index()])
+                                        }
+                                        PlaceRoot::Capture(ci) => {
+                                            (0u64, if ci < 64 { 1u64 << ci } else { u64::MAX })
+                                        }
+                                        PlaceRoot::Local(_) => (0u64, 0u64),
+                                    }
+                                };
+                                let (lp, lc) = root_bits(left.root);
+                                let (rp, rc) = root_bits(right.root);
+                                if let PlaceRoot::Local(l) = left.root
+                                    && l.index() < deps.len()
+                                {
+                                    let np = deps[l.index()] | rp;
+                                    let nc = cap_deps[l.index()] | rc;
+                                    if np != deps[l.index()] || nc != cap_deps[l.index()] {
+                                        deps[l.index()] = np;
+                                        cap_deps[l.index()] = nc;
+                                        local_changed = true;
+                                    }
+                                    if local_fields[l.index()].join_with(&FieldFlow::Top) {
+                                        local_changed = true;
+                                    }
+                                }
+                                if let PlaceRoot::Local(r) = right.root
+                                    && r.index() < deps.len()
+                                {
+                                    let np = deps[r.index()] | lp;
+                                    let nc = cap_deps[r.index()] | lc;
+                                    if np != deps[r.index()] || nc != cap_deps[r.index()] {
+                                        deps[r.index()] = np;
+                                        cap_deps[r.index()] = nc;
+                                        local_changed = true;
+                                    }
+                                    if local_fields[r.index()].join_with(&FieldFlow::Top) {
                                         local_changed = true;
                                     }
                                 }
@@ -1206,7 +1272,401 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
         }
         std::mem::swap(&mut dirty, &mut next_dirty);
     }
+    compute_receiver_field_summaries(module, &dependents, &mut summaries);
     summaries
+}
+
+fn compute_receiver_field_summaries(
+    module: &zil_ir::body::Module,
+    dependents: &[Vec<usize>],
+    summaries: &mut [zil_ir::body::ReturnSummary],
+) {
+    use std::collections::{BTreeMap, HashSet};
+    use zil_ir::body::{
+        AdtId, AdtKind, Callee, FieldAccessSpec, FieldIdx, InstructionKind, Local, Mutability,
+        Operand, OperandRole, PlaceAccess, PlaceRoot, Projection, Rvalue, Terminator, TyKind,
+    };
+
+    #[derive(Clone, PartialEq, Eq)]
+    enum RecvSummary {
+        Bounded(BTreeMap<u32, bool>),
+        Whole,
+    }
+
+    impl RecvSummary {
+        fn record(&mut self, field: FieldIdx, write: bool) {
+            if let RecvSummary::Bounded(map) = self {
+                let entry = map.entry(field.0).or_insert(false);
+                if write {
+                    *entry = true;
+                }
+            }
+        }
+
+        fn union_with(&mut self, other: &RecvSummary) -> bool {
+            match (&mut *self, other) {
+                (RecvSummary::Whole, _) => false,
+                (_, RecvSummary::Whole) => {
+                    *self = RecvSummary::Whole;
+                    true
+                }
+                (RecvSummary::Bounded(dst), RecvSummary::Bounded(src)) => {
+                    let mut changed = false;
+                    for (&k, &w) in src {
+                        let entry = dst.entry(k).or_insert_with(|| {
+                            changed = true;
+                            false
+                        });
+                        if w && !*entry {
+                            *entry = true;
+                            changed = true;
+                        }
+                    }
+                    changed
+                }
+            }
+        }
+    }
+
+    let access_writes = |acc: PlaceAccess| -> bool {
+        match acc {
+            PlaceAccess::Copy
+            | PlaceAccess::InspectLen
+            | PlaceAccess::InspectTag
+            | PlaceAccess::Borrow(Mutability::Shared)
+            | PlaceAccess::CallClosure(zil_ir::body::ClosureCallMode::Shared) => false,
+            PlaceAccess::AddrOf { write } => write,
+            PlaceAccess::Move
+            | PlaceAccess::Drop
+            | PlaceAccess::Init
+            | PlaceAccess::ReplaceInstance
+            | PlaceAccess::Describe
+            | PlaceAccess::Borrow(Mutability::Exclusive)
+            | PlaceAccess::CallClosure(
+                zil_ir::body::ClosureCallMode::Mut | zil_ir::body::ClosureCallMode::Once,
+            ) => true,
+        }
+    };
+
+    let n = module.functions.len();
+    let recv_adts: Vec<Option<AdtId>> = module
+        .functions
+        .iter()
+        .map(|f| {
+            let p0 = f.body.params().next()?;
+            let decl = f.body.locals.get(p0.index())?;
+            let TyKind::Ref { pointee, .. } = module.tys.get(decl.ty)? else {
+                return None;
+            };
+            let TyKind::Adt { adt, .. } = module.tys.get(*pointee)? else {
+                return None;
+            };
+            match module.tys.get_adt(*adt)?.kind {
+                AdtKind::Record | AdtKind::Package | AdtKind::Resource => Some(*adt),
+                AdtKind::Enum => None,
+            }
+        })
+        .collect();
+
+    // Per-function single-def aliases of param 0 (e.g., temporary reborrows
+    // `t = &mut *self` and copies `t = self` used for helper method dispatch).
+    let mut aliases: Vec<HashSet<Local>> = vec![HashSet::new(); n];
+    let mut alias_defs: Vec<HashSet<(usize, usize)>> = vec![HashSet::new(); n];
+    for (fi, func) in module.functions.iter().enumerate() {
+        let Some(_) = recv_adts[fi] else {
+            continue;
+        };
+        let Some(p0) = func.body.params().next() else {
+            continue;
+        };
+        let mut def_counts = vec![0u32; func.body.locals.len()];
+        for block in &func.body.blocks {
+            for inst in &block.instructions {
+                match &inst.kind {
+                    InstructionKind::Assign { dest, .. } => {
+                        if let PlaceRoot::Local(l) = dest.root
+                            && l.index() < def_counts.len()
+                        {
+                            def_counts[l.index()] = def_counts[l.index()].saturating_add(1);
+                        }
+                    }
+                    InstructionKind::Replace { place, old, .. } => {
+                        if let PlaceRoot::Local(l) = place.root
+                            && l.index() < def_counts.len()
+                        {
+                            def_counts[l.index()] = def_counts[l.index()].saturating_add(1);
+                        }
+                        if old.index() < def_counts.len() {
+                            def_counts[old.index()] = def_counts[old.index()].saturating_add(1);
+                        }
+                    }
+                    InstructionKind::Swap { left, right } => {
+                        for p in [left, right] {
+                            if let PlaceRoot::Local(l) = p.root
+                                && l.index() < def_counts.len()
+                            {
+                                def_counts[l.index()] = def_counts[l.index()].saturating_add(1);
+                            }
+                        }
+                    }
+                    InstructionKind::Drop { .. }
+                    | InstructionKind::StorageLive(_)
+                    | InstructionKind::StorageDead(_)
+                    | InstructionKind::ScopeEnter(_)
+                    | InstructionKind::ScopeExit { .. }
+                    | InstructionKind::UnsafeEnter
+                    | InstructionKind::UnsafeExit
+                    | InstructionKind::RegisterDefer { .. } => {}
+                }
+            }
+            if let Terminator::Call { dest, .. } = &block.terminator
+                && let PlaceRoot::Local(l) = dest.root
+                && l.index() < def_counts.len()
+            {
+                def_counts[l.index()] = def_counts[l.index()].saturating_add(1);
+            }
+        }
+        aliases[fi].insert(p0);
+        let mut grew = true;
+        while grew {
+            grew = false;
+            for (bi, block) in func.body.blocks.iter().enumerate() {
+                for (ii, inst) in block.instructions.iter().enumerate() {
+                    let InstructionKind::Assign { dest, value } = &inst.kind else {
+                        continue;
+                    };
+                    let Some(d) = dest.as_local() else {
+                        continue;
+                    };
+                    if d.index() >= def_counts.len()
+                        || def_counts[d.index()] != 1
+                        || aliases[fi].contains(&d)
+                    {
+                        continue;
+                    }
+                    let is_alias = match value {
+                        Rvalue::Use(Operand::Copy(p) | Operand::Move(p)) => {
+                            p.as_local().is_some_and(|src| aliases[fi].contains(&src))
+                        }
+                        Rvalue::Ref { place, .. } => {
+                            place.projections.len() == 1
+                                && matches!(place.projections[0], Projection::Deref)
+                                && matches!(place.root, PlaceRoot::Local(src) if aliases[fi].contains(&src))
+                        }
+                        Rvalue::Use(Operand::Const(_) | Operand::Pooled(_))
+                        | Rvalue::SliceRef { .. }
+                        | Rvalue::AddrOf { .. }
+                        | Rvalue::PtrCast { .. }
+                        | Rvalue::PtrAdd { .. }
+                        | Rvalue::Describe { .. }
+                        | Rvalue::Aggregate { .. }
+                        | Rvalue::ErrorUnion { .. }
+                        | Rvalue::Unary { .. }
+                        | Rvalue::Binary { .. }
+                        | Rvalue::Convert { .. }
+                        | Rvalue::Discriminant(_)
+                        | Rvalue::ErrorArm(_)
+                        | Rvalue::Len(_)
+                        | Rvalue::FnRef(_)
+                        | Rvalue::ForeignFnRef(_)
+                        | Rvalue::StaticUtf(_) => false,
+                    };
+                    if is_alias {
+                        aliases[fi].insert(d);
+                        alias_defs[fi].insert((bi, ii));
+                        grew = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut states: Vec<RecvSummary> = recv_adts
+        .iter()
+        .map(|a| {
+            if a.is_some() {
+                RecvSummary::Bounded(BTreeMap::new())
+            } else {
+                RecvSummary::Whole
+            }
+        })
+        .collect();
+    let mut dirty = vec![true; n];
+    let mut next_dirty = vec![false; n];
+    let mut changed = true;
+    let max_rounds = n.saturating_mul(64).max(1) + 1;
+    for _ in 0..max_rounds {
+        if !changed {
+            break;
+        }
+        changed = false;
+        next_dirty.fill(false);
+        for (fi, func) in module.functions.iter().enumerate() {
+            if !dirty[fi] {
+                continue;
+            }
+            let Some(adt) = recv_adts[fi] else {
+                continue;
+            };
+            let mut cur = RecvSummary::Bounded(BTreeMap::new());
+            'scan: for (bi, block) in func.body.blocks.iter().enumerate() {
+                for (ii, inst) in block.instructions.iter().enumerate() {
+                    if alias_defs[fi].contains(&(bi, ii)) {
+                        continue;
+                    }
+                    for acc in inst.kind.accesses() {
+                        let PlaceRoot::Local(r) = acc.place.root else {
+                            continue;
+                        };
+                        if !aliases[fi].contains(&r) {
+                            continue;
+                        }
+                        if acc.place.projections.len() >= 2
+                            && matches!(acc.place.projections[0], Projection::Deref)
+                            && let Projection::Field(fref) = acc.place.projections[1]
+                            && fref.adt == adt
+                        {
+                            cur.record(fref.field, access_writes(acc.access));
+                        } else {
+                            cur = RecvSummary::Whole;
+                            break 'scan;
+                        }
+                    }
+                }
+                for acc in block.terminator.accesses() {
+                    let PlaceRoot::Local(r) = acc.place.root else {
+                        continue;
+                    };
+                    if !aliases[fi].contains(&r) {
+                        continue;
+                    }
+                    if acc.place.projections.len() >= 2
+                        && matches!(acc.place.projections[0], Projection::Deref)
+                        && let Projection::Field(fref) = acc.place.projections[1]
+                        && fref.adt == adt
+                    {
+                        cur.record(fref.field, access_writes(acc.access));
+                    } else if acc.place.projections.is_empty()
+                        && acc.role == OperandRole::Arg(0)
+                        && let Terminator::Call {
+                            callee: Callee::Direct(g),
+                            ..
+                        } = &block.terminator
+                        && recv_adts.get(g.index()).copied().flatten() == Some(adt)
+                    {
+                        cur.union_with(&states[g.index()]);
+                        if cur == RecvSummary::Whole {
+                            break 'scan;
+                        }
+                    } else {
+                        cur = RecvSummary::Whole;
+                        break 'scan;
+                    }
+                }
+                for (kind, _) in block.terminator.edges() {
+                    for acc in block.terminator.edge_accesses(kind) {
+                        let PlaceRoot::Local(r) = acc.place.root else {
+                            continue;
+                        };
+                        if !aliases[fi].contains(&r) {
+                            continue;
+                        }
+                        if acc.place.projections.len() >= 2
+                            && matches!(acc.place.projections[0], Projection::Deref)
+                            && let Projection::Field(fref) = acc.place.projections[1]
+                            && fref.adt == adt
+                        {
+                            cur.record(fref.field, access_writes(acc.access));
+                        } else {
+                            cur = RecvSummary::Whole;
+                            break 'scan;
+                        }
+                    }
+                }
+            }
+            if states[fi].union_with(&cur) {
+                changed = true;
+                for &dep in &dependents[fi] {
+                    next_dirty[dep] = true;
+                }
+            }
+        }
+        std::mem::swap(&mut dirty, &mut next_dirty);
+    }
+    for (fi, st) in states.into_iter().enumerate() {
+        summaries[fi].receiver_fields = match st {
+            RecvSummary::Bounded(map) => Some(
+                map.into_iter()
+                    .map(|(f, write)| FieldAccessSpec {
+                        field: FieldIdx(f),
+                        write,
+                    })
+                    .collect(),
+            ),
+            RecvSummary::Whole => None,
+        };
+    }
+}
+
+/// Independently verifies that every function declaring an explicit bounded
+/// `with self{...}` receiver field contract (`ReceiverFieldsBounded`) accesses
+/// only fields within its declared contract and never writes a field declared
+/// read-only (`zil-check.md` M1–M3 `bad_summary`, `zil_scope.md §7.3–§7.4`).
+///
+/// Called by both `zil-solve` and `zil-check` using independently derived
+/// `summaries`, so forged contracts in raw/wire IR are rejected fail-closed.
+pub fn verify_receiver_contracts(
+    module: &zil_ir::body::Module,
+    summaries: &[zil_ir::body::ReturnSummary],
+) -> Result<(), (zil_ir::body::FnId, Option<zil_ir::body::FieldIdx>, bool)> {
+    use std::collections::HashMap;
+    use zil_ir::body::{FnId, Mutability, StateContractClause, TyKind};
+
+    for (fi, func) in module.functions.iter().enumerate() {
+        if !func
+            .sig
+            .state_contracts
+            .contains(&StateContractClause::ReceiverFieldsBounded)
+        {
+            continue;
+        }
+        let fid = FnId(fi as u32);
+        let mut declared: HashMap<u32, bool> = HashMap::new();
+        for clause in &func.sig.state_contracts {
+            if let StateContractClause::ReceiverFieldAccess { field, write } = *clause {
+                let entry = declared.entry(field.0).or_insert(false);
+                if write {
+                    *entry = true;
+                }
+            }
+        }
+        // Reject mutable field claims on a shared `&self` receiver.
+        if let Some(&recv_ty) = func.sig.params.first()
+            && matches!(
+                module.tys.get(recv_ty),
+                Some(TyKind::Ref {
+                    mutability: Mutability::Shared,
+                    ..
+                })
+            )
+            && let Some((&bad_field, _)) = declared.iter().find(|(_, w)| **w)
+        {
+            return Err((fid, Some(zil_ir::body::FieldIdx(bad_field)), true));
+        }
+        let Some(actual) = summaries.get(fi).and_then(|s| s.receiver_fields.as_deref()) else {
+            return Err((fid, None, true));
+        };
+        for spec in actual {
+            match declared.get(&spec.field.0) {
+                None => return Err((fid, Some(spec.field), spec.write)),
+                Some(&decl_write) if spec.write && !decl_write => {
+                    return Err((fid, Some(spec.field), true));
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Verifies that every `DynImpl` method implementing a `DynSlotSig` whose

@@ -2410,7 +2410,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 | ExprKind::Continue
                 | ExprKind::Trap
                 | ExprKind::Return(_)
-                | ExprKind::Assign { .. } => {
+                | ExprKind::Assign { .. }
+                | ExprKind::Swap { .. }
+                | ExprKind::Replace { .. } => {
                     self.error(
                         diag::ASSIGN_TARGET,
                         place.span,
@@ -7067,6 +7069,186 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         }
     }
 
+    fn default_value_expr(&mut self, ty: Ty, span: Span, depth: usize) -> Option<Expr> {
+        if depth > 16 {
+            return None;
+        }
+        let ty = self.types.shallow(ty);
+        match self.types.data(ty).clone() {
+            TyData::Unit => Some(Expr {
+                kind: ExprKind::Lit(Lit::Unit),
+                ty,
+                span,
+            }),
+            TyData::Bool => Some(Expr {
+                kind: ExprKind::Lit(Lit::Bool(false)),
+                ty,
+                span,
+            }),
+            TyData::Int(_) => Some(Expr {
+                kind: ExprKind::Lit(Lit::Int(0)),
+                ty,
+                span,
+            }),
+            TyData::Float(_) => Some(Expr {
+                kind: ExprKind::Lit(Lit::Float(0.0)),
+                ty,
+                span,
+            }),
+            TyData::Tuple(elems) => {
+                let mut out = Vec::with_capacity(elems.len());
+                for elem in elems {
+                    out.push(self.default_value_expr(elem, span, depth + 1)?);
+                }
+                Some(Expr {
+                    kind: ExprKind::Tuple(out),
+                    ty,
+                    span,
+                })
+            }
+            TyData::Array { element, length } => {
+                let n = length as usize;
+                if n > 256 {
+                    return None;
+                }
+                let mut out = Vec::with_capacity(n);
+                for _ in 0..n {
+                    out.push(self.default_value_expr(element, span, depth + 1)?);
+                }
+                Some(Expr {
+                    kind: ExprKind::Array(out),
+                    ty,
+                    span,
+                })
+            }
+            TyData::Opaque(OpaqueKind::ByteBuffer) => Some(Expr {
+                kind: ExprKind::Intrinsic {
+                    op: IntrinsicOp::ByteBufferNew,
+                    args: Vec::new(),
+                },
+                ty,
+                span,
+            }),
+            TyData::Opaque(OpaqueKind::OwnedStore(_)) => Some(Expr {
+                kind: ExprKind::Intrinsic {
+                    op: IntrinsicOp::StoreNew,
+                    args: Vec::new(),
+                },
+                ty,
+                span,
+            }),
+            TyData::Managed(inner) => {
+                if let TyData::Opaque(op) = self.types.data(self.types.shallow(inner)).clone() {
+                    match op {
+                        OpaqueKind::ByteBuffer => Some(Expr {
+                            kind: ExprKind::Intrinsic {
+                                op: IntrinsicOp::ByteBufferNew,
+                                args: Vec::new(),
+                            },
+                            ty,
+                            span,
+                        }),
+                        OpaqueKind::OwnedStore(_) => Some(Expr {
+                            kind: ExprKind::Intrinsic {
+                                op: IntrinsicOp::StoreNew,
+                                args: Vec::new(),
+                            },
+                            ty,
+                            span,
+                        }),
+                        OpaqueKind::CVoid
+                        | OpaqueKind::ForeignHandle
+                        | OpaqueKind::ForeignCallback { .. }
+                        | OpaqueKind::Mutex(_)
+                        | OpaqueKind::MutexGuard(_)
+                        | OpaqueKind::Task { .. }
+                        | OpaqueKind::Registration(_)
+                        | OpaqueKind::AsyncRegistration(_)
+                        | OpaqueKind::SyncCell(_) => None,
+                    }
+                } else {
+                    None
+                }
+            }
+            TyData::Adt { adt, args, .. } => {
+                let decl = self.items.adt(adt);
+                match decl.kind {
+                    AdtKind::Enum => {
+                        let is_option = decl.name == "Option" || decl.name.ends_with(".Option");
+                        if !is_option {
+                            return None;
+                        }
+                        let none_idx = decl.variants.iter().position(|v| {
+                            v.name == "None" && matches!(v.shape, crate::items::VariantShape::Unit)
+                        })?;
+                        Some(Expr {
+                            kind: ExprKind::Adt {
+                                adt,
+                                variant: none_idx as u32,
+                                args,
+                                fields: Vec::new(),
+                            },
+                            ty,
+                            span,
+                        })
+                    }
+                    AdtKind::Record | AdtKind::Package => {
+                        let vfields: Vec<(Ty, Option<ast::Expr>)> = decl
+                            .variants
+                            .first()?
+                            .fields
+                            .iter()
+                            .map(|f| (f.ty, f.default.clone()))
+                            .collect();
+                        let mut out = Vec::with_capacity(vfields.len());
+                        for (fty_raw, fdef) in vfields {
+                            let fty = self.types.subst(fty_raw, &args);
+                            if let Some(ast_def) = fdef {
+                                let inferred = self.infer_expected(&ast_def, fty);
+                                out.push(self.coerce_value(inferred, fty, span));
+                            } else {
+                                out.push(self.default_value_expr(fty, span, depth + 1)?);
+                            }
+                        }
+                        Some(Expr {
+                            kind: ExprKind::Adt {
+                                adt,
+                                variant: 0,
+                                args,
+                                fields: out,
+                            },
+                            ty,
+                            span,
+                        })
+                    }
+                    AdtKind::Resource => None,
+                }
+            }
+            TyData::Type
+            | TyData::ConstParam(_)
+            | TyData::ConstU32(_)
+            | TyData::Never
+            | TyData::Slice(_)
+            | TyData::Ref { .. }
+            | TyData::RawPtr { .. }
+            | TyData::Desc(_)
+            | TyData::ErrorUnion { .. }
+            | TyData::Union(_)
+            | TyData::FnPtr { .. }
+            | TyData::Closure { .. }
+            | TyData::ImplCallable { .. }
+            | TyData::Dyn { .. }
+            | TyData::OwnedDyn { .. }
+            | TyData::Param(_)
+            | TyData::SelfParam
+            | TyData::Assoc { .. }
+            | TyData::ArrayConst { .. }
+            | TyData::Opaque(_)
+            | TyData::Var(_)
+            | TyData::Error => None,
+        }
+    }
+
     fn builtin_call(
         &mut self,
         name: &str,
@@ -7083,6 +7265,122 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 ),
             );
             return Some(self.err_expr(span));
+        }
+        if name == "swap" {
+            if explicit.is_some() {
+                self.error(
+                    diag::TYPE_ARGUMENT,
+                    span,
+                    "`swap` takes no explicit type arguments",
+                );
+            }
+            let [a_arg, b_arg] = arguments else {
+                self.error(diag::CALL_ARITY, span, "`swap` expects 2 arguments");
+                return Some(self.err_expr(span));
+            };
+            let left = self.infer(&a_arg.value);
+            let right = self.infer(&b_arg.value);
+            if !crate::thir::is_place(&left.kind) {
+                self.error(
+                    diag::ASSIGN_TARGET,
+                    a_arg.span,
+                    "`swap` arguments must be mutable places (do not write `~`)",
+                );
+                return Some(self.err_expr(span));
+            }
+            if !crate::thir::is_place(&right.kind) {
+                self.error(
+                    diag::ASSIGN_TARGET,
+                    b_arg.span,
+                    "`swap` arguments must be mutable places (do not write `~`)",
+                );
+                return Some(self.err_expr(span));
+            }
+            self.check_mutable_place(&left, "swapped");
+            self.check_mutable_place(&right, "swapped");
+            self.unify(left.ty, right.ty, span);
+            return Some(Expr {
+                kind: ExprKind::Swap {
+                    left: Box::new(left),
+                    right: Box::new(right),
+                },
+                ty: self.types.unit(),
+                span,
+            });
+        }
+        if name == "replace" {
+            if explicit.is_some() {
+                self.error(
+                    diag::TYPE_ARGUMENT,
+                    span,
+                    "`replace` takes no explicit type arguments",
+                );
+            }
+            let [p_arg, v_arg] = arguments else {
+                self.error(diag::CALL_ARITY, span, "`replace` expects 2 arguments");
+                return Some(self.err_expr(span));
+            };
+            let place = self.infer(&p_arg.value);
+            if !crate::thir::is_place(&place.kind) {
+                self.error(
+                    diag::ASSIGN_TARGET,
+                    p_arg.span,
+                    "`replace` first argument must be a mutable place (do not write `~`)",
+                );
+                return Some(self.err_expr(span));
+            }
+            self.check_mutable_place(&place, "replaced");
+            let val = self.infer_expected(&v_arg.value, place.ty);
+            let val = self.coerce_value(val, place.ty, v_arg.span);
+            let ty = self.types.shallow(place.ty);
+            return Some(Expr {
+                kind: ExprKind::Replace {
+                    place: Box::new(place),
+                    value: Box::new(val),
+                },
+                ty,
+                span,
+            });
+        }
+        if name == "take" {
+            if explicit.is_some() {
+                self.error(
+                    diag::TYPE_ARGUMENT,
+                    span,
+                    "`take` takes no explicit type arguments",
+                );
+            }
+            let [p_arg] = arguments else {
+                self.error(diag::CALL_ARITY, span, "`take` expects 1 argument");
+                return Some(self.err_expr(span));
+            };
+            let place = self.infer(&p_arg.value);
+            if !crate::thir::is_place(&place.kind) {
+                self.error(
+                    diag::ASSIGN_TARGET,
+                    p_arg.span,
+                    "`take` argument must be a mutable place (do not write `~`)",
+                );
+                return Some(self.err_expr(span));
+            }
+            self.check_mutable_place(&place, "taken");
+            let ty = self.types.shallow(place.ty);
+            let Some(default_val) = self.default_value_expr(ty, span, 0) else {
+                self.error(
+                    "E-NO-DEFAULT",
+                    span,
+                    "type has no default value for `take`; use `replace(place, value)` instead",
+                );
+                return Some(self.err_expr(span));
+            };
+            return Some(Expr {
+                kind: ExprKind::Replace {
+                    place: Box::new(place),
+                    value: Box::new(default_val),
+                },
+                ty,
+                span,
+            });
         }
         if name == "owned_dyn" || name == "box_new" {
             let (t, ctx_ast) = match explicit {
@@ -10396,7 +10694,9 @@ fn contains_break(e: &Expr) -> bool {
             | ExprKind::Tuple(_)
             | ExprKind::Array(_)
             | ExprKind::Return(_)
-            | ExprKind::Assign { .. } => false,
+            | ExprKind::Assign { .. }
+            | ExprKind::Swap { .. }
+            | ExprKind::Replace { .. } => false,
         }
     }
     walk(e)
@@ -11103,6 +11403,14 @@ impl Finalizer<'_, '_> {
                     ));
                 }
             }
+            ExprKind::Swap { left, right } => {
+                self.expr(left);
+                self.expr(right);
+            }
+            ExprKind::Replace { place, value } => {
+                self.expr(place);
+                self.expr(value);
+            }
         }
     }
 }
@@ -11167,6 +11475,14 @@ fn expr_contains_suspend(e: &Expr) -> bool {
             place: base,
             value: index,
             ..
+        }
+        | ExprKind::Swap {
+            left: base,
+            right: index,
+        }
+        | ExprKind::Replace {
+            place: base,
+            value: index,
         } => expr_contains_suspend(base) || expr_contains_suspend(index),
         ExprKind::Tuple(xs)
         | ExprKind::Array(xs)
@@ -11267,7 +11583,9 @@ fn unwrap_local_ref(e: &Expr) -> Option<LocalId> {
         | ExprKind::Continue
         | ExprKind::Trap
         | ExprKind::Return(_)
-        | ExprKind::Assign { .. } => None,
+        | ExprKind::Assign { .. }
+        | ExprKind::Swap { .. }
+        | ExprKind::Replace { .. } => None,
     }
 }
 
@@ -11332,7 +11650,9 @@ fn unwrap_local_or_borrow_ref(e: &Expr) -> Option<LocalId> {
         | ExprKind::Continue
         | ExprKind::Trap
         | ExprKind::Return(_)
-        | ExprKind::Assign { .. } => None,
+        | ExprKind::Assign { .. }
+        | ExprKind::Swap { .. }
+        | ExprKind::Replace { .. } => None,
     }
 }
 
@@ -11419,6 +11739,14 @@ fn expr_any(e: &Expr, pred: &mut impl FnMut(&Expr) -> bool) -> bool {
             place: base,
             value: index,
             ..
+        }
+        | ExprKind::Swap {
+            left: base,
+            right: index,
+        }
+        | ExprKind::Replace {
+            place: base,
+            value: index,
         } => expr_any(base, pred) || expr_any(index, pred),
         ExprKind::Return(v) => v.as_deref().is_some_and(|x| expr_any(x, pred)),
         ExprKind::ManagedCreate { fields, .. }
@@ -11503,13 +11831,25 @@ fn propagate_tainted_locals(
                 }
             }
             ExprKind::UnsafeBlock(inner) => walk(inner, tainted, may_suspend),
-            ExprKind::Assign { place, value, .. } => {
+            ExprKind::Assign { place, value, .. } | ExprKind::Replace { place, value } => {
                 walk(value, tainted, may_suspend);
                 if let Some(dst) = unwrap_local_ref(place)
                     && expr_mentions_any(value, tainted)
                     && may_suspend(dst)
                 {
                     tainted.insert(dst);
+                }
+            }
+            ExprKind::Swap { left, right } => {
+                if let (Some(l), Some(r)) = (unwrap_local_ref(left), unwrap_local_ref(right)) {
+                    let lt = tainted.contains(&l);
+                    let rt = tainted.contains(&r);
+                    if rt && may_suspend(l) {
+                        tainted.insert(l);
+                    }
+                    if lt && may_suspend(r) {
+                        tainted.insert(r);
+                    }
                 }
             }
             ExprKind::Match { scrutinee, arms } => {
@@ -11666,7 +12006,9 @@ fn local_is_called(e: &Expr, target: LocalId) -> bool {
         | ExprKind::Continue
         | ExprKind::Trap
         | ExprKind::Return(_)
-        | ExprKind::Assign { .. } => false,
+        | ExprKind::Assign { .. }
+        | ExprKind::Swap { .. }
+        | ExprKind::Replace { .. } => false,
     })
 }
 
@@ -11722,7 +12064,9 @@ fn unwrap_capture_ref(e: &Expr) -> Option<u32> {
         | ExprKind::Continue
         | ExprKind::Trap
         | ExprKind::Return(_)
-        | ExprKind::Assign { .. } => None,
+        | ExprKind::Assign { .. }
+        | ExprKind::Swap { .. }
+        | ExprKind::Replace { .. } => None,
     }
 }
 
@@ -11847,10 +12191,13 @@ fn value_is_consumed(e: &Expr, root_local: Option<LocalId>, root_cap: Option<u32
                 rhs: index,
                 ..
             } => walk(base, aliases, root_cap) || walk(index, aliases, root_cap),
-            ExprKind::Assign { place, value, .. } => {
+            ExprKind::Assign { place, value, .. } | ExprKind::Replace { place, value } => {
                 is_alias(value, aliases)
                     || walk(place, aliases, root_cap)
                     || walk(value, aliases, root_cap)
+            }
+            ExprKind::Swap { left, right } => {
+                walk(left, aliases, root_cap) || walk(right, aliases, root_cap)
             }
             ExprKind::Lit(_)
             | ExprKind::ConstGeneric(_)
@@ -12016,7 +12363,9 @@ fn expr_suspends(
         | ExprKind::While { cond: a, body: b }
         | ExprKind::Assign {
             place: a, value: b, ..
-        } => {
+        }
+        | ExprKind::Swap { left: a, right: b }
+        | ExprKind::Replace { place: a, value: b } => {
             expr_suspends(a, items, types, fn_susp, cl_susp)
                 || expr_suspends(b, items, types, fn_susp, cl_susp)
         }
@@ -12279,7 +12628,9 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
             | ExprKind::While { cond: a, body: b }
             | ExprKind::Assign {
                 place: a, value: b, ..
-            } => {
+            }
+            | ExprKind::Swap { left: a, right: b }
+            | ExprKind::Replace { place: a, value: b } => {
                 check_defer_expr(a, items, types, fn_susp, cl_susp, diags);
                 check_defer_expr(b, items, types, fn_susp, cl_susp, diags);
             }
@@ -12428,7 +12779,9 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
             | ExprKind::Continue
             | ExprKind::Trap
             | ExprKind::Return(_)
-            | ExprKind::Assign { .. } => {}
+            | ExprKind::Assign { .. }
+            | ExprKind::Swap { .. }
+            | ExprKind::Replace { .. } => {}
         }
     }
 
@@ -12577,7 +12930,9 @@ fn capture_place_field(expr: &Expr) -> Option<(u32, Option<u32>)> {
             | ExprKind::Continue
             | ExprKind::Trap
             | ExprKind::Return(_)
-            | ExprKind::Assign { .. } => return None,
+            | ExprKind::Assign { .. }
+            | ExprKind::Swap { .. }
+            | ExprKind::Replace { .. } => return None,
         }
     }
 }
@@ -12641,7 +12996,9 @@ fn direct_capture_assign_target(expr: &Expr) -> Option<(u32, Option<u32>)> {
             | ExprKind::Continue
             | ExprKind::Trap
             | ExprKind::Return(_)
-            | ExprKind::Assign { .. } => None,
+            | ExprKind::Assign { .. }
+            | ExprKind::Swap { .. }
+            | ExprKind::Replace { .. } => None,
         },
         ExprKind::TupleField { base, index } => match base.kind {
             ExprKind::Capture(idx) => Some((idx, Some(*index))),
@@ -12694,7 +13051,9 @@ fn direct_capture_assign_target(expr: &Expr) -> Option<(u32, Option<u32>)> {
             | ExprKind::Continue
             | ExprKind::Trap
             | ExprKind::Return(_)
-            | ExprKind::Assign { .. } => None,
+            | ExprKind::Assign { .. }
+            | ExprKind::Swap { .. }
+            | ExprKind::Replace { .. } => None,
         },
         ExprKind::Lit(_)
         | ExprKind::ConstGeneric(_)
@@ -12743,7 +13102,9 @@ fn direct_capture_assign_target(expr: &Expr) -> Option<(u32, Option<u32>)> {
         | ExprKind::Continue
         | ExprKind::Trap
         | ExprKind::Return(_)
-        | ExprKind::Assign { .. } => None,
+        | ExprKind::Assign { .. }
+        | ExprKind::Swap { .. }
+        | ExprKind::Replace { .. } => None,
     }
 }
 
@@ -12900,7 +13261,9 @@ fn analyze_capture_moves(
             | ExprKind::Continue
             | ExprKind::Trap
             | ExprKind::Return(_)
-            | ExprKind::Assign { .. } => {
+            | ExprKind::Assign { .. }
+            | ExprKind::Swap { .. }
+            | ExprKind::Replace { .. } => {
                 let _ = walk_expr(ctx, e, state, res, break_uninit);
             }
         }
@@ -13003,7 +13366,7 @@ fn analyze_capture_moves(
                 state.uninit.extend(rhs_state.uninit);
                 false
             }
-            ExprKind::Assign { place, value, .. } => {
+            ExprKind::Assign { place, value, .. } | ExprKind::Replace { place, value } => {
                 walk_place(ctx, place, state, res, break_uninit.as_deref_mut());
                 let div = walk_expr(ctx, value, state, res, break_uninit);
                 if !div && let Some((ci, opt_field)) = direct_capture_assign_target(place) {
@@ -13014,6 +13377,11 @@ fn analyze_capture_moves(
                     }
                 }
                 div
+            }
+            ExprKind::Swap { left, right } => {
+                walk_place(ctx, left, state, res, break_uninit.as_deref_mut());
+                walk_place(ctx, right, state, res, break_uninit);
+                false
             }
             ExprKind::Adt { fields, .. } | ExprKind::ManagedCreate { fields, .. } => {
                 for f in fields {

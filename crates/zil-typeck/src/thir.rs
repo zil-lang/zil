@@ -245,6 +245,16 @@ pub enum ExprKind {
         op: Option<BinOp>,
         value: Box<Expr>,
     },
+    /// `swap(a, b)`: in-place exchange of two mutable places (`zil_scope.md §2.3`).
+    Swap {
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+    /// `replace(p, v)` / `take(p)`: replace mutable place `p` with `v` and return old value (`zil_scope.md §2.3`).
+    Replace {
+        place: Box<Expr>,
+        value: Box<Expr>,
+    },
     /// Unconditional runtime trap/abort (`Never` type), e.g. from `.unwrap()` on `None`/`.err`.
     Trap,
 }
@@ -302,6 +312,8 @@ pub fn is_place(kind: &ExprKind) -> bool {
         | ExprKind::Continue
         | ExprKind::Return(_)
         | ExprKind::Assign { .. }
+        | ExprKind::Swap { .. }
+        | ExprKind::Replace { .. }
         | ExprKind::Trap => false,
     }
 }
