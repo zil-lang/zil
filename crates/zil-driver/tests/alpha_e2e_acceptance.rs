@@ -1700,7 +1700,7 @@ fn main() -> i32 {
     match f() { .ok(v) => { return v }, .err(e) => { return e } }
 }
 "#,
-            "cannot propagate errors with `?` out of a `defer` block",
+            "cannot propagate errors out of a `defer` block",
         ),
         (
             "defer_nested.zil",

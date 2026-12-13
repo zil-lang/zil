@@ -79,50 +79,95 @@ impl Checker<'_, '_, '_> {
                     )
                 })
             }
-            s::ExprKind::Unary {
-                op: s::UnaryOp::Negate,
-                operand,
-            } if matches!(
-                operand.kind,
-                s::ExprKind::Literal(s::Literal::Integer(_) | s::Literal::Float(_))
-            ) =>
+            s::ExprKind::Neg { expr: operand }
+                if matches!(
+                    operand.kind,
+                    s::ExprKind::Literal(s::Literal::Integer(_) | s::Literal::Float(_))
+                ) =>
             {
                 let s::ExprKind::Literal(literal) = &operand.kind else {
                     unreachable!()
                 };
                 self.literal(literal, expected, true, span)?
             }
-            s::ExprKind::Unary { op, operand } => {
+            s::ExprKind::Neg { expr: operand } => {
                 let mut value = self.expression(env, operand, expected, depth + 1)?;
-                let valid = match op {
-                    s::UnaryOp::Not => value.ty == bool_ty(),
-                    s::UnaryOp::Negate => number(&value.ty),
-                    s::UnaryOp::BitNot => integer(&value.ty),
-                    _ => false,
-                };
-                if !valid {
+                if !number(&value.ty) {
                     return Err(bad(
                         span,
-                        "original CT unary operation has no scalar capability in this Γ",
+                        "original CT negation has no scalar capability in this Γ",
                     ));
                 }
                 if let Some(constant) = value.constant.take() {
                     let carrier = constant.carrier;
-                    let term = match (&constant.term, op) {
-                        (Term::Integer(n), s::UnaryOp::Negate) => Term::Integer(
+                    let term = match &constant.term {
+                        Term::Integer(n) => Term::Integer(
                             n.checked_neg()
                                 .ok_or_else(|| bad(span, "CT scalar negation overflows"))?,
                         ),
-                        (Term::Integer(n), s::UnaryOp::BitNot) => Term::Integer(!n),
-                        (Term::Bool(v), s::UnaryOp::Not) => Term::Bool(!v),
                         _ => {
                             self.alloc(std::mem::size_of::<Constant>(), span)?;
-                            Term::Unary(*op, Box::new(constant))
+                            Term::Unary(CtUnOp::Neg, Box::new(constant))
                         }
                     };
                     value.constant = Some(Constant { carrier, term });
                 }
                 value
+            }
+            s::ExprKind::Not { expr: operand } => {
+                let mut value = self.expression(env, operand, expected, depth + 1)?;
+                if !(value.ty == bool_ty() || integer(&value.ty)) {
+                    return Err(bad(
+                        span,
+                        "original CT not/complement has no scalar capability in this Γ",
+                    ));
+                }
+                if let Some(constant) = value.constant.take() {
+                    let carrier = constant.carrier;
+                    let term = match &constant.term {
+                        Term::Integer(n) => Term::Integer(!n),
+                        Term::Bool(v) => Term::Bool(!v),
+                        _ => {
+                            self.alloc(std::mem::size_of::<Constant>(), span)?;
+                            Term::Unary(CtUnOp::Not, Box::new(constant))
+                        }
+                    };
+                    value.constant = Some(Constant { carrier, term });
+                }
+                value
+            }
+            s::ExprKind::Xor { left, right } => {
+                let hint = self
+                    .operand_hint(env, left, depth + 1)?
+                    .or(self.operand_hint(env, right, depth + 1)?);
+                let target = expected.or(hint.as_ref());
+                let a = self.expression(env, left, target, depth + 1)?;
+                let b = self.expression(env, right, Some(&a.ty), depth + 1)?;
+                if a.ty != b.ty || !integer(&a.ty) {
+                    return Err(bad(
+                        span,
+                        "original CT xor requires matching integer operands",
+                    ));
+                }
+                let constant = match (a.constant, b.constant) {
+                    (Some(lc), Some(rc)) => {
+                        let carrier = lc.carrier;
+                        let term = match (&lc.term, &rc.term) {
+                            (Term::Integer(x), Term::Integer(y)) => Term::Integer(x ^ y),
+                            _ => {
+                                self.alloc(std::mem::size_of::<Constant>(), span)?;
+                                Term::Xor(Box::new(lc), Box::new(rc))
+                            }
+                        };
+                        Some(Constant { carrier, term })
+                    }
+                    _ => None,
+                };
+                Value {
+                    ty: a.ty,
+                    constant,
+                    represented: None,
+                }
             }
             s::ExprKind::Binary { op, left, right } => {
                 if matches!(op, s::BinaryOp::Range | s::BinaryOp::RangeInclusive) {
@@ -551,7 +596,9 @@ impl Checker<'_, '_, '_> {
                     }
                 }
             }
-            s::ExprKind::Group(inner) | s::ExprKind::Unary { operand: inner, .. } => {
+            s::ExprKind::Group(inner)
+            | s::ExprKind::Not { expr: inner }
+            | s::ExprKind::Neg { expr: inner } => {
                 return self.operand_hint(env, inner, depth + 1);
             }
             s::ExprKind::Literal(s::Literal::Integer(text) | s::Literal::Float(text)) => {
@@ -730,7 +777,6 @@ impl Checker<'_, '_, '_> {
                 Remainder => a.checked_rem(*b),
                 BitAnd => Some(a & b),
                 BitOr => Some(a | b),
-                BitXor => Some(a ^ b),
                 ShiftLeft => u32::try_from(*b).ok().and_then(|b| a.checked_shl(b)),
                 ShiftRight => u32::try_from(*b).ok().and_then(|b| a.checked_shr(b)),
                 Equal => return Ok(Some(Term::Bool(a == b))),

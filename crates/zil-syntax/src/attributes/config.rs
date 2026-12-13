@@ -29,14 +29,8 @@ fn value(expression: &Expr, context: &AttributeContext) -> Option<ConfigValue> {
                 .map(ConfigValue::Integer)
         }
         ExprKind::Group(e) => value(e, context),
-        ExprKind::Unary {
-            op: UnaryOp::Not,
-            operand,
-        } => boolean(operand, context).map(|v| ConfigValue::Bool(!v)),
-        ExprKind::Unary {
-            op: UnaryOp::Negate,
-            operand,
-        } => match value(operand, context)? {
+        ExprKind::Not { expr: operand } => boolean(operand, context).map(|v| ConfigValue::Bool(!v)),
+        ExprKind::Neg { expr: operand } => match value(operand, context)? {
             ConfigValue::Integer(v) => v.checked_neg().map(ConfigValue::Integer),
             _ => None,
         },

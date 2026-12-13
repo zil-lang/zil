@@ -85,19 +85,19 @@ fn function_pointer_arrow_takes_complete_return_type() {
     let TypeKind::Function { result, .. } = &aliases[0].kind else {
         panic!();
     };
-    assert!(matches!(result.kind, TypeKind::Optional(_)));
-    let TypeKind::Optional(inner) = &aliases[1].kind else {
+    assert!(matches!(result.kind, TypeKind::Optional { .. }));
+    let TypeKind::Optional { ty: inner } = &aliases[1].kind else {
         panic!();
     };
     let TypeKind::Group(inner) = &inner.kind else {
         panic!();
     };
     assert!(matches!(inner.kind, TypeKind::Function { .. }));
-    let TypeKind::Function { result, params } = &aliases[2].kind else {
+    let TypeKind::Function { result, params, .. } = &aliases[2].kind else {
         panic!();
     };
     assert_eq!(params.len(), 1);
-    assert!(matches!(result.kind, TypeKind::Error { .. }));
+    assert!(matches!(result.kind, TypeKind::ErrorUnion { .. }));
 }
 
 #[test]

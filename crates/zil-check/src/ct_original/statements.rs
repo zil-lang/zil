@@ -75,11 +75,25 @@ impl Checker<'_, '_, '_> {
                         "original CT compound assignment has no scalar operation",
                     ));
                 }
-                if matches!(
-                    op,
-                    s::AssignOp::BitAnd | s::AssignOp::BitOr | s::AssignOp::BitXor
-                ) && !integer(&expected)
-                {
+                if matches!(op, s::AssignOp::BitAnd | s::AssignOp::BitOr) && !integer(&expected) {
+                    return Err(bad(
+                        span,
+                        "original CT bit assignment needs integer carrier",
+                    ));
+                }
+                if let s::ExprKind::Name(name) = &target.kind {
+                    if let Some(binding) = env.values.iter_mut().rev().find(|row| row.name == *name)
+                    {
+                        binding.value.constant = None;
+                        binding.value.represented = None;
+                    }
+                }
+                Ok(false)
+            }
+            s::StmtKind::XorAssign { target, value } => {
+                let expected = self.mutable_place(env, target, depth + 1)?;
+                self.expression(env, value, Some(&expected), depth + 1)?;
+                if !integer(&expected) {
                     return Err(bad(
                         span,
                         "original CT bit assignment needs integer carrier",
@@ -115,7 +129,9 @@ impl Checker<'_, '_, '_> {
                 self.invalidate_values(env);
                 Ok(yes_terminal && no_terminal)
             }
-            s::StmtKind::While { condition, body } => {
+            s::StmtKind::While {
+                condition, body, ..
+            } => {
                 let mut inner = self.environment_copy(env, span)?;
                 self.condition(&mut inner, condition, depth + 1)?;
                 inner.loops += 1;
@@ -128,6 +144,7 @@ impl Checker<'_, '_, '_> {
                 pattern,
                 iterable,
                 body,
+                ..
             } => {
                 let mut inner = self.environment_copy(env, span)?;
                 let element = self.iterable(env, iterable, depth + 1)?;
@@ -144,7 +161,7 @@ impl Checker<'_, '_, '_> {
                 self.invalidate_values(env);
                 Ok(false)
             }
-            s::StmtKind::Loop(body) => {
+            s::StmtKind::Loop { body, .. } => {
                 let mut inner = self.environment_copy(env, span)?;
                 inner.loops += 1;
                 self.block(&mut inner, body, depth + 1)?;
@@ -268,10 +285,12 @@ impl Checker<'_, '_, '_> {
                     Ok(false)
                 }
             },
-            s::StmtKind::Defer(_) | s::StmtKind::With { .. } | s::StmtKind::Unsafe(_) => Err(bad(
-                span,
-                "pure CT execution cannot acquire runtime resource, defer, or unsafe obligations",
-            )),
+            s::StmtKind::Defer(_) | s::StmtKind::CoalesceAssign { .. } | s::StmtKind::Unsafe(_) => {
+                Err(bad(
+                    span,
+                    "pure CT execution cannot acquire runtime resource, defer, coalesce-assign, or unsafe obligations",
+                ))
+            }
         }
     }
     pub(super) fn meta_block(
@@ -505,11 +524,12 @@ impl Checker<'_, '_, '_> {
                 }
                 Ok(())
             }
-            s::PatternKind::Reference { .. }
+            s::PatternKind::BindRef { .. }
+            | s::PatternKind::BindSome { .. }
             | s::PatternKind::Deref { .. }
             | s::PatternKind::ErrorArm { .. } => Err(bad(
                 span,
-                "pure CT patterns cannot carry runtime borrow or ErrorUnion obligations",
+                "pure CT patterns cannot carry runtime borrow, optional, or ErrorUnion obligations",
             )),
         }
     }
@@ -543,7 +563,8 @@ impl Checker<'_, '_, '_> {
                     self.pattern_names(&field.pattern, names, depth + 1)?;
                 }
             }
-            s::PatternKind::Reference { pattern, .. }
+            s::PatternKind::BindRef { pattern, .. }
+            | s::PatternKind::BindSome { pattern }
             | s::PatternKind::Deref { pattern, .. }
             | s::PatternKind::ErrorArm { pattern, .. } => {
                 self.pattern_names(pattern, names, depth + 1)?

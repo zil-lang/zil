@@ -80,7 +80,8 @@ fn constant_order(a: &Constant, b: &Constant) -> Ordering {
             Term::Literal(_) => 3,
             Term::Unary(..) => 4,
             Term::Binary(..) => 5,
-            Term::Convert(_) => 6,
+            Term::Xor(..) => 6,
+            Term::Convert(_) => 7,
         }
     }
     (a.carrier as u8)
@@ -98,6 +99,9 @@ fn constant_order(a: &Constant, b: &Constant) -> Ordering {
                 .cmp(&(*b as u8))
                 .then_with(|| constant_order(x, z))
                 .then_with(|| constant_order(y, w)),
+            (Term::Xor(x, y), Term::Xor(z, w)) => {
+                constant_order(x, z).then_with(|| constant_order(y, w))
+            }
             (Term::Convert(a), Term::Convert(b)) => constant_order(a, b),
             _ => Ordering::Equal,
         })
@@ -120,7 +124,7 @@ impl Checker<'_, '_, '_> {
                 let child = self.term_bytes(value, span, depth + 1)?;
                 self.bytes_add(size_of::<Constant>(), child, span)
             }
-            Term::Binary(_, a, b) => {
+            Term::Binary(_, a, b) | Term::Xor(a, b) => {
                 let a = self.term_bytes(a, span, depth + 1)?;
                 let b = self.term_bytes(b, span, depth + 1)?;
                 let children = self.bytes_add(a, b, span)?;

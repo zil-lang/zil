@@ -202,7 +202,7 @@ impl Parser<'_> {
             }
             self.bump();
             self.newlines();
-            if op.is_none() && self.closure_ahead() {
+            if matches!(op, InfixOp::Pipeline) && self.closure_ahead() {
                 return self.fail(
                     "E-PARSE-PIPE-LAMBDA",
                     "a pipeline lambda target must be parenthesized",
@@ -212,17 +212,20 @@ impl Parser<'_> {
             let span = left.span.join(right.span);
             left = Expr {
                 semantic: Default::default(),
-                kind: if let Some(op) = op {
-                    ExprKind::Binary {
+                kind: match op {
+                    InfixOp::Binary(op) => ExprKind::Binary {
                         op,
                         left: Box::new(left),
                         right: Box::new(right),
-                    }
-                } else {
-                    ExprKind::Pipeline {
+                    },
+                    InfixOp::Xor => ExprKind::Xor {
+                        left: Box::new(left),
+                        right: Box::new(right),
+                    },
+                    InfixOp::Pipeline => ExprKind::Pipeline {
                         input: Box::new(left),
                         target: Box::new(right),
-                    }
+                    },
                 },
                 span,
             };
@@ -231,31 +234,46 @@ impl Parser<'_> {
     }
     fn prefix(&mut self, record: bool) -> P<Expr> {
         let start = self.peek().span;
+        enum PrefixKind {
+            Not,
+            Neg,
+            Deref,
+            Borrow,
+            Give,
+        }
         let op = match self.peek().kind {
-            TokenKind::Symbol(Symbol::Bang) => Some(UnaryOp::Not),
-            TokenKind::Symbol(Symbol::Minus) => Some(UnaryOp::Negate),
-            TokenKind::Symbol(Symbol::Tilde) => Some(UnaryOp::BitNot),
-            TokenKind::Symbol(Symbol::Star) => Some(UnaryOp::Dereference),
-            TokenKind::Symbol(Symbol::Amp) => Some(UnaryOp::Borrow),
-            _ if self.at_word("give") => Some(UnaryOp::Give),
+            TokenKind::Symbol(Symbol::Bang | Symbol::Tilde) => Some(PrefixKind::Not),
+            TokenKind::Symbol(Symbol::Minus) => Some(PrefixKind::Neg),
+            TokenKind::Symbol(Symbol::Star) => Some(PrefixKind::Deref),
+            TokenKind::Symbol(Symbol::Amp) => Some(PrefixKind::Borrow),
+            _ if self.at_word("give") => Some(PrefixKind::Give),
             _ => None,
         };
-        if let Some(mut op) = op {
+        if let Some(op) = op {
             self.bump();
-            if matches!(op, UnaryOp::Borrow | UnaryOp::Give) {
+            if matches!(op, PrefixKind::Borrow | PrefixKind::Give) {
                 self.newlines();
             }
-            if op == UnaryOp::Borrow && self.eat_word("mut") {
-                op = UnaryOp::BorrowMut;
+            let unique = if matches!(op, PrefixKind::Borrow) && self.eat_word("mut") {
                 self.newlines();
-            }
-            let operand = self.nested(|p| p.prefix(record))?;
+                true
+            } else {
+                false
+            };
+            let operand = Box::new(self.nested(|p| p.prefix(record))?);
+            let kind = match op {
+                PrefixKind::Not => ExprKind::Not { expr: operand },
+                PrefixKind::Neg => ExprKind::Neg { expr: operand },
+                PrefixKind::Deref => ExprKind::Deref { expr: operand },
+                PrefixKind::Borrow => ExprKind::Borrow {
+                    expr: operand,
+                    unique,
+                },
+                PrefixKind::Give => ExprKind::Give { expr: operand },
+            };
             return Ok(Expr {
                 semantic: Default::default(),
-                kind: ExprKind::Unary {
-                    op,
-                    operand: Box::new(operand),
-                },
+                kind,
                 span: self.span_from(start),
             });
         }
@@ -504,7 +522,9 @@ impl Parser<'_> {
                     }
                 }
             } else if self.eat(Symbol::Question) {
-                ExprKind::Try(Box::new(object))
+                ExprKind::Propagate {
+                    expr: Box::new(object),
+                }
             } else if record && self.at(Symbol::LBrace) && value_type_path(&object) {
                 object = self.record(Some(object))?;
                 continue;
@@ -512,7 +532,7 @@ impl Parser<'_> {
                 let path = expression_path(&object).expect("checked above");
                 self.bump();
                 let tree = self.token_tree()?;
-                ExprKind::SyntaxIsland { path, tree }
+                ExprKind::SyntaxExt { path, tree }
             } else {
                 break;
             };
@@ -663,35 +683,41 @@ fn expression_path(expr: &Expr) -> Option<Vec<String>> {
         _ => None,
     }
 }
-fn binary(kind: TokenKind) -> Option<(u8, Option<BinaryOp>)> {
+enum InfixOp {
+    Pipeline,
+    Xor,
+    Binary(BinaryOp),
+}
+
+fn binary(kind: TokenKind) -> Option<(u8, InfixOp)> {
     let TokenKind::Symbol(symbol) = kind else {
         return None;
     };
     Some(match symbol {
-        Symbol::Pipe => (1, None),
-        Symbol::BarBar => (2, Some(BinaryOp::Or)),
-        Symbol::AmpAmp => (3, Some(BinaryOp::And)),
-        Symbol::EqEq => (4, Some(BinaryOp::Equal)),
-        Symbol::BangEq => (4, Some(BinaryOp::NotEqual)),
-        Symbol::Lt => (4, Some(BinaryOp::Less)),
-        Symbol::LtEq => (4, Some(BinaryOp::LessEqual)),
-        Symbol::Gt => (4, Some(BinaryOp::Greater)),
-        Symbol::GtEq => (4, Some(BinaryOp::GreaterEqual)),
-        Symbol::DotDot => (5, Some(BinaryOp::Range)),
-        Symbol::DotDotEq => (5, Some(BinaryOp::RangeInclusive)),
-        Symbol::Bar => (6, Some(BinaryOp::BitOr)),
-        Symbol::Caret => (7, Some(BinaryOp::BitXor)),
-        Symbol::Amp => (8, Some(BinaryOp::BitAnd)),
-        Symbol::Shl => (9, Some(BinaryOp::ShiftLeft)),
-        Symbol::Shr => (9, Some(BinaryOp::ShiftRight)),
-        Symbol::Plus => (10, Some(BinaryOp::Add)),
-        Symbol::Minus => (10, Some(BinaryOp::Subtract)),
-        Symbol::PlusWrapping => (10, Some(BinaryOp::AddWrapping)),
-        Symbol::MinusWrapping => (10, Some(BinaryOp::SubtractWrapping)),
-        Symbol::Star => (11, Some(BinaryOp::Multiply)),
-        Symbol::Slash => (11, Some(BinaryOp::Divide)),
-        Symbol::Percent => (11, Some(BinaryOp::Remainder)),
-        Symbol::StarWrapping => (11, Some(BinaryOp::MultiplyWrapping)),
+        Symbol::Pipe => (1, InfixOp::Pipeline),
+        Symbol::BarBar => (2, InfixOp::Binary(BinaryOp::Or)),
+        Symbol::AmpAmp => (3, InfixOp::Binary(BinaryOp::And)),
+        Symbol::EqEq => (4, InfixOp::Binary(BinaryOp::Equal)),
+        Symbol::BangEq => (4, InfixOp::Binary(BinaryOp::NotEqual)),
+        Symbol::Lt => (4, InfixOp::Binary(BinaryOp::Less)),
+        Symbol::LtEq => (4, InfixOp::Binary(BinaryOp::LessEqual)),
+        Symbol::Gt => (4, InfixOp::Binary(BinaryOp::Greater)),
+        Symbol::GtEq => (4, InfixOp::Binary(BinaryOp::GreaterEqual)),
+        Symbol::DotDot => (5, InfixOp::Binary(BinaryOp::Range)),
+        Symbol::DotDotEq => (5, InfixOp::Binary(BinaryOp::RangeInclusive)),
+        Symbol::Bar => (6, InfixOp::Binary(BinaryOp::BitOr)),
+        Symbol::Caret | Symbol::BarCaret => (7, InfixOp::Xor),
+        Symbol::Amp => (8, InfixOp::Binary(BinaryOp::BitAnd)),
+        Symbol::Shl => (9, InfixOp::Binary(BinaryOp::ShiftLeft)),
+        Symbol::Shr => (9, InfixOp::Binary(BinaryOp::ShiftRight)),
+        Symbol::Plus => (10, InfixOp::Binary(BinaryOp::Add)),
+        Symbol::Minus => (10, InfixOp::Binary(BinaryOp::Subtract)),
+        Symbol::PlusWrapping => (10, InfixOp::Binary(BinaryOp::AddWrapping)),
+        Symbol::MinusWrapping => (10, InfixOp::Binary(BinaryOp::SubtractWrapping)),
+        Symbol::Star => (11, InfixOp::Binary(BinaryOp::Multiply)),
+        Symbol::Slash => (11, InfixOp::Binary(BinaryOp::Divide)),
+        Symbol::Percent => (11, InfixOp::Binary(BinaryOp::Remainder)),
+        Symbol::StarWrapping => (11, InfixOp::Binary(BinaryOp::MultiplyWrapping)),
         _ => return None,
     })
 }

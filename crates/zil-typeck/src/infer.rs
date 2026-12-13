@@ -1506,7 +1506,14 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 else_body.as_ref(),
                 span,
             ))),
-            ast::StmtKind::While { condition, body } => {
+            ast::StmtKind::While {
+                label,
+                condition,
+                body,
+            } => {
+                if label.is_some() {
+                    self.unsupported("labeled while loops", span);
+                }
                 self.loop_depth += 1;
                 let (out, ty) = match condition {
                     ast::Condition::Expression(c) => {
@@ -1573,7 +1580,10 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 self.loop_depth -= 1;
                 e(out, ty)
             }
-            ast::StmtKind::Loop(body) => {
+            ast::StmtKind::Loop { label, body } => {
+                if label.is_some() {
+                    self.unsupported("labeled loops", span);
+                }
                 self.loop_depth += 1;
                 let body = self.block(body);
                 self.loop_depth -= 1;
@@ -1664,7 +1674,6 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     ast::AssignOp::Remainder => Some(BinOp::Rem),
                     ast::AssignOp::BitAnd => Some(BinOp::BitAnd),
                     ast::AssignOp::BitOr => Some(BinOp::BitOr),
-                    ast::AssignOp::BitXor => Some(BinOp::BitXor),
                 };
                 let rhs = if bin.is_none() {
                     let v = self.infer_expected(value, place.ty);
@@ -1682,6 +1691,24 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     },
                     unit,
                 )
+            }
+            ast::StmtKind::XorAssign { target, value } => {
+                let place = self.infer(target);
+                self.check_assignable(&place);
+                let v = self.infer(value);
+                self.coerce(&v, place.ty, value.span);
+                e(
+                    ExprKind::Assign {
+                        place: Box::new(place),
+                        op: Some(BinOp::BitXor),
+                        value: Box::new(v),
+                    },
+                    unit,
+                )
+            }
+            ast::StmtKind::CoalesceAssign { .. } => {
+                self.unsupported("coalesce assignment", span);
+                None
             }
             ast::StmtKind::Expression(x) => Some(Stmt::Expr(self.infer(x))),
             ast::StmtKind::Yield(val_expr) => {
@@ -1738,10 +1765,14 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 Some(Stmt::Defer(expr))
             }
             ast::StmtKind::For {
+                label,
                 pattern,
                 iterable,
                 body,
             } => {
+                if label.is_some() {
+                    self.unsupported("labeled for loops", span);
+                }
                 if let ast::ExprKind::Binary {
                     op: op @ (ast::BinaryOp::Range | ast::BinaryOp::RangeInclusive),
                     left,
@@ -1943,10 +1974,6 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 } else {
                     self.infer_collection_for(pattern, iterable, body, span)
                 }
-            }
-            ast::StmtKind::With { .. } => {
-                self.unsupported("with statements", span);
-                None
             }
             ast::StmtKind::Unsafe(b) => {
                 self.in_unsafe += 1;
@@ -2380,18 +2407,22 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     fields: out,
                 }
             }
-            ast::PatternKind::Reference {
-                mutable: is_mut,
+            ast::PatternKind::BindRef {
+                unique: is_mut,
                 pattern: inner,
             } => {
                 if ref_mode == Some(false) && *is_mut {
                     self.error(
                         diag::TYPE_MISMATCH,
                         span,
-                        "cannot bind `ref mut` inside a shared `ref` pattern",
+                        "cannot bind an exclusive reference pattern inside a shared reference pattern",
                     );
                 }
                 return self.pattern_with_ref(inner, expected, mutable, Some(*is_mut));
+            }
+            ast::PatternKind::BindSome { .. } => {
+                self.unsupported("non-null binding patterns", span);
+                PatKind::Wild
             }
             ast::PatternKind::Deref {
                 mutable: pat_mut,
@@ -2757,7 +2788,12 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 let ty = self.types.intern(TyData::Array { element, length });
                 mk(ExprKind::Array(items), ty)
             }
-            ast::ExprKind::Unary { op, operand } => self.unary(*op, operand, span),
+            ast::ExprKind::Not { expr } => self.infer_not(expr, span),
+            ast::ExprKind::Neg { expr } => self.infer_neg(expr, span),
+            ast::ExprKind::Borrow { expr, unique } => self.infer_borrow(expr, *unique, span),
+            ast::ExprKind::Deref { expr } => self.infer_deref(expr, span),
+            ast::ExprKind::Give { expr } => self.infer_give(expr, span),
+            ast::ExprKind::Xor { left, right } => self.infer_xor(left, right, span),
             ast::ExprKind::Binary { op, left, right } => self.binary(*op, left, right, span),
             ast::ExprKind::Member { object, member } => self.member(e, object, member, span),
             ast::ExprKind::Call { callee, arguments } => self.call(callee, arguments, span),
@@ -2901,7 +2937,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     for g in arguments {
                         match g {
                             ast::GenericArg::Type(t) => explicit_tys.push(self.resolve_written(t)),
-                            ast::GenericArg::Lifetime(_) => {}
+                            ast::GenericArg::Scope(_) => {}
                             ast::GenericArg::Const(expr) => {
                                 explicit_tys.push(self.resolve_const_generic_arg(expr));
                             }
@@ -2939,12 +2975,12 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             ast::ExprKind::Slice { object, start, end } => {
                 self.infer_slice_borrow(object, start.as_deref(), end.as_deref(), false, span)
             }
-            ast::ExprKind::Try(inner) => {
+            ast::ExprKind::Propagate { expr: inner } => {
                 if self.defer_depth > 0 {
                     self.error(
                         diag::LOOP_CONTROL,
                         span,
-                        "cannot propagate errors with `?` out of a `defer` block",
+                        "cannot propagate errors out of a `defer` block",
                     );
                     return self.err_expr(span);
                 }
@@ -2963,14 +2999,14 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             self.error(
                                 diag::TRY_ERROR_TYPE,
                                 span,
-                                "`?` error type does not match the enclosing function's error type",
+                                "propagation error type does not match the enclosing function's error type",
                             );
                         }
                     } else if !matches!(self.types.data(ret_t), TyData::Error) {
                         self.error(
                             diag::TRY_RETURN_TYPE,
                             span,
-                            "`?` requires the enclosing function to return an error union",
+                            "error propagation requires the enclosing function to return an error union",
                         );
                     }
                     mk(ExprKind::Try(Box::new(x)), ok_ty)
@@ -2990,7 +3026,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         self.error(
                             diag::TRY_RETURN_TYPE,
                             span,
-                            "`?` on `Option` requires the enclosing function to return `Option`",
+                            "optional propagation requires the enclosing function to return an optional value",
                         );
                     }
                     mk(ExprKind::Try(Box::new(x)), ok_ty)
@@ -3000,10 +3036,50 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     self.error(
                         diag::TRY_NOT_ERROR,
                         span,
-                        "`?` requires an error union or `Option` operand",
+                        "propagation requires an error union or optional operand",
                     );
                     self.err_expr(span)
                 }
+            }
+            ast::ExprKind::Place { .. } => {
+                self.unsupported("scope placement expressions", span);
+                self.err_expr(span)
+            }
+            ast::ExprKind::AddrOf { .. } => {
+                self.unsupported("raw address-of expressions", span);
+                self.err_expr(span)
+            }
+            ast::ExprKind::OptionalChain { .. } => {
+                self.unsupported("optional chaining expressions", span);
+                self.err_expr(span)
+            }
+            ast::ExprKind::Coalesce { .. } => {
+                self.unsupported("coalesce expressions", span);
+                self.err_expr(span)
+            }
+            ast::ExprKind::Merge { .. } => {
+                self.unsupported("scope merge blocks", span);
+                self.err_expr(span)
+            }
+            ast::ExprKind::Go { .. } => {
+                self.unsupported("async go expressions", span);
+                self.err_expr(span)
+            }
+            ast::ExprKind::Select { .. } => {
+                self.unsupported("async select expressions", span);
+                self.err_expr(span)
+            }
+            ast::ExprKind::SyncBlock { .. } => {
+                self.unsupported("sync blocks", span);
+                self.err_expr(span)
+            }
+            ast::ExprKind::Block { .. } => {
+                self.unsupported("labeled block expressions", span);
+                self.err_expr(span)
+            }
+            ast::ExprKind::Return(_) | ast::ExprKind::Break | ast::ExprKind::Continue => {
+                self.unsupported("control-flow expressions", span);
+                self.err_expr(span)
             }
             ast::ExprKind::Closure {
                 move_capture,
@@ -3031,7 +3107,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             ast::ExprKind::MetaBlock(block) => self.infer_meta_block(block, span, None),
             ast::ExprKind::MetaSplice(_)
             | ast::ExprKind::Quote { .. }
-            | ast::ExprKind::SyntaxIsland { .. } => {
+            | ast::ExprKind::SyntaxExt { .. } => {
                 self.unsupported("compile-time evaluation", span);
                 self.err_expr(span)
             }
@@ -3410,7 +3486,17 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | ast::ExprKind::ReceiverMember(_)
             | ast::ExprKind::Group(_)
             | ast::ExprKind::Ascribed { .. }
-            | ast::ExprKind::Unary { .. }
+            | ast::ExprKind::Not { .. }
+            | ast::ExprKind::Neg { .. }
+            | ast::ExprKind::Borrow { .. }
+            | ast::ExprKind::Deref { .. }
+            | ast::ExprKind::Place { .. }
+            | ast::ExprKind::AddrOf { .. }
+            | ast::ExprKind::Propagate { .. }
+            | ast::ExprKind::OptionalChain { .. }
+            | ast::ExprKind::Coalesce { .. }
+            | ast::ExprKind::Xor { .. }
+            | ast::ExprKind::Give { .. }
             | ast::ExprKind::Binary { .. }
             | ast::ExprKind::Pipeline { .. }
             | ast::ExprKind::Member { .. }
@@ -3418,12 +3504,19 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | ast::ExprKind::Call { .. }
             | ast::ExprKind::Index { .. }
             | ast::ExprKind::Slice { .. }
-            | ast::ExprKind::Try(_)
             | ast::ExprKind::Record { .. }
+            | ast::ExprKind::Merge { .. }
+            | ast::ExprKind::Go { .. }
+            | ast::ExprKind::Select { .. }
+            | ast::ExprKind::SyncBlock { .. }
+            | ast::ExprKind::Block { .. }
+            | ast::ExprKind::Return(_)
+            | ast::ExprKind::Break
+            | ast::ExprKind::Continue
             | ast::ExprKind::MetaEval(_)
             | ast::ExprKind::MetaSplice(_)
             | ast::ExprKind::Quote { .. }
-            | ast::ExprKind::SyntaxIsland { .. } => self.infer(expr),
+            | ast::ExprKind::SyntaxExt { .. } => self.infer(expr),
         }
     }
 
@@ -3665,201 +3758,243 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         }
     }
 
-    fn unary(&mut self, op: ast::UnaryOp, operand: &ast::Expr, span: Span) -> Expr {
+    fn infer_neg(&mut self, operand: &ast::Expr, span: Span) -> Expr {
         let mk = |kind, ty| Expr { kind, ty, span };
-        match op {
-            ast::UnaryOp::Negate => {
-                // A negated numeric literal is one literal, so that the
-                // minimum of a signed type is writable.
-                if let ast::ExprKind::Literal(
-                    l @ (ast::Literal::Integer(_) | ast::Literal::Float(_)),
-                ) = &operand.kind
-                {
-                    return match self.literal(l, span) {
-                        Some((Lit::Int(v), ty)) => mk(ExprKind::Lit(Lit::Int(-v)), ty),
-                        Some((Lit::Float(v), ty)) => mk(ExprKind::Lit(Lit::Float(-v)), ty),
-                        Some((Lit::Unit | Lit::Bool(_), _)) | None => self.err_expr(span),
-                    };
-                }
-                let x = self.infer(operand);
-                let ty = x.ty;
-                mk(
-                    ExprKind::Unary {
-                        op: UnOp::Neg,
-                        operand: Box::new(x),
-                    },
-                    ty,
-                )
-            }
-            ast::UnaryOp::Not => {
-                let x = self.infer(operand);
+        // A negated numeric literal is one literal, so that the
+        // minimum of a signed type is writable.
+        if let ast::ExprKind::Literal(l @ (ast::Literal::Integer(_) | ast::Literal::Float(_))) =
+            &operand.kind
+        {
+            return match self.literal(l, span) {
+                Some((Lit::Int(v), ty)) => mk(ExprKind::Lit(Lit::Int(-v)), ty),
+                Some((Lit::Float(v), ty)) => mk(ExprKind::Lit(Lit::Float(-v)), ty),
+                Some((Lit::Unit | Lit::Bool(_), _)) | None => self.err_expr(span),
+            };
+        }
+        let x = self.infer(operand);
+        let ty = x.ty;
+        mk(
+            ExprKind::Unary {
+                op: UnOp::Neg,
+                operand: Box::new(x),
+            },
+            ty,
+        )
+    }
+
+    fn infer_not(&mut self, operand: &ast::Expr, span: Span) -> Expr {
+        let mk = |kind, ty| Expr { kind, ty, span };
+        let x = self.infer(operand);
+        let xt = self.types.shallow(x.ty);
+        let ty = match self.types.data(xt) {
+            TyData::Bool => self.types.bool(),
+            TyData::Int(_) => x.ty,
+            TyData::Var(v) if self.types.var_kind(*v) == VarKind::Int => x.ty,
+            TyData::Error => self.types.error(),
+            TyData::Unit
+            | TyData::Never
+            | TyData::Float(_)
+            | TyData::Adt { .. }
+            | TyData::Tuple(_)
+            | TyData::Union(_)
+            | TyData::Array { .. }
+            | TyData::Slice(_)
+            | TyData::Ref { .. }
+            | TyData::Managed(_)
+            | TyData::Desc(_)
+            | TyData::Opaque(_)
+            | TyData::ErrorUnion { .. }
+            | TyData::FnPtr { .. }
+            | TyData::Closure { .. }
+            | TyData::ImplCallable { .. }
+            | TyData::Dyn { .. }
+            | TyData::OwnedDyn { .. }
+            | TyData::Param(_)
+            | TyData::SelfParam
+            | TyData::Assoc { .. }
+            | TyData::ArrayConst { .. }
+            | TyData::ConstParam(_)
+            | TyData::ConstU32(_)
+            | TyData::Type
+            | TyData::Var(_) => {
                 let b = self.types.bool();
                 self.coerce(&x, b, operand.span);
-                mk(
-                    ExprKind::Unary {
-                        op: UnOp::Not,
-                        operand: Box::new(x),
-                    },
-                    b,
-                )
+                b
             }
-            ast::UnaryOp::BitNot => {
-                let x = self.infer(operand);
-                let ty = x.ty;
-                mk(
-                    ExprKind::Unary {
-                        op: UnOp::Not,
-                        operand: Box::new(x),
-                    },
-                    ty,
-                )
+        };
+        mk(
+            ExprKind::Unary {
+                op: UnOp::Not,
+                operand: Box::new(x),
+            },
+            ty,
+        )
+    }
+
+    fn infer_deref(&mut self, operand: &ast::Expr, span: Span) -> Expr {
+        let mk = |kind, ty| Expr { kind, ty, span };
+        let x = self.infer(operand);
+        let xt = self.types.shallow(x.ty);
+        match self.types.data(xt).clone() {
+            TyData::Ref { pointee, .. } => mk(ExprKind::Deref(Box::new(x)), pointee),
+            TyData::Error => self.err_expr(span),
+            TyData::Var(_) => {
+                self.error(
+                    diag::TYPE_INFERENCE,
+                    span,
+                    "the type must be known before dereferencing",
+                );
+                self.err_expr(span)
             }
-            ast::UnaryOp::Dereference => {
-                let x = self.infer(operand);
-                let xt = self.types.shallow(x.ty);
-                match self.types.data(xt).clone() {
-                    TyData::Ref { pointee, .. } => mk(ExprKind::Deref(Box::new(x)), pointee),
-                    TyData::Error => self.err_expr(span),
-                    TyData::Var(_) => {
-                        self.error(
-                            diag::TYPE_INFERENCE,
-                            span,
-                            "the type must be known before dereferencing",
-                        );
-                        self.err_expr(span)
-                    }
-                    TyData::Unit
-                    | TyData::Type
-                    | TyData::ConstParam(_)
-                    | TyData::ConstU32(_)
-                    | TyData::Bool
-                    | TyData::Never
-                    | TyData::Int(_)
-                    | TyData::Float(_)
-                    | TyData::Adt { .. }
-                    | TyData::Tuple(_)
-                    | TyData::Array { .. }
-                    | TyData::ArrayConst { .. }
-                    | TyData::Slice(_)
-                    | TyData::Managed(_)
-                    | TyData::Desc(_)
-                    | TyData::Opaque(_)
-                    | TyData::ErrorUnion { .. }
-                    | TyData::Union(_)
-                    | TyData::FnPtr { .. }
-                    | TyData::Closure { .. }
-                    | TyData::ImplCallable { .. }
-                    | TyData::Dyn { .. }
-                    | TyData::OwnedDyn { .. }
-                    | TyData::Param(_)
-                    | TyData::SelfParam
-                    | TyData::Assoc { .. } => {
-                        self.error(
-                            diag::OPERATOR_TYPE,
-                            span,
-                            "only an address can be dereferenced",
-                        );
-                        self.err_expr(span)
-                    }
-                }
+            TyData::Unit
+            | TyData::Type
+            | TyData::ConstParam(_)
+            | TyData::ConstU32(_)
+            | TyData::Bool
+            | TyData::Never
+            | TyData::Int(_)
+            | TyData::Float(_)
+            | TyData::Adt { .. }
+            | TyData::Tuple(_)
+            | TyData::Array { .. }
+            | TyData::ArrayConst { .. }
+            | TyData::Slice(_)
+            | TyData::Managed(_)
+            | TyData::Desc(_)
+            | TyData::Opaque(_)
+            | TyData::ErrorUnion { .. }
+            | TyData::Union(_)
+            | TyData::FnPtr { .. }
+            | TyData::Closure { .. }
+            | TyData::ImplCallable { .. }
+            | TyData::Dyn { .. }
+            | TyData::OwnedDyn { .. }
+            | TyData::Param(_)
+            | TyData::SelfParam
+            | TyData::Assoc { .. } => {
+                self.error(
+                    diag::OPERATOR_TYPE,
+                    span,
+                    "only an address can be dereferenced",
+                );
+                self.err_expr(span)
             }
-            ast::UnaryOp::Borrow | ast::UnaryOp::BorrowMut => {
-                let mutable = op == ast::UnaryOp::BorrowMut;
-                if let ast::ExprKind::Slice { object, start, end } = &operand.kind {
-                    let base = self.infer(object);
-                    let base = self.auto_deref(base);
-                    if mutable && is_place(&base.kind) {
-                        self.check_mutable_place(&base, "borrowed exclusively");
-                    }
-                    let start = start.as_ref().map(|e| Box::new(self.infer(e)));
-                    let end = end.as_ref().map(|e| Box::new(self.infer(e)));
-                    let bt = self.types.shallow(base.ty);
-                    let elem = if let TyData::Array { element, .. }
-                    | TyData::ArrayConst { element, .. }
-                    | TyData::Slice(element) = *self.types.data(bt)
-                    {
-                        element
-                    } else if matches!(self.types.data(bt), TyData::Error) {
-                        self.types.error()
-                    } else {
-                        self.error(
-                            diag::OPERATOR_TYPE,
-                            span,
-                            "only arrays and slices can be sliced",
-                        );
-                        self.types.error()
-                    };
-                    let slice_ty = self.types.intern(TyData::Slice(elem));
-                    let ty = self.types.intern(TyData::Ref {
-                        region: None,
-                        mutable,
-                        pointee: slice_ty,
-                    });
-                    return mk(
-                        ExprKind::SliceBorrow {
-                            mutable,
-                            place: Box::new(base),
-                            start,
-                            end,
-                        },
-                        ty,
-                    );
-                }
-                let x = self.infer(operand);
-                if mutable && is_place(&x.kind) {
-                    self.check_mutable_place(&x, "borrowed exclusively");
-                }
-                let ty = self.types.intern(TyData::Ref {
-                    region: None,
+        }
+    }
+
+    fn infer_borrow(&mut self, operand: &ast::Expr, mutable: bool, span: Span) -> Expr {
+        let mk = |kind, ty| Expr { kind, ty, span };
+        if let ast::ExprKind::Slice { object, start, end } = &operand.kind {
+            let base = self.infer(object);
+            let base = self.auto_deref(base);
+            if mutable && is_place(&base.kind) {
+                self.check_mutable_place(&base, "borrowed exclusively");
+            }
+            let start = start.as_ref().map(|e| Box::new(self.infer(e)));
+            let end = end.as_ref().map(|e| Box::new(self.infer(e)));
+            let bt = self.types.shallow(base.ty);
+            let elem = if let TyData::Array { element, .. }
+            | TyData::ArrayConst { element, .. }
+            | TyData::Slice(element) = *self.types.data(bt)
+            {
+                element
+            } else if matches!(self.types.data(bt), TyData::Error) {
+                self.types.error()
+            } else {
+                self.error(
+                    diag::OPERATOR_TYPE,
+                    span,
+                    "only arrays and slices can be sliced",
+                );
+                self.types.error()
+            };
+            let slice_ty = self.types.intern(TyData::Slice(elem));
+            let ty = self.types.intern(TyData::Ref {
+                region: None,
+                mutable,
+                pointee: slice_ty,
+            });
+            return mk(
+                ExprKind::SliceBorrow {
                     mutable,
-                    pointee: x.ty,
-                });
-                mk(
-                    ExprKind::Borrow {
-                        mutable,
-                        place: Box::new(x),
-                    },
-                    ty,
-                )
+                    place: Box::new(base),
+                    start,
+                    end,
+                },
+                ty,
+            );
+        }
+        let x = self.infer(operand);
+        if mutable && is_place(&x.kind) {
+            self.check_mutable_place(&x, "borrowed exclusively");
+        }
+        let ty = self.types.intern(TyData::Ref {
+            region: None,
+            mutable,
+            pointee: x.ty,
+        });
+        mk(
+            ExprKind::Borrow {
+                mutable,
+                place: Box::new(x),
+            },
+            ty,
+        )
+    }
+
+    fn infer_give(&mut self, operand: &ast::Expr, span: Span) -> Expr {
+        let mk = |kind, ty| Expr { kind, ty, span };
+        let x = self.infer(operand);
+        if !is_place(&x.kind) {
+            self.error(
+                diag::GIVE_TYPE,
+                span,
+                "`give` requires a place holding a managed resource",
+            );
+            return self.err_expr(span);
+        }
+        let xt = self.types.shallow(x.ty);
+        if matches!(self.types.data(xt), TyData::Managed(_)) {
+            if let ExprKind::Capture(idx) = x.kind
+                && let Some(env) = self.capture_stack.last_mut()
+                && let Some(entry) = env.captures.get_mut(idx as usize)
+            {
+                entry.consumed = true;
             }
-            ast::UnaryOp::Give => {
-                let x = self.infer(operand);
-                if !is_place(&x.kind) {
-                    self.error(
-                        diag::GIVE_TYPE,
-                        span,
-                        "`give` requires a place holding a managed resource",
-                    );
-                    return self.err_expr(span);
-                }
-                let xt = self.types.shallow(x.ty);
-                if matches!(self.types.data(xt), TyData::Managed(_)) {
-                    if let ExprKind::Capture(idx) = x.kind
-                        && let Some(env) = self.capture_stack.last_mut()
-                        && let Some(entry) = env.captures.get_mut(idx as usize)
-                    {
-                        entry.consumed = true;
-                    }
-                    let ty = x.ty;
-                    mk(ExprKind::Give(Box::new(x)), ty)
-                } else if matches!(self.types.data(xt), TyData::Desc(_)) {
-                    self.error(
-                        diag::GIVE_DESCRIPTOR,
-                        span,
-                        "cannot `give` a resource descriptor",
-                    );
-                    self.err_expr(span)
-                } else if matches!(self.types.data(xt), TyData::Error) {
-                    self.err_expr(span)
-                } else {
-                    self.error(
-                        diag::GIVE_TYPE,
-                        span,
-                        "`give` requires a `Managed` resource place",
-                    );
-                    self.err_expr(span)
-                }
-            }
+            let ty = x.ty;
+            mk(ExprKind::Give(Box::new(x)), ty)
+        } else if matches!(self.types.data(xt), TyData::Desc(_)) {
+            self.error(
+                diag::GIVE_DESCRIPTOR,
+                span,
+                "cannot `give` a resource descriptor",
+            );
+            self.err_expr(span)
+        } else if matches!(self.types.data(xt), TyData::Error) {
+            self.err_expr(span)
+        } else {
+            self.error(
+                diag::GIVE_TYPE,
+                span,
+                "`give` requires a `Managed` resource place",
+            );
+            self.err_expr(span)
+        }
+    }
+
+    fn infer_xor(&mut self, left: &ast::Expr, right: &ast::Expr, span: Span) -> Expr {
+        let lhs = self.infer(left);
+        let rhs = self.infer(right);
+        self.unify(lhs.ty, rhs.ty, span);
+        let ty = lhs.ty;
+        Expr {
+            kind: ExprKind::Binary {
+                op: BinOp::BitXor,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            },
+            ty,
+            span,
         }
     }
 
@@ -3902,7 +4037,6 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             ast::BinaryOp::ShiftLeft => BinOp::Shl,
             ast::BinaryOp::ShiftRight => BinOp::Shr,
             ast::BinaryOp::BitAnd => BinOp::BitAnd,
-            ast::BinaryOp::BitXor => BinOp::BitXor,
             ast::BinaryOp::BitOr => BinOp::BitOr,
             ast::BinaryOp::Equal => BinOp::Eq,
             ast::BinaryOp::NotEqual => BinOp::Ne,
@@ -4105,7 +4239,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 for g in given {
                     match g {
                         ast::GenericArg::Type(t) => explicit_tys.push(self.resolve_written(t)),
-                        ast::GenericArg::Lifetime(_) => {}
+                        ast::GenericArg::Scope(_) => {}
                         ast::GenericArg::Const(expr) => {
                             explicit_tys.push(self.resolve_const_generic_arg(expr));
                         }
@@ -4312,7 +4446,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             for g in enum_type_args {
                 match g {
                     ast::GenericArg::Type(t) => explicit_tys.push(self.resolve_written(t)),
-                    ast::GenericArg::Lifetime(_) => {}
+                    ast::GenericArg::Scope(_) => {}
                     ast::GenericArg::Const(expr) => {
                         explicit_tys.push(self.resolve_const_generic_arg(expr));
                     }
@@ -7747,7 +7881,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 for g in given {
                     match g {
                         ast::GenericArg::Type(t) => out.push(self.resolve_written(t)),
-                        ast::GenericArg::Lifetime(_) => {}
+                        ast::GenericArg::Scope(_) => {}
                         ast::GenericArg::Const(expr) => {
                             out.push(self.resolve_const_generic_arg(expr));
                         }
@@ -10817,7 +10951,8 @@ fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::ArrowBody) -> Cl
     fn bind_pattern(pat: &ast::Pattern, scope: &mut Vec<String>) {
         match &pat.kind {
             ast::PatternKind::Name(n) => scope.push(n.clone()),
-            ast::PatternKind::Reference { pattern, .. }
+            ast::PatternKind::BindRef { pattern, .. }
+            | ast::PatternKind::BindSome { pattern }
             | ast::PatternKind::Deref { pattern, .. }
             | ast::PatternKind::ErrorArm { pattern, .. } => bind_pattern(pattern, scope),
             ast::PatternKind::Tuple(ps) | ast::PatternKind::Constructor { arguments: ps, .. } => {
@@ -10835,7 +10970,7 @@ fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::ArrowBody) -> Cl
     }
 
     /// Extracts `(root_name, has_projection)` for a direct place path without
-    /// crossing a `Dereference`.
+    /// crossing a `Deref`.
     fn root_place_name(expr: &ast::Expr) -> Option<(&str, bool)> {
         match &expr.kind {
             ast::ExprKind::Name(n) => Some((n.as_str(), false)),
@@ -10851,20 +10986,37 @@ fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::ArrowBody) -> Cl
             | ast::ExprKind::ReceiverMember(_)
             | ast::ExprKind::Tuple(_)
             | ast::ExprKind::Array(_)
-            | ast::ExprKind::Unary { .. }
+            | ast::ExprKind::Not { .. }
+            | ast::ExprKind::Neg { .. }
+            | ast::ExprKind::Borrow { .. }
+            | ast::ExprKind::Deref { .. }
+            | ast::ExprKind::Place { .. }
+            | ast::ExprKind::AddrOf { .. }
+            | ast::ExprKind::Propagate { .. }
+            | ast::ExprKind::OptionalChain { .. }
+            | ast::ExprKind::Coalesce { .. }
+            | ast::ExprKind::Xor { .. }
+            | ast::ExprKind::Give { .. }
             | ast::ExprKind::Binary { .. }
             | ast::ExprKind::Pipeline { .. }
             | ast::ExprKind::TypeApply { .. }
             | ast::ExprKind::Call { .. }
-            | ast::ExprKind::Try(_)
             | ast::ExprKind::Record { .. }
             | ast::ExprKind::Closure { .. }
             | ast::ExprKind::If { .. }
+            | ast::ExprKind::Merge { .. }
+            | ast::ExprKind::Go { .. }
+            | ast::ExprKind::Select { .. }
+            | ast::ExprKind::SyncBlock { .. }
+            | ast::ExprKind::Block { .. }
+            | ast::ExprKind::Return(_)
+            | ast::ExprKind::Break
+            | ast::ExprKind::Continue
             | ast::ExprKind::MetaEval(_)
             | ast::ExprKind::MetaSplice(_)
             | ast::ExprKind::Quote { .. }
             | ast::ExprKind::MetaBlock(_)
-            | ast::ExprKind::SyntaxIsland { .. } => None,
+            | ast::ExprKind::SyntaxExt { .. } => None,
         }
     }
 
@@ -10904,20 +11056,37 @@ fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::ArrowBody) -> Cl
             | ast::ExprKind::ReceiverMember(_)
             | ast::ExprKind::Tuple(_)
             | ast::ExprKind::Array(_)
-            | ast::ExprKind::Unary { .. }
+            | ast::ExprKind::Not { .. }
+            | ast::ExprKind::Neg { .. }
+            | ast::ExprKind::Borrow { .. }
+            | ast::ExprKind::Deref { .. }
+            | ast::ExprKind::Place { .. }
+            | ast::ExprKind::AddrOf { .. }
+            | ast::ExprKind::Propagate { .. }
+            | ast::ExprKind::OptionalChain { .. }
+            | ast::ExprKind::Coalesce { .. }
+            | ast::ExprKind::Xor { .. }
+            | ast::ExprKind::Give { .. }
             | ast::ExprKind::Binary { .. }
             | ast::ExprKind::Pipeline { .. }
             | ast::ExprKind::TypeApply { .. }
             | ast::ExprKind::Call { .. }
-            | ast::ExprKind::Try(_)
             | ast::ExprKind::Record { .. }
             | ast::ExprKind::Closure { .. }
             | ast::ExprKind::If { .. }
+            | ast::ExprKind::Merge { .. }
+            | ast::ExprKind::Go { .. }
+            | ast::ExprKind::Select { .. }
+            | ast::ExprKind::SyncBlock { .. }
+            | ast::ExprKind::Block { .. }
+            | ast::ExprKind::Return(_)
+            | ast::ExprKind::Break
+            | ast::ExprKind::Continue
             | ast::ExprKind::MetaEval(_)
             | ast::ExprKind::MetaSplice(_)
             | ast::ExprKind::Quote { .. }
             | ast::ExprKind::MetaBlock(_)
-            | ast::ExprKind::SyntaxIsland { .. } => {
+            | ast::ExprKind::SyntaxExt { .. } => {
                 scan_expr(expr, false, force_move, bound, out);
             }
         }
@@ -10934,22 +11103,39 @@ fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::ArrowBody) -> Cl
                 | ast::ExprKind::ReceiverMember(_)
                 | ast::ExprKind::Tuple(_)
                 | ast::ExprKind::Array(_)
-                | ast::ExprKind::Unary { .. }
+                | ast::ExprKind::Not { .. }
+                | ast::ExprKind::Neg { .. }
+                | ast::ExprKind::Borrow { .. }
+                | ast::ExprKind::Deref { .. }
+                | ast::ExprKind::Place { .. }
+                | ast::ExprKind::AddrOf { .. }
+                | ast::ExprKind::Propagate { .. }
+                | ast::ExprKind::OptionalChain { .. }
+                | ast::ExprKind::Coalesce { .. }
+                | ast::ExprKind::Xor { .. }
+                | ast::ExprKind::Give { .. }
                 | ast::ExprKind::Binary { .. }
                 | ast::ExprKind::Pipeline { .. }
                 | ast::ExprKind::Member { .. }
                 | ast::ExprKind::Call { .. }
                 | ast::ExprKind::Index { .. }
                 | ast::ExprKind::Slice { .. }
-                | ast::ExprKind::Try(_)
                 | ast::ExprKind::Record { .. }
                 | ast::ExprKind::Closure { .. }
                 | ast::ExprKind::If { .. }
+                | ast::ExprKind::Merge { .. }
+                | ast::ExprKind::Go { .. }
+                | ast::ExprKind::Select { .. }
+                | ast::ExprKind::SyncBlock { .. }
+                | ast::ExprKind::Block { .. }
+                | ast::ExprKind::Return(_)
+                | ast::ExprKind::Break
+                | ast::ExprKind::Continue
                 | ast::ExprKind::MetaEval(_)
                 | ast::ExprKind::MetaSplice(_)
                 | ast::ExprKind::Quote { .. }
                 | ast::ExprKind::MetaBlock(_)
-                | ast::ExprKind::SyntaxIsland { .. } => return expr,
+                | ast::ExprKind::SyntaxExt { .. } => return expr,
             }
         }
     }
@@ -10975,35 +11161,87 @@ fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::ArrowBody) -> Cl
             ast::ExprKind::Group(inner) | ast::ExprKind::Ascribed { value: inner, .. } => {
                 scan_expr(inner, in_value_pos, force_move, bound, out);
             }
-            ast::ExprKind::Unary { op, operand } => match op {
-                ast::UnaryOp::Borrow => scan_place(operand, force_move, bound, out),
-                ast::UnaryOp::BorrowMut => {
-                    if let Some((n, _)) = root_place_name(operand)
-                        && !is_bound(bound, n)
-                    {
-                        out.mutated.insert(n.to_string());
-                    }
-                    scan_place(operand, force_move, bound, out);
+            ast::ExprKind::Borrow {
+                expr: operand,
+                unique: false,
+            } => scan_place(operand, force_move, bound, out),
+            ast::ExprKind::Borrow {
+                expr: operand,
+                unique: true,
+            } => {
+                if let Some((n, _)) = root_place_name(operand)
+                    && !is_bound(bound, n)
+                {
+                    out.mutated.insert(n.to_string());
                 }
-                ast::UnaryOp::Give => {
-                    if let Some((n, _)) = root_place_name(operand)
-                        && !is_bound(bound, n)
-                    {
-                        out.moved.insert(n.to_string());
-                        out.given.insert(n.to_string());
-                    }
-                    scan_place(operand, force_move, bound, out);
+                scan_place(operand, force_move, bound, out);
+            }
+            ast::ExprKind::AddrOf {
+                expr: operand,
+                write,
+            } => {
+                if *write
+                    && let Some((n, _)) = root_place_name(operand)
+                    && !is_bound(bound, n)
+                {
+                    out.mutated.insert(n.to_string());
                 }
-                ast::UnaryOp::Not
-                | ast::UnaryOp::Negate
-                | ast::UnaryOp::BitNot
-                | ast::UnaryOp::Dereference => {
-                    scan_expr(operand, false, force_move, bound, out);
+                scan_place(operand, force_move, bound, out);
+            }
+            ast::ExprKind::Give { expr: operand } => {
+                if let Some((n, _)) = root_place_name(operand)
+                    && !is_bound(bound, n)
+                {
+                    out.moved.insert(n.to_string());
+                    out.given.insert(n.to_string());
                 }
-            },
-            ast::ExprKind::Binary { left, right, .. } => {
+                scan_place(operand, force_move, bound, out);
+            }
+            ast::ExprKind::Place { expr: operand, .. } => {
+                scan_expr(operand, true, force_move, bound, out);
+            }
+            ast::ExprKind::Not { expr: operand }
+            | ast::ExprKind::Neg { expr: operand }
+            | ast::ExprKind::Deref { expr: operand } => {
+                scan_expr(operand, false, force_move, bound, out);
+            }
+            ast::ExprKind::Binary { left, right, .. } | ast::ExprKind::Xor { left, right } => {
                 scan_expr(left, false, force_move, bound, out);
                 scan_expr(right, false, force_move, bound, out);
+            }
+            ast::ExprKind::Coalesce { expr, else_expr } => {
+                scan_expr(expr, true, force_move, bound, out);
+                scan_expr(else_expr, true, force_move, bound, out);
+            }
+            ast::ExprKind::OptionalChain { expr, postfix } => {
+                scan_expr(expr, in_value_pos, force_move, bound, out);
+                for step in postfix {
+                    match step {
+                        ast::ChainStep::Member { .. }
+                        | ast::ChainStep::Propagate { .. }
+                        | ast::ChainStep::Deref { .. }
+                        | ast::ChainStep::Borrow { .. }
+                        | ast::ChainStep::AddrOf { .. }
+                        | ast::ChainStep::Place { .. }
+                        | ast::ChainStep::TypeApply { .. } => {}
+                        ast::ChainStep::Index { index, .. } => {
+                            scan_expr(index, true, force_move, bound, out);
+                        }
+                        ast::ChainStep::Slice { start, end, .. } => {
+                            if let Some(s) = start {
+                                scan_expr(s, true, force_move, bound, out);
+                            }
+                            if let Some(e) = end {
+                                scan_expr(e, true, force_move, bound, out);
+                            }
+                        }
+                        ast::ChainStep::Call { arguments, .. } => {
+                            for arg in arguments {
+                                scan_expr(&arg.value, true, force_move, bound, out);
+                            }
+                        }
+                    }
+                }
             }
             ast::ExprKind::Pipeline { input, target } => {
                 scan_expr(input, true, force_move, bound, out);
@@ -11124,22 +11362,39 @@ fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::ArrowBody) -> Cl
                     | ast::ExprKind::Ascribed { .. }
                     | ast::ExprKind::Tuple(_)
                     | ast::ExprKind::Array(_)
-                    | ast::ExprKind::Unary { .. }
+                    | ast::ExprKind::Not { .. }
+                    | ast::ExprKind::Neg { .. }
+                    | ast::ExprKind::Borrow { .. }
+                    | ast::ExprKind::Deref { .. }
+                    | ast::ExprKind::Place { .. }
+                    | ast::ExprKind::AddrOf { .. }
+                    | ast::ExprKind::Propagate { .. }
+                    | ast::ExprKind::OptionalChain { .. }
+                    | ast::ExprKind::Coalesce { .. }
+                    | ast::ExprKind::Xor { .. }
+                    | ast::ExprKind::Give { .. }
                     | ast::ExprKind::Binary { .. }
                     | ast::ExprKind::Pipeline { .. }
                     | ast::ExprKind::TypeApply { .. }
                     | ast::ExprKind::Call { .. }
                     | ast::ExprKind::Index { .. }
                     | ast::ExprKind::Slice { .. }
-                    | ast::ExprKind::Try(_)
                     | ast::ExprKind::Record { .. }
                     | ast::ExprKind::Closure { .. }
                     | ast::ExprKind::If { .. }
+                    | ast::ExprKind::Merge { .. }
+                    | ast::ExprKind::Go { .. }
+                    | ast::ExprKind::Select { .. }
+                    | ast::ExprKind::SyncBlock { .. }
+                    | ast::ExprKind::Block { .. }
+                    | ast::ExprKind::Return(_)
+                    | ast::ExprKind::Break
+                    | ast::ExprKind::Continue
                     | ast::ExprKind::MetaEval(_)
                     | ast::ExprKind::MetaSplice(_)
                     | ast::ExprKind::Quote { .. }
                     | ast::ExprKind::MetaBlock(_)
-                    | ast::ExprKind::SyntaxIsland { .. } => {
+                    | ast::ExprKind::SyntaxExt { .. } => {
                         scan_expr(callee, false, force_move, bound, out);
                     }
                 }
@@ -11153,7 +11408,7 @@ fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::ArrowBody) -> Cl
             ast::ExprKind::TypeApply { callee, .. } => {
                 scan_expr(callee, false, force_move, bound, out);
             }
-            ast::ExprKind::Try(inner) => {
+            ast::ExprKind::Propagate { expr: inner } => {
                 scan_expr(inner, true, force_move, bound, out);
             }
             ast::ExprKind::Tuple(items) | ast::ExprKind::Array(items) => {
@@ -11198,13 +11453,37 @@ fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::ArrowBody) -> Cl
                 scan_arrow_body(body, force_move || *move_capture, bound, out);
                 bound.pop();
             }
-            ast::ExprKind::Literal(_)
+            ast::ExprKind::Merge { body: block, .. }
+            | ast::ExprKind::SyncBlock { block }
+            | ast::ExprKind::Block { block, .. } => {
+                scan_block(block, force_move, bound, out);
+            }
+            ast::ExprKind::Go { body, .. } => match body {
+                ast::GoBody::Expr(ex) => scan_expr(ex, true, force_move, bound, out),
+                ast::GoBody::Block(b) => scan_block(b, force_move, bound, out),
+            },
+            ast::ExprKind::Select { arms } => {
+                for arm in arms {
+                    scan_expr(&arm.candidate, true, force_move, bound, out);
+                    bound.push(Vec::new());
+                    if let Some(scope) = bound.last_mut() {
+                        bind_pattern(&arm.pattern, scope);
+                    }
+                    scan_arrow_body(&arm.handler, force_move, bound, out);
+                    bound.pop();
+                }
+            }
+            ast::ExprKind::Return(Some(e)) => scan_expr(e, true, force_move, bound, out),
+            ast::ExprKind::Return(None)
+            | ast::ExprKind::Break
+            | ast::ExprKind::Continue
+            | ast::ExprKind::Literal(_)
             | ast::ExprKind::ReceiverMember(_)
             | ast::ExprKind::MetaEval(_)
             | ast::ExprKind::MetaSplice(_)
             | ast::ExprKind::Quote { .. }
             | ast::ExprKind::MetaBlock(_)
-            | ast::ExprKind::SyntaxIsland { .. } => {}
+            | ast::ExprKind::SyntaxExt { .. } => {}
         }
     }
 
@@ -11238,7 +11517,9 @@ fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::ArrowBody) -> Cl
                     bind_pattern(pattern, scope);
                 }
             }
-            ast::StmtKind::Assign { target, value, .. } => {
+            ast::StmtKind::Assign { target, value, .. }
+            | ast::StmtKind::XorAssign { target, value }
+            | ast::StmtKind::CoalesceAssign { target, value } => {
                 if let Some((n, _)) = root_place_name(target)
                     && !is_bound(bound, n)
                 {
@@ -11258,7 +11539,9 @@ fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::ArrowBody) -> Cl
             | ast::StmtKind::Break
             | ast::StmtKind::Continue
             | ast::StmtKind::Meta(_) => {}
-            ast::StmtKind::Defer(b) | ast::StmtKind::Loop(b) | ast::StmtKind::Unsafe(b) => {
+            ast::StmtKind::Defer(b)
+            | ast::StmtKind::Loop { body: b, .. }
+            | ast::StmtKind::Unsafe(b) => {
                 scan_block(b, force_move, bound, out);
             }
             ast::StmtKind::If {
@@ -11277,7 +11560,9 @@ fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::ArrowBody) -> Cl
                     }
                 }
             }
-            ast::StmtKind::While { condition, body } => {
+            ast::StmtKind::While {
+                condition, body, ..
+            } => {
                 bound.push(Vec::new());
                 scan_condition(condition, force_move, bound, out);
                 scan_block(body, force_move, bound, out);
@@ -11287,6 +11572,7 @@ fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::ArrowBody) -> Cl
                 pattern,
                 iterable,
                 body,
+                ..
             } => {
                 scan_expr(iterable, true, force_move, bound, out);
                 bound.push(Vec::new());
@@ -11309,12 +11595,6 @@ fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::ArrowBody) -> Cl
                     scan_arrow_body(&arm.body, force_move, bound, out);
                     bound.pop();
                 }
-            }
-            ast::StmtKind::With { name, value, body } => {
-                scan_expr(value, true, force_move, bound, out);
-                bound.push(vec![name.clone()]);
-                scan_block(body, force_move, bound, out);
-                bound.pop();
             }
             ast::StmtKind::Expression(e) => {
                 scan_expr(e, false, force_move, bound, out);

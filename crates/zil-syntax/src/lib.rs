@@ -4,9 +4,12 @@
 
 pub mod ast;
 pub mod attributes;
+pub mod fix;
 pub mod format;
 pub mod lexer;
 mod parser;
+pub mod print;
+pub mod syntax_table;
 pub mod token;
 pub mod unicode;
 
