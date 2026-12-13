@@ -16,8 +16,8 @@
 | **Stage 0 盘点与基线** | 0 | `goal`（不改 `main`） | 第 5 节全量映射（2,239 `.zil` + 15 crate）、测试数（637 = 634 pass + 3 `3a66763` 既发回归）、云端 Rust 性能基线（`#46212093682`）、功能链拆解 | ✅ 已完成 | [stage0-audit](records/zil2-refactor-stage0-audit.md) |
 | **R0 主线 CI 止血** | 0.5 | `fix/baseline-ci-llvm-api` | 修复 `main@c8e7462` 上 `3a66763` 引入的双回归：`zil-llvm-api` 参数属性（移除无效 `nocapture`）与 `calloc`/`realloc`/`free` `nobuiltin`（恢复 3 项 O2 OOM/零泄漏测试） | ✅ 已合入 `main` | [PR #194](https://github.com/zil-lang/zil/pull/194) (`fb16a7d`)，5/5 CI 全绿 |
 | **R1A 具名节点与单一对照表** | 1 | `feat/named-ast-syntax-table` | `zil-syntax` 单一写法↔节点表、规范 §2.5/异步 §2 具名 AST 节点、表驱动 AST 打印器、删 `with x =`、`check-architecture.mjs` 禁止下游运算符字面量匹配、`zil fix` 解析器迁移引擎 | ✅ 已合入 `main` | [PR #195](https://github.com/zil-lang/zil/pull/195) (`58b5023`)，4/4 CI 全绿（[`#49141240701`](https://github.com/zil-lang/zil/actions/runs/49141240701)、[`#49141240702`](https://github.com/zil-lang/zil/actions/runs/49141240702)、[`#49141240734`](https://github.com/zil-lang/zil/actions/runs/49141240734)） |
-| **R1B 符号终态、链式与裸指针、全仓迁移** | 1 | `feat/zil2-surface-syntax-and-chaining` | 切至 2.0 终态语法（`give` 暂留）；`T!E`（成功在前）+ `.ok`/`.err`；`!`/`?.`/`?[`/`??`/`??=` 与 `T^&`/`T~&`/`.^&`/`.~&`/`unsafe` 解引用与 FFI 全链双后端原生；保留 trait 统一为 `Send`/`Share` + 新增 `Linear`/`StableAddr`/`SyncOnly`；`#name { ... }`；`zil fix` 迁移全仓 `.zil`/测试/文档/示例；旧拼写报错提示；合入 `spec/syntax.md` | 🔄 进行中 | — |
-| **R2A 安全律、路径与字段摘要** | 2 | `feat/scope-safety-law-and-summaries` | `zil-check.md` B1–B2：CFG/存活区间、规范路径、安全律、不相交证明（`a != b`/`i != j`/字段）、包内 SCC 字段摘要、`with @p`/`with self` 合同、`StableAddr` 兄弟借用、`swap`/`replace`/`take` | ⏳ 待开工 | — |
+| **R1B 符号终态、链式与裸指针、全仓迁移** | 1 | `feat/zil2-surface-syntax-and-chaining` | 切至 2.0 终态语法（`give` 暂留）；`T!E`（成功在前）+ `.ok`/`.err`；`!`/`?.`/`?[`/`??`/`??=` 与 `T^&`/`T~&`/`.^&`/`.~&`/`unsafe` 解引用与 FFI 全链双后端原生；保留 trait 统一为 `Send`/`Share` + 新增 `Linear`/`StableAddr`/`SyncOnly`；`#name { ... }`；`zil fix` 迁移全仓 `.zil`/测试/文档/示例；旧拼写报错提示；合入 `spec/syntax.md` | ✅ 已合入 `main` | [PR #196](https://github.com/zil-lang/zil/pull/196) (`98882ac`)，5/5 CI 全绿（Linux [`#49151737007`](https://github.com/zil-lang/zil/actions/runs/49151737007)、Windows [`#49151737021`](https://github.com/zil-lang/zil/actions/runs/49151737021)、Win Bringup [`#49151737020`](https://github.com/zil-lang/zil/actions/runs/49151737020)、Docs [`#49151736990`](https://github.com/zil-lang/zil/actions/runs/49151736990)）；迁移前后 `modules`/`generic-option-result`/`json-processor`（17,430 行）LLVM IR 逐位一致；全仓 2,231 `.zil` 零旧语法残留；1,800+ `.zil` 往返解析一致 |
+| **R2A 安全律、路径与字段摘要** | 2 | `feat/scope-safety-law-and-summaries` | `zil-check.md` B1–B2：CFG/存活区间、规范路径、安全律、不相交证明（`a != b`/`i != j`/字段）、包内 SCC 字段摘要、`with @p`/`with self` 合同、`StableAddr` 兄弟借用、`swap`/`replace`/`take` | 🔄 进行中 | — |
 | **R2B 域身份、安置、紧凑域与 Pool** | 2 | `feat/scope-identity-placement-compact` | `zil_scope §3, §5, §6.2, §7, §8.1, §8.3`：流敏感域身份 $\rho$、`x@p`/`try_place`、`struct @S`、紧凑域 `: u32/: u16`、`<@s>`、§6.2 省略 `@`、分段 bump/帧内槽/紧凑偏移双后端代码生成、`Pool<T>`/`Key<@p>` | ⏳ 待开工 | — |
 | **R2C 并入块、线性类型与跨线程** | 2 | `feat/scope-merge-linear-threads` | `zil-check.md` B3.1–B3.3（`§5.1, §8.2, §9`）：`@g { ... }` 暂存/交出/撤销/并行子段、`Linear`/`?Linear`/`abandon`/`for` `close`、跨线程 `Send`/`Share` 与 `impl !Send`/`impl !Share` | ⏳ 待开工 | — |
 | **R2D 跨包有效签名、TBAA/noalias 与全量判例** | 2 | `feat/scope-cross-pkg-tbaa-conformance` | `zil-check.md` B3.4（`§7.3, §11.1, §12`）：跨包有效签名与兼容、`_` 可见性分区、§11.1 TBAA/noalias（核对 v0.14 README 两项待复核）、移植 §12 与 formal v0.9 全部判例、合入 `spec/scope.md` | ⏳ 待开工 | — |
@@ -28,6 +28,10 @@
 | **R5 产品门与 2.0-alpha** | 5 | `release/zil-lang-2.0-alpha` | Rust 对照基准、8 类日常应用 Linux & Windows 双后端、`validation/product-gates.json` 全过、`_zil_design.md` 升为 `ZIL-LANG-2.0` | ⏳ 待开工 | — |
 
 **共存期限登记**：Stage 2（域模型核心）与 Stage 3（旧概念退出）之间的短暂共存期限仅限于 `R2A`–`R3B` 窗口，必须在 `R3B` 合入 `main` 时完全清零（零兼容层残留）。
+
+**v0.14 待复核项核对记录**：
+1. **泛型下的链式展平 vs §5.1 出口类别判定**（已于 R1B 实现并验证）：`infer_optional_chain` 仅展平静态可见的 `Option`/`ErrorUnion` 层，绝不剥离泛型类型参数 `TyData::Param`（实测 `fn unwrap_wrapper_opt<T: Copy>(w: Wrapper<T>?) -> T?` 实例化 `T = i32?` 时保持 `i32??` 不展平），确保参数多态性与 §5.1 编译期确定失败出口判定严格一致。
+2. **裸指针 `T~&` 自 `T~` 自动转换后与 §11.1 `noalias` 相容性**（待 R2D 实现 §11.1 `noalias` 时落地）：按保守规则，凡被转为裸指针或取 `.^&`/`.~&` 的 `T~`/`T^` 参数不标 LLVM `noalias`。
 
 ---
 
