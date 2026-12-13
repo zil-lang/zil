@@ -340,6 +340,7 @@ impl LoanTable {
                 let (dest_place, value) = match &inst.kind {
                     InstructionKind::Assign { dest, value } => (dest, value),
                     InstructionKind::Drop { .. }
+                    | InstructionKind::Abandon { .. }
                     | InstructionKind::Replace { .. }
                     | InstructionKind::Swap { .. }
                     | InstructionKind::StorageLive(_)
@@ -713,6 +714,7 @@ fn instruction_back(live: &mut BitSet, kind: &InstructionKind) {
         }
         InstructionKind::Assign { .. }
         | InstructionKind::Drop { .. }
+        | InstructionKind::Abandon { .. }
         | InstructionKind::Replace { .. }
         | InstructionKind::Swap { .. }
         | InstructionKind::ScopeEnter(_)
@@ -736,6 +738,7 @@ fn instruction_back_gen_kill(uses: &mut BitSet, kill: &mut BitSet, kind: &Instru
         }
         InstructionKind::Assign { .. }
         | InstructionKind::Drop { .. }
+        | InstructionKind::Abandon { .. }
         | InstructionKind::Replace { .. }
         | InstructionKind::Swap { .. }
         | InstructionKind::ScopeEnter(_)

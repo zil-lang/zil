@@ -101,7 +101,7 @@ fn wire_adversarial_inputs_safe_reject() {
 
     // Adversarial huge sequence length must fail with SequenceTooLong, never OOM.
     let mut huge_len = b"ZIRB".to_vec();
-    huge_len.extend_from_slice(&1u32.to_le_bytes());
+    huge_len.extend_from_slice(&mod_bytes[4..8]);
     huge_len.extend_from_slice(&u32::MAX.to_le_bytes());
     assert!(matches!(
         decode_module(&huge_len),

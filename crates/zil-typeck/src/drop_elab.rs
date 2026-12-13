@@ -59,6 +59,7 @@ fn step_instruction(
         | InstructionKind::UnsafeExit => return,
         InstructionKind::Assign { .. }
         | InstructionKind::Drop { .. }
+        | InstructionKind::Abandon { .. }
         | InstructionKind::Replace { .. }
         | InstructionKind::Swap { .. }
         | InstructionKind::RegisterDefer { .. } => {}
@@ -216,7 +217,7 @@ fn place_cleanup_uninit(
             let adt = *adt;
             let args = *args;
             let def = tys.adt(adt);
-            if def.user_drop || def.scope_addr.is_some() {
+            if def.user_drop || def.is_linear || def.scope_addr.is_some() {
                 return false;
             }
             let variant = if def.variants.len() == 1 {
@@ -324,7 +325,7 @@ fn collect_live_cleanup_places(
             let adt = *adt;
             let args = *args;
             let def = tys.adt(adt);
-            if def.user_drop || def.scope_addr.is_some() {
+            if def.user_drop || def.is_linear || def.scope_addr.is_some() {
                 out.push(place.clone());
                 return;
             }
@@ -473,7 +474,11 @@ fn collect_conditional_cleanup_places(
         TyKind::Adt { adt, args } => {
             let (is_flat_product, field_tys) = {
                 let def = tys.adt(adt);
-                if def.user_drop || def.scope_addr.is_some() || def.variants.len() != 1 {
+                if def.user_drop
+                    || def.is_linear
+                    || def.scope_addr.is_some()
+                    || def.variants.len() != 1
+                {
                     (false, Vec::new())
                 } else {
                     let variant = zil_ir::body::VariantIdx(0);
@@ -720,6 +725,7 @@ pub fn elaborate(body: &mut Body, tys: &mut TyTable, auto_drops: &HashSet<(Block
                 {
                     let sub_def = tys.adt(sub_adt);
                     if !sub_def.user_drop
+                        && !sub_def.is_linear
                         && sub_def.variants.len() > 1
                         && may_ufields.iter().any(|u| {
                             u.root == sub.root
@@ -844,7 +850,7 @@ pub fn elaborate(body: &mut Body, tys: &mut TyTable, auto_drops: &HashSet<(Block
                         let local_ty = body.locals[l.index()].ty;
                         let is_multi_enum = if let TyKind::Adt { adt, args } = tys.kind(local_ty) {
                             let def = tys.adt(*adt);
-                            if !def.user_drop && def.variants.len() > 1 {
+                            if !def.user_drop && !def.is_linear && def.variants.len() > 1 {
                                 Some((*adt, *args))
                             } else {
                                 None
@@ -1641,6 +1647,7 @@ pub fn elaborate(body: &mut Body, tys: &mut TyTable, auto_drops: &HashSet<(Block
                 | InstructionKind::UnsafeExit => {}
                 InstructionKind::Assign { .. }
                 | InstructionKind::Drop { .. }
+                | InstructionKind::Abandon { .. }
                 | InstructionKind::Replace { .. }
                 | InstructionKind::Swap { .. }
                 | InstructionKind::RegisterDefer { .. } => {
@@ -1768,4 +1775,232 @@ pub fn elaborate(body: &mut Body, tys: &mut TyTable, auto_drops: &HashSet<(Block
     }
 
     body.blocks.extend(extra_blocks);
+    rewrite_failure_linear_abandons(body, tys);
+}
+
+/// Rewrites `InstructionKind::Drop` on linear places to `InstructionKind::Abandon`
+/// exclusively on blocks that cannot reach any normal `Return` (i.e. proven `Err` /
+/// `Option.None` failure-return paths, `Trap`, or `Unreachable`; `zil_scope.md §5.1`).
+///
+/// `zil-check::structural::check_linear_abandon_paths` independently re-verifies this
+/// invariant from scratch without trusting this pass.
+fn rewrite_failure_linear_abandons(body: &mut Body, tys: &TyTable) {
+    use zil_ir::body::{AggregateKind, PlaceRoot, VariantIdx, type_place};
+
+    let n = body.blocks.len();
+    if n == 0 {
+        return;
+    }
+    let has_any_linear_drop = body.blocks.iter().any(|b| {
+        let cx = body.cx(tys);
+        b.instructions.iter().any(|inst| {
+            if let InstructionKind::Drop { place } = &inst.kind
+                && let Ok(pt) = type_place(place, &cx)
+            {
+                tys.is_linear(pt.ty())
+            } else {
+                false
+            }
+        })
+    });
+    if !has_any_linear_drop {
+        return;
+    }
+
+    let result_is_error_union = matches!(tys.get(body.result), Some(TyKind::ErrorUnion { .. }));
+    let result_is_option = matches!(
+        tys.get(body.result),
+        Some(TyKind::Adt { adt, .. }) if tys.is_option_adt(*adt)
+    );
+
+    let mut fail_in: Vec<Option<HashSet<Local>>> = vec![None; n];
+    let mut fail_out: Vec<Option<HashSet<Local>>> = vec![None; n];
+    fail_in[0] = Some(HashSet::new());
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for bi in 0..n {
+            let Some(mut cur) = fail_in[bi].clone() else {
+                continue;
+            };
+            if result_is_error_union || result_is_option {
+                for inst in &body.blocks[bi].instructions {
+                    match &inst.kind {
+                        InstructionKind::Assign { dest, value } => {
+                            if let Some(l) = dest.as_local() {
+                                let is_fail = match value {
+                                    Rvalue::ErrorUnion { ok: false, .. }
+                                        if result_is_error_union
+                                            && body.locals[l.index()].ty == body.result =>
+                                    {
+                                        true
+                                    }
+                                    Rvalue::Aggregate {
+                                        kind:
+                                            AggregateKind::Adt {
+                                                adt,
+                                                variant: VariantIdx(0),
+                                                ..
+                                            },
+                                        ..
+                                    } if result_is_option
+                                        && tys.is_option_adt(*adt)
+                                        && body.locals[l.index()].ty == body.result =>
+                                    {
+                                        true
+                                    }
+                                    Rvalue::Use(Operand::Move(src) | Operand::Copy(src)) => {
+                                        src.as_local().is_some_and(|s| cur.contains(&s))
+                                    }
+                                    Rvalue::Use(Operand::Const(_) | Operand::Pooled(_))
+                                    | Rvalue::Ref { .. }
+                                    | Rvalue::SliceRef { .. }
+                                    | Rvalue::AddrOf { .. }
+                                    | Rvalue::PtrCast { .. }
+                                    | Rvalue::PtrAdd { .. }
+                                    | Rvalue::Describe { .. }
+                                    | Rvalue::Aggregate { .. }
+                                    | Rvalue::ErrorUnion { .. }
+                                    | Rvalue::Unary { .. }
+                                    | Rvalue::Binary { .. }
+                                    | Rvalue::Convert { .. }
+                                    | Rvalue::Discriminant(_)
+                                    | Rvalue::ErrorArm(_)
+                                    | Rvalue::Len(_)
+                                    | Rvalue::FnRef(_)
+                                    | Rvalue::ForeignFnRef(_)
+                                    | Rvalue::StaticUtf(_) => false,
+                                };
+                                if is_fail {
+                                    cur.insert(l);
+                                } else {
+                                    cur.remove(&l);
+                                }
+                            } else if let PlaceRoot::Local(l) = dest.root {
+                                cur.remove(&l);
+                            }
+                        }
+                        InstructionKind::StorageLive(l) | InstructionKind::StorageDead(l) => {
+                            cur.remove(l);
+                        }
+                        InstructionKind::Drop { place }
+                        | InstructionKind::Abandon { place }
+                        | InstructionKind::Replace { place, .. } => {
+                            if let PlaceRoot::Local(l) = place.root {
+                                cur.remove(&l);
+                            }
+                        }
+                        InstructionKind::Swap { left, right } => {
+                            if let PlaceRoot::Local(l) = left.root {
+                                cur.remove(&l);
+                            }
+                            if let PlaceRoot::Local(l) = right.root {
+                                cur.remove(&l);
+                            }
+                        }
+                        InstructionKind::ScopeEnter(_)
+                        | InstructionKind::ScopeExit { .. }
+                        | InstructionKind::RegisterDefer { .. }
+                        | InstructionKind::UnsafeEnter
+                        | InstructionKind::UnsafeExit => {}
+                    }
+                }
+            }
+            let mut succ_state = cur.clone();
+            if let Terminator::Call { dest, .. } = &body.blocks[bi].terminator
+                && let PlaceRoot::Local(l) = dest.root
+            {
+                succ_state.remove(&l);
+            }
+            if fail_out[bi].as_ref() != Some(&cur) {
+                fail_out[bi] = Some(cur);
+                changed = true;
+            }
+            for (_, succ) in body.blocks[bi].terminator.edges() {
+                let si = succ.index();
+                match &mut fail_in[si] {
+                    None => {
+                        fail_in[si] = Some(succ_state.clone());
+                        changed = true;
+                    }
+                    Some(existing) => {
+                        let before = existing.len();
+                        existing.retain(|l| succ_state.contains(l));
+                        if existing.len() != before {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let is_failure_return = |bi: usize| -> bool {
+        let Terminator::Return { value } = &body.blocks[bi].terminator else {
+            return false;
+        };
+        if !result_is_error_union && !result_is_option {
+            return false;
+        }
+        let Some(out) = &fail_out[bi] else {
+            return false;
+        };
+        match value {
+            Operand::Move(p) | Operand::Copy(p) => p.as_local().is_some_and(|l| out.contains(&l)),
+            Operand::Const(_) | Operand::Pooled(_) => false,
+        }
+    };
+
+    let preds = body.predecessors();
+    let mut reaches_normal_return = vec![false; n];
+    let mut queue = Vec::new();
+    for (bi, block) in body.blocks.iter().enumerate() {
+        if matches!(block.terminator, Terminator::Return { .. }) && !is_failure_return(bi) {
+            reaches_normal_return[bi] = true;
+            queue.push(bi);
+        }
+    }
+    while let Some(bi) = queue.pop() {
+        for &(pred, _) in &preds[bi] {
+            if !reaches_normal_return[pred.index()] {
+                reaches_normal_return[pred.index()] = true;
+                queue.push(pred.index());
+            }
+        }
+    }
+
+    let linear_locals: Vec<bool> = body.locals.iter().map(|l| tys.is_linear(l.ty)).collect();
+    let _ = linear_locals;
+    for bi in 0..n {
+        if reaches_normal_return[bi] {
+            continue;
+        }
+        let to_abandon: Vec<usize> = {
+            let cx = body.cx(tys);
+            body.blocks[bi]
+                .instructions
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, inst)| {
+                    if let InstructionKind::Drop { place } = &inst.kind
+                        && let Ok(pt) = type_place(place, &cx)
+                        && tys.is_linear(pt.ty())
+                    {
+                        Some(idx)
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        for idx in to_abandon {
+            let inst = &mut body.blocks[bi].instructions[idx];
+            if let InstructionKind::Drop { place } = std::mem::replace(
+                &mut inst.kind,
+                InstructionKind::UnsafeExit, // temporary placeholder immediately overwritten
+            ) {
+                inst.kind = InstructionKind::Abandon { place };
+            }
+        }
+    }
 }

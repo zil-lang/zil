@@ -90,6 +90,9 @@ fn build_task_provenance_module(
         type_params: 0,
         region_params: 0,
         user_drop: false,
+        is_linear: false,
+        not_send: false,
+        not_share: false,
         scope_addr: None,
         variants: vec![VariantDef {
             name: "OutOfMemory".into(),
@@ -116,6 +119,9 @@ fn build_task_provenance_module(
         type_params: 0,
         region_params: 0,
         user_drop: false,
+        is_linear: false,
+        not_send: false,
+        not_share: false,
         scope_addr: None,
         variants: vec![
             VariantDef {

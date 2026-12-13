@@ -332,6 +332,7 @@ fn type_ref_mentions_ct_type(ty: &ast::TypeRef) -> bool {
         | ast::TypeKind::ScopePtr { ty: inner, .. }
         | ast::TypeKind::RawPtr { ty: inner, .. }
         | ast::TypeKind::Group(inner)
+        | ast::TypeKind::Relaxed(inner)
         | ast::TypeKind::Array { element: inner, .. }
         | ast::TypeKind::Optional { ty: inner }
         | ast::TypeKind::ForScope { ty: inner, .. } => type_ref_mentions_ct_type(inner),
@@ -490,6 +491,10 @@ fn hash_type_ref(h: &mut FingerprintBuilder, ty: &ast::TypeRef, src: &str) {
         }
         ast::TypeKind::Group(inner) => {
             h.update(b"TG");
+            hash_type_ref(h, inner, src);
+        }
+        ast::TypeKind::Relaxed(inner) => {
+            h.update(b"TX");
             hash_type_ref(h, inner, src);
         }
         ast::TypeKind::Array { element, length } => {
@@ -1004,6 +1009,7 @@ fn hash_impl(
     susp: &ModuleSuspendSummary,
 ) {
     h.update(b"IMP");
+    h.update(&[u8::from(imp.negative)]);
     hash_attrs(h, attrs, src);
     hash_generic_params(h, &imp.generics, src);
     if let Some(tr) = &imp.trait_type {
@@ -1747,6 +1753,9 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
                     zil_ir::body::OpaqueTy::Pool { element } => zil_ir::body::OpaqueTy::Pool {
                         element: self.remap_ty(*element)?,
                     },
+                    zil_ir::body::OpaqueTy::Cell { inner } => zil_ir::body::OpaqueTy::Cell {
+                        inner: self.remap_ty(*inner)?,
+                    },
                     zil_ir::body::OpaqueTy::OwnedStore { element } => {
                         zil_ir::body::OpaqueTy::OwnedStore {
                             element: self.remap_ty(*element)?,
@@ -1816,6 +1825,8 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
         let role = match sig.role {
             FnRole::Normal => FnRole::Normal,
             FnRole::Drop(adt) => FnRole::Drop(self.remap_adt_id(adt)?),
+            FnRole::Abandon(adt) => FnRole::Abandon(self.remap_adt_id(adt)?),
+            FnRole::LinearMethod(adt) => FnRole::LinearMethod(self.remap_adt_id(adt)?),
             FnRole::DynSlotImpl { .. } => return None,
         };
         Some(FnSig {
@@ -2030,6 +2041,9 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
                     InstructionKind::Drop { place } => InstructionKind::Drop {
                         place: self.remap_place(place)?,
                     },
+                    InstructionKind::Abandon { place } => InstructionKind::Abandon {
+                        place: self.remap_place(place)?,
+                    },
                     InstructionKind::Replace { place, value, old } => InstructionKind::Replace {
                         place: self.remap_place(place)?,
                         value: self.remap_operand(value)?,
@@ -2229,6 +2243,7 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
                 scope_owners,
                 ptr_scopes: inv.ptr_scopes.clone(),
                 live_scopes: inv.live_scopes.clone(),
+                merge_parents: inv.merge_parents.clone(),
             });
         }
         Some(FunctionCertificate {

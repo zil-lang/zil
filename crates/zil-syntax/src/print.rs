@@ -456,6 +456,9 @@ impl Printer {
         self.generics(&i.generics);
         self.push(" ");
         if let Some(tr) = &i.trait_type {
+            if i.negative {
+                self.push(surface(NodeForm::Not));
+            }
             self.ty(tr);
             self.push(" for ");
         }
@@ -724,6 +727,10 @@ impl Printer {
                     self.ty(inner);
                 }
                 self.push(surface(NodeForm::Optional));
+            }
+            TypeKind::Relaxed(inner) => {
+                self.push(surface(NodeForm::Optional));
+                self.ty(inner);
             }
             TypeKind::ErrorUnion { ok, err } => {
                 if matches!(ok.kind, TypeKind::ErrorUnion { .. }) {
@@ -1961,6 +1968,7 @@ fn strip_ty(t: &mut TypeRef, z: Span) {
         | TypeKind::ScopePtr { ty, .. }
         | TypeKind::RawPtr { ty, .. }
         | TypeKind::Optional { ty }
+        | TypeKind::Relaxed(ty)
         | TypeKind::ForScope { ty, .. }
         | TypeKind::Group(ty) => strip_ty(ty, z),
         TypeKind::ErrorUnion { ok, err } => {

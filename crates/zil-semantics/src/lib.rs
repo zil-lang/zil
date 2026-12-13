@@ -738,6 +738,7 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
                                 }
                             }
                             InstructionKind::Drop { .. }
+                            | InstructionKind::Abandon { .. }
                             | InstructionKind::StorageLive(_)
                             | InstructionKind::StorageDead(_)
                             | InstructionKind::ScopeEnter(_)
@@ -1412,6 +1413,7 @@ fn compute_receiver_field_summaries(
                         }
                     }
                     InstructionKind::Drop { .. }
+                    | InstructionKind::Abandon { .. }
                     | InstructionKind::StorageLive(_)
                     | InstructionKind::StorageDead(_)
                     | InstructionKind::ScopeEnter(_)

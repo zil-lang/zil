@@ -216,6 +216,14 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
                 self.tag(b"RD");
                 self.hash_adt_def(adt);
             }
+            FnRole::Abandon(adt) => {
+                self.tag(b"RA");
+                self.hash_adt_def(adt);
+            }
+            FnRole::LinearMethod(adt) => {
+                self.tag(b"RL");
+                self.hash_adt_def(adt);
+            }
             FnRole::DynSlotImpl {
                 dyn_id,
                 concrete_ty,
@@ -284,7 +292,13 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
             AdtKind::Resource => 2,
             AdtKind::Enum => 3,
         };
-        self.tag(&[kind_b, u8::from(def.user_drop)]);
+        self.tag(&[
+            kind_b,
+            u8::from(def.user_drop),
+            u8::from(def.is_linear),
+            u8::from(def.not_send),
+            u8::from(def.not_share),
+        ]);
         self.u32(def.type_params);
         self.u32(def.region_params);
         self.u64(def.variants.len() as u64);
@@ -578,6 +592,10 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
                     OpaqueTy::PoolKey { region } => {
                         self.tag(b"PK");
                         self.hash_region(*region);
+                    }
+                    OpaqueTy::Cell { inner } => {
+                        self.tag(b"CL");
+                        self.hash_ty(*inner);
                     }
                 }
             }
@@ -873,6 +891,10 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
                     self.tag(b"ID");
                     self.hash_place(place);
                 }
+                InstructionKind::Abandon { place } => {
+                    self.tag(b"IAB");
+                    self.hash_place(place);
+                }
                 InstructionKind::Replace { place, value, old } => {
                     self.tag(b"IR");
                     self.hash_place(place);
@@ -1127,6 +1149,22 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
             }
             IntrinsicOp::PoolRemove => self.tag(&[58]),
             IntrinsicOp::PoolLen => self.tag(&[59]),
+            IntrinsicOp::ScopeMergeBegin { addr } => {
+                self.tag(&[60]);
+                self.hash_scope_addr(addr);
+            }
+            IntrinsicOp::ScopeMergeCommit { addr } => {
+                self.tag(&[61]);
+                self.hash_scope_addr(addr);
+            }
+            IntrinsicOp::ScopeMergeRollback { addr } => {
+                self.tag(&[62]);
+                self.hash_scope_addr(addr);
+            }
+            IntrinsicOp::CellNew => self.tag(&[63]),
+            IntrinsicOp::CellGet => self.tag(&[64]),
+            IntrinsicOp::CellSet => self.tag(&[65]),
+            IntrinsicOp::CellReplace => self.tag(&[66]),
         }
     }
 

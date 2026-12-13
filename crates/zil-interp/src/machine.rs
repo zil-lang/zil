@@ -267,11 +267,18 @@ fn intrinsic_name(op: IntrinsicOp) -> &'static str {
         IntrinsicOp::ScopeArenaReset => "intrinsic ScopeArenaReset",
         IntrinsicOp::ScopePlace { .. } => "intrinsic ScopePlace",
         IntrinsicOp::ScopeTryPlace { .. } => "intrinsic ScopeTryPlace",
+        IntrinsicOp::ScopeMergeBegin { .. } => "intrinsic ScopeMergeBegin",
+        IntrinsicOp::ScopeMergeCommit { .. } => "intrinsic ScopeMergeCommit",
+        IntrinsicOp::ScopeMergeRollback { .. } => "intrinsic ScopeMergeRollback",
         IntrinsicOp::PoolNew => "intrinsic PoolNew",
         IntrinsicOp::PoolPut => "intrinsic PoolPut",
         IntrinsicOp::PoolGet { .. } => "intrinsic PoolGet",
         IntrinsicOp::PoolRemove => "intrinsic PoolRemove",
         IntrinsicOp::PoolLen => "intrinsic PoolLen",
+        IntrinsicOp::CellNew => "intrinsic CellNew",
+        IntrinsicOp::CellGet => "intrinsic CellGet",
+        IntrinsicOp::CellSet => "intrinsic CellSet",
+        IntrinsicOp::CellReplace => "intrinsic CellReplace",
     }
 }
 
@@ -784,6 +791,9 @@ impl<'m> Machine<'m> {
                     return Err(self.unsupported("user SyncDrop during compile-time evaluation"));
                 }
                 Ok(())
+            }
+            InstructionKind::Abandon { .. } => {
+                Err(self.unsupported("linear abandon during compile-time evaluation"))
             }
             InstructionKind::Replace { place, value, old } => {
                 let v = self.operand(value)?;

@@ -327,6 +327,9 @@ fn raw_wire_replace_cfg_alias_join_and_branch_rollback_are_rejected_by_checker()
                 }],
             }],
             user_drop: false,
+            is_linear: false,
+            not_send: false,
+            not_share: false,
             scope_addr: None,
         });
         let box_ty = tys.intern(TyKind::Adt {
@@ -447,6 +450,9 @@ fn raw_wire_replace_cfg_alias_join_and_branch_rollback_are_rejected_by_checker()
                 },
             ],
             user_drop: false,
+            is_linear: false,
+            not_send: false,
+            not_share: false,
             scope_addr: None,
         });
         let st_ty = tys.intern(TyKind::Adt {
@@ -466,6 +472,9 @@ fn raw_wire_replace_cfg_alias_join_and_branch_rollback_are_rejected_by_checker()
                 }],
             }],
             user_drop: false,
+            is_linear: false,
+            not_send: false,
+            not_share: false,
             scope_addr: None,
         });
         let ch_ty = tys.intern(TyKind::Adt {
@@ -979,6 +988,9 @@ fn raw_wire_replace_old_transfer_history_isolation_and_retirement_checked() {
                 },
             ],
             user_drop: false,
+            is_linear: false,
+            not_send: false,
+            not_share: false,
             scope_addr: None,
         });
         let state_ty = tys.intern(TyKind::Adt {
@@ -998,6 +1010,9 @@ fn raw_wire_replace_old_transfer_history_isolation_and_retirement_checked() {
                 }],
             }],
             user_drop: false,
+            is_linear: false,
+            not_send: false,
+            not_share: false,
             scope_addr: None,
         });
         let ch_ty = tys.intern(TyKind::Adt {

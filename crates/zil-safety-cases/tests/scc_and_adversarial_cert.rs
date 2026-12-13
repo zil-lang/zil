@@ -91,6 +91,7 @@ fn main() -> i32 {
                             scope_owners: Vec::new(),
                             ptr_scopes: Vec::new(),
                             live_scopes: Vec::new(),
+                            merge_parents: Vec::new(),
                         })
                         .collect(),
                 }

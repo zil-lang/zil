@@ -267,6 +267,7 @@ pub fn infer_fn<'a>(
         generics: &decl.generics,
         explicit_direct,
         reported_inference: false,
+        reported_linear_generic: std::collections::HashSet::new(),
     }
     .function(&mut thir);
     (diags.len() == errors_before).then_some(thir)
@@ -531,6 +532,14 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
     }
 
     fn resolve_named_scope_target(&mut self, name: &str, span: Span) -> Option<ResolvedScope> {
+        // 0. Active labeled merge scope frame `lbl: @g { ... }` (innermost wins).
+        if let Some(idx) = self
+            .scope_frames
+            .iter()
+            .rposition(|f| f.label.as_deref() == Some(name))
+        {
+            return Some(self.materialize_frame_target(idx, false, span));
+        }
         // 1. Named block label `blk: { ... }` (innermost wins).
         if let Some(idx) = self
             .named_block_scopes
@@ -608,14 +617,6 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 addr: ScopeAddrSpec::Param(r_idx as u32),
             });
         }
-        // 4. Active scope frame with matching label.
-        if let Some(idx) = self
-            .scope_frames
-            .iter()
-            .rposition(|f| f.label.as_deref() == Some(name))
-        {
-            return Some(self.materialize_frame_target(idx, false, span));
-        }
         None
     }
 
@@ -673,7 +674,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
     /// (or `Option<ScopePtr>`), used for `x@h` and compact `ScopeDeref`.
     fn infer_expr_scope(&self, e: &Expr) -> Option<ResolvedScope> {
         if let ExprKind::ScopePlace { target, addr, .. }
-        | ExprKind::ScopeTryPlace { target, addr, .. } = &e.kind
+        | ExprKind::ScopeTryPlace { target, addr, .. }
+        | ExprKind::ScopeMerge { target, addr, .. } = &e.kind
         {
             let region = match target {
                 ScopeTarget::ParamArena(r) => Some(*r),
@@ -1432,6 +1434,67 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             };
             let loop_expr = if let Some((aid, addr)) = arena_init {
                 self.wrap_with_arena_init(aid, addr, loop_expr)
+            } else {
+                loop_expr
+            };
+            // `zil_scope.md §5.1`: if the iterator defines `fn close(self)`, `for` invokes it on
+            // every control-flow exit (natural end, `break`, `return`, `!`, outer `continue`).
+            let has_close_candidate = if let TyData::Adt { adt, .. } = self.types.data(iter_ty) {
+                self.items.adt(*adt).method_named("close").is_some()
+                    || self
+                        .items
+                        .inherent_impls
+                        .iter()
+                        .any(|imp| imp.methods.iter().any(|m| m.name == "close"))
+            } else {
+                false
+            };
+            let loop_expr = if has_close_candidate {
+                let close_diags_before = self.diags.len();
+                let close_callee = ast::Expr {
+                    kind: ast::ExprKind::Member {
+                        object: Box::new(ast::Expr {
+                            kind: ast::ExprKind::Name("__for_it".to_string()),
+                            span: iterable.span,
+                            semantic: ast::SemanticContextMarker::default(),
+                        }),
+                        member: ast::MemberName::Name("close".to_string()),
+                    },
+                    span: iterable.span,
+                    semantic: ast::SemanticContextMarker::default(),
+                };
+                let close_call = self.call(&close_callee, &[], iterable.span);
+                let close_ok = self.diags.len() == close_diags_before
+                    && matches!(
+                        self.types.data(self.types.shallow(close_call.ty)),
+                        TyData::Unit
+                    );
+                if close_ok
+                    && let ExprKind::Call {
+                        callee,
+                        type_args,
+                        scope_addrs,
+                        args: call_args,
+                        ..
+                    } = close_call.kind
+                    && call_args.len() == 1
+                    && matches!(call_args[0].kind, ExprKind::Local(l) if l == it_local)
+                {
+                    Expr {
+                        kind: ExprKind::ForClose {
+                            iter_local: it_local,
+                            close_fn: callee,
+                            args: type_args,
+                            scope_addrs,
+                            body: Box::new(loop_expr),
+                        },
+                        ty: unit,
+                        span,
+                    }
+                } else {
+                    self.diags.truncate(close_diags_before);
+                    loop_expr
+                }
             } else {
                 loop_expr
             };
@@ -3257,11 +3320,17 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 | ExprKind::ScopeArenaReset { .. }
                 | ExprKind::ScopePlace { .. }
                 | ExprKind::ScopeTryPlace { .. }
+                | ExprKind::ScopeMerge { .. }
+                | ExprKind::ForClose { .. }
                 | ExprKind::PoolNew
                 | ExprKind::PoolPut { .. }
                 | ExprKind::PoolGet { .. }
                 | ExprKind::PoolRemove { .. }
                 | ExprKind::PoolLen { .. }
+                | ExprKind::CellNew { .. }
+                | ExprKind::CellGet { .. }
+                | ExprKind::CellSet { .. }
+                | ExprKind::CellReplace { .. }
                 | ExprKind::Borrow { .. }
                 | ExprKind::AddrOf { .. }
                 | ExprKind::PtrCast { .. }
@@ -3772,6 +3841,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     OpaqueKind::ForeignHandle => single == Some("ForeignHandle"),
                     OpaqueKind::Pool(_) => single == Some("Pool"),
                     OpaqueKind::PoolKey(_) => single == Some("Key"),
+                    OpaqueKind::Cell(_) => single == Some("Cell"),
                     OpaqueKind::ScopeArena(_)
                     | OpaqueKind::CVoid
                     | OpaqueKind::ForeignCallback { .. }
@@ -4346,9 +4416,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             ast::ExprKind::Coalesce { expr, else_expr } => {
                 self.infer_coalesce(expr, else_expr, None, span)
             }
-            ast::ExprKind::Merge { .. } => {
-                self.unsupported("scope merge blocks", span);
-                self.err_expr(span)
+            ast::ExprKind::Merge { label, scope, body } => {
+                self.infer_merge(label.as_deref(), scope, body, None, span)
             }
             ast::ExprKind::Go { .. } => {
                 self.unsupported("async go expressions", span);
@@ -4905,6 +4974,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 };
                 self.infer_place(inner, scope.as_ref(), exp_pointee, expr.span)
             }
+            ast::ExprKind::Merge { label, scope, body } => {
+                self.infer_merge(label.as_deref(), scope, body, Some(expected), expr.span)
+            }
             ast::ExprKind::Literal(_)
             | ast::ExprKind::Name(_)
             | ast::ExprKind::ReceiverMember(_)
@@ -4927,7 +4999,6 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | ast::ExprKind::Index { .. }
             | ast::ExprKind::Slice { .. }
             | ast::ExprKind::Record { .. }
-            | ast::ExprKind::Merge { .. }
             | ast::ExprKind::Go { .. }
             | ast::ExprKind::Select { .. }
             | ast::ExprKind::SyncBlock { .. }
@@ -4939,6 +5010,98 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | ast::ExprKind::MetaSplice(_)
             | ast::ExprKind::Quote { .. }
             | ast::ExprKind::SyntaxExt { .. } => self.infer(expr),
+        }
+    }
+
+    fn block_value(&mut self, b: &ast::Block, expected: Option<Ty>) -> Expr {
+        self.scopes.push(Vec::new());
+        let mut stmts = Vec::new();
+        let mut diverges = false;
+        let len = b.statements.len();
+        let mut tail_ty: Option<Ty> = None;
+        for (idx, s) in b.statements.iter().enumerate() {
+            let is_last = idx + 1 == len;
+            if is_last && let ast::StmtKind::Expression(x) = &s.kind {
+                let expr = match expected {
+                    Some(exp) => {
+                        let e = self.infer_expected(x, exp);
+                        self.coerce_value(e, exp, x.span)
+                    }
+                    None => self.infer(x),
+                };
+                if self.types.is_never(expr.ty) {
+                    diverges = true;
+                }
+                tail_ty = Some(expr.ty);
+                stmts.push(Stmt::Expr(expr));
+                continue;
+            }
+            let stmt = self.stmt(s);
+            let ty = match &stmt {
+                Some(Stmt::Expr(e)) => Some(e.ty),
+                Some(Stmt::Let { init, .. }) => Some(init.ty),
+                Some(Stmt::Defer(_)) | None => None,
+            };
+            if ty.is_some_and(|t| self.types.is_never(t)) {
+                diverges = true;
+            }
+            if let Some(stmt) = stmt {
+                stmts.push(stmt);
+            }
+        }
+        self.scopes.pop();
+        let ty = if diverges {
+            self.types.never()
+        } else if let Some(t) = tail_ty {
+            t
+        } else {
+            self.types.unit()
+        };
+        Expr {
+            kind: ExprKind::Block(stmts),
+            ty,
+            span: b.span,
+        }
+    }
+
+    fn infer_merge(
+        &mut self,
+        label: Option<&str>,
+        scope: &ast::ScopeRef,
+        body: &ast::Block,
+        expected: Option<Ty>,
+        span: Span,
+    ) -> Expr {
+        let Some(rs) = self.resolve_scope_target(Some(scope), span) else {
+            return self.err_expr(span);
+        };
+        let arena_ty = self
+            .types
+            .intern(TyData::Opaque(OpaqueKind::ScopeArena(rs.addr)));
+        let lane_local = self.declare("__merge_lane", arena_ty, true, span);
+        let saved_ov = self.override_target_scope.take();
+        self.scope_frames.push(ScopeFrame {
+            label: label.map(str::to_string),
+            target: Some(ScopeTarget::LocalArena(lane_local)),
+            lazy_arena_local: None,
+            region: rs.region,
+            addr: rs.addr,
+            is_loop_iter: false,
+            is_closure_scope: false,
+        });
+        let body_expr = self.block_value(body, expected);
+        let _ = self.scope_frames.pop();
+        self.override_target_scope = saved_ov;
+        let ty = body_expr.ty;
+        Expr {
+            kind: ExprKind::ScopeMerge {
+                target: rs.target,
+                lane_local,
+                addr: rs.addr,
+                body: Box::new(body_expr),
+            },
+            ty,
+            span,
         }
     }
 
@@ -5094,6 +5257,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         self.loop_depth = saved_loop;
         self.defer_depth = saved_defer;
         self.in_unsafe = saved_unsafe;
+
         let mut env = self
             .capture_stack
             .pop()
@@ -5124,6 +5288,16 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 } else {
                     cap.consumed = true;
                 }
+            }
+        }
+        // `zil_scope.md §5.1`: any closure capturing a linear value is at most `FnOnce`.
+        for cap in &mut env.captures {
+            if cap.by_value
+                && self
+                    .items
+                    .is_linear(cap.orig_ty, &self.decl.generics, self.types)
+            {
+                cap.consumed = true;
             }
         }
 
@@ -6024,6 +6198,46 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 let ty = self.types.intern(TyData::Opaque(OpaqueKind::Pool(elem_ty)));
                 return Expr {
                     kind: ExprKind::PoolNew,
+                    ty,
+                    span,
+                };
+            }
+            let cell_elem = if matches!(&object.kind, ast::ExprKind::Name(n) if n == "Cell")
+                && self.lookup_local("Cell").is_none()
+            {
+                Some(self.types.fresh(VarKind::General))
+            } else if let ast::ExprKind::TypeApply {
+                callee: host_callee,
+                arguments: host_type_args,
+            } = &object.kind
+                && matches!(&host_callee.kind, ast::ExprKind::Name(n) if n == "Cell")
+                && self.lookup_local("Cell").is_none()
+            {
+                if let [ast::GenericArg::Type(t)] = host_type_args.as_slice() {
+                    Some(self.resolve_written(t))
+                } else {
+                    self.error(
+                        diag::TYPE_ARGUMENT,
+                        object.span,
+                        "`Cell::<T>.new(v)` requires 1 type argument",
+                    );
+                    return self.err_expr(span);
+                }
+            } else {
+                None
+            };
+            if let Some(elem_ty) = cell_elem {
+                let [v_arg] = arguments else {
+                    self.error(diag::CALL_ARITY, span, "`Cell.new(v)` expects 1 argument");
+                    return self.err_expr(span);
+                };
+                let val = self.infer_expected(&v_arg.value, elem_ty);
+                let val = self.coerce_value(val, elem_ty, v_arg.span);
+                let ty = self.types.intern(TyData::Opaque(OpaqueKind::Cell(elem_ty)));
+                return Expr {
+                    kind: ExprKind::CellNew {
+                        value: Box::new(val),
+                    },
                     ty,
                     span,
                 };
@@ -7028,6 +7242,82 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                     pool: Box::new(pool_ref),
                                 },
                                 ty: usize_ty,
+                                span,
+                            };
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if explicit.is_none() && matches!(mname.as_str(), "get" | "set" | "replace") {
+                let derefed = self.auto_deref(receiver.clone());
+                let bt = self.types.shallow(derefed.ty);
+                if let TyData::Opaque(OpaqueKind::Cell(elem_ty)) = *self.types.data(bt) {
+                    let sh_ty = self.types.intern(TyData::Ref {
+                        region: None,
+                        mutable: false,
+                        pointee: bt,
+                    });
+                    let cell_ref =
+                        if let TyData::Ref { mutable: false, .. } = *self.types.data(rec_ty) {
+                            receiver.clone()
+                        } else {
+                            Expr {
+                                kind: ExprKind::Borrow {
+                                    mutable: false,
+                                    place: Box::new(derefed),
+                                },
+                                ty: sh_ty,
+                                span: object.span,
+                            }
+                        };
+                    match mname.as_str() {
+                        "get" => {
+                            if !arguments.is_empty() {
+                                self.error(diag::CALL_ARITY, span, "`Cell.get` takes 0 arguments");
+                                return self.err_expr(span);
+                            }
+                            return Expr {
+                                kind: ExprKind::CellGet {
+                                    cell: Box::new(cell_ref),
+                                },
+                                ty: elem_ty,
+                                span,
+                            };
+                        }
+                        "set" => {
+                            let [v_arg] = arguments else {
+                                self.error(diag::CALL_ARITY, span, "`Cell.set` expects 1 argument");
+                                return self.err_expr(span);
+                            };
+                            let val = self.infer_expected(&v_arg.value, elem_ty);
+                            let val = self.coerce_value(val, elem_ty, v_arg.span);
+                            return Expr {
+                                kind: ExprKind::CellSet {
+                                    cell: Box::new(cell_ref),
+                                    value: Box::new(val),
+                                },
+                                ty: self.types.unit(),
+                                span,
+                            };
+                        }
+                        "replace" => {
+                            let [v_arg] = arguments else {
+                                self.error(
+                                    diag::CALL_ARITY,
+                                    span,
+                                    "`Cell.replace` expects 1 argument",
+                                );
+                                return self.err_expr(span);
+                            };
+                            let val = self.infer_expected(&v_arg.value, elem_ty);
+                            let val = self.coerce_value(val, elem_ty, v_arg.span);
+                            return Expr {
+                                kind: ExprKind::CellReplace {
+                                    cell: Box::new(cell_ref),
+                                    value: Box::new(val),
+                                },
+                                ty: elem_ty,
                                 span,
                             };
                         }
@@ -8527,6 +8817,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         OpaqueKind::ScopeArena(_)
                         | OpaqueKind::Pool(_)
                         | OpaqueKind::PoolKey(_)
+                        | OpaqueKind::Cell(_)
                         | OpaqueKind::CVoid
                         | OpaqueKind::ForeignHandle
                         | OpaqueKind::ForeignCallback { .. }
@@ -9901,11 +10192,18 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | IntrinsicOp::ScopeArenaReset
             | IntrinsicOp::ScopePlace { .. }
             | IntrinsicOp::ScopeTryPlace { .. }
+            | IntrinsicOp::ScopeMergeBegin { .. }
+            | IntrinsicOp::ScopeMergeCommit { .. }
+            | IntrinsicOp::ScopeMergeRollback { .. }
             | IntrinsicOp::PoolNew
             | IntrinsicOp::PoolPut
             | IntrinsicOp::PoolGet { .. }
             | IntrinsicOp::PoolRemove
-            | IntrinsicOp::PoolLen => return None,
+            | IntrinsicOp::PoolLen
+            | IntrinsicOp::CellNew
+            | IntrinsicOp::CellGet
+            | IntrinsicOp::CellSet
+            | IntrinsicOp::CellReplace => return None,
             IntrinsicOp::SyncLoad
             | IntrinsicOp::SyncStore
             | IntrinsicOp::SyncFetchAdd
@@ -12143,6 +12441,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 TyData::Opaque(
                     OpaqueKind::OwnedStore(e)
                     | OpaqueKind::Pool(e)
+                    | OpaqueKind::Cell(e)
                     | OpaqueKind::Mutex(e)
                     | OpaqueKind::MutexGuard(e)
                     | OpaqueKind::Registration(e)
@@ -12204,7 +12503,7 @@ fn rewrite_loop_continues_with_reset(e: &mut Expr, arena: LocalId, unit_ty: Ty) 
                 }),
             ]);
         }
-        ExprKind::Loop(_) | ExprKind::While { .. } => {}
+        ExprKind::Loop(_) | ExprKind::While { .. } | ExprKind::ForClose { .. } => {}
         ExprKind::Block(stmts) => {
             for s in stmts {
                 match s {
@@ -12256,7 +12555,10 @@ fn rewrite_loop_continues_with_reset(e: &mut Expr, arena: LocalId, unit_ty: Ty) 
         | ExprKind::ScopeDeref { ptr: inner, .. }
         | ExprKind::ScopePlace { value: inner, .. }
         | ExprKind::ScopeTryPlace { value: inner, .. }
+        | ExprKind::ScopeMerge { body: inner, .. }
         | ExprKind::PoolLen { pool: inner }
+        | ExprKind::CellNew { value: inner }
+        | ExprKind::CellGet { cell: inner }
         | ExprKind::Borrow { place: inner, .. }
         | ExprKind::AddrOf { place: inner, .. }
         | ExprKind::PtrCast { operand: inner }
@@ -12296,7 +12598,9 @@ fn rewrite_loop_continues_with_reset(e: &mut Expr, arena: LocalId, unit_ty: Ty) 
         | ExprKind::PoolGet {
             pool: a, key: b, ..
         }
-        | ExprKind::PoolRemove { pool: a, key: b } => {
+        | ExprKind::PoolRemove { pool: a, key: b }
+        | ExprKind::CellSet { cell: a, value: b }
+        | ExprKind::CellReplace { cell: a, value: b } => {
             rewrite_loop_continues_with_reset(a, arena, unit_ty);
             rewrite_loop_continues_with_reset(b, arena, unit_ty);
         }
@@ -12345,7 +12649,7 @@ fn contains_break(e: &Expr) -> bool {
     fn walk(e: &Expr) -> bool {
         match &e.kind {
             ExprKind::Break => true,
-            ExprKind::Loop(_) | ExprKind::While { .. } => false,
+            ExprKind::Loop(_) | ExprKind::While { .. } | ExprKind::ForClose { .. } => false,
             ExprKind::Block(stmts) => stmts.iter().any(|s| match s {
                 Stmt::Let { init, .. } => walk(init),
                 Stmt::Expr(e) | Stmt::Defer(e) => walk(e),
@@ -12372,7 +12676,10 @@ fn contains_break(e: &Expr) -> bool {
             | ExprKind::ScopeDeref { ptr: inner, .. }
             | ExprKind::ScopePlace { value: inner, .. }
             | ExprKind::ScopeTryPlace { value: inner, .. }
+            | ExprKind::ScopeMerge { body: inner, .. }
             | ExprKind::PoolLen { pool: inner }
+            | ExprKind::CellNew { value: inner }
+            | ExprKind::CellGet { cell: inner }
             | ExprKind::Borrow { place: inner, .. }
             | ExprKind::AddrOf { place: inner, .. }
             | ExprKind::PtrCast { operand: inner }
@@ -12397,6 +12704,14 @@ fn contains_break(e: &Expr) -> bool {
             | ExprKind::PoolRemove {
                 pool: ptr,
                 key: count,
+            }
+            | ExprKind::CellSet {
+                cell: ptr,
+                value: count,
+            }
+            | ExprKind::CellReplace {
+                cell: ptr,
+                value: count,
             } => walk(ptr) || walk(count),
             ExprKind::Lit(_)
             | ExprKind::ConstGeneric(_)
@@ -12449,6 +12764,7 @@ struct Finalizer<'c, 'a> {
     generics: &'c [crate::items::GenericInfo],
     explicit_direct: bool,
     reported_inference: bool,
+    reported_linear_generic: std::collections::HashSet<Span>,
 }
 
 /// Target pointer width used for literal ranges. The body IR carries
@@ -12456,9 +12772,91 @@ struct Finalizer<'c, 'a> {
 pub const POINTER_BITS: u32 = 64;
 
 impl Finalizer<'_, '_> {
+    fn check_adt_linear_args(&mut self, ty: Ty, span: Span, depth: u32) {
+        if depth > 16 {
+            return;
+        }
+        match self.data(ty) {
+            TyData::Adt { adt, args, .. } => {
+                let maybe_linear = self.items.adt(adt).maybe_linear_params.clone();
+                let adt_name = self.items.adt(adt).name.clone();
+                let generic_names = self.items.adt(adt).generics.clone();
+                for (i, &arg) in args.iter().enumerate() {
+                    let allowed = maybe_linear.get(i).copied().unwrap_or(false);
+                    if !allowed
+                        && self.items.is_linear(arg, self.generics, self.types)
+                        && self.reported_linear_generic.insert(span)
+                    {
+                        let pname = generic_names.get(i).map_or("T", String::as_str);
+                        self.diags.push(diag::error(
+                            diag::GENERIC_BOUND,
+                            span,
+                            format!(
+                                "linear type argument for `{adt_name}<{pname}>` requires `{pname}: ?Linear`"
+                            ),
+                        ));
+                    }
+                    self.check_adt_linear_args(arg, span, depth + 1);
+                }
+            }
+            TyData::Tuple(elems) | TyData::Union(elems) => {
+                for e in elems {
+                    self.check_adt_linear_args(e, span, depth + 1);
+                }
+            }
+            TyData::Array { element, .. }
+            | TyData::ArrayConst { element, .. }
+            | TyData::Slice(element)
+            | TyData::Ref {
+                pointee: element, ..
+            }
+            | TyData::ScopePtr {
+                pointee: element, ..
+            }
+            | TyData::RawPtr {
+                pointee: element, ..
+            }
+            | TyData::Managed(element)
+            | TyData::Desc(element) => self.check_adt_linear_args(element, span, depth + 1),
+            TyData::ErrorUnion { ok, err } => {
+                self.check_adt_linear_args(ok, span, depth + 1);
+                self.check_adt_linear_args(err, span, depth + 1);
+            }
+            TyData::Opaque(
+                OpaqueKind::OwnedStore(e)
+                | OpaqueKind::Pool(e)
+                | OpaqueKind::Cell(e)
+                | OpaqueKind::Mutex(e)
+                | OpaqueKind::MutexGuard(e),
+            ) => self.check_adt_linear_args(e, span, depth + 1),
+            TyData::Unit
+            | TyData::Bool
+            | TyData::Never
+            | TyData::Int(_)
+            | TyData::Float(_)
+            | TyData::Opaque(_)
+            | TyData::FnPtr { .. }
+            | TyData::Closure { .. }
+            | TyData::ImplCallable { .. }
+            | TyData::Dyn { .. }
+            | TyData::OwnedDyn { .. }
+            | TyData::Param(_)
+            | TyData::SelfParam
+            | TyData::Assoc { .. }
+            | TyData::ConstParam(_)
+            | TyData::ConstU32(_)
+            | TyData::Type
+            | TyData::Var(_)
+            | TyData::Error => {}
+        }
+    }
+
     fn zonk(&mut self, ty: Ty, span: Span) -> Ty {
         match self.types.zonk(ty) {
-            Some(t) => t,
+            Some(t) => {
+                self.check_adt_linear_args(t, span, 0);
+                t
+            }
             None => {
                 if !self.reported_inference {
                     self.reported_inference = true;
@@ -12751,6 +13149,30 @@ impl Finalizer<'_, '_> {
                     format!("type argument for `{}` must be Copy", g.name),
                 ));
             }
+            if !g.maybe_linear && self.items.is_linear(*a, self.generics, self.types) {
+                self.diags.push(diag::error(
+                    diag::GENERIC_BOUND,
+                    span,
+                    format!(
+                        "linear type argument for `{}` requires a `?Linear` bound",
+                        g.name
+                    ),
+                ));
+            }
+            if g.send && !self.items.is_send(*a, self.generics, self.types) {
+                self.diags.push(diag::error(
+                    diag::GENERIC_BOUND,
+                    span,
+                    format!("type argument for `{}` must satisfy `Send`", g.name),
+                ));
+            }
+            if g.share && !self.items.is_share(*a, self.generics, self.types) {
+                self.diags.push(diag::error(
+                    diag::GENERIC_BOUND,
+                    span,
+                    format!("type argument for `{}` must satisfy `Share`", g.name),
+                ));
+            }
             for bound in &g.traits {
                 let inst_bound = crate::items::TraitBound {
                     trait_ref: bound.trait_ref,
@@ -13018,6 +13440,59 @@ impl Finalizer<'_, '_> {
                 *addr = self.types.zonk_scope_addr(*addr);
                 self.expr(value);
                 self.check_compact_align(value.ty, *addr, span);
+                if self.items.is_linear(value.ty, self.generics, self.types) {
+                    self.diags.push(diag::error(
+                        diag::RESOURCE_TYPE,
+                        span,
+                        "linear values cannot be placed into a scope with `@`",
+                    ));
+                }
+            }
+            ExprKind::ScopeMerge { addr, body, .. } => {
+                *addr = self.types.zonk_scope_addr(*addr);
+                self.expr(body);
+            }
+            ExprKind::ForClose {
+                args,
+                scope_addrs,
+                body,
+                ..
+            } => {
+                for a in args.iter_mut() {
+                    *a = self.zonk(*a, span);
+                }
+                for sa in scope_addrs.iter_mut() {
+                    *sa = self.types.zonk_scope_addr(*sa);
+                }
+                self.expr(body);
+            }
+            ExprKind::CellNew { value } => {
+                self.expr(value);
+            }
+            ExprKind::CellGet { cell } => {
+                self.expr(cell);
+                if !self.is_copy(ty) {
+                    self.diags.push(diag::error(
+                        diag::GENERIC_BOUND,
+                        span,
+                        "`Cell.get` requires a `Copy` element type",
+                    ));
+                }
+            }
+            ExprKind::CellSet { cell, value } => {
+                self.expr(cell);
+                self.expr(value);
+                if self.items.is_linear(value.ty, self.generics, self.types) {
+                    self.diags.push(diag::error(
+                        diag::RESOURCE_TYPE,
+                        span,
+                        "`Cell.set` cannot overwrite a linear value; use `Cell.replace`",
+                    ));
+                }
+            }
+            ExprKind::CellReplace { cell, value } => {
+                self.expr(cell);
+                self.expr(value);
             }
             ExprKind::PoolPut { pool, value } => {
                 self.expr(pool);
@@ -13309,7 +13784,11 @@ fn expr_contains_suspend(e: &Expr) -> bool {
         | ExprKind::ScopeDeref { ptr: base, .. }
         | ExprKind::ScopePlace { value: base, .. }
         | ExprKind::ScopeTryPlace { value: base, .. }
+        | ExprKind::ScopeMerge { body: base, .. }
+        | ExprKind::ForClose { body: base, .. }
         | ExprKind::PoolLen { pool: base }
+        | ExprKind::CellNew { value: base }
+        | ExprKind::CellGet { cell: base }
         | ExprKind::Give(base)
         | ExprKind::Borrow { place: base, .. }
         | ExprKind::AddrOf { place: base, .. }
@@ -13348,6 +13827,14 @@ fn expr_contains_suspend(e: &Expr) -> bool {
         | ExprKind::PoolRemove {
             pool: base,
             key: index,
+        }
+        | ExprKind::CellSet {
+            cell: base,
+            value: index,
+        }
+        | ExprKind::CellReplace {
+            cell: base,
+            value: index,
         }
         | ExprKind::Binary {
             lhs: base,
@@ -13436,11 +13923,17 @@ fn unwrap_local_ref(e: &Expr) -> Option<LocalId> {
         | ExprKind::ScopeArenaReset { .. }
         | ExprKind::ScopePlace { .. }
         | ExprKind::ScopeTryPlace { .. }
+        | ExprKind::ScopeMerge { .. }
+        | ExprKind::ForClose { .. }
         | ExprKind::PoolNew
         | ExprKind::PoolPut { .. }
         | ExprKind::PoolGet { .. }
         | ExprKind::PoolRemove { .. }
         | ExprKind::PoolLen { .. }
+        | ExprKind::CellNew { .. }
+        | ExprKind::CellGet { .. }
+        | ExprKind::CellSet { .. }
+        | ExprKind::CellReplace { .. }
         | ExprKind::Borrow { .. }
         | ExprKind::AddrOf { .. }
         | ExprKind::PtrCast { .. }
@@ -13514,11 +14007,17 @@ fn unwrap_local_or_borrow_ref(e: &Expr) -> Option<LocalId> {
         | ExprKind::ScopeArenaReset { .. }
         | ExprKind::ScopePlace { .. }
         | ExprKind::ScopeTryPlace { .. }
+        | ExprKind::ScopeMerge { .. }
+        | ExprKind::ForClose { .. }
         | ExprKind::PoolNew
         | ExprKind::PoolPut { .. }
         | ExprKind::PoolGet { .. }
         | ExprKind::PoolRemove { .. }
         | ExprKind::PoolLen { .. }
+        | ExprKind::CellNew { .. }
+        | ExprKind::CellGet { .. }
+        | ExprKind::CellSet { .. }
+        | ExprKind::CellReplace { .. }
         | ExprKind::AddrOf { .. }
         | ExprKind::PtrCast { .. }
         | ExprKind::PtrAdd { .. }
@@ -13609,7 +14108,11 @@ fn expr_any(e: &Expr, pred: &mut impl FnMut(&Expr) -> bool) -> bool {
         | ExprKind::ScopeDeref { ptr: base, .. }
         | ExprKind::ScopePlace { value: base, .. }
         | ExprKind::ScopeTryPlace { value: base, .. }
+        | ExprKind::ScopeMerge { body: base, .. }
+        | ExprKind::ForClose { body: base, .. }
         | ExprKind::PoolLen { pool: base }
+        | ExprKind::CellNew { value: base }
+        | ExprKind::CellGet { cell: base }
         | ExprKind::Give(base)
         | ExprKind::Borrow { place: base, .. }
         | ExprKind::AddrOf { place: base, .. }
@@ -13648,6 +14151,14 @@ fn expr_any(e: &Expr, pred: &mut impl FnMut(&Expr) -> bool) -> bool {
         | ExprKind::PoolRemove {
             pool: base,
             key: index,
+        }
+        | ExprKind::CellSet {
+            cell: base,
+            value: index,
+        }
+        | ExprKind::CellReplace {
+            cell: base,
+            value: index,
         }
         | ExprKind::Binary {
             lhs: base,
@@ -13758,7 +14269,9 @@ fn propagate_tainted_locals(
                     }
                 }
             }
-            ExprKind::UnsafeBlock(inner) => walk(inner, tainted, may_suspend),
+            ExprKind::UnsafeBlock(inner)
+            | ExprKind::ScopeMerge { body: inner, .. }
+            | ExprKind::ForClose { body: inner, .. } => walk(inner, tainted, may_suspend),
             ExprKind::Assign { place, value, .. } | ExprKind::Replace { place, value } => {
                 walk(value, tainted, may_suspend);
                 if let Some(dst) = unwrap_local_ref(place)
@@ -13831,6 +14344,10 @@ fn propagate_tainted_locals(
             | ExprKind::PoolGet { .. }
             | ExprKind::PoolRemove { .. }
             | ExprKind::PoolLen { .. }
+            | ExprKind::CellNew { .. }
+            | ExprKind::CellGet { .. }
+            | ExprKind::CellSet { .. }
+            | ExprKind::CellReplace { .. }
             | ExprKind::Give(_)
             | ExprKind::Borrow { .. }
             | ExprKind::AddrOf { .. }
@@ -13912,11 +14429,17 @@ fn local_is_called(e: &Expr, target: LocalId) -> bool {
         | ExprKind::ScopeArenaReset { .. }
         | ExprKind::ScopePlace { .. }
         | ExprKind::ScopeTryPlace { .. }
+        | ExprKind::ScopeMerge { .. }
+        | ExprKind::ForClose { .. }
         | ExprKind::PoolNew
         | ExprKind::PoolPut { .. }
         | ExprKind::PoolGet { .. }
         | ExprKind::PoolRemove { .. }
         | ExprKind::PoolLen { .. }
+        | ExprKind::CellNew { .. }
+        | ExprKind::CellGet { .. }
+        | ExprKind::CellSet { .. }
+        | ExprKind::CellReplace { .. }
         | ExprKind::Give(_)
         | ExprKind::Borrow { .. }
         | ExprKind::AddrOf { .. }
@@ -13977,11 +14500,17 @@ fn unwrap_capture_ref(e: &Expr) -> Option<u32> {
         | ExprKind::ScopeArenaReset { .. }
         | ExprKind::ScopePlace { .. }
         | ExprKind::ScopeTryPlace { .. }
+        | ExprKind::ScopeMerge { .. }
+        | ExprKind::ForClose { .. }
         | ExprKind::PoolNew
         | ExprKind::PoolPut { .. }
         | ExprKind::PoolGet { .. }
         | ExprKind::PoolRemove { .. }
         | ExprKind::PoolLen { .. }
+        | ExprKind::CellNew { .. }
+        | ExprKind::CellGet { .. }
+        | ExprKind::CellSet { .. }
+        | ExprKind::CellReplace { .. }
         | ExprKind::Borrow { .. }
         | ExprKind::AddrOf { .. }
         | ExprKind::PtrCast { .. }
@@ -14099,10 +14628,13 @@ fn value_is_consumed(e: &Expr, root_local: Option<LocalId>, root_cap: Option<u32
             ExprKind::ErrorInject { value, .. }
             | ExprKind::UnionInject { value }
             | ExprKind::ScopePlace { value, .. }
-            | ExprKind::ScopeTryPlace { value, .. } => {
+            | ExprKind::ScopeTryPlace { value, .. }
+            | ExprKind::CellNew { value } => {
                 is_alias(value, aliases) || walk(value, aliases, root_cap)
             }
-            ExprKind::PoolPut { pool, value } => {
+            ExprKind::PoolPut { pool, value }
+            | ExprKind::CellSet { cell: pool, value }
+            | ExprKind::CellReplace { cell: pool, value } => {
                 is_alias(value, aliases)
                     || walk(pool, aliases, root_cap)
                     || walk(value, aliases, root_cap)
@@ -14131,6 +14663,8 @@ fn value_is_consumed(e: &Expr, root_local: Option<LocalId>, root_cap: Option<u32
                             .all(|a| walk(&a.body, &mut aliases.clone(), root_cap)))
             }
             ExprKind::Loop(inner)
+            | ExprKind::ScopeMerge { body: inner, .. }
+            | ExprKind::ForClose { body: inner, .. }
             | ExprKind::UnsafeBlock(inner)
             | ExprKind::CtEval(inner)
             | ExprKind::Try(inner)
@@ -14138,6 +14672,7 @@ fn value_is_consumed(e: &Expr, root_local: Option<LocalId>, root_cap: Option<u32
             | ExprKind::Deref(inner)
             | ExprKind::ScopeDeref { ptr: inner, .. }
             | ExprKind::PoolLen { pool: inner }
+            | ExprKind::CellGet { cell: inner }
             | ExprKind::Len(inner)
             | ExprKind::Unary { operand: inner, .. }
             | ExprKind::Convert { operand: inner }
@@ -14315,7 +14850,11 @@ fn expr_suspends(
         | ExprKind::ScopeDeref { ptr: x, .. }
         | ExprKind::ScopePlace { value: x, .. }
         | ExprKind::ScopeTryPlace { value: x, .. }
+        | ExprKind::ScopeMerge { body: x, .. }
+        | ExprKind::ForClose { body: x, .. }
         | ExprKind::PoolLen { pool: x }
+        | ExprKind::CellNew { value: x }
+        | ExprKind::CellGet { cell: x }
         | ExprKind::Borrow { place: x, .. }
         | ExprKind::AddrOf { place: x, .. }
         | ExprKind::PtrCast { operand: x }
@@ -14348,6 +14887,8 @@ fn expr_suspends(
             pool: a, key: b, ..
         }
         | ExprKind::PoolRemove { pool: a, key: b }
+        | ExprKind::CellSet { cell: a, value: b }
+        | ExprKind::CellReplace { cell: a, value: b }
         | ExprKind::Binary { lhs: a, rhs: b, .. }
         | ExprKind::Logical { lhs: a, rhs: b, .. }
         | ExprKind::While { cond: a, body: b }
@@ -14590,7 +15131,11 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
             | ExprKind::ScopeDeref { ptr: x, .. }
             | ExprKind::ScopePlace { value: x, .. }
             | ExprKind::ScopeTryPlace { value: x, .. }
+            | ExprKind::ScopeMerge { body: x, .. }
+            | ExprKind::ForClose { body: x, .. }
             | ExprKind::PoolLen { pool: x }
+            | ExprKind::CellNew { value: x }
+            | ExprKind::CellGet { cell: x }
             | ExprKind::Borrow { place: x, .. }
             | ExprKind::AddrOf { place: x, .. }
             | ExprKind::PtrCast { operand: x }
@@ -14625,6 +15170,8 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
                 pool: a, key: b, ..
             }
             | ExprKind::PoolRemove { pool: a, key: b }
+            | ExprKind::CellSet { cell: a, value: b }
+            | ExprKind::CellReplace { cell: a, value: b }
             | ExprKind::Binary { lhs: a, rhs: b, .. }
             | ExprKind::Logical { lhs: a, rhs: b, .. }
             | ExprKind::While { cond: a, body: b }
@@ -14714,7 +15261,11 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
                     }
                 }
             }
-            ExprKind::UnsafeBlock(x) => walk_for_defers(x, items, types, fn_susp, cl_susp, diags),
+            ExprKind::UnsafeBlock(x)
+            | ExprKind::ScopeMerge { body: x, .. }
+            | ExprKind::ForClose { body: x, .. } => {
+                walk_for_defers(x, items, types, fn_susp, cl_susp, diags)
+            }
             ExprKind::If {
                 cond,
                 then,
@@ -14759,6 +15310,10 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
             | ExprKind::PoolGet { .. }
             | ExprKind::PoolRemove { .. }
             | ExprKind::PoolLen { .. }
+            | ExprKind::CellNew { .. }
+            | ExprKind::CellGet { .. }
+            | ExprKind::CellSet { .. }
+            | ExprKind::CellReplace { .. }
             | ExprKind::Borrow { .. }
             | ExprKind::AddrOf { .. }
             | ExprKind::PtrCast { .. }
@@ -14827,6 +15382,7 @@ fn ty_is_non_copy(items: &Items, types: &mut crate::ty::Types, ty: Ty) -> bool {
                 | OpaqueKind::OwnedStore(_)
                 | OpaqueKind::ScopeArena(_)
                 | OpaqueKind::Pool(_)
+                | OpaqueKind::Cell(_)
                 | OpaqueKind::Mutex(_)
                 | OpaqueKind::MutexGuard(_)
                 | OpaqueKind::Task { .. }
@@ -14840,6 +15396,7 @@ fn ty_is_non_copy(items: &Items, types: &mut crate::ty::Types, ty: Ty) -> bool {
                     AdtKind::Package | AdtKind::Resource => true,
                     AdtKind::Record | AdtKind::Enum => {
                         decl.user_drop
+                            || decl.is_linear
                             || decl.scope_addr.is_some()
                             || decl.variants.iter().any(|v| {
                                 v.fields.iter().any(|f| {
@@ -14937,11 +15494,17 @@ fn capture_place_field(expr: &Expr) -> Option<(u32, Option<u32>)> {
             | ExprKind::ScopeArenaReset { .. }
             | ExprKind::ScopePlace { .. }
             | ExprKind::ScopeTryPlace { .. }
+            | ExprKind::ScopeMerge { .. }
+            | ExprKind::ForClose { .. }
             | ExprKind::PoolNew
             | ExprKind::PoolPut { .. }
             | ExprKind::PoolGet { .. }
             | ExprKind::PoolRemove { .. }
             | ExprKind::PoolLen { .. }
+            | ExprKind::CellNew { .. }
+            | ExprKind::CellGet { .. }
+            | ExprKind::CellSet { .. }
+            | ExprKind::CellReplace { .. }
             | ExprKind::Describe(_)
             | ExprKind::Give(_)
             | ExprKind::Len(_)
@@ -15013,11 +15576,17 @@ fn direct_capture_assign_target(expr: &Expr) -> Option<(u32, Option<u32>)> {
             | ExprKind::ScopeArenaReset { .. }
             | ExprKind::ScopePlace { .. }
             | ExprKind::ScopeTryPlace { .. }
+            | ExprKind::ScopeMerge { .. }
+            | ExprKind::ForClose { .. }
             | ExprKind::PoolNew
             | ExprKind::PoolPut { .. }
             | ExprKind::PoolGet { .. }
             | ExprKind::PoolRemove { .. }
             | ExprKind::PoolLen { .. }
+            | ExprKind::CellNew { .. }
+            | ExprKind::CellGet { .. }
+            | ExprKind::CellSet { .. }
+            | ExprKind::CellReplace { .. }
             | ExprKind::Describe(_)
             | ExprKind::Give(_)
             | ExprKind::Len(_)
@@ -15078,11 +15647,17 @@ fn direct_capture_assign_target(expr: &Expr) -> Option<(u32, Option<u32>)> {
             | ExprKind::ScopeArenaReset { .. }
             | ExprKind::ScopePlace { .. }
             | ExprKind::ScopeTryPlace { .. }
+            | ExprKind::ScopeMerge { .. }
+            | ExprKind::ForClose { .. }
             | ExprKind::PoolNew
             | ExprKind::PoolPut { .. }
             | ExprKind::PoolGet { .. }
             | ExprKind::PoolRemove { .. }
             | ExprKind::PoolLen { .. }
+            | ExprKind::CellNew { .. }
+            | ExprKind::CellGet { .. }
+            | ExprKind::CellSet { .. }
+            | ExprKind::CellReplace { .. }
             | ExprKind::Describe(_)
             | ExprKind::Give(_)
             | ExprKind::Len(_)
@@ -15139,11 +15714,17 @@ fn direct_capture_assign_target(expr: &Expr) -> Option<(u32, Option<u32>)> {
         | ExprKind::ScopeArenaReset { .. }
         | ExprKind::ScopePlace { .. }
         | ExprKind::ScopeTryPlace { .. }
+        | ExprKind::ScopeMerge { .. }
+        | ExprKind::ForClose { .. }
         | ExprKind::PoolNew
         | ExprKind::PoolPut { .. }
         | ExprKind::PoolGet { .. }
         | ExprKind::PoolRemove { .. }
         | ExprKind::PoolLen { .. }
+        | ExprKind::CellNew { .. }
+        | ExprKind::CellGet { .. }
+        | ExprKind::CellSet { .. }
+        | ExprKind::CellReplace { .. }
         | ExprKind::Describe(_)
         | ExprKind::Give(_)
         | ExprKind::Len(_)
@@ -15310,11 +15891,17 @@ fn analyze_capture_moves(
             | ExprKind::ScopeArenaReset { .. }
             | ExprKind::ScopePlace { .. }
             | ExprKind::ScopeTryPlace { .. }
+            | ExprKind::ScopeMerge { .. }
+            | ExprKind::ForClose { .. }
             | ExprKind::PoolNew
             | ExprKind::PoolPut { .. }
             | ExprKind::PoolGet { .. }
             | ExprKind::PoolRemove { .. }
             | ExprKind::PoolLen { .. }
+            | ExprKind::CellNew { .. }
+            | ExprKind::CellGet { .. }
+            | ExprKind::CellSet { .. }
+            | ExprKind::CellReplace { .. }
             | ExprKind::Describe(_)
             | ExprKind::Give(_)
             | ExprKind::Len(_)
@@ -15419,6 +16006,10 @@ fn analyze_capture_moves(
             | ExprKind::UnionInject { value: inner }
             | ExprKind::ScopePlace { value: inner, .. }
             | ExprKind::ScopeTryPlace { value: inner, .. }
+            | ExprKind::ScopeMerge { body: inner, .. }
+            | ExprKind::ForClose { body: inner, .. }
+            | ExprKind::CellNew { value: inner }
+            | ExprKind::CellGet { cell: inner }
             | ExprKind::Unary { operand: inner, .. }
             | ExprKind::Convert { operand: inner, .. }
             | ExprKind::PtrCast { operand: inner }
@@ -15440,6 +16031,14 @@ fn analyze_capture_moves(
             | ExprKind::PoolRemove {
                 pool: lhs,
                 key: rhs,
+            }
+            | ExprKind::CellSet {
+                cell: lhs,
+                value: rhs,
+            }
+            | ExprKind::CellReplace {
+                cell: lhs,
+                value: rhs,
             } => {
                 let l_div = walk_expr(ctx, lhs, state, res, break_uninit.as_deref_mut());
                 if l_div {

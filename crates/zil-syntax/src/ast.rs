@@ -263,6 +263,8 @@ pub enum TypeKind {
         scope: String,
         ty: Box<TypeRef>,
     },
+    /// Relaxed trait bound (`?Linear`) allowed only in generic/where bound lists (`zil_scope.md §5.1`).
+    Relaxed(Box<TypeRef>),
     Impl(Vec<TypeRef>),
     MetaEval(Box<Expr>),
     MetaSplice(Box<Expr>),
@@ -386,6 +388,8 @@ pub struct TraitDecl {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImplBlock {
     pub generics: Vec<GenericParam>,
+    /// True for negative capability impls (`impl !Send for S {}`, `impl !Share for S {}`).
+    pub negative: bool,
     pub trait_type: Option<TypeRef>,
     pub target: TypeRef,
     pub receiver_default: Option<Param>,

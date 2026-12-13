@@ -160,6 +160,42 @@ pub enum ExprKind {
     PoolLen {
         pool: Box<Expr>,
     },
+    /// Staged merge block `@g { ... }` / `lane: @g { ... }` (`zil_scope.md §8.2`).
+    /// Normal completion commits `lane_local` into `target` and promotes the block result;
+    /// any early exit crossing the block drops inner locals then rolls back `lane_local`.
+    ScopeMerge {
+        target: ScopeTarget,
+        lane_local: LocalId,
+        addr: ScopeAddrSpec,
+        body: Box<Expr>,
+    },
+    /// Wrapper around a `for` loop body that invokes `close_fn(iter_local)` on every
+    /// control-flow exit (`natural end`, `break`, `return`, `!`, outer `continue`; `zil_scope.md §5.1`).
+    ForClose {
+        iter_local: LocalId,
+        close_fn: FnRef,
+        args: Vec<Ty>,
+        scope_addrs: Vec<ScopeAddrSpec>,
+        body: Box<Expr>,
+    },
+    /// `Cell.new(value)` -> `Cell<T>`.
+    CellNew {
+        value: Box<Expr>,
+    },
+    /// `cell.get()` -> `T` (`T: Copy`).
+    CellGet {
+        cell: Box<Expr>,
+    },
+    /// `cell.set(value)` -> `()`.
+    CellSet {
+        cell: Box<Expr>,
+        value: Box<Expr>,
+    },
+    /// `cell.replace(value)` -> `T`.
+    CellReplace {
+        cell: Box<Expr>,
+        value: Box<Expr>,
+    },
     /// `&place` / `&mut place`. A value operand is materialised in a
     /// temporary first.
     Borrow {
@@ -346,11 +382,17 @@ pub fn is_place(kind: &ExprKind) -> bool {
         | ExprKind::ScopeArenaReset { .. }
         | ExprKind::ScopePlace { .. }
         | ExprKind::ScopeTryPlace { .. }
+        | ExprKind::ScopeMerge { .. }
+        | ExprKind::ForClose { .. }
         | ExprKind::PoolNew
         | ExprKind::PoolPut { .. }
         | ExprKind::PoolGet { .. }
         | ExprKind::PoolRemove { .. }
         | ExprKind::PoolLen { .. }
+        | ExprKind::CellNew { .. }
+        | ExprKind::CellGet { .. }
+        | ExprKind::CellSet { .. }
+        | ExprKind::CellReplace { .. }
         | ExprKind::Borrow { .. }
         | ExprKind::AddrOf { .. }
         | ExprKind::PtrCast { .. }

@@ -47,6 +47,8 @@ pub fn check_module(
     budget: CheckBudget,
 ) -> Result<VerifiedModule, CheckError> {
     check_drop_bindings(&module)?;
+    structural::check_abandon_bindings(&module)?;
+    structural::check_linear_abandon_paths(&module)?;
     check_dyn_impls(&module)?;
     structural::check_unsafe_raw_pointer_ops(&module)?;
     let sccs = validate_scc_contracts(&module).map_err(|e| CheckError {

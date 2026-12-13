@@ -150,7 +150,8 @@ pub fn solve_module_with_prebuilt_and_cache(
                 cache_hits += 1;
                 continue;
             }
-            let kernel = Kernel::new(&function.body, &module.tys, sigs);
+            let kernel =
+                Kernel::new(&function.body, &module.tys, sigs).with_role(function.sig.role);
             match solve_function(&kernel, id, &mut remaining) {
                 Ok(cert) => {
                     if let (Some(c), Some(key)) = (cache, cache_key) {
@@ -225,7 +226,8 @@ pub fn solve_module_with_prebuilt_and_cache(
                     if avail == 0 {
                         break;
                     }
-                    let kernel = Kernel::new(&module.functions[i].body, &module.tys, sigs);
+                    let kernel = Kernel::new(&module.functions[i].body, &module.tys, sigs)
+                        .with_role(module.functions[i].sig.role);
                     let mut local_rem = avail;
                     let result = solve_function(&kernel, id, &mut local_rem);
                     let used = avail.saturating_sub(local_rem);
@@ -295,7 +297,8 @@ pub fn solve_module_with_prebuilt_and_cache(
                 errors.push(SolveError::ResourceLimit { function });
             }
             _ => {
-                let kernel = Kernel::new(&module.functions[i].body, &module.tys, sigs);
+                let kernel = Kernel::new(&module.functions[i].body, &module.tys, sigs)
+                    .with_role(module.functions[i].sig.role);
                 match solve_function(&kernel, id, &mut remaining) {
                     Ok(c) => certificate.functions.push(c),
                     Err(e) => errors.push(e),
@@ -534,5 +537,13 @@ pub fn invariant(kernel: &Kernel<'_>, block: BlockId, state: &State) -> BlockInv
             })
             .collect(),
         live_scopes: state.live_scopes.iter().map(|(id, _)| *id).collect(),
+        merge_parents: state
+            .merge_parents
+            .iter()
+            .map(|(lane, parent)| zil_ir::body::MergeParentClaim {
+                lane: *lane,
+                parent: *parent,
+            })
+            .collect(),
     }
 }

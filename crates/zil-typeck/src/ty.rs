@@ -94,6 +94,8 @@ pub enum OpaqueKind {
     Pool(Ty),
     /// Generational handle `Key<@p>` bound to a specific `Pool<T>` instance.
     PoolKey(Option<u32>),
+    /// Single-threaded interior-mutability cell `Cell<T>` (`Send` if `T: Send`, `!Share`).
+    Cell(Ty),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -315,6 +317,7 @@ fn opaque_rank(o: &OpaqueKind) -> u8 {
         OpaqueKind::ScopeArena(_) => 11,
         OpaqueKind::Pool(_) => 12,
         OpaqueKind::PoolKey(_) => 13,
+        OpaqueKind::Cell(_) => 14,
     }
 }
 
@@ -617,7 +620,8 @@ impl Types {
                     | (OpaqueKind::MutexGuard(e1), OpaqueKind::MutexGuard(e2))
                     | (OpaqueKind::Registration(e1), OpaqueKind::Registration(e2))
                     | (OpaqueKind::AsyncRegistration(e1), OpaqueKind::AsyncRegistration(e2))
-                    | (OpaqueKind::Pool(e1), OpaqueKind::Pool(e2)) => {
+                    | (OpaqueKind::Pool(e1), OpaqueKind::Pool(e2))
+                    | (OpaqueKind::Cell(e1), OpaqueKind::Cell(e2)) => {
                         self.cmp_ty_depth(*e1, *e2, depth + 1)
                     }
                     (OpaqueKind::ScopeArena(a1), OpaqueKind::ScopeArena(a2)) => self
@@ -884,7 +888,8 @@ impl Types {
                 | OpaqueKind::MutexGuard(elem)
                 | OpaqueKind::Registration(elem)
                 | OpaqueKind::AsyncRegistration(elem)
-                | OpaqueKind::Pool(elem),
+                | OpaqueKind::Pool(elem)
+                | OpaqueKind::Cell(elem),
             ) => self.occurs(v, *elem),
             TyData::Opaque(OpaqueKind::Task { result, context }) => {
                 self.occurs(v, *result) || context.is_some_and(|c| self.occurs(v, c))
@@ -1135,7 +1140,8 @@ impl Types {
                 TyData::Opaque(OpaqueKind::AsyncRegistration(x)),
                 TyData::Opaque(OpaqueKind::AsyncRegistration(y)),
             )
-            | (TyData::Opaque(OpaqueKind::Pool(x)), TyData::Opaque(OpaqueKind::Pool(y))) => {
+            | (TyData::Opaque(OpaqueKind::Pool(x)), TyData::Opaque(OpaqueKind::Pool(y)))
+            | (TyData::Opaque(OpaqueKind::Cell(x)), TyData::Opaque(OpaqueKind::Cell(y))) => {
                 self.unify(x, y)
             }
             (
@@ -1432,6 +1438,10 @@ impl Types {
                 let elem = self.zonk(elem)?;
                 self.intern(TyData::Opaque(OpaqueKind::Pool(elem)))
             }
+            TyData::Opaque(OpaqueKind::Cell(elem)) => {
+                let elem = self.zonk(elem)?;
+                self.intern(TyData::Opaque(OpaqueKind::Cell(elem)))
+            }
             TyData::Opaque(OpaqueKind::ScopeArena(addr)) => {
                 let addr = self.zonk_scope_addr(addr);
                 self.intern(TyData::Opaque(OpaqueKind::ScopeArena(addr)))
@@ -1713,6 +1723,10 @@ impl Types {
                 let elem = self.subst_with_self(elem, args, self_ty);
                 self.intern(TyData::Opaque(OpaqueKind::Pool(elem)))
             }
+            TyData::Opaque(OpaqueKind::Cell(elem)) => {
+                let elem = self.subst_with_self(elem, args, self_ty);
+                self.intern(TyData::Opaque(OpaqueKind::Cell(elem)))
+            }
             TyData::Opaque(OpaqueKind::Task { result, context }) => {
                 let result = self.subst_with_self(result, args, self_ty);
                 let context = context.map(|c| self.subst_with_self(c, args, self_ty));
@@ -1973,6 +1987,10 @@ impl Types {
                 let elem = self.subst(elem, args);
                 self.intern(TyData::Opaque(OpaqueKind::Pool(elem)))
             }
+            TyData::Opaque(OpaqueKind::Cell(elem)) => {
+                let elem = self.subst(elem, args);
+                self.intern(TyData::Opaque(OpaqueKind::Cell(elem)))
+            }
             TyData::Opaque(OpaqueKind::Task { result, context }) => {
                 let result = self.subst(result, args);
                 let context = context.map(|c| self.subst(c, args));
@@ -2229,6 +2247,7 @@ impl Types {
                         OpaqueKind::MutexGuard(self.subst_regions(e, region_map))
                     }
                     OpaqueKind::Pool(e) => OpaqueKind::Pool(self.subst_regions(e, region_map)),
+                    OpaqueKind::Cell(e) => OpaqueKind::Cell(self.subst_regions(e, region_map)),
                     OpaqueKind::PoolKey(r) => OpaqueKind::PoolKey(map_reg(r)),
                     OpaqueKind::Task { result, context } => OpaqueKind::Task {
                         result: self.subst_regions(result, region_map),
@@ -2492,6 +2511,7 @@ impl Types {
                         OpaqueKind::MutexGuard(self.subst_scope_addrs(e, addr_map))
                     }
                     OpaqueKind::Pool(e) => OpaqueKind::Pool(self.subst_scope_addrs(e, addr_map)),
+                    OpaqueKind::Cell(e) => OpaqueKind::Cell(self.subst_scope_addrs(e, addr_map)),
                     OpaqueKind::ScopeArena(a) => {
                         OpaqueKind::ScopeArena(self.subst_scope_addr(a, addr_map))
                     }
@@ -2823,7 +2843,8 @@ impl Types {
                 TyData::Opaque(OpaqueKind::AsyncRegistration(e1)),
                 TyData::Opaque(OpaqueKind::AsyncRegistration(e2)),
             )
-            | (TyData::Opaque(OpaqueKind::Pool(e1)), TyData::Opaque(OpaqueKind::Pool(e2))) => {
+            | (TyData::Opaque(OpaqueKind::Pool(e1)), TyData::Opaque(OpaqueKind::Pool(e2)))
+            | (TyData::Opaque(OpaqueKind::Cell(e1)), TyData::Opaque(OpaqueKind::Cell(e2))) => {
                 self.collect_region_bindings(*e1, *e2, bindings);
             }
             (
@@ -2890,7 +2911,8 @@ impl Types {
                 | OpaqueKind::MutexGuard(t)
                 | OpaqueKind::Registration(t)
                 | OpaqueKind::AsyncRegistration(t)
-                | OpaqueKind::Pool(t) => self.contains_self_param(*t),
+                | OpaqueKind::Pool(t)
+                | OpaqueKind::Cell(t) => self.contains_self_param(*t),
                 OpaqueKind::Task { result, context } => {
                     self.contains_self_param(*result)
                         || context.is_some_and(|c| self.contains_self_param(c))
