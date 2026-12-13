@@ -81,6 +81,7 @@ fn verify_sealed_thread_callable(
             | TyKind::Float(_)
             | TyKind::Never
             | TyKind::Ref { .. }
+            | TyKind::ScopePtr { .. }
             | TyKind::RawPtr { .. }
             | TyKind::Slice(_)
             | TyKind::FnPtr { .. }
@@ -127,6 +128,7 @@ fn verify_sealed_thread_callable(
                 | TyKind::Tuple(_)
                 | TyKind::Array { .. }
                 | TyKind::Slice(_)
+                | TyKind::ScopePtr { .. }
                 | TyKind::RawPtr { .. }
                 | TyKind::Managed(_)
                 | TyKind::Desc(_)
@@ -272,7 +274,16 @@ fn verify_sealed_thread_callable(
                         | IntrinsicOp::SyncInit
                         | IntrinsicOp::ScopedCallback
                         | IntrinsicOp::CNull
-                        | IntrinsicOp::CCallback => {
+                        | IntrinsicOp::CCallback
+                        | IntrinsicOp::ScopeArenaNew { .. }
+                        | IntrinsicOp::ScopeArenaReset
+                        | IntrinsicOp::ScopePlace { .. }
+                        | IntrinsicOp::ScopeTryPlace { .. }
+                        | IntrinsicOp::PoolNew
+                        | IntrinsicOp::PoolPut
+                        | IntrinsicOp::PoolGet { .. }
+                        | IntrinsicOp::PoolRemove
+                        | IntrinsicOp::PoolLen => {
                             return Err(fail(
                                 "ThreadCallable callback cannot invoke non-sealed runtime intrinsic",
                             ));
@@ -305,6 +316,7 @@ pub(crate) fn ty_contains_mutex_guard(
             TyKind::Array { element: inner, .. }
             | TyKind::Slice(inner)
             | TyKind::Ref { pointee: inner, .. }
+            | TyKind::ScopePtr { pointee: inner, .. }
             | TyKind::Managed(inner)
             | TyKind::Desc(inner),
         ) => ty_contains_mutex_guard(tys, dyn_impls, *inner, seen),
@@ -368,6 +380,7 @@ pub(crate) fn ty_contains_raw_foreign_handle(
             TyKind::Array { element: inner, .. }
             | TyKind::Slice(inner)
             | TyKind::Ref { pointee: inner, .. }
+            | TyKind::ScopePtr { pointee: inner, .. }
             | TyKind::Managed(inner)
             | TyKind::Desc(inner),
         ) => ty_contains_raw_foreign_handle(tys, dyn_impls, *inner, seen),
@@ -1246,6 +1259,7 @@ fn collect_drop_fns_recursive(
             | TyKind::Float(_)
             | TyKind::Slice(_)
             | TyKind::Ref { .. }
+            | TyKind::ScopePtr { .. }
             | TyKind::RawPtr { .. }
             | TyKind::FnPtr { .. }
             | TyKind::Closure { .. }
@@ -1279,6 +1293,7 @@ pub(crate) fn collect_mutex_payload_drop_fns(
             TyKind::Managed(inner)
             | TyKind::Desc(inner)
             | TyKind::Ref { pointee: inner, .. }
+            | TyKind::ScopePtr { pointee: inner, .. }
             | TyKind::Array { element: inner, .. },
         ) => collect_mutex_payload_drop_fns(tys, *inner, drop_fn_by_adt, seen, out),
         Some(TyKind::Tuple(elems)) => {

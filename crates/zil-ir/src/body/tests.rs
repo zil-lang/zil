@@ -47,6 +47,7 @@ fn fixture() -> Fixture {
             ],
         }],
         user_drop: false,
+        scope_addr: None,
     });
     let pair_ty = tys.intern(TyKind::Adt {
         adt: pair,
@@ -65,6 +66,7 @@ fn fixture() -> Fixture {
             }],
         }],
         user_drop: false,
+        scope_addr: None,
     });
     let res_ty = tys.intern(TyKind::Adt {
         adt: res,
@@ -91,6 +93,7 @@ fn fixture() -> Fixture {
             ],
         }],
         user_drop: false,
+        scope_addr: None,
     });
     let pkg_ty = tys.intern(TyKind::Adt {
         adt: pkg,
@@ -361,6 +364,7 @@ fn generic_field_types_substitute_through_nested_arguments() {
             }],
         }],
         user_drop: false,
+        scope_addr: None,
     });
     let inner_args = tys.intern_args(GenericArgs {
         tys: vec![p0],
@@ -383,6 +387,7 @@ fn generic_field_types_substitute_through_nested_arguments() {
             }],
         }],
         user_drop: false,
+        scope_addr: None,
     });
     let args = tys.intern_args(GenericArgs {
         tys: vec![i32],

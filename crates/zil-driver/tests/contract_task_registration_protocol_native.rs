@@ -264,6 +264,7 @@ fn raw_wire_task_start_definition_valid_semantics_and_native_emission() {
                 },
             ],
             user_drop: false,
+            scope_addr: None,
         });
         let empty_args = tys.intern_args(zil_ir::body::GenericArgs {
             tys: vec![],

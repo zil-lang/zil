@@ -6,7 +6,7 @@
 //! solver or checker.
 
 use super::ids::{AdtId, ArgsId, FieldIdx, Local, TyId, VariantIdx};
-use super::ty::{AdtKind, TyKind, TyTable};
+use super::ty::{AdtKind, OpaqueTy, ScopeAddr, TyKind, TyTable};
 
 /// One declared field of one nominal instance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -38,8 +38,11 @@ pub enum Projection {
     Index(Local),
     /// A statically known element.
     ConstIndex(u32),
-    /// Through an address, a carrier or a descriptor to its target.
+    /// Through an address, native scope pointer, a carrier or a descriptor to its target.
     Deref,
+    /// Through a compact scope pointer (`T@p` with `u32`/`u16` offset) using the
+    /// base pointer from `Local` (an arena, arena ref, or `struct @S` / ref).
+    CompactDeref(Local),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -68,6 +71,7 @@ pub enum PlaceRelation {
 pub enum DerefBase {
     SharedRef,
     ExclusiveRef,
+    ScopePtr(ScopeAddr),
     RawRead,
     RawWrite,
     Managed,
@@ -154,20 +158,33 @@ impl Place {
             && self.projections.len() <= other.projections.len()
             && self.projections == other.projections[..self.projections.len()]
     }
-    /// Index of the first `Deref` step, if any. Steps before it are inline
+    /// Index of the first `Deref` or `CompactDeref` step, if any. Steps before it are inline
     /// storage of the root.
     pub fn first_deref(&self) -> Option<usize> {
         self.projections
             .iter()
-            .position(|p| matches!(p, Projection::Deref))
+            .position(|p| matches!(p, Projection::Deref | Projection::CompactDeref(_)))
     }
-    /// Locals read to evaluate the place (dynamic indices).
+    /// Locals read to evaluate dynamic index steps.
     pub fn index_locals(&self) -> impl Iterator<Item = Local> + '_ {
         self.projections.iter().filter_map(|p| match p {
             Projection::Index(l) => Some(*l),
             Projection::Field(_)
             | Projection::TupleField(_)
             | Projection::ErrorArm(_)
+            | Projection::ConstIndex(_)
+            | Projection::Deref
+            | Projection::CompactDeref(_) => None,
+        })
+    }
+    /// Locals read to obtain compact-scope base addresses (`Projection::CompactDeref`).
+    pub fn compact_base_locals(&self) -> impl Iterator<Item = Local> + '_ {
+        self.projections.iter().filter_map(|p| match p {
+            Projection::CompactDeref(l) => Some(*l),
+            Projection::Field(_)
+            | Projection::TupleField(_)
+            | Projection::ErrorArm(_)
+            | Projection::Index(_)
             | Projection::ConstIndex(_)
             | Projection::Deref => None,
         })
@@ -193,7 +210,11 @@ impl Place {
         }
         match self.projections.len().cmp(&other.projections.len()) {
             std::cmp::Ordering::Equal => {
-                if self.index_locals().next().is_some() {
+                if self
+                    .projections
+                    .iter()
+                    .any(|p| matches!(p, Projection::Index(_)))
+                {
                     PlaceRelation::MayOverlap
                 } else {
                     PlaceRelation::Equal
@@ -245,6 +266,13 @@ fn step_relation(a: &Projection, b: &Projection) -> StepRelation {
             }
         }
         (Projection::Deref, Projection::Deref) => StepRelation::Same,
+        (Projection::CompactDeref(x), Projection::CompactDeref(y)) => {
+            if x == y {
+                StepRelation::Same
+            } else {
+                StepRelation::Unknown
+            }
+        }
         // The same index local still names one element per evaluation, but
         // the relation is used across program points; keep it unknown.
         (Projection::Index(_), Projection::Index(_))
@@ -256,7 +284,8 @@ fn step_relation(a: &Projection, b: &Projection) -> StepRelation {
             | Projection::ErrorArm(_)
             | Projection::Index(_)
             | Projection::ConstIndex(_)
-            | Projection::Deref,
+            | Projection::Deref
+            | Projection::CompactDeref(_),
             _,
         ) => StepRelation::Unknown,
     }
@@ -275,7 +304,7 @@ pub struct PlaceTyping {
     pub root: TyId,
     /// `steps[i]` is the type after projection `i`.
     pub steps: Vec<TyId>,
-    /// One entry per `Deref` step, in order.
+    /// One entry per `Deref` or `CompactDeref` step, in order.
     pub derefs: Vec<DerefBase>,
 }
 
@@ -290,6 +319,41 @@ impl PlaceTyping {
         } else {
             self.steps[len - 1]
         }
+    }
+}
+
+/// Returns the compact/native `ScopeAddr` provided by an arena-bearing local type
+/// (`ScopeArena`, `&ScopeArena`, `&mut ScopeArena`, `struct @S`, `&S`, `&mut S`).
+pub fn arena_local_scope_addr(tys: &TyTable, ty: TyId) -> Option<ScopeAddr> {
+    let first = tys.get(ty)?;
+    let inner = if let TyKind::Ref { pointee, .. } = first {
+        tys.get(*pointee)?
+    } else {
+        first
+    };
+    match inner {
+        TyKind::Opaque(OpaqueTy::ScopeArena { addr }) => Some(*addr),
+        TyKind::Adt { adt, .. } => tys.get_adt(*adt)?.scope_addr,
+        TyKind::Unit
+        | TyKind::Bool
+        | TyKind::Never
+        | TyKind::Int(_)
+        | TyKind::Float(_)
+        | TyKind::Tuple(_)
+        | TyKind::Array { .. }
+        | TyKind::Slice(_)
+        | TyKind::Ref { .. }
+        | TyKind::ScopePtr { .. }
+        | TyKind::RawPtr { .. }
+        | TyKind::Managed(_)
+        | TyKind::Desc(_)
+        | TyKind::ErrorUnion { .. }
+        | TyKind::FnPtr { .. }
+        | TyKind::Closure { .. }
+        | TyKind::Dyn { .. }
+        | TyKind::OwnedDyn { .. }
+        | TyKind::Param(_)
+        | TyKind::Opaque(_) => None,
     }
 }
 
@@ -373,6 +437,34 @@ pub fn type_place(place: &Place, cx: &dyn PlaceTypes) -> Result<PlaceTyping, Pla
                 });
                 *pointee
             }
+            (
+                Projection::Deref,
+                TyKind::ScopePtr {
+                    addr: ScopeAddr::Native,
+                    pointee,
+                    ..
+                },
+            ) => {
+                derefs.push(DerefBase::ScopePtr(ScopeAddr::Native));
+                *pointee
+            }
+            (
+                Projection::CompactDeref(arena_local),
+                TyKind::ScopePtr {
+                    addr: addr @ (ScopeAddr::U32 | ScopeAddr::U16),
+                    pointee,
+                    ..
+                },
+            ) => {
+                let arena_ty = cx
+                    .local_ty(*arena_local)
+                    .ok_or(PlaceTyError::UnknownLocal(*arena_local))?;
+                if arena_local_scope_addr(tys, arena_ty) != Some(*addr) {
+                    return Err(mismatch);
+                }
+                derefs.push(DerefBase::ScopePtr(*addr));
+                *pointee
+            }
             (Projection::Deref, TyKind::RawPtr { write, pointee }) => {
                 if matches!(
                     tys.get(*pointee),
@@ -414,7 +506,8 @@ pub fn type_place(place: &Place, cx: &dyn PlaceTypes) -> Result<PlaceTyping, Pla
                 | Projection::ErrorArm(_)
                 | Projection::Index(_)
                 | Projection::ConstIndex(_)
-                | Projection::Deref,
+                | Projection::Deref
+                | Projection::CompactDeref(_),
                 _,
             ) => return Err(mismatch),
         };

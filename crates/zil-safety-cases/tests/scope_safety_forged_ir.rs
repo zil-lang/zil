@@ -8,9 +8,10 @@
 use zil_base::Span;
 use zil_check::{CheckBudget, check_module};
 use zil_ir::body::{
-    Block, BlockId, BlockInvariant, Body, Certificate, FieldIdx, FnId, FnRole, FnSig, Function,
-    FunctionCertificate, Instruction, InstructionKind, IntTy, Local, LocalDecl, Module, Mutability,
-    NeqClaim, Operand, ParamEnv, Place, PlaceRoot, Projection, Region, ResumeMode, Rvalue,
+    Block, BlockId, BlockInvariant, Body, Callee, Certificate, FieldIdx, FnId, FnRole, FnSig,
+    Function, FunctionCertificate, Instruction, InstructionKind, IntTy, IntrinsicOp, Local,
+    LocalDecl, Module, Mutability, NeqClaim, OpaqueTy, Operand, ParamEnv, Place, PlaceRoot,
+    Projection, PtrScopeClaim, Region, ResumeMode, Rvalue, ScopeAddr, ScopeIdentity,
     StateContractClause, Terminator, TyKind, TyTable,
 };
 use zil_solve::{Budget as SolveBudget, solve_module};
@@ -81,6 +82,9 @@ fn guarded(arr: [i32; 4]~, i: usize, j: usize, flag: bool) -> i32 {
                     left: Local(1),
                     right: Local(2),
                 }],
+                scope_owners: Vec::new(),
+                ptr_scopes: Vec::new(),
+                live_scopes: Vec::new(),
             });
         }
     }
@@ -381,5 +385,296 @@ fn forged_swap_deref_after_index_may_overlap_is_rejected_by_checker() {
     assert!(
         msg.contains("LoanConflict"),
         "expected LoanConflict, got: {msg}"
+    );
+}
+
+#[test]
+fn forged_compact_deref_wrong_arena_is_rejected_by_checker() {
+    // Forged Body IR: allocates `p: i32@` inside compact `u32` `arena_a`,
+    // then dereferences `p` using `Projection::CompactDeref(arena_b)` (wrong arena).
+    // `zil-check` must reject independently without trusting any certificate.
+    let mut tys = TyTable::new();
+    let i32_ty = tys.intern(TyKind::Int(IntTy::I32));
+    let arena_ty = tys.intern(TyKind::Opaque(OpaqueTy::ScopeArena {
+        addr: ScopeAddr::U32,
+    }));
+    let mut_arena_ref = tys.intern(TyKind::Ref {
+        region: Region::Static,
+        mutability: Mutability::Exclusive,
+        pointee: arena_ty,
+    });
+    let ptr_ty = tys.intern(TyKind::ScopePtr {
+        region: Region::Static,
+        pointee: i32_ty,
+        addr: ScopeAddr::U32,
+    });
+
+    let body = Body {
+        param_count: 0,
+        locals: vec![
+            LocalDecl {
+                ty: arena_ty,
+                name: Some("arena_a".into()),
+            },
+            LocalDecl {
+                ty: arena_ty,
+                name: Some("arena_b".into()),
+            },
+            LocalDecl {
+                ty: mut_arena_ref,
+                name: Some("ra".into()),
+            },
+            LocalDecl {
+                ty: ptr_ty,
+                name: Some("p".into()),
+            },
+            LocalDecl {
+                ty: i32_ty,
+                name: Some("out".into()),
+            },
+        ],
+        captures: Vec::new(),
+        closure: None,
+        result: i32_ty,
+        param_env: ParamEnv::default(),
+        drop_flags: Vec::new(),
+        blocks: vec![
+            Block {
+                instructions: vec![Instruction {
+                    kind: InstructionKind::StorageLive(Local(0)),
+                    span: Span::default(),
+                }],
+                terminator: Terminator::Call {
+                    callee: Callee::Intrinsic(IntrinsicOp::ScopeArenaNew {
+                        addr: ScopeAddr::U32,
+                    }),
+                    args: Vec::new(),
+                    dest: Place::local(Local(0)),
+                    target: BlockId(1),
+                    cancel: None,
+                },
+                terminator_span: Span::default(),
+            },
+            Block {
+                instructions: vec![Instruction {
+                    kind: InstructionKind::StorageLive(Local(1)),
+                    span: Span::default(),
+                }],
+                terminator: Terminator::Call {
+                    callee: Callee::Intrinsic(IntrinsicOp::ScopeArenaNew {
+                        addr: ScopeAddr::U32,
+                    }),
+                    args: Vec::new(),
+                    dest: Place::local(Local(1)),
+                    target: BlockId(2),
+                    cancel: None,
+                },
+                terminator_span: Span::default(),
+            },
+            Block {
+                instructions: vec![
+                    Instruction {
+                        kind: InstructionKind::StorageLive(Local(2)),
+                        span: Span::default(),
+                    },
+                    Instruction {
+                        kind: InstructionKind::Assign {
+                            dest: Place::local(Local(2)),
+                            value: Rvalue::Ref {
+                                region: Region::Static,
+                                mutability: Mutability::Exclusive,
+                                place: Place::local(Local(0)),
+                            },
+                        },
+                        span: Span::default(),
+                    },
+                    Instruction {
+                        kind: InstructionKind::StorageLive(Local(3)),
+                        span: Span::default(),
+                    },
+                ],
+                terminator: Terminator::Call {
+                    callee: Callee::Intrinsic(IntrinsicOp::ScopePlace {
+                        addr: ScopeAddr::U32,
+                    }),
+                    args: vec![
+                        Operand::Move(Place::local(Local(2))),
+                        Operand::Const(zil_ir::body::ConstValue::Int {
+                            ty: IntTy::I32,
+                            bits: 7,
+                        }),
+                    ],
+                    dest: Place::local(Local(3)),
+                    target: BlockId(3),
+                    cancel: None,
+                },
+                terminator_span: Span::default(),
+            },
+            Block {
+                instructions: vec![
+                    Instruction {
+                        kind: InstructionKind::StorageDead(Local(2)),
+                        span: Span::default(),
+                    },
+                    Instruction {
+                        kind: InstructionKind::StorageLive(Local(4)),
+                        span: Span::default(),
+                    },
+                    // Forged deref: `p` belongs to `arena_a` (Local(0)), but uses `CompactDeref(Local(1))` (`arena_b`)!
+                    Instruction {
+                        kind: InstructionKind::Assign {
+                            dest: Place::local(Local(4)),
+                            value: Rvalue::Use(Operand::Copy(Place {
+                                root: PlaceRoot::Local(Local(3)),
+                                projections: vec![Projection::CompactDeref(Local(1))],
+                            })),
+                        },
+                        span: Span::default(),
+                    },
+                    Instruction {
+                        kind: InstructionKind::StorageDead(Local(3)),
+                        span: Span::default(),
+                    },
+                    Instruction {
+                        kind: InstructionKind::Drop {
+                            place: Place::local(Local(1)),
+                        },
+                        span: Span::default(),
+                    },
+                    Instruction {
+                        kind: InstructionKind::StorageDead(Local(1)),
+                        span: Span::default(),
+                    },
+                    Instruction {
+                        kind: InstructionKind::Drop {
+                            place: Place::local(Local(0)),
+                        },
+                        span: Span::default(),
+                    },
+                    Instruction {
+                        kind: InstructionKind::StorageDead(Local(0)),
+                        span: Span::default(),
+                    },
+                ],
+                terminator: Terminator::Return {
+                    value: Operand::Move(Place::local(Local(4))),
+                },
+                terminator_span: Span::default(),
+            },
+        ],
+    };
+    let func = Function {
+        name: "forged_wrong_compact_arena".into(),
+        sig: FnSig {
+            params: Vec::new(),
+            result: i32_ty,
+            type_params: 0,
+            region_params: 0,
+            role: FnRole::Normal,
+            resume_mode: ResumeMode::Local,
+            state_contracts: Vec::new(),
+        },
+        body,
+    };
+    let module = Module {
+        tys,
+        functions: vec![func],
+        foreigns: Vec::new(),
+        statics: Vec::new(),
+        dyn_impls: Vec::new(),
+    };
+    let cert = Certificate {
+        functions: vec![FunctionCertificate {
+            function: FnId(0),
+            invariants: Vec::new(),
+        }],
+    };
+    let err = check_module(module, &cert, CheckBudget { steps: 100_000 })
+        .expect_err("checker must reject CompactDeref using a mismatched arena");
+    let msg = format!("{err:?}");
+    assert!(
+        msg.contains("Violation")
+            || msg.contains("Constraint")
+            || msg.contains("EscapingLocalBorrow"),
+        "expected scope mismatch rejection, got: {msg}"
+    );
+}
+
+#[test]
+fn forged_ptr_scope_claim_after_arena_drop_is_rejected_by_checker() {
+    // Program drops a block scope `blk` while `escaped` holds a pointer into `blk`,
+    // then joins via an `if flag` before dereferencing `escaped`.
+    // Solver must reject it, AND forging a join-block `BlockInvariant` claiming the dropped
+    // scope is still live and `escaped` points to it must be rejected by `zil-check`.
+    let src = r#"
+struct Node {
+    val: i32,
+}
+
+fn bad_after_join(flag: bool) -> i32 {
+    var escaped: Node@? = Option.None
+    blk: {
+        let n = Node { val: 7 }@blk
+        escaped = Option.Some(n)
+    }
+    var k: i32 = 0
+    if flag {
+        k = 1
+    } else {
+        k = 2
+    }
+    match escaped {
+        Option.Some(h) => { return h.val + k }
+        Option.None() => { return k }
+    }
+}
+"#;
+    let lowered = zil_typeck::lower_source("forged_scope_live.zil", src).expect("lowers");
+    assert!(
+        solve_module(&lowered.module, SolveBudget { steps: 100_000 }).is_err(),
+        "solver must reject escaping block scope pointer"
+    );
+
+    let f = &lowered.module.functions[0];
+    let preds = f.body.predecessors();
+    let forged_scope = ScopeIdentity::Instance(zil_ir::body::OpLocation {
+        block: BlockId(0),
+        instruction: None,
+    });
+    let mut forged_invs = Vec::new();
+    for (bi, ps) in preds.iter().enumerate() {
+        if ps.len() > 1 {
+            forged_invs.push(BlockInvariant {
+                block: BlockId::from_index(bi),
+                init: Vec::new(),
+                variants: Vec::new(),
+                tags: Vec::new(),
+                flags: Vec::new(),
+                loans: Vec::new(),
+                neq: Vec::new(),
+                scope_owners: Vec::new(),
+                ptr_scopes: vec![PtrScopeClaim {
+                    holder: Local(1),
+                    identity: forged_scope,
+                }],
+                live_scopes: vec![forged_scope],
+            });
+        }
+    }
+    assert!(!forged_invs.is_empty(), "expected at least one join block");
+    let forged_cert = Certificate {
+        functions: vec![FunctionCertificate {
+            function: FnId(0),
+            invariants: forged_invs,
+        }],
+    };
+    let err = check_module(lowered.module, &forged_cert, CheckBudget { steps: 100_000 })
+        .expect_err("checker must reject forged post-drop live_scopes / ptr_scopes claims");
+    let msg = format!("{err:?}");
+    assert!(
+        msg.contains("EdgeNotCovered")
+            || msg.contains("EscapingLocalBorrow")
+            || msg.contains("Violation"),
+        "expected EdgeNotCovered/EscapingLocalBorrow, got: {msg}"
     );
 }

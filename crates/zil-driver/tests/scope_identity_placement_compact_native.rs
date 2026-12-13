@@ -1,0 +1,824 @@
+//! Dual-backend native acceptance tests for flow-sensitive scope identity,
+//! placement (`x@p` / `try_place`), `struct @S`, compact scopes (`: u32`, `: u16`),
+//! scope parameters (`<@s>`), elided `@` defaulting, ZST placement, LIFO slot
+//! destructors, and generational `Pool<T>` / `Key<@p>`.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use zil_base::{Phase, ResultCategory};
+use zil_driver::{
+    CodegenOptions, CompilationSession, CompileOptions, NativeBackend, Optimization, Stage,
+};
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir =
+        std::env::temp_dir().join(format!("zil-scope-identity-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn backend_configs() -> Vec<(&'static str, NativeBackend, Optimization)> {
+    let mut configs = vec![
+        ("clang-o0", NativeBackend::Clang, Optimization::O0),
+        ("clang-o2", NativeBackend::Clang, Optimization::O2),
+    ];
+    if cfg!(feature = "llvm-api") {
+        configs.push(("llvmapi-o0", NativeBackend::LlvmApi, Optimization::O0));
+        configs.push(("llvmapi-o2", NativeBackend::LlvmApi, Optimization::O2));
+    }
+    configs
+}
+
+fn run_dual_native(dir: &Path, label: &str, src: &str, expected_exit: i32) {
+    let entry = dir.join(format!("{label}.zil"));
+    std::fs::write(&entry, src).expect("write source");
+
+    // Also verify `body_structured::build_structured_module` parses the emitted LLVM IR cleanly
+    // (guards the `NativeBackend::LlvmApi` pipeline even when `libLLVM-23.so` is absent locally).
+    {
+        let lowered = zil_typeck::lower_source(&format!("{label}.zil"), src)
+            .unwrap_or_else(|d| panic!("lower_source failed for {label}: {d:?}"));
+        let cert = zil_solve::solve_module(&lowered.module, zil_solve::Budget { steps: 300_000 })
+            .unwrap_or_else(|e| panic!("solve failed for {label}: {e:?}"));
+        let verified = zil_check::check_module(
+            lowered.module,
+            &cert,
+            zil_check::CheckBudget { steps: 300_000 },
+        )
+        .unwrap_or_else(|e| panic!("check failed for {label}: {e:?}"));
+        let ir = zil_backend_llvm::emit_verified_body(&verified, true)
+            .unwrap_or_else(|e| panic!("emit_verified_body failed for {label}: {e:?}"));
+        zil_backend_llvm::build_structured_module(
+            &ir,
+            &zil_base::TargetProfile::host_llvm().triple,
+            "test-fp",
+        )
+        .unwrap_or_else(|e| panic!("build_structured_module failed for {label}: {e:?}"));
+    }
+
+    for (cfg_label, backend, opt) in backend_configs() {
+        let exe = dir.join(format!(
+            "{label}_{cfg_label}{}",
+            std::env::consts::EXE_SUFFIX
+        ));
+        let mut session = CompilationSession::new();
+        let opts = CompileOptions {
+            stop_after: Stage::Build,
+            optimization: opt,
+            backend,
+            output: Some(exe.clone()),
+            codegen: CodegenOptions { units: 1, jobs: 1 },
+            ..CompileOptions::default()
+        };
+        let report = session.compile_path(&entry, &opts);
+        assert_eq!(
+            report.status,
+            ResultCategory::Success,
+            "build failed for {label} ({cfg_label}): {:?}",
+            report.diagnostics
+        );
+        let status = Command::new(&exe)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .status()
+            .unwrap_or_else(|e| panic!("failed to run {}: {e}", exe.display()));
+        assert_eq!(
+            status.code(),
+            Some(expected_exit),
+            "unexpected exit code for {label} ({cfg_label})"
+        );
+    }
+}
+
+fn expect_safe_reject(dir: &Path, label: &str, src: &str, expected_needle: Option<&str>) {
+    let entry = dir.join(format!("{label}.zil"));
+    std::fs::write(&entry, src).expect("write source");
+    let mut session = CompilationSession::new();
+    let opts = CompileOptions {
+        stop_after: Stage::Verify,
+        ..CompileOptions::default()
+    };
+    let report = session.compile_path(&entry, &opts);
+    assert_eq!(
+        report.status,
+        ResultCategory::SafeReject,
+        "expected SafeReject for {label}, got {:?}: {:?}",
+        report.status,
+        report.diagnostics
+    );
+    assert!(
+        report.diagnostics.iter().all(|d| d.phase != Phase::Parse),
+        "negative test {label} failed at Parse instead of semantic/verify phase: {:?}",
+        report.diagnostics
+    );
+    if let Some(needle) = expected_needle {
+        let joined = report
+            .diagnostics
+            .iter()
+            .map(|d| format!("{}: {}", d.code, d.message))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            joined.to_lowercase().contains(&needle.to_lowercase()),
+            "expected diagnostic containing '{needle}' for {label}, got:\n{joined}"
+        );
+    }
+}
+
+#[test]
+fn scope_struct_native_cyclic_graph_and_move_identity() {
+    let dir = temp_dir("native_graph_move");
+    let src = r#"
+struct Node {
+  val: i64,
+  next: Node@?,
+}
+
+struct @Graph {
+  head: Node@?,
+}
+
+fn make_cycle() -> Graph {
+  var g = Graph { head: Option.None }
+  let a = Node { val: 17, next: Option.None }@g
+  let b = Node { val: 25, next: Option.Some(a) }@g
+  a.next = Option.Some(b)
+  g.head = Option.Some(a)
+  return g
+}
+
+fn main() -> i32 {
+  let g = make_cycle()
+  let h = g.head
+  let g2 = g
+  var out: i64 = 0
+  match h {
+    Option.Some(a) => {
+      match a.next {
+        Option.Some(b) => { out = a.val + b.val }
+        Option.None() => {}
+      }
+    }
+    Option.None() => {}
+  }
+  let _keep = g2
+  return i32(out)
+}
+"#;
+    run_dual_native(&dir, "native_graph_move", src, 42);
+}
+
+#[test]
+fn scope_struct_u32_and_u16_compact_polymorphism_and_niche_option() {
+    let dir = temp_dir("compact_poly");
+    let src = r#"
+struct Node {
+  val: i64,
+  next: Node@?,
+}
+
+struct @GraphNative {
+  head: Node@?,
+}
+
+struct @Graph32: u32 {
+  head: Node@?,
+}
+
+struct @Graph16: u16 {
+  head: Node@?,
+}
+
+fn sum_two<@s>(first: Node@s) -> i64 {
+  var rest: i64 = 0
+  match first.next {
+    Option.Some(n) => { rest = n.val }
+    Option.None() => {}
+  }
+  return first.val + rest
+}
+
+fn main() -> i32 {
+  var gn = GraphNative { head: Option.None }
+  let n2 = Node { val: 4, next: Option.None }@gn
+  let n1 = Node { val: 6, next: Option.Some(n2) }@gn
+  gn.head = Option.Some(n1)
+
+  var g32 = Graph32 { head: Option.None }
+  let m2 = Node { val: 11, next: Option.None }@g32
+  let m1 = Node { val: 9, next: Option.Some(m2) }@g32
+  g32.head = Option.Some(m1)
+
+  var g16 = Graph16 { head: Option.None }
+  let k2 = Node { val: 7, next: Option.None }@g16
+  let k1 = Node { val: 5, next: Option.Some(k2) }@g16
+  g16.head = Option.Some(k1)
+
+  let s1 = sum_two(n1)
+  let s2 = sum_two(m1)
+  let s3 = sum_two(k1)
+  return i32(s1 + s2 + s3)
+}
+"#;
+    run_dual_native(&dir, "compact_poly", src, 42);
+}
+
+#[test]
+fn scope_named_result_factory_and_loop_placement() {
+    let dir = temp_dir("result_factory");
+    let src = r#"
+struct Node {
+  val: i64,
+  next: Node@?,
+}
+
+fn build_chain<@r>(count: i64) -> Node@r? {
+  var head: Node@r? = Option.None
+  var i: i64 = 1
+  while i <= count {
+    let n = Node { val: i, next: head }@r
+    head = Option.Some(n)
+    i = i + 1
+  }
+  return head
+}
+
+fn sum_list<@s>(start: Node@s?) -> i64 {
+  var cur = start
+  var total: i64 = 0
+  while true {
+    match cur {
+      Option.Some(n) => {
+        total = total + n.val
+        cur = n.next
+      }
+      Option.None() => { break }
+    }
+  }
+  return total
+}
+
+fn main() -> i32 {
+  let list = build_chain(9)
+  return i32(sum_list(list))
+}
+"#;
+    run_dual_native(&dir, "result_factory", src, 45);
+}
+
+#[test]
+fn scope_struct_method_if_branch_defaults_to_self() {
+    let dir = temp_dir("method_if_self");
+    let src = r#"
+struct Node {
+  val: i64,
+  next: Node@?,
+}
+
+struct @List {
+  head: Node@?,
+}
+
+impl List {
+  fn push_if(self~, cond: bool, v: i64) {
+    if cond {
+      let n = Node { val: v, next: self.head }@
+      self.head = Option.Some(n)
+    }
+  }
+}
+
+fn main() -> i32 {
+  var l = List { head: Option.None }
+  l.push_if(true, 12)
+  l.push_if(false, 99)
+  l.push_if(true, 30)
+  var out: i64 = 0
+  match l.head {
+    Option.Some(a) => {
+      match a.next {
+        Option.Some(b) => { out = a.val + b.val }
+        Option.None() => {}
+      }
+    }
+    Option.None() => {}
+  }
+  return i32(out)
+}
+"#;
+    run_dual_native(&dir, "method_if_self", src, 42);
+}
+
+#[test]
+fn scope_disjoint_fields_and_guarded_neq_ptr_writes() {
+    let dir = temp_dir("disjoint_and_neq");
+    let src = r#"
+struct Pair {
+  a: i64,
+  b: i64,
+}
+
+struct @Arena {
+  p1: Pair@?,
+  p2: Pair@?,
+}
+
+fn bump_if_distinct<@s>(x: Pair@s, y: Pair@s) -> i64 {
+  let ra = x.a^
+  y.b = y.b + 10
+  var extra: i64 = ra.*
+  if x != y {
+    let xa = x.a~
+    let ya = y.a~
+    xa.* = xa.* + 1
+    ya.* = ya.* + 2
+    extra = extra + xa.* + ya.*
+  }
+  return extra
+}
+
+fn main() -> i32 {
+  var ar = Arena { p1: Option.None, p2: Option.None }
+  let x = Pair { a: 5, b: 1 }@ar
+  let y = Pair { a: 10, b: 2 }@ar
+  let r = bump_if_distinct(x, y)
+  // ra=5, xa=6, ya=12 => 5 + 6 + 12 = 23; y.b = 12 => total 35
+  return i32(r + y.b)
+}
+"#;
+    run_dual_native(&dir, "disjoint_and_neq", src, 35);
+}
+
+#[test]
+fn scope_try_place_compact_u16_full_recovers_value_without_leak() {
+    let dir = temp_dir("try_place_u16");
+    let src = r#"
+struct Row8 {
+  v: [i64; 8],
+}
+
+struct Block64 {
+  r: [Row8; 8],
+}
+
+struct Chunk {
+  tag: i64,
+  b0: Block64,
+  b1: Block64,
+  b2: Block64,
+  b3: Block64,
+  b4: Block64,
+  b5: Block64,
+  b6: Block64,
+  b7: Block64,
+}
+
+struct @Tiny: u16 {
+  last: Chunk@?,
+}
+
+fn zero_row() -> Row8 {
+  return Row8 { v: [0, 0, 0, 0, 0, 0, 0, 0] }
+}
+
+fn zero_block() -> Block64 {
+  return Block64 {
+    r: [
+      zero_row(), zero_row(), zero_row(), zero_row(),
+      zero_row(), zero_row(), zero_row(), zero_row(),
+    ],
+  }
+}
+
+fn make_chunk(tag: i64) -> Chunk {
+  return Chunk {
+    tag: tag,
+    b0: zero_block(),
+    b1: zero_block(),
+    b2: zero_block(),
+    b3: zero_block(),
+    b4: zero_block(),
+    b5: zero_block(),
+    b6: zero_block(),
+    b7: zero_block(),
+  }
+}
+
+fn main() -> i32 {
+  var t = Tiny { last: Option.None }
+  var placed: i64 = 0
+  var recovered: i64 = 0
+  var i: i64 = 1
+  while i <= 20 {
+    let res = try_place(t, make_chunk(i))
+    match res {
+      .ok(h) => {
+        t.last = Option.Some(h)
+        placed = placed + 1
+      }
+      .err(e) => {
+        let c = e.into_inner()
+        recovered = c.tag
+        break
+      }
+    }
+    i = i + 1
+  }
+  // 65536 bytes window, cursor starts at 1, Chunk is 4104 bytes aligned to 8:
+  // 15 chunks fit (8 + 15 * 4104 = 61568 <= 65536), 16th fails (61568 + 4104 > 65536) with tag 16.
+  if placed == 15 && recovered == 16 {
+    return 42
+  }
+  return i32(placed)
+}
+"#;
+    run_dual_native(&dir, "try_place_u16", src, 42);
+}
+
+#[test]
+fn scope_zst_distinct_addresses_and_lifo_slot_drop_order() {
+    let dir = temp_dir("zst_and_lifo");
+    let src = r#"
+struct Empty {}
+
+struct Log {
+  acc: i64,
+}
+
+struct Item {
+  id: i64,
+  log: Log~&,
+}
+
+impl Drop for Item {
+  fn drop(self~) {
+    unsafe {
+      self.log.*.acc = self.log.*.acc * 10 + self.id
+    }
+  }
+}
+
+struct @Bag {
+  log: Log~&,
+  first: Item@?,
+}
+
+impl Drop for Bag {
+  fn drop(self~) {
+    unsafe {
+      self.log.*.acc = self.log.*.acc * 10 + 9
+    }
+  }
+}
+
+fn main() -> i32 {
+  let e1 = Empty {}@
+  let e2 = Empty {}@
+  if e1 == e2 {
+    return 1
+  }
+  var log = Log { acc: 0 }
+  let lp: Log~& = log.~&
+  scope: {
+    var bag = Bag { log: lp, first: Option.None }
+    let a = Item { id: 1, log: lp }@bag
+    let _b = Item { id: 2, log: lp }@bag
+    let _c = Item { id: 3, log: lp }@bag
+    bag.first = Option.Some(a)
+  }
+  // Bag::drop runs first (9), then slots drop in LIFO order: 3, 2, 1 => 9321.
+  if log.acc == 9321 {
+    return 42
+  }
+  return i32(log.acc % 100)
+}
+"#;
+    run_dual_native(&dir, "zst_and_lifo", src, 42);
+}
+
+#[test]
+fn pool_generational_crud_stale_key_and_drop() {
+    let dir = temp_dir("pool_crud");
+    let src = r#"
+struct Counter {
+  sum: i64,
+}
+
+struct Entry {
+  v: i64,
+  c: Counter~&,
+}
+
+impl Drop for Entry {
+  fn drop(self~) {
+    unsafe {
+      self.c.*.sum = self.c.*.sum + self.v
+    }
+  }
+}
+
+fn main() -> i32 {
+  var cnt = Counter { sum: 0 }
+  let cp: Counter~& = cnt.~&
+  var out: i64 = 0
+  inner: {
+    var pool = Pool::<Entry>.new()
+    let k1 = pool.put(Entry { v: 10, c: cp })
+    let k2 = pool.put(Entry { v: 20, c: cp })
+    if pool.len() != 2 {
+      return 1
+    }
+    match pool.get_mut(k1) {
+      Option.Some(r) => { r.v = 11 }
+      Option.None() => { return 2 }
+    }
+    // Remove k1 once: succeeds and returns Entry(11).
+    match pool.remove(k1) {
+      Option.Some(e) => { out = out + e.v }
+      Option.None() => { return 3 }
+    }
+    // Remove k1 a second time: stale key must return None (§12 L539).
+    match pool.remove(k1) {
+      Option.Some(_) => { return 4 }
+      Option.None() => {}
+    }
+    // Reuse freed slot for k3; stale k1 must still return None.
+    let k3 = pool.put(Entry { v: 30, c: cp })
+    match pool.get(k1) {
+      Option.Some(_) => { return 5 }
+      Option.None() => {}
+    }
+    match pool.get(k3) {
+      Option.Some(r) => { out = out + r.v }
+      Option.None() => { return 6 }
+    }
+    if pool.len() != 2 {
+      return 7
+    }
+  }
+  // Drops: e (11) dropped inside remove match arm + k2 (20) + k3 (30) dropped with pool => 61.
+  // out = 11 + 30 = 41.
+  if cnt.sum == 61 && out == 41 {
+    return 42
+  }
+  return 9
+}
+"#;
+    run_dual_native(&dir, "pool_crud", src, 42);
+}
+
+#[test]
+fn reject_block_scope_escape() {
+    let dir = temp_dir("reject_blk_escape");
+    let src = r#"
+struct Node {
+  val: i64,
+}
+
+fn main() -> i32 {
+  var escaped: Node@? = Option.None
+  blk: {
+    let n = Node { val: 7 }@blk
+    escaped = Option.Some(n)
+  }
+  match escaped {
+    Option.Some(h) => { return i32(h.val) }
+    Option.None() => { return 0 }
+  }
+}
+"#;
+    expect_safe_reject(&dir, "reject_blk_escape", src, None);
+}
+
+#[test]
+fn reject_loop_iteration_bare_at_into_outer_or_self_field() {
+    let dir = temp_dir("reject_loop_bare_at");
+    let src = r#"
+struct Node {
+  val: i64,
+  next: Node@?,
+}
+
+struct @List {
+  head: Node@?,
+}
+
+impl List {
+  fn bad_loop(self~, n: i64) {
+    var i: i64 = 0
+    while i < n {
+      let node = Node { val: i, next: self.head }@
+      self.head = Option.Some(node)
+      i = i + 1
+    }
+  }
+}
+
+fn main() -> i32 {
+  var l = List { head: Option.None }
+  l.bad_loop(3)
+  return 0
+}
+"#;
+    expect_safe_reject(&dir, "reject_loop_bare_at", src, None);
+}
+
+#[test]
+fn reject_closure_bare_at_into_self_field() {
+    let dir = temp_dir("reject_closure_bare_at");
+    let src = r#"
+struct Node {
+  val: i64,
+}
+
+struct @Holder {
+  item: Node@?,
+}
+
+impl Holder {
+  fn bad_closure(self~) {
+    let f = () => {
+      let n = Node { val: 1 }@
+      self.item = Option.Some(n)
+    }
+    f()
+  }
+}
+
+fn main() -> i32 {
+  var h = Holder { item: Option.None }
+  h.bad_closure()
+  return 0
+}
+"#;
+    expect_safe_reject(&dir, "reject_closure_bare_at", src, None);
+}
+
+#[test]
+fn reject_use_after_scope_overwrite() {
+    let dir = temp_dir("reject_scope_overwrite");
+    let src = r#"
+struct Node {
+  val: i64,
+}
+
+struct @Graph {
+  root: Node@?,
+}
+
+fn make_graph(v: i64) -> Graph {
+  var g = Graph { root: Option.None }
+  let n = Node { val: v }@g
+  g.root = Option.Some(n)
+  return g
+}
+
+fn main() -> i32 {
+  var g = make_graph(10)
+  let old = g.root
+  g = make_graph(20)
+  match old {
+    Option.Some(h) => { return i32(h.val) }
+    Option.None() => { return 0 }
+  }
+}
+"#;
+    expect_safe_reject(&dir, "reject_scope_overwrite", src, None);
+}
+
+#[test]
+fn reject_aliasing_scope_params_same_field_write() {
+    let dir = temp_dir("reject_alias_params");
+    let src = r#"
+struct Node {
+  val: i64,
+}
+
+fn bad_pair<@a, @b>(x: Node@a, y: Node@b) -> i64 {
+  let rx = x.val~
+  let ry = y.val~
+  rx.* = 1
+  ry.* = 2
+  return rx.* + ry.*
+}
+
+fn main() -> i32 {
+  let n = Node { val: 0 }@
+  return i32(bad_pair(n, n))
+}
+"#;
+    expect_safe_reject(&dir, "reject_alias_params", src, None);
+}
+
+#[test]
+fn reject_local_borrow_placed_into_struct_scope() {
+    let dir = temp_dir("reject_local_borrow_in_scope");
+    let src = r#"
+struct RefHolder {
+  r: i64^,
+}
+
+struct @Boxed {
+  slot: RefHolder@?,
+}
+
+fn main() -> i32 {
+  var b = Boxed { slot: Option.None }
+  inner: {
+    let x: i64 = 99
+    let h = RefHolder { r: x^ }@b
+    b.slot = Option.Some(h)
+  }
+  return 0
+}
+"#;
+    expect_safe_reject(&dir, "reject_local_borrow_in_scope", src, None);
+}
+
+#[test]
+fn reject_owner_stored_into_own_scope() {
+    let dir = temp_dir("reject_owner_in_own_scope");
+    let src = r#"
+struct BoxG {
+  inner: Graph?,
+}
+
+struct @Graph {
+  slot: BoxG@?,
+}
+
+fn main() -> i32 {
+  var g = Graph { slot: Option.None }
+  let h = BoxG { inner: Option.None }@g
+  g.slot = Option.Some(h)
+  h.inner = Option.Some(g)
+  return 0
+}
+"#;
+    expect_safe_reject(&dir, "reject_owner_in_own_scope", src, None);
+}
+
+#[test]
+fn reject_cross_compact_scope_ptr_store() {
+    let dir = temp_dir("reject_cross_compact");
+    let src = r#"
+struct Node {
+  val: i64,
+}
+
+struct @G: u32 {
+  head: Node@?,
+}
+
+fn main() -> i32 {
+  var g1 = G { head: Option.None }
+  var g2 = G { head: Option.None }
+  let n1 = Node { val: 5 }@g1
+  g2.head = Option.Some(n1)
+  return 0
+}
+"#;
+    expect_safe_reject(&dir, "reject_cross_compact", src, None);
+}
+
+#[test]
+fn reject_pool_cross_instance_key() {
+    let dir = temp_dir("reject_pool_cross_key");
+    let src = r#"
+fn main() -> i32 {
+  var p1 = Pool::<i64>.new()
+  var p2 = Pool::<i64>.new()
+  let k1 = p1.put(10)
+  match p2.get(k1) {
+    Option.Some(v) => { return i32(v.*) }
+    Option.None() => { return 0 }
+  }
+}
+"#;
+    expect_safe_reject(&dir, "reject_pool_cross_key", src, None);
+}
+
+#[test]
+fn reject_compact_u16_over_aligned_type() {
+    let dir = temp_dir("reject_compact_align");
+    let src = r#"
+#[align(128)]
+struct CacheWide {
+  x: i64,
+}
+
+struct @Tiny: u16 {
+  slot: CacheWide@?,
+}
+
+fn main() -> i32 {
+  var t = Tiny { slot: Option.None }
+  let c = CacheWide { x: 1 }@t
+  t.slot = Option.Some(c)
+  return 0
+}
+"#;
+    expect_safe_reject(&dir, "reject_compact_align", src, Some("E-COMPACT-ALIGN"));
+}

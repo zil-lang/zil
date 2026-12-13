@@ -6,12 +6,29 @@
 //! `Local`, `Field`, `TupleField`, `Index` and `Deref`; every other kind is
 //! a value expression.
 
-use crate::ty::{AdtRef, ClosureRef, TraitRef, Ty};
+use crate::ty::{AdtRef, ClosureRef, ScopeAddrSpec, TraitRef, Ty};
 use zil_base::Span;
 use zil_ir::body::{BinOp, ClosureCallMode, ClosureKind, IntrinsicOp, UnOp};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LocalId(pub u32);
+
+/// Identifies the backing `ScopeArena` storage for a placement, compact dereference,
+/// or callee scope argument.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ScopeTarget {
+    /// A local holding an owned `OpaqueKind::ScopeArena` (lexical block, iteration, or fn arena).
+    LocalArena(LocalId),
+    /// A `struct @S` local (by value, `&S`, or `&mut S`) whose final field is `__scope_arena`.
+    StructLocal {
+        local: LocalId,
+        adt: AdtRef,
+        /// `true` if `local` has type `&S` / `&mut S` and must be dereferenced first.
+        is_ref: bool,
+    },
+    /// Hidden `&mut ScopeArena` / `&ScopeArena` parameter for the enclosing function's `u32`-th scope parameter.
+    ParamArena(u32),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FnRef(pub u32);
@@ -94,6 +111,55 @@ pub enum ExprKind {
     /// `*base`: the target of an address, `Managed` carrier or `Desc`.
     /// Automatic dereference of a member or index base produces the same node.
     Deref(Box<Expr>),
+    /// Dereference of a `ScopePtr` (`h.*`, `h.f`). Lowers to `Projection::Deref`
+    /// for `Native` scopes and `Projection::CompactDeref(arena_local)` for `U32`/`U16`.
+    ScopeDeref {
+        ptr: Box<Expr>,
+        arena: Option<ScopeTarget>,
+        addr: ScopeAddrSpec,
+    },
+    /// Create a fresh backing `ScopeArena` for a lexical scope, loop iteration, or `struct @S`.
+    ScopeArenaNew {
+        addr: ScopeAddrSpec,
+    },
+    /// Reset a loop iteration's `ScopeArena` before the next iteration.
+    ScopeArenaReset {
+        target: ScopeTarget,
+    },
+    /// Place `value` into `target`, returning `T@target` (traps on OOM / full compact window).
+    ScopePlace {
+        target: ScopeTarget,
+        addr: ScopeAddrSpec,
+        value: Box<Expr>,
+    },
+    /// Fallible placement `try_place(target, value)` returning `T@target!AllocError<T>`.
+    ScopeTryPlace {
+        target: ScopeTarget,
+        addr: ScopeAddrSpec,
+        value: Box<Expr>,
+    },
+    /// `Pool.new()` -> `Pool<T>`.
+    PoolNew,
+    /// `pool.put(value)` -> `Key<@pool>`.
+    PoolPut {
+        pool: Box<Expr>,
+        value: Box<Expr>,
+    },
+    /// `pool.get(key)` / `pool.get_mut(key)` -> `Option<T^>` / `Option<T~>`.
+    PoolGet {
+        pool: Box<Expr>,
+        key: Box<Expr>,
+        mutable: bool,
+    },
+    /// `pool.remove(key)` -> `Option<T>`.
+    PoolRemove {
+        pool: Box<Expr>,
+        key: Box<Expr>,
+    },
+    /// `pool.len()` -> `usize`.
+    PoolLen {
+        pool: Box<Expr>,
+    },
     /// `&place` / `&mut place`. A value operand is materialised in a
     /// temporary first.
     Borrow {
@@ -160,6 +226,10 @@ pub enum ExprKind {
     Call {
         callee: FnRef,
         type_args: Vec<Ty>,
+        /// Per-region `ScopeAddrSpec` specialization for callee's `region_params` (empty = all `Native`).
+        scope_addrs: Vec<ScopeAddrSpec>,
+        /// Hidden arena arguments `(callee_region_idx, target, mutable)` for placing / compact scope params.
+        scope_args: Vec<(u32, ScopeTarget, bool)>,
         args: Vec<Expr>,
     },
     IndirectCall {
@@ -267,10 +337,20 @@ pub fn is_place(kind: &ExprKind) -> bool {
         | ExprKind::Field { .. }
         | ExprKind::TupleField { .. }
         | ExprKind::Index { .. }
-        | ExprKind::Deref(_) => true,
+        | ExprKind::Deref(_)
+        | ExprKind::ScopeDeref { .. } => true,
         ExprKind::Lit(_)
         | ExprKind::ConstGeneric(_)
         | ExprKind::StaticUtf(_)
+        | ExprKind::ScopeArenaNew { .. }
+        | ExprKind::ScopeArenaReset { .. }
+        | ExprKind::ScopePlace { .. }
+        | ExprKind::ScopeTryPlace { .. }
+        | ExprKind::PoolNew
+        | ExprKind::PoolPut { .. }
+        | ExprKind::PoolGet { .. }
+        | ExprKind::PoolRemove { .. }
+        | ExprKind::PoolLen { .. }
         | ExprKind::Borrow { .. }
         | ExprKind::AddrOf { .. }
         | ExprKind::PtrCast { .. }

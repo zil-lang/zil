@@ -91,7 +91,10 @@ pub fn check_function(
                 + inv.tags.len()
                 + inv.flags.len()
                 + inv.loans.len()
-                + inv.neq.len()) as u64,
+                + inv.neq.len()
+                + inv.scope_owners.len()
+                + inv.ptr_scopes.len()
+                + inv.live_scopes.len()) as u64,
         )?;
         let mut state = State::claims_base(&kernel.paths, body.locals.len(), kernel.loans.len());
         for claim in &inv.loans {
@@ -155,6 +158,18 @@ pub fn check_function(
                 (n.right, n.left)
             };
             state.neq.insert(pair, ());
+        }
+        for o in &inv.scope_owners {
+            type_place(&o.place, &cx).map_err(|_| err(CheckErrorKind::UnknownPlace))?;
+            state.scope_owners.insert(o.place.clone(), o.identity);
+        }
+        for p in &inv.ptr_scopes {
+            cx.local_ty(p.holder)
+                .ok_or(err(CheckErrorKind::UnknownPlace))?;
+            state.ptr_scopes.insert(p.holder, p.identity);
+        }
+        for &id in &inv.live_scopes {
+            state.live_scopes.insert(id, ());
         }
         invariant[inv.block.index()] = Some(state);
     }

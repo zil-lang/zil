@@ -11,8 +11,8 @@ use zil_check::VerifiedModule;
 use zil_ir::body::{
     AdtKind, AggregateKind, BinOp, Block, Body, Callee, ClosureCallMode, ConstValue, FieldRef,
     FloatTy, FnId, FnRole, Function, InstructionKind, IntTy, IntrinsicOp, Local, Module, OpaqueTy,
-    Operand, Place, PlaceRoot, Projection, Rvalue, ScopeExit, Terminator, TrapKind, TyId, TyKind,
-    TyTable, UnOp,
+    Operand, ParamEnv, Place, PlaceRoot, Projection, Rvalue, ScopeAddr, ScopeExit, Terminator,
+    TrapKind, TyId, TyKind, TyTable, UnOp,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -199,6 +199,12 @@ pub fn prepare_verified_body_units<'a>(
     }
     header.push_str("%__zil_reg_hdr = type { i32, ptr, ptr, ptr }\n");
     header.push_str("%__zil_areg_hdr = type { i32, i32, i32, ptr, ptr, ptr, ptr }\n");
+    header.push_str("%__zil_scope_arena = type { ptr, ptr, ptr, ptr, ptr, i64 }\n");
+    header.push_str("%__zil_scope_seg = type { ptr, i64 }\n");
+    header.push_str("%__zil_scope_dtor = type { ptr, ptr, ptr }\n");
+    header.push_str("%__zil_compact_arena = type { ptr, ptr, i64, i64, ptr, i64 }\n");
+    header.push_str("%__zil_pool = type { ptr, ptr, i64, i64, i64, i64, ptr }\n");
+    header.push_str("%__zil_pool_meta = type { i32, i8 }\n");
 
     let target_entry = entry_name.unwrap_or("main");
     let custom_entry = target_entry != "main";
@@ -255,6 +261,28 @@ pub fn prepare_verified_body_units<'a>(
     runtime_decls.push_str("declare i1 @__zil_areg_poll_close(ptr)\n");
     runtime_decls.push_str("declare void @__zil_areg_finish_destroy(ptr)\n");
     runtime_decls.push_str("declare void @__zil_areg_drop_frame(ptr)\n");
+    if reach.uses_scope_arena {
+        runtime_decls.push_str("declare ptr @__zil_scope_arena_new(i64)\n");
+        runtime_decls.push_str("declare ptr @__zil_scope_arena_alloc(ptr, i64, i64)\n");
+        runtime_decls.push_str("declare i1 @__zil_scope_arena_push_dtor(ptr, ptr, ptr)\n");
+        runtime_decls.push_str("declare void @__zil_scope_arena_reset(ptr)\n");
+        runtime_decls.push_str("declare void @__zil_scope_arena_drop(ptr)\n");
+    }
+    if reach.uses_compact_arena {
+        runtime_decls.push_str("declare ptr @__zil_compact_arena_new(i64, i64)\n");
+        runtime_decls.push_str("declare i64 @__zil_compact_arena_alloc(ptr, i64, i64)\n");
+        runtime_decls.push_str("declare i1 @__zil_compact_arena_push_dtor(ptr, ptr, ptr)\n");
+        runtime_decls.push_str("declare void @__zil_compact_arena_reset(ptr)\n");
+        runtime_decls.push_str("declare void @__zil_compact_arena_drop(ptr)\n");
+    }
+    if reach.uses_pool {
+        runtime_decls.push_str("declare ptr @__zil_pool_new(i64, ptr)\n");
+        runtime_decls.push_str("declare ptr @__zil_pool_alloc_slot(ptr, ptr)\n");
+        runtime_decls.push_str("declare ptr @__zil_pool_lookup(ptr, i64)\n");
+        runtime_decls.push_str("declare ptr @__zil_pool_remove(ptr, i64)\n");
+        runtime_decls.push_str("declare i64 @__zil_pool_len(ptr)\n");
+        runtime_decls.push_str("declare void @__zil_pool_drop(ptr)\n");
+    }
 
     if reach.uses_tasks && is_windows {
         runtime_defs.push_str(
@@ -685,6 +713,578 @@ done:\n\
             );
         }
     }
+    if reach.uses_scope_arena {
+        let _ = writeln!(
+            runtime_defs,
+            "define {runtime_linkage}ptr @__zil_scope_arena_new(i64 %_cap) {{\n\
+entry:\n\
+  %a = call ptr @calloc(i64 1, i64 48)\n\
+  %ok = icmp ne ptr %a, null\n\
+  br i1 %ok, label %ret_ok, label %oom\n\
+oom:\n\
+  call void @abort()\n\
+  unreachable\n\
+ret_ok:\n\
+  ret ptr %a\n\
+}}\n\
+define {runtime_linkage}ptr @__zil_scope_arena_alloc(ptr %a, i64 %sz, i64 %al) {{\n\
+entry:\n\
+  %zsz = icmp eq i64 %sz, 0\n\
+  %eff = select i1 %zsz, i64 1, i64 %sz\n\
+  %zal = icmp ule i64 %al, 1\n\
+  %align = select i1 %zal, i64 1, i64 %al\n\
+  %mask = sub i64 %align, 1\n\
+  %inv = xor i64 %mask, -1\n\
+  %cur_p = getelementptr inbounds %__zil_scope_arena, ptr %a, i32 0, i32 0\n\
+  %end_p = getelementptr inbounds %__zil_scope_arena, ptr %a, i32 0, i32 1\n\
+  %cur = load ptr, ptr %cur_p\n\
+  %has_cur = icmp ne ptr %cur, null\n\
+  br i1 %has_cur, label %fast, label %slow\n\
+fast:\n\
+  %end = load ptr, ptr %end_p\n\
+  %ci = ptrtoint ptr %cur to i64\n\
+  %ei = ptrtoint ptr %end to i64\n\
+  %cadd = add i64 %ci, %mask\n\
+  %ai = and i64 %cadd, %inv\n\
+  %ok1 = icmp uge i64 %ai, %ci\n\
+  %ok2 = icmp ule i64 %ai, %ei\n\
+  %rem = sub i64 %ei, %ai\n\
+  %ok3 = icmp ule i64 %eff, %rem\n\
+  %ok12 = and i1 %ok1, %ok2\n\
+  %fit = and i1 %ok12, %ok3\n\
+  br i1 %fit, label %fast_hit, label %slow\n\
+fast_hit:\n\
+  %ni = add i64 %ai, %eff\n\
+  %np = inttoptr i64 %ni to ptr\n\
+  store ptr %np, ptr %cur_p\n\
+  %res = inttoptr i64 %ai to ptr\n\
+  ret ptr %res\n\
+slow:\n\
+  %need = add i64 %eff, %align\n\
+  %rseg_p = getelementptr inbounds %__zil_scope_arena, ptr %a, i32 0, i32 4\n\
+  %rcap_p = getelementptr inbounds %__zil_scope_arena, ptr %a, i32 0, i32 5\n\
+  %rseg = load ptr, ptr %rseg_p\n\
+  %has_rseg = icmp ne ptr %rseg, null\n\
+  br i1 %has_rseg, label %check_reuse, label %alloc_seg\n\
+check_reuse:\n\
+  %rcap = load i64, ptr %rcap_p\n\
+  %rcap_ok = icmp uge i64 %rcap, %need\n\
+  br i1 %rcap_ok, label %take_reuse, label %alloc_seg\n\
+take_reuse:\n\
+  store ptr null, ptr %rseg_p\n\
+  store i64 0, ptr %rcap_p\n\
+  %segs_p1 = getelementptr inbounds %__zil_scope_arena, ptr %a, i32 0, i32 2\n\
+  %old_segs1 = load ptr, ptr %segs_p1\n\
+  %rnext_p = getelementptr inbounds %__zil_scope_seg, ptr %rseg, i32 0, i32 0\n\
+  store ptr %old_segs1, ptr %rnext_p\n\
+  store ptr %rseg, ptr %segs_p1\n\
+  br label %use_seg\n\
+alloc_seg:\n\
+  %small = icmp ult i64 %need, 4096\n\
+  %cap = select i1 %small, i64 4096, i64 %need\n\
+  %tot = add i64 %cap, 16\n\
+  %nseg = call ptr @calloc(i64 1, i64 %tot)\n\
+  %nseg_ok = icmp ne ptr %nseg, null\n\
+  br i1 %nseg_ok, label %alloc_ok, label %alloc_fail\n\
+alloc_fail:\n\
+  ret ptr null\n\
+alloc_ok:\n\
+  %segs_p2 = getelementptr inbounds %__zil_scope_arena, ptr %a, i32 0, i32 2\n\
+  %old_segs2 = load ptr, ptr %segs_p2\n\
+  %nnext_p = getelementptr inbounds %__zil_scope_seg, ptr %nseg, i32 0, i32 0\n\
+  %ncap_p = getelementptr inbounds %__zil_scope_seg, ptr %nseg, i32 0, i32 1\n\
+  store ptr %old_segs2, ptr %nnext_p\n\
+  store i64 %cap, ptr %ncap_p\n\
+  store ptr %nseg, ptr %segs_p2\n\
+  br label %use_seg\n\
+use_seg:\n\
+  %seg = phi ptr [ %rseg, %take_reuse ], [ %nseg, %alloc_ok ]\n\
+  %scap = phi i64 [ %rcap, %take_reuse ], [ %cap, %alloc_ok ]\n\
+  %sstart = getelementptr inbounds i8, ptr %seg, i64 16\n\
+  %send = getelementptr inbounds i8, ptr %sstart, i64 %scap\n\
+  %si = ptrtoint ptr %sstart to i64\n\
+  %sadd = add i64 %si, %mask\n\
+  %sai = and i64 %sadd, %inv\n\
+  %sni = add i64 %sai, %eff\n\
+  %snp = inttoptr i64 %sni to ptr\n\
+  store ptr %snp, ptr %cur_p\n\
+  store ptr %send, ptr %end_p\n\
+  %sres = inttoptr i64 %sai to ptr\n\
+  ret ptr %sres\n\
+}}\n\
+define {runtime_linkage}i1 @__zil_scope_arena_push_dtor(ptr %a, ptr %fn, ptr %slot) {{\n\
+entry:\n\
+  %node = call ptr @calloc(i64 1, i64 24)\n\
+  %ok = icmp ne ptr %node, null\n\
+  br i1 %ok, label %link, label %fail\n\
+link:\n\
+  %dp = getelementptr inbounds %__zil_scope_arena, ptr %a, i32 0, i32 3\n\
+  %old = load ptr, ptr %dp\n\
+  %n0 = getelementptr inbounds %__zil_scope_dtor, ptr %node, i32 0, i32 0\n\
+  %n1 = getelementptr inbounds %__zil_scope_dtor, ptr %node, i32 0, i32 1\n\
+  %n2 = getelementptr inbounds %__zil_scope_dtor, ptr %node, i32 0, i32 2\n\
+  store ptr %old, ptr %n0\n\
+  store ptr %fn, ptr %n1\n\
+  store ptr %slot, ptr %n2\n\
+  store ptr %node, ptr %dp\n\
+  ret i1 1\n\
+fail:\n\
+  ret i1 0\n\
+}}\n\
+define {runtime_linkage}void @__zil_scope_arena_reset(ptr %a) {{\n\
+entry:\n\
+  %is_null = icmp eq ptr %a, null\n\
+  br i1 %is_null, label %done, label %dtor_loop\n\
+dtor_loop:\n\
+  %dp = getelementptr inbounds %__zil_scope_arena, ptr %a, i32 0, i32 3\n\
+  %dh = load ptr, ptr %dp\n\
+  %has_d = icmp ne ptr %dh, null\n\
+  br i1 %has_d, label %dtor_body, label %segs_init\n\
+dtor_body:\n\
+  %d0 = getelementptr inbounds %__zil_scope_dtor, ptr %dh, i32 0, i32 0\n\
+  %d1 = getelementptr inbounds %__zil_scope_dtor, ptr %dh, i32 0, i32 1\n\
+  %d2 = getelementptr inbounds %__zil_scope_dtor, ptr %dh, i32 0, i32 2\n\
+  %dnext = load ptr, ptr %d0\n\
+  %dfn = load ptr, ptr %d1\n\
+  %dslot = load ptr, ptr %d2\n\
+  store ptr %dnext, ptr %dp\n\
+  call void %dfn(ptr %dslot)\n\
+  call void @free(ptr %dh)\n\
+  br label %dtor_loop\n\
+segs_init:\n\
+  %cur_p = getelementptr inbounds %__zil_scope_arena, ptr %a, i32 0, i32 0\n\
+  %end_p = getelementptr inbounds %__zil_scope_arena, ptr %a, i32 0, i32 1\n\
+  %segs_p = getelementptr inbounds %__zil_scope_arena, ptr %a, i32 0, i32 2\n\
+  %rseg_p = getelementptr inbounds %__zil_scope_arena, ptr %a, i32 0, i32 4\n\
+  %rcap_p = getelementptr inbounds %__zil_scope_arena, ptr %a, i32 0, i32 5\n\
+  store ptr null, ptr %cur_p\n\
+  store ptr null, ptr %end_p\n\
+  %s0 = load ptr, ptr %segs_p\n\
+  store ptr null, ptr %segs_p\n\
+  br label %seg_loop\n\
+seg_loop:\n\
+  %seg = phi ptr [ %s0, %segs_init ], [ %snext, %seg_cont ]\n\
+  %has_s = icmp ne ptr %seg, null\n\
+  br i1 %has_s, label %seg_body, label %done\n\
+seg_body:\n\
+  %sn_p = getelementptr inbounds %__zil_scope_seg, ptr %seg, i32 0, i32 0\n\
+  %sc_p = getelementptr inbounds %__zil_scope_seg, ptr %seg, i32 0, i32 1\n\
+  %snext = load ptr, ptr %sn_p\n\
+  %scap = load i64, ptr %sc_p\n\
+  %cur_r = load ptr, ptr %rseg_p\n\
+  %no_r = icmp eq ptr %cur_r, null\n\
+  %small_r = icmp ule i64 %scap, 65536\n\
+  %keep = and i1 %no_r, %small_r\n\
+  br i1 %keep, label %keep_seg, label %free_seg\n\
+keep_seg:\n\
+  store ptr null, ptr %sn_p\n\
+  store ptr %seg, ptr %rseg_p\n\
+  store i64 %scap, ptr %rcap_p\n\
+  br label %seg_cont\n\
+free_seg:\n\
+  call void @free(ptr %seg)\n\
+  br label %seg_cont\n\
+seg_cont:\n\
+  br label %seg_loop\n\
+done:\n\
+  ret void\n\
+}}\n\
+define {runtime_linkage}void @__zil_scope_arena_drop(ptr %a) {{\n\
+entry:\n\
+  %is_null = icmp eq ptr %a, null\n\
+  br i1 %is_null, label %done, label %run_reset\n\
+run_reset:\n\
+  call void @__zil_scope_arena_reset(ptr %a)\n\
+  %rseg_p = getelementptr inbounds %__zil_scope_arena, ptr %a, i32 0, i32 4\n\
+  %rseg = load ptr, ptr %rseg_p\n\
+  %has_r = icmp ne ptr %rseg, null\n\
+  br i1 %has_r, label %free_r, label %free_hdr\n\
+free_r:\n\
+  call void @free(ptr %rseg)\n\
+  br label %free_hdr\n\
+free_hdr:\n\
+  call void @free(ptr %a)\n\
+  br label %done\n\
+done:\n\
+  ret void\n\
+}}\n"
+        );
+    }
+    if reach.uses_compact_arena {
+        let _ = writeln!(
+            runtime_defs,
+            "define {runtime_linkage}ptr @__zil_compact_arena_new(i64 %cap, i64 %base_align) {{\n\
+entry:\n\
+  %a = call ptr @calloc(i64 1, i64 48)\n\
+  %ok = icmp ne ptr %a, null\n\
+  br i1 %ok, label %init, label %oom\n\
+oom:\n\
+  call void @abort()\n\
+  unreachable\n\
+init:\n\
+  %cur_p = getelementptr inbounds %__zil_compact_arena, ptr %a, i32 0, i32 2\n\
+  %cap_p = getelementptr inbounds %__zil_compact_arena, ptr %a, i32 0, i32 3\n\
+  %ba_p = getelementptr inbounds %__zil_compact_arena, ptr %a, i32 0, i32 5\n\
+  store i64 1, ptr %cur_p\n\
+  store i64 %cap, ptr %cap_p\n\
+  store i64 %base_align, ptr %ba_p\n\
+  ret ptr %a\n\
+}}\n\
+define {runtime_linkage}i64 @__zil_compact_arena_alloc(ptr %a, i64 %sz, i64 %al) {{\n\
+entry:\n\
+  %base_p = getelementptr inbounds %__zil_compact_arena, ptr %a, i32 0, i32 0\n\
+  %raw_p = getelementptr inbounds %__zil_compact_arena, ptr %a, i32 0, i32 1\n\
+  %cur_p = getelementptr inbounds %__zil_compact_arena, ptr %a, i32 0, i32 2\n\
+  %cap_p = getelementptr inbounds %__zil_compact_arena, ptr %a, i32 0, i32 3\n\
+  %ba_p = getelementptr inbounds %__zil_compact_arena, ptr %a, i32 0, i32 5\n\
+  %base = load ptr, ptr %base_p\n\
+  %has_base = icmp ne ptr %base, null\n\
+  br i1 %has_base, label %bump, label %init_buf\n\
+init_buf:\n\
+  %cap0 = load i64, ptr %cap_p\n\
+  %ba = load i64, ptr %ba_p\n\
+  %tot = add i64 %cap0, %ba\n\
+  %raw = call ptr @calloc(i64 1, i64 %tot)\n\
+  %raw_ok = icmp ne ptr %raw, null\n\
+  br i1 %raw_ok, label %align_base, label %fail\n\
+align_base:\n\
+  %ri = ptrtoint ptr %raw to i64\n\
+  %bm = sub i64 %ba, 1\n\
+  %bi = xor i64 %bm, -1\n\
+  %radd = add i64 %ri, %bm\n\
+  %abi = and i64 %radd, %bi\n\
+  %abp = inttoptr i64 %abi to ptr\n\
+  store ptr %abp, ptr %base_p\n\
+  store ptr %raw, ptr %raw_p\n\
+  br label %bump\n\
+bump:\n\
+  %zsz = icmp eq i64 %sz, 0\n\
+  %eff = select i1 %zsz, i64 1, i64 %sz\n\
+  %zal = icmp ule i64 %al, 1\n\
+  %align = select i1 %zal, i64 1, i64 %al\n\
+  %mask = sub i64 %align, 1\n\
+  %inv = xor i64 %mask, -1\n\
+  %cur = load i64, ptr %cur_p\n\
+  %cap = load i64, ptr %cap_p\n\
+  %cadd = add i64 %cur, %mask\n\
+  %o = and i64 %cadd, %inv\n\
+  %ok_gt0 = icmp ugt i64 %o, 0\n\
+  %ok_wrap = icmp uge i64 %o, %cur\n\
+  %ok_lt = icmp ult i64 %o, %cap\n\
+  %rem = sub i64 %cap, %o\n\
+  %ok_fit = icmp ule i64 %eff, %rem\n\
+  %ok_a = and i1 %ok_gt0, %ok_wrap\n\
+  %ok_b = and i1 %ok_lt, %ok_fit\n\
+  %ok_all = and i1 %ok_a, %ok_b\n\
+  br i1 %ok_all, label %hit, label %fail\n\
+hit:\n\
+  %next = add i64 %o, %eff\n\
+  store i64 %next, ptr %cur_p\n\
+  ret i64 %o\n\
+fail:\n\
+  ret i64 0\n\
+}}\n\
+define {runtime_linkage}i1 @__zil_compact_arena_push_dtor(ptr %a, ptr %fn, ptr %slot) {{\n\
+entry:\n\
+  %node = call ptr @calloc(i64 1, i64 24)\n\
+  %ok = icmp ne ptr %node, null\n\
+  br i1 %ok, label %link, label %fail\n\
+link:\n\
+  %dp = getelementptr inbounds %__zil_compact_arena, ptr %a, i32 0, i32 4\n\
+  %old = load ptr, ptr %dp\n\
+  %n0 = getelementptr inbounds %__zil_scope_dtor, ptr %node, i32 0, i32 0\n\
+  %n1 = getelementptr inbounds %__zil_scope_dtor, ptr %node, i32 0, i32 1\n\
+  %n2 = getelementptr inbounds %__zil_scope_dtor, ptr %node, i32 0, i32 2\n\
+  store ptr %old, ptr %n0\n\
+  store ptr %fn, ptr %n1\n\
+  store ptr %slot, ptr %n2\n\
+  store ptr %node, ptr %dp\n\
+  ret i1 1\n\
+fail:\n\
+  ret i1 0\n\
+}}\n\
+define {runtime_linkage}void @__zil_compact_arena_reset(ptr %a) {{\n\
+entry:\n\
+  %is_null = icmp eq ptr %a, null\n\
+  br i1 %is_null, label %done, label %dtor_loop\n\
+dtor_loop:\n\
+  %dp = getelementptr inbounds %__zil_compact_arena, ptr %a, i32 0, i32 4\n\
+  %dh = load ptr, ptr %dp\n\
+  %has_d = icmp ne ptr %dh, null\n\
+  br i1 %has_d, label %dtor_body, label %reset_cur\n\
+dtor_body:\n\
+  %d0 = getelementptr inbounds %__zil_scope_dtor, ptr %dh, i32 0, i32 0\n\
+  %d1 = getelementptr inbounds %__zil_scope_dtor, ptr %dh, i32 0, i32 1\n\
+  %d2 = getelementptr inbounds %__zil_scope_dtor, ptr %dh, i32 0, i32 2\n\
+  %dnext = load ptr, ptr %d0\n\
+  %dfn = load ptr, ptr %d1\n\
+  %dslot = load ptr, ptr %d2\n\
+  store ptr %dnext, ptr %dp\n\
+  call void %dfn(ptr %dslot)\n\
+  call void @free(ptr %dh)\n\
+  br label %dtor_loop\n\
+reset_cur:\n\
+  %cur_p = getelementptr inbounds %__zil_compact_arena, ptr %a, i32 0, i32 2\n\
+  store i64 1, ptr %cur_p\n\
+  br label %done\n\
+done:\n\
+  ret void\n\
+}}\n\
+define {runtime_linkage}void @__zil_compact_arena_drop(ptr %a) {{\n\
+entry:\n\
+  %is_null = icmp eq ptr %a, null\n\
+  br i1 %is_null, label %done, label %run_reset\n\
+run_reset:\n\
+  call void @__zil_compact_arena_reset(ptr %a)\n\
+  %raw_p = getelementptr inbounds %__zil_compact_arena, ptr %a, i32 0, i32 1\n\
+  %raw = load ptr, ptr %raw_p\n\
+  %has_raw = icmp ne ptr %raw, null\n\
+  br i1 %has_raw, label %free_raw, label %free_hdr\n\
+free_raw:\n\
+  call void @free(ptr %raw)\n\
+  br label %free_hdr\n\
+free_hdr:\n\
+  call void @free(ptr %a)\n\
+  br label %done\n\
+done:\n\
+  ret void\n\
+}}\n"
+        );
+    }
+    if reach.uses_pool {
+        let _ = writeln!(
+            runtime_defs,
+            "define {runtime_linkage}ptr @__zil_pool_new(i64 %stride, ptr %dtor) {{\n\
+entry:\n\
+  %p = call ptr @calloc(i64 1, i64 56)\n\
+  %ok = icmp ne ptr %p, null\n\
+  br i1 %ok, label %init, label %oom\n\
+oom:\n\
+  call void @abort()\n\
+  unreachable\n\
+init:\n\
+  %zs = icmp eq i64 %stride, 0\n\
+  %eff = select i1 %zs, i64 1, i64 %stride\n\
+  %sp = getelementptr inbounds %__zil_pool, ptr %p, i32 0, i32 5\n\
+  %dp = getelementptr inbounds %__zil_pool, ptr %p, i32 0, i32 6\n\
+  store i64 %eff, ptr %sp\n\
+  store ptr %dtor, ptr %dp\n\
+  ret ptr %p\n\
+}}\n\
+define {runtime_linkage}ptr @__zil_pool_alloc_slot(ptr %p, ptr %out_key) {{\n\
+entry:\n\
+  %meta_p = getelementptr inbounds %__zil_pool, ptr %p, i32 0, i32 0\n\
+  %data_p = getelementptr inbounds %__zil_pool, ptr %p, i32 0, i32 1\n\
+  %len_p = getelementptr inbounds %__zil_pool, ptr %p, i32 0, i32 2\n\
+  %cnt_p = getelementptr inbounds %__zil_pool, ptr %p, i32 0, i32 3\n\
+  %cap_p = getelementptr inbounds %__zil_pool, ptr %p, i32 0, i32 4\n\
+  %str_p = getelementptr inbounds %__zil_pool, ptr %p, i32 0, i32 5\n\
+  %meta0 = load ptr, ptr %meta_p\n\
+  %cnt0 = load i64, ptr %cnt_p\n\
+  %stride = load i64, ptr %str_p\n\
+  br label %scan\n\
+scan:\n\
+  %i = phi i64 [ 0, %entry ], [ %inext, %scan_next ]\n\
+  %more = icmp ult i64 %i, %cnt0\n\
+  br i1 %more, label %scan_chk, label %append\n\
+scan_chk:\n\
+  %st_p = getelementptr inbounds %__zil_pool_meta, ptr %meta0, i64 %i, i32 1\n\
+  %st = load i8, ptr %st_p\n\
+  %is_free = icmp eq i8 %st, 0\n\
+  br i1 %is_free, label %reuse, label %scan_next\n\
+scan_next:\n\
+  %inext = add i64 %i, 1\n\
+  br label %scan\n\
+reuse:\n\
+  store i8 1, ptr %st_p\n\
+  %rgen_p = getelementptr inbounds %__zil_pool_meta, ptr %meta0, i64 %i, i32 0\n\
+  %rgen = load i32, ptr %rgen_p\n\
+  %rlen = load i64, ptr %len_p\n\
+  %rlen1 = add i64 %rlen, 1\n\
+  store i64 %rlen1, ptr %len_p\n\
+  %rgen64 = zext i32 %rgen to i64\n\
+  %rhi = shl i64 %rgen64, 32\n\
+  %rlo = and i64 %i, 4294967295\n\
+  %rkey = or i64 %rhi, %rlo\n\
+  store i64 %rkey, ptr %out_key\n\
+  %rdata = load ptr, ptr %data_p\n\
+  %roff = mul i64 %i, %stride\n\
+  %rslot = getelementptr inbounds i8, ptr %rdata, i64 %roff\n\
+  ret ptr %rslot\n\
+append:\n\
+  %cap0 = load i64, ptr %cap_p\n\
+  %need_grow = icmp eq i64 %cnt0, %cap0\n\
+  br i1 %need_grow, label %grow, label %commit_new\n\
+grow:\n\
+  %zcap = icmp eq i64 %cap0, 0\n\
+  %dbl = shl i64 %cap0, 1\n\
+  %ncap = select i1 %zcap, i64 8, i64 %dbl\n\
+  %mbytes = mul i64 %ncap, 8\n\
+  %nmeta = call ptr @realloc(ptr %meta0, i64 %mbytes)\n\
+  %m_ok = icmp ne ptr %nmeta, null\n\
+  br i1 %m_ok, label %grow_data, label %oom\n\
+grow_data:\n\
+  store ptr %nmeta, ptr %meta_p\n\
+  %old_data = load ptr, ptr %data_p\n\
+  %dbytes = mul i64 %ncap, %stride\n\
+  %ndata = call ptr @realloc(ptr %old_data, i64 %dbytes)\n\
+  %d_ok = icmp ne ptr %ndata, null\n\
+  br i1 %d_ok, label %grow_ok, label %oom\n\
+grow_ok:\n\
+  store ptr %ndata, ptr %data_p\n\
+  store i64 %ncap, ptr %cap_p\n\
+  br label %commit_new\n\
+oom:\n\
+  call void @abort()\n\
+  unreachable\n\
+commit_new:\n\
+  %meta1 = load ptr, ptr %meta_p\n\
+  %data1 = load ptr, ptr %data_p\n\
+  %cnt1 = add i64 %cnt0, 1\n\
+  store i64 %cnt1, ptr %cnt_p\n\
+  %ng_p = getelementptr inbounds %__zil_pool_meta, ptr %meta1, i64 %cnt0, i32 0\n\
+  %ns_p = getelementptr inbounds %__zil_pool_meta, ptr %meta1, i64 %cnt0, i32 1\n\
+  store i32 1, ptr %ng_p\n\
+  store i8 1, ptr %ns_p\n\
+  %nlen = load i64, ptr %len_p\n\
+  %nlen1 = add i64 %nlen, 1\n\
+  store i64 %nlen1, ptr %len_p\n\
+  %nlo = and i64 %cnt0, 4294967295\n\
+  %nkey = or i64 4294967296, %nlo\n\
+  store i64 %nkey, ptr %out_key\n\
+  %noff = mul i64 %cnt0, %stride\n\
+  %nslot = getelementptr inbounds i8, ptr %data1, i64 %noff\n\
+  ret ptr %nslot\n\
+}}\n\
+define {runtime_linkage}ptr @__zil_pool_lookup(ptr %p, i64 %key) {{\n\
+entry:\n\
+  %idx32 = trunc i64 %key to i32\n\
+  %idx = zext i32 %idx32 to i64\n\
+  %hi = lshr i64 %key, 32\n\
+  %gen = trunc i64 %hi to i32\n\
+  %cnt_p = getelementptr inbounds %__zil_pool, ptr %p, i32 0, i32 3\n\
+  %cnt = load i64, ptr %cnt_p\n\
+  %in_range = icmp ult i64 %idx, %cnt\n\
+  br i1 %in_range, label %chk, label %miss\n\
+chk:\n\
+  %meta_p = getelementptr inbounds %__zil_pool, ptr %p, i32 0, i32 0\n\
+  %meta = load ptr, ptr %meta_p\n\
+  %g_p = getelementptr inbounds %__zil_pool_meta, ptr %meta, i64 %idx, i32 0\n\
+  %s_p = getelementptr inbounds %__zil_pool_meta, ptr %meta, i64 %idx, i32 1\n\
+  %st = load i8, ptr %s_p\n\
+  %sg = load i32, ptr %g_p\n\
+  %live = icmp eq i8 %st, 1\n\
+  %same = icmp eq i32 %sg, %gen\n\
+  %hit_ok = and i1 %live, %same\n\
+  br i1 %hit_ok, label %hit, label %miss\n\
+hit:\n\
+  %data_p = getelementptr inbounds %__zil_pool, ptr %p, i32 0, i32 1\n\
+  %str_p = getelementptr inbounds %__zil_pool, ptr %p, i32 0, i32 5\n\
+  %data = load ptr, ptr %data_p\n\
+  %stride = load i64, ptr %str_p\n\
+  %off = mul i64 %idx, %stride\n\
+  %slot = getelementptr inbounds i8, ptr %data, i64 %off\n\
+  ret ptr %slot\n\
+miss:\n\
+  ret ptr null\n\
+}}\n\
+define {runtime_linkage}ptr @__zil_pool_remove(ptr %p, i64 %key) {{\n\
+entry:\n\
+  %idx32 = trunc i64 %key to i32\n\
+  %idx = zext i32 %idx32 to i64\n\
+  %hi = lshr i64 %key, 32\n\
+  %gen = trunc i64 %hi to i32\n\
+  %cnt_p = getelementptr inbounds %__zil_pool, ptr %p, i32 0, i32 3\n\
+  %cnt = load i64, ptr %cnt_p\n\
+  %in_range = icmp ult i64 %idx, %cnt\n\
+  br i1 %in_range, label %chk, label %miss\n\
+chk:\n\
+  %meta_p = getelementptr inbounds %__zil_pool, ptr %p, i32 0, i32 0\n\
+  %meta = load ptr, ptr %meta_p\n\
+  %g_p = getelementptr inbounds %__zil_pool_meta, ptr %meta, i64 %idx, i32 0\n\
+  %s_p = getelementptr inbounds %__zil_pool_meta, ptr %meta, i64 %idx, i32 1\n\
+  %st = load i8, ptr %s_p\n\
+  %sg = load i32, ptr %g_p\n\
+  %live = icmp eq i8 %st, 1\n\
+  %same = icmp eq i32 %sg, %gen\n\
+  %hit_ok = and i1 %live, %same\n\
+  br i1 %hit_ok, label %hit, label %miss\n\
+hit:\n\
+  %len_p = getelementptr inbounds %__zil_pool, ptr %p, i32 0, i32 2\n\
+  %len = load i64, ptr %len_p\n\
+  %len1 = sub i64 %len, 1\n\
+  store i64 %len1, ptr %len_p\n\
+  %is_max = icmp eq i32 %sg, -1\n\
+  br i1 %is_max, label %retire, label %bump_gen\n\
+retire:\n\
+  store i8 2, ptr %s_p\n\
+  br label %ret_slot\n\
+bump_gen:\n\
+  %ng = add i32 %sg, 1\n\
+  store i32 %ng, ptr %g_p\n\
+  store i8 0, ptr %s_p\n\
+  br label %ret_slot\n\
+ret_slot:\n\
+  %data_p = getelementptr inbounds %__zil_pool, ptr %p, i32 0, i32 1\n\
+  %str_p = getelementptr inbounds %__zil_pool, ptr %p, i32 0, i32 5\n\
+  %data = load ptr, ptr %data_p\n\
+  %stride = load i64, ptr %str_p\n\
+  %off = mul i64 %idx, %stride\n\
+  %slot = getelementptr inbounds i8, ptr %data, i64 %off\n\
+  ret ptr %slot\n\
+miss:\n\
+  ret ptr null\n\
+}}\n\
+define {runtime_linkage}i64 @__zil_pool_len(ptr %p) {{\n\
+entry:\n\
+  %len_p = getelementptr inbounds %__zil_pool, ptr %p, i32 0, i32 2\n\
+  %len = load i64, ptr %len_p\n\
+  ret i64 %len\n\
+}}\n\
+define {runtime_linkage}void @__zil_pool_drop(ptr %p) {{\n\
+entry:\n\
+  %is_null = icmp eq ptr %p, null\n\
+  br i1 %is_null, label %done, label %chk_dtor\n\
+chk_dtor:\n\
+  %meta_p = getelementptr inbounds %__zil_pool, ptr %p, i32 0, i32 0\n\
+  %data_p = getelementptr inbounds %__zil_pool, ptr %p, i32 0, i32 1\n\
+  %cnt_p = getelementptr inbounds %__zil_pool, ptr %p, i32 0, i32 3\n\
+  %str_p = getelementptr inbounds %__zil_pool, ptr %p, i32 0, i32 5\n\
+  %dtor_p = getelementptr inbounds %__zil_pool, ptr %p, i32 0, i32 6\n\
+  %meta = load ptr, ptr %meta_p\n\
+  %data = load ptr, ptr %data_p\n\
+  %cnt = load i64, ptr %cnt_p\n\
+  %stride = load i64, ptr %str_p\n\
+  %dtor = load ptr, ptr %dtor_p\n\
+  %has_dtor = icmp ne ptr %dtor, null\n\
+  br i1 %has_dtor, label %dloop, label %free_all\n\
+dloop:\n\
+  %i = phi i64 [ 0, %chk_dtor ], [ %inext, %dnext ]\n\
+  %more = icmp ult i64 %i, %cnt\n\
+  br i1 %more, label %dchk, label %free_all\n\
+dchk:\n\
+  %s_p = getelementptr inbounds %__zil_pool_meta, ptr %meta, i64 %i, i32 1\n\
+  %st = load i8, ptr %s_p\n\
+  %live = icmp eq i8 %st, 1\n\
+  br i1 %live, label %dcall, label %dnext\n\
+dcall:\n\
+  %off = mul i64 %i, %stride\n\
+  %slot = getelementptr inbounds i8, ptr %data, i64 %off\n\
+  call void %dtor(ptr %slot)\n\
+  br label %dnext\n\
+dnext:\n\
+  %inext = add i64 %i, 1\n\
+  br label %dloop\n\
+free_all:\n\
+  call void @free(ptr %meta)\n\
+  call void @free(ptr %data)\n\
+  call void @free(ptr %p)\n\
+  br label %done\n\
+done:\n\
+  ret void\n\
+}}\n"
+        );
+    }
     let _ = runtime_linkage;
     if reach.uses_bytes_grow {
         header.push_str(
@@ -958,6 +1558,11 @@ impl<'a> PreparedBodyUnits<'a> {
             )?;
         }
 
+        // Emit internal per-type slot destructor thunks referenced by ScopePlace/PoolNew in this CGU.
+        if !refs.slot_dtors.is_empty() {
+            emit_slot_dtors(module, fn_cfg, &mut refs, &mut defs_buf)?;
+        }
+
         // Emit C `main()` wrapper in unit 0.
         if unit_idx == 0
             && self.emit_c_main
@@ -1201,6 +1806,7 @@ struct UnitRefs {
     fns: Vec<usize>,
     dyns: Vec<usize>,
     statics: Vec<usize>,
+    slot_dtors: Vec<TyId>,
 }
 
 fn fn_module_key(name: &str) -> &str {
@@ -1299,22 +1905,33 @@ fn is_inline_managed(tys: &TyTable, inner: TyId) -> bool {
     )
 }
 
-/// True when `adt`/`args` is `Option<T^&>` or `Option<T~&>` (`zil_scope.md §4.4`:
-/// nullable raw pointers are represented as a single `ptr` with `null` = `None`).
-fn is_nullable_raw_ptr_option(
+/// Returns `(inner_ty, llvm_ty_str, zero_const_str)` when `adt`/`args` is a
+/// niche-zero `Option<T>` (`T^&?`, `T~&?`, `T@?` native/u32/u16; `zil_scope.md §3.3, §4.4, §11`).
+fn niche_zero_option(
     tys: &TyTable,
     adt: zil_ir::body::AdtId,
     args: zil_ir::body::ArgsId,
-) -> Option<TyId> {
-    if adt != zil_ir::body::AdtId(0) {
+) -> Option<(TyId, &'static str, &'static str)> {
+    if !tys.is_option_adt(adt) {
         return None;
     }
     let ga = tys.get_args(args)?;
     let &inner = ga.tys.first()?;
-    if matches!(tys.get(inner), Some(TyKind::RawPtr { .. })) {
-        Some(inner)
-    } else {
-        None
+    match tys.get(inner) {
+        Some(TyKind::RawPtr { .. })
+        | Some(TyKind::ScopePtr {
+            addr: ScopeAddr::Native,
+            ..
+        }) => Some((inner, "ptr", "null")),
+        Some(TyKind::ScopePtr {
+            addr: ScopeAddr::U32,
+            ..
+        }) => Some((inner, "i32", "0")),
+        Some(TyKind::ScopePtr {
+            addr: ScopeAddr::U16,
+            ..
+        }) => Some((inner, "i16", "0")),
+        _ => None,
     }
 }
 
@@ -1335,6 +1952,11 @@ fn llvm_ty(tys: &TyTable, id: TyId) -> Result<String, BodyEmitError> {
                 "ptr".into()
             }
         }
+        TyKind::ScopePtr { addr, .. } => match addr {
+            ScopeAddr::Native => "ptr".into(),
+            ScopeAddr::U32 => "i32".into(),
+            ScopeAddr::U16 => "i16".into(),
+        },
         TyKind::RawPtr { .. } => "ptr".into(),
         TyKind::Managed(inner) => match tys.get(*inner) {
             Some(TyKind::Adt { .. }) => llvm_storage_ty(tys, *inner)?,
@@ -1345,7 +1967,7 @@ fn llvm_ty(tys: &TyTable, id: TyId) -> Result<String, BodyEmitError> {
             _ => "ptr".into(),
         },
         TyKind::Dyn { .. } | TyKind::OwnedDyn { .. } => "{ ptr, ptr }".into(),
-        TyKind::Opaque(OpaqueTy::SyncCell(_)) => "i64".into(),
+        TyKind::Opaque(OpaqueTy::SyncCell(_) | OpaqueTy::PoolKey { .. }) => "i64".into(),
         TyKind::Desc(_) | TyKind::FnPtr { .. } | TyKind::Opaque(_) => "ptr".into(),
         TyKind::Slice(_) => "{ ptr, i64 }".into(),
         TyKind::Array { element, length } => {
@@ -1369,8 +1991,8 @@ fn llvm_ty(tys: &TyTable, id: TyId) -> Result<String, BodyEmitError> {
             format!("{{ i1, {ok_t}, {err_t} }}")
         }
         TyKind::Adt { adt, args } => {
-            if is_nullable_raw_ptr_option(tys, *adt, *args).is_some() {
-                return Ok("ptr".into());
+            if let Some((_, lt, _)) = niche_zero_option(tys, *adt, *args) {
+                return Ok(lt.into());
             }
             let def = tys
                 .get_adt(*adt)
@@ -1529,13 +2151,93 @@ impl<'a> FnEmitter<'a> {
             Projection::Deref => match tys.get(base) {
                 Some(
                     TyKind::Ref { pointee, .. }
+                    | TyKind::ScopePtr { pointee, .. }
                     | TyKind::RawPtr { pointee, .. }
                     | TyKind::Managed(pointee)
                     | TyKind::Desc(pointee),
                 ) => Ok(*pointee),
                 _ => Err(BodyEmitError::new("deref on non-pointer")),
             },
+            Projection::CompactDeref(_) => match tys.get(base) {
+                Some(TyKind::ScopePtr { pointee, .. }) => Ok(*pointee),
+                _ => Err(BodyEmitError::new("compact deref on non-scope-pointer")),
+            },
         }
+    }
+
+    fn use_slot_dtor(&mut self, ty: TyId) -> String {
+        self.refs.slot_dtors.push(ty);
+        format!("__zil_slot_dtor_{}", ty.0)
+    }
+
+    /// Loads the aligned base pointer (`field 0` of `%__zil_compact_arena`) from an
+    /// arena-bearing local (`ScopeArena`, `&ScopeArena`, `&mut ScopeArena`, `struct @S`, `&S`, `&mut S`).
+    fn emit_compact_arena_base(&mut self, arena_local: Local) -> Result<String, BodyEmitError> {
+        let local_ty = self.local_ty(arena_local)?;
+        let local_ptr = format!("%l{}", arena_local.0);
+        let hdr_ptr = match self.tys().get(local_ty).cloned() {
+            Some(TyKind::Opaque(OpaqueTy::ScopeArena { .. })) => {
+                let h = self.fresh();
+                let _ = writeln!(self.out, "  {h} = load ptr, ptr {local_ptr}");
+                h
+            }
+            Some(TyKind::Ref { pointee, .. }) => match self.tys().get(pointee).cloned() {
+                Some(TyKind::Opaque(OpaqueTy::ScopeArena { .. })) => {
+                    let aref = self.fresh();
+                    let _ = writeln!(self.out, "  {aref} = load ptr, ptr {local_ptr}");
+                    let h = self.fresh();
+                    let _ = writeln!(self.out, "  {h} = load ptr, ptr {aref}");
+                    h
+                }
+                Some(TyKind::Adt { adt, .. }) => {
+                    let def = self
+                        .tys()
+                        .get_adt(adt)
+                        .ok_or_else(|| BodyEmitError::new("missing compact struct ADT"))?;
+                    let arena_fi = def
+                        .variants
+                        .first()
+                        .and_then(|v| v.fields.len().checked_sub(1))
+                        .ok_or_else(|| BodyEmitError::new("compact struct has no arena field"))?;
+                    let st_llvm = llvm_storage_ty(self.tys(), pointee)?;
+                    let sptr = self.fresh();
+                    let _ = writeln!(self.out, "  {sptr} = load ptr, ptr {local_ptr}");
+                    let fptr = self.fresh();
+                    let _ = writeln!(
+                        self.out,
+                        "  {fptr} = getelementptr inbounds {st_llvm}, ptr {sptr}, i32 0, i32 {arena_fi}"
+                    );
+                    let h = self.fresh();
+                    let _ = writeln!(self.out, "  {h} = load ptr, ptr {fptr}");
+                    h
+                }
+                _ => return Err(BodyEmitError::new("invalid compact arena ref local")),
+            },
+            Some(TyKind::Adt { adt, .. }) => {
+                let def = self
+                    .tys()
+                    .get_adt(adt)
+                    .ok_or_else(|| BodyEmitError::new("missing compact struct ADT"))?;
+                let arena_fi = def
+                    .variants
+                    .first()
+                    .and_then(|v| v.fields.len().checked_sub(1))
+                    .ok_or_else(|| BodyEmitError::new("compact struct has no arena field"))?;
+                let st_llvm = llvm_storage_ty(self.tys(), local_ty)?;
+                let fptr = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {fptr} = getelementptr inbounds {st_llvm}, ptr {local_ptr}, i32 0, i32 {arena_fi}"
+                );
+                let h = self.fresh();
+                let _ = writeln!(self.out, "  {h} = load ptr, ptr {fptr}");
+                h
+            }
+            _ => return Err(BodyEmitError::new("invalid compact arena local")),
+        };
+        let base = self.fresh();
+        let _ = writeln!(self.out, "  {base} = load ptr, ptr {hdr_ptr}");
+        Ok(base)
     }
 
     /// Emits a pointer to the storage of `place` and returns `(ptr_ssa, place_ty_id)`.
@@ -1597,15 +2299,40 @@ impl<'a> FnEmitter<'a> {
                         ty = self.step_ty(ty, *step)?;
                     }
                 }
+                Projection::CompactDeref(arena_local) => {
+                    let addr = match self.tys().get(ty) {
+                        Some(TyKind::ScopePtr { addr, .. }) => *addr,
+                        _ => return Err(BodyEmitError::new("compact deref on non-scope-pointer")),
+                    };
+                    let off_lt = match addr {
+                        ScopeAddr::U32 => "i32",
+                        ScopeAddr::U16 => "i16",
+                        ScopeAddr::Native => {
+                            return Err(BodyEmitError::new("compact deref on native scope ptr"));
+                        }
+                    };
+                    let base = self.emit_compact_arena_base(arena_local)?;
+                    let off = self.fresh();
+                    let _ = writeln!(self.out, "  {off} = load {off_lt}, ptr {ptr}");
+                    let off64 = self.fresh();
+                    let _ = writeln!(self.out, "  {off64} = zext {off_lt} {off} to i64");
+                    let slot = self.fresh();
+                    let _ = writeln!(
+                        self.out,
+                        "  {slot} = getelementptr inbounds i8, ptr {base}, i64 {off64}"
+                    );
+                    ptr = slot;
+                    ty = self.step_ty(ty, *step)?;
+                }
                 Projection::Field(FieldRef {
                     adt,
                     variant,
                     field,
                     args,
                 }) => {
-                    if let Some(raw_ty) = is_nullable_raw_ptr_option(self.tys(), adt, args) {
-                        // Nullable raw pointer stores the `ptr` directly at `ptr`.
-                        ty = raw_ty;
+                    if let Some((inner_ty, _, _)) = niche_zero_option(self.tys(), adt, args) {
+                        // Niche-zero Option stores the inner pointer/offset directly at `ptr`.
+                        ty = inner_ty;
                         continue;
                     }
                     let def = self
@@ -2009,6 +2736,7 @@ impl<'a> FnEmitter<'a> {
                         | TyKind::Array { .. }
                         | TyKind::Slice(_)
                         | TyKind::Ref { .. }
+                        | TyKind::ScopePtr { .. }
                         | TyKind::RawPtr { .. }
                         | TyKind::Managed(_)
                         | TyKind::Desc(_)
@@ -2022,7 +2750,10 @@ impl<'a> FnEmitter<'a> {
                             | OpaqueTy::ForeignHandle
                             | OpaqueTy::CWideString
                             | OpaqueTy::CVoid
-                            | OpaqueTy::ForeignCallback { .. },
+                            | OpaqueTy::ForeignCallback { .. }
+                            | OpaqueTy::ScopeArena { .. }
+                            | OpaqueTy::Pool { .. }
+                            | OpaqueTy::PoolKey { .. },
                         ),
                     )
                     | None => {}
@@ -2038,6 +2769,13 @@ impl<'a> FnEmitter<'a> {
                 };
                 match def.kind {
                     AdtKind::Package | AdtKind::Record => {
+                        // Run user `impl Drop` FIRST while all fields and any `__scope_arena`
+                        // slots are still alive (`zil_scope.md §9`), then drop fields in
+                        // declaration order (so `__scope_arena` drops LAST).
+                        if let Some(drop_fn_id) = self.module.drop_fn(adt) {
+                            let sym = self.use_fn(drop_fn_id);
+                            let _ = writeln!(self.out, "  call void @{sym}(ptr {ptr})");
+                        }
                         let base_llvm = llvm_storage_ty(self.tys(), ty)?;
                         if let Some(v) = def.variants.first() {
                             for (fi, f) in v.fields.iter().enumerate() {
@@ -2227,6 +2965,31 @@ impl<'a> FnEmitter<'a> {
                 }
                 Ok(())
             }
+            TyKind::Opaque(OpaqueTy::ScopeArena { addr }) => {
+                let handle = self.fresh();
+                let _ = writeln!(self.out, "  {handle} = load ptr, ptr {ptr}");
+                match addr {
+                    ScopeAddr::Native => {
+                        let _ = writeln!(
+                            self.out,
+                            "  call void @__zil_scope_arena_drop(ptr {handle})"
+                        );
+                    }
+                    ScopeAddr::U32 | ScopeAddr::U16 => {
+                        let _ = writeln!(
+                            self.out,
+                            "  call void @__zil_compact_arena_drop(ptr {handle})"
+                        );
+                    }
+                }
+                Ok(())
+            }
+            TyKind::Opaque(OpaqueTy::Pool { .. }) => {
+                let handle = self.fresh();
+                let _ = writeln!(self.out, "  {handle} = load ptr, ptr {ptr}");
+                let _ = writeln!(self.out, "  call void @__zil_pool_drop(ptr {handle})");
+                Ok(())
+            }
             TyKind::OwnedDyn { .. } => {
                 self.emit_owned_dyn_drop(ptr);
                 Ok(())
@@ -2239,6 +3002,7 @@ impl<'a> FnEmitter<'a> {
             | TyKind::Array { .. }
             | TyKind::Slice(_)
             | TyKind::Ref { .. }
+            | TyKind::ScopePtr { .. }
             | TyKind::RawPtr { .. }
             | TyKind::Desc(_)
             | TyKind::FnPtr { .. }
@@ -2459,12 +3223,12 @@ impl<'a> FnEmitter<'a> {
                         Ok(())
                     }
                     AggregateKind::Adt { adt, variant, args } => {
-                        if is_nullable_raw_ptr_option(self.tys(), *adt, *args).is_some() {
+                        if let Some((_, lt, zero)) = niche_zero_option(self.tys(), *adt, *args) {
                             if variant.0 == 0 {
-                                let _ = writeln!(self.out, "  store ptr null, ptr {d_ptr}");
+                                let _ = writeln!(self.out, "  store {lt} {zero}, ptr {d_ptr}");
                             } else if let Some(op) = operands.first() {
                                 let (v, _, _) = self.emit_operand(op)?;
-                                let _ = writeln!(self.out, "  store ptr {v}, ptr {d_ptr}");
+                                let _ = writeln!(self.out, "  store {lt} {v}, ptr {d_ptr}");
                             }
                             return Ok(());
                         }
@@ -2746,12 +3510,12 @@ impl<'a> FnEmitter<'a> {
             Rvalue::Discriminant(place) => {
                 let (p_ptr, p_ty) = self.emit_place_ptr(place)?;
                 if let Some(TyKind::Adt { adt, args }) = self.tys().get(p_ty)
-                    && is_nullable_raw_ptr_option(self.tys(), *adt, *args).is_some()
+                    && let Some((_, lt, zero)) = niche_zero_option(self.tys(), *adt, *args)
                 {
                     let p_val = self.fresh();
-                    let _ = writeln!(self.out, "  {p_val} = load ptr, ptr {p_ptr}");
+                    let _ = writeln!(self.out, "  {p_val} = load {lt}, ptr {p_ptr}");
                     let is_some = self.fresh();
-                    let _ = writeln!(self.out, "  {is_some} = icmp ne ptr {p_val}, null");
+                    let _ = writeln!(self.out, "  {is_some} = icmp ne {lt} {p_val}, {zero}");
                     let tag = self.fresh();
                     let _ = writeln!(self.out, "  {tag} = zext i1 {is_some} to i32");
                     let _ = writeln!(self.out, "  store i32 {tag}, ptr {d_ptr}");
@@ -3160,6 +3924,506 @@ impl<'a> FnEmitter<'a> {
         d_ty: TyId,
     ) -> Result<(), BodyEmitError> {
         match op {
+            IntrinsicOp::ScopeArenaNew { addr } => {
+                let (cap_v, _, _) = self.emit_operand(&args[0])?;
+                let hdr = self.fresh();
+                match addr {
+                    ScopeAddr::Native => {
+                        let _ = writeln!(
+                            self.out,
+                            "  {hdr} = call ptr @__zil_scope_arena_new(i64 {cap_v})"
+                        );
+                    }
+                    ScopeAddr::U32 => {
+                        let is_z = self.fresh();
+                        let cap_eff = self.fresh();
+                        let _ = writeln!(self.out, "  {is_z} = icmp eq i64 {cap_v}, 0");
+                        let _ = writeln!(
+                            self.out,
+                            "  {cap_eff} = select i1 {is_z}, i64 16777216, i64 {cap_v}"
+                        );
+                        let _ = writeln!(
+                            self.out,
+                            "  {hdr} = call ptr @__zil_compact_arena_new(i64 {cap_eff}, i64 4096)"
+                        );
+                    }
+                    ScopeAddr::U16 => {
+                        let is_z = self.fresh();
+                        let cap_eff = self.fresh();
+                        let _ = writeln!(self.out, "  {is_z} = icmp eq i64 {cap_v}, 0");
+                        let _ = writeln!(
+                            self.out,
+                            "  {cap_eff} = select i1 {is_z}, i64 65536, i64 {cap_v}"
+                        );
+                        let _ = writeln!(
+                            self.out,
+                            "  {hdr} = call ptr @__zil_compact_arena_new(i64 {cap_eff}, i64 64)"
+                        );
+                    }
+                }
+                let _ = writeln!(self.out, "  store ptr {hdr}, ptr {d_ptr}");
+                Ok(())
+            }
+            IntrinsicOp::ScopeArenaReset => {
+                let (aref, _, aref_ty) = self.emit_operand(&args[0])?;
+                let hdr = self.fresh();
+                let _ = writeln!(self.out, "  {hdr} = load ptr, ptr {aref}");
+                let addr = aref_ty
+                    .and_then(|t| match self.tys().get(t) {
+                        Some(TyKind::Ref { pointee, .. }) => match self.tys().get(*pointee) {
+                            Some(TyKind::Opaque(OpaqueTy::ScopeArena { addr })) => Some(*addr),
+                            _ => None,
+                        },
+                        _ => None,
+                    })
+                    .unwrap_or(ScopeAddr::Native);
+                match addr {
+                    ScopeAddr::Native => {
+                        let _ =
+                            writeln!(self.out, "  call void @__zil_scope_arena_reset(ptr {hdr})");
+                    }
+                    ScopeAddr::U32 | ScopeAddr::U16 => {
+                        let _ = writeln!(
+                            self.out,
+                            "  call void @__zil_compact_arena_reset(ptr {hdr})"
+                        );
+                    }
+                }
+                Ok(())
+            }
+            IntrinsicOp::ScopePlace { addr } => {
+                let (aref, _, _) = self.emit_operand(&args[0])?;
+                let (val, val_lt, val_ty_opt) = self.emit_operand(&args[1])?;
+                let val_ty = val_ty_opt
+                    .ok_or_else(|| BodyEmitError::new("ScopePlace missing value type"))?;
+                let hdr = self.fresh();
+                let _ = writeln!(self.out, "  {hdr} = load ptr, ptr {aref}");
+                let (sz, al) = if val_lt == "void" {
+                    ("0".to_string(), "1".to_string())
+                } else {
+                    let st = llvm_storage_ty(self.tys(), val_ty)?;
+                    let sz_p = self.fresh();
+                    let sz_i = self.fresh();
+                    let al_p = self.fresh();
+                    let al_i = self.fresh();
+                    let _ = writeln!(self.out, "  {sz_p} = getelementptr {st}, ptr null, i32 1");
+                    let _ = writeln!(self.out, "  {sz_i} = ptrtoint ptr {sz_p} to i64");
+                    let _ = writeln!(
+                        self.out,
+                        "  {al_p} = getelementptr {{ i8, {st} }}, ptr null, i32 0, i32 1"
+                    );
+                    let _ = writeln!(self.out, "  {al_i} = ptrtoint ptr {al_p} to i64");
+                    (sz_i, al_i)
+                };
+                let needs_drop = self.tys().needs_cleanup(val_ty, &ParamEnv::default());
+                let tid = self.tmp;
+                self.tmp += 1;
+                let l_ok = format!("sp_ok_{tid}");
+                let l_oom = format!("sp_oom_{tid}");
+                match addr {
+                    ScopeAddr::Native => {
+                        let slot = self.fresh();
+                        let ok = self.fresh();
+                        let _ = writeln!(
+                            self.out,
+                            "  {slot} = call ptr @__zil_scope_arena_alloc(ptr {hdr}, i64 {sz}, i64 {al})"
+                        );
+                        let _ = writeln!(self.out, "  {ok} = icmp ne ptr {slot}, null");
+                        let _ = writeln!(self.out, "  br i1 {ok}, label %{l_ok}, label %{l_oom}");
+                        let _ = writeln!(self.out, "{l_oom}:");
+                        let _ = writeln!(self.out, "  call void @abort()");
+                        let _ = writeln!(self.out, "  unreachable");
+                        let _ = writeln!(self.out, "{l_ok}:");
+                        if val_lt != "void" {
+                            let _ = writeln!(self.out, "  store {val_lt} {val}, ptr {slot}");
+                        }
+                        if needs_drop {
+                            let dtor_sym = self.use_slot_dtor(val_ty);
+                            let dok = self.fresh();
+                            let l_dok = format!("sp_dok_{tid}");
+                            let _ = writeln!(
+                                self.out,
+                                "  {dok} = call i1 @__zil_scope_arena_push_dtor(ptr {hdr}, ptr @{dtor_sym}, ptr {slot})"
+                            );
+                            let _ =
+                                writeln!(self.out, "  br i1 {dok}, label %{l_dok}, label %{l_oom}");
+                            let _ = writeln!(self.out, "{l_dok}:");
+                        }
+                        let _ = writeln!(self.out, "  store ptr {slot}, ptr {d_ptr}");
+                    }
+                    ScopeAddr::U32 | ScopeAddr::U16 => {
+                        let off_lt = if addr == ScopeAddr::U32 { "i32" } else { "i16" };
+                        let off64 = self.fresh();
+                        let ok = self.fresh();
+                        let _ = writeln!(
+                            self.out,
+                            "  {off64} = call i64 @__zil_compact_arena_alloc(ptr {hdr}, i64 {sz}, i64 {al})"
+                        );
+                        let _ = writeln!(self.out, "  {ok} = icmp ne i64 {off64}, 0");
+                        let _ = writeln!(self.out, "  br i1 {ok}, label %{l_ok}, label %{l_oom}");
+                        let _ = writeln!(self.out, "{l_oom}:");
+                        let _ = writeln!(self.out, "  call void @abort()");
+                        let _ = writeln!(self.out, "  unreachable");
+                        let _ = writeln!(self.out, "{l_ok}:");
+                        let base = self.fresh();
+                        let slot = self.fresh();
+                        let _ = writeln!(self.out, "  {base} = load ptr, ptr {hdr}");
+                        let _ = writeln!(
+                            self.out,
+                            "  {slot} = getelementptr inbounds i8, ptr {base}, i64 {off64}"
+                        );
+                        if val_lt != "void" {
+                            let _ = writeln!(self.out, "  store {val_lt} {val}, ptr {slot}");
+                        }
+                        if needs_drop {
+                            let dtor_sym = self.use_slot_dtor(val_ty);
+                            let dok = self.fresh();
+                            let l_dok = format!("sp_dok_{tid}");
+                            let _ = writeln!(
+                                self.out,
+                                "  {dok} = call i1 @__zil_compact_arena_push_dtor(ptr {hdr}, ptr @{dtor_sym}, ptr {slot})"
+                            );
+                            let _ =
+                                writeln!(self.out, "  br i1 {dok}, label %{l_dok}, label %{l_oom}");
+                            let _ = writeln!(self.out, "{l_dok}:");
+                        }
+                        let off_tr = self.fresh();
+                        let _ = writeln!(self.out, "  {off_tr} = trunc i64 {off64} to {off_lt}");
+                        let _ = writeln!(self.out, "  store {off_lt} {off_tr}, ptr {d_ptr}");
+                    }
+                }
+                Ok(())
+            }
+            IntrinsicOp::ScopeTryPlace { addr } => {
+                let (aref, _, _) = self.emit_operand(&args[0])?;
+                let (val, val_lt, val_ty_opt) = self.emit_operand(&args[1])?;
+                let val_ty = val_ty_opt
+                    .ok_or_else(|| BodyEmitError::new("ScopeTryPlace missing value type"))?;
+                let hdr = self.fresh();
+                let _ = writeln!(self.out, "  {hdr} = load ptr, ptr {aref}");
+                let (sz, al) = if val_lt == "void" {
+                    ("0".to_string(), "1".to_string())
+                } else {
+                    let st = llvm_storage_ty(self.tys(), val_ty)?;
+                    let sz_p = self.fresh();
+                    let sz_i = self.fresh();
+                    let al_p = self.fresh();
+                    let al_i = self.fresh();
+                    let _ = writeln!(self.out, "  {sz_p} = getelementptr {st}, ptr null, i32 1");
+                    let _ = writeln!(self.out, "  {sz_i} = ptrtoint ptr {sz_p} to i64");
+                    let _ = writeln!(
+                        self.out,
+                        "  {al_p} = getelementptr {{ i8, {st} }}, ptr null, i32 0, i32 1"
+                    );
+                    let _ = writeln!(self.out, "  {al_i} = ptrtoint ptr {al_p} to i64");
+                    (sz_i, al_i)
+                };
+                let d_llvm = llvm_storage_ty(self.tys(), d_ty)?;
+                let err_ty = match self.tys().get(d_ty) {
+                    Some(TyKind::ErrorUnion { err, .. }) => *err,
+                    _ => return Err(BodyEmitError::new("ScopeTryPlace dest not ErrorUnion")),
+                };
+                let err_llvm = llvm_storage_ty(self.tys(), err_ty)?;
+                let needs_drop = self.tys().needs_cleanup(val_ty, &ParamEnv::default());
+                let tid = self.tmp;
+                self.tmp += 1;
+                let l_ok = format!("stp_ok_{tid}");
+                let l_err = format!("stp_err_{tid}");
+                let l_done = format!("stp_done_{tid}");
+                match addr {
+                    ScopeAddr::Native => {
+                        let slot = self.fresh();
+                        let ok = self.fresh();
+                        let _ = writeln!(
+                            self.out,
+                            "  {slot} = call ptr @__zil_scope_arena_alloc(ptr {hdr}, i64 {sz}, i64 {al})"
+                        );
+                        let _ = writeln!(self.out, "  {ok} = icmp ne ptr {slot}, null");
+                        let _ = writeln!(self.out, "  br i1 {ok}, label %{l_ok}, label %{l_err}");
+                        let _ = writeln!(self.out, "{l_ok}:");
+                        if needs_drop {
+                            let dtor_sym = self.use_slot_dtor(val_ty);
+                            let dok = self.fresh();
+                            let l_dok = format!("stp_dok_{tid}");
+                            let _ = writeln!(
+                                self.out,
+                                "  {dok} = call i1 @__zil_scope_arena_push_dtor(ptr {hdr}, ptr @{dtor_sym}, ptr {slot})"
+                            );
+                            let _ =
+                                writeln!(self.out, "  br i1 {dok}, label %{l_dok}, label %{l_err}");
+                            let _ = writeln!(self.out, "{l_dok}:");
+                        }
+                        if val_lt != "void" {
+                            let _ = writeln!(self.out, "  store {val_lt} {val}, ptr {slot}");
+                        }
+                        let tag_p = self.fresh();
+                        let ok_p = self.fresh();
+                        let _ = writeln!(
+                            self.out,
+                            "  {tag_p} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 0"
+                        );
+                        let _ = writeln!(self.out, "  store i1 1, ptr {tag_p}");
+                        let _ = writeln!(
+                            self.out,
+                            "  {ok_p} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 1"
+                        );
+                        let _ = writeln!(self.out, "  store ptr {slot}, ptr {ok_p}");
+                        let _ = writeln!(self.out, "  br label %{l_done}");
+                    }
+                    ScopeAddr::U32 | ScopeAddr::U16 => {
+                        let off_lt = if addr == ScopeAddr::U32 { "i32" } else { "i16" };
+                        let off64 = self.fresh();
+                        let ok = self.fresh();
+                        let _ = writeln!(
+                            self.out,
+                            "  {off64} = call i64 @__zil_compact_arena_alloc(ptr {hdr}, i64 {sz}, i64 {al})"
+                        );
+                        let _ = writeln!(self.out, "  {ok} = icmp ne i64 {off64}, 0");
+                        let _ = writeln!(self.out, "  br i1 {ok}, label %{l_ok}, label %{l_err}");
+                        let _ = writeln!(self.out, "{l_ok}:");
+                        let base = self.fresh();
+                        let slot = self.fresh();
+                        let _ = writeln!(self.out, "  {base} = load ptr, ptr {hdr}");
+                        let _ = writeln!(
+                            self.out,
+                            "  {slot} = getelementptr inbounds i8, ptr {base}, i64 {off64}"
+                        );
+                        if needs_drop {
+                            let dtor_sym = self.use_slot_dtor(val_ty);
+                            let dok = self.fresh();
+                            let l_dok = format!("stp_dok_{tid}");
+                            let _ = writeln!(
+                                self.out,
+                                "  {dok} = call i1 @__zil_compact_arena_push_dtor(ptr {hdr}, ptr @{dtor_sym}, ptr {slot})"
+                            );
+                            let _ =
+                                writeln!(self.out, "  br i1 {dok}, label %{l_dok}, label %{l_err}");
+                            let _ = writeln!(self.out, "{l_dok}:");
+                        }
+                        if val_lt != "void" {
+                            let _ = writeln!(self.out, "  store {val_lt} {val}, ptr {slot}");
+                        }
+                        let tag_p = self.fresh();
+                        let ok_p = self.fresh();
+                        let off_tr = self.fresh();
+                        let _ = writeln!(
+                            self.out,
+                            "  {tag_p} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 0"
+                        );
+                        let _ = writeln!(self.out, "  store i1 1, ptr {tag_p}");
+                        let _ = writeln!(
+                            self.out,
+                            "  {ok_p} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 1"
+                        );
+                        let _ = writeln!(self.out, "  {off_tr} = trunc i64 {off64} to {off_lt}");
+                        let _ = writeln!(self.out, "  store {off_lt} {off_tr}, ptr {ok_p}");
+                        let _ = writeln!(self.out, "  br label %{l_done}");
+                    }
+                }
+                let _ = writeln!(self.out, "{l_err}:");
+                let etag_p = self.fresh();
+                let err_p = self.fresh();
+                let ef_p = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {etag_p} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 0"
+                );
+                let _ = writeln!(self.out, "  store i1 0, ptr {etag_p}");
+                let _ = writeln!(
+                    self.out,
+                    "  {err_p} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 2"
+                );
+                let _ = writeln!(
+                    self.out,
+                    "  {ef_p} = getelementptr inbounds {err_llvm}, ptr {err_p}, i32 0, i32 0"
+                );
+                if val_lt == "void" {
+                    let _ = writeln!(self.out, "  store i8 0, ptr {ef_p}");
+                } else {
+                    let _ = writeln!(self.out, "  store {val_lt} {val}, ptr {ef_p}");
+                }
+                let _ = writeln!(self.out, "  br label %{l_done}");
+                let _ = writeln!(self.out, "{l_done}:");
+                Ok(())
+            }
+            IntrinsicOp::PoolNew => {
+                let elem_ty = match self.tys().get(d_ty) {
+                    Some(TyKind::Opaque(OpaqueTy::Pool { element })) => *element,
+                    _ => return Err(BodyEmitError::new("PoolNew dest is not Pool<T>")),
+                };
+                let elem_st = llvm_storage_ty(self.tys(), elem_ty)?;
+                let sz_p = self.fresh();
+                let sz_i = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {sz_p} = getelementptr {elem_st}, ptr null, i32 1"
+                );
+                let _ = writeln!(self.out, "  {sz_i} = ptrtoint ptr {sz_p} to i64");
+                let dtor_arg = if self.tys().needs_cleanup(elem_ty, &ParamEnv::default()) {
+                    format!("@{}", self.use_slot_dtor(elem_ty))
+                } else {
+                    "null".to_string()
+                };
+                let hdr = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {hdr} = call ptr @__zil_pool_new(i64 {sz_i}, ptr {dtor_arg})"
+                );
+                let _ = writeln!(self.out, "  store ptr {hdr}, ptr {d_ptr}");
+                Ok(())
+            }
+            IntrinsicOp::PoolPut => {
+                let (pref, _, _) = self.emit_operand(&args[0])?;
+                let (val, val_lt, _) = self.emit_operand(&args[1])?;
+                let hdr = self.fresh();
+                let _ = writeln!(self.out, "  {hdr} = load ptr, ptr {pref}");
+                let key_slot = self.alloc_entry("i64");
+                let slot = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {slot} = call ptr @__zil_pool_alloc_slot(ptr {hdr}, ptr {key_slot})"
+                );
+                if val_lt != "void" {
+                    let _ = writeln!(self.out, "  store {val_lt} {val}, ptr {slot}");
+                }
+                let key = self.fresh();
+                let _ = writeln!(self.out, "  {key} = load i64, ptr {key_slot}");
+                let _ = writeln!(self.out, "  store i64 {key}, ptr {d_ptr}");
+                Ok(())
+            }
+            IntrinsicOp::PoolGet { .. } => {
+                let (pref, _, _) = self.emit_operand(&args[0])?;
+                let (key, _, _) = self.emit_operand(&args[1])?;
+                let hdr = self.fresh();
+                let _ = writeln!(self.out, "  {hdr} = load ptr, ptr {pref}");
+                let slot = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {slot} = call ptr @__zil_pool_lookup(ptr {hdr}, i64 {key})"
+                );
+                let d_llvm = llvm_storage_ty(self.tys(), d_ty)?;
+                let is_some = self.fresh();
+                let _ = writeln!(self.out, "  {is_some} = icmp ne ptr {slot}, null");
+                let tid = self.tmp;
+                self.tmp += 1;
+                let l_some = format!("pg_some_{tid}");
+                let l_none = format!("pg_none_{tid}");
+                let l_done = format!("pg_done_{tid}");
+                let _ = writeln!(
+                    self.out,
+                    "  br i1 {is_some}, label %{l_some}, label %{l_none}"
+                );
+                let _ = writeln!(self.out, "{l_some}:");
+                let tag1 = self.fresh();
+                let pay1 = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {tag1} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 0"
+                );
+                let _ = writeln!(self.out, "  store i32 1, ptr {tag1}");
+                let _ = writeln!(
+                    self.out,
+                    "  {pay1} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 2, i32 0"
+                );
+                let _ = writeln!(self.out, "  store ptr {slot}, ptr {pay1}");
+                let _ = writeln!(self.out, "  br label %{l_done}");
+                let _ = writeln!(self.out, "{l_none}:");
+                let tag0 = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {tag0} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 0"
+                );
+                let _ = writeln!(self.out, "  store i32 0, ptr {tag0}");
+                let _ = writeln!(self.out, "  br label %{l_done}");
+                let _ = writeln!(self.out, "{l_done}:");
+                Ok(())
+            }
+            IntrinsicOp::PoolRemove => {
+                let (pref, _, pref_ty) = self.emit_operand(&args[0])?;
+                let (key, _, _) = self.emit_operand(&args[1])?;
+                let elem_ty = pref_ty
+                    .and_then(|t| match self.tys().get(t) {
+                        Some(TyKind::Ref { pointee, .. }) => match self.tys().get(*pointee) {
+                            Some(TyKind::Opaque(OpaqueTy::Pool { element })) => Some(*element),
+                            _ => None,
+                        },
+                        _ => None,
+                    })
+                    .ok_or_else(|| BodyEmitError::new("PoolRemove arg0 is not &mut Pool<T>"))?;
+                let hdr = self.fresh();
+                let _ = writeln!(self.out, "  {hdr} = load ptr, ptr {pref}");
+                let slot = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {slot} = call ptr @__zil_pool_remove(ptr {hdr}, i64 {key})"
+                );
+                let is_some = self.fresh();
+                let _ = writeln!(self.out, "  {is_some} = icmp ne ptr {slot}, null");
+                let tid = self.tmp;
+                self.tmp += 1;
+                let l_some = format!("pr_some_{tid}");
+                let l_none = format!("pr_none_{tid}");
+                let l_done = format!("pr_done_{tid}");
+                let _ = writeln!(
+                    self.out,
+                    "  br i1 {is_some}, label %{l_some}, label %{l_none}"
+                );
+                let niche = if let Some(TyKind::Adt { adt, args: d_args }) = self.tys().get(d_ty) {
+                    niche_zero_option(self.tys(), *adt, *d_args)
+                } else {
+                    None
+                };
+                if let Some((_, lt, zero)) = niche {
+                    let _ = writeln!(self.out, "{l_some}:");
+                    let v = self.fresh();
+                    let _ = writeln!(self.out, "  {v} = load {lt}, ptr {slot}");
+                    let _ = writeln!(self.out, "  store {lt} {v}, ptr {d_ptr}");
+                    let _ = writeln!(self.out, "  br label %{l_done}");
+                    let _ = writeln!(self.out, "{l_none}:");
+                    let _ = writeln!(self.out, "  store {lt} {zero}, ptr {d_ptr}");
+                    let _ = writeln!(self.out, "  br label %{l_done}");
+                } else {
+                    let d_llvm = llvm_storage_ty(self.tys(), d_ty)?;
+                    let elem_lt = llvm_ty(self.tys(), elem_ty)?;
+                    let _ = writeln!(self.out, "{l_some}:");
+                    let tag1 = self.fresh();
+                    let _ = writeln!(
+                        self.out,
+                        "  {tag1} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 0"
+                    );
+                    let _ = writeln!(self.out, "  store i32 1, ptr {tag1}");
+                    if elem_lt != "void" {
+                        let v = self.fresh();
+                        let pay1 = self.fresh();
+                        let _ = writeln!(self.out, "  {v} = load {elem_lt}, ptr {slot}");
+                        let _ = writeln!(
+                            self.out,
+                            "  {pay1} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 2, i32 0"
+                        );
+                        let _ = writeln!(self.out, "  store {elem_lt} {v}, ptr {pay1}");
+                    }
+                    let _ = writeln!(self.out, "  br label %{l_done}");
+                    let _ = writeln!(self.out, "{l_none}:");
+                    let tag0 = self.fresh();
+                    let _ = writeln!(
+                        self.out,
+                        "  {tag0} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 0"
+                    );
+                    let _ = writeln!(self.out, "  store i32 0, ptr {tag0}");
+                    let _ = writeln!(self.out, "  br label %{l_done}");
+                }
+                let _ = writeln!(self.out, "{l_done}:");
+                Ok(())
+            }
+            IntrinsicOp::PoolLen => {
+                let (pref, _, _) = self.emit_operand(&args[0])?;
+                let hdr = self.fresh();
+                let _ = writeln!(self.out, "  {hdr} = load ptr, ptr {pref}");
+                let len = self.fresh();
+                let _ = writeln!(self.out, "  {len} = call i64 @__zil_pool_len(ptr {hdr})");
+                let _ = writeln!(self.out, "  store i64 {len}, ptr {d_ptr}");
+                Ok(())
+            }
             IntrinsicOp::ManagedCreate => {
                 // Initialize inline resource payload directly in `d_ptr` with zero heap allocation.
                 let Some(TyKind::Managed(inner)) = self.tys().get(d_ty) else {
@@ -6231,6 +7495,64 @@ fn emit_dyn_vtables(
     Ok(())
 }
 
+fn emit_slot_dtors(
+    module: &Module,
+    cfg: FnEmitConfig<'_>,
+    refs: &mut UnitRefs,
+    out: &mut String,
+) -> Result<(), BodyEmitError> {
+    let empty_body = Body {
+        locals: Vec::new(),
+        blocks: Vec::new(),
+        param_count: 0,
+        result: TyId(0),
+        captures: Vec::new(),
+        closure: None,
+        drop_flags: Vec::new(),
+        param_env: ParamEnv::default(),
+    };
+    let mut emitted = std::collections::BTreeSet::<TyId>::new();
+    let mut cursor = 0usize;
+    while cursor < refs.slot_dtors.len() {
+        let tid = refs.slot_dtors[cursor];
+        cursor += 1;
+        if !emitted.insert(tid) {
+            continue;
+        }
+        let sym = format!("__zil_slot_dtor_{}", tid.0);
+        let mut entry_allocas = String::new();
+        let mut body_out = String::new();
+        let extra_defs = {
+            let mut emitter = FnEmitter {
+                module,
+                fn_id: FnId(0),
+                body: &empty_body,
+                is_windows: cfg.is_windows,
+                emit_cancel_clear: false,
+                syms: cfg.syms,
+                static_syms: cfg.static_syms,
+                refs,
+                out: &mut body_out,
+                entry_allocas: Some(&mut entry_allocas),
+                extra_defs: String::new(),
+                tmp: 0,
+            };
+            emitter.emit_drop_ptr("%data", tid)?;
+            emitter.extra_defs
+        };
+        let _ = writeln!(out, "define internal void @{sym}(ptr %data) {{");
+        let _ = writeln!(out, "entry:");
+        out.push_str(&entry_allocas);
+        out.push_str(&body_out);
+        let _ = writeln!(out, "  ret void");
+        let _ = writeln!(out, "}}\n");
+        if !extra_defs.is_empty() {
+            out.push_str(&extra_defs);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) struct CodegenReachability {
     pub(crate) fns: Vec<bool>,
     pub(crate) dyn_impls: Vec<bool>,
@@ -6238,19 +7560,74 @@ pub(crate) struct CodegenReachability {
     pub(crate) uses_regs: bool,
     pub(crate) uses_aregs: bool,
     pub(crate) uses_bytes_grow: bool,
+    pub(crate) uses_scope_arena: bool,
+    pub(crate) uses_compact_arena: bool,
+    pub(crate) uses_pool: bool,
 }
 
 impl CodegenReachability {
     fn all(module: &Module) -> Self {
         let mut uses_bytes_grow = false;
+        let mut uses_scope_arena = false;
+        let mut uses_compact_arena = false;
+        let mut uses_pool = false;
         for f in &module.functions {
             for b in &f.body.blocks {
                 if let Terminator::Call {
-                    callee: Callee::Intrinsic(IntrinsicOp::ByteBufferPush),
+                    callee: Callee::Intrinsic(op),
                     ..
                 } = &b.terminator
                 {
-                    uses_bytes_grow = true;
+                    if matches!(op, IntrinsicOp::ByteBufferPush) {
+                        uses_bytes_grow = true;
+                    } else if matches!(
+                        op,
+                        IntrinsicOp::ScopeArenaNew {
+                            addr: ScopeAddr::Native,
+                        } | IntrinsicOp::ScopePlace {
+                            addr: ScopeAddr::Native,
+                        } | IntrinsicOp::ScopeTryPlace {
+                            addr: ScopeAddr::Native,
+                        }
+                    ) {
+                        uses_scope_arena = true;
+                    } else if matches!(
+                        op,
+                        IntrinsicOp::ScopeArenaNew {
+                            addr: ScopeAddr::U32 | ScopeAddr::U16,
+                        } | IntrinsicOp::ScopePlace {
+                            addr: ScopeAddr::U32 | ScopeAddr::U16,
+                        } | IntrinsicOp::ScopeTryPlace {
+                            addr: ScopeAddr::U32 | ScopeAddr::U16,
+                        }
+                    ) {
+                        uses_compact_arena = true;
+                    } else if matches!(op, IntrinsicOp::ScopeArenaReset) {
+                        uses_scope_arena = true;
+                        uses_compact_arena = true;
+                    } else if matches!(
+                        op,
+                        IntrinsicOp::PoolNew
+                            | IntrinsicOp::PoolPut
+                            | IntrinsicOp::PoolGet { .. }
+                            | IntrinsicOp::PoolRemove
+                            | IntrinsicOp::PoolLen
+                    ) {
+                        uses_pool = true;
+                    }
+                }
+            }
+            for l in &f.body.locals {
+                if let Some(TyKind::Opaque(OpaqueTy::ScopeArena { addr })) = module.tys.get(l.ty) {
+                    match addr {
+                        ScopeAddr::Native => uses_scope_arena = true,
+                        ScopeAddr::U32 | ScopeAddr::U16 => uses_compact_arena = true,
+                    }
+                } else if matches!(
+                    module.tys.get(l.ty),
+                    Some(TyKind::Opaque(OpaqueTy::Pool { .. }))
+                ) {
+                    uses_pool = true;
                 }
             }
         }
@@ -6261,6 +7638,9 @@ impl CodegenReachability {
             uses_regs: true,
             uses_aregs: true,
             uses_bytes_grow,
+            uses_scope_arena,
+            uses_compact_arena,
+            uses_pool,
         }
     }
 }
@@ -6283,6 +7663,9 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
         uses_regs: false,
         uses_aregs: false,
         uses_bytes_grow: false,
+        uses_scope_arena: false,
+        uses_compact_arena: false,
+        uses_pool: false,
     };
     let mut visited_tys = std::collections::HashSet::<TyId>::new();
     let mut fn_queue = std::collections::VecDeque::<FnId>::new();
@@ -6407,6 +7790,39 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                             | IntrinsicOp::AsyncRegistrationFinishDestroy => {
                                 reach.uses_aregs = true;
                             }
+                            IntrinsicOp::ScopeArenaNew {
+                                addr: ScopeAddr::Native,
+                            }
+                            | IntrinsicOp::ScopePlace {
+                                addr: ScopeAddr::Native,
+                            }
+                            | IntrinsicOp::ScopeTryPlace {
+                                addr: ScopeAddr::Native,
+                            } => {
+                                reach.uses_scope_arena = true;
+                            }
+                            IntrinsicOp::ScopeArenaNew {
+                                addr: ScopeAddr::U32 | ScopeAddr::U16,
+                            }
+                            | IntrinsicOp::ScopePlace {
+                                addr: ScopeAddr::U32 | ScopeAddr::U16,
+                            }
+                            | IntrinsicOp::ScopeTryPlace {
+                                addr: ScopeAddr::U32 | ScopeAddr::U16,
+                            } => {
+                                reach.uses_compact_arena = true;
+                            }
+                            IntrinsicOp::ScopeArenaReset => {
+                                reach.uses_scope_arena = true;
+                                reach.uses_compact_arena = true;
+                            }
+                            IntrinsicOp::PoolNew
+                            | IntrinsicOp::PoolPut
+                            | IntrinsicOp::PoolGet { .. }
+                            | IntrinsicOp::PoolRemove
+                            | IntrinsicOp::PoolLen => {
+                                reach.uses_pool = true;
+                            }
                             IntrinsicOp::StoreNew
                             | IntrinsicOp::StoreReserve
                             | IntrinsicOp::StorePush
@@ -6516,6 +7932,9 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                 | TyKind::Ref {
                     pointee: element, ..
                 }
+                | TyKind::ScopePtr {
+                    pointee: element, ..
+                }
                 | TyKind::RawPtr {
                     pointee: element, ..
                 }
@@ -6549,6 +7968,14 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                         reach.uses_aregs = true;
                         enqueue_ty(*environment, &mut visited_tys, &mut ty_queue);
                     }
+                    OpaqueTy::ScopeArena { addr } => match addr {
+                        ScopeAddr::Native => reach.uses_scope_arena = true,
+                        ScopeAddr::U32 | ScopeAddr::U16 => reach.uses_compact_arena = true,
+                    },
+                    OpaqueTy::Pool { element: elem } => {
+                        reach.uses_pool = true;
+                        enqueue_ty(*elem, &mut visited_tys, &mut ty_queue);
+                    }
                     OpaqueTy::OwnedStore { element: elem }
                     | OpaqueTy::Mutex { payload: elem }
                     | OpaqueTy::MutexGuard { payload: elem, .. } => {
@@ -6564,7 +7991,8 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                     | OpaqueTy::ForeignHandle
                     | OpaqueTy::CWideString
                     | OpaqueTy::CVoid
-                    | OpaqueTy::SyncCell(_) => {}
+                    | OpaqueTy::SyncCell(_)
+                    | OpaqueTy::PoolKey { .. } => {}
                 },
                 TyKind::Unit
                 | TyKind::Bool

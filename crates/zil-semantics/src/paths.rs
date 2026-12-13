@@ -37,7 +37,10 @@ pub fn tracked_len(place: &Place) -> usize {
         .projections
         .iter()
         .position(|p| match p {
-            Projection::Deref | Projection::Index(_) | Projection::ConstIndex(_) => true,
+            Projection::Deref
+            | Projection::CompactDeref(_)
+            | Projection::Index(_)
+            | Projection::ConstIndex(_) => true,
             Projection::Field(_) | Projection::TupleField(_) | Projection::ErrorArm(_) => false,
         })
         .unwrap_or(place.projections.len())

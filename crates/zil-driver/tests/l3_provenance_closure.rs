@@ -90,6 +90,7 @@ fn build_task_provenance_module(
         type_params: 0,
         region_params: 0,
         user_drop: false,
+        scope_addr: None,
         variants: vec![VariantDef {
             name: "OutOfMemory".into(),
             fields: Vec::new(),
@@ -115,6 +116,7 @@ fn build_task_provenance_module(
         type_params: 0,
         region_params: 0,
         user_drop: false,
+        scope_addr: None,
         variants: vec![
             VariantDef {
                 name: "Failed".into(),

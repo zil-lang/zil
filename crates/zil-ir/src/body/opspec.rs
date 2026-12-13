@@ -191,6 +191,13 @@ fn push_place<'a>(
             role: OperandRole::Index,
         });
     }
+    for base in place.compact_base_locals() {
+        out.push(Access {
+            place: Cow::Owned(Place::local(base)),
+            access: PlaceAccess::InspectLen,
+            role: OperandRole::Index,
+        });
+    }
     out.push(Access {
         place: Cow::Borrowed(place),
         access,
@@ -737,8 +744,12 @@ pub fn rvalue_ty(rvalue: &Rvalue, cx: &ConstraintCx<'_>) -> Result<TyId, Constra
                             | TyKind::Float(_)
                             | TyKind::Bool
                             | TyKind::Unit
+                            | TyKind::ScopePtr { .. }
                             | TyKind::RawPtr { .. }
-                            | TyKind::Opaque(super::ty::OpaqueTy::ForeignHandle)
+                            | TyKind::Opaque(
+                                super::ty::OpaqueTy::ForeignHandle
+                                    | super::ty::OpaqueTy::PoolKey { .. }
+                            )
                     )
                 }
                 BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
@@ -953,7 +964,10 @@ pub fn check_access(access: &Access<'_>, cx: &ConstraintCx<'_>) -> Result<(), Co
         PlaceRoot::Local(_) => None,
     };
     let indirect = place.projections.iter().any(|p| match p {
-        Projection::Deref | Projection::Index(_) | Projection::ConstIndex(_) => true,
+        Projection::Deref
+        | Projection::CompactDeref(_)
+        | Projection::Index(_)
+        | Projection::ConstIndex(_) => true,
         Projection::Field(_) | Projection::TupleField(_) | Projection::ErrorArm(_) => false,
     });
     let through_shared = typing.derefs.contains(&DerefBase::SharedRef)
@@ -1212,7 +1226,7 @@ fn c_abi_value(tys: &super::ty::TyTable, ty: TyId) -> bool {
                 Some(TyKind::Opaque(super::ty::OpaqueTy::CVoid))
             ) || c_abi_pointee(tys, *pointee)
         }
-        Some(TyKind::Adt { adt, args }) if *adt == super::AdtId(0) => tys
+        Some(TyKind::Adt { adt, args }) if tys.is_option_adt(*adt) => tys
             .get_args(*args)
             .and_then(|a| a.tys.first().copied())
             .is_some_and(|inner| {
@@ -1356,6 +1370,7 @@ fn callee_sig(
                 | TyKind::Tuple(_)
                 | TyKind::Array { .. }
                 | TyKind::Slice(_)
+                | TyKind::ScopePtr { .. }
                 | TyKind::RawPtr { .. }
                 | TyKind::Managed(_)
                 | TyKind::Desc(_)
@@ -2421,6 +2436,240 @@ fn intrinsic_sig(
             }
             Ok((found.to_vec(), dest_ty))
         }
+        IntrinsicOp::ScopeArenaNew { addr } => {
+            let usize_ty = cx.lookup(TyKind::Int(IntTy::Usize))?;
+            let [cap_ty] = found else {
+                return Err(bad("scope.arena_new takes one capacity (usize) argument"));
+            };
+            if *cap_ty != usize_ty {
+                return Err(bad("scope.arena_new capacity must be usize"));
+            }
+            let out_ty = cx.lookup(TyKind::Opaque(OpaqueTy::ScopeArena { addr }))?;
+            Ok((vec![usize_ty], out_ty))
+        }
+        IntrinsicOp::ScopeArenaReset => {
+            let [arena_ref_ty] = found else {
+                return Err(bad("scope.arena_reset takes one &mut ScopeArena argument"));
+            };
+            let ok = matches!(
+                tys.get(*arena_ref_ty),
+                Some(TyKind::Ref {
+                    mutability: Mutability::Exclusive,
+                    pointee,
+                    ..
+                }) if matches!(tys.get(*pointee), Some(TyKind::Opaque(OpaqueTy::ScopeArena { .. })))
+            );
+            if !ok {
+                return Err(bad("scope.arena_reset requires &mut ScopeArena"));
+            }
+            Ok((vec![*arena_ref_ty], cx.lookup(TyKind::Unit)?))
+        }
+        IntrinsicOp::ScopePlace { addr } => {
+            let [arena_ref_ty, val_ty] = found else {
+                return Err(bad("scope.place takes (&mut ScopeArena, value)"));
+            };
+            let arena_ok = matches!(
+                tys.get(*arena_ref_ty),
+                Some(TyKind::Ref {
+                    mutability: Mutability::Exclusive,
+                    pointee,
+                    ..
+                }) if matches!(
+                    tys.get(*pointee),
+                    Some(TyKind::Opaque(OpaqueTy::ScopeArena { addr: a })) if *a == addr
+                )
+            );
+            if !arena_ok {
+                return Err(bad("scope.place arena argument addressing mismatch"));
+            }
+            let dest_ok = matches!(
+                tys.get(dest_ty),
+                Some(TyKind::ScopePtr { addr: da, pointee, .. })
+                    if *da == addr && tys.same_erased_region(*pointee, *val_ty)
+            );
+            if !dest_ok {
+                return Err(bad(
+                    "scope.place destination must be T@p matching value and addressing mode",
+                ));
+            }
+            Ok((vec![*arena_ref_ty, *val_ty], dest_ty))
+        }
+        IntrinsicOp::ScopeTryPlace { addr } => {
+            let [arena_ref_ty, val_ty] = found else {
+                return Err(bad("scope.try_place takes (&mut ScopeArena, value)"));
+            };
+            let arena_ok = matches!(
+                tys.get(*arena_ref_ty),
+                Some(TyKind::Ref {
+                    mutability: Mutability::Exclusive,
+                    pointee,
+                    ..
+                }) if matches!(
+                    tys.get(*pointee),
+                    Some(TyKind::Opaque(OpaqueTy::ScopeArena { addr: a })) if *a == addr
+                )
+            );
+            if !arena_ok {
+                return Err(bad("scope.try_place arena argument addressing mismatch"));
+            }
+            let dest_ok = match tys.get(dest_ty) {
+                Some(TyKind::ErrorUnion { ok, err }) => {
+                    let ok_matches = matches!(
+                        tys.get(*ok),
+                        Some(TyKind::ScopePtr { addr: da, pointee, .. })
+                            if *da == addr && tys.same_erased_region(*pointee, *val_ty)
+                    );
+                    let err_matches = match tys.get(*err) {
+                        Some(TyKind::Adt { adt, args }) => tys.get_adt(*adt).is_some_and(|def| {
+                            def.variants.len() == 1
+                                && def.variants[0].fields.len() == 1
+                                && tys
+                                    .field_ty(*adt, super::VariantIdx(0), super::FieldIdx(0), *args)
+                                    .is_some_and(|ft| tys.same_erased_region(ft, *val_ty))
+                        }),
+                        _ => false,
+                    };
+                    ok_matches && err_matches
+                }
+                _ => false,
+            };
+            if !dest_ok {
+                return Err(bad("scope.try_place destination must be T@p!AllocError<T>"));
+            }
+            Ok((vec![*arena_ref_ty, *val_ty], dest_ty))
+        }
+        IntrinsicOp::PoolNew => {
+            if !found.is_empty() {
+                return Err(bad("pool.new takes no arguments"));
+            }
+            if !matches!(
+                tys.get(dest_ty),
+                Some(TyKind::Opaque(OpaqueTy::Pool { .. }))
+            ) {
+                return Err(bad("pool.new destination must be Pool<T>"));
+            }
+            Ok((Vec::new(), dest_ty))
+        }
+        IntrinsicOp::PoolPut => {
+            let [pool_ref_ty, val_ty] = found else {
+                return Err(bad("pool.put takes (&mut Pool<T>, value)"));
+            };
+            let elem = match tys.get(*pool_ref_ty) {
+                Some(TyKind::Ref {
+                    mutability: Mutability::Exclusive,
+                    pointee,
+                    ..
+                }) => match tys.get(*pointee) {
+                    Some(TyKind::Opaque(OpaqueTy::Pool { element })) => *element,
+                    _ => return Err(bad("pool.put requires &mut Pool<T>")),
+                },
+                _ => return Err(bad("pool.put requires &mut Pool<T>")),
+            };
+            if !tys.same_erased_region(elem, *val_ty) {
+                return Err(bad("pool.put value type does not match Pool<T> element"));
+            }
+            if !matches!(
+                tys.get(dest_ty),
+                Some(TyKind::Opaque(OpaqueTy::PoolKey { .. }))
+            ) {
+                return Err(bad("pool.put destination must be Key<@p>"));
+            }
+            Ok((vec![*pool_ref_ty, *val_ty], dest_ty))
+        }
+        IntrinsicOp::PoolGet { mutability } => {
+            let [pool_ref_ty, key_ty] = found else {
+                return Err(bad("pool.get takes (&Pool<T>, Key<@p>)"));
+            };
+            let elem = match tys.get(*pool_ref_ty) {
+                Some(TyKind::Ref {
+                    mutability: m,
+                    pointee,
+                    ..
+                }) if (mutability == Mutability::Shared || *m == Mutability::Exclusive) => {
+                    match tys.get(*pointee) {
+                        Some(TyKind::Opaque(OpaqueTy::Pool { element })) => *element,
+                        _ => return Err(bad("pool.get requires &Pool<T> or &mut Pool<T>")),
+                    }
+                }
+                _ => return Err(bad("pool.get requires &Pool<T> or &mut Pool<T>")),
+            };
+            if !matches!(
+                tys.get(*key_ty),
+                Some(TyKind::Opaque(OpaqueTy::PoolKey { .. }))
+            ) {
+                return Err(bad("pool.get key must be Key<@p>"));
+            }
+            let dest_ok = match tys.get(dest_ty) {
+                Some(TyKind::Adt { adt, args }) if tys.is_option_adt(*adt) => tys
+                    .get_args(*args)
+                    .and_then(|ga| ga.tys.first().copied())
+                    .is_some_and(|inner| {
+                        matches!(
+                            tys.get(inner),
+                            Some(TyKind::Ref {
+                                mutability: dm,
+                                pointee,
+                                ..
+                            }) if *dm == mutability && tys.same_erased_region(*pointee, elem)
+                        )
+                    }),
+                _ => false,
+            };
+            if !dest_ok {
+                return Err(bad(
+                    "pool.get destination must be Option<&T> / Option<&mut T>",
+                ));
+            }
+            Ok((vec![*pool_ref_ty, *key_ty], dest_ty))
+        }
+        IntrinsicOp::PoolRemove => {
+            let [pool_ref_ty, key_ty] = found else {
+                return Err(bad("pool.remove takes (&mut Pool<T>, Key<@p>)"));
+            };
+            let elem = match tys.get(*pool_ref_ty) {
+                Some(TyKind::Ref {
+                    mutability: Mutability::Exclusive,
+                    pointee,
+                    ..
+                }) => match tys.get(*pointee) {
+                    Some(TyKind::Opaque(OpaqueTy::Pool { element })) => *element,
+                    _ => return Err(bad("pool.remove requires &mut Pool<T>")),
+                },
+                _ => return Err(bad("pool.remove requires &mut Pool<T>")),
+            };
+            if !matches!(
+                tys.get(*key_ty),
+                Some(TyKind::Opaque(OpaqueTy::PoolKey { .. }))
+            ) {
+                return Err(bad("pool.remove key must be Key<@p>"));
+            }
+            let dest_ok = match tys.get(dest_ty) {
+                Some(TyKind::Adt { adt, args }) if tys.is_option_adt(*adt) => tys
+                    .get_args(*args)
+                    .and_then(|ga| ga.tys.first().copied())
+                    .is_some_and(|inner| tys.same_erased_region(inner, elem)),
+                _ => false,
+            };
+            if !dest_ok {
+                return Err(bad("pool.remove destination must be Option<T>"));
+            }
+            Ok((vec![*pool_ref_ty, *key_ty], dest_ty))
+        }
+        IntrinsicOp::PoolLen => {
+            let [pool_ref_ty] = found else {
+                return Err(bad("pool.len takes (&Pool<T>)"));
+            };
+            let ok = matches!(
+                tys.get(*pool_ref_ty),
+                Some(TyKind::Ref { pointee, .. })
+                    if matches!(tys.get(*pointee), Some(TyKind::Opaque(OpaqueTy::Pool { .. })))
+            );
+            if !ok {
+                return Err(bad("pool.len requires &Pool<T>"));
+            }
+            let usize_ty = cx.lookup(TyKind::Int(IntTy::Usize))?;
+            Ok((vec![*pool_ref_ty], usize_ty))
+        }
     }
 }
 
@@ -2488,6 +2737,20 @@ pub const fn intrinsic_name(op: IntrinsicOp) -> &'static str {
         IntrinsicOp::SyncCompareExchangeOrdered { .. } => "sync.compare_exchange_ordered",
         IntrinsicOp::CNull => "c_null",
         IntrinsicOp::CCallback => "c_callback",
+        IntrinsicOp::ScopeArenaNew { .. } => "scope.arena_new",
+        IntrinsicOp::ScopeArenaReset => "scope.arena_reset",
+        IntrinsicOp::ScopePlace { .. } => "scope.place",
+        IntrinsicOp::ScopeTryPlace { .. } => "scope.try_place",
+        IntrinsicOp::PoolNew => "pool.new",
+        IntrinsicOp::PoolPut => "pool.put",
+        IntrinsicOp::PoolGet {
+            mutability: Mutability::Shared,
+        } => "pool.get",
+        IntrinsicOp::PoolGet {
+            mutability: Mutability::Exclusive,
+        } => "pool.get_mut",
+        IntrinsicOp::PoolRemove => "pool.remove",
+        IntrinsicOp::PoolLen => "pool.len",
     }
 }
 
@@ -2563,19 +2826,22 @@ fn ty_is_transfer_safe(tys: &super::ty::TyTable, ty: TyId) -> bool {
             | TyKind::Float(_)
             | TyKind::FnPtr { .. } => true,
             TyKind::Ref { .. }
+            | TyKind::ScopePtr { .. }
             | TyKind::RawPtr { .. }
             | TyKind::Desc(_)
             | TyKind::Dyn { .. }
             | TyKind::OwnedDyn { .. } => false,
             TyKind::Param(_) => false,
             TyKind::Opaque(op) => match op {
-                OpaqueTy::ByteBuffer | OpaqueTy::ForeignCallback { .. } | OpaqueTy::SyncCell(_) => {
-                    true
-                }
-                OpaqueTy::OwnedStore { element } | OpaqueTy::Mutex { payload: element } => {
-                    walk(tys, *element, seen)
-                }
+                OpaqueTy::ByteBuffer
+                | OpaqueTy::ForeignCallback { .. }
+                | OpaqueTy::SyncCell(_)
+                | OpaqueTy::ScopeArena { .. } => true,
+                OpaqueTy::OwnedStore { element }
+                | OpaqueTy::Pool { element }
+                | OpaqueTy::Mutex { payload: element } => walk(tys, *element, seen),
                 OpaqueTy::MutexGuard { .. }
+                | OpaqueTy::PoolKey { .. }
                 | OpaqueTy::Task { .. }
                 | OpaqueTy::Registration { .. }
                 | OpaqueTy::AsyncRegistration { .. }

@@ -473,6 +473,7 @@ fn build_raw_pair_field_overwrite_module(mutate_y: bool) -> Module {
             ],
         }],
         user_drop: false,
+        scope_addr: None,
     });
     let empty_args = tys.intern_args(GenericArgs {
         tys: Vec::new(),
@@ -1031,6 +1032,7 @@ fn raw_wire_valid_cert_forged_fnmut_uninit_capture_rejected() {
         region_params: 0,
         kind: AdtKind::Resource,
         user_drop: false,
+        scope_addr: None,
         variants: vec![VariantDef {
             name: "Tok".into(),
             fields: vec![FieldDef {
@@ -1050,6 +1052,7 @@ fn raw_wire_valid_cert_forged_fnmut_uninit_capture_rejected() {
         region_params: 0,
         kind: AdtKind::Record,
         user_drop: false,
+        scope_addr: None,
         variants: vec![VariantDef {
             name: "Holder".into(),
             fields: vec![FieldDef {

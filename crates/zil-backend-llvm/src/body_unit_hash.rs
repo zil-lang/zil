@@ -24,8 +24,8 @@ use zil_ir::body::{
     AdtId, AdtKind, AggregateKind, ArgsId, BinOp, Block, Body, Callee, ClosureCallMode, ClosureId,
     ClosureKind, ConstValue, DynId, FieldRef, FloatTy, FnId, FnRole, FnSig, ForeignId,
     InstructionKind, IntTy, IntrinsicOp, MemoryOrder, Mutability, OpaqueTy, Operand, Place,
-    PlaceRoot, Projection, Region, ResumeMode, Rvalue, ScopeExit, StaticId, SyncCellKind,
-    Terminator, TrapKind, TyId, TyKind, UnOp,
+    PlaceRoot, Projection, Region, ResumeMode, Rvalue, ScopeAddr, ScopeExit, StaticId,
+    SyncCellKind, Terminator, TrapKind, TyId, TyKind, UnOp,
 };
 
 impl<'a> PreparedBodyUnits<'a> {
@@ -75,9 +75,18 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
         self.h.update(s.as_bytes());
     }
 
+    fn hash_scope_addr(&mut self, a: ScopeAddr) {
+        let b = match a {
+            ScopeAddr::Native => 0,
+            ScopeAddr::U32 => 1,
+            ScopeAddr::U16 => 2,
+        };
+        self.tag(&[b]);
+    }
+
     fn hash_unit(&mut self) {
         let is_unit0 = self.unit_idx == 0;
-        self.tag(b"zil-cgu-body-fp-v1\0");
+        self.tag(b"zil-cgu-body-fp-v2\0");
         self.tag(&[
             u8::from(is_unit0),
             u8::from(self.plan.is_windows),
@@ -87,6 +96,9 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
             u8::from(self.plan.reach.uses_regs),
             u8::from(self.plan.reach.uses_aregs),
             u8::from(self.plan.reach.uses_bytes_grow),
+            u8::from(self.plan.reach.uses_scope_arena),
+            u8::from(self.plan.reach.uses_compact_arena),
+            u8::from(self.plan.reach.uses_pool),
         ]);
         self.h.update(&self.plan.header_fp.0);
         if is_unit0 {
@@ -427,6 +439,16 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
                 self.hash_mutability(*mutability);
                 self.hash_ty(*pointee);
             }
+            TyKind::ScopePtr {
+                region,
+                addr,
+                pointee,
+            } => {
+                self.tag(b"TSP");
+                self.hash_region(*region);
+                self.hash_scope_addr(*addr);
+                self.hash_ty(*pointee);
+            }
             TyKind::RawPtr { write, pointee } => {
                 self.tag(b"TRP");
                 self.tag(&[u8::from(*write)]);
@@ -545,6 +567,18 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
                         };
                         self.tag(&[kb]);
                     }
+                    OpaqueTy::ScopeArena { addr } => {
+                        self.tag(b"SA");
+                        self.hash_scope_addr(*addr);
+                    }
+                    OpaqueTy::Pool { element } => {
+                        self.tag(b"PL");
+                        self.hash_ty(*element);
+                    }
+                    OpaqueTy::PoolKey { region } => {
+                        self.tag(b"PK");
+                        self.hash_region(*region);
+                    }
                 }
             }
         }
@@ -592,6 +626,10 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
                     self.u32(i);
                 }
                 Projection::Deref => self.tag(b"PD"),
+                Projection::CompactDeref(l) => {
+                    self.tag(b"PCD");
+                    self.u32(l.0);
+                }
             }
         }
     }
@@ -1068,6 +1106,27 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
                 self.tag(&[50]);
                 self.hash_mutability(mutability);
             }
+            IntrinsicOp::ScopeArenaNew { addr } => {
+                self.tag(&[51]);
+                self.hash_scope_addr(addr);
+            }
+            IntrinsicOp::ScopeArenaReset => self.tag(&[52]),
+            IntrinsicOp::ScopePlace { addr } => {
+                self.tag(&[53]);
+                self.hash_scope_addr(addr);
+            }
+            IntrinsicOp::ScopeTryPlace { addr } => {
+                self.tag(&[54]);
+                self.hash_scope_addr(addr);
+            }
+            IntrinsicOp::PoolNew => self.tag(&[55]),
+            IntrinsicOp::PoolPut => self.tag(&[56]),
+            IntrinsicOp::PoolGet { mutability } => {
+                self.tag(&[57]);
+                self.hash_mutability(mutability);
+            }
+            IntrinsicOp::PoolRemove => self.tag(&[58]),
+            IntrinsicOp::PoolLen => self.tag(&[59]),
         }
     }
 

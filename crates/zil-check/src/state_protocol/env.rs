@@ -444,7 +444,7 @@ impl ProtoState {
             let mut path = prefix.clone();
             for proj in &place.projections {
                 match proj {
-                    Projection::Deref => {}
+                    Projection::Deref | Projection::CompactDeref(_) => {}
                     Projection::Field(f) => path.push(f.field),
                     Projection::Index(_)
                     | Projection::TupleField(_)
@@ -871,8 +871,14 @@ impl EntryCapScan<'_> {
                 );
             }
             TyKind::Opaque(opaque) => match opaque {
-                OpaqueTy::ForeignHandle | OpaqueTy::CVoid | OpaqueTy::ForeignCallback { .. } => {}
-                OpaqueTy::OwnedStore { element } => {
+                OpaqueTy::ForeignHandle
+                | OpaqueTy::CVoid
+                | OpaqueTy::ForeignCallback { .. }
+                | OpaqueTy::PoolKey { .. } => {}
+                OpaqueTy::ScopeArena { .. } => {
+                    out_params.insert((self.param_idx, prefix.clone()));
+                }
+                OpaqueTy::OwnedStore { element } | OpaqueTy::Pool { element } => {
                     out_params.insert((self.param_idx, prefix.clone()));
                     self.scan_container_member(
                         *element,
@@ -928,6 +934,7 @@ impl EntryCapScan<'_> {
             TyKind::Unit
             | TyKind::Bool
             | TyKind::Never
+            | TyKind::ScopePtr { .. }
             | TyKind::RawPtr { .. }
             | TyKind::Int(_)
             | TyKind::Float(_)
@@ -1014,6 +1021,7 @@ pub(super) fn extract_field_proj(place: &Place) -> Vec<FieldIdx> {
         .filter_map(|p| match p {
             Projection::Field(f) => Some(f.field),
             Projection::Deref
+            | Projection::CompactDeref(_)
             | Projection::Index(_)
             | Projection::TupleField(_)
             | Projection::ErrorArm(_)

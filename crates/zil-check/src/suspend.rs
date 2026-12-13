@@ -70,6 +70,7 @@ pub(crate) fn check_suspend_effects(
                 | TyKind::Tuple(_)
                 | TyKind::Array { .. }
                 | TyKind::Slice(_)
+                | TyKind::ScopePtr { .. }
                 | TyKind::RawPtr { .. }
                 | TyKind::Adt { .. }
                 | TyKind::Managed(_)
@@ -141,6 +142,7 @@ pub(crate) fn check_suspend_effects(
             | TyKind::Float(_)
             | TyKind::Never
             | TyKind::Ref { .. }
+            | TyKind::ScopePtr { .. }
             | TyKind::RawPtr { .. }
             | TyKind::Slice(_)
             | TyKind::FnPtr { .. }

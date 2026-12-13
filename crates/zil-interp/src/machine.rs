@@ -263,6 +263,15 @@ fn intrinsic_name(op: IntrinsicOp) -> &'static str {
         IntrinsicOp::SyncCompareExchangeOrdered { .. } => "intrinsic SyncCompareExchangeOrdered",
         IntrinsicOp::CNull => "intrinsic CNull",
         IntrinsicOp::CCallback => "intrinsic CCallback",
+        IntrinsicOp::ScopeArenaNew { .. } => "intrinsic ScopeArenaNew",
+        IntrinsicOp::ScopeArenaReset => "intrinsic ScopeArenaReset",
+        IntrinsicOp::ScopePlace { .. } => "intrinsic ScopePlace",
+        IntrinsicOp::ScopeTryPlace { .. } => "intrinsic ScopeTryPlace",
+        IntrinsicOp::PoolNew => "intrinsic PoolNew",
+        IntrinsicOp::PoolPut => "intrinsic PoolPut",
+        IntrinsicOp::PoolGet { .. } => "intrinsic PoolGet",
+        IntrinsicOp::PoolRemove => "intrinsic PoolRemove",
+        IntrinsicOp::PoolLen => "intrinsic PoolLen",
     }
 }
 
@@ -512,6 +521,9 @@ impl<'m> Machine<'m> {
                             | DerefBase::RawRead
                             | DerefBase::RawWrite,
                         ) => {}
+                        Some(DerefBase::ScopePtr(_)) => {
+                            return Err(self.unsupported("dereference of a scope pointer"));
+                        }
                         Some(DerefBase::Managed) => {
                             return Err(self.unsupported("dereference of a resource carrier"));
                         }
@@ -534,6 +546,9 @@ impl<'m> Machine<'m> {
                         }
                     };
                     continue;
+                }
+                Projection::CompactDeref(_) => {
+                    return Err(self.unsupported("dereference of a compact scope pointer"));
                 }
             };
             ptr.path.push(step);
@@ -650,6 +665,7 @@ impl<'m> Machine<'m> {
                         | TyKind::Array { .. }
                         | TyKind::Slice(_)
                         | TyKind::Ref { .. }
+                        | TyKind::ScopePtr { .. }
                         | TyKind::RawPtr { .. }
                         | TyKind::Managed(_)
                         | TyKind::Desc(_)

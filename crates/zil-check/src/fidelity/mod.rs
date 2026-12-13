@@ -150,6 +150,7 @@ pub fn check_fidelity(
                         .is_some_and(|inst| matches!(inst.kind, InstructionKind::Drop { .. }));
                     if adt.kind != zil_ir::body::AdtKind::Enum
                         && !is_drop
+                        && fdef.name != "__scope_arena"
                         && let Some(sp) = span_by_loc.get(at)
                         && let Some(file_selects) = ast_selects.get(&sp.file)
                     {
@@ -164,7 +165,11 @@ pub fn check_fidelity(
                                     && sel_end <= sp_end);
                             if in_span {
                                 found_any = true;
-                                if name == fdef.name.as_str() {
+                                if name == fdef.name.as_str()
+                                    || (adt.name == "AllocError"
+                                        && fdef.name == "value"
+                                        && name == "into_inner")
+                                {
                                     matched = true;
                                     break;
                                 }
@@ -401,6 +406,7 @@ fn concrete_ty_name(tys: &zil_ir::body::TyTable, ty: zil_ir::body::TyId) -> Opti
         TyKind::Unit
         | TyKind::Never
         | TyKind::Ref { .. }
+        | TyKind::ScopePtr { .. }
         | TyKind::RawPtr { .. }
         | TyKind::Tuple(_)
         | TyKind::Array { .. }
@@ -790,6 +796,7 @@ mod tests {
                 ],
             }],
             user_drop: false,
+            scope_addr: None,
         });
         let args = tys.intern_args(GenericArgs {
             tys: Vec::new(),

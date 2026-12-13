@@ -1714,6 +1714,15 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
                 write: *write,
                 pointee: self.remap_ty(*pointee)?,
             },
+            TyKind::ScopePtr {
+                region,
+                addr,
+                pointee,
+            } => TyKind::ScopePtr {
+                region: *region,
+                addr: *addr,
+                pointee: self.remap_ty(*pointee)?,
+            },
             TyKind::Managed(inner) => TyKind::Managed(self.remap_ty(*inner)?),
             TyKind::Desc(inner) => TyKind::Desc(self.remap_ty(*inner)?),
             TyKind::ErrorUnion { ok, err } => TyKind::ErrorUnion {
@@ -1733,7 +1742,64 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
             // Bail out cleanly for closures/dyn so fresh Mono creates ClosureDef/DynImpl tables identically.
             TyKind::Closure { .. } | TyKind::Dyn { .. } | TyKind::OwnedDyn { .. } => return None,
             TyKind::Param(p) => TyKind::Param(*p),
-            TyKind::Opaque(o) => TyKind::Opaque(o.clone()),
+            TyKind::Opaque(o) => {
+                let remapped = match o {
+                    zil_ir::body::OpaqueTy::Pool { element } => zil_ir::body::OpaqueTy::Pool {
+                        element: self.remap_ty(*element)?,
+                    },
+                    zil_ir::body::OpaqueTy::OwnedStore { element } => {
+                        zil_ir::body::OpaqueTy::OwnedStore {
+                            element: self.remap_ty(*element)?,
+                        }
+                    }
+                    zil_ir::body::OpaqueTy::Mutex { payload } => zil_ir::body::OpaqueTy::Mutex {
+                        payload: self.remap_ty(*payload)?,
+                    },
+                    zil_ir::body::OpaqueTy::MutexGuard { region, payload } => {
+                        zil_ir::body::OpaqueTy::MutexGuard {
+                            region: *region,
+                            payload: self.remap_ty(*payload)?,
+                        }
+                    }
+                    zil_ir::body::OpaqueTy::Task { result, context } => {
+                        zil_ir::body::OpaqueTy::Task {
+                            result: self.remap_ty(*result)?,
+                            context: match context {
+                                Some(c) => Some(self.remap_ty(*c)?),
+                                None => None,
+                            },
+                        }
+                    }
+                    zil_ir::body::OpaqueTy::Registration { environment } => {
+                        zil_ir::body::OpaqueTy::Registration {
+                            environment: self.remap_ty(*environment)?,
+                        }
+                    }
+                    zil_ir::body::OpaqueTy::AsyncRegistration { environment } => {
+                        zil_ir::body::OpaqueTy::AsyncRegistration {
+                            environment: self.remap_ty(*environment)?,
+                        }
+                    }
+                    zil_ir::body::OpaqueTy::ForeignCallback { params, result } => {
+                        let mut out = Vec::with_capacity(params.len());
+                        for &p in params {
+                            out.push(self.remap_ty(p)?);
+                        }
+                        zil_ir::body::OpaqueTy::ForeignCallback {
+                            params: out,
+                            result: self.remap_ty(*result)?,
+                        }
+                    }
+                    zil_ir::body::OpaqueTy::ByteBuffer
+                    | zil_ir::body::OpaqueTy::ForeignHandle
+                    | zil_ir::body::OpaqueTy::CVoid
+                    | zil_ir::body::OpaqueTy::CWideString
+                    | zil_ir::body::OpaqueTy::SyncCell(_)
+                    | zil_ir::body::OpaqueTy::ScopeArena { .. }
+                    | zil_ir::body::OpaqueTy::PoolKey { .. } => o.clone(),
+                };
+                TyKind::Opaque(remapped)
+            }
         };
         let curr_ty = self.mono.module.tys.intern(kind);
         self.mono.ensure_instance_pub(curr_ty);
@@ -1822,6 +1888,7 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
                 Projection::Index(l) => Projection::Index(l),
                 Projection::ConstIndex(i) => Projection::ConstIndex(i),
                 Projection::Deref => Projection::Deref,
+                Projection::CompactDeref(l) => Projection::CompactDeref(l),
             };
             projections.push(rp);
         }
@@ -2144,6 +2211,13 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
                     place: self.remap_place(&fc.place)?,
                 });
             }
+            let mut scope_owners = Vec::with_capacity(inv.scope_owners.len());
+            for sc in &inv.scope_owners {
+                scope_owners.push(zil_ir::body::ScopeOwnerClaim {
+                    place: self.remap_place(&sc.place)?,
+                    identity: sc.identity,
+                });
+            }
             invariants.push(BlockInvariant {
                 block: inv.block,
                 init,
@@ -2152,6 +2226,9 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
                 flags,
                 loans: inv.loans.clone(),
                 neq: inv.neq.clone(),
+                scope_owners,
+                ptr_scopes: inv.ptr_scopes.clone(),
+                live_scopes: inv.live_scopes.clone(),
             });
         }
         Some(FunctionCertificate {
