@@ -55,7 +55,7 @@ fn runtime_ct_const_without_life_source_project_native() {
 fn runtime_ct_checks_unused_definitions() {
     for capture in [
         include_str!("../ct6-runtime-unused-ct-capture-reject.zil"),
-        "fn helper(n:i32)->i32{let address=&n;return n}fn unused<T:Copy,#N:i32>(marker:T)->i32{return #(helper(7))}fn main()->i32{return 0}",
+        "fn helper(n:i32)->i32{let address=n^;return n}fn unused<T:Copy,#N:i32>(marker:T)->i32{return #(helper(7))}fn main()->i32{return 0}",
     ] {
         let report = compile_source(&source(capture), &CompileOptions::default());
         assert_eq!(

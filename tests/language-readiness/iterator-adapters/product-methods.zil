@@ -2,14 +2,14 @@ extern "C" fn putchar(value:i32)->i32;
 resource Mark {code:i32}
 impl Drop for Mark {fn drop(self:Self){unsafe{putchar(.code)}}}
 package Item {manages mark:Mark; value:i32}
-trait Iterator {type Item:StoreElement;fn next(self:&mut Self)->void!Self.Item;}
+trait Iterator {type Item:StoreElement;fn next(self:Self~)->Self.Item!void;}
 package Drain<T:StoreElement>{manages items:Store<T>}
 impl<T:StoreElement> Iterator for Drain<T>{
     type Item:StoreElement=T;
-    fn next(self:&mut Self)->void!T{return store_pop(self.items)}
+    fn next(self:Self~)->T!void{return store_pop(self.items)}
 }
 fn drain<T:StoreElement>(give items:Store<T>)->Drain<T>{return Drain::<T>{items:give items}}
-fn advance<I:Iterator>(cursor:&mut I)->void!I.Item{return cursor.next()}
+fn advance<I:Iterator>(cursor:I~)->I.Item!void{return cursor.next()}
 fn consume<T:StoreElement>(value:T){}
 fn main()->i32{
     let values:Store<Item>=store_new()
@@ -17,7 +17,7 @@ fn main()->i32{
     store_push(values,Item{mark:Mark{code:65},value:10})
     store_push(values,Item{mark:Mark{code:66},value:32})
     var cursor=drain::<Item>(give values)
-    match advance(&mut cursor){
+    match advance(cursor~){
         .ok(value)=>{if value.value!=32{return 2};consume(value)},
         .err(exhausted)=>{return 3}
     }

@@ -3,15 +3,15 @@ resource Quiet {value:i32}
 impl Drop for Quiet {fn drop(self:Self){unsafe{quiet_retired(.value);}}}
 fn child()->i32 {task_yield();return 7;}
 fn close(give original:Task<i32>)->i32 {
- var task=give original;task_request_cancel(&mut task);
- loop{match task_poll_close(&mut task){Poll.Pending()=>{continue;},Poll.Ready(_)=>{break;}}}
+ var task=give original;task_request_cancel(task~);
+ loop{match task_poll_close(task~){Poll.Pending()=>{continue;},Poll.Ready(_)=>{break;}}}
  task_finish_destroy(give task);return 0;
 }
 fn keep(give original:Task<i32>,give quiet:Quiet)->impl FnMut()->i32 {
  var task=give original;var kept=give quiet;
  return move()->i32=>{
-  task_request_cancel(&mut task);
-  loop{match task_poll_close(&mut task){Poll.Pending()=>{continue;},Poll.Ready(_)=>{break;}}}
+  task_request_cancel(task~);
+  loop{match task_poll_close(task~){Poll.Pending()=>{continue;},Poll.Ready(_)=>{break;}}}
   kept.value+=1;return kept.value;
  };
 }

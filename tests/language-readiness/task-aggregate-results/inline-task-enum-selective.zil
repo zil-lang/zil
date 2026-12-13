@@ -11,24 +11,24 @@ fn worker()->i32 {
             let before=Mark{code:65};
             let after=Mark{code:66};
             let packet=Packet.Live(give before,give task,give after);
-            match packet { Packet.Live(extracted,_,ref observer)=>{let seen=observer.code;}, Packet.Empty()=>{} }
+            match packet { Packet.Live(extracted,_,observer^)=>{let seen=observer.code;}, Packet.Empty()=>{} }
             task_yield();
             return 0;
         }
     }
 }
-fn main()->std.task.TaskCreateError!i32 {
-    var task=task_create(worker)?;
-    match task_poll(&mut task) {
+fn main()->i32!std.task.TaskCreateError {
+    var task=task_create(worker)!;
+    match task_poll(task~) {
         .err(_)=>{return 90;}
         .ok(poll)=>{match poll {
             Poll.Pending()=>{}
             Poll.Ready(_)=>{}
         }}
     }
-    task_request_cancel(&mut task);
+    task_request_cancel(task~);
     loop {
-        match task_poll_close(&mut task) {
+        match task_poll_close(task~) {
             Poll.Pending()=>{continue;}
             Poll.Ready(_)=>{break;}
         }

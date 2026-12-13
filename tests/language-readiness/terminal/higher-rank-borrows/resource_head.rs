@@ -1,7 +1,7 @@
 //! Actual Package-owned storage head projection and access-mode retention.
 use super::*;
 use zil_driver::{NativeBackend, Optimization};
-const READ: &str = "package Text{manages data:ByteBuffer}fn size(p:&Text)->i64{return bytes_len(p.data)}fn push(p:&mut Text){bytes_reserve(p.data,1);bytes_push(p.data,42u8)}fn view(p:&Text)->&[u8]{return bytes_view(p.data)}fn result()->i64{var text=Text{data:bytes_new()};push(&mut text);let bytes=view(&text);return i64(bytes[0])+size(&text)-1}";
+const READ: &str = "package Text{manages data:ByteBuffer}fn size(p:Text^)->i64{return bytes_len(p.data)}fn push(p:Text~){bytes_reserve(p.data,1);bytes_push(p.data,42u8)}fn view(p:Text^)->[u8]^{return bytes_view(p.data)}fn result()->i64{var text=Text{data:bytes_new()};push(text~);let bytes=view(text^);return i64(bytes[0])+size(text^)-1}";
 #[test]
 fn owned_storage_head_projects_readonly_and_exclusive_actual_modes() {
     let temp = Temp::new();
@@ -11,11 +11,11 @@ fn owned_storage_head_projects_readonly_and_exclusive_actual_modes() {
     }
     for text in [
         READ,
-        "package Text{manages data:ByteBuffer}fn size(p:&Text)->i64{let d=p.data;let f=()=>bytes_len(d);return f()}fn result()->i64{let text=Text{data:bytes_new()};return size(&text)+42}",
-        "package Text{manages data:ByteBuffer}fn size(p:&Text)->i64{let f=()=>bytes_len(p.data);return f()}fn result()->i64{let text=Text{data:bytes_new()};return size(&text)+42}",
-        "package Text{manages data:ByteBuffer}fn push(p:&mut Text){let d=p.data;let f=()=>{bytes_reserve(d,1);bytes_push(d,42u8)};f()}fn result()->i64{var text=Text{data:bytes_new()};push(&mut text);return i64(bytes_view(text.data)[0])}",
-        "package Text{manages data:ByteBuffer}fn act(a:&Text,b:&mut Text){let read=a.data;let write=b.data;let f=()=>{let n=bytes_len(read);bytes_reserve(write,n+1);bytes_push(write,42u8)};f()}fn result()->i64{let a=Text{data:bytes_new()};var b=Text{data:bytes_new()};act(&a,&mut b);return i64(bytes_view(b.data)[0])}",
-        "package Text{manages data:ByteBuffer}fn size(p:&Text)->i64{return bytes_len(p.data)}fn worker(value:i32)->i32{return value}fn act(a:ByteBuffer,b:ByteBuffer)->i64{let body=()->i32=>{let view=bytes_view(b);bytes_truncate(a,0);return i32(view.len())};let r=thread_scope(worker,0,body);return i64(r.2)}fn result()->i64{let a=bytes_new();let b=bytes_new();bytes_reserve(b,1);bytes_push(b,1u8);return act(a,b)+41}",
+        "package Text{manages data:ByteBuffer}fn size(p:Text^)->i64{let d=p.data;let f=()=>bytes_len(d);return f()}fn result()->i64{let text=Text{data:bytes_new()};return size(text^)+42}",
+        "package Text{manages data:ByteBuffer}fn size(p:Text^)->i64{let f=()=>bytes_len(p.data);return f()}fn result()->i64{let text=Text{data:bytes_new()};return size(text^)+42}",
+        "package Text{manages data:ByteBuffer}fn push(p:Text~){let d=p.data;let f=()=>{bytes_reserve(d,1);bytes_push(d,42u8)};f()}fn result()->i64{var text=Text{data:bytes_new()};push(text~);return i64(bytes_view(text.data)[0])}",
+        "package Text{manages data:ByteBuffer}fn act(a:Text^,b:Text~){let read=a.data;let write=b.data;let f=()=>{let n=bytes_len(read);bytes_reserve(write,n+1);bytes_push(write,42u8)};f()}fn result()->i64{let a=Text{data:bytes_new()};var b=Text{data:bytes_new()};act(a^,b~);return i64(bytes_view(b.data)[0])}",
+        "package Text{manages data:ByteBuffer}fn size(p:Text^)->i64{return bytes_len(p.data)}fn worker(value:i32)->i32{return value}fn act(a:ByteBuffer,b:ByteBuffer)->i64{let body=()->i32=>{let view=bytes_view(b);bytes_truncate(a,0);return i32(view.len())};let r=thread_scope(worker,0,body);return i64(r.2)}fn result()->i64{let a=bytes_new();let b=bytes_new();bytes_reserve(b,1);bytes_push(b,1u8);return act(a,b)+41}",
     ] {
         for backend in &backends {
             for optimization in [Optimization::O0, Optimization::O2] {
@@ -44,13 +44,13 @@ fn owned_storage_head_projects_readonly_and_exclusive_actual_modes() {
 #[test]
 fn shared_storage_head_cannot_launder_a_write() {
     for text in [
-        "package Text{manages data:ByteBuffer}fn bad(p:&Text){bytes_truncate(p.data,0)}fn main(){}",
-        "package Text{manages data:ByteBuffer}fn mutate(b:ByteBuffer){bytes_truncate(b,0)}fn bad(p:&Text){mutate(p.data)}fn main(){}",
-        "package Text{manages data:ByteBuffer}fn bad(p:&Text){let d=p.data;let f=()=>bytes_truncate(d,0);f()}fn main(){}",
-        "package Text{manages data:ByteBuffer}fn bad(p:&Text){let f=()=>bytes_truncate(p.data,0);f()}fn main(){}",
-        "package Text{manages data:ByteBuffer}fn bad(p:&mut Text){let q=&*p;bytes_push(p.data,1u8);bytes_len(q.data)}fn main(){}",
-        "package Text{manages data:ByteBuffer}fn bad(p:&mut Text)->i64{let v=bytes_view(p.data);bytes_push(p.data,1u8);return v.len()}fn main(){}",
-        "package Text{manages data:ByteBuffer}fn result()->i64{let text=Text{data:bytes_new()};let d=(&text).data;let moved=text;return bytes_len(d)}",
+        "package Text{manages data:ByteBuffer}fn bad(p:Text^){bytes_truncate(p.data,0)}fn main(){}",
+        "package Text{manages data:ByteBuffer}fn mutate(b:ByteBuffer){bytes_truncate(b,0)}fn bad(p:Text^){mutate(p.data)}fn main(){}",
+        "package Text{manages data:ByteBuffer}fn bad(p:Text^){let d=p.data;let f=()=>bytes_truncate(d,0);f()}fn main(){}",
+        "package Text{manages data:ByteBuffer}fn bad(p:Text^){let f=()=>bytes_truncate(p.data,0);f()}fn main(){}",
+        "package Text{manages data:ByteBuffer}fn bad(p:Text~){let q=p.*^;bytes_push(p.data,1u8);bytes_len(q.data)}fn main(){}",
+        "package Text{manages data:ByteBuffer}fn bad(p:Text~)->i64{let v=bytes_view(p.data);bytes_push(p.data,1u8);return v.len()}fn main(){}",
+        "package Text{manages data:ByteBuffer}fn result()->i64{let text=Text{data:bytes_new()};let d=(text^).data;let moved=text;return bytes_len(d)}",
     ] {
         let report = compile_source(&source(text), &CompileOptions::default());
         assert_eq!(
@@ -65,9 +65,9 @@ fn shared_storage_head_cannot_launder_a_write() {
 #[test]
 fn actual_head_modes_are_independent_on_raw_and_wire_paths() {
     for source in [
-        "package Text{manages data:ByteBuffer}fn mutate(p:&mut Text){bytes_truncate(p.data,0)}fn result()->i64{return 42}",
-        "package Text{manages data:ByteBuffer}fn mutate(p:&mut Text){let data=p.data;let body=(cell:&MutexI32)->i32=>{bytes_truncate(data,0);return 0};mutex_scope(0,body)}fn result()->i64{return 42}",
-        "package Text{manages data:ByteBuffer}fn mutate(p:&mut Text){let data=p.data;let body=(cell:&AtomicI32)->i32=>{bytes_truncate(data,0);return 0};atomic_scope(0,body)}fn result()->i64{return 42}",
+        "package Text{manages data:ByteBuffer}fn mutate(p:Text~){bytes_truncate(p.data,0)}fn result()->i64{return 42}",
+        "package Text{manages data:ByteBuffer}fn mutate(p:Text~){let data=p.data;let body=(cell:MutexI32^)->i32=>{bytes_truncate(data,0);return 0};mutex_scope(0,body)}fn result()->i64{return 42}",
+        "package Text{manages data:ByteBuffer}fn mutate(p:Text~){let data=p.data;let body=(cell:AtomicI32^)->i32=>{bytes_truncate(data,0);return 0};atomic_scope(0,body)}fn result()->i64{return 42}",
     ] {
         let module = typed(source);
         let plan = zil_analyze::analyze(&module, &Limits::default()).unwrap();
@@ -296,10 +296,10 @@ fn head_module_cache_rechecks_current_body_and_actual_caller() {
 #[test]
 fn head_calls_substitute_real_storage_separation_in_both_kernels() {
     for source in [
-        "package Text{manages data:ByteBuffer}fn size(p:&Text)->i64{return bytes_len(p.data)}fn act(a:ByteBuffer,b:ByteBuffer)->i64{let body=(cell:&MutexI32)->i32=>{let view=bytes_view(b);bytes_truncate(a,0);return i32(view.len())};let r=mutex_scope(0,body);return i64(r.1)}fn relay(a:ByteBuffer,b:ByteBuffer)->i64{return act(a,b)}fn entry(a:ByteBuffer,b:ByteBuffer)->i64{return relay(a,b)}",
-        "package Text{manages data:ByteBuffer}fn size(p:&Text)->i64{return bytes_len(p.data)}fn act(a:ByteBuffer,b:ByteBuffer)->i64{let body=(cell:&AtomicI32)->i32=>{let view=bytes_view(b);bytes_truncate(a,0);return i32(view.len())};let r=atomic_scope(0,body);return i64(r.1)}fn relay(a:ByteBuffer,b:ByteBuffer)->i64{return act(a,b)}fn entry(a:ByteBuffer,b:ByteBuffer)->i64{return relay(a,b)}",
-        "package Text{manages data:ByteBuffer}fn size(p:&Text)->i64{return bytes_len(p.data)}fn act(a:ByteBuffer,b:ByteBuffer)->i64{let view=bytes_view(b);bytes_truncate(a,0);return view.len()}fn relay(a:ByteBuffer,b:ByteBuffer)->i64{return act(a,b)}fn entry(a:ByteBuffer,b:ByteBuffer)->i64{return relay(a,b)}",
-        "package Text{manages data:ByteBuffer}fn size(p:&Text)->i64{return bytes_len(p.data)}fn worker(value:i32)->i32{return value}fn act(a:ByteBuffer,b:ByteBuffer)->i64{let body=()->i32=>{let view=bytes_view(b);bytes_truncate(a,0);return i32(view.len())};let r=thread_scope(worker,0,body);return i64(r.2)}fn relay(a:ByteBuffer,b:ByteBuffer)->i64{return act(a,b)}fn entry(a:ByteBuffer,b:ByteBuffer)->i64{return relay(a,b)}",
+        "package Text{manages data:ByteBuffer}fn size(p:Text^)->i64{return bytes_len(p.data)}fn act(a:ByteBuffer,b:ByteBuffer)->i64{let body=(cell:MutexI32^)->i32=>{let view=bytes_view(b);bytes_truncate(a,0);return i32(view.len())};let r=mutex_scope(0,body);return i64(r.1)}fn relay(a:ByteBuffer,b:ByteBuffer)->i64{return act(a,b)}fn entry(a:ByteBuffer,b:ByteBuffer)->i64{return relay(a,b)}",
+        "package Text{manages data:ByteBuffer}fn size(p:Text^)->i64{return bytes_len(p.data)}fn act(a:ByteBuffer,b:ByteBuffer)->i64{let body=(cell:AtomicI32^)->i32=>{let view=bytes_view(b);bytes_truncate(a,0);return i32(view.len())};let r=atomic_scope(0,body);return i64(r.1)}fn relay(a:ByteBuffer,b:ByteBuffer)->i64{return act(a,b)}fn entry(a:ByteBuffer,b:ByteBuffer)->i64{return relay(a,b)}",
+        "package Text{manages data:ByteBuffer}fn size(p:Text^)->i64{return bytes_len(p.data)}fn act(a:ByteBuffer,b:ByteBuffer)->i64{let view=bytes_view(b);bytes_truncate(a,0);return view.len()}fn relay(a:ByteBuffer,b:ByteBuffer)->i64{return act(a,b)}fn entry(a:ByteBuffer,b:ByteBuffer)->i64{return relay(a,b)}",
+        "package Text{manages data:ByteBuffer}fn size(p:Text^)->i64{return bytes_len(p.data)}fn worker(value:i32)->i32{return value}fn act(a:ByteBuffer,b:ByteBuffer)->i64{let body=()->i32=>{let view=bytes_view(b);bytes_truncate(a,0);return i32(view.len())};let r=thread_scope(worker,0,body);return i64(r.2)}fn relay(a:ByteBuffer,b:ByteBuffer)->i64{return act(a,b)}fn entry(a:ByteBuffer,b:ByteBuffer)->i64{return relay(a,b)}",
         r#"extern "C" fn reg(cb:extern "C" fn(c_handle,i32)->i64,ctx:c_handle)->c_handle contract{provides(static_callbacks(),scoped_callback_register());effects(ffi);};extern "C" fn close(token:c_handle) contract{provides(static_callbacks(),scoped_callback_close());effects(ffi);};package Text{manages data:ByteBuffer}fn size(p:&Text)->i64{return bytes_len(p.data)}fn act(a:ByteBuffer,b:ByteBuffer)->i64{var callback=(value:i32)->i32=>value;let body=()->i32=>{let view=bytes_view(b);bytes_truncate(a,0);return i32(view.len())};unsafe{let r=c_with_callback(reg,close,&mut callback,body);return i64(r.1)}}fn relay(a:ByteBuffer,b:ByteBuffer)->i64{return act(a,b)}fn entry(a:ByteBuffer,b:ByteBuffer)->i64{return relay(a,b)}"#,
     ] {
         let module = typed(source);
@@ -429,7 +429,7 @@ fn mutable_nested_product_retains_actual_parent_and_head_modes() {
             assert!(output.stderr.is_empty(), "{output:?}");
         }
     }
-    let text = "package Text{manages data:ByteBuffer}package Composition{text:Text;active:bool}fn clear(text:&mut Text){bytes_truncate(text.data,0)}fn begin(session:&mut Composition){clear(&mut session.text);session.active=true}fn result()->i64{return 42}";
+    let text = "package Text{manages data:ByteBuffer}package Composition{text:Text;active:bool}fn clear(text:Text~){bytes_truncate(text.data,0)}fn begin(session:Composition~){clear(session.text~);session.active=true}fn result()->i64{return 42}";
     let module = typed(text);
     let plan = zil_analyze::analyze(&module, &Limits::default()).unwrap();
     zil_verify::verify_module(
@@ -475,9 +475,9 @@ fn mutable_nested_product_retains_actual_parent_and_head_modes() {
     let wire = zil_ir::wire::encode_module_candidate(&changed, &fake, &Limits::default()).unwrap();
     assert!(zil_verify::verify_module_bytes(&wire, &changed.target, &Limits::default()).is_err());
     for body in [
-        "fn bad(session:&Composition){clear(&mut session.text)}fn main(){}",
-        "fn view(session:&Composition)->&[u8]{return bytes_view(session.text.data)}fn bad(session:&mut Composition)->i64{let v=view(&*session);begin(session);return v.len()}fn main(){}",
-        "fn view(session:&Composition)->&[u8]{return bytes_view(session.text.data)}fn bad(session:&mut Composition,other:Composition)->i64{let v=view(&*session);*session=other;return v.len()}fn main(){}",
+        "fn bad(session:Composition^){clear(session.text~)}fn main(){}",
+        "fn view(session:Composition^)->[u8]^{return bytes_view(session.text.data)}fn bad(session:Composition~)->i64{let v=view(session.*^);begin(session);return v.len()}fn main(){}",
+        "fn view(session:Composition^)->[u8]^{return bytes_view(session.text.data)}fn bad(session:Composition~,other:Composition)->i64{let v=view(session.*^);session.*=other;return v.len()}fn main(){}",
     ] {
         let report = compile_source(
             &source(&format!("{text}{body}")),
@@ -870,7 +870,7 @@ fn store_resource_head_pays_work_and_rechecks_live_restored_cache() {
 #[test]
 fn stored_source_actuals_preserve_lifetime_type_const_positions() {
     use zil_syntax::ast::{GenericArg, ItemKind, TypeKind};
-    let unit = source("type Alias<life a>=Carrier<'a,i64,7>;fn main(){}");
+    let unit = source("type Alias<@a>=Carrier<@a, i64, 7>;fn main(){}");
     let parsed = zil_syntax::parse(&unit).into_result().unwrap();
     let ItemKind::TypeAlias(alias) = &parsed.items[0].kind else {
         panic!("alias");

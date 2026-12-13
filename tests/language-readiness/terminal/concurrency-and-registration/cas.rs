@@ -58,7 +58,7 @@ fn cas_plain_address_mutex_and_name_spoofs_reject() {
         OBSERVED.replace("atomic_compare_exchange(cell,0,9)", "atomic_compare_exchange(cell,true,9)"),
         OBSERVED.replace("atomic_compare_exchange(cell,0,9)", "atomic_compare_exchange(cell,0,false)"),
         OBSERVED.replace("atomic_compare_exchange(cell,0,9)", "atomic_compare_exchange(cell,0)"),
-        "fn unused(cell:&MutexI32)->(i32,bool){return atomic_compare_exchange(cell,0,1)} fn main()->i32{return 0}".to_owned(),
+        "fn unused(cell:MutexI32^)->(i32,bool){return atomic_compare_exchange(cell,0,1)} fn main()->i32{return 0}".to_owned(),
     ] {
         let report = compile_source(&source(&text), &CompileOptions::default());
         assert_ne!(

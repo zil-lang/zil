@@ -1,11 +1,11 @@
 import model;
 
-pub fn marker(mode:i32)->model.Error!model.Mark contract { result(create) } {
+pub fn marker(mode:i32)->model.Mark!model.Error contract { result(create) } {
     if mode==5 { return model.Error.Failed };
     return model.marker(77)
 }
 
-pub fn buffer(mode:i32)->model.Error!ByteBuffer contract { result(create) } {
+pub fn buffer(mode:i32)->ByteBuffer!model.Error contract { result(create) } {
     let marker=model.marker(66);
     let buffer=bytes_new();
     if !bytes_reserve(buffer,1) { return model.Error.Failed };
@@ -15,7 +15,7 @@ pub fn buffer(mode:i32)->model.Error!ByteBuffer contract { result(create) } {
     return give buffer
 }
 
-pub fn store(mode:i32)->model.Error!Store<model.Item> contract { result(create) } {
+pub fn store(mode:i32)->Store<model.Item>!model.Error contract { result(create) } {
     let marker=model.marker(83);
     let store:Store<model.Item> = store_new();
     if !store_reserve(store,1) { return model.Error.Failed };

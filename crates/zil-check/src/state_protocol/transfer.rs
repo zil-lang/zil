@@ -1092,6 +1092,9 @@ impl ProtocolVerifier<'_> {
             }
             Rvalue::Use(_)
             | Rvalue::SliceRef { .. }
+            | Rvalue::AddrOf { .. }
+            | Rvalue::PtrCast { .. }
+            | Rvalue::PtrAdd { .. }
             | Rvalue::Unary { .. }
             | Rvalue::Binary { .. }
             | Rvalue::Len(_)

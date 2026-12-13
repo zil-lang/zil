@@ -46,7 +46,7 @@ fn actual_array_element_sources_and_bounds_cannot_be_extended() {
         "let local=12\n    return Batch::<'a>{items:[first,&local]}",
         1,
     );
-    let outer_escape = "fn dangling<life a>(x:&'a i32,y:&'a i32)->&'a [&'a i32;2]{let items=[x,y];return &items}fn main()->i32{return 0}";
+    let outer_escape = "fn dangling<@a>(x:i32^a,y:i32^a)->[i32^a;2]^a{let items=[x,y];return items^}fn main()->i32{return 0}";
     let parent_write = WINDOW
         .replacen(
             "let items=[&first,&second]",
@@ -72,10 +72,10 @@ fn actual_array_element_sources_and_bounds_cannot_be_extended() {
         ("outer window pins the actual parent", parent_write),
         ("actual Array field window keeps element ancestors", BATCH.replacen("let pointer=select(&batch)", "let window=&batch.items;second=11;let pointer=window[1]",1)),
         ("helper returns the actual window leaf ancestors", WINDOW.replacen("let copied=window", "second=11;let copied=window",1)),
-        ("copied direct window retains actual external element", "fn main()->i32{var first=7;var second=9;let items=[&first,&second];let window=&items;let copied=window;second=11;return *copied[1]}".to_string()),
-        ("explicitly reborrowed window retains actual external element", "fn main()->i32{var first=7;var second=9;let items=[&first,&second];let window=&items;let copied=&*window;second=11;return *copied[1]}".to_string()),
+        ("copied direct window retains actual external element", "fn main()->i32{var first=7;var second=9;let items=[first^,second^];let window=items^;let copied=window;second=11;return copied[1].*}".to_string()),
+        ("explicitly reborrowed window retains actual external element", "fn main()->i32{var first=7;var second=9;let items=[first^,second^];let window=items^;let copied=window.*^;second=11;return copied[1].*}".to_string()),
         ("direct window retains actual external element",
-            "fn main()->i32{var first=7;var second=9;let items=[&first,&second];let window=&items;second=11;return *window[1]}".to_string()),
+            "fn main()->i32{var first=7;var second=9;let items=[first^,second^];let window=items^;second=11;return window[1].*}".to_string()),
         (
             "two lifetime mappings retain their real source",
             MAPPING.replacen("w=9", "z=9", 1),
@@ -135,7 +135,7 @@ fn dynamic_indices_are_supported_while_exclusive_and_empty_arrays_remain_closed(
         .replace("&first", "&mut first")
         .replace("&second", "&mut second");
     let empty =
-        "fn relay<life a>(items:[&'a i32;0])->[&'a i32;0]{return items}fn main()->i32{return 0}";
+        "fn relay<@a>(items:[i32^a;0])->[i32^a;0]{return items}fn main()->i32{return 0}";
     let report = compile_source(
         &source("dynamic index", &dynamic),
         &CompileOptions {
@@ -774,7 +774,7 @@ fn array_billing_mode_is_consistent_across_scalar_reuse_and_function_order() {
     let scalar_before = "fn before(x:i32)->i32{if x<10{return x+1}else{return x*2}}";
     let scalar_after = "fn after(x:i32)->i32{if x<10{return x+2}else{return x*3}}";
     let array =
-        "fn array_value()->i32{let n=7;let items=[&n,&n];let window=&items;return *window[1]}";
+        "fn array_value()->i32{let n=7;let items=[n^,n^];let window=items^;return window[1].*}";
     let scalar = "fn array_value()->i32{if true{return 7}else{return 0}}";
     for (label, first, middle, last, expected_reuse) in [
         ("scalar", scalar_before, scalar, scalar_after, 3),
@@ -865,7 +865,7 @@ fn array_billing_mode_is_consistent_across_scalar_reuse_and_function_order() {
 
 #[test]
 fn ordinary_array_assignment_and_if_results_keep_actual_elements() {
-    let program = "fn relay<life a>(items:[&'a i32;2],flag:bool)->[&'a i32;2]{var copied=items;copied=if flag{items}else{items};return copied}fn main()->i32{let first=7;let second=9;let values=relay([&first,&second],first==7);return *values[1]-9}";
+    let program = "fn relay<@a>(items:[i32^a;2],flag:bool)->[i32^a;2]{var copied=items;copied=if flag{items}else{items};return copied}fn main()->i32{let first=7;let second=9;let values=relay([first^,second^],first==7);return values[1].*-9}";
     let limits = Limits::default();
     let target = TargetProfile::host_llvm();
     let report = compile_source(
@@ -932,7 +932,7 @@ fn whole_array_reference_patterns_preserve_real_sources() {
             report.to_json()
         );
     }
-    let program = "struct Batch<life a>{items:[&'a i32;2]}fn read<life a>(first:&'a i32,second:&'a i32)->i32{let ref whole=Batch::<'a>{items:[first,second]};return *whole.items[1]}fn main()->i32{let first=7;let second=9;return read(&first,&second)-9}";
+    let program = "struct Batch<@a>{items:[i32^a;2]}fn read<@a>(first:i32^a,second:i32^a)->i32{let whole^=Batch::<@a>{items:[first,second]};return whole.items[1].*}fn main()->i32{let first=7;let second=9;return read(first^,second^)-9}";
     let report = compile_source(
         &source("array-reference-temporary", program),
         &CompileOptions {
@@ -1022,8 +1022,8 @@ fn array_outer_scope_and_whole_reference_snapshot_costs_grow_before_cloning() {
 #[test]
 fn array_closure_inference_keeps_its_existing_boundary() {
     for program in [
-        "fn main()->i32{let n=7;let items=[&n,&n];let unused=()=>0;return *items[1]-7}",
-        "struct Batch<life a>{items:[&'a i32;2]}fn inspect<life a>(pointer:&'a i32)->i32{let items=Batch::<'a>{items:[pointer,pointer]};let unused=()=>0;return *items.items[1]}fn main()->i32{return 0}",
+        "fn main()->i32{let n=7;let items=[n^,n^];let unused=()=>0;return items[1].*-7}",
+        "struct Batch<@a>{items:[i32^a;2]}fn inspect<@a>(pointer:i32^a)->i32{let items=Batch::<@a>{items:[pointer,pointer]};let unused=()=>0;return items.items[1].*}fn main()->i32{return 0}",
     ] {
         let report = compile_source(
             &source("array-closure-frontier", program),

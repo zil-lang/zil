@@ -138,7 +138,7 @@ fn l3_b2_atomic_i64_and_usize_native() {
     let src = r#"
 fn main()->i32 {
     let init64: i64 = 10000000000
-    let (ok1, r1) = atomic_scope(init64, (cell: &AtomicI64) -> i32 => {
+    let (ok1, r1) = atomic_scope(init64, (cell: AtomicI64^) -> i32 => {
         let d: i64 = 5
         let exp: i64 = 10000000005
         let des: i64 = 10000000099
@@ -150,7 +150,7 @@ fn main()->i32 {
     })
     if !ok1 || r1 != 0 { return 10 + r1 }
     let init_u: usize = 42
-    let (ok2, r2) = atomic_scope(init_u, (cell: &AtomicUsize) -> i32 => {
+    let (ok2, r2) = atomic_scope(init_u, (cell: AtomicUsize^) -> i32 => {
         let s: usize = 100
         let d: usize = 23
         let bad: usize = 999
@@ -191,7 +191,7 @@ fn l3_b2_mutex_unlock_and_mutex_with_native() {
 fn l3_a_ordered_atomics_and_acquire_release_contention_native() {
     let dir = temp_dir("ordered_atomics");
     let src = r#"
-fn producer(cell: &AtomicI32) -> i32 {
+fn producer(cell: AtomicI32^) -> i32 {
     var i = 0
     while i < 200 {
         atomic_fetch_add_ordered(cell, 1, MemoryOrder.AcqRel)
@@ -200,7 +200,7 @@ fn producer(cell: &AtomicI32) -> i32 {
     return 0
 }
 fn main() -> i32 {
-    let (ok, r) = atomic_scope(0, (cell: &AtomicI32) -> i32 => {
+    let (ok, r) = atomic_scope(0, (cell: AtomicI32^) -> i32 => {
         atomic_store_ordered(cell, 10, MemoryOrder.Release)
         let v0 = atomic_load_ordered(cell, MemoryOrder.Acquire)
         if v0 != 10 { return 1 }
@@ -321,7 +321,7 @@ fn l3_b2_safety_negatives_rejected() {
             "load_release.zil",
             r#"
 fn main()->i32 {
-    let (ok, r) = atomic_scope(0, (cell: &AtomicI32) -> i32 => atomic_load_ordered(cell, MemoryOrder.Release))
+    let (ok, r) = atomic_scope(0, (cell: AtomicI32^) -> i32 => atomic_load_ordered(cell, MemoryOrder.Release))
     if !ok { return 1 } return r
 }
 "#,
@@ -331,7 +331,7 @@ fn main()->i32 {
             "store_acquire.zil",
             r#"
 fn main()->i32 {
-    let (ok, _) = atomic_scope(0, (cell: &AtomicI32) -> i32 => { atomic_store_ordered(cell, 1, MemoryOrder.Acquire); return 0 })
+    let (ok, _) = atomic_scope(0, (cell: AtomicI32^) -> i32 => { atomic_store_ordered(cell, 1, MemoryOrder.Acquire); return 0 })
     if !ok { return 1 } return 0
 }
 "#,
@@ -360,8 +360,8 @@ fn main()->i32 {
     // Returning `&AtomicI32` out of `atomic_scope` must be rejected by borrow escape analysis.
     let dir_esc = temp_dir("atomic_ref_escape");
     let escape_src = r#"
-fn bad()->&AtomicI32 {
-    let (ok, r) = atomic_scope(0, (cell: &AtomicI32) -> &AtomicI32 => cell)
+fn bad()->AtomicI32^ {
+    let (ok, r) = atomic_scope(0, (cell: AtomicI32^) -> AtomicI32^ => cell)
     return r
 }
 fn main()->i32 { return 0 }

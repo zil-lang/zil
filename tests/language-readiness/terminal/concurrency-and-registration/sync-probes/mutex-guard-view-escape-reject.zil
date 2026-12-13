@@ -1,6 +1,6 @@
 package Payload {manages bytes:ByteBuffer;pub count:i32}
-fn escape(cell:Mutex<Payload>)->&mut Payload {
+fn escape(cell:Mutex<Payload>)->Payload~ {
     var guard=mutex_lock(cell)
-    return mutex_value(&mut guard)
+    return mutex_value(guard~)
 }
 fn main(){}

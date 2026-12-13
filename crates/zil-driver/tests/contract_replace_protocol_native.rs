@@ -18,7 +18,7 @@ enum ChanState { Init, Open, Closed }
 struct Channel { state: ChanState, code: i32 }
 package Holder { manages payload: ByteBuffer; pub tag: i32 }
 
-fn swap_payload(h: &mut Holder)
+fn swap_payload(h: Holder~)
     contract { effects(invalidates(h.payload)); }
 {
     let fresh = bytes_new()
@@ -26,7 +26,7 @@ fn swap_payload(h: &mut Holder)
     h.payload = give fresh
 }
 
-fn branch_reconnect(ch: &mut Channel, do_reconnect: bool)
+fn branch_reconnect(ch: Channel~, do_reconnect: bool)
     contract {
         requires(state(ch, ChanState.Open));
         provides(state(ch, ChanState.Open, ChanState.Closed));
@@ -43,9 +43,9 @@ fn branch_reconnect(ch: &mut Channel, do_reconnect: bool)
 
 fn main() -> i32 {
     var h = Holder { payload: bytes_new(), tag: 7 }
-    swap_payload(&mut h)
+    swap_payload(h~)
     var ch = Channel { state: ChanState.Open, code: 1 }
-    branch_reconnect(&mut ch, true)
+    branch_reconnect(ch~, true)
     let b = bytes_view(h.payload)[0]
     if b == 42u8 && h.tag == 7 {
         return 0
@@ -70,12 +70,12 @@ fn verifier_soundness_replace_cfg_alias_join_and_path_rollback_are_rejected() {
         "replace_owning_field_violates_empty_invalidates",
         r#"
 package Holder { manages payload: ByteBuffer; pub tag: i32 }
-fn bad(h: &mut Holder) contract { effects(invalidates()); } {
+fn bad(h: Holder~) contract { effects(invalidates()); } {
     h.payload = bytes_new()
 }
 fn main() -> i32 {
     var h = Holder { payload: bytes_new(), tag: 0 }
-    bad(&mut h)
+    bad(h~)
     return 0
 }
 "#,
@@ -89,12 +89,12 @@ fn main() -> i32 {
         "replace_owning_field_violates_disjoint_invalidates",
         r#"
 package Holder { manages payload: ByteBuffer; pub tag: i32 }
-fn bad(h: &mut Holder) contract { effects(invalidates(h.tag)); } {
+fn bad(h: Holder~) contract { effects(invalidates(h.tag)); } {
     h.payload = bytes_new()
 }
 fn main() -> i32 {
     var h = Holder { payload: bytes_new(), tag: 0 }
-    bad(&mut h)
+    bad(h~)
     return 0
 }
 "#,
@@ -109,15 +109,15 @@ fn main() -> i32 {
         r#"
 enum ChanState { Init, Open, Closed }
 struct Channel { state: ChanState }
-fn require_open(ch: &Channel) contract { requires(state(ch, ChanState.Open)); } {}
+fn require_open(ch: Channel^) contract { requires(state(ch, ChanState.Open)); } {}
 fn bad(flag: bool) {
     let a = Channel { state: ChanState.Open }
     let b = Channel { state: ChanState.Closed }
-    var r = &a
+    var r = a^
     if flag {
-        r = &a
+        r = a^
     } else {
-        r = &b
+        r = b^
     }
     require_open(r)
 }
@@ -137,15 +137,15 @@ fn main() -> i32 {
         r#"
 enum ChanState { Init, Open, Closed }
 struct Channel { state: ChanState }
-fn require_open(ch: &Channel) contract { requires(state(ch, ChanState.Open)); } {}
+fn require_open(ch: Channel^) contract { requires(state(ch, ChanState.Open)); } {}
 fn bad(flag: bool) {
     let a = Channel { state: ChanState.Open }
     let b = Channel { state: ChanState.Closed }
-    var r = &b
+    var r = b^
     if flag {
-        r = &b
+        r = b^
     } else {
-        r = &a
+        r = a^
     }
     require_open(r)
 }
@@ -164,18 +164,18 @@ fn main() -> i32 {
         "cfg_join_param_alias_a_then_b_rejected",
         r#"
 struct Pair { a: i32, b: i32 }
-fn bad(p: &mut Pair, flag: bool) contract { effects(invalidates(p.a)); } {
+fn bad(p: Pair~, flag: bool) contract { effects(invalidates(p.a)); } {
     if flag {
-        let r = &mut p.a
-        *r = 1
+        let r = p.a~
+        r.* = 1
     } else {
-        let r = &mut p.b
-        *r = 2
+        let r = p.b~
+        r.* = 2
     }
 }
 fn main() -> i32 {
     var p = Pair { a: 0, b: 0 }
-    bad(&mut p, false)
+    bad(p~, false)
     return 0
 }
 "#,
@@ -189,18 +189,18 @@ fn main() -> i32 {
         "cfg_join_merged_param_ref_a_then_b_rejected",
         r#"
 struct Pair { a: i32, b: i32 }
-fn bad(p: &mut Pair, flag: bool) contract { effects(invalidates(p.a)); } {
-    var r = &mut p.a
+fn bad(p: Pair~, flag: bool) contract { effects(invalidates(p.a)); } {
+    var r = p.a~
     if flag {
-        r = &mut p.a
+        r = p.a~
     } else {
-        r = &mut p.b
+        r = p.b~
     }
-    *r = 9
+    r.* = 9
 }
 fn main() -> i32 {
     var p = Pair { a: 0, b: 0 }
-    bad(&mut p, false)
+    bad(p~, false)
     return 0
 }
 "#,
@@ -213,18 +213,18 @@ fn main() -> i32 {
         "cfg_join_merged_param_ref_b_then_a_rejected",
         r#"
 struct Pair { a: i32, b: i32 }
-fn bad(p: &mut Pair, flag: bool) contract { effects(invalidates(p.a)); } {
-    var r = &mut p.b
+fn bad(p: Pair~, flag: bool) contract { effects(invalidates(p.a)); } {
+    var r = p.b~
     if flag {
-        r = &mut p.b
+        r = p.b~
     } else {
-        r = &mut p.a
+        r = p.a~
     }
-    *r = 9
+    r.* = 9
 }
 fn main() -> i32 {
     var p = Pair { a: 0, b: 0 }
-    bad(&mut p, true)
+    bad(p~, true)
     return 0
 }
 "#,
@@ -239,7 +239,7 @@ fn main() -> i32 {
         r#"
 enum ChanState { Init, Open, Closed }
 struct Channel { state: ChanState }
-fn sneaky(ch: &mut Channel, flag: bool)
+fn sneaky(ch: Channel~, flag: bool)
     contract {
         requires(state(ch, ChanState.Open));
         provides(state(ch, ChanState.Open, ChanState.Closed));
@@ -254,7 +254,7 @@ fn sneaky(ch: &mut Channel, flag: bool)
 }
 fn main() -> i32 {
     var ch = Channel { state: ChanState.Open }
-    sneaky(&mut ch, true)
+    sneaky(ch~, true)
     return 0
 }
 "#,
@@ -269,7 +269,7 @@ fn main() -> i32 {
         r#"
 enum ChanState { Init, Open, Closed }
 struct Channel { state: ChanState }
-fn sneaky(ch: &mut Channel, flag: bool)
+fn sneaky(ch: Channel~, flag: bool)
     contract {
         requires(state(ch, ChanState.Open));
         provides(state(ch, ChanState.Open, ChanState.Closed));
@@ -284,7 +284,7 @@ fn sneaky(ch: &mut Channel, flag: bool)
 }
 fn main() -> i32 {
     var ch = Channel { state: ChanState.Open }
-    sneaky(&mut ch, false)
+    sneaky(ch~, false)
     return 0
 }
 "#,
@@ -616,7 +616,7 @@ fn replace_state_protocol_history_isolation_and_retirement_execute_natively_on_d
 enum ChanState { Init, Open, Closed }
 package OwnedChannel { pub state: ChanState; manages buf: ByteBuffer; pub tag: i32 }
 
-fn open_channel(ch: &mut OwnedChannel)
+fn open_channel(ch: OwnedChannel~)
     contract {
         requires(state(ch, ChanState.Init));
         provides(state(ch, ChanState.Open));
@@ -625,7 +625,7 @@ fn open_channel(ch: &mut OwnedChannel)
     ch.state = ChanState.Open
 }
 
-fn require_open(ch: &OwnedChannel) -> i32
+fn require_open(ch: OwnedChannel^) -> i32
     contract { requires(state(ch, ChanState.Open)); }
 {
     return ch.tag
@@ -634,7 +634,7 @@ fn require_open(ch: &OwnedChannel) -> i32
 // 1. Old handle transitions Open -> Closed, then `*ch = fresh` replaces the whole owning
 //    protocol handle with a fresh Open instance. Old and new do NOT share history `H`,
 //    so no `effects(rollback(ch))` is required.
-fn replace_after_close_no_shared_history(ch: &mut OwnedChannel, fresh: OwnedChannel)
+fn replace_after_close_no_shared_history(ch: OwnedChannel~, fresh: OwnedChannel)
     contract {
         requires(state(ch, ChanState.Open));
         requires(state(fresh, ChanState.Open));
@@ -642,12 +642,12 @@ fn replace_after_close_no_shared_history(ch: &mut OwnedChannel, fresh: OwnedChan
     }
 {
     ch.state = ChanState.Closed
-    *ch = fresh
+    ch.* = fresh
 }
 
 // 2. Incoming handle starts at Init, monotonically advances Init -> Open, then replaces
 //    a closed Open handle. New instance keeps its own origin/history (no spurious rollback).
-fn replace_with_freshly_opened(ch: &mut OwnedChannel)
+fn replace_with_freshly_opened(ch: OwnedChannel~)
     contract {
         requires(state(ch, ChanState.Open));
         provides(state(ch, ChanState.Open));
@@ -656,20 +656,20 @@ fn replace_with_freshly_opened(ch: &mut OwnedChannel)
     let b = bytes_new()
     bytes_push(b, 77u8)
     var fresh = OwnedChannel { state: ChanState.Init, buf: give b, tag: 99 }
-    open_channel(&mut fresh)
+    open_channel(fresh~)
     ch.state = ChanState.Closed
-    *ch = fresh
+    ch.* = fresh
 }
 
 // 3. Replacing with an Init handle lets the caller advance the new handle from Init -> Open.
-fn replace_with_init_then_open(ch: &mut OwnedChannel, fresh: OwnedChannel)
+fn replace_with_init_then_open(ch: OwnedChannel~, fresh: OwnedChannel)
     contract {
         requires(state(ch, ChanState.Open));
         requires(state(fresh, ChanState.Init));
         provides(state(ch, ChanState.Open));
     }
 {
-    *ch = fresh
+    ch.* = fresh
     open_channel(ch)
 }
 
@@ -680,7 +680,7 @@ fn worker(v: i32) -> i32 contract { effects(suspend) } {
     return v + 1
 }
 
-fn close_task(t: &mut Task<i32>)
+fn close_task(t: Task<i32>~)
     contract {
         requires(state(t, Open, Closing, Closed));
         provides(state(t, Closed));
@@ -695,7 +695,7 @@ fn close_task(t: &mut Task<i32>)
     }
 }
 
-fn close_replace_and_close_new_task(slot: &mut Task<i32>, give fresh: Task<i32>)
+fn close_replace_and_close_new_task(slot: Task<i32>~, give fresh: Task<i32>)
     contract {
         requires(state(slot, Open, Closing, Closed));
         requires(state(fresh, Open, Closing, Closed));
@@ -703,11 +703,11 @@ fn close_replace_and_close_new_task(slot: &mut Task<i32>, give fresh: Task<i32>)
     }
 {
     close_task(slot)
-    *slot = give fresh
+    slot.* = give fresh
     close_task(slot)
 }
 
-fn main() -> TaskCreateError!i32 {
+fn main() -> i32!TaskCreateError {
     let b0 = bytes_new()
     bytes_push(b0, 10u8)
     var ch = OwnedChannel { state: ChanState.Open, buf: give b0, tag: 1 }
@@ -715,22 +715,22 @@ fn main() -> TaskCreateError!i32 {
     let b1 = bytes_new()
     bytes_push(b1, 20u8)
     let fresh1 = OwnedChannel { state: ChanState.Open, buf: give b1, tag: 2 }
-    replace_after_close_no_shared_history(&mut ch, fresh1)
-    let t1 = require_open(&ch)
+    replace_after_close_no_shared_history(ch~, fresh1)
+    let t1 = require_open(ch^)
 
-    replace_with_freshly_opened(&mut ch)
-    let t2 = require_open(&ch)
+    replace_with_freshly_opened(ch~)
+    let t2 = require_open(ch^)
     let byte2 = bytes_view(ch.buf)[0]
 
     let b3 = bytes_new()
     bytes_push(b3, 30u8)
     let fresh3 = OwnedChannel { state: ChanState.Init, buf: give b3, tag: 3 }
-    replace_with_init_then_open(&mut ch, fresh3)
-    let t3 = require_open(&ch)
+    replace_with_init_then_open(ch~, fresh3)
+    let t3 = require_open(ch^)
 
-    var task0 = task_create(worker, 10)?
-    let task1 = task_create(worker, 20)?
-    close_replace_and_close_new_task(&mut task0, give task1)
+    var task0 = task_create(worker, 10)!
+    let task1 = task_create(worker, 20)!
+    close_replace_and_close_new_task(task0~, give task1)
     task_finish_destroy(give task0)
 
     if t1 == 2 && t2 == 99 && byte2 == 77u8 && t3 == 3 {
@@ -761,7 +761,7 @@ fn worker(v: i32) -> i32 contract { effects(suspend) } {
     return v
 }
 
-fn close_task(t: &mut Task<i32>)
+fn close_task(t: Task<i32>~)
     contract {
         requires(state(t, Open, Closing, Closed));
         provides(state(t, Closed));
@@ -776,12 +776,12 @@ fn close_task(t: &mut Task<i32>)
     }
 }
 
-fn main() -> TaskCreateError!i32 {
-    var t0 = task_create(worker, 1)?
-    close_task(&mut t0)
-    let t1 = task_create(worker, 2)?
-    let slot = &mut t0
-    *slot = give t1
+fn main() -> i32!TaskCreateError {
+    var t0 = task_create(worker, 1)!
+    close_task(t0~)
+    let t1 = task_create(worker, 2)!
+    let slot = t0~
+    slot.* = give t1
     task_finish_destroy(give t0)
     return 0
 }
@@ -799,24 +799,24 @@ fn main() -> TaskCreateError!i32 {
 enum ChanState { Init, Open, Closed }
 package OwnedChannel { pub state: ChanState; manages buf: ByteBuffer; pub tag: i32 }
 
-fn require_open(ch: &OwnedChannel)
+fn require_open(ch: OwnedChannel^)
     contract { requires(state(ch, ChanState.Open)); }
 {}
 
-fn bad(ch: &mut OwnedChannel, fresh: OwnedChannel)
+fn bad(ch: OwnedChannel~, fresh: OwnedChannel)
     contract {
         requires(state(ch, ChanState.Open));
         requires(state(fresh, ChanState.Init));
     }
 {
-    *ch = fresh
+    ch.* = fresh
     require_open(ch)
 }
 
 fn main() -> i32 {
     var ch = OwnedChannel { state: ChanState.Open, buf: bytes_new(), tag: 1 }
     let fresh = OwnedChannel { state: ChanState.Init, buf: bytes_new(), tag: 2 }
-    bad(&mut ch, fresh)
+    bad(ch~, fresh)
     return 0
 }
 "#,
@@ -834,7 +834,7 @@ fn main() -> i32 {
 enum ChanState { Init, Open, Closed }
 package OwnedChannel { pub state: ChanState; manages buf: ByteBuffer; pub tag: i32 }
 
-fn bad(ch: &mut OwnedChannel, fresh: OwnedChannel)
+fn bad(ch: OwnedChannel~, fresh: OwnedChannel)
     contract {
         requires(state(ch, ChanState.Open));
         requires(state(fresh, ChanState.Open));
@@ -844,13 +844,13 @@ fn bad(ch: &mut OwnedChannel, fresh: OwnedChannel)
     var dirty = fresh
     dirty.state = ChanState.Closed
     dirty.state = ChanState.Open
-    *ch = dirty
+    ch.* = dirty
 }
 
 fn main() -> i32 {
     var ch = OwnedChannel { state: ChanState.Open, buf: bytes_new(), tag: 1 }
     let fresh = OwnedChannel { state: ChanState.Open, buf: bytes_new(), tag: 2 }
-    bad(&mut ch, fresh)
+    bad(ch~, fresh)
     return 0
 }
 "#,
@@ -868,27 +868,27 @@ fn worker(v: i32) -> i32 contract { effects(suspend) } {
     return v
 }
 
-fn bad(slot: &mut Task<i32>, give fresh: Task<i32>)
+fn bad(slot: Task<i32>~, give fresh: Task<i32>)
     contract {
         requires(state(slot, Closed));
         requires(state(fresh, Open, Closing, Closed));
         provides(state(slot, Closed));
     }
 {
-    *slot = give fresh
+    slot.* = give fresh
 }
 
-fn main() -> TaskCreateError!i32 {
-    var t0 = task_create(worker, 1)?
-    task_request_cancel(&mut t0)
+fn main() -> i32!TaskCreateError {
+    var t0 = task_create(worker, 1)!
+    task_request_cancel(t0~)
     loop {
-        match task_poll_close(&mut t0) {
+        match task_poll_close(t0~) {
             Poll.Pending() => { continue },
             Poll.Ready(_) => { break }
         }
     }
-    let t1 = task_create(worker, 2)?
-    bad(&mut t0, give t1)
+    let t1 = task_create(worker, 2)!
+    bad(t0~, give t1)
     task_finish_destroy(give t0)
     return 0
 }
@@ -906,7 +906,7 @@ fn main() -> TaskCreateError!i32 {
 enum ChanState { Init, Open, Closed }
 package OwnedChannel { pub state: ChanState; manages buf: ByteBuffer; pub tag: i32 }
 
-fn bad(a: &mut OwnedChannel, b: &mut OwnedChannel, fresh: OwnedChannel, flag: bool)
+fn bad(a: OwnedChannel~, b: OwnedChannel~, fresh: OwnedChannel, flag: bool)
     contract {
         requires(state(a, ChanState.Open));
         requires(state(b, ChanState.Open));
@@ -915,14 +915,14 @@ fn bad(a: &mut OwnedChannel, b: &mut OwnedChannel, fresh: OwnedChannel, flag: bo
     }
 {
     let r = if flag { a } else { b }
-    *r = fresh
+    r.* = fresh
 }
 
 fn main() -> i32 {
     var a = OwnedChannel { state: ChanState.Open, buf: bytes_new(), tag: 1 }
     var b = OwnedChannel { state: ChanState.Open, buf: bytes_new(), tag: 2 }
     let fresh = OwnedChannel { state: ChanState.Init, buf: bytes_new(), tag: 3 }
-    bad(&mut a, &mut b, fresh, true)
+    bad(a~, b~, fresh, true)
     return 0
 }
 "#,

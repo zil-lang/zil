@@ -4,8 +4,8 @@ resource Token { value:i32 }
 impl Drop for Token {fn drop(self:Self){unsafe{putchar(.value)}}}
 package Item {manages token:Token;pub id:i32}
 
-fn item(expected:i32,created:&mut i32)->Item {
-    *created+=1
+fn item(expected:i32,created:i32~)->Item {
+    created.*+=1
     unsafe{putchar(expected+32)}
     return Item{token:Token{value:expected},id:expected}
 }
@@ -18,13 +18,13 @@ fn prefix(items:Store<Item>,length:i64)->bool {
     }
     return true
 }
-fn push_owned(items:Store<Item>,expected:i32,created:&mut i32)->i32 {
+fn push_owned(items:Store<Item>,expected:i32,created:i32~)->i32 {
     let length=store.len(items)
     let capacity=store.capacity(items)
-    let count=*created
+    let count=created.*
     match store.push_growing(items,item(expected,created)) {
         .err(returned)=>{
-            if returned.id!=expected || *created!=count+1 {return 11}
+            if returned.id!=expected || created.*!=count+1 {return 11}
             if store.capacity(items)!=capacity || !prefix(items,length) {return 12}
             match store.push_growing(items,returned) {
                 .err(_)=>{return 13},
@@ -33,7 +33,7 @@ fn push_owned(items:Store<Item>,expected:i32,created:&mut i32)->i32 {
         },
         .ok(_)=>{}
     }
-    if *created!=count+1 || !prefix(items,length+1) {return 14}
+    if created.*!=count+1 || !prefix(items,length+1) {return 14}
     if store.capacity(items)<length+1 {return 15}
     return 0
 }
@@ -43,7 +43,7 @@ fn push_copy(items:Store<i64>,expected:i64)->i32 {
     match store.push_growing(items,expected) {
         .err(returned)=>{
             if returned!=expected || store.len(items)!=length || store.capacity(items)!=capacity {return 21}
-            if length>0 && *store_at(items,0)!=10 {return 22}
+            if length>0 && store_at(items,0).*!=10 {return 22}
             match store.push_growing(items,returned) {
                 .err(_)=>{return 23},
                 .ok(_)=>{}
@@ -51,22 +51,22 @@ fn push_copy(items:Store<i64>,expected:i64)->i32 {
         },
         .ok(_)=>{}
     }
-    if store.len(items)!=length+1 || *store_at(items,length)!=expected {return 24}
-    if length>0 && *store_at(items,0)!=10 {return 25}
+    if store.len(items)!=length+1 || store_at(items,length).*!=expected {return 24}
+    if length>0 && store_at(items,0).*!=10 {return 25}
     return 0
 }
 fn dispose(value:Item){}
 fn main()->i32 {
     let items:Store<Item>=store.new()
     var created:i32=0
-    let first=push_owned(items,65,&mut created)
+    let first=push_owned(items,65,created~)
     if first!=0 {return first}
-    let second=push_owned(items,66,&mut created)
+    let second=push_owned(items,66,created~)
     if second!=0 {return second}
-    let third=push_owned(items,67,&mut created)
+    let third=push_owned(items,67,created~)
     if third!=0 {return third}
     if created!=3 || !prefix(items,3) || store.capacity(items)!=4 {return 31}
-    let fourth=push_owned(items,68,&mut created)
+    let fourth=push_owned(items,68,created~)
     if fourth!=0 {return fourth}
     if created!=4 || !prefix(items,4) || store.capacity(items)!=4 {return 36}
     let values:Store<i64>=store.new()

@@ -6,7 +6,7 @@ pub enum Error { InvalidUtf8, Range, Capacity, Allocation, Internal, InvalidScal
 pub package String { manages data:ByteBuffer }
 
 pub fn empty()->String { return String{data:bytes_new()} }
-pub fn from_utf8(source:&[u8], byte_limit:i64)->Error!String {
+pub fn from_utf8(source:[u8]^, byte_limit:i64)->String!Error {
     let valid=utf8.locate(source,0,0)
     if valid.error>=0 { return Error.InvalidUtf8 }
     if byte_limit<0 || source.len()>byte_limit { return Error.Capacity }
@@ -19,15 +19,15 @@ pub fn from_utf8(source:&[u8], byte_limit:i64)->Error!String {
     }
     return String{data:give data}
 }
-pub fn byte_len(value:&String)->i64 { return bytes_len(value.data) }
-pub fn scalar_len(value:&String)->i64 { return utf8.locate(bytes_view(value.data),0,0).count }
-pub fn capacity(value:&String)->i64 { return bytes_capacity(value.data) }
-pub fn as_bytes(value:&String)->&[u8] { return bytes_view(value.data) }
+pub fn byte_len(value:String^)->i64 { return bytes_len(value.data) }
+pub fn scalar_len(value:String^)->i64 { return utf8.locate(bytes_view(value.data),0,0).count }
+pub fn capacity(value:String^)->i64 { return bytes_capacity(value.data) }
+pub fn as_bytes(value:String^)->[u8]^ { return bytes_view(value.data) }
 pub fn into_bytes(value:String)->ByteBuffer contract { result(give) } { return give value.data }
-pub fn clone(value:&String, byte_limit:i64)->Error!String { return from_utf8(bytes_view(value.data),byte_limit) }
+pub fn clone(value:String^, byte_limit:i64)->String!Error { return from_utf8(bytes_view(value.data),byte_limit) }
 
 // begin/end count Unicode scalars, not bytes or grapheme clusters.
-pub fn replace(value:&mut String, begin:i64, end:i64, insertion:&[u8], byte_limit:i64)->Error!void {
+pub fn replace(value:String~, begin:i64, end:i64, insertion:[u8]^, byte_limit:i64)->void!Error {
     let result=text_edit.replace_in_place(value.data,begin,end,insertion,byte_limit)
     if result.code==0 { return () }
     if result.code==1 || result.code==2 { return Error.InvalidUtf8 }
@@ -36,14 +36,14 @@ pub fn replace(value:&mut String, begin:i64, end:i64, insertion:&[u8], byte_limi
     if result.code==5 { return Error.Allocation }
     return Error.Internal
 }
-pub fn append(value:&mut String, insertion:&[u8], byte_limit:i64)->Error!void {
+pub fn append(value:String~, insertion:[u8]^, byte_limit:i64)->void!Error {
     let end=scalar_len(value)
     return replace(value,end,end,insertion,byte_limit)
 }
-pub fn clear(value:&mut String) { bytes_truncate(value.data,0) }
-pub fn scalar_at(value:&String, byte_offset:i64)->utf8.Scalar { return utf8.decode(bytes_view(value.data),byte_offset) }
+pub fn clear(value:String~) { bytes_truncate(value.data,0) }
+pub fn scalar_at(value:String^, byte_offset:i64)->utf8.Scalar { return utf8.decode(bytes_view(value.data),byte_offset) }
 // Index by Unicode scalar position. A byte offset can be used with scalar_at.
-pub fn scalar_at_index(value:&String,index:i64)->Error!i32 {
+pub fn scalar_at_index(value:String^,index:i64)->i32!Error {
     if index<0 || index==9223372036854775807 {return Error.Range}
     let view=bytes_view(value.data)
     let bounds=utf8.locate(view,index,index+1)
@@ -54,10 +54,10 @@ pub fn scalar_at_index(value:&String,index:i64)->Error!i32 {
     return decoded.value
 }
 
-pub fn is_empty(value:&String)->bool { return byte_len(value)==0 }
+pub fn is_empty(value:String^)->bool { return byte_len(value)==0 }
 // UTF-8 preserves Unicode scalar order in lexicographic byte order.
 // Return -1, 0, or 1; no normalization or locale collation is performed.
-pub fn compare(left:&String, right:&String)->i32 {
+pub fn compare(left:String^, right:String^)->i32 {
     let a=bytes_view(left.data)
     let b=bytes_view(right.data)
     var at:i64=0
@@ -74,7 +74,7 @@ pub fn compare(left:&String, right:&String)->i32 {
 // Return the scalar index of the first match at or after start, or -1.
 // The needle is fully validated even when the haystack is empty or start is
 // beyond its last possible match. Empty needles match at start, including end.
-pub fn find_from(value:&String, needle:&[u8], start:i64)->Error!i64 {
+pub fn find_from(value:String^, needle:[u8]^, start:i64)->i64!Error {
     let checked=utf8.locate(needle,0,0)
     if checked.error>=0 { return Error.InvalidUtf8 }
     let haystack=bytes_view(value.data)
@@ -96,39 +96,39 @@ pub fn find_from(value:&String, needle:&[u8], start:i64)->Error!i64 {
     }
     return i64(-1)
 }
-pub fn find(value:&String, needle:&[u8])->Error!i64 {
+pub fn find(value:String^, needle:[u8]^)->i64!Error {
     return find_from(value,needle,0)
 }
-pub fn reserve(value:&mut String, capacity:i64, byte_limit:i64)->Error!void {
+pub fn reserve(value:String~, capacity:i64, byte_limit:i64)->void!Error {
     if capacity<0 || byte_limit<0 || capacity>byte_limit { return Error.Capacity }
     if !bytes_reserve(value.data,capacity) { return Error.Allocation }
     return ()
 }
-pub fn push_scalar(value:&mut String, scalar:i32, byte_limit:i64)->Error!void {
+pub fn push_scalar(value:String~, scalar:i32, byte_limit:i64)->void!Error {
     let width=utf8.encoded_len(scalar)
     if width==0 { return Error.InvalidScalar }
     var encoded=[0u8,0u8,0u8,0u8]
-    if utf8.encode(scalar,&mut encoded[..])!=width { return Error.Internal }
-    return append(value,&encoded[..width],byte_limit)
+    if utf8.encode(scalar,encoded[..]~)!=width { return Error.Internal }
+    return append(value,encoded[..width]^,byte_limit)
 }
-pub fn truncate(value:&mut String, scalar_count:i64)->Error!void {
+pub fn truncate(value:String~, scalar_count:i64)->void!Error {
     let bounds=utf8.locate(bytes_view(value.data),0,scalar_count)
     if scalar_count<0 || bounds.last<0 { return Error.Range }
     if !bytes_truncate(value.data,bounds.last) { return Error.Internal }
     return ()
 }
-pub fn substring(value:&String, begin:i64, end:i64, byte_limit:i64)->Error!String {
+pub fn substring(value:String^, begin:i64, end:i64, byte_limit:i64)->String!Error {
     let bounds=utf8.locate(bytes_view(value.data),begin,end)
     if begin<0 || end<begin || bounds.first<0 || bounds.last<0 { return Error.Range }
     let view=bytes_view(value.data)
-    return from_utf8(&view[bounds.first..bounds.last],byte_limit)
+    return from_utf8(view[bounds.first..bounds.last]^,byte_limit)
 }
 
 fn is_ascii_whitespace(byte:u8)->bool {
     return byte==32u8 || byte==9u8 || byte==13u8 || byte==10u8
 }
 
-fn bytes_match_at(haystack:&[u8], offset:i64, needle:&[u8])->bool {
+fn bytes_match_at(haystack:[u8]^, offset:i64, needle:[u8]^)->bool {
     if needle.len()>haystack.len()-offset { return false }
     var at:i64=0
     while at<needle.len() {
@@ -138,7 +138,7 @@ fn bytes_match_at(haystack:&[u8], offset:i64, needle:&[u8])->bool {
     return true
 }
 
-fn push_part(items:Store<String>, item:String)->Error!void {
+fn push_part(items:Store<String>, item:String)->void!Error {
     let length=store_len(items)
     let cap=store_capacity(items)
     if length>=cap {
@@ -156,7 +156,7 @@ fn push_part(items:Store<String>, item:String)->Error!void {
     }
 }
 
-fn append_bytes_bounded(out:ByteBuffer, slice:&[u8], byte_limit:i64)->Error!void {
+fn append_bytes_bounded(out:ByteBuffer, slice:[u8]^, byte_limit:i64)->void!Error {
     let cur=bytes_len(out)
     if slice.len()>byte_limit-cur { return Error.Capacity }
     let needed=cur+slice.len()
@@ -181,92 +181,92 @@ fn append_bytes_bounded(out:ByteBuffer, slice:&[u8], byte_limit:i64)->Error!void
 
 // Prefix/suffix/substring predicates validate the pattern as UTF-8 even when
 // value is empty or shorter than the pattern.
-pub fn starts_with(value:&String, prefix:&[u8])->Error!bool {
+pub fn starts_with(value:String^, prefix:[u8]^)->bool!Error {
     if utf8.locate(prefix,0,0).error>=0 { return Error.InvalidUtf8 }
     let view=bytes_view(value.data)
     return bytes_match_at(view,0,prefix)
 }
 
-pub fn ends_with(value:&String, suffix:&[u8])->Error!bool {
+pub fn ends_with(value:String^, suffix:[u8]^)->bool!Error {
     if utf8.locate(suffix,0,0).error>=0 { return Error.InvalidUtf8 }
     let view=bytes_view(value.data)
     if suffix.len()>view.len() { return false }
     return bytes_match_at(view,view.len()-suffix.len(),suffix)
 }
 
-pub fn contains(value:&String, needle:&[u8])->Error!bool {
-    let idx=find(value,needle)?
+pub fn contains(value:String^, needle:[u8]^)->bool!Error {
+    let idx=find(value,needle)!
     return idx>=0
 }
 
 // Trims leading/trailing ASCII whitespace (' ', '\t', '\r', '\n').
-pub fn trim_start(value:&String, byte_limit:i64)->Error!String {
+pub fn trim_start(value:String^, byte_limit:i64)->String!Error {
     let view=bytes_view(value.data)
     var begin:i64=0
     while begin<view.len() && is_ascii_whitespace(view[begin]) { begin+=1 }
-    return from_utf8(&view[begin..view.len()],byte_limit)
+    return from_utf8(view[begin..view.len()]^,byte_limit)
 }
 
-pub fn trim_end(value:&String, byte_limit:i64)->Error!String {
+pub fn trim_end(value:String^, byte_limit:i64)->String!Error {
     let view=bytes_view(value.data)
     var end=view.len()
     while end>0 && is_ascii_whitespace(view[end-1]) { end-=1 }
-    return from_utf8(&view[0..end],byte_limit)
+    return from_utf8(view[0..end]^,byte_limit)
 }
 
-pub fn trim(value:&String, byte_limit:i64)->Error!String {
+pub fn trim(value:String^, byte_limit:i64)->String!Error {
     let view=bytes_view(value.data)
     var begin:i64=0
     while begin<view.len() && is_ascii_whitespace(view[begin]) { begin+=1 }
     var end=view.len()
     while end>begin && is_ascii_whitespace(view[end-1]) { end-=1 }
-    return from_utf8(&view[begin..end],byte_limit)
+    return from_utf8(view[begin..end]^,byte_limit)
 }
 
 // Splits value on non-overlapping occurrences of UTF-8 separator sep.
 // An empty separator splits around every Unicode scalar (including leading and
 // trailing empty parts). byte_limit bounds the total emitted payload bytes.
-pub fn split(value:&String, sep:&[u8], byte_limit:i64)->Error!Store<String> contract {result(create)} {
+pub fn split(value:String^, sep:[u8]^, byte_limit:i64)->Store<String>!Error contract {result(create)} {
     if utf8.locate(sep,0,0).error>=0 { return Error.InvalidUtf8 }
     if byte_limit<0 { return Error.Capacity }
     let out:Store<String>=store_new()
     let view=bytes_view(value.data)
     var remaining=byte_limit
     if sep.len()==0 {
-        push_part(out,empty())?
+        push_part(out,empty())!
         var at:i64=0
         while at<view.len() {
             let decoded=utf8.decode(view,at)
             if decoded.status!=1 { return Error.Internal }
-            let part=from_utf8(&view[at..decoded.next],remaining)?
+            let part=from_utf8(view[at..decoded.next]^,remaining)!
             remaining-=decoded.next-at
-            push_part(out,part)?
+            push_part(out,part)!
             at=decoded.next
         }
-        push_part(out,empty())?
+        push_part(out,empty())!
         return give out
     }
     var seg_start:i64=0
     var at:i64=0
     while at<=view.len()-sep.len() {
         if bytes_match_at(view,at,sep) {
-            let part=from_utf8(&view[seg_start..at],remaining)?
+            let part=from_utf8(view[seg_start..at]^,remaining)!
             remaining-=at-seg_start
-            push_part(out,part)?
+            push_part(out,part)!
             at+=sep.len()
             seg_start=at
         } else {
             at+=1
         }
     }
-    let tail=from_utf8(&view[seg_start..view.len()],remaining)?
-    push_part(out,tail)?
+    let tail=from_utf8(view[seg_start..view.len()]^,remaining)!
+    push_part(out,tail)!
     return give out
 }
 
 // Splits value into lines terminated by '\n' or "\r\n", omitting a trailing
 // empty line after a final line terminator (matching Rust str::lines).
-pub fn lines(value:&String, byte_limit:i64)->Error!Store<String> contract {result(create)} {
+pub fn lines(value:String^, byte_limit:i64)->Store<String>!Error contract {result(create)} {
     if byte_limit<0 { return Error.Capacity }
     let out:Store<String>=store_new()
     let view=bytes_view(value.data)
@@ -279,9 +279,9 @@ pub fn lines(value:&String, byte_limit:i64)->Error!Store<String> contract {resul
         if at<view.len() && line_end>start && view[line_end-1]==13u8 {
             line_end-=1
         }
-        let part=from_utf8(&view[start..line_end],remaining)?
+        let part=from_utf8(view[start..line_end]^,remaining)!
         remaining-=line_end-start
-        push_part(out,part)?
+        push_part(out,part)!
         if at<view.len() {
             start=at+1
         } else {
@@ -293,20 +293,20 @@ pub fn lines(value:&String, byte_limit:i64)->Error!Store<String> contract {resul
 
 // Replaces all non-overlapping occurrences of UTF-8 pattern `from` with `to`.
 // An empty `from` inserts `to` before each Unicode scalar and at the end.
-pub fn replace_all(value:&String, from:&[u8], to:&[u8], byte_limit:i64)->Error!String {
+pub fn replace_all(value:String^, from:[u8]^, to:[u8]^, byte_limit:i64)->String!Error {
     if utf8.locate(from,0,0).error>=0 { return Error.InvalidUtf8 }
     if utf8.locate(to,0,0).error>=0 { return Error.InvalidUtf8 }
     if byte_limit<0 { return Error.Capacity }
     let view=bytes_view(value.data)
     let out=bytes_new()
     if from.len()==0 {
-        append_bytes_bounded(out,to,byte_limit)?
+        append_bytes_bounded(out,to,byte_limit)!
         var at:i64=0
         while at<view.len() {
             let decoded=utf8.decode(view,at)
             if decoded.status!=1 { return Error.Internal }
-            append_bytes_bounded(out,&view[at..decoded.next],byte_limit)?
-            append_bytes_bounded(out,to,byte_limit)?
+            append_bytes_bounded(out,view[at..decoded.next]^,byte_limit)!
+            append_bytes_bounded(out,to,byte_limit)!
             at=decoded.next
         }
         return String{data:give out}
@@ -316,9 +316,9 @@ pub fn replace_all(value:&String, from:&[u8], to:&[u8], byte_limit:i64)->Error!S
     while at<=view.len()-from.len() {
         if bytes_match_at(view,at,from) {
             if at>seg_start {
-                append_bytes_bounded(out,&view[seg_start..at],byte_limit)?
+                append_bytes_bounded(out,view[seg_start..at]^,byte_limit)!
             }
-            append_bytes_bounded(out,to,byte_limit)?
+            append_bytes_bounded(out,to,byte_limit)!
             at+=from.len()
             seg_start=at
         } else {
@@ -326,7 +326,7 @@ pub fn replace_all(value:&String, from:&[u8], to:&[u8], byte_limit:i64)->Error!S
         }
     }
     if seg_start<view.len() {
-        append_bytes_bounded(out,&view[seg_start..view.len()],byte_limit)?
+        append_bytes_bounded(out,view[seg_start..view.len()]^,byte_limit)!
     }
     return String{data:give out}
 }

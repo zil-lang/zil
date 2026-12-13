@@ -1,8 +1,8 @@
-package Session<life a,life b>{manages bytes:ByteBuffer;left:&'a i32;right:&'b mut i32}
-fn make<life a,life b>(left:&'a i32,right:&'b mut i32)->Session<'a,'b>{
-    return Session::<'a,'b>{bytes:bytes_new(),left:left,right:right}
+package Session<@a,@b>{manages bytes:ByteBuffer;left:i32^a;right:i32~b}
+fn make<@a,@b>(left:i32^a,right:i32~b)->Session<@a, @b>{
+    return Session::<@a, @b>{bytes:bytes_new(),left:left,right:right}
 }
-fn replace<life a,life b>(session:&mut Session<'a,'b>,next:&'b mut i32){
+fn replace<@a,@b>(session:Session<@a, @b>~,next:i32~b){
     session.right=next
 }
 fn main()->i32{
@@ -10,13 +10,13 @@ fn main()->i32{
     var old=2
     var next=3
     if true {
-        var session=make(&left,&mut old)
+        var session=make(left^,old~)
         let detached=session.left
-        replace(&mut session,&mut next)
+        replace(session~,next~)
         old=7
-        if *detached!=1{return 1}
+        if detached.*!=1{return 1}
         let current=session.right
-        *current=*current+1
+        current.*=current.*+1
     }
     if old==7 && next==4{return 0}
     return 2

@@ -16,15 +16,15 @@ mod owned_results;
 #[path = "store_push_growing/consumers.rs"]
 mod store_push_growing;
 
-const KEY_EQ: &str = "pub trait KeyEq { fn same(self:&Self,other:&Self)->bool; }";
+const KEY_EQ: &str = "pub trait KeyEq { fn same(self:Self^,other:Self^)->bool; }";
 const QUERY: &str =
-    "import key_eq; pub fn equal<K:StoreElement+key_eq.KeyEq>(a:&K,b:&K)->bool{return a.same(b)}";
+    "import key_eq; pub fn equal<K:StoreElement+key_eq.KeyEq>(a:K^,b:K^)->bool{return a.same(b)}";
 const MAIN: &str = r#"
 import key_eq
 import query
 package Item { manages data:ByteBuffer; key:i64 }
 impl key_eq.KeyEq for Item {
-    fn same(self:&Self,other:&Self)->bool{return self.key==other.key}
+    fn same(self:Self^,other:Self^)->bool{return self.key==other.key}
 }
 fn main()->i32 {
     let buffer=bytes_new()
@@ -32,8 +32,8 @@ fn main()->i32 {
     let first=Item{data:give buffer,key:7}
     let second=Item{data:bytes_new(),key:7}
     let third=Item{data:bytes_new(),key:8}
-    if !query.equal(&first,&second) {return 2}
-    if query.equal(&first,&third) {return 3}
+    if !query.equal(first^,second^) {return 2}
+    if query.equal(first^,third^) {return 3}
     if bytes_view(first.data)[0]!=65u8 {return 4}
     return 0
 }
@@ -120,7 +120,7 @@ fn owning_package_shared_trait_rejects_wrong_provider_and_bad_definitions() {
         );
         report
     };
-    let missing = MAIN.replace("impl key_eq.KeyEq for Item {\n    fn same(self:&Self,other:&Self)->bool{return self.key==other.key}\n}", "");
+    let missing = MAIN.replace("impl key_eq.KeyEq for Item {\n    fn same(self:Self^,other:Self^)->bool{return self.key==other.key}\n}", "");
     check(
         &[("main", &missing), ("key_eq", KEY_EQ), ("query", QUERY)],
         ResultCategory::SafeReject,
@@ -222,8 +222,8 @@ fn owning_package_shared_trait_rejects_wrong_provider_and_bad_definitions() {
 
 #[test]
 fn owning_package_shared_trait_scalar_and_unit_methods_reach_generic_library() {
-    let protocol = "pub trait Inspect{fn score(self:&Self)->i64;fn touch(self:&Self);}";
-    let library = "import protocol;pub fn inspect<K:StoreElement+protocol.Inspect>(value:&K)->i64{value.touch();return value.score()}";
+    let protocol = "pub trait Inspect{fn score(self:Self^)->i64;fn touch(self:Self^);}";
+    let library = "import protocol;pub fn inspect<K:StoreElement+protocol.Inspect>(value:K^)->i64{value.touch();return value.score()}";
     let main = "import protocol;import library;package Item{manages data:ByteBuffer;key:i64}impl protocol.Inspect for Item{fn score(self:&Self)->i64{return self.key}fn touch(self:&Self){let observed=self.key}}fn main()->i32{let value=Item{data:bytes_new(),key:7};return i32(library.inspect(&value)-7)}";
     let files = [("main", main), ("protocol", protocol), ("library", library)];
     let report = compile_project(
@@ -275,16 +275,16 @@ import query
 import inverse_query
 package Item {manages data:ByteBuffer; key:i64}
 impl key_eq.KeyEq for Item {
-    fn same(self:&Self,other:&Self)->bool{return self.key==other.key}
+    fn same(self:Self^,other:Self^)->bool{return self.key==other.key}
 }
 impl inverse.KeyEq for Item {
-    fn same(self:&Self,other:&Self)->bool{return self.key!=other.key}
+    fn same(self:Self^,other:Self^)->bool{return self.key!=other.key}
 }
 fn main()->i32 {
     let a=Item{data:bytes_new(),key:7}
     let b=Item{data:bytes_new(),key:7}
-    if !query.equal(&a,&b) {return 1}
-    if inverse_query.equal(&a,&b) {return 2}
+    if !query.equal(a^,b^) {return 1}
+    if inverse_query.equal(a^,b^) {return 2}
     return 0
 }
 "#;
@@ -410,45 +410,45 @@ fn shared_i64_field(types: &[zil_ir::Type], address: ValueId, value: ValueId) ->
 
 const MUTABLE_PROTOCOL: &str = r#"
 pub trait Control {
- fn reset(self:&mut Self);
- fn replace(self:&mut Self,value:i64)->i64;
- fn read(self:&Self)->i64;
+ fn reset(self:Self~);
+ fn replace(self:Self~,value:i64)->i64;
+ fn read(self:Self^)->i64;
 }
 "#;
 const MUTABLE_MODEL: &str = r#"
 import control
 pub package Item {manages data:ByteBuffer; key:i64}
 impl control.Control for Item {
- fn reset(self:&mut Self){self.key=0}
- fn replace(self:&mut Self,value:i64)->i64{let old=self.key;self.key=value;return old}
- fn read(self:&Self)->i64{return self.key}
+ fn reset(self:Self~){self.key=0}
+ fn replace(self:Self~,value:i64)->i64{let old=self.key;self.key=value;return old}
+ fn read(self:Self^)->i64{return self.key}
 }
 pub enum Error{Allocation}
-pub fn make()->Error!Item {
+pub fn make()->Item!Error {
  let data=bytes_new()
  if !bytes_reserve(data,1) || !bytes_push(data,65u8){return Error.Allocation}
  return Item{data:give data,key:9}
 }
-pub fn byte(value:&Item)->u8{return bytes_view(value.data)[0]}
+pub fn byte(value:Item^)->u8{return bytes_view(value.data)[0]}
 "#;
 const MUTABLE_LIBRARY: &str = r#"
 import control
 import model
-pub fn ordinary(value:&mut model.Item)->i64{value.reset();return value.replace(11)}
-pub fn reset<K:StoreElement+control.Control>(value:&mut K){value.reset()}
-pub fn replace<K:StoreElement+control.Control>(value:&mut K,n:i64)->i64{return value.replace(n)}
-pub fn read<K:StoreElement+control.Control>(value:&K)->i64{return value.read()}
+pub fn ordinary(value:model.Item~)->i64{value.reset();return value.replace(11)}
+pub fn reset<K:StoreElement+control.Control>(value:K~){value.reset()}
+pub fn replace<K:StoreElement+control.Control>(value:K~,n:i64)->i64{return value.replace(n)}
+pub fn read<K:StoreElement+control.Control>(value:K^)->i64{return value.read()}
 "#;
 const MUTABLE_MAIN: &str = r#"
 import model
 import library
-fn main()->model.Error!i32 {
- var value=model.make()?
- if library.ordinary(&mut value)!=0{return 1}
- if library.read(&value)!=11{return 2}
- library.reset(&mut value)
- if library.replace(&mut value,42)!=0{return 3}
- if library.read(&value)!=42 || model.byte(&value)!=65u8{return 4}
+fn main()->i32!model.Error {
+ var value=model.make()!
+ if library.ordinary(value~)!=0{return 1}
+ if library.read(value^)!=11{return 2}
+ library.reset(value~)
+ if library.replace(value~,42)!=0{return 3}
+ if library.read(value^)!=42 || model.byte(value^)!=65u8{return 4}
  return 0
 }
 "#;
@@ -689,10 +689,10 @@ fn owning_package_mutable_trait_keeps_shared_permissions_provider_identity_and_l
 #[test]
 fn owning_package_mutable_trait_default_body_preserves_actual_self_and_mode() {
     let protocol = MUTABLE_PROTOCOL.replace(
-        "fn reset(self:&mut Self);",
-        "fn reset(self:&mut Self){self.replace(0)}",
+        "fn reset(self:Self~);",
+        "fn reset(self:Self~){self.replace(0)}",
     );
-    let model = MUTABLE_MODEL.replace(" fn reset(self:&mut Self){self.key=0}\n", "");
+    let model = MUTABLE_MODEL.replace(" fn reset(self:Self~){self.key=0}\n", "");
     let report = compile_project(
         &project(&[
             ("main", MUTABLE_MAIN),
@@ -715,23 +715,23 @@ fn owning_package_mutable_trait_default_body_preserves_actual_self_and_mode() {
 }
 
 const MUTABLE_RAW: &str = r#"
-trait Control{fn replace(self:&mut Self,value:i64)->i64;}
+trait Control{fn replace(self:Self~,value:i64)->i64;}
 package Item{manages data:ByteBuffer;key:i64}
 package Other{manages data:ByteBuffer;key:i64}
 impl Control for Item{
- fn replace(self:&mut Self,value:i64)->i64{
+ fn replace(self:Self~,value:i64)->i64{
   let appended=bytes_push(self.data,66u8);let old=self.key;self.key=value;return old
  }
 }
 impl Control for Other{
- fn replace(self:&mut Self,value:i64)->i64{let old=self.key;self.key=value;return old}
+ fn replace(self:Self~,value:i64)->i64{let old=self.key;self.key=value;return old}
 }
-fn apply<K:StoreElement+Control>(value:&mut K,n:i64)->i64{return value.replace(n)}
+fn apply<K:StoreElement+Control>(value:K~,n:i64)->i64{return value.replace(n)}
 fn main()->i32{
  var value=Item{data:bytes_new(),key:1}
  let before=bytes_view(value.data)
  let size=before.len()
- let old=apply(&mut value,7)
+ let old=apply(value~,7)
  return i32(old+size-1)
 }
 "#;
@@ -1046,9 +1046,9 @@ fn owning_item_lending_iterator_checks_unused_generic_life_and_copy_obligations(
         control.to_json()
     );
     for body in [
-        "pub fn wrong<life a,life b,I:protocol.LendingIterator>(first:&'a mut I,second:&'b mut I)->Option<&'a I.Item>{return second.next()}",
+        "pub fn wrong<@a,@b,I:protocol.LendingIterator>(first:I~a,second:I~b)->Option<I.Item^a>{return second.next()}",
         "pub fn duplicate<I:protocol.LendingIterator>(value:I.Item)->(I.Item,I.Item){return (value,value)}",
-        "pub fn unbound<I>(cursor:&mut I){cursor.next()}",
+        "pub fn unbound<I>(cursor:I~){cursor.next()}",
     ] {
         let library = format!("{OWNING_LENDING_LIBRARY}\n{body}");
         let report = compile_project(

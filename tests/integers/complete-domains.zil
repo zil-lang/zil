@@ -32,8 +32,8 @@ fn result()->i32 {
     if -9223372036854775807isize/3isize!=-3074457345618258602isize || -9223372036854775807isize%3isize!=-1isize {return 13}
     if 7i8*18i8!=126i8 || 127i16*257i16!=32639i16 || 65535u32*65537u32!=4294967295u32 || 42isize*42isize!=1764isize {return 14}
     if 64i8*%4i8!=0i8 || 256i16*%256i16!=0i16 || 65536u32*%65536u32!=0u32 || 4294967296isize*%4294967296isize!=0isize {return 15}
-    if ~a!=127i8 || ~b!=32767i16 || ~c!=0u32 || ~d!=9223372036854775807isize {return 16}
-    if (0xaaaaaaaau32&0x55555555u32)!=0u32 || (0xaaaaaaaau32|0x55555555u32)!=c || (c^0x80000000u32)!=2147483647u32 {return 17}
+    if !a!=127i8 || !b!=32767i16 || !c!=0u32 || !d!=9223372036854775807isize {return 16}
+    if (0xaaaaaaaau32&0x55555555u32)!=0u32 || (0xaaaaaaaau32|0x55555555u32)!=c || (c|^0x80000000u32)!=2147483647u32 {return 17}
     let pure=#((65535u32*65537u32, -127i8/3i8, -32767i16%3i16, -9223372036854775807isize/3isize))
     if pure.0!=c || pure.1!=-42i8 || pure.2!=-1i16 || pure.3!=-3074457345618258602isize {return 18}
     return 0

@@ -12,8 +12,8 @@ fn main()->i32{
     unsafe{input=getchar();}
     let left=input==76;
     var value=initial(left);
-    let target=&mut value;
-    *target=if left{E.Right(2,R{code:66})}else{E.Left(R{code:68},1)};
+    let target=value~;
+    target.*=if left{E.Right(2,R{code:66})}else{E.Left(R{code:68},1)};
     match value{
         E.Left(r,n)=>{return n*100+r.code;},
         E.Right(n,r)=>{return n*100+r.code;},

@@ -18,11 +18,11 @@ pub package State {
     pub revision: i32
 }
 
-pub fn replace(input: State, count: i32) -> void!State {
+pub fn replace(input: State, count: i32) -> State!void {
     var current = input
-    current.children = storage.into_store(storage.prepare(count, 67)?)
+    current.children = storage.into_store(storage.prepare(count, 67)!)
     if store_len(current.children) != i64(count) { return () }
-    if count > 0 { storage.check_tail(current.children, 66 + count)? }
+    if count > 0 { storage.check_tail(current.children, 66 + count)! }
     current.revision = 1
     return current
 }

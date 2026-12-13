@@ -396,7 +396,7 @@ fn verify_no_commit_failure_and_may_origin_remain_distinct() {
 fn verify_nested_conditional_and_parameter_ordinal_are_real() {
     for (helpers, call) in [
         (
-            "fn reset(target:&mut P){target.owner=R{code:66};}fn relay(spare:&mut P,target:&mut P){reset(target);}",
+            "fn reset(target:P~){target.owner=R{code:66};}fn relay(spare:P~,target:P~){reset(target);}",
             "relay(&mut other,&mut packet)",
         ),
         (
@@ -404,7 +404,7 @@ fn verify_nested_conditional_and_parameter_ordinal_are_real() {
             "reset(false,&mut packet)",
         ),
         (
-            "fn reset(target:&mut P){target.owner=R{code:66};}fn relay(target:&mut P){reset(target);}fn outer(target:&mut P){relay(target);}",
+            "fn reset(target:P~){target.owner=R{code:66};}fn relay(target:P~){reset(target);}fn outer(target:P~){relay(target);}",
             "outer(&mut packet)",
         ),
     ] {
@@ -429,7 +429,7 @@ fn verify_nested_conditional_and_parameter_ordinal_are_real() {
 #[test]
 fn verify_actual_other_root_and_sibling_owner_are_not_retired() {
     positive(
-        "resource R{code:i32}package P{manages first:R;manages second:R;n:i32}fn reset(target:&mut P){target.first=R{code:67};}fn main()->i32{var packet=P{first:R{code:65},second:R{code:66},n:0};let old=packet.second;reset(&mut packet);return old.code}",
+        "resource R{code:i32}package P{manages first:R;manages second:R;n:i32}fn reset(target:P~){target.first=R{code:67};}fn main()->i32{var packet=P{first:R{code:65},second:R{code:66},n:0};let old=packet.second;reset(packet~);return old.code}",
     );
     let text = format!(
         "{PREFIX}fn reset(target:&mut P){{target.owner=R{{code:66}};}}fn main()->i32{{var packet=P{{owner:R{{code:65}},n:0}};var other=P{{owner:R{{code:67}},n:1}};let old=packet.owner;let left=&mut packet;let right=&mut other;reset(right);return old.code}}"

@@ -7,6 +7,6 @@ fn result()->u64 {
     let parent=Parent{values:give values}
     let first=store_at_mut(parent.values,0)
     let second=store_at_mut(parent.values,1)
-    *second=4u64
-    return *first+*second
+    second.*=4u64
+    return first.*+second.*
 }

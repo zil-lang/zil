@@ -7,7 +7,7 @@ pub package InsertError { pub key:string.String; pub reason:Failure }
 pub struct Put { pub replaced:bool; pub previous:i64 }
 pub package StringMap { manages keys:Store<string.String>; manages values:Store<i64> }
 
-fn index(keys:Store<string.String>,key:&string.String)->i64 {
+fn index(keys:Store<string.String>,key:string.String^)->i64 {
     let target=string.as_bytes(key)
     var at:i64=0
     while at<store_len(keys) {
@@ -22,11 +22,11 @@ fn index(keys:Store<string.String>,key:&string.String)->i64 {
     }
     return -1
 }
-fn at_value(items:Store<i64>,at:i64)->i64 {return *store_at(items,at)}
-fn set_value(items:Store<i64>,at:i64,value:i64) {let slot=store_at_mut(items,at);*slot=value}
+fn at_value(items:Store<i64>,at:i64)->i64 {return store_at(items,at).*}
+fn set_value(items:Store<i64>,at:i64,value:i64) {let slot=store_at_mut(items,at);slot.*=value}
 pub fn new()->StringMap {return StringMap{keys:store_new(),values:store_new()}}
-pub fn len(map:&StringMap)->i64 {return store_len(map.keys)}
-pub fn get(map:&StringMap,key:&string.String)->Option<i64> {
+pub fn len(map:StringMap^)->i64 {return store_len(map.keys)}
+pub fn get(map:StringMap^,key:string.String^)->Option<i64> {
     let at=index(map.keys,key)
     if at<0 {return Option.None}
     return Option.Some(at_value(map.values,at))
@@ -34,19 +34,19 @@ pub fn get(map:&StringMap,key:&string.String)->Option<i64> {
 // Indexed traversal preserves insertion order. Cloning makes the returned key
 // independent of later map mutation; a short limit or allocation failure is
 // reported by std.string, and an invalid index reports Range.
-pub fn key_clone_at(map:&StringMap,index:i64,byte_limit:i64)->string.Error!string.String {
+pub fn key_clone_at(map:StringMap^,index:i64,byte_limit:i64)->string.String!string.Error {
     if index<0 || index>=store_len(map.keys) {return string.Error.Range}
     let key=store_at(map.keys,index)
     return string.clone(key,byte_limit)
 }
-pub fn value_at(map:&StringMap,index:i64)->Option<i64> {
+pub fn value_at(map:StringMap^,index:i64)->Option<i64> {
     if index<0 || index>=store_len(map.values) {return Option.None}
     return Option.Some(at_value(map.values,index))
 }
 // Allocation failure preserves entries and returns the key; earlier successful
 // reserve operations may already have increased one Store capacity.
-pub fn insert(map:&mut StringMap,key:string.String,value:i64)->InsertError!Put {
-    let at=index(map.keys,&key)
+pub fn insert(map:StringMap~,key:string.String,value:i64)->Put!InsertError {
+    let at=index(map.keys,key^)
     if at>=0 {
         // A duplicate retains its original key and consumes the incoming key.
         let prior=at_value(map.values,at)
@@ -78,7 +78,7 @@ pub fn insert(map:&mut StringMap,key:string.String,value:i64)->InsertError!Put {
     }
 }
 
-pub fn remove(map:&mut StringMap,key:&string.String)->Failure!Option<i64> {
+pub fn remove(map:StringMap~,key:string.String^)->Option<i64>!Failure {
     let at=index(map.keys,key)
     if at<0 {return Option.None}
     match store.remove::<string.String>(map.keys,at) {

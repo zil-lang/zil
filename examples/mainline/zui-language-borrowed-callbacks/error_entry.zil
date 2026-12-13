@@ -1,3 +1,3 @@
 import model
 
-fn main() -> model.Item!i32 { return model.owned_error(68)? }
+fn main() -> i32!model.Item { return model.owned_error(68)! }

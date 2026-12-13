@@ -20,7 +20,7 @@ fn handle_one_connection(give conn: net.TcpStream) -> i32 {
                     match protocol.make_response(400, "Bad Request", "bad request") {
                         .err(_) => { return 32 },
                         .ok(bad_resp) => {
-                            match protocol.format_response(&bad_resp) {
+                            match protocol.format_response(bad_resp^) {
                                 .err(_) => { return 33 },
                                 .ok(formatted) => { wire_resp = give formatted }
                             }
@@ -28,10 +28,10 @@ fn handle_one_connection(give conn: net.TcpStream) -> i32 {
                     }
                 },
                 .ok(req) => {
-                    match router.dispatch(&req) {
+                    match router.dispatch(req^) {
                         .err(_) => { return 34 },
                         .ok(resp) => {
-                            match protocol.format_response(&resp) {
+                            match protocol.format_response(resp^) {
                                 .err(_) => { return 35 },
                                 .ok(formatted) => { wire_resp = give formatted }
                             }
@@ -56,7 +56,7 @@ fn handle_one_connection(give conn: net.TcpStream) -> i32 {
     }
 }
 
-fn server_worker(port_cell: &AtomicI32) -> i32 {
+fn server_worker(port_cell: AtomicI32^) -> i32 {
     match net.TcpListener.bind(net.localhost(), 0) {
         .err(_) => {
             atomic_store_ordered(port_cell, -1, MemoryOrder.Release)
@@ -101,11 +101,11 @@ fn server_worker(port_cell: &AtomicI32) -> i32 {
 
 fn send_raw_and_verify(
     port: i32,
-    label: &[u8],
-    raw_request: &[u8],
+    label: [u8]^,
+    raw_request: [u8]^,
     want_status: i32,
-    want_reason: &[u8],
-    want_body: &[u8]
+    want_reason: [u8]^,
+    want_body: [u8]^
 ) -> i32 {
     match net.TcpStream.connect(net.localhost(), port) {
         .err(_) => { return 40 },
@@ -130,17 +130,17 @@ fn send_raw_and_verify(
                         .err(_) => { return 45 },
                         .ok(resp) => {
                             if resp.status != want_status { return 46 }
-                            if !protocol.bytes_eq(protocol.response_reason(&resp), want_reason) {
+                            if !protocol.bytes_eq(protocol.response_reason(resp^), want_reason) {
                                 return 47
                             }
-                            if !protocol.bytes_eq(protocol.response_body(&resp), want_body) {
+                            if !protocol.bytes_eq(protocol.response_body(resp^), want_body) {
                                 return 48
                             }
                             match io.print(label) { .ok(_) => {}, .err(_) => { return 49 } }
                             match io.print(" -> ") { .ok(_) => {}, .err(_) => { return 49 } }
                             match io.print_i64(i64(resp.status)) { .ok(_) => {}, .err(_) => { return 49 } }
                             match io.print(" ") { .ok(_) => {}, .err(_) => { return 49 } }
-                            match io.println(protocol.response_body(&resp)) { .ok(_) => {}, .err(_) => { return 49 } }
+                            match io.println(protocol.response_body(resp^)) { .ok(_) => {}, .err(_) => { return 49 } }
                             return 0
                         }
                     }
@@ -152,13 +152,13 @@ fn send_raw_and_verify(
 
 fn send_http_and_verify(
     port: i32,
-    label: &[u8],
-    method: &[u8],
-    target: &[u8],
-    body: &[u8],
+    label: [u8]^,
+    method: [u8]^,
+    target: [u8]^,
+    body: [u8]^,
     want_status: i32,
-    want_reason: &[u8],
-    want_body: &[u8]
+    want_reason: [u8]^,
+    want_body: [u8]^
 ) -> i32 {
     match protocol.format_request(method, target, body) {
         .err(_) => { return 39 },
@@ -175,7 +175,7 @@ fn send_http_and_verify(
     }
 }
 
-fn wait_for_port(port_cell: &AtomicI32) -> i32 {
+fn wait_for_port(port_cell: AtomicI32^) -> i32 {
     var spins: i32 = 0
     while spins < 5000 {
         let p = atomic_load_ordered(port_cell, MemoryOrder.Acquire)
@@ -313,7 +313,7 @@ fn run_client_suite(port: i32) -> i32 {
 }
 
 fn main() -> i32 {
-    let (ok, rc) = atomic_scope(0, (port_cell: &AtomicI32) -> i32 => {
+    let (ok, rc) = atomic_scope(0, (port_cell: AtomicI32^) -> i32 => {
         let (created, server_rc, client_rc) = thread_scope(
             server_worker,
             port_cell,

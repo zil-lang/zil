@@ -4,7 +4,7 @@ use zil_driver::{NativeBackend, Optimization};
 use zil_ir::Type;
 
 const FORWARD: &str = include_str!("forward.zil");
-const SELECT: &str = "fn select<life a,life b>(p:&'a mut i64,q:&'b mut i64)->&'a mut i64{return p}fn result()->i64{var x:i64=40;var y:i64=2;let p=select(&mut x,&mut y);y=99;*p=*p+2;return x}";
+const SELECT: &str = "fn select<@a,@b>(p:i64~a,q:i64~b)->i64~a{return p}fn result()->i64{var x:i64=40;var y:i64=2;let p=select(x~,y~);y=99;p.*=p.*+2;return x}";
 
 fn native_profiles(text: &str, expected: i64) {
     let temp = Temp::new();
@@ -41,13 +41,13 @@ fn mutable_life_real_sources_keep_actual_origins_modes_and_native_abi() {
     for text in [
         FORWARD,
         SELECT,
-        "fn reborrow<life a>(p:&'a mut i64)->&'a mut i64{return &mut *p}fn result()->i64{var x:i64=40;let p=reborrow(&mut x);*p=*p+2;return x}",
-        "fn tail<life a>(p:&'a mut [i64])->&'a mut [i64]{return &mut p[1..]}fn result()->i64{var x:[i64;3]=[7,20,20];let p=tail(&mut x[..]);p[1]=22;return p[0]+p[1]}",
+        "fn reborrow<@a>(p:i64~a)->i64~a{return p.*~}fn result()->i64{var x:i64=40;let p=reborrow(x~);p.*=p.*+2;return x}",
+        "fn tail<@a>(p:[i64]~a)->[i64]~a{return p[1..]~}fn result()->i64{var x:[i64;3]=[7,20,20];let p=tail(x[..]~);p[1]=22;return p[0]+p[1]}",
         "struct Pair{value:i64}impl Pair{fn field<life a>(self:&'a mut Self)->&'a mut i64{return &mut self.value}}fn result()->i64{var x=Pair{value:40};let p=x.field();*p=*p+2;return x.value}",
-        "fn choose<life a>(p:&'a mut i64,q:&'a mut i64,first:bool)->&'a mut i64{if first{return p}return q}fn result()->i64{var x:i64=1;var y:i64=40;let p=choose(&mut x,&mut y,false);*p=*p+2;return y}",
-        "fn select<life a>(ignored:&'a i64,p:&'a mut i64)->&'a mut i64{return p}fn result()->i64{var ignored:i64=1;var x:i64=40;let p=select(&ignored,&mut x);ignored=99;*p=*p+2;return x}",
-        "fn read<life a>(p:&'a mut i64)->&'a i64{return &*p}fn result()->i64{var x:i64=40;let p=read(&mut x);let n=*p;x=2;return n+x}",
-        "fn right<life b,life a>(q:&'b mut i64,p:&'a mut i64)->&'a mut i64{return p}fn relay<life x,life y>(p:&'x mut i64,q:&'y mut i64)->&'x mut i64{return right(q,p)}fn result()->i64{var x:i64=40;var y:i64=1;let p=relay(&mut x,&mut y);y=100;*p=*p+2;return x}",
+        "fn choose<@a>(p:i64~a,q:i64~a,first:bool)->i64~a{if first{return p}return q}fn result()->i64{var x:i64=1;var y:i64=40;let p=choose(x~,y~,false);p.*=p.*+2;return y}",
+        "fn select<@a>(ignored:i64^a,p:i64~a)->i64~a{return p}fn result()->i64{var ignored:i64=1;var x:i64=40;let p=select(ignored^,x~);ignored=99;p.*=p.*+2;return x}",
+        "fn read<@a>(p:i64~a)->i64^a{return p.*^}fn result()->i64{var x:i64=40;let p=read(x~);let n=p.*;x=2;return n+x}",
+        "fn right<@b,@a>(q:i64~b,p:i64~a)->i64~a{return p}fn relay<@x,@y>(p:i64~x,q:i64~y)->i64~x{return right(q,p)}fn result()->i64{var x:i64=40;var y:i64=1;let p=relay(x~,y~);y=100;p.*=p.*+2;return x}",
         "fn forward<life a>(p:&'a mut i64)->&'a mut i64{return p}fn adjust(p:&mut i64){let q=forward(p);defer{*q=*q+2}}fn result()->i64{var x:i64=40;adjust(&mut x);return x}",
     ] {
         native_profiles(text, 42);
@@ -71,9 +71,9 @@ fn mutable_life_real_sources_keep_actual_origins_modes_and_native_abi() {
 #[test]
 fn mutable_life_source_origins_exclusive_windows_and_cleanup_reject_near_misses() {
     for text in [
-        "fn bad<life a,life b>(p:&'a mut i64,q:&'b mut i64)->&'a mut i64{return q}fn main(){}",
-        "fn bad<life a,life b>(p:&'a mut i64,q:&'b mut i64,first:bool)->&'a mut i64{if first{return p}return q}fn main(){}",
-        "fn bad<life a>(p:&'a mut i64)->&'a mut i64{var x:i64=1;return &mut x}fn main(){}",
+        "fn bad<@a,@b>(p:i64~a,q:i64~b)->i64~a{return q}fn main(){}",
+        "fn bad<@a,@b>(p:i64~a,q:i64~b,first:bool)->i64~a{if first{return p}return q}fn main(){}",
+        "fn bad<@a>(p:i64~a)->i64~a{var x:i64=1;return x~}fn main(){}",
     ] {
         let report = compile_source(&source(text), &CompileOptions::default());
         assert_eq!(
@@ -92,7 +92,7 @@ fn mutable_life_source_origins_exclusive_windows_and_cleanup_reject_near_misses(
         );
     }
     let report = compile_source(
-        &source("fn bad<life a>(p:&'a i64)->&'a mut i64{return &mut *p}fn main(){}"),
+        &source("fn bad<@a>(p:i64^a)->i64~a{return p.*~}fn main(){}"),
         &CompileOptions::default(),
     );
     assert_eq!(
@@ -125,13 +125,13 @@ fn mutable_life_source_origins_exclusive_windows_and_cleanup_reject_near_misses(
         );
     }
     reject(
-        "fn forward<life a>(p:&'a mut i64)->&'a mut i64{return p}fn result()->i64{var x:i64=40;let p=forward(&mut x);defer{*p=2}x=99;return 0}",
+        "fn forward<@a>(p:i64~a)->i64~a{return p}fn result()->i64{var x:i64=40;let p=forward(x~);defer{p.*=2}x=99;return 0}",
         ResultCategory::SafeReject,
         Phase::Analyze,
         "E-BORROW-CONFLICT",
     );
     reject(
-        "fn first<life a>(p:&'a mut i64,q:&'a mut i64)->&'a mut i64{return p}fn result()->i64{var x:i64=40;return *first(&mut x,&mut x)}",
+        "fn first<@a>(p:i64~a,q:i64~a)->i64~a{return p}fn result()->i64{var x:i64=40;return first(x~,x~).*}",
         ResultCategory::SafeReject,
         Phase::Verify,
         "E-BORROW-CONFLICT",
@@ -139,8 +139,8 @@ fn mutable_life_source_origins_exclusive_windows_and_cleanup_reject_near_misses(
     // Original mixed-mutable source bytes retained; terminal342 now proves
     // their uninstantiated template before permitting concrete execution.
     for text in [
-        "fn forward<T:Copy,life a>(p:&'a mut T)->&'a mut T{return p}fn main(){}",
-        "fn forward<T:Copy,life a>(p:&'a mut T)->&'a mut T{return p}fn result()->i64{var x:i64=40;return *forward(&mut x)}",
+        "fn forward<T:Copy,@a>(p:T~a)->T~a{return p}fn main(){}",
+        "fn forward<T:Copy,@a>(p:T~a)->T~a{return p}fn result()->i64{var x:i64=40;return forward(x~).*}",
     ] {
         let report = compile_source(&source(text), &CompileOptions::default());
         assert_eq!(
@@ -151,7 +151,7 @@ fn mutable_life_source_origins_exclusive_windows_and_cleanup_reject_near_misses(
         );
     }
     reject(
-        "fn local<life a>(p:&'a mut i64)->&'a mut i64{let q:&'a mut i64=p;return q}fn main(){}",
+        "fn local<@a>(p:i64~a)->i64~a{let q:i64~a=p;return q}fn main(){}",
         ResultCategory::Unsupported,
         Phase::Expand,
         "E-UNSUPPORTED",
@@ -159,7 +159,7 @@ fn mutable_life_source_origins_exclusive_windows_and_cleanup_reject_near_misses(
     let incomplete = include_str!("known-incomplete-unused-generic.zil");
     let called = incomplete.replace(
         "fn main(){}",
-        "fn result()->i64{var x:i64=40;return *bad(&mut x)}",
+        "fn result()->i64{var x:i64=40;return bad(x~).*}",
     );
     reject(
         &called,
@@ -211,7 +211,7 @@ fn mutable_life_raw_and_wire_return_bounds_need_independent_cfg_proofs() {
 #[test]
 fn mutable_life_raw_and_wire_cannot_upgrade_shared_authority() {
     let module = typed(
-        "fn forward<life a>(p:&'a mut i64)->&'a mut i64{return &mut *p}fn result()->i64{var x:i64=42;return *forward(&mut x)}",
+        "fn forward<@a>(p:i64~a)->i64~a{return p.*~}fn result()->i64{var x:i64=42;return forward(x~).*}",
     );
     let plan = zil_analyze::analyze(&module, &Limits::default()).unwrap();
     for mode in 0..2 {
@@ -321,7 +321,7 @@ fn mutable_life_raw_core_metadata_and_permissions_are_rechecked() {
 #[test]
 fn mutable_life_raw_wire_windows_ignore_declared_origin_permissions() {
     let module = typed(
-        "fn forward<life a>(p:&'a mut i64)->&'a mut i64{return p}fn result()->i64{var x:i64=40;let p=forward(&mut x);let q=forward(&mut x);*p=1;return *q}",
+        "fn forward<@a>(p:i64~a)->i64~a{return p}fn result()->i64{var x:i64=40;let p=forward(x~);let q=forward(x~);p.*=1;return q.*}",
     );
     // Analyze's candidate is not a certificate of exclusive permission. The
     // independent verifier must reconstruct the actual two conflicting loans.
@@ -348,8 +348,8 @@ fn mutable_life_raw_wire_windows_ignore_declared_origin_permissions() {
 #[test]
 fn mutable_life_modules_ct_and_source_caches_recheck_current_actual_windows() {
     let temp = Temp::new();
-    let api = "pub fn first<life a>(p:&'a mut i64,q:&'a mut i64)->&'a mut i64{return p}";
-    let main = "import api\nfn constant()->i64{return 2}fn result()->i64{var x:i64=40;var y:i64=1;let extra=#(constant());let p=api.first(&mut x,&mut y);y=99;*p=*p+extra;return x}";
+    let api = "pub fn first<@a>(p:i64~a,q:i64~a)->i64~a{return p}";
+    let main = "import api\nfn constant()->i64{return 2}fn result()->i64{var x:i64=40;var y:i64=1;let extra=#(constant());let p=api.first(x~,y~);y=99;p.*=p.*+extra;return x}";
     let project = |api: &str| zil_driver::ProjectSources {
         root: ModuleId(0),
         modules: vec![

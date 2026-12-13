@@ -6,7 +6,7 @@ enum Message { Data((Payload,Payload,Payload)), None }
 fn result()->i32 {
     var value=Message.Data((Payload{token:Token{code:65},n:20},Payload{token:Token{code:66},n:22},Payload{token:Token{code:67},n:0}));
     match value {
-        Message.Data((ref retained,moved,_))=>{let n=retained.n+moved.n;return n},
+        Message.Data((retained^,moved,_))=>{let n=retained.n+moved.n;return n},
         Message.None()=>{return 0}
     }
 }

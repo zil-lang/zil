@@ -1,6 +1,6 @@
 enum Fault { Bad }
-fn main()->Fault!i32 {
-    let value:Fault!i32=Fault.Bad;
-    let f=(arg:Fault!i32)->Fault!i32=>arg;
+fn main()->i32!Fault {
+    let value:i32!Fault=Fault.Bad;
+    let f=(arg:i32!Fault)->i32!Fault=>arg;
     return f(value);
 }

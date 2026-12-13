@@ -65,7 +65,7 @@ fn run_demo() -> i32 {
     }
 }
 
-fn load_manifest_specs(path: &[u8]) -> jobs.SchedulerError!Store<jobs.JobSpec> contract { result(create) } {
+fn load_manifest_specs(path: [u8]^) -> Store<jobs.JobSpec>!jobs.SchedulerError contract { result(create) } {
     match fs.read_to_bytes(path) {
         .err(_) => { return jobs.SchedulerError.Io },
         .ok(content) => {
@@ -78,7 +78,7 @@ fn load_manifest_specs(path: &[u8]) -> jobs.SchedulerError!Store<jobs.JobSpec> c
                 let at_end = i == data.len()
                 if at_end || data[i] == 10u8 {
                     let line = data[start..i]
-                    match jobs.parse_manifest_line(line, next_id)? {
+                    match jobs.parse_manifest_line(line, next_id)! {
                         Option.None() => {},
                         Option.Some(spec) => {
                             if !push_spec(specs, spec.id, spec.steps, spec.weight) {
@@ -96,7 +96,7 @@ fn load_manifest_specs(path: &[u8]) -> jobs.SchedulerError!Store<jobs.JobSpec> c
     }
 }
 
-fn run_batch(path: &[u8], per_job_budget: i32) -> i32 {
+fn run_batch(path: [u8]^, per_job_budget: i32) -> i32 {
     match load_manifest_specs(path) {
         .err(e) => {
             match e {
@@ -133,7 +133,7 @@ fn run_batch(path: &[u8], per_job_budget: i32) -> i32 {
     }
 }
 
-fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+fn bytes_eq(a: [u8]^, b: [u8]^) -> bool {
     if a.len() != b.len() {
         return false
     }

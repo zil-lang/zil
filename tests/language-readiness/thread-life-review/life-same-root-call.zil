@@ -1,2 +1,2 @@
-fn choose<life a>(shared:&'a i32,unique:&'a mut i32)->&'a mut i32{return unique}
-fn main()->i32{var x=5;let p=choose(&x,&mut x);return *p}
+fn choose<@a>(shared:i32^a,unique:i32~a)->i32~a{return unique}
+fn main()->i32{var x=5;let p=choose(x^,x~);return p.*}

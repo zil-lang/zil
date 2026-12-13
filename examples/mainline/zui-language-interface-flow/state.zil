@@ -4,7 +4,7 @@ pub package State<F> { manages items: Store<model.Item>; callback: F; total: i32
 pub fn make<F: FnMut() -> i32>(callback: F) -> State<F> {
     return State::<F> { items: collection.empty(), callback: callback, total: 0 }
 }
-pub fn run<F: FnMut() -> i32>(state: State<F>, count: i64) -> void!i32 {
+pub fn run<F: FnMut() -> i32>(state: State<F>, count: i64) -> i32!void {
     var current = state
     if !collection.reserve(current.items, count) { return () }
     var index: i64 = 0
@@ -12,7 +12,7 @@ pub fn run<F: FnMut() -> i32>(state: State<F>, count: i64) -> void!i32 {
         collection.push(current.items, model.item(i32(index) + 65))
         index += 1
     }
-    let callback = &mut current.callback
+    let callback = current.callback~
     index = 0
     while index < count {
         let item = store_at_mut(current.items, index)

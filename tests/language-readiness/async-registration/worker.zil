@@ -7,17 +7,17 @@ fn worker(seed:i32)->i32 {
     unsafe {
     var owner=c_register_async(async_register,async_request,async_drain,callback);
     task_yield();
-    async_registration_request_close(&mut owner);
-    async_registration_poll_close(&mut owner);
+    async_registration_request_close(owner~);
+    async_registration_poll_close(owner~);
     async_registration_finish_destroy(give owner);
     }
     return 0
 }
-fn main()->std.task.TaskCreateError!i32 {
-    var task=task_create(worker,37)?;
-    task_poll(&mut task);
-    task_request_cancel(&mut task);
-    task_poll_close(&mut task);
+fn main()->i32!std.task.TaskCreateError {
+    var task=task_create(worker,37)!;
+    task_poll(task~);
+    task_request_cancel(task~);
+    task_poll_close(task~);
     task_finish_destroy(give task);
     return 0
 }

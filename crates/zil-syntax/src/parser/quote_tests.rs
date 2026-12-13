@@ -154,7 +154,7 @@ fn syntax_is_contextual_in_standard_paths_aliases_and_ordinary_names() {
 }
 #[test]
 fn name_holes_have_exact_binding_namespaces() {
-    let ExprKind::Quote{template,..}=expression("quote<ItemList>{import $(module) as $(alias)\nfn f<$(ty),life $(lft),#$(constant):i32>(){let c=($(param):i32)=>$(body);let $(guard)=a;work()}}").kind else {panic!()};
+    let ExprKind::Quote{template,..}=expression("quote<ItemList>{import $(module) as $(alias)\nfn f<$(ty),@$(lft),#$(constant):i32>(){let c=($(param):i32)=>$(body);let $(guard)=a;work()}}").kind else {panic!()};
     let expected = [
         (QuoteNameNamespace::Module, QuoteNameRole::Reference),
         (QuoteNameNamespace::Module, QuoteNameRole::Binding),
@@ -239,7 +239,7 @@ fn quote_receipt_exact_n_minus_one_and_fresh_limits() {
 #[test]
 fn unknown_island_keeps_raw_dollars_comments_delimiters_and_utf8() {
     let raw = "{  $(unknown)\t/* 保留\r\n /* nested */ */ [\"$()\",{x}] }";
-    let text = format!("fn f(){{let value=missing.tokens!{raw}}}");
+    let text = format!("fn f(){{let value=#missing.tokens {raw}}}");
     let source = SourceUnit::new(FileId(0), ModuleId(0), "island.zil", &text);
     let module = parse(&source).into_result().unwrap();
     let ItemKind::Function(f) = &module.items[0].kind else {

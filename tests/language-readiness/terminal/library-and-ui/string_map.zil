@@ -7,7 +7,7 @@ fn main()->i32 {
     match key {
         .err(_)=>{return 1},
         .ok(text)=>{
-            match string_map.insert(&mut map,text,7) {
+            match string_map.insert(map~,text,7) {
                 .err(_)=>{return 2},
                 .ok(_)=>{}
             }
@@ -17,11 +17,11 @@ fn main()->i32 {
     match query {
         .err(_)=>{return 3},
         .ok(text)=>{
-            match string_map.get(&map,&text) {
+            match string_map.get(map^,text^) {
                 Option.None()=>{return 4},
                 Option.Some(value)=>{if value!=7 {return 5}}
             }
-            match string_map.remove(&mut map,&text) {
+            match string_map.remove(map~,text^) {
                 .err(_)=>{return 6},
                 .ok(found)=>{
                     let item:Option<i64>=found
@@ -33,6 +33,6 @@ fn main()->i32 {
             }
         }
     }
-    if string_map.len(&map)!=0 {return 9}
+    if string_map.len(map^)!=0 {return 9}
     return 0
 }

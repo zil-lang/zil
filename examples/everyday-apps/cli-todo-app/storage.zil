@@ -27,7 +27,7 @@ pub package TodoList {
     manages items: Store<TodoItem>;
 }
 
-pub fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+pub fn bytes_eq(a: [u8]^, b: [u8]^) -> bool {
     if a.len() != b.len() {
         return false
     }
@@ -41,7 +41,7 @@ pub fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
     return true
 }
 
-fn push_byte(buf: ByteBuffer, byte: u8) -> TodoError!void {
+fn push_byte(buf: ByteBuffer, byte: u8) -> void!TodoError {
     let cur = bytes_len(buf)
     if cur >= bytes_capacity(buf) {
         var next: i64 = 32
@@ -61,31 +61,31 @@ fn push_byte(buf: ByteBuffer, byte: u8) -> TodoError!void {
     return ()
 }
 
-fn push_slice(buf: ByteBuffer, slice: &[u8]) -> TodoError!void {
+fn push_slice(buf: ByteBuffer, slice: [u8]^) -> void!TodoError {
     var at: i64 = 0
     while at < slice.len() {
-        push_byte(buf, slice[at])?
+        push_byte(buf, slice[at])!
         at += 1
     }
     return ()
 }
 
-pub fn push_item(items: Store<TodoItem>, item: TodoItem) -> TodoError!void {
+pub fn push_item(items: Store<TodoItem>, item: TodoItem) -> void!TodoError {
     match store.push_growing(items, item) {
         .ok(_) => { return () },
         .err(_) => { return TodoError.Allocation }
     }
 }
 
-pub fn item_count(list: &TodoList) -> i64 {
+pub fn item_count(list: TodoList^) -> i64 {
     return store_len(list.items)
 }
 
-pub fn item_at(list: &TodoList, index: i64) -> &TodoItem {
+pub fn item_at(list: TodoList^, index: i64) -> TodoItem^ {
     return store_at(list.items, index)
 }
 
-pub fn append_item(list: &mut TodoList, title: string.String) -> TodoError!i64 {
+pub fn append_item(list: TodoList~, title: string.String) -> i64!TodoError {
     let assigned_id = list.next_id
     list.next_id += 1
     let item = TodoItem {
@@ -93,11 +93,11 @@ pub fn append_item(list: &mut TodoList, title: string.String) -> TodoError!i64 {
         done: false,
         title: title,
     }
-    push_item(list.items, item)?
+    push_item(list.items, item)!
     return assigned_id
 }
 
-pub fn mark_item_done(list: &mut TodoList, target_id: i64) -> TodoError!void {
+pub fn mark_item_done(list: TodoList~, target_id: i64) -> void!TodoError {
     if target_id <= 0 {
         return TodoError.InvalidId
     }
@@ -114,7 +114,7 @@ pub fn mark_item_done(list: &mut TodoList, target_id: i64) -> TodoError!void {
     return TodoError.NotFound
 }
 
-pub fn remove_item_by_id(list: &mut TodoList, target_id: i64) -> TodoError!void {
+pub fn remove_item_by_id(list: TodoList~, target_id: i64) -> void!TodoError {
     if target_id <= 0 {
         return TodoError.InvalidId
     }
@@ -138,14 +138,14 @@ pub fn remove_item_by_id(list: &mut TodoList, target_id: i64) -> TodoError!void 
     }
 }
 
-fn parse_store_i64(raw: &[u8]) -> TodoError!i64 {
+fn parse_store_i64(raw: [u8]^) -> i64!TodoError {
     match int.parse_i64(raw) {
         .ok(n) => { return n },
         .err(_) => { return TodoError.CorruptStore }
     }
 }
 
-fn read_store_bytes(store_path: &[u8]) -> TodoError!ByteBuffer
+fn read_store_bytes(store_path: [u8]^) -> ByteBuffer!TodoError
     contract { result(create) }
 {
     match fs.read_to_bytes(store_path) {
@@ -154,14 +154,14 @@ fn read_store_bytes(store_path: &[u8]) -> TodoError!ByteBuffer
     }
 }
 
-fn decode_store_utf8(raw: &[u8], byte_limit: i64) -> TodoError!string.String {
+fn decode_store_utf8(raw: [u8]^, byte_limit: i64) -> string.String!TodoError {
     match string.from_utf8(raw, byte_limit) {
         .ok(s) => { return s },
         .err(_) => { return TodoError.CorruptStore }
     }
 }
 
-fn split_store_lines(text: &string.String, byte_limit: i64) -> TodoError!Store<string.String>
+fn split_store_lines(text: string.String^, byte_limit: i64) -> Store<string.String>!TodoError
     contract { result(create) }
 {
     match string.lines(text, byte_limit) {
@@ -170,27 +170,27 @@ fn split_store_lines(text: &string.String, byte_limit: i64) -> TodoError!Store<s
     }
 }
 
-fn escape_title(out: ByteBuffer, raw: &[u8]) -> TodoError!void {
+fn escape_title(out: ByteBuffer, raw: [u8]^) -> void!TodoError {
     var at: i64 = 0
     while at < raw.len() {
         let ch = raw[at]
         if ch == 92u8 {
-            push_slice(out, "\\\\")?
+            push_slice(out, "\\\\")!
         } else if ch == 9u8 {
-            push_slice(out, "\\t")?
+            push_slice(out, "\\t")!
         } else if ch == 10u8 {
-            push_slice(out, "\\n")?
+            push_slice(out, "\\n")!
         } else if ch == 13u8 {
-            push_slice(out, "\\r")?
+            push_slice(out, "\\r")!
         } else {
-            push_byte(out, ch)?
+            push_byte(out, ch)!
         }
         at += 1
     }
     return ()
 }
 
-fn unescape_title(raw: &[u8], byte_limit: i64) -> TodoError!string.String {
+fn unescape_title(raw: [u8]^, byte_limit: i64) -> string.String!TodoError {
     let out = bytes_new()
     var at: i64 = 0
     while at < raw.len() {
@@ -201,19 +201,19 @@ fn unescape_title(raw: &[u8], byte_limit: i64) -> TodoError!string.String {
             }
             let esc = raw[at + 1]
             if esc == 92u8 {
-                push_byte(out, 92u8)?
+                push_byte(out, 92u8)!
             } else if esc == 116u8 {
-                push_byte(out, 9u8)?
+                push_byte(out, 9u8)!
             } else if esc == 110u8 {
-                push_byte(out, 10u8)?
+                push_byte(out, 10u8)!
             } else if esc == 114u8 {
-                push_byte(out, 13u8)?
+                push_byte(out, 13u8)!
             } else {
                 return TodoError.CorruptStore
             }
             at += 2
         } else {
-            push_byte(out, ch)?
+            push_byte(out, ch)!
             at += 1
         }
     }
@@ -223,7 +223,7 @@ fn unescape_title(raw: &[u8], byte_limit: i64) -> TodoError!string.String {
     }
 }
 
-fn parse_item_line(line: &[u8], byte_limit: i64) -> TodoError!TodoItem {
+fn parse_item_line(line: [u8]^, byte_limit: i64) -> TodoItem!TodoError {
     var first_tab: i64 = -1
     var second_tab: i64 = -1
     var at: i64 = 0
@@ -241,11 +241,11 @@ fn parse_item_line(line: &[u8], byte_limit: i64) -> TodoError!TodoItem {
     if first_tab <= 0 || second_tab <= first_tab + 1 {
         return TodoError.CorruptStore
     }
-    let id = parse_store_i64(&line[0..first_tab])?
+    let id = parse_store_i64(line[0..first_tab]^)!
     if id <= 0 {
         return TodoError.CorruptStore
     }
-    let done_slice = &line[first_tab + 1..second_tab]
+    let done_slice = line[first_tab + 1..second_tab]^
     var done = false
     if bytes_eq(done_slice, "1") {
         done = true
@@ -254,7 +254,7 @@ fn parse_item_line(line: &[u8], byte_limit: i64) -> TodoError!TodoItem {
     } else {
         return TodoError.CorruptStore
     }
-    let title = unescape_title(&line[second_tab + 1..line.len()], byte_limit)?
+    let title = unescape_title(line[second_tab + 1..line.len()]^, byte_limit)!
     return TodoItem {
         id: id,
         done: done,
@@ -262,16 +262,16 @@ fn parse_item_line(line: &[u8], byte_limit: i64) -> TodoError!TodoItem {
     }
 }
 
-pub fn load(store_path: &[u8], byte_limit: i64) -> TodoError!TodoList {
+pub fn load(store_path: [u8]^, byte_limit: i64) -> TodoList!TodoError {
     if !fs.exists(store_path) {
         return TodoList {
             next_id: 1,
             items: store_new(),
         }
     }
-    let raw = read_store_bytes(store_path)?
-    let text = decode_store_utf8(bytes_view(raw), byte_limit)?
-    let split_lines = split_store_lines(&text, byte_limit)?
+    let raw = read_store_bytes(store_path)!
+    let text = decode_store_utf8(bytes_view(raw), byte_limit)!
+    let split_lines = split_store_lines(text^, byte_limit)!
     let line_count = store_len(split_lines)
     if line_count == 0 {
         return TodoList {
@@ -280,10 +280,10 @@ pub fn load(store_path: &[u8], byte_limit: i64) -> TodoError!TodoList {
         }
     }
     let header_line = string.as_bytes(store_at(split_lines, 0))
-    if header_line.len() < 6 || !bytes_eq(&header_line[0..5], "NEXT ") {
+    if header_line.len() < 6 || !bytes_eq(header_line[0..5]^, "NEXT ") {
         return TodoError.CorruptStore
     }
-    let next_id = parse_store_i64(&header_line[5..header_line.len()])?
+    let next_id = parse_store_i64(header_line[5..header_line.len()]^)!
     if next_id < 1 {
         return TodoError.CorruptStore
     }
@@ -292,8 +292,8 @@ pub fn load(store_path: &[u8], byte_limit: i64) -> TodoError!TodoList {
     while idx < line_count {
         let line_bytes = string.as_bytes(store_at(split_lines, idx))
         if line_bytes.len() > 0 {
-            let item = parse_item_line(line_bytes, byte_limit)?
-            push_item(items, item)?
+            let item = parse_item_line(line_bytes, byte_limit)!
+            push_item(items, item)!
         }
         idx += 1
     }
@@ -303,45 +303,45 @@ pub fn load(store_path: &[u8], byte_limit: i64) -> TodoError!TodoList {
     }
 }
 
-fn serialize_list(list: &TodoList) -> TodoError!ByteBuffer
+fn serialize_list(list: TodoList^) -> ByteBuffer!TodoError
     contract { result(create) }
 {
     let out = bytes_new()
-    push_slice(out, "NEXT ")?
+    push_slice(out, "NEXT ")!
     let next_dec = int.format_i64(list.next_id)
-    push_slice(out, &next_dec.bytes[0..next_dec.len])?
-    push_byte(out, 10u8)?
+    push_slice(out, next_dec.bytes[0..next_dec.len]^)!
+    push_byte(out, 10u8)!
 
     var idx: i64 = 0
     let count = store_len(list.items)
     while idx < count {
         let item = store_at(list.items, idx)
         let id_dec = int.format_i64(item.id)
-        push_slice(out, &id_dec.bytes[0..id_dec.len])?
-        push_byte(out, 9u8)?
+        push_slice(out, id_dec.bytes[0..id_dec.len]^)!
+        push_byte(out, 9u8)!
         if item.done {
-            push_byte(out, 49u8)?
+            push_byte(out, 49u8)!
         } else {
-            push_byte(out, 48u8)?
+            push_byte(out, 48u8)!
         }
-        push_byte(out, 9u8)?
-        escape_title(out, string.as_bytes(&item.title))?
-        push_byte(out, 10u8)?
+        push_byte(out, 9u8)!
+        escape_title(out, string.as_bytes(item.title^))!
+        push_byte(out, 10u8)!
         idx += 1
     }
     return give out
 }
 
-fn make_temp_path(store_path: &[u8]) -> TodoError!ByteBuffer
+fn make_temp_path(store_path: [u8]^) -> ByteBuffer!TodoError
     contract { result(create) }
 {
     let tmp = bytes_new()
-    push_slice(tmp, store_path)?
-    push_slice(tmp, ".tmp")?
+    push_slice(tmp, store_path)!
+    push_slice(tmp, ".tmp")!
     return give tmp
 }
 
-pub fn save_atomic(store_path: &[u8], list: &TodoList) -> TodoError!void {
+pub fn save_atomic(store_path: [u8]^, list: TodoList^) -> void!TodoError {
     let parent_dir = path.parent(store_path)
     if parent_dir.len() > 0 {
         match fs.mkdir_all(parent_dir) {
@@ -349,8 +349,8 @@ pub fn save_atomic(store_path: &[u8], list: &TodoList) -> TodoError!void {
             .err(_) => { return TodoError.Io }
         }
     }
-    let payload = serialize_list(list)?
-    let tmp_path = make_temp_path(store_path)?
+    let payload = serialize_list(list)!
+    let tmp_path = make_temp_path(store_path)!
     match fs.write_bytes(bytes_view(tmp_path), bytes_view(payload)) {
         .ok(_) => {},
         .err(_) => {

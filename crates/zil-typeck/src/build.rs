@@ -59,6 +59,9 @@ fn max_region_param_count(tys: &zil_ir::body::TyTable, params: &[TyId], result: 
                 walk_region(*region, out);
                 walk_ty(tys, *pointee, visited, out);
             }
+            TyKind::RawPtr { pointee, .. } => {
+                walk_ty(tys, *pointee, visited, out);
+            }
             TyKind::Tuple(elems) => {
                 for &e in elems {
                     walk_ty(tys, e, visited, out);
@@ -1039,10 +1042,15 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 },
                 pointee: self.lower_ty(pointee, span)?,
             },
+            TyData::RawPtr { write, pointee } => TyKind::RawPtr {
+                write,
+                pointee: self.lower_ty(pointee, span)?,
+            },
             TyData::Managed(inner) => TyKind::Managed(self.lower_ty(inner, span)?),
             TyData::Desc(inner) => TyKind::Desc(self.lower_ty(inner, span)?),
             TyData::Opaque(OpaqueKind::ByteBuffer) => TyKind::Opaque(OpaqueTy::ByteBuffer),
             TyData::Opaque(OpaqueKind::ForeignHandle) => TyKind::Opaque(OpaqueTy::ForeignHandle),
+            TyData::Opaque(OpaqueKind::CVoid) => TyKind::Opaque(OpaqueTy::CVoid),
             TyData::Opaque(OpaqueKind::OwnedStore(elem)) => TyKind::Opaque(OpaqueTy::OwnedStore {
                 element: self.lower_ty(elem, span)?,
             }),
@@ -1207,6 +1215,9 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             | TyKind::Ref {
                 pointee: element, ..
             }
+            | TyKind::RawPtr {
+                pointee: element, ..
+            }
             | TyKind::Managed(element)
             | TyKind::Desc(element) => self.ensure_instance(element),
             TyKind::ErrorUnion { ok, err } => {
@@ -1235,6 +1246,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
 enum FrameCleanup {
     Local(Local),
     Defer(Expr),
+    UnsafeExit,
 }
 
 struct Frame {
@@ -1469,6 +1481,9 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     FrameCleanup::Defer(e) => {
                         self.effect(&e);
                     }
+                    FrameCleanup::UnsafeExit => {
+                        self.push(InstructionKind::UnsafeExit, span);
+                    }
                 }
             }
         }
@@ -1509,6 +1524,9 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                             self.effect(&e);
                             self.in_defer_unwind = false;
                         }
+                    }
+                    FrameCleanup::UnsafeExit => {
+                        self.push(InstructionKind::UnsafeExit, span);
                     }
                 }
             }
@@ -1776,6 +1794,10 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             // projection, not a use of the address value.
             ExprKind::Deref(base) => self.place(base).deref(),
             ExprKind::Borrow { .. }
+            | ExprKind::AddrOf { .. }
+            | ExprKind::PtrCast { .. }
+            | ExprKind::PtrAdd { .. }
+            | ExprKind::UnsafeBlock(_)
             | ExprKind::SliceBorrow { .. }
             | ExprKind::Len(_)
             | ExprKind::Give(_)
@@ -1924,6 +1946,20 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 let operand = self.operand(operand);
                 let to = self.ty(e.ty, e.span);
                 Rvalue::Convert { operand, to }
+            }
+            ExprKind::AddrOf { write, place } => Rvalue::AddrOf {
+                write: *write,
+                place: self.place(place),
+            },
+            ExprKind::PtrCast { operand } => {
+                let operand = self.operand(operand);
+                let to = self.ty(e.ty, e.span);
+                Rvalue::PtrCast { operand, to }
+            }
+            ExprKind::PtrAdd { ptr, count } => {
+                let ptr = self.operand(ptr);
+                let count = self.operand(count);
+                Rvalue::PtrAdd { ptr, count }
             }
             ExprKind::Adt {
                 adt,
@@ -2127,6 +2163,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | ExprKind::If { .. }
             | ExprKind::Match { .. }
             | ExprKind::Block(_)
+            | ExprKind::UnsafeBlock(_)
             | ExprKind::Loop(_)
             | ExprKind::While { .. }
             | ExprKind::Break
@@ -2473,16 +2510,146 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                         },
                         span,
                     );
-                    // Error arm: extract error payload, settle temp, wrap into enclosing error union, unwind and return.
+                    // Error arm: extract error payload, auto-inject into union if needed, settle temp, wrap into enclosing error union, unwind and return.
                     self.cur = err_bb;
                     let err_place = src.clone().project(Projection::ErrorArm(false));
-                    let err_val = self.use_place(err_place, err_ty);
                     if let Some(r) = self.ret {
+                        let ret_err_ty = if let TyKind::ErrorUnion { err, .. } =
+                            self.tys().kind(self.sig.result)
+                        {
+                            Some(*err)
+                        } else {
+                            None
+                        };
+                        let injected_err = if ret_err_ty == Some(err_ty) {
+                            self.use_place(err_place, err_ty)
+                        } else if let Some(ret_err_ty) = ret_err_ty
+                            && let TyKind::Adt {
+                                adt: ret_err_adt,
+                                args: ret_err_args,
+                            } = *self.tys().kind(ret_err_ty)
+                        {
+                            let direct_variant = self
+                                .tys()
+                                .adt(ret_err_adt)
+                                .variants
+                                .iter()
+                                .position(|v| v.fields.len() == 1 && v.fields[0].ty == err_ty);
+                            if let Some(v_idx) = direct_variant {
+                                let err_val = self.use_place(err_place, err_ty);
+                                let u_tmp = self.temp(ret_err_ty);
+                                self.assign(
+                                    Place::local(u_tmp),
+                                    Rvalue::Aggregate {
+                                        kind: AggregateKind::Adt {
+                                            adt: ret_err_adt,
+                                            variant: VariantIdx(v_idx as u32),
+                                            args: ret_err_args,
+                                        },
+                                        operands: vec![err_val],
+                                    },
+                                    span,
+                                );
+                                self.use_place(Place::local(u_tmp), ret_err_ty)
+                            } else if let TyKind::Adt {
+                                adt: src_err_adt,
+                                args: src_err_args,
+                            } = *self.tys().kind(err_ty)
+                            {
+                                let src_variants: Vec<TyId> = self
+                                    .tys()
+                                    .adt(src_err_adt)
+                                    .variants
+                                    .iter()
+                                    .filter_map(|v| (v.fields.len() == 1).then_some(v.fields[0].ty))
+                                    .collect();
+                                let dst_variants: Vec<TyId> = self
+                                    .tys()
+                                    .adt(ret_err_adt)
+                                    .variants
+                                    .iter()
+                                    .filter_map(|v| (v.fields.len() == 1).then_some(v.fields[0].ty))
+                                    .collect();
+                                if src_variants.len() == self.tys().adt(src_err_adt).variants.len()
+                                    && src_variants.iter().all(|st| dst_variants.contains(st))
+                                {
+                                    let u_tmp = self.temp(ret_err_ty);
+                                    let i32_ty =
+                                        self.mono.module.tys.intern(TyKind::Int(IntTy::I32));
+                                    let d_tag = self.temp(i32_ty);
+                                    self.assign(
+                                        Place::local(d_tag),
+                                        Rvalue::Discriminant(err_place.clone()),
+                                        span,
+                                    );
+                                    let join_bb = self.new_block(span);
+                                    let mut arms = Vec::with_capacity(src_variants.len());
+                                    let mut arm_bbs = Vec::with_capacity(src_variants.len());
+                                    for (sv_i, &sv_ty) in src_variants.iter().enumerate() {
+                                        let bb = self.new_block(span);
+                                        let dv_i = dst_variants
+                                            .iter()
+                                            .position(|&dt| dt == sv_ty)
+                                            .unwrap_or(0);
+                                        arms.push((sv_i as u128, bb));
+                                        arm_bbs.push((sv_i, dv_i, sv_ty, bb));
+                                    }
+                                    let trap_bb = self.new_block(span);
+                                    self.terminate(
+                                        Terminator::Switch {
+                                            discr: Operand::Copy(Place::local(d_tag)),
+                                            arms,
+                                            otherwise: trap_bb,
+                                        },
+                                        span,
+                                    );
+                                    self.cur = trap_bb;
+                                    self.terminate(
+                                        Terminator::Trap(zil_ir::body::TrapKind::Explicit),
+                                        span,
+                                    );
+                                    for (sv_i, dv_i, sv_ty, bb) in arm_bbs {
+                                        self.cur = bb;
+                                        let mut fp = err_place.clone();
+                                        fp.projections.push(Projection::Field(FieldRef {
+                                            adt: src_err_adt,
+                                            variant: VariantIdx(sv_i as u32),
+                                            field: FieldIdx(0),
+                                            args: src_err_args,
+                                        }));
+                                        let fv = self.use_place(fp, sv_ty);
+                                        self.assign(
+                                            Place::local(u_tmp),
+                                            Rvalue::Aggregate {
+                                                kind: AggregateKind::Adt {
+                                                    adt: ret_err_adt,
+                                                    variant: VariantIdx(dv_i as u32),
+                                                    args: ret_err_args,
+                                                },
+                                                operands: vec![fv],
+                                            },
+                                            span,
+                                        );
+                                        self.goto(join_bb, span);
+                                    }
+                                    self.cur = join_bb;
+                                    self.use_place(Place::local(u_tmp), ret_err_ty)
+                                } else {
+                                    self.failed = true;
+                                    self.use_place(err_place, err_ty)
+                                }
+                            } else {
+                                self.failed = true;
+                                self.use_place(err_place, err_ty)
+                            }
+                        } else {
+                            self.use_place(err_place, err_ty)
+                        };
                         self.assign(
                             Place::local(r),
                             Rvalue::ErrorUnion {
                                 ok: false,
-                                value: err_val,
+                                value: injected_err,
                                 ty: self.sig.result,
                             },
                             span,
@@ -2536,29 +2703,65 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                         },
                         span,
                     );
-                    // None arm: return Option.None of enclosing return type.
+                    // None arm: return Option.None (or .ok(Option.None) for U?!E).
                     self.cur = none_bb;
                     if let Some(r) = self.ret {
-                        let TyKind::Adt {
+                        if let TyKind::Adt {
                             adt: ret_adt,
                             args: ret_args,
                         } = *self.tys().kind(self.sig.result)
-                        else {
+                        {
+                            self.assign(
+                                Place::local(r),
+                                Rvalue::Aggregate {
+                                    kind: AggregateKind::Adt {
+                                        adt: ret_adt,
+                                        variant: VariantIdx(0),
+                                        args: ret_args,
+                                    },
+                                    operands: Vec::new(),
+                                },
+                                span,
+                            );
+                        } else if let TyKind::ErrorUnion { ok: ret_ok_ty, .. } =
+                            *self.tys().kind(self.sig.result)
+                        {
+                            if let TyKind::Adt {
+                                adt: ret_adt,
+                                args: ret_args,
+                            } = *self.tys().kind(ret_ok_ty)
+                            {
+                                let none_tmp = self.temp(ret_ok_ty);
+                                self.assign(
+                                    Place::local(none_tmp),
+                                    Rvalue::Aggregate {
+                                        kind: AggregateKind::Adt {
+                                            adt: ret_adt,
+                                            variant: VariantIdx(0),
+                                            args: ret_args,
+                                        },
+                                        operands: Vec::new(),
+                                    },
+                                    span,
+                                );
+                                let none_op = self.use_place(Place::local(none_tmp), ret_ok_ty);
+                                self.assign(
+                                    Place::local(r),
+                                    Rvalue::ErrorUnion {
+                                        ok: true,
+                                        value: none_op,
+                                        ty: self.sig.result,
+                                    },
+                                    span,
+                                );
+                            } else {
+                                self.failed = true;
+                                return;
+                            }
+                        } else {
                             self.failed = true;
                             return;
-                        };
-                        self.assign(
-                            Place::local(r),
-                            Rvalue::Aggregate {
-                                kind: AggregateKind::Adt {
-                                    adt: ret_adt,
-                                    variant: VariantIdx(0),
-                                    args: ret_args,
-                                },
-                                operands: Vec::new(),
-                            },
-                            span,
-                        );
+                        }
                     }
                     if is_temp && let Some(tl) = src.as_local() {
                         self.push(InstructionKind::StorageDead(tl), span);
@@ -2593,6 +2796,15 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 if let Some(val) = self.eval_ct(inner, e.ty, span) {
                     self.emit_ct_value(dest, &val, ty, span);
                 }
+            }
+            ExprKind::UnsafeBlock(inner) => {
+                self.enter_frame();
+                self.push(InstructionKind::UnsafeEnter, span);
+                if let Some(f) = self.frames.last_mut() {
+                    f.cleanups.push(FrameCleanup::UnsafeExit);
+                }
+                self.into(dest, inner);
+                self.exit_frame(span);
             }
             ExprKind::Block(stmts) => {
                 self.enter_frame();
@@ -2651,6 +2863,9 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | ExprKind::Index { .. }
             | ExprKind::Deref(_)
             | ExprKind::Borrow { .. }
+            | ExprKind::AddrOf { .. }
+            | ExprKind::PtrCast { .. }
+            | ExprKind::PtrAdd { .. }
             | ExprKind::SliceBorrow { .. }
             | ExprKind::Give(_)
             | ExprKind::FnRef { .. }
@@ -2710,6 +2925,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | TyData::Never
             | TyData::Slice(_)
             | TyData::Ref { .. }
+            | TyData::RawPtr { .. }
             | TyData::Managed(_)
             | TyData::Desc(_)
             | TyData::Opaque(_)
@@ -2918,6 +3134,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     | TyKind::Float(_)
                     | TyKind::Slice(_)
                     | TyKind::Ref { .. }
+                    | TyKind::RawPtr { .. }
                     | TyKind::Managed(_)
                     | TyKind::Desc(_)
                     | TyKind::ErrorUnion { .. }
@@ -2996,6 +3213,15 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
     fn effect(&mut self, e: &Expr) {
         let span = e.span;
         match &e.kind {
+            ExprKind::UnsafeBlock(inner) => {
+                self.enter_frame();
+                self.push(InstructionKind::UnsafeEnter, span);
+                if let Some(f) = self.frames.last_mut() {
+                    f.cleanups.push(FrameCleanup::UnsafeExit);
+                }
+                self.effect(inner);
+                self.exit_frame(span);
+            }
             ExprKind::Block(stmts) => {
                 self.enter_frame();
                 for s in stmts {
@@ -3161,6 +3387,9 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | ExprKind::Index { .. }
             | ExprKind::Deref(_)
             | ExprKind::Borrow { .. }
+            | ExprKind::AddrOf { .. }
+            | ExprKind::PtrCast { .. }
+            | ExprKind::PtrAdd { .. }
             | ExprKind::SliceBorrow { .. }
             | ExprKind::Len(_)
             | ExprKind::Give(_)
@@ -4199,6 +4428,10 @@ fn hash_canonical_ty(
             }
             hash_canonical_ty(types, items, *pointee, h, next);
         }
+        TyData::RawPtr { write, pointee } => {
+            h.update(&[30, u8::from(*write)]);
+            hash_canonical_ty(types, items, *pointee, h, next);
+        }
         TyData::Managed(inner) => {
             h.update(&[12]);
             hash_canonical_ty(types, items, *inner, h, next);
@@ -4256,6 +4489,7 @@ fn hash_canonical_ty(
                     h.update(format!("{k:?}").as_bytes());
                     h.update(&[0]);
                 }
+                OpaqueKind::CVoid => h.update(&[11]),
             }
         }
         TyData::ErrorUnion { ok, err } => {
@@ -4461,6 +4695,10 @@ fn format_mono_ty(
             }
             format_mono_ty(types, items, *pointee, out, depth + 1, max_depth);
         }
+        TyData::RawPtr { write, pointee } => {
+            out.push_str(if *write { "raw_mut_" } else { "raw_const_" });
+            format_mono_ty(types, items, *pointee, out, depth + 1, max_depth);
+        }
         TyData::Managed(inner) => {
             out.push_str("Managed<");
             format_mono_ty(types, items, *inner, out, depth + 1, max_depth);
@@ -4473,6 +4711,7 @@ fn format_mono_ty(
         }
         TyData::Opaque(op) => match op {
             OpaqueKind::ByteBuffer => out.push_str("ByteBuffer"),
+            OpaqueKind::CVoid => out.push_str("c_void"),
             OpaqueKind::OwnedStore(e) => {
                 out.push_str("OwnedStore<");
                 format_mono_ty(types, items, *e, out, depth + 1, max_depth);

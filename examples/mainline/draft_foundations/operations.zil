@@ -1,1 +1,1 @@
-import model;pub fn bump(value:&mut model.Row){value.value+=2}
+import model;pub fn bump(value:model.Row~){value.value+=2}

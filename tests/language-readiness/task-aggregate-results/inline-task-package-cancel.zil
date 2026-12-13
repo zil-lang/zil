@@ -16,18 +16,18 @@ fn worker()->i32 {
         }
     }
 }
-fn main()->std.task.TaskCreateError!i32 {
-    var task=task_create(worker)?;
-    match task_poll(&mut task) {
+fn main()->i32!std.task.TaskCreateError {
+    var task=task_create(worker)!;
+    match task_poll(task~) {
         .err(_)=>{return 90;}
         .ok(poll)=>{match poll {
             Poll.Pending()=>{}
             Poll.Ready(_)=>{}
         }}
     }
-    task_request_cancel(&mut task);
+    task_request_cancel(task~);
     loop {
-        match task_poll_close(&mut task) {
+        match task_poll_close(task~) {
             Poll.Pending()=>{continue;}
             Poll.Ready(_)=>{break;}
         }

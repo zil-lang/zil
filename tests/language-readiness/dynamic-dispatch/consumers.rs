@@ -450,7 +450,7 @@ fn owned_erasure_rejects_live_concrete_byte_views() {
     for (helper, view) in [
         ("", "bytes_view(p.data)"),
         (
-            "fn view(p:&P)->&[u8]{return bytes_view(p.data)}",
+            "fn view(p:P^)->[u8]^{return bytes_view(p.data)}",
             "view(&p)",
         ),
     ] {
@@ -1034,8 +1034,8 @@ fn explicit_local_coercion_and_live_receiver_conflicts() {
         report.to_json()
     );
     let conflicting = TWO.replace(
-        "fn main()->i32{let a=A{n:20};let b=B{n:22};return read_it(&a)+read_it(&b)}",
-        "fn main()->i32{var a=A{n:20};let d:&dyn Read=&a;a=A{n:21};return read_it(d)}",
+        "fn main()->i32{let a=A{n:20};let b=B{n:22};return read_it(a^)+read_it(b^)}",
+        "fn main()->i32{var a=A{n:20};let d:dyn Read^=a^;a=A{n:21};return read_it(d)}",
     );
     assert_ne!(conflicting, TWO);
     let report = compile(&conflicting, &CompileOptions::default());
@@ -1769,8 +1769,8 @@ fn mutable_provider_raw_wire_requires_real_write_and_exclusive_source() {
 #[test]
 fn shared_dyn_cannot_call_mutable_slot_or_create_exclusive_dyn() {
     for body in [
-        "fn main()->i32{var a=A{n:1};let d:&dyn Change=&a;d.set(5);return a.n}",
-        "fn main()->i32{var a=A{n:1};let shared:&A=&a;let d:&mut dyn Change=shared;d.set(5);return a.n}",
+        "fn main()->i32{var a=A{n:1};let d:dyn Change^=a^;d.set(5);return a.n}",
+        "fn main()->i32{var a=A{n:1};let shared:A^=a^;let d:dyn Change~=shared;d.set(5);return a.n}",
     ] {
         let report = compile(
             &format!("{MUTABLE_PREFIX}{body}"),
@@ -1809,11 +1809,11 @@ fn cross_module_checked_mutation_and_shared_reborrow_keep_provider_identity() {
     let files = [
         (
             "main",
-            "import api;import providers;extern \"C\" fn getchar()->i32;fn main()->i32{var a=providers.A{n:19};var b=providers.B{padding:3,n:21};var input:i32=0;unsafe{input=getchar();}if input==49{return api.bump(&mut a)+b.n}return api.bump(&mut b)+a.n}",
+            "import api;import providers;extern \"C\" fn getchar()->i32;fn main()->i32{var a=providers.A{n:19};var b=providers.B{padding:3,n:21};var input:i32=0;unsafe{input=getchar();}if input==49{return api.bump(a~)+b.n}return api.bump(b~)+a.n}",
         ),
         (
             "api",
-            "pub trait Change{fn step(self:&mut Self)->();fn read(self:&Self)->i32;}pub fn bump(d:&mut dyn Change)->i32{d.step();return d.read()}",
+            "pub trait Change{fn step(self:Self~)->();fn read(self:Self^)->i32;}pub fn bump(d:dyn Change~)->i32{d.step();return d.read()}",
         ),
         (
             "providers",

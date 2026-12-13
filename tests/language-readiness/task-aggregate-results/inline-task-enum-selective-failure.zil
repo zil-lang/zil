@@ -5,23 +5,23 @@ impl Drop for Mark{fn drop(self:Self){unsafe{child_observe(.code);}}}
 enum Packet { Empty, Live(manages Mark,manages Task<i32>,manages Mark) }
 fn child()->i32 { unsafe{child_observe(88);} task_yield(); return 0; }
 enum Stopped { Here }
-fn worker()->Stopped!i32 {
+fn worker()->i32!Stopped {
     match task_create(child) {
         .err(_)=>{return 0;}
         .ok(task)=>{
             let before=Mark{code:65};
             let after=Mark{code:66};
             let packet=Packet.Live(give before,give task,give after);
-            match packet { Packet.Live(extracted,_,ref observer)=>{let seen=observer.code;}, Packet.Empty()=>{} }
+            match packet { Packet.Live(extracted,_,observer^)=>{let seen=observer.code;}, Packet.Empty()=>{} }
             task_yield();
             return Stopped.Here;
         }
     }
 }
-fn main()->std.task.TaskCreateError!i32 {
-    var task=task_create(worker)?;
+fn main()->i32!std.task.TaskCreateError {
+    var task=task_create(worker)!;
     loop {
-        match task_poll(&mut task) {
+        match task_poll(task~) {
             .err(_)=>{return 90;}
             .ok(poll)=>{match poll {
                 Poll.Pending()=>{continue;}
@@ -30,7 +30,7 @@ fn main()->std.task.TaskCreateError!i32 {
         }
     }
     loop {
-        match task_poll_close(&mut task) {
+        match task_poll_close(task~) {
             Poll.Pending()=>{continue;}
             Poll.Ready(_)=>{break;}
         }

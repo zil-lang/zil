@@ -48,6 +48,7 @@ pub fn check_module(
 ) -> Result<VerifiedModule, CheckError> {
     check_drop_bindings(&module)?;
     check_dyn_impls(&module)?;
+    structural::check_unsafe_raw_pointer_ops(&module)?;
     let sccs = validate_scc_contracts(&module).map_err(|e| CheckError {
         function: e.function,
         kind: CheckErrorKind::CertificateShape(e.reason),

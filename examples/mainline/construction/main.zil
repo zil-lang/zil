@@ -7,7 +7,7 @@ package Leaf { manages ticket: Ticket; value: data.Counter }
 package Item { child: Leaf }
 fn main() -> i32 {
     let item = Item { child: Leaf { ticket: Ticket { code: 65 }, value: data.make(7) } }
-    let callback = () => rules.read(&item.child.value)
+    let callback = () => rules.read(item.child.value^)
     let value = callback() + callback()
     let moved = item
     if value != 14 { return 1 }

@@ -1,19 +1,19 @@
 // Linux x86_64 POSIX process environment helpers.
 import std.io
 
-extern "C" fn getenv(name:&u8)->c_handle
+extern "C" fn getenv(name:u8^)->c_handle
 contract {provides(noescape(name));effects(ffi);};
 extern "C" fn strlen(s:c_handle)->usize;
-extern "C" fn memcpy(dst:&mut u8,src:c_handle,n:usize)->c_handle
+extern "C" fn memcpy(dst:u8~,src:c_handle,n:usize)->c_handle
 contract {provides(noescape(dst));effects(ffi);};
-extern "C" fn getcwd(buf:&mut u8,size:usize)->c_handle
+extern "C" fn getcwd(buf:u8~,size:usize)->c_handle
 contract {provides(noescape(buf));effects(ffi);};
 extern "C" fn _exit(code:i32);
 extern "C" fn zil_glibc_errno_exchange(next:i32)->i32;
 extern "C" fn zil_process_arg_count()->i64;
 extern "C" fn zil_process_arg_ptr(index:i64)->c_handle;
 
-fn c_name(name:&[u8])->io.Error!ByteBuffer contract {result(create)} {
+fn c_name(name:[u8]^)->ByteBuffer!io.Error contract {result(create)} {
     if name.len()==0 || name.len()==9223372036854775807 {return io.Error.InvalidPath}
     var at:i64=0
     while at<name.len() {
@@ -31,15 +31,15 @@ fn c_name(name:&[u8])->io.Error!ByteBuffer contract {result(create)} {
     return give encoded
 }
 
-fn copy_slice_from_c(dst:&mut [u8],src:c_handle,n:usize) {
-    unsafe{memcpy(&mut dst[0],src,n)}
+fn copy_slice_from_c(dst:[u8]~,src:c_handle,n:usize) {
+    unsafe{memcpy(dst[0]~,src,n)}
 }
 
 fn copy_from_c(dst:ByteBuffer,src:c_handle,n:usize) {
     copy_slice_from_c(bytes_view_mut(dst),src,n)
 }
 
-fn copy_c_str(ptr:c_handle)->io.Error!ByteBuffer contract {result(create)} {
+fn copy_c_str(ptr:c_handle)->ByteBuffer!io.Error contract {result(create)} {
     if ptr==c_null() {return io.Error.InvalidResult}
     var n:usize=0usize
     unsafe{n=strlen(ptr)}
@@ -58,9 +58,9 @@ fn copy_c_str(ptr:c_handle)->io.Error!ByteBuffer contract {result(create)} {
     return give out
 }
 
-fn getcwd_slice(dst:&mut [u8],size:usize)->bool {
+fn getcwd_slice(dst:[u8]~,size:usize)->bool {
     var ptr=c_null()
-    unsafe{ptr=getcwd(&mut dst[0],size)}
+    unsafe{ptr=getcwd(dst[0]~,size)}
     return ptr!=c_null()
 }
 
@@ -70,12 +70,12 @@ fn getcwd_into(dst:ByteBuffer,size:usize)->bool {
 
 // Looks up an environment variable by name, returning an owned ByteBuffer copy
 // if present, or Option.None() if unset, empty name, or containing embedded NUL.
-pub fn get(name:&[u8])->Option<Managed<ByteBuffer>> {
+pub fn get(name:[u8]^)->Option<Managed<ByteBuffer>> {
     match c_name(name) {
         .err(_)=>{return Option::<Managed<ByteBuffer>>.None()},
         .ok(encoded)=>{
             var ptr=c_null()
-            unsafe{ptr=getenv(&bytes_view(encoded)[0])}
+            unsafe{ptr=getenv(bytes_view(encoded)[0]^)}
             if ptr==c_null() {return Option::<Managed<ByteBuffer>>.None()}
             match copy_c_str(ptr) {
                 .err(_)=>{return Option::<Managed<ByteBuffer>>.None()},
@@ -106,7 +106,7 @@ pub fn arg(index:i64)->Option<Managed<ByteBuffer>> {
 }
 
 // Collects all process command-line arguments (argv[0..argc]) into an owned Store.
-pub fn args()->io.Error!Store<Managed<ByteBuffer>> contract {result(create)} {
+pub fn args()->Store<Managed<ByteBuffer>>!io.Error contract {result(create)} {
     let count=arg_count()
     let items:Store<Managed<ByteBuffer>>=store_new()
     if count>0 {
@@ -117,7 +117,7 @@ pub fn args()->io.Error!Store<Managed<ByteBuffer>> contract {result(create)} {
         var ptr=c_null()
         unsafe{ptr=zil_process_arg_ptr(idx)}
         if ptr==c_null() {return io.Error.InvalidResult}
-        let buf=copy_c_str(ptr)?
+        let buf=copy_c_str(ptr)!
         match store_push(items,give buf) {
             .ok(_)=>{},
             .err(_)=>{return io.Error.Allocation}
@@ -127,14 +127,14 @@ pub fn args()->io.Error!Store<Managed<ByteBuffer>> contract {result(create)} {
     return give items
 }
 
-fn find_nul(view:&[u8])->i64 {
+fn find_nul(view:[u8]^)->i64 {
     var nul:i64=0
     while nul<view.len() && view[nul]!=0u8 {nul+=1}
     return nul
 }
 
 // Returns the current working directory as an owned ByteBuffer (without NUL).
-pub fn current_dir()->io.Error!ByteBuffer contract {result(create)} {
+pub fn current_dir()->ByteBuffer!io.Error contract {result(create)} {
     var size:i64=256
     let max_size:i64=1048576
     loop {

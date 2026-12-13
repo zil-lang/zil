@@ -1790,7 +1790,7 @@ fn runner(give t: Task<i32>) -> i32 {
     var task = give t
     var done = 0
     loop {
-        match task_poll(&mut task) {
+        match task_poll(task~) {
             .ok(poll) => {
                 match poll {
                     Poll.Pending() => { continue },
@@ -1800,9 +1800,9 @@ fn runner(give t: Task<i32>) -> i32 {
             .err(_) => { break }
         }
     }
-    task_request_cancel(&mut task)
+    task_request_cancel(task~)
     loop {
-        match task_poll_close(&mut task) {
+        match task_poll_close(task~) {
             Poll.Pending() => { continue },
             Poll.Ready(_) => { break }
         }
@@ -1810,8 +1810,8 @@ fn runner(give t: Task<i32>) -> i32 {
     task_finish_destroy(give task)
     return done + 1
 }
-fn main() -> TaskCreateError!i32 {
-    let t0 = task_create(worker)?
+fn main() -> i32!TaskCreateError {
+    let t0 = task_create(worker)!
     let t1 = give t0
     let t2 = give t1
     let t3 = give t2
@@ -1822,9 +1822,9 @@ fn main() -> TaskCreateError!i32 {
         TaskThreadScopeResult.Completed(c, p) => { return c + p - 42 },
         TaskThreadScopeResult.Failed(f) => {
             var ft = give f
-            task_request_cancel(&mut ft)
+            task_request_cancel(ft~)
             loop {
-                match task_poll_close(&mut ft) {
+                match task_poll_close(ft~) {
                     Poll.Pending() => { continue },
                     Poll.Ready(_) => { break }
                 }

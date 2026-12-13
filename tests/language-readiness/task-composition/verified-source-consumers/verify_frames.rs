@@ -194,12 +194,12 @@ fn verify_enum_frame_preserves_input_result_and_nested_storage_fences() {
         ),
         (
             "borrowed input",
-            "enum Packet{Item(manages Token)}fn worker(packet:&Packet)->i32{task_yield();return 0}",
+            "enum Packet{Item(manages Token)}fn worker(packet:Packet^)->i32{task_yield();return 0}",
             ResultCategory::SafeReject,
         ),
         (
             "borrowed local",
-            "enum Packet{Item(manages Token)}fn worker(give token:Token)->i32{let packet=Packet.Item(give token);let view=&packet;task_yield();return 0}",
+            "enum Packet{Item(manages Token)}fn worker(give token:Token)->i32{let packet=Packet.Item(give token);let view=packet^;task_yield();return 0}",
             ResultCategory::SafeReject,
         ),
         (

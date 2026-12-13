@@ -11,5 +11,5 @@ fn main()->i32 {
     #emit extra.fresh_echo(quote<Expr>{75})
     io.emit(tmp);
     if typed!=i64(7) { return 1 }
-    return inc.named!(41)-42
+    return #inc.named (41)-42
 }

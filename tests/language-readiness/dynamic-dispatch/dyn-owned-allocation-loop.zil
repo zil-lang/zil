@@ -1,6 +1,6 @@
-trait Read{fn read(self:&Self)->i32;}
+trait Read{fn read(self:Self^)->i32;}
 package A{manages data:ByteBuffer;pub n:i32}
-impl Read for A{fn read(self:&Self)->i32{return self.n}}
+impl Read for A{fn read(self:Self^)->i32{return self.n}}
 fn main()->i32{
     var index:i32=0;
     while index<400000{

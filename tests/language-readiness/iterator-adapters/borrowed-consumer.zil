@@ -6,11 +6,11 @@ package Item {manages mark:Mark; value:i32}
 package Cursor {manages values:Store<Item>; index:i64}
 impl iter.LendingIterator for Cursor {
     type Item=Item;
-    fn next<life a>(self:&'a mut Self)->Option<&'a Item> {
-        if self.index>=store_len(self.values){return Option::<&'a Item>.None()}
+    fn next<@a>(self:Self~a)->Option<Item^a> {
+        if self.index>=store_len(self.values){return Option::<Item^a>.None()}
         let index=self.index
         self.index+=1
-        return Option::<&'a Item>.Some(store_at(self.values,index))
+        return Option::<Item^a>.Some(store_at(self.values,index))
     }
 }
 fn main()->i32 {
@@ -20,7 +20,7 @@ fn main()->i32 {
     store_push(values,Item{mark:Mark{code:66},value:32})
     var cursor=Cursor{values:give values,index:0}
     var total:i32=0
-    var visit=(item:&Item)=>{total+=item.value}
-    iter.for_each_lent(&mut cursor,&mut visit)
+    var visit=(item:Item^)=>{total+=item.value}
+    iter.for_each_lent(cursor~,visit~)
     return total-42
 }

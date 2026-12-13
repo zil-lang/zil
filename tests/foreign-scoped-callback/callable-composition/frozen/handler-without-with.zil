@@ -3,29 +3,29 @@ extern "C" fn close(token:c_handle) contract{provides(static_callbacks(),scoped_
 resource Mark{n:i32}
 package Event{manages mark:Mark;manages bytes:ByteBuffer}
 enum Fault{NoMemory}
-fn no_memory()->Fault!i32{return Fault.NoMemory}
+fn no_memory()->i32!Fault{return Fault.NoMemory}
 fn consume(event:Event)->i32{return event.mark.n+i32(bytes_len(event.bytes))}
 package Reply{manages mark:Mark;manages bytes:ByteBuffer}
 fn reply(event:Event)->Reply{return Reply{mark:give event.mark,bytes:give event.bytes}}
 fn render(reply:Reply)->i32{return reply.mark.n+i32(bytes_len(reply.bytes))}
 fn dispatch<H:FnOnce(Event)->Reply>(handler:H,event:Event)->Reply{return handler(event)}
-fn prepare()->Fault!Event{
+fn prepare()->Event!Fault{
     let mark=Mark{n:3}
     let bytes=bytes_new()
     if !bytes_reserve(bytes,1){return Fault.NoMemory}
     bytes_push(bytes,86u8)
     return Event{mark:give mark,bytes:give bytes}
 }
-fn run<F:FnMut(i32)->i32>(f:&mut F)->Fault!i32{
+fn run<F:FnMut(i32)->i32>(f:F~)->i32!Fault{
     if f(1)!=2{return 99}
-    let event=prepare()?
+    let event=prepare()!
     let handler=(event:Event)->Reply=>reply(event)
     let result=dispatch(handler,event)
     return render(result)
 }
-fn main()->Fault!i32{
+fn main()->i32!Fault{
     var f=(x:i32)->i32=>x+1
-    let value=run(&mut f)?
+    let value=run(f~)!
     if f(4)!=5{return 99}
     return value-4
 }

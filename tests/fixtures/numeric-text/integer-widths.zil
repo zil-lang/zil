@@ -5,7 +5,7 @@ fn main()->i32{
   .ok(value)=>{
    if value!=0u8 {return 2}
    let decimal=int.format_u8(value)
-   match int.parse_u8(&decimal.bytes[0..decimal.len]){
+   match int.parse_u8(decimal.bytes[0..decimal.len]^){
     .err(_)=>{return 3},
     .ok(parsed)=>{if parsed!=value{return 4}}
    }
@@ -16,7 +16,7 @@ fn main()->i32{
   .ok(value)=>{
    if value!=255u8 {return 6}
    let decimal=int.format_u8(value)
-   match int.parse_u8(&decimal.bytes[0..decimal.len]){
+   match int.parse_u8(decimal.bytes[0..decimal.len]^){
     .err(_)=>{return 7},
     .ok(parsed)=>{if parsed!=value{return 8}}
    }
@@ -31,7 +31,7 @@ fn main()->i32{
   .ok(value)=>{
    if value!=0u16 {return 14}
    let decimal=int.format_u16(value)
-   match int.parse_u16(&decimal.bytes[0..decimal.len]){
+   match int.parse_u16(decimal.bytes[0..decimal.len]^){
     .err(_)=>{return 15},
     .ok(parsed)=>{if parsed!=value{return 16}}
    }
@@ -42,7 +42,7 @@ fn main()->i32{
   .ok(value)=>{
    if value!=65535u16 {return 18}
    let decimal=int.format_u16(value)
-   match int.parse_u16(&decimal.bytes[0..decimal.len]){
+   match int.parse_u16(decimal.bytes[0..decimal.len]^){
     .err(_)=>{return 19},
     .ok(parsed)=>{if parsed!=value{return 20}}
    }
@@ -57,7 +57,7 @@ fn main()->i32{
   .ok(value)=>{
    if value!=0u32 {return 26}
    let decimal=int.format_u32(value)
-   match int.parse_u32(&decimal.bytes[0..decimal.len]){
+   match int.parse_u32(decimal.bytes[0..decimal.len]^){
     .err(_)=>{return 27},
     .ok(parsed)=>{if parsed!=value{return 28}}
    }
@@ -68,7 +68,7 @@ fn main()->i32{
   .ok(value)=>{
    if value!=4294967295u32 {return 30}
    let decimal=int.format_u32(value)
-   match int.parse_u32(&decimal.bytes[0..decimal.len]){
+   match int.parse_u32(decimal.bytes[0..decimal.len]^){
     .err(_)=>{return 31},
     .ok(parsed)=>{if parsed!=value{return 32}}
    }
@@ -83,7 +83,7 @@ fn main()->i32{
   .ok(value)=>{
    if value!=0u64 {return 38}
    let decimal=int.format_u64(value)
-   match int.parse_u64(&decimal.bytes[0..decimal.len]){
+   match int.parse_u64(decimal.bytes[0..decimal.len]^){
     .err(_)=>{return 39},
     .ok(parsed)=>{if parsed!=value{return 40}}
    }
@@ -94,7 +94,7 @@ fn main()->i32{
   .ok(value)=>{
    if value!=18446744073709551615u64 {return 42}
    let decimal=int.format_u64(value)
-   match int.parse_u64(&decimal.bytes[0..decimal.len]){
+   match int.parse_u64(decimal.bytes[0..decimal.len]^){
     .err(_)=>{return 43},
     .ok(parsed)=>{if parsed!=value{return 44}}
    }
@@ -109,7 +109,7 @@ fn main()->i32{
   .ok(value)=>{
    if value!=0usize {return 50}
    let decimal=int.format_usize(value)
-   match int.parse_usize(&decimal.bytes[0..decimal.len]){
+   match int.parse_usize(decimal.bytes[0..decimal.len]^){
     .err(_)=>{return 51},
     .ok(parsed)=>{if parsed!=value{return 52}}
    }
@@ -120,7 +120,7 @@ fn main()->i32{
   .ok(value)=>{
    if value!=18446744073709551615usize {return 54}
    let decimal=int.format_usize(value)
-   match int.parse_usize(&decimal.bytes[0..decimal.len]){
+   match int.parse_usize(decimal.bytes[0..decimal.len]^){
     .err(_)=>{return 55},
     .ok(parsed)=>{if parsed!=value{return 56}}
    }
@@ -135,7 +135,7 @@ fn main()->i32{
   .ok(value)=>{
    if value!=-128i8 {return 62}
    let decimal=int.format_i8(value)
-   match int.parse_i8(&decimal.bytes[0..decimal.len]){
+   match int.parse_i8(decimal.bytes[0..decimal.len]^){
     .err(_)=>{return 63},
     .ok(parsed)=>{if parsed!=value{return 64}}
    }
@@ -146,7 +146,7 @@ fn main()->i32{
   .ok(value)=>{
    if value!=127i8 {return 66}
    let decimal=int.format_i8(value)
-   match int.parse_i8(&decimal.bytes[0..decimal.len]){
+   match int.parse_i8(decimal.bytes[0..decimal.len]^){
     .err(_)=>{return 67},
     .ok(parsed)=>{if parsed!=value{return 68}}
    }
@@ -161,7 +161,7 @@ fn main()->i32{
   .ok(value)=>{
    if value!=-32768i16 {return 74}
    let decimal=int.format_i16(value)
-   match int.parse_i16(&decimal.bytes[0..decimal.len]){
+   match int.parse_i16(decimal.bytes[0..decimal.len]^){
     .err(_)=>{return 75},
     .ok(parsed)=>{if parsed!=value{return 76}}
    }
@@ -172,7 +172,7 @@ fn main()->i32{
   .ok(value)=>{
    if value!=32767i16 {return 78}
    let decimal=int.format_i16(value)
-   match int.parse_i16(&decimal.bytes[0..decimal.len]){
+   match int.parse_i16(decimal.bytes[0..decimal.len]^){
     .err(_)=>{return 79},
     .ok(parsed)=>{if parsed!=value{return 80}}
    }
@@ -187,7 +187,7 @@ fn main()->i32{
   .ok(value)=>{
    if value!=-2147483648i32 {return 86}
    let decimal=int.format_i32(value)
-   match int.parse_i32(&decimal.bytes[0..decimal.len]){
+   match int.parse_i32(decimal.bytes[0..decimal.len]^){
     .err(_)=>{return 87},
     .ok(parsed)=>{if parsed!=value{return 88}}
    }
@@ -198,7 +198,7 @@ fn main()->i32{
   .ok(value)=>{
    if value!=2147483647i32 {return 90}
    let decimal=int.format_i32(value)
-   match int.parse_i32(&decimal.bytes[0..decimal.len]){
+   match int.parse_i32(decimal.bytes[0..decimal.len]^){
     .err(_)=>{return 91},
     .ok(parsed)=>{if parsed!=value{return 92}}
    }
@@ -213,7 +213,7 @@ fn main()->i32{
   .ok(value)=>{
    if value!=-9223372036854775808i64 {return 98}
    let decimal=int.format_i64(value)
-   match int.parse_i64(&decimal.bytes[0..decimal.len]){
+   match int.parse_i64(decimal.bytes[0..decimal.len]^){
     .err(_)=>{return 99},
     .ok(parsed)=>{if parsed!=value{return 100}}
    }
@@ -224,7 +224,7 @@ fn main()->i32{
   .ok(value)=>{
    if value!=9223372036854775807i64 {return 102}
    let decimal=int.format_i64(value)
-   match int.parse_i64(&decimal.bytes[0..decimal.len]){
+   match int.parse_i64(decimal.bytes[0..decimal.len]^){
     .err(_)=>{return 103},
     .ok(parsed)=>{if parsed!=value{return 104}}
    }
@@ -239,7 +239,7 @@ fn main()->i32{
   .ok(value)=>{
    if value!=-9223372036854775808isize {return 110}
    let decimal=int.format_isize(value)
-   match int.parse_isize(&decimal.bytes[0..decimal.len]){
+   match int.parse_isize(decimal.bytes[0..decimal.len]^){
     .err(_)=>{return 111},
     .ok(parsed)=>{if parsed!=value{return 112}}
    }
@@ -250,7 +250,7 @@ fn main()->i32{
   .ok(value)=>{
    if value!=9223372036854775807isize {return 114}
    let decimal=int.format_isize(value)
-   match int.parse_isize(&decimal.bytes[0..decimal.len]){
+   match int.parse_isize(decimal.bytes[0..decimal.len]^){
     .err(_)=>{return 115},
     .ok(parsed)=>{if parsed!=value{return 116}}
    }

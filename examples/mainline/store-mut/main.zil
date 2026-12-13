@@ -4,12 +4,12 @@ import edit
 
 extern "C" fn getchar() -> i32;
 
-fn main() -> model.Fault!i32 {
+fn main() -> i32!model.Fault {
     var count: i32 = 0
     unsafe { count = getchar() - 48 }
     if count < 0 || count > 4 { return 9 }
     let items = storage.empty()
-    storage.fill(items, count)?
+    storage.fill(items, count)!
     let expected = count * 97 + count * (count - 1) / 2
     if edit.apply(items, 32) != expected { return 90 }
     var index: i64 = 0

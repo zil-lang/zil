@@ -21,6 +21,6 @@ fn value()->i64{
    model.Flag.Off()=>{return n}
   }
  };
- let answer=api.apply(&callback,seed,model.on());
+ let answer=api.apply(callback^,seed,model.on());
  return model.unpack(answer)+i64(view[0])+bytes_len(old)-2;
 }

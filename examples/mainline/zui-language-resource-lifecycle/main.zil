@@ -7,7 +7,7 @@ fn route(event: i32) -> i32 {
     let outer = move () -> i32 => {
         let inner = move () -> i32 => {
             let cursor = model.cursor(event)
-            let value = adapter.read(&cursor)
+            let value = adapter.read(cursor^)
             let first = payload.read()
             let last = (give payload).take()
             return first + value + last

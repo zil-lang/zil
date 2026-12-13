@@ -124,11 +124,11 @@ impl Counter {
         return Self { val: Self.zero().val + v }
     }
 
-    pub fn get(self: &Self) -> i64 {
+    pub fn get(self: Self^) -> i64 {
         return self.val
     }
 
-    pub fn add(self: &mut Self, delta: i64) {
+    pub fn add(self: Self~, delta: i64) {
         self.val = self.val + delta
     }
 
@@ -145,17 +145,17 @@ package Packet {
 impl Packet {
     pub fn make(tag: i64) -> Self {
         var b = bytes_new()
-        bytes_push(&mut b, 10u8)
-        bytes_push(&mut b, 20u8)
+        bytes_push(b~, 10u8)
+        bytes_push(b~, 20u8)
         return Self { buf: b, tag: tag }
     }
 
-    pub fn score(self: &Self) -> i64 {
-        return self.tag + bytes_len(&self.buf)
+    pub fn score(self: Self^) -> i64 {
+        return self.tag + bytes_len(self.buf^)
     }
 
-    pub fn push_byte(self: &mut Self, v: u8) {
-        bytes_push(&mut self.buf, v)
+    pub fn push_byte(self: Self~, v: u8) {
+        bytes_push(self.buf~, v)
     }
 }
 
@@ -172,8 +172,8 @@ impl Status {
         return Self.Active(v)
     }
 
-    pub fn weight(self: &Self) -> i64 {
-        match *self {
+    pub fn weight(self: Self^) -> i64 {
+        match self.* {
             Status.Idle() => { return 1 }
             Status.Active(n) => { return n }
         }
@@ -181,7 +181,7 @@ impl Status {
 }
 
 trait Scorable {
-    fn score(self: &Self) -> i64;
+    fn score(self: Self^) -> i64;
 }
 
 struct Weight {
@@ -189,7 +189,7 @@ struct Weight {
 }
 
 impl Scorable for Weight {
-    fn score(self: &Self) -> i64 {
+    fn score(self: Self^) -> i64 {
         return self.w
     }
 }
@@ -206,7 +206,7 @@ impl<T> Pair<T> {
 }
 
 impl<T: Scorable> Pair<T> {
-    pub fn total_score(self: &Self) -> i64 {
+    pub fn total_score(self: Self^) -> i64 {
         return self.first.score() + self.second.score()
     }
 }
@@ -329,11 +329,11 @@ impl Vault {
         return Self { count: 0, secret: 0 }
     }
 
-    pub fn read_secret(self: &Self) -> i32 {
+    pub fn read_secret(self: Self^) -> i32 {
         return self.secret
     }
 
-    fn private_peek(self: &Self) -> i32 {
+    fn private_peek(self: Self^) -> i32 {
         return self.secret
     }
 }
@@ -388,8 +388,8 @@ fn main() -> i32 {
         r#"
 struct S { x: i32 }
 impl S {
-    fn f(self: &Self) -> i32 { return self.x }
-    fn f(self: &Self) -> i32 { return self.x + 1 }
+    fn f(self: Self^) -> i32 { return self.x }
+    fn f(self: Self^) -> i32 { return self.x + 1 }
 }
 fn main() -> i32 { return 0 }
 "#,
@@ -402,10 +402,10 @@ fn main() -> i32 { return 0 }
         r#"
 struct S { x: i32 }
 impl S {
-    fn f(self: &Self) -> i32 { return self.x }
+    fn f(self: Self^) -> i32 { return self.x }
 }
 impl S {
-    fn f(self: &Self) -> i32 { return self.x + 1 }
+    fn f(self: Self^) -> i32 { return self.x + 1 }
 }
 fn main() -> i32 { return 0 }
 "#,
@@ -418,10 +418,10 @@ fn main() -> i32 { return 0 }
         r#"
 struct S {
     x: i32
-    fn f(self: &Self) -> i32 { return self.x }
+    fn f(self: Self^) -> i32 { return self.x }
 }
 impl S {
-    fn f(self: &Self) -> i32 { return self.x + 1 }
+    fn f(self: Self^) -> i32 { return self.x + 1 }
 }
 fn main() -> i32 { return 0 }
 "#,
@@ -460,15 +460,15 @@ fn add_mul(x: i32, a: i32, b: i32) -> i32 {
 
 fn make_owned() -> OwnedBuf {
     var b = bytes_new()
-    bytes_push(&mut b, 1u8)
-    bytes_push(&mut b, 2u8)
+    bytes_push(b~, 1u8)
+    bytes_push(b~, 2u8)
     return OwnedBuf { buf: b }
 }
 
 fn push_and_len(pkt: OwnedBuf, v: u8) -> i32 {
     var p = pkt
-    bytes_push(&mut p.buf, v)
-    return i32(bytes_len(&p.buf))
+    bytes_push(p.buf~, v)
+    return i32(bytes_len(p.buf^))
 }
 
 fn classify_char(c: u32) -> i32 {
@@ -494,7 +494,7 @@ fn main() -> i32 {
     // Record update (struct with owning field moved to updated value)
     let h1 = Holder { tag: 5, pkt: make_owned() }
     let h2 = Holder { ...h1, tag: 9 }
-    let h_sum = h2.tag + i32(bytes_len(&h2.pkt.buf)) // 9 + 2 = 11
+    let h_sum = h2.tag + i32(bytes_len(h2.pkt.buf^)) // 9 + 2 = 11
 
     // Character literals & match patterns
     let c1 = classify_char('a')      // 10

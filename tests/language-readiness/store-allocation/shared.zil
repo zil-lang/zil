@@ -18,7 +18,7 @@ fn main()->i32{
     match store_pop(right){.ok(value)=>{if value.value!=43 || value.stamp!=10u64{return 7}},.err(())=>{return 8}}
     if live.value!=41 || live.stamp!=18446744073709551615u64{return 9}
     var ordinary=Cell{value:1,stamp:2u64}
-    let mutable=&mut ordinary
+    let mutable=ordinary~
     mutable.value=3
     if ordinary.value!=3{return 10}
     unsafe{putchar(86);putchar(73);putchar(69);putchar(87);putchar(10)}

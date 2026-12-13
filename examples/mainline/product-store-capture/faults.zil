@@ -3,7 +3,7 @@ resource Ticket { code: i32 }
 impl Drop for Ticket { fn drop(self: Self) { unsafe { putchar(.code) } } }
 package Leaf { manages ticket: Ticket; manages bytes: ByteBuffer; value: i32 }
 package Item { first: Leaf; second: Leaf; tag: i32 }
-fn main() -> void!i32 {
+fn main() -> i32!void {
     let items: Store<Item> = store_new()
     if !store_reserve(items, 1) { return () }
     let aa = Ticket { code: 65 }

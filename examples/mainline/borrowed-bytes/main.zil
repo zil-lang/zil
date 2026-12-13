@@ -3,7 +3,7 @@ import operations;
 import visits;
 extern "C" fn getchar()->i32;
 
-fn main()->bool!i32{
+fn main()->i32!bool{
     var input=0;
     unsafe{input=getchar()};
     let count=input-48;
@@ -18,12 +18,12 @@ fn main()->bool!i32{
     let read=source;
     let edit=target;
     let view=bytes_view(source);
-    let callback=()->bool!i32=>{
+    let callback=()->i32!bool=>{
         let attempt=model.mark(70);
-        return operations.read(read)+operations.append(edit)?
+        return operations.read(read)+operations.append(edit)!
     };
     var total=0;
-    for i in 0..count{total+=visits.step(&callback)?};
+    for i in 0..count{total+=visits.step(callback^)!};
     let anchor=i32(view[0]);
     if !operations.clear(source)||!operations.clear(target){return true};
     operations.consume(give target);

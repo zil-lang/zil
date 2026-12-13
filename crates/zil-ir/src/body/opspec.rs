@@ -56,6 +56,10 @@ pub enum PlaceAccess {
     /// Initialize an uninitialized place (or overwrite a Copy value).
     Init,
     Borrow(Mutability),
+    /// Take a raw pointer (`x.^&` / `x.~&`) without establishing a borrow loan.
+    AddrOf {
+        write: bool,
+    },
     /// Create a descriptor of the reached resource.
     Describe,
     /// End the lifetime of the value and run its cleanup.
@@ -156,6 +160,7 @@ impl PlaceAccess {
             PlaceAccess::Move => e.with(Effect::Read).with(Effect::Move),
             PlaceAccess::Init => e.with(Effect::Write).with(Effect::Init),
             PlaceAccess::Borrow(_) => e.with(Effect::Borrow),
+            PlaceAccess::AddrOf { .. } => e,
             PlaceAccess::Describe => e.with(Effect::Describe),
             PlaceAccess::Drop => e.with(Effect::Drop).with(Effect::EndLifetime),
             PlaceAccess::ReplaceInstance => e
@@ -232,6 +237,17 @@ fn push_rvalue<'a>(out: &mut Vec<Access<'a>>, rvalue: &'a Rvalue) {
                 OperandRole::Target,
             );
         }
+        Rvalue::AddrOf { write, place } => push_place(
+            out,
+            place,
+            PlaceAccess::AddrOf { write: *write },
+            OperandRole::Target,
+        ),
+        Rvalue::PtrCast { operand, .. } => push_operand(out, operand, OperandRole::Value),
+        Rvalue::PtrAdd { ptr, count } => {
+            push_operand(out, ptr, OperandRole::Lhs);
+            push_operand(out, count, OperandRole::Rhs);
+        }
         Rvalue::Describe { place } => {
             push_place(out, place, PlaceAccess::Describe, OperandRole::Target)
         }
@@ -288,7 +304,9 @@ impl InstructionKind {
             InstructionKind::StorageLive(_)
             | InstructionKind::StorageDead(_)
             | InstructionKind::ScopeEnter(_)
-            | InstructionKind::ScopeExit { .. } => {}
+            | InstructionKind::ScopeExit { .. }
+            | InstructionKind::UnsafeEnter
+            | InstructionKind::UnsafeExit => {}
         }
         out
     }
@@ -300,9 +318,10 @@ impl InstructionKind {
             InstructionKind::StorageLive(_) | InstructionKind::StorageDead(_) => {
                 EffectSet::EMPTY.with(Effect::Storage)
             }
-            InstructionKind::ScopeEnter(_) | InstructionKind::ScopeExit { .. } => {
-                EffectSet::EMPTY.with(Effect::Scope)
-            }
+            InstructionKind::ScopeEnter(_)
+            | InstructionKind::ScopeExit { .. }
+            | InstructionKind::UnsafeEnter
+            | InstructionKind::UnsafeExit => EffectSet::EMPTY.with(Effect::Scope),
             InstructionKind::RegisterDefer { .. } => EffectSet::EMPTY.with(Effect::Scope),
         };
         self.accesses()
@@ -322,6 +341,9 @@ fn rvalue_effects(rvalue: &Rvalue) -> EffectSet {
         Rvalue::Use(_)
         | Rvalue::Ref { .. }
         | Rvalue::SliceRef { .. }
+        | Rvalue::AddrOf { .. }
+        | Rvalue::PtrCast { .. }
+        | Rvalue::PtrAdd { .. }
         | Rvalue::Describe { .. }
         | Rvalue::Aggregate { .. }
         | Rvalue::ErrorUnion { .. }
@@ -592,6 +614,50 @@ pub fn rvalue_ty(rvalue: &Rvalue, cx: &ConstraintCx<'_>) -> Result<TyId, Constra
                 pointee: slice_ty,
             })
         }
+        Rvalue::AddrOf { write, place } => {
+            let pointee = cx.place_ty(place)?;
+            cx.lookup(TyKind::RawPtr {
+                write: *write,
+                pointee,
+            })
+        }
+        Rvalue::PtrCast { operand, to } => {
+            let from = operand_ty(operand, cx)?;
+            if ptr_cast_requires_unsafe(tys, from, *to).is_some() {
+                Ok(*to)
+            } else {
+                Err(ConstraintError::Operator {
+                    reason: "invalid raw pointer conversion",
+                })
+            }
+        }
+        Rvalue::PtrAdd { ptr, count } => {
+            let p_ty = operand_ty(ptr, cx)?;
+            let c_ty = operand_ty(count, cx)?;
+            if !matches!(tys.get(c_ty), Some(TyKind::Int(IntTy::Usize))) {
+                return Err(ConstraintError::Operator {
+                    reason: "pointer offset count must be `usize`",
+                });
+            }
+            let Some(TyKind::RawPtr { pointee, .. }) = tys.get(p_ty) else {
+                return Err(ConstraintError::Operator {
+                    reason: "pointer offset requires a raw pointer",
+                });
+            };
+            if matches!(
+                tys.get(*pointee),
+                Some(
+                    TyKind::Slice(_)
+                        | TyKind::Dyn { .. }
+                        | TyKind::Opaque(super::ty::OpaqueTy::CVoid)
+                )
+            ) {
+                return Err(ConstraintError::Operator {
+                    reason: "pointer offset requires a sized pointee type",
+                });
+            }
+            Ok(p_ty)
+        }
         Rvalue::Describe { place } => {
             let ty = cx.place_ty(place)?;
             let payload = if let TyKind::Managed(p) | TyKind::Desc(p) = tys.kind(ty) {
@@ -655,6 +721,7 @@ pub fn rvalue_ty(rvalue: &Rvalue, cx: &ConstraintCx<'_>) -> Result<TyId, Constra
                             | TyKind::Float(_)
                             | TyKind::Bool
                             | TyKind::Unit
+                            | TyKind::RawPtr { .. }
                             | TyKind::Opaque(super::ty::OpaqueTy::ForeignHandle)
                     )
                 }
@@ -873,8 +940,9 @@ pub fn check_access(access: &Access<'_>, cx: &ConstraintCx<'_>) -> Result<(), Co
         Projection::Deref | Projection::Index(_) | Projection::ConstIndex(_) => true,
         Projection::Field(_) | Projection::TupleField(_) | Projection::ErrorArm(_) => false,
     });
-    let through_shared =
-        typing.derefs.contains(&DerefBase::SharedRef) || capture_kind == Some(ClosureKind::Fn);
+    let through_shared = typing.derefs.contains(&DerefBase::SharedRef)
+        || typing.derefs.contains(&DerefBase::RawRead)
+        || capture_kind == Some(ClosureKind::Fn);
     let owned_root = matches!(
         capture_kind,
         None | Some(ClosureKind::FnOnce) | Some(ClosureKind::FnMut)
@@ -912,11 +980,13 @@ pub fn check_access(access: &Access<'_>, cx: &ConstraintCx<'_>) -> Result<(), Co
         | PlaceAccess::InspectTag
         | PlaceAccess::InspectLen
         | PlaceAccess::Borrow(Mutability::Shared)
+        | PlaceAccess::AddrOf { write: false }
         | PlaceAccess::CallClosure(ClosureCallMode::Shared) => Ok(()),
         PlaceAccess::Move | PlaceAccess::Drop | PlaceAccess::CallClosure(ClosureCallMode::Once) => {
             moving(place)
         }
         PlaceAccess::Borrow(Mutability::Exclusive)
+        | PlaceAccess::AddrOf { write: true }
         | PlaceAccess::CallClosure(ClosureCallMode::Mut)
         | PlaceAccess::ReplaceInstance => writing(place),
         PlaceAccess::Init => {
@@ -928,6 +998,63 @@ pub fn check_access(access: &Access<'_>, cx: &ConstraintCx<'_>) -> Result<(), Co
             }
             Ok(())
         }
+    }
+}
+
+/// Checks whether a `PtrCast` from `from` to `to` is legal, and returns
+/// `Some(requires_unsafe)` (`Some(false)` for safe casts, `Some(true)` for
+/// unsafe casts, `None` for illegal casts) per `zil_scope.md §4.4`.
+pub fn ptr_cast_requires_unsafe(tys: &super::ty::TyTable, from: TyId, to: TyId) -> Option<bool> {
+    let (Some(fk), Some(tk)) = (tys.get(from), tys.get(to)) else {
+        return None;
+    };
+    let is_cvoid = |t: TyId| matches!(tys.get(t), Some(TyKind::Opaque(super::ty::OpaqueTy::CVoid)));
+    match (fk, tk) {
+        // `p.addr()` -> `usize` is safe.
+        (TyKind::RawPtr { .. }, TyKind::Int(IntTy::Usize)) => Some(false),
+        // `T^` -> `T^&`, `T~` -> `T~&` or `T^&` (same pointee, or to `c_void` ptr) are safe.
+        (
+            TyKind::Ref {
+                mutability,
+                pointee: fp,
+                ..
+            },
+            TyKind::RawPtr {
+                write: tw,
+                pointee: tp,
+            },
+        ) => {
+            let mut_ok = !*tw || *mutability == Mutability::Exclusive;
+            let pt_ok = tys.same_erased_region(*fp, *tp) || is_cvoid(*tp);
+            if mut_ok && pt_ok { Some(false) } else { None }
+        }
+        // `RawPtr` -> `RawPtr`:
+        (
+            TyKind::RawPtr {
+                write: fw,
+                pointee: fp,
+            },
+            TyKind::RawPtr {
+                write: tw,
+                pointee: tp,
+            },
+        ) => {
+            let same_pt = tys.same_erased_region(*fp, *tp);
+            if same_pt {
+                // `T~&` -> `T^&` and identity are safe; `T^&` -> `T~&` requires unsafe.
+                Some(!*fw && *tw)
+            } else if is_cvoid(*tp) {
+                // Typing erasure to `c_void^&`/`c_void~&`: safe unless gaining write permission.
+                Some(!*fw && *tw)
+            } else if is_cvoid(*fp) {
+                // Re-typing from `c_void` pointer is always unsafe.
+                Some(true)
+            } else {
+                // Other raw pointer pointee casts (e.g. `T^&` -> `U^&`) are unsafe.
+                Some(true)
+            }
+        }
+        _ => None,
     }
 }
 
@@ -967,7 +1094,10 @@ pub fn check_instruction(
             cx.expect(ty, local(*old)?)
         }
         InstructionKind::StorageLive(l) | InstructionKind::StorageDead(l) => local(*l).map(|_| ()),
-        InstructionKind::ScopeEnter(_) | InstructionKind::ScopeExit { .. } => Ok(()),
+        InstructionKind::ScopeEnter(_)
+        | InstructionKind::ScopeExit { .. }
+        | InstructionKind::UnsafeEnter
+        | InstructionKind::UnsafeExit => Ok(()),
         InstructionKind::RegisterDefer { closure, .. } => {
             let ty = operand_ty(closure, cx)?;
             if let TyKind::Closure { .. } = cx.body.tys.kind(ty) {
@@ -1051,10 +1181,22 @@ fn callable<'a>(cx: &ConstraintCx<'a>, f: u32) -> Result<&'a FnSig, ConstraintEr
     }
 }
 
-/// C ABI value types of foreign parameters (`_zil_design.md` §12.4).
+/// C ABI value types of foreign parameters (`_zil_design.md` §12.4, `zil_scope.md` §4.4).
 fn c_abi_value(tys: &super::ty::TyTable, ty: TyId) -> bool {
     match tys.get(ty) {
         Some(TyKind::Int(_) | TyKind::Float(_)) => true,
+        Some(TyKind::RawPtr { pointee, .. }) => {
+            matches!(
+                tys.get(*pointee),
+                Some(TyKind::Opaque(super::ty::OpaqueTy::CVoid))
+            ) || c_abi_pointee(tys, *pointee)
+        }
+        Some(TyKind::Adt { adt, args }) if *adt == super::AdtId(0) => tys
+            .get_args(*args)
+            .and_then(|a| a.tys.first().copied())
+            .is_some_and(|inner| {
+                matches!(tys.get(inner), Some(TyKind::RawPtr { .. })) && c_abi_value(tys, inner)
+            }),
         Some(TyKind::Opaque(o)) => matches!(
             o,
             super::ty::OpaqueTy::ForeignHandle | super::ty::OpaqueTy::ForeignCallback { .. }
@@ -1193,6 +1335,7 @@ fn callee_sig(
                 | TyKind::Tuple(_)
                 | TyKind::Array { .. }
                 | TyKind::Slice(_)
+                | TyKind::RawPtr { .. }
                 | TyKind::Managed(_)
                 | TyKind::Desc(_)
                 | TyKind::ErrorUnion { .. }
@@ -2398,9 +2541,11 @@ fn ty_is_transfer_safe(tys: &super::ty::TyTable, ty: TyId) -> bool {
             | TyKind::Int(_)
             | TyKind::Float(_)
             | TyKind::FnPtr { .. } => true,
-            TyKind::Ref { .. } | TyKind::Desc(_) | TyKind::Dyn { .. } | TyKind::OwnedDyn { .. } => {
-                false
-            }
+            TyKind::Ref { .. }
+            | TyKind::RawPtr { .. }
+            | TyKind::Desc(_)
+            | TyKind::Dyn { .. }
+            | TyKind::OwnedDyn { .. } => false,
             TyKind::Param(_) => false,
             TyKind::Opaque(op) => match op {
                 OpaqueTy::ByteBuffer | OpaqueTy::ForeignCallback { .. } | OpaqueTy::SyncCell(_) => {
@@ -2414,6 +2559,7 @@ fn ty_is_transfer_safe(tys: &super::ty::TyTable, ty: TyId) -> bool {
                 | OpaqueTy::Registration { .. }
                 | OpaqueTy::AsyncRegistration { .. }
                 | OpaqueTy::ForeignHandle
+                | OpaqueTy::CVoid
                 | OpaqueTy::CWideString => false,
             },
             TyKind::Managed(inner)

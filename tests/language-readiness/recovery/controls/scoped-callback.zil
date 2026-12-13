@@ -7,7 +7,7 @@ fn main() -> i32 {
     var callback = move(value: i32) -> i32 => value + seed
     let body = () -> i32 => 0
     unsafe {
-        let result = c_with_callback(register, close, &mut callback, body)
+        let result = c_with_callback(register, close, callback~, body)
         if !result.0 { return 1 }
         return callback(0) - 7
     }

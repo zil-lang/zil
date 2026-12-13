@@ -119,16 +119,16 @@ fn u6_heterogeneous_owned_dyn_and_parameterized_dyn_native() {
 extern "C" fn putchar(c: i32) -> i32;
 
 trait Scorer {
-    fn score(self: &Self, bonus: i64) -> i64;
+    fn score(self: Self^, bonus: i64) -> i64;
 }
 
 trait Transform<T> {
-    fn apply(self: &Self, x: T) -> T;
+    fn apply(self: Self^, x: T) -> T;
 }
 
 trait Producer {
     type Item;
-    fn produce(self: &Self) -> Self.Item;
+    fn produce(self: Self^) -> Self.Item;
 }
 
 struct CopyScorer {
@@ -136,7 +136,7 @@ struct CopyScorer {
 }
 
 impl Scorer for CopyScorer {
-    fn score(self: &Self, bonus: i64) -> i64 {
+    fn score(self: Self^, bonus: i64) -> i64 {
         return self.base + bonus
     }
 }
@@ -157,7 +157,7 @@ package DropScorer {
 }
 
 impl Scorer for DropScorer {
-    fn score(self: &Self, bonus: i64) -> i64 {
+    fn score(self: Self^, bonus: i64) -> i64 {
         return self.weight * 2 + bonus
     }
 }
@@ -168,7 +168,7 @@ package BufScorer {
 }
 
 impl Scorer for BufScorer {
-    fn score(self: &Self, bonus: i64) -> i64 {
+    fn score(self: Self^, bonus: i64) -> i64 {
         return bytes_len(self.buf) + bonus
     }
 }
@@ -178,7 +178,7 @@ struct AddI64 {
 }
 
 impl Transform<i64> for AddI64 {
-    fn apply(self: &Self, x: i64) -> i64 {
+    fn apply(self: Self^, x: i64) -> i64 {
         return x + self.delta
     }
 }
@@ -188,7 +188,7 @@ struct MulI64 {
 }
 
 impl Transform<i64> for MulI64 {
-    fn apply(self: &Self, x: i64) -> i64 {
+    fn apply(self: Self^, x: i64) -> i64 {
         return x * self.factor
     }
 }
@@ -198,7 +198,7 @@ struct AddI32 {
 }
 
 impl Transform<i32> for AddI32 {
-    fn apply(self: &Self, x: i32) -> i32 {
+    fn apply(self: Self^, x: i32) -> i32 {
         return x + self.delta
     }
 }
@@ -209,28 +209,28 @@ struct ConstProducer {
 
 impl Producer for ConstProducer {
     type Item = i64;
-    fn produce(self: &Self) -> i64 {
+    fn produce(self: Self^) -> i64 {
         return self.val
     }
 }
 
-fn eval_scorer(s: &OwnedDyn<dyn Scorer>, bonus: i64) -> i64 {
+fn eval_scorer(s: OwnedDyn<dyn Scorer>^, bonus: i64) -> i64 {
     return s.score(bonus)
 }
 
-fn apply_i64(t: &OwnedDyn<dyn Transform<i64>>, v: i64) -> i64 {
+fn apply_i64(t: OwnedDyn<dyn Transform<i64>>^, v: i64) -> i64 {
     return t.apply(v)
 }
 
-fn apply_i32(t: &OwnedDyn<dyn Transform<i32>>, v: i32) -> i32 {
+fn apply_i32(t: OwnedDyn<dyn Transform<i32>>^, v: i32) -> i32 {
     return t.apply(v)
 }
 
-fn run_producer(p: &OwnedDyn<dyn Producer<Item = i64>>) -> i64 {
+fn run_producer(p: OwnedDyn<dyn Producer<Item = i64>>^) -> i64 {
     return p.produce()
 }
 
-fn make_scorer(kind: i64) -> DynCreateError!OwnedDyn<dyn Scorer> {
+fn make_scorer(kind: i64) -> OwnedDyn<dyn Scorer>!DynCreateError {
     if kind == 0 {
         return owned_dyn::<dyn Scorer>(CopyScorer { base: 10 })
     }
@@ -251,27 +251,27 @@ fn make_scorer(kind: i64) -> DynCreateError!OwnedDyn<dyn Scorer> {
     })
 }
 
-fn run_all() -> DynCreateError!i32 {
-    let s0 = make_scorer(0)?
-    let s1 = make_scorer(1)?
-    let s2 = make_scorer(2)?
+fn run_all() -> i32!DynCreateError {
+    let s0 = make_scorer(0)!
+    let s1 = make_scorer(1)!
+    let s2 = make_scorer(2)!
 
     // 10+5 = 15, 7*2+5 = 19, 3+5 = 8 => 42
-    let total = eval_scorer(&s0, 5) + eval_scorer(&s1, 5) + eval_scorer(&s2, 5)
+    let total = eval_scorer(s0^, 5) + eval_scorer(s1^, 5) + eval_scorer(s2^, 5)
     if total != 42 { return 10 }
 
     // Parameterized dyn Transform<i64> with two distinct concrete impls
-    let t1 = owned_dyn::<dyn Transform<i64>>(AddI64 { delta: 7 })?
-    let t2 = owned_dyn::<dyn Transform<i64>>(MulI64 { factor: 3 })?
-    if apply_i64(&t2, apply_i64(&t1, 5)) != 36 { return 13 }
+    let t1 = owned_dyn::<dyn Transform<i64>>(AddI64 { delta: 7 })!
+    let t2 = owned_dyn::<dyn Transform<i64>>(MulI64 { factor: 3 })!
+    if apply_i64(t2^, apply_i64(t1^, 5)) != 36 { return 13 }
 
     // Distinct parameterized dyn Transform<i32> in the same module
-    let t3 = owned_dyn::<dyn Transform<i32>>(AddI32 { delta: 9 })?
-    if apply_i32(&t3, 33) != 42 { return 15 }
+    let t3 = owned_dyn::<dyn Transform<i32>>(AddI32 { delta: 9 })!
+    if apply_i32(t3^, 33) != 42 { return 15 }
 
     // Associated-type bound dyn Producer<Item = i64>
-    let p = owned_dyn::<dyn Producer<Item = i64>>(ConstProducer { val: 99 })?
-    if run_producer(&p) != 99 { return 17 }
+    let p = owned_dyn::<dyn Producer<Item = i64>>(ConstProducer { val: 99 })!
+    if run_producer(p^) != 99 { return 17 }
 
     // Reverse declaration order drops: s2 ('B'), then s1 ('A').
     return 0
@@ -303,7 +303,7 @@ fn u6_owned_dyn_object_safety_and_impl_rejections() {
         "non_impl",
         r#"
 trait Ping {
-    fn ping(self: &Self) -> i64;
+    fn ping(self: Self^) -> i64;
 }
 struct Unrelated { x: i64 }
 fn main() -> i32 {
@@ -320,11 +320,11 @@ fn main() -> i32 {
         "param_mismatch",
         r#"
 trait Transform<T> {
-    fn apply(self: &Self, x: T) -> T;
+    fn apply(self: Self^, x: T) -> T;
 }
 struct OnlyI32 { d: i32 }
 impl Transform<i32> for OnlyI32 {
-    fn apply(self: &Self, x: i32) -> i32 { return x + self.d }
+    fn apply(self: Self^, x: i32) -> i32 { return x + self.d }
 }
 fn main() -> i32 {
     let _d = owned_dyn::<dyn Transform<i64>>(OnlyI32 { d: 1 })
@@ -360,11 +360,11 @@ fn main() -> i32 {
         "generic_method",
         r#"
 trait HasGeneric {
-    fn map<U>(self: &Self, x: U) -> i64;
+    fn map<U>(self: Self^, x: U) -> i64;
 }
 struct S { x: i64 }
 impl HasGeneric for S {
-    fn map<U>(self: &Self, _x: U) -> i64 { return self.x }
+    fn map<U>(self: Self^, _x: U) -> i64 { return self.x }
 }
 fn main() -> i32 {
     let _d = owned_dyn::<dyn HasGeneric>(S { x: 1 })
@@ -380,11 +380,11 @@ fn main() -> i32 {
         "self_param_arg",
         r#"
 trait Combine {
-    fn combine(self: &Self, other: Self) -> i64;
+    fn combine(self: Self^, other: Self) -> i64;
 }
 struct S { x: i64 }
 impl Combine for S {
-    fn combine(self: &Self, other: Self) -> i64 { return self.x + other.x }
+    fn combine(self: Self^, other: Self) -> i64 { return self.x + other.x }
 }
 fn main() -> i32 {
     let _d = owned_dyn::<dyn Combine>(S { x: 1 })
@@ -400,11 +400,11 @@ fn main() -> i32 {
         "self_return",
         r#"
 trait Cloneable {
-    fn clone_me(self: &Self) -> Self;
+    fn clone_me(self: Self^) -> Self;
 }
 struct S { x: i64 }
 impl Cloneable for S {
-    fn clone_me(self: &Self) -> Self { return S { x: self.x } }
+    fn clone_me(self: Self^) -> Self { return S { x: self.x } }
 }
 fn main() -> i32 {
     let _d = owned_dyn::<dyn Cloneable>(S { x: 1 })
@@ -601,12 +601,12 @@ package Key { manages ticket: Ticket; id: i64 }
 package Value { manages ticket: Ticket; number: i64 }
 
 impl owning_map.KeyEq for Key {
-    fn same(self: &Self, other: &Self) -> bool {
+    fn same(self: Self^, other: Self^) -> bool {
         return self.id == other.id
     }
 }
 
-fn inspect<life s>(found: Option<&'s Value>) -> i64 {
+fn inspect<@s>(found: Option<Value^s>) -> i64 {
     match found {
         Option.Some(value) => { return value.number }
         Option.None() => { return -1 }
@@ -619,24 +619,24 @@ fn main() -> i32 {
         key: Key { ticket: Ticket { code: 65 }, id: 7 },
         value: Value { ticket: Ticket { code: 66 }, number: 42 },
     }
-    match owning_map.insert_or_replace::<Key, Value>(&mut map, first) {
+    match owning_map.insert_or_replace::<Key, Value>(map~, first) {
         .ok(_) => {}
         .err(_) => { return 11 }
     }
     let query = Key { ticket: Ticket { code: 67 }, id: 7 }
-    let found = owning_map.get::<Key, Value>(&map, &query)
+    let found = owning_map.get::<Key, Value>(map^, query^)
     let observed = inspect(found)
     if observed != 42 { return 12 }
     let second = owning_entries.Entry::<Key, Value> {
         key: Key { ticket: Ticket { code: 68 }, id: 8 },
         value: Value { ticket: Ticket { code: 69 }, number: 9 },
     }
-    match owning_map.insert_or_replace::<Key, Value>(&mut map, second) {
+    match owning_map.insert_or_replace::<Key, Value>(map~, second) {
         .ok(_) => {}
         .err(_) => { return 13 }
     }
     let moved = map
-    if owning_map.len::<Key, Value>(&moved) != 2 { return 14 }
+    if owning_map.len::<Key, Value>(moved^) != 2 { return 14 }
     return 0
 }
 "#;
@@ -680,13 +680,13 @@ package OwnVal {
 }
 
 impl owning_map.KeyEq for OwnKey {
-    fn same(self: &Self, other: &Self) -> bool {
+    fn same(self: Self^, other: Self^) -> bool {
         return self.id == other.id
     }
 }
 
 impl owning_hash_map.KeyHash for OwnKey {
-    fn hash(self: &Self) -> i64 {
+    fn hash(self: Self^) -> i64 {
         return self.id * 31 + 7
     }
 }
@@ -701,20 +701,20 @@ fn test_owning_map() -> i32 {
         key: OwnKey { tag: DropTag { id: 3 }, id: 20 },
         value: OwnVal { tag: DropTag { id: 4 }, score: 200 },
     }
-    match owning_map.insert_or_replace::<OwnKey, OwnVal>(&mut m, e1) {
+    match owning_map.insert_or_replace::<OwnKey, OwnVal>(m~, e1) {
         .ok(replaced) => { if replaced { return 1 } },
         .err(_) => { return 2 },
     }
-    match owning_map.insert_or_replace::<OwnKey, OwnVal>(&mut m, e2) {
+    match owning_map.insert_or_replace::<OwnKey, OwnVal>(m~, e2) {
         .ok(replaced) => { if replaced { return 3 } },
         .err(_) => { return 4 },
     }
-    if owning_map.len::<OwnKey, OwnVal>(&m) != 2 { return 5 }
+    if owning_map.len::<OwnKey, OwnVal>(m^) != 2 { return 5 }
 
     let q10 = OwnKey { tag: DropTag { id: 5 }, id: 10 }
-    if !owning_map.contains::<OwnKey, OwnVal>(&m, &q10) { return 6 }
+    if !owning_map.contains::<OwnKey, OwnVal>(m^, q10^) { return 6 }
     var got10: i64 = -1
-    match owning_map.get::<OwnKey, OwnVal>(&m, &q10) {
+    match owning_map.get::<OwnKey, OwnVal>(m^, q10^) {
         Option.Some(v) => { got10 = v.score }
         Option.None() => {}
     }
@@ -726,26 +726,26 @@ fn test_owning_map() -> i32 {
         key: OwnKey { tag: DropTag { id: 6 }, id: 10 },
         value: OwnVal { tag: DropTag { id: 7 }, score: 150 },
     }
-    let old = owning_map.replace_existing::<OwnKey, OwnVal>(&mut m, rep, &mut did_replace)
+    let old = owning_map.replace_existing::<OwnKey, OwnVal>(m~, rep, did_replace~)
     if !did_replace || old.value.score != 100 { return 8 }
 
     // Take key 20
     let q20 = OwnKey { tag: DropTag { id: 8 }, id: 20 }
-    match owning_map.take::<OwnKey, OwnVal>(&mut m, &q20) {
+    match owning_map.take::<OwnKey, OwnVal>(m~, q20^) {
         .ok(taken) => { if taken.value.score != 200 { return 9 } }
         .err(_) => { return 10 }
     }
-    if owning_map.len::<OwnKey, OwnVal>(&m) != 1 { return 11 }
+    if owning_map.len::<OwnKey, OwnVal>(m^) != 1 { return 11 }
     return 0
 }
 
 fn test_owning_hash_map() -> i32 {
     var hm = owning_hash_map.new::<OwnKey, OwnVal>()
-    match owning_hash_map.reserve::<OwnKey, OwnVal>(&mut hm, 8) {
+    match owning_hash_map.reserve::<OwnKey, OwnVal>(hm~, 8) {
         .ok(_) => {}
         .err(_) => { return 20 }
     }
-    if owning_hash_map.capacity::<OwnKey, OwnVal>(&hm) < 8 { return 21 }
+    if owning_hash_map.capacity::<OwnKey, OwnVal>(hm^) < 8 { return 21 }
 
     var i: i64 = 1
     while i <= 5 {
@@ -753,92 +753,92 @@ fn test_owning_hash_map() -> i32 {
             key: OwnKey { tag: DropTag { id: i }, id: i * 10 },
             value: OwnVal { tag: DropTag { id: i + 100 }, score: i * 11 },
         }
-        match owning_hash_map.insert::<OwnKey, OwnVal>(&mut hm, e) {
+        match owning_hash_map.insert::<OwnKey, OwnVal>(hm~, e) {
             .ok(replaced) => { if replaced { return 22 } }
             .err(_) => { return 23 }
         }
         i += 1
     }
-    if owning_hash_map.len::<OwnKey, OwnVal>(&hm) != 5 { return 24 }
+    if owning_hash_map.len::<OwnKey, OwnVal>(hm^) != 5 { return 24 }
 
     let q30 = OwnKey { tag: DropTag { id: 99 }, id: 30 }
     var s30: i64 = -1
-    match owning_hash_map.get::<OwnKey, OwnVal>(&hm, &q30) {
+    match owning_hash_map.get::<OwnKey, OwnVal>(hm^, q30^) {
         Option.Some(v) => { s30 = v.score }
         Option.None() => {}
     }
     if s30 != 33 { return 25 }
 
-    match owning_hash_map.take::<OwnKey, OwnVal>(&mut hm, &q30) {
+    match owning_hash_map.take::<OwnKey, OwnVal>(hm~, q30^) {
         .ok(taken) => { if taken.value.score != 33 { return 26 } }
         .err(_) => { return 27 }
     }
-    if owning_hash_map.contains::<OwnKey, OwnVal>(&hm, &q30) { return 28 }
-    if owning_hash_map.clear::<OwnKey, OwnVal>(&mut hm) != 4 { return 29 }
-    if owning_hash_map.len::<OwnKey, OwnVal>(&hm) != 0 { return 30 }
+    if owning_hash_map.contains::<OwnKey, OwnVal>(hm^, q30^) { return 28 }
+    if owning_hash_map.clear::<OwnKey, OwnVal>(hm~) != 4 { return 29 }
+    if owning_hash_map.len::<OwnKey, OwnVal>(hm^) != 0 { return 30 }
     return 0
 }
 
 fn test_owning_hash_set() -> i32 {
     var hs = owning_hash_set.new::<OwnKey>()
-    match owning_hash_set.reserve::<OwnKey>(&mut hs, 4) {
+    match owning_hash_set.reserve::<OwnKey>(hs~, 4) {
         .ok(_) => {}
         .err(_) => { return 40 }
     }
-    match owning_hash_set.insert::<OwnKey>(&mut hs, OwnKey { tag: DropTag { id: 1 }, id: 7 }) {
+    match owning_hash_set.insert::<OwnKey>(hs~, OwnKey { tag: DropTag { id: 1 }, id: 7 }) {
         .ok(inserted) => { if !inserted { return 41 } }
         .err(_) => { return 42 }
     }
     // Duplicate key returns false (replaced)
-    match owning_hash_set.insert::<OwnKey>(&mut hs, OwnKey { tag: DropTag { id: 2 }, id: 7 }) {
+    match owning_hash_set.insert::<OwnKey>(hs~, OwnKey { tag: DropTag { id: 2 }, id: 7 }) {
         .ok(inserted) => { if inserted { return 43 } }
         .err(_) => { return 44 }
     }
-    match owning_hash_set.insert::<OwnKey>(&mut hs, OwnKey { tag: DropTag { id: 3 }, id: 9 }) {
+    match owning_hash_set.insert::<OwnKey>(hs~, OwnKey { tag: DropTag { id: 3 }, id: 9 }) {
         .ok(inserted) => { if !inserted { return 45 } }
         .err(_) => { return 46 }
     }
-    if owning_hash_set.len::<OwnKey>(&hs) != 2 { return 47 }
+    if owning_hash_set.len::<OwnKey>(hs^) != 2 { return 47 }
 
     let q7 = OwnKey { tag: DropTag { id: 4 }, id: 7 }
-    if !owning_hash_set.contains::<OwnKey>(&hs, &q7) { return 48 }
-    match owning_hash_set.take::<OwnKey>(&mut hs, &q7) {
+    if !owning_hash_set.contains::<OwnKey>(hs^, q7^) { return 48 }
+    match owning_hash_set.take::<OwnKey>(hs~, q7^) {
         .ok(k) => { if k.id != 7 { return 49 } }
         .err(_) => { return 50 }
     }
-    if owning_hash_set.len::<OwnKey>(&hs) != 1 { return 51 }
+    if owning_hash_set.len::<OwnKey>(hs^) != 1 { return 51 }
     return 0
 }
 
-fn test_graph_inner() -> graph.Error!i32 {
-    var g = graph.with_capacity(8, 8, 8)?
+fn test_graph_inner() -> i32!graph.Error {
+    var g = graph.with_capacity(8, 8, 8)!
     let p1 = bytes_new()
     bytes_reserve(p1, 2)
     bytes_push(p1, u8(42))
     bytes_push(p1, u8(99))
     var k1 = graph.NodeKey { ticket: -1 }
-    match graph.add_with_payload(&mut g, 100, give p1) {
+    match graph.add_with_payload(g~, 100, give p1) {
         .ok(k) => { k1 = k }
         .err(_) => { return 61 }
     }
-    let k2 = graph.add(&mut g, 200)?
-    if graph.node_count(&g) != 2 { return 63 }
-    if !graph.contains(&g, k1) { return 64 }
+    let k2 = graph.add(g~, 200)!
+    if graph.node_count(g^) != 2 { return 63 }
+    if !graph.contains(g^, k1) { return 64 }
     var b0: i64 = -1
-    match graph.payload_byte(&g, k1, 0) {
+    match graph.payload_byte(g^, k1, 0) {
         Option.Some(b) => { b0 = i64(b) }
         Option.None() => {}
     }
     if b0 != 42 { return 65 }
 
-    graph.link(&mut g, k1, k2)?
-    if graph.edge_count(&g) != 1 { return 67 }
-    if !graph.remove(&mut g, k1) { return 68 }
-    if graph.contains(&g, k1) { return 69 }
-    let remaining = graph.collect(&mut g)?
+    graph.link(g~, k1, k2)!
+    if graph.edge_count(g^) != 1 { return 67 }
+    if !graph.remove(g~, k1) { return 68 }
+    if graph.contains(g^, k1) { return 69 }
+    let remaining = graph.collect(g~)!
     if remaining != 1 { return 70 }
     var snap: i64 = -1
-    match graph.get(&g, k2) {
+    match graph.get(g^, k2) {
         Option.Some(s) => { snap = s.value }
         Option.None() => {}
     }
@@ -883,15 +883,15 @@ fn u6_buffered_io_dual_backend_native() {
 import std.io
 import std.buffered_io
 
-fn roundtrip() -> io.Error!i32 {{
+fn roundtrip() -> i32!io.Error {{
     let path = "{path_str}"
-    let wf = io.create_write(path, i32(420))?
+    let wf = io.create_write(path, i32(420))!
     var w = buffered_io.writer(give wf)
     let msg: [u8; 5] = [u8(72), u8(101), u8(108), u8(108), u8(111)]
-    let wrote = buffered_io.write(&mut w, &msg[0..5])?
+    let wrote = buffered_io.write(w~, msg[0..5]^)!
     if wrote != 5 {{ return 3 }}
-    buffered_io.write_byte(&mut w, u8(33))?
-    if buffered_io.pending(&w) != 6 {{ return 5 }}
+    buffered_io.write_byte(w~, u8(33))!
+    if buffered_io.pending(w^) != 6 {{ return 5 }}
     match buffered_io.finish(w) {{
         .ok(f) => {{
             let _closed = buffered_io.into_file(f)
@@ -899,13 +899,13 @@ fn roundtrip() -> io.Error!i32 {{
         .err(_) => {{ return 6 }}
     }}
 
-    let rf = io.open_read(path)?
+    let rf = io.open_read(path)!
     var r = buffered_io.reader(give rf)
     var out: [u8; 6] = [u8(0), u8(0), u8(0), u8(0), u8(0), u8(0)]
-    let nread = buffered_io.read(&mut r, &mut out[0..6])?
+    let nread = buffered_io.read(r~, out[0..6]~)!
     if nread != 6 {{ return 9 }}
     if out[0] != u8(72) || out[4] != u8(111) || out[5] != u8(33) {{ return 10 }}
-    let eof_opt = buffered_io.read_byte(&mut r)?
+    let eof_opt = buffered_io.read_byte(r~)!
     match eof_opt {{
         Option.None() => {{}}
         Option.Some(_) => {{ return 11 }}
@@ -979,18 +979,18 @@ fn run_consumer(c: OwnedDyn<dyn Consumer>) -> i64 {
     return c.consume()
 }
 
-fn run_all() -> DynCreateError!i32 {
+fn run_all() -> i32!DynCreateError {
     let b = bytes_new()
     bytes_reserve(b, 4)
     bytes_push(b, u8(65))
     bytes_push(b, u8(66))
 
-    let d1 = owned_dyn::<dyn Consumer>(CopyItem { val: 32 })?
+    let d1 = owned_dyn::<dyn Consumer>(CopyItem { val: 32 })!
     let d2 = owned_dyn::<dyn Consumer>(OwnedItem {
         token: DropToken { tag: 68 },
         buf: give b,
-    })?
-    let d3 = owned_dyn::<dyn Consumer>(EmptyItem {})?
+    })!
+    let d3 = owned_dyn::<dyn Consumer>(EmptyItem {})!
 
     let r1 = run_consumer(d1)
     let r2 = run_consumer(d2)
@@ -1228,8 +1228,8 @@ struct Item { v: i64 }
 impl Consumer for Item {
     fn consume(self: Self) -> i64 { return self.v }
 }
-fn bad() -> DynCreateError!i64 {
-    let d = owned_dyn::<dyn Consumer>(Item { v: 1 })?
+fn bad() -> i64!DynCreateError {
+    let d = owned_dyn::<dyn Consumer>(Item { v: 1 })!
     let a = d.consume()
     let b = d.consume()
     return a + b

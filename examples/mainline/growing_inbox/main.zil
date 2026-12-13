@@ -2,8 +2,8 @@
 // layout byte output -> graceful drain or explicit cancel. No renderer/async claim.
 import queue
 trait Layout {
-    fn advance(self:&mut Self,amount:i64);
-    fn position(self:&Self)->i64;
+    fn advance(self:Self~,amount:i64);
+    fn position(self:Self^)->i64;
 }
 struct Cursor {column:i64;row:i64;events:i64}
 impl Layout for Cursor {

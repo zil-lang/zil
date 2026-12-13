@@ -31,7 +31,7 @@ fn verify_source(label: &str, program: &str) {
 
 #[test]
 fn dynamic_indices_keep_all_actual_element_sources() {
-    let bare = "fn main()->i32{var first=7;var second=9;let items=[&first,&second];let index=1;let pointer=items[index];return *pointer-9}";
+    let bare = "fn main()->i32{var first=7;var second=9;let items=[first^,second^];let index=1;let pointer=items[index];return pointer.*-9}";
     let record = "struct Batch<life a>{items:[&'a i32;2]}fn make<life a>(first:&'a i32,second:&'a i32)->Batch<'a>{return Batch::<'a>{items:[first,second]}}fn main()->i32{let first=7;let second=9;let batch=make(&first,&second);let index=1;return *batch.items[index]-9}";
     let package = "package Job<life a>{manages bytes:ByteBuffer;items:[&'a i32;2]}fn make<life a>(first:&'a i32,second:&'a i32)->Job<'a>{var bytes=bytes_new();return Job::<'a>{bytes:give bytes,items:[first,second]}}fn main()->i32{let first=7;let second=9;let job=make(&first,&second);let window=&job;let index=1;return *window.items[index]-9}";
     for (label, program) in [
@@ -99,17 +99,17 @@ fn dynamic_selection_keeps_both_sources_live_until_its_last_use() {
     }
     verify_source(
         "after last dynamic use",
-        "fn main()->i32{var first=7;var second=9;let items=[&first,&second];let index=1;let pointer=items[index];let value=*pointer;first=11;second=12;return value-9}",
+        "fn main()->i32{var first=7;var second=9;let items=[first^,second^];let index=1;let pointer=items[index];let value=pointer.*;first=11;second=12;return value-9}",
     );
     verify_source(
         "constant selection keeps precision",
-        "fn main()->i32{var first=7;var second=9;let items=[&first,&second];let pointer=items[1];first=11;return *pointer-9}",
+        "fn main()->i32{var first=7;var second=9;let items=[first^,second^];let pointer=items[1];first=11;return pointer.*-9}",
     );
 }
 
 #[test]
 fn raw_and_wire_reject_live_writes_to_each_dynamic_alternative() {
-    let program = "fn main()->i32{var first=7;var second=9;var spare=0;let items=[&first,&second];let index=1;let pointer=items[index];spare=11;return *pointer-9}";
+    let program = "fn main()->i32{var first=7;var second=9;var spare=0;let items=[first^,second^];let index=1;let pointer=items[index];spare=11;return pointer.*-9}";
     let limits = Limits::default();
     let target = TargetProfile::host_llvm();
     let good = typed_source("dynamic-actual-source", program, &target, &limits);
@@ -278,7 +278,7 @@ fn dynamic_extract_cannot_hide_an_incomplete_whole_snapshot() {
 #[test]
 fn native_object_and_index_evaluate_once_in_order_and_bounds_trap() {
     use std::os::unix::process::ExitStatusExt;
-    let ordered = "extern \"C\" fn putchar(c:i32)->i32;fn make<life a>(first:&'a i32,second:&'a i32)->[&'a i32;2]{unsafe{putchar(65)}return [first,second]}fn next(counter:&mut i32)->i32{*counter=*counter+1;unsafe{putchar(73)}return 1}fn main()->i32{let first=7;let second=9;var counter=0;let pointer=make(&first,&second)[next(&mut counter)];if counter!=1{return 1}return *pointer-9}";
+    let ordered = "extern \"C\" fn putchar(c:i32)->i32;fn make<@a>(first:i32^a,second:i32^a)->[i32^a;2]{unsafe{putchar(65)}return [first,second]}fn next(counter:i32~)->i32{counter.*=counter.*+1;unsafe{putchar(73)}return 1}fn main()->i32{let first=7;let second=9;var counter=0;let pointer=make(first^,second^)[next(counter~)];if counter!=1{return 1}return pointer.*-9}";
     let mut runs = 0;
     let mut traps = 0;
     for backend in [NativeBackend::Clang, NativeBackend::LlvmApi] {
@@ -286,7 +286,7 @@ fn native_object_and_index_evaluate_once_in_order_and_bounds_trap() {
             continue;
         }
         for optimization in [Optimization::O0, Optimization::O2] {
-            for (label,program) in [("ordered",ordered.to_string()),("cleanup",CLEANUP_SNAPSHOT.to_string()),("mixed",MIXED_COPY.to_string()),("negative","fn main()->i32{let first=7;let second=9;let items=[&first,&second];let index=-1;return *items[index]}".to_string()),("past-end","fn main()->i32{let first=7;let second=9;let items=[&first,&second];let index=2;return *items[index]}".to_string())] {
+            for (label,program) in [("ordered",ordered.to_string()),("cleanup",CLEANUP_SNAPSHOT.to_string()),("mixed",MIXED_COPY.to_string()),("negative","fn main()->i32{let first=7;let second=9;let items=[first^,second^];let index=-1;return items[index].*}".to_string()),("past-end","fn main()->i32{let first=7;let second=9;let items=[first^,second^];let index=2;return items[index].*}".to_string())] {
                 let dir=std::env::temp_dir().join(format!("zil-dynamic-shared-array-{}-{backend:?}-{optimization:?}-{label}",std::process::id()));std::fs::create_dir_all(&dir).unwrap();
                 let executable=dir.join("program");
                 let report=compile_source(&source(label,&program),&CompileOptions{stop_after:Stage::Build,backend,optimization,output:Some(executable.clone()),..CompileOptions::default()});
@@ -576,13 +576,13 @@ fn raw_and_wire_reject_dynamic_index_type_and_incomplete_actual_array() {
 
 #[test]
 fn distinct_uppers_survive_local_copies_reborrows_and_scalar_observers() {
-    let program = "struct Refs<life a>{pointer:&'a i32}fn observe(pointer:&i32)->i32{return *pointer}fn read<life a,life b>(left:Refs<'a>,right:Refs<'b>,index:i32)->i32{let items=[left.pointer,right.pointer];let pointer=items[index];let copied=pointer;let reborrowed=&*copied;return observe(reborrowed)}fn main()->i32{return 0}";
+    let program = "struct Refs<@a>{pointer:i32^a}fn observe(pointer:i32^)->i32{return pointer.*}fn read<@a,@b>(left:Refs<@a>,right:Refs<@b>,index:i32)->i32{let items=[left.pointer,right.pointer];let pointer=items[index];let copied=pointer;let reborrowed=copied.*^;return observe(reborrowed)}fn main()->i32{return 0}";
     verify_source("mixed upper copy/reborrow/observer", program);
 }
 
 #[test]
 fn dynamic_uppers_are_checked_at_real_return_and_local_slot_boundaries() {
-    let declarations = "struct Refs<life a>{pointer:&'a i32}";
+    let declarations = "struct Refs<@a>{pointer:i32^a}";
     let bad_return = format!(
         "{declarations}fn wrong<life a,life b>(left:Refs<'a>,right:Refs<'b>,index:i32)->&'a i32{{let items=[left.pointer,right.pointer];return items[index]}}fn main()->i32{{return 0}}"
     );
@@ -628,7 +628,7 @@ fn dynamic_uppers_are_checked_at_real_return_and_local_slot_boundaries() {
 
 #[test]
 fn raw_and_wire_cannot_replace_a_declared_return_source_by_another_upper() {
-    let program = "struct Refs<life a>{pointer:&'a i32}fn choose<life a,life b>(left:Refs<'a>,right:Refs<'b>,index:i32)->&'a i32{let other=right.pointer;let items=[left.pointer,left.pointer];return items[index]}fn main()->i32{return 0}";
+    let program = "struct Refs<@a>{pointer:i32^a}fn choose<@a,@b>(left:Refs<@a>,right:Refs<@b>,index:i32)->i32^a{let other=right.pointer;let items=[left.pointer,left.pointer];return items[index]}fn main()->i32{return 0}";
     let limits = Limits::default();
     let target = TargetProfile::host_llvm();
     let mut raw = typed_source("dynamic-upper-real-source", program, &target, &limits);
@@ -691,7 +691,7 @@ fn raw_and_wire_cannot_replace_a_declared_return_source_by_another_upper() {
 
 #[test]
 fn raw_and_wire_check_a_single_upper_against_the_real_stored_destination() {
-    let program = "struct Refs<life a>{pointer:&'a i32}fn write<life a,life b>(left:Refs<'a>,right:Refs<'b>,index:i32)->i32{let other=right.pointer;let items=[left.pointer,left.pointer];let pointer=items[index];var holder=Refs::<'a>{pointer:pointer};holder.pointer=left.pointer;return *holder.pointer}fn main()->i32{return 0}";
+    let program = "struct Refs<@a>{pointer:i32^a}fn write<@a,@b>(left:Refs<@a>,right:Refs<@b>,index:i32)->i32{let other=right.pointer;let items=[left.pointer,left.pointer];let pointer=items[index];var holder=Refs::<@a>{pointer:pointer};holder.pointer=left.pointer;return holder.pointer.*}fn main()->i32{return 0}";
     let limits = Limits::default();
     let target = TargetProfile::host_llvm();
     let mut raw = typed_source("dynamic-actual-slot-upper", program, &target, &limits);
@@ -806,7 +806,7 @@ fn unknown_legacy_upper_sources_cannot_be_masked_by_a_known_branch() {
 
 #[test]
 fn seeded_parameter_upper_still_requires_every_store_incoming_source() {
-    let program = "struct Refs<life a>{pointer:&'a i32}fn id<life p>(pointer:&'p i32)->&'p i32{return pointer}fn read<life a,life b>(left:Refs<'a>,right:Refs<'b>,supplied:&'a i32,index:i32,flag:bool)->i32{var local=supplied;local=id(right.pointer);let items=[left.pointer,left.pointer];let pointer=if flag{items[index]}else{local};let holder=Refs::<'a>{pointer:pointer};return *holder.pointer}fn main()->i32{return 0}";
+    let program = "struct Refs<@a>{pointer:i32^a}fn id<@p>(pointer:i32^p)->i32^p{return pointer}fn read<@a,@b>(left:Refs<@a>,right:Refs<@b>,supplied:i32^a,index:i32,flag:bool)->i32{var local=supplied;local=id(right.pointer);let items=[left.pointer,left.pointer];let pointer=if flag{items[index]}else{local};let holder=Refs::<@a>{pointer:pointer};return holder.pointer.*}fn main()->i32{return 0}";
     let limits = Limits::default();
     let target = TargetProfile::host_llvm();
     let mut raw = typed_source("seeded-parameter-unknown-store", program, &target, &limits);
@@ -835,7 +835,7 @@ fn seeded_parameter_upper_still_requires_every_store_incoming_source() {
 
 #[test]
 fn raw_and_wire_reject_unknown_incoming_upper_before_identity_binding() {
-    let program = "struct Refs<life a>{pointer:&'a i32}fn id<life p>(pointer:&'p i32)->&'p i32{return pointer}fn read<life a,life b>(left:Refs<'a>,right:Refs<'b>,index:i32,flag:bool)->i32{let other=id(right.pointer);let items=[left.pointer,left.pointer];let pointer=if flag{items[index]}else{left.pointer};let holder=Refs::<'a>{pointer:pointer};return *holder.pointer}fn main()->i32{return 0}";
+    let program = "struct Refs<@a>{pointer:i32^a}fn id<@p>(pointer:i32^p)->i32^p{return pointer}fn read<@a,@b>(left:Refs<@a>,right:Refs<@b>,index:i32,flag:bool)->i32{let other=id(right.pointer);let items=[left.pointer,left.pointer];let pointer=if flag{items[index]}else{left.pointer};let holder=Refs::<@a>{pointer:pointer};return holder.pointer.*}fn main()->i32{return 0}";
     let limits = Limits::default();
     let target = TargetProfile::host_llvm();
     let mut raw = typed_source("unknown-upper-real-incoming", program, &target, &limits);

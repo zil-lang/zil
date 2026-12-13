@@ -53,7 +53,10 @@ fn step_instruction(
             uninit_fields.retain(|p| p.root != zil_ir::body::PlaceRoot::Local(*l));
             return;
         }
-        InstructionKind::ScopeEnter(_) | InstructionKind::ScopeExit { .. } => return,
+        InstructionKind::ScopeEnter(_)
+        | InstructionKind::ScopeExit { .. }
+        | InstructionKind::UnsafeEnter
+        | InstructionKind::UnsafeExit => return,
         InstructionKind::Assign { .. }
         | InstructionKind::Drop { .. }
         | InstructionKind::Replace { .. }
@@ -72,6 +75,7 @@ fn step_instruction(
                 }
                 PlaceAccess::Copy
                 | PlaceAccess::Borrow(_)
+                | PlaceAccess::AddrOf { .. }
                 | PlaceAccess::Describe
                 | PlaceAccess::InspectTag
                 | PlaceAccess::InspectLen
@@ -94,6 +98,7 @@ fn step_instruction(
                 }
                 PlaceAccess::Copy
                 | PlaceAccess::Borrow(_)
+                | PlaceAccess::AddrOf { .. }
                 | PlaceAccess::Describe
                 | PlaceAccess::InspectTag
                 | PlaceAccess::InspectLen
@@ -259,6 +264,7 @@ fn place_cleanup_uninit(
         | TyKind::Array { .. }
         | TyKind::Slice(_)
         | TyKind::Ref { .. }
+        | TyKind::RawPtr { .. }
         | TyKind::FnPtr { .. }
         | TyKind::Closure { .. }
         | TyKind::Dyn { .. }
@@ -364,6 +370,7 @@ fn collect_live_cleanup_places(
         | TyKind::Array { .. }
         | TyKind::Slice(_)
         | TyKind::Ref { .. }
+        | TyKind::RawPtr { .. }
         | TyKind::FnPtr { .. }
         | TyKind::Closure { .. }
         | TyKind::Dyn { .. }
@@ -517,6 +524,7 @@ fn collect_conditional_cleanup_places(
         | TyKind::Array { .. }
         | TyKind::Slice(_)
         | TyKind::Ref { .. }
+        | TyKind::RawPtr { .. }
         | TyKind::FnPtr { .. }
         | TyKind::Closure { .. }
         | TyKind::Dyn { .. }
@@ -1618,7 +1626,9 @@ pub fn elaborate(body: &mut Body, tys: &mut TyTable, auto_drops: &HashSet<(Block
                 }
                 InstructionKind::StorageDead(_)
                 | InstructionKind::ScopeEnter(_)
-                | InstructionKind::ScopeExit { .. } => {}
+                | InstructionKind::ScopeExit { .. }
+                | InstructionKind::UnsafeEnter
+                | InstructionKind::UnsafeExit => {}
                 InstructionKind::Assign { .. }
                 | InstructionKind::Drop { .. }
                 | InstructionKind::Replace { .. }
@@ -1643,6 +1653,7 @@ pub fn elaborate(body: &mut Body, tys: &mut TyTable, auto_drops: &HashSet<(Block
                             }
                             PlaceAccess::Copy
                             | PlaceAccess::Borrow(_)
+                            | PlaceAccess::AddrOf { .. }
                             | PlaceAccess::Describe
                             | PlaceAccess::InspectTag
                             | PlaceAccess::InspectLen

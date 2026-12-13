@@ -4,7 +4,7 @@ pub package I64HashMap { manages entries:Store<Entry>; manages buckets:Store<i64
 pub enum Error { Capacity, Allocation, Internal }
 pub struct Pair { pub key:i64; pub value:i64 }
 struct Slot { found:bool; bucket:i64; entry:i64 }
-fn locate(map:&I64HashMap,key:i64)->Slot {
+fn locate(map:I64HashMap^,key:i64)->Slot {
     let count=store_len(map.buckets)
     var at=key%count
     if at<0 {at+=count}
@@ -19,7 +19,7 @@ fn locate(map:&I64HashMap,key:i64)->Slot {
         if marker<0 {
             if first<0 {first=at}
         } else {
-            let item=*store_at(map.entries,marker-1)
+            let item=store_at(map.entries,marker-1).*
             if key==item.key {return Slot{found:true,bucket:at,entry:marker-1}}
         }
         at+=1
@@ -29,11 +29,11 @@ fn locate(map:&I64HashMap,key:i64)->Slot {
     if first>=0 {return Slot{found:false,bucket:first,entry:-1}}
     return Slot{found:false,bucket:-1,entry:-1}
 }
-fn bucket_at(map:&I64HashMap,index:i64)->i64 {return *store_at(map.buckets,index)}
-fn set_entry(map:&mut I64HashMap,index:i64,value:Entry) {let slot=store_at_mut(map.entries,index);*slot=value}
-fn set_bucket(map:&mut I64HashMap,index:i64,marker:i64) {let slot=store_at_mut(map.buckets,index);*slot=marker}
-fn value_at(map:&I64HashMap,index:i64)->i64 {let entry=*store_at(map.entries,index);return entry.value}
-pub fn with_capacity(limit:i64)->Error!I64HashMap {
+fn bucket_at(map:I64HashMap^,index:i64)->i64 {return store_at(map.buckets,index).*}
+fn set_entry(map:I64HashMap~,index:i64,value:Entry) {let slot=store_at_mut(map.entries,index);slot.*=value}
+fn set_bucket(map:I64HashMap~,index:i64,marker:i64) {let slot=store_at_mut(map.buckets,index);slot.*=marker}
+fn value_at(map:I64HashMap^,index:i64)->i64 {let entry=store_at(map.entries,index).*;return entry.value}
+pub fn with_capacity(limit:i64)->I64HashMap!Error {
     if limit<0 || limit>4611686018427387903 {return Error.Capacity}
     let entries:Store<Entry>=store_new()
     let buckets:Store<i64>=store_new()
@@ -50,20 +50,20 @@ pub fn with_capacity(limit:i64)->Error!I64HashMap {
     }
     return I64HashMap{entries:give entries,buckets:give buckets,limit:limit}
 }
-pub fn len(map:&I64HashMap)->i64 {return store_len(map.entries)}
+pub fn len(map:I64HashMap^)->i64 {return store_len(map.entries)}
 // Dense insertion-order snapshot. Removal may move the last pair into a gap.
-pub fn at(map:&I64HashMap,index:i64)->Option<Pair> {
+pub fn at(map:I64HashMap^,index:i64)->Option<Pair> {
     if index<0 || index>=store_len(map.entries) {return Option.None}
-    let entry=*store_at(map.entries,index)
+    let entry=store_at(map.entries,index).*
     return Option.Some(Pair{key:entry.key,value:entry.value})
 }
-pub fn get(map:&I64HashMap,key:i64)->Option<i64> {
+pub fn get(map:I64HashMap^,key:i64)->Option<i64> {
     let found=locate(map,key)
     if !found.found {return Option::<i64>.None()}
-    let entry=*store_at(map.entries,found.entry)
+    let entry=store_at(map.entries,found.entry).*
     return Option::<i64>.Some(entry.value)
 }
-pub fn insert(map:&mut I64HashMap,key:i64,value:i64)->Error!Option<i64> {
+pub fn insert(map:I64HashMap~,key:i64,value:i64)->Option<i64>!Error {
     let found=locate(map,key)
     if found.found {
         let previous=value_at(map,found.entry)
@@ -79,7 +79,7 @@ pub fn insert(map:&mut I64HashMap,key:i64,value:i64)->Error!Option<i64> {
     set_bucket(map,found.bucket,at+1)
     return Option::<i64>.None()
 }
-pub fn remove(map:&mut I64HashMap,key:i64)->Error!Option<i64> {
+pub fn remove(map:I64HashMap~,key:i64)->Option<i64>!Error {
     let found=locate(map,key)
     if !found.found {return Option::<i64>.None()}
     let length=store_len(map.entries)

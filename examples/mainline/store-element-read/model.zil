@@ -6,7 +6,7 @@ impl Drop for Ticket { fn drop(self: Self) { unsafe { putchar(.code) } } }
 pub struct Metadata { pub code: i32; pub coordinates: [i32; 2] }
 pub package Item { manages ticket: Ticket; manages data: ByteBuffer; pub metadata: Metadata }
 
-pub fn make(code: i32) -> Fault!Item {
+pub fn make(code: i32) -> Item!Fault {
     let ticket = Ticket { code: code }
     let data = bytes_new()
     if !bytes_reserve(data, 1) || !bytes_push(data, u8(code)) { return Fault.Memory }

@@ -12,11 +12,11 @@ fn main()->i32{
     let counter=model.make(66,0);
     let read=anchor;
     let edit=counter;
-    let head=&anchor;
-    let field=&head.n;
-    let callback=()=>operations.read(read)+*field+operations.bump(edit);
+    let head=anchor^;
+    let field=head.n^;
+    let callback=()=>operations.read(read)+field.*+operations.bump(edit);
     var total=0;
-    for i in 0..count{total+=visits.step(&callback)};
+    for i in 0..count{total+=visits.step(callback^)};
     operations.set(anchor,20);
     return total-(20*count+count*(count+1)/2)
 }

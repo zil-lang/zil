@@ -5,7 +5,7 @@ fn emit(code:i32){unsafe{putchar(code)}}
 resource Mark{code:i32}
 impl Drop for Mark{fn drop(self:Self){emit(.code)}}
 package Leaf{manages mark:Mark;manages bytes:ByteBuffer}
-fn make_flat(fail:bool)->void!Leaf{
+fn make_flat(fail:bool)->Leaf!void{
     let mark=Mark{code:65}
     let bytes=bytes_new()
     if !bytes_reserve(bytes,1){return ()}
@@ -14,7 +14,7 @@ fn make_flat(fail:bool)->void!Leaf{
     return Leaf{mark:give mark,bytes:give bytes}
 }
 package InitError{manages mark:Mark}
-fn choose(fail:bool)->InitError!Leaf{
+fn choose(fail:bool)->Leaf!InitError{
     if fail{return InitError{mark:Mark{code:69}}}
     let bytes=bytes_new()
     if !bytes_reserve(bytes,1){return InitError{mark:Mark{code:69}}}

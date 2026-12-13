@@ -1,2 +1,2 @@
-fn bad<life a>(p:&'a mut i32)->&'a mut i32{var local=4;return &mut local}
+fn bad<@a>(p:i32~a)->i32~a{var local=4;return local~}
 fn main()->i32{return 0}

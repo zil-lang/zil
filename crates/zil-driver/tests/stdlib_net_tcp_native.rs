@@ -114,7 +114,7 @@ import std.io
 import std.net
 import std.string
 
-fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+fn bytes_eq(a: [u8]^, b: [u8]^) -> bool {
     if a.len() != b.len() { return false }
     var i: i64 = 0
     while i < a.len() {
@@ -124,26 +124,26 @@ fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
     return true
 }
 
-fn test_http_conn(listener: &net.TcpListener, addr: net.Ipv4Addr, port: i32) -> io.Error!i32 {
-    var client = net.TcpStream.connect(addr, port)?
-    var server = listener.accept()?
+fn test_http_conn(listener: net.TcpListener^, addr: net.Ipv4Addr, port: i32) -> i32!io.Error {
+    var client = net.TcpStream.connect(addr, port)!
+    var server = listener.accept()!
 
     let req_bytes = "GET /health HTTP/1.0\r\nHost: localhost\r\n\r\n"
-    client.write_all(req_bytes)?
-    client.shutdown_write()?
+    client.write_all(req_bytes)!
+    client.shutdown_write()!
 
-    let req_buf = server.read_to_end(4096)?
+    let req_buf = server.read_to_end(4096)!
     if !bytes_eq(bytes_view(req_buf), req_bytes) {
         return 3
     }
     match string.from_utf8(bytes_view(req_buf), 4096) {
         .err(_) => { return 4 },
         .ok(req_str) => {
-            match string.starts_with(&req_str, "GET /health HTTP/1.0") {
+            match string.starts_with(req_str^, "GET /health HTTP/1.0") {
                 .ok(ok) => { if !ok { return 5 } },
                 .err(_) => { return 5 }
             }
-            match string.contains(&req_str, "Host: localhost") {
+            match string.contains(req_str^, "Host: localhost") {
                 .ok(ok) => { if !ok { return 6 } },
                 .err(_) => { return 6 }
             }
@@ -151,73 +151,73 @@ fn test_http_conn(listener: &net.TcpListener, addr: net.Ipv4Addr, port: i32) -> 
     }
 
     let resp_bytes = "HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok"
-    server.write_all(resp_bytes)?
-    server.shutdown_write()?
+    server.write_all(resp_bytes)!
+    server.shutdown_write()!
 
-    let resp_buf = client.read_to_end(4096)?
+    let resp_buf = client.read_to_end(4096)!
     if !bytes_eq(bytes_view(resp_buf), resp_bytes) {
         return 7
     }
-    client.close()?
-    server.close()?
+    client.close()!
+    server.close()!
     return 0
 }
 
-fn test_echo_conn(listener: &net.TcpListener, port: i32) -> io.Error!i32 {
-    var client = net.TcpStream.connect(net.localhost(), port)?
-    var server = listener.accept()?
+fn test_echo_conn(listener: net.TcpListener^, port: i32) -> i32!io.Error {
+    var client = net.TcpStream.connect(net.localhost(), port)!
+    var server = listener.accept()!
 
     var empty_buf = [0u8]
-    let zero_w = client.write(&empty_buf[0..0])?
+    let zero_w = client.write(empty_buf[0..0]^)!
     if zero_w != 0 { return 8 }
-    let zero_r = server.read(&mut empty_buf[0..0])?
+    let zero_r = server.read(empty_buf[0..0]~)!
     if zero_r != 0 { return 9 }
 
     let msg = "echo-payload-0123456789"
-    let first_written = client.write(msg)?
+    let first_written = client.write(msg)!
     if first_written <= 0 || first_written > msg.len() { return 10 }
     if first_written < msg.len() {
-        client.write_all(&msg[first_written..msg.len()])?
+        client.write_all(msg[first_written..msg.len()]^)!
     }
-    client.shutdown_write()?
+    client.shutdown_write()!
 
     var scratch = io.empty_buffer()
     var total: i64 = 0
     loop {
-        let n = server.read(&mut scratch[0..8])?
+        let n = server.read(scratch[0..8]~)!
         if n == 0 { break }
-        server.write_all(&scratch[0..n])?
+        server.write_all(scratch[0..n]^)!
         total += n
     }
     if total != msg.len() { return 11 }
-    server.shutdown_write()?
+    server.shutdown_write()!
 
-    let echoed = client.read_to_end(1024)?
+    let echoed = client.read_to_end(1024)!
     if !bytes_eq(bytes_view(echoed), msg) { return 12 }
     return 0
 }
 
-fn main() -> io.Error!i32 {
+fn main() -> i32!io.Error {
     let lo = net.localhost()
     let explicit_lo = net.ipv4(127u8, 0u8, 0u8, 1u8)
     if lo.a != explicit_lo.a || lo.b != explicit_lo.b || lo.c != explicit_lo.c || lo.d != explicit_lo.d {
         return 1
     }
 
-    var listener = net.TcpListener.bind(lo, 0)?
-    let port = listener.local_port()?
+    var listener = net.TcpListener.bind(lo, 0)!
+    let port = listener.local_port()!
     if port <= 0 || port > 65535 {
         return 2
     }
 
-    let r1 = test_http_conn(&listener, explicit_lo, port)?
+    let r1 = test_http_conn(listener^, explicit_lo, port)!
     if r1 != 0 { return r1 }
 
-    let r2 = test_echo_conn(&listener, port)?
+    let r2 = test_echo_conn(listener^, port)!
     if r2 != 0 { return r2 }
 
-    listener.close()?
-    io.println("net-ok")?
+    listener.close()!
+    io.println("net-ok")!
     return 0
 }
 "#,
@@ -244,7 +244,7 @@ fn std_net_multithreaded_client_server_with_thread_scope_dual_backend() {
 import std.io
 import std.net
 
-fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+fn bytes_eq(a: [u8]^, b: [u8]^) -> bool {
     if a.len() != b.len() { return false }
     var i: i64 = 0
     while i < a.len() {
@@ -254,8 +254,8 @@ fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
     return true
 }
 
-fn send_via_mut_ref(stream: &mut net.TcpStream, payload: &[u8]) -> io.Error!void {
-    stream.write_all(payload)?
+fn send_via_mut_ref(stream: net.TcpStream~, payload: [u8]^) -> void!io.Error {
+    stream.write_all(payload)!
     return stream.shutdown_write()
 }
 
@@ -272,7 +272,7 @@ fn client_worker(port: i32) -> i32 {
                 if !bytes_push(payload, u8(65 + (i % 26))) { return 15 }
                 i += 1
             }
-            match send_via_mut_ref(&mut stream, bytes_view(payload)) {
+            match send_via_mut_ref(stream~, bytes_view(payload)) {
                 .err(_) => { return 11 },
                 .ok(_) => {}
             }
@@ -289,9 +289,9 @@ fn client_worker(port: i32) -> i32 {
     }
 }
 
-fn main() -> io.Error!i32 {
-    let listener = net.TcpListener.bind(net.localhost(), 0)?
-    let port = listener.local_port()?
+fn main() -> i32!io.Error {
+    let listener = net.TcpListener.bind(net.localhost(), 0)!
+    let port = listener.local_port()!
 
     let (created, child_rc, parent_rc) = thread_scope(client_worker, port, () -> i32 => {
         match listener.accept() {
@@ -342,11 +342,11 @@ fn std_net_errors_drop_cleanup_limits_and_sigpipe_safety_dual_backend() {
 import std.io
 import std.net
 
-fn check_read_limit(listener: &net.TcpListener, lo: net.Ipv4Addr, port: i32) -> io.Error!i32 {
-    var c = net.TcpStream.connect(lo, port)?
-    var s = listener.accept()?
-    c.write_all("0123456789")?
-    c.shutdown_write()?
+fn check_read_limit(listener: net.TcpListener^, lo: net.Ipv4Addr, port: i32) -> i32!io.Error {
+    var c = net.TcpStream.connect(lo, port)!
+    var s = listener.accept()!
+    c.write_all("0123456789")!
+    c.shutdown_write()!
     match s.read_to_end(-1) {
         .ok(_) => { return 8 },
         .err(e) => {
@@ -368,18 +368,18 @@ fn check_read_limit(listener: &net.TcpListener, lo: net.Ipv4Addr, port: i32) -> 
     return 0
 }
 
-fn check_exact_limit_and_post_close(listener: &net.TcpListener, lo: net.Ipv4Addr, port: i32) -> io.Error!i32 {
-    var c = net.TcpStream.connect(lo, port)?
-    var s = listener.accept()?
-    c.write_all("exact")?
-    c.shutdown_write()?
-    let exact_buf = s.read_to_end(5)?
+fn check_exact_limit_and_post_close(listener: net.TcpListener^, lo: net.Ipv4Addr, port: i32) -> i32!io.Error {
+    var c = net.TcpStream.connect(lo, port)!
+    var s = listener.accept()!
+    c.write_all("exact")!
+    c.shutdown_write()!
+    let exact_buf = s.read_to_end(5)!
     if bytes_len(exact_buf) != 5 { return 12 }
     // Post-close operations on TcpStream must return .err, and second close is idempotent.
-    c.close()?
-    c.close()?
+    c.close()!
+    c.close()!
     var tmp = [0u8, 0u8]
-    match c.read(&mut tmp[0..2]) {
+    match c.read(tmp[0..2]~) {
         .ok(_) => { return 13 },
         .err(_) => {}
     }
@@ -394,13 +394,13 @@ fn check_exact_limit_and_post_close(listener: &net.TcpListener, lo: net.Ipv4Addr
     return 0
 }
 
-fn check_sigpipe_safety(listener: &net.TcpListener, lo: net.Ipv4Addr, port: i32) -> io.Error!i32 {
-    var c = net.TcpStream.connect(lo, port)?
-    var s = listener.accept()?
+fn check_sigpipe_safety(listener: net.TcpListener^, lo: net.Ipv4Addr, port: i32) -> i32!io.Error {
+    var c = net.TcpStream.connect(lo, port)!
+    var s = listener.accept()!
     // Send data into s's receive buffer, then close s without reading so Linux
     // immediately sends TCP RST to c.
-    c.write_all("trigger-rst")?
-    s.close()?
+    c.write_all("trigger-rst")!
+    s.close()!
     var saw_err = false
     var attempts: i32 = 0
     while attempts < 64 {
@@ -413,7 +413,7 @@ fn check_sigpipe_safety(listener: &net.TcpListener, lo: net.Ipv4Addr, port: i32)
     return 0
 }
 
-fn main() -> io.Error!i32 {
+fn main() -> i32!io.Error {
     let lo = net.localhost()
 
     // 1. Invalid port validation on bind and connect.
@@ -436,10 +436,10 @@ fn main() -> io.Error!i32 {
 
     // 2. Explicit close (including idempotent second close), post-close error,
     //    and connect to closed/unused port returns .err.
-    var temp_listener = net.TcpListener.bind(lo, 0)?
-    let closed_port = temp_listener.local_port()?
-    temp_listener.close()?
-    temp_listener.close()?
+    var temp_listener = net.TcpListener.bind(lo, 0)!
+    let closed_port = temp_listener.local_port()!
+    temp_listener.close()!
+    temp_listener.close()!
     match temp_listener.local_port() {
         .ok(_) => { return 5 },
         .err(_) => {}
@@ -454,22 +454,22 @@ fn main() -> io.Error!i32 {
     }
 
     // 3. read_to_end byte limit enforcement and post-close stream checks.
-    let listener = net.TcpListener.bind(lo, 0)?
-    let port = listener.local_port()?
-    let r1 = check_read_limit(&listener, lo, port)?
+    let listener = net.TcpListener.bind(lo, 0)!
+    let port = listener.local_port()!
+    let r1 = check_read_limit(listener^, lo, port)!
     if r1 != 0 { return r1 }
-    let r2 = check_exact_limit_and_post_close(&listener, lo, port)?
+    let r2 = check_exact_limit_and_post_close(listener^, lo, port)!
     if r2 != 0 { return r2 }
 
     // 4. MSG_NOSIGNAL broken-peer write must return .err (EPIPE/ECONNRESET), not SIGPIPE.
-    let r3 = check_sigpipe_safety(&listener, lo, port)?
+    let r3 = check_sigpipe_safety(listener^, lo, port)!
     if r3 != 0 { return r3 }
 
     // 5. Automatic Drop cleanup loop (> 1024 default ulimit -n, proves zero fd leaks).
     var round: i32 = 0
     while round < 1100 {
-        let ephemeral = net.TcpListener.bind(lo, 0)?
-        let ep_port = ephemeral.local_port()?
+        let ephemeral = net.TcpListener.bind(lo, 0)!
+        let ep_port = ephemeral.local_port()!
         if ep_port <= 0 { return 17 }
         round += 1
     }
@@ -496,9 +496,9 @@ fn std_net_rejects_mutable_methods_on_immutable_resource_bindings() {
 import std.io
 import std.net
 
-fn main() -> io.Error!i32 {
-    let listener = net.TcpListener.bind(net.localhost(), 0)?
-    listener.close()?
+fn main() -> i32!io.Error {
+    let listener = net.TcpListener.bind(net.localhost(), 0)!
+    listener.close()!
     return 0
 }
 "#,
@@ -523,15 +523,15 @@ fn main() -> io.Error!i32 {
 import std.io
 import std.net
 
-fn touch(s: &mut net.TcpStream) -> io.Error!void {
+fn touch(s: net.TcpStream~) -> void!io.Error {
     return s.shutdown_write()
 }
 
-fn main() -> io.Error!i32 {
-    let listener = net.TcpListener.bind(net.localhost(), 0)?
-    let port = listener.local_port()?
-    let stream = net.TcpStream.connect(net.localhost(), port)?
-    touch(&stream)?
+fn main() -> i32!io.Error {
+    let listener = net.TcpListener.bind(net.localhost(), 0)!
+    let port = listener.local_port()!
+    let stream = net.TcpStream.connect(net.localhost(), port)!
+    touch(stream^)!
     return 0
 }
 "#,
@@ -552,7 +552,7 @@ import std.net
 
 extern "C" fn probe_wsa_is_uninitialized() -> i32;
 
-fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+fn bytes_eq(a: [u8]^, b: [u8]^) -> bool {
     if a.len() != b.len() { return false }
     var i: i64 = 0
     while i < a.len() {
@@ -562,44 +562,44 @@ fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
     return true
 }
 
-fn run_loopback_round(round: i32) -> io.Error!i32 {
-    var listener = net.TcpListener.bind(net.localhost(), 0)?
-    let port = listener.local_port()?
-    var client = net.TcpStream.connect(net.localhost(), port)?
-    var server = listener.accept()?
+fn run_loopback_round(round: i32) -> i32!io.Error {
+    var listener = net.TcpListener.bind(net.localhost(), 0)!
+    let port = listener.local_port()!
+    var client = net.TcpStream.connect(net.localhost(), port)!
+    var server = listener.accept()!
 
     // On odd rounds, close the listener BEFORE using the accepted stream to prove
     // accepted TcpStream holds its own independent WSAStartup reference.
     if round % 2 == 1 {
-        listener.close()?
-        listener.close()?
+        listener.close()!
+        listener.close()!
     }
 
-    client.write_all("wsa-ping")?
-    client.shutdown_write()?
-    let req = server.read_to_end(64)?
+    client.write_all("wsa-ping")!
+    client.shutdown_write()!
+    let req = server.read_to_end(64)!
     if !bytes_eq(bytes_view(req), "wsa-ping") { return 21 }
 
-    server.write_all("wsa-pong")?
-    server.shutdown_write()?
-    let resp = client.read_to_end(64)?
+    server.write_all("wsa-pong")!
+    server.shutdown_write()!
+    let resp = client.read_to_end(64)!
     if !bytes_eq(bytes_view(resp), "wsa-pong") { return 22 }
 
     if round % 3 == 0 {
-        client.close()?
-        client.close()?
-        server.close()?
+        client.close()!
+        client.close()!
+        server.close()!
     }
     return 0
 }
 
-fn run_failure_paths() -> io.Error!i32 {
+fn run_failure_paths() -> i32!io.Error {
     let lo = net.localhost()
     // Capture an unused port, then close listener so connect() hits connection refused
     // after WSAStartup + socket() succeeded.
-    var temp_listener = net.TcpListener.bind(lo, 0)?
-    let closed_port = temp_listener.local_port()?
-    temp_listener.close()?
+    var temp_listener = net.TcpListener.bind(lo, 0)!
+    let closed_port = temp_listener.local_port()!
+    temp_listener.close()!
 
     var i: i32 = 0
     while i < 5 {
@@ -621,7 +621,7 @@ fn run_failure_paths() -> io.Error!i32 {
     return 0
 }
 
-fn main() -> io.Error!i32 {
+fn main() -> i32!io.Error {
     var uninit: i32 = 0
     unsafe { uninit = probe_wsa_is_uninitialized() }
     if uninit != 1 { return 1 }
@@ -629,13 +629,13 @@ fn main() -> io.Error!i32 {
     // 20 rounds of connect/accept/read/write/close/Drop (including listener-first close).
     var round: i32 = 0
     while round < 20 {
-        let rc = run_loopback_round(round)?
+        let rc = run_loopback_round(round)!
         if rc != 0 { return rc }
         round += 1
     }
 
     // Repeated connect-refused and invalid-port error paths must also balance WSAStartup/WSACleanup.
-    let frc = run_failure_paths()?
+    let frc = run_failure_paths()!
     if frc != 0 { return frc }
 
     // Every TcpListener and TcpStream has been closed/dropped: Winsock refcount MUST be 0.
@@ -643,7 +643,7 @@ fn main() -> io.Error!i32 {
     if uninit != 1 { return 40 }
 
     // Re-initialization after refcount reached 0 must succeed and return to 0 again on Drop.
-    let rc2 = run_loopback_round(1)?
+    let rc2 = run_loopback_round(1)!
     if rc2 != 0 { return rc2 }
     unsafe { uninit = probe_wsa_is_uninitialized() }
     if uninit != 1 { return 41 }

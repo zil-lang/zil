@@ -5,11 +5,11 @@ enum E{Left(manages R,i32),Right(i32,manages R),Empty}
 fn work(left:bool)->i32{
     var value=E.Left(R{code:65},1);
     let neighbor=R{code:67};
-    let target=&mut value;
-    *target=if left{E.Right(2,R{code:66})}else{E.Left(R{code:66},1)};
+    let target=value~;
+    target.*=if left{E.Right(2,R{code:66})}else{E.Left(R{code:66},1)};
     match value{
-        E.Left(ref r,n)=>{return n*100+r.code;},
-        E.Right(n,ref r)=>{return n*100+r.code;},
+        E.Left(r^,n)=>{return n*100+r.code;},
+        E.Right(n,r^)=>{return n*100+r.code;},
         E.Empty()=>{return 99;}
     }
 }

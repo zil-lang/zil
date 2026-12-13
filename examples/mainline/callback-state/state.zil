@@ -6,7 +6,7 @@ pub package State<T,F> {
     ready: bool
 }
 
-pub fn pack<T: Copy, F: FnMut(&mut [u8]) -> i32>(
+pub fn pack<T: Copy, F: FnMut([u8]~) -> i32>(
     first: F, second: F, tag: T
 ) -> State<T,F> {
     let storage = bytes_new()
@@ -16,12 +16,12 @@ pub fn pack<T: Copy, F: FnMut(&mut [u8]) -> i32>(
     }
 }
 
-fn relay<T: Copy, G: FnMut(&mut [u8]) -> i32>(state: State<T,G>) -> State<T,G> {
+fn relay<T: Copy, G: FnMut([u8]~) -> i32>(state: State<T,G>) -> State<T,G> {
     return state
 }
 
-fn both<F: FnMut(&mut [u8]) -> i32>(
-    first: &mut F, second: &mut F, values: &mut [u8], expected: i32
+fn both<F: FnMut([u8]~) -> i32>(
+    first: F~, second: F~, values: [u8]~, expected: i32
 ) -> i32 {
     let a = first(values)
     if a < 0 { return 1 }
@@ -32,8 +32,8 @@ fn both<F: FnMut(&mut [u8]) -> i32>(
     return 0
 }
 
-pub fn drive<T: Copy, G: FnMut(&mut [u8]) -> i32 + SyncDrop>(
-    state: State<T,G>, values: &mut [u8], count: i32
+pub fn drive<T: Copy, G: FnMut([u8]~) -> i32 + SyncDrop>(
+    state: State<T,G>, values: [u8]~, count: i32
 ) -> (i32, T) {
     var current = relay(state)
     if !current.ready { return (1, current.tag) }
@@ -45,9 +45,9 @@ pub fn drive<T: Copy, G: FnMut(&mut [u8]) -> i32 + SyncDrop>(
             continue
         }
         if at == 4 { break }
-        let forward = both(&mut current.first, &mut current.second, values, completed * 2 + 1)
+        let forward = both(current.first~, current.second~, values, completed * 2 + 1)
         if forward != 0 { return (forward, current.tag) }
-        let reverse = both(&mut current.second, &mut current.first, values, completed * 2 + 2)
+        let reverse = both(current.second~, current.first~, values, completed * 2 + 2)
         if reverse != 0 { return (reverse, current.tag) }
         completed += 1
         at += 1

@@ -11,7 +11,7 @@ fn main()->i32{
         }
         return -17
     }
-    let result=bridge.run(&mut f,body)
+    let result=bridge.run(f~,body)
     if !result.0||result.1!= -17||observed!=2||bridge.roots()!=0{return 123}
     if f(4)!=5{return 124}
     return 0

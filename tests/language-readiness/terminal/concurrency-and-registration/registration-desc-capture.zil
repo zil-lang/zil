@@ -1,4 +1,4 @@
-fn relay(p:&i32)->&i32{return p}
+fn relay(p:i32^)->i32^{return p}
 extern "C" fn registration_register(cb:extern "C" fn(c_handle,i32)->i64,ctx:c_handle)->c_handle contract{provides(static_callbacks(),scoped_callback_register());effects(ffi);};
 extern "C" fn registration_close_backend(token:c_handle) contract{provides(static_callbacks(),scoped_callback_close());effects(ffi);};
 extern "C" fn registration_clobber()->i32 contract{effects(ffi);};
@@ -16,10 +16,10 @@ fn main()->i32 {
     let size:usize=17usize;
     let ratio:f64=1.5f64;
     let fraction:f32=2.5f32;
-    let code:for<life a> fn(&'a i32)->&'a i32=relay;
+    let code:for<@a> fn(i32^a)->i32^a=relay;
     let buffer=bytes_new();let saved=buffer;
     var count=0;
-    let f=move(value:i32)->i32=>{ count+=1; unsafe { if registration_reenter()!=0 {return -100} } if wide!=18446744073709551615u64 || size!=17usize || ratio!=1.5f64 || fraction!=2.5f32 {return -101} return *code(&value)+mark.code+count+i32(bytes_len(saved)) };
+    let f=move(value:i32)->i32=>{ count+=1; unsafe { if registration_reenter()!=0 {return -100} } if wide!=18446744073709551615u64 || size!=17usize || ratio!=1.5f64 || fraction!=2.5f32 {return -101} return code(value^).*+mark.code+count+i32(bytes_len(saved)) };
     let owner=install(f);
     if !registration_valid(owner) { return 3 }
     unsafe {

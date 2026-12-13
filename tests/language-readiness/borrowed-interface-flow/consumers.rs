@@ -325,17 +325,17 @@ fn copy_item_arithmetic_requires_an_additional_declared_bound() {
 #[test]
 fn unused_generic_option_patterns_preserve_the_receiver_loan() {
     canonical_success();
-    let load = "fn load<T:Copy>(p:&T)->T{return *p}";
+    let load = "fn load<T:Copy>(p:T^)->T{return p.*}";
     let pairs = [
         (
             "if let",
-            "fn unused<I:api.LendingIterator>(cursor:&mut I,fallback:I.Item)->I.Item{if let Option.Some(v)=cursor.next(){return load(v)}return fallback}",
-            "fn unused<I:api.LendingIterator>(cursor:&mut I,fallback:I.Item)->I.Item{if let Option.Some(v)=cursor.next(){cursor.next();return load(v)}return fallback}",
+            "fn unused<I:api.LendingIterator>(cursor:I~,fallback:I.Item)->I.Item{if let Option.Some(v)=cursor.next(){return load(v)}return fallback}",
+            "fn unused<I:api.LendingIterator>(cursor:I~,fallback:I.Item)->I.Item{if let Option.Some(v)=cursor.next(){cursor.next();return load(v)}return fallback}",
         ),
         (
             "while let",
-            "fn unused<I:api.LendingIterator>(cursor:&mut I,fallback:I.Item)->I.Item{while let Option.Some(v)=cursor.next(){return load(v)}return fallback}",
-            "fn unused<I:api.LendingIterator>(cursor:&mut I,fallback:I.Item)->I.Item{while let Option.Some(v)=cursor.next(){cursor.next();return load(v)}return fallback}",
+            "fn unused<I:api.LendingIterator>(cursor:I~,fallback:I.Item)->I.Item{while let Option.Some(v)=cursor.next(){return load(v)}return fallback}",
+            "fn unused<I:api.LendingIterator>(cursor:I~,fallback:I.Item)->I.Item{while let Option.Some(v)=cursor.next(){cursor.next();return load(v)}return fallback}",
         ),
         (
             "held Option then match",
@@ -373,7 +373,7 @@ fn unused_generic_option_patterns_preserve_the_receiver_loan() {
     for (name, body) in [
         (
             "if let wildcard",
-            "fn unused<I:api.LendingIterator>(cursor:&mut I,fallback:I.Item)->I.Item{if let Option.Some(_)=cursor.next(){cursor.next();}return fallback}",
+            "fn unused<I:api.LendingIterator>(cursor:I~,fallback:I.Item)->I.Item{if let Option.Some(_)=cursor.next(){cursor.next();}return fallback}",
         ),
         (
             "match wildcard",
@@ -394,7 +394,7 @@ fn unused_generic_option_patterns_preserve_the_receiver_loan() {
 #[test]
 fn nested_option_reference_patterns_remain_explicitly_unsupported() {
     canonical_success();
-    let load = "fn load<T:Copy>(p:&T)->T{return *p}";
+    let load = "fn load<T:Copy>(p:T^)->T{return p.*}";
     let cases = [
         (
             "match direct",
@@ -403,13 +403,13 @@ fn nested_option_reference_patterns_remain_explicitly_unsupported() {
         ),
         (
             "if let direct",
-            "fn unused<I:api.LendingIterator>(cursor:&mut I,fallback:I.Item)->I.Item{if let Option.Some(value)=cursor.next(){return load(value)}return fallback}",
-            "fn unused<I:api.LendingIterator>(cursor:&mut I,fallback:I.Item)->I.Item{if let Option.Some(ref slot)=cursor.next(){return load(*slot)}return fallback}",
+            "fn unused<I:api.LendingIterator>(cursor:I~,fallback:I.Item)->I.Item{if let Option.Some(value)=cursor.next(){return load(value)}return fallback}",
+            "fn unused<I:api.LendingIterator>(cursor:I~,fallback:I.Item)->I.Item{if let Option.Some(slot^)=cursor.next(){return load(slot.*)}return fallback}",
         ),
         (
             "while let direct",
-            "fn unused<I:api.LendingIterator>(cursor:&mut I,fallback:I.Item)->I.Item{while let Option.Some(value)=cursor.next(){return load(value)}return fallback}",
-            "fn unused<I:api.LendingIterator>(cursor:&mut I,fallback:I.Item)->I.Item{while let Option.Some(ref slot)=cursor.next(){return load(*slot)}return fallback}",
+            "fn unused<I:api.LendingIterator>(cursor:I~,fallback:I.Item)->I.Item{while let Option.Some(value)=cursor.next(){return load(value)}return fallback}",
+            "fn unused<I:api.LendingIterator>(cursor:I~,fallback:I.Item)->I.Item{while let Option.Some(slot^)=cursor.next(){return load(slot.*)}return fallback}",
         ),
         (
             "match held alias",
@@ -418,8 +418,8 @@ fn nested_option_reference_patterns_remain_explicitly_unsupported() {
         ),
         (
             "if let held alias",
-            "fn unused<I:api.LendingIterator>(cursor:&mut I,fallback:I.Item)->I.Item{let held=cursor.next();if let Option.Some(value)=held{return load(value)}return fallback}",
-            "fn unused<I:api.LendingIterator>(cursor:&mut I,fallback:I.Item)->I.Item{let held=cursor.next();if let Option.Some(ref slot)=held{return load(*slot)}return fallback}",
+            "fn unused<I:api.LendingIterator>(cursor:I~,fallback:I.Item)->I.Item{let held=cursor.next();if let Option.Some(value)=held{return load(value)}return fallback}",
+            "fn unused<I:api.LendingIterator>(cursor:I~,fallback:I.Item)->I.Item{let held=cursor.next();if let Option.Some(slot^)=held{return load(slot.*)}return fallback}",
         ),
     ];
     for (name, ordinary, nested) in cases {
@@ -463,10 +463,10 @@ fn nested_option_reference_patterns_remain_explicitly_unsupported() {
 #[test]
 fn while_let_held_alias_has_an_existing_generic_loop_boundary() {
     canonical_success();
-    let load = "fn load<T:Copy>(p:&T)->T{return *p}";
+    let load = "fn load<T:Copy>(p:T^)->T{return p.*}";
     for body in [
-        "fn unused<I:api.LendingIterator>(cursor:&mut I,fallback:I.Item)->I.Item{let held=cursor.next();while let Option.Some(value)=held{return load(value)}return fallback}",
-        "fn unused<I:api.LendingIterator>(cursor:&mut I,fallback:I.Item)->I.Item{let held=cursor.next();while let Option.Some(ref slot)=held{return load(*slot)}return fallback}",
+        "fn unused<I:api.LendingIterator>(cursor:I~,fallback:I.Item)->I.Item{let held=cursor.next();while let Option.Some(value)=held{return load(value)}return fallback}",
+        "fn unused<I:api.LendingIterator>(cursor:I~,fallback:I.Item)->I.Item{let held=cursor.next();while let Option.Some(slot^)=held{return load(slot.*)}return fallback}",
     ] {
         let report = source_report(
             MAIN,
@@ -496,7 +496,7 @@ fn while_let_held_alias_has_an_existing_generic_loop_boundary() {
 #[test]
 fn unused_generic_option_join_retains_the_possible_receiver_loan() {
     canonical_success();
-    let load = "fn load<T:Copy>(p:&T)->T{return *p}";
+    let load = "fn load<T:Copy>(p:T^)->T{return p.*}";
     let legal = "fn unused<I:api.LendingIterator>(cursor:&mut I,fallback:I.Item,flag:bool)->I.Item{var held=Option::<&I.Item>.None();if flag{held=cursor.next();} match held{Option.Some(value)=>{return load(value)},Option.None()=>{return fallback}}}";
     let invalid = "fn unused<I:api.LendingIterator>(cursor:&mut I,fallback:I.Item,flag:bool)->I.Item{var held=Option::<&I.Item>.None();if flag{held=cursor.next();}cursor.next(); match held{Option.Some(value)=>{return load(value)},Option.None()=>{return fallback}}}";
     let good = source_report(
@@ -529,7 +529,7 @@ fn unused_generic_option_join_retains_the_possible_receiver_loan() {
 #[test]
 fn generic_option_rewrap_reports_explicit_symbolic_source_boundary() {
     canonical_success();
-    let load = "fn load<T:Copy>(p:&T)->T{return *p}";
+    let load = "fn load<T:Copy>(p:T^)->T{return p.*}";
     let legal = "fn unused<I:api.LendingIterator>(cursor:&mut I,fallback:I.Item)->I.Item{match cursor.next(){Option.Some(value)=>{let wrapped=Option::<&I.Item>.Some(value); match wrapped{Option.Some(inner)=>{return load(inner)},Option.None()=>{return fallback}}},Option.None()=>{return fallback}}}";
     let invalid = "fn unused<I:api.LendingIterator>(cursor:&mut I,fallback:I.Item)->I.Item{match cursor.next(){Option.Some(value)=>{let wrapped=Option::<&I.Item>.Some(value);cursor.next(); match wrapped{Option.Some(inner)=>{return load(inner)},Option.None()=>{return fallback}}},Option.None()=>{return fallback}}}";
     // Even the version without a second next is outside the current symbolic

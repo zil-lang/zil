@@ -1,18 +1,18 @@
 import rules
 
-pub struct MutableHolder<life a> { pointer:&'a mut i32 }
-pub fn hold<life a>(pointer:&'a mut i32)->MutableHolder<'a> {
-    return MutableHolder::<'a>{pointer:pointer};
+pub struct MutableHolder<@a> { pointer:i32~a }
+pub fn hold<@a>(pointer:i32~a)->MutableHolder<@a> {
+    return MutableHolder::<@a>{pointer:pointer};
 }
-pub fn increment<life a>(holder:&mut MutableHolder<'a>) {
+pub fn increment<@a>(holder:MutableHolder<@a>~) {
     let pointer=holder.pointer;
-    *pointer=*pointer+1;
+    pointer.*=pointer.*+1;
 }
 pub fn bump(value:i32)->i32 {
     var result=value;
     if true {
-        var holder=hold(&mut result);
-        increment(&mut holder);
+        var holder=hold(result~);
+        increment(holder~);
     }
     return result;
 }

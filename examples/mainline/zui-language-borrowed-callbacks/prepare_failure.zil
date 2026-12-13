@@ -1,4 +1,4 @@
 import model
 import arrays
 
-fn main() -> model.Fault!i32 { return arrays.prepare_failure()? }
+fn main() -> i32!model.Fault { return arrays.prepare_failure()! }

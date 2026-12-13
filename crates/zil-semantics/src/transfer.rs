@@ -129,6 +129,7 @@ impl<'a> Kernel<'a> {
             | TyKind::Array { .. }
             | TyKind::Slice(_)
             | TyKind::Ref { .. }
+            | TyKind::RawPtr { .. }
             | TyKind::Managed(_)
             | TyKind::Desc(_)
             | TyKind::FnPtr { .. }
@@ -306,7 +307,10 @@ impl<'a> Kernel<'a> {
                 self.prune(state, self.live.after(at));
                 return Ok(());
             }
-            InstructionKind::ScopeEnter(_) | InstructionKind::ScopeExit { .. } => {
+            InstructionKind::ScopeEnter(_)
+            | InstructionKind::ScopeExit { .. }
+            | InstructionKind::UnsafeEnter
+            | InstructionKind::UnsafeExit => {
                 self.prune(state, self.live.after(at));
                 return Ok(());
             }
@@ -349,6 +353,9 @@ impl<'a> Kernel<'a> {
                 Rvalue::Use(_)
                 | Rvalue::Ref { .. }
                 | Rvalue::SliceRef { .. }
+                | Rvalue::AddrOf { .. }
+                | Rvalue::PtrCast { .. }
+                | Rvalue::PtrAdd { .. }
                 | Rvalue::Describe { .. }
                 | Rvalue::Aggregate { .. }
                 | Rvalue::Unary { .. }
@@ -527,6 +534,13 @@ impl<'a> Kernel<'a> {
             })?;
         let through = tracked_len(place) < place.projections.len();
         match access.access {
+            PlaceAccess::AddrOf { .. } => {
+                if through {
+                    self.require_full(state, path)
+                } else {
+                    Ok(())
+                }
+            }
             PlaceAccess::Copy
             | PlaceAccess::Describe
             | PlaceAccess::Borrow(_)
@@ -869,6 +883,7 @@ impl<'a> Kernel<'a> {
             | TyKind::Array { .. }
             | TyKind::Slice(_)
             | TyKind::Ref { .. }
+            | TyKind::RawPtr { .. }
             | TyKind::Managed(_)
             | TyKind::Desc(_)
             | TyKind::FnPtr { .. }

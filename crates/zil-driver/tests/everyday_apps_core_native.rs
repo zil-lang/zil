@@ -264,8 +264,8 @@ fn consume_entries(give items: Store<Managed<ByteBuffer>>) -> i64 {
     return store_len(items)
 }
 
-fn main() -> io.Error!i32 {
-    let entries = fs.read_dir(".")?
+fn main() -> i32!io.Error {
+    let entries = fs.read_dir(".")!
     let first = consume_entries(give entries)
     let stale = store_len(entries)
     if first == stale { return 0 }
@@ -468,7 +468,7 @@ package CsvRow {
     manages fields: Store<string.String>;
 }
 
-fn dangling_cell() -> &[u8] {
+fn dangling_cell() -> [u8]^ {
     let row = CsvRow { fields: store_new() }
     let s = string.empty()
     let _ = store_push(row.fields, s)
@@ -673,7 +673,7 @@ fn main() -> i32 {
     let _ = store_push(doc.nodes, JsonNode.Null)
     let borrowed = store_at(doc.nodes, 0)
     let _ = store_push(doc.nodes, JsonNode.Null)
-    match *borrowed {
+    match borrowed.* {
         JsonNode.Null() => { return 0 },
         JsonNode.Str(_) => { return 1 },
     }

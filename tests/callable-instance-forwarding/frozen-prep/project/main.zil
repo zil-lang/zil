@@ -17,7 +17,7 @@ fn concrete_copy()->i32{
     let current=relay.nested(handler,false)
     return current(4)+current(5)+handler(6)-24
 }
-fn mutating()->model.Fault!i32{
+fn mutating()->i32!model.Fault{
     model.emit(83)
     defer{model.emit(81)}
     let mark=model.Mark{code:77}
@@ -37,7 +37,7 @@ fn mutating()->model.Fault!i32{
     let third=current(1)
     return second+third-5
 }
-fn once_owned(call:bool,cancel:bool)->model.Fault!i32{
+fn once_owned(call:bool,cancel:bool)->i32!model.Fault{
     model.emit(83)
     defer{model.emit(81)}
     let active=model.Mark{code:72}
@@ -52,22 +52,22 @@ fn once_owned(call:bool,cancel:bool)->model.Fault!i32{
         let length=bytes_len(bytes)
         return model.reply(event,1)
     }
-    let current=relay.owned_nested(handler,model.Packet.Data(model.prepare(68,0,cancel)?),call)
+    let current=relay.owned_nested(handler,model.Packet.Data(model.prepare(68,0,cancel)!),call)
     if !call{return 0}
-    let reply=current(model.prepare(65,41,false)?)
+    let reply=current(model.prepare(65,41,false)!)
     return model.render(reply,42)
 }
-fn union_data(error:bool)->model.Fault!i32{
+fn union_data(error:bool)->i32!model.Fault{
     model.emit(83)
     defer{model.emit(81)}
     let handler=model.marker(65)
-    let data:model.Meta!model.Packet=if error{
-        model.Meta{packet:model.Packet.Data(model.prepare(68,0,false)?)}
-    }else{model.Packet.Data(model.prepare(68,0,false)?)}
+    let data:model.Packet!model.Meta=if error{
+        model.Meta{packet:model.Packet.Data(model.prepare(68,0,false)!)}
+    }else{model.Packet.Data(model.prepare(68,0,false)!)}
     let current=relay.with_union(handler,data)
     return current(1)-66
 }
-fn owned_fn(mutate:bool)->model.Fault!i32{
+fn owned_fn(mutate:bool)->i32!model.Fault{
     model.emit(83)
     defer{model.emit(81)}
     let mark=model.Mark{code:78}
@@ -80,9 +80,9 @@ fn owned_fn(mutate:bool)->model.Fault!i32{
             return model.reply(event,count)
         }
         var current=relay.owned_identity(handler)
-        let first=current(model.prepare(65,41,false)?)
+        let first=current(model.prepare(65,41,false)!)
         let a=model.render(first,42)
-        let second=current(model.prepare(66,40,false)?)
+        let second=current(model.prepare(66,40,false)!)
         return a+model.render(second,42)
     }
     let handler=move(event:model.Event)->model.Reply=>{
@@ -91,9 +91,9 @@ fn owned_fn(mutate:bool)->model.Fault!i32{
         return model.reply(event,1)
     }
     let current=relay.owned_identity(handler)
-    let first=current(model.prepare(65,41,false)?)
+    let first=current(model.prepare(65,41,false)!)
     let a=model.render(first,42)
-    let second=current(model.prepare(66,41,false)?)
+    let second=current(model.prepare(66,41,false)!)
     return a+model.render(second,42)
 }
 fn generic_fn()->i32{
@@ -101,14 +101,14 @@ fn generic_fn()->i32{
     defer{model.emit(81)}
     return relay.fn_twice(model.marker(65))-133
 }
-fn product_data()->model.Fault!i32{
+fn product_data()->i32!model.Fault{
     model.emit(83)
     defer{model.emit(81)}
     let handler=model.marker(65)
-    let current=relay.with_product(handler,model.prepare(68,0,false)?)
+    let current=relay.with_product(handler,model.prepare(68,0,false)!)
     return current(1)-66
 }
-fn main()->model.Fault!i32{
+fn main()->i32!model.Fault{
     let mode=model.read()-48
     if mode==0{return concrete_fn(false)}
     if mode==1{return concrete_fn(true)}

@@ -6,34 +6,34 @@ import std.owning_hash_map
 struct Select {minimum:u32}
 struct Unwrap {}
 impl iter.Predicate<owning_entries.Entry<records.Key,records.Packet>> for Select {
-    fn keep(self:&mut Self,value:&owning_entries.Entry<records.Key,records.Packet>)->bool {return value.key.id>=self.minimum}
+    fn keep(self:Self~,value:owning_entries.Entry<records.Key,records.Packet>^)->bool {return value.key.id>=self.minimum}
 }
 impl iter.Mapper<owning_entries.Entry<records.Key,records.Packet>> for Unwrap {
     type Output:StoreElement=records.Packet;
-    fn map(self:&mut Self,value:owning_entries.Entry<records.Key,records.Packet>)->records.Packet {return value.value}
+    fn map(self:Self~,value:owning_entries.Entry<records.Key,records.Packet>)->records.Packet {return value.value}
 }
-fn make(value:&u32)->impl Fn()->u32 {return move()=>*value}
+fn make(value:u32^)->impl Fn()->u32 {return move()=>value.*}
 fn relay<F:Fn()->u32>(value:F)->F {return value}
-fn run()->void!i32 {
+fn run()->i32!void {
     let text=[52u8,50u8]
     var expected=0u32
-    match number.parse_u32(&text[..]){.ok(value)=>{expected=value},.err(_)=>{return 1}}
+    match number.parse_u32(text[..]^){.ok(value)=>{expected=value},.err(_)=>{return 1}}
     let offset=records.echo(21u32)
-    let read=relay(make(&offset))
+    let read=relay(make(offset^))
     var map=owning_hash_map.new::<records.Key,records.Packet>()
     var next=20u32
     while next<23u32 {
-        let value=records.packet(next)?
+        let value=records.packet(next)!
         let entry=owning_entries.Entry::<records.Key,records.Packet>{key:records.Key{id:next},value:value}
-        match owning_hash_map.insert::<records.Key,records.Packet>(&mut map,entry){.ok(_)=>{},.err(_)=>{return 2}}
+        match owning_hash_map.insert::<records.Key,records.Packet>(map~,entry){.ok(_)=>{},.err(_)=>{return 2}}
         next+=1u32
     }
     let query=records.Key{id:read()}
-    match owning_hash_map.get::<records.Key,records.Packet>(&map,&query){Option.Some(found)=>{if records.amount(found)!=21u32{return 3}},Option.None()=>{return 4}}
+    match owning_hash_map.get::<records.Key,records.Packet>(map^,query^){Option.Some(found)=>{if records.amount(found)!=21u32{return 3}},Option.None()=>{return 4}}
     let entries=owning_hash_map.into_entries(map)
-    let input=iter.into_iter(give entries)?
+    let input=iter.into_iter(give entries)!
     let selected=iter.filter(input,Select{minimum:21u32})
-    let output=iter.collect(iter.map(selected,Unwrap{}))?
+    let output=iter.collect(iter.map(selected,Unwrap{}))!
     let items=iter.into_store(output)
     if store_len(items)!=2{return 5}
     let first=store_at(items,0)

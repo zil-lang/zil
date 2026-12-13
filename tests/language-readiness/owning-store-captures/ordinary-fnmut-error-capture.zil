@@ -5,14 +5,14 @@ fn make(n:u64)->Store<u64> contract{result(create)} {
     store_push(values,n)
     return give values
 }
-fn fail()->i32!u64 { let code:i32=7; return code }
-fn mutable()->impl FnMut()->i32!u64 {
+fn fail()->u64!i32 { let code:i32=7; return code }
+fn mutable()->impl FnMut()->u64!i32 {
     var choice=Choice.Value(make(11u64))
     return move()=>{
         let previous=choice
         choice=Choice.Value(make(12u64))
         if store_len(make(1u64))==1 { return fail() }
-        match previous { Choice.Value(values)=>{return *store_at(values,0)} }
+        match previous { Choice.Value(values)=>{return store_at(values,0).*} }
     }
 }
 fn result()->u64 {

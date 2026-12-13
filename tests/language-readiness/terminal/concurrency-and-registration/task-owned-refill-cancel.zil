@@ -8,11 +8,11 @@ fn worker()->i32 contract {effects(suspend);resume(local)} {
     task_yield();
     return 0;
 }
-fn main()->std.task.TaskCreateError!i32 {
-    var task=task_create(worker)?;
-    task_poll(&mut task);
-    task_request_cancel(&mut task);
-    task_poll_close(&mut task);
+fn main()->i32!std.task.TaskCreateError {
+    var task=task_create(worker)!;
+    task_poll(task~);
+    task_request_cancel(task~);
+    task_poll_close(task~);
     task_finish_destroy(give task);
     return 0;
 }

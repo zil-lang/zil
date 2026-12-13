@@ -1,28 +1,28 @@
 extern "C" fn putchar(code:i32)->i32;
-fn worker(input:&i32)->i32 {
-    let first=*input;
+fn worker(input:i32^)->i32 {
+    let first=input.*;
     task_yield();
-    return first+*input;
+    return first+input.*;
 }
-fn make<life a>(input:&'a i32)->TaskCreateError!Task<i32> contract { result(create) } {
+fn make<@a>(input:i32^a)->Task<i32>!TaskCreateError contract { result(create) } {
     let other=100;
-    let ignored=&other;
+    let ignored=other^;
     return task_create(worker,input);
 }
-fn main()->TaskPollState!i32 {
+fn main()->i32!TaskPollState {
     var value=32;
-    match make(&value) {
+    match make(value^) {
         .ok(created)=>{
             var task=give created;
-            match task_poll(&mut task)? {
+            match task_poll(task~)! {
                 Poll.Pending()=>{unsafe{putchar(80);}},
                 Poll.Ready(_)=>{return 91;}
             }
-            match task_poll(&mut task)? {
+            match task_poll(task~)! {
                 Poll.Pending()=>{return 92;},
                 Poll.Ready(n)=>{if n!=64{return 93;}unsafe{putchar(82);}}
             }
-            match task_poll_close(&mut task) {
+            match task_poll_close(task~) {
                 Poll.Pending()=>{return 94;},
                 Poll.Ready(_)=>{unsafe{putchar(67);}}
             }

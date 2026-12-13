@@ -1,7 +1,7 @@
 import io
 fn sample(a: u8, b: u8) -> i64 {
     var total = i64(a +% b) + i64(a -% b) + i64(a *% b)
-    total += i64(a & b) + i64(a | b) + i64(a ^ b) + i64(~a)
+    total += i64(a & b) + i64(a | b) + i64(a |^ b) + i64(!a)
     if a < b { total += 1 }
     if a <= b { total += 2 }
     if a > b { total += 4 }

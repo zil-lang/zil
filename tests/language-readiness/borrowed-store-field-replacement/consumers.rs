@@ -117,23 +117,23 @@ fn borrowed_store_field_definition_rejects_shared_description_wrong_type_and_rep
     for (label, definition) in [
         (
             "shared receiver",
-            "fn bad<T:StoreElement>(holder:&Holder<T>,give next:Store<T>){holder.items=give next}",
+            "fn bad<T:StoreElement>(holder:Holder<T>^,give next:Store<T>){holder.items=give next}",
         ),
         (
             "description supplied as owner",
-            "fn bad<T:StoreElement>(holder:&mut Holder<T>,next:Store<T>){holder.items=next}",
+            "fn bad<T:StoreElement>(holder:Holder<T>~,next:Store<T>){holder.items=next}",
         ),
         (
             "full Store type differs",
-            "fn bad<T:StoreElement>(holder:&mut Holder<T>,give next:Store<i64>){holder.items=give next}",
+            "fn bad<T:StoreElement>(holder:Holder<T>~,give next:Store<i64>){holder.items=give next}",
         ),
         (
             "incoming responsibility given twice",
-            "fn bad<T:StoreElement>(holder:&mut Holder<T>,give next:Store<T>){holder.items=give next;holder.items=give next}",
+            "fn bad<T:StoreElement>(holder:Holder<T>~,give next:Store<T>){holder.items=give next;holder.items=give next}",
         ),
         (
             "old live element borrow",
-            "fn bad<T:Copy+StoreElement>(holder:&mut Holder<T>,give next:Store<T>)->T{let old=store_at(holder.items,0);holder.items=give next;return *old}",
+            "fn bad<T:Copy+StoreElement>(holder:Holder<T>~,give next:Store<T>)->T{let old=store_at(holder.items,0);holder.items=give next;return old.*}",
         ),
     ] {
         let input = source(&format!("{prefix}{definition}fn main()->i32{{return 0}}"));

@@ -70,6 +70,7 @@ pub(crate) fn check_suspend_effects(
                 | TyKind::Tuple(_)
                 | TyKind::Array { .. }
                 | TyKind::Slice(_)
+                | TyKind::RawPtr { .. }
                 | TyKind::Adt { .. }
                 | TyKind::Managed(_)
                 | TyKind::Desc(_)
@@ -140,6 +141,7 @@ pub(crate) fn check_suspend_effects(
             | TyKind::Float(_)
             | TyKind::Never
             | TyKind::Ref { .. }
+            | TyKind::RawPtr { .. }
             | TyKind::Slice(_)
             | TyKind::FnPtr { .. }
             | TyKind::Dyn { .. }
@@ -287,7 +289,9 @@ pub(crate) fn check_suspend_effects(
                         | InstructionKind::StorageDead(_)
                         | InstructionKind::Drop { .. }
                         | InstructionKind::ScopeEnter(_)
-                        | InstructionKind::ScopeExit { .. } => {}
+                        | InstructionKind::ScopeExit { .. }
+                        | InstructionKind::UnsafeEnter
+                        | InstructionKind::UnsafeExit => {}
                         InstructionKind::Assign { .. }
                         | InstructionKind::Replace { .. }
                         | InstructionKind::RegisterDefer { .. } => {

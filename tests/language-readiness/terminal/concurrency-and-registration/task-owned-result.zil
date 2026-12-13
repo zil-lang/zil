@@ -5,19 +5,19 @@ fn worker(give token:Token)->Token contract { result(give); effects(suspend); re
     task_yield();
     return give token;
 }
-fn drive(task:&mut Task<Managed<Token>>)->std.task.TaskPollState!i32 {
-    match task_poll(task)? {
+fn drive(task:Task<Managed<Token>>~)->i32!std.task.TaskPollState {
+    match task_poll(task)! {
         std.task.Poll.Pending()=>{unsafe{putchar(80);} return 0;},
         std.task.Poll.Ready(value)=>{unsafe{putchar(82);} return 0;}
     }
 }
-fn main()->std.task.TaskCreateError!i32 {
+fn main()->i32!std.task.TaskCreateError {
     let input=Token{code:65};
-    var task=task_create(worker,give input)?;
-    drive(&mut task);
-    drive(&mut task);
-    task_request_cancel(&mut task);
-    task_poll_close(&mut task);
+    var task=task_create(worker,give input)!;
+    drive(task~);
+    drive(task~);
+    task_request_cancel(task~);
+    task_poll_close(task~);
     task_finish_destroy(give task);
     return 0;
 }

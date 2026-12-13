@@ -1,14 +1,14 @@
-fn worker<life a>(pointer:&'a i32)->&'a i32{
+fn worker<@a>(pointer:i32^a)->i32^a{
  let local=7
  task_yield()
  return pointer
 }
-pub fn start<life a>(pointer:&'a i32)->TaskCreateError!Task<&'a i32,&'a i32> contract{result(give)}{
+pub fn start<@a>(pointer:i32^a)->Task<i32^a,i32^a>!TaskCreateError contract{result(give)}{
  return task_create(worker,pointer)
 }
-pub fn relay<life a>(give task:Task<&'a i32,&'a i32>)->Task<&'a i32,&'a i32> contract{result(give)}{
+pub fn relay<@a>(give task:Task<i32^a,i32^a>)->Task<i32^a,i32^a> contract{result(give)}{
  return give task
 }
-pub fn poll<life a>(task:&mut Task<&'a i32,&'a i32>)->TaskPollState!Poll<&'a i32>{
+pub fn poll<@a>(task:Task<i32^a,i32^a>~)->Poll<i32^a>!TaskPollState{
  return task_poll(task)
 }

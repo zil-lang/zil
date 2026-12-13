@@ -11,28 +11,28 @@ import std.io
 import storage
 import commands
 
-fn require_arg(index: i64) -> storage.TodoError!Managed<ByteBuffer> {
+fn require_arg(index: i64) -> Managed<ByteBuffer>!storage.TodoError {
     match env.arg(index) {
         Option.Some(v) => { return v },
         Option.None() => { return storage.TodoError.BadArgs }
     }
 }
 
-fn out_print(s: &[u8]) -> storage.TodoError!void {
+fn out_print(s: [u8]^) -> void!storage.TodoError {
     match io.print(s) {
         .ok(_) => { return () },
         .err(_) => { return storage.TodoError.Io }
     }
 }
 
-fn out_println_i64(n: i64) -> storage.TodoError!void {
+fn out_println_i64(n: i64) -> void!storage.TodoError {
     match io.println_i64(n) {
         .ok(_) => { return () },
         .err(_) => { return storage.TodoError.Io }
     }
 }
 
-fn parse_positive_id(raw: &[u8]) -> storage.TodoError!i64 {
+fn parse_positive_id(raw: [u8]^) -> i64!storage.TodoError {
     match int.parse_i64(raw) {
         .ok(n) => {
             if n <= 0 {
@@ -44,13 +44,13 @@ fn parse_positive_id(raw: &[u8]) -> storage.TodoError!i64 {
     }
 }
 
-fn run_cli() -> storage.TodoError!void {
+fn run_cli() -> void!storage.TodoError {
     let argc = env.arg_count()
     if argc < 3 {
         return storage.TodoError.BadArgs
     }
-    let db_arg = require_arg(1)?
-    let cmd_arg = require_arg(2)?
+    let db_arg = require_arg(1)!
+    let cmd_arg = require_arg(2)!
     let db_path = bytes_view(db_arg)
     let cmd = bytes_view(cmd_arg)
     let byte_limit: i64 = 16777216
@@ -59,12 +59,12 @@ fn run_cli() -> storage.TodoError!void {
         if argc != 4 {
             return storage.TodoError.BadArgs
         }
-        let title_arg = require_arg(3)?
-        var list = storage.load(db_path, byte_limit)?
-        let id = commands.add_todo(&mut list, bytes_view(title_arg), byte_limit)?
-        storage.save_atomic(db_path, &list)?
-        out_print("ADDED ")?
-        out_println_i64(id)?
+        let title_arg = require_arg(3)!
+        var list = storage.load(db_path, byte_limit)!
+        let id = commands.add_todo(list~, bytes_view(title_arg), byte_limit)!
+        storage.save_atomic(db_path, list^)!
+        out_print("ADDED ")!
+        out_println_i64(id)!
         return ()
     }
 
@@ -72,21 +72,21 @@ fn run_cli() -> storage.TodoError!void {
         if argc != 3 {
             return storage.TodoError.BadArgs
         }
-        let list = storage.load(db_path, byte_limit)?
-        return commands.print_list(&list)
+        let list = storage.load(db_path, byte_limit)!
+        return commands.print_list(list^)
     }
 
     if storage.bytes_eq(cmd, "done") {
         if argc != 4 {
             return storage.TodoError.BadArgs
         }
-        let id_arg = require_arg(3)?
-        let target_id = parse_positive_id(bytes_view(id_arg))?
-        var list = storage.load(db_path, byte_limit)?
-        commands.mark_done(&mut list, target_id)?
-        storage.save_atomic(db_path, &list)?
-        out_print("DONE ")?
-        out_println_i64(target_id)?
+        let id_arg = require_arg(3)!
+        let target_id = parse_positive_id(bytes_view(id_arg))!
+        var list = storage.load(db_path, byte_limit)!
+        commands.mark_done(list~, target_id)!
+        storage.save_atomic(db_path, list^)!
+        out_print("DONE ")!
+        out_println_i64(target_id)!
         return ()
     }
 
@@ -94,13 +94,13 @@ fn run_cli() -> storage.TodoError!void {
         if argc != 4 {
             return storage.TodoError.BadArgs
         }
-        let id_arg = require_arg(3)?
-        let target_id = parse_positive_id(bytes_view(id_arg))?
-        var list = storage.load(db_path, byte_limit)?
-        commands.remove_todo(&mut list, target_id)?
-        storage.save_atomic(db_path, &list)?
-        out_print("REMOVED ")?
-        out_println_i64(target_id)?
+        let id_arg = require_arg(3)!
+        let target_id = parse_positive_id(bytes_view(id_arg))!
+        var list = storage.load(db_path, byte_limit)!
+        commands.remove_todo(list~, target_id)!
+        storage.save_atomic(db_path, list^)!
+        out_print("REMOVED ")!
+        out_println_i64(target_id)!
         return ()
     }
 
@@ -108,8 +108,8 @@ fn run_cli() -> storage.TodoError!void {
         if argc != 3 {
             return storage.TodoError.BadArgs
         }
-        let list = storage.load(db_path, byte_limit)?
-        return commands.print_stats(&list)
+        let list = storage.load(db_path, byte_limit)!
+        return commands.print_stats(list^)
     }
 
     return storage.TodoError.BadArgs

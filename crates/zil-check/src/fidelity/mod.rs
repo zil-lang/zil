@@ -401,6 +401,7 @@ fn concrete_ty_name(tys: &zil_ir::body::TyTable, ty: zil_ir::body::TyId) -> Opti
         TyKind::Unit
         | TyKind::Never
         | TyKind::Ref { .. }
+        | TyKind::RawPtr { .. }
         | TyKind::Tuple(_)
         | TyKind::Array { .. }
         | TyKind::Slice(_)

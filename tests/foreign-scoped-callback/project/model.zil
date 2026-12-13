@@ -3,7 +3,7 @@ pub resource Mark{pub code:i32}
 impl Drop for Mark{fn drop(self:Self){bridge.dropped(.code)}}
 pub enum Fault{NoMemory}
 pub package Event{manages mark:Mark;manages bytes:ByteBuffer}
-pub fn prepare(label:i32)->Fault!Event{
+pub fn prepare(label:i32)->Event!Fault{
     let mark=Mark{code:label}
     let bytes=bytes_new()
     if !bytes_reserve(bytes,1){return Fault.NoMemory}
@@ -63,7 +63,7 @@ pub fn nested_body(event:Event)->impl Fn()->i32{
             if bridge.pump(3)!=6{return 912}
             return 73
         }
-        let reply=bridge.run(&mut inner,inner_body)
+        let reply=bridge.run(inner~,inner_body)
         if !reply.0||reply.1!=73{return 913}
         if bridge.roots()!=1{return 914}
         if inner(7)!=11{return 915}

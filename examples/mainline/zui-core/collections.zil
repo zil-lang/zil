@@ -2,6 +2,6 @@
 pub fn reserve<T:StoreElement>(items: Store<T>, capacity: i64) -> bool {
     return store_reserve(items, capacity)
 }
-pub fn push<T:StoreElement>(items: Store<T>, value: T) -> T!void {
+pub fn push<T:StoreElement>(items: Store<T>, value: T) -> void!T {
     return store_push(items, value)
 }

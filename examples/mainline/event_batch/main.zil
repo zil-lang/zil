@@ -1,1 +1,1 @@
-import events;fn main()->bool!i32{return events.run(0)}
+import events;fn main()->i32!bool{return events.run(0)}

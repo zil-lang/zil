@@ -103,28 +103,28 @@ fn check_rejected(dir: &Path, name: &str, src: &str, expected_code_prefix: &str)
 fn affine_mut_view_struct_native_and_safety() {
     let dir = temp_dir("affine-mut-view");
     let pos_src = r#"
-struct View<life a> {
-    value: &'a mut i32
+struct View<@a> {
+    value: i32~a
 }
 
 fn identity<T: Value>(value: T) -> T {
     return value
 }
 
-fn update<life a, life b>(first: &'a mut i32, second: &'b mut i32) {
-    let pair = identity::<(View<'a>, View<'b>)>((
-        View::<'a> { value: first },
-        View::<'b> { value: second },
+fn update<@a, @b>(first: i32~a, second: i32~b) {
+    let pair = identity::<(View<@a>, View<@b>)>((
+        View::<@a> { value: first },
+        View::<@b> { value: second },
     ))
     var (left, right) = pair
-    *left.value += 3
-    *right.value += 5
+    left.value.* += 3
+    right.value.* += 5
 }
 
 fn main() -> i32 {
     var a: i32 = 20
     var b: i32 = 14
-    update(&mut a, &mut b)
+    update(a~, b~)
     return a + b
 }
 "#;
@@ -138,17 +138,17 @@ fn main() -> i32 {
         &dir,
         "neg_view_use_twice",
         r#"
-struct View<life a> {
-    value: &'a mut i32
+struct View<@a> {
+    value: i32~a
 }
 
-fn take<life a>(v: View<'a>) -> i32 {
-    return *v.value
+fn take<@a>(v: View<@a>) -> i32 {
+    return v.value.*
 }
 
 fn main() -> i32 {
     var x: i32 = 10
-    let v = View::<'_> { value: &mut x }
+    let v = View::<@_> { value: x~ }
     let a = take(v)
     let b = take(v)
     return a + b
@@ -178,26 +178,26 @@ fn main() -> i32 {
 fn reborrow_mut_field_behind_mut_ref_native_and_safety() {
     let dir = temp_dir("reborrow-mut-field");
     let pos_src = r#"
-package Session<life a> {
+package Session<@a> {
     manages bytes: ByteBuffer
-    pointer: &'a mut i32
+    pointer: i32~a
 }
 
-fn make_session<life a>(pointer: &'a mut i32) -> Session<'a> {
+fn make_session<@a>(pointer: i32~a) -> Session<@a> {
     var bytes = bytes_new()
     bytes_reserve(bytes, 2)
     bytes_push(bytes, 65u8)
-    return Session::<'a> { bytes: give bytes, pointer: pointer }
+    return Session::<@a> { bytes: give bytes, pointer: pointer }
 }
 
 fn main() -> i32 {
     var n: i32 = 32
     var extra: i32 = 0
     if true {
-        var s = make_session(&mut n)
-        let sref = &mut s
+        var s = make_session(n~)
+        let sref = s~
         let p = sref.pointer
-        *p += 10
+        p.* += 10
         if bytes_len(s.bytes) == 1 {
             extra = 1
         }
@@ -215,12 +215,12 @@ fn main() -> i32 {
         &dir,
         "neg_move_owned_from_borrowed",
         r#"
-package Session<life a> {
+package Session<@a> {
     manages bytes: ByteBuffer
-    pointer: &'a mut i32
+    pointer: i32~a
 }
 
-fn steal<life a>(session: &mut Session<'a>) -> ByteBuffer {
+fn steal<@a>(session: Session<@a>~) -> ByteBuffer {
     return session.bytes
 }
 
@@ -236,14 +236,14 @@ fn main() -> i32 {
         &dir,
         "neg_mut_reborrow_through_shared",
         r#"
-package Session<life a> {
+package Session<@a> {
     manages bytes: ByteBuffer
-    pointer: &'a mut i32
+    pointer: i32~a
 }
 
-fn bad<life a>(session: &Session<'a>) {
+fn bad<@a>(session: Session<@a>^) {
     let p = session.pointer
-    *p += 1
+    p.* += 1
 }
 
 fn main() -> i32 {
@@ -265,16 +265,16 @@ package Packet {
 
 fn main() -> i32 {
     var packet = Packet { data: bytes_new(), n: 10 }
-    bytes_push(&mut packet.data, 1u8)
-    let target = &mut packet
+    bytes_push(packet.data~, 1u8)
+    let target = packet~
     var reset = () -> void => {
         var fresh = bytes_new()
-        bytes_push(&mut fresh, 2u8)
-        bytes_push(&mut fresh, 3u8)
-        *target = Packet { data: fresh, n: 40 }
+        bytes_push(fresh~, 2u8)
+        bytes_push(fresh~, 3u8)
+        target.* = Packet { data: fresh, n: 40 }
     }
     reset()
-    let extra: i32 = if bytes_len(&packet.data) == 2 { 2 } else { 0 }
+    let extra: i32 = if bytes_len(packet.data^) == 2 { 2 } else { 0 }
     return packet.n + extra
 }
 "#;
@@ -288,15 +288,15 @@ fn main() -> i32 {
         &dir,
         "neg_fnmut_exclusive_capture_escape",
         r#"
-struct Holder<life a> {
-    pointer: &'a mut i32
+struct Holder<@a> {
+    pointer: i32~a
 }
 
-fn hold<life a>(pointer: &'a mut i32) -> Holder<'a> {
-    return Holder::<'a> { pointer: pointer }
+fn hold<@a>(pointer: i32~a) -> Holder<@a> {
+    return Holder::<@a> { pointer: pointer }
 }
 
-fn make<life a>(holder: &mut Holder<'a>, other: &'a mut i32) -> impl FnMut() -> i32 {
+fn make<@a>(holder: Holder<@a>~, other: i32~a) -> impl FnMut() -> i32 {
     return move () => {
         holder.pointer = other
         return 0
@@ -306,8 +306,8 @@ fn make<life a>(holder: &mut Holder<'a>, other: &'a mut i32) -> impl FnMut() -> 
 fn main() -> i32 {
     var a: i32 = 20
     var b: i32 = 22
-    var holder = hold(&mut a)
-    var f = make(&mut holder, &mut b)
+    var holder = hold(a~)
+    var f = make(holder~, b~)
     f()
     return f()
 }
@@ -327,9 +327,9 @@ package Packet {
 
 fn main() -> i32 {
     var packet = Packet { data: bytes_new(), n: 10 }
-    let target = &mut packet
+    let target = packet~
     var reset = () -> void => {
-        *target = Packet { data: bytes_new(), n: 40 }
+        target.* = Packet { data: bytes_new(), n: 40 }
     }
     let conflict = packet.n
     reset()

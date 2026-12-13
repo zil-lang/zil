@@ -167,6 +167,8 @@ impl Parser<'_> {
         self.newlines();
         let where_clause = self.where_clause()?;
         self.newlines();
+        let with_contract = self.with_contract()?;
+        self.newlines();
         let contract = self.contract()?;
         self.newlines();
         let body = if self.at(Symbol::LBrace) {
@@ -196,9 +198,142 @@ impl Parser<'_> {
             return_type,
             where_clause,
             contract,
-            with_contract: None,
+            with_contract,
             body,
             span: self.span_from(start),
+        })
+    }
+    pub(super) fn with_contract(&mut self) -> P<Option<Contract>> {
+        if !self.eat_word("with") {
+            return Ok(None);
+        }
+        let start = self.last;
+        let mut items = Vec::new();
+        loop {
+            let item_start = self.peek().span;
+            if self.eat_word("sync") {
+                items.push(ContractItem::Sync(self.span_from(item_start)));
+            } else if self.eat(Symbol::At) {
+                let path = self.dotted_scope_path()?;
+                let scope = AccessTarget::Scope(ScopeRef { path });
+                let mode = if self.eat(Symbol::Caret) {
+                    AccessMode::Read
+                } else if self.eat(Symbol::Tilde) {
+                    AccessMode::Write
+                } else if self.eat(Symbol::LBrace) {
+                    AccessMode::Fields(self.field_access_list()?)
+                } else {
+                    return self.fail(
+                        "E-PARSE-CONTRACT-ACCESS",
+                        "expected `^`, `~`, or `{ ... }` after scope access target",
+                    );
+                };
+                items.push(ContractItem::Access(Access {
+                    scope,
+                    mode,
+                    span: self.span_from(item_start),
+                }));
+            } else if self.eat_word("self") {
+                self.expect(Symbol::LBrace)?;
+                let fields = self.field_access_list()?;
+                items.push(ContractItem::Access(Access {
+                    scope: AccessTarget::SelfReceiver,
+                    mode: AccessMode::Fields(fields),
+                    span: self.span_from(item_start),
+                }));
+            } else {
+                return self.fail(
+                    "E-PARSE-CONTRACT",
+                    "expected `sync`, `@scope^`/`@scope~`/`@scope{...}`, or `self{...}` after `with`",
+                );
+            }
+            if !self.at(Symbol::Comma) {
+                break;
+            }
+            let mut next = self.pos + 1;
+            while self
+                .tokens
+                .get(next)
+                .is_some_and(|t| t.kind == TokenKind::Newline)
+            {
+                next += 1;
+            }
+            let continues = self.tokens.get(next).is_some_and(|t| {
+                t.kind == TokenKind::Symbol(Symbol::At)
+                    || (t.kind == TokenKind::Identifier
+                        && (self.text(t) == "sync"
+                            || (self.text(t) == "self"
+                                && self
+                                    .tokens
+                                    .get(next + 1)
+                                    .is_some_and(|n| n.kind == TokenKind::Symbol(Symbol::LBrace)))))
+            });
+            if !continues {
+                break;
+            }
+            self.bump();
+            self.newlines();
+        }
+        Ok(Some(Contract {
+            items,
+            span: self.span_from(start),
+        }))
+    }
+    fn field_access_list(&mut self) -> P<Vec<FieldAccess>> {
+        self.scoped(true, |p| {
+            let mut list = Vec::new();
+            while !p.at(Symbol::RBrace) {
+                let start = p.peek().span;
+                if p.eat(Symbol::At) {
+                    list.push(FieldAccess::Place(p.span_from(start)));
+                } else if p.eat_word("_") {
+                    let unique = if p.eat(Symbol::Tilde) {
+                        true
+                    } else if p.eat(Symbol::Caret) {
+                        false
+                    } else {
+                        return p.fail(
+                            "E-PARSE-CONTRACT-ACCESS",
+                            "expected `^` or `~` after `_` in field access contract",
+                        );
+                    };
+                    list.push(FieldAccess::Field {
+                        path: Vec::new(),
+                        wildcard: true,
+                        unique,
+                        span: p.span_from(start),
+                    });
+                } else {
+                    let mut path =
+                        vec![p.ident_kind(QuoteNameNamespace::Member, QuoteNameRole::Reference)?];
+                    while p.eat(Symbol::Dot) {
+                        path.push(
+                            p.ident_kind(QuoteNameNamespace::Member, QuoteNameRole::Reference)?,
+                        );
+                    }
+                    let unique = if p.eat(Symbol::Tilde) {
+                        true
+                    } else if p.eat(Symbol::Caret) {
+                        false
+                    } else {
+                        return p.fail(
+                            "E-PARSE-CONTRACT-ACCESS",
+                            "expected `^` or `~` after field path in access contract",
+                        );
+                    };
+                    list.push(FieldAccess::Field {
+                        path,
+                        wildcard: false,
+                        unique,
+                        span: p.span_from(start),
+                    });
+                }
+                if !p.eat(Symbol::Comma) {
+                    break;
+                }
+            }
+            p.expect(Symbol::RBrace)?;
+            Ok(list)
         })
     }
     fn parameter(&mut self) -> P<Param> {
@@ -206,8 +341,65 @@ impl Parser<'_> {
         let attributes = self.attributes()?;
         let give = self.eat_word("give");
         let name = self.ident_kind(QuoteNameNamespace::Value, QuoteNameRole::Binding)?;
-        self.expect(Symbol::Colon)?;
-        let ty = self.ty()?;
+        let ty = if name == "self" && !self.at(Symbol::Colon) {
+            let self_ty = TypeRef {
+                kind: TypeKind::Named {
+                    path: vec!["Self".to_owned()],
+                    args: Vec::new(),
+                },
+                span: self.last,
+            };
+            if self.eat(Symbol::Caret) {
+                let sigil_end = self.last.end;
+                let source = if self.peek().kind == TokenKind::Identifier
+                    && self.peek().span.start == sigil_end
+                {
+                    Some(SourceRef::Path(self.dotted_scope_path()?))
+                } else {
+                    None
+                };
+                TypeRef {
+                    kind: TypeKind::Ref {
+                        ty: Box::new(self_ty),
+                        unique: false,
+                        source,
+                    },
+                    span: self.span_from(start),
+                }
+            } else if self.eat(Symbol::Tilde) {
+                let sigil_end = self.last.end;
+                let source = if self.peek().kind == TokenKind::Identifier
+                    && self.peek().span.start == sigil_end
+                {
+                    Some(SourceRef::Path(self.dotted_scope_path()?))
+                } else {
+                    None
+                };
+                TypeRef {
+                    kind: TypeKind::Ref {
+                        ty: Box::new(self_ty),
+                        unique: true,
+                        source,
+                    },
+                    span: self.span_from(start),
+                }
+            } else if self.eat(Symbol::At) {
+                let sigil_end = self.last.end;
+                let scope = self.adjacent_scope_ref(sigil_end)?;
+                TypeRef {
+                    kind: TypeKind::ScopePtr {
+                        ty: Box::new(self_ty),
+                        scope,
+                    },
+                    span: self.span_from(start),
+                }
+            } else {
+                self_ty
+            }
+        } else {
+            self.expect(Symbol::Colon)?;
+            self.ty()?
+        };
         Ok(Param {
             name,
             ty,
@@ -225,8 +417,28 @@ impl Parser<'_> {
             self.expect_word("package")?;
             AggregateKind::Package
         };
+        let has_scope_at = kind == AggregateKind::Struct && self.eat(Symbol::At);
         let name = self.ident_kind(QuoteNameNamespace::Type, QuoteNameRole::Binding)?;
         let generics = self.generics()?;
+        let scope_addr = if has_scope_at {
+            if self.eat(Symbol::Colon) {
+                let width = self.ident()?;
+                match width.as_str() {
+                    "u32" => Some(ScopeAddr::U32),
+                    "u16" => Some(ScopeAddr::U16),
+                    _ => {
+                        return self.fail(
+                            "E-PARSE-COMPACT-SCOPE",
+                            "compact scope width must be `u32` or `u16`",
+                        );
+                    }
+                }
+            } else {
+                Some(ScopeAddr::Native)
+            }
+        } else {
+            None
+        };
         self.newlines();
         self.expect(Symbol::LBrace)?;
         self.scoped(false, |p| {
@@ -269,7 +481,7 @@ impl Parser<'_> {
             p.expect(Symbol::RBrace)?;
             Ok(Aggregate {
                 kind,
-                scope_addr: None,
+                scope_addr,
                 name,
                 generics,
                 fields,

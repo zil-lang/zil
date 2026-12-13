@@ -553,7 +553,7 @@ fn record_window_programs() -> Vec<(&'static str, String)> {
         )
     };
     let identity_refs =
-        "fn identity<life a,life b>(input:&'a Refs<'b>)->&'a Refs<'b>{return input}";
+        "fn identity<@a,@b>(input:Refs<@b>^a)->Refs<@b>^a{return input}";
     let job = GETTER.split("fn main").next().unwrap();
     vec![
         (

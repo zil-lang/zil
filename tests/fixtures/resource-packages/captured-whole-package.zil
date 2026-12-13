@@ -4,8 +4,8 @@ impl Drop for R{fn drop(self:Self){unsafe{putchar(.code)}}}
 package P{manages owner:R;n:i32}
 fn work()->i32{
     var packet=P{owner:R{code:65},n:0};
-    let target=&mut packet;
-    var reset=()->void=>{*target=P{owner:R{code:66},n:42}};
+    let target=packet~;
+    var reset=()->void=>{target.*=P{owner:R{code:66},n:42}};
     reset();
     return packet.n;
 }

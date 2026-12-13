@@ -292,7 +292,12 @@ impl Lexer<'_> {
                 self.quoted(start, '\'', TokenKind::Char);
             } else {
                 self.offset = end;
-                self.push(TokenKind::Lifetime, start);
+                self.error(
+                    "E-LEX-LIFETIME-REMOVED",
+                    start,
+                    "lifetime sigil `'a` has been removed; use scope parameters `<@a>` and postfix `T^a` / `T~a`",
+                );
+                self.push(TokenKind::Invalid, start);
             }
         } else {
             self.quoted(start, '\'', TokenKind::Char);
@@ -407,7 +412,6 @@ const SYMBOLS: &[(&str, Symbol)] = &[
     ("%=", Symbol::PercentEq),
     ("&=", Symbol::AmpEq),
     ("|=", Symbol::BarEq),
-    ("^=", Symbol::CaretEq),
     ("(", Symbol::LParen),
     (")", Symbol::RParen),
     ("[", Symbol::LBracket),

@@ -36,7 +36,7 @@ pub fn make_job_handle(id: i32, steps: i32, weight: i32) -> JobHandle {
     }
 }
 
-pub fn mark_job_running(j: &mut JobHandle)
+pub fn mark_job_running(j: JobHandle~)
     contract {
         requires(state(j, JobPhase.Queued));
         provides(state(j, JobPhase.Running));
@@ -46,7 +46,7 @@ pub fn mark_job_running(j: &mut JobHandle)
     j.state = JobPhase.Running
 }
 
-pub fn mark_job_completed(j: &mut JobHandle, result: i32)
+pub fn mark_job_completed(j: JobHandle~, result: i32)
     contract {
         requires(state(j, JobPhase.Running));
         provides(state(j, JobPhase.Completed));
@@ -57,7 +57,7 @@ pub fn mark_job_completed(j: &mut JobHandle, result: i32)
     j.state = JobPhase.Completed
 }
 
-pub fn mark_job_cancelled(j: &mut JobHandle)
+pub fn mark_job_cancelled(j: JobHandle~)
     contract {
         requires(state(j, JobPhase.Queued, JobPhase.Running));
         provides(state(j, JobPhase.Cancelled));
@@ -67,7 +67,7 @@ pub fn mark_job_cancelled(j: &mut JobHandle)
     j.state = JobPhase.Cancelled
 }
 
-pub fn job_is_active(j: &JobHandle) -> bool
+pub fn job_is_active(j: JobHandle^) -> bool
     contract { effects(invalidates()); }
 {
     match j.state {
@@ -85,9 +85,9 @@ pub struct JobSpec {
 }
 
 pub trait EventSink {
-    fn on_complete(self: &mut Self, job_id: i32, value: i32, ticks: i32) -> i32;
-    fn on_cancel(self: &mut Self, job_id: i32, ticks: i32) -> i32;
-    fn summary_metric(self: &Self) -> i32;
+    fn on_complete(self: Self~, job_id: i32, value: i32, ticks: i32) -> i32;
+    fn on_cancel(self: Self~, job_id: i32, ticks: i32) -> i32;
+    fn summary_metric(self: Self^) -> i32;
 }
 
 // Copy sink tracking completed/cancelled counters and accumulated checksum.
@@ -98,19 +98,19 @@ pub struct CounterSink {
 }
 
 impl EventSink for CounterSink {
-    fn on_complete(self: &mut Self, job_id: i32, value: i32, ticks: i32) -> i32 {
+    fn on_complete(self: Self~, job_id: i32, value: i32, ticks: i32) -> i32 {
         self.completed += 1
         self.checksum += job_id * 10 + value + ticks
         return self.completed
     }
 
-    fn on_cancel(self: &mut Self, job_id: i32, ticks: i32) -> i32 {
+    fn on_cancel(self: Self~, job_id: i32, ticks: i32) -> i32 {
         self.cancelled += 1
         self.checksum += job_id + ticks
         return self.cancelled
     }
 
-    fn summary_metric(self: &Self) -> i32 {
+    fn summary_metric(self: Self^) -> i32 {
         return self.checksum
     }
 }
@@ -121,7 +121,7 @@ pub package AuditLogSink {
     pub events: i32
 }
 
-fn append_bytes(dst: ByteBuffer, src: &[u8]) -> bool {
+fn append_bytes(dst: ByteBuffer, src: [u8]^) -> bool {
     var i: i64 = 0
     while i < src.len() {
         if !bytes_push(dst, src[i]) {
@@ -145,7 +145,7 @@ fn append_i32(dst: ByteBuffer, v: i32) -> bool {
 }
 
 impl EventSink for AuditLogSink {
-    fn on_complete(self: &mut Self, job_id: i32, value: i32, ticks: i32) -> i32 {
+    fn on_complete(self: Self~, job_id: i32, value: i32, ticks: i32) -> i32 {
         self.events += 1
         let _ = append_bytes(self.log, "OK#")
         let _ = append_i32(self.log, job_id)
@@ -157,7 +157,7 @@ impl EventSink for AuditLogSink {
         return self.events
     }
 
-    fn on_cancel(self: &mut Self, job_id: i32, ticks: i32) -> i32 {
+    fn on_cancel(self: Self~, job_id: i32, ticks: i32) -> i32 {
         self.events += 1
         let _ = append_bytes(self.log, "CANCEL#")
         let _ = append_i32(self.log, job_id)
@@ -167,12 +167,12 @@ impl EventSink for AuditLogSink {
         return self.events
     }
 
-    fn summary_metric(self: &Self) -> i32 {
+    fn summary_metric(self: Self^) -> i32 {
         return self.events * 1000 + i32(bytes_len(self.log))
     }
 }
 
-pub fn build_default_sinks() -> SchedulerError!Store<OwnedDyn<dyn EventSink>> contract { result(create) } {
+pub fn build_default_sinks() -> Store<OwnedDyn<dyn EventSink>>!SchedulerError contract { result(create) } {
     let sinks: Store<OwnedDyn<dyn EventSink>> = store_new()
     if !store_reserve(sinks, 2) {
         return SchedulerError.Allocation
@@ -205,8 +205,8 @@ pub fn build_default_sinks() -> SchedulerError!Store<OwnedDyn<dyn EventSink>> co
 // Cooperative suspending helper performing one unit of work and yielding.
 // Used by `cooperative_worker` to exercise multi-frame task suspension and
 // deterministic `defer` unwind on cancellation.
-fn run_work_step(acc: &mut i32, step: i32, weight: i32) {
-    *acc += (step + 1) * weight
+fn run_work_step(acc: i32~, step: i32, weight: i32) {
+    acc.* += (step + 1) * weight
     task_yield()
 }
 
@@ -219,13 +219,13 @@ pub fn cooperative_worker(job_id: i32, steps: i32, weight: i32) -> i32 {
     var acc = i32(bytes_len(scratch)) - 1
     var step = 0
     while step < steps {
-        run_work_step(&mut acc, step, weight)
+        run_work_step(acc~, step, weight)
         step += 1
     }
     return acc + job_id
 }
 
-fn trim_slice(s: &[u8]) -> &[u8] {
+fn trim_slice(s: [u8]^) -> [u8]^ {
     var lo: i64 = 0
     var hi: i64 = s.len()
     while lo < hi && (s[lo] == 32u8 || s[lo] == 9u8 || s[lo] == 13u8) {
@@ -237,7 +237,7 @@ fn trim_slice(s: &[u8]) -> &[u8] {
     return s[lo..hi]
 }
 
-pub fn parse_manifest_line(line: &[u8], default_id: i32) -> SchedulerError!Option<JobSpec> {
+pub fn parse_manifest_line(line: [u8]^, default_id: i32) -> Option<JobSpec>!SchedulerError {
     let trimmed = trim_slice(line)
     if trimmed.len() == 0 || trimmed[0] == 35u8 {
         return Option.None()
@@ -271,17 +271,17 @@ pub fn parse_manifest_line(line: &[u8], default_id: i32) -> SchedulerError!Optio
     }
     let count = store_len(fields)
     if count == 2 {
-        let steps = *store_at(fields, 0)
-        let weight = *store_at(fields, 1)
+        let steps = store_at(fields, 0).*
+        let weight = store_at(fields, 1).*
         if steps < 0 || weight < 0 {
             return SchedulerError.InvalidManifest
         }
         return Option.Some(JobSpec { id: default_id, steps: steps, weight: weight })
     }
     if count == 3 {
-        let id = *store_at(fields, 0)
-        let steps = *store_at(fields, 1)
-        let weight = *store_at(fields, 2)
+        let id = store_at(fields, 0).*
+        let steps = store_at(fields, 1).*
+        let weight = store_at(fields, 2).*
         if id <= 0 || steps < 0 || weight < 0 {
             return SchedulerError.InvalidManifest
         }

@@ -21,7 +21,7 @@ fn value()->i64 {
         0u16,0u16,0u16,0u16,0u16,0u16,0u16,0u16,
         0u16,0u16,0u16,0u16,0u16,0u16,0u16,0u16,
         0u16,0u16,0u16,0u16,0u16,0u16,0u16,0u16];
-    let units=text.write_utf16(bytes,&mut wide[..]);
+    let units=text.write_utf16(bytes,wide[..]~);
     if units<0{return -3000}
     var hash:i64=0;
     var at:i64=0;

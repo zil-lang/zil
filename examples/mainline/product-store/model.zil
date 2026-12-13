@@ -7,15 +7,15 @@ pub package Leaf { manages data:ByteBuffer; manages marker:Marker }
 pub package Pair { left:Leaf; right:Leaf; tag:i32 }
 pub package Root { child:Pair; pub tail:i32 }
 
-fn leaf(code:i32,size:i64)->void!Leaf {
+fn leaf(code:i32,size:i64)->Leaf!void {
     let marker=Marker{code:code}
     let data=bytes_new()
     if !bytes_reserve(data,size) { return () }
     return Leaf{data:give data,marker:give marker}
 }
 
-pub fn make(code:i32,size:i64)->void!Root {
-    let left=leaf(code,size)?
-    let right=leaf(code+1,size+1)?
+pub fn make(code:i32,size:i64)->Root!void {
+    let left=leaf(code,size)!
+    let right=leaf(code+1,size+1)!
     return Root{child:Pair{left:left,right:right,tag:code},tail:code+2}
 }

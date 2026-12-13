@@ -40,7 +40,7 @@ fn cli_check_admits_valid_and_rejects_safety_and_unused_ct_errors() {
     let bad_borrow = dir.0.join("bad_borrow.zil");
     fs::write(
         &bad_borrow,
-        "fn leak() -> &i32 { let x = 1; return &x; }\nfn main() -> i32 { return 0; }\n",
+        "fn leak() -> i32^ { let x = 1; return x^; }\nfn main() -> i32 { return 0; }\n",
     )
     .unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_zil"))

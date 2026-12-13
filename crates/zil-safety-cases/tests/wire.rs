@@ -17,17 +17,17 @@ struct Pair {
     right: i32;
 }
 
-fn pick<life a>(cond: bool, x: &'a i32, y: &'a i32) -> &'a i32 {
+fn pick<@a>(cond: bool, x: i32^a, y: i32^a) -> i32^a {
     if cond {
-        return &*x
+        return x.*^
     }
-    return &*y
+    return y.*^
 }
 
 fn main() -> i32 {
     let p = Pair { left: 10, right: 32 }
-    let r = pick(true, &p.left, &p.right)
-    return *r + p.right
+    let r = pick(true, p.left^, p.right^)
+    return r.* + p.right
 }
 "#;
     let lowered = zil_typeck::lower_source("wire_roundtrip.zil", src).expect("lowers");
@@ -240,33 +240,33 @@ fn same_signature_dyn_impl_substitution_attack_is_rejected() {
     // and is referenced from `main` so it is lowered into the Body IR module.
     let src = r#"
 trait Read {
-    fn read(self: &Self) -> i32;
+    fn read(self: Self^) -> i32;
 }
 
 struct A { v: i32 }
 struct B { v: i32 }
 
 impl Read for A {
-    fn read(self: &Self) -> i32 { return (*self).v }
+    fn read(self: Self^) -> i32 { return (self.*).v }
 }
 
 impl Read for B {
-    fn read(self: &Self) -> i32 { return (*self).v + 10 }
+    fn read(self: Self^) -> i32 { return (self.*).v + 10 }
 }
 
-fn spoof(a: &A) -> i32 {
-    return (*a).v + 999
+fn spoof(a: A^) -> i32 {
+    return (a.*).v + 999
 }
 
 fn call_read(x: OwnedDyn<dyn Read>) -> i32 {
     return x.read()
 }
 
-fn run() -> DynCreateError!i32 {
+fn run() -> i32!DynCreateError {
     let a0 = A { v: 1 }
-    let _ = spoof(&a0)
-    let ra = owned_dyn::<dyn Read>(A { v: 1 })?
-    let rb = owned_dyn::<dyn Read>(B { v: 2 })?
+    let _ = spoof(a0^)
+    let ra = owned_dyn::<dyn Read>(A { v: 1 })!
+    let rb = owned_dyn::<dyn Read>(B { v: 2 })!
     return call_read(ra) + call_read(rb) - 13
 }
 

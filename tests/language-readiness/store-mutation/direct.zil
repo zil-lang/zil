@@ -1,7 +1,7 @@
 extern "C" fn putchar(value:i32)->i32;
 struct Cell { value:i32; other:i32 }
-fn bump(value:&mut Cell, amount:i32)->i32 { value.value+=amount; return value.value }
-fn relay(value:&mut Cell)->i32 { return bump(value,3) }
+fn bump(value:Cell~, amount:i32)->i32 { value.value+=amount; return value.value }
+fn relay(value:Cell~)->i32 { return bump(value,3) }
 fn main()->i32 {
     let left:Store<Cell>=store_new()
     let right:Store<Cell>=store_new()

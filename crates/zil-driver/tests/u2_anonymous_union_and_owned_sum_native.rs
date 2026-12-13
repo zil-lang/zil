@@ -179,7 +179,7 @@ fn flatten_test(v: (i32 | bool) | i64) -> i64 {
 fn match_nested_and_ref(v: geom.Point | i32) -> i32 {
     var local: i32 | geom.Point = v
     match local {
-        geom.Point(ref mut p) => {
+        geom.Point(p~) => {
             p.x = p.x + 1
         }
         _ => {}

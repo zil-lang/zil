@@ -55,6 +55,7 @@ fn deref_count(place: &Place) -> usize {
 /// storage. Exhaustive in the access kind.
 fn conflicts(access: PlaceAccess, kind: LoanKind) -> bool {
     match access {
+        PlaceAccess::AddrOf { .. } => false,
         PlaceAccess::Copy
         | PlaceAccess::InspectLen
         | PlaceAccess::Borrow(Mutability::Shared)
@@ -81,6 +82,7 @@ fn flows_value(role: OperandRole, access: PlaceAccess) -> bool {
         PlaceAccess::Copy | PlaceAccess::Move | PlaceAccess::CallClosure(_) => true,
         PlaceAccess::Init
         | PlaceAccess::Borrow(_)
+        | PlaceAccess::AddrOf { .. }
         | PlaceAccess::Describe
         | PlaceAccess::Drop
         | PlaceAccess::ReplaceInstance
@@ -347,6 +349,9 @@ impl Kernel<'_> {
                         b
                     }
                     Rvalue::Use(_)
+                    | Rvalue::AddrOf { .. }
+                    | Rvalue::PtrCast { .. }
+                    | Rvalue::PtrAdd { .. }
                     | Rvalue::Aggregate { .. }
                     | Rvalue::ErrorUnion { .. }
                     | Rvalue::Unary { .. }
@@ -421,6 +426,9 @@ impl Kernel<'_> {
                         | Rvalue::ErrorUnion { .. }
                         | Rvalue::Ref { .. }
                         | Rvalue::SliceRef { .. }
+                        | Rvalue::AddrOf { .. }
+                        | Rvalue::PtrCast { .. }
+                        | Rvalue::PtrAdd { .. }
                         | Rvalue::Describe { .. }
                         | Rvalue::Unary { .. }
                         | Rvalue::Binary { .. }
@@ -470,6 +478,8 @@ impl Kernel<'_> {
             | InstructionKind::StorageDead(_)
             | InstructionKind::ScopeEnter(_)
             | InstructionKind::ScopeExit { .. }
+            | InstructionKind::UnsafeEnter
+            | InstructionKind::UnsafeExit
             | InstructionKind::RegisterDefer { .. } => {}
         }
         flows
@@ -1358,6 +1368,7 @@ impl Kernel<'_> {
                 | zil_ir::body::TyKind::Tuple(_)
                 | zil_ir::body::TyKind::Array { .. }
                 | zil_ir::body::TyKind::Slice(_)
+                | zil_ir::body::TyKind::RawPtr { .. }
                 | zil_ir::body::TyKind::FnPtr { .. }
                 | zil_ir::body::TyKind::Closure { .. }
                 | zil_ir::body::TyKind::Dyn { .. }
@@ -1420,6 +1431,9 @@ impl Kernel<'_> {
                             Rvalue::Use(
                                 zil_ir::body::Operand::Const(_) | zil_ir::body::Operand::Pooled(_),
                             )
+                            | Rvalue::AddrOf { .. }
+                            | Rvalue::PtrCast { .. }
+                            | Rvalue::PtrAdd { .. }
                             | Rvalue::Aggregate { .. }
                             | Rvalue::ErrorUnion { .. }
                             | Rvalue::Unary { .. }

@@ -1,2 +1,2 @@
-fn next<life s>(slice:&'s [i64])->Option<&'s i64>{return Option::<&'s i64>.Some(&slice[0]);}
+fn next<@s>(slice:[i64]^s)->Option<i64^s>{return Option::<i64^s>.Some(slice[0]^);}
 fn main(){}

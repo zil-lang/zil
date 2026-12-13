@@ -140,12 +140,12 @@ fn checked_div_opt(a: i64, b: i64) -> Option<i64> {
 }
 
 fn chain_opt(a: i64, b: i64, c: i64) -> Option<i64> {
-    let x = checked_div_opt(a, b)?
-    let y = checked_div_opt(x, c)?
+    let x = checked_div_opt(a, b)!
+    let y = checked_div_opt(x, c)!
     return Option.Some(y + 1)
 }
 
-fn checked_div_err(a: i64, b: i64) -> MathErr!i64 {
+fn checked_div_err(a: i64, b: i64) -> i64!MathErr {
     if b == 0 {
         return MathErr.DivZero()
     }
@@ -206,7 +206,7 @@ fn main() -> i32 {
     let err_fail_src = r#"
 enum E { Fail }
 
-fn mk_err() -> E!i64 {
+fn mk_err() -> i64!E {
     return E.Fail()
 }
 
@@ -417,7 +417,7 @@ fn array_and_slice_bounds_checks_dual_backend() {
     let dir = temp_dir("bounds-checks");
 
     let in_bounds_src = r#"
-fn sum_slice(s: &[i64]) -> i64 {
+fn sum_slice(s: [i64]^) -> i64 {
     var acc: i64 = 0
     for i in 0..s.len() {
         acc += s[i]
@@ -431,15 +431,15 @@ fn main() -> i32 {
     if arr[0] != 10 { return 1 }
     if arr[i] != 30 { return 2 }
 
-    let s = &arr[1..4]
+    let s = arr[1..4]^
     if s.len() != 3 { return 3 }
     if sum_slice(s) != 90 { return 4 }
 
-    let sub = &s[1..3]
+    let sub = s[1..3]^
     if sub.len() != 2 { return 5 }
     if sub[0] != 30 || sub[1] != 40 { return 6 }
 
-    let empty_end = &s[3..3]
+    let empty_end = s[3..3]^
     if empty_end.len() != 0 { return 7 }
 
     return 0
@@ -459,13 +459,13 @@ fn main() -> i32 {
 "#;
 
     let oob_slice_index_src = r#"
-fn read_slice(s: &[i64], idx: i64) -> i64 {
+fn read_slice(s: [i64]^, idx: i64) -> i64 {
     return s[idx]
 }
 
 fn main() -> i32 {
     let arr: [i64; 4] = [10, 20, 30, 40]
-    let s = &arr[1..4]
+    let s = arr[1..4]^
     let v = read_slice(s, 3)
     return i32(v)
 }
@@ -474,7 +474,7 @@ fn main() -> i32 {
     let oob_subslice_start_gt_end_src = r#"
 fn bad_slice(a: i64, b: i64) -> i64 {
     let arr: [i64; 4] = [10, 20, 30, 40]
-    let s = &arr[a..b]
+    let s = arr[a..b]^
     return s.len()
 }
 
@@ -487,7 +487,7 @@ fn main() -> i32 {
     let oob_subslice_end_gt_len_src = r#"
 fn bad_slice(a: i64, b: i64) -> i64 {
     let arr: [i64; 4] = [10, 20, 30, 40]
-    let s = &arr[a..b]
+    let s = arr[a..b]^
     return s.len()
 }
 
@@ -701,11 +701,11 @@ fn mk_none() -> Option<i64> {
     return Option.None()
 }
 
-fn mk_ok() -> E!i64 {
+fn mk_ok() -> i64!E {
     return 20
 }
 
-fn mk_err() -> E!i64 {
+fn mk_err() -> i64!E {
     return E.Fail()
 }
 
@@ -770,7 +770,7 @@ fn main() -> i32 {
     let neg_slice_index_src = r#"
 fn main() -> i32 {
     let arr: [i64; 4] = [10, 20, 30, 40]
-    let s = &arr[0..4]
+    let s = arr[0..4]^
     var idx: i64 = -1
     let v = s[idx]
     return i32(v)
@@ -781,7 +781,7 @@ fn main() -> i32 {
 fn main() -> i32 {
     let arr: [i64; 4] = [10, 20, 30, 40]
     var start: i64 = -1
-    let s = &arr[start..2]
+    let s = arr[start..2]^
     return i32(s.len())
 }
 "#;
@@ -790,7 +790,7 @@ fn main() -> i32 {
 fn main() -> i32 {
     let arr: [i64; 4] = [10, 20, 30, 40]
     var end: i64 = -1
-    let s = &arr[0..end]
+    let s = arr[0..end]^
     return i32(s.len())
 }
 "#;

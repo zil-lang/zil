@@ -1,2 +1,2 @@
-fn relay<life a>(p:&'a mut i32)->&'a mut i32{return &mut *p}
-fn main()->i32{var x=5;let p=&mut x;let q=relay(&mut *p);*p=9;return *q}
+fn relay<@a>(p:i32~a)->i32~a{return p.*~}
+fn main()->i32{var x=5;let p=x~;let q=relay(p.*~);p.*=9;return q.*}

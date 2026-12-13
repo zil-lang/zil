@@ -21,10 +21,10 @@ pub fn append(value: ByteBuffer, byte: u8) -> bool {
     return bytes_push(value, byte)
 }
 
-pub fn view(value: ByteBuffer) -> &[u8] {
+pub fn view(value: ByteBuffer) -> [u8]^ {
     return bytes_view(value)
 }
 
-pub fn view_mut(value: ByteBuffer) -> &mut [u8] {
+pub fn view_mut(value: ByteBuffer) -> [u8]~ {
     return bytes_view_mut(value)
 }

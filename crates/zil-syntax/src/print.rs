@@ -7,66 +7,38 @@ use crate::ast::*;
 use crate::syntax_table::{NodeForm, assign_op_form, binary_op_form, surface};
 use zil_base::{FileId, Span};
 
-/// Target surface style for printing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PrintStyle {
-    /// Canonical ZIL 2.0 surface syntax from `syntax_table`.
-    Zil2,
-    /// Temporary 1.5 emission used during Stage 1A pre-cutover round-trip checks;
-    /// removed at the Stage 1B cutover.
-    Zil15,
-}
-
 pub fn print_module(module: &Module) -> String {
-    print_module_with_style(module, PrintStyle::Zil2)
-}
-
-pub fn print_module_with_style(module: &Module, style: PrintStyle) -> String {
-    let mut p = Printer::new(style);
+    let mut p = Printer::new();
     p.module(module);
     p.out
 }
 
 pub fn print_type(ty: &TypeRef) -> String {
-    print_type_with_style(ty, PrintStyle::Zil2)
-}
-
-pub fn print_type_with_style(ty: &TypeRef, style: PrintStyle) -> String {
-    let mut p = Printer::new(style);
+    let mut p = Printer::new();
     p.ty(ty);
     p.out
 }
 
 pub fn print_expr(expr: &Expr) -> String {
-    print_expr_with_style(expr, PrintStyle::Zil2)
-}
-
-pub fn print_expr_with_style(expr: &Expr, style: PrintStyle) -> String {
-    let mut p = Printer::new(style);
+    let mut p = Printer::new();
     p.expr(expr);
     p.out
 }
 
 pub fn print_pattern(pat: &Pattern) -> String {
-    print_pattern_with_style(pat, PrintStyle::Zil2)
-}
-
-pub fn print_pattern_with_style(pat: &Pattern, style: PrintStyle) -> String {
-    let mut p = Printer::new(style);
+    let mut p = Printer::new();
     p.pattern(pat);
     p.out
 }
 
 struct Printer {
-    style: PrintStyle,
     out: String,
     indent: usize,
 }
 
 impl Printer {
-    fn new(style: PrintStyle) -> Self {
+    fn new() -> Self {
         Self {
-            style,
             out: String::new(),
             indent: 0,
         }
@@ -306,10 +278,7 @@ impl Printer {
             }
             match &g.kind {
                 GenericParamKind::Scope => {
-                    match self.style {
-                        PrintStyle::Zil2 => self.push(surface(NodeForm::ScopeParam)),
-                        PrintStyle::Zil15 => self.push("life "),
-                    }
+                    self.push(surface(NodeForm::ScopeParam));
                     self.push(&g.name);
                 }
                 GenericParamKind::Const(ty) => {
@@ -350,17 +319,11 @@ impl Printer {
             }
             match &c.subject {
                 BoundSubject::Scope(name) => {
-                    match self.style {
-                        PrintStyle::Zil2 => self.push(surface(NodeForm::ScopeParam)),
-                        PrintStyle::Zil15 => self.push("'"),
-                    }
+                    self.push(surface(NodeForm::ScopeParam));
                     self.push(name);
                     self.push(": ");
                     if let Some(bound) = &c.scope_bound {
-                        match self.style {
-                            PrintStyle::Zil2 => self.push(surface(NodeForm::ScopeParam)),
-                            PrintStyle::Zil15 => self.push("'"),
-                        }
+                        self.push(surface(NodeForm::ScopeParam));
                         self.push(bound);
                     }
                 }
@@ -605,10 +568,7 @@ impl Printer {
             }
             match a {
                 GenericArg::Scope(s) => {
-                    match self.style {
-                        PrintStyle::Zil2 => self.push(surface(NodeForm::ScopeParam)),
-                        PrintStyle::Zil15 => self.push("'"),
-                    }
+                    self.push(surface(NodeForm::ScopeParam));
                     self.push(&s.path.join("."));
                 }
                 GenericArg::Type(t) => self.ty(t),
@@ -660,15 +620,20 @@ impl Printer {
     }
 
     fn ty_needs_parens_for_postfix(kind: &TypeKind) -> bool {
-        matches!(
-            kind,
+        match kind {
             TypeKind::Union(_)
-                | TypeKind::ErrorUnion { .. }
-                | TypeKind::Function { .. }
-                | TypeKind::ForeignFunction { .. }
-                | TypeKind::ForScope { .. }
-                | TypeKind::Impl(_)
-        )
+            | TypeKind::ErrorUnion { .. }
+            | TypeKind::Function { .. }
+            | TypeKind::ForeignFunction { .. }
+            | TypeKind::ForScope { .. }
+            | TypeKind::Impl(_) => true,
+            TypeKind::Named { path, args } | TypeKind::Dyn { path, args, .. } => {
+                path.len() == 1
+                    && matches!(path[0].as_str(), "Fn" | "FnMut" | "FnOnce")
+                    && args.len() == 2
+            }
+            _ => false,
+        }
     }
 
     fn ty(&mut self, ty: &TypeRef) {
@@ -706,43 +671,23 @@ impl Printer {
                 ty: inner,
                 unique,
                 source,
-            } => match self.style {
-                PrintStyle::Zil2 => {
-                    if Self::ty_needs_parens_for_postfix(&inner.kind) {
-                        self.push("(");
-                        self.ty(inner);
-                        self.push(")");
-                    } else {
-                        self.ty(inner);
-                    }
-                    self.push(surface(if *unique {
-                        NodeForm::RefUnique
-                    } else {
-                        NodeForm::RefShared
-                    }));
-                    if let Some(src) = source {
-                        self.source_ref(src);
-                    }
+            } => {
+                if Self::ty_needs_parens_for_postfix(&inner.kind) {
+                    self.push("(");
+                    self.ty(inner);
+                    self.push(")");
+                } else {
+                    self.ty(inner);
                 }
-                PrintStyle::Zil15 => {
-                    self.push("&");
-                    if let Some(src) = source {
-                        self.push("'");
-                        self.source_ref(src);
-                        self.push(" ");
-                    }
-                    if *unique {
-                        self.push("mut ");
-                    }
-                    if Self::ty_needs_parens_for_postfix(&inner.kind) {
-                        self.push("(");
-                        self.ty(inner);
-                        self.push(")");
-                    } else {
-                        self.ty(inner);
-                    }
+                self.push(surface(if *unique {
+                    NodeForm::RefUnique
+                } else {
+                    NodeForm::RefShared
+                }));
+                if let Some(src) = source {
+                    self.source_ref(src);
                 }
-            },
+            }
             TypeKind::ScopePtr { ty: inner, scope } => {
                 if Self::ty_needs_parens_for_postfix(&inner.kind) {
                     self.push("(");
@@ -780,30 +725,23 @@ impl Printer {
                 }
                 self.push(surface(NodeForm::Optional));
             }
-            TypeKind::ErrorUnion { ok, err } => match self.style {
-                PrintStyle::Zil2 => {
-                    if matches!(ok.kind, TypeKind::ErrorUnion { .. }) {
-                        self.push("(");
-                        self.ty(ok);
-                        self.push(")");
-                    } else {
-                        self.ty(ok);
-                    }
-                    self.push(surface(NodeForm::ErrorUnion));
-                    if matches!(err.kind, TypeKind::ErrorUnion { .. }) {
-                        self.push("(");
-                        self.ty(err);
-                        self.push(")");
-                    } else {
-                        self.ty(err);
-                    }
-                }
-                PrintStyle::Zil15 => {
-                    self.ty(err);
-                    self.push("!");
+            TypeKind::ErrorUnion { ok, err } => {
+                if matches!(ok.kind, TypeKind::ErrorUnion { .. }) {
+                    self.push("(");
+                    self.ty(ok);
+                    self.push(")");
+                } else {
                     self.ty(ok);
                 }
-            },
+                self.push(surface(NodeForm::ErrorUnion));
+                if matches!(err.kind, TypeKind::ErrorUnion { .. }) {
+                    self.push("(");
+                    self.ty(err);
+                    self.push(")");
+                } else {
+                    self.ty(err);
+                }
+            }
             TypeKind::Union(members) => {
                 for (i, m) in members.iter().enumerate() {
                     if i > 0 {
@@ -943,18 +881,9 @@ impl Printer {
                 }
             }
             TypeKind::ForScope { scope, ty: inner } => {
-                match self.style {
-                    PrintStyle::Zil2 => {
-                        self.push(surface(NodeForm::ForScope));
-                        self.push(scope);
-                        self.push("> ");
-                    }
-                    PrintStyle::Zil15 => {
-                        self.push("for<life ");
-                        self.push(scope);
-                        self.push("> ");
-                    }
-                }
+                self.push(surface(NodeForm::ForScope));
+                self.push(scope);
+                self.push("> ");
                 self.ty(inner);
             }
             TypeKind::Impl(bounds) => {
@@ -1146,10 +1075,7 @@ impl Printer {
             StmtKind::XorAssign { target, value } => {
                 self.expr(target);
                 self.push(" ");
-                match self.style {
-                    PrintStyle::Zil2 => self.push(surface(NodeForm::XorAssign)),
-                    PrintStyle::Zil15 => self.push("^="),
-                }
+                self.push(surface(NodeForm::XorAssign));
                 self.push(" ");
                 self.expr(value);
             }
@@ -1217,27 +1143,25 @@ impl Printer {
             PatternKind::Name(n) => self.push(n),
             PatternKind::Wildcard => self.push("_"),
             PatternKind::Literal(l) => self.literal(l),
-            PatternKind::BindRef { unique, pattern } => match self.style {
-                PrintStyle::Zil2 => {
-                    self.pattern(pattern);
-                    self.push(surface(if *unique {
-                        NodeForm::BindRefUnique
-                    } else {
-                        NodeForm::BindRefShared
-                    }));
-                }
-                PrintStyle::Zil15 => {
-                    self.push(if *unique { "ref mut " } else { "ref " });
-                    self.pattern(pattern);
-                }
-            },
+            PatternKind::BindRef { unique, pattern } => {
+                self.pattern(pattern);
+                self.push(surface(if *unique {
+                    NodeForm::BindRefUnique
+                } else {
+                    NodeForm::BindRefShared
+                }));
+            }
             PatternKind::BindSome { pattern } => {
                 self.pattern(pattern);
                 self.push(surface(NodeForm::BindSome));
             }
             PatternKind::Deref { mutable, pattern } => {
-                self.push(if *mutable { "&mut " } else { "&" });
                 self.pattern(pattern);
+                self.push(surface(if *mutable {
+                    NodeForm::BindRefUnique
+                } else {
+                    NodeForm::BindRefShared
+                }));
             }
             PatternKind::ErrorArm { is_error, pattern } => {
                 self.push(if *is_error { ".err(" } else { ".ok(" });
@@ -1362,30 +1286,18 @@ impl Printer {
                 self.push("give ");
                 self.expr(expr);
             }
-            ExprKind::Borrow { expr, unique } => match self.style {
-                PrintStyle::Zil2 => {
-                    self.expr_with_postfix_base(expr);
-                    self.push(surface(if *unique {
-                        NodeForm::BorrowUnique
-                    } else {
-                        NodeForm::BorrowShared
-                    }));
-                }
-                PrintStyle::Zil15 => {
-                    self.push(if *unique { "&mut " } else { "&" });
-                    self.expr_with_postfix_base(expr);
-                }
-            },
-            ExprKind::Deref { expr } => match self.style {
-                PrintStyle::Zil2 => {
-                    self.expr_with_postfix_base(expr);
-                    self.push(surface(NodeForm::Deref));
-                }
-                PrintStyle::Zil15 => {
-                    self.push("*");
-                    self.expr_with_postfix_base(expr);
-                }
-            },
+            ExprKind::Borrow { expr, unique } => {
+                self.expr_with_postfix_base(expr);
+                self.push(surface(if *unique {
+                    NodeForm::BorrowUnique
+                } else {
+                    NodeForm::BorrowShared
+                }));
+            }
+            ExprKind::Deref { expr } => {
+                self.expr_with_postfix_base(expr);
+                self.push(surface(NodeForm::Deref));
+            }
             ExprKind::Place { expr, scope } => {
                 self.expr_with_postfix_base(expr);
                 self.push(surface(NodeForm::Place));
@@ -1403,10 +1315,7 @@ impl Printer {
             }
             ExprKind::Propagate { expr } => {
                 self.expr_with_postfix_base(expr);
-                match self.style {
-                    PrintStyle::Zil2 => self.push(surface(NodeForm::Propagate)),
-                    PrintStyle::Zil15 => self.push("?"),
-                }
+                self.push(surface(NodeForm::Propagate));
             }
             ExprKind::OptionalChain { expr, postfix } => {
                 self.expr_with_postfix_base(expr);
@@ -1490,10 +1399,7 @@ impl Printer {
             ExprKind::Xor { left, right } => {
                 self.expr(left);
                 self.push(" ");
-                match self.style {
-                    PrintStyle::Zil2 => self.push(surface(NodeForm::Xor)),
-                    PrintStyle::Zil15 => self.push("^"),
-                }
+                self.push(surface(NodeForm::Xor));
                 self.push(" ");
                 self.expr(right);
             }
@@ -1698,17 +1604,9 @@ impl Printer {
                 self.block(b);
             }
             ExprKind::SyntaxExt { path, tree } => {
-                match self.style {
-                    PrintStyle::Zil2 => {
-                        self.push(surface(NodeForm::SyntaxExt));
-                        self.push(&path.join("."));
-                        self.push(" ");
-                    }
-                    PrintStyle::Zil15 => {
-                        self.push(&path.join("."));
-                        self.push("!");
-                    }
-                }
+                self.push(surface(NodeForm::SyntaxExt));
+                self.push(&path.join("."));
+                self.push(" ");
                 self.token_tree(tree);
             }
         }

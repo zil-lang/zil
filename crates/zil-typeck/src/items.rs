@@ -367,6 +367,7 @@ impl<'a> Items<'a> {
             }
             TyData::Slice(_) | TyData::SelfParam => false,
             TyData::Ref { mutable, .. } => !mutable,
+            TyData::RawPtr { .. } => true,
             TyData::Desc(_) | TyData::FnPtr { .. } => true,
             TyData::Closure { .. }
             | TyData::ImplCallable { .. }
@@ -376,6 +377,7 @@ impl<'a> Items<'a> {
             TyData::Opaque(OpaqueKind::ForeignHandle | OpaqueKind::ForeignCallback { .. }) => true,
             TyData::Opaque(
                 OpaqueKind::ByteBuffer
+                | OpaqueKind::CVoid
                 | OpaqueKind::OwnedStore(_)
                 | OpaqueKind::Mutex(_)
                 | OpaqueKind::MutexGuard(_)
@@ -706,6 +708,7 @@ impl<'a> Items<'a> {
                 | TyData::ArrayConst { .. }
                 | TyData::Slice(_)
                 | TyData::Adt { .. }
+                | TyData::RawPtr { .. }
                 | TyData::Managed(_)
                 | TyData::Desc(_)
                 | TyData::Opaque(_)
@@ -875,6 +878,10 @@ impl<'a> Items<'a> {
                     pointee,
                 })
             }
+            TyData::RawPtr { write, pointee } => {
+                let pointee = self.normalize_ty_depth(pointee, env_generics, types, depth + 1);
+                types.intern(TyData::RawPtr { write, pointee })
+            }
             TyData::Managed(inner) => {
                 let inner = self.normalize_ty_depth(inner, env_generics, types, depth + 1);
                 types.intern(TyData::Managed(inner))
@@ -921,7 +928,10 @@ impl<'a> Items<'a> {
                 }))
             }
             TyData::Opaque(
-                OpaqueKind::ByteBuffer | OpaqueKind::ForeignHandle | OpaqueKind::SyncCell(_),
+                OpaqueKind::ByteBuffer
+                | OpaqueKind::ForeignHandle
+                | OpaqueKind::CVoid
+                | OpaqueKind::SyncCell(_),
             ) => ty,
             TyData::Union(items) => {
                 let items = items
@@ -1521,6 +1531,28 @@ pub fn collect_program<'a>(
                     continue;
                 }
                 ast::ItemKind::Trait(tr) => {
+                    if let Some(repl) = legacy_trait_replacement(&tr.name) {
+                        diags.push(diag::error(
+                            diag::GENERIC_BOUND,
+                            item.span,
+                            format!(
+                                "legacy trait `{}` has been renamed; `{repl}` is a compiler-derived capability trait and cannot be declared",
+                                tr.name
+                            ),
+                        ));
+                        continue;
+                    }
+                    if is_reserved_capability_trait(&tr.name) {
+                        diags.push(diag::error(
+                            diag::GENERIC_BOUND,
+                            item.span,
+                            format!(
+                                "`{}` is a compiler-derived capability trait and cannot be declared",
+                                tr.name
+                            ),
+                        ));
+                        continue;
+                    }
                     trait_asts.push((mid, tr, item.span));
                     (
                         &tr.name,
@@ -2044,6 +2076,26 @@ fn resolve_trait_bound_args(
     (targs, assoc_bindings)
 }
 
+fn legacy_trait_replacement(name: &str) -> Option<&'static str> {
+    match name {
+        "Transfer" => Some("Send"),
+        "Sync" => Some("Share"),
+        _ => None,
+    }
+}
+
+fn is_reserved_capability_trait(name: &str) -> bool {
+    matches!(
+        name,
+        "Send" | "Share" | "Linear" | "StableAddr" | "SyncOnly"
+    )
+}
+
+fn is_builtin_marker_bound(name: &str) -> bool {
+    is_reserved_capability_trait(name)
+        || matches!(name, "Value" | "ClosedEnvironment" | "ThreadCallable")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_single_bound(
     b: &ast::TypeRef,
@@ -2071,20 +2123,15 @@ fn apply_single_bound(
         } else if args.is_empty() && path == &["SyncDrop"] {
             info.sync_drop = true;
         } else if args.is_empty()
-            && matches!(
-                path.as_slice(),
-                [s] if matches!(
-                    s.as_str(),
-                    "Value"
-                        | "ClosedEnvironment"
-                        | "Transfer"
-                        | "Share"
-                        | "Send"
-                        | "Sync"
-                        | "ThreadCallable"
-                )
-            )
+            && let [s] = path.as_slice()
+            && let Some(repl) = legacy_trait_replacement(s)
         {
+            diags.push(diag::error(
+                diag::GENERIC_BOUND,
+                b.span,
+                format!("legacy trait `{s}` has been renamed; use `{repl}` instead"),
+            ));
+        } else if args.is_empty() && matches!(path.as_slice(), [s] if is_builtin_marker_bound(s)) {
         } else if let Some(ItemRef::Trait(tr)) = lookup_item_in(modules, mod_by_path, mid, path) {
             let (trait_args, assoc_bindings) = resolve_trait_bound_args(
                 args,
@@ -2293,21 +2340,23 @@ fn apply_where_clause(
                     for b in &clause.bounds {
                         if let ast::TypeKind::Named { path, args } = &b.kind {
                             if args.is_empty()
+                                && let [s] = path.as_slice()
+                                && let Some(repl) = legacy_trait_replacement(s)
+                            {
+                                diags.push(diag::error(
+                                    diag::GENERIC_BOUND,
+                                    b.span,
+                                    format!(
+                                        "legacy trait `{s}` has been renamed; use `{repl}` instead"
+                                    ),
+                                ));
+                            } else if args.is_empty()
                                 && matches!(
                                     path.as_slice(),
                                     [s] if matches!(
                                         s.as_str(),
-                                        "Copy"
-                                            | "StoreElement"
-                                            | "SyncDrop"
-                                            | "Value"
-                                            | "ClosedEnvironment"
-                                            | "Transfer"
-                                            | "Share"
-                                            | "Send"
-                                            | "Sync"
-                                            | "ThreadCallable"
-                                    )
+                                        "Copy" | "StoreElement" | "SyncDrop"
+                                    ) || is_builtin_marker_bound(s)
                                 )
                             {
                             } else if let Some(ItemRef::Trait(tr)) =
@@ -2388,13 +2437,20 @@ fn collect_trait<'a>(
     for b in &tr.bounds {
         if let ast::TypeKind::Named { path, args } = &b.kind {
             if args.is_empty()
+                && let [s] = path.as_slice()
+                && let Some(repl) = legacy_trait_replacement(s)
+            {
+                diags.push(diag::error(
+                    diag::GENERIC_BOUND,
+                    b.span,
+                    format!("legacy trait `{s}` has been renamed; use `{repl}` instead"),
+                ));
+                continue;
+            } else if args.is_empty()
                 && matches!(
                     path.as_slice(),
-                    [s] if matches!(
-                        s.as_str(),
-                        "Copy" | "StoreElement" | "SyncDrop" | "Value" | "ClosedEnvironment"
-                            | "Transfer" | "Share" | "Send" | "Sync" | "ThreadCallable"
-                    )
+                    [s] if matches!(s.as_str(), "Copy" | "StoreElement" | "SyncDrop")
+                        || is_builtin_marker_bound(s)
                 )
             {
                 continue;
@@ -2573,6 +2629,7 @@ fn promote_to_managed(ty: Ty, types: &mut Types) -> Option<Ty> {
         | TyData::Array { .. }
         | TyData::Slice(_)
         | TyData::Ref { .. }
+        | TyData::RawPtr { .. }
         | TyData::Opaque(_)
         | TyData::ErrorUnion { .. }
         | TyData::FnPtr { .. }
@@ -3014,6 +3071,7 @@ fn protocol_state_domain<'a>(
         | TyData::ArrayConst { .. }
         | TyData::Slice(_)
         | TyData::Ref { .. }
+        | TyData::RawPtr { .. }
         | TyData::Managed(_)
         | TyData::Desc(_)
         | TyData::ErrorUnion { .. }
@@ -3571,13 +3629,26 @@ fn collect_fn<'a>(
 }
 
 fn is_c_abi_param(ty: Ty, types: &Types) -> bool {
-    matches!(
+    if matches!(
         types.data(ty),
         TyData::Int(_)
             | TyData::Float(_)
+            | TyData::RawPtr { .. }
             | TyData::Opaque(OpaqueKind::ForeignHandle | OpaqueKind::ForeignCallback { .. })
             | TyData::Error
-    )
+    ) {
+        return true;
+    }
+    if let TyData::Adt {
+        adt: AdtRef(0),
+        args,
+        ..
+    } = types.data(ty)
+        && args.len() == 1
+    {
+        return matches!(types.data(types.shallow(args[0])), TyData::RawPtr { .. });
+    }
+    false
 }
 
 fn is_c_abi_pod_pointee(ty: Ty, types: &Types, adts: &[AdtDecl], seen: &mut Vec<AdtRef>) -> bool {
@@ -3839,26 +3910,32 @@ fn collect_impl<'a>(
     if let Some(t) = &imp.trait_type
         && let ast::TypeKind::Named { path, .. } = &t.kind
         && let [trait_name] = path.as_slice()
-        && matches!(
-            trait_name.as_str(),
-            "Transfer"
-                | "Share"
-                | "Send"
-                | "Sync"
-                | "Copy"
-                | "SyncDrop"
-                | "ClosedEnvironment"
-                | "ThreadCallable"
-        )
     {
-        diags.push(diag::error(
-            diag::GENERIC_BOUND,
-            t.span,
-            format!(
-                "`{trait_name}` is a compiler-derived capability trait and cannot be explicitly implemented"
-            ),
-        ));
-        return;
+        if let Some(repl) = legacy_trait_replacement(trait_name) {
+            diags.push(diag::error(
+                diag::GENERIC_BOUND,
+                t.span,
+                format!(
+                    "legacy trait `{trait_name}` has been renamed; `{repl}` is a compiler-derived capability trait and cannot be explicitly implemented"
+                ),
+            ));
+            return;
+        }
+        if is_reserved_capability_trait(trait_name)
+            || matches!(
+                trait_name.as_str(),
+                "Copy" | "SyncDrop" | "ClosedEnvironment" | "ThreadCallable"
+            )
+        {
+            diags.push(diag::error(
+                diag::GENERIC_BOUND,
+                t.span,
+                format!(
+                    "`{trait_name}` is a compiler-derived capability trait and cannot be explicitly implemented"
+                ),
+            ));
+            return;
+        }
     }
     let is_drop = matches!(
         &imp.trait_type,
@@ -4052,6 +4129,7 @@ fn inherent_target_adt(ty: Ty, types: &Types) -> Option<AdtRef> {
             | TyData::ArrayConst { .. }
             | TyData::Slice(_)
             | TyData::Ref { .. }
+            | TyData::RawPtr { .. }
             | TyData::Managed(_)
             | TyData::Desc(_)
             | TyData::Opaque(_)
@@ -4082,6 +4160,7 @@ fn inherent_target_adt(ty: Ty, types: &Types) -> Option<AdtRef> {
         | TyData::ArrayConst { .. }
         | TyData::Slice(_)
         | TyData::Ref { .. }
+        | TyData::RawPtr { .. }
         | TyData::Managed(_)
         | TyData::Opaque(_)
         | TyData::ErrorUnion { .. }
@@ -4119,6 +4198,7 @@ fn inherent_targets_overlap(a: Ty, b: Ty, types: &Types) -> bool {
         | TyData::ArrayConst { .. }
         | TyData::Slice(_)
         | TyData::Ref { .. }
+        | TyData::RawPtr { .. }
         | TyData::Managed(_)
         | TyData::Opaque(_)
         | TyData::ErrorUnion { .. }
@@ -4150,6 +4230,7 @@ fn inherent_targets_overlap(a: Ty, b: Ty, types: &Types) -> bool {
         | TyData::ArrayConst { .. }
         | TyData::Slice(_)
         | TyData::Ref { .. }
+        | TyData::RawPtr { .. }
         | TyData::Managed(_)
         | TyData::Opaque(_)
         | TyData::ErrorUnion { .. }
@@ -4208,6 +4289,7 @@ fn inherent_target_label(ty: Ty, items: &Items<'_>, types: &Types) -> String {
         | TyData::ArrayConst { .. }
         | TyData::Slice(_)
         | TyData::Ref { .. }
+        | TyData::RawPtr { .. }
         | TyData::Managed(_)
         | TyData::Opaque(_)
         | TyData::ErrorUnion { .. }
@@ -4272,19 +4354,19 @@ fn collect_inherent_impl<'a>(
                             } else if args.is_empty() && path == &["SyncDrop"] {
                                 impl_generics[g_idx].sync_drop = true;
                             } else if args.is_empty()
-                                && matches!(
-                                    path.as_slice(),
-                                    [s] if matches!(
-                                        s.as_str(),
-                                        "Value"
-                                            | "ClosedEnvironment"
-                                            | "Transfer"
-                                            | "Share"
-                                            | "Send"
-                                            | "Sync"
-                                            | "ThreadCallable"
-                                    )
-                                )
+                                && let [s] = path.as_slice()
+                                && let Some(repl) = legacy_trait_replacement(s)
+                            {
+                                diags.push(diag::error(
+                                    diag::GENERIC_BOUND,
+                                    b.span,
+                                    format!(
+                                        "legacy trait `{s}` has been renamed; use `{repl}` instead"
+                                    ),
+                                ));
+                                continue;
+                            } else if args.is_empty()
+                                && matches!(path.as_slice(), [s] if is_builtin_marker_bound(s))
                             {
                                 continue;
                             } else if let Some(ItemRef::Trait(tr)) =
@@ -4381,6 +4463,7 @@ fn collect_inherent_impl<'a>(
         | TyData::ArrayConst { .. }
         | TyData::Slice(_)
         | TyData::Ref { .. }
+        | TyData::RawPtr { .. }
         | TyData::Managed(_)
         | TyData::Opaque(_)
         | TyData::ErrorUnion { .. }
@@ -5089,6 +5172,10 @@ fn qualify_self_assoc(
                 pointee,
             })
         }
+        TyData::RawPtr { write, pointee } => {
+            let pointee = qualify_self_assoc(pointee, self_ty, trait_ref, local_assoc_types, types);
+            types.intern(TyData::RawPtr { write, pointee })
+        }
         TyData::Managed(inner) => {
             let inner = qualify_self_assoc(inner, self_ty, trait_ref, local_assoc_types, types);
             types.intern(TyData::Managed(inner))
@@ -5195,6 +5282,13 @@ fn resolve_type_with_lifetimes(
                         ));
                     }
                     return Ok(types.intern(TyData::Param(i as u32)));
+                }
+                if name == "c_void" {
+                    return Err(diag::error(
+                        diag::TYPE_MISMATCH,
+                        t.span,
+                        "`c_void` cannot be used by value; use a raw pointer such as `c_void^&` or `c_void~&`",
+                    ));
                 }
                 if let Some(s) = scalar_type(name) {
                     if !args.is_empty() {
@@ -5660,7 +5754,31 @@ fn resolve_type_with_lifetimes(
             }))
         }
         ast::TypeKind::ScopePtr { .. } => Err(diag::unsupported("scope pointer types", t.span)),
-        ast::TypeKind::RawPtr { .. } => Err(diag::unsupported("raw pointer types", t.span)),
+        ast::TypeKind::RawPtr { write, ty } => {
+            let pointee = if let ast::TypeKind::Named { path, args } = &ty.kind
+                && path.as_slice() == ["c_void"]
+                && args.is_empty()
+            {
+                types.intern(TyData::Opaque(OpaqueKind::CVoid))
+            } else {
+                resolve_type_with_lifetimes(
+                    ty,
+                    from,
+                    generics,
+                    lifetimes,
+                    modules,
+                    mod_by_path,
+                    adt_kinds,
+                    self_ty,
+                    None,
+                    types,
+                )?
+            };
+            Ok(types.intern(TyData::RawPtr {
+                write: *write,
+                pointee,
+            }))
+        }
         ast::TypeKind::Function {
             params,
             result,

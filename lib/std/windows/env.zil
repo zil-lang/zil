@@ -6,24 +6,24 @@ import std.io
 import std.store
 import std.utf8
 
-extern "C" fn GetEnvironmentVariableW(name: &u8, buf: &mut u8, size: u32) -> u32
+extern "C" fn GetEnvironmentVariableW(name: u8^, buf: u8~, size: u32) -> u32
 contract { provides(noescape(name), noescape(buf)); effects(ffi); };
-extern "C" fn GetCurrentDirectoryW(size: u32, buf: &mut u8) -> u32
+extern "C" fn GetCurrentDirectoryW(size: u32, buf: u8~) -> u32
 contract { provides(noescape(buf)); effects(ffi); };
 extern "C" fn GetCommandLineW() -> c_handle;
 extern "C" fn GetLastError() -> u32;
 extern "C" fn wcslen(s: c_handle) -> usize;
-extern "C" fn memcpy(dst: &mut u8, src: c_handle, n: usize) -> c_handle
+extern "C" fn memcpy(dst: u8~, src: c_handle, n: usize) -> c_handle
 contract { provides(noescape(dst)); effects(ffi); };
 extern "C" fn _exit(code: i32);
 
-fn push_u16_le(buf: ByteBuffer, unit: i32) -> io.Error!void {
+fn push_u16_le(buf: ByteBuffer, unit: i32) -> void!io.Error {
     if !bytes_push(buf, u8(unit % 256)) { return io.Error.InvalidResult }
     if !bytes_push(buf, u8(unit / 256)) { return io.Error.InvalidResult }
     return ()
 }
 
-fn utf8_to_utf16_nul(src: &[u8]) -> io.Error!ByteBuffer contract { result(create) } {
+fn utf8_to_utf16_nul(src: [u8]^) -> ByteBuffer!io.Error contract { result(create) } {
     if src.len() == 0 || src.len() > 4611686018427387900 { return io.Error.InvalidPath }
     let encoded = bytes_new()
     if !bytes_reserve(encoded, (src.len() + 1) * 2) { return io.Error.Allocation }
@@ -32,24 +32,24 @@ fn utf8_to_utf16_nul(src: &[u8]) -> io.Error!ByteBuffer contract { result(create
         let s = utf8.decode(src, at)
         if s.status != 1 || s.value == 0 { return io.Error.InvalidPath }
         if s.value < 65536 {
-            push_u16_le(encoded, s.value)?
+            push_u16_le(encoded, s.value)!
         } else {
             let adj = s.value - 65536
-            push_u16_le(encoded, 55296 + (adj / 1024))?
-            push_u16_le(encoded, 56320 + (adj % 1024))?
+            push_u16_le(encoded, 55296 + (adj / 1024))!
+            push_u16_le(encoded, 56320 + (adj % 1024))!
         }
         at = s.next
     }
-    push_u16_le(encoded, 0)?
+    push_u16_le(encoded, 0)!
     return give encoded
 }
 
-fn read_u16_le(view: &[u8], unit_idx: i64) -> i32 {
+fn read_u16_le(view: [u8]^, unit_idx: i64) -> i32 {
     let off = unit_idx * 2
     return i32(view[off]) + i32(view[off + 1]) * 256
 }
 
-fn utf16le_to_utf8(wbytes: &[u8], units: i64) -> io.Error!ByteBuffer contract { result(create) } {
+fn utf16le_to_utf8(wbytes: [u8]^, units: i64) -> ByteBuffer!io.Error contract { result(create) } {
     if units < 0 || units * 2 > wbytes.len() { return io.Error.InvalidResult }
     let out = bytes_new()
     if units > 0 {
@@ -71,7 +71,7 @@ fn utf16le_to_utf8(wbytes: &[u8], units: i64) -> io.Error!ByteBuffer contract { 
         } else {
             i += 1
         }
-        let width = utf8.encode(scalar, &mut enc[..])
+        let width = utf8.encode(scalar, enc[..]~)
         if width <= 0 { return io.Error.InvalidResult }
         var k: i64 = 0
         while k < width {
@@ -82,7 +82,7 @@ fn utf16le_to_utf8(wbytes: &[u8], units: i64) -> io.Error!ByteBuffer contract { 
     return give out
 }
 
-fn alloc_zero_bytes(n: i64) -> io.Error!ByteBuffer contract { result(create) } {
+fn alloc_zero_bytes(n: i64) -> ByteBuffer!io.Error contract { result(create) } {
     let buf = bytes_new()
     if n > 0 {
         if !bytes_reserve(buf, n) { return io.Error.Allocation }
@@ -95,20 +95,20 @@ fn alloc_zero_bytes(n: i64) -> io.Error!ByteBuffer contract { result(create) } {
     return give buf
 }
 
-fn query_env_into(wname: &[u8], dst: ByteBuffer, cap_units: u32) -> u32 {
+fn query_env_into(wname: [u8]^, dst: ByteBuffer, cap_units: u32) -> u32 {
     let view = bytes_view_mut(dst)
     var written: u32 = 0u32
-    unsafe { written = GetEnvironmentVariableW(&wname[0], &mut view[0], cap_units) }
+    unsafe { written = GetEnvironmentVariableW(wname[0]^, view[0]~, cap_units) }
     return written
 }
 
-fn get_env_utf8(name: &[u8]) -> io.Error!Option<Managed<ByteBuffer>> {
-    let wname = utf8_to_utf16_nul(name)?
+fn get_env_utf8(name: [u8]^) -> Option<Managed<ByteBuffer>>!io.Error {
+    let wname = utf8_to_utf16_nul(name)!
     var probe: [u8; 2] = [0u8, 0u8]
     var needed: u32 = 0u32
     var err: u32 = 0u32
     unsafe {
-        needed = GetEnvironmentVariableW(&bytes_view(wname)[0], &mut probe[0], 0u32)
+        needed = GetEnvironmentVariableW(bytes_view(wname)[0]^, probe[0]~, 0u32)
         if needed == 0u32 { err = GetLastError() }
     }
     if needed == 0u32 {
@@ -124,7 +124,7 @@ fn get_env_utf8(name: &[u8]) -> io.Error!Option<Managed<ByteBuffer>> {
     var attempts: i32 = 0
     while attempts < 8 {
         let cap_bytes = i64(cap) * 2
-        let wbuf = alloc_zero_bytes(cap_bytes)?
+        let wbuf = alloc_zero_bytes(cap_bytes)!
         let written = query_env_into(bytes_view(wname), wbuf, cap)
         if written == 0u32 {
             var err2: u32 = 0u32
@@ -137,7 +137,7 @@ fn get_env_utf8(name: &[u8]) -> io.Error!Option<Managed<ByteBuffer>> {
             return io.Error.Read
         }
         if written < cap {
-            let decoded = utf16le_to_utf8(bytes_view(wbuf), i64(written))?
+            let decoded = utf16le_to_utf8(bytes_view(wbuf), i64(written))!
             return Option::<Managed<ByteBuffer>>.Some(give decoded)
         }
         cap = written
@@ -149,7 +149,7 @@ fn get_env_utf8(name: &[u8]) -> io.Error!Option<Managed<ByteBuffer>> {
 // Looks up an environment variable by UTF-8 name via Win32 GetEnvironmentVariableW,
 // returning an owned UTF-8 ByteBuffer copy if present, or Option.None() if unset,
 // empty name, containing embedded NUL, or invalid UTF-8.
-pub fn get(name: &[u8]) -> Option<Managed<ByteBuffer>> {
+pub fn get(name: [u8]^) -> Option<Managed<ByteBuffer>> {
     match get_env_utf8(name) {
         .err(_) => { return Option::<Managed<ByteBuffer>>.None() },
         .ok(opt) => { return opt }
@@ -159,20 +159,20 @@ pub fn get(name: &[u8]) -> Option<Managed<ByteBuffer>> {
 fn query_cwd_into(dst: ByteBuffer, cap_units: u32) -> u32 {
     let view = bytes_view_mut(dst)
     var written: u32 = 0u32
-    unsafe { written = GetCurrentDirectoryW(cap_units, &mut view[0]) }
+    unsafe { written = GetCurrentDirectoryW(cap_units, view[0]~) }
     return written
 }
 
 // Returns the current working directory as a UTF-8 ByteBuffer via Win32 GetCurrentDirectoryW.
-pub fn current_dir() -> io.Error!ByteBuffer contract { result(create) } {
+pub fn current_dir() -> ByteBuffer!io.Error contract { result(create) } {
     var probe: [u8; 2] = [0u8, 0u8]
     var needed: u32 = 0u32
-    unsafe { needed = GetCurrentDirectoryW(0u32, &mut probe[0]) }
+    unsafe { needed = GetCurrentDirectoryW(0u32, probe[0]~) }
     if needed == 0u32 { return io.Error.Read }
     var cap = needed
     var attempts: i32 = 0
     while attempts < 8 {
-        let wbuf = alloc_zero_bytes(i64(cap) * 2)?
+        let wbuf = alloc_zero_bytes(i64(cap) * 2)!
         let written = query_cwd_into(wbuf, cap)
         if written == 0u32 { return io.Error.Read }
         if written < cap {
@@ -186,10 +186,10 @@ pub fn current_dir() -> io.Error!ByteBuffer contract { result(create) } {
 
 fn copy_wide_from_c(dst: ByteBuffer, src: c_handle, n_bytes: usize) {
     let view = bytes_view_mut(dst)
-    unsafe { memcpy(&mut view[0], src, n_bytes) }
+    unsafe { memcpy(view[0]~, src, n_bytes) }
 }
 
-fn get_cmdline_utf8() -> io.Error!ByteBuffer contract { result(create) } {
+fn get_cmdline_utf8() -> ByteBuffer!io.Error contract { result(create) } {
     var ptr = c_null()
     unsafe { ptr = GetCommandLineW() }
     if ptr == c_null() {
@@ -205,7 +205,7 @@ fn get_cmdline_utf8() -> io.Error!ByteBuffer contract { result(create) } {
         return give empty
     }
     let byte_len = units * 2
-    let wbuf = alloc_zero_bytes(byte_len)?
+    let wbuf = alloc_zero_bytes(byte_len)!
     copy_wide_from_c(wbuf, ptr, usize(byte_len))
     return utf16le_to_utf8(bytes_view(wbuf), units)
 }
@@ -216,7 +216,7 @@ fn is_cmd_ws(b: u8) -> bool {
 
 // Parses a Windows UTF-8 command line (decoded losslessly from GetCommandLineW)
 // using Microsoft's documented CommandLineToArgvW / MSVC CRT argv parsing rules.
-fn parse_win32_cmdline(cmd: &[u8]) -> io.Error!Store<Managed<ByteBuffer>> contract { result(create) } {
+fn parse_win32_cmdline(cmd: [u8]^) -> Store<Managed<ByteBuffer>>!io.Error contract { result(create) } {
     let items: Store<Managed<ByteBuffer>> = store_new()
     var at: i64 = 0
     while at < cmd.len() && is_cmd_ws(cmd[at]) { at += 1 }
@@ -296,8 +296,8 @@ fn parse_win32_cmdline(cmd: &[u8]) -> io.Error!Store<Managed<ByteBuffer>> contra
 
 // Collects all process command-line arguments (argv[0..argc]) as lossless UTF-8
 // decoded from Win32 GetCommandLineW().
-pub fn args() -> io.Error!Store<Managed<ByteBuffer>> contract { result(create) } {
-    let cmd = get_cmdline_utf8()?
+pub fn args() -> Store<Managed<ByteBuffer>>!io.Error contract { result(create) } {
+    let cmd = get_cmdline_utf8()!
     return parse_win32_cmdline(bytes_view(cmd))
 }
 
@@ -316,7 +316,7 @@ pub fn arg(index: i64) -> Option<Managed<ByteBuffer>> {
         .err(_) => { return Option::<Managed<ByteBuffer>>.None() },
         .ok(items) => {
             if index >= store_len(items) { return Option::<Managed<ByteBuffer>>.None() }
-            let src = bytes_view(*store_at(items, index))
+            let src = bytes_view(store_at(items, index).*)
             let out = bytes_new()
             if src.len() > 0 {
                 if !bytes_reserve(out, src.len()) { return Option::<Managed<ByteBuffer>>.None() }

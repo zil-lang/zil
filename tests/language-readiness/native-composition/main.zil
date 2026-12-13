@@ -12,31 +12,31 @@ extern "C" fn registration_phase_complete()->i32 contract{effects(ffi);};
 resource Mark {code:i32}
 impl Drop for Mark {fn drop(self:Self){unsafe{async_note(.code);}}}
 
-fn close_once<F:FnMut(i32)->i32 + ClosedEnvironment>(r:&mut AsyncRegistration<F>)->std.task.Poll<()> contract{requires(state(r,Closing,Closed));provides(on_pending(state(r,Closing)),on_ready(state(r,Closed)));} {
+fn close_once<F:FnMut(i32)->i32 + ClosedEnvironment>(r:AsyncRegistration<F>~)->std.task.Poll<()> contract{requires(state(r,Closing,Closed));provides(on_pending(state(r,Closing)),on_ready(state(r,Closed)));} {
     return async_registration_poll_close(r)
 }
 
-fn worker(input:&i32)->i32 {
-    let first=*input;
+fn worker(input:i32^)->i32 {
+    let first=input.*;
     task_yield();
-    return first+*input;
+    return first+input.*;
 }
-fn start<life a>(input:&'a i32)->TaskCreateError!Task<i32> contract{result(create)} {
+fn start<@a>(input:i32^a)->Task<i32>!TaskCreateError contract{result(create)} {
     return task_create(worker,input);
 }
 
-fn main()->TaskPollState!i32 {
+fn main()->i32!TaskPollState {
     let value=model.bump(36);
     let number=model.number(value);
-    let selected=rules.get::<model.Number>(&number);
+    let selected=rules.get::<model.Number>(number^);
     let mark=Mark{code:37};
     var count=selected;
     let callback=move(event:i32)->i32=>{count+=1;return event+count+mark.code-37};
     unsafe {
         var owner=c_register_async(async_register,async_request,async_drain,callback);
-        async_registration_request_close(&mut owner);
+        async_registration_request_close(owner~);
         loop {
-            match close_once(&mut owner) {
+            match close_once(owner~) {
                 std.task.Poll.Pending()=>{async_seen(0);registration_phase_pump();continue;},
                 std.task.Poll.Ready(_)=>{async_seen(17);break;}
             }
@@ -45,18 +45,18 @@ fn main()->TaskPollState!i32 {
         if registration_phase_complete()!=0{return 98;}
     }
     let input=selected-16;
-    match start(&input) {
+    match start(input^) {
         .ok(created)=>{
             var task=give created;
-            match task_poll(&mut task)? {
+            match task_poll(task~)! {
                 Poll.Pending()=>{},
                 Poll.Ready(_)=>{return 91;}
             }
-            match task_poll(&mut task)? {
+            match task_poll(task~)! {
                 Poll.Pending()=>{return 92;},
                 Poll.Ready(result)=>{if result!=42{return 93;}}
             }
-            match task_poll_close(&mut task) {
+            match task_poll_close(task~) {
                 Poll.Pending()=>{return 94;},
                 Poll.Ready(_)=>{}
             }

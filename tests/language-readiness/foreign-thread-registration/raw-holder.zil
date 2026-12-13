@@ -17,14 +17,14 @@ fn main()->i32 {
             async_registration_finish_destroy(give owner);
             return raw_failure_complete()
         }
-        async_registration_request_close(&mut owner);
-        match async_registration_poll_close(&mut owner) {
+        async_registration_request_close(owner~);
+        match async_registration_poll_close(owner~) {
             std.task.Poll.Ready(_)=>{async_registration_finish_destroy(give owner);return 10;},
             std.task.Poll.Pending()=>{}
         }
         raw_release();
         loop {
-            match async_registration_poll_close(&mut owner) {
+            match async_registration_poll_close(owner~) {
                 std.task.Poll.Pending()=>{continue;},
                 std.task.Poll.Ready(_)=>{break;}
             }

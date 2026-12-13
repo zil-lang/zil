@@ -1,24 +1,24 @@
 enum Problem{Missing}
-enum Choice<life a>{Empty,Value(&'a i32)}
-fn make<life a>(pointer:&'a i32,tag:i32)->Problem!Choice<'a>{
+enum Choice<@a>{Empty,Value(i32^a)}
+fn make<@a>(pointer:i32^a,tag:i32)->Choice<@a>!Problem{
  if tag<0{return Problem.Missing()}
- if tag==0{return Choice::<'a>.Empty()}
- return Choice::<'a>.Value(pointer)
+ if tag==0{return Choice::<@a>.Empty()}
+ return Choice::<@a>.Value(pointer)
 }
-fn relay<life a>(value:Problem!Choice<'a>)->Problem!Choice<'a>{return value}
-fn empty_error<life a>(pointer:&'a i32)->Problem!Choice<'a>{return Problem.Missing()}
-fn read<life a>(pointer:&'a i32,tag:i32)->Problem!i32{
- let local=relay(make(pointer,tag))?
+fn relay<@a>(value:Choice<@a>!Problem)->Choice<@a>!Problem{return value}
+fn empty_error<@a>(pointer:i32^a)->Choice<@a>!Problem{return Problem.Missing()}
+fn read<@a>(pointer:i32^a,tag:i32)->i32!Problem{
+ let local=relay(make(pointer,tag))!
  match local{
   Choice.Empty()=>{return 3},
-  Choice.Value(value)=>{return *value}
+  Choice.Value(value)=>{return value.*}
  }
 }
-fn main()->Problem!i32{
+fn main()->i32!Problem{
  let number=17
  var spare=1
- let vacant=empty_error(&spare)
+ let vacant=empty_error(spare^)
  spare=9
- let answer=read(&number,1)?
+ let answer=read(number^,1)!
  return answer+spare-26
 }

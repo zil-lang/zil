@@ -1,2 +1,2 @@
 import state
-fn main()->state.State!i32 { return state.error() }
+fn main()->i32!state.State { return state.error() }

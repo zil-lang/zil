@@ -41,14 +41,14 @@ fn finish(window: Window) -> i32 {
     io.emit(10)
     return 0
 }
-pub fn run() -> events.Fault!i32 {
+pub fn run() -> i32!events.Fault {
     var app = relay(create())
     app = render(app)
     for i in 0..128 {
         let code = io.read()
         if code < 0 || code == 113 { return finish(app) }
         if code == 10 || code == 13 || code == 32 { continue }
-        let command = events.decode(code)?
+        let command = events.decode(code)!
         let state = app.model
         if command == 43 && state.count < 50 { state.count += 1; state.dirty = true }
         if command == 45 && state.count > -50 { state.count -= 1; state.dirty = true }
@@ -69,7 +69,7 @@ pub fn run() -> events.Fault!i32 {
         }
         if command == 102 {
             // Preparation fails before old-surface cleanup.
-            app.surface = Surface { width: 80 + events.prepare(command, 102)? }
+            app.surface = Surface { width: 80 + events.prepare(command, 102)! }
         }
         // The sibling Model description stays valid across Surface changes.
         app = render(app)

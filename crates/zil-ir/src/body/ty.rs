@@ -76,15 +76,34 @@ pub enum SyncCellKind {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum OpaqueTy {
     ByteBuffer,
-    OwnedStore { element: TyId },
-    Mutex { payload: TyId },
-    MutexGuard { payload: TyId, region: Region },
-    Registration { environment: TyId },
-    AsyncRegistration { environment: TyId },
-    Task { result: TyId, context: Option<TyId> },
+    OwnedStore {
+        element: TyId,
+    },
+    Mutex {
+        payload: TyId,
+    },
+    MutexGuard {
+        payload: TyId,
+        region: Region,
+    },
+    Registration {
+        environment: TyId,
+    },
+    AsyncRegistration {
+        environment: TyId,
+    },
+    Task {
+        result: TyId,
+        context: Option<TyId>,
+    },
     ForeignHandle,
     CWideString,
-    ForeignCallback { params: Vec<TyId>, result: TyId },
+    /// Opaque C void target (`c_void`), valid only behind `RawPtr` (`c_void^&` / `c_void~&`).
+    CVoid,
+    ForeignCallback {
+        params: Vec<TyId>,
+        result: TyId,
+    },
     SyncCell(SyncCellKind),
 }
 
@@ -107,10 +126,15 @@ pub enum TyKind {
     },
     /// Unsized; only legal as the pointee of an address.
     Slice(TyId),
-    /// `Address<m, T>`: a continuous address window.
+    /// `T^` / `T~`: safe borrowed pointer with region provenance.
     Ref {
         region: Region,
         mutability: Mutability,
+        pointee: TyId,
+    },
+    /// `T^&` / `T~&`: non-null copyable raw pointer (`zil_scope.md §4.4`).
+    RawPtr {
+        write: bool,
         pointee: TyId,
     },
     /// The unique responsibility carrier of a resource payload.
@@ -374,6 +398,7 @@ impl TyTable {
             | TyKind::Array { .. }
             | TyKind::Slice(_)
             | TyKind::Ref { .. }
+            | TyKind::RawPtr { .. }
             | TyKind::Managed(_)
             | TyKind::Desc(_)
             | TyKind::ErrorUnion { .. }
@@ -460,6 +485,7 @@ impl TyTable {
             | TyKind::Array { .. }
             | TyKind::Slice(_)
             | TyKind::Ref { .. }
+            | TyKind::RawPtr { .. }
             | TyKind::Managed(_)
             | TyKind::Desc(_)
             | TyKind::Dyn { .. }
@@ -535,6 +561,7 @@ impl TyTable {
             | TyKind::Int(_)
             | TyKind::Float(_)
             | TyKind::Desc(_)
+            | TyKind::RawPtr { .. }
             | TyKind::FnPtr { .. } => ValueClass::Copy,
             TyKind::Ref {
                 mutability: Mutability::Shared,
@@ -603,6 +630,7 @@ impl TyTable {
                 | OpaqueTy::ForeignCallback { .. } => ValueClass::Copy,
                 OpaqueTy::MutexGuard { .. } => ValueClass::Affine,
                 OpaqueTy::ByteBuffer
+                | OpaqueTy::CVoid
                 | OpaqueTy::OwnedStore { .. }
                 | OpaqueTy::Mutex { .. }
                 | OpaqueTy::Registration { .. }
@@ -641,6 +669,7 @@ impl TyTable {
             | TyKind::Float(_)
             | TyKind::FnPtr { .. }
             | TyKind::Desc(_)
+            | TyKind::RawPtr { .. }
             | TyKind::Ref { .. } => false,
             TyKind::Managed(_)
             | TyKind::OwnedDyn { .. }
@@ -716,6 +745,7 @@ impl TyTable {
             | TyKind::Never
             | TyKind::Int(_)
             | TyKind::Float(_)
+            | TyKind::RawPtr { .. }
             | TyKind::FnPtr { .. } => false,
             TyKind::OwnedDyn { context, .. } => {
                 context.is_some_and(|c| self.holds_address_in(c, visiting))
@@ -786,6 +816,7 @@ impl TyTable {
             | TyKind::Never
             | TyKind::Int(_)
             | TyKind::Float(_)
+            | TyKind::RawPtr { .. }
             | TyKind::FnPtr { .. } => false,
             TyKind::OwnedDyn { context, .. } => {
                 context.is_some_and(|c| self.may_store_address_in(c, visiting))
@@ -872,6 +903,7 @@ impl TyTable {
             | TyKind::Never
             | TyKind::Int(_)
             | TyKind::Float(_)
+            | TyKind::RawPtr { .. }
             | TyKind::FnPtr { .. } => false,
             TyKind::Ref {
                 mutability: Mutability::Exclusive,
@@ -957,6 +989,7 @@ impl TyTable {
                 self.collect_regions_in(*pointee, out, visiting);
             }
             TyKind::Ref { pointee, .. }
+            | TyKind::RawPtr { pointee, .. }
             | TyKind::Array {
                 element: pointee, ..
             }
@@ -1093,7 +1126,8 @@ impl TyTable {
                 resolve_region(*region) == Region::Static
                     || self.walk_has_unannotated_ref(*pointee, type_env, region_env, visiting)
             }
-            TyKind::Array {
+            TyKind::RawPtr { pointee, .. }
+            | TyKind::Array {
                 element: pointee, ..
             }
             | TyKind::Slice(pointee)
@@ -1218,6 +1252,16 @@ impl TyTable {
                     ..
                 },
             ) => ma == mb && self.same_erased_region(*pa, *pb),
+            (
+                TyKind::RawPtr {
+                    write: wa,
+                    pointee: pa,
+                },
+                TyKind::RawPtr {
+                    write: wb,
+                    pointee: pb,
+                },
+            ) => wa == wb && self.same_erased_region(*pa, *pb),
             (
                 TyKind::Adt {
                     adt: aa,
@@ -1352,6 +1396,20 @@ impl TyTable {
                 }
                 None
             }
+            TyKind::RawPtr { write, pointee } => {
+                for (i, k) in self.kinds.iter().enumerate() {
+                    if let TyKind::RawPtr {
+                        write: w,
+                        pointee: p,
+                    } = k
+                        && *w == *write
+                        && self.same_erased_region(*p, *pointee)
+                    {
+                        return Some(TyId::from_index(i));
+                    }
+                }
+                None
+            }
             TyKind::Tuple(items) => {
                 for (i, k) in self.kinds.iter().enumerate() {
                     if let TyKind::Tuple(other) = k
@@ -1461,6 +1519,10 @@ pub fn map_kind(
             mutability,
             pointee: ty(pointee),
         },
+        TyKind::RawPtr { write, pointee } => TyKind::RawPtr {
+            write,
+            pointee: ty(pointee),
+        },
         TyKind::Managed(p) => TyKind::Managed(ty(p)),
         TyKind::Desc(p) => TyKind::Desc(ty(p)),
         TyKind::ErrorUnion { ok, err } => TyKind::ErrorUnion {
@@ -1475,6 +1537,7 @@ pub fn map_kind(
             OpaqueTy::ByteBuffer => OpaqueTy::ByteBuffer,
             OpaqueTy::ForeignHandle => OpaqueTy::ForeignHandle,
             OpaqueTy::CWideString => OpaqueTy::CWideString,
+            OpaqueTy::CVoid => OpaqueTy::CVoid,
             OpaqueTy::SyncCell(k) => OpaqueTy::SyncCell(k),
             OpaqueTy::OwnedStore { element } => OpaqueTy::OwnedStore {
                 element: ty(element),
@@ -1512,6 +1575,7 @@ fn opaque_contents(o: &OpaqueTy) -> Option<Vec<TyId>> {
     match o {
         OpaqueTy::ByteBuffer
         | OpaqueTy::ForeignHandle
+        | OpaqueTy::CVoid
         | OpaqueTy::ForeignCallback { .. }
         | OpaqueTy::SyncCell(_) => Some(Vec::new()),
         OpaqueTy::OwnedStore { element } => Some(vec![*element]),

@@ -146,3 +146,144 @@ pub(crate) fn check_dyn_impls(module: &Module) -> Result<(), CheckError> {
         .map_err(|(fid, reason)| fail(fid, reason))?;
     Ok(())
 }
+
+/// Independently verifies that every raw-pointer dereference (`DerefBase::RawRead` /
+/// `DerefBase::RawWrite`), pointer offset (`Rvalue::PtrAdd`), and unsafe pointer
+/// conversion (`ptr_cast_requires_unsafe == Some(true)`) occurs inside a balanced
+/// `UnsafeEnter`/`UnsafeExit` region (`zil_scope.md §4.4`).
+pub(crate) fn check_unsafe_raw_pointer_ops(module: &Module) -> Result<(), CheckError> {
+    use zil_ir::body::{
+        DerefBase, InstructionKind, Operand, Rvalue, Terminator, ptr_cast_requires_unsafe,
+        type_place,
+    };
+    let tys = &module.tys;
+    let fail = |f: FnId, reason: &'static str| CheckError {
+        function: f,
+        kind: CheckErrorKind::CertificateShape(reason),
+    };
+    for (fi, func) in module.functions.iter().enumerate() {
+        let fid = FnId::from_index(fi);
+        let body = &func.body;
+        if body.blocks.is_empty() {
+            continue;
+        }
+        let cx = body.cx(tys);
+        let mut entry_depth: Vec<Option<u32>> = vec![None; body.blocks.len()];
+        entry_depth[0] = Some(0);
+        let mut worklist = vec![0usize];
+        while let Some(bi) = worklist.pop() {
+            let mut depth = entry_depth[bi].unwrap_or(0);
+            let block = &body.blocks[bi];
+            for inst in &block.instructions {
+                match &inst.kind {
+                    InstructionKind::UnsafeEnter => {
+                        depth = depth
+                            .checked_add(1)
+                            .ok_or_else(|| fail(fid, "unsafe block nesting overflow"))?;
+                    }
+                    InstructionKind::UnsafeExit => {
+                        depth = depth
+                            .checked_sub(1)
+                            .ok_or_else(|| fail(fid, "unmatched UnsafeExit instruction"))?;
+                    }
+                    InstructionKind::Assign { .. }
+                    | InstructionKind::Drop { .. }
+                    | InstructionKind::Replace { .. }
+                    | InstructionKind::StorageLive(_)
+                    | InstructionKind::StorageDead(_)
+                    | InstructionKind::ScopeEnter(_)
+                    | InstructionKind::ScopeExit { .. }
+                    | InstructionKind::RegisterDefer { .. } => {}
+                }
+                for acc in inst.kind.accesses() {
+                    if let Ok(typing) = type_place(&acc.place, &cx)
+                        && (typing.derefs.contains(&DerefBase::RawRead)
+                            || typing.derefs.contains(&DerefBase::RawWrite))
+                        && depth == 0
+                    {
+                        return Err(fail(
+                            fid,
+                            "raw pointer dereference requires an `unsafe` block",
+                        ));
+                    }
+                }
+                if let InstructionKind::Assign { value, .. } = &inst.kind {
+                    match value {
+                        Rvalue::PtrAdd { .. } if depth == 0 => {
+                            return Err(fail(fid, "raw pointer offset requires an `unsafe` block"));
+                        }
+                        Rvalue::PtrCast { operand, to } if depth == 0 => {
+                            let from = match operand {
+                                Operand::Copy(p) | Operand::Move(p) => {
+                                    type_place(p, &cx).ok().map(|t| t.ty())
+                                }
+                                Operand::Const(_) | Operand::Pooled(_) => None,
+                            };
+                            if let Some(from_ty) = from
+                                && ptr_cast_requires_unsafe(tys, from_ty, *to) == Some(true)
+                            {
+                                return Err(fail(
+                                    fid,
+                                    "unsafe raw pointer conversion requires an `unsafe` block",
+                                ));
+                            }
+                        }
+                        Rvalue::Use(_)
+                        | Rvalue::Ref { .. }
+                        | Rvalue::SliceRef { .. }
+                        | Rvalue::AddrOf { .. }
+                        | Rvalue::PtrCast { .. }
+                        | Rvalue::PtrAdd { .. }
+                        | Rvalue::Describe { .. }
+                        | Rvalue::Aggregate { .. }
+                        | Rvalue::ErrorUnion { .. }
+                        | Rvalue::Unary { .. }
+                        | Rvalue::Binary { .. }
+                        | Rvalue::Convert { .. }
+                        | Rvalue::Discriminant(_)
+                        | Rvalue::ErrorArm(_)
+                        | Rvalue::Len(_)
+                        | Rvalue::FnRef(_)
+                        | Rvalue::ForeignFnRef(_)
+                        | Rvalue::StaticUtf(_) => {}
+                    }
+                }
+            }
+            for acc in block.terminator.accesses() {
+                if let Ok(typing) = type_place(&acc.place, &cx)
+                    && (typing.derefs.contains(&DerefBase::RawRead)
+                        || typing.derefs.contains(&DerefBase::RawWrite))
+                    && depth == 0
+                {
+                    return Err(fail(
+                        fid,
+                        "raw pointer dereference requires an `unsafe` block",
+                    ));
+                }
+            }
+            if matches!(block.terminator, Terminator::Return { .. }) && depth != 0 {
+                return Err(fail(fid, "unbalanced `unsafe` block at function return"));
+            }
+            for (_, target) in block.terminator.edges() {
+                let ti = target.index();
+                if ti >= body.blocks.len() {
+                    continue;
+                }
+                match entry_depth[ti] {
+                    None => {
+                        entry_depth[ti] = Some(depth);
+                        worklist.push(ti);
+                    }
+                    Some(prev) if prev != depth => {
+                        return Err(fail(
+                            fid,
+                            "mismatched `unsafe` depth across control-flow join",
+                        ));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+    Ok(())
+}

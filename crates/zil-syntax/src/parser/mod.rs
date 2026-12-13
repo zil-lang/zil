@@ -425,13 +425,13 @@ mod tests {
     #[test]
     fn receivers_records_and_function_types() {
         ok(
-            "struct Point { x: i32, y: i32 }\nimpl Point(self: &Self) { fn sum() -> i32 => .x + .y\n fn shift(self: &mut Self, n: i32) { .x += n } }\ntrait Read { fn get(self: &Self) -> i32; }\nimpl Read for Point { fn get() -> i32 => .x }\ntype F = (fn(i32) -> E!i32)?\nfn pair() -> Point => ({x: 1, y: 2})",
+            "struct Point { x: i32, y: i32 }\nimpl Point(self: Self^) { fn sum() -> i32 => .x + .y\n fn shift(self: Self~, n: i32) { .x += n } }\ntrait Read { fn get(self: Self^) -> i32; }\nimpl Read for Point { fn get() -> i32 => .x }\ntype F = (fn(i32) -> i32!E)?\nfn pair() -> Point => ({x: 1, y: 2})",
         );
     }
     #[test]
     fn trait_equations_keep_full_typed_rhs_outside_formal_actuals() {
         let module = ok(
-            "trait A<T>{type Item;const COUNT:usize;}fn use_bound<X:A<i32,Item=&i32,const COUNT:usize=(8usize >> 1usize)+2usize>>(){}",
+            "trait A<T>{type Item;const COUNT:usize;}fn use_bound<X:A<i32,Item=i32^,const COUNT:usize=(8usize >> 1usize)+2usize>>(){}",
         );
         let ItemKind::Function(function) = &module.items[1].kind else {
             panic!("function");
@@ -468,7 +468,7 @@ mod tests {
     #[test]
     fn closures_pipelines_and_compile_time_forms() {
         ok(
-            "#[cfg(true)]\nfn f<T, #N: usize>(x: T) -> [T; N] where T: Copy { let cb = move (n: i32) => n + 1; let p = 1 |> ((x) => x + 1); let a = #(1 + 2); let b = #{ yield a }; #if (true) { cb(p) } else { cb(0) } }\n#if (true) { const N = 2 } else { const N = 3 }\nsyntax use build.tokens as b\nfn island() { b.tokens!{ fn x ( [a] ) } }",
+            "#[cfg(true)]\nfn f<T, #N: usize>(x: T) -> [T; N] where T: Copy { let cb = move (n: i32) => n + 1; let p = 1 |> ((x) => x + 1); let a = #(1 + 2); let b = #{ yield a }; #if (true) { cb(p) } else { cb(0) } }\n#if (true) { const N = 2 } else { const N = 3 }\nsyntax use build.tokens as b\nfn island() { #b.tokens { fn x ( [a] ) } }",
         );
     }
     #[test]
@@ -488,7 +488,7 @@ mod tests {
     #[test]
     fn frozen_parse_rejections_are_specific() {
         rejected(
-            "impl Read for Point(self: &Self) {}",
+            "impl Read for Point(self: Self^) {}",
             "E-PARSE-TRAIT-RECEIVER-DEFAULT",
         );
         rejected("fn f() { fn nested() {} }", "E-PARSE-NESTED-NAMED-FN");
@@ -518,7 +518,7 @@ mod tests {
     #[test]
     fn dyn_alias_bindings_are_explicit_and_do_not_consume_function_bodies() {
         let result = parse_text(
-            "type Reader = dyn Read<bool> { type Item = i32; const COUNT:usize = 3; fn pick::<i32>; fn pick::<bool>; };\nfn read_it(x:&dyn Read)->&dyn Read { return x }",
+            "type Reader = dyn Read<bool> { type Item = i32; const COUNT:usize = 3; fn pick::<i32>; fn pick::<bool>; };\nfn read_it(x:dyn Read^)->dyn Read^ { return x }",
         );
         assert!(result.is_ok(), "{:?}", result.diagnostics);
         let ItemKind::TypeAlias(alias) = &result.module.items[0].kind else {
@@ -582,7 +582,7 @@ mod tests {
     }
     #[test]
     fn syntax_islands_preserve_trivia_inside_each_delimiter() {
-        let module = ok("fn f() { b.tokens!{ // line\n a /* nested /* inner */ */ (\n  x\t) } }");
+        let module = ok("fn f() { #b.tokens { // line\n a /* nested /* inner */ */ (\n  x\t) } }");
         let ItemKind::Function(function) = &module.items[0].kind else {
             panic!();
         };
@@ -634,11 +634,11 @@ mod tests {
     #[test]
     fn control_heads_slices_and_type_arrows_have_one_parse() {
         ok(
-            "fn f(a: [i32], p: Point) { if (Point { x: 1 }).x > 0 { return }\n let b = a[(1 < 2)..]\n let c = a[..]\n let d = a[1 | 2] }\ntype A = fn() -> i32?\ntype B = (fn() -> i32)?\ntype C = &(fn() -> E!i32)",
+            "fn f(a: [i32], p: Point) { if (Point { x: 1 }).x > 0 { return }\n let b = a[(1 < 2)..]\n let c = a[..]\n let d = a[1 | 2] }\ntype A = fn() -> i32?\ntype B = (fn() -> i32)?\ntype C = (fn() -> i32!E)^",
         );
         rejected("fn f(a: [i32]) { let x = a[] }", "E-PARSE-EXPRESSION");
         rejected("fn f(a: [i32]) { let x = a[1 < 2] }", "E-PARSE-EXPECTED");
-        rejected("type F = &fn() -> i32", "E-PARSE-IDENTIFIER");
+        rejected("type F = &fn() -> i32", "E-PARSE-LEGACY-REF-TYPE");
         rejected("fn f() { let mut = 1 }", "E-PARSE-IDENTIFIER");
         rejected("fn f() { let x = 1 := 2 }", "E-PARSE-TERMINATOR");
     }

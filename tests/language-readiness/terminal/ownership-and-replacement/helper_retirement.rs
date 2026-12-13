@@ -203,14 +203,14 @@ fn native_nonretiring_writes_and_new_instance_description_remain_usable() {
 #[test]
 fn different_nonlocal_parameters_do_not_prove_instance_apart() {
     let prefix = format!("{PREFIX}fn reset(target:&mut P){{target.owner=R{{code:66}};}}");
-    let tail = "fn main()->i32{var packet=P{owner:R{code:65},n:0};let old=packet.owner;return relay(&mut packet,old);}";
+    let tail = "fn main()->i32{var packet=P{owner:R{code:65},n:0};let old=packet.owner;return relay(packet~,old);}";
     check(
         &format!(
             "{prefix}fn relay(target:&mut P,old:R)->i32{{reset(target);return old.code;}}{tail}"
         ),
         true,
     );
-    let apart = "fn main()->i32{var packet=P{owner:R{code:65},n:0};var other=P{owner:R{code:67},n:7};let old=other.owner;return relay(&mut packet,old);}";
+    let apart = "fn main()->i32{var packet=P{owner:R{code:65},n:0};var other=P{owner:R{code:67},n:7};let old=other.owner;return relay(packet~,old);}";
     check(
         &format!(
             "{prefix}fn relay(target:&mut P,old:R)->i32{{reset(target);return old.code;}}{apart}"
@@ -227,7 +227,7 @@ fn different_nonlocal_parameters_do_not_prove_instance_apart() {
 
 #[test]
 fn no_commit_is_not_invalidation_but_possible_success_has_no_error_refinement() {
-    let old=BAD.replace("fn reset(target:&mut P){target.owner=R{code:66};}","enum F{Bad}fn fail()->F!i32{return F.Bad();}fn reset(target:&mut P)->F!i32{let n=fail()?;return n;}");
+    let old=BAD.replace("fn reset(target:P~){target.owner=R{code:66};}","enum F{Bad}fn fail()->i32!F{return F.Bad();}fn reset(target:P~)->i32!F{let n=fail()!;return n;}");
     check(&old, false);
     let may = old.replace(
         "let n=fail()?;return n;",

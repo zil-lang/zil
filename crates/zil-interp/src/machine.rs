@@ -505,7 +505,12 @@ impl<'m> Machine<'m> {
                 }
                 Projection::Deref => {
                     match derefs.next() {
-                        Some(DerefBase::SharedRef | DerefBase::ExclusiveRef) => {}
+                        Some(
+                            DerefBase::SharedRef
+                            | DerefBase::ExclusiveRef
+                            | DerefBase::RawRead
+                            | DerefBase::RawWrite,
+                        ) => {}
                         Some(DerefBase::Managed) => {
                             return Err(self.unsupported("dereference of a resource carrier"));
                         }
@@ -577,7 +582,16 @@ impl<'m> Machine<'m> {
         let tys = &module.tys;
         Ok(match rvalue {
             Rvalue::Use(o) => self.operand(o)?,
-            Rvalue::Ref { place, .. } => Cell::Ref(self.resolve(place)?.ptr),
+            Rvalue::Ref { place, .. } | Rvalue::AddrOf { place, .. } => {
+                Cell::Ref(self.resolve(place)?.ptr)
+            }
+            Rvalue::PtrCast { operand, to } => match tys.get(*to) {
+                Some(TyKind::RawPtr { .. }) => self.operand(operand)?,
+                _ => return Err(self.unsupported("raw pointer address conversion in interpreter")),
+            },
+            Rvalue::PtrAdd { .. } => {
+                return Err(self.unsupported("raw pointer offset in interpreter"));
+            }
             Rvalue::SliceRef { .. } => return Err(self.unsupported("slice reference")),
             Rvalue::Describe { .. } => return Err(self.unsupported("resource descriptor")),
             Rvalue::Aggregate { kind, operands } => {
@@ -635,6 +649,7 @@ impl<'m> Machine<'m> {
                         | TyKind::Array { .. }
                         | TyKind::Slice(_)
                         | TyKind::Ref { .. }
+                        | TyKind::RawPtr { .. }
                         | TyKind::Managed(_)
                         | TyKind::Desc(_)
                         | TyKind::ErrorUnion { .. }
@@ -765,7 +780,10 @@ impl<'m> Machine<'m> {
             }
             // No deferred closure can be registered (see `RegisterDefer`),
             // so leaving a scope runs nothing.
-            InstructionKind::ScopeEnter(_) | InstructionKind::ScopeExit { .. } => Ok(()),
+            InstructionKind::ScopeEnter(_)
+            | InstructionKind::ScopeExit { .. }
+            | InstructionKind::UnsafeEnter
+            | InstructionKind::UnsafeExit => Ok(()),
             InstructionKind::RegisterDefer { .. } => {
                 Err(self.unsupported("deferred closure registration"))
             }

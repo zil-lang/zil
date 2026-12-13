@@ -10,7 +10,7 @@ fn main() -> i32 {
     var first = factory.make(65)
     var second = factory.make(66)
     let response = helpers.drive(
-        &mut first, &mut second, &mut values[..], count,
+        first~, second~, values[..]~, count,
         portable.Tag { sequence: i64(count), valid: true }
     )
     if response.1.sequence != i64(count) || !response.1.valid { return 8 }

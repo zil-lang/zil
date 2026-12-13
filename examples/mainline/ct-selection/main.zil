@@ -11,7 +11,7 @@ impl Drop for Marker { fn drop(self: Self) { io.emit(.code) } }
     fn capacity() -> i64 { return 4 }
 }
 
-fn drive(input: i32) -> Failure!i32 {
+fn drive(input: i32) -> i32!Failure {
     let outer = Marker { code: 90 }
     #if (config.compact()) {
         let branch = Marker { code: 97 }
@@ -49,9 +49,9 @@ fn drive(input: i32) -> Failure!i32 {
     return 0
 }
 
-fn main() -> Failure!i32 {
+fn main() -> i32!Failure {
     let input = io.read()
     if input < 48 || input > 51 { return 9 }
     let frame = Marker { code: 82 }
-    return drive(input)?
+    return drive(input)!
 }

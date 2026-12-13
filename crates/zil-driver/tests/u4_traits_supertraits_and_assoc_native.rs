@@ -109,18 +109,18 @@ fn supertraits_transitive_dispatch_entailment_and_negatives() {
     let dir = temp_dir("supertraits");
     let pos_src = r#"
 trait A {
-    fn a_val(self: &Self) -> i32;
-    fn a_default(self: &Self) -> i32 {
+    fn a_val(self: Self^) -> i32;
+    fn a_default(self: Self^) -> i32 {
         return 5
     }
 }
 
 trait B: A {
-    fn b_val(self: &Self) -> i32;
+    fn b_val(self: Self^) -> i32;
 }
 
 trait C: B {
-    fn c_val(self: &Self) -> i32;
+    fn c_val(self: Self^) -> i32;
 }
 
 struct Item {
@@ -128,28 +128,28 @@ struct Item {
 }
 
 impl C for Item {
-    fn c_val(self: &Self) -> i32 {
+    fn c_val(self: Self^) -> i32 {
         return self.x * 3
     }
 }
 
 impl B for Item {
-    fn b_val(self: &Self) -> i32 {
+    fn b_val(self: Self^) -> i32 {
         return self.x * 2
     }
 }
 
 impl A for Item {
-    fn a_val(self: &Self) -> i32 {
+    fn a_val(self: Self^) -> i32 {
         return self.x
     }
 }
 
-fn need_a<T: A>(v: &T) -> i32 {
+fn need_a<T: A>(v: T^) -> i32 {
     return v.a_val() + v.a_default()
 }
 
-fn use_c<T: C>(v: &T) -> i32 {
+fn use_c<T: C>(v: T^) -> i32 {
     let direct = v.a_val() + v.a_default() + v.b_val() + v.c_val()
     let entailed = need_a(v)
     return direct + entailed
@@ -158,7 +158,7 @@ fn use_c<T: C>(v: &T) -> i32 {
 fn main() -> i32 {
     let item = Item { x: 4 }
     // direct = 4 + 5 + 8 + 12 = 29; entailed = 4 + 5 = 9; total = 38
-    return use_c(&item)
+    return use_c(item^)
 }
 "#;
     let entry = write_source(&dir, "pos.zil", pos_src);
@@ -170,14 +170,14 @@ fn main() -> i32 {
         "neg_missing_supertrait",
         r#"
 trait Super {
-    fn base(self: &Self) -> i32;
+    fn base(self: Self^) -> i32;
 }
 trait Sub: Super {
-    fn ext(self: &Self) -> i32;
+    fn ext(self: Self^) -> i32;
 }
 struct S { v: i32 }
 impl Sub for S {
-    fn ext(self: &Self) -> i32 { return self.v }
+    fn ext(self: Self^) -> i32 { return self.v }
 }
 fn main() -> i32 {
     let s = S { v: 1 }
@@ -193,10 +193,10 @@ fn main() -> i32 {
         "neg_cyclic_supertrait",
         r#"
 trait A: B {
-    fn fa(self: &Self) -> i32;
+    fn fa(self: Self^) -> i32;
 }
 trait B: A {
-    fn fb(self: &Self) -> i32;
+    fn fb(self: Self^) -> i32;
 }
 fn main() -> i32 { return 0 }
 "#,
@@ -208,10 +208,10 @@ fn main() -> i32 { return 0 }
         &dir,
         "neg_reverse_entailment",
         r#"
-trait A { fn a(self: &Self) -> i32; }
-trait B: A { fn b(self: &Self) -> i32; }
-fn need_b<T: B>(x: &T) -> i32 { return x.b() }
-fn from_a<T: A>(x: &T) -> i32 { return need_b(x) }
+trait A { fn a(self: Self^) -> i32; }
+trait B: A { fn b(self: Self^) -> i32; }
+fn need_b<T: B>(x: T^) -> i32 { return x.b() }
+fn from_a<T: A>(x: T^) -> i32 { return need_b(x) }
 fn main() -> i32 { return 0 }
 "#,
         "E-GENERIC-ARGUMENT",
@@ -227,8 +227,8 @@ package OwnedBox {
 }
 
 trait Mapper {
-    fn pass<U>(self: &Self, x: U) -> U;
-    fn tag_copy<U: Copy>(self: &Self, x: U) -> U {
+    fn pass<U>(self: Self^, x: U) -> U;
+    fn tag_copy<U: Copy>(self: Self^, x: U) -> U {
         return x
     }
 }
@@ -238,12 +238,12 @@ struct Identity {
 }
 
 impl Mapper for Identity {
-    fn pass<U>(self: &Self, x: U) -> U {
+    fn pass<U>(self: Self^, x: U) -> U {
         return x
     }
 }
 
-fn call_generic<M: Mapper>(m: &M, a: i32) -> i32 {
+fn call_generic<M: Mapper>(m: M^, a: i32) -> i32 {
     let explicit = m.pass::<i32>(a)
     let inferred = m.tag_copy(11)
     let owned = OwnedBox { val: 19 }
@@ -255,7 +255,7 @@ fn main() -> i32 {
     let id = Identity { bias: 1 }
     let direct_explicit = id.pass::<i32>(7)
     let direct_inferred = id.pass(5)
-    let from_generic = call_generic(&id, 3)
+    let from_generic = call_generic(id^, 3)
     // direct_explicit(7) + direct_inferred(5) + from_generic(3 + 11 + 19 = 33) = 45
     return direct_explicit + direct_inferred + from_generic
 }
@@ -272,11 +272,11 @@ package NonCopy {
     val: i32,
 }
 trait Copier {
-    fn dup<U: Copy>(self: &Self, x: U) -> U;
+    fn dup<U: Copy>(self: Self^, x: U) -> U;
 }
 struct S {}
 impl Copier for S {
-    fn dup<U: Copy>(self: &Self, x: U) -> U { return x }
+    fn dup<U: Copy>(self: Self^, x: U) -> U { return x }
 }
 fn main() -> i32 {
     let s = S {}
@@ -295,12 +295,12 @@ fn assoc_type_bounds_and_trait_qualified_normalization() {
     let pos_src = r#"
 trait Producer {
     type Item;
-    fn produce(self: &Self) -> Self.Item;
+    fn produce(self: Self^) -> Self.Item;
 }
 
 trait Flagged {
     type Item;
-    fn flag(self: &Self) -> Self.Item;
+    fn flag(self: Self^) -> Self.Item;
 }
 
 struct Dual {
@@ -310,29 +310,29 @@ struct Dual {
 
 impl Producer for Dual {
     type Item = i64;
-    fn produce(self: &Self) -> Self.Item {
+    fn produce(self: Self^) -> Self.Item {
         return self.n
     }
 }
 
 impl Flagged for Dual {
     type Item = bool;
-    fn flag(self: &Self) -> Self.Item {
+    fn flag(self: Self^) -> Self.Item {
         return self.ok
     }
 }
 
-fn read_i64<T: Producer<Item = i64>>(p: &T) -> i64 {
+fn read_i64<T: Producer<Item = i64>>(p: T^) -> i64 {
     return p.produce() + 10
 }
 
-fn forward_i64<T>(p: &T) -> i64 where T: Producer<Item = i64> {
+fn forward_i64<T>(p: T^) -> i64 where T: Producer<Item = i64> {
     return read_i64(p)
 }
 
 fn main() -> i32 {
     let d = Dual { n: 21, ok: true }
-    let v: i64 = forward_i64(&d)
+    let v: i64 = forward_i64(d^)
     let b: bool = d.flag()
     if v == 31 && b {
         return 32
@@ -351,19 +351,19 @@ fn main() -> i32 {
         r#"
 trait Producer {
     type Item;
-    fn produce(self: &Self) -> Self.Item;
+    fn produce(self: Self^) -> Self.Item;
 }
 struct BoolProd { flag: bool }
 impl Producer for BoolProd {
     type Item = bool;
-    fn produce(self: &Self) -> Self.Item { return self.flag }
+    fn produce(self: Self^) -> Self.Item { return self.flag }
 }
-fn read_i64<T: Producer<Item = i64>>(p: &T) -> i64 {
+fn read_i64<T: Producer<Item = i64>>(p: T^) -> i64 {
     return p.produce()
 }
 fn main() -> i32 {
     let bp = BoolProd { flag: true }
-    let _x: i64 = read_i64(&bp)
+    let _x: i64 = read_i64(bp^)
     return 0
 }
 "#,
@@ -376,25 +376,25 @@ fn blanket_impl_bounds_and_where_clauses_native_and_safety() {
     let dir = temp_dir("blanket-bounds");
     let pos_src = r#"
 trait Weight {
-    fn weight(self: &Self) -> i32;
+    fn weight(self: Self^) -> i32;
 }
 
 trait Score {
-    fn score(self: &Self) -> i32;
+    fn score(self: Self^) -> i32;
 }
 
 trait Bonus {
-    fn bonus(self: &Self) -> i32;
+    fn bonus(self: Self^) -> i32;
 }
 
 impl<T: Weight> Score for T {
-    fn score(self: &Self) -> i32 {
+    fn score(self: Self^) -> i32 {
         return self.weight() * 2
     }
 }
 
 impl<T> Bonus for T where T: Weight {
-    fn bonus(self: &Self) -> i32 {
+    fn bonus(self: Self^) -> i32 {
         return self.weight() + 5
     }
 }
@@ -404,23 +404,23 @@ struct Rock {
 }
 
 impl Weight for Rock {
-    fn weight(self: &Self) -> i32 {
+    fn weight(self: Self^) -> i32 {
         return self.kg
     }
 }
 
-fn need_score<X: Score>(x: &X) -> i32 {
+fn need_score<X: Score>(x: X^) -> i32 {
     return x.score()
 }
 
-fn from_weight<X: Weight>(x: &X) -> i32 {
+fn from_weight<X: Weight>(x: X^) -> i32 {
     return need_score(x) + x.bonus()
 }
 
 fn main() -> i32 {
     let r = Rock { kg: 9 }
     // direct score = 18; from_weight = 18 + (9 + 5) = 32; total = 50
-    return r.score() + from_weight(&r)
+    return r.score() + from_weight(r^)
 }
 "#;
     let entry = write_source(&dir, "pos.zil", pos_src);
@@ -432,13 +432,13 @@ fn main() -> i32 {
         "neg_blanket_missing_bound_method",
         r#"
 trait Weight {
-    fn weight(self: &Self) -> i32;
+    fn weight(self: Self^) -> i32;
 }
 trait Score {
-    fn score(self: &Self) -> i32;
+    fn score(self: Self^) -> i32;
 }
 impl<T: Weight> Score for T {
-    fn score(self: &Self) -> i32 {
+    fn score(self: Self^) -> i32 {
         return self.weight() * 2
     }
 }
@@ -457,23 +457,23 @@ fn main() -> i32 {
         "neg_blanket_missing_bound_generic",
         r#"
 trait Weight {
-    fn weight(self: &Self) -> i32;
+    fn weight(self: Self^) -> i32;
 }
 trait Score {
-    fn score(self: &Self) -> i32;
+    fn score(self: Self^) -> i32;
 }
 impl<T: Weight> Score for T {
-    fn score(self: &Self) -> i32 {
+    fn score(self: Self^) -> i32 {
         return self.weight() * 2
     }
 }
 struct Feather {}
-fn need_score<X: Score>(x: &X) -> i32 {
+fn need_score<X: Score>(x: X^) -> i32 {
     return x.score()
 }
 fn main() -> i32 {
     let f = Feather {}
-    return need_score(&f)
+    return need_score(f^)
 }
 "#,
         "E-GENERIC-ARGUMENT",

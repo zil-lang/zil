@@ -19,8 +19,8 @@ fn main()->i32{
     if !api.push_pair::<Key,Value>(pairs,Key{n:7},Value{n:8}){return 3}
     if !api.push_copies::<Key>(copies,Key{n:9}){return 4}
     var basket=api.build::<Key,Value>(give pairs,give copies)
-    let before=api.first::<Key,Value>(&basket).n
-    api.replace::<Key,Value>(&mut basket,Key{n:11})
-    let copy=api.copy_at::<Key,Value>(&basket).n
-    match api.pop_pair::<Key,Value>(&mut basket){Option.None()=>{return 5},Option.Some(pair)=>{return before+copy+pair.1.n-26}}
+    let before=api.first::<Key,Value>(basket^).n
+    api.replace::<Key,Value>(basket~,Key{n:11})
+    let copy=api.copy_at::<Key,Value>(basket^).n
+    match api.pop_pair::<Key,Value>(basket~){Option.None()=>{return 5},Option.Some(pair)=>{return before+copy+pair.1.n-26}}
 }

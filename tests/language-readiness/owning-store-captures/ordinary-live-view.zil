@@ -9,5 +9,5 @@ fn result()->u64 {
     var parent=make(18446744073709551610u64)
     let view=store_at(parent.values,0)
     parent=make(18446744073709551611u64)
-    return *view
+    return view.*
 }

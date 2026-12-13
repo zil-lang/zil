@@ -1,5 +1,5 @@
 package Holder<T:StoreElement> { manages items:Store<T> }
-fn refill<T:StoreElement>(holder:&mut Holder<T>,give next:Store<T>,give last:Store<T>) {
+fn refill<T:StoreElement>(holder:Holder<T>~,give next:Store<T>,give last:Store<T>) {
     holder.items=give next
     holder.items=give last
 }
@@ -14,6 +14,6 @@ fn main()->i32 {
     let final_value:Store<i64>=store_new()
     if !store_reserve(final_value,1) {return 3}
     store_push(final_value,33)
-    refill(&mut holder,give replacement,give final_value)
-    return i32(*store_at(holder.items,0))-33
+    refill(holder~,give replacement,give final_value)
+    return i32(store_at(holder.items,0).*)-33
 }

@@ -10,5 +10,5 @@ fn result()->u64 {
     let first=make(18446744073709551610u64)
     let second=make(18446744073709551611u64)
     let pair=Pair{first:first,second:second}
-    return *store_at(pair.second.values,0)
+    return store_at(pair.second.values,0).*
 }

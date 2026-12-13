@@ -6,7 +6,7 @@ fn make(code: i32) -> Item {
     return Item { pad: u8(7), marker: Marker { code: code }, wide: i64(code),
                   tail: [u16(11), u16(12), u16(13)] }
 }
-fn main() -> void!i32 {
+fn main() -> i32!void {
     let items: Store<Item> = store_new()
     if !store_reserve(items, 2) { return () }
     store_push(items, make(65))
@@ -22,7 +22,7 @@ fn main() -> void!i32 {
     if !grown && store_capacity(items) != 2 { return 24 }
     let after = store_at(items, 1)
     if after.wide != 66 || after.tail[0] != u16(11) { return 25 }
-    let last = store_pop(items)?
+    let last = store_pop(items)!
     if last.wide != 66 { return 26 }
     return 0
 }

@@ -45,6 +45,7 @@ pub enum OpaqueKind {
     Registration(Ty),
     AsyncRegistration(Ty),
     ForeignHandle,
+    CVoid,
     ForeignCallback { params: Vec<Ty>, result: Ty },
     SyncCell(zil_ir::body::SyncCellKind),
 }
@@ -69,12 +70,15 @@ pub enum TyData {
         length: u32,
     },
     Slice(Ty),
-    /// An address window. `region` carries a declared function region parameter
-    /// index (`life a` -> `Some(0)`) for region-contract checking; unannotated
-    /// references have `region: None` (erased to `Region::Static` in body IR).
+    /// Safe borrowed pointer `T^` / `T~`.
     Ref {
         region: Option<u32>,
         mutable: bool,
+        pointee: Ty,
+    },
+    /// Raw pointer `T^&` / `T~&` (`zil_scope.md §4.4`).
+    RawPtr {
+        write: bool,
         pointee: Ty,
     },
     /// Owning responsibility carrier of a resource or built-in opaque object.
@@ -217,6 +221,7 @@ fn ty_data_rank(d: &TyData) -> u8 {
         TyData::Array { .. } => 8,
         TyData::Slice(_) => 9,
         TyData::Ref { .. } => 10,
+        TyData::RawPtr { .. } => 29,
         TyData::Managed(_) => 11,
         TyData::Desc(_) => 12,
         TyData::Opaque(_) => 13,
@@ -250,6 +255,7 @@ fn opaque_rank(o: &OpaqueKind) -> u8 {
         OpaqueKind::ForeignHandle => 7,
         OpaqueKind::ForeignCallback { .. } => 8,
         OpaqueKind::SyncCell(_) => 9,
+        OpaqueKind::CVoid => 10,
     }
 }
 
@@ -410,6 +416,18 @@ impl Types {
                 .cmp(m2)
                 .then_with(|| self.cmp_ty_depth(*p1, *p2, depth + 1))
                 .then_with(|| r1.cmp(r2)),
+            (
+                TyData::RawPtr {
+                    write: w1,
+                    pointee: p1,
+                },
+                TyData::RawPtr {
+                    write: w2,
+                    pointee: p2,
+                },
+            ) => w1
+                .cmp(w2)
+                .then_with(|| self.cmp_ty_depth(*p1, *p2, depth + 1)),
             (TyData::Opaque(o1), TyData::Opaque(o2)) => {
                 let ro1 = opaque_rank(o1);
                 let ro2 = opaque_rank(o2);
@@ -418,7 +436,8 @@ impl Types {
                 }
                 match (o1, o2) {
                     (OpaqueKind::ByteBuffer, OpaqueKind::ByteBuffer)
-                    | (OpaqueKind::ForeignHandle, OpaqueKind::ForeignHandle) => Ordering::Equal,
+                    | (OpaqueKind::ForeignHandle, OpaqueKind::ForeignHandle)
+                    | (OpaqueKind::CVoid, OpaqueKind::CVoid) => Ordering::Equal,
                     (OpaqueKind::OwnedStore(e1), OpaqueKind::OwnedStore(e2))
                     | (OpaqueKind::Mutex(e1), OpaqueKind::Mutex(e2))
                     | (OpaqueKind::MutexGuard(e1), OpaqueKind::MutexGuard(e2))
@@ -674,7 +693,9 @@ impl Types {
             TyData::ArrayConst { element, length } => {
                 self.occurs(v, *element) || self.occurs(v, *length)
             }
-            TyData::Ref { pointee, .. } => self.occurs(v, *pointee),
+            TyData::Ref { pointee, .. } | TyData::RawPtr { pointee, .. } => {
+                self.occurs(v, *pointee)
+            }
             TyData::Managed(inner) | TyData::Desc(inner) => self.occurs(v, *inner),
             TyData::Opaque(
                 OpaqueKind::OwnedStore(elem)
@@ -690,7 +711,10 @@ impl Types {
                 params.iter().any(|t| self.occurs(v, *t)) || self.occurs(v, *result)
             }
             TyData::Opaque(
-                OpaqueKind::ByteBuffer | OpaqueKind::ForeignHandle | OpaqueKind::SyncCell(_),
+                OpaqueKind::ByteBuffer
+                | OpaqueKind::ForeignHandle
+                | OpaqueKind::CVoid
+                | OpaqueKind::SyncCell(_),
             ) => false,
             TyData::ErrorUnion { ok, err } => self.occurs(v, *ok) || self.occurs(v, *err),
             TyData::FnPtr { params, result } => {
@@ -870,6 +894,16 @@ impl Types {
             {
                 self.unify(x, y)
             }
+            (
+                TyData::RawPtr {
+                    write: w1,
+                    pointee: x,
+                },
+                TyData::RawPtr {
+                    write: w2,
+                    pointee: y,
+                },
+            ) if w1 == w2 => self.unify(x, y),
             (TyData::Managed(x), TyData::Managed(y))
             | (TyData::Desc(x), TyData::Desc(y))
             | (TyData::Slice(x), TyData::Slice(y)) => self.unify(x, y),
@@ -1117,6 +1151,10 @@ impl Types {
                     pointee,
                 })
             }
+            TyData::RawPtr { write, pointee } => {
+                let pointee = self.zonk(pointee)?;
+                self.intern(TyData::RawPtr { write, pointee })
+            }
             TyData::Managed(inner) => {
                 let inner = self.zonk(inner)?;
                 self.intern(TyData::Managed(inner))
@@ -1165,7 +1203,10 @@ impl Types {
                 }))
             }
             TyData::Opaque(
-                OpaqueKind::ByteBuffer | OpaqueKind::ForeignHandle | OpaqueKind::SyncCell(_),
+                OpaqueKind::ByteBuffer
+                | OpaqueKind::ForeignHandle
+                | OpaqueKind::CVoid
+                | OpaqueKind::SyncCell(_),
             ) => ty,
             TyData::ErrorUnion { ok, err } => {
                 let ok = self.zonk(ok)?;
@@ -1368,6 +1409,10 @@ impl Types {
                     pointee,
                 })
             }
+            TyData::RawPtr { write, pointee } => {
+                let pointee = self.subst_with_self(pointee, args, self_ty);
+                self.intern(TyData::RawPtr { write, pointee })
+            }
             TyData::Managed(inner) => {
                 let inner = self.subst_with_self(inner, args, self_ty);
                 self.intern(TyData::Managed(inner))
@@ -1413,7 +1458,10 @@ impl Types {
                 }))
             }
             TyData::Opaque(
-                OpaqueKind::ByteBuffer | OpaqueKind::ForeignHandle | OpaqueKind::SyncCell(_),
+                OpaqueKind::ByteBuffer
+                | OpaqueKind::ForeignHandle
+                | OpaqueKind::CVoid
+                | OpaqueKind::SyncCell(_),
             ) => ty,
             TyData::ErrorUnion { ok, err } => {
                 let ok = self.subst_with_self(ok, args, self_ty);
@@ -1601,6 +1649,10 @@ impl Types {
                     pointee,
                 })
             }
+            TyData::RawPtr { write, pointee } => {
+                let pointee = self.subst(pointee, args);
+                self.intern(TyData::RawPtr { write, pointee })
+            }
             TyData::Managed(inner) => {
                 let inner = self.subst(inner, args);
                 self.intern(TyData::Managed(inner))
@@ -1643,7 +1695,10 @@ impl Types {
                 }))
             }
             TyData::Opaque(
-                OpaqueKind::ByteBuffer | OpaqueKind::ForeignHandle | OpaqueKind::SyncCell(_),
+                OpaqueKind::ByteBuffer
+                | OpaqueKind::ForeignHandle
+                | OpaqueKind::CVoid
+                | OpaqueKind::SyncCell(_),
             ) => ty,
             TyData::ErrorUnion { ok, err } => {
                 let ok = self.subst(ok, args);
@@ -1828,6 +1883,10 @@ impl Types {
                     pointee,
                 })
             }
+            TyData::RawPtr { write, pointee } => {
+                let pointee = self.subst_regions(pointee, region_map);
+                self.intern(TyData::RawPtr { write, pointee })
+            }
             TyData::Managed(inner) => {
                 let inner = self.subst_regions(inner, region_map);
                 self.intern(TyData::Managed(inner))
@@ -1864,6 +1923,7 @@ impl Types {
                     },
                     OpaqueKind::ByteBuffer
                     | OpaqueKind::ForeignHandle
+                    | OpaqueKind::CVoid
                     | OpaqueKind::SyncCell(_) => o,
                 };
                 self.intern(TyData::Opaque(o))
@@ -2201,14 +2261,17 @@ impl Types {
                 self.contains_self_param(*element) || self.contains_self_param(*length)
             }
             TyData::Adt { args, .. } => args.iter().any(|t| self.contains_self_param(*t)),
-            TyData::Ref { pointee, .. } => self.contains_self_param(*pointee),
+            TyData::Ref { pointee, .. } | TyData::RawPtr { pointee, .. } => {
+                self.contains_self_param(*pointee)
+            }
             TyData::ErrorUnion { ok, err } => {
                 self.contains_self_param(*ok) || self.contains_self_param(*err)
             }
             TyData::Opaque(kind) => match kind {
-                OpaqueKind::ForeignHandle | OpaqueKind::ByteBuffer | OpaqueKind::SyncCell(_) => {
-                    false
-                }
+                OpaqueKind::ForeignHandle
+                | OpaqueKind::ByteBuffer
+                | OpaqueKind::CVoid
+                | OpaqueKind::SyncCell(_) => false,
                 OpaqueKind::OwnedStore(t)
                 | OpaqueKind::Mutex(t)
                 | OpaqueKind::MutexGuard(t)
@@ -2349,6 +2412,11 @@ impl Types {
                     mutable,
                     pointee,
                 })
+            }
+            TyData::RawPtr { write, pointee } => {
+                let pointee =
+                    self.subst_self_assoc(pointee, target_self, trait_ref, assoc_bindings);
+                self.intern(TyData::RawPtr { write, pointee })
             }
             TyData::Managed(inner) => {
                 let inner = self.subst_self_assoc(inner, target_self, trait_ref, assoc_bindings);

@@ -19,10 +19,10 @@ pub fn main() -> i32 {
     store_push(xs, 20)
     store_push(xs, 12)
     if true {
-        let s: &mut [i64] = store_view_mut(xs)
+        let s: [i64]~ = store_view_mut(xs)
         s[1] = s[1] + 5
     }
-    let ro: &[i64] = store_view(xs)
+    let ro: [i64]^ = store_view(xs)
     let total = ro[0] + ro[1] + ro[2]
     if total == 47 { return 0 }
     return 2
@@ -40,7 +40,7 @@ pub fn main() -> i32 {
     var xs: Vec<i64> = store_new()
     store_reserve(xs, 4)
     store_push(xs, 1)
-    let ro: &[i64] = store_view(xs)
+    let ro: [i64]^ = store_view(xs)
     store_push(xs, 2)
     return i32(ro[0])
 }
@@ -59,7 +59,7 @@ fn box_dyn_and_user_box_shadowing_and_send_sync_bounds() {
     let dir = temp_dir("rust-aliases-box-dyn-send-sync");
     let src = r#"
 pub trait Adder {
-    fn add(self: &Self, x: i64) -> i64;
+    fn add(self: Self^, x: i64) -> i64;
 }
 
 pub struct PlusTen {
@@ -67,12 +67,12 @@ pub struct PlusTen {
 }
 
 impl Adder for PlusTen {
-    fn add(self: &Self, x: i64) -> i64 {
+    fn add(self: Self^, x: i64) -> i64 {
         return x + self.bias
     }
 }
 
-pub fn accept_send_sync<T: Send + Sync>(v: T) -> T {
+pub fn accept_send_sync<T: Send + Share>(v: T) -> T {
     return v
 }
 

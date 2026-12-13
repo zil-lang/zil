@@ -72,7 +72,7 @@ fn main() -> i32 {
     let narrowed: u8 = u8(wide)
     let as_float: f64 = f64(narrowed)
 
-    // 位运算（~ 为按位取反）
+    // 位运算（! 为按位取反，|^ 为按位异或）
     let mask: u32 = (0x00ffu32 & 0x0f0fu32) | 0x0010u32
 
     if wrapped_add == -128i8 && wrapped_mul == 0u32 && narrowed == 123u8 && i32(as_float) == 123 && mask == 0x001fu32 {
@@ -84,13 +84,13 @@ fn main() -> i32 {
 
 ---
 
-## 3. 复合类型、`Option`、错误联合 `E!T` 与 `?` 传播
+## 3. 复合类型、`Option`、错误联合 `T!E` 与 `!` 传播
 
-ZIL 内置值类型结构体（`struct`）、带负载枚举（`enum`）、固定长数组 `[T; N]`、元组 `(A, B)`，以及一等错误联合 `E!T` 与可选类型 `Option<T>`（简写 `T?`）：
+ZIL 内置值类型结构体（`struct`）、带负载枚举（`enum`）、固定长数组 `[T; N]`、元组 `(A, B)`，以及一等错误联合 `T!E` 与可选类型 `Option<T>`（简写 `T?`）：
 
-- 错误函数直接返回 `MyError!Value`：返回 `MyError.Variant` 构造错误，返回普通值构造 `.ok(value)`。
-- 在返回兼容错误联合的函数内，后缀 `?` 遇到错误会**立即早退并释放当前作用域资源**。
-- 使用 `match` 语句解构错误联合（`.ok(v) => { ... }` / `.err(e) => { ... }`）、`Option`（`Option.Some(v)` / `Option.None()`）和自定义 `enum`。
+- 错误函数直接返回 `Value!MyError`：返回 `MyError.Variant` 构造错误，返回普通值构造 `.ok(value)`；类型相同时显式写 `.ok(v)` / `.err(e)`。
+- 在返回兼容错误联合或可选类型的函数内，后缀 `!` 遇到错误或空值会**立即早退并释放当前作用域资源**；空替代用 `??` / `??=`，可选链用 `?.` / `?[`。
+- 使用 `match` 语句解构错误联合（`.ok(v) => { ... }` / `.err(e) => { ... }`）、`Option`（`Option.Some(v)` / `Option.None()` 或 `v?`）和自定义 `enum`。
 
 ```zil
 enum ParseError {
@@ -108,7 +108,7 @@ enum Shape {
     Rect(i64, i64),
 }
 
-fn check_positive(n: i64) -> ParseError!i64 {
+fn check_positive(n: i64) -> i64!ParseError {
     if n == 0 {
         return ParseError.Empty
     }
@@ -118,9 +118,9 @@ fn check_positive(n: i64) -> ParseError!i64 {
     return n
 }
 
-fn sum_two_positive(a: i64, b: i64) -> ParseError!i64 {
-    let x = check_positive(a)?
-    let y = check_positive(b)?
+fn sum_two_positive(a: i64, b: i64) -> i64!ParseError {
+    let x = check_positive(a)!
+    let y = check_positive(b)!
     return x + y
 }
 
@@ -131,7 +131,7 @@ fn area_proxy(shape: Shape) -> i64 {
     }
 }
 
-fn find_first_even(xs: &[i64]) -> Option<i64> {
+fn find_first_even(xs: [i64]^) -> Option<i64> {
     for i in 0..xs.len() {
         if xs[i] % 2 == 0 {
             return Option::<i64>.Some(xs[i])
@@ -161,7 +161,7 @@ fn main() -> i32 {
 
     let arr: [i64; 4] = [3, 5, 12, 7]
     var found: i64 = -1
-    match find_first_even(&arr[..]) {
+    match find_first_even(arr[..]^) {
         Option.Some(v) => { found = v },
         Option.None() => { found = -1 },
     }
@@ -184,7 +184,7 @@ ZIL 将「普通可复制值」与「拥有清理责任的资源」在类型语�
 - **`resource`**：原生线性/仿射资源句柄（如文件描述符、`TcpStream`），通过 `impl Drop for R` 定义确定性清理。
 - **`package` + `manages`**：拥有一个或多个资源成员的组合载体（如封装 `ByteBuffer`、`Store<T>` 或其他 `package`）。
 - **`give`**：显式移交受管资源所有权的关键字。当函数参数标注 `give buf: ByteBuffer` 或将受管资源移入 `package` 的 `manages` 字段时，调用点必须写 `give`；整个 `package` 本身作为拥有型值按值移交所有权，旧绑定在移交后静态失效。
-- **与只读视图/句柄区分**：借用切片 `&[u8]`（或协议中的描述符 `Desc`）不拥有释放权，不能超过其真实拥有者的存活期。
+- **与只读视图/句柄区分**：借用切片 `[u8]^`（或协议中的描述符 `Desc`）不拥有释放权，不能超过其真实拥有者的存活期。
 
 ```zil
 package Message {
@@ -197,7 +197,7 @@ fn wrap_message(give buf: ByteBuffer, tag: i32) -> Message {
 }
 
 fn consume_len(msg: Message) -> i64 {
-    let view: &[u8] = bytes_view(msg.payload)
+    let view: [u8]^ = bytes_view(msg.payload)
     let n = view.len()
     // 函数结束时 msg.payload 自动确定性释放，无须手工 free
     return n
@@ -221,23 +221,23 @@ fn main() -> i32 {
 
 ---
 
-## 5. 借用、切片窗口与显式来源标注 `<life a>`
+## 5. 借用、切片窗口与显式来源标注 `<@a>`
 
-ZIL 采用「共享只读（`&T`）与独占可变（`&mut T`）互斥」规则，由编译器基于**真实来源（Origin）**进行静态证明：
+ZIL 采用「共享只读（`T^`）与独占可变（`T~`）互斥」规则，由编译器基于**真实来源（Origin）**进行静态证明：
 
-- 同一时刻可以存在多个 `&T` 只读借用，或唯一一个 `&mut T` 独占借用。
-- 固定数组 `[T; N]` 通过显式切片语法 `&arr[..]` / `&mut arr[..]` 或区间 `&arr[lo..hi]` 构造切片视图。
-- 当函数从多个借用参数中选择并返回其中一个借用时，使用 `<life a>`（或 `<life a, life b>`）显式声明返回借用的来源归属，调用方据此保留对应的父级 loan。
+- 同一时刻可以存在多个 `T^` 只读借用，或唯一一个 `T~` 独占借用；解引用写作 `x.*`。
+- 固定数组 `[T; N]` 通过显式切片语法 `arr[..]^` / `arr[..]~` 或区间 `arr[lo..hi]^` 构造切片视图。
+- 当函数从多个借用参数中选择并返回其中一个借用时，使用 `<@a>`（或 `<@a, @b>`）显式声明返回借用的来源归属，调用方据此保留对应的父级 loan。
 
 ```zil
-fn pick_larger<life a>(left: &'a i64, right: &'a i64) -> &'a i64 {
-    if *left >= *right {
+fn pick_larger<@a>(left: i64^a, right: i64^a) -> i64^a {
+    if left.* >= right.* {
         return left
     }
     return right
 }
 
-fn scale_in_place(items: &mut [i64], factor: i64) {
+fn scale_in_place(items: [i64]~, factor: i64) {
     for i in 0..items.len() {
         items[i] = items[i] * factor
     }
@@ -245,10 +245,10 @@ fn scale_in_place(items: &mut [i64], factor: i64) {
 
 fn main() -> i32 {
     var nums: [i64; 3] = [2, 5, 3]
-    scale_in_place(&mut nums[..], 4)
+    scale_in_place(nums[..]~, 4)
     // nums 现为 [8, 20, 12]
-    let top = pick_larger(&nums[0], &nums[1])
-    let top_val = *top
+    let top = pick_larger(nums[0]^, nums[1]^)
+    let top_val = top.*
     // 借用 top 最后一次使用后，可再次独占修改 nums
     nums[1] += 1
     if top_val == 20 && nums[1] == 21 && nums[2] == 12 {
@@ -270,7 +270,7 @@ ZIL 同时支持零开销静态分发闭包与显式 `dyn Trait` 动态派发：
 
 ```zil
 trait Metric {
-    fn score(self: &Self) -> i64;
+    fn score(self: Self^) -> i64;
 }
 
 struct Linear {
@@ -282,30 +282,30 @@ struct Doubled {
 }
 
 impl Metric for Linear {
-    fn score(self: &Self) -> i64 {
+    fn score(self: Self^) -> i64 {
         return self.base
     }
 }
 
 impl Metric for Doubled {
-    fn score(self: &Self) -> i64 {
+    fn score(self: Self^) -> i64 {
         return self.base * 2
     }
 }
 
-fn apply_twice<F: FnMut(i64) -> i64>(x: i64, f: &mut F) -> i64 {
+fn apply_twice<F: FnMut(i64) -> i64>(x: i64, f: F~) -> i64 {
     return f(f(x))
 }
 
-fn make_metric(doubled: bool, base: i64) -> DynCreateError!OwnedDyn<dyn Metric> {
+fn make_metric(doubled: bool, base: i64) -> OwnedDyn<dyn Metric>!DynCreateError {
     if doubled {
         return owned_dyn::<dyn Metric>(Doubled { base: base })
     }
     return owned_dyn::<dyn Metric>(Linear { base: base })
 }
 
-fn eval_dyn(doubled: bool, base: i64) -> DynCreateError!i64 {
-    let target: OwnedDyn<dyn Metric> = make_metric(doubled, base)?
+fn eval_dyn(doubled: bool, base: i64) -> i64!DynCreateError {
+    let target: OwnedDyn<dyn Metric> = make_metric(doubled, base)!
     return target.score()
 }
 
@@ -319,7 +319,7 @@ fn main() -> i32 {
         step += 1
         return v + step
     }
-    let cl_res = apply_twice(1, &mut adder) // (1+4)+5 = 10
+    let cl_res = apply_twice(1, adder~) // (1+4)+5 = 10
 
     var r1: i64 = 0
     match eval_dyn(false, 7) {
@@ -351,7 +351,7 @@ ZIL 支持类型泛型（`T`）、生命周期泛型（`life a`）与编译期�
 ```zil
 trait Measurable {
     type Metric;
-    fn measure(self: &Self) -> Self.Metric;
+    fn measure(self: Self^) -> Self.Metric;
 }
 
 struct ScaledBox<T: Copy, #FACTOR: i64> {
@@ -361,18 +361,18 @@ struct ScaledBox<T: Copy, #FACTOR: i64> {
 
 impl<T: Copy, #FACTOR: i64> Measurable for ScaledBox<T, FACTOR> {
     type Metric = i64;
-    fn measure(self: &Self) -> i64 {
+    fn measure(self: Self^) -> i64 {
         return self.base * FACTOR
     }
 }
 
-fn measure_any<T: Measurable>(item: &T) -> T.Metric {
+fn measure_any<T: Measurable>(item: T^) -> T.Metric {
     return item.measure()
 }
 
 fn main() -> i32 {
     let b = ScaledBox::<bool, 4> { value: true, base: 25 }
-    if measure_any(&b) == 100 && b.value {
+    if measure_any(b^) == 100 && b.value {
         return 0
     }
     return 1
@@ -390,13 +390,13 @@ fn main() -> i32 {
 - `defer` 注册与清理路径同样受借用/所有权验证器独立核验（禁止在 `defer` 活跃期间制造非法独占冲突）。
 
 ```zil
-fn record_event(log: &mut [i64; 4], len: &mut i64, tag: i64) {
-    let idx = *len
+fn record_event(log: [i64; 4]~, len: i64~, tag: i64) {
+    let idx = len.*
     log[idx] = tag
-    *len = idx + 1
+    len.* = idx + 1
 }
 
-fn run_with_defers(early: bool, log: &mut [i64; 4], len: &mut i64) {
+fn run_with_defers(early: bool, log: [i64; 4]~, len: i64~) {
     defer { record_event(log, len, 10) }
     defer { record_event(log, len, 20) }
     if early {
@@ -408,7 +408,7 @@ fn run_with_defers(early: bool, log: &mut [i64; 4], len: &mut i64) {
 fn main() -> i32 {
     var log: [i64; 4] = [0, 0, 0, 0]
     var len: i64 = 0
-    run_with_defers(true, &mut log, &mut len)
+    run_with_defers(true, log~, len~)
     // 早退路径跳过 30；后注册的 20 先执行，先注册的 10 后执行
     if len == 2 && log[0] == 20 && log[1] == 10 {
         return 0
@@ -467,8 +467,8 @@ ZIL 的原生并发强调**结构化生命周期**与**仿射锁守卫**：
 ```zil
 fn add_five(cell: Mutex<i64>) {
     var guard = mutex_lock(cell)
-    let value = mutex_value(&mut guard)
-    *value += 5
+    let value = mutex_value(guard~)
+    value.* += 5
 }
 
 fn worker(cell: Mutex<i64>) -> i32 {
@@ -476,8 +476,8 @@ fn worker(cell: Mutex<i64>) -> i32 {
     return 1
 }
 
-fn run_concurrent() -> MutexCreateError!i32 {
-    let cell = mutex_create(10i64)?
+fn run_concurrent() -> i32!MutexCreateError {
+    let cell = mutex_create(10i64)!
     let (created, child_rc, parent_rc) = thread_scope(worker, cell, () -> i32 => {
         add_five(cell)
         return 2
@@ -486,7 +486,7 @@ fn run_concurrent() -> MutexCreateError!i32 {
         return 2
     }
     var guard = mutex_lock(cell)
-    let final_val = *mutex_value(&mut guard)
+    let final_val = mutex_value(guard~).*
     if final_val == 20 {
         return 0
     }
@@ -512,10 +512,10 @@ import std.string
 import std.store
 import std.iter
 
-fn demo() -> string.Error!i64 {
-    let raw = string.from_utf8("  alpha,beta,gamma  ", 64)?
-    let trimmed = string.trim(&raw, 64)?
-    if !string.contains(&trimmed, "beta")? {
+fn demo() -> i64!string.Error {
+    let raw = string.from_utf8("  alpha,beta,gamma  ", 64)!
+    let trimmed = string.trim(raw^, 64)!
+    if !string.contains(trimmed^, "beta")! {
         return -1
     }
 
@@ -528,13 +528,13 @@ fn demo() -> string.Error!i64 {
     match store.push(items, 30) { .ok(()) => {}, .err(_) => { return -3 } }
 
     let slice_buf: [i64; 3] = [
-        *store_at(items, 0),
-        *store_at(items, 1),
-        *store_at(items, 2),
+        store_at(items, 0).*,
+        store_at(items, 1).*,
+        store_at(items, 2).*,
     ]
     var add = (a: i64, b: i64) -> i64 => a + b
-    let sum = iter.fold(&slice_buf[..], 0i64, &mut add)
-    return sum + string.byte_len(&trimmed)
+    let sum = iter.fold(slice_buf[..]^, 0i64, add~)
+    return sum + string.byte_len(trimmed^)
 }
 
 fn main() -> i32 {

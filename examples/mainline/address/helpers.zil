@@ -1,4 +1,4 @@
-pub fn append<F: FnMut(&mut i32) -> i32>(callback: &mut F, value: &mut i32) -> i32 {
+pub fn append<F: FnMut(i32~) -> i32>(callback: F~, value: i32~) -> i32 {
     return callback(value)
 }
 

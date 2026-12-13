@@ -150,14 +150,7 @@ fn semantic_cache_reuses_candidates_runs_fresh_verify_and_heals_tampering() {
     // 5. Introduce a genuine safety violation (escaping local reference): MUST be rejected!
     std::fs::write(
         dir.join("m0.zil"),
-        "fn bad<life a>() -> &'a i64 {\n\
-         \tlet local: i64 = 42;\n\
-         \treturn &local;\n\
-         }\n\
-         pub fn compute(x: i64) -> i64 {\n\
-         \tlet r = bad();\n\
-         \treturn x + *r;\n\
-         }\n",
+        "fn bad<@a>() -> i64^a {\n\tlet local: i64 = 42;\n\treturn local^;\n}\npub fn compute(x: i64) -> i64 {\n\tlet r = bad();\n\treturn x + r.*;\n}\n",
     )
     .expect("write unsafe m0");
     let rejected = compile_path(&dir.join("main.zil"), &opts);

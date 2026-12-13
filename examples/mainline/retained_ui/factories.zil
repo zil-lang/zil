@@ -23,7 +23,7 @@ pub fn once(seed: i32) -> impl FnOnce() -> i32 {
     return move () => { let result = consume(give first); return result + second.count }
 }
 
-pub fn fallible(stop: i32) -> impl FnMut() -> events.Fault!i32 {
+pub fn fallible(stop: i32) -> impl FnMut() -> i32!events.Fault {
     let token = Token { code: 69, count: 0 }
     return move () => {
         token.count += 1

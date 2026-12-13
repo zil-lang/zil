@@ -1,3 +1,3 @@
-pub fn step<F:Fn()->bool!i32>(callback:&F)->bool!i32{
+pub fn step<F:Fn()->i32!bool>(callback:F^)->i32!bool{
     return callback()
 }

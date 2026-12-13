@@ -9,5 +9,5 @@ fn make()->Parent {
 fn result()->u64 {
     let parent=make()
     let duplicated=Pair{first:parent,second:parent}
-    return *store_at(duplicated.first.values,0)
+    return store_at(duplicated.first.values,0).*
 }

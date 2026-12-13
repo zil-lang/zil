@@ -5,7 +5,7 @@ fn emit(code:i32){unsafe{putchar(code)}}
 resource Mark{code:i32}
 impl Drop for Mark{fn drop(self:Self){emit(.code)}}
 package Leaf{manages mark:Mark;manages bytes:ByteBuffer}
-fn make_flat(fail:bool)->void!Leaf{
+fn make_flat(fail:bool)->Leaf!void{
     let mark=Mark{code:65}
     let bytes=bytes_new()
     if !bytes_reserve(bytes,1){return ()}
@@ -15,18 +15,18 @@ fn make_flat(fail:bool)->void!Leaf{
 }
 package SubscriptionSet{manages items:Store<Leaf>}
 package Session{subscriptions:SubscriptionSet;ready:bool}
-fn prepare(fail:bool)->void!Session{
+fn prepare(fail:bool)->Session!void{
     let items:Store<Leaf>=store_new()
     if !store_reserve(items,1){return ()}
-    let item=make_flat(fail)?
+    let item=make_flat(fail)!
     store_push(items,item)
     return Session{subscriptions:SubscriptionSet{items:give items},ready:true}
 }
-fn main()->void!i32{
+fn main()->i32!void{
     let input=read()
     emit(83)
     let result=prepare(input==49)
-    let held=result?
+    let held=result!
     emit(82)
     return 0
 }

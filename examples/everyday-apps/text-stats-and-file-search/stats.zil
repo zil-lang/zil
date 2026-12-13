@@ -27,7 +27,7 @@ fn is_ascii_space(byte: u8) -> bool {
     return byte == 32u8 || byte == 9u8 || byte == 13u8 || byte == 10u8
 }
 
-fn count_words_in_slice(view: &[u8]) -> i64 {
+fn count_words_in_slice(view: [u8]^) -> i64 {
     var words: i64 = 0
     var in_word = false
     var at: i64 = 0
@@ -43,9 +43,9 @@ fn count_words_in_slice(view: &[u8]) -> i64 {
     return words
 }
 
-pub fn count_text(content: &string.String, byte_limit: i64) -> string.Error!FileStats {
+pub fn count_text(content: string.String^, byte_limit: i64) -> FileStats!string.Error {
     let raw = string.as_bytes(content)
-    let split_lines = string.lines(content, byte_limit)?
+    let split_lines = string.lines(content, byte_limit)!
     let line_count = store_len(split_lines)
     var word_count: i64 = 0
     var idx: i64 = 0
@@ -61,7 +61,7 @@ pub fn count_text(content: &string.String, byte_limit: i64) -> string.Error!File
     }
 }
 
-pub fn add_file_stats(total: &mut TotalStats, one: FileStats) {
+pub fn add_file_stats(total: TotalStats~, one: FileStats) {
     total.files += 1
     total.lines += one.lines
     total.words += one.words

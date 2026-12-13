@@ -212,7 +212,7 @@ fn many_args(
     return isum
 }
 
-fn call_twice<F: FnMut(i64) -> i64>(f: &mut F, x: i64) -> i64 {
+fn call_twice<F: FnMut(i64) -> i64>(f: F~, x: i64) -> i64 {
     let r1 = f(x)
     let r2 = f(x + 1)
     return r1 + r2
@@ -242,7 +242,7 @@ fn main() -> i32 {
         acc = acc + x + k0 + k1 + k2 + k3 + k4 + k5 + k6 + k7 + bytes_len(buf)
         return acc
     }
-    let total = call_twice(&mut large_cb, 1)
+    let total = call_twice(large_cb~, 1)
     // Call 1: acc = 1 + 360 + 1 = 362
     // Call 2: acc = 362 + 2 + 360 + 1 = 725
     // total = 362 + 725 = 1087
@@ -276,7 +276,7 @@ fn main() -> i32 {
             "non_pod_package_extern.zil",
             r#"
 package Owned { manages b: ByteBuffer }
-extern "C" fn bad(p: &Owned) -> i32 contract { provides(noescape(p)); effects(ffi); };
+extern "C" fn bad(p: Owned^) -> i32 contract { provides(noescape(p)); effects(ffi); };
 fn main() -> i32 { return 0 }
 "#,
             "E-FFI-DECLARATION",
@@ -285,7 +285,7 @@ fn main() -> i32 { return 0 }
             "missing_noescape_struct_ref.zil",
             r#"
 struct Pair { a: i32; b: i32 }
-extern "C" fn bad(p: &Pair) -> i32;
+extern "C" fn bad(p: Pair^) -> i32;
 fn main() -> i32 { return 0 }
 "#,
             "E-FFI-DECLARATION",

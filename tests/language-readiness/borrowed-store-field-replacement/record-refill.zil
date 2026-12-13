@@ -1,6 +1,6 @@
 struct Leaf{n:i64}
 package Holder<T:StoreElement> { manages items:Store<T> }
-fn refill<T:StoreElement>(holder:&mut Holder<T>,give next:Store<T>) {
+fn refill<T:StoreElement>(holder:Holder<T>~,give next:Store<T>) {
     holder.items=give next
 }
 fn main()->i32 {
@@ -13,9 +13,9 @@ fn main()->i32 {
     store_push(replacement,Leaf{n:22})
     store_push(replacement,Leaf{n:33})
     store_push(replacement,Leaf{n:44})
-    refill(&mut holder,give replacement)
+    refill(holder~,give replacement)
     if store_len(holder.items)!=3 || store_capacity(holder.items)<3 {return 4}
-    let value=*store_at(holder.items,0)
-    let last=*store_at(holder.items,2)
+    let value=store_at(holder.items,0).*
+    let last=store_at(holder.items,2).*
     return i32(value.n+last.n)-66
 }

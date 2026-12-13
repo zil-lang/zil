@@ -8,5 +8,5 @@ extern "C" fn getchar() -> i32;
 pub fn emit(value: i32) { unsafe { putchar(value) } }
 pub fn read() -> i32 { unsafe { return getchar() } }
 
-pub fn fail_label() -> void!i32 { emit(69); return () }
-pub fn fail_flag() -> void!bool { emit(69); return () }
+pub fn fail_label() -> i32!void { emit(69); return () }
+pub fn fail_flag() -> bool!void { emit(69); return () }

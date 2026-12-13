@@ -11,7 +11,7 @@ fn reader()->impl FnOnce()->u64 {
     let packet=(make(),Marker{n:3u64},[5u64,7u64])
     return move()=>{
         let (values,marker,bytes)=packet
-        return *store_at(values,0)+marker.n+bytes[0]
+        return store_at(values,0).*+marker.n+bytes[0]
     }
 }
 

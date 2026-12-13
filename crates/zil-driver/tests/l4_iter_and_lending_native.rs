@@ -1173,8 +1173,8 @@ fn source_cross_desc_store_borrow_rejected_and_distinct_owners_native() {
 fn bad_alias(a: Store<i64>, b: Store<i64>) -> i64 {
     let r1 = store_at(a, 0)
     let r2 = store_at_mut(b, 0)
-    *r2 = 99
-    return *r1
+    r2.* = 99
+    return r1.*
 }
 
 fn main() -> i32 {
@@ -1214,8 +1214,8 @@ fn main() -> i32 {
     store_push(s1, 20)
     let r0 = store_at(s0, 0)
     let r1 = store_at_mut(s1, 0)
-    *r1 = *r1 + *r0
-    if *r0 != 10 || *r1 != 30 { return 2 }
+    r1.* = r1.* + r0.*
+    if r0.* != 10 || r1.* != 30 { return 2 }
     return 0
 }
 "#;

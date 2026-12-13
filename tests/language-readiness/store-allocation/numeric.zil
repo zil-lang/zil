@@ -4,8 +4,8 @@ struct Sample{inner:Inner;pair:(u64,usize);lanes:[i64;2];single:f32;double:f64;t
 fn sample(tag:i32)->Sample{return Sample{inner:Inner{unit:(),flag:true,tiny:251u8,short:65001u16,negative:-1234567},pair:(18446744073709551615u64,4294967295usize),lanes:[-9223372036854775807,9223372036854775807],single:1.25f32,double:-9.5f64,tag:tag}}
 fn intact(value:Sample,tag:i32)->bool{return value.inner.flag && value.inner.tiny==251u8 && value.inner.short==65001u16 && value.inner.negative== -1234567 && value.pair.0==18446744073709551615u64 && value.pair.1==4294967295usize && value.lanes[0]== -9223372036854775807 && value.lanes[1]==9223372036854775807 && value.single==1.25f32 && value.double== -9.5f64 && value.tag==tag}
 fn copy<T:Copy>(value:T)->T{return value}
-fn relay(value:Sample!void)->Sample!void{return value}
-fn pop(items:Store<Sample>)->void!Sample{return store_pop(items)}
+fn relay(value:void!Sample)->void!Sample{return value}
+fn pop(items:Store<Sample>)->Sample!void{return store_pop(items)}
 fn main()->i32{
     let items:Store<Sample>=store_new()
     if store_len(items)!=0 || store_capacity(items)!=0{return 1}
@@ -29,7 +29,7 @@ fn main()->i32{
     if store_len(items)!=2 || store_capacity(items)!=2{return 10}
     if store_reserve(items,-1) || store_reserve(items,9223372036854775807){return 11}
     if store_len(items)!=2 || store_capacity(items)!=2{return 12}
-    if !intact(*store_at(items,0),41) || !intact(*store_at(items,1),42){return 13}
+    if !intact(store_at(items,0).*,41) || !intact(store_at(items,1).*,42){return 13}
     let popped=pop(items)
     let popped_copy=copy(popped)
     match popped{.ok(value)=>{if !intact(value,42){return 14}},.err(())=>{return 15}}

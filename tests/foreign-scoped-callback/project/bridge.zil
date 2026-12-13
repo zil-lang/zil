@@ -27,6 +27,6 @@ pub fn hit(label:i32){unsafe{driver_hit(label)}}
 pub fn dropped(label:i32){unsafe{driver_drop(label)}}
 pub fn factory(label:i32){unsafe{driver_factory(label)}}
 pub fn zero()->i32{unsafe{return driver_zero()}}
-pub fn run<F:FnMut(i32)->i32,B:FnOnce()->i32>(f:&mut F,body:B)->(bool,i32){
+pub fn run<F:FnMut(i32)->i32,B:FnOnce()->i32>(f:F~,body:B)->(bool,i32){
     unsafe{return c_with_callback(scope_register,scope_close,f,body)}
 }

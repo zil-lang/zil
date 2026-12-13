@@ -7,7 +7,7 @@ pub fn make<F: FnMut() -> i32>(callback: F) -> State<F> {
     return State::<F> { items: collection.empty(), callback: callback }
 }
 
-pub fn run<F: FnMut() -> i32 + SyncDrop>(state: State<F>, count: i64) -> void!i32 {
+pub fn run<F: FnMut() -> i32 + SyncDrop>(state: State<F>, count: i64) -> i32!void {
     var current = state
     if !collection.reserve(current.items, count) { return () }
     var index: i64 = 0
@@ -15,7 +15,7 @@ pub fn run<F: FnMut() -> i32 + SyncDrop>(state: State<F>, count: i64) -> void!i3
         collection.push(current.items, model.item(i32(index) + 65))
         index += 1
     }
-    let callback = &mut current.callback
+    let callback = current.callback~
     let first = callback()
     let second = callback()
     if first != 1 || second != 2 { return 8 }

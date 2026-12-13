@@ -5,7 +5,7 @@ fn bad(offset:i64)->Step {
     return Step{value:0,next:offset,valid:false}
 }
 
-pub fn decode(bytes:&[u8],offset:i64)->Step {
+pub fn decode(bytes:[u8]^,offset:i64)->Step {
     if offset<0 || offset>=bytes.len(){return bad(offset)}
     let first=i64(bytes[offset]);
     if first<128{return Step{value:first,next:offset+1,valid:true}}

@@ -4,8 +4,8 @@ impl Drop for R{fn drop(self:Self){unsafe{putchar(.code);}}}
 enum E{Left(manages R,i32),Right(i32,manages R),Empty}
 fn fresh(input:E)->R contract{result(create)}{
     var value=input;
-    let target=&mut value;
-    *target=E.Right(42,R{code:66});
+    let target=value~;
+    target.*=E.Right(42,R{code:66});
     match value{
         E.Left(r,n)=>{return give r;},
         E.Right(n,r)=>{return give r;},

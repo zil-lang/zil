@@ -11,7 +11,7 @@ pub enum Packet{Empty,Data(Event)}
 pub package OwnedFault{pub packet:Packet}
 pub package Leaf{manages mark:Mark;manages bytes:ByteBuffer;pub code:i32}
 pub package Items{manages values:Store<Leaf>}
-pub fn prepare(cancel:bool,label:i32,code:i32)->Fault!Event{
+pub fn prepare(cancel:bool,label:i32,code:i32)->Event!Fault{
     let mark=Mark{code:label}
     let payload=bytes_new()
     if !bytes_reserve(payload,1){return Fault.NoMemory}
@@ -19,7 +19,7 @@ pub fn prepare(cancel:bool,label:i32,code:i32)->Fault!Event{
     if cancel{return Fault.Cancelled}
     return Event{mark:give mark,payload:give payload,code:code}
 }
-pub fn prepare_owned_error()->OwnedFault!Event{
+pub fn prepare_owned_error()->Event!OwnedFault{
     let mark=Mark{code:65}
     let payload=bytes_new()
     if !bytes_reserve(payload,1){return OwnedFault{packet:Packet.Empty}}
@@ -52,7 +52,7 @@ pub fn packet(packet:Packet)->i32{
         Packet.Data(event)=>{return render(reply(event,1),42)}
     }
 }
-pub fn items()->Fault!Items{
+pub fn items()->Items!Fault{
     let values:Store<Leaf>=store_new()
     if !store_reserve(values,2){return Fault.NoMemory}
     for i in 0..2{

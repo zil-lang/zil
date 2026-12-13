@@ -13,7 +13,7 @@ pub fn roots()->i32{unsafe{return driver_roots()}}
 pub fn hit(label:i32){unsafe{driver_hit(label)}}
 fn pump(value:i32)->i32{unsafe{return driver_pump(value)}}
 fn body_tick()->i32{unsafe{return driver_body()}}
-pub fn run<F:FnMut(i32)->i32>(f:&mut F)->(bool,i32){
+pub fn run<F:FnMut(i32)->i32>(f:F~)->(bool,i32){
     let body=()->i32=>{
         body_tick()
         if pump(2)!=4{return 121}

@@ -14,7 +14,7 @@ fn main() -> i32 {
     helpers.emit(i32(values[0]))
     var count = 0
     while count < input - 48 {
-        let result = helpers.edit(&mut callback, &mut values[..])
+        let result = helpers.edit(callback~, values[..]~)
         if result < 0 { return 1 }
         if result != count + 1 || values[1] != u8(98 + count) { return 8 }
         helpers.emit(i32(values[0]))

@@ -327,10 +327,10 @@ fn main() -> i32 {
         }
 
         // Request close while t3 still holds raw userdata (before draining).
-        async_registration_request_close(&mut reg)
+        async_registration_request_close(reg~)
 
         // Poll while raw holder t3 is not drained MUST return Pending and must NOT drop `mark` yet.
-        match async_registration_poll_close(&mut reg) {
+        match async_registration_poll_close(reg~) {
             Poll.Pending() => {},
             Poll.Ready(_) => { return 21 }
         }
@@ -339,7 +339,7 @@ fn main() -> i32 {
         host_release_t3()
 
         loop {
-            match async_registration_poll_close(&mut reg) {
+            match async_registration_poll_close(reg~) {
                 Poll.Pending() => { continue },
                 Poll.Ready(_) => { break }
             }
@@ -520,9 +520,9 @@ fn worker(seed: i32) -> i32 {
         putchar(83) // 'S'
         task_yield()
         putchar(88) // 'X' (must not run when cancelled)
-        async_registration_request_close(&mut reg)
+        async_registration_request_close(reg~)
         loop {
-            match async_registration_poll_close(&mut reg) {
+            match async_registration_poll_close(reg~) {
                 Poll.Pending() => { task_yield(); continue },
                 Poll.Ready(_) => { break }
             }
@@ -538,20 +538,20 @@ fn main() -> i32 {
             .ok(t) => {
                 var task = give t
                 // 1. Poll starts worker: installs registration (cb(2)==40), prints 'S', yields.
-                match task_poll(&mut task) {
+                match task_poll(task~) {
                     .ok(p) => { match p { Poll.Pending() => {}, Poll.Ready(_) => { return 11 } } },
                     .err(_) => { return 12 }
                 }
                 // 2. Request cancel on task. First poll_close unwinds `reg` -> drain returns 0 -> Pending!
-                task_request_cancel(&mut task)
-                match task_poll_close(&mut task) {
+                task_request_cancel(task~)
+                match task_poll_close(task~) {
                     Poll.Pending() => {},
                     Poll.Ready(_) => { return 13 }
                 }
                 // 3. External host pumps queued event (late callback rejected) and clears queue.
                 q_pump()
                 // 4. Second poll_close drains `reg` -> drops Note('R') -> drops outer Note('O') -> Ready!
-                match task_poll_close(&mut task) {
+                match task_poll_close(task~) {
                     Poll.Ready(_) => {},
                     Poll.Pending() => { return 14 }
                 }
@@ -713,8 +713,8 @@ extern "C" fn drn(tok: c_handle) -> i32;
 fn main() -> i32 {
     let cb = move (x: i32) -> i32 => x + 1
     var h = c_register_async(reg, req, drn, cb)
-    async_registration_request_close(&mut h)
-    let _ = async_registration_poll_close(&mut h)
+    async_registration_request_close(h~)
+    let _ = async_registration_poll_close(h~)
     async_registration_finish_destroy(give h)
     return 0
 }

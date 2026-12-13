@@ -9,7 +9,7 @@ fn make(n:u64)->Holder {
     return Holder{data:give items}
 }
 fn relay(value:(Holder,i32))->(Holder,i32) { return value }
-fn fallible(value:Holder,fail:bool)->Fault!Holder {
+fn fallible(value:Holder,fail:bool)->Holder!Fault {
     if fail { return Fault.Bad() }
     return value
 }

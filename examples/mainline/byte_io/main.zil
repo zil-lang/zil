@@ -4,7 +4,7 @@ import io
 fn main() -> i32 {
     var buffer = io.empty()
     loop {
-        let count = io.read_chunk(0, &mut buffer)
+        let count = io.read_chunk(0, buffer~)
         if count < 0 { return 1 }
         if count == 0 { break }
         var index = 0
@@ -13,7 +13,7 @@ fn main() -> i32 {
             if byte >= 97u8 && byte <= 122u8 { buffer[index] = byte - 32u8 }
             index = index + 1
         }
-        if io.write_all(1, &mut buffer, count) != 0 { return 2 }
+        if io.write_all(1, buffer~, count) != 0 { return 2 }
     }
     return 0
 }

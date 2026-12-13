@@ -9,7 +9,7 @@ fn check_double(index:i32)->i32 {
     unsafe{input=input_f64(index)}
     match float.format_f64(input) {
         .err(_)=>{return 1},
-        .ok(text)=>{match float.parse_f64(&text.bytes[..text.len]){
+        .ok(text)=>{match float.parse_f64(text.bytes[..text.len]^){
             .err(_)=>{return 2},
             .ok(value)=>{var same:i32=0;unsafe{same=check_f64(value,index)};if same!=1{return 3}}
         }}
@@ -21,7 +21,7 @@ fn check_single(index:i32)->i32 {
     unsafe{input=input_f32(index)}
     match float.format_f32(input) {
         .err(_)=>{return 4},
-        .ok(text)=>{match float.parse_f32(&text.bytes[..text.len]){
+        .ok(text)=>{match float.parse_f32(text.bytes[..text.len]^){
             .err(_)=>{return 5},
             .ok(value)=>{var same:i32=0;unsafe{same=check_f32(value,index)};if same!=1{return 6}}
         }}

@@ -3,8 +3,8 @@ use super::*;
 use zil_driver::{NativeBackend, Optimization};
 use zil_ir::Type;
 
-const FORWARD: &str = "fn forward<T:Copy,life a>(p:&'a mut T)->&'a mut T{return p}fn result()->i64{var x:i64=40;let p=forward(&mut x);*p=*p+2;return x}";
-const SELECT: &str = "fn select<life b,T:Copy,life a>(q:&'b mut T,p:&'a mut T)->&'a mut T{return p}fn relay<T:Copy,life x,life y>(p:&'x mut T,q:&'y mut T)->&'x mut T{let r=select(q,p);let ignored=*q;return r}fn result()->i64{var x:i64=40;var y:i64=1;let r=relay(&mut x,&mut y);y=99;*r=*r+2;return x}";
+const FORWARD: &str = "fn forward<T:Copy,@a>(p:T~a)->T~a{return p}fn result()->i64{var x:i64=40;let p=forward(x~);p.*=p.*+2;return x}";
+const SELECT: &str = "fn select<@b,T:Copy,@a>(q:T~b,p:T~a)->T~a{return p}fn relay<T:Copy,@x,@y>(p:T~x,q:T~y)->T~x{let r=select(q,p);let ignored=q.*;return r}fn result()->i64{var x:i64=40;var y:i64=1;let r=relay(x~,y~);y=99;r.*=r.*+2;return x}";
 
 #[test]
 fn mixed_mutable_life_sources_have_real_native_addresses() {
@@ -16,12 +16,12 @@ fn mixed_mutable_life_sources_have_real_native_addresses() {
     for text in [
         FORWARD,
         SELECT,
-        "fn again<T:Copy,life T>(p:&'T mut T)->&'T mut T{let q=&mut *p;return q}fn result()->i64{var x:i64=40;let p=again::<i64>(&mut x);*p=*p+2;return x}",
-        "fn tail<T:Copy,life a>(p:&'a mut [T])->&'a mut [T]{return &mut p[1..]}fn result()->i64{var x:[i64;3]=[7,20,20];let p=tail(&mut x[..]);p[1]=22;return p[0]+p[1]}",
-        "struct Pair<T:Copy>{value:T}fn field<T:Copy,life a>(p:&'a mut Pair<T>)->&'a mut T{return &mut p.value}fn result()->i64{var x=Pair::<i64>{value:40};let p=field(&mut x);*p=*p+2;return x.value}",
-        "fn read<T:Copy,life a>(p:&'a mut T)->&'a T{return &*p}fn result()->i64{var x:i64=40;let p=read(&mut x);let n=*p;x=2;return n+x}",
-        "fn choose<T:Copy,life a>(p:&'a mut T,q:&'a mut T,flag:bool)->&'a mut T{if flag{return p}return q}fn result()->i64{var x:i64=1;var y:i64=40;let p=choose(&mut x,&mut y,false);*p=*p+2;return y}",
-        "fn select<T:Copy,life a>(q:&'a T,p:&'a mut T)->&'a mut T{return p}fn relay<T:Copy,life a>(q:&'a T,p:&'a mut T)->&'a mut T{return select(q,p)}fn result()->i64{var q:i64=1;var x:i64=40;let p=relay(&q,&mut x);q=99;*p=*p+2;return x}",
+        "fn again<T:Copy,@T>(p:T~T)->T~T{let q=p.*~;return q}fn result()->i64{var x:i64=40;let p=again::<i64>(x~);p.*=p.*+2;return x}",
+        "fn tail<T:Copy,@a>(p:[T]~a)->[T]~a{return p[1..]~}fn result()->i64{var x:[i64;3]=[7,20,20];let p=tail(x[..]~);p[1]=22;return p[0]+p[1]}",
+        "struct Pair<T:Copy>{value:T}fn field<T:Copy,@a>(p:Pair<T>~a)->T~a{return p.value~}fn result()->i64{var x=Pair::<i64>{value:40};let p=field(x~);p.*=p.*+2;return x.value}",
+        "fn read<T:Copy,@a>(p:T~a)->T^a{return p.*^}fn result()->i64{var x:i64=40;let p=read(x~);let n=p.*;x=2;return n+x}",
+        "fn choose<T:Copy,@a>(p:T~a,q:T~a,flag:bool)->T~a{if flag{return p}return q}fn result()->i64{var x:i64=1;var y:i64=40;let p=choose(x~,y~,false);p.*=p.*+2;return y}",
+        "fn select<T:Copy,@a>(q:T^a,p:T~a)->T~a{return p}fn relay<T:Copy,@a>(q:T^a,p:T~a)->T~a{return select(q,p)}fn result()->i64{var q:i64=1;var x:i64=40;let p=relay(q^,x~);q=99;p.*=p.*+2;return x}",
         "fn forward<T:Copy,life a>(p:&'a mut T)->&'a mut T{return p}fn adjust(p:&mut i64){let q=forward(p);defer{*q=*q+2}}fn result()->i64{var x:i64=40;adjust(&mut x);return x}",
     ] {
         for backend in &backends {
@@ -52,12 +52,12 @@ fn mixed_mutable_life_sources_have_real_native_addresses() {
 #[test]
 fn mixed_mutable_unused_definitions_reject_wrong_roots_and_aliases() {
     for text in [
-        "fn bad<T:Copy,life a,life b>(p:&'a mut T,q:&'b mut T)->&'a mut T{return q}fn main(){}",
-        "fn bad<T:Copy,life a>(p:&'a mut T)->&'a mut T{var x=*p;return &mut x}fn main(){}",
-        "fn bad<T:Copy,life a>(p:&'a T)->&'a mut T{return &mut *p}fn main(){}",
-        "fn bad<T:Copy,life a>(p:&'a mut T)->&'a mut T{let q=&mut *p;let r=&mut *p;*q=*r;return p}fn main(){}",
-        "fn bad<T:Copy,life a>(p:&'a mut T,flag:bool)->&'a mut T{let q=&*p;if flag{let r=&mut *p;}let value=*q;return p}fn main(){}",
-        "fn pair<T:Copy,life a>(p:&'a mut T,q:&'a mut T){}fn bad<T:Copy,life a>(p:&'a mut T){pair(p,p)}fn main(){}",
+        "fn bad<T:Copy,@a,@b>(p:T~a,q:T~b)->T~a{return q}fn main(){}",
+        "fn bad<T:Copy,@a>(p:T~a)->T~a{var x=p.*;return x~}fn main(){}",
+        "fn bad<T:Copy,@a>(p:T^a)->T~a{return p.*~}fn main(){}",
+        "fn bad<T:Copy,@a>(p:T~a)->T~a{let q=p.*~;let r=p.*~;q.*=r.*;return p}fn main(){}",
+        "fn bad<T:Copy,@a>(p:T~a,flag:bool)->T~a{let q=p.*^;if flag{let r=p.*~;}let value=q.*;return p}fn main(){}",
+        "fn pair<T:Copy,@a>(p:T~a,q:T~a){}fn bad<T:Copy,@a>(p:T~a){pair(p,p)}fn main(){}",
     ] {
         let report = compile_source(&source(text), &CompileOptions::default());
         assert_eq!(
@@ -187,7 +187,7 @@ fn mixed_mutable_phases_keep_exact_fresh_request_budgets() {
 #[test]
 fn module_ct_live_and_restored_caches_recheck_mixed_mutable_sources() {
     let temp = Temp::new();
-    let api = "pub fn first<T:Copy,life a>(p:&'a mut T,q:&'a mut T)->&'a mut T{return p}";
+    let api = "pub fn first<T:Copy,@a>(p:T~a,q:T~a)->T~a{return p}";
     let main = "import api;fn constant()->i64{return 2}fn result()->i64{var x:i64=40;var y:i64=1;let extra=#(constant());let p=api.first(&mut x,&mut y);y=99;*p=*p+extra;return x}";
     let project = |api: &str, main: &str| zil_driver::ProjectSources {
         root: ModuleId(0),

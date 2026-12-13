@@ -1,6 +1,6 @@
-trait A{fn a<U:Copy>(self:&Self,value:U)->i32;}
-trait B{fn b<U:Copy>(self:&Self,value:U)->i32;}
-trait Run{fn run(self:&Self)->i32;}
+trait A{fn a<U:Copy>(self:Self^,value:U)->i32;}
+trait B{fn b<U:Copy>(self:Self^,value:U)->i32;}
+trait Run{fn run(self:Self^)->i32;}
 struct Data<T:Copy>{value:T}
 impl<T:Copy> A for Data<T>{fn a<U:Copy>(value:U)->i32{return 7}}
 impl<T:Copy> B for Data<T>{fn b<U:Copy>(value:U)->i32{return 11}}

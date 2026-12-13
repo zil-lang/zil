@@ -28,18 +28,18 @@ fn checked(value:Root)->Root {
     root.child=pair
     return root
 }
-fn replace(target:&mut Root,n:u64) { *target=make(n) }
+fn replace(target:Root~,n:u64) { target.*=make(n) }
 fn result()->u64 {
     var root=checked(relay(make(18446744073709551610u64)))
     let initial_pair=root.child
     let before=store_at(initial_pair.numbers,0)
-    if *before!=18446744073709551610u64 { return 1u64 }
+    if before.*!=18446744073709551610u64 { return 1u64 }
     root.child=initial_pair
-    replace(&mut root,18446744073709551612u64)
+    replace(root~,18446744073709551612u64)
     let serial=root.serial
     let pair=root.child
     let scalar=store_at(pair.numbers,0)
     let record=store_at(pair.records,0)
     if pair.stamp!=9 || serial!=11 || record.tag!=7 || record.n!=18446744073709551613u64 { return 2u64 }
-    return *scalar
+    return scalar.*
 }

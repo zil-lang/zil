@@ -2,9 +2,10 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use zil_base::{FileId, Limits, ModuleId, SourceUnit};
+use zil_syntax::ast::*;
 use zil_syntax::fix::migrate_15_to_20;
 use zil_syntax::lexer::lex;
-use zil_syntax::print::{PrintStyle, print_module_with_style, strip_spans};
+use zil_syntax::print::{print_module, strip_spans};
 use zil_syntax::syntax_table::{NodeForm, SYNTAX_TABLE, entry, surface};
 use zil_syntax::token::{Symbol, TokenKind};
 use zil_syntax::{parse, parse_with_limits};
@@ -102,93 +103,204 @@ fn lexer_longest_match_handles_all_zil2_tokens() {
 }
 
 #[test]
-fn with_statement_is_rejected_with_migration_diagnostic() {
-    let src = source_unit("fn main() { with x = 1 { let y = x; } }");
-    let parsed = parse(&src);
-    assert!(!parsed.is_ok(), "legacy `with x = expr` must be rejected");
-    assert!(
-        parsed
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "E-PARSE-WITH-REMOVED"),
-        "expected E-PARSE-WITH-REMOVED, got: {:?}",
-        parsed.diagnostics
-    );
+fn legacy_15_spellings_are_rejected_with_migration_diagnostics() {
+    let cases = [
+        (
+            "fn f() { with x = 1 { let y = x; } }",
+            "E-PARSE-WITH-REMOVED",
+        ),
+        ("fn f(x: &i32) {}", "E-PARSE-LEGACY-REF-TYPE"),
+        ("fn f(x: &mut i32) {}", "E-PARSE-LEGACY-REF-TYPE"),
+        ("fn f<life a>(x: i32^a) {}", "E-PARSE-LEGACY-LIFE"),
+        (
+            "type F = for<life a> fn(i32^a) -> i32^a",
+            "E-PARSE-LEGACY-LIFE",
+        ),
+        (
+            "fn f<@a>(x: i32^a) where 'a: 'b {}",
+            "E-LEX-LIFETIME-REMOVED",
+        ),
+        ("fn f(x: i32) { let p = &x; }", "E-PARSE-LEGACY-BORROW"),
+        ("fn f(x: i32) { let p = &mut x; }", "E-PARSE-LEGACY-BORROW"),
+        ("fn f(p: i32^) { let v = *p; }", "E-PARSE-LEGACY-DEREF"),
+        ("fn f(x: i32) { let y = ~x; }", "E-PARSE-LEGACY-BITNOT"),
+        (
+            "fn f(a: i32, b: i32) { let c = a ^ b; }",
+            "E-PARSE-LEGACY-XOR",
+        ),
+        ("fn f(a: i32) { a ^= 1; }", "E-PARSE-LEGACY-XOR-ASSIGN"),
+        ("fn f(x: i32?) -> i32? { return x?; }", "E-PARSE-LEGACY-TRY"),
+        (
+            "fn f(x: i32) { match x { ref a => {} } }",
+            "E-PARSE-LEGACY-REF-PAT",
+        ),
+        (
+            "fn f(x: i32) { match x { &a => {} } }",
+            "E-PARSE-LEGACY-DEREF-PAT",
+        ),
+        ("fn f() { my_ext! { a + b } }", "E-PARSE-LEGACY-SYNTAX-EXT"),
+    ];
+    for (src_text, expected_code) in cases {
+        let parsed = parse(&source_unit(src_text));
+        assert!(
+            !parsed.is_ok(),
+            "expected legacy syntax to be rejected: {src_text}"
+        );
+        assert!(
+            parsed.diagnostics.iter().any(|d| d.code == expected_code),
+            "source: {src_text}\nexpected {expected_code}, got: {:?}",
+            parsed.diagnostics
+        );
+    }
 }
 
 #[test]
-fn fix_migrates_15_types_expressions_patterns_and_preserves_comments() {
-    let input = r#"// keep leading comment
-fn demo<life a, T: Transfer + Sync>(
-    x: &'a mut i32,
-    y: &'a [u8],
-    res: E!T?,
-    opt_ref: &'a mut (E!i32)?,
-    ref_to_opt: &'a mut ((E!i32)?),
-    cb: for<life b> fn(&'b i32) -> &'b i32,
-) -> E!i32 {
+fn zil2_full_surface_parses_and_round_trips_identically() {
+    let input = r#"struct @Graph<T>: u32 {
+    nodes: [T],
+}
+
+struct @Arena {
+    data: i32,
+}
+
+fn demo<@a, @b, T: Send + Share>(
+    x: i32~a,
+    y: [u8]^(a, b),
+    p: T@a,
+    raw_r: T^&,
+    raw_w: T~&,
+    opt_raw: T^&?,
+    res: T?!E,
+    ok_err: i32!E1 | E2,
+    cb: for<@c> fn(i32^c) -> i32^c with sync,
+) -> i32!E where @a: @b with @a{data~, _^}, self{x^}, sync {
     var v = 10;
-    let p = &v;
-    let q = &mut v;
-    let d = *p;
-    let inv = ~d;
-    let xored = d ^ 3;
-    v ^= 1;
-    let ok_val = res?;
-    match p {
-        ref a => {}
-        ref mut b => {}
+    let r = v^;
+    let w = v~;
+    let d = r.*;
+    let addr_r = v.^&;
+    let addr_w = v.~&;
+    let placed = v@a;
+    let inv = !d;
+    let neg_prop = !res!;
+    let xored = d |^ 3;
+    v |^= 1;
+    let chained = opt?.field?.method(1)![0].*;
+    let idx = opt?[0]?.x;
+    let fb = opt ?? other ?? 0;
+    let cmp_fb = opt ?? 0 == 1;
+    let div_fb = opt ?? return .err(E {});
+    opt ??= 42;
+    let merged = grp: @a {
+        let inner = 1@;
+        return inner;
+    };
+    let synced = sync {
+        let k = 1;
+    };
+    let handle = go@a {
+        let j = 2;
+    };
+    let ext = #my_ext { a + b };
+    match opt {
+        t^? => {},
+        u~ => {},
+        .ok(val) => {},
+        .err(e) => {},
+        _ => {},
     }
-    return ok_val;
+    return .ok(v);
 }
 "#;
-    let migrated = migrate_15_to_20(&source_unit(input)).expect("migration succeeds");
+    let parsed1 = parse(&source_unit(input));
     assert!(
-        migrated.contains("// keep leading comment"),
-        "comment was lost:\n{migrated}"
+        parsed1.is_ok(),
+        "ZIL 2.0 parse failed: {:?}",
+        parsed1.diagnostics
     );
+    let printed = print_module(&parsed1.module);
+    let parsed2 = parse(&source_unit(&printed));
     assert!(
-        migrated.contains("fn demo<@a, T: Send + Share>("),
-        "generics/bounds not migrated:\n{migrated}"
+        parsed2.is_ok(),
+        "re-parse failed:\ndiags={:?}\nprinted:\n{printed}",
+        parsed2.diagnostics
     );
-    assert!(migrated.contains("x: i32~a,"), "ref mut:\n{migrated}");
-    assert!(migrated.contains("y: [u8]^a,"), "ref slice:\n{migrated}");
-    assert!(migrated.contains("res: T?!E,"), "error union:\n{migrated}");
-    assert!(
-        migrated.contains("opt_ref: (i32!E)~a?,"),
-        "optional ref mut error:\n{migrated}"
-    );
-    assert!(
-        migrated.contains("ref_to_opt: ((i32!E)?)~a,"),
-        "ref mut to optional error:\n{migrated}"
-    );
-    assert!(
-        migrated.contains("cb: for<@b> fn(i32^b) -> i32^b,"),
-        "for<@b>:\n{migrated}"
-    );
-    assert!(migrated.contains(") -> i32!E {"), "ret error:\n{migrated}");
-    assert!(migrated.contains("let p = v^;"), "borrow:\n{migrated}");
-    assert!(migrated.contains("let q = v~;"), "borrow mut:\n{migrated}");
-    assert!(migrated.contains("let d = p.*;"), "deref:\n{migrated}");
-    assert!(migrated.contains("let inv = !d;"), "bitnot:\n{migrated}");
-    assert!(
-        migrated.contains("let xored = d |^ 3;"),
-        "bitxor:\n{migrated}"
-    );
-    assert!(migrated.contains("v |^= 1;"), "bitxor assign:\n{migrated}");
-    assert!(
-        migrated.contains("let ok_val = res!;"),
-        "propagate:\n{migrated}"
-    );
-    assert!(migrated.contains("a^ =>"), "ref pattern:\n{migrated}");
-    assert!(migrated.contains("b~ =>"), "ref mut pattern:\n{migrated}");
+    let mut ast1 = parsed1.module;
+    let mut ast2 = parsed2.module;
+    strip_spans(&mut ast1);
+    strip_spans(&mut ast2);
+    assert_eq!(ast1, ast2, "AST mismatch after round-trip:\n{printed}");
 }
 
 #[test]
-fn fix_migrates_syntax_extension_and_error_constructors() {
-    let input = r#"syntax use ext.macros as my_ext;
-fn f() -> E!i32 {
-    let x = my_ext! { a + b };
+fn zil2_operator_precedence_matches_spec() {
+    // 1. `??` is right-associative: `a ?? b ?? c` == `a ?? (b ?? c)`
+    let parsed = parse(&source_unit(
+        "fn f() { let x = a ?? b ?? c; let y = a ?? 0 == 1; let z = !ok()!; let w = a?.b()!.c; }",
+    ));
+    assert!(parsed.is_ok(), "{:?}", parsed.diagnostics);
+    let ItemKind::Function(f) = &parsed.module.items[0].kind else {
+        panic!()
+    };
+    let FunctionBody::Block(b) = &f.body else {
+        panic!()
+    };
+    // x = a ?? (b ?? c)
+    let StmtKind::Binding { value: vx, .. } = &b.statements[0].kind else {
+        panic!()
+    };
+    let ExprKind::Coalesce { else_expr, .. } = &vx.kind else {
+        panic!("expected Coalesce, got {:?}", vx.kind)
+    };
+    assert!(matches!(else_expr.kind, ExprKind::Coalesce { .. }));
+    // y = (a ?? 0) == 1  (cmp < ?? < range)
+    let StmtKind::Binding { value: vy, .. } = &b.statements[1].kind else {
+        panic!()
+    };
+    let ExprKind::Binary {
+        op: BinaryOp::Equal,
+        left,
+        ..
+    } = &vy.kind
+    else {
+        panic!("expected Equal at root, got {:?}", vy.kind)
+    };
+    assert!(matches!(left.kind, ExprKind::Coalesce { .. }));
+    // z = !(ok()!)
+    let StmtKind::Binding { value: vz, .. } = &b.statements[2].kind else {
+        panic!()
+    };
+    let ExprKind::Not { expr: inner } = &vz.kind else {
+        panic!("expected Not at root, got {:?}", vz.kind)
+    };
+    assert!(matches!(inner.kind, ExprKind::Propagate { .. }));
+    // w = OptionalChain { expr: a, postfix: [?.b, (), !, .c] }
+    let StmtKind::Binding { value: vw, .. } = &b.statements[3].kind else {
+        panic!()
+    };
+    let ExprKind::OptionalChain { postfix, .. } = &vw.kind else {
+        panic!("expected OptionalChain, got {:?}", vw.kind)
+    };
+    assert_eq!(postfix.len(), 4);
+    assert!(matches!(
+        postfix[0],
+        ChainStep::Member { optional: true, .. }
+    ));
+    assert!(matches!(postfix[1], ChainStep::Call { .. }));
+    assert!(matches!(postfix[2], ChainStep::Propagate { .. }));
+    assert!(matches!(
+        postfix[3],
+        ChainStep::Member {
+            optional: false,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn fix_rewrites_legacy_error_constructors_and_reserved_traits() {
+    let input = r#"fn f<T: Transfer + Sync>(x: i32) -> i32!E {
     if x > 0 {
         return error_ok(x);
     }
@@ -197,8 +309,8 @@ fn f() -> E!i32 {
 "#;
     let migrated = migrate_15_to_20(&source_unit(input)).expect("migration succeeds");
     assert!(
-        migrated.contains("#my_ext { a + b }"),
-        "syntax ext:\n{migrated}"
+        migrated.contains("fn f<T: Send + Share>"),
+        "traits:\n{migrated}"
     );
     assert!(migrated.contains("return .ok(x);"), "error_ok:\n{migrated}");
     assert!(
@@ -232,12 +344,20 @@ fn printer_round_trips_zil_corpus_modules() {
         .and_then(Path::parent)
         .expect("workspace root");
     let mut files = Vec::new();
-    for rel in ["lib/std", "examples", "conformance", "tests"] {
+    for rel in [
+        "lib/std",
+        "examples",
+        "conformance",
+        "tests",
+        "validation",
+        "benches",
+        "crates",
+    ] {
         collect_zil_files(&repo_root.join(rel), &mut files);
     }
     assert!(
-        files.len() >= 100,
-        "expected >= 100 corpus files, found {}",
+        files.len() >= 1800,
+        "expected >= 1800 corpus files, found {}",
         files.len()
     );
     let limits = Limits::default();
@@ -247,10 +367,10 @@ fn printer_round_trips_zil_corpus_modules() {
         let src = SourceUnit::new(FileId(0), ModuleId(0), file.to_string_lossy(), text);
         let parsed1 = parse_with_limits(&src, &limits);
         if !parsed1.is_ok() {
-            // Skip intentional parse-negative fixtures if any.
+            // Skip intentional parse-negative fixtures.
             continue;
         }
-        let printed = print_module_with_style(&parsed1.module, PrintStyle::Zil15);
+        let printed = print_module(&parsed1.module);
         let src2 = SourceUnit::new(FileId(0), ModuleId(0), "printed.zil", printed.clone());
         let parsed2 = parse_with_limits(&src2, &limits);
         assert!(
@@ -273,5 +393,5 @@ fn printer_round_trips_zil_corpus_modules() {
         );
         checked += 1;
     }
-    assert!(checked >= 20, "only round-tripped {checked} files");
+    assert!(checked >= 1800, "only round-tripped {checked} files");
 }

@@ -8,7 +8,7 @@ pub package Item { manages ticket: Ticket; manages data: ByteBuffer; pub code: i
 
 pub fn ticket(code: i32) -> Ticket contract { result(create) } => Ticket { code: code }
 
-pub fn make(code: i32, fail: bool) -> Fault!Item {
+pub fn make(code: i32, fail: bool) -> Item!Fault {
     let tag = Ticket { code: code }
     let data = bytes_new()
     if !bytes_reserve(data, 1) || !bytes_push(data, u8(code)) { return Fault.Memory }
@@ -16,9 +16,9 @@ pub fn make(code: i32, fail: bool) -> Fault!Item {
     return Item { ticket: give tag, data: give data, code: code }
 }
 
-pub fn relay(value: Fault!Item) -> Fault!Item { return value }
+pub fn relay(value: Item!Fault) -> Item!Fault { return value }
 
-pub fn owned_error(code: i32) -> Item!i32 {
+pub fn owned_error(code: i32) -> i32!Item {
     let data = bytes_new()
     bytes_reserve(data, 1)
     bytes_push(data, u8(code))

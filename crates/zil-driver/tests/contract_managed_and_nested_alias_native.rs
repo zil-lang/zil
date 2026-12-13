@@ -18,13 +18,13 @@ enum ChanState { Open, Closed }
 resource Channel { state: ChanState }
 package Context { manages handle: Channel; pub tag: i32; }
 
-fn flip_via_desc(ch: &Managed<Channel>) {
+fn flip_via_desc(ch: Managed<Channel>^) {
     let d: Channel = ch
     d.state = ChanState.Closed
     d.state = ChanState.Open
 }
 
-fn allowed_rollback(ch: &Managed<Channel>)
+fn allowed_rollback(ch: Managed<Channel>^)
     contract {
         requires(state(ch, ChanState.Open));
         provides(state(ch, ChanState.Open, ChanState.Closed));
@@ -34,12 +34,12 @@ fn allowed_rollback(ch: &Managed<Channel>)
     flip_via_desc(ch)
 }
 
-fn mutate_context_handle(c: &Context) {
+fn mutate_context_handle(c: Context^) {
     let d: Channel = c.handle
     d.state = ChanState.Closed
 }
 
-fn precise_handle_projection(c: &Context)
+fn precise_handle_projection(c: Context^)
     contract { effects(invalidates(c.handle)); }
 {
     mutate_context_handle(c)
@@ -47,9 +47,9 @@ fn precise_handle_projection(c: &Context)
 
 fn main() -> i32 {
     let ch = Channel { state: ChanState.Open }
-    allowed_rollback(&ch)
+    allowed_rollback(ch^)
     let ctx = Context { handle: give ch, tag: 7 }
-    precise_handle_projection(&ctx)
+    precise_handle_projection(ctx^)
     match ctx.handle.state {
         ChanState.Closed() => {
             if ctx.tag == 7 {
@@ -79,11 +79,11 @@ fn managed_describe_protocol_dyn_and_projection_violations_are_rejected() {
         r#"
 enum ChanState { Open, Closed }
 resource Channel { state: ChanState }
-fn change(ch: &Managed<Channel>) {
+fn change(ch: Managed<Channel>^) {
     let d: Channel = ch
     d.state = ChanState.Closed
 }
-fn bad(ch: &Managed<Channel>)
+fn bad(ch: Managed<Channel>^)
     contract {
         requires(state(ch, ChanState.Open));
         provides(state(ch, ChanState.Open));
@@ -93,7 +93,7 @@ fn bad(ch: &Managed<Channel>)
 }
 fn main() -> i32 {
     let ch = Channel { state: ChanState.Open }
-    bad(&ch)
+    bad(ch^)
     return 0
 }
 "#,
@@ -109,12 +109,12 @@ fn main() -> i32 {
         r#"
 enum ChanState { Open, Closed }
 resource Channel { state: ChanState }
-fn bounce(ch: &Managed<Channel>) {
+fn bounce(ch: Managed<Channel>^) {
     let d: Channel = ch
     d.state = ChanState.Closed
     d.state = ChanState.Open
 }
-fn bad(ch: &Managed<Channel>)
+fn bad(ch: Managed<Channel>^)
     contract {
         requires(state(ch, ChanState.Open));
         provides(state(ch, ChanState.Open, ChanState.Closed));
@@ -124,7 +124,7 @@ fn bad(ch: &Managed<Channel>)
 }
 fn main() -> i32 {
     let ch = Channel { state: ChanState.Open }
-    bad(&ch)
+    bad(ch^)
     return 0
 }
 "#,
@@ -142,16 +142,16 @@ enum ChanState { Open, Closed }
 resource Channel { state: ChanState }
 package Provider { manages channel: Channel; }
 trait Inspector {
-    fn inspect(self: &Self) -> i32;
+    fn inspect(self: Self^) -> i32;
 }
 impl Inspector for Provider {
-    fn inspect(self: &Self) -> i32 {
+    fn inspect(self: Self^) -> i32 {
         let d: Channel = self.channel
         d.state = ChanState.Closed
         return 1
     }
 }
-fn bad(r: &OwnedDyn<dyn Inspector>) -> i32
+fn bad(r: OwnedDyn<dyn Inspector>^) -> i32
     contract { effects(invalidates()); }
 {
     return r.inspect()
@@ -161,7 +161,7 @@ fn main() -> i32 {
     match owned_dyn::<dyn Inspector>(Provider { channel: give ch }) {
         .err(_) => { return 1 }
         .ok(owner) => {
-            let _ = bad(&owner)
+            let _ = bad(owner^)
         }
     }
     return 0
@@ -179,25 +179,25 @@ fn main() -> i32 {
         r#"
 enum ChanState { Open, Closed }
 resource Channel { state: ChanState }
-struct Context<life a> { leaf: &'a Managed<Channel> }
-struct ChanProvider<life a> { channel: &'a Managed<Channel> }
+struct Context<@a> { leaf: Managed<Channel>^a }
+struct ChanProvider<@a> { channel: Managed<Channel>^a }
 trait Inspector {
-    fn inspect(self: &Self) -> i32;
+    fn inspect(self: Self^) -> i32;
 }
-impl<life a> Inspector for ChanProvider<'a> {
-    fn inspect(self: &Self) -> i32 {
+impl<@a> Inspector for ChanProvider<@a> {
+    fn inspect(self: Self^) -> i32 {
         let d: Channel = self.channel
         d.state = ChanState.Closed
         return 1
     }
 }
-fn bad<life a>(ch: &'a Managed<Channel>)
+fn bad<@a>(ch: Managed<Channel>^a)
     contract {
         requires(state(ch, ChanState.Open));
         provides(state(ch, ChanState.Open));
     }
 {
-    match owned_dyn::<dyn Inspector, Context<'a>>(ChanProvider::<'a> { channel: ch }) {
+    match owned_dyn::<dyn Inspector, Context<@a>>(ChanProvider::<@a> { channel: ch }) {
         .err(_) => {}
         .ok(owner) => {
             let _ = owner.inspect()
@@ -206,7 +206,7 @@ fn bad<life a>(ch: &'a Managed<Channel>)
 }
 fn main() -> i32 {
     let ch = Channel { state: ChanState.Open }
-    bad(&ch)
+    bad(ch^)
     return 0
 }
 "#,
@@ -223,17 +223,17 @@ fn main() -> i32 {
 enum ChanState { Open, Closed }
 resource Channel { state: ChanState }
 package Context { manages handle: Channel; pub tag: i32; }
-fn change(c: &Context) {
+fn change(c: Context^) {
     let d: Channel = c.handle
     d.state = ChanState.Closed
 }
-fn bad(c: &Context) contract { effects(invalidates()); } {
+fn bad(c: Context^) contract { effects(invalidates()); } {
     change(c)
 }
 fn main() -> i32 {
     let ch = Channel { state: ChanState.Open }
     let ctx = Context { handle: give ch, tag: 7 }
-    bad(&ctx)
+    bad(ctx^)
     return 0
 }
 "#,
@@ -248,17 +248,17 @@ fn main() -> i32 {
 enum ChanState { Open, Closed }
 resource Channel { state: ChanState }
 package Context { manages handle: Channel; pub tag: i32; }
-fn change(c: &Context) {
+fn change(c: Context^) {
     let d: Channel = c.handle
     d.state = ChanState.Closed
 }
-fn bad(c: &Context) contract { effects(invalidates(c.tag)); } {
+fn bad(c: Context^) contract { effects(invalidates(c.tag)); } {
     change(c)
 }
 fn main() -> i32 {
     let ch = Channel { state: ChanState.Open }
     let ctx = Context { handle: give ch, tag: 7 }
-    bad(&ctx)
+    bad(ctx^)
     return 0
 }
 "#,
@@ -848,34 +848,34 @@ resource Channel { state: ChanState }
 resource OtherRes { state: ChanState }
 package Context { manages handle: Channel; pub tag: i32; }
 package OtherContext { manages other: OtherRes; pub tag: i32; }
-struct ContextBorrow<life a> { pub handle: &'a Managed<Channel>; pub tag: i32; }
+struct ContextBorrow<@a> { pub handle: Managed<Channel>^a; pub tag: i32; }
 
-fn mutate_context(c: &Context) {
+fn mutate_context(c: Context^) {
     let d: Channel = c.handle
     d.state = ChanState.Closed
 }
 
-fn mutate_context_contracted(c: &Context)
+fn mutate_context_contracted(c: Context^)
     contract { effects(invalidates(c.handle)); }
 {
     let d: Channel = c.handle
     d.state = ChanState.Closed
 }
 
-fn read_tag_only(c: &Context) -> i32
+fn read_tag_only(c: Context^) -> i32
     contract { effects(invalidates(c.tag)); }
 {
     return c.tag
 }
 
-fn mutate_other(o: &OtherContext) {
+fn mutate_other(o: OtherContext^) {
     let d: OtherRes = o.other
     d.state = ChanState.Closed
 }
 
 // 1. Explicit `requires(apart(ctx, ch))`: unannotated callee + contracted callee + inline Describe
 //    all preserve `ch == Open` while closing `ctx.handle`.
-fn apart_mutate_unannotated(ctx: &Context, ch: &Managed<Channel>)
+fn apart_mutate_unannotated(ctx: Context^, ch: Managed<Channel>^)
     contract {
         requires(state(ch, ChanState.Open), apart(ctx, ch));
         provides(state(ch, ChanState.Open));
@@ -884,7 +884,7 @@ fn apart_mutate_unannotated(ctx: &Context, ch: &Managed<Channel>)
     mutate_context(ctx)
 }
 
-fn apart_mutate_contracted(ctx: &Context, ch: &Managed<Channel>)
+fn apart_mutate_contracted(ctx: Context^, ch: Managed<Channel>^)
     contract {
         requires(state(ch, ChanState.Open), apart(ctx, ch));
         provides(state(ch, ChanState.Open));
@@ -893,7 +893,7 @@ fn apart_mutate_contracted(ctx: &Context, ch: &Managed<Channel>)
     mutate_context_contracted(ctx)
 }
 
-fn apart_mutate_inline(ctx: &Context, ch: &Managed<Channel>)
+fn apart_mutate_inline(ctx: Context^, ch: Managed<Channel>^)
     contract {
         requires(state(ch, ChanState.Open), apart(ctx, ch));
         provides(state(ch, ChanState.Open));
@@ -904,7 +904,7 @@ fn apart_mutate_inline(ctx: &Context, ch: &Managed<Channel>)
 }
 
 // 2. Disjoint field upper bound `effects(invalidates(c.tag))` does NOT require `apart(ctx, ch)`.
-fn disjoint_tag_preserves_ch(ctx: &Context, ch: &Managed<Channel>) -> i32
+fn disjoint_tag_preserves_ch(ctx: Context^, ch: Managed<Channel>^) -> i32
     contract {
         requires(state(ch, ChanState.Open));
         provides(state(ch, ChanState.Open));
@@ -914,7 +914,7 @@ fn disjoint_tag_preserves_ch(ctx: &Context, ch: &Managed<Channel>) -> i32
 }
 
 // 3. Unrelated resource type (`OtherRes` vs `Channel`) does NOT require `apart`.
-fn distinct_resource_type_preserves_ch(o: &OtherContext, ch: &Managed<Channel>)
+fn distinct_resource_type_preserves_ch(o: OtherContext^, ch: Managed<Channel>^)
     contract {
         requires(state(ch, ChanState.Open));
         provides(state(ch, ChanState.Open));
@@ -924,17 +924,17 @@ fn distinct_resource_type_preserves_ch(o: &OtherContext, ch: &Managed<Channel>)
 }
 
 // 4. By-value uniquely owned `Context` cannot alias `ch: &Managed<Channel>`.
-fn owned_context_preserves_ch(ctx: Context, ch: &Managed<Channel>)
+fn owned_context_preserves_ch(ctx: Context, ch: Managed<Channel>^)
     contract {
         requires(state(ch, ChanState.Open));
         provides(state(ch, ChanState.Open));
     }
 {
-    mutate_context(&ctx)
+    mutate_context(ctx^)
 }
 
 // 5. Borrowed aggregate `ContextBorrow<'a>` with explicit `requires(apart(cb, ch))`.
-fn apart_borrow_mutate<life a>(cb: ContextBorrow<'a>, ch: &Managed<Channel>)
+fn apart_borrow_mutate<@a>(cb: ContextBorrow<@a>, ch: Managed<Channel>^)
     contract {
         requires(state(ch, ChanState.Open), apart(cb, ch));
         provides(state(ch, ChanState.Open));
@@ -951,16 +951,16 @@ fn main() -> i32 {
     let ctx3 = Context { handle: Channel { state: ChanState.Open }, tag: 33 }
     let other_ctx = OtherContext { other: OtherRes { state: ChanState.Open }, tag: 44 }
 
-    let tag_val = disjoint_tag_preserves_ch(&ctx1, &ch_main)
-    apart_mutate_unannotated(&ctx1, &ch_main)
-    apart_mutate_contracted(&ctx2, &ch_main)
-    apart_mutate_inline(&ctx3, &ch_main)
-    distinct_resource_type_preserves_ch(&other_ctx, &ch_main)
-    owned_context_preserves_ch(Context { handle: Channel { state: ChanState.Open }, tag: 55 }, &ch_main)
+    let tag_val = disjoint_tag_preserves_ch(ctx1^, ch_main^)
+    apart_mutate_unannotated(ctx1^, ch_main^)
+    apart_mutate_contracted(ctx2^, ch_main^)
+    apart_mutate_inline(ctx3^, ch_main^)
+    distinct_resource_type_preserves_ch(other_ctx^, ch_main^)
+    owned_context_preserves_ch(Context { handle: Channel { state: ChanState.Open }, tag: 55 }, ch_main^)
 
     let ch_other = Channel { state: ChanState.Open }
-    let cb = ContextBorrow { handle: &ch_other, tag: 66 }
-    apart_borrow_mutate(cb, &ch_main)
+    let cb = ContextBorrow { handle: ch_other^, tag: 66 }
+    apart_borrow_mutate(cb, ch_main^)
 
     match ch_main.state {
         ChanState.Open() => {
@@ -1003,11 +1003,11 @@ fn nested_resource_alias_and_apart_violations_are_rejected() {
 enum ChanState { Open, Closed }
 resource Channel { state: ChanState }
 package Context { manages handle: Channel; pub tag: i32; }
-fn mutate_context(c: &Context) {
+fn mutate_context(c: Context^) {
     let d: Channel = c.handle
     d.state = ChanState.Closed
 }
-fn bad(ctx: &Context, ch: &Managed<Channel>)
+fn bad(ctx: Context^, ch: Managed<Channel>^)
     contract {
         requires(state(ch, ChanState.Open));
         provides(state(ch, ChanState.Open));
@@ -1017,7 +1017,7 @@ fn bad(ctx: &Context, ch: &Managed<Channel>)
 }
 fn main() -> i32 {
     let ctx = Context { handle: Channel { state: ChanState.Open }, tag: 1 }
-    bad(&ctx, &ctx.handle)
+    bad(ctx^, ctx.handle^)
     return 0
 }
 "#,
@@ -1034,12 +1034,12 @@ fn main() -> i32 {
 enum ChanState { Open, Closed }
 resource Channel { state: ChanState }
 package Context { manages handle: Channel; pub tag: i32; }
-fn bounce_context(c: &Context) {
+fn bounce_context(c: Context^) {
     let d: Channel = c.handle
     d.state = ChanState.Closed
     d.state = ChanState.Open
 }
-fn bad(ctx: &Context, ch: &Managed<Channel>)
+fn bad(ctx: Context^, ch: Managed<Channel>^)
     contract {
         requires(state(ch, ChanState.Open));
         provides(state(ch, ChanState.Open, ChanState.Closed));
@@ -1049,7 +1049,7 @@ fn bad(ctx: &Context, ch: &Managed<Channel>)
 }
 fn main() -> i32 {
     let ctx = Context { handle: Channel { state: ChanState.Open }, tag: 1 }
-    bad(&ctx, &ctx.handle)
+    bad(ctx^, ctx.handle^)
     return 0
 }
 "#,
@@ -1066,7 +1066,7 @@ fn main() -> i32 {
 enum ChanState { Open, Closed }
 resource Channel { state: ChanState }
 package Context { manages handle: Channel; pub tag: i32; }
-fn bad(ctx: &Context, ch: &Managed<Channel>)
+fn bad(ctx: Context^, ch: Managed<Channel>^)
     contract {
         requires(state(ch, ChanState.Open));
         provides(state(ch, ChanState.Open));
@@ -1077,7 +1077,7 @@ fn bad(ctx: &Context, ch: &Managed<Channel>)
 }
 fn main() -> i32 {
     let ctx = Context { handle: Channel { state: ChanState.Open }, tag: 1 }
-    bad(&ctx, &ctx.handle)
+    bad(ctx^, ctx.handle^)
     return 0
 }
 "#,
@@ -1093,7 +1093,7 @@ fn main() -> i32 {
 enum ChanState { Open, Closed }
 resource Channel { state: ChanState }
 package Context { manages handle: Channel; pub tag: i32; }
-fn bad(ctx: &Context, ch: &Managed<Channel>)
+fn bad(ctx: Context^, ch: Managed<Channel>^)
     contract {
         requires(state(ch, ChanState.Open));
     }
@@ -1104,7 +1104,7 @@ fn bad(ctx: &Context, ch: &Managed<Channel>)
 }
 fn main() -> i32 {
     let ctx = Context { handle: Channel { state: ChanState.Open }, tag: 1 }
-    bad(&ctx, &ctx.handle)
+    bad(ctx^, ctx.handle^)
     return 0
 }
 "#,
@@ -1121,13 +1121,13 @@ fn main() -> i32 {
 enum ChanState { Open, Closed }
 resource Channel { state: ChanState }
 package Context { manages handle: Channel; pub tag: i32; }
-fn mutate_ctx(c: &Context)
+fn mutate_ctx(c: Context^)
     contract { effects(invalidates(c.handle)); }
 {
     let d: Channel = c.handle
     d.state = ChanState.Closed
 }
-fn bad(ctx: &Context, ch: &Managed<Channel>)
+fn bad(ctx: Context^, ch: Managed<Channel>^)
     contract {
         requires(state(ch, ChanState.Open));
         provides(state(ch, ChanState.Open));
@@ -1137,7 +1137,7 @@ fn bad(ctx: &Context, ch: &Managed<Channel>)
 }
 fn main() -> i32 {
     let ctx = Context { handle: Channel { state: ChanState.Open }, tag: 1 }
-    bad(&ctx, &ctx.handle)
+    bad(ctx^, ctx.handle^)
     return 0
 }
 "#,
@@ -1152,14 +1152,14 @@ fn main() -> i32 {
 enum ChanState { Open, Closed }
 resource Channel { state: ChanState }
 package Context { manages handle: Channel; pub tag: i32; }
-fn bounce_ctx(c: &Context)
+fn bounce_ctx(c: Context^)
     contract { effects(invalidates(c.handle)); }
 {
     let d: Channel = c.handle
     d.state = ChanState.Closed
     d.state = ChanState.Open
 }
-fn bad(ctx: &Context, ch: &Managed<Channel>)
+fn bad(ctx: Context^, ch: Managed<Channel>^)
     contract {
         requires(state(ch, ChanState.Open));
         provides(state(ch, ChanState.Open, ChanState.Closed));
@@ -1169,7 +1169,7 @@ fn bad(ctx: &Context, ch: &Managed<Channel>)
 }
 fn main() -> i32 {
     let ctx = Context { handle: Channel { state: ChanState.Open }, tag: 1 }
-    bad(&ctx, &ctx.handle)
+    bad(ctx^, ctx.handle^)
     return 0
 }
 "#,
@@ -1185,8 +1185,8 @@ fn main() -> i32 {
         r#"
 enum ChanState { Open, Closed }
 resource Channel { state: ChanState }
-struct ContextBorrow<life a> { pub handle: &'a Managed<Channel>; pub tag: i32; }
-fn bad<life a>(cb: ContextBorrow<'a>, ch: &Managed<Channel>)
+struct ContextBorrow<@a> { pub handle: Managed<Channel>^a; pub tag: i32; }
+fn bad<@a>(cb: ContextBorrow<@a>, ch: Managed<Channel>^)
     contract {
         requires(state(ch, ChanState.Open));
         provides(state(ch, ChanState.Open));
@@ -1197,8 +1197,8 @@ fn bad<life a>(cb: ContextBorrow<'a>, ch: &Managed<Channel>)
 }
 fn main() -> i32 {
     let ch = Channel { state: ChanState.Open }
-    let cb = ContextBorrow { handle: &ch, tag: 1 }
-    bad(cb, &ch)
+    let cb = ContextBorrow { handle: ch^, tag: 1 }
+    bad(cb, ch^)
     return 0
 }
 "#,
@@ -1215,7 +1215,7 @@ enum ChanState { Open, Closed }
 resource Channel { state: ChanState }
 package Context { manages handle: Channel; pub tag: i32; }
 package Outer { pub inner: Context; pub id: i32; }
-fn bad(o: &Outer, ch: &Managed<Channel>)
+fn bad(o: Outer^, ch: Managed<Channel>^)
     contract {
         requires(state(ch, ChanState.Open));
         provides(state(ch, ChanState.Open));
@@ -1226,7 +1226,7 @@ fn bad(o: &Outer, ch: &Managed<Channel>)
 }
 fn main() -> i32 {
     let o = Outer { inner: Context { handle: Channel { state: ChanState.Open }, tag: 1 }, id: 2 }
-    bad(&o, &o.inner.handle)
+    bad(o^, o.inner.handle^)
     return 0
 }
 "#,
@@ -1244,16 +1244,16 @@ enum ChanState { Open, Closed }
 resource Channel { state: ChanState }
 package Provider { manages channel: Channel; }
 trait Inspector {
-    fn inspect(self: &Self) -> i32;
+    fn inspect(self: Self^) -> i32;
 }
 impl Inspector for Provider {
-    fn inspect(self: &Self) -> i32 {
+    fn inspect(self: Self^) -> i32 {
         let d: Channel = self.channel
         d.state = ChanState.Closed
         return 1
     }
 }
-fn bad(r: &OwnedDyn<dyn Inspector>, ch: &Managed<Channel>)
+fn bad(r: OwnedDyn<dyn Inspector>^, ch: Managed<Channel>^)
     contract {
         requires(state(ch, ChanState.Open));
         provides(state(ch, ChanState.Open));
@@ -1266,7 +1266,7 @@ fn main() -> i32 {
     match owned_dyn::<dyn Inspector>(Provider { channel: Channel { state: ChanState.Open } }) {
         .err(_) => { return 1 }
         .ok(owner) => {
-            bad(&owner, &ch)
+            bad(owner^, ch^)
         }
     }
     return 0
@@ -1285,7 +1285,7 @@ fn main() -> i32 {
 enum ChanState { Open, Closed }
 resource Channel { state: ChanState }
 package Context { manages handle: Channel; pub tag: i32; }
-fn good_apart(ctx: &Context, ch: &Managed<Channel>)
+fn good_apart(ctx: Context^, ch: Managed<Channel>^)
     contract {
         requires(apart(ctx, ch));
     }
@@ -1295,7 +1295,7 @@ fn good_apart(ctx: &Context, ch: &Managed<Channel>)
 }
 fn main() -> i32 {
     let ctx = Context { handle: Channel { state: ChanState.Open }, tag: 1 }
-    good_apart(&ctx, &ctx.handle)
+    good_apart(ctx^, ctx.handle^)
     return 0
 }
 "#,
@@ -1310,8 +1310,8 @@ fn main() -> i32 {
         r#"
 enum ChanState { Open, Closed }
 resource Channel { state: ChanState }
-struct ContextBorrow<life a> { pub handle: &'a Managed<Channel>; pub tag: i32; }
-fn good_apart<life a>(cb: ContextBorrow<'a>, ch: &Managed<Channel>)
+struct ContextBorrow<@a> { pub handle: Managed<Channel>^a; pub tag: i32; }
+fn good_apart<@a>(cb: ContextBorrow<@a>, ch: Managed<Channel>^)
     contract {
         requires(state(ch, ChanState.Open), apart(cb, ch));
         provides(state(ch, ChanState.Open));
@@ -1322,8 +1322,8 @@ fn good_apart<life a>(cb: ContextBorrow<'a>, ch: &Managed<Channel>)
 }
 fn main() -> i32 {
     let ch = Channel { state: ChanState.Open }
-    let cb = ContextBorrow { handle: &ch, tag: 1 }
-    good_apart(cb, &ch)
+    let cb = ContextBorrow { handle: ch^, tag: 1 }
+    good_apart(cb, ch^)
     return 0
 }
 "#,
@@ -1339,7 +1339,7 @@ fn main() -> i32 {
 enum ChanState { Open, Closed }
 resource Channel { state: ChanState }
 package Context { manages handle: Channel; pub tag: i32; }
-fn good_apart(ctx: &Context, ch: &Managed<Channel>)
+fn good_apart(ctx: Context^, ch: Managed<Channel>^)
     contract {
         requires(state(ch, ChanState.Open), apart(ctx, ch));
         provides(state(ch, ChanState.Open));
@@ -1348,7 +1348,7 @@ fn good_apart(ctx: &Context, ch: &Managed<Channel>)
     let d: Channel = ctx.handle
     d.state = ChanState.Closed
 }
-fn bad_forward(ctx: &Context, ch: &Managed<Channel>)
+fn bad_forward(ctx: Context^, ch: Managed<Channel>^)
     contract {
         requires(state(ch, ChanState.Open));
         provides(state(ch, ChanState.Open));
@@ -1359,7 +1359,7 @@ fn bad_forward(ctx: &Context, ch: &Managed<Channel>)
 fn main() -> i32 {
     let ctx = Context { handle: Channel { state: ChanState.Open }, tag: 1 }
     let ch = Channel { state: ChanState.Open }
-    bad_forward(&ctx, &ch)
+    bad_forward(ctx^, ch^)
     return 0
 }
 "#,

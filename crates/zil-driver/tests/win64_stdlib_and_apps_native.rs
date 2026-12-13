@@ -45,7 +45,7 @@ import std.net
 import std.path
 import std.time
 
-fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+fn bytes_eq(a: [u8]^, b: [u8]^) -> bool {
     if a.len() != b.len() { return false }
     var i: i64 = 0
     while i < a.len() {
@@ -55,7 +55,7 @@ fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
     return true
 }
 
-fn check_windows_paths() -> io.Error!i32 {
+fn check_windows_paths() -> i32!io.Error {
     if !bytes_eq(path.file_name("C:\\Users\\dev\\app.zil"), "app.zil") { return 10 }
     if !bytes_eq(path.parent("C:\\Users\\dev\\app.zil"), "C:\\Users\\dev") { return 11 }
     if !bytes_eq(path.extension("C:\\Users\\dev\\app.zil"), "zil") { return 12 }
@@ -63,18 +63,18 @@ fn check_windows_paths() -> io.Error!i32 {
     if !bytes_eq(path.parent("C:\\"), "") { return 14 }
     if !bytes_eq(path.parent("C:\\top"), "C:\\") { return 15 }
 
-    let n1 = path.normalize("C:\\a\\b\\..\\c//d\\")?
+    let n1 = path.normalize("C:\\a\\b\\..\\c//d\\")!
     if !bytes_eq(bytes_view(n1), "C:/a/c/d") { return 16 }
-    let n2 = path.normalize("C:\\..\\..\\root")?
+    let n2 = path.normalize("C:\\..\\..\\root")!
     if !bytes_eq(bytes_view(n2), "C:/root") { return 17 }
-    let n3 = path.normalize("\\\\srv\\share\\dir\\..\\file.txt")?
+    let n3 = path.normalize("\\\\srv\\share\\dir\\..\\file.txt")!
     if !bytes_eq(bytes_view(n3), "\\\\srv/share/file.txt") { return 18 }
 
-    let j1 = path.join("C:\\base", "D:\\override\\x.txt")?
+    let j1 = path.join("C:\\base", "D:\\override\\x.txt")!
     if !bytes_eq(bytes_view(j1), "D:\\override\\x.txt") { return 19 }
-    let j2 = path.join("C:\\base\\", "child.txt")?
+    let j2 = path.join("C:\\base\\", "child.txt")!
     if !bytes_eq(bytes_view(j2), "C:\\base\\child.txt") { return 20 }
-    let j3 = path.join("C:\\base", "child.txt")?
+    let j3 = path.join("C:\\base", "child.txt")!
     if !bytes_eq(bytes_view(j3), "C:\\base/child.txt") { return 21 }
     return 0
 }
@@ -99,20 +99,20 @@ fn check_float() -> i32 {
     match float.format_f64(12.5) {
         .err(_) => { return 37 }
         .ok(dec) => {
-            if !bytes_eq(&dec.bytes[0..dec.len], "12.5") { return 38 }
+            if !bytes_eq(dec.bytes[0..dec.len]^, "12.5") { return 38 }
         }
     }
     match float.format_f32(2.5f32) {
         .err(_) => { return 39 }
         .ok(dec) => {
-            if !bytes_eq(&dec.bytes[0..dec.len], "2.5") { return 40 }
+            if !bytes_eq(dec.bytes[0..dec.len]^, "2.5") { return 40 }
         }
     }
     return 0
 }
 
-fn main() -> io.Error!i32 {
-    let p_rc = check_windows_paths()?
+fn main() -> i32!io.Error {
+    let p_rc = check_windows_paths()!
     if p_rc != 0 { return p_rc }
     let f_rc = check_float()
     if f_rc != 0 { return f_rc }
@@ -125,7 +125,7 @@ fn main() -> io.Error!i32 {
 
     // std.env: args, env.get, current_dir.
     if env.arg_count() < 2 { return 51 }
-    let cwd = env.current_dir()?
+    let cwd = env.current_dir()!
     if bytes_len(cwd) == 0 { return 52 }
     match env.get("ZIL_WIN64_ENV_CHECK") {
         Option.None() => { return 53 }
@@ -139,9 +139,9 @@ fn main() -> io.Error!i32 {
         Option.None() => { return 55 }
         Option.Some(bin_path) => {
             let raw = [65u8, 10u8, 13u8, 10u8, 0u8, 26u8, 255u8, 90u8]
-            fs.write_bytes(bytes_view(bin_path), &raw[0..8])?
-            let back = fs.read_to_bytes(bytes_view(bin_path))?
-            if !bytes_eq(bytes_view(back), &raw[0..8]) { return 56 }
+            fs.write_bytes(bytes_view(bin_path), raw[0..8]^)!
+            let back = fs.read_to_bytes(bytes_view(bin_path))!
+            if !bytes_eq(bytes_view(back), raw[0..8]^) { return 56 }
             match fs.remove_file(bytes_view(bin_path)) {
                 .ok(_) => {}
                 .err(_) => { return 57 }
@@ -150,12 +150,12 @@ fn main() -> io.Error!i32 {
     }
 
     // Quick Winsock2 loopback bind/local_port/close check.
-    var listener = net.TcpListener.bind(net.localhost(), 0)?
-    let port = listener.local_port()?
+    var listener = net.TcpListener.bind(net.localhost(), 0)!
+    let port = listener.local_port()!
     if port <= 0 || port > 65535 { return 58 }
-    listener.close()?
+    listener.close()!
 
-    io.println("win64-std-ok")?
+    io.println("win64-std-ok")!
     return 0
 }
 "#;
@@ -452,7 +452,7 @@ import std.fs
 import std.io
 import std.path
 
-fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+fn bytes_eq(a: [u8]^, b: [u8]^) -> bool {
     if a.len() != b.len() { return false }
     var i: i64 = 0
     while i < a.len() {
@@ -462,7 +462,7 @@ fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
     return true
 }
 
-fn ends_with(hay: &[u8], needle: &[u8]) -> bool {
+fn ends_with(hay: [u8]^, needle: [u8]^) -> bool {
     if needle.len() > hay.len() { return false }
     let off = hay.len() - needle.len()
     var i: i64 = 0
@@ -473,17 +473,17 @@ fn ends_with(hay: &[u8], needle: &[u8]) -> bool {
     return true
 }
 
-fn run_unicode_checks() -> io.Error!i32 {
+fn run_unicode_checks() -> i32!io.Error {
     // 1. Lossless UTF-8 CLI args from Win32 GetCommandLineW() (incl. CJK, emoji, quotes, backslashes, empty arg).
     if env.arg_count() != 7 { return 10 }
-    let all_args = env.args()?
+    let all_args = env.args()!
     if store_len(all_args) != 7 { return 11 }
-    let root = bytes_view(*store_at(all_args, 1))
-    if !bytes_eq(bytes_view(*store_at(all_args, 2)), "中文参数") { return 12 }
-    if !bytes_eq(bytes_view(*store_at(all_args, 3)), "emoji 🚀 test") { return 13 }
-    if !bytes_eq(bytes_view(*store_at(all_args, 4)), "a\"b\\c") { return 14 }
-    if !bytes_eq(bytes_view(*store_at(all_args, 5)), "") { return 15 }
-    if !bytes_eq(bytes_view(*store_at(all_args, 6)), "café") { return 16 }
+    let root = bytes_view(store_at(all_args, 1).*)
+    if !bytes_eq(bytes_view(store_at(all_args, 2).*), "中文参数") { return 12 }
+    if !bytes_eq(bytes_view(store_at(all_args, 3).*), "emoji 🚀 test") { return 13 }
+    if !bytes_eq(bytes_view(store_at(all_args, 4).*), "a\"b\\c") { return 14 }
+    if !bytes_eq(bytes_view(store_at(all_args, 5).*), "") { return 15 }
+    if !bytes_eq(bytes_view(store_at(all_args, 6).*), "café") { return 16 }
 
     match env.arg(2) {
         Option.None() => { return 17 },
@@ -508,35 +508,35 @@ fn run_unicode_checks() -> io.Error!i32 {
         Option.None() => {}
     }
     let bad_utf8: [u8; 2] = [255u8, 254u8]
-    match env.get(&bad_utf8[0..2]) {
+    match env.get(bad_utf8[0..2]^) {
         Option.Some(_) => { return 23 },
         Option.None() => {}
     }
 
     // 3. Unicode current working directory via Win32 GetCurrentDirectoryW().
-    let cwd = env.current_dir()?
+    let cwd = env.current_dir()!
     if !ends_with(bytes_view(cwd), "中文工作_cwd_🚀") { return 24 }
 
     // 4. Unicode filesystem operations via Win32 *W + UCRT _wsopen_s.
-    let sub = path.join(root, "中文目录/子目录_αβγ")?
-    fs.mkdir_all(bytes_view(sub))?
+    let sub = path.join(root, "中文目录/子目录_αβγ")!
+    fs.mkdir_all(bytes_view(sub))!
     if !fs.exists(bytes_view(sub)) || !fs.is_dir(bytes_view(sub)) { return 30 }
 
-    let file1 = path.join(bytes_view(sub), "日本語_🎉.txt")?
+    let file1 = path.join(bytes_view(sub), "日本語_🎉.txt")!
     let payload = "你好，世界！🚀\nsecond-line\0end"
-    fs.write_bytes(bytes_view(file1), payload)?
+    fs.write_bytes(bytes_view(file1), payload)!
     if !fs.exists(bytes_view(file1)) || !fs.is_file(bytes_view(file1)) { return 31 }
-    let meta1 = fs.metadata(bytes_view(file1))?
+    let meta1 = fs.metadata(bytes_view(file1))!
     if !meta1.is_file || meta1.is_dir || meta1.size != payload.len() { return 32 }
-    if fs.file_size(bytes_view(file1))? != payload.len() { return 33 }
-    let read1 = fs.read_to_bytes(bytes_view(file1))?
+    if fs.file_size(bytes_view(file1))! != payload.len() { return 33 }
+    let read1 = fs.read_to_bytes(bytes_view(file1))!
     if !bytes_eq(bytes_view(read1), payload) { return 34 }
 
-    let file2 = path.join(bytes_view(sub), "café.dat")?
-    fs.write_bytes(bytes_view(file2), "coffee")?
+    let file2 = path.join(bytes_view(sub), "café.dat")!
+    fs.write_bytes(bytes_view(file2), "coffee")!
 
     // Directory traversal must return exact valid UTF-8 filenames via FindFirstFileW/FindNextFileW.
-    let entries = fs.read_dir(bytes_view(sub))?
+    let entries = fs.read_dir(bytes_view(sub))!
     if store_len(entries) != 2 { return 35 }
     var seen_jp: i32 = 0
     var seen_cafe: i32 = 0
@@ -554,15 +554,15 @@ fn run_unicode_checks() -> io.Error!i32 {
     if seen_jp != 1 || seen_cafe != 1 { return 38 }
 
     // Unicode rename via MoveFileExW.
-    let renamed = path.join(bytes_view(sub), "改名_αβγ.txt")?
-    fs.rename(bytes_view(file1), bytes_view(renamed))?
+    let renamed = path.join(bytes_view(sub), "改名_αβγ.txt")!
+    fs.rename(bytes_view(file1), bytes_view(renamed))!
     if fs.exists(bytes_view(file1)) || !fs.is_file(bytes_view(renamed)) { return 39 }
-    let read_ren = fs.read_to_bytes(bytes_view(renamed))?
+    let read_ren = fs.read_to_bytes(bytes_view(renamed))!
     if !bytes_eq(bytes_view(read_ren), payload) { return 40 }
 
     // 5. Invalid UTF-8 paths must be rejected cleanly without UB.
-    if fs.exists(&bad_utf8[0..2]) { return 41 }
-    match io.open_read(&bad_utf8[0..2]) {
+    if fs.exists(bad_utf8[0..2]^) { return 41 }
+    match io.open_read(bad_utf8[0..2]^) {
         .ok(_) => { return 42 },
         .err(e) => {
             match e {
@@ -572,7 +572,7 @@ fn run_unicode_checks() -> io.Error!i32 {
         }
     }
     let overlong: [u8; 2] = [192u8, 175u8]
-    match fs.metadata(&overlong[0..2]) {
+    match fs.metadata(overlong[0..2]^) {
         .ok(_) => { return 44 },
         .err(e) => {
             match e {
@@ -591,12 +591,12 @@ fn run_unicode_checks() -> io.Error!i32 {
         .ok(_) => {},
         .err(_) => { return 47 }
     }
-    fs.remove_dir(bytes_view(sub))?
+    fs.remove_dir(bytes_view(sub))!
     let parent_sub = path.parent(bytes_view(sub))
-    fs.remove_dir(parent_sub)?
+    fs.remove_dir(parent_sub)!
     if fs.exists(parent_sub) { return 48 }
 
-    io.println("win64-unicode-ok")?
+    io.println("win64-unicode-ok")!
     return 0
 }
 
@@ -720,7 +720,7 @@ const WIN64_ARGV_DUMPER_PROGRAM: &str = r#"
 import std.env
 import std.io
 
-fn dump_args() -> io.Error!i32 {
+fn dump_args() -> i32!io.Error {
     let n = env.arg_count()
     var i: i64 = 1
     while i < n {
@@ -728,10 +728,10 @@ fn dump_args() -> io.Error!i32 {
             Option.None() => { return 21 },
             Option.Some(arg) => {
                 let v = bytes_view(arg)
-                io.print_i64(v.len())?
-                io.print(":")?
-                io.print(v)?
-                io.print("\n")?
+                io.print_i64(v.len())!
+                io.print(":")!
+                io.print(v)!
+                io.print("\n")!
             }
         }
         i += 1

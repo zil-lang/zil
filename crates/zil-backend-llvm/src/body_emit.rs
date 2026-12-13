@@ -1299,6 +1299,25 @@ fn is_inline_managed(tys: &TyTable, inner: TyId) -> bool {
     )
 }
 
+/// True when `adt`/`args` is `Option<T^&>` or `Option<T~&>` (`zil_scope.md §4.4`:
+/// nullable raw pointers are represented as a single `ptr` with `null` = `None`).
+fn is_nullable_raw_ptr_option(
+    tys: &TyTable,
+    adt: zil_ir::body::AdtId,
+    args: zil_ir::body::ArgsId,
+) -> Option<TyId> {
+    if adt != zil_ir::body::AdtId(0) {
+        return None;
+    }
+    let ga = tys.get_args(args)?;
+    let &inner = ga.tys.first()?;
+    if matches!(tys.get(inner), Some(TyKind::RawPtr { .. })) {
+        Some(inner)
+    } else {
+        None
+    }
+}
+
 fn llvm_ty(tys: &TyTable, id: TyId) -> Result<String, BodyEmitError> {
     let kind = tys
         .get(id)
@@ -1316,6 +1335,7 @@ fn llvm_ty(tys: &TyTable, id: TyId) -> Result<String, BodyEmitError> {
                 "ptr".into()
             }
         }
+        TyKind::RawPtr { .. } => "ptr".into(),
         TyKind::Managed(inner) => match tys.get(*inner) {
             Some(TyKind::Adt { .. }) => llvm_storage_ty(tys, *inner)?,
             Some(TyKind::Opaque(OpaqueTy::ByteBuffer | OpaqueTy::OwnedStore { .. })) => {
@@ -1349,6 +1369,9 @@ fn llvm_ty(tys: &TyTable, id: TyId) -> Result<String, BodyEmitError> {
             format!("{{ i1, {ok_t}, {err_t} }}")
         }
         TyKind::Adt { adt, args } => {
+            if is_nullable_raw_ptr_option(tys, *adt, *args).is_some() {
+                return Ok("ptr".into());
+            }
             let def = tys
                 .get_adt(*adt)
                 .ok_or_else(|| BodyEmitError::new(format!("missing ADT {adt:?}")))?;
@@ -1505,7 +1528,10 @@ impl<'a> FnEmitter<'a> {
             },
             Projection::Deref => match tys.get(base) {
                 Some(
-                    TyKind::Ref { pointee, .. } | TyKind::Managed(pointee) | TyKind::Desc(pointee),
+                    TyKind::Ref { pointee, .. }
+                    | TyKind::RawPtr { pointee, .. }
+                    | TyKind::Managed(pointee)
+                    | TyKind::Desc(pointee),
                 ) => Ok(*pointee),
                 _ => Err(BodyEmitError::new("deref on non-pointer")),
             },
@@ -1575,8 +1601,13 @@ impl<'a> FnEmitter<'a> {
                     adt,
                     variant,
                     field,
-                    ..
+                    args,
                 }) => {
+                    if let Some(raw_ty) = is_nullable_raw_ptr_option(self.tys(), adt, args) {
+                        // Nullable raw pointer stores the `ptr` directly at `ptr`.
+                        ty = raw_ty;
+                        continue;
+                    }
                     let def = self
                         .tys()
                         .get_adt(adt)
@@ -1801,6 +1832,8 @@ impl<'a> FnEmitter<'a> {
                     | ScopeExit::Break
                     | ScopeExit::Continue,
             }
+            | InstructionKind::UnsafeEnter
+            | InstructionKind::UnsafeExit
             | InstructionKind::RegisterDefer { .. } => Ok(()),
         }
     }
@@ -1962,6 +1995,7 @@ impl<'a> FnEmitter<'a> {
                         | TyKind::Array { .. }
                         | TyKind::Slice(_)
                         | TyKind::Ref { .. }
+                        | TyKind::RawPtr { .. }
                         | TyKind::Managed(_)
                         | TyKind::Desc(_)
                         | TyKind::ErrorUnion { .. }
@@ -1973,6 +2007,7 @@ impl<'a> FnEmitter<'a> {
                             OpaqueTy::SyncCell { .. }
                             | OpaqueTy::ForeignHandle
                             | OpaqueTy::CWideString
+                            | OpaqueTy::CVoid
                             | OpaqueTy::ForeignCallback { .. },
                         ),
                     )
@@ -2190,6 +2225,7 @@ impl<'a> FnEmitter<'a> {
             | TyKind::Array { .. }
             | TyKind::Slice(_)
             | TyKind::Ref { .. }
+            | TyKind::RawPtr { .. }
             | TyKind::Desc(_)
             | TyKind::FnPtr { .. }
             | TyKind::Dyn { .. }
@@ -2315,6 +2351,47 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  store {{ ptr, i64 }} {s1}, ptr {d_ptr}");
                 Ok(())
             }
+            Rvalue::AddrOf { place, .. } => {
+                let (p_ptr, _) = self.emit_place_ptr(place)?;
+                let _ = writeln!(self.out, "  store ptr {p_ptr}, ptr {d_ptr}");
+                Ok(())
+            }
+            Rvalue::PtrCast { operand, to } => {
+                let (v, from_lt, _) = self.emit_operand(operand)?;
+                let to_lt = llvm_ty(self.tys(), *to)?;
+                if from_lt == to_lt {
+                    let _ = writeln!(self.out, "  store {to_lt} {v}, ptr {d_ptr}");
+                } else if from_lt == "{ ptr, i64 }" && to_lt == "ptr" {
+                    let data = self.fresh();
+                    let _ = writeln!(self.out, "  {data} = extractvalue {{ ptr, i64 }} {v}, 0");
+                    let _ = writeln!(self.out, "  store ptr {data}, ptr {d_ptr}");
+                } else if from_lt == "ptr" && to_lt == "i64" {
+                    let addr = self.fresh();
+                    let _ = writeln!(self.out, "  {addr} = ptrtoint ptr {v} to i64");
+                    let _ = writeln!(self.out, "  store i64 {addr}, ptr {d_ptr}");
+                } else {
+                    return Err(BodyEmitError::new(format!(
+                        "unsupported PtrCast from {from_lt} to {to_lt}"
+                    )));
+                }
+                Ok(())
+            }
+            Rvalue::PtrAdd { ptr, count } => {
+                let (p_val, _, p_ty) = self.emit_operand(ptr)?;
+                let (c_val, _, _) = self.emit_operand(count)?;
+                let pointee = match p_ty.and_then(|t| self.tys().get(t)) {
+                    Some(TyKind::RawPtr { pointee, .. }) => *pointee,
+                    _ => return Err(BodyEmitError::new("PtrAdd on non-raw-pointer")),
+                };
+                let elem_llvm = llvm_storage_ty(self.tys(), pointee)?;
+                let res = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {res} = getelementptr {elem_llvm}, ptr {p_val}, i64 {c_val}"
+                );
+                let _ = writeln!(self.out, "  store ptr {res}, ptr {d_ptr}");
+                Ok(())
+            }
             Rvalue::Describe { place } => {
                 let (p_ptr, p_ty) = self.emit_place_ptr(place)?;
                 let inline = matches!(
@@ -2367,7 +2444,16 @@ impl<'a> FnEmitter<'a> {
                         }
                         Ok(())
                     }
-                    AggregateKind::Adt { adt, variant, .. } => {
+                    AggregateKind::Adt { adt, variant, args } => {
+                        if is_nullable_raw_ptr_option(self.tys(), *adt, *args).is_some() {
+                            if variant.0 == 0 {
+                                let _ = writeln!(self.out, "  store ptr null, ptr {d_ptr}");
+                            } else if let Some(op) = operands.first() {
+                                let (v, _, _) = self.emit_operand(op)?;
+                                let _ = writeln!(self.out, "  store ptr {v}, ptr {d_ptr}");
+                            }
+                            return Ok(());
+                        }
                         let def = self
                             .tys()
                             .get_adt(*adt)
@@ -2645,6 +2731,18 @@ impl<'a> FnEmitter<'a> {
             }
             Rvalue::Discriminant(place) => {
                 let (p_ptr, p_ty) = self.emit_place_ptr(place)?;
+                if let Some(TyKind::Adt { adt, args }) = self.tys().get(p_ty)
+                    && is_nullable_raw_ptr_option(self.tys(), *adt, *args).is_some()
+                {
+                    let p_val = self.fresh();
+                    let _ = writeln!(self.out, "  {p_val} = load ptr, ptr {p_ptr}");
+                    let is_some = self.fresh();
+                    let _ = writeln!(self.out, "  {is_some} = icmp ne ptr {p_val}, null");
+                    let tag = self.fresh();
+                    let _ = writeln!(self.out, "  {tag} = zext i1 {is_some} to i32");
+                    let _ = writeln!(self.out, "  store i32 {tag}, ptr {d_ptr}");
+                    return Ok(());
+                }
                 let p_llvm = llvm_storage_ty(self.tys(), p_ty)?;
                 let tag_ptr = self.fresh();
                 let _ = writeln!(
@@ -6216,7 +6314,7 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                             Rvalue::ErrorUnion { ty, .. } => {
                                 enqueue_ty(*ty, &mut visited_tys, &mut ty_queue);
                             }
-                            Rvalue::Convert { to, .. } => {
+                            Rvalue::Convert { to, .. } | Rvalue::PtrCast { to, .. } => {
                                 enqueue_ty(*to, &mut visited_tys, &mut ty_queue);
                             }
                             Rvalue::Aggregate { kind, .. } => match kind {
@@ -6243,6 +6341,8 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                             Rvalue::Use(_)
                             | Rvalue::Ref { .. }
                             | Rvalue::SliceRef { .. }
+                            | Rvalue::AddrOf { .. }
+                            | Rvalue::PtrAdd { .. }
                             | Rvalue::Describe { .. }
                             | Rvalue::Unary { .. }
                             | Rvalue::Binary { .. }
@@ -6258,6 +6358,8 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                         | InstructionKind::StorageDead(_)
                         | InstructionKind::ScopeEnter(_)
                         | InstructionKind::ScopeExit { .. }
+                        | InstructionKind::UnsafeEnter
+                        | InstructionKind::UnsafeExit
                         | InstructionKind::RegisterDefer { .. } => {}
                     }
                 }
@@ -6399,6 +6501,9 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                 | TyKind::Ref {
                     pointee: element, ..
                 }
+                | TyKind::RawPtr {
+                    pointee: element, ..
+                }
                 | TyKind::Managed(element)
                 | TyKind::Desc(element) => {
                     enqueue_ty(*element, &mut visited_tys, &mut ty_queue);
@@ -6443,6 +6548,7 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                     OpaqueTy::ByteBuffer
                     | OpaqueTy::ForeignHandle
                     | OpaqueTy::CWideString
+                    | OpaqueTy::CVoid
                     | OpaqueTy::SyncCell(_) => {}
                 },
                 TyKind::Unit

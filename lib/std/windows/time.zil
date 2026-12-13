@@ -1,7 +1,7 @@
 // Windows x64 monotonic clock and sleep helpers via Win32 kernel32.dll.
-extern "C" fn QueryPerformanceCounter(counter: &mut i64) -> i32
+extern "C" fn QueryPerformanceCounter(counter: i64~) -> i32
 contract { provides(noescape(counter)); effects(ffi); };
-extern "C" fn QueryPerformanceFrequency(freq: &mut i64) -> i32
+extern "C" fn QueryPerformanceFrequency(freq: i64~) -> i32
 contract { provides(noescape(freq)); effects(ffi); };
 extern "C" fn Sleep(ms: u32);
 
@@ -12,8 +12,8 @@ pub fn monotonic_ns() -> u64 {
     var ok_c: i32 = 0
     var ok_f: i32 = 0
     unsafe {
-        ok_c = QueryPerformanceCounter(&mut counter)
-        ok_f = QueryPerformanceFrequency(&mut freq)
+        ok_c = QueryPerformanceCounter(counter~)
+        ok_f = QueryPerformanceFrequency(freq~)
     }
     if ok_c == 0 || ok_f == 0 || counter < 0 || freq <= 0 {
         return 0u64

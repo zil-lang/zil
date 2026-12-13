@@ -1,6 +1,6 @@
 fn increment(value:i32)->i32 { return value+1 }
-trait First { const A:i32; fn marker_first(self:&Self)->i32 { return 0 } const B:i32=increment(Self.A); }
-trait Second { const A:i32; fn marker_second(self:&Self)->i32 { return 0 } const B:i32=Self.A+2; }
+trait First { const A:i32; fn marker_first(self:Self^)->i32 { return 0 } const B:i32=increment(Self.A); }
+trait Second { const A:i32; fn marker_second(self:Self^)->i32 { return 0 } const B:i32=Self.A+2; }
 struct P {}
 struct Q {}
 impl Second for P { const A:i32=100; }

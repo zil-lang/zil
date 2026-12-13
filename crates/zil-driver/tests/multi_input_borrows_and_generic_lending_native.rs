@@ -99,42 +99,42 @@ fn assert_safe_reject(dir: &Path, name: &str, src: &str) {
 fn multi_input_shared_and_selective_lifetime_returns_native() {
     let dir = temp_dir("shared-and-selective");
     let src = r#"
-package Holder<life a> {
+package Holder<@a> {
     manages buf: ByteBuffer;
-    tag: &'a i32;
+    tag: i32^a;
 }
 
-fn make_holder<life a>(tag: &'a i32, byte: u8) -> Holder<'a> {
+fn make_holder<@a>(tag: i32^a, byte: u8) -> Holder<@a> {
     let b = bytes_new()
     let _ = bytes_reserve(b, 4)
     let _ = bytes_push(b, byte)
-    return Holder::<'a> { buf: give b, tag: tag }
+    return Holder::<@a> { buf: give b, tag: tag }
 }
 
-fn select_shared<life a>(a: &'a i32, b: &'a i32, take_a: bool) -> &'a i32 {
+fn select_shared<@a>(a: i32^a, b: i32^a, take_a: bool) -> i32^a {
     if take_a { return a }
     return b
 }
 
-fn choose_generic<life a, T: Value>(a: &'a T, b: &'a T, take_a: bool) -> &'a T {
+fn choose_generic<@a, T: Value>(a: T^a, b: T^a, take_a: bool) -> T^a {
     if take_a { return a }
     return b
 }
 
-fn pick_slice<life a>(a: &'a [u8], b: &'a [u8], take_a: bool) -> &'a [u8] {
+fn pick_slice<@a>(a: [u8]^a, b: [u8]^a, take_a: bool) -> [u8]^a {
     if take_a { return a }
     return b
 }
 
-fn pick_first<life a, life b>(a: &'a i32, _b: &'b i32) -> &'a i32 {
+fn pick_first<@a, @b>(a: i32^a, _b: i32^b) -> i32^a {
     return a
 }
 
-fn choose_holder<life a, life b>(
-    a: &'a Holder<'b>,
-    b: &'a Holder<'b>,
+fn choose_holder<@a, @b>(
+    a: Holder<@b>^a,
+    b: Holder<@b>^a,
     take_a: bool
-) -> &'a Holder<'b> {
+) -> Holder<@b>^a {
     if take_a { return a }
     return b
 }
@@ -143,23 +143,23 @@ fn main() -> i32 {
     let x: i32 = 10
     var y: i32 = 20
 
-    let r1 = select_shared(&x, &y, true)
-    let r2 = select_shared(&x, &y, false)
-    let g1 = choose_generic(&x, &y, false)
+    let r1 = select_shared(x^, y^, true)
+    let r2 = select_shared(x^, y^, false)
+    let g1 = choose_generic(x^, y^, false)
     let s1 = pick_slice("hello", "world!", false)
-    let sum1 = *r1 + *r2 + *g1 + i32(s1.len())
+    let sum1 = r1.* + r2.* + g1.* + i32(s1.len())
 
     // Selective lifetime: `r_only_x` depends only on `x` ('a), so `y` ('b) can be mutated while `r_only_x` is live.
-    let r_only_x = pick_first(&x, &y)
+    let r_only_x = pick_first(x^, y^)
     y += 5
-    let sum2 = *r_only_x + y
+    let sum2 = r_only_x.* + y
 
     // Multi-input shared return of owning Package holding an external borrow.
-    let h1 = make_holder(&x, 65u8)
-    let h2 = make_holder(&x, 66u8)
-    let picked = choose_holder(&h1, &h2, false)
+    let h1 = make_holder(x^, 65u8)
+    let h2 = make_holder(x^, 66u8)
+    let picked = choose_holder(h1^, h2^, false)
     let pv = bytes_view(picked.buf)
-    let sum3 = *picked.tag + i32(pv[0])
+    let sum3 = picked.tag.* + i32(pv[0])
 
     // sum1 = 10 + 20 + 20 + 6 = 56
     // sum2 = 10 + 25 = 35
@@ -176,7 +176,7 @@ fn main() -> i32 {
         &dir,
         "neg_mutate_second_while_shared_return_live",
         r#"
-fn select_shared<life a>(a: &'a i32, b: &'a i32, take_a: bool) -> &'a i32 {
+fn select_shared<@a>(a: i32^a, b: i32^a, take_a: bool) -> i32^a {
     if take_a { return a }
     return b
 }
@@ -184,9 +184,9 @@ fn select_shared<life a>(a: &'a i32, b: &'a i32, take_a: bool) -> &'a i32 {
 fn main() -> i32 {
     let x: i32 = 10
     var y: i32 = 20
-    let r = select_shared(&x, &y, true)
+    let r = select_shared(x^, y^, true)
     y = 99
-    return *r
+    return r.*
 }
 "#,
     );
@@ -196,14 +196,14 @@ fn main() -> i32 {
         &dir,
         "neg_wrong_lifetime_param_return",
         r#"
-fn pick_first<life a, life b>(_a: &'a i32, b: &'b i32) -> &'a i32 {
+fn pick_first<@a, @b>(_a: i32^a, b: i32^b) -> i32^a {
     return b
 }
 
 fn main() -> i32 {
     let x: i32 = 1
     let y: i32 = 2
-    return *pick_first(&x, &y)
+    return pick_first(x^, y^).*
 }
 "#,
     );
@@ -215,34 +215,34 @@ fn main() -> i32 {
 fn multi_input_exclusive_return_and_pair_swap_native() {
     let dir = temp_dir("mut-and-pair");
     let src = r#"
-struct Pair<life a, life b> {
-    first: &'a i32;
-    second: &'b i32;
+struct Pair<@a, @b> {
+    first: i32^a;
+    second: i32^b;
 }
 
-fn select_mut<life a>(a: &'a mut i32, b: &'a mut i32, take_a: bool) -> &'a mut i32 {
+fn select_mut<@a>(a: i32~a, b: i32~a, take_a: bool) -> i32~a {
     if take_a { return a }
     return b
 }
 
-fn swap_pair<life a, life b>(p: Pair<'a, 'b>) -> Pair<'b, 'a> {
-    return Pair::<'b, 'a> { first: p.second, second: p.first }
+fn swap_pair<@a, @b>(p: Pair<@a, @b>) -> Pair<@b, @a> {
+    return Pair::<@b, @a> { first: p.second, second: p.first }
 }
 
 fn main() -> i32 {
     var a: i32 = 10
     var b: i32 = 30
-    let m = select_mut(&mut a, &mut b, false)
-    *m += 7
+    let m = select_mut(a~, b~, false)
+    m.* += 7
     let after_mut = a + b
 
     var x: i32 = 5
     var y: i32 = 9
-    let p = Pair::<'_, '_> { first: &x, second: &y }
+    let p = Pair::<@_, @_> { first: x^, second: y^ }
     let swapped = swap_pair(p)
     let first_only = swapped.first
     // `first_only` borrows from `y` ('b), so `x` ('a) can be mutated once `swapped.second` is unused.
-    let v_y = *first_only
+    let v_y = first_only.*
     x += 3
     // after_mut = 10 + 37 = 47, v_y = 9, x = 8 => 64
     return after_mut + v_y + x
@@ -256,7 +256,7 @@ fn main() -> i32 {
         &dir,
         "neg_read_input_while_select_mut_live",
         r#"
-fn select_mut<life a>(a: &'a mut i32, b: &'a mut i32, take_a: bool) -> &'a mut i32 {
+fn select_mut<@a>(a: i32~a, b: i32~a, take_a: bool) -> i32~a {
     if take_a { return a }
     return b
 }
@@ -264,10 +264,10 @@ fn select_mut<life a>(a: &'a mut i32, b: &'a mut i32, take_a: bool) -> &'a mut i
 fn main() -> i32 {
     var a: i32 = 10
     var b: i32 = 20
-    let m = select_mut(&mut a, &mut b, false)
+    let m = select_mut(a~, b~, false)
     let leak = a
-    *m += 1
-    return leak + *m
+    m.* += 1
+    return leak + m.*
 }
 "#,
     );
@@ -277,22 +277,22 @@ fn main() -> i32 {
         &dir,
         "neg_mutate_swapped_origin",
         r#"
-struct Pair<life a, life b> {
-    first: &'a i32;
-    second: &'b i32;
+struct Pair<@a, @b> {
+    first: i32^a;
+    second: i32^b;
 }
 
-fn swap_pair<life a, life b>(p: Pair<'a, 'b>) -> Pair<'b, 'a> {
-    return Pair::<'b, 'a> { first: p.second, second: p.first }
+fn swap_pair<@a, @b>(p: Pair<@a, @b>) -> Pair<@b, @a> {
+    return Pair::<@b, @a> { first: p.second, second: p.first }
 }
 
 fn main() -> i32 {
     let x: i32 = 5
     var y: i32 = 9
-    let p = Pair::<'_, '_> { first: &x, second: &y }
+    let p = Pair::<@_, @_> { first: x^, second: y^ }
     let swapped = swap_pair(p)
     y = 99
-    return *swapped.first
+    return swapped.first.*
 }
 "#,
     );
@@ -304,8 +304,8 @@ fn main() -> i32 {
 fn borrowed_option_enum_and_error_union_returns_native() {
     let dir = temp_dir("borrowed-sums");
     let src = r#"
-enum Lookup<life a> {
-    Hit(&'a [u8]),
+enum Lookup<@a> {
+    Hit([u8]^a),
     Miss,
 }
 
@@ -313,19 +313,19 @@ enum PickErr {
     Empty,
 }
 
-fn find_positive<life a>(a: &'a i32, b: &'a i32) -> Option<&'a i32> {
-    if *a > 0 { return Option::<&'a i32>.Some(a) }
-    if *b > 0 { return Option::<&'a i32>.Some(b) }
-    return Option::<&'a i32>.None()
+fn find_positive<@a>(a: i32^a, b: i32^a) -> Option<i32^a> {
+    if a.* > 0 { return Option::<i32^a>.Some(a) }
+    if b.* > 0 { return Option::<i32^a>.Some(b) }
+    return Option::<i32^a>.None()
 }
 
-fn lookup_pair<life a>(a: &'a [u8], b: &'a [u8], which: i32) -> Lookup<'a> {
-    if which == 1 { return Lookup::<'a>.Hit(a) }
-    if which == 2 { return Lookup::<'a>.Hit(b) }
-    return Lookup::<'a>.Miss()
+fn lookup_pair<@a>(a: [u8]^a, b: [u8]^a, which: i32) -> Lookup<@a> {
+    if which == 1 { return Lookup::<@a>.Hit(a) }
+    if which == 2 { return Lookup::<@a>.Hit(b) }
+    return Lookup::<@a>.Miss()
 }
 
-fn pick_nonempty<life a>(a: &'a [u8], b: &'a [u8]) -> PickErr!&'a [u8] {
+fn pick_nonempty<@a>(a: [u8]^a, b: [u8]^a) -> [u8]^a!PickErr {
     if a.len() > 0 { return a }
     if b.len() > 0 { return b }
     return PickErr.Empty
@@ -335,8 +335,8 @@ fn main() -> i32 {
     let neg: i32 = -5
     let pos: i32 = 17
     var score: i32 = 0
-    match find_positive(&neg, &pos) {
-        Option.Some(v) => { score += *v },
+    match find_positive(neg^, pos^) {
+        Option.Some(v) => { score += v.* },
         Option.None() => { return 1 },
     }
     match lookup_pair("abc", "defg", 2) {
@@ -363,19 +363,19 @@ fn main() -> i32 {
         &dir,
         "neg_mutate_while_borrowed_option_live",
         r#"
-fn find_positive<life a>(a: &'a i32, b: &'a i32) -> Option<&'a i32> {
-    if *a > 0 { return Option::<&'a i32>.Some(a) }
-    if *b > 0 { return Option::<&'a i32>.Some(b) }
-    return Option::<&'a i32>.None()
+fn find_positive<@a>(a: i32^a, b: i32^a) -> Option<i32^a> {
+    if a.* > 0 { return Option::<i32^a>.Some(a) }
+    if b.* > 0 { return Option::<i32^a>.Some(b) }
+    return Option::<i32^a>.None()
 }
 
 fn main() -> i32 {
     var a: i32 = -1
     var b: i32 = 10
-    let found = find_positive(&a, &b)
+    let found = find_positive(a^, b^)
     b = 99
     match found {
-        Option.Some(v) => { return *v },
+        Option.Some(v) => { return v.* },
         Option.None() => { return 0 },
     }
 }
@@ -390,7 +390,7 @@ fn generic_lending_trait_and_owning_store_lending_native() {
     let dir = temp_dir("generic-lending");
     let src = r#"
 trait ByteView {
-    fn view_bytes(self: &Self) -> &[u8];
+    fn view_bytes(self: Self^) -> [u8]^;
 }
 
 package OwnedDoc {
@@ -398,22 +398,22 @@ package OwnedDoc {
 }
 
 impl ByteView for OwnedDoc {
-    fn view_bytes(self: &Self) -> &[u8] {
+    fn view_bytes(self: Self^) -> [u8]^ {
         return bytes_view(self.buf)
     }
 }
 
-struct SliceView<life a> {
-    data: &'a [u8];
+struct SliceView<@a> {
+    data: [u8]^a;
 }
 
-impl<life a> ByteView for SliceView<'a> {
-    fn view_bytes(self: &Self) -> &[u8] {
+impl<@a> ByteView for SliceView<@a> {
+    fn view_bytes(self: Self^) -> [u8]^ {
         return self.data
     }
 }
 
-fn make_doc(text: &[u8]) -> OwnedDoc {
+fn make_doc(text: [u8]^) -> OwnedDoc {
     let b = bytes_new()
     let _ = bytes_reserve(b, text.len())
     var i: i64 = 0
@@ -424,22 +424,22 @@ fn make_doc(text: &[u8]) -> OwnedDoc {
     return OwnedDoc { buf: give b }
 }
 
-fn pick_longer<life a, A: ByteView, B: ByteView>(a: &'a A, b: &'a B) -> &'a [u8] {
+fn pick_longer<@a, A: ByteView, B: ByteView>(a: A^a, b: B^a) -> [u8]^a {
     let va = a.view_bytes()
     let vb = b.view_bytes()
     if va.len() >= vb.len() { return va }
     return vb
 }
 
-fn pick_store_elem<T: StoreElement>(items: Store<T>, first: i64, second: i64, use_first: bool) -> &T {
+fn pick_store_elem<T: StoreElement>(items: Store<T>, first: i64, second: i64, use_first: bool) -> T^ {
     if use_first { return store_at(items, first) }
     return store_at(items, second)
 }
 
 fn main() -> i32 {
     let doc = make_doc("zil-generic")
-    let slice = SliceView::<'_> { data: "short" }
-    let longer = pick_longer(&doc, &slice)
+    let slice = SliceView::<@_> { data: "short" }
+    let longer = pick_longer(doc^, slice^)
     let len1 = i32(longer.len())
 
     let docs: Store<OwnedDoc> = store_new()
@@ -470,7 +470,7 @@ fn make_doc() -> OwnedDoc {
     return OwnedDoc { buf: bytes_new() }
 }
 
-fn pick_store_elem<T: StoreElement>(items: Store<T>, first: i64, second: i64, use_first: bool) -> &T {
+fn pick_store_elem<T: StoreElement>(items: Store<T>, first: i64, second: i64, use_first: bool) -> T^ {
     if use_first { return store_at(items, first) }
     return store_at(items, second)
 }
@@ -493,22 +493,22 @@ fn main() -> i32 {
         "neg_dangling_unannotated_lending_method",
         r#"
 trait ByteView {
-    fn view_bytes(self: &Self) -> &[u8];
+    fn view_bytes(self: Self^) -> [u8]^;
 }
 
-struct SliceView<life a> {
-    data: &'a [u8];
+struct SliceView<@a> {
+    data: [u8]^a;
 }
 
-impl<life a> ByteView for SliceView<'a> {
-    fn view_bytes(self: &Self) -> &[u8] {
+impl<@a> ByteView for SliceView<@a> {
+    fn view_bytes(self: Self^) -> [u8]^ {
         return self.data
     }
 }
 
-fn dangling_view() -> &[u8] {
+fn dangling_view() -> [u8]^ {
     let local = [1u8, 2u8, 3u8]
-    let sv = SliceView::<'_> { data: &local[..] }
+    let sv = SliceView::<@_> { data: local[..]^ }
     return sv.view_bytes()
 }
 
@@ -524,22 +524,22 @@ fn main() -> i32 {
         "neg_mutate_backing_while_unannotated_lending_live",
         r#"
 trait ByteView {
-    fn view_bytes(self: &Self) -> &[u8];
+    fn view_bytes(self: Self^) -> [u8]^;
 }
 
-struct SliceView<life a> {
-    data: &'a [u8];
+struct SliceView<@a> {
+    data: [u8]^a;
 }
 
-impl<life a> ByteView for SliceView<'a> {
-    fn view_bytes(self: &Self) -> &[u8] {
+impl<@a> ByteView for SliceView<@a> {
+    fn view_bytes(self: Self^) -> [u8]^ {
         return self.data
     }
 }
 
 fn main() -> i32 {
     var buf = [1u8, 2u8, 3u8]
-    let sv = SliceView::<'_> { data: &buf[..] }
+    let sv = SliceView::<@_> { data: buf[..]^ }
     let view = sv.view_bytes()
     buf[0] = 9u8
     return i32(view[0])
@@ -552,15 +552,15 @@ fn main() -> i32 {
         &dir,
         "neg_mixed_named_and_unannotated_region_sneak",
         r#"
-fn sneak<life a, life b>(x: &'a i32, y: &'b i32) -> (&'a i32, &i32) {
+fn sneak<@a, @b>(x: i32^a, y: i32^b) -> (i32^a, i32^) {
     return (y, x)
 }
 
 fn main() -> i32 {
     let a: i32 = 1
     let b: i32 = 2
-    let (p, _q) = sneak(&a, &b)
-    return *p
+    let (p, _q) = sneak(a^, b^)
+    return p.*
 }
 "#,
     );
@@ -571,7 +571,7 @@ fn main() -> i32 {
         "neg_mutate_slice_backing_while_pick_longer_live",
         r#"
 trait ByteView {
-    fn view_bytes(self: &Self) -> &[u8];
+    fn view_bytes(self: Self^) -> [u8]^;
 }
 
 package OwnedDoc {
@@ -579,22 +579,22 @@ package OwnedDoc {
 }
 
 impl ByteView for OwnedDoc {
-    fn view_bytes(self: &Self) -> &[u8] {
+    fn view_bytes(self: Self^) -> [u8]^ {
         return bytes_view(self.buf)
     }
 }
 
-struct SliceView<life a> {
-    data: &'a [u8];
+struct SliceView<@a> {
+    data: [u8]^a;
 }
 
-impl<life a> ByteView for SliceView<'a> {
-    fn view_bytes(self: &Self) -> &[u8] {
+impl<@a> ByteView for SliceView<@a> {
+    fn view_bytes(self: Self^) -> [u8]^ {
         return self.data
     }
 }
 
-fn pick_longer<life a, A: ByteView, B: ByteView>(a: &'a A, b: &'a B) -> &'a [u8] {
+fn pick_longer<@a, A: ByteView, B: ByteView>(a: A^a, b: B^a) -> [u8]^a {
     let va = a.view_bytes()
     let vb = b.view_bytes()
     if va.len() >= vb.len() { return va }
@@ -604,8 +604,8 @@ fn pick_longer<life a, A: ByteView, B: ByteView>(a: &'a A, b: &'a B) -> &'a [u8]
 fn main() -> i32 {
     let doc = OwnedDoc { buf: bytes_new() }
     var raw = [65u8, 66u8, 67u8]
-    let sv = SliceView::<'_> { data: &raw[..] }
-    let picked = pick_longer(&doc, &sv)
+    let sv = SliceView::<@_> { data: raw[..]^ }
+    let picked = pick_longer(doc^, sv^)
     raw[0] = 90u8
     return i32(picked[0])
 }
@@ -617,18 +617,18 @@ fn main() -> i32 {
         &dir,
         "neg_unannotated_outer_param_as_named_return",
         r#"
-struct SliceView<life a> {
-    data: &'a [u8];
+struct SliceView<@a> {
+    data: [u8]^a;
 }
 
-fn bad_outer<life a>(sv: &SliceView<'a>) -> &'a SliceView<'a> {
+fn bad_outer<@a>(sv: SliceView<@a>^) -> SliceView<@a>^a {
     return sv
 }
 
 fn main() -> i32 {
     let data = [1u8, 2u8]
-    let sv = SliceView::<'_> { data: &data[..] }
-    let r = bad_outer(&sv)
+    let sv = SliceView::<@_> { data: data[..]^ }
+    let r = bad_outer(sv^)
     return i32(r.data[0])
 }
 "#,

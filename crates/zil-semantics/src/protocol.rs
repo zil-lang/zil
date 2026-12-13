@@ -78,6 +78,7 @@ pub fn proto_handle_info(tys: &TyTable, mut ty: TyId) -> Option<ProtoHandleInfo>
                 | TyKind::Tuple(_)
                 | TyKind::Array { .. }
                 | TyKind::Slice(_)
+                | TyKind::RawPtr { .. }
                 | TyKind::ErrorUnion { .. }
                 | TyKind::FnPtr { .. }
                 | TyKind::Closure { .. }

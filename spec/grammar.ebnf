@@ -1,5 +1,5 @@
-(* ZIL-LANG-1.5 normative surface. This EBNF fixes productions, not a soundness proof.
-   ZIL-SYNTAX fixes lexical NEWLINE, control-head braces and arrow-block priority.
+(* ZIL normative surface (see spec/syntax.md). This EBNF fixes productions, not a soundness proof.
+   ZIL-SYNTAX and spec/syntax.md fix lexical NEWLINE, longest-match tokens, control-head braces and arrow-block priority.
    IDENT includes contextual words; self binding is checked by ZIL-RECEIVER.
    A bare identifier or balanced parameter-list followed by => or -> selects Closure, without a type query.
    TUPLEINDEX is an unsigned decimal integer token after a dot, not a float. *)
@@ -9,7 +9,7 @@ SyntaxImport = "syntax", "use", ModulePath, "as", IDENT, End ;
 ModulePath = IDENT, {".", IDENT} ;
 Qualified = IDENT, {".", IDENT} ;
 Item = {Attribute}, ["pub"], (Function | Struct | Resource | Package | Enum | Trait | Impl | TypeAlias | ConstDecl | ExternDecl) ;
-Struct = "struct", IDENT, [Generics], "{", {Field | Method | Terminator}, "}" ;
+Struct = "struct", ["@"], IDENT, [":", ("u32" | "u16")], [Generics], "{", {Field | Method | Terminator}, "}" ;
 Resource = "resource", IDENT, [Generics], "{", {Field | Method | Terminator}, "}" ;
 Package = "package", IDENT, [Generics], "{", {ManagedField | Field | Method | Terminator}, "}" ;
 ManagedField = {Attribute}, "manages", IDENT, ":", Type, ["=", Expr], FieldEnd ;
@@ -33,9 +33,9 @@ ExternDecl = "extern", STRING, Function ;
 Parameters = Parameter, {",", Parameter}, [","] ;
 Parameter = {Attribute}, ["give"], IDENT, ":", Type ;
 Generics = "<", GenericParameter, {",", GenericParameter}, [","], ">" ;
-GenericParameter = IDENT, [":", Bounds] | "life", IDENT | "#", IDENT, ":", Type ;
+GenericParameter = IDENT, [":", Bounds] | "@", IDENT | "#", IDENT, ":", Type ;
 Where = "where", BoundClause, {",", BoundClause} ;
-BoundClause = Type, ":", Bounds | LIFEIDENT, ":", LIFEIDENT ;
+BoundClause = Type, ":", Bounds | "@", IDENT, ":", "@", IDENT ;
 Bounds = Type, {"+", Type} ;
 TypeList = Type, {",", Type}, [","] ;
 ReturnType = "impl", Bounds | Type ;
@@ -43,32 +43,36 @@ Type = ForeignFunctionType | FunctionType | ErrorType ;
 ForeignFunctionType = "extern", STRING, "fn", "(", [TypeList], ")", "->", Type ;
 FunctionType = "fn", "(", [TypeList], ")", "->", Type ;
 ErrorType = UnionType, ["!", Type] ;
-UnionType = OptionalType, {"|", OptionalType} ;
-OptionalType = TypePrimary, ["?"] ;
+UnionType = PostfixType, {"|", PostfixType} ;
+PostfixType = TypePrimary, { ("^&") | ("~&") | ("^", [SourceRef]) | ("~", [SourceRef]) | ("@", [ScopeRef]) | "?" } ;
+SourceRef = Qualified | "(", Qualified, {",", Qualified}, [","], ")" ;
+ScopeRef = Qualified ;
 CallableName = "Fn" | "FnMut" | "FnOnce" ;
 CallableType = CallableName, "(", [TypeList], ")", "->", Type ;
 (* Reserved callable-family names require CallableType, not Qualified TypeArgs. *)
 TypePrimary = CallableType | Qualified, [TypeArgs]
-            | "&", [LIFEIDENT], ["mut"], TypePrimary
             | "[", Type, [";", Expr], "]"
             | TupleType
             | "dyn", (CallableType | Qualified, [TypeArgs])
-            | "for", "<", "life", IDENT, ">", TypePrimary
+            | "for", "<", "@", IDENT, ">", TypePrimary
             | MetaEval | MetaBlock | MetaSplice ;
 TupleType = "(", ")" | "(", Type, ")" | "(", Type, ",", [TypeList], ")" ;
 TypeArgs = "<", GenericArg, {",", GenericArg}, [","], ">" ;
-GenericArg = Type | ["-"], NUMBER | "true" | "false" ;
+GenericArg = ("@", (Qualified | "_")) | Type | ["-"], NUMBER | "true" | "false" ;
 TypeAlias = "type", IDENT, [Generics], "=", Type, End ;
 ConstDecl = "const", IDENT, [":", Type], "=", Expr, End ;
-Contract = "contract", "{", {ContractClause, End}, "}" ;
+Contract = ("contract", "{", {ContractClause, End}, "}") | ("with", WithContract) ;
+WithContract = "sync" | AccessClause, {",", AccessClause} ;
+AccessClause = "@", IDENT, ("^" | "~" | "{", {IDENT, [","]}, "}") | "self", "{", {IDENT, [","]}, "}" ;
 ContractClause = ("result" | "requires" | "provides" | "effects" | "resume"), "(", [ContractTerms], ")" ;
 ContractTerms = ContractTerm, {",", ContractTerm}, [","] ;
 ContractTerm = Qualified, [TypeArgs], [("(", [ContractTerms], ")") | ("[", ContractTerm, "]")] ;
 Block = "{", {Statement | MetaStatement | Terminator}, "}" ;
-Statement = Binding | Return | Yield | Break | Continue | Defer | IfStmt | WhileStmt | ForStmt | LoopStmt | MatchStmt | WithStmt | UnsafeBlock | (Expr, [AssignOp, Expr], End) ;
+Statement = Binding | Return | Yield | Break | Continue | Defer | IfStmt | WhileStmt | ForStmt | LoopStmt | MatchStmt | UnsafeBlock | (Expr, [AssignOp, Expr], End) ;
 Binding = ("let" | "var"), Pattern, [":", Type], "=", Expr, End ;
-Pattern = IDENT | Literal | "_" | ".", ("ok" | "err"), "(", Pattern, ")" | "ref", ["mut"], Pattern | "(", [PatternList], ")" | Qualified, "(", [PatternList], ")" | Qualified, "{", [RecordPatternFields], "}" ;
-RecordPatternFields = IDENT, ":", Pattern, {",", IDENT, ":", Pattern}, [","] ;
+Pattern = PatternAtom, {"^" | "~" | "?"} ;
+PatternAtom = IDENT | Literal | "_" | ".", ("ok" | "err"), "(", Pattern, ")" | "(", [PatternList], ")" | Qualified, "(", [PatternList], ")" | Qualified, "{", [RecordPatternFields], "}" ;
+RecordPatternFields = IDENT, [":", Pattern], {",", IDENT, [":", Pattern]}, [","], [".."] ;
 PatternList = Pattern, {",", Pattern}, [","] ;
 Return = "return", [Expr], End ;
 Yield = "yield", Expr, End ;
@@ -80,10 +84,9 @@ Condition = Expr | "let", Pattern, "=", Expr ;
 WhileStmt = "while", Condition, Block ;
 ForStmt = "for", Pattern, "in", Expr, Block ;
 LoopStmt = "loop", Block ;
-MatchStmt = "match", Expr, "{", {Pattern, "=>", (Block | Expr), FieldEnd}, "}" ;
-WithStmt = "with", IDENT, "=", Expr, Block ;
+MatchStmt = "match", Expr, "{", {Pattern, ["if", Expr], "=>", (Block | Expr), FieldEnd}, "}" ;
 UnsafeBlock = "unsafe", Block ;
-AssignOp = "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" ;
+AssignOp = "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "|^=" | "??=" ;
 Expr = Closure | Pipeline ;
 Closure = ["move"], (IDENT | "(", [ClosureParams], ")"), ["->", Type], "=>", (ClosureBlock | Expr) ;
 (* ZIL-CAPTURE normalizes closure tails and final if/else branches to Return; ordinary Block is unchanged. *)
@@ -92,21 +95,30 @@ ClosureParams = IDENT, [":", Type], {",", IDENT, [":", Type]}, [","] ;
 Pipeline = Or, {"|>", Or} ;
 Or = And, {"||", And} ;
 And = Compare, {"&&", Compare} ;
-Compare = Range, [("==" | "!=" | "<" | "<=" | ">" | ">="), Range] ;
-Range = BitOr, ["..", BitOr] ;
+Compare = Coalesce, [("==" | "!=" | "<" | "<=" | ">" | ">="), Coalesce] ;
+Coalesce = Range, ["??", Coalesce] ;
+Range = BitOr, [(".." | "..="), BitOr] ;
 BitOr = BitXor, {"|", BitXor} ;
-BitXor = BitAnd, {"^", BitAnd} ;
+BitXor = BitAnd, {"|^", BitAnd} ;
 BitAnd = Shift, {"&", Shift} ;
 Shift = Add, {("<<" | ">>"), Add} ;
 Add = Multiply, {("+" | "-" | "+%" | "-%"), Multiply} ;
 Multiply = Prefix, {("*" | "/" | "%" | "*%"), Prefix} ;
-Prefix = ("!" | "-" | "~" | "*" | "give"), Prefix | "&", ["mut"], Prefix | Postfix ;
-Postfix = Primary, {(".", Member) | ("::", TypeArgs) | ("(", [Arguments], ")") | ("[", SliceIndex, "]") | "?"} ;
+Prefix = ("!" | "-" | "give"), Prefix | Postfix ;
+Postfix = Primary, { (".", Member) | (".*") | (".^&") | (".~&") | ("?.", Member) | ("?[", SliceIndex, "]") | ("::", TypeArgs) | ("(", [Arguments], ")") | ("[", SliceIndex, "]") | "^" | "~" | ("@", [ScopeRef]) | "!" } ;
 Member = IDENT | TUPLEINDEX ;
-SliceIndex = BitOr, ["..", [BitOr]] | "..", [BitOr] ;
+SliceIndex = BitOr, [(".." | "..="), [BitOr]] | (".." | "..="), [BitOr] ;
 Arguments = Argument, {",", Argument}, [","] ;
 Argument = ["..."], Expr ;
-Primary = Literal | IDENT | GroupOrTuple | ArrayValue | Construct | ContextRecord | ReceiverMember | IfExpr | MetaEval | MetaBlock | MetaSplice | Quote | SyntaxIsland ;
+Primary = Literal | IDENT | GroupOrTuple | ArrayValue | Construct | ContextRecord | ReceiverMember | ErrorCtor | IfExpr | MergeBlock | GoExpr | SelectExpr | SyncBlock | MetaEval | MetaBlock | MetaSplice | Quote | SyntaxExt | ReturnExpr | BreakExpr | ContinueExpr ;
+ErrorCtor = ".", ("ok" | "err"), "(", Expr, ")" ;
+MergeBlock = [IDENT, ":"], "@", IDENT, Block ;
+GoExpr = "go", ["@", IDENT], Block ;
+SelectExpr = "select", Block ;
+SyncBlock = "sync", Block ;
+ReturnExpr = "return", [Expr] ;
+BreakExpr = "break" ;
+ContinueExpr = "continue" ;
 Literal = NUMBER | STRING | CHAR | "true" | "false" ;
 GroupOrTuple = "(", ")" | "(", Expr, ")" | "(", Expr, ",", [ExprList], ")" ;
 ExprList = Expr, {",", Expr}, [","] ;
@@ -136,7 +148,7 @@ MetaIfStatements = "#", "if", "(", Expr, ")", Block, ["else", Block] ;
 MetaForItems = "#", "for", "(", IDENT, "in", Expr, ")", "{", {Item | MetaItem | Terminator}, "}" ;
 MetaForStatements = "#", "for", "(", IDENT, "in", Expr, ")", Block ;
 MetaEmit = "#", "emit", Expr, End ;
-SyntaxIsland = Qualified, "!", TokenTree ;
+SyntaxExt = "#", Qualified, TokenTree ;
 TokenTree = "(", {Token | TokenTree}, ")" | "[", {Token | TokenTree}, "]" | "{", {Token | TokenTree}, "}" ;
 Token = NonDelimiterToken ;
 End = Terminator | BeforeClose ;
@@ -148,9 +160,8 @@ BeforeClose = (* zero-width boundary immediately before '}', after a complete st
    Postfix call production (`IDENT "(" [Arguments] ")"`) and is reserved semantically
    by ZIL-CONCURRENCY (never shadowable as a user function call). *)
 
-(* Lexical terminals (normatively defined by ZIL-SYNTAX in _zil_design.md):
+(* Lexical terminals (normatively defined by ZIL-SYNTAX and spec/syntax.md):
    IDENT             = Unicode XID_Start / "_" followed by XID_Continue characters ;
-   LIFEIDENT         = "'", IDENT ;
    NUMBER            = integer or floating-point literal with optional type suffix ;
    TUPLEINDEX        = unsigned decimal integer token immediately following "." ;
    STRING            = UTF-8 double-quoted string literal with escapes ;

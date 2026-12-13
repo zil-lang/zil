@@ -410,7 +410,7 @@ fn everyday_apps_paired_nearest_safety_negative_controls() {
         &work,
         "http_dangling_request_slice.zil",
         r#"
-fn dangling_request_line() -> &[u8] {
+fn dangling_request_line() -> [u8]^ {
     let raw = bytes_new()
     bytes_push(raw, 71u8)
     bytes_push(raw, 69u8)
@@ -441,7 +441,7 @@ package ServerState {
 
 fn server_worker(cell: Mutex<ServerState>) -> i32 {
     var guard = mutex_lock(cell)
-    let state = mutex_value(&mut guard)
+    let state = mutex_value(guard~)
     match state.listener.local_port() {
         .ok(_) => { return 0 },
         .err(_) => { return 1 }
@@ -482,11 +482,11 @@ fn bad_worker(guard: MutexGuard<BatchQueue>) -> i32 {
     return 0
 }
 
-fn main() -> MutexCreateError!i32 {
+fn main() -> i32!MutexCreateError {
     let cell = mutex_create(BatchQueue {
         work_buf: bytes_new(),
         next_index: 0
-    })?
+    })!
     let guard = mutex_lock(cell)
     let (ok, child, parent) = thread_scope(bad_worker, guard, () -> i32 => 0)
     if !ok { return 1 }

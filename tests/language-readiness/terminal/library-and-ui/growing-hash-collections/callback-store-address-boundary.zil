@@ -1,7 +1,7 @@
 package Holder<T:StoreElement> { manages items:Store<T> }
-fn replace<T:StoreElement>(holder:&mut Holder<T>,give next:Store<T>) { holder.items=give next }
-fn invoke<F:FnMut()->void>(action:&mut F) { action() }
-fn forward<F:FnMut()->void>(action:&mut F) { invoke(action) }
+fn replace<T:StoreElement>(holder:Holder<T>~,give next:Store<T>) { holder.items=give next }
+fn invoke<F:FnMut()->void>(action:F~) { action() }
+fn forward<F:FnMut()->void>(action:F~) { invoke(action) }
 fn main()->i32 {
     let original:Store<i64>=store_new()
     if !store_reserve(original,1) {return 1}
@@ -9,7 +9,7 @@ fn main()->i32 {
     var holder=Holder::<i64>{items:give original}
     let old=holder.items
     if store_len(old)!=1 {return 2}
-    let target=&mut holder
+    let target=holder~
     var action=()=>{
         let next:Store<i64>=store_new()
         if store_reserve(next,1) {
@@ -17,6 +17,6 @@ fn main()->i32 {
             replace(target,give next)
         }
     }
-    forward(&mut action)
-    return i32(*store_at(holder.items,0))-22
+    forward(action~)
+    return i32(store_at(holder.items,0).*)-22
 }

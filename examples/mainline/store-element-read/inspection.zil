@@ -1,6 +1,6 @@
 import model
 
-pub fn code(item: &model.Item) -> i32 {
+pub fn code(item: model.Item^) -> i32 {
     let metadata = item.metadata
     if metadata.coordinates[0] != metadata.code || metadata.coordinates[1] != metadata.code + 1 {
         return -1000

@@ -81,6 +81,7 @@ fn verify_sealed_thread_callable(
             | TyKind::Float(_)
             | TyKind::Never
             | TyKind::Ref { .. }
+            | TyKind::RawPtr { .. }
             | TyKind::Slice(_)
             | TyKind::FnPtr { .. }
             | TyKind::Dyn { .. }
@@ -126,6 +127,7 @@ fn verify_sealed_thread_callable(
                 | TyKind::Tuple(_)
                 | TyKind::Array { .. }
                 | TyKind::Slice(_)
+                | TyKind::RawPtr { .. }
                 | TyKind::Managed(_)
                 | TyKind::Desc(_)
                 | TyKind::ErrorUnion { .. }
@@ -187,7 +189,9 @@ fn verify_sealed_thread_callable(
                     | InstructionKind::StorageLive(_)
                     | InstructionKind::StorageDead(_)
                     | InstructionKind::ScopeEnter(_)
-                    | InstructionKind::ScopeExit { .. } => {}
+                    | InstructionKind::ScopeExit { .. }
+                    | InstructionKind::UnsafeEnter
+                    | InstructionKind::UnsafeExit => {}
                 }
             }
             if let Terminator::Call { callee, .. } = &block.terminator {
@@ -331,6 +335,7 @@ pub(crate) fn ty_contains_mutex_guard(
             | TyKind::Never
             | TyKind::Int(_)
             | TyKind::Float(_)
+            | TyKind::RawPtr { .. }
             | TyKind::FnPtr { .. }
             | TyKind::Param(_)
             | TyKind::Opaque(_),
@@ -351,7 +356,7 @@ pub(crate) fn ty_contains_raw_foreign_handle(
     }
     seen.push(ty);
     match tys.get(ty) {
-        Some(TyKind::Opaque(OpaqueTy::ForeignHandle)) => true,
+        Some(TyKind::Opaque(OpaqueTy::ForeignHandle) | TyKind::RawPtr { .. }) => true,
         Some(TyKind::Opaque(OpaqueTy::Mutex { payload })) => {
             ty_contains_raw_foreign_handle(tys, dyn_impls, *payload, seen)
         }
@@ -583,10 +588,15 @@ fn compute_task_ops_only_refs(body: &zil_ir::body::Body) -> Vec<bool> {
                         Rvalue::Use(op)
                         | Rvalue::Unary { operand: op, .. }
                         | Rvalue::Convert { operand: op, .. }
+                        | Rvalue::PtrCast { operand: op, .. }
                         | Rvalue::ErrorUnion { value: op, .. } => {
                             disqualify_op(op, &mut eligible);
                         }
-                        Rvalue::Binary { lhs, rhs, .. } => {
+                        Rvalue::Binary { lhs, rhs, .. }
+                        | Rvalue::PtrAdd {
+                            ptr: lhs,
+                            count: rhs,
+                        } => {
                             disqualify_op(lhs, &mut eligible);
                             disqualify_op(rhs, &mut eligible);
                         }
@@ -597,6 +607,7 @@ fn compute_task_ops_only_refs(body: &zil_ir::body::Body) -> Vec<bool> {
                         }
                         Rvalue::Ref { place, .. }
                         | Rvalue::SliceRef { place, .. }
+                        | Rvalue::AddrOf { place, .. }
                         | Rvalue::Describe { place }
                         | Rvalue::Len(place)
                         | Rvalue::Discriminant(place)
@@ -622,6 +633,8 @@ fn compute_task_ops_only_refs(body: &zil_ir::body::Body) -> Vec<bool> {
                 | InstructionKind::StorageDead(_)
                 | InstructionKind::ScopeEnter(_)
                 | InstructionKind::ScopeExit { .. }
+                | InstructionKind::UnsafeEnter
+                | InstructionKind::UnsafeExit
                 | InstructionKind::RegisterDefer { .. } => {}
             }
         }
@@ -757,6 +770,9 @@ fn step_provenance_inst(
                 | Rvalue::ErrorUnion { .. }
                 | Rvalue::Ref { .. }
                 | Rvalue::SliceRef { .. }
+                | Rvalue::AddrOf { .. }
+                | Rvalue::PtrCast { .. }
+                | Rvalue::PtrAdd { .. }
                 | Rvalue::Describe { .. }
                 | Rvalue::Aggregate { .. }
                 | Rvalue::Unary { .. }
@@ -804,6 +820,8 @@ fn step_provenance_inst(
         }
         InstructionKind::ScopeEnter(_)
         | InstructionKind::ScopeExit { .. }
+        | InstructionKind::UnsafeEnter
+        | InstructionKind::UnsafeExit
         | InstructionKind::RegisterDefer { .. } => {}
     }
 }
@@ -1204,6 +1222,7 @@ fn collect_drop_fns_recursive(
             | TyKind::Float(_)
             | TyKind::Slice(_)
             | TyKind::Ref { .. }
+            | TyKind::RawPtr { .. }
             | TyKind::FnPtr { .. }
             | TyKind::Closure { .. }
             | TyKind::Dyn { .. }
@@ -1260,6 +1279,7 @@ pub(crate) fn collect_mutex_payload_drop_fns(
             | TyKind::Int(_)
             | TyKind::Float(_)
             | TyKind::Slice(_)
+            | TyKind::RawPtr { .. }
             | TyKind::ErrorUnion { .. }
             | TyKind::FnPtr { .. }
             | TyKind::Closure { .. }

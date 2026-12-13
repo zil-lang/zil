@@ -1,1 +1,1 @@
-import protocol;pub fn next<life a,I:protocol.LendingIterator>(cursor:&'a mut I)->Option<&'a I.Item>{return cursor.next()}
+import protocol;pub fn next<@a,I:protocol.LendingIterator>(cursor:I~a)->Option<I.Item^a>{return cursor.next()}

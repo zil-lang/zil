@@ -3,11 +3,11 @@ type Big=[[[[[[[[[[[[[u8;1];2];2];2];2];2];2];2];2];2];2];2];2];
 enum Message{Data{bytes:Big},Empty}
 fn keep(value:Message)->Message{return value}
 fn increment(value:i32)->i32{return value+1}
-trait Factory{fn handler(self:&Self)->fn(i32)->i32{return increment}}
+trait Factory{fn handler(self:Self^)->fn(i32)->i32{return increment}}
 struct Component{}
 impl Factory for Component{}
-fn mutable_slot<life a>(value:&'a mut i32)->&'a mut i32{return value}
-fn child(value:&i32)->i32{return *value+1}
+fn mutable_slot<@a>(value:i32~a)->i32~a{return value}
+fn child(value:i32^)->i32{return value.*+1}
 fn main()->i32{
     let a0=[41u8];
     let a1=[a0,a0];
@@ -31,10 +31,10 @@ fn main()->i32{
     }
     let component=Component{};
     let handler=component.handler();
-    let mutable=mutable_slot(&mut value);
-    *mutable=handler(*mutable);
-    let shared=&value;
-    let body=()->i32=>*shared;
+    let mutable=mutable_slot(value~);
+    mutable.*=handler(mutable.*);
+    let shared=value^;
+    let body=()->i32=>shared.*;
     let(created,worker,parent)=thread_scope(child,shared,body);
     if !created{return 2}
     value=value+2;
