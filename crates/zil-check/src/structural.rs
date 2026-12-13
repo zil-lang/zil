@@ -73,6 +73,269 @@ pub(crate) fn check_drop_bindings(module: &Module) -> Result<(), CheckError> {
     Ok(())
 }
 
+/// `impl Linear` bindings (`zil_scope.md §5.1`): each `FnRole::Abandon(adt)` entry
+/// belongs to an ADT declared `is_linear`, takes `self: Self` and returns unit;
+/// every explicitly linear ADT has exactly one abandon entry.
+pub(crate) fn check_abandon_bindings(module: &Module) -> Result<(), CheckError> {
+    let tys = &module.tys;
+    let fail = |i: usize, reason| CheckError {
+        function: FnId::from_index(i),
+        kind: CheckErrorKind::DropBinding(reason),
+    };
+    let mut bound: Vec<AdtId> = Vec::new();
+    for (i, f) in module.functions.iter().enumerate() {
+        if let FnRole::LinearMethod(adt) = f.sig.role {
+            let def = tys.get_adt(adt).ok_or(fail(i, "unknown linear type"))?;
+            if !def.is_linear {
+                return Err(fail(i, "linear method of a non-linear type"));
+            }
+            let first_ok = f.sig.params.first().is_some_and(
+                |p| matches!(tys.get(*p), Some(TyKind::Adt { adt: a, .. }) if *a == adt),
+            );
+            if !first_ok {
+                return Err(fail(i, "linear method first parameter is not Self"));
+            }
+            continue;
+        }
+        let FnRole::Abandon(adt) = f.sig.role else {
+            continue;
+        };
+        let def = tys.get_adt(adt).ok_or(fail(i, "unknown linear type"))?;
+        if !def.is_linear {
+            return Err(fail(i, "abandon entry of a non-linear type"));
+        }
+        if def.type_params != 0 || def.region_params != 0 || f.sig.type_params != 0 {
+            return Err(fail(i, "generic abandon entry"));
+        }
+        let param_ok = match f.sig.params.as_slice() {
+            [p] => matches!(tys.get(*p), Some(TyKind::Adt { adt: a, .. }) if *a == adt),
+            _ => false,
+        };
+        if !param_ok || !matches!(tys.get(f.sig.result), Some(TyKind::Unit)) {
+            return Err(fail(i, "abandon entry signature is not fn(Self)"));
+        }
+        if bound.contains(&adt) {
+            return Err(fail(i, "linear type bound to two abandon entries"));
+        }
+        bound.push(adt);
+    }
+    for a in 0..tys.adt_count() {
+        let adt = AdtId::from_index(a);
+        let def = tys.adt(adt);
+        if def.is_linear && !bound.contains(&adt) {
+            return Err(fail(0, "linear type has no abandon entry"));
+        }
+    }
+    Ok(())
+}
+
+/// Independently verifies that `InstructionKind::Abandon` only appears on proven
+/// failure-exit paths (`Err` arm of `T!E`, `None` variant of `T?`, `Trap`, `Unreachable`)
+/// or inside `FnRole::Abandon` (`zil_scope.md §5.1`).
+pub(crate) fn check_linear_abandon_paths(module: &Module) -> Result<(), CheckError> {
+    use zil_ir::body::{AggregateKind, InstructionKind, Operand, Rvalue, Terminator, VariantIdx};
+    let tys = &module.tys;
+    for (fi, func) in module.functions.iter().enumerate() {
+        if matches!(func.sig.role, FnRole::Abandon(_)) {
+            continue;
+        }
+        let body = &func.body;
+        let has_abandon = body.blocks.iter().any(|b| {
+            b.instructions
+                .iter()
+                .any(|inst| matches!(inst.kind, InstructionKind::Abandon { .. }))
+        });
+        if !has_abandon {
+            continue;
+        }
+        let result_is_error_union = matches!(tys.get(body.result), Some(TyKind::ErrorUnion { .. }));
+        let result_is_option = matches!(
+            tys.get(body.result),
+            Some(TyKind::Adt { adt, .. }) if tys.is_option_adt(*adt)
+        );
+        let n = body.blocks.len();
+        let preds = body.predecessors();
+        // Forward must-analysis: locals that definitely hold an `Err` (for `T!E`) or
+        // `Option.None` (for `T?`) of `body.result` along every path reaching a point.
+        let mut fail_in: Vec<Option<std::collections::HashSet<zil_ir::body::Local>>> =
+            vec![None; n];
+        let mut fail_out: Vec<Option<std::collections::HashSet<zil_ir::body::Local>>> =
+            vec![None; n];
+        let mut changed = true;
+        if n > 0 {
+            fail_in[0] = Some(std::collections::HashSet::new());
+        }
+        while changed {
+            changed = false;
+            for bi in 0..n {
+                let Some(mut cur) = fail_in[bi].clone() else {
+                    continue;
+                };
+                if result_is_error_union || result_is_option {
+                    for inst in &body.blocks[bi].instructions {
+                        match &inst.kind {
+                            InstructionKind::Assign { dest, value } => {
+                                if let Some(l) = dest.as_local() {
+                                    let is_fail = match value {
+                                        Rvalue::ErrorUnion { ok: false, .. }
+                                            if result_is_error_union
+                                                && body.locals[l.index()].ty == body.result =>
+                                        {
+                                            true
+                                        }
+                                        Rvalue::Aggregate {
+                                            kind:
+                                                AggregateKind::Adt {
+                                                    adt,
+                                                    variant: VariantIdx(0),
+                                                    ..
+                                                },
+                                            ..
+                                        } if result_is_option
+                                            && tys.is_option_adt(*adt)
+                                            && body.locals[l.index()].ty == body.result =>
+                                        {
+                                            true
+                                        }
+                                        Rvalue::Use(Operand::Move(src) | Operand::Copy(src)) => {
+                                            src.as_local().is_some_and(|s| cur.contains(&s))
+                                        }
+                                        Rvalue::Use(Operand::Const(_) | Operand::Pooled(_))
+                                        | Rvalue::Ref { .. }
+                                        | Rvalue::SliceRef { .. }
+                                        | Rvalue::AddrOf { .. }
+                                        | Rvalue::PtrCast { .. }
+                                        | Rvalue::PtrAdd { .. }
+                                        | Rvalue::Describe { .. }
+                                        | Rvalue::Aggregate { .. }
+                                        | Rvalue::ErrorUnion { .. }
+                                        | Rvalue::Unary { .. }
+                                        | Rvalue::Binary { .. }
+                                        | Rvalue::Convert { .. }
+                                        | Rvalue::Discriminant(_)
+                                        | Rvalue::ErrorArm(_)
+                                        | Rvalue::Len(_)
+                                        | Rvalue::FnRef(_)
+                                        | Rvalue::ForeignFnRef(_)
+                                        | Rvalue::StaticUtf(_) => false,
+                                    };
+                                    if is_fail {
+                                        cur.insert(l);
+                                    } else {
+                                        cur.remove(&l);
+                                    }
+                                } else if let zil_ir::body::PlaceRoot::Local(l) = dest.root {
+                                    cur.remove(&l);
+                                }
+                            }
+                            InstructionKind::StorageLive(l) | InstructionKind::StorageDead(l) => {
+                                cur.remove(l);
+                            }
+                            InstructionKind::Drop { place }
+                            | InstructionKind::Abandon { place }
+                            | InstructionKind::Replace { place, .. } => {
+                                if let zil_ir::body::PlaceRoot::Local(l) = place.root {
+                                    cur.remove(&l);
+                                }
+                            }
+                            InstructionKind::Swap { left, right } => {
+                                if let zil_ir::body::PlaceRoot::Local(l) = left.root {
+                                    cur.remove(&l);
+                                }
+                                if let zil_ir::body::PlaceRoot::Local(l) = right.root {
+                                    cur.remove(&l);
+                                }
+                            }
+                            InstructionKind::ScopeEnter(_)
+                            | InstructionKind::ScopeExit { .. }
+                            | InstructionKind::RegisterDefer { .. }
+                            | InstructionKind::UnsafeEnter
+                            | InstructionKind::UnsafeExit => {}
+                        }
+                    }
+                    // Clear locals overwritten by Call/IndirectCall/etc. terminators before
+                    // propagating to successors (note Return reads before terminator overwrite).
+                }
+                let mut succ_state = cur.clone();
+                if let Terminator::Call { dest, .. } = &body.blocks[bi].terminator
+                    && let zil_ir::body::PlaceRoot::Local(l) = dest.root
+                {
+                    succ_state.remove(&l);
+                }
+                if fail_out[bi].as_ref() != Some(&cur) {
+                    fail_out[bi] = Some(cur);
+                    changed = true;
+                }
+                for (_, succ) in body.blocks[bi].terminator.edges() {
+                    let si = succ.index();
+                    match &mut fail_in[si] {
+                        None => {
+                            fail_in[si] = Some(succ_state.clone());
+                            changed = true;
+                        }
+                        Some(existing) => {
+                            let before = existing.len();
+                            existing.retain(|l| succ_state.contains(l));
+                            if existing.len() != before {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let is_failure_return = |bi: usize| -> bool {
+            let Terminator::Return { value } = &body.blocks[bi].terminator else {
+                return false;
+            };
+            if !result_is_error_union && !result_is_option {
+                return false;
+            }
+            let Some(out) = &fail_out[bi] else {
+                return false;
+            };
+            match value {
+                Operand::Move(p) | Operand::Copy(p) => {
+                    p.as_local().is_some_and(|l| out.contains(&l))
+                }
+                Operand::Const(_) | Operand::Pooled(_) => false,
+            }
+        };
+        let mut reaches_normal_return = vec![false; n];
+        let mut queue = Vec::new();
+        for (bi, block) in body.blocks.iter().enumerate() {
+            if matches!(block.terminator, Terminator::Return { .. }) && !is_failure_return(bi) {
+                reaches_normal_return[bi] = true;
+                queue.push(bi);
+            }
+        }
+        while let Some(bi) = queue.pop() {
+            for &(pred, _) in &preds[bi] {
+                if !reaches_normal_return[pred.index()] {
+                    reaches_normal_return[pred.index()] = true;
+                    queue.push(pred.index());
+                }
+            }
+        }
+        for (bi, block) in body.blocks.iter().enumerate() {
+            if reaches_normal_return[bi]
+                && block
+                    .instructions
+                    .iter()
+                    .any(|inst| matches!(inst.kind, InstructionKind::Abandon { .. }))
+            {
+                return Err(CheckError {
+                    function: FnId::from_index(fi),
+                    kind: CheckErrorKind::CertificateShape(
+                        "linear abandon instruction on normal exit path",
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Verifies every concrete `dyn Trait` vtable implementation against its
 /// declared `DynDef` slots, implementation identity (`FnRole::DynSlotImpl`),
 /// and synchronous effect contract so a forged wire module cannot substitute
@@ -209,6 +472,7 @@ pub(crate) fn check_unsafe_raw_pointer_ops(module: &Module) -> Result<(), CheckE
                     }
                     InstructionKind::Assign { .. }
                     | InstructionKind::Drop { .. }
+                    | InstructionKind::Abandon { .. }
                     | InstructionKind::Replace { .. }
                     | InstructionKind::Swap { .. }
                     | InstructionKind::StorageLive(_)

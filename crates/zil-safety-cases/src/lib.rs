@@ -84,6 +84,9 @@ impl ModuleBuilder {
                 })
                 .collect(),
             user_drop,
+            is_linear: false,
+            not_send: false,
+            not_share: false,
             scope_addr: None,
         });
         let ty = self.tys.intern(TyKind::Adt {

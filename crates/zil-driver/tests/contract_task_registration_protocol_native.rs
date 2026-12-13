@@ -264,6 +264,9 @@ fn raw_wire_task_start_definition_valid_semantics_and_native_emission() {
                 },
             ],
             user_drop: false,
+            is_linear: false,
+            not_send: false,
+            not_share: false,
             scope_addr: None,
         });
         let empty_args = tys.intern_args(zil_ir::body::GenericArgs {

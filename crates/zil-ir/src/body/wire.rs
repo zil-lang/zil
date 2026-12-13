@@ -6,7 +6,8 @@
 
 use super::cert::{
     BlockInvariant, Certificate, FlagClaim, FunctionCertificate, InitClaim, LoanClaim, LoanOrigin,
-    NeqClaim, PlaceInit, PtrScopeClaim, ScopeIdentity, ScopeOwnerClaim, TagClaim, VariantClaim,
+    MergeParentClaim, NeqClaim, PlaceInit, PtrScopeClaim, ScopeIdentity, ScopeOwnerClaim, TagClaim,
+    VariantClaim,
 };
 use super::ids::{
     AdtId, ArgsId, BlockId, ClosureId, ConstId, DynId, FieldIdx, FnId, ForeignId, Local, RegionVid,
@@ -31,7 +32,7 @@ const MODULE_MAGIC: &[u8; 4] = b"ZIRB";
 const CERT_MAGIC: &[u8; 4] = b"ZIRC";
 const SEM_MAGIC: &[u8; 4] = b"ZSEM";
 const FN_CERT_MAGIC: &[u8; 4] = b"ZIFC";
-pub const WIRE_VERSION: u32 = 1;
+pub const WIRE_VERSION: u32 = 2;
 const MAX_INPUT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SEQ_LEN: usize = 65_536;
 const MAX_STRING_BYTES: usize = 1024 * 1024;
@@ -448,6 +449,10 @@ fn encode_opaque(w: &mut Writer, o: &OpaqueTy) {
             w.u8(14);
             encode_region(w, region);
         }
+        OpaqueTy::Cell { inner } => {
+            w.u8(15);
+            w.u32(inner.0);
+        }
     }
 }
 fn decode_opaque(r: &mut Reader<'_>) -> Result<OpaqueTy, WireError> {
@@ -489,6 +494,9 @@ fn decode_opaque(r: &mut Reader<'_>) -> Result<OpaqueTy, WireError> {
         }),
         14 => Ok(OpaqueTy::PoolKey {
             region: decode_region(r)?,
+        }),
+        15 => Ok(OpaqueTy::Cell {
+            inner: TyId(r.u32()?),
         }),
         t => Err(WireError::InvalidTag("OpaqueTy", t)),
     }
@@ -703,6 +711,9 @@ fn encode_adt_def(w: &mut Writer, d: &AdtDef) {
     });
     w.bool(d.user_drop);
     w.opt(d.scope_addr.as_ref(), |w, a| encode_scope_addr(w, *a));
+    w.bool(d.is_linear);
+    w.bool(d.not_send);
+    w.bool(d.not_share);
 }
 fn decode_adt_def(r: &mut Reader<'_>) -> Result<AdtDef, WireError> {
     let name = r.string()?;
@@ -727,6 +738,9 @@ fn decode_adt_def(r: &mut Reader<'_>) -> Result<AdtDef, WireError> {
     })?;
     let user_drop = r.bool()?;
     let scope_addr = r.opt(decode_scope_addr)?;
+    let is_linear = r.bool()?;
+    let not_send = r.bool()?;
+    let not_share = r.bool()?;
     Ok(AdtDef {
         name,
         kind,
@@ -735,6 +749,9 @@ fn decode_adt_def(r: &mut Reader<'_>) -> Result<AdtDef, WireError> {
         variants,
         user_drop,
         scope_addr,
+        is_linear,
+        not_send,
+        not_share,
     })
 }
 
@@ -1238,6 +1255,10 @@ fn encode_inst(w: &mut Writer, i: &Instruction) {
             encode_place(w, left);
             encode_place(w, right);
         }
+        InstructionKind::Abandon { place } => {
+            w.u8(11);
+            encode_place(w, place);
+        }
     }
     encode_span(w, i.span);
 }
@@ -1279,6 +1300,9 @@ fn decode_inst(r: &mut Reader<'_>) -> Result<Instruction, WireError> {
         10 => InstructionKind::Swap {
             left: decode_place(r)?,
             right: decode_place(r)?,
+        },
+        11 => InstructionKind::Abandon {
+            place: decode_place(r)?,
         },
         t => return Err(WireError::InvalidTag("InstructionKind", t)),
     };
@@ -1382,6 +1406,22 @@ fn encode_intrinsic(w: &mut Writer, op: IntrinsicOp) {
         }
         IntrinsicOp::PoolRemove => w.u8(58),
         IntrinsicOp::PoolLen => w.u8(59),
+        IntrinsicOp::ScopeMergeBegin { addr } => {
+            w.u8(60);
+            encode_scope_addr(w, addr);
+        }
+        IntrinsicOp::ScopeMergeCommit { addr } => {
+            w.u8(61);
+            encode_scope_addr(w, addr);
+        }
+        IntrinsicOp::ScopeMergeRollback { addr } => {
+            w.u8(62);
+            encode_scope_addr(w, addr);
+        }
+        IntrinsicOp::CellNew => w.u8(63),
+        IntrinsicOp::CellGet => w.u8(64),
+        IntrinsicOp::CellSet => w.u8(65),
+        IntrinsicOp::CellReplace => w.u8(66),
     }
 }
 fn encode_memory_order(w: &mut Writer, o: super::inst::MemoryOrder) {
@@ -1482,6 +1522,19 @@ fn decode_intrinsic(r: &mut Reader<'_>) -> Result<IntrinsicOp, WireError> {
         }),
         58 => Ok(IntrinsicOp::PoolRemove),
         59 => Ok(IntrinsicOp::PoolLen),
+        60 => Ok(IntrinsicOp::ScopeMergeBegin {
+            addr: decode_scope_addr(r)?,
+        }),
+        61 => Ok(IntrinsicOp::ScopeMergeCommit {
+            addr: decode_scope_addr(r)?,
+        }),
+        62 => Ok(IntrinsicOp::ScopeMergeRollback {
+            addr: decode_scope_addr(r)?,
+        }),
+        63 => Ok(IntrinsicOp::CellNew),
+        64 => Ok(IntrinsicOp::CellGet),
+        65 => Ok(IntrinsicOp::CellSet),
+        66 => Ok(IntrinsicOp::CellReplace),
         t => Err(WireError::InvalidTag("IntrinsicOp", t)),
     }
 }
@@ -1672,6 +1725,14 @@ fn encode_function(w: &mut Writer, f: &Function) {
             w.u32(concrete_ty.0);
             w.u32(slot);
         }
+        FnRole::Abandon(adt) => {
+            w.u8(3);
+            w.u32(adt.0);
+        }
+        FnRole::LinearMethod(adt) => {
+            w.u8(4);
+            w.u32(adt.0);
+        }
     }
     w.u8(match f.sig.resume_mode {
         ResumeMode::Local => 0,
@@ -1711,6 +1772,8 @@ fn decode_function(r: &mut Reader<'_>) -> Result<Function, WireError> {
             concrete_ty: TyId(r.u32()?),
             slot: r.u32()?,
         },
+        3 => FnRole::Abandon(AdtId(r.u32()?)),
+        4 => FnRole::LinearMethod(AdtId(r.u32()?)),
         t => return Err(WireError::InvalidTag("FnRole", t)),
     };
     let resume_mode = match r.u8()? {
@@ -1966,6 +2029,10 @@ fn encode_fn_cert(w: &mut Writer, c: &FunctionCertificate) {
             encode_scope_identity(w, &p.identity);
         });
         w.vec(&inv.live_scopes, encode_scope_identity);
+        w.vec(&inv.merge_parents, |w, m| {
+            encode_scope_identity(w, &m.lane);
+            encode_scope_identity(w, &m.parent);
+        });
     });
 }
 fn decode_fn_cert(r: &mut Reader<'_>) -> Result<FunctionCertificate, WireError> {
@@ -2032,6 +2099,12 @@ fn decode_fn_cert(r: &mut Reader<'_>) -> Result<FunctionCertificate, WireError> 
             })
         })?;
         let live_scopes = r.vec(decode_scope_identity)?;
+        let merge_parents = r.vec(|r| {
+            Ok(MergeParentClaim {
+                lane: decode_scope_identity(r)?,
+                parent: decode_scope_identity(r)?,
+            })
+        })?;
         Ok(BlockInvariant {
             block,
             init,
@@ -2043,6 +2116,7 @@ fn decode_fn_cert(r: &mut Reader<'_>) -> Result<FunctionCertificate, WireError> 
             scope_owners,
             ptr_scopes,
             live_scopes,
+            merge_parents,
         })
     })?;
     Ok(FunctionCertificate {
@@ -2353,6 +2427,14 @@ pub fn fn_sig_fingerprint(sig: &FnSig) -> Fingerprint {
             w.u32(dyn_id.0);
             w.u32(concrete_ty.0);
             w.u32(slot);
+        }
+        FnRole::Abandon(adt) => {
+            w.u8(3);
+            w.u32(adt.0);
+        }
+        FnRole::LinearMethod(adt) => {
+            w.u8(4);
+            w.u32(adt.0);
         }
     }
     w.u8(match sig.resume_mode {

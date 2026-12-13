@@ -896,6 +896,19 @@ impl EntryCapScan<'_> {
                     // references / atomics, and `CWideString` has opaque layout (fail-closed).
                     out_params.insert((self.param_idx, prefix.clone()));
                 }
+                OpaqueTy::Cell { inner } => {
+                    out_params.insert((self.param_idx, prefix.clone()));
+                    self.scan_container_member(
+                        *inner,
+                        prefix,
+                        true,
+                        behind_indirection,
+                        depth,
+                        visiting,
+                        out_params,
+                        out_nested,
+                    );
+                }
                 OpaqueTy::Mutex { payload } | OpaqueTy::MutexGuard { payload, .. } => {
                     self.scan_container_member(
                         *payload, prefix, false, true, depth, visiting, out_params, out_nested,

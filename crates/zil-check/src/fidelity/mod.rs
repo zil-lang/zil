@@ -147,7 +147,12 @@ pub fn check_fidelity(
                     let is_drop = at
                         .instruction
                         .and_then(|i| body.block(at.block)?.instructions.get(i as usize))
-                        .is_some_and(|inst| matches!(inst.kind, InstructionKind::Drop { .. }));
+                        .is_some_and(|inst| {
+                            matches!(
+                                inst.kind,
+                                InstructionKind::Drop { .. } | InstructionKind::Abandon { .. }
+                            )
+                        });
                     if adt.kind != zil_ir::body::AdtKind::Enum
                         && !is_drop
                         && fdef.name != "__scope_arena"
@@ -210,7 +215,10 @@ pub fn check_fidelity(
         for (bi, block) in body.blocks.iter().enumerate() {
             let block_id = BlockId::from_index(bi);
             for (ii, inst) in block.instructions.iter().enumerate() {
-                if matches!(inst.kind, InstructionKind::Drop { .. }) {
+                if matches!(
+                    inst.kind,
+                    InstructionKind::Drop { .. } | InstructionKind::Abandon { .. }
+                ) {
                     let loc = OpLocation {
                         block: block_id,
                         instruction: Some(ii as u32),
@@ -334,10 +342,12 @@ fn op_is_resource_op(body: &Body, at: OpLocation) -> bool {
         return false;
     };
     match at.instruction {
-        Some(i) => block
-            .instructions
-            .get(i as usize)
-            .is_some_and(|inst| matches!(inst.kind, InstructionKind::Drop { .. })),
+        Some(i) => block.instructions.get(i as usize).is_some_and(|inst| {
+            matches!(
+                inst.kind,
+                InstructionKind::Drop { .. } | InstructionKind::Abandon { .. }
+            )
+        }),
         None => matches!(
             block.terminator,
             Terminator::Call {
@@ -461,6 +471,7 @@ fn collect_ast_impl_methods<'a>(sources: &[&'a ast::Module]) -> Vec<AstImplMetho
                     | ast::TypeKind::Function { .. }
                     | ast::TypeKind::ForeignFunction { .. }
                     | ast::TypeKind::Optional { .. }
+                    | ast::TypeKind::Relaxed(_)
                     | ast::TypeKind::ErrorUnion { .. }
                     | ast::TypeKind::Union(_)
                     | ast::TypeKind::Dyn { .. }
@@ -796,6 +807,9 @@ mod tests {
                 ],
             }],
             user_drop: false,
+            is_linear: false,
+            not_send: false,
+            not_share: false,
             scope_addr: None,
         });
         let args = tys.intern_args(GenericArgs {

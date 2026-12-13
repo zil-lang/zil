@@ -643,6 +643,7 @@ impl Kernel<'_> {
                 });
             }
             InstructionKind::Drop { .. }
+            | InstructionKind::Abandon { .. }
             | InstructionKind::StorageLive(_)
             | InstructionKind::StorageDead(_)
             | InstructionKind::ScopeEnter(_)
@@ -1124,19 +1125,52 @@ impl Kernel<'_> {
             }
             Terminator::Call {
                 callee:
+                    zil_ir::body::Callee::Intrinsic(zil_ir::body::IntrinsicOp::ScopeMergeCommit {
+                        ..
+                    }),
+                ..
+            } => {
+                // `ScopeMergeCommit(&mut parent, lane, result) -> result`:
+                // propagate ONLY `result` (`arg 2`)'s borrow loans (not `&mut parent` or `lane`).
+                let val_accesses = accesses.iter().filter(|a| a.role == OperandRole::Arg(2));
+                let out = self.operand_loans(
+                    state,
+                    val_accesses.map(|a| (a.role, a.access, a.place.as_ref())),
+                );
+                (out, None)
+            }
+            Terminator::Call {
+                callee:
                     zil_ir::body::Callee::Intrinsic(
                         zil_ir::body::IntrinsicOp::ScopeArenaNew { .. }
                         | zil_ir::body::IntrinsicOp::ScopeArenaReset
+                        | zil_ir::body::IntrinsicOp::ScopeMergeBegin { .. }
+                        | zil_ir::body::IntrinsicOp::ScopeMergeRollback { .. }
                         | zil_ir::body::IntrinsicOp::PoolNew
                         | zil_ir::body::IntrinsicOp::PoolPut
-                        | zil_ir::body::IntrinsicOp::PoolLen,
+                        | zil_ir::body::IntrinsicOp::PoolLen
+                        | zil_ir::body::IntrinsicOp::CellSet,
                     ),
                 ..
             } => (self.empty_loans(), None),
             Terminator::Call {
+                callee: zil_ir::body::Callee::Intrinsic(zil_ir::body::IntrinsicOp::CellNew),
+                ..
+            } => {
+                let val_accesses = accesses.iter().filter(|a| a.role == OperandRole::Arg(0));
+                let out = self.operand_loans(
+                    state,
+                    val_accesses.map(|a| (a.role, a.access, a.place.as_ref())),
+                );
+                (out, None)
+            }
+            Terminator::Call {
                 callee:
                     zil_ir::body::Callee::Intrinsic(
-                        zil_ir::body::IntrinsicOp::StorePop | zil_ir::body::IntrinsicOp::PoolRemove,
+                        zil_ir::body::IntrinsicOp::StorePop
+                        | zil_ir::body::IntrinsicOp::PoolRemove
+                        | zil_ir::body::IntrinsicOp::CellGet
+                        | zil_ir::body::IntrinsicOp::CellReplace,
                     ),
                 dest,
                 ..
@@ -1202,11 +1236,16 @@ impl Kernel<'_> {
                         | zil_ir::body::IntrinsicOp::ScopeArenaReset
                         | zil_ir::body::IntrinsicOp::ScopePlace { .. }
                         | zil_ir::body::IntrinsicOp::ScopeTryPlace { .. }
+                        | zil_ir::body::IntrinsicOp::ScopeMergeBegin { .. }
+                        | zil_ir::body::IntrinsicOp::ScopeMergeCommit { .. }
+                        | zil_ir::body::IntrinsicOp::ScopeMergeRollback { .. }
                         | zil_ir::body::IntrinsicOp::PoolNew
                         | zil_ir::body::IntrinsicOp::PoolPut
                         | zil_ir::body::IntrinsicOp::PoolGet { .. }
                         | zil_ir::body::IntrinsicOp::PoolRemove
-                        | zil_ir::body::IntrinsicOp::PoolLen,
+                        | zil_ir::body::IntrinsicOp::PoolLen
+                        | zil_ir::body::IntrinsicOp::CellNew
+                        | zil_ir::body::IntrinsicOp::CellGet,
                     ),
                 ..
             } => false,

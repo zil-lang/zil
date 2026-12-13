@@ -288,7 +288,7 @@ impl InstructionKind {
                 push_rvalue(&mut out, value);
                 push_place(&mut out, dest, PlaceAccess::Init, OperandRole::Target);
             }
-            InstructionKind::Drop { place } => {
+            InstructionKind::Drop { place } | InstructionKind::Abandon { place } => {
                 push_place(&mut out, place, PlaceAccess::Drop, OperandRole::Target)
             }
             InstructionKind::Replace { place, value, old } => {
@@ -336,6 +336,7 @@ impl InstructionKind {
         let base = match self {
             InstructionKind::Assign { value, .. } => rvalue_effects(value),
             InstructionKind::Drop { .. }
+            | InstructionKind::Abandon { .. }
             | InstructionKind::Replace { .. }
             | InstructionKind::Swap { .. } => EffectSet::EMPTY,
             InstructionKind::StorageLive(_) | InstructionKind::StorageDead(_) => {
@@ -1108,7 +1109,7 @@ pub fn check_instruction(
             let ty = rvalue_ty(value, cx)?;
             cx.expect(cx.place_ty(dest)?, ty)
         }
-        InstructionKind::Drop { place } => {
+        InstructionKind::Drop { place } | InstructionKind::Abandon { place } => {
             let ty = cx.place_ty(place)?;
             match cx.body.tys.class(ty, &cx.body.body.param_env) {
                 ValueClass::Copy | ValueClass::Affine => Ok(()),
@@ -1206,9 +1207,12 @@ fn callable<'a>(cx: &ConstraintCx<'a>, f: u32) -> Result<&'a FnSig, ConstraintEr
         .get(f as usize)
         .ok_or(ConstraintError::UnknownFunction(f))?;
     match sig.role {
-        FnRole::Normal => Ok(sig),
+        FnRole::Normal | FnRole::LinearMethod(_) => Ok(sig),
         FnRole::Drop(_) => Err(ConstraintError::Operator {
             reason: "a cleanup entry is neither called nor named",
+        }),
+        FnRole::Abandon(_) => Err(ConstraintError::Operator {
+            reason: "a linear abandon entry is neither called nor named",
         }),
         FnRole::DynSlotImpl { .. } => Err(ConstraintError::Operator {
             reason: "a dyn slot implementation entry is neither called nor named directly",
@@ -2468,6 +2472,9 @@ fn intrinsic_sig(
             let [arena_ref_ty, val_ty] = found else {
                 return Err(bad("scope.place takes (&mut ScopeArena, value)"));
             };
+            if tys.is_linear(*val_ty) {
+                return Err(bad("linear values cannot be placed into a scope"));
+            }
             let arena_ok = matches!(
                 tys.get(*arena_ref_ty),
                 Some(TyKind::Ref {
@@ -2498,6 +2505,9 @@ fn intrinsic_sig(
             let [arena_ref_ty, val_ty] = found else {
                 return Err(bad("scope.try_place takes (&mut ScopeArena, value)"));
             };
+            if tys.is_linear(*val_ty) {
+                return Err(bad("linear values cannot be placed into a scope"));
+            }
             let arena_ok = matches!(
                 tys.get(*arena_ref_ty),
                 Some(TyKind::Ref {
@@ -2670,6 +2680,152 @@ fn intrinsic_sig(
             let usize_ty = cx.lookup(TyKind::Int(IntTy::Usize))?;
             Ok((vec![*pool_ref_ty], usize_ty))
         }
+        IntrinsicOp::ScopeMergeBegin { addr } => {
+            let [parent_ref_ty] = found else {
+                return Err(bad("scope.merge_begin takes (&mut ScopeArena)"));
+            };
+            let ok = matches!(
+                tys.get(*parent_ref_ty),
+                Some(TyKind::Ref {
+                    mutability: Mutability::Exclusive,
+                    pointee,
+                    ..
+                }) if matches!(
+                    tys.get(*pointee),
+                    Some(TyKind::Opaque(OpaqueTy::ScopeArena { addr: a })) if *a == addr
+                )
+            );
+            if !ok {
+                return Err(bad(
+                    "scope.merge_begin requires &mut ScopeArena matching addressing mode",
+                ));
+            }
+            let lane_ty = cx.lookup(TyKind::Opaque(OpaqueTy::ScopeArena { addr }))?;
+            Ok((vec![*parent_ref_ty], lane_ty))
+        }
+        IntrinsicOp::ScopeMergeCommit { addr } => {
+            let [parent_ref_ty, lane_ty, res_ty] = found else {
+                return Err(bad(
+                    "scope.merge_commit takes (&mut ScopeArena, ScopeArena, result)",
+                ));
+            };
+            let parent_ok = matches!(
+                tys.get(*parent_ref_ty),
+                Some(TyKind::Ref {
+                    mutability: Mutability::Exclusive,
+                    pointee,
+                    ..
+                }) if matches!(
+                    tys.get(*pointee),
+                    Some(TyKind::Opaque(OpaqueTy::ScopeArena { addr: a })) if *a == addr
+                )
+            );
+            let lane_ok = matches!(
+                tys.get(*lane_ty),
+                Some(TyKind::Opaque(OpaqueTy::ScopeArena { addr: a })) if *a == addr
+            );
+            if !parent_ok || !lane_ok {
+                return Err(bad(
+                    "scope.merge_commit requires (&mut ScopeArena, ScopeArena) matching addressing mode",
+                ));
+            }
+            if !tys.same_erased_region(dest_ty, *res_ty) {
+                return Err(bad(
+                    "scope.merge_commit destination type must match result value",
+                ));
+            }
+            Ok((vec![*parent_ref_ty, *lane_ty, *res_ty], dest_ty))
+        }
+        IntrinsicOp::ScopeMergeRollback { addr } => {
+            let [parent_ref_ty, lane_ty] = found else {
+                return Err(bad(
+                    "scope.merge_rollback takes (&mut ScopeArena, ScopeArena)",
+                ));
+            };
+            let parent_ok = matches!(
+                tys.get(*parent_ref_ty),
+                Some(TyKind::Ref {
+                    mutability: Mutability::Exclusive,
+                    pointee,
+                    ..
+                }) if matches!(
+                    tys.get(*pointee),
+                    Some(TyKind::Opaque(OpaqueTy::ScopeArena { addr: a })) if *a == addr
+                )
+            );
+            let lane_ok = matches!(
+                tys.get(*lane_ty),
+                Some(TyKind::Opaque(OpaqueTy::ScopeArena { addr: a })) if *a == addr
+            );
+            if !parent_ok || !lane_ok {
+                return Err(bad(
+                    "scope.merge_rollback requires (&mut ScopeArena, ScopeArena) matching addressing mode",
+                ));
+            }
+            Ok((vec![*parent_ref_ty, *lane_ty], cx.lookup(TyKind::Unit)?))
+        }
+        IntrinsicOp::CellNew => {
+            let [val_ty] = found else {
+                return Err(bad("cell.new takes (value)"));
+            };
+            let dest_ok = matches!(
+                tys.get(dest_ty),
+                Some(TyKind::Opaque(OpaqueTy::Cell { inner }))
+                    if tys.same_erased_region(*inner, *val_ty)
+            );
+            if !dest_ok {
+                return Err(bad("cell.new destination must be Cell<T>"));
+            }
+            Ok((vec![*val_ty], dest_ty))
+        }
+        IntrinsicOp::CellGet => {
+            let [cell_ref_ty] = found else {
+                return Err(bad("cell.get takes (&Cell<T>)"));
+            };
+            let inner = match tys.get(*cell_ref_ty) {
+                Some(TyKind::Ref { pointee, .. }) => match tys.get(*pointee) {
+                    Some(TyKind::Opaque(OpaqueTy::Cell { inner })) => *inner,
+                    _ => return Err(bad("cell.get requires &Cell<T>")),
+                },
+                _ => return Err(bad("cell.get requires &Cell<T>")),
+            };
+            if tys.class(inner, &cx.body.body.param_env) != ValueClass::Copy {
+                return Err(bad("cell.get requires Copy element type"));
+            }
+            Ok((vec![*cell_ref_ty], inner))
+        }
+        IntrinsicOp::CellSet => {
+            let [cell_ref_ty, val_ty] = found else {
+                return Err(bad("cell.set takes (&Cell<T>, value)"));
+            };
+            let inner = match tys.get(*cell_ref_ty) {
+                Some(TyKind::Ref { pointee, .. }) => match tys.get(*pointee) {
+                    Some(TyKind::Opaque(OpaqueTy::Cell { inner })) => *inner,
+                    _ => return Err(bad("cell.set requires &Cell<T>")),
+                },
+                _ => return Err(bad("cell.set requires &Cell<T>")),
+            };
+            if !tys.same_erased_region(inner, *val_ty) {
+                return Err(bad("cell.set value type does not match Cell<T>"));
+            }
+            Ok((vec![*cell_ref_ty, *val_ty], cx.lookup(TyKind::Unit)?))
+        }
+        IntrinsicOp::CellReplace => {
+            let [cell_ref_ty, val_ty] = found else {
+                return Err(bad("cell.replace takes (&Cell<T>, value)"));
+            };
+            let inner = match tys.get(*cell_ref_ty) {
+                Some(TyKind::Ref { pointee, .. }) => match tys.get(*pointee) {
+                    Some(TyKind::Opaque(OpaqueTy::Cell { inner })) => *inner,
+                    _ => return Err(bad("cell.replace requires &Cell<T>")),
+                },
+                _ => return Err(bad("cell.replace requires &Cell<T>")),
+            };
+            if !tys.same_erased_region(inner, *val_ty) {
+                return Err(bad("cell.replace value type does not match Cell<T>"));
+            }
+            Ok((vec![*cell_ref_ty, *val_ty], inner))
+        }
     }
 }
 
@@ -2751,6 +2907,13 @@ pub const fn intrinsic_name(op: IntrinsicOp) -> &'static str {
         } => "pool.get_mut",
         IntrinsicOp::PoolRemove => "pool.remove",
         IntrinsicOp::PoolLen => "pool.len",
+        IntrinsicOp::ScopeMergeBegin { .. } => "scope.merge_begin",
+        IntrinsicOp::ScopeMergeCommit { .. } => "scope.merge_commit",
+        IntrinsicOp::ScopeMergeRollback { .. } => "scope.merge_rollback",
+        IntrinsicOp::CellNew => "cell.new",
+        IntrinsicOp::CellGet => "cell.get",
+        IntrinsicOp::CellSet => "cell.set",
+        IntrinsicOp::CellReplace => "cell.replace",
     }
 }
 
@@ -2839,6 +3002,7 @@ fn ty_is_transfer_safe(tys: &super::ty::TyTable, ty: TyId) -> bool {
                 | OpaqueTy::ScopeArena { .. } => true,
                 OpaqueTy::OwnedStore { element }
                 | OpaqueTy::Pool { element }
+                | OpaqueTy::Cell { inner: element }
                 | OpaqueTy::Mutex { payload: element } => walk(tys, *element, seen),
                 OpaqueTy::MutexGuard { .. }
                 | OpaqueTy::PoolKey { .. }

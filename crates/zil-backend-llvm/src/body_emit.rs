@@ -267,6 +267,9 @@ pub fn prepare_verified_body_units<'a>(
         runtime_decls.push_str("declare i1 @__zil_scope_arena_push_dtor(ptr, ptr, ptr)\n");
         runtime_decls.push_str("declare void @__zil_scope_arena_reset(ptr)\n");
         runtime_decls.push_str("declare void @__zil_scope_arena_drop(ptr)\n");
+        runtime_decls.push_str("declare ptr @__zil_scope_merge_begin(ptr)\n");
+        runtime_decls.push_str("declare void @__zil_scope_merge_commit(ptr, ptr)\n");
+        runtime_decls.push_str("declare void @__zil_scope_merge_rollback(ptr, ptr)\n");
     }
     if reach.uses_compact_arena {
         runtime_decls.push_str("declare ptr @__zil_compact_arena_new(i64, i64)\n");
@@ -274,6 +277,9 @@ pub fn prepare_verified_body_units<'a>(
         runtime_decls.push_str("declare i1 @__zil_compact_arena_push_dtor(ptr, ptr, ptr)\n");
         runtime_decls.push_str("declare void @__zil_compact_arena_reset(ptr)\n");
         runtime_decls.push_str("declare void @__zil_compact_arena_drop(ptr)\n");
+        runtime_decls.push_str("declare ptr @__zil_compact_merge_begin(ptr)\n");
+        runtime_decls.push_str("declare void @__zil_compact_merge_commit(ptr, ptr)\n");
+        runtime_decls.push_str("declare void @__zil_compact_merge_rollback(ptr, ptr)\n");
     }
     if reach.uses_pool {
         runtime_decls.push_str("declare ptr @__zil_pool_new(i64, ptr)\n");
@@ -907,6 +913,74 @@ free_hdr:\n\
   br label %done\n\
 done:\n\
   ret void\n\
+}}\n\
+define {runtime_linkage}ptr @__zil_scope_merge_begin(ptr %_parent) {{\n\
+entry:\n\
+  %lane = call ptr @__zil_scope_arena_new(i64 0)\n\
+  ret ptr %lane\n\
+}}\n\
+define {runtime_linkage}void @__zil_scope_merge_commit(ptr %parent, ptr %lane) {{\n\
+entry:\n\
+  %is_null = icmp eq ptr %lane, null\n\
+  br i1 %is_null, label %done, label %splice_dtors\n\
+splice_dtors:\n\
+  %ldp = getelementptr inbounds %__zil_scope_arena, ptr %lane, i32 0, i32 3\n\
+  %ld = load ptr, ptr %ldp\n\
+  %has_ld = icmp ne ptr %ld, null\n\
+  br i1 %has_ld, label %dtor_walk, label %splice_segs\n\
+dtor_walk:\n\
+  %dc = phi ptr [ %ld, %splice_dtors ], [ %dn, %dtor_step ]\n\
+  %dn_p = getelementptr inbounds %__zil_scope_dtor, ptr %dc, i32 0, i32 0\n\
+  %dn = load ptr, ptr %dn_p\n\
+  %more_d = icmp ne ptr %dn, null\n\
+  br i1 %more_d, label %dtor_step, label %dtor_link\n\
+dtor_step:\n\
+  br label %dtor_walk\n\
+dtor_link:\n\
+  %pdp = getelementptr inbounds %__zil_scope_arena, ptr %parent, i32 0, i32 3\n\
+  %pd = load ptr, ptr %pdp\n\
+  store ptr %pd, ptr %dn_p\n\
+  store ptr %ld, ptr %pdp\n\
+  store ptr null, ptr %ldp\n\
+  br label %splice_segs\n\
+splice_segs:\n\
+  %lsp = getelementptr inbounds %__zil_scope_arena, ptr %lane, i32 0, i32 2\n\
+  %ls = load ptr, ptr %lsp\n\
+  %has_ls = icmp ne ptr %ls, null\n\
+  br i1 %has_ls, label %seg_walk, label %free_lane\n\
+seg_walk:\n\
+  %sc = phi ptr [ %ls, %splice_segs ], [ %sn, %seg_step ]\n\
+  %sn_p = getelementptr inbounds %__zil_scope_seg, ptr %sc, i32 0, i32 0\n\
+  %sn = load ptr, ptr %sn_p\n\
+  %more_s = icmp ne ptr %sn, null\n\
+  br i1 %more_s, label %seg_step, label %seg_link\n\
+seg_step:\n\
+  br label %seg_walk\n\
+seg_link:\n\
+  %psp = getelementptr inbounds %__zil_scope_arena, ptr %parent, i32 0, i32 2\n\
+  %ps = load ptr, ptr %psp\n\
+  store ptr %ps, ptr %sn_p\n\
+  store ptr %ls, ptr %psp\n\
+  store ptr null, ptr %lsp\n\
+  br label %free_lane\n\
+free_lane:\n\
+  %rseg_p = getelementptr inbounds %__zil_scope_arena, ptr %lane, i32 0, i32 4\n\
+  %rseg = load ptr, ptr %rseg_p\n\
+  %has_r = icmp ne ptr %rseg, null\n\
+  br i1 %has_r, label %free_r, label %free_hdr\n\
+free_r:\n\
+  call void @free(ptr %rseg)\n\
+  br label %free_hdr\n\
+free_hdr:\n\
+  call void @free(ptr %lane)\n\
+  br label %done\n\
+done:\n\
+  ret void\n\
+}}\n\
+define {runtime_linkage}void @__zil_scope_merge_rollback(ptr %_parent, ptr %lane) {{\n\
+entry:\n\
+  call void @__zil_scope_arena_drop(ptr %lane)\n\
+  ret void\n\
 }}\n"
         );
     }
@@ -1045,6 +1119,127 @@ free_raw:\n\
   br label %free_hdr\n\
 free_hdr:\n\
   call void @free(ptr %a)\n\
+  br label %done\n\
+done:\n\
+  ret void\n\
+}}\n\
+define {runtime_linkage}ptr @__zil_compact_merge_begin(ptr %parent) {{\n\
+entry:\n\
+  %pbase_p = getelementptr inbounds %__zil_compact_arena, ptr %parent, i32 0, i32 0\n\
+  %praw_p = getelementptr inbounds %__zil_compact_arena, ptr %parent, i32 0, i32 1\n\
+  %pcur_p = getelementptr inbounds %__zil_compact_arena, ptr %parent, i32 0, i32 2\n\
+  %pcap_p = getelementptr inbounds %__zil_compact_arena, ptr %parent, i32 0, i32 3\n\
+  %pba_p = getelementptr inbounds %__zil_compact_arena, ptr %parent, i32 0, i32 5\n\
+  %pbase0 = load ptr, ptr %pbase_p\n\
+  %has_base = icmp ne ptr %pbase0, null\n\
+  br i1 %has_base, label %alloc_lane, label %init_parent\n\
+init_parent:\n\
+  %cap0 = load i64, ptr %pcap_p\n\
+  %ba0 = load i64, ptr %pba_p\n\
+  %tot = add i64 %cap0, %ba0\n\
+  %raw = call ptr @calloc(i64 1, i64 %tot)\n\
+  %raw_ok = icmp ne ptr %raw, null\n\
+  br i1 %raw_ok, label %align_base, label %oom\n\
+align_base:\n\
+  %ri = ptrtoint ptr %raw to i64\n\
+  %bm = sub i64 %ba0, 1\n\
+  %bi = xor i64 %bm, -1\n\
+  %radd = add i64 %ri, %bm\n\
+  %abi = and i64 %radd, %bi\n\
+  %abp = inttoptr i64 %abi to ptr\n\
+  store ptr %abp, ptr %pbase_p\n\
+  store ptr %raw, ptr %praw_p\n\
+  br label %alloc_lane\n\
+alloc_lane:\n\
+  %lane = call ptr @calloc(i64 1, i64 48)\n\
+  %lok = icmp ne ptr %lane, null\n\
+  br i1 %lok, label %init_lane, label %oom\n\
+oom:\n\
+  call void @abort()\n\
+  unreachable\n\
+init_lane:\n\
+  %pbase = load ptr, ptr %pbase_p\n\
+  %pcur = load i64, ptr %pcur_p\n\
+  %pcap = load i64, ptr %pcap_p\n\
+  %pba = load i64, ptr %pba_p\n\
+  %lbase_p = getelementptr inbounds %__zil_compact_arena, ptr %lane, i32 0, i32 0\n\
+  %lcur_p = getelementptr inbounds %__zil_compact_arena, ptr %lane, i32 0, i32 2\n\
+  %lcap_p = getelementptr inbounds %__zil_compact_arena, ptr %lane, i32 0, i32 3\n\
+  %lba_p = getelementptr inbounds %__zil_compact_arena, ptr %lane, i32 0, i32 5\n\
+  store ptr %pbase, ptr %lbase_p\n\
+  store i64 %pcur, ptr %lcur_p\n\
+  store i64 %pcap, ptr %lcap_p\n\
+  store i64 %pba, ptr %lba_p\n\
+  ret ptr %lane\n\
+}}\n\
+define {runtime_linkage}void @__zil_compact_merge_commit(ptr %parent, ptr %lane) {{\n\
+entry:\n\
+  %is_null = icmp eq ptr %lane, null\n\
+  br i1 %is_null, label %done, label %advance_cur\n\
+advance_cur:\n\
+  %pcur_p = getelementptr inbounds %__zil_compact_arena, ptr %parent, i32 0, i32 2\n\
+  %lcur_p = getelementptr inbounds %__zil_compact_arena, ptr %lane, i32 0, i32 2\n\
+  %pcur = load i64, ptr %pcur_p\n\
+  %lcur = load i64, ptr %lcur_p\n\
+  %gt = icmp ugt i64 %lcur, %pcur\n\
+  %ncur = select i1 %gt, i64 %lcur, i64 %pcur\n\
+  store i64 %ncur, ptr %pcur_p\n\
+  %ldp = getelementptr inbounds %__zil_compact_arena, ptr %lane, i32 0, i32 4\n\
+  %ld = load ptr, ptr %ldp\n\
+  %has_ld = icmp ne ptr %ld, null\n\
+  br i1 %has_ld, label %dtor_walk, label %free_lane\n\
+dtor_walk:\n\
+  %dc = phi ptr [ %ld, %advance_cur ], [ %dn, %dtor_step ]\n\
+  %dn_p = getelementptr inbounds %__zil_scope_dtor, ptr %dc, i32 0, i32 0\n\
+  %dn = load ptr, ptr %dn_p\n\
+  %more_d = icmp ne ptr %dn, null\n\
+  br i1 %more_d, label %dtor_step, label %dtor_link\n\
+dtor_step:\n\
+  br label %dtor_walk\n\
+dtor_link:\n\
+  %pdp = getelementptr inbounds %__zil_compact_arena, ptr %parent, i32 0, i32 4\n\
+  %pd = load ptr, ptr %pdp\n\
+  store ptr %pd, ptr %dn_p\n\
+  store ptr %ld, ptr %pdp\n\
+  store ptr null, ptr %ldp\n\
+  br label %free_lane\n\
+free_lane:\n\
+  call void @free(ptr %lane)\n\
+  br label %done\n\
+done:\n\
+  ret void\n\
+}}\n\
+define {runtime_linkage}void @__zil_compact_merge_rollback(ptr %parent, ptr %lane) {{\n\
+entry:\n\
+  %is_null = icmp eq ptr %lane, null\n\
+  br i1 %is_null, label %done, label %keep_cur\n\
+keep_cur:\n\
+  %pcur_p = getelementptr inbounds %__zil_compact_arena, ptr %parent, i32 0, i32 2\n\
+  %lcur_p = getelementptr inbounds %__zil_compact_arena, ptr %lane, i32 0, i32 2\n\
+  %pcur = load i64, ptr %pcur_p\n\
+  %lcur = load i64, ptr %lcur_p\n\
+  %gt = icmp ugt i64 %lcur, %pcur\n\
+  %ncur = select i1 %gt, i64 %lcur, i64 %pcur\n\
+  store i64 %ncur, ptr %pcur_p\n\
+  br label %dtor_loop\n\
+dtor_loop:\n\
+  %dp = getelementptr inbounds %__zil_compact_arena, ptr %lane, i32 0, i32 4\n\
+  %dh = load ptr, ptr %dp\n\
+  %has_d = icmp ne ptr %dh, null\n\
+  br i1 %has_d, label %dtor_body, label %free_lane\n\
+dtor_body:\n\
+  %d0 = getelementptr inbounds %__zil_scope_dtor, ptr %dh, i32 0, i32 0\n\
+  %d1 = getelementptr inbounds %__zil_scope_dtor, ptr %dh, i32 0, i32 1\n\
+  %d2 = getelementptr inbounds %__zil_scope_dtor, ptr %dh, i32 0, i32 2\n\
+  %dnext = load ptr, ptr %d0\n\
+  %dfn = load ptr, ptr %d1\n\
+  %dslot = load ptr, ptr %d2\n\
+  store ptr %dnext, ptr %dp\n\
+  call void %dfn(ptr %dslot)\n\
+  call void @free(ptr %dh)\n\
+  br label %dtor_loop\n\
+free_lane:\n\
+  call void @free(ptr %lane)\n\
   br label %done\n\
 done:\n\
   ret void\n\
@@ -1968,6 +2163,7 @@ fn llvm_ty(tys: &TyTable, id: TyId) -> Result<String, BodyEmitError> {
         },
         TyKind::Dyn { .. } | TyKind::OwnedDyn { .. } => "{ ptr, ptr }".into(),
         TyKind::Opaque(OpaqueTy::SyncCell(_) | OpaqueTy::PoolKey { .. }) => "i64".into(),
+        TyKind::Opaque(OpaqueTy::Cell { inner }) => llvm_storage_ty(tys, *inner)?,
         TyKind::Desc(_) | TyKind::FnPtr { .. } | TyKind::Opaque(_) => "ptr".into(),
         TyKind::Slice(_) => "{ ptr, i64 }".into(),
         TyKind::Array { element, length } => {
@@ -2535,6 +2731,10 @@ impl<'a> FnEmitter<'a> {
                 let (ptr, ty) = self.emit_place_ptr(place)?;
                 self.emit_drop_ptr(&ptr, ty)
             }
+            InstructionKind::Abandon { place } => {
+                let (ptr, ty) = self.emit_place_ptr(place)?;
+                self.emit_abandon_ptr(&ptr, ty)
+            }
             InstructionKind::Replace { place, value, old } => {
                 let (p_ptr, p_ty) = self.emit_place_ptr(place)?;
                 let lt = llvm_ty(self.tys(), p_ty)?;
@@ -2580,6 +2780,19 @@ impl<'a> FnEmitter<'a> {
     }
 
     fn emit_drop_ptr(&mut self, ptr: &str, ty: TyId) -> Result<(), BodyEmitError> {
+        self.emit_cleanup_ptr(ptr, ty, false)
+    }
+
+    fn emit_abandon_ptr(&mut self, ptr: &str, ty: TyId) -> Result<(), BodyEmitError> {
+        self.emit_cleanup_ptr(ptr, ty, true)
+    }
+
+    fn emit_cleanup_ptr(
+        &mut self,
+        ptr: &str,
+        ty: TyId,
+        abandon_mode: bool,
+    ) -> Result<(), BodyEmitError> {
         let Some(kind) = self.tys().get(ty).cloned() else {
             return Ok(());
         };
@@ -2595,7 +2808,10 @@ impl<'a> FnEmitter<'a> {
                 };
                 match self.tys().get(inner).cloned() {
                     Some(TyKind::Adt { adt, .. }) => {
-                        if let Some(drop_fn_id) = self.module.drop_fn(adt) {
+                        if abandon_mode && let Some(abandon_fn_id) = self.module.abandon_fn(adt) {
+                            let sym = self.use_fn(abandon_fn_id);
+                            let _ = writeln!(self.out, "  call void @{sym}(ptr {handle})");
+                        } else if let Some(drop_fn_id) = self.module.drop_fn(adt) {
                             let sym = self.use_fn(drop_fn_id);
                             let _ = writeln!(self.out, "  call void @{sym}(ptr {handle})");
                         }
@@ -2645,7 +2861,7 @@ impl<'a> FnEmitter<'a> {
                             self.out,
                             "  {elem_ptr} = getelementptr inbounds {elem_llvm}, ptr {data}, i64 {cur}"
                         );
-                        self.emit_drop_ptr(&elem_ptr, elem)?;
+                        self.emit_cleanup_ptr(&elem_ptr, elem, abandon_mode)?;
                         let next = self.fresh();
                         let _ = writeln!(self.out, "  {next} = add i64 {cur}, 1");
                         let _ = writeln!(self.out, "  store i64 {next}, ptr {idx_slot}");
@@ -2678,7 +2894,7 @@ impl<'a> FnEmitter<'a> {
                             self.out,
                             "  {pay_ptr} = getelementptr inbounds i8, ptr {handle}, i64 64"
                         );
-                        self.emit_drop_ptr(&pay_ptr, elem)?;
+                        self.emit_cleanup_ptr(&pay_ptr, elem, abandon_mode)?;
                     }
                     Some(TyKind::Opaque(OpaqueTy::MutexGuard { .. })) => {
                         if self.is_windows {
@@ -2753,7 +2969,8 @@ impl<'a> FnEmitter<'a> {
                             | OpaqueTy::ForeignCallback { .. }
                             | OpaqueTy::ScopeArena { .. }
                             | OpaqueTy::Pool { .. }
-                            | OpaqueTy::PoolKey { .. },
+                            | OpaqueTy::PoolKey { .. }
+                            | OpaqueTy::Cell { .. },
                         ),
                     )
                     | None => {}
@@ -2767,6 +2984,20 @@ impl<'a> FnEmitter<'a> {
                 let Some(def) = self.tys().get_adt(adt) else {
                     return Ok(());
                 };
+                // `zil_scope.md §5.1`: custom `impl Linear` calls `abandon(self)` by value and
+                // does NOT auto-forward fields (custom `abandon` handles its own fields).
+                if abandon_mode && let Some(abandon_fn_id) = self.module.abandon_fn(adt) {
+                    let sym = self.use_fn(abandon_fn_id);
+                    let lt = llvm_ty(self.tys(), ty)?;
+                    if lt == "void" {
+                        let _ = writeln!(self.out, "  call void @{sym}()");
+                    } else {
+                        let val = self.fresh();
+                        let _ = writeln!(self.out, "  {val} = load {lt}, ptr {ptr}");
+                        let _ = writeln!(self.out, "  call void @{sym}({lt} {val})");
+                    }
+                    return Ok(());
+                }
                 match def.kind {
                     AdtKind::Package | AdtKind::Record => {
                         // Run user `impl Drop` FIRST while all fields and any `__scope_arena`
@@ -2785,7 +3016,7 @@ impl<'a> FnEmitter<'a> {
                                     self.out,
                                     "  {gep} = getelementptr inbounds {base_llvm}, ptr {ptr}, i32 0, i32 {fi}"
                                 );
-                                self.emit_drop_ptr(&gep, fty)?;
+                                self.emit_cleanup_ptr(&gep, fty, abandon_mode)?;
                             }
                         }
                         Ok(())
@@ -2819,7 +3050,7 @@ impl<'a> FnEmitter<'a> {
                             for (fi, fty) in ftys.into_iter().enumerate() {
                                 let fgep = self.fresh();
                                 let f_saved = self.out.len();
-                                let res = self.emit_drop_ptr(&fgep, fty);
+                                let res = self.emit_cleanup_ptr(&fgep, fty, abandon_mode);
                                 let f_ir = self.out.split_off(f_saved);
                                 res?;
                                 if !f_ir.is_empty() {
@@ -2884,7 +3115,38 @@ impl<'a> FnEmitter<'a> {
                         self.out,
                         "  {gep} = getelementptr inbounds {base_llvm}, ptr {ptr}, i32 0, i32 {i}"
                     );
-                    self.emit_drop_ptr(&gep, ety)?;
+                    self.emit_cleanup_ptr(&gep, ety, abandon_mode)?;
+                }
+                Ok(())
+            }
+            TyKind::Array { element, length } => {
+                if self.tys().needs_cleanup(element, &ParamEnv::default()) && length > 0 {
+                    let elem_llvm = llvm_storage_ty(self.tys(), element)?;
+                    let idx_slot = self.alloc_entry("i64");
+                    let _ = writeln!(self.out, "  store i64 0, ptr {idx_slot}");
+                    let head = self.fresh();
+                    let body_bb = self.fresh();
+                    let done = self.fresh();
+                    let (hl, bl, dl) = (&head[1..], &body_bb[1..], &done[1..]);
+                    let _ = writeln!(self.out, "  br label %{hl}");
+                    let _ = writeln!(self.out, "{hl}:");
+                    let cur = self.fresh();
+                    let _ = writeln!(self.out, "  {cur} = load i64, ptr {idx_slot}");
+                    let cond = self.fresh();
+                    let _ = writeln!(self.out, "  {cond} = icmp ult i64 {cur}, {length}");
+                    let _ = writeln!(self.out, "  br i1 {cond}, label %{bl}, label %{dl}");
+                    let _ = writeln!(self.out, "{bl}:");
+                    let elem_ptr = self.fresh();
+                    let _ = writeln!(
+                        self.out,
+                        "  {elem_ptr} = getelementptr inbounds {elem_llvm}, ptr {ptr}, i64 {cur}"
+                    );
+                    self.emit_cleanup_ptr(&elem_ptr, element, abandon_mode)?;
+                    let next = self.fresh();
+                    let _ = writeln!(self.out, "  {next} = add i64 {cur}, 1");
+                    let _ = writeln!(self.out, "  store i64 {next}, ptr {idx_slot}");
+                    let _ = writeln!(self.out, "  br label %{hl}");
+                    let _ = writeln!(self.out, "{dl}:");
                 }
                 Ok(())
             }
@@ -2900,7 +3162,7 @@ impl<'a> FnEmitter<'a> {
                         self.out,
                         "  {gep} = getelementptr inbounds {base_llvm}, ptr {ptr}, i32 0, i32 {i}"
                     );
-                    self.emit_drop_ptr(&gep, fty)?;
+                    self.emit_cleanup_ptr(&gep, fty, abandon_mode)?;
                 }
                 Ok(())
             }
@@ -2924,7 +3186,7 @@ impl<'a> FnEmitter<'a> {
                     self.out,
                     "  {ok_ptr} = getelementptr inbounds {base_llvm}, ptr {ptr}, i32 0, i32 1"
                 );
-                self.emit_drop_ptr(&ok_ptr, ok)?;
+                self.emit_cleanup_ptr(&ok_ptr, ok, abandon_mode)?;
                 let _ = writeln!(self.out, "  br label %{dl}");
                 let _ = writeln!(self.out, "{el}:");
                 let err_ptr = self.fresh();
@@ -2932,7 +3194,7 @@ impl<'a> FnEmitter<'a> {
                     self.out,
                     "  {err_ptr} = getelementptr inbounds {base_llvm}, ptr {ptr}, i32 0, i32 2"
                 );
-                self.emit_drop_ptr(&err_ptr, err)?;
+                self.emit_cleanup_ptr(&err_ptr, err, abandon_mode)?;
                 let _ = writeln!(self.out, "  br label %{dl}");
                 let _ = writeln!(self.out, "{dl}:");
                 Ok(())
@@ -2990,6 +3252,9 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  call void @__zil_pool_drop(ptr {handle})");
                 Ok(())
             }
+            TyKind::Opaque(OpaqueTy::Cell { inner }) => {
+                self.emit_cleanup_ptr(ptr, inner, abandon_mode)
+            }
             TyKind::OwnedDyn { .. } => {
                 self.emit_owned_dyn_drop(ptr);
                 Ok(())
@@ -2999,7 +3264,6 @@ impl<'a> FnEmitter<'a> {
             | TyKind::Never
             | TyKind::Int(_)
             | TyKind::Float(_)
-            | TyKind::Array { .. }
             | TyKind::Slice(_)
             | TyKind::Ref { .. }
             | TyKind::ScopePtr { .. }
@@ -3995,6 +4259,10 @@ impl<'a> FnEmitter<'a> {
                 let (aref, _, _) = self.emit_operand(&args[0])?;
                 let (val, val_lt, val_ty_opt) = self.emit_operand(&args[1])?;
                 let val_ty = val_ty_opt
+                    .or_else(|| match self.tys().get(d_ty) {
+                        Some(TyKind::ScopePtr { pointee, .. }) => Some(*pointee),
+                        _ => None,
+                    })
                     .ok_or_else(|| BodyEmitError::new("ScopePlace missing value type"))?;
                 let hdr = self.fresh();
                 let _ = writeln!(self.out, "  {hdr} = load ptr, ptr {aref}");
@@ -4098,6 +4366,13 @@ impl<'a> FnEmitter<'a> {
                 let (aref, _, _) = self.emit_operand(&args[0])?;
                 let (val, val_lt, val_ty_opt) = self.emit_operand(&args[1])?;
                 let val_ty = val_ty_opt
+                    .or_else(|| match self.tys().get(d_ty) {
+                        Some(TyKind::ErrorUnion { ok, .. }) => match self.tys().get(*ok) {
+                            Some(TyKind::ScopePtr { pointee, .. }) => Some(*pointee),
+                            _ => None,
+                        },
+                        _ => None,
+                    })
                     .ok_or_else(|| BodyEmitError::new("ScopeTryPlace missing value type"))?;
                 let hdr = self.fresh();
                 let _ = writeln!(self.out, "  {hdr} = load ptr, ptr {aref}");
@@ -4244,6 +4519,115 @@ impl<'a> FnEmitter<'a> {
                 }
                 let _ = writeln!(self.out, "  br label %{l_done}");
                 let _ = writeln!(self.out, "{l_done}:");
+                Ok(())
+            }
+            IntrinsicOp::ScopeMergeBegin { addr } => {
+                let (parent_ref, _, _) = self.emit_operand(&args[0])?;
+                let parent_hdr = self.fresh();
+                let _ = writeln!(self.out, "  {parent_hdr} = load ptr, ptr {parent_ref}");
+                let lane_hdr = self.fresh();
+                match addr {
+                    ScopeAddr::Native => {
+                        let _ = writeln!(
+                            self.out,
+                            "  {lane_hdr} = call ptr @__zil_scope_merge_begin(ptr {parent_hdr})"
+                        );
+                    }
+                    ScopeAddr::U32 | ScopeAddr::U16 => {
+                        let _ = writeln!(
+                            self.out,
+                            "  {lane_hdr} = call ptr @__zil_compact_merge_begin(ptr {parent_hdr})"
+                        );
+                    }
+                }
+                let _ = writeln!(self.out, "  store ptr {lane_hdr}, ptr {d_ptr}");
+                Ok(())
+            }
+            IntrinsicOp::ScopeMergeCommit { addr } => {
+                let (parent_ref, _, _) = self.emit_operand(&args[0])?;
+                let (lane_hdr, _, _) = self.emit_operand(&args[1])?;
+                let (res_val, res_lt, _) = self.emit_operand(&args[2])?;
+                let parent_hdr = self.fresh();
+                let _ = writeln!(self.out, "  {parent_hdr} = load ptr, ptr {parent_ref}");
+                match addr {
+                    ScopeAddr::Native => {
+                        let _ = writeln!(
+                            self.out,
+                            "  call void @__zil_scope_merge_commit(ptr {parent_hdr}, ptr {lane_hdr})"
+                        );
+                    }
+                    ScopeAddr::U32 | ScopeAddr::U16 => {
+                        let _ = writeln!(
+                            self.out,
+                            "  call void @__zil_compact_merge_commit(ptr {parent_hdr}, ptr {lane_hdr})"
+                        );
+                    }
+                }
+                if res_lt != "void" {
+                    let _ = writeln!(self.out, "  store {res_lt} {res_val}, ptr {d_ptr}");
+                }
+                Ok(())
+            }
+            IntrinsicOp::ScopeMergeRollback { addr } => {
+                let (parent_ref, _, _) = self.emit_operand(&args[0])?;
+                let (lane_hdr, _, _) = self.emit_operand(&args[1])?;
+                let parent_hdr = self.fresh();
+                let _ = writeln!(self.out, "  {parent_hdr} = load ptr, ptr {parent_ref}");
+                match addr {
+                    ScopeAddr::Native => {
+                        let _ = writeln!(
+                            self.out,
+                            "  call void @__zil_scope_merge_rollback(ptr {parent_hdr}, ptr {lane_hdr})"
+                        );
+                    }
+                    ScopeAddr::U32 | ScopeAddr::U16 => {
+                        let _ = writeln!(
+                            self.out,
+                            "  call void @__zil_compact_merge_rollback(ptr {parent_hdr}, ptr {lane_hdr})"
+                        );
+                    }
+                }
+                Ok(())
+            }
+            IntrinsicOp::CellNew => {
+                let (val, val_lt, _) = self.emit_operand(&args[0])?;
+                if val_lt == "void" {
+                    let _ = writeln!(self.out, "  store i8 0, ptr {d_ptr}");
+                } else {
+                    let _ = writeln!(self.out, "  store {val_lt} {val}, ptr {d_ptr}");
+                }
+                Ok(())
+            }
+            IntrinsicOp::CellGet => {
+                let (cell_ptr, _, _) = self.emit_operand(&args[0])?;
+                let d_lt = llvm_ty(self.tys(), d_ty)?;
+                if d_lt != "void" {
+                    let v = self.fresh();
+                    let _ = writeln!(self.out, "  {v} = load {d_lt}, ptr {cell_ptr}");
+                    let _ = writeln!(self.out, "  store {d_lt} {v}, ptr {d_ptr}");
+                }
+                Ok(())
+            }
+            IntrinsicOp::CellSet => {
+                let (cell_ptr, _, _) = self.emit_operand(&args[0])?;
+                let (val, val_lt, val_ty) = self.emit_operand(&args[1])?;
+                if let Some(vt) = val_ty {
+                    self.emit_drop_ptr(&cell_ptr, vt)?;
+                }
+                if val_lt != "void" {
+                    let _ = writeln!(self.out, "  store {val_lt} {val}, ptr {cell_ptr}");
+                }
+                Ok(())
+            }
+            IntrinsicOp::CellReplace => {
+                let (cell_ptr, _, _) = self.emit_operand(&args[0])?;
+                let (val, val_lt, _) = self.emit_operand(&args[1])?;
+                if val_lt != "void" {
+                    let old = self.fresh();
+                    let _ = writeln!(self.out, "  {old} = load {val_lt}, ptr {cell_ptr}");
+                    let _ = writeln!(self.out, "  store {val_lt} {val}, ptr {cell_ptr}");
+                    let _ = writeln!(self.out, "  store {val_lt} {old}, ptr {d_ptr}");
+                }
                 Ok(())
             }
             IntrinsicOp::PoolNew => {
@@ -7724,6 +8108,9 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                                     if let Some(drop_fn) = module.drop_fn(*adt) {
                                         enqueue_fn(drop_fn, &mut reach, &mut fn_queue);
                                     }
+                                    if let Some(abandon_fn) = module.abandon_fn(*adt) {
+                                        enqueue_fn(abandon_fn, &mut reach, &mut fn_queue);
+                                    }
                                     if let Some(ga) = module.tys.get_args(*args) {
                                         for &t in &ga.tys {
                                             enqueue_ty(t, &mut visited_tys, &mut ty_queue);
@@ -7750,6 +8137,7 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                             | Rvalue::StaticUtf(_) => {}
                         },
                         InstructionKind::Drop { .. }
+                        | InstructionKind::Abandon { .. }
                         | InstructionKind::Replace { .. }
                         | InstructionKind::Swap { .. }
                         | InstructionKind::StorageLive(_)
@@ -7798,6 +8186,15 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                             }
                             | IntrinsicOp::ScopeTryPlace {
                                 addr: ScopeAddr::Native,
+                            }
+                            | IntrinsicOp::ScopeMergeBegin {
+                                addr: ScopeAddr::Native,
+                            }
+                            | IntrinsicOp::ScopeMergeCommit {
+                                addr: ScopeAddr::Native,
+                            }
+                            | IntrinsicOp::ScopeMergeRollback {
+                                addr: ScopeAddr::Native,
                             } => {
                                 reach.uses_scope_arena = true;
                             }
@@ -7808,6 +8205,15 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                                 addr: ScopeAddr::U32 | ScopeAddr::U16,
                             }
                             | IntrinsicOp::ScopeTryPlace {
+                                addr: ScopeAddr::U32 | ScopeAddr::U16,
+                            }
+                            | IntrinsicOp::ScopeMergeBegin {
+                                addr: ScopeAddr::U32 | ScopeAddr::U16,
+                            }
+                            | IntrinsicOp::ScopeMergeCommit {
+                                addr: ScopeAddr::U32 | ScopeAddr::U16,
+                            }
+                            | IntrinsicOp::ScopeMergeRollback {
                                 addr: ScopeAddr::U32 | ScopeAddr::U16,
                             } => {
                                 reach.uses_compact_arena = true;
@@ -7823,7 +8229,11 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                             | IntrinsicOp::PoolLen => {
                                 reach.uses_pool = true;
                             }
-                            IntrinsicOp::StoreNew
+                            IntrinsicOp::CellNew
+                            | IntrinsicOp::CellGet
+                            | IntrinsicOp::CellSet
+                            | IntrinsicOp::CellReplace
+                            | IntrinsicOp::StoreNew
                             | IntrinsicOp::StoreReserve
                             | IntrinsicOp::StorePush
                             | IntrinsicOp::StorePop
@@ -7881,6 +8291,9 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                 TyKind::Adt { adt, args } => {
                     if let Some(drop_fn) = module.drop_fn(*adt) {
                         enqueue_fn(drop_fn, &mut reach, &mut fn_queue);
+                    }
+                    if let Some(abandon_fn) = module.abandon_fn(*adt) {
+                        enqueue_fn(abandon_fn, &mut reach, &mut fn_queue);
                     }
                     if let Some(ga) = module.tys.get_args(*args) {
                         for &t in &ga.tys {
@@ -7977,6 +8390,7 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                         enqueue_ty(*elem, &mut visited_tys, &mut ty_queue);
                     }
                     OpaqueTy::OwnedStore { element: elem }
+                    | OpaqueTy::Cell { inner: elem }
                     | OpaqueTy::Mutex { payload: elem }
                     | OpaqueTy::MutexGuard { payload: elem, .. } => {
                         enqueue_ty(*elem, &mut visited_tys, &mut ty_queue);

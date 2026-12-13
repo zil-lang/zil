@@ -66,6 +66,7 @@ pub enum ItemRef {
 pub enum FnRoleSpec {
     Normal,
     Drop(AdtRef),
+    Abandon(AdtRef),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,6 +93,12 @@ pub struct GenericInfo {
     pub store_element: bool,
     /// Declared `SyncDrop` bound.
     pub sync_drop: bool,
+    /// Declared `?Linear` relaxed bound (allows linear type arguments; `zil_scope.md §5.1`).
+    pub maybe_linear: bool,
+    /// Declared `Send` bound.
+    pub send: bool,
+    /// Declared `Share` bound.
+    pub share: bool,
     /// Declared user trait bounds.
     pub traits: Vec<TraitBound>,
     /// Declared `Fn`/`FnMut`/`FnOnce` bound: `(kind, params, result)`.
@@ -229,10 +236,18 @@ pub struct AdtDecl {
     pub name: String,
     pub kind: AdtKind,
     pub generics: Vec<String>,
+    /// Per type-generic-parameter flag recording whether `?Linear` was declared (`zil_scope.md §5.1`).
+    pub maybe_linear_params: Vec<bool>,
     pub region_params: u32,
     pub variants: Vec<VariantDecl>,
     pub methods: Vec<InlineMethodDecl>,
     pub user_drop: bool,
+    /// `true` when `impl Linear for Self` defines `fn abandon(self)` (`zil_scope.md §5.1`).
+    pub is_linear: bool,
+    /// `true` when `impl !Send for Self {}` opts out of auto `Send` (`zil_scope.md §9`).
+    pub not_send: bool,
+    /// `true` when `impl !Share for Self {}` opts out of auto `Share` (`zil_scope.md §9`).
+    pub not_share: bool,
     /// `Some(addr)` when declared as a scope-owning `struct @S` / `struct @S: u32` / `struct @S: u16`.
     pub scope_addr: Option<ScopeAddr>,
     /// `true` when an ordinary struct/enum carries an implicit scope parameter due to bare `T@` fields.
@@ -464,7 +479,8 @@ impl<'a> Items<'a> {
                 | OpaqueKind::AsyncRegistration(_)
                 | OpaqueKind::SyncCell(_)
                 | OpaqueKind::ScopeArena(_)
-                | OpaqueKind::Pool(_),
+                | OpaqueKind::Pool(_)
+                | OpaqueKind::Cell(_),
             ) => false,
             TyData::ErrorUnion { ok, err } => {
                 self.is_copy_depth(ok, env_generics, types, depth + 1)
@@ -473,7 +489,7 @@ impl<'a> Items<'a> {
             TyData::Param(i) => env_generics.get(i as usize).is_some_and(|g| g.copy),
             TyData::Adt { adt, args, .. } => {
                 let decl = self.adt(adt);
-                if decl.scope_addr.is_some() || decl.user_drop {
+                if decl.scope_addr.is_some() || decl.user_drop || decl.is_linear {
                     return false;
                 }
                 match decl.kind {
@@ -492,6 +508,281 @@ impl<'a> Items<'a> {
                 }
             }
             TyData::Assoc { .. } | TyData::Var(_) => false,
+        }
+    }
+
+    /// Returns `true` when `ty` carries a linear obligation (`zil_scope.md §5.1`).
+    pub fn is_linear(&self, ty: Ty, env_generics: &[GenericInfo], types: &mut Types) -> bool {
+        self.is_linear_depth(ty, env_generics, types, 0)
+    }
+
+    fn is_linear_depth(
+        &self,
+        ty: Ty,
+        env_generics: &[GenericInfo],
+        types: &mut Types,
+        depth: u32,
+    ) -> bool {
+        if depth > 24 {
+            return false;
+        }
+        let ty = types.shallow(ty);
+        match types.data(ty).clone() {
+            TyData::Adt { adt, args, .. } => {
+                let decl = self.adt(adt);
+                if decl.is_linear {
+                    return true;
+                }
+                let fields: Vec<Ty> = decl
+                    .variants
+                    .iter()
+                    .flat_map(|v| v.fields.iter().map(|f| f.ty))
+                    .collect();
+                fields.into_iter().any(|f| {
+                    let t = types.subst(f, &args);
+                    self.is_linear_depth(t, env_generics, types, depth + 1)
+                })
+            }
+            TyData::Tuple(elems) | TyData::Union(elems) => elems
+                .into_iter()
+                .any(|e| self.is_linear_depth(e, env_generics, types, depth + 1)),
+            TyData::Array { element, .. }
+            | TyData::ArrayConst { element, .. }
+            | TyData::Slice(element)
+            | TyData::Managed(element)
+            | TyData::Desc(element) => {
+                self.is_linear_depth(element, env_generics, types, depth + 1)
+            }
+            TyData::ErrorUnion { ok, err } => {
+                self.is_linear_depth(ok, env_generics, types, depth + 1)
+                    || self.is_linear_depth(err, env_generics, types, depth + 1)
+            }
+            TyData::Opaque(
+                OpaqueKind::OwnedStore(e)
+                | OpaqueKind::Pool(e)
+                | OpaqueKind::Cell(e)
+                | OpaqueKind::Mutex(e)
+                | OpaqueKind::MutexGuard(e),
+            ) => self.is_linear_depth(e, env_generics, types, depth + 1),
+            TyData::Param(i) => env_generics.get(i as usize).is_some_and(|g| g.maybe_linear),
+            TyData::Unit
+            | TyData::Type
+            | TyData::ConstParam(_)
+            | TyData::ConstU32(_)
+            | TyData::Bool
+            | TyData::Never
+            | TyData::Int(_)
+            | TyData::Float(_)
+            | TyData::Ref { .. }
+            | TyData::ScopePtr { .. }
+            | TyData::RawPtr { .. }
+            | TyData::FnPtr { .. }
+            | TyData::Closure { .. }
+            | TyData::ImplCallable { .. }
+            | TyData::Dyn { .. }
+            | TyData::OwnedDyn { .. }
+            | TyData::Assoc { .. }
+            | TyData::SelfParam
+            | TyData::Var(_)
+            | TyData::Error
+            | TyData::Opaque(
+                OpaqueKind::ByteBuffer
+                | OpaqueKind::ForeignHandle
+                | OpaqueKind::CVoid
+                | OpaqueKind::ForeignCallback { .. }
+                | OpaqueKind::SyncCell(_)
+                | OpaqueKind::ScopeArena(_)
+                | OpaqueKind::PoolKey(_)
+                | OpaqueKind::Task { .. }
+                | OpaqueKind::Registration(_)
+                | OpaqueKind::AsyncRegistration(_),
+            ) => false,
+        }
+    }
+
+    /// Returns `true` when `ty` may safely be moved across thread boundaries (`zil_scope.md §9`).
+    pub fn is_send(&self, ty: Ty, env_generics: &[GenericInfo], types: &mut Types) -> bool {
+        self.is_send_depth(ty, env_generics, types, 0)
+    }
+
+    fn is_send_depth(
+        &self,
+        ty: Ty,
+        env_generics: &[GenericInfo],
+        types: &mut Types,
+        depth: u32,
+    ) -> bool {
+        if depth > 24 {
+            return true;
+        }
+        let ty = types.shallow(ty);
+        match types.data(ty).clone() {
+            TyData::Ref {
+                mutable: false,
+                pointee,
+                ..
+            } => self.is_share_depth(pointee, env_generics, types, depth + 1),
+            TyData::Ref {
+                mutable: true,
+                pointee,
+                ..
+            }
+            | TyData::ScopePtr { pointee, .. } => {
+                self.is_send_depth(pointee, env_generics, types, depth + 1)
+            }
+            TyData::RawPtr { .. } => false,
+            TyData::Adt { adt, args, .. } => {
+                let decl = self.adt(adt);
+                if decl.not_send {
+                    return false;
+                }
+                let fields: Vec<Ty> = decl
+                    .variants
+                    .iter()
+                    .flat_map(|v| v.fields.iter().map(|f| f.ty))
+                    .collect();
+                fields.into_iter().all(|f| {
+                    let t = types.subst(f, &args);
+                    self.is_send_depth(t, env_generics, types, depth + 1)
+                })
+            }
+            TyData::Tuple(elems) | TyData::Union(elems) => elems
+                .into_iter()
+                .all(|e| self.is_send_depth(e, env_generics, types, depth + 1)),
+            TyData::Array { element, .. }
+            | TyData::ArrayConst { element, .. }
+            | TyData::Slice(element)
+            | TyData::Managed(element)
+            | TyData::Desc(element) => self.is_send_depth(element, env_generics, types, depth + 1),
+            TyData::ErrorUnion { ok, err } => {
+                self.is_send_depth(ok, env_generics, types, depth + 1)
+                    && self.is_send_depth(err, env_generics, types, depth + 1)
+            }
+            TyData::Opaque(
+                OpaqueKind::OwnedStore(e)
+                | OpaqueKind::Pool(e)
+                | OpaqueKind::Cell(e)
+                | OpaqueKind::Mutex(e),
+            ) => self.is_send_depth(e, env_generics, types, depth + 1),
+            TyData::Opaque(OpaqueKind::MutexGuard(_)) => false,
+            TyData::Param(i) => env_generics.get(i as usize).is_some_and(|g| g.send),
+            TyData::Unit
+            | TyData::Type
+            | TyData::ConstParam(_)
+            | TyData::ConstU32(_)
+            | TyData::Bool
+            | TyData::Never
+            | TyData::Int(_)
+            | TyData::Float(_)
+            | TyData::FnPtr { .. }
+            | TyData::Closure { .. }
+            | TyData::ImplCallable { .. }
+            | TyData::Dyn { .. }
+            | TyData::OwnedDyn { .. }
+            | TyData::Assoc { .. }
+            | TyData::SelfParam
+            | TyData::Var(_)
+            | TyData::Error
+            | TyData::Opaque(
+                OpaqueKind::ByteBuffer
+                | OpaqueKind::ForeignHandle
+                | OpaqueKind::CVoid
+                | OpaqueKind::ForeignCallback { .. }
+                | OpaqueKind::SyncCell(_)
+                | OpaqueKind::ScopeArena(_)
+                | OpaqueKind::PoolKey(_)
+                | OpaqueKind::Task { .. }
+                | OpaqueKind::Registration(_)
+                | OpaqueKind::AsyncRegistration(_),
+            ) => true,
+        }
+    }
+
+    /// Returns `true` when `&T` may safely be shared across thread boundaries (`zil_scope.md §9`).
+    pub fn is_share(&self, ty: Ty, env_generics: &[GenericInfo], types: &mut Types) -> bool {
+        self.is_share_depth(ty, env_generics, types, 0)
+    }
+
+    fn is_share_depth(
+        &self,
+        ty: Ty,
+        env_generics: &[GenericInfo],
+        types: &mut Types,
+        depth: u32,
+    ) -> bool {
+        if depth > 24 {
+            return true;
+        }
+        let ty = types.shallow(ty);
+        match types.data(ty).clone() {
+            TyData::Opaque(OpaqueKind::Cell(_)) | TyData::RawPtr { .. } => false,
+            TyData::Opaque(OpaqueKind::Mutex(e)) => {
+                self.is_send_depth(e, env_generics, types, depth + 1)
+            }
+            TyData::Opaque(OpaqueKind::OwnedStore(e) | OpaqueKind::Pool(e)) => {
+                self.is_share_depth(e, env_generics, types, depth + 1)
+            }
+            TyData::Opaque(OpaqueKind::MutexGuard(_)) => false,
+            TyData::Ref { pointee, .. } | TyData::ScopePtr { pointee, .. } => {
+                self.is_share_depth(pointee, env_generics, types, depth + 1)
+            }
+            TyData::Adt { adt, args, .. } => {
+                let decl = self.adt(adt);
+                if decl.not_share {
+                    return false;
+                }
+                let fields: Vec<Ty> = decl
+                    .variants
+                    .iter()
+                    .flat_map(|v| v.fields.iter().map(|f| f.ty))
+                    .collect();
+                fields.into_iter().all(|f| {
+                    let t = types.subst(f, &args);
+                    self.is_share_depth(t, env_generics, types, depth + 1)
+                })
+            }
+            TyData::Tuple(elems) | TyData::Union(elems) => elems
+                .into_iter()
+                .all(|e| self.is_share_depth(e, env_generics, types, depth + 1)),
+            TyData::Array { element, .. }
+            | TyData::ArrayConst { element, .. }
+            | TyData::Slice(element)
+            | TyData::Managed(element)
+            | TyData::Desc(element) => self.is_share_depth(element, env_generics, types, depth + 1),
+            TyData::ErrorUnion { ok, err } => {
+                self.is_share_depth(ok, env_generics, types, depth + 1)
+                    && self.is_share_depth(err, env_generics, types, depth + 1)
+            }
+            TyData::Param(i) => env_generics.get(i as usize).is_some_and(|g| g.share),
+            TyData::Unit
+            | TyData::Type
+            | TyData::ConstParam(_)
+            | TyData::ConstU32(_)
+            | TyData::Bool
+            | TyData::Never
+            | TyData::Int(_)
+            | TyData::Float(_)
+            | TyData::FnPtr { .. }
+            | TyData::Closure { .. }
+            | TyData::ImplCallable { .. }
+            | TyData::Dyn { .. }
+            | TyData::OwnedDyn { .. }
+            | TyData::Assoc { .. }
+            | TyData::SelfParam
+            | TyData::Var(_)
+            | TyData::Error
+            | TyData::Opaque(
+                OpaqueKind::ByteBuffer
+                | OpaqueKind::ForeignHandle
+                | OpaqueKind::CVoid
+                | OpaqueKind::ForeignCallback { .. }
+                | OpaqueKind::SyncCell(_)
+                | OpaqueKind::ScopeArena(_)
+                | OpaqueKind::PoolKey(_)
+                | OpaqueKind::Task { .. }
+                | OpaqueKind::Registration(_)
+                | OpaqueKind::AsyncRegistration(_),
+            ) => true,
         }
     }
 
@@ -1012,6 +1303,10 @@ impl<'a> Items<'a> {
                 let elem = self.normalize_ty_depth(elem, env_generics, types, depth + 1);
                 types.intern(TyData::Opaque(OpaqueKind::Pool(elem)))
             }
+            TyData::Opaque(OpaqueKind::Cell(elem)) => {
+                let elem = self.normalize_ty_depth(elem, env_generics, types, depth + 1);
+                types.intern(TyData::Opaque(OpaqueKind::Cell(elem)))
+            }
             TyData::Opaque(OpaqueKind::Task { result, context }) => {
                 let result = self.normalize_ty_depth(result, env_generics, types, depth + 1);
                 let context =
@@ -1190,6 +1485,9 @@ fn match_template(template: Ty, concrete: Ty, types: &Types, bindings: &mut [Opt
         (TyData::Opaque(OpaqueKind::Pool(e1)), TyData::Opaque(OpaqueKind::Pool(e2))) => {
             match_template(*e1, *e2, types, bindings)
         }
+        (TyData::Opaque(OpaqueKind::Cell(e1)), TyData::Opaque(OpaqueKind::Cell(e2))) => {
+            match_template(*e1, *e2, types, bindings)
+        }
         (TyData::Tuple(xs), TyData::Tuple(ys)) => {
             xs.len() == ys.len()
                 && xs
@@ -1339,6 +1637,7 @@ pub fn collect_program<'a>(
         name: "Option".to_string(),
         kind: AdtKind::Enum,
         generics: vec!["T".to_string()],
+        maybe_linear_params: vec![true],
         region_params: 0,
         variants: vec![
             VariantDecl {
@@ -1360,6 +1659,9 @@ pub fn collect_program<'a>(
         module: ModIdx(0),
         methods: Vec::new(),
         user_drop: false,
+        is_linear: false,
+        not_send: false,
+        not_share: false,
         scope_addr: None,
         implicit_scope_param: false,
         min_align: None,
@@ -1370,6 +1672,7 @@ pub fn collect_program<'a>(
         name: "DynCreateError".to_string(),
         kind: AdtKind::Enum,
         generics: Vec::new(),
+        maybe_linear_params: Vec::new(),
         region_params: 0,
         variants: vec![VariantDecl {
             name: "Allocation".to_string(),
@@ -1379,6 +1682,9 @@ pub fn collect_program<'a>(
         module: ModIdx(0),
         methods: Vec::new(),
         user_drop: false,
+        is_linear: false,
+        not_send: false,
+        not_share: false,
         scope_addr: None,
         implicit_scope_param: false,
         min_align: None,
@@ -1389,6 +1695,7 @@ pub fn collect_program<'a>(
         name: "Poll".to_string(),
         kind: AdtKind::Enum,
         generics: vec!["T".to_string()],
+        maybe_linear_params: vec![false],
         region_params: 0,
         variants: vec![
             VariantDecl {
@@ -1410,6 +1717,9 @@ pub fn collect_program<'a>(
         module: ModIdx(0),
         methods: Vec::new(),
         user_drop: false,
+        is_linear: false,
+        not_send: false,
+        not_share: false,
         scope_addr: None,
         implicit_scope_param: false,
         min_align: None,
@@ -1420,6 +1730,7 @@ pub fn collect_program<'a>(
         name: "TaskCreateError".to_string(),
         kind: AdtKind::Enum,
         generics: Vec::new(),
+        maybe_linear_params: Vec::new(),
         region_params: 0,
         variants: vec![VariantDecl {
             name: "Allocation".to_string(),
@@ -1429,6 +1740,9 @@ pub fn collect_program<'a>(
         module: ModIdx(0),
         methods: Vec::new(),
         user_drop: false,
+        is_linear: false,
+        not_send: false,
+        not_share: false,
         scope_addr: None,
         implicit_scope_param: false,
         min_align: None,
@@ -1439,6 +1753,7 @@ pub fn collect_program<'a>(
         name: "TaskPollState".to_string(),
         kind: AdtKind::Enum,
         generics: Vec::new(),
+        maybe_linear_params: Vec::new(),
         region_params: 0,
         variants: vec![
             VariantDecl {
@@ -1460,6 +1775,9 @@ pub fn collect_program<'a>(
         module: ModIdx(0),
         methods: Vec::new(),
         user_drop: false,
+        is_linear: false,
+        not_send: false,
+        not_share: false,
         scope_addr: None,
         implicit_scope_param: false,
         min_align: None,
@@ -1470,6 +1788,7 @@ pub fn collect_program<'a>(
         name: "MutexCreateError".to_string(),
         kind: AdtKind::Enum,
         generics: Vec::new(),
+        maybe_linear_params: Vec::new(),
         region_params: 0,
         variants: vec![VariantDecl {
             name: "Allocation".to_string(),
@@ -1479,6 +1798,9 @@ pub fn collect_program<'a>(
         module: ModIdx(0),
         methods: Vec::new(),
         user_drop: false,
+        is_linear: false,
+        not_send: false,
+        not_share: false,
         scope_addr: None,
         implicit_scope_param: false,
         min_align: None,
@@ -1490,6 +1812,7 @@ pub fn collect_program<'a>(
         name: "TaskCreateOwnedFailure".to_string(),
         kind: AdtKind::Package,
         generics: vec!["Inputs".to_string()],
+        maybe_linear_params: vec![false],
         region_params: 0,
         variants: vec![VariantDecl {
             name: "TaskCreateOwnedFailure".to_string(),
@@ -1512,6 +1835,9 @@ pub fn collect_program<'a>(
         module: ModIdx(0),
         methods: Vec::new(),
         user_drop: false,
+        is_linear: false,
+        not_send: false,
+        not_share: false,
         scope_addr: None,
         implicit_scope_param: false,
         min_align: None,
@@ -1524,6 +1850,7 @@ pub fn collect_program<'a>(
         name: "TaskThreadScopeResult".to_string(),
         kind: AdtKind::Enum,
         generics: vec!["T".to_string(), "R1".to_string(), "R2".to_string()],
+        maybe_linear_params: vec![false, false, false],
         region_params: 0,
         variants: vec![
             VariantDecl {
@@ -1558,6 +1885,9 @@ pub fn collect_program<'a>(
         module: ModIdx(0),
         methods: Vec::new(),
         user_drop: false,
+        is_linear: false,
+        not_send: false,
+        not_share: false,
         scope_addr: None,
         implicit_scope_param: false,
         min_align: None,
@@ -1568,6 +1898,7 @@ pub fn collect_program<'a>(
         name: "MemoryOrder".to_string(),
         kind: AdtKind::Enum,
         generics: Vec::new(),
+        maybe_linear_params: Vec::new(),
         region_params: 0,
         variants: vec![
             VariantDecl {
@@ -1599,6 +1930,9 @@ pub fn collect_program<'a>(
         module: ModIdx(0),
         methods: Vec::new(),
         user_drop: false,
+        is_linear: false,
+        not_send: false,
+        not_share: false,
         scope_addr: None,
         implicit_scope_param: false,
         min_align: None,
@@ -1609,6 +1943,7 @@ pub fn collect_program<'a>(
         name: "AllocError".to_string(),
         kind: AdtKind::Record,
         generics: vec!["T".to_string()],
+        maybe_linear_params: vec![true],
         region_params: 0,
         variants: vec![VariantDecl {
             name: "AllocError".to_string(),
@@ -1623,6 +1958,9 @@ pub fn collect_program<'a>(
         module: ModIdx(0),
         methods: Vec::new(),
         user_drop: false,
+        is_linear: false,
+        not_send: false,
+        not_share: false,
         scope_addr: None,
         implicit_scope_param: false,
         min_align: None,
@@ -2362,6 +2700,21 @@ fn apply_single_bound(
         info.callable = Some(c);
         return;
     }
+    if let ast::TypeKind::Relaxed(inner) = &b.kind {
+        if let ast::TypeKind::Named { path, args } = &inner.kind
+            && args.is_empty()
+            && path == &["Linear"]
+        {
+            info.maybe_linear = true;
+        } else {
+            diags.push(diag::error(
+                diag::GENERIC_BOUND,
+                b.span,
+                "only `?Linear` is supported as a relaxed generic bound",
+            ));
+        }
+        return;
+    }
     if let ast::TypeKind::Named { path, args } = &b.kind {
         if args.is_empty() && path == &["Copy"] {
             info.copy = true;
@@ -2369,6 +2722,10 @@ fn apply_single_bound(
             info.store_element = true;
         } else if args.is_empty() && path == &["SyncDrop"] {
             info.sync_drop = true;
+        } else if args.is_empty() && path == &["Send"] {
+            info.send = true;
+        } else if args.is_empty() && path == &["Share"] {
+            info.share = true;
         } else if args.is_empty()
             && let [s] = path.as_slice()
             && let Some(repl) = legacy_trait_replacement(s)
@@ -2466,6 +2823,9 @@ fn type_generics_in_scope(
                     copy: false,
                     store_element: false,
                     sync_drop: false,
+                    maybe_linear: false,
+                    send: false,
+                    share: false,
                     traits: Vec::new(),
                     callable: None,
                     const_ty: None,
@@ -2517,6 +2877,9 @@ fn type_generics_in_scope(
                     copy: true,
                     store_element: false,
                     sync_drop: false,
+                    maybe_linear: false,
+                    send: true,
+                    share: true,
                     traits: Vec::new(),
                     callable: None,
                     const_ty: Some(cty),
@@ -3156,16 +3519,21 @@ fn collect_adt(
             vs
         }
     };
+    let maybe_linear_params: Vec<bool> = generic_info.iter().map(|g| g.maybe_linear).collect();
     let _ = span;
     AdtDecl {
         module: mid,
         name: qualify(&modules[mid.0 as usize].path, name),
         kind,
         generics: scope,
+        maybe_linear_params,
         region_params: lifetimes.len() as u32,
         variants,
         methods: Vec::new(),
         user_drop: false,
+        is_linear: false,
+        not_send: false,
+        not_share: false,
         scope_addr,
         implicit_scope_param,
         min_align,
@@ -3982,6 +4350,7 @@ fn collect_ref_sources_in_type<'a>(t: &'a ast::TypeRef, out: &mut Vec<(&'a str, 
         | ast::TypeKind::RawPtr { ty, .. }
         | ast::TypeKind::Group(ty)
         | ast::TypeKind::Optional { ty }
+        | ast::TypeKind::Relaxed(ty)
         | ast::TypeKind::ForScope { ty, .. }
         | ast::TypeKind::Array { element: ty, .. } => collect_ref_sources_in_type(ty, out),
         ast::TypeKind::Tuple(tys) | ast::TypeKind::Union(tys) | ast::TypeKind::Impl(tys) => {
@@ -4681,6 +5050,75 @@ fn collect_impl<'a>(
     types: &mut Types,
     diags: &mut Vec<Diagnostic>,
 ) {
+    if imp.negative {
+        let Some(t) = &imp.trait_type else {
+            diags.push(diag::error(
+                diag::GENERIC_BOUND,
+                span,
+                "negative `impl` requires a capability trait (`!Send` or `!Share`)",
+            ));
+            return;
+        };
+        let is_send_or_share = if let ast::TypeKind::Named { path, args } = &t.kind
+            && args.is_empty()
+        {
+            match path.as_slice() {
+                [s] if s == "Send" => Some("Send"),
+                [s] if s == "Share" => Some("Share"),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let Some(cap_name) = is_send_or_share else {
+            diags.push(diag::error(
+                diag::GENERIC_BOUND,
+                t.span,
+                "only `impl !Send` and `impl !Share` are supported as negative trait implementations",
+            ));
+            return;
+        };
+        if !imp.members.is_empty() || imp.receiver_default.is_some() {
+            diags.push(diag::error(
+                diag::GENERIC_BOUND,
+                span,
+                format!("`impl !{cap_name}` must have an empty body"),
+            ));
+            return;
+        }
+        let ast::TypeKind::Named { path, .. } = &imp.target.kind else {
+            diags.push(diag::error(
+                diag::GENERIC_BOUND,
+                imp.target.span,
+                format!("`impl !{cap_name}` target must be a local type name"),
+            ));
+            return;
+        };
+        let target_adt = if path.len() == 1 {
+            match items.modules[mid.0 as usize].names.get(&path[0]) {
+                Some(ItemRef::Adt(adt)) => Some(*adt),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let Some(target_adt) = target_adt else {
+            diags.push(diag::error(
+                diag::GENERIC_BOUND,
+                imp.target.span,
+                format!(
+                    "`impl !{cap_name}` target must be a local `struct`, `enum`, or `resource`"
+                ),
+            ));
+            return;
+        };
+        if cap_name == "Send" {
+            items.adts[target_adt.0 as usize].not_send = true;
+        } else {
+            items.adts[target_adt.0 as usize].not_share = true;
+        }
+        return;
+    }
     if let Some(t) = &imp.trait_type
         && let ast::TypeKind::Named { path, .. } = &t.kind
         && let [trait_name] = path.as_slice()
@@ -4695,11 +5133,12 @@ fn collect_impl<'a>(
             ));
             return;
         }
-        if is_reserved_capability_trait(trait_name)
-            || matches!(
-                trait_name.as_str(),
-                "Copy" | "SyncDrop" | "ClosedEnvironment" | "ThreadCallable"
-            )
+        if trait_name != "Linear"
+            && (is_reserved_capability_trait(trait_name)
+                || matches!(
+                    trait_name.as_str(),
+                    "Copy" | "SyncDrop" | "ClosedEnvironment" | "ThreadCallable"
+                ))
         {
             diags.push(diag::error(
                 diag::GENERIC_BOUND,
@@ -4710,6 +5149,14 @@ fn collect_impl<'a>(
             ));
             return;
         }
+    }
+    let is_linear = matches!(
+        &imp.trait_type,
+        Some(t) if matches!(&t.kind, ast::TypeKind::Named { path, args } if path == &["Linear"] && args.is_empty())
+    );
+    if is_linear {
+        collect_linear_impl(mid, imp, span, items, types, diags);
+        return;
     }
     let is_drop = matches!(
         &imp.trait_type,
@@ -4777,6 +5224,17 @@ fn collect_impl<'a>(
             return;
         }
     };
+    if items.adts[target_adt.0 as usize].is_linear {
+        diags.push(diag::error(
+            diag::DROP_BINDING,
+            span,
+            format!(
+                "type `{}` implements `Linear` and cannot also implement `Drop`",
+                items.adts[target_adt.0 as usize].name
+            ),
+        ));
+        return;
+    }
     if items.adts[target_adt.0 as usize].user_drop {
         diags.push(diag::error(
             diag::DROP_DUPLICATE,
@@ -4916,6 +5374,200 @@ fn collect_impl<'a>(
         result: types.unit(),
         self_ty: Some(self_subst_ty),
         role: FnRoleSpec::Drop(target_adt),
+        resume_mode: zil_ir::body::ResumeMode::Local,
+        state_contracts: Vec::new(),
+        result_scope_param: None,
+        placing_scope_params: Vec::new(),
+        ast: f,
+    });
+}
+
+fn collect_linear_impl<'a>(
+    mid: ModIdx,
+    imp: &'a ast::ImplBlock,
+    span: Span,
+    items: &mut Items<'a>,
+    types: &mut Types,
+    diags: &mut Vec<Diagnostic>,
+) {
+    if !imp.generics.is_empty() || !imp.where_clause.is_empty() || imp.receiver_default.is_some() {
+        diags.push(diag::error(
+            diag::DROP_BINDING,
+            span,
+            "`impl Linear` cannot declare generics, where clauses or receiver defaults",
+        ));
+        return;
+    }
+    let ast::TypeKind::Named { path, args } = &imp.target.kind else {
+        diags.push(diag::error(
+            diag::DROP_BINDING,
+            imp.target.span,
+            "`impl Linear` target must be a local `struct`, `enum`, or `resource` name",
+        ));
+        return;
+    };
+    if path.len() != 1 || !args.is_empty() {
+        diags.push(diag::error(
+            diag::DROP_BINDING,
+            imp.target.span,
+            "`impl Linear` target must be a local non-generic type name",
+        ));
+        return;
+    }
+    let target_adt = match items.modules[mid.0 as usize].names.get(&path[0]) {
+        Some(ItemRef::Adt(adt))
+            if matches!(
+                items.adts[adt.0 as usize].kind,
+                AdtKind::Record | AdtKind::Enum | AdtKind::Resource
+            ) =>
+        {
+            if !items.adts[adt.0 as usize].generics.is_empty() {
+                diags.push(diag::error(
+                    diag::DROP_BINDING,
+                    imp.target.span,
+                    "`impl Linear` target type cannot be generic",
+                ));
+                return;
+            }
+            *adt
+        }
+        _ => {
+            diags.push(diag::error(
+                diag::DROP_BINDING,
+                imp.target.span,
+                "`impl Linear` is only allowed for a local `struct`, `enum`, or `resource` type",
+            ));
+            return;
+        }
+    };
+    if items.adts[target_adt.0 as usize].user_drop {
+        diags.push(diag::error(
+            diag::DROP_BINDING,
+            span,
+            format!(
+                "type `{}` implements `Drop` and cannot also implement `Linear`",
+                items.adts[target_adt.0 as usize].name
+            ),
+        ));
+        return;
+    }
+    if items.adts[target_adt.0 as usize].is_linear {
+        diags.push(diag::error(
+            diag::DROP_DUPLICATE,
+            span,
+            format!(
+                "duplicate `impl Linear` for `{}`",
+                items.adts[target_adt.0 as usize].name
+            ),
+        ));
+        return;
+    }
+    let [member] = imp.members.as_slice() else {
+        diags.push(diag::error(
+            diag::DROP_SIGNATURE,
+            span,
+            "`impl Linear` must contain exactly `fn abandon(self)`",
+        ));
+        return;
+    };
+    let ast::ItemKind::Function(f) = &member.kind else {
+        diags.push(diag::error(
+            diag::DROP_SIGNATURE,
+            member.span,
+            "`impl Linear` may only contain `fn abandon(self)`",
+        ));
+        return;
+    };
+    if f.name != "abandon"
+        || !f.generics.is_empty()
+        || !f.where_clause.is_empty()
+        || !f.contract.is_empty()
+        || f.params.len() != 1
+    {
+        diags.push(diag::error(
+            diag::DROP_SIGNATURE,
+            f.span,
+            "`impl Linear` entry must be `fn abandon(self)`",
+        ));
+        return;
+    }
+    let payload_ty = types.intern_adt(target_adt, Vec::new(), Vec::new());
+    let expected_self = if items.adts[target_adt.0 as usize].kind == AdtKind::Resource {
+        types.intern(TyData::Desc(payload_ty))
+    } else {
+        payload_ty
+    };
+    let bare_scope = items.adts[target_adt.0 as usize]
+        .scope_addr
+        .map(|addr| BareScopeDefault {
+            scope: None,
+            addr: ScopeAddrSpec::Concrete(addr),
+        });
+    let p = &f.params[0];
+    let p_ty = resolve_type_full(
+        &p.ty,
+        mid,
+        &[],
+        &[],
+        &items.modules,
+        &items.mod_by_path,
+        &items.adt_kinds,
+        &items.adt_implicit_scope,
+        Some(expected_self),
+        None,
+        bare_scope,
+        &[],
+        types,
+    )
+    .unwrap_or_else(|d| {
+        diags.push(d);
+        types.error()
+    });
+    let ret_ty = match &f.return_type {
+        Some(t) => resolve_type_full(
+            t,
+            mid,
+            &[],
+            &[],
+            &items.modules,
+            &items.mod_by_path,
+            &items.adt_kinds,
+            &items.adt_implicit_scope,
+            Some(expected_self),
+            None,
+            bare_scope,
+            &[],
+            types,
+        )
+        .unwrap_or_else(|d| {
+            diags.push(d);
+            types.error()
+        }),
+        None => types.unit(),
+    };
+    if p.name != "self" || p_ty != expected_self || !matches!(types.data(ret_ty), TyData::Unit) {
+        diags.push(diag::error(
+            diag::DROP_SIGNATURE,
+            f.span,
+            "`impl Linear` entry must be `fn abandon(self)` returning unit",
+        ));
+        return;
+    }
+    items.adts[target_adt.0 as usize].is_linear = true;
+    let abandon_name = format!("{}.$abandon", items.adts[target_adt.0 as usize].name);
+    items.fns.push(FnDecl {
+        module: mid,
+        name: abandon_name,
+        generics: Vec::new(),
+        region_params: Vec::new(),
+        params: vec![ParamInfo {
+            name: p.name.clone(),
+            ty: expected_self,
+            span: p.span,
+        }],
+        result: types.unit(),
+        self_ty: Some(expected_self),
+        role: FnRoleSpec::Abandon(target_adt),
         resume_mode: zil_ir::body::ResumeMode::Local,
         state_contracts: Vec::new(),
         result_scope_param: None,
@@ -6371,6 +7023,17 @@ fn resolve_type_full(
                     let elem = rec!(elem)?;
                     return Ok(types.intern(TyData::Opaque(OpaqueKind::Pool(elem))));
                 }
+                if name == "Cell" && lookup_item_in(modules, mod_by_path, from, path).is_none() {
+                    let [ast::GenericArg::Type(elem)] = args.as_slice() else {
+                        return Err(diag::error(
+                            diag::TYPE_ARGUMENT,
+                            t.span,
+                            "`Cell<T>` takes one type argument",
+                        ));
+                    };
+                    let elem = rec!(elem)?;
+                    return Ok(types.intern(TyData::Opaque(OpaqueKind::Cell(elem))));
+                }
                 if name == "Key" && lookup_item_in(modules, mod_by_path, from, path).is_none() {
                     let region = match args.as_slice() {
                         [ast::GenericArg::Scope(scope_ref)] => {
@@ -6807,6 +7470,11 @@ fn resolve_type_full(
             let elem = rec!(inner)?;
             Ok(types.intern_adt(AdtRef(0), vec![elem], Vec::new()))
         }
+        ast::TypeKind::Relaxed(_) => Err(diag::error(
+            diag::GENERIC_BOUND,
+            t.span,
+            "`?Trait` relaxed bounds are only allowed in generic parameter or `where` bounds",
+        )),
         ast::TypeKind::Union(members) => {
             let mut resolved = Vec::with_capacity(members.len());
             for m in members {
@@ -7005,6 +7673,7 @@ fn type_ast_needs_implicit_scope(
         | ast::TypeKind::RawPtr { ty, .. }
         | ast::TypeKind::Group(ty)
         | ast::TypeKind::Optional { ty }
+        | ast::TypeKind::Relaxed(ty)
         | ast::TypeKind::Array { element: ty, .. } => {
             type_ast_needs_implicit_scope(ty, from, modules, mod_by_path, adt_implicit_scope)
         }
@@ -7117,6 +7786,7 @@ fn collect_scope_ptr_regions_only(ty: Ty, types: &Types, out: &mut HashSet<u32>)
             | OpaqueKind::Mutex(e)
             | OpaqueKind::MutexGuard(e)
             | OpaqueKind::Pool(e)
+            | OpaqueKind::Cell(e)
             | OpaqueKind::Registration(e)
             | OpaqueKind::AsyncRegistration(e),
         ) => collect_scope_ptr_regions_only(*e, types, out),

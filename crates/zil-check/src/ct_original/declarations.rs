@@ -134,6 +134,7 @@ impl<'a> Checker<'a, '_, '_> {
             | s::TypeKind::RawPtr { ty: inner, .. }
             | s::TypeKind::Array { element: inner, .. }
             | s::TypeKind::Optional { ty: inner }
+            | s::TypeKind::Relaxed(inner)
             | s::TypeKind::ForScope { ty: inner, .. } => {
                 self.ct_type(env, inner, active, depth + 1)
             }

@@ -606,9 +606,15 @@ impl Parser<'_> {
     fn impl_block(&mut self) -> P<ImplBlock> {
         self.expect_word("impl")?;
         let generics = self.generics()?;
+        let negative = self.eat(Symbol::Bang);
         let first = self.ty()?;
         let (trait_type, target) = if self.eat_word("for") {
             (Some(first), self.ty()?)
+        } else if negative {
+            return self.fail(
+                "E-PARSE-NEGATIVE-IMPL",
+                "negative impl must be a trait impl (`impl !Trait for Type { ... }`)",
+            );
         } else {
             (None, first)
         };
@@ -636,6 +642,7 @@ impl Parser<'_> {
         let members = self.members()?;
         Ok(ImplBlock {
             generics,
+            negative,
             trait_type,
             target,
             receiver_default,

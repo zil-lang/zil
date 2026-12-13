@@ -579,6 +579,8 @@ pub struct State {
     pub ptr_scopes: MustFacts<Local, zil_ir::body::ScopeIdentity>,
     /// Scope identities proven alive on every path reaching this point (`zil_scope.md §3.4, §4.2`).
     pub live_scopes: MustFacts<zil_ir::body::ScopeIdentity, ()>,
+    /// Active merge-block parent links (`lane_id -> direct_parent_id`; `zil_scope.md §8.2`).
+    pub merge_parents: MustFacts<zil_ir::body::ScopeIdentity, zil_ir::body::ScopeIdentity>,
     /// Loans each local may keep alive.
     pub carries: Carries,
 }
@@ -597,6 +599,7 @@ impl State {
             scope_owners: MustFacts::default(),
             ptr_scopes: MustFacts::default(),
             live_scopes: MustFacts::default(),
+            merge_parents: MustFacts::default(),
             carries: Carries::empty(locals, loans),
         }
     }
@@ -622,6 +625,7 @@ impl State {
         changed |= self.scope_owners.meet_with_changed(&other.scope_owners);
         changed |= self.ptr_scopes.meet_with_changed(&other.ptr_scopes);
         changed |= self.live_scopes.meet_with_changed(&other.live_scopes);
+        changed |= self.merge_parents.meet_with_changed(&other.merge_parents);
         changed |= self.carries.join_with_changed(&other.carries);
         changed
     }
@@ -636,6 +640,7 @@ impl State {
             && self.scope_owners.covers(&other.scope_owners)
             && self.ptr_scopes.covers(&other.ptr_scopes)
             && self.live_scopes.covers(&other.live_scopes)
+            && self.merge_parents.covers(&other.merge_parents)
             && self.carries.leq(&other.carries)
     }
 }

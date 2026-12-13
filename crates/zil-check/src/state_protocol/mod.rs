@@ -676,7 +676,7 @@ impl<'a> ProtocolVerifier<'a> {
 
     fn step_instruction(&self, st: &mut ProtoState, inst: &Instruction) {
         match &inst.kind {
-            InstructionKind::Drop { place } => {
+            InstructionKind::Drop { place } | InstructionKind::Abandon { place } => {
                 st.record_place_invalidation(place);
             }
             InstructionKind::Replace { place, value, old } => {

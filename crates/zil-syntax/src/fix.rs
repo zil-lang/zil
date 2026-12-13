@@ -445,6 +445,7 @@ impl<'a> Migrator<'a> {
             TypeKind::ScopePtr { ty: inner, .. }
             | TypeKind::RawPtr { ty: inner, .. }
             | TypeKind::Optional { ty: inner }
+            | TypeKind::Relaxed(inner)
             | TypeKind::Group(inner) => {
                 self.collect_ty(inner, edits);
             }

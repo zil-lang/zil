@@ -150,6 +150,10 @@ pub enum OpaqueTy {
     PoolKey {
         region: Region,
     },
+    /// Single-threaded interior-mutability cell `Cell<T>` (`Send` if `T: Send`, `!Share`; `zil_scope.md §5, §12`).
+    Cell {
+        inner: TyId,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -259,6 +263,12 @@ pub struct AdtDef {
     pub user_drop: bool,
     /// `Some(addr)` when declared as `struct @S`, `struct @S: u32`, or `struct @S: u16` (`zil_scope.md §3.1, §3.3`).
     pub scope_addr: Option<ScopeAddr>,
+    /// True when declared with `impl Linear for S { fn abandon(self) { ... } }` (`zil_scope.md §5.1`).
+    pub is_linear: bool,
+    /// True when declared with `impl !Send for S {}` (`zil_scope.md §5, §9`).
+    pub not_send: bool,
+    /// True when declared with `impl !Share for S {}` (`zil_scope.md §5, §9`).
+    pub not_share: bool,
 }
 
 impl AdtDef {
@@ -653,7 +663,7 @@ impl TyTable {
                     AdtKind::Resource => ValueClass::NotValue,
                     AdtKind::Package => ValueClass::Affine,
                     AdtKind::Record | AdtKind::Enum => {
-                        if def.user_drop || def.scope_addr.is_some() {
+                        if def.user_drop || def.is_linear || def.scope_addr.is_some() {
                             return ValueClass::Affine;
                         }
                         let mut fields = Vec::new();
@@ -694,6 +704,7 @@ impl TyTable {
                 OpaqueTy::MutexGuard { .. }
                 | OpaqueTy::ScopeArena { .. }
                 | OpaqueTy::Pool { .. } => ValueClass::Affine,
+                OpaqueTy::Cell { inner } => self.class_depth(*inner, env, depth + 1),
                 OpaqueTy::ByteBuffer
                 | OpaqueTy::CVoid
                 | OpaqueTy::OwnedStore { .. }
@@ -765,6 +776,7 @@ impl TyTable {
                     AdtKind::Package | AdtKind::Resource => true,
                     AdtKind::Record | AdtKind::Enum => {
                         def.user_drop
+                            || def.is_linear
                             || def.scope_addr.is_some()
                             || def.variants.iter().enumerate().any(|(v, variant)| {
                                 (0..variant.fields.len()).any(|f| {
@@ -783,8 +795,253 @@ impl TyTable {
                 },
             },
             TyKind::Opaque(OpaqueTy::SyncCell(_) | OpaqueTy::PoolKey { .. }) => false,
+            TyKind::Opaque(OpaqueTy::Cell { inner }) => {
+                self.needs_cleanup_in(*inner, env, visiting)
+            }
             TyKind::Opaque(OpaqueTy::ScopeArena { .. } | OpaqueTy::Pool { .. }) => true,
             TyKind::Param(_) | TyKind::Opaque(_) => self.class(ty, env) != ValueClass::Copy,
+        };
+        visiting.pop();
+        result
+    }
+
+    /// True if `ty` is a linear type (`impl Linear` or structurally contains a linear value; `zil_scope.md §5.1`).
+    pub fn is_linear(&self, ty: TyId) -> bool {
+        let mut visiting = Vec::new();
+        self.is_linear_in(ty, &mut visiting)
+    }
+
+    fn is_linear_in(&self, ty: TyId, visiting: &mut Vec<TyId>) -> bool {
+        if visiting.contains(&ty) {
+            return false;
+        }
+        let Some(kind) = self.get(ty) else {
+            return false;
+        };
+        visiting.push(ty);
+        let result = match kind {
+            TyKind::Unit
+            | TyKind::Bool
+            | TyKind::Never
+            | TyKind::Int(_)
+            | TyKind::Float(_)
+            | TyKind::FnPtr { .. }
+            | TyKind::Desc(_)
+            | TyKind::ScopePtr { .. }
+            | TyKind::RawPtr { .. }
+            | TyKind::Ref { .. }
+            | TyKind::Slice(_)
+            | TyKind::Dyn { .. }
+            | TyKind::OwnedDyn { .. }
+            | TyKind::Param(_) => false,
+            TyKind::Managed(inner) => self.is_linear_in(*inner, visiting),
+            TyKind::Tuple(items) => items.iter().any(|t| self.is_linear_in(*t, visiting)),
+            TyKind::Array { element, .. } => self.is_linear_in(*element, visiting),
+            TyKind::ErrorUnion { ok, err } => {
+                self.is_linear_in(*ok, visiting) || self.is_linear_in(*err, visiting)
+            }
+            TyKind::Closure { def, args } => self.closure(*def).is_some_and(|c| {
+                c.captures.iter().any(|cap| {
+                    self.subst_lookup(*cap, *args)
+                        .is_some_and(|t| self.is_linear_in(t, visiting))
+                })
+            }),
+            TyKind::Adt { adt, args } => self.get_adt(*adt).is_some_and(|def| {
+                def.is_linear
+                    || def.variants.iter().enumerate().any(|(v, variant)| {
+                        (0..variant.fields.len()).any(|f| {
+                            self.field_ty(
+                                *adt,
+                                VariantIdx::from_index(v),
+                                FieldIdx::from_index(f),
+                                *args,
+                            )
+                            .is_some_and(|t| self.is_linear_in(t, visiting))
+                        })
+                    })
+            }),
+            TyKind::Opaque(o) => match o {
+                OpaqueTy::Cell { inner } => self.is_linear_in(*inner, visiting),
+                OpaqueTy::OwnedStore { element } | OpaqueTy::Pool { element } => {
+                    self.is_linear_in(*element, visiting)
+                }
+                OpaqueTy::Mutex { payload } => self.is_linear_in(*payload, visiting),
+                OpaqueTy::ByteBuffer
+                | OpaqueTy::MutexGuard { .. }
+                | OpaqueTy::Registration { .. }
+                | OpaqueTy::AsyncRegistration { .. }
+                | OpaqueTy::Task { .. }
+                | OpaqueTy::ForeignHandle
+                | OpaqueTy::CWideString
+                | OpaqueTy::CVoid
+                | OpaqueTy::ForeignCallback { .. }
+                | OpaqueTy::SyncCell(_)
+                | OpaqueTy::ScopeArena { .. }
+                | OpaqueTy::PoolKey { .. } => false,
+            },
+        };
+        visiting.pop();
+        result
+    }
+
+    /// True if `ty` satisfies `Send` (safe to transfer ownership across threads; `zil_scope.md §5, §9`).
+    pub fn is_send(&self, ty: TyId) -> bool {
+        let mut visiting = Vec::new();
+        self.is_send_in(ty, &mut visiting)
+    }
+
+    fn is_send_in(&self, ty: TyId, visiting: &mut Vec<TyId>) -> bool {
+        if visiting.contains(&ty) {
+            return true;
+        }
+        let Some(kind) = self.get(ty) else {
+            return false;
+        };
+        visiting.push(ty);
+        let result = match kind {
+            TyKind::Unit
+            | TyKind::Bool
+            | TyKind::Never
+            | TyKind::Int(_)
+            | TyKind::Float(_)
+            | TyKind::FnPtr { .. }
+            | TyKind::Desc(_)
+            | TyKind::ScopePtr { .. } => true,
+            TyKind::RawPtr { .. } => false,
+            TyKind::Ref {
+                mutability: Mutability::Shared,
+                pointee,
+                ..
+            } => self.is_share_in(*pointee, visiting),
+            TyKind::Ref {
+                mutability: Mutability::Exclusive,
+                pointee,
+                ..
+            } => self.is_send_in(*pointee, visiting),
+            TyKind::Managed(inner)
+            | TyKind::Slice(inner)
+            | TyKind::Array { element: inner, .. } => self.is_send_in(*inner, visiting),
+            TyKind::Tuple(items) => items.iter().all(|t| self.is_send_in(*t, visiting)),
+            TyKind::ErrorUnion { ok, err } => {
+                self.is_send_in(*ok, visiting) && self.is_send_in(*err, visiting)
+            }
+            TyKind::Closure { def, args } => self.closure(*def).is_some_and(|c| {
+                c.captures.iter().all(|cap| {
+                    self.subst_lookup(*cap, *args)
+                        .is_some_and(|t| self.is_send_in(t, visiting))
+                })
+            }),
+            TyKind::Adt { adt, args } => self.get_adt(*adt).is_some_and(|def| {
+                !def.not_send
+                    && def.variants.iter().enumerate().all(|(v, variant)| {
+                        (0..variant.fields.len()).all(|f| {
+                            self.field_ty(
+                                *adt,
+                                VariantIdx::from_index(v),
+                                FieldIdx::from_index(f),
+                                *args,
+                            )
+                            .is_some_and(|t| self.is_send_in(t, visiting))
+                        })
+                    })
+            }),
+            TyKind::Opaque(o) => match o {
+                OpaqueTy::Cell { inner } => self.is_send_in(*inner, visiting),
+                OpaqueTy::OwnedStore { element } | OpaqueTy::Pool { element } => {
+                    self.is_send_in(*element, visiting)
+                }
+                OpaqueTy::Mutex { payload } => self.is_send_in(*payload, visiting),
+                OpaqueTy::MutexGuard { .. } => false,
+                OpaqueTy::ByteBuffer
+                | OpaqueTy::ForeignHandle
+                | OpaqueTy::CWideString
+                | OpaqueTy::CVoid
+                | OpaqueTy::ForeignCallback { .. }
+                | OpaqueTy::SyncCell(_)
+                | OpaqueTy::ScopeArena { .. }
+                | OpaqueTy::PoolKey { .. }
+                | OpaqueTy::Registration { .. }
+                | OpaqueTy::AsyncRegistration { .. }
+                | OpaqueTy::Task { .. } => true,
+            },
+            TyKind::Dyn { .. } | TyKind::OwnedDyn { .. } | TyKind::Param(_) => true,
+        };
+        visiting.pop();
+        result
+    }
+
+    /// True if `ty` satisfies `Share` (safe to share `&T` across threads; `zil_scope.md §5, §9`).
+    pub fn is_share(&self, ty: TyId) -> bool {
+        let mut visiting = Vec::new();
+        self.is_share_in(ty, &mut visiting)
+    }
+
+    fn is_share_in(&self, ty: TyId, visiting: &mut Vec<TyId>) -> bool {
+        if visiting.contains(&ty) {
+            return true;
+        }
+        let Some(kind) = self.get(ty) else {
+            return false;
+        };
+        visiting.push(ty);
+        let result = match kind {
+            TyKind::Unit
+            | TyKind::Bool
+            | TyKind::Never
+            | TyKind::Int(_)
+            | TyKind::Float(_)
+            | TyKind::FnPtr { .. }
+            | TyKind::Desc(_)
+            | TyKind::ScopePtr { .. } => true,
+            TyKind::RawPtr { .. } => false,
+            TyKind::Ref { pointee, .. } => self.is_share_in(*pointee, visiting),
+            TyKind::Managed(inner)
+            | TyKind::Slice(inner)
+            | TyKind::Array { element: inner, .. } => self.is_share_in(*inner, visiting),
+            TyKind::Tuple(items) => items.iter().all(|t| self.is_share_in(*t, visiting)),
+            TyKind::ErrorUnion { ok, err } => {
+                self.is_share_in(*ok, visiting) && self.is_share_in(*err, visiting)
+            }
+            TyKind::Closure { def, args } => self.closure(*def).is_some_and(|c| {
+                c.captures.iter().all(|cap| {
+                    self.subst_lookup(*cap, *args)
+                        .is_some_and(|t| self.is_share_in(t, visiting))
+                })
+            }),
+            TyKind::Adt { adt, args } => self.get_adt(*adt).is_some_and(|def| {
+                !def.not_share
+                    && def.variants.iter().enumerate().all(|(v, variant)| {
+                        (0..variant.fields.len()).all(|f| {
+                            self.field_ty(
+                                *adt,
+                                VariantIdx::from_index(v),
+                                FieldIdx::from_index(f),
+                                *args,
+                            )
+                            .is_some_and(|t| self.is_share_in(t, visiting))
+                        })
+                    })
+            }),
+            TyKind::Opaque(o) => match o {
+                OpaqueTy::Cell { .. } => false,
+                OpaqueTy::OwnedStore { element } | OpaqueTy::Pool { element } => {
+                    self.is_share_in(*element, visiting)
+                }
+                OpaqueTy::Mutex { payload } => self.is_send_in(*payload, visiting),
+                OpaqueTy::MutexGuard { payload, .. } => self.is_share_in(*payload, visiting),
+                OpaqueTy::ByteBuffer
+                | OpaqueTy::ForeignHandle
+                | OpaqueTy::CWideString
+                | OpaqueTy::CVoid
+                | OpaqueTy::ForeignCallback { .. }
+                | OpaqueTy::SyncCell(_)
+                | OpaqueTy::ScopeArena { .. }
+                | OpaqueTy::PoolKey { .. }
+                | OpaqueTy::Registration { .. }
+                | OpaqueTy::AsyncRegistration { .. }
+                | OpaqueTy::Task { .. } => true,
+            },
+            TyKind::Dyn { .. } | TyKind::OwnedDyn { .. } | TyKind::Param(_) => true,
         };
         visiting.pop();
         result
@@ -1437,6 +1694,10 @@ impl TyTable {
                 TyKind::Opaque(OpaqueTy::PoolKey { .. }),
             ) => true,
             (
+                TyKind::Opaque(OpaqueTy::Cell { inner: ia }),
+                TyKind::Opaque(OpaqueTy::Cell { inner: ib }),
+            ) => self.same_erased_region(*ia, *ib),
+            (
                 TyKind::Opaque(OpaqueTy::Task {
                     result: ra,
                     context: ca,
@@ -1683,6 +1944,7 @@ pub fn map_kind(
                 element: ty(element),
             },
             OpaqueTy::PoolKey { region: r } => OpaqueTy::PoolKey { region: region(r) },
+            OpaqueTy::Cell { inner } => OpaqueTy::Cell { inner: ty(inner) },
             OpaqueTy::OwnedStore { element } => OpaqueTy::OwnedStore {
                 element: ty(element),
             },
@@ -1725,6 +1987,7 @@ fn opaque_contents(o: &OpaqueTy) -> Option<Vec<TyId>> {
         | OpaqueTy::ScopeArena { .. }
         | OpaqueTy::PoolKey { .. } => Some(Vec::new()),
         OpaqueTy::OwnedStore { element } | OpaqueTy::Pool { element } => Some(vec![*element]),
+        OpaqueTy::Cell { inner } => Some(vec![*inner]),
         OpaqueTy::Mutex { payload } | OpaqueTy::MutexGuard { payload, .. } => Some(vec![*payload]),
         OpaqueTy::Registration { environment } | OpaqueTy::AsyncRegistration { environment } => {
             Some(vec![*environment])

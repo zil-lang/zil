@@ -210,8 +210,14 @@ pub enum InstructionKind {
         value: Rvalue,
     },
     /// End the lifetime of the initialized value at `place`, running its
-    /// cleanup obligation.
+    /// cleanup obligation. Rejected by `zil-check` if `place`'s type is linear.
     Drop {
+        place: Place,
+    },
+    /// Failure-path abandonment of a linear (or composite-linear) value at `place`
+    /// (`zil_scope.md §5.1`). Independently verified by `zil-check` to occur only
+    /// on failure-exit paths (`Err`/`None` return, cancel, trap) or inside `FnRole::Abandon`.
+    Abandon {
         place: Place,
     },
     /// Replace the live value at `place`: the old instance moves to `old`
@@ -349,6 +355,26 @@ pub enum IntrinsicOp {
     PoolRemove,
     /// Number of currently occupied slots in `Pool<T>`.
     PoolLen,
+    /// Open a staged merge lane backed by parent scope arena (`@g { ... }`, `zil_scope.md §8.2`).
+    ScopeMergeBegin {
+        addr: super::ty::ScopeAddr,
+    },
+    /// Commit a staged merge lane into its direct parent scope arena in O(1), returning its promoted result (`zil_scope.md §8.2`).
+    ScopeMergeCommit {
+        addr: super::ty::ScopeAddr,
+    },
+    /// Roll back a staged merge lane on early exit, dropping staged slots LIFO and returning segments to parent free list (`zil_scope.md §8.2`).
+    ScopeMergeRollback {
+        addr: super::ty::ScopeAddr,
+    },
+    /// Construct a single-threaded interior-mutability `Cell<T>` (`zil_scope.md §5`).
+    CellNew,
+    /// Copy the value out of `&Cell<T>` (`T: Copy`).
+    CellGet,
+    /// Overwrite the value inside `&Cell<T>`, dropping the previous value.
+    CellSet,
+    /// Replace the value inside `&Cell<T>`, returning the previous value.
+    CellReplace,
 }
 
 /// Explicit atomic memory ordering (`MemoryOrder`).
@@ -594,6 +620,13 @@ pub enum FnRole {
     /// only parameter is the descriptor of the closing resource, and it runs
     /// only from cleanup of a `Managed` carrier. No call or value names it.
     Drop(AdtId),
+    /// The bound `impl Linear` failure-path `abandon(self)` entry of an ADT (`zil_scope.md §5.1`).
+    /// Terminal: cannot suspend and runs only via `InstructionKind::Abandon`.
+    Abandon(AdtId),
+    /// An inherent consuming method (`impl T { fn m(self, ...) }`) of a `Linear` ADT
+    /// whose first parameter is `self: Self`. Callable directly; discharges `self`'s
+    /// linear shell by checking all fields (`zil_scope.md §5.1`).
+    LinearMethod(AdtId),
     /// A concrete `impl Trait for ConcreteType` vtable slot entry bound to
     /// `(dyn_id, concrete_ty, slot)`. Runs only through `Callee::DynSlot`
     /// dispatch; an unrelated `FnRole::Normal` function of the same signature
@@ -925,6 +958,13 @@ impl Module {
         self.functions
             .iter()
             .position(|f| f.sig.role == FnRole::Drop(adt))
+            .map(FnId::from_index)
+    }
+    /// The bound `impl Linear` `abandon(self)` entry of `adt`, if any.
+    pub fn abandon_fn(&self, adt: AdtId) -> Option<FnId> {
+        self.functions
+            .iter()
+            .position(|f| f.sig.role == FnRole::Abandon(adt))
             .map(FnId::from_index)
     }
 }

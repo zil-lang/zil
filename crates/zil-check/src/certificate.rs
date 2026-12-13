@@ -62,7 +62,12 @@ pub fn check_function(
     budget: &mut CheckBudget,
 ) -> Result<(), CheckError> {
     let err = |kind| CheckError { function: id, kind };
-    let kernel = Kernel::new(body, tys, sigs);
+    let role = sigs
+        .functions
+        .get(id.index())
+        .map(|s| s.role)
+        .unwrap_or(zil_ir::body::FnRole::Normal);
+    let kernel = Kernel::new(body, tys, sigs).with_role(role);
     kernel
         .check_structure()
         .map_err(|v| err(CheckErrorKind::Violation(v)))?;
@@ -94,7 +99,8 @@ pub fn check_function(
                 + inv.neq.len()
                 + inv.scope_owners.len()
                 + inv.ptr_scopes.len()
-                + inv.live_scopes.len()) as u64,
+                + inv.live_scopes.len()
+                + inv.merge_parents.len()) as u64,
         )?;
         let mut state = State::claims_base(&kernel.paths, body.locals.len(), kernel.loans.len());
         for claim in &inv.loans {
@@ -170,6 +176,9 @@ pub fn check_function(
         }
         for &id in &inv.live_scopes {
             state.live_scopes.insert(id, ());
+        }
+        for m in &inv.merge_parents {
+            state.merge_parents.insert(m.lane, m.parent);
         }
         invariant[inv.block.index()] = Some(state);
     }

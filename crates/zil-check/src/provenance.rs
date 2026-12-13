@@ -155,7 +155,7 @@ fn verify_sealed_thread_callable(
         for block in &func.body.blocks {
             for inst in &block.instructions {
                 match &inst.kind {
-                    InstructionKind::Drop { place } => {
+                    InstructionKind::Drop { place } | InstructionKind::Abandon { place } => {
                         if let zil_ir::body::PlaceRoot::Local(local) = place.root
                             && let Some(decl) = func.body.locals.get(local.index())
                         {
@@ -279,11 +279,18 @@ fn verify_sealed_thread_callable(
                         | IntrinsicOp::ScopeArenaReset
                         | IntrinsicOp::ScopePlace { .. }
                         | IntrinsicOp::ScopeTryPlace { .. }
+                        | IntrinsicOp::ScopeMergeBegin { .. }
+                        | IntrinsicOp::ScopeMergeCommit { .. }
+                        | IntrinsicOp::ScopeMergeRollback { .. }
                         | IntrinsicOp::PoolNew
                         | IntrinsicOp::PoolPut
                         | IntrinsicOp::PoolGet { .. }
                         | IntrinsicOp::PoolRemove
-                        | IntrinsicOp::PoolLen => {
+                        | IntrinsicOp::PoolLen
+                        | IntrinsicOp::CellNew
+                        | IntrinsicOp::CellGet
+                        | IntrinsicOp::CellSet
+                        | IntrinsicOp::CellReplace => {
                             return Err(fail(
                                 "ThreadCallable callback cannot invoke non-sealed runtime intrinsic",
                             ));
@@ -642,7 +649,7 @@ fn compute_task_ops_only_refs(body: &zil_ir::body::Body) -> Vec<bool> {
                     disqualify_place(left, &mut eligible);
                     disqualify_place(right, &mut eligible);
                 }
-                InstructionKind::Drop { place } => {
+                InstructionKind::Drop { place } | InstructionKind::Abandon { place } => {
                     if !place.projections.is_empty() {
                         disqualify_place(place, &mut eligible);
                     }
@@ -850,7 +857,7 @@ fn step_provenance_inst(
         }
         InstructionKind::StorageLive(l) => state.clear(*l),
         InstructionKind::StorageDead(l) => state.kill(*l),
-        InstructionKind::Drop { place } => {
+        InstructionKind::Drop { place } | InstructionKind::Abandon { place } => {
             if let PlaceRoot::Local(l) = place.root {
                 state.kill(l);
             }

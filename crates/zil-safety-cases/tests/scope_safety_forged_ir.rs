@@ -85,6 +85,7 @@ fn guarded(arr: [i32; 4]~, i: usize, j: usize, flag: bool) -> i32 {
                 scope_owners: Vec::new(),
                 ptr_scopes: Vec::new(),
                 live_scopes: Vec::new(),
+                merge_parents: Vec::new(),
             });
         }
     }
@@ -658,6 +659,7 @@ fn bad_after_join(flag: bool) -> i32 {
                     identity: forged_scope,
                 }],
                 live_scopes: vec![forged_scope],
+                merge_parents: Vec::new(),
             });
         }
     }
@@ -676,5 +678,563 @@ fn bad_after_join(flag: bool) -> i32 {
             || msg.contains("EscapingLocalBorrow")
             || msg.contains("Violation"),
         "expected EdgeNotCovered/EscapingLocalBorrow, got: {msg}"
+    );
+}
+
+#[test]
+fn forged_linear_drop_is_rejected_by_checker() {
+    use zil_ir::body::{AdtDef, AdtKind, AggregateKind, ConstValue, FieldDef, VariantDef};
+
+    let mut tys = TyTable::new();
+    let unit_ty = tys.intern(TyKind::Unit);
+    let i32_ty = tys.intern(TyKind::Int(IntTy::I32));
+    let txn_adt = tys.add_adt(AdtDef {
+        name: "Txn".into(),
+        kind: AdtKind::Record,
+        type_params: 0,
+        region_params: 0,
+        user_drop: false,
+        is_linear: true,
+        not_send: false,
+        not_share: false,
+        scope_addr: None,
+        variants: vec![VariantDef {
+            name: "Txn".into(),
+            fields: vec![FieldDef {
+                name: "id".into(),
+                ty: i32_ty,
+            }],
+        }],
+    });
+    let empty_args = tys.intern_args(zil_ir::body::GenericArgs {
+        tys: Vec::new(),
+        regions: Vec::new(),
+    });
+    let txn_ty = tys.intern(TyKind::Adt {
+        adt: txn_adt,
+        args: empty_args,
+    });
+
+    // FnId(0): forged main that drops a linear value on a normal exit path.
+    let main_fn = Function {
+        name: "forged_linear_drop".into(),
+        sig: FnSig {
+            params: Vec::new(),
+            result: unit_ty,
+            type_params: 0,
+            region_params: 0,
+            role: FnRole::Normal,
+            resume_mode: ResumeMode::Local,
+            state_contracts: Vec::new(),
+        },
+        body: Body {
+            param_count: 0,
+            locals: vec![LocalDecl {
+                ty: txn_ty,
+                name: Some("t".into()),
+            }],
+            captures: Vec::new(),
+            closure: None,
+            result: unit_ty,
+            param_env: ParamEnv::default(),
+            drop_flags: Vec::new(),
+            blocks: vec![Block {
+                instructions: vec![
+                    Instruction {
+                        kind: InstructionKind::StorageLive(Local(0)),
+                        span: Span::default(),
+                    },
+                    Instruction {
+                        kind: InstructionKind::Assign {
+                            dest: Place::local(Local(0)),
+                            value: Rvalue::Aggregate {
+                                kind: AggregateKind::Adt {
+                                    adt: txn_adt,
+                                    variant: zil_ir::body::VariantIdx(0),
+                                    args: empty_args,
+                                },
+                                operands: vec![Operand::Const(ConstValue::Int {
+                                    ty: IntTy::I32,
+                                    bits: 1,
+                                })],
+                            },
+                        },
+                        span: Span::default(),
+                    },
+                    Instruction {
+                        kind: InstructionKind::Drop {
+                            place: Place::local(Local(0)),
+                        },
+                        span: Span::default(),
+                    },
+                    Instruction {
+                        kind: InstructionKind::StorageDead(Local(0)),
+                        span: Span::default(),
+                    },
+                ],
+                terminator: Terminator::Return {
+                    value: Operand::Const(ConstValue::Unit),
+                },
+                terminator_span: Span::default(),
+            }],
+        },
+    };
+    let abandon_fn = Function {
+        name: "Txn::abandon".into(),
+        sig: FnSig {
+            params: vec![txn_ty],
+            result: unit_ty,
+            type_params: 0,
+            region_params: 0,
+            role: FnRole::Abandon(txn_adt),
+            resume_mode: ResumeMode::Local,
+            state_contracts: Vec::new(),
+        },
+        body: Body {
+            param_count: 1,
+            locals: vec![LocalDecl {
+                ty: txn_ty,
+                name: Some("self".into()),
+            }],
+            captures: Vec::new(),
+            closure: None,
+            result: unit_ty,
+            param_env: ParamEnv::default(),
+            drop_flags: Vec::new(),
+            blocks: vec![Block {
+                instructions: Vec::new(),
+                terminator: Terminator::Return {
+                    value: Operand::Const(ConstValue::Unit),
+                },
+                terminator_span: Span::default(),
+            }],
+        },
+    };
+    let module = Module {
+        tys,
+        functions: vec![main_fn, abandon_fn],
+        foreigns: Vec::new(),
+        statics: Vec::new(),
+        dyn_impls: Vec::new(),
+    };
+    let cert = Certificate {
+        functions: vec![
+            FunctionCertificate {
+                function: FnId(0),
+                invariants: Vec::new(),
+            },
+            FunctionCertificate {
+                function: FnId(1),
+                invariants: Vec::new(),
+            },
+        ],
+    };
+    let err = check_module(module, &cert, CheckBudget { steps: 100_000 })
+        .expect_err("checker must reject Drop on a linear value");
+    let msg = format!("{err:?}");
+    assert!(
+        msg.contains("linear value cannot be dropped"),
+        "expected linear drop rejection, got: {msg}"
+    );
+}
+
+#[test]
+fn forged_linear_abandon_on_normal_return_is_rejected_by_checker() {
+    use zil_ir::body::{AdtDef, AdtKind, AggregateKind, ConstValue, FieldDef, VariantDef};
+
+    let mut tys = TyTable::new();
+    let unit_ty = tys.intern(TyKind::Unit);
+    let i32_ty = tys.intern(TyKind::Int(IntTy::I32));
+    let txn_adt = tys.add_adt(AdtDef {
+        name: "Txn".into(),
+        kind: AdtKind::Record,
+        type_params: 0,
+        region_params: 0,
+        user_drop: false,
+        is_linear: true,
+        not_send: false,
+        not_share: false,
+        scope_addr: None,
+        variants: vec![VariantDef {
+            name: "Txn".into(),
+            fields: vec![FieldDef {
+                name: "id".into(),
+                ty: i32_ty,
+            }],
+        }],
+    });
+    let empty_args = tys.intern_args(zil_ir::body::GenericArgs {
+        tys: Vec::new(),
+        regions: Vec::new(),
+    });
+    let txn_ty = tys.intern(TyKind::Adt {
+        adt: txn_adt,
+        args: empty_args,
+    });
+
+    // FnId(0): forged main that uses InstructionKind::Abandon on a normal Return(()) path!
+    let main_fn = Function {
+        name: "forged_linear_abandon_normal".into(),
+        sig: FnSig {
+            params: Vec::new(),
+            result: unit_ty,
+            type_params: 0,
+            region_params: 0,
+            role: FnRole::Normal,
+            resume_mode: ResumeMode::Local,
+            state_contracts: Vec::new(),
+        },
+        body: Body {
+            param_count: 0,
+            locals: vec![LocalDecl {
+                ty: txn_ty,
+                name: Some("t".into()),
+            }],
+            captures: Vec::new(),
+            closure: None,
+            result: unit_ty,
+            param_env: ParamEnv::default(),
+            drop_flags: Vec::new(),
+            blocks: vec![Block {
+                instructions: vec![
+                    Instruction {
+                        kind: InstructionKind::StorageLive(Local(0)),
+                        span: Span::default(),
+                    },
+                    Instruction {
+                        kind: InstructionKind::Assign {
+                            dest: Place::local(Local(0)),
+                            value: Rvalue::Aggregate {
+                                kind: AggregateKind::Adt {
+                                    adt: txn_adt,
+                                    variant: zil_ir::body::VariantIdx(0),
+                                    args: empty_args,
+                                },
+                                operands: vec![Operand::Const(ConstValue::Int {
+                                    ty: IntTy::I32,
+                                    bits: 1,
+                                })],
+                            },
+                        },
+                        span: Span::default(),
+                    },
+                    Instruction {
+                        kind: InstructionKind::Abandon {
+                            place: Place::local(Local(0)),
+                        },
+                        span: Span::default(),
+                    },
+                    Instruction {
+                        kind: InstructionKind::StorageDead(Local(0)),
+                        span: Span::default(),
+                    },
+                ],
+                terminator: Terminator::Return {
+                    value: Operand::Const(ConstValue::Unit),
+                },
+                terminator_span: Span::default(),
+            }],
+        },
+    };
+    let abandon_fn = Function {
+        name: "Txn::abandon".into(),
+        sig: FnSig {
+            params: vec![txn_ty],
+            result: unit_ty,
+            type_params: 0,
+            region_params: 0,
+            role: FnRole::Abandon(txn_adt),
+            resume_mode: ResumeMode::Local,
+            state_contracts: Vec::new(),
+        },
+        body: Body {
+            param_count: 1,
+            locals: vec![LocalDecl {
+                ty: txn_ty,
+                name: Some("self".into()),
+            }],
+            captures: Vec::new(),
+            closure: None,
+            result: unit_ty,
+            param_env: ParamEnv::default(),
+            drop_flags: Vec::new(),
+            blocks: vec![Block {
+                instructions: Vec::new(),
+                terminator: Terminator::Return {
+                    value: Operand::Const(ConstValue::Unit),
+                },
+                terminator_span: Span::default(),
+            }],
+        },
+    };
+    let module = Module {
+        tys,
+        functions: vec![main_fn, abandon_fn],
+        foreigns: Vec::new(),
+        statics: Vec::new(),
+        dyn_impls: Vec::new(),
+    };
+    let cert = Certificate {
+        functions: vec![
+            FunctionCertificate {
+                function: FnId(0),
+                invariants: Vec::new(),
+            },
+            FunctionCertificate {
+                function: FnId(1),
+                invariants: Vec::new(),
+            },
+        ],
+    };
+    let err = check_module(module, &cert, CheckBudget { steps: 100_000 })
+        .expect_err("checker must reject Abandon on a normal exit path");
+    let msg = format!("{err:?}");
+    assert!(
+        msg.contains("linear abandon instruction on normal exit path"),
+        "expected normal-path abandon rejection, got: {msg}"
+    );
+}
+
+#[test]
+fn forged_merge_commit_wrong_parent_is_rejected_by_checker() {
+    use zil_ir::body::ConstValue;
+
+    let mut tys = TyTable::new();
+    let unit_ty = tys.intern(TyKind::Unit);
+    let _usize_ty = tys.intern(TyKind::Int(IntTy::Usize));
+    let arena_ty = tys.intern(TyKind::Opaque(OpaqueTy::ScopeArena {
+        addr: ScopeAddr::Native,
+    }));
+    let arena_ref_ty = tys.intern(TyKind::Ref {
+        region: Region::Static,
+        mutability: Mutability::Exclusive,
+        pointee: arena_ty,
+    });
+
+    // Locals: 0=a, 1=b, 2=ref_a, 3=lane, 4=ref_b, 5=res
+    let func = Function {
+        name: "forged_merge_wrong_parent".into(),
+        sig: FnSig {
+            params: Vec::new(),
+            result: unit_ty,
+            type_params: 0,
+            region_params: 0,
+            role: FnRole::Normal,
+            resume_mode: ResumeMode::Local,
+            state_contracts: Vec::new(),
+        },
+        body: Body {
+            param_count: 0,
+            locals: vec![
+                LocalDecl {
+                    ty: arena_ty,
+                    name: Some("a".into()),
+                },
+                LocalDecl {
+                    ty: arena_ty,
+                    name: Some("b".into()),
+                },
+                LocalDecl {
+                    ty: arena_ref_ty,
+                    name: Some("ref_a".into()),
+                },
+                LocalDecl {
+                    ty: arena_ty,
+                    name: Some("lane".into()),
+                },
+                LocalDecl {
+                    ty: arena_ref_ty,
+                    name: Some("ref_b".into()),
+                },
+                LocalDecl {
+                    ty: unit_ty,
+                    name: Some("res".into()),
+                },
+            ],
+            captures: Vec::new(),
+            closure: None,
+            result: unit_ty,
+            param_env: ParamEnv::default(),
+            drop_flags: Vec::new(),
+            blocks: vec![
+                // bb0: a = ScopeArenaNew(0)
+                Block {
+                    instructions: vec![Instruction {
+                        kind: InstructionKind::StorageLive(Local(0)),
+                        span: Span::default(),
+                    }],
+                    terminator: Terminator::Call {
+                        callee: Callee::Intrinsic(IntrinsicOp::ScopeArenaNew {
+                            addr: ScopeAddr::Native,
+                        }),
+                        args: vec![Operand::Const(ConstValue::Int {
+                            ty: IntTy::Usize,
+                            bits: 0,
+                        })],
+                        dest: Place::local(Local(0)),
+                        target: BlockId(1),
+                        cancel: None,
+                    },
+                    terminator_span: Span::default(),
+                },
+                // bb1: b = ScopeArenaNew(0)
+                Block {
+                    instructions: vec![Instruction {
+                        kind: InstructionKind::StorageLive(Local(1)),
+                        span: Span::default(),
+                    }],
+                    terminator: Terminator::Call {
+                        callee: Callee::Intrinsic(IntrinsicOp::ScopeArenaNew {
+                            addr: ScopeAddr::Native,
+                        }),
+                        args: vec![Operand::Const(ConstValue::Int {
+                            ty: IntTy::Usize,
+                            bits: 0,
+                        })],
+                        dest: Place::local(Local(1)),
+                        target: BlockId(2),
+                        cancel: None,
+                    },
+                    terminator_span: Span::default(),
+                },
+                // bb2: ref_a = &mut a; lane = ScopeMergeBegin(ref_a)
+                Block {
+                    instructions: vec![
+                        Instruction {
+                            kind: InstructionKind::StorageLive(Local(2)),
+                            span: Span::default(),
+                        },
+                        Instruction {
+                            kind: InstructionKind::Assign {
+                                dest: Place::local(Local(2)),
+                                value: Rvalue::Ref {
+                                    region: Region::Static,
+                                    mutability: Mutability::Exclusive,
+                                    place: Place::local(Local(0)),
+                                },
+                            },
+                            span: Span::default(),
+                        },
+                        Instruction {
+                            kind: InstructionKind::StorageLive(Local(3)),
+                            span: Span::default(),
+                        },
+                    ],
+                    terminator: Terminator::Call {
+                        callee: Callee::Intrinsic(IntrinsicOp::ScopeMergeBegin {
+                            addr: ScopeAddr::Native,
+                        }),
+                        args: vec![Operand::Move(Place::local(Local(2)))],
+                        dest: Place::local(Local(3)),
+                        target: BlockId(3),
+                        cancel: None,
+                    },
+                    terminator_span: Span::default(),
+                },
+                // bb3: ref_b = &mut b; res = ScopeMergeCommit(ref_b, Move(lane), ())  <-- WRONG PARENT!
+                Block {
+                    instructions: vec![
+                        Instruction {
+                            kind: InstructionKind::StorageDead(Local(2)),
+                            span: Span::default(),
+                        },
+                        Instruction {
+                            kind: InstructionKind::StorageLive(Local(4)),
+                            span: Span::default(),
+                        },
+                        Instruction {
+                            kind: InstructionKind::Assign {
+                                dest: Place::local(Local(4)),
+                                value: Rvalue::Ref {
+                                    region: Region::Static,
+                                    mutability: Mutability::Exclusive,
+                                    place: Place::local(Local(1)),
+                                },
+                            },
+                            span: Span::default(),
+                        },
+                        Instruction {
+                            kind: InstructionKind::StorageLive(Local(5)),
+                            span: Span::default(),
+                        },
+                    ],
+                    terminator: Terminator::Call {
+                        callee: Callee::Intrinsic(IntrinsicOp::ScopeMergeCommit {
+                            addr: ScopeAddr::Native,
+                        }),
+                        args: vec![
+                            Operand::Move(Place::local(Local(4))),
+                            Operand::Move(Place::local(Local(3))),
+                            Operand::Const(ConstValue::Unit),
+                        ],
+                        dest: Place::local(Local(5)),
+                        target: BlockId(4),
+                        cancel: None,
+                    },
+                    terminator_span: Span::default(),
+                },
+                // bb4: cleanup & return
+                Block {
+                    instructions: vec![
+                        Instruction {
+                            kind: InstructionKind::StorageDead(Local(5)),
+                            span: Span::default(),
+                        },
+                        Instruction {
+                            kind: InstructionKind::StorageDead(Local(4)),
+                            span: Span::default(),
+                        },
+                        Instruction {
+                            kind: InstructionKind::StorageDead(Local(3)),
+                            span: Span::default(),
+                        },
+                        Instruction {
+                            kind: InstructionKind::Drop {
+                                place: Place::local(Local(1)),
+                            },
+                            span: Span::default(),
+                        },
+                        Instruction {
+                            kind: InstructionKind::StorageDead(Local(1)),
+                            span: Span::default(),
+                        },
+                        Instruction {
+                            kind: InstructionKind::Drop {
+                                place: Place::local(Local(0)),
+                            },
+                            span: Span::default(),
+                        },
+                        Instruction {
+                            kind: InstructionKind::StorageDead(Local(0)),
+                            span: Span::default(),
+                        },
+                    ],
+                    terminator: Terminator::Return {
+                        value: Operand::Const(ConstValue::Unit),
+                    },
+                    terminator_span: Span::default(),
+                },
+            ],
+        },
+    };
+    let module = Module {
+        tys,
+        functions: vec![func],
+        foreigns: Vec::new(),
+        statics: Vec::new(),
+        dyn_impls: Vec::new(),
+    };
+    let cert = Certificate {
+        functions: vec![FunctionCertificate {
+            function: FnId(0),
+            invariants: Vec::new(),
+        }],
+    };
+    let err = check_module(module, &cert, CheckBudget { steps: 100_000 })
+        .expect_err("checker must reject ScopeMergeCommit targeting a mismatched parent scope");
+    let msg = format!("{err:?}");
+    assert!(
+        msg.contains("merge lane does not belong to target parent scope"),
+        "expected merge parent mismatch rejection, got: {msg}"
     );
 }

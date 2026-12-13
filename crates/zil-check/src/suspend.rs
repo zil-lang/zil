@@ -290,6 +290,7 @@ pub(crate) fn check_suspend_effects(
                         InstructionKind::StorageLive(_)
                         | InstructionKind::StorageDead(_)
                         | InstructionKind::Drop { .. }
+                        | InstructionKind::Abandon { .. }
                         | InstructionKind::ScopeEnter(_)
                         | InstructionKind::ScopeExit { .. }
                         | InstructionKind::UnsafeEnter
@@ -480,7 +481,13 @@ pub(crate) fn check_suspend_effects(
                 // Async Drop is permitted iff only dropped inside an eligible Task context;
                 // `InstructionKind::Drop` propagation above enforces this on every caller.
             }
-            FnRole::Normal => {
+            FnRole::Abandon(_) => {
+                return Err(fail(
+                    fid,
+                    "linear `abandon` entry is terminal and cannot suspend",
+                ));
+            }
+            FnRole::Normal | FnRole::LinearMethod(_) => {
                 if func.name == "main" {
                     return Err(fail(
                         fid,

@@ -100,6 +100,13 @@ pub struct PtrScopeClaim {
     pub identity: ScopeIdentity,
 }
 
+/// `lane` is an active merge-block sub-scope whose direct parent is `parent` (`zil_scope.md §8.2`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MergeParentClaim {
+    pub lane: ScopeIdentity,
+    pub parent: ScopeIdentity,
+}
+
 /// Entry invariant of one block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlockInvariant {
@@ -113,6 +120,7 @@ pub struct BlockInvariant {
     pub scope_owners: Vec<ScopeOwnerClaim>,
     pub ptr_scopes: Vec<PtrScopeClaim>,
     pub live_scopes: Vec<ScopeIdentity>,
+    pub merge_parents: Vec<MergeParentClaim>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -540,11 +540,23 @@ impl Parser<'_> {
             ),
         }
     }
+    fn bound_item(&mut self) -> P<TypeRef> {
+        let start = self.peek().span;
+        if self.eat(Symbol::Question) {
+            let inner = self.ty()?;
+            Ok(TypeRef {
+                kind: TypeKind::Relaxed(Box::new(inner)),
+                span: self.span_from(start),
+            })
+        } else {
+            self.ty()
+        }
+    }
     pub(super) fn bounds(&mut self) -> P<Vec<TypeRef>> {
-        let mut bounds = vec![self.ty()?];
+        let mut bounds = vec![self.bound_item()?];
         while self.eat(Symbol::Plus) {
             self.newlines();
-            bounds.push(self.ty()?);
+            bounds.push(self.bound_item()?);
         }
         Ok(bounds)
     }

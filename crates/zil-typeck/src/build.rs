@@ -444,8 +444,19 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             }
         }
         let role = match decl.role {
-            FnRoleSpec::Normal => FnRole::Normal,
+            FnRoleSpec::Normal => {
+                if decl.self_ty.is_some()
+                    && let Some(&p0) = params.first()
+                    && let Some(TyKind::Adt { adt, .. }) = self.module.tys.get(p0)
+                    && self.module.tys.adt(*adt).is_linear
+                {
+                    FnRole::LinearMethod(*adt)
+                } else {
+                    FnRole::Normal
+                }
+            }
             FnRoleSpec::Drop(adt) => FnRole::Drop(self.adt_id(adt, span)?),
+            FnRoleSpec::Abandon(adt) => FnRole::Abandon(self.adt_id(adt, span)?),
         };
         let resume_mode = decl.resume_mode;
         let state_contracts = decl.state_contracts.clone();
@@ -801,6 +812,9 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             region_params: 0,
             variants: Vec::new(),
             user_drop: decl.user_drop,
+            is_linear: decl.is_linear,
+            not_send: decl.not_send,
+            not_share: decl.not_share,
             scope_addr: decl.scope_addr,
         });
         self.adts.insert(key, id);
@@ -839,6 +853,9 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 region_params: decl.region_params,
                 variants,
                 user_drop: decl.user_drop,
+                is_linear: decl.is_linear,
+                not_send: decl.not_send,
+                not_share: decl.not_share,
                 scope_addr: decl.scope_addr,
             },
         );
@@ -892,6 +909,9 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             region_params: 0,
             variants,
             user_drop: false,
+            is_linear: false,
+            not_send: false,
+            not_share: false,
             scope_addr: None,
         });
         self.unions.insert(lowered.clone(), id);
@@ -1231,6 +1251,9 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             TyData::Opaque(OpaqueKind::Pool(elem)) => TyKind::Opaque(OpaqueTy::Pool {
                 element: self.lower_ty(elem, span)?,
             }),
+            TyData::Opaque(OpaqueKind::Cell(elem)) => TyKind::Opaque(OpaqueTy::Cell {
+                inner: self.lower_ty(elem, span)?,
+            }),
             TyData::Opaque(OpaqueKind::PoolKey(scope)) => TyKind::Opaque(OpaqueTy::PoolKey {
                 region: scope.map(Region::Param).unwrap_or(Region::Static),
             }),
@@ -1394,6 +1417,17 @@ enum FrameCleanup {
     Local(Local),
     Defer(Expr),
     UnsafeExit,
+    MergeRollback {
+        target: ScopeTarget,
+        lane_local: Local,
+        addr: ScopeAddr,
+    },
+    ForClose {
+        iter_local: Local,
+        close_fn: FnRef,
+        args: Vec<Ty>,
+        scope_addrs: Vec<ScopeAddrSpec>,
+    },
 }
 
 struct Frame {
@@ -1639,6 +1673,67 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
         }
     }
 
+    fn emit_merge_rollback(
+        &mut self,
+        target: ScopeTarget,
+        lane_local: Local,
+        addr: ScopeAddr,
+        span: Span,
+    ) {
+        let arena_op = self.scope_target_ref_operand(target, true, span);
+        let unit_ty = self.mono.module.tys.intern(TyKind::Unit);
+        let dummy = self.temp(unit_ty);
+        let next = self.new_block(span);
+        self.terminate(
+            Terminator::Call {
+                callee: Callee::Intrinsic(IntrinsicOp::ScopeMergeRollback { addr }),
+                args: vec![arena_op, Operand::Move(Place::local(lane_local))],
+                dest: Place::local(dummy),
+                target: next,
+                cancel: None,
+            },
+            span,
+        );
+        self.cur = next;
+        self.push(InstructionKind::StorageDead(lane_local), span);
+    }
+
+    fn emit_for_close(
+        &mut self,
+        iter_local: Local,
+        close_fn: FnRef,
+        args: &[Ty],
+        scope_addrs: &[ScopeAddrSpec],
+        span: Span,
+    ) {
+        let closed: Vec<Ty> = args.iter().map(|t| self.closed(*t)).collect();
+        let closed_scope_addrs: Vec<ScopeAddr> = scope_addrs
+            .iter()
+            .map(|a| self.resolve_scope_addr(*a))
+            .collect();
+        let Some(f) = self
+            .mono
+            .instance_scoped(close_fn, closed, closed_scope_addrs, span)
+        else {
+            self.failed = true;
+            return;
+        };
+        let unit_ty = self.mono.module.tys.intern(TyKind::Unit);
+        let dummy = self.temp(unit_ty);
+        let next = self.new_block(span);
+        self.terminate(
+            Terminator::Call {
+                callee: Callee::Direct(f),
+                args: vec![Operand::Move(Place::local(iter_local))],
+                dest: Place::local(dummy),
+                target: next,
+                cancel: None,
+            },
+            span,
+        );
+        self.cur = next;
+    }
+
     fn exit_frame(&mut self, span: Span) {
         if let Some(frame) = self.frames.pop() {
             for t in frame.temps.into_iter().rev() {
@@ -1656,6 +1751,15 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     FrameCleanup::UnsafeExit => {
                         self.push(InstructionKind::UnsafeExit, span);
                     }
+                    FrameCleanup::MergeRollback { .. } => {}
+                    FrameCleanup::ForClose {
+                        iter_local,
+                        close_fn,
+                        args,
+                        scope_addrs,
+                    } => {
+                        self.emit_for_close(iter_local, close_fn, &args, &scope_addrs, span);
+                    }
                 }
             }
         }
@@ -1668,13 +1772,17 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
         let cancel_blk = self.new_block(span);
         let saved = self.cur;
         self.cur = cancel_blk;
-        self.unwind_to(0, span);
+        self.unwind_to_impl(0, true, span);
         self.terminate(Terminator::Trap(zil_ir::body::TrapKind::Cancel), span);
         self.cur = saved;
         cancel_blk
     }
 
     fn unwind_to(&mut self, depth: usize, span: Span) {
+        self.unwind_to_impl(depth, false, span);
+    }
+
+    fn unwind_to_impl(&mut self, depth: usize, is_cancel: bool, span: Span) {
         let frames: Vec<(Vec<Local>, Vec<FrameCleanup>)> = self.frames[depth..]
             .iter()
             .rev()
@@ -1700,12 +1808,74 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     FrameCleanup::UnsafeExit => {
                         self.push(InstructionKind::UnsafeExit, span);
                     }
+                    FrameCleanup::MergeRollback {
+                        target,
+                        lane_local,
+                        addr,
+                    } => {
+                        self.emit_merge_rollback(target, lane_local, addr, span);
+                    }
+                    FrameCleanup::ForClose {
+                        iter_local,
+                        close_fn,
+                        args,
+                        scope_addrs,
+                    } => {
+                        if !is_cancel {
+                            self.emit_for_close(iter_local, close_fn, &args, &scope_addrs, span);
+                        }
+                    }
                 }
             }
         }
         if depth == 0 {
             let params: Vec<Local> = self.param_locals.iter().rev().copied().collect();
             for p in params {
+                if p == Local(0)
+                    && let FnRole::Abandon(role_adt) | FnRole::LinearMethod(role_adt) =
+                        self.sig.role
+                    && let Some(&TyKind::Adt { adt, args }) =
+                        self.tys().get(self.locals[p.index()].ty)
+                    && adt == role_adt
+                {
+                    let fields: Vec<(FieldRef, TyId)> = {
+                        let tys = self.tys();
+                        let def = tys.adt(adt);
+                        let variant = VariantIdx(0);
+                        def.variant(variant)
+                            .map(|v| {
+                                (0..v.fields.len())
+                                    .filter_map(|fi| {
+                                        let field = FieldIdx::from_index(fi);
+                                        let fty = tys.field_ty(adt, variant, field, args)?;
+                                        Some((
+                                            FieldRef {
+                                                adt,
+                                                variant,
+                                                field,
+                                                args,
+                                            },
+                                            fty,
+                                        ))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    };
+                    for (fref, fty) in fields.into_iter().rev() {
+                        if self.needs_cleanup(fty) {
+                            let idx = self.blocks[self.cur.index()].instructions.len();
+                            self.push(
+                                InstructionKind::Drop {
+                                    place: Place::local(p).field(fref),
+                                },
+                                span,
+                            );
+                            self.auto_drops.insert((self.cur, idx));
+                        }
+                    }
+                    continue;
+                }
                 self.push_auto_drop(p, span);
             }
             if let Some(cid) = self.closure_id
@@ -2243,11 +2413,17 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | ExprKind::ScopeArenaReset { .. }
             | ExprKind::ScopePlace { .. }
             | ExprKind::ScopeTryPlace { .. }
+            | ExprKind::ScopeMerge { .. }
+            | ExprKind::ForClose { .. }
             | ExprKind::PoolNew
             | ExprKind::PoolPut { .. }
             | ExprKind::PoolGet { .. }
             | ExprKind::PoolRemove { .. }
             | ExprKind::PoolLen { .. }
+            | ExprKind::CellNew { .. }
+            | ExprKind::CellGet { .. }
+            | ExprKind::CellSet { .. }
+            | ExprKind::CellReplace { .. }
             | ExprKind::Borrow { .. }
             | ExprKind::AddrOf { .. }
             | ExprKind::PtrCast { .. }
@@ -2629,11 +2805,17 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | ExprKind::ScopeArenaReset { .. }
             | ExprKind::ScopePlace { .. }
             | ExprKind::ScopeTryPlace { .. }
+            | ExprKind::ScopeMerge { .. }
+            | ExprKind::ForClose { .. }
             | ExprKind::PoolNew
             | ExprKind::PoolPut { .. }
             | ExprKind::PoolGet { .. }
             | ExprKind::PoolRemove { .. }
             | ExprKind::PoolLen { .. }
+            | ExprKind::CellNew { .. }
+            | ExprKind::CellGet { .. }
+            | ExprKind::CellSet { .. }
+            | ExprKind::CellReplace { .. }
             | ExprKind::Logical { .. }
             | ExprKind::Call { .. }
             | ExprKind::IndirectCall { .. }
@@ -2922,6 +3104,152 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     Terminator::Call {
                         callee: Callee::Intrinsic(IntrinsicOp::PoolLen),
                         args: vec![pool_op],
+                        dest,
+                        target: next,
+                        cancel: None,
+                    },
+                    span,
+                );
+                self.cur = next;
+            }
+            ExprKind::ScopeMerge {
+                target,
+                lane_local,
+                addr,
+                body,
+            } => {
+                let ir_addr = self.resolve_scope_addr(*addr);
+                let lane_info = self.locals_info[lane_local.0 as usize].clone();
+                let lane = self.bind_local(*lane_local, &lane_info);
+                self.push(InstructionKind::StorageLive(lane), span);
+                let begin_arena_op = self.scope_target_ref_operand(*target, true, span);
+                let body_start = self.new_block(span);
+                self.terminate(
+                    Terminator::Call {
+                        callee: Callee::Intrinsic(IntrinsicOp::ScopeMergeBegin { addr: ir_addr }),
+                        args: vec![begin_arena_op],
+                        dest: Place::local(lane),
+                        target: body_start,
+                        cancel: None,
+                    },
+                    span,
+                );
+                self.cur = body_start;
+                let res_ty = self.ty(e.ty, span);
+                let res_local = self.temp(res_ty);
+                self.enter_frame();
+                if let Some(f) = self.frames.last_mut() {
+                    f.cleanups.push(FrameCleanup::MergeRollback {
+                        target: *target,
+                        lane_local: lane,
+                        addr: ir_addr,
+                    });
+                }
+                self.into(Place::local(res_local), body);
+                self.exit_frame(span);
+                let body_ty = self.closed(body.ty);
+                let is_never = self.mono.types.is_never(body_ty);
+                if !is_never {
+                    let commit_arena_op = self.scope_target_ref_operand(*target, true, span);
+                    let next = self.new_block(span);
+                    self.terminate(
+                        Terminator::Call {
+                            callee: Callee::Intrinsic(IntrinsicOp::ScopeMergeCommit {
+                                addr: ir_addr,
+                            }),
+                            args: vec![
+                                commit_arena_op,
+                                Operand::Move(Place::local(lane)),
+                                Operand::Move(Place::local(res_local)),
+                            ],
+                            dest,
+                            target: next,
+                            cancel: None,
+                        },
+                        span,
+                    );
+                    self.cur = next;
+                    self.push(InstructionKind::StorageDead(lane), span);
+                }
+            }
+            ExprKind::ForClose {
+                iter_local,
+                close_fn,
+                args,
+                scope_addrs,
+                body,
+            } => {
+                let it = self.local(*iter_local);
+                self.enter_frame();
+                if let Some(f) = self.frames.last_mut() {
+                    f.cleanups.push(FrameCleanup::ForClose {
+                        iter_local: it,
+                        close_fn: *close_fn,
+                        args: args.clone(),
+                        scope_addrs: scope_addrs.clone(),
+                    });
+                }
+                self.effect(body);
+                self.exit_frame(span);
+                let unit_ty = self.mono.module.tys.intern(TyKind::Unit);
+                if self.ty(e.ty, span) == unit_ty {
+                    self.assign(dest, Rvalue::Use(Operand::Const(ConstValue::Unit)), span);
+                }
+            }
+            ExprKind::CellNew { value } => {
+                let val_op = self.operand(value);
+                let next = self.new_block(span);
+                self.terminate(
+                    Terminator::Call {
+                        callee: Callee::Intrinsic(IntrinsicOp::CellNew),
+                        args: vec![val_op],
+                        dest,
+                        target: next,
+                        cancel: None,
+                    },
+                    span,
+                );
+                self.cur = next;
+            }
+            ExprKind::CellGet { cell } => {
+                let cell_op = self.operand(cell);
+                let next = self.new_block(span);
+                self.terminate(
+                    Terminator::Call {
+                        callee: Callee::Intrinsic(IntrinsicOp::CellGet),
+                        args: vec![cell_op],
+                        dest,
+                        target: next,
+                        cancel: None,
+                    },
+                    span,
+                );
+                self.cur = next;
+            }
+            ExprKind::CellSet { cell, value } => {
+                let cell_op = self.operand(cell);
+                let val_op = self.operand(value);
+                let next = self.new_block(span);
+                self.terminate(
+                    Terminator::Call {
+                        callee: Callee::Intrinsic(IntrinsicOp::CellSet),
+                        args: vec![cell_op, val_op],
+                        dest,
+                        target: next,
+                        cancel: None,
+                    },
+                    span,
+                );
+                self.cur = next;
+            }
+            ExprKind::CellReplace { cell, value } => {
+                let cell_op = self.operand(cell);
+                let val_op = self.operand(value);
+                let next = self.new_block(span);
+                self.terminate(
+                    Terminator::Call {
+                        callee: Callee::Intrinsic(IntrinsicOp::CellReplace),
+                        args: vec![cell_op, val_op],
                         dest,
                         target: next,
                         cancel: None,
@@ -4113,11 +4441,17 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | ExprKind::ScopeArenaReset { .. }
             | ExprKind::ScopePlace { .. }
             | ExprKind::ScopeTryPlace { .. }
+            | ExprKind::ScopeMerge { .. }
+            | ExprKind::ForClose { .. }
             | ExprKind::PoolNew
             | ExprKind::PoolPut { .. }
             | ExprKind::PoolGet { .. }
             | ExprKind::PoolRemove { .. }
             | ExprKind::PoolLen { .. }
+            | ExprKind::CellNew { .. }
+            | ExprKind::CellGet { .. }
+            | ExprKind::CellSet { .. }
+            | ExprKind::CellReplace { .. }
             | ExprKind::Borrow { .. }
             | ExprKind::AddrOf { .. }
             | ExprKind::PtrCast { .. }
@@ -4867,7 +5201,10 @@ fn build_fn_source_map(
                     }
                 }
             }
-            if matches!(inst.kind, InstructionKind::Drop { .. }) {
+            if matches!(
+                inst.kind,
+                InstructionKind::Drop { .. } | InstructionKind::Abandon { .. }
+            ) {
                 relations.push(SourceRelation::ResourceOp {
                     node: NodeId(inst_start),
                     at,
@@ -5259,6 +5596,10 @@ fn hash_canonical_ty(
                     h.update(&[13]);
                     hash_canonical_ty(types, items, *e, h, next);
                 }
+                OpaqueKind::Cell(e) => {
+                    h.update(&[15]);
+                    hash_canonical_ty(types, items, *e, h, next);
+                }
                 OpaqueKind::PoolKey(scope) => {
                     h.update(&[14]);
                     match scope {
@@ -5569,6 +5910,11 @@ fn format_mono_ty(
             OpaqueKind::ScopeArena(a) => out.push_str(&format!("ScopeArena<{a:?}>")),
             OpaqueKind::Pool(e) => {
                 out.push_str("Pool<");
+                format_mono_ty(types, items, *e, out, depth + 1, max_depth);
+                out.push('>');
+            }
+            OpaqueKind::Cell(e) => {
+                out.push_str("Cell<");
                 format_mono_ty(types, items, *e, out, depth + 1, max_depth);
                 out.push('>');
             }
