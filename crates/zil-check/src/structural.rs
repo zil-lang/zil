@@ -19,23 +19,41 @@ pub(crate) fn check_drop_bindings(module: &Module) -> Result<(), CheckError> {
             continue;
         };
         let def = tys.get_adt(adt).ok_or(fail(i, "unknown resource"))?;
-        if def.kind != AdtKind::Resource || !def.user_drop {
+        let allows_drop = matches!(def.kind, AdtKind::Resource | AdtKind::Record) && def.user_drop;
+        if !allows_drop {
             return Err(fail(i, "cleanup entry of a type without a user drop"));
         }
         if def.type_params != 0 || def.region_params != 0 || f.sig.type_params != 0 {
             return Err(fail(i, "generic cleanup entry"));
         }
-        let desc_of_adt = match f.sig.params.as_slice() {
-            [p] => match tys.get(*p) {
-                Some(TyKind::Desc(payload)) => {
+        let param_ok = match f.sig.params.as_slice() {
+            [p] => match (def.kind, tys.get(*p)) {
+                (AdtKind::Resource, Some(TyKind::Desc(payload))) => {
                     matches!(tys.get(*payload), Some(TyKind::Adt { adt: a, .. }) if *a == adt)
                 }
-                Some(_) | None => false,
+                (
+                    AdtKind::Record,
+                    Some(TyKind::Ref {
+                        mutability: zil_ir::body::Mutability::Exclusive,
+                        pointee,
+                        ..
+                    }),
+                ) => {
+                    matches!(tys.get(*pointee), Some(TyKind::Adt { adt: a, .. }) if *a == adt)
+                }
+                _ => false,
             },
             _ => false,
         };
-        if !desc_of_adt || !matches!(tys.get(f.sig.result), Some(TyKind::Unit)) {
-            return Err(fail(i, "cleanup entry signature is not fn(Desc<R>)"));
+        if !param_ok || !matches!(tys.get(f.sig.result), Some(TyKind::Unit)) {
+            return Err(fail(
+                i,
+                if def.kind == AdtKind::Record {
+                    "cleanup entry signature is not fn(&mut Self)"
+                } else {
+                    "cleanup entry signature is not fn(Desc<R>)"
+                },
+            ));
         }
         if bound.contains(&adt) {
             return Err(fail(i, "resource bound to two cleanup entries"));
@@ -45,7 +63,10 @@ pub(crate) fn check_drop_bindings(module: &Module) -> Result<(), CheckError> {
     for a in 0..tys.adt_count() {
         let adt = AdtId::from_index(a);
         let def = tys.adt(adt);
-        if def.kind == AdtKind::Resource && def.user_drop && !bound.contains(&adt) {
+        if matches!(def.kind, AdtKind::Resource | AdtKind::Record)
+            && def.user_drop
+            && !bound.contains(&adt)
+        {
             return Err(fail(0, "resource with a user drop has no cleanup entry"));
         }
     }

@@ -5,7 +5,7 @@
 //! A place the certificate does not mention is read as the weakest state;
 //! that is sound, never more permissive.
 
-use super::ids::{BlockId, FnId, Local};
+use super::ids::{BlockId, FnId, Local, ScopeId};
 use super::place::Place;
 use super::source_map::OpLocation;
 
@@ -68,11 +68,36 @@ pub struct FlagClaim {
 }
 
 /// Locals `left` and `right` are proven unequal (`left != right`) on every path
-/// reaching this block entry (`zil_scope.md §4.2`).
+/// reaching this block entry (`zil_scope.md §4.2, §4.3`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NeqClaim {
     pub left: Local,
     pub right: Local,
+}
+
+/// Flow-sensitive compile-time scope identity (`zil_scope.md §3.4`, `zil-check.md` B1–B2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ScopeIdentity {
+    /// External scope parameter `@s` from the enclosing function signature.
+    Param(u32),
+    /// Lexical or iteration scope entered via `ScopeEnter(scope)`.
+    Lexical(ScopeId),
+    /// Fresh scope instance created at `loc` (`ScopeArenaNew`, `PoolNew`, or call returning `struct @S` / `Pool`).
+    Instance(OpLocation),
+}
+
+/// `place` owns scope identity `identity` on every path reaching this block entry (`zil_scope.md §3.4`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScopeOwnerClaim {
+    pub place: Place,
+    pub identity: ScopeIdentity,
+}
+
+/// `holder` carries a scope pointer or key bound to `identity` on every path reaching this block entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PtrScopeClaim {
+    pub holder: Local,
+    pub identity: ScopeIdentity,
 }
 
 /// Entry invariant of one block.
@@ -85,6 +110,9 @@ pub struct BlockInvariant {
     pub flags: Vec<FlagClaim>,
     pub loans: Vec<LoanClaim>,
     pub neq: Vec<NeqClaim>,
+    pub scope_owners: Vec<ScopeOwnerClaim>,
+    pub ptr_scopes: Vec<PtrScopeClaim>,
+    pub live_scopes: Vec<ScopeIdentity>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

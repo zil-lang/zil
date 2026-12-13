@@ -71,6 +71,39 @@ pub enum SyncCellKind {
     Usize,
 }
 
+/// Addressing representation of a scope (`zil_scope.md §3.3`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum ScopeAddr {
+    #[default]
+    Native,
+    U32,
+    U16,
+}
+
+impl ScopeAddr {
+    /// Minimum guaranteed base alignment for this addressing mode (`zil_scope.md §3.3`).
+    pub const fn base_align(self) -> Option<usize> {
+        match self {
+            ScopeAddr::Native => None,
+            ScopeAddr::U32 => Some(4096),
+            ScopeAddr::U16 => Some(64),
+        }
+    }
+
+    /// Maximum address window size in bytes for compact scopes (`zil_scope.md §3.3`).
+    pub const fn max_window_bytes(self) -> Option<u64> {
+        match self {
+            ScopeAddr::Native => None,
+            ScopeAddr::U32 => Some(1u64 << 32),
+            ScopeAddr::U16 => Some(1u64 << 16),
+        }
+    }
+
+    pub const fn is_compact(self) -> bool {
+        !matches!(self, ScopeAddr::Native)
+    }
+}
+
 /// Sealed runtime-provided payloads. They are only reachable through the
 /// carrier/descriptor/address forms their protocol permits.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -105,6 +138,18 @@ pub enum OpaqueTy {
         result: TyId,
     },
     SyncCell(SyncCellKind),
+    /// Runtime segmented or compact arena owned by a lexical/iteration scope or `struct @S` (`zil_scope.md §3`).
+    ScopeArena {
+        addr: ScopeAddr,
+    },
+    /// Generational slot pool `Pool<T>` (`zil_scope.md §8.3`).
+    Pool {
+        element: TyId,
+    },
+    /// Generational handle `Key<@p>` bound to a `Pool<T>` scope (`zil_scope.md §8.3`).
+    PoolKey {
+        region: Region,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -130,6 +175,12 @@ pub enum TyKind {
     Ref {
         region: Region,
         mutability: Mutability,
+        pointee: TyId,
+    },
+    /// `T@` / `T@p`: copyable non-null scope pointer (`zil_scope.md §3, §4.1`).
+    ScopePtr {
+        region: Region,
+        addr: ScopeAddr,
         pointee: TyId,
     },
     /// `T^&` / `T~&`: non-null copyable raw pointer (`zil_scope.md §4.4`).
@@ -206,6 +257,8 @@ pub struct AdtDef {
     /// A checked user `SyncDrop`. Partial moves out of such a value are
     /// rejected unless decomposed through a checked protocol.
     pub user_drop: bool,
+    /// `Some(addr)` when declared as `struct @S`, `struct @S: u32`, or `struct @S: u16` (`zil_scope.md §3.1, §3.3`).
+    pub scope_addr: Option<ScopeAddr>,
 }
 
 impl AdtDef {
@@ -398,6 +451,7 @@ impl TyTable {
             | TyKind::Array { .. }
             | TyKind::Slice(_)
             | TyKind::Ref { .. }
+            | TyKind::ScopePtr { .. }
             | TyKind::RawPtr { .. }
             | TyKind::Managed(_)
             | TyKind::Desc(_)
@@ -485,6 +539,7 @@ impl TyTable {
             | TyKind::Array { .. }
             | TyKind::Slice(_)
             | TyKind::Ref { .. }
+            | TyKind::ScopePtr { .. }
             | TyKind::RawPtr { .. }
             | TyKind::Managed(_)
             | TyKind::Desc(_)
@@ -529,6 +584,12 @@ impl TyTable {
         self.subst_lookup(declared, args)
     }
 
+    /// True if `adt` is the built-in `Option<T>` enum (`None` / `Some(T)`).
+    pub fn is_option_adt(&self, adt: AdtId) -> bool {
+        self.get_adt(adt)
+            .is_some_and(|d| d.kind == AdtKind::Enum && d.name == "Option" && d.variants.len() == 2)
+    }
+
     /// Structural ownership class. Unknown or malformed types are `NotValue`
     /// so that every consumer treats them as unusable.
     pub fn class(&self, ty: TyId, env: &ParamEnv) -> ValueClass {
@@ -561,6 +622,7 @@ impl TyTable {
             | TyKind::Int(_)
             | TyKind::Float(_)
             | TyKind::Desc(_)
+            | TyKind::ScopePtr { .. }
             | TyKind::RawPtr { .. }
             | TyKind::FnPtr { .. } => ValueClass::Copy,
             TyKind::Ref {
@@ -591,7 +653,7 @@ impl TyTable {
                     AdtKind::Resource => ValueClass::NotValue,
                     AdtKind::Package => ValueClass::Affine,
                     AdtKind::Record | AdtKind::Enum => {
-                        if def.user_drop {
+                        if def.user_drop || def.scope_addr.is_some() {
                             return ValueClass::Affine;
                         }
                         let mut fields = Vec::new();
@@ -627,8 +689,11 @@ impl TyTable {
             TyKind::Opaque(opaque) => match opaque {
                 OpaqueTy::ForeignHandle
                 | OpaqueTy::CWideString
-                | OpaqueTy::ForeignCallback { .. } => ValueClass::Copy,
-                OpaqueTy::MutexGuard { .. } => ValueClass::Affine,
+                | OpaqueTy::ForeignCallback { .. }
+                | OpaqueTy::PoolKey { .. } => ValueClass::Copy,
+                OpaqueTy::MutexGuard { .. }
+                | OpaqueTy::ScopeArena { .. }
+                | OpaqueTy::Pool { .. } => ValueClass::Affine,
                 OpaqueTy::ByteBuffer
                 | OpaqueTy::CVoid
                 | OpaqueTy::OwnedStore { .. }
@@ -669,6 +734,7 @@ impl TyTable {
             | TyKind::Float(_)
             | TyKind::FnPtr { .. }
             | TyKind::Desc(_)
+            | TyKind::ScopePtr { .. }
             | TyKind::RawPtr { .. }
             | TyKind::Ref { .. } => false,
             TyKind::Managed(_)
@@ -699,6 +765,7 @@ impl TyTable {
                     AdtKind::Package | AdtKind::Resource => true,
                     AdtKind::Record | AdtKind::Enum => {
                         def.user_drop
+                            || def.scope_addr.is_some()
                             || def.variants.iter().enumerate().any(|(v, variant)| {
                                 (0..variant.fields.len()).any(|f| {
                                     match self.field_ty(
@@ -715,7 +782,8 @@ impl TyTable {
                     }
                 },
             },
-            TyKind::Opaque(OpaqueTy::SyncCell(_)) => false,
+            TyKind::Opaque(OpaqueTy::SyncCell(_) | OpaqueTy::PoolKey { .. }) => false,
+            TyKind::Opaque(OpaqueTy::ScopeArena { .. } | OpaqueTy::Pool { .. }) => true,
             TyKind::Param(_) | TyKind::Opaque(_) => self.class(ty, env) != ValueClass::Copy,
         };
         visiting.pop();
@@ -750,7 +818,8 @@ impl TyTable {
             TyKind::OwnedDyn { context, .. } => {
                 context.is_some_and(|c| self.holds_address_in(c, visiting))
             }
-            TyKind::Ref { .. } | TyKind::Desc(_) => true,
+            TyKind::Ref { .. } | TyKind::ScopePtr { .. } | TyKind::Desc(_) => true,
+            TyKind::Opaque(OpaqueTy::PoolKey { .. }) => true,
             TyKind::Opaque(o) => match opaque_contents(o) {
                 Some(parts) => parts.iter().any(|t| self.holds_address_in(*t, visiting)),
                 None => true,
@@ -842,7 +911,10 @@ impl TyTable {
                 mutability: Mutability::Exclusive,
                 pointee,
                 ..
-            } => self.holds_address(*pointee) || self.may_store_address_in(*pointee, visiting),
+            }
+            | TyKind::ScopePtr { pointee, .. } => {
+                self.holds_address(*pointee) || self.may_store_address_in(*pointee, visiting)
+            }
             TyKind::Ref {
                 mutability: Mutability::Shared,
                 pointee,
@@ -903,6 +975,7 @@ impl TyTable {
             | TyKind::Never
             | TyKind::Int(_)
             | TyKind::Float(_)
+            | TyKind::ScopePtr { .. }
             | TyKind::RawPtr { .. }
             | TyKind::FnPtr { .. } => false,
             TyKind::Ref {
@@ -982,6 +1055,11 @@ impl TyTable {
                 region: Region::Param(r),
                 pointee,
                 ..
+            }
+            | TyKind::ScopePtr {
+                region: Region::Param(r),
+                pointee,
+                ..
             } => {
                 if !out.contains(r) {
                     out.push(*r);
@@ -989,6 +1067,7 @@ impl TyTable {
                 self.collect_regions_in(*pointee, out, visiting);
             }
             TyKind::Ref { pointee, .. }
+            | TyKind::ScopePtr { pointee, .. }
             | TyKind::RawPtr { pointee, .. }
             | TyKind::Array {
                 element: pointee, ..
@@ -1038,6 +1117,9 @@ impl TyTable {
                 if let OpaqueTy::MutexGuard {
                     region: Region::Param(r),
                     ..
+                }
+                | OpaqueTy::PoolKey {
+                    region: Region::Param(r),
                 } = o
                     && !out.contains(r)
                 {
@@ -1126,7 +1208,8 @@ impl TyTable {
                 resolve_region(*region) == Region::Static
                     || self.walk_has_unannotated_ref(*pointee, type_env, region_env, visiting)
             }
-            TyKind::RawPtr { pointee, .. }
+            TyKind::ScopePtr { pointee, .. }
+            | TyKind::RawPtr { pointee, .. }
             | TyKind::Array {
                 element: pointee, ..
             }
@@ -1253,6 +1336,18 @@ impl TyTable {
                 },
             ) => ma == mb && self.same_erased_region(*pa, *pb),
             (
+                TyKind::ScopePtr {
+                    addr: aa,
+                    pointee: pa,
+                    ..
+                },
+                TyKind::ScopePtr {
+                    addr: ab,
+                    pointee: pb,
+                    ..
+                },
+            ) => aa == ab && self.same_erased_region(*pa, *pb),
+            (
                 TyKind::RawPtr {
                     write: wa,
                     pointee: pa,
@@ -1330,6 +1425,18 @@ impl TyTable {
                 TyKind::Opaque(OpaqueTy::MutexGuard { payload: pb, .. }),
             ) => self.same_erased_region(*pa, *pb),
             (
+                TyKind::Opaque(OpaqueTy::ScopeArena { addr: aa }),
+                TyKind::Opaque(OpaqueTy::ScopeArena { addr: ab }),
+            ) => aa == ab,
+            (
+                TyKind::Opaque(OpaqueTy::Pool { element: ea }),
+                TyKind::Opaque(OpaqueTy::Pool { element: eb }),
+            ) => self.same_erased_region(*ea, *eb),
+            (
+                TyKind::Opaque(OpaqueTy::PoolKey { .. }),
+                TyKind::Opaque(OpaqueTy::PoolKey { .. }),
+            ) => true,
+            (
                 TyKind::Opaque(OpaqueTy::Task {
                     result: ra,
                     context: ca,
@@ -1396,6 +1503,21 @@ impl TyTable {
                 }
                 None
             }
+            TyKind::ScopePtr { addr, pointee, .. } => {
+                for (i, k) in self.kinds.iter().enumerate() {
+                    if let TyKind::ScopePtr {
+                        addr: a,
+                        pointee: p,
+                        ..
+                    } = k
+                        && *a == *addr
+                        && self.same_erased_region(*p, *pointee)
+                    {
+                        return Some(TyId::from_index(i));
+                    }
+                }
+                None
+            }
             TyKind::RawPtr { write, pointee } => {
                 for (i, k) in self.kinds.iter().enumerate() {
                     if let TyKind::RawPtr {
@@ -1440,6 +1562,14 @@ impl TyTable {
                             .zip(&want.tys)
                             .all(|(x, y)| self.same_erased_region(*x, *y))
                     {
+                        return Some(TyId::from_index(i));
+                    }
+                }
+                None
+            }
+            TyKind::Opaque(OpaqueTy::PoolKey { .. }) => {
+                for (i, k) in self.kinds.iter().enumerate() {
+                    if matches!(k, TyKind::Opaque(OpaqueTy::PoolKey { .. })) {
                         return Some(TyId::from_index(i));
                     }
                 }
@@ -1519,6 +1649,15 @@ pub fn map_kind(
             mutability,
             pointee: ty(pointee),
         },
+        TyKind::ScopePtr {
+            region: r,
+            addr,
+            pointee,
+        } => TyKind::ScopePtr {
+            region: region(r),
+            addr,
+            pointee: ty(pointee),
+        },
         TyKind::RawPtr { write, pointee } => TyKind::RawPtr {
             write,
             pointee: ty(pointee),
@@ -1539,6 +1678,11 @@ pub fn map_kind(
             OpaqueTy::CWideString => OpaqueTy::CWideString,
             OpaqueTy::CVoid => OpaqueTy::CVoid,
             OpaqueTy::SyncCell(k) => OpaqueTy::SyncCell(k),
+            OpaqueTy::ScopeArena { addr } => OpaqueTy::ScopeArena { addr },
+            OpaqueTy::Pool { element } => OpaqueTy::Pool {
+                element: ty(element),
+            },
+            OpaqueTy::PoolKey { region: r } => OpaqueTy::PoolKey { region: region(r) },
             OpaqueTy::OwnedStore { element } => OpaqueTy::OwnedStore {
                 element: ty(element),
             },
@@ -1577,8 +1721,10 @@ fn opaque_contents(o: &OpaqueTy) -> Option<Vec<TyId>> {
         | OpaqueTy::ForeignHandle
         | OpaqueTy::CVoid
         | OpaqueTy::ForeignCallback { .. }
-        | OpaqueTy::SyncCell(_) => Some(Vec::new()),
-        OpaqueTy::OwnedStore { element } => Some(vec![*element]),
+        | OpaqueTy::SyncCell(_)
+        | OpaqueTy::ScopeArena { .. }
+        | OpaqueTy::PoolKey { .. } => Some(Vec::new()),
+        OpaqueTy::OwnedStore { element } | OpaqueTy::Pool { element } => Some(vec![*element]),
         OpaqueTy::Mutex { payload } | OpaqueTy::MutexGuard { payload, .. } => Some(vec![*payload]),
         OpaqueTy::Registration { environment } | OpaqueTy::AsyncRegistration { environment } => {
             Some(vec![*environment])

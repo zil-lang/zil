@@ -216,7 +216,7 @@ fn place_cleanup_uninit(
             let adt = *adt;
             let args = *args;
             let def = tys.adt(adt);
-            if def.user_drop {
+            if def.user_drop || def.scope_addr.is_some() {
                 return false;
             }
             let variant = if def.variants.len() == 1 {
@@ -266,6 +266,7 @@ fn place_cleanup_uninit(
         | TyKind::Slice(_)
         | TyKind::Ref { .. }
         | TyKind::RawPtr { .. }
+        | TyKind::ScopePtr { .. }
         | TyKind::FnPtr { .. }
         | TyKind::Closure { .. }
         | TyKind::Dyn { .. }
@@ -323,7 +324,7 @@ fn collect_live_cleanup_places(
             let adt = *adt;
             let args = *args;
             let def = tys.adt(adt);
-            if def.user_drop {
+            if def.user_drop || def.scope_addr.is_some() {
                 out.push(place.clone());
                 return;
             }
@@ -372,6 +373,7 @@ fn collect_live_cleanup_places(
         | TyKind::Slice(_)
         | TyKind::Ref { .. }
         | TyKind::RawPtr { .. }
+        | TyKind::ScopePtr { .. }
         | TyKind::FnPtr { .. }
         | TyKind::Closure { .. }
         | TyKind::Dyn { .. }
@@ -471,7 +473,7 @@ fn collect_conditional_cleanup_places(
         TyKind::Adt { adt, args } => {
             let (is_flat_product, field_tys) = {
                 let def = tys.adt(adt);
-                if def.user_drop || def.variants.len() != 1 {
+                if def.user_drop || def.scope_addr.is_some() || def.variants.len() != 1 {
                     (false, Vec::new())
                 } else {
                     let variant = zil_ir::body::VariantIdx(0);
@@ -526,6 +528,7 @@ fn collect_conditional_cleanup_places(
         | TyKind::Slice(_)
         | TyKind::Ref { .. }
         | TyKind::RawPtr { .. }
+        | TyKind::ScopePtr { .. }
         | TyKind::FnPtr { .. }
         | TyKind::Closure { .. }
         | TyKind::Dyn { .. }

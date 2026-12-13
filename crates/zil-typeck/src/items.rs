@@ -8,11 +8,43 @@
 use crate::ModuleInput;
 use crate::diag;
 use crate::thir::{FnRef, ForeignRef};
-use crate::ty::{AdtRef, OpaqueKind, TraitRef, Ty, TyData, Types};
+use crate::ty::{AdtRef, OpaqueKind, ScopeAddrSpec, TraitRef, Ty, TyData, Types};
 use std::collections::{HashMap, HashSet};
 use zil_base::{Diagnostic, Span};
-use zil_ir::body::{AdtKind, ClosureKind, FloatTy, IntTy};
+use zil_ir::body::{AdtKind, ClosureKind, FloatTy, IntTy, ScopeAddr};
 use zil_syntax::ast;
+
+/// Context describing what bare `@` (and `self` inside a `struct @S`) binds to
+/// while resolving type expressions.
+#[derive(Clone, Copy, Debug)]
+pub struct BareScopeDefault {
+    pub scope: Option<u32>,
+    pub addr: ScopeAddrSpec,
+}
+
+/// Optional local-scope lookup passed from expression type-checking when
+/// resolving type annotations like `Node@blk` or `Node@g`.
+#[derive(Clone, Debug)]
+pub struct LocalScopeBinding {
+    pub name: String,
+    pub region: Option<u32>,
+    pub addr: ScopeAddrSpec,
+}
+
+/// Synthetic final field name appended to every `struct @S` ADT to hold its
+/// backing `OpaqueKind::ScopeArena(addr)` slot storage.
+pub const SCOPE_ARENA_FIELD_NAME: &str = "__scope_arena";
+
+/// Prelude `AdtRef` for `struct AllocError<T> { pub value: T }`.
+pub const ALLOC_ERROR_ADT: AdtRef = AdtRef(9);
+
+pub fn ast_scope_addr_to_ir(addr: ast::ScopeAddr) -> ScopeAddr {
+    match addr {
+        ast::ScopeAddr::Native => ScopeAddr::Native,
+        ast::ScopeAddr::U32 => ScopeAddr::U32,
+        ast::ScopeAddr::U16 => ScopeAddr::U16,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ModIdx(pub u32);
@@ -139,6 +171,12 @@ pub struct FnDecl<'a> {
     pub role: FnRoleSpec,
     pub resume_mode: zil_ir::body::ResumeMode,
     pub state_contracts: Vec<zil_ir::body::StateContractClause>,
+    /// Unique result-only scope parameter (`fn ring() -> Node@`, `fn chain<@r>(n: i32) -> Node@r?`),
+    /// which becomes the default placement scope for the function body (`zil_scope.md §6.2`).
+    pub result_scope_param: Option<u32>,
+    /// Scope parameter indices that require a hidden `&mut ScopeArena` argument because
+    /// the function (or a callee it invokes) places slots into them.
+    pub placing_scope_params: Vec<u32>,
     pub ast: &'a ast::Function,
 }
 
@@ -195,6 +233,12 @@ pub struct AdtDecl {
     pub variants: Vec<VariantDecl>,
     pub methods: Vec<InlineMethodDecl>,
     pub user_drop: bool,
+    /// `Some(addr)` when declared as a scope-owning `struct @S` / `struct @S: u32` / `struct @S: u16`.
+    pub scope_addr: Option<ScopeAddr>,
+    /// `true` when an ordinary struct/enum carries an implicit scope parameter due to bare `T@` fields.
+    pub implicit_scope_param: bool,
+    /// Explicit minimum alignment from `#[align(N)]` (validated power of two).
+    pub min_align: Option<u32>,
 }
 
 impl AdtDecl {
@@ -207,6 +251,33 @@ impl AdtDecl {
 
     pub fn method_named(&self, name: &str) -> Option<&InlineMethodDecl> {
         self.methods.iter().find(|m| m.name == name)
+    }
+
+    #[allow(dead_code)]
+    pub fn has_scope_arena(&self) -> bool {
+        self.scope_addr.is_some()
+    }
+
+    /// Number of user-visible fields on `variant` (excludes the synthetic `__scope_arena` field).
+    pub fn user_field_count(&self, variant: u32) -> usize {
+        let total = self.variants[variant as usize].fields.len();
+        if self.scope_addr.is_some() && variant == 0 && total > 0 {
+            total - 1
+        } else {
+            total
+        }
+    }
+
+    /// Field index of the synthetic `__scope_arena` field on a `struct @S`.
+    #[allow(dead_code)]
+    pub fn scope_arena_field_idx(&self) -> Option<u32> {
+        if self.scope_addr.is_some() && !self.variants.is_empty() {
+            let n = self.variants[0].fields.len();
+            if n > 0 {
+                return Some((n - 1) as u32);
+            }
+        }
+        None
     }
 }
 
@@ -237,6 +308,8 @@ pub struct Items<'a> {
     pub trait_impls: Vec<TraitImplDecl>,
     pub inherent_impls: Vec<InherentImplDecl>,
     pub adt_kinds: Vec<AdtKind>,
+    pub adt_scope_addrs: Vec<Option<ScopeAddr>>,
+    pub adt_implicit_scope: Vec<bool>,
     pub consts: Vec<ConstDeclInfo<'a>>,
 }
 
@@ -367,6 +440,7 @@ impl<'a> Items<'a> {
             }
             TyData::Slice(_) | TyData::SelfParam => false,
             TyData::Ref { mutable, .. } => !mutable,
+            TyData::ScopePtr { .. } => true,
             TyData::RawPtr { .. } => true,
             TyData::Desc(_) | TyData::FnPtr { .. } => true,
             TyData::Closure { .. }
@@ -374,7 +448,11 @@ impl<'a> Items<'a> {
             | TyData::Dyn { .. }
             | TyData::OwnedDyn { .. } => false,
             TyData::Managed(_) => false,
-            TyData::Opaque(OpaqueKind::ForeignHandle | OpaqueKind::ForeignCallback { .. }) => true,
+            TyData::Opaque(
+                OpaqueKind::ForeignHandle
+                | OpaqueKind::ForeignCallback { .. }
+                | OpaqueKind::PoolKey(_),
+            ) => true,
             TyData::Opaque(
                 OpaqueKind::ByteBuffer
                 | OpaqueKind::CVoid
@@ -384,7 +462,9 @@ impl<'a> Items<'a> {
                 | OpaqueKind::Task { .. }
                 | OpaqueKind::Registration(_)
                 | OpaqueKind::AsyncRegistration(_)
-                | OpaqueKind::SyncCell(_),
+                | OpaqueKind::SyncCell(_)
+                | OpaqueKind::ScopeArena(_)
+                | OpaqueKind::Pool(_),
             ) => false,
             TyData::ErrorUnion { ok, err } => {
                 self.is_copy_depth(ok, env_generics, types, depth + 1)
@@ -393,6 +473,9 @@ impl<'a> Items<'a> {
             TyData::Param(i) => env_generics.get(i as usize).is_some_and(|g| g.copy),
             TyData::Adt { adt, args, .. } => {
                 let decl = self.adt(adt);
+                if decl.scope_addr.is_some() || decl.user_drop {
+                    return false;
+                }
                 match decl.kind {
                     AdtKind::Record | AdtKind::Enum => {
                         let fields: Vec<Ty> = decl
@@ -709,6 +792,7 @@ impl<'a> Items<'a> {
                 | TyData::Slice(_)
                 | TyData::Adt { .. }
                 | TyData::RawPtr { .. }
+                | TyData::ScopePtr { .. }
                 | TyData::Managed(_)
                 | TyData::Desc(_)
                 | TyData::Opaque(_)
@@ -844,12 +928,22 @@ impl<'a> Items<'a> {
                     name,
                 })
             }
-            TyData::Adt { adt, args, regions } => {
+            TyData::Adt {
+                adt,
+                args,
+                regions,
+                scope_addrs,
+            } => {
                 let args = args
                     .into_iter()
                     .map(|a| self.normalize_ty_depth(a, env_generics, types, depth + 1))
                     .collect();
-                types.intern(TyData::Adt { adt, args, regions })
+                types.intern(TyData::Adt {
+                    adt,
+                    args,
+                    regions,
+                    scope_addrs,
+                })
             }
             TyData::Tuple(items) => {
                 let items = items
@@ -878,6 +972,18 @@ impl<'a> Items<'a> {
                     pointee,
                 })
             }
+            TyData::ScopePtr {
+                scope,
+                addr,
+                pointee,
+            } => {
+                let pointee = self.normalize_ty_depth(pointee, env_generics, types, depth + 1);
+                types.intern(TyData::ScopePtr {
+                    scope,
+                    addr,
+                    pointee,
+                })
+            }
             TyData::RawPtr { write, pointee } => {
                 let pointee = self.normalize_ty_depth(pointee, env_generics, types, depth + 1);
                 types.intern(TyData::RawPtr { write, pointee })
@@ -901,6 +1007,10 @@ impl<'a> Items<'a> {
             TyData::Opaque(OpaqueKind::MutexGuard(elem)) => {
                 let elem = self.normalize_ty_depth(elem, env_generics, types, depth + 1);
                 types.intern(TyData::Opaque(OpaqueKind::MutexGuard(elem)))
+            }
+            TyData::Opaque(OpaqueKind::Pool(elem)) => {
+                let elem = self.normalize_ty_depth(elem, env_generics, types, depth + 1);
+                types.intern(TyData::Opaque(OpaqueKind::Pool(elem)))
             }
             TyData::Opaque(OpaqueKind::Task { result, context }) => {
                 let result = self.normalize_ty_depth(result, env_generics, types, depth + 1);
@@ -931,7 +1041,9 @@ impl<'a> Items<'a> {
                 OpaqueKind::ByteBuffer
                 | OpaqueKind::ForeignHandle
                 | OpaqueKind::CVoid
-                | OpaqueKind::SyncCell(_),
+                | OpaqueKind::SyncCell(_)
+                | OpaqueKind::ScopeArena(_)
+                | OpaqueKind::PoolKey(_),
             ) => ty,
             TyData::Union(items) => {
                 let items = items
@@ -1072,6 +1184,12 @@ fn match_template(template: Ty, concrete: Ty, types: &Types, bindings: &mut [Opt
                 ..
             },
         ) => m1 == m2 && match_template(*p1, *p2, types, bindings),
+        (TyData::ScopePtr { pointee: p1, .. }, TyData::ScopePtr { pointee: p2, .. }) => {
+            match_template(*p1, *p2, types, bindings)
+        }
+        (TyData::Opaque(OpaqueKind::Pool(e1)), TyData::Opaque(OpaqueKind::Pool(e2))) => {
+            match_template(*e1, *e2, types, bindings)
+        }
         (TyData::Tuple(xs), TyData::Tuple(ys)) => {
             xs.len() == ys.len()
                 && xs
@@ -1190,6 +1308,8 @@ pub fn collect_program<'a>(
         trait_impls: Vec::new(),
         inherent_impls: Vec::new(),
         adt_kinds: Vec::new(),
+        adt_scope_addrs: Vec::new(),
+        adt_implicit_scope: Vec::new(),
         consts: Vec::new(),
     };
     for (i, inp) in inputs.iter().enumerate() {
@@ -1210,6 +1330,8 @@ pub fn collect_program<'a>(
     // Built-in prelude ADTs:
     //   AdtRef(0): `enum Option<T> { None, Some(T) }`
     //   AdtRef(1): `enum DynCreateError { Allocation }`
+    //   ...
+    //   AdtRef(9): `struct AllocError<T> { pub value: T }`
     let option_adt = AdtRef(0);
     items.adt_kinds.push(AdtKind::Enum);
     let option_t = types.intern(TyData::Param(0));
@@ -1238,6 +1360,9 @@ pub fn collect_program<'a>(
         module: ModIdx(0),
         methods: Vec::new(),
         user_drop: false,
+        scope_addr: None,
+        implicit_scope_param: false,
+        min_align: None,
     });
     let dyn_create_error_adt = AdtRef(1);
     items.adt_kinds.push(AdtKind::Enum);
@@ -1254,6 +1379,9 @@ pub fn collect_program<'a>(
         module: ModIdx(0),
         methods: Vec::new(),
         user_drop: false,
+        scope_addr: None,
+        implicit_scope_param: false,
+        min_align: None,
     });
     let poll_adt = AdtRef(2);
     items.adt_kinds.push(AdtKind::Enum);
@@ -1282,6 +1410,9 @@ pub fn collect_program<'a>(
         module: ModIdx(0),
         methods: Vec::new(),
         user_drop: false,
+        scope_addr: None,
+        implicit_scope_param: false,
+        min_align: None,
     });
     let task_create_error_adt = AdtRef(3);
     items.adt_kinds.push(AdtKind::Enum);
@@ -1298,6 +1429,9 @@ pub fn collect_program<'a>(
         module: ModIdx(0),
         methods: Vec::new(),
         user_drop: false,
+        scope_addr: None,
+        implicit_scope_param: false,
+        min_align: None,
     });
     let task_poll_error_adt = AdtRef(4);
     items.adt_kinds.push(AdtKind::Enum);
@@ -1326,6 +1460,9 @@ pub fn collect_program<'a>(
         module: ModIdx(0),
         methods: Vec::new(),
         user_drop: false,
+        scope_addr: None,
+        implicit_scope_param: false,
+        min_align: None,
     });
     let mutex_create_error_adt = AdtRef(5);
     items.adt_kinds.push(AdtKind::Enum);
@@ -1342,12 +1479,11 @@ pub fn collect_program<'a>(
         module: ModIdx(0),
         methods: Vec::new(),
         user_drop: false,
+        scope_addr: None,
+        implicit_scope_param: false,
+        min_align: None,
     });
-    let task_create_error_ty = types.intern(TyData::Adt {
-        adt: task_create_error_adt,
-        args: Vec::new(),
-        regions: Vec::new(),
-    });
+    let task_create_error_ty = types.intern_adt(task_create_error_adt, Vec::new(), Vec::new());
     let task_create_owned_failure_adt = AdtRef(6);
     items.adt_kinds.push(AdtKind::Package);
     items.adts.push(AdtDecl {
@@ -1376,6 +1512,9 @@ pub fn collect_program<'a>(
         module: ModIdx(0),
         methods: Vec::new(),
         user_drop: false,
+        scope_addr: None,
+        implicit_scope_param: false,
+        min_align: None,
     });
     let ts_r1 = types.intern(TyData::Param(1));
     let ts_r2 = types.intern(TyData::Param(2));
@@ -1419,6 +1558,9 @@ pub fn collect_program<'a>(
         module: ModIdx(0),
         methods: Vec::new(),
         user_drop: false,
+        scope_addr: None,
+        implicit_scope_param: false,
+        min_align: None,
     });
     let memory_order_adt = AdtRef(8);
     items.adt_kinds.push(AdtKind::Enum);
@@ -1457,7 +1599,38 @@ pub fn collect_program<'a>(
         module: ModIdx(0),
         methods: Vec::new(),
         user_drop: false,
+        scope_addr: None,
+        implicit_scope_param: false,
+        min_align: None,
     });
+    let alloc_error_adt = ALLOC_ERROR_ADT;
+    items.adt_kinds.push(AdtKind::Record);
+    items.adts.push(AdtDecl {
+        name: "AllocError".to_string(),
+        kind: AdtKind::Record,
+        generics: vec!["T".to_string()],
+        region_params: 0,
+        variants: vec![VariantDecl {
+            name: "AllocError".to_string(),
+            shape: VariantShape::Record,
+            fields: vec![FieldDecl {
+                name: "value".to_string(),
+                ty: option_t,
+                default: None,
+                public: true,
+            }],
+        }],
+        module: ModIdx(0),
+        methods: Vec::new(),
+        user_drop: false,
+        scope_addr: None,
+        implicit_scope_param: false,
+        min_align: None,
+    });
+    items.adt_scope_addrs.resize(items.adt_kinds.len(), None);
+    items
+        .adt_implicit_scope
+        .resize(items.adt_kinds.len(), false);
 
     // Pass 1: top-level names, ADT kinds and module imports.
     let mut adt_asts: Vec<(ModIdx, AdtAst<'a>)> = Vec::new();
@@ -1505,7 +1678,11 @@ pub fn collect_program<'a>(
                         ast::AggregateKind::Resource => AdtKind::Resource,
                     };
                     items.adt_kinds.push(kind);
-                    adt_asts.push((mid, AdtAst::Aggregate(a, item.span)));
+                    items
+                        .adt_scope_addrs
+                        .push(a.scope_addr.map(ast_scope_addr_to_ir));
+                    items.adt_implicit_scope.push(false);
+                    adt_asts.push((mid, AdtAst::Aggregate(a, &item.attributes, item.span)));
                     (
                         &a.name,
                         ItemRef::Adt(AdtRef(items.adt_kinds.len() as u32 - 1)),
@@ -1513,7 +1690,9 @@ pub fn collect_program<'a>(
                 }
                 ast::ItemKind::Enum(e) => {
                     items.adt_kinds.push(AdtKind::Enum);
-                    adt_asts.push((mid, AdtAst::Enum(e, item.span)));
+                    items.adt_scope_addrs.push(None);
+                    items.adt_implicit_scope.push(false);
+                    adt_asts.push((mid, AdtAst::Enum(e, &item.attributes, item.span)));
                     (
                         &e.name,
                         ItemRef::Adt(AdtRef(items.adt_kinds.len() as u32 - 1)),
@@ -1637,6 +1816,64 @@ pub fn collect_program<'a>(
             .names
             .entry("MemoryOrder".to_string())
             .or_insert(ItemRef::Adt(memory_order_adt));
+        items.modules[m_i]
+            .names
+            .entry("AllocError".to_string())
+            .or_insert(ItemRef::Adt(alloc_error_adt));
+    }
+
+    // Pass 1a-scope: fixed-point detection of ordinary structs/enums carrying an
+    // implicit scope parameter (`struct Node { next: Node@? }` -> `Node<@r>`, `zil_scope.md §3.1`).
+    {
+        let prelude_count = items.adts.len();
+        loop {
+            let mut changed = false;
+            for (idx, &(mid, item)) in adt_asts.iter().enumerate() {
+                let adt_idx = prelude_count + idx;
+                if items.adt_scope_addrs[adt_idx].is_some() || items.adt_implicit_scope[adt_idx] {
+                    continue;
+                }
+                let needs = match item {
+                    AdtAst::Aggregate(a, _, _) => a.fields.iter().any(|f| {
+                        type_ast_needs_implicit_scope(
+                            &f.ty,
+                            mid,
+                            &items.modules,
+                            &items.mod_by_path,
+                            &items.adt_implicit_scope,
+                        )
+                    }),
+                    AdtAst::Enum(e, _, _) => e.variants.iter().any(|v| match &v.fields {
+                        ast::VariantFields::Unit => false,
+                        ast::VariantFields::Tuple(fs) => fs.iter().any(|f| {
+                            type_ast_needs_implicit_scope(
+                                &f.ty,
+                                mid,
+                                &items.modules,
+                                &items.mod_by_path,
+                                &items.adt_implicit_scope,
+                            )
+                        }),
+                        ast::VariantFields::Record(fs) => fs.iter().any(|f| {
+                            type_ast_needs_implicit_scope(
+                                &f.ty,
+                                mid,
+                                &items.modules,
+                                &items.mod_by_path,
+                                &items.adt_implicit_scope,
+                            )
+                        }),
+                    }),
+                };
+                if needs {
+                    items.adt_implicit_scope[adt_idx] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
     }
 
     // Pass 1a: evaluate integer const items for fixed array lengths `[T; N]`.
@@ -1694,7 +1931,7 @@ pub fn collect_program<'a>(
                 .filter(|g| g.kind == ast::GenericParamKind::Scope)
                 .map(|g| g.name.clone())
                 .collect();
-            match resolve_type_with_lifetimes(
+            match resolve_type_full(
                 val_ast,
                 mid,
                 &gen_names,
@@ -1702,8 +1939,11 @@ pub fn collect_program<'a>(
                 &items.modules,
                 &items.mod_by_path,
                 &items.adt_kinds,
+                &items.adt_implicit_scope,
                 None,
                 None,
+                None,
+                &[],
                 types,
             ) {
                 Ok(ty) => {
@@ -1753,7 +1993,7 @@ pub fn collect_program<'a>(
     let mut agg_field_asts: Vec<(AdtRef, &'a ast::Aggregate)> = Vec::new();
     for (mid, item) in adt_asts {
         let adt_ref = AdtRef(items.adts.len() as u32);
-        if let AdtAst::Aggregate(agg, _) = item {
+        if let AdtAst::Aggregate(agg, _, _) = item {
             agg_field_asts.push((adt_ref, agg));
             if !agg.methods.is_empty() {
                 adt_method_asts.push((mid, adt_ref, agg));
@@ -1761,10 +2001,12 @@ pub fn collect_program<'a>(
         }
         let decl = collect_adt(
             mid,
+            adt_ref,
             item,
             &items.modules,
             &items.mod_by_path,
             &items.adt_kinds,
+            &items.adt_implicit_scope,
             types,
             diags,
         );
@@ -1779,6 +2021,7 @@ pub fn collect_program<'a>(
             &items.modules,
             &items.mod_by_path,
             &items.adt_kinds,
+            &items.adt_implicit_scope,
             &items.adts,
             types,
             diags,
@@ -1816,6 +2059,7 @@ pub fn collect_program<'a>(
         collect_impl(mid, imp, span, &mut items, types, diags);
     }
     check_trait_impl_supertraits(&items, types, diags);
+    compute_fn_placing_scopes(&mut items, types);
     items
 }
 
@@ -2609,8 +2853,37 @@ fn collect_trait<'a>(
 
 #[derive(Clone, Copy)]
 enum AdtAst<'a> {
-    Aggregate(&'a ast::Aggregate, Span),
-    Enum(&'a ast::EnumDecl, Span),
+    Aggregate(&'a ast::Aggregate, &'a [ast::Attribute], Span),
+    Enum(&'a ast::EnumDecl, &'a [ast::Attribute], Span),
+}
+
+fn parse_align_attr(
+    attrs: &[ast::Attribute],
+    mid: ModIdx,
+    modules: &[ModuleScope],
+    mod_by_path: &HashMap<String, ModIdx>,
+    diags: &mut Vec<Diagnostic>,
+) -> Option<u32> {
+    let mut out = None;
+    for attr in attrs {
+        if attr.path.as_slice() == ["align"] {
+            let valid = attr
+                .arguments
+                .first()
+                .and_then(|e| eval_const_u32(e, mid, modules, mod_by_path))
+                .filter(|&n| n > 0 && n.is_power_of_two());
+            if let Some(n) = valid {
+                out = Some(out.map_or(n, |prev: u32| prev.max(n)));
+            } else {
+                diags.push(diag::error(
+                    "E-ATTR-ALIGN",
+                    attr.span,
+                    "`#[align(N)]` requires a positive power-of-two byte alignment",
+                ));
+            }
+        }
+    }
+    out
 }
 
 fn promote_to_managed(ty: Ty, types: &mut Types) -> Option<Ty> {
@@ -2632,6 +2905,7 @@ fn promote_to_managed(ty: Ty, types: &mut Types) -> Option<Ty> {
         | TyData::Array { .. }
         | TyData::Slice(_)
         | TyData::Ref { .. }
+        | TyData::ScopePtr { .. }
         | TyData::RawPtr { .. }
         | TyData::Opaque(_)
         | TyData::ErrorUnion { .. }
@@ -2676,31 +2950,61 @@ fn promote_carrier_or_error_ok(ty: Ty, types: &mut Types) -> Option<Ty> {
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_adt(
     mid: ModIdx,
+    adt_ref: AdtRef,
     item: AdtAst<'_>,
     modules: &[ModuleScope],
     mod_by_path: &HashMap<String, ModIdx>,
     adt_kinds: &[AdtKind],
+    adt_implicit_scope: &[bool],
     types: &mut Types,
     diags: &mut Vec<Diagnostic>,
 ) -> AdtDecl {
-    let (name, kind, generics, span) = match item {
-        AdtAst::Aggregate(a, span) => {
+    let (name, kind, generics, attrs, scope_addr, span) = match item {
+        AdtAst::Aggregate(a, attrs, span) => {
             let kind = match a.kind {
                 ast::AggregateKind::Struct => AdtKind::Record,
                 ast::AggregateKind::Package => AdtKind::Package,
                 ast::AggregateKind::Resource => AdtKind::Resource,
             };
-            (&a.name, kind, &a.generics, span)
+            (
+                &a.name,
+                kind,
+                &a.generics,
+                attrs,
+                a.scope_addr.map(ast_scope_addr_to_ir),
+                span,
+            )
         }
-        AdtAst::Enum(e, span) => (&e.name, AdtKind::Enum, &e.generics, span),
+        AdtAst::Enum(e, attrs, span) => (&e.name, AdtKind::Enum, &e.generics, attrs, None, span),
     };
-    let (generic_info, lifetimes) =
+    let min_align = parse_align_attr(attrs, mid, modules, mod_by_path, diags);
+    let (generic_info, mut lifetimes) =
         type_generics(mid, generics, modules, mod_by_path, adt_kinds, types, diags);
+    let implicit_scope_param = adt_implicit_scope
+        .get(adt_ref.0 as usize)
+        .copied()
+        .unwrap_or(false);
+    let bare_scope = if let Some(addr) = scope_addr {
+        Some(BareScopeDefault {
+            scope: None,
+            addr: ScopeAddrSpec::Concrete(addr),
+        })
+    } else if implicit_scope_param {
+        let r_idx = lifetimes.len() as u32;
+        lifetimes.push("__implicit_scope".to_string());
+        Some(BareScopeDefault {
+            scope: Some(r_idx),
+            addr: ScopeAddrSpec::Param(r_idx),
+        })
+    } else {
+        None
+    };
     let scope: Vec<String> = generic_info.iter().map(|g| g.name.clone()).collect();
     let mut resolve = |t: &ast::TypeRef, diags: &mut Vec<Diagnostic>, types: &mut Types| {
-        resolve_type_with_lifetimes(
+        resolve_type_full(
             t,
             mid,
             &scope,
@@ -2708,8 +3012,11 @@ fn collect_adt(
             modules,
             mod_by_path,
             adt_kinds,
+            adt_implicit_scope,
             None,
             None,
+            bare_scope,
+            &[],
             types,
         )
         .unwrap_or_else(|d| {
@@ -2777,12 +3084,26 @@ fn collect_adt(
             out
         };
     let variants = match item {
-        AdtAst::Aggregate(a, _) => vec![VariantDecl {
-            name: a.name.clone(),
-            shape: VariantShape::Record,
-            fields: fields_of(&a.fields, kind, diags, types, &mut resolve),
-        }],
-        AdtAst::Enum(e, _) => {
+        AdtAst::Aggregate(a, _, _) => {
+            let mut fields = fields_of(&a.fields, kind, diags, types, &mut resolve);
+            if let Some(addr) = scope_addr {
+                let arena_ty = types.intern(TyData::Opaque(OpaqueKind::ScopeArena(
+                    ScopeAddrSpec::Concrete(addr),
+                )));
+                fields.push(FieldDecl {
+                    name: SCOPE_ARENA_FIELD_NAME.to_string(),
+                    ty: arena_ty,
+                    default: None,
+                    public: false,
+                });
+            }
+            vec![VariantDecl {
+                name: a.name.clone(),
+                shape: VariantShape::Record,
+                fields,
+            }]
+        }
+        AdtAst::Enum(e, _, _) => {
             let mut vs: Vec<VariantDecl> = Vec::new();
             for v in &e.variants {
                 if vs.iter().any(|o| o.name == v.name) {
@@ -2845,6 +3166,9 @@ fn collect_adt(
         variants,
         methods: Vec::new(),
         user_drop: false,
+        scope_addr,
+        implicit_scope_param,
+        min_align,
     }
 }
 
@@ -2856,7 +3180,7 @@ fn collect_adt_methods<'a>(
     types: &mut Types,
     diags: &mut Vec<Diagnostic>,
 ) {
-    let (host_generics, host_lifetimes) = type_generics(
+    let (host_generics, mut host_lifetimes) = type_generics(
         mid,
         &agg.generics,
         &items.modules,
@@ -2865,18 +3189,40 @@ fn collect_adt_methods<'a>(
         types,
         diags,
     );
+    let host_scope_addr = items.adts[adt_ref.0 as usize].scope_addr;
+    let host_implicit_scope = items.adts[adt_ref.0 as usize].implicit_scope_param;
+    if host_implicit_scope {
+        host_lifetimes.push("__implicit_scope".to_string());
+    }
     let host_generic_count = host_generics.len();
     let host_args: Vec<Ty> = (0..host_generic_count)
         .map(|i| types.intern(TyData::Param(i as u32)))
         .collect();
     let host_regions: Vec<Option<u32>> =
         (0..host_lifetimes.len()).map(|i| Some(i as u32)).collect();
-    let self_ty = types.intern(TyData::Adt {
-        adt: adt_ref,
-        args: host_args,
-        regions: host_regions,
-    });
+    let host_scope_addrs: Vec<ScopeAddrSpec> = if host_implicit_scope {
+        (0..host_lifetimes.len())
+            .map(|i| ScopeAddrSpec::Param(i as u32))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let self_ty = types.intern_adt_scoped(adt_ref, host_args, host_regions, host_scope_addrs);
     let adt_name = items.adts[adt_ref.0 as usize].name.clone();
+    let host_bare_scope = if let Some(addr) = host_scope_addr {
+        Some(BareScopeDefault {
+            scope: None,
+            addr: ScopeAddrSpec::Concrete(addr),
+        })
+    } else if host_implicit_scope {
+        let r_idx = (host_lifetimes.len() - 1) as u32;
+        Some(BareScopeDefault {
+            scope: Some(r_idx),
+            addr: ScopeAddrSpec::Param(r_idx),
+        })
+    } else {
+        None
+    };
     for member in &agg.methods {
         match &member.kind {
             ast::ItemKind::Function(f) => {
@@ -2914,12 +3260,31 @@ fn collect_adt_methods<'a>(
                 combined_generics.extend(method_generics);
                 let mut combined_lifetimes = host_lifetimes.clone();
                 combined_lifetimes.extend(method_lifetimes);
+                let mut bare_scope = host_bare_scope;
+                let mut implicit_result_scope: Option<u32> = None;
+                if bare_scope.is_none()
+                    && fn_sig_needs_implicit_scope(
+                        f,
+                        mid,
+                        &items.modules,
+                        &items.mod_by_path,
+                        &items.adt_implicit_scope,
+                    )
+                {
+                    let r_idx = combined_lifetimes.len() as u32;
+                    combined_lifetimes.push("__result_scope".to_string());
+                    bare_scope = Some(BareScopeDefault {
+                        scope: Some(r_idx),
+                        addr: ScopeAddrSpec::Param(r_idx),
+                    });
+                    implicit_result_scope = Some(r_idx);
+                }
                 let combined_scope: Vec<String> =
                     combined_generics.iter().map(|g| g.name.clone()).collect();
                 let fn_ref = FnRef(items.fns.len() as u32);
                 let mut params = Vec::with_capacity(f.params.len());
                 for p in &f.params {
-                    let ty = resolve_type_with_lifetimes(
+                    let ty = resolve_type_full(
                         &p.ty,
                         mid,
                         &combined_scope,
@@ -2927,8 +3292,11 @@ fn collect_adt_methods<'a>(
                         &items.modules,
                         &items.mod_by_path,
                         &items.adt_kinds,
+                        &items.adt_implicit_scope,
                         Some(self_ty),
                         Some(fn_ref),
+                        bare_scope,
+                        &[],
                         types,
                     )
                     .unwrap_or_else(|d| {
@@ -2942,7 +3310,7 @@ fn collect_adt_methods<'a>(
                     });
                 }
                 let result = match &f.return_type {
-                    Some(t) => resolve_type_with_lifetimes(
+                    Some(t) => resolve_type_full(
                         t,
                         mid,
                         &combined_scope,
@@ -2950,8 +3318,11 @@ fn collect_adt_methods<'a>(
                         &items.modules,
                         &items.mod_by_path,
                         &items.adt_kinds,
+                        &items.adt_implicit_scope,
                         Some(self_ty),
                         Some(fn_ref),
+                        bare_scope,
+                        &[],
                         types,
                     )
                     .unwrap_or_else(|d| {
@@ -2972,6 +3343,8 @@ fn collect_adt_methods<'a>(
                     &mut state_contracts,
                     diags,
                 );
+                let result_scope_param =
+                    detect_result_scope_param(&params, result, implicit_result_scope, types);
                 items.fns.push(FnDecl {
                     module: mid,
                     name: format!("{adt_name}::{}", f.name),
@@ -2983,6 +3356,8 @@ fn collect_adt_methods<'a>(
                     role: FnRoleSpec::Normal,
                     resume_mode: zil_ir::body::ResumeMode::Local,
                     state_contracts,
+                    result_scope_param,
+                    placing_scope_params: Vec::new(),
                     ast: f,
                 });
                 items.adts[adt_ref.0 as usize]
@@ -3086,6 +3461,7 @@ fn protocol_state_domain<'a>(
         | TyData::Slice(_)
         | TyData::Ref { .. }
         | TyData::RawPtr { .. }
+        | TyData::ScopePtr { .. }
         | TyData::Managed(_)
         | TyData::Desc(_)
         | TyData::ErrorUnion { .. }
@@ -3522,11 +3898,16 @@ fn parse_fn_contracts(
 /// shared borrows observe a stable address.
 pub(crate) fn is_stable_addr(ty: Ty, types: &Types, adts: &[AdtDecl]) -> bool {
     match types.data(ty) {
-        TyData::Opaque(OpaqueKind::ByteBuffer | OpaqueKind::OwnedStore(_)) => true,
+        TyData::Opaque(
+            OpaqueKind::ByteBuffer | OpaqueKind::OwnedStore(_) | OpaqueKind::ScopeArena(_),
+        ) => true,
         TyData::OwnedDyn { .. } => true,
         TyData::Managed(inner) | TyData::Desc(inner) => is_stable_addr(*inner, types, adts),
         TyData::Adt { adt, .. } => {
             if let Some(decl) = adts.get(adt.0 as usize) {
+                if decl.scope_addr.is_some() {
+                    return true;
+                }
                 let name = decl.name.as_str();
                 name == "String"
                     || name.ends_with(".String")
@@ -3550,6 +3931,7 @@ pub(crate) fn is_stable_addr(ty: Ty, types: &Types, adts: &[AdtDecl]) -> bool {
         | TyData::Array { .. }
         | TyData::Slice(_)
         | TyData::Ref { .. }
+        | TyData::ScopePtr { .. }
         | TyData::RawPtr { .. }
         | TyData::ErrorUnion { .. }
         | TyData::Union(_)
@@ -3867,11 +4249,12 @@ fn collect_fn<'a>(
     modules: &[ModuleScope],
     mod_by_path: &HashMap<String, ModIdx>,
     adt_kinds: &[AdtKind],
+    adt_implicit_scope: &[bool],
     adts: &[AdtDecl],
     types: &mut Types,
     diags: &mut Vec<Diagnostic>,
 ) -> FnDecl<'a> {
-    let (mut generics, region_params) = type_generics(
+    let (mut generics, mut region_params) = type_generics(
         mid,
         &f.generics,
         modules,
@@ -3880,6 +4263,17 @@ fn collect_fn<'a>(
         types,
         diags,
     );
+    let mut bare_scope = None;
+    let mut implicit_result_scope = None;
+    if fn_sig_needs_implicit_scope(f, mid, modules, mod_by_path, adt_implicit_scope) {
+        let r_idx = region_params.len() as u32;
+        region_params.push("__result_scope".to_string());
+        bare_scope = Some(BareScopeDefault {
+            scope: Some(r_idx),
+            addr: ScopeAddrSpec::Param(r_idx),
+        });
+        implicit_result_scope = Some(r_idx);
+    }
     let scope: Vec<String> = generics.iter().map(|g| g.name.clone()).collect();
     if !f.where_clause.is_empty() {
         let _ = apply_where_clause(
@@ -3897,7 +4291,7 @@ fn collect_fn<'a>(
     }
     let mut params = Vec::new();
     for p in &f.params {
-        let raw_ty = resolve_type_with_lifetimes(
+        let raw_ty = resolve_type_full(
             &p.ty,
             mid,
             &scope,
@@ -3905,8 +4299,11 @@ fn collect_fn<'a>(
             modules,
             mod_by_path,
             adt_kinds,
+            adt_implicit_scope,
             None,
             None,
+            bare_scope,
+            &[],
             types,
         )
         .unwrap_or_else(|d| {
@@ -3947,7 +4344,7 @@ fn collect_fn<'a>(
         diags,
     );
     let raw_result = match &f.return_type {
-        Some(t) => resolve_type_with_lifetimes(
+        Some(t) => resolve_type_full(
             t,
             mid,
             &scope,
@@ -3955,8 +4352,11 @@ fn collect_fn<'a>(
             modules,
             mod_by_path,
             adt_kinds,
+            adt_implicit_scope,
             None,
             Some(fn_ref),
+            bare_scope,
+            &[],
             types,
         )
         .unwrap_or_else(|d| {
@@ -3980,6 +4380,8 @@ fn collect_fn<'a>(
             }
         }
     };
+    let result_scope_param =
+        detect_result_scope_param(&params, result, implicit_result_scope, types);
     FnDecl {
         module: mid,
         name: qualify(&modules[mid.0 as usize].path, &f.name),
@@ -3991,6 +4393,8 @@ fn collect_fn<'a>(
         role: FnRoleSpec::Normal,
         resume_mode,
         state_contracts,
+        result_scope_param,
+        placing_scope_params: Vec::new(),
         ast: f,
     }
 }
@@ -4025,7 +4429,10 @@ fn is_c_abi_pod_pointee(ty: Ty, types: &Types, adts: &[AdtDecl], seen: &mut Vec<
     if let TyData::Array { element, .. } = *types.data(ty) {
         return is_c_abi_pod_pointee(element, types, adts, seen);
     }
-    if let TyData::Adt { adt, args, regions } = types.data(ty) {
+    if let TyData::Adt {
+        adt, args, regions, ..
+    } = types.data(ty)
+    {
         if !args.is_empty() || !regions.is_empty() {
             return false;
         }
@@ -4337,12 +4744,17 @@ fn collect_impl<'a>(
         return;
     }
     let target_adt = match items.modules[mid.0 as usize].names.get(&path[0]) {
-        Some(ItemRef::Adt(adt)) if items.adts[adt.0 as usize].kind == AdtKind::Resource => {
+        Some(ItemRef::Adt(adt))
+            if matches!(
+                items.adts[adt.0 as usize].kind,
+                AdtKind::Resource | AdtKind::Record
+            ) =>
+        {
             if !items.adts[adt.0 as usize].generics.is_empty() {
                 diags.push(diag::error(
                     diag::DROP_BINDING,
                     imp.target.span,
-                    "`impl Drop` target resource cannot be generic",
+                    "`impl Drop` target type cannot be generic",
                 ));
                 return;
             }
@@ -4360,7 +4772,7 @@ fn collect_impl<'a>(
             diags.push(diag::error(
                 diag::DROP_BINDING,
                 imp.target.span,
-                "`impl Drop` is only allowed for a local `resource` type",
+                "`impl Drop` is only allowed for a local `struct` or `resource` type",
             ));
             return;
         }
@@ -4376,11 +4788,16 @@ fn collect_impl<'a>(
         ));
         return;
     }
+    let is_record = items.adts[target_adt.0 as usize].kind == AdtKind::Record;
     let [member] = imp.members.as_slice() else {
         diags.push(diag::error(
             diag::DROP_SIGNATURE,
             span,
-            "`impl Drop` must contain exactly `fn drop(self: Self)`",
+            if is_record {
+                "`impl Drop` must contain exactly `fn drop(self~)`"
+            } else {
+                "`impl Drop` must contain exactly `fn drop(self: Self)`"
+            },
         ));
         return;
     };
@@ -4388,7 +4805,7 @@ fn collect_impl<'a>(
         diags.push(diag::error(
             diag::DROP_SIGNATURE,
             member.span,
-            "`impl Drop` may only contain `fn drop(self: Self)`",
+            "`impl Drop` may only contain `fn drop(...)`",
         ));
         return;
     };
@@ -4401,26 +4818,45 @@ fn collect_impl<'a>(
         diags.push(diag::error(
             diag::DROP_SIGNATURE,
             f.span,
-            "`impl Drop` entry must be `fn drop(self: Self)`",
+            if is_record {
+                "`impl Drop` entry must be `fn drop(self~)`"
+            } else {
+                "`impl Drop` entry must be `fn drop(self: Self)`"
+            },
         ));
         return;
     }
-    let payload_ty = types.intern(TyData::Adt {
-        adt: target_adt,
-        args: Vec::new(),
-        regions: Vec::new(),
-    });
-    let self_desc = types.intern(TyData::Desc(payload_ty));
+    let payload_ty = types.intern_adt(target_adt, Vec::new(), Vec::new());
+    let expected_self = if is_record {
+        types.intern(TyData::Ref {
+            region: None,
+            mutable: true,
+            pointee: payload_ty,
+        })
+    } else {
+        types.intern(TyData::Desc(payload_ty))
+    };
+    let self_subst_ty = if is_record { payload_ty } else { expected_self };
+    let bare_scope = items.adts[target_adt.0 as usize]
+        .scope_addr
+        .map(|addr| BareScopeDefault {
+            scope: None,
+            addr: ScopeAddrSpec::Concrete(addr),
+        });
     let p = &f.params[0];
-    let p_ty = resolve_type_in(
+    let p_ty = resolve_type_full(
         &p.ty,
         mid,
+        &[],
         &[],
         &items.modules,
         &items.mod_by_path,
         &items.adt_kinds,
-        Some(self_desc),
+        &items.adt_implicit_scope,
+        Some(self_subst_ty),
         None,
+        bare_scope,
+        &[],
         types,
     )
     .unwrap_or_else(|d| {
@@ -4428,15 +4864,19 @@ fn collect_impl<'a>(
         types.error()
     });
     let ret_ty = match &f.return_type {
-        Some(t) => resolve_type_in(
+        Some(t) => resolve_type_full(
             t,
             mid,
+            &[],
             &[],
             &items.modules,
             &items.mod_by_path,
             &items.adt_kinds,
-            Some(self_desc),
+            &items.adt_implicit_scope,
+            Some(self_subst_ty),
             None,
+            bare_scope,
+            &[],
             types,
         )
         .unwrap_or_else(|d| {
@@ -4447,13 +4887,17 @@ fn collect_impl<'a>(
     };
     if p.name != "self"
         || p.give
-        || p_ty != self_desc
+        || p_ty != expected_self
         || !matches!(types.data(ret_ty), TyData::Unit)
     {
         diags.push(diag::error(
             diag::DROP_SIGNATURE,
             f.span,
-            "`impl Drop` entry must be `fn drop(self: Self)` returning unit",
+            if is_record {
+                "`impl Drop` entry for a `struct` must be `fn drop(self~)` returning unit"
+            } else {
+                "`impl Drop` entry must be `fn drop(self: Self)` returning unit"
+            },
         ));
         return;
     }
@@ -4466,14 +4910,16 @@ fn collect_impl<'a>(
         region_params: Vec::new(),
         params: vec![ParamInfo {
             name: p.name.clone(),
-            ty: self_desc,
+            ty: expected_self,
             span: p.span,
         }],
         result: types.unit(),
-        self_ty: Some(self_desc),
+        self_ty: Some(self_subst_ty),
         role: FnRoleSpec::Drop(target_adt),
         resume_mode: zil_ir::body::ResumeMode::Local,
         state_contracts: Vec::new(),
+        result_scope_param: None,
+        placing_scope_params: Vec::new(),
         ast: f,
     });
 }
@@ -4496,6 +4942,7 @@ fn inherent_target_adt(ty: Ty, types: &Types) -> Option<AdtRef> {
             | TyData::ArrayConst { .. }
             | TyData::Slice(_)
             | TyData::Ref { .. }
+            | TyData::ScopePtr { .. }
             | TyData::RawPtr { .. }
             | TyData::Managed(_)
             | TyData::Desc(_)
@@ -4527,6 +4974,7 @@ fn inherent_target_adt(ty: Ty, types: &Types) -> Option<AdtRef> {
         | TyData::ArrayConst { .. }
         | TyData::Slice(_)
         | TyData::Ref { .. }
+        | TyData::ScopePtr { .. }
         | TyData::RawPtr { .. }
         | TyData::Managed(_)
         | TyData::Opaque(_)
@@ -4565,6 +5013,7 @@ fn inherent_targets_overlap(a: Ty, b: Ty, types: &Types) -> bool {
         | TyData::ArrayConst { .. }
         | TyData::Slice(_)
         | TyData::Ref { .. }
+        | TyData::ScopePtr { .. }
         | TyData::RawPtr { .. }
         | TyData::Managed(_)
         | TyData::Opaque(_)
@@ -4597,6 +5046,7 @@ fn inherent_targets_overlap(a: Ty, b: Ty, types: &Types) -> bool {
         | TyData::ArrayConst { .. }
         | TyData::Slice(_)
         | TyData::Ref { .. }
+        | TyData::ScopePtr { .. }
         | TyData::RawPtr { .. }
         | TyData::Managed(_)
         | TyData::Opaque(_)
@@ -4657,6 +5107,7 @@ fn inherent_target_label(ty: Ty, items: &Items<'_>, types: &Types) -> String {
         | TyData::Slice(_)
         | TyData::Ref { .. }
         | TyData::RawPtr { .. }
+        | TyData::ScopePtr { .. }
         | TyData::Managed(_)
         | TyData::Opaque(_)
         | TyData::ErrorUnion { .. }
@@ -4797,7 +5248,7 @@ fn collect_inherent_impl<'a>(
             }
         }
     }
-    let target = resolve_type_with_lifetimes(
+    let target = resolve_type_full(
         &imp.target,
         mid,
         &scope,
@@ -4805,8 +5256,11 @@ fn collect_inherent_impl<'a>(
         &items.modules,
         &items.mod_by_path,
         &items.adt_kinds,
+        &items.adt_implicit_scope,
         None,
         None,
+        None,
+        &[],
         types,
     )
     .unwrap_or_else(|d| {
@@ -4830,6 +5284,7 @@ fn collect_inherent_impl<'a>(
         | TyData::ArrayConst { .. }
         | TyData::Slice(_)
         | TyData::Ref { .. }
+        | TyData::ScopePtr { .. }
         | TyData::RawPtr { .. }
         | TyData::Managed(_)
         | TyData::Opaque(_)
@@ -4853,6 +5308,36 @@ fn collect_inherent_impl<'a>(
     }
     let target_label = inherent_target_label(target, items, types);
     let target_adt = inherent_target_adt(target, types);
+    let mut impl_lifetimes = impl_lifetimes;
+    let mut target = target;
+    let host_bare_scope = if let Some(adt) = target_adt {
+        let decl = &items.adts[adt.0 as usize];
+        if let Some(addr) = decl.scope_addr {
+            Some(BareScopeDefault {
+                scope: None,
+                addr: ScopeAddrSpec::Concrete(addr),
+            })
+        } else if decl.implicit_scope_param {
+            let r_idx = impl_lifetimes.len() as u32;
+            impl_lifetimes.push("__implicit_scope".to_string());
+            if let TyData::Adt { adt: a, args, .. } = types.data(target).clone() {
+                target = types.intern_adt_scoped(
+                    a,
+                    args,
+                    vec![Some(r_idx)],
+                    vec![ScopeAddrSpec::Param(r_idx)],
+                );
+            }
+            Some(BareScopeDefault {
+                scope: Some(r_idx),
+                addr: ScopeAddrSpec::Param(r_idx),
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let impl_generic_count = impl_generics.len();
     let mut methods: Vec<InherentMethodDecl> = Vec::new();
     for m in &imp.members {
@@ -4926,6 +5411,25 @@ fn collect_inherent_impl<'a>(
                 combined_generics.extend(method_generics);
                 let mut combined_lifetimes = impl_lifetimes.clone();
                 combined_lifetimes.extend(method_lifetimes);
+                let mut bare_scope = host_bare_scope;
+                let mut implicit_result_scope: Option<u32> = None;
+                if bare_scope.is_none()
+                    && fn_sig_needs_implicit_scope(
+                        f,
+                        mid,
+                        &items.modules,
+                        &items.mod_by_path,
+                        &items.adt_implicit_scope,
+                    )
+                {
+                    let r_idx = combined_lifetimes.len() as u32;
+                    combined_lifetimes.push("__result_scope".to_string());
+                    bare_scope = Some(BareScopeDefault {
+                        scope: Some(r_idx),
+                        addr: ScopeAddrSpec::Param(r_idx),
+                    });
+                    implicit_result_scope = Some(r_idx);
+                }
                 let combined_scope: Vec<String> =
                     combined_generics.iter().map(|g| g.name.clone()).collect();
                 let fn_ref = FnRef(items.fns.len() as u32);
@@ -4933,7 +5437,7 @@ fn collect_inherent_impl<'a>(
                 if f.params.first().map(|p| p.name.as_str()) != Some("self")
                     && let Some(recv_p) = &imp.receiver_default
                 {
-                    let recv_ty = resolve_type_with_lifetimes(
+                    let recv_ty = resolve_type_full(
                         &recv_p.ty,
                         mid,
                         &combined_scope,
@@ -4941,8 +5445,11 @@ fn collect_inherent_impl<'a>(
                         &items.modules,
                         &items.mod_by_path,
                         &items.adt_kinds,
+                        &items.adt_implicit_scope,
                         Some(target),
                         Some(fn_ref),
+                        bare_scope,
+                        &[],
                         types,
                     )
                     .unwrap_or_else(|d| {
@@ -4956,7 +5463,7 @@ fn collect_inherent_impl<'a>(
                     });
                 }
                 for p in &f.params {
-                    let ty = resolve_type_with_lifetimes(
+                    let ty = resolve_type_full(
                         &p.ty,
                         mid,
                         &combined_scope,
@@ -4964,8 +5471,11 @@ fn collect_inherent_impl<'a>(
                         &items.modules,
                         &items.mod_by_path,
                         &items.adt_kinds,
+                        &items.adt_implicit_scope,
                         Some(target),
                         Some(fn_ref),
+                        bare_scope,
+                        &[],
                         types,
                     )
                     .unwrap_or_else(|d| {
@@ -4979,7 +5489,7 @@ fn collect_inherent_impl<'a>(
                     });
                 }
                 let raw_result = match &f.return_type {
-                    Some(t) => resolve_type_with_lifetimes(
+                    Some(t) => resolve_type_full(
                         t,
                         mid,
                         &combined_scope,
@@ -4987,8 +5497,11 @@ fn collect_inherent_impl<'a>(
                         &items.modules,
                         &items.mod_by_path,
                         &items.adt_kinds,
+                        &items.adt_implicit_scope,
                         Some(target),
                         Some(fn_ref),
+                        bare_scope,
+                        &[],
                         types,
                     )
                     .unwrap_or_else(|d| {
@@ -5024,6 +5537,8 @@ fn collect_inherent_impl<'a>(
                     &mut state_contracts,
                     diags,
                 );
+                let result_scope_param =
+                    detect_result_scope_param(&params, result, implicit_result_scope, types);
                 items.fns.push(FnDecl {
                     module: mid,
                     name: format!("{target_label}::{}", f.name),
@@ -5035,6 +5550,8 @@ fn collect_inherent_impl<'a>(
                     role: FnRoleSpec::Normal,
                     resume_mode: zil_ir::body::ResumeMode::Local,
                     state_contracts,
+                    result_scope_param,
+                    placing_scope_params: Vec::new(),
                     ast: f,
                 });
                 methods.push(InherentMethodDecl {
@@ -5326,6 +5843,8 @@ fn collect_trait_impl<'a>(
                     role: FnRoleSpec::Normal,
                     resume_mode: zil_ir::body::ResumeMode::Local,
                     state_contracts,
+                    result_scope_param: None,
+                    placing_scope_params: Vec::new(),
                     ast: f,
                 });
                 methods.push((f.name.clone(), fn_ref));
@@ -5421,6 +5940,8 @@ fn collect_trait_impl<'a>(
             role: FnRoleSpec::Normal,
             resume_mode: zil_ir::body::ResumeMode::Local,
             state_contracts,
+            result_scope_param: None,
+            placing_scope_params: Vec::new(),
             ast: default_f,
         });
         methods.push((mname, fn_ref));
@@ -5460,7 +5981,7 @@ pub fn resolve_type_with_self(
     items: &Items<'_>,
     types: &mut Types,
 ) -> Result<Ty, Diagnostic> {
-    resolve_type_with_lifetimes(
+    resolve_type_full(
         t,
         from,
         generics,
@@ -5468,8 +5989,42 @@ pub fn resolve_type_with_self(
         &items.modules,
         &items.mod_by_path,
         &items.adt_kinds,
+        &items.adt_implicit_scope,
         self_ty,
         None,
+        None,
+        &[],
+        types,
+    )
+}
+
+/// Resolves a written type inside a function body with knowledge of the active
+/// bare-scope default and local scope bindings (`blk`, `struct @S` locals, etc.).
+#[allow(clippy::result_large_err, clippy::too_many_arguments)]
+pub fn resolve_type_in_body(
+    t: &ast::TypeRef,
+    from: ModIdx,
+    generics: &[String],
+    lifetimes: &[String],
+    self_ty: Option<Ty>,
+    bare_scope: Option<BareScopeDefault>,
+    local_scopes: &[LocalScopeBinding],
+    items: &Items<'_>,
+    types: &mut Types,
+) -> Result<Ty, Diagnostic> {
+    resolve_type_full(
+        t,
+        from,
+        generics,
+        lifetimes,
+        &items.modules,
+        &items.mod_by_path,
+        &items.adt_kinds,
+        &items.adt_implicit_scope,
+        self_ty,
+        None,
+        bare_scope,
+        local_scopes,
         types,
     )
 }
@@ -5486,7 +6041,7 @@ fn resolve_type_in(
     owner_fn: Option<FnRef>,
     types: &mut Types,
 ) -> Result<Ty, Diagnostic> {
-    resolve_type_with_lifetimes(
+    resolve_type_full(
         t,
         from,
         generics,
@@ -5494,8 +6049,11 @@ fn resolve_type_in(
         modules,
         mod_by_path,
         adt_kinds,
+        &[],
         self_ty,
         owner_fn,
+        None,
+        &[],
         types,
     )
 }
@@ -5534,12 +6092,22 @@ fn qualify_self_assoc(
                 name,
             })
         }
-        TyData::Adt { adt, args, regions } => {
+        TyData::Adt {
+            adt,
+            args,
+            regions,
+            scope_addrs,
+        } => {
             let args = args
                 .into_iter()
                 .map(|a| qualify_self_assoc(a, self_ty, trait_ref, local_assoc_types, types))
                 .collect();
-            types.intern(TyData::Adt { adt, args, regions })
+            types.intern(TyData::Adt {
+                adt,
+                args,
+                regions,
+                scope_addrs,
+            })
         }
         TyData::Tuple(items) => {
             let items = items
@@ -5569,6 +6137,18 @@ fn qualify_self_assoc(
             types.intern(TyData::Ref {
                 region,
                 mutable,
+                pointee,
+            })
+        }
+        TyData::ScopePtr {
+            scope,
+            addr,
+            pointee,
+        } => {
+            let pointee = qualify_self_assoc(pointee, self_ty, trait_ref, local_assoc_types, types);
+            types.intern(TyData::ScopePtr {
+                scope,
+                addr,
                 pointee,
             })
         }
@@ -5637,6 +6217,75 @@ fn resolve_type_with_lifetimes(
     owner_fn: Option<FnRef>,
     types: &mut Types,
 ) -> Result<Ty, Diagnostic> {
+    resolve_type_full(
+        t,
+        from,
+        generics,
+        lifetimes,
+        modules,
+        mod_by_path,
+        adt_kinds,
+        &[],
+        self_ty,
+        owner_fn,
+        None,
+        &[],
+        types,
+    )
+}
+
+#[allow(clippy::result_large_err, clippy::too_many_arguments)]
+fn resolve_type_full(
+    t: &ast::TypeRef,
+    from: ModIdx,
+    generics: &[String],
+    lifetimes: &[String],
+    modules: &[ModuleScope],
+    mod_by_path: &HashMap<String, ModIdx>,
+    adt_kinds: &[AdtKind],
+    adt_implicit_scope: &[bool],
+    self_ty: Option<Ty>,
+    owner_fn: Option<FnRef>,
+    bare_scope: Option<BareScopeDefault>,
+    local_scopes: &[LocalScopeBinding],
+    types: &mut Types,
+) -> Result<Ty, Diagnostic> {
+    macro_rules! rec {
+        ($ty_ast:expr) => {
+            resolve_type_full(
+                $ty_ast,
+                from,
+                generics,
+                lifetimes,
+                modules,
+                mod_by_path,
+                adt_kinds,
+                adt_implicit_scope,
+                self_ty,
+                None,
+                bare_scope,
+                local_scopes,
+                types,
+            )
+        };
+        ($ty_ast:expr, $bs:expr) => {
+            resolve_type_full(
+                $ty_ast,
+                from,
+                generics,
+                lifetimes,
+                modules,
+                mod_by_path,
+                adt_kinds,
+                adt_implicit_scope,
+                self_ty,
+                None,
+                $bs,
+                local_scopes,
+                types,
+            )
+        };
+    }
     match &t.kind {
         ast::TypeKind::Named { path, args } => {
             if let [base, assoc] = path.as_slice()
@@ -5711,6 +6360,45 @@ fn resolve_type_with_lifetimes(
                     let inner = types.intern(TyData::Opaque(OpaqueKind::ByteBuffer));
                     return Ok(types.intern(TyData::Desc(inner)));
                 }
+                if name == "Pool" && lookup_item_in(modules, mod_by_path, from, path).is_none() {
+                    let [ast::GenericArg::Type(elem)] = args.as_slice() else {
+                        return Err(diag::error(
+                            diag::TYPE_ARGUMENT,
+                            t.span,
+                            "`Pool<T>` takes one type argument",
+                        ));
+                    };
+                    let elem = rec!(elem)?;
+                    return Ok(types.intern(TyData::Opaque(OpaqueKind::Pool(elem))));
+                }
+                if name == "Key" && lookup_item_in(modules, mod_by_path, from, path).is_none() {
+                    let region = match args.as_slice() {
+                        [ast::GenericArg::Scope(scope_ref)] => {
+                            scope_ref.as_single_name().and_then(|s| {
+                                lifetimes
+                                    .iter()
+                                    .rposition(|l| l == s)
+                                    .map(|i| i as u32)
+                                    .or_else(|| {
+                                        local_scopes
+                                            .iter()
+                                            .rev()
+                                            .find(|ls| ls.name == s)
+                                            .and_then(|ls| ls.region)
+                                    })
+                            })
+                        }
+                        [] => bare_scope.and_then(|b| b.scope),
+                        _ => {
+                            return Err(diag::error(
+                                diag::TYPE_ARGUMENT,
+                                t.span,
+                                "`Key<@p>` takes one scope argument (e.g. `Key<@p>` or `Key<@self.live>`)",
+                            ));
+                        }
+                    };
+                    return Ok(types.intern(TyData::Opaque(OpaqueKind::PoolKey(region))));
+                }
                 if name == "Store" || name == "Vec" {
                     let [ast::GenericArg::Type(elem)] = args.as_slice() else {
                         return Err(diag::error(
@@ -5719,18 +6407,7 @@ fn resolve_type_with_lifetimes(
                             format!("`{name}<T>` takes one type argument"),
                         ));
                     };
-                    let elem = resolve_type_with_lifetimes(
-                        elem,
-                        from,
-                        generics,
-                        lifetimes,
-                        modules,
-                        mod_by_path,
-                        adt_kinds,
-                        self_ty,
-                        None,
-                        types,
-                    )?;
+                    let elem = rec!(elem)?;
                     let inner = types.intern(TyData::Opaque(OpaqueKind::OwnedStore(elem)));
                     return Ok(types.intern(TyData::Desc(inner)));
                 }
@@ -5753,18 +6430,7 @@ fn resolve_type_with_lifetimes(
                             ));
                         }
                     };
-                    let inner = resolve_type_with_lifetimes(
-                        inner_ast,
-                        from,
-                        generics,
-                        lifetimes,
-                        modules,
-                        mod_by_path,
-                        adt_kinds,
-                        self_ty,
-                        None,
-                        types,
-                    )?;
+                    let inner = rec!(inner_ast)?;
                     let TyData::Dyn {
                         trait_ref: tr,
                         trait_args,
@@ -5779,18 +6445,7 @@ fn resolve_type_with_lifetimes(
                         ));
                     };
                     let context = match ctx_ast {
-                        Some(c_ast) => Some(resolve_type_with_lifetimes(
-                            c_ast,
-                            from,
-                            generics,
-                            lifetimes,
-                            modules,
-                            mod_by_path,
-                            adt_kinds,
-                            self_ty,
-                            None,
-                            types,
-                        )?),
+                        Some(c_ast) => Some(rec!(c_ast)?),
                         None => None,
                     };
                     return Ok(types.intern(TyData::OwnedDyn {
@@ -5807,18 +6462,7 @@ fn resolve_type_with_lifetimes(
                 ) {
                     let (elem_ast, ctx_ty) = match (name.as_str(), args.as_slice()) {
                         ("Task", [ast::GenericArg::Type(r), ast::GenericArg::Type(ctx)]) => {
-                            let c = resolve_type_with_lifetimes(
-                                ctx,
-                                from,
-                                generics,
-                                lifetimes,
-                                modules,
-                                mod_by_path,
-                                adt_kinds,
-                                self_ty,
-                                None,
-                                types,
-                            )?;
+                            let c = rec!(ctx)?;
                             (r, Some(c))
                         }
                         (_, [ast::GenericArg::Type(elem)]) => (elem, None),
@@ -5830,18 +6474,7 @@ fn resolve_type_with_lifetimes(
                             ));
                         }
                     };
-                    let elem = resolve_type_with_lifetimes(
-                        elem_ast,
-                        from,
-                        generics,
-                        lifetimes,
-                        modules,
-                        mod_by_path,
-                        adt_kinds,
-                        self_ty,
-                        None,
-                        types,
-                    )?;
+                    let elem = rec!(elem_ast)?;
                     return match name.as_str() {
                         "Task" => {
                             let inner = types.intern(TyData::Opaque(OpaqueKind::Task {
@@ -5894,18 +6527,7 @@ fn resolve_type_with_lifetimes(
                             "`Managed<R>` takes one type argument",
                         ));
                     };
-                    let resolved = resolve_type_with_lifetimes(
-                        inner_ast,
-                        from,
-                        generics,
-                        lifetimes,
-                        modules,
-                        mod_by_path,
-                        adt_kinds,
-                        self_ty,
-                        None,
-                        types,
-                    )?;
+                    let resolved = rec!(inner_ast)?;
                     return if let TyData::Desc(inner) = types.data(resolved).clone() {
                         Ok(types.intern(TyData::Managed(inner)))
                     } else {
@@ -5921,25 +6543,19 @@ fn resolve_type_with_lifetimes(
                 Some(ItemRef::Adt(adt)) => {
                     let mut tys = Vec::new();
                     let mut regions = Vec::new();
+                    let mut scope_addrs = Vec::new();
                     for a in args {
                         match a {
-                            ast::GenericArg::Type(t) => tys.push(resolve_type_with_lifetimes(
-                                t,
-                                from,
-                                generics,
-                                lifetimes,
-                                modules,
-                                mod_by_path,
-                                adt_kinds,
-                                self_ty,
-                                None,
-                                types,
-                            )?),
+                            ast::GenericArg::Type(t) => tys.push(rec!(t)?),
                             ast::GenericArg::Scope(scope_ref) => {
-                                let r = scope_ref.as_single_name().and_then(|lt| {
-                                    lifetimes.iter().rposition(|l| l == lt).map(|i| i as u32)
-                                });
+                                let (r, addr) = resolve_scope_ref(
+                                    scope_ref,
+                                    lifetimes,
+                                    bare_scope,
+                                    local_scopes,
+                                );
                                 regions.push(r);
+                                scope_addrs.push(addr);
                             }
                             ast::GenericArg::Const(expr) => {
                                 if let Some(n) = eval_const_u32(expr, from, modules, mod_by_path) {
@@ -5964,11 +6580,21 @@ fn resolve_type_with_lifetimes(
                             }
                         }
                     }
-                    let adt_ty = types.intern(TyData::Adt {
-                        adt,
-                        args: tys,
-                        regions,
-                    });
+                    if adt_implicit_scope
+                        .get(adt.0 as usize)
+                        .copied()
+                        .unwrap_or(false)
+                        && regions.is_empty()
+                    {
+                        if let Some(bs) = bare_scope {
+                            regions.push(bs.scope);
+                            scope_addrs.push(bs.addr);
+                        } else {
+                            regions.push(None);
+                            scope_addrs.push(ScopeAddrSpec::NATIVE);
+                        }
+                    }
+                    let adt_ty = types.intern_adt_scoped(adt, tys, regions, scope_addrs);
                     if adt_kinds[adt.0 as usize] == AdtKind::Resource {
                         Ok(types.intern(TyData::Desc(adt_ty)))
                     } else {
@@ -5980,18 +6606,7 @@ fn resolve_type_with_lifetimes(
                     let mut tys = Vec::new();
                     for a in args {
                         match a {
-                            ast::GenericArg::Type(t) => tys.push(resolve_type_with_lifetimes(
-                                t,
-                                from,
-                                generics,
-                                lifetimes,
-                                modules,
-                                mod_by_path,
-                                adt_kinds,
-                                self_ty,
-                                None,
-                                types,
-                            )?),
+                            ast::GenericArg::Type(t) => tys.push(rec!(t)?),
                             ast::GenericArg::Scope(_) => {}
                             ast::GenericArg::Const(expr) => {
                                 if let Some(n) = eval_const_u32(expr, from, modules, mod_by_path) {
@@ -6048,46 +6663,13 @@ fn resolve_type_with_lifetimes(
             }
             let mut tys = Vec::new();
             for i in items {
-                tys.push(resolve_type_with_lifetimes(
-                    i,
-                    from,
-                    generics,
-                    lifetimes,
-                    modules,
-                    mod_by_path,
-                    adt_kinds,
-                    self_ty,
-                    None,
-                    types,
-                )?);
+                tys.push(rec!(i)?);
             }
             Ok(types.intern(TyData::Tuple(tys)))
         }
-        ast::TypeKind::Group(inner) => resolve_type_with_lifetimes(
-            inner,
-            from,
-            generics,
-            lifetimes,
-            modules,
-            mod_by_path,
-            adt_kinds,
-            self_ty,
-            None,
-            types,
-        ),
+        ast::TypeKind::Group(inner) => rec!(inner),
         ast::TypeKind::Array { element, length } => {
-            let element = resolve_type_with_lifetimes(
-                element,
-                from,
-                generics,
-                lifetimes,
-                modules,
-                mod_by_path,
-                adt_kinds,
-                self_ty,
-                None,
-                types,
-            )?;
+            let element = rec!(element)?;
             let Some(length) = length else {
                 return Ok(types.intern(TyData::Slice(element)));
             };
@@ -6115,18 +6697,7 @@ fn resolve_type_with_lifetimes(
             unique,
             source,
         } => {
-            let mut pointee = resolve_type_with_lifetimes(
-                inner,
-                from,
-                generics,
-                lifetimes,
-                modules,
-                mod_by_path,
-                adt_kinds,
-                self_ty,
-                None,
-                types,
-            )?;
+            let mut pointee = rec!(inner)?;
             if *unique
                 && let TyData::Desc(inner_ty) = *types.data(pointee)
                 && matches!(
@@ -6153,7 +6724,26 @@ fn resolve_type_with_lifetimes(
                 pointee,
             }))
         }
-        ast::TypeKind::ScopePtr { .. } => Err(diag::unsupported("scope pointer types", t.span)),
+        ast::TypeKind::ScopePtr { ty, scope } => {
+            let (resolved_scope, resolved_addr) = match scope {
+                Some(scope_ref) => {
+                    resolve_scope_ref(scope_ref, lifetimes, bare_scope, local_scopes)
+                }
+                None => bare_scope
+                    .map(|b| (b.scope, b.addr))
+                    .unwrap_or((None, ScopeAddrSpec::NATIVE)),
+            };
+            let inner_bare = Some(BareScopeDefault {
+                scope: resolved_scope,
+                addr: resolved_addr,
+            });
+            let pointee = rec!(ty, inner_bare)?;
+            Ok(types.intern(TyData::ScopePtr {
+                scope: resolved_scope,
+                addr: resolved_addr,
+                pointee,
+            }))
+        }
         ast::TypeKind::RawPtr { write, ty } => {
             let pointee = if let ast::TypeKind::Named { path, args } = &ty.kind
                 && path.as_slice() == ["c_void"]
@@ -6161,18 +6751,7 @@ fn resolve_type_with_lifetimes(
             {
                 types.intern(TyData::Opaque(OpaqueKind::CVoid))
             } else {
-                resolve_type_with_lifetimes(
-                    ty,
-                    from,
-                    generics,
-                    lifetimes,
-                    modules,
-                    mod_by_path,
-                    adt_kinds,
-                    self_ty,
-                    None,
-                    types,
-                )?
+                rec!(ty)?
             };
             Ok(types.intern(TyData::RawPtr {
                 write: *write,
@@ -6189,61 +6768,17 @@ fn resolve_type_with_lifetimes(
             }
             let mut ps = Vec::with_capacity(params.len());
             for p in params {
-                ps.push(resolve_type_with_lifetimes(
-                    p,
-                    from,
-                    generics,
-                    lifetimes,
-                    modules,
-                    mod_by_path,
-                    adt_kinds,
-                    self_ty,
-                    None,
-                    types,
-                )?);
+                ps.push(rec!(p)?);
             }
-            let r = resolve_type_with_lifetimes(
-                result,
-                from,
-                generics,
-                lifetimes,
-                modules,
-                mod_by_path,
-                adt_kinds,
-                self_ty,
-                None,
-                types,
-            )?;
+            let r = rec!(result)?;
             Ok(types.intern(TyData::FnPtr {
                 params: ps,
                 result: r,
             }))
         }
         ast::TypeKind::ErrorUnion { ok, err } => {
-            let err = resolve_type_with_lifetimes(
-                err,
-                from,
-                generics,
-                lifetimes,
-                modules,
-                mod_by_path,
-                adt_kinds,
-                self_ty,
-                None,
-                types,
-            )?;
-            let ok = resolve_type_with_lifetimes(
-                ok,
-                from,
-                generics,
-                lifetimes,
-                modules,
-                mod_by_path,
-                adt_kinds,
-                self_ty,
-                None,
-                types,
-            )?;
+            let err = rec!(err)?;
+            let ok = rec!(ok)?;
             Ok(types.intern(TyData::ErrorUnion { ok, err }))
         }
         ast::TypeKind::ForeignFunction {
@@ -6260,70 +6795,22 @@ fn resolve_type_with_lifetimes(
             }
             let mut ps = Vec::with_capacity(params.len());
             for p in params {
-                ps.push(resolve_type_with_lifetimes(
-                    p,
-                    from,
-                    generics,
-                    lifetimes,
-                    modules,
-                    mod_by_path,
-                    adt_kinds,
-                    self_ty,
-                    None,
-                    types,
-                )?);
+                ps.push(rec!(p)?);
             }
-            let r = resolve_type_with_lifetimes(
-                result,
-                from,
-                generics,
-                lifetimes,
-                modules,
-                mod_by_path,
-                adt_kinds,
-                self_ty,
-                None,
-                types,
-            )?;
+            let r = rec!(result)?;
             Ok(types.intern(TyData::Opaque(OpaqueKind::ForeignCallback {
                 params: ps,
                 result: r,
             })))
         }
         ast::TypeKind::Optional { ty: inner } => {
-            let elem = resolve_type_with_lifetimes(
-                inner,
-                from,
-                generics,
-                lifetimes,
-                modules,
-                mod_by_path,
-                adt_kinds,
-                self_ty,
-                None,
-                types,
-            )?;
-            Ok(types.intern(TyData::Adt {
-                adt: AdtRef(0),
-                args: vec![elem],
-                regions: Vec::new(),
-            }))
+            let elem = rec!(inner)?;
+            Ok(types.intern_adt(AdtRef(0), vec![elem], Vec::new()))
         }
         ast::TypeKind::Union(members) => {
             let mut resolved = Vec::with_capacity(members.len());
             for m in members {
-                resolved.push(resolve_type_with_lifetimes(
-                    m,
-                    from,
-                    generics,
-                    lifetimes,
-                    modules,
-                    mod_by_path,
-                    adt_kinds,
-                    self_ty,
-                    None,
-                    types,
-                )?);
+                resolved.push(rec!(m)?);
             }
             match types.make_union(resolved) {
                 Ok(ty) => Ok(ty),
@@ -6351,33 +6838,11 @@ fn resolve_type_with_lifetimes(
                 for a in args {
                     match a {
                         ast::GenericArg::Type(arg_ty) => {
-                            trait_args.push(resolve_type_with_lifetimes(
-                                arg_ty,
-                                from,
-                                generics,
-                                lifetimes,
-                                modules,
-                                mod_by_path,
-                                adt_kinds,
-                                self_ty,
-                                None,
-                                types,
-                            )?);
+                            trait_args.push(rec!(arg_ty)?);
                         }
                         ast::GenericArg::AssociatedBinding(binding) => match &binding.kind {
                             ast::DynBindingKind::Type { member, value } if member.len() == 1 => {
-                                let val_ty = resolve_type_with_lifetimes(
-                                    value,
-                                    from,
-                                    generics,
-                                    lifetimes,
-                                    modules,
-                                    mod_by_path,
-                                    adt_kinds,
-                                    self_ty,
-                                    None,
-                                    types,
-                                )?;
+                                let val_ty = rec!(value)?;
                                 assoc_bindings.push((member[0].clone(), val_ty));
                             }
                             ast::DynBindingKind::Type { .. }
@@ -6406,18 +6871,7 @@ fn resolve_type_with_lifetimes(
                 for binding in bindings {
                     match &binding.kind {
                         ast::DynBindingKind::Type { member, value } if member.len() == 1 => {
-                            let val_ty = resolve_type_with_lifetimes(
-                                value,
-                                from,
-                                generics,
-                                lifetimes,
-                                modules,
-                                mod_by_path,
-                                adt_kinds,
-                                self_ty,
-                                None,
-                                types,
-                            )?;
+                            let val_ty = rec!(value)?;
                             assoc_bindings.push((member[0].clone(), val_ty));
                         }
                         ast::DynBindingKind::Type { .. }
@@ -6486,6 +6940,746 @@ fn resolve_type_with_lifetimes(
         ast::TypeKind::MetaEval(_) | ast::TypeKind::MetaSplice(_) | ast::TypeKind::MetaBlock(_) => {
             Err(diag::unsupported("compile-time types", t.span))
         }
+    }
+}
+
+fn resolve_scope_ref(
+    scope_ref: &ast::ScopeRef,
+    lifetimes: &[String],
+    bare_scope: Option<BareScopeDefault>,
+    local_scopes: &[LocalScopeBinding],
+) -> (Option<u32>, ScopeAddrSpec) {
+    if let Some(name) = scope_ref.as_single_name() {
+        if let Some(idx) = lifetimes.iter().rposition(|l| l == name) {
+            return (Some(idx as u32), ScopeAddrSpec::Param(idx as u32));
+        }
+        if let Some(ls) = local_scopes.iter().rev().find(|ls| ls.name == name) {
+            return (ls.region, ls.addr);
+        }
+        if name == "self"
+            && let Some(b) = bare_scope
+        {
+            return (b.scope, b.addr);
+        }
+    }
+    (None, ScopeAddrSpec::NATIVE)
+}
+
+/// Whether a type AST mentions an unbound bare `T@` or an ordinary struct/enum
+/// carrying an implicit scope parameter without an explicit `@scope` argument.
+fn type_ast_needs_implicit_scope(
+    t: &ast::TypeRef,
+    from: ModIdx,
+    modules: &[ModuleScope],
+    mod_by_path: &HashMap<String, ModIdx>,
+    adt_implicit_scope: &[bool],
+) -> bool {
+    match &t.kind {
+        ast::TypeKind::ScopePtr { scope: None, .. } => true,
+        ast::TypeKind::ScopePtr { scope: Some(_), .. } => false,
+        ast::TypeKind::Named { path, args } => {
+            let has_scope_arg = args.iter().any(|a| matches!(a, ast::GenericArg::Scope(_)));
+            if !has_scope_arg
+                && let Some(ItemRef::Adt(adt)) = lookup_item_in(modules, mod_by_path, from, path)
+                && adt_implicit_scope
+                    .get(adt.0 as usize)
+                    .copied()
+                    .unwrap_or(false)
+            {
+                return true;
+            }
+            args.iter().any(|a| match a {
+                ast::GenericArg::Type(sub) => type_ast_needs_implicit_scope(
+                    sub,
+                    from,
+                    modules,
+                    mod_by_path,
+                    adt_implicit_scope,
+                ),
+                ast::GenericArg::Scope(_)
+                | ast::GenericArg::Const(_)
+                | ast::GenericArg::AssociatedBinding(_) => false,
+            })
+        }
+        ast::TypeKind::Ref { ty, .. }
+        | ast::TypeKind::RawPtr { ty, .. }
+        | ast::TypeKind::Group(ty)
+        | ast::TypeKind::Optional { ty }
+        | ast::TypeKind::Array { element: ty, .. } => {
+            type_ast_needs_implicit_scope(ty, from, modules, mod_by_path, adt_implicit_scope)
+        }
+        ast::TypeKind::Tuple(tys) | ast::TypeKind::Union(tys) | ast::TypeKind::Impl(tys) => {
+            tys.iter().any(|sub| {
+                type_ast_needs_implicit_scope(sub, from, modules, mod_by_path, adt_implicit_scope)
+            })
+        }
+        ast::TypeKind::ErrorUnion { ok, err } => {
+            type_ast_needs_implicit_scope(ok, from, modules, mod_by_path, adt_implicit_scope)
+                || type_ast_needs_implicit_scope(
+                    err,
+                    from,
+                    modules,
+                    mod_by_path,
+                    adt_implicit_scope,
+                )
+        }
+        ast::TypeKind::Function { .. }
+        | ast::TypeKind::ForeignFunction { .. }
+        | ast::TypeKind::Dyn { .. }
+        | ast::TypeKind::ForScope { .. }
+        | ast::TypeKind::MetaEval(_)
+        | ast::TypeKind::MetaSplice(_)
+        | ast::TypeKind::MetaBlock(_) => false,
+    }
+}
+
+fn fn_sig_needs_implicit_scope(
+    f: &ast::Function,
+    from: ModIdx,
+    modules: &[ModuleScope],
+    mod_by_path: &HashMap<String, ModIdx>,
+    adt_implicit_scope: &[bool],
+) -> bool {
+    f.params.iter().any(|p| {
+        type_ast_needs_implicit_scope(&p.ty, from, modules, mod_by_path, adt_implicit_scope)
+    }) || f.return_type.as_ref().is_some_and(|rt| {
+        type_ast_needs_implicit_scope(rt, from, modules, mod_by_path, adt_implicit_scope)
+    })
+}
+
+/// Identifies the unique result-only scope parameter of a function (`zil_scope.md §6.2`),
+/// e.g. `fn ring() -> Node@` or `fn chain<@r>(n: i32) -> Node@r?`.
+fn detect_result_scope_param(
+    params: &[ParamInfo],
+    result: Ty,
+    implicit_result_scope: Option<u32>,
+    types: &Types,
+) -> Option<u32> {
+    let mut param_scope_ptrs = HashSet::new();
+    for p in params {
+        collect_scope_ptr_regions_only(p.ty, types, &mut param_scope_ptrs);
+    }
+    let mut ret_scope_ptrs = HashSet::new();
+    collect_scope_ptr_regions_only(result, types, &mut ret_scope_ptrs);
+    let result_only: Vec<u32> = ret_scope_ptrs
+        .into_iter()
+        .filter(|r| !param_scope_ptrs.contains(r))
+        .collect();
+    if result_only.len() == 1 {
+        return Some(result_only[0]);
+    }
+    if let Some(r) = implicit_result_scope
+        && !param_scope_ptrs.contains(&r)
+    {
+        return Some(r);
+    }
+    None
+}
+
+/// Collects ONLY scope parameters appearing directly as `TyData::ScopePtr { scope: Some(r), .. }`
+/// (distinct from borrow-only sources `T^r`, per `zil_scope.md §12 L524`).
+fn collect_scope_ptr_regions_only(ty: Ty, types: &Types, out: &mut HashSet<u32>) {
+    let ty = types.shallow(ty);
+    match types.data(ty) {
+        TyData::ScopePtr { scope, pointee, .. } => {
+            if let Some(r) = scope {
+                out.insert(*r);
+            }
+            collect_scope_ptr_regions_only(*pointee, types, out);
+        }
+        TyData::Adt { args, .. } => {
+            for &a in args {
+                collect_scope_ptr_regions_only(a, types, out);
+            }
+        }
+        TyData::Tuple(xs) | TyData::Union(xs) => {
+            for &x in xs {
+                collect_scope_ptr_regions_only(x, types, out);
+            }
+        }
+        TyData::Array { element, .. }
+        | TyData::ArrayConst { element, .. }
+        | TyData::Slice(element)
+        | TyData::Ref {
+            pointee: element, ..
+        }
+        | TyData::RawPtr {
+            pointee: element, ..
+        }
+        | TyData::Managed(element)
+        | TyData::Desc(element) => collect_scope_ptr_regions_only(*element, types, out),
+        TyData::ErrorUnion { ok, err } => {
+            collect_scope_ptr_regions_only(*ok, types, out);
+            collect_scope_ptr_regions_only(*err, types, out);
+        }
+        TyData::Opaque(
+            OpaqueKind::OwnedStore(e)
+            | OpaqueKind::Mutex(e)
+            | OpaqueKind::MutexGuard(e)
+            | OpaqueKind::Pool(e)
+            | OpaqueKind::Registration(e)
+            | OpaqueKind::AsyncRegistration(e),
+        ) => collect_scope_ptr_regions_only(*e, types, out),
+        TyData::Opaque(OpaqueKind::Task { result, context }) => {
+            collect_scope_ptr_regions_only(*result, types, out);
+            if let Some(c) = context {
+                collect_scope_ptr_regions_only(*c, types, out);
+            }
+        }
+        TyData::Opaque(
+            OpaqueKind::ByteBuffer
+            | OpaqueKind::ForeignHandle
+            | OpaqueKind::CVoid
+            | OpaqueKind::ForeignCallback { .. }
+            | OpaqueKind::SyncCell(_)
+            | OpaqueKind::ScopeArena(_)
+            | OpaqueKind::PoolKey(_),
+        )
+        | TyData::FnPtr { .. }
+        | TyData::Closure { .. }
+        | TyData::ImplCallable { .. }
+        | TyData::Dyn { .. }
+        | TyData::OwnedDyn { .. }
+        | TyData::Assoc { .. }
+        | TyData::Unit
+        | TyData::Bool
+        | TyData::Never
+        | TyData::Int(_)
+        | TyData::Float(_)
+        | TyData::Param(_)
+        | TyData::ConstParam(_)
+        | TyData::ConstU32(_)
+        | TyData::SelfParam
+        | TyData::Type
+        | TyData::Var(_)
+        | TyData::Error => {}
+    }
+}
+
+/// Computes `FnDecl.placing_scope_params` across all functions in the program
+/// (fixed-point over direct placements `x@r`/`x@h`/`try_place(r, x)`, result-only
+/// scope parameters, `with @r{..., @}` contracts, and calls to placing functions).
+fn compute_fn_placing_scopes(items: &mut Items<'_>, types: &Types) {
+    let fn_count = items.fns.len();
+    let mut placing: Vec<HashSet<u32>> = vec![HashSet::new(); fn_count];
+
+    for (fi, decl) in items.fns.iter().enumerate() {
+        // 1. Result-only scope parameter always receives placement permission.
+        if let Some(r) = decl.result_scope_param {
+            placing[fi].insert(r);
+        }
+        // 2. Explicit `with @r{..., @}` / `with @r~` contracts.
+        for clause in &decl.state_contracts {
+            if let zil_ir::body::StateContractClause::ScopeAccess {
+                scope_region,
+                place: true,
+                ..
+            } = clause
+            {
+                placing[fi].insert(*scope_region);
+            }
+        }
+        // 3. Direct placement expressions `x@target` / `try_place(target, x)` in body AST.
+        let mut param_scope_map: HashMap<&str, u32> = HashMap::new();
+        for (ri, rname) in decl.region_params.iter().enumerate() {
+            param_scope_map.insert(rname.as_str(), ri as u32);
+        }
+        for p in &decl.params {
+            if let TyData::ScopePtr {
+                scope: Some(ri), ..
+            } = *types.data(types.shallow(p.ty))
+            {
+                param_scope_map.insert(p.name.as_str(), ri);
+            }
+        }
+        let mut direct_targets: Vec<Option<String>> = Vec::new();
+        match &decl.ast.body {
+            ast::FunctionBody::Block(b) => collect_place_targets_block(b, &mut direct_targets),
+            ast::FunctionBody::Expression(e) => collect_place_targets_expr(e, &mut direct_targets),
+            ast::FunctionBody::Declaration => {}
+        }
+        for tgt in direct_targets {
+            match tgt {
+                None => {
+                    if let Some(r) = decl.result_scope_param {
+                        placing[fi].insert(r);
+                    }
+                }
+                Some(name) => {
+                    if let Some(&ri) = param_scope_map.get(name.as_str()) {
+                        placing[fi].insert(ri);
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Fixed-point propagation across direct function/method calls: if `f` calls
+    // a function `g` that places into one of `g`'s input-pointer scope parameters,
+    // and `f` passes an identifier referencing a `ScopePtr { scope: Some(fr) }`
+    // param of `f`, mark `fr` as placing in `f`.
+    let mut fn_by_short_name: HashMap<String, Vec<usize>> = HashMap::new();
+    for (fi, decl) in items.fns.iter().enumerate() {
+        let short = decl
+            .name
+            .rsplit("::")
+            .next()
+            .unwrap_or(&decl.name)
+            .rsplit('.')
+            .next()
+            .unwrap_or(&decl.name)
+            .to_string();
+        fn_by_short_name.entry(short).or_default().push(fi);
+    }
+
+    loop {
+        let mut changed = false;
+        for fi in 0..fn_count {
+            let decl = &items.fns[fi];
+            let mut param_scope_map: HashMap<String, u32> = HashMap::new();
+            for p in &decl.params {
+                if let TyData::ScopePtr {
+                    scope: Some(ri), ..
+                } = *types.data(types.shallow(p.ty))
+                {
+                    param_scope_map.insert(p.name.clone(), ri);
+                }
+            }
+            if param_scope_map.is_empty() {
+                continue;
+            }
+            let mut calls: Vec<(String, Vec<String>)> = Vec::new();
+            match &decl.ast.body {
+                ast::FunctionBody::Block(b) => collect_calls_block(b, &mut calls),
+                ast::FunctionBody::Expression(e) => collect_calls_expr(e, &mut calls),
+                ast::FunctionBody::Declaration => {}
+            }
+            for (cname, arg_names) in calls {
+                if let Some(cands) = fn_by_short_name.get(&cname) {
+                    for &gi in cands {
+                        if placing[gi].is_empty() {
+                            continue;
+                        }
+                        let gdecl = &items.fns[gi];
+                        for (arg_idx, aname) in arg_names.iter().enumerate() {
+                            if let Some(&fr) = param_scope_map.get(aname)
+                                && let Some(gp) = gdecl.params.get(arg_idx)
+                                && let TyData::ScopePtr {
+                                    scope: Some(gr), ..
+                                } = *types.data(types.shallow(gp.ty))
+                                && placing[gi].contains(&gr)
+                                && placing[fi].insert(fr)
+                            {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    for (fi, set) in placing.into_iter().enumerate() {
+        let mut v: Vec<u32> = set.into_iter().collect();
+        v.sort_unstable();
+        items.fns[fi].placing_scope_params = v;
+    }
+}
+
+fn collect_place_targets_stmt(s: &ast::Stmt, out: &mut Vec<Option<String>>) {
+    match &s.kind {
+        ast::StmtKind::Binding { value, .. }
+        | ast::StmtKind::Yield(value)
+        | ast::StmtKind::Expression(value) => collect_place_targets_expr(value, out),
+        ast::StmtKind::Return(Some(e)) => collect_place_targets_expr(e, out),
+        ast::StmtKind::Return(None) | ast::StmtKind::Break | ast::StmtKind::Continue => {}
+        ast::StmtKind::Defer(blk) | ast::StmtKind::Unsafe(blk) => {
+            collect_place_targets_block(blk, out)
+        }
+        ast::StmtKind::If {
+            condition,
+            then_body,
+            else_body,
+        } => {
+            collect_place_targets_cond(condition, out);
+            collect_place_targets_block(then_body, out);
+            if let Some(eb) = else_body {
+                match eb {
+                    ast::ElseBranch::Block(blk) => collect_place_targets_block(blk, out),
+                    ast::ElseBranch::If(stmt) => collect_place_targets_stmt(stmt, out),
+                }
+            }
+        }
+        ast::StmtKind::While {
+            condition, body, ..
+        } => {
+            collect_place_targets_cond(condition, out);
+            collect_place_targets_block(body, out);
+        }
+        ast::StmtKind::For { iterable, body, .. } => {
+            collect_place_targets_expr(iterable, out);
+            collect_place_targets_block(body, out);
+        }
+        ast::StmtKind::Loop { body, .. } => collect_place_targets_block(body, out),
+        ast::StmtKind::Match { value, arms } => {
+            collect_place_targets_expr(value, out);
+            for a in arms {
+                if let Some(g) = &a.guard {
+                    collect_place_targets_expr(g, out);
+                }
+                match &a.body {
+                    ast::ArrowBody::Expression(e) => collect_place_targets_expr(e, out),
+                    ast::ArrowBody::Block(blk) => collect_place_targets_block(blk, out),
+                }
+            }
+        }
+        ast::StmtKind::Assign { target, value, .. }
+        | ast::StmtKind::CoalesceAssign { target, value }
+        | ast::StmtKind::XorAssign { target, value } => {
+            collect_place_targets_expr(target, out);
+            collect_place_targets_expr(value, out);
+        }
+        ast::StmtKind::Meta(_) => {}
+    }
+}
+
+fn collect_place_targets_block(b: &ast::Block, out: &mut Vec<Option<String>>) {
+    for s in &b.statements {
+        collect_place_targets_stmt(s, out);
+    }
+}
+
+fn collect_place_targets_cond(c: &ast::Condition, out: &mut Vec<Option<String>>) {
+    match c {
+        ast::Condition::Expression(e) | ast::Condition::Let { value: e, .. } => {
+            collect_place_targets_expr(e, out)
+        }
+    }
+}
+
+fn collect_place_targets_expr(e: &ast::Expr, out: &mut Vec<Option<String>>) {
+    match &e.kind {
+        ast::ExprKind::Place { expr, scope } => {
+            out.push(
+                scope
+                    .as_ref()
+                    .and_then(|s| s.as_single_name().map(str::to_string)),
+            );
+            collect_place_targets_expr(expr, out);
+        }
+        ast::ExprKind::Call { callee, arguments } => {
+            if let ast::ExprKind::Name(n) = &callee.kind
+                && n == "try_place"
+                && let Some(first) = arguments.first()
+                && let ast::ExprKind::Name(tgt) = &first.value.kind
+            {
+                out.push(Some(tgt.clone()));
+            }
+            collect_place_targets_expr(callee, out);
+            for a in arguments {
+                collect_place_targets_expr(&a.value, out);
+            }
+        }
+        ast::ExprKind::OptionalChain { expr, postfix } => {
+            collect_place_targets_expr(expr, out);
+            for step in postfix {
+                match step {
+                    ast::ChainStep::Place { scope, .. } => {
+                        out.push(
+                            scope
+                                .as_ref()
+                                .and_then(|s| s.as_single_name().map(str::to_string)),
+                        );
+                    }
+                    ast::ChainStep::Call { arguments, .. } => {
+                        for a in arguments {
+                            collect_place_targets_expr(&a.value, out);
+                        }
+                    }
+                    ast::ChainStep::Index { index, .. } => collect_place_targets_expr(index, out),
+                    ast::ChainStep::Slice { start, end, .. } => {
+                        if let Some(s) = start {
+                            collect_place_targets_expr(s, out);
+                        }
+                        if let Some(en) = end {
+                            collect_place_targets_expr(en, out);
+                        }
+                    }
+                    ast::ChainStep::Member { .. }
+                    | ast::ChainStep::TypeApply { .. }
+                    | ast::ChainStep::Propagate { .. }
+                    | ast::ChainStep::Deref { .. }
+                    | ast::ChainStep::Borrow { .. }
+                    | ast::ChainStep::AddrOf { .. } => {}
+                }
+            }
+        }
+        ast::ExprKind::Block { block, .. }
+        | ast::ExprKind::Merge { body: block, .. }
+        | ast::ExprKind::SyncBlock { block } => collect_place_targets_block(block, out),
+        ast::ExprKind::Group(inner)
+        | ast::ExprKind::Ascribed { value: inner, .. }
+        | ast::ExprKind::Not { expr: inner }
+        | ast::ExprKind::Neg { expr: inner }
+        | ast::ExprKind::Borrow { expr: inner, .. }
+        | ast::ExprKind::Deref { expr: inner }
+        | ast::ExprKind::AddrOf { expr: inner, .. }
+        | ast::ExprKind::Propagate { expr: inner }
+        | ast::ExprKind::Give { expr: inner }
+        | ast::ExprKind::Member { object: inner, .. }
+        | ast::ExprKind::TypeApply { callee: inner, .. } => collect_place_targets_expr(inner, out),
+        ast::ExprKind::Return(Some(inner)) => collect_place_targets_expr(inner, out),
+        ast::ExprKind::Binary { left, right, .. }
+        | ast::ExprKind::Xor { left, right }
+        | ast::ExprKind::Pipeline {
+            input: left,
+            target: right,
+        }
+        | ast::ExprKind::Coalesce {
+            expr: left,
+            else_expr: right,
+        }
+        | ast::ExprKind::Index {
+            object: left,
+            index: right,
+        } => {
+            collect_place_targets_expr(left, out);
+            collect_place_targets_expr(right, out);
+        }
+        ast::ExprKind::Slice { object, start, end } => {
+            collect_place_targets_expr(object, out);
+            if let Some(s) = start {
+                collect_place_targets_expr(s, out);
+            }
+            if let Some(en) = end {
+                collect_place_targets_expr(en, out);
+            }
+        }
+        ast::ExprKind::Tuple(xs) | ast::ExprKind::Array(xs) => {
+            for x in xs {
+                collect_place_targets_expr(x, out);
+            }
+        }
+        ast::ExprKind::Record { base, fields, .. } => {
+            if let Some(b) = base {
+                collect_place_targets_expr(b, out);
+            }
+            for f in fields {
+                if let Some(v) = &f.value {
+                    collect_place_targets_expr(v, out);
+                }
+            }
+        }
+        ast::ExprKind::If {
+            condition,
+            then_value,
+            else_value,
+        } => {
+            collect_place_targets_expr(condition, out);
+            collect_place_targets_expr(then_value, out);
+            collect_place_targets_expr(else_value, out);
+        }
+        ast::ExprKind::Closure { body, .. } => match body {
+            ast::ArrowBody::Expression(e) => collect_place_targets_expr(e, out),
+            ast::ArrowBody::Block(blk) => collect_place_targets_block(blk, out),
+        },
+        ast::ExprKind::Go { body, .. } => match body {
+            ast::GoBody::Expr(e) => collect_place_targets_expr(e, out),
+            ast::GoBody::Block(blk) => collect_place_targets_block(blk, out),
+        },
+        ast::ExprKind::Select { arms } => {
+            for a in arms {
+                collect_place_targets_expr(&a.candidate, out);
+                match &a.handler {
+                    ast::ArrowBody::Expression(e) => collect_place_targets_expr(e, out),
+                    ast::ArrowBody::Block(blk) => collect_place_targets_block(blk, out),
+                }
+            }
+        }
+        ast::ExprKind::Literal(_)
+        | ast::ExprKind::Name(_)
+        | ast::ExprKind::ReceiverMember(_)
+        | ast::ExprKind::Return(None)
+        | ast::ExprKind::Break
+        | ast::ExprKind::Continue
+        | ast::ExprKind::MetaEval(_)
+        | ast::ExprKind::MetaSplice(_)
+        | ast::ExprKind::Quote { .. }
+        | ast::ExprKind::MetaBlock(_)
+        | ast::ExprKind::SyntaxExt { .. } => {}
+    }
+}
+
+fn collect_calls_stmt(s: &ast::Stmt, out: &mut Vec<(String, Vec<String>)>) {
+    match &s.kind {
+        ast::StmtKind::Binding { value, .. }
+        | ast::StmtKind::Yield(value)
+        | ast::StmtKind::Expression(value) => collect_calls_expr(value, out),
+        ast::StmtKind::Return(Some(e)) => collect_calls_expr(e, out),
+        ast::StmtKind::Defer(blk)
+        | ast::StmtKind::Unsafe(blk)
+        | ast::StmtKind::Loop { body: blk, .. } => collect_calls_block(blk, out),
+        ast::StmtKind::If {
+            condition,
+            then_body,
+            else_body,
+        } => {
+            match condition {
+                ast::Condition::Expression(e) | ast::Condition::Let { value: e, .. } => {
+                    collect_calls_expr(e, out);
+                }
+            }
+            collect_calls_block(then_body, out);
+            if let Some(eb) = else_body {
+                match eb {
+                    ast::ElseBranch::Block(blk) => collect_calls_block(blk, out),
+                    ast::ElseBranch::If(stmt) => collect_calls_stmt(stmt, out),
+                }
+            }
+        }
+        ast::StmtKind::While {
+            condition, body, ..
+        } => {
+            match condition {
+                ast::Condition::Expression(e) | ast::Condition::Let { value: e, .. } => {
+                    collect_calls_expr(e, out);
+                }
+            }
+            collect_calls_block(body, out);
+        }
+        ast::StmtKind::For { iterable, body, .. } => {
+            collect_calls_expr(iterable, out);
+            collect_calls_block(body, out);
+        }
+        ast::StmtKind::Match { value, arms } => {
+            collect_calls_expr(value, out);
+            for a in arms {
+                match &a.body {
+                    ast::ArrowBody::Expression(e) => collect_calls_expr(e, out),
+                    ast::ArrowBody::Block(blk) => collect_calls_block(blk, out),
+                }
+            }
+        }
+        ast::StmtKind::Assign { target, value, .. }
+        | ast::StmtKind::CoalesceAssign { target, value }
+        | ast::StmtKind::XorAssign { target, value } => {
+            collect_calls_expr(target, out);
+            collect_calls_expr(value, out);
+        }
+        ast::StmtKind::Return(None)
+        | ast::StmtKind::Break
+        | ast::StmtKind::Continue
+        | ast::StmtKind::Meta(_) => {}
+    }
+}
+
+fn collect_calls_block(b: &ast::Block, out: &mut Vec<(String, Vec<String>)>) {
+    for s in &b.statements {
+        collect_calls_stmt(s, out);
+    }
+}
+
+fn collect_calls_expr(e: &ast::Expr, out: &mut Vec<(String, Vec<String>)>) {
+    match &e.kind {
+        ast::ExprKind::Call { callee, arguments } => {
+            let mut arg_names = Vec::new();
+            let cname = if let ast::ExprKind::Name(n) = &callee.kind {
+                Some(n.clone())
+            } else if let ast::ExprKind::Member {
+                object,
+                member: ast::MemberName::Name(m),
+            } = &callee.kind
+            {
+                if let ast::ExprKind::Name(recv) = &object.kind {
+                    arg_names.push(recv.clone());
+                } else {
+                    arg_names.push(String::new());
+                }
+                Some(m.clone())
+            } else {
+                None
+            };
+            if let Some(name) = cname {
+                for a in arguments {
+                    if let ast::ExprKind::Name(an) = &a.value.kind {
+                        arg_names.push(an.clone());
+                    } else {
+                        arg_names.push(String::new());
+                    }
+                }
+                out.push((name, arg_names));
+            }
+            collect_calls_expr(callee, out);
+            for a in arguments {
+                collect_calls_expr(&a.value, out);
+            }
+        }
+        ast::ExprKind::Block { block, .. }
+        | ast::ExprKind::Merge { body: block, .. }
+        | ast::ExprKind::SyncBlock { block } => collect_calls_block(block, out),
+        ast::ExprKind::Group(inner)
+        | ast::ExprKind::Place { expr: inner, .. }
+        | ast::ExprKind::Propagate { expr: inner }
+        | ast::ExprKind::Borrow { expr: inner, .. }
+        | ast::ExprKind::Deref { expr: inner }
+        | ast::ExprKind::Not { expr: inner }
+        | ast::ExprKind::Neg { expr: inner }
+        | ast::ExprKind::Member { object: inner, .. } => collect_calls_expr(inner, out),
+        ast::ExprKind::Binary { left, right, .. }
+        | ast::ExprKind::Coalesce {
+            expr: left,
+            else_expr: right,
+        } => {
+            collect_calls_expr(left, out);
+            collect_calls_expr(right, out);
+        }
+        ast::ExprKind::If {
+            condition,
+            then_value,
+            else_value,
+        } => {
+            collect_calls_expr(condition, out);
+            collect_calls_expr(then_value, out);
+            collect_calls_expr(else_value, out);
+        }
+        ast::ExprKind::Record { fields, .. } => {
+            for f in fields {
+                if let Some(v) = &f.value {
+                    collect_calls_expr(v, out);
+                }
+            }
+        }
+        ast::ExprKind::Tuple(xs) | ast::ExprKind::Array(xs) => {
+            for x in xs {
+                collect_calls_expr(x, out);
+            }
+        }
+        ast::ExprKind::Literal(_)
+        | ast::ExprKind::Name(_)
+        | ast::ExprKind::ReceiverMember(_)
+        | ast::ExprKind::Ascribed { .. }
+        | ast::ExprKind::AddrOf { .. }
+        | ast::ExprKind::OptionalChain { .. }
+        | ast::ExprKind::Xor { .. }
+        | ast::ExprKind::Give { .. }
+        | ast::ExprKind::Pipeline { .. }
+        | ast::ExprKind::TypeApply { .. }
+        | ast::ExprKind::Index { .. }
+        | ast::ExprKind::Slice { .. }
+        | ast::ExprKind::Closure { .. }
+        | ast::ExprKind::Go { .. }
+        | ast::ExprKind::Select { .. }
+        | ast::ExprKind::Return(_)
+        | ast::ExprKind::Break
+        | ast::ExprKind::Continue
+        | ast::ExprKind::MetaEval(_)
+        | ast::ExprKind::MetaSplice(_)
+        | ast::ExprKind::Quote { .. }
+        | ast::ExprKind::MetaBlock(_)
+        | ast::ExprKind::SyntaxExt { .. } => {}
     }
 }
 

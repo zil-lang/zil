@@ -308,6 +308,10 @@ impl<K: Eq + Clone, V: Eq + Clone> MustFacts<K, V> {
         self.entries.retain(|(k, v)| keep(k, v));
     }
     #[inline]
+    pub fn remove(&mut self, key: &K) {
+        self.entries.retain(|(k, _)| k != key);
+    }
+    #[inline]
     pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
         self.entries.iter().map(|(k, v)| (k, v))
     }
@@ -564,11 +568,17 @@ pub struct State {
     pub tags: MustFacts<Local, Place>,
     /// The declared drop flag `local` equals "`place` is fully initialized".
     pub flags: MustFacts<Local, Place>,
-    /// Canonical pairs `(a, b)` with `a < b` proven unequal (`a != b`) on every path (`zil_scope.md §4.2`).
+    /// Canonical pairs `(a, b)` with `a < b` proven unequal (`a != b`) on every path (`zil_scope.md §4.2, §4.3`).
     pub neq: MustFacts<(Local, Local), ()>,
     /// Intra-block boolean comparison facts: `cond` equals `(a != b)` if `on_true`,
     /// or `(a == b)` if `!on_true` (transient; not part of certificate claims).
     pub neq_conds: MustFacts<Local, (Local, Local, bool)>,
+    /// Flow-sensitive scope ownership: `place` owns compile-time scope identity `rho` (`zil_scope.md §3.4`).
+    pub scope_owners: MustFacts<Place, zil_ir::body::ScopeIdentity>,
+    /// Flow-sensitive scope pointer / derived-borrow provenance: `local` depends on `rho` (`zil_scope.md §3.4, §4.2`).
+    pub ptr_scopes: MustFacts<Local, zil_ir::body::ScopeIdentity>,
+    /// Scope identities proven alive on every path reaching this point (`zil_scope.md §3.4, §4.2`).
+    pub live_scopes: MustFacts<zil_ir::body::ScopeIdentity, ()>,
     /// Loans each local may keep alive.
     pub carries: Carries,
 }
@@ -584,6 +594,9 @@ impl State {
             flags: MustFacts::default(),
             neq: MustFacts::default(),
             neq_conds: MustFacts::default(),
+            scope_owners: MustFacts::default(),
+            ptr_scopes: MustFacts::default(),
+            live_scopes: MustFacts::default(),
             carries: Carries::empty(locals, loans),
         }
     }
@@ -606,6 +619,9 @@ impl State {
         changed |= self.flags.meet_with_changed(&other.flags);
         changed |= self.neq.meet_with_changed(&other.neq);
         changed |= self.neq_conds.meet_with_changed(&other.neq_conds);
+        changed |= self.scope_owners.meet_with_changed(&other.scope_owners);
+        changed |= self.ptr_scopes.meet_with_changed(&other.ptr_scopes);
+        changed |= self.live_scopes.meet_with_changed(&other.live_scopes);
         changed |= self.carries.join_with_changed(&other.carries);
         changed
     }
@@ -617,6 +633,9 @@ impl State {
             && self.tags.covers(&other.tags)
             && self.flags.covers(&other.flags)
             && self.neq.covers(&other.neq)
+            && self.scope_owners.covers(&other.scope_owners)
+            && self.ptr_scopes.covers(&other.ptr_scopes)
+            && self.live_scopes.covers(&other.live_scopes)
             && self.carries.leq(&other.carries)
     }
 }

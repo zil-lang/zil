@@ -36,6 +36,21 @@ impl LoanKind {
     }
 }
 
+/// Metadata when a loan borrows through a `ScopePtr` (`zil_scope.md §4.2–§4.3, §7.1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScopeSlotLoan {
+    /// Local holding the `ScopePtr` that was dereferenced (if directly local-rooted).
+    pub ptr_local: Option<Local>,
+    /// Root pointee type of the `ScopePtr` (whole-slot type for §11.1 separation).
+    pub root_ty: zil_ir::body::TyId,
+    /// Projection suffix AFTER the `ScopePtr` deref.
+    pub suffix: Vec<zil_ir::body::Projection>,
+    /// Whether `suffix` contains another `Deref`/`CompactDeref` (disables `a != b` proof).
+    pub has_inner_deref: bool,
+    /// Explicit `Region::Param(r)` of the `ScopePtr` type, if any.
+    pub static_region: Option<u32>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Loan {
     pub origin: OpLocation,
@@ -48,7 +63,7 @@ pub struct Loan {
     /// loan can store further loans into it.
     pub stores_addresses: bool,
     /// Whether this loan was created by `IntrinsicOp::StoreBorrow` (`store_at`
-    /// / `store_at_mut`).
+    /// / `store_at_mut`) or `IntrinsicOp::PoolGet` (`pool.get` / `pool.get_mut`).
     pub is_store_borrow: bool,
     /// Whether `place` is proven to denote a unique owning storage location in
     /// the current frame (not a `Desc` indirection and no `Deref` projection).
@@ -65,6 +80,9 @@ pub struct Loan {
     /// summary, lists the exact `(FieldRef, LoanKind)` footprint on `place`
     /// (`zil_scope.md §7.3–§7.4`). `None` covers the entire `place`.
     pub field_mask: Option<Vec<(FieldRef, LoanKind)>>,
+    /// When this loan borrows through a `ScopePtr` (`h.f^`/`h.f~`/`h.*^`/`h.*~`),
+    /// records the `(type, field_path, ptr_local)` metadata for `(scope, type, field)` conflict checks.
+    pub scope_slot: Option<ScopeSlotLoan>,
 }
 
 #[derive(Clone, Debug)]
@@ -79,6 +97,8 @@ pub struct LoanTable {
     anchored_loans_by_local: Vec<BitSet>,
     /// Per-capture bitset of loan ids whose `place.root == PlaceRoot::Capture(c)`.
     loans_by_capture: Vec<BitSet>,
+    /// Bitset of loan ids whose `scope_slot.is_some()`.
+    scope_slot_loans: BitSet,
 }
 
 fn resolve_store_borrow_place(body: &Body, arg_place: &Place) -> Place {
@@ -244,6 +264,62 @@ fn local_used_only_as_call_arg0(
     target_fn
 }
 
+/// Extracts `ScopeSlotLoan` metadata when `place` dereferences a `TyKind::ScopePtr`.
+pub(crate) fn extract_scope_slot(
+    place: &Place,
+    cx: &dyn zil_ir::body::PlaceTypes,
+    tys: &TyTable,
+) -> Option<ScopeSlotLoan> {
+    let mut current_ty = match place.root {
+        PlaceRoot::Local(l) => cx.local_ty(l)?,
+        PlaceRoot::Capture(i) => cx.capture_ty(i)?,
+    };
+    let mut found: Option<(usize, zil_ir::body::TyId, Option<u32>)> = None;
+    for (idx, step) in place.projections.iter().enumerate() {
+        if matches!(
+            step,
+            zil_ir::body::Projection::Deref | zil_ir::body::Projection::CompactDeref(_)
+        ) && let Some(TyKind::ScopePtr {
+            pointee, region, ..
+        }) = tys.get(current_ty)
+        {
+            let static_region = match region {
+                zil_ir::body::Region::Param(r) => Some(*r),
+                zil_ir::body::Region::Static | zil_ir::body::Region::Var(_) => None,
+            };
+            found = Some((idx, *pointee, static_region));
+        }
+        let prefix = Place {
+            root: place.root,
+            projections: place.projections[..=idx].to_vec(),
+        };
+        current_ty = type_place(&prefix, cx).ok()?.ty();
+    }
+    let (deref_idx, root_ty, static_region) = found?;
+    let ptr_local = if deref_idx == 0 {
+        match place.root {
+            PlaceRoot::Local(l) => Some(l),
+            PlaceRoot::Capture(_) => None,
+        }
+    } else {
+        None
+    };
+    let suffix = place.projections[deref_idx + 1..].to_vec();
+    let has_inner_deref = suffix.iter().any(|p| {
+        matches!(
+            p,
+            zil_ir::body::Projection::Deref | zil_ir::body::Projection::CompactDeref(_)
+        )
+    });
+    Some(ScopeSlotLoan {
+        ptr_local,
+        root_ty,
+        suffix,
+        has_inner_deref,
+        static_region,
+    })
+}
+
 impl LoanTable {
     pub fn build(body: &Body, tys: &TyTable, sigs: &Sigs<'_>) -> Self {
         let mut region_count = 0u32;
@@ -322,7 +398,13 @@ impl LoanTable {
                 let deref_region = place
                     .projections
                     .iter()
-                    .rposition(|p| matches!(p, zil_ir::body::Projection::Deref))
+                    .rposition(|p| {
+                        matches!(
+                            p,
+                            zil_ir::body::Projection::Deref
+                                | zil_ir::body::Projection::CompactDeref(_)
+                        )
+                    })
                     .and_then(|idx| {
                         let prefix = Place {
                             root: place.root,
@@ -330,13 +412,20 @@ impl LoanTable {
                         };
                         let t = type_place(&prefix, &cx).ok()?.ty();
                         match tys.get(t) {
-                            Some(zil_ir::body::TyKind::Ref {
-                                region: zil_ir::body::Region::Param(r),
-                                ..
-                            }) => Some(*r),
+                            Some(
+                                zil_ir::body::TyKind::Ref {
+                                    region: zil_ir::body::Region::Param(r),
+                                    ..
+                                }
+                                | zil_ir::body::TyKind::ScopePtr {
+                                    region: zil_ir::body::Region::Param(r),
+                                    ..
+                                },
+                            ) => Some(*r),
                             _ => None,
                         }
                     });
+                let scope_slot = extract_scope_slot(place, &cx, tys);
                 let field_mask = if matches!(value, Rvalue::Ref { .. })
                     && let Some(tmp) = dest_place.as_local()
                     && let Some(fid) = local_used_only_as_call_arg0(body, b, i, tmp)
@@ -384,6 +473,7 @@ impl LoanTable {
                     proven_unique_owner,
                     deref_region,
                     field_mask,
+                    scope_slot,
                 }));
             }
             if let Terminator::Call {
@@ -436,6 +526,7 @@ impl LoanTable {
                     proven_unique_owner,
                     deref_region: None,
                     field_mask: None,
+                    scope_slot: None,
                 }));
             }
         }
@@ -445,6 +536,7 @@ impl LoanTable {
         );
         let mut loans_by_local = vec![BitSet::new(loan_len); body.locals.len()];
         let mut anchored_loans_by_local = vec![BitSet::new(loan_len); body.locals.len()];
+        let mut scope_slot_loans = BitSet::new(loan_len);
         let capture_len = body
             .closure
             .and_then(|c| tys.closure(c))
@@ -453,6 +545,9 @@ impl LoanTable {
         for (idx, loan) in loans.iter().enumerate() {
             if let Some(l) = loan {
                 by_origin.entry(l.origin).or_insert(idx);
+                if l.scope_slot.is_some() {
+                    scope_slot_loans.insert(idx);
+                }
                 match l.place.root {
                     PlaceRoot::Local(loc) => {
                         let li = loc.index();
@@ -482,6 +577,7 @@ impl LoanTable {
             loans_by_local,
             anchored_loans_by_local,
             loans_by_capture,
+            scope_slot_loans,
         }
     }
 
@@ -519,6 +615,11 @@ impl LoanTable {
     pub fn anchored_loans_for_local(&self, local: Local) -> Option<&BitSet> {
         let mask = self.anchored_loans_by_local.get(local.index())?;
         (!mask.is_empty()).then_some(mask)
+    }
+    /// All loan ids that borrow through a `ScopePtr`.
+    #[inline]
+    pub fn scope_slot_loans(&self) -> Option<&BitSet> {
+        (!self.scope_slot_loans.is_empty()).then_some(&self.scope_slot_loans)
     }
     pub fn resolve(&self, origin: LoanOrigin) -> Option<usize> {
         match origin {

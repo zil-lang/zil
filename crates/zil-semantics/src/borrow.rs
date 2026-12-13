@@ -47,14 +47,14 @@ fn deref_count(place: &Place) -> usize {
     place
         .projections
         .iter()
-        .filter(|p| matches!(p, Projection::Deref))
+        .filter(|p| matches!(p, Projection::Deref | Projection::CompactDeref(_)))
         .count()
 }
 
 /// Whether `a` and `b` are proven disjoint in `state`, combining structural
 /// disjointness (`Place::relation`) with flow-sensitive guarded index
 /// inequalities (`i != j`, `i < j`, etc., `zil_scope.md §12 L508–L509`).
-/// Any `Projection::Deref` after the differing `Index` prevents proving
+/// Any `Projection::Deref` or `CompactDeref` after the differing `Index` prevents proving
 /// disjointness because distinct element slots may hold aliasing references.
 pub(crate) fn places_disjoint_in_state(state: &State, a: &Place, b: &Place) -> bool {
     if a.relation(b) == PlaceRelation::Disjoint {
@@ -74,10 +74,10 @@ pub(crate) fn places_disjoint_in_state(state: &State, a: &Place, b: &Place) -> b
             if state.neq.get(&pair).is_some()
                 && !a.projections[idx + 1..]
                     .iter()
-                    .any(|p| matches!(p, Projection::Deref))
+                    .any(|p| matches!(p, Projection::Deref | Projection::CompactDeref(_)))
                 && !b.projections[idx + 1..]
                     .iter()
-                    .any(|p| matches!(p, Projection::Deref))
+                    .any(|p| matches!(p, Projection::Deref | Projection::CompactDeref(_)))
             {
                 return true;
             }
@@ -238,7 +238,8 @@ impl Kernel<'_> {
             Projection::ErrorArm(_)
             | Projection::Index(_)
             | Projection::ConstIndex(_)
-            | Projection::Deref => None,
+            | Projection::Deref
+            | Projection::CompactDeref(_) => None,
         }
     }
 
@@ -266,6 +267,21 @@ impl Kernel<'_> {
 
     // ---- conflicts -----------------------------------------------------------
 
+    /// Whether two compile-time scope identities are guaranteed distinct (`zil_scope.md §3.4`).
+    /// Two `Param` identities are NEVER assumed distinct (`§12 L510`: distinct scope params
+    /// `<@a, @b>` may bind to the same scope at the call site).
+    pub(crate) fn scope_identities_apart(
+        a: Option<zil_ir::body::ScopeIdentity>,
+        b: Option<zil_ir::body::ScopeIdentity>,
+    ) -> bool {
+        use zil_ir::body::ScopeIdentity as S;
+        match (a, b) {
+            (Some(S::Param(_)), Some(S::Param(_))) => false,
+            (Some(x), Some(y)) => x != y,
+            (None, _) | (_, None) => false,
+        }
+    }
+
     pub(crate) fn loan_conflict(
         &self,
         state: &State,
@@ -275,6 +291,75 @@ impl Kernel<'_> {
         if state.carries.is_empty() {
             return Ok(());
         }
+        // `(scope, type, field)` conflict check for accesses through `ScopePtr` (`zil_scope.md §4.2–§4.3, §7.1`).
+        let cx = self.body.cx(self.tys);
+        if let Some(acc_slot) = crate::loans::extract_scope_slot(place, &cx, self.tys)
+            && let Some(slot_mask) = self.loans.scope_slot_loans()
+        {
+            let acc_scope = acc_slot
+                .ptr_local
+                .and_then(|l| state.ptr_scopes.get(&l).copied())
+                .or_else(|| {
+                    acc_slot
+                        .static_region
+                        .map(zil_ir::body::ScopeIdentity::Param)
+                });
+            let acc_suffix_place = Place {
+                root: PlaceRoot::Local(Local(0)),
+                projections: acc_slot.suffix.clone(),
+            };
+            for id in state.carries.all_intersecting(slot_mask).iter() {
+                let Some(loan) = self.loans.get(id) else {
+                    continue;
+                };
+                let Some(loan_slot) = &loan.scope_slot else {
+                    continue;
+                };
+                if !conflicts(access, loan.kind) {
+                    continue;
+                }
+                let loan_scope = loan_slot
+                    .ptr_local
+                    .and_then(|l| state.ptr_scopes.get(&l).copied())
+                    .or_else(|| {
+                        loan_slot
+                            .static_region
+                            .map(zil_ir::body::ScopeIdentity::Param)
+                    });
+                if Self::scope_identities_apart(acc_scope, loan_scope) {
+                    continue;
+                }
+                if !self
+                    .tys
+                    .same_erased_region(acc_slot.root_ty, loan_slot.root_ty)
+                {
+                    continue;
+                }
+                let loan_suffix_place = Place {
+                    root: PlaceRoot::Local(Local(0)),
+                    projections: loan_slot.suffix.clone(),
+                };
+                if places_disjoint_in_state(state, &acc_suffix_place, &loan_suffix_place) {
+                    continue;
+                }
+                // Built-in `a != b` disjointness on same-scope `T@p` (`zil_scope.md §4.3`),
+                // valid only when neither path traverses another deref after `a` / `b`.
+                if !acc_slot.has_inner_deref
+                    && !loan_slot.has_inner_deref
+                    && let (Some(la), Some(lb)) = (acc_slot.ptr_local, loan_slot.ptr_local)
+                    && la != lb
+                {
+                    let pair = if la <= lb { (la, lb) } else { (lb, la) };
+                    if state.neq.get(&pair).is_some() {
+                        continue;
+                    }
+                }
+                return Err(ViolationKind::LoanConflict {
+                    place: place.clone(),
+                    loan: loan.origin,
+                });
+            }
+        }
         let Some(root_mask) = self.loans.loans_for_root(place.root) else {
             return Ok(());
         };
@@ -282,6 +367,11 @@ impl Kernel<'_> {
             let Some(loan) = self.loans.get(id) else {
                 continue;
             };
+            // Scope-pointer slot loans were already checked precisely by `(scope, type, field)` above;
+            // they do NOT block unrelated accesses to the `ScopePtr` local variable itself.
+            if loan.scope_slot.is_some() && place.first_deref().is_none() {
+                continue;
+            }
             if let Some(fields) = &loan.field_mask {
                 for (fref, fkind) in fields {
                     let fp = loan.place.clone().field(*fref);
@@ -759,6 +849,21 @@ impl Kernel<'_> {
                             let Some(pt) = sig.params.get(idx as usize) else {
                                 continue;
                             };
+                            // Hidden `&ScopeArena` / `&mut ScopeArena` parameters carry scope
+                            // placement/base authority (tracked by `ptr_scopes`), never a borrow
+                            // loan carried by the returned `ScopePtr`.
+                            if matches!(
+                                self.tys.get(*pt),
+                                Some(zil_ir::body::TyKind::Ref { pointee, .. })
+                                    if matches!(
+                                        self.tys.get(*pointee),
+                                        Some(zil_ir::body::TyKind::Opaque(
+                                            zil_ir::body::OpaqueTy::ScopeArena { .. }
+                                        ))
+                                    )
+                            ) {
+                                continue;
+                            }
                             if !bit_ok
                                 || !self
                                     .tys
@@ -1000,7 +1105,39 @@ impl Kernel<'_> {
                 }
             }
             Terminator::Call {
-                callee: zil_ir::body::Callee::Intrinsic(zil_ir::body::IntrinsicOp::StorePop),
+                callee:
+                    zil_ir::body::Callee::Intrinsic(
+                        zil_ir::body::IntrinsicOp::ScopePlace { .. }
+                        | zil_ir::body::IntrinsicOp::ScopeTryPlace { .. },
+                    ),
+                ..
+            } => {
+                // Placement returns a `ScopePtr` (tracked by `ptr_scopes`), never a borrow
+                // loan of `&mut ScopeArena` (`arg 0`). Only propagate loans carried inside
+                // the placed value (`arg 1`).
+                let val_accesses = accesses.iter().filter(|a| a.role == OperandRole::Arg(1));
+                let out = self.operand_loans(
+                    state,
+                    val_accesses.map(|a| (a.role, a.access, a.place.as_ref())),
+                );
+                (out, None)
+            }
+            Terminator::Call {
+                callee:
+                    zil_ir::body::Callee::Intrinsic(
+                        zil_ir::body::IntrinsicOp::ScopeArenaNew { .. }
+                        | zil_ir::body::IntrinsicOp::ScopeArenaReset
+                        | zil_ir::body::IntrinsicOp::PoolNew
+                        | zil_ir::body::IntrinsicOp::PoolPut
+                        | zil_ir::body::IntrinsicOp::PoolLen,
+                    ),
+                ..
+            } => (self.empty_loans(), None),
+            Terminator::Call {
+                callee:
+                    zil_ir::body::Callee::Intrinsic(
+                        zil_ir::body::IntrinsicOp::StorePop | zil_ir::body::IntrinsicOp::PoolRemove,
+                    ),
                 dest,
                 ..
             } => {
@@ -1060,7 +1197,16 @@ impl Kernel<'_> {
                         | zil_ir::body::IntrinsicOp::StoreLen
                         | zil_ir::body::IntrinsicOp::StoreCapacity
                         | zil_ir::body::IntrinsicOp::StoreBorrow { .. }
-                        | zil_ir::body::IntrinsicOp::StoreSliceBorrow { .. },
+                        | zil_ir::body::IntrinsicOp::StoreSliceBorrow { .. }
+                        | zil_ir::body::IntrinsicOp::ScopeArenaNew { .. }
+                        | zil_ir::body::IntrinsicOp::ScopeArenaReset
+                        | zil_ir::body::IntrinsicOp::ScopePlace { .. }
+                        | zil_ir::body::IntrinsicOp::ScopeTryPlace { .. }
+                        | zil_ir::body::IntrinsicOp::PoolNew
+                        | zil_ir::body::IntrinsicOp::PoolPut
+                        | zil_ir::body::IntrinsicOp::PoolGet { .. }
+                        | zil_ir::body::IntrinsicOp::PoolRemove
+                        | zil_ir::body::IntrinsicOp::PoolLen,
                     ),
                 ..
             } => false,
@@ -1383,6 +1529,7 @@ impl Kernel<'_> {
     /// kept local's loan.
     pub(crate) fn prune(&self, state: &mut State, live: &BitSet) {
         if !state.carries.has_fields() && state.carries.all_non_empty_in(live) {
+            state.ptr_scopes.retain(|l, _| live.contains(l.index()));
             return;
         }
         let n = state.carries.locals();
@@ -1426,6 +1573,7 @@ impl Kernel<'_> {
         for l in to_clear {
             state.carries.clear(Local::from_index(l));
         }
+        state.ptr_scopes.retain(|l, _| keep.contains(l.index()));
     }
 
     fn extract_task_result_ty(&self, mut ty: zil_ir::body::TyId) -> Option<zil_ir::body::TyId> {
@@ -1447,6 +1595,7 @@ impl Kernel<'_> {
                 | zil_ir::body::TyKind::Tuple(_)
                 | zil_ir::body::TyKind::Array { .. }
                 | zil_ir::body::TyKind::Slice(_)
+                | zil_ir::body::TyKind::ScopePtr { .. }
                 | zil_ir::body::TyKind::RawPtr { .. }
                 | zil_ir::body::TyKind::FnPtr { .. }
                 | zil_ir::body::TyKind::Closure { .. }

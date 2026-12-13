@@ -465,6 +465,7 @@ fn raw_wire_forged_owned_dyn_context_bypass_is_rejected_by_checker() {
             fields: vec![],
         }],
         user_drop: false,
+        scope_addr: None,
     });
     let empty_args = tys.intern_args(GenericArgs {
         tys: vec![],
@@ -505,6 +506,7 @@ fn raw_wire_forged_owned_dyn_context_bypass_is_rejected_by_checker() {
             }],
         }],
         user_drop: false,
+        scope_addr: None,
     });
     let r0_args = tys.intern_args(GenericArgs {
         tys: vec![],
@@ -875,6 +877,7 @@ fn raw_wire_valid_cert_forged_exclusive_provider_in_shared_context_rejected() {
         type_params: 0,
         region_params: 1,
         user_drop: false,
+        scope_addr: None,
         variants: vec![VariantDef {
             name: "MutProvider".into(),
             fields: vec![FieldDef {
@@ -889,6 +892,7 @@ fn raw_wire_valid_cert_forged_exclusive_provider_in_shared_context_rejected() {
         type_params: 0,
         region_params: 1,
         user_drop: false,
+        scope_addr: None,
         variants: vec![VariantDef {
             name: "SharedCtx".into(),
             fields: vec![FieldDef {
@@ -903,6 +907,7 @@ fn raw_wire_valid_cert_forged_exclusive_provider_in_shared_context_rejected() {
         type_params: 0,
         region_params: 0,
         user_drop: false,
+        scope_addr: None,
         variants: vec![VariantDef {
             name: "OutOfMemory".into(),
             fields: vec![],
@@ -1376,6 +1381,7 @@ fn raw_wire_forged_dyn_lifetime_return_attacks_rejected() {
             type_params: 0,
             region_params: 0,
             user_drop: false,
+            scope_addr: None,
             variants: vec![VariantDef {
                 name: "Provider".into(),
                 fields: vec![FieldDef {
@@ -1390,6 +1396,7 @@ fn raw_wire_forged_dyn_lifetime_return_attacks_rejected() {
             type_params: 0,
             region_params: 1,
             user_drop: false,
+            scope_addr: None,
             variants: vec![VariantDef {
                 name: "Context".into(),
                 fields: vec![FieldDef {

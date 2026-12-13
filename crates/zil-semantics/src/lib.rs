@@ -72,6 +72,7 @@ pub(crate) fn ty_holds_reference(tys: &zil_ir::body::TyTable, ty: zil_ir::body::
             | TyKind::Bool
             | TyKind::Int(_)
             | TyKind::Float(_)
+            | TyKind::ScopePtr { .. }
             | TyKind::RawPtr { .. }
             | TyKind::Param(_)
             | TyKind::FnPtr { .. }
@@ -131,6 +132,7 @@ pub(crate) fn ty_holds_store_or_bytes_desc(
             | TyKind::Bool
             | TyKind::Int(_)
             | TyKind::Float(_)
+            | TyKind::ScopePtr { .. }
             | TyKind::RawPtr { .. }
             | TyKind::Param(_)
             | TyKind::FnPtr { .. }

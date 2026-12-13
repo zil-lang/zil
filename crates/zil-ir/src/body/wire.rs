@@ -6,7 +6,7 @@
 
 use super::cert::{
     BlockInvariant, Certificate, FlagClaim, FunctionCertificate, InitClaim, LoanClaim, LoanOrigin,
-    NeqClaim, PlaceInit, TagClaim, VariantClaim,
+    NeqClaim, PlaceInit, PtrScopeClaim, ScopeIdentity, ScopeOwnerClaim, TagClaim, VariantClaim,
 };
 use super::ids::{
     AdtId, ArgsId, BlockId, ClosureId, ConstId, DynId, FieldIdx, FnId, ForeignId, Local, RegionVid,
@@ -22,7 +22,8 @@ use super::place::{FieldRef, Place, PlaceRoot, Projection};
 use super::source_map::{FunctionSourceMap, OpLocation, SourceMap, SourceRelation};
 use super::ty::{
     AdtDef, AdtKind, ClosureDef, ClosureKind, DynDef, DynSlotSig, FieldDef, FloatTy, GenericArgs,
-    IntTy, Mutability, OpaqueTy, ParamEnv, Region, SyncCellKind, TyKind, TyTable, VariantDef,
+    IntTy, Mutability, OpaqueTy, ParamEnv, Region, ScopeAddr, SyncCellKind, TyKind, TyTable,
+    VariantDef,
 };
 use zil_base::{FileId, Fingerprint, NodeId, Span};
 
@@ -378,6 +379,22 @@ fn decode_sync_cell(r: &mut Reader<'_>) -> Result<SyncCellKind, WireError> {
     }
 }
 
+fn encode_scope_addr(w: &mut Writer, a: ScopeAddr) {
+    w.u8(match a {
+        ScopeAddr::Native => 0,
+        ScopeAddr::U32 => 1,
+        ScopeAddr::U16 => 2,
+    });
+}
+fn decode_scope_addr(r: &mut Reader<'_>) -> Result<ScopeAddr, WireError> {
+    match r.u8()? {
+        0 => Ok(ScopeAddr::Native),
+        1 => Ok(ScopeAddr::U32),
+        2 => Ok(ScopeAddr::U16),
+        t => Err(WireError::InvalidTag("ScopeAddr", t)),
+    }
+}
+
 fn encode_opaque(w: &mut Writer, o: &OpaqueTy) {
     match o {
         OpaqueTy::ByteBuffer => w.u8(0),
@@ -419,6 +436,18 @@ fn encode_opaque(w: &mut Writer, o: &OpaqueTy) {
             encode_sync_cell(w, *k);
         }
         OpaqueTy::CVoid => w.u8(11),
+        OpaqueTy::ScopeArena { addr } => {
+            w.u8(12);
+            encode_scope_addr(w, *addr);
+        }
+        OpaqueTy::Pool { element } => {
+            w.u8(13);
+            w.u32(element.0);
+        }
+        OpaqueTy::PoolKey { region } => {
+            w.u8(14);
+            encode_region(w, region);
+        }
     }
 }
 fn decode_opaque(r: &mut Reader<'_>) -> Result<OpaqueTy, WireError> {
@@ -452,6 +481,15 @@ fn decode_opaque(r: &mut Reader<'_>) -> Result<OpaqueTy, WireError> {
         }),
         10 => Ok(OpaqueTy::SyncCell(decode_sync_cell(r)?)),
         11 => Ok(OpaqueTy::CVoid),
+        12 => Ok(OpaqueTy::ScopeArena {
+            addr: decode_scope_addr(r)?,
+        }),
+        13 => Ok(OpaqueTy::Pool {
+            element: TyId(r.u32()?),
+        }),
+        14 => Ok(OpaqueTy::PoolKey {
+            region: decode_region(r)?,
+        }),
         t => Err(WireError::InvalidTag("OpaqueTy", t)),
     }
 }
@@ -554,6 +592,16 @@ fn encode_ty_kind(w: &mut Writer, k: &TyKind) {
             w.bool(*write);
             w.u32(pointee.0);
         }
+        TyKind::ScopePtr {
+            region,
+            addr,
+            pointee,
+        } => {
+            w.u8(20);
+            encode_region(w, region);
+            encode_scope_addr(w, *addr);
+            w.u32(pointee.0);
+        }
     }
 }
 fn decode_ty_kind(r: &mut Reader<'_>) -> Result<TyKind, WireError> {
@@ -616,6 +664,11 @@ fn decode_ty_kind(r: &mut Reader<'_>) -> Result<TyKind, WireError> {
             write: r.bool()?,
             pointee: TyId(r.u32()?),
         }),
+        20 => Ok(TyKind::ScopePtr {
+            region: decode_region(r)?,
+            addr: decode_scope_addr(r)?,
+            pointee: TyId(r.u32()?),
+        }),
         t => Err(WireError::InvalidTag("TyKind", t)),
     }
 }
@@ -649,6 +702,7 @@ fn encode_adt_def(w: &mut Writer, d: &AdtDef) {
         });
     });
     w.bool(d.user_drop);
+    w.opt(d.scope_addr.as_ref(), |w, a| encode_scope_addr(w, *a));
 }
 fn decode_adt_def(r: &mut Reader<'_>) -> Result<AdtDef, WireError> {
     let name = r.string()?;
@@ -672,6 +726,7 @@ fn decode_adt_def(r: &mut Reader<'_>) -> Result<AdtDef, WireError> {
         Ok(VariantDef { name, fields })
     })?;
     let user_drop = r.bool()?;
+    let scope_addr = r.opt(decode_scope_addr)?;
     Ok(AdtDef {
         name,
         kind,
@@ -679,6 +734,7 @@ fn decode_adt_def(r: &mut Reader<'_>) -> Result<AdtDef, WireError> {
         region_params,
         variants,
         user_drop,
+        scope_addr,
     })
 }
 
@@ -782,6 +838,10 @@ fn encode_place(w: &mut Writer, p: &Place) {
             w.u32(*i);
         }
         Projection::Deref => w.u8(5),
+        Projection::CompactDeref(l) => {
+            w.u8(6);
+            w.u32(l.0);
+        }
     });
 }
 fn decode_place(r: &mut Reader<'_>) -> Result<Place, WireError> {
@@ -802,6 +862,7 @@ fn decode_place(r: &mut Reader<'_>) -> Result<Place, WireError> {
         3 => Ok(Projection::Index(Local(r.u32()?))),
         4 => Ok(Projection::ConstIndex(r.u32()?)),
         5 => Ok(Projection::Deref),
+        6 => Ok(Projection::CompactDeref(Local(r.u32()?))),
         t => Err(WireError::InvalidTag("Projection", t)),
     })?;
     Ok(Place { root, projections })
@@ -1300,6 +1361,27 @@ fn encode_intrinsic(w: &mut Writer, op: IntrinsicOp) {
             w.u8(50);
             encode_mutability(w, mutability);
         }
+        IntrinsicOp::ScopeArenaNew { addr } => {
+            w.u8(51);
+            encode_scope_addr(w, addr);
+        }
+        IntrinsicOp::ScopeArenaReset => w.u8(52),
+        IntrinsicOp::ScopePlace { addr } => {
+            w.u8(53);
+            encode_scope_addr(w, addr);
+        }
+        IntrinsicOp::ScopeTryPlace { addr } => {
+            w.u8(54);
+            encode_scope_addr(w, addr);
+        }
+        IntrinsicOp::PoolNew => w.u8(55),
+        IntrinsicOp::PoolPut => w.u8(56),
+        IntrinsicOp::PoolGet { mutability } => {
+            w.u8(57);
+            encode_mutability(w, mutability);
+        }
+        IntrinsicOp::PoolRemove => w.u8(58),
+        IntrinsicOp::PoolLen => w.u8(59),
     }
 }
 fn encode_memory_order(w: &mut Writer, o: super::inst::MemoryOrder) {
@@ -1383,6 +1465,23 @@ fn decode_intrinsic(r: &mut Reader<'_>) -> Result<IntrinsicOp, WireError> {
         50 => Ok(IntrinsicOp::StoreSliceBorrow {
             mutability: decode_mutability(r)?,
         }),
+        51 => Ok(IntrinsicOp::ScopeArenaNew {
+            addr: decode_scope_addr(r)?,
+        }),
+        52 => Ok(IntrinsicOp::ScopeArenaReset),
+        53 => Ok(IntrinsicOp::ScopePlace {
+            addr: decode_scope_addr(r)?,
+        }),
+        54 => Ok(IntrinsicOp::ScopeTryPlace {
+            addr: decode_scope_addr(r)?,
+        }),
+        55 => Ok(IntrinsicOp::PoolNew),
+        56 => Ok(IntrinsicOp::PoolPut),
+        57 => Ok(IntrinsicOp::PoolGet {
+            mutability: decode_mutability(r)?,
+        }),
+        58 => Ok(IntrinsicOp::PoolRemove),
+        59 => Ok(IntrinsicOp::PoolLen),
         t => Err(WireError::InvalidTag("IntrinsicOp", t)),
     }
 }
@@ -1786,6 +1885,35 @@ fn decode_foreign_decl(r: &mut Reader<'_>) -> Result<ForeignDecl, WireError> {
 
 // ---- certificate -----------------------------------------------------------
 
+fn encode_scope_identity(w: &mut Writer, id: &ScopeIdentity) {
+    match id {
+        ScopeIdentity::Param(p) => {
+            w.u8(0);
+            w.u32(*p);
+        }
+        ScopeIdentity::Lexical(s) => {
+            w.u8(1);
+            w.u32(s.0);
+        }
+        ScopeIdentity::Instance(loc) => {
+            w.u8(2);
+            w.u32(loc.block.0);
+            w.opt(loc.instruction.as_ref(), |w, i| w.u32(*i));
+        }
+    }
+}
+fn decode_scope_identity(r: &mut Reader<'_>) -> Result<ScopeIdentity, WireError> {
+    match r.u8()? {
+        0 => Ok(ScopeIdentity::Param(r.u32()?)),
+        1 => Ok(ScopeIdentity::Lexical(ScopeId(r.u32()?))),
+        2 => Ok(ScopeIdentity::Instance(OpLocation {
+            block: BlockId(r.u32()?),
+            instruction: r.opt(Reader::u32)?,
+        })),
+        t => Err(WireError::InvalidTag("ScopeIdentity", t)),
+    }
+}
+
 fn encode_fn_cert(w: &mut Writer, c: &FunctionCertificate) {
     w.u32(c.function.0);
     w.vec(&c.invariants, |w, inv| {
@@ -1829,6 +1957,15 @@ fn encode_fn_cert(w: &mut Writer, c: &FunctionCertificate) {
             w.u32(n.left.0);
             w.u32(n.right.0);
         });
+        w.vec(&inv.scope_owners, |w, o| {
+            encode_place(w, &o.place);
+            encode_scope_identity(w, &o.identity);
+        });
+        w.vec(&inv.ptr_scopes, |w, p| {
+            w.u32(p.holder.0);
+            encode_scope_identity(w, &p.identity);
+        });
+        w.vec(&inv.live_scopes, encode_scope_identity);
     });
 }
 fn decode_fn_cert(r: &mut Reader<'_>) -> Result<FunctionCertificate, WireError> {
@@ -1882,6 +2019,19 @@ fn decode_fn_cert(r: &mut Reader<'_>) -> Result<FunctionCertificate, WireError> 
                 right: Local(r.u32()?),
             })
         })?;
+        let scope_owners = r.vec(|r| {
+            Ok(ScopeOwnerClaim {
+                place: decode_place(r)?,
+                identity: decode_scope_identity(r)?,
+            })
+        })?;
+        let ptr_scopes = r.vec(|r| {
+            Ok(PtrScopeClaim {
+                holder: Local(r.u32()?),
+                identity: decode_scope_identity(r)?,
+            })
+        })?;
+        let live_scopes = r.vec(decode_scope_identity)?;
         Ok(BlockInvariant {
             block,
             init,
@@ -1890,6 +2040,9 @@ fn decode_fn_cert(r: &mut Reader<'_>) -> Result<FunctionCertificate, WireError> 
             flags,
             loans,
             neq,
+            scope_owners,
+            ptr_scopes,
+            live_scopes,
         })
     })?;
     Ok(FunctionCertificate {

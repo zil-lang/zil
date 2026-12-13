@@ -8,7 +8,7 @@
 
 use crate::thir::FnRef;
 use std::collections::HashMap;
-use zil_ir::body::{ClosureKind, FloatTy, IntTy};
+use zil_ir::body::{ClosureKind, FloatTy, IntTy, ScopeAddr};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Ty(pub(crate) u32);
@@ -24,6 +24,40 @@ pub struct TraitRef(pub u32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct VarId(u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ScopeAddrVarId(u32);
+
+/// Scope addressing representation during type inference and specialization.
+///
+/// Ordinary structs with bare `T@` fields and generic `<@r>` functions are
+/// polymorphic over whether the target scope uses native pointers (`Native`)
+/// or compact offsets (`U32` / `U16`); monomorphization instantiates concrete
+/// `ScopeAddr` values into body IR.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ScopeAddrSpec {
+    Concrete(ScopeAddr),
+    /// Inherits the addressing mode of the enclosing declaration's `n`-th scope parameter.
+    Param(u32),
+    /// Inference variable resolved from placement target / expected type (defaults to `Native`).
+    Var(ScopeAddrVarId),
+}
+
+impl ScopeAddrSpec {
+    pub const NATIVE: Self = Self::Concrete(ScopeAddr::Native);
+
+    pub fn is_native_concrete(self) -> bool {
+        matches!(self, Self::Concrete(ScopeAddr::Native))
+    }
+
+    #[allow(dead_code)]
+    pub fn as_concrete(self) -> Option<ScopeAddr> {
+        match self {
+            Self::Concrete(a) => Some(a),
+            Self::Param(_) | Self::Var(_) => None,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum VarKind {
@@ -41,13 +75,25 @@ pub enum OpaqueKind {
     OwnedStore(Ty),
     Mutex(Ty),
     MutexGuard(Ty),
-    Task { result: Ty, context: Option<Ty> },
+    Task {
+        result: Ty,
+        context: Option<Ty>,
+    },
     Registration(Ty),
     AsyncRegistration(Ty),
     ForeignHandle,
     CVoid,
-    ForeignCallback { params: Vec<Ty>, result: Ty },
+    ForeignCallback {
+        params: Vec<Ty>,
+        result: Ty,
+    },
     SyncCell(zil_ir::body::SyncCellKind),
+    /// Backing slot storage for a lexical scope, iteration scope, or `struct @S`.
+    ScopeArena(ScopeAddrSpec),
+    /// Generational slot pool `Pool<T>`.
+    Pool(Ty),
+    /// Generational handle `Key<@p>` bound to a specific `Pool<T>` instance.
+    PoolKey(Option<u32>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -61,6 +107,8 @@ pub enum TyData {
         adt: AdtRef,
         args: Vec<Ty>,
         regions: Vec<Option<u32>>,
+        /// Per-region addressing specialization; empty means all `Concrete(Native)`.
+        scope_addrs: Vec<ScopeAddrSpec>,
     },
     Tuple(Vec<Ty>),
     /// Anonymous tagged sum `A | B`: flattened, duplicate-free, canonically sorted.
@@ -74,6 +122,12 @@ pub enum TyData {
     Ref {
         region: Option<u32>,
         mutable: bool,
+        pointee: Ty,
+    },
+    /// Scope pointer `T@` / `T@p`.
+    ScopePtr {
+        scope: Option<u32>,
+        addr: ScopeAddrSpec,
         pointee: Ty,
     },
     /// Raw pointer `T^&` / `T~&` (`zil_scope.md §4.4`).
@@ -159,6 +213,7 @@ pub struct Types {
     data: Vec<TyData>,
     by_data: HashMap<TyData, Ty>,
     vars: Vec<(VarKind, Option<Ty>)>,
+    scope_addr_vars: Vec<Option<ScopeAddrSpec>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -221,6 +276,7 @@ fn ty_data_rank(d: &TyData) -> u8 {
         TyData::Array { .. } => 8,
         TyData::Slice(_) => 9,
         TyData::Ref { .. } => 10,
+        TyData::ScopePtr { .. } => 30,
         TyData::RawPtr { .. } => 29,
         TyData::Managed(_) => 11,
         TyData::Desc(_) => 12,
@@ -256,6 +312,17 @@ fn opaque_rank(o: &OpaqueKind) -> u8 {
         OpaqueKind::ForeignCallback { .. } => 8,
         OpaqueKind::SyncCell(_) => 9,
         OpaqueKind::CVoid => 10,
+        OpaqueKind::ScopeArena(_) => 11,
+        OpaqueKind::Pool(_) => 12,
+        OpaqueKind::PoolKey(_) => 13,
+    }
+}
+
+fn canonicalize_scope_addrs(addrs: Vec<ScopeAddrSpec>) -> Vec<ScopeAddrSpec> {
+    if addrs.iter().all(|a| a.is_native_concrete()) {
+        Vec::new()
+    } else {
+        addrs
     }
 }
 
@@ -264,7 +331,13 @@ impl Types {
         self.vars[id.0 as usize].0
     }
 
-    pub fn intern(&mut self, data: TyData) -> Ty {
+    pub fn intern(&mut self, mut data: TyData) -> Ty {
+        if let TyData::Adt { scope_addrs, .. } = &mut data
+            && !scope_addrs.is_empty()
+            && scope_addrs.iter().all(|a| a.is_native_concrete())
+        {
+            scope_addrs.clear();
+        }
         if let Some(t) = self.by_data.get(&data) {
             return *t;
         }
@@ -273,6 +346,88 @@ impl Types {
         self.by_data.insert(data, t);
         t
     }
+
+    pub fn intern_adt(&mut self, adt: AdtRef, args: Vec<Ty>, regions: Vec<Option<u32>>) -> Ty {
+        self.intern(TyData::Adt {
+            adt,
+            args,
+            regions,
+            scope_addrs: Vec::new(),
+        })
+    }
+
+    pub fn intern_adt_scoped(
+        &mut self,
+        adt: AdtRef,
+        args: Vec<Ty>,
+        regions: Vec<Option<u32>>,
+        scope_addrs: Vec<ScopeAddrSpec>,
+    ) -> Ty {
+        self.intern(TyData::Adt {
+            adt,
+            args,
+            regions,
+            scope_addrs: canonicalize_scope_addrs(scope_addrs),
+        })
+    }
+
+    pub fn fresh_scope_addr(&mut self) -> ScopeAddrSpec {
+        let id = ScopeAddrVarId(self.scope_addr_vars.len() as u32);
+        self.scope_addr_vars.push(None);
+        ScopeAddrSpec::Var(id)
+    }
+
+    pub fn shallow_scope_addr(&self, mut s: ScopeAddrSpec) -> ScopeAddrSpec {
+        while let ScopeAddrSpec::Var(id) = s {
+            match self.scope_addr_vars[id.0 as usize] {
+                Some(next) => s = next,
+                None => break,
+            }
+        }
+        s
+    }
+
+    pub fn unify_scope_addr(&mut self, a: ScopeAddrSpec, b: ScopeAddrSpec) -> Result<(), Mismatch> {
+        let a = self.shallow_scope_addr(a);
+        let b = self.shallow_scope_addr(b);
+        if a == b {
+            return Ok(());
+        }
+        match (a, b) {
+            (ScopeAddrSpec::Var(v), other) => {
+                self.scope_addr_vars[v.0 as usize] = Some(other);
+                Ok(())
+            }
+            (other, ScopeAddrSpec::Var(v)) => {
+                self.scope_addr_vars[v.0 as usize] = Some(other);
+                Ok(())
+            }
+            _ => Err(Mismatch),
+        }
+    }
+
+    pub fn zonk_scope_addr(&mut self, s: ScopeAddrSpec) -> ScopeAddrSpec {
+        let s = self.shallow_scope_addr(s);
+        match s {
+            ScopeAddrSpec::Var(v) => {
+                self.scope_addr_vars[v.0 as usize] = Some(ScopeAddrSpec::NATIVE);
+                ScopeAddrSpec::NATIVE
+            }
+            other @ (ScopeAddrSpec::Concrete(_) | ScopeAddrSpec::Param(_)) => other,
+        }
+    }
+
+    pub fn subst_scope_addr(&self, s: ScopeAddrSpec, addr_map: &[ScopeAddrSpec]) -> ScopeAddrSpec {
+        match self.shallow_scope_addr(s) {
+            ScopeAddrSpec::Param(i) => addr_map
+                .get(i as usize)
+                .copied()
+                .map(|m| self.shallow_scope_addr(m))
+                .unwrap_or(ScopeAddrSpec::NATIVE),
+            other @ (ScopeAddrSpec::Concrete(_) | ScopeAddrSpec::Var(_)) => other,
+        }
+    }
+
     pub fn data(&self, ty: Ty) -> &TyData {
         &self.data[ty.0 as usize]
     }
@@ -373,16 +528,19 @@ impl Types {
                     adt: a1,
                     args: args1,
                     regions: r1,
+                    scope_addrs: s1,
                 },
                 TyData::Adt {
                     adt: a2,
                     args: args2,
                     regions: r2,
+                    scope_addrs: s2,
                 },
             ) => a1
                 .cmp(a2)
                 .then_with(|| self.cmp_ty_slice(args1, args2, depth))
-                .then_with(|| r1.cmp(r2)),
+                .then_with(|| r1.cmp(r2))
+                .then_with(|| s1.cmp(s2)),
             (TyData::Tuple(xs), TyData::Tuple(ys)) | (TyData::Union(xs), TyData::Union(ys)) => {
                 self.cmp_ty_slice(xs, ys, depth)
             }
@@ -417,6 +575,22 @@ impl Types {
                 .then_with(|| self.cmp_ty_depth(*p1, *p2, depth + 1))
                 .then_with(|| r1.cmp(r2)),
             (
+                TyData::ScopePtr {
+                    scope: s1,
+                    addr: a1,
+                    pointee: p1,
+                },
+                TyData::ScopePtr {
+                    scope: s2,
+                    addr: a2,
+                    pointee: p2,
+                },
+            ) => self
+                .shallow_scope_addr(*a1)
+                .cmp(&self.shallow_scope_addr(*a2))
+                .then_with(|| self.cmp_ty_depth(*p1, *p2, depth + 1))
+                .then_with(|| s1.cmp(s2)),
+            (
                 TyData::RawPtr {
                     write: w1,
                     pointee: p1,
@@ -442,9 +616,14 @@ impl Types {
                     | (OpaqueKind::Mutex(e1), OpaqueKind::Mutex(e2))
                     | (OpaqueKind::MutexGuard(e1), OpaqueKind::MutexGuard(e2))
                     | (OpaqueKind::Registration(e1), OpaqueKind::Registration(e2))
-                    | (OpaqueKind::AsyncRegistration(e1), OpaqueKind::AsyncRegistration(e2)) => {
+                    | (OpaqueKind::AsyncRegistration(e1), OpaqueKind::AsyncRegistration(e2))
+                    | (OpaqueKind::Pool(e1), OpaqueKind::Pool(e2)) => {
                         self.cmp_ty_depth(*e1, *e2, depth + 1)
                     }
+                    (OpaqueKind::ScopeArena(a1), OpaqueKind::ScopeArena(a2)) => self
+                        .shallow_scope_addr(*a1)
+                        .cmp(&self.shallow_scope_addr(*a2)),
+                    (OpaqueKind::PoolKey(r1), OpaqueKind::PoolKey(r2)) => r1.cmp(r2),
                     (
                         OpaqueKind::Task {
                             result: r1,
@@ -678,8 +857,10 @@ impl Types {
     /// Probes whether `a` and `b` can unify without mutating inference state.
     pub fn can_unify(&mut self, a: Ty, b: Ty) -> bool {
         let saved = self.vars.clone();
+        let saved_addrs = self.scope_addr_vars.clone();
         let ok = self.unify(a, b).is_ok();
         self.vars = saved;
+        self.scope_addr_vars = saved_addrs;
         ok
     }
 
@@ -693,16 +874,17 @@ impl Types {
             TyData::ArrayConst { element, length } => {
                 self.occurs(v, *element) || self.occurs(v, *length)
             }
-            TyData::Ref { pointee, .. } | TyData::RawPtr { pointee, .. } => {
-                self.occurs(v, *pointee)
-            }
+            TyData::Ref { pointee, .. }
+            | TyData::ScopePtr { pointee, .. }
+            | TyData::RawPtr { pointee, .. } => self.occurs(v, *pointee),
             TyData::Managed(inner) | TyData::Desc(inner) => self.occurs(v, *inner),
             TyData::Opaque(
                 OpaqueKind::OwnedStore(elem)
                 | OpaqueKind::Mutex(elem)
                 | OpaqueKind::MutexGuard(elem)
                 | OpaqueKind::Registration(elem)
-                | OpaqueKind::AsyncRegistration(elem),
+                | OpaqueKind::AsyncRegistration(elem)
+                | OpaqueKind::Pool(elem),
             ) => self.occurs(v, *elem),
             TyData::Opaque(OpaqueKind::Task { result, context }) => {
                 self.occurs(v, *result) || context.is_some_and(|c| self.occurs(v, c))
@@ -714,7 +896,9 @@ impl Types {
                 OpaqueKind::ByteBuffer
                 | OpaqueKind::ForeignHandle
                 | OpaqueKind::CVoid
-                | OpaqueKind::SyncCell(_),
+                | OpaqueKind::SyncCell(_)
+                | OpaqueKind::ScopeArena(_)
+                | OpaqueKind::PoolKey(_),
             ) => false,
             TyData::ErrorUnion { ok, err } => self.occurs(v, *ok) || self.occurs(v, *err),
             TyData::FnPtr { params, result } => {
@@ -813,11 +997,13 @@ impl Types {
                     adt: x,
                     args: xa,
                     regions: rx,
+                    scope_addrs: sx,
                 },
                 TyData::Adt {
                     adt: y,
                     args: ya,
                     regions: ry,
+                    scope_addrs: sy,
                 },
             ) if x == y
                 && rx.iter().zip(&ry).all(|(a, b)| match (a, b) {
@@ -825,6 +1011,12 @@ impl Types {
                     _ => true,
                 }) =>
             {
+                let n = sx.len().max(sy.len());
+                for i in 0..n {
+                    let ax = sx.get(i).copied().unwrap_or(ScopeAddrSpec::NATIVE);
+                    let ay = sy.get(i).copied().unwrap_or(ScopeAddrSpec::NATIVE);
+                    self.unify_scope_addr(ax, ay)?;
+                }
                 self.unify_all(&xa, &ya)
             }
             (TyData::Tuple(xs), TyData::Tuple(ys)) => self.unify_all(&xs, &ys),
@@ -895,6 +1087,25 @@ impl Types {
                 self.unify(x, y)
             }
             (
+                TyData::ScopePtr {
+                    scope: s1,
+                    addr: a1,
+                    pointee: x,
+                },
+                TyData::ScopePtr {
+                    scope: s2,
+                    addr: a2,
+                    pointee: y,
+                },
+            ) if match (s1, s2) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            } =>
+            {
+                self.unify_scope_addr(a1, a2)?;
+                self.unify(x, y)
+            }
+            (
                 TyData::RawPtr {
                     write: w1,
                     pointee: x,
@@ -923,7 +1134,22 @@ impl Types {
             | (
                 TyData::Opaque(OpaqueKind::AsyncRegistration(x)),
                 TyData::Opaque(OpaqueKind::AsyncRegistration(y)),
-            ) => self.unify(x, y),
+            )
+            | (TyData::Opaque(OpaqueKind::Pool(x)), TyData::Opaque(OpaqueKind::Pool(y))) => {
+                self.unify(x, y)
+            }
+            (
+                TyData::Opaque(OpaqueKind::ScopeArena(a1)),
+                TyData::Opaque(OpaqueKind::ScopeArena(a2)),
+            ) => self.unify_scope_addr(a1, a2),
+            (TyData::Opaque(OpaqueKind::PoolKey(r1)), TyData::Opaque(OpaqueKind::PoolKey(r2)))
+                if match (r1, r2) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => true,
+                } =>
+            {
+                Ok(())
+            }
             (
                 TyData::Opaque(OpaqueKind::Task {
                     result: r1,
@@ -1101,12 +1327,26 @@ impl Types {
                     t
                 }
             },
-            TyData::Adt { adt, args, regions } => {
+            TyData::Adt {
+                adt,
+                args,
+                regions,
+                scope_addrs,
+            } => {
                 let args = args
                     .iter()
                     .map(|t| self.zonk(*t))
                     .collect::<Option<Vec<_>>>()?;
-                self.intern(TyData::Adt { adt, args, regions })
+                let scope_addrs = scope_addrs
+                    .into_iter()
+                    .map(|s| self.zonk_scope_addr(s))
+                    .collect();
+                self.intern(TyData::Adt {
+                    adt,
+                    args,
+                    regions,
+                    scope_addrs,
+                })
             }
             TyData::Tuple(items) => {
                 let items = items
@@ -1151,6 +1391,19 @@ impl Types {
                     pointee,
                 })
             }
+            TyData::ScopePtr {
+                scope,
+                addr,
+                pointee,
+            } => {
+                let addr = self.zonk_scope_addr(addr);
+                let pointee = self.zonk(pointee)?;
+                self.intern(TyData::ScopePtr {
+                    scope,
+                    addr,
+                    pointee,
+                })
+            }
             TyData::RawPtr { write, pointee } => {
                 let pointee = self.zonk(pointee)?;
                 self.intern(TyData::RawPtr { write, pointee })
@@ -1174,6 +1427,14 @@ impl Types {
             TyData::Opaque(OpaqueKind::MutexGuard(elem)) => {
                 let elem = self.zonk(elem)?;
                 self.intern(TyData::Opaque(OpaqueKind::MutexGuard(elem)))
+            }
+            TyData::Opaque(OpaqueKind::Pool(elem)) => {
+                let elem = self.zonk(elem)?;
+                self.intern(TyData::Opaque(OpaqueKind::Pool(elem)))
+            }
+            TyData::Opaque(OpaqueKind::ScopeArena(addr)) => {
+                let addr = self.zonk_scope_addr(addr);
+                self.intern(TyData::Opaque(OpaqueKind::ScopeArena(addr)))
             }
             TyData::Opaque(OpaqueKind::Task { result, context }) => {
                 let result = self.zonk(result)?;
@@ -1206,7 +1467,8 @@ impl Types {
                 OpaqueKind::ByteBuffer
                 | OpaqueKind::ForeignHandle
                 | OpaqueKind::CVoid
-                | OpaqueKind::SyncCell(_),
+                | OpaqueKind::SyncCell(_)
+                | OpaqueKind::PoolKey(_),
             ) => ty,
             TyData::ErrorUnion { ok, err } => {
                 let ok = self.zonk(ok)?;
@@ -1355,6 +1617,7 @@ impl Types {
                 adt,
                 args: inner,
                 regions,
+                scope_addrs,
             } => {
                 let inner = inner
                     .iter()
@@ -1364,6 +1627,7 @@ impl Types {
                     adt,
                     args: inner,
                     regions,
+                    scope_addrs,
                 })
             }
             TyData::Tuple(items) => {
@@ -1409,6 +1673,18 @@ impl Types {
                     pointee,
                 })
             }
+            TyData::ScopePtr {
+                scope,
+                addr,
+                pointee,
+            } => {
+                let pointee = self.subst_with_self(pointee, args, self_ty);
+                self.intern(TyData::ScopePtr {
+                    scope,
+                    addr,
+                    pointee,
+                })
+            }
             TyData::RawPtr { write, pointee } => {
                 let pointee = self.subst_with_self(pointee, args, self_ty);
                 self.intern(TyData::RawPtr { write, pointee })
@@ -1432,6 +1708,10 @@ impl Types {
             TyData::Opaque(OpaqueKind::MutexGuard(elem)) => {
                 let elem = self.subst_with_self(elem, args, self_ty);
                 self.intern(TyData::Opaque(OpaqueKind::MutexGuard(elem)))
+            }
+            TyData::Opaque(OpaqueKind::Pool(elem)) => {
+                let elem = self.subst_with_self(elem, args, self_ty);
+                self.intern(TyData::Opaque(OpaqueKind::Pool(elem)))
             }
             TyData::Opaque(OpaqueKind::Task { result, context }) => {
                 let result = self.subst_with_self(result, args, self_ty);
@@ -1461,7 +1741,9 @@ impl Types {
                 OpaqueKind::ByteBuffer
                 | OpaqueKind::ForeignHandle
                 | OpaqueKind::CVoid
-                | OpaqueKind::SyncCell(_),
+                | OpaqueKind::SyncCell(_)
+                | OpaqueKind::ScopeArena(_)
+                | OpaqueKind::PoolKey(_),
             ) => ty,
             TyData::ErrorUnion { ok, err } => {
                 let ok = self.subst_with_self(ok, args, self_ty);
@@ -1604,12 +1886,14 @@ impl Types {
                 adt,
                 args: inner,
                 regions,
+                scope_addrs,
             } => {
                 let inner = inner.iter().map(|t| self.subst(*t, args)).collect();
                 self.intern(TyData::Adt {
                     adt,
                     args: inner,
                     regions,
+                    scope_addrs,
                 })
             }
             TyData::Tuple(items) => {
@@ -1649,6 +1933,18 @@ impl Types {
                     pointee,
                 })
             }
+            TyData::ScopePtr {
+                scope,
+                addr,
+                pointee,
+            } => {
+                let pointee = self.subst(pointee, args);
+                self.intern(TyData::ScopePtr {
+                    scope,
+                    addr,
+                    pointee,
+                })
+            }
             TyData::RawPtr { write, pointee } => {
                 let pointee = self.subst(pointee, args);
                 self.intern(TyData::RawPtr { write, pointee })
@@ -1672,6 +1968,10 @@ impl Types {
             TyData::Opaque(OpaqueKind::MutexGuard(elem)) => {
                 let elem = self.subst(elem, args);
                 self.intern(TyData::Opaque(OpaqueKind::MutexGuard(elem)))
+            }
+            TyData::Opaque(OpaqueKind::Pool(elem)) => {
+                let elem = self.subst(elem, args);
+                self.intern(TyData::Opaque(OpaqueKind::Pool(elem)))
             }
             TyData::Opaque(OpaqueKind::Task { result, context }) => {
                 let result = self.subst(result, args);
@@ -1698,7 +1998,9 @@ impl Types {
                 OpaqueKind::ByteBuffer
                 | OpaqueKind::ForeignHandle
                 | OpaqueKind::CVoid
-                | OpaqueKind::SyncCell(_),
+                | OpaqueKind::SyncCell(_)
+                | OpaqueKind::ScopeArena(_)
+                | OpaqueKind::PoolKey(_),
             ) => ty,
             TyData::ErrorUnion { ok, err } => {
                 let ok = self.subst(ok, args);
@@ -1836,13 +2138,23 @@ impl Types {
         let ty = self.shallow(ty);
         let data = self.data(ty).clone();
         match data {
-            TyData::Adt { adt, args, regions } => {
+            TyData::Adt {
+                adt,
+                args,
+                regions,
+                scope_addrs,
+            } => {
                 let args = args
                     .iter()
                     .map(|t| self.subst_regions(*t, region_map))
                     .collect();
                 let regions = regions.into_iter().map(map_reg).collect();
-                self.intern(TyData::Adt { adt, args, regions })
+                self.intern(TyData::Adt {
+                    adt,
+                    args,
+                    regions,
+                    scope_addrs,
+                })
             }
             TyData::Tuple(items) => {
                 let items = items
@@ -1883,6 +2195,18 @@ impl Types {
                     pointee,
                 })
             }
+            TyData::ScopePtr {
+                scope,
+                addr,
+                pointee,
+            } => {
+                let pointee = self.subst_regions(pointee, region_map);
+                self.intern(TyData::ScopePtr {
+                    scope: map_reg(scope),
+                    addr,
+                    pointee,
+                })
+            }
             TyData::RawPtr { write, pointee } => {
                 let pointee = self.subst_regions(pointee, region_map);
                 self.intern(TyData::RawPtr { write, pointee })
@@ -1904,6 +2228,8 @@ impl Types {
                     OpaqueKind::MutexGuard(e) => {
                         OpaqueKind::MutexGuard(self.subst_regions(e, region_map))
                     }
+                    OpaqueKind::Pool(e) => OpaqueKind::Pool(self.subst_regions(e, region_map)),
+                    OpaqueKind::PoolKey(r) => OpaqueKind::PoolKey(map_reg(r)),
                     OpaqueKind::Task { result, context } => OpaqueKind::Task {
                         result: self.subst_regions(result, region_map),
                         context: context.map(|c| self.subst_regions(c, region_map)),
@@ -1924,7 +2250,8 @@ impl Types {
                     OpaqueKind::ByteBuffer
                     | OpaqueKind::ForeignHandle
                     | OpaqueKind::CVoid
-                    | OpaqueKind::SyncCell(_) => o,
+                    | OpaqueKind::SyncCell(_)
+                    | OpaqueKind::ScopeArena(_) => o,
                 };
                 self.intern(TyData::Opaque(o))
             }
@@ -2065,6 +2392,269 @@ impl Types {
         }
     }
 
+    /// Substitutes `ScopeAddrSpec::Param(i)` occurrences throughout `ty` using `addr_map`.
+    pub fn subst_scope_addrs(&mut self, ty: Ty, addr_map: &[ScopeAddrSpec]) -> Ty {
+        let ty = self.shallow(ty);
+        let data = self.data(ty).clone();
+        match data {
+            TyData::Adt {
+                adt,
+                args,
+                regions,
+                scope_addrs,
+            } => {
+                let args = args
+                    .iter()
+                    .map(|t| self.subst_scope_addrs(*t, addr_map))
+                    .collect();
+                let scope_addrs = scope_addrs
+                    .into_iter()
+                    .map(|s| self.subst_scope_addr(s, addr_map))
+                    .collect();
+                self.intern(TyData::Adt {
+                    adt,
+                    args,
+                    regions,
+                    scope_addrs,
+                })
+            }
+            TyData::Tuple(items) => {
+                let items = items
+                    .iter()
+                    .map(|t| self.subst_scope_addrs(*t, addr_map))
+                    .collect();
+                self.intern(TyData::Tuple(items))
+            }
+            TyData::Union(items) => {
+                let items = items
+                    .iter()
+                    .map(|t| self.subst_scope_addrs(*t, addr_map))
+                    .collect();
+                self.canonicalize_union_raw(items)
+            }
+            TyData::Array { element, length } => {
+                let element = self.subst_scope_addrs(element, addr_map);
+                self.intern(TyData::Array { element, length })
+            }
+            TyData::ArrayConst { element, length } => {
+                let element = self.subst_scope_addrs(element, addr_map);
+                let length = self.subst_scope_addrs(length, addr_map);
+                self.intern(TyData::ArrayConst { element, length })
+            }
+            TyData::Slice(element) => {
+                let element = self.subst_scope_addrs(element, addr_map);
+                self.intern(TyData::Slice(element))
+            }
+            TyData::Ref {
+                region,
+                mutable,
+                pointee,
+            } => {
+                let pointee = self.subst_scope_addrs(pointee, addr_map);
+                self.intern(TyData::Ref {
+                    region,
+                    mutable,
+                    pointee,
+                })
+            }
+            TyData::ScopePtr {
+                scope,
+                addr,
+                pointee,
+            } => {
+                let addr = self.subst_scope_addr(addr, addr_map);
+                let pointee = self.subst_scope_addrs(pointee, addr_map);
+                self.intern(TyData::ScopePtr {
+                    scope,
+                    addr,
+                    pointee,
+                })
+            }
+            TyData::RawPtr { write, pointee } => {
+                let pointee = self.subst_scope_addrs(pointee, addr_map);
+                self.intern(TyData::RawPtr { write, pointee })
+            }
+            TyData::Managed(inner) => {
+                let inner = self.subst_scope_addrs(inner, addr_map);
+                self.intern(TyData::Managed(inner))
+            }
+            TyData::Desc(inner) => {
+                let inner = self.subst_scope_addrs(inner, addr_map);
+                self.intern(TyData::Desc(inner))
+            }
+            TyData::Opaque(o) => {
+                let o = match o {
+                    OpaqueKind::OwnedStore(e) => {
+                        OpaqueKind::OwnedStore(self.subst_scope_addrs(e, addr_map))
+                    }
+                    OpaqueKind::Mutex(e) => OpaqueKind::Mutex(self.subst_scope_addrs(e, addr_map)),
+                    OpaqueKind::MutexGuard(e) => {
+                        OpaqueKind::MutexGuard(self.subst_scope_addrs(e, addr_map))
+                    }
+                    OpaqueKind::Pool(e) => OpaqueKind::Pool(self.subst_scope_addrs(e, addr_map)),
+                    OpaqueKind::ScopeArena(a) => {
+                        OpaqueKind::ScopeArena(self.subst_scope_addr(a, addr_map))
+                    }
+                    OpaqueKind::Task { result, context } => OpaqueKind::Task {
+                        result: self.subst_scope_addrs(result, addr_map),
+                        context: context.map(|c| self.subst_scope_addrs(c, addr_map)),
+                    },
+                    OpaqueKind::Registration(e) => {
+                        OpaqueKind::Registration(self.subst_scope_addrs(e, addr_map))
+                    }
+                    OpaqueKind::AsyncRegistration(e) => {
+                        OpaqueKind::AsyncRegistration(self.subst_scope_addrs(e, addr_map))
+                    }
+                    OpaqueKind::ForeignCallback { params, result } => OpaqueKind::ForeignCallback {
+                        params: params
+                            .iter()
+                            .map(|t| self.subst_scope_addrs(*t, addr_map))
+                            .collect(),
+                        result: self.subst_scope_addrs(result, addr_map),
+                    },
+                    OpaqueKind::ByteBuffer
+                    | OpaqueKind::ForeignHandle
+                    | OpaqueKind::CVoid
+                    | OpaqueKind::SyncCell(_)
+                    | OpaqueKind::PoolKey(_) => o,
+                };
+                self.intern(TyData::Opaque(o))
+            }
+            TyData::ErrorUnion { ok, err } => {
+                let ok = self.subst_scope_addrs(ok, addr_map);
+                let err = self.subst_scope_addrs(err, addr_map);
+                self.intern(TyData::ErrorUnion { ok, err })
+            }
+            TyData::FnPtr { params, result } => {
+                let params = params
+                    .iter()
+                    .map(|t| self.subst_scope_addrs(*t, addr_map))
+                    .collect();
+                let result = self.subst_scope_addrs(result, addr_map);
+                self.intern(TyData::FnPtr { params, result })
+            }
+            TyData::Closure {
+                owner,
+                id,
+                owner_args,
+                kind,
+                params,
+                result,
+            } => {
+                let owner_args = owner_args
+                    .iter()
+                    .map(|t| self.subst_scope_addrs(*t, addr_map))
+                    .collect();
+                let params = params
+                    .iter()
+                    .map(|t| self.subst_scope_addrs(*t, addr_map))
+                    .collect();
+                let result = self.subst_scope_addrs(result, addr_map);
+                self.intern(TyData::Closure {
+                    owner,
+                    id,
+                    owner_args,
+                    kind,
+                    params,
+                    result,
+                })
+            }
+            TyData::ImplCallable {
+                owner,
+                owner_args,
+                kind,
+                params,
+                result,
+            } => {
+                let owner_args = owner_args
+                    .iter()
+                    .map(|t| self.subst_scope_addrs(*t, addr_map))
+                    .collect();
+                let params = params
+                    .iter()
+                    .map(|t| self.subst_scope_addrs(*t, addr_map))
+                    .collect();
+                let result = self.subst_scope_addrs(result, addr_map);
+                self.intern(TyData::ImplCallable {
+                    owner,
+                    owner_args,
+                    kind,
+                    params,
+                    result,
+                })
+            }
+            TyData::Assoc {
+                base,
+                trait_ref,
+                name,
+            } => {
+                let base = self.subst_scope_addrs(base, addr_map);
+                self.intern(TyData::Assoc {
+                    base,
+                    trait_ref,
+                    name,
+                })
+            }
+            TyData::Dyn {
+                trait_ref,
+                trait_args,
+                trait_regions,
+                assoc_bindings,
+            } => {
+                let trait_args = trait_args
+                    .into_iter()
+                    .map(|t| self.subst_scope_addrs(t, addr_map))
+                    .collect();
+                let assoc_bindings = assoc_bindings
+                    .into_iter()
+                    .map(|(n, t)| (n, self.subst_scope_addrs(t, addr_map)))
+                    .collect();
+                self.intern(TyData::Dyn {
+                    trait_ref,
+                    trait_args,
+                    trait_regions,
+                    assoc_bindings,
+                })
+            }
+            TyData::OwnedDyn {
+                trait_ref,
+                trait_args,
+                trait_regions,
+                assoc_bindings,
+                context,
+            } => {
+                let trait_args = trait_args
+                    .into_iter()
+                    .map(|t| self.subst_scope_addrs(t, addr_map))
+                    .collect();
+                let assoc_bindings = assoc_bindings
+                    .into_iter()
+                    .map(|(n, t)| (n, self.subst_scope_addrs(t, addr_map)))
+                    .collect();
+                let context = context.map(|c| self.subst_scope_addrs(c, addr_map));
+                self.intern(TyData::OwnedDyn {
+                    trait_ref,
+                    trait_args,
+                    trait_regions,
+                    assoc_bindings,
+                    context,
+                })
+            }
+            TyData::Unit
+            | TyData::Type
+            | TyData::ConstU32(_)
+            | TyData::Bool
+            | TyData::Never
+            | TyData::Int(_)
+            | TyData::Float(_)
+            | TyData::Param(_)
+            | TyData::ConstParam(_)
+            | TyData::SelfParam
+            | TyData::Var(_)
+            | TyData::Error => ty,
+        }
+    }
+
     /// Infers callee-to-caller region bindings by structurally matching a
     /// callee parameter type against an actual caller argument type.
     pub fn collect_region_bindings(
@@ -2106,15 +2696,35 @@ impl Types {
                 self.collect_region_bindings(*p1, *p2, bindings);
             }
             (
+                TyData::ScopePtr {
+                    scope: s1,
+                    pointee: p1,
+                    ..
+                },
+                TyData::ScopePtr {
+                    scope: s2,
+                    pointee: p2,
+                    ..
+                },
+            ) => {
+                record(*s1, *s2, bindings);
+                self.collect_region_bindings(*p1, *p2, bindings);
+            }
+            (TyData::Opaque(OpaqueKind::PoolKey(r1)), TyData::Opaque(OpaqueKind::PoolKey(r2))) => {
+                record(*r1, *r2, bindings);
+            }
+            (
                 TyData::Adt {
                     adt: a1,
                     args: args1,
                     regions: r1,
+                    ..
                 },
                 TyData::Adt {
                     adt: a2,
                     args: args2,
                     regions: r2,
+                    ..
                 },
             ) if a1 == a2 => {
                 for (cr, ar) in r1.iter().zip(r2.iter()) {
@@ -2212,7 +2822,8 @@ impl Types {
             | (
                 TyData::Opaque(OpaqueKind::AsyncRegistration(e1)),
                 TyData::Opaque(OpaqueKind::AsyncRegistration(e2)),
-            ) => {
+            )
+            | (TyData::Opaque(OpaqueKind::Pool(e1)), TyData::Opaque(OpaqueKind::Pool(e2))) => {
                 self.collect_region_bindings(*e1, *e2, bindings);
             }
             (
@@ -2261,9 +2872,9 @@ impl Types {
                 self.contains_self_param(*element) || self.contains_self_param(*length)
             }
             TyData::Adt { args, .. } => args.iter().any(|t| self.contains_self_param(*t)),
-            TyData::Ref { pointee, .. } | TyData::RawPtr { pointee, .. } => {
-                self.contains_self_param(*pointee)
-            }
+            TyData::Ref { pointee, .. }
+            | TyData::ScopePtr { pointee, .. }
+            | TyData::RawPtr { pointee, .. } => self.contains_self_param(*pointee),
             TyData::ErrorUnion { ok, err } => {
                 self.contains_self_param(*ok) || self.contains_self_param(*err)
             }
@@ -2271,12 +2882,15 @@ impl Types {
                 OpaqueKind::ForeignHandle
                 | OpaqueKind::ByteBuffer
                 | OpaqueKind::CVoid
-                | OpaqueKind::SyncCell(_) => false,
+                | OpaqueKind::SyncCell(_)
+                | OpaqueKind::ScopeArena(_)
+                | OpaqueKind::PoolKey(_) => false,
                 OpaqueKind::OwnedStore(t)
                 | OpaqueKind::Mutex(t)
                 | OpaqueKind::MutexGuard(t)
                 | OpaqueKind::Registration(t)
-                | OpaqueKind::AsyncRegistration(t) => self.contains_self_param(*t),
+                | OpaqueKind::AsyncRegistration(t)
+                | OpaqueKind::Pool(t) => self.contains_self_param(*t),
                 OpaqueKind::Task { result, context } => {
                     self.contains_self_param(*result)
                         || context.is_some_and(|c| self.contains_self_param(c))
@@ -2393,12 +3007,22 @@ impl Types {
                     self.subst_self_assoc(element, target_self, trait_ref, assoc_bindings);
                 self.intern(TyData::Slice(element))
             }
-            TyData::Adt { adt, args, regions } => {
+            TyData::Adt {
+                adt,
+                args,
+                regions,
+                scope_addrs,
+            } => {
                 let args = args
                     .into_iter()
                     .map(|t| self.subst_self_assoc(t, target_self, trait_ref, assoc_bindings))
                     .collect();
-                self.intern(TyData::Adt { adt, args, regions })
+                self.intern(TyData::Adt {
+                    adt,
+                    args,
+                    regions,
+                    scope_addrs,
+                })
             }
             TyData::Ref {
                 region,
@@ -2410,6 +3034,19 @@ impl Types {
                 self.intern(TyData::Ref {
                     region,
                     mutable,
+                    pointee,
+                })
+            }
+            TyData::ScopePtr {
+                scope,
+                addr,
+                pointee,
+            } => {
+                let pointee =
+                    self.subst_self_assoc(pointee, target_self, trait_ref, assoc_bindings);
+                self.intern(TyData::ScopePtr {
+                    scope,
+                    addr,
                     pointee,
                 })
             }

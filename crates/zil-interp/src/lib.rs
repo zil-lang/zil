@@ -334,6 +334,7 @@ fn conforms_in(
         TyKind::Never
         | TyKind::Slice(_)
         | TyKind::Ref { .. }
+        | TyKind::ScopePtr { .. }
         | TyKind::RawPtr { .. }
         | TyKind::Managed(_)
         | TyKind::Desc(_)

@@ -13,7 +13,7 @@ use crate::infer::{POINTER_BITS, compute_suspend_flags, resolve_closure_for_susp
 use crate::items::{FnRoleSpec, Items};
 use crate::literal;
 use crate::thir::*;
-use crate::ty::{AdtRef, ClosureRef, OpaqueKind, TraitRef, Ty, TyData, Types};
+use crate::ty::{AdtRef, ClosureRef, OpaqueKind, ScopeAddrSpec, TraitRef, Ty, TyData, Types};
 use crate::{ConstEvaluator, CtValue, diag};
 use std::collections::{HashMap, HashSet, VecDeque};
 use zil_base::{Diagnostic, NodeId, Span};
@@ -23,9 +23,40 @@ use zil_ir::body::{
     FloatTy, FnId, FnRole, FnSig, ForeignAbi, ForeignDecl, ForeignId, Function, FunctionSourceMap,
     GenericArgs, Instruction, InstructionKind, IntTy, IntrinsicOp, Local, LocalDecl, Module,
     Mutability, OpLocation, OpaqueTy, Operand, ParamEnv, Place, Projection, Region, ResumeMode,
-    Rvalue, SourceMap, SourceRelation, StaticId, Terminator, TyId, TyKind, ValueClass, VariantDef,
-    VariantIdx,
+    Rvalue, ScopeAddr, SourceMap, SourceRelation, StaticId, Terminator, TyId, TyKind, ValueClass,
+    VariantDef, VariantIdx,
 };
+
+fn canonicalize_scope_addrs(addrs: &[ScopeAddr]) -> Vec<ScopeAddr> {
+    if addrs.iter().all(|&a| a == ScopeAddr::Native) {
+        Vec::new()
+    } else {
+        addrs.to_vec()
+    }
+}
+
+fn resolve_scope_addr_spec(spec: ScopeAddrSpec, env: &[ScopeAddr]) -> ScopeAddr {
+    match spec {
+        ScopeAddrSpec::Concrete(a) => a,
+        ScopeAddrSpec::Param(r) => env.get(r as usize).copied().unwrap_or(ScopeAddr::Native),
+        ScopeAddrSpec::Var(_) => ScopeAddr::Native,
+    }
+}
+
+fn format_scope_addr_tag(addrs: &[ScopeAddr]) -> String {
+    if addrs.is_empty() || addrs.iter().all(|&a| a == ScopeAddr::Native) {
+        return String::new();
+    }
+    let parts: Vec<&str> = addrs
+        .iter()
+        .map(|a| match a {
+            ScopeAddr::Native => "nat",
+            ScopeAddr::U32 => "u32",
+            ScopeAddr::U16 => "u16",
+        })
+        .collect();
+    format!("$sa_{}", parts.join("_"))
+}
 
 /// Work limits of one lowering request.
 #[derive(Clone, Copy, Debug)]
@@ -54,6 +85,9 @@ fn max_region_param_count(tys: &zil_ir::body::TyTable, params: &[TyId], result: 
         }
         match tys.kind(ty) {
             TyKind::Ref {
+                region, pointee, ..
+            }
+            | TyKind::ScopePtr {
                 region, pointee, ..
             } => {
                 walk_region(*region, out);
@@ -129,6 +163,12 @@ fn max_region_param_count(tys: &zil_ir::body::TyTable, params: &[TyId], result: 
                     walk_ty(tys, *c, visited, out);
                 }
             }
+            TyKind::Opaque(OpaqueTy::Pool { element }) => {
+                walk_ty(tys, *element, visited, out);
+            }
+            TyKind::Opaque(OpaqueTy::PoolKey { region }) => {
+                walk_region(*region, out);
+            }
             TyKind::Unit
             | TyKind::Bool
             | TyKind::Int(_)
@@ -157,9 +197,9 @@ pub struct Mono<'c, 'a, 'e> {
     is_ct_eval: bool,
     pub module: Module,
     pub source_map: SourceMap,
-    instances: HashMap<(FnRef, Vec<Ty>), FnId>,
-    queue: VecDeque<(FnRef, Vec<Ty>, FnId)>,
-    adts: HashMap<(AdtRef, Vec<u32>), AdtId>,
+    instances: HashMap<(FnRef, Vec<Ty>, Vec<ScopeAddr>), FnId>,
+    queue: VecDeque<(FnRef, Vec<Ty>, Vec<ScopeAddr>, FnId)>,
+    adts: HashMap<(AdtRef, Vec<u32>, Vec<ScopeAddr>), AdtId>,
     unions: HashMap<Vec<TyId>, AdtId>,
     dyns: HashMap<DynKey, DynId>,
     closures: HashMap<(FnRef, Vec<Ty>, ClosureRef), ClosureId>,
@@ -176,8 +216,8 @@ pub struct Mono<'c, 'a, 'e> {
 pub(crate) struct MonoPreParts {
     pub(crate) module: Module,
     pub(crate) source_map: SourceMap,
-    pub(crate) instances: HashMap<(FnRef, Vec<Ty>), FnId>,
-    pub(crate) adts: HashMap<(AdtRef, Vec<u32>), AdtId>,
+    pub(crate) instances: HashMap<(FnRef, Vec<Ty>, Vec<ScopeAddr>), FnId>,
+    pub(crate) adts: HashMap<(AdtRef, Vec<u32>, Vec<ScopeAddr>), AdtId>,
     pub(crate) ensured: HashSet<TyId>,
 }
 
@@ -291,9 +331,10 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
     /// dirty functions are later enqueued via [`Self::enqueue_registered_root`]).
     pub(crate) fn register_root_without_queue(&mut self, f: FnRef, span: Span) -> Option<FnId> {
         let id = self.instance(f, Vec::new(), span)?;
-        if let Some((qf, qargs, qid)) = self.queue.back()
+        if let Some((qf, qargs, qsa, qid)) = self.queue.back()
             && *qf == f
             && qargs.is_empty()
+            && qsa.is_empty()
             && *qid == id
         {
             self.queue.pop_back();
@@ -302,7 +343,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
     }
 
     pub(crate) fn enqueue_registered_root(&mut self, f: FnRef, id: FnId) {
-        self.queue.push_back((f, Vec::new(), id));
+        self.queue.push_back((f, Vec::new(), Vec::new(), id));
     }
 
     #[allow(dead_code)]
@@ -335,9 +376,21 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
         }
     }
 
-    /// Requests the instance of `f` at closed `args`.
+    /// Requests the instance of `f` at closed `args` with default (`Native`) scope addressing.
     pub fn instance(&mut self, f: FnRef, args: Vec<Ty>, span: Span) -> Option<FnId> {
-        if let Some(id) = self.instances.get(&(f, args.clone())) {
+        self.instance_scoped(f, args, Vec::new(), span)
+    }
+
+    /// Requests the instance of `f` at closed `args` and concrete `scope_addrs`.
+    pub fn instance_scoped(
+        &mut self,
+        f: FnRef,
+        args: Vec<Ty>,
+        scope_addrs: Vec<ScopeAddr>,
+        span: Span,
+    ) -> Option<FnId> {
+        let canon_addrs = canonicalize_scope_addrs(&scope_addrs);
+        if let Some(id) = self.instances.get(&(f, args.clone(), canon_addrs.clone())) {
             return Some(*id);
         }
         if self.module.functions.len() >= self.limits.instances {
@@ -346,13 +399,50 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             return None;
         }
         let decl = self.items.func(f);
+        let addr_specs: Vec<ScopeAddrSpec> = canon_addrs
+            .iter()
+            .map(|&a| ScopeAddrSpec::Concrete(a))
+            .collect();
         let mut params = Vec::new();
         for p in &decl.params {
-            let t = self.types.subst(p.ty, &args);
+            let mut t = self.types.subst(p.ty, &args);
+            if !addr_specs.is_empty() {
+                t = self.types.subst_scope_addrs(t, &addr_specs);
+            }
             params.push(self.lower_ty(t, span)?);
         }
-        let r = self.types.subst(decl.result, &args);
+        let mut r = self.types.subst(decl.result, &args);
+        if !addr_specs.is_empty() {
+            r = self.types.subst_scope_addrs(r, &addr_specs);
+        }
         let result = self.lower_ty(r, span)?;
+        // Append hidden arena references for placing scope parameters (`&mut ScopeArena`)
+        // and non-native compact scope parameters (`&ScopeArena`).
+        let decl_region_count = decl.region_params.len() as u32;
+        let placing_params = decl.placing_scope_params.clone();
+        for r_idx in 0..decl_region_count {
+            let addr = canon_addrs
+                .get(r_idx as usize)
+                .copied()
+                .unwrap_or(ScopeAddr::Native);
+            let placing = placing_params.contains(&r_idx);
+            if placing || addr != ScopeAddr::Native {
+                let arena_ty = self
+                    .module
+                    .tys
+                    .intern(TyKind::Opaque(OpaqueTy::ScopeArena { addr }));
+                let ref_ty = self.module.tys.intern(TyKind::Ref {
+                    region: Region::Param(r_idx),
+                    mutability: if placing {
+                        Mutability::Exclusive
+                    } else {
+                        Mutability::Shared
+                    },
+                    pointee: arena_ty,
+                });
+                params.push(ref_ty);
+            }
+        }
         let role = match decl.role {
             FnRoleSpec::Normal => FnRole::Normal,
             FnRoleSpec::Drop(adt) => FnRole::Drop(self.adt_id(adt, span)?),
@@ -364,11 +454,11 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
         if !args.is_empty() {
             name.push_str(&format_mono_args_tag(self.types, self.items, &args));
         }
-        let region_params = (decl.region_params.len() as u32).max(max_region_param_count(
-            &self.module.tys,
-            &params,
-            result,
-        ));
+        if !canon_addrs.is_empty() {
+            name.push_str(&format_scope_addr_tag(&canon_addrs));
+        }
+        let region_params =
+            decl_region_count.max(max_region_param_count(&self.module.tys, &params, result));
         self.module.functions.push(Function {
             name,
             sig: FnSig {
@@ -391,8 +481,9 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 blocks: Vec::new(),
             },
         });
-        self.instances.insert((f, args.clone()), id);
-        self.queue.push_back((f, args, id));
+        self.instances
+            .insert((f, args.clone(), canon_addrs.clone()), id);
+        self.queue.push_back((f, args, canon_addrs, id));
         Some(id)
     }
 
@@ -454,7 +545,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 blocks: Vec::new(),
             },
         });
-        self.queue.push_back((f, args, id));
+        self.queue.push_back((f, args, Vec::new(), id));
         Some(id)
     }
 
@@ -559,12 +650,12 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             || !self.closure_queue.is_empty()
             || !self.closure_fn_queue.is_empty()
         {
-            while let Some((f, args, id)) = self.queue.pop_front() {
+            while let Some((f, args, scope_addrs, id)) = self.queue.pop_front() {
                 let Some(thir) = self.thir.get(f.0 as usize).and_then(Option::as_ref) else {
                     continue;
                 };
                 let sig = self.module.functions[id.index()].sig.clone();
-                let mut b = Builder::new(self, f, thir, args, sig);
+                let mut b = Builder::new(self, f, thir, args, scope_addrs, sig);
                 b.function(thir);
                 let (body, eval_rels) = b.finish();
                 let decl_span = self.items.func(f).ast.span;
@@ -607,7 +698,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                     closures: Vec::new(),
                     opaque_return: None,
                 };
-                let mut cb = Builder::new(self, owner, &cthir, args, csig.clone());
+                let mut cb = Builder::new(self, owner, &cthir, args, Vec::new(), csig.clone());
                 cb.captures = def.captures;
                 cb.closure_id = Some(def_id);
                 cb.function(&cthir);
@@ -642,7 +733,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                     closures: Vec::new(),
                     opaque_return: None,
                 };
-                let mut cb = Builder::new(self, owner, &cthir, args, sig);
+                let mut cb = Builder::new(self, owner, &cthir, args, Vec::new(), sig);
                 cb.function(&cthir);
                 let (cbody, ceval_rels) = cb.finish();
                 let decl_span = self.items.func(owner).ast.span;
@@ -657,10 +748,20 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
     // ---- types -------------------------------------------------------------
 
     fn adt_id(&mut self, adt: AdtRef, span: Span) -> Option<AdtId> {
-        self.adt_id_for(adt, &[], span)
+        self.adt_id_for_scoped(adt, &[], &[], span)
     }
 
     fn adt_id_for(&mut self, adt: AdtRef, args: &[Ty], span: Span) -> Option<AdtId> {
+        self.adt_id_for_scoped(adt, args, &[], span)
+    }
+
+    fn adt_id_for_scoped(
+        &mut self,
+        adt: AdtRef,
+        args: &[Ty],
+        scope_addrs: &[ScopeAddr],
+        span: Span,
+    ) -> Option<AdtId> {
         let decl = self.items.adt(adt);
         let has_const = args
             .iter()
@@ -679,16 +780,20 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 }
             }
         }
-        let key = (adt, const_key.clone());
+        let canon_addrs = canonicalize_scope_addrs(scope_addrs);
+        let key = (adt, const_key.clone(), canon_addrs.clone());
         if let Some(id) = self.adts.get(&key) {
             return Some(*id);
         }
-        let name = if const_key.is_empty() {
+        let mut name = if const_key.is_empty() {
             decl.name.clone()
         } else {
             let suffix: Vec<String> = const_key.iter().map(|n| n.to_string()).collect();
             format!("{}${}", decl.name, suffix.join("_"))
         };
+        if !canon_addrs.is_empty() {
+            name.push_str(&format_scope_addr_tag(&canon_addrs));
+        }
         let id = self.module.tys.add_adt(AdtDef {
             name: name.clone(),
             kind: decl.kind,
@@ -696,17 +801,25 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             region_params: 0,
             variants: Vec::new(),
             user_drop: decl.user_drop,
+            scope_addr: decl.scope_addr,
         });
         self.adts.insert(key, id);
+        let addr_specs: Vec<ScopeAddrSpec> = canon_addrs
+            .iter()
+            .map(|&a| ScopeAddrSpec::Concrete(a))
+            .collect();
         let mut variants = Vec::new();
         for v in &decl.variants {
             let mut fields = Vec::new();
             for f in &v.fields {
-                let fty = if has_const {
+                let mut fty = if has_const {
                     self.types.subst(f.ty, &const_subst)
                 } else {
                     f.ty
                 };
+                if !addr_specs.is_empty() {
+                    fty = self.types.subst_scope_addrs(fty, &addr_specs);
+                }
                 fields.push(FieldDef {
                     name: f.name.clone(),
                     ty: self.lower_ty(fty, span)?,
@@ -726,6 +839,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 region_params: decl.region_params,
                 variants,
                 user_drop: decl.user_drop,
+                scope_addr: decl.scope_addr,
             },
         );
         Some(id)
@@ -778,6 +892,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             region_params: 0,
             variants,
             user_drop: false,
+            scope_addr: None,
         });
         self.unions.insert(lowered.clone(), id);
         Some((id, lowered))
@@ -1024,8 +1139,17 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 length,
             },
             TyData::Slice(element) => TyKind::Slice(self.lower_ty(element, span)?),
-            TyData::Adt { adt, args, regions } => {
-                let adt = self.adt_id_for(adt, &args, span)?;
+            TyData::Adt {
+                adt,
+                args,
+                regions,
+                scope_addrs,
+            } => {
+                let resolved_addrs: Vec<ScopeAddr> = scope_addrs
+                    .iter()
+                    .map(|s| resolve_scope_addr_spec(*s, &[]))
+                    .collect();
+                let adt = self.adt_id_for_scoped(adt, &args, &resolved_addrs, span)?;
                 let args = self.args_id_with_regions(&args, &regions, span)?;
                 TyKind::Adt { adt, args }
             }
@@ -1040,6 +1164,15 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 } else {
                     Mutability::Shared
                 },
+                pointee: self.lower_ty(pointee, span)?,
+            },
+            TyData::ScopePtr {
+                scope,
+                addr,
+                pointee,
+            } => TyKind::ScopePtr {
+                region: scope.map(Region::Param).unwrap_or(Region::Static),
+                addr: resolve_scope_addr_spec(addr, &[]),
                 pointee: self.lower_ty(pointee, span)?,
             },
             TyData::RawPtr { write, pointee } => TyKind::RawPtr {
@@ -1092,6 +1225,15 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 })
             }
             TyData::Opaque(OpaqueKind::SyncCell(k)) => TyKind::Opaque(OpaqueTy::SyncCell(k)),
+            TyData::Opaque(OpaqueKind::ScopeArena(addr)) => TyKind::Opaque(OpaqueTy::ScopeArena {
+                addr: resolve_scope_addr_spec(addr, &[]),
+            }),
+            TyData::Opaque(OpaqueKind::Pool(elem)) => TyKind::Opaque(OpaqueTy::Pool {
+                element: self.lower_ty(elem, span)?,
+            }),
+            TyData::Opaque(OpaqueKind::PoolKey(scope)) => TyKind::Opaque(OpaqueTy::PoolKey {
+                region: scope.map(Region::Param).unwrap_or(Region::Static),
+            }),
             TyData::Union(members) => {
                 let (adt, _) = self.union_adt(&members, span)?;
                 let args = self.args_id(&[], span)?;
@@ -1215,6 +1357,9 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             | TyKind::Ref {
                 pointee: element, ..
             }
+            | TyKind::ScopePtr {
+                pointee: element, ..
+            }
             | TyKind::RawPtr {
                 pointee: element, ..
             }
@@ -1224,7 +1369,9 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 self.ensure_instance(ok);
                 self.ensure_instance(err);
             }
-            TyKind::Opaque(OpaqueTy::OwnedStore { element }) => self.ensure_instance(element),
+            TyKind::Opaque(OpaqueTy::OwnedStore { element } | OpaqueTy::Pool { element }) => {
+                self.ensure_instance(element)
+            }
             TyKind::Unit
             | TyKind::Bool
             | TyKind::Never
@@ -1274,6 +1421,8 @@ struct Builder<'m, 'c, 'a, 'e> {
     mono: &'m mut Mono<'c, 'a, 'e>,
     owner_fn: FnRef,
     subst: Vec<Ty>,
+    scope_addrs: Vec<ScopeAddr>,
+    param_scope_arenas: HashMap<u32, Local>,
     locals: Vec<LocalDecl>,
     blocks: Vec<Block>,
     cur: BlockId,
@@ -1299,12 +1448,15 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
         owner_fn: FnRef,
         thir: &ThirFn,
         subst: Vec<Ty>,
+        scope_addrs: Vec<ScopeAddr>,
         sig: FnSig,
     ) -> Self {
         let mut b = Builder {
             mono,
             owner_fn,
             subst,
+            scope_addrs,
+            param_scope_arenas: HashMap::new(),
             locals: Vec::new(),
             blocks: Vec::new(),
             cur: BlockId(0),
@@ -1328,6 +1480,10 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
         };
         b.cur = b.new_block(Span::default());
         b
+    }
+
+    fn resolve_scope_addr(&self, spec: ScopeAddrSpec) -> ScopeAddr {
+        resolve_scope_addr_spec(spec, &self.scope_addrs)
     }
 
     fn record_eval(&mut self, parent_span: Span, ordinal: u32) {
@@ -1359,7 +1515,15 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
     }
 
     fn ty(&mut self, ty: Ty, span: Span) -> TyId {
-        let t = self.mono.types.subst(ty, &self.subst);
+        let mut t = self.mono.types.subst(ty, &self.subst);
+        if !self.scope_addrs.is_empty() {
+            let specs: Vec<ScopeAddrSpec> = self
+                .scope_addrs
+                .iter()
+                .map(|&a| ScopeAddrSpec::Concrete(a))
+                .collect();
+            t = self.mono.types.subst_scope_addrs(t, &specs);
+        }
         match self.mono.lower_ty(t, span) {
             Some(t) => t,
             None => {
@@ -1370,7 +1534,15 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
     }
 
     fn closed(&mut self, ty: Ty) -> Ty {
-        let t = self.mono.types.subst(ty, &self.subst);
+        let mut t = self.mono.types.subst(ty, &self.subst);
+        if !self.scope_addrs.is_empty() {
+            let specs: Vec<ScopeAddrSpec> = self
+                .scope_addrs
+                .iter()
+                .map(|&a| ScopeAddrSpec::Concrete(a))
+                .collect();
+            t = self.mono.types.subst_scope_addrs(t, &specs);
+        }
         self.mono.items.normalize_ty(t, self.mono.types)
     }
 
@@ -1579,6 +1751,32 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             self.map[p.0 as usize] = Some(local);
             self.param_locals.push(local);
         }
+        // Bind hidden scope-arena parameters appended by `instance_scoped`.
+        if self.sig.params.len() > thir.params.len() {
+            let decl = self.mono.items.func(self.owner_fn);
+            let region_count = decl.region_params.len() as u32;
+            let placing = decl.placing_scope_params.clone();
+            let mut next_param = thir.params.len();
+            for r_idx in 0..region_count {
+                let addr = self
+                    .scope_addrs
+                    .get(r_idx as usize)
+                    .copied()
+                    .unwrap_or(ScopeAddr::Native);
+                if (placing.contains(&r_idx) || addr != ScopeAddr::Native)
+                    && let Some(&ty) = self.sig.params.get(next_param)
+                {
+                    let local = Local::from_index(self.locals.len());
+                    self.locals.push(LocalDecl {
+                        ty,
+                        name: Some(format!("__scope_arena_{r_idx}")),
+                    });
+                    self.param_locals.push(local);
+                    self.param_scope_arenas.insert(r_idx, local);
+                    next_param += 1;
+                }
+            }
+        }
         let unit = self.tys().lookup(&TyKind::Unit);
         if Some(self.sig.result) != unit {
             let r = Local::from_index(self.locals.len());
@@ -1684,7 +1882,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
 
     // ---- places, operands, rvalues ----------------------------------------
 
-    fn place_adt_args(&self, place: &Place, expected_adt: AdtId) -> Option<ArgsId> {
+    fn place_adt_id_and_args(&self, place: &Place) -> Option<(AdtId, ArgsId)> {
         let mut ty = match place.root {
             zil_ir::body::PlaceRoot::Local(l) => self.locals.get(l.index())?.ty,
             zil_ir::body::PlaceRoot::Capture(i) => *self.captures.get(i as usize)?,
@@ -1692,7 +1890,19 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
         for proj in &place.projections {
             ty = match proj {
                 Projection::Deref => {
-                    if let TyKind::Ref { pointee, .. } = *self.tys().get(ty)? {
+                    if let TyKind::Ref { pointee, .. }
+                    | TyKind::ScopePtr { pointee, .. }
+                    | TyKind::RawPtr { pointee, .. }
+                    | TyKind::Managed(pointee)
+                    | TyKind::Desc(pointee) = *self.tys().get(ty)?
+                    {
+                        pointee
+                    } else {
+                        return None;
+                    }
+                }
+                Projection::CompactDeref(_) => {
+                    if let TyKind::ScopePtr { pointee, .. } = *self.tys().get(ty)? {
                         pointee
                     } else {
                         return None;
@@ -1726,12 +1936,230 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
         }
         loop {
             if let TyKind::Adt { adt, args } = *self.tys().get(ty)? {
-                return (adt == expected_adt).then_some(args);
+                return Some((adt, args));
             } else if let TyKind::Managed(inner) | TyKind::Desc(inner) = *self.tys().get(ty)? {
                 ty = inner;
             } else {
                 return None;
             }
+        }
+    }
+
+    fn scope_target_ref_operand(
+        &mut self,
+        target: ScopeTarget,
+        mutable: bool,
+        span: Span,
+    ) -> Operand {
+        let mutability = if mutable {
+            Mutability::Exclusive
+        } else {
+            Mutability::Shared
+        };
+        match target {
+            ScopeTarget::LocalArena(lid) => {
+                let local = self.local(lid);
+                let arena_ty = self.locals[local.index()].ty;
+                let ref_ty = self.mono.module.tys.intern(TyKind::Ref {
+                    region: Region::Static,
+                    mutability,
+                    pointee: arena_ty,
+                });
+                let tmp = self.temp(ref_ty);
+                self.assign(
+                    Place::local(tmp),
+                    Rvalue::Ref {
+                        region: Region::Static,
+                        mutability,
+                        place: Place::local(local),
+                    },
+                    span,
+                );
+                self.use_place(Place::local(tmp), ref_ty)
+            }
+            ScopeTarget::StructLocal { local, adt, is_ref } => {
+                let base_local = self.local(local);
+                let mut place = Place::local(base_local);
+                if is_ref {
+                    place.projections.push(Projection::Deref);
+                }
+                let arena_field = self
+                    .mono
+                    .items
+                    .adt(adt)
+                    .variants
+                    .first()
+                    .and_then(|v| v.fields.len().checked_sub(1))
+                    .unwrap_or(0) as u32;
+                let Some(fref) = self.field_ref(&place, adt, 0, arena_field, &[], span) else {
+                    self.failed = true;
+                    return Operand::Const(ConstValue::Unit);
+                };
+                let arena_ty = self
+                    .tys()
+                    .field_ty(fref.adt, fref.variant, fref.field, fref.args)
+                    .unwrap_or_else(|| self.mono.module.tys.intern(TyKind::Unit));
+                place.projections.push(Projection::Field(fref));
+                let ref_ty = self.mono.module.tys.intern(TyKind::Ref {
+                    region: Region::Static,
+                    mutability,
+                    pointee: arena_ty,
+                });
+                let tmp = self.temp(ref_ty);
+                self.assign(
+                    Place::local(tmp),
+                    Rvalue::Ref {
+                        region: Region::Static,
+                        mutability,
+                        place,
+                    },
+                    span,
+                );
+                self.use_place(Place::local(tmp), ref_ty)
+            }
+            ScopeTarget::ParamArena(r_idx) => {
+                let Some(&param_local) = self.param_scope_arenas.get(&r_idx) else {
+                    self.failed = true;
+                    return Operand::Const(ConstValue::Unit);
+                };
+                let param_ty = self.locals[param_local.index()].ty;
+                let TyKind::Ref {
+                    region,
+                    mutability: param_mut,
+                    pointee: arena_ty,
+                } = *self.tys().kind(param_ty)
+                else {
+                    self.failed = true;
+                    return Operand::Const(ConstValue::Unit);
+                };
+                if !mutable && param_mut == Mutability::Shared {
+                    return Operand::Copy(Place::local(param_local));
+                }
+                let ref_ty = self.mono.module.tys.intern(TyKind::Ref {
+                    region,
+                    mutability,
+                    pointee: arena_ty,
+                });
+                let tmp = self.temp(ref_ty);
+                self.assign(
+                    Place::local(tmp),
+                    Rvalue::Ref {
+                        region,
+                        mutability,
+                        place: Place::local(param_local).deref(),
+                    },
+                    span,
+                );
+                self.use_place(Place::local(tmp), ref_ty)
+            }
+        }
+    }
+
+    fn scope_target_arena_local(&mut self, target: ScopeTarget, span: Span) -> Local {
+        match target {
+            ScopeTarget::LocalArena(lid) => self.local(lid),
+            ScopeTarget::ParamArena(r_idx) => {
+                if let Some(&l) = self.param_scope_arenas.get(&r_idx) {
+                    l
+                } else {
+                    self.failed = true;
+                    Local(0)
+                }
+            }
+            ScopeTarget::StructLocal { local, adt, is_ref } => {
+                let base_local = self.local(local);
+                let mut place = Place::local(base_local);
+                if is_ref {
+                    place.projections.push(Projection::Deref);
+                }
+                let arena_field = self
+                    .mono
+                    .items
+                    .adt(adt)
+                    .variants
+                    .first()
+                    .and_then(|v| v.fields.len().checked_sub(1))
+                    .unwrap_or(0) as u32;
+                let Some(fref) = self.field_ref(&place, adt, 0, arena_field, &[], span) else {
+                    self.failed = true;
+                    return base_local;
+                };
+                let arena_ty = self
+                    .tys()
+                    .field_ty(fref.adt, fref.variant, fref.field, fref.args)
+                    .unwrap_or_else(|| self.mono.module.tys.intern(TyKind::Unit));
+                place.projections.push(Projection::Field(fref));
+                let ref_ty = self.mono.module.tys.intern(TyKind::Ref {
+                    region: Region::Static,
+                    mutability: Mutability::Shared,
+                    pointee: arena_ty,
+                });
+                let tmp = self.temp(ref_ty);
+                self.assign(
+                    Place::local(tmp),
+                    Rvalue::Ref {
+                        region: Region::Static,
+                        mutability: Mutability::Shared,
+                        place,
+                    },
+                    span,
+                );
+                tmp
+            }
+        }
+    }
+
+    fn pool_ref_operand(&mut self, pool_expr: &Expr, mutable: bool, span: Span) -> Operand {
+        let mutability = if mutable {
+            Mutability::Exclusive
+        } else {
+            Mutability::Shared
+        };
+        let ty = self.ty(pool_expr.ty, pool_expr.span);
+        if let TyKind::Ref {
+            region,
+            mutability: pm,
+            pointee,
+        } = self.tys().kind(ty).clone()
+        {
+            if !mutable && pm == Mutability::Shared {
+                return self.operand(pool_expr);
+            }
+            let p = self.place(pool_expr).deref();
+            let ref_ty = self.mono.module.tys.intern(TyKind::Ref {
+                region,
+                mutability,
+                pointee,
+            });
+            let tmp = self.temp(ref_ty);
+            self.assign(
+                Place::local(tmp),
+                Rvalue::Ref {
+                    region,
+                    mutability,
+                    place: p,
+                },
+                span,
+            );
+            self.use_place(Place::local(tmp), ref_ty)
+        } else {
+            let p = self.place(pool_expr);
+            let ref_ty = self.mono.module.tys.intern(TyKind::Ref {
+                region: Region::Static,
+                mutability,
+                pointee: ty,
+            });
+            let tmp = self.temp(ref_ty);
+            self.assign(
+                Place::local(tmp),
+                Rvalue::Ref {
+                    region: Region::Static,
+                    mutability,
+                    place: p,
+                },
+                span,
+            );
+            self.use_place(Place::local(tmp), ref_ty)
         }
     }
 
@@ -1744,15 +2172,20 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
         args: &[Ty],
         span: Span,
     ) -> Option<FieldRef> {
+        if let Some((adt_id, args_id)) = self.place_adt_id_and_args(base_place) {
+            return Some(FieldRef {
+                adt: adt_id,
+                variant: VariantIdx(variant),
+                field: FieldIdx(field),
+                args: args_id,
+            });
+        }
         let closed: Vec<Ty> = args.iter().map(|a| self.closed(*a)).collect();
         let adt_id = self.mono.adt_id_for(adt, &closed, span)?;
-        let args_id = if let Some(exact) = self.place_adt_args(base_place, adt_id) {
-            exact
-        } else {
-            let reg_n = self.mono.items.adt(adt).region_params as usize;
-            self.mono
-                .args_id_with_regions(&closed, &vec![None; reg_n], span)?
-        };
+        let reg_n = self.mono.items.adt(adt).region_params as usize;
+        let args_id = self
+            .mono
+            .args_id_with_regions(&closed, &vec![None; reg_n], span)?;
         Some(FieldRef {
             adt: adt_id,
             variant: VariantIdx(variant),
@@ -1793,7 +2226,29 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             // The address itself is read in place; going through it is a
             // projection, not a use of the address value.
             ExprKind::Deref(base) => self.place(base).deref(),
-            ExprKind::Borrow { .. }
+            ExprKind::ScopeDeref { ptr, arena, addr } => {
+                let mut p = self.place(ptr);
+                let resolved = self.resolve_scope_addr(*addr);
+                if resolved == ScopeAddr::Native {
+                    p.projections.push(Projection::Deref);
+                } else if let Some(target) = arena {
+                    let arena_local = self.scope_target_arena_local(*target, e.span);
+                    p.projections.push(Projection::CompactDeref(arena_local));
+                } else {
+                    self.failed = true;
+                }
+                p
+            }
+            ExprKind::ScopeArenaNew { .. }
+            | ExprKind::ScopeArenaReset { .. }
+            | ExprKind::ScopePlace { .. }
+            | ExprKind::ScopeTryPlace { .. }
+            | ExprKind::PoolNew
+            | ExprKind::PoolPut { .. }
+            | ExprKind::PoolGet { .. }
+            | ExprKind::PoolRemove { .. }
+            | ExprKind::PoolLen { .. }
+            | ExprKind::Borrow { .. }
             | ExprKind::AddrOf { .. }
             | ExprKind::PtrCast { .. }
             | ExprKind::PtrAdd { .. }
@@ -1970,8 +2425,21 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 fields,
             } => {
                 let closed: Vec<Ty> = args.iter().map(|a| self.closed(*a)).collect();
+                let closed_e_ty = self.closed(e.ty);
+                let resolved_scope_addrs: Vec<ScopeAddr> =
+                    if let TyData::Adt { scope_addrs, .. } = self.mono.types.data(closed_e_ty) {
+                        scope_addrs
+                            .iter()
+                            .map(|s| self.resolve_scope_addr(*s))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                 let operands = self.eval_operands(e.span, fields);
-                let Some(adt_id) = self.mono.adt_id_for(*adt, &closed, e.span) else {
+                let Some(adt_id) =
+                    self.mono
+                        .adt_id_for_scoped(*adt, &closed, &resolved_scope_addrs, e.span)
+                else {
                     self.failed = true;
                     return Rvalue::Use(Operand::Const(ConstValue::Unit));
                 };
@@ -2156,6 +2624,16 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | ExprKind::TupleField { .. }
             | ExprKind::Index { .. }
             | ExprKind::Deref(_)
+            | ExprKind::ScopeDeref { .. }
+            | ExprKind::ScopeArenaNew { .. }
+            | ExprKind::ScopeArenaReset { .. }
+            | ExprKind::ScopePlace { .. }
+            | ExprKind::ScopeTryPlace { .. }
+            | ExprKind::PoolNew
+            | ExprKind::PoolPut { .. }
+            | ExprKind::PoolGet { .. }
+            | ExprKind::PoolRemove { .. }
+            | ExprKind::PoolLen { .. }
             | ExprKind::Logical { .. }
             | ExprKind::Call { .. }
             | ExprKind::IndirectCall { .. }
@@ -2225,11 +2703,41 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             ExprKind::Call {
                 callee,
                 type_args,
+                scope_addrs,
+                scope_args,
                 args,
             } => {
                 let closed: Vec<Ty> = type_args.iter().map(|a| self.closed(*a)).collect();
-                let operands: Vec<Operand> = args.iter().map(|a| self.operand(a)).collect();
-                let Some(f) = self.mono.instance(*callee, closed, span) else {
+                let closed_scope_addrs: Vec<ScopeAddr> = scope_addrs
+                    .iter()
+                    .map(|s| self.resolve_scope_addr(*s))
+                    .collect();
+                let mut operands: Vec<Operand> = args.iter().map(|a| self.operand(a)).collect();
+                let decl = self.mono.items.func(*callee);
+                let callee_regions = decl.region_params.len() as u32;
+                let callee_placing = decl.placing_scope_params.clone();
+                for r_idx in 0..callee_regions {
+                    let addr = closed_scope_addrs
+                        .get(r_idx as usize)
+                        .copied()
+                        .unwrap_or(ScopeAddr::Native);
+                    let placing = callee_placing.contains(&r_idx);
+                    if placing || addr != ScopeAddr::Native {
+                        if let Some(&(_, target, _)) =
+                            scope_args.iter().find(|(r, _, _)| *r == r_idx)
+                        {
+                            let arena_op = self.scope_target_ref_operand(target, placing, span);
+                            operands.push(arena_op);
+                        } else {
+                            self.failed = true;
+                            return;
+                        }
+                    }
+                }
+                let Some(f) = self
+                    .mono
+                    .instance_scoped(*callee, closed, closed_scope_addrs, span)
+                else {
                     self.failed = true;
                     return;
                 };
@@ -2256,6 +2764,171 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     span,
                 );
                 self.cur = target;
+            }
+            ExprKind::ScopeArenaNew { addr } => {
+                let addr = self.resolve_scope_addr(*addr);
+                let _ = self.mono.module.tys.intern(TyKind::Int(IntTy::Usize));
+                let _ = self
+                    .mono
+                    .module
+                    .tys
+                    .intern(TyKind::Opaque(OpaqueTy::ScopeArena { addr }));
+                let target = self.new_block(span);
+                self.terminate(
+                    Terminator::Call {
+                        callee: Callee::Intrinsic(IntrinsicOp::ScopeArenaNew { addr }),
+                        args: vec![Operand::Const(ConstValue::Int {
+                            ty: IntTy::Usize,
+                            bits: 0,
+                        })],
+                        dest,
+                        target,
+                        cancel: None,
+                    },
+                    span,
+                );
+                self.cur = target;
+            }
+            ExprKind::ScopeArenaReset { target } => {
+                let _ = self.mono.module.tys.intern(TyKind::Unit);
+                let arena_op = self.scope_target_ref_operand(*target, true, span);
+                let next = self.new_block(span);
+                self.terminate(
+                    Terminator::Call {
+                        callee: Callee::Intrinsic(IntrinsicOp::ScopeArenaReset),
+                        args: vec![arena_op],
+                        dest,
+                        target: next,
+                        cancel: None,
+                    },
+                    span,
+                );
+                self.cur = next;
+            }
+            ExprKind::ScopePlace {
+                target,
+                addr,
+                value,
+            } => {
+                let addr = self.resolve_scope_addr(*addr);
+                let val_op = self.operand(value);
+                let arena_op = self.scope_target_ref_operand(*target, true, span);
+                let next = self.new_block(span);
+                self.terminate(
+                    Terminator::Call {
+                        callee: Callee::Intrinsic(IntrinsicOp::ScopePlace { addr }),
+                        args: vec![arena_op, val_op],
+                        dest,
+                        target: next,
+                        cancel: None,
+                    },
+                    span,
+                );
+                self.cur = next;
+            }
+            ExprKind::ScopeTryPlace {
+                target,
+                addr,
+                value,
+            } => {
+                let addr = self.resolve_scope_addr(*addr);
+                let val_op = self.operand(value);
+                let arena_op = self.scope_target_ref_operand(*target, true, span);
+                let next = self.new_block(span);
+                self.terminate(
+                    Terminator::Call {
+                        callee: Callee::Intrinsic(IntrinsicOp::ScopeTryPlace { addr }),
+                        args: vec![arena_op, val_op],
+                        dest,
+                        target: next,
+                        cancel: None,
+                    },
+                    span,
+                );
+                self.cur = next;
+            }
+            ExprKind::PoolNew => {
+                let next = self.new_block(span);
+                self.terminate(
+                    Terminator::Call {
+                        callee: Callee::Intrinsic(IntrinsicOp::PoolNew),
+                        args: Vec::new(),
+                        dest,
+                        target: next,
+                        cancel: None,
+                    },
+                    span,
+                );
+                self.cur = next;
+            }
+            ExprKind::PoolPut { pool, value } => {
+                let val_op = self.operand(value);
+                let pool_op = self.pool_ref_operand(pool, true, span);
+                let next = self.new_block(span);
+                self.terminate(
+                    Terminator::Call {
+                        callee: Callee::Intrinsic(IntrinsicOp::PoolPut),
+                        args: vec![pool_op, val_op],
+                        dest,
+                        target: next,
+                        cancel: None,
+                    },
+                    span,
+                );
+                self.cur = next;
+            }
+            ExprKind::PoolGet { pool, key, mutable } => {
+                let key_op = self.operand(key);
+                let pool_op = self.pool_ref_operand(pool, *mutable, span);
+                let mutability = if *mutable {
+                    Mutability::Exclusive
+                } else {
+                    Mutability::Shared
+                };
+                let next = self.new_block(span);
+                self.terminate(
+                    Terminator::Call {
+                        callee: Callee::Intrinsic(IntrinsicOp::PoolGet { mutability }),
+                        args: vec![pool_op, key_op],
+                        dest,
+                        target: next,
+                        cancel: None,
+                    },
+                    span,
+                );
+                self.cur = next;
+            }
+            ExprKind::PoolRemove { pool, key } => {
+                let key_op = self.operand(key);
+                let pool_op = self.pool_ref_operand(pool, true, span);
+                let next = self.new_block(span);
+                self.terminate(
+                    Terminator::Call {
+                        callee: Callee::Intrinsic(IntrinsicOp::PoolRemove),
+                        args: vec![pool_op, key_op],
+                        dest,
+                        target: next,
+                        cancel: None,
+                    },
+                    span,
+                );
+                self.cur = next;
+            }
+            ExprKind::PoolLen { pool } => {
+                let _ = self.mono.module.tys.intern(TyKind::Int(IntTy::Usize));
+                let pool_op = self.pool_ref_operand(pool, false, span);
+                let next = self.new_block(span);
+                self.terminate(
+                    Terminator::Call {
+                        callee: Callee::Intrinsic(IntrinsicOp::PoolLen),
+                        args: vec![pool_op],
+                        dest,
+                        target: next,
+                        cancel: None,
+                    },
+                    span,
+                );
+                self.cur = next;
             }
             ExprKind::ClosureCall {
                 closure,
@@ -2895,6 +3568,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | ExprKind::TupleField { .. }
             | ExprKind::Index { .. }
             | ExprKind::Deref(_)
+            | ExprKind::ScopeDeref { .. }
             | ExprKind::Borrow { .. }
             | ExprKind::AddrOf { .. }
             | ExprKind::PtrCast { .. }
@@ -2958,6 +3632,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | TyData::Never
             | TyData::Slice(_)
             | TyData::Ref { .. }
+            | TyData::ScopePtr { .. }
             | TyData::RawPtr { .. }
             | TyData::Managed(_)
             | TyData::Desc(_)
@@ -3043,6 +3718,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             self.owner_fn,
             &synthetic_thir,
             subst,
+            self.scope_addrs.clone(),
             sig.clone(),
         );
         b.function(&synthetic_thir);
@@ -3167,6 +3843,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     | TyKind::Float(_)
                     | TyKind::Slice(_)
                     | TyKind::Ref { .. }
+                    | TyKind::ScopePtr { .. }
                     | TyKind::RawPtr { .. }
                     | TyKind::Managed(_)
                     | TyKind::Desc(_)
@@ -3431,6 +4108,16 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | ExprKind::TupleField { .. }
             | ExprKind::Index { .. }
             | ExprKind::Deref(_)
+            | ExprKind::ScopeDeref { .. }
+            | ExprKind::ScopeArenaNew { .. }
+            | ExprKind::ScopeArenaReset { .. }
+            | ExprKind::ScopePlace { .. }
+            | ExprKind::ScopeTryPlace { .. }
+            | ExprKind::PoolNew
+            | ExprKind::PoolPut { .. }
+            | ExprKind::PoolGet { .. }
+            | ExprKind::PoolRemove { .. }
+            | ExprKind::PoolLen { .. }
             | ExprKind::Borrow { .. }
             | ExprKind::AddrOf { .. }
             | ExprKind::PtrCast { .. }
@@ -4270,6 +4957,7 @@ pub fn eval_ct_type_expr<'a>(
         owner_fn,
         &synthetic_thir,
         Vec::new(),
+        Vec::new(),
         sig.clone(),
     );
     b.function(&synthetic_thir);
@@ -4415,7 +5103,12 @@ fn hash_canonical_ty(
             h.update(format!("{f:?}").as_bytes());
             h.update(&[0]);
         }
-        TyData::Adt { adt, args, regions } => {
+        TyData::Adt {
+            adt,
+            args,
+            regions,
+            scope_addrs,
+        } => {
             h.update(&[6]);
             let name = &items.adt(*adt).name;
             h.update(&(name.len() as u32).to_le_bytes());
@@ -4429,6 +5122,11 @@ fn hash_canonical_ty(
                     }
                     None => h.update(&[0]),
                 }
+            }
+            h.update(&(scope_addrs.len() as u32).to_le_bytes());
+            for sa in scope_addrs {
+                h.update(format!("{sa:?}").as_bytes());
+                h.update(&[0]);
             }
             h.update(&(args.len() as u32).to_le_bytes());
             for a in args {
@@ -4471,6 +5169,23 @@ fn hash_canonical_ty(
                 }
                 None => h.update(&[0]),
             }
+            hash_canonical_ty(types, items, *pointee, h, next);
+        }
+        TyData::ScopePtr {
+            scope,
+            addr,
+            pointee,
+        } => {
+            h.update(&[31]);
+            match scope {
+                Some(r) => {
+                    h.update(&[1]);
+                    h.update(&r.to_le_bytes());
+                }
+                None => h.update(&[0]),
+            }
+            h.update(format!("{addr:?}").as_bytes());
+            h.update(&[0]);
             hash_canonical_ty(types, items, *pointee, h, next);
         }
         TyData::RawPtr { write, pointee } => {
@@ -4535,6 +5250,25 @@ fn hash_canonical_ty(
                     h.update(&[0]);
                 }
                 OpaqueKind::CVoid => h.update(&[11]),
+                OpaqueKind::ScopeArena(addr) => {
+                    h.update(&[12]);
+                    h.update(format!("{addr:?}").as_bytes());
+                    h.update(&[0]);
+                }
+                OpaqueKind::Pool(e) => {
+                    h.update(&[13]);
+                    hash_canonical_ty(types, items, *e, h, next);
+                }
+                OpaqueKind::PoolKey(scope) => {
+                    h.update(&[14]);
+                    match scope {
+                        Some(r) => {
+                            h.update(&[1]);
+                            h.update(&r.to_le_bytes());
+                        }
+                        None => h.update(&[0]),
+                    }
+                }
             }
         }
         TyData::ErrorUnion { ok, err } => {
@@ -4674,7 +5408,12 @@ fn format_mono_ty(
         TyData::Never => out.push_str("never"),
         TyData::Int(i) => out.push_str(&format!("{i:?}")),
         TyData::Float(f) => out.push_str(&format!("{f:?}")),
-        TyData::Adt { adt, args, regions } => {
+        TyData::Adt {
+            adt,
+            args,
+            regions,
+            scope_addrs,
+        } => {
             out.push_str(&items.adt(*adt).name);
             if !args.is_empty() || !regions.is_empty() {
                 out.push('<');
@@ -4694,6 +5433,13 @@ fn format_mono_ty(
                     format_mono_ty(types, items, *a, out, depth + 1, max_depth);
                 }
                 out.push('>');
+            }
+            if !scope_addrs.is_empty() {
+                let resolved: Vec<ScopeAddr> = scope_addrs
+                    .iter()
+                    .map(|s| resolve_scope_addr_spec(*s, &[]))
+                    .collect();
+                out.push_str(&format_scope_addr_tag(&resolved));
             }
         }
         TyData::Tuple(elems) => {
@@ -4737,6 +5483,22 @@ fn format_mono_ty(
             }
             if *mutable {
                 out.push_str("mut_");
+            }
+            format_mono_ty(types, items, *pointee, out, depth + 1, max_depth);
+        }
+        TyData::ScopePtr {
+            scope,
+            addr,
+            pointee,
+        } => {
+            out.push_str("scope_ptr_");
+            if let Some(r) = scope {
+                out.push_str(&format!("r{r}_"));
+            }
+            match resolve_scope_addr_spec(*addr, &[]) {
+                ScopeAddr::Native => {}
+                ScopeAddr::U32 => out.push_str("u32_"),
+                ScopeAddr::U16 => out.push_str("u16_"),
             }
             format_mono_ty(types, items, *pointee, out, depth + 1, max_depth);
         }
@@ -4804,6 +5566,16 @@ fn format_mono_ty(
                 format_mono_ty(types, items, *result, out, depth + 1, max_depth);
             }
             OpaqueKind::SyncCell(k) => out.push_str(&format!("SyncCell<{k:?}>")),
+            OpaqueKind::ScopeArena(a) => out.push_str(&format!("ScopeArena<{a:?}>")),
+            OpaqueKind::Pool(e) => {
+                out.push_str("Pool<");
+                format_mono_ty(types, items, *e, out, depth + 1, max_depth);
+                out.push('>');
+            }
+            OpaqueKind::PoolKey(s) => match s {
+                Some(r) => out.push_str(&format!("Key<r{r}>")),
+                None => out.push_str("Key"),
+            },
         },
         TyData::ErrorUnion { ok, err } => {
             out.push_str("err(");
@@ -4926,6 +5698,8 @@ mod mono_naming_tests {
             trait_impls: Vec::new(),
             inherent_impls: Vec::new(),
             adt_kinds: Vec::new(),
+            adt_implicit_scope: Vec::new(),
+            adt_scope_addrs: Vec::new(),
             consts: Vec::new(),
         };
         let mut t_a = types.intern(TyData::Int(IntTy::I32));

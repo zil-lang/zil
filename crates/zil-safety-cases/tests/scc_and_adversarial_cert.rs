@@ -88,6 +88,9 @@ fn main() -> i32 {
                             flags: Vec::new(),
                             loans: Vec::new(),
                             neq: Vec::new(),
+                            scope_owners: Vec::new(),
+                            ptr_scopes: Vec::new(),
+                            live_scopes: Vec::new(),
                         })
                         .collect(),
                 }

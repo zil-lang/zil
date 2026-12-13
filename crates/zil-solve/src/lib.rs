@@ -6,7 +6,8 @@
 
 use zil_ir::body::{
     BlockId, BlockInvariant, Body, Certificate, FlagClaim, FnId, FunctionCertificate, InitClaim,
-    LoanClaim, Local, Module, NeqClaim, OpLocation, PlaceInit, Sigs, TagClaim, VariantClaim,
+    LoanClaim, Local, Module, NeqClaim, OpLocation, PlaceInit, PtrScopeClaim, ScopeOwnerClaim,
+    Sigs, TagClaim, VariantClaim,
 };
 use zil_semantics::{BitSet, Kernel, State, Violation};
 
@@ -516,5 +517,22 @@ pub fn invariant(kernel: &Kernel<'_>, block: BlockId, state: &State) -> BlockInv
                 right: *right,
             })
             .collect(),
+        scope_owners: state
+            .scope_owners
+            .iter()
+            .map(|(p, id)| ScopeOwnerClaim {
+                place: p.clone(),
+                identity: *id,
+            })
+            .collect(),
+        ptr_scopes: state
+            .ptr_scopes
+            .iter()
+            .map(|(l, id)| PtrScopeClaim {
+                holder: *l,
+                identity: *id,
+            })
+            .collect(),
+        live_scopes: state.live_scopes.iter().map(|(id, _)| *id).collect(),
     }
 }

@@ -248,6 +248,7 @@ fn raw_wire_forged_projection_invalidation_upper_bound_is_rejected_by_checker() 
             ],
         }],
         user_drop: false,
+        scope_addr: None,
     });
     let pair_ty = tys.intern(TyKind::Adt {
         adt: pair_adt,
@@ -643,6 +644,7 @@ fn raw_wire_unified_call_effects_closure_dynslot_and_desc_alias_checked() {
                 },
             ],
             user_drop: false,
+            scope_addr: None,
         });
         let st_ty = tys.intern(TyKind::Adt {
             adt: st_adt,
@@ -661,6 +663,7 @@ fn raw_wire_unified_call_effects_closure_dynslot_and_desc_alias_checked() {
                 }],
             }],
             user_drop: false,
+            scope_addr: None,
         });
         let ch_ty = tys.intern(TyKind::Adt {
             adt: ch_adt,
@@ -1350,6 +1353,7 @@ fn raw_wire_preconstructed_aggregate_mut_cap_checked() {
                 ],
             }],
             user_drop: false,
+            scope_addr: None,
         });
         let ctx_ty = tys.intern(TyKind::Adt {
             adt: ctx_adt,
@@ -1780,6 +1784,7 @@ fn raw_wire_complete_type_graph_param_dyn_and_opaque_checked() {
                     }],
                 }],
                 user_drop: false,
+                scope_addr: None,
             });
             let provider_ty = tys.intern(TyKind::Adt {
                 adt: provider_adt,
@@ -1989,6 +1994,7 @@ fn raw_wire_complete_type_graph_param_dyn_and_opaque_checked() {
                             }],
                         }],
                         user_drop: false,
+                        scope_addr: None,
                     });
                     let ctx_ty = tys.intern(TyKind::Adt {
                         adt: ctx_adt,
@@ -2018,6 +2024,7 @@ fn raw_wire_complete_type_graph_param_dyn_and_opaque_checked() {
                             }],
                         }],
                         user_drop: false,
+                        scope_addr: None,
                     });
                     let ctx_ty = tys.intern(TyKind::Adt {
                         adt: ctx_adt,

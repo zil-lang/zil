@@ -84,6 +84,7 @@ impl ModuleBuilder {
                 })
                 .collect(),
             user_drop,
+            scope_addr: None,
         });
         let ty = self.tys.intern(TyKind::Adt {
             adt: id,

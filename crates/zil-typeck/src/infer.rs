@@ -6,21 +6,43 @@
 //! end. `finalize` then zonks every type and applies the typing rules that
 //! need closed types (operator domains, literal ranges, bounds).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::diag;
 use crate::items::{
-    ConstRef, FnDecl, ForeignDeclInfo, ItemRef, Items, ModIdx, VariantShape,
-    resolve_type_with_self, scalar_type,
+    ALLOC_ERROR_ADT, BareScopeDefault, ConstRef, FnDecl, ForeignDeclInfo, ItemRef, Items,
+    LocalScopeBinding, ModIdx, VariantShape, resolve_type_in_body, scalar_type,
 };
 use crate::literal;
 use crate::thir::*;
-use crate::ty::{AdtRef, ClosureRef, OpaqueKind, Ty, TyData, Types, VarKind};
+use crate::ty::{AdtRef, ClosureRef, OpaqueKind, ScopeAddrSpec, Ty, TyData, Types, VarKind};
 use zil_base::{Diagnostic, Span};
 use zil_ir::body::{
-    AdtKind, BinOp, ClosureCallMode, ClosureKind, IntTy, IntrinsicOp, Mutability, UnOp,
+    AdtKind, BinOp, ClosureCallMode, ClosureKind, FloatTy, IntTy, IntrinsicOp, Mutability,
+    ScopeAddr, UnOp,
 };
 use zil_syntax::ast;
+
+/// A concrete or parameter-bound scope resolved within a function body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ResolvedScope {
+    target: ScopeTarget,
+    region: Option<u32>,
+    addr: ScopeAddrSpec,
+}
+
+/// Active default-scope or named-block scope frame (`zil_scope.md §6.2`).
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+struct ScopeFrame {
+    label: Option<String>,
+    region: Option<u32>,
+    addr: ScopeAddrSpec,
+    target: Option<ScopeTarget>,
+    lazy_arena_local: Option<LocalId>,
+    is_loop_iter: bool,
+    is_closure_scope: bool,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CaptureSource {
@@ -78,6 +100,14 @@ pub struct FnCx<'c, 'a, 'e> {
     defer_depth: u32,
     in_unsafe: u32,
     meta_yield_stack: Vec<MetaYieldState>,
+    /// Stack of active default scopes (`§6.2`): function scope, loop iterations, closures, `struct @S` literals.
+    scope_frames: Vec<ScopeFrame>,
+    /// Stack of active labeled block scopes (`blk: { ... }`), which do not override the default scope.
+    named_block_scopes: Vec<ScopeFrame>,
+    /// Maps a local holding a `ScopePtr` (or `Option<ScopePtr>`) to its backing scope target.
+    local_ptr_scopes: HashMap<LocalId, ResolvedScope>,
+    /// One-shot target scope override for `let a: Node@p = ring()` / `return ring()`.
+    override_target_scope: Option<ResolvedScope>,
 }
 
 struct MetaYieldState {
@@ -120,15 +150,74 @@ pub fn infer_fn<'a>(
         defer_depth: 0,
         in_unsafe: 0,
         meta_yield_stack: Vec::new(),
+        scope_frames: Vec::new(),
+        named_block_scopes: Vec::new(),
+        local_ptr_scopes: HashMap::new(),
+        override_target_scope: None,
     };
     let mut params = Vec::new();
     for p in &decl.params {
-        params.push(cx.declare(&p.name, p.ty, false, p.span));
+        let lid = cx.declare(&p.name, p.ty, false, p.span);
+        params.push(lid);
+        // Record `ScopePtr` parameter scope targets so `x@h` and compact `h.f` work.
+        if let Some(rs) = cx.scope_from_param_ty(p.ty) {
+            cx.local_ptr_scopes.insert(lid, rs);
+        }
     }
-    let body = match &decl.ast.body {
+    // Initialize root default scope frame (`zil_scope.md §6.2`):
+    // 1. Unique result-only scope parameter (`fn ring() -> Node@`, `fn chain<@r>(n: i32) -> Node@r?`).
+    // 2. `self~` (or owned `self`) receiver of a `struct @S`.
+    // 3. Otherwise, the function's own lazy native call scope.
+    let root_frame = if let Some(r_idx) = decl.result_scope_param {
+        ScopeFrame {
+            label: decl.region_params.get(r_idx as usize).cloned(),
+            region: Some(r_idx),
+            addr: ScopeAddrSpec::Param(r_idx),
+            target: Some(ScopeTarget::ParamArena(r_idx)),
+            lazy_arena_local: None,
+            is_loop_iter: false,
+            is_closure_scope: false,
+        }
+    } else if let Some((self_local, adt, is_ref, addr)) = cx.self_scope_struct_receiver(&params) {
+        ScopeFrame {
+            label: Some("self".to_string()),
+            region: None,
+            addr: ScopeAddrSpec::Concrete(addr),
+            target: Some(ScopeTarget::StructLocal {
+                local: self_local,
+                adt,
+                is_ref,
+            }),
+            lazy_arena_local: None,
+            is_loop_iter: false,
+            is_closure_scope: false,
+        }
+    } else {
+        ScopeFrame {
+            label: None,
+            region: None,
+            addr: ScopeAddrSpec::NATIVE,
+            target: None,
+            lazy_arena_local: None,
+            is_loop_iter: false,
+            is_closure_scope: false,
+        }
+    };
+    cx.scope_frames.push(root_frame);
+
+    let mut body = match &decl.ast.body {
         ast::FunctionBody::Block(b) => cx.block(b),
         ast::FunctionBody::Expression(e) => {
+            let saved_override = cx.override_target_scope;
+            if let Some(r_idx) = decl.result_scope_param {
+                cx.override_target_scope = Some(ResolvedScope {
+                    target: ScopeTarget::ParamArena(r_idx),
+                    region: Some(r_idx),
+                    addr: ScopeAddrSpec::Param(r_idx),
+                });
+            }
             let value = cx.infer_expected(e, decl.result);
+            cx.override_target_scope = saved_override;
             let value = cx.coerce_value(value, decl.result, e.span);
             let span = e.span;
             let ty = cx.types.never();
@@ -144,6 +233,11 @@ pub fn infer_fn<'a>(
             return None;
         }
     };
+    if let Some(root) = cx.scope_frames.pop()
+        && let Some(arena_local) = root.lazy_arena_local
+    {
+        body = cx.wrap_with_arena_init(arena_local, root.addr, body);
+    }
     let unit = cx.types.unit();
     if !cx.types.is_never(body.ty) && decl.result != unit {
         cx.diags.push(diag::error(
@@ -193,6 +287,17 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         id
     }
 
+    fn declare_hidden(&mut self, name: &str, ty: Ty, mutable: bool, span: Span) -> LocalId {
+        let id = LocalId(self.locals.len() as u32);
+        self.locals.push(LocalInfo {
+            name: name.to_string(),
+            ty,
+            mutable,
+            span,
+        });
+        id
+    }
+
     fn lookup_local(&self, name: &str) -> Option<LocalId> {
         self.scopes
             .iter()
@@ -206,6 +311,542 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
 
     fn unsupported(&mut self, feature: &str, span: Span) {
         self.diags.push(diag::unsupported(feature, span));
+    }
+
+    fn scope_from_param_ty(&self, ty: Ty) -> Option<ResolvedScope> {
+        let t = self.types.shallow(ty);
+        if let TyData::ScopePtr {
+            scope: Some(r),
+            addr,
+            ..
+        } = self.types.data(t)
+        {
+            return Some(ResolvedScope {
+                target: ScopeTarget::ParamArena(*r),
+                region: Some(*r),
+                addr: *addr,
+            });
+        }
+        if let TyData::Adt {
+            adt: AdtRef(0),
+            args,
+            ..
+        } = self.types.data(t)
+            && args.len() == 1
+        {
+            return self.scope_from_param_ty(args[0]);
+        }
+        None
+    }
+
+    fn self_scope_struct_receiver(
+        &self,
+        params: &[LocalId],
+    ) -> Option<(LocalId, AdtRef, bool, ScopeAddr)> {
+        let &self_lid = params.first()?;
+        if self.locals[self_lid.0 as usize].name != "self" {
+            return None;
+        }
+        let sty = self.types.shallow(self.locals[self_lid.0 as usize].ty);
+        if let TyData::Ref {
+            mutable: true,
+            pointee,
+            ..
+        } = self.types.data(sty)
+        {
+            if let TyData::Adt { adt, .. } = self.types.data(self.types.shallow(*pointee))
+                && let Some(addr) = self.items.adt(*adt).scope_addr
+            {
+                return Some((self_lid, *adt, true, addr));
+            }
+            return None;
+        }
+        if let TyData::Adt { adt, .. } = self.types.data(sty) {
+            return self
+                .items
+                .adt(*adt)
+                .scope_addr
+                .map(|addr| (self_lid, *adt, false, addr));
+        }
+        None
+    }
+
+    fn self_scope_struct_any(&self) -> Option<(LocalId, AdtRef, bool, ScopeAddr)> {
+        let self_lid = self.lookup_local("self")?;
+        let sty = self.types.shallow(self.locals[self_lid.0 as usize].ty);
+        if let TyData::Ref { pointee, .. } = self.types.data(sty) {
+            if let TyData::Adt { adt, .. } = self.types.data(self.types.shallow(*pointee))
+                && let Some(addr) = self.items.adt(*adt).scope_addr
+            {
+                return Some((self_lid, *adt, true, addr));
+            }
+            return None;
+        }
+        if let TyData::Adt { adt, .. } = self.types.data(sty) {
+            return self
+                .items
+                .adt(*adt)
+                .scope_addr
+                .map(|addr| (self_lid, *adt, false, addr));
+        }
+        None
+    }
+
+    fn wrap_with_arena_init(
+        &mut self,
+        arena_local: LocalId,
+        addr: ScopeAddrSpec,
+        inner: Expr,
+    ) -> Expr {
+        let span = inner.span;
+        let inner_ty = inner.ty;
+        let arena_ty = self.locals[arena_local.0 as usize].ty;
+        let init_stmt = Stmt::Let {
+            pattern: Pat {
+                kind: PatKind::Binding(arena_local),
+                ty: arena_ty,
+                span,
+            },
+            init: Expr {
+                kind: ExprKind::ScopeArenaNew { addr },
+                ty: arena_ty,
+                span,
+            },
+        };
+        let stmts = if let ExprKind::Block(mut existing) = inner.kind {
+            existing.insert(0, init_stmt);
+            existing
+        } else {
+            vec![init_stmt, Stmt::Expr(inner)]
+        };
+        Expr {
+            kind: ExprKind::Block(stmts),
+            ty: inner_ty,
+            span,
+        }
+    }
+
+    fn current_bare_scope(&self) -> Option<BareScopeDefault> {
+        if let Some(ov) = self.override_target_scope {
+            return Some(BareScopeDefault {
+                scope: ov.region,
+                addr: ov.addr,
+            });
+        }
+        self.scope_frames.last().map(|f| BareScopeDefault {
+            scope: f.region,
+            addr: f.addr,
+        })
+    }
+
+    fn local_scope_bindings(&self) -> Vec<LocalScopeBinding> {
+        let mut out = Vec::new();
+        for f in &self.named_block_scopes {
+            if let Some(lbl) = &f.label {
+                out.push(LocalScopeBinding {
+                    name: lbl.clone(),
+                    region: f.region,
+                    addr: f.addr,
+                });
+            }
+        }
+        for scope in &self.scopes {
+            for (name, lid) in scope {
+                let ty = self.types.shallow(self.locals[lid.0 as usize].ty);
+                if let TyData::Adt { adt, .. } = self.types.data(ty) {
+                    if let Some(addr) = self.items.adt(*adt).scope_addr {
+                        out.push(LocalScopeBinding {
+                            name: name.clone(),
+                            region: None,
+                            addr: ScopeAddrSpec::Concrete(addr),
+                        });
+                    }
+                } else if let TyData::Ref { pointee, .. } = self.types.data(ty) {
+                    if let TyData::Adt { adt, .. } = self.types.data(self.types.shallow(*pointee))
+                        && let Some(addr) = self.items.adt(*adt).scope_addr
+                    {
+                        out.push(LocalScopeBinding {
+                            name: name.clone(),
+                            region: None,
+                            addr: ScopeAddrSpec::Concrete(addr),
+                        });
+                    }
+                } else if let TyData::ScopePtr { scope, addr, .. } = self.types.data(ty) {
+                    out.push(LocalScopeBinding {
+                        name: name.clone(),
+                        region: *scope,
+                        addr: *addr,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    fn materialize_frame_target(
+        &mut self,
+        frame_idx: usize,
+        is_named_block: bool,
+        span: Span,
+    ) -> ResolvedScope {
+        let frame = if is_named_block {
+            &self.named_block_scopes[frame_idx]
+        } else {
+            &self.scope_frames[frame_idx]
+        };
+        if let Some(target) = frame.target {
+            return ResolvedScope {
+                target,
+                region: frame.region,
+                addr: frame.addr,
+            };
+        }
+        let addr = frame.addr;
+        let region = frame.region;
+        let arena_ty = self
+            .types
+            .intern(TyData::Opaque(OpaqueKind::ScopeArena(addr)));
+        let lid = self.declare_hidden("__scope_arena_local", arena_ty, true, span);
+        let target = ScopeTarget::LocalArena(lid);
+        let frame_mut = if is_named_block {
+            &mut self.named_block_scopes[frame_idx]
+        } else {
+            &mut self.scope_frames[frame_idx]
+        };
+        frame_mut.target = Some(target);
+        frame_mut.lazy_arena_local = Some(lid);
+        ResolvedScope {
+            target,
+            region,
+            addr,
+        }
+    }
+
+    fn ensure_default_scope(&mut self, span: Span) -> ResolvedScope {
+        if let Some(ov) = self.override_target_scope {
+            return ov;
+        }
+        let idx = self.scope_frames.len().saturating_sub(1);
+        self.materialize_frame_target(idx, false, span)
+    }
+
+    fn resolve_named_scope_target(&mut self, name: &str, span: Span) -> Option<ResolvedScope> {
+        // 1. Named block label `blk: { ... }` (innermost wins).
+        if let Some(idx) = self
+            .named_block_scopes
+            .iter()
+            .rposition(|f| f.label.as_deref() == Some(name))
+        {
+            return Some(self.materialize_frame_target(idx, true, span));
+        }
+        // 2. Local variable: `struct @S` (by value or `&mut S`) or `ScopePtr` handle `h`.
+        if let Some(lid) = self.lookup_local(name) {
+            let ty = self.types.shallow(self.locals[lid.0 as usize].ty);
+            let td = self.types.data(ty).clone();
+            if let TyData::Adt { adt, .. } = td {
+                if let Some(addr) = self.items.adt(adt).scope_addr {
+                    return Some(ResolvedScope {
+                        target: ScopeTarget::StructLocal {
+                            local: lid,
+                            adt,
+                            is_ref: false,
+                        },
+                        region: None,
+                        addr: ScopeAddrSpec::Concrete(addr),
+                    });
+                }
+            } else if let TyData::Ref {
+                mutable, pointee, ..
+            } = td
+            {
+                let ref_scope =
+                    if let TyData::Adt { adt, .. } = self.types.data(self.types.shallow(pointee)) {
+                        self.items.adt(*adt).scope_addr.map(|addr| (*adt, addr))
+                    } else {
+                        None
+                    };
+                if let Some((adt, addr)) = ref_scope {
+                    if !mutable {
+                        self.error(
+                            diag::ASSIGN_IMMUTABLE,
+                            span,
+                            format!(
+                                "cannot place into shared scope reference `{name}` (requires `~`)"
+                            ),
+                        );
+                    }
+                    return Some(ResolvedScope {
+                        target: ScopeTarget::StructLocal {
+                            local: lid,
+                            adt,
+                            is_ref: true,
+                        },
+                        region: None,
+                        addr: ScopeAddrSpec::Concrete(addr),
+                    });
+                }
+            } else if let TyData::ScopePtr { scope, addr, .. } = td {
+                if let Some(&rs) = self.local_ptr_scopes.get(&lid) {
+                    return Some(rs);
+                }
+                if let Some(r_idx) = scope {
+                    return Some(ResolvedScope {
+                        target: ScopeTarget::ParamArena(r_idx),
+                        region: Some(r_idx),
+                        addr,
+                    });
+                }
+                let def = self.ensure_default_scope(span);
+                return Some(def);
+            }
+        }
+        // 3. Function `<@r>` scope parameter.
+        if let Some(r_idx) = self.decl.region_params.iter().rposition(|r| r == name) {
+            return Some(ResolvedScope {
+                target: ScopeTarget::ParamArena(r_idx as u32),
+                region: Some(r_idx as u32),
+                addr: ScopeAddrSpec::Param(r_idx as u32),
+            });
+        }
+        // 4. Active scope frame with matching label.
+        if let Some(idx) = self
+            .scope_frames
+            .iter()
+            .rposition(|f| f.label.as_deref() == Some(name))
+        {
+            return Some(self.materialize_frame_target(idx, false, span));
+        }
+        None
+    }
+
+    fn resolve_scope_target(
+        &mut self,
+        scope_ref: Option<&ast::ScopeRef>,
+        span: Span,
+    ) -> Option<ResolvedScope> {
+        let Some(sr) = scope_ref else {
+            return Some(self.ensure_default_scope(span));
+        };
+        let Some(name) = sr.as_single_name() else {
+            self.error(
+                diag::NAME_UNRESOLVED,
+                span,
+                format!("unsupported scope target `{}`", sr.path.join(".")),
+            );
+            return None;
+        };
+        if let Some(rs) = self.resolve_named_scope_target(name, span) {
+            Some(rs)
+        } else {
+            self.error(
+                diag::NAME_UNRESOLVED,
+                span,
+                format!("unknown scope target `{name}`"),
+            );
+            None
+        }
+    }
+
+    fn extract_type_ref_scope_override(
+        &mut self,
+        t: &ast::TypeRef,
+        span: Span,
+    ) -> Option<ResolvedScope> {
+        if let ast::TypeKind::ScopePtr {
+            scope: Some(sr), ..
+        } = &t.kind
+        {
+            return sr
+                .as_single_name()
+                .and_then(|n| self.resolve_named_scope_target(n, span));
+        }
+        if let ast::TypeKind::Optional { ty }
+        | ast::TypeKind::Group(ty)
+        | ast::TypeKind::ErrorUnion { ok: ty, .. } = &t.kind
+        {
+            return self.extract_type_ref_scope_override(ty, span);
+        }
+        None
+    }
+
+    /// Best-effort deduction of the backing scope target for an expression of type `ScopePtr`
+    /// (or `Option<ScopePtr>`), used for `x@h` and compact `ScopeDeref`.
+    fn infer_expr_scope(&self, e: &Expr) -> Option<ResolvedScope> {
+        if let ExprKind::ScopePlace { target, addr, .. }
+        | ExprKind::ScopeTryPlace { target, addr, .. } = &e.kind
+        {
+            let region = match target {
+                ScopeTarget::ParamArena(r) => Some(*r),
+                ScopeTarget::LocalArena(_) | ScopeTarget::StructLocal { .. } => None,
+            };
+            return Some(ResolvedScope {
+                target: *target,
+                region,
+                addr: *addr,
+            });
+        }
+        if let ExprKind::Local(lid) = &e.kind {
+            if let Some(&rs) = self.local_ptr_scopes.get(lid) {
+                return Some(rs);
+            }
+            let ty = self.types.shallow(self.locals[lid.0 as usize].ty);
+            if let TyData::Adt { adt, .. } = self.types.data(ty)
+                && let Some(addr) = self.items.adt(*adt).scope_addr
+            {
+                return Some(ResolvedScope {
+                    target: ScopeTarget::StructLocal {
+                        local: *lid,
+                        adt: *adt,
+                        is_ref: false,
+                    },
+                    region: None,
+                    addr: ScopeAddrSpec::Concrete(addr),
+                });
+            }
+            if let TyData::Ref { pointee, .. } = self.types.data(ty)
+                && let TyData::Adt { adt, .. } = self.types.data(self.types.shallow(*pointee))
+                && let Some(addr) = self.items.adt(*adt).scope_addr
+            {
+                return Some(ResolvedScope {
+                    target: ScopeTarget::StructLocal {
+                        local: *lid,
+                        adt: *adt,
+                        is_ref: true,
+                    },
+                    region: None,
+                    addr: ScopeAddrSpec::Concrete(addr),
+                });
+            }
+            return None;
+        }
+        if let ExprKind::Field { base, adt, .. } = &e.kind {
+            if let Some(addr) = self.items.adt(*adt).scope_addr {
+                if let ExprKind::Local(lid) = base.kind {
+                    return Some(ResolvedScope {
+                        target: ScopeTarget::StructLocal {
+                            local: lid,
+                            adt: *adt,
+                            is_ref: false,
+                        },
+                        region: None,
+                        addr: ScopeAddrSpec::Concrete(addr),
+                    });
+                }
+                if let ExprKind::Deref(inner) = &base.kind
+                    && let ExprKind::Local(lid) = inner.kind
+                {
+                    return Some(ResolvedScope {
+                        target: ScopeTarget::StructLocal {
+                            local: lid,
+                            adt: *adt,
+                            is_ref: true,
+                        },
+                        region: None,
+                        addr: ScopeAddrSpec::Concrete(addr),
+                    });
+                }
+            }
+            return self.infer_expr_scope(base);
+        }
+        if let ExprKind::ScopeDeref { ptr, arena, addr } = &e.kind {
+            if let Some(t) = arena {
+                let region = match t {
+                    ScopeTarget::ParamArena(r) => Some(*r),
+                    ScopeTarget::LocalArena(_) | ScopeTarget::StructLocal { .. } => None,
+                };
+                return Some(ResolvedScope {
+                    target: *t,
+                    region,
+                    addr: *addr,
+                });
+            }
+            return self.infer_expr_scope(ptr);
+        }
+        if let ExprKind::Call {
+            callee,
+            scope_args,
+            scope_addrs,
+            ..
+        } = &e.kind
+        {
+            let r_idx = self.items.func(*callee).result_scope_param?;
+            let target = scope_args
+                .iter()
+                .find(|(ri, _, _)| *ri == r_idx)
+                .map(|(_, t, _)| *t)?;
+            let addr = scope_addrs
+                .get(r_idx as usize)
+                .copied()
+                .unwrap_or(ScopeAddrSpec::NATIVE);
+            let region = match target {
+                ScopeTarget::ParamArena(r) => Some(r),
+                ScopeTarget::LocalArena(_) | ScopeTarget::StructLocal { .. } => None,
+            };
+            return Some(ResolvedScope {
+                target,
+                region,
+                addr,
+            });
+        }
+        if let ExprKind::Try(inner) | ExprKind::Deref(inner) = &e.kind {
+            return self.infer_expr_scope(inner);
+        }
+        if let ExprKind::Adt {
+            adt: AdtRef(0),
+            variant: 1,
+            fields,
+            ..
+        } = &e.kind
+        {
+            return fields.first().and_then(|f| self.infer_expr_scope(f));
+        }
+        if let ExprKind::Block(stmts) = &e.kind {
+            return stmts.last().and_then(|s| {
+                if let Stmt::Expr(inner) = s {
+                    self.infer_expr_scope(inner)
+                } else {
+                    None
+                }
+            });
+        }
+        if let ExprKind::Match { scrutinee, arms } = &e.kind {
+            return arms
+                .iter()
+                .find_map(|a| self.infer_expr_scope(&a.body))
+                .or_else(|| self.infer_expr_scope(scrutinee));
+        }
+        None
+    }
+
+    fn resolve_scope_deref_arena(
+        &self,
+        ptr_expr: &Expr,
+        scope: Option<u32>,
+        addr: ScopeAddrSpec,
+    ) -> Option<ScopeTarget> {
+        if let Some(rs) = self.infer_expr_scope(ptr_expr) {
+            return Some(rs.target);
+        }
+        if let Some(r_idx) = scope {
+            return Some(ScopeTarget::ParamArena(r_idx));
+        }
+        if let Some((lid, adt, is_ref, s_addr)) = self.self_scope_struct_any()
+            && self.types.shallow_scope_addr(addr) == ScopeAddrSpec::Concrete(s_addr)
+        {
+            return Some(ScopeTarget::StructLocal {
+                local: lid,
+                adt,
+                is_ref,
+            });
+        }
+        for f in self.scope_frames.iter().rev() {
+            if let Some(t) = f.target
+                && self.types.shallow_scope_addr(f.addr) == self.types.shallow_scope_addr(addr)
+            {
+                return Some(t);
+            }
+        }
+        None
     }
 
     fn infer_const_ref(&mut self, cid: ConstRef, span: Span) -> Expr {
@@ -456,7 +1097,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 span: iterable.span,
             });
             self.loop_depth += 1;
+            self.push_iter_scope();
             let body_expr = self.block(body);
+            let (body_expr, arena_init) = self.finish_iter_body(body_expr);
             self.loop_depth -= 1;
             self.scopes.pop();
             let loop_expr = Expr {
@@ -472,6 +1115,11 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 })),
                 ty: unit,
                 span,
+            };
+            let loop_expr = if let Some((aid, addr)) = arena_init {
+                self.wrap_with_arena_init(aid, addr, loop_expr)
+            } else {
+                loop_expr
             };
             self.scopes.pop();
             let outer_block = Expr {
@@ -637,7 +1285,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 span: iterable.span,
             });
             self.loop_depth += 1;
+            self.push_iter_scope();
             let body_expr = self.block(body);
+            let (body_expr, arena_init) = self.finish_iter_body(body_expr);
             self.loop_depth -= 1;
             self.scopes.pop();
             let loop_expr = Expr {
@@ -653,6 +1303,11 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 })),
                 ty: unit,
                 span,
+            };
+            let loop_expr = if let Some((aid, addr)) = arena_init {
+                self.wrap_with_arena_init(aid, addr, loop_expr)
+            } else {
+                loop_expr
             };
             self.scopes.pop();
             let outer_block = Expr {
@@ -720,7 +1375,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             self.scopes.push(Vec::new());
             let pat = self.pattern(pattern, elem_ty, false);
             self.loop_depth += 1;
+            self.push_iter_scope();
             let body_expr = self.block(body);
+            let (body_expr, arena_init) = self.finish_iter_body(body_expr);
             self.loop_depth -= 1;
             self.scopes.pop();
             let match_expr = Expr {
@@ -772,6 +1429,11 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 kind: ExprKind::Loop(Box::new(match_expr)),
                 ty: unit,
                 span,
+            };
+            let loop_expr = if let Some((aid, addr)) = arena_init {
+                self.wrap_with_arena_init(aid, addr, loop_expr)
+            } else {
+                loop_expr
             };
             self.scopes.pop();
             let outer_block = Expr {
@@ -827,14 +1489,34 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         }
     }
 
-    /// Dereferences an address, `Managed` carrier or `Desc` base of a member
-    /// or index access.
+    /// Dereferences an address, `ScopePtr`, `Managed` carrier or `Desc` base
+    /// of a member or index access.
     fn auto_deref(&mut self, mut base: Expr) -> Expr {
         loop {
             let bt = self.types.shallow(base.ty);
-            let inner = if let TyData::Ref { pointee, .. } = *self.types.data(bt) {
+            let td = self.types.data(bt).clone();
+            if let TyData::ScopePtr {
+                scope,
+                addr,
+                pointee,
+            } = td
+            {
+                let arena = self.resolve_scope_deref_arena(&base, scope, addr);
+                let span = base.span;
+                base = Expr {
+                    kind: ExprKind::ScopeDeref {
+                        ptr: Box::new(base),
+                        arena,
+                        addr,
+                    },
+                    ty: pointee,
+                    span,
+                };
+                continue;
+            }
+            let inner = if let TyData::Ref { pointee, .. } = td {
                 pointee
-            } else if let TyData::Managed(inner) | TyData::Desc(inner) = *self.types.data(bt) {
+            } else if let TyData::Managed(inner) | TyData::Desc(inner) = td {
                 inner
             } else {
                 return base;
@@ -1268,12 +1950,16 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             )
             .unwrap_or_else(|| self.types.error());
         }
-        match resolve_type_with_self(
+        let bare_scope = self.current_bare_scope();
+        let local_scopes = self.local_scope_bindings();
+        match resolve_type_in_body(
             t,
             self.decl.module,
             &self.generic_names,
             &self.decl.region_params,
             self.decl.self_ty,
+            bare_scope,
+            &local_scopes,
             self.items,
             self.types,
         ) {
@@ -1308,18 +1994,67 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
     }
 
     fn adt_ty(&mut self, adt: AdtRef, args: &[Ty]) -> Ty {
-        let region_params = self.items.adt(adt).region_params as usize;
-        self.types.intern(TyData::Adt {
-            adt,
-            args: args.to_vec(),
-            regions: vec![None; region_params],
-        })
+        let decl = self.items.adt(adt);
+        let region_params = decl.region_params as usize;
+        let implicit_scope = decl.implicit_scope_param;
+        let n_scope_addrs = region_params.max(usize::from(implicit_scope));
+        let scope_addrs: Vec<ScopeAddrSpec> = (0..n_scope_addrs)
+            .map(|_| self.types.fresh_scope_addr())
+            .collect();
+        self.types
+            .intern_adt_scoped(adt, args.to_vec(), vec![None; region_params], scope_addrs)
     }
 
     fn field_ty(&mut self, adt: AdtRef, variant: u32, field: u32, args: &[Ty]) -> Ty {
+        self.field_ty_scoped(adt, variant, field, args, &[])
+    }
+
+    fn field_ty_scoped(
+        &mut self,
+        adt: AdtRef,
+        variant: u32,
+        field: u32,
+        args: &[Ty],
+        scope_addrs: &[ScopeAddrSpec],
+    ) -> Ty {
         let declared = self.items.adt(adt).variants[variant as usize].fields[field as usize].ty;
         let erased = self.types.erase_regions(declared);
-        self.types.subst(erased, args)
+        let sub = self.types.subst(erased, args);
+        if scope_addrs.is_empty() {
+            sub
+        } else {
+            self.types.subst_scope_addrs(sub, scope_addrs)
+        }
+    }
+
+    /// Unify any implicit-scope `Adt` (e.g. `struct Node { next: Node@? }`)
+    /// scope address parameter inside `ty` with the target placement `addr`.
+    fn bind_implicit_scope_addr(&mut self, ty: Ty, target_addr: ScopeAddrSpec, span: Span) {
+        let t = self.types.shallow(ty);
+        if let TyData::Adt {
+            adt,
+            scope_addrs,
+            args,
+            ..
+        } = self.types.data(t).clone()
+        {
+            if self.items.adt(adt).implicit_scope_param {
+                let first = scope_addrs
+                    .first()
+                    .copied()
+                    .unwrap_or(ScopeAddrSpec::NATIVE);
+                if self.types.unify_scope_addr(first, target_addr).is_err() {
+                    self.error(
+                        diag::TYPE_MISMATCH,
+                        span,
+                        "incompatible scope pointer width for placement target",
+                    );
+                }
+            }
+            for a in args {
+                self.bind_implicit_scope_addr(a, target_addr, span);
+            }
+        }
     }
 
     /// `Enum.Variant`, `Record`, `mod.Record`, or `mod.Enum.Variant`.
@@ -1430,6 +2165,84 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
 
     // ---- blocks and statements ---------------------------------------------
 
+    fn push_iter_scope(&mut self) {
+        self.scope_frames.push(ScopeFrame {
+            label: None,
+            target: None,
+            lazy_arena_local: None,
+            region: None,
+            addr: ScopeAddrSpec::NATIVE,
+            is_loop_iter: true,
+            is_closure_scope: false,
+        });
+    }
+
+    fn finish_iter_body(&mut self, mut body: Expr) -> (Expr, Option<(LocalId, ScopeAddrSpec)>) {
+        let frame = self.scope_frames.pop();
+        let Some(aid) = frame.as_ref().and_then(|f| f.lazy_arena_local) else {
+            return (body, None);
+        };
+        let addr = frame.map(|f| f.addr).unwrap_or(ScopeAddrSpec::NATIVE);
+        let unit = self.types.unit();
+        rewrite_loop_continues_with_reset(&mut body, aid, unit);
+        let span = body.span;
+        let reset_stmt = Stmt::Expr(Expr {
+            kind: ExprKind::ScopeArenaReset {
+                target: ScopeTarget::LocalArena(aid),
+            },
+            ty: unit,
+            span,
+        });
+        let body_ty = body.ty;
+        let stmts = if let ExprKind::Block(mut existing) = body.kind {
+            existing.push(reset_stmt);
+            existing
+        } else {
+            vec![Stmt::Expr(body), reset_stmt]
+        };
+        let wrapped = Expr {
+            kind: ExprKind::Block(stmts),
+            ty: body_ty,
+            span,
+        };
+        (wrapped, Some((aid, addr)))
+    }
+
+    fn record_pat_scope(&mut self, pat: &Pat, rs: ResolvedScope) {
+        match &pat.kind {
+            PatKind::Binding(lid) => {
+                self.local_ptr_scopes.insert(*lid, rs);
+            }
+            PatKind::Adt {
+                adt: AdtRef(0),
+                variant: 1,
+                fields,
+                ..
+            } => {
+                if let Some(f) = fields.first() {
+                    self.record_pat_scope(f, rs);
+                }
+            }
+            PatKind::Adt { fields, .. } | PatKind::Tuple(fields) => {
+                for f in fields {
+                    let ft = self.types.shallow(f.ty);
+                    if matches!(self.types.data(ft), TyData::ScopePtr { .. }) {
+                        self.record_pat_scope(f, rs);
+                    }
+                }
+            }
+            PatKind::ErrorArm { ok: true, inner } => {
+                self.record_pat_scope(inner, rs);
+            }
+            PatKind::Wild
+            | PatKind::Lit(_)
+            | PatKind::RefBinding { .. }
+            | PatKind::Deref(_)
+            | PatKind::ErrorArm { ok: false, .. }
+            | PatKind::UnionArm { .. } => {}
+        }
+    }
+
     fn block(&mut self, b: &ast::Block) -> Expr {
         self.scopes.push(Vec::new());
         let mut stmts = Vec::new();
@@ -1473,10 +2286,17 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 ty,
                 value,
             } => {
+                let mut scope_override = None;
                 let (init, declared) = match ty {
-                    Some(t) => {
-                        let t = self.resolve_written(t);
+                    Some(t_ast) => {
+                        let t = self.resolve_written(t_ast);
+                        scope_override = self.extract_type_ref_scope_override(t_ast, span);
+                        let saved_ov = self.override_target_scope;
+                        if scope_override.is_some() {
+                            self.override_target_scope = scope_override;
+                        }
                         let mut init = self.infer_expected(value, t);
+                        self.override_target_scope = saved_ov;
                         let tt = self.types.shallow(t);
                         let it = self.types.shallow(init.ty);
                         if let (TyData::Desc(want), TyData::Managed(got)) =
@@ -1520,7 +2340,11 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         }
                     }
                 };
+                let inferred_scope = scope_override.or_else(|| self.infer_expr_scope(&init));
                 let pattern = self.pattern(pattern, declared, *mutable);
+                if let Some(rs) = inferred_scope {
+                    self.record_pat_scope(&pattern, rs);
+                }
                 if !self.irrefutable(&pattern) {
                     self.error(
                         diag::PATTERN_REFUTABLE,
@@ -1548,6 +2372,14 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     return None;
                 }
                 let result = self.ret_ty;
+                let saved_ov = self.override_target_scope;
+                if let Some(r_idx) = self.decl.result_scope_param {
+                    self.override_target_scope = Some(ResolvedScope {
+                        target: ScopeTarget::ParamArena(r_idx),
+                        region: Some(r_idx),
+                        addr: ScopeAddrSpec::Param(r_idx),
+                    });
+                }
                 let value = match value {
                     Some(v) => {
                         let inferred = self.infer_expected(v, result);
@@ -1561,6 +2393,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         None
                     }
                 };
+                self.override_target_scope = saved_ov;
                 e(ExprKind::Return(value), never)
             }
             ast::StmtKind::Break | ast::StmtKind::Continue => {
@@ -1597,13 +2430,15 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     self.unsupported("labeled while loops", span);
                 }
                 self.loop_depth += 1;
-                let (out, ty) = match condition {
+                let (loop_expr, arena_init) = match condition {
                     ast::Condition::Expression(c) => {
                         let cond = self.infer(c);
                         let b = self.types.bool();
                         self.coerce(&cond, b, c.span);
+                        self.push_iter_scope();
                         let body = self.block(body);
-                        if matches!(cond.kind, ExprKind::Lit(Lit::Bool(true))) {
+                        let (body, arena_init) = self.finish_iter_body(body);
+                        let (out, ty) = if matches!(cond.kind, ExprKind::Lit(Lit::Bool(true))) {
                             let ty = if contains_break(&body) { unit } else { never };
                             (ExprKind::Loop(Box::new(body)), ty)
                         } else {
@@ -1614,15 +2449,29 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                 },
                                 unit,
                             )
-                        }
+                        };
+                        (
+                            Expr {
+                                kind: out,
+                                ty,
+                                span,
+                            },
+                            arena_init,
+                        )
                     }
                     ast::Condition::Let { pattern, value } => {
                         // loop { match value { pattern => body, _ => break } }
                         let scrutinee = self.infer(value);
+                        let scrut_scope = self.infer_expr_scope(&scrutinee);
+                        self.push_iter_scope();
                         self.scopes.push(Vec::new());
                         let pat = self.pattern(pattern, scrutinee.ty, false);
+                        if let Some(rs) = scrut_scope {
+                            self.record_pat_scope(&pat, rs);
+                        }
                         let body = self.block(body);
                         self.scopes.pop();
+                        let (body, arena_init) = self.finish_iter_body(body);
                         let wild = Pat {
                             kind: PatKind::Wild,
                             ty: scrutinee.ty,
@@ -1656,30 +2505,58 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             ty: unit,
                             span,
                         };
-                        (ExprKind::Loop(Box::new(m)), unit)
+                        (
+                            Expr {
+                                kind: ExprKind::Loop(Box::new(m)),
+                                ty: unit,
+                                span,
+                            },
+                            arena_init,
+                        )
                     }
                 };
                 self.loop_depth -= 1;
-                e(out, ty)
+                let final_expr = if let Some((aid, addr)) = arena_init {
+                    self.wrap_with_arena_init(aid, addr, loop_expr)
+                } else {
+                    loop_expr
+                };
+                Some(Stmt::Expr(final_expr))
             }
             ast::StmtKind::Loop { label, body } => {
                 if label.is_some() {
                     self.unsupported("labeled loops", span);
                 }
                 self.loop_depth += 1;
+                self.push_iter_scope();
                 let body = self.block(body);
+                let (body, arena_init) = self.finish_iter_body(body);
                 self.loop_depth -= 1;
                 // A loop without `break` never finishes.
                 let ty = if contains_break(&body) { unit } else { never };
-                e(ExprKind::Loop(Box::new(body)), ty)
+                let loop_expr = Expr {
+                    kind: ExprKind::Loop(Box::new(body)),
+                    ty,
+                    span,
+                };
+                let final_expr = if let Some((aid, addr)) = arena_init {
+                    self.wrap_with_arena_init(aid, addr, loop_expr)
+                } else {
+                    loop_expr
+                };
+                Some(Stmt::Expr(final_expr))
             }
             ast::StmtKind::Match { value, arms } => {
                 let scrutinee = self.infer(value);
+                let scrut_scope = self.infer_expr_scope(&scrutinee);
                 let mut out = Vec::new();
                 let mut all_never = !arms.is_empty();
                 for arm in arms {
                     self.scopes.push(Vec::new());
                     let pattern = self.pattern(&arm.pattern, scrutinee.ty, false);
+                    if let Some(rs) = scrut_scope {
+                        self.record_pat_scope(&pattern, rs);
+                    }
                     let mut guard_refs = Vec::new();
                     let guard = arm.guard.as_ref().map(|g| {
                         let mut ref_mut_locals = std::collections::HashSet::new();
@@ -2127,7 +3004,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     };
 
                     self.loop_depth += 1;
+                    self.push_iter_scope();
                     let body_expr = self.block(body);
+                    let (body_expr, arena_init) = self.finish_iter_body(body_expr);
                     self.loop_depth -= 1;
                     self.scopes.pop();
 
@@ -2144,6 +3023,11 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         })),
                         ty: unit,
                         span,
+                    };
+                    let loop_expr = if let Some((aid, addr)) = arena_init {
+                        self.wrap_with_arena_init(aid, addr, loop_expr)
+                    } else {
+                        loop_expr
                     };
                     self.scopes.pop();
 
@@ -2366,7 +3250,19 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     }
                     return;
                 }
-                ExprKind::Borrow { .. }
+                ExprKind::ScopeDeref { .. } => {
+                    return;
+                }
+                ExprKind::ScopeArenaNew { .. }
+                | ExprKind::ScopeArenaReset { .. }
+                | ExprKind::ScopePlace { .. }
+                | ExprKind::ScopeTryPlace { .. }
+                | ExprKind::PoolNew
+                | ExprKind::PoolPut { .. }
+                | ExprKind::PoolGet { .. }
+                | ExprKind::PoolRemove { .. }
+                | ExprKind::PoolLen { .. }
+                | ExprKind::Borrow { .. }
                 | ExprKind::AddrOf { .. }
                 | ExprKind::PtrCast { .. }
                 | ExprKind::PtrAdd { .. }
@@ -2552,11 +3448,19 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     let args = self.fresh_args(adt);
                     let t = self.adt_ty(adt, &args);
                     self.unify(t, expected, span);
+                    let scope_addrs = if let TyData::Adt { scope_addrs, .. } =
+                        self.types.data(self.types.shallow(t))
+                    {
+                        scope_addrs.clone()
+                    } else {
+                        Vec::new()
+                    };
                     let fields = arguments
                         .iter()
                         .enumerate()
                         .map(|(i, a)| {
-                            let ft = self.field_ty(adt, variant, i as u32, &args);
+                            let ft =
+                                self.field_ty_scoped(adt, variant, i as u32, &args, &scope_addrs);
                             self.pattern_with_ref(a, ft, mutable, ref_mode)
                         })
                         .collect();
@@ -2575,9 +3479,17 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 let args = self.fresh_args(adt);
                 let t = self.adt_ty(adt, &args);
                 self.unify(t, expected, span);
+                let scope_addrs = if let TyData::Adt { scope_addrs, .. } =
+                    self.types.data(self.types.shallow(t))
+                {
+                    scope_addrs.clone()
+                } else {
+                    Vec::new()
+                };
                 let decl = self.items.adt(adt);
                 let is_cross_mod = decl.kind != AdtKind::Enum && decl.module != self.decl.module;
                 let adt_name = decl.name.clone();
+                let user_field_count = decl.user_field_count(variant);
                 let decl_fields: Vec<(String, bool)> = decl.variants[variant as usize]
                     .fields
                     .iter()
@@ -2585,7 +3497,10 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     .collect();
                 let mut slots: Vec<Option<Pat>> = vec![None; decl_fields.len()];
                 for f in fields {
-                    let Some(i) = decl_fields.iter().position(|(n, _)| *n == f.name) else {
+                    let Some(i) = decl_fields[..user_field_count]
+                        .iter()
+                        .position(|(n, _)| *n == f.name)
+                    else {
                         self.error(
                             diag::RECORD_UNKNOWN_FIELD,
                             f.span,
@@ -2599,7 +3514,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             f.span,
                             format!("field `{}` on `{adt_name}` is private", f.name),
                         );
-                        let ft = self.field_ty(adt, variant, i as u32, &args);
+                        let ft = self.field_ty_scoped(adt, variant, i as u32, &args, &scope_addrs);
                         slots[i] = Some(self.wild(ft, f.span));
                         continue;
                     }
@@ -2611,7 +3526,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         );
                         continue;
                     }
-                    let ft = self.field_ty(adt, variant, i as u32, &args);
+                    let ft = self.field_ty_scoped(adt, variant, i as u32, &args, &scope_addrs);
                     slots[i] = Some(self.pattern_with_ref(&f.pattern, ft, mutable, ref_mode));
                 }
                 let mut out = Vec::new();
@@ -2619,6 +3534,17 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     match s {
                         Some(p) => out.push(p),
                         None => {
+                            if i >= user_field_count {
+                                let ft = self.field_ty_scoped(
+                                    adt,
+                                    variant,
+                                    i as u32,
+                                    &args,
+                                    &scope_addrs,
+                                );
+                                out.push(self.wild(ft, span));
+                                continue;
+                            }
                             if !*rest {
                                 if is_cross_mod && !decl_fields[i].1 {
                                     self.error(
@@ -2640,7 +3566,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                     );
                                 }
                             }
-                            let ft = self.field_ty(adt, variant, i as u32, &args);
+                            let ft =
+                                self.field_ty_scoped(adt, variant, i as u32, &args, &scope_addrs);
                             out.push(self.wild(ft, span));
                         }
                     }
@@ -2843,7 +3770,10 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     OpaqueKind::Registration(_) => single == Some("Registration"),
                     OpaqueKind::AsyncRegistration(_) => single == Some("AsyncRegistration"),
                     OpaqueKind::ForeignHandle => single == Some("ForeignHandle"),
-                    OpaqueKind::CVoid
+                    OpaqueKind::Pool(_) => single == Some("Pool"),
+                    OpaqueKind::PoolKey(_) => single == Some("Key"),
+                    OpaqueKind::ScopeArena(_)
+                    | OpaqueKind::CVoid
                     | OpaqueKind::ForeignCallback { .. }
                     | OpaqueKind::SyncCell(_) => false,
                 },
@@ -2855,6 +3785,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 | TyData::Slice(_)
                 | TyData::Ref { .. }
                 | TyData::RawPtr { .. }
+                | TyData::ScopePtr { .. }
                 | TyData::Managed(_)
                 | TyData::Desc(_)
                 | TyData::ErrorUnion { .. }
@@ -3125,6 +4056,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     | TyData::Tuple(_)
                     | TyData::Ref { .. }
                     | TyData::RawPtr { .. }
+                    | TyData::ScopePtr { .. }
                     | TyData::Managed(_)
                     | TyData::Desc(_)
                     | TyData::Opaque(_)
@@ -3378,9 +4310,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     self.err_expr(span)
                 }
             }
-            ast::ExprKind::Place { .. } => {
-                self.unsupported("scope placement expressions", span);
-                self.err_expr(span)
+            ast::ExprKind::Place { expr: inner, scope } => {
+                self.infer_place(inner, scope.as_ref(), None, span)
             }
             ast::ExprKind::AddrOf { expr: inner, write } => {
                 let place = self.infer(inner);
@@ -3431,9 +4362,27 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 self.unsupported("sync blocks", span);
                 self.err_expr(span)
             }
-            ast::ExprKind::Block { .. } => {
-                self.unsupported("labeled block expressions", span);
-                self.err_expr(span)
+            ast::ExprKind::Block { label, block } => {
+                if let Some(lbl) = label {
+                    self.named_block_scopes.push(ScopeFrame {
+                        label: Some(lbl.clone()),
+                        target: None,
+                        lazy_arena_local: None,
+                        region: None,
+                        addr: ScopeAddrSpec::NATIVE,
+                        is_loop_iter: false,
+                        is_closure_scope: false,
+                    });
+                }
+                let mut expr = self.block(block);
+                if label.is_some()
+                    && let Some(frame) = self.named_block_scopes.pop()
+                    && let Some(aid) = frame.lazy_arena_local
+                {
+                    expr = self.wrap_with_arena_init(aid, frame.addr, expr);
+                }
+                expr.span = span;
+                expr
             }
             ast::ExprKind::Return(val_opt) => {
                 if self.defer_depth > 0 {
@@ -3445,6 +4394,14 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     return self.err_expr(span);
                 }
                 let ret_ty = self.ret_ty;
+                let saved_ov = self.override_target_scope;
+                if let Some(r_idx) = self.decl.result_scope_param {
+                    self.override_target_scope = Some(ResolvedScope {
+                        target: ScopeTarget::ParamArena(r_idx),
+                        region: Some(r_idx),
+                        addr: ScopeAddrSpec::Param(r_idx),
+                    });
+                }
                 let value = match val_opt {
                     Some(v) => {
                         let e = self.infer_expected(v, ret_ty);
@@ -3461,6 +4418,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         None
                     }
                 };
+                self.override_target_scope = saved_ov;
                 mk(ExprKind::Return(value), self.types.never())
             }
             ast::ExprKind::Break | ast::ExprKind::Continue => {
@@ -3672,6 +4630,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         | TyData::Float(_)
                         | TyData::Ref { .. }
                         | TyData::RawPtr { .. }
+                        | TyData::ScopePtr { .. }
                         | TyData::Managed(_)
                         | TyData::Desc(_)
                         | TyData::Tuple(_)
@@ -3937,6 +4896,15 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     span: expr.span,
                 }
             }
+            ast::ExprKind::Place { expr: inner, scope } => {
+                let et = self.types.shallow(expected);
+                let exp_pointee = if let TyData::ScopePtr { pointee, .. } = *self.types.data(et) {
+                    Some(pointee)
+                } else {
+                    None
+                };
+                self.infer_place(inner, scope.as_ref(), exp_pointee, expr.span)
+            }
             ast::ExprKind::Literal(_)
             | ast::ExprKind::Name(_)
             | ast::ExprKind::ReceiverMember(_)
@@ -3946,7 +4914,6 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | ast::ExprKind::Neg { .. }
             | ast::ExprKind::Borrow { .. }
             | ast::ExprKind::Deref { .. }
-            | ast::ExprKind::Place { .. }
             | ast::ExprKind::AddrOf { .. }
             | ast::ExprKind::Propagate { .. }
             | ast::ExprKind::OptionalChain { .. }
@@ -3975,6 +4942,40 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         }
     }
 
+    fn infer_place(
+        &mut self,
+        inner: &ast::Expr,
+        scope: Option<&ast::ScopeRef>,
+        expected_pointee: Option<Ty>,
+        span: Span,
+    ) -> Expr {
+        let Some(rs) = self.resolve_scope_target(scope, span) else {
+            return self.err_expr(span);
+        };
+        let value = match expected_pointee {
+            Some(exp) => {
+                let v = self.infer_expected(inner, exp);
+                self.coerce_value(v, exp, inner.span)
+            }
+            None => self.infer(inner),
+        };
+        self.bind_implicit_scope_addr(value.ty, rs.addr, span);
+        let ptr_ty = self.types.intern(TyData::ScopePtr {
+            scope: rs.region,
+            addr: rs.addr,
+            pointee: value.ty,
+        });
+        Expr {
+            kind: ExprKind::ScopePlace {
+                target: rs.target,
+                addr: rs.addr,
+                value: Box::new(value),
+            },
+            ty: ptr_ty,
+            span,
+        }
+    }
+
     fn infer_closure(
         &mut self,
         move_capture: bool,
@@ -3994,12 +4995,25 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         }
         let saved_locals = std::mem::take(&mut self.locals);
         let saved_scopes = std::mem::take(&mut self.scopes);
+        let saved_scope_frames = std::mem::take(&mut self.scope_frames);
+        let saved_named_blocks = std::mem::take(&mut self.named_block_scopes);
+        let saved_ptr_scopes = std::mem::take(&mut self.local_ptr_scopes);
+        let saved_override = self.override_target_scope.take();
         let saved_ret = self.ret_ty;
         let saved_loop = self.loop_depth;
         let saved_defer = self.defer_depth;
         let saved_unsafe = self.in_unsafe;
 
         self.scopes.push(Vec::new());
+        self.scope_frames.push(ScopeFrame {
+            label: None,
+            target: None,
+            lazy_arena_local: None,
+            region: None,
+            addr: ScopeAddrSpec::NATIVE,
+            is_loop_iter: false,
+            is_closure_scope: true,
+        });
         self.loop_depth = 0;
         self.defer_depth = 0;
         self.in_unsafe = 0;
@@ -4035,7 +5049,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         };
         self.ret_ty = result_ty;
 
-        let body_expr = match body {
+        let mut body_expr = match body {
             ast::ArrowBody::Block(b) => self.block(b),
             ast::ArrowBody::Expression(e) => {
                 let val = self.infer_expected(e, result_ty);
@@ -4048,6 +5062,11 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 }
             }
         };
+        if let Some(frame) = self.scope_frames.pop()
+            && let Some(aid) = frame.lazy_arena_local
+        {
+            body_expr = self.wrap_with_arena_init(aid, frame.addr, body_expr);
+        }
         let unit = self.types.unit();
         if !self.types.is_never(body_expr.ty) {
             // A block closure that can fall through without returning defaults to Unit.
@@ -4067,6 +5086,10 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
 
         let closure_locals = std::mem::replace(&mut self.locals, saved_locals);
         self.scopes = saved_scopes;
+        self.scope_frames = saved_scope_frames;
+        self.named_block_scopes = saved_named_blocks;
+        self.local_ptr_scopes = saved_ptr_scopes;
+        self.override_target_scope = saved_override;
         self.ret_ty = saved_ret;
         self.loop_depth = saved_loop;
         self.defer_depth = saved_defer;
@@ -4256,6 +5279,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | TyData::Slice(_)
             | TyData::Ref { .. }
             | TyData::RawPtr { .. }
+            | TyData::ScopePtr { .. }
             | TyData::Managed(_)
             | TyData::Desc(_)
             | TyData::Opaque(_)
@@ -4293,6 +5317,21 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         let xt = self.types.shallow(x.ty);
         match self.types.data(xt).clone() {
             TyData::Ref { pointee, .. } => mk(ExprKind::Deref(Box::new(x)), pointee),
+            TyData::ScopePtr {
+                scope,
+                addr,
+                pointee,
+            } => {
+                let arena = self.resolve_scope_deref_arena(&x, scope, addr);
+                mk(
+                    ExprKind::ScopeDeref {
+                        ptr: Box::new(x),
+                        arena,
+                        addr,
+                    },
+                    pointee,
+                )
+            }
             TyData::RawPtr { pointee, .. } => {
                 if self.in_unsafe == 0 {
                     self.error(
@@ -4612,7 +5651,15 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     span,
                 }
             }
-            (ast::MemberName::Name(name), TyData::Adt { adt, args, .. }) => {
+            (
+                ast::MemberName::Name(name),
+                TyData::Adt {
+                    adt,
+                    args,
+                    scope_addrs,
+                    ..
+                },
+            ) => {
                 let decl = self.items.adt(adt);
                 if decl.variants.len() != 1 || decl.kind == AdtKind::Enum {
                     self.error(
@@ -4622,7 +5669,10 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     );
                     return self.err_expr(span);
                 }
-                let Some(field) = decl.variants[0].fields.iter().position(|f| f.name == *name)
+                let user_field_count = decl.user_field_count(0);
+                let Some(field) = decl.variants[0].fields[..user_field_count]
+                    .iter()
+                    .position(|f| f.name == *name)
                 else {
                     self.error(diag::UNKNOWN_FIELD, span, format!("no field `{name}`"));
                     return self.err_expr(span);
@@ -4636,7 +5686,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     );
                     return self.err_expr(span);
                 }
-                let ty = self.field_ty(adt, 0, field as u32, &args);
+                let ty = self.field_ty_scoped(adt, 0, field as u32, &args, &scope_addrs);
                 Expr {
                     kind: ExprKind::Field {
                         base: Box::new(base),
@@ -4682,6 +5732,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         let is_cross_mod = decl.kind != AdtKind::Enum && decl.module != self.decl.module;
         let adt_kind = decl.kind;
         let user_drop = decl.user_drop;
+        let scope_struct_addr = decl.scope_addr;
+        let user_field_count = decl.user_field_count(variant);
         let adt_name = decl.name.clone();
         let decl_fields: Vec<(String, bool)> = decl.variants[variant as usize]
             .fields
@@ -4697,13 +5749,13 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             return self.err_expr(span);
         }
         if let Some(b) = base
-            && (adt_kind != AdtKind::Record || user_drop)
+            && (adt_kind != AdtKind::Record || user_drop || scope_struct_addr.is_some())
         {
             self.error(
                 "E-RECORD-UPDATE",
                 b.span,
                 format!(
-                    "record update syntax is only supported on plain `struct` types without custom teardown (`{adt_name}`)"
+                    "record update syntax is only supported on plain `struct` types without custom teardown or owning scope (`{adt_name}`)"
                 ),
             );
             return self.err_expr(span);
@@ -4737,6 +5789,29 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             }
         };
         let adt_ty = self.adt_ty(adt, &args);
+        let scope_addrs =
+            if let TyData::Adt { scope_addrs, .. } = self.types.data(self.types.shallow(adt_ty)) {
+                scope_addrs.clone()
+            } else {
+                Vec::new()
+            };
+        let struct_arena = scope_struct_addr.map(|s_addr| {
+            let addr_spec = ScopeAddrSpec::Concrete(s_addr);
+            let arena_ty = self
+                .types
+                .intern(TyData::Opaque(OpaqueKind::ScopeArena(addr_spec)));
+            let arena_local = self.declare_hidden("__struct_scope_arena", arena_ty, true, span);
+            self.scope_frames.push(ScopeFrame {
+                label: None,
+                target: Some(ScopeTarget::LocalArena(arena_local)),
+                lazy_arena_local: None,
+                region: None,
+                addr: addr_spec,
+                is_loop_iter: false,
+                is_closure_scope: false,
+            });
+            (arena_local, arena_ty, addr_spec)
+        });
         let base_binding = base.map(|b| {
             let base_expr = self.infer_expected(b, adt_ty);
             let base_expr = self.coerce_value(base_expr, adt_ty, b.span);
@@ -4751,7 +5826,10 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         });
         let mut slots: Vec<Option<Expr>> = vec![None; decl_fields.len()];
         for f in fields {
-            let Some(i) = decl_fields.iter().position(|(n, _)| *n == f.name) else {
+            let Some(i) = decl_fields[..user_field_count]
+                .iter()
+                .position(|(n, _)| *n == f.name)
+            else {
                 self.error(
                     diag::RECORD_UNKNOWN_FIELD,
                     f.span,
@@ -4776,7 +5854,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 );
                 continue;
             }
-            let ft = self.field_ty(adt, variant, i as u32, &args);
+            let ft = self.field_ty_scoped(adt, variant, i as u32, &args, &scope_addrs);
             let value = match &f.value {
                 Some(v) => self.infer_expected(v, ft),
                 None => self.infer(&ast::Expr {
@@ -4793,6 +5871,16 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             match s {
                 Some(v) => out.push(v),
                 None => {
+                    if i >= user_field_count
+                        && let Some((arena_local, arena_ty, _)) = struct_arena
+                    {
+                        out.push(Expr {
+                            kind: ExprKind::Local(arena_local),
+                            ty: arena_ty,
+                            span,
+                        });
+                        continue;
+                    }
                     if is_cross_mod && !decl_fields[i].1 {
                         self.error(
                             "E-VISIBILITY",
@@ -4803,7 +5891,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         continue;
                     }
                     if let Some((base_local, _, b_span)) = &base_binding {
-                        let ft = self.field_ty(adt, variant, i as u32, &args);
+                        let ft = self.field_ty_scoped(adt, variant, i as u32, &args, &scope_addrs);
                         out.push(Expr {
                             kind: ExprKind::Field {
                                 base: Box::new(Expr {
@@ -4825,7 +5913,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             .clone();
                         if let Some(def_expr) = default_expr {
                             let v = self.infer(&def_expr);
-                            let ft = self.field_ty(adt, variant, i as u32, &args);
+                            let ft =
+                                self.field_ty_scoped(adt, variant, i as u32, &args, &scope_addrs);
                             out.push(self.coerce_value(v, ft, span));
                         } else {
                             self.error(
@@ -4838,6 +5927,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     }
                 }
             }
+        }
+        if struct_arena.is_some() {
+            self.scope_frames.pop();
         }
         let result = if self.items.adt(adt).kind == AdtKind::Resource {
             let ty = self.types.intern(TyData::Managed(adt_ty));
@@ -4858,7 +5950,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 span,
             }
         };
-        if let Some((base_local, base_expr, b_span)) = base_binding {
+        if let Some((arena_local, _, addr_spec)) = struct_arena {
+            self.wrap_with_arena_init(arena_local, addr_spec, result)
+        } else if let Some((base_local, base_expr, b_span)) = base_binding {
             Expr {
                 kind: ExprKind::Block(vec![
                     Stmt::Let {
@@ -4890,6 +5984,51 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             } else {
                 (callee, None)
             };
+        // `Pool.new()` / `Pool::<T>.new()`
+        if explicit.is_none()
+            && let ast::ExprKind::Member {
+                object,
+                member: ast::MemberName::Name(mname),
+            } = &callee.kind
+            && mname == "new"
+        {
+            let pool_elem = if matches!(&object.kind, ast::ExprKind::Name(n) if n == "Pool")
+                && self.lookup_local("Pool").is_none()
+            {
+                Some(self.types.fresh(VarKind::General))
+            } else if let ast::ExprKind::TypeApply {
+                callee: host_callee,
+                arguments: host_type_args,
+            } = &object.kind
+                && matches!(&host_callee.kind, ast::ExprKind::Name(n) if n == "Pool")
+                && self.lookup_local("Pool").is_none()
+            {
+                if let [ast::GenericArg::Type(t)] = host_type_args.as_slice() {
+                    Some(self.resolve_written(t))
+                } else {
+                    self.error(
+                        diag::TYPE_ARGUMENT,
+                        object.span,
+                        "`Pool::<T>.new()` requires 1 type argument",
+                    );
+                    return self.err_expr(span);
+                }
+            } else {
+                None
+            };
+            if let Some(elem_ty) = pool_elem {
+                if !arguments.is_empty() {
+                    self.error(diag::CALL_ARITY, span, "`Pool.new()` takes 0 arguments");
+                    return self.err_expr(span);
+                }
+                let ty = self.types.intern(TyData::Opaque(OpaqueKind::Pool(elem_ty)));
+                return Expr {
+                    kind: ExprKind::PoolNew,
+                    ty,
+                    span,
+                };
+            }
+        }
         // Explicit generic enum variant call: `Option::<u8>.None()`, `Option::<u8>.Some(x)`.
         if explicit.is_none()
             && let ast::ExprKind::Member {
@@ -5319,6 +6458,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             | TyData::Slice(_)
                             | TyData::Ref { .. }
                             | TyData::RawPtr { .. }
+                            | TyData::ScopePtr { .. }
                             | TyData::Managed(_)
                             | TyData::Opaque(_)
                             | TyData::ErrorUnion { .. }
@@ -5421,6 +6561,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                 | TyData::Slice(_)
                                 | TyData::Ref { .. }
                                 | TyData::RawPtr { .. }
+                                | TyData::ScopePtr { .. }
                                 | TyData::Managed(_)
                                 | TyData::Opaque(_)
                                 | TyData::ErrorUnion { .. }
@@ -5753,6 +6894,168 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         }
                         _ => {}
                     }
+                }
+            }
+            // `Pool<T>` methods: `put`, `get`, `get_mut`, `remove`, `len`.
+            if explicit.is_none()
+                && matches!(mname.as_str(), "put" | "get" | "get_mut" | "remove" | "len")
+            {
+                let derefed = self.auto_deref(receiver.clone());
+                let bt = self.types.shallow(derefed.ty);
+                if let TyData::Opaque(OpaqueKind::Pool(elem_ty)) = *self.types.data(bt) {
+                    let needs_mut = matches!(mname.as_str(), "put" | "get_mut" | "remove");
+                    let pool_ref = if let TyData::Ref {
+                        mutable: rec_mut, ..
+                    } = *self.types.data(rec_ty)
+                    {
+                        if needs_mut && !rec_mut {
+                            self.error(
+                                diag::ASSIGN_IMMUTABLE,
+                                span,
+                                format!("`Pool.{mname}` requires an exclusive reference `~`"),
+                            );
+                        }
+                        if !needs_mut && rec_mut {
+                            let sh_ty = self.types.intern(TyData::Ref {
+                                region: None,
+                                mutable: false,
+                                pointee: bt,
+                            });
+                            Expr {
+                                kind: ExprKind::Borrow {
+                                    mutable: false,
+                                    place: Box::new(derefed),
+                                },
+                                ty: sh_ty,
+                                span: object.span,
+                            }
+                        } else {
+                            receiver.clone()
+                        }
+                    } else {
+                        if needs_mut {
+                            self.check_mutable_place(&receiver, "mutated");
+                        }
+                        let ref_ty = self.types.intern(TyData::Ref {
+                            region: None,
+                            mutable: needs_mut,
+                            pointee: bt,
+                        });
+                        Expr {
+                            kind: ExprKind::Borrow {
+                                mutable: needs_mut,
+                                place: Box::new(receiver.clone()),
+                            },
+                            ty: ref_ty,
+                            span: object.span,
+                        }
+                    };
+                    let key_ty = self.types.intern(TyData::Opaque(OpaqueKind::PoolKey(None)));
+                    match mname.as_str() {
+                        "put" => {
+                            let [v_arg] = arguments else {
+                                self.error(diag::CALL_ARITY, span, "`Pool.put` expects 1 argument");
+                                return self.err_expr(span);
+                            };
+                            let val = self.infer_expected(&v_arg.value, elem_ty);
+                            let val = self.coerce_value(val, elem_ty, v_arg.span);
+                            return Expr {
+                                kind: ExprKind::PoolPut {
+                                    pool: Box::new(pool_ref),
+                                    value: Box::new(val),
+                                },
+                                ty: key_ty,
+                                span,
+                            };
+                        }
+                        "get" | "get_mut" => {
+                            let [k_arg] = arguments else {
+                                self.error(
+                                    diag::CALL_ARITY,
+                                    span,
+                                    format!("`Pool.{mname}` expects 1 argument"),
+                                );
+                                return self.err_expr(span);
+                            };
+                            let key = self.infer_expected(&k_arg.value, key_ty);
+                            let key = self.coerce_value(key, key_ty, k_arg.span);
+                            let is_mut = mname == "get_mut";
+                            let ref_ty = self.types.intern(TyData::Ref {
+                                region: None,
+                                mutable: is_mut,
+                                pointee: elem_ty,
+                            });
+                            let opt_ty = self.adt_ty(AdtRef(0), &[ref_ty]);
+                            return Expr {
+                                kind: ExprKind::PoolGet {
+                                    pool: Box::new(pool_ref),
+                                    key: Box::new(key),
+                                    mutable: is_mut,
+                                },
+                                ty: opt_ty,
+                                span,
+                            };
+                        }
+                        "remove" => {
+                            let [k_arg] = arguments else {
+                                self.error(
+                                    diag::CALL_ARITY,
+                                    span,
+                                    "`Pool.remove` expects 1 argument",
+                                );
+                                return self.err_expr(span);
+                            };
+                            let key = self.infer_expected(&k_arg.value, key_ty);
+                            let key = self.coerce_value(key, key_ty, k_arg.span);
+                            let opt_ty = self.adt_ty(AdtRef(0), &[elem_ty]);
+                            return Expr {
+                                kind: ExprKind::PoolRemove {
+                                    pool: Box::new(pool_ref),
+                                    key: Box::new(key),
+                                },
+                                ty: opt_ty,
+                                span,
+                            };
+                        }
+                        "len" => {
+                            if !arguments.is_empty() {
+                                self.error(diag::CALL_ARITY, span, "`Pool.len` takes 0 arguments");
+                                return self.err_expr(span);
+                            }
+                            let usize_ty = self.types.int(IntTy::Usize);
+                            return Expr {
+                                kind: ExprKind::PoolLen {
+                                    pool: Box::new(pool_ref),
+                                },
+                                ty: usize_ty,
+                                span,
+                            };
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            // `AllocError<T>.into_inner() -> T`
+            if explicit.is_none() && mname == "into_inner" && arguments.is_empty() {
+                let bt = self.types.shallow(receiver.ty);
+                if let TyData::Adt {
+                    adt: ALLOC_ERROR_ADT,
+                    args,
+                    ..
+                } = self.types.data(bt).clone()
+                    && args.len() == 1
+                {
+                    return Expr {
+                        kind: ExprKind::Field {
+                            base: Box::new(receiver),
+                            adt: ALLOC_ERROR_ADT,
+                            variant: 0,
+                            field: 0,
+                            args: args.clone(),
+                        },
+                        ty: args[0],
+                        span,
+                    };
                 }
             }
             if explicit.is_none() && mname == "len" && arguments.is_empty() {
@@ -6380,6 +7683,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             }
             let self_ty = if let TyData::Ref { pointee, .. } = *self.types.data(rec_ty) {
                 self.types.shallow(pointee)
+            } else if let TyData::ScopePtr { pointee, .. } = *self.types.data(rec_ty) {
+                self.types.shallow(pointee)
             } else {
                 rec_ty
             };
@@ -6442,6 +7747,35 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 {
                     if matches!(self.types.data(rec_ty), TyData::Ref { .. }) {
                         receiver
+                    } else if let TyData::ScopePtr {
+                        scope,
+                        addr,
+                        pointee,
+                    } = *self.types.data(rec_ty)
+                    {
+                        let arena = self.resolve_scope_deref_arena(&receiver, scope, addr);
+                        let deref_expr = Expr {
+                            kind: ExprKind::ScopeDeref {
+                                ptr: Box::new(receiver),
+                                arena,
+                                addr,
+                            },
+                            ty: pointee,
+                            span: object.span,
+                        };
+                        let borrow_ty = self.types.intern(TyData::Ref {
+                            region: None,
+                            mutable,
+                            pointee,
+                        });
+                        Expr {
+                            kind: ExprKind::Borrow {
+                                mutable,
+                                place: Box::new(deref_expr),
+                            },
+                            ty: borrow_ty,
+                            span: object.span,
+                        }
                     } else {
                         if mutable {
                             self.check_mutable_place(&receiver, "borrowed mutably");
@@ -6540,6 +7874,35 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 {
                     if matches!(self.types.data(rec_ty), TyData::Ref { .. }) {
                         receiver
+                    } else if let TyData::ScopePtr {
+                        scope,
+                        addr,
+                        pointee,
+                    } = *self.types.data(rec_ty)
+                    {
+                        let arena = self.resolve_scope_deref_arena(&receiver, scope, addr);
+                        let deref_expr = Expr {
+                            kind: ExprKind::ScopeDeref {
+                                ptr: Box::new(receiver),
+                                arena,
+                                addr,
+                            },
+                            ty: pointee,
+                            span: object.span,
+                        };
+                        let borrow_ty = self.types.intern(TyData::Ref {
+                            region: None,
+                            mutable,
+                            pointee,
+                        });
+                        Expr {
+                            kind: ExprKind::Borrow {
+                                mutable,
+                                place: Box::new(deref_expr),
+                            },
+                            ty: borrow_ty,
+                            span: object.span,
+                        }
                     } else {
                         if mutable {
                             self.check_mutable_place(&receiver, "borrowed mutably");
@@ -7137,6 +8500,11 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 ty,
                 span,
             }),
+            TyData::Opaque(OpaqueKind::Pool(_)) => Some(Expr {
+                kind: ExprKind::PoolNew,
+                ty,
+                span,
+            }),
             TyData::Managed(inner) => {
                 if let TyData::Opaque(op) = self.types.data(self.types.shallow(inner)).clone() {
                     match op {
@@ -7156,7 +8524,10 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             ty,
                             span,
                         }),
-                        OpaqueKind::CVoid
+                        OpaqueKind::ScopeArena(_)
+                        | OpaqueKind::Pool(_)
+                        | OpaqueKind::PoolKey(_)
+                        | OpaqueKind::CVoid
                         | OpaqueKind::ForeignHandle
                         | OpaqueKind::ForeignCallback { .. }
                         | OpaqueKind::Mutex(_)
@@ -7172,6 +8543,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             }
             TyData::Adt { adt, args, .. } => {
                 let decl = self.items.adt(adt);
+                if decl.scope_addr.is_some() {
+                    return None;
+                }
                 match decl.kind {
                     AdtKind::Enum => {
                         let is_option = decl.name == "Option" || decl.name.ends_with(".Option");
@@ -7231,6 +8605,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | TyData::Slice(_)
             | TyData::Ref { .. }
             | TyData::RawPtr { .. }
+            | TyData::ScopePtr { .. }
             | TyData::Desc(_)
             | TyData::ErrorUnion { .. }
             | TyData::Union(_)
@@ -7382,6 +8757,62 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 span,
             });
         }
+        if name == "try_place" {
+            if explicit.is_some() {
+                self.error(
+                    diag::TYPE_ARGUMENT,
+                    span,
+                    "`try_place` takes no explicit type arguments",
+                );
+            }
+            let [scope_arg, val_arg] = arguments else {
+                self.error(
+                    diag::CALL_ARITY,
+                    span,
+                    "`try_place` expects 2 arguments (`try_place(scope, value)`)",
+                );
+                return Some(self.err_expr(span));
+            };
+            let ast::ExprKind::Name(scope_name) = &scope_arg.value.kind else {
+                self.error(
+                    diag::NAME_UNRESOLVED,
+                    scope_arg.span,
+                    "`try_place` first argument must name a scope",
+                );
+                return Some(self.err_expr(span));
+            };
+            let Some(rs) = self.resolve_named_scope_target(scope_name, scope_arg.span) else {
+                self.error(
+                    diag::NAME_UNRESOLVED,
+                    scope_arg.span,
+                    format!("unknown scope target `{scope_name}`"),
+                );
+                return Some(self.err_expr(span));
+            };
+            let value = self.infer(&val_arg.value);
+            self.bind_implicit_scope_addr(value.ty, rs.addr, span);
+            let ptr_ty = self.types.intern(TyData::ScopePtr {
+                scope: rs.region,
+                addr: rs.addr,
+                pointee: value.ty,
+            });
+            let err_ty = self
+                .types
+                .intern_adt(ALLOC_ERROR_ADT, vec![value.ty], Vec::new());
+            let res_ty = self.types.intern(TyData::ErrorUnion {
+                ok: ptr_ty,
+                err: err_ty,
+            });
+            return Some(Expr {
+                kind: ExprKind::ScopeTryPlace {
+                    target: rs.target,
+                    addr: rs.addr,
+                    value: Box::new(value),
+                },
+                ty: res_ty,
+                span,
+            });
+        }
         if name == "owned_dyn" || name == "box_new" {
             let (t, ctx_ast) = match explicit {
                 Some([ast::GenericArg::Type(t)]) => (t, None),
@@ -7458,6 +8889,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 adt: AdtRef(1),
                 args: Vec::new(),
                 regions: Vec::new(),
+                scope_addrs: Vec::new(),
             });
             let ret = self.types.intern(TyData::ErrorUnion { ok, err });
             return Some(Expr {
@@ -8071,12 +9503,14 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     adt: AdtRef(6),
                     args: vec![inputs_ty],
                     regions: Vec::new(),
+                    scope_addrs: Vec::new(),
                 })
             } else {
                 self.types.intern(TyData::Adt {
                     adt: AdtRef(3),
                     args: Vec::new(),
                     regions: Vec::new(),
+                    scope_addrs: Vec::new(),
                 })
             };
             let ret_ty = self.types.intern(TyData::ErrorUnion { ok, err });
@@ -8130,6 +9564,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     adt: AdtRef(7),
                     args: vec![cell_ty, r1, r2],
                     regions: Vec::new(),
+                    scope_addrs: Vec::new(),
                 })
             } else {
                 self.types.intern(TyData::Tuple(vec![bool_ty, r1, r2]))
@@ -8245,6 +9680,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     adt: AdtRef(5),
                     args: Vec::new(),
                     regions: Vec::new(),
+                    scope_addrs: Vec::new(),
                 });
                 (
                     vec![elem],
@@ -8313,11 +9749,13 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     adt: AdtRef(2),
                     args: vec![res],
                     regions: Vec::new(),
+                    scope_addrs: Vec::new(),
                 });
                 let err = self.types.intern(TyData::Adt {
                     adt: AdtRef(4),
                     args: Vec::new(),
                     regions: Vec::new(),
+                    scope_addrs: Vec::new(),
                 });
                 (
                     vec![task_ref],
@@ -8354,6 +9792,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     adt: AdtRef(2),
                     args: vec![unit_ty],
                     regions: Vec::new(),
+                    scope_addrs: Vec::new(),
                 });
                 (vec![task_ref], poll_unit)
             }
@@ -8413,6 +9852,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     adt: AdtRef(2),
                     args: vec![unit_ty],
                     regions: Vec::new(),
+                    scope_addrs: Vec::new(),
                 });
                 (vec![reg_ref], poll_unit)
             }
@@ -8457,6 +9897,15 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     .intern(TyData::Opaque(OpaqueKind::MutexGuard(elem)));
                 (vec![guard], unit_ty)
             }
+            IntrinsicOp::ScopeArenaNew { .. }
+            | IntrinsicOp::ScopeArenaReset
+            | IntrinsicOp::ScopePlace { .. }
+            | IntrinsicOp::ScopeTryPlace { .. }
+            | IntrinsicOp::PoolNew
+            | IntrinsicOp::PoolPut
+            | IntrinsicOp::PoolGet { .. }
+            | IntrinsicOp::PoolRemove
+            | IntrinsicOp::PoolLen => return None,
             IntrinsicOp::SyncLoad
             | IntrinsicOp::SyncStore
             | IntrinsicOp::SyncFetchAdd
@@ -8994,6 +10443,23 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         }
     }
 
+    fn param_scope_region(&self, ty: Ty) -> Option<u32> {
+        let t = self.types.shallow(ty);
+        if let TyData::ScopePtr { scope: Some(r), .. } = self.types.data(t) {
+            return Some(*r);
+        }
+        if let TyData::Adt {
+            adt: AdtRef(0),
+            args,
+            ..
+        } = self.types.data(t)
+            && args.len() == 1
+        {
+            return self.param_scope_region(args[0]);
+        }
+        None
+    }
+
     fn direct_call_with_args(
         &mut self,
         f: FnRef,
@@ -9002,9 +10468,24 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         arguments: &[ast::Argument],
         span: Span,
     ) -> Expr {
+        self.direct_call_with_scopes(f, type_args, &[], receiver, arguments, span)
+    }
+
+    fn direct_call_with_scopes(
+        &mut self,
+        f: FnRef,
+        type_args: Vec<Ty>,
+        explicit_scopes: &[Option<ResolvedScope>],
+        receiver: Option<Expr>,
+        arguments: &[ast::Argument],
+        span: Span,
+    ) -> Expr {
         let decl = self.items.func(f);
         let param_tys: Vec<Ty> = decl.params.iter().map(|p| p.ty).collect();
         let result = decl.result;
+        let region_count = decl.region_params.len();
+        let result_scope_param = decl.result_scope_param;
+        let placing_scope_params = decl.placing_scope_params.clone();
         let rec_n = usize::from(receiver.is_some());
         if param_tys.len() != arguments.len() + rec_n {
             self.error(
@@ -9019,17 +10500,37 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             );
             return self.err_expr(span);
         }
+        let scope_addrs: Vec<ScopeAddrSpec> = (0..region_count)
+            .map(|_| self.types.fresh_scope_addr())
+            .collect();
+        let mut resolved_scopes: Vec<Option<ResolvedScope>> = vec![None; region_count];
+        for (i, exp) in explicit_scopes.iter().enumerate().take(region_count) {
+            if let Some(rs) = exp {
+                let _ = self.types.unify_scope_addr(scope_addrs[i], rs.addr);
+                resolved_scopes[i] = Some(*rs);
+            }
+        }
         let mut args = Vec::with_capacity(param_tys.len());
         let mut param_iter = param_tys.iter();
         if let Some(rec) = receiver {
             let p0 = *param_iter.next().expect("receiver param");
             let expected = self.types.subst(p0, &type_args);
+            let expected = if scope_addrs.is_empty() {
+                expected
+            } else {
+                self.types.subst_scope_addrs(expected, &scope_addrs)
+            };
             let expected = self.types.erase_regions(expected);
             let rec_span = rec.span;
             args.push(self.coerce_arg(rec, expected, rec_span));
         }
         for (p, a) in param_iter.zip(arguments) {
             let expected = self.types.subst(*p, &type_args);
+            let expected = if scope_addrs.is_empty() {
+                expected
+            } else {
+                self.types.subst_scope_addrs(expected, &scope_addrs)
+            };
             let expected = self.types.erase_regions(expected);
             let value = self.infer_expected(&a.value, expected);
             let value = self.coerce_arg(value, expected, a.span);
@@ -9077,18 +10578,64 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 }
             }
         }
-        let region_count = self.items.func(f).region_params.len();
+        if region_count > 0 {
+            for (p, arg) in param_tys.iter().zip(&args) {
+                if let Some(r_idx) = self.param_scope_region(*p)
+                    && (r_idx as usize) < region_count
+                    && resolved_scopes[r_idx as usize].is_none()
+                    && let Some(rs) = self.infer_expr_scope(arg)
+                {
+                    let _ = self
+                        .types
+                        .unify_scope_addr(scope_addrs[r_idx as usize], rs.addr);
+                    resolved_scopes[r_idx as usize] = Some(rs);
+                }
+            }
+            for r_idx in 0..region_count {
+                let ru = r_idx as u32;
+                if resolved_scopes[r_idx].is_none()
+                    && (result_scope_param == Some(ru) || placing_scope_params.contains(&ru))
+                {
+                    let rs = self.ensure_default_scope(span);
+                    let _ = self.types.unify_scope_addr(scope_addrs[r_idx], rs.addr);
+                    resolved_scopes[r_idx] = Some(rs);
+                }
+            }
+        }
+        let mut scope_args = Vec::new();
+        for (i, opt_rs) in resolved_scopes.iter().enumerate() {
+            if let Some(rs) = opt_rs {
+                let ru = i as u32;
+                let mutable = placing_scope_params.contains(&ru);
+                scope_args.push((ru, rs.target, mutable));
+            }
+        }
         let ty = self.types.subst(result, &type_args);
+        let ty = if scope_addrs.is_empty() {
+            ty
+        } else {
+            self.types.subst_scope_addrs(ty, &scope_addrs)
+        };
         let ty = if region_count == 0 {
             self.types.erase_regions(ty)
         } else {
             let mut bindings: Vec<Option<Option<u32>>> = vec![None; region_count];
             for (p, arg) in param_tys.iter().zip(&args) {
                 let p_sub = self.types.subst(*p, &type_args);
+                let p_sub = self.types.subst_scope_addrs(p_sub, &scope_addrs);
                 self.types
                     .collect_region_bindings(p_sub, arg.ty, &mut bindings);
             }
-            let region_map: Vec<Option<u32>> = bindings.into_iter().map(Option::flatten).collect();
+            let mut region_map: Vec<Option<u32>> =
+                bindings.into_iter().map(Option::flatten).collect();
+            for (i, opt_rs) in resolved_scopes.iter().enumerate() {
+                if region_map[i].is_none()
+                    && let Some(rs) = opt_rs
+                    && rs.region.is_some()
+                {
+                    region_map[i] = rs.region;
+                }
+            }
             self.types.subst_regions(ty, &region_map)
         };
         let ty = self.normalize(ty);
@@ -9096,6 +10643,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             kind: ExprKind::Call {
                 callee: f,
                 type_args,
+                scope_addrs,
+                scope_args,
                 args,
             },
             ty,
@@ -9114,7 +10663,15 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         let Some(type_args) = self.resolve_explicit_type_args(explicit, n, span) else {
             return self.err_expr(span);
         };
-        self.direct_call_with_args(f, type_args, None, arguments, span)
+        let mut explicit_scopes = Vec::new();
+        if let Some(given) = explicit {
+            for g in given {
+                if let ast::GenericArg::Scope(sr) = g {
+                    explicit_scopes.push(self.resolve_scope_target(Some(sr), span));
+                }
+            }
+        }
+        self.direct_call_with_scopes(f, type_args, &explicit_scopes, None, arguments, span)
     }
 
     fn infer_coalesce(
@@ -9793,6 +11350,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 adt: AdtRef(0),
                 args: vec![final_payload],
                 regions: Vec::new(),
+                scope_addrs: Vec::new(),
             }))
         } else {
             None
@@ -10584,11 +12142,13 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 }) => walk(types, result, depth + 1),
                 TyData::Opaque(
                     OpaqueKind::OwnedStore(e)
+                    | OpaqueKind::Pool(e)
                     | OpaqueKind::Mutex(e)
                     | OpaqueKind::MutexGuard(e)
                     | OpaqueKind::Registration(e)
                     | OpaqueKind::AsyncRegistration(e),
                 ) => walk(types, e, depth + 1),
+                TyData::ScopePtr { pointee, .. } => walk(types, pointee, depth + 1),
                 TyData::Unit
                 | TyData::Type
                 | TyData::ConstParam(_)
@@ -10611,7 +12171,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     | OpaqueKind::ForeignHandle
                     | OpaqueKind::CVoid
                     | OpaqueKind::ForeignCallback { .. }
-                    | OpaqueKind::SyncCell(_),
+                    | OpaqueKind::SyncCell(_)
+                    | OpaqueKind::ScopeArena(_)
+                    | OpaqueKind::PoolKey(_),
                 )
                 | TyData::ImplCallable { .. }
                 | TyData::SelfParam
@@ -10620,6 +12182,161 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             }
         }
         walk(self.types, ty, 0)
+    }
+}
+
+fn rewrite_loop_continues_with_reset(e: &mut Expr, arena: LocalId, unit_ty: Ty) {
+    let span = e.span;
+    match &mut e.kind {
+        ExprKind::Continue => {
+            e.kind = ExprKind::Block(vec![
+                Stmt::Expr(Expr {
+                    kind: ExprKind::ScopeArenaReset {
+                        target: ScopeTarget::LocalArena(arena),
+                    },
+                    ty: unit_ty,
+                    span,
+                }),
+                Stmt::Expr(Expr {
+                    kind: ExprKind::Continue,
+                    ty: e.ty,
+                    span,
+                }),
+            ]);
+        }
+        ExprKind::Loop(_) | ExprKind::While { .. } => {}
+        ExprKind::Block(stmts) => {
+            for s in stmts {
+                match s {
+                    Stmt::Let { init, .. } => {
+                        rewrite_loop_continues_with_reset(init, arena, unit_ty)
+                    }
+                    Stmt::Expr(inner) | Stmt::Defer(inner) => {
+                        rewrite_loop_continues_with_reset(inner, arena, unit_ty)
+                    }
+                }
+            }
+        }
+        ExprKind::If {
+            cond,
+            then,
+            otherwise,
+        } => {
+            rewrite_loop_continues_with_reset(cond, arena, unit_ty);
+            rewrite_loop_continues_with_reset(then, arena, unit_ty);
+            if let Some(o) = otherwise {
+                rewrite_loop_continues_with_reset(o, arena, unit_ty);
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            rewrite_loop_continues_with_reset(scrutinee, arena, unit_ty);
+            for a in arms {
+                if let Some(g) = &mut a.guard {
+                    rewrite_loop_continues_with_reset(g, arena, unit_ty);
+                }
+                rewrite_loop_continues_with_reset(&mut a.body, arena, unit_ty);
+            }
+        }
+        ExprKind::Lit(_)
+        | ExprKind::ConstGeneric(_)
+        | ExprKind::StaticUtf(_)
+        | ExprKind::Local(_)
+        | ExprKind::Capture(_)
+        | ExprKind::FnRef { .. }
+        | ExprKind::ForeignRef(_)
+        | ExprKind::ClosureFnRef(_)
+        | ExprKind::ScopeArenaNew { .. }
+        | ExprKind::ScopeArenaReset { .. }
+        | ExprKind::PoolNew
+        | ExprKind::Break
+        | ExprKind::Trap => {}
+        ExprKind::Field { base: inner, .. }
+        | ExprKind::TupleField { base: inner, .. }
+        | ExprKind::Deref(inner)
+        | ExprKind::ScopeDeref { ptr: inner, .. }
+        | ExprKind::ScopePlace { value: inner, .. }
+        | ExprKind::ScopeTryPlace { value: inner, .. }
+        | ExprKind::PoolLen { pool: inner }
+        | ExprKind::Borrow { place: inner, .. }
+        | ExprKind::AddrOf { place: inner, .. }
+        | ExprKind::PtrCast { operand: inner }
+        | ExprKind::UnsafeBlock(inner)
+        | ExprKind::Len(inner)
+        | ExprKind::Give(inner)
+        | ExprKind::Describe(inner)
+        | ExprKind::ErrorInject { value: inner, .. }
+        | ExprKind::UnionInject { value: inner }
+        | ExprKind::Try(inner)
+        | ExprKind::CtEval(inner)
+        | ExprKind::Unary { operand: inner, .. }
+        | ExprKind::Convert { operand: inner } => {
+            rewrite_loop_continues_with_reset(inner, arena, unit_ty);
+        }
+        ExprKind::SliceBorrow {
+            place, start, end, ..
+        } => {
+            rewrite_loop_continues_with_reset(place, arena, unit_ty);
+            if let Some(s) = start {
+                rewrite_loop_continues_with_reset(s, arena, unit_ty);
+            }
+            if let Some(en) = end {
+                rewrite_loop_continues_with_reset(en, arena, unit_ty);
+            }
+        }
+        ExprKind::Index { base: a, index: b }
+        | ExprKind::PtrAdd { ptr: a, count: b }
+        | ExprKind::Binary { lhs: a, rhs: b, .. }
+        | ExprKind::Logical { lhs: a, rhs: b, .. }
+        | ExprKind::Assign {
+            place: a, value: b, ..
+        }
+        | ExprKind::Swap { left: a, right: b }
+        | ExprKind::Replace { place: a, value: b }
+        | ExprKind::PoolPut { pool: a, value: b }
+        | ExprKind::PoolGet {
+            pool: a, key: b, ..
+        }
+        | ExprKind::PoolRemove { pool: a, key: b } => {
+            rewrite_loop_continues_with_reset(a, arena, unit_ty);
+            rewrite_loop_continues_with_reset(b, arena, unit_ty);
+        }
+        ExprKind::Call { args: xs, .. }
+        | ExprKind::ForeignCall { args: xs, .. }
+        | ExprKind::Intrinsic { args: xs, .. }
+        | ExprKind::TraitCall { args: xs, .. }
+        | ExprKind::Closure { captures: xs, .. }
+        | ExprKind::ManagedCreate { fields: xs, .. }
+        | ExprKind::Adt { fields: xs, .. }
+        | ExprKind::Tuple(xs)
+        | ExprKind::Array(xs) => {
+            for x in xs {
+                rewrite_loop_continues_with_reset(x, arena, unit_ty);
+            }
+        }
+        ExprKind::IndirectCall {
+            callee: a,
+            args: xs,
+        }
+        | ExprKind::ClosureCall {
+            closure: a,
+            args: xs,
+            ..
+        }
+        | ExprKind::DynCall {
+            object: a,
+            args: xs,
+            ..
+        } => {
+            rewrite_loop_continues_with_reset(a, arena, unit_ty);
+            for x in xs {
+                rewrite_loop_continues_with_reset(x, arena, unit_ty);
+            }
+        }
+        ExprKind::Return(opt) => {
+            if let Some(v) = opt {
+                rewrite_loop_continues_with_reset(v, arena, unit_ty);
+            }
+        }
     }
 }
 
@@ -10652,6 +12369,10 @@ fn contains_break(e: &Expr) -> bool {
                     || end.as_deref().is_some_and(walk)
             }
             ExprKind::Deref(inner)
+            | ExprKind::ScopeDeref { ptr: inner, .. }
+            | ExprKind::ScopePlace { value: inner, .. }
+            | ExprKind::ScopeTryPlace { value: inner, .. }
+            | ExprKind::PoolLen { pool: inner }
             | ExprKind::Borrow { place: inner, .. }
             | ExprKind::AddrOf { place: inner, .. }
             | ExprKind::PtrCast { operand: inner }
@@ -10663,12 +12384,28 @@ fn contains_break(e: &Expr) -> bool {
             | ExprKind::UnionInject { value: inner }
             | ExprKind::Try(inner)
             | ExprKind::CtEval(inner) => walk(inner),
-            ExprKind::PtrAdd { ptr, count } => walk(ptr) || walk(count),
+            ExprKind::PtrAdd { ptr, count }
+            | ExprKind::PoolPut {
+                pool: ptr,
+                value: count,
+            }
+            | ExprKind::PoolGet {
+                pool: ptr,
+                key: count,
+                ..
+            }
+            | ExprKind::PoolRemove {
+                pool: ptr,
+                key: count,
+            } => walk(ptr) || walk(count),
             ExprKind::Lit(_)
             | ExprKind::ConstGeneric(_)
             | ExprKind::StaticUtf(_)
             | ExprKind::Local(_)
             | ExprKind::Capture(_)
+            | ExprKind::ScopeArenaNew { .. }
+            | ExprKind::ScopeArenaReset { .. }
+            | ExprKind::PoolNew
             | ExprKind::Continue
             | ExprKind::Trap
             | ExprKind::Field { .. }
@@ -10926,6 +12663,7 @@ impl Finalizer<'_, '_> {
             | TyData::Slice(_)
             | TyData::Ref { .. }
             | TyData::RawPtr { .. }
+            | TyData::ScopePtr { .. }
             | TyData::FnPtr { .. }
             | TyData::Closure { .. }
             | TyData::ImplCallable { .. }
@@ -10971,6 +12709,7 @@ impl Finalizer<'_, '_> {
             | TyData::Slice(_)
             | TyData::Ref { .. }
             | TyData::RawPtr { .. }
+            | TyData::ScopePtr { .. }
             | TyData::FnPtr { .. }
             | TyData::Dyn { .. }
             | TyData::OwnedDyn { .. }
@@ -11133,7 +12872,8 @@ impl Finalizer<'_, '_> {
                     | TyData::Unit
                     | TyData::Type
                     | TyData::RawPtr { .. }
-                    | TyData::Opaque(OpaqueKind::ForeignHandle)
+                    | TyData::ScopePtr { .. }
+                    | TyData::Opaque(OpaqueKind::ForeignHandle | OpaqueKind::PoolKey(_))
             ),
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                 matches!(kind, TyData::Int(_) | TyData::Float(_))
@@ -11141,6 +12881,103 @@ impl Finalizer<'_, '_> {
         } || matches!(kind, TyData::Error);
         if !ok {
             self.operator_error(span, "the operator does not apply to this type");
+        }
+    }
+
+    fn type_min_align(&mut self, ty: Ty, depth: usize) -> u32 {
+        if depth > 16 {
+            return 1;
+        }
+        match self.data(ty) {
+            TyData::Adt { adt, args, .. } => {
+                let decl = self.items.adt(adt);
+                let mut a = decl.min_align.unwrap_or(1);
+                let raw_fields: Vec<Ty> = decl
+                    .variants
+                    .iter()
+                    .flat_map(|v| v.fields.iter().map(|f| f.ty))
+                    .collect();
+                for fty in raw_fields {
+                    let ft = self.types.subst(fty, &args);
+                    a = a.max(self.type_min_align(ft, depth + 1));
+                }
+                a
+            }
+            TyData::Tuple(items) => items
+                .into_iter()
+                .map(|t| self.type_min_align(t, depth + 1))
+                .max()
+                .unwrap_or(1),
+            TyData::Array { element, .. } | TyData::ArrayConst { element, .. } => {
+                self.type_min_align(element, depth + 1)
+            }
+            TyData::Int(i) => match i {
+                IntTy::I8 | IntTy::U8 => 1,
+                IntTy::I16 | IntTy::U16 => 2,
+                IntTy::I32 | IntTy::U32 => 4,
+                IntTy::I64 | IntTy::U64 | IntTy::Isize | IntTy::Usize => 8,
+            },
+            TyData::Float(FloatTy::F32) => 4,
+            TyData::Float(FloatTy::F64) => 8,
+            TyData::Ref { .. }
+            | TyData::RawPtr { .. }
+            | TyData::FnPtr { .. }
+            | TyData::Managed(_)
+            | TyData::Desc(_)
+            | TyData::Dyn { .. }
+            | TyData::OwnedDyn { .. }
+            | TyData::Opaque(_) => 8,
+            TyData::ScopePtr { addr, .. } => match self.types.zonk_scope_addr(addr) {
+                ScopeAddrSpec::Concrete(ScopeAddr::U16) => 2,
+                ScopeAddrSpec::Concrete(ScopeAddr::U32) => 4,
+                ScopeAddrSpec::Concrete(ScopeAddr::Native)
+                | ScopeAddrSpec::Param(_)
+                | ScopeAddrSpec::Var(_) => 8,
+            },
+            TyData::ErrorUnion { ok, err } => self
+                .type_min_align(ok, depth + 1)
+                .max(self.type_min_align(err, depth + 1)),
+            TyData::Union(members) => members
+                .into_iter()
+                .map(|t| self.type_min_align(t, depth + 1))
+                .max()
+                .unwrap_or(1),
+            TyData::Unit
+            | TyData::Bool
+            | TyData::Never
+            | TyData::Type
+            | TyData::Slice(_)
+            | TyData::Closure { .. }
+            | TyData::ImplCallable { .. }
+            | TyData::Param(_)
+            | TyData::SelfParam
+            | TyData::Assoc { .. }
+            | TyData::ConstParam(_)
+            | TyData::ConstU32(_)
+            | TyData::Var(_)
+            | TyData::Error => 1,
+        }
+    }
+
+    fn check_compact_align(&mut self, val_ty: Ty, addr: ScopeAddrSpec, span: Span) {
+        let base_align = match addr {
+            ScopeAddrSpec::Concrete(ScopeAddr::U16) => Some(64u32),
+            ScopeAddrSpec::Concrete(ScopeAddr::U32) => Some(4096u32),
+            ScopeAddrSpec::Concrete(ScopeAddr::Native)
+            | ScopeAddrSpec::Param(_)
+            | ScopeAddrSpec::Var(_) => None,
+        };
+        if let Some(limit) = base_align {
+            let need = self.type_min_align(val_ty, 0);
+            if need > limit {
+                self.diags.push(diag::error(
+                    "E-COMPACT-ALIGN",
+                    span,
+                    format!(
+                        "type alignment ({need} bytes) exceeds compact scope base alignment ({limit} bytes)"
+                    ),
+                ));
+            }
         }
     }
 
@@ -11164,9 +13001,35 @@ impl Finalizer<'_, '_> {
             | ExprKind::Capture(_)
             | ExprKind::ForeignRef(_)
             | ExprKind::ClosureFnRef(_)
+            | ExprKind::ScopeArenaReset { .. }
+            | ExprKind::PoolNew
             | ExprKind::Break
             | ExprKind::Continue
             | ExprKind::Trap => {}
+            ExprKind::ScopeArenaNew { addr } => {
+                *addr = self.types.zonk_scope_addr(*addr);
+            }
+            ExprKind::ScopeDeref { ptr, addr, .. } => {
+                *addr = self.types.zonk_scope_addr(*addr);
+                self.expr(ptr);
+            }
+            ExprKind::ScopePlace { addr, value, .. }
+            | ExprKind::ScopeTryPlace { addr, value, .. } => {
+                *addr = self.types.zonk_scope_addr(*addr);
+                self.expr(value);
+                self.check_compact_align(value.ty, *addr, span);
+            }
+            ExprKind::PoolPut { pool, value } => {
+                self.expr(pool);
+                self.expr(value);
+            }
+            ExprKind::PoolGet { pool, key, .. } | ExprKind::PoolRemove { pool, key } => {
+                self.expr(pool);
+                self.expr(key);
+            }
+            ExprKind::PoolLen { pool } => {
+                self.expr(pool);
+            }
             ExprKind::FnRef { func, type_args } => {
                 for a in type_args.iter_mut() {
                     *a = self.zonk(*a, span);
@@ -11254,10 +13117,15 @@ impl Finalizer<'_, '_> {
             ExprKind::Call {
                 callee,
                 type_args,
+                scope_addrs,
+                scope_args: _,
                 args,
             } => {
                 for a in type_args.iter_mut() {
                     *a = self.zonk(*a, span);
+                }
+                for sa in scope_addrs.iter_mut() {
+                    *sa = self.types.zonk_scope_addr(*sa);
                 }
                 let generics = self.items.func(*callee).generics.clone();
                 self.check_generic_bounds(&generics, type_args, type_args, span);
@@ -11429,12 +13297,19 @@ fn expr_contains_suspend(e: &Expr) -> bool {
         | ExprKind::FnRef { .. }
         | ExprKind::ForeignRef(_)
         | ExprKind::ClosureFnRef(_)
+        | ExprKind::ScopeArenaNew { .. }
+        | ExprKind::ScopeArenaReset { .. }
+        | ExprKind::PoolNew
         | ExprKind::Break
         | ExprKind::Continue
         | ExprKind::Trap => false,
         ExprKind::Field { base, .. }
         | ExprKind::TupleField { base, .. }
         | ExprKind::Deref(base)
+        | ExprKind::ScopeDeref { ptr: base, .. }
+        | ExprKind::ScopePlace { value: base, .. }
+        | ExprKind::ScopeTryPlace { value: base, .. }
+        | ExprKind::PoolLen { pool: base }
         | ExprKind::Give(base)
         | ExprKind::Borrow { place: base, .. }
         | ExprKind::AddrOf { place: base, .. }
@@ -11460,6 +13335,19 @@ fn expr_contains_suspend(e: &Expr) -> bool {
         | ExprKind::PtrAdd {
             ptr: base,
             count: index,
+        }
+        | ExprKind::PoolPut {
+            pool: base,
+            value: index,
+        }
+        | ExprKind::PoolGet {
+            pool: base,
+            key: index,
+            ..
+        }
+        | ExprKind::PoolRemove {
+            pool: base,
+            key: index,
         }
         | ExprKind::Binary {
             lhs: base,
@@ -11543,6 +13431,16 @@ fn unwrap_local_ref(e: &Expr) -> Option<LocalId> {
         | ExprKind::TupleField { .. }
         | ExprKind::Index { .. }
         | ExprKind::Deref(_)
+        | ExprKind::ScopeDeref { .. }
+        | ExprKind::ScopeArenaNew { .. }
+        | ExprKind::ScopeArenaReset { .. }
+        | ExprKind::ScopePlace { .. }
+        | ExprKind::ScopeTryPlace { .. }
+        | ExprKind::PoolNew
+        | ExprKind::PoolPut { .. }
+        | ExprKind::PoolGet { .. }
+        | ExprKind::PoolRemove { .. }
+        | ExprKind::PoolLen { .. }
         | ExprKind::Borrow { .. }
         | ExprKind::AddrOf { .. }
         | ExprKind::PtrCast { .. }
@@ -11611,6 +13509,16 @@ fn unwrap_local_or_borrow_ref(e: &Expr) -> Option<LocalId> {
         | ExprKind::TupleField { .. }
         | ExprKind::Index { .. }
         | ExprKind::Deref(_)
+        | ExprKind::ScopeDeref { .. }
+        | ExprKind::ScopeArenaNew { .. }
+        | ExprKind::ScopeArenaReset { .. }
+        | ExprKind::ScopePlace { .. }
+        | ExprKind::ScopeTryPlace { .. }
+        | ExprKind::PoolNew
+        | ExprKind::PoolPut { .. }
+        | ExprKind::PoolGet { .. }
+        | ExprKind::PoolRemove { .. }
+        | ExprKind::PoolLen { .. }
         | ExprKind::AddrOf { .. }
         | ExprKind::PtrCast { .. }
         | ExprKind::PtrAdd { .. }
@@ -11689,12 +13597,19 @@ fn expr_any(e: &Expr, pred: &mut impl FnMut(&Expr) -> bool) -> bool {
         | ExprKind::FnRef { .. }
         | ExprKind::ForeignRef(_)
         | ExprKind::ClosureFnRef(_)
+        | ExprKind::ScopeArenaNew { .. }
+        | ExprKind::ScopeArenaReset { .. }
+        | ExprKind::PoolNew
         | ExprKind::Break
         | ExprKind::Continue
         | ExprKind::Trap => false,
         ExprKind::Field { base, .. }
         | ExprKind::TupleField { base, .. }
         | ExprKind::Deref(base)
+        | ExprKind::ScopeDeref { ptr: base, .. }
+        | ExprKind::ScopePlace { value: base, .. }
+        | ExprKind::ScopeTryPlace { value: base, .. }
+        | ExprKind::PoolLen { pool: base }
         | ExprKind::Give(base)
         | ExprKind::Borrow { place: base, .. }
         | ExprKind::AddrOf { place: base, .. }
@@ -11720,6 +13635,19 @@ fn expr_any(e: &Expr, pred: &mut impl FnMut(&Expr) -> bool) -> bool {
         | ExprKind::PtrAdd {
             ptr: base,
             count: index,
+        }
+        | ExprKind::PoolPut {
+            pool: base,
+            value: index,
+        }
+        | ExprKind::PoolGet {
+            pool: base,
+            key: index,
+            ..
+        }
+        | ExprKind::PoolRemove {
+            pool: base,
+            key: index,
         }
         | ExprKind::Binary {
             lhs: base,
@@ -11893,6 +13821,16 @@ fn propagate_tainted_locals(
             | ExprKind::TupleField { .. }
             | ExprKind::Index { .. }
             | ExprKind::Deref(_)
+            | ExprKind::ScopeDeref { .. }
+            | ExprKind::ScopeArenaNew { .. }
+            | ExprKind::ScopeArenaReset { .. }
+            | ExprKind::ScopePlace { .. }
+            | ExprKind::ScopeTryPlace { .. }
+            | ExprKind::PoolNew
+            | ExprKind::PoolPut { .. }
+            | ExprKind::PoolGet { .. }
+            | ExprKind::PoolRemove { .. }
+            | ExprKind::PoolLen { .. }
             | ExprKind::Give(_)
             | ExprKind::Borrow { .. }
             | ExprKind::AddrOf { .. }
@@ -11969,6 +13907,16 @@ fn local_is_called(e: &Expr, target: LocalId) -> bool {
         | ExprKind::TupleField { .. }
         | ExprKind::Index { .. }
         | ExprKind::Deref(_)
+        | ExprKind::ScopeDeref { .. }
+        | ExprKind::ScopeArenaNew { .. }
+        | ExprKind::ScopeArenaReset { .. }
+        | ExprKind::ScopePlace { .. }
+        | ExprKind::ScopeTryPlace { .. }
+        | ExprKind::PoolNew
+        | ExprKind::PoolPut { .. }
+        | ExprKind::PoolGet { .. }
+        | ExprKind::PoolRemove { .. }
+        | ExprKind::PoolLen { .. }
         | ExprKind::Give(_)
         | ExprKind::Borrow { .. }
         | ExprKind::AddrOf { .. }
@@ -12024,6 +13972,16 @@ fn unwrap_capture_ref(e: &Expr) -> Option<u32> {
         | ExprKind::TupleField { .. }
         | ExprKind::Index { .. }
         | ExprKind::Deref(_)
+        | ExprKind::ScopeDeref { .. }
+        | ExprKind::ScopeArenaNew { .. }
+        | ExprKind::ScopeArenaReset { .. }
+        | ExprKind::ScopePlace { .. }
+        | ExprKind::ScopeTryPlace { .. }
+        | ExprKind::PoolNew
+        | ExprKind::PoolPut { .. }
+        | ExprKind::PoolGet { .. }
+        | ExprKind::PoolRemove { .. }
+        | ExprKind::PoolLen { .. }
         | ExprKind::Borrow { .. }
         | ExprKind::AddrOf { .. }
         | ExprKind::PtrCast { .. }
@@ -12138,8 +14096,16 @@ fn value_is_consumed(e: &Expr, root_local: Option<LocalId>, root_cap: Option<u32
             }
             ExprKind::Return(Some(v)) => is_alias(v, aliases) || walk(v, aliases, root_cap),
             ExprKind::Return(None) => false,
-            ExprKind::ErrorInject { value, .. } | ExprKind::UnionInject { value } => {
+            ExprKind::ErrorInject { value, .. }
+            | ExprKind::UnionInject { value }
+            | ExprKind::ScopePlace { value, .. }
+            | ExprKind::ScopeTryPlace { value, .. } => {
                 is_alias(value, aliases) || walk(value, aliases, root_cap)
+            }
+            ExprKind::PoolPut { pool, value } => {
+                is_alias(value, aliases)
+                    || walk(pool, aliases, root_cap)
+                    || walk(value, aliases, root_cap)
             }
             ExprKind::Borrow { .. }
             | ExprKind::AddrOf { .. }
@@ -12170,6 +14136,8 @@ fn value_is_consumed(e: &Expr, root_local: Option<LocalId>, root_cap: Option<u32
             | ExprKind::Try(inner)
             | ExprKind::Give(inner)
             | ExprKind::Deref(inner)
+            | ExprKind::ScopeDeref { ptr: inner, .. }
+            | ExprKind::PoolLen { pool: inner }
             | ExprKind::Len(inner)
             | ExprKind::Unary { operand: inner, .. }
             | ExprKind::Convert { operand: inner }
@@ -12180,6 +14148,15 @@ fn value_is_consumed(e: &Expr, root_local: Option<LocalId>, root_cap: Option<u32
             | ExprKind::PtrAdd {
                 ptr: base,
                 count: index,
+            }
+            | ExprKind::PoolGet {
+                pool: base,
+                key: index,
+                ..
+            }
+            | ExprKind::PoolRemove {
+                pool: base,
+                key: index,
             }
             | ExprKind::Binary {
                 lhs: base,
@@ -12207,6 +14184,9 @@ fn value_is_consumed(e: &Expr, root_local: Option<LocalId>, root_cap: Option<u32
             | ExprKind::FnRef { .. }
             | ExprKind::ForeignRef(_)
             | ExprKind::ClosureFnRef(_)
+            | ExprKind::ScopeArenaNew { .. }
+            | ExprKind::ScopeArenaReset { .. }
+            | ExprKind::PoolNew
             | ExprKind::Break
             | ExprKind::Continue
             | ExprKind::Trap => false,
@@ -12233,6 +14213,7 @@ pub(crate) fn resolve_closure_for_suspend(types: &Types, mut ty: Ty) -> Option<(
             | TyData::Array { .. }
             | TyData::Slice(_)
             | TyData::RawPtr { .. }
+            | TyData::ScopePtr { .. }
             | TyData::Managed(_)
             | TyData::Desc(_)
             | TyData::Opaque(_)
@@ -12331,6 +14312,10 @@ fn expr_suspends(
         ExprKind::Field { base: x, .. }
         | ExprKind::TupleField { base: x, .. }
         | ExprKind::Deref(x)
+        | ExprKind::ScopeDeref { ptr: x, .. }
+        | ExprKind::ScopePlace { value: x, .. }
+        | ExprKind::ScopeTryPlace { value: x, .. }
+        | ExprKind::PoolLen { pool: x }
         | ExprKind::Borrow { place: x, .. }
         | ExprKind::AddrOf { place: x, .. }
         | ExprKind::PtrCast { operand: x }
@@ -12358,6 +14343,11 @@ fn expr_suspends(
         }
         ExprKind::Index { base: a, index: b }
         | ExprKind::PtrAdd { ptr: a, count: b }
+        | ExprKind::PoolPut { pool: a, value: b }
+        | ExprKind::PoolGet {
+            pool: a, key: b, ..
+        }
+        | ExprKind::PoolRemove { pool: a, key: b }
         | ExprKind::Binary { lhs: a, rhs: b, .. }
         | ExprKind::Logical { lhs: a, rhs: b, .. }
         | ExprKind::While { cond: a, body: b }
@@ -12404,6 +14394,9 @@ fn expr_suspends(
         | ExprKind::FnRef { .. }
         | ExprKind::ForeignRef(_)
         | ExprKind::ClosureFnRef(_)
+        | ExprKind::ScopeArenaNew { .. }
+        | ExprKind::ScopeArenaReset { .. }
+        | ExprKind::PoolNew
         | ExprKind::Break
         | ExprKind::Continue
         | ExprKind::Trap => false,
@@ -12594,6 +14587,10 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
             ExprKind::Field { base: x, .. }
             | ExprKind::TupleField { base: x, .. }
             | ExprKind::Deref(x)
+            | ExprKind::ScopeDeref { ptr: x, .. }
+            | ExprKind::ScopePlace { value: x, .. }
+            | ExprKind::ScopeTryPlace { value: x, .. }
+            | ExprKind::PoolLen { pool: x }
             | ExprKind::Borrow { place: x, .. }
             | ExprKind::AddrOf { place: x, .. }
             | ExprKind::PtrCast { operand: x }
@@ -12623,6 +14620,11 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
             }
             ExprKind::Index { base: a, index: b }
             | ExprKind::PtrAdd { ptr: a, count: b }
+            | ExprKind::PoolPut { pool: a, value: b }
+            | ExprKind::PoolGet {
+                pool: a, key: b, ..
+            }
+            | ExprKind::PoolRemove { pool: a, key: b }
             | ExprKind::Binary { lhs: a, rhs: b, .. }
             | ExprKind::Logical { lhs: a, rhs: b, .. }
             | ExprKind::While { cond: a, body: b }
@@ -12679,6 +14681,9 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
             | ExprKind::FnRef { .. }
             | ExprKind::ForeignRef(_)
             | ExprKind::ClosureFnRef(_)
+            | ExprKind::ScopeArenaNew { .. }
+            | ExprKind::ScopeArenaReset { .. }
+            | ExprKind::PoolNew
             | ExprKind::Break
             | ExprKind::Continue
             | ExprKind::Trap => {}
@@ -12744,6 +14749,16 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
             | ExprKind::TupleField { .. }
             | ExprKind::Index { .. }
             | ExprKind::Deref(_)
+            | ExprKind::ScopeDeref { .. }
+            | ExprKind::ScopeArenaNew { .. }
+            | ExprKind::ScopeArenaReset { .. }
+            | ExprKind::ScopePlace { .. }
+            | ExprKind::ScopeTryPlace { .. }
+            | ExprKind::PoolNew
+            | ExprKind::PoolPut { .. }
+            | ExprKind::PoolGet { .. }
+            | ExprKind::PoolRemove { .. }
+            | ExprKind::PoolLen { .. }
             | ExprKind::Borrow { .. }
             | ExprKind::AddrOf { .. }
             | ExprKind::PtrCast { .. }
@@ -12810,6 +14825,8 @@ fn ty_is_non_copy(items: &Items, types: &mut crate::ty::Types, ty: Ty) -> bool {
                 OpaqueKind::ByteBuffer
                 | OpaqueKind::CVoid
                 | OpaqueKind::OwnedStore(_)
+                | OpaqueKind::ScopeArena(_)
+                | OpaqueKind::Pool(_)
                 | OpaqueKind::Mutex(_)
                 | OpaqueKind::MutexGuard(_)
                 | OpaqueKind::Task { .. }
@@ -12823,6 +14840,7 @@ fn ty_is_non_copy(items: &Items, types: &mut crate::ty::Types, ty: Ty) -> bool {
                     AdtKind::Package | AdtKind::Resource => true,
                     AdtKind::Record | AdtKind::Enum => {
                         decl.user_drop
+                            || decl.scope_addr.is_some()
                             || decl.variants.iter().any(|v| {
                                 v.fields.iter().any(|f| {
                                     let fty = types.subst(f.ty, &args);
@@ -12849,9 +14867,14 @@ fn ty_is_non_copy(items: &Items, types: &mut crate::ty::Types, ty: Ty) -> bool {
             | TyData::Float(_)
             | TyData::Ref { .. }
             | TyData::RawPtr { .. }
+            | TyData::ScopePtr { .. }
             | TyData::Desc(_)
             | TyData::FnPtr { .. }
-            | TyData::Opaque(OpaqueKind::ForeignHandle | OpaqueKind::ForeignCallback { .. })
+            | TyData::Opaque(
+                OpaqueKind::ForeignHandle
+                | OpaqueKind::ForeignCallback { .. }
+                | OpaqueKind::PoolKey(_),
+            )
             | TyData::Param(_)
             | TyData::SelfParam
             | TyData::Assoc { .. }
@@ -12909,6 +14932,16 @@ fn capture_place_field(expr: &Expr) -> Option<(u32, Option<u32>)> {
             | ExprKind::UnsafeBlock(_)
             | ExprKind::SliceBorrow { .. }
             | ExprKind::Deref(_)
+            | ExprKind::ScopeDeref { .. }
+            | ExprKind::ScopeArenaNew { .. }
+            | ExprKind::ScopeArenaReset { .. }
+            | ExprKind::ScopePlace { .. }
+            | ExprKind::ScopeTryPlace { .. }
+            | ExprKind::PoolNew
+            | ExprKind::PoolPut { .. }
+            | ExprKind::PoolGet { .. }
+            | ExprKind::PoolRemove { .. }
+            | ExprKind::PoolLen { .. }
             | ExprKind::Describe(_)
             | ExprKind::Give(_)
             | ExprKind::Len(_)
@@ -12975,6 +15008,16 @@ fn direct_capture_assign_target(expr: &Expr) -> Option<(u32, Option<u32>)> {
             | ExprKind::UnsafeBlock(_)
             | ExprKind::SliceBorrow { .. }
             | ExprKind::Deref(_)
+            | ExprKind::ScopeDeref { .. }
+            | ExprKind::ScopeArenaNew { .. }
+            | ExprKind::ScopeArenaReset { .. }
+            | ExprKind::ScopePlace { .. }
+            | ExprKind::ScopeTryPlace { .. }
+            | ExprKind::PoolNew
+            | ExprKind::PoolPut { .. }
+            | ExprKind::PoolGet { .. }
+            | ExprKind::PoolRemove { .. }
+            | ExprKind::PoolLen { .. }
             | ExprKind::Describe(_)
             | ExprKind::Give(_)
             | ExprKind::Len(_)
@@ -13030,6 +15073,16 @@ fn direct_capture_assign_target(expr: &Expr) -> Option<(u32, Option<u32>)> {
             | ExprKind::UnsafeBlock(_)
             | ExprKind::SliceBorrow { .. }
             | ExprKind::Deref(_)
+            | ExprKind::ScopeDeref { .. }
+            | ExprKind::ScopeArenaNew { .. }
+            | ExprKind::ScopeArenaReset { .. }
+            | ExprKind::ScopePlace { .. }
+            | ExprKind::ScopeTryPlace { .. }
+            | ExprKind::PoolNew
+            | ExprKind::PoolPut { .. }
+            | ExprKind::PoolGet { .. }
+            | ExprKind::PoolRemove { .. }
+            | ExprKind::PoolLen { .. }
             | ExprKind::Describe(_)
             | ExprKind::Give(_)
             | ExprKind::Len(_)
@@ -13081,6 +15134,16 @@ fn direct_capture_assign_target(expr: &Expr) -> Option<(u32, Option<u32>)> {
         | ExprKind::UnsafeBlock(_)
         | ExprKind::SliceBorrow { .. }
         | ExprKind::Deref(_)
+        | ExprKind::ScopeDeref { .. }
+        | ExprKind::ScopeArenaNew { .. }
+        | ExprKind::ScopeArenaReset { .. }
+        | ExprKind::ScopePlace { .. }
+        | ExprKind::ScopeTryPlace { .. }
+        | ExprKind::PoolNew
+        | ExprKind::PoolPut { .. }
+        | ExprKind::PoolGet { .. }
+        | ExprKind::PoolRemove { .. }
+        | ExprKind::PoolLen { .. }
         | ExprKind::Describe(_)
         | ExprKind::Give(_)
         | ExprKind::Len(_)
@@ -13211,7 +15274,10 @@ fn analyze_capture_moves(
         match &e.kind {
             ExprKind::Field { base, .. }
             | ExprKind::TupleField { base, .. }
-            | ExprKind::Deref(base) => walk_place(ctx, base, state, res, break_uninit),
+            | ExprKind::Deref(base)
+            | ExprKind::ScopeDeref { ptr: base, .. } => {
+                walk_place(ctx, base, state, res, break_uninit)
+            }
             ExprKind::Index { base, index } => {
                 walk_place(ctx, base, state, res, break_uninit.as_deref_mut());
                 let _ = walk_expr(ctx, index, state, res, break_uninit);
@@ -13240,6 +15306,15 @@ fn analyze_capture_moves(
             | ExprKind::PtrAdd { .. }
             | ExprKind::UnsafeBlock(_)
             | ExprKind::SliceBorrow { .. }
+            | ExprKind::ScopeArenaNew { .. }
+            | ExprKind::ScopeArenaReset { .. }
+            | ExprKind::ScopePlace { .. }
+            | ExprKind::ScopeTryPlace { .. }
+            | ExprKind::PoolNew
+            | ExprKind::PoolPut { .. }
+            | ExprKind::PoolGet { .. }
+            | ExprKind::PoolRemove { .. }
+            | ExprKind::PoolLen { .. }
             | ExprKind::Describe(_)
             | ExprKind::Give(_)
             | ExprKind::Len(_)
@@ -13295,10 +15370,12 @@ fn analyze_capture_moves(
                 false
             }
             ExprKind::Deref(base)
+            | ExprKind::ScopeDeref { ptr: base, .. }
             | ExprKind::Borrow { place: base, .. }
             | ExprKind::AddrOf { place: base, .. }
             | ExprKind::Describe(base)
-            | ExprKind::Len(base) => {
+            | ExprKind::Len(base)
+            | ExprKind::PoolLen { pool: base } => {
                 walk_place(ctx, base, state, res, break_uninit);
                 false
             }
@@ -13340,6 +15417,8 @@ fn analyze_capture_moves(
             }
             ExprKind::ErrorInject { value: inner, .. }
             | ExprKind::UnionInject { value: inner }
+            | ExprKind::ScopePlace { value: inner, .. }
+            | ExprKind::ScopeTryPlace { value: inner, .. }
             | ExprKind::Unary { operand: inner, .. }
             | ExprKind::Convert { operand: inner, .. }
             | ExprKind::PtrCast { operand: inner }
@@ -13348,6 +15427,19 @@ fn analyze_capture_moves(
             | ExprKind::PtrAdd {
                 ptr: lhs,
                 count: rhs,
+            }
+            | ExprKind::PoolPut {
+                pool: lhs,
+                value: rhs,
+            }
+            | ExprKind::PoolGet {
+                pool: lhs,
+                key: rhs,
+                ..
+            }
+            | ExprKind::PoolRemove {
+                pool: lhs,
+                key: rhs,
             } => {
                 let l_div = walk_expr(ctx, lhs, state, res, break_uninit.as_deref_mut());
                 if l_div {
@@ -13623,6 +15715,9 @@ fn analyze_capture_moves(
             | ExprKind::FnRef { .. }
             | ExprKind::ForeignRef(_)
             | ExprKind::ClosureFnRef(_)
+            | ExprKind::ScopeArenaNew { .. }
+            | ExprKind::ScopeArenaReset { .. }
+            | ExprKind::PoolNew
             | ExprKind::CtEval(_) => false,
         }
     }

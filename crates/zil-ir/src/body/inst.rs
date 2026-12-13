@@ -323,6 +323,32 @@ pub enum IntrinsicOp {
     CNull,
     /// Convert a non-capturing C-ABI scalar function pointer into `extern "C" fn(...)` (`c_callback(f)`).
     CCallback,
+    /// Allocate or initialize a scope arena (`zil_scope.md §3.2–§3.3`).
+    ScopeArenaNew {
+        addr: super::ty::ScopeAddr,
+    },
+    /// Run LIFO slot destructors and reset an iteration arena for reuse (`zil_scope.md §3.2`).
+    ScopeArenaReset,
+    /// Place a value into a scope arena, trapping on allocation failure (`x@p`, `zil_scope.md §5`).
+    ScopePlace {
+        addr: super::ty::ScopeAddr,
+    },
+    /// Fallibly place a value into a scope arena (`try_place(p, x) -> T@p!AllocError<T>`, `zil_scope.md §5`).
+    ScopeTryPlace {
+        addr: super::ty::ScopeAddr,
+    },
+    /// Create an empty generational `Pool<T>` (`zil_scope.md §8.3`).
+    PoolNew,
+    /// Insert a value into `Pool<T>`, returning `Key<@p>` (`zil_scope.md §8.3`).
+    PoolPut,
+    /// Borrow a slot from `Pool<T>` by `Key<@p>`, returning `Option<T^p>` / `Option<T~p>` (`zil_scope.md §8.3`).
+    PoolGet {
+        mutability: Mutability,
+    },
+    /// Remove a slot from `Pool<T>` by `Key<@p>`, invalidating the key and returning `Option<T>` (`zil_scope.md §8.3`).
+    PoolRemove,
+    /// Number of currently occupied slots in `Pool<T>`.
+    PoolLen,
 }
 
 /// Explicit atomic memory ordering (`MemoryOrder`).

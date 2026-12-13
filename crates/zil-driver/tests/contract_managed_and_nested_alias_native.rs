@@ -300,6 +300,7 @@ fn raw_wire_managed_describe_protocol_dyn_and_projection_checked() {
                 },
             ],
             user_drop: false,
+            scope_addr: None,
         });
         let st_ty = tys.intern(TyKind::Adt {
             adt: st_adt,
@@ -318,6 +319,7 @@ fn raw_wire_managed_describe_protocol_dyn_and_projection_checked() {
                 }],
             }],
             user_drop: false,
+            scope_addr: None,
         });
         let ch_ty = tys.intern(TyKind::Adt {
             adt: ch_adt,
@@ -526,6 +528,7 @@ fn raw_wire_managed_describe_protocol_dyn_and_projection_checked() {
                 }],
             }],
             user_drop: false,
+            scope_addr: None,
         });
         let prov_ty = tys.intern(TyKind::Adt {
             adt: prov_adt,
@@ -694,6 +697,7 @@ fn raw_wire_managed_describe_protocol_dyn_and_projection_checked() {
                     ],
                 }],
                 user_drop: false,
+                scope_addr: None,
             });
             let ctx_ty = tys.intern(TyKind::Adt {
                 adt: ctx_adt,
@@ -1404,6 +1408,7 @@ fn raw_wire_nested_resource_alias_and_managed_create_checked() {
                 },
             ],
             user_drop: false,
+            scope_addr: None,
         });
         let st_ty = tys.intern(TyKind::Adt {
             adt: st_adt,
@@ -1422,6 +1427,7 @@ fn raw_wire_nested_resource_alias_and_managed_create_checked() {
                 }],
             }],
             user_drop: false,
+            scope_addr: None,
         });
         let ch_ty = tys.intern(TyKind::Adt {
             adt: ch_adt,
@@ -1453,6 +1459,7 @@ fn raw_wire_nested_resource_alias_and_managed_create_checked() {
                 ],
             }],
             user_drop: false,
+            scope_addr: None,
         });
         let ctx_ty = tys.intern(TyKind::Adt {
             adt: ctx_adt,

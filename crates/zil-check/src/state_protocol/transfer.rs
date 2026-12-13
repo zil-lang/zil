@@ -220,6 +220,7 @@ impl ProtocolVerifier<'_> {
                 let last_field = place.projections.last().and_then(|p| match p {
                     Projection::Field(f) => Some(f.field),
                     Projection::Deref
+                    | Projection::CompactDeref(_)
                     | Projection::Index(_)
                     | Projection::TupleField(_)
                     | Projection::ErrorArm(_)
