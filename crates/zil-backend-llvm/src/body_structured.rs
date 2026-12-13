@@ -1687,4 +1687,39 @@ entry:
             }
         }
     }
+
+    #[test]
+    fn bytes_grow_helper_passes_structured_builder_and_preflight() {
+        let ir = r#"; ZIL Verified Body IR -> LLVM 23 IR
+target triple = "x86_64-unknown-linux-gnu"
+
+declare ptr @calloc(i64, i64) nobuiltin
+declare ptr @realloc(ptr, i64) nobuiltin
+declare void @free(ptr) nobuiltin
+
+define internal i1 @__zil_bytes_grow(ptr %h, i64 %cap) {
+entry:
+  %is_zero = icmp eq i64 %cap, 0
+  %doubled = shl i64 %cap, 1
+  %ncap = select i1 %is_zero, i64 64, i64 %doubled
+  %data_p = getelementptr i8, ptr %h, i64 0
+  %old = load ptr, ptr %data_p
+  %np = call ptr @realloc(ptr %old, i64 %ncap)
+  %ok = icmp ne ptr %np, null
+  br i1 %ok, label %commit, label %fail
+commit:
+  store ptr %np, ptr %data_p
+  %cap_p = getelementptr i8, ptr %h, i64 16
+  store i64 %ncap, ptr %cap_p
+  ret i1 true
+fail:
+  ret i1 false
+}
+"#;
+        let triple = "x86_64-unknown-linux-gnu";
+        let module = build_structured_module(ir, triple, "bytes-grow-preflight")
+            .expect("__zil_bytes_grow must parse into structured LLVM API model");
+        zil_llvm_api::validate_module(&module)
+            .expect("__zil_bytes_grow must pass zil-llvm-api preflight");
+    }
 }
