@@ -253,13 +253,7 @@ pub(super) fn emit_stackless_function(
     out.push_str("entry:\n");
     let _ = writeln!(out, "  %sz_ptr = getelementptr {frame_ty}, ptr null, i32 1");
     out.push_str("  %sz = ptrtoint ptr %sz_ptr to i64\n");
-    out.push_str("  %frame = call ptr @calloc(i64 1, i64 %sz)\n");
-    out.push_str("  %oom = icmp eq ptr %frame, null\n");
-    out.push_str("  br i1 %oom, label %oom_bb, label %init_bb\n");
-    out.push_str("oom_bb:\n");
-    out.push_str("  call void @abort()\n");
-    out.push_str("  unreachable\n");
-    out.push_str("init_bb:\n");
+    out.push_str("  %frame = call ptr @__zil_async_frame_alloc(i64 %sz)\n");
     let _ = writeln!(
         out,
         "  %st_p = getelementptr inbounds {frame_ty}, ptr %frame, i32 0, i32 0"
@@ -311,7 +305,9 @@ pub(super) fn emit_stackless_function(
         "  %wn_p = getelementptr inbounds {frame_ty}, ptr %__frame, i32 0, i32 3"
     );
     out.push_str("  call void @__zil_async_node_disarm(ptr %wn_p)\n");
-    out.push_str("  call void @free(ptr %__frame)\n");
+    let _ = writeln!(out, "  %fsz_p = getelementptr {frame_ty}, ptr null, i32 1");
+    out.push_str("  %fsz = ptrtoint ptr %fsz_p to i64\n");
+    out.push_str("  call void @__zil_async_frame_free(ptr %__frame, i64 %fsz)\n");
     out.push_str("  br label %done\n");
     out.push_str("done:\n");
     out.push_str("  ret void\n");

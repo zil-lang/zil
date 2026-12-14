@@ -27,6 +27,8 @@ mod waker;
 
 /// Emits cross-CGU `declare` prototypes for the stackless async runtime helpers.
 pub(super) fn emit_stackless_async_runtime_decls(out: &mut String, uses_bounded_async: bool) {
+    out.push_str("declare ptr @__zil_async_frame_alloc(i64)\n");
+    out.push_str("declare void @__zil_async_frame_free(ptr, i64)\n");
     out.push_str("declare i32 @__zil_async_block_on(ptr, ptr, ptr)\n");
     out.push_str("declare void @__zil_async_yield_cur()\n");
     out.push_str("declare void @__zil_async_node_disarm(ptr)\n");

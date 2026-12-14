@@ -415,14 +415,59 @@ do_park:\n\
     // 8. `@__zil_async_task_cancel_req`, `@__zil_async_task_drop_handle`, `@__zil_async_task_drop_result`
     let _ = write!(
         out,
-        "define {linkage}void @__zil_async_task_cancel_req(ptr %task) {{\n\
+        "@__zil_tls_cancel_depth = internal thread_local global i32 0\n\
+define {linkage}void @__zil_async_task_cancel_req(ptr %task) {{\n\
 entry:\n\
   %is_null = icmp eq ptr %task, null\n\
   br i1 %is_null, label %done, label %set\n\
 set:\n\
   %cf_p = getelementptr inbounds %__zil_async_task, ptr %task, i32 0, i32 1\n\
   %__cprev = atomicrmw xchg ptr %cf_p, i32 1 seq_cst, align 4\n\
+  %st_p = getelementptr inbounds %__zil_async_task, ptr %task, i32 0, i32 0\n\
+  %st0 = load atomic i32, ptr %st_p acquire, align 4\n\
+  %already_done = icmp ne i32 %st0, 0\n\
+  br i1 %already_done, label %done, label %chk_inline\n\
+chk_inline:\n\
   %w_p = getelementptr inbounds %__zil_async_task, ptr %task, i32 0, i32 15\n\
+  %pin_p = getelementptr inbounds %__zil_async_task, ptr %task, i32 0, i32 2\n\
+  %pin = load i32, ptr %pin_p\n\
+  %is_movable = icmp eq i32 %pin, 0\n\
+  %depth = load i32, ptr @__zil_tls_cancel_depth\n\
+  %depth_ok = icmp slt i32 %depth, 8\n\
+  %can_inline = and i1 %is_movable, %depth_ok\n\
+  br i1 %can_inline, label %try_claim, label %fallback_wake\n\
+try_claim:\n\
+  %wst_p = getelementptr inbounds %__zil_waker, ptr %w_p, i32 0, i32 0\n\
+  %cas = cmpxchg ptr %wst_p, i32 0, i32 1 acq_rel acquire\n\
+  %claimed = extractvalue {{ i32, i1 }} %cas, 1\n\
+  br i1 %claimed, label %do_inline, label %fallback_wake\n\
+do_inline:\n\
+  %depth1 = add i32 %depth, 1\n\
+  store i32 %depth1, ptr @__zil_tls_cancel_depth\n\
+  %fr_p = getelementptr inbounds %__zil_async_task, ptr %task, i32 0, i32 8\n\
+  %pf_p = getelementptr inbounds %__zil_async_task, ptr %task, i32 0, i32 9\n\
+  %rp_p = getelementptr inbounds %__zil_async_task, ptr %task, i32 0, i32 11\n\
+  %frame = load ptr, ptr %fr_p\n\
+  %poll_fn = load ptr, ptr %pf_p\n\
+  %res_ptr = load ptr, ptr %rp_p\n\
+  %prev_w = load ptr, ptr @__zil_tls_cur_waker\n\
+  store ptr %w_p, ptr @__zil_tls_cur_waker\n\
+  %pst = call i32 %poll_fn(ptr %frame, ptr %res_ptr, ptr %cf_p)\n\
+  store ptr %prev_w, ptr @__zil_tls_cur_waker\n\
+  store i32 %depth, ptr @__zil_tls_cancel_depth\n\
+  %is_pend = icmp eq i32 %pst, 1\n\
+  br i1 %is_pend, label %inline_pend, label %inline_done\n\
+inline_pend:\n\
+  %pcas = cmpxchg ptr %wst_p, i32 1, i32 0 acq_rel acquire\n\
+  %parked = extractvalue {{ i32, i1 }} %pcas, 1\n\
+  br i1 %parked, label %done, label %inline_requeue\n\
+inline_requeue:\n\
+  call void @__zil_async_pool_enqueue(ptr %w_p)\n\
+  br label %done\n\
+inline_done:\n\
+  call void @__zil_async_task_finish(ptr %task, i32 %pst)\n\
+  br label %done\n\
+fallback_wake:\n\
   call void @__zil_async_waker_wake(ptr %w_p)\n\
   br label %done\n\
 done:\n\
@@ -473,20 +518,30 @@ done:\n\
         "define {linkage}void @__zil_async_scope_cancel_all(ptr %scope) {{\n\
 entry:\n\
   %is_null = icmp eq ptr %scope, null\n\
-  br i1 %is_null, label %done, label %start\n\
-start:\n\
+  br i1 %is_null, label %done, label %pass1_start\n\
+pass1_start:\n\
   %hd_p = getelementptr inbounds %__zil_async_scope, ptr %scope, i32 0, i32 0\n\
   %hd = load ptr, ptr %hd_p\n\
-  br label %loop\n\
-loop:\n\
-  %cur = phi ptr [ %hd, %start ], [ %next, %step ]\n\
+  br label %pass1_loop\n\
+pass1_loop:\n\
+  %c1 = phi ptr [ %hd, %pass1_start ], [ %n1, %pass1_step ]\n\
+  %e1 = icmp eq ptr %c1, null\n\
+  br i1 %e1, label %pass2_loop, label %pass1_step\n\
+pass1_step:\n\
+  %cf1_p = getelementptr inbounds %__zil_async_task, ptr %c1, i32 0, i32 1\n\
+  %__p1 = atomicrmw xchg ptr %cf1_p, i32 1 seq_cst, align 4\n\
+  %nx1_p = getelementptr inbounds %__zil_async_task, ptr %c1, i32 0, i32 13\n\
+  %n1 = load ptr, ptr %nx1_p\n\
+  br label %pass1_loop\n\
+pass2_loop:\n\
+  %cur = phi ptr [ %hd, %pass1_loop ], [ %next, %step ]\n\
   %end = icmp eq ptr %cur, null\n\
   br i1 %end, label %done, label %step\n\
 step:\n\
   call void @__zil_async_task_cancel_req(ptr %cur)\n\
   %nx_p = getelementptr inbounds %__zil_async_task, ptr %cur, i32 0, i32 13\n\
   %next = load ptr, ptr %nx_p\n\
-  br label %loop\n\
+  br label %pass2_loop\n\
 done:\n\
   ret void\n\
 }}\n\

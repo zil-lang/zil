@@ -2,7 +2,7 @@
 //! registration (`__zil_async_park_i32`, `__zil_async_park_i64`,
 //! `__zil_async_wake_addr`, `__zil_async_node_disarm`).
 //!
-//! `%__zil_park_bucket = type { [8 x i64] mu, ptr head, ptr tail }`
+//! `%__zil_park_bucket = type { [8 x i64] mu, ptr head, ptr tail, i32 waiters, i32 _pad0, [5 x i64] _pad1 }` (128 bytes)
 //! `%__zil_wait_node = type { i32 in_list, i32 heap_idx, i32 timer_armed, i32 _pad, ptr waker, ptr addr, ptr bucket, ptr next, ptr prev, i64 deadline_ns }`
 
 use std::fmt::Write as _;
@@ -12,6 +12,7 @@ pub(super) fn emit_defs(out: &mut String, linkage: &str) {
         out,
         "\n@__zil_park_init_state = internal global i32 0\n\
 @__zil_park_buckets = internal global [64 x %__zil_park_bucket] zeroinitializer\n\
+@__zil_tls_fence = internal thread_local global i32 0\n\
 define internal void @__zil_async_park_ensure() {{\n\
 entry:\n\
   %s0 = load atomic i32, ptr @__zil_park_init_state acquire, align 4\n\
@@ -55,7 +56,9 @@ entry:\n\
 define internal void @__zil_park_unlink_locked(ptr %b, ptr %node) {{\n\
 entry:\n\
   %in_p = getelementptr inbounds %__zil_wait_node, ptr %node, i32 0, i32 0\n\
-  store i32 0, ptr %in_p\n\
+  store atomic i32 0, ptr %in_p release, align 4\n\
+  %wc_p = getelementptr inbounds %__zil_park_bucket, ptr %b, i32 0, i32 3\n\
+  %__wdec = atomicrmw sub ptr %wc_p, i32 1 release, align 4\n\
   %nx_p = getelementptr inbounds %__zil_wait_node, ptr %node, i32 0, i32 7\n\
   %pv_p = getelementptr inbounds %__zil_wait_node, ptr %node, i32 0, i32 8\n\
   %nx = load ptr, ptr %nx_p\n\
@@ -92,12 +95,16 @@ chk_b:\n\
   %bp_p = getelementptr inbounds %__zil_wait_node, ptr %node, i32 0, i32 6\n\
   %b = load ptr, ptr %bp_p\n\
   %has_b = icmp ne ptr %b, null\n\
-  br i1 %has_b, label %unpark_b, label %chk_t\n\
+  br i1 %has_b, label %chk_in_fast, label %chk_t\n\
+chk_in_fast:\n\
+  %in_p = getelementptr inbounds %__zil_wait_node, ptr %node, i32 0, i32 0\n\
+  %in_fast = load atomic i32, ptr %in_p acquire, align 4\n\
+  %still_in = icmp ne i32 %in_fast, 0\n\
+  br i1 %still_in, label %unpark_b, label %clear_b\n\
 unpark_b:\n\
   %mu_p = getelementptr inbounds %__zil_park_bucket, ptr %b, i32 0, i32 0\n\
   call void @__zil_os_mu_lock(ptr %mu_p)\n\
-  %in_p = getelementptr inbounds %__zil_wait_node, ptr %node, i32 0, i32 0\n\
-  %in_v = load i32, ptr %in_p\n\
+  %in_v = load atomic i32, ptr %in_p acquire, align 4\n\
   %linked = icmp ne i32 %in_v, 0\n\
   br i1 %linked, label %do_unlink, label %unlock_b\n\
 do_unlink:\n\
@@ -105,6 +112,8 @@ do_unlink:\n\
   br label %unlock_b\n\
 unlock_b:\n\
   call void @__zil_os_mu_unlock(ptr %mu_p)\n\
+  br label %clear_b\n\
+clear_b:\n\
   store ptr null, ptr %bp_p\n\
   br label %chk_t\n\
 chk_t:\n\
@@ -131,11 +140,14 @@ do_park:\n\
   call void @__zil_async_park_ensure()\n\
   %b = call ptr @__zil_park_bucket_for(ptr %addr)\n\
   %mu_p = getelementptr inbounds %__zil_park_bucket, ptr %b, i32 0, i32 0\n\
+  %wc_p = getelementptr inbounds %__zil_park_bucket, ptr %b, i32 0, i32 3\n\
   call void @__zil_os_mu_lock(ptr %mu_p)\n\
-  %cur = load atomic i32, ptr %addr acquire, align 4\n\
+  %__winc = atomicrmw add ptr %wc_p, i32 1 seq_cst, align 4\n\
+  %cur = load atomic i32, ptr %addr seq_cst, align 4\n\
   %same = icmp eq i32 %cur, %expected\n\
   br i1 %same, label %link_in, label %changed\n\
 changed:\n\
+  %__wdec = atomicrmw sub ptr %wc_p, i32 1 release, align 4\n\
   call void @__zil_os_mu_unlock(ptr %mu_p)\n\
   ret i32 0\n\
 link_in:\n\
@@ -146,7 +158,7 @@ link_in:\n\
   %bp = getelementptr inbounds %__zil_wait_node, ptr %node, i32 0, i32 6\n\
   %nx_p = getelementptr inbounds %__zil_wait_node, ptr %node, i32 0, i32 7\n\
   %pv_p = getelementptr inbounds %__zil_wait_node, ptr %node, i32 0, i32 8\n\
-  store i32 1, ptr %in_p\n\
+  store atomic i32 1, ptr %in_p release, align 4\n\
   store ptr %w, ptr %wp\n\
   store ptr %addr, ptr %ap\n\
   store ptr %b, ptr %bp\n\
@@ -194,11 +206,14 @@ do_park:\n\
   call void @__zil_async_park_ensure()\n\
   %b = call ptr @__zil_park_bucket_for(ptr %addr)\n\
   %mu_p = getelementptr inbounds %__zil_park_bucket, ptr %b, i32 0, i32 0\n\
+  %wc_p = getelementptr inbounds %__zil_park_bucket, ptr %b, i32 0, i32 3\n\
   call void @__zil_os_mu_lock(ptr %mu_p)\n\
-  %cur = load atomic i64, ptr %addr acquire, align 8\n\
+  %__winc = atomicrmw add ptr %wc_p, i32 1 seq_cst, align 4\n\
+  %cur = load atomic i64, ptr %addr seq_cst, align 8\n\
   %same = icmp eq i64 %cur, %expected\n\
   br i1 %same, label %link_in, label %changed\n\
 changed:\n\
+  %__wdec = atomicrmw sub ptr %wc_p, i32 1 release, align 4\n\
   call void @__zil_os_mu_unlock(ptr %mu_p)\n\
   ret i32 0\n\
 link_in:\n\
@@ -209,7 +224,7 @@ link_in:\n\
   %bp = getelementptr inbounds %__zil_wait_node, ptr %node, i32 0, i32 6\n\
   %nx_p = getelementptr inbounds %__zil_wait_node, ptr %node, i32 0, i32 7\n\
   %pv_p = getelementptr inbounds %__zil_wait_node, ptr %node, i32 0, i32 8\n\
-  store i32 1, ptr %in_p\n\
+  store atomic i32 1, ptr %in_p release, align 4\n\
   store ptr %w, ptr %wp\n\
   store ptr %addr, ptr %ap\n\
   store ptr %b, ptr %bp\n\
@@ -246,12 +261,18 @@ ret_canc:\n\
 }}\n\
 define {linkage}void @__zil_async_wake_addr(ptr %addr, i1 %all) {{\n\
 entry:\n\
-  %st = atomicrmw add ptr @__zil_park_init_state, i32 0 seq_cst, align 4\n\
+  %__tf = atomicrmw add ptr @__zil_tls_fence, i32 0 seq_cst, align 4\n\
+  %st = load atomic i32, ptr @__zil_park_init_state seq_cst, align 4\n\
   %ready = icmp eq i32 %st, 2\n\
-  br i1 %ready, label %start, label %done\n\
+  br i1 %ready, label %chk_waiters, label %done\n\
+chk_waiters:\n\
+  %b = call ptr @__zil_park_bucket_for(ptr %addr)\n\
+  %wc_p = getelementptr inbounds %__zil_park_bucket, ptr %b, i32 0, i32 3\n\
+  %wc = load atomic i32, ptr %wc_p seq_cst, align 4\n\
+  %has_w = icmp sgt i32 %wc, 0\n\
+  br i1 %has_w, label %start, label %done\n\
 start:\n\
   %batch = alloca [64 x ptr]\n\
-  %b = call ptr @__zil_park_bucket_for(ptr %addr)\n\
   %mu_p = getelementptr inbounds %__zil_park_bucket, ptr %b, i32 0, i32 0\n\
   %hd_p = getelementptr inbounds %__zil_park_bucket, ptr %b, i32 0, i32 1\n\
   br label %outer\n\

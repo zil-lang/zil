@@ -737,3 +737,144 @@ fn main() -> i32 {
         .expect("bare-metal no-heap program must pass independent deployment check");
     assert!(report.total_ram_upper_bound <= 64 * 1024);
 }
+
+#[test]
+fn chan_ring_wraparound_growth_and_batch_inline_cancel_native() {
+    let dir = temp_dir("chan_ring_wrap_and_batch_cancel");
+    let src = r#"
+import std.task;
+
+fn main() -> i32 {
+    // 1. Exercise lazy ring growth (64 -> 128 -> 256 -> 512) with non-zero head wraparound.
+    let ch = task.Chan::<i64>.new(512i64);
+    var i: i64 = 0i64;
+    while i < 40i64 {
+        if !ch.send(i) { return 1; }
+        i += 1i64;
+    }
+    // Advance head to 25 before forcing ring growth past 64.
+    var expected: i64 = 0i64;
+    while expected < 25i64 {
+        match ch.recv() {
+            Option.Some(v) => {
+                if v != expected { return 2; }
+            }
+            Option.None() => { return 3; }
+        }
+        expected += 1i64;
+    }
+    while i < 537i64 {
+        if !ch.send(i) { return 4; }
+        i += 1i64;
+    }
+    if ch.len() != 512i64 { return 5; }
+    // Verify strict FIFO order across wrapped growth.
+    while expected < 537i64 {
+        match ch.recv() {
+            Option.Some(v) => {
+                if v != expected { return 6; }
+            }
+            Option.None() => { return 7; }
+        }
+        expected += 1i64;
+    }
+    if ch.len() != 0i64 { return 8; }
+
+    // 2. Coalesced wake baton passing when some parked receivers are cancelled concurrently.
+    let ch2 = task.Chan::<i64>.new(4i64);
+    let ready_r = AtomicI64.new(0i64);
+    let cleaned_r = AtomicI64.new(0i64);
+    let live_sum = AtomicI64.new(0i64);
+    baton: {
+        var canc_tasks: Vec<Task<@baton, i64>> = Vec.new();
+        var live_tasks: Vec<Task<@baton, i64>> = Vec.new();
+        var k: i64 = 0i64;
+        while k < 16i64 {
+            canc_tasks.push(go@baton {
+                defer { let _ = atomic_fetch_add_ordered(cleaned_r^, 1i64, MemoryOrder.AcqRel); }
+                let _ = atomic_fetch_add_ordered(ready_r^, 1i64, MemoryOrder.AcqRel);
+                var got: i64 = 0i64;
+                match ch2.recv() {
+                    Option.Some(v) => { got = v; }
+                    Option.None() => { got = 0i64; }
+                }
+                got
+            });
+            live_tasks.push(go@baton {
+                let _ = atomic_fetch_add_ordered(ready_r^, 1i64, MemoryOrder.AcqRel);
+                var got: i64 = -1i64;
+                match ch2.recv() {
+                    Option.Some(v) => {
+                        let _ = atomic_fetch_add_ordered(live_sum^, v, MemoryOrder.AcqRel);
+                        got = v;
+                    }
+                    Option.None() => { got = -1i64; }
+                }
+                got
+            });
+            k += 1i64;
+        }
+        while atomic_load_ordered(ready_r^, MemoryOrder.Acquire) < 32i64 {
+            task.sleep_ms(1u64);
+        }
+        task.sleep_ms(2u64);
+        // Cancel all 16 cancel-waiters while sending 16 messages for the 16 live receivers.
+        loop {
+            match canc_tasks.pop() {
+                Option.Some(t) => { let _ = t.cancel(); }
+                Option.None() => { break; }
+            }
+        }
+        var m: i64 = 1i64;
+        while m <= 16i64 {
+            if !ch2.send(m) { return 9; }
+            m += 1i64;
+        }
+        loop {
+            match live_tasks.pop() {
+                Option.Some(t) => {
+                    if t.wait() <= 0i64 { return 10; }
+                }
+                Option.None() => { break; }
+            }
+        }
+    }
+    if atomic_load_ordered(cleaned_r^, MemoryOrder.Acquire) != 16i64 { return 11; }
+    if atomic_load_ordered(live_sum^, MemoryOrder.Acquire) != 136i64 { return 12; }
+
+    // 3. Batch scope cancel (two-pass broadcast + inline idle cancel) on 256 parked tasks.
+    let never = task.Signal.new();
+    let ready_s = AtomicI64.new(0i64);
+    let cleaned_s = AtomicI64.new(0i64);
+    let r = batch_cancel_scope(never^, ready_s^, cleaned_s^);
+    match r {
+        .ok(_) => { return 13; }
+        .err(code) => {
+            if code != 77 { return 14; }
+        }
+    }
+    if atomic_load_ordered(cleaned_s^, MemoryOrder.Acquire) != 256i64 { return 15; }
+    return 0;
+}
+
+fn batch_cancel_scope(never: task.Signal^, ready: AtomicI64^, cleaned: AtomicI64^) -> i32!i32 {
+    batch: {
+        var j: i64 = 0i64;
+        while j < 256i64 {
+            let _t = go@batch {
+                defer { let _ = atomic_fetch_add_ordered(cleaned, 1i64, MemoryOrder.AcqRel); }
+                let _ = atomic_fetch_add_ordered(ready, 1i64, MemoryOrder.AcqRel);
+                never.wait();
+            };
+            j += 1i64;
+        }
+        while atomic_load_ordered(ready, MemoryOrder.Acquire) < 256i64 {
+            task.sleep_ms(1u64);
+        }
+        task.sleep_ms(2u64);
+        return .err(77);
+    }
+}
+"#;
+    run_dual_native(&dir, "chan_ring_wrap_and_batch_cancel", src, 0);
+}
