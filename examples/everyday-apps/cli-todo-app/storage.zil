@@ -145,11 +145,9 @@ fn parse_store_i64(raw: [u8]^) -> i64!TodoError {
     }
 }
 
-fn read_store_bytes(store_path: [u8]^) -> ByteBuffer!TodoError
-    contract { result(create) }
-{
+fn read_store_bytes(store_path: [u8]^) -> Vec<u8>!TodoError {
     match fs.read_to_bytes(store_path) {
-        .ok(b) => { return give b },
+        .ok(b) => { return b },
         .err(_) => { return TodoError.Io }
     }
 }
@@ -268,7 +266,7 @@ pub fn load(store_path: [u8]^, byte_limit: i64) -> TodoList!TodoError {
         }
     }
     let raw = read_store_bytes(store_path)!
-    let text = decode_store_utf8(bytes_view(raw), byte_limit)!
+    let text = decode_store_utf8(raw.as_slice(), byte_limit)!
     let split_lines = split_store_lines(text^, byte_limit)!
     let line_count = split_lines.len()
     if line_count == 0 {

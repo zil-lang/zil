@@ -69,7 +69,7 @@ fn load_manifest_specs(path: [u8]^) -> Store<jobs.JobSpec>!jobs.SchedulerError c
     match fs.read_to_bytes(path) {
         .err(_) => { return jobs.SchedulerError.Io },
         .ok(content) => {
-            let data = bytes_view(content)
+            let data = content.as_slice()
             let specs: Store<jobs.JobSpec> = store_new()
             var next_id = 1
             var start: i64 = 0
@@ -155,7 +155,7 @@ fn main() -> i32 {
     match env.arg(1) {
         Option.None() => { return run_demo() },
         Option.Some(cmd_buf) => {
-            let cmd = bytes_view(cmd_buf)
+            let cmd = cmd_buf.as_slice()
             if bytes_eq(cmd, "demo") {
                 return run_demo()
             }
@@ -165,7 +165,7 @@ fn main() -> i32 {
                     match env.arg(2) {
                         Option.None() => {},
                         Option.Some(r_str) => {
-                            match int.parse_i32(bytes_view(r_str)) {
+                            match int.parse_i32(r_str.as_slice()) {
                                 .err(_) => {
                                     let _ = io.print("ERROR invalid rounds\n")
                                     return 4
@@ -210,7 +210,7 @@ fn main() -> i32 {
                             match env.arg(3) {
                                 Option.None() => {},
                                 Option.Some(b_str) => {
-                                    match int.parse_i32(bytes_view(b_str)) {
+                                    match int.parse_i32(b_str.as_slice()) {
                                         .err(_) => {
                                             let _ = io.print("ERROR invalid budget\n")
                                             return 4
@@ -226,7 +226,7 @@ fn main() -> i32 {
                                 }
                             }
                         }
-                        return run_batch(bytes_view(path_str), budget)
+                        return run_batch(path_str.as_slice(), budget)
                     }
                 }
             }

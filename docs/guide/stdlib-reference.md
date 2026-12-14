@@ -162,14 +162,14 @@ IEEE 754 `f32`/`f64` 文本解析与格式化。源码：[`lib/std/float.zil`](.
 **公开类型（Types / Resources / Packages / Enums）**
 
 - [`L14`](../../lib/std/float.zil#L14) `pub enum Error { Empty, Invalid, Range, Allocation, Locale, Format }`
-- [`L15`](../../lib/std/float.zil#L15) `pub struct Decimal { pub bytes:[u8;64];pub len:i64 }`
+- [`L15`](../../lib/std/float.zil#L15) `pub struct Decimal { pub bytes: [u8; 64]; pub len: i64 }`
 
 **公开函数**
 
-- [`L80`](../../lib/std/float.zil#L80) `pub fn parse_f64(source:[u8]^)->f64!Error`
-- [`L96`](../../lib/std/float.zil#L96) `pub fn parse_f32(source:[u8]^)->f32!Error`
-- [`L114`](../../lib/std/float.zil#L114) `pub fn format_f64(value:f64)->Decimal!Error`
-- [`L124`](../../lib/std/float.zil#L124) `pub fn format_f32(value:f32)->Decimal!Error`
+- [`L89`](../../lib/std/float.zil#L89) `pub fn parse_f64(source: [u8]^) -> f64!Error`
+- [`L106`](../../lib/std/float.zil#L106) `pub fn parse_f32(source: [u8]^) -> f32!Error`
+- [`L125`](../../lib/std/float.zil#L125) `pub fn format_f64(value: f64) -> Decimal!Error`
+- [`L135`](../../lib/std/float.zil#L135) `pub fn format_f32(value: f32) -> Decimal!Error`
 
 **Trait 实现**
 
@@ -545,28 +545,28 @@ Copy 迭代、`LendingIterator` 与拥有型 `Iterator`/`Map`/`Filter`/`Drain`�
 **公开类型（Types / Resources / Packages / Enums）**
 
 - [`L15`](../../lib/std/io.zil#L15) `pub enum Error { Duplicate, Open, InvalidPath, Capacity, Allocation, Read, Write, NoProgress, InvalidResult }`
-- [`L16`](../../lib/std/io.zil#L16) `pub struct ReadResult { pub count:i64; pub eof:bool }`
-- [`L17`](../../lib/std/io.zil#L17) `pub resource File { fd:i32 }`
+- [`L16`](../../lib/std/io.zil#L16) `pub struct ReadResult { pub count: i64; pub eof: bool }`
+- [`L17`](../../lib/std/io.zil#L17) `pub struct File { fd: i32 }`
 
 **公开函数**
 
-- [`L22`](../../lib/std/io.zil#L22) `pub fn duplicate(fd:i32)->File!Error contract {result(create)}`
-- [`L28`](../../lib/std/io.zil#L28) `pub fn stdin()->File!Error contract {result(create)}`
-- [`L29`](../../lib/std/io.zil#L29) `pub fn stdout()->File!Error contract {result(create)}`
-- [`L30`](../../lib/std/io.zil#L30) `pub fn stderr()->File!Error contract {result(create)}`
-- [`L53`](../../lib/std/io.zil#L53) `pub fn open_read(path:[u8]^)->File!Error contract {result(create)}`
-- [`L60`](../../lib/std/io.zil#L60) `pub fn create_write(path:[u8]^,mode:i32)->File!Error contract {result(create)}`
-- [`L68`](../../lib/std/io.zil#L68) `pub fn empty_buffer()->[u8;64]`
-- [`L82`](../../lib/std/io.zil#L82) `pub fn read_chunk(file:File^,buffer:[u8;64]~)->ReadResult!Error`
-- [`L104`](../../lib/std/io.zil#L104) `pub fn read_to_end(file:File^,byte_limit:i64)->ByteBuffer!Error contract {result(create)}`
-- [`L168`](../../lib/std/io.zil#L168) `pub fn write_all(file:File^,source:[u8]^)->void!Error`
-- [`L172`](../../lib/std/io.zil#L172) `pub fn print(bytes:[u8]^)->void!Error`
-- [`L176`](../../lib/std/io.zil#L176) `pub fn println(bytes:[u8]^)->void!Error`
-- [`L181`](../../lib/std/io.zil#L181) `pub fn eprint(bytes:[u8]^)->void!Error`
-- [`L185`](../../lib/std/io.zil#L185) `pub fn eprintln(bytes:[u8]^)->void!Error`
-- [`L190`](../../lib/std/io.zil#L190) `pub fn print_i64(value:i64)->void!Error`
-- [`L211`](../../lib/std/io.zil#L211) `pub fn println_i64(value:i64)->void!Error`
-- [`L219`](../../lib/std/io.zil#L219) `pub fn write_chunk(file:File^,buffer:[u8;64]^,count:i64)->i64!Error`
+- [`L22`](../../lib/std/io.zil#L22) `pub fn duplicate(fd: i32) -> File!Error`
+- [`L28`](../../lib/std/io.zil#L28) `pub fn stdin() -> File!Error`
+- [`L29`](../../lib/std/io.zil#L29) `pub fn stdout() -> File!Error`
+- [`L30`](../../lib/std/io.zil#L30) `pub fn stderr() -> File!Error`
+- [`L59`](../../lib/std/io.zil#L59) `pub fn open_read(path: [u8]^) -> File!Error`
+- [`L67`](../../lib/std/io.zil#L67) `pub fn create_write(path: [u8]^, mode: i32) -> File!Error`
+- [`L76`](../../lib/std/io.zil#L76) `pub fn empty_buffer() -> [u8; 64]`
+- [`L90`](../../lib/std/io.zil#L90) `pub fn read_chunk(file: File^, buffer: [u8; 64]~) -> ReadResult!Error`
+- [`L112`](../../lib/std/io.zil#L112) `pub fn read_to_end(file: File^, byte_limit: i64) -> Vec<u8>!Error`
+- [`L180`](../../lib/std/io.zil#L180) `pub fn write_all(file: File^, source: [u8]^) -> void!Error`
+- [`L184`](../../lib/std/io.zil#L184) `pub fn print(bytes: [u8]^) -> void!Error`
+- [`L188`](../../lib/std/io.zil#L188) `pub fn println(bytes: [u8]^) -> void!Error`
+- [`L193`](../../lib/std/io.zil#L193) `pub fn eprint(bytes: [u8]^) -> void!Error`
+- [`L197`](../../lib/std/io.zil#L197) `pub fn eprintln(bytes: [u8]^) -> void!Error`
+- [`L202`](../../lib/std/io.zil#L202) `pub fn print_i64(value: i64) -> void!Error`
+- [`L223`](../../lib/std/io.zil#L223) `pub fn println_i64(value: i64) -> void!Error`
+- [`L231`](../../lib/std/io.zil#L231) `pub fn write_chunk(file: File^, buffer: [u8; 64]^, count: i64) -> i64!Error`
 
 **Trait 实现**
 
@@ -579,23 +579,23 @@ Copy 迭代、`LendingIterator` 与拥有型 `Iterator`/`Map`/`Filter`/`Drain`�
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L5`](../../lib/std/buffered_io.zil#L5) `pub package Reader { manages file:io.File; block:[u8;64]; begin:i64; end:i64; eof:bool }`
-- [`L6`](../../lib/std/buffered_io.zil#L6) `pub package Writer { manages file:io.File; block:[u8;64]; used:i64 }`
-- [`L66`](../../lib/std/buffered_io.zil#L66) `pub package Finished { manages file:io.File }`
+- [`L5`](../../lib/std/buffered_io.zil#L5) `pub struct Reader { file: io.File; block: [u8; 64]; begin: i64; end: i64; eof: bool }`
+- [`L6`](../../lib/std/buffered_io.zil#L6) `pub struct Writer { file: io.File; block: [u8; 64]; used: i64 }`
+- [`L66`](../../lib/std/buffered_io.zil#L66) `pub struct Finished { file: io.File }`
 
 **公开函数**
 
-- [`L7`](../../lib/std/buffered_io.zil#L7) `pub fn reader(give file:io.File)->Reader`
-- [`L8`](../../lib/std/buffered_io.zil#L8) `pub fn writer(give file:io.File)->Writer`
-- [`L9`](../../lib/std/buffered_io.zil#L9) `pub fn pending(value:Writer^)->i64`
-- [`L10`](../../lib/std/buffered_io.zil#L10) `pub fn buffered(value:Reader^)->i64`
-- [`L11`](../../lib/std/buffered_io.zil#L11) `pub fn read_byte(value:Reader~)->Option<u8>!io.Error`
-- [`L26`](../../lib/std/buffered_io.zil#L26) `pub fn read(value:Reader~,output:[u8]~)->i64!io.Error`
-- [`L37`](../../lib/std/buffered_io.zil#L37) `pub fn flush(value:Writer~)->void!io.Error`
-- [`L46`](../../lib/std/buffered_io.zil#L46) `pub fn write_byte(value:Writer~,byte:u8)->void!io.Error`
-- [`L55`](../../lib/std/buffered_io.zil#L55) `pub fn write(value:Writer~,source:[u8]^)->i64!io.Error`
-- [`L67`](../../lib/std/buffered_io.zil#L67) `pub fn into_file(value:Finished)->io.File contract {result(give)}`
-- [`L68`](../../lib/std/buffered_io.zil#L68) `pub fn finish(value:Writer)->Finished!Writer`
+- [`L7`](../../lib/std/buffered_io.zil#L7) `pub fn reader(file: io.File) -> Reader`
+- [`L8`](../../lib/std/buffered_io.zil#L8) `pub fn writer(file: io.File) -> Writer`
+- [`L9`](../../lib/std/buffered_io.zil#L9) `pub fn pending(value: Writer^) -> i64`
+- [`L10`](../../lib/std/buffered_io.zil#L10) `pub fn buffered(value: Reader^) -> i64`
+- [`L11`](../../lib/std/buffered_io.zil#L11) `pub fn read_byte(value: Reader~) -> Option<u8>!io.Error`
+- [`L26`](../../lib/std/buffered_io.zil#L26) `pub fn read(value: Reader~, output: [u8]~) -> i64!io.Error`
+- [`L37`](../../lib/std/buffered_io.zil#L37) `pub fn flush(value: Writer~) -> void!io.Error`
+- [`L46`](../../lib/std/buffered_io.zil#L46) `pub fn write_byte(value: Writer~, byte: u8) -> void!io.Error`
+- [`L55`](../../lib/std/buffered_io.zil#L55) `pub fn write(value: Writer~, source: [u8]^) -> i64!io.Error`
+- [`L67`](../../lib/std/buffered_io.zil#L67) `pub fn into_file(value: Finished) -> io.File`
+- [`L68`](../../lib/std/buffered_io.zil#L68) `pub fn finish(value: Writer) -> Finished!Writer`
 
 <a id="std-fs"></a>
 ### `std.fs`
@@ -604,28 +604,28 @@ Copy 迭代、`LendingIterator` 与拥有型 `Iterator`/`Map`/`Filter`/`Drain`�
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L25`](../../lib/std/fs.zil#L25) `pub enum RemoveError { InvalidPath, Allocation, InvalidResult, Remove }`
-- [`L26`](../../lib/std/fs.zil#L26) `pub struct Metadata { pub size:i64; pub is_dir:bool; pub is_file:bool }`
+- [`L24`](../../lib/std/fs.zil#L24) `pub enum RemoveError { InvalidPath, Allocation, InvalidResult, Remove }`
+- [`L25`](../../lib/std/fs.zil#L25) `pub struct Metadata { pub size: i64; pub is_dir: bool; pub is_file: bool }`
 
 **公开函数**
 
-- [`L110`](../../lib/std/fs.zil#L110) `pub fn read_to_bytes(path:[u8]^)->ByteBuffer!io.Error contract {result(create)}`
-- [`L116`](../../lib/std/fs.zil#L116) `pub fn write_bytes(path:[u8]^,data:[u8]^)->void!io.Error`
-- [`L122`](../../lib/std/fs.zil#L122) `pub fn exists(path:[u8]^)->bool`
-- [`L134`](../../lib/std/fs.zil#L134) `pub fn remove_file(path:[u8]^)->void!RemoveError`
-- [`L144`](../../lib/std/fs.zil#L144) `pub fn metadata(path:[u8]^)->Metadata!io.Error`
-- [`L161`](../../lib/std/fs.zil#L161) `pub fn is_dir(path:[u8]^)->bool`
-- [`L169`](../../lib/std/fs.zil#L169) `pub fn is_file(path:[u8]^)->bool`
-- [`L177`](../../lib/std/fs.zil#L177) `pub fn file_size(path:[u8]^)->i64!io.Error`
-- [`L183`](../../lib/std/fs.zil#L183) `pub fn mkdir(path:[u8]^)->void!io.Error`
-- [`L194`](../../lib/std/fs.zil#L194) `pub fn mkdir_all(path:[u8]^)->void!io.Error`
-- [`L229`](../../lib/std/fs.zil#L229) `pub fn remove_dir(path:[u8]^)->void!io.Error`
-- [`L238`](../../lib/std/fs.zil#L238) `pub fn rename(from:[u8]^,to:[u8]^)->void!io.Error`
-- [`L249`](../../lib/std/fs.zil#L249) `pub fn read_dir(path:[u8]^)->Store<Managed<ByteBuffer>>!io.Error contract {result(create)}`
+- [`L142`](../../lib/std/fs.zil#L142) `pub fn read_to_bytes(path: [u8]^) -> Vec<u8>!io.Error`
+- [`L148`](../../lib/std/fs.zil#L148) `pub fn write_bytes(path: [u8]^, data: [u8]^) -> void!io.Error`
+- [`L154`](../../lib/std/fs.zil#L154) `pub fn exists(path: [u8]^) -> bool`
+- [`L167`](../../lib/std/fs.zil#L167) `pub fn remove_file(path: [u8]^) -> void!RemoveError`
+- [`L178`](../../lib/std/fs.zil#L178) `pub fn metadata(path: [u8]^) -> Metadata!io.Error`
+- [`L196`](../../lib/std/fs.zil#L196) `pub fn is_dir(path: [u8]^) -> bool`
+- [`L204`](../../lib/std/fs.zil#L204) `pub fn is_file(path: [u8]^) -> bool`
+- [`L212`](../../lib/std/fs.zil#L212) `pub fn file_size(path: [u8]^) -> i64!io.Error`
+- [`L218`](../../lib/std/fs.zil#L218) `pub fn mkdir(path: [u8]^) -> void!io.Error`
+- [`L230`](../../lib/std/fs.zil#L230) `pub fn mkdir_all(path: [u8]^) -> void!io.Error`
+- [`L266`](../../lib/std/fs.zil#L266) `pub fn remove_dir(path: [u8]^) -> void!io.Error`
+- [`L276`](../../lib/std/fs.zil#L276) `pub fn rename(from: [u8]^, to: [u8]^) -> void!io.Error`
+- [`L289`](../../lib/std/fs.zil#L289) `pub fn read_dir(path: [u8]^) -> Vec<Vec<u8>>!io.Error`
 
 **Trait 实现**
 
-- [`L29`](../../lib/std/fs.zil#L29) `impl Drop for DirStream`
+- [`L28`](../../lib/std/fs.zil#L28) `impl Drop for DirStream`
 
 <a id="std-path"></a>
 ### `std.path`
@@ -634,11 +634,11 @@ Copy 迭代、`LendingIterator` 与拥有型 `Iterator`/`Map`/`Filter`/`Drain`�
 
 **公开函数**
 
-- [`L24`](../../lib/std/path.zil#L24) `pub fn join(base:[u8]^,child:[u8]^)->ByteBuffer!io.Error contract {result(create)}`
-- [`L55`](../../lib/std/path.zil#L55) `pub fn file_name(path:[u8]^)->[u8]^`
-- [`L65`](../../lib/std/path.zil#L65) `pub fn parent(path:[u8]^)->[u8]^`
-- [`L79`](../../lib/std/path.zil#L79) `pub fn extension(path:[u8]^)->[u8]^`
-- [`L94`](../../lib/std/path.zil#L94) `pub fn normalize(path:[u8]^)->ByteBuffer!io.Error contract {result(create)}`
+- [`L41`](../../lib/std/path.zil#L41) `pub fn join(base: [u8]^, child: [u8]^) -> Vec<u8>!io.Error`
+- [`L81`](../../lib/std/path.zil#L81) `pub fn file_name(path: [u8]^) -> [u8]^`
+- [`L91`](../../lib/std/path.zil#L91) `pub fn parent(path: [u8]^) -> [u8]^`
+- [`L105`](../../lib/std/path.zil#L105) `pub fn extension(path: [u8]^) -> [u8]^`
+- [`L120`](../../lib/std/path.zil#L120) `pub fn normalize(path: [u8]^) -> Vec<u8>!io.Error`
 
 <a id="std-env"></a>
 ### `std.env`
@@ -647,12 +647,12 @@ Copy 迭代、`LendingIterator` 与拥有型 `Iterator`/`Map`/`Filter`/`Drain`�
 
 **公开函数**
 
-- [`L73`](../../lib/std/env.zil#L73) `pub fn get(name:[u8]^)->Option<Managed<ByteBuffer>>`
-- [`L89`](../../lib/std/env.zil#L89) `pub fn arg_count()->i64`
-- [`L98`](../../lib/std/env.zil#L98) `pub fn arg(index:i64)->Option<Managed<ByteBuffer>>`
-- [`L109`](../../lib/std/env.zil#L109) `pub fn args()->Store<Managed<ByteBuffer>>!io.Error contract {result(create)}`
-- [`L137`](../../lib/std/env.zil#L137) `pub fn current_dir()->ByteBuffer!io.Error contract {result(create)}`
-- [`L167`](../../lib/std/env.zil#L167) `pub fn exit(code:i32)`
+- [`L82`](../../lib/std/env.zil#L82) `pub fn get(name: [u8]^) -> Option<Vec<u8>>`
+- [`L99`](../../lib/std/env.zil#L99) `pub fn arg_count() -> i64`
+- [`L108`](../../lib/std/env.zil#L108) `pub fn arg(index: i64) -> Option<Vec<u8>>`
+- [`L119`](../../lib/std/env.zil#L119) `pub fn args() -> Vec<Vec<u8>>!io.Error`
+- [`L147`](../../lib/std/env.zil#L147) `pub fn current_dir() -> Vec<u8>!io.Error`
+- [`L180`](../../lib/std/env.zil#L180) `pub fn exit(code: i32)`
 
 <a id="std-time"></a>
 ### `std.time`
@@ -672,25 +672,25 @@ IPv4 TCP 监听与连接（`TcpListener` / `TcpStream`）。源码：[`lib/std/n
 **公开类型（Types / Resources / Packages / Enums）**
 
 - [`L37`](../../lib/std/net.zil#L37) `pub struct Ipv4Addr { pub a: u8; pub b: u8; pub c: u8; pub d: u8 }`
-- [`L102`](../../lib/std/net.zil#L102) `pub resource TcpStream { fd: i32 }`
-- [`L301`](../../lib/std/net.zil#L301) `pub resource TcpListener { fd: i32 }`
+- [`L102`](../../lib/std/net.zil#L102) `pub struct TcpStream { fd: i32 }`
+- [`L303`](../../lib/std/net.zil#L303) `pub struct TcpListener { fd: i32 }`
 
 **方法（`impl TcpStream`，[`L180`](../../lib/std/net.zil#L180)）**
 
-- [`L181`](../../lib/std/net.zil#L181) `pub fn connect(addr: Ipv4Addr, port: i32) -> TcpStream!io.Error contract { result(create) }`
+- [`L181`](../../lib/std/net.zil#L181) `pub fn connect(addr: Ipv4Addr, port: i32) -> TcpStream!io.Error`
 - [`L201`](../../lib/std/net.zil#L201) `pub fn close(self: TcpStream~) -> void!io.Error`
 - [`L215`](../../lib/std/net.zil#L215) `pub fn read(self: TcpStream~, buf: [u8]~) -> i64!io.Error`
-- [`L219`](../../lib/std/net.zil#L219) `pub fn read_to_end(self: TcpStream~, byte_limit: i64) -> ByteBuffer!io.Error contract { result(create) }`
-- [`L269`](../../lib/std/net.zil#L269) `pub fn write(self: TcpStream~, data: [u8]^) -> i64!io.Error`
-- [`L273`](../../lib/std/net.zil#L273) `pub fn write_all(self: TcpStream~, data: [u8]^) -> void!io.Error`
-- [`L287`](../../lib/std/net.zil#L287) `pub fn shutdown_write(self: TcpStream~) -> void!io.Error`
+- [`L219`](../../lib/std/net.zil#L219) `pub fn read_to_end(self: TcpStream~, byte_limit: i64) -> Vec<u8>!io.Error`
+- [`L271`](../../lib/std/net.zil#L271) `pub fn write(self: TcpStream~, data: [u8]^) -> i64!io.Error`
+- [`L275`](../../lib/std/net.zil#L275) `pub fn write_all(self: TcpStream~, data: [u8]^) -> void!io.Error`
+- [`L289`](../../lib/std/net.zil#L289) `pub fn shutdown_write(self: TcpStream~) -> void!io.Error`
 
-**方法（`impl TcpListener`，[`L313`](../../lib/std/net.zil#L313)）**
+**方法（`impl TcpListener`，[`L315`](../../lib/std/net.zil#L315)）**
 
-- [`L314`](../../lib/std/net.zil#L314) `pub fn bind(addr: Ipv4Addr, port: i32) -> TcpListener!io.Error contract { result(create) }`
-- [`L348`](../../lib/std/net.zil#L348) `pub fn local_port(self: TcpListener^) -> i32!io.Error`
-- [`L362`](../../lib/std/net.zil#L362) `pub fn accept(self: TcpListener^) -> TcpStream!io.Error contract { result(create) }`
-- [`L386`](../../lib/std/net.zil#L386) `pub fn close(self: TcpListener~) -> void!io.Error`
+- [`L316`](../../lib/std/net.zil#L316) `pub fn bind(addr: Ipv4Addr, port: i32) -> TcpListener!io.Error`
+- [`L350`](../../lib/std/net.zil#L350) `pub fn local_port(self: TcpListener^) -> i32!io.Error`
+- [`L364`](../../lib/std/net.zil#L364) `pub fn accept(self: TcpListener^) -> TcpStream!io.Error`
+- [`L388`](../../lib/std/net.zil#L388) `pub fn close(self: TcpListener~) -> void!io.Error`
 
 **公开函数**
 
@@ -700,7 +700,7 @@ IPv4 TCP 监听与连接（`TcpListener` / `TcpStream`）。源码：[`lib/std/n
 **Trait 实现**
 
 - [`L106`](../../lib/std/net.zil#L106) `impl Drop for TcpStream`
-- [`L305`](../../lib/std/net.zil#L305) `impl Drop for TcpListener`
+- [`L307`](../../lib/std/net.zil#L307) `impl Drop for TcpListener`
 
 ## 界面与图形基础（UI Foundations）
 
@@ -769,12 +769,12 @@ Windows 平台命令行与环境适配。源码：[`lib/std/windows/env.zil`](..
 
 **公开函数**
 
-- [`L152`](../../lib/std/windows/env.zil#L152) `pub fn get(name: [u8]^) -> Option<Managed<ByteBuffer>>`
-- [`L167`](../../lib/std/windows/env.zil#L167) `pub fn current_dir() -> ByteBuffer!io.Error contract { result(create) }`
-- [`L299`](../../lib/std/windows/env.zil#L299) `pub fn args() -> Store<Managed<ByteBuffer>>!io.Error contract { result(create) }`
-- [`L305`](../../lib/std/windows/env.zil#L305) `pub fn arg_count() -> i64`
-- [`L313`](../../lib/std/windows/env.zil#L313) `pub fn arg(index: i64) -> Option<Managed<ByteBuffer>>`
-- [`L335`](../../lib/std/windows/env.zil#L335) `pub fn exit(code: i32)`
+- [`L194`](../../lib/std/windows/env.zil#L194) `pub fn get(name: [u8]^) -> Option<Vec<u8>>`
+- [`L209`](../../lib/std/windows/env.zil#L209) `pub fn current_dir() -> Vec<u8>!io.Error`
+- [`L335`](../../lib/std/windows/env.zil#L335) `pub fn args() -> Vec<Vec<u8>>!io.Error`
+- [`L341`](../../lib/std/windows/env.zil#L341) `pub fn arg_count() -> i64`
+- [`L349`](../../lib/std/windows/env.zil#L349) `pub fn arg(index: i64) -> Option<Vec<u8>>`
+- [`L374`](../../lib/std/windows/env.zil#L374) `pub fn exit(code: i32)`
 
 <a id="std-windows-float"></a>
 ### `std.windows.float`
@@ -788,10 +788,10 @@ Windows 平台浮点文本解析与格式化适配。源码：[`lib/std/windows/
 
 **公开函数**
 
-- [`L102`](../../lib/std/windows/float.zil#L102) `pub fn parse_f64(source: [u8]^) -> f64!Error`
-- [`L125`](../../lib/std/windows/float.zil#L125) `pub fn parse_f32(source: [u8]^) -> f32!Error`
-- [`L148`](../../lib/std/windows/float.zil#L148) `pub fn format_f64(value: f64) -> Decimal!Error`
-- [`L159`](../../lib/std/windows/float.zil#L159) `pub fn format_f32(value: f32) -> Decimal!Error`
+- [`L108`](../../lib/std/windows/float.zil#L108) `pub fn parse_f64(source: [u8]^) -> f64!Error`
+- [`L132`](../../lib/std/windows/float.zil#L132) `pub fn parse_f32(source: [u8]^) -> f32!Error`
+- [`L156`](../../lib/std/windows/float.zil#L156) `pub fn format_f64(value: f64) -> Decimal!Error`
+- [`L167`](../../lib/std/windows/float.zil#L167) `pub fn format_f32(value: f32) -> Decimal!Error`
 
 **Trait 实现**
 
@@ -805,28 +805,28 @@ Windows Win32 Unicode (`*W`) 文件系统适配。源码：[`lib/std/windows/fs.
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L39`](../../lib/std/windows/fs.zil#L39) `pub enum RemoveError { InvalidPath, Allocation, InvalidResult, Remove }`
-- [`L40`](../../lib/std/windows/fs.zil#L40) `pub struct Metadata { pub size: i64; pub is_dir: bool; pub is_file: bool }`
+- [`L38`](../../lib/std/windows/fs.zil#L38) `pub enum RemoveError { InvalidPath, Allocation, InvalidResult, Remove }`
+- [`L39`](../../lib/std/windows/fs.zil#L39) `pub struct Metadata { pub size: i64; pub is_dir: bool; pub is_file: bool }`
 
 **公开函数**
 
-- [`L212`](../../lib/std/windows/fs.zil#L212) `pub fn read_to_bytes(path: [u8]^) -> ByteBuffer!io.Error contract { result(create) }`
-- [`L218`](../../lib/std/windows/fs.zil#L218) `pub fn write_bytes(path: [u8]^, data: [u8]^) -> void!io.Error`
-- [`L224`](../../lib/std/windows/fs.zil#L224) `pub fn exists(path: [u8]^) -> bool`
-- [`L237`](../../lib/std/windows/fs.zil#L237) `pub fn remove_file(path: [u8]^) -> void!RemoveError`
-- [`L246`](../../lib/std/windows/fs.zil#L246) `pub fn metadata(path: [u8]^) -> Metadata!io.Error`
-- [`L271`](../../lib/std/windows/fs.zil#L271) `pub fn is_dir(path: [u8]^) -> bool`
-- [`L279`](../../lib/std/windows/fs.zil#L279) `pub fn is_file(path: [u8]^) -> bool`
-- [`L287`](../../lib/std/windows/fs.zil#L287) `pub fn file_size(path: [u8]^) -> i64!io.Error`
-- [`L293`](../../lib/std/windows/fs.zil#L293) `pub fn mkdir(path: [u8]^) -> void!io.Error`
-- [`L303`](../../lib/std/windows/fs.zil#L303) `pub fn mkdir_all(path: [u8]^) -> void!io.Error`
-- [`L337`](../../lib/std/windows/fs.zil#L337) `pub fn remove_dir(path: [u8]^) -> void!io.Error`
-- [`L346`](../../lib/std/windows/fs.zil#L346) `pub fn rename(from: [u8]^, to: [u8]^) -> void!io.Error`
-- [`L357`](../../lib/std/windows/fs.zil#L357) `pub fn read_dir(path: [u8]^) -> Store<Managed<ByteBuffer>>!io.Error contract { result(create) }`
+- [`L244`](../../lib/std/windows/fs.zil#L244) `pub fn read_to_bytes(path: [u8]^) -> Vec<u8>!io.Error`
+- [`L250`](../../lib/std/windows/fs.zil#L250) `pub fn write_bytes(path: [u8]^, data: [u8]^) -> void!io.Error`
+- [`L256`](../../lib/std/windows/fs.zil#L256) `pub fn exists(path: [u8]^) -> bool`
+- [`L270`](../../lib/std/windows/fs.zil#L270) `pub fn remove_file(path: [u8]^) -> void!RemoveError`
+- [`L280`](../../lib/std/windows/fs.zil#L280) `pub fn metadata(path: [u8]^) -> Metadata!io.Error`
+- [`L306`](../../lib/std/windows/fs.zil#L306) `pub fn is_dir(path: [u8]^) -> bool`
+- [`L314`](../../lib/std/windows/fs.zil#L314) `pub fn is_file(path: [u8]^) -> bool`
+- [`L322`](../../lib/std/windows/fs.zil#L322) `pub fn file_size(path: [u8]^) -> i64!io.Error`
+- [`L328`](../../lib/std/windows/fs.zil#L328) `pub fn mkdir(path: [u8]^) -> void!io.Error`
+- [`L339`](../../lib/std/windows/fs.zil#L339) `pub fn mkdir_all(path: [u8]^) -> void!io.Error`
+- [`L374`](../../lib/std/windows/fs.zil#L374) `pub fn remove_dir(path: [u8]^) -> void!io.Error`
+- [`L384`](../../lib/std/windows/fs.zil#L384) `pub fn rename(from: [u8]^, to: [u8]^) -> void!io.Error`
+- [`L397`](../../lib/std/windows/fs.zil#L397) `pub fn read_dir(path: [u8]^) -> Vec<Vec<u8>>!io.Error`
 
 **Trait 实现**
 
-- [`L43`](../../lib/std/windows/fs.zil#L43) `impl Drop for FindHandle`
+- [`L42`](../../lib/std/windows/fs.zil#L42) `impl Drop for FindHandle`
 
 <a id="std-windows-io"></a>
 ### `std.windows.io`
@@ -837,27 +837,27 @@ Windows 平台基础 I/O 与错误适配。源码：[`lib/std/windows/io.zil`](.
 
 - [`L18`](../../lib/std/windows/io.zil#L18) `pub enum Error { Duplicate, Open, InvalidPath, Capacity, Allocation, Read, Write, NoProgress, InvalidResult }`
 - [`L19`](../../lib/std/windows/io.zil#L19) `pub struct ReadResult { pub count: i64; pub eof: bool }`
-- [`L20`](../../lib/std/windows/io.zil#L20) `pub resource File { fd: i32 }`
+- [`L20`](../../lib/std/windows/io.zil#L20) `pub struct File { fd: i32 }`
 
 **公开函数**
 
-- [`L25`](../../lib/std/windows/io.zil#L25) `pub fn duplicate(fd: i32) -> File!Error contract { result(create) }`
-- [`L33`](../../lib/std/windows/io.zil#L33) `pub fn stdin() -> File!Error contract { result(create) }`
-- [`L34`](../../lib/std/windows/io.zil#L34) `pub fn stdout() -> File!Error contract { result(create) }`
-- [`L35`](../../lib/std/windows/io.zil#L35) `pub fn stderr() -> File!Error contract { result(create) }`
-- [`L67`](../../lib/std/windows/io.zil#L67) `pub fn open_read(path: [u8]^) -> File!Error contract { result(create) }`
-- [`L78`](../../lib/std/windows/io.zil#L78) `pub fn create_write(path: [u8]^, _mode: i32) -> File!Error contract { result(create) }`
-- [`L89`](../../lib/std/windows/io.zil#L89) `pub fn empty_buffer() -> [u8; 64]`
-- [`L102`](../../lib/std/windows/io.zil#L102) `pub fn read_chunk(file: File^, buffer: [u8; 64]~) -> ReadResult!Error`
-- [`L122`](../../lib/std/windows/io.zil#L122) `pub fn read_to_end(file: File^, byte_limit: i64) -> ByteBuffer!Error contract { result(create) }`
-- [`L188`](../../lib/std/windows/io.zil#L188) `pub fn write_all(file: File^, source: [u8]^) -> void!Error`
-- [`L192`](../../lib/std/windows/io.zil#L192) `pub fn print(bytes: [u8]^) -> void!Error`
-- [`L196`](../../lib/std/windows/io.zil#L196) `pub fn println(bytes: [u8]^) -> void!Error`
-- [`L201`](../../lib/std/windows/io.zil#L201) `pub fn eprint(bytes: [u8]^) -> void!Error`
-- [`L205`](../../lib/std/windows/io.zil#L205) `pub fn eprintln(bytes: [u8]^) -> void!Error`
-- [`L210`](../../lib/std/windows/io.zil#L210) `pub fn print_i64(value: i64) -> void!Error`
-- [`L231`](../../lib/std/windows/io.zil#L231) `pub fn println_i64(value: i64) -> void!Error`
-- [`L236`](../../lib/std/windows/io.zil#L236) `pub fn write_chunk(file: File^, buffer: [u8; 64]^, count: i64) -> i64!Error`
+- [`L25`](../../lib/std/windows/io.zil#L25) `pub fn duplicate(fd: i32) -> File!Error`
+- [`L33`](../../lib/std/windows/io.zil#L33) `pub fn stdin() -> File!Error`
+- [`L34`](../../lib/std/windows/io.zil#L34) `pub fn stdout() -> File!Error`
+- [`L35`](../../lib/std/windows/io.zil#L35) `pub fn stderr() -> File!Error`
+- [`L73`](../../lib/std/windows/io.zil#L73) `pub fn open_read(path: [u8]^) -> File!Error`
+- [`L85`](../../lib/std/windows/io.zil#L85) `pub fn create_write(path: [u8]^, _mode: i32) -> File!Error`
+- [`L97`](../../lib/std/windows/io.zil#L97) `pub fn empty_buffer() -> [u8; 64]`
+- [`L110`](../../lib/std/windows/io.zil#L110) `pub fn read_chunk(file: File^, buffer: [u8; 64]~) -> ReadResult!Error`
+- [`L130`](../../lib/std/windows/io.zil#L130) `pub fn read_to_end(file: File^, byte_limit: i64) -> Vec<u8>!Error`
+- [`L200`](../../lib/std/windows/io.zil#L200) `pub fn write_all(file: File^, source: [u8]^) -> void!Error`
+- [`L204`](../../lib/std/windows/io.zil#L204) `pub fn print(bytes: [u8]^) -> void!Error`
+- [`L208`](../../lib/std/windows/io.zil#L208) `pub fn println(bytes: [u8]^) -> void!Error`
+- [`L213`](../../lib/std/windows/io.zil#L213) `pub fn eprint(bytes: [u8]^) -> void!Error`
+- [`L217`](../../lib/std/windows/io.zil#L217) `pub fn eprintln(bytes: [u8]^) -> void!Error`
+- [`L222`](../../lib/std/windows/io.zil#L222) `pub fn print_i64(value: i64) -> void!Error`
+- [`L243`](../../lib/std/windows/io.zil#L243) `pub fn println_i64(value: i64) -> void!Error`
+- [`L248`](../../lib/std/windows/io.zil#L248) `pub fn write_chunk(file: File^, buffer: [u8; 64]^, count: i64) -> i64!Error`
 
 **Trait 实现**
 
@@ -871,25 +871,25 @@ Windows Winsock2 TCP 网络适配。源码：[`lib/std/windows/net.zil`](../../l
 **公开类型（Types / Resources / Packages / Enums）**
 
 - [`L53`](../../lib/std/windows/net.zil#L53) `pub struct Ipv4Addr { pub a: u8; pub b: u8; pub c: u8; pub d: u8 }`
-- [`L145`](../../lib/std/windows/net.zil#L145) `pub resource TcpStream { sock: i64; wsa_active: bool }`
-- [`L365`](../../lib/std/windows/net.zil#L365) `pub resource TcpListener { sock: i64; wsa_active: bool }`
+- [`L145`](../../lib/std/windows/net.zil#L145) `pub struct TcpStream { sock: i64; wsa_active: bool }`
+- [`L367`](../../lib/std/windows/net.zil#L367) `pub struct TcpListener { sock: i64; wsa_active: bool }`
 
 **方法（`impl TcpStream`，[`L234`](../../lib/std/windows/net.zil#L234)）**
 
-- [`L235`](../../lib/std/windows/net.zil#L235) `pub fn connect(addr: Ipv4Addr, port: i32) -> TcpStream!io.Error contract { result(create) }`
+- [`L235`](../../lib/std/windows/net.zil#L235) `pub fn connect(addr: Ipv4Addr, port: i32) -> TcpStream!io.Error`
 - [`L258`](../../lib/std/windows/net.zil#L258) `pub fn close(self: TcpStream~) -> void!io.Error`
 - [`L279`](../../lib/std/windows/net.zil#L279) `pub fn read(self: TcpStream~, buf: [u8]~) -> i64!io.Error`
-- [`L283`](../../lib/std/windows/net.zil#L283) `pub fn read_to_end(self: TcpStream~, byte_limit: i64) -> ByteBuffer!io.Error contract { result(create) }`
-- [`L333`](../../lib/std/windows/net.zil#L333) `pub fn write(self: TcpStream~, data: [u8]^) -> i64!io.Error`
-- [`L337`](../../lib/std/windows/net.zil#L337) `pub fn write_all(self: TcpStream~, data: [u8]^) -> void!io.Error`
-- [`L351`](../../lib/std/windows/net.zil#L351) `pub fn shutdown_write(self: TcpStream~) -> void!io.Error`
+- [`L283`](../../lib/std/windows/net.zil#L283) `pub fn read_to_end(self: TcpStream~, byte_limit: i64) -> Vec<u8>!io.Error`
+- [`L335`](../../lib/std/windows/net.zil#L335) `pub fn write(self: TcpStream~, data: [u8]^) -> i64!io.Error`
+- [`L339`](../../lib/std/windows/net.zil#L339) `pub fn write_all(self: TcpStream~, data: [u8]^) -> void!io.Error`
+- [`L353`](../../lib/std/windows/net.zil#L353) `pub fn shutdown_write(self: TcpStream~) -> void!io.Error`
 
-**方法（`impl TcpListener`，[`L381`](../../lib/std/windows/net.zil#L381)）**
+**方法（`impl TcpListener`，[`L383`](../../lib/std/windows/net.zil#L383)）**
 
-- [`L382`](../../lib/std/windows/net.zil#L382) `pub fn bind(addr: Ipv4Addr, port: i32) -> TcpListener!io.Error contract { result(create) }`
-- [`L421`](../../lib/std/windows/net.zil#L421) `pub fn local_port(self: TcpListener^) -> i32!io.Error`
-- [`L435`](../../lib/std/windows/net.zil#L435) `pub fn accept(self: TcpListener^) -> TcpStream!io.Error contract { result(create) }`
-- [`L467`](../../lib/std/windows/net.zil#L467) `pub fn close(self: TcpListener~) -> void!io.Error`
+- [`L384`](../../lib/std/windows/net.zil#L384) `pub fn bind(addr: Ipv4Addr, port: i32) -> TcpListener!io.Error`
+- [`L423`](../../lib/std/windows/net.zil#L423) `pub fn local_port(self: TcpListener^) -> i32!io.Error`
+- [`L437`](../../lib/std/windows/net.zil#L437) `pub fn accept(self: TcpListener^) -> TcpStream!io.Error`
+- [`L469`](../../lib/std/windows/net.zil#L469) `pub fn close(self: TcpListener~) -> void!io.Error`
 
 **公开函数**
 
@@ -899,7 +899,7 @@ Windows Winsock2 TCP 网络适配。源码：[`lib/std/windows/net.zil`](../../l
 **Trait 实现**
 
 - [`L150`](../../lib/std/windows/net.zil#L150) `impl Drop for TcpStream`
-- [`L370`](../../lib/std/windows/net.zil#L370) `impl Drop for TcpListener`
+- [`L372`](../../lib/std/windows/net.zil#L372) `impl Drop for TcpListener`
 
 <a id="std-windows-path"></a>
 ### `std.windows.path`
@@ -908,11 +908,11 @@ Windows 路径分隔符与前缀处理。源码：[`lib/std/windows/path.zil`](.
 
 **公开函数**
 
-- [`L50`](../../lib/std/windows/path.zil#L50) `pub fn join(base: [u8]^, child: [u8]^) -> ByteBuffer!io.Error contract { result(create) }`
-- [`L82`](../../lib/std/windows/path.zil#L82) `pub fn file_name(path: [u8]^) -> [u8]^`
-- [`L94`](../../lib/std/windows/path.zil#L94) `pub fn parent(path: [u8]^) -> [u8]^`
-- [`L115`](../../lib/std/windows/path.zil#L115) `pub fn extension(path: [u8]^) -> [u8]^`
-- [`L131`](../../lib/std/windows/path.zil#L131) `pub fn normalize(path: [u8]^) -> ByteBuffer!io.Error contract { result(create) }`
+- [`L67`](../../lib/std/windows/path.zil#L67) `pub fn join(base: [u8]^, child: [u8]^) -> Vec<u8>!io.Error`
+- [`L108`](../../lib/std/windows/path.zil#L108) `pub fn file_name(path: [u8]^) -> [u8]^`
+- [`L120`](../../lib/std/windows/path.zil#L120) `pub fn parent(path: [u8]^) -> [u8]^`
+- [`L141`](../../lib/std/windows/path.zil#L141) `pub fn extension(path: [u8]^) -> [u8]^`
+- [`L157`](../../lib/std/windows/path.zil#L157) `pub fn normalize(path: [u8]^) -> Vec<u8>!io.Error`
 
 <a id="std-windows-time"></a>
 ### `std.windows.time`

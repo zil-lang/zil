@@ -21,7 +21,7 @@ fn main()->i32 {
     match io.create_write(path,384) {
         .err(_)=>{return 8},
         .ok(file)=>{
-            var writer=buffered_io.writer(give file)
+            var writer=buffered_io.writer(file)
             var at:i64=0
             while at<200 {match buffered_io.write_byte(writer~,u8(at%127)){.err(_)=>{return 9},.ok(_)=>{}};at+=1}
             match buffered_io.finish(writer){.err(_)=>{return 10},.ok(file)=>{}}
@@ -30,7 +30,7 @@ fn main()->i32 {
     match io.open_read(path) {
         .err(_)=>{return 11},
         .ok(file)=>{
-            var reader=buffered_io.reader(give file)
+            var reader=buffered_io.reader(file)
             var at:i64=0
             while at<200 {match buffered_io.read_byte(reader~){.err(_)=>{return 12},.ok(byte)=>{match byte{Option.None()=>{return 13},Option.Some(value)=>{if value!=u8(at%127){return 14}}}}};at+=1}
             match buffered_io.read_byte(reader~){.err(_)=>{return 15},.ok(byte)=>{match byte{Option.None()=>{},Option.Some(_)=>{return 16}}}}

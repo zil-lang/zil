@@ -15,18 +15,16 @@ enum CliError {
     Csv(parser.CsvError),
 }
 
-fn require_arg(index: i64) -> Managed<ByteBuffer>!CliError {
+fn require_arg(index: i64) -> Vec<u8>!CliError {
     match env.arg(index) {
         Option.Some(v) => { return v },
         Option.None() => { return CliError.BadArgs }
     }
 }
 
-fn read_input_bytes(path: [u8]^) -> ByteBuffer!parser.CsvError
-    contract { result(create) }
-{
+fn read_input_bytes(path: [u8]^) -> Vec<u8>!parser.CsvError {
     match fs.read_to_bytes(path) {
-        .ok(b) => { return give b },
+        .ok(b) => { return b },
         .err(_) => { return parser.CsvError.Io }
     }
 }
@@ -80,7 +78,7 @@ fn print_summary(summary: agg.NumericSummary) -> void!parser.CsvError {
 
 fn load_table(path: [u8]^, byte_limit: i64) -> parser.CsvTable!parser.CsvError {
     let raw = read_input_bytes(path)!
-    return parser.parse_csv(bytes_view(raw), byte_limit)
+    return parser.parse_csv(raw.as_slice(), byte_limit)
 }
 
 fn run_normalize(in_path: [u8]^, out_path: [u8]^, byte_limit: i64) -> void!parser.CsvError {
@@ -133,8 +131,8 @@ fn run_cli() -> void!CliError {
     }
     let cmd_arg = require_arg(1)!
     let in_arg = require_arg(2)!
-    let cmd = bytes_view(cmd_arg)
-    let in_path = bytes_view(in_arg)
+    let cmd = cmd_arg.as_slice()
+    let in_path = in_arg.as_slice()
     let byte_limit: i64 = 16777216
 
     if parser.bytes_eq(cmd, "normalize") {
@@ -142,7 +140,7 @@ fn run_cli() -> void!CliError {
             return CliError.BadArgs
         }
         let out_arg = require_arg(3)!
-        match run_normalize(in_path, bytes_view(out_arg), byte_limit) {
+        match run_normalize(in_path, out_arg.as_slice(), byte_limit) {
             .ok(_) => { return () },
             .err(e) => { return CliError.Csv(e) }
         }
@@ -153,7 +151,7 @@ fn run_cli() -> void!CliError {
             return CliError.BadArgs
         }
         let col_arg = require_arg(3)!
-        match run_agg(in_path, bytes_view(col_arg), byte_limit) {
+        match run_agg(in_path, col_arg.as_slice(), byte_limit) {
             .ok(_) => { return () },
             .err(e) => { return CliError.Csv(e) }
         }
@@ -170,11 +168,11 @@ fn run_cli() -> void!CliError {
             let out_arg = require_arg(6)!
             match run_filter_agg(
                 in_path,
-                bytes_view(filter_col_arg),
-                bytes_view(filter_val_arg),
-                bytes_view(agg_col_arg),
+                filter_col_arg.as_slice(),
+                filter_val_arg.as_slice(),
+                agg_col_arg.as_slice(),
                 true,
-                bytes_view(out_arg),
+                out_arg.as_slice(),
                 byte_limit,
             ) {
                 .ok(_) => { return () },
@@ -183,9 +181,9 @@ fn run_cli() -> void!CliError {
         }
         match run_filter_agg(
             in_path,
-            bytes_view(filter_col_arg),
-            bytes_view(filter_val_arg),
-            bytes_view(agg_col_arg),
+            filter_col_arg.as_slice(),
+            filter_val_arg.as_slice(),
+            agg_col_arg.as_slice(),
             false,
             "",
             byte_limit,

@@ -70,74 +70,79 @@ fn out_println_i64(n: i64) -> void!AppError {
     }
 }
 
-fn require_arg(index: i64) -> Managed<ByteBuffer>!AppError {
+fn require_arg(index: i64) -> Vec<u8>!AppError {
     match env.arg(index) {
         Option.Some(v) => { return v },
         Option.None() => { return AppError.BadArgs }
     }
 }
 
-fn remove_entry(names: Store<Managed<ByteBuffer>>, index: i64) -> Managed<ByteBuffer>!AppError {
-    match store.remove::<Managed<ByteBuffer>>(names, index) {
-        .ok(v) => { return v },
-        .err(_) => { return AppError.Allocation }
-    }
-}
-
-fn sort_names(give names: Store<Managed<ByteBuffer>>) -> Store<Managed<ByteBuffer>>!AppError
-    contract { result(create) }
-{
-    let sorted: Store<Managed<ByteBuffer>> = store_new()
-    let total = store_len(names)
+fn sort_names(input: Vec<Vec<u8>>) -> Vec<Vec<u8>>!AppError {
+    var names = input
+    var sorted: Vec<Vec<u8>> = Vec.new()
+    let total = names.len()
     if total > 0 {
-        if !store_reserve(sorted, total) {
+        if !sorted.reserve(total) {
             return AppError.Allocation
         }
     }
-    while store_len(names) > 0 {
+    while names.len() > 0 {
         var best: i64 = 0
         var idx: i64 = 1
-        let remaining = store_len(names)
+        let remaining = names.len()
         while idx < remaining {
-            let candidate = store_at(names, idx)
-            let current = store_at(names, best)
-            if bytes_less(bytes_view(candidate), bytes_view(current)) {
+            let candidate = names.at(idx)
+            let current = names.at(best)
+            if bytes_less(candidate.as_slice(), current.as_slice()) {
                 best = idx
             }
             idx += 1
         }
-        let chosen = remove_entry(names, best)!
-        match store_push(sorted, chosen) {
-            .ok(_) => {},
-            .err(_) => { return AppError.Allocation }
+        var rest: Vec<Vec<u8>> = Vec.new()
+        var pops = remaining - 1 - best
+        while pops > 0 {
+            match names.pop() {
+                Option.Some(v) => { rest.push(v) },
+                Option.None() => { return AppError.Allocation }
+            }
+            pops -= 1
+        }
+        match names.pop() {
+            Option.Some(chosen) => {
+                match sorted.try_push(chosen) {
+                    .ok(_) => {},
+                    .err(_) => { return AppError.Allocation }
+                }
+            },
+            Option.None() => { return AppError.Allocation }
+        }
+        while rest.len() > 0 {
+            match rest.pop() {
+                Option.Some(v) => { names.push(v) },
+                Option.None() => { return AppError.Allocation }
+            }
         }
     }
-    return give sorted
+    return sorted
 }
 
-fn read_file_bytes(full_path: [u8]^) -> ByteBuffer!AppError
-    contract { result(create) }
-{
+fn read_file_bytes(full_path: [u8]^) -> Vec<u8>!AppError {
     match fs.read_to_bytes(full_path) {
-        .ok(b) => { return give b },
+        .ok(b) => { return b },
         .err(_) => { return AppError.Io }
     }
 }
 
-fn read_dir_entries(full_path: [u8]^) -> Store<Managed<ByteBuffer>>!AppError
-    contract { result(create) }
-{
+fn read_dir_entries(full_path: [u8]^) -> Vec<Vec<u8>>!AppError {
     match fs.read_dir(full_path) {
-        .ok(items) => { return give items },
+        .ok(items) => { return items },
         .err(_) => { return AppError.Io }
     }
 }
 
-fn join_paths(base: [u8]^, child: [u8]^) -> ByteBuffer!AppError
-    contract { result(create) }
-{
+fn join_paths(base: [u8]^, child: [u8]^) -> Vec<u8>!AppError {
     match path.join(base, child) {
-        .ok(p) => { return give p },
+        .ok(p) => { return p },
         .err(_) => { return AppError.Allocation }
     }
 }
@@ -198,7 +203,7 @@ fn process_file(
 ) -> void!AppError {
     let raw = read_file_bytes(full_path)!
     let byte_limit: i64 = 16777216
-    let content = decode_utf8(bytes_view(raw), byte_limit)!
+    let content = decode_utf8(raw.as_slice(), byte_limit)!
     if do_stats {
         let one = compute_stats(content^, byte_limit)!
         stats.add_file_stats(totals, one)
@@ -239,16 +244,16 @@ fn walk_path(
         return AppError.MissingPath
     }
     let raw_entries = read_dir_entries(full_path)!
-    let entries = sort_names(give raw_entries)!
+    let entries = sort_names(raw_entries)!
     var idx: i64 = 0
-    let count = store_len(entries)
+    let count = entries.len()
     while idx < count {
-        let name = store_at(entries, idx)
-        let child_full = join_paths(full_path, bytes_view(name))!
-        let child_display = join_paths(display_path, bytes_view(name))!
+        let name = entries.at(idx)
+        let child_full = join_paths(full_path, name.as_slice())!
+        let child_display = join_paths(display_path, name.as_slice())!
         walk_path(
-            bytes_view(child_full),
-            bytes_view(child_display),
+            child_full.as_slice(),
+            child_display.as_slice(),
             do_stats,
             do_search,
             query,
@@ -268,8 +273,8 @@ fn run_cli() -> void!AppError {
     }
     let mode_arg = require_arg(1)!
     let target_arg = require_arg(2)!
-    let mode = bytes_view(mode_arg)
-    let target = bytes_view(target_arg)
+    let mode = mode_arg.as_slice()
+    let target = target_arg.as_slice()
 
     let is_stats = bytes_eq(mode, "stats")
     let is_search = bytes_eq(mode, "search")
@@ -307,7 +312,7 @@ fn run_cli() -> void!AppError {
         return AppError.BadArgs
     }
     let query_arg = require_arg(3)!
-    let query = bytes_view(query_arg)
+    let query = query_arg.as_slice()
     if query.len() == 0 {
         return AppError.EmptyQuery
     }

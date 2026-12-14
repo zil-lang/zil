@@ -187,7 +187,7 @@ fn main() -> i32!io.Error {{
     if !fs.exists(path) {{ return 3 }}
 
     let read_back = fs.read_to_bytes(path)!
-    if !bytes_eq(bytes_view(read_back), payload) {{ return 4 }}
+    if !bytes_eq(read_back.as_slice(), payload) {{ return 4 }}
 
     match fs.remove_file(path) {{
         .ok(_) => {{}},
@@ -266,7 +266,7 @@ fn main() -> i32!io.Error {
     match env.get("ZIL_TEST_ENV_KEY") {
         Option.None() => { return 1 },
         Option.Some(val) => {
-            if !bytes_eq(bytes_view(val), "hello_zil") { return 2 }
+            if !bytes_eq(val.as_slice(), "hello_zil") { return 2 }
         }
     }
     match env.get("ZIL_TEST_ENV_DEFINITELY_UNSET_99999") {
@@ -282,8 +282,8 @@ fn main() -> i32!io.Error {
         Option.Some(_) => { return 6 }
     }
     let cwd = env.current_dir()!
-    if bytes_len(cwd) <= 0 { return 5 }
-    io.print(bytes_view(cwd))!
+    if cwd.len() <= 0 { return 5 }
+    io.print(cwd.as_slice())!
     return 0
 }
 "#,
@@ -596,7 +596,7 @@ fn bytes_eq(a: [u8]^, b: [u8]^) -> bool {
 fn check_arg(index: i64, expected: [u8]^) -> bool {
     match env.arg(index) {
         Option.None() => { return false },
-        Option.Some(val) => { return bytes_eq(bytes_view(val), expected) }
+        Option.Some(val) => { return bytes_eq(val.as_slice(), expected) }
     }
 }
 
@@ -608,7 +608,7 @@ fn main() -> i32!io.Error {
     match env.arg(0) {
         Option.None() => { return 2 },
         Option.Some(prog) => {
-            if bytes_len(prog) <= 0 { return 3 }
+            if prog.len() <= 0 { return 3 }
         }
     }
 
@@ -631,7 +631,7 @@ fn main() -> i32!io.Error {
     }
 
     let all = env.args()!
-    if store_len(all) != count { return 8 }
+    if all.len() != count { return 8 }
 
     if count == 1 {
         io.print("NO_EXTRA_ARGS")!
@@ -645,12 +645,12 @@ fn main() -> i32!io.Error {
     if !check_arg(4, "world") { return 13 }
     if !check_arg(5, "café") { return 14 }
 
-    // Verify Store<Managed<ByteBuffer>> elements match arg(i) and print them.
+    // Verify Vec<Vec<u8>> elements match arg(i) and print them.
     var i: i64 = 1
-    while i < store_len(all) {
+    while i < all.len() {
         if i > 1 { io.print("|")! }
-        let item = store_at(all, i)
-        io.print(bytes_view(item))!
+        let item = all.at(i)
+        io.print(item.as_slice())!
         i += 1
     }
     return 0

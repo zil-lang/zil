@@ -17,17 +17,17 @@ import std.io
 pub enum Error { Empty, Invalid, Range, Allocation, Locale, Format }
 pub struct Decimal { pub bytes: [u8; 64]; pub len: i64 }
 
-resource Errno { saved: i32 }
-impl Drop for Errno { fn drop(self: Self) { unsafe { zil_glibc_errno_exchange(.saved) } } }
-fn errno() -> Errno contract { result(create) } {
+struct Errno { saved: i32 }
+impl Drop for Errno { fn drop(self: Self~) { unsafe { zil_glibc_errno_exchange(self.saved) } } }
+fn errno() -> Errno {
     var saved: i32 = 0
     unsafe { saved = zil_glibc_errno_exchange(0) }
     return Errno { saved: saved }
 }
 
-resource Locale { handle: c_handle }
-impl Drop for Locale { fn drop(self: Self) { unsafe { _free_locale(.handle) } } }
-fn locale() -> Locale!Error contract { result(create) } {
+struct Locale { handle: c_handle }
+impl Drop for Locale { fn drop(self: Self~) { unsafe { _free_locale(self.handle) } } }
+fn locale() -> Locale!Error {
     let name = [67u8, 0u8]
     var handle = c_null()
     // LC_NUMERIC = 4 on Windows UCRT
@@ -68,17 +68,23 @@ fn validate(source: [u8]^) -> bool!Error {
     return nonzero
 }
 
-fn terminated(source: [u8]^) -> ByteBuffer!Error contract { result(create) } {
+fn terminated(source: [u8]^) -> Vec<u8>!Error {
     if source.len() == 9223372036854775807 { return Error.Allocation }
-    let bytes = bytes_new()
-    if !bytes_reserve(bytes, source.len() + 1) { return Error.Allocation }
+    var bytes: Vec<u8> = Vec.new()
+    if !bytes.reserve(source.len() + 1) { return Error.Allocation }
     var at: i64 = 0
     while at < source.len() {
-        if !bytes_push(bytes, source[at]) { return Error.Allocation }
+        match bytes.try_push(source[at]) {
+            .ok(_) => {},
+            .err(_) => { return Error.Allocation }
+        }
         at += 1
     }
-    if !bytes_push(bytes, 0u8) { return Error.Allocation }
-    return give bytes
+    match bytes.try_push(0u8) {
+        .ok(_) => {},
+        .err(_) => { return Error.Allocation }
+    }
+    return bytes
 }
 
 fn special(source: [u8]^) -> i32 {
@@ -108,12 +114,13 @@ pub fn parse_f64(source: [u8]^) -> f64!Error {
     let nonzero = validate(source)!
     let saved_errno = errno()
     let bytes = terminated(source)!
+    let view = bytes.as_slice()
     let scope = locale()!
     var value: f64 = 0.0
     var status: i32 = 0
     unsafe {
         zil_glibc_errno_exchange(0)
-        value = _strtod_l(bytes_view(bytes)[0]^, c_null(), scope.handle)
+        value = _strtod_l(view[0]^, c_null(), scope.handle)
         status = zil_glibc_errno_exchange(0)
     }
     if value > 1.7976931348623157e308 || value < -1.7976931348623157e308 || (nonzero && value == 0.0) || (status == 34 && (value == 1.7976931348623157e308 || value == -1.7976931348623157e308)) {
@@ -131,12 +138,13 @@ pub fn parse_f32(source: [u8]^) -> f32!Error {
     let nonzero = validate(source)!
     let saved_errno = errno()
     let bytes = terminated(source)!
+    let view = bytes.as_slice()
     let scope = locale()!
     var value: f32 = 0.0f32
     var status: i32 = 0
     unsafe {
         zil_glibc_errno_exchange(0)
-        value = _strtof_l(bytes_view(bytes)[0]^, c_null(), scope.handle)
+        value = _strtof_l(view[0]^, c_null(), scope.handle)
         status = zil_glibc_errno_exchange(0)
     }
     if value > 3.4028234663852886e38f32 || value < -3.4028234663852886e38f32 || (nonzero && value == 0.0f32) || (status == 34 && (value == 3.4028234663852886e38f32 || value == -3.4028234663852886e38f32)) {

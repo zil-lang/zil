@@ -2,7 +2,6 @@
 // All public APIs accept and return strict UTF-8; UTF-8 <-> UTF-16LE conversion occurs
 // uniformly at the Win32 system boundary.
 import std.io
-import std.store
 import std.utf8
 
 struct Win32FileAttrData {
@@ -39,8 +38,8 @@ extern "C" fn GetLastError() -> u32;
 pub enum RemoveError { InvalidPath, Allocation, InvalidResult, Remove }
 pub struct Metadata { pub size: i64; pub is_dir: bool; pub is_file: bool }
 
-resource FindHandle { h: i64 }
-impl Drop for FindHandle { fn drop(self: Self) { if .h != -1 { unsafe { FindClose(.h) } } } }
+struct FindHandle { h: i64 }
+impl Drop for FindHandle { fn drop(self: Self~) { if self.h != -1 { unsafe { FindClose(self.h) } } } }
 
 fn is_sep(b: u8) -> bool {
     return b == 47u8 || b == 92u8
@@ -50,110 +49,125 @@ fn is_ascii_alpha(b: u8) -> bool {
     return (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
 }
 
-fn push_u16_le_io(buf: ByteBuffer, unit: i32) -> void!io.Error {
-    if !bytes_push(buf, u8(unit % 256)) { return io.Error.InvalidResult }
-    if !bytes_push(buf, u8(unit / 256)) { return io.Error.InvalidResult }
+fn push_u16_le_io(buf: Vec<u8>~, unit: i32) -> void!io.Error {
+    match buf.try_push(u8(unit % 256)) {
+        .ok(_) => {},
+        .err(_) => { return io.Error.InvalidResult }
+    }
+    match buf.try_push(u8(unit / 256)) {
+        .ok(_) => {},
+        .err(_) => { return io.Error.InvalidResult }
+    }
     return ()
 }
 
-fn push_u16_le_rm(buf: ByteBuffer, unit: i32) -> void!RemoveError {
-    if !bytes_push(buf, u8(unit % 256)) { return RemoveError.InvalidResult }
-    if !bytes_push(buf, u8(unit / 256)) { return RemoveError.InvalidResult }
+fn push_u16_le_rm(buf: Vec<u8>~, unit: i32) -> void!RemoveError {
+    match buf.try_push(u8(unit % 256)) {
+        .ok(_) => {},
+        .err(_) => { return RemoveError.InvalidResult }
+    }
+    match buf.try_push(u8(unit / 256)) {
+        .ok(_) => {},
+        .err(_) => { return RemoveError.InvalidResult }
+    }
     return ()
 }
 
-fn remove_wpath(path: [u8]^) -> ByteBuffer!RemoveError contract { result(create) } {
+fn remove_wpath(path: [u8]^) -> Vec<u8>!RemoveError {
     if path.len() == 0 || path.len() > 4611686018427387900 { return RemoveError.InvalidPath }
-    let encoded = bytes_new()
-    if !bytes_reserve(encoded, (path.len() + 1) * 2) { return RemoveError.Allocation }
+    var encoded: Vec<u8> = Vec.new()
+    if !encoded.reserve((path.len() + 1) * 2) { return RemoveError.Allocation }
     var at: i64 = 0
     while at < path.len() {
         let s = utf8.decode(path, at)
         if s.status != 1 || s.value == 0 { return RemoveError.InvalidPath }
         if s.value < 65536 {
-            push_u16_le_rm(encoded, s.value)!
+            push_u16_le_rm(encoded~, s.value)!
         } else {
             let adj = s.value - 65536
-            push_u16_le_rm(encoded, 55296 + (adj / 1024))!
-            push_u16_le_rm(encoded, 56320 + (adj % 1024))!
+            push_u16_le_rm(encoded~, 55296 + (adj / 1024))!
+            push_u16_le_rm(encoded~, 56320 + (adj % 1024))!
         }
         at = s.next
     }
-    push_u16_le_rm(encoded, 0)!
-    return give encoded
+    push_u16_le_rm(encoded~, 0)!
+    return encoded
 }
 
-fn io_wpath(path: [u8]^) -> ByteBuffer!io.Error contract { result(create) } {
+fn io_wpath(path: [u8]^) -> Vec<u8>!io.Error {
     if path.len() == 0 || path.len() > 4611686018427387900 { return io.Error.InvalidPath }
-    let encoded = bytes_new()
-    if !bytes_reserve(encoded, (path.len() + 1) * 2) { return io.Error.Allocation }
+    var encoded: Vec<u8> = Vec.new()
+    if !encoded.reserve((path.len() + 1) * 2) { return io.Error.Allocation }
     var at: i64 = 0
     while at < path.len() {
         let s = utf8.decode(path, at)
         if s.status != 1 || s.value == 0 { return io.Error.InvalidPath }
         if s.value < 65536 {
-            push_u16_le_io(encoded, s.value)!
+            push_u16_le_io(encoded~, s.value)!
         } else {
             let adj = s.value - 65536
-            push_u16_le_io(encoded, 55296 + (adj / 1024))!
-            push_u16_le_io(encoded, 56320 + (adj % 1024))!
+            push_u16_le_io(encoded~, 55296 + (adj / 1024))!
+            push_u16_le_io(encoded~, 56320 + (adj % 1024))!
         }
         at = s.next
     }
-    push_u16_le_io(encoded, 0)!
-    return give encoded
+    push_u16_le_io(encoded~, 0)!
+    return encoded
 }
 
-fn make_search_pattern(path: [u8]^) -> ByteBuffer!io.Error contract { result(create) } {
+fn make_search_pattern(path: [u8]^) -> Vec<u8>!io.Error {
     if path.len() == 0 || path.len() > 4611686018427387898 { return io.Error.InvalidPath }
     let need_sep = !is_sep(path[path.len() - 1])
     var extra: i64 = 2
     if need_sep { extra = 3 }
-    let out = bytes_new()
-    if !bytes_reserve(out, (path.len() + extra) * 2) { return io.Error.Allocation }
+    var out: Vec<u8> = Vec.new()
+    if !out.reserve((path.len() + extra) * 2) { return io.Error.Allocation }
     var at: i64 = 0
     while at < path.len() {
         let s = utf8.decode(path, at)
         if s.status != 1 || s.value == 0 { return io.Error.InvalidPath }
         if s.value < 65536 {
-            push_u16_le_io(out, s.value)!
+            push_u16_le_io(out~, s.value)!
         } else {
             let adj = s.value - 65536
-            push_u16_le_io(out, 55296 + (adj / 1024))!
-            push_u16_le_io(out, 56320 + (adj % 1024))!
+            push_u16_le_io(out~, 55296 + (adj / 1024))!
+            push_u16_le_io(out~, 56320 + (adj % 1024))!
         }
         at = s.next
     }
     if need_sep {
-        push_u16_le_io(out, 92)!
+        push_u16_le_io(out~, 92)!
     }
     // '*' = 42
-    push_u16_le_io(out, 42)!
-    push_u16_le_io(out, 0)!
-    return give out
+    push_u16_le_io(out~, 42)!
+    push_u16_le_io(out~, 0)!
+    return out
 }
 
 // WIN32_FIND_DATAW is 592 bytes on x64 (cFileName[260] WCHARs at byte offset 44..564).
-fn alloc_find_buf() -> ByteBuffer!io.Error contract { result(create) } {
-    let buf = bytes_new()
-    if !bytes_reserve(buf, 608) { return io.Error.Allocation }
+fn alloc_find_buf() -> Vec<u8>!io.Error {
+    var buf: Vec<u8> = Vec.new()
+    if !buf.reserve(608) { return io.Error.Allocation }
     var i: i64 = 0
     while i < 608 {
-        if !bytes_push(buf, 0u8) { return io.Error.InvalidResult }
+        match buf.try_push(0u8) {
+            .ok(_) => {},
+            .err(_) => { return io.Error.InvalidResult }
+        }
         i += 1
     }
-    return give buf
+    return buf
 }
 
-fn find_first_into(pattern: [u8]^, buf: ByteBuffer) -> i64 {
-    let dst = bytes_view_mut(buf)
+fn find_first_into(pattern: [u8]^, buf: Vec<u8>~) -> i64 {
+    let dst = buf.as_mut_slice()
     var h: i64 = -1
     unsafe { h = FindFirstFileW(pattern[0]^, dst[0]~) }
     return h
 }
 
-fn find_next_into(handle: i64, buf: ByteBuffer) -> i32 {
-    let dst = bytes_view_mut(buf)
+fn find_next_into(handle: i64, buf: Vec<u8>~) -> i32 {
+    let dst = buf.as_mut_slice()
     var ok: i32 = 0
     unsafe { ok = FindNextFileW(handle, dst[0]~) }
     return ok
@@ -163,23 +177,38 @@ fn read_u16_le(view: [u8]^, byte_offset: i64) -> i32 {
     return i32(view[byte_offset]) + i32(view[byte_offset + 1]) * 256
 }
 
+fn push_entry_growing(entries: Vec<Vec<u8>>~, item: Vec<u8>) -> void!io.Error {
+    let length = entries.len()
+    let cap = entries.capacity()
+    if length == cap {
+        if cap > 4611686018427387903 { return io.Error.Allocation }
+        var next: i64 = 8
+        if cap >= 8 { next = cap * 2 }
+        if !entries.reserve(next) { return io.Error.Allocation }
+    }
+    match entries.try_push(item) {
+        .ok(_) => { return () },
+        .err(_) => { return io.Error.Allocation }
+    }
+}
+
 // Extracts cFileName from WIN32_FIND_DATAW (offset 44, max 260 WCHARs) and decodes
 // UTF-16LE into guaranteed valid UTF-8, skipping "." and "..".
-fn extract_find_name(buf: ByteBuffer) -> Option<Managed<ByteBuffer>>!io.Error {
-    let view = bytes_view(buf)
+fn extract_find_name(buf: Vec<u8>^) -> Option<Vec<u8>>!io.Error {
+    let view = buf.as_slice()
     var units: i64 = 0
     while units < 260 && read_u16_le(view, 44 + units * 2) != 0 {
         units += 1
     }
     if units >= 260 { return io.Error.InvalidResult }
     if units == 1 && read_u16_le(view, 44) == 46 {
-        return Option::<Managed<ByteBuffer>>.None()
+        return Option::<Vec<u8>>.None()
     }
     if units == 2 && read_u16_le(view, 44) == 46 && read_u16_le(view, 46) == 46 {
-        return Option::<Managed<ByteBuffer>>.None()
+        return Option::<Vec<u8>>.None()
     }
-    let item = bytes_new()
-    if !bytes_reserve(item, units * 3) { return io.Error.Allocation }
+    var item: Vec<u8> = Vec.new()
+    if !item.reserve(units * 3) { return io.Error.Allocation }
     var enc: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
     var i: i64 = 0
     while i < units {
@@ -200,16 +229,19 @@ fn extract_find_name(buf: ByteBuffer) -> Option<Managed<ByteBuffer>>!io.Error {
         if width <= 0 { return io.Error.InvalidResult }
         var k: i64 = 0
         while k < width {
-            if !bytes_push(item, enc[k]) { return io.Error.InvalidResult }
+            match item.try_push(enc[k]) {
+                .ok(_) => {},
+                .err(_) => { return io.Error.InvalidResult }
+            }
             k += 1
         }
     }
-    return Option::<Managed<ByteBuffer>>.Some(give item)
+    return Option::<Vec<u8>>.Some(item)
 }
 
-// Opens path for reading, reads all bytes into an owned ByteBuffer, and closes
+// Opens path for reading, reads all bytes into an owned Vec<u8>, and closes
 // the descriptor on both success and error paths via File's Drop.
-pub fn read_to_bytes(path: [u8]^) -> ByteBuffer!io.Error contract { result(create) } {
+pub fn read_to_bytes(path: [u8]^) -> Vec<u8>!io.Error {
     let file = io.open_read(path)!
     return io.read_to_end(file^, 9223372036854775807)
 }
@@ -225,8 +257,9 @@ pub fn exists(path: [u8]^) -> bool {
     match remove_wpath(path) {
         .err(_) => { return false },
         .ok(wpath) => {
+            let view = wpath.as_slice()
             var attrs: u32 = 4294967295u32
-            unsafe { attrs = GetFileAttributesW(bytes_view(wpath)[0]^) }
+            unsafe { attrs = GetFileAttributesW(view[0]^) }
             // INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF (4294967295)
             return attrs != 4294967295u32
         }
@@ -236,8 +269,9 @@ pub fn exists(path: [u8]^) -> bool {
 // Removes a file via Win32 DeleteFileW.
 pub fn remove_file(path: [u8]^) -> void!RemoveError {
     let wpath = remove_wpath(path)!
+    let view = wpath.as_slice()
     var ok: i32 = 0
-    unsafe { ok = DeleteFileW(bytes_view(wpath)[0]^) }
+    unsafe { ok = DeleteFileW(view[0]^) }
     if ok == 0 { return RemoveError.Remove }
     return ()
 }
@@ -245,6 +279,7 @@ pub fn remove_file(path: [u8]^) -> void!RemoveError {
 // Queries Win32 GetFileAttributesExW metadata.
 pub fn metadata(path: [u8]^) -> Metadata!io.Error {
     let wpath = io_wpath(path)!
+    let view = wpath.as_slice()
     var info = Win32FileAttrData {
         dw_file_attributes: 0u32,
         ft_creation_lo: 0u32,
@@ -257,7 +292,7 @@ pub fn metadata(path: [u8]^) -> Metadata!io.Error {
         n_file_size_low: 0u32,
     }
     var ok: i32 = 0
-    unsafe { ok = GetFileAttributesExW(bytes_view(wpath)[0]^, 0, info~) }
+    unsafe { ok = GetFileAttributesExW(view[0]^, 0, info~) }
     if ok == 0 { return io.Error.Read }
     // FILE_ATTRIBUTE_DIRECTORY = 0x10 (16)
     let is_dir_flag = ((info.dw_file_attributes / 16u32) % 2u32) != 0u32
@@ -292,8 +327,9 @@ pub fn file_size(path: [u8]^) -> i64!io.Error {
 // Creates a single directory via Win32 CreateDirectoryW.
 pub fn mkdir(path: [u8]^) -> void!io.Error {
     let wpath = io_wpath(path)!
+    let view = wpath.as_slice()
     var ok: i32 = 0
-    unsafe { ok = CreateDirectoryW(bytes_view(wpath)[0]^, c_null()) }
+    unsafe { ok = CreateDirectoryW(view[0]^, c_null()) }
     if ok == 0 { return io.Error.Write }
     return ()
 }
@@ -314,10 +350,11 @@ pub fn mkdir_all(path: [u8]^) -> void!io.Error {
                 let prefix = path[0..at]^
                 if !is_dir(prefix) {
                     let wprefix = io_wpath(prefix)!
+                    let view = wprefix.as_slice()
                     var ok: i32 = 0
                     var err: u32 = 0u32
                     unsafe {
-                        ok = CreateDirectoryW(bytes_view(wprefix)[0]^, c_null())
+                        ok = CreateDirectoryW(view[0]^, c_null())
                         if ok == 0 { err = GetLastError() }
                     }
                     if ok == 0 {
@@ -336,8 +373,9 @@ pub fn mkdir_all(path: [u8]^) -> void!io.Error {
 // Removes an empty directory via Win32 RemoveDirectoryW.
 pub fn remove_dir(path: [u8]^) -> void!io.Error {
     let wpath = io_wpath(path)!
+    let view = wpath.as_slice()
     var ok: i32 = 0
-    unsafe { ok = RemoveDirectoryW(bytes_view(wpath)[0]^) }
+    unsafe { ok = RemoveDirectoryW(view[0]^) }
     if ok == 0 { return io.Error.Write }
     return ()
 }
@@ -346,41 +384,40 @@ pub fn remove_dir(path: [u8]^) -> void!io.Error {
 pub fn rename(from: [u8]^, to: [u8]^) -> void!io.Error {
     let wfrom = io_wpath(from)!
     let wto = io_wpath(to)!
+    let from_view = wfrom.as_slice()
+    let to_view = wto.as_slice()
     var ok: i32 = 0
-    unsafe { ok = MoveFileExW(bytes_view(wfrom)[0]^, bytes_view(wto)[0]^, 1u32) }
+    unsafe { ok = MoveFileExW(from_view[0]^, to_view[0]^, 1u32) }
     if ok == 0 { return io.Error.Write }
     return ()
 }
 
-// Reads directory entry names as valid UTF-8 (skipping "." and "..") into an owned Store.
+// Reads directory entry names as valid UTF-8 (skipping "." and "..") into an owned Vec<Vec<u8>>.
 // The Win32 find handle is always closed by FindHandle's Drop on every exit path.
-pub fn read_dir(path: [u8]^) -> Store<Managed<ByteBuffer>>!io.Error contract { result(create) } {
+pub fn read_dir(path: [u8]^) -> Vec<Vec<u8>>!io.Error {
     let pattern = make_search_pattern(path)!
     if !is_dir(path) { return io.Error.Open }
-    let find_buf = alloc_find_buf()!
-    let raw_h = find_first_into(bytes_view(pattern), find_buf)
-    let entries: Store<Managed<ByteBuffer>> = store_new()
+    var find_buf = alloc_find_buf()!
+    let raw_h = find_first_into(pattern.as_slice(), find_buf~)
+    var entries: Vec<Vec<u8>> = Vec.new()
     if raw_h == -1 {
         var err: u32 = 0u32
         unsafe { err = GetLastError() }
         // ERROR_FILE_NOT_FOUND = 2, ERROR_NO_MORE_FILES = 18
         if err == 2u32 || err == 18u32 {
-            return give entries
+            return entries
         }
         return io.Error.Open
     }
     let dir = FindHandle { h: raw_h }
     loop {
-        match extract_find_name(find_buf)! {
+        match extract_find_name(find_buf^)! {
             Option.None() => {},
             Option.Some(item) => {
-                match store.push_growing(entries, item) {
-                    .err(_) => { return io.Error.Allocation },
-                    .ok(_) => {}
-                }
+                push_entry_growing(entries~, item)!
             }
         }
-        let has_next = find_next_into(dir.h, find_buf)
+        let has_next = find_next_into(dir.h, find_buf~)
         if has_next == 0 {
             var err: u32 = 0u32
             unsafe { err = GetLastError() }
@@ -388,5 +425,5 @@ pub fn read_dir(path: [u8]^) -> Store<Managed<ByteBuffer>>!io.Error contract { r
             break
         }
     }
-    return give entries
+    return entries
 }

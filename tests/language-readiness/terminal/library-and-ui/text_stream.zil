@@ -3,10 +3,9 @@ import std.string
 import std.int
 
 // A bounded byte stream becomes one checked UTF-8 String before searching.
-fn read_input()->ByteBuffer!io.Error contract {result(create)} {
+fn read_input()->Vec<u8>!io.Error {
     let input=io.stdin()!
-    let raw=io.read_to_end(input^,4096)!
-    return give raw
+    return io.read_to_end(input^,4096)
 }
 
 fn occurrences(text:string.String^)->i64!string.Error {
@@ -33,7 +32,7 @@ fn main()->i32 {
     match read_input() {
         .err(_)=>{return 3},
         .ok(raw)=>{
-            match string.from_utf8(bytes_view(raw),4096) {
+            match string.from_utf8(raw.as_slice(),4096) {
                 .err(_)=>{return 2},
                 .ok(text)=>{
                     match occurrences(text^) {

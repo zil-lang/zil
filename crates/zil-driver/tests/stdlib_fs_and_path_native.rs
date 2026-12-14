@@ -157,60 +157,60 @@ fn main() -> i32!io.Error {{
 
     // 2. mkdir_all nested, trailing slash, repeated slashes, and idempotency.
     let nested = path.join(root, "a//b/c/")!
-    fs.mkdir_all(bytes_view(nested))!
-    let nested_clean = path.normalize(bytes_view(nested))!
-    if !fs.is_dir(bytes_view(nested_clean)) {{ return 9 }}
+    fs.mkdir_all(nested.as_slice())!
+    let nested_clean = path.normalize(nested.as_slice())!
+    if !fs.is_dir(nested_clean.as_slice()) {{ return 9 }}
     // Idempotent mkdir_all on existing directory and root "/".
-    fs.mkdir_all(bytes_view(nested_clean))!
+    fs.mkdir_all(nested_clean.as_slice())!
     fs.mkdir_all("/")!
 
     // 3. read_dir on empty directory skips "." and "..".
-    let empty_entries = fs.read_dir(bytes_view(nested_clean))!
-    if store_len(empty_entries) != 0 {{ return 10 }}
+    let empty_entries = fs.read_dir(nested_clean.as_slice())!
+    if empty_entries.len() != 0 {{ return 10 }}
 
     // 4. write_bytes + metadata / is_file / is_dir / file_size.
-    let f_empty = path.join(bytes_view(nested_clean), "empty.dat")!
-    fs.write_bytes(bytes_view(f_empty), "")!
-    if !fs.is_file(bytes_view(f_empty)) {{ return 11 }}
-    if fs.is_dir(bytes_view(f_empty)) {{ return 12 }}
-    if fs.file_size(bytes_view(f_empty))! != 0 {{ return 13 }}
+    let f_empty = path.join(nested_clean.as_slice(), "empty.dat")!
+    fs.write_bytes(f_empty.as_slice(), "")!
+    if !fs.is_file(f_empty.as_slice()) {{ return 11 }}
+    if fs.is_dir(f_empty.as_slice()) {{ return 12 }}
+    if fs.file_size(f_empty.as_slice())! != 0 {{ return 13 }}
 
     let payload = "hello-fs-metadata-\0-tail-12345"
-    let f_data = path.join(bytes_view(nested_clean), "alpha.txt")!
-    fs.write_bytes(bytes_view(f_data), payload)!
-    let meta = fs.metadata(bytes_view(f_data))!
+    let f_data = path.join(nested_clean.as_slice(), "alpha.txt")!
+    fs.write_bytes(f_data.as_slice(), payload)!
+    let meta = fs.metadata(f_data.as_slice())!
     if !meta.is_file || meta.is_dir {{ return 14 }}
     if meta.size != payload.len() {{ return 15 }}
-    if fs.file_size(bytes_view(f_data))! != payload.len() {{ return 16 }}
+    if fs.file_size(f_data.as_slice())! != payload.len() {{ return 16 }}
 
     // mkdir_all on an existing regular file must fail.
-    match fs.mkdir_all(bytes_view(f_data)) {{
+    match fs.mkdir_all(f_data.as_slice()) {{
         .ok(_) => {{ return 17 }},
         .err(_) => {{}}
     }}
 
     // Create additional entries including dotfile, a long filename, and a subdirectory.
-    let f_dot = path.join(bytes_view(nested_clean), ".hidden")!
-    fs.write_bytes(bytes_view(f_dot), "dot")!
+    let f_dot = path.join(nested_clean.as_slice(), ".hidden")!
+    fs.write_bytes(f_dot.as_slice(), "dot")!
     let long_name = "{long_name}"
-    let f_long = path.join(bytes_view(nested_clean), long_name)!
-    fs.write_bytes(bytes_view(f_long), "long")!
-    let sub_dir = path.join(bytes_view(nested_clean), "sub_dir_long_name_0123456789")!
-    fs.mkdir(bytes_view(sub_dir))!
+    let f_long = path.join(nested_clean.as_slice(), long_name)!
+    fs.write_bytes(f_long.as_slice(), "long")!
+    let sub_dir = path.join(nested_clean.as_slice(), "sub_dir_long_name_0123456789")!
+    fs.mkdir(sub_dir.as_slice())!
 {dev_null_check}
     // 5. read_dir returns exact entries and skips "." / "..".
-    let entries = fs.read_dir(bytes_view(nested_clean))!
-    if store_len(entries) != 5 {{ return 18 }}
+    var entries = fs.read_dir(nested_clean.as_slice())!
+    if entries.len() != 5 {{ return 18 }}
     var seen_empty: i32 = 0
     var seen_alpha: i32 = 0
     var seen_dot: i32 = 0
     var seen_long: i32 = 0
     var seen_sub: i32 = 0
-    while store_len(entries) > 0 {{
-        match store_pop(entries) {{
-            .err(_) => {{ return 19 }},
-            .ok(item) => {{
-                let name = bytes_view(item)
+    while entries.len() > 0 {{
+        match entries.pop() {{
+            Option.None() => {{ return 19 }},
+            Option.Some(item) => {{
+                let name = item.as_slice()
                 if bytes_eq(name, ".") || bytes_eq(name, "..") {{ return 20 }}
                 if bytes_eq(name, "empty.dat") {{ seen_empty += 1 }}
                 else if bytes_eq(name, "alpha.txt") {{ seen_alpha += 1 }}
@@ -226,55 +226,55 @@ fn main() -> i32!io.Error {{
     // Repeated read_dir calls exercise DirStream Drop / closedir cleanly without leaking fds.
     var iter: i32 = 0
     while iter < 48 {{
-        let batch = fs.read_dir(bytes_view(nested_clean))!
-        if store_len(batch) != 5 {{ return 23 }}
+        let batch = fs.read_dir(nested_clean.as_slice())!
+        if batch.len() != 5 {{ return 23 }}
         iter += 1
     }}
 
     // 6. rename file (within dir and across dirs) and rename directory.
-    let f_renamed = path.join(bytes_view(nested_clean), "beta.txt")!
-    fs.rename(bytes_view(f_data), bytes_view(f_renamed))!
-    if fs.exists(bytes_view(f_data)) {{ return 24 }}
-    if !fs.is_file(bytes_view(f_renamed)) {{ return 25 }}
-    let read_back = fs.read_to_bytes(bytes_view(f_renamed))!
-    if !bytes_eq(bytes_view(read_back), payload) {{ return 26 }}
+    let f_renamed = path.join(nested_clean.as_slice(), "beta.txt")!
+    fs.rename(f_data.as_slice(), f_renamed.as_slice())!
+    if fs.exists(f_data.as_slice()) {{ return 24 }}
+    if !fs.is_file(f_renamed.as_slice()) {{ return 25 }}
+    let read_back = fs.read_to_bytes(f_renamed.as_slice())!
+    if !bytes_eq(read_back.as_slice(), payload) {{ return 26 }}
 
-    let sub_renamed = path.join(bytes_view(nested_clean), "sub_renamed")!
-    fs.rename(bytes_view(sub_dir), bytes_view(sub_renamed))!
-    if fs.exists(bytes_view(sub_dir)) {{ return 27 }}
-    if !fs.is_dir(bytes_view(sub_renamed)) {{ return 28 }}
+    let sub_renamed = path.join(nested_clean.as_slice(), "sub_renamed")!
+    fs.rename(sub_dir.as_slice(), sub_renamed.as_slice())!
+    if fs.exists(sub_dir.as_slice()) {{ return 27 }}
+    if !fs.is_dir(sub_renamed.as_slice()) {{ return 28 }}
 
     // Cross-directory rename into sub_renamed.
-    let f_moved = path.join(bytes_view(sub_renamed), "moved.txt")!
-    fs.rename(bytes_view(f_renamed), bytes_view(f_moved))!
-    if fs.exists(bytes_view(f_renamed)) {{ return 36 }}
-    if fs.file_size(bytes_view(f_moved))! != payload.len() {{ return 37 }}
+    let f_moved = path.join(sub_renamed.as_slice(), "moved.txt")!
+    fs.rename(f_renamed.as_slice(), f_moved.as_slice())!
+    if fs.exists(f_renamed.as_slice()) {{ return 36 }}
+    if fs.file_size(f_moved.as_slice())! != payload.len() {{ return 37 }}
 
     // 7. remove_dir fails while non-empty, succeeds after cleanup.
-    match fs.remove_dir(bytes_view(nested_clean)) {{
+    match fs.remove_dir(nested_clean.as_slice()) {{
         .ok(_) => {{ return 29 }},
         .err(_) => {{}}
     }}
 
-    match fs.remove_file(bytes_view(f_empty)) {{
+    match fs.remove_file(f_empty.as_slice()) {{
         .ok(_) => {{}},
         .err(_) => {{ return 30 }}
     }}
-    match fs.remove_file(bytes_view(f_moved)) {{
+    match fs.remove_file(f_moved.as_slice()) {{
         .ok(_) => {{}},
         .err(_) => {{ return 31 }}
     }}
-    match fs.remove_file(bytes_view(f_dot)) {{
+    match fs.remove_file(f_dot.as_slice()) {{
         .ok(_) => {{}},
         .err(_) => {{ return 32 }}
     }}
-    match fs.remove_file(bytes_view(f_long)) {{
+    match fs.remove_file(f_long.as_slice()) {{
         .ok(_) => {{}},
         .err(_) => {{ return 38 }}
     }}
-    fs.remove_dir(bytes_view(sub_renamed))!
-    fs.remove_dir(bytes_view(nested_clean))!
-    let p_b = path.parent(bytes_view(nested_clean))
+    fs.remove_dir(sub_renamed.as_slice())!
+    fs.remove_dir(nested_clean.as_slice())!
+    let p_b = path.parent(nested_clean.as_slice())
     fs.remove_dir(p_b)!
     let p_a = path.parent(p_b)
     fs.remove_dir(p_a)!
@@ -493,12 +493,12 @@ fn bytes_eq(a: [u8]^, b: [u8]^) -> bool {
 
 fn check_join(base: [u8]^, child: [u8]^, want: [u8]^) -> bool!io.Error {
     let got = path.join(base, child)!
-    return bytes_eq(bytes_view(got), want)
+    return bytes_eq(got.as_slice(), want)
 }
 
 fn check_norm(input: [u8]^, want: [u8]^) -> bool!io.Error {
     let got = path.normalize(input)!
-    return bytes_eq(bytes_view(got), want)
+    return bytes_eq(got.as_slice(), want)
 }
 
 fn main() -> i32!io.Error {
