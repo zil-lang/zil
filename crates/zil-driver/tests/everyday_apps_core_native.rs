@@ -260,14 +260,14 @@ fn everyday_app_text_stats_and_file_search_dual_backend() {
 import std.fs
 import std.io
 
-fn consume_entries(give items: Store<Managed<ByteBuffer>>) -> i64 {
-    return store_len(items)
+fn consume_entries(items: Vec<Vec<u8>>) -> i64 {
+    return items.len()
 }
 
 fn main() -> i32!io.Error {
     let entries = fs.read_dir(".")!
-    let first = consume_entries(give entries)
-    let stale = store_len(entries)
+    let first = consume_entries(entries)
+    let stale = entries.len()
     if first == stale { return 0 }
     return 1
 }
@@ -464,15 +464,15 @@ fn everyday_app_csv_processor_dual_backend() {
         r#"
 import std.string
 
-package CsvRow {
-    manages fields: Store<string.String>;
+struct CsvRow {
+    fields: Vec<string.String>;
 }
 
 fn dangling_cell() -> [u8]^ {
-    let row = CsvRow { fields: store_new() }
+    var row = CsvRow { fields: Vec.new() }
     let s = string.empty()
-    let _ = store_push(row.fields, s)
-    let first = store_at(row.fields, 0)
+    row.fields.push(s)
+    let first = row.fields.at(0)
     return string.as_bytes(first)
 }
 
@@ -663,16 +663,16 @@ enum JsonNode {
     Str(string.String),
 }
 
-package JsonDoc {
-    manages nodes: Store<JsonNode>;
+struct JsonDoc {
+    nodes: Vec<JsonNode>;
 }
 
 fn main() -> i32 {
-    let doc = JsonDoc { nodes: store_new() }
-    let _ = store_reserve(doc.nodes, 4)
-    let _ = store_push(doc.nodes, JsonNode.Null)
-    let borrowed = store_at(doc.nodes, 0)
-    let _ = store_push(doc.nodes, JsonNode.Null)
+    var doc = JsonDoc { nodes: Vec.new() }
+    let _ = doc.nodes.reserve(4)
+    doc.nodes.push(JsonNode.Null)
+    let borrowed = doc.nodes.at(0)
+    doc.nodes.push(JsonNode.Null)
     match borrowed.* {
         JsonNode.Null() => { return 0 },
         JsonNode.Str(_) => { return 1 },
@@ -823,15 +823,15 @@ package TodoItem {
 
 package TodoList {
     pub next_id: i64;
-    manages items: Store<TodoItem>;
+    items: Vec<TodoItem>;
 }
 
 fn archive_list(list: TodoList) -> i64 {
-    return store_len(list.items)
+    return list.items.len()
 }
 
 fn main() -> i32 {
-    let list = TodoList { next_id: 1, items: store_new() }
+    let list = TodoList { next_id: 1, items: Vec.new() }
     let first = archive_list(list)
     let second = archive_list(list)
     if first == second { return 0 }

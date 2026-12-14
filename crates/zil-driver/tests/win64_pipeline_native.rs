@@ -161,7 +161,7 @@ fn main() -> i32 {
     let _ = st.reserve(4)
     st.push(DropTag { tag: 2 })
     st.push(DropTag { tag: 3 })
-    let _ = st.pop()
+    st.pop()
 
     var r1: i32 = 0
     match scoped_cleanup(true) {

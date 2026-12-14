@@ -1,6 +1,6 @@
 import model
 
-pub fn fill(items: Vec<model.Item>, count: i32, start: i32) -> bool {
+pub fn fill(items: Vec<model.Item>~, count: i32, start: i32) -> bool {
     if !items.reserve(i64(count)) { return false }
     var index = 0
     while index < count {
@@ -11,7 +11,7 @@ pub fn fill(items: Vec<model.Item>, count: i32, start: i32) -> bool {
 }
 
 pub fn read(item: model.Item^) -> i32 { return item.code }
-pub fn sum(items: Vec<model.Item>) -> i32 {
+pub fn sum(items: Vec<model.Item>^) -> i32 {
     var index: i64 = 0
     var total = 0
     while index < items.len() {
@@ -22,10 +22,9 @@ pub fn sum(items: Vec<model.Item>) -> i32 {
     return total
 }
 
-// Concrete helpers keep the current parametric checker contract explicit.
 pub fn empty() -> Vec<model.Item> { return Vec.new() }
 
-pub fn grow(items: Vec<model.Item>, capacity: i64) -> bool {
+pub fn grow(items: Vec<model.Item>~, capacity: i64) -> bool {
     let old_len = items.len()
     let old_capacity = items.capacity()
     let old_sum = sum(items)
