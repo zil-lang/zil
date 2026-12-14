@@ -435,16 +435,44 @@ reject:\n\
                     .copied()
                     .unwrap_or(false);
                 let (task_frame, poll_fn, drop_fn) = if is_susp {
-                    let frame = self.fresh();
-                    let _ = writeln!(
-                        self.out,
-                        "  {frame} = call ptr @__zil_frame_new_{csym}(ptr {env_ptr})"
-                    );
-                    (
-                        frame,
-                        format!("@__zil_frame_poll_{csym}"),
-                        format!("@__zil_frame_drop_{csym}"),
-                    )
+                    if let Some(layout) = self.inline_frames.layout(c_fn_id)
+                        && layout.inlineable
+                    {
+                        let fsz_p = self.fresh();
+                        let fsz = self.fresh();
+                        let frame = self.fresh();
+                        let _ = writeln!(
+                            self.out,
+                            "  {fsz_p} = getelementptr {}, ptr null, i32 1",
+                            layout.frame_ty
+                        );
+                        let _ = writeln!(self.out, "  {fsz} = ptrtoint ptr {fsz_p} to i64");
+                        let _ = writeln!(
+                            self.out,
+                            "  {frame} = call ptr @__zil_async_scope_alloc(ptr {scope_ptr}, i64 {fsz})"
+                        );
+                        let _ = writeln!(
+                            self.out,
+                            "  call void @__zil_frame_init_{csym}(ptr {frame}, ptr {env_ptr})"
+                        );
+                        let drop_sym = if layout.uses_wait_node {
+                            format!("@__zil_frame_deinit_{csym}")
+                        } else {
+                            "null".to_string()
+                        };
+                        (frame, format!("@__zil_frame_poll_{csym}"), drop_sym)
+                    } else {
+                        let frame = self.fresh();
+                        let _ = writeln!(
+                            self.out,
+                            "  {frame} = call ptr @__zil_frame_new_{csym}(ptr {env_ptr})"
+                        );
+                        (
+                            frame,
+                            format!("@__zil_frame_poll_{csym}"),
+                            format!("@__zil_frame_drop_{csym}"),
+                        )
+                    }
                 } else {
                     let direct_sym = format!("__zil_go_direct_f{}_{tid}", self.fn_id.0);
                     let cancel_drop_ir = if self.tys().needs_cleanup(cl_ty, &ParamEnv::default()) {

@@ -15,10 +15,12 @@
 //! Every Body IR local lives at a fixed GEP offset inside `%__frame`, so pointers
 //! and borrows across suspension points retain bit-for-bit identical addresses.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use zil_ir::body::{BlockId, ClosureId, PlaceTypes, type_place};
 
 use super::*;
+
+const MAX_INLINE_FRAME_DEPTH: usize = 16;
 
 struct BackendPlaceCx<'a> {
     body: &'a Body,
@@ -55,6 +57,391 @@ fn is_stackless_suspend_intrinsic(op: IntrinsicOp) -> bool {
             | IntrinsicOp::AsyncWaitI64
             | IntrinsicOp::AsyncWaitTaskScope
     )
+}
+
+fn intrinsic_uses_wait_node(op: IntrinsicOp) -> bool {
+    matches!(
+        op,
+        IntrinsicOp::TaskScopeWait
+            | IntrinsicOp::TaskScopeCancelWait
+            | IntrinsicOp::TaskWait
+            | IntrinsicOp::TaskCancel
+            | IntrinsicOp::AsyncBlocking
+            | IntrinsicOp::AsyncSleepUntil
+            | IntrinsicOp::AsyncWaitI32
+            | IntrinsicOp::AsyncWaitI64
+            | IntrinsicOp::AsyncWaitTaskScope
+    )
+}
+
+fn fn_uses_wait_node(func: &Function) -> bool {
+    func.body.blocks.iter().any(|b| {
+        matches!(
+            &b.terminator,
+            Terminator::Call {
+                callee: Callee::Intrinsic(op),
+                ..
+            } if intrinsic_uses_wait_node(*op)
+        )
+    })
+}
+
+pub(super) struct FnInlineFrameLayout {
+    pub(super) frame_ty: String,
+    pub(super) uses_wait_node: bool,
+    pub(super) inlineable: bool,
+    pub(super) call_child_field: HashMap<usize, (usize, FnId)>,
+    pub(super) select_state_field: HashMap<usize, (usize, String, Vec<bool>)>,
+}
+
+#[derive(Default)]
+pub(super) struct UnitInlineFramePlan {
+    pub(super) type_defs: String,
+    pub(super) layouts: HashMap<usize, FnInlineFrameLayout>,
+}
+
+impl UnitInlineFramePlan {
+    pub(super) fn layout(&self, fn_id: FnId) -> Option<&FnInlineFrameLayout> {
+        self.layouts.get(&fn_id.index())
+    }
+}
+
+fn resolve_select_race_arms(
+    module: &Module,
+    body: &Body,
+    args: &[Operand],
+    dest: &Place,
+    closure_to_fn: &HashMap<ClosureId, usize>,
+) -> Option<Vec<(TyId, TyId, FnId)>> {
+    if args.is_empty() {
+        return None;
+    }
+    let cx = BackendPlaceCx {
+        body,
+        tys: &module.tys,
+    };
+    let dest_ty = type_place(dest, &cx).ok()?.ty();
+    let TyKind::Adt {
+        adt: out_adt,
+        args: out_args,
+    } = module.tys.get(dest_ty).cloned()?
+    else {
+        return None;
+    };
+    let mut arms = Vec::with_capacity(args.len());
+    for (i, arg) in args.iter().enumerate() {
+        let cl_ty = match arg {
+            Operand::Copy(p) | Operand::Move(p) => type_place(p, &cx).ok()?.ty(),
+            Operand::Const(_) | Operand::Pooled(_) => return None,
+        };
+        let TyKind::Closure { def, .. } = module.tys.get(cl_ty).cloned()? else {
+            return None;
+        };
+        let c_fn_id = FnId::from_index(*closure_to_fn.get(&def)?);
+        let res_ty = module.tys.field_ty(
+            out_adt,
+            zil_ir::body::VariantIdx::from_index(i),
+            zil_ir::body::FieldIdx(0),
+            out_args,
+        )?;
+        arms.push((cl_ty, res_ty, c_fn_id));
+    }
+    Some(arms)
+}
+
+fn build_select_race_state_ty(
+    tys: &TyTable,
+    arms: &[(TyId, TyId, FnId)],
+    syms: &[String],
+    stackless_suspends: &[bool],
+    inlineable: &HashMap<usize, bool>,
+) -> Result<(String, Vec<bool>), BodyEmitError> {
+    let mut st_fields = vec!["i32".to_string(), "i32".to_string()];
+    let mut arm_inline = Vec::with_capacity(arms.len());
+    for &(cl_ty, res_ty, c_fn_id) in arms {
+        let res_stor = llvm_storage_ty(tys, res_ty)?;
+        let cl_stor = llvm_storage_ty(tys, cl_ty)?;
+        let is_susp = stackless_suspends
+            .get(c_fn_id.index())
+            .copied()
+            .unwrap_or(false);
+        let is_inl = is_susp && inlineable.get(&c_fn_id.index()).copied().unwrap_or(false);
+        arm_inline.push(is_inl);
+        if is_inl {
+            let csym = &syms[c_fn_id.index()];
+            st_fields.push(format!(
+                "{{ i32, i32, ptr, {res_stor}, {cl_stor}, %__zil_frame_{csym} }}"
+            ));
+        } else {
+            st_fields.push(format!("{{ i32, i32, ptr, {res_stor}, {cl_stor} }}"));
+        }
+    }
+    Ok((format!("{{ {} }}", st_fields.join(", ")), arm_inline))
+}
+
+/// Computes intra-CGU inline child frame layouts and topological `%__zil_frame_<sym>`
+/// named type definitions (callees before callers, cycles safely falling back to heap).
+pub(super) fn build_unit_inline_frame_plan(
+    module: &Module,
+    unit_fns: &[usize],
+    stackless_suspends: &[bool],
+    closure_to_fn: &HashMap<ClosureId, usize>,
+    syms: &[String],
+) -> Result<UnitInlineFramePlan, BodyEmitError> {
+    let susp_unit_fns: Vec<usize> = unit_fns
+        .iter()
+        .copied()
+        .filter(|&idx| stackless_suspends.get(idx).copied().unwrap_or(false))
+        .collect();
+    if susp_unit_fns.is_empty() {
+        return Ok(UnitInlineFramePlan::default());
+    }
+    let in_unit: HashSet<usize> = susp_unit_fns.iter().copied().collect();
+
+    // 1. Collect intra-CGU suspending call edges.
+    let mut edges: HashMap<usize, Vec<usize>> = HashMap::with_capacity(susp_unit_fns.len());
+    for &u in &susp_unit_fns {
+        let func = &module.functions[u];
+        let mut adj = Vec::new();
+        for block in &func.body.blocks {
+            if let Terminator::Call {
+                callee, args, dest, ..
+            } = &block.terminator
+            {
+                match callee {
+                    Callee::Direct(fid) => {
+                        if in_unit.contains(&fid.index()) {
+                            adj.push(fid.index());
+                        }
+                    }
+                    Callee::Closure { closure, .. } => {
+                        if let Some(cfn) =
+                            resolve_closure_fn_id(module, &func.body, closure, closure_to_fn)
+                            && in_unit.contains(&cfn.index())
+                        {
+                            adj.push(cfn.index());
+                        }
+                    }
+                    Callee::Intrinsic(IntrinsicOp::SelectRace) => {
+                        if let Some(arms) =
+                            resolve_select_race_arms(module, &func.body, args, dest, closure_to_fn)
+                        {
+                            for (_, _, c_fn_id) in arms {
+                                if in_unit.contains(&c_fn_id.index()) {
+                                    adj.push(c_fn_id.index());
+                                }
+                            }
+                        }
+                    }
+                    Callee::Indirect(_)
+                    | Callee::DynSlot { .. }
+                    | Callee::Foreign(_)
+                    | Callee::Intrinsic(_) => {}
+                }
+            }
+        }
+        adj.sort_unstable();
+        adj.dedup();
+        edges.insert(u, adj);
+    }
+
+    // 2. Tarjan SCC (outputs SCCs in reverse topological order: callees before callers).
+    struct Tarjan<'a> {
+        edges: &'a HashMap<usize, Vec<usize>>,
+        next_idx: usize,
+        index: HashMap<usize, usize>,
+        lowlink: HashMap<usize, usize>,
+        on_stack: HashSet<usize>,
+        stack: Vec<usize>,
+        sccs: Vec<Vec<usize>>,
+    }
+    impl<'a> Tarjan<'a> {
+        fn strongconnect(&mut self, v: usize) {
+            let idx = self.next_idx;
+            self.next_idx += 1;
+            self.index.insert(v, idx);
+            self.lowlink.insert(v, idx);
+            self.stack.push(v);
+            self.on_stack.insert(v);
+            if let Some(adj) = self.edges.get(&v) {
+                for &w in adj {
+                    if !self.index.contains_key(&w) {
+                        self.strongconnect(w);
+                        let lw = self.lowlink[&w];
+                        if let Some(lv) = self.lowlink.get_mut(&v)
+                            && lw < *lv
+                        {
+                            *lv = lw;
+                        }
+                    } else if self.on_stack.contains(&w) {
+                        let iw = self.index[&w];
+                        if let Some(lv) = self.lowlink.get_mut(&v)
+                            && iw < *lv
+                        {
+                            *lv = iw;
+                        }
+                    }
+                }
+            }
+            if self.lowlink[&v] == self.index[&v] {
+                let mut scc = Vec::new();
+                while let Some(w) = self.stack.pop() {
+                    self.on_stack.remove(&w);
+                    scc.push(w);
+                    if w == v {
+                        break;
+                    }
+                }
+                self.sccs.push(scc);
+            }
+        }
+    }
+    let mut tarjan = Tarjan {
+        edges: &edges,
+        next_idx: 0,
+        index: HashMap::with_capacity(susp_unit_fns.len()),
+        lowlink: HashMap::with_capacity(susp_unit_fns.len()),
+        on_stack: HashSet::with_capacity(susp_unit_fns.len()),
+        stack: Vec::with_capacity(susp_unit_fns.len()),
+        sccs: Vec::new(),
+    };
+    for &u in &susp_unit_fns {
+        if !tarjan.index.contains_key(&u) {
+            tarjan.strongconnect(u);
+        }
+    }
+
+    // 3. Determine inlineability and nesting depth in reverse topological order.
+    let mut inlineable: HashMap<usize, bool> = HashMap::with_capacity(susp_unit_fns.len());
+    let mut depth: HashMap<usize, usize> = HashMap::with_capacity(susp_unit_fns.len());
+    let mut ordered_fns: Vec<usize> = Vec::with_capacity(susp_unit_fns.len());
+    for scc in &tarjan.sccs {
+        let is_cyclic = scc.len() > 1
+            || (scc.len() == 1 && edges.get(&scc[0]).is_some_and(|e| e.contains(&scc[0])));
+        if is_cyclic {
+            for &u in scc {
+                inlineable.insert(u, false);
+                depth.insert(u, 0);
+                ordered_fns.push(u);
+            }
+        } else {
+            let u = scc[0];
+            let d = edges
+                .get(&u)
+                .map(|adj| {
+                    adj.iter()
+                        .filter(|v| inlineable.get(v).copied().unwrap_or(false))
+                        .map(|v| depth.get(v).copied().unwrap_or(0) + 1)
+                        .max()
+                        .unwrap_or(0)
+                })
+                .unwrap_or(0);
+            inlineable.insert(u, d <= MAX_INLINE_FRAME_DEPTH);
+            depth.insert(u, d);
+            ordered_fns.push(u);
+        }
+    }
+
+    // 4. Build %__zil_frame_<sym> definitions in topological order (every embedded
+    //    child frame %__zil_frame_<v> is guaranteed to be defined before %__zil_frame_<u>).
+    let tys = &module.tys;
+    let mut plan = UnitInlineFramePlan {
+        type_defs: String::with_capacity(ordered_fns.len() * 128),
+        layouts: HashMap::with_capacity(ordered_fns.len()),
+    };
+    for u in ordered_fns {
+        let func = &module.functions[u];
+        let sym = &syms[u];
+        let uses_wait_node = fn_uses_wait_node(func);
+        let mut frame_fields = Vec::with_capacity(4 + func.body.locals.len() + 2);
+        frame_fields.push("i32".to_string());
+        frame_fields.push("ptr".to_string());
+        frame_fields.push("ptr".to_string());
+        frame_fields.push(if uses_wait_node {
+            "%__zil_wait_node".to_string()
+        } else {
+            "i8".to_string()
+        });
+        for local in &func.body.locals {
+            frame_fields.push(llvm_storage_ty(tys, local.ty)?);
+        }
+
+        let mut call_child_field = HashMap::new();
+        let mut callee_to_field: HashMap<usize, usize> = HashMap::new();
+        let mut select_state_field = HashMap::new();
+
+        for (bi, block) in func.body.blocks.iter().enumerate() {
+            let Terminator::Call {
+                callee, args, dest, ..
+            } = &block.terminator
+            else {
+                continue;
+            };
+            match callee {
+                Callee::Direct(fid) => {
+                    if inlineable.get(&fid.index()).copied().unwrap_or(false) {
+                        let field_idx = *callee_to_field.entry(fid.index()).or_insert_with(|| {
+                            let idx = frame_fields.len();
+                            frame_fields.push(format!("%__zil_frame_{}", syms[fid.index()]));
+                            idx
+                        });
+                        call_child_field.insert(bi, (field_idx, *fid));
+                    }
+                }
+                Callee::Closure { closure, .. } => {
+                    if let Some(cfn) =
+                        resolve_closure_fn_id(module, &func.body, closure, closure_to_fn)
+                        && inlineable.get(&cfn.index()).copied().unwrap_or(false)
+                    {
+                        let field_idx = *callee_to_field.entry(cfn.index()).or_insert_with(|| {
+                            let idx = frame_fields.len();
+                            frame_fields.push(format!("%__zil_frame_{}", syms[cfn.index()]));
+                            idx
+                        });
+                        call_child_field.insert(bi, (field_idx, cfn));
+                    }
+                }
+                Callee::Intrinsic(IntrinsicOp::SelectRace) => {
+                    if let Some(arms) =
+                        resolve_select_race_arms(module, &func.body, args, dest, closure_to_fn)
+                    {
+                        let (st_ty, arm_inline) = build_select_race_state_ty(
+                            tys,
+                            &arms,
+                            syms,
+                            stackless_suspends,
+                            &inlineable,
+                        )?;
+                        let field_idx = frame_fields.len();
+                        frame_fields.push(st_ty.clone());
+                        select_state_field.insert(bi, (field_idx, st_ty, arm_inline));
+                    }
+                }
+                Callee::Indirect(_)
+                | Callee::DynSlot { .. }
+                | Callee::Foreign(_)
+                | Callee::Intrinsic(_) => {}
+            }
+        }
+
+        let frame_ty = format!("%__zil_frame_{sym}");
+        let _ = writeln!(
+            plan.type_defs,
+            "{frame_ty} = type {{ {} }}",
+            frame_fields.join(", ")
+        );
+        plan.layouts.insert(
+            u,
+            FnInlineFrameLayout {
+                frame_ty,
+                uses_wait_node,
+                inlineable: inlineable.get(&u).copied().unwrap_or(false),
+                call_child_field,
+                select_state_field,
+            },
+        );
+    }
+    Ok(plan)
 }
 
 pub(super) fn resolve_closure_fn_id(
@@ -207,8 +594,9 @@ fn block_is_stackless_suspend(
     }
 }
 
-/// Emits the 3-function stackless resumable state machine for `func`:
-/// `@__zil_frame_new_<sym>`, `@__zil_frame_poll_<sym>`, `@__zil_frame_drop_<sym>`.
+/// Emits the stackless resumable state machine for `func`:
+/// - internal `@__zil_frame_init_<sym>` / `@__zil_frame_deinit_<sym>` for zero-alloc inline frames
+/// - `@__zil_frame_new_<sym>`, `@__zil_frame_poll_<sym>`, `@__zil_frame_drop_<sym>` for heap/cross-CGU ABI
 pub(super) fn emit_stackless_function(
     module: &Module,
     fn_id: FnId,
@@ -221,30 +609,113 @@ pub(super) fn emit_stackless_function(
     let tys = &module.tys;
     let linkage = if cfg.internalize { "internal " } else { "" };
 
-    // Frame layout: `{ i32 state, ptr child_frame, ptr closure_env, %__zil_wait_node wait_node, <local_0>, ..., <local_{L-1}> }`.
-    let mut frame_fields = Vec::with_capacity(4 + func.body.locals.len());
-    frame_fields.push("i32".to_string());
-    frame_fields.push("ptr".to_string());
-    frame_fields.push("ptr".to_string());
-    frame_fields.push("%__zil_wait_node".to_string());
-    for local in &func.body.locals {
-        frame_fields.push(llvm_storage_ty(tys, local.ty)?);
-    }
-    let frame_ty = format!("{{ {} }}", frame_fields.join(", "));
+    let layout = cfg
+        .inline_frames
+        .layout(fn_id)
+        .ok_or_else(|| BodyEmitError::new("missing inline frame layout for stackless function"))?;
+    let frame_ty = layout.frame_ty.as_str();
+    let uses_wait_node = layout.uses_wait_node;
 
-    // Collect parameter list for `@__zil_frame_new_<sym>`.
+    // Collect parameter list for `@__zil_frame_new_<sym>` and `@__zil_frame_init_<sym>`.
     let mut param_sigs = Vec::new();
+    let mut forward_args = Vec::new();
     if func.body.closure.is_some() {
         param_sigs.push("ptr %__env".to_string());
+        forward_args.push("ptr %__env".to_string());
     }
     for (i, &pt) in func.sig.params.iter().enumerate() {
         let lt = llvm_ty(tys, pt)?;
         if lt != "void" {
             param_sigs.push(format!("{lt} %p{i}"));
+            forward_args.push(format!("{lt} %p{i}"));
         }
     }
+    let mut init_sigs = Vec::with_capacity(1 + param_sigs.len());
+    init_sigs.push("ptr %__frame".to_string());
+    init_sigs.extend(param_sigs.iter().cloned());
 
-    // 1. `@__zil_frame_new_<sym>`
+    // 1. `define internal void @__zil_frame_init_<sym>(ptr %__frame, ...)`
+    let _ = writeln!(
+        out,
+        "define internal void @__zil_frame_init_{sym}({}) {{",
+        init_sigs.join(", ")
+    );
+    out.push_str("entry:\n");
+    let _ = writeln!(
+        out,
+        "  %st_p = getelementptr inbounds {frame_ty}, ptr %__frame, i32 0, i32 0"
+    );
+    out.push_str("  store i32 0, ptr %st_p\n");
+    let _ = writeln!(
+        out,
+        "  %ch_p = getelementptr inbounds {frame_ty}, ptr %__frame, i32 0, i32 1"
+    );
+    out.push_str("  store ptr null, ptr %ch_p\n");
+    if func.body.closure.is_some() {
+        let _ = writeln!(
+            out,
+            "  %env_p = getelementptr inbounds {frame_ty}, ptr %__frame, i32 0, i32 2"
+        );
+        out.push_str("  store ptr %__env, ptr %env_p\n");
+    }
+    if uses_wait_node {
+        let _ = writeln!(
+            out,
+            "  %wn_p = getelementptr inbounds {frame_ty}, ptr %__frame, i32 0, i32 3"
+        );
+        out.push_str(
+            "  %wn_in_p = getelementptr inbounds %__zil_wait_node, ptr %wn_p, i32 0, i32 0\n",
+        );
+        out.push_str("  store i32 0, ptr %wn_in_p\n");
+        out.push_str(
+            "  %wn_hi_p = getelementptr inbounds %__zil_wait_node, ptr %wn_p, i32 0, i32 1\n",
+        );
+        out.push_str("  store i32 -1, ptr %wn_hi_p\n");
+        out.push_str(
+            "  %wn_ta_p = getelementptr inbounds %__zil_wait_node, ptr %wn_p, i32 0, i32 2\n",
+        );
+        out.push_str("  store i32 0, ptr %wn_ta_p\n");
+        out.push_str(
+            "  %wn_bk_p = getelementptr inbounds %__zil_wait_node, ptr %wn_p, i32 0, i32 6\n",
+        );
+        out.push_str("  store ptr null, ptr %wn_bk_p\n");
+    }
+    for (i, &pt) in func.sig.params.iter().enumerate() {
+        let lt = llvm_ty(tys, pt)?;
+        if lt != "void" {
+            let field_idx = 4 + i;
+            let _ = writeln!(
+                out,
+                "  %l{i}_p = getelementptr inbounds {frame_ty}, ptr %__frame, i32 0, i32 {field_idx}"
+            );
+            let _ = writeln!(out, "  store {lt} %p{i}, ptr %l{i}_p");
+        }
+    }
+    out.push_str("  ret void\n");
+    out.push_str("}\n\n");
+
+    // 2. `define internal void @__zil_frame_deinit_<sym>(ptr %__frame)`
+    let _ = writeln!(
+        out,
+        "define internal void @__zil_frame_deinit_{sym}(ptr %__frame) {{"
+    );
+    out.push_str("entry:\n");
+    if uses_wait_node {
+        out.push_str("  %is_null = icmp eq ptr %__frame, null\n");
+        out.push_str("  br i1 %is_null, label %done, label %do_disarm\n");
+        out.push_str("do_disarm:\n");
+        let _ = writeln!(
+            out,
+            "  %wn_p = getelementptr inbounds {frame_ty}, ptr %__frame, i32 0, i32 3"
+        );
+        out.push_str("  call void @__zil_async_node_disarm(ptr %wn_p)\n");
+        out.push_str("  br label %done\n");
+        out.push_str("done:\n");
+    }
+    out.push_str("  ret void\n");
+    out.push_str("}\n\n");
+
+    // 3. `@__zil_frame_new_<sym>` (heap/TLS-cached wrapper over `@__zil_frame_init_<sym>`)
     let _ = writeln!(
         out,
         "define {linkage}ptr @__zil_frame_new_{sym}({}) {{",
@@ -254,44 +725,18 @@ pub(super) fn emit_stackless_function(
     let _ = writeln!(out, "  %sz_ptr = getelementptr {frame_ty}, ptr null, i32 1");
     out.push_str("  %sz = ptrtoint ptr %sz_ptr to i64\n");
     out.push_str("  %frame = call ptr @__zil_async_frame_alloc(i64 %sz)\n");
+    let mut call_init_args = Vec::with_capacity(1 + forward_args.len());
+    call_init_args.push("ptr %frame".to_string());
+    call_init_args.extend(forward_args.iter().cloned());
     let _ = writeln!(
         out,
-        "  %st_p = getelementptr inbounds {frame_ty}, ptr %frame, i32 0, i32 0"
+        "  call void @__zil_frame_init_{sym}({})",
+        call_init_args.join(", ")
     );
-    out.push_str("  store i32 0, ptr %st_p\n");
-    let _ = writeln!(
-        out,
-        "  %ch_p = getelementptr inbounds {frame_ty}, ptr %frame, i32 0, i32 1"
-    );
-    out.push_str("  store ptr null, ptr %ch_p\n");
-    if func.body.closure.is_some() {
-        let _ = writeln!(
-            out,
-            "  %env_p = getelementptr inbounds {frame_ty}, ptr %frame, i32 0, i32 2"
-        );
-        out.push_str("  store ptr %__env, ptr %env_p\n");
-    }
-    let _ = writeln!(
-        out,
-        "  %wn_p = getelementptr inbounds {frame_ty}, ptr %frame, i32 0, i32 3"
-    );
-    out.push_str("  %wn_hi_p = getelementptr inbounds %__zil_wait_node, ptr %wn_p, i32 0, i32 1\n");
-    out.push_str("  store i32 -1, ptr %wn_hi_p\n");
-    for (i, &pt) in func.sig.params.iter().enumerate() {
-        let lt = llvm_ty(tys, pt)?;
-        if lt != "void" {
-            let field_idx = 4 + i;
-            let _ = writeln!(
-                out,
-                "  %l{i}_p = getelementptr inbounds {frame_ty}, ptr %frame, i32 0, i32 {field_idx}"
-            );
-            let _ = writeln!(out, "  store {lt} %p{i}, ptr %l{i}_p");
-        }
-    }
     out.push_str("  ret ptr %frame\n");
     out.push_str("}\n\n");
 
-    // 2. `@__zil_frame_drop_<sym>`
+    // 4. `@__zil_frame_drop_<sym>`
     let _ = writeln!(
         out,
         "define {linkage}void @__zil_frame_drop_{sym}(ptr %__frame) {{"
@@ -300,11 +745,9 @@ pub(super) fn emit_stackless_function(
     out.push_str("  %is_null = icmp eq ptr %__frame, null\n");
     out.push_str("  br i1 %is_null, label %done, label %do_free\n");
     out.push_str("do_free:\n");
-    let _ = writeln!(
-        out,
-        "  %wn_p = getelementptr inbounds {frame_ty}, ptr %__frame, i32 0, i32 3"
-    );
-    out.push_str("  call void @__zil_async_node_disarm(ptr %wn_p)\n");
+    if uses_wait_node {
+        let _ = writeln!(out, "  call void @__zil_frame_deinit_{sym}(ptr %__frame)");
+    }
     let _ = writeln!(out, "  %fsz_p = getelementptr {frame_ty}, ptr null, i32 1");
     out.push_str("  %fsz = ptrtoint ptr %fsz_p to i64\n");
     out.push_str("  call void @__zil_async_frame_free(ptr %__frame, i64 %fsz)\n");
@@ -313,7 +756,7 @@ pub(super) fn emit_stackless_function(
     out.push_str("  ret void\n");
     out.push_str("}\n\n");
 
-    // 3. `@__zil_frame_poll_<sym>`
+    // 5. `@__zil_frame_poll_<sym>`
     let mut resume_state_of_block: Vec<Option<u32>> = vec![None; func.body.blocks.len()];
     let mut next_state = 1u32;
     for (bi, block) in func.body.blocks.iter().enumerate() {
@@ -343,10 +786,12 @@ pub(super) fn emit_stackless_function(
         out,
         "  %__ch_ptr = getelementptr inbounds {frame_ty}, ptr %__frame, i32 0, i32 1"
     );
-    let _ = writeln!(
-        out,
-        "  %__wn_ptr = getelementptr inbounds {frame_ty}, ptr %__frame, i32 0, i32 3"
-    );
+    if uses_wait_node {
+        let _ = writeln!(
+            out,
+            "  %__wn_ptr = getelementptr inbounds {frame_ty}, ptr %__frame, i32 0, i32 3"
+        );
+    }
     if func.body.closure.is_some() {
         let _ = writeln!(
             out,
@@ -374,6 +819,8 @@ pub(super) fn emit_stackless_function(
             uses_bounded_async: cfg.uses_bounded_async,
             stackless_suspends: cfg.stackless_suspends,
             closure_to_fn: cfg.closure_to_fn,
+            inline_frames: cfg.inline_frames,
+            cur_block_idx: 0,
             cur_resume_state: None,
             syms: cfg.syms,
             static_syms: cfg.static_syms,
@@ -384,6 +831,7 @@ pub(super) fn emit_stackless_function(
             tmp: 0,
         };
         for (bi, block) in func.body.blocks.iter().enumerate() {
+            emitter.cur_block_idx = bi;
             emitter.cur_resume_state = resume_state_of_block[bi];
             emit_block(&mut emitter, bi, block)?;
         }
@@ -528,16 +976,49 @@ impl<'a> FnEmitter<'a> {
                     }
                 }
                 let callee_sym = self.use_fn(*fid).to_owned();
-                let child = self.fresh();
-                let _ = writeln!(
-                    self.out,
-                    "  {child} = call ptr @__zil_frame_new_{callee_sym}({})",
-                    arg_strs.join(", ")
-                );
-                let _ = writeln!(self.out, "  store ptr {child}, ptr %__ch_ptr");
+                let inline_child = self.inline_frames.layout(self.fn_id).and_then(|l| {
+                    let (field_idx, callee_fid) = *l.call_child_field.get(&self.cur_block_idx)?;
+                    let callee_uses_wn = self
+                        .inline_frames
+                        .layout(callee_fid)
+                        .is_some_and(|cl| cl.uses_wait_node);
+                    Some((l.frame_ty.clone(), field_idx, callee_uses_wn))
+                });
+                if let Some((ref parent_frame_ty, child_field, _)) = inline_child {
+                    let child = self.fresh();
+                    let _ = writeln!(
+                        self.out,
+                        "  {child} = getelementptr inbounds {parent_frame_ty}, ptr %__frame, i32 0, i32 {child_field}"
+                    );
+                    let mut init_args = Vec::with_capacity(1 + arg_strs.len());
+                    init_args.push(format!("ptr {child}"));
+                    init_args.extend(arg_strs);
+                    let _ = writeln!(
+                        self.out,
+                        "  call void @__zil_frame_init_{callee_sym}({})",
+                        init_args.join(", ")
+                    );
+                } else {
+                    let child = self.fresh();
+                    let _ = writeln!(
+                        self.out,
+                        "  {child} = call ptr @__zil_frame_new_{callee_sym}({})",
+                        arg_strs.join(", ")
+                    );
+                    let _ = writeln!(self.out, "  store ptr {child}, ptr %__ch_ptr");
+                }
                 let _ = writeln!(self.out, "  store i32 {state_id}, ptr %__st_ptr");
                 let _ = writeln!(self.out, "  br label %__zil_resume_{state_id}");
-                self.emit_stackless_child_poll_resume(state_id, &callee_sym, dest, target, cancel)?;
+                self.emit_stackless_child_poll_resume(
+                    state_id,
+                    &callee_sym,
+                    dest,
+                    target,
+                    cancel,
+                    inline_child
+                        .as_ref()
+                        .map(|(ty, f, wn)| (ty.as_str(), *f, *wn)),
+                )?;
                 Ok(true)
             }
             Callee::Closure {
@@ -566,16 +1047,49 @@ impl<'a> FnEmitter<'a> {
                     }
                 }
                 let callee_sym = self.use_fn(c_fn_id).to_owned();
-                let child = self.fresh();
-                let _ = writeln!(
-                    self.out,
-                    "  {child} = call ptr @__zil_frame_new_{callee_sym}({})",
-                    arg_strs.join(", ")
-                );
-                let _ = writeln!(self.out, "  store ptr {child}, ptr %__ch_ptr");
+                let inline_child = self.inline_frames.layout(self.fn_id).and_then(|l| {
+                    let (field_idx, callee_fid) = *l.call_child_field.get(&self.cur_block_idx)?;
+                    let callee_uses_wn = self
+                        .inline_frames
+                        .layout(callee_fid)
+                        .is_some_and(|cl| cl.uses_wait_node);
+                    Some((l.frame_ty.clone(), field_idx, callee_uses_wn))
+                });
+                if let Some((ref parent_frame_ty, child_field, _)) = inline_child {
+                    let child = self.fresh();
+                    let _ = writeln!(
+                        self.out,
+                        "  {child} = getelementptr inbounds {parent_frame_ty}, ptr %__frame, i32 0, i32 {child_field}"
+                    );
+                    let mut init_args = Vec::with_capacity(1 + arg_strs.len());
+                    init_args.push(format!("ptr {child}"));
+                    init_args.extend(arg_strs);
+                    let _ = writeln!(
+                        self.out,
+                        "  call void @__zil_frame_init_{callee_sym}({})",
+                        init_args.join(", ")
+                    );
+                } else {
+                    let child = self.fresh();
+                    let _ = writeln!(
+                        self.out,
+                        "  {child} = call ptr @__zil_frame_new_{callee_sym}({})",
+                        arg_strs.join(", ")
+                    );
+                    let _ = writeln!(self.out, "  store ptr {child}, ptr %__ch_ptr");
+                }
                 let _ = writeln!(self.out, "  store i32 {state_id}, ptr %__st_ptr");
                 let _ = writeln!(self.out, "  br label %__zil_resume_{state_id}");
-                self.emit_stackless_child_poll_resume(state_id, &callee_sym, dest, target, cancel)?;
+                self.emit_stackless_child_poll_resume(
+                    state_id,
+                    &callee_sym,
+                    dest,
+                    target,
+                    cancel,
+                    inline_child
+                        .as_ref()
+                        .map(|(ty, f, wn)| (ty.as_str(), *f, *wn)),
+                )?;
                 Ok(true)
             }
             Callee::Direct(_)
@@ -593,10 +1107,18 @@ impl<'a> FnEmitter<'a> {
         dest: &Place,
         target: BlockId,
         cancel: Option<BlockId>,
+        inline_child: Option<(&str, usize, bool)>,
     ) -> Result<(), BodyEmitError> {
         let _ = writeln!(self.out, "__zil_resume_{state_id}:");
         let ch = self.fresh();
-        let _ = writeln!(self.out, "  {ch} = load ptr, ptr %__ch_ptr");
+        if let Some((parent_frame_ty, child_field, _)) = inline_child {
+            let _ = writeln!(
+                self.out,
+                "  {ch} = getelementptr inbounds {parent_frame_ty}, ptr %__frame, i32 0, i32 {child_field}"
+            );
+        } else {
+            let _ = writeln!(self.out, "  {ch} = load ptr, ptr %__ch_ptr");
+        }
         let cx = BackendPlaceCx {
             body: self.body,
             tys: self.tys(),
@@ -623,18 +1145,36 @@ impl<'a> FnEmitter<'a> {
         let _ = writeln!(self.out, "__zil_pend_{state_id}:");
         self.out.push_str("  ret i32 1\n");
         let _ = writeln!(self.out, "__zil_ready_{state_id}:");
-        let _ = writeln!(
-            self.out,
-            "  call void @__zil_frame_drop_{callee_sym}(ptr {ch})"
-        );
-        self.out.push_str("  store ptr null, ptr %__ch_ptr\n");
+        if let Some((_, _, callee_uses_wn)) = inline_child {
+            if callee_uses_wn {
+                let _ = writeln!(
+                    self.out,
+                    "  call void @__zil_frame_deinit_{callee_sym}(ptr {ch})"
+                );
+            }
+        } else {
+            let _ = writeln!(
+                self.out,
+                "  call void @__zil_frame_drop_{callee_sym}(ptr {ch})"
+            );
+            self.out.push_str("  store ptr null, ptr %__ch_ptr\n");
+        }
         let _ = writeln!(self.out, "  br label %bb{}", target.0);
         let _ = writeln!(self.out, "__zil_canc_{state_id}:");
-        let _ = writeln!(
-            self.out,
-            "  call void @__zil_frame_drop_{callee_sym}(ptr {ch})"
-        );
-        self.out.push_str("  store ptr null, ptr %__ch_ptr\n");
+        if let Some((_, _, callee_uses_wn)) = inline_child {
+            if callee_uses_wn {
+                let _ = writeln!(
+                    self.out,
+                    "  call void @__zil_frame_deinit_{callee_sym}(ptr {ch})"
+                );
+            }
+        } else {
+            let _ = writeln!(
+                self.out,
+                "  call void @__zil_frame_drop_{callee_sym}(ptr {ch})"
+            );
+            self.out.push_str("  store ptr null, ptr %__ch_ptr\n");
+        }
         self.emit_stackless_cancel_jump(cancel);
         Ok(())
     }
@@ -1032,6 +1572,19 @@ impl<'a> FnEmitter<'a> {
             return Err(BodyEmitError::new("SelectRace dest must be enum ADT"));
         };
 
+        let inline_sel = self.inline_frames.layout(self.fn_id).and_then(|l| {
+            let (sel_field, st_ty, arm_inline) = l.select_state_field.get(&self.cur_block_idx)?;
+            if arm_inline.len() != arm_count {
+                return None;
+            }
+            Some((
+                l.frame_ty.clone(),
+                *sel_field,
+                st_ty.clone(),
+                arm_inline.clone(),
+            ))
+        });
+
         struct ArmInfo {
             cl_ty: TyId,
             cl_lt: String,
@@ -1039,6 +1592,8 @@ impl<'a> FnEmitter<'a> {
             res_lt: String,
             csym: String,
             is_susp: bool,
+            is_inline: bool,
+            uses_wait_node: bool,
             cl_needs_drop: bool,
             res_needs_drop: bool,
         }
@@ -1065,6 +1620,15 @@ impl<'a> FnEmitter<'a> {
                 .get(c_fn_id.index())
                 .copied()
                 .unwrap_or(false);
+            let is_inline = is_susp
+                && inline_sel
+                    .as_ref()
+                    .and_then(|(_, _, _, ai)| ai.get(i).copied())
+                    .unwrap_or(false);
+            let uses_wait_node = self
+                .inline_frames
+                .layout(c_fn_id)
+                .is_some_and(|l| l.uses_wait_node);
             let res_ty = self
                 .tys()
                 .field_ty(
@@ -1077,9 +1641,15 @@ impl<'a> FnEmitter<'a> {
             let res_lt = llvm_ty(self.tys(), res_ty)?;
             let res_stor = llvm_storage_ty(self.tys(), res_ty)?;
             let cl_stor = llvm_storage_ty(self.tys(), cl_ty)?;
-            // Per-arm slot: `{ i32 status, i32 arm_cancel, ptr frame, <res_stor>, <cl_stor> }`
+            // Per-arm slot: `{ i32 status, i32 arm_cancel, ptr frame, <res_stor>, <cl_stor> [, %__zil_frame_<csym>] }`
             // status: 0 = unstarted, 1 = running, 2 = ready, 3 = cancelled
-            st_fields.push(format!("{{ i32, i32, ptr, {res_stor}, {cl_stor} }}"));
+            if is_inline {
+                st_fields.push(format!(
+                    "{{ i32, i32, ptr, {res_stor}, {cl_stor}, %__zil_frame_{csym} }}"
+                ));
+            } else {
+                st_fields.push(format!("{{ i32, i32, ptr, {res_stor}, {cl_stor} }}"));
+            }
             evaluated_ops.push(cl_v);
             arms_info.push(ArmInfo {
                 cl_ty,
@@ -1088,58 +1658,124 @@ impl<'a> FnEmitter<'a> {
                 res_lt,
                 csym,
                 is_susp,
+                is_inline,
+                uses_wait_node,
                 cl_needs_drop: self.tys().needs_cleanup(cl_ty, &ParamEnv::default()),
                 res_needs_drop: self.tys().needs_cleanup(res_ty, &ParamEnv::default()),
             });
         }
-        let st_ty = format!("{{ {} }}", st_fields.join(", "));
+        let st_ty = if let Some((_, _, ref planned_ty, _)) = inline_sel {
+            planned_ty.clone()
+        } else {
+            format!("{{ {} }}", st_fields.join(", "))
+        };
 
-        // Allocate single select state struct and store all arm closure environments.
-        let sz_p = self.fresh();
-        let sz = self.fresh();
-        let st_p = self.fresh();
-        let oom = self.fresh();
-        let _ = writeln!(
-            self.out,
-            "  {sz_p} = getelementptr {st_ty}, ptr null, i32 1"
-        );
-        let _ = writeln!(self.out, "  {sz} = ptrtoint ptr {sz_p} to i64");
-        let _ = writeln!(self.out, "  {st_p} = call ptr @calloc(i64 1, i64 {sz})");
-        let _ = writeln!(self.out, "  {oom} = icmp eq ptr {st_p}, null");
-        let _ = writeln!(
-            self.out,
-            "  br i1 {oom}, label %__zil_sel_oom_{state_id}, label %__zil_sel_init_{state_id}"
-        );
-        let _ = writeln!(self.out, "__zil_sel_oom_{state_id}:");
-        self.out.push_str("  call void @abort()\n  unreachable\n");
-        let _ = writeln!(self.out, "__zil_sel_init_{state_id}:");
-        let w_init = self.fresh();
-        let _ = writeln!(
-            self.out,
-            "  {w_init} = getelementptr inbounds {st_ty}, ptr {st_p}, i32 0, i32 1"
-        );
-        let _ = writeln!(self.out, "  store i32 -1, ptr {w_init}");
-        for (i, (arm, cl_v)) in arms_info.iter().zip(&evaluated_ops).enumerate() {
-            if arm.cl_lt != "void" {
-                let ep = self.fresh();
+        // Initialize select state struct (either inline inside `%__frame` or heap fallback).
+        if let Some((ref parent_frame_ty, sel_field, _, _)) = inline_sel {
+            let st_p = self.fresh();
+            let ph_init = self.fresh();
+            let w_init = self.fresh();
+            let _ = writeln!(
+                self.out,
+                "  {st_p} = getelementptr inbounds {parent_frame_ty}, ptr %__frame, i32 0, i32 {sel_field}"
+            );
+            let _ = writeln!(
+                self.out,
+                "  {ph_init} = getelementptr inbounds {st_ty}, ptr {st_p}, i32 0, i32 0"
+            );
+            let _ = writeln!(self.out, "  store i32 0, ptr {ph_init}");
+            let _ = writeln!(
+                self.out,
+                "  {w_init} = getelementptr inbounds {st_ty}, ptr {st_p}, i32 0, i32 1"
+            );
+            let _ = writeln!(self.out, "  store i32 -1, ptr {w_init}");
+            for (i, (arm, cl_v)) in arms_info.iter().zip(&evaluated_ops).enumerate() {
                 let fld = 2 + i;
+                let st0_p = self.fresh();
+                let cf0_p = self.fresh();
                 let _ = writeln!(
                     self.out,
-                    "  {ep} = getelementptr inbounds {st_ty}, ptr {st_p}, i32 0, i32 {fld}, i32 4"
+                    "  {st0_p} = getelementptr inbounds {st_ty}, ptr {st_p}, i32 0, i32 {fld}, i32 0"
                 );
-                let _ = writeln!(self.out, "  store {} {cl_v}, ptr {ep}", arm.cl_lt);
+                let _ = writeln!(self.out, "  store i32 0, ptr {st0_p}");
+                let _ = writeln!(
+                    self.out,
+                    "  {cf0_p} = getelementptr inbounds {st_ty}, ptr {st_p}, i32 0, i32 {fld}, i32 1"
+                );
+                let _ = writeln!(self.out, "  store i32 0, ptr {cf0_p}");
+                if arm.is_susp && !arm.is_inline {
+                    let fr0_p = self.fresh();
+                    let _ = writeln!(
+                        self.out,
+                        "  {fr0_p} = getelementptr inbounds {st_ty}, ptr {st_p}, i32 0, i32 {fld}, i32 2"
+                    );
+                    let _ = writeln!(self.out, "  store ptr null, ptr {fr0_p}");
+                }
+                if arm.cl_lt != "void" {
+                    let ep = self.fresh();
+                    let _ = writeln!(
+                        self.out,
+                        "  {ep} = getelementptr inbounds {st_ty}, ptr {st_p}, i32 0, i32 {fld}, i32 4"
+                    );
+                    let _ = writeln!(self.out, "  store {} {cl_v}, ptr {ep}", arm.cl_lt);
+                }
             }
+            let _ = writeln!(self.out, "  store i32 {state_id}, ptr %__st_ptr");
+            let _ = writeln!(self.out, "  br label %__zil_resume_{state_id}");
+        } else {
+            let sz_p = self.fresh();
+            let sz = self.fresh();
+            let st_p = self.fresh();
+            let oom = self.fresh();
+            let _ = writeln!(
+                self.out,
+                "  {sz_p} = getelementptr {st_ty}, ptr null, i32 1"
+            );
+            let _ = writeln!(self.out, "  {sz} = ptrtoint ptr {sz_p} to i64");
+            let _ = writeln!(self.out, "  {st_p} = call ptr @calloc(i64 1, i64 {sz})");
+            let _ = writeln!(self.out, "  {oom} = icmp eq ptr {st_p}, null");
+            let _ = writeln!(
+                self.out,
+                "  br i1 {oom}, label %__zil_sel_oom_{state_id}, label %__zil_sel_init_{state_id}"
+            );
+            let _ = writeln!(self.out, "__zil_sel_oom_{state_id}:");
+            self.out.push_str("  call void @abort()\n  unreachable\n");
+            let _ = writeln!(self.out, "__zil_sel_init_{state_id}:");
+            let w_init = self.fresh();
+            let _ = writeln!(
+                self.out,
+                "  {w_init} = getelementptr inbounds {st_ty}, ptr {st_p}, i32 0, i32 1"
+            );
+            let _ = writeln!(self.out, "  store i32 -1, ptr {w_init}");
+            for (i, (arm, cl_v)) in arms_info.iter().zip(&evaluated_ops).enumerate() {
+                if arm.cl_lt != "void" {
+                    let ep = self.fresh();
+                    let fld = 2 + i;
+                    let _ = writeln!(
+                        self.out,
+                        "  {ep} = getelementptr inbounds {st_ty}, ptr {st_p}, i32 0, i32 {fld}, i32 4"
+                    );
+                    let _ = writeln!(self.out, "  store {} {cl_v}, ptr {ep}", arm.cl_lt);
+                }
+            }
+            let _ = writeln!(self.out, "  store ptr {st_p}, ptr %__ch_ptr");
+            let _ = writeln!(self.out, "  store i32 {state_id}, ptr %__st_ptr");
+            let _ = writeln!(self.out, "  br label %__zil_resume_{state_id}");
         }
-        let _ = writeln!(self.out, "  store ptr {st_p}, ptr %__ch_ptr");
-        let _ = writeln!(self.out, "  store i32 {state_id}, ptr %__st_ptr");
-        let _ = writeln!(self.out, "  br label %__zil_resume_{state_id}");
 
         // --- Resume entry point ---
         let _ = writeln!(self.out, "__zil_resume_{state_id}:");
         let r_st = self.fresh();
         let phase_p = self.fresh();
         let win_p = self.fresh();
-        let _ = writeln!(self.out, "  {r_st} = load ptr, ptr %__ch_ptr");
+        if let Some((ref parent_frame_ty, sel_field, _, _)) = inline_sel {
+            let _ = writeln!(
+                self.out,
+                "  {r_st} = getelementptr inbounds {parent_frame_ty}, ptr %__frame, i32 0, i32 {sel_field}"
+            );
+        } else {
+            let _ = writeln!(self.out, "  {r_st} = load ptr, ptr %__ch_ptr");
+        }
         let _ = writeln!(
             self.out,
             "  {phase_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 0"
@@ -1218,10 +1854,12 @@ impl<'a> FnEmitter<'a> {
                 self.out,
                 "  {acf_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {fld}, i32 1"
             );
-            let _ = writeln!(
-                self.out,
-                "  {afr_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {fld}, i32 2"
-            );
+            if !arm.is_inline {
+                let _ = writeln!(
+                    self.out,
+                    "  {afr_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {fld}, i32 2"
+                );
+            }
             let _ = writeln!(
                 self.out,
                 "  {ars_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {fld}, i32 3"
@@ -1238,13 +1876,26 @@ impl<'a> FnEmitter<'a> {
                     "  switch i32 {ast}, label %{next_race_lbl} [ i32 0, label %__zil_sel_rstart_{state_id}_{i} i32 1, label %__zil_sel_rpoll_{state_id}_{i} ]"
                 );
                 let _ = writeln!(self.out, "__zil_sel_rstart_{state_id}_{i}:");
-                let nf = self.fresh();
-                let _ = writeln!(
-                    self.out,
-                    "  {nf} = call ptr @__zil_frame_new_{}(ptr {aen_p})",
-                    arm.csym
-                );
-                let _ = writeln!(self.out, "  store ptr {nf}, ptr {afr_p}");
+                if arm.is_inline {
+                    let nf = self.fresh();
+                    let _ = writeln!(
+                        self.out,
+                        "  {nf} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {fld}, i32 5"
+                    );
+                    let _ = writeln!(
+                        self.out,
+                        "  call void @__zil_frame_init_{}(ptr {nf}, ptr {aen_p})",
+                        arm.csym
+                    );
+                } else {
+                    let nf = self.fresh();
+                    let _ = writeln!(
+                        self.out,
+                        "  {nf} = call ptr @__zil_frame_new_{}(ptr {aen_p})",
+                        arm.csym
+                    );
+                    let _ = writeln!(self.out, "  store ptr {nf}, ptr {afr_p}");
+                }
                 let _ = writeln!(self.out, "  store i32 1, ptr {ast_p}");
                 let _ = writeln!(self.out, "  br label %__zil_sel_rpoll_{state_id}_{i}");
 
@@ -1256,7 +1907,14 @@ impl<'a> FnEmitter<'a> {
                     ars_p.as_str()
                 };
                 let pst = self.fresh();
-                let _ = writeln!(self.out, "  {f} = load ptr, ptr {afr_p}");
+                if arm.is_inline {
+                    let _ = writeln!(
+                        self.out,
+                        "  {f} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {fld}, i32 5"
+                    );
+                } else {
+                    let _ = writeln!(self.out, "  {f} = load ptr, ptr {afr_p}");
+                }
                 let _ = writeln!(
                     self.out,
                     "  {pst} = call i32 @__zil_frame_poll_{}(ptr {f}, ptr {out_p}, ptr {acf_p})",
@@ -1268,22 +1926,42 @@ impl<'a> FnEmitter<'a> {
                 );
 
                 let _ = writeln!(self.out, "__zil_sel_rcanc_{state_id}_{i}:");
-                let _ = writeln!(
-                    self.out,
-                    "  call void @__zil_frame_drop_{}(ptr {f})",
-                    arm.csym
-                );
-                let _ = writeln!(self.out, "  store ptr null, ptr {afr_p}");
+                if arm.is_inline {
+                    if arm.uses_wait_node {
+                        let _ = writeln!(
+                            self.out,
+                            "  call void @__zil_frame_deinit_{}(ptr {f})",
+                            arm.csym
+                        );
+                    }
+                } else {
+                    let _ = writeln!(
+                        self.out,
+                        "  call void @__zil_frame_drop_{}(ptr {f})",
+                        arm.csym
+                    );
+                    let _ = writeln!(self.out, "  store ptr null, ptr {afr_p}");
+                }
                 let _ = writeln!(self.out, "  store i32 3, ptr {ast_p}");
                 let _ = writeln!(self.out, "  br label %{next_race_lbl}");
 
                 let _ = writeln!(self.out, "__zil_sel_rwin_{state_id}_{i}:");
-                let _ = writeln!(
-                    self.out,
-                    "  call void @__zil_frame_drop_{}(ptr {f})",
-                    arm.csym
-                );
-                let _ = writeln!(self.out, "  store ptr null, ptr {afr_p}");
+                if arm.is_inline {
+                    if arm.uses_wait_node {
+                        let _ = writeln!(
+                            self.out,
+                            "  call void @__zil_frame_deinit_{}(ptr {f})",
+                            arm.csym
+                        );
+                    }
+                } else {
+                    let _ = writeln!(
+                        self.out,
+                        "  call void @__zil_frame_drop_{}(ptr {f})",
+                        arm.csym
+                    );
+                    let _ = writeln!(self.out, "  store ptr null, ptr {afr_p}");
+                }
                 let _ = writeln!(self.out, "  store i32 2, ptr {ast_p}");
                 let _ = writeln!(self.out, "  store i32 {i}, ptr {win_p}");
                 let _ = writeln!(self.out, "  store i32 1, ptr {phase_p}");
@@ -1375,10 +2053,12 @@ impl<'a> FnEmitter<'a> {
                 self.out,
                 "  {acf_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {fld}, i32 1"
             );
-            let _ = writeln!(
-                self.out,
-                "  {afr_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {fld}, i32 2"
-            );
+            if !arm.is_inline {
+                let _ = writeln!(
+                    self.out,
+                    "  {afr_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {fld}, i32 2"
+                );
+            }
             let _ = writeln!(
                 self.out,
                 "  {ars_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {fld}, i32 3"
@@ -1402,7 +2082,14 @@ impl<'a> FnEmitter<'a> {
                 ars_p.as_str()
             };
             let pst = self.fresh();
-            let _ = writeln!(self.out, "  {f} = load ptr, ptr {afr_p}");
+            if arm.is_inline {
+                let _ = writeln!(
+                    self.out,
+                    "  {f} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {fld}, i32 5"
+                );
+            } else {
+                let _ = writeln!(self.out, "  {f} = load ptr, ptr {afr_p}");
+            }
             let _ = writeln!(
                 self.out,
                 "  {pst} = call i32 @__zil_frame_poll_{}(ptr {f}, ptr {out_p}, ptr {acf_p})",
@@ -1418,22 +2105,42 @@ impl<'a> FnEmitter<'a> {
             let _ = writeln!(self.out, "  br label %{next_drain}");
 
             let _ = writeln!(self.out, "__zil_sel_drdy_{state_id}_{i}:");
-            let _ = writeln!(
-                self.out,
-                "  call void @__zil_frame_drop_{}(ptr {f})",
-                arm.csym
-            );
-            let _ = writeln!(self.out, "  store ptr null, ptr {afr_p}");
+            if arm.is_inline {
+                if arm.uses_wait_node {
+                    let _ = writeln!(
+                        self.out,
+                        "  call void @__zil_frame_deinit_{}(ptr {f})",
+                        arm.csym
+                    );
+                }
+            } else {
+                let _ = writeln!(
+                    self.out,
+                    "  call void @__zil_frame_drop_{}(ptr {f})",
+                    arm.csym
+                );
+                let _ = writeln!(self.out, "  store ptr null, ptr {afr_p}");
+            }
             let _ = writeln!(self.out, "  store i32 2, ptr {ast_p}");
             let _ = writeln!(self.out, "  br label %{next_drain}");
 
             let _ = writeln!(self.out, "__zil_sel_dcanc_{state_id}_{i}:");
-            let _ = writeln!(
-                self.out,
-                "  call void @__zil_frame_drop_{}(ptr {f})",
-                arm.csym
-            );
-            let _ = writeln!(self.out, "  store ptr null, ptr {afr_p}");
+            if arm.is_inline {
+                if arm.uses_wait_node {
+                    let _ = writeln!(
+                        self.out,
+                        "  call void @__zil_frame_deinit_{}(ptr {f})",
+                        arm.csym
+                    );
+                }
+            } else {
+                let _ = writeln!(
+                    self.out,
+                    "  call void @__zil_frame_drop_{}(ptr {f})",
+                    arm.csym
+                );
+                let _ = writeln!(self.out, "  store ptr null, ptr {afr_p}");
+            }
             let _ = writeln!(self.out, "  store i32 3, ptr {ast_p}");
             let _ = writeln!(self.out, "  br label %{next_drain}");
         }
@@ -1538,8 +2245,10 @@ impl<'a> FnEmitter<'a> {
         );
 
         let _ = writeln!(self.out, "__zil_sel_fpc_{state_id}:");
-        let _ = writeln!(self.out, "  call void @free(ptr {r_st})");
-        self.out.push_str("  store ptr null, ptr %__ch_ptr\n");
+        if inline_sel.is_none() {
+            let _ = writeln!(self.out, "  call void @free(ptr {r_st})");
+            self.out.push_str("  store ptr null, ptr %__ch_ptr\n");
+        }
         self.emit_stackless_cancel_jump(cancel);
 
         let _ = writeln!(self.out, "__zil_sel_fw_{state_id}:");
@@ -1580,8 +2289,10 @@ impl<'a> FnEmitter<'a> {
                 );
                 let _ = writeln!(self.out, "  store {} {rv}, ptr {pay_p}", arm.res_lt);
             }
-            let _ = writeln!(self.out, "  call void @free(ptr {r_st})");
-            self.out.push_str("  store ptr null, ptr %__ch_ptr\n");
+            if inline_sel.is_none() {
+                let _ = writeln!(self.out, "  call void @free(ptr {r_st})");
+                self.out.push_str("  store ptr null, ptr %__ch_ptr\n");
+            }
             let _ = writeln!(self.out, "  br label %bb{}", target.0);
         }
         Ok(())
