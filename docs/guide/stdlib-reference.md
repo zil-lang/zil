@@ -86,40 +86,40 @@ UTF-8 拥有字符串（`String`）、查找、分割与替换。源码：[`lib/
 **公开类型（Types / Resources / Packages / Enums）**
 
 - [`L4`](../../lib/std/string.zil#L4) `pub enum Error { InvalidUtf8, Range, Capacity, Allocation, Internal, InvalidScalar }`
-- [`L6`](../../lib/std/string.zil#L6) `pub package String { manages data:ByteBuffer }`
+- [`L6`](../../lib/std/string.zil#L6) `pub struct String { data: Vec<u8> }`
 
 **公开函数**
 
-- [`L8`](../../lib/std/string.zil#L8) `pub fn empty()->String`
-- [`L9`](../../lib/std/string.zil#L9) `pub fn from_utf8(source:[u8]^, byte_limit:i64)->String!Error`
-- [`L22`](../../lib/std/string.zil#L22) `pub fn byte_len(value:String^)->i64`
-- [`L23`](../../lib/std/string.zil#L23) `pub fn scalar_len(value:String^)->i64`
-- [`L24`](../../lib/std/string.zil#L24) `pub fn capacity(value:String^)->i64`
-- [`L25`](../../lib/std/string.zil#L25) `pub fn as_bytes(value:String^)->[u8]^`
-- [`L26`](../../lib/std/string.zil#L26) `pub fn into_bytes(value:String)->ByteBuffer contract { result(give) }`
-- [`L27`](../../lib/std/string.zil#L27) `pub fn clone(value:String^, byte_limit:i64)->String!Error`
-- [`L30`](../../lib/std/string.zil#L30) `pub fn replace(value:String~, begin:i64, end:i64, insertion:[u8]^, byte_limit:i64)->void!Error`
-- [`L39`](../../lib/std/string.zil#L39) `pub fn append(value:String~, insertion:[u8]^, byte_limit:i64)->void!Error`
-- [`L43`](../../lib/std/string.zil#L43) `pub fn clear(value:String~)`
-- [`L44`](../../lib/std/string.zil#L44) `pub fn scalar_at(value:String^, byte_offset:i64)->utf8.Scalar`
-- [`L46`](../../lib/std/string.zil#L46) `pub fn scalar_at_index(value:String^,index:i64)->i32!Error`
-- [`L57`](../../lib/std/string.zil#L57) `pub fn is_empty(value:String^)->bool`
-- [`L60`](../../lib/std/string.zil#L60) `pub fn compare(left:String^, right:String^)->i32`
-- [`L77`](../../lib/std/string.zil#L77) `pub fn find_from(value:String^, needle:[u8]^, start:i64)->i64!Error`
-- [`L99`](../../lib/std/string.zil#L99) `pub fn find(value:String^, needle:[u8]^)->i64!Error`
-- [`L102`](../../lib/std/string.zil#L102) `pub fn reserve(value:String~, capacity:i64, byte_limit:i64)->void!Error`
-- [`L107`](../../lib/std/string.zil#L107) `pub fn push_scalar(value:String~, scalar:i32, byte_limit:i64)->void!Error`
-- [`L114`](../../lib/std/string.zil#L114) `pub fn truncate(value:String~, scalar_count:i64)->void!Error`
-- [`L120`](../../lib/std/string.zil#L120) `pub fn substring(value:String^, begin:i64, end:i64, byte_limit:i64)->String!Error`
-- [`L184`](../../lib/std/string.zil#L184) `pub fn starts_with(value:String^, prefix:[u8]^)->bool!Error`
-- [`L190`](../../lib/std/string.zil#L190) `pub fn ends_with(value:String^, suffix:[u8]^)->bool!Error`
-- [`L197`](../../lib/std/string.zil#L197) `pub fn contains(value:String^, needle:[u8]^)->bool!Error`
-- [`L203`](../../lib/std/string.zil#L203) `pub fn trim_start(value:String^, byte_limit:i64)->String!Error`
-- [`L210`](../../lib/std/string.zil#L210) `pub fn trim_end(value:String^, byte_limit:i64)->String!Error`
-- [`L217`](../../lib/std/string.zil#L217) `pub fn trim(value:String^, byte_limit:i64)->String!Error`
-- [`L229`](../../lib/std/string.zil#L229) `pub fn split(value:String^, sep:[u8]^, byte_limit:i64)->Store<String>!Error contract {result(create)}`
-- [`L269`](../../lib/std/string.zil#L269) `pub fn lines(value:String^, byte_limit:i64)->Store<String>!Error contract {result(create)}`
-- [`L296`](../../lib/std/string.zil#L296) `pub fn replace_all(value:String^, from:[u8]^, to:[u8]^, byte_limit:i64)->String!Error`
+- [`L8`](../../lib/std/string.zil#L8) `pub fn empty() -> String`
+- [`L10`](../../lib/std/string.zil#L10) `pub fn from_utf8(source: [u8]^, byte_limit: i64) -> String!Error`
+- [`L27`](../../lib/std/string.zil#L27) `pub fn byte_len(value: String^) -> i64`
+- [`L28`](../../lib/std/string.zil#L28) `pub fn scalar_len(value: String^) -> i64`
+- [`L29`](../../lib/std/string.zil#L29) `pub fn capacity(value: String^) -> i64`
+- [`L30`](../../lib/std/string.zil#L30) `pub fn as_bytes(value: String^) -> [u8]^`
+- [`L31`](../../lib/std/string.zil#L31) `pub fn into_bytes(value: String) -> Vec<u8>`
+- [`L32`](../../lib/std/string.zil#L32) `pub fn clone(value: String^, byte_limit: i64) -> String!Error`
+- [`L35`](../../lib/std/string.zil#L35) `pub fn replace(value: String~, begin: i64, end: i64, insertion: [u8]^, byte_limit: i64) -> void!Error`
+- [`L45`](../../lib/std/string.zil#L45) `pub fn append(value: String~, insertion: [u8]^, byte_limit: i64) -> void!Error`
+- [`L50`](../../lib/std/string.zil#L50) `pub fn clear(value: String~)`
+- [`L51`](../../lib/std/string.zil#L51) `pub fn scalar_at(value: String^, byte_offset: i64) -> utf8.Scalar`
+- [`L54`](../../lib/std/string.zil#L54) `pub fn scalar_at_index(value: String^, index: i64) -> i32!Error`
+- [`L65`](../../lib/std/string.zil#L65) `pub fn is_empty(value: String^) -> bool`
+- [`L69`](../../lib/std/string.zil#L69) `pub fn compare(left: String^, right: String^) -> i32`
+- [`L86`](../../lib/std/string.zil#L86) `pub fn find_from(value: String^, needle: [u8]^, start: i64) -> i64!Error`
+- [`L109`](../../lib/std/string.zil#L109) `pub fn find(value: String^, needle: [u8]^) -> i64!Error`
+- [`L113`](../../lib/std/string.zil#L113) `pub fn reserve(value: String~, capacity: i64, byte_limit: i64) -> void!Error`
+- [`L119`](../../lib/std/string.zil#L119) `pub fn push_scalar(value: String~, scalar: i32, byte_limit: i64) -> void!Error`
+- [`L127`](../../lib/std/string.zil#L127) `pub fn truncate(value: String~, scalar_count: i64) -> void!Error`
+- [`L134`](../../lib/std/string.zil#L134) `pub fn substring(value: String^, begin: i64, end: i64, byte_limit: i64) -> String!Error`
+- [`L201`](../../lib/std/string.zil#L201) `pub fn starts_with(value: String^, prefix: [u8]^) -> bool!Error`
+- [`L207`](../../lib/std/string.zil#L207) `pub fn ends_with(value: String^, suffix: [u8]^) -> bool!Error`
+- [`L214`](../../lib/std/string.zil#L214) `pub fn contains(value: String^, needle: [u8]^) -> bool!Error`
+- [`L220`](../../lib/std/string.zil#L220) `pub fn trim_start(value: String^, byte_limit: i64) -> String!Error`
+- [`L227`](../../lib/std/string.zil#L227) `pub fn trim_end(value: String^, byte_limit: i64) -> String!Error`
+- [`L234`](../../lib/std/string.zil#L234) `pub fn trim(value: String^, byte_limit: i64) -> String!Error`
+- [`L246`](../../lib/std/string.zil#L246) `pub fn split(value: String^, sep: [u8]^, byte_limit: i64) -> Vec<String>!Error`
+- [`L286`](../../lib/std/string.zil#L286) `pub fn lines(value: String^, byte_limit: i64) -> Vec<String>!Error`
+- [`L313`](../../lib/std/string.zil#L313) `pub fn replace_all(value: String^, from: [u8]^, to: [u8]^, byte_limit: i64) -> String!Error`
 
 <a id="std-int"></a>
 ### `std.int`
@@ -183,14 +183,14 @@ IEEE 754 `f32`/`f64` 文本解析与格式化。源码：[`lib/std/float.zil`](.
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L6`](../../lib/std/text_edit.zil#L6) `pub package Edit { manages value:ByteBuffer; pub code:i32; pub source_error:i64; pub insert_error:i64 }`
-- [`L49`](../../lib/std/text_edit.zil#L49) `pub struct Status { pub code:i32; pub source_error:i64; pub insert_error:i64 }`
+- [`L6`](../../lib/std/text_edit.zil#L6) `pub struct Edit { value: Vec<u8>; pub code: i32; pub source_error: i64; pub insert_error: i64 }`
+- [`L58`](../../lib/std/text_edit.zil#L58) `pub struct Status { pub code: i32; pub source_error: i64; pub insert_error: i64 }`
 
 **公开函数**
 
-- [`L12`](../../lib/std/text_edit.zil#L12) `pub fn replace(source:[u8]^, begin:i64, end:i64, insertion:[u8]^, byte_limit:i64)->Edit`
-- [`L43`](../../lib/std/text_edit.zil#L43) `pub fn take(answer:Edit)->ByteBuffer contract { result(give) }`
-- [`L69`](../../lib/std/text_edit.zil#L69) `pub fn replace_in_place(value:ByteBuffer, begin:i64, end:i64, insertion:[u8]^, byte_limit:i64)->Status`
+- [`L12`](../../lib/std/text_edit.zil#L12) `pub fn replace(source: [u8]^, begin: i64, end: i64, insertion: [u8]^, byte_limit: i64) -> Edit`
+- [`L52`](../../lib/std/text_edit.zil#L52) `pub fn take(answer: Edit) -> Vec<u8>`
+- [`L79`](../../lib/std/text_edit.zil#L79) `pub fn replace_in_place(value: Vec<u8>~, begin: i64, end: i64, insertion: [u8]^, byte_limit: i64) -> Status`
 
 ## 集合、存储与图（Collections, Storage & Graphs）
 
@@ -221,25 +221,25 @@ IEEE 754 `f32`/`f64` 文本解析与格式化。源码：[`lib/std/float.zil`](.
 **公开类型（Types / Resources / Packages / Enums）**
 
 - [`L3`](../../lib/std/collections.zil#L3) `pub enum Error { Capacity, Allocation, Internal }`
-- [`L4`](../../lib/std/collections.zil#L4) `pub struct Put { pub replaced:bool; pub previous:i64 }`
-- [`L5`](../../lib/std/collections.zil#L5) `pub struct Removal { pub found:bool; pub value:i64 }`
-- [`L7`](../../lib/std/collections.zil#L7) `pub package I64Map { manages entries:Store<Entry> }`
-- [`L8`](../../lib/std/collections.zil#L8) `pub package I64Set { manages entries:Store<i64> }`
+- [`L4`](../../lib/std/collections.zil#L4) `pub struct Put { pub replaced: bool; pub previous: i64 }`
+- [`L5`](../../lib/std/collections.zil#L5) `pub struct Removal { pub found: bool; pub value: i64 }`
+- [`L7`](../../lib/std/collections.zil#L7) `pub struct I64Map { entries: Vec<Entry> }`
+- [`L8`](../../lib/std/collections.zil#L8) `pub struct I64Set { entries: Vec<i64> }`
 
 **公开函数**
 
-- [`L45`](../../lib/std/collections.zil#L45) `pub fn map_new()->I64Map`
-- [`L46`](../../lib/std/collections.zil#L46) `pub fn map_len(value:I64Map^)->i64`
-- [`L47`](../../lib/std/collections.zil#L47) `pub fn map_capacity(value:I64Map^)->i64`
-- [`L48`](../../lib/std/collections.zil#L48) `pub fn map_get(value:I64Map^,key:i64)->Option<i64>`
-- [`L53`](../../lib/std/collections.zil#L53) `pub fn map_insert(value:I64Map~,key:i64,item:i64)->Put!Error`
-- [`L73`](../../lib/std/collections.zil#L73) `pub fn map_remove(value:I64Map~,key:i64)->Removal!Error`
-- [`L89`](../../lib/std/collections.zil#L89) `pub fn set_new()->I64Set`
-- [`L90`](../../lib/std/collections.zil#L90) `pub fn set_len(value:I64Set^)->i64`
-- [`L91`](../../lib/std/collections.zil#L91) `pub fn set_capacity(value:I64Set^)->i64`
-- [`L92`](../../lib/std/collections.zil#L92) `pub fn set_contains(value:I64Set^,key:i64)->bool`
-- [`L95`](../../lib/std/collections.zil#L95) `pub fn set_insert(value:I64Set~,key:i64)->bool!Error`
-- [`L110`](../../lib/std/collections.zil#L110) `pub fn set_remove(value:I64Set~,key:i64)->bool!Error`
+- [`L49`](../../lib/std/collections.zil#L49) `pub fn map_new() -> I64Map`
+- [`L50`](../../lib/std/collections.zil#L50) `pub fn map_len(value: I64Map^) -> i64`
+- [`L51`](../../lib/std/collections.zil#L51) `pub fn map_capacity(value: I64Map^) -> i64`
+- [`L53`](../../lib/std/collections.zil#L53) `pub fn map_get(value: I64Map^, key: i64) -> Option<i64>`
+- [`L59`](../../lib/std/collections.zil#L59) `pub fn map_insert(value: I64Map~, key: i64, item: i64) -> Put!Error`
+- [`L80`](../../lib/std/collections.zil#L80) `pub fn map_remove(value: I64Map~, key: i64) -> Removal!Error`
+- [`L96`](../../lib/std/collections.zil#L96) `pub fn set_new() -> I64Set`
+- [`L97`](../../lib/std/collections.zil#L97) `pub fn set_len(value: I64Set^) -> i64`
+- [`L98`](../../lib/std/collections.zil#L98) `pub fn set_capacity(value: I64Set^) -> i64`
+- [`L100`](../../lib/std/collections.zil#L100) `pub fn set_contains(value: I64Set^, key: i64) -> bool`
+- [`L104`](../../lib/std/collections.zil#L104) `pub fn set_insert(value: I64Set~, key: i64) -> bool!Error`
+- [`L120`](../../lib/std/collections.zil#L120) `pub fn set_remove(value: I64Set~, key: i64) -> bool!Error`
 
 <a id="std-pod_hash_map"></a>
 ### `std.pod_hash_map`
@@ -248,22 +248,22 @@ IEEE 754 `f32`/`f64` 文本解析与格式化。源码：[`lib/std/float.zil`](.
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L6`](../../lib/std/pod_hash_map.zil#L6) `pub package PodHashMap<K:Copy+StoreElement,V:Copy+StoreElement> { manages entries:Store<Entry<K,V>>; manages buckets:Store<i64>; limit:i64 }`
+- [`L6`](../../lib/std/pod_hash_map.zil#L6) `pub struct PodHashMap<K: Copy, V: Copy> { entries: Vec<Entry<K, V>>; buckets: Vec<i64>; limit: i64 }`
 - [`L7`](../../lib/std/pod_hash_map.zil#L7) `pub enum Error { Capacity, Allocation, Internal }`
-- [`L8`](../../lib/std/pod_hash_map.zil#L8) `pub struct Pair<K:Copy,V:Copy> { pub key:K; pub value:V }`
+- [`L8`](../../lib/std/pod_hash_map.zil#L8) `pub struct Pair<K: Copy, V: Copy> { pub key: K; pub value: V }`
 
 **公开函数**
 
-- [`L39`](../../lib/std/pod_hash_map.zil#L39) `pub fn with_capacity<K:Copy+StoreElement,V:Copy+StoreElement>(limit:i64)->PodHashMap<K,V>!Error`
-- [`L56`](../../lib/std/pod_hash_map.zil#L56) `pub fn len<K:Copy+StoreElement,V:Copy+StoreElement>(map:PodHashMap<K,V>^)->i64`
-- [`L57`](../../lib/std/pod_hash_map.zil#L57) `pub fn capacity<K:Copy+StoreElement,V:Copy+StoreElement>(map:PodHashMap<K,V>^)->i64`
-- [`L59`](../../lib/std/pod_hash_map.zil#L59) `pub fn at<K:Copy+StoreElement,V:Copy+StoreElement>(map:PodHashMap<K,V>^,index:i64)->Option<Pair<K,V>>`
-- [`L64`](../../lib/std/pod_hash_map.zil#L64) `pub fn get<K:Copy+StoreElement,V:Copy+StoreElement,E:Fn(K,K)->bool,H:Fn(K)->i64>(map:PodHashMap<K,V>^,key:K,equals:E^,hash:H^)->Option<V>`
-- [`L70`](../../lib/std/pod_hash_map.zil#L70) `pub fn insert<K:Copy+StoreElement,V:Copy+StoreElement,E:Fn(K,K)->bool,H:Fn(K)->i64>(map:PodHashMap<K,V>~,key:K,value:V,equals:E^,hash:H^)->Option<V>!Error`
-- [`L86`](../../lib/std/pod_hash_map.zil#L86) `pub fn remove<K:Copy+StoreElement,V:Copy+StoreElement,E:Fn(K,K)->bool,H:Fn(K)->i64>(map:PodHashMap<K,V>~,key:K,equals:E^,hash:H^)->Option<V>!Error`
-- [`L114`](../../lib/std/pod_hash_map.zil#L114) `pub fn reserve<K:Copy+StoreElement,V:Copy+StoreElement,E:Fn(K,K)->bool,H:Fn(K)->i64>(map:PodHashMap<K,V>~,capacity:i64,equals:E^,hash:H^)->void!Error`
-- [`L136`](../../lib/std/pod_hash_map.zil#L136) `pub fn insert_growing<K:Copy+StoreElement,V:Copy+StoreElement,E:Fn(K,K)->bool,H:Fn(K)->i64>(map:PodHashMap<K,V>~,key:K,value:V,equals:E^,hash:H^)->Option<V>!Error`
-- [`L153`](../../lib/std/pod_hash_map.zil#L153) `pub fn clear<K:Copy+StoreElement,V:Copy+StoreElement>(map:PodHashMap<K,V>~)->i64`
+- [`L42`](../../lib/std/pod_hash_map.zil#L42) `pub fn with_capacity<K: Copy, V: Copy>(limit: i64) -> PodHashMap<K, V>!Error`
+- [`L60`](../../lib/std/pod_hash_map.zil#L60) `pub fn len<K: Copy, V: Copy>(map: PodHashMap<K, V>^) -> i64`
+- [`L61`](../../lib/std/pod_hash_map.zil#L61) `pub fn capacity<K: Copy, V: Copy>(map: PodHashMap<K, V>^) -> i64`
+- [`L64`](../../lib/std/pod_hash_map.zil#L64) `pub fn at<K: Copy, V: Copy>(map: PodHashMap<K, V>^, index: i64) -> Option<Pair<K, V>>`
+- [`L70`](../../lib/std/pod_hash_map.zil#L70) `pub fn get<K: Copy, V: Copy, E: Fn(K, K) -> bool, H: Fn(K) -> i64>(map: PodHashMap<K, V>^, key: K, equals: E^, hash: H^) -> Option<V>`
+- [`L77`](../../lib/std/pod_hash_map.zil#L77) `pub fn insert<K: Copy, V: Copy, E: Fn(K, K) -> bool, H: Fn(K) -> i64>(map: PodHashMap<K, V>~, key: K, value: V, equals: E^, hash: H^) -> Option<V>!Error`
+- [`L94`](../../lib/std/pod_hash_map.zil#L94) `pub fn remove<K: Copy, V: Copy, E: Fn(K, K) -> bool, H: Fn(K) -> i64>(map: PodHashMap<K, V>~, key: K, equals: E^, hash: H^) -> Option<V>!Error`
+- [`L122`](../../lib/std/pod_hash_map.zil#L122) `pub fn reserve<K: Copy, V: Copy, E: Fn(K, K) -> bool, H: Fn(K) -> i64>(map: PodHashMap<K, V>~, capacity: i64, equals: E^, hash: H^) -> void!Error`
+- [`L144`](../../lib/std/pod_hash_map.zil#L144) `pub fn insert_growing<K: Copy, V: Copy, E: Fn(K, K) -> bool, H: Fn(K) -> i64>(map: PodHashMap<K, V>~, key: K, value: V, equals: E^, hash: H^) -> Option<V>!Error`
+- [`L161`](../../lib/std/pod_hash_map.zil#L161) `pub fn clear<K: Copy, V: Copy>(map: PodHashMap<K, V>~) -> i64`
 
 <a id="std-pod_hash_set"></a>
 ### `std.pod_hash_set`
@@ -272,20 +272,20 @@ IEEE 754 `f32`/`f64` 文本解析与格式化。源码：[`lib/std/float.zil`](.
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L5`](../../lib/std/pod_hash_set.zil#L5) `pub package PodHashSet<K:Copy+StoreElement> { state:pod_hash_map.PodHashMap<K,bool> }`
+- [`L5`](../../lib/std/pod_hash_set.zil#L5) `pub struct PodHashSet<K: Copy> { state: pod_hash_map.PodHashMap<K, bool> }`
 
 **公开函数**
 
-- [`L7`](../../lib/std/pod_hash_set.zil#L7) `pub fn with_capacity<K:Copy+StoreElement>(capacity:i64)->PodHashSet<K>!pod_hash_map.Error`
-- [`L11`](../../lib/std/pod_hash_set.zil#L11) `pub fn len<K:Copy+StoreElement>(set:PodHashSet<K>^)->i64`
-- [`L12`](../../lib/std/pod_hash_set.zil#L12) `pub fn capacity<K:Copy+StoreElement>(set:PodHashSet<K>^)->i64`
-- [`L13`](../../lib/std/pod_hash_set.zil#L13) `pub fn key_at<K:Copy+StoreElement>(set:PodHashSet<K>^,index:i64)->Option<K>`
-- [`L19`](../../lib/std/pod_hash_set.zil#L19) `pub fn contains<K:Copy+StoreElement,E:Fn(K,K)->bool,H:Fn(K)->i64>(set:PodHashSet<K>^,key:K,equals:E^,hash:H^)->bool`
-- [`L25`](../../lib/std/pod_hash_set.zil#L25) `pub fn insert<K:Copy+StoreElement,E:Fn(K,K)->bool,H:Fn(K)->i64>(set:PodHashSet<K>~,key:K,equals:E^,hash:H^)->bool!pod_hash_map.Error`
-- [`L32`](../../lib/std/pod_hash_set.zil#L32) `pub fn insert_growing<K:Copy+StoreElement,E:Fn(K,K)->bool,H:Fn(K)->i64>(set:PodHashSet<K>~,key:K,equals:E^,hash:H^)->bool!pod_hash_map.Error`
-- [`L39`](../../lib/std/pod_hash_set.zil#L39) `pub fn reserve<K:Copy+StoreElement,E:Fn(K,K)->bool,H:Fn(K)->i64>(set:PodHashSet<K>~,capacity:i64,equals:E^,hash:H^)->void!pod_hash_map.Error`
-- [`L42`](../../lib/std/pod_hash_set.zil#L42) `pub fn remove<K:Copy+StoreElement,E:Fn(K,K)->bool,H:Fn(K)->i64>(set:PodHashSet<K>~,key:K,equals:E^,hash:H^)->bool!pod_hash_map.Error`
-- [`L49`](../../lib/std/pod_hash_set.zil#L49) `pub fn clear<K:Copy+StoreElement>(set:PodHashSet<K>~)->i64`
+- [`L7`](../../lib/std/pod_hash_set.zil#L7) `pub fn with_capacity<K: Copy>(capacity: i64) -> PodHashSet<K>!pod_hash_map.Error`
+- [`L12`](../../lib/std/pod_hash_set.zil#L12) `pub fn len<K: Copy>(set: PodHashSet<K>^) -> i64`
+- [`L13`](../../lib/std/pod_hash_set.zil#L13) `pub fn capacity<K: Copy>(set: PodHashSet<K>^) -> i64`
+- [`L15`](../../lib/std/pod_hash_set.zil#L15) `pub fn key_at<K: Copy>(set: PodHashSet<K>^, index: i64) -> Option<K>`
+- [`L22`](../../lib/std/pod_hash_set.zil#L22) `pub fn contains<K: Copy, E: Fn(K, K) -> bool, H: Fn(K) -> i64>(set: PodHashSet<K>^, key: K, equals: E^, hash: H^) -> bool`
+- [`L29`](../../lib/std/pod_hash_set.zil#L29) `pub fn insert<K: Copy, E: Fn(K, K) -> bool, H: Fn(K) -> i64>(set: PodHashSet<K>~, key: K, equals: E^, hash: H^) -> bool!pod_hash_map.Error`
+- [`L37`](../../lib/std/pod_hash_set.zil#L37) `pub fn insert_growing<K: Copy, E: Fn(K, K) -> bool, H: Fn(K) -> i64>(set: PodHashSet<K>~, key: K, equals: E^, hash: H^) -> bool!pod_hash_map.Error`
+- [`L45`](../../lib/std/pod_hash_set.zil#L45) `pub fn reserve<K: Copy, E: Fn(K, K) -> bool, H: Fn(K) -> i64>(set: PodHashSet<K>~, capacity: i64, equals: E^, hash: H^) -> void!pod_hash_map.Error`
+- [`L49`](../../lib/std/pod_hash_set.zil#L49) `pub fn remove<K: Copy, E: Fn(K, K) -> bool, H: Fn(K) -> i64>(set: PodHashSet<K>~, key: K, equals: E^, hash: H^) -> bool!pod_hash_map.Error`
+- [`L57`](../../lib/std/pod_hash_set.zil#L57) `pub fn clear<K: Copy>(set: PodHashSet<K>~) -> i64`
 
 <a id="std-i64_hash_map"></a>
 ### `std.i64_hash_map`
@@ -294,18 +294,18 @@ IEEE 754 `f32`/`f64` 文本解析与格式化。源码：[`lib/std/float.zil`](.
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L3`](../../lib/std/i64_hash_map.zil#L3) `pub package I64HashMap { manages entries:Store<Entry>; manages buckets:Store<i64>; limit:i64 }`
+- [`L3`](../../lib/std/i64_hash_map.zil#L3) `pub struct I64HashMap { entries: Vec<Entry>; buckets: Vec<i64>; limit: i64 }`
 - [`L4`](../../lib/std/i64_hash_map.zil#L4) `pub enum Error { Capacity, Allocation, Internal }`
-- [`L5`](../../lib/std/i64_hash_map.zil#L5) `pub struct Pair { pub key:i64; pub value:i64 }`
+- [`L5`](../../lib/std/i64_hash_map.zil#L5) `pub struct Pair { pub key: i64; pub value: i64 }`
 
 **公开函数**
 
-- [`L36`](../../lib/std/i64_hash_map.zil#L36) `pub fn with_capacity(limit:i64)->I64HashMap!Error`
-- [`L53`](../../lib/std/i64_hash_map.zil#L53) `pub fn len(map:I64HashMap^)->i64`
-- [`L55`](../../lib/std/i64_hash_map.zil#L55) `pub fn at(map:I64HashMap^,index:i64)->Option<Pair>`
-- [`L60`](../../lib/std/i64_hash_map.zil#L60) `pub fn get(map:I64HashMap^,key:i64)->Option<i64>`
-- [`L66`](../../lib/std/i64_hash_map.zil#L66) `pub fn insert(map:I64HashMap~,key:i64,value:i64)->Option<i64>!Error`
-- [`L82`](../../lib/std/i64_hash_map.zil#L82) `pub fn remove(map:I64HashMap~,key:i64)->Option<i64>!Error`
+- [`L39`](../../lib/std/i64_hash_map.zil#L39) `pub fn with_capacity(limit: i64) -> I64HashMap!Error`
+- [`L57`](../../lib/std/i64_hash_map.zil#L57) `pub fn len(map: I64HashMap^) -> i64`
+- [`L60`](../../lib/std/i64_hash_map.zil#L60) `pub fn at(map: I64HashMap^, index: i64) -> Option<Pair>`
+- [`L66`](../../lib/std/i64_hash_map.zil#L66) `pub fn get(map: I64HashMap^, key: i64) -> Option<i64>`
+- [`L73`](../../lib/std/i64_hash_map.zil#L73) `pub fn insert(map: I64HashMap~, key: i64, value: i64) -> Option<i64>!Error`
+- [`L90`](../../lib/std/i64_hash_map.zil#L90) `pub fn remove(map: I64HashMap~, key: i64) -> Option<i64>!Error`
 
 <a id="std-i64_hash_set"></a>
 ### `std.i64_hash_set`
@@ -314,16 +314,16 @@ IEEE 754 `f32`/`f64` 文本解析与格式化。源码：[`lib/std/float.zil`](.
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L4`](../../lib/std/i64_hash_set.zil#L4) `pub package I64HashSet { state:i64_hash_map.I64HashMap }`
+- [`L4`](../../lib/std/i64_hash_set.zil#L4) `pub struct I64HashSet { state: i64_hash_map.I64HashMap }`
 
 **公开函数**
 
-- [`L5`](../../lib/std/i64_hash_set.zil#L5) `pub fn with_capacity(limit:i64)->I64HashSet!i64_hash_map.Error`
-- [`L9`](../../lib/std/i64_hash_set.zil#L9) `pub fn len(set:I64HashSet^)->i64`
-- [`L10`](../../lib/std/i64_hash_set.zil#L10) `pub fn key_at(set:I64HashSet^,index:i64)->Option<i64>`
-- [`L16`](../../lib/std/i64_hash_set.zil#L16) `pub fn contains(set:I64HashSet^,key:i64)->bool`
-- [`L22`](../../lib/std/i64_hash_set.zil#L22) `pub fn insert(set:I64HashSet~,key:i64)->bool!i64_hash_map.Error`
-- [`L34`](../../lib/std/i64_hash_set.zil#L34) `pub fn remove(set:I64HashSet~,key:i64)->bool!i64_hash_map.Error`
+- [`L6`](../../lib/std/i64_hash_set.zil#L6) `pub fn with_capacity(limit: i64) -> I64HashSet!i64_hash_map.Error`
+- [`L11`](../../lib/std/i64_hash_set.zil#L11) `pub fn len(set: I64HashSet^) -> i64`
+- [`L13`](../../lib/std/i64_hash_set.zil#L13) `pub fn key_at(set: I64HashSet^, index: i64) -> Option<i64>`
+- [`L20`](../../lib/std/i64_hash_set.zil#L20) `pub fn contains(set: I64HashSet^, key: i64) -> bool`
+- [`L27`](../../lib/std/i64_hash_set.zil#L27) `pub fn insert(set: I64HashSet~, key: i64) -> bool!i64_hash_map.Error`
+- [`L40`](../../lib/std/i64_hash_set.zil#L40) `pub fn remove(set: I64HashSet~, key: i64) -> bool!i64_hash_map.Error`
 
 <a id="std-string_map"></a>
 ### `std.string_map`
@@ -333,19 +333,19 @@ IEEE 754 `f32`/`f64` 文本解析与格式化。源码：[`lib/std/float.zil`](.
 **公开类型（Types / Resources / Packages / Enums）**
 
 - [`L5`](../../lib/std/string_map.zil#L5) `pub enum Failure { Capacity, Allocation, Internal }`
-- [`L6`](../../lib/std/string_map.zil#L6) `pub package InsertError { pub key:string.String; pub reason:Failure }`
-- [`L7`](../../lib/std/string_map.zil#L7) `pub struct Put { pub replaced:bool; pub previous:i64 }`
-- [`L8`](../../lib/std/string_map.zil#L8) `pub package StringMap { manages keys:Store<string.String>; manages values:Store<i64> }`
+- [`L6`](../../lib/std/string_map.zil#L6) `pub struct InsertError { pub key: string.String; pub reason: Failure }`
+- [`L7`](../../lib/std/string_map.zil#L7) `pub struct Put { pub replaced: bool; pub previous: i64 }`
+- [`L8`](../../lib/std/string_map.zil#L8) `pub struct StringMap { keys: Vec<string.String>; values: Vec<i64> }`
 
 **公开函数**
 
-- [`L27`](../../lib/std/string_map.zil#L27) `pub fn new()->StringMap`
-- [`L28`](../../lib/std/string_map.zil#L28) `pub fn len(map:StringMap^)->i64`
-- [`L29`](../../lib/std/string_map.zil#L29) `pub fn get(map:StringMap^,key:string.String^)->Option<i64>`
-- [`L37`](../../lib/std/string_map.zil#L37) `pub fn key_clone_at(map:StringMap^,index:i64,byte_limit:i64)->string.String!string.Error`
-- [`L42`](../../lib/std/string_map.zil#L42) `pub fn value_at(map:StringMap^,index:i64)->Option<i64>`
-- [`L48`](../../lib/std/string_map.zil#L48) `pub fn insert(map:StringMap~,key:string.String,value:i64)->Put!InsertError`
-- [`L81`](../../lib/std/string_map.zil#L81) `pub fn remove(map:StringMap~,key:string.String^)->Option<i64>!Failure`
+- [`L54`](../../lib/std/string_map.zil#L54) `pub fn new() -> StringMap`
+- [`L55`](../../lib/std/string_map.zil#L55) `pub fn len(map: StringMap^) -> i64`
+- [`L57`](../../lib/std/string_map.zil#L57) `pub fn get(map: StringMap^, key: string.String^) -> Option<i64>`
+- [`L66`](../../lib/std/string_map.zil#L66) `pub fn key_clone_at(map: StringMap^, index: i64, byte_limit: i64) -> string.String!string.Error`
+- [`L72`](../../lib/std/string_map.zil#L72) `pub fn value_at(map: StringMap^, index: i64) -> Option<i64>`
+- [`L79`](../../lib/std/string_map.zil#L79) `pub fn insert(map: StringMap~, key: string.String, value: i64) -> Put!InsertError`
+- [`L112`](../../lib/std/string_map.zil#L112) `pub fn remove(map: StringMap~, key: string.String^) -> Option<i64>!Failure`
 
 <a id="std-owning_entries"></a>
 ### `std.owning_entries`
@@ -354,17 +354,17 @@ IEEE 754 `f32`/`f64` 文本解析与格式化。源码：[`lib/std/float.zil`](.
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L5`](../../lib/std/owning_entries.zil#L5) `pub package Entry<K:StoreElement,V:StoreElement> { pub key:K; pub value:V }`
-- [`L6`](../../lib/std/owning_entries.zil#L6) `pub package OwningEntries<K:StoreElement,V:StoreElement> { manages items:Store<Entry<K,V>> }`
+- [`L4`](../../lib/std/owning_entries.zil#L4) `pub struct Entry<K, V> { pub key: K; pub value: V }`
+- [`L5`](../../lib/std/owning_entries.zil#L5) `pub struct OwningEntries<K, V> { items: Vec<Entry<K, V>> }`
 
 **公开函数**
 
-- [`L8`](../../lib/std/owning_entries.zil#L8) `pub fn new<K:StoreElement,V:StoreElement>()->OwningEntries<K,V>`
-- [`L12`](../../lib/std/owning_entries.zil#L12) `pub fn len<K:StoreElement,V:StoreElement>(entries:OwningEntries<K,V>^)->i64`
-- [`L16`](../../lib/std/owning_entries.zil#L16) `pub fn reserve<K:StoreElement,V:StoreElement>(entries:OwningEntries<K,V>~,capacity:i64)->bool`
-- [`L21`](../../lib/std/owning_entries.zil#L21) `pub fn push<K:StoreElement,V:StoreElement>(entries:OwningEntries<K,V>~,entry:Entry<K,V>)->void!Entry<K,V>`
-- [`L27`](../../lib/std/owning_entries.zil#L27) `pub fn insert_at<K:StoreElement,V:StoreElement>(entries:OwningEntries<K,V>~,index:i64,entry:Entry<K,V>)->void!Entry<K,V>`
-- [`L35`](../../lib/std/owning_entries.zil#L35) `pub fn remove_at<K:StoreElement,V:StoreElement>(entries:OwningEntries<K,V>~,index:i64)->Entry<K,V>!void`
+- [`L53`](../../lib/std/owning_entries.zil#L53) `pub fn new<K, V>() -> OwningEntries<K, V>`
+- [`L57`](../../lib/std/owning_entries.zil#L57) `pub fn len<K, V>(entries: OwningEntries<K, V>^) -> i64`
+- [`L61`](../../lib/std/owning_entries.zil#L61) `pub fn reserve<K, V>(entries: OwningEntries<K, V>~, capacity: i64) -> bool`
+- [`L66`](../../lib/std/owning_entries.zil#L66) `pub fn push<K, V>(entries: OwningEntries<K, V>~, entry: Entry<K, V>) -> void!Entry<K, V>`
+- [`L72`](../../lib/std/owning_entries.zil#L72) `pub fn insert_at<K, V>(entries: OwningEntries<K, V>~, index: i64, entry: Entry<K, V>) -> void!Entry<K, V>`
+- [`L80`](../../lib/std/owning_entries.zil#L80) `pub fn remove_at<K, V>(entries: OwningEntries<K, V>~, index: i64) -> Entry<K, V>!void`
 
 <a id="std-owning_map"></a>
 ### `std.owning_map`
@@ -373,24 +373,24 @@ IEEE 754 `f32`/`f64` 文本解析与格式化。源码：[`lib/std/float.zil`](.
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L7`](../../lib/std/owning_map.zil#L7) `pub package OwningMap<K:StoreElement+KeyEq,V:StoreElement> { manages items:Store<owning_entries.Entry<K,V>> }`
+- [`L6`](../../lib/std/owning_map.zil#L6) `pub struct OwningMap<K: KeyEq, V> { items: Vec<owning_entries.Entry<K, V>> }`
 
 **公开 Trait**
 
-- [`L6`](../../lib/std/owning_map.zil#L6) `pub trait KeyEq`
-  - `fn same(self:Self^,other:Self^)->bool`
+- [`L5`](../../lib/std/owning_map.zil#L5) `pub trait KeyEq`
+  - `fn same(self: Self^, other: Self^) -> bool`
 
 **公开函数**
 
-- [`L11`](../../lib/std/owning_map.zil#L11) `pub fn new<K:StoreElement+KeyEq,V:StoreElement>()->OwningMap<K,V>`
-- [`L15`](../../lib/std/owning_map.zil#L15) `pub fn len<K:StoreElement+KeyEq,V:StoreElement>(map:OwningMap<K,V>^)->i64`
-- [`L20`](../../lib/std/owning_map.zil#L20) `pub fn find<K:StoreElement+KeyEq,V:StoreElement>(map:OwningMap<K,V>^,key:K^)->i64`
-- [`L31`](../../lib/std/owning_map.zil#L31) `pub fn contains<K:StoreElement+KeyEq,V:StoreElement>(map:OwningMap<K,V>^,key:K^)->bool`
-- [`L37`](../../lib/std/owning_map.zil#L37) `pub fn get_copy<K:StoreElement+KeyEq,V:Copy+StoreElement>(map:OwningMap<K,V>^,key:K^)->Option<V>`
-- [`L45`](../../lib/std/owning_map.zil#L45) `pub fn get<@s,K:StoreElement+KeyEq,V:StoreElement>(map:OwningMap<K,V>^s,key:K^)->Option<V^s>`
-- [`L56`](../../lib/std/owning_map.zil#L56) `pub fn insert_or_replace<K:StoreElement+KeyEq,V:StoreElement>(map:OwningMap<K,V>~,entry:owning_entries.Entry<K,V>)->bool!owning_entries.Entry<K,V>`
-- [`L76`](../../lib/std/owning_map.zil#L76) `pub fn replace_existing<K:StoreElement+KeyEq,V:StoreElement>(map:OwningMap<K,V>~,entry:owning_entries.Entry<K,V>,replaced:bool~)->owning_entries.Entry<K,V>`
-- [`L92`](../../lib/std/owning_map.zil#L92) `pub fn take<K:StoreElement+KeyEq,V:StoreElement>(map:OwningMap<K,V>~,key:K^)->owning_entries.Entry<K,V>!void`
+- [`L35`](../../lib/std/owning_map.zil#L35) `pub fn new<K: KeyEq, V>() -> OwningMap<K, V>`
+- [`L39`](../../lib/std/owning_map.zil#L39) `pub fn len<K: KeyEq, V>(map: OwningMap<K, V>^) -> i64`
+- [`L44`](../../lib/std/owning_map.zil#L44) `pub fn find<K: KeyEq, V>(map: OwningMap<K, V>^, key: K^) -> i64`
+- [`L55`](../../lib/std/owning_map.zil#L55) `pub fn contains<K: KeyEq, V>(map: OwningMap<K, V>^, key: K^) -> bool`
+- [`L61`](../../lib/std/owning_map.zil#L61) `pub fn get_copy<K: KeyEq, V: Copy>(map: OwningMap<K, V>^, key: K^) -> Option<V>`
+- [`L69`](../../lib/std/owning_map.zil#L69) `pub fn get<@s, K: KeyEq, V>(map: OwningMap<K, V>^s, key: K^) -> Option<V^s>`
+- [`L80`](../../lib/std/owning_map.zil#L80) `pub fn insert_or_replace<K: KeyEq, V>(map: OwningMap<K, V>~, entry: owning_entries.Entry<K, V>) -> bool!owning_entries.Entry<K, V>`
+- [`L100`](../../lib/std/owning_map.zil#L100) `pub fn replace_existing<K: KeyEq, V>(map: OwningMap<K, V>~, entry: owning_entries.Entry<K, V>, replaced: bool~) -> owning_entries.Entry<K, V>`
+- [`L116`](../../lib/std/owning_map.zil#L116) `pub fn take<K: KeyEq, V>(map: OwningMap<K, V>~, key: K^) -> owning_entries.Entry<K, V>!void`
 
 <a id="std-owning_hash_map"></a>
 ### `std.owning_hash_map`
@@ -399,27 +399,27 @@ IEEE 754 `f32`/`f64` 文本解析与格式化。源码：[`lib/std/float.zil`](.
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L8`](../../lib/std/owning_hash_map.zil#L8) `pub enum Error { Capacity, Allocation, Internal }`
-- [`L10`](../../lib/std/owning_hash_map.zil#L10) `pub package OwningHashMap<K:StoreElement+owning_map.KeyEq+KeyHash,V:StoreElement> { manages entries:Store<owning_entries.Entry<K,V>> manages buckets:Store<i64> limit:i64 }`
+- [`L7`](../../lib/std/owning_hash_map.zil#L7) `pub enum Error { Capacity, Allocation, Internal }`
+- [`L10`](../../lib/std/owning_hash_map.zil#L10) `pub struct OwningHashMap<K: owning_map.KeyEq + KeyHash, V> { entries: Vec<owning_entries.Entry<K, V>> buckets: Vec<i64> limit: i64 }`
 
 **公开 Trait**
 
-- [`L7`](../../lib/std/owning_hash_map.zil#L7) `pub trait KeyHash`
-  - `fn hash(self:Self^)->i64`
+- [`L6`](../../lib/std/owning_hash_map.zil#L6) `pub trait KeyHash`
+  - `fn hash(self: Self^) -> i64`
 
 **公开函数**
 
-- [`L16`](../../lib/std/owning_hash_map.zil#L16) `pub fn new<K:StoreElement+owning_map.KeyEq+KeyHash,V:StoreElement>()->OwningHashMap<K,V>`
-- [`L19`](../../lib/std/owning_hash_map.zil#L19) `pub fn len<K:StoreElement+owning_map.KeyEq+KeyHash,V:StoreElement>(map:OwningHashMap<K,V>^)->i64`
-- [`L20`](../../lib/std/owning_hash_map.zil#L20) `pub fn capacity<K:StoreElement+owning_map.KeyEq+KeyHash,V:StoreElement>(map:OwningHashMap<K,V>^)->i64`
-- [`L46`](../../lib/std/owning_hash_map.zil#L46) `pub fn contains<K:StoreElement+owning_map.KeyEq+KeyHash,V:StoreElement>(map:OwningHashMap<K,V>^,key:K^)->bool`
-- [`L47`](../../lib/std/owning_hash_map.zil#L47) `pub fn get<@s,K:StoreElement+owning_map.KeyEq+KeyHash,V:StoreElement>(map:OwningHashMap<K,V>^s,key:K^)->Option<V^s>`
-- [`L53`](../../lib/std/owning_hash_map.zil#L53) `pub fn key_at<@s,K:StoreElement+owning_map.KeyEq+KeyHash,V:StoreElement>(map:OwningHashMap<K,V>^s,index:i64)->Option<K^s>`
-- [`L60`](../../lib/std/owning_hash_map.zil#L60) `pub fn reserve<K:StoreElement+owning_map.KeyEq+KeyHash,V:StoreElement>(map:OwningHashMap<K,V>~,capacity:i64)->void!Error`
-- [`L98`](../../lib/std/owning_hash_map.zil#L98) `pub fn take<K:StoreElement+owning_map.KeyEq+KeyHash,V:StoreElement>(map:OwningHashMap<K,V>~,key:K^)->owning_entries.Entry<K,V>!void`
-- [`L107`](../../lib/std/owning_hash_map.zil#L107) `pub fn insert<K:StoreElement+owning_map.KeyEq+KeyHash,V:StoreElement>(map:OwningHashMap<K,V>~,entry:owning_entries.Entry<K,V>)->bool!owning_entries.Entry<K,V>`
-- [`L137`](../../lib/std/owning_hash_map.zil#L137) `pub fn clear<K:StoreElement+owning_map.KeyEq+KeyHash,V:StoreElement>(map:OwningHashMap<K,V>~)->i64`
-- [`L147`](../../lib/std/owning_hash_map.zil#L147) `pub fn into_entries<K:StoreElement+owning_map.KeyEq+KeyHash,V:StoreElement>(map:OwningHashMap<K,V>)->Store<owning_entries.Entry<K,V>> contract {result(give)}`
+- [`L41`](../../lib/std/owning_hash_map.zil#L41) `pub fn new<K: owning_map.KeyEq + KeyHash, V>() -> OwningHashMap<K, V>`
+- [`L45`](../../lib/std/owning_hash_map.zil#L45) `pub fn len<K: owning_map.KeyEq + KeyHash, V>(map: OwningHashMap<K, V>^) -> i64`
+- [`L46`](../../lib/std/owning_hash_map.zil#L46) `pub fn capacity<K: owning_map.KeyEq + KeyHash, V>(map: OwningHashMap<K, V>^) -> i64`
+- [`L74`](../../lib/std/owning_hash_map.zil#L74) `pub fn contains<K: owning_map.KeyEq + KeyHash, V>(map: OwningHashMap<K, V>^, key: K^) -> bool`
+- [`L79`](../../lib/std/owning_hash_map.zil#L79) `pub fn get<@s, K: owning_map.KeyEq + KeyHash, V>(map: OwningHashMap<K, V>^s, key: K^) -> Option<V^s>`
+- [`L86`](../../lib/std/owning_hash_map.zil#L86) `pub fn key_at<@s, K: owning_map.KeyEq + KeyHash, V>(map: OwningHashMap<K, V>^s, index: i64) -> Option<K^s>`
+- [`L94`](../../lib/std/owning_hash_map.zil#L94) `pub fn reserve<K: owning_map.KeyEq + KeyHash, V>(map: OwningHashMap<K, V>~, capacity: i64) -> void!Error`
+- [`L134`](../../lib/std/owning_hash_map.zil#L134) `pub fn take<K: owning_map.KeyEq + KeyHash, V>(map: OwningHashMap<K, V>~, key: K^) -> owning_entries.Entry<K, V>!void`
+- [`L144`](../../lib/std/owning_hash_map.zil#L144) `pub fn insert<K: owning_map.KeyEq + KeyHash, V>(map: OwningHashMap<K, V>~, entry: owning_entries.Entry<K, V>) -> bool!owning_entries.Entry<K, V>`
+- [`L175`](../../lib/std/owning_hash_map.zil#L175) `pub fn clear<K: owning_map.KeyEq + KeyHash, V>(map: OwningHashMap<K, V>~) -> i64`
+- [`L185`](../../lib/std/owning_hash_map.zil#L185) `pub fn into_entries<K: owning_map.KeyEq + KeyHash, V>(map: OwningHashMap<K, V>) -> Vec<owning_entries.Entry<K, V>>`
 
 <a id="std-owning_hash_set"></a>
 ### `std.owning_hash_set`
@@ -428,20 +428,20 @@ IEEE 754 `f32`/`f64` 文本解析与格式化。源码：[`lib/std/float.zil`](.
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L4`](../../lib/std/owning_hash_set.zil#L4) `pub package OwningHashSet<K:StoreElement+owning_map.KeyEq+owning_hash_map.KeyHash> { state:owning_hash_map.OwningHashMap<K,bool> }`
+- [`L5`](../../lib/std/owning_hash_set.zil#L5) `pub struct OwningHashSet<K: owning_map.KeyEq + owning_hash_map.KeyHash> { state: owning_hash_map.OwningHashMap<K, bool> }`
 
 **公开函数**
 
-- [`L5`](../../lib/std/owning_hash_set.zil#L5) `pub fn new<K:StoreElement+owning_map.KeyEq+owning_hash_map.KeyHash>()->OwningHashSet<K>`
-- [`L8`](../../lib/std/owning_hash_set.zil#L8) `pub fn len<K:StoreElement+owning_map.KeyEq+owning_hash_map.KeyHash>(set:OwningHashSet<K>^)->i64`
-- [`L9`](../../lib/std/owning_hash_set.zil#L9) `pub fn capacity<K:StoreElement+owning_map.KeyEq+owning_hash_map.KeyHash>(set:OwningHashSet<K>^)->i64`
-- [`L10`](../../lib/std/owning_hash_set.zil#L10) `pub fn reserve<K:StoreElement+owning_map.KeyEq+owning_hash_map.KeyHash>(set:OwningHashSet<K>~,capacity:i64)->void!owning_hash_map.Error`
-- [`L11`](../../lib/std/owning_hash_set.zil#L11) `pub fn contains<K:StoreElement+owning_map.KeyEq+owning_hash_map.KeyHash>(set:OwningHashSet<K>^,key:K^)->bool`
-- [`L12`](../../lib/std/owning_hash_set.zil#L12) `pub fn key_at<@s,K:StoreElement+owning_map.KeyEq+owning_hash_map.KeyHash>(set:OwningHashSet<K>^s,index:i64)->Option<K^s>`
-- [`L15`](../../lib/std/owning_hash_set.zil#L15) `pub fn insert<K:StoreElement+owning_map.KeyEq+owning_hash_map.KeyHash>(set:OwningHashSet<K>~,key:K)->bool!K`
-- [`L22`](../../lib/std/owning_hash_set.zil#L22) `pub fn take<K:StoreElement+owning_map.KeyEq+owning_hash_map.KeyHash>(set:OwningHashSet<K>~,key:K^)->K!void`
-- [`L26`](../../lib/std/owning_hash_set.zil#L26) `pub fn clear<K:StoreElement+owning_map.KeyEq+owning_hash_map.KeyHash>(set:OwningHashSet<K>~)->i64`
-- [`L30`](../../lib/std/owning_hash_set.zil#L30) `pub fn into_entries<K:StoreElement+owning_map.KeyEq+owning_hash_map.KeyHash>(set:OwningHashSet<K>)->Store<owning_entries.Entry<K,bool>> contract {result(give)}`
+- [`L9`](../../lib/std/owning_hash_set.zil#L9) `pub fn new<K: owning_map.KeyEq + owning_hash_map.KeyHash>() -> OwningHashSet<K>`
+- [`L13`](../../lib/std/owning_hash_set.zil#L13) `pub fn len<K: owning_map.KeyEq + owning_hash_map.KeyHash>(set: OwningHashSet<K>^) -> i64`
+- [`L17`](../../lib/std/owning_hash_set.zil#L17) `pub fn capacity<K: owning_map.KeyEq + owning_hash_map.KeyHash>(set: OwningHashSet<K>^) -> i64`
+- [`L21`](../../lib/std/owning_hash_set.zil#L21) `pub fn reserve<K: owning_map.KeyEq + owning_hash_map.KeyHash>(set: OwningHashSet<K>~, capacity: i64) -> void!owning_hash_map.Error`
+- [`L25`](../../lib/std/owning_hash_set.zil#L25) `pub fn contains<K: owning_map.KeyEq + owning_hash_map.KeyHash>(set: OwningHashSet<K>^, key: K^) -> bool`
+- [`L29`](../../lib/std/owning_hash_set.zil#L29) `pub fn key_at<@s, K: owning_map.KeyEq + owning_hash_map.KeyHash>(set: OwningHashSet<K>^s, index: i64) -> Option<K^s>`
+- [`L35`](../../lib/std/owning_hash_set.zil#L35) `pub fn insert<K: owning_map.KeyEq + owning_hash_map.KeyHash>(set: OwningHashSet<K>~, key: K) -> bool!K`
+- [`L43`](../../lib/std/owning_hash_set.zil#L43) `pub fn take<K: owning_map.KeyEq + owning_hash_map.KeyHash>(set: OwningHashSet<K>~, key: K^) -> K!void`
+- [`L48`](../../lib/std/owning_hash_set.zil#L48) `pub fn clear<K: owning_map.KeyEq + owning_hash_map.KeyHash>(set: OwningHashSet<K>~) -> i64`
+- [`L54`](../../lib/std/owning_hash_set.zil#L54) `pub fn into_entries<K: owning_map.KeyEq + owning_hash_map.KeyHash>(set: OwningHashSet<K>) -> Vec<owning_entries.Entry<K, bool>>`
 
 <a id="std-graph"></a>
 ### `std.graph`
@@ -450,35 +450,35 @@ IEEE 754 `f32`/`f64` 文本解析与格式化。源码：[`lib/std/float.zil`](.
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L11`](../../lib/std/graph.zil#L11) `pub enum Error { Capacity, Allocation, Invalid }`
-- [`L12`](../../lib/std/graph.zil#L12) `pub enum AddFailure { Capacity, Allocation }`
-- [`L13`](../../lib/std/graph.zil#L13) `pub package AddError { manages payload:ByteBuffer; pub reason:AddFailure }`
-- [`L14`](../../lib/std/graph.zil#L14) `pub struct NodeKey { pub ticket:i64 }`
-- [`L15`](../../lib/std/graph.zil#L15) `pub struct NodeSnapshot { pub key:NodeKey; pub value:i64 }`
-- [`L16`](../../lib/std/graph.zil#L16) `pub struct EdgeSnapshot { pub from:NodeKey; pub to:NodeKey }`
-- [`L20`](../../lib/std/graph.zil#L20) `pub package Graph { manages nodes:Store<Node>; manages edges:Store<Edge>; manages locations:Store<i64>; next_ticket:i64; issued:i64 }`
+- [`L10`](../../lib/std/graph.zil#L10) `pub enum Error { Capacity, Allocation, Invalid }`
+- [`L11`](../../lib/std/graph.zil#L11) `pub enum AddFailure { Capacity, Allocation }`
+- [`L12`](../../lib/std/graph.zil#L12) `pub struct AddError { payload: Vec<u8>; pub reason: AddFailure }`
+- [`L13`](../../lib/std/graph.zil#L13) `pub struct NodeKey { pub ticket: i64 }`
+- [`L14`](../../lib/std/graph.zil#L14) `pub struct NodeSnapshot { pub key: NodeKey; pub value: i64 }`
+- [`L15`](../../lib/std/graph.zil#L15) `pub struct EdgeSnapshot { pub from: NodeKey; pub to: NodeKey }`
+- [`L19`](../../lib/std/graph.zil#L19) `pub struct Graph { nodes: Vec<Node>; edges: Vec<Edge>; locations: Vec<i64>; next_ticket: i64; issued: i64 }`
 
 **公开函数**
 
-- [`L22`](../../lib/std/graph.zil#L22) `pub fn with_capacity(node_capacity:i64,edge_capacity:i64,ticket_capacity:i64)->Graph!Error`
-- [`L46`](../../lib/std/graph.zil#L46) `pub fn contains(graph:Graph^,key:NodeKey)->bool`
-- [`L47`](../../lib/std/graph.zil#L47) `pub fn get(graph:Graph^,key:NodeKey)->Option<NodeSnapshot>`
-- [`L53`](../../lib/std/graph.zil#L53) `pub fn physical_slot(graph:Graph^,key:NodeKey)->Option<i64>`
-- [`L58`](../../lib/std/graph.zil#L58) `pub fn node_count(graph:Graph^)->i64`
-- [`L67`](../../lib/std/graph.zil#L67) `pub fn issued_count(graph:Graph^)->i64`
-- [`L69`](../../lib/std/graph.zil#L69) `pub fn ticket_slots(graph:Graph^)->i64`
-- [`L71`](../../lib/std/graph.zil#L71) `pub fn add_with_payload(graph:Graph~,value:i64,give payload:ByteBuffer)->NodeKey!AddError`
-- [`L98`](../../lib/std/graph.zil#L98) `pub fn add(graph:Graph~,value:i64)->NodeKey!Error`
-- [`L110`](../../lib/std/graph.zil#L110) `pub fn recover_payload(failed:AddError)->ByteBuffer contract {result(give)}`
-- [`L113`](../../lib/std/graph.zil#L113) `pub fn payload_len(graph:Graph^,key:NodeKey)->Option<i64>`
-- [`L119`](../../lib/std/graph.zil#L119) `pub fn payload_byte(graph:Graph^,key:NodeKey,index:i64)->Option<u8>`
-- [`L129`](../../lib/std/graph.zil#L129) `pub fn remove(graph:Graph~,key:NodeKey)->bool`
-- [`L140`](../../lib/std/graph.zil#L140) `pub fn collect(graph:Graph~)->i64!Error`
-- [`L198`](../../lib/std/graph.zil#L198) `pub fn link(graph:Graph~,from:NodeKey,to:NodeKey)->i64!Error`
-- [`L208`](../../lib/std/graph.zil#L208) `pub fn edge(graph:Graph^,index:i64)->Option<EdgeSnapshot>`
-- [`L216`](../../lib/std/graph.zil#L216) `pub fn edge_count(graph:Graph^)->i64`
-- [`L231`](../../lib/std/graph.zil#L231) `pub fn take_payload(graph:Graph~,key:NodeKey)->ByteBuffer!Error contract {result(give)}`
-- [`L252`](../../lib/std/graph.zil#L252) `pub fn clear(graph:Graph~)->i64`
+- [`L46`](../../lib/std/graph.zil#L46) `pub fn with_capacity(node_capacity: i64, edge_capacity: i64, ticket_capacity: i64) -> Graph!Error`
+- [`L71`](../../lib/std/graph.zil#L71) `pub fn contains(graph: Graph^, key: NodeKey) -> bool`
+- [`L73`](../../lib/std/graph.zil#L73) `pub fn get(graph: Graph^, key: NodeKey) -> Option<NodeSnapshot>`
+- [`L80`](../../lib/std/graph.zil#L80) `pub fn physical_slot(graph: Graph^, key: NodeKey) -> Option<i64>`
+- [`L86`](../../lib/std/graph.zil#L86) `pub fn node_count(graph: Graph^) -> i64`
+- [`L96`](../../lib/std/graph.zil#L96) `pub fn issued_count(graph: Graph^) -> i64`
+- [`L98`](../../lib/std/graph.zil#L98) `pub fn ticket_slots(graph: Graph^) -> i64`
+- [`L100`](../../lib/std/graph.zil#L100) `pub fn add_with_payload(graph: Graph~, value: i64, payload: Vec<u8>) -> NodeKey!AddError`
+- [`L128`](../../lib/std/graph.zil#L128) `pub fn add(graph: Graph~, value: i64) -> NodeKey!Error`
+- [`L141`](../../lib/std/graph.zil#L141) `pub fn recover_payload(failed: AddError) -> Vec<u8>`
+- [`L145`](../../lib/std/graph.zil#L145) `pub fn payload_len(graph: Graph^, key: NodeKey) -> Option<i64>`
+- [`L152`](../../lib/std/graph.zil#L152) `pub fn payload_byte(graph: Graph^, key: NodeKey, index: i64) -> Option<u8>`
+- [`L162`](../../lib/std/graph.zil#L162) `pub fn remove(graph: Graph~, key: NodeKey) -> bool`
+- [`L174`](../../lib/std/graph.zil#L174) `pub fn collect(graph: Graph~) -> i64!Error`
+- [`L235`](../../lib/std/graph.zil#L235) `pub fn link(graph: Graph~, from: NodeKey, to: NodeKey) -> i64!Error`
+- [`L246`](../../lib/std/graph.zil#L246) `pub fn edge(graph: Graph^, index: i64) -> Option<EdgeSnapshot>`
+- [`L255`](../../lib/std/graph.zil#L255) `pub fn edge_count(graph: Graph^) -> i64`
+- [`L270`](../../lib/std/graph.zil#L270) `pub fn take_payload(graph: Graph~, key: NodeKey) -> Vec<u8>!Error`
+- [`L292`](../../lib/std/graph.zil#L292) `pub fn clear(graph: Graph~) -> i64`
 
 ## 迭代与算法（Iteration）
 
@@ -489,51 +489,51 @@ Copy 迭代、`LendingIterator` 与拥有型 `Iterator`/`Map`/`Filter`/`Drain`�
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L108`](../../lib/std/iter.zil#L108) `pub package Drain<T:StoreElement+SyncDrop> { manages items:Store<T> }`
-- [`L131`](../../lib/std/iter.zil#L131) `pub package Map<I:Iterator+Value+SyncDrop,M:Mapper<I.Item>+Value+SyncDrop> { input:I; callback:M }`
-- [`L143`](../../lib/std/iter.zil#L143) `pub package Filter<I:Iterator+Value+SyncDrop,P:Predicate<I.Item>+Value+SyncDrop> { input:I; predicate:P }`
-- [`L159`](../../lib/std/iter.zil#L159) `pub package Collected<T:StoreElement+SyncDrop> { manages items:Store<T> }`
+- [`L110`](../../lib/std/iter.zil#L110) `pub struct Drain<T> { items: Vec<T> }`
+- [`L143`](../../lib/std/iter.zil#L143) `pub struct Map<I: Iterator, M: Mapper<I.Item>> { input: I; callback: M }`
+- [`L157`](../../lib/std/iter.zil#L157) `pub struct Filter<I: Iterator, P: Predicate<I.Item>> { input: I; predicate: P }`
+- [`L175`](../../lib/std/iter.zil#L175) `pub struct Collected<T> { items: Vec<T> }`
 
 **公开 Trait**
 
-- [`L77`](../../lib/std/iter.zil#L77) `pub trait LendingIterator`
+- [`L79`](../../lib/std/iter.zil#L79) `pub trait LendingIterator`
   - `type Item`
-  - `fn next<@a>(self:Self~a)->Option<Self.Item^a>`
-- [`L93`](../../lib/std/iter.zil#L93) `pub trait Iterator`
-  - `type Item:Value+SyncDrop`
-  - `fn next(self:Self~)->Self.Item!void`
-- [`L99`](../../lib/std/iter.zil#L99) `pub trait Mapper<T:Value+SyncDrop>`
-  - `type Output:Value+SyncDrop`
-  - `fn map(self:Self~,value:T)->Self.Output`
-- [`L103`](../../lib/std/iter.zil#L103) `pub trait Predicate<T:Value+SyncDrop>`
-  - `fn keep(self:Self~,value:T^)->bool`
+  - `fn next<@a>(self: Self~a) -> Option<Self.Item^a>`
+- [`L94`](../../lib/std/iter.zil#L94) `pub trait Iterator`
+  - `type Item`
+  - `fn next(self: Self~) -> Self.Item!void`
+- [`L100`](../../lib/std/iter.zil#L100) `pub trait Mapper<T>`
+  - `type Output`
+  - `fn map(self: Self~, value: T) -> Self.Output`
+- [`L105`](../../lib/std/iter.zil#L105) `pub trait Predicate<T>`
+  - `fn keep(self: Self~, value: T^) -> bool`
 
 **公开函数**
 
-- [`L4`](../../lib/std/iter.zil#L4) `pub fn for_each<T:Copy,F:FnMut(T)->void>(values:[T]^,callback:F~)`
-- [`L8`](../../lib/std/iter.zil#L8) `pub fn fold<T:Copy,F:FnMut(T,T)->T>(values:[T]^,initial:T,callback:F~)->T`
-- [`L15`](../../lib/std/iter.zil#L15) `pub fn any<T:Copy,F:FnMut(T)->bool>(values:[T]^,predicate:F~)->bool`
-- [`L20`](../../lib/std/iter.zil#L20) `pub fn all<T:Copy,F:FnMut(T)->bool>(values:[T]^,predicate:F~)->bool`
-- [`L25`](../../lib/std/iter.zil#L25) `pub fn position<T:Copy,F:FnMut(T)->bool>(values:[T]^,predicate:F~)->i64?`
-- [`L30`](../../lib/std/iter.zil#L30) `pub fn find<T:Copy,F:FnMut(T)->bool>(values:[T]^,predicate:F~)->T?`
-- [`L38`](../../lib/std/iter.zil#L38) `pub fn sort_unstable_by<T:Copy,F:FnMut(T,T)->bool>(values:[T]~,less:F~)`
-- [`L84`](../../lib/std/iter.zil#L84) `pub fn next_copy<I:LendingIterator>(cursor:I~)->Option<I.Item> where I.Item:Copy`
-- [`L109`](../../lib/std/iter.zil#L109) `pub fn drain<T:StoreElement+SyncDrop>(give items:Store<T>)->Drain<T>`
-- [`L119`](../../lib/std/iter.zil#L119) `pub fn into_iter<T:StoreElement+SyncDrop>(give items:Store<T>)->Drain<T>!void`
-- [`L132`](../../lib/std/iter.zil#L132) `pub fn map<I:Iterator+Value+SyncDrop,M:Mapper<I.Item>+Value+SyncDrop>(input:I,callback:M)->Map<I,M>`
-- [`L144`](../../lib/std/iter.zil#L144) `pub fn filter<I:Iterator+Value+SyncDrop,P:Predicate<I.Item>+Value+SyncDrop>(input:I,predicate:P)->Filter<I,P>`
-- [`L157`](../../lib/std/iter.zil#L157) `pub fn next<I:Iterator>(cursor:I~)->I.Item!void`
-- [`L162`](../../lib/std/iter.zil#L162) `pub fn collect<I:Iterator+Value+SyncDrop>(input:I)->Collected<I.Item>!void where I.Item:StoreElement`
-- [`L178`](../../lib/std/iter.zil#L178) `pub fn for_each_owned<I:Iterator+Value,F:FnMut(I.Item)->void>(cursor:I~,callback:F~)`
-- [`L187`](../../lib/std/iter.zil#L187) `pub fn for_each_lent<I:LendingIterator+Value,F:for<@a> FnMut(I.Item^a)->void>(cursor:I~,callback:F~)`
-- [`L197`](../../lib/std/iter.zil#L197) `pub fn into_store<T:StoreElement+SyncDrop>(values:Collected<T>)->Store<T> contract {result(give)}`
-- [`L201`](../../lib/std/iter.zil#L201) `pub fn fold_owned<I:Iterator+Value+SyncDrop,A:Value+SyncDrop,F:FnMut(A,I.Item)->A>(input:I,initial:A,callback:F~)->A`
+- [`L2`](../../lib/std/iter.zil#L2) `pub fn for_each<T: Copy, F: FnMut(T) -> void>(values: [T]^, callback: F~)`
+- [`L7`](../../lib/std/iter.zil#L7) `pub fn fold<T: Copy, F: FnMut(T, T) -> T>(values: [T]^, initial: T, callback: F~) -> T`
+- [`L14`](../../lib/std/iter.zil#L14) `pub fn any<T: Copy, F: FnMut(T) -> bool>(values: [T]^, predicate: F~) -> bool`
+- [`L20`](../../lib/std/iter.zil#L20) `pub fn all<T: Copy, F: FnMut(T) -> bool>(values: [T]^, predicate: F~) -> bool`
+- [`L26`](../../lib/std/iter.zil#L26) `pub fn position<T: Copy, F: FnMut(T) -> bool>(values: [T]^, predicate: F~) -> i64?`
+- [`L32`](../../lib/std/iter.zil#L32) `pub fn find<T: Copy, F: FnMut(T) -> bool>(values: [T]^, predicate: F~) -> T?`
+- [`L40`](../../lib/std/iter.zil#L40) `pub fn sort_unstable_by<T: Copy, F: FnMut(T, T) -> bool>(values: [T]~, less: F~)`
+- [`L85`](../../lib/std/iter.zil#L85) `pub fn next_copy<I: LendingIterator>(cursor: I~) -> Option<I.Item> where I.Item: Copy`
+- [`L112`](../../lib/std/iter.zil#L112) `pub fn drain<T>(items: Vec<T>) -> Drain<T>`
+- [`L128`](../../lib/std/iter.zil#L128) `pub fn into_iter<T>(items: Vec<T>) -> Drain<T>!void`
+- [`L145`](../../lib/std/iter.zil#L145) `pub fn map<I: Iterator, M: Mapper<I.Item>>(input: I, callback: M) -> Map<I, M>`
+- [`L159`](../../lib/std/iter.zil#L159) `pub fn filter<I: Iterator, P: Predicate<I.Item>>(input: I, predicate: P) -> Filter<I, P>`
+- [`L173`](../../lib/std/iter.zil#L173) `pub fn next<I: Iterator>(cursor: I~) -> I.Item!void`
+- [`L179`](../../lib/std/iter.zil#L179) `pub fn collect<I: Iterator + SyncDrop>(input: I) -> Collected<I.Item>!void`
+- [`L203`](../../lib/std/iter.zil#L203) `pub fn for_each_owned<I: Iterator, F: FnMut(I.Item) -> void>(cursor: I~, callback: F~)`
+- [`L212`](../../lib/std/iter.zil#L212) `pub fn for_each_lent<I: LendingIterator, F: for<@a> FnMut(I.Item^a) -> void>(cursor: I~, callback: F~)`
+- [`L222`](../../lib/std/iter.zil#L222) `pub fn into_vec<T>(values: Collected<T>) -> Vec<T>`
+- [`L226`](../../lib/std/iter.zil#L226) `pub fn fold_owned<I: Iterator + SyncDrop, A: SyncDrop, F: FnMut(A, I.Item) -> A>(input: I, initial: A, callback: F~) -> A`
 
 **Trait 实现**
 
-- [`L112`](../../lib/std/iter.zil#L112) `impl<T:StoreElement+SyncDrop> Iterator for Drain<T>`
-- [`L135`](../../lib/std/iter.zil#L135) `impl<I:Iterator+Value+SyncDrop,M:Mapper<I.Item>+Value+SyncDrop> Iterator for Map<I,M>`
-- [`L147`](../../lib/std/iter.zil#L147) `impl<I:Iterator+Value+SyncDrop,P:Predicate<I.Item>+Value+SyncDrop> Iterator for Filter<I,P>`
+- [`L116`](../../lib/std/iter.zil#L116) `impl<T> Iterator for Drain<T>`
+- [`L149`](../../lib/std/iter.zil#L149) `impl<I: Iterator, M: Mapper<I.Item>> Iterator for Map<I, M>`
+- [`L163`](../../lib/std/iter.zil#L163) `impl<I: Iterator, P: Predicate<I.Item>> Iterator for Filter<I, P>`
 
 ## I/O、文件系统、网络与环境（I/O, Filesystem, Network & System）
 
@@ -712,18 +712,18 @@ UI 输入事件基础数据结构。源码：[`lib/std/ui_input.zil`](../../lib/
 **公开类型（Types / Resources / Packages / Enums）**
 
 - [`L6`](../../lib/std/ui_input.zil#L6) `pub enum Status { Done, Inactive, Stale }`
-- [`L7`](../../lib/std/ui_input.zil#L7) `pub package Composition { text:string.String; active:bool;begin:i64;end:i64;cursor:i64;revision:u64 }`
+- [`L7`](../../lib/std/ui_input.zil#L7) `pub struct Composition { text: string.String; active: bool; begin: i64; end: i64; cursor: i64; revision: u64 }`
 
 **公开函数**
 
-- [`L11`](../../lib/std/ui_input.zil#L11) `pub fn new()->Composition`
-- [`L12`](../../lib/std/ui_input.zil#L12) `pub fn active(session:Composition^)->bool`
-- [`L13`](../../lib/std/ui_input.zil#L13) `pub fn cursor(session:Composition^)->i64`
-- [`L14`](../../lib/std/ui_input.zil#L14) `pub fn preedit(session:Composition^)->[u8]^`
-- [`L16`](../../lib/std/ui_input.zil#L16) `pub fn begin(session:Composition~,document:string.String^,first:i64,last:i64,revision:u64)->Status!string.Error`
-- [`L25`](../../lib/std/ui_input.zil#L25) `pub fn update(session:Composition~,text:[u8]^,cursor:i64,byte_limit:i64)->Status!string.Error`
-- [`L35`](../../lib/std/ui_input.zil#L35) `pub fn cancel(session:Composition~)->Status`
-- [`L42`](../../lib/std/ui_input.zil#L42) `pub fn commit(session:Composition~,document:string.String~,revision:u64,text:[u8]^,byte_limit:i64)->Status!string.Error`
+- [`L12`](../../lib/std/ui_input.zil#L12) `pub fn new() -> Composition`
+- [`L16`](../../lib/std/ui_input.zil#L16) `pub fn active(session: Composition^) -> bool`
+- [`L17`](../../lib/std/ui_input.zil#L17) `pub fn cursor(session: Composition^) -> i64`
+- [`L18`](../../lib/std/ui_input.zil#L18) `pub fn preedit(session: Composition^) -> [u8]^`
+- [`L21`](../../lib/std/ui_input.zil#L21) `pub fn begin(session: Composition~, document: string.String^, first: i64, last: i64, revision: u64) -> Status!string.Error`
+- [`L31`](../../lib/std/ui_input.zil#L31) `pub fn update(session: Composition~, text: [u8]^, cursor: i64, byte_limit: i64) -> Status!string.Error`
+- [`L42`](../../lib/std/ui_input.zil#L42) `pub fn cancel(session: Composition~) -> Status`
+- [`L50`](../../lib/std/ui_input.zil#L50) `pub fn commit(session: Composition~, document: string.String~, revision: u64, text: [u8]^, byte_limit: i64) -> Status!string.Error`
 
 <a id="std-ui_layout"></a>
 ### `std.ui_layout`

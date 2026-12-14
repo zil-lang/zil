@@ -1151,10 +1151,28 @@ impl Kernel<'_> {
                         | zil_ir::body::IntrinsicOp::PoolNew
                         | zil_ir::body::IntrinsicOp::PoolPut
                         | zil_ir::body::IntrinsicOp::PoolLen
-                        | zil_ir::body::IntrinsicOp::CellSet,
+                        | zil_ir::body::IntrinsicOp::CellSet
+                        | zil_ir::body::IntrinsicOp::VecNew
+                        | zil_ir::body::IntrinsicOp::VecLen
+                        | zil_ir::body::IntrinsicOp::VecCapacity
+                        | zil_ir::body::IntrinsicOp::VecReserve
+                        | zil_ir::body::IntrinsicOp::VecPush
+                        | zil_ir::body::IntrinsicOp::VecTruncate,
                     ),
                 ..
             } => (self.empty_loans(), None),
+            Terminator::Call {
+                callee: zil_ir::body::Callee::Intrinsic(zil_ir::body::IntrinsicOp::VecTryPush),
+                ..
+            } => {
+                // `vec.try_push(&mut v, val) -> ()!T` returns `val` on failure, never a borrow of `v`.
+                let val_accesses = accesses.iter().filter(|a| a.role == OperandRole::Arg(1));
+                let out = self.operand_loans(
+                    state,
+                    val_accesses.map(|a| (a.role, a.access, a.place.as_ref())),
+                );
+                (out, None)
+            }
             Terminator::Call {
                 callee: zil_ir::body::Callee::Intrinsic(zil_ir::body::IntrinsicOp::CellNew),
                 ..
@@ -1171,6 +1189,7 @@ impl Kernel<'_> {
                     zil_ir::body::Callee::Intrinsic(
                         zil_ir::body::IntrinsicOp::StorePop
                         | zil_ir::body::IntrinsicOp::PoolRemove
+                        | zil_ir::body::IntrinsicOp::VecPop
                         | zil_ir::body::IntrinsicOp::CellGet
                         | zil_ir::body::IntrinsicOp::CellReplace,
                     ),
@@ -1247,7 +1266,15 @@ impl Kernel<'_> {
                         | zil_ir::body::IntrinsicOp::PoolRemove
                         | zil_ir::body::IntrinsicOp::PoolLen
                         | zil_ir::body::IntrinsicOp::CellNew
-                        | zil_ir::body::IntrinsicOp::CellGet,
+                        | zil_ir::body::IntrinsicOp::CellGet
+                        | zil_ir::body::IntrinsicOp::VecNew
+                        | zil_ir::body::IntrinsicOp::VecLen
+                        | zil_ir::body::IntrinsicOp::VecCapacity
+                        | zil_ir::body::IntrinsicOp::VecReserve
+                        | zil_ir::body::IntrinsicOp::VecPop
+                        | zil_ir::body::IntrinsicOp::VecTruncate
+                        | zil_ir::body::IntrinsicOp::VecBorrow { .. }
+                        | zil_ir::body::IntrinsicOp::VecSlice { .. },
                     ),
                 ..
             } => false,

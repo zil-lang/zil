@@ -1473,3 +1473,58 @@ fn main() -> i32 {
         "expected unclosed sync violation error, got: {msg}"
     );
 }
+
+#[test]
+fn forged_vec_push_with_shared_ref_is_rejected_by_checker() {
+    let src = r#"
+fn main() -> i32 {
+    var xs: Vec<i64> = Vec.new()
+    xs.push(42)
+    return i32(xs.len())
+}
+"#;
+    let mut lowered = zil_typeck::lower_source("forged_vec_push.zil", src).expect("lowers");
+    let cert = solve_module(&lowered.module, SolveBudget { steps: 300_000 }).expect("solves");
+    let mut downgraded = false;
+    // Downgrade the `&mut Vec<i64>` borrow feeding `VecPush` to a shared `&Vec<i64>`.
+    for f in &mut lowered.module.functions {
+        for blk in &mut f.body.blocks {
+            if let Terminator::Call {
+                callee: Callee::Intrinsic(IntrinsicOp::VecPush),
+                args,
+                ..
+            } = &blk.terminator
+                && let Some(zil_ir::body::Operand::Move(p) | zil_ir::body::Operand::Copy(p)) =
+                    args.first()
+                && let zil_ir::body::PlaceRoot::Local(ref_local) = p.root
+            {
+                let old_ty = f.body.locals[ref_local.0 as usize].ty;
+                if let Some(zil_ir::body::TyKind::Ref {
+                    region, pointee, ..
+                }) = lowered.module.tys.get(old_ty).cloned()
+                {
+                    let shared_ty = lowered.module.tys.intern(zil_ir::body::TyKind::Ref {
+                        region,
+                        mutability: zil_ir::body::Mutability::Shared,
+                        pointee,
+                    });
+                    f.body.locals[ref_local.0 as usize].ty = shared_ty;
+                    for inst in &mut blk.instructions {
+                        if let InstructionKind::Assign {
+                            dest,
+                            value: zil_ir::body::Rvalue::Ref { mutability, .. },
+                        } = &mut inst.kind
+                            && dest.root == zil_ir::body::PlaceRoot::Local(ref_local)
+                        {
+                            *mutability = zil_ir::body::Mutability::Shared;
+                            downgraded = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(downgraded, "expected mutable Vec borrow feeding VecPush");
+    check_module(lowered.module, &cert, CheckBudget { steps: 300_000 })
+        .expect_err("zil-check must reject forged VecPush taking &Vec<i64>");
+}

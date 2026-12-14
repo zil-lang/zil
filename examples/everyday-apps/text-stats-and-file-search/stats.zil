@@ -46,11 +46,11 @@ fn count_words_in_slice(view: [u8]^) -> i64 {
 pub fn count_text(content: string.String^, byte_limit: i64) -> FileStats!string.Error {
     let raw = string.as_bytes(content)
     let split_lines = string.lines(content, byte_limit)!
-    let line_count = store_len(split_lines)
+    let line_count = split_lines.len()
     var word_count: i64 = 0
     var idx: i64 = 0
     while idx < line_count {
-        let line = store_at(split_lines, idx)
+        let line = split_lines.at(idx)
         word_count += count_words_in_slice(string.as_bytes(line))
         idx += 1
     }

@@ -604,6 +604,10 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
                         self.tag(b"CL");
                         self.hash_ty(*inner);
                     }
+                    OpaqueTy::Vec { element } => {
+                        self.tag(b"VC");
+                        self.hash_ty(*element);
+                    }
                 }
             }
         }
@@ -1175,6 +1179,22 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
             IntrinsicOp::CellSet => self.tag(&[65]),
             IntrinsicOp::CellReplace => self.tag(&[66]),
             IntrinsicOp::YieldNow => self.tag(&[67]),
+            IntrinsicOp::VecNew => self.tag(&[68]),
+            IntrinsicOp::VecLen => self.tag(&[69]),
+            IntrinsicOp::VecCapacity => self.tag(&[70]),
+            IntrinsicOp::VecReserve => self.tag(&[71]),
+            IntrinsicOp::VecPush => self.tag(&[72]),
+            IntrinsicOp::VecTryPush => self.tag(&[73]),
+            IntrinsicOp::VecPop => self.tag(&[74]),
+            IntrinsicOp::VecTruncate => self.tag(&[75]),
+            IntrinsicOp::VecBorrow { mutability } => {
+                self.tag(&[76]);
+                self.hash_mutability(mutability);
+            }
+            IntrinsicOp::VecSlice { mutability } => {
+                self.tag(&[77]);
+                self.hash_mutability(mutability);
+            }
         }
     }
 

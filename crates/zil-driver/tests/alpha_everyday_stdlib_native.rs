@@ -789,45 +789,45 @@ fn test_trim() -> i32!string.Error {
 fn test_split() -> i32!string.Error {
     let csv = string.from_utf8("a,b,c", 64)!
     let p1 = string.split(csv^, ",", 64)!
-    if store_len(p1) != 3 { return 40 }
-    if !str_eq(store_at(p1, 0), "a") { return 41 }
-    if !str_eq(store_at(p1, 1), "b") { return 42 }
-    if !str_eq(store_at(p1, 2), "c") { return 43 }
+    if p1.len() != 3 { return 40 }
+    if !str_eq(p1.at(0), "a") { return 41 }
+    if !str_eq(p1.at(1), "b") { return 42 }
+    if !str_eq(p1.at(2), "c") { return 43 }
 
     let edges = string.from_utf8(",a,,b,", 64)!
     let p2 = string.split(edges^, ",", 64)!
-    if store_len(p2) != 5 { return 44 }
-    if !str_eq(store_at(p2, 0), "") { return 45 }
-    if !str_eq(store_at(p2, 1), "a") { return 46 }
-    if !str_eq(store_at(p2, 2), "") { return 47 }
-    if !str_eq(store_at(p2, 3), "b") { return 48 }
-    if !str_eq(store_at(p2, 4), "") { return 49 }
+    if p2.len() != 5 { return 44 }
+    if !str_eq(p2.at(0), "") { return 45 }
+    if !str_eq(p2.at(1), "a") { return 46 }
+    if !str_eq(p2.at(2), "") { return 47 }
+    if !str_eq(p2.at(3), "b") { return 48 }
+    if !str_eq(p2.at(4), "") { return 49 }
 
     let overlap = string.from_utf8("aaa", 64)!
     let p3 = string.split(overlap^, "aa", 64)!
-    if store_len(p3) != 2 { return 50 }
-    if !str_eq(store_at(p3, 0), "") || !str_eq(store_at(p3, 1), "a") { return 51 }
+    if p3.len() != 2 { return 50 }
+    if !str_eq(p3.at(0), "") || !str_eq(p3.at(1), "a") { return 51 }
 
     let empty_s = string.empty()
     let p4 = string.split(empty_s^, ",", 0)!
-    if store_len(p4) != 1 || !str_eq(store_at(p4, 0), "") { return 52 }
+    if p4.len() != 1 || !str_eq(p4.at(0), "") { return 52 }
 
     let utf8_s = string.from_utf8("café::你好::🦀", 64)!
     let p5 = string.split(utf8_s^, "::", 64)!
-    if store_len(p5) != 3 { return 53 }
-    if !str_eq(store_at(p5, 0), "café") { return 54 }
-    if !str_eq(store_at(p5, 1), "你好") { return 55 }
-    if !str_eq(store_at(p5, 2), "🦀") { return 56 }
+    if p5.len() != 3 { return 53 }
+    if !str_eq(p5.at(0), "café") { return 54 }
+    if !str_eq(p5.at(1), "你好") { return 55 }
+    if !str_eq(p5.at(2), "🦀") { return 56 }
 
     // Empty separator splits on Unicode scalar boundaries (matching Rust str::split("")).
     let ae = string.from_utf8("aé", 64)!
     let p6 = string.split(ae^, "", 64)!
-    if store_len(p6) != 4 { return 57 }
-    if !str_eq(store_at(p6, 0), "") || !str_eq(store_at(p6, 1), "a") { return 58 }
-    if !str_eq(store_at(p6, 2), "é") || !str_eq(store_at(p6, 3), "") { return 58 }
+    if p6.len() != 4 { return 57 }
+    if !str_eq(p6.at(0), "") || !str_eq(p6.at(1), "a") { return 58 }
+    if !str_eq(p6.at(2), "é") || !str_eq(p6.at(3), "") { return 58 }
 
     let p7 = string.split(empty_s^, "", 0)!
-    if store_len(p7) != 2 || !str_eq(store_at(p7, 0), "") || !str_eq(store_at(p7, 1), "") {
+    if p7.len() != 2 || !str_eq(p7.at(0), "") || !str_eq(p7.at(1), "") {
         return 59
     }
 
@@ -847,39 +847,39 @@ fn test_split() -> i32!string.Error {
 fn test_lines() -> i32!string.Error {
     let empty_s = string.empty()
     let l0 = string.lines(empty_s^, 64)!
-    if store_len(l0) != 0 { return 70 }
+    if l0.len() != 0 { return 70 }
 
     let one_lf = string.from_utf8("\n", 64)!
     let l1 = string.lines(one_lf^, 64)!
-    if store_len(l1) != 1 || !str_eq(store_at(l1, 0), "") { return 71 }
+    if l1.len() != 1 || !str_eq(l1.at(0), "") { return 71 }
 
     let one_crlf = string.from_utf8("\r\n", 64)!
     let l2 = string.lines(one_crlf^, 64)!
-    if store_len(l2) != 1 || !str_eq(store_at(l2, 0), "") { return 72 }
+    if l2.len() != 1 || !str_eq(l2.at(0), "") { return 72 }
 
     let mixed = string.from_utf8("alpha\nbeta\r\ncafé\n", 64)!
     let l3 = string.lines(mixed^, 64)!
-    if store_len(l3) != 3 { return 73 }
-    if !str_eq(store_at(l3, 0), "alpha") { return 74 }
-    if !str_eq(store_at(l3, 1), "beta") { return 75 }
-    if !str_eq(store_at(l3, 2), "café") { return 76 }
+    if l3.len() != 3 { return 73 }
+    if !str_eq(l3.at(0), "alpha") { return 74 }
+    if !str_eq(l3.at(1), "beta") { return 75 }
+    if !str_eq(l3.at(2), "café") { return 76 }
 
     let blank = string.from_utf8("a\n\nb", 64)!
     let l4 = string.lines(blank^, 64)!
-    if store_len(l4) != 3 { return 77 }
-    if !str_eq(store_at(l4, 0), "a") || !str_eq(store_at(l4, 1), "") { return 78 }
-    if !str_eq(store_at(l4, 2), "b") { return 78 }
+    if l4.len() != 3 { return 77 }
+    if !str_eq(l4.at(0), "a") || !str_eq(l4.at(1), "") { return 78 }
+    if !str_eq(l4.at(2), "b") { return 78 }
 
     let trailing_blank = string.from_utf8("a\n\n", 64)!
     let l5 = string.lines(trailing_blank^, 64)!
-    if store_len(l5) != 2 || !str_eq(store_at(l5, 0), "a") || !str_eq(store_at(l5, 1), "") {
+    if l5.len() != 2 || !str_eq(l5.at(0), "a") || !str_eq(l5.at(1), "") {
         return 79
     }
 
     let bare_cr = string.from_utf8("a\rb\r\r\nc", 64)!
     let l6 = string.lines(bare_cr^, 64)!
-    if store_len(l6) != 2 { return 80 }
-    if !str_eq(store_at(l6, 0), "a\rb\r") || !str_eq(store_at(l6, 1), "c") { return 81 }
+    if l6.len() != 2 { return 80 }
+    if !str_eq(l6.at(0), "a\rb\r") || !str_eq(l6.at(1), "c") { return 81 }
 
     match string.lines(mixed^, 8) {
         .ok(_) => { return 82 },

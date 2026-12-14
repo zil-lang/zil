@@ -17,6 +17,7 @@ pub(super) fn ty_is_non_copy(items: &Items, types: &mut crate::ty::Types, ty: Ty
                 | OpaqueKind::OwnedStore(_)
                 | OpaqueKind::ScopeArena(_)
                 | OpaqueKind::Pool(_)
+                | OpaqueKind::Vec(_)
                 | OpaqueKind::Cell(_)
                 | OpaqueKind::Mutex(_)
                 | OpaqueKind::MutexGuard(_)

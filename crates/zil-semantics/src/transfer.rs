@@ -2345,6 +2345,16 @@ fn intrinsic_rule(op: zil_ir::body::IntrinsicOp) -> Result<(), &'static str> {
         | I::CellGet
         | I::CellSet
         | I::CellReplace
+        | I::VecNew
+        | I::VecLen
+        | I::VecCapacity
+        | I::VecReserve
+        | I::VecPush
+        | I::VecTryPush
+        | I::VecPop
+        | I::VecTruncate
+        | I::VecBorrow { .. }
+        | I::VecSlice { .. }
         | I::ThreadScope
         | I::ScopedCallback
         | I::TaskStart

@@ -1536,6 +1536,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     OpaqueKind::AsyncRegistration(_) => single == Some("AsyncRegistration"),
                     OpaqueKind::ForeignHandle => single == Some("ForeignHandle"),
                     OpaqueKind::Pool(_) => single == Some("Pool"),
+                    OpaqueKind::Vec(_) => single == Some("Vec"),
                     OpaqueKind::PoolKey(_) => single == Some("Key"),
                     OpaqueKind::Cell(_) => single == Some("Cell"),
                     OpaqueKind::ScopeArena(_)

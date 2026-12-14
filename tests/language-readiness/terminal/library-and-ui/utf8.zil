@@ -17,14 +17,14 @@ fn main()->i32 {
     let suffix=[66u8]
     let result=text_edit.replace(input[..]^,1,2,suffix[..]^,32)
     if result.code!=0 { return 16 }
-    let data=text_edit.take(result)
-    let view=bytes_view(data)
+    var data=text_edit.take(result)
+    let view=data.as_slice()
     if view.len()!=5 || view[0]!=65u8 || view[1]!=66u8 || view[2]!=228u8 { return 17 }
-    let failure=text_edit.replace_in_place(data,0,0,overlong[..]^,32)
-    if failure.code!=2 || bytes_len(data)!=5 { return 18 }
-    let growth=text_edit.replace_in_place(data,1,2,input[1..5]^,32)
-    if growth.code!=0 || bytes_len(data)!=8 { return 19 }
-    let last=bytes_view(data)
+    let failure=text_edit.replace_in_place(data~,0,0,overlong[..]^,32)
+    if failure.code!=2 || data.len()!=5 { return 18 }
+    let growth=text_edit.replace_in_place(data~,1,2,input[1..5]^,32)
+    if growth.code!=0 || data.len()!=8 { return 19 }
+    let last=data.as_slice()
     if utf8.locate(last,0,0).count!=3 || last[1]!=240u8 || last[5]!=228u8 { return 20 }
     return 0
 }

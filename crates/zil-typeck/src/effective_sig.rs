@@ -1042,7 +1042,9 @@ fn accumulate_variances(
         ) => {
             accumulate_variances(*inner, Variance::Invariant, types, ty_vars, reg_vars);
         }
-        TyData::Opaque(OpaqueKind::OwnedStore(inner) | OpaqueKind::Pool(inner)) => {
+        TyData::Opaque(
+            OpaqueKind::OwnedStore(inner) | OpaqueKind::Pool(inner) | OpaqueKind::Vec(inner),
+        ) => {
             accumulate_variances(*inner, pos, types, ty_vars, reg_vars);
         }
         TyData::Tuple(elems) | TyData::Union(elems) => {
@@ -1152,6 +1154,7 @@ fn ty_is_stable_addr(ty: Ty, items: &Items<'_>, types: &Types) -> bool {
             OpaqueKind::OwnedStore(_)
             | OpaqueKind::ByteBuffer
             | OpaqueKind::Pool(_)
+            | OpaqueKind::Vec(_)
             | OpaqueKind::ScopeArena(_),
         )
         | TyData::OwnedDyn { .. }
@@ -1196,6 +1199,7 @@ fn ty_needs_drop(ty: Ty, items: &Items<'_>, types: &Types, seen: &mut Vec<AdtRef
             OpaqueKind::OwnedStore(_)
             | OpaqueKind::ByteBuffer
             | OpaqueKind::Pool(_)
+            | OpaqueKind::Vec(_)
             | OpaqueKind::ScopeArena(_)
             | OpaqueKind::Mutex(_)
             | OpaqueKind::MutexGuard(_)

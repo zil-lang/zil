@@ -1259,6 +1259,9 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             TyData::Opaque(OpaqueKind::Pool(elem)) => TyKind::Opaque(OpaqueTy::Pool {
                 element: self.lower_ty(elem, span)?,
             }),
+            TyData::Opaque(OpaqueKind::Vec(elem)) => TyKind::Opaque(OpaqueTy::Vec {
+                element: self.lower_ty(elem, span)?,
+            }),
             TyData::Opaque(OpaqueKind::Cell(elem)) => TyKind::Opaque(OpaqueTy::Cell {
                 inner: self.lower_ty(elem, span)?,
             }),

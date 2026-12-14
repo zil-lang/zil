@@ -812,12 +812,12 @@ fn test_owning_hash_set() -> i32 {
 
 fn test_graph_inner() -> i32!graph.Error {
     var g = graph.with_capacity(8, 8, 8)!
-    let p1 = bytes_new()
-    bytes_reserve(p1, 2)
-    bytes_push(p1, u8(42))
-    bytes_push(p1, u8(99))
+    var p1: Vec<u8> = Vec.new()
+    p1.reserve(2)
+    p1.push(u8(42))
+    p1.push(u8(99))
     var k1 = graph.NodeKey { ticket: -1 }
-    match graph.add_with_payload(g~, 100, give p1) {
+    match graph.add_with_payload(g~, 100, p1) {
         .ok(k) => { k1 = k }
         .err(_) => { return 61 }
     }

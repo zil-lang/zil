@@ -1472,6 +1472,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 TyData::Opaque(
                     OpaqueKind::OwnedStore(e)
                     | OpaqueKind::Pool(e)
+                    | OpaqueKind::Vec(e)
                     | OpaqueKind::Cell(e)
                     | OpaqueKind::Mutex(e)
                     | OpaqueKind::MutexGuard(e)

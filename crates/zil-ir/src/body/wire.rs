@@ -453,6 +453,10 @@ fn encode_opaque(w: &mut Writer, o: &OpaqueTy) {
             w.u8(15);
             w.u32(inner.0);
         }
+        OpaqueTy::Vec { element } => {
+            w.u8(16);
+            w.u32(element.0);
+        }
     }
 }
 fn decode_opaque(r: &mut Reader<'_>) -> Result<OpaqueTy, WireError> {
@@ -497,6 +501,9 @@ fn decode_opaque(r: &mut Reader<'_>) -> Result<OpaqueTy, WireError> {
         }),
         15 => Ok(OpaqueTy::Cell {
             inner: TyId(r.u32()?),
+        }),
+        16 => Ok(OpaqueTy::Vec {
+            element: TyId(r.u32()?),
         }),
         t => Err(WireError::InvalidTag("OpaqueTy", t)),
     }
@@ -1427,6 +1434,22 @@ fn encode_intrinsic(w: &mut Writer, op: IntrinsicOp) {
         IntrinsicOp::CellSet => w.u8(65),
         IntrinsicOp::CellReplace => w.u8(66),
         IntrinsicOp::YieldNow => w.u8(67),
+        IntrinsicOp::VecNew => w.u8(68),
+        IntrinsicOp::VecLen => w.u8(69),
+        IntrinsicOp::VecCapacity => w.u8(70),
+        IntrinsicOp::VecReserve => w.u8(71),
+        IntrinsicOp::VecPush => w.u8(72),
+        IntrinsicOp::VecTryPush => w.u8(73),
+        IntrinsicOp::VecPop => w.u8(74),
+        IntrinsicOp::VecTruncate => w.u8(75),
+        IntrinsicOp::VecBorrow { mutability } => {
+            w.u8(76);
+            encode_mutability(w, mutability);
+        }
+        IntrinsicOp::VecSlice { mutability } => {
+            w.u8(77);
+            encode_mutability(w, mutability);
+        }
     }
 }
 fn encode_memory_order(w: &mut Writer, o: super::inst::MemoryOrder) {
@@ -1541,6 +1564,20 @@ fn decode_intrinsic(r: &mut Reader<'_>) -> Result<IntrinsicOp, WireError> {
         65 => Ok(IntrinsicOp::CellSet),
         66 => Ok(IntrinsicOp::CellReplace),
         67 => Ok(IntrinsicOp::YieldNow),
+        68 => Ok(IntrinsicOp::VecNew),
+        69 => Ok(IntrinsicOp::VecLen),
+        70 => Ok(IntrinsicOp::VecCapacity),
+        71 => Ok(IntrinsicOp::VecReserve),
+        72 => Ok(IntrinsicOp::VecPush),
+        73 => Ok(IntrinsicOp::VecTryPush),
+        74 => Ok(IntrinsicOp::VecPop),
+        75 => Ok(IntrinsicOp::VecTruncate),
+        76 => Ok(IntrinsicOp::VecBorrow {
+            mutability: decode_mutability(r)?,
+        }),
+        77 => Ok(IntrinsicOp::VecSlice {
+            mutability: decode_mutability(r)?,
+        }),
         t => Err(WireError::InvalidTag("IntrinsicOp", t)),
     }
 }

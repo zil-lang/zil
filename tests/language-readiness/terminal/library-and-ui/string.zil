@@ -17,6 +17,6 @@ fn main()->i32!string.Error {
     string.clear(text~)
     if string.byte_len(text^)!=0 { return 16 }
     let raw=string.into_bytes(copy)
-    if bytes_len(raw)!=5 { return 17 }
+    if raw.len()!=5 { return 17 }
     return 0
 }

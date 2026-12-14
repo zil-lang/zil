@@ -130,6 +130,14 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 ty,
                 span,
             }),
+            TyData::Opaque(OpaqueKind::Vec(_)) => Some(Expr {
+                kind: ExprKind::Intrinsic {
+                    op: IntrinsicOp::VecNew,
+                    args: Vec::new(),
+                },
+                ty,
+                span,
+            }),
             TyData::Managed(inner) => {
                 if let TyData::Opaque(op) = self.types.data(self.types.shallow(inner)).clone() {
                     match op {
@@ -151,6 +159,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         }),
                         OpaqueKind::ScopeArena(_)
                         | OpaqueKind::Pool(_)
+                        | OpaqueKind::Vec(_)
                         | OpaqueKind::PoolKey(_)
                         | OpaqueKind::Cell(_)
                         | OpaqueKind::CVoid
@@ -1549,7 +1558,17 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | IntrinsicOp::CellNew
             | IntrinsicOp::CellGet
             | IntrinsicOp::CellSet
-            | IntrinsicOp::CellReplace => return None,
+            | IntrinsicOp::CellReplace
+            | IntrinsicOp::VecNew
+            | IntrinsicOp::VecLen
+            | IntrinsicOp::VecCapacity
+            | IntrinsicOp::VecReserve
+            | IntrinsicOp::VecPush
+            | IntrinsicOp::VecTryPush
+            | IntrinsicOp::VecPop
+            | IntrinsicOp::VecTruncate
+            | IntrinsicOp::VecBorrow { .. }
+            | IntrinsicOp::VecSlice { .. } => return None,
             IntrinsicOp::SyncLoad
             | IntrinsicOp::SyncStore
             | IntrinsicOp::SyncFetchAdd

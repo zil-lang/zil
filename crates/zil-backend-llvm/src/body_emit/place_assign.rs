@@ -67,8 +67,12 @@ impl<'a> FnEmitter<'a> {
                 _ => Err(BodyEmitError::new("error arm on non-error-union")),
             },
             Projection::Index(_) | Projection::ConstIndex(_) => match tys.get(base) {
-                Some(TyKind::Array { element, .. } | TyKind::Slice(element)) => Ok(*element),
-                _ => Err(BodyEmitError::new("index on non-array/slice")),
+                Some(
+                    TyKind::Array { element, .. }
+                    | TyKind::Slice(element)
+                    | TyKind::Opaque(OpaqueTy::Vec { element }),
+                ) => Ok(*element),
+                _ => Err(BodyEmitError::new("index on non-array/slice/vec")),
             },
             Projection::Deref => match tys.get(base) {
                 Some(
@@ -345,11 +349,16 @@ impl<'a> FnEmitter<'a> {
                     self.tmp += 1;
                     let l_ok = format!("idx_ok_{tid}");
                     let l_oob = format!("idx_oob_{tid}");
-                    if matches!(self.tys().get(ty), Some(TyKind::Slice(_))) {
+                    let vec_or_slice_ty = match self.tys().get(ty) {
+                        Some(TyKind::Slice(_)) => Some("{ ptr, i64 }"),
+                        Some(TyKind::Opaque(OpaqueTy::Vec { .. })) => Some("{ ptr, i64, i64 }"),
+                        _ => None,
+                    };
+                    if let Some(hdr_ty) = vec_or_slice_ty {
                         let len_slot = self.fresh();
                         let _ = writeln!(
                             self.out,
-                            "  {len_slot} = getelementptr inbounds {{ ptr, i64 }}, ptr {ptr}, i32 0, i32 1"
+                            "  {len_slot} = getelementptr inbounds {hdr_ty}, ptr {ptr}, i32 0, i32 1"
                         );
                         let len_val = self.fresh();
                         let _ = writeln!(self.out, "  {len_val} = load i64, ptr {len_slot}");
@@ -369,7 +378,7 @@ impl<'a> FnEmitter<'a> {
                         let data_ptr_slot = self.fresh();
                         let _ = writeln!(
                             self.out,
-                            "  {data_ptr_slot} = getelementptr inbounds {{ ptr, i64 }}, ptr {ptr}, i32 0, i32 0"
+                            "  {data_ptr_slot} = getelementptr inbounds {hdr_ty}, ptr {ptr}, i32 0, i32 0"
                         );
                         let data_ptr = self.fresh();
                         let _ = writeln!(self.out, "  {data_ptr} = load ptr, ptr {data_ptr_slot}");
@@ -756,6 +765,7 @@ impl<'a> FnEmitter<'a> {
                             | OpaqueTy::ForeignCallback { .. }
                             | OpaqueTy::ScopeArena { .. }
                             | OpaqueTy::Pool { .. }
+                            | OpaqueTy::Vec { .. }
                             | OpaqueTy::PoolKey { .. }
                             | OpaqueTy::Cell { .. },
                         ),
@@ -1037,6 +1047,52 @@ impl<'a> FnEmitter<'a> {
                 let handle = self.fresh();
                 let _ = writeln!(self.out, "  {handle} = load ptr, ptr {ptr}");
                 let _ = writeln!(self.out, "  call void @__zil_pool_drop(ptr {handle})");
+                Ok(())
+            }
+            TyKind::Opaque(OpaqueTy::Vec { element }) => {
+                let data_slot = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {data_slot} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {ptr}, i32 0, i32 0"
+                );
+                let data = self.fresh();
+                let _ = writeln!(self.out, "  {data} = load ptr, ptr {data_slot}");
+                if self.tys().needs_cleanup(element, &ParamEnv::default()) {
+                    let len_slot = self.fresh();
+                    let _ = writeln!(
+                        self.out,
+                        "  {len_slot} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {ptr}, i32 0, i32 1"
+                    );
+                    let len = self.fresh();
+                    let _ = writeln!(self.out, "  {len} = load i64, ptr {len_slot}");
+                    let elem_llvm = llvm_storage_ty(self.tys(), element)?;
+                    let idx_slot = self.alloc_entry("i64");
+                    let _ = writeln!(self.out, "  store i64 0, ptr {idx_slot}");
+                    let head = self.fresh();
+                    let body_bb = self.fresh();
+                    let done = self.fresh();
+                    let (hl, bl, dl) = (&head[1..], &body_bb[1..], &done[1..]);
+                    let _ = writeln!(self.out, "  br label %{hl}");
+                    let _ = writeln!(self.out, "{hl}:");
+                    let cur = self.fresh();
+                    let _ = writeln!(self.out, "  {cur} = load i64, ptr {idx_slot}");
+                    let cond = self.fresh();
+                    let _ = writeln!(self.out, "  {cond} = icmp slt i64 {cur}, {len}");
+                    let _ = writeln!(self.out, "  br i1 {cond}, label %{bl}, label %{dl}");
+                    let _ = writeln!(self.out, "{bl}:");
+                    let elem_ptr = self.fresh();
+                    let _ = writeln!(
+                        self.out,
+                        "  {elem_ptr} = getelementptr inbounds {elem_llvm}, ptr {data}, i64 {cur}"
+                    );
+                    self.emit_cleanup_ptr(&elem_ptr, element, abandon_mode)?;
+                    let next = self.fresh();
+                    let _ = writeln!(self.out, "  {next} = add i64 {cur}, 1");
+                    let _ = writeln!(self.out, "  store i64 {next}, ptr {idx_slot}");
+                    let _ = writeln!(self.out, "  br label %{hl}");
+                    let _ = writeln!(self.out, "{dl}:");
+                }
+                let _ = writeln!(self.out, "  call void @free(ptr {data})");
                 Ok(())
             }
             TyKind::Opaque(OpaqueTy::Cell { inner }) => {

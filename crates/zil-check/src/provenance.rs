@@ -232,6 +232,10 @@ fn verify_sealed_thread_callable(
                         | IntrinsicOp::StoreLen
                         | IntrinsicOp::StoreBorrow { .. }
                         | IntrinsicOp::StoreSliceBorrow { .. }
+                        | IntrinsicOp::VecLen
+                        | IntrinsicOp::VecCapacity
+                        | IntrinsicOp::VecBorrow { .. }
+                        | IntrinsicOp::VecSlice { .. }
                         | IntrinsicOp::SyncLoad
                         | IntrinsicOp::SyncStore
                         | IntrinsicOp::SyncFetchAdd
@@ -246,6 +250,12 @@ fn verify_sealed_thread_callable(
                         | IntrinsicOp::StorePush
                         | IntrinsicOp::StorePop
                         | IntrinsicOp::StoreCapacity
+                        | IntrinsicOp::VecNew
+                        | IntrinsicOp::VecReserve
+                        | IntrinsicOp::VecPush
+                        | IntrinsicOp::VecTryPush
+                        | IntrinsicOp::VecPop
+                        | IntrinsicOp::VecTruncate
                         | IntrinsicOp::ByteBufferNew
                         | IntrinsicOp::ByteBufferReserve
                         | IntrinsicOp::ByteBufferPush
@@ -1261,7 +1271,11 @@ fn collect_drop_fns_recursive(
             collect_drop_fns_recursive(tys, *err, drop_fn_by_adt, seen, out);
         }
         Some(TyKind::Opaque(
-            OpaqueTy::Mutex { payload } | OpaqueTy::OwnedStore { element: payload },
+            OpaqueTy::Mutex { payload }
+            | OpaqueTy::OwnedStore { element: payload }
+            | OpaqueTy::Pool { element: payload }
+            | OpaqueTy::Vec { element: payload }
+            | OpaqueTy::Cell { inner: payload },
         )) => {
             collect_drop_fns_recursive(tys, *payload, drop_fn_by_adt, seen, out);
         }

@@ -1882,6 +1882,16 @@ reject:\n\
             | IntrinsicOp::PoolGet { .. }
             | IntrinsicOp::PoolRemove
             | IntrinsicOp::PoolLen
+            | IntrinsicOp::VecNew
+            | IntrinsicOp::VecLen
+            | IntrinsicOp::VecCapacity
+            | IntrinsicOp::VecReserve
+            | IntrinsicOp::VecPush
+            | IntrinsicOp::VecTryPush
+            | IntrinsicOp::VecPop
+            | IntrinsicOp::VecTruncate
+            | IntrinsicOp::VecBorrow { .. }
+            | IntrinsicOp::VecSlice { .. }
             | IntrinsicOp::ManagedCreate
             | IntrinsicOp::ByteBufferNew
             | IntrinsicOp::StoreNew

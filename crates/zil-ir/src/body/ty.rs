@@ -154,6 +154,10 @@ pub enum OpaqueTy {
     Cell {
         inner: TyId,
     },
+    /// First-class owned contiguous growable vector `Vec<T>` (`zil_scope.md §5`).
+    Vec {
+        element: TyId,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -703,7 +707,8 @@ impl TyTable {
                 | OpaqueTy::PoolKey { .. } => ValueClass::Copy,
                 OpaqueTy::MutexGuard { .. }
                 | OpaqueTy::ScopeArena { .. }
-                | OpaqueTy::Pool { .. } => ValueClass::Affine,
+                | OpaqueTy::Pool { .. }
+                | OpaqueTy::Vec { .. } => ValueClass::Affine,
                 OpaqueTy::Cell { inner } => self.class_depth(*inner, env, depth + 1),
                 OpaqueTy::ByteBuffer
                 | OpaqueTy::CVoid
@@ -798,7 +803,9 @@ impl TyTable {
             TyKind::Opaque(OpaqueTy::Cell { inner }) => {
                 self.needs_cleanup_in(*inner, env, visiting)
             }
-            TyKind::Opaque(OpaqueTy::ScopeArena { .. } | OpaqueTy::Pool { .. }) => true,
+            TyKind::Opaque(
+                OpaqueTy::ScopeArena { .. } | OpaqueTy::Pool { .. } | OpaqueTy::Vec { .. },
+            ) => true,
             TyKind::Param(_) | TyKind::Opaque(_) => self.class(ty, env) != ValueClass::Copy,
         };
         visiting.pop();
@@ -862,9 +869,9 @@ impl TyTable {
             }),
             TyKind::Opaque(o) => match o {
                 OpaqueTy::Cell { inner } => self.is_linear_in(*inner, visiting),
-                OpaqueTy::OwnedStore { element } | OpaqueTy::Pool { element } => {
-                    self.is_linear_in(*element, visiting)
-                }
+                OpaqueTy::OwnedStore { element }
+                | OpaqueTy::Pool { element }
+                | OpaqueTy::Vec { element } => self.is_linear_in(*element, visiting),
                 OpaqueTy::Mutex { payload } => self.is_linear_in(*payload, visiting),
                 OpaqueTy::ByteBuffer
                 | OpaqueTy::MutexGuard { .. }
@@ -947,9 +954,9 @@ impl TyTable {
             }),
             TyKind::Opaque(o) => match o {
                 OpaqueTy::Cell { inner } => self.is_send_in(*inner, visiting),
-                OpaqueTy::OwnedStore { element } | OpaqueTy::Pool { element } => {
-                    self.is_send_in(*element, visiting)
-                }
+                OpaqueTy::OwnedStore { element }
+                | OpaqueTy::Pool { element }
+                | OpaqueTy::Vec { element } => self.is_send_in(*element, visiting),
                 OpaqueTy::Mutex { payload } => self.is_send_in(*payload, visiting),
                 OpaqueTy::MutexGuard { .. } => false,
                 OpaqueTy::ByteBuffer
@@ -1024,9 +1031,9 @@ impl TyTable {
             }),
             TyKind::Opaque(o) => match o {
                 OpaqueTy::Cell { .. } => false,
-                OpaqueTy::OwnedStore { element } | OpaqueTy::Pool { element } => {
-                    self.is_share_in(*element, visiting)
-                }
+                OpaqueTy::OwnedStore { element }
+                | OpaqueTy::Pool { element }
+                | OpaqueTy::Vec { element } => self.is_share_in(*element, visiting),
                 OpaqueTy::Mutex { payload } => self.is_send_in(*payload, visiting),
                 OpaqueTy::MutexGuard { payload, .. } => self.is_share_in(*payload, visiting),
                 OpaqueTy::ByteBuffer
@@ -1688,6 +1695,10 @@ impl TyTable {
             (
                 TyKind::Opaque(OpaqueTy::Pool { element: ea }),
                 TyKind::Opaque(OpaqueTy::Pool { element: eb }),
+            )
+            | (
+                TyKind::Opaque(OpaqueTy::Vec { element: ea }),
+                TyKind::Opaque(OpaqueTy::Vec { element: eb }),
             ) => self.same_erased_region(*ea, *eb),
             (
                 TyKind::Opaque(OpaqueTy::PoolKey { .. }),
@@ -1943,6 +1954,9 @@ pub fn map_kind(
             OpaqueTy::Pool { element } => OpaqueTy::Pool {
                 element: ty(element),
             },
+            OpaqueTy::Vec { element } => OpaqueTy::Vec {
+                element: ty(element),
+            },
             OpaqueTy::PoolKey { region: r } => OpaqueTy::PoolKey { region: region(r) },
             OpaqueTy::Cell { inner } => OpaqueTy::Cell { inner: ty(inner) },
             OpaqueTy::OwnedStore { element } => OpaqueTy::OwnedStore {
@@ -1986,7 +2000,9 @@ fn opaque_contents(o: &OpaqueTy) -> Option<Vec<TyId>> {
         | OpaqueTy::SyncCell(_)
         | OpaqueTy::ScopeArena { .. }
         | OpaqueTy::PoolKey { .. } => Some(Vec::new()),
-        OpaqueTy::OwnedStore { element } | OpaqueTy::Pool { element } => Some(vec![*element]),
+        OpaqueTy::OwnedStore { element }
+        | OpaqueTy::Pool { element }
+        | OpaqueTy::Vec { element } => Some(vec![*element]),
         OpaqueTy::Cell { inner } => Some(vec![*inner]),
         OpaqueTy::Mutex { payload } | OpaqueTy::MutexGuard { payload, .. } => Some(vec![*payload]),
         OpaqueTy::Registration { environment } | OpaqueTy::AsyncRegistration { environment } => {
