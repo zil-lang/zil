@@ -1,14 +1,14 @@
 extern "C" fn putchar(code:i32)->i32;
-resource R{code:i32}
-impl Drop for R{fn drop(self:Self){unsafe{putchar(.code)}}}
-package P{manages owner:R;n:i32}
+struct R{code:i32}
+impl Drop for R{fn drop(self~) {unsafe{putchar(self.code)}}}
+struct P{owner:R;n:i32}
 enum F{Bad}
 fn make(ok:bool)->P!F{
     if ok{return P{owner:R{code:65},n:42}}
     return F.Bad()
 }
 fn fail()->i32!F{return F.Bad()}
-fn prepare(give prepared:R,n:i32)->R contract{result(create)}{return R{code:n}}
+fn prepare(prepared:R,n:i32)->R{return R{code:n}}
 fn work(ok:bool)->i32!F{
     var value=make(ok);
     let input=value~;

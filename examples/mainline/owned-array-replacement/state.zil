@@ -1,5 +1,5 @@
 import model
-pub package State { manages tag:model.Ticket; pub items:[model.Item;2] }
+pub struct State { tag:model.Ticket; pub items:[model.Item;2] }
 pub fn make(fail:bool)->State!model.Fault {
     return State { tag:model.Ticket{code:90},items:[model.make(65,false)!,model.make(66,fail)!] }
 }

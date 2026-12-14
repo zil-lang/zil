@@ -4,7 +4,7 @@
 // structured `go@w`, enforces per-job and global tick budgets via `Task.cancel()`,
 // proves every `jobs.JobHandle` transition (`Queued -> Running -> Completed | Cancelled`)
 // via `match h.state`, and fans out events to heterogeneous
-// `Vec<OwnedDyn<dyn jobs.EventSink>>`.
+// `Vec<Box<dyn jobs.EventSink>>`.
 import jobs
 import std.io
 import std.int
@@ -18,7 +18,7 @@ pub struct ScheduleReport {
 }
 
 fn notify_complete(
-    sinks: Vec<OwnedDyn<dyn jobs.EventSink>>~,
+    sinks: Vec<Box<dyn jobs.EventSink>>~,
     job_id: i32,
     value: i32,
     ticks: i32,
@@ -33,7 +33,7 @@ fn notify_complete(
 }
 
 fn notify_cancel(
-    sinks: Vec<OwnedDyn<dyn jobs.EventSink>>~,
+    sinks: Vec<Box<dyn jobs.EventSink>>~,
     job_id: i32,
     ticks: i32,
 ) {
@@ -102,7 +102,7 @@ fn step_slot<@w>(
 fn apply_outcome(
     out: SlotOutcome,
     handle: jobs.JobHandle^,
-    sinks: Vec<OwnedDyn<dyn jobs.EventSink>>~,
+    sinks: Vec<Box<dyn jobs.EventSink>>~,
     completed: i32~,
     cancelled: i32~,
 ) -> bool {
@@ -124,7 +124,7 @@ fn apply_outcome(
 fn cancel_slot_if_alive<@w>(
     slot: Option<Task<@w, i32>>,
     handle: jobs.JobHandle~,
-    sinks: Vec<OwnedDyn<dyn jobs.EventSink>>~,
+    sinks: Vec<Box<dyn jobs.EventSink>>~,
     cancelled: i32~,
 ) {
     match slot {
@@ -152,7 +152,7 @@ fn cancel_slot_if_alive<@w>(
 fn run_wave1(
     specs: Vec<jobs.JobSpec>^,
     handles: Vec<jobs.JobHandle>~,
-    sinks: Vec<OwnedDyn<dyn jobs.EventSink>>~,
+    sinks: Vec<Box<dyn jobs.EventSink>>~,
     i0: i64,
     per_job_budget: i32,
     global_budget: i32,
@@ -198,7 +198,7 @@ fn run_wave1(
 fn run_wave2(
     specs: Vec<jobs.JobSpec>^,
     handles: Vec<jobs.JobHandle>~,
-    sinks: Vec<OwnedDyn<dyn jobs.EventSink>>~,
+    sinks: Vec<Box<dyn jobs.EventSink>>~,
     i0: i64,
     i1: i64,
     per_job_budget: i32,
@@ -275,7 +275,7 @@ fn run_wave2(
 fn run_wave3(
     specs: Vec<jobs.JobSpec>^,
     handles: Vec<jobs.JobHandle>~,
-    sinks: Vec<OwnedDyn<dyn jobs.EventSink>>~,
+    sinks: Vec<Box<dyn jobs.EventSink>>~,
     i0: i64,
     i1: i64,
     i2: i64,

@@ -1,9 +1,9 @@
 
 extern "C" fn putchar(n:i32)->i32;
-pub resource Mark{pub code:i32}
-impl Drop for Mark{fn drop(self:Self){unsafe{putchar(.code)}}}
+pub struct Mark{pub code:i32}
+impl Drop for Mark{fn drop(self~) {unsafe{putchar(self.code)}}}
 pub struct Pair{pub left:i32,pub right:i32}
-pub package Owner{manages marker:Mark;pub bias:i32}
+pub struct Owner{marker:Mark;pub bias:i32}
 pub fn owner(code:i32,bias:i32)->Owner{return Owner{marker:Mark{code:code},bias:bias}}
 
 

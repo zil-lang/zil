@@ -2,9 +2,9 @@
 extern "C" fn dup(fd: i32) -> i32;
 extern "C" fn close(fd: i32) -> i32;
 extern "C" fn putchar(code: i32) -> i32;
-resource Handle { fd: i32 }
-impl Drop for Handle { fn drop(self: Self) { unsafe { close(.fd) } } }
-package Pair { manages first: Handle; manages second: Handle }
+struct Handle { fd: i32 }
+impl Drop for Handle { fn drop(self~) { unsafe { close(self.fd) } } }
+struct Pair { first: Handle; second: Handle }
 fn duplicate(fd: i32) -> i32 { unsafe { return dup(fd) } }
 fn relay(pair: Pair) -> Pair { return pair }
 fn main() -> i32 {

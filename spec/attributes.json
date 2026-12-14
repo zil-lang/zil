@@ -22,8 +22,7 @@
       "phase": 3,
       "targets": [
         "struct",
-        "enum",
-        "package"
+        "enum"
       ],
       "repeat": "error",
       "args": "enum(C,transparent)",
@@ -36,7 +35,6 @@
       "targets": [
         "struct",
         "enum",
-        "package",
         "field"
       ],
       "repeat": "error",
@@ -49,8 +47,7 @@
       "phase": 2,
       "targets": [
         "struct",
-        "enum",
-        "package"
+        "enum"
       ],
       "repeat": "merge-unique-traits",
       "args": "trait-path-list",

@@ -1,7 +1,7 @@
 import portable
-pub resource Mark{pub code:i32}
-impl Drop for Mark{fn drop(self:Self){portable.emit(.code)}}
-pub package Node<F,G>{manages marker:Mark;pub active:F;pub once:G;pub id:i32;pub parent:i32}
+pub struct Mark{pub code:i32}
+impl Drop for Mark{fn drop(self~) {portable.emit(self.code)}}
+pub struct Node<F,G>{marker:Mark;pub active:F;pub once:G;pub id:i32;pub parent:i32}
 pub fn make<F:FnMut(i32)->i32,G:FnOnce()->i32>(active:F,once:G,id:i32,parent:i32)->Node<F,G>{
     return Node::<F,G>{marker:Mark{code:64+id},active:active,once:once,id:id,parent:parent}
 }

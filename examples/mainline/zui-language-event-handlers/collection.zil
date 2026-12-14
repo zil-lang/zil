@@ -1,6 +1,6 @@
 import model
 
-pub fn empty() -> Store<model.Item> contract { result(create) } { return store_new() }
-pub fn relay(give storage: Store<model.Item>) -> Store<model.Item> contract { result(give) } { return give storage }
-pub fn insert(storage: Store<model.Item>, item: model.Item) -> void!model.Item { return store_push(storage, item) }
-pub fn take_last(storage: Store<model.Item>) -> model.Item!void { return store_pop(storage) }
+pub fn empty() -> Vec<model.Item> { return Vec.new() }
+pub fn relay(storage: Vec<model.Item>) -> Vec<model.Item> { return storage }
+pub fn insert(storage: Vec<model.Item>, item: model.Item) -> void!model.Item { return storage.push(item) }
+pub fn take_last(storage: Vec<model.Item>) -> model.Item!void { return storage.pop() }

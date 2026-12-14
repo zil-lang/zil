@@ -1,17 +1,17 @@
 import model
 import collection
 
-pub package State<F> {
-    manages ticket: model.Ticket
-    manages children: Store<model.Item>
+pub struct State<F> {
+    ticket: model.Ticket
+    children: Vec<model.Item>
     pub callback: F
     pub hits: i32
     pub sum: i32
     pub ready: bool
 }
 
-package Batch {
-    manages items: Store<model.Item>
+struct Batch {
+    items: Vec<model.Item>
     ready: bool
     sum: i32
 }
@@ -20,12 +20,12 @@ fn prepare(count: i32, start: i32) -> Batch {
     let items = collection.empty()
     let ready = collection.fill(items, count, start)
     let total = collection.sum(items)
-    return Batch { items: give items, ready: ready, sum: total }
+    return Batch { items: items, ready: ready, sum: total }
 }
 
 pub fn create<F: FnMut() -> i32>(callback: F, count: i32) -> State<F> {
     let prepared = prepare(count, 68)
-    return State::<F> { ticket: model.Ticket { code: 90 }, children: give prepared.items, callback: callback, hits: 0, sum: prepared.sum, ready: prepared.ready }
+    return State::<F> { ticket: model.Ticket { code: 90 }, children: prepared.items, callback: callback, hits: 0, sum: prepared.sum, ready: prepared.ready }
 }
 
 pub fn tick<G: FnMut() -> i32>(state: State<G>) -> State<G> {
@@ -43,7 +43,7 @@ pub fn replace_children<F: FnMut() -> i32>(state: State<F>, count: i32) -> State
         next.sum = collection.sum(next.children)
         return next
     }
-    next.children = give replacement.items
+    next.children = replacement.items
     next.sum = collection.sum(next.children)
     next.ready = true
     return next
@@ -59,7 +59,7 @@ pub fn grow<F: FnMut() -> i32>(state: State<F>, capacity: i64) -> State<F> {
 pub fn take_then_exit<F: FnMut() -> i32>(state: State<F>) -> i32 {
     var current = state
     var callback = current.callback
-    let children = give current.children
+    let children = current.children
     if collection.sum(children) != current.sum { return 2 }
     if callback() != 1 || callback() != 2 { return 3 }
     return 1

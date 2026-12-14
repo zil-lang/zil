@@ -629,35 +629,7 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  store i64 {len}, ptr {d_ptr}");
                 Ok(())
             }
-            IntrinsicOp::ManagedCreate => {
-                // Initialize inline resource payload directly in `d_ptr` with zero heap allocation.
-                let Some(TyKind::Managed(inner)) = self.tys().get(d_ty) else {
-                    return Err(BodyEmitError::new("ManagedCreate dest is not Managed"));
-                };
-                let inner_llvm = llvm_storage_ty(self.tys(), *inner)?;
-                if args.is_empty() {
-                    let _ = writeln!(
-                        self.out,
-                        "  store {inner_llvm} zeroinitializer, ptr {d_ptr}"
-                    );
-                } else {
-                    for (i, a) in args.iter().enumerate() {
-                        let (v, lt, _) = self.emit_operand(a)?;
-                        let gep = self.fresh();
-                        let _ = writeln!(
-                            self.out,
-                            "  {gep} = getelementptr inbounds {inner_llvm}, ptr {d_ptr}, i32 0, i32 {i}"
-                        );
-                        if lt == "void" {
-                            let _ = writeln!(self.out, "  store i8 0, ptr {gep}");
-                        } else {
-                            let _ = writeln!(self.out, "  store {lt} {v}, ptr {gep}");
-                        }
-                    }
-                }
-                Ok(())
-            }
-            IntrinsicOp::ByteBufferNew | IntrinsicOp::StoreNew | IntrinsicOp::VecNew => {
+            IntrinsicOp::VecNew => {
                 // Inline header `{ ptr data, i64 len, i64 cap }`, zero-initialized without heap allocation.
                 let _ = writeln!(
                     self.out,
@@ -665,7 +637,7 @@ impl<'a> FnEmitter<'a> {
                 );
                 Ok(())
             }
-            IntrinsicOp::ByteBufferLen | IntrinsicOp::StoreLen | IntrinsicOp::VecLen => {
+            IntrinsicOp::VecLen => {
                 let (h, _, _) = self.emit_operand(&args[0])?;
                 let slot = self.fresh();
                 let _ = writeln!(
@@ -677,9 +649,7 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  store i64 {val}, ptr {d_ptr}");
                 Ok(())
             }
-            IntrinsicOp::ByteBufferCapacity
-            | IntrinsicOp::StoreCapacity
-            | IntrinsicOp::VecCapacity => {
+            IntrinsicOp::VecCapacity => {
                 let (h, _, _) = self.emit_operand(&args[0])?;
                 let slot = self.fresh();
                 let _ = writeln!(
@@ -691,36 +661,7 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  store i64 {val}, ptr {d_ptr}");
                 Ok(())
             }
-            IntrinsicOp::ByteBufferTruncate => {
-                let (h, _, _) = self.emit_operand(&args[0])?;
-                let (new_len, _, _) = self.emit_operand(&args[1])?;
-                let len_slot = self.fresh();
-                let _ = writeln!(
-                    self.out,
-                    "  {len_slot} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {h}, i32 0, i32 1"
-                );
-                let cur_len = self.fresh();
-                let _ = writeln!(self.out, "  {cur_len} = load i64, ptr {len_slot}");
-                let non_neg = self.fresh();
-                let _ = writeln!(self.out, "  {non_neg} = icmp sge i64 {new_len}, 0");
-                let le_cur = self.fresh();
-                let _ = writeln!(self.out, "  {le_cur} = icmp sle i64 {new_len}, {cur_len}");
-                let ok = self.fresh();
-                let _ = writeln!(self.out, "  {ok} = and i1 {non_neg}, {le_cur}");
-                let set_bb = self.fresh();
-                let done_bb = self.fresh();
-                let (sl, dl) = (&set_bb[1..], &done_bb[1..]);
-                let _ = writeln!(self.out, "  br i1 {ok}, label %{sl}, label %{dl}");
-                let _ = writeln!(self.out, "{sl}:");
-                let _ = writeln!(self.out, "  store i64 {new_len}, ptr {len_slot}");
-                let _ = writeln!(self.out, "  br label %{dl}");
-                let _ = writeln!(self.out, "{dl}:");
-                let _ = writeln!(self.out, "  store i1 {ok}, ptr {d_ptr}");
-                Ok(())
-            }
-            IntrinsicOp::ByteBufferBorrow
-            | IntrinsicOp::StoreSliceBorrow { .. }
-            | IntrinsicOp::VecSlice { .. } => {
+            IntrinsicOp::VecSlice { .. } => {
                 let (h, _, _) = self.emit_operand(&args[0])?;
                 let data_slot = self.fresh();
                 let _ = writeln!(
@@ -750,17 +691,11 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  store i64 {len}, ptr {out_p1}");
                 Ok(())
             }
-            IntrinsicOp::ByteBufferReserve
-            | IntrinsicOp::StoreReserve
-            | IntrinsicOp::VecReserve => {
+            IntrinsicOp::VecReserve => {
                 let (h, _, h_ty) = self.emit_operand(&args[0])?;
                 let (need, _, _) = self.emit_operand(&args[1])?;
-                let elem_llvm = if op == IntrinsicOp::ByteBufferReserve {
-                    "i8".to_string()
-                } else {
-                    let elem = self.store_elem_ty(h_ty)?;
-                    llvm_storage_ty(self.tys(), elem)?
-                };
+                let elem = self.store_elem_ty(h_ty)?;
+                let elem_llvm = llvm_storage_ty(self.tys(), elem)?;
                 let data_slot = self.fresh();
                 let _ = writeln!(
                     self.out,
@@ -816,65 +751,7 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "{dl}:");
                 Ok(())
             }
-            IntrinsicOp::ByteBufferPush => {
-                let (h, _, _) = self.emit_operand(&args[0])?;
-                let (byte_v, _, _) = self.emit_operand(&args[1])?;
-                let data_slot = self.fresh();
-                let _ = writeln!(
-                    self.out,
-                    "  {data_slot} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {h}, i32 0, i32 0"
-                );
-                let len_slot = self.fresh();
-                let _ = writeln!(
-                    self.out,
-                    "  {len_slot} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {h}, i32 0, i32 1"
-                );
-                let cap_slot = self.fresh();
-                let _ = writeln!(
-                    self.out,
-                    "  {cap_slot} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {h}, i32 0, i32 2"
-                );
-                let len = self.fresh();
-                let _ = writeln!(self.out, "  {len} = load i64, ptr {len_slot}");
-                let cap = self.fresh();
-                let _ = writeln!(self.out, "  {cap} = load i64, ptr {cap_slot}");
-                let full = self.fresh();
-                let _ = writeln!(self.out, "  {full} = icmp eq i64 {len}, {cap}");
-                let grow_bb = self.fresh();
-                let write_bb = self.fresh();
-                let fail_bb = self.fresh();
-                let done_bb = self.fresh();
-                let (gl, wl, fl, dl) =
-                    (&grow_bb[1..], &write_bb[1..], &fail_bb[1..], &done_bb[1..]);
-                let _ = writeln!(self.out, "  br i1 {full}, label %{gl}, label %{wl}");
-                let _ = writeln!(self.out, "{gl}:");
-                let ok_alloc = self.fresh();
-                let _ = writeln!(
-                    self.out,
-                    "  {ok_alloc} = call i1 @__zil_bytes_grow(ptr {h}, i64 {cap})"
-                );
-                let _ = writeln!(self.out, "  br i1 {ok_alloc}, label %{wl}, label %{fl}");
-                let _ = writeln!(self.out, "{wl}:");
-                let data = self.fresh();
-                let _ = writeln!(self.out, "  {data} = load ptr, ptr {data_slot}");
-                let dst = self.fresh();
-                let _ = writeln!(
-                    self.out,
-                    "  {dst} = getelementptr inbounds i8, ptr {data}, i64 {len}"
-                );
-                let _ = writeln!(self.out, "  store i8 {byte_v}, ptr {dst}");
-                let next_len = self.fresh();
-                let _ = writeln!(self.out, "  {next_len} = add i64 {len}, 1");
-                let _ = writeln!(self.out, "  store i64 {next_len}, ptr {len_slot}");
-                let _ = writeln!(self.out, "  store i1 1, ptr {d_ptr}");
-                let _ = writeln!(self.out, "  br label %{dl}");
-                let _ = writeln!(self.out, "{fl}:");
-                let _ = writeln!(self.out, "  store i1 0, ptr {d_ptr}");
-                let _ = writeln!(self.out, "  br label %{dl}");
-                let _ = writeln!(self.out, "{dl}:");
-                Ok(())
-            }
-            IntrinsicOp::StorePush | IntrinsicOp::VecTryPush => {
+            IntrinsicOp::VecTryPush => {
                 let (h, _, h_ty) = self.emit_operand(&args[0])?;
                 let (val, val_lt, _) = self.emit_operand(&args[1])?;
                 let elem = self.store_elem_ty(h_ty)?;
@@ -1191,68 +1068,7 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  store i1 {ok}, ptr {d_ptr}");
                 Ok(())
             }
-            IntrinsicOp::StorePop => {
-                let (h, _, h_ty) = self.emit_operand(&args[0])?;
-                let elem = self.store_elem_ty(h_ty)?;
-                let elem_llvm = llvm_storage_ty(self.tys(), elem)?;
-                let d_llvm = llvm_storage_ty(self.tys(), d_ty)?;
-                let data_slot = self.fresh();
-                let _ = writeln!(
-                    self.out,
-                    "  {data_slot} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {h}, i32 0, i32 0"
-                );
-                let len_slot = self.fresh();
-                let _ = writeln!(
-                    self.out,
-                    "  {len_slot} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {h}, i32 0, i32 1"
-                );
-                let len = self.fresh();
-                let _ = writeln!(self.out, "  {len} = load i64, ptr {len_slot}");
-                let has = self.fresh();
-                let _ = writeln!(self.out, "  {has} = icmp sgt i64 {len}, 0");
-                let ok_bb = self.fresh();
-                let empty_bb = self.fresh();
-                let done_bb = self.fresh();
-                let (ol, el, dl) = (&ok_bb[1..], &empty_bb[1..], &done_bb[1..]);
-                let _ = writeln!(self.out, "  br i1 {has}, label %{ol}, label %{el}");
-                let _ = writeln!(self.out, "{ol}:");
-                let next_len = self.fresh();
-                let _ = writeln!(self.out, "  {next_len} = sub i64 {len}, 1");
-                let _ = writeln!(self.out, "  store i64 {next_len}, ptr {len_slot}");
-                let data = self.fresh();
-                let _ = writeln!(self.out, "  {data} = load ptr, ptr {data_slot}");
-                let src = self.fresh();
-                let _ = writeln!(
-                    self.out,
-                    "  {src} = getelementptr inbounds {elem_llvm}, ptr {data}, i64 {next_len}"
-                );
-                let loaded = self.fresh();
-                let _ = writeln!(self.out, "  {loaded} = load {elem_llvm}, ptr {src}");
-                let ok_tag = self.fresh();
-                let _ = writeln!(
-                    self.out,
-                    "  {ok_tag} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 0"
-                );
-                let _ = writeln!(self.out, "  store i1 1, ptr {ok_tag}");
-                let ok_val = self.fresh();
-                let _ = writeln!(
-                    self.out,
-                    "  {ok_val} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 1"
-                );
-                let _ = writeln!(self.out, "  store {elem_llvm} {loaded}, ptr {ok_val}");
-                let _ = writeln!(self.out, "  br label %{dl}");
-                let _ = writeln!(self.out, "{el}:");
-                let err_tag = self.fresh();
-                let _ = writeln!(
-                    self.out,
-                    "  {err_tag} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 0"
-                );
-                let _ = writeln!(self.out, "  store i1 0, ptr {err_tag}");
-                let _ = writeln!(self.out, "  br label %{dl}");
-                let _ = writeln!(self.out, "{dl}:");
-                Ok(())
-            }
-            IntrinsicOp::StoreBorrow { .. } | IntrinsicOp::VecBorrow { .. } => {
+            IntrinsicOp::VecBorrow { .. } => {
                 let (h, _, h_ty) = self.emit_operand(&args[0])?;
                 let (idx, _, _) = self.emit_operand(&args[1])?;
                 let elem = self.store_elem_ty(h_ty)?;
@@ -1380,7 +1196,9 @@ impl<'a> FnEmitter<'a> {
                 Ok(())
             }
             IntrinsicOp::MutexLock => {
-                let (h, _, _) = self.emit_operand(&args[0])?;
+                let (m_ref, _, _) = self.emit_operand(&args[0])?;
+                let h = self.fresh();
+                let _ = writeln!(self.out, "  {h} = load ptr, ptr {m_ref}");
                 if self.is_windows {
                     let _ = writeln!(self.out, "  call void @AcquireSRWLockExclusive(ptr {h})");
                 } else {
@@ -1554,7 +1372,7 @@ impl<'a> FnEmitter<'a> {
             | IntrinsicOp::AsyncIsCancelled
             | IntrinsicOp::TaskIsReady
             | IntrinsicOp::AsyncBlocking
-            | IntrinsicOp::OwnedDynCreate
+            | IntrinsicOp::BoxDynCreate
             | IntrinsicOp::ScopedCallback) => {
                 self.emit_async_and_reg_intrinsic(op, args, d_ptr, d_ty)
             }
@@ -1562,17 +1380,8 @@ impl<'a> FnEmitter<'a> {
     }
 
     pub(super) fn store_elem_ty(&self, handle_ty: Option<TyId>) -> Result<TyId, BodyEmitError> {
-        let ty = handle_ty.ok_or_else(|| BodyEmitError::new("Store/Vec handle missing type"))?;
+        let ty = handle_ty.ok_or_else(|| BodyEmitError::new("Vec handle missing type"))?;
         match self.tys().get(ty) {
-            Some(TyKind::Desc(inner) | TyKind::Managed(inner)) => {
-                if let Some(TyKind::Opaque(OpaqueTy::OwnedStore { element: elem })) =
-                    self.tys().get(*inner)
-                {
-                    Ok(*elem)
-                } else {
-                    Err(BodyEmitError::new("Store handle inner is not OwnedStore"))
-                }
-            }
             Some(TyKind::Ref { pointee, .. }) => {
                 if let Some(TyKind::Opaque(OpaqueTy::Vec { element: elem })) =
                     self.tys().get(*pointee)
@@ -1582,9 +1391,7 @@ impl<'a> FnEmitter<'a> {
                     Err(BodyEmitError::new("Vec handle pointee is not Vec<T>"))
                 }
             }
-            _ => Err(BodyEmitError::new(
-                "Store/Vec handle is not Desc/Managed/Ref",
-            )),
+            _ => Err(BodyEmitError::new("Vec handle is not Ref")),
         }
     }
 }

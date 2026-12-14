@@ -1,15 +1,15 @@
 import helpers
-resource Ticket { code: i32 }
-impl Drop for Ticket { fn drop(self: Self) { helpers.emit(.code) } }
+struct Ticket { code: i32 }
+impl Drop for Ticket { fn drop(self~) { helpers.emit(self.code) } }
 pub fn make() -> impl FnMut([u8]~, i32~) -> i32 {
     let ticket = Ticket { code: 72 }
-    let history = bytes_new()
+    let history = Vec.new()
     return move (window: [u8]~, counter: i32~) => {
         ticket.code
-        if !bytes_reserve(history, bytes_len(history) + 1) { return -1 }
-        if !bytes_push(history, u8(counter.*)) { return -2 }
+        if !history.reserve(history.len() + 1) { return -1 }
+        if !history.push(u8(counter.*)) { return -2 }
         window[0] = u8(counter.*)
         counter.* += 1
-        return i32(bytes_len(history))
+        return i32(history.len())
     }
 }

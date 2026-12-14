@@ -6,15 +6,15 @@ extern "C" fn getchar()->i32;
 // A bounded text-input consumer; the decoder and UTF-16 writer are general views.
 // Entry "value" makes the CLI print the full result for reproducible checking.
 fn value()->i64 {
-    let data=bytes_new();
+    let data=Vec.new();
     var input:i32=0;
     while true{
         unsafe{input=getchar()}
         if input<0{break}
-        if bytes_len(data)>=1024{return -2000}
+        if data.len()>=1024{return -2000}
         if !buffer.append(data,u8(input)){return -2001}
     }
-    let bytes=bytes_view(data);
+    let bytes=data.as_slice();
     let metrics=text.inspect(bytes);
     if metrics.error_at>=0{return -(metrics.error_at+1)}
     var wide=[0u16,0u16,0u16,0u16,0u16,0u16,0u16,0u16,

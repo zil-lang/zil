@@ -180,7 +180,7 @@ fn copy_file_name_at(files: Vec<Vec<u8>>^, idx: i64) -> Vec<u8>!BatchError {
     return copy_bytes(name_ref.as_slice())
 }
 
-fn take_next_work(cell: Mutex<SharedBatch>) -> WorkItem {
+fn take_next_work(cell: Mutex<SharedBatch>^) -> WorkItem {
     return mutex_with(cell, (state: SharedBatch~) -> WorkItem => {
         if state.failed_code != 0 || state.next_index >= state.files.len() {
             return WorkItem {
@@ -250,7 +250,7 @@ fn push_report_locked(state: SharedBatch~, report: FileReport) -> i32 {
     }
 }
 
-fn record_report(cell: Mutex<SharedBatch>, report: FileReport) -> i32 {
+fn record_report(cell: Mutex<SharedBatch>^, report: FileReport) -> i32 {
     var guard = mutex_lock(cell)
     let state = mutex_value(guard~)
     let rc = push_report_locked(state, report)
@@ -258,7 +258,7 @@ fn record_report(cell: Mutex<SharedBatch>, report: FileReport) -> i32 {
     return rc
 }
 
-fn worker(cell: Mutex<SharedBatch>) -> i32 {
+fn worker(cell: Mutex<SharedBatch>^) -> i32 {
     loop {
         let item = take_next_work(cell)
         if !item.has_work {
@@ -431,15 +431,15 @@ pub fn run_batch(input_dir: [u8]^, output_dir: [u8]^) -> void!BatchError {
     }) {
         .err(_) => { return BatchError.Allocation },
         .ok(cell) => {
-            let child = go worker(cell)
-            let parent_rc = worker(cell)
+            let child = go worker(cell^)
+            let parent_rc = worker(cell^)
             let child_rc = child.wait()
             if child_rc != 0 || parent_rc != 0 {
                 if child_rc == 2 || parent_rc == 2 { return BatchError.WriteFailed }
                 return BatchError.ProcessFailed
             }
 
-            let failed = mutex_with(cell, (state: SharedBatch~) -> i32 => {
+            let failed = mutex_with(cell^, (state: SharedBatch~) -> i32 => {
                 return state.failed_code
             })
             if failed != 0 {
@@ -447,7 +447,7 @@ pub fn run_batch(input_dir: [u8]^, output_dir: [u8]^) -> void!BatchError {
                 return BatchError.ProcessFailed
             }
 
-            var guard = mutex_lock(cell)
+            var guard = mutex_lock(cell^)
             let state = mutex_value(guard~)
             let res = print_sorted_reports(state.reports^)
             mutex_unlock(guard)

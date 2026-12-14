@@ -4,37 +4,37 @@
 // Every public operation checks the representation, so malformed external byte
 // edits cannot create an out-of-bounds record. Returned windows borrow storage.
 
-pub fn count(storage:ByteBuffer, width:i64)->i64 {
-    let length=bytes_len(storage)
+pub fn count(storage:Vec<u8>, width:i64)->i64 {
+    let length=storage.len()
     if width<=0 || length%width!=0 {return -1}
     return length/width
 }
 
 // byte_limit bounds logical length and new allocation requests; an already
 // larger capacity is retained. Failure leaves bytes/length/capacity unchanged.
-fn prepare(storage:ByteBuffer, width:i64, extra:i64, byte_limit:i64)->bool {
+fn prepare(storage:Vec<u8>, width:i64, extra:i64, byte_limit:i64)->bool {
     let n=count(storage,width)
     if n<0 || extra<0 || byte_limit<0 {return false}
-    let length=bytes_len(storage)
+    let length=storage.len()
     if length>byte_limit || extra>(byte_limit-length)/width {return false}
     let required=length+extra*width
-    let capacity=bytes_capacity(storage)
+    let capacity=storage.capacity()
     if required<=capacity {return true}
     var next=capacity
     if next==0 {next=width}
     if next<=byte_limit/2 {next*=2}else{next=byte_limit}
     if next<required {next=required}
-    return bytes_reserve(storage,next)
+    return storage.reserve(next)
 }
 
-pub fn reserve(storage:ByteBuffer,width:i64,additional:i64,byte_limit:i64)->bool {
+pub fn reserve(storage:Vec<u8>,width:i64,additional:i64,byte_limit:i64)->bool {
     return prepare(storage,width,additional,byte_limit)
 }
 
 // Empty means invalid index/representation; valid records always have width>0.
-pub fn at(storage:ByteBuffer,width:i64,index:i64)->[u8]^ {
+pub fn at(storage:Vec<u8>,width:i64,index:i64)->[u8]^ {
     let n=count(storage,width)
-    let data=bytes_view(storage)
+    let data=storage.as_slice()
     if n<0 || index<0 || index>=n {return data[0..0]^}
     let first=index*width
     return data[first..first+width]^
@@ -45,20 +45,20 @@ fn copy_to(data:[u8]~,offset:i64,item:[u8]^) {
     while at<item.len() {data[offset+at]=item[at];at+=1}
 }
 
-pub fn set(storage:ByteBuffer,width:i64,index:i64,item:[u8]^)->bool {
+pub fn set(storage:Vec<u8>,width:i64,index:i64,item:[u8]^)->bool {
     let n=count(storage,width)
     if n<0 || index<0 || index>=n || item.len()!=width {return false}
-    copy_to(bytes_view_mut(storage),index*width,item)
+    copy_to(storage.as_mut_slice(),index*width,item)
     return true
 }
 
-pub fn push(storage:ByteBuffer,width:i64,item:[u8]^,byte_limit:i64)->bool {
+pub fn push(storage:Vec<u8>,width:i64,item:[u8]^,byte_limit:i64)->bool {
     if width<=0 || item.len()!=width {return false}
     if !prepare(storage,width,1,byte_limit) {return false}
     // The checked reservation established enough capacity. Each primitive
     // initializes one byte before publishing its length; no user callback runs.
     var at:i64=0
-    while at<width {bytes_push(storage,item[at]);at+=1}
+    while at<width {storage.push(item[at]);at+=1}
     return true
 }
 
@@ -68,14 +68,14 @@ fn shift_right(data:[u8]~,start:i64,old_length:i64,width:i64,item:[u8]^) {
     copy_to(data,start,item)
 }
 
-pub fn insert(storage:ByteBuffer,width:i64,index:i64,item:[u8]^,byte_limit:i64)->bool {
+pub fn insert(storage:Vec<u8>,width:i64,index:i64,item:[u8]^,byte_limit:i64)->bool {
     let n=count(storage,width)
     if n<0 || index<0 || index>n || item.len()!=width {return false}
-    let old_length=bytes_len(storage)
+    let old_length=storage.len()
     if !prepare(storage,width,1,byte_limit) {return false}
     var at:i64=0
-    while at<width {bytes_push(storage,0u8);at+=1}
-    shift_right(bytes_view_mut(storage),index*width,old_length,width,item)
+    while at<width {storage.push(0u8);at+=1}
+    shift_right(storage.as_mut_slice(),index*width,old_length,width,item)
     return true
 }
 
@@ -84,11 +84,11 @@ fn shift_left(data:[u8]~,first:i64,width:i64) {
     while at<data.len() {data[at-width]=data[at];at+=1}
 }
 
-pub fn remove(storage:ByteBuffer,width:i64,index:i64)->bool {
+pub fn remove(storage:Vec<u8>,width:i64,index:i64)->bool {
     let n=count(storage,width)
     if n<0 || index<0 || index>=n {return false}
-    let new_length=bytes_len(storage)-width
-    shift_left(bytes_view_mut(storage),index*width,width)
+    let new_length=storage.len()-width
+    shift_left(storage.as_mut_slice(),index*width,width)
     // The mutable window has ended before changing the owning header.
     return bytes_truncate(storage,new_length)
 }
@@ -99,21 +99,21 @@ fn move_last(data:[u8]~,first:i64,width:i64) {
     while at<width {data[first+at]=data[last+at];at+=1}
 }
 
-pub fn swap_remove(storage:ByteBuffer,width:i64,index:i64)->bool {
+pub fn swap_remove(storage:Vec<u8>,width:i64,index:i64)->bool {
     let n=count(storage,width)
     if n<0 || index<0 || index>=n {return false}
-    let new_length=bytes_len(storage)-width
-    if index<n-1 {move_last(bytes_view_mut(storage),index*width,width)}
+    let new_length=storage.len()-width
+    if index<n-1 {move_last(storage.as_mut_slice(),index*width,width)}
     return bytes_truncate(storage,new_length)
 }
 
-pub fn pop(storage:ByteBuffer,width:i64)->bool {
+pub fn pop(storage:Vec<u8>,width:i64)->bool {
     let n=count(storage,width)
     if n<=0 {return false}
-    return bytes_truncate(storage,bytes_len(storage)-width)
+    return bytes_truncate(storage,storage.len()-width)
 }
 
-pub fn clear(storage:ByteBuffer,width:i64)->bool {
+pub fn clear(storage:Vec<u8>,width:i64)->bool {
     if count(storage,width)<0 {return false}
     return bytes_truncate(storage,0)
 }

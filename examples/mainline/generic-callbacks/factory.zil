@@ -1,20 +1,21 @@
 import helpers
 
-resource Ticket { code: i32 }
-impl Drop for Ticket { fn drop(self: Self) { helpers.emit(.code) } }
+struct Ticket { code: i32 }
+impl Drop for Ticket { fn drop(self~) { helpers.emit(self.code) } }
 
 pub fn make() -> impl FnMut([u8]~) -> i32 {
     let ticket = Ticket { code: 90 }
-    let log = bytes_new()
+    var log: Vec<u8> = Vec.new()
     return move (values: [u8]~) => {
         ticket.code
-        if !bytes_reserve(log, bytes_len(log) + 1) { return -1 }
-        if !bytes_push(log, values[0]) { return -2 }
+        let next_cap = log.len() + 1
+        if !log.reserve(next_cap) { return -1 }
+        log.push(values[0])
         var at: i64 = 0
         while at < values.len() {
             values[at] += 1u8
             at += 1
         }
-        return i32(bytes_len(log))
+        return i32(log.len())
     }
 }

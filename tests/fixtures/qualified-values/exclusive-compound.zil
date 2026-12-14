@@ -1,5 +1,5 @@
 struct View<@a>{value:i32~a}
-fn identity<T:Value>(value:T)->T{return value}
+fn identity<T>(value:T)->T{return value}
 fn update<@a,@b>(first:i32~a,second:i32~b){
  let pair=identity::<(View<@a>,View<@b>)>((View::<@a>{value:first},View::<@b>{value:second}))
  var (left,right)=pair

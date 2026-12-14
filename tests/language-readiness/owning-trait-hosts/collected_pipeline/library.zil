@@ -9,8 +9,8 @@ pub fn next_tagged<@a,I:protocol.LendingIterator+protocol.Tag,T:Copy>(cursor:I~a
 }
 
 // A failed growth returns the exact incoming owner; existing elements stay put.
-pub fn collect<T:StoreElement>(items:Store<T>,item:T)->void!T {
-    let length=store_len(items)
-    if length>=4611686018427387903 || !store_reserve(items,length+1) {return item}
-    return store_push(items,item)
+pub fn collect<T>(items:Vec<T>,item:T)->void!T {
+    let length=items.len()
+    if length>=4611686018427387903 || !items.reserve(length+1) {return item}
+    return items.push(item)
 }

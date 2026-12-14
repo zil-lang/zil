@@ -143,27 +143,27 @@ struct GenericHost<T: Copy, #N: i32, @a> {
     }
 }
 
-package BufHolder {
-    manages data: ByteBuffer
+struct BufHolder {
+    data: Vec<u8>
     tag: i32
 
     fn create(tag: i32) -> Self {
-        return Self { data: bytes_new(), tag: tag }
+        return Self { data: Vec.new(), tag: tag }
     }
 
     fn push_byte(self: Self~, b: u8) {
-        bytes_push(self.data~, b)
+        self.data.push(b)
     }
 
     fn check_len(self: Self^, expected: i64) -> i32 {
-        if bytes_len(self.data^) == expected {
+        if self.data.len() == expected {
             return self.tag
         }
         return 0
     }
 
     fn consume_and_tag(self: Self) -> i32 {
-        if bytes_len(self.data^) == 2 {
+        if self.data.len() == 2 {
             return self.tag + 1
         }
         return 0
@@ -320,20 +320,20 @@ fn main() -> i32 {
         "E-SAFETY",
     );
 
-    // 3. Calling by-value `self: Self` method twice on a non-Copy managed package (use-after-move)
+    // 3. Calling by-value `self: Self` method twice on a non-Copy owned struct (use-after-move)
     check_rejected(
         &dir,
         "neg_use_after_move_self",
         r#"
-package Holder {
-    manages data: ByteBuffer
+struct Holder {
+    data: Vec<u8>
     fn consume(self: Self) -> i64 {
-        return bytes_len(self.data^)
+        return self.data.len()
     }
 }
 
 fn main() -> i32 {
-    let h = Holder { data: bytes_new() }
+    let h = Holder { data: Vec.new() }
     let _a = h.consume()
     let _b = h.consume()
     return 0

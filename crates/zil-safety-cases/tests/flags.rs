@@ -20,7 +20,7 @@ fn pkgs() -> Pkgs {
     let i32 = m.t.i32;
     let (_, pkg_ty) = m.adt(
         "m.Owner",
-        AdtKind::Package,
+        AdtKind::Record,
         false,
         &[("Owner", &[managed, i32])],
     );

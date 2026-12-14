@@ -1,24 +1,24 @@
 import std.store
 extern "C" fn putchar(value:i32)->i32;
-resource Token { value:i32 }
-impl Drop for Token {fn drop(self:Self){unsafe{putchar(.value)}}}
-package Item {manages token:Token;pub id:i32}
+struct Token { value:i32 }
+impl Drop for Token {fn drop(self~) {unsafe{putchar(self.value)}}}
+struct Item {token:Token;pub id:i32}
 
 fn item(expected:i32,created:i32~)->Item {
     created.*+=1
     unsafe{putchar(expected+32)}
     return Item{token:Token{value:expected},id:expected}
 }
-fn prefix(items:Store<Item>,length:i64)->bool {
+fn prefix(items:Vec<Item>,length:i64)->bool {
     if store.len(items)!=length {return false}
     var at:i64=0
     while at<length {
-        if store_at(items,at).id!=65+i32(at) {return false}
+        if items.at(at).id!=65+i32(at) {return false}
         at+=1
     }
     return true
 }
-fn push_owned(items:Store<Item>,expected:i32,created:i32~)->i32 {
+fn push_owned(items:Vec<Item>,expected:i32,created:i32~)->i32 {
     let length=store.len(items)
     let capacity=store.capacity(items)
     let count=created.*
@@ -37,13 +37,13 @@ fn push_owned(items:Store<Item>,expected:i32,created:i32~)->i32 {
     if store.capacity(items)<length+1 {return 15}
     return 0
 }
-fn push_copy(items:Store<i64>,expected:i64)->i32 {
+fn push_copy(items:Vec<i64>,expected:i64)->i32 {
     let length=store.len(items)
     let capacity=store.capacity(items)
     match store.push_growing(items,expected) {
         .err(returned)=>{
             if returned!=expected || store.len(items)!=length || store.capacity(items)!=capacity {return 21}
-            if length>0 && store_at(items,0).*!=10 {return 22}
+            if length>0 && items.at(0).*!=10 {return 22}
             match store.push_growing(items,returned) {
                 .err(_)=>{return 23},
                 .ok(_)=>{}
@@ -51,13 +51,13 @@ fn push_copy(items:Store<i64>,expected:i64)->i32 {
         },
         .ok(_)=>{}
     }
-    if store.len(items)!=length+1 || store_at(items,length).*!=expected {return 24}
-    if length>0 && store_at(items,0).*!=10 {return 25}
+    if store.len(items)!=length+1 || items.at(length).*!=expected {return 24}
+    if length>0 && items.at(0).*!=10 {return 25}
     return 0
 }
 fn dispose(value:Item){}
 fn main()->i32 {
-    let items:Store<Item>=store.new()
+    let items:Vec<Item>=store.new()
     var created:i32=0
     let first=push_owned(items,65,created~)
     if first!=0 {return first}
@@ -69,7 +69,7 @@ fn main()->i32 {
     let fourth=push_owned(items,68,created~)
     if fourth!=0 {return fourth}
     if created!=4 || !prefix(items,4) || store.capacity(items)!=4 {return 36}
-    let values:Store<i64>=store.new()
+    let values:Vec<i64>=store.new()
     let fifth=push_copy(values,10)
     if fifth!=0 {return fifth}
     let sixth=push_copy(values,20)

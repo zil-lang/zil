@@ -1,8 +1,6 @@
 // Windows x64 monotonic clock and sleep helpers via Win32 kernel32.dll.
-extern "C" fn QueryPerformanceCounter(counter: i64~) -> i32
-contract { provides(noescape(counter)); effects(ffi); };
-extern "C" fn QueryPerformanceFrequency(freq: i64~) -> i32
-contract { provides(noescape(freq)); effects(ffi); };
+extern "C" fn QueryPerformanceCounter(counter: i64~&) -> i32;
+extern "C" fn QueryPerformanceFrequency(freq: i64~&) -> i32;
 extern "C" fn Sleep(ms: u32);
 
 // Returns monotonic clock nanoseconds via QueryPerformanceCounter/Frequency.

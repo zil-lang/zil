@@ -1,4 +1,4 @@
-fn identity<T:Value>(value:T)->T{return value}
+fn identity<T>(value:T)->T{return value}
 fn relay(value:i32^)->i32^{return value}
 fn sum(first:i32^,second:i32^)->i32{
  let pair=identity((relay(first),second))

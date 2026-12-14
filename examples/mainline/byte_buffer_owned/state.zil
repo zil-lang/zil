@@ -1,6 +1,6 @@
 import buffer
 
-package State { manages data: ByteBuffer; sum: i64 }
+struct State { data: Vec<u8>; sum: i64 }
 
 // The factory transfers the whole state into an inline owning environment.
 // A zero event replaces its allocated field and starts a new batch.
@@ -14,6 +14,6 @@ pub fn make() -> impl FnMut(u8) -> i64 {
         }
         if !buffer.append(state.data, byte) { return i64(-1) }
         state.sum += i64(byte)
-        return (state.sum + bytes_len(state.data)) % 251
+        return (state.sum + state.data.len()) % 251
     }
 }

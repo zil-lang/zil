@@ -80,7 +80,6 @@ fn step_instruction(
                 PlaceAccess::Copy
                 | PlaceAccess::Borrow(_)
                 | PlaceAccess::AddrOf { .. }
-                | PlaceAccess::Describe
                 | PlaceAccess::InspectTag
                 | PlaceAccess::InspectLen
                 | PlaceAccess::CallClosure(_) => {}
@@ -103,7 +102,6 @@ fn step_instruction(
                 PlaceAccess::Copy
                 | PlaceAccess::Borrow(_)
                 | PlaceAccess::AddrOf { .. }
-                | PlaceAccess::Describe
                 | PlaceAccess::InspectTag
                 | PlaceAccess::InspectLen
                 | PlaceAccess::CallClosure(
@@ -273,9 +271,7 @@ fn place_cleanup_uninit(
         | TyKind::FnPtr { .. }
         | TyKind::Closure { .. }
         | TyKind::Dyn { .. }
-        | TyKind::OwnedDyn { .. }
-        | TyKind::Managed(_)
-        | TyKind::Desc(_)
+        | TyKind::BoxDyn { .. }
         | TyKind::Opaque(_) => false,
     }
 }
@@ -380,9 +376,7 @@ fn collect_live_cleanup_places(
         | TyKind::FnPtr { .. }
         | TyKind::Closure { .. }
         | TyKind::Dyn { .. }
-        | TyKind::OwnedDyn { .. }
-        | TyKind::Managed(_)
-        | TyKind::Desc(_)
+        | TyKind::BoxDyn { .. }
         | TyKind::Opaque(_) => {
             out.push(place.clone());
         }
@@ -539,10 +533,8 @@ fn collect_conditional_cleanup_places(
         | TyKind::FnPtr { .. }
         | TyKind::Closure { .. }
         | TyKind::Dyn { .. }
-        | TyKind::OwnedDyn { .. }
+        | TyKind::BoxDyn { .. }
         | TyKind::ErrorUnion { .. }
-        | TyKind::Managed(_)
-        | TyKind::Desc(_)
         | TyKind::Opaque(_) => false,
     }
 }
@@ -1676,7 +1668,6 @@ pub fn elaborate(body: &mut Body, tys: &mut TyTable, auto_drops: &HashSet<(Block
                             PlaceAccess::Copy
                             | PlaceAccess::Borrow(_)
                             | PlaceAccess::AddrOf { .. }
-                            | PlaceAccess::Describe
                             | PlaceAccess::InspectTag
                             | PlaceAccess::InspectLen
                             | PlaceAccess::CallClosure(_) => {}
@@ -1862,7 +1853,6 @@ fn rewrite_failure_linear_abandons(body: &mut Body, tys: &TyTable) {
                                     | Rvalue::AddrOf { .. }
                                     | Rvalue::PtrCast { .. }
                                     | Rvalue::PtrAdd { .. }
-                                    | Rvalue::Describe { .. }
                                     | Rvalue::Aggregate { .. }
                                     | Rvalue::ErrorUnion { .. }
                                     | Rvalue::Unary { .. }

@@ -1,1 +1,1 @@
-fn main()->i32{let s:Store<i32>=store_new();store_reserve(s,1);store_push(s,42);return i32(store_len(s))}
+fn main()->i32{let s:Vec<i32>=Vec.new();s.reserve(1);s.push(42);return i32(s.len())}

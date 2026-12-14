@@ -8,7 +8,7 @@ fn main() -> i32 {
         let x = token.make(66)
         let alias = x
         token.bump(alias, 1)
-        let y = token.relay(give x)
+        let y = token.relay(x)
         let result = token.consume(token.make(68), 1)
         if result != 69 { return 3 }
         token.read(token.make(73))

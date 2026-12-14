@@ -1,7 +1,7 @@
 struct Holder<@a>{pointer:i32~a}
 fn hold<@a>(pointer:i32~a)->Holder<@a>{return Holder::<@a>{pointer:pointer}}
 fn make<@a>(holder:Holder<@a>~,other:i32~a)->impl FnOnce()->i32{
- return move()=>{holder.pointer=give other;return 0}
+ return move()=>{holder.pointer=other;return 0}
 }
 fn main()->i32{
  var a=20

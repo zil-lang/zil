@@ -1,6 +1,6 @@
 import a;
 import b;
-fn select(which:bool)->OwnedDyn<dyn a.Read>!DynCreateError{
+fn select(which:bool)->Box<dyn a.Read>!DynCreateError{
     if which{return a.first()}
     return b.second()
 }

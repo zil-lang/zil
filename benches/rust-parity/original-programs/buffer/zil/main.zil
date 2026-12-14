@@ -2,15 +2,15 @@ import buffer
 import sequence
 import io
 fn run() -> i32 {
-    let input = buffer.create()
+    var input = buffer.create()
     var code = io.read_byte()
     while code >= 0 {
-        if !buffer.append(input, u8(code)) { return 2 }
+        if !buffer.append(input~, u8(code)) { return 2 }
         code = io.read_byte()
     }
-    let ready = buffer.relay(give input)
-    sequence.uppercase(buffer.view_mut(ready))
-    let output = buffer.view(ready)
+    var ready = buffer.relay(input)
+    sequence.uppercase(buffer.view_mut(ready~))
+    let output = buffer.view(ready^)
     var index: i64 = 0
     while index < output.len() {
         io.write_byte(output[index])

@@ -1,14 +1,14 @@
-pub fn empty<T: StoreElement>() -> Store<T> contract { result(create) } {
-    return store_new()
+pub fn empty<T>() -> Vec<T> {
+    return Vec.new()
 }
-pub fn reserve<T: StoreElement>(items: Store<T>, capacity: i64) -> bool {
-    return store_reserve(items, capacity)
+pub fn reserve<T>(items: Vec<T>, capacity: i64) -> bool {
+    return items.reserve(capacity)
 }
-pub fn push<T: StoreElement>(items: Store<T>, item: T) -> void!T {
-    return store_push(items, item)
+pub fn push<T>(items: Vec<T>, item: T) -> void!T {
+    return items.push(item)
 }
-pub fn pop<T: StoreElement>(items: Store<T>) -> T!void {
-    return store_pop(items)
+pub fn pop<T>(items: Vec<T>) -> T!void {
+    return items.pop()
 }
-pub fn len<T: StoreElement>(items: Store<T>) -> i64 { return store_len(items) }
-pub fn capacity<T: StoreElement>(items: Store<T>) -> i64 { return store_capacity(items) }
+pub fn len<T>(items: Vec<T>) -> i64 { return items.len() }
+pub fn capacity<T>(items: Vec<T>) -> i64 { return items.capacity() }

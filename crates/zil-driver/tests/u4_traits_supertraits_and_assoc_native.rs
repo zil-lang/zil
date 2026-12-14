@@ -222,8 +222,11 @@ fn main() -> i32 { return 0 }
 fn trait_generic_methods_inferred_explicit_and_owning_native() {
     let dir = temp_dir("trait-generic-methods");
     let pos_src = r#"
-package OwnedBox {
+struct OwnedBox {
     val: i32,
+}
+impl Drop for OwnedBox {
+    fn drop(self~) {}
 }
 
 trait Mapper {
@@ -263,13 +266,16 @@ fn main() -> i32 {
     let entry = write_source(&dir, "pos.zil", pos_src);
     assert_eq!(build_and_run_dual(&dir, &entry), 45);
 
-    // Negative: passing non-Copy owning `package` to a trait generic method requiring `U: Copy`
+    // Negative: passing non-Copy owning struct to a trait generic method requiring `U: Copy`
     check_rejected(
         &dir,
         "neg_trait_method_copy_bound",
         r#"
-package NonCopy {
+struct NonCopy {
     val: i32,
+}
+impl Drop for NonCopy {
+    fn drop(self~) {}
 }
 trait Copier {
     fn dup<U: Copy>(self: Self^, x: U) -> U;

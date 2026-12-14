@@ -14,12 +14,12 @@ fn main() -> i32!model.Fault {
     if edit.apply(items, 32) != expected { return 90 }
     var index: i64 = 0
     while index < i64(count) {
-        model.emit(edit.code(store_at(items, index)))
+        model.emit(edit.code(items.at(index)))
         index += 1
     }
     // No element address survives the update/inspection helpers.
-    if !store_reserve(items, i64(count + 3)) { return model.Fault.Memory }
-    if count > 0 && edit.code(store_at(items, i64(count - 1))) != 96 + count {
+    if !items.reserve(i64(count + 3)) { return model.Fault.Memory }
+    if count > 0 && edit.code(items.at(i64(count - 1))) != 96 + count {
         return 91
     }
     return 0

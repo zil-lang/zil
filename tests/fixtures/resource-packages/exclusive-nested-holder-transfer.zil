@@ -1,6 +1,6 @@
-resource Mark { code: i32 }
-package Holder<@a> { manages mark: Mark; pointer: i32~a }
-package Outer<@a> { child: Holder<@a> }
+struct Mark { code: i32 }
+struct Holder<@a> { mark: Mark; pointer: i32~a }
+struct Outer<@a> { child: Holder<@a> }
 
 fn wrap<@a>(pointer: i32~a) -> Outer<@a> {
     var holder = Holder::<@a> { mark: Mark { code: 1 }, pointer: pointer }

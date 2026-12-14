@@ -1,5 +1,4 @@
 import std.string
-import std.store
 
 fn comparison()->i32!string.Error {
     let text=string.from_utf8("A🙂中\0🙂B",64)!
@@ -49,15 +48,11 @@ fn failures()->i32!string.Error {
 
 fn collected_positions()->i32!string.Error {
     let text=string.from_utf8("A🙂中\0🙂B",64)!
-    let hits:Store<i64>=store.new()
-    if !store.reserve(hits,2) {return 16}
-    store.push(hits,string.find(text^,"🙂")!)
-    store.push(hits,string.find_from(text^,"🙂",2)!)
-    if store.len(hits)!=2 || store_at(hits,0).*!=1 || store_at(hits,1).*!=4 {return 17}
-    match store.push(hits,8) {
-        .ok(())=>{return 18},
-        .err(value)=>{if value!=8 {return 19}}
-    }
+    var hits:Vec<i64>=Vec.new()
+    if !hits.reserve(2) {return 16}
+    hits.push(string.find(text^,"🙂")!)
+    hits.push(string.find_from(text^,"🙂",2)!)
+    if hits.len()!=2 || hits.at(0).*!=1 || hits.at(1).*!=4 {return 17}
     return 0
 }
 

@@ -1,6 +1,6 @@
 import io
-resource Ticket{code:i32}
-impl Drop for Ticket{fn drop(self:Self){io.emit(.code)}}
+struct Ticket{code:i32}
+impl Drop for Ticket{fn drop(self~) {io.emit(self.code)}}
 
 pub fn make(seed:i64,code:i32,stop:i64)->impl FnMut(i64)->i64!bool{
     let ticket=Ticket{code:code};

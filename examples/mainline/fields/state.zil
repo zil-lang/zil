@@ -1,12 +1,12 @@
 import helpers
 
-pub package State<F> { manages observed: ByteBuffer; callback: F; next: i32; count: i64 }
+pub struct State<F> { observed: Vec<u8>; callback: F; next: i32; count: i64 }
 
 pub fn make<F: FnMut(i32~) -> i32>(callback: F, next: i32) -> State<F> {
-    return State::<F> { observed: bytes_new(), callback: callback, next: next, count: 0 }
+    return State::<F> { observed: Vec.new(), callback: callback, next: next, count: 0 }
 }
 
-pub fn run<F: FnMut(i32~) -> i32 + SyncDrop>(state: State<F>, count: i64) -> i32 {
+pub fn run<F: FnMut(i32~) -> i32>(state: State<F>, count: i64) -> i32 {
     var current = state
     while current.count < count {
         let callback = current.callback~
@@ -15,9 +15,9 @@ pub fn run<F: FnMut(i32~) -> i32 + SyncDrop>(state: State<F>, count: i64) -> i32
         if length < 0 { return 1 }
         current.count += 1
         if i64(length) != current.count + 1 { return 7 }
-        if !bytes_reserve(current.observed, current.count) { return 1 }
-        if !bytes_push(current.observed, u8(current.next - 1)) { return 2 }
-        let view = bytes_view(current.observed)
+        if !current.observed.reserve(current.count) { return 1 }
+        if !current.observed.push(u8(current.next - 1)) { return 2 }
+        let view = current.observed.as_slice()
         helpers.emit(i32(view[current.count - 1]))
     }
     return 0

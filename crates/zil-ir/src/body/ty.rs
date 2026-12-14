@@ -108,10 +108,6 @@ impl ScopeAddr {
 /// carrier/descriptor/address forms their protocol permits.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum OpaqueTy {
-    ByteBuffer,
-    OwnedStore {
-        element: TyId,
-    },
     Mutex {
         payload: TyId,
     },
@@ -128,31 +124,31 @@ pub enum OpaqueTy {
         result: TyId,
     },
     SyncCell(SyncCellKind),
-    /// Runtime segmented or compact arena owned by a lexical/iteration scope or `struct @S` (`zil_scope.md §3`).
+    /// Runtime segmented or compact arena owned by a lexical/iteration scope or `struct @S` (`spec/scope.md §3`).
     ScopeArena {
         addr: ScopeAddr,
     },
-    /// Generational slot pool `Pool<T>` (`zil_scope.md §8.3`).
+    /// Generational slot pool `Pool<T>` (`spec/scope.md §8.3`).
     Pool {
         element: TyId,
     },
-    /// Generational handle `Key<@p>` bound to a `Pool<T>` scope (`zil_scope.md §8.3`).
+    /// Generational handle `Key<@p>` bound to a `Pool<T>` scope (`spec/scope.md §8.3`).
     PoolKey {
         region: Region,
     },
-    /// Single-threaded interior-mutability cell `Cell<T>` (`Send` if `T: Send`, `!Share`; `zil_scope.md §5, §12`).
+    /// Single-threaded interior-mutability cell `Cell<T>` (`Send` if `T: Send`, `!Share`; `spec/scope.md §5, §12`).
     Cell {
         inner: TyId,
     },
-    /// First-class owned contiguous growable vector `Vec<T>` (`zil_scope.md §5`).
+    /// First-class owned contiguous growable vector `Vec<T>` (`spec/scope.md §5`).
     Vec {
         element: TyId,
     },
-    /// Lexical structured-concurrency task scope (`zil_async.md §4.1, §5.1`).
+    /// Lexical structured-concurrency task scope (`spec/async.md §4.1, §5.1`).
     AsyncTaskScope {
         region: Region,
     },
-    /// Structured-concurrency task handle `Task<@s, T>` (`zil_async.md §4.3`).
+    /// Structured-concurrency task handle `Task<@s, T>` (`spec/async.md §4.3`).
     AsyncTask {
         region: Region,
         result: TyId,
@@ -166,7 +162,7 @@ pub enum TyKind {
     Never,
     Int(IntTy),
     Float(FloatTy),
-    /// A nominal Record/Package/Resource/Enum instance.
+    /// A nominal struct (`Record`) or `Enum` instance.
     Adt {
         adt: AdtId,
         args: ArgsId,
@@ -184,21 +180,17 @@ pub enum TyKind {
         mutability: Mutability,
         pointee: TyId,
     },
-    /// `T@` / `T@p`: copyable non-null scope pointer (`zil_scope.md §3, §4.1`).
+    /// `T@` / `T@p`: copyable non-null scope pointer (`spec/scope.md §3, §4.1`).
     ScopePtr {
         region: Region,
         addr: ScopeAddr,
         pointee: TyId,
     },
-    /// `T^&` / `T~&`: non-null copyable raw pointer (`zil_scope.md §4.4`).
+    /// `T^&` / `T~&`: non-null copyable raw pointer (`spec/scope.md §4.4`).
     RawPtr {
         write: bool,
         pointee: TyId,
     },
-    /// The unique responsibility carrier of a resource payload.
-    Managed(TyId),
-    /// A descriptor of a resource payload; copies share identity.
-    Desc(TyId),
     ErrorUnion {
         ok: TyId,
         err: TyId,
@@ -216,8 +208,8 @@ pub enum TyKind {
         def: DynId,
         regions: Vec<Region>,
     },
-    /// Affine owner of an erased concrete value.
-    OwnedDyn {
+    /// Owned heap-allocated trait object (`Box<dyn Trait[, Context]>`).
+    BoxDyn {
         def: DynId,
         regions: Vec<Region>,
         context: Option<TyId>,
@@ -229,12 +221,8 @@ pub enum TyKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AdtKind {
-    /// Finite Copy record.
+    /// Nominal `struct` record.
     Record,
-    /// Owning aggregate with at least one responsibility field.
-    Package,
-    /// Resource payload; values exist only behind `Managed`/`Desc`/addresses.
-    Resource,
     /// Tagged union; variants in declaration order.
     Enum,
 }
@@ -466,12 +454,10 @@ impl TyTable {
             | TyKind::Ref { .. }
             | TyKind::ScopePtr { .. }
             | TyKind::RawPtr { .. }
-            | TyKind::Managed(_)
-            | TyKind::Desc(_)
             | TyKind::ErrorUnion { .. }
             | TyKind::FnPtr { .. }
             | TyKind::Dyn { .. }
-            | TyKind::OwnedDyn { .. }
+            | TyKind::BoxDyn { .. }
             | TyKind::Opaque(_)) => other,
         };
         let mut map = |t: TyId| self.subst(t, args);
@@ -554,10 +540,8 @@ impl TyTable {
             | TyKind::Ref { .. }
             | TyKind::ScopePtr { .. }
             | TyKind::RawPtr { .. }
-            | TyKind::Managed(_)
-            | TyKind::Desc(_)
             | TyKind::Dyn { .. }
-            | TyKind::OwnedDyn { .. }
+            | TyKind::BoxDyn { .. }
             | TyKind::ErrorUnion { .. }
             | TyKind::FnPtr { .. }
             | TyKind::Opaque(_)) => other,
@@ -634,7 +618,6 @@ impl TyTable {
             | TyKind::Never
             | TyKind::Int(_)
             | TyKind::Float(_)
-            | TyKind::Desc(_)
             | TyKind::ScopePtr { .. }
             | TyKind::RawPtr { .. }
             | TyKind::FnPtr { .. } => ValueClass::Copy,
@@ -646,7 +629,7 @@ impl TyTable {
                 mutability: Mutability::Exclusive,
                 ..
             } => ValueClass::Affine,
-            TyKind::Managed(_) | TyKind::OwnedDyn { .. } => ValueClass::Affine,
+            TyKind::BoxDyn { .. } => ValueClass::Affine,
             TyKind::Slice(_) | TyKind::Dyn { .. } => ValueClass::NotValue,
             TyKind::Param(i) => {
                 if env.copy_params.get(*i as usize).copied().unwrap_or(false) {
@@ -663,8 +646,6 @@ impl TyTable {
                     return ValueClass::NotValue;
                 };
                 match def.kind {
-                    AdtKind::Resource => ValueClass::NotValue,
-                    AdtKind::Package => ValueClass::Affine,
                     AdtKind::Record | AdtKind::Enum => {
                         if def.user_drop || def.is_linear || def.scope_addr.is_some() {
                             return ValueClass::Affine;
@@ -704,7 +685,8 @@ impl TyTable {
                 | OpaqueTy::CWideString
                 | OpaqueTy::ForeignCallback { .. }
                 | OpaqueTy::PoolKey { .. } => ValueClass::Copy,
-                OpaqueTy::MutexGuard { .. }
+                OpaqueTy::Mutex { .. }
+                | OpaqueTy::MutexGuard { .. }
                 | OpaqueTy::SyncCell(_)
                 | OpaqueTy::ScopeArena { .. }
                 | OpaqueTy::Pool { .. }
@@ -712,10 +694,7 @@ impl TyTable {
                 | OpaqueTy::AsyncTaskScope { .. }
                 | OpaqueTy::AsyncTask { .. } => ValueClass::Affine,
                 OpaqueTy::Cell { inner } => self.class_depth(*inner, env, depth + 1),
-                OpaqueTy::ByteBuffer
-                | OpaqueTy::CVoid
-                | OpaqueTy::OwnedStore { .. }
-                | OpaqueTy::Mutex { .. } => ValueClass::NotValue,
+                OpaqueTy::CVoid => ValueClass::NotValue,
             },
         }
     }
@@ -747,14 +726,10 @@ impl TyTable {
             | TyKind::Int(_)
             | TyKind::Float(_)
             | TyKind::FnPtr { .. }
-            | TyKind::Desc(_)
             | TyKind::ScopePtr { .. }
             | TyKind::RawPtr { .. }
             | TyKind::Ref { .. } => false,
-            TyKind::Managed(_)
-            | TyKind::OwnedDyn { .. }
-            | TyKind::Slice(_)
-            | TyKind::Dyn { .. } => true,
+            TyKind::BoxDyn { .. } | TyKind::Slice(_) | TyKind::Dyn { .. } => true,
             TyKind::Tuple(items) => items
                 .iter()
                 .any(|t| self.needs_cleanup_in(*t, env, visiting)),
@@ -776,7 +751,6 @@ impl TyTable {
             TyKind::Adt { adt, args } => match self.get_adt(*adt) {
                 None => true,
                 Some(def) => match def.kind {
-                    AdtKind::Package | AdtKind::Resource => true,
                     AdtKind::Record | AdtKind::Enum => {
                         def.user_drop
                             || def.is_linear
@@ -814,7 +788,7 @@ impl TyTable {
         result
     }
 
-    /// True if `ty` is a linear type (`impl Linear` or structurally contains a linear value; `zil_scope.md §5.1`).
+    /// True if `ty` is a linear type (`impl Linear` or structurally contains a linear value; `spec/scope.md §5.1`).
     pub fn is_linear(&self, ty: TyId) -> bool {
         let mut visiting = Vec::new();
         self.is_linear_in(ty, &mut visiting)
@@ -835,15 +809,13 @@ impl TyTable {
             | TyKind::Int(_)
             | TyKind::Float(_)
             | TyKind::FnPtr { .. }
-            | TyKind::Desc(_)
             | TyKind::ScopePtr { .. }
             | TyKind::RawPtr { .. }
             | TyKind::Ref { .. }
             | TyKind::Slice(_)
             | TyKind::Dyn { .. }
-            | TyKind::OwnedDyn { .. }
+            | TyKind::BoxDyn { .. }
             | TyKind::Param(_) => false,
-            TyKind::Managed(inner) => self.is_linear_in(*inner, visiting),
             TyKind::Tuple(items) => items.iter().any(|t| self.is_linear_in(*t, visiting)),
             TyKind::Array { element, .. } => self.is_linear_in(*element, visiting),
             TyKind::ErrorUnion { ok, err } => {
@@ -871,12 +843,11 @@ impl TyTable {
             }),
             TyKind::Opaque(o) => match o {
                 OpaqueTy::Cell { inner } => self.is_linear_in(*inner, visiting),
-                OpaqueTy::OwnedStore { element }
-                | OpaqueTy::Pool { element }
-                | OpaqueTy::Vec { element } => self.is_linear_in(*element, visiting),
+                OpaqueTy::Pool { element } | OpaqueTy::Vec { element } => {
+                    self.is_linear_in(*element, visiting)
+                }
                 OpaqueTy::Mutex { payload } => self.is_linear_in(*payload, visiting),
-                OpaqueTy::ByteBuffer
-                | OpaqueTy::MutexGuard { .. }
+                OpaqueTy::MutexGuard { .. }
                 | OpaqueTy::ForeignHandle
                 | OpaqueTy::CWideString
                 | OpaqueTy::CVoid
@@ -892,7 +863,7 @@ impl TyTable {
         result
     }
 
-    /// True if `ty` satisfies `Send` (safe to transfer ownership across threads; `zil_scope.md §5, §9`).
+    /// True if `ty` satisfies `Send` (safe to transfer ownership across threads; `spec/scope.md §5, §9`).
     pub fn is_send(&self, ty: TyId) -> bool {
         let mut visiting = Vec::new();
         self.is_send_in(ty, &mut visiting)
@@ -913,7 +884,6 @@ impl TyTable {
             | TyKind::Int(_)
             | TyKind::Float(_)
             | TyKind::FnPtr { .. }
-            | TyKind::Desc(_)
             | TyKind::ScopePtr { .. } => true,
             TyKind::RawPtr { .. } => false,
             TyKind::Ref {
@@ -926,9 +896,9 @@ impl TyTable {
                 pointee,
                 ..
             } => self.is_send_in(*pointee, visiting),
-            TyKind::Managed(inner)
-            | TyKind::Slice(inner)
-            | TyKind::Array { element: inner, .. } => self.is_send_in(*inner, visiting),
+            TyKind::Slice(inner) | TyKind::Array { element: inner, .. } => {
+                self.is_send_in(*inner, visiting)
+            }
             TyKind::Tuple(items) => items.iter().all(|t| self.is_send_in(*t, visiting)),
             TyKind::ErrorUnion { ok, err } => {
                 self.is_send_in(*ok, visiting) && self.is_send_in(*err, visiting)
@@ -955,29 +925,28 @@ impl TyTable {
             }),
             TyKind::Opaque(o) => match o {
                 OpaqueTy::Cell { inner } => self.is_send_in(*inner, visiting),
-                OpaqueTy::OwnedStore { element }
-                | OpaqueTy::Pool { element }
-                | OpaqueTy::Vec { element } => self.is_send_in(*element, visiting),
+                OpaqueTy::Pool { element } | OpaqueTy::Vec { element } => {
+                    self.is_send_in(*element, visiting)
+                }
                 OpaqueTy::Mutex { payload } => self.is_send_in(*payload, visiting),
                 OpaqueTy::AsyncTask { result, .. } => self.is_send_in(*result, visiting),
                 OpaqueTy::MutexGuard { .. }
                 | OpaqueTy::AsyncTaskScope { .. }
                 | OpaqueTy::ForeignHandle => false,
-                OpaqueTy::ByteBuffer
-                | OpaqueTy::CWideString
+                OpaqueTy::CWideString
                 | OpaqueTy::CVoid
                 | OpaqueTy::ForeignCallback { .. }
                 | OpaqueTy::SyncCell(_)
                 | OpaqueTy::ScopeArena { .. }
                 | OpaqueTy::PoolKey { .. } => true,
             },
-            TyKind::Dyn { .. } | TyKind::OwnedDyn { .. } | TyKind::Param(_) => true,
+            TyKind::Dyn { .. } | TyKind::BoxDyn { .. } | TyKind::Param(_) => true,
         };
         visiting.pop();
         result
     }
 
-    /// True if `ty` satisfies `Share` (safe to share `&T` across threads; `zil_scope.md §5, §9`).
+    /// True if `ty` satisfies `Share` (safe to share `&T` across threads; `spec/scope.md §5, §9`).
     pub fn is_share(&self, ty: TyId) -> bool {
         let mut visiting = Vec::new();
         self.is_share_in(ty, &mut visiting)
@@ -998,13 +967,12 @@ impl TyTable {
             | TyKind::Int(_)
             | TyKind::Float(_)
             | TyKind::FnPtr { .. }
-            | TyKind::Desc(_)
             | TyKind::ScopePtr { .. } => true,
             TyKind::RawPtr { .. } => false,
             TyKind::Ref { pointee, .. } => self.is_share_in(*pointee, visiting),
-            TyKind::Managed(inner)
-            | TyKind::Slice(inner)
-            | TyKind::Array { element: inner, .. } => self.is_share_in(*inner, visiting),
+            TyKind::Slice(inner) | TyKind::Array { element: inner, .. } => {
+                self.is_share_in(*inner, visiting)
+            }
             TyKind::Tuple(items) => items.iter().all(|t| self.is_share_in(*t, visiting)),
             TyKind::ErrorUnion { ok, err } => {
                 self.is_share_in(*ok, visiting) && self.is_share_in(*err, visiting)
@@ -1035,20 +1003,19 @@ impl TyTable {
                 | OpaqueTy::AsyncTaskScope { .. }
                 | OpaqueTy::AsyncTask { .. }
                 | OpaqueTy::ForeignHandle => false,
-                OpaqueTy::OwnedStore { element }
-                | OpaqueTy::Pool { element }
-                | OpaqueTy::Vec { element } => self.is_share_in(*element, visiting),
+                OpaqueTy::Pool { element } | OpaqueTy::Vec { element } => {
+                    self.is_share_in(*element, visiting)
+                }
                 OpaqueTy::Mutex { payload } => self.is_send_in(*payload, visiting),
                 OpaqueTy::MutexGuard { payload, .. } => self.is_share_in(*payload, visiting),
-                OpaqueTy::ByteBuffer
-                | OpaqueTy::CWideString
+                OpaqueTy::CWideString
                 | OpaqueTy::CVoid
                 | OpaqueTy::ForeignCallback { .. }
                 | OpaqueTy::SyncCell(_)
                 | OpaqueTy::ScopeArena { .. }
                 | OpaqueTy::PoolKey { .. } => true,
             },
-            TyKind::Dyn { .. } | TyKind::OwnedDyn { .. } | TyKind::Param(_) => true,
+            TyKind::Dyn { .. } | TyKind::BoxDyn { .. } | TyKind::Param(_) => true,
         };
         visiting.pop();
         result
@@ -1079,10 +1046,10 @@ impl TyTable {
             | TyKind::Float(_)
             | TyKind::RawPtr { .. }
             | TyKind::FnPtr { .. } => false,
-            TyKind::OwnedDyn { context, .. } => {
+            TyKind::BoxDyn { context, .. } => {
                 context.is_some_and(|c| self.holds_address_in(c, visiting))
             }
-            TyKind::Ref { .. } | TyKind::ScopePtr { .. } | TyKind::Desc(_) => true,
+            TyKind::Ref { .. } | TyKind::ScopePtr { .. } => true,
             TyKind::Opaque(
                 OpaqueTy::PoolKey { .. }
                 | OpaqueTy::AsyncTaskScope { .. }
@@ -1104,7 +1071,7 @@ impl TyTable {
             },
             TyKind::Dyn { .. } | TyKind::Param(_) => true,
             TyKind::Tuple(items) => items.iter().any(|t| self.holds_address_in(*t, visiting)),
-            TyKind::Array { element, .. } | TyKind::Slice(element) | TyKind::Managed(element) => {
+            TyKind::Array { element, .. } | TyKind::Slice(element) => {
                 self.holds_address_in(*element, visiting)
             }
             TyKind::ErrorUnion { ok, err } => {
@@ -1155,7 +1122,7 @@ impl TyTable {
             | TyKind::Float(_)
             | TyKind::RawPtr { .. }
             | TyKind::FnPtr { .. } => false,
-            TyKind::OwnedDyn { context, .. } => {
+            TyKind::BoxDyn { context, .. } => {
                 context.is_some_and(|c| self.may_store_address_in(c, visiting))
             }
             TyKind::Opaque(o) => match opaque_contents(o) {
@@ -1188,11 +1155,10 @@ impl TyTable {
                 pointee,
                 ..
             } => self.may_store_address_in(*pointee, visiting),
-            TyKind::Desc(payload) => self.holds_address(*payload),
             TyKind::Tuple(items) => items
                 .iter()
                 .any(|t| self.may_store_address_in(*t, visiting)),
-            TyKind::Array { element, .. } | TyKind::Slice(element) | TyKind::Managed(element) => {
+            TyKind::Array { element, .. } | TyKind::Slice(element) => {
                 self.may_store_address_in(*element, visiting)
             }
             TyKind::ErrorUnion { ok, err } => {
@@ -1220,10 +1186,9 @@ impl TyTable {
         result
     }
 
-    /// True if values of `ty` contain an exclusive reference (`&mut T`) or
-    /// managed descriptor (`Desc<R>`), granting write/mutation permission to
-    /// an external target. Used by `OwnedDynCreate` to reject erasing an
-    /// exclusive provider into a shared-only `Context`.
+    /// True if values of `ty` contain an exclusive reference (`T~`), granting
+    /// write/mutation permission to an external target. Used by `BoxDynCreate`
+    /// to reject erasing an exclusive provider into a shared-only `Context`.
     pub fn holds_exclusive_ref(&self, ty: TyId) -> bool {
         let mut visiting = Vec::new();
         self.holds_exclusive_ref_in(ty, &mut visiting)
@@ -1249,14 +1214,13 @@ impl TyTable {
             TyKind::Ref {
                 mutability: Mutability::Exclusive,
                 ..
-            }
-            | TyKind::Desc(_) => true,
+            } => true,
             TyKind::Ref {
                 mutability: Mutability::Shared,
                 pointee,
                 ..
             } => self.holds_exclusive_ref_in(*pointee, visiting),
-            TyKind::OwnedDyn { context, .. } => {
+            TyKind::BoxDyn { context, .. } => {
                 context.is_some_and(|c| self.holds_exclusive_ref_in(c, visiting))
             }
             TyKind::Opaque(o) => match opaque_contents(o) {
@@ -1279,7 +1243,7 @@ impl TyTable {
             TyKind::Tuple(items) => items
                 .iter()
                 .any(|t| self.holds_exclusive_ref_in(*t, visiting)),
-            TyKind::Array { element, .. } | TyKind::Slice(element) | TyKind::Managed(element) => {
+            TyKind::Array { element, .. } | TyKind::Slice(element) => {
                 self.holds_exclusive_ref_in(*element, visiting)
             }
             TyKind::ErrorUnion { ok, err } => {
@@ -1340,9 +1304,7 @@ impl TyTable {
             | TyKind::Array {
                 element: pointee, ..
             }
-            | TyKind::Slice(pointee)
-            | TyKind::Managed(pointee)
-            | TyKind::Desc(pointee) => self.collect_regions_in(*pointee, out, visiting),
+            | TyKind::Slice(pointee) => self.collect_regions_in(*pointee, out, visiting),
             TyKind::Tuple(items) => {
                 for t in items {
                     self.collect_regions_in(*t, out, visiting);
@@ -1408,7 +1370,7 @@ impl TyTable {
                     }
                 }
             }
-            TyKind::OwnedDyn {
+            TyKind::BoxDyn {
                 regions, context, ..
             } => {
                 for r in regions {
@@ -1481,9 +1443,7 @@ impl TyTable {
             | TyKind::Array {
                 element: pointee, ..
             }
-            | TyKind::Slice(pointee)
-            | TyKind::Managed(pointee)
-            | TyKind::Desc(pointee) => {
+            | TyKind::Slice(pointee) => {
                 self.walk_has_unannotated_ref(*pointee, type_env, region_env, visiting)
             }
             TyKind::Tuple(items) => items
@@ -1560,7 +1520,7 @@ impl TyTable {
             TyKind::Dyn { regions, .. } => {
                 regions.iter().any(|r| resolve_region(*r) == Region::Static)
             }
-            TyKind::OwnedDyn {
+            TyKind::BoxDyn {
                 regions, context, ..
             } => {
                 regions.iter().any(|r| resolve_region(*r) == Region::Static)
@@ -1665,9 +1625,7 @@ impl TyTable {
                     length: lb,
                 },
             ) => la == lb && self.same_erased_region(*ea, *eb),
-            (TyKind::Slice(ea), TyKind::Slice(eb))
-            | (TyKind::Managed(ea), TyKind::Managed(eb))
-            | (TyKind::Desc(ea), TyKind::Desc(eb)) => self.same_erased_region(*ea, *eb),
+            (TyKind::Slice(ea), TyKind::Slice(eb)) => self.same_erased_region(*ea, *eb),
             (TyKind::ErrorUnion { ok: oa, err: ea }, TyKind::ErrorUnion { ok: ob, err: eb }) => {
                 self.same_erased_region(*oa, *ob) && self.same_erased_region(*ea, *eb)
             }
@@ -1722,12 +1680,12 @@ impl TyTable {
             ) => self.same_erased_region(*ia, *ib),
             (TyKind::Dyn { def: da, .. }, TyKind::Dyn { def: db, .. }) => da == db,
             (
-                TyKind::OwnedDyn {
+                TyKind::BoxDyn {
                     def: da,
                     context: ca,
                     ..
                 },
-                TyKind::OwnedDyn {
+                TyKind::BoxDyn {
                     def: db,
                     context: cb,
                     ..
@@ -1867,13 +1825,11 @@ impl TyTable {
             | TyKind::Float(_)
             | TyKind::Array { .. }
             | TyKind::Slice(_)
-            | TyKind::Managed(_)
-            | TyKind::Desc(_)
             | TyKind::ErrorUnion { .. }
             | TyKind::FnPtr { .. }
             | TyKind::Closure { .. }
             | TyKind::Dyn { .. }
-            | TyKind::OwnedDyn { .. }
+            | TyKind::BoxDyn { .. }
             | TyKind::Param(_)
             | TyKind::Opaque(_) => None,
         }
@@ -1905,11 +1861,11 @@ pub fn map_kind(
             def,
             regions: regions.into_iter().map(&mut *region).collect(),
         },
-        TyKind::OwnedDyn {
+        TyKind::BoxDyn {
             def,
             regions,
             context,
-        } => TyKind::OwnedDyn {
+        } => TyKind::BoxDyn {
             def,
             regions: regions.into_iter().map(&mut *region).collect(),
             context: context.map(&mut *ty),
@@ -1947,8 +1903,6 @@ pub fn map_kind(
             write,
             pointee: ty(pointee),
         },
-        TyKind::Managed(p) => TyKind::Managed(ty(p)),
-        TyKind::Desc(p) => TyKind::Desc(ty(p)),
         TyKind::ErrorUnion { ok, err } => TyKind::ErrorUnion {
             ok: ty(ok),
             err: ty(err),
@@ -1958,7 +1912,6 @@ pub fn map_kind(
             result: ty(result),
         },
         TyKind::Opaque(opaque) => TyKind::Opaque(match opaque {
-            OpaqueTy::ByteBuffer => OpaqueTy::ByteBuffer,
             OpaqueTy::ForeignHandle => OpaqueTy::ForeignHandle,
             OpaqueTy::CWideString => OpaqueTy::CWideString,
             OpaqueTy::CVoid => OpaqueTy::CVoid,
@@ -1979,9 +1932,6 @@ pub fn map_kind(
                 result: ty(result),
             },
             OpaqueTy::Cell { inner } => OpaqueTy::Cell { inner: ty(inner) },
-            OpaqueTy::OwnedStore { element } => OpaqueTy::OwnedStore {
-                element: ty(element),
-            },
             OpaqueTy::Mutex { payload } => OpaqueTy::Mutex {
                 payload: ty(payload),
             },
@@ -1998,22 +1948,18 @@ pub fn map_kind(
 }
 
 /// The values an opaque runtime object owns, when its structure is fixed by
-/// the language: a byte buffer owns bytes, a store owns its elements, a
-/// foreign handle is a scalar. `None` when unknown, which every address
-/// predicate reads as "may hold an address".
+/// the language. `None` when unknown, which every address predicate reads as
+/// "may hold an address".
 fn opaque_contents(o: &OpaqueTy) -> Option<Vec<TyId>> {
     match o {
-        OpaqueTy::ByteBuffer
-        | OpaqueTy::ForeignHandle
+        OpaqueTy::ForeignHandle
         | OpaqueTy::CVoid
         | OpaqueTy::ForeignCallback { .. }
         | OpaqueTy::SyncCell(_)
         | OpaqueTy::ScopeArena { .. }
         | OpaqueTy::PoolKey { .. }
         | OpaqueTy::AsyncTaskScope { .. } => Some(Vec::new()),
-        OpaqueTy::OwnedStore { element }
-        | OpaqueTy::Pool { element }
-        | OpaqueTy::Vec { element } => Some(vec![*element]),
+        OpaqueTy::Pool { element } | OpaqueTy::Vec { element } => Some(vec![*element]),
         OpaqueTy::AsyncTask { result, .. } => Some(vec![*result]),
         OpaqueTy::Cell { inner } => Some(vec![*inner]),
         OpaqueTy::Mutex { payload } | OpaqueTy::MutexGuard { payload, .. } => Some(vec![*payload]),

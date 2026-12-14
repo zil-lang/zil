@@ -1,15 +1,15 @@
-package Pair { manages left:Store<i64>; manages right:Store<i64> }
+struct Pair { left:Vec<i64>; right:Vec<i64> }
 fn inspect(pair:Pair~)->i64 {
-    let left=store_at(pair.left,0)
+    let left=pair.left.at(0)
     let value=left.*
-    return value+store_len(pair.left)-1
+    return value+pair.left.len()-1
 }
 fn main()->i32 {
-    let left:Store<i64>=store_new()
-    let right:Store<i64>=store_new()
-    if !store_reserve(left,1) || !store_reserve(right,1) {return 1}
-    store_push(left,11)
-    store_push(right,12)
-    var pair=Pair{left:give left,right:give right}
+    let left:Vec<i64>=Vec.new()
+    let right:Vec<i64>=Vec.new()
+    if !left.reserve(1) || !right.reserve(1) {return 1}
+    left.push(11)
+    right.push(12)
+    var pair=Pair{left:left,right:right}
     return i32(inspect(pair~))-11
 }

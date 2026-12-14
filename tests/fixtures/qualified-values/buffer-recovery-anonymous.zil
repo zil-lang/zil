@@ -1,18 +1,18 @@
-fn identity<T:Value>(value:T)->T{return value}
+fn identity<T>(value:T)->T{return value}
 fn read<@a>(input:i32^a)->i32{
- let buffer=bytes_new()
- if !bytes_reserve(buffer,1){return 1}
- if !bytes_push(buffer,65){return 2}
- let pair=identity::<(Managed<ByteBuffer>,i32^a)>((give buffer,input))
+ let buffer=Vec.new()
+ if !buffer.reserve(1){return 1}
+ if !buffer.push(65){return 2}
+ let pair=identity::<(Vec<u8>,i32^a)>((buffer,input))
  let (bytes,view)=pair
- if !bytes_reserve(bytes,64){
-  if bytes_len(bytes)!=1{return 3}
-  let old=bytes_view(bytes)
+ if !bytes.reserve(64){
+  if bytes.len()!=1{return 3}
+  let old=bytes.as_slice()
   if old[0]!=65{return 4}
-  if !bytes_reserve(bytes,64){return 5}
+  if !bytes.reserve(64){return 5}
  }
- if bytes_len(bytes)!=1{return 6}
- let data=bytes_view(bytes)
+ if bytes.len()!=1{return 6}
+ let data=bytes.as_slice()
  return view.*+i32(data[0])-65
 }
 fn main()->i32{var input:i32=42;return read(input^)-42}

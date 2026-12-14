@@ -350,12 +350,12 @@ int32_t obs_get_drops(void) { return g_drops; }
 extern "C" fn obs_record_drop(tag: i32);
 extern "C" fn obs_get_drops() -> i32;
 
-resource Guard {
+struct Guard {
     tag: i32;
 }
 
 impl Drop for Guard {
-    fn drop(self: Self) {
+    fn drop(self~) {
         unsafe { obs_record_drop(self.tag) }
     }
 }
@@ -459,39 +459,39 @@ int32_t lifo_seq(void) { return g_seq; }
 extern "C" fn lifo_drop(tag: i32);
 extern "C" fn lifo_seq() -> i32;
 
-resource Item {
+struct Item {
     tag: i32;
 }
 
 impl Drop for Item {
-    fn drop(self: Self) {
+    fn drop(self~) {
         unsafe { lifo_drop(self.tag) }
     }
 }
 
 fn fill_store_and_drop() -> i32 {
-    let s = store_new();
-    store_reserve(s, 4);
-    store_push(s, Item { tag: 1 });
-    store_push(s, Item { tag: 2 });
-    store_push(s, Item { tag: 3 });
-    let n = i32(store_len(s));
-    store_pop(s);
+    var s: Vec<Item> = Vec.new();
+    s.reserve(4);
+    s.push(Item { tag: 1 });
+    s.push(Item { tag: 2 });
+    s.push(Item { tag: 3 });
+    let n = i32(s.len());
+    s.pop();
     return n;
 }
 
 fn byte_buf_check() -> i32 {
-    let b = bytes_new();
-    bytes_reserve(b, 8);
-    bytes_push(b, u8(10));
-    bytes_push(b, u8(20));
-    bytes_push(b, u8(30));
-    bytes_truncate(b, 2);
-    let view = bytes_view(b);
+    var b: Vec<u8> = Vec.new();
+    b.reserve(8);
+    b.push(u8(10));
+    b.push(u8(20));
+    b.push(u8(30));
+    b.truncate(2);
+    let view = b.as_slice();
     return i32(view[0]) + i32(view[1]);
 }
 
-fn worker(m: Mutex<i32>) -> i32 {
+fn worker(m: Mutex<i32>^) -> i32 {
     var guard = mutex_lock(m);
     let p = mutex_value(guard~);
     p.* = p.* + 4;
@@ -508,7 +508,7 @@ fn main() -> i32 {
     var msum = 0;
     match mutex_create(6) {
         .ok(m) => {
-            let t = go worker(m);
+            let t = go worker(m^);
             let r2 = 2;
             let r1 = t.wait();
             msum = r1 + r2;

@@ -56,9 +56,9 @@ fn fixture() -> Fixture {
         adt: pair,
         args: empty,
     });
-    let res = tys.add_adt(AdtDef {
+    let file_adt = tys.add_adt(AdtDef {
         name: "m.File".into(),
-        kind: AdtKind::Resource,
+        kind: AdtKind::Record,
         type_params: 0,
         region_params: 0,
         variants: vec![VariantDef {
@@ -68,21 +68,24 @@ fn fixture() -> Fixture {
                 ty: i32,
             }],
         }],
-        user_drop: false,
+        user_drop: true,
         scope_addr: None,
         is_linear: false,
         not_send: false,
         not_share: false,
     });
-    let res_ty = tys.intern(TyKind::Adt {
-        adt: res,
+    let file_ty = tys.intern(TyKind::Adt {
+        adt: file_adt,
         args: empty,
     });
-    let managed_res = tys.intern(TyKind::Managed(res_ty));
-    tys.intern(TyKind::Desc(res_ty));
-    let pkg = tys.add_adt(AdtDef {
+    let file_ref = tys.intern(TyKind::Ref {
+        region: Region::Static,
+        mutability: Mutability::Shared,
+        pointee: file_ty,
+    });
+    let owner = tys.add_adt(AdtDef {
         name: "m.Owner".into(),
-        kind: AdtKind::Package,
+        kind: AdtKind::Record,
         type_params: 0,
         region_params: 0,
         variants: vec![VariantDef {
@@ -90,7 +93,7 @@ fn fixture() -> Fixture {
             fields: vec![
                 FieldDef {
                     name: "file".into(),
-                    ty: managed_res,
+                    ty: file_ty,
                 },
                 FieldDef {
                     name: "count".into(),
@@ -104,10 +107,11 @@ fn fixture() -> Fixture {
         not_send: false,
         not_share: false,
     });
-    let pkg_ty = tys.intern(TyKind::Adt {
-        adt: pkg,
+    let owner_ty = tys.intern(TyKind::Adt {
+        adt: owner,
         args: empty,
     });
+    let _ = file_ref;
     Fixture {
         tys,
         i32,
@@ -116,10 +120,10 @@ fn fixture() -> Fixture {
         pair,
         pair_ty,
         pair_args: empty,
-        res,
-        managed_res,
-        pkg,
-        pkg_ty,
+        res: file_adt,
+        managed_res: file_ty,
+        pkg: owner,
+        pkg_ty: owner_ty,
     }
 }
 
@@ -187,7 +191,15 @@ fn field_identity_is_the_declaration_not_the_name() {
 #[test]
 fn place_typing_follows_declarations_and_indirections() {
     let f = fixture();
-    let b0 = body(&[f.pkg_ty, f.managed_res, f.usize], 1, f.unit, vec![]);
+    let file_ref = f
+        .tys
+        .lookup(&TyKind::Ref {
+            region: Region::Static,
+            mutability: Mutability::Shared,
+            pointee: f.managed_res,
+        })
+        .unwrap();
+    let b0 = body(&[f.pkg_ty, file_ref, f.usize], 1, f.unit, vec![]);
     let cx = b0.cx(&f.tys);
     let t = type_place(
         &Place::local(Local(0)).field(field(f.pkg, f.pair_args, 0)),
@@ -203,7 +215,7 @@ fn place_typing_follows_declarations_and_indirections() {
     )
     .unwrap();
     assert_eq!(through.ty(), f.i32);
-    assert_eq!(through.derefs, vec![DerefBase::Managed]);
+    assert_eq!(through.derefs, vec![DerefBase::SharedRef]);
     // Deref of a non-indirection is a mismatch, not an empty step.
     let err = type_place(&Place::local(Local(2)).deref(), &cx).unwrap_err();
     assert!(matches!(err, PlaceTyError::Mismatch { step: 0, .. }));
@@ -330,7 +342,7 @@ fn constraints_reject_copy_of_affine_and_resource_aggregates() {
     };
     assert!(matches!(
         check_instruction(&forged, &cx),
-        Err(ConstraintError::Aggregate { .. })
+        Err(ConstraintError::TypeMismatch { .. })
     ));
 }
 
@@ -341,18 +353,18 @@ fn value_classes_follow_the_category_table() {
     assert_eq!(f.tys.class(f.pair_ty, &env), ValueClass::Copy);
     assert_eq!(f.tys.class(f.pkg_ty, &env), ValueClass::Affine);
     assert_eq!(f.tys.class(f.managed_res, &env), ValueClass::Affine);
-    let res_ty = f
+    let file_ref = f
         .tys
-        .lookup(&TyKind::Adt {
-            adt: f.res,
-            args: f.pair_args,
+        .lookup(&TyKind::Ref {
+            region: Region::Static,
+            mutability: Mutability::Shared,
+            pointee: f.managed_res,
         })
         .unwrap();
-    assert_eq!(f.tys.class(res_ty, &env), ValueClass::NotValue);
-    let desc = f.tys.lookup(&TyKind::Desc(res_ty)).unwrap();
-    assert_eq!(f.tys.class(desc, &env), ValueClass::Copy);
+    assert_eq!(f.tys.class(file_ref, &env), ValueClass::Copy);
     assert!(f.tys.needs_cleanup(f.pkg_ty, &env));
-    assert!(!f.tys.needs_cleanup(desc, &env));
+    assert!(f.tys.needs_cleanup(f.managed_res, &env));
+    assert!(!f.tys.needs_cleanup(file_ref, &env));
 }
 
 #[test]

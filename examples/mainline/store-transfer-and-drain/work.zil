@@ -1,12 +1,12 @@
 import model
 import storage
 
-pub fn fill(value: Store<model.Item>, count: i32) -> void!model.Fault {
-    if !store_reserve(value, 2) { return model.Fault.Memory }
+pub fn fill(value: Vec<model.Item>, count: i32) -> void!model.Fault {
+    if !value.reserve(2) { return model.Fault.Memory }
     var index: i32 = 0
     while index < count {
-        if store_len(value) == store_capacity(value) {
-            if !store_reserve(value, store_capacity(value) + 2) { return model.Fault.Memory }
+        if value.len() == value.capacity() {
+            if !value.reserve(value.capacity() + 2) { return model.Fault.Memory }
         }
         // Capacity was explicitly prepared. A failed item preparation leaves
         // every previously published element in the original prefix.
@@ -16,9 +16,9 @@ pub fn fill(value: Store<model.Item>, count: i32) -> void!model.Fault {
     return ()
 }
 
-pub fn drain(value: Store<model.Item>) -> i32!void {
+pub fn drain(value: Vec<model.Item>) -> i32!void {
     var sum: i32 = 0
-    while store_len(value) > 0 {
+    while value.len() > 0 {
         let item = storage.tail(value)!
         sum += model.checked_code(item)!
     }

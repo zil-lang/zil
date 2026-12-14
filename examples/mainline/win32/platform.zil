@@ -22,42 +22,42 @@ struct WindowClass {
 extern "C" fn GetModuleHandleW(name: c_wstr) -> c_handle;
 extern "C" fn GetLastError() -> i32;
 extern "C" fn RegisterClassExW(value: WindowClass^) -> u16
-contract { provides(noescape(value), static_callbacks()); effects(ffi); };
+;
 extern "C" fn UnregisterClassW(name: c_wstr, instance: c_handle) -> i32
-contract { provides(static_callbacks()); effects(ffi); };
+;
 extern "C" fn CreateWindowExW(ex_style: i32, class_name: c_wstr, title: c_wstr,
     style: i32, x: i32, y: i32, width: i32, height: i32,
     parent: c_handle, menu: c_handle, instance: c_handle, parameter: c_handle) -> c_handle
-contract { provides(static_callbacks()); effects(ffi); };
+;
 extern "C" fn DefWindowProcW(window: c_handle, message: i32, wparam: i64, lparam: i64) -> i64
-contract { provides(static_callbacks()); effects(ffi); };
+;
 extern "C" fn GetMessageW(message: Message~, window: c_handle, first: i32, last: i32) -> i32
-contract { provides(noescape(message), static_callbacks()); effects(ffi); };
+;
 extern "C" fn TranslateMessage(message: Message^) -> i32
-contract { provides(noescape(message), static_callbacks()); effects(ffi); };
+;
 extern "C" fn DispatchMessageW(message: Message^) -> i64
-contract { provides(noescape(message), static_callbacks()); effects(ffi); };
+;
 extern "C" fn ShowWindow(window: c_handle, show: i32) -> i32
-contract { provides(static_callbacks()); effects(ffi); };
+;
 extern "C" fn UpdateWindow(window: c_handle) -> i32
-contract { provides(static_callbacks()); effects(ffi); };
+;
 extern "C" fn DestroyWindow(window: c_handle) -> i32
-contract { provides(static_callbacks()); effects(ffi); };
+;
 extern "C" fn PostQuitMessage(code: i32);
 extern "C" fn PostMessageW(window: c_handle, message: i32, wparam: i64, lparam: i64) -> i32;
 extern "C" fn GetWindowLongPtrW(window: c_handle, index: i32) -> i64;
 extern "C" fn SetWindowLongPtrW(window: c_handle, index: i32, value: i64) -> i64;
 extern "C" fn SetWindowTextW(window: c_handle, text: c_wstr) -> i32
-contract { provides(static_callbacks()); effects(ffi); };
+;
 // Only NULL is passed for this optional RECT pointer; no ZIL address is erased.
 extern "C" fn InvalidateRect(window: c_handle, rect: c_handle, erase: i32) -> i32
-contract { provides(static_callbacks()); effects(ffi); };
+;
 extern "C" fn BeginPaint(window: c_handle, paint: Paint~) -> c_handle
-contract { provides(noescape(paint), static_callbacks()); effects(ffi); };
+;
 extern "C" fn EndPaint(window: c_handle, paint: Paint^) -> i32
-contract { provides(noescape(paint), static_callbacks()); effects(ffi); };
+;
 extern "C" fn FillRect(dc: c_handle, area: Rect^, brush: c_handle) -> i32
-contract { provides(noescape(area)); effects(ffi); };
+;
 extern "C" fn CreateSolidBrush(color: i32) -> c_handle;
 extern "C" fn DeleteObject(value: c_handle) -> i32;
 extern "C" fn CreateFontW(height: i32, width: i32, escapement: i32, orientation: i32,
@@ -82,21 +82,21 @@ fn trace(event: i32, value: i64) {
     unsafe { putchar(10); fflush(c_null()) }
 }
 
-resource RegisteredClass { instance: c_handle; name: c_wstr }
+struct RegisteredClass { instance: c_handle; name: c_wstr }
 impl Drop for RegisteredClass {
-    fn drop(self: Self) { unsafe { trace(85, i64(UnregisterClassW(.name, .instance))) } }
+    fn drop(self~) { unsafe { trace(85, i64(UnregisterClassW(self.name, self.instance))) } }
 }
-resource OwnedWindow { raw: c_handle }
+struct OwnedWindow { raw: c_handle }
 impl Drop for OwnedWindow {
-    fn drop(self: Self) { unsafe { trace(87, i64(DestroyWindow(.raw))) } }
+    fn drop(self~) { unsafe { trace(87, i64(DestroyWindow(self.raw))) } }
 }
-resource Brush { raw: c_handle }
+struct Brush { raw: c_handle }
 impl Drop for Brush {
-    fn drop(self: Self) { unsafe { trace(66, i64(DeleteObject(.raw))) } }
+    fn drop(self~) { unsafe { trace(66, i64(DeleteObject(self.raw))) } }
 }
-resource Font { raw: c_handle }
+struct Font { raw: c_handle }
 impl Drop for Font {
-    fn drop(self: Self) { unsafe { trace(84, i64(DeleteObject(.raw))) } }
+    fn drop(self~) { unsafe { trace(84, i64(DeleteObject(self.raw))) } }
 }
 
 fn paint_window(window: c_handle) {

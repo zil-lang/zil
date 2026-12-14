@@ -1,7 +1,7 @@
 extern "C" fn putchar(code:i32)->i32;
-resource R{code:i32}
-impl Drop for R{fn drop(self:Self){unsafe{putchar(.code)}}}
-package P{manages owner:R;n:i32}
+struct R{code:i32}
+impl Drop for R{fn drop(self~) {unsafe{putchar(self.code)}}}
+struct P{owner:R;n:i32}
 enum Fault{Bad}
 fn make(code:i32,n:i32,ok:bool)->P!Fault{if ok{return P{owner:R{code:code},n:n}}return Fault.Bad()}
 fn reset(target:(P!Fault)~,keep:bool){target.*=make(66,42,keep)}

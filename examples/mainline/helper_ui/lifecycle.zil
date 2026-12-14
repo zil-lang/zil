@@ -2,10 +2,10 @@ import io
 import events
 import helpers
 
-resource Token { code: i32; count: i32 }
-impl Drop for Token { fn drop(self: Self) { io.emit(.code) } }
-fn consume(give item: Token) -> i32 { return item.count }
-fn accept<F: FnOnce() -> i32>(f: F, give item: Token, code: i32) -> i32 {
+struct Token { code: i32; count: i32 }
+impl Drop for Token { fn drop(self~) { io.emit(self.code) } }
+fn consume(item: Token) -> i32 { return item.count }
+fn accept<F: FnOnce() -> i32>(f: F, item: Token, code: i32) -> i32 {
     io.emit(72)
     return f() + item.count + code
 }
@@ -30,7 +30,7 @@ fn exclusive() -> i32 {
 fn conditional(enabled: bool) -> i32 {
     let a = Token { code: 65, count: 1 }
     let b = Token { code: 66, count: 0 }
-    let f = move () => { let result = consume(give a); return result + b.count }
+    let f = move () => { let result = consume(a); return result + b.count }
     io.number(helpers.run_if(f, enabled))
     return 0
 }
@@ -61,9 +61,9 @@ fn copy_as_once() -> i32 {
 fn prepared(stop: bool) -> i32!events.Fault {
     let outer = Token { code: 90, count: 0 }
     let a = Token { code: 65, count: 1 }
-    let f = move () => consume(give a)
+    let f = move () => consume(a)
     let b = Token { code: 66, count: 2 }
-    let result = accept(f, give b, check(stop)!)
+    let result = accept(f, b, check(stop)!)
     io.number(result)
     return 0
 }

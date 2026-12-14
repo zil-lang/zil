@@ -26,8 +26,8 @@ fn layout()->impl FnMut(i32)->i64 {
 fn main()->i32 {
     var events=queue.make(3,4096)
     var apply=layout()
-    let output=bytes_new()
-    if !bytes_reserve(output,6144) {return 1}
+    let output=Vec.new()
+    if !output.reserve(6144) {return 1}
     var n:i32=0
     while n<4096 {if events(n%256)!=i64(n)+1 {return 2};n+=1}
     var position:i64=0
@@ -43,11 +43,11 @@ fn main()->i32 {
         position+=i64((n%256)%11)+1
         let computed=apply(i32(event))
         if computed!=position {return 6}
-        if !bytes_push(output,u8(computed%251)) {return 7}
+        if !output.push(u8(computed%251)) {return 7}
         n+=1
     }
     if events(-4)!=0 || events(-3)!=0 || events(-1)!=-4 || apply(-1)!=6144 {return 8}
-    let view=bytes_view(output)
+    let view=output.as_slice()
     if view.len()!=6144 {return 9}
     n=0;position=0
     while n<6144 {position+=i64((n%256)%11)+1;if view[i64(n)]!=u8(position%251) {return 10};n+=1}

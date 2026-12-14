@@ -601,7 +601,7 @@
         "responsibility_balance": 0
       },
       "status": "NotRun",
-      "source_sha256": "64872a110ac14532f905362eb57f66a2c802dfd7936d5d153b5e58f0a2092c8e"
+      "source_sha256": "9691bd72ccb7ca33ba7083fa83ec56bb5a97679e51684b609edc2a52035af4a9"
     },
     {
       "id": "CL24",
@@ -626,7 +626,7 @@
         "reason": "alias 是 Desc，give 要求实际 Managed 载体。"
       },
       "status": "NotRun",
-      "source_sha256": "9fd04a79e9267459f36e04963c0efd715b61bf43dfb8ae998914dad8e68728ce"
+      "source_sha256": "953d01c40d03b41bd4c819d42582b1c630273ca688e6e7d20efc314f5110fa0d"
     },
     {
       "id": "CL25",
@@ -1556,7 +1556,7 @@
         "reason": "spread requires plain struct without whole teardown"
       },
       "status": "NotRun",
-      "source_sha256": "c43804755db1a55f90aa1df426148604f06fa2ac71c6557376abbd5b3deb4587"
+      "source_sha256": "08a27dc1d1e8c236ed8da33820183593db589d3113cf79bd36309698a20f4c29"
     },
     {
       "id": "RC06",

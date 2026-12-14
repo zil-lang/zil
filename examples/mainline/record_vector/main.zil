@@ -10,8 +10,8 @@ fn main()->i32 {
     let low=io.read_byte();let high=io.read_byte()
     if width<0 || low<0 || high<0 {return 2}
     let limit=i64(low)+i64(high)*256
-    let storage=bytes_new();let item=bytes_new()
-    if !bytes_reserve(item,255) {return 3}
+    let storage=Vec.new();let item=Vec.new()
+    if !item.reserve(255) {return 3}
     var code=io.read_byte()
     while code>=0 {
         let offset=io.read_byte();let length=io.read_byte()
@@ -22,12 +22,12 @@ fn main()->i32 {
         while p<length {
             let byte=io.read_byte()
             if byte<0 {return 2}
-            bytes_push(item,u8(byte));p+=1
+            item.push(u8(byte));p+=1
         }
         var ok=false;var selected:u8=0u8
-        if code==0 {ok=records.push(storage,width,bytes_view(item),limit)}
-        else if code==1 {ok=records.insert(storage,width,index,bytes_view(item),limit)}
-        else if code==2 {ok=records.set(storage,width,index,bytes_view(item))}
+        if code==0 {ok=records.push(storage,width,item.as_slice(),limit)}
+        else if code==1 {ok=records.insert(storage,width,index,item.as_slice(),limit)}
+        else if code==2 {ok=records.set(storage,width,index,item.as_slice())}
         else if code==3 {ok=records.remove(storage,width,index)}
         else if code==4 {ok=records.swap_remove(storage,width,index)}
         else if code==5 {ok=records.pop(storage,width)}
@@ -41,8 +41,8 @@ fn main()->i32 {
         else {return 2}
         if ok {io.write_byte(1u8)}else{io.write_byte(0u8)}
         io.write_byte(selected)
-        word(bytes_len(storage));word(bytes_capacity(storage))
-        let data=bytes_view(storage)
+        word(storage.len());word(storage.capacity())
+        let data=storage.as_slice()
         var at:i64=0
         while at<data.len() {io.write_byte(data[at]);at+=1}
         code=io.read_byte()

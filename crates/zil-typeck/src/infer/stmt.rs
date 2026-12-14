@@ -55,47 +55,13 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         }
                         let mut init = self.infer_expected(value, t);
                         self.override_target_scope = saved_ov;
-                        let tt = self.types.shallow(t);
-                        let it = self.types.shallow(init.ty);
-                        if let (TyData::Desc(want), TyData::Managed(got)) =
-                            (self.types.data(tt).clone(), self.types.data(it).clone())
-                        {
-                            self.unify(got, want, value.span);
-                            if is_place(&init.kind) {
-                                let vspan = init.span;
-                                init = Expr {
-                                    kind: ExprKind::Describe(Box::new(init)),
-                                    ty: t,
-                                    span: vspan,
-                                };
-                                (init, t)
-                            } else {
-                                let ty = init.ty;
-                                (init, ty)
-                            }
-                        } else {
-                            init = self.coerce_value(init, t, value.span);
-                            (init, t)
-                        }
+                        init = self.coerce_value(init, t, value.span);
+                        (init, t)
                     }
                     None => {
-                        let mut init = self.infer(value);
-                        let it = self.types.shallow(init.ty);
-                        if is_place(&init.kind)
-                            && let TyData::Managed(inner) = self.types.data(it).clone()
-                        {
-                            let desc_ty = self.types.intern(TyData::Desc(inner));
-                            let vspan = init.span;
-                            init = Expr {
-                                kind: ExprKind::Describe(Box::new(init)),
-                                ty: desc_ty,
-                                span: vspan,
-                            };
-                            (init, desc_ty)
-                        } else {
-                            let ty = init.ty;
-                            (init, ty)
-                        }
+                        let init = self.infer(value);
+                        let ty = init.ty;
+                        (init, ty)
                     }
                 };
                 let inferred_scope = scope_override.or_else(|| self.infer_expr_scope(&init));
@@ -1042,9 +1008,6 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 | ExprKind::SyncBlock(_)
                 | ExprKind::SliceBorrow { .. }
                 | ExprKind::Len(_)
-                | ExprKind::Give(_)
-                | ExprKind::Describe(_)
-                | ExprKind::ManagedCreate { .. }
                 | ExprKind::ForeignCall { .. }
                 | ExprKind::Intrinsic { .. }
                 | ExprKind::ErrorInject { .. }
@@ -1507,13 +1470,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         };
         let mut matched = Vec::new();
         for &m in members {
-            let m_shallow = self.types.shallow(m);
-            let core =
-                if let TyData::Managed(inner) | TyData::Desc(inner) = self.types.data(m_shallow) {
-                    self.types.shallow(*inner)
-                } else {
-                    m_shallow
-                };
+            let core = self.types.shallow(m);
             let is_match = match self.types.data(core) {
                 TyData::Unit => single == Some("void"),
                 TyData::Bool => single == Some("bool"),
@@ -1540,8 +1497,6 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     single == Some(name)
                 }
                 TyData::Opaque(o) => match o {
-                    OpaqueKind::ByteBuffer => single == Some("ByteBuffer"),
-                    OpaqueKind::OwnedStore(_) => matches!(single, Some("Store" | "Vec")),
                     OpaqueKind::Mutex(_) => single == Some("Mutex"),
                     OpaqueKind::MutexGuard(_) => single == Some("MutexGuard"),
                     OpaqueKind::AsyncTask { .. } => single == Some("Task"),
@@ -1565,14 +1520,12 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 | TyData::Ref { .. }
                 | TyData::RawPtr { .. }
                 | TyData::ScopePtr { .. }
-                | TyData::Managed(_)
-                | TyData::Desc(_)
                 | TyData::ErrorUnion { .. }
                 | TyData::FnPtr { .. }
                 | TyData::Closure { .. }
                 | TyData::ImplCallable { .. }
                 | TyData::Dyn { .. }
-                | TyData::OwnedDyn { .. }
+                | TyData::BoxDyn { .. }
                 | TyData::Param(_)
                 | TyData::SelfParam
                 | TyData::Assoc { .. }

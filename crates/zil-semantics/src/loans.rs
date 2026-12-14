@@ -22,8 +22,6 @@ pub const EXTERNAL: usize = 0;
 pub enum LoanKind {
     Shared,
     Exclusive,
-    /// A resource descriptor: copies share identity and may write the target.
-    Desc,
 }
 
 impl LoanKind {
@@ -31,7 +29,7 @@ impl LoanKind {
     pub fn writes(self) -> bool {
         match self {
             LoanKind::Shared => false,
-            LoanKind::Exclusive | LoanKind::Desc => true,
+            LoanKind::Exclusive => true,
         }
     }
 }
@@ -101,77 +99,6 @@ pub struct LoanTable {
     scope_slot_loans: BitSet,
 }
 
-fn resolve_store_borrow_place(body: &Body, arg_place: &Place) -> Place {
-    let mut cur = arg_place.clone();
-    let mut seen: Vec<Local> = Vec::new();
-    while cur.projections.is_empty() {
-        let PlaceRoot::Local(l) = cur.root else {
-            break;
-        };
-        if seen.contains(&l) || body.is_param(l) {
-            break;
-        }
-        seen.push(l);
-        let mut def_rhs: Option<&Rvalue> = None;
-        let mut multiple = false;
-        for block in &body.blocks {
-            for inst in &block.instructions {
-                if let InstructionKind::Assign { dest, value } = &inst.kind
-                    && dest.as_local() == Some(l)
-                {
-                    if def_rhs.is_some() {
-                        multiple = true;
-                        break;
-                    }
-                    def_rhs = Some(value);
-                }
-            }
-            if multiple {
-                break;
-            }
-            if let Terminator::Call { dest, .. } = &block.terminator
-                && dest.as_local() == Some(l)
-            {
-                multiple = true;
-                break;
-            }
-        }
-        if multiple {
-            break;
-        }
-        match def_rhs {
-            Some(Rvalue::Describe { place }) => return place.clone(),
-            Some(Rvalue::Use(zil_ir::body::Operand::Copy(p) | zil_ir::body::Operand::Move(p))) => {
-                cur = p.clone();
-            }
-            None
-            | Some(
-                Rvalue::Use(zil_ir::body::Operand::Const(_) | zil_ir::body::Operand::Pooled(_))
-                | Rvalue::Ref { .. }
-                | Rvalue::SliceRef { .. }
-                | Rvalue::AddrOf { .. }
-                | Rvalue::PtrCast { .. }
-                | Rvalue::PtrAdd { .. }
-                | Rvalue::Aggregate { .. }
-                | Rvalue::ErrorUnion { .. }
-                | Rvalue::Unary { .. }
-                | Rvalue::Binary { .. }
-                | Rvalue::Convert { .. }
-                | Rvalue::Discriminant(_)
-                | Rvalue::ErrorArm(_)
-                | Rvalue::Len(_)
-                | Rvalue::FnRef(_)
-                | Rvalue::ForeignFnRef(_)
-                | Rvalue::StaticUtf(_),
-            ) => break,
-        }
-    }
-    cur
-}
-
-/// Effective receiver field-access summary for `callee`, combining explicit
-/// `with self{...}` contracts, cross-package export rules, and intra-package
-/// SCC summaries (`zil_scope.md §7.3`).
 pub fn effective_receiver_fields(sigs: &Sigs<'_>, callee: FnId) -> Option<Vec<FieldAccessSpec>> {
     let sig = sigs.functions.get(callee.index())?;
     let bounded = sig
@@ -366,7 +293,6 @@ impl LoanTable {
                             Mutability::Exclusive => LoanKind::Exclusive,
                         },
                     ),
-                    Rvalue::Describe { place } => (place, LoanKind::Desc),
                     Rvalue::Use(_)
                     | Rvalue::AddrOf { .. }
                     | Rvalue::PtrCast { .. }
@@ -384,8 +310,6 @@ impl LoanTable {
                     | Rvalue::StaticUtf(_) => continue,
                 };
                 let place_ty = type_place(place, &cx).ok().map(|t| t.ty());
-                let is_desc = place_ty
-                    .is_some_and(|t| matches!(tys.get(t), Some(zil_ir::body::TyKind::Desc(_))));
                 let stores_addresses = place_ty.map(|t| tys.holds_address(t)).unwrap_or(true);
                 let closure_kind = body.closure.and_then(|c| tys.closure(c)).map(|c| c.kind);
                 let anchored = place.first_deref().is_none()
@@ -395,9 +319,8 @@ impl LoanTable {
                             Some(zil_ir::body::ClosureKind::Fn | zil_ir::body::ClosureKind::FnMut)
                         )
                         && kind == LoanKind::Exclusive);
-                let proven_unique_owner = !is_desc
-                    && place.first_deref().is_none()
-                    && matches!(place.root, PlaceRoot::Local(_));
+                let proven_unique_owner =
+                    place.first_deref().is_none() && matches!(place.root, PlaceRoot::Local(_));
                 let deref_region = place
                     .projections
                     .iter()
@@ -434,10 +357,7 @@ impl LoanTable {
                     && let Some(fid) = local_used_only_as_call_arg0(body, b, i, tmp)
                     && let Some(pt) = place_ty
                     && let Some(&TyKind::Adt { adt, args }) = tys.get(pt)
-                    && matches!(
-                        tys.adt(adt).kind,
-                        AdtKind::Record | AdtKind::Package | AdtKind::Resource
-                    )
+                    && tys.adt(adt).kind == AdtKind::Record
                     && let Some(specs) = effective_receiver_fields(sigs, fid)
                 {
                     let mask: Vec<(FieldRef, LoanKind)> = specs
@@ -477,59 +397,6 @@ impl LoanTable {
                     deref_region,
                     field_mask,
                     scope_slot,
-                }));
-            }
-            if let Terminator::Call {
-                callee:
-                    zil_ir::body::Callee::Intrinsic(
-                        zil_ir::body::IntrinsicOp::StoreBorrow { mutability }
-                        | zil_ir::body::IntrinsicOp::StoreSliceBorrow { mutability },
-                    ),
-                args,
-                ..
-            } = &block.terminator
-                && let Some(
-                    zil_ir::body::Operand::Copy(arg_place) | zil_ir::body::Operand::Move(arg_place),
-                ) = args.first()
-            {
-                let store_place = resolve_store_borrow_place(body, arg_place);
-                let kind = match mutability {
-                    Mutability::Shared => LoanKind::Shared,
-                    Mutability::Exclusive => LoanKind::Exclusive,
-                };
-                let place_ty = type_place(&store_place, &cx).ok().map(|t| t.ty());
-                let is_desc = place_ty
-                    .is_some_and(|t| matches!(tys.get(t), Some(zil_ir::body::TyKind::Desc(_))));
-                let stores_addresses = place_ty.map(|t| tys.holds_address(t)).unwrap_or(true);
-                let closure_kind = body.closure.and_then(|c| tys.closure(c)).map(|c| c.kind);
-                let anchored = !is_desc
-                    && (store_place.first_deref().is_none()
-                        || (matches!(store_place.root, PlaceRoot::Capture(_))
-                            && matches!(
-                                closure_kind,
-                                Some(
-                                    zil_ir::body::ClosureKind::Fn
-                                        | zil_ir::body::ClosureKind::FnMut
-                                )
-                            )
-                            && kind == LoanKind::Exclusive));
-                let proven_unique_owner = !is_desc
-                    && store_place.first_deref().is_none()
-                    && matches!(store_place.root, PlaceRoot::Local(_));
-                loans.push(Some(Loan {
-                    origin: OpLocation {
-                        block: zil_ir::body::BlockId::from_index(b),
-                        instruction: None,
-                    },
-                    place: store_place,
-                    kind,
-                    anchored,
-                    stores_addresses,
-                    is_store_borrow: true,
-                    proven_unique_owner,
-                    deref_region: None,
-                    field_mask: None,
-                    scope_slot: None,
                 }));
             }
         }
@@ -672,7 +539,6 @@ fn step_back(live: &mut BitSet, place: &Place, access: PlaceAccess) {
         | PlaceAccess::Move
         | PlaceAccess::Borrow(_)
         | PlaceAccess::AddrOf { .. }
-        | PlaceAccess::Describe
         | PlaceAccess::Drop
         | PlaceAccess::ReplaceInstance
         | PlaceAccess::InspectTag
@@ -696,7 +562,6 @@ fn step_back_gen_kill(uses: &mut BitSet, kill: &mut BitSet, place: &Place, acces
         | PlaceAccess::Move
         | PlaceAccess::Borrow(_)
         | PlaceAccess::AddrOf { .. }
-        | PlaceAccess::Describe
         | PlaceAccess::Drop
         | PlaceAccess::ReplaceInstance
         | PlaceAccess::InspectTag

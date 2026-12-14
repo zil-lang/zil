@@ -301,14 +301,10 @@ impl Parser<'_> {
                 });
             }
             _ if self.at_word("give") => {
-                self.bump();
-                self.newlines();
-                let operand = Box::new(self.nested(|p| p.prefix(record))?);
-                return Ok(Expr {
-                    semantic: Default::default(),
-                    kind: ExprKind::Give { expr: operand },
-                    span: self.span_from(start),
-                });
+                return self.fail(
+                    "E-PARSE-RETIRED-GIVE",
+                    "`give` has been removed; owned values move implicitly",
+                );
             }
             _ => {}
         }

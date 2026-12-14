@@ -1,10 +1,10 @@
 extern "C" fn putchar(code:i32)->i32;
-resource R{code:i32}
-impl Drop for R{fn drop(self:Self){unsafe{putchar(.code)}}}
-package P{manages first:R;manages second:R;n:i32}
+struct R{code:i32}
+impl Drop for R{fn drop(self~) {unsafe{putchar(self.code)}}}
+struct P{first:R;second:R;n:i32}
 enum F{Bad}
 fn fail()->i32!F{return F.Bad()}
-fn assemble(give first:R,n:i32)->P{return P{first:give first,second:R{code:68},n:n}}
+fn assemble(first:R,n:i32)->P{return P{first:first,second:R{code:68},n:n}}
 fn reset(target:P~)->i32!F{target.*=assemble(R{code:67},fail()!);return 0}
 fn work()->i32{
     var packet=P{first:R{code:65},second:R{code:66},n:0};

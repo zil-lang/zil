@@ -609,12 +609,12 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 self.cur = target;
             }
             ExprKind::Intrinsic { op, args } => {
-                if *op == IntrinsicOp::OwnedDynCreate
+                if *op == IntrinsicOp::BoxDynCreate
                     && let [arg0] = args.as_slice()
                 {
                     let closed_ret = self.closed(e.ty);
                     if let TyData::ErrorUnion { ok, .. } = *self.mono.types.data(closed_ret)
-                        && let TyData::OwnedDyn {
+                        && let TyData::BoxDyn {
                             trait_ref: tr,
                             trait_args,
                             assoc_bindings,
@@ -647,21 +647,6 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                         dest,
                         target,
                         cancel,
-                    },
-                    span,
-                );
-                self.cur = target;
-            }
-            ExprKind::ManagedCreate { fields, .. } => {
-                let operands: Vec<Operand> = fields.iter().map(|f| self.operand(f)).collect();
-                let target = self.new_block(span);
-                self.terminate(
-                    Terminator::Call {
-                        callee: Callee::Intrinsic(IntrinsicOp::ManagedCreate),
-                        args: operands,
-                        dest,
-                        target,
-                        cancel: None,
                     },
                     span,
                 );
@@ -1282,12 +1267,10 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | ExprKind::PtrCast { .. }
             | ExprKind::PtrAdd { .. }
             | ExprKind::SliceBorrow { .. }
-            | ExprKind::Give(_)
             | ExprKind::FnRef { .. }
             | ExprKind::ForeignRef(_)
             | ExprKind::Closure { .. }
             | ExprKind::ClosureFnRef(_)
-            | ExprKind::Describe(_)
             | ExprKind::ErrorInject { .. }
             | ExprKind::UnionInject { .. }
             | ExprKind::Unary { .. }
@@ -1333,7 +1316,6 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                             self.is_ct_escapable(ft, depth + 1)
                         })
                     }
-                    AdtKind::Package | AdtKind::Resource => false,
                 }
             }
             TyData::Type
@@ -1342,14 +1324,12 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | TyData::Ref { .. }
             | TyData::ScopePtr { .. }
             | TyData::RawPtr { .. }
-            | TyData::Managed(_)
-            | TyData::Desc(_)
             | TyData::Opaque(_)
             | TyData::Union(_)
             | TyData::Closure { .. }
             | TyData::ImplCallable { .. }
             | TyData::Dyn { .. }
-            | TyData::OwnedDyn { .. }
+            | TyData::BoxDyn { .. }
             | TyData::Param(_)
             | TyData::ConstParam(_)
             | TyData::ConstU32(_)
@@ -1553,13 +1533,11 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     | TyKind::Ref { .. }
                     | TyKind::ScopePtr { .. }
                     | TyKind::RawPtr { .. }
-                    | TyKind::Managed(_)
-                    | TyKind::Desc(_)
                     | TyKind::ErrorUnion { .. }
                     | TyKind::FnPtr { .. }
                     | TyKind::Closure { .. }
                     | TyKind::Dyn { .. }
-                    | TyKind::OwnedDyn { .. }
+                    | TyKind::BoxDyn { .. }
                     | TyKind::Param(_)
                     | TyKind::Opaque(_) => {
                         self.failed = true;
@@ -1828,7 +1806,6 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | ExprKind::ForeignRef(_)
             | ExprKind::ForeignCall { .. }
             | ExprKind::Intrinsic { .. }
-            | ExprKind::ManagedCreate { .. }
             | ExprKind::Try(_)
             | ExprKind::CtEval(_)
             | ExprKind::Logical { .. }
@@ -1863,8 +1840,6 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | ExprKind::PtrAdd { .. }
             | ExprKind::SliceBorrow { .. }
             | ExprKind::Len(_)
-            | ExprKind::Give(_)
-            | ExprKind::Describe(_)
             | ExprKind::ErrorInject { .. }
             | ExprKind::UnionInject { .. }
             | ExprKind::Unary { .. }

@@ -1,7 +1,7 @@
 extern "C" fn putchar(code:i32)->i32;
-resource R{code:i32}
-impl Drop for R{fn drop(self:Self){unsafe{putchar(.code)}}}
-package P{manages r:R;n:i32}
+struct R{code:i32}
+impl Drop for R{fn drop(self~) {unsafe{putchar(self.code)}}}
+struct P{r:R;n:i32}
 enum E{Data((P,i32),i32),Other((P,i32),i32),None}
 fn touch(value:E~){}
 fn inspect(value:E~)->i32{

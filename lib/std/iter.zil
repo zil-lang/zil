@@ -176,7 +176,7 @@ pub struct Collected<T> { items: Vec<T> }
 
 // A failed allocation drops the yielded element, the partial result and the
 // remaining source exactly once. Success transfers the complete result.
-pub fn collect<I: Iterator + SyncDrop>(input: I) -> Collected<I.Item>!void {
+pub fn collect<I: Iterator>(input: I) -> Collected<I.Item>!void {
     var cursor = input
     var items: Vec<I.Item> = Vec.new()
     while true {
@@ -223,7 +223,7 @@ pub fn into_vec<T>(values: Collected<T>) -> Vec<T> { return values.items }
 
 // The accumulator may itself own storage. Each callback consumes its previous
 // accumulator and the yielded element, then returns the next complete owner.
-pub fn fold_owned<I: Iterator + SyncDrop, A: SyncDrop, F: FnMut(A, I.Item) -> A>(input: I, initial: A, callback: F~) -> A {
+pub fn fold_owned<I: Iterator, A, F: FnMut(A, I.Item) -> A>(input: I, initial: A, callback: F~) -> A {
     var cursor = input
     var result = initial
     while true {

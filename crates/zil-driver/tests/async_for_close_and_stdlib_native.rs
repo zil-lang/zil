@@ -789,7 +789,7 @@ fn main() -> i32 { return bad(); }
 fn main() -> i32 {
     match mutex_create(1i32) {
         .ok(m) => {
-            let g = mutex_lock(m);
+            let g = mutex_lock(m^);
             let v = blocking(() -> i32 => 2);
             mutex_unlock(g);
             return v;

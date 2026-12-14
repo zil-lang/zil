@@ -1,5 +1,5 @@
-pub package State<T,F> {
-    manages storage: ByteBuffer
+pub struct State<T,F> {
+    storage: Vec<u8>
     first: F
     second: F
     tag: T
@@ -9,10 +9,10 @@ pub package State<T,F> {
 pub fn pack<T: Copy, F: FnMut([u8]~) -> i32>(
     first: F, second: F, tag: T
 ) -> State<T,F> {
-    let storage = bytes_new()
-    let ready = bytes_reserve(storage, 1)
+    let storage = Vec.new()
+    let ready = storage.reserve(1)
     return State::<T,F> {
-        storage: give storage, first: first, second: second, tag: tag, ready: ready
+        storage: storage, first: first, second: second, tag: tag, ready: ready
     }
 }
 
@@ -32,7 +32,7 @@ fn both<F: FnMut([u8]~) -> i32>(
     return 0
 }
 
-pub fn drive<T: Copy, G: FnMut([u8]~) -> i32 + SyncDrop>(
+pub fn drive<T: Copy, G: FnMut([u8]~) -> i32>(
     state: State<T,G>, values: [u8]~, count: i32
 ) -> (i32, T) {
     var current = relay(state)

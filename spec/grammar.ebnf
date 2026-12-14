@@ -8,21 +8,18 @@ ImportDecl = "import", ModulePath, ["as", IDENT], End ;
 SyntaxImport = "syntax", "use", ModulePath, "as", IDENT, End ;
 ModulePath = IDENT, {".", IDENT} ;
 Qualified = IDENT, {".", IDENT} ;
-Item = {Attribute}, ["pub"], (Function | Struct | Resource | Package | Enum | Trait | Impl | TypeAlias | ConstDecl | ExternDecl) ;
+Item = {Attribute}, ["pub"], (Function | Struct | Enum | Trait | Impl | TypeAlias | ConstDecl | ExternDecl) ;
 Struct = "struct", ["@"], IDENT, [":", ("u32" | "u16")], [Generics], "{", {Field | Method | Terminator}, "}" ;
-Resource = "resource", IDENT, [Generics], "{", {Field | Method | Terminator}, "}" ;
-Package = "package", IDENT, [Generics], "{", {ManagedField | Field | Method | Terminator}, "}" ;
-ManagedField = {Attribute}, "manages", IDENT, ":", Type, ["=", Expr], FieldEnd ;
 Field = {Attribute}, ["pub"], IDENT, ":", Type, ["=", Expr], FieldEnd ;
 FieldEnd = "," | Terminator | BeforeClose ;
 Enum = "enum", IDENT, [Generics], "{", {Variant | Terminator}, "}" ;
 Variant = {Attribute}, IDENT, [("(", VariantTypes, ")") | ("{", {Field}, "}")], FieldEnd ;
-VariantTypes = [["manages"], Type, {",", ["manages"], Type}, [","]] ;
+VariantTypes = [Type, {",", Type}, [","]] ;
 Trait = "trait", IDENT, [Generics], [":", Bounds], "{", {Method | Associated | Terminator}, "}" ;
 Impl = InherentImpl | TraitImpl ;
 InherentImpl = "impl", [Generics], Type, [ReceiverDefault], [Where], ImplBody ;
 TraitImpl = "impl", [Generics], Type, "for", Type, [Where], ImplBody ;
-ReceiverDefault = "(", ["give"], "self", ":", Type, ")" ;
+ReceiverDefault = "(", "self", [":" , Type | "^" | "~" | "@", IDENT], ")" ;
 ImplBody = "{", {Method | Associated | Terminator}, "}" ;
 Associated = "type", IDENT, [Generics], [":", Bounds], ["=", Type], End
            | "const", IDENT, ":", Type, ["=", Expr], End ;
@@ -31,12 +28,12 @@ Function = "fn", IDENT, [Generics], "(", [Parameters], ")", ["->", ReturnType], 
 FunctionBody = Block | "=>", Block | "=>", Expr, End | ";" ;
 ExternDecl = "extern", STRING, Function ;
 Parameters = Parameter, {",", Parameter}, [","] ;
-Parameter = {Attribute}, ["give"], IDENT, ":", Type ;
+Parameter = {Attribute}, (IDENT, ":", Type | "self", ["^" | "~" | "@", IDENT]) ;
 Generics = "<", GenericParameter, {",", GenericParameter}, [","], ">" ;
 GenericParameter = IDENT, [":", Bounds] | "@", IDENT | "#", IDENT, ":", Type ;
 Where = "where", BoundClause, {",", BoundClause} ;
 BoundClause = Type, ":", Bounds | "@", IDENT, ":", "@", IDENT ;
-Bounds = Type, {"+", Type} ;
+Bounds = ["?"], Type, {"+", ["?"], Type} ;
 TypeList = Type, {",", Type}, [","] ;
 ReturnType = "impl", Bounds | Type ;
 Type = ForeignFunctionType | FunctionType | ErrorType ;
@@ -61,12 +58,9 @@ TypeArgs = "<", GenericArg, {",", GenericArg}, [","], ">" ;
 GenericArg = ("@", (Qualified | "_")) | Type | ["-"], NUMBER | "true" | "false" ;
 TypeAlias = "type", IDENT, [Generics], "=", Type, End ;
 ConstDecl = "const", IDENT, [":", Type], "=", Expr, End ;
-Contract = ("contract", "{", {ContractClause, End}, "}") | ("with", WithContract) ;
+Contract = "with", WithContract ;
 WithContract = "sync" | AccessClause, {",", AccessClause} ;
 AccessClause = "@", IDENT, ("^" | "~" | "{", {IDENT, [","]}, "}") | "self", "{", {IDENT, [","]}, "}" ;
-ContractClause = ("result" | "requires" | "provides" | "effects" | "resume"), "(", [ContractTerms], ")" ;
-ContractTerms = ContractTerm, {",", ContractTerm}, [","] ;
-ContractTerm = Qualified, [TypeArgs], [("(", [ContractTerms], ")") | ("[", ContractTerm, "]")] ;
 Block = "{", {Statement | MetaStatement | Terminator}, "}" ;
 Statement = Binding | Return | Yield | Break | Continue | Defer | IfStmt | WhileStmt | ForStmt | LoopStmt | MatchStmt | UnsafeBlock | (Expr, [AssignOp, Expr], End) ;
 Binding = ("let" | "var"), Pattern, [":", Type], "=", Expr, End ;
@@ -104,7 +98,7 @@ BitAnd = Shift, {"&", Shift} ;
 Shift = Add, {("<<" | ">>"), Add} ;
 Add = Multiply, {("+" | "-" | "+%" | "-%"), Multiply} ;
 Multiply = Prefix, {("*" | "/" | "%" | "*%"), Prefix} ;
-Prefix = ("!" | "-" | "give"), Prefix | Postfix ;
+Prefix = ("!" | "-"), Prefix | Postfix ;
 Postfix = Primary, { (".", Member) | (".*") | (".^&") | (".~&") | ("?.", Member) | ("?[", SliceIndex, "]") | ("::", TypeArgs) | ("(", [Arguments], ")") | ("[", SliceIndex, "]") | "^" | "~" | ("@", [ScopeRef]) | "!" } ;
 Member = IDENT | TUPLEINDEX ;
 SliceIndex = BitOr, [(".." | "..="), [BitOr]] | (".." | "..="), [BitOr] ;
@@ -154,11 +148,6 @@ Token = NonDelimiterToken ;
 End = Terminator | BeforeClose ;
 Terminator = ";" | NEWLINE ;
 BeforeClose = (* zero-width boundary immediately before '}', after a complete statement *) ;
-
-(* Semantically reserved intrinsic call forms:
-   `thread_scope(worker, payload, body)` is parsed syntactically via the ordinary
-   Postfix call production (`IDENT "(" [Arguments] ")"`) and is reserved semantically
-   by ZIL-CONCURRENCY (never shadowable as a user function call). *)
 
 (* Lexical terminals (normatively defined by ZIL-SYNTAX and spec/syntax.md):
    IDENT             = Unicode XID_Start / "_" followed by XID_Continue characters ;

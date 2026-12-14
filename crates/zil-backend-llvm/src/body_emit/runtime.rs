@@ -882,28 +882,6 @@ done:\n\
         );
     }
     let _ = runtime_linkage;
-    if reach.uses_bytes_grow {
-        header.push_str(
-            "define internal i1 @__zil_bytes_grow(ptr %h, i64 %cap) {\n\
-entry:\n\
-  %is_zero = icmp eq i64 %cap, 0\n\
-  %doubled = shl i64 %cap, 1\n\
-  %new_cap = select i1 %is_zero, i64 8, i64 %doubled\n\
-  %data_slot = getelementptr inbounds { ptr, i64, i64 }, ptr %h, i32 0, i32 0\n\
-  %old_data = load ptr, ptr %data_slot\n\
-  %new_data = call ptr @realloc(ptr %old_data, i64 %new_cap)\n\
-  %ok_alloc = icmp ne ptr %new_data, null\n\
-  br i1 %ok_alloc, label %commit, label %fail\n\
-commit:\n\
-  store ptr %new_data, ptr %data_slot\n\
-  %cap_slot = getelementptr inbounds { ptr, i64, i64 }, ptr %h, i32 0, i32 2\n\
-  store i64 %new_cap, ptr %cap_slot\n\
-  ret i1 1\n\
-fail:\n\
-  ret i1 0\n\
-}\n\n",
-        );
-    }
     header.push_str(
         "@__zil_fmt_i64 = private unnamed_addr constant [6 x i8] c\"%lld\\0A\\00\", align 1\n\n",
     );

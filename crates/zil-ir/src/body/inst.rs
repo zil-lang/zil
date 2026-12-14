@@ -151,11 +151,6 @@ pub enum Rvalue {
         ptr: Operand,
         count: Operand,
     },
-    /// Describe the resource reached by `place` (a `Managed` carrier, a
-    /// descriptor, or its payload). Copies no responsibility.
-    Describe {
-        place: Place,
-    },
     Aggregate {
         kind: AggregateKind,
         operands: Vec<Operand>,
@@ -267,25 +262,6 @@ pub enum ClosureCallMode {
 /// and a protocol transition in the kernel (or an explicit rejection).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IntrinsicOp {
-    StoreNew,
-    StoreReserve,
-    StorePush,
-    StorePop,
-    StoreLen,
-    StoreCapacity,
-    StoreBorrow {
-        mutability: Mutability,
-    },
-    StoreSliceBorrow {
-        mutability: Mutability,
-    },
-    ByteBufferNew,
-    ByteBufferReserve,
-    ByteBufferPush,
-    ByteBufferTruncate,
-    ByteBufferLen,
-    ByteBufferCapacity,
-    ByteBufferBorrow,
     MutexCreate,
     MutexLock,
     MutexValue,
@@ -294,10 +270,8 @@ pub enum IntrinsicOp {
     SyncStore,
     SyncFetchAdd,
     SyncCompareExchange,
-    /// Allocate a resource head from a payload value (`create`).
-    ManagedCreate,
-    /// Allocate an `OwnedDyn<dyn Trait>` from a concrete value (`owned_dyn`).
-    OwnedDynCreate,
+    /// Allocate a `Box<dyn Trait>` from a concrete value (`box_new`).
+    BoxDynCreate,
     /// Initialize an in-place `SyncCell` slot (`Atomic*.new`).
     SyncInit,
     /// Run a scoped foreign callback registration (`c_with_callback`).

@@ -31,12 +31,11 @@ dependencies; `T:Share` alone is insufficient. A guard gains neither thread
 transfer nor suspension permission by being affine. These are distinct
 capabilities and require their own actual protocol and target evidence.
 
-A structured Mutex thread keeps its root `fn(Mutex<T>)->i32` ABI. Internal
-Direct helpers may return the existing finite thread scalar values
+A Mutex thread or worker takes a shared borrow `Mutex<T>^` (with `T: Send`).
+Internal direct helpers may return finite thread scalar values
 (Unit/Bool/u8/u16/i32/i64/u64/usize) or an integer/Bool CAS pair. Each helper
-retains the complete actual parameter, Transfer, synchronous cleanup and
-call-graph checks. This does not admit address, Guard, owning or floating
-results, foreign/indirect execution, or suspension.
+retains complete actual parameter, `Send`, synchronous cleanup and
+call-graph checks. This does not admit escaping addresses, Guard, or suspension.
 
 Types constructs candidates. Analyze and Verify independently reconstruct
 ownership, initialization, origins, loans, effects and capability requirements,

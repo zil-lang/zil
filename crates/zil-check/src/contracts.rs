@@ -3,7 +3,6 @@
 use zil_ir::body::{FnId, Module, TyKind};
 
 use crate::provenance::verify_fn_provenance;
-use crate::state_protocol::verify_fn_state_contracts;
 use crate::{CheckBudget, CheckError, CheckErrorKind};
 
 /// Independently verifies function `resume(transfer)` contracts (including
@@ -13,7 +12,7 @@ use crate::{CheckBudget, CheckError, CheckErrorKind};
 pub(crate) fn check_contracts(
     module: &Module,
     can_suspend: &[bool],
-    budget: CheckBudget,
+    _budget: CheckBudget,
 ) -> Result<(), CheckError> {
     use std::collections::{HashMap, VecDeque};
     use zil_ir::body::{BlockId, Callee, ClosureId, OpLocation, Place, ResumeMode, Terminator};
@@ -49,12 +48,10 @@ pub(crate) fn check_contracts(
                 | TyKind::ScopePtr { .. }
                 | TyKind::RawPtr { .. }
                 | TyKind::Adt { .. }
-                | TyKind::Managed(_)
-                | TyKind::Desc(_)
                 | TyKind::ErrorUnion { .. }
                 | TyKind::FnPtr { .. }
                 | TyKind::Dyn { .. }
-                | TyKind::OwnedDyn { .. }
+                | TyKind::BoxDyn { .. }
                 | TyKind::Opaque(_)
                 | TyKind::Param(_) => return None,
             }
@@ -171,25 +168,6 @@ pub(crate) fn check_contracts(
         //           to originate from a `TaskCreate` whose worker declares `ResumeMode::Transfer`.
         verify_fn_provenance(module, fn_id, func, transfer_reachable[fi])?;
 
-        // 3. Verify declared protocol-state contracts (`requires(state(...))`,
-        //    `requires(apart(...))`, `provides(state|retired|on_ok|on_err|on_pending|on_ready)`).
-        //    Run on every function that declares state contracts OR calls any callee
-        //    that declares state contracts, so unannotated callers cannot bypass preconditions.
-        let calls_contracted_callee = func.body.blocks.iter().any(|b| {
-            matches!(
-                &b.terminator,
-                Terminator::Call {
-                    callee: zil_ir::body::Callee::Direct(cid),
-                    ..
-                } if module
-                    .functions
-                    .get(cid.index())
-                    .is_some_and(|cf| !cf.sig.state_contracts.is_empty())
-            )
-        });
-        if !func.sig.state_contracts.is_empty() || calls_contracted_callee {
-            verify_fn_state_contracts(module, fn_id, func, budget)?;
-        }
         Ok(())
     };
 

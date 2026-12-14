@@ -39,7 +39,7 @@ pub fn copy_record(name:Ident)->Syntax<ItemList> {
 }
 pub fn owned_package(name:Ident)->Syntax<ItemList> {
     return quote<ItemList>{
-        pub package $(name) { manages ticket:model.Ticket; pub n:i32 }
+        pub struct $(name) { ticket:model.Ticket; pub n:i32 }
     }
 }
 pub fn cleanup(name:Ident)->Syntax<ItemList> {
@@ -54,21 +54,21 @@ pub fn cleanup(name:Ident)->Syntax<ItemList> {
 }
 pub fn fallible(name:Ident,check_name:Ident)->Syntax<ItemList> {
     return quote<ItemList>{
-        pub package WorkItem {
-            manages ticket:model.Ticket;
-            manages data:ByteBuffer;
+        pub struct WorkItem {
+            ticket:model.Ticket;
+            data:Vec<u8>;
             pub code:i32;
         }
         pub fn $(name)(stop:bool)->void!WorkItem {
             let ticket=model.Ticket{code:70};
-            let data=bytes_new();
+            let data=Vec.new();
             if stop { return () }
-            if !bytes_reserve(data,1) || !bytes_push(data,u8(88)) { return () }
-            return WorkItem{ticket:give ticket,data:give data,code:88}
+            if !data.reserve(1) || !data.push(u8(88)) { return () }
+            return WorkItem{ticket:ticket,data:data,code:88}
         }
         pub fn $(check_name)(item:WorkItem)->i32 {
-            if bytes_len(item.data)!=1 || item.code!=88 { return 9 }
-            let view=bytes_view(item.data);
+            if item.data.len()!=1 || item.code!=88 { return 9 }
+            let view=item.data.as_slice();
             if view[0]!=u8(88) { return 8 }
             return 0
         }

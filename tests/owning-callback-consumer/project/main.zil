@@ -7,7 +7,7 @@ fn once(cancel:bool)->i32!model.Fault{
     let spare=model.Mark{code:104}
     let handler=move(event:model.Event)->model.Reply=>{
         model.emit(67)
-        let held=give active
+        let held=active
         let seen=spare.code
         return model.reply(event,1)
     }
@@ -21,7 +21,7 @@ fn later(cancel:bool)->i32!model.Fault{
     let spare=model.Mark{code:104}
     let handler=move(first:model.Event,second:model.Event)->model.Reply=>{
         model.emit(67)
-        let held=give active
+        let held=active
         let seen=spare.code
         return model.reply(first,1)
     }
@@ -84,7 +84,7 @@ fn body_error()->i32!model.Fault{
     let spare=model.Mark{code:104}
     let handler=move(event:model.Event)->model.Reply!model.Fault=>{
         model.emit(67)
-        let held=give active
+        let held=active
         let seen=spare.code
         if event.code==41{return model.Fault.Cancelled}
         return model.reply(event,1)
@@ -97,14 +97,14 @@ fn capture_result()->i32!model.Fault{
     defer{model.emit(81)}
     let active=model.Mark{code:72}
     let spare=model.Mark{code:104}
-    let payload=bytes_new()
-    if !bytes_reserve(payload,1){return model.Fault.NoMemory}
-    bytes_push(payload,86u8)
+    let payload=Vec.new()
+    if !payload.reserve(1){return model.Fault.NoMemory}
+    payload.push(86u8)
     let handler=move(event:model.Event)->model.Reply=>{
         model.emit(67)
-        let held=give active
+        let held=active
         let seen=spare.code
-        return model.capture_reply(event,give payload)
+        return model.capture_reply(event,payload)
     }
     let reply=dispatch.dispatch(handler,model.prepare(false,65,41)!)
     return model.render_capture(reply)

@@ -1,16 +1,12 @@
 // Windows x64 UCRT floating-point text conversion using explicit C numeric
 // locale (_create_locale / _strtod_l / _strtof_l / _snprintf_l).
-extern "C" fn _create_locale(category: i32, locale: u8^) -> c_handle
-contract { provides(noescape(locale)); effects(ffi); };
+extern "C" fn _create_locale(category: i32, locale: u8^&) -> c_handle;
 extern "C" fn _free_locale(locale: c_handle);
-extern "C" fn _strtod_l(source: u8^, end: c_handle, locale: c_handle) -> f64
-contract { provides(noescape(source)); effects(ffi); };
-extern "C" fn _strtof_l(source: u8^, end: c_handle, locale: c_handle) -> f32
-contract { provides(noescape(source)); effects(ffi); };
+extern "C" fn _strtod_l(source: u8^&, end: c_handle, locale: c_handle) -> f64;
+extern "C" fn _strtof_l(source: u8^&, end: c_handle, locale: c_handle) -> f32;
 // On Win64 x64 ABI, args 0..3 occupy RCX/RDX/R8/R9 and arg 4 (`value: f64`)
 // occupies stack slot [rsp+32] identically for variadic and non-variadic calls.
-extern "C" fn _snprintf_l(output: [u8; 64]~, size: usize, format: u8^, locale: c_handle, value: f64) -> i32
-contract { provides(noescape(output), noescape(format)); effects(ffi); };
+extern "C" fn _snprintf_l(output: [u8; 64]~&, size: usize, format: u8^&, locale: c_handle, value: f64) -> i32;
 extern "C" fn zil_glibc_errno_exchange(next: i32) -> i32;
 import std.io
 

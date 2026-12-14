@@ -219,7 +219,7 @@ fn item_shape(item: &Item) -> String {
             ty_shape(&i.target),
             i.receiver_default
                 .as_ref()
-                .map(|p| (&p.name, p.give, ty_shape(&p.ty))),
+                .map(|p| (&p.name, ty_shape(&p.ty))),
             i.members
                 .iter()
                 .map(item_shape)
@@ -231,7 +231,7 @@ fn item_shape(item: &Item) -> String {
             f.name,
             f.params
                 .iter()
-                .map(|p| (&p.name, p.give, ty_shape(&p.ty)))
+                .map(|p| (&p.name, ty_shape(&p.ty)))
                 .collect::<Vec<_>>(),
             f.return_type.as_ref().map(ty_shape),
             match &f.body {

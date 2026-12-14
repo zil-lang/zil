@@ -1,31 +1,43 @@
 use zil_base::{FileId, ModuleId, SourceUnit};
-use zil_syntax::{ast::*, parse};
-#[test]
-fn ownership_marker_is_an_enum_field_property() {
-    let text = "enum E{Nil,Several(i32,manages R,manages Store<P>,P)}";
-    let unit = SourceUnit::new(FileId(0), ModuleId(0), "ownership240.zil", text);
-    let module = parse(&unit).into_result().unwrap();
-    let ItemKind::Enum(e) = &module.items[0].kind else {
-        panic!("enum")
-    };
-    let VariantFields::Tuple(fields) = &e.variants[1].fields else {
-        panic!("tuple variant")
-    };
-    assert_eq!(
-        fields.iter().map(|f| f.manages).collect::<Vec<_>>(),
-        vec![false, true, true, false]
+use zil_syntax::parse;
+
+fn assert_rejected(source: &str, expected_code: &str) {
+    let unit = SourceUnit::new(FileId(0), ModuleId(0), "retired.zil", source);
+    let out = parse(&unit);
+    assert!(
+        out.diagnostics.iter().any(|d| d.code == expected_code),
+        "expected {expected_code} for `{source}`, got: {:?}",
+        out.diagnostics
     );
-    assert!(matches!(&fields[1].ty.kind,TypeKind::Named{path,..} if path==&["R"]));
-    let cloned = e.clone();
-    assert_eq!(cloned, e.clone());
 }
+
 #[test]
-fn managed_marker_does_not_become_a_general_type_constructor() {
+fn retired_manages_is_rejected_on_enum_and_struct_fields() {
+    assert_rejected(
+        "enum E { Nil, Several(i32, manages R) }",
+        "E-PARSE-RETIRED-MANAGES",
+    );
+    assert_rejected("struct S { manages inner: i32 }", "E-PARSE-RETIRED-MANAGES");
     let unit = SourceUnit::new(
         FileId(0),
         ModuleId(0),
-        "type240.zil",
-        "fn invalid(value:manages R){}",
+        "type_err.zil",
+        "fn invalid(value: manages R) {}",
     );
     assert!(parse(&unit).into_result().is_err());
+}
+
+#[test]
+fn retired_resource_package_give_and_contract_are_rejected_with_hints() {
+    assert_rejected("resource R { x: i32 }", "E-PARSE-RETIRED-AGGREGATE");
+    assert_rejected("package P { x: i32 }", "E-PARSE-RETIRED-AGGREGATE");
+    assert_rejected("fn f(give x: i32) { }", "E-PARSE-RETIRED-GIVE");
+    assert_rejected(
+        "fn f(x: i32) -> i32 { return give x }",
+        "E-PARSE-RETIRED-GIVE",
+    );
+    assert_rejected(
+        "fn f() contract { effects(ffi); } { }",
+        "E-PARSE-RETIRED-CONTRACT",
+    );
 }

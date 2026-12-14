@@ -1,24 +1,24 @@
-extern "C" fn reg(cb:extern "C" fn(c_handle,i32)->i64,data:c_handle)->c_handle contract{provides(static_callbacks(),scoped_callback_register());effects(ffi);};
-extern "C" fn close(token:c_handle) contract{provides(static_callbacks(),scoped_callback_close());effects(ffi);};
+extern "C" fn reg(cb:extern "C" fn(c_handle,i32)->i64,data:c_handle)->c_handle;
+extern "C" fn close(token:c_handle);
 extern "C" fn composition_drop(value:i32);
 extern "C" fn composition_body(value:i32);
 extern "C" fn composition_after(value:i32);
-resource Mark{n:i32}
-impl Drop for Mark{fn drop(self:Self){unsafe{composition_drop(.n)}}}
-package Event{manages mark:Mark;manages bytes:ByteBuffer}
+struct Mark{n:i32}
+impl Drop for Mark{fn drop(self~) {unsafe{composition_drop(self.n)}}}
+struct Event{mark:Mark;bytes:Vec<u8>}
 enum Fault{NoMemory}
 fn no_memory()->i32!Fault{return Fault.NoMemory}
 fn consume(event:Event)->i32{
-    let value=event.mark.n+i32(bytes_len(event.bytes))
+    let value=event.mark.n+i32(event.bytes.len())
     unsafe{composition_body(value)}
     return value
 }
 fn prepare()->Event!Fault{
     let mark=Mark{n:3}
-    let bytes=bytes_new()
-    if !bytes_reserve(bytes,1){return Fault.NoMemory}
-    bytes_push(bytes,86u8)
-    return Event{mark:give mark,bytes:give bytes}
+    let bytes=Vec.new()
+    if !bytes.reserve(1){return Fault.NoMemory}
+    bytes.push(86u8)
+    return Event{mark:mark,bytes:bytes}
 }
 fn make_body(event:Event)->impl FnOnce()->i32{
     let tail=Mark{n:7}

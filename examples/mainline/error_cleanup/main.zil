@@ -17,14 +17,14 @@ fn transaction(stage: i32) -> i32!failure.Fault {
 fn pending_argument(fail: bool) -> i32!failure.Fault {
     let outer = token.make(65)
     let argument = token.make(66)
-    let answer = token.accept(give argument, failure.value(fail)!)
+    let answer = token.accept(argument, failure.value(fail)!)
     return answer - 66
 }
 
 fn pending_callee(fail: bool) -> i32!failure.Fault {
     let outer = token.make(65)
     let item = token.make(66)
-    let once = move (amount: i32) => token.accept(give item, amount)
+    let once = move (amount: i32) => token.accept(item, amount)
     let answer = once(failure.value(fail)!)
     return answer - 66
 }
@@ -40,7 +40,7 @@ fn closure_error(fail: bool) -> i32!failure.Fault {
     let item = token.make(66)
     let once = move () -> i32!failure.Fault => {
         if fail { failure.check(0, 0)! }
-        token.accept(give item, 0)
+        token.accept(item, 0)
         0
     }
     return once()

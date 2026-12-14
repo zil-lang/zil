@@ -7,7 +7,7 @@ fn main()->i32!model.OwnedFault{
     let spare=model.Mark{code:104}
     let handler=move(event:model.Event)->model.Reply!model.OwnedFault=>{
         model.emit(67)
-        let held=give active
+        let held=active
         let seen=spare.code
         return model.OwnedFault{packet:model.Packet.Data(event)}
     }

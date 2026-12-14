@@ -4,12 +4,12 @@ extern "C" fn dup(fd: i32) -> i32;
 extern "C" fn close(fd: i32) -> i32;
 extern "C" fn putchar(value: i32) -> i32;
 
-resource Handle { fd: i32 }
+struct Handle { fd: i32 }
 impl Drop for Handle {
-    fn drop(self: Self) { unsafe { close(.fd) } }
+    fn drop(self~) { unsafe { close(self.fd) } }
 }
-fn handoff(give handle: Handle) -> Handle contract { result(give) } {
-    return give handle
+fn handoff(handle: Handle) -> Handle {
+    return handle
 }
 fn duplicate(fd: i32) -> i32 { unsafe { return dup(fd) } }
 
@@ -20,7 +20,7 @@ fn main() -> i32 {
         let first = Handle { fd: raw }
         let alias = first
         if alias.fd != raw { return 11 }
-        let second = handoff(give first)
+        let second = handoff(first)
         if second.fd != raw { return 12 }
     }
     let probe = duplicate(raw)

@@ -71,8 +71,6 @@ pub enum VarKind {
 /// Built-in opaque runtime objects known to typeck.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum OpaqueKind {
-    ByteBuffer,
-    OwnedStore(Ty),
     Mutex(Ty),
     MutexGuard(Ty),
     ForeignHandle,
@@ -141,9 +139,7 @@ pub enum TyData {
         pointee: Ty,
     },
     /// Owning responsibility carrier of a resource or built-in opaque object.
-    Managed(Ty),
     /// Non-owning descriptor of a resource or built-in opaque object.
-    Desc(Ty),
     Opaque(OpaqueKind),
     /// `E!T`: `ok` is the success arm `T`, `err` is the error arm `E`.
     ErrorUnion {
@@ -179,8 +175,8 @@ pub enum TyData {
         trait_regions: Vec<Option<u32>>,
         assoc_bindings: Vec<(String, Ty)>,
     },
-    /// `OwnedDyn<dyn Trait<Args, Assoc = T>>` or `OwnedDyn<dyn Trait<Args, Assoc = T>, Context<'a>>` affine owner.
-    OwnedDyn {
+    /// `Box<dyn Trait<Args, Assoc = T>>` or `Box<dyn Trait<Args, Assoc = T>, Context<@a>>` owned trait object.
+    BoxDyn {
         trait_ref: TraitRef,
         trait_args: Vec<Ty>,
         trait_regions: Vec<Option<u32>>,
@@ -283,15 +279,13 @@ fn ty_data_rank(d: &TyData) -> u8 {
         TyData::Ref { .. } => 10,
         TyData::ScopePtr { .. } => 30,
         TyData::RawPtr { .. } => 29,
-        TyData::Managed(_) => 11,
-        TyData::Desc(_) => 12,
         TyData::Opaque(_) => 13,
         TyData::ErrorUnion { .. } => 14,
         TyData::FnPtr { .. } => 15,
         TyData::Closure { .. } => 16,
         TyData::ImplCallable { .. } => 17,
         TyData::Dyn { .. } => 18,
-        TyData::OwnedDyn { .. } => 19,
+        TyData::BoxDyn { .. } => 19,
         TyData::Param(_) => 20,
         TyData::SelfParam => 21,
         TyData::Assoc { .. } => 22,
@@ -306,8 +300,6 @@ fn ty_data_rank(d: &TyData) -> u8 {
 
 fn opaque_rank(o: &OpaqueKind) -> u8 {
     match o {
-        OpaqueKind::ByteBuffer => 0,
-        OpaqueKind::OwnedStore(_) => 1,
         OpaqueKind::Mutex(_) => 2,
         OpaqueKind::MutexGuard(_) => 3,
         OpaqueKind::ForeignHandle => 7,
@@ -562,9 +554,7 @@ impl Types {
             ) => self
                 .cmp_ty_depth(*e1, *e2, depth + 1)
                 .then_with(|| l1.cmp(l2)),
-            (TyData::Slice(e1), TyData::Slice(e2))
-            | (TyData::Managed(e1), TyData::Managed(e2))
-            | (TyData::Desc(e1), TyData::Desc(e2)) => self.cmp_ty_depth(*e1, *e2, depth + 1),
+            (TyData::Slice(e1), TyData::Slice(e2)) => self.cmp_ty_depth(*e1, *e2, depth + 1),
             (
                 TyData::Ref {
                     region: r1,
@@ -615,11 +605,9 @@ impl Types {
                     return ro1.cmp(&ro2);
                 }
                 match (o1, o2) {
-                    (OpaqueKind::ByteBuffer, OpaqueKind::ByteBuffer)
-                    | (OpaqueKind::ForeignHandle, OpaqueKind::ForeignHandle)
+                    (OpaqueKind::ForeignHandle, OpaqueKind::ForeignHandle)
                     | (OpaqueKind::CVoid, OpaqueKind::CVoid) => Ordering::Equal,
-                    (OpaqueKind::OwnedStore(e1), OpaqueKind::OwnedStore(e2))
-                    | (OpaqueKind::Mutex(e1), OpaqueKind::Mutex(e2))
+                    (OpaqueKind::Mutex(e1), OpaqueKind::Mutex(e2))
                     | (OpaqueKind::MutexGuard(e1), OpaqueKind::MutexGuard(e2))
                     | (OpaqueKind::Pool(e1), OpaqueKind::Pool(e2))
                     | (OpaqueKind::Vec(e1), OpaqueKind::Vec(e2))
@@ -745,14 +733,14 @@ impl Types {
                 .then_with(|| r1.cmp(r2))
                 .then_with(|| self.cmp_assoc_bindings(b1, b2, depth)),
             (
-                TyData::OwnedDyn {
+                TyData::BoxDyn {
                     trait_ref: t1,
                     trait_args: a1,
                     trait_regions: r1,
                     assoc_bindings: b1,
                     context: c1,
                 },
-                TyData::OwnedDyn {
+                TyData::BoxDyn {
                     trait_ref: t2,
                     trait_args: a2,
                     trait_regions: r2,
@@ -886,10 +874,8 @@ impl Types {
             TyData::Ref { pointee, .. }
             | TyData::ScopePtr { pointee, .. }
             | TyData::RawPtr { pointee, .. } => self.occurs(v, *pointee),
-            TyData::Managed(inner) | TyData::Desc(inner) => self.occurs(v, *inner),
             TyData::Opaque(
-                OpaqueKind::OwnedStore(elem)
-                | OpaqueKind::Mutex(elem)
+                OpaqueKind::Mutex(elem)
                 | OpaqueKind::MutexGuard(elem)
                 | OpaqueKind::Pool(elem)
                 | OpaqueKind::Vec(elem)
@@ -900,8 +886,7 @@ impl Types {
                 params.iter().any(|t| self.occurs(v, *t)) || self.occurs(v, *result)
             }
             TyData::Opaque(
-                OpaqueKind::ByteBuffer
-                | OpaqueKind::ForeignHandle
+                OpaqueKind::ForeignHandle
                 | OpaqueKind::CVoid
                 | OpaqueKind::SyncCell(_)
                 | OpaqueKind::ScopeArena(_)
@@ -948,7 +933,7 @@ impl Types {
                 trait_args.iter().any(|t| self.occurs(v, *t))
                     || assoc_bindings.iter().any(|(_, t)| self.occurs(v, *t))
             }
-            TyData::OwnedDyn {
+            TyData::BoxDyn {
                 trait_args,
                 assoc_bindings,
                 context,
@@ -1123,14 +1108,8 @@ impl Types {
                     pointee: y,
                 },
             ) if w1 == w2 => self.unify(x, y),
-            (TyData::Managed(x), TyData::Managed(y))
-            | (TyData::Desc(x), TyData::Desc(y))
-            | (TyData::Slice(x), TyData::Slice(y)) => self.unify(x, y),
-            (
-                TyData::Opaque(OpaqueKind::OwnedStore(x)),
-                TyData::Opaque(OpaqueKind::OwnedStore(y)),
-            )
-            | (TyData::Opaque(OpaqueKind::Mutex(x)), TyData::Opaque(OpaqueKind::Mutex(y)))
+            (TyData::Slice(x), TyData::Slice(y)) => self.unify(x, y),
+            (TyData::Opaque(OpaqueKind::Mutex(x)), TyData::Opaque(OpaqueKind::Mutex(y)))
             | (
                 TyData::Opaque(OpaqueKind::MutexGuard(x)),
                 TyData::Opaque(OpaqueKind::MutexGuard(y)),
@@ -1207,14 +1186,14 @@ impl Types {
                 Ok(())
             }
             (
-                TyData::OwnedDyn {
+                TyData::BoxDyn {
                     trait_ref: t1,
                     trait_args: a1,
                     trait_regions: r1,
                     assoc_bindings: b1,
                     context: c1,
                 },
-                TyData::OwnedDyn {
+                TyData::BoxDyn {
                     trait_ref: t2,
                     trait_args: a2,
                     trait_regions: r2,
@@ -1413,18 +1392,6 @@ impl Types {
                 let pointee = self.zonk(pointee)?;
                 self.intern(TyData::RawPtr { write, pointee })
             }
-            TyData::Managed(inner) => {
-                let inner = self.zonk(inner)?;
-                self.intern(TyData::Managed(inner))
-            }
-            TyData::Desc(inner) => {
-                let inner = self.zonk(inner)?;
-                self.intern(TyData::Desc(inner))
-            }
-            TyData::Opaque(OpaqueKind::OwnedStore(elem)) => {
-                let elem = self.zonk(elem)?;
-                self.intern(TyData::Opaque(OpaqueKind::OwnedStore(elem)))
-            }
             TyData::Opaque(OpaqueKind::Mutex(elem)) => {
                 let elem = self.zonk(elem)?;
                 self.intern(TyData::Opaque(OpaqueKind::Mutex(elem)))
@@ -1465,8 +1432,7 @@ impl Types {
                 self.intern(TyData::Opaque(OpaqueKind::AsyncTask { region, result }))
             }
             TyData::Opaque(
-                OpaqueKind::ByteBuffer
-                | OpaqueKind::ForeignHandle
+                OpaqueKind::ForeignHandle
                 | OpaqueKind::CVoid
                 | OpaqueKind::SyncCell(_)
                 | OpaqueKind::PoolKey(_)
@@ -1579,7 +1545,7 @@ impl Types {
                     assoc_bindings,
                 })
             }
-            TyData::OwnedDyn {
+            TyData::BoxDyn {
                 trait_ref,
                 trait_args,
                 trait_regions,
@@ -1598,7 +1564,7 @@ impl Types {
                     Some(c) => Some(self.zonk(c)?),
                     None => None,
                 };
-                self.intern(TyData::OwnedDyn {
+                self.intern(TyData::BoxDyn {
                     trait_ref,
                     trait_args,
                     trait_regions,
@@ -1691,18 +1657,6 @@ impl Types {
                 let pointee = self.subst_with_self(pointee, args, self_ty);
                 self.intern(TyData::RawPtr { write, pointee })
             }
-            TyData::Managed(inner) => {
-                let inner = self.subst_with_self(inner, args, self_ty);
-                self.intern(TyData::Managed(inner))
-            }
-            TyData::Desc(inner) => {
-                let inner = self.subst_with_self(inner, args, self_ty);
-                self.intern(TyData::Desc(inner))
-            }
-            TyData::Opaque(OpaqueKind::OwnedStore(elem)) => {
-                let elem = self.subst_with_self(elem, args, self_ty);
-                self.intern(TyData::Opaque(OpaqueKind::OwnedStore(elem)))
-            }
             TyData::Opaque(OpaqueKind::Mutex(elem)) => {
                 let elem = self.subst_with_self(elem, args, self_ty);
                 self.intern(TyData::Opaque(OpaqueKind::Mutex(elem)))
@@ -1739,8 +1693,7 @@ impl Types {
                 self.intern(TyData::Opaque(OpaqueKind::AsyncTask { region, result }))
             }
             TyData::Opaque(
-                OpaqueKind::ByteBuffer
-                | OpaqueKind::ForeignHandle
+                OpaqueKind::ForeignHandle
                 | OpaqueKind::CVoid
                 | OpaqueKind::SyncCell(_)
                 | OpaqueKind::ScopeArena(_)
@@ -1852,7 +1805,7 @@ impl Types {
                     assoc_bindings,
                 })
             }
-            TyData::OwnedDyn {
+            TyData::BoxDyn {
                 trait_ref,
                 trait_args,
                 trait_regions,
@@ -1868,7 +1821,7 @@ impl Types {
                     .map(|(n, t)| (n, self.subst_with_self(t, args, self_ty)))
                     .collect();
                 let context = context.map(|c| self.subst_with_self(c, args, self_ty));
-                self.intern(TyData::OwnedDyn {
+                self.intern(TyData::BoxDyn {
                     trait_ref,
                     trait_args,
                     trait_regions,
@@ -1951,18 +1904,6 @@ impl Types {
                 let pointee = self.subst(pointee, args);
                 self.intern(TyData::RawPtr { write, pointee })
             }
-            TyData::Managed(inner) => {
-                let inner = self.subst(inner, args);
-                self.intern(TyData::Managed(inner))
-            }
-            TyData::Desc(inner) => {
-                let inner = self.subst(inner, args);
-                self.intern(TyData::Desc(inner))
-            }
-            TyData::Opaque(OpaqueKind::OwnedStore(elem)) => {
-                let elem = self.subst(elem, args);
-                self.intern(TyData::Opaque(OpaqueKind::OwnedStore(elem)))
-            }
             TyData::Opaque(OpaqueKind::Mutex(elem)) => {
                 let elem = self.subst(elem, args);
                 self.intern(TyData::Opaque(OpaqueKind::Mutex(elem)))
@@ -1996,8 +1937,7 @@ impl Types {
                 self.intern(TyData::Opaque(OpaqueKind::AsyncTask { region, result }))
             }
             TyData::Opaque(
-                OpaqueKind::ByteBuffer
-                | OpaqueKind::ForeignHandle
+                OpaqueKind::ForeignHandle
                 | OpaqueKind::CVoid
                 | OpaqueKind::SyncCell(_)
                 | OpaqueKind::ScopeArena(_)
@@ -2095,7 +2035,7 @@ impl Types {
                     assoc_bindings,
                 })
             }
-            TyData::OwnedDyn {
+            TyData::BoxDyn {
                 trait_ref,
                 trait_args,
                 trait_regions,
@@ -2111,7 +2051,7 @@ impl Types {
                     .map(|(n, t)| (n, self.subst(t, args)))
                     .collect();
                 let context = context.map(|c| self.subst(c, args));
-                self.intern(TyData::OwnedDyn {
+                self.intern(TyData::BoxDyn {
                     trait_ref,
                     trait_args,
                     trait_regions,
@@ -2213,19 +2153,8 @@ impl Types {
                 let pointee = self.subst_regions(pointee, region_map);
                 self.intern(TyData::RawPtr { write, pointee })
             }
-            TyData::Managed(inner) => {
-                let inner = self.subst_regions(inner, region_map);
-                self.intern(TyData::Managed(inner))
-            }
-            TyData::Desc(inner) => {
-                let inner = self.subst_regions(inner, region_map);
-                self.intern(TyData::Desc(inner))
-            }
             TyData::Opaque(o) => {
                 let o = match o {
-                    OpaqueKind::OwnedStore(e) => {
-                        OpaqueKind::OwnedStore(self.subst_regions(e, region_map))
-                    }
                     OpaqueKind::Mutex(e) => OpaqueKind::Mutex(self.subst_regions(e, region_map)),
                     OpaqueKind::MutexGuard(e) => {
                         OpaqueKind::MutexGuard(self.subst_regions(e, region_map))
@@ -2246,8 +2175,7 @@ impl Types {
                             .collect(),
                         result: self.subst_regions(result, region_map),
                     },
-                    OpaqueKind::ByteBuffer
-                    | OpaqueKind::ForeignHandle
+                    OpaqueKind::ForeignHandle
                     | OpaqueKind::CVoid
                     | OpaqueKind::SyncCell(_)
                     | OpaqueKind::ScopeArena(_) => o,
@@ -2363,7 +2291,7 @@ impl Types {
                     assoc_bindings,
                 })
             }
-            TyData::OwnedDyn {
+            TyData::BoxDyn {
                 trait_ref,
                 trait_args,
                 trait_regions,
@@ -2380,7 +2308,7 @@ impl Types {
                     .map(|(n, t)| (n, self.subst_regions(t, region_map)))
                     .collect();
                 let context = context.map(|c| self.subst_regions(c, region_map));
-                self.intern(TyData::OwnedDyn {
+                self.intern(TyData::BoxDyn {
                     trait_ref,
                     trait_args,
                     trait_regions,
@@ -2473,19 +2401,8 @@ impl Types {
                 let pointee = self.subst_scope_addrs(pointee, addr_map);
                 self.intern(TyData::RawPtr { write, pointee })
             }
-            TyData::Managed(inner) => {
-                let inner = self.subst_scope_addrs(inner, addr_map);
-                self.intern(TyData::Managed(inner))
-            }
-            TyData::Desc(inner) => {
-                let inner = self.subst_scope_addrs(inner, addr_map);
-                self.intern(TyData::Desc(inner))
-            }
             TyData::Opaque(o) => {
                 let o = match o {
-                    OpaqueKind::OwnedStore(e) => {
-                        OpaqueKind::OwnedStore(self.subst_scope_addrs(e, addr_map))
-                    }
                     OpaqueKind::Mutex(e) => OpaqueKind::Mutex(self.subst_scope_addrs(e, addr_map)),
                     OpaqueKind::MutexGuard(e) => {
                         OpaqueKind::MutexGuard(self.subst_scope_addrs(e, addr_map))
@@ -2507,8 +2424,7 @@ impl Types {
                         region,
                         result: self.subst_scope_addrs(result, addr_map),
                     },
-                    OpaqueKind::ByteBuffer
-                    | OpaqueKind::ForeignHandle
+                    OpaqueKind::ForeignHandle
                     | OpaqueKind::CVoid
                     | OpaqueKind::SyncCell(_)
                     | OpaqueKind::PoolKey(_)
@@ -2612,7 +2528,7 @@ impl Types {
                     assoc_bindings,
                 })
             }
-            TyData::OwnedDyn {
+            TyData::BoxDyn {
                 trait_ref,
                 trait_args,
                 trait_regions,
@@ -2628,7 +2544,7 @@ impl Types {
                     .map(|(n, t)| (n, self.subst_scope_addrs(t, addr_map)))
                     .collect();
                 let context = context.map(|c| self.subst_scope_addrs(c, addr_map));
-                self.intern(TyData::OwnedDyn {
+                self.intern(TyData::BoxDyn {
                     trait_ref,
                     trait_args,
                     trait_regions,
@@ -2774,14 +2690,14 @@ impl Types {
                 }
             }
             (
-                TyData::OwnedDyn {
+                TyData::BoxDyn {
                     trait_ref: t1,
                     trait_args: a1,
                     trait_regions: r1,
                     assoc_bindings: b1,
                     context: c1,
                 },
-                TyData::OwnedDyn {
+                TyData::BoxDyn {
                     trait_ref: t2,
                     trait_args: a2,
                     trait_regions: r2,
@@ -2810,20 +2726,14 @@ impl Types {
                 }
             }
             (TyData::Array { element: e1, .. }, TyData::Array { element: e2, .. })
-            | (TyData::Slice(e1), TyData::Slice(e2))
-            | (TyData::Managed(e1), TyData::Managed(e2))
-            | (TyData::Desc(e1), TyData::Desc(e2)) => {
+            | (TyData::Slice(e1), TyData::Slice(e2)) => {
                 self.collect_region_bindings(*e1, *e2, bindings);
             }
             (TyData::ErrorUnion { ok: o1, err: e1 }, TyData::ErrorUnion { ok: o2, err: e2 }) => {
                 self.collect_region_bindings(*o1, *o2, bindings);
                 self.collect_region_bindings(*e1, *e2, bindings);
             }
-            (
-                TyData::Opaque(OpaqueKind::OwnedStore(e1)),
-                TyData::Opaque(OpaqueKind::OwnedStore(e2)),
-            )
-            | (TyData::Opaque(OpaqueKind::Mutex(e1)), TyData::Opaque(OpaqueKind::Mutex(e2)))
+            (TyData::Opaque(OpaqueKind::Mutex(e1)), TyData::Opaque(OpaqueKind::Mutex(e2)))
             | (
                 TyData::Opaque(OpaqueKind::MutexGuard(e1)),
                 TyData::Opaque(OpaqueKind::MutexGuard(e2)),
@@ -2856,10 +2766,9 @@ impl Types {
             TyData::Tuple(items) | TyData::Union(items) => {
                 items.iter().any(|t| self.contains_self_param(*t))
             }
-            TyData::Array { element, .. }
-            | TyData::Slice(element)
-            | TyData::Managed(element)
-            | TyData::Desc(element) => self.contains_self_param(*element),
+            TyData::Array { element, .. } | TyData::Slice(element) => {
+                self.contains_self_param(*element)
+            }
             TyData::ArrayConst { element, length } => {
                 self.contains_self_param(*element) || self.contains_self_param(*length)
             }
@@ -2872,14 +2781,12 @@ impl Types {
             }
             TyData::Opaque(kind) => match kind {
                 OpaqueKind::ForeignHandle
-                | OpaqueKind::ByteBuffer
                 | OpaqueKind::CVoid
                 | OpaqueKind::SyncCell(_)
                 | OpaqueKind::ScopeArena(_)
                 | OpaqueKind::PoolKey(_)
                 | OpaqueKind::AsyncTaskScope(_) => false,
-                OpaqueKind::OwnedStore(t)
-                | OpaqueKind::Mutex(t)
+                OpaqueKind::Mutex(t)
                 | OpaqueKind::MutexGuard(t)
                 | OpaqueKind::Pool(t)
                 | OpaqueKind::Vec(t)
@@ -2917,7 +2824,7 @@ impl Types {
                         .iter()
                         .any(|(_, t)| self.contains_self_param(*t))
             }
-            TyData::OwnedDyn {
+            TyData::BoxDyn {
                 trait_args,
                 assoc_bindings,
                 context,
@@ -3045,14 +2952,6 @@ impl Types {
                     self.subst_self_assoc(pointee, target_self, trait_ref, assoc_bindings);
                 self.intern(TyData::RawPtr { write, pointee })
             }
-            TyData::Managed(inner) => {
-                let inner = self.subst_self_assoc(inner, target_self, trait_ref, assoc_bindings);
-                self.intern(TyData::Managed(inner))
-            }
-            TyData::Desc(inner) => {
-                let inner = self.subst_self_assoc(inner, target_self, trait_ref, assoc_bindings);
-                self.intern(TyData::Desc(inner))
-            }
             TyData::ErrorUnion { ok, err } => {
                 let ok = self.subst_self_assoc(ok, target_self, trait_ref, assoc_bindings);
                 let err = self.subst_self_assoc(err, target_self, trait_ref, assoc_bindings);
@@ -3092,7 +2991,7 @@ impl Types {
                     assoc_bindings: inner_assoc,
                 })
             }
-            TyData::OwnedDyn {
+            TyData::BoxDyn {
                 trait_ref: tr,
                 trait_args,
                 trait_regions,
@@ -3114,7 +3013,7 @@ impl Types {
                     .collect();
                 let context = context
                     .map(|c| self.subst_self_assoc(c, target_self, trait_ref, assoc_bindings));
-                self.intern(TyData::OwnedDyn {
+                self.intern(TyData::BoxDyn {
                     trait_ref: tr,
                     trait_args,
                     trait_regions,

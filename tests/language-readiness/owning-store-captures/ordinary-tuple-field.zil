@@ -1,9 +1,9 @@
-package Carrier { data:(Store<u64>,i32); stamp:i32 }
-fn make()->Store<u64> contract{result(create)} {
-    let values:Store<u64>=store_new()
-    store_reserve(values,1)
-    store_push(values,18446744073709551611u64)
-    return give values
+struct Carrier { data:(Vec<u64>,i32); stamp:i32 }
+fn make()->Vec<u64> {
+    let values:Vec<u64>=Vec.new()
+    values.reserve(1)
+    values.push(18446744073709551611u64)
+    return values
 }
 fn relay(value:Carrier)->Carrier { return value }
 fn result()->u64 {
@@ -12,5 +12,5 @@ fn result()->u64 {
     let data=carrier.data
     let (values,tag)=data
     if stamp!=9 || tag!=7 { return 1u64 }
-    return store_at(values,0).*
+    return values.at(0).*
 }

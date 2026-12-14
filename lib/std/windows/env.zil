@@ -5,15 +5,12 @@
 import std.io
 import std.utf8
 
-extern "C" fn GetEnvironmentVariableW(name: u8^, buf: u8~, size: u32) -> u32
-contract { provides(noescape(name), noescape(buf)); effects(ffi); };
-extern "C" fn GetCurrentDirectoryW(size: u32, buf: u8~) -> u32
-contract { provides(noescape(buf)); effects(ffi); };
+extern "C" fn GetEnvironmentVariableW(name: u8^&, buf: u8~&, size: u32) -> u32;
+extern "C" fn GetCurrentDirectoryW(size: u32, buf: u8~&) -> u32;
 extern "C" fn GetCommandLineW() -> c_handle;
 extern "C" fn GetLastError() -> u32;
 extern "C" fn wcslen(s: c_handle) -> usize;
-extern "C" fn memcpy(dst: u8~, src: c_handle, n: usize) -> c_handle
-contract { provides(noescape(dst)); effects(ffi); };
+extern "C" fn memcpy(dst: u8~&, src: c_handle, n: usize) -> c_handle;
 extern "C" fn _exit(code: i32);
 
 fn push_u16_le(buf: Vec<u8>~, unit: i32) -> void!io.Error {

@@ -1,5 +1,5 @@
 fn make<@a>(value:i32~a)->impl FnOnce()->i32~{
- return move()=>give value
+ return move()=>value
 }
 fn main()->i32{
  var value=20

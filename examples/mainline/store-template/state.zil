@@ -1,18 +1,18 @@
 import portable
 import store_helpers
 
-resource Mark { code: i32 }
-impl Drop for Mark { fn drop(self: Self) { portable.emit(.code) } }
+struct Mark { code: i32 }
+impl Drop for Mark { fn drop(self~) { portable.emit(self.code) } }
 
-pub package Pair<T,F> {
-    manages marker: Mark
+pub struct Pair<T,F> {
+    marker: Mark
     first: F
     second: F
     tag: T
 }
 
-package Item<T,F> {
-    manages marker: Mark
+struct Item<T,F> {
+    marker: Mark
     callback: F
     tag: T
 }
@@ -38,7 +38,7 @@ pub fn drive<T: Copy, G: FnMut([u8]~) -> i32>(
     pair: Pair<T,G>, values: [u8]~, count: i32
 ) -> (i32, T)!void {
     let tag = pair.tag
-    let items: Store<Item<T,G>> = store_helpers.empty()
+    let items: Vec<Item<T,G>> = store_helpers.empty()
     var initial_capacity: i64 = 2
     if count == 6 { initial_capacity = 1 }
     if !store_helpers.reserve(items, initial_capacity) { return (1, tag) }
@@ -60,16 +60,16 @@ pub fn drive<T: Copy, G: FnMut([u8]~) -> i32>(
             continue
         }
         if at == 4 { break }
-        let a = store_at_mut(items, 0)
+        let a = items.at_mut(0)
         let first = invoke(a.callback~, values, completed * 2 + 1)
         if first != 0 { return (first, tag) }
-        let b = store_at_mut(items, 1)
+        let b = items.at_mut(1)
         let second = invoke(b.callback~, values, completed * 2 + 1)
         if second != 0 { return (second, tag) }
-        let reverse_b = store_at_mut(items, 1)
+        let reverse_b = items.at_mut(1)
         let third = invoke(reverse_b.callback~, values, completed * 2 + 2)
         if third != 0 { return (third, tag) }
-        let reverse_a = store_at_mut(items, 0)
+        let reverse_a = items.at_mut(0)
         let fourth = invoke(reverse_a.callback~, values, completed * 2 + 2)
         if fourth != 0 { return (fourth, tag) }
         completed += 1

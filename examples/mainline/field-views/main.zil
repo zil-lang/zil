@@ -5,17 +5,17 @@ import collection
 extern "C" fn getchar() -> i32;
 fn input() -> i32 { unsafe { return getchar() - 48 } }
 
-package Batch { manages items: Store<model.Item>; manages bytes: ByteBuffer }
-package State<F> {
-    manages items: Store<model.Item>
+struct Batch { items: Vec<model.Item>; bytes: Vec<u8> }
+struct State<F> {
+    items: Vec<model.Item>
     callback: F
     hits: i32
-    manages bytes: ByteBuffer
+    bytes: Vec<u8>
 }
-fn batch() -> Batch => Batch { items: collection.empty(), bytes: bytes_new() }
+fn batch() -> Batch => Batch { items: collection.empty(), bytes: Vec.new() }
 fn pack<F: FnMut() -> i32>(callback: F) -> State<F> {
     let prepared = batch()
-    return State::<F> { items: give prepared.items, callback: callback, hits: 0, bytes: give prepared.bytes }
+    return State::<F> { items: prepared.items, callback: callback, hits: 0, bytes: prepared.bytes }
 }
 
 fn main() -> i32 {
@@ -29,14 +29,14 @@ fn main() -> i32 {
         collection.append(current.items, 66 + i)
         i += 1
     }
-    let selected = store_at(current.items, i64(count - 1))
+    let selected = current.items.at(i64(count - 1))
     current.hits = selected.code
     current.hits += callback()
     current.hits += callback()
-    if !bytes_reserve(current.bytes, 4) { return callback() + 19 }
-    bytes_push(current.bytes, 9u8)
-    let bytes = bytes_view(current.bytes)
-    let child = store_at(current.items, i64(count - 1))
+    if !current.bytes.reserve(4) { return callback() + 19 }
+    current.bytes.push(9u8)
+    let bytes = current.bytes.as_slice()
+    let child = current.items.at(i64(count - 1))
     current.hits += callback()
     let total = current.hits + child.code + i32(bytes.len())
     return total - (2 * (65 + count) + 7)

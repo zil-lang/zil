@@ -2,44 +2,44 @@ import portable
 import model
 import collections
 
-pub package NodeSet { manages items: Store<model.Node>; pub ready: bool }
-pub package SubscriptionSet { manages items: Store<model.Subscription>; pub ready: bool }
+pub struct NodeSet { items: Vec<model.Node>; pub ready: bool }
+pub struct SubscriptionSet { items: Vec<model.Subscription>; pub ready: bool }
 // Both children own their complete Store. Field order is the shutdown order.
-pub package Session {
+pub struct Session {
     pub subscriptions: SubscriptionSet
     pub nodes: NodeSet
     pub ready: bool
 }
 
 fn nodes(count: i32) -> NodeSet {
-    let items: Store<model.Node> = store_new()
+    let items: Vec<model.Node> = Vec.new()
     if count > 0 && !collections.reserve(items, i64(count)) {
         portable.emit(70)
-        return NodeSet { items: give items, ready: false }
+        return NodeSet { items: items, ready: false }
     }
     var index = 0
     while index < count {
         let value = model.node(index)
-        if !value.ready { return NodeSet { items: give items, ready: false } }
+        if !value.ready { return NodeSet { items: items, ready: false } }
         collections.push(items, value)
         index += 1
     }
-    return NodeSet { items: give items, ready: true }
+    return NodeSet { items: items, ready: true }
 }
 fn subscriptions(count: i32, start: i32) -> SubscriptionSet {
-    let items: Store<model.Subscription> = store_new()
+    let items: Vec<model.Subscription> = Vec.new()
     if count > 0 && !collections.reserve(items, i64(count)) {
         portable.emit(70)
-        return SubscriptionSet { items: give items, ready: false }
+        return SubscriptionSet { items: items, ready: false }
     }
     var index = 0
     while index < count {
         let value = model.subscription(index, start)
-        if !value.ready { return SubscriptionSet { items: give items, ready: false } }
+        if !value.ready { return SubscriptionSet { items: items, ready: false } }
         collections.push(items, value)
         index += 1
     }
-    return SubscriptionSet { items: give items, ready: true }
+    return SubscriptionSet { items: items, ready: true }
 }
 pub fn create(count: i32) -> Session {
     let prepared_nodes = nodes(count)
@@ -60,13 +60,13 @@ pub fn checked(owned: Session, count: i32, start: i32) -> Session {
     var current = owned
     let node_set = current.nodes
     let subscription_set = current.subscriptions
-    if store_len(node_set.items) != i64(count) || store_len(subscription_set.items) != i64(count) {
+    if node_set.items.len() != i64(count) || subscription_set.items.len() != i64(count) {
         portable.emit(33)
         current.ready = false
     }
     var index: i64 = 0
-    while index < store_len(node_set.items) {
-        let view = store_at(node_set.items, index)
+    while index < node_set.items.len() {
+        let view = node_set.items.at(index)
         if view.id != i32(index) || !view.ready {
             portable.emit(33)
             current.ready = false
@@ -74,8 +74,8 @@ pub fn checked(owned: Session, count: i32, start: i32) -> Session {
         index += 1
     }
     index = 0
-    while index < store_len(subscription_set.items) {
-        let view = store_at(subscription_set.items, index)
+    while index < subscription_set.items.len() {
+        let view = subscription_set.items.at(index)
         if view.id != i32(index) || !view.ready || view.start != start {
             portable.emit(33)
             current.ready = false

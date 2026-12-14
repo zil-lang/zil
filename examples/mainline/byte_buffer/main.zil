@@ -9,7 +9,7 @@ fn main() -> i32 {
         if !buffer.append(input, u8(code)) { return 2 }
         code = io.read_byte()
     }
-    let ready = buffer.relay(give input)
+    let ready = buffer.relay(input)
     sequence.uppercase(sequence.tail_mut(buffer.view_mut(ready), 0))
     let output = sequence.tail(buffer.view(ready), 0)
     var index: i64 = 0

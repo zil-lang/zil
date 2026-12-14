@@ -150,24 +150,6 @@ impl Printer {
             self.push(" ");
             self.with_contract(contract);
         }
-        if !f.contract.is_empty() {
-            self.push(" contract { ");
-            for (i, c) in f.contract.iter().enumerate() {
-                if i > 0 {
-                    self.push("; ");
-                }
-                self.push(&c.name);
-                self.push("(");
-                for (j, t) in c.terms.iter().enumerate() {
-                    if j > 0 {
-                        self.push(", ");
-                    }
-                    self.contract_term(t);
-                }
-                self.push(")");
-            }
-            self.push(" }");
-        }
         match &f.body {
             FunctionBody::Block(b) => {
                 self.push(" ");
@@ -178,27 +160,6 @@ impl Printer {
                 self.expr(e);
             }
             FunctionBody::Declaration => self.push(";"),
-        }
-    }
-
-    fn contract_term(&mut self, t: &ContractTerm) {
-        self.push(&t.path.join("."));
-        if !t.type_args.is_empty() {
-            self.generic_args(&t.type_args);
-        }
-        if !t.arguments.is_empty() {
-            self.push("(");
-            for (i, a) in t.arguments.iter().enumerate() {
-                if i > 0 {
-                    self.push(", ");
-                }
-                self.contract_term(a);
-            }
-            self.push(")");
-        } else if let Some(idx) = &t.index {
-            self.push("[");
-            self.contract_term(idx);
-            self.push("]");
         }
     }
 
@@ -259,9 +220,6 @@ impl Printer {
 
     fn param(&mut self, p: &Param) {
         self.attributes(&p.attributes, true);
-        if p.give {
-            self.push("give ");
-        }
         self.push(&p.name);
         self.push(": ");
         self.ty(&p.ty);
@@ -339,8 +297,6 @@ impl Printer {
     fn aggregate(&mut self, a: &Aggregate) {
         match a.kind {
             AggregateKind::Struct => self.push("struct "),
-            AggregateKind::Resource => self.push("resource "),
-            AggregateKind::Package => self.push("package "),
         }
         if a.scope_addr.is_some() {
             self.push(surface(NodeForm::ScopeParam));
@@ -375,9 +331,6 @@ impl Printer {
         if f.public {
             self.push("pub ");
         }
-        if f.manages {
-            self.push("manages ");
-        }
         self.push(&f.name);
         self.push(": ");
         self.ty(&f.ty);
@@ -405,9 +358,6 @@ impl Printer {
                     for (i, f) in fields.iter().enumerate() {
                         if i > 0 {
                             self.push(", ");
-                        }
-                        if f.manages {
-                            self.push("manages ");
                         }
                         self.ty(&f.ty);
                     }
@@ -1227,7 +1177,6 @@ impl Printer {
                 | ExprKind::Pipeline { .. }
                 | ExprKind::Not { .. }
                 | ExprKind::Neg { .. }
-                | ExprKind::Give { .. }
                 | ExprKind::Closure { .. }
                 | ExprKind::Go { .. }
                 | ExprKind::Return(_)
@@ -1288,10 +1237,6 @@ impl Printer {
             ExprKind::Neg { expr } => {
                 self.push(surface(NodeForm::Neg));
                 self.expr_with_postfix_base(expr);
-            }
-            ExprKind::Give { expr } => {
-                self.push("give ");
-                self.expr(expr);
             }
             ExprKind::Borrow { expr, unique } => {
                 self.expr_with_postfix_base(expr);
@@ -1840,12 +1785,6 @@ fn strip_fn(f: &mut Function, z: Span) {
     for w in &mut f.where_clause {
         strip_bound(w, z);
     }
-    for c in &mut f.contract {
-        c.span = z;
-        for t in &mut c.terms {
-            strip_contract_term(t, z);
-        }
-    }
     if let Some(c) = &mut f.with_contract {
         strip_with_contract(c, z);
     }
@@ -1853,19 +1792,6 @@ fn strip_fn(f: &mut Function, z: Span) {
         FunctionBody::Block(b) => strip_block(b, z),
         FunctionBody::Expression(e) => strip_expr(e, z),
         FunctionBody::Declaration => {}
-    }
-}
-
-fn strip_contract_term(t: &mut ContractTerm, z: Span) {
-    t.span = z;
-    for a in &mut t.type_args {
-        strip_generic_arg(a, z);
-    }
-    for a in &mut t.arguments {
-        strip_contract_term(a, z);
-    }
-    if let Some(i) = &mut t.index {
-        strip_contract_term(i, z);
     }
 }
 
@@ -2170,7 +2096,6 @@ fn strip_expr(e: &mut Expr, z: Span) {
         | ExprKind::Place { expr: x, .. }
         | ExprKind::AddrOf { expr: x, .. }
         | ExprKind::Propagate { expr: x }
-        | ExprKind::Give { expr: x }
         | ExprKind::MetaEval(x)
         | ExprKind::MetaSplice(x) => strip_expr(x, z),
         ExprKind::Return(opt) => {

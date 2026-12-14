@@ -1,7 +1,7 @@
 extern "C" fn putchar(value:i32)->i32;
-resource R{code:i32}
-impl Drop for R{fn drop(self:Self){unsafe{putchar(.code)}}}
-package Mixed<@a>{manages owned:R;pointer:i32^a}
+struct R{code:i32}
+impl Drop for R{fn drop(self~) {unsafe{putchar(self.code)}}}
+struct Mixed<@a>{owned:R;pointer:i32^a}
 fn wrap<@a>(pointer:i32^a)->Mixed<@a>{return Mixed::<@a>{owned:R{code:65},pointer:pointer}}
 fn rewrite<@a>(holder:Mixed<@a>~,other:i32^a){holder.pointer=other}
 fn make<@a>(input:Mixed<@a>,other:i32^a)->impl FnMut()->i32{

@@ -1,7 +1,7 @@
 extern "C" fn putchar(code:i32)->i32;
-resource R{code:i32}
-impl Drop for R{fn drop(self:Self){unsafe{putchar(.code)}}}
-package P{manages first:R;manages second:R;n:i32}
+struct R{code:i32}
+impl Drop for R{fn drop(self~) {unsafe{putchar(self.code)}}}
+struct P{first:R;second:R;n:i32}
 fn dispatch<F:FnMut()->void,G:FnMut()->void>(f:F~,g:G~){
     var remaining=2;
     while remaining>0{f();remaining=remaining-1}

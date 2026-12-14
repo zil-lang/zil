@@ -1,19 +1,19 @@
 import common.model as model
-pub package WorkItem {
-    manages ticket:model.Ticket;
-    manages data:ByteBuffer;
+pub struct WorkItem {
+    ticket:model.Ticket;
+    data:Vec<u8>;
     pub code:i32;
 }
 pub fn make_generated(stop:bool)->WorkItem!void {
     let ticket=model.Ticket{code:70};
-    let data=bytes_new();
+    let data=Vec.new();
     if stop { return () }
-    if !bytes_reserve(data,1) || !bytes_push(data,u8(88)) { return () }
-    return WorkItem{ticket:give ticket,data:give data,code:88}
+    if !data.reserve(1) || !data.push(u8(88)) { return () }
+    return WorkItem{ticket:ticket,data:data,code:88}
 }
 pub fn check_generated(item:WorkItem)->i32 {
-    if bytes_len(item.data)!=1 || item.code!=88 { return 9 }
-    let view=bytes_view(item.data);
+    if item.data.len()!=1 || item.code!=88 { return 9 }
+    let view=item.data.as_slice();
     if view[0]!=u8(88) { return 8 }
     return 0
 }

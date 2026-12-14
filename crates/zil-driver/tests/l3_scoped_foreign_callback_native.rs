@@ -287,26 +287,26 @@ fn l3_b3_all_14_negative_controls_rejected() {
         (
             "swapped_roles.zil",
             Phase::Types,
-            "E-FFI-DECLARATION",
-            "scoped_callback_register()",
+            "E-TYPE-MISMATCH",
+            "expected type",
         ),
         (
             "missing_register_role.zil",
             Phase::Types,
             "E-FFI-DECLARATION",
-            "scoped_callback_register()",
+            "direct `extern \"C\"` function",
         ),
         (
             "wrong_register_signature.zil",
             Phase::Types,
-            "E-FFI-DECLARATION",
-            "scoped_callback_register must have signature",
+            "E-TYPE-MISMATCH",
+            "expected type",
         ),
         (
             "ordinary_role_call.zil",
             Phase::Types,
             "E-FFI-DECLARATION",
-            "may only be passed to `c_with_callback`",
+            "direct `extern \"C\"` function",
         ),
         (
             "wrong_body_result.zil",

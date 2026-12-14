@@ -1,19 +1,19 @@
 import model
 pub fn set(count:i32,base:i32)->model.Items!model.Fault{
-    let values:Store<model.Leaf>=store_new()
-    if !store_reserve(values,i64(count)){
-        return model.failure(model.items(give values))
+    var values:Vec<model.Leaf>=Vec.new()
+    if !values.reserve(i64(count)){
+        return model.failure(model.items(values))
     }
     for i in 0..count{
         let mark=model.Mark{code:base+i}
-        let bytes=bytes_new()
-        if !bytes_reserve(bytes,1){
-            return model.failure(model.items(give values))
+        var bytes:Vec<u8>=Vec.new()
+        if !bytes.reserve(1){
+            return model.failure(model.items(values))
         }
-        bytes_push(bytes,7u8)
-        store_push(values,model.leaf(give mark,give bytes))
+        bytes.push(7u8)
+        values.push(model.leaf(mark,bytes))
     }
-    return model.items(give values)
+    return model.items(values)
 }
 pub fn session(count:i32,fail:bool,left:i32,right:i32)->model.Session!model.Fault{
     let subscriptions=set(count,left)!

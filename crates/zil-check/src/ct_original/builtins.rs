@@ -44,9 +44,6 @@ impl Checker<'_, '_, '_> {
                 "address" => Some(("Address", 1)),
                 "address_mut" => Some(("AddressMut", 1)),
                 "slice" => Some(("Slice", 1)),
-                "managed" => Some(("Managed", 1)),
-                "desc" => Some(("Desc", 1)),
-                "store" => Some(("Store", 1)),
                 "error_union" => Some(("ErrorUnion", 2)),
                 _ => None,
             };

@@ -141,8 +141,6 @@ fn stdlib_consumers_execute_natively_on_dual_backends() {
         ("string", "string.zil"),
         ("string_scalar_index", "string_scalar_index.zil"),
         ("string_unicode", "string_unicode.zil"),
-        ("store", "store.zil"),
-        ("store_insert", "store-insert.zil"),
         ("collections", "collections.zil"),
         ("i64_hash_map", "i64_hash_map.zil"),
         ("i64_hash_set", "i64_hash_set.zil"),
@@ -286,14 +284,13 @@ fn main() -> i32 {
 fn out_of_repo_embedded_stdlib_and_hijack_protection() {
     let dir = temp_dir("embedded-and-hijack");
 
-    // 1. Out-of-repo compilation importing `std.utf8`, `std.string`, and `std.store`.
+    // 1. Out-of-repo compilation importing `std.utf8` and `std.string`, plus built-in `Vec`.
     let out_of_repo = write_source(
         &dir,
         "out_of_repo_main.zil",
         r#"
 import std.utf8
 import std.string
-import std.store
 
 fn main() -> i32!string.Error {
     let bytes = [65u8, 66u8, 67u8]
@@ -303,11 +300,11 @@ fn main() -> i32!string.Error {
     let s = string.from_utf8("hello", 32)!
     if string.byte_len(s^) != 5 { return 2 }
 
-    let st: Store<i64> = store_new()
-    if !store_reserve(st, 4) { return 3 }
-    store_push(st, 10)
-    store_push(st, 20)
-    if store.len(st) != 2 { return 4 }
+    var st: Vec<i64> = Vec.new()
+    if !st.reserve(4) { return 3 }
+    st.push(10)
+    st.push(20)
+    if st.len() != 2 { return 4 }
     return 0
 }
 "#,

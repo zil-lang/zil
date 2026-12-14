@@ -166,27 +166,32 @@ fn safety_negatives_reject_at_exact_phase_and_code_through_full_driver() {
         ..CompileOptions::default()
     };
 
-    // 1. Historical unbounded SyncDrop cleanup fixtures -> Phase::Types, E-ORIGINAL-CLEANUP
-    for entry in ["main.zil", "field_exit.zil"] {
-        let path = root
-            .join("tests/fixtures/state-store-without-sync-drop")
-            .join(entry);
-        let report = session.compile_path(&path, &check_opts);
-        assert_eq!(report.status, ResultCategory::SafeReject);
-        assert_eq!(report.phase, Phase::Types);
-        assert_eq!(report.verification_runs, 0);
-        assert!(
-            report.diagnostics.iter().any(|d| {
-                d.code == "E-ORIGINAL-CLEANUP"
-                    && d.message.contains("SyncDrop")
-                    && d.notes
-                        .iter()
-                        .any(|n| n.contains("original scope cleanup binding \"callback\""))
-            }),
-            "{entry}: unexpected diagnostics {:?}",
-            report.diagnostics
-        );
-    }
+    // 1. Generic `?Linear` implicit drop rejection -> SafeReject
+    let lin_dir = temp_dir("safety-neg-linear");
+    let lin_neg = lin_dir.join("linear_drop.zil");
+    std::fs::write(
+        &lin_neg,
+        r#"
+struct Lin { id: i32 }
+impl Linear for Lin { fn abandon(self) {} }
+fn drop_linear<T: ?Linear>(x: T) {
+    let _ = x
+}
+fn main() -> i32 {
+    drop_linear(Lin { id: 1 })
+    return 0
+}
+"#,
+    )
+    .expect("write linear_drop.zil");
+    let report = session.compile_path(&lin_neg, &check_opts);
+    assert_eq!(
+        report.status,
+        ResultCategory::SafeReject,
+        "expected SafeReject for dropping ?Linear generic, got {:?}",
+        report.diagnostics
+    );
+    let _ = std::fs::remove_dir_all(&lin_dir);
 
     // 2. Rigid-life closure mismatch -> Phase::Types, E-TYPE-MISMATCH (0 false admits)
     let rigid = root.join("tests/fixtures/call-regions/negative-closure-rigid-life.zil");
@@ -252,10 +257,6 @@ fn stdlib_and_control_programs_execute_natively_on_both_backends_at_o0_and_o2() 
     let dir = temp_dir("stdlib-controls");
     let root = repo_root();
     let cases = [
-        (
-            "std_store_mut",
-            "tests/language-readiness/store-mutation/std-store.zil",
-        ),
         (
             "store_mut_direct",
             "tests/language-readiness/store-mutation/direct.zil",
@@ -597,7 +598,7 @@ void free(void *p) {
         r#"
 fn entry() -> i32!MutexCreateError {
     let cell = mutex_create(42)!
-    var guard = mutex_lock(cell)
+    var guard = mutex_lock(cell^)
     let value = mutex_value(guard~)
     value.* += 1
     return 0
@@ -649,8 +650,8 @@ const BASE: usize = 2
 const LEN: usize = BASE * 2 + 1
 const BONUS: i32 = 10
 
-resource Tag { code: i32 }
-impl Drop for Tag { fn drop(self: Self) { unsafe { putchar(.code) } } }
+struct Tag { code: i32 }
+impl Drop for Tag { fn drop(self~) { unsafe { putchar(self.code) } } }
 
 struct Counter { cur: i32, limit: i32 }
 trait Next { fn next(self: Self~) -> Option<i32>; }
@@ -698,17 +699,17 @@ fn main() -> i32 {
     let full = arr[..]
     if head.len() != 2 || tail.len() != 2 || full.len() != 5 { return 3 }
 
-    // 2. for..in over Managed<OwnedStore<i32>> (non-consuming)
-    let store: Store<i32> = store_new()
-    if !store_reserve(store, 3) { return 4 }
-    store_push(store, 10)
-    store_push(store, 20)
-    store_push(store, BONUS)
+    // 2. for..in over Vec<i32> (non-consuming)
+    var store: Vec<i32> = Vec.new()
+    if !store.reserve(3) { return 4 }
+    store.push(10)
+    store.push(20)
+    store.push(BONUS)
     var store_sum = 0
     for x in store {
         store_sum += x
     }
-    if store_sum != 40 || store_len(store) != 3 { return 7 }
+    if store_sum != 40 || store.len() != 3 { return 7 }
 
     // 3. for..in over custom iterator with .next() -> Option<i32>
     let counter = Counter { cur: 1, limit: 5 }
@@ -885,8 +886,8 @@ fn nested_closures_generic_impl_fn_and_higher_order_task_transport() {
         r#"
 extern "C" fn putchar(value: i32) -> i32;
 
-resource Token { tag: i32 }
-impl Drop for Token { fn drop(self: Self) { unsafe { putchar(.tag) } } }
+struct Token { tag: i32 }
+impl Drop for Token { fn drop(self~) { unsafe { putchar(self.tag) } } }
 
 fn make_box<T>(value: T) -> impl FnOnce() -> T {
     return move () -> T => value
@@ -894,14 +895,14 @@ fn make_box<T>(value: T) -> impl FnOnce() -> T {
 
 fn drop_uninvoked(code: i32) {
     let tok = Token { tag: code }
-    let cb = make_box(give tok)
+    let cb = make_box(tok)
     // cb is never invoked; leaving scope must drop the captured Token once.
     let _ = cb
 }
 
-fn invoke_and_return(code: i32) -> Managed<Token> {
+fn invoke_and_return(code: i32) -> Token {
     let tok = Token { tag: code }
-    let cb = make_box(give tok)
+    let cb = make_box(tok)
     return cb()
 }
 
@@ -1419,20 +1420,20 @@ fn spoof(a: A^) -> i32 {
     return (a.*).v + 999
 }
 
-fn call_read(x: OwnedDyn<dyn Read>) -> i32 {
+fn call_read(x: Box<dyn Read>) -> i32 {
     return x.read()
 }
 
-fn call_other(x: OwnedDyn<dyn Other>) -> i32 {
+fn call_other(x: Box<dyn Other>) -> i32 {
     return x.read()
 }
 
 fn run() -> i32!DynCreateError {
     let a0 = A { v: 1 }
     let _ = spoof(a0^)
-    let ra = owned_dyn::<dyn Read>(A { v: 1 })!
-    let rb = owned_dyn::<dyn Read>(B { v: 2 })!
-    let oa = owned_dyn::<dyn Other>(A { v: 3 })!
+    let ra = box_new::<dyn Read>(A { v: 1 })!
+    let rb = box_new::<dyn Read>(B { v: 2 })!
+    let oa = box_new::<dyn Other>(A { v: 3 })!
     return call_read(ra) + call_read(rb) + call_other(oa) - 36
 }
 
@@ -1624,9 +1625,9 @@ fn main() -> i32 {
             "drop_indirect_yield_in_main.zil",
             r#"
 fn helper() { yield_now() }
-resource Guard { id: i32 }
+struct Guard { id: i32 }
 impl Drop for Guard {
-    fn drop(self: Self) { helper() }
+    fn drop(self~) { helper() }
 }
 fn main() -> i32 {
     let g = Guard { id: 0 }

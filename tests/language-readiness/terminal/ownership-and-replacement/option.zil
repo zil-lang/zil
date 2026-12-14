@@ -1,5 +1,5 @@
-package P { manages data:ByteBuffer; n:i32 }
-fn build()->P? { return Option.Some(P{data:bytes_new(),n:42}) }
+struct P { data:Vec<u8>; n:i32 }
+fn build()->P? { return Option.Some(P{data:Vec.new(),n:42}) }
 fn result()->i32 {
   let first:i32?=Option.Some(20);
   let second:Option<i32>=Option.Some(22);

@@ -265,15 +265,6 @@ pub enum ExprKind {
     },
     /// `seq.len() -> i64`.
     Len(Box<Expr>),
-    /// `give place`: explicit responsibility transfer out of a `Managed` place.
-    Give(Box<Expr>),
-    /// Produce a `Desc<R>` of a `Managed<R>` or `Desc<R>` place.
-    Describe(Box<Expr>),
-    /// Allocate a `Managed<R>` resource from its Copy payload fields.
-    ManagedCreate {
-        args: Vec<Ty>,
-        fields: Vec<Expr>,
-    },
     Unary {
         op: UnOp,
         operand: Box<Expr>,
@@ -446,9 +437,6 @@ pub fn is_place(kind: &ExprKind) -> bool {
         | ExprKind::Select { .. }
         | ExprKind::SliceBorrow { .. }
         | ExprKind::Len(_)
-        | ExprKind::Give(_)
-        | ExprKind::Describe(_)
-        | ExprKind::ManagedCreate { .. }
         | ExprKind::Unary { .. }
         | ExprKind::Binary { .. }
         | ExprKind::Logical { .. }

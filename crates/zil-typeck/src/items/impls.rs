@@ -95,7 +95,7 @@ pub(super) fn collect_impl<'a>(
             && (is_reserved_capability_trait(trait_name)
                 || matches!(
                     trait_name.as_str(),
-                    "Copy" | "SyncDrop" | "ClosedEnvironment" | "ThreadCallable"
+                    "Copy" | "ClosedEnvironment" | "ThreadCallable"
                 ))
         {
             diags.push(diag::error(
@@ -171,12 +171,7 @@ pub(super) fn collect_impl<'a>(
         return;
     }
     let target_adt = match items.modules[mid.0 as usize].names.get(&path[0]) {
-        Some(ItemRef::Adt(adt))
-            if matches!(
-                items.adts[adt.0 as usize].kind,
-                AdtKind::Resource | AdtKind::Record
-            ) =>
-        {
+        Some(ItemRef::Adt(adt)) if items.adts[adt.0 as usize].kind == AdtKind::Record => {
             if !items.adts[adt.0 as usize].generics.is_empty() {
                 diags.push(diag::error(
                     diag::DROP_BINDING,
@@ -250,7 +245,6 @@ pub(super) fn collect_impl<'a>(
     if f.name != "drop"
         || !f.generics.is_empty()
         || !f.where_clause.is_empty()
-        || !f.contract.is_empty()
         || f.params.len() != 1
     {
         diags.push(diag::error(
@@ -281,15 +275,11 @@ pub(super) fn collect_impl<'a>(
             .collect()
     };
     let payload_ty = types.intern_adt(target_adt, Vec::new(), payload_regions);
-    let expected_self = if is_record {
-        types.intern(TyData::Ref {
-            region: None,
-            mutable: true,
-            pointee: payload_ty,
-        })
-    } else {
-        types.intern(TyData::Desc(payload_ty))
-    };
+    let expected_self = types.intern(TyData::Ref {
+        region: None,
+        mutable: true,
+        pointee: payload_ty,
+    });
     let self_subst_ty = if is_record { payload_ty } else { expected_self };
     let bare_scope = items.adts[target_adt.0 as usize]
         .scope_addr
@@ -339,11 +329,7 @@ pub(super) fn collect_impl<'a>(
         }),
         None => types.unit(),
     };
-    if p.name != "self"
-        || p.give
-        || p_ty != expected_self
-        || !matches!(types.data(ret_ty), TyData::Unit)
-    {
+    if p.name != "self" || p_ty != expected_self || !matches!(types.data(ret_ty), TyData::Unit) {
         diags.push(diag::error(
             diag::DROP_SIGNATURE,
             f.span,
@@ -427,7 +413,7 @@ pub(super) fn collect_linear_impl<'a>(
         Some(ItemRef::Adt(adt))
             if matches!(
                 items.adts[adt.0 as usize].kind,
-                AdtKind::Record | AdtKind::Enum | AdtKind::Resource
+                AdtKind::Record | AdtKind::Enum
             ) =>
         {
             if !items.adts[adt.0 as usize].generics.is_empty() {
@@ -490,7 +476,6 @@ pub(super) fn collect_linear_impl<'a>(
     if f.name != "abandon"
         || !f.generics.is_empty()
         || !f.where_clause.is_empty()
-        || !f.contract.is_empty()
         || f.params.len() != 1
     {
         diags.push(diag::error(
@@ -501,11 +486,7 @@ pub(super) fn collect_linear_impl<'a>(
         return;
     }
     let payload_ty = types.intern_adt(target_adt, Vec::new(), Vec::new());
-    let expected_self = if items.adts[target_adt.0 as usize].kind == AdtKind::Resource {
-        types.intern(TyData::Desc(payload_ty))
-    } else {
-        payload_ty
-    };
+    let expected_self = payload_ty;
     let bare_scope = items.adts[target_adt.0 as usize]
         .scope_addr
         .map(|addr| BareScopeDefault {
@@ -589,39 +570,6 @@ pub(super) fn collect_linear_impl<'a>(
 pub(super) fn inherent_target_adt(ty: Ty, types: &Types) -> Option<AdtRef> {
     match types.data(ty) {
         TyData::Adt { adt, .. } => Some(*adt),
-        TyData::Desc(inner) => match types.data(*inner) {
-            TyData::Adt { adt, .. } => Some(*adt),
-            TyData::Unit
-            | TyData::Type
-            | TyData::ConstParam(_)
-            | TyData::ConstU32(_)
-            | TyData::Bool
-            | TyData::Never
-            | TyData::Int(_)
-            | TyData::Float(_)
-            | TyData::Tuple(_)
-            | TyData::Array { .. }
-            | TyData::ArrayConst { .. }
-            | TyData::Slice(_)
-            | TyData::Ref { .. }
-            | TyData::ScopePtr { .. }
-            | TyData::RawPtr { .. }
-            | TyData::Managed(_)
-            | TyData::Desc(_)
-            | TyData::Opaque(_)
-            | TyData::ErrorUnion { .. }
-            | TyData::FnPtr { .. }
-            | TyData::Closure { .. }
-            | TyData::ImplCallable { .. }
-            | TyData::Dyn { .. }
-            | TyData::OwnedDyn { .. }
-            | TyData::Param(_)
-            | TyData::SelfParam
-            | TyData::Assoc { .. }
-            | TyData::Var(_)
-            | TyData::Union(_)
-            | TyData::Error => None,
-        },
         TyData::Unit
         | TyData::Type
         | TyData::ConstParam(_)
@@ -638,14 +586,13 @@ pub(super) fn inherent_target_adt(ty: Ty, types: &Types) -> Option<AdtRef> {
         | TyData::Ref { .. }
         | TyData::ScopePtr { .. }
         | TyData::RawPtr { .. }
-        | TyData::Managed(_)
         | TyData::Opaque(_)
         | TyData::ErrorUnion { .. }
         | TyData::FnPtr { .. }
         | TyData::Closure { .. }
         | TyData::ImplCallable { .. }
         | TyData::Dyn { .. }
-        | TyData::OwnedDyn { .. }
+        | TyData::BoxDyn { .. }
         | TyData::Param(_)
         | TyData::SelfParam
         | TyData::Assoc { .. }
@@ -659,7 +606,6 @@ pub(super) fn inherent_targets_overlap(a: Ty, b: Ty, types: &Types) -> bool {
         return true;
     }
     let ua = match *types.data(a) {
-        TyData::Desc(inner) => inner,
         TyData::Unit
         | TyData::Type
         | TyData::ConstParam(_)
@@ -677,14 +623,13 @@ pub(super) fn inherent_targets_overlap(a: Ty, b: Ty, types: &Types) -> bool {
         | TyData::Ref { .. }
         | TyData::ScopePtr { .. }
         | TyData::RawPtr { .. }
-        | TyData::Managed(_)
         | TyData::Opaque(_)
         | TyData::ErrorUnion { .. }
         | TyData::FnPtr { .. }
         | TyData::Closure { .. }
         | TyData::ImplCallable { .. }
         | TyData::Dyn { .. }
-        | TyData::OwnedDyn { .. }
+        | TyData::BoxDyn { .. }
         | TyData::Param(_)
         | TyData::SelfParam
         | TyData::Assoc { .. }
@@ -692,7 +637,6 @@ pub(super) fn inherent_targets_overlap(a: Ty, b: Ty, types: &Types) -> bool {
         | TyData::Error => a,
     };
     let ub = match *types.data(b) {
-        TyData::Desc(inner) => inner,
         TyData::Unit
         | TyData::Type
         | TyData::ConstParam(_)
@@ -710,14 +654,13 @@ pub(super) fn inherent_targets_overlap(a: Ty, b: Ty, types: &Types) -> bool {
         | TyData::Ref { .. }
         | TyData::ScopePtr { .. }
         | TyData::RawPtr { .. }
-        | TyData::Managed(_)
         | TyData::Opaque(_)
         | TyData::ErrorUnion { .. }
         | TyData::FnPtr { .. }
         | TyData::Closure { .. }
         | TyData::ImplCallable { .. }
         | TyData::Dyn { .. }
-        | TyData::OwnedDyn { .. }
+        | TyData::BoxDyn { .. }
         | TyData::Param(_)
         | TyData::SelfParam
         | TyData::Assoc { .. }
@@ -754,7 +697,6 @@ pub(super) fn inherent_targets_overlap(a: Ty, b: Ty, types: &Types) -> bool {
 pub(super) fn inherent_target_label(ty: Ty, items: &Items<'_>, types: &Types) -> String {
     match types.data(ty) {
         TyData::Adt { adt, .. } => items.adts[adt.0 as usize].name.clone(),
-        TyData::Desc(inner) => inherent_target_label(*inner, items, types),
         TyData::Int(it) => format!("{it:?}").to_lowercase(),
         TyData::Float(ft) => format!("{ft:?}").to_lowercase(),
         TyData::Bool => "bool".to_string(),
@@ -770,14 +712,13 @@ pub(super) fn inherent_target_label(ty: Ty, items: &Items<'_>, types: &Types) ->
         | TyData::Ref { .. }
         | TyData::RawPtr { .. }
         | TyData::ScopePtr { .. }
-        | TyData::Managed(_)
         | TyData::Opaque(_)
         | TyData::ErrorUnion { .. }
         | TyData::FnPtr { .. }
         | TyData::Closure { .. }
         | TyData::ImplCallable { .. }
         | TyData::Dyn { .. }
-        | TyData::OwnedDyn { .. }
+        | TyData::BoxDyn { .. }
         | TyData::Param(_)
         | TyData::SelfParam
         | TyData::Assoc { .. }
@@ -829,10 +770,6 @@ pub(super) fn collect_inherent_impl<'a>(
                         if let ast::TypeKind::Named { path, args } = &b.kind {
                             if args.is_empty() && path == &["Copy"] {
                                 impl_generics[g_idx].copy = true;
-                            } else if args.is_empty() && path == &["StoreElement"] {
-                                impl_generics[g_idx].store_element = true;
-                            } else if args.is_empty() && path == &["SyncDrop"] {
-                                impl_generics[g_idx].sync_drop = true;
                             } else if args.is_empty()
                                 && let [s] = path.as_slice()
                                 && let Some(repl) = legacy_trait_replacement(s)
@@ -931,12 +868,7 @@ pub(super) fn collect_inherent_impl<'a>(
     });
     match types.data(target) {
         TyData::Error => return,
-        TyData::Adt { .. }
-        | TyData::Desc(_)
-        | TyData::Int(_)
-        | TyData::Float(_)
-        | TyData::Bool
-        | TyData::Unit => {}
+        TyData::Adt { .. } | TyData::Int(_) | TyData::Float(_) | TyData::Bool | TyData::Unit => {}
         TyData::Type
         | TyData::ConstParam(_)
         | TyData::ConstU32(_)
@@ -948,14 +880,13 @@ pub(super) fn collect_inherent_impl<'a>(
         | TyData::Ref { .. }
         | TyData::ScopePtr { .. }
         | TyData::RawPtr { .. }
-        | TyData::Managed(_)
         | TyData::Opaque(_)
         | TyData::ErrorUnion { .. }
         | TyData::FnPtr { .. }
         | TyData::Closure { .. }
         | TyData::ImplCallable { .. }
         | TyData::Dyn { .. }
-        | TyData::OwnedDyn { .. }
+        | TyData::BoxDyn { .. }
         | TyData::Param(_)
         | TyData::SelfParam
         | TyData::Assoc { .. }
@@ -1026,39 +957,6 @@ pub(super) fn collect_inherent_impl<'a>(
                         ),
                     ));
                     continue;
-                }
-                let mut result_mode = ResultMode::Default;
-                for c in &f.contract {
-                    if c.name == "result" {
-                        for term in &c.terms {
-                            let next = match term.path.as_slice() {
-                                [s] if s == "create" && term.arguments.is_empty() => {
-                                    Some(ResultMode::Create)
-                                }
-                                [s] if s == "give" && term.arguments.is_empty() => {
-                                    Some(ResultMode::Give)
-                                }
-                                _ => None,
-                            };
-                            match next {
-                                Some(m)
-                                    if result_mode == ResultMode::Default || result_mode == m =>
-                                {
-                                    result_mode = m;
-                                }
-                                Some(_) => diags.push(diag::error(
-                                    diag::RESOURCE_RESULT_MODE,
-                                    term.span,
-                                    "`result(create)` and `result(give)` are mutually exclusive",
-                                )),
-                                None => {
-                                    diags.push(diag::unsupported("function contracts", term.span));
-                                }
-                            }
-                        }
-                    } else {
-                        diags.push(diag::unsupported("function contracts", f.span));
-                    }
                 }
                 let (method_generics, method_lifetimes) = type_generics(
                     mid,
@@ -1172,21 +1070,7 @@ pub(super) fn collect_inherent_impl<'a>(
                     }),
                     None => types.unit(),
                 };
-                let result = match result_mode {
-                    ResultMode::Default => raw_result,
-                    ResultMode::Create | ResultMode::Give => {
-                        if let Some(m) = promote_carrier_or_error_ok(raw_result, types) {
-                            m
-                        } else {
-                            diags.push(diag::error(
-                                diag::RESOURCE_RESULT_MODE,
-                                f.span,
-                                "`result(create)`/`result(give)` requires a managed resource or `E!Managed` return type",
-                            ));
-                            types.error()
-                        }
-                    }
-                };
+                let result = raw_result;
                 let has_self = params.first().is_some_and(|p| p.name == "self");
                 let mut state_contracts = Vec::new();
                 resolve_with_contract(

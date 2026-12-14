@@ -574,11 +574,22 @@ mod tests {
         );
     }
     #[test]
-    fn finite_contract_dsl_accepts_give_and_paths() {
+    fn with_contracts_accept_and_retired_contract_and_give_reject() {
         ok(
-            "pub fn pick(a: Ref<Node>, b: Ref<Node>, first: bool) -> Ref<Node>\ncontract {\nresult(from(a, b));\nprovides(manage(result));\n} { return if first { a } else { b } }\nfn transfer(give x: Owned) -> Owned contract { result(give); effects(cleanup(Owned)) } { return give x }",
+            "pub fn touch<@p>(x: Node@p) -> i32 with @p{x^}, sync { return x.val }\nfn transfer(x: Owned) -> Owned { return x }",
         );
-        rejected("fn f() contract { result(1 + 2) } {}", "E-PARSE-IDENTIFIER");
+        rejected(
+            "fn f() contract { result(give) } {}",
+            "E-PARSE-RETIRED-CONTRACT",
+        );
+        rejected(
+            "fn f(give x: Owned) -> Owned { return x }",
+            "E-PARSE-RETIRED-GIVE",
+        );
+        rejected(
+            "fn f(x: Owned) -> Owned { return give x }",
+            "E-PARSE-RETIRED-GIVE",
+        );
     }
     #[test]
     fn syntax_islands_preserve_trivia_inside_each_delimiter() {

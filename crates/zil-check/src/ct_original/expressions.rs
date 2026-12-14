@@ -528,10 +528,7 @@ impl Checker<'_, '_, '_> {
             if let Some(scalar) = scalar(&path[0]) {
                 return Ok(Value::type_value(Ty::Scalar(scalar)));
             }
-            if matches!(
-                path[0].as_str(),
-                "ByteBuffer" | "ForeignHandle" | "CWideString"
-            ) {
+            if matches!(path[0].as_str(), "ForeignHandle" | "CWideString") {
                 return Ok(Value::type_value(self.named_type(
                     env,
                     path,

@@ -1,19 +1,19 @@
-enum Choice { Value(Store<u64>) }
-fn make(n:u64)->Store<u64> contract{result(create)} {
-    let values:Store<u64>=store_new()
-    store_reserve(values,1)
-    store_push(values,n)
-    return give values
+enum Choice { Value(Vec<u64>) }
+fn make(n:u64)->Vec<u64> {
+    let values:Vec<u64>=Vec.new()
+    values.reserve(1)
+    values.push(n)
+    return values
 }
-fn make_error()->i32!Store<u64> { return make(18446744073709551614u64) }
-fn relay_error(value:i32!Store<u64>)->i32!Store<u64> { return value }
+fn make_error()->i32!Vec<u64> { return make(18446744073709551614u64) }
+fn relay_error(value:i32!Vec<u64>)->i32!Vec<u64> { return value }
 
 fn tuple_reader()->impl Fn()->u64 {
     let pair=(make(18446744073709551610u64),7)
     return move()=>{
         let (values^,tag)=pair
         if tag!=7 { return 1u64 }
-        return store_at(values,0).*
+        return values.at(0).*
     }
 }
 fn enum_mutator()->impl FnMut()->u64 {
@@ -21,7 +21,7 @@ fn enum_mutator()->impl FnMut()->u64 {
     return move()=>{
         let previous=choice
         choice=Choice.Value(make(18446744073709551612u64))
-        match previous { Choice.Value(values)=>{return store_at(values,0).*} }
+        match previous { Choice.Value(values)=>{return values.at(0).*} }
     }
 }
 fn error_consumer()->impl FnOnce()->u64 {
@@ -30,7 +30,7 @@ fn error_consumer()->impl FnOnce()->u64 {
         let previous=relay_error(outcome)
         match previous {
             .ok(_)=>{return 2u64},
-            .err(values)=>{return store_at(values,0).*}
+            .err(values)=>{return values.at(0).*}
         }
     }
 }

@@ -1,4 +1,4 @@
-package P { manages data:ByteBuffer; n:i32 }
+struct P { data:Vec<u8>; n:i32 }
 enum E { Pair(i32,i32), None }
 enum Single { Data(i32) }
 fn inspect(value:Option<P>^)->i32 {
@@ -22,7 +22,7 @@ fn result()->i32 {
   if first.*!=42 {return 1}
   var pair=E.Pair(20,22);
   if mutate(pair~)!=42 {return 2}
-  let owner:P?=Option.Some(P{data:bytes_new(),n:42});
+  let owner:P?=Option.Some(P{data:Vec.new(),n:42});
   if inspect(owner^)!=42 {return 3}
   var single=Single.Data(42);
   let payload=selected(single^);

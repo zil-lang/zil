@@ -20,14 +20,12 @@ pub struct ProtoHandleInfo {
     pub is_direct_enum: bool,
 }
 
-/// Classifies whether `ty` (through up to 4 layers of `&`, `&mut`, `Managed`,
-/// or `Desc`) is a built-in or user-defined finite-state protocol handle.
+/// Classifies whether `ty` (through up to 4 layers of `^` or `~`) is a
+/// built-in or user-defined finite-state protocol handle.
 pub fn proto_handle_info(tys: &TyTable, mut ty: TyId) -> Option<ProtoHandleInfo> {
     for _ in 0..4 {
         match tys.get(ty) {
-            Some(
-                TyKind::Ref { pointee, .. } | TyKind::Managed(pointee) | TyKind::Desc(pointee),
-            ) => ty = *pointee,
+            Some(TyKind::Ref { pointee, .. }) => ty = *pointee,
             Some(TyKind::Adt { adt, .. }) => {
                 let def = tys.get_adt(*adt)?;
                 if def.kind == AdtKind::Enum && !def.variants.is_empty() && def.variants.len() <= 64
@@ -73,7 +71,7 @@ pub fn proto_handle_info(tys: &TyTable, mut ty: TyId) -> Option<ProtoHandleInfo>
                 | TyKind::FnPtr { .. }
                 | TyKind::Closure { .. }
                 | TyKind::Dyn { .. }
-                | TyKind::OwnedDyn { .. }
+                | TyKind::BoxDyn { .. }
                 | TyKind::Opaque(_)
                 | TyKind::Param(_),
             )
@@ -243,16 +241,14 @@ impl HandleProtocolSlot {
     }
 }
 
-/// Classifies whether `ty` (through up to 4 layers of `&`, `&mut`, `Managed`,
-/// or `Desc`) is an `OwnedStore<E>` whose element type `E` is a finite-state
-/// protocol handle, returning `E`'s [`ProtoHandleInfo`].
-pub fn store_element_proto_info(tys: &TyTable, mut ty: TyId) -> Option<ProtoHandleInfo> {
+/// Classifies whether `ty` (through up to 4 layers of `^` or `~`) is a
+/// `Vec<E>` whose element type `E` is a finite-state protocol handle,
+/// returning `E`'s [`ProtoHandleInfo`].
+pub fn vec_element_proto_info(tys: &TyTable, mut ty: TyId) -> Option<ProtoHandleInfo> {
     for _ in 0..4 {
         match tys.get(ty) {
-            Some(
-                TyKind::Ref { pointee, .. } | TyKind::Managed(pointee) | TyKind::Desc(pointee),
-            ) => ty = *pointee,
-            Some(TyKind::Opaque(OpaqueTy::OwnedStore { element })) => {
+            Some(TyKind::Ref { pointee, .. }) => ty = *pointee,
+            Some(TyKind::Opaque(OpaqueTy::Vec { element })) => {
                 return proto_handle_info(tys, *element);
             }
             Some(_) | None => return None,
@@ -261,21 +257,21 @@ pub fn store_element_proto_info(tys: &TyTable, mut ty: TyId) -> Option<ProtoHand
     None
 }
 
-/// Abstract protocol-state summary for elements stored inside an `OwnedStore<E>`.
+/// Abstract protocol-state summary for elements stored inside a `Vec<E>`.
 ///
-/// Distinguishes a statically empty store (`may_be_non_empty == false`, e.g. right
-/// after `StoreNew`) from a potentially populated store, and fails closed when
-/// popping from an empty store so an empty bitmask can never vacuously satisfy a
-/// protocol precondition or `Closed` check.
+/// Distinguishes a statically empty container (`may_be_non_empty == false`, e.g.
+/// right after `Vec.new`) from a potentially populated one, and fails closed when
+/// popping from an empty container so an empty bitmask can never vacuously satisfy
+/// a protocol precondition or `Closed` check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StoreProtocolSummary {
+pub struct VecProtocolSummary {
     /// Joined protocol state, history `H`, and retirement status across stored elements.
     pub elements: HandleProtocolSlot,
     /// `false` iff the store is proved empty on all reaching paths.
     pub may_be_non_empty: bool,
 }
 
-impl StoreProtocolSummary {
+impl VecProtocolSummary {
     /// Freshly constructed empty store (`StoreNew`).
     pub const fn empty_store() -> Self {
         Self {
@@ -420,8 +416,8 @@ mod tests {
     }
 
     #[test]
-    fn store_summary_distinguishes_empty_from_populated_and_fails_closed() {
-        let mut s = StoreProtocolSummary::empty_store();
+    fn vec_summary_distinguishes_empty_from_populated_and_fails_closed() {
+        let mut s = VecProtocolSummary::empty_store();
         assert!(!s.may_be_non_empty);
         // Popping from a proved-empty store must NEVER return ProtocolStateSet(0)
         // which would vacuously satisfy `is_subset_of(CLOSED)`.
@@ -435,19 +431,19 @@ mod tests {
         assert_eq!(s.element_slot(3).states, OPEN);
 
         // Joining with an empty branch keeps Open; joining with a Closed push widens to Open|Closed.
-        let empty_branch = StoreProtocolSummary::empty_store();
+        let empty_branch = VecProtocolSummary::empty_store();
         assert!(!s.join(&empty_branch));
         assert_eq!(s.element_slot(3).states, OPEN);
 
-        let mut other = StoreProtocolSummary::empty_store();
+        let mut other = VecProtocolSummary::empty_store();
         other.on_push_success(HandleProtocolSlot::fresh(CLOSED));
         assert!(s.join(&other));
         assert_eq!(s.element_slot(3).states, OPEN.union(CLOSED));
     }
 
     #[test]
-    fn store_summary_records_borrowed_mutation_without_spurious_rollback() {
-        let mut s = StoreProtocolSummary::empty_store();
+    fn vec_summary_records_borrowed_mutation_without_spurious_rollback() {
+        let mut s = VecProtocolSummary::empty_store();
         s.on_push_success(HandleProtocolSlot::fresh(OPEN));
         let mut borrowed = s.element_slot(3);
         borrowed.transition(CLOSED);

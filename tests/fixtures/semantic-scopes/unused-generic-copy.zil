@@ -1,4 +1,4 @@
-fn duplicate<T:Value>(value:T)->(T,T) {
+fn duplicate<T>(value:T)->(T,T) {
     return (value,value)
 }
 

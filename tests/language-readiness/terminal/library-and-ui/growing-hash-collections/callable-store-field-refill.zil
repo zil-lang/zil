@@ -1,18 +1,18 @@
-package Holder<T:StoreElement> { manages items:Store<T> }
-fn refill<T:Copy+StoreElement,E:Fn()->i64>(holder:Holder<T>~,value:T,observe:E^)->bool {
+struct Holder<T> { items:Vec<T> }
+fn refill<T:Copy,E:Fn()->i64>(holder:Holder<T>~,value:T,observe:E^)->bool {
     observe()
-    let next:Store<T>=store_new()
-    if !store_reserve(next,1) {return false}
-    store_push(next,value)
-    holder.items=give next
+    var next:Vec<T>=Vec.new()
+    if !next.reserve(1) {return false}
+    next.push(value)
+    holder.items=next
     return true
 }
 fn main()->i32 {
-    let original:Store<i64>=store_new()
-    if !store_reserve(original,1) {return 1}
-    store_push(original,11)
-    var holder=Holder::<i64>{items:give original}
+    var original:Vec<i64>=Vec.new()
+    if !original.reserve(1) {return 1}
+    original.push(11)
+    var holder=Holder::<i64>{items:original}
     let observe=()=>0
     if !refill(holder~,22,observe^) {return 2}
-    return i32(store_at(holder.items,0).*)-22
+    return i32(holder.items.at(0).*)-22
 }

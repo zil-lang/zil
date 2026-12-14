@@ -1,10 +1,10 @@
 import model;
 
-pub fn forward<T:StoreElement>(give result:Store<T>!model.Error)->Store<T>!model.Error
-contract { result(give) } => result
+pub fn forward<T>(result:Vec<T>!model.Error)->Vec<T>!model.Error
+ => result
 
-pub fn accept<T:StoreElement>(give pending:Store<T>!model.Error)->Store<T>!model.Error
-contract { result(give) } {
+pub fn accept<T>(pending:Vec<T>!model.Error)->Vec<T>!model.Error
+ {
     let moved=pending;
     return forward(moved)
 }

@@ -2,17 +2,17 @@
 import io
 import helpers
 
-resource Model { count: i32; frames: i32; dirty: bool }
-resource Surface { width: i32; height: i32 }
-resource Subscription { active: bool }
-impl Drop for Model { fn drop(self: Self) { io.emit(77) } }
-impl Drop for Surface { fn drop(self: Self) { io.emit(83) } }
-impl Drop for Subscription { fn drop(self: Self) { io.emit(85) } }
+struct Model { count: i32; frames: i32; dirty: bool }
+struct Surface { width: i32; height: i32 }
+struct Subscription { active: bool }
+impl Drop for Model { fn drop(self~) { io.emit(77) } }
+impl Drop for Surface { fn drop(self~) { io.emit(83) } }
+impl Drop for Subscription { fn drop(self~) { io.emit(85) } }
 
-pub package Window {
-    manages model: Model
-    manages surface: Surface
-    manages subscription: Subscription
+pub struct Window {
+    model: Model
+    surface: Surface
+    subscription: Subscription
     identity: i32 = 1
 }
 

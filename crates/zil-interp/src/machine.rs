@@ -212,21 +212,6 @@ pub(crate) struct Machine<'m> {
 
 fn intrinsic_name(op: IntrinsicOp) -> &'static str {
     match op {
-        IntrinsicOp::StoreNew => "intrinsic StoreNew",
-        IntrinsicOp::StoreReserve => "intrinsic StoreReserve",
-        IntrinsicOp::StorePush => "intrinsic StorePush",
-        IntrinsicOp::StorePop => "intrinsic StorePop",
-        IntrinsicOp::StoreLen => "intrinsic StoreLen",
-        IntrinsicOp::StoreCapacity => "intrinsic StoreCapacity",
-        IntrinsicOp::StoreBorrow { .. } => "intrinsic StoreBorrow",
-        IntrinsicOp::ByteBufferNew => "intrinsic ByteBufferNew",
-        IntrinsicOp::ByteBufferReserve => "intrinsic ByteBufferReserve",
-        IntrinsicOp::ByteBufferPush => "intrinsic ByteBufferPush",
-        IntrinsicOp::ByteBufferTruncate => "intrinsic ByteBufferTruncate",
-        IntrinsicOp::ByteBufferLen => "intrinsic ByteBufferLen",
-        IntrinsicOp::ByteBufferCapacity => "intrinsic ByteBufferCapacity",
-        IntrinsicOp::ByteBufferBorrow => "intrinsic ByteBufferBorrow",
-        IntrinsicOp::StoreSliceBorrow { .. } => "intrinsic StoreSliceBorrow",
         IntrinsicOp::MutexCreate => "intrinsic MutexCreate",
         IntrinsicOp::MutexLock => "intrinsic MutexLock",
         IntrinsicOp::MutexValue => "intrinsic MutexValue",
@@ -236,8 +221,7 @@ fn intrinsic_name(op: IntrinsicOp) -> &'static str {
         IntrinsicOp::SyncStore => "intrinsic SyncStore",
         IntrinsicOp::SyncFetchAdd => "intrinsic SyncFetchAdd",
         IntrinsicOp::SyncCompareExchange => "intrinsic SyncCompareExchange",
-        IntrinsicOp::ManagedCreate => "intrinsic ManagedCreate",
-        IntrinsicOp::OwnedDynCreate => "intrinsic OwnedDynCreate",
+        IntrinsicOp::BoxDynCreate => "intrinsic BoxDynCreate",
         IntrinsicOp::ScopedCallback => "intrinsic ScopedCallback",
         IntrinsicOp::SyncLoadOrdered(_) => "intrinsic SyncLoadOrdered",
         IntrinsicOp::SyncStoreOrdered(_) => "intrinsic SyncStoreOrdered",
@@ -479,10 +463,7 @@ impl<'m> Machine<'m> {
                             variant: f.variant.0,
                             field: f.field.0,
                         },
-                        AdtKind::Record | AdtKind::Package => Step::Field(f.field.0),
-                        AdtKind::Resource => {
-                            return Err(self.unsupported("resource payload field"));
-                        }
+                        AdtKind::Record => Step::Field(f.field.0),
                     }
                 }
                 Projection::TupleField(i) => Step::Field(*i),
@@ -535,14 +516,8 @@ impl<'m> Machine<'m> {
                         Some(DerefBase::ScopePtr(_)) => {
                             return Err(self.unsupported("dereference of a scope pointer"));
                         }
-                        Some(DerefBase::Managed) => {
-                            return Err(self.unsupported("dereference of a resource carrier"));
-                        }
-                        Some(DerefBase::Desc) => {
-                            return Err(self.unsupported("dereference of a resource descriptor"));
-                        }
-                        Some(DerefBase::OwnedDyn) => {
-                            return Err(self.unsupported("dereference of an owned dyn"));
+                        Some(DerefBase::BoxDyn) => {
+                            return Err(self.unsupported("dereference of a boxed dyn"));
                         }
                         None => return Err(self.internal("deref without typing")),
                     }
@@ -620,7 +595,6 @@ impl<'m> Machine<'m> {
                 return Err(self.unsupported("raw pointer offset in interpreter"));
             }
             Rvalue::SliceRef { .. } => return Err(self.unsupported("slice reference")),
-            Rvalue::Describe { .. } => return Err(self.unsupported("resource descriptor")),
             Rvalue::Aggregate { kind, operands } => {
                 let variant = match kind {
                     AggregateKind::Tuple
@@ -632,10 +606,7 @@ impl<'m> Machine<'m> {
                             .ok_or_else(|| self.internal("unknown declaration"))?;
                         match def.kind {
                             AdtKind::Enum => Some(variant.0),
-                            AdtKind::Record | AdtKind::Package => None,
-                            AdtKind::Resource => {
-                                return Err(self.unsupported("resource payload construction"));
-                            }
+                            AdtKind::Record => None,
                         }
                     }
                 };
@@ -678,13 +649,11 @@ impl<'m> Machine<'m> {
                         | TyKind::Ref { .. }
                         | TyKind::ScopePtr { .. }
                         | TyKind::RawPtr { .. }
-                        | TyKind::Managed(_)
-                        | TyKind::Desc(_)
                         | TyKind::ErrorUnion { .. }
                         | TyKind::FnPtr { .. }
                         | TyKind::Closure { .. }
                         | TyKind::Dyn { .. }
-                        | TyKind::OwnedDyn { .. }
+                        | TyKind::BoxDyn { .. }
                         | TyKind::Param(_)
                         | TyKind::Opaque(_),
                     )

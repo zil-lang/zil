@@ -1,6 +1,6 @@
 struct Key{n:i32}
 struct Value{n:i32}
-fn inspect<K:Copy+StoreElement,V:Copy+StoreElement,E:Fn(K,K)->bool,H:Fn(K)->i64>(left:K,right:K,value:V,eq:E^,hash:H^)->bool{
+fn inspect<K:Copy,V:Copy,E:Fn(K,K)->bool,H:Fn(K)->i64>(left:K,right:K,value:V,eq:E^,hash:H^)->bool{
     value;
     let code=hash(left)
     return code>0 && eq(left,right)

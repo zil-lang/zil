@@ -102,11 +102,11 @@ fn check_rejected(dir: &Path, name: &str, src: &str, expected_code_prefix: &str)
 fn generic_monomorphization_with_reference_args_native_and_safety() {
     let dir = temp_dir("generic-ref-mono");
     let pos_src = r#"
-fn identity<T: Value>(value: T) -> T {
+fn identity<T>(value: T) -> T {
     return value
 }
 
-fn swap_pair<A: Value, B: Value>(pair: (A, B)) -> (B, A) {
+fn swap_pair<A, B>(pair: (A, B)) -> (B, A) {
     let (a, b) = pair
     return (b, a)
 }
@@ -141,7 +141,7 @@ fn main() -> i32 {
         &dir,
         "neg_escape_via_identity",
         r#"
-fn identity<T: Value>(value: T) -> T {
+fn identity<T>(value: T) -> T {
     return value
 }
 
@@ -162,7 +162,7 @@ fn main() -> i32 {
         &dir,
         "neg_alias_mut_tuple_ref",
         r#"
-fn identity<T: Value>(value: T) -> T {
+fn identity<T>(value: T) -> T {
     return value
 }
 

@@ -1,5 +1,5 @@
-// Job specifications, protocol-tracked job states, heterogeneous event sinks
-// (`trait EventSink` + `OwnedDyn<dyn EventSink>`), and cooperative suspending workers.
+// Job specifications, job states, heterogeneous event sinks
+// (`trait EventSink` + `Box<dyn EventSink>`), and cooperative suspending workers.
 import std.int
 
 pub enum SchedulerError {
@@ -36,40 +36,20 @@ pub fn make_job_handle(id: i32, steps: i32, weight: i32) -> JobHandle {
     }
 }
 
-pub fn mark_job_running(j: JobHandle~)
-    contract {
-        requires(state(j, JobPhase.Queued));
-        provides(state(j, JobPhase.Running));
-        effects(invalidates(j));
-    }
-{
+pub fn mark_job_running(j: JobHandle~) {
     j.state = JobPhase.Running
 }
 
-pub fn mark_job_completed(j: JobHandle~, result: i32)
-    contract {
-        requires(state(j, JobPhase.Running));
-        provides(state(j, JobPhase.Completed));
-        effects(invalidates(j));
-    }
-{
+pub fn mark_job_completed(j: JobHandle~, result: i32) {
     j.result = result
     j.state = JobPhase.Completed
 }
 
-pub fn mark_job_cancelled(j: JobHandle~)
-    contract {
-        requires(state(j, JobPhase.Queued, JobPhase.Running));
-        provides(state(j, JobPhase.Cancelled));
-        effects(invalidates(j));
-    }
-{
+pub fn mark_job_cancelled(j: JobHandle~) {
     j.state = JobPhase.Cancelled
 }
 
-pub fn job_is_active(j: JobHandle^) -> bool
-    contract { effects(invalidates()); }
-{
+pub fn job_is_active(j: JobHandle^) -> bool {
     match j.state {
         JobPhase.Running() => { return true },
         JobPhase.Queued() => { return false },
@@ -185,12 +165,12 @@ impl EventSink for AuditLogSink {
     }
 }
 
-pub fn build_default_sinks() -> Vec<OwnedDyn<dyn EventSink>>!SchedulerError {
-    var sinks: Vec<OwnedDyn<dyn EventSink>> = Vec.new()
+pub fn build_default_sinks() -> Vec<Box<dyn EventSink>>!SchedulerError {
+    var sinks: Vec<Box<dyn EventSink>> = Vec.new()
     if !sinks.reserve(2) {
         return SchedulerError.Allocation
     }
-    match owned_dyn::<dyn EventSink>(CounterSink { completed: 0, cancelled: 0, checksum: 0 }) {
+    match box_new::<dyn EventSink>(CounterSink { completed: 0, cancelled: 0, checksum: 0 }) {
         .err(_) => { return SchedulerError.Allocation },
         .ok(counter) => {
             match sinks.try_push(counter) {
@@ -203,7 +183,7 @@ pub fn build_default_sinks() -> Vec<OwnedDyn<dyn EventSink>>!SchedulerError {
     if !buf.reserve(128) {
         return SchedulerError.Allocation
     }
-    match owned_dyn::<dyn EventSink>(AuditLogSink { log: buf, events: 0 }) {
+    match box_new::<dyn EventSink>(AuditLogSink { log: buf, events: 0 }) {
         .err(_) => { return SchedulerError.Allocation },
         .ok(audit) => {
             match sinks.try_push(audit) {

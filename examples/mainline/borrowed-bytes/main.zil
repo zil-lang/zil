@@ -10,14 +10,14 @@ fn main()->i32!bool{
     if count<0||count>3{return 9};
     let outer=model.mark(90);
     let source=operations.make();
-    if !bytes_reserve(source,1){return true};
-    if !bytes_push(source,u8(65)){return true};
+    if !source.reserve(1){return true};
+    if !source.push(u8(65)){return true};
     let source_guard=model.mark(83);
     let target=operations.make();
     let target_guard=model.mark(84);
     let read=source;
     let edit=target;
-    let view=bytes_view(source);
+    let view=source.as_slice();
     let callback=()->i32!bool=>{
         let attempt=model.mark(70);
         return operations.read(read)+operations.append(edit)!
@@ -26,6 +26,6 @@ fn main()->i32!bool{
     for i in 0..count{total+=visits.step(callback^)!};
     let anchor=i32(view[0]);
     if !operations.clear(source)||!operations.clear(target){return true};
-    operations.consume(give target);
+    operations.consume(target);
     return total-(count+count*(count+1)/2)+anchor-65
 }

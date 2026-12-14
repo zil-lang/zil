@@ -87,6 +87,7 @@ struct ClosureUsage {
     given: std::collections::HashSet<String>,
     called: std::collections::HashSet<String>,
     direct_methods: Vec<(String, String)>,
+    value_field_paths: Vec<(String, Vec<String>)>,
 }
 
 struct CaptureEnv {
@@ -283,10 +284,11 @@ pub fn infer_fn<'a>(
     if diags.len() > errors_before {
         return None;
     }
-    let explicit_direct =
-        decl.ast.contract.iter().any(|c| {
-            c.name == "effects" && !c.terms.iter().any(|t| t.path.as_slice() == ["suspend"])
-        });
+    let explicit_direct = decl.ast.with_contract.as_ref().is_some_and(|c| {
+        c.items
+            .iter()
+            .any(|item| matches!(item, ast::ContractItem::Sync(_)))
+    });
     Finalizer {
         items,
         types,
@@ -997,11 +999,113 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         let never = self.types.never();
         let usize_ty = self.types.int(IntTy::Usize);
         let i64_ty = self.types.int(IntTy::I64);
-        let iter_expr = self.infer(iterable);
-        let iter_ty = self.types.shallow(iter_expr.ty);
-        let data = self.types.data(iter_ty).clone();
+        let mut iter_expr = self.infer(iterable);
+        let mut iter_ty = self.types.shallow(iter_expr.ty);
+        let mut data = self.types.data(iter_ty).clone();
 
-        // Case 1: Array `[T; N]`, `&[T; N]`, `&mut [T; N]`, Slice `[T]`, `&[T]`, `&mut [T]`.
+        // Desugar `for x in vec` / `for x in vec^` / `for x in vec~` into a shared
+        // slice borrow `[T]^` via `VecSlice` so iteration is non-consuming and holds
+        // a shared borrow on the `Vec` for the duration of the loop.
+        let vec_elem_and_ref: Option<(Ty, Expr)> = match &data {
+            TyData::Opaque(OpaqueKind::Vec(elem_ty)) => {
+                let elem_ty = *elem_ty;
+                let vec_ref_ty = self.types.intern(TyData::Ref {
+                    region: None,
+                    mutable: false,
+                    pointee: iter_ty,
+                });
+                let vec_ref = Expr {
+                    kind: ExprKind::Borrow {
+                        mutable: false,
+                        place: Box::new(iter_expr.clone()),
+                    },
+                    ty: vec_ref_ty,
+                    span: iterable.span,
+                };
+                Some((elem_ty, vec_ref))
+            }
+            TyData::Ref {
+                mutable, pointee, ..
+            } => {
+                let p_ty = self.types.shallow(*pointee);
+                if let TyData::Opaque(OpaqueKind::Vec(elem_ty)) = *self.types.data(p_ty) {
+                    let vec_ref = if *mutable {
+                        let vec_ref_ty = self.types.intern(TyData::Ref {
+                            region: None,
+                            mutable: false,
+                            pointee: p_ty,
+                        });
+                        Expr {
+                            kind: ExprKind::Borrow {
+                                mutable: false,
+                                place: Box::new(Expr {
+                                    kind: ExprKind::Deref(Box::new(iter_expr.clone())),
+                                    ty: p_ty,
+                                    span: iterable.span,
+                                }),
+                            },
+                            ty: vec_ref_ty,
+                            span: iterable.span,
+                        }
+                    } else {
+                        iter_expr.clone()
+                    };
+                    Some((elem_ty, vec_ref))
+                } else {
+                    None
+                }
+            }
+            TyData::Unit
+            | TyData::Bool
+            | TyData::Never
+            | TyData::Int(_)
+            | TyData::Float(_)
+            | TyData::Adt { .. }
+            | TyData::Tuple(_)
+            | TyData::Union(_)
+            | TyData::Array { .. }
+            | TyData::Slice(_)
+            | TyData::ScopePtr { .. }
+            | TyData::RawPtr { .. }
+            | TyData::Opaque(_)
+            | TyData::ErrorUnion { .. }
+            | TyData::FnPtr { .. }
+            | TyData::Closure { .. }
+            | TyData::ImplCallable { .. }
+            | TyData::Dyn { .. }
+            | TyData::BoxDyn { .. }
+            | TyData::Param(_)
+            | TyData::SelfParam
+            | TyData::Assoc { .. }
+            | TyData::ArrayConst { .. }
+            | TyData::ConstParam(_)
+            | TyData::ConstU32(_)
+            | TyData::Type
+            | TyData::Var(_)
+            | TyData::Error => None,
+        };
+        if let Some((elem_ty, vec_ref)) = vec_elem_and_ref {
+            let slice_ty = self.types.intern(TyData::Slice(elem_ty));
+            let slice_ref_ty = self.types.intern(TyData::Ref {
+                region: None,
+                mutable: false,
+                pointee: slice_ty,
+            });
+            iter_expr = Expr {
+                kind: ExprKind::Intrinsic {
+                    op: IntrinsicOp::VecSlice {
+                        mutability: Mutability::Shared,
+                    },
+                    args: vec![vec_ref],
+                },
+                ty: slice_ref_ty,
+                span: iterable.span,
+            };
+            iter_ty = slice_ref_ty;
+            data = self.types.data(iter_ty).clone();
+        }
+
+        // Case 1: Array `[T; N]`, `[T; N]^`, `[T; N]~`, Slice `[T]`, `[T]^`, `[T]~` (and `Vec<T>` via `VecSlice`).
         let seq_info: Option<(Ty, Option<u32>, bool)> =
             if let TyData::Array { element, length } = data {
                 Some((element, Some(length), false))
@@ -1189,194 +1293,6 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             return Some(Stmt::Expr(outer_block));
         }
 
-        // Case 2: `Managed<OwnedStore<T>>` or `Desc<OwnedStore<T>>`.
-        let store_info: Option<(Ty, Ty, bool)> = if let TyData::Managed(inner) = data {
-            if let TyData::Opaque(OpaqueKind::OwnedStore(elem)) =
-                *self.types.data(self.types.shallow(inner))
-            {
-                Some((elem, inner, true))
-            } else {
-                None
-            }
-        } else if let TyData::Desc(inner) = data {
-            if let TyData::Opaque(OpaqueKind::OwnedStore(elem)) =
-                *self.types.data(self.types.shallow(inner))
-            {
-                Some((elem, inner, false))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        if let Some((elem_ty, inner_ty, wrap_desc)) = store_info {
-            let desc_ty = self.types.intern(TyData::Desc(inner_ty));
-            let desc_init = if wrap_desc {
-                Expr {
-                    kind: ExprKind::Describe(Box::new(iter_expr)),
-                    ty: desc_ty,
-                    span: iterable.span,
-                }
-            } else {
-                iter_expr
-            };
-            self.scopes.push(Vec::new());
-            let src_local = self.declare("__for_store", desc_ty, false, iterable.span);
-            let idx_local = self.declare("__for_idx", i64_ty, true, iterable.span);
-            let len_local = self.declare("__for_len", i64_ty, false, iterable.span);
-
-            let src_place = Expr {
-                kind: ExprKind::Local(src_local),
-                ty: desc_ty,
-                span: iterable.span,
-            };
-            let idx_place = Expr {
-                kind: ExprKind::Local(idx_local),
-                ty: i64_ty,
-                span: iterable.span,
-            };
-            let len_place = Expr {
-                kind: ExprKind::Local(len_local),
-                ty: i64_ty,
-                span: iterable.span,
-            };
-            let len_init = Expr {
-                kind: ExprKind::Intrinsic {
-                    op: IntrinsicOp::StoreLen,
-                    args: vec![src_place.clone()],
-                },
-                ty: i64_ty,
-                span: iterable.span,
-            };
-            let cond = Expr {
-                kind: ExprKind::Binary {
-                    op: BinOp::Ge,
-                    lhs: Box::new(idx_place.clone()),
-                    rhs: Box::new(len_place),
-                },
-                ty: self.types.bool(),
-                span: iterable.span,
-            };
-            let break_stmt = Stmt::Expr(Expr {
-                kind: ExprKind::If {
-                    cond: Box::new(cond),
-                    then: Box::new(Expr {
-                        kind: ExprKind::Block(vec![Stmt::Expr(Expr {
-                            kind: ExprKind::Break,
-                            ty: never,
-                            span: iterable.span,
-                        })]),
-                        ty: unit,
-                        span: iterable.span,
-                    }),
-                    otherwise: None,
-                },
-                ty: unit,
-                span: iterable.span,
-            });
-            let elem_ref_ty = self.types.intern(TyData::Ref {
-                region: None,
-                mutable: false,
-                pointee: elem_ty,
-            });
-            let elem_ref = Expr {
-                kind: ExprKind::Intrinsic {
-                    op: IntrinsicOp::StoreBorrow {
-                        mutability: Mutability::Shared,
-                    },
-                    args: vec![src_place, idx_place.clone()],
-                },
-                ty: elem_ref_ty,
-                span: iterable.span,
-            };
-            let elem_val = Expr {
-                kind: ExprKind::Deref(Box::new(elem_ref)),
-                ty: elem_ty,
-                span: iterable.span,
-            };
-            self.scopes.push(Vec::new());
-            let pat = self.pattern(pattern, elem_ty, false);
-            let bind_stmt = Stmt::Let {
-                pattern: pat,
-                init: elem_val,
-            };
-            let inc_stmt = Stmt::Expr(Expr {
-                kind: ExprKind::Assign {
-                    place: Box::new(idx_place),
-                    op: Some(BinOp::Add),
-                    value: Box::new(Expr {
-                        kind: ExprKind::Lit(Lit::Int(1)),
-                        ty: i64_ty,
-                        span: iterable.span,
-                    }),
-                },
-                ty: unit,
-                span: iterable.span,
-            });
-            self.loop_depth += 1;
-            self.push_iter_scope();
-            let body_expr = self.block(body);
-            let (body_expr, arena_init) = self.finish_iter_body(body_expr);
-            self.loop_depth -= 1;
-            self.scopes.pop();
-            let loop_expr = Expr {
-                kind: ExprKind::Loop(Box::new(Expr {
-                    kind: ExprKind::Block(vec![
-                        break_stmt,
-                        bind_stmt,
-                        inc_stmt,
-                        Stmt::Expr(body_expr),
-                    ]),
-                    ty: unit,
-                    span: body.span,
-                })),
-                ty: unit,
-                span,
-            };
-            let loop_expr = if let Some((aid, addr)) = arena_init {
-                self.wrap_with_arena_init(aid, addr, loop_expr)
-            } else {
-                loop_expr
-            };
-            self.scopes.pop();
-            let outer_block = Expr {
-                kind: ExprKind::Block(vec![
-                    Stmt::Let {
-                        pattern: Pat {
-                            kind: PatKind::Binding(src_local),
-                            ty: desc_ty,
-                            span: iterable.span,
-                        },
-                        init: desc_init,
-                    },
-                    Stmt::Let {
-                        pattern: Pat {
-                            kind: PatKind::Binding(idx_local),
-                            ty: i64_ty,
-                            span: iterable.span,
-                        },
-                        init: Expr {
-                            kind: ExprKind::Lit(Lit::Int(0)),
-                            ty: i64_ty,
-                            span: iterable.span,
-                        },
-                    },
-                    Stmt::Let {
-                        pattern: Pat {
-                            kind: PatKind::Binding(len_local),
-                            ty: i64_ty,
-                            span: iterable.span,
-                        },
-                        init: len_init,
-                    },
-                    Stmt::Expr(loop_expr),
-                ]),
-                ty: unit,
-                span,
-            };
-            return Some(Stmt::Expr(outer_block));
-        }
-
         // Case 3: Any type with a `.next(&mut self) -> Option<T>` method (e.g. `std.iter`).
         self.scopes.push(Vec::new());
         let it_local = self.declare("__for_it", iter_ty, true, iterable.span);
@@ -1548,7 +1464,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         self.error(
             diag::OPERATOR_TYPE,
             span,
-            "for-in requires a range, array, slice, store, or iterator with `next() -> Option<T>`",
+            "for-in requires a range, array, slice, Vec, or iterator with `next() -> Option<T>`",
         );
         None
     }
@@ -1606,8 +1522,6 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             }
             let inner = if let TyData::Ref { pointee, .. } = td {
                 pointee
-            } else if let TyData::Managed(inner) | TyData::Desc(inner) = td {
-                inner
             } else {
                 return base;
             };
@@ -1787,84 +1701,30 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     let _ = self.types.unify(got_pt, want_pt);
                 }
                 let vspan = value.span;
-                return Expr {
-                    kind: ExprKind::PtrCast {
-                        operand: Box::new(value),
-                    },
-                    ty: expected,
-                    span: vspan,
-                };
-            }
-        }
-
-        // 2. Auto-describe: `Managed<R>` or `&Managed<R>` -> `Desc<R>`, and `&Managed<R>` -> `&Desc<R>`.
-        if let TyData::Desc(want_inner) = ed {
-            if let TyData::Managed(got_inner) = vd {
-                self.unify(got_inner, want_inner, span);
-                let vspan = value.span;
-                return Expr {
-                    kind: ExprKind::Describe(Box::new(value)),
-                    ty: expected,
-                    span: vspan,
-                };
-            } else if let TyData::Ref { pointee, .. } = vd {
-                let pt = self.types.shallow(pointee);
-                if let TyData::Managed(got_inner) = *self.types.data(pt) {
-                    self.unify(got_inner, want_inner, span);
-                    let vspan = value.span;
-                    let deref = Expr {
-                        kind: ExprKind::Deref(Box::new(value)),
-                        ty: pt,
-                        span: vspan,
-                    };
-                    return Expr {
-                        kind: ExprKind::Describe(Box::new(deref)),
-                        ty: expected,
-                        span: vspan,
-                    };
-                }
-            }
-        }
-        if let (
-            TyData::Ref {
-                mutable: want_mut,
-                pointee: want_pt,
-                ..
-            },
-            TyData::Ref {
-                mutable: got_mut,
-                pointee: got_pt,
-                ..
-            },
-        ) = (&ed, &vd)
-            && (!*want_mut || *got_mut)
-        {
-            let want_pt = self.types.shallow(*want_pt);
-            let got_pt = self.types.shallow(*got_pt);
-            if let (TyData::Desc(want_inner), TyData::Managed(got_inner)) = (
-                self.types.data(want_pt).clone(),
-                self.types.data(got_pt).clone(),
-            ) {
-                self.unify(got_inner, want_inner, span);
-                let vspan = value.span;
-                let managed_place = if let ExprKind::Borrow { place, .. } = value.kind {
-                    *place
-                } else {
+                let operand = if got_mut && is_place(&value.kind) {
+                    let reborrow_ty = self.types.intern(TyData::Ref {
+                        region: None,
+                        mutable: want_write,
+                        pointee: got_pt,
+                    });
                     Expr {
-                        kind: ExprKind::Deref(Box::new(value)),
-                        ty: got_pt,
+                        kind: ExprKind::Borrow {
+                            mutable: want_write,
+                            place: Box::new(Expr {
+                                kind: ExprKind::Deref(Box::new(value)),
+                                ty: got_pt,
+                                span: vspan,
+                            }),
+                        },
+                        ty: reborrow_ty,
                         span: vspan,
                     }
-                };
-                let desc = Expr {
-                    kind: ExprKind::Describe(Box::new(managed_place)),
-                    ty: want_pt,
-                    span: vspan,
+                } else {
+                    value
                 };
                 return Expr {
-                    kind: ExprKind::Borrow {
-                        mutable: *want_mut,
-                        place: Box::new(desc),
+                    kind: ExprKind::PtrCast {
+                        operand: Box::new(operand),
                     },
                     ty: expected,
                     span: vspan,

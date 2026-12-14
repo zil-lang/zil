@@ -1,9 +1,9 @@
-package Session<@a>{manages bytes:ByteBuffer;pointer:i32~a}
+struct Session<@a>{bytes:Vec<u8>;pointer:i32~a}
 fn make<@a>(pointer:i32~a)->Session<@a>{
- var bytes=bytes_new()
- bytes_reserve(bytes,1)
- bytes_push(bytes,65u8)
- return Session::<@a>{bytes:give bytes,pointer:pointer}
+ var bytes=Vec.new()
+ bytes.reserve(1)
+ bytes.push(65u8)
+ return Session::<@a>{bytes:bytes,pointer:pointer}
 }
 fn main()->i32{
  var old=1

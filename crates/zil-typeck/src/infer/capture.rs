@@ -7,14 +7,9 @@ pub(super) fn ty_is_non_copy(items: &Items, types: &mut crate::ty::Types, ty: Ty
         }
         let t = types.shallow(ty);
         match types.data(t).clone() {
-            TyData::Managed(_)
-            | TyData::OwnedDyn { .. }
-            | TyData::Dyn { .. }
-            | TyData::Slice(_) => true,
+            TyData::BoxDyn { .. } | TyData::Dyn { .. } | TyData::Slice(_) => true,
             TyData::Opaque(
-                OpaqueKind::ByteBuffer
-                | OpaqueKind::CVoid
-                | OpaqueKind::OwnedStore(_)
+                OpaqueKind::CVoid
                 | OpaqueKind::ScopeArena(_)
                 | OpaqueKind::Pool(_)
                 | OpaqueKind::Vec(_)
@@ -28,7 +23,6 @@ pub(super) fn ty_is_non_copy(items: &Items, types: &mut crate::ty::Types, ty: Ty
             TyData::Adt { adt, args, .. } => {
                 let decl = items.adt(adt);
                 match decl.kind {
-                    AdtKind::Package | AdtKind::Resource => true,
                     AdtKind::Record | AdtKind::Enum => {
                         decl.user_drop
                             || decl.is_linear
@@ -60,7 +54,6 @@ pub(super) fn ty_is_non_copy(items: &Items, types: &mut crate::ty::Types, ty: Ty
             | TyData::Ref { .. }
             | TyData::RawPtr { .. }
             | TyData::ScopePtr { .. }
-            | TyData::Desc(_)
             | TyData::FnPtr { .. }
             | TyData::Opaque(
                 OpaqueKind::ForeignHandle
@@ -108,7 +101,6 @@ pub(super) fn capture_place_field(expr: &Expr) -> Option<(u32, Option<u32>)> {
             | ExprKind::Adt { .. }
             | ExprKind::ErrorInject { .. }
             | ExprKind::UnionInject { .. }
-            | ExprKind::ManagedCreate { .. }
             | ExprKind::Tuple(_)
             | ExprKind::Array(_)
             | ExprKind::Closure { .. }
@@ -146,8 +138,6 @@ pub(super) fn capture_place_field(expr: &Expr) -> Option<(u32, Option<u32>)> {
             | ExprKind::CellGet { .. }
             | ExprKind::CellSet { .. }
             | ExprKind::CellReplace { .. }
-            | ExprKind::Describe(_)
-            | ExprKind::Give(_)
             | ExprKind::Len(_)
             | ExprKind::Call { .. }
             | ExprKind::ForeignCall { .. }
@@ -193,7 +183,6 @@ pub(super) fn direct_capture_assign_target(expr: &Expr) -> Option<(u32, Option<u
             | ExprKind::Adt { .. }
             | ExprKind::ErrorInject { .. }
             | ExprKind::UnionInject { .. }
-            | ExprKind::ManagedCreate { .. }
             | ExprKind::Tuple(_)
             | ExprKind::Array(_)
             | ExprKind::Closure { .. }
@@ -234,8 +223,6 @@ pub(super) fn direct_capture_assign_target(expr: &Expr) -> Option<(u32, Option<u
             | ExprKind::CellGet { .. }
             | ExprKind::CellSet { .. }
             | ExprKind::CellReplace { .. }
-            | ExprKind::Describe(_)
-            | ExprKind::Give(_)
             | ExprKind::Len(_)
             | ExprKind::Call { .. }
             | ExprKind::ForeignCall { .. }
@@ -270,7 +257,6 @@ pub(super) fn direct_capture_assign_target(expr: &Expr) -> Option<(u32, Option<u
             | ExprKind::Adt { .. }
             | ExprKind::ErrorInject { .. }
             | ExprKind::UnionInject { .. }
-            | ExprKind::ManagedCreate { .. }
             | ExprKind::Tuple(_)
             | ExprKind::Array(_)
             | ExprKind::Closure { .. }
@@ -311,8 +297,6 @@ pub(super) fn direct_capture_assign_target(expr: &Expr) -> Option<(u32, Option<u
             | ExprKind::CellGet { .. }
             | ExprKind::CellSet { .. }
             | ExprKind::CellReplace { .. }
-            | ExprKind::Describe(_)
-            | ExprKind::Give(_)
             | ExprKind::Len(_)
             | ExprKind::Call { .. }
             | ExprKind::ForeignCall { .. }
@@ -345,7 +329,6 @@ pub(super) fn direct_capture_assign_target(expr: &Expr) -> Option<(u32, Option<u
         | ExprKind::Adt { .. }
         | ExprKind::ErrorInject { .. }
         | ExprKind::UnionInject { .. }
-        | ExprKind::ManagedCreate { .. }
         | ExprKind::Tuple(_)
         | ExprKind::Array(_)
         | ExprKind::Closure { .. }
@@ -384,8 +367,6 @@ pub(super) fn direct_capture_assign_target(expr: &Expr) -> Option<(u32, Option<u
         | ExprKind::CellGet { .. }
         | ExprKind::CellSet { .. }
         | ExprKind::CellReplace { .. }
-        | ExprKind::Describe(_)
-        | ExprKind::Give(_)
         | ExprKind::Len(_)
         | ExprKind::Call { .. }
         | ExprKind::ForeignCall { .. }
@@ -531,7 +512,6 @@ pub(super) fn analyze_capture_moves(
             | ExprKind::Adt { .. }
             | ExprKind::ErrorInject { .. }
             | ExprKind::UnionInject { .. }
-            | ExprKind::ManagedCreate { .. }
             | ExprKind::Tuple(_)
             | ExprKind::Array(_)
             | ExprKind::Closure { .. }
@@ -567,8 +547,6 @@ pub(super) fn analyze_capture_moves(
             | ExprKind::CellGet { .. }
             | ExprKind::CellSet { .. }
             | ExprKind::CellReplace { .. }
-            | ExprKind::Describe(_)
-            | ExprKind::Give(_)
             | ExprKind::Len(_)
             | ExprKind::Call { .. }
             | ExprKind::ForeignCall { .. }
@@ -625,7 +603,6 @@ pub(super) fn analyze_capture_moves(
             | ExprKind::ScopeDeref { ptr: base, .. }
             | ExprKind::Borrow { place: base, .. }
             | ExprKind::AddrOf { place: base, .. }
-            | ExprKind::Describe(base)
             | ExprKind::Len(base)
             | ExprKind::PoolLen { pool: base } => {
                 walk_place(ctx, base, state, res, break_uninit);
@@ -646,19 +623,6 @@ pub(super) fn analyze_capture_moves(
             ExprKind::Index { base, index } => {
                 walk_place(ctx, base, state, res, break_uninit.as_deref_mut());
                 let _ = walk_expr(ctx, index, state, res, break_uninit);
-                false
-            }
-            ExprKind::Give(inner) => {
-                if let ExprKind::Capture(idx) = inner.kind {
-                    res.whole_moved.insert(idx);
-                    state.uninit.insert((idx, None));
-                } else if let Some(pair) = capture_place_field(inner) {
-                    walk_place(ctx, inner, state, res, break_uninit);
-                    res.ever_given.insert(pair);
-                    state.uninit.insert(pair);
-                } else {
-                    return walk_expr(ctx, inner, state, res, break_uninit);
-                }
                 false
             }
             ExprKind::Try(inner) => {
@@ -749,7 +713,7 @@ pub(super) fn analyze_capture_moves(
                 walk_place(ctx, right, state, res, break_uninit);
                 false
             }
-            ExprKind::Adt { fields, .. } | ExprKind::ManagedCreate { fields, .. } => {
+            ExprKind::Adt { fields, .. } => {
                 for f in fields {
                     if walk_expr(ctx, f, state, res, break_uninit.as_deref_mut()) {
                         return true;
@@ -1092,7 +1056,6 @@ pub(super) fn scan_closure_usage(
             | ast::ExprKind::OptionalChain { .. }
             | ast::ExprKind::Coalesce { .. }
             | ast::ExprKind::Xor { .. }
-            | ast::ExprKind::Give { .. }
             | ast::ExprKind::Binary { .. }
             | ast::ExprKind::Pipeline { .. }
             | ast::ExprKind::TypeApply { .. }
@@ -1162,7 +1125,6 @@ pub(super) fn scan_closure_usage(
             | ast::ExprKind::OptionalChain { .. }
             | ast::ExprKind::Coalesce { .. }
             | ast::ExprKind::Xor { .. }
-            | ast::ExprKind::Give { .. }
             | ast::ExprKind::Binary { .. }
             | ast::ExprKind::Pipeline { .. }
             | ast::ExprKind::TypeApply { .. }
@@ -1209,7 +1171,6 @@ pub(super) fn scan_closure_usage(
                 | ast::ExprKind::OptionalChain { .. }
                 | ast::ExprKind::Coalesce { .. }
                 | ast::ExprKind::Xor { .. }
-                | ast::ExprKind::Give { .. }
                 | ast::ExprKind::Binary { .. }
                 | ast::ExprKind::Pipeline { .. }
                 | ast::ExprKind::Member { .. }
@@ -1284,15 +1245,6 @@ pub(super) fn scan_closure_usage(
                 }
                 scan_place(operand, force_move, bound, out);
             }
-            ast::ExprKind::Give { expr: operand } => {
-                if let Some((n, _)) = root_place_name(operand)
-                    && !is_bound(bound, n)
-                {
-                    out.moved.insert(n.to_string());
-                    out.given.insert(n.to_string());
-                }
-                scan_place(operand, force_move, bound, out);
-            }
             ast::ExprKind::Place { expr: operand, .. } => {
                 scan_expr(operand, true, force_move, bound, out);
             }
@@ -1343,7 +1295,83 @@ pub(super) fn scan_closure_usage(
                 scan_expr(input, true, force_move, bound, out);
                 scan_expr(target, false, force_move, bound, out);
             }
-            ast::ExprKind::Member { object, .. } => {
+            ast::ExprKind::Member { object, member } => {
+                if in_value_pos {
+                    let mut segs: Vec<String> = Vec::new();
+                    let mut cur = expr;
+                    let mut root: Option<&str> = None;
+                    loop {
+                        match &cur.kind {
+                            ast::ExprKind::Name(n) => {
+                                root = Some(n.as_str());
+                                break;
+                            }
+                            ast::ExprKind::Group(inner)
+                            | ast::ExprKind::Ascribed { value: inner, .. } => {
+                                cur = inner;
+                            }
+                            ast::ExprKind::Member {
+                                object: obj,
+                                member: m,
+                            } => {
+                                match m {
+                                    ast::MemberName::Name(fname)
+                                    | ast::MemberName::Constrained { name: fname, .. } => {
+                                        segs.push(fname.clone());
+                                    }
+                                    ast::MemberName::TupleIndex(ti) => {
+                                        segs.push(ti.to_string());
+                                    }
+                                }
+                                cur = obj;
+                            }
+                            ast::ExprKind::Literal(_)
+                            | ast::ExprKind::ReceiverMember(_)
+                            | ast::ExprKind::Tuple(_)
+                            | ast::ExprKind::Array(_)
+                            | ast::ExprKind::Not { .. }
+                            | ast::ExprKind::Neg { .. }
+                            | ast::ExprKind::Borrow { .. }
+                            | ast::ExprKind::Deref { .. }
+                            | ast::ExprKind::Place { .. }
+                            | ast::ExprKind::AddrOf { .. }
+                            | ast::ExprKind::Propagate { .. }
+                            | ast::ExprKind::OptionalChain { .. }
+                            | ast::ExprKind::Coalesce { .. }
+                            | ast::ExprKind::Xor { .. }
+                            | ast::ExprKind::Binary { .. }
+                            | ast::ExprKind::Pipeline { .. }
+                            | ast::ExprKind::TypeApply { .. }
+                            | ast::ExprKind::Call { .. }
+                            | ast::ExprKind::Index { .. }
+                            | ast::ExprKind::Slice { .. }
+                            | ast::ExprKind::Record { .. }
+                            | ast::ExprKind::Closure { .. }
+                            | ast::ExprKind::If { .. }
+                            | ast::ExprKind::Merge { .. }
+                            | ast::ExprKind::Go { .. }
+                            | ast::ExprKind::Select { .. }
+                            | ast::ExprKind::SyncBlock { .. }
+                            | ast::ExprKind::Block { .. }
+                            | ast::ExprKind::Return(_)
+                            | ast::ExprKind::Break
+                            | ast::ExprKind::Continue
+                            | ast::ExprKind::MetaEval(_)
+                            | ast::ExprKind::MetaSplice(_)
+                            | ast::ExprKind::Quote { .. }
+                            | ast::ExprKind::MetaBlock(_)
+                            | ast::ExprKind::SyntaxExt { .. } => break,
+                        }
+                    }
+                    if let Some(n) = root
+                        && !segs.is_empty()
+                        && !is_bound(bound, n)
+                    {
+                        segs.reverse();
+                        out.value_field_paths.push((n.to_string(), segs));
+                    }
+                }
+                let _ = member;
                 scan_place(object, force_move, bound, out);
             }
             ast::ExprKind::Index { object, index } => {
@@ -1385,31 +1413,12 @@ pub(super) fn scan_closure_usage(
                         scan_place(object, force_move, bound, out);
                     }
                     ast::ExprKind::Name(n) => {
-                        let is_shared_intrinsic = matches!(
-                            n.as_str(),
-                            "bytes_len"
-                                | "bytes_capacity"
-                                | "bytes_view"
-                                | "store_len"
-                                | "store_capacity"
-                                | "store_at"
-                                | "store_view"
-                                | "mutex_lock"
-                                | "atomic_load"
-                                | "atomic_load_ordered"
-                        );
+                        let is_shared_intrinsic =
+                            matches!(n.as_str(), |"mutex_lock"| "atomic_load"
+                                | "atomic_load_ordered");
                         let is_mut_intrinsic = matches!(
                             n.as_str(),
-                            "bytes_reserve"
-                                | "bytes_push"
-                                | "bytes_truncate"
-                                | "bytes_view_mut"
-                                | "store_reserve"
-                                | "store_push"
-                                | "store_pop"
-                                | "store_at_mut"
-                                | "store_view_mut"
-                                | "mutex_value"
+                            "mutex_value"
                                 | "atomic_store"
                                 | "atomic_fetch_add"
                                 | "atomic_compare_exchange"
@@ -1456,7 +1465,6 @@ pub(super) fn scan_closure_usage(
                     | ast::ExprKind::OptionalChain { .. }
                     | ast::ExprKind::Coalesce { .. }
                     | ast::ExprKind::Xor { .. }
-                    | ast::ExprKind::Give { .. }
                     | ast::ExprKind::Binary { .. }
                     | ast::ExprKind::Pipeline { .. }
                     | ast::ExprKind::TypeApply { .. }

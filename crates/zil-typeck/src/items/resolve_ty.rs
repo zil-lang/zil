@@ -198,14 +198,6 @@ pub(super) fn qualify_self_assoc(
             let pointee = qualify_self_assoc(pointee, self_ty, trait_ref, local_assoc_types, types);
             types.intern(TyData::RawPtr { write, pointee })
         }
-        TyData::Managed(inner) => {
-            let inner = qualify_self_assoc(inner, self_ty, trait_ref, local_assoc_types, types);
-            types.intern(TyData::Managed(inner))
-        }
-        TyData::Desc(inner) => {
-            let inner = qualify_self_assoc(inner, self_ty, trait_ref, local_assoc_types, types);
-            types.intern(TyData::Desc(inner))
-        }
         TyData::ErrorUnion { ok, err } => {
             let ok = qualify_self_assoc(ok, self_ty, trait_ref, local_assoc_types, types);
             let err = qualify_self_assoc(err, self_ty, trait_ref, local_assoc_types, types);
@@ -238,7 +230,7 @@ pub(super) fn qualify_self_assoc(
         | TyData::Closure { .. }
         | TyData::ImplCallable { .. }
         | TyData::Dyn { .. }
-        | TyData::OwnedDyn { .. }
+        | TyData::BoxDyn { .. }
         | TyData::Param(_)
         | TyData::SelfParam
         | TyData::Var(_)
@@ -391,17 +383,6 @@ pub(super) fn resolve_type_full(
                     }
                     return Ok(types.intern(s));
                 }
-                if name == "ByteBuffer" {
-                    if !args.is_empty() {
-                        return Err(diag::error(
-                            diag::TYPE_ARGUMENT,
-                            t.span,
-                            "`ByteBuffer` takes no type arguments",
-                        ));
-                    }
-                    let inner = types.intern(TyData::Opaque(OpaqueKind::ByteBuffer));
-                    return Ok(types.intern(TyData::Desc(inner)));
-                }
                 if name == "Pool" && lookup_item_in(modules, mod_by_path, from, path).is_none() {
                     let [ast::GenericArg::Type(elem)] = args.as_slice() else {
                         return Err(diag::error(
@@ -463,21 +444,9 @@ pub(super) fn resolve_type_full(
                     let elem = rec!(elem)?;
                     return Ok(types.intern(TyData::Opaque(OpaqueKind::Vec(elem))));
                 }
-                if name == "Store" {
-                    let [ast::GenericArg::Type(elem)] = args.as_slice() else {
-                        return Err(diag::error(
-                            diag::TYPE_ARGUMENT,
-                            t.span,
-                            format!("`{name}<T>` takes one type argument"),
-                        ));
-                    };
-                    let elem = rec!(elem)?;
-                    let inner = types.intern(TyData::Opaque(OpaqueKind::OwnedStore(elem)));
-                    return Ok(types.intern(TyData::Desc(inner)));
-                }
                 let is_builtin_box =
                     name == "Box" && lookup_item_in(modules, mod_by_path, from, path).is_none();
-                if name == "OwnedDyn" || is_builtin_box {
+                if is_builtin_box {
                     let (inner_ast, ctx_ast) = match args.as_slice() {
                         [ast::GenericArg::Type(inner_ast)] => (inner_ast, None),
                         [
@@ -488,9 +457,7 @@ pub(super) fn resolve_type_full(
                             return Err(diag::error(
                                 diag::TYPE_ARGUMENT,
                                 t.span,
-                                format!(
-                                    "`{name}<dyn Trait[, Context]>` takes one or two type arguments"
-                                ),
+                                "`Box<dyn Trait[, Context]>` takes one or two type arguments",
                             ));
                         }
                     };
@@ -505,14 +472,14 @@ pub(super) fn resolve_type_full(
                         return Err(diag::error(
                             diag::TYPE_ARGUMENT,
                             t.span,
-                            "`OwnedDyn` first argument must be a `dyn Trait` type",
+                            "`Box<dyn Trait>` first argument must be a `dyn Trait` type",
                         ));
                     };
                     let context = match ctx_ast {
                         Some(c_ast) => Some(rec!(c_ast)?),
                         None => None,
                     };
-                    return Ok(types.intern(TyData::OwnedDyn {
+                    return Ok(types.intern(TyData::BoxDyn {
                         trait_ref: tr,
                         trait_args,
                         trait_regions,
@@ -563,47 +530,8 @@ pub(super) fn resolve_type_full(
                     };
                     let elem = rec!(elem_ast)?;
                     return match name.as_str() {
-                        "Mutex" => {
-                            let resource_inner = if let TyData::Desc(inner) = types.data(elem) {
-                                Some(*inner)
-                            } else if matches!(types.data(elem), TyData::Adt { .. }) {
-                                Some(elem)
-                            } else {
-                                None
-                            };
-                            let payload = if let Some(r_inner) = resource_inner
-                                && let TyData::Adt { adt, .. } = types.data(r_inner)
-                                && adt_kinds
-                                    .get(adt.0 as usize)
-                                    .is_some_and(|k| *k == AdtKind::Resource)
-                            {
-                                types.intern(TyData::Managed(r_inner))
-                            } else {
-                                elem
-                            };
-                            let inner = types.intern(TyData::Opaque(OpaqueKind::Mutex(payload)));
-                            Ok(types.intern(TyData::Desc(inner)))
-                        }
+                        "Mutex" => Ok(types.intern(TyData::Opaque(OpaqueKind::Mutex(elem)))),
                         _ => Ok(types.intern(TyData::Opaque(OpaqueKind::MutexGuard(elem)))),
-                    };
-                }
-                if name == "Managed" {
-                    let [ast::GenericArg::Type(inner_ast)] = args.as_slice() else {
-                        return Err(diag::error(
-                            diag::TYPE_ARGUMENT,
-                            t.span,
-                            "`Managed<R>` takes one type argument",
-                        ));
-                    };
-                    let resolved = rec!(inner_ast)?;
-                    return if let TyData::Desc(inner) = types.data(resolved).clone() {
-                        Ok(types.intern(TyData::Managed(inner)))
-                    } else {
-                        Err(diag::error(
-                            diag::RESOURCE_TYPE,
-                            t.span,
-                            "`Managed<R>` requires a resource, `Store<T>` or `ByteBuffer` type",
-                        ))
                     };
                 }
             }
@@ -663,11 +591,7 @@ pub(super) fn resolve_type_full(
                         }
                     }
                     let adt_ty = types.intern_adt_scoped(adt, tys, regions, scope_addrs);
-                    if adt_kinds[adt.0 as usize] == AdtKind::Resource {
-                        Ok(types.intern(TyData::Desc(adt_ty)))
-                    } else {
-                        Ok(adt_ty)
-                    }
+                    Ok(adt_ty)
                 }
                 Some(ItemRef::TypeAlias(ta_mod, ta_idx)) => {
                     let (arity, target) = modules[ta_mod.0 as usize].type_aliases[ta_idx as usize];
@@ -1181,16 +1105,13 @@ pub(super) fn collect_scope_ptr_regions_only(ty: Ty, types: &Types, out: &mut Ha
         }
         | TyData::RawPtr {
             pointee: element, ..
-        }
-        | TyData::Managed(element)
-        | TyData::Desc(element) => collect_scope_ptr_regions_only(*element, types, out),
+        } => collect_scope_ptr_regions_only(*element, types, out),
         TyData::ErrorUnion { ok, err } => {
             collect_scope_ptr_regions_only(*ok, types, out);
             collect_scope_ptr_regions_only(*err, types, out);
         }
         TyData::Opaque(
-            OpaqueKind::OwnedStore(e)
-            | OpaqueKind::Mutex(e)
+            OpaqueKind::Mutex(e)
             | OpaqueKind::MutexGuard(e)
             | OpaqueKind::Pool(e)
             | OpaqueKind::Vec(e)
@@ -1198,8 +1119,7 @@ pub(super) fn collect_scope_ptr_regions_only(ty: Ty, types: &Types, out: &mut Ha
             | OpaqueKind::AsyncTask { result: e, .. },
         ) => collect_scope_ptr_regions_only(*e, types, out),
         TyData::Opaque(
-            OpaqueKind::ByteBuffer
-            | OpaqueKind::ForeignHandle
+            OpaqueKind::ForeignHandle
             | OpaqueKind::CVoid
             | OpaqueKind::ForeignCallback { .. }
             | OpaqueKind::SyncCell(_)
@@ -1211,7 +1131,7 @@ pub(super) fn collect_scope_ptr_regions_only(ty: Ty, types: &Types, out: &mut Ha
         | TyData::Closure { .. }
         | TyData::ImplCallable { .. }
         | TyData::Dyn { .. }
-        | TyData::OwnedDyn { .. }
+        | TyData::BoxDyn { .. }
         | TyData::Assoc { .. }
         | TyData::Unit
         | TyData::Bool
@@ -1582,7 +1502,6 @@ fn collect_go_scope_targets_expr(e: &ast::Expr, out: &mut Vec<String>) {
         | ast::ExprKind::Deref { expr: inner }
         | ast::ExprKind::AddrOf { expr: inner, .. }
         | ast::ExprKind::Propagate { expr: inner }
-        | ast::ExprKind::Give { expr: inner }
         | ast::ExprKind::Place { expr: inner, .. }
         | ast::ExprKind::Member { object: inner, .. }
         | ast::ExprKind::TypeApply { callee: inner, .. }
@@ -1792,7 +1711,6 @@ pub(super) fn collect_place_targets_expr(e: &ast::Expr, out: &mut Vec<Option<Str
         | ast::ExprKind::Deref { expr: inner }
         | ast::ExprKind::AddrOf { expr: inner, .. }
         | ast::ExprKind::Propagate { expr: inner }
-        | ast::ExprKind::Give { expr: inner }
         | ast::ExprKind::Member { object: inner, .. }
         | ast::ExprKind::TypeApply { callee: inner, .. } => collect_place_targets_expr(inner, out),
         ast::ExprKind::Return(Some(inner)) => collect_place_targets_expr(inner, out),
@@ -2028,7 +1946,6 @@ pub(super) fn collect_calls_expr(e: &ast::Expr, out: &mut Vec<(String, Vec<Strin
         | ast::ExprKind::AddrOf { .. }
         | ast::ExprKind::OptionalChain { .. }
         | ast::ExprKind::Xor { .. }
-        | ast::ExprKind::Give { .. }
         | ast::ExprKind::Pipeline { .. }
         | ast::ExprKind::TypeApply { .. }
         | ast::ExprKind::Index { .. }

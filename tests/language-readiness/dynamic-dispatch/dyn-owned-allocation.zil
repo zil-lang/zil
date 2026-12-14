@@ -1,10 +1,10 @@
 trait Read{fn read(self:Self^)->i32;}
-package A{manages data:ByteBuffer;pub n:i32}
+struct A{data:Vec<u8>;pub n:i32}
 impl Read for A{fn read(self:Self^)->i32{return self.n}}
-fn build()->OwnedDyn<dyn Read>!DynCreateError{
-    let data=bytes_new();
-    bytes_reserve(data,64);
-    return owned_dyn::<dyn Read>(A{data:give data,n:41})
+fn build()->Box<dyn Read>!DynCreateError{
+    let data=Vec.new();
+    data.reserve(64);
+    return box_new::<dyn Read>(A{data:data,n:41})
 }
 fn read_one()->i32!DynCreateError{
     let owner=build()!;

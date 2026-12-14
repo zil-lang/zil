@@ -78,9 +78,7 @@ impl<'a> FnEmitter<'a> {
                 Some(
                     TyKind::Ref { pointee, .. }
                     | TyKind::ScopePtr { pointee, .. }
-                    | TyKind::RawPtr { pointee, .. }
-                    | TyKind::Managed(pointee)
-                    | TyKind::Desc(pointee),
+                    | TyKind::RawPtr { pointee, .. },
                 ) => Ok(*pointee),
                 _ => Err(BodyEmitError::new("deref on non-pointer")),
             },
@@ -218,11 +216,10 @@ impl<'a> FnEmitter<'a> {
                         Some(TyKind::Ref { pointee, .. }) => {
                             matches!(self.tys().get(*pointee), Some(TyKind::Slice(_)))
                         }
-                        Some(TyKind::Managed(pointee)) => is_inline_managed(self.tys(), *pointee),
                         _ => false,
                     };
                     if is_transparent {
-                        // Inline Managed or slice ref already resides at `ptr`.
+                        // Slice ref already resides at `ptr`.
                         ty = self.step_ty(ty, *step)?;
                     } else {
                         let loaded = self.fresh();
@@ -272,7 +269,7 @@ impl<'a> FnEmitter<'a> {
                         .get_adt(adt)
                         .ok_or_else(|| BodyEmitError::new("missing ADT"))?;
                     match def.kind {
-                        AdtKind::Record | AdtKind::Package | AdtKind::Resource => {
+                        AdtKind::Record => {
                             let gep = self.fresh();
                             let _ = writeln!(
                                 self.out,
@@ -593,177 +590,6 @@ impl<'a> FnEmitter<'a> {
             return Ok(());
         };
         match kind {
-            TyKind::Managed(inner) => {
-                let inline = is_inline_managed(self.tys(), inner);
-                let handle = if inline {
-                    ptr.to_string()
-                } else {
-                    let h = self.fresh();
-                    let _ = writeln!(self.out, "  {h} = load ptr, ptr {ptr}");
-                    h
-                };
-                match self.tys().get(inner).cloned() {
-                    Some(TyKind::Adt { adt, .. }) => {
-                        if abandon_mode && let Some(abandon_fn_id) = self.module.abandon_fn(adt) {
-                            let sym = self.use_fn(abandon_fn_id);
-                            let _ = writeln!(self.out, "  call void @{sym}(ptr {handle})");
-                        } else if let Some(drop_fn_id) = self.module.drop_fn(adt) {
-                            let sym = self.use_fn(drop_fn_id);
-                            let _ = writeln!(self.out, "  call void @{sym}(ptr {handle})");
-                        }
-                    }
-                    Some(TyKind::Opaque(OpaqueTy::ByteBuffer)) => {
-                        let data_slot = self.fresh();
-                        let _ = writeln!(
-                            self.out,
-                            "  {data_slot} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {handle}, i32 0, i32 0"
-                        );
-                        let data = self.fresh();
-                        let _ = writeln!(self.out, "  {data} = load ptr, ptr {data_slot}");
-                        let _ = writeln!(self.out, "  call void @free(ptr {data})");
-                    }
-                    Some(TyKind::Opaque(OpaqueTy::OwnedStore { element: elem })) => {
-                        let data_slot = self.fresh();
-                        let _ = writeln!(
-                            self.out,
-                            "  {data_slot} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {handle}, i32 0, i32 0"
-                        );
-                        let data = self.fresh();
-                        let _ = writeln!(self.out, "  {data} = load ptr, ptr {data_slot}");
-                        let len_slot = self.fresh();
-                        let _ = writeln!(
-                            self.out,
-                            "  {len_slot} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {handle}, i32 0, i32 1"
-                        );
-                        let len = self.fresh();
-                        let _ = writeln!(self.out, "  {len} = load i64, ptr {len_slot}");
-                        let elem_llvm = llvm_storage_ty(self.tys(), elem)?;
-                        let idx_slot = self.alloc_entry("i64");
-                        let _ = writeln!(self.out, "  store i64 0, ptr {idx_slot}");
-                        let head = self.fresh();
-                        let body_bb = self.fresh();
-                        let done = self.fresh();
-                        let (hl, bl, dl) = (&head[1..], &body_bb[1..], &done[1..]);
-                        let _ = writeln!(self.out, "  br label %{hl}");
-                        let _ = writeln!(self.out, "{hl}:");
-                        let cur = self.fresh();
-                        let _ = writeln!(self.out, "  {cur} = load i64, ptr {idx_slot}");
-                        let cond = self.fresh();
-                        let _ = writeln!(self.out, "  {cond} = icmp slt i64 {cur}, {len}");
-                        let _ = writeln!(self.out, "  br i1 {cond}, label %{bl}, label %{dl}");
-                        let _ = writeln!(self.out, "{bl}:");
-                        let elem_ptr = self.fresh();
-                        let _ = writeln!(
-                            self.out,
-                            "  {elem_ptr} = getelementptr inbounds {elem_llvm}, ptr {data}, i64 {cur}"
-                        );
-                        self.emit_cleanup_ptr(&elem_ptr, elem, abandon_mode)?;
-                        let next = self.fresh();
-                        let _ = writeln!(self.out, "  {next} = add i64 {cur}, 1");
-                        let _ = writeln!(self.out, "  store i64 {next}, ptr {idx_slot}");
-                        let _ = writeln!(self.out, "  br label %{hl}");
-                        let _ = writeln!(self.out, "{dl}:");
-                        let _ = writeln!(self.out, "  call void @free(ptr {data})");
-                    }
-                    Some(TyKind::Opaque(OpaqueTy::Mutex { payload: elem })) => {
-                        if !self.is_windows {
-                            let rc = self.fresh();
-                            let ok = self.fresh();
-                            let tid = self.tmp;
-                            self.tmp += 1;
-                            let l_ok = format!("md_ok_{tid}");
-                            let l_ab = format!("md_ab_{tid}");
-                            let _ = writeln!(
-                                self.out,
-                                "  {rc} = call i32 @pthread_mutex_destroy(ptr {handle})"
-                            );
-                            let _ = writeln!(self.out, "  {ok} = icmp eq i32 {rc}, 0");
-                            let _ =
-                                writeln!(self.out, "  br i1 {ok}, label %{l_ok}, label %{l_ab}");
-                            let _ = writeln!(self.out, "{l_ab}:");
-                            let _ = writeln!(self.out, "  call void @abort()");
-                            let _ = writeln!(self.out, "  unreachable");
-                            let _ = writeln!(self.out, "{l_ok}:");
-                        }
-                        let pay_ptr = self.fresh();
-                        let _ = writeln!(
-                            self.out,
-                            "  {pay_ptr} = getelementptr inbounds i8, ptr {handle}, i64 64"
-                        );
-                        self.emit_cleanup_ptr(&pay_ptr, elem, abandon_mode)?;
-                    }
-                    Some(TyKind::Opaque(OpaqueTy::MutexGuard { .. })) => {
-                        if self.is_windows {
-                            let _ = writeln!(
-                                self.out,
-                                "  call void @ReleaseSRWLockExclusive(ptr {handle})"
-                            );
-                        } else {
-                            let rc = self.fresh();
-                            let ok = self.fresh();
-                            let tid = self.tmp;
-                            self.tmp += 1;
-                            let l_ok = format!("mgu_ok_{tid}");
-                            let l_ab = format!("mgu_ab_{tid}");
-                            let _ = writeln!(
-                                self.out,
-                                "  {rc} = call i32 @pthread_mutex_unlock(ptr {handle})"
-                            );
-                            let _ = writeln!(self.out, "  {ok} = icmp eq i32 {rc}, 0");
-                            let _ =
-                                writeln!(self.out, "  br i1 {ok}, label %{l_ok}, label %{l_ab}");
-                            let _ = writeln!(self.out, "{l_ab}:");
-                            let _ = writeln!(self.out, "  call void @abort()");
-                            let _ = writeln!(self.out, "  unreachable");
-                            let _ = writeln!(self.out, "{l_ok}:");
-                        }
-                        return Ok(());
-                    }
-                    Some(TyKind::OwnedDyn { .. }) => {
-                        self.emit_owned_dyn_drop(ptr);
-                        return Ok(());
-                    }
-                    Some(
-                        TyKind::Unit
-                        | TyKind::Bool
-                        | TyKind::Never
-                        | TyKind::Int(_)
-                        | TyKind::Float(_)
-                        | TyKind::Tuple(_)
-                        | TyKind::Array { .. }
-                        | TyKind::Slice(_)
-                        | TyKind::Ref { .. }
-                        | TyKind::ScopePtr { .. }
-                        | TyKind::RawPtr { .. }
-                        | TyKind::Managed(_)
-                        | TyKind::Desc(_)
-                        | TyKind::ErrorUnion { .. }
-                        | TyKind::FnPtr { .. }
-                        | TyKind::Closure { .. }
-                        | TyKind::Dyn { .. }
-                        | TyKind::Param(_)
-                        | TyKind::Opaque(
-                            OpaqueTy::SyncCell { .. }
-                            | OpaqueTy::ForeignHandle
-                            | OpaqueTy::CWideString
-                            | OpaqueTy::CVoid
-                            | OpaqueTy::ForeignCallback { .. }
-                            | OpaqueTy::ScopeArena { .. }
-                            | OpaqueTy::Pool { .. }
-                            | OpaqueTy::Vec { .. }
-                            | OpaqueTy::PoolKey { .. }
-                            | OpaqueTy::Cell { .. }
-                            | OpaqueTy::AsyncTaskScope { .. }
-                            | OpaqueTy::AsyncTask { .. },
-                        ),
-                    )
-                    | None => {}
-                }
-                if !inline {
-                    let _ = writeln!(self.out, "  call void @free(ptr {handle})");
-                }
-                Ok(())
-            }
             TyKind::Adt { adt, args } => {
                 let Some(def) = self.tys().get_adt(adt) else {
                     return Ok(());
@@ -783,7 +609,7 @@ impl<'a> FnEmitter<'a> {
                     return Ok(());
                 }
                 match def.kind {
-                    AdtKind::Package | AdtKind::Record => {
+                    AdtKind::Record => {
                         // Run user `impl Drop` FIRST while all fields and any `__scope_arena`
                         // slots are still alive (`zil_scope.md §9`), then drop fields in
                         // declaration order (so `__scope_arena` drops LAST).
@@ -888,7 +714,6 @@ impl<'a> FnEmitter<'a> {
                         let _ = writeln!(self.out, "{done_lbl}:");
                         Ok(())
                     }
-                    AdtKind::Resource => Ok(()),
                 }
             }
             TyKind::Tuple(elems) => {
@@ -981,6 +806,36 @@ impl<'a> FnEmitter<'a> {
                 self.emit_cleanup_ptr(&err_ptr, err, abandon_mode)?;
                 let _ = writeln!(self.out, "  br label %{dl}");
                 let _ = writeln!(self.out, "{dl}:");
+                Ok(())
+            }
+            TyKind::Opaque(OpaqueTy::Mutex { payload: elem }) => {
+                let handle = self.fresh();
+                let _ = writeln!(self.out, "  {handle} = load ptr, ptr {ptr}");
+                if !self.is_windows {
+                    let rc = self.fresh();
+                    let ok = self.fresh();
+                    let tid = self.tmp;
+                    self.tmp += 1;
+                    let l_ok = format!("mdo_ok_{tid}");
+                    let l_ab = format!("mdo_ab_{tid}");
+                    let _ = writeln!(
+                        self.out,
+                        "  {rc} = call i32 @pthread_mutex_destroy(ptr {handle})"
+                    );
+                    let _ = writeln!(self.out, "  {ok} = icmp eq i32 {rc}, 0");
+                    let _ = writeln!(self.out, "  br i1 {ok}, label %{l_ok}, label %{l_ab}");
+                    let _ = writeln!(self.out, "{l_ab}:");
+                    let _ = writeln!(self.out, "  call void @abort()");
+                    let _ = writeln!(self.out, "  unreachable");
+                    let _ = writeln!(self.out, "{l_ok}:");
+                }
+                let pay_ptr = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {pay_ptr} = getelementptr inbounds i8, ptr {handle}, i64 64"
+                );
+                self.emit_cleanup_ptr(&pay_ptr, elem, abandon_mode)?;
+                let _ = writeln!(self.out, "  call void @free(ptr {handle})");
                 Ok(())
             }
             TyKind::Opaque(OpaqueTy::MutexGuard { .. }) => {
@@ -1103,7 +958,7 @@ impl<'a> FnEmitter<'a> {
                 );
                 Ok(())
             }
-            TyKind::OwnedDyn { .. } => {
+            TyKind::BoxDyn { .. } => {
                 self.emit_owned_dyn_drop(ptr);
                 Ok(())
             }
@@ -1116,7 +971,6 @@ impl<'a> FnEmitter<'a> {
             | TyKind::Ref { .. }
             | TyKind::ScopePtr { .. }
             | TyKind::RawPtr { .. }
-            | TyKind::Desc(_)
             | TyKind::FnPtr { .. }
             | TyKind::Dyn { .. }
             | TyKind::Param(_)
@@ -1291,21 +1145,6 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  store ptr {res}, ptr {d_ptr}");
                 Ok(())
             }
-            Rvalue::Describe { place } => {
-                let (p_ptr, p_ty) = self.emit_place_ptr(place)?;
-                let inline = matches!(
-                    self.tys().get(p_ty),
-                    Some(TyKind::Managed(inner)) if is_inline_managed(self.tys(), *inner)
-                );
-                if inline {
-                    let _ = writeln!(self.out, "  store ptr {p_ptr}, ptr {d_ptr}");
-                } else {
-                    let handle = self.fresh();
-                    let _ = writeln!(self.out, "  {handle} = load ptr, ptr {p_ptr}");
-                    let _ = writeln!(self.out, "  store ptr {handle}, ptr {d_ptr}");
-                }
-                Ok(())
-            }
             Rvalue::Aggregate { kind, operands } => {
                 if d_llvm == "void" {
                     return Ok(());
@@ -1358,7 +1197,7 @@ impl<'a> FnEmitter<'a> {
                             .get_adt(*adt)
                             .ok_or_else(|| BodyEmitError::new("missing ADT"))?;
                         match def.kind {
-                            AdtKind::Record | AdtKind::Package | AdtKind::Resource => {
+                            AdtKind::Record => {
                                 for (i, op) in operands.iter().enumerate() {
                                     let (v, lt, _) = self.emit_operand(op)?;
                                     let gep = self.fresh();

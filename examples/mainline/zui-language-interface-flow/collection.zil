@@ -1,6 +1,6 @@
-pub fn empty<T: StoreElement>() -> Store<T> contract { result(create) } { return store_new() }
-pub fn reserve<T: StoreElement>(items: Store<T>, capacity: i64) -> bool { return store_reserve(items, capacity) }
-pub fn push<T: StoreElement>(items: Store<T>, item: T) -> void!T { return store_push(items, item) }
-pub fn pop<T: StoreElement>(items: Store<T>) -> T!void { return store_pop(items) }
-pub fn len<T: StoreElement>(items: Store<T>) -> i64 { return store_len(items) }
-pub fn relay<T: StoreElement>(give items: Store<T>) -> Store<T> contract { result(give) } { return give items }
+pub fn empty<T>() -> Vec<T> { return Vec.new() }
+pub fn reserve<T>(items: Vec<T>, capacity: i64) -> bool { return items.reserve(capacity) }
+pub fn push<T>(items: Vec<T>, item: T) -> void!T { return items.push(item) }
+pub fn pop<T>(items: Vec<T>) -> T!void { return items.pop() }
+pub fn len<T>(items: Vec<T>) -> i64 { return items.len() }
+pub fn relay<T>(items: Vec<T>) -> Vec<T> { return items }

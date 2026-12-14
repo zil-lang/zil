@@ -1744,7 +1744,7 @@ entry:
     }
 
     #[test]
-    fn bytes_grow_helper_passes_structured_builder_and_preflight() {
+    fn vec_grow_helper_passes_structured_builder_and_preflight() {
         let ir = r#"; ZIL Verified Body IR -> LLVM 23 IR
 target triple = "x86_64-unknown-linux-gnu"
 
@@ -1752,7 +1752,7 @@ declare ptr @calloc(i64, i64) nobuiltin
 declare ptr @realloc(ptr, i64) nobuiltin
 declare void @free(ptr) nobuiltin
 
-define internal i1 @__zil_bytes_grow(ptr %h, i64 %cap) {
+define internal i1 @__zil_vec_grow_helper(ptr %h, i64 %cap) {
 entry:
   %is_zero = icmp eq i64 %cap, 0
   %doubled = shl i64 %cap, 1
@@ -1773,9 +1773,9 @@ fail:
 "#;
         let triple = "x86_64-unknown-linux-gnu";
         let module = build_structured_module(ir, triple, "bytes-grow-preflight")
-            .expect("__zil_bytes_grow must parse into structured LLVM API model");
+            .expect("__zil_vec_grow_helper must parse into structured LLVM API model");
         zil_llvm_api::validate_module(&module)
-            .expect("__zil_bytes_grow must pass zil-llvm-api preflight");
+            .expect("__zil_vec_grow_helper must pass zil-llvm-api preflight");
     }
 
     #[test]

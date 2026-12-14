@@ -1,5 +1,5 @@
 //! End-to-end native execution, OOM cleanup, source safety, and Raw/Wire IR
-//! verification tests for L2 Batch 2 (`OwnedDyn<dyn Trait, Context<'a>>`
+//! verification tests for L2 Batch 2 (`Box<dyn Trait, Context<'a>>`
 //! borrowed providers).
 
 use std::path::{Path, PathBuf};
@@ -168,15 +168,15 @@ fn borrowed_dyn_provider_drop_order_and_oom_cleanup_native() {
     let src = r#"
 extern "C" fn putchar(code: i32) -> i32;
 
-resource Token { code: i32 }
+struct Token { code: i32 }
 impl Drop for Token {
-    fn drop(self: Self) {
+    fn drop(self~) {
         unsafe { putchar(self.code) }
     }
 }
 
 struct Context<@a> { leaf: i32~a }
-package Provider<@a> { pointer: i32~a; manages token: Token }
+struct Provider<@a> { pointer: i32~a; token: Token }
 
 trait Change {
     fn step(self: Self~) -> i32;
@@ -190,7 +190,7 @@ impl<@a> Change for Provider<@a> {
 }
 
 fn run<@a>(value: i32~a) -> i32 {
-    match owned_dyn::<dyn Change, Context<@a>>(Provider::<@a> { pointer: value, token: Token { code: 68 } }) {
+    match box_new::<dyn Change, Context<@a>>(Provider::<@a> { pointer: value, token: Token { code: 68 } }) {
         .err(_) => { return 99 },
         .ok(owner) => {
             var handle = owner
@@ -251,7 +251,7 @@ void *calloc(size_t nmemb, size_t size) {
 fn borrowed_dyn_provider_safety_negatives_are_rejected() {
     let dir = temp_dir("safety-negatives");
 
-    // 1. Local borrow escaping via returned OwnedDyn<dyn Change, Context<'a>>.
+    // 1. Local borrow escaping via returned Box<dyn Change, Context<'a>>.
     check_rejected(
         &dir,
         "local_borrow_escape",
@@ -262,9 +262,9 @@ trait Change { fn step(self: Self~) -> i32; }
 impl<@a> Change for Provider<@a> {
     fn step(self: Self~) -> i32 { self.pointer.* += 1; return self.pointer.* }
 }
-fn escape<@a>(_unused: i32~a) -> OwnedDyn<dyn Change, Context<@a>>!DynCreateError {
+fn escape<@a>(_unused: i32~a) -> Box<dyn Change, Context<@a>>!DynCreateError {
     var local = 7
-    return owned_dyn::<dyn Change, Context<@a>>(Provider::<@a> { pointer: local~ })
+    return box_new::<dyn Change, Context<@a>>(Provider::<@a> { pointer: local~ })
 }
 fn main() -> i32 {
     var x = 1
@@ -287,7 +287,7 @@ impl<@a> Change for Provider<@a> {
 }
 fn main() -> i32 {
     var x = 10
-    match owned_dyn::<dyn Change, Context<@a>>(Provider { pointer: x~ }) {
+    match box_new::<dyn Change, Context<@a>>(Provider { pointer: x~ }) {
         .err(_) => { return 1 }
         .ok(owner) => {
             var h = owner
@@ -300,7 +300,7 @@ fn main() -> i32 {
         "E-SAFETY-SOLVE",
     );
 
-    // 3. Invariant region mismatch on OwnedDyn<dyn Set<'a>, Context<'a>>.
+    // 3. Invariant region mismatch on Box<dyn Set<'a>, Context<'a>>.
     check_rejected(
         &dir,
         "invariant_region_mismatch",
@@ -315,10 +315,10 @@ impl<@p> Set<@p> for Pointer<@p> {
     fn set(self: Self~, next: i32^p) { self.value = next }
     fn read(self: Self^) -> i32 { return self.value.* }
 }
-fn create<@a>(initial: i32^a) -> OwnedDyn<dyn Set<@a>, Context<@a>>!DynCreateError {
-    return owned_dyn::<dyn Set<@a>, Context<@a>>(Pointer::<@a> { value: initial })
+fn create<@a>(initial: i32^a) -> Box<dyn Set<@a>, Context<@a>>!DynCreateError {
+    return box_new::<dyn Set<@a>, Context<@a>>(Pointer::<@a> { value: initial })
 }
-fn update<@a>(owner: OwnedDyn<dyn Set<@a>, Context<@a>>~, next: i32^a) {
+fn update<@a>(owner: Box<dyn Set<@a>, Context<@a>>~, next: i32^a) {
     owner.set(next)
 }
 fn bad<@a, @b>(initial: i32^a, shorter: i32^b) -> i32 {
@@ -340,7 +340,7 @@ fn main() -> i32 {
         "E-SAFETY-SOLVE",
     );
 
-    // 4. Erasing borrowed Provider<'a> into context-free OwnedDyn<dyn Change>.
+    // 4. Erasing borrowed Provider<'a> into context-free Box<dyn Change>.
     check_rejected(
         &dir,
         "erasing_borrow_without_context",
@@ -350,8 +350,8 @@ trait Change { fn step(self: Self~) -> i32; }
 impl<@a> Change for Provider<@a> {
     fn step(self: Self~) -> i32 { self.pointer.* += 1; return self.pointer.* }
 }
-fn bad<@a>(value: i32~a) -> OwnedDyn<dyn Change>!DynCreateError {
-    return owned_dyn::<dyn Change>(Provider::<@a> { pointer: value })
+fn bad<@a>(value: i32~a) -> Box<dyn Change>!DynCreateError {
+    return box_new::<dyn Change>(Provider::<@a> { pointer: value })
 }
 fn main() -> i32 {
     var x = 1
@@ -372,8 +372,8 @@ trait Read { fn read(self: Self^) -> i32; }
 impl<@a, @b> Read for Provider<@a, @b> {
     fn read(self: Self^) -> i32 { return self.first.* + self.second.* }
 }
-fn bad<@a, @b>(x: i32^a, y: i32^b) -> OwnedDyn<dyn Read, Context<@a>>!DynCreateError {
-    return owned_dyn::<dyn Read, Context<@a>>(Provider::<@a, @b> { first: x, second: y })
+fn bad<@a, @b>(x: i32^a, y: i32^b) -> Box<dyn Read, Context<@a>>!DynCreateError {
+    return box_new::<dyn Read, Context<@a>>(Provider::<@a, @b> { first: x, second: y })
 }
 fn main() -> i32 {
     let a = 1
@@ -395,12 +395,12 @@ trait Change { fn step(self: Self~) -> i32; }
 impl<@a> Change for Provider<@a> {
     fn step(self: Self~) -> i32 { self.pointer.* += 1; return self.pointer.* }
 }
-fn take<@a>(h: OwnedDyn<dyn Change, Context<@a>>) -> i32 {
+fn take<@a>(h: Box<dyn Change, Context<@a>>) -> i32 {
     var owned = h
     return owned.step()
 }
 fn run<@a>(value: i32~a) -> i32 {
-    match owned_dyn::<dyn Change, Context<@a>>(Provider::<@a> { pointer: value }) {
+    match box_new::<dyn Change, Context<@a>>(Provider::<@a> { pointer: value }) {
         .err(_) => { return 0 }
         .ok(owner) => {
             let a = take(owner)
@@ -414,7 +414,7 @@ fn main() -> i32 { var x = 1; return run(x~) }
         "E-SAFETY-SOLVE",
     );
 
-    // 7. Context-free OwnedDyn<dyn Change> cannot unify with OwnedDyn<dyn Change, Context<'a>>.
+    // 7. Context-free Box<dyn Change> cannot unify with Box<dyn Change, Context<'a>>.
     check_rejected(
         &dir,
         "context_vs_contextless_type_mismatch",
@@ -423,8 +423,8 @@ struct Context<@a> { leaf: i32^a }
 struct Plain { value: i32 }
 trait Read { fn read(self: Self^) -> i32; }
 impl Read for Plain { fn read(self: Self^) -> i32 { return self.value } }
-fn bad<@a>(_unused: i32^a) -> OwnedDyn<dyn Read, Context<@a>>!DynCreateError {
-    return owned_dyn::<dyn Read>(Plain { value: 1 })
+fn bad<@a>(_unused: i32^a) -> Box<dyn Read, Context<@a>>!DynCreateError {
+    return box_new::<dyn Read>(Plain { value: 1 })
 }
 fn main() -> i32 {
     let x = 1
@@ -487,7 +487,7 @@ fn raw_wire_forged_owned_dyn_context_bypass_is_rejected_by_checker() {
             result: i32_ty,
         }],
     });
-    let forged_owned_dyn = tys.intern(TyKind::OwnedDyn {
+    let forged_owned_dyn = tys.intern(TyKind::BoxDyn {
         def: dyn_id,
         regions: Vec::new(),
         context: None,
@@ -601,7 +601,7 @@ fn raw_wire_forged_owned_dyn_context_bypass_is_rejected_by_checker() {
                 Block {
                     instructions: vec![],
                     terminator: Terminator::Call {
-                        callee: Callee::Intrinsic(IntrinsicOp::OwnedDynCreate),
+                        callee: Callee::Intrinsic(IntrinsicOp::BoxDynCreate),
                         args: vec![Operand::Move(Place::local(Local(0)))],
                         dest: Place::local(Local(1)),
                         target: BlockId(1),
@@ -668,23 +668,23 @@ fn raw_wire_forged_owned_dyn_context_bypass_is_rejected_by_checker() {
 fn coborrowed_store_owned_dyn_push_pop_and_safety_negatives() {
     let dir = temp_dir("store-owned-dyn");
 
-    // 1. Positive native consumer: Store<OwnedDyn<dyn Read, Context<'a>>> with push,
+    // 1. Positive native consumer: Store<Box<dyn Read, Context<'a>>> with push,
     // store_at read, store_pop (releasing Store lock while keeping provider loan),
     // second push, and deterministic LIFO Drop sequence across all 4 backend/opt configs.
     let pos_src = r#"
 extern "C" fn putchar(code: i32) -> i32;
 
-resource DropTag { code: i32 }
+struct DropTag { code: i32 }
 impl Drop for DropTag {
-    fn drop(self: Self) {
-        unsafe { putchar(.code) }
+    fn drop(self~) {
+        unsafe { putchar(self.code) }
     }
 }
 
 struct Context<@a> { leaf: i32^a }
 
-package Provider<@a> {
-    manages tag: DropTag,
+struct Provider<@a> {
+    tag: DropTag,
     pointer: i32^a,
 }
 
@@ -699,34 +699,28 @@ impl<@a> Read for Provider<@a> {
 }
 
 fn run<@a>(x: i32^a, y: i32^a) -> i32 {
-    let items: Store<OwnedDyn<dyn Read, Context<@a>>> = store_new();
-    if !store_reserve(items, 2) { return 90 }
-    match owned_dyn::<dyn Read, Context<@a>>(Provider::<@a> {
+    var items: Vec<Box<dyn Read, Context<@a>>> = Vec.new();
+    if !items.reserve(2) { return 90 }
+    match box_new::<dyn Read, Context<@a>>(Provider::<@a> {
         tag: DropTag { code: 65 },
         pointer: x,
     }) {
         .err(_) => { return 91 }
         .ok(o1) => {
-            match store_push(items, o1) {
-                .err(_) => { return 92 }
-                .ok(_) => {}
-            }
-            let first = store_at(items, 0).read();
-            // Pop o1: releases Store borrow so we can push o2, while o1 still borrows x.
-            match store_pop(items) {
-                .err(_) => { return 93 }
-                .ok(popped) => {
-                    match owned_dyn::<dyn Read, Context<@a>>(Provider::<@a> {
+            items.push(o1)
+            let first = items.at(0).read();
+            // Pop o1: releases Vec borrow so we can push o2, while o1 still borrows x.
+            match items.pop() {
+                Option.None() => { return 93 }
+                Option.Some(popped) => {
+                    match box_new::<dyn Read, Context<@a>>(Provider::<@a> {
                         tag: DropTag { code: 66 },
                         pointer: y,
                     }) {
                         .err(_) => { return 94 }
                         .ok(o2) => {
-                            match store_push(items, o2) {
-                                .err(_) => { return 95 }
-                                .ok(_) => {}
-                            }
-                            let second = store_at(items, 0).read();
+                            items.push(o2)
+                            let second = items.at(0).read();
                             let again = popped.read();
                             return (first + second + again) - (10 + 32 + 10)
                         }
@@ -766,17 +760,14 @@ impl<@a> Read for Provider<@a> {
 }
 fn main() -> i32 {
     var data: i32 = 42;
-    let items: Store<OwnedDyn<dyn Read, Context<@a>>> = store_new();
-    if !store_reserve(items, 1) { return 1 }
-    match owned_dyn::<dyn Read, Context<@a>>(Provider::<@a> { pointer: data^ }) {
+    var items: Vec<Box<dyn Read, Context<@_>>> = Vec.new();
+    if !items.reserve(1) { return 1 }
+    match box_new::<dyn Read, Context<@_>>(Provider::<@_> { pointer: data^ }) {
         .err(_) => { return 2 }
         .ok(owner) => {
-            match store_push(items, owner) {
-                .err(_) => { return 3 }
-                .ok(_) => {}
-            }
+            items.push(owner)
             data = 99;
-            return store_at(items, 0).read()
+            return items.at(0).read()
         }
     }
 }
@@ -798,18 +789,15 @@ impl<@a> Read for Provider<@a> {
 }
 fn main() -> i32 {
     var data: i32 = 42;
-    let items: Store<OwnedDyn<dyn Read, Context<@a>>> = store_new();
-    if !store_reserve(items, 1) { return 1 }
-    match owned_dyn::<dyn Read, Context<@a>>(Provider::<@a> { pointer: data^ }) {
+    var items: Vec<Box<dyn Read, Context<@_>>> = Vec.new();
+    if !items.reserve(1) { return 1 }
+    match box_new::<dyn Read, Context<@_>>(Provider::<@_> { pointer: data^ }) {
         .err(_) => { return 2 }
         .ok(owner) => {
-            match store_push(items, owner) {
-                .err(_) => { return 3 }
-                .ok(_) => {}
-            }
-            match store_pop(items) {
-                .err(_) => { return 4 }
-                .ok(popped) => {
+            items.push(owner)
+            match items.pop() {
+                Option.None() => { return 4 }
+                Option.Some(popped) => {
                     data = 99;
                     return popped.read()
                 }
@@ -837,7 +825,7 @@ impl<@a> Bump for MutProvider<@a> {
     }
 }
 fn bad<@a>(x: i32~a) -> i32 {
-    match owned_dyn::<dyn Bump, SharedCtx<@a>>(MutProvider::<@a> { pointer: x }) {
+    match box_new::<dyn Bump, SharedCtx<@a>>(MutProvider::<@a> { pointer: x }) {
         .ok(owner) => {
             var current = owner;
             return current.bump()
@@ -957,7 +945,7 @@ fn raw_wire_valid_cert_forged_exclusive_provider_in_shared_context_rejected() {
             result: i32_ty,
         }],
     });
-    let forged_dyn_ty = tys.intern(TyKind::OwnedDyn {
+    let forged_dyn_ty = tys.intern(TyKind::BoxDyn {
         def: dyn_id,
         regions: Vec::new(),
         context: Some(ctx_ty),
@@ -1043,7 +1031,7 @@ fn raw_wire_valid_cert_forged_exclusive_provider_in_shared_context_rejected() {
                 Block {
                     instructions: vec![],
                     terminator: Terminator::Call {
-                        callee: Callee::Intrinsic(IntrinsicOp::OwnedDynCreate),
+                        callee: Callee::Intrinsic(IntrinsicOp::BoxDynCreate),
                         args: vec![Operand::Move(Place::local(Local(0)))],
                         dest: Place::local(Local(1)),
                         target: BlockId(1),
@@ -1109,16 +1097,16 @@ fn dyn_trait_lifetime_return_multi_provider_and_after_owner_drop_native() {
     let src = r#"
 extern "C" fn putchar(code: i32) -> i32;
 
-resource DropTag { code: i32 }
+struct DropTag { code: i32 }
 impl Drop for DropTag {
-    fn drop(self: Self) {
+    fn drop(self~) {
         unsafe { putchar(self.code) }
     }
 }
 
 struct Context<@a> { text: [u8]^a }
-package LeftProvider<@a> { text: [u8]^a; manages tag: DropTag }
-package RightProvider<@a> { prefix: i32; text: [u8]^a; manages tag: DropTag }
+struct LeftProvider<@a> { text: [u8]^a; tag: DropTag }
+struct RightProvider<@a> { prefix: i32; text: [u8]^a; tag: DropTag }
 
 trait Text<@a> {
     fn text(self: Self^) -> [u8]^a;
@@ -1136,14 +1124,14 @@ fn make_provider<@a>(
     pick_left: bool,
     left: [u8]^a,
     right: [u8]^a,
-) -> OwnedDyn<dyn Text<@a>, Context<@a>>!DynCreateError {
+) -> Box<dyn Text<@a>, Context<@a>>!DynCreateError {
     if pick_left {
-        return owned_dyn::<dyn Text<@a>, Context<@a>>(LeftProvider::<@a> {
+        return box_new::<dyn Text<@a>, Context<@a>>(LeftProvider::<@a> {
             text: left,
             tag: DropTag { code: 76 },
         });
     }
-    return owned_dyn::<dyn Text<@a>, Context<@a>>(RightProvider::<@a> {
+    return box_new::<dyn Text<@a>, Context<@a>>(RightProvider::<@a> {
         prefix: 7,
         text: right,
         tag: DropTag { code: 82 },
@@ -1164,7 +1152,7 @@ fn pick_second_region<@x, @y>(_first: [u8]^x, second: [u8]^y) -> [u8]^y {
     }
 }
 
-fn forward_owner_ref<@a>(owner: OwnedDyn<dyn Text<@a>, Context<@a>>^) -> [u8]^a {
+fn forward_owner_ref<@a>(owner: Box<dyn Text<@a>, Context<@a>>^) -> [u8]^a {
     return owner.text()
 }
 
@@ -1221,7 +1209,7 @@ impl LocalView for Provider {
     fn view(self: Self^) -> i32^ { return self.local^ }
 }
 fn bad<@a>(seed: [u8]^a) -> i32^a {
-    match owned_dyn::<dyn LocalView, Context<@a>>(Provider { local: 42 }) {
+    match box_new::<dyn LocalView, Context<@a>>(Provider { local: 42 }) {
         .err(_) => { return bad(seed) },
         .ok(owner) => {
             let p: i32^a = owner.view();
@@ -1246,7 +1234,7 @@ impl<@a> Bad<@a> for Provider<@a> {
     fn get_local(self: Self^) -> i32^a { return self.local^ }
 }
 fn bad<@a>(seed: [u8]^a) -> i32^a {
-    match owned_dyn::<dyn Bad<@a>, Context<@a>>(Provider::<@a> { text: seed, local: 42 }) {
+    match box_new::<dyn Bad<@a>, Context<@a>>(Provider::<@a> { text: seed, local: 42 }) {
         .err(_) => { return bad(seed) },
         .ok(owner) => { return owner.get_local() }
     }
@@ -1256,7 +1244,7 @@ fn main() -> i32 { let p = bad("abc"); return p.* }
         "E-SAFETY",
     );
 
-    // 3. Returning &'b [u8] from OwnedDyn<dyn Text<'b>, Context<'b>> when &'a [u8]
+    // 3. Returning &'b [u8] from Box<dyn Text<'b>, Context<'b>> when &'a [u8]
     //    is required ('b does not outlive 'a) MUST be rejected.
     check_rejected(
         &dir,
@@ -1269,7 +1257,7 @@ impl<@a> Text<@a> for Provider<@a> {
     fn text(self: Self^) -> [u8]^a { return self.text }
 }
 fn bad<@a, @b>(first: [u8]^a, second: [u8]^b) -> [u8]^a {
-    match owned_dyn::<dyn Text<@b>, Context<@b>>(Provider::<@b> { text: second }) {
+    match box_new::<dyn Text<@b>, Context<@b>>(Provider::<@b> { text: second }) {
         .err(_) => { return first },
         .ok(owner) => { return owner.text() }
     }
@@ -1305,8 +1293,8 @@ trait View<@a> { fn view(self: Self^) -> i32^a; }
 impl<@a> View<@a> for Provider<@a> {
     fn view(self: Self^) -> i32^a { return self.val }
 }
-fn create<@a>(v: i32^a) -> OwnedDyn<dyn View<@a>, Context<@a>>!DynCreateError {
-    return owned_dyn::<dyn View<@a>, Context<@a>>(Provider::<@a> { val: v })
+fn create<@a>(v: i32^a) -> Box<dyn View<@a>, Context<@a>>!DynCreateError {
+    return box_new::<dyn View<@a>, Context<@a>>(Provider::<@a> { val: v })
 }
 fn extract<@a>(v: i32^a) -> i32^a {
     match create(v) {
@@ -1335,8 +1323,8 @@ trait View<@a> { fn view(self: Self^) -> i32^a; }
 impl<@a> View<@a> for Provider<@a> {
     fn view(self: Self^) -> i32^a { return self.val }
 }
-fn create<@a>(v: i32^a) -> OwnedDyn<dyn View<@a>, Context<@a>>!DynCreateError {
-    return owned_dyn::<dyn View<@a>, Context<@a>>(Provider::<@a> { val: v })
+fn create<@a>(v: i32^a) -> Box<dyn View<@a>, Context<@a>>!DynCreateError {
+    return box_new::<dyn View<@a>, Context<@a>>(Provider::<@a> { val: v })
 }
 fn escape() -> i32^ {
     let local: i32 = 42;
@@ -1455,7 +1443,7 @@ fn raw_wire_forged_dyn_lifetime_return_attacks_rejected() {
             Region::Param(_) => vec![Region::Param(0)],
             Region::Static | Region::Var(_) => vec![],
         };
-        let owned_dyn_ty = tys.intern(TyKind::OwnedDyn {
+        let owned_dyn_ty = tys.intern(TyKind::BoxDyn {
             def: dyn_id,
             regions: dyn_regions,
             context: Some(ctx_ty),
@@ -1532,7 +1520,7 @@ fn raw_wire_forged_dyn_lifetime_return_attacks_rejected() {
             },
         };
 
-        // Caller: fn forged<life a>(owner: OwnedDyn<dyn Bad, Context<'a>>) -> &'a i32
+        // Caller: fn forged<life a>(owner: Box<dyn Bad, Context<'a>>) -> &'a i32
         //   r = &owner
         //   out = DynSlot(r, slot 0)
         //   Drop(owner)

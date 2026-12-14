@@ -1,13 +1,10 @@
 // Linux x86_64 POSIX process environment helpers.
 import std.io
 
-extern "C" fn getenv(name: u8^) -> c_handle
-contract { provides(noescape(name)); effects(ffi); };
+extern "C" fn getenv(name: u8^&) -> c_handle;
 extern "C" fn strlen(s: c_handle) -> usize;
-extern "C" fn memcpy(dst: u8~, src: c_handle, n: usize) -> c_handle
-contract { provides(noescape(dst)); effects(ffi); };
-extern "C" fn getcwd(buf: u8~, size: usize) -> c_handle
-contract { provides(noescape(buf)); effects(ffi); };
+extern "C" fn memcpy(dst: u8~&, src: c_handle, n: usize) -> c_handle;
+extern "C" fn getcwd(buf: u8~&, size: usize) -> c_handle;
 extern "C" fn _exit(code: i32);
 extern "C" fn zil_glibc_errno_exchange(next: i32) -> i32;
 extern "C" fn zil_process_arg_count() -> i64;

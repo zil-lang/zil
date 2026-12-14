@@ -4,15 +4,12 @@
 // CRLF text-mode translation. A File owns exactly one fd.
 import std.utf8
 
-extern "C" fn _read(fd: i32, buffer: [u8; 64]~, count: u32) -> i32
-contract { provides(noescape(buffer)); effects(ffi); };
-extern "C" fn _write(fd: i32, buffer: [u8; 64]^, count: u32) -> i32
-contract { provides(noescape(buffer)); effects(ffi); };
+extern "C" fn _read(fd: i32, buffer: [u8; 64]~&, count: u32) -> i32;
+extern "C" fn _write(fd: i32, buffer: [u8; 64]^&, count: u32) -> i32;
 extern "C" fn _dup(fd: i32) -> i32;
 extern "C" fn _close(fd: i32) -> i32;
 extern "C" fn _setmode(fd: i32, mode: i32) -> i32;
-extern "C" fn _wsopen_s(pfd: i32~, path: u8^, oflag: i32, shflag: i32, pmode: i32) -> i32
-contract { provides(noescape(pfd), noescape(path)); effects(ffi); };
+extern "C" fn _wsopen_s(pfd: i32~&, path: u8^&, oflag: i32, shflag: i32, pmode: i32) -> i32;
 extern "C" fn zil_glibc_errno_exchange(next: i32) -> i32;
 
 pub enum Error { Duplicate, Open, InvalidPath, Capacity, Allocation, Read, Write, NoProgress, InvalidResult }

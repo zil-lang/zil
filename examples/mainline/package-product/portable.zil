@@ -1,6 +1,6 @@
 // 206 consumer draft: not yet a language execution or accepted fixture.
-pub resource Marker { pub code: i32 }
-impl Drop for Marker { fn drop(self: Self) { emit(.code) } }
+pub struct Marker { pub code: i32 }
+impl Drop for Marker { fn drop(self~) { emit(self.code) } }
 extern "C" fn putchar(value: i32) -> i32;
 extern "C" fn getchar() -> i32;
 pub fn emit(value: i32) { unsafe { putchar(value) } }

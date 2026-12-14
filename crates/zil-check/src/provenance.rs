@@ -175,7 +175,6 @@ fn compute_task_ops_only_refs(body: &zil_ir::body::Body) -> Vec<bool> {
                         Rvalue::Ref { place, .. }
                         | Rvalue::SliceRef { place, .. }
                         | Rvalue::AddrOf { place, .. }
-                        | Rvalue::Describe { place }
                         | Rvalue::Len(place)
                         | Rvalue::Discriminant(place)
                         | Rvalue::ErrorArm(place) => {
@@ -329,7 +328,6 @@ fn step_provenance_inst(
                 | Rvalue::AddrOf { .. }
                 | Rvalue::PtrCast { .. }
                 | Rvalue::PtrAdd { .. }
-                | Rvalue::Describe { .. }
                 | Rvalue::Aggregate { .. }
                 | Rvalue::Unary { .. }
                 | Rvalue::Binary { .. }
@@ -409,22 +407,13 @@ pub(crate) fn verify_fn_provenance(
     func: &zil_ir::body::Function,
     transfer_reachable: bool,
 ) -> Result<(), CheckError> {
-    use zil_ir::body::{Callee, ForeignCallbackRole, IntrinsicOp, PlaceRoot, Terminator};
+    use zil_ir::body::{Callee, IntrinsicOp, PlaceRoot, Terminator};
 
     let n_blocks = func.body.blocks.len();
     if n_blocks == 0 {
         return Ok(());
     }
     let needs_provenance = func.body.blocks.iter().any(|b| match &b.terminator {
-        Terminator::Call {
-            callee: Callee::Foreign(fid),
-            ..
-        } => module.foreigns.get(fid.index()).is_some_and(|f| {
-            matches!(
-                f.callback_role,
-                Some(ForeignCallbackRole::ScopedRegister | ForeignCallbackRole::ScopedClose)
-            )
-        }),
         Terminator::Call {
             callee: Callee::Intrinsic(IntrinsicOp::ScopedCallback),
             ..
@@ -533,25 +522,9 @@ pub(crate) fn verify_fn_provenance(
             continue;
         };
         match callee {
-            Callee::Foreign(for_id) => {
-                if let Some(fdecl) = module.foreigns.get(for_id.index())
-                    && matches!(
-                        fdecl.callback_role,
-                        Some(
-                            ForeignCallbackRole::ScopedRegister | ForeignCallbackRole::ScopedClose
-                        )
-                    )
-                {
-                    return Err(fail(
-                        "scoped callback provider cannot be called directly outside c_with_callback",
-                    ));
-                }
-            }
             Callee::Intrinsic(IntrinsicOp::ScopedCallback) => {
-                for (slot_idx, want_role) in [
-                    (0usize, ForeignCallbackRole::ScopedRegister),
-                    (1usize, ForeignCallbackRole::ScopedClose),
-                ] {
+                use zil_ir::body::{ForeignAbi, IntTy, OpaqueTy, TyKind};
+                for slot_idx in [0usize, 1usize] {
                     let Some(arg) = args.get(slot_idx) else {
                         return Err(fail(
                             "c_with_callback missing register/close provider argument",
@@ -565,13 +538,43 @@ pub(crate) fn verify_fn_provenance(
                     let Some(fdecl) = module.foreigns.get(for_id.index()) else {
                         return Err(fail("c_with_callback references unknown ForeignId"));
                     };
-                    if fdecl.callback_role != Some(want_role) {
-                        return Err(fail(
-                            "c_with_callback register/close provider role mismatch",
-                        ));
+                    if fdecl.abi != ForeignAbi::C {
+                        return Err(fail("c_with_callback provider must use C ABI"));
+                    }
+                    let is_handle = |tid| {
+                        matches!(
+                            module.tys.get(tid),
+                            Some(TyKind::Opaque(OpaqueTy::ForeignHandle))
+                        )
+                    };
+                    if slot_idx == 0 {
+                        let reg_ok = fdecl.params.len() == 2
+                            && is_handle(fdecl.params[1])
+                            && is_handle(fdecl.result)
+                            && matches!(
+                                module.tys.get(fdecl.params[0]),
+                                Some(TyKind::Opaque(OpaqueTy::ForeignCallback { params, result }))
+                                    if params.len() == 2
+                                        && is_handle(params[0])
+                                        && matches!(module.tys.get(params[1]), Some(TyKind::Int(IntTy::I32)))
+                                        && matches!(module.tys.get(*result), Some(TyKind::Int(IntTy::I64)))
+                            );
+                        if !reg_ok {
+                            return Err(fail(
+                                "c_with_callback register provider signature mismatch",
+                            ));
+                        }
+                    } else {
+                        let close_ok = fdecl.params.len() == 1
+                            && is_handle(fdecl.params[0])
+                            && matches!(module.tys.get(fdecl.result), Some(TyKind::Unit));
+                        if !close_ok {
+                            return Err(fail("c_with_callback close provider signature mismatch"));
+                        }
                     }
                 }
             }
+            Callee::Foreign(_) => {}
             Callee::Direct(_)
             | Callee::Indirect(_)
             | Callee::Closure { .. }

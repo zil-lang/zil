@@ -1,17 +1,17 @@
 import io
 
-pub resource Token { code: i32 }
+pub struct Token { code: i32 }
 
 impl Drop for Token {
-    fn drop(self: Self) { io.emit(.code) }
+    fn drop(self~) { io.emit(self.code) }
 }
 
-pub fn make(code: i32) -> Token contract { result(create) } {
+pub fn make(code: i32) -> Token {
     return Token { code }
 }
 
-pub fn relay(give token: Token) -> Token contract { result(give) } {
-    return give token
+pub fn relay(token: Token) -> Token {
+    return token
 }
 
 pub fn bump(token: Token, amount: i32) {
@@ -20,7 +20,7 @@ pub fn bump(token: Token, amount: i32) {
 
 pub fn read(token: Token) -> i32 { return token.code }
 
-pub fn consume(give token: Token, amount: i32) -> i32 {
+pub fn consume(token: Token, amount: i32) -> i32 {
     bump(token, amount)
     return token.code
 }

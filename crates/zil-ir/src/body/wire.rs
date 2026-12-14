@@ -398,11 +398,7 @@ fn decode_scope_addr(r: &mut Reader<'_>) -> Result<ScopeAddr, WireError> {
 
 fn encode_opaque(w: &mut Writer, o: &OpaqueTy) {
     match o {
-        OpaqueTy::ByteBuffer => w.u8(0),
-        OpaqueTy::OwnedStore { element } => {
-            w.u8(1);
-            w.u32(element.0);
-        }
+        // Wire tags 0..=1 were retired with legacy ByteBuffer/OwnedStore.
         OpaqueTy::Mutex { payload } => {
             w.u8(2);
             w.u32(payload.0);
@@ -458,10 +454,7 @@ fn encode_opaque(w: &mut Writer, o: &OpaqueTy) {
 }
 fn decode_opaque(r: &mut Reader<'_>) -> Result<OpaqueTy, WireError> {
     match r.u8()? {
-        0 => Ok(OpaqueTy::ByteBuffer),
-        1 => Ok(OpaqueTy::OwnedStore {
-            element: TyId(r.u32()?),
-        }),
+        // Tags 0..=1 retired with legacy ByteBuffer/OwnedStore.
         2 => Ok(OpaqueTy::Mutex {
             payload: TyId(r.u32()?),
         }),
@@ -545,14 +538,7 @@ fn encode_ty_kind(w: &mut Writer, k: &TyKind) {
             encode_mutability(w, *mutability);
             w.u32(pointee.0);
         }
-        TyKind::Managed(t) => {
-            w.u8(10);
-            w.u32(t.0);
-        }
-        TyKind::Desc(t) => {
-            w.u8(11);
-            w.u32(t.0);
-        }
+        // Wire tags 10..=11 retired with legacy Managed/Desc.
         TyKind::ErrorUnion { ok, err } => {
             w.u8(12);
             w.u32(ok.0);
@@ -573,7 +559,7 @@ fn encode_ty_kind(w: &mut Writer, k: &TyKind) {
             w.u32(def.0);
             w.vec(regions, encode_region);
         }
-        TyKind::OwnedDyn {
+        TyKind::BoxDyn {
             def,
             regions,
             context,
@@ -636,8 +622,7 @@ fn decode_ty_kind(r: &mut Reader<'_>) -> Result<TyKind, WireError> {
             mutability: decode_mutability(r)?,
             pointee: TyId(r.u32()?),
         }),
-        10 => Ok(TyKind::Managed(TyId(r.u32()?))),
-        11 => Ok(TyKind::Desc(TyId(r.u32()?))),
+        // Tags 10..=11 retired with legacy Managed/Desc.
         12 => Ok(TyKind::ErrorUnion {
             ok: TyId(r.u32()?),
             err: TyId(r.u32()?),
@@ -660,9 +645,9 @@ fn decode_ty_kind(r: &mut Reader<'_>) -> Result<TyKind, WireError> {
             let context = match r.u8()? {
                 0 => None,
                 1 => Some(TyId(r.u32()?)),
-                t => return Err(WireError::InvalidTag("OwnedDynContext", t)),
+                t => return Err(WireError::InvalidTag("BoxDynContext", t)),
             };
-            Ok(TyKind::OwnedDyn {
+            Ok(TyKind::BoxDyn {
                 def,
                 regions,
                 context,
@@ -698,8 +683,7 @@ fn encode_adt_def(w: &mut Writer, d: &AdtDef) {
     w.str(&d.name);
     w.u8(match d.kind {
         AdtKind::Record => 0,
-        AdtKind::Package => 1,
-        AdtKind::Resource => 2,
+        // Tags 1..=2 retired with legacy Package/Resource.
         AdtKind::Enum => 3,
     });
     w.u32(d.type_params);
@@ -721,8 +705,7 @@ fn decode_adt_def(r: &mut Reader<'_>) -> Result<AdtDef, WireError> {
     let name = r.string()?;
     let kind = match r.u8()? {
         0 => AdtKind::Record,
-        1 => AdtKind::Package,
-        2 => AdtKind::Resource,
+        // Tags 1..=2 retired with legacy Package/Resource.
         3 => AdtKind::Enum,
         t => return Err(WireError::InvalidTag("AdtKind", t)),
     };
@@ -982,10 +965,7 @@ fn encode_rvalue(w: &mut Writer, rv: &Rvalue) {
             w.opt(start.as_ref(), encode_operand);
             w.opt(end.as_ref(), encode_operand);
         }
-        Rvalue::Describe { place } => {
-            w.u8(3);
-            encode_place(w, place);
-        }
+        // Wire tag 3 retired with legacy Rvalue::Describe.
         Rvalue::Aggregate { kind, operands } => {
             w.u8(4);
             match kind {
@@ -1110,9 +1090,7 @@ fn decode_rvalue(r: &mut Reader<'_>) -> Result<Rvalue, WireError> {
             start: r.opt(decode_operand)?,
             end: r.opt(decode_operand)?,
         }),
-        3 => Ok(Rvalue::Describe {
-            place: decode_place(r)?,
-        }),
+        // Tag 3 retired with legacy Rvalue::Describe.
         4 => {
             let kind = match r.u8()? {
                 0 => AggregateKind::Tuple,
@@ -1318,23 +1296,7 @@ fn decode_inst(r: &mut Reader<'_>) -> Result<Instruction, WireError> {
 
 fn encode_intrinsic(w: &mut Writer, op: IntrinsicOp) {
     match op {
-        IntrinsicOp::StoreNew => w.u8(0),
-        IntrinsicOp::StoreReserve => w.u8(1),
-        IntrinsicOp::StorePush => w.u8(2),
-        IntrinsicOp::StorePop => w.u8(3),
-        IntrinsicOp::StoreLen => w.u8(4),
-        IntrinsicOp::StoreCapacity => w.u8(5),
-        IntrinsicOp::StoreBorrow { mutability } => {
-            w.u8(6);
-            encode_mutability(w, mutability);
-        }
-        IntrinsicOp::ByteBufferNew => w.u8(7),
-        IntrinsicOp::ByteBufferReserve => w.u8(8),
-        IntrinsicOp::ByteBufferPush => w.u8(9),
-        IntrinsicOp::ByteBufferTruncate => w.u8(10),
-        IntrinsicOp::ByteBufferLen => w.u8(11),
-        IntrinsicOp::ByteBufferCapacity => w.u8(12),
-        IntrinsicOp::ByteBufferBorrow => w.u8(13),
+        // Wire tags 0..=13 retired with legacy Store/ByteBuffer.
         IntrinsicOp::MutexCreate => w.u8(14),
         IntrinsicOp::MutexLock => w.u8(15),
         IntrinsicOp::MutexValue => w.u8(16),
@@ -1343,9 +1305,8 @@ fn encode_intrinsic(w: &mut Writer, op: IntrinsicOp) {
         IntrinsicOp::SyncStore => w.u8(19),
         IntrinsicOp::SyncFetchAdd => w.u8(20),
         IntrinsicOp::SyncCompareExchange => w.u8(21),
-        // Wire tags 22..=37 and 40 were retired with legacy Task/Registration/ThreadScope.
-        IntrinsicOp::ManagedCreate => w.u8(38),
-        IntrinsicOp::OwnedDynCreate => w.u8(39),
+        // Wire tags 22..=38 and 40 retired with legacy Task/Registration/ThreadScope/ManagedCreate.
+        IntrinsicOp::BoxDynCreate => w.u8(39),
         IntrinsicOp::SyncInit => w.u8(41),
         IntrinsicOp::ScopedCallback => w.u8(42),
         IntrinsicOp::SyncLoadOrdered(o) => {
@@ -1371,10 +1332,7 @@ fn encode_intrinsic(w: &mut Writer, op: IntrinsicOp) {
         }
         IntrinsicOp::CNull => w.u8(48),
         IntrinsicOp::CCallback => w.u8(49),
-        IntrinsicOp::StoreSliceBorrow { mutability } => {
-            w.u8(50);
-            encode_mutability(w, mutability);
-        }
+        // Wire tag 50 retired with legacy StoreSliceBorrow.
         IntrinsicOp::ScopeArenaNew { addr } => {
             w.u8(51);
             encode_scope_addr(w, addr);
@@ -1464,22 +1422,7 @@ fn decode_memory_order(r: &mut Reader<'_>) -> Result<super::inst::MemoryOrder, W
 }
 fn decode_intrinsic(r: &mut Reader<'_>) -> Result<IntrinsicOp, WireError> {
     match r.u8()? {
-        0 => Ok(IntrinsicOp::StoreNew),
-        1 => Ok(IntrinsicOp::StoreReserve),
-        2 => Ok(IntrinsicOp::StorePush),
-        3 => Ok(IntrinsicOp::StorePop),
-        4 => Ok(IntrinsicOp::StoreLen),
-        5 => Ok(IntrinsicOp::StoreCapacity),
-        6 => Ok(IntrinsicOp::StoreBorrow {
-            mutability: decode_mutability(r)?,
-        }),
-        7 => Ok(IntrinsicOp::ByteBufferNew),
-        8 => Ok(IntrinsicOp::ByteBufferReserve),
-        9 => Ok(IntrinsicOp::ByteBufferPush),
-        10 => Ok(IntrinsicOp::ByteBufferTruncate),
-        11 => Ok(IntrinsicOp::ByteBufferLen),
-        12 => Ok(IntrinsicOp::ByteBufferCapacity),
-        13 => Ok(IntrinsicOp::ByteBufferBorrow),
+        // Tags 0..=13 retired with legacy Store/ByteBuffer.
         14 => Ok(IntrinsicOp::MutexCreate),
         15 => Ok(IntrinsicOp::MutexLock),
         16 => Ok(IntrinsicOp::MutexValue),
@@ -1488,9 +1431,8 @@ fn decode_intrinsic(r: &mut Reader<'_>) -> Result<IntrinsicOp, WireError> {
         19 => Ok(IntrinsicOp::SyncStore),
         20 => Ok(IntrinsicOp::SyncFetchAdd),
         21 => Ok(IntrinsicOp::SyncCompareExchange),
-        // Wire tags 22..=37 and 40 were retired with legacy Task/Registration/ThreadScope.
-        38 => Ok(IntrinsicOp::ManagedCreate),
-        39 => Ok(IntrinsicOp::OwnedDynCreate),
+        // Tags 22..=38 and 40 retired with legacy Task/Registration/ThreadScope/ManagedCreate.
+        39 => Ok(IntrinsicOp::BoxDynCreate),
         41 => Ok(IntrinsicOp::SyncInit),
         42 => Ok(IntrinsicOp::ScopedCallback),
         43 => Ok(IntrinsicOp::SyncLoadOrdered(decode_memory_order(r)?)),
@@ -1503,9 +1445,7 @@ fn decode_intrinsic(r: &mut Reader<'_>) -> Result<IntrinsicOp, WireError> {
         }),
         48 => Ok(IntrinsicOp::CNull),
         49 => Ok(IntrinsicOp::CCallback),
-        50 => Ok(IntrinsicOp::StoreSliceBorrow {
-            mutability: decode_mutability(r)?,
-        }),
+        // Tag 50 retired with legacy StoreSliceBorrow.
         51 => Ok(IntrinsicOp::ScopeArenaNew {
             addr: decode_scope_addr(r)?,
         }),

@@ -1,21 +1,37 @@
 import std.iter
-extern "C" fn putchar(n:i32)->i32;
-resource Ticket{code:i32}
-impl Drop for Ticket{fn drop(self:Self){unsafe{putchar(.code)}}}
-package Item{manages ticket:Ticket;value:i32}
-fn main()->i32{
- var first:Vec<Item>=Vec.new()
- var second:Vec<Item>=Vec.new()
- if !first.reserve(1) || !second.reserve(1){return 1}
- first.push(Item{ticket:Ticket{code:65},value:20})
- second.push(Item{ticket:Ticket{code:66},value:22})
- let outer:Store<iter.Drain<Item>>=store_new()
- if !store_reserve(outer,2){return 2}
- store_push(outer,iter.drain(first))
- store_push(outer,iter.drain(second))
- var total:i32=0
- if true {let current=store_at_mut(outer,0);match current.next(){.ok(item)=>{total+=item.value},.err(_)=>{return 3}}}
- if !store_reserve(outer,4){return 4}
- match store_pop(outer){.ok(current)=>{var moved=current;match moved.next(){.ok(item)=>{total+=item.value},.err(_)=>{return 5}}},.err(_)=>{return 6}}
- return total-42
+extern "C" fn putchar(n: i32) -> i32;
+struct Ticket { code: i32 }
+impl Drop for Ticket { fn drop(self~) { unsafe { putchar(self.code) } } }
+struct Item { ticket: Ticket; value: i32 }
+
+fn main() -> i32 {
+    var first: Vec<Item> = Vec.new()
+    var second: Vec<Item> = Vec.new()
+    if !first.reserve(1) || !second.reserve(1) { return 1 }
+    first.push(Item { ticket: Ticket { code: 65 }, value: 20 })
+    second.push(Item { ticket: Ticket { code: 66 }, value: 22 })
+    var outer: Vec<iter.Drain<Item>> = Vec.new()
+    if !outer.reserve(2) { return 2 }
+    outer.push(iter.drain(first))
+    outer.push(iter.drain(second))
+    var total: i32 = 0
+    if true {
+        let current = outer.at_mut(0)
+        match current.next() {
+            .ok(item) => { total += item.value }
+            .err(_) => { return 3 }
+        }
+    }
+    if !outer.reserve(4) { return 4 }
+    match outer.pop() {
+        Option.Some(current) => {
+            var moved = current
+            match moved.next() {
+                .ok(item) => { total += item.value }
+                .err(_) => { return 5 }
+            }
+        }
+        Option.None() => { return 6 }
+    }
+    return total - 42
 }

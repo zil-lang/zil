@@ -1,26 +1,26 @@
 import model;
 
-pub fn marker(mode:i32)->model.Mark!model.Error contract { result(create) } {
+pub fn marker(mode:i32)->model.Mark!model.Error {
     if mode==5 { return model.Error.Failed };
     return model.marker(77)
 }
 
-pub fn buffer(mode:i32)->ByteBuffer!model.Error contract { result(create) } {
+pub fn buffer(mode:i32)->Vec<u8>!model.Error {
     let marker=model.marker(66);
-    let buffer=bytes_new();
-    if !bytes_reserve(buffer,1) { return model.Error.Failed };
-    bytes_push(buffer,u8(65));
-    if !bytes_reserve(buffer,4) { return model.Error.Failed };
+    let buffer=Vec.new();
+    if !buffer.reserve(1) { return model.Error.Failed };
+    buffer.push(u8(65));
+    if !buffer.reserve(4) { return model.Error.Failed };
     if mode==1 { return model.Error.Failed };
-    return give buffer
+    return buffer
 }
 
-pub fn store(mode:i32)->Store<model.Item>!model.Error contract { result(create) } {
+pub fn store(mode:i32)->Vec<model.Item>!model.Error {
     let marker=model.marker(83);
-    let store:Store<model.Item> = store_new();
-    if !store_reserve(store,1) { return model.Error.Failed };
-    store_push(store,model.item(67));
-    if !store_reserve(store,3) { return model.Error.Failed };
+    let store:Vec<model.Item> = Vec.new();
+    if !store.reserve(1) { return model.Error.Failed };
+    store.push(model.item(67));
+    if !store.reserve(3) { return model.Error.Failed };
     if mode==2 { return model.Error.Failed };
-    return give store
+    return store
 }

@@ -1,20 +1,20 @@
 import model;
 
-pub fn build<T:StoreElement>(a:T,b:T,fail:bool)->Store<T>!model.Error
-contract { result(create) } {
-    let store:Store<T>=store_new();
-    if !store_reserve(store,1) { return model.Error.Allocate };
-    store_push(store,a);
-    if !store_reserve(store,4) { return model.Error.Allocate };
-    store_push(store,b);
+pub fn build<T>(a:T,b:T,fail:bool)->Vec<T>!model.Error
+ {
+    let store:Vec<T>=Vec.new();
+    if !store.reserve(1) { return model.Error.Allocate };
+    store.push(a);
+    if !store.reserve(4) { return model.Error.Allocate };
+    store.push(b);
     if fail { return model.Error.Logical };
-    return give store
+    return store
 }
 
-pub fn checked<T:StoreElement>(a:T,b:T,fail:bool)->Store<T>!model.Error
-contract { result(create) } {
+pub fn checked<T>(a:T,b:T,fail:bool)->Vec<T>!model.Error
+ {
     let pending=build(a,b,fail);
     let moved=pending;
     let store=moved!;
-    return give store
+    return store
 }

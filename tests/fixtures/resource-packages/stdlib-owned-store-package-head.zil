@@ -1,12 +1,12 @@
 import std.string
-pub package TextEntry { pub key:string.String; pub value:i64 }
-pub package StringMap { manages entries:Store<TextEntry> }
+pub struct TextEntry { pub key:string.String; pub value:i64 }
+pub struct StringMap { entries:Vec<TextEntry> }
 fn fail(map:StringMap~,key:string.String)->i32!TextEntry {
     return TextEntry{key:key,value:7}
 }
 fn main()->i32 {
     let key=string.empty()
-    var map:StringMap=StringMap{entries:store_new()}
+    var map:StringMap=StringMap{entries:Vec.new()}
     match fail(map~,key) {
         .ok(_)=>{return 0},
         .err(_)=>{return 1}

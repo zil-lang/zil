@@ -3,10 +3,10 @@ import events
 import factories
 import helpers
 
-resource Guard { code: i32; value: i32 }
-impl Drop for Guard { fn drop(self: Self) { io.emit(.code) } }
-fn retain(give guard: Guard) -> impl Fn() -> i32 { return move () => guard.value }
-fn accept<F: FnOnce() -> i32>(f: F, give guard: Guard, code: i32) -> i32 {
+struct Guard { code: i32; value: i32 }
+impl Drop for Guard { fn drop(self~) { io.emit(self.code) } }
+fn retain(guard: Guard) -> impl Fn() -> i32 { return move () => guard.value }
+fn accept<F: FnOnce() -> i32>(f: F, guard: Guard, code: i32) -> i32 {
     io.emit(72)
     return f() + guard.value + code
 }
@@ -14,7 +14,7 @@ fn prepared(stop: bool) -> i32!events.Fault {
     let outer = Guard { code: 90, value: 0 }
     let f = factories.once(1)
     let item = Guard { code: 66, value: 2 }
-    let value = accept(f, give item, events.check(stop)!)
+    let value = accept(f, item, events.check(stop)!)
     io.number(value)
     return 0
 }
@@ -80,7 +80,7 @@ fn main() -> i32!events.Fault {
     }
     if mode == 103 {
         let guard = Guard { code: 71, value: 7 }
-        let f = retain(give guard)
+        let f = retain(guard)
         io.number(f())
         io.number(f())
         return 0

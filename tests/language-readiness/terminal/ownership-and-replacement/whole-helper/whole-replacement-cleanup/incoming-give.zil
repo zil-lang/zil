@@ -1,5 +1,5 @@
-resource R{code:i32}
-package P{manages owner:R;n:i32}
-fn reset(target:P~,give incoming:R){target.*=P{owner:give incoming,n:42}}
-fn incoming(give input:R)->R contract{result(give)}{var packet=P{owner:R{code:65},n:0};reset(packet~,give input);return give packet.owner}
+struct R{code:i32}
+struct P{owner:R;n:i32}
+fn reset(target:P~,incoming:R){target.*=P{owner:incoming,n:42}}
+fn incoming(input:R)->R{var packet=P{owner:R{code:65},n:0};reset(packet~,input);return packet.owner}
 fn main()->i32{let owner=incoming(R{code:66});return owner.code-24}

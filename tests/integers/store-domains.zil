@@ -1,10 +1,13 @@
 struct Mixed {small:i8; wide:isize; unsigned:u32; pair:[i16;2]}
-fn exchange<T:Copy+StoreElement>(value:T)->T!void {
-    let items:Store<T>=store_new()
-    if !store_reserve(items,1){return ()}
-    match store_push(items,value){.err(_)=>{return ()},.ok(_)=>{}}
-    if store_len(items)!=1{return ()}
-    return store_pop(items)
+fn exchange<T:Copy>(value:T)->T!void {
+    var items:Vec<T>=Vec.new()
+    if !items.reserve(1){return ()}
+    items.push(value)
+    if items.len()!=1{return ()}
+    match items.pop() {
+        Option.Some(v)=>{return v},
+        Option.None()=>{return ()}
+    }
 }
 fn verify()->i32!void {
     if exchange(255u8)!!=255u8{return 1}

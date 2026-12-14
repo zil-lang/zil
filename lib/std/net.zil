@@ -16,20 +16,14 @@ struct SockAddrIn {
 }
 
 extern "C" fn socket(domain: i32, sock_type: i32, protocol: i32) -> i32;
-extern "C" fn setsockopt(fd: i32, level: i32, optname: i32, optval: i32^, optlen: u32) -> i32
-contract { provides(noescape(optval)); effects(ffi); };
-extern "C" fn bind(fd: i32, addr: SockAddrIn^, addrlen: u32) -> i32
-contract { provides(noescape(addr)); effects(ffi); };
+extern "C" fn setsockopt(fd: i32, level: i32, optname: i32, optval: i32^&, optlen: u32) -> i32;
+extern "C" fn bind(fd: i32, addr: SockAddrIn^&, addrlen: u32) -> i32;
 extern "C" fn listen(fd: i32, backlog: i32) -> i32;
 extern "C" fn accept(fd: i32, addr: c_handle, addrlen: c_handle) -> i32;
-extern "C" fn connect(fd: i32, addr: SockAddrIn^, addrlen: u32) -> i32
-contract { provides(noescape(addr)); effects(ffi); };
-extern "C" fn getsockname(fd: i32, addr: SockAddrIn~, addrlen: u32~) -> i32
-contract { provides(noescape(addr), noescape(addrlen)); effects(ffi); };
-extern "C" fn recv(fd: i32, buf: u8~, len: usize, flags: i32) -> i64
-contract { provides(noescape(buf)); effects(ffi); };
-extern "C" fn send(fd: i32, buf: u8^, len: usize, flags: i32) -> i64
-contract { provides(noescape(buf)); effects(ffi); };
+extern "C" fn connect(fd: i32, addr: SockAddrIn^&, addrlen: u32) -> i32;
+extern "C" fn getsockname(fd: i32, addr: SockAddrIn~&, addrlen: u32~&) -> i32;
+extern "C" fn recv(fd: i32, buf: u8~&, len: usize, flags: i32) -> i64;
+extern "C" fn send(fd: i32, buf: u8^&, len: usize, flags: i32) -> i64;
 extern "C" fn shutdown(fd: i32, how: i32) -> i32;
 extern "C" fn close(fd: i32) -> i32;
 extern "C" fn zil_glibc_errno_exchange(next: i32) -> i32;

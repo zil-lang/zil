@@ -1,11 +1,17 @@
-fn main()->i32{
- let outer:Store<Managed<ByteBuffer>>=store_new()
- if !store_reserve(outer,1){return 1}
- let bytes=bytes_new()
- if !bytes_reserve(bytes,2){return 2}
- bytes_push(bytes,65)
- bytes_push(bytes,66)
- store_push(outer,give bytes)
- if !store_reserve(outer,2){return 3}
- match store_pop(outer){.ok(moved)=>{let view=bytes_view(moved);return i32(view[0])+i32(view[1])-131},.err(_)=>{return 4}}
+fn main() -> i32 {
+    var outer: Vec<Vec<u8>> = Vec.new()
+    if !outer.reserve(1) { return 1 }
+    var bytes: Vec<u8> = Vec.new()
+    if !bytes.reserve(2) { return 2 }
+    bytes.push(65u8)
+    bytes.push(66u8)
+    outer.push(bytes)
+    if !outer.reserve(2) { return 3 }
+    match outer.pop() {
+        Option.Some(moved) => {
+            let view = moved.as_slice()
+            return i32(view[0]) + i32(view[1]) - 131
+        }
+        Option.None() => { return 4 }
+    }
 }

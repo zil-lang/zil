@@ -1,7 +1,7 @@
 import combine
 import io
-resource End{code:i32}
-impl Drop for End{fn drop(self:Self){io.emit(.code)}}
+struct End{code:i32}
+impl Drop for End{fn drop(self~) {io.emit(self.code)}}
 
 fn main()->i32!bool{
     let end=End{code:84};

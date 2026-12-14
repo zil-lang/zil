@@ -2,8 +2,8 @@
 // UNEXECUTED. The ordinary &mut P helper companion may reject in Types;
 // an early qualification refusal is safe and does not demonstrate the concern.
 // If it reaches replacement checking, old.code must not survive run's reset.
-resource R { code:i32 }
-package P { manages owner:R; n:i32 }
+struct R { code:i32 }
+struct P { owner:R; n:i32 }
 fn reset(target:P~) { target.*=P{owner:R{code:66},n:42} }
 fn run<F:FnMut()->void>(f:F~,target:P~) { reset(target); f() }
 fn main()->i32 {

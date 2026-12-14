@@ -1781,7 +1781,6 @@ const EMBEDDED_STD_MODULES: &[(&str, &str)] = &[
         "pod_hash_set",
         include_str!("../../../lib/std/pod_hash_set.zil"),
     ),
-    ("store", include_str!("../../../lib/std/store.zil")),
     ("string", include_str!("../../../lib/std/string.zil")),
     (
         "string_map",

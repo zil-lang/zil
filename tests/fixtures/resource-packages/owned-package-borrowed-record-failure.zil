@@ -1,15 +1,15 @@
 extern "C" fn putchar(c:i32)->i32;
-resource Mark{code:i32}
-impl Drop for Mark{fn drop(self:Self){unsafe{putchar(.code)}}}
+struct Mark{code:i32}
+impl Drop for Mark{fn drop(self~) {unsafe{putchar(self.code)}}}
 enum Fault{Stopped}
 struct Refs<@a>{pointer:i32^a}
-package Job<@a>{manages bytes:ByteBuffer;manages mark:Mark;refs:Refs<@a>}
+struct Job<@a>{bytes:Vec<u8>;mark:Mark;refs:Refs<@a>}
 fn relay<@a>(job:Job<@a>)->Job<@a>{return job}
 fn stop<@a>(pointer:i32^a)->i32!Fault{
-    var bytes=bytes_new()
-    bytes_reserve(bytes,1)
-    bytes_push(bytes,65u8)
-    let job=Job::<@a>{bytes:give bytes,mark:Mark{code:70},refs:Refs::<@a>{pointer:pointer}}
+    var bytes=Vec.new()
+    bytes.reserve(1)
+    bytes.push(65u8)
+    let job=Job::<@a>{bytes:bytes,mark:Mark{code:70},refs:Refs::<@a>{pointer:pointer}}
     let moved=relay(job)
     if moved.refs.pointer.*!=7{return 3}
     return Fault.Stopped

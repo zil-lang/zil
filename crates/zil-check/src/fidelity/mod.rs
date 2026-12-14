@@ -421,13 +421,11 @@ fn concrete_ty_name(tys: &zil_ir::body::TyTable, ty: zil_ir::body::TyId) -> Opti
         | TyKind::Tuple(_)
         | TyKind::Array { .. }
         | TyKind::Slice(_)
-        | TyKind::Managed(_)
-        | TyKind::Desc(_)
         | TyKind::ErrorUnion { .. }
         | TyKind::FnPtr { .. }
         | TyKind::Closure { .. }
         | TyKind::Dyn { .. }
-        | TyKind::OwnedDyn { .. }
+        | TyKind::BoxDyn { .. }
         | TyKind::Opaque(_)
         | TyKind::Param(_) => None,
     }
@@ -550,7 +548,11 @@ fn collect_fn_selects<'a>(f: &'a ast::Function, map: &mut FileFieldSelects<'a>) 
 fn collect_block_selects<'a>(b: &'a ast::Block, map: &mut FileFieldSelects<'a>) {
     for stmt in &b.statements {
         match &stmt.kind {
-            ast::StmtKind::Binding { value, .. } | ast::StmtKind::Yield(value) => {
+            ast::StmtKind::Binding { pattern, value, .. } => {
+                collect_pattern_selects(pattern, map);
+                collect_expr_selects(value, map);
+            }
+            ast::StmtKind::Yield(value) => {
                 collect_expr_selects(value, map);
             }
             ast::StmtKind::Assign { target, value, .. }
@@ -591,7 +593,13 @@ fn collect_block_selects<'a>(b: &'a ast::Block, map: &mut FileFieldSelects<'a>) 
                 collect_cond_selects(condition, map);
                 collect_block_selects(body, map);
             }
-            ast::StmtKind::For { iterable, body, .. } => {
+            ast::StmtKind::For {
+                pattern,
+                iterable,
+                body,
+                ..
+            } => {
+                collect_pattern_selects(pattern, map);
                 collect_expr_selects(iterable, map);
                 collect_block_selects(body, map);
             }
@@ -603,6 +611,10 @@ fn collect_block_selects<'a>(b: &'a ast::Block, map: &mut FileFieldSelects<'a>) 
             ast::StmtKind::Match { value, arms } => {
                 collect_expr_selects(value, map);
                 for arm in arms {
+                    collect_pattern_selects(&arm.pattern, map);
+                    if let Some(g) = &arm.guard {
+                        collect_expr_selects(g, map);
+                    }
                     match &arm.body {
                         ast::ArrowBody::Expression(e) => collect_expr_selects(e, map),
                         ast::ArrowBody::Block(b) => collect_block_selects(b, map),
@@ -614,10 +626,41 @@ fn collect_block_selects<'a>(b: &'a ast::Block, map: &mut FileFieldSelects<'a>) 
     }
 }
 
+fn collect_pattern_selects<'a>(p: &'a ast::Pattern, map: &mut FileFieldSelects<'a>) {
+    match &p.kind {
+        ast::PatternKind::Name(_) | ast::PatternKind::Wildcard | ast::PatternKind::Literal(_) => {}
+        ast::PatternKind::BindRef { pattern, .. }
+        | ast::PatternKind::BindSome { pattern }
+        | ast::PatternKind::Deref { pattern, .. }
+        | ast::PatternKind::ErrorArm { pattern, .. } => {
+            collect_pattern_selects(pattern, map);
+        }
+        ast::PatternKind::Tuple(ps) | ast::PatternKind::Constructor { arguments: ps, .. } => {
+            for sub in ps {
+                collect_pattern_selects(sub, map);
+            }
+        }
+        ast::PatternKind::RecordConstructor { fields, .. } => {
+            for f in fields {
+                if let (Ok(start), Ok(end)) =
+                    (u32::try_from(f.span.start), u32::try_from(f.span.end))
+                {
+                    map.entry(f.span.file)
+                        .or_default()
+                        .push((start, end, f.name.as_str()));
+                }
+                collect_pattern_selects(&f.pattern, map);
+            }
+        }
+    }
+}
+
 fn collect_cond_selects<'a>(c: &'a ast::Condition, map: &mut FileFieldSelects<'a>) {
     match c {
-        ast::Condition::Expression(e) | ast::Condition::Let { value: e, .. } => {
-            collect_expr_selects(e, map);
+        ast::Condition::Expression(e) => collect_expr_selects(e, map),
+        ast::Condition::Let { pattern, value } => {
+            collect_pattern_selects(pattern, map);
+            collect_expr_selects(value, map);
         }
     }
 }
@@ -667,7 +710,6 @@ fn collect_expr_selects<'a>(e: &'a ast::Expr, map: &mut FileFieldSelects<'a>) {
         | ast::ExprKind::Place { expr: operand, .. }
         | ast::ExprKind::AddrOf { expr: operand, .. }
         | ast::ExprKind::Propagate { expr: operand }
-        | ast::ExprKind::Give { expr: operand }
         | ast::ExprKind::Group(operand)
         | ast::ExprKind::Ascribed { value: operand, .. }
         | ast::ExprKind::TypeApply {

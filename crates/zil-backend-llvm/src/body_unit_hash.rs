@@ -92,7 +92,6 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
             u8::from(self.plan.is_windows),
             u8::from(self.plan.single_exe),
             u8::from(self.plan.actual_units > 1),
-            u8::from(self.plan.reach.uses_bytes_grow),
             u8::from(self.plan.reach.uses_scope_arena),
             u8::from(self.plan.reach.uses_compact_arena),
             u8::from(self.plan.reach.uses_pool),
@@ -293,8 +292,6 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
         }
         let kind_b = match def.kind {
             AdtKind::Record => 0,
-            AdtKind::Package => 1,
-            AdtKind::Resource => 2,
             AdtKind::Enum => 3,
         };
         self.tag(&[
@@ -473,14 +470,6 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
                 self.tag(&[u8::from(*write)]);
                 self.hash_ty(*pointee);
             }
-            TyKind::Managed(inner) => {
-                self.tag(b"TM");
-                self.hash_ty(*inner);
-            }
-            TyKind::Desc(inner) => {
-                self.tag(b"TD");
-                self.hash_ty(*inner);
-            }
             TyKind::ErrorUnion { ok, err } => {
                 self.tag(b"TE");
                 self.hash_ty(*ok);
@@ -507,7 +496,7 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
                     self.hash_region(r);
                 }
             }
-            TyKind::OwnedDyn {
+            TyKind::BoxDyn {
                 def,
                 regions,
                 context,
@@ -533,11 +522,6 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
             TyKind::Opaque(op) => {
                 self.tag(b"TO");
                 match op {
-                    OpaqueTy::ByteBuffer => self.tag(b"BB"),
-                    OpaqueTy::OwnedStore { element } => {
-                        self.tag(b"OS");
-                        self.hash_ty(*element);
-                    }
                     OpaqueTy::Mutex { payload } => {
                         self.tag(b"MX");
                         self.hash_ty(*payload);
@@ -726,10 +710,6 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
                     }
                     None => self.tag(b"0"),
                 }
-            }
-            Rvalue::Describe { place } => {
-                self.tag(b"VD");
-                self.hash_place(place);
             }
             Rvalue::AddrOf { write, place } => {
                 self.tag(b"VAO");
@@ -1002,9 +982,9 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
                     Callee::Intrinsic(op) => {
                         self.tag(b"N");
                         self.hash_intrinsic_op(*op);
-                        // OwnedDynCreate embeds `@__zil_vtable_{vt_idx}` by numeric index into
+                        // BoxDynCreate embeds `@__zil_vtable_{vt_idx}` by numeric index into
                         // `module.dyn_impls`; bind that exact vtable index & method count!
-                        if matches!(op, IntrinsicOp::OwnedDynCreate) {
+                        if matches!(op, IntrinsicOp::BoxDynCreate) {
                             self.hash_owned_dyn_create_vtable(body, dest, args);
                         }
                     }
@@ -1056,23 +1036,6 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
 
     fn hash_intrinsic_op(&mut self, op: IntrinsicOp) {
         match op {
-            IntrinsicOp::StoreNew => self.tag(&[0]),
-            IntrinsicOp::StoreReserve => self.tag(&[1]),
-            IntrinsicOp::StorePush => self.tag(&[2]),
-            IntrinsicOp::StorePop => self.tag(&[3]),
-            IntrinsicOp::StoreLen => self.tag(&[4]),
-            IntrinsicOp::StoreCapacity => self.tag(&[5]),
-            IntrinsicOp::StoreBorrow { mutability } => {
-                self.tag(&[6]);
-                self.hash_mutability(mutability);
-            }
-            IntrinsicOp::ByteBufferNew => self.tag(&[7]),
-            IntrinsicOp::ByteBufferReserve => self.tag(&[8]),
-            IntrinsicOp::ByteBufferPush => self.tag(&[9]),
-            IntrinsicOp::ByteBufferTruncate => self.tag(&[10]),
-            IntrinsicOp::ByteBufferLen => self.tag(&[11]),
-            IntrinsicOp::ByteBufferCapacity => self.tag(&[12]),
-            IntrinsicOp::ByteBufferBorrow => self.tag(&[13]),
             IntrinsicOp::MutexCreate => self.tag(&[14]),
             IntrinsicOp::MutexLock => self.tag(&[15]),
             IntrinsicOp::MutexValue => self.tag(&[16]),
@@ -1081,8 +1044,7 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
             IntrinsicOp::SyncStore => self.tag(&[19]),
             IntrinsicOp::SyncFetchAdd => self.tag(&[20]),
             IntrinsicOp::SyncCompareExchange => self.tag(&[21]),
-            IntrinsicOp::ManagedCreate => self.tag(&[38]),
-            IntrinsicOp::OwnedDynCreate => self.tag(&[39]),
+            IntrinsicOp::BoxDynCreate => self.tag(&[39]),
             IntrinsicOp::SyncInit => self.tag(&[41]),
             IntrinsicOp::ScopedCallback => self.tag(&[42]),
             IntrinsicOp::SyncLoadOrdered(ord) => {
@@ -1108,10 +1070,6 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
             }
             IntrinsicOp::CNull => self.tag(&[48]),
             IntrinsicOp::CCallback => self.tag(&[49]),
-            IntrinsicOp::StoreSliceBorrow { mutability } => {
-                self.tag(&[50]);
-                self.hash_mutability(mutability);
-            }
             IntrinsicOp::ScopeArenaNew { addr } => {
                 self.tag(&[51]);
                 self.hash_scope_addr(addr);
@@ -1209,8 +1167,7 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
         });
         if let (Some(dt), Some(at)) = (dest_ty, arg0_ty)
             && let Some(TyKind::ErrorUnion { ok, .. }) = self.plan.module.tys.get(dt)
-            && let Some(TyKind::Managed(inner)) = self.plan.module.tys.get(*ok)
-            && let Some(TyKind::OwnedDyn { def, .. }) = self.plan.module.tys.get(*inner)
+            && let Some(TyKind::BoxDyn { def, .. }) = self.plan.module.tys.get(*ok)
             && let Some(vt_idx) = self
                 .plan
                 .module

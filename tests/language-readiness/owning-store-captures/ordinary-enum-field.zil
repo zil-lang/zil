@@ -1,10 +1,10 @@
-enum Choice { First(Store<u64>), Second(Store<u64>) }
-package Carrier { choice:Choice; stamp:i32 }
-fn make(n:u64)->Store<u64> contract{result(create)} {
-    let values:Store<u64>=store_new()
-    store_reserve(values,1)
-    store_push(values,n)
-    return give values
+enum Choice { First(Vec<u64>), Second(Vec<u64>) }
+struct Carrier { choice:Choice; stamp:i32 }
+fn make(n:u64)->Vec<u64> {
+    let values:Vec<u64>=Vec.new()
+    values.reserve(1)
+    values.push(n)
+    return values
 }
 fn result()->u64 {
     var carrier=Carrier{choice:Choice.First(make(18446744073709551610u64)),stamp:7}
@@ -13,7 +13,7 @@ fn result()->u64 {
     let choice=carrier.choice
     if stamp!=7 { return 1u64 }
     match choice {
-        Choice.First(values)=>{return store_at(values,0).*},
-        Choice.Second(values)=>{return store_at(values,0).*}
+        Choice.First(values)=>{return values.at(0).*},
+        Choice.Second(values)=>{return values.at(0).*}
     }
 }

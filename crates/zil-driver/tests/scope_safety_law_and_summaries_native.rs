@@ -173,15 +173,15 @@ fn main() -> i32 {
 
     let owned_src = r#"
 fn main() -> i32 {
-    var buf1 = bytes_new()
-    bytes_push(buf1, 65)
-    bytes_push(buf1, 66)
-    var buf2 = bytes_new()
-    bytes_push(buf2, 90)
+    var buf1: Vec<u8> = Vec.new()
+    buf1.push(65)
+    buf1.push(66)
+    var buf2: Vec<u8> = Vec.new()
+    buf2.push(90)
     swap(buf1, buf2)
 
-    let l1 = i32(bytes_len(buf1))
-    let l2 = i32(bytes_len(buf2))
+    let l1 = i32(buf1.len())
+    let l2 = i32(buf2.len())
     return l1 * 10 + l2 // 12
 }
 "#;
@@ -219,14 +219,15 @@ fn main() -> i32 {
 
     let owned_src = r#"
 fn main() -> i32 {
-    var b = bytes_new()
-    bytes_push(b, 1)
-    bytes_push(b, 2)
-    bytes_push(b, 3)
+    var b: Vec<u8> = Vec.new()
+    b.push(1)
+    b.push(2)
+    b.push(3)
     let old_b = take(b)
-    bytes_push(b, 9)
-    let prev_b = replace(b, bytes_new())
-    return i32(bytes_len(old_b)) * 10 + i32(bytes_len(prev_b)) + i32(bytes_len(b)) // 31
+    b.push(9)
+    let empty_b: Vec<u8> = Vec.new()
+    let prev_b = replace(b, empty_b)
+    return i32(old_b.len()) * 10 + i32(prev_b.len()) + i32(b.len()) // 31
 }
 "#;
     run_dual_native(&dir, "replace_take_owned_buf", owned_src, 31);
@@ -358,8 +359,8 @@ fn main() -> i32 {
 fn stable_addr_sibling_field_borrow_positive_compiles() {
     let dir = temp_dir("stable_addr_pos");
     let src = r#"
-package Doc {
-    manages text: ByteBuffer,
+struct Doc {
+    text: Vec<u8>,
     view: [u8]^text,
 }
 
@@ -430,13 +431,14 @@ fn main() -> i32 {
 
     // 5. `replace` on an already-moved ByteBuffer (use-after-move!).
     let replace_moved = r#"
-fn consume(give b: ByteBuffer) -> i64 {
-    return bytes_len(b)
+fn consume(b: Vec<u8>) -> i64 {
+    return b.len()
 }
 fn main() -> i32 {
-    var b = bytes_new()
-    let _ = consume(give b)
-    let _old = replace(b, bytes_new())
+    var b: Vec<u8> = Vec.new()
+    let _ = consume(b)
+    let empty_b: Vec<u8> = Vec.new()
+    let _old = replace(b, empty_b)
     return 0
 }
 "#;

@@ -19,16 +19,16 @@ fn main() -> i32!void {
     state.children = children
     let saved = panel.relay(state)
     let initial = collection.empty()
-    let storage = collection.relay(give initial)
-    if !store_reserve(storage, i64(count)) { return () }
+    let storage = collection.relay(initial)
+    if !storage.reserve(i64(count)) { return () }
     var i = 0
     while i < count {
         collection.insert(storage, model.item(68 + i))
         i += 1
     }
-    if store_len(storage) != i64(count) { return 2 }
+    if storage.len() != i64(count) { return 2 }
     var sum = 0
-    while store_len(storage) > 0 {
+    while storage.len() > 0 {
         let last = collection.take_last(storage)!
         sum += last.code
     }

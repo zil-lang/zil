@@ -52,15 +52,12 @@
 | [`syntax.md`](syntax.md) | `ZIL-SYNTAX` | 具名语义节点、表面符号终态、链式处理（`!` / `?.` / `?[ ` / `??` / `??=`）、裸指针与保留能力 trait |
 | [`scope.md`](scope.md) | `ZIL-ACCESS` / `ZIL-CLEANUP` | 所有权、借用、域指针（`T@p` / `struct @S` / 紧凑域）、并入块、线性类型、跨包有效签名与 §11.1 别名规则 |
 | [`ordinary-values-and-cleanup.md`](ordinary-values-and-cleanup.md) | `ZIL-PACKAGE` / `ZIL-CLEANUP` | 普通拥有值组合与同步迭代清理细则 |
-| [`ordinary-store-ownership.md`](ordinary-store-ownership.md) | `ZIL-PACKAGE` | `OwnedStore<T>` 元素拥有与前缀不变量 |
-| [`store-growth.md`](store-growth.md) | `ZIL-PACKAGE` / `ZIL-ACCESS` | `OwnedStore<T>` 按需增长追加边界 |
-| [`pod-store-elements.md`](pod-store-elements.md) | `ZIL-PACKAGE` | POD `StoreElement` 结构元素规则 |
 | [`error-union-construction.md`](error-union-construction.md) | `ZIL-SYNTAX` / `ZIL-PACKAGE` | `T!E` 显式构造（`.ok` / `.err`）与模式匹配 |
 | [`closure-receiver-borrows.md`](closure-receiver-borrows.md) | `ZIL-CAPTURE` | 闭包接收者与混合借用捕获 |
 | [`returned-capture-provenance.md`](returned-capture-provenance.md) | `ZIL-CAPTURE` | 返回闭包环境的来源与拥有动态清理 |
-| [`shared-dyn-dispatch.md`](shared-dyn-dispatch.md) | `ZIL-CAPTURE` / `ZIL-TRAIT` | 借入动态派发（`&dyn Trait` / `&mut dyn Trait`） |
+| [`shared-dyn-dispatch.md`](shared-dyn-dispatch.md) | `ZIL-CAPTURE` / `ZIL-TRAIT` | 借入动态派发（`dyn Trait^` / `dyn Trait~`） |
 | [`dyn-implementation-witnesses.md`](dyn-implementation-witnesses.md) | `ZIL-CAPTURE` / `ZIL-TRAIT` | 动态派发声明与实现见证保真 |
-| [`owned-dyn-storage.md`](owned-dyn-storage.md) | `ZIL-CAPTURE` / `ZIL-PACKAGE` | 显式拥有动态存储（`OwnedDyn<dyn Trait>`） |
+| [`owned-dyn-storage.md`](owned-dyn-storage.md) | `ZIL-CAPTURE` / `ZIL-PACKAGE` | 显式拥有动态存储（`Box<dyn Trait>`） |
 | [`affine-mutex.md`](affine-mutex.md) | `ZIL-CONCURRENCY` | `Mutex<T>` 所有权与仿射 `MutexGuard` 借用 |
 | [`async.md`](async.md) | `ZIL-ASYNC` / `ZIL-CONCURRENCY` | 非染色无栈异步、挂起推导、双 ABI、稳定帧、任务域、`go`/`select`/`sync`/`with sync`、`for` 自动 `close`、标准库异步原语与裸机合同 |
 | [`reserved-module-trait-names.md`](reserved-module-trait-names.md) | `ZIL-TRAIT` | 模块重写后的保留 trait 排他名称检查 |

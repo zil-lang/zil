@@ -141,18 +141,18 @@ impl Scorer for CopyScorer {
     }
 }
 
-resource DropToken {
+struct DropToken {
     tag: i32,
 }
 
 impl Drop for DropToken {
-    fn drop(self: Self) {
-        unsafe { putchar(.tag) }
+    fn drop(self~) {
+        unsafe { putchar(self.tag) }
     }
 }
 
-package DropScorer {
-    manages token: DropToken,
+struct DropScorer {
+    token: DropToken,
     weight: i64,
 }
 
@@ -162,14 +162,14 @@ impl Scorer for DropScorer {
     }
 }
 
-package BufScorer {
-    manages buf: ByteBuffer,
-    manages token: DropToken,
+struct BufScorer {
+    buf: Vec<u8>,
+    token: DropToken,
 }
 
 impl Scorer for BufScorer {
     fn score(self: Self^, bonus: i64) -> i64 {
-        return bytes_len(self.buf) + bonus
+        return self.buf.len() + bonus
     }
 }
 
@@ -214,39 +214,39 @@ impl Producer for ConstProducer {
     }
 }
 
-fn eval_scorer(s: OwnedDyn<dyn Scorer>^, bonus: i64) -> i64 {
+fn eval_scorer(s: Box<dyn Scorer>^, bonus: i64) -> i64 {
     return s.score(bonus)
 }
 
-fn apply_i64(t: OwnedDyn<dyn Transform<i64>>^, v: i64) -> i64 {
+fn apply_i64(t: Box<dyn Transform<i64>>^, v: i64) -> i64 {
     return t.apply(v)
 }
 
-fn apply_i32(t: OwnedDyn<dyn Transform<i32>>^, v: i32) -> i32 {
+fn apply_i32(t: Box<dyn Transform<i32>>^, v: i32) -> i32 {
     return t.apply(v)
 }
 
-fn run_producer(p: OwnedDyn<dyn Producer<Item = i64>>^) -> i64 {
+fn run_producer(p: Box<dyn Producer<Item = i64>>^) -> i64 {
     return p.produce()
 }
 
-fn make_scorer(kind: i64) -> OwnedDyn<dyn Scorer>!DynCreateError {
+fn make_scorer(kind: i64) -> Box<dyn Scorer>!DynCreateError {
     if kind == 0 {
-        return owned_dyn::<dyn Scorer>(CopyScorer { base: 10 })
+        return box_new::<dyn Scorer>(CopyScorer { base: 10 })
     }
     if kind == 1 {
-        return owned_dyn::<dyn Scorer>(DropScorer {
+        return box_new::<dyn Scorer>(DropScorer {
             token: DropToken { tag: 65 },
             weight: 7,
         })
     }
-    let buf = bytes_new()
-    bytes_reserve(buf, 4)
-    bytes_push(buf, u8(1))
-    bytes_push(buf, u8(2))
-    bytes_push(buf, u8(3))
-    return owned_dyn::<dyn Scorer>(BufScorer {
-        buf: give buf,
+    var buf: Vec<u8> = Vec.new()
+    let _ = buf.reserve(4)
+    buf.push(u8(1))
+    buf.push(u8(2))
+    buf.push(u8(3))
+    return box_new::<dyn Scorer>(BufScorer {
+        buf: buf,
         token: DropToken { tag: 66 },
     })
 }
@@ -261,16 +261,16 @@ fn run_all() -> i32!DynCreateError {
     if total != 42 { return 10 }
 
     // Parameterized dyn Transform<i64> with two distinct concrete impls
-    let t1 = owned_dyn::<dyn Transform<i64>>(AddI64 { delta: 7 })!
-    let t2 = owned_dyn::<dyn Transform<i64>>(MulI64 { factor: 3 })!
+    let t1 = box_new::<dyn Transform<i64>>(AddI64 { delta: 7 })!
+    let t2 = box_new::<dyn Transform<i64>>(MulI64 { factor: 3 })!
     if apply_i64(t2^, apply_i64(t1^, 5)) != 36 { return 13 }
 
     // Distinct parameterized dyn Transform<i32> in the same module
-    let t3 = owned_dyn::<dyn Transform<i32>>(AddI32 { delta: 9 })!
+    let t3 = box_new::<dyn Transform<i32>>(AddI32 { delta: 9 })!
     if apply_i32(t3^, 33) != 42 { return 15 }
 
     // Associated-type bound dyn Producer<Item = i64>
-    let p = owned_dyn::<dyn Producer<Item = i64>>(ConstProducer { val: 99 })!
+    let p = box_new::<dyn Producer<Item = i64>>(ConstProducer { val: 99 })!
     if run_producer(p^) != 99 { return 17 }
 
     // Reverse declaration order drops: s2 ('B'), then s1 ('A').
@@ -289,7 +289,7 @@ fn main() -> i32 {
     assert_eq!(code, 0);
     assert_eq!(
         stdout, "BA",
-        "expected deterministic LIFO OwnedDyn drop order"
+        "expected deterministic LIFO Box<dyn> drop order"
     );
 }
 
@@ -307,7 +307,7 @@ trait Ping {
 }
 struct Unrelated { x: i64 }
 fn main() -> i32 {
-    let _d = owned_dyn::<dyn Ping>(Unrelated { x: 1 })
+    let _d = box_new::<dyn Ping>(Unrelated { x: 1 })
     return 0
 }
 "#,
@@ -327,7 +327,7 @@ impl Transform<i32> for OnlyI32 {
     fn apply(self: Self^, x: i32) -> i32 { return x + self.d }
 }
 fn main() -> i32 {
-    let _d = owned_dyn::<dyn Transform<i64>>(OnlyI32 { d: 1 })
+    let _d = box_new::<dyn Transform<i64>>(OnlyI32 { d: 1 })
     return 0
 }
 "#,
@@ -347,7 +347,7 @@ impl HasStatic for S {
     fn make() -> i64 { return 1 }
 }
 fn main() -> i32 {
-    let _d = owned_dyn::<dyn HasStatic>(S { x: 1 })
+    let _d = box_new::<dyn HasStatic>(S { x: 1 })
     return 0
 }
 "#,
@@ -367,7 +367,7 @@ impl HasGeneric for S {
     fn map<U>(self: Self^, _x: U) -> i64 { return self.x }
 }
 fn main() -> i32 {
-    let _d = owned_dyn::<dyn HasGeneric>(S { x: 1 })
+    let _d = box_new::<dyn HasGeneric>(S { x: 1 })
     return 0
 }
 "#,
@@ -387,7 +387,7 @@ impl Combine for S {
     fn combine(self: Self^, other: Self) -> i64 { return self.x + other.x }
 }
 fn main() -> i32 {
-    let _d = owned_dyn::<dyn Combine>(S { x: 1 })
+    let _d = box_new::<dyn Combine>(S { x: 1 })
     return 0
 }
 "#,
@@ -407,7 +407,7 @@ impl Cloneable for S {
     fn clone_me(self: Self^) -> Self { return S { x: self.x } }
 }
 fn main() -> i32 {
-    let _d = owned_dyn::<dyn Cloneable>(S { x: 1 })
+    let _d = box_new::<dyn Cloneable>(S { x: 1 })
     return 0
 }
 "#,
@@ -565,15 +565,15 @@ fn main() -> i32 {
         "E-MISSING-RETURN",
     );
 
-    // 6. Owning resource payload escaping from CT to runtime.
+    // 6. Owning payload escaping from CT to runtime.
     check_rejected(
         &dir,
         "owning_escape",
         r#"
-resource Token { id: i64 }
+struct Token { buf: Vec<u8> }
 fn main() -> i32 {
     let _t = #{
-        yield Token { id: 7 }
+        yield Token { buf: Vec.new() }
     }
     return 0
 }
@@ -590,15 +590,15 @@ import std.owning_map
 import std.owning_entries
 extern "C" fn putchar(value: i32) -> i32;
 
-resource Ticket { code: i32 }
+struct Ticket { code: i32 }
 impl Drop for Ticket {
-    fn drop(self: Self) {
-        unsafe { putchar(.code) }
+    fn drop(self~) {
+        unsafe { putchar(self.code) }
     }
 }
 
-package Key { manages ticket: Ticket; id: i64 }
-package Value { manages ticket: Ticket; number: i64 }
+struct Key { ticket: Ticket; id: i64 }
+struct Value { ticket: Ticket; number: i64 }
 
 impl owning_map.KeyEq for Key {
     fn same(self: Self^, other: Self^) -> bool {
@@ -666,16 +666,16 @@ import std.owning_hash_map
 import std.owning_hash_set
 import std.graph
 
-resource DropTag { id: i64 }
-impl Drop for DropTag { fn drop(self: Self) {} }
+struct DropTag { id: i64 }
+impl Drop for DropTag { fn drop(self~) {} }
 
-package OwnKey {
-    manages tag: DropTag,
+struct OwnKey {
+    tag: DropTag,
     id: i64,
 }
 
-package OwnVal {
-    manages tag: DropTag,
+struct OwnVal {
+    tag: DropTag,
     score: i64,
 }
 
@@ -946,24 +946,24 @@ impl Consumer for CopyItem {
     }
 }
 
-resource DropToken {
+struct DropToken {
     tag: i32,
 }
 
 impl Drop for DropToken {
-    fn drop(self: Self) {
-        unsafe { putchar(.tag) }
+    fn drop(self~) {
+        unsafe { putchar(self.tag) }
     }
 }
 
-package OwnedItem {
-    manages token: DropToken,
-    manages buf: ByteBuffer,
+struct OwnedItem {
+    token: DropToken,
+    buf: Vec<u8>,
 }
 
 impl Consumer for OwnedItem {
     fn consume(self: Self) -> i64 {
-        return bytes_len(self.buf) + 100
+        return self.buf.len() + 100
     }
 }
 
@@ -975,22 +975,22 @@ impl Consumer for EmptyItem {
     }
 }
 
-fn run_consumer(c: OwnedDyn<dyn Consumer>) -> i64 {
+fn run_consumer(c: Box<dyn Consumer>) -> i64 {
     return c.consume()
 }
 
 fn run_all() -> i32!DynCreateError {
-    let b = bytes_new()
-    bytes_reserve(b, 4)
-    bytes_push(b, u8(65))
-    bytes_push(b, u8(66))
+    var b: Vec<u8> = Vec.new()
+    let _ = b.reserve(4)
+    b.push(u8(65))
+    b.push(u8(66))
 
-    let d1 = owned_dyn::<dyn Consumer>(CopyItem { val: 32 })!
-    let d2 = owned_dyn::<dyn Consumer>(OwnedItem {
+    let d1 = box_new::<dyn Consumer>(CopyItem { val: 32 })!
+    let d2 = box_new::<dyn Consumer>(OwnedItem {
         token: DropToken { tag: 68 },
-        buf: give b,
+        buf: b,
     })!
-    let d3 = owned_dyn::<dyn Consumer>(EmptyItem {})!
+    let d3 = box_new::<dyn Consumer>(EmptyItem {})!
 
     let r1 = run_consumer(d1)
     let r2 = run_consumer(d2)
@@ -1229,7 +1229,7 @@ impl Consumer for Item {
     fn consume(self: Self) -> i64 { return self.v }
 }
 fn bad() -> i64!DynCreateError {
-    let d = owned_dyn::<dyn Consumer>(Item { v: 1 })!
+    let d = box_new::<dyn Consumer>(Item { v: 1 })!
     let a = d.consume()
     let b = d.consume()
     return a + b
@@ -1269,7 +1269,7 @@ fn raw_wire_valid_cert_owned_dyn_double_byval_consume_rejected() {
             result: i64_ty,
         }],
     });
-    let owned_dyn_ty = tys.intern(TyKind::OwnedDyn {
+    let owned_dyn_ty = tys.intern(TyKind::BoxDyn {
         def: dyn_id,
         regions: Vec::new(),
         context: None,

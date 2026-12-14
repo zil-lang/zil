@@ -1,25 +1,25 @@
 import model
 
-pub package Batch { manages items: Store<model.Item> }
+pub struct Batch { items: Vec<model.Item> }
 
 pub fn prepare(count: i32, first: i32) -> Batch!void {
-    let items: Store<model.Item> = store_new()
-    if count > 0 && !store_reserve(items, i64(count)) { return () }
+    let items: Vec<model.Item> = Vec.new()
+    if count > 0 && !items.reserve(i64(count)) { return () }
     for index in 0..count {
-        store_push(items, model.make(first + index)!)
+        items.push(model.make(first + index)!)
     }
-    if store_len(items) != i64(count) { return () }
-    return Batch { items: give items }
+    if items.len() != i64(count) { return () }
+    return Batch { items: items }
 }
 
-pub fn into_store(batch: Batch) -> Store<model.Item> contract { result(give) } {
-    return give batch.items
+pub fn into_store(batch: Batch) -> Vec<model.Item> {
+    return batch.items
 }
 
-pub fn check_tail(items: Store<model.Item>, expected: i32) -> i32!void {
-    let tail = model.checked(store_pop(items)!)!
+pub fn check_tail(items: Vec<model.Item>, expected: i32) -> i32!void {
+    let tail = model.checked(items.pop()!)!
     let code = tail.code
-    store_push(items, tail)
+    items.push(tail)
     if code != expected { return () }
     return 0
 }

@@ -1,13 +1,13 @@
 // Linux/glibc floating text through fixed C ABIs. Explicit C numeric locale;
 // no whitespace, hexadecimal input or trailing data. Native floating rounding
 // mode applies, as for the language's ordinary floating arithmetic.
-extern "C" fn newlocale(mask: i32, name: u8^, base: c_handle) -> c_handle contract { provides(noescape(name)); effects(ffi); };
+extern "C" fn newlocale(mask: i32, name: u8^&, base: c_handle) -> c_handle;
 extern "C" fn freelocale(locale: c_handle);
 extern "C" fn uselocale(locale: c_handle) -> c_handle;
-extern "C" fn strtod_l(source: u8^, end: c_handle, locale: c_handle) -> f64 contract { provides(noescape(source)); effects(ffi); };
-extern "C" fn strtof_l(source: u8^, end: c_handle, locale: c_handle) -> f32 contract { provides(noescape(source)); effects(ffi); };
-extern "C" fn strfromd(output: [u8; 64]~, size: i64, format: u8^, value: f64) -> i32 contract { provides(noescape(output), noescape(format)); effects(ffi); };
-extern "C" fn strfromf(output: [u8; 64]~, size: i64, format: u8^, value: f32) -> i32 contract { provides(noescape(output), noescape(format)); effects(ffi); };
+extern "C" fn strtod_l(source: u8^&, end: c_handle, locale: c_handle) -> f64;
+extern "C" fn strtof_l(source: u8^&, end: c_handle, locale: c_handle) -> f32;
+extern "C" fn strfromd(output: [u8; 64]~&, size: i64, format: u8^&, value: f64) -> i32;
+extern "C" fn strfromf(output: [u8; 64]~&, size: i64, format: u8^&, value: f32) -> i32;
 // Scalar runtime ABI: the libc TLS pointer stays inside the shared backend.
 extern "C" fn zil_glibc_errno_exchange(next: i32) -> i32;
 import std.io

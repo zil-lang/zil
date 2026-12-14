@@ -138,12 +138,10 @@ impl<'a> Kernel<'a> {
             | TyKind::Ref { .. }
             | TyKind::ScopePtr { .. }
             | TyKind::RawPtr { .. }
-            | TyKind::Managed(_)
-            | TyKind::Desc(_)
             | TyKind::FnPtr { .. }
             | TyKind::Closure { .. }
             | TyKind::Dyn { .. }
-            | TyKind::OwnedDyn { .. }
+            | TyKind::BoxDyn { .. }
             | TyKind::Param(_)
             | TyKind::Opaque(_) => None,
         }
@@ -509,7 +507,6 @@ impl<'a> Kernel<'a> {
                 | Rvalue::AddrOf { .. }
                 | Rvalue::PtrCast { .. }
                 | Rvalue::PtrAdd { .. }
-                | Rvalue::Describe { .. }
                 | Rvalue::Aggregate { .. }
                 | Rvalue::ErrorUnion { .. }
                 | Rvalue::Unary { .. }
@@ -662,7 +659,6 @@ impl<'a> Kernel<'a> {
                     | Rvalue::AddrOf { .. }
                     | Rvalue::PtrCast { .. }
                     | Rvalue::PtrAdd { .. }
-                    | Rvalue::Describe { .. }
                     | Rvalue::Unary { .. }
                     | Rvalue::Binary { .. }
                     | Rvalue::Convert { .. }
@@ -719,7 +715,6 @@ impl<'a> Kernel<'a> {
                     | Rvalue::AddrOf { .. }
                     | Rvalue::PtrCast { .. }
                     | Rvalue::PtrAdd { .. }
-                    | Rvalue::Describe { .. }
                     | Rvalue::Unary { .. }
                     | Rvalue::Binary { .. }
                     | Rvalue::Convert { .. }
@@ -977,7 +972,6 @@ impl<'a> Kernel<'a> {
                 | Rvalue::AddrOf { .. }
                 | Rvalue::PtrCast { .. }
                 | Rvalue::PtrAdd { .. }
-                | Rvalue::Describe { .. }
                 | Rvalue::Aggregate { .. }
                 | Rvalue::Unary { .. }
                 | Rvalue::Binary { .. }
@@ -1254,8 +1248,6 @@ impl<'a> Kernel<'a> {
             | Terminator::Assert { .. } => {}
         }
         let flows = self.terminator_flows(&state, term, at);
-        self.check_store_borrow_conflict(&state, term, at)
-            .map_err(fail)?;
         self.check_store_mutation_conflict(&state, term, at)
             .map_err(fail)?;
         for access in term.accesses() {
@@ -1532,9 +1524,7 @@ impl<'a> Kernel<'a> {
                 let fp = place.clone().field(*fref);
                 let fa = PlaceAccess::Borrow(match fk {
                     crate::loans::LoanKind::Shared => zil_ir::body::Mutability::Shared,
-                    crate::loans::LoanKind::Exclusive | crate::loans::LoanKind::Desc => {
-                        zil_ir::body::Mutability::Exclusive
-                    }
+                    crate::loans::LoanKind::Exclusive => zil_ir::body::Mutability::Exclusive,
                 });
                 self.loan_conflict(state, &fp, fa)?;
             }
@@ -1559,7 +1549,6 @@ impl<'a> Kernel<'a> {
                 }
             }
             PlaceAccess::Copy
-            | PlaceAccess::Describe
             | PlaceAccess::Borrow(_)
             | PlaceAccess::CallClosure(
                 zil_ir::body::ClosureCallMode::Shared | zil_ir::body::ClosureCallMode::Mut,
@@ -1998,7 +1987,7 @@ impl<'a> Kernel<'a> {
                     zil_ir::body::OpaqueTy::PoolKey { .. }
                     | zil_ir::body::OpaqueTy::AsyncTask { .. },
                 )) => true,
-                Some(TyKind::Ref { .. }) | Some(TyKind::Desc(_)) => include_refs,
+                Some(TyKind::Ref { .. }) => include_refs,
                 Some(TyKind::Tuple(elems)) => elems.iter().any(|&e| go(tys, e, include_refs, seen)),
                 Some(TyKind::Array { element: elem, .. }) | Some(TyKind::Slice(elem)) => {
                     go(tys, *elem, include_refs, seen)
@@ -2300,9 +2289,7 @@ impl<'a> Kernel<'a> {
                         Some(v) => zil_ir::body::VariantIdx(*v),
                         None => return Err(leak()),
                     },
-                    AdtKind::Record | AdtKind::Package | AdtKind::Resource => {
-                        zil_ir::body::VariantIdx(0)
-                    }
+                    AdtKind::Record => zil_ir::body::VariantIdx(0),
                 };
                 let fields = def.variant(variant).map(|v| v.fields.len()).unwrap_or(0);
                 let mut out = Vec::with_capacity(fields);
@@ -2341,12 +2328,10 @@ impl<'a> Kernel<'a> {
             | TyKind::Ref { .. }
             | TyKind::ScopePtr { .. }
             | TyKind::RawPtr { .. }
-            | TyKind::Managed(_)
-            | TyKind::Desc(_)
             | TyKind::FnPtr { .. }
             | TyKind::Closure { .. }
             | TyKind::Dyn { .. }
-            | TyKind::OwnedDyn { .. }
+            | TyKind::BoxDyn { .. }
             | TyKind::Param(_)
             | TyKind::Opaque(_) => return Err(leak()),
         };
@@ -2393,29 +2378,12 @@ impl<'a> Kernel<'a> {
 
 /// Intrinsics whose effects are exactly the ordinary call effects: operands
 /// are read or moved, the destination is initialized on return, and loans
-/// flow as for any call. A Desc argument keeps its resource described for
-/// the call only; none of these returns an address. Every other intrinsic
-/// has a protocol that is not specified yet.
+/// flow as for any call. None of these returns an untracked address.
+/// Every other intrinsic has a protocol that is not specified yet.
 fn intrinsic_rule(op: zil_ir::body::IntrinsicOp) -> Result<(), &'static str> {
     use zil_ir::body::IntrinsicOp as I;
     match op {
-        I::ManagedCreate
-        | I::OwnedDynCreate
-        | I::StoreNew
-        | I::StoreReserve
-        | I::StorePush
-        | I::StorePop
-        | I::StoreLen
-        | I::StoreCapacity
-        | I::StoreBorrow { .. }
-        | I::StoreSliceBorrow { .. }
-        | I::ByteBufferNew
-        | I::ByteBufferReserve
-        | I::ByteBufferPush
-        | I::ByteBufferTruncate
-        | I::ByteBufferLen
-        | I::ByteBufferCapacity
-        | I::ByteBufferBorrow
+        I::BoxDynCreate
         | I::MutexCreate
         | I::MutexLock
         | I::MutexValue

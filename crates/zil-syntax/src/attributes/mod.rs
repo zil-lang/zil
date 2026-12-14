@@ -16,8 +16,6 @@ pub enum AttributeTarget {
     Function,
     Struct,
     Enum,
-    Resource,
-    Package,
     Trait,
     Impl,
     TypeAlias,
@@ -199,8 +197,6 @@ impl Validator<'_> {
             ItemKind::Function(_) | ItemKind::Extern { .. } => AttributeTarget::Function,
             ItemKind::Aggregate(a) => match a.kind {
                 AggregateKind::Struct => AttributeTarget::Struct,
-                AggregateKind::Resource => AttributeTarget::Resource,
-                AggregateKind::Package => AttributeTarget::Package,
             },
             ItemKind::Enum(_) => AttributeTarget::Enum,
             ItemKind::Trait(_) => AttributeTarget::Trait,

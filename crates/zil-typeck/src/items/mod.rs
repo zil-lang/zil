@@ -83,13 +83,6 @@ pub enum FnRoleSpec {
     Abandon(AdtRef),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ResultMode {
-    Default,
-    Create,
-    Give,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TraitBound {
     pub trait_ref: TraitRef,
@@ -103,10 +96,6 @@ pub struct GenericInfo {
     pub name: String,
     /// Declared `Copy` bound.
     pub copy: bool,
-    /// Declared `StoreElement` bound.
-    pub store_element: bool,
-    /// Declared `SyncDrop` bound.
-    pub sync_drop: bool,
     /// Declared `?Linear` relaxed bound (allows linear type arguments; `zil_scope.md §5.1`).
     pub maybe_linear: bool,
     /// Declared `Send` bound.
@@ -474,21 +463,18 @@ impl<'a> Items<'a> {
             TyData::Ref { mutable, .. } => !mutable,
             TyData::ScopePtr { .. } => true,
             TyData::RawPtr { .. } => true,
-            TyData::Desc(_) | TyData::FnPtr { .. } => true,
+            TyData::FnPtr { .. } => true,
             TyData::Closure { .. }
             | TyData::ImplCallable { .. }
             | TyData::Dyn { .. }
-            | TyData::OwnedDyn { .. } => false,
-            TyData::Managed(_) => false,
+            | TyData::BoxDyn { .. } => false,
             TyData::Opaque(
                 OpaqueKind::ForeignHandle
                 | OpaqueKind::ForeignCallback { .. }
                 | OpaqueKind::PoolKey(_),
             ) => true,
             TyData::Opaque(
-                OpaqueKind::ByteBuffer
-                | OpaqueKind::CVoid
-                | OpaqueKind::OwnedStore(_)
+                OpaqueKind::CVoid
                 | OpaqueKind::Mutex(_)
                 | OpaqueKind::MutexGuard(_)
                 | OpaqueKind::SyncCell(_)
@@ -521,7 +507,6 @@ impl<'a> Items<'a> {
                             self.is_copy_depth(t, env_generics, types, depth + 1)
                         })
                     }
-                    AdtKind::Package | AdtKind::Resource => false,
                 }
             }
             TyData::Assoc { .. } | TyData::Var(_) => false,
@@ -565,9 +550,7 @@ impl<'a> Items<'a> {
                 .any(|e| self.is_linear_depth(e, env_generics, types, depth + 1)),
             TyData::Array { element, .. }
             | TyData::ArrayConst { element, .. }
-            | TyData::Slice(element)
-            | TyData::Managed(element)
-            | TyData::Desc(element) => {
+            | TyData::Slice(element) => {
                 self.is_linear_depth(element, env_generics, types, depth + 1)
             }
             TyData::ErrorUnion { ok, err } => {
@@ -575,8 +558,7 @@ impl<'a> Items<'a> {
                     || self.is_linear_depth(err, env_generics, types, depth + 1)
             }
             TyData::Opaque(
-                OpaqueKind::OwnedStore(e)
-                | OpaqueKind::Pool(e)
+                OpaqueKind::Pool(e)
                 | OpaqueKind::Vec(e)
                 | OpaqueKind::Cell(e)
                 | OpaqueKind::Mutex(e)
@@ -598,14 +580,13 @@ impl<'a> Items<'a> {
             | TyData::Closure { .. }
             | TyData::ImplCallable { .. }
             | TyData::Dyn { .. }
-            | TyData::OwnedDyn { .. }
+            | TyData::BoxDyn { .. }
             | TyData::Assoc { .. }
             | TyData::SelfParam
             | TyData::Var(_)
             | TyData::Error
             | TyData::Opaque(
-                OpaqueKind::ByteBuffer
-                | OpaqueKind::ForeignHandle
+                OpaqueKind::ForeignHandle
                 | OpaqueKind::CVoid
                 | OpaqueKind::ForeignCallback { .. }
                 | OpaqueKind::SyncCell(_)
@@ -668,16 +649,13 @@ impl<'a> Items<'a> {
                 .all(|e| self.is_send_depth(e, env_generics, types, depth + 1)),
             TyData::Array { element, .. }
             | TyData::ArrayConst { element, .. }
-            | TyData::Slice(element)
-            | TyData::Managed(element)
-            | TyData::Desc(element) => self.is_send_depth(element, env_generics, types, depth + 1),
+            | TyData::Slice(element) => self.is_send_depth(element, env_generics, types, depth + 1),
             TyData::ErrorUnion { ok, err } => {
                 self.is_send_depth(ok, env_generics, types, depth + 1)
                     && self.is_send_depth(err, env_generics, types, depth + 1)
             }
             TyData::Opaque(
-                OpaqueKind::OwnedStore(e)
-                | OpaqueKind::Pool(e)
+                OpaqueKind::Pool(e)
                 | OpaqueKind::Vec(e)
                 | OpaqueKind::Cell(e)
                 | OpaqueKind::Mutex(e)
@@ -701,14 +679,13 @@ impl<'a> Items<'a> {
             | TyData::Closure { .. }
             | TyData::ImplCallable { .. }
             | TyData::Dyn { .. }
-            | TyData::OwnedDyn { .. }
+            | TyData::BoxDyn { .. }
             | TyData::Assoc { .. }
             | TyData::SelfParam
             | TyData::Var(_)
             | TyData::Error
             | TyData::Opaque(
-                OpaqueKind::ByteBuffer
-                | OpaqueKind::CVoid
+                OpaqueKind::CVoid
                 | OpaqueKind::ForeignCallback { .. }
                 | OpaqueKind::SyncCell(_)
                 | OpaqueKind::ScopeArena(_)
@@ -738,9 +715,9 @@ impl<'a> Items<'a> {
             TyData::Opaque(OpaqueKind::Mutex(e)) => {
                 self.is_send_depth(e, env_generics, types, depth + 1)
             }
-            TyData::Opaque(
-                OpaqueKind::OwnedStore(e) | OpaqueKind::Pool(e) | OpaqueKind::Vec(e),
-            ) => self.is_share_depth(e, env_generics, types, depth + 1),
+            TyData::Opaque(OpaqueKind::Pool(e) | OpaqueKind::Vec(e)) => {
+                self.is_share_depth(e, env_generics, types, depth + 1)
+            }
             TyData::Opaque(
                 OpaqueKind::MutexGuard(_)
                 | OpaqueKind::AsyncTaskScope(_)
@@ -771,9 +748,9 @@ impl<'a> Items<'a> {
                 .all(|e| self.is_share_depth(e, env_generics, types, depth + 1)),
             TyData::Array { element, .. }
             | TyData::ArrayConst { element, .. }
-            | TyData::Slice(element)
-            | TyData::Managed(element)
-            | TyData::Desc(element) => self.is_share_depth(element, env_generics, types, depth + 1),
+            | TyData::Slice(element) => {
+                self.is_share_depth(element, env_generics, types, depth + 1)
+            }
             TyData::ErrorUnion { ok, err } => {
                 self.is_share_depth(ok, env_generics, types, depth + 1)
                     && self.is_share_depth(err, env_generics, types, depth + 1)
@@ -791,14 +768,13 @@ impl<'a> Items<'a> {
             | TyData::Closure { .. }
             | TyData::ImplCallable { .. }
             | TyData::Dyn { .. }
-            | TyData::OwnedDyn { .. }
+            | TyData::BoxDyn { .. }
             | TyData::Assoc { .. }
             | TyData::SelfParam
             | TyData::Var(_)
             | TyData::Error
             | TyData::Opaque(
-                OpaqueKind::ByteBuffer
-                | OpaqueKind::CVoid
+                OpaqueKind::CVoid
                 | OpaqueKind::ForeignCallback { .. }
                 | OpaqueKind::SyncCell(_)
                 | OpaqueKind::ScopeArena(_)
@@ -853,14 +829,6 @@ impl<'a> Items<'a> {
                 continue;
             }
             if g.copy && !self.is_copy_in_env(arg_shallow, env_generics, types) {
-                return None;
-            }
-            if g.store_element
-                && matches!(
-                    types.data(arg_shallow),
-                    TyData::Ref { .. } | TyData::Desc(_)
-                )
-            {
                 return None;
             }
             for bound in &g.traits {
@@ -1105,8 +1073,6 @@ impl<'a> Items<'a> {
                 | TyData::Adt { .. }
                 | TyData::RawPtr { .. }
                 | TyData::ScopePtr { .. }
-                | TyData::Managed(_)
-                | TyData::Desc(_)
                 | TyData::Opaque(_)
                 | TyData::ErrorUnion { .. }
                 | TyData::Union(_)
@@ -1114,7 +1080,7 @@ impl<'a> Items<'a> {
                 | TyData::Closure { .. }
                 | TyData::ImplCallable { .. }
                 | TyData::Dyn { .. }
-                | TyData::OwnedDyn { .. }
+                | TyData::BoxDyn { .. }
                 | TyData::Param(_)
                 | TyData::ConstParam(_)
                 | TyData::Assoc { .. }
@@ -1300,18 +1266,6 @@ impl<'a> Items<'a> {
                 let pointee = self.normalize_ty_depth(pointee, env_generics, types, depth + 1);
                 types.intern(TyData::RawPtr { write, pointee })
             }
-            TyData::Managed(inner) => {
-                let inner = self.normalize_ty_depth(inner, env_generics, types, depth + 1);
-                types.intern(TyData::Managed(inner))
-            }
-            TyData::Desc(inner) => {
-                let inner = self.normalize_ty_depth(inner, env_generics, types, depth + 1);
-                types.intern(TyData::Desc(inner))
-            }
-            TyData::Opaque(OpaqueKind::OwnedStore(elem)) => {
-                let elem = self.normalize_ty_depth(elem, env_generics, types, depth + 1);
-                types.intern(TyData::Opaque(OpaqueKind::OwnedStore(elem)))
-            }
             TyData::Opaque(OpaqueKind::Mutex(elem)) => {
                 let elem = self.normalize_ty_depth(elem, env_generics, types, depth + 1);
                 types.intern(TyData::Opaque(OpaqueKind::Mutex(elem)))
@@ -1348,8 +1302,7 @@ impl<'a> Items<'a> {
                 types.intern(TyData::Opaque(OpaqueKind::AsyncTask { region, result }))
             }
             TyData::Opaque(
-                OpaqueKind::ByteBuffer
-                | OpaqueKind::ForeignHandle
+                OpaqueKind::ForeignHandle
                 | OpaqueKind::CVoid
                 | OpaqueKind::SyncCell(_)
                 | OpaqueKind::ScopeArena(_)
@@ -1444,7 +1397,7 @@ impl<'a> Items<'a> {
             | TyData::Int(_)
             | TyData::Float(_)
             | TyData::Dyn { .. }
-            | TyData::OwnedDyn { .. }
+            | TyData::BoxDyn { .. }
             | TyData::Param(_)
             | TyData::SelfParam
             | TyData::Var(_)
@@ -1528,9 +1481,7 @@ fn match_template(template: Ty, concrete: Ty, types: &Types, bindings: &mut [Opt
                 length: l2,
             },
         ) => l1 == l2 && match_template(*e1, *e2, types, bindings),
-        (TyData::Slice(e1), TyData::Slice(e2))
-        | (TyData::Managed(e1), TyData::Managed(e2))
-        | (TyData::Desc(e1), TyData::Desc(e2)) => match_template(*e1, *e2, types, bindings),
+        (TyData::Slice(e1), TyData::Slice(e2)) => match_template(*e1, *e2, types, bindings),
         _ => template == concrete,
     }
 }
@@ -1846,8 +1797,6 @@ pub fn collect_program<'a>(
                 ast::ItemKind::Aggregate(a) => {
                     let kind = match a.kind {
                         ast::AggregateKind::Struct => AdtKind::Record,
-                        ast::AggregateKind::Package => AdtKind::Package,
-                        ast::AggregateKind::Resource => AdtKind::Resource,
                     };
                     items.adt_kinds.push(kind);
                     items

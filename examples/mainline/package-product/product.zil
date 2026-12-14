@@ -1,16 +1,16 @@
 import portable
 import leaf
 
-pub package Middle {
-    manages before: portable.Marker
+pub struct Middle {
+    before: portable.Marker
     pub left: leaf.Leaf
-    manages between: portable.Marker
+    between: portable.Marker
     pub right: leaf.Leaf
-    manages after: portable.Marker
+    after: portable.Marker
     pub stamp: i64
 }
 // No direct manages field: ownership comes entirely from this complete child.
-pub package Root { pub child: Middle }
+pub struct Root { pub child: Middle }
 
 pub fn middle(left: leaf.Leaf, right: leaf.Leaf, base: i32) -> Middle {
     return Middle {

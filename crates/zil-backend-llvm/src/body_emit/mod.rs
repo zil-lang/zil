@@ -628,15 +628,6 @@ fn llvm_int_ty(i: IntTy) -> &'static str {
     }
 }
 
-fn is_inline_managed(tys: &TyTable, inner: TyId) -> bool {
-    matches!(
-        tys.get(inner),
-        Some(
-            TyKind::Adt { .. } | TyKind::Opaque(OpaqueTy::ByteBuffer | OpaqueTy::OwnedStore { .. })
-        )
-    )
-}
-
 /// Returns `(inner_ty, llvm_ty_str, zero_const_str)` when `adt`/`args` is a
 /// niche-zero `Option<T>` (`T^&?`, `T~&?`, `T@?` native/u32/u16; `zil_scope.md §3.3, §4.4, §11`).
 fn niche_zero_option(
@@ -690,19 +681,11 @@ fn llvm_ty(tys: &TyTable, id: TyId) -> Result<String, BodyEmitError> {
             ScopeAddr::U16 => "i16".into(),
         },
         TyKind::RawPtr { .. } => "ptr".into(),
-        TyKind::Managed(inner) => match tys.get(*inner) {
-            Some(TyKind::Adt { .. }) => llvm_storage_ty(tys, *inner)?,
-            Some(TyKind::Opaque(OpaqueTy::ByteBuffer | OpaqueTy::OwnedStore { .. })) => {
-                "{ ptr, i64, i64 }".into()
-            }
-            Some(TyKind::OwnedDyn { .. } | TyKind::Dyn { .. }) => "{ ptr, ptr }".into(),
-            _ => "ptr".into(),
-        },
-        TyKind::Dyn { .. } | TyKind::OwnedDyn { .. } => "{ ptr, ptr }".into(),
+        TyKind::Dyn { .. } | TyKind::BoxDyn { .. } => "{ ptr, ptr }".into(),
         TyKind::Opaque(OpaqueTy::SyncCell(_) | OpaqueTy::PoolKey { .. }) => "i64".into(),
         TyKind::Opaque(OpaqueTy::Cell { inner }) => llvm_storage_ty(tys, *inner)?,
         TyKind::Opaque(OpaqueTy::Vec { .. }) => "{ ptr, i64, i64 }".into(),
-        TyKind::Desc(_) | TyKind::FnPtr { .. } | TyKind::Opaque(_) => "ptr".into(),
+        TyKind::FnPtr { .. } | TyKind::Opaque(_) => "ptr".into(),
         TyKind::Slice(_) => "{ ptr, i64 }".into(),
         TyKind::Array { element, length } => {
             let elem = llvm_storage_ty(tys, *element)?;
@@ -732,7 +715,7 @@ fn llvm_ty(tys: &TyTable, id: TyId) -> Result<String, BodyEmitError> {
                 .get_adt(*adt)
                 .ok_or_else(|| BodyEmitError::new(format!("missing ADT {adt:?}")))?;
             match def.kind {
-                AdtKind::Record | AdtKind::Package | AdtKind::Resource => {
+                AdtKind::Record => {
                     let fields = def
                         .variants
                         .first()
@@ -1129,7 +1112,6 @@ fn emit_slot_dtors(
 pub(crate) struct CodegenReachability {
     pub(crate) fns: Vec<bool>,
     pub(crate) dyn_impls: Vec<bool>,
-    pub(crate) uses_bytes_grow: bool,
     pub(crate) uses_scope_arena: bool,
     pub(crate) uses_compact_arena: bool,
     pub(crate) uses_pool: bool,
@@ -1138,7 +1120,6 @@ pub(crate) struct CodegenReachability {
 
 impl CodegenReachability {
     fn all(module: &Module) -> Self {
-        let mut uses_bytes_grow = false;
         let mut uses_scope_arena = false;
         let mut uses_compact_arena = false;
         let mut uses_pool = false;
@@ -1150,9 +1131,7 @@ impl CodegenReachability {
                     ..
                 } = &b.terminator
                 {
-                    if matches!(op, IntrinsicOp::ByteBufferPush) {
-                        uses_bytes_grow = true;
-                    } else if matches!(
+                    if matches!(
                         op,
                         IntrinsicOp::ScopeArenaNew {
                             addr: ScopeAddr::Native,
@@ -1227,7 +1206,6 @@ impl CodegenReachability {
         Self {
             fns: vec![true; module.functions.len()],
             dyn_impls: vec![true; module.dyn_impls.len()],
-            uses_bytes_grow,
             uses_scope_arena,
             uses_compact_arena,
             uses_pool,
@@ -1250,7 +1228,6 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
     let mut reach = CodegenReachability {
         fns: vec![false; module.functions.len()],
         dyn_impls: vec![false; module.dyn_impls.len()],
-        uses_bytes_grow: false,
         uses_scope_arena: false,
         uses_compact_arena: false,
         uses_pool: false,
@@ -1332,7 +1309,6 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                             | Rvalue::SliceRef { .. }
                             | Rvalue::AddrOf { .. }
                             | Rvalue::PtrAdd { .. }
-                            | Rvalue::Describe { .. }
                             | Rvalue::Unary { .. }
                             | Rvalue::Binary { .. }
                             | Rvalue::Discriminant(_)
@@ -1360,9 +1336,6 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                     Terminator::Call { callee, .. } => match callee {
                         Callee::Direct(target) => enqueue_fn(*target, &mut reach, &mut fn_queue),
                         Callee::Intrinsic(op) => match op {
-                            IntrinsicOp::ByteBufferPush => {
-                                reach.uses_bytes_grow = true;
-                            }
                             IntrinsicOp::ScopeArenaNew {
                                 addr: ScopeAddr::Native,
                             }
@@ -1441,20 +1414,6 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                             | IntrinsicOp::VecBorrow { .. }
                             | IntrinsicOp::VecSlice { .. }
                             | IntrinsicOp::YieldNow
-                            | IntrinsicOp::StoreNew
-                            | IntrinsicOp::StoreReserve
-                            | IntrinsicOp::StorePush
-                            | IntrinsicOp::StorePop
-                            | IntrinsicOp::StoreLen
-                            | IntrinsicOp::StoreCapacity
-                            | IntrinsicOp::StoreBorrow { .. }
-                            | IntrinsicOp::StoreSliceBorrow { .. }
-                            | IntrinsicOp::ByteBufferNew
-                            | IntrinsicOp::ByteBufferReserve
-                            | IntrinsicOp::ByteBufferTruncate
-                            | IntrinsicOp::ByteBufferLen
-                            | IntrinsicOp::ByteBufferCapacity
-                            | IntrinsicOp::ByteBufferBorrow
                             | IntrinsicOp::MutexCreate
                             | IntrinsicOp::MutexLock
                             | IntrinsicOp::MutexValue
@@ -1463,8 +1422,7 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                             | IntrinsicOp::SyncStore
                             | IntrinsicOp::SyncFetchAdd
                             | IntrinsicOp::SyncCompareExchange
-                            | IntrinsicOp::ManagedCreate
-                            | IntrinsicOp::OwnedDynCreate
+                            | IntrinsicOp::BoxDynCreate
                             | IntrinsicOp::SyncInit
                             | IntrinsicOp::ScopedCallback
                             | IntrinsicOp::SyncLoadOrdered(_)
@@ -1525,8 +1483,8 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                         }
                     }
                 }
-                TyKind::Dyn { def, .. } | TyKind::OwnedDyn { def, .. } => {
-                    if let TyKind::OwnedDyn {
+                TyKind::Dyn { def, .. } | TyKind::BoxDyn { def, .. } => {
+                    if let TyKind::BoxDyn {
                         context: Some(ctx), ..
                     } = kind
                     {
@@ -1557,9 +1515,7 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                 }
                 | TyKind::RawPtr {
                     pointee: element, ..
-                }
-                | TyKind::Managed(element)
-                | TyKind::Desc(element) => {
+                } => {
                     enqueue_ty(*element, &mut visited_tys, &mut ty_queue);
                 }
                 TyKind::ErrorUnion { ok, err } => {
@@ -1588,8 +1544,7 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                         reach.uses_pool = true;
                         enqueue_ty(*elem, &mut visited_tys, &mut ty_queue);
                     }
-                    OpaqueTy::OwnedStore { element: elem }
-                    | OpaqueTy::Vec { element: elem }
+                    OpaqueTy::Vec { element: elem }
                     | OpaqueTy::Cell { inner: elem }
                     | OpaqueTy::Mutex { payload: elem }
                     | OpaqueTy::MutexGuard { payload: elem, .. } => {
@@ -1601,8 +1556,7 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                         }
                         enqueue_ty(*result, &mut visited_tys, &mut ty_queue);
                     }
-                    OpaqueTy::ByteBuffer
-                    | OpaqueTy::ForeignHandle
+                    OpaqueTy::ForeignHandle
                     | OpaqueTy::CWideString
                     | OpaqueTy::CVoid
                     | OpaqueTy::SyncCell(_)

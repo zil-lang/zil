@@ -555,18 +555,18 @@ fn match_guard_owned_resource_single_drop_dual_backend() {
     let src = r#"
 extern "C" fn putchar(c: i32) -> i32;
 
-resource Ticket {
+struct Ticket {
     tag: i32,
 }
 
 impl Drop for Ticket {
-    fn drop(self: Self) {
+    fn drop(self~) {
         unsafe { putchar(.tag) }
     }
 }
 
-package Token {
-    manages ticket: Ticket;
+struct Token {
+    ticket: Ticket;
     code: i64,
 }
 
@@ -619,16 +619,16 @@ fn main() -> i32 {
 
     // Negative test: consuming an owned resource inside a match guard must be rejected.
     let bad_move_in_guard_src = r#"
-resource Ticket {
+struct Ticket {
     tag: i32,
 }
 
 impl Drop for Ticket {
-    fn drop(self: Self) {}
+    fn drop(self~) {}
 }
 
-package Token {
-    manages ticket: Ticket;
+struct Token {
+    ticket: Ticket;
     code: i64,
 }
 
@@ -673,18 +673,18 @@ enum E {
     Fail,
 }
 
-resource Ticket {
+struct Ticket {
     tag: i32,
 }
 
 impl Drop for Ticket {
-    fn drop(self: Self) {
+    fn drop(self~) {
         unsafe { putchar(.tag) }
     }
 }
 
-package Token {
-    manages ticket: Ticket;
+struct Token {
+    ticket: Ticket;
     code: i64,
 }
 

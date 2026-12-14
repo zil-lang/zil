@@ -1,7 +1,5 @@
-//! Resource creation, `impl Drop` bindings, foreign calls and the
-//! Store/ByteBuffer intrinsics with ordinary call effects. Expectations come
-//! from `_zil_design.md` §2 (Managed/Desc), §7 (Drop binding), §12.4 (C
-//! value ABI) and the store contract; verdicts from solve → check.
+//! Owned struct `impl Drop` bindings, foreign calls and `Vec<T>` intrinsics
+//! with ordinary call effects. Verdicts come from the full solve → check pipeline.
 
 use zil_ir::body::*;
 use zil_safety_cases::*;
@@ -14,8 +12,6 @@ fn reason(v: &Verdict) -> String {
         "DropBinding",
         "cleanup entry is neither called nor named",
         "foreign signature outside the C value ABI",
-        "resource payload field is not Copy",
-        "store.new without a store destination",
         "TypeMismatch",
         "Unspecified",
         "Accepted",
@@ -37,30 +33,33 @@ fn call(callee: Callee, args: Vec<Operand>, dest: Place, target: BlockId) -> Ter
     }
 }
 
-struct Res {
+struct Owned {
     m: ModuleBuilder,
     adt: AdtId,
-    managed: TyId,
-    desc: TyId,
+    ty: TyId,
+    self_mut: TyId,
 }
 
-/// `resource Mark { code: i32 }`, optionally with a user drop.
-fn mark(user_drop: bool) -> Res {
+/// `struct Mark { code: i32 }`, optionally with a user `impl Drop`.
+fn mark(user_drop: bool) -> Owned {
     let mut m = ModuleBuilder::new();
     let i32 = m.t.i32;
-    let (adt, payload) = m.adt("m.Mark", AdtKind::Resource, user_drop, &[("Mark", &[i32])]);
-    let managed = m.ty(TyKind::Managed(payload));
-    let desc = m.ty(TyKind::Desc(payload));
-    Res {
+    let (adt, ty) = m.adt("m.Mark", AdtKind::Record, user_drop, &[("Mark", &[i32])]);
+    let self_mut = m.ty(TyKind::Ref {
+        region: Region::Static,
+        mutability: Mutability::Exclusive,
+        pointee: ty,
+    });
+    Owned {
         m,
         adt,
-        managed,
-        desc,
+        ty,
+        self_mut,
     }
 }
 
-/// `impl Drop for Mark { fn drop(self: Self) {} }`
-fn drop_entry(r: &mut Res, params: &[TyId]) -> FnId {
+/// `impl Drop for Mark { fn drop(self~) {} }`
+fn drop_entry(r: &mut Owned, params: &[TyId]) -> FnId {
     let unit = r.m.t.unit;
     let mut f = FnBuilder::new("Mark.drop", params, unit).drop_entry(r.adt);
     let b = f.block();
@@ -68,103 +67,87 @@ fn drop_entry(r: &mut Res, params: &[TyId]) -> FnId {
     r.m.function(f)
 }
 
-/// `fn f() { let m = Mark{code: 7}; <close m if close> }`
-fn create(r: &mut Res, close: bool) {
+/// `fn f() { let m = Mark{code: 7}; <drop m if close> }`
+fn create(r: &mut Owned, close: bool) {
     let unit = r.m.t.unit;
+    let empty = r.m.t.empty;
     let mut f = FnBuilder::new("f", &[], unit);
-    let (b0, b1) = (f.block(), f.block());
-    let m = f.local(r.managed);
-    f.terminate(
+    let b0 = f.block();
+    let m = f.local(r.ty);
+    f.assign(
         b0,
-        call(
-            Callee::Intrinsic(IntrinsicOp::ManagedCreate),
-            vec![int(7)],
-            l(m),
-            b1,
-        ),
+        l(m),
+        Rvalue::Aggregate {
+            kind: AggregateKind::Adt {
+                adt: r.adt,
+                variant: VariantIdx(0),
+                args: empty,
+            },
+            operands: vec![int(7)],
+        },
     );
     if close {
-        f.push(b1, InstructionKind::Drop { place: l(m) });
+        f.push(b0, InstructionKind::Drop { place: l(m) });
     }
-    f.terminate(b1, ret_unit());
+    f.terminate(b0, ret_unit());
     r.m.function(f);
 }
 
 #[test]
-fn a_created_resource_closed_at_scope_end_is_accepted() {
+fn a_created_owned_struct_dropped_at_scope_end_is_accepted() {
     let mut r = mark(true);
-    let desc = r.desc;
-    drop_entry(&mut r, &[desc]);
+    let self_mut = r.self_mut;
+    drop_entry(&mut r, &[self_mut]);
     create(&mut r, true);
     assert_eq!(reason(&verdict(r.m.finish())), "Accepted");
 }
 
 #[test]
-fn a_created_resource_never_closed_is_leaked() {
-    let mut r = mark(false);
+fn a_created_owned_struct_never_dropped_is_leaked() {
+    let mut r = mark(true);
+    let self_mut = r.self_mut;
+    drop_entry(&mut r, &[self_mut]);
     create(&mut r, false);
     assert_eq!(reason(&verdict(r.m.finish())), "LeakedObligation");
 }
 
 #[test]
-fn create_arguments_follow_the_payload_fields() {
-    let mut r = mark(false);
+fn aggregate_arguments_follow_the_struct_fields() {
+    let mut r = mark(true);
+    let self_mut = r.self_mut;
+    drop_entry(&mut r, &[self_mut]);
     let unit = r.m.t.unit;
+    let empty = r.m.t.empty;
     let mut f = FnBuilder::new("f", &[], unit);
-    let (b0, b1) = (f.block(), f.block());
-    let m = f.local(r.managed);
-    f.terminate(
+    let b0 = f.block();
+    let m = f.local(r.ty);
+    f.assign(
         b0,
-        call(
-            Callee::Intrinsic(IntrinsicOp::ManagedCreate),
-            vec![Operand::Const(ConstValue::Bool(true))],
-            l(m),
-            b1,
-        ),
+        l(m),
+        Rvalue::Aggregate {
+            kind: AggregateKind::Adt {
+                adt: r.adt,
+                variant: VariantIdx(0),
+                args: empty,
+            },
+            operands: vec![Operand::Const(ConstValue::Bool(true))],
+        },
     );
-    f.push(b1, InstructionKind::Drop { place: l(m) });
-    f.terminate(b1, ret_unit());
+    f.push(b0, InstructionKind::Drop { place: l(m) });
+    f.terminate(b0, ret_unit());
     r.m.function(f);
     assert_eq!(reason(&verdict(r.m.finish())), "TypeMismatch");
 }
 
 #[test]
-fn a_resource_payload_must_be_copy() {
-    let mut m = ModuleBuilder::new();
-    let (_, _, inner) = m.resource("m.File");
-    let (_, payload) = m.adt("m.Bad", AdtKind::Resource, false, &[("Bad", &[inner])]);
-    let managed = m.ty(TyKind::Managed(payload));
-    let unit = m.t.unit;
-    let mut f = FnBuilder::new("f", &[inner], unit);
-    let (b0, b1) = (f.block(), f.block());
-    let out = f.local(managed);
-    f.terminate(
-        b0,
-        call(
-            Callee::Intrinsic(IntrinsicOp::ManagedCreate),
-            vec![mv(l(f.param(0)))],
-            l(out),
-            b1,
-        ),
-    );
-    f.push(b1, InstructionKind::Drop { place: l(out) });
-    f.terminate(b1, ret_unit());
-    m.function(f);
-    assert_eq!(
-        reason(&verdict(m.finish())),
-        "resource payload field is not Copy"
-    );
-}
-
-#[test]
-fn a_user_drop_resource_needs_its_cleanup_entry() {
+fn a_user_drop_struct_needs_its_cleanup_entry() {
     let mut r = mark(true);
     create(&mut r, true);
     assert_eq!(reason(&verdict(r.m.finish())), "DropBinding");
 }
 
 #[test]
-fn a_cleanup_entry_takes_exactly_the_descriptor() {
+fn a_cleanup_entry_takes_exactly_self_mut() {
     let mut r = mark(true);
     let i32 = r.m.t.i32;
     drop_entry(&mut r, &[i32]);
@@ -172,34 +155,34 @@ fn a_cleanup_entry_takes_exactly_the_descriptor() {
 }
 
 #[test]
-fn a_cleanup_entry_of_a_resource_without_user_drop_is_rejected() {
+fn a_cleanup_entry_of_a_struct_without_user_drop_is_rejected() {
     let mut r = mark(false);
-    let desc = r.desc;
-    drop_entry(&mut r, &[desc]);
+    let self_mut = r.self_mut;
+    drop_entry(&mut r, &[self_mut]);
     assert_eq!(reason(&verdict(r.m.finish())), "DropBinding");
 }
 
 #[test]
-fn two_cleanup_entries_for_one_resource_are_rejected() {
+fn two_cleanup_entries_for_one_struct_are_rejected() {
     let mut r = mark(true);
-    let desc = r.desc;
-    drop_entry(&mut r, &[desc]);
-    drop_entry(&mut r, &[desc]);
+    let self_mut = r.self_mut;
+    drop_entry(&mut r, &[self_mut]);
+    drop_entry(&mut r, &[self_mut]);
     assert_eq!(reason(&verdict(r.m.finish())), "DropBinding");
 }
 
 #[test]
 fn calling_a_cleanup_entry_directly_is_rejected() {
     let mut r = mark(true);
-    let desc = r.desc;
-    let entry = drop_entry(&mut r, &[desc]);
+    let self_mut = r.self_mut;
+    let entry = drop_entry(&mut r, &[self_mut]);
     let unit = r.m.t.unit;
-    let mut f = FnBuilder::new("f", &[desc], unit);
+    let mut f = FnBuilder::new("f", &[self_mut], unit);
     let (b0, b1) = (f.block(), f.block());
     let u = f.local(unit);
     f.terminate(
         b0,
-        call(Callee::Direct(entry), vec![copy(l(f.param(0)))], l(u), b1),
+        call(Callee::Direct(entry), vec![mv(l(f.param(0)))], l(u), b1),
     );
     f.terminate(b1, ret_unit());
     r.m.function(f);
@@ -212,11 +195,11 @@ fn calling_a_cleanup_entry_directly_is_rejected() {
 #[test]
 fn naming_a_cleanup_entry_as_a_value_is_rejected() {
     let mut r = mark(true);
-    let desc = r.desc;
-    let entry = drop_entry(&mut r, &[desc]);
+    let self_mut = r.self_mut;
+    let entry = drop_entry(&mut r, &[self_mut]);
     let unit = r.m.t.unit;
     let ptr = r.m.ty(TyKind::FnPtr {
-        params: vec![desc],
+        params: vec![self_mut],
         result: unit,
     });
     let mut f = FnBuilder::new("f", &[], unit);
@@ -302,68 +285,94 @@ fn a_foreign_signature_with_an_address_is_rejected() {
     );
 }
 
-struct StoreCase {
+struct VecCase {
     m: ModuleBuilder,
-    pkg_ty: TyId,
-    store_desc: TyId,
-    store_managed: TyId,
+    item_ty: TyId,
+    vec_ty: TyId,
+    vec_mut: TyId,
+    vec_ref: TyId,
     push_result: TyId,
 }
 
-/// `package Item { manages mark: Mark }` and `Store<Item>`.
-fn store_case() -> StoreCase {
+/// `struct Item { mark: Mark }` and `Vec<Item>`.
+fn vec_case() -> VecCase {
     let mut m = ModuleBuilder::new();
-    let (_, _, managed) = m.resource("m.Mark");
-    let (_, pkg_ty) = m.adt("m.Item", AdtKind::Package, false, &[("Item", &[managed])]);
-    let store = m.ty(TyKind::Opaque(OpaqueTy::OwnedStore { element: pkg_ty }));
-    let store_desc = m.ty(TyKind::Desc(store));
-    let store_managed = m.ty(TyKind::Managed(store));
+    let (_, _, owned) = m.resource("m.Mark");
+    let (_, item_ty) = m.adt("m.Item", AdtKind::Record, false, &[("Item", &[owned])]);
+    let vec_ty = m.ty(TyKind::Opaque(OpaqueTy::Vec { element: item_ty }));
+    let vec_mut = m.ty(TyKind::Ref {
+        region: Region::Static,
+        mutability: Mutability::Exclusive,
+        pointee: vec_ty,
+    });
+    let vec_ref = m.ty(TyKind::Ref {
+        region: Region::Static,
+        mutability: Mutability::Shared,
+        pointee: vec_ty,
+    });
     let unit = m.t.unit;
     let push_result = m.ty(TyKind::ErrorUnion {
         ok: unit,
-        err: pkg_ty,
+        err: item_ty,
     });
     m.ty(TyKind::Int(IntTy::I64));
-    StoreCase {
+    VecCase {
         m,
-        pkg_ty,
-        store_desc,
-        store_managed,
+        item_ty,
+        vec_ty,
+        vec_mut,
+        vec_ref,
         push_result,
     }
 }
 
-/// `fn f(give item: Item) { let s = store_new(); let r = store_push(s, item);
-///  <use item again if reuse>; drop r; drop s }`
 fn push_item(reuse: bool) -> Module {
-    let mut c = store_case();
+    let mut c = vec_case();
     let unit = c.m.t.unit;
-    let mut f = FnBuilder::new("f", &[c.pkg_ty], unit);
+    let mut f = FnBuilder::new("f", &[c.item_ty], unit);
     let (b0, b1, b2, b3) = (f.block(), f.block(), f.block(), f.block());
-    let s = f.local(c.store_managed);
-    let d = f.local(c.store_desc);
+    let s = f.local(c.vec_ty);
+    let d1 = f.local(c.vec_mut);
+    let d2 = f.local(c.vec_mut);
     let r = f.local(c.push_result);
     let r2 = f.local(c.push_result);
     f.terminate(
         b0,
-        call(Callee::Intrinsic(IntrinsicOp::StoreNew), vec![], l(s), b1),
+        call(Callee::Intrinsic(IntrinsicOp::VecNew), vec![], l(s), b1),
     );
-    f.assign(b1, l(d), Rvalue::Describe { place: l(s) });
+    f.assign(
+        b1,
+        l(d1),
+        Rvalue::Ref {
+            region: Region::Static,
+            mutability: Mutability::Exclusive,
+            place: l(s),
+        },
+    );
     f.terminate(
         b1,
         call(
-            Callee::Intrinsic(IntrinsicOp::StorePush),
-            vec![copy(l(d)), mv(l(f.param(0)))],
+            Callee::Intrinsic(IntrinsicOp::VecTryPush),
+            vec![mv(l(d1)), mv(l(f.param(0)))],
             l(r),
             b2,
         ),
     );
     if reuse {
+        f.assign(
+            b2,
+            l(d2),
+            Rvalue::Ref {
+                region: Region::Static,
+                mutability: Mutability::Exclusive,
+                place: l(s),
+            },
+        );
         f.terminate(
             b2,
             call(
-                Callee::Intrinsic(IntrinsicOp::StorePush),
-                vec![copy(l(d)), mv(l(f.param(0)))],
+                Callee::Intrinsic(IntrinsicOp::VecTryPush),
+                vec![mv(l(d2)), mv(l(f.param(0)))],
                 l(r2),
                 b3,
             ),
@@ -382,35 +391,42 @@ fn push_item(reuse: bool) -> Module {
 }
 
 #[test]
-fn pushing_a_package_into_a_store_and_closing_both_is_accepted() {
+fn pushing_an_owned_struct_into_a_vec_and_dropping_both_is_accepted() {
     assert_eq!(reason(&verdict(push_item(false))), "Accepted");
 }
 
 #[test]
-fn a_pushed_package_is_moved() {
+fn a_pushed_struct_is_moved() {
     assert_eq!(reason(&verdict(push_item(true))), "UseOfUninit");
 }
 
 #[test]
-fn the_rejected_value_of_a_push_must_be_settled() {
-    // The push result may hold the package back; forgetting it leaks.
-    let mut c = store_case();
+fn the_rejected_value_of_a_vec_try_push_must_be_settled() {
+    let mut c = vec_case();
     let unit = c.m.t.unit;
-    let mut f = FnBuilder::new("f", &[c.pkg_ty], unit);
+    let mut f = FnBuilder::new("f", &[c.item_ty], unit);
     let (b0, b1, b2) = (f.block(), f.block(), f.block());
-    let s = f.local(c.store_managed);
-    let d = f.local(c.store_desc);
+    let s = f.local(c.vec_ty);
+    let d = f.local(c.vec_mut);
     let r = f.local(c.push_result);
     f.terminate(
         b0,
-        call(Callee::Intrinsic(IntrinsicOp::StoreNew), vec![], l(s), b1),
+        call(Callee::Intrinsic(IntrinsicOp::VecNew), vec![], l(s), b1),
     );
-    f.assign(b1, l(d), Rvalue::Describe { place: l(s) });
+    f.assign(
+        b1,
+        l(d),
+        Rvalue::Ref {
+            region: Region::Static,
+            mutability: Mutability::Exclusive,
+            place: l(s),
+        },
+    );
     f.terminate(
         b1,
         call(
-            Callee::Intrinsic(IntrinsicOp::StorePush),
-            vec![copy(l(d)), mv(l(f.param(0)))],
+            Callee::Intrinsic(IntrinsicOp::VecTryPush),
+            vec![mv(l(d)), mv(l(f.param(0)))],
             l(r),
             b2,
         ),
@@ -422,56 +438,36 @@ fn the_rejected_value_of_a_push_must_be_settled() {
 }
 
 #[test]
-fn a_store_of_addresses_is_rejected() {
-    let mut m = ModuleBuilder::new();
-    let i32 = m.t.i32;
-    let unit = m.t.unit;
-    let r_ty = m.ty(TyKind::Ref {
-        region: Region::Static,
-        mutability: Mutability::Shared,
-        pointee: i32,
-    });
-    let store = m.ty(TyKind::Opaque(OpaqueTy::OwnedStore { element: r_ty }));
-    let managed = m.ty(TyKind::Managed(store));
-    let mut f = FnBuilder::new("f", &[], unit);
-    let (b0, b1) = (f.block(), f.block());
-    let s = f.local(managed);
-    f.terminate(
-        b0,
-        call(Callee::Intrinsic(IntrinsicOp::StoreNew), vec![], l(s), b1),
-    );
-    f.push(b1, InstructionKind::Drop { place: l(s) });
-    f.terminate(b1, ret_unit());
-    m.function(f);
-    assert_eq!(
-        reason(&verdict(m.finish())),
-        "store.new without a store destination"
-    );
-}
-
-#[test]
-fn store_element_borrow_is_accepted_when_ended_before_drop() {
-    let mut c = store_case();
+fn vec_element_borrow_is_accepted_when_ended_before_drop() {
+    let mut c = vec_case();
     let unit = c.m.t.unit;
     let elem_ref = c.m.ty(TyKind::Ref {
         region: Region::Static,
         mutability: Mutability::Shared,
-        pointee: c.pkg_ty,
+        pointee: c.item_ty,
     });
     let mut f = FnBuilder::new("f", &[], unit);
     let (b0, b1, b2) = (f.block(), f.block(), f.block());
-    let s = f.local(c.store_managed);
-    let d = f.local(c.store_desc);
+    let s = f.local(c.vec_ty);
+    let d = f.local(c.vec_ref);
     let r = f.local(elem_ref);
     f.terminate(
         b0,
-        call(Callee::Intrinsic(IntrinsicOp::StoreNew), vec![], l(s), b1),
+        call(Callee::Intrinsic(IntrinsicOp::VecNew), vec![], l(s), b1),
     );
-    f.assign(b1, l(d), Rvalue::Describe { place: l(s) });
+    f.assign(
+        b1,
+        l(d),
+        Rvalue::Ref {
+            region: Region::Static,
+            mutability: Mutability::Shared,
+            place: l(s),
+        },
+    );
     f.terminate(
         b1,
         call(
-            Callee::Intrinsic(IntrinsicOp::StoreBorrow {
+            Callee::Intrinsic(IntrinsicOp::VecBorrow {
                 mutability: Mutability::Shared,
             }),
             vec![
@@ -485,7 +481,7 @@ fn store_element_borrow_is_accepted_when_ended_before_drop() {
             b2,
         ),
     );
-    // `r` is dead here, so closing `s` is safe.
+    // `r` is dead here, so dropping `s` is safe.
     f.push(b2, InstructionKind::Drop { place: l(s) });
     f.terminate(b2, ret_unit());
     c.m.function(f);
@@ -493,29 +489,37 @@ fn store_element_borrow_is_accepted_when_ended_before_drop() {
 }
 
 #[test]
-fn dropping_a_store_while_an_element_borrow_is_live_is_a_loan_conflict() {
-    let mut c = store_case();
+fn dropping_a_vec_while_an_element_borrow_is_live_is_a_loan_conflict() {
+    let mut c = vec_case();
     let unit = c.m.t.unit;
     let elem_ref = c.m.ty(TyKind::Ref {
         region: Region::Static,
         mutability: Mutability::Shared,
-        pointee: c.pkg_ty,
+        pointee: c.item_ty,
     });
     let mut f = FnBuilder::new("f", &[], unit);
     let (b0, b1, b2) = (f.block(), f.block(), f.block());
-    let s = f.local(c.store_managed);
-    let d = f.local(c.store_desc);
+    let s = f.local(c.vec_ty);
+    let d = f.local(c.vec_ref);
     let r = f.local(elem_ref);
     let r2 = f.local(elem_ref);
     f.terminate(
         b0,
-        call(Callee::Intrinsic(IntrinsicOp::StoreNew), vec![], l(s), b1),
+        call(Callee::Intrinsic(IntrinsicOp::VecNew), vec![], l(s), b1),
     );
-    f.assign(b1, l(d), Rvalue::Describe { place: l(s) });
+    f.assign(
+        b1,
+        l(d),
+        Rvalue::Ref {
+            region: Region::Static,
+            mutability: Mutability::Shared,
+            place: l(s),
+        },
+    );
     f.terminate(
         b1,
         call(
-            Callee::Intrinsic(IntrinsicOp::StoreBorrow {
+            Callee::Intrinsic(IntrinsicOp::VecBorrow {
                 mutability: Mutability::Shared,
             }),
             vec![

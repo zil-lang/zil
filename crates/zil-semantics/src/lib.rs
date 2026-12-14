@@ -23,8 +23,8 @@ pub use async_verify::{
 pub use loans::{EXTERNAL, Liveness, Loan, LoanKind, LoanTable, effective_receiver_fields};
 pub use paths::{MovePaths, PathId, tracked_len};
 pub use protocol::{
-    HandleProtocolSlot, ProtoHandleInfo, StoreProtocolSummary, proto_handle_info,
-    store_element_proto_info,
+    HandleProtocolSlot, ProtoHandleInfo, VecProtocolSummary, proto_handle_info,
+    vec_element_proto_info,
 };
 pub use state::{BitSet, Carries, InitState, MustFacts, State};
 pub use transfer::{Kernel, Successor, Violation, ViolationKind};
@@ -45,12 +45,14 @@ pub(crate) fn is_structural_mutation(op: zil_ir::body::IntrinsicOp) -> bool {
     use zil_ir::body::IntrinsicOp as I;
     matches!(
         op,
-        I::StoreReserve
-            | I::StorePush
-            | I::StorePop
-            | I::ByteBufferReserve
-            | I::ByteBufferPush
-            | I::ByteBufferTruncate
+        I::VecReserve
+            | I::VecPush
+            | I::VecTryPush
+            | I::VecPop
+            | I::VecTruncate
+            | I::PoolPut
+            | I::PoolRemove
+            | I::ScopeArenaReset
     )
 }
 
@@ -70,7 +72,6 @@ pub(crate) fn ty_holds_reference(tys: &zil_ir::body::TyTable, ty: zil_ir::body::
         };
         match kind {
             TyKind::Ref { .. } => true,
-            TyKind::Desc(_) => false,
             TyKind::Unit
             | TyKind::Never
             | TyKind::Bool
@@ -81,9 +82,7 @@ pub(crate) fn ty_holds_reference(tys: &zil_ir::body::TyTable, ty: zil_ir::body::
             | TyKind::Param(_)
             | TyKind::FnPtr { .. }
             | TyKind::Opaque(_) => false,
-            TyKind::Managed(inner)
-            | TyKind::Slice(inner)
-            | TyKind::Array { element: inner, .. } => walk(tys, *inner, seen),
+            TyKind::Slice(inner) | TyKind::Array { element: inner, .. } => walk(tys, *inner, seen),
             TyKind::Tuple(elems) => elems.iter().any(|e| walk(tys, *e, seen)),
             TyKind::ErrorUnion { ok, err } => walk(tys, *ok, seen) || walk(tys, *err, seen),
             TyKind::Closure { def, args } => tys.closure(*def).is_some_and(|c| {
@@ -101,13 +100,13 @@ pub(crate) fn ty_holds_reference(tys: &zil_ir::body::TyTable, ty: zil_ir::body::
                 })
             }),
             TyKind::Dyn { .. } => false,
-            TyKind::OwnedDyn { context, .. } => context.is_some_and(|c| walk(tys, c, seen)),
+            TyKind::BoxDyn { context, .. } => context.is_some_and(|c| walk(tys, c, seen)),
         }
     }
     walk(tys, ty, &mut Vec::new())
 }
 
-pub(crate) fn ty_holds_store_or_bytes_desc(
+pub(crate) fn ty_holds_mut_container_ref(
     tys: &zil_ir::body::TyTable,
     ty: zil_ir::body::TyId,
 ) -> bool {
@@ -116,7 +115,7 @@ pub(crate) fn ty_holds_store_or_bytes_desc(
         ty: zil_ir::body::TyId,
         seen: &mut Vec<zil_ir::body::TyId>,
     ) -> bool {
-        use zil_ir::body::{OpaqueTy, TyKind};
+        use zil_ir::body::{Mutability, OpaqueTy, TyKind};
         if seen.contains(&ty) {
             return false;
         }
@@ -125,12 +124,18 @@ pub(crate) fn ty_holds_store_or_bytes_desc(
             return false;
         };
         match kind {
-            TyKind::Desc(inner) => matches!(
-                tys.get(*inner),
-                Some(TyKind::Opaque(
-                    OpaqueTy::OwnedStore { .. } | OpaqueTy::ByteBuffer
-                ))
-            ),
+            TyKind::Ref {
+                mutability: Mutability::Exclusive,
+                pointee,
+                ..
+            } => {
+                matches!(
+                    tys.get(*pointee),
+                    Some(TyKind::Opaque(
+                        OpaqueTy::Vec { .. } | OpaqueTy::Pool { .. } | OpaqueTy::ScopeArena { .. }
+                    ))
+                ) || walk(tys, *pointee, seen)
+            }
             TyKind::Unit
             | TyKind::Never
             | TyKind::Bool
@@ -142,9 +147,8 @@ pub(crate) fn ty_holds_store_or_bytes_desc(
             | TyKind::FnPtr { .. }
             | TyKind::Opaque(_)
             | TyKind::Dyn { .. } => false,
-            TyKind::OwnedDyn { context, .. } => context.is_some_and(|c| walk(tys, c, seen)),
+            TyKind::BoxDyn { context, .. } => context.is_some_and(|c| walk(tys, c, seen)),
             TyKind::Ref { pointee: inner, .. }
-            | TyKind::Managed(inner)
             | TyKind::Slice(inner)
             | TyKind::Array { element: inner, .. } => walk(tys, *inner, seen),
             TyKind::Tuple(elems) => elems.iter().any(|e| walk(tys, *e, seen)),
@@ -281,7 +285,6 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
                         | Rvalue::AddrOf { .. }
                         | Rvalue::PtrCast { .. }
                         | Rvalue::PtrAdd { .. }
-                        | Rvalue::Describe { .. }
                         | Rvalue::Aggregate { .. }
                         | Rvalue::ErrorUnion { .. }
                         | Rvalue::Unary { .. }
@@ -431,10 +434,9 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
                                 let mut rhs_c = 0u64;
                                 if dest_holds {
                                     for a in &accesses {
-                                        let carries_addr = matches!(
-                                            a.access,
-                                            PlaceAccess::Borrow(_) | PlaceAccess::Describe
-                                        ) || place_holds_addr(a.place.as_ref());
+                                        let carries_addr =
+                                            matches!(a.access, PlaceAccess::Borrow(_))
+                                                || place_holds_addr(a.place.as_ref());
                                         if a.access != PlaceAccess::Init && carries_addr {
                                             match a.place.root {
                                                 PlaceRoot::Local(l) => {
@@ -520,11 +522,7 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
                                                         .tys
                                                         .get_adt(*adt)
                                                         .is_some_and(|def| match def.kind {
-                                                            zil_ir::body::AdtKind::Record
-                                                            | zil_ir::body::AdtKind::Package
-                                                            | zil_ir::body::AdtKind::Resource => {
-                                                                true
-                                                            }
+                                                            zil_ir::body::AdtKind::Record => true,
                                                             zil_ir::body::AdtKind::Enum => false,
                                                         }),
                                                     AggregateKind::Array { .. } => false,
@@ -574,7 +572,6 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
                                             | Rvalue::AddrOf { .. }
                                             | Rvalue::PtrCast { .. }
                                             | Rvalue::PtrAdd { .. }
-                                            | Rvalue::Describe { .. }
                                             | Rvalue::Unary { .. }
                                             | Rvalue::Binary { .. }
                                             | Rvalue::Convert { .. }
@@ -840,8 +837,7 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
                                                 module.tys.kind(ty)
                                             {
                                                 Some(*def)
-                                            } else if let zil_ir::body::TyKind::Managed(inner)
-                                            | zil_ir::body::TyKind::Ref {
+                                            } else if let zil_ir::body::TyKind::Ref {
                                                 pointee: inner,
                                                 ..
                                             } = module.tys.kind(ty)
@@ -940,7 +936,7 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
                                     }
                                 }
                             }
-                            // Propagate transitive Store/ByteBuffer structural mutations.
+                            // Propagate transitive Vec/Pool/ScopeArena structural mutations.
                             let mark_op = |op: &Operand, mp: &mut u64, mc: &mut u64| {
                                 *mp |= op_place_deps(op, &deps);
                                 *mc |= op_place_cap_deps(op, &cap_deps);
@@ -955,8 +951,7 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
                                                 module.tys.kind(ty)
                                             {
                                                 Some(*def)
-                                            } else if let zil_ir::body::TyKind::Managed(inner)
-                                            | zil_ir::body::TyKind::Ref {
+                                            } else if let zil_ir::body::TyKind::Ref {
                                                 pointee: inner,
                                                 ..
                                             } = module.tys.kind(ty)
@@ -1072,7 +1067,7 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
                                     for arg in args {
                                         if let Operand::Copy(p) | Operand::Move(p) = arg
                                             && zil_ir::body::type_place(p, &cx).map_or(true, |t| {
-                                                ty_holds_store_or_bytes_desc(&module.tys, t.ty())
+                                                ty_holds_mut_container_ref(&module.tys, t.ty())
                                             })
                                         {
                                             mark_op(arg, &mut mut_param, &mut mut_cap);
@@ -1122,8 +1117,7 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
                                                 module.tys.kind(ty)
                                             {
                                                 Some(*def)
-                                            } else if let zil_ir::body::TyKind::Managed(inner)
-                                            | zil_ir::body::TyKind::Ref {
+                                            } else if let zil_ir::body::TyKind::Ref {
                                                 pointee: inner,
                                                 ..
                                             } = module.tys.kind(ty)
@@ -1172,7 +1166,11 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
                                         }
                                     }
                                 }
-                                Callee::Intrinsic(IntrinsicOp::StorePush) => {
+                                Callee::Intrinsic(
+                                    IntrinsicOp::VecPush
+                                    | IntrinsicOp::VecTryPush
+                                    | IntrinsicOp::PoolPut,
+                                ) => {
                                     let elem_holds_addr = match args.get(1) {
                                         Some(Operand::Copy(p) | Operand::Move(p)) => {
                                             place_holds_addr(p)
@@ -1337,7 +1335,6 @@ fn compute_receiver_field_summaries(
             | PlaceAccess::Drop
             | PlaceAccess::Init
             | PlaceAccess::ReplaceInstance
-            | PlaceAccess::Describe
             | PlaceAccess::Borrow(Mutability::Exclusive)
             | PlaceAccess::CallClosure(
                 zil_ir::body::ClosureCallMode::Mut | zil_ir::body::ClosureCallMode::Once,
@@ -1359,7 +1356,7 @@ fn compute_receiver_field_summaries(
                 return None;
             };
             match module.tys.get_adt(*adt)?.kind {
-                AdtKind::Record | AdtKind::Package | AdtKind::Resource => Some(*adt),
+                AdtKind::Record => Some(*adt),
                 AdtKind::Enum => None,
             }
         })
@@ -1458,7 +1455,6 @@ fn compute_receiver_field_summaries(
                         | Rvalue::AddrOf { .. }
                         | Rvalue::PtrCast { .. }
                         | Rvalue::PtrAdd { .. }
-                        | Rvalue::Describe { .. }
                         | Rvalue::Aggregate { .. }
                         | Rvalue::ErrorUnion { .. }
                         | Rvalue::Unary { .. }
@@ -1705,7 +1701,6 @@ pub fn verify_scope_access_contracts(
             | PlaceAccess::Drop
             | PlaceAccess::Init
             | PlaceAccess::ReplaceInstance
-            | PlaceAccess::Describe
             | PlaceAccess::Borrow(Mutability::Exclusive)
             | PlaceAccess::CallClosure(
                 zil_ir::body::ClosureCallMode::Mut | zil_ir::body::ClosureCallMode::Once,
@@ -2033,7 +2028,7 @@ pub fn verify_scope_access_contracts(
 ///
 /// Called independently by both `zil-solve` and `zil-check` so forged Raw/Wire
 /// modules cannot pair a `&self`-borrowing implementation with a trait-lifetime
-/// slot or forge `self: &'a Self` to smuggle `&self.local` past `OwnedDyn` drop.
+/// slot or forge `self: &'a Self` to smuggle `&self.local` past `BoxDyn` drop.
 pub fn check_dyn_impl_region_contract(
     module: &zil_ir::body::Module,
 ) -> Result<(), (zil_ir::body::FnId, &'static str)> {

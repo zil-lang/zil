@@ -1,13 +1,13 @@
 import std.iter
 extern "C" fn putchar(value:i32)->i32;
-resource Mark {code:i32}
-impl Drop for Mark {fn drop(self:Self){unsafe{putchar(.code)}}}
-package Item {manages mark:Mark; value:i32}
-package Output {item:Item; value:i32}
-package Wrap {manages mark:Mark}
-package Even {manages mark:Mark}
+struct Mark {code:i32}
+impl Drop for Mark {fn drop(self~){unsafe{putchar(self.code)}}}
+struct Item {mark:Mark; value:i32}
+struct Output {item:Item; value:i32}
+struct Wrap {mark:Mark}
+struct Even {mark:Mark}
 impl iter.Mapper<Item> for Wrap {
-    type Output:StoreElement=Output;
+    type Output=Output;
     fn map(self:Self~,value:Item)->Output {
         let doubled=value.value*2
         return Output{item:value,value:doubled}

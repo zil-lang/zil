@@ -1,5 +1,5 @@
-package Payload {manages bytes:ByteBuffer;pub count:i32}
-fn bad(cell:Mutex<Payload>)->i32 {
+struct Payload {bytes:Vec<u8>;pub count:i32}
+fn bad(cell:Mutex<Payload>^)->i32 {
     var guard=mutex_lock(cell)
     let value=mutex_value(guard~)
     mutex_unlock(guard)

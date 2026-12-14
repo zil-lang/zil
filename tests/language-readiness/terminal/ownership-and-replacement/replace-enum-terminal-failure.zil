@@ -1,7 +1,7 @@
 extern "C" fn putchar(code:i32)->i32;
-resource R{code:i32}
-impl Drop for R{fn drop(self:Self){unsafe{putchar(.code);}}}
-enum E{Left(manages R,i32),Right(i32,manages R),Empty}
+struct R{code:i32}
+impl Drop for R{fn drop(self~) {unsafe{putchar(self.code);}}}
+enum E{Left(R,i32),Right(i32,R),Empty}
 enum F{Bad}
 fn fail()->i32!F{return F.Bad();}
 fn assemble(packet:E,n:i32)->E{return packet;}

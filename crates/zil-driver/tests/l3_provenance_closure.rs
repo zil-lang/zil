@@ -23,8 +23,16 @@ fn sp() -> Span {
 fn verify_wire_roundtrip(module: &Module) -> Result<(), CheckError> {
     let bytes = encode_module(module);
     let decoded = decode_module(&bytes).expect("wire roundtrip must decode");
-    let cert = zil_solve::solve_module(&decoded, Budget { steps: 200_000 })
-        .unwrap_or_else(|_| Certificate::default());
+    let cert = zil_solve::solve_module(&decoded, Budget { steps: 200_000 }).unwrap_or_else(|_| {
+        Certificate {
+            functions: (0..decoded.functions.len())
+                .map(|i| FunctionCertificate {
+                    function: FnId::from_index(i),
+                    invariants: Vec::new(),
+                })
+                .collect(),
+        }
+    });
     check_module(decoded, &cert, CheckBudget { steps: 200_000 }).map(|_| ())
 }
 
@@ -680,8 +688,8 @@ fn build_scoped_provider_module(mode: &str) -> Module {
             ForeignDecl {
                 symbol: "unproved_reg".into(),
                 abi: ForeignAbi::C,
-                params: vec![cb_ty, handle],
-                result: handle,
+                params: vec![handle],
+                result: unit,
                 noescape_params: Vec::new(),
                 callback_role: None,
                 thread_async_driver_transfer: false,
@@ -701,7 +709,7 @@ fn raw_wire_scoped_provider_branch_join_must_fail_closed() {
 #[test]
 fn raw_wire_scoped_provider_reassignment_after_call_must_fail_closed() {
     let module = build_scoped_provider_module("reassign_after_call");
-    assert_rejected_with(verify_wire_roundtrip(&module), "role mismatch");
+    assert_rejected_with(verify_wire_roundtrip(&module), "signature mismatch");
 }
 
 #[test]

@@ -28,25 +28,18 @@ struct WsaDataBuf {
     w48: u64; w49: u64; w50: u64; w51: u64
 }
 
-extern "C" fn WSAStartup(version_requested: u16, wsa_data: WsaDataBuf~) -> i32
-contract { provides(noescape(wsa_data)); effects(ffi); };
+extern "C" fn WSAStartup(version_requested: u16, wsa_data: WsaDataBuf~&) -> i32;
 extern "C" fn WSACleanup() -> i32;
 extern "C" fn WSAGetLastError() -> i32;
 extern "C" fn socket(domain: i32, sock_type: i32, protocol: i32) -> i64;
-extern "C" fn setsockopt(sock: i64, level: i32, optname: i32, optval: i32^, optlen: i32) -> i32
-contract { provides(noescape(optval)); effects(ffi); };
-extern "C" fn bind(sock: i64, addr: SockAddrIn^, addrlen: i32) -> i32
-contract { provides(noescape(addr)); effects(ffi); };
+extern "C" fn setsockopt(sock: i64, level: i32, optname: i32, optval: i32^&, optlen: i32) -> i32;
+extern "C" fn bind(sock: i64, addr: SockAddrIn^&, addrlen: i32) -> i32;
 extern "C" fn listen(sock: i64, backlog: i32) -> i32;
 extern "C" fn accept(sock: i64, addr: c_handle, addrlen: c_handle) -> i64;
-extern "C" fn connect(sock: i64, addr: SockAddrIn^, addrlen: i32) -> i32
-contract { provides(noescape(addr)); effects(ffi); };
-extern "C" fn getsockname(sock: i64, addr: SockAddrIn~, addrlen: i32~) -> i32
-contract { provides(noescape(addr), noescape(addrlen)); effects(ffi); };
-extern "C" fn recv(sock: i64, buf: u8~, len: i32, flags: i32) -> i32
-contract { provides(noescape(buf)); effects(ffi); };
-extern "C" fn send(sock: i64, buf: u8^, len: i32, flags: i32) -> i32
-contract { provides(noescape(buf)); effects(ffi); };
+extern "C" fn connect(sock: i64, addr: SockAddrIn^&, addrlen: i32) -> i32;
+extern "C" fn getsockname(sock: i64, addr: SockAddrIn~&, addrlen: i32~&) -> i32;
+extern "C" fn recv(sock: i64, buf: u8~&, len: i32, flags: i32) -> i32;
+extern "C" fn send(sock: i64, buf: u8^&, len: i32, flags: i32) -> i32;
 extern "C" fn shutdown(sock: i64, how: i32) -> i32;
 extern "C" fn closesocket(sock: i64) -> i32;
 
