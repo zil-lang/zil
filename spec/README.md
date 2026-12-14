@@ -1,6 +1,6 @@
 # ZIL 规范附件权威分类索引（`spec/`）
 
-> 规范版本：`ZIL-LANG-1.5` · 语言语义总权威：[`_zil_design.md`](../_zil_design.md)
+> 规范版本：`ZIL-LANG-0.1`（早期 `v1.0.0-alpha.2` / `ZIL-LANG-1.5` 为旧原型阶段归档版本） · 语言语义总权威：[`_zil_design.md`](../_zil_design.md)
 
 本目录承载与 [`_zil_design.md`](../_zil_design.md) 配套的机器可读附件、语言规范细则与编译器阶段合同。所有文件按**权威层次**明确分为四类，避免语言规则与编译器内部实现合同混同。
 
@@ -24,7 +24,7 @@
 | 文件 | 权威范围 |
 | --- | --- |
 | [`authority-manifest.json`](authority-manifest.json) | 唯一机器可读权威文件清单（语言规范 / 编译器合同 / 验证合同三类划分） |
-| [`grammar.ebnf`](grammar.ebnf) | `ZIL-LANG-1.5` 规范性源语言文法产生式与词法终结符索引 |
+| [`grammar.ebnf`](grammar.ebnf) | `ZIL-LANG-0.1` 规范性源语言文法产生式与词法终结符索引 |
 | [`attributes.json`](attributes.json) | 内建 `#[...]` 属性注册表、合法目标、消费阶段与重复规则 |
 | [`diagnostics.json`](diagnostics.json) | 稳定诊断码注册表与阶段/规范规则 ID 映射 |
 

@@ -3,20 +3,20 @@
   "manifest": "spec/authority-manifest.json",
   "algorithm": "sha256 of sorted path + NUL + sha256 + LF entries",
   "tier_hashes": {
-    "language_spec": "155f72b6c756ced103d3fbf31d82e51c40c22c2433b1a0c7f69fc31740ec0281",
-    "compiler_contracts": "34f0eda1556653649a4eda435c26cdd438698731315cea7484280fa4d9b8edbd",
+    "language_spec": "53f804040acb3362eca372037dd5c4f964b7548b736516f98fd88ff34231fbd1",
+    "compiler_contracts": "f42368ab902546ea12e2cc70905fca30364c79a366f494601341f321452e9a4a",
     "validation_contracts": "854f3e77804d0dc997ab166dc6e904d55e9ba1a79320a93267c3492955e713d2"
   },
   "files": {
-    "_zil_design.md": "8a2d8c3b083660cd2749cde629e224add40b6d455c58fad696b693268cb9de46",
-    "docs/architecture/compiler.md": "7f5e0d9fa94d545c9029d5405c5ff94a9824d204fe5624c2745a2f0d475f5de8",
+    "_zil_design.md": "708b647fd2b08b89f5abc1204aaecf26868fd0dc9298db88cb0a70b49f4bcdc1",
+    "docs/architecture/compiler.md": "3229c58283b898eeb990d7084004b9bd20ae2dd1805d2d57e929131c12d81867",
     "policy/dependencies.json": "6efd6b0e7a3480950b195fafc14794ef9286885acfeae756afde07d184962dc4",
-    "spec/README.md": "c6ab06e16e2632ae14d0d3a1f38bebe1fddc38dcc3e3537f3f11324449596144",
+    "spec/README.md": "72eb0b020c6aea99fe31876cc7fdc1eddd199e717722c44aac42ab8b3325a7ff",
     "spec/affine-mutex.md": "a4c6072cc536cdfe1949567f1c20a72779c31965a778c845a5a8d32fae5f28f7",
     "spec/analysis-inventory-sharing.md": "ad84b40465356ec3af07fe916120066b9185da4f61efbf8fee5bfa7318a62921",
     "spec/async.md": "0a0154e336c02181c203618e555876e6986c2cf5e60677f7e4758a8b66f40524",
     "spec/attributes.json": "cdbde3c23552772eb031a9f8613cd4d7328bf881816d609aca610dc74328ff1e",
-    "spec/authority-manifest.json": "5c675330bfc7a36a77e9a42a230f238b4ce169a456ec49b1a2c5eb6fb2456d0e",
+    "spec/authority-manifest.json": "fd0a50802feb901df3a5a5e37d46d6e963e6afe7b2588b996b4684f965ac078f",
     "spec/closure-receiver-borrows.md": "583ca65100b6b355ca6c3554293fbe7d5b8b0574d5455c6829a9967cbc8483dd",
     "spec/diagnostics.json": "661bc5a117dbe98d434edfc4a6b3a0c6b9924b066dbc26e2ebce2c5ffe8f859a",
     "spec/dyn-implementation-witnesses.md": "428331d97f4584faa561b1a2884fb9a97ee2326ff61d8d96b9796985b2dd3d33",
@@ -37,5 +37,5 @@
     "spec/trait-method-lending.md": "4d2fa0f9e57e8fbe89df84de8eb0e3ae06fcd8a59c7f36f120d32b8bd28dce55",
     "validation/product-gates.json": "e9829d6efca138bfdb17152b252047929b72c64fa2e26186217dea1f00d33311"
   },
-  "normative_hash": "050f7b9a3e17c8779d9371f96488db5a884279f5d7d7fb3daa348112865733a7"
+  "normative_hash": "fa06897213151528af33c1ebb254d8934420076ebb965bcf5716e637a743eacc"
 }

@@ -1,6 +1,6 @@
 # ZIL 语言规范与参考（ZIL Language Specification）
 
-> 规范版本：**`ZIL-LANG-1.5`** · 本文是 ZIL 源语言语义与形式安全模型的唯一文字权威源。本规范定义终态语言要求，不代表全部能力均已在当前发行版中实现；当前实际可用范围与 profile 限额见 [`docs/guide/supported-language.md`](docs/guide/supported-language.md)。
+> 规范版本：**`ZIL-LANG-0.1`** · 本文是 ZIL 源语言语义与形式安全模型的唯一文字权威源。本规范定义终态语言要求，不代表全部能力均已在当前发行版中实现；当前实际可用范围与 profile 限额见 [`docs/guide/supported-language.md`](docs/guide/supported-language.md)。注：早期的 `v1.0.0-alpha.2` / `ZIL-LANG-1.5` 为旧原型阶段归档版本，已由本规范（`0.1.0` / `ZIL-LANG-0.1`）完全取代；正式稳定版再升 `1.0.0`。
 
 ## 0. 规范权威、附件边界与写作约定
 

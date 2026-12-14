@@ -94,7 +94,7 @@ class ReleasePackagingTests(unittest.TestCase):
                 zil_exe=fake_exe,
                 llvm_dll=fake_dll,
                 out_dir=out1,
-                version="v1.0.0-alpha.2",
+                version="v0.1.0-alpha.1",
                 source_commit="c" * 40,
                 source_tree="d" * 40,
             )
@@ -103,7 +103,7 @@ class ReleasePackagingTests(unittest.TestCase):
                 zil_exe=fake_exe,
                 llvm_dll=fake_dll,
                 out_dir=out2,
-                version="v1.0.0-alpha.2",
+                version="v0.1.0-alpha.1",
                 source_commit="c" * 40,
                 source_tree="d" * 40,
             )
@@ -111,7 +111,7 @@ class ReleasePackagingTests(unittest.TestCase):
             self.assertEqual(res1["manifest_sha256"], res2["manifest_sha256"])
 
             report, errors = win_verifier.verify_windows_bundle(
-                archive=out1 / "zil-v1.0.0-alpha.2-windows-x86_64.zip",
+                archive=out1 / "zil-v0.1.0-alpha.1-windows-x86_64.zip",
                 sha256sums=out1 / "SHA256SUMS.txt",
                 manifest_path=out1 / "RELEASE-MANIFEST.json",
                 run_compiler_checks=False,
@@ -121,12 +121,12 @@ class ReleasePackagingTests(unittest.TestCase):
             self.assertGreater(report["checks"]["manifest_inventory"]["verified_files"], 20)
 
             (out1 / "SHA256SUMS.txt").write_text(
-                "0" * 64 + "  zil-v1.0.0-alpha.2-windows-x86_64.zip\n"
+                "0" * 64 + "  zil-v0.1.0-alpha.1-windows-x86_64.zip\n"
                 + res1["manifest_sha256"] + "  RELEASE-MANIFEST.json\n",
                 encoding="utf-8",
             )
             bad_report, bad_errors = win_verifier.verify_windows_bundle(
-                archive=out1 / "zil-v1.0.0-alpha.2-windows-x86_64.zip",
+                archive=out1 / "zil-v0.1.0-alpha.1-windows-x86_64.zip",
                 sha256sums=out1 / "SHA256SUMS.txt",
                 manifest_path=out1 / "RELEASE-MANIFEST.json",
                 run_compiler_checks=False,
@@ -151,7 +151,7 @@ class ReleasePackagingTests(unittest.TestCase):
                 zil_bin=fake_bin,
                 llvm_lib_dir=fake_llvm_dir,
                 out_dir=linux_bundle,
-                version="v1.0.0-alpha.2",
+                version="v0.1.0-alpha.1",
                 source_commit="e" * 40,
                 source_tree="f" * 40,
             )
@@ -200,7 +200,7 @@ class ReleasePackagingTests(unittest.TestCase):
                 zil_exe=fake_exe,
                 llvm_dll=fake_dll,
                 out_dir=win_bundle,
-                version="v1.0.0-alpha.2",
+                version="v0.1.0-alpha.1",
                 source_commit="1" * 40,
                 source_tree="2" * 40,
             )
