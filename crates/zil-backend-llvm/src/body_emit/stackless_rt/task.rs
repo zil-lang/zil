@@ -121,8 +121,8 @@ link:\n\
   store ptr %new_cur, ptr %cur_p\n\
   store ptr %new_end, ptr %end_p\n\
   %ns_dbl = shl i64 %slab_sz, 1\n\
-  %cap_hit = icmp ugt i64 %ns_dbl, 262144\n\
-  %ns_next = select i1 %cap_hit, i64 262144, i64 %ns_dbl\n\
+  %cap_hit = icmp ugt i64 %ns_dbl, 65536\n\
+  %ns_next = select i1 %cap_hit, i64 65536, i64 %ns_dbl\n\
   store i64 %ns_next, ptr %ns_p\n\
   ret ptr %res\n\
 }}\n\
@@ -281,7 +281,7 @@ set_owner:\n\
   store ptr %cur_w, ptr %wo_p\n\
   ret ptr %t\n\
 enqueue_pool:\n\
-  call void @__zil_async_pool_enqueue(ptr %w_p)\n\
+  call void @__zil_async_pool_enqueue_global(ptr %w_p)\n\
   ret ptr %t\n\
 }}\n\
 define {linkage}ptr @__zil_async_task_spawn(ptr %scope, i32 %pinned, ptr %frame, ptr %poll_fn, ptr %drop_fn, ptr %res_ptr, ptr %res_drop_fn) {{\n\
@@ -564,7 +564,7 @@ inline_pend:\n\
   %parked = extractvalue {{ i32, i1 }} %pcas, 1\n\
   br i1 %parked, label %done, label %inline_requeue\n\
 inline_requeue:\n\
-  call void @__zil_async_pool_enqueue(ptr %w_p)\n\
+  call void @__zil_async_pool_enqueue_global(ptr %w_p)\n\
   br label %done\n\
 inline_done:\n\
   call void @__zil_async_task_finish(ptr %task, i32 %pst)\n\

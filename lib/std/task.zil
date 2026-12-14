@@ -138,298 +138,355 @@ impl Limit {
     }
 }
 
-struct ChanState<T> {
-    buf: Vec<Option<T>>;
-    head: i64;
-    count: i64;
-    cap: i64;
-    recv_waiters: i64;
-    send_waiters: i64;
-    recv_notified: bool;
-    send_notified: bool;
-    closed: bool;
+struct ChanSlot<T> {
+    seq: AtomicI64;
+    val: Option<T>;
+    _pad: [i64; 5];
 }
 
 enum SendStep<T> {
     Sent,
-    Full(T, i32),
+    Full(T),
     Closed(T),
 }
 
 enum RecvStep<T> {
     Item(T),
-    Empty(i32),
+    Empty,
     Closed,
 }
 
-// Bounded MPMC channel (`spec/async.md §9`).
-// Full `send` parks until space opens; `recv` parks until an item arrives or
-// the channel closes. Direct `recv()` never removes an item before a suspension
-// point, so losing arms in `select` never steal messages (`spec/async.md §7.6`).
+// Bounded lock-free MPMC channel (`spec/async.md §9`).
+// Backed by a cache-line-padded Vyukov bounded ring buffer using `2*pos` / `2*pos + 1`
+// sequence turns (supporting every exact capacity `cap >= 1`), with `CLOSED_BIT` in
+// `enq_pos`, coalesced `NOTIFIED_BIT` wakeups in `recv_waiters`/`send_waiters`, and a
+// zero-lock synchronous fast path split from the wake-driven slow path.
+// Direct `recv()` never removes an item before a suspension point, so losing arms in
+// `select` never steal messages (`spec/async.md §7.6`).
 pub struct Chan<T> {
-    locked: AtomicI32;
+    slots: Vec<ChanSlot<T>>;
+    cap: i64;
+    mask: i64;
+    is_pow2: bool;
+    _pad0: [i64; 3];
+    enq_pos: AtomicI64;
+    _pad1: [i64; 7];
+    deq_pos: AtomicI64;
+    _pad2: [i64; 7];
+    recv_waiters: AtomicI64;
     recv_epoch: AtomicI32;
+    _pad3: [i64; 6];
+    send_waiters: AtomicI64;
     send_epoch: AtomicI32;
-    state: ChanState<T>;
+    _pad4: [i64; 6];
 }
 
 impl<T> Chan<T> {
     pub fn new(capacity: i64) -> Chan<T> {
         let cap = if capacity > 0i64 { capacity } else { 1i64 };
+        let is_pow2 = (cap & (cap - 1i64)) == 0i64;
+        let mask = if is_pow2 { cap - 1i64 } else { 0i64 };
+        var slots: Vec<ChanSlot<T>> = Vec.new();
+        let _ = slots.reserve(cap);
+        var i: i64 = 0i64;
+        while i < cap {
+            slots.push(ChanSlot {
+                seq: AtomicI64.new(i * 2i64),
+                val: Option.None(),
+                _pad: [0i64, 0i64, 0i64, 0i64, 0i64],
+            });
+            i += 1i64;
+        }
         return Chan {
-            locked: AtomicI32.new(0),
+            slots: slots,
+            cap: cap,
+            mask: mask,
+            is_pow2: is_pow2,
+            _pad0: [0i64, 0i64, 0i64],
+            enq_pos: AtomicI64.new(0i64),
+            _pad1: [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64],
+            deq_pos: AtomicI64.new(0i64),
+            _pad2: [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64],
+            recv_waiters: AtomicI64.new(0i64),
             recv_epoch: AtomicI32.new(0),
+            _pad3: [0i64, 0i64, 0i64, 0i64, 0i64, 0i64],
+            send_waiters: AtomicI64.new(0i64),
             send_epoch: AtomicI32.new(0),
-            state: ChanState {
-                buf: Vec.new(),
-                head: 0i64,
-                count: 0i64,
-                cap: cap,
-                recv_waiters: 0i64,
-                send_waiters: 0i64,
-                recv_notified: false,
-                send_notified: false,
-                closed: false,
-            },
+            _pad4: [0i64, 0i64, 0i64, 0i64, 0i64, 0i64],
         };
     }
 
-    fn spin_lock(self^) {
+    // Coalesced wake: sets NOTIFIED_BIT (1 << 32) on `recv_waiters` once until a
+    // waiter wakes and clears it, preventing redundant park-bucket wakes during bursts.
+    fn wake_recv_one(self^) {
+        var cur = atomic_load_ordered(self.recv_waiters^, MemoryOrder.Acquire);
         loop {
-            let (_, ok) = atomic_compare_exchange_ordered(
-                self.locked^,
-                0,
-                1,
+            let cnt = cur & 1073741823i64;
+            if cnt == 0i64 || (cur & 4294967296i64) != 0i64 {
+                return;
+            }
+            let (actual, ok) = atomic_compare_exchange_ordered(
+                self.recv_waiters^,
+                cur,
+                cur | 4294967296i64,
+                MemoryOrder.AcqRel,
                 MemoryOrder.Acquire,
-                MemoryOrder.Relaxed,
+            );
+            if ok {
+                let _ = atomic_fetch_add_ordered(self.recv_epoch^, 1, MemoryOrder.SeqCst);
+                async_wake_i32(self.recv_epoch^, false);
+                return;
+            }
+            cur = actual;
+        }
+    }
+
+    fn wake_send_one(self^) {
+        var cur = atomic_load_ordered(self.send_waiters^, MemoryOrder.Acquire);
+        loop {
+            let cnt = cur & 1073741823i64;
+            if cnt == 0i64 || (cur & 4294967296i64) != 0i64 {
+                return;
+            }
+            let (actual, ok) = atomic_compare_exchange_ordered(
+                self.send_waiters^,
+                cur,
+                cur | 4294967296i64,
+                MemoryOrder.AcqRel,
+                MemoryOrder.Acquire,
+            );
+            if ok {
+                let _ = atomic_fetch_add_ordered(self.send_epoch^, 1, MemoryOrder.SeqCst);
+                async_wake_i32(self.send_epoch^, false);
+                return;
+            }
+            cur = actual;
+        }
+    }
+
+    // Registers (if `!waiting`) and clears NOTIFIED_BIT in one SeqCst CAS.
+    // Must be called AFTER loading `recv_epoch` so any subsequent wake that sets
+    // NOTIFIED_BIT is guaranteed to advance `recv_epoch` past the snapshot.
+    fn arm_recv_waiter(self^, waiting: bool) {
+        var cur = atomic_load_ordered(self.recv_waiters^, MemoryOrder.Acquire);
+        loop {
+            let cnt = cur & 1073741823i64;
+            let next = if waiting { cnt } else { cnt + 1i64 };
+            let (actual, ok) = atomic_compare_exchange_ordered(
+                self.recv_waiters^,
+                cur,
+                next,
+                MemoryOrder.SeqCst,
+                MemoryOrder.Acquire,
             );
             if ok {
                 return;
             }
-            while atomic_load_ordered(self.locked^, MemoryOrder.Relaxed) != 0 {
-            }
+            cur = actual;
         }
     }
 
-    fn spin_unlock(self^) {
-        atomic_store_ordered(self.locked^, 0, MemoryOrder.Release);
-    }
-
-    fn grow_ring_locked(st: ChanState<T>~&) {
-        unsafe {
-            let old_len = st.*.buf.len();
-            var new_len: i64 = 1i64;
-            if old_len == 0i64 {
-                if st.*.cap <= 256i64 {
-                    new_len = st.*.cap;
-                } else {
-                    new_len = 64i64;
-                }
-            } else {
-                let doubled = old_len * 2i64;
-                if doubled > st.*.cap {
-                    new_len = st.*.cap;
-                } else {
-                    new_len = doubled;
-                }
+    fn arm_send_waiter(self^, waiting: bool) {
+        var cur = atomic_load_ordered(self.send_waiters^, MemoryOrder.Acquire);
+        loop {
+            let cnt = cur & 1073741823i64;
+            let next = if waiting { cnt } else { cnt + 1i64 };
+            let (actual, ok) = atomic_compare_exchange_ordered(
+                self.send_waiters^,
+                cur,
+                next,
+                MemoryOrder.SeqCst,
+                MemoryOrder.Acquire,
+            );
+            if ok {
+                return;
             }
-            if new_len < 1i64 {
-                new_len = 1i64;
-            }
-            var nbuf: Vec<Option<T>> = Vec.new();
-            let _ = nbuf.reserve(new_len);
-            let cnt = st.*.count;
-            var idx = st.*.head;
-            var i: i64 = 0i64;
-            while i < cnt {
-                let slot = st.*.buf.at_mut(idx);
-                let elem = replace(slot.*, Option.None());
-                nbuf.push(elem);
-                idx += 1i64;
-                if idx >= old_len {
-                    idx = 0i64;
-                }
-                i += 1i64;
-            }
-            while i < new_len {
-                nbuf.push(Option.None());
-                i += 1i64;
-            }
-            st.*.buf = nbuf;
-            st.*.head = 0i64;
+            cur = actual;
         }
     }
 
-    fn try_send_step(self^, val: T, was_waiting: bool, register_waiter: bool) -> SendStep<T> {
-        self.spin_lock();
-        var wake_recv: bool = false;
-        var wake_more_send: bool = false;
-        unsafe {
-            let p: ChanState<T>^& = self.state.^&;
-            let st: ChanState<T>~& = p.cast_mut();
-            if was_waiting {
-                st.*.send_notified = false;
-                if st.*.send_waiters > 0i64 {
-                    st.*.send_waiters -= 1i64;
-                }
+    fn unreg_recv_waiter(self^) -> i64 {
+        var cur = atomic_load_ordered(self.recv_waiters^, MemoryOrder.Acquire);
+        loop {
+            let cnt = cur & 1073741823i64;
+            let next = if cnt > 0i64 { cnt - 1i64 } else { 0i64 };
+            let (actual, ok) = atomic_compare_exchange_ordered(
+                self.recv_waiters^,
+                cur,
+                next,
+                MemoryOrder.SeqCst,
+                MemoryOrder.Acquire,
+            );
+            if ok {
+                return next;
             }
-            if st.*.closed {
-                self.spin_unlock();
+            cur = actual;
+        }
+    }
+
+    fn unreg_send_waiter(self^) -> i64 {
+        var cur = atomic_load_ordered(self.send_waiters^, MemoryOrder.Acquire);
+        loop {
+            let cnt = cur & 1073741823i64;
+            let next = if cnt > 0i64 { cnt - 1i64 } else { 0i64 };
+            let (actual, ok) = atomic_compare_exchange_ordered(
+                self.send_waiters^,
+                cur,
+                next,
+                MemoryOrder.SeqCst,
+                MemoryOrder.Acquire,
+            );
+            if ok {
+                return next;
+            }
+            cur = actual;
+        }
+    }
+
+    fn try_send_fast(self^, val: T) -> SendStep<T> {
+        var pos = atomic_load_ordered(self.enq_pos^, MemoryOrder.Relaxed);
+        loop {
+            if (pos & 4611686018427387904i64) != 0i64 {
                 return SendStep.Closed(val);
             }
-            if st.*.count >= st.*.cap {
-                let ep = atomic_load_ordered(self.send_epoch^, MemoryOrder.Relaxed);
-                if register_waiter {
-                    st.*.send_waiters += 1i64;
-                }
-                self.spin_unlock();
-                return SendStep.Full(val, ep);
-            }
-            if st.*.count == st.*.buf.len() {
-                Chan.grow_ring_locked(st);
-            }
-            let blen = st.*.buf.len();
-            var tail = st.*.head + st.*.count;
-            if tail >= blen {
-                tail -= blen;
-            }
-            let slot = st.*.buf.at_mut(tail);
-            let _ = replace(slot.*, Option.Some(val));
-            st.*.count += 1i64;
-            if st.*.recv_waiters > 0i64 && !st.*.recv_notified {
-                st.*.recv_notified = true;
-                wake_recv = true;
-                let _ = atomic_fetch_add_ordered(self.recv_epoch^, 1, MemoryOrder.Release);
-            }
-            if was_waiting && st.*.count < st.*.cap && st.*.send_waiters > 0i64 && !st.*.send_notified {
-                st.*.send_notified = true;
-                wake_more_send = true;
-                let _ = atomic_fetch_add_ordered(self.send_epoch^, 1, MemoryOrder.Release);
-            }
-        }
-        self.spin_unlock();
-        if wake_recv {
-            async_wake_i32(self.recv_epoch^, false);
-        }
-        if wake_more_send {
-            async_wake_i32(self.send_epoch^, false);
-        }
-        return SendStep.Sent();
-    }
-
-    fn try_recv_step(self^, was_waiting: bool, register_waiter: bool) -> RecvStep<T> {
-        self.spin_lock();
-        var wake_send: bool = false;
-        var wake_more_recv: bool = false;
-        unsafe {
-            let p: ChanState<T>^& = self.state.^&;
-            let st: ChanState<T>~& = p.cast_mut();
-            if was_waiting {
-                st.*.recv_notified = false;
-                if st.*.recv_waiters > 0i64 {
-                    st.*.recv_waiters -= 1i64;
+            let idx = if self.is_pow2 { pos & self.mask } else { pos % self.cap };
+            unsafe {
+                let vp: Vec<ChanSlot<T>>^& = self.slots.^&;
+                let vm: Vec<ChanSlot<T>>~& = vp.cast_mut();
+                let slot = vm.*.at_mut(idx);
+                let seq = atomic_load_ordered(slot.seq^, MemoryOrder.Acquire);
+                let expected = pos * 2i64;
+                let diff = seq - expected;
+                if diff == 0i64 {
+                    let (actual, ok) = atomic_compare_exchange_ordered(
+                        self.enq_pos^,
+                        pos,
+                        pos + 1i64,
+                        MemoryOrder.SeqCst,
+                        MemoryOrder.Relaxed,
+                    );
+                    if ok {
+                        let _ = replace(slot.val, Option.Some(val));
+                        atomic_store_ordered(slot.seq^, expected + 1i64, MemoryOrder.Release);
+                        let rw = atomic_load_ordered(self.recv_waiters^, MemoryOrder.Acquire);
+                        if rw > 0i64 && (rw & 4294967296i64) == 0i64 {
+                            self.wake_recv_one();
+                        }
+                        return SendStep.Sent();
+                    }
+                    pos = actual;
+                } else if diff < 0i64 {
+                    return SendStep.Full(val);
+                } else {
+                    pos = atomic_load_ordered(self.enq_pos^, MemoryOrder.Relaxed);
                 }
             }
-            if st.*.count > 0i64 {
-                let blen = st.*.buf.len();
-                let hd = st.*.head;
-                let slot = st.*.buf.at_mut(hd);
-                let out = replace(slot.*, Option.None());
-                var next_hd = hd + 1i64;
-                if next_hd >= blen {
-                    next_hd = 0i64;
-                }
-                st.*.head = next_hd;
-                st.*.count -= 1i64;
-                if st.*.send_waiters > 0i64 && !st.*.send_notified {
-                    st.*.send_notified = true;
-                    wake_send = true;
-                    let _ = atomic_fetch_add_ordered(self.send_epoch^, 1, MemoryOrder.Release);
-                }
-                if was_waiting && st.*.count > 0i64 && st.*.recv_waiters > 0i64 && !st.*.recv_notified {
-                    st.*.recv_notified = true;
-                    wake_more_recv = true;
-                    let _ = atomic_fetch_add_ordered(self.recv_epoch^, 1, MemoryOrder.Release);
-                }
-                self.spin_unlock();
-                if wake_send {
-                    async_wake_i32(self.send_epoch^, false);
-                }
-                if wake_more_recv {
-                    async_wake_i32(self.recv_epoch^, false);
-                }
-                match out {
-                    Option.Some(v) => { return RecvStep.Item(v); }
-                    Option.None() => { return RecvStep.Closed(); }
-                }
-            }
-            let is_closed = st.*.closed;
-            if is_closed {
-                self.spin_unlock();
-                return RecvStep.Closed();
-            }
-            let ep = atomic_load_ordered(self.recv_epoch^, MemoryOrder.Relaxed);
-            if register_waiter {
-                st.*.recv_waiters += 1i64;
-            }
-            self.spin_unlock();
-            return RecvStep.Empty(ep);
         }
     }
 
-    // Attempts to enqueue `val` without suspending.
-    // Returns `Option.None` on success, or `Option.Some(val)` if full or closed.
-    pub fn try_send(self^, val: T) -> Option<T> {
-        match self.try_send_step(val, false, false) {
-            SendStep.Sent() => { return Option.None(); }
-            SendStep.Full(v, _) => { return Option.Some(v); }
-            SendStep.Closed(v) => { return Option.Some(v); }
+    fn try_recv_fast(self^) -> RecvStep<T> {
+        var pos = atomic_load_ordered(self.deq_pos^, MemoryOrder.Relaxed);
+        loop {
+            let idx = if self.is_pow2 { pos & self.mask } else { pos % self.cap };
+            unsafe {
+                let vp: Vec<ChanSlot<T>>^& = self.slots.^&;
+                let vm: Vec<ChanSlot<T>>~& = vp.cast_mut();
+                let slot = vm.*.at_mut(idx);
+                let seq = atomic_load_ordered(slot.seq^, MemoryOrder.Acquire);
+                let expected = pos * 2i64 + 1i64;
+                let diff = seq - expected;
+                if diff == 0i64 {
+                    let (actual, ok) = atomic_compare_exchange_ordered(
+                        self.deq_pos^,
+                        pos,
+                        pos + 1i64,
+                        MemoryOrder.SeqCst,
+                        MemoryOrder.Relaxed,
+                    );
+                    if ok {
+                        let out = replace(slot.val, Option.None());
+                        let next_seq = (pos + self.cap) * 2i64;
+                        atomic_store_ordered(slot.seq^, next_seq, MemoryOrder.Release);
+                        let sw = atomic_load_ordered(self.send_waiters^, MemoryOrder.Acquire);
+                        if sw > 0i64 && (sw & 4294967296i64) == 0i64 {
+                            self.wake_send_one();
+                        }
+                        match out {
+                            Option.Some(v) => { return RecvStep.Item(v); }
+                            Option.None() => { return RecvStep.Closed(); }
+                        }
+                    }
+                    pos = actual;
+                } else if diff < 0i64 {
+                    let e_raw = atomic_load_ordered(self.enq_pos^, MemoryOrder.Acquire);
+                    if (e_raw & 4611686018427387904i64) != 0i64 {
+                        let e_pos = e_raw & 4611686018427387903i64;
+                        if e_pos <= pos {
+                            return RecvStep.Closed();
+                        }
+                    }
+                    return RecvStep.Empty();
+                } else {
+                    pos = atomic_load_ordered(self.deq_pos^, MemoryOrder.Relaxed);
+                }
+            }
         }
     }
 
-    // Sends `val`, parking while the buffer is full.
-    // Returns `true` if delivered, `false` if the channel is closed.
-    pub fn send(self^, val: T) -> bool {
+    fn send_slow(self^, val: T) -> bool {
+        var pending: Option<T> = Option.Some(val);
         var waiting: bool = false;
         defer {
             if waiting {
-                self.spin_lock();
-                unsafe {
-                    let p: ChanState<T>^& = self.state.^&;
-                    let st: ChanState<T>~& = p.cast_mut();
-                    st.*.send_notified = false;
-                    if st.*.send_waiters > 0i64 {
-                        st.*.send_waiters -= 1i64;
-                    }
-                }
-                let _ = atomic_fetch_add_ordered(self.send_epoch^, 1, MemoryOrder.Release);
-                self.spin_unlock();
+                let _ = self.unreg_send_waiter();
+                let _ = atomic_fetch_add_ordered(self.send_epoch^, 1, MemoryOrder.SeqCst);
                 async_wake_i32(self.send_epoch^, false);
             }
         }
-        var pending: Option<T> = Option.Some(val);
         loop {
+            let ep = atomic_load_ordered(self.send_epoch^, MemoryOrder.Acquire);
+            self.arm_send_waiter(waiting);
+            waiting = true;
             var cur: Option<T> = Option.None();
             swap(pending, cur);
             match cur {
                 Option.Some(v) => {
-                    match self.try_send_step(v, waiting, true) {
+                    match self.try_send_fast(v) {
                         SendStep.Sent() => {
+                            let rem = self.unreg_send_waiter();
                             waiting = false;
+                            if rem > 0i64 {
+                                let e_pos = atomic_load_ordered(self.enq_pos^, MemoryOrder.Acquire) & 4611686018427387903i64;
+                                let d_pos = atomic_load_ordered(self.deq_pos^, MemoryOrder.Acquire);
+                                if e_pos - d_pos < self.cap {
+                                    self.wake_send_one();
+                                }
+                            }
                             return true;
                         }
                         SendStep.Closed(_) => {
+                            let _ = self.unreg_send_waiter();
                             waiting = false;
                             return false;
                         }
-                        SendStep.Full(back, ep) => {
-                            waiting = true;
+                        SendStep.Full(back) => {
                             pending = Option.Some(back);
-                            async_wait_i32(self.send_epoch^, ep);
+                            let e_raw = atomic_load_ordered(self.enq_pos^, MemoryOrder.Acquire);
+                            if (e_raw & 4611686018427387904i64) != 0i64 {
+                                let _ = self.unreg_send_waiter();
+                                waiting = false;
+                                return false;
+                            }
+                            let e_pos = e_raw & 4611686018427387903i64;
+                            let d_pos = atomic_load_ordered(self.deq_pos^, MemoryOrder.Acquire);
+                            if e_pos - d_pos >= self.cap {
+                                async_wait_i32(self.send_epoch^, ep);
+                            }
                         }
                     }
                 }
                 Option.None() => {
+                    let _ = self.unreg_send_waiter();
                     waiting = false;
                     return false;
                 }
@@ -437,11 +494,79 @@ impl<T> Chan<T> {
         }
     }
 
+    fn recv_slow(self^) -> Option<T> {
+        var waiting: bool = false;
+        defer {
+            if waiting {
+                let _ = self.unreg_recv_waiter();
+                let _ = atomic_fetch_add_ordered(self.recv_epoch^, 1, MemoryOrder.SeqCst);
+                async_wake_i32(self.recv_epoch^, false);
+            }
+        }
+        loop {
+            let ep = atomic_load_ordered(self.recv_epoch^, MemoryOrder.Acquire);
+            self.arm_recv_waiter(waiting);
+            waiting = true;
+            match self.try_recv_fast() {
+                RecvStep.Item(v) => {
+                    let rem = self.unreg_recv_waiter();
+                    waiting = false;
+                    if rem > 0i64 {
+                        let e_pos = atomic_load_ordered(self.enq_pos^, MemoryOrder.Acquire) & 4611686018427387903i64;
+                        let d_pos = atomic_load_ordered(self.deq_pos^, MemoryOrder.Acquire);
+                        if e_pos > d_pos {
+                            self.wake_recv_one();
+                        }
+                    }
+                    return Option.Some(v);
+                }
+                RecvStep.Closed() => {
+                    let _ = self.unreg_recv_waiter();
+                    waiting = false;
+                    return Option.None();
+                }
+                RecvStep.Empty() => {
+                    let e_raw = atomic_load_ordered(self.enq_pos^, MemoryOrder.Acquire);
+                    let e_pos = e_raw & 4611686018427387903i64;
+                    let d_pos = atomic_load_ordered(self.deq_pos^, MemoryOrder.Acquire);
+                    if e_pos <= d_pos {
+                        if (e_raw & 4611686018427387904i64) != 0i64 {
+                            let _ = self.unreg_recv_waiter();
+                            waiting = false;
+                            return Option.None();
+                        }
+                        async_wait_i32(self.recv_epoch^, ep);
+                    }
+                }
+            }
+        }
+    }
+
+    // Attempts to enqueue `val` without suspending.
+    // Returns `Option.None` on success, or `Option.Some(val)` if full or closed.
+    pub fn try_send(self^, val: T) -> Option<T> {
+        match self.try_send_fast(val) {
+            SendStep.Sent() => { return Option.None(); }
+            SendStep.Full(v) => { return Option.Some(v); }
+            SendStep.Closed(v) => { return Option.Some(v); }
+        }
+    }
+
+    // Sends `val`, parking while the buffer is full.
+    // Returns `true` if delivered, `false` if the channel is closed.
+    pub fn send(self^, val: T) -> bool {
+        match self.try_send_fast(val) {
+            SendStep.Sent() => { return true; }
+            SendStep.Closed(_) => { return false; }
+            SendStep.Full(back) => { return self.send_slow(back); }
+        }
+    }
+
     // Attempts to dequeue an item without suspending.
     pub fn try_recv(self^) -> Option<T> {
-        match self.try_recv_step(false, false) {
+        match self.try_recv_fast() {
             RecvStep.Item(v) => { return Option.Some(v); }
-            RecvStep.Empty(_) => { return Option.None(); }
+            RecvStep.Empty() => { return Option.None(); }
             RecvStep.Closed() => { return Option.None(); }
         }
     }
@@ -449,68 +574,53 @@ impl<T> Chan<T> {
     // Receives the next item, parking while empty and open.
     // Returns `Option.None` when the channel is closed and empty.
     pub fn recv(self^) -> Option<T> {
-        var waiting: bool = false;
-        defer {
-            if waiting {
-                self.spin_lock();
-                unsafe {
-                    let p: ChanState<T>^& = self.state.^&;
-                    let st: ChanState<T>~& = p.cast_mut();
-                    st.*.recv_notified = false;
-                    if st.*.recv_waiters > 0i64 {
-                        st.*.recv_waiters -= 1i64;
-                    }
-                }
-                let _ = atomic_fetch_add_ordered(self.recv_epoch^, 1, MemoryOrder.Release);
-                self.spin_unlock();
-                async_wake_i32(self.recv_epoch^, false);
-            }
-        }
-        loop {
-            match self.try_recv_step(waiting, true) {
-                RecvStep.Item(v) => {
-                    waiting = false;
-                    return Option.Some(v);
-                }
-                RecvStep.Closed() => {
-                    waiting = false;
-                    return Option.None();
-                }
-                RecvStep.Empty(ep) => {
-                    waiting = true;
-                    async_wait_i32(self.recv_epoch^, ep);
-                }
-            }
+        match self.try_recv_fast() {
+            RecvStep.Item(v) => { return Option.Some(v); }
+            RecvStep.Closed() => { return Option.None(); }
+            RecvStep.Empty() => { return self.recv_slow(); }
         }
     }
 
     // Closes the channel; pending receivers drain remaining buffered items then observe `None`.
     pub fn close(self^) {
-        self.spin_lock();
-        unsafe {
-            let p: ChanState<T>^& = self.state.^&;
-            let st: ChanState<T>~& = p.cast_mut();
-            st.*.closed = true;
+        var cur = atomic_load_ordered(self.enq_pos^, MemoryOrder.Acquire);
+        loop {
+            if (cur & 4611686018427387904i64) != 0i64 {
+                break;
+            }
+            let (actual, ok) = atomic_compare_exchange_ordered(
+                self.enq_pos^,
+                cur,
+                cur | 4611686018427387904i64,
+                MemoryOrder.SeqCst,
+                MemoryOrder.Acquire,
+            );
+            if ok {
+                break;
+            }
+            cur = actual;
         }
-        let _ = atomic_fetch_add_ordered(self.recv_epoch^, 1, MemoryOrder.Release);
-        let _ = atomic_fetch_add_ordered(self.send_epoch^, 1, MemoryOrder.Release);
-        self.spin_unlock();
+        let _ = atomic_fetch_add_ordered(self.recv_epoch^, 1, MemoryOrder.SeqCst);
+        let _ = atomic_fetch_add_ordered(self.send_epoch^, 1, MemoryOrder.SeqCst);
         async_wake_i32(self.recv_epoch^, true);
         async_wake_i32(self.send_epoch^, true);
     }
 
     pub fn is_closed(self^) -> bool {
-        self.spin_lock();
-        let res = self.state.closed;
-        self.spin_unlock();
-        return res;
+        return (atomic_load_ordered(self.enq_pos^, MemoryOrder.Acquire) & 4611686018427387904i64) != 0i64;
     }
 
     pub fn len(self^) -> i64 {
-        self.spin_lock();
-        let n = self.state.count;
-        self.spin_unlock();
-        return n;
+        let e = atomic_load_ordered(self.enq_pos^, MemoryOrder.Acquire) & 4611686018427387903i64;
+        let d = atomic_load_ordered(self.deq_pos^, MemoryOrder.Acquire);
+        let diff = e - d;
+        if diff < 0i64 {
+            return 0i64;
+        }
+        if diff > self.cap {
+            return self.cap;
+        }
+        return diff;
     }
 }
 

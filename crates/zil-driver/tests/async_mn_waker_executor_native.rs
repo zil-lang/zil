@@ -1001,3 +1001,177 @@ fn main() -> i32 {
 "#;
     run_dual_native(&dir, "ws_slab_and_sharded_timers", src, 0);
 }
+
+#[test]
+fn lockfree_mpmc_chan_capacities_close_and_drop_stress_native() {
+    let dir = temp_dir("lockfree_mpmc_chan");
+    let src = r#"
+import std.task;
+
+struct DropPayload<@c> {
+    counter: AtomicI64^c;
+    id: i64;
+}
+
+impl<@c> Drop for DropPayload<@c> {
+    fn drop(self~) {
+        let _ = atomic_fetch_add_ordered(self.counter, 1i64, MemoryOrder.AcqRel);
+    }
+}
+
+fn prod(ch: task.Chan<i64>^, start: i64, count: i64) -> i64 {
+    var i: i64 = 0i64;
+    var sum: i64 = 0i64;
+    while i < count {
+        let v = start + i;
+        if !ch.send(v) {
+            return -1i64;
+        }
+        sum += v;
+        i += 1i64;
+    }
+    return sum;
+}
+
+fn cons(ch: task.Chan<i64>^) -> i64 {
+    var sum: i64 = 0i64;
+    loop {
+        match ch.recv() {
+            Option.Some(v) => { sum += v; }
+            Option.None() => { break; }
+        }
+    }
+    return sum;
+}
+
+fn run_mpmc_case(cap: i64, per_prod: i64) -> bool {
+    let ch = task.Chan::<i64>.new(cap);
+    var sent_total: i64 = 0i64;
+    var recv_total: i64 = 0i64;
+    grp: {
+        var consumers: Vec<Task<@grp, i64>> = Vec.new();
+        var c: i64 = 0i64;
+        while c < 4i64 {
+            consumers.push(go@grp cons(ch^));
+            c += 1i64;
+        }
+        pgrp: {
+            var producers: Vec<Task<@pgrp, i64>> = Vec.new();
+            var p: i64 = 0i64;
+            while p < 4i64 {
+                producers.push(go@pgrp prod(ch^, p * per_prod + 1i64, per_prod));
+                p += 1i64;
+            }
+            loop {
+                match producers.pop() {
+                    Option.Some(t) => {
+                        let s = t.wait();
+                        if s < 0i64 { return false; }
+                        sent_total += s;
+                    }
+                    Option.None() => { break; }
+                }
+            }
+        }
+        ch.close();
+        loop {
+            match consumers.pop() {
+                Option.Some(t) => { recv_total += t.wait(); }
+                Option.None() => { break; }
+            }
+        }
+    }
+    let n = 4i64 * per_prod;
+    let expected = n * (n + 1i64) / 2i64;
+    return sent_total == expected && recv_total == expected && ch.is_closed() && ch.len() == 0i64;
+}
+
+fn close_race_prod(ch: task.Chan<i64>^, sent_sum: AtomicI64^, rejected: AtomicI64^, base: i64) {
+    var i: i64 = 0i64;
+    while i < 2000i64 {
+        let v = base + i + 1i64;
+        if ch.send(v) {
+            let _ = atomic_fetch_add_ordered(sent_sum, v, MemoryOrder.AcqRel);
+        } else {
+            let _ = atomic_fetch_add_ordered(rejected, 1i64, MemoryOrder.AcqRel);
+            return;
+        }
+        i += 1i64;
+    }
+}
+
+fn close_race_cons(ch: task.Chan<i64>^, recv_sum: AtomicI64^) {
+    loop {
+        match ch.recv() {
+            Option.Some(v) => {
+                let _ = atomic_fetch_add_ordered(recv_sum, v, MemoryOrder.AcqRel);
+            }
+            Option.None() => { return; }
+        }
+    }
+}
+
+fn run_drop_case<@c>(drops: AtomicI64^c) -> i32 {
+    let ch_drop = task.Chan::<DropPayload<@c>>.new(5i64);
+    var k: i64 = 0i64;
+    while k < 5i64 {
+        if !ch_drop.send(DropPayload { counter: drops, id: k }) {
+            return 6;
+        }
+        k += 1i64;
+    }
+    // Receive 2 items (dropped at end of match arms), leave 3 unread in ring buffer.
+    var r: i64 = 0i64;
+    while r < 2i64 {
+        match ch_drop.recv() {
+            Option.Some(item) => {
+                if item.id != r { return 7; }
+            }
+            Option.None() => { return 8; }
+        }
+        r += 1i64;
+    }
+    if ch_drop.len() != 3i64 { return 9; }
+    return 0;
+}
+
+fn main() -> i32 {
+    // 1. Cap=1, cap=3 (non-pow2), and cap=16 (pow2) under 4P x 4C contention.
+    if !run_mpmc_case(1i64, 1500i64) { return 1; }
+    if !run_mpmc_case(3i64, 2500i64) { return 2; }
+    if !run_mpmc_case(16i64, 4000i64) { return 3; }
+
+    // 2. Mid-flight close while producers & consumers are actively contending:
+    // every item where send() returned true MUST be observed by a consumer before None.
+    let ch_close = task.Chan::<i64>.new(3i64);
+    let sent_sum = AtomicI64.new(0i64);
+    let recv_sum = AtomicI64.new(0i64);
+    let rejected = AtomicI64.new(0i64);
+    cgrp: {
+        var p: i64 = 0i64;
+        while p < 4i64 {
+            let _tp = go@cgrp close_race_prod(ch_close^, sent_sum^, rejected^, p * 10000i64);
+            let _tc = go@cgrp close_race_cons(ch_close^, recv_sum^);
+            p += 1i64;
+        }
+        task.sleep_ms(1u64);
+        ch_close.close();
+    }
+    if atomic_load_ordered(sent_sum^, MemoryOrder.Acquire) != atomic_load_ordered(recv_sum^, MemoryOrder.Acquire) {
+        return 4;
+    }
+    if !ch_close.is_closed() { return 5; }
+
+    // 3. Non-Copy Drop payload: items received + unread items remaining when Chan drops
+    // must all be dropped exactly once.
+    let drops = AtomicI64.new(0i64);
+    let rc = run_drop_case(drops^);
+    if rc != 0 { return rc; }
+    if atomic_load_ordered(drops^, MemoryOrder.Acquire) != 5i64 {
+        return 10;
+    }
+    return 0;
+}
+"#;
+    run_dual_native(&dir, "lockfree_mpmc_chan", src, 0);
+}

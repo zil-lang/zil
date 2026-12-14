@@ -376,15 +376,7 @@ on_worker:\n\
   %rn = load ptr, ptr @__zil_tls_runnext\n\
   store ptr %w, ptr @__zil_tls_runnext\n\
   %had_rn = icmp ne ptr %rn, null\n\
-  br i1 %had_rn, label %demote_old, label %chk_slp_rn\n\
-chk_slp_rn:\n\
-  %slp0 = load atomic i32, ptr @__zil_exec_sleeping acquire, align 4\n\
-  %has_slp0 = icmp sgt i32 %slp0, 0\n\
-  br i1 %has_slp0, label %publish_for_sleeper, label %done\n\
-publish_for_sleeper:\n\
-  store ptr null, ptr @__zil_tls_runnext\n\
-  call void @__zil_ws_push_local(i32 %wid, ptr %w)\n\
-  ret void\n\
+  br i1 %had_rn, label %demote_old, label %done\n\
 demote_old:\n\
   call void @__zil_ws_push_local(i32 %wid, ptr %rn)\n\
   ret void\n\
