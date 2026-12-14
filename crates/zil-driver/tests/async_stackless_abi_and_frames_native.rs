@@ -515,3 +515,137 @@ fn main() -> i32 {
 "#;
     assert_rejected("guard_across_yield_transitive", wrapped, "SyncOnly");
 }
+
+#[test]
+fn inline_child_frames_and_inline_select_zero_child_alloc_native() {
+    let dir = temp_dir("inline_child_select");
+    let src = r#"
+fn leaf_inc(x: i64) -> i64 {
+    yield_now()
+    return x + 1
+}
+
+fn mid_step(x: i64) -> i64 {
+    let a = leaf_inc(x)
+    return leaf_inc(a)
+}
+
+fn race_loop(n: i64) -> i64 {
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        let v = select {
+            w = mid_step(i) => w,
+            w = leaf_inc(i + 100) => w,
+        }
+        acc = acc + v
+        i = i + 1
+    }
+    return acc
+}
+
+fn main() -> i32 {
+    let t = go race_loop(5)
+    let r = t.wait()
+    // Arm 0 (`mid_step`) yields twice; Arm 1 (`leaf_inc`) yields once, so Arm 1 wins
+    // on poll 2 with `(i + 100) + 1` while cancelling Arm 0 mid-chain: 101+102+103+104+105 = 515.
+    if r == 515 {
+        return 0
+    }
+    return 1
+}
+"#;
+    let ir = run_dual_native(&dir, "inline_child_select", src, 0);
+    // Named frame types & inline init protocol must be emitted.
+    assert!(
+        ir.contains("%__zil_frame___zil_fn_leaf_inc = type {"),
+        "leaf_inc must define a named %__zil_frame_ struct"
+    );
+    assert!(
+        ir.contains("%__zil_frame___zil_fn_mid_step = type {")
+            && ir.contains("call void @__zil_frame_init___zil_fn_leaf_inc("),
+        "mid_step must inline leaf_inc child frame via @__zil_frame_init_"
+    );
+    // Extract mid_step poll body and ensure zero heap frame_new calls inside it.
+    let mid_poll_start = ir
+        .find("define internal i32 @__zil_frame_poll___zil_fn_mid_step(")
+        .expect("mid_step poll function must exist");
+    let mid_poll_end = ir[mid_poll_start..]
+        .find("\n}\n")
+        .map(|off| mid_poll_start + off)
+        .expect("mid_step poll closing brace");
+    let mid_poll_body = &ir[mid_poll_start..mid_poll_end];
+    assert!(
+        !mid_poll_body.contains("@__zil_frame_new_"),
+        "inlineable child calls inside mid_step must not call @__zil_frame_new_:\n{mid_poll_body}"
+    );
+    // Extract race_loop poll body and ensure SelectRace state + arms are inlined (no calloc).
+    let race_poll_start = ir
+        .find("define internal i32 @__zil_frame_poll___zil_fn_race_loop(")
+        .expect("race_loop poll function must exist");
+    let race_poll_end = ir[race_poll_start..]
+        .find("\n}\n")
+        .map(|off| race_poll_start + off)
+        .expect("race_loop poll closing brace");
+    let race_poll_body = &ir[race_poll_start..race_poll_end];
+    assert!(
+        !race_poll_body.contains("@calloc("),
+        "SelectRace inside race_loop must embed its state inline without @calloc:\n{race_poll_body}"
+    );
+    assert!(
+        !race_poll_body.contains("@__zil_frame_new_"),
+        "SelectRace inlineable arms must not call @__zil_frame_new_:\n{race_poll_body}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn recursive_and_mutually_recursive_suspending_fns_fallback_to_heap_native() {
+    let dir = temp_dir("recursive_susp_fallback");
+    let src = r#"
+fn sum_down(n: i64) -> i64 {
+    if n <= 0 {
+        return 0
+    }
+    yield_now()
+    return n + sum_down(n - 1)
+}
+
+fn ping_even(n: i64) -> i64 {
+    if n <= 0 {
+        return 1
+    }
+    yield_now()
+    return pong_odd(n - 1) + 1
+}
+
+fn pong_odd(n: i64) -> i64 {
+    if n <= 0 {
+        return 0
+    }
+    yield_now()
+    return ping_even(n - 1) + 2
+}
+
+fn main() -> i32 {
+    let a = sum_down(6)   // 21
+    let b = ping_even(4)  // 4->pong(3)+1->ping(2)+3->pong(1)+4->ping(0)+6 = 7
+    if a == 21 && b == 7 {
+        return 0
+    }
+    return 1
+}
+"#;
+    let ir = run_dual_native(&dir, "recursive_susp_fallback", src, 0);
+    // Cyclic functions must fall back to heap @__zil_frame_new_ (never cyclic struct types).
+    assert!(
+        ir.contains("call ptr @__zil_frame_new___zil_fn_sum_down("),
+        "self-recursive suspending fn must fall back to heap @__zil_frame_new_"
+    );
+    assert!(
+        ir.contains("call ptr @__zil_frame_new___zil_fn_pong_odd(")
+            && ir.contains("call ptr @__zil_frame_new___zil_fn_ping_even("),
+        "mutually-recursive suspending fns must fall back to heap @__zil_frame_new_"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

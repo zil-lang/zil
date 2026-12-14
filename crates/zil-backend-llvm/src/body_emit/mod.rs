@@ -166,12 +166,20 @@ impl<'a> PreparedBodyUnits<'a> {
     pub fn emit_unit_ir(&self, unit_idx: usize) -> Result<String, BodyEmitError> {
         let module = self.module;
         let unit_fns = &self.unit_fn_lists[unit_idx];
+        let inline_frames = build_unit_inline_frame_plan(
+            module,
+            unit_fns,
+            &self.stackless_suspends,
+            &self.closure_fn_by_def,
+            &self.syms,
+        )?;
         let fn_cfg = FnEmitConfig {
             is_windows: self.is_windows,
             internalize: self.single_exe,
             uses_bounded_async: self.reach.uses_bounded_async,
             stackless_suspends: &self.stackless_suspends,
             closure_to_fn: &self.closure_fn_by_def,
+            inline_frames: &inline_frames,
             syms: &self.syms,
             static_syms: &self.static_syms,
         };
@@ -296,6 +304,8 @@ impl<'a> PreparedBodyUnits<'a> {
                         uses_bounded_async: self.reach.uses_bounded_async,
                         stackless_suspends: &self.stackless_suspends,
                         closure_to_fn: &self.closure_fn_by_def,
+                        inline_frames: &inline_frames,
+                        cur_block_idx: 0,
                         cur_resume_state: None,
                         syms: &self.syms,
                         static_syms: &self.static_syms,
@@ -369,12 +379,14 @@ impl<'a> PreparedBodyUnits<'a> {
         // 2. Assemble unit with minimal referenced statics and minimal cross-unit decls.
         let mut out = String::with_capacity(
             self.header.len()
+                + inline_frames.type_defs.len()
                 + self.runtime_defs.len()
                 + self.foreign_header.len()
                 + defs_buf.len()
                 + 512,
         );
         out.push_str(&self.header);
+        out.push_str(&inline_frames.type_defs);
         if !refs.statics.is_empty() {
             refs.statics
                 .sort_by(|&a, &b| self.static_syms[a].cmp(&self.static_syms[b]));
@@ -759,6 +771,8 @@ struct FnEmitter<'a> {
     uses_bounded_async: bool,
     stackless_suspends: &'a [bool],
     closure_to_fn: &'a std::collections::HashMap<zil_ir::body::ClosureId, usize>,
+    inline_frames: &'a UnitInlineFramePlan,
+    cur_block_idx: usize,
     cur_resume_state: Option<u32>,
     syms: &'a [String],
     static_syms: &'a [String],
@@ -803,6 +817,7 @@ struct FnEmitConfig<'a> {
     uses_bounded_async: bool,
     stackless_suspends: &'a [bool],
     closure_to_fn: &'a std::collections::HashMap<zil_ir::body::ClosureId, usize>,
+    inline_frames: &'a UnitInlineFramePlan,
     syms: &'a [String],
     static_syms: &'a [String],
 }
@@ -872,6 +887,8 @@ fn emit_function(
             uses_bounded_async: cfg.uses_bounded_async,
             stackless_suspends: cfg.stackless_suspends,
             closure_to_fn: cfg.closure_to_fn,
+            inline_frames: cfg.inline_frames,
+            cur_block_idx: 0,
             cur_resume_state: None,
             syms: cfg.syms,
             static_syms: cfg.static_syms,
@@ -882,6 +899,7 @@ fn emit_function(
             tmp: 0,
         };
         for (bi, block) in func.body.blocks.iter().enumerate() {
+            emitter.cur_block_idx = bi;
             emit_block(&mut emitter, bi, block)?;
         }
         emitter.extra_defs
@@ -951,6 +969,8 @@ fn emit_dyn_vtables(
                 uses_bounded_async: cfg.uses_bounded_async,
                 stackless_suspends: cfg.stackless_suspends,
                 closure_to_fn: cfg.closure_to_fn,
+                inline_frames: cfg.inline_frames,
+                cur_block_idx: 0,
                 cur_resume_state: None,
                 syms: cfg.syms,
                 static_syms: cfg.static_syms,
@@ -1068,6 +1088,8 @@ fn emit_slot_dtors(
                 uses_bounded_async: cfg.uses_bounded_async,
                 stackless_suspends: cfg.stackless_suspends,
                 closure_to_fn: cfg.closure_to_fn,
+                inline_frames: cfg.inline_frames,
+                cur_block_idx: 0,
                 cur_resume_state: None,
                 syms: cfg.syms,
                 static_syms: cfg.static_syms,
