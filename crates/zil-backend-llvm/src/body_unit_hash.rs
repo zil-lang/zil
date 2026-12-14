@@ -1148,6 +1148,13 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
             IntrinsicOp::TaskGroupAvailable => self.tag(&[90]),
             IntrinsicOp::TaskTryReserve => self.tag(&[91]),
             IntrinsicOp::TaskReserveStart => self.tag(&[92]),
+            IntrinsicOp::AsyncSleepUntil => self.tag(&[93]),
+            IntrinsicOp::AsyncWaitI32 => self.tag(&[94]),
+            IntrinsicOp::AsyncWakeI32 => self.tag(&[95]),
+            IntrinsicOp::AsyncWaitI64 => self.tag(&[96]),
+            IntrinsicOp::AsyncWakeI64 => self.tag(&[97]),
+            IntrinsicOp::AsyncTaskScopeEpoch => self.tag(&[98]),
+            IntrinsicOp::AsyncWaitTaskScope => self.tag(&[99]),
         }
     }
 

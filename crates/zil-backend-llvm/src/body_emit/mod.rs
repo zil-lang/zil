@@ -230,22 +230,11 @@ impl<'a> PreparedBodyUnits<'a> {
                 let ret_storage = llvm_storage_ty(&module.tys, res_ty)?;
                 let _ = writeln!(defs_buf, "  %r_slot = alloca {ret_storage}");
                 if main_is_stackless {
-                    let main_yield = if self.is_windows {
-                        "  call void @Sleep(i32 0)\n"
-                    } else {
-                        "  %__myr = call i32 @sched_yield()\n"
-                    };
-                    defs_buf.push_str("  %__mc = alloca i32\n  store i32 0, ptr %__mc\n");
                     let _ = writeln!(defs_buf, "  %__mf = call ptr @__zil_frame_new_{sym}()");
-                    defs_buf.push_str("  br label %__zil_main_poll\n__zil_main_poll:\n");
                     let _ = writeln!(
                         defs_buf,
-                        "  %__mst = call i32 @__zil_frame_poll_{sym}(ptr %__mf, ptr %r_slot, ptr %__mc)"
+                        "  %__mst = call i32 @__zil_async_block_on(ptr %__mf, ptr @__zil_frame_poll_{sym}, ptr %r_slot)"
                     );
-                    defs_buf.push_str("  %__mpend = icmp eq i32 %__mst, 1\n");
-                    defs_buf.push_str("  br i1 %__mpend, label %__zil_main_yield, label %__zil_main_done\n__zil_main_yield:\n");
-                    defs_buf.push_str(main_yield);
-                    defs_buf.push_str("  br label %__zil_main_poll\n__zil_main_done:\n");
                     let _ = writeln!(defs_buf, "  call void @__zil_frame_drop_{sym}(ptr %__mf)");
                     let _ = writeln!(defs_buf, "  %r = load {ret}, ptr %r_slot");
                 } else {
@@ -321,22 +310,11 @@ impl<'a> PreparedBodyUnits<'a> {
                 defs_buf.push_str("  ret i32 1\n");
             } else if ret == "void" {
                 if main_is_stackless {
-                    let main_yield = if self.is_windows {
-                        "  call void @Sleep(i32 0)\n"
-                    } else {
-                        "  %__myr = call i32 @sched_yield()\n"
-                    };
-                    defs_buf.push_str("  %__mc = alloca i32\n  store i32 0, ptr %__mc\n");
                     let _ = writeln!(defs_buf, "  %__mf = call ptr @__zil_frame_new_{sym}()");
-                    defs_buf.push_str("  br label %__zil_main_poll\n__zil_main_poll:\n");
                     let _ = writeln!(
                         defs_buf,
-                        "  %__mst = call i32 @__zil_frame_poll_{sym}(ptr %__mf, ptr null, ptr %__mc)"
+                        "  %__mst = call i32 @__zil_async_block_on(ptr %__mf, ptr @__zil_frame_poll_{sym}, ptr null)"
                     );
-                    defs_buf.push_str("  %__mpend = icmp eq i32 %__mst, 1\n");
-                    defs_buf.push_str("  br i1 %__mpend, label %__zil_main_yield, label %__zil_main_done\n__zil_main_yield:\n");
-                    defs_buf.push_str(main_yield);
-                    defs_buf.push_str("  br label %__zil_main_poll\n__zil_main_done:\n");
                     let _ = writeln!(defs_buf, "  call void @__zil_frame_drop_{sym}(ptr %__mf)");
                 } else {
                     let _ = writeln!(defs_buf, "  call void @{sym}()");
@@ -344,24 +322,13 @@ impl<'a> PreparedBodyUnits<'a> {
                 defs_buf.push_str("  ret i32 0\n");
             } else {
                 if main_is_stackless {
-                    let main_yield = if self.is_windows {
-                        "  call void @Sleep(i32 0)\n"
-                    } else {
-                        "  %__myr = call i32 @sched_yield()\n"
-                    };
                     let ret_storage = llvm_storage_ty(&module.tys, res_ty)?;
                     let _ = writeln!(defs_buf, "  %__mret_slot = alloca {ret_storage}");
-                    defs_buf.push_str("  %__mc = alloca i32\n  store i32 0, ptr %__mc\n");
                     let _ = writeln!(defs_buf, "  %__mf = call ptr @__zil_frame_new_{sym}()");
-                    defs_buf.push_str("  br label %__zil_main_poll\n__zil_main_poll:\n");
                     let _ = writeln!(
                         defs_buf,
-                        "  %__mst = call i32 @__zil_frame_poll_{sym}(ptr %__mf, ptr %__mret_slot, ptr %__mc)"
+                        "  %__mst = call i32 @__zil_async_block_on(ptr %__mf, ptr @__zil_frame_poll_{sym}, ptr %__mret_slot)"
                     );
-                    defs_buf.push_str("  %__mpend = icmp eq i32 %__mst, 1\n");
-                    defs_buf.push_str("  br i1 %__mpend, label %__zil_main_yield, label %__zil_main_done\n__zil_main_yield:\n");
-                    defs_buf.push_str(main_yield);
-                    defs_buf.push_str("  br label %__zil_main_poll\n__zil_main_done:\n");
                     let _ = writeln!(defs_buf, "  call void @__zil_frame_drop_{sym}(ptr %__mf)");
                     let _ = writeln!(defs_buf, "  %r = load {ret}, ptr %__mret_slot");
                 } else {
@@ -1433,7 +1400,15 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                             | IntrinsicOp::SelectRace
                             | IntrinsicOp::AsyncIsCancelled
                             | IntrinsicOp::TaskIsReady
-                            | IntrinsicOp::AsyncBlocking => {
+                            | IntrinsicOp::AsyncBlocking
+                            | IntrinsicOp::YieldNow
+                            | IntrinsicOp::AsyncSleepUntil
+                            | IntrinsicOp::AsyncWaitI32
+                            | IntrinsicOp::AsyncWakeI32
+                            | IntrinsicOp::AsyncWaitI64
+                            | IntrinsicOp::AsyncWakeI64
+                            | IntrinsicOp::AsyncTaskScopeEpoch
+                            | IntrinsicOp::AsyncWaitTaskScope => {
                                 reach.uses_stackless_async = true;
                             }
                             IntrinsicOp::CellNew
@@ -1450,7 +1425,6 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                             | IntrinsicOp::VecTruncate
                             | IntrinsicOp::VecBorrow { .. }
                             | IntrinsicOp::VecSlice { .. }
-                            | IntrinsicOp::YieldNow
                             | IntrinsicOp::MutexCreate
                             | IntrinsicOp::MutexLock
                             | IntrinsicOp::MutexValue

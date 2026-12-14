@@ -78,13 +78,11 @@ Task 工厂在直接返回真实创建结果时，可以在公开 Context 中以
 
 例如 `same<V>(x:V,y:V)` 的调用者 `outer<T,U>(x:T,y:U){same(x,y)}` 需要在原域证明 T=U，不能因唯一具体调用为 outer<i32,i32> 而通过。Const 与 Life 的偶然同图像也不能补原前提。原未使用函数、特化后被消去的分支和 generic value 的 Copy/trait/清理要求同样受此规则约束。
 
-原函数 signature.call_kind 是固定、尚未核验的调用约定上界。Source 的显式约定原样保留；未显式选择时，候选由完整原 body、真实调用绑定及 Callable/清理合同产生，不能从首个具体实例反推，也不能将未解析的边默认成 Direct。各消费者独立证明原 body 的全称效果不超过该选择，并核实际 Typed ABI 与之相等，不能私自升级 Direct 或降级 Suspend。显式 Direct 的函数执行 task_yield 必须拒绝；显式 Suspend 的空 body 仍保留 Suspend。task_create 引用挂起 worker 不等于创建者执行其挂起正文；IntrinsicCall.effects 同样需要真实封闭 intrinsic 身份和操作证明。封闭递归调用图的效果从真实来源闭包推导，悬而未决的调用边不作零效果。
+原函数的挂起属性与有效签名遵循 [`spec/async.md`](async.md)：`with sync` 与 `sync { ... }` 显式禁止挂起，缺省函数由包内 SCC 固定点沿完整原体、真实调用边与 `Drop`/`defer`/可调用体自动推导“可能挂起”并纳入跨包有效签名。各消费者（`zil-solve` 与 `zil-check`）独立证明函数体及可达调用图满足 `with sync`、`sync` 块、`SyncOnly` 跨挂起点禁止与结构化任务域静止规则，不能从首个具体实例反推，也不能将未解析的边默认成不挂起。
 
-缺省 `FnOnce` 角色的调用约定包含本体及剩余环境的完整消费。若源码没有显式选择该角色的执行约定，Source 只可在发布原 Γ 前，遍历该角色的全部真实消费、别名及转发端点选择候选：必须至少有一个真实消费见证，追踪全部别名和转发关系后，所有实际消费端点均有独立成立的 Suspend 执行依据，且该完整关系中不存在已声明的 Direct 角色限制，才能选择 Suspend；否则保持 Direct。真实 `task_yield`、外部已固定的 Suspend 合同及原 Γ 已知 Task 的必要剩余清理可以提供独立依据；待提升角色自身的调用、无种子的转发环、未解析调用和抽象 F 缺少 SyncDrop 都不能提供此依据。未消费的 F 仍须独立满足原清理义务，不能由候选上界替它获得 SyncDrop。
+`Drop`、`Abandon`、`defer`、外部回调以及声明 `with sync` 的函数体均不得挂起；在 `go`/`go@s`/`select` 与 `for` 自动 `close` 中，跨任务域捕获与取消清理义务均按完整原体及有效签名独立核验，悬而未决的调用边不作不挂起假设。正文改变推导出的公开“可能挂起”有效签名属于接口变化，必须触发跨模块依赖失效与重新核验。
 
-候选完成后，角色的执行上界固定进入原 Callable signature、公开接口及其依赖/cache 身份；各消费者再分别全称核验原定义及实际 Typed 调用与完整清理。调用者不能把已固定 Direct 角色升级成 Suspend，外层 Suspend 也不能豁免内部 Direct 合同。正文改变推导出的公开上界属于接口变化；薄 Code、FFI 和显式 Direct 的约定不参与此推导。该规则仅推导已有 FnOnce 角色的完整操作上界，不授予其他效果泛型、同步 Drop、借用来源或挂起执行根。
-
-语言封闭的 trait 使用 `SemanticBuiltinTrait` 原身份：`BuiltinImpl` 保留真实 self recipe 和原 impl 词法域，`Builtin` 要求保留实际被约束类型。不能给 Drop、Transfer、ClosedEnvironment 等捏造用户 nominal declaration，也不能把封闭 impl 改成 inherent impl。名字、原要求或某个 scope 的存在均不授予能力；每个消费者仍须证明该 kind 合法适用、真实 provider/body、清理与跨线程等具体义务。Send/Sync 的原拼写保留，其合法性或别名语义不能仅凭同一枚举族推导。Fn/FnMut/FnOnce 继续使用包含完整签名的 Callable 要求。
+语言封闭的 trait 使用 `SemanticBuiltinTrait` 原身份：`BuiltinImpl` 保留真实 self recipe 和原 impl 词法域，`Builtin` 要求保留实际被约束类型。不能给 `Drop`、`Send`、`Share`、`Linear`、`StableAddr`、`SyncOnly` 等捏造用户 nominal declaration，也不能把封闭 impl 改成 inherent impl。名字、原要求或某个 scope 的存在均不授予能力；每个消费者仍须证明该 kind 合法适用、真实 provider/body、清理与跨线程等具体义务。`Fn`/`FnMut`/`FnOnce` 继续使用包含完整签名的 Callable 要求。
 
 实例指向真实 Core 函数、Core 闭包发生点、Typed 函数或词法作用域。原始形参序号与内在类序号不同；完整类型已有的内在类不能因实际生命周期图像相等而合并。缺失语义目录是 Unknown，不能解释为零类。语义自由变量也不能伪装成物理捕获字段。
 

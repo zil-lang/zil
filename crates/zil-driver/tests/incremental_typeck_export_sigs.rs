@@ -535,7 +535,7 @@ pub fn make_buf(v: i64) -> FixedBuf {
 }
 
 #[test]
-fn private_helper_adding_task_yield_invalidates_transitive_defer_caller() {
+fn private_helper_adding_yield_now_invalidates_transitive_defer_caller() {
     let dir = temp_dir("priv-suspend");
     let sem_cache = dir.join("sem-cache");
 

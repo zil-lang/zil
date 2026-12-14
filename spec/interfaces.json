@@ -380,35 +380,6 @@
       "elision": "Plain borrowed fn signature maps actual address inputs to one fresh upper-bound binder; explicit for-life can narrow; actual authority and simultaneous argument windows remain independent.",
       "CT_constructor": "CtTypeConstructor::BorrowedFunctionPointer {life:FunctionLifeContract}, appended constructor tag10; existing TypeConstruct actual children and independent bounded relation validation"
     },
-    "terminal_task_343": {
-      "authority": "ZIL-ASYNC",
-      "state": "ContractToImplement",
-      "schema_version": 35,
-      "wire_version": 35,
-      "Type": "TaskI32 tag33, sealed Managed/Desc owner; valid reads actual Desc; poll/cancel/close require exclusive AddressMut(Managed(TaskI32)); finish consumes actual Managed via give/Take or fresh owning rvalue",
-      "instructions": {
-        "99": "TaskStart {worker,argument}",
-        "100": "TaskYield",
-        "101": "TaskValid {task}",
-        "102": "TaskPoll {task}",
-        "103": "TaskRequestCancel {task}",
-        "104": "TaskPollClose {task}",
-        "105": "TaskFinishDestroy {task}"
-      },
-      "responsibility": "Actual persistent frame and five SABI entries; Ready once, sticky cancel, Closed before destroy. Independent reachable graph proves no external users for restricted default-close path, never a proof bit. Direct entry to Suspend rejected.",
-      "source_signatures": [
-        "task_start(static fn(i32)->i32,i32)->Managed(TaskI32)",
-        "task_yield()->Unit",
-        "task_valid(Desc(TaskI32))->Bool",
-        "task_poll(&mut Managed(TaskI32))->(i32,i32)",
-        "task_request_cancel(&mut Managed(TaskI32))->Unit",
-        "task_poll_close(&mut Managed(TaskI32))->Bool",
-        "task_finish_destroy(give Managed(TaskI32))->Unit"
-      ],
-      "public_semantics": "TypedProgram.task_interfaces: Vec<TaskInterface {module,exports}>; TaskExport{name,worker,parameter:(PassingMode,Type),result:(PassingMode,Type),abi_version}. Untrusted declarations, independent actual Suspend/worker reconstruction; forged Scalar export rejected.",
-      "external_ABI": "zil.sabi.task.<op>.<worker-id>; init(i32)->ptr, poll(ptr)->i64(high32 status/low32 raw result), request_cancel(ptr)->Unit, poll_close(ptr)->i1, finish_destroy(ptr)->Unit. Source tuple remains unchanged; real wrapper and C calls required.",
-      "artifact": "Backend-only physical descriptor keyed by verified input/actual target+DataLayout/tools/codegen. Actual symbols, signatures, frame field offsets/sizes/alignment/machine and full type identity. Frozen supported Linux x64 layout checked against LLVM and C; no host size guesses."
-    },
     "terminal_source_stdlib_345": {
       "authority": "ZIL-SYNTAX",
       "state": "ContractToImplement",
@@ -428,18 +399,6 @@
       "instruction": "DescribeAddress {address:ValueId}, opcode109",
       "result": "Desc(payload) from actual Address<Managed(payload)>, no Managed copy",
       "responsibility": "Independent actual roots, parent loan and shared/exclusive authority through locals/calls/returns/captures; may-write from shared input rejected; not generic authority for Task/Registration"
-    },
-    "terminal_returned_registration_343": {
-      "authority": "ZIL-ASYNC",
-      "state": "ContractToImplement",
-      "Type": "Registration {environment:Box<Type>} tag32; actual concrete closure, Managed owning root and read Desc",
-      "instructions": {
-        "111": "RegistrationStart {register:FunctionId,close:FunctionId,callback:ValueId,region:u32}; region denotes explicit unsafe invocation, not retained lifetime",
-        "112": "RegistrationValid {registration}",
-        "113": "RegistrationClose {registration}; consumes actual Managed root"
-      },
-      "Core": "Registration aggregate recipe preserves actual F; CoreCallableParameter.closed_environment is a required bound, never a proof",
-      "qualification": "Compiler-sealed ClosedEnvironment independently reconstructed from actual captures; required on unused generic definition. Strong close ends all entered and future raw entries before releasing stable environment."
     },
     "terminal_owned_tuple_patterns_340": {
       "authority": "ZIL-SYNTAX",
@@ -476,43 +435,6 @@
       "nominal_identity": "CtRecordSchema/CtEnumSchema.arguments:Vec<CtSchemaArgument Type(CtTypeRef)|Scalar(Constant)> in complete declaration order including phantom/const; canonical bounded full type DAG preserves callable/life metadata, while actual fields/values retain CtTy pure-value eligibility and no runtime pointer value or authority",
       "transport": "CtTy::AnonymousSum tag16, CtValue::AnonymousSum{members,active,payload} tag16, MakeAnonymousSum opcode37",
       "responsibility": "Independent actual declaration and complete instance authentication; bounded full-key canonicality, exact active payload, cycle/size checks, prepay traversal/sort/copy before allocation; data grants no authority"
-    },
-    "terminal_suspend_child_343": {
-      "authority": "ZIL-ASYNC",
-      "state": "ContractToImplement",
-      "schema_version": 37,
-      "wire_version": 37,
-      "fingerprint": "TypedV37; retains invocation-local role.life and callable contract5 from36; type identityV35 and TaskI32 external ABI1 unchanged",
-      "Core": "CoreFunction.call_kind:Option<CallKind>; source effect upper-bound or body-derived selection",
-      "Typed": "TypedFunction.call_kind:CallKind Direct0|Suspend1; independently reconstructed effects must fit the selected interface",
-      "instruction": {
-        "125": "SuspendCall{function:FunctionId,arguments:Vec<ValueId>}; actual SSA result only at Ready"
-      },
-      "responsibility": "Inputs initialized once; actual distinct stable child instance survives Pending, argument loans and partial/owned cleanup. Creation-order PendingExit drain; Direct Drop cannot suspend. No implicit recursion heap. Full actual layout/callee/Drop/effect identities prepaid and cache-bound.",
-      "selection": "Explicit effects containing suspend or any resume(local|transfer) selects Suspend; explicit effects without suspend selects Direct and conflicts with resume. No effects clause derives from body. Transfer unsupported until separately checked; static Direct targets use adapters and retain ordinary bodies."
-    },
-    "terminal_owned_task_343": {
-      "authority": "ZIL-ASYNC",
-      "state": "ContractToImplement",
-      "schema_version": 38,
-      "wire_version": 38,
-      "fingerprint": "TypedV38; complete Task result Type tag34; callable contract5, Type identityV35 and scalar TaskI32 ABI1 retained",
-      "Type": "Task{result:Box<Type>} tag34 only Managed/Desc and exact AddressMut(Managed(Task<T>)); no bare payload, generic construction/access, Copy/Transfer/Share or close proof",
-      "Core": "CoreAggregateTypeRecipe::Task{result:Box<CoreAggregateTypeRecipe>}; preserve full actual T and actual family declaration identity",
-      "instruction": {
-        "128": "TaskCreate{worker:FunctionId,arguments:Vec<ValueId>}; ordinary TaskCreateError!Managed(Task<actual worker result>); transferred inputs cleaned once on Allocation; success non-null"
-      },
-      "ordinary_types": "Canonical std.task declarations through existing nominal Enum/family machinery: Poll<T>{Pending,Ready(T)}, TaskCreateError{Allocation}, TaskPollState{Complete,Cancelled,Invalid}; full T identity, ordinary moves/loans, no shape-derived authority",
-      "source": [
-        "task_create(static_worker,args...)->TaskCreateError!Task<T>",
-        "task_poll(&mut task)->TaskPollState!Poll<T>",
-        "task_request_cancel(&mut task)->Unit",
-        "task_poll_close(&mut task)->Poll<Unit>",
-        "task_finish_destroy(give task)->Unit"
-      ],
-      "compatibility": "task_start/TaskI32 nullable head, tuple five-state poll and Bool close remain explicit compatibility; general owning external SABI is not ABI1",
-      "responsibility": "Saved-PC canonical owner/live/partial/result slots; once-only input commit and Ready move; actual child creation-order PendingExit, parent loans retained through drain; Closed includes child/result/loan/external-user/no-future/drain settlement; Direct default Drop needs Closed or complete synchronous-close proof",
-      "accounting": "Single cumulative request ledger; full actual type/instance/layout/effect/cleanup/metadata/cache work paid before traversal or growth; no producer proof bits or default-limit increase"
     },
     "terminal_rich_callable_context_181": {
       "authority": "ZIL-TRAIT (common40 and CT5)",

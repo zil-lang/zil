@@ -1,5 +1,5 @@
-//! Forward CFG provenance verification for `AsyncRegistrationStart`, `ScopedCallback`,
-//! `ThreadScope` task transfer, sealed `ThreadCallable` profiles, and FFI drop boundaries.
+//! Forward CFG provenance verification for `ScopedCallback` (`c_with_callback`),
+//! indirect/foreign call targets, and FFI drop boundaries.
 
 use zil_ir::body::{FnId, Module};
 

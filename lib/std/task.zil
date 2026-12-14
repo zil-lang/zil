@@ -13,11 +13,9 @@ pub fn now_ns() -> u64 {
 }
 
 // Suspends cooperatively until monotonic time reaches `deadline_ns`.
-// Responds to cancellation on every suspension point.
+// Backed by the runtime timer min-heap and timed condvar sleep (zero polling).
 pub fn sleep_until_ns(deadline_ns: u64) {
-    while time.monotonic_ns() < deadline_ns {
-        yield_now();
-    }
+    async_sleep_until(deadline_ns);
 }
 
 // Suspends cooperatively for at least `ns` nanoseconds.
@@ -56,6 +54,7 @@ impl Signal {
 
     pub fn fire(self^) {
         atomic_store_ordered(self.fired^, 1, MemoryOrder.Release);
+        async_wake_i32(self.fired^, true);
     }
 
     pub fn is_fired(self^) -> bool {
@@ -64,14 +63,14 @@ impl Signal {
 
     pub fn wait(self^) {
         while atomic_load_ordered(self.fired^, MemoryOrder.Acquire) == 0 {
-            yield_now();
+            async_wait_i32(self.fired^, 0);
         }
     }
 }
 
 // Business-level concurrency limiter (`spec/async.md §9`).
 // `take()` acquires a `Permit<@l>` whose `Drop` automatically returns the slot.
-// Cancellation while waiting never leaks a permit.
+// Cancellation while waiting never leaks a permit or drops a wakeup.
 pub struct Limit {
     avail: AtomicI64;
 }
@@ -83,6 +82,7 @@ pub struct Permit<@l> {
 impl<@l> Drop for Permit<@l> {
     fn drop(self~) {
         let _ = atomic_fetch_add_ordered(self.limit.avail^, 1i64, MemoryOrder.Release);
+        async_wake_i64(self.limit.avail^, false);
     }
 }
 
@@ -118,10 +118,21 @@ impl Limit {
     }
 
     pub fn take<@l>(self^l) -> Permit<@l> {
+        var acquired: bool = false;
+        defer {
+            if !acquired {
+                async_wake_i64(self.avail^, false);
+            }
+        }
         loop {
             match self.try_take() {
-                Option.Some(p) => { return p; }
-                Option.None() => { yield_now(); }
+                Option.Some(p) => {
+                    acquired = true;
+                    return p;
+                }
+                Option.None() => {
+                    async_wait_i64(self.avail^, 0i64);
+                }
             }
         }
     }
@@ -147,11 +158,13 @@ enum RecvStep<T> {
 }
 
 // Bounded MPMC channel (`spec/async.md §9`).
-// Full `send` waits cooperatively; `recv` returns `None` once closed and drained.
-// Direct `recv()` never removes an item before a suspension point, so losing
-// arms in `select` never steal messages (`spec/async.md §7.6`).
+// Full `send` parks until space opens; `recv` parks until an item arrives or
+// the channel closes. Direct `recv()` never removes an item before a suspension
+// point, so losing arms in `select` never steal messages (`spec/async.md §7.6`).
 pub struct Chan<T> {
     locked: AtomicI32;
+    recv_epoch: AtomicI32;
+    send_epoch: AtomicI32;
     state: ChanState<T>;
 }
 
@@ -160,6 +173,8 @@ impl<T> Chan<T> {
         let cap = if capacity > 0i64 { capacity } else { 1i64 };
         return Chan {
             locked: AtomicI32.new(0),
+            recv_epoch: AtomicI32.new(0),
+            send_epoch: AtomicI32.new(0),
             state: ChanState {
                 inbox: Vec.new(),
                 outbox: Vec.new(),
@@ -204,7 +219,9 @@ impl<T> Chan<T> {
             }
             st.*.inbox.push(val);
         }
+        let _ = atomic_fetch_add_ordered(self.recv_epoch^, 1, MemoryOrder.Release);
         self.spin_unlock();
+        async_wake_i32(self.recv_epoch^, false);
         return SendStep.Sent();
     }
 
@@ -223,7 +240,9 @@ impl<T> Chan<T> {
             }
             match st.*.outbox.pop() {
                 Option.Some(v) => {
+                    let _ = atomic_fetch_add_ordered(self.send_epoch^, 1, MemoryOrder.Release);
                     self.spin_unlock();
+                    async_wake_i32(self.send_epoch^, false);
                     return RecvStep.Item(v);
                 }
                 Option.None() => {
@@ -248,25 +267,41 @@ impl<T> Chan<T> {
         }
     }
 
-    // Sends `val`, suspending while the buffer is full.
+    // Sends `val`, parking while the buffer is full.
     // Returns `true` if delivered, `false` if the channel is closed.
     pub fn send(self^, val: T) -> bool {
+        var done: bool = false;
+        defer {
+            if !done {
+                async_wake_i32(self.send_epoch^, false);
+            }
+        }
         var pending: Option<T> = Option.Some(val);
         loop {
+            let ep = atomic_load_ordered(self.send_epoch^, MemoryOrder.Acquire);
             var cur: Option<T> = Option.None();
             swap(pending, cur);
             match cur {
                 Option.Some(v) => {
                     match self.try_send_step(v) {
-                        SendStep.Sent() => { return true; }
-                        SendStep.Closed(_) => { return false; }
+                        SendStep.Sent() => {
+                            done = true;
+                            return true;
+                        }
+                        SendStep.Closed(_) => {
+                            done = true;
+                            return false;
+                        }
                         SendStep.Full(back) => {
                             pending = Option.Some(back);
-                            yield_now();
+                            async_wait_i32(self.send_epoch^, ep);
                         }
                     }
                 }
-                Option.None() => { return false; }
+                Option.None() => {
+                    done = true;
+                    return false;
+                }
             }
         }
     }
@@ -280,14 +315,29 @@ impl<T> Chan<T> {
         }
     }
 
-    // Receives the next item, suspending while empty and open.
+    // Receives the next item, parking while empty and open.
     // Returns `Option.None` when the channel is closed and empty.
     pub fn recv(self^) -> Option<T> {
+        var done: bool = false;
+        defer {
+            if !done {
+                async_wake_i32(self.recv_epoch^, false);
+            }
+        }
         loop {
+            let ep = atomic_load_ordered(self.recv_epoch^, MemoryOrder.Acquire);
             match self.try_recv_step() {
-                RecvStep.Item(v) => { return Option.Some(v); }
-                RecvStep.Closed() => { return Option.None(); }
-                RecvStep.Empty() => { yield_now(); }
+                RecvStep.Item(v) => {
+                    done = true;
+                    return Option.Some(v);
+                }
+                RecvStep.Closed() => {
+                    done = true;
+                    return Option.None();
+                }
+                RecvStep.Empty() => {
+                    async_wait_i32(self.recv_epoch^, ep);
+                }
             }
         }
     }
@@ -300,7 +350,11 @@ impl<T> Chan<T> {
             let st: ChanState<T>~& = p.cast_mut();
             st.*.closed = true;
         }
+        let _ = atomic_fetch_add_ordered(self.recv_epoch^, 1, MemoryOrder.Release);
+        let _ = atomic_fetch_add_ordered(self.send_epoch^, 1, MemoryOrder.Release);
         self.spin_unlock();
+        async_wake_i32(self.recv_epoch^, true);
+        async_wake_i32(self.send_epoch^, true);
     }
 
     pub fn is_closed(self^) -> bool {
@@ -351,6 +405,7 @@ impl<@s, T> TaskSet<@s, T> {
             return Option.None();
         }
         loop {
+            let ep = ep_blk: { task_scope_epoch(self.tasks.at(0i64)) };
             var i: i64 = 0i64;
             let n = len_blk: { self.tasks.len() };
             while i < n {
@@ -375,7 +430,7 @@ impl<@s, T> TaskSet<@s, T> {
                 }
                 i += 1i64;
             }
-            yield_now();
+            wait_blk: { async_wait_task_scope(self.tasks.at(0i64), ep); }
         }
     }
 
@@ -420,6 +475,7 @@ pub fn try_join<A, B, E, FA: FnOnce() -> A!E, FB: FnOnce() -> B!E>(fa: FA, fb: F
     var ta = go { fa() };
     var tb = go { fb() };
     loop {
+        let ep = task_scope_epoch(ta^);
         if ta.is_ready() {
             match ta.wait() {
                 .ok(a) => {
@@ -448,7 +504,7 @@ pub fn try_join<A, B, E, FA: FnOnce() -> A!E, FB: FnOnce() -> B!E>(fa: FA, fb: F
                 }
             }
         }
-        yield_now();
+        async_wait_task_scope(ta^, ep);
     }
 }
 
@@ -460,6 +516,7 @@ struct AsyncLockRelease<@m> {
 impl<@m> Drop for AsyncLockRelease<@m> {
     fn drop(self~) {
         atomic_store_ordered(self.locked, 0, MemoryOrder.Release);
+        async_wake_i32(self.locked, false);
     }
 }
 
@@ -516,10 +573,21 @@ impl<T> Mutex<T> {
     }
 
     pub fn lock<@m>(self^m) -> MutexGuard<@m, T> {
+        var locked: bool = false;
+        defer {
+            if !locked {
+                async_wake_i32(self.locked^, false);
+            }
+        }
         loop {
             match self.try_lock() {
-                Option.Some(g) => { return g; }
-                Option.None() => { yield_now(); }
+                Option.Some(g) => {
+                    locked = true;
+                    return g;
+                }
+                Option.None() => {
+                    async_wait_i32(self.locked^, 1);
+                }
             }
         }
     }

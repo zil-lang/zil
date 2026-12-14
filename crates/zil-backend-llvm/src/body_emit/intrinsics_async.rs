@@ -624,15 +624,34 @@ run:\n\
                 }
                 let (tref_v, _, _) = self.emit_operand(&args[0])?;
                 let task_ptr = self.fresh();
-                let st = self.fresh();
                 let ready = self.fresh();
                 let _ = writeln!(self.out, "  {task_ptr} = load ptr, ptr {tref_v}");
                 let _ = writeln!(
                     self.out,
-                    "  {st} = call i32 @__zil_async_task_step_single(ptr {task_ptr})"
+                    "  {ready} = call i1 @__zil_async_task_is_ready(ptr {task_ptr})"
                 );
-                let _ = writeln!(self.out, "  {ready} = icmp ne i32 {st}, 0");
                 let _ = writeln!(self.out, "  store i1 {ready}, ptr {d_ptr}");
+                Ok(())
+            }
+            IntrinsicOp::AsyncWakeI32 | IntrinsicOp::AsyncWakeI64 => {
+                let (addr_v, _, _) = self.emit_operand(&args[0])?;
+                let (all_v, _, _) = self.emit_operand(&args[1])?;
+                let _ = writeln!(
+                    self.out,
+                    "  call void @__zil_async_wake_addr(ptr {addr_v}, i1 {all_v})"
+                );
+                Ok(())
+            }
+            IntrinsicOp::AsyncTaskScopeEpoch => {
+                let (tref_v, _, _) = self.emit_operand(&args[0])?;
+                let t = self.fresh();
+                let ep = self.fresh();
+                let _ = writeln!(self.out, "  {t} = load ptr, ptr {tref_v}");
+                let _ = writeln!(
+                    self.out,
+                    "  {ep} = call i32 @__zil_async_task_scope_epoch(ptr {t})"
+                );
+                let _ = writeln!(self.out, "  store i32 {ep}, ptr {d_ptr}");
                 Ok(())
             }
             IntrinsicOp::TaskScopeWait
@@ -640,7 +659,11 @@ run:\n\
             | IntrinsicOp::TaskWait
             | IntrinsicOp::TaskCancel
             | IntrinsicOp::SelectRace
-            | IntrinsicOp::AsyncBlocking => Err(BodyEmitError::new(
+            | IntrinsicOp::AsyncBlocking
+            | IntrinsicOp::AsyncSleepUntil
+            | IntrinsicOp::AsyncWaitI32
+            | IntrinsicOp::AsyncWaitI64
+            | IntrinsicOp::AsyncWaitTaskScope => Err(BodyEmitError::new(
                 "suspending structured async intrinsic reached direct-ABI emitter",
             )),
             IntrinsicOp::ScopeArenaNew { .. }

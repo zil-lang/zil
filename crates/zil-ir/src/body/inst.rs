@@ -391,6 +391,20 @@ pub enum IntrinsicOp {
     TaskTryReserve,
     /// Consume one-shot `AsyncTaskReservation` to start a task in its bound `AsyncTaskScope` (`spec/async.md §4.5`).
     TaskReserveStart,
+    /// Suspend cooperatively on the runtime timer min-heap until monotonic `deadline_ns: u64`.
+    AsyncSleepUntil,
+    /// Park the current task on `AtomicI32^` iff `*atom == expected`, waking on `AsyncWakeI32` or cancellation.
+    AsyncWaitI32,
+    /// Wake one (`all == false`) or all (`all == true`) tasks parked on `AtomicI32^` (non-suspending, `Drop`-safe).
+    AsyncWakeI32,
+    /// Park the current task on `AtomicI64^` iff `*atom == expected`, waking on `AsyncWakeI64` or cancellation.
+    AsyncWaitI64,
+    /// Wake one (`all == false`) or all (`all == true`) tasks parked on `AtomicI64^` (non-suspending, `Drop`-safe).
+    AsyncWakeI64,
+    /// Snapshot the atomic completion epoch of `Task<@s, T>^`'s owning task scope (non-suspending).
+    AsyncTaskScopeEpoch,
+    /// Park the current task on `Task<@s, T>^`'s owning scope iff `done_epoch == expected_epoch`.
+    AsyncWaitTaskScope,
 }
 
 /// Explicit atomic memory ordering (`MemoryOrder`).

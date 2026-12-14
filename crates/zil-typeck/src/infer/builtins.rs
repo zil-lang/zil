@@ -944,6 +944,13 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             "yield_now" => IntrinsicOp::YieldNow,
             "is_cancelled" => IntrinsicOp::AsyncIsCancelled,
             "blocking" => IntrinsicOp::AsyncBlocking,
+            "async_sleep_until" => IntrinsicOp::AsyncSleepUntil,
+            "async_wait_i32" => IntrinsicOp::AsyncWaitI32,
+            "async_wake_i32" => IntrinsicOp::AsyncWakeI32,
+            "async_wait_i64" => IntrinsicOp::AsyncWaitI64,
+            "async_wake_i64" => IntrinsicOp::AsyncWakeI64,
+            "task_scope_epoch" => IntrinsicOp::AsyncTaskScopeEpoch,
+            "async_wait_task_scope" => IntrinsicOp::AsyncWaitTaskScope,
             "c_with_callback" => IntrinsicOp::ScopedCallback,
             _ => return None,
         };
@@ -1019,6 +1026,164 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     );
                 }
                 (Vec::new(), unit_ty)
+            }
+            IntrinsicOp::AsyncSleepUntil => {
+                if self.defer_depth > 0 {
+                    self.error(
+                        diag::LOOP_CONTROL,
+                        span,
+                        "cannot suspend with `async_sleep_until` inside a `defer` block",
+                    );
+                }
+                let u64_ty = self.types.int(IntTy::U64);
+                (vec![u64_ty], unit_ty)
+            }
+            IntrinsicOp::AsyncWaitI32 => {
+                if self.defer_depth > 0 {
+                    self.error(
+                        diag::LOOP_CONTROL,
+                        span,
+                        "cannot suspend with `async_wait_i32` inside a `defer` block",
+                    );
+                }
+                let atom = self.types.intern(TyData::Opaque(OpaqueKind::SyncCell(
+                    zil_ir::body::SyncCellKind::I32,
+                )));
+                let atom_ref = self.types.intern(TyData::Ref {
+                    region: None,
+                    mutable: false,
+                    pointee: atom,
+                });
+                let i32_ty = self.types.int(IntTy::I32);
+                (vec![atom_ref, i32_ty], unit_ty)
+            }
+            IntrinsicOp::AsyncWakeI32 => {
+                let atom = self.types.intern(TyData::Opaque(OpaqueKind::SyncCell(
+                    zil_ir::body::SyncCellKind::I32,
+                )));
+                let atom_ref = self.types.intern(TyData::Ref {
+                    region: None,
+                    mutable: false,
+                    pointee: atom,
+                });
+                (vec![atom_ref, bool_ty], unit_ty)
+            }
+            IntrinsicOp::AsyncWaitI64 => {
+                if self.defer_depth > 0 {
+                    self.error(
+                        diag::LOOP_CONTROL,
+                        span,
+                        "cannot suspend with `async_wait_i64` inside a `defer` block",
+                    );
+                }
+                let atom = self.types.intern(TyData::Opaque(OpaqueKind::SyncCell(
+                    zil_ir::body::SyncCellKind::I64,
+                )));
+                let atom_ref = self.types.intern(TyData::Ref {
+                    region: None,
+                    mutable: false,
+                    pointee: atom,
+                });
+                (vec![atom_ref, i64_ty], unit_ty)
+            }
+            IntrinsicOp::AsyncWakeI64 => {
+                let atom = self.types.intern(TyData::Opaque(OpaqueKind::SyncCell(
+                    zil_ir::body::SyncCellKind::I64,
+                )));
+                let atom_ref = self.types.intern(TyData::Ref {
+                    region: None,
+                    mutable: false,
+                    pointee: atom,
+                });
+                (vec![atom_ref, bool_ty], unit_ty)
+            }
+            IntrinsicOp::AsyncTaskScopeEpoch => {
+                let [t_arg] = arguments else {
+                    self.error(
+                        diag::CALL_ARITY,
+                        span,
+                        format!(
+                            "`task_scope_epoch` expects 1 argument, found {}",
+                            arguments.len()
+                        ),
+                    );
+                    return Some(self.err_expr(span));
+                };
+                let t_expr = self.infer(&t_arg.value);
+                let t_ty = self.types.shallow(t_expr.ty);
+                let ok = matches!(
+                    self.types.data(t_ty),
+                    TyData::Ref { mutable: false, pointee, .. }
+                        if matches!(
+                            self.types.data(self.types.shallow(*pointee)),
+                            TyData::Opaque(OpaqueKind::AsyncTask { .. })
+                        )
+                );
+                if !ok {
+                    self.error(
+                        diag::TYPE_MISMATCH,
+                        t_arg.span,
+                        "`task_scope_epoch` expects `Task<@s, T>^`",
+                    );
+                    return Some(self.err_expr(span));
+                }
+                return Some(Expr {
+                    kind: ExprKind::Intrinsic {
+                        op: IntrinsicOp::AsyncTaskScopeEpoch,
+                        args: vec![t_expr],
+                    },
+                    ty: self.types.int(IntTy::I32),
+                    span,
+                });
+            }
+            IntrinsicOp::AsyncWaitTaskScope => {
+                if self.defer_depth > 0 {
+                    self.error(
+                        diag::LOOP_CONTROL,
+                        span,
+                        "cannot suspend with `async_wait_task_scope` inside a `defer` block",
+                    );
+                }
+                let [t_arg, ep_arg] = arguments else {
+                    self.error(
+                        diag::CALL_ARITY,
+                        span,
+                        format!(
+                            "`async_wait_task_scope` expects 2 arguments, found {}",
+                            arguments.len()
+                        ),
+                    );
+                    return Some(self.err_expr(span));
+                };
+                let t_expr = self.infer(&t_arg.value);
+                let t_ty = self.types.shallow(t_expr.ty);
+                let ok = matches!(
+                    self.types.data(t_ty),
+                    TyData::Ref { mutable: false, pointee, .. }
+                        if matches!(
+                            self.types.data(self.types.shallow(*pointee)),
+                            TyData::Opaque(OpaqueKind::AsyncTask { .. })
+                        )
+                );
+                if !ok {
+                    self.error(
+                        diag::TYPE_MISMATCH,
+                        t_arg.span,
+                        "`async_wait_task_scope` arg 0 expects `Task<@s, T>^`",
+                    );
+                    return Some(self.err_expr(span));
+                }
+                let i32_ty = self.types.int(IntTy::I32);
+                let ep_expr = self.infer_expected(&ep_arg.value, i32_ty);
+                self.unify(ep_expr.ty, i32_ty, ep_arg.span);
+                return Some(Expr {
+                    kind: ExprKind::Intrinsic {
+                        op: IntrinsicOp::AsyncWaitTaskScope,
+                        args: vec![t_expr, ep_expr],
+                    },
+                    ty: unit_ty,
+                    span,
+                });
             }
             IntrinsicOp::AsyncIsCancelled => (Vec::new(), self.types.bool()),
             IntrinsicOp::AsyncBlocking => {

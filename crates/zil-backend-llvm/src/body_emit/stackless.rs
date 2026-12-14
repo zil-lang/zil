@@ -50,6 +50,10 @@ fn is_stackless_suspend_intrinsic(op: IntrinsicOp) -> bool {
             | IntrinsicOp::TaskCancel
             | IntrinsicOp::SelectRace
             | IntrinsicOp::AsyncBlocking
+            | IntrinsicOp::AsyncSleepUntil
+            | IntrinsicOp::AsyncWaitI32
+            | IntrinsicOp::AsyncWaitI64
+            | IntrinsicOp::AsyncWaitTaskScope
     )
 }
 
@@ -217,11 +221,12 @@ pub(super) fn emit_stackless_function(
     let tys = &module.tys;
     let linkage = if cfg.internalize { "internal " } else { "" };
 
-    // Frame layout: `{ i32 state, ptr child_frame, ptr closure_env, <local_0>, ..., <local_{L-1}> }`.
-    let mut frame_fields = Vec::with_capacity(3 + func.body.locals.len());
+    // Frame layout: `{ i32 state, ptr child_frame, ptr closure_env, %__zil_wait_node wait_node, <local_0>, ..., <local_{L-1}> }`.
+    let mut frame_fields = Vec::with_capacity(4 + func.body.locals.len());
     frame_fields.push("i32".to_string());
     frame_fields.push("ptr".to_string());
     frame_fields.push("ptr".to_string());
+    frame_fields.push("%__zil_wait_node".to_string());
     for local in &func.body.locals {
         frame_fields.push(llvm_storage_ty(tys, local.ty)?);
     }
@@ -272,10 +277,16 @@ pub(super) fn emit_stackless_function(
         );
         out.push_str("  store ptr %__env, ptr %env_p\n");
     }
+    let _ = writeln!(
+        out,
+        "  %wn_p = getelementptr inbounds {frame_ty}, ptr %frame, i32 0, i32 3"
+    );
+    out.push_str("  %wn_hi_p = getelementptr inbounds %__zil_wait_node, ptr %wn_p, i32 0, i32 1\n");
+    out.push_str("  store i32 -1, ptr %wn_hi_p\n");
     for (i, &pt) in func.sig.params.iter().enumerate() {
         let lt = llvm_ty(tys, pt)?;
         if lt != "void" {
-            let field_idx = 3 + i;
+            let field_idx = 4 + i;
             let _ = writeln!(
                 out,
                 "  %l{i}_p = getelementptr inbounds {frame_ty}, ptr %frame, i32 0, i32 {field_idx}"
@@ -295,6 +306,11 @@ pub(super) fn emit_stackless_function(
     out.push_str("  %is_null = icmp eq ptr %__frame, null\n");
     out.push_str("  br i1 %is_null, label %done, label %do_free\n");
     out.push_str("do_free:\n");
+    let _ = writeln!(
+        out,
+        "  %wn_p = getelementptr inbounds {frame_ty}, ptr %__frame, i32 0, i32 3"
+    );
+    out.push_str("  call void @__zil_async_node_disarm(ptr %wn_p)\n");
     out.push_str("  call void @free(ptr %__frame)\n");
     out.push_str("  br label %done\n");
     out.push_str("done:\n");
@@ -331,6 +347,10 @@ pub(super) fn emit_stackless_function(
         out,
         "  %__ch_ptr = getelementptr inbounds {frame_ty}, ptr %__frame, i32 0, i32 1"
     );
+    let _ = writeln!(
+        out,
+        "  %__wn_ptr = getelementptr inbounds {frame_ty}, ptr %__frame, i32 0, i32 3"
+    );
     if func.body.closure.is_some() {
         let _ = writeln!(
             out,
@@ -339,7 +359,7 @@ pub(super) fn emit_stackless_function(
         out.push_str("  %__env = load ptr, ptr %__env_p\n");
     }
     for i in 0..func.body.locals.len() {
-        let field_idx = 3 + i;
+        let field_idx = 4 + i;
         let _ = writeln!(
             out,
             "  %l{i} = getelementptr inbounds {frame_ty}, ptr %__frame, i32 0, i32 {field_idx}"
@@ -435,6 +455,7 @@ impl<'a> FnEmitter<'a> {
                     );
                     let _ = writeln!(self.out, "__zil_yn_susp_{state_id}:");
                 }
+                self.out.push_str("  call void @__zil_async_yield_cur()\n");
                 let _ = writeln!(self.out, "  store i32 {state_id}, ptr %__st_ptr");
                 self.out.push_str("  ret i32 1\n");
                 let _ = writeln!(self.out, "__zil_resume_{state_id}:");
@@ -478,6 +499,22 @@ impl<'a> FnEmitter<'a> {
             }
             Callee::Intrinsic(IntrinsicOp::AsyncBlocking) => {
                 self.emit_stackless_blocking(state_id, args, dest, target, cancel)?;
+                Ok(true)
+            }
+            Callee::Intrinsic(IntrinsicOp::AsyncSleepUntil) => {
+                self.emit_stackless_sleep_until(state_id, args, target, cancel)?;
+                Ok(true)
+            }
+            Callee::Intrinsic(IntrinsicOp::AsyncWaitI32) => {
+                self.emit_stackless_wait_int(state_id, args, target, cancel, false)?;
+                Ok(true)
+            }
+            Callee::Intrinsic(IntrinsicOp::AsyncWaitI64) => {
+                self.emit_stackless_wait_int(state_id, args, target, cancel, true)?;
+                Ok(true)
+            }
+            Callee::Intrinsic(IntrinsicOp::AsyncWaitTaskScope) => {
+                self.emit_stackless_wait_task_scope(state_id, args, target, cancel)?;
                 Ok(true)
             }
             Callee::Direct(fid)
@@ -655,7 +692,7 @@ impl<'a> FnEmitter<'a> {
         let done = self.fresh();
         let _ = writeln!(
             self.out,
-            "  {done} = call i1 @__zil_async_scope_poll_drain(ptr {rsc})"
+            "  {done} = call i1 @__zil_async_scope_poll_drain(ptr {rsc}, ptr %__wn_ptr)"
         );
         let _ = writeln!(
             self.out,
@@ -724,7 +761,7 @@ impl<'a> FnEmitter<'a> {
         let is_run = self.fresh();
         let _ = writeln!(
             self.out,
-            "  {st} = call i32 @__zil_async_task_step(ptr {t})"
+            "  {st} = call i32 @__zil_async_task_step(ptr {t}, ptr %__wn_ptr)"
         );
         let _ = writeln!(self.out, "  {is_run} = icmp eq i32 {st}, 0");
         let _ = writeln!(
@@ -832,7 +869,7 @@ impl<'a> FnEmitter<'a> {
         let _ = writeln!(self.out, "  {t} = load ptr, ptr %__ch_ptr");
         let _ = writeln!(
             self.out,
-            "  {st} = call i32 @__zil_async_task_step(ptr {t})"
+            "  {st} = call i32 @__zil_async_task_step(ptr {t}, ptr %__wn_ptr)"
         );
         let _ = writeln!(self.out, "  {is_run} = icmp eq i32 {st}, 0");
         let _ = writeln!(
@@ -1745,7 +1782,7 @@ entry:\n\
         let _ = writeln!(self.out, "  {rb} = load ptr, ptr %__ch_ptr");
         let _ = writeln!(
             self.out,
-            "  {ready} = call i1 @__zil_async_blocking_poll(ptr {rb})"
+            "  {ready} = call i1 @__zil_async_blocking_poll(ptr {rb}, ptr %__wn_ptr)"
         );
         let _ = writeln!(
             self.out,
@@ -1795,6 +1832,194 @@ entry:\n\
             "  call void @__zil_async_blocking_finish(ptr {rb}, i1 false)"
         );
         let _ = writeln!(self.out, "  br label %bb{}", target.0);
+        Ok(())
+    }
+
+    fn emit_stackless_sleep_until(
+        &mut self,
+        state_id: u32,
+        args: &[Operand],
+        target: BlockId,
+        cancel: Option<BlockId>,
+    ) -> Result<(), BodyEmitError> {
+        if args.len() != 1 {
+            return Err(BodyEmitError::new(
+                "AsyncSleepUntil expects 1 deadline argument",
+            ));
+        }
+        let (dl_v, _, _) = self.emit_operand(&args[0])?;
+        let cancel_arg = if cancel.is_some() {
+            "%__cancel_ptr"
+        } else {
+            "null"
+        };
+        let dl_p = self.fresh();
+        let r0 = self.fresh();
+        let _ = writeln!(
+            self.out,
+            "  {dl_p} = getelementptr inbounds %__zil_wait_node, ptr %__wn_ptr, i32 0, i32 9"
+        );
+        let _ = writeln!(self.out, "  store i64 {dl_v}, ptr {dl_p}");
+        let _ = writeln!(
+            self.out,
+            "  {r0} = call i32 @__zil_async_sleep_arm(ptr %__wn_ptr, i64 {dl_v}, ptr {cancel_arg})"
+        );
+        let _ = writeln!(
+            self.out,
+            "  switch i32 {r0}, label %__zil_slp_canc_{state_id} [ i32 0, label %bb{} i32 1, label %__zil_slp_pend_{state_id} ]",
+            target.0
+        );
+        let _ = writeln!(self.out, "__zil_slp_pend_{state_id}:");
+        let _ = writeln!(self.out, "  store i32 {state_id}, ptr %__st_ptr");
+        self.out.push_str("  ret i32 1\n");
+
+        let _ = writeln!(self.out, "__zil_resume_{state_id}:");
+        let r_dl_p = self.fresh();
+        let r_dl = self.fresh();
+        let r1 = self.fresh();
+        let _ = writeln!(
+            self.out,
+            "  {r_dl_p} = getelementptr inbounds %__zil_wait_node, ptr %__wn_ptr, i32 0, i32 9"
+        );
+        let _ = writeln!(self.out, "  {r_dl} = load i64, ptr {r_dl_p}");
+        let _ = writeln!(
+            self.out,
+            "  {r1} = call i32 @__zil_async_sleep_poll(ptr %__wn_ptr, i64 {r_dl}, ptr {cancel_arg})"
+        );
+        let _ = writeln!(
+            self.out,
+            "  switch i32 {r1}, label %__zil_slp_canc_{state_id} [ i32 0, label %bb{} i32 1, label %__zil_slp_rpend_{state_id} ]",
+            target.0
+        );
+        let _ = writeln!(self.out, "__zil_slp_rpend_{state_id}:");
+        self.out.push_str("  ret i32 1\n");
+
+        let _ = writeln!(self.out, "__zil_slp_canc_{state_id}:");
+        self.emit_stackless_cancel_jump(cancel);
+        Ok(())
+    }
+
+    fn emit_stackless_wait_int(
+        &mut self,
+        state_id: u32,
+        args: &[Operand],
+        target: BlockId,
+        cancel: Option<BlockId>,
+        is_i64: bool,
+    ) -> Result<(), BodyEmitError> {
+        if args.len() != 2 {
+            return Err(BodyEmitError::new(
+                "AsyncWait expects (atomic_ref, expected)",
+            ));
+        }
+        let (addr_v, _, _) = self.emit_operand(&args[0])?;
+        let (exp_v, _, _) = self.emit_operand(&args[1])?;
+        let cancel_arg = if cancel.is_some() {
+            "%__cancel_ptr"
+        } else {
+            "null"
+        };
+        let (helper, ty) = if is_i64 {
+            ("@__zil_async_park_i64", "i64")
+        } else {
+            ("@__zil_async_park_i32", "i32")
+        };
+        let r0 = self.fresh();
+        let _ = writeln!(
+            self.out,
+            "  {r0} = call i32 {helper}(ptr %__wn_ptr, ptr {addr_v}, {ty} {exp_v}, ptr {cancel_arg})"
+        );
+        let _ = writeln!(
+            self.out,
+            "  switch i32 {r0}, label %__zil_wi_canc_{state_id} [ i32 0, label %bb{} i32 1, label %__zil_wi_pend_{state_id} ]",
+            target.0
+        );
+        let _ = writeln!(self.out, "__zil_wi_pend_{state_id}:");
+        let _ = writeln!(self.out, "  store i32 {state_id}, ptr %__st_ptr");
+        self.out.push_str("  ret i32 1\n");
+
+        let _ = writeln!(self.out, "__zil_resume_{state_id}:");
+        self.out
+            .push_str("  call void @__zil_async_node_disarm(ptr %__wn_ptr)\n");
+        if let Some(cbb) = cancel {
+            let c1 = self.fresh();
+            let is_c1 = self.fresh();
+            let _ = writeln!(
+                self.out,
+                "  {c1} = load atomic i32, ptr %__cancel_ptr acquire, align 4"
+            );
+            let _ = writeln!(self.out, "  {is_c1} = icmp ne i32 {c1}, 0");
+            let _ = writeln!(
+                self.out,
+                "  br i1 {is_c1}, label %bb{}, label %bb{}",
+                cbb.0, target.0
+            );
+        } else {
+            let _ = writeln!(self.out, "  br label %bb{}", target.0);
+        }
+
+        let _ = writeln!(self.out, "__zil_wi_canc_{state_id}:");
+        self.emit_stackless_cancel_jump(cancel);
+        Ok(())
+    }
+
+    fn emit_stackless_wait_task_scope(
+        &mut self,
+        state_id: u32,
+        args: &[Operand],
+        target: BlockId,
+        cancel: Option<BlockId>,
+    ) -> Result<(), BodyEmitError> {
+        if args.len() != 2 {
+            return Err(BodyEmitError::new(
+                "AsyncWaitTaskScope expects (task_ref, expected_epoch)",
+            ));
+        }
+        let (tref_v, _, _) = self.emit_operand(&args[0])?;
+        let (ep_v, _, _) = self.emit_operand(&args[1])?;
+        let t = self.fresh();
+        let _ = writeln!(self.out, "  {t} = load ptr, ptr {tref_v}");
+        let cancel_arg = if cancel.is_some() {
+            "%__cancel_ptr"
+        } else {
+            "null"
+        };
+        let r0 = self.fresh();
+        let _ = writeln!(
+            self.out,
+            "  {r0} = call i32 @__zil_async_task_wait_scope(ptr {t}, i32 {ep_v}, ptr %__wn_ptr, ptr {cancel_arg})"
+        );
+        let _ = writeln!(
+            self.out,
+            "  switch i32 {r0}, label %__zil_wts_canc_{state_id} [ i32 0, label %bb{} i32 1, label %__zil_wts_pend_{state_id} ]",
+            target.0
+        );
+        let _ = writeln!(self.out, "__zil_wts_pend_{state_id}:");
+        let _ = writeln!(self.out, "  store i32 {state_id}, ptr %__st_ptr");
+        self.out.push_str("  ret i32 1\n");
+
+        let _ = writeln!(self.out, "__zil_resume_{state_id}:");
+        self.out
+            .push_str("  call void @__zil_async_node_disarm(ptr %__wn_ptr)\n");
+        if let Some(cbb) = cancel {
+            let c1 = self.fresh();
+            let is_c1 = self.fresh();
+            let _ = writeln!(
+                self.out,
+                "  {c1} = load atomic i32, ptr %__cancel_ptr acquire, align 4"
+            );
+            let _ = writeln!(self.out, "  {is_c1} = icmp ne i32 {c1}, 0");
+            let _ = writeln!(
+                self.out,
+                "  br i1 {is_c1}, label %bb{}, label %bb{}",
+                cbb.0, target.0
+            );
+        } else {
+            let _ = writeln!(self.out, "  br label %bb{}", target.0);
+        }
+
+        let _ = writeln!(self.out, "__zil_wts_canc_{state_id}:");
+        self.emit_stackless_cancel_jump(cancel);
         Ok(())
     }
 }

@@ -1,0 +1,172 @@
+//! Optional bounded `TaskGroup` (`task.Group`) & one-shot reservation helpers
+//! (`spec/async.md §4.5–§4.6, §10.2`).
+//!
+//! Emitted ONLY when `uses_bounded_async == true` so ordinary host builds pay
+//! zero code-size or field-layout overhead.
+//!
+//! Layout `%__zil_async_group = { i64 cap, i64 avail, i64 reserved, i64 active, i64 pending }`.
+//! Bounded fields on `%__zil_async_task`: `16: ptr group`, `17: i32 group_released`.
+
+use std::fmt::Write as _;
+
+pub(super) fn emit_decls(out: &mut String) {
+    out.push_str("declare ptr @__zil_async_group_new(i64)\n");
+    out.push_str("declare void @__zil_async_group_drop(ptr)\n");
+    out.push_str("declare i64 @__zil_async_group_capacity(ptr)\n");
+    out.push_str("declare i64 @__zil_async_group_available(ptr)\n");
+    out.push_str("declare ptr @__zil_async_group_try_reserve(ptr)\n");
+    out.push_str("declare void @__zil_async_reservation_drop(ptr)\n");
+    out.push_str(
+        "declare ptr @__zil_async_task_spawn_reserved(ptr, ptr, i32, ptr, ptr, ptr, ptr, ptr)\n",
+    );
+    out.push_str("declare void @__zil_async_task_release_group(ptr)\n");
+}
+
+pub(super) fn emit_defs(out: &mut String, linkage: &str) {
+    let _ = write!(
+        out,
+        "\ndefine {linkage}ptr @__zil_async_group_new(i64 %cap) {{\n\
+entry:\n\
+  %is_pos = icmp sgt i64 %cap, 0\n\
+  %eff = select i1 %is_pos, i64 %cap, i64 0\n\
+  %sz_p = getelementptr %__zil_async_group, ptr null, i32 1\n\
+  %sz = ptrtoint ptr %sz_p to i64\n\
+  %g = call ptr @calloc(i64 1, i64 %sz)\n\
+  %oom = icmp eq ptr %g, null\n\
+  br i1 %oom, label %fail, label %ok\n\
+fail:\n\
+  call void @abort()\n\
+  unreachable\n\
+ok:\n\
+  %cap_p = getelementptr inbounds %__zil_async_group, ptr %g, i32 0, i32 0\n\
+  %av_p = getelementptr inbounds %__zil_async_group, ptr %g, i32 0, i32 1\n\
+  store i64 %eff, ptr %cap_p\n\
+  store atomic i64 %eff, ptr %av_p release, align 8\n\
+  ret ptr %g\n\
+}}\n\
+define {linkage}void @__zil_async_group_drop(ptr %g) {{\n\
+entry:\n\
+  %is_null = icmp eq ptr %g, null\n\
+  br i1 %is_null, label %done, label %do_free\n\
+do_free:\n\
+  call void @free(ptr %g)\n\
+  br label %done\n\
+done:\n\
+  ret void\n\
+}}\n\
+define {linkage}i64 @__zil_async_group_capacity(ptr %g) {{\n\
+entry:\n\
+  %is_null = icmp eq ptr %g, null\n\
+  br i1 %is_null, label %zero, label %load_cap\n\
+zero:\n\
+  ret i64 0\n\
+load_cap:\n\
+  %cap_p = getelementptr inbounds %__zil_async_group, ptr %g, i32 0, i32 0\n\
+  %cap = load i64, ptr %cap_p\n\
+  ret i64 %cap\n\
+}}\n\
+define {linkage}i64 @__zil_async_group_available(ptr %g) {{\n\
+entry:\n\
+  %is_null = icmp eq ptr %g, null\n\
+  br i1 %is_null, label %zero, label %load_av\n\
+zero:\n\
+  ret i64 0\n\
+load_av:\n\
+  %av_p = getelementptr inbounds %__zil_async_group, ptr %g, i32 0, i32 1\n\
+  %av = load atomic i64, ptr %av_p acquire, align 8\n\
+  ret i64 %av\n\
+}}\n\
+define {linkage}ptr @__zil_async_group_try_reserve(ptr %g) {{\n\
+entry:\n\
+  %is_null = icmp eq ptr %g, null\n\
+  br i1 %is_null, label %host_unbounded, label %try_loop\n\
+host_unbounded:\n\
+  %sent = inttoptr i64 1 to ptr\n\
+  ret ptr %sent\n\
+try_loop:\n\
+  %av_p = getelementptr inbounds %__zil_async_group, ptr %g, i32 0, i32 1\n\
+  %cur = load atomic i64, ptr %av_p acquire, align 8\n\
+  %empty = icmp sle i64 %cur, 0\n\
+  br i1 %empty, label %full, label %cas\n\
+cas:\n\
+  %next = sub i64 %cur, 1\n\
+  %res = cmpxchg ptr %av_p, i64 %cur, i64 %next acq_rel acquire\n\
+  %ok = extractvalue {{ i64, i1 }} %res, 1\n\
+  br i1 %ok, label %acquired, label %try_loop\n\
+acquired:\n\
+  %rs_p = getelementptr inbounds %__zil_async_group, ptr %g, i32 0, i32 2\n\
+  %__r1 = atomicrmw add ptr %rs_p, i64 1 release, align 8\n\
+  ret ptr %g\n\
+full:\n\
+  ret ptr null\n\
+}}\n\
+define {linkage}void @__zil_async_reservation_drop(ptr %res) {{\n\
+entry:\n\
+  %ri = ptrtoint ptr %res to i64\n\
+  %skip = icmp ule i64 %ri, 1\n\
+  br i1 %skip, label %done, label %release_slot\n\
+release_slot:\n\
+  %rs_p = getelementptr inbounds %__zil_async_group, ptr %res, i32 0, i32 2\n\
+  %av_p = getelementptr inbounds %__zil_async_group, ptr %res, i32 0, i32 1\n\
+  %__r1 = atomicrmw sub ptr %rs_p, i64 1 acq_rel, align 8\n\
+  %__r2 = atomicrmw add ptr %av_p, i64 1 release, align 8\n\
+  br label %done\n\
+done:\n\
+  ret void\n\
+}}\n\
+define internal void @__zil_async_task_mark_pending(ptr %task) {{\n\
+entry:\n\
+  %grp_p = getelementptr inbounds %__zil_async_task, ptr %task, i32 0, i32 16\n\
+  %grp = load ptr, ptr %grp_p\n\
+  %is_null = icmp eq ptr %grp, null\n\
+  br i1 %is_null, label %done, label %shift\n\
+shift:\n\
+  %ac_p = getelementptr inbounds %__zil_async_group, ptr %grp, i32 0, i32 3\n\
+  %pd_p = getelementptr inbounds %__zil_async_group, ptr %grp, i32 0, i32 4\n\
+  %__a = atomicrmw sub ptr %ac_p, i64 1 acq_rel, align 8\n\
+  %__p = atomicrmw add ptr %pd_p, i64 1 release, align 8\n\
+  br label %done\n\
+done:\n\
+  ret void\n\
+}}\n\
+define {linkage}void @__zil_async_task_release_group(ptr %task) {{\n\
+entry:\n\
+  %is_null = icmp eq ptr %task, null\n\
+  br i1 %is_null, label %done, label %load_g\n\
+load_g:\n\
+  %grp_p = getelementptr inbounds %__zil_async_task, ptr %task, i32 0, i32 16\n\
+  %grp = load ptr, ptr %grp_p\n\
+  %no_g = icmp eq ptr %grp, null\n\
+  br i1 %no_g, label %done, label %once\n\
+once:\n\
+  %rel_p = getelementptr inbounds %__zil_async_task, ptr %task, i32 0, i32 17\n\
+  %cas = cmpxchg ptr %rel_p, i32 0, i32 1 acq_rel acquire\n\
+  %won = extractvalue {{ i32, i1 }} %cas, 1\n\
+  br i1 %won, label %ret_slot, label %done\n\
+ret_slot:\n\
+  %pd_p = getelementptr inbounds %__zil_async_group, ptr %grp, i32 0, i32 4\n\
+  %av_p = getelementptr inbounds %__zil_async_group, ptr %grp, i32 0, i32 1\n\
+  %__p = atomicrmw sub ptr %pd_p, i64 1 acq_rel, align 8\n\
+  %__a = atomicrmw add ptr %av_p, i64 1 release, align 8\n\
+  br label %done\n\
+done:\n\
+  ret void\n\
+}}\n\
+define {linkage}ptr @__zil_async_task_spawn_reserved(ptr %scope, ptr %res, i32 %pinned, ptr %frame, ptr %poll_fn, ptr %drop_fn, ptr %res_ptr, ptr %res_drop_fn) {{\n\
+entry:\n\
+  %ri = ptrtoint ptr %res to i64\n\
+  %is_grp = icmp ugt i64 %ri, 1\n\
+  br i1 %is_grp, label %bounded, label %unbounded\n\
+bounded:\n\
+  %rs_p = getelementptr inbounds %__zil_async_group, ptr %res, i32 0, i32 2\n\
+  %ac_p = getelementptr inbounds %__zil_async_group, ptr %res, i32 0, i32 3\n\
+  %__r = atomicrmw sub ptr %rs_p, i64 1 acq_rel, align 8\n\
+  %__a = atomicrmw add ptr %ac_p, i64 1 release, align 8\n\
+  %tb = call ptr @__zil_async_task_spawn_impl(ptr %scope, ptr %res, i32 %pinned, ptr %frame, ptr %poll_fn, ptr %drop_fn, ptr %res_ptr, ptr %res_drop_fn)\n\
+  ret ptr %tb\n\
+unbounded:\n\
+  %tu = call ptr @__zil_async_task_spawn_impl(ptr %scope, ptr null, i32 %pinned, ptr %frame, ptr %poll_fn, ptr %drop_fn, ptr %res_ptr, ptr %res_drop_fn)\n\
+  ret ptr %tu\n\
+}}\n"
+    );
+}
