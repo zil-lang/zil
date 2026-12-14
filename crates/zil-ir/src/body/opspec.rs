@@ -327,7 +327,9 @@ impl InstructionKind {
             | InstructionKind::ScopeEnter(_)
             | InstructionKind::ScopeExit { .. }
             | InstructionKind::UnsafeEnter
-            | InstructionKind::UnsafeExit => {}
+            | InstructionKind::UnsafeExit
+            | InstructionKind::SyncEnter
+            | InstructionKind::SyncExit => {}
         }
         out
     }
@@ -345,7 +347,9 @@ impl InstructionKind {
             InstructionKind::ScopeEnter(_)
             | InstructionKind::ScopeExit { .. }
             | InstructionKind::UnsafeEnter
-            | InstructionKind::UnsafeExit => EffectSet::EMPTY.with(Effect::Scope),
+            | InstructionKind::UnsafeExit
+            | InstructionKind::SyncEnter
+            | InstructionKind::SyncExit => EffectSet::EMPTY.with(Effect::Scope),
             InstructionKind::RegisterDefer { .. } => EffectSet::EMPTY.with(Effect::Scope),
         };
         self.accesses()
@@ -439,8 +443,11 @@ impl Terminator {
         let base = match self {
             Terminator::Call { callee, cancel, .. } => {
                 let mut e = EffectSet::EMPTY.with(Effect::Call);
-                if let Callee::Intrinsic(_) = callee {
+                if let Callee::Intrinsic(op) = callee {
                     e = e.with(Effect::Protocol);
+                    if matches!(op, IntrinsicOp::YieldNow) {
+                        e = e.with(Effect::Suspend);
+                    }
                 }
                 if cancel.is_some() {
                     e = e.with(Effect::Suspend);
@@ -1133,7 +1140,9 @@ pub fn check_instruction(
         InstructionKind::ScopeEnter(_)
         | InstructionKind::ScopeExit { .. }
         | InstructionKind::UnsafeEnter
-        | InstructionKind::UnsafeExit => Ok(()),
+        | InstructionKind::UnsafeExit
+        | InstructionKind::SyncEnter
+        | InstructionKind::SyncExit => Ok(()),
         InstructionKind::RegisterDefer { closure, .. } => {
             let ty = operand_ty(closure, cx)?;
             if let TyKind::Closure { .. } = cx.body.tys.kind(ty) {
@@ -2826,6 +2835,12 @@ fn intrinsic_sig(
             }
             Ok((vec![*cell_ref_ty, *val_ty], inner))
         }
+        IntrinsicOp::YieldNow => {
+            if !found.is_empty() {
+                return Err(bad("async.yield_now takes no arguments"));
+            }
+            Ok((Vec::new(), cx.lookup(TyKind::Unit)?))
+        }
     }
 }
 
@@ -2914,6 +2929,7 @@ pub const fn intrinsic_name(op: IntrinsicOp) -> &'static str {
         IntrinsicOp::CellGet => "cell.get",
         IntrinsicOp::CellSet => "cell.set",
         IntrinsicOp::CellReplace => "cell.replace",
+        IntrinsicOp::YieldNow => "async.yield_now",
     }
 }
 

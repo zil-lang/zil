@@ -349,6 +349,8 @@ impl LoanTable {
                     | InstructionKind::ScopeExit { .. }
                     | InstructionKind::UnsafeEnter
                     | InstructionKind::UnsafeExit
+                    | InstructionKind::SyncEnter
+                    | InstructionKind::SyncExit
                     | InstructionKind::RegisterDefer { .. } => continue,
                 };
                 let (place, kind) = match value {
@@ -721,6 +723,8 @@ fn instruction_back(live: &mut BitSet, kind: &InstructionKind) {
         | InstructionKind::ScopeExit { .. }
         | InstructionKind::UnsafeEnter
         | InstructionKind::UnsafeExit
+        | InstructionKind::SyncEnter
+        | InstructionKind::SyncExit
         | InstructionKind::RegisterDefer { .. } => {}
     }
     for a in kind.accesses().iter().rev() {
@@ -745,6 +749,8 @@ fn instruction_back_gen_kill(uses: &mut BitSet, kill: &mut BitSet, kind: &Instru
         | InstructionKind::ScopeExit { .. }
         | InstructionKind::UnsafeEnter
         | InstructionKind::UnsafeExit
+        | InstructionKind::SyncEnter
+        | InstructionKind::SyncExit
         | InstructionKind::RegisterDefer { .. } => {}
     }
     for a in kind.accesses().iter().rev() {

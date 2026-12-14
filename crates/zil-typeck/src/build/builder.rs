@@ -275,6 +275,9 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     FrameCleanup::UnsafeExit => {
                         self.push(InstructionKind::UnsafeExit, span);
                     }
+                    FrameCleanup::SyncExit => {
+                        self.push(InstructionKind::SyncExit, span);
+                    }
                     FrameCleanup::MergeRollback { .. } => {}
                     FrameCleanup::ForClose {
                         iter_local,
@@ -331,6 +334,9 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     }
                     FrameCleanup::UnsafeExit => {
                         self.push(InstructionKind::UnsafeExit, span);
+                    }
+                    FrameCleanup::SyncExit => {
+                        self.push(InstructionKind::SyncExit, span);
                     }
                     FrameCleanup::MergeRollback {
                         target,
@@ -958,6 +964,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | ExprKind::PtrCast { .. }
             | ExprKind::PtrAdd { .. }
             | ExprKind::UnsafeBlock(_)
+            | ExprKind::SyncBlock(_)
             | ExprKind::SliceBorrow { .. }
             | ExprKind::Len(_)
             | ExprKind::Give(_)
@@ -1355,6 +1362,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | ExprKind::Match { .. }
             | ExprKind::Block(_)
             | ExprKind::UnsafeBlock(_)
+            | ExprKind::SyncBlock(_)
             | ExprKind::Loop(_)
             | ExprKind::While { .. }
             | ExprKind::Break

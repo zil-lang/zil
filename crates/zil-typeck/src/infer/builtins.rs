@@ -1013,6 +1013,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             "task_create" | "task_create_owned" => IntrinsicOp::TaskCreate,
             "task_valid" => IntrinsicOp::TaskValid,
             "task_yield" => IntrinsicOp::TaskYield,
+            "yield_now" => IntrinsicOp::YieldNow,
             "task_poll" => IntrinsicOp::TaskPoll,
             "task_request_cancel" => IntrinsicOp::TaskRequestCancel,
             "task_poll_close" => IntrinsicOp::TaskPollClose,
@@ -1355,6 +1356,16 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         diag::LOOP_CONTROL,
                         span,
                         "cannot suspend with `task_yield` inside a `defer` block",
+                    );
+                }
+                (Vec::new(), unit_ty)
+            }
+            IntrinsicOp::YieldNow => {
+                if self.defer_depth > 0 {
+                    self.error(
+                        diag::LOOP_CONTROL,
+                        span,
+                        "cannot suspend with `yield_now` inside a `defer` block",
                     );
                 }
                 (Vec::new(), unit_ty)

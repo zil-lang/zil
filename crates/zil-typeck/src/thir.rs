@@ -218,6 +218,8 @@ pub enum ExprKind {
     },
     /// `unsafe { ... }` block emitted with balanced `UnsafeEnter`/`UnsafeExit` instructions.
     UnsafeBlock(Box<Expr>),
+    /// `sync { ... }` non-suspending block emitted with balanced `SyncEnter`/`SyncExit` instructions (`zil_async.md §3.2`).
+    SyncBlock(Box<Expr>),
     /// `&place[start..end]` / `&mut place[start..end]`.
     SliceBorrow {
         mutable: bool,
@@ -398,6 +400,7 @@ pub fn is_place(kind: &ExprKind) -> bool {
         | ExprKind::PtrCast { .. }
         | ExprKind::PtrAdd { .. }
         | ExprKind::UnsafeBlock(_)
+        | ExprKind::SyncBlock(_)
         | ExprKind::SliceBorrow { .. }
         | ExprKind::Len(_)
         | ExprKind::Give(_)

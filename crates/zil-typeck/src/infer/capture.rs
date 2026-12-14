@@ -122,6 +122,7 @@ pub(super) fn capture_place_field(expr: &Expr) -> Option<(u32, Option<u32>)> {
             | ExprKind::PtrCast { .. }
             | ExprKind::PtrAdd { .. }
             | ExprKind::UnsafeBlock(_)
+            | ExprKind::SyncBlock(_)
             | ExprKind::SliceBorrow { .. }
             | ExprKind::Deref(_)
             | ExprKind::ScopeDeref { .. }
@@ -204,6 +205,7 @@ pub(super) fn direct_capture_assign_target(expr: &Expr) -> Option<(u32, Option<u
             | ExprKind::PtrCast { .. }
             | ExprKind::PtrAdd { .. }
             | ExprKind::UnsafeBlock(_)
+            | ExprKind::SyncBlock(_)
             | ExprKind::SliceBorrow { .. }
             | ExprKind::Deref(_)
             | ExprKind::ScopeDeref { .. }
@@ -275,6 +277,7 @@ pub(super) fn direct_capture_assign_target(expr: &Expr) -> Option<(u32, Option<u
             | ExprKind::PtrCast { .. }
             | ExprKind::PtrAdd { .. }
             | ExprKind::UnsafeBlock(_)
+            | ExprKind::SyncBlock(_)
             | ExprKind::SliceBorrow { .. }
             | ExprKind::Deref(_)
             | ExprKind::ScopeDeref { .. }
@@ -342,6 +345,7 @@ pub(super) fn direct_capture_assign_target(expr: &Expr) -> Option<(u32, Option<u
         | ExprKind::PtrCast { .. }
         | ExprKind::PtrAdd { .. }
         | ExprKind::UnsafeBlock(_)
+        | ExprKind::SyncBlock(_)
         | ExprKind::SliceBorrow { .. }
         | ExprKind::Deref(_)
         | ExprKind::ScopeDeref { .. }
@@ -521,6 +525,7 @@ pub(super) fn analyze_capture_moves(
             | ExprKind::PtrCast { .. }
             | ExprKind::PtrAdd { .. }
             | ExprKind::UnsafeBlock(_)
+            | ExprKind::SyncBlock(_)
             | ExprKind::SliceBorrow { .. }
             | ExprKind::ScopeArenaNew { .. }
             | ExprKind::ScopeArenaReset { .. }
@@ -648,7 +653,8 @@ pub(super) fn analyze_capture_moves(
             | ExprKind::Unary { operand: inner, .. }
             | ExprKind::Convert { operand: inner, .. }
             | ExprKind::PtrCast { operand: inner }
-            | ExprKind::UnsafeBlock(inner) => walk_expr(ctx, inner, state, res, break_uninit),
+            | ExprKind::UnsafeBlock(inner)
+            | ExprKind::SyncBlock(inner) => walk_expr(ctx, inner, state, res, break_uninit),
             ExprKind::Binary { lhs, rhs, .. }
             | ExprKind::PtrAdd {
                 ptr: lhs,

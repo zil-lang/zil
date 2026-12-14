@@ -1535,6 +1535,8 @@ fail:\n\
         }
     }
 
+    let stackless_suspends = compute_stackless_suspends(module, &closure_fn_by_def);
+
     let header_fp = zil_base::Fingerprint::of(header.as_bytes());
     let runtime_defs_fp = zil_base::Fingerprint::of(runtime_defs.as_bytes());
     let runtime_decls_fp = zil_base::Fingerprint::of(runtime_decls.as_bytes());
@@ -1563,5 +1565,6 @@ fail:\n\
         unit_fn_lists,
         closure_fn_by_def,
         drop_fn_by_adt,
+        stackless_suspends,
     })
 }

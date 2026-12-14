@@ -194,7 +194,9 @@ fn verify_sealed_thread_callable(
                     | InstructionKind::ScopeEnter(_)
                     | InstructionKind::ScopeExit { .. }
                     | InstructionKind::UnsafeEnter
-                    | InstructionKind::UnsafeExit => {}
+                    | InstructionKind::UnsafeExit
+                    | InstructionKind::SyncEnter
+                    | InstructionKind::SyncExit => {}
                 }
             }
             if let Terminator::Call { callee, .. } = &block.terminator {
@@ -290,7 +292,8 @@ fn verify_sealed_thread_callable(
                         | IntrinsicOp::CellNew
                         | IntrinsicOp::CellGet
                         | IntrinsicOp::CellSet
-                        | IntrinsicOp::CellReplace => {
+                        | IntrinsicOp::CellReplace
+                        | IntrinsicOp::YieldNow => {
                             return Err(fail(
                                 "ThreadCallable callback cannot invoke non-sealed runtime intrinsic",
                             ));
@@ -660,6 +663,8 @@ fn compute_task_ops_only_refs(body: &zil_ir::body::Body) -> Vec<bool> {
                 | InstructionKind::ScopeExit { .. }
                 | InstructionKind::UnsafeEnter
                 | InstructionKind::UnsafeExit
+                | InstructionKind::SyncEnter
+                | InstructionKind::SyncExit
                 | InstructionKind::RegisterDefer { .. } => {}
             }
         }
@@ -866,6 +871,8 @@ fn step_provenance_inst(
         | InstructionKind::ScopeExit { .. }
         | InstructionKind::UnsafeEnter
         | InstructionKind::UnsafeExit
+        | InstructionKind::SyncEnter
+        | InstructionKind::SyncExit
         | InstructionKind::RegisterDefer { .. } => {}
     }
 }

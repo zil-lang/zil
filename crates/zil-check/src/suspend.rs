@@ -294,7 +294,9 @@ pub(crate) fn check_suspend_effects(
                         | InstructionKind::ScopeEnter(_)
                         | InstructionKind::ScopeExit { .. }
                         | InstructionKind::UnsafeEnter
-                        | InstructionKind::UnsafeExit => {}
+                        | InstructionKind::UnsafeExit
+                        | InstructionKind::SyncEnter
+                        | InstructionKind::SyncExit => {}
                         InstructionKind::Assign { .. }
                         | InstructionKind::Replace { .. }
                         | InstructionKind::Swap { .. }

@@ -1876,6 +1876,7 @@ reject:\n\
             | IntrinsicOp::CellGet
             | IntrinsicOp::CellSet
             | IntrinsicOp::CellReplace
+            | IntrinsicOp::YieldNow
             | IntrinsicOp::PoolNew
             | IntrinsicOp::PoolPut
             | IntrinsicOp::PoolGet { .. }

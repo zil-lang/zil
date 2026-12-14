@@ -374,7 +374,9 @@ pub(super) fn eligible_noalias_params(module: &Module, func: &Function) -> Vec<b
                 | InstructionKind::StorageLive(_)
                 | InstructionKind::StorageDead(_)
                 | InstructionKind::ScopeEnter(_)
-                | InstructionKind::ScopeExit { .. } => {}
+                | InstructionKind::ScopeExit { .. }
+                | InstructionKind::SyncEnter
+                | InstructionKind::SyncExit => {}
             }
         }
         match &block.terminator {

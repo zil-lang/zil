@@ -650,6 +650,8 @@ impl Kernel<'_> {
             | InstructionKind::ScopeExit { .. }
             | InstructionKind::UnsafeEnter
             | InstructionKind::UnsafeExit
+            | InstructionKind::SyncEnter
+            | InstructionKind::SyncExit
             | InstructionKind::RegisterDefer { .. } => {}
         }
         flows

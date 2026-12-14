@@ -1259,6 +1259,8 @@ fn encode_inst(w: &mut Writer, i: &Instruction) {
             w.u8(11);
             encode_place(w, place);
         }
+        InstructionKind::SyncEnter => w.u8(12),
+        InstructionKind::SyncExit => w.u8(13),
     }
     encode_span(w, i.span);
 }
@@ -1304,6 +1306,8 @@ fn decode_inst(r: &mut Reader<'_>) -> Result<Instruction, WireError> {
         11 => InstructionKind::Abandon {
             place: decode_place(r)?,
         },
+        12 => InstructionKind::SyncEnter,
+        13 => InstructionKind::SyncExit,
         t => return Err(WireError::InvalidTag("InstructionKind", t)),
     };
     let span = decode_span(r)?;
@@ -1422,6 +1426,7 @@ fn encode_intrinsic(w: &mut Writer, op: IntrinsicOp) {
         IntrinsicOp::CellGet => w.u8(64),
         IntrinsicOp::CellSet => w.u8(65),
         IntrinsicOp::CellReplace => w.u8(66),
+        IntrinsicOp::YieldNow => w.u8(67),
     }
 }
 fn encode_memory_order(w: &mut Writer, o: super::inst::MemoryOrder) {
@@ -1535,6 +1540,7 @@ fn decode_intrinsic(r: &mut Reader<'_>) -> Result<IntrinsicOp, WireError> {
         64 => Ok(IntrinsicOp::CellGet),
         65 => Ok(IntrinsicOp::CellSet),
         66 => Ok(IntrinsicOp::CellReplace),
+        67 => Ok(IntrinsicOp::YieldNow),
         t => Err(WireError::InvalidTag("IntrinsicOp", t)),
     }
 }
@@ -1842,6 +1848,7 @@ fn decode_function(r: &mut Reader<'_>) -> Result<Function, WireError> {
             write: r.bool()?,
             place: r.bool()?,
         }),
+        15 => Ok(StateContractClause::SyncOnly),
         t => Err(WireError::InvalidTag("StateContractClause", t)),
     })?;
     let param_count = r.u32()?;
@@ -2375,6 +2382,9 @@ fn encode_state_contract_clause(w: &mut Writer, c: &StateContractClause) {
             w.u32(scope_region);
             w.bool(write);
             w.bool(place);
+        }
+        StateContractClause::SyncOnly => {
+            w.u8(15);
         }
     }
 }

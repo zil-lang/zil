@@ -447,9 +447,10 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 self.unsupported("async select expressions", span);
                 self.err_expr(span)
             }
-            ast::ExprKind::SyncBlock { .. } => {
-                self.unsupported("sync blocks", span);
-                self.err_expr(span)
+            ast::ExprKind::SyncBlock { block } => {
+                let inner = self.block_value(block, None);
+                let ty = inner.ty;
+                mk(ExprKind::SyncBlock(Box::new(inner)), ty)
             }
             ast::ExprKind::Block { label, block } => {
                 if let Some(lbl) = label {
@@ -1025,9 +1026,17 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | ast::ExprKind::Slice { .. }
             | ast::ExprKind::Record { .. }
             | ast::ExprKind::Go { .. }
-            | ast::ExprKind::Select { .. }
-            | ast::ExprKind::SyncBlock { .. }
-            | ast::ExprKind::Block { .. }
+            | ast::ExprKind::Select { .. } => self.infer(expr),
+            ast::ExprKind::SyncBlock { block } => {
+                let inner = self.block_value(block, Some(expected));
+                let ty = inner.ty;
+                Expr {
+                    kind: ExprKind::SyncBlock(Box::new(inner)),
+                    ty,
+                    span: expr.span,
+                }
+            }
+            ast::ExprKind::Block { .. }
             | ast::ExprKind::Return(_)
             | ast::ExprKind::Break
             | ast::ExprKind::Continue

@@ -379,7 +379,10 @@ impl<'a> Kernel<'a> {
                 self.prune(state, live_after);
                 return Ok(());
             }
-            InstructionKind::UnsafeEnter | InstructionKind::UnsafeExit => {
+            InstructionKind::UnsafeEnter
+            | InstructionKind::UnsafeExit
+            | InstructionKind::SyncEnter
+            | InstructionKind::SyncExit => {
                 self.prune(state, self.live.after(at));
                 return Ok(());
             }
@@ -2348,6 +2351,7 @@ fn intrinsic_rule(op: zil_ir::body::IntrinsicOp) -> Result<(), &'static str> {
         | I::TaskCreate
         | I::TaskValid
         | I::TaskYield
+        | I::YieldNow
         | I::TaskPoll
         | I::TaskRequestCancel
         | I::TaskPollClose

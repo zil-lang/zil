@@ -622,7 +622,9 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 }
                 let operands: Vec<Operand> = args.iter().map(|a| self.operand(a)).collect();
                 let target = self.new_block(span);
-                let cancel = if *op == IntrinsicOp::TaskYield && !self.in_defer_unwind {
+                let cancel = if matches!(op, IntrinsicOp::TaskYield | IntrinsicOp::YieldNow)
+                    && !self.in_defer_unwind
+                {
                     Some(self.build_cancel_block(span))
                 } else {
                     None
@@ -968,6 +970,15 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 self.push(InstructionKind::UnsafeEnter, span);
                 if let Some(f) = self.frames.last_mut() {
                     f.cleanups.push(FrameCleanup::UnsafeExit);
+                }
+                self.into(dest, inner);
+                self.exit_frame(span);
+            }
+            ExprKind::SyncBlock(inner) => {
+                self.enter_frame();
+                self.push(InstructionKind::SyncEnter, span);
+                if let Some(f) = self.frames.last_mut() {
+                    f.cleanups.push(FrameCleanup::SyncExit);
                 }
                 self.into(dest, inner);
                 self.exit_frame(span);
@@ -1417,6 +1428,15 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 self.push(InstructionKind::UnsafeEnter, span);
                 if let Some(f) = self.frames.last_mut() {
                     f.cleanups.push(FrameCleanup::UnsafeExit);
+                }
+                self.effect(inner);
+                self.exit_frame(span);
+            }
+            ExprKind::SyncBlock(inner) => {
+                self.enter_frame();
+                self.push(InstructionKind::SyncEnter, span);
+                if let Some(f) = self.frames.last_mut() {
+                    f.cleanups.push(FrameCleanup::SyncExit);
                 }
                 self.effect(inner);
                 self.exit_frame(span);

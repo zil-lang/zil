@@ -721,9 +721,9 @@ pub(crate) fn compute_module_suspend_summary(
     ast_mod: &ast::Module,
     src: &str,
 ) -> ModuleSuspendSummary {
-    // Fast path: if the module source contains neither `task_yield` nor `suspend`,
+    // Fast path: if the module source contains none of `task_yield`, `yield_now`, or `suspend`,
     // no function in this module can directly suspend.
-    if !src.contains("task_yield") && !src.contains("suspend") {
+    if !src.contains("task_yield") && !src.contains("yield_now") && !src.contains("suspend") {
         return ModuleSuspendSummary::default();
     }
 
@@ -777,7 +777,7 @@ pub(crate) fn compute_module_suspend_summary(
         if body.is_empty() {
             continue;
         }
-        if body.contains("task_yield") || body.contains("suspend") {
+        if body.contains("task_yield") || body.contains("yield_now") || body.contains("suspend") {
             may_suspend[caller_idx] = true;
             worklist.push(caller_idx);
         }
@@ -2065,6 +2065,8 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
                     },
                     InstructionKind::UnsafeEnter => InstructionKind::UnsafeEnter,
                     InstructionKind::UnsafeExit => InstructionKind::UnsafeExit,
+                    InstructionKind::SyncEnter => InstructionKind::SyncEnter,
+                    InstructionKind::SyncExit => InstructionKind::SyncExit,
                     InstructionKind::RegisterDefer { scope, closure } => {
                         InstructionKind::RegisterDefer {
                             scope: *scope,

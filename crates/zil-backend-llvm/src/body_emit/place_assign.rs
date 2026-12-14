@@ -560,6 +560,8 @@ impl<'a> FnEmitter<'a> {
             }
             | InstructionKind::UnsafeEnter
             | InstructionKind::UnsafeExit
+            | InstructionKind::SyncEnter
+            | InstructionKind::SyncExit
             | InstructionKind::RegisterDefer { .. } => Ok(()),
         }
     }
@@ -1673,6 +1675,14 @@ impl<'a> FnEmitter<'a> {
             }
             Terminator::Return { value } => {
                 let (v, lt, _) = self.emit_operand(value)?;
+                if self.is_stackless_frame {
+                    if lt != "void" {
+                        let _ = writeln!(self.out, "  store {lt} {v}, ptr %__out_ret");
+                    }
+                    self.out.push_str("  store i32 -1, ptr %__st_ptr\n");
+                    self.out.push_str("  ret i32 0\n");
+                    return Ok(());
+                }
                 if self.emit_cancel_clear {
                     self.out
                         .push_str("  store i1 false, ptr @__zil_task_cancel_trap\n");
@@ -1691,6 +1701,9 @@ impl<'a> FnEmitter<'a> {
                 target,
                 cancel,
             } => {
+                if self.try_emit_stackless_call(callee, args, dest, *target)? {
+                    return Ok(());
+                }
                 let (d_ptr, d_ty) = self.emit_place_ptr(dest)?;
                 let d_llvm = llvm_ty(self.tys(), d_ty)?;
                 let was_closing_slot = if cancel.is_some() {
@@ -1951,6 +1964,11 @@ impl<'a> FnEmitter<'a> {
                 Ok(())
             }
             Terminator::Trap(TrapKind::Cancel) => {
+                if self.is_stackless_frame {
+                    self.out.push_str("  store i32 -1, ptr %__st_ptr\n");
+                    self.out.push_str("  ret i32 0\n");
+                    return Ok(());
+                }
                 self.out
                     .push_str("  store i1 true, ptr @__zil_task_cancel_trap\n");
                 let ret_llvm = llvm_ty(self.tys(), self.body.result)?;
