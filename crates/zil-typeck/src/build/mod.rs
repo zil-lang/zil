@@ -1,0 +1,1485 @@
+//! mono + build: instantiate generic functions on demand and lower THIR to
+//! body IR.
+//!
+//! The builder follows the rustc MIR builder: an expression is lowered as a
+//! place, an operand, an rvalue, or "into" a destination place. User
+//! bindings get `StorageLive`/`StorageDead` at their lexical scope;
+//! compiler temporaries carry no storage markers (their liveness is derived
+//! from uses by the kernel). Matches are compiled to decision trees whose
+//! exhaustive tag switches send the remaining edge to `Unreachable`; the
+//! kernel proves that edge infeasible.
+
+use crate::infer::{POINTER_BITS, compute_suspend_flags, resolve_closure_for_suspend};
+use crate::items::{FnRoleSpec, Items};
+use crate::literal;
+use crate::thir::*;
+use crate::ty::{AdtRef, ClosureRef, OpaqueKind, ScopeAddrSpec, TraitRef, Ty, TyData, Types};
+use crate::{ConstEvaluator, CtValue, diag};
+use std::collections::{HashMap, HashSet, VecDeque};
+use zil_base::{Diagnostic, NodeId, Span};
+use zil_ir::body::{
+    AdtDef, AdtId, AdtKind, AggregateKind, ArgsId, Block, BlockId, Body, Callee, ClosureDef,
+    ClosureId, ConstValue, DynDef, DynId, DynImpl, DynSlotSig, FieldDef, FieldIdx, FieldRef,
+    FloatTy, FnId, FnRole, FnSig, ForeignAbi, ForeignDecl, ForeignId, Function, FunctionSourceMap,
+    GenericArgs, Instruction, InstructionKind, IntTy, IntrinsicOp, Local, LocalDecl, Module,
+    Mutability, OpLocation, OpaqueTy, Operand, ParamEnv, Place, Projection, Region, ResumeMode,
+    Rvalue, ScopeAddr, SourceMap, SourceRelation, StaticId, Terminator, TyId, TyKind, ValueClass,
+    VariantDef, VariantIdx,
+};
+
+mod builder;
+mod expr;
+mod naming;
+
+pub use naming::eval_ct_type_expr;
+use naming::*;
+pub(crate) use naming::{format_canonical_ty_label, format_mono_args_tag};
+
+fn canonicalize_scope_addrs(addrs: &[ScopeAddr]) -> Vec<ScopeAddr> {
+    if addrs.iter().all(|&a| a == ScopeAddr::Native) {
+        Vec::new()
+    } else {
+        addrs.to_vec()
+    }
+}
+
+fn resolve_scope_addr_spec(spec: ScopeAddrSpec, env: &[ScopeAddr]) -> ScopeAddr {
+    match spec {
+        ScopeAddrSpec::Concrete(a) => a,
+        ScopeAddrSpec::Param(r) => env.get(r as usize).copied().unwrap_or(ScopeAddr::Native),
+        ScopeAddrSpec::Var(_) => ScopeAddr::Native,
+    }
+}
+
+fn format_scope_addr_tag(addrs: &[ScopeAddr]) -> String {
+    if addrs.is_empty() || addrs.iter().all(|&a| a == ScopeAddr::Native) {
+        return String::new();
+    }
+    let parts: Vec<&str> = addrs
+        .iter()
+        .map(|a| match a {
+            ScopeAddr::Native => "nat",
+            ScopeAddr::U32 => "u32",
+            ScopeAddr::U16 => "u16",
+        })
+        .collect();
+    format!("$sa_{}", parts.join("_"))
+}
+
+/// Work limits of one lowering request.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub instances: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits { instances: 4096 }
+    }
+}
+
+/// Computes the minimum `FnSig.region_params` count needed to declare every
+/// `Region::Param(idx)` appearing in `params` or `result` (which can arise when
+/// a generic function is monomorphized with reference-bearing type arguments).
+fn max_region_param_count(tys: &zil_ir::body::TyTable, params: &[TyId], result: TyId) -> u32 {
+    fn walk_region(r: Region, out: &mut u32) {
+        if let Region::Param(idx) = r {
+            *out = (*out).max(idx + 1);
+        }
+    }
+    fn walk_ty(tys: &zil_ir::body::TyTable, ty: TyId, visited: &mut HashSet<TyId>, out: &mut u32) {
+        if !visited.insert(ty) {
+            return;
+        }
+        match tys.kind(ty) {
+            TyKind::Ref {
+                region, pointee, ..
+            }
+            | TyKind::ScopePtr {
+                region, pointee, ..
+            } => {
+                walk_region(*region, out);
+                walk_ty(tys, *pointee, visited, out);
+            }
+            TyKind::RawPtr { pointee, .. } => {
+                walk_ty(tys, *pointee, visited, out);
+            }
+            TyKind::Tuple(elems) => {
+                for &e in elems {
+                    walk_ty(tys, e, visited, out);
+                }
+            }
+            TyKind::Array { element, .. } | TyKind::Slice(element) => {
+                walk_ty(tys, *element, visited, out);
+            }
+            TyKind::Adt { args, .. } => {
+                let a = tys.args(*args);
+                for &r in &a.regions {
+                    walk_region(r, out);
+                }
+                for &t in &a.tys {
+                    walk_ty(tys, t, visited, out);
+                }
+            }
+            TyKind::FnPtr { params, result } => {
+                for &p in params {
+                    walk_ty(tys, p, visited, out);
+                }
+                walk_ty(tys, *result, visited, out);
+            }
+            TyKind::Closure { def, args } => {
+                let a = tys.args(*args);
+                for &r in &a.regions {
+                    walk_region(r, out);
+                }
+                for &t in &a.tys {
+                    walk_ty(tys, t, visited, out);
+                }
+                if let Some(cdef) = tys.closure(*def) {
+                    for &c in &cdef.captures {
+                        walk_ty(tys, c, visited, out);
+                    }
+                    for &p in &cdef.params {
+                        walk_ty(tys, p, visited, out);
+                    }
+                    walk_ty(tys, cdef.result, visited, out);
+                }
+            }
+            TyKind::ErrorUnion { ok, err } => {
+                walk_ty(tys, *ok, visited, out);
+                walk_ty(tys, *err, visited, out);
+            }
+            TyKind::Managed(inner) | TyKind::Desc(inner) => {
+                walk_ty(tys, *inner, visited, out);
+            }
+            TyKind::Dyn { regions, .. } => {
+                for r in regions {
+                    if let Region::Param(i) = r {
+                        *out = (*out).max(*i + 1);
+                    }
+                }
+            }
+            TyKind::OwnedDyn {
+                regions, context, ..
+            } => {
+                for r in regions {
+                    if let Region::Param(i) = r {
+                        *out = (*out).max(*i + 1);
+                    }
+                }
+                if let Some(c) = context {
+                    walk_ty(tys, *c, visited, out);
+                }
+            }
+            TyKind::Opaque(OpaqueTy::Pool { element }) => {
+                walk_ty(tys, *element, visited, out);
+            }
+            TyKind::Opaque(OpaqueTy::PoolKey { region }) => {
+                walk_region(*region, out);
+            }
+            TyKind::Unit
+            | TyKind::Bool
+            | TyKind::Int(_)
+            | TyKind::Float(_)
+            | TyKind::Never
+            | TyKind::Param(_)
+            | TyKind::Opaque(_) => {}
+        }
+    }
+    let mut visited = HashSet::new();
+    let mut out = 0u32;
+    for &p in params {
+        walk_ty(tys, p, &mut visited, &mut out);
+    }
+    walk_ty(tys, result, &mut visited, &mut out);
+    out
+}
+
+pub struct Mono<'c, 'a, 'e> {
+    pub(crate) items: &'c Items<'a>,
+    types: &'c mut Types,
+    thir: &'c [Option<ThirFn>],
+    diags: &'c mut Vec<Diagnostic>,
+    limits: Limits,
+    ct: Option<&'e mut dyn ConstEvaluator>,
+    is_ct_eval: bool,
+    pub module: Module,
+    pub source_map: SourceMap,
+    instances: HashMap<(FnRef, Vec<Ty>, Vec<ScopeAddr>), FnId>,
+    queue: VecDeque<(FnRef, Vec<Ty>, Vec<ScopeAddr>, FnId)>,
+    adts: HashMap<(AdtRef, Vec<u32>, Vec<ScopeAddr>), AdtId>,
+    unions: HashMap<Vec<TyId>, AdtId>,
+    dyns: HashMap<DynKey, DynId>,
+    closures: HashMap<(FnRef, Vec<Ty>, ClosureRef), ClosureId>,
+    closure_queue: VecDeque<(FnRef, Vec<Ty>, ClosureRef, ClosureId)>,
+    closure_fns: HashMap<(FnRef, Vec<Ty>, ClosureRef), FnId>,
+    closure_fn_queue: VecDeque<(FnRef, Vec<Ty>, ClosureRef, FnId)>,
+    ensured: HashSet<TyId>,
+    fn_susp: Vec<bool>,
+    cl_susp: Vec<Vec<bool>>,
+}
+
+/// Owned pre-registered state extracted from `Mono` before running `infer_fn` on
+/// dirty functions during incremental lowering.
+pub(crate) struct MonoPreParts {
+    pub(crate) module: Module,
+    pub(crate) source_map: SourceMap,
+    pub(crate) instances: HashMap<(FnRef, Vec<Ty>, Vec<ScopeAddr>), FnId>,
+    pub(crate) adts: HashMap<(AdtRef, Vec<u32>, Vec<ScopeAddr>), AdtId>,
+    pub(crate) ensured: HashSet<TyId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct DynKey {
+    trait_ref: TraitRef,
+    trait_args: Vec<Ty>,
+    assoc_bindings: Vec<(String, Ty)>,
+}
+
+impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
+    pub fn new(
+        items: &'c Items<'a>,
+        types: &'c mut Types,
+        thir: &'c [Option<ThirFn>],
+        diags: &'c mut Vec<Diagnostic>,
+        limits: Limits,
+        ct: Option<&'e mut dyn ConstEvaluator>,
+    ) -> Self {
+        let (fn_susp, cl_susp) = if thir.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            compute_suspend_flags(items, types, thir)
+        };
+        Mono {
+            items,
+            types,
+            thir,
+            diags,
+            limits,
+            ct,
+            is_ct_eval: false,
+            module: Module::default(),
+            source_map: SourceMap::default(),
+            instances: HashMap::new(),
+            queue: VecDeque::new(),
+            adts: HashMap::new(),
+            unions: HashMap::new(),
+            dyns: HashMap::new(),
+            closures: HashMap::new(),
+            closure_queue: VecDeque::new(),
+            closure_fns: HashMap::new(),
+            closure_fn_queue: VecDeque::new(),
+            ensured: HashSet::new(),
+            fn_susp,
+            cl_susp,
+        }
+    }
+
+    pub(crate) fn into_pre_parts(self) -> MonoPreParts {
+        MonoPreParts {
+            module: self.module,
+            source_map: self.source_map,
+            instances: self.instances,
+            adts: self.adts,
+            ensured: self.ensured,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resume_from_pre_parts(
+        parts: MonoPreParts,
+        items: &'c Items<'a>,
+        types: &'c mut Types,
+        thir: &'c [Option<ThirFn>],
+        seeded_fn_susp: &[bool],
+        diags: &'c mut Vec<Diagnostic>,
+        limits: Limits,
+        ct: Option<&'e mut dyn ConstEvaluator>,
+    ) -> Self {
+        let (fn_susp, cl_susp) = if thir.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            crate::infer::compute_suspend_flags_with_seeds(items, types, thir, seeded_fn_susp)
+        };
+        Mono {
+            items,
+            types,
+            thir,
+            diags,
+            limits,
+            ct,
+            is_ct_eval: false,
+            module: parts.module,
+            source_map: parts.source_map,
+            instances: parts.instances,
+            queue: VecDeque::new(),
+            adts: parts.adts,
+            unions: HashMap::new(),
+            dyns: HashMap::new(),
+            closures: HashMap::new(),
+            closure_queue: VecDeque::new(),
+            closure_fns: HashMap::new(),
+            closure_fn_queue: VecDeque::new(),
+            ensured: parts.ensured,
+            fn_susp,
+            cl_susp,
+        }
+    }
+
+    pub(crate) fn adt_id_pub(&mut self, adt: AdtRef, span: Span) -> Option<AdtId> {
+        self.adt_id(adt, span)
+    }
+
+    pub(crate) fn ensure_instance_pub(&mut self, ty: TyId) {
+        self.ensure_instance(ty);
+    }
+
+    /// Registers a non-generic root function's `FnId` and `FnSig` without
+    /// enqueueing it for body lowering yet (reused functions fill their body directly;
+    /// dirty functions are later enqueued via [`Self::enqueue_registered_root`]).
+    pub(crate) fn register_root_without_queue(&mut self, f: FnRef, span: Span) -> Option<FnId> {
+        let id = self.instance(f, Vec::new(), span)?;
+        if let Some((qf, qargs, qsa, qid)) = self.queue.back()
+            && *qf == f
+            && qargs.is_empty()
+            && qsa.is_empty()
+            && *qid == id
+        {
+            self.queue.pop_back();
+        }
+        Some(id)
+    }
+
+    pub(crate) fn enqueue_registered_root(&mut self, f: FnRef, id: FnId) {
+        self.queue.push_back((f, Vec::new(), Vec::new(), id));
+    }
+
+    #[allow(dead_code)]
+    pub fn ty_data(&self, ty: Ty) -> &TyData {
+        self.types.data(ty)
+    }
+
+    /// Lowers all `extern "C"` declarations into `module.foreigns`.
+    pub fn lower_foreigns(&mut self) {
+        let foreigns = self.items.foreigns.clone();
+        for f in foreigns {
+            let mut params = Vec::new();
+            for p in f.params {
+                if let Some(t) = self.lower_ty(p, f.span) {
+                    params.push(t);
+                }
+            }
+            let result = self
+                .lower_ty(f.result, f.span)
+                .unwrap_or_else(|| self.module.tys.intern(TyKind::Unit));
+            self.module.foreigns.push(ForeignDecl {
+                symbol: f.symbol,
+                abi: ForeignAbi::C,
+                params,
+                noescape_params: f.noescape_params,
+                callback_role: f.callback_role,
+                thread_async_driver_transfer: f.thread_async_driver_transfer,
+                result,
+            });
+        }
+    }
+
+    /// Requests the instance of `f` at closed `args` with default (`Native`) scope addressing.
+    pub fn instance(&mut self, f: FnRef, args: Vec<Ty>, span: Span) -> Option<FnId> {
+        self.instance_scoped(f, args, Vec::new(), span)
+    }
+
+    /// Requests the instance of `f` at closed `args` and concrete `scope_addrs`.
+    pub fn instance_scoped(
+        &mut self,
+        f: FnRef,
+        args: Vec<Ty>,
+        scope_addrs: Vec<ScopeAddr>,
+        span: Span,
+    ) -> Option<FnId> {
+        let canon_addrs = canonicalize_scope_addrs(&scope_addrs);
+        if let Some(id) = self.instances.get(&(f, args.clone(), canon_addrs.clone())) {
+            return Some(*id);
+        }
+        if self.module.functions.len() >= self.limits.instances {
+            self.diags
+                .push(diag::limit("too many function instances", span));
+            return None;
+        }
+        let decl = self.items.func(f);
+        let addr_specs: Vec<ScopeAddrSpec> = canon_addrs
+            .iter()
+            .map(|&a| ScopeAddrSpec::Concrete(a))
+            .collect();
+        let mut params = Vec::new();
+        for p in &decl.params {
+            let mut t = self.types.subst(p.ty, &args);
+            if !addr_specs.is_empty() {
+                t = self.types.subst_scope_addrs(t, &addr_specs);
+            }
+            params.push(self.lower_ty(t, span)?);
+        }
+        let mut r = self.types.subst(decl.result, &args);
+        if !addr_specs.is_empty() {
+            r = self.types.subst_scope_addrs(r, &addr_specs);
+        }
+        let result = self.lower_ty(r, span)?;
+        // Append hidden arena references for placing scope parameters (`&mut ScopeArena`)
+        // and non-native compact scope parameters (`&ScopeArena`).
+        let decl_region_count = decl.region_params.len() as u32;
+        let placing_params = decl.placing_scope_params.clone();
+        for r_idx in 0..decl_region_count {
+            let addr = canon_addrs
+                .get(r_idx as usize)
+                .copied()
+                .unwrap_or(ScopeAddr::Native);
+            let placing = placing_params.contains(&r_idx);
+            if placing || addr != ScopeAddr::Native {
+                let arena_ty = self
+                    .module
+                    .tys
+                    .intern(TyKind::Opaque(OpaqueTy::ScopeArena { addr }));
+                let ref_ty = self.module.tys.intern(TyKind::Ref {
+                    region: Region::Param(r_idx),
+                    mutability: if placing {
+                        Mutability::Exclusive
+                    } else {
+                        Mutability::Shared
+                    },
+                    pointee: arena_ty,
+                });
+                params.push(ref_ty);
+            }
+        }
+        let role = match decl.role {
+            FnRoleSpec::Normal => {
+                if decl.self_ty.is_some()
+                    && let Some(&p0) = params.first()
+                    && let Some(TyKind::Adt { adt, .. }) = self.module.tys.get(p0)
+                    && self.module.tys.adt(*adt).is_linear
+                {
+                    FnRole::LinearMethod(*adt)
+                } else {
+                    FnRole::Normal
+                }
+            }
+            FnRoleSpec::Drop(adt) => FnRole::Drop(self.adt_id(adt, span)?),
+            FnRoleSpec::Abandon(adt) => FnRole::Abandon(self.adt_id(adt, span)?),
+        };
+        let resume_mode = decl.resume_mode;
+        let state_contracts = decl.state_contracts.clone();
+        let id = FnId::from_index(self.module.functions.len());
+        let mut name = decl.name.clone();
+        if !args.is_empty() {
+            name.push_str(&format_mono_args_tag(self.types, self.items, &args));
+        }
+        if !canon_addrs.is_empty() {
+            name.push_str(&format_scope_addr_tag(&canon_addrs));
+        }
+        let region_params =
+            decl_region_count.max(max_region_param_count(&self.module.tys, &params, result));
+        self.module.functions.push(Function {
+            name,
+            sig: FnSig {
+                params,
+                result,
+                type_params: 0,
+                region_params,
+                role,
+                resume_mode,
+                state_contracts,
+            },
+            body: Body {
+                param_count: 0,
+                locals: Vec::new(),
+                captures: Vec::new(),
+                closure: None,
+                result,
+                param_env: ParamEnv::default(),
+                drop_flags: Vec::new(),
+                blocks: Vec::new(),
+            },
+        });
+        self.instances
+            .insert((f, args.clone(), canon_addrs.clone()), id);
+        self.queue.push_back((f, args, canon_addrs, id));
+        Some(id)
+    }
+
+    /// Instantiates a dedicated `FnRole::DynSlotImpl` vtable entry for
+    /// `(dyn_id, concrete_ty, slot)` whose declaration span remains anchored
+    /// to the concrete `impl Trait for ConcreteType` method AST node.
+    fn instance_dyn_slot(
+        &mut self,
+        f: FnRef,
+        args: Vec<Ty>,
+        dyn_id: DynId,
+        concrete_ty: TyId,
+        slot: u32,
+        span: Span,
+    ) -> Option<FnId> {
+        if self.module.functions.len() >= self.limits.instances {
+            self.diags
+                .push(diag::limit("too many function instances", span));
+            return None;
+        }
+        let decl = self.items.func(f);
+        let mut params = Vec::new();
+        for p in &decl.params {
+            let t = self.types.subst(p.ty, &args);
+            params.push(self.lower_ty(t, span)?);
+        }
+        let r = self.types.subst(decl.result, &args);
+        let result = self.lower_ty(r, span)?;
+        let id = FnId::from_index(self.module.functions.len());
+        let name = format!("{}::dyn_slot#{slot}", decl.name);
+        let region_params = (decl.region_params.len() as u32).max(max_region_param_count(
+            &self.module.tys,
+            &params,
+            result,
+        ));
+        self.module.functions.push(Function {
+            name,
+            sig: FnSig {
+                params,
+                result,
+                type_params: 0,
+                region_params,
+                role: FnRole::DynSlotImpl {
+                    dyn_id,
+                    concrete_ty,
+                    slot,
+                },
+                resume_mode: ResumeMode::Local,
+                state_contracts: Vec::new(),
+            },
+            body: Body {
+                param_count: 0,
+                locals: Vec::new(),
+                captures: Vec::new(),
+                closure: None,
+                result,
+                param_env: ParamEnv::default(),
+                drop_flags: Vec::new(),
+                blocks: Vec::new(),
+            },
+        });
+        self.queue.push_back((f, args, Vec::new(), id));
+        Some(id)
+    }
+
+    /// Registers a closure `(owner, args, cid)` on demand and queues its body.
+    fn ensure_closure(
+        &mut self,
+        owner: FnRef,
+        args: Vec<Ty>,
+        cid: ClosureRef,
+        span: Span,
+    ) -> Option<ClosureId> {
+        let key = (owner, args.clone(), cid);
+        if let Some(&id) = self.closures.get(&key) {
+            return Some(id);
+        }
+        let thir = self.thir.get(owner.0 as usize).and_then(Option::as_ref)?;
+        let c = thir.closures.get(cid.0 as usize)?;
+        let mut capture_tys = Vec::with_capacity(c.capture_tys.len());
+        for t in &c.capture_tys {
+            let t = self.types.subst(*t, &args);
+            capture_tys.push(self.lower_ty(t, span)?);
+        }
+        let mut param_tys = Vec::with_capacity(c.param_tys.len());
+        for t in &c.param_tys {
+            let t = self.types.subst(*t, &args);
+            param_tys.push(self.lower_ty(t, span)?);
+        }
+        let r = self.types.subst(c.result, &args);
+        let result = self.lower_ty(r, span)?;
+        let def_id = self.module.tys.add_closure(ClosureDef {
+            kind: c.kind,
+            type_params: 0,
+            captures: capture_tys,
+            params: param_tys,
+            result,
+        });
+        self.closures.insert(key, def_id);
+        self.closure_queue.push_back((owner, args, cid, def_id));
+        Some(def_id)
+    }
+
+    fn ensure_closure_fn(
+        &mut self,
+        owner: FnRef,
+        args: Vec<Ty>,
+        cid: ClosureRef,
+        span: Span,
+    ) -> Option<FnId> {
+        let key = (owner, args.clone(), cid);
+        if let Some(&id) = self.closure_fns.get(&key) {
+            return Some(id);
+        }
+        if self.module.functions.len() >= self.limits.instances {
+            self.diags
+                .push(diag::limit("too many function instances", span));
+            return None;
+        }
+        let thir = self.thir.get(owner.0 as usize).and_then(Option::as_ref)?;
+        let c = thir.closures.get(cid.0 as usize)?;
+        let mut param_tys = Vec::with_capacity(c.param_tys.len());
+        for t in &c.param_tys {
+            let t = self.types.subst(*t, &args);
+            param_tys.push(self.lower_ty(t, span)?);
+        }
+        let r = self.types.subst(c.result, &args);
+        let result = self.lower_ty(r, span)?;
+        let region_params = (self.items.func(owner).region_params.len() as u32)
+            .max(max_region_param_count(&self.module.tys, &param_tys, result));
+        let sig = FnSig {
+            params: param_tys,
+            result,
+            type_params: 0,
+            region_params,
+            role: FnRole::Normal,
+            resume_mode: ResumeMode::Local,
+            state_contracts: Vec::new(),
+        };
+        let owner_name = self.items.func(owner).name.clone();
+        let id = FnId::from_index(self.module.functions.len());
+        self.module.functions.push(Function {
+            name: format!("{owner_name}::$fn_closure#{}", cid.0),
+            sig,
+            body: Body {
+                param_count: 0,
+                locals: Vec::new(),
+                captures: Vec::new(),
+                closure: None,
+                result,
+                param_env: ParamEnv::default(),
+                drop_flags: Vec::new(),
+                blocks: Vec::new(),
+            },
+        });
+        self.closure_fns.insert(key, id);
+        self.closure_fn_queue.push_back((owner, args, cid, id));
+        Some(id)
+    }
+
+    /// Builds every requested function and closure instance.
+    pub fn run(&mut self) {
+        while !self.queue.is_empty()
+            || !self.closure_queue.is_empty()
+            || !self.closure_fn_queue.is_empty()
+        {
+            while let Some((f, args, scope_addrs, id)) = self.queue.pop_front() {
+                let Some(thir) = self.thir.get(f.0 as usize).and_then(Option::as_ref) else {
+                    continue;
+                };
+                let sig = self.module.functions[id.index()].sig.clone();
+                let mut b = Builder::new(self, f, thir, args, scope_addrs, sig);
+                b.function(thir);
+                let (body, eval_rels) = b.finish();
+                let decl_span = self.items.func(f).ast.span;
+                self.source_map
+                    .functions
+                    .push(build_fn_source_map(id, decl_span, &body, eval_rels));
+                self.module.functions[id.index()].body = body;
+            }
+            while let Some((owner, args, cid, def_id)) = self.closure_queue.pop_front() {
+                let Some(thir) = self.thir.get(owner.0 as usize).and_then(Option::as_ref) else {
+                    continue;
+                };
+                let Some(c) = thir.closures.get(cid.0 as usize) else {
+                    continue;
+                };
+                let def = self
+                    .module
+                    .tys
+                    .closure(def_id)
+                    .cloned()
+                    .expect("registered");
+                let mut sig_tys = def.params.clone();
+                sig_tys.extend_from_slice(&def.captures);
+                let region_params = (self.items.func(owner).region_params.len() as u32).max(
+                    max_region_param_count(&self.module.tys, &sig_tys, def.result),
+                );
+                let csig = FnSig {
+                    params: def.params.clone(),
+                    result: def.result,
+                    type_params: 0,
+                    region_params,
+                    role: FnRole::Normal,
+                    resume_mode: ResumeMode::Local,
+                    state_contracts: Vec::new(),
+                };
+                let cthir = ThirFn {
+                    locals: c.locals.clone(),
+                    params: c.params.clone(),
+                    body: c.body.clone(),
+                    closures: Vec::new(),
+                    opaque_return: None,
+                };
+                let mut cb = Builder::new(self, owner, &cthir, args, Vec::new(), csig.clone());
+                cb.captures = def.captures;
+                cb.closure_id = Some(def_id);
+                cb.function(&cthir);
+                let (cbody, ceval_rels) = cb.finish();
+                let owner_decl = self.items.func(owner);
+                let owner_name = owner_decl.name.clone();
+                let closure_fn_id = FnId::from_index(self.module.functions.len());
+                self.source_map.functions.push(build_fn_source_map(
+                    closure_fn_id,
+                    owner_decl.ast.span,
+                    &cbody,
+                    ceval_rels,
+                ));
+                self.module.functions.push(Function {
+                    name: format!("{owner_name}::$closure#{}", cid.0),
+                    sig: csig,
+                    body: cbody,
+                });
+            }
+            while let Some((owner, args, cid, fn_id)) = self.closure_fn_queue.pop_front() {
+                let Some(thir) = self.thir.get(owner.0 as usize).and_then(Option::as_ref) else {
+                    continue;
+                };
+                let Some(c) = thir.closures.get(cid.0 as usize) else {
+                    continue;
+                };
+                let sig = self.module.functions[fn_id.index()].sig.clone();
+                let cthir = ThirFn {
+                    locals: c.locals.clone(),
+                    params: c.params.clone(),
+                    body: c.body.clone(),
+                    closures: Vec::new(),
+                    opaque_return: None,
+                };
+                let mut cb = Builder::new(self, owner, &cthir, args, Vec::new(), sig);
+                cb.function(&cthir);
+                let (cbody, ceval_rels) = cb.finish();
+                let decl_span = self.items.func(owner).ast.span;
+                self.source_map
+                    .functions
+                    .push(build_fn_source_map(fn_id, decl_span, &cbody, ceval_rels));
+                self.module.functions[fn_id.index()].body = cbody;
+            }
+        }
+    }
+
+    // ---- types -------------------------------------------------------------
+
+    fn adt_id(&mut self, adt: AdtRef, span: Span) -> Option<AdtId> {
+        self.adt_id_for_scoped(adt, &[], &[], span)
+    }
+
+    fn adt_id_for(&mut self, adt: AdtRef, args: &[Ty], span: Span) -> Option<AdtId> {
+        self.adt_id_for_scoped(adt, args, &[], span)
+    }
+
+    fn adt_id_for_scoped(
+        &mut self,
+        adt: AdtRef,
+        args: &[Ty],
+        scope_addrs: &[ScopeAddr],
+        span: Span,
+    ) -> Option<AdtId> {
+        let decl = self.items.adt(adt);
+        let has_const = args
+            .iter()
+            .any(|&t| matches!(self.types.data(t), TyData::ConstU32(_)));
+        let mut const_key = Vec::new();
+        let mut const_subst = Vec::new();
+        if has_const {
+            for (i, _) in decl.generics.iter().enumerate() {
+                if let Some(&t) = args.get(i)
+                    && let TyData::ConstU32(n) = *self.types.data(t)
+                {
+                    const_key.push(n);
+                    const_subst.push(self.types.intern(TyData::ConstU32(n)));
+                } else {
+                    const_subst.push(self.types.intern(TyData::Param(i as u32)));
+                }
+            }
+        }
+        let canon_addrs = canonicalize_scope_addrs(scope_addrs);
+        let key = (adt, const_key.clone(), canon_addrs.clone());
+        if let Some(id) = self.adts.get(&key) {
+            return Some(*id);
+        }
+        let mut name = if const_key.is_empty() {
+            decl.name.clone()
+        } else {
+            let suffix: Vec<String> = const_key.iter().map(|n| n.to_string()).collect();
+            format!("{}${}", decl.name, suffix.join("_"))
+        };
+        if !canon_addrs.is_empty() {
+            name.push_str(&format_scope_addr_tag(&canon_addrs));
+        }
+        let id = self.module.tys.add_adt(AdtDef {
+            name: name.clone(),
+            kind: decl.kind,
+            type_params: decl.generics.len() as u32,
+            region_params: 0,
+            variants: Vec::new(),
+            user_drop: decl.user_drop,
+            is_linear: decl.is_linear,
+            not_send: decl.not_send,
+            not_share: decl.not_share,
+            scope_addr: decl.scope_addr,
+        });
+        self.adts.insert(key, id);
+        let addr_specs: Vec<ScopeAddrSpec> = canon_addrs
+            .iter()
+            .map(|&a| ScopeAddrSpec::Concrete(a))
+            .collect();
+        let mut variants = Vec::new();
+        for v in &decl.variants {
+            let mut fields = Vec::new();
+            for f in &v.fields {
+                let mut fty = if has_const {
+                    self.types.subst(f.ty, &const_subst)
+                } else {
+                    f.ty
+                };
+                if !addr_specs.is_empty() {
+                    fty = self.types.subst_scope_addrs(fty, &addr_specs);
+                }
+                fields.push(FieldDef {
+                    name: f.name.clone(),
+                    ty: self.lower_ty(fty, span)?,
+                });
+            }
+            variants.push(VariantDef {
+                name: v.name.clone(),
+                fields,
+            });
+        }
+        self.module.tys.set_adt(
+            id,
+            AdtDef {
+                name,
+                kind: decl.kind,
+                type_params: decl.generics.len() as u32,
+                region_params: decl.region_params,
+                variants,
+                user_drop: decl.user_drop,
+                is_linear: decl.is_linear,
+                not_send: decl.not_send,
+                not_share: decl.not_share,
+                scope_addr: decl.scope_addr,
+            },
+        );
+        Some(id)
+    }
+
+    fn union_adt(&mut self, members: &[Ty], span: Span) -> Option<(AdtId, Vec<TyId>)> {
+        let mut lowered = Vec::with_capacity(members.len());
+        for &m in members {
+            lowered.push(self.lower_ty(m, span)?);
+        }
+        let mut seen = HashSet::with_capacity(lowered.len());
+        for &t in &lowered {
+            if !seen.insert(t) {
+                self.diags.push(diag::error(
+                    diag::TYPE_MISMATCH,
+                    span,
+                    "anonymous union contains duplicate member types",
+                ));
+                return None;
+            }
+        }
+        if lowered.len() < 2 {
+            self.diags.push(diag::error(
+                diag::TYPE_MISMATCH,
+                span,
+                "anonymous union requires at least two distinct member types",
+            ));
+            return None;
+        }
+        if let Some(&id) = self.unions.get(&lowered) {
+            return Some((id, lowered));
+        }
+        let suffix: Vec<String> = lowered.iter().map(|t| t.0.to_string()).collect();
+        let name = format!("__zil_union_{}", suffix.join("_"));
+        let variants = lowered
+            .iter()
+            .enumerate()
+            .map(|(i, &ty)| VariantDef {
+                name: format!("_{i}"),
+                fields: vec![FieldDef {
+                    name: "0".to_string(),
+                    ty,
+                }],
+            })
+            .collect();
+        let id = self.module.tys.add_adt(AdtDef {
+            name,
+            kind: AdtKind::Enum,
+            type_params: 0,
+            region_params: 0,
+            variants,
+            user_drop: false,
+            is_linear: false,
+            not_send: false,
+            not_share: false,
+            scope_addr: None,
+        });
+        self.unions.insert(lowered.clone(), id);
+        Some((id, lowered))
+    }
+
+    fn args_id(&mut self, args: &[Ty], span: Span) -> Option<ArgsId> {
+        self.args_id_with_regions(args, &[], span)
+    }
+
+    fn args_id_with_regions(
+        &mut self,
+        args: &[Ty],
+        regions: &[Option<u32>],
+        span: Span,
+    ) -> Option<ArgsId> {
+        let mut tys = Vec::new();
+        for a in args {
+            tys.push(self.lower_ty(*a, span)?);
+        }
+        let regions = regions
+            .iter()
+            .map(|r| r.map_or(Region::Static, Region::Param))
+            .collect();
+        Some(self.module.tys.intern_args(GenericArgs { tys, regions }))
+    }
+
+    fn dyn_id(
+        &mut self,
+        tr: TraitRef,
+        trait_args: &[Ty],
+        assoc_bindings: &[(String, Ty)],
+        span: Span,
+    ) -> Option<DynId> {
+        let norm_args: Vec<Ty> = trait_args
+            .iter()
+            .map(|t| self.items.normalize_ty(*t, self.types))
+            .collect();
+        let mut norm_assoc: Vec<(String, Ty)> = assoc_bindings
+            .iter()
+            .map(|(n, t)| (n.clone(), self.items.normalize_ty(*t, self.types)))
+            .collect();
+        norm_assoc.sort_by(|a, b| a.0.cmp(&b.0));
+        let key = DynKey {
+            trait_ref: tr,
+            trait_args: norm_args.clone(),
+            assoc_bindings: norm_assoc.clone(),
+        };
+        if let Some(&id) = self.dyns.get(&key) {
+            return Some(id);
+        }
+        if let Err(msg) = self
+            .items
+            .check_dyn_object_safe(tr, &norm_args, &norm_assoc, self.types)
+        {
+            self.diags.push(diag::error(diag::GENERIC_BOUND, span, msg));
+            return None;
+        }
+        let decl = self.items.trait_decl(tr);
+        let name = decl.name.clone();
+        let tr_region_count = decl.region_params.len();
+        let methods = decl.methods.clone();
+        let self_param = self.types.intern(TyData::SelfParam);
+        let mut slots = Vec::with_capacity(methods.len());
+        for m in methods {
+            let receiver = m.params.first().and_then(|p| {
+                if let TyData::Ref { mutable, .. } = *self.types.data(*p) {
+                    Some(if mutable {
+                        Mutability::Exclusive
+                    } else {
+                        Mutability::Shared
+                    })
+                } else {
+                    None
+                }
+            });
+            let recv_region = m.params.first().and_then(|p| {
+                if let TyData::Ref { region, .. } = *self.types.data(*p) {
+                    region
+                } else {
+                    None
+                }
+            });
+            let slot_region_map: Vec<Option<u32>> = (0..tr_region_count)
+                .map(|i| {
+                    if recv_region == Some(i as u32) {
+                        None
+                    } else {
+                        Some(i as u32)
+                    }
+                })
+                .collect();
+            let mut params = Vec::new();
+            for p in m.params.iter().skip(1) {
+                let pt = self.types.subst(*p, &norm_args);
+                let pt = self.types.subst_self_assoc(pt, self_param, tr, &norm_assoc);
+                let pt = self.types.subst_regions(pt, &slot_region_map);
+                params.push(self.lower_ty(pt, span)?);
+            }
+            let rt = self.types.subst(m.result, &norm_args);
+            let rt = self.types.subst_self_assoc(rt, self_param, tr, &norm_assoc);
+            let rt = self.types.subst_regions(rt, &slot_region_map);
+            let result = self.lower_ty(rt, span)?;
+            slots.push(DynSlotSig {
+                name: m.name,
+                receiver,
+                params,
+                result,
+            });
+        }
+        let id = self.module.tys.add_dyn(DynDef { name, slots });
+        self.dyns.insert(key, id);
+        Some(id)
+    }
+
+    fn ensure_dyn_impl(
+        &mut self,
+        tr: TraitRef,
+        trait_args: &[Ty],
+        assoc_bindings: &[(String, Ty)],
+        concrete: Ty,
+        span: Span,
+    ) {
+        let norm_args: Vec<Ty> = trait_args
+            .iter()
+            .map(|t| self.items.normalize_ty(*t, self.types))
+            .collect();
+        let mut norm_assoc: Vec<(String, Ty)> = assoc_bindings
+            .iter()
+            .map(|(n, t)| (n.clone(), self.items.normalize_ty(*t, self.types)))
+            .collect();
+        norm_assoc.sort_by(|a, b| a.0.cmp(&b.0));
+        let Some(dyn_id) = self.dyn_id(tr, &norm_args, &norm_assoc, span) else {
+            return;
+        };
+        let Some(concrete_ty) = self.lower_ty(concrete, span) else {
+            return;
+        };
+        if self
+            .module
+            .dyn_impls
+            .iter()
+            .any(|d| d.dyn_id == dyn_id && d.concrete_ty == concrete_ty)
+        {
+            return;
+        }
+        let slot_names: Vec<String> = self
+            .module
+            .tys
+            .dyn_def(dyn_id)
+            .slots
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
+        let impls = self.items.trait_impls.clone();
+        let mut matched = None;
+        for imp in &impls {
+            if imp.trait_ref != tr {
+                continue;
+            }
+            let Some(impl_args) = self.items.match_impl(imp, concrete, self.types) else {
+                continue;
+            };
+            let imp_targs: Vec<Ty> = imp
+                .trait_args
+                .iter()
+                .map(|t| {
+                    let s = self.types.subst(*t, &impl_args);
+                    self.items.normalize_ty(s, self.types)
+                })
+                .collect();
+            if imp_targs != norm_args {
+                continue;
+            }
+            let assoc_ok = norm_assoc.iter().all(|(aname, req_ty)| {
+                if let Some((_, rhs)) = imp.assoc_types.iter().find(|(n, _)| n == aname) {
+                    let s = self.types.subst(*rhs, &impl_args);
+                    self.items.normalize_ty(s, self.types) == *req_ty
+                } else {
+                    false
+                }
+            });
+            if !assoc_ok {
+                continue;
+            }
+            matched = Some((imp.methods.clone(), impl_args));
+            break;
+        }
+        let Some((imp_methods, impl_args)) = matched else {
+            return;
+        };
+        let mut methods = Vec::with_capacity(slot_names.len());
+        for (slot_idx, sname) in slot_names.iter().enumerate() {
+            let Some((_, fn_ref)) = imp_methods.iter().find(|(n, _)| n == sname) else {
+                return;
+            };
+            let Some(fn_id) = self.instance_dyn_slot(
+                *fn_ref,
+                impl_args.clone(),
+                dyn_id,
+                concrete_ty,
+                slot_idx as u32,
+                span,
+            ) else {
+                return;
+            };
+            methods.push(fn_id);
+        }
+        self.module.dyn_impls.push(DynImpl {
+            dyn_id,
+            concrete_ty,
+            methods,
+        });
+    }
+
+    /// Interns a typeck type. Declaration parameters map to `TyKind::Param`;
+    /// instance bodies only ever pass closed types.
+    pub fn lower_ty(&mut self, ty: Ty, span: Span) -> Option<TyId> {
+        let ty = self.items.normalize_ty(ty, self.types);
+        let kind = match self.types.data(ty).clone() {
+            TyData::Unit => TyKind::Unit,
+            TyData::Type => {
+                if self.is_ct_eval {
+                    TyKind::Int(IntTy::U32)
+                } else {
+                    self.diags
+                        .push(diag::unsupported("runtime Type value", span));
+                    return None;
+                }
+            }
+            TyData::Bool => TyKind::Bool,
+            TyData::Never => TyKind::Never,
+            TyData::Int(i) => TyKind::Int(i),
+            TyData::Float(f) => TyKind::Float(f),
+            TyData::Param(i) => TyKind::Param(i),
+            TyData::Tuple(items) => {
+                let mut out = Vec::new();
+                for i in items {
+                    out.push(self.lower_ty(i, span)?);
+                }
+                TyKind::Tuple(out)
+            }
+            TyData::Array { element, length } => TyKind::Array {
+                element: self.lower_ty(element, span)?,
+                length,
+            },
+            TyData::Slice(element) => TyKind::Slice(self.lower_ty(element, span)?),
+            TyData::Adt {
+                adt,
+                args,
+                regions,
+                scope_addrs,
+            } => {
+                let resolved_addrs: Vec<ScopeAddr> = scope_addrs
+                    .iter()
+                    .map(|s| resolve_scope_addr_spec(*s, &[]))
+                    .collect();
+                let adt = self.adt_id_for_scoped(adt, &args, &resolved_addrs, span)?;
+                let args = self.args_id_with_regions(&args, &regions, span)?;
+                TyKind::Adt { adt, args }
+            }
+            TyData::Ref {
+                region,
+                mutable,
+                pointee,
+            } => TyKind::Ref {
+                region: region.map(Region::Param).unwrap_or(Region::Static),
+                mutability: if mutable {
+                    Mutability::Exclusive
+                } else {
+                    Mutability::Shared
+                },
+                pointee: self.lower_ty(pointee, span)?,
+            },
+            TyData::ScopePtr {
+                scope,
+                addr,
+                pointee,
+            } => TyKind::ScopePtr {
+                region: scope.map(Region::Param).unwrap_or(Region::Static),
+                addr: resolve_scope_addr_spec(addr, &[]),
+                pointee: self.lower_ty(pointee, span)?,
+            },
+            TyData::RawPtr { write, pointee } => TyKind::RawPtr {
+                write,
+                pointee: self.lower_ty(pointee, span)?,
+            },
+            TyData::Managed(inner) => TyKind::Managed(self.lower_ty(inner, span)?),
+            TyData::Desc(inner) => TyKind::Desc(self.lower_ty(inner, span)?),
+            TyData::Opaque(OpaqueKind::ByteBuffer) => TyKind::Opaque(OpaqueTy::ByteBuffer),
+            TyData::Opaque(OpaqueKind::ForeignHandle) => TyKind::Opaque(OpaqueTy::ForeignHandle),
+            TyData::Opaque(OpaqueKind::CVoid) => TyKind::Opaque(OpaqueTy::CVoid),
+            TyData::Opaque(OpaqueKind::OwnedStore(elem)) => TyKind::Opaque(OpaqueTy::OwnedStore {
+                element: self.lower_ty(elem, span)?,
+            }),
+            TyData::Opaque(OpaqueKind::Mutex(payload)) => TyKind::Opaque(OpaqueTy::Mutex {
+                payload: self.lower_ty(payload, span)?,
+            }),
+            TyData::Opaque(OpaqueKind::MutexGuard(payload)) => {
+                TyKind::Opaque(OpaqueTy::MutexGuard {
+                    payload: self.lower_ty(payload, span)?,
+                    region: Region::Static,
+                })
+            }
+            TyData::Opaque(OpaqueKind::Task { result, context }) => {
+                let result = self.lower_ty(result, span)?;
+                let context = match context {
+                    Some(c) => Some(self.lower_ty(c, span)?),
+                    None => None,
+                };
+                TyKind::Opaque(OpaqueTy::Task { result, context })
+            }
+            TyData::Opaque(OpaqueKind::Registration(environment)) => {
+                TyKind::Opaque(OpaqueTy::Registration {
+                    environment: self.lower_ty(environment, span)?,
+                })
+            }
+            TyData::Opaque(OpaqueKind::AsyncRegistration(environment)) => {
+                TyKind::Opaque(OpaqueTy::AsyncRegistration {
+                    environment: self.lower_ty(environment, span)?,
+                })
+            }
+            TyData::Opaque(OpaqueKind::ForeignCallback { params, result }) => {
+                let mut ps = Vec::with_capacity(params.len());
+                for p in params {
+                    ps.push(self.lower_ty(p, span)?);
+                }
+                TyKind::Opaque(OpaqueTy::ForeignCallback {
+                    params: ps,
+                    result: self.lower_ty(result, span)?,
+                })
+            }
+            TyData::Opaque(OpaqueKind::SyncCell(k)) => TyKind::Opaque(OpaqueTy::SyncCell(k)),
+            TyData::Opaque(OpaqueKind::ScopeArena(addr)) => TyKind::Opaque(OpaqueTy::ScopeArena {
+                addr: resolve_scope_addr_spec(addr, &[]),
+            }),
+            TyData::Opaque(OpaqueKind::Pool(elem)) => TyKind::Opaque(OpaqueTy::Pool {
+                element: self.lower_ty(elem, span)?,
+            }),
+            TyData::Opaque(OpaqueKind::Cell(elem)) => TyKind::Opaque(OpaqueTy::Cell {
+                inner: self.lower_ty(elem, span)?,
+            }),
+            TyData::Opaque(OpaqueKind::PoolKey(scope)) => TyKind::Opaque(OpaqueTy::PoolKey {
+                region: scope.map(Region::Param).unwrap_or(Region::Static),
+            }),
+            TyData::Union(members) => {
+                let (adt, _) = self.union_adt(&members, span)?;
+                let args = self.args_id(&[], span)?;
+                TyKind::Adt { adt, args }
+            }
+            TyData::ErrorUnion { ok, err } => TyKind::ErrorUnion {
+                ok: self.lower_ty(ok, span)?,
+                err: self.lower_ty(err, span)?,
+            },
+            TyData::FnPtr { params, result } => {
+                let mut ps = Vec::with_capacity(params.len());
+                for p in params {
+                    ps.push(self.lower_ty(p, span)?);
+                }
+                TyKind::FnPtr {
+                    params: ps,
+                    result: self.lower_ty(result, span)?,
+                }
+            }
+            TyData::Closure {
+                owner,
+                id,
+                owner_args,
+                ..
+            } => {
+                let def = self.ensure_closure(owner, owner_args, id, span)?;
+                let args = self.args_id(&[], span)?;
+                TyKind::Closure { def, args }
+            }
+            TyData::ImplCallable {
+                owner, owner_args, ..
+            } => {
+                let cid = self
+                    .thir
+                    .get(owner.0 as usize)
+                    .and_then(Option::as_ref)
+                    .and_then(|t| t.opaque_return)?;
+                let def = self.ensure_closure(owner, owner_args, cid, span)?;
+                let args = self.args_id(&[], span)?;
+                TyKind::Closure { def, args }
+            }
+            TyData::Dyn {
+                trait_ref,
+                trait_args,
+                trait_regions,
+                assoc_bindings,
+            } => {
+                let def = self.dyn_id(trait_ref, &trait_args, &assoc_bindings, span)?;
+                let regions = trait_regions
+                    .into_iter()
+                    .map(|r| r.map_or(Region::Static, Region::Param))
+                    .collect();
+                TyKind::Dyn { def, regions }
+            }
+            TyData::OwnedDyn {
+                trait_ref,
+                trait_args,
+                trait_regions,
+                assoc_bindings,
+                context,
+            } => {
+                let def = self.dyn_id(trait_ref, &trait_args, &assoc_bindings, span)?;
+                let regions = trait_regions
+                    .into_iter()
+                    .map(|r| r.map_or(Region::Static, Region::Param))
+                    .collect();
+                let context = match context {
+                    Some(c) => Some(self.lower_ty(c, span)?),
+                    None => None,
+                };
+                TyKind::OwnedDyn {
+                    def,
+                    regions,
+                    context,
+                }
+            }
+            TyData::ConstU32(_) => TyKind::Unit,
+            TyData::ArrayConst { .. }
+            | TyData::ConstParam(_)
+            | TyData::SelfParam
+            | TyData::Assoc { .. }
+            | TyData::Var(_)
+            | TyData::Error => {
+                self.diags.push(diag::error(
+                    diag::TYPE_INFERENCE,
+                    span,
+                    "internal: an unresolved type reached lowering",
+                ));
+                return None;
+            }
+        };
+        let id = self.module.tys.intern(kind);
+        self.ensure_instance(id);
+        Some(id)
+    }
+
+    /// Interns the substituted field types of every nominal instance
+    /// reachable from `ty`, so that consumers can look them up.
+    fn ensure_instance(&mut self, ty: TyId) {
+        if !self.ensured.insert(ty) {
+            return;
+        }
+        match self.module.tys.kind(ty).clone() {
+            TyKind::Adt { adt, args } => {
+                let declared: Vec<TyId> = self
+                    .module
+                    .tys
+                    .adt(adt)
+                    .variants
+                    .iter()
+                    .flat_map(|v| v.fields.iter().map(|f| f.ty))
+                    .collect();
+                for d in declared {
+                    let t = self.module.tys.subst(d, args);
+                    self.ensure_instance(t);
+                }
+            }
+            TyKind::Tuple(items) => items.into_iter().for_each(|t| self.ensure_instance(t)),
+            TyKind::Array { element, .. }
+            | TyKind::Slice(element)
+            | TyKind::Ref {
+                pointee: element, ..
+            }
+            | TyKind::ScopePtr {
+                pointee: element, ..
+            }
+            | TyKind::RawPtr {
+                pointee: element, ..
+            }
+            | TyKind::Managed(element)
+            | TyKind::Desc(element) => self.ensure_instance(element),
+            TyKind::ErrorUnion { ok, err } => {
+                self.ensure_instance(ok);
+                self.ensure_instance(err);
+            }
+            TyKind::Opaque(OpaqueTy::OwnedStore { element } | OpaqueTy::Pool { element }) => {
+                self.ensure_instance(element)
+            }
+            TyKind::Unit
+            | TyKind::Bool
+            | TyKind::Never
+            | TyKind::Int(_)
+            | TyKind::Float(_)
+            | TyKind::FnPtr { .. }
+            | TyKind::Closure { .. }
+            | TyKind::Dyn { .. }
+            | TyKind::OwnedDyn { .. }
+            | TyKind::Param(_)
+            | TyKind::Opaque(_) => {}
+        }
+    }
+}
+
+// ---- function builder -------------------------------------------------------
+
+#[derive(Clone)]
+enum FrameCleanup {
+    Local(Local),
+    Defer(Expr),
+    UnsafeExit,
+    MergeRollback {
+        target: ScopeTarget,
+        lane_local: Local,
+        addr: ScopeAddr,
+    },
+    ForClose {
+        iter_local: Local,
+        close_fn: FnRef,
+        args: Vec<Ty>,
+        scope_addrs: Vec<ScopeAddrSpec>,
+    },
+}
+
+struct Frame {
+    /// User bindings and `defer` blocks declared in this lexical scope, in declaration order.
+    cleanups: Vec<FrameCleanup>,
+    /// Compiler temporaries needing cleanup created in this scope (no StorageLive/Dead).
+    temps: Vec<Local>,
+}
+
+struct LoopFrame {
+    break_to: BlockId,
+    continue_to: BlockId,
+    depth: usize,
+}
+
+/// One row of the match decision tree.
+#[derive(Clone)]
+struct Row<'t> {
+    cols: Vec<(Place, &'t Pat)>,
+    bindings: Vec<(Local, Place, Option<Mutability>)>,
+    arm: usize,
+}
+
+struct Builder<'m, 'c, 'a, 'e> {
+    mono: &'m mut Mono<'c, 'a, 'e>,
+    owner_fn: FnRef,
+    subst: Vec<Ty>,
+    scope_addrs: Vec<ScopeAddr>,
+    param_scope_arenas: HashMap<u32, Local>,
+    locals: Vec<LocalDecl>,
+    blocks: Vec<Block>,
+    cur: BlockId,
+    map: Vec<Option<Local>>,
+    frames: Vec<Frame>,
+    loops: Vec<LoopFrame>,
+    ret: Option<Local>,
+    sig: FnSig,
+    locals_info: Vec<LocalInfo>,
+    param_locals: Vec<Local>,
+    captures: Vec<TyId>,
+    closure_id: Option<ClosureId>,
+    auto_drops: HashSet<(BlockId, usize)>,
+    eval_relations: Vec<SourceRelation>,
+    failed: bool,
+    reported_exhaustive: bool,
+    in_defer_unwind: bool,
+}

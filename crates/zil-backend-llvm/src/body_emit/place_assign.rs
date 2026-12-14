@@ -1,0 +1,1976 @@
+use super::*;
+
+impl<'a> FnEmitter<'a> {
+    pub(super) fn use_fn(&mut self, fid: FnId) -> &'a str {
+        self.refs.fns.push(fid.index());
+        &self.syms[fid.index()]
+    }
+
+    pub(super) fn use_static(&mut self, idx: usize) -> &'a str {
+        self.refs.statics.push(idx);
+        &self.static_syms[idx]
+    }
+
+    pub(super) fn use_vtable(&mut self, vt_idx: usize) -> usize {
+        self.refs.dyns.push(vt_idx);
+        vt_idx
+    }
+
+    pub(super) fn fresh(&mut self) -> String {
+        let id = self.tmp;
+        self.tmp += 1;
+        format!("%t{id}")
+    }
+
+    pub(super) fn alloc_entry(&mut self, storage_ty: &str) -> String {
+        let slot = self.fresh();
+        if let Some(entry) = &mut self.entry_allocas {
+            let _ = writeln!(entry, "  {slot} = alloca {storage_ty}");
+        } else {
+            let _ = writeln!(self.out, "  {slot} = alloca {storage_ty}");
+        }
+        slot
+    }
+
+    pub(super) fn tys(&self) -> &'a TyTable {
+        &self.module.tys
+    }
+
+    pub(super) fn local_ty(&self, local: Local) -> Result<TyId, BodyEmitError> {
+        self.body
+            .locals
+            .get(local.index())
+            .map(|l| l.ty)
+            .ok_or_else(|| BodyEmitError::new(format!("unknown local {local:?}")))
+    }
+
+    pub(super) fn step_ty(&self, base: TyId, step: Projection) -> Result<TyId, BodyEmitError> {
+        let tys = self.tys();
+        match step {
+            Projection::Field(FieldRef {
+                adt,
+                variant,
+                field,
+                args,
+            }) => tys
+                .field_ty(adt, variant, field, args)
+                .ok_or_else(|| BodyEmitError::new("missing field type")),
+            Projection::TupleField(i) => match tys.get(base) {
+                Some(TyKind::Tuple(items)) => items
+                    .get(i as usize)
+                    .copied()
+                    .ok_or_else(|| BodyEmitError::new("tuple field out of range")),
+                _ => Err(BodyEmitError::new("tuple field on non-tuple")),
+            },
+            Projection::ErrorArm(ok) => match tys.get(base) {
+                Some(TyKind::ErrorUnion { ok: o, err: e }) => Ok(if ok { *o } else { *e }),
+                _ => Err(BodyEmitError::new("error arm on non-error-union")),
+            },
+            Projection::Index(_) | Projection::ConstIndex(_) => match tys.get(base) {
+                Some(TyKind::Array { element, .. } | TyKind::Slice(element)) => Ok(*element),
+                _ => Err(BodyEmitError::new("index on non-array/slice")),
+            },
+            Projection::Deref => match tys.get(base) {
+                Some(
+                    TyKind::Ref { pointee, .. }
+                    | TyKind::ScopePtr { pointee, .. }
+                    | TyKind::RawPtr { pointee, .. }
+                    | TyKind::Managed(pointee)
+                    | TyKind::Desc(pointee),
+                ) => Ok(*pointee),
+                _ => Err(BodyEmitError::new("deref on non-pointer")),
+            },
+            Projection::CompactDeref(_) => match tys.get(base) {
+                Some(TyKind::ScopePtr { pointee, .. }) => Ok(*pointee),
+                _ => Err(BodyEmitError::new("compact deref on non-scope-pointer")),
+            },
+        }
+    }
+
+    pub(super) fn use_slot_dtor(&mut self, ty: TyId) -> String {
+        self.refs.slot_dtors.push(ty);
+        format!("__zil_slot_dtor_{}", ty.0)
+    }
+
+    /// Loads the aligned base pointer (`field 0` of `%__zil_compact_arena`) from an
+    /// arena-bearing local (`ScopeArena`, `&ScopeArena`, `&mut ScopeArena`, `struct @S`, `&S`, `&mut S`).
+    pub(super) fn emit_compact_arena_base(
+        &mut self,
+        arena_local: Local,
+    ) -> Result<String, BodyEmitError> {
+        let local_ty = self.local_ty(arena_local)?;
+        let local_ptr = format!("%l{}", arena_local.0);
+        let hdr_ptr = match self.tys().get(local_ty).cloned() {
+            Some(TyKind::Opaque(OpaqueTy::ScopeArena { .. })) => {
+                let h = self.fresh();
+                let _ = writeln!(self.out, "  {h} = load ptr, ptr {local_ptr}");
+                h
+            }
+            Some(TyKind::Ref { pointee, .. }) => match self.tys().get(pointee).cloned() {
+                Some(TyKind::Opaque(OpaqueTy::ScopeArena { .. })) => {
+                    let aref = self.fresh();
+                    let _ = writeln!(self.out, "  {aref} = load ptr, ptr {local_ptr}");
+                    let h = self.fresh();
+                    let _ = writeln!(self.out, "  {h} = load ptr, ptr {aref}");
+                    h
+                }
+                Some(TyKind::Adt { adt, .. }) => {
+                    let def = self
+                        .tys()
+                        .get_adt(adt)
+                        .ok_or_else(|| BodyEmitError::new("missing compact struct ADT"))?;
+                    let arena_fi = def
+                        .variants
+                        .first()
+                        .and_then(|v| v.fields.len().checked_sub(1))
+                        .ok_or_else(|| BodyEmitError::new("compact struct has no arena field"))?;
+                    let st_llvm = llvm_storage_ty(self.tys(), pointee)?;
+                    let sptr = self.fresh();
+                    let _ = writeln!(self.out, "  {sptr} = load ptr, ptr {local_ptr}");
+                    let fptr = self.fresh();
+                    let _ = writeln!(
+                        self.out,
+                        "  {fptr} = getelementptr inbounds {st_llvm}, ptr {sptr}, i32 0, i32 {arena_fi}"
+                    );
+                    let h = self.fresh();
+                    let _ = writeln!(self.out, "  {h} = load ptr, ptr {fptr}");
+                    h
+                }
+                _ => return Err(BodyEmitError::new("invalid compact arena ref local")),
+            },
+            Some(TyKind::Adt { adt, .. }) => {
+                let def = self
+                    .tys()
+                    .get_adt(adt)
+                    .ok_or_else(|| BodyEmitError::new("missing compact struct ADT"))?;
+                let arena_fi = def
+                    .variants
+                    .first()
+                    .and_then(|v| v.fields.len().checked_sub(1))
+                    .ok_or_else(|| BodyEmitError::new("compact struct has no arena field"))?;
+                let st_llvm = llvm_storage_ty(self.tys(), local_ty)?;
+                let fptr = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {fptr} = getelementptr inbounds {st_llvm}, ptr {local_ptr}, i32 0, i32 {arena_fi}"
+                );
+                let h = self.fresh();
+                let _ = writeln!(self.out, "  {h} = load ptr, ptr {fptr}");
+                h
+            }
+            _ => return Err(BodyEmitError::new("invalid compact arena local")),
+        };
+        let base = self.fresh();
+        let _ = writeln!(self.out, "  {base} = load ptr, ptr {hdr_ptr}");
+        Ok(base)
+    }
+
+    /// Emits a pointer to the storage of `place` and returns `(ptr_ssa, place_ty_id)`.
+    pub(super) fn emit_place_ptr(
+        &mut self,
+        place: &Place,
+    ) -> Result<(String, TyId), BodyEmitError> {
+        let mut ty = match place.root {
+            PlaceRoot::Local(l) => self.local_ty(l)?,
+            PlaceRoot::Capture(i) => *self
+                .body
+                .captures
+                .get(i as usize)
+                .ok_or_else(|| BodyEmitError::new(format!("unknown capture {i}")))?,
+        };
+        let mut ptr = match place.root {
+            PlaceRoot::Local(l) => format!("%l{}", l.0),
+            PlaceRoot::Capture(i) => {
+                let Some(cid) = self.body.closure else {
+                    return Err(BodyEmitError::new("capture root outside closure"));
+                };
+                let cdef = self
+                    .tys()
+                    .closure(cid)
+                    .ok_or_else(|| BodyEmitError::new("missing closure def"))?;
+                let mut fields = Vec::with_capacity(cdef.captures.len());
+                for &ct in &cdef.captures {
+                    fields.push(llvm_storage_ty(self.tys(), ct)?);
+                }
+                let env_ty = if fields.is_empty() {
+                    "{ i8 }".to_string()
+                } else {
+                    format!("{{ {} }}", fields.join(", "))
+                };
+                let gep = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {gep} = getelementptr inbounds {env_ty}, ptr %__env, i32 0, i32 {i}"
+                );
+                gep
+            }
+        };
+
+        for step in &place.projections {
+            let base_llvm = llvm_storage_ty(self.tys(), ty)?;
+            match *step {
+                Projection::Deref => {
+                    let is_transparent = match self.tys().get(ty) {
+                        Some(TyKind::Ref { pointee, .. }) => {
+                            matches!(self.tys().get(*pointee), Some(TyKind::Slice(_)))
+                        }
+                        Some(TyKind::Managed(pointee)) => is_inline_managed(self.tys(), *pointee),
+                        _ => false,
+                    };
+                    if is_transparent {
+                        // Inline Managed or slice ref already resides at `ptr`.
+                        ty = self.step_ty(ty, *step)?;
+                    } else {
+                        let loaded = self.fresh();
+                        let _ = writeln!(self.out, "  {loaded} = load ptr, ptr {ptr}");
+                        ptr = loaded;
+                        ty = self.step_ty(ty, *step)?;
+                    }
+                }
+                Projection::CompactDeref(arena_local) => {
+                    let addr = match self.tys().get(ty) {
+                        Some(TyKind::ScopePtr { addr, .. }) => *addr,
+                        _ => return Err(BodyEmitError::new("compact deref on non-scope-pointer")),
+                    };
+                    let off_lt = match addr {
+                        ScopeAddr::U32 => "i32",
+                        ScopeAddr::U16 => "i16",
+                        ScopeAddr::Native => {
+                            return Err(BodyEmitError::new("compact deref on native scope ptr"));
+                        }
+                    };
+                    let base = self.emit_compact_arena_base(arena_local)?;
+                    let off = self.fresh();
+                    let _ = writeln!(self.out, "  {off} = load {off_lt}, ptr {ptr}");
+                    let off64 = self.fresh();
+                    let _ = writeln!(self.out, "  {off64} = zext {off_lt} {off} to i64");
+                    let slot = self.fresh();
+                    let _ = writeln!(
+                        self.out,
+                        "  {slot} = getelementptr inbounds i8, ptr {base}, i64 {off64}"
+                    );
+                    ptr = slot;
+                    ty = self.step_ty(ty, *step)?;
+                }
+                Projection::Field(FieldRef {
+                    adt,
+                    variant,
+                    field,
+                    args,
+                }) => {
+                    if let Some((inner_ty, _, _)) = niche_zero_option(self.tys(), adt, args) {
+                        // Niche-zero Option stores the inner pointer/offset directly at `ptr`.
+                        ty = inner_ty;
+                        continue;
+                    }
+                    let def = self
+                        .tys()
+                        .get_adt(adt)
+                        .ok_or_else(|| BodyEmitError::new("missing ADT"))?;
+                    match def.kind {
+                        AdtKind::Record | AdtKind::Package | AdtKind::Resource => {
+                            let gep = self.fresh();
+                            let _ = writeln!(
+                                self.out,
+                                "  {gep} = getelementptr inbounds {base_llvm}, ptr {ptr}, i32 0, i32 {}",
+                                field.0
+                            );
+                            ptr = gep;
+                        }
+                        AdtKind::Enum => {
+                            let v_slot = variant.0 + 1;
+                            let gep = self.fresh();
+                            let _ = writeln!(
+                                self.out,
+                                "  {gep} = getelementptr inbounds {base_llvm}, ptr {ptr}, i32 0, i32 {v_slot}, i32 {}",
+                                field.0
+                            );
+                            ptr = gep;
+                        }
+                    }
+                    ty = self.step_ty(ty, *step)?;
+                }
+                Projection::TupleField(i) => {
+                    let gep = self.fresh();
+                    let _ = writeln!(
+                        self.out,
+                        "  {gep} = getelementptr inbounds {base_llvm}, ptr {ptr}, i32 0, i32 {i}"
+                    );
+                    ptr = gep;
+                    ty = self.step_ty(ty, *step)?;
+                }
+                Projection::ErrorArm(ok) => {
+                    let slot = if ok { 1 } else { 2 };
+                    let gep = self.fresh();
+                    let _ = writeln!(
+                        self.out,
+                        "  {gep} = getelementptr inbounds {base_llvm}, ptr {ptr}, i32 0, i32 {slot}"
+                    );
+                    ptr = gep;
+                    ty = self.step_ty(ty, *step)?;
+                }
+                Projection::ConstIndex(idx) => {
+                    let elem_ty = self.step_ty(ty, *step)?;
+                    let elem_llvm = llvm_storage_ty(self.tys(), elem_ty)?;
+                    if matches!(self.tys().get(ty), Some(TyKind::Slice(_))) {
+                        let data_ptr_slot = self.fresh();
+                        let _ = writeln!(
+                            self.out,
+                            "  {data_ptr_slot} = getelementptr inbounds {{ ptr, i64 }}, ptr {ptr}, i32 0, i32 0"
+                        );
+                        let data_ptr = self.fresh();
+                        let _ = writeln!(self.out, "  {data_ptr} = load ptr, ptr {data_ptr_slot}");
+                        let gep = self.fresh();
+                        let _ = writeln!(
+                            self.out,
+                            "  {gep} = getelementptr inbounds {elem_llvm}, ptr {data_ptr}, i64 {idx}"
+                        );
+                        ptr = gep;
+                    } else {
+                        let gep = self.fresh();
+                        let _ = writeln!(
+                            self.out,
+                            "  {gep} = getelementptr inbounds {base_llvm}, ptr {ptr}, i64 0, i64 {idx}"
+                        );
+                        ptr = gep;
+                    }
+                    ty = elem_ty;
+                }
+                Projection::Index(idx_local) => {
+                    let elem_ty = self.step_ty(ty, *step)?;
+                    let elem_llvm = llvm_storage_ty(self.tys(), elem_ty)?;
+                    let idx_val = self.fresh();
+                    let _ = writeln!(self.out, "  {idx_val} = load i64, ptr %l{}", idx_local.0);
+                    let tid = self.tmp;
+                    self.tmp += 1;
+                    let l_ok = format!("idx_ok_{tid}");
+                    let l_oob = format!("idx_oob_{tid}");
+                    if matches!(self.tys().get(ty), Some(TyKind::Slice(_))) {
+                        let len_slot = self.fresh();
+                        let _ = writeln!(
+                            self.out,
+                            "  {len_slot} = getelementptr inbounds {{ ptr, i64 }}, ptr {ptr}, i32 0, i32 1"
+                        );
+                        let len_val = self.fresh();
+                        let _ = writeln!(self.out, "  {len_val} = load i64, ptr {len_slot}");
+                        let in_bounds = self.fresh();
+                        let _ = writeln!(
+                            self.out,
+                            "  {in_bounds} = icmp ult i64 {idx_val}, {len_val}"
+                        );
+                        let _ = writeln!(
+                            self.out,
+                            "  br i1 {in_bounds}, label %{l_ok}, label %{l_oob}"
+                        );
+                        let _ = writeln!(self.out, "{l_oob}:");
+                        let _ = writeln!(self.out, "  call void @abort()");
+                        let _ = writeln!(self.out, "  unreachable");
+                        let _ = writeln!(self.out, "{l_ok}:");
+                        let data_ptr_slot = self.fresh();
+                        let _ = writeln!(
+                            self.out,
+                            "  {data_ptr_slot} = getelementptr inbounds {{ ptr, i64 }}, ptr {ptr}, i32 0, i32 0"
+                        );
+                        let data_ptr = self.fresh();
+                        let _ = writeln!(self.out, "  {data_ptr} = load ptr, ptr {data_ptr_slot}");
+                        let gep = self.fresh();
+                        let _ = writeln!(
+                            self.out,
+                            "  {gep} = getelementptr inbounds {elem_llvm}, ptr {data_ptr}, i64 {idx_val}"
+                        );
+                        ptr = gep;
+                    } else {
+                        if let Some(TyKind::Array { length, .. }) = self.tys().get(ty) {
+                            let len_val = *length as i64;
+                            let in_bounds = self.fresh();
+                            let _ = writeln!(
+                                self.out,
+                                "  {in_bounds} = icmp ult i64 {idx_val}, {len_val}"
+                            );
+                            let _ = writeln!(
+                                self.out,
+                                "  br i1 {in_bounds}, label %{l_ok}, label %{l_oob}"
+                            );
+                            let _ = writeln!(self.out, "{l_oob}:");
+                            let _ = writeln!(self.out, "  call void @abort()");
+                            let _ = writeln!(self.out, "  unreachable");
+                            let _ = writeln!(self.out, "{l_ok}:");
+                        }
+                        let gep = self.fresh();
+                        let _ = writeln!(
+                            self.out,
+                            "  {gep} = getelementptr inbounds {base_llvm}, ptr {ptr}, i64 0, i64 {idx_val}"
+                        );
+                        ptr = gep;
+                    }
+                    ty = elem_ty;
+                }
+            }
+        }
+        Ok((ptr, ty))
+    }
+
+    pub(super) fn place_tbaa_tag(&mut self, place: &Place) -> Option<u32> {
+        let mut ty = match place.root {
+            PlaceRoot::Local(l) => self.local_ty(l).ok()?,
+            PlaceRoot::Capture(i) => *self.body.captures.get(i as usize)?,
+        };
+        let mut base_struct: Option<(TyId, u64)> = None;
+        for step in &place.projections {
+            match *step {
+                Projection::Deref => {
+                    if matches!(self.tys().get(ty), Some(TyKind::RawPtr { .. })) {
+                        return None;
+                    }
+                    base_struct = None;
+                    ty = self.step_ty(ty, *step).ok()?;
+                }
+                Projection::CompactDeref(_) => {
+                    base_struct = None;
+                    ty = self.step_ty(ty, *step).ok()?;
+                }
+                Projection::Field(FieldRef { field, .. }) => {
+                    let mut visiting = Vec::new();
+                    if let Some(layout) = tbaa_record_layout(self.tys(), ty, &mut visiting)
+                        && let Some(&off) = layout.field_offsets.get(field.0 as usize)
+                    {
+                        base_struct = match base_struct {
+                            None => Some((ty, off)),
+                            Some((root_ty, cur_off)) => Some((root_ty, cur_off + off)),
+                        };
+                    } else {
+                        base_struct = None;
+                    }
+                    ty = self.step_ty(ty, *step).ok()?;
+                }
+                Projection::TupleField(_)
+                | Projection::ErrorArm(_)
+                | Projection::Index(_)
+                | Projection::ConstIndex(_) => {
+                    base_struct = None;
+                    ty = self.step_ty(ty, *step).ok()?;
+                }
+            }
+        }
+        let (base_ty, total_off) = base_struct?;
+        let scalar = tbaa_scalar_kind(self.tys(), ty)?;
+        self.refs
+            .tbaa
+            .access_tag(&self.module.tys, base_ty, scalar, total_off)
+    }
+
+    pub(super) fn emit_operand(
+        &mut self,
+        op: &Operand,
+    ) -> Result<(String, String, Option<TyId>), BodyEmitError> {
+        match op {
+            Operand::Copy(p) | Operand::Move(p) => {
+                let (ptr, ty) = self.emit_place_ptr(p)?;
+                let lt = llvm_ty(self.tys(), ty)?;
+                if lt == "void" {
+                    Ok(("0".into(), "void".into(), Some(ty)))
+                } else {
+                    let val = self.fresh();
+                    if let Some(tag) = self.place_tbaa_tag(p) {
+                        let _ = writeln!(self.out, "  {val} = load {lt}, ptr {ptr}, !tbaa !{tag}");
+                    } else {
+                        let _ = writeln!(self.out, "  {val} = load {lt}, ptr {ptr}");
+                    }
+                    Ok((val, lt, Some(ty)))
+                }
+            }
+            Operand::Const(c) => match c {
+                ConstValue::Unit => Ok(("0".into(), "void".into(), None)),
+                ConstValue::Bool(b) => Ok((if *b { "1" } else { "0" }.into(), "i1".into(), None)),
+                ConstValue::Int { ty, bits } => {
+                    let lt = llvm_int_ty(*ty);
+                    let val = match ty {
+                        IntTy::I8 => (*bits as i8).to_string(),
+                        IntTy::I16 => (*bits as i16).to_string(),
+                        IntTy::I32 => (*bits as i32).to_string(),
+                        IntTy::I64 | IntTy::Isize => (*bits as i64).to_string(),
+                        IntTy::U8 => (*bits as u8).to_string(),
+                        IntTy::U16 => (*bits as u16).to_string(),
+                        IntTy::U32 => (*bits as u32).to_string(),
+                        IntTy::U64 | IntTy::Usize => (*bits as u64).to_string(),
+                    };
+                    Ok((val, lt.into(), None))
+                }
+                ConstValue::Float { ty, bits } => match ty {
+                    FloatTy::F32 => {
+                        let f = f32::from_bits(*bits as u32) as f64;
+                        let hex = f.to_bits();
+                        Ok((format!("0x{hex:016X}"), "float".into(), None))
+                    }
+                    FloatTy::F64 => Ok((format!("0x{bits:016X}"), "double".into(), None)),
+                },
+            },
+            Operand::Pooled(_) => Err(BodyEmitError::new("pooled constants not yet emitted")),
+        }
+    }
+
+    pub(super) fn emit_instruction(&mut self, kind: &InstructionKind) -> Result<(), BodyEmitError> {
+        match kind {
+            InstructionKind::Assign { dest, value } => self.emit_assign(dest, value),
+            InstructionKind::Drop { place } => {
+                let (ptr, ty) = self.emit_place_ptr(place)?;
+                self.emit_drop_ptr(&ptr, ty)
+            }
+            InstructionKind::Abandon { place } => {
+                let (ptr, ty) = self.emit_place_ptr(place)?;
+                self.emit_abandon_ptr(&ptr, ty)
+            }
+            InstructionKind::Replace { place, value, old } => {
+                let (p_ptr, p_ty) = self.emit_place_ptr(place)?;
+                let lt = llvm_ty(self.tys(), p_ty)?;
+                let (new_val, _, _) = self.emit_operand(value)?;
+                if lt != "void" {
+                    let old_val = self.fresh();
+                    let _ = writeln!(self.out, "  {old_val} = load {lt}, ptr {p_ptr}");
+                    let _ = writeln!(self.out, "  store {lt} {old_val}, ptr %l{}", old.0);
+                    let _ = writeln!(self.out, "  store {lt} {new_val}, ptr {p_ptr}");
+                }
+                Ok(())
+            }
+            InstructionKind::Swap { left, right } => {
+                let (l_ptr, l_ty) = self.emit_place_ptr(left)?;
+                let (r_ptr, _) = self.emit_place_ptr(right)?;
+                let lt = llvm_ty(self.tys(), l_ty)?;
+                if lt != "void" {
+                    let lv = self.fresh();
+                    let rv = self.fresh();
+                    let _ = writeln!(self.out, "  {lv} = load {lt}, ptr {l_ptr}");
+                    let _ = writeln!(self.out, "  {rv} = load {lt}, ptr {r_ptr}");
+                    let _ = writeln!(self.out, "  store {lt} {rv}, ptr {l_ptr}");
+                    let _ = writeln!(self.out, "  store {lt} {lv}, ptr {r_ptr}");
+                }
+                Ok(())
+            }
+            InstructionKind::StorageLive(_)
+            | InstructionKind::StorageDead(_)
+            | InstructionKind::ScopeEnter(_)
+            | InstructionKind::ScopeExit {
+                scope: _,
+                exit:
+                    ScopeExit::Fallthrough
+                    | ScopeExit::Return
+                    | ScopeExit::Error
+                    | ScopeExit::Break
+                    | ScopeExit::Continue,
+            }
+            | InstructionKind::UnsafeEnter
+            | InstructionKind::UnsafeExit
+            | InstructionKind::RegisterDefer { .. } => Ok(()),
+        }
+    }
+
+    pub(super) fn emit_drop_ptr(&mut self, ptr: &str, ty: TyId) -> Result<(), BodyEmitError> {
+        self.emit_cleanup_ptr(ptr, ty, false)
+    }
+
+    pub(super) fn emit_abandon_ptr(&mut self, ptr: &str, ty: TyId) -> Result<(), BodyEmitError> {
+        self.emit_cleanup_ptr(ptr, ty, true)
+    }
+
+    pub(super) fn emit_cleanup_ptr(
+        &mut self,
+        ptr: &str,
+        ty: TyId,
+        abandon_mode: bool,
+    ) -> Result<(), BodyEmitError> {
+        let Some(kind) = self.tys().get(ty).cloned() else {
+            return Ok(());
+        };
+        match kind {
+            TyKind::Managed(inner) => {
+                let inline = is_inline_managed(self.tys(), inner);
+                let handle = if inline {
+                    ptr.to_string()
+                } else {
+                    let h = self.fresh();
+                    let _ = writeln!(self.out, "  {h} = load ptr, ptr {ptr}");
+                    h
+                };
+                match self.tys().get(inner).cloned() {
+                    Some(TyKind::Adt { adt, .. }) => {
+                        if abandon_mode && let Some(abandon_fn_id) = self.module.abandon_fn(adt) {
+                            let sym = self.use_fn(abandon_fn_id);
+                            let _ = writeln!(self.out, "  call void @{sym}(ptr {handle})");
+                        } else if let Some(drop_fn_id) = self.module.drop_fn(adt) {
+                            let sym = self.use_fn(drop_fn_id);
+                            let _ = writeln!(self.out, "  call void @{sym}(ptr {handle})");
+                        }
+                    }
+                    Some(TyKind::Opaque(OpaqueTy::ByteBuffer)) => {
+                        let data_slot = self.fresh();
+                        let _ = writeln!(
+                            self.out,
+                            "  {data_slot} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {handle}, i32 0, i32 0"
+                        );
+                        let data = self.fresh();
+                        let _ = writeln!(self.out, "  {data} = load ptr, ptr {data_slot}");
+                        let _ = writeln!(self.out, "  call void @free(ptr {data})");
+                    }
+                    Some(TyKind::Opaque(OpaqueTy::OwnedStore { element: elem })) => {
+                        let data_slot = self.fresh();
+                        let _ = writeln!(
+                            self.out,
+                            "  {data_slot} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {handle}, i32 0, i32 0"
+                        );
+                        let data = self.fresh();
+                        let _ = writeln!(self.out, "  {data} = load ptr, ptr {data_slot}");
+                        let len_slot = self.fresh();
+                        let _ = writeln!(
+                            self.out,
+                            "  {len_slot} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {handle}, i32 0, i32 1"
+                        );
+                        let len = self.fresh();
+                        let _ = writeln!(self.out, "  {len} = load i64, ptr {len_slot}");
+                        let elem_llvm = llvm_storage_ty(self.tys(), elem)?;
+                        let idx_slot = self.alloc_entry("i64");
+                        let _ = writeln!(self.out, "  store i64 0, ptr {idx_slot}");
+                        let head = self.fresh();
+                        let body_bb = self.fresh();
+                        let done = self.fresh();
+                        let (hl, bl, dl) = (&head[1..], &body_bb[1..], &done[1..]);
+                        let _ = writeln!(self.out, "  br label %{hl}");
+                        let _ = writeln!(self.out, "{hl}:");
+                        let cur = self.fresh();
+                        let _ = writeln!(self.out, "  {cur} = load i64, ptr {idx_slot}");
+                        let cond = self.fresh();
+                        let _ = writeln!(self.out, "  {cond} = icmp slt i64 {cur}, {len}");
+                        let _ = writeln!(self.out, "  br i1 {cond}, label %{bl}, label %{dl}");
+                        let _ = writeln!(self.out, "{bl}:");
+                        let elem_ptr = self.fresh();
+                        let _ = writeln!(
+                            self.out,
+                            "  {elem_ptr} = getelementptr inbounds {elem_llvm}, ptr {data}, i64 {cur}"
+                        );
+                        self.emit_cleanup_ptr(&elem_ptr, elem, abandon_mode)?;
+                        let next = self.fresh();
+                        let _ = writeln!(self.out, "  {next} = add i64 {cur}, 1");
+                        let _ = writeln!(self.out, "  store i64 {next}, ptr {idx_slot}");
+                        let _ = writeln!(self.out, "  br label %{hl}");
+                        let _ = writeln!(self.out, "{dl}:");
+                        let _ = writeln!(self.out, "  call void @free(ptr {data})");
+                    }
+                    Some(TyKind::Opaque(OpaqueTy::Mutex { payload: elem })) => {
+                        if !self.is_windows {
+                            let rc = self.fresh();
+                            let ok = self.fresh();
+                            let tid = self.tmp;
+                            self.tmp += 1;
+                            let l_ok = format!("md_ok_{tid}");
+                            let l_ab = format!("md_ab_{tid}");
+                            let _ = writeln!(
+                                self.out,
+                                "  {rc} = call i32 @pthread_mutex_destroy(ptr {handle})"
+                            );
+                            let _ = writeln!(self.out, "  {ok} = icmp eq i32 {rc}, 0");
+                            let _ =
+                                writeln!(self.out, "  br i1 {ok}, label %{l_ok}, label %{l_ab}");
+                            let _ = writeln!(self.out, "{l_ab}:");
+                            let _ = writeln!(self.out, "  call void @abort()");
+                            let _ = writeln!(self.out, "  unreachable");
+                            let _ = writeln!(self.out, "{l_ok}:");
+                        }
+                        let pay_ptr = self.fresh();
+                        let _ = writeln!(
+                            self.out,
+                            "  {pay_ptr} = getelementptr inbounds i8, ptr {handle}, i64 64"
+                        );
+                        self.emit_cleanup_ptr(&pay_ptr, elem, abandon_mode)?;
+                    }
+                    Some(TyKind::Opaque(OpaqueTy::MutexGuard { .. })) => {
+                        if self.is_windows {
+                            let _ = writeln!(
+                                self.out,
+                                "  call void @ReleaseSRWLockExclusive(ptr {handle})"
+                            );
+                        } else {
+                            let rc = self.fresh();
+                            let ok = self.fresh();
+                            let tid = self.tmp;
+                            self.tmp += 1;
+                            let l_ok = format!("mgu_ok_{tid}");
+                            let l_ab = format!("mgu_ab_{tid}");
+                            let _ = writeln!(
+                                self.out,
+                                "  {rc} = call i32 @pthread_mutex_unlock(ptr {handle})"
+                            );
+                            let _ = writeln!(self.out, "  {ok} = icmp eq i32 {rc}, 0");
+                            let _ =
+                                writeln!(self.out, "  br i1 {ok}, label %{l_ok}, label %{l_ab}");
+                            let _ = writeln!(self.out, "{l_ab}:");
+                            let _ = writeln!(self.out, "  call void @abort()");
+                            let _ = writeln!(self.out, "  unreachable");
+                            let _ = writeln!(self.out, "{l_ok}:");
+                        }
+                        return Ok(());
+                    }
+                    Some(TyKind::Opaque(OpaqueTy::Task { .. })) => {
+                        let _ =
+                            writeln!(self.out, "  call void @__zil_task_drop_frame(ptr {handle})");
+                        return Ok(());
+                    }
+                    Some(TyKind::Opaque(OpaqueTy::Registration { .. })) => {
+                        let _ =
+                            writeln!(self.out, "  call void @__zil_reg_drop_frame(ptr {handle})");
+                        return Ok(());
+                    }
+                    Some(TyKind::Opaque(OpaqueTy::AsyncRegistration { .. })) => {
+                        let _ =
+                            writeln!(self.out, "  call void @__zil_areg_drop_frame(ptr {handle})");
+                        return Ok(());
+                    }
+                    Some(TyKind::OwnedDyn { .. }) => {
+                        self.emit_owned_dyn_drop(ptr);
+                        return Ok(());
+                    }
+                    Some(
+                        TyKind::Unit
+                        | TyKind::Bool
+                        | TyKind::Never
+                        | TyKind::Int(_)
+                        | TyKind::Float(_)
+                        | TyKind::Tuple(_)
+                        | TyKind::Array { .. }
+                        | TyKind::Slice(_)
+                        | TyKind::Ref { .. }
+                        | TyKind::ScopePtr { .. }
+                        | TyKind::RawPtr { .. }
+                        | TyKind::Managed(_)
+                        | TyKind::Desc(_)
+                        | TyKind::ErrorUnion { .. }
+                        | TyKind::FnPtr { .. }
+                        | TyKind::Closure { .. }
+                        | TyKind::Dyn { .. }
+                        | TyKind::Param(_)
+                        | TyKind::Opaque(
+                            OpaqueTy::SyncCell { .. }
+                            | OpaqueTy::ForeignHandle
+                            | OpaqueTy::CWideString
+                            | OpaqueTy::CVoid
+                            | OpaqueTy::ForeignCallback { .. }
+                            | OpaqueTy::ScopeArena { .. }
+                            | OpaqueTy::Pool { .. }
+                            | OpaqueTy::PoolKey { .. }
+                            | OpaqueTy::Cell { .. },
+                        ),
+                    )
+                    | None => {}
+                }
+                if !inline {
+                    let _ = writeln!(self.out, "  call void @free(ptr {handle})");
+                }
+                Ok(())
+            }
+            TyKind::Adt { adt, args } => {
+                let Some(def) = self.tys().get_adt(adt) else {
+                    return Ok(());
+                };
+                // `zil_scope.md §5.1`: custom `impl Linear` calls `abandon(self)` by value and
+                // does NOT auto-forward fields (custom `abandon` handles its own fields).
+                if abandon_mode && let Some(abandon_fn_id) = self.module.abandon_fn(adt) {
+                    let sym = self.use_fn(abandon_fn_id);
+                    let lt = llvm_ty(self.tys(), ty)?;
+                    if lt == "void" {
+                        let _ = writeln!(self.out, "  call void @{sym}()");
+                    } else {
+                        let val = self.fresh();
+                        let _ = writeln!(self.out, "  {val} = load {lt}, ptr {ptr}");
+                        let _ = writeln!(self.out, "  call void @{sym}({lt} {val})");
+                    }
+                    return Ok(());
+                }
+                match def.kind {
+                    AdtKind::Package | AdtKind::Record => {
+                        // Run user `impl Drop` FIRST while all fields and any `__scope_arena`
+                        // slots are still alive (`zil_scope.md §9`), then drop fields in
+                        // declaration order (so `__scope_arena` drops LAST).
+                        if let Some(drop_fn_id) = self.module.drop_fn(adt) {
+                            let sym = self.use_fn(drop_fn_id);
+                            let _ = writeln!(self.out, "  call void @{sym}(ptr {ptr})");
+                        }
+                        let base_llvm = llvm_storage_ty(self.tys(), ty)?;
+                        if let Some(v) = def.variants.first() {
+                            for (fi, f) in v.fields.iter().enumerate() {
+                                let fty = self.tys().subst_lookup(f.ty, args).unwrap_or(f.ty);
+                                let gep = self.fresh();
+                                let _ = writeln!(
+                                    self.out,
+                                    "  {gep} = getelementptr inbounds {base_llvm}, ptr {ptr}, i32 0, i32 {fi}"
+                                );
+                                self.emit_cleanup_ptr(&gep, fty, abandon_mode)?;
+                            }
+                        }
+                        Ok(())
+                    }
+                    AdtKind::Enum => {
+                        let base_llvm = llvm_storage_ty(self.tys(), ty)?;
+                        let variants: Vec<(usize, Vec<TyId>)> = def
+                            .variants
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, v)| !v.fields.is_empty())
+                            .map(|(vi, v)| {
+                                let ftys = v
+                                    .fields
+                                    .iter()
+                                    .map(|f| self.tys().subst_lookup(f.ty, args).unwrap_or(f.ty))
+                                    .collect();
+                                (vi, ftys)
+                            })
+                            .collect();
+                        let mut variant_drops: Vec<(usize, String)> = Vec::new();
+                        for (vi, ftys) in variants {
+                            let mut v_parts = Vec::with_capacity(ftys.len());
+                            for &fty in &ftys {
+                                v_parts.push(llvm_storage_ty(self.tys(), fty)?);
+                            }
+                            let v_llvm = format!("{{ {} }}", v_parts.join(", "));
+                            let vp = self.fresh();
+                            let saved_len = self.out.len();
+                            let mut any_drop = false;
+                            for (fi, fty) in ftys.into_iter().enumerate() {
+                                let fgep = self.fresh();
+                                let f_saved = self.out.len();
+                                let res = self.emit_cleanup_ptr(&fgep, fty, abandon_mode);
+                                let f_ir = self.out.split_off(f_saved);
+                                res?;
+                                if !f_ir.is_empty() {
+                                    any_drop = true;
+                                    let _ = writeln!(
+                                        self.out,
+                                        "  {fgep} = getelementptr inbounds {v_llvm}, ptr {vp}, i32 0, i32 {fi}"
+                                    );
+                                    self.out.push_str(&f_ir);
+                                }
+                            }
+                            let v_ir = self.out.split_off(saved_len);
+                            if any_drop {
+                                let mut full_v_ir = String::new();
+                                let _ = writeln!(
+                                    full_v_ir,
+                                    "  {vp} = getelementptr inbounds {base_llvm}, ptr {ptr}, i32 0, i32 {}",
+                                    1 + vi
+                                );
+                                full_v_ir.push_str(&v_ir);
+                                variant_drops.push((vi, full_v_ir));
+                            }
+                        }
+                        if variant_drops.is_empty() {
+                            return Ok(());
+                        }
+                        let tag_p = self.fresh();
+                        let tag = self.fresh();
+                        let done_bb = self.fresh();
+                        let done_lbl = done_bb[1..].to_string();
+                        let _ = writeln!(
+                            self.out,
+                            "  {tag_p} = getelementptr inbounds {base_llvm}, ptr {ptr}, i32 0, i32 0"
+                        );
+                        let _ = writeln!(self.out, "  {tag} = load i32, ptr {tag_p}");
+                        let mut arm_lbls = Vec::with_capacity(variant_drops.len());
+                        for _ in &variant_drops {
+                            let bb = self.fresh();
+                            arm_lbls.push(bb[1..].to_string());
+                        }
+                        let _ = writeln!(self.out, "  switch i32 {tag}, label %{done_lbl} [");
+                        for ((vi, _), lbl) in variant_drops.iter().zip(&arm_lbls) {
+                            let _ = writeln!(self.out, "    i32 {vi}, label %{lbl}");
+                        }
+                        let _ = writeln!(self.out, "  ]");
+                        for ((_, v_ir), lbl) in variant_drops.into_iter().zip(&arm_lbls) {
+                            let _ = writeln!(self.out, "{lbl}:");
+                            self.out.push_str(&v_ir);
+                            let _ = writeln!(self.out, "  br label %{done_lbl}");
+                        }
+                        let _ = writeln!(self.out, "{done_lbl}:");
+                        Ok(())
+                    }
+                    AdtKind::Resource => Ok(()),
+                }
+            }
+            TyKind::Tuple(elems) => {
+                let base_llvm = llvm_storage_ty(self.tys(), ty)?;
+                for (i, ety) in elems.into_iter().enumerate().rev() {
+                    let gep = self.fresh();
+                    let _ = writeln!(
+                        self.out,
+                        "  {gep} = getelementptr inbounds {base_llvm}, ptr {ptr}, i32 0, i32 {i}"
+                    );
+                    self.emit_cleanup_ptr(&gep, ety, abandon_mode)?;
+                }
+                Ok(())
+            }
+            TyKind::Array { element, length } => {
+                if self.tys().needs_cleanup(element, &ParamEnv::default()) && length > 0 {
+                    let elem_llvm = llvm_storage_ty(self.tys(), element)?;
+                    let idx_slot = self.alloc_entry("i64");
+                    let _ = writeln!(self.out, "  store i64 0, ptr {idx_slot}");
+                    let head = self.fresh();
+                    let body_bb = self.fresh();
+                    let done = self.fresh();
+                    let (hl, bl, dl) = (&head[1..], &body_bb[1..], &done[1..]);
+                    let _ = writeln!(self.out, "  br label %{hl}");
+                    let _ = writeln!(self.out, "{hl}:");
+                    let cur = self.fresh();
+                    let _ = writeln!(self.out, "  {cur} = load i64, ptr {idx_slot}");
+                    let cond = self.fresh();
+                    let _ = writeln!(self.out, "  {cond} = icmp ult i64 {cur}, {length}");
+                    let _ = writeln!(self.out, "  br i1 {cond}, label %{bl}, label %{dl}");
+                    let _ = writeln!(self.out, "{bl}:");
+                    let elem_ptr = self.fresh();
+                    let _ = writeln!(
+                        self.out,
+                        "  {elem_ptr} = getelementptr inbounds {elem_llvm}, ptr {ptr}, i64 {cur}"
+                    );
+                    self.emit_cleanup_ptr(&elem_ptr, element, abandon_mode)?;
+                    let next = self.fresh();
+                    let _ = writeln!(self.out, "  {next} = add i64 {cur}, 1");
+                    let _ = writeln!(self.out, "  store i64 {next}, ptr {idx_slot}");
+                    let _ = writeln!(self.out, "  br label %{hl}");
+                    let _ = writeln!(self.out, "{dl}:");
+                }
+                Ok(())
+            }
+            TyKind::Closure { def, args } => {
+                let Some(cdef) = self.tys().closure(def).cloned() else {
+                    return Ok(());
+                };
+                let base_llvm = llvm_storage_ty(self.tys(), ty)?;
+                for (i, &cty) in cdef.captures.iter().enumerate() {
+                    let fty = self.tys().subst_lookup(cty, args).unwrap_or(cty);
+                    let gep = self.fresh();
+                    let _ = writeln!(
+                        self.out,
+                        "  {gep} = getelementptr inbounds {base_llvm}, ptr {ptr}, i32 0, i32 {i}"
+                    );
+                    self.emit_cleanup_ptr(&gep, fty, abandon_mode)?;
+                }
+                Ok(())
+            }
+            TyKind::ErrorUnion { ok, err } => {
+                let base_llvm = llvm_storage_ty(self.tys(), ty)?;
+                let tag_ptr = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {tag_ptr} = getelementptr inbounds {base_llvm}, ptr {ptr}, i32 0, i32 0"
+                );
+                let tag = self.fresh();
+                let _ = writeln!(self.out, "  {tag} = load i1, ptr {tag_ptr}");
+                let ok_bb = self.fresh();
+                let err_bb = self.fresh();
+                let done_bb = self.fresh();
+                let (ol, el, dl) = (&ok_bb[1..], &err_bb[1..], &done_bb[1..]);
+                let _ = writeln!(self.out, "  br i1 {tag}, label %{ol}, label %{el}");
+                let _ = writeln!(self.out, "{ol}:");
+                let ok_ptr = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {ok_ptr} = getelementptr inbounds {base_llvm}, ptr {ptr}, i32 0, i32 1"
+                );
+                self.emit_cleanup_ptr(&ok_ptr, ok, abandon_mode)?;
+                let _ = writeln!(self.out, "  br label %{dl}");
+                let _ = writeln!(self.out, "{el}:");
+                let err_ptr = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {err_ptr} = getelementptr inbounds {base_llvm}, ptr {ptr}, i32 0, i32 2"
+                );
+                self.emit_cleanup_ptr(&err_ptr, err, abandon_mode)?;
+                let _ = writeln!(self.out, "  br label %{dl}");
+                let _ = writeln!(self.out, "{dl}:");
+                Ok(())
+            }
+            TyKind::Opaque(OpaqueTy::MutexGuard { .. }) => {
+                let handle = self.fresh();
+                let _ = writeln!(self.out, "  {handle} = load ptr, ptr {ptr}");
+                if self.is_windows {
+                    let _ = writeln!(
+                        self.out,
+                        "  call void @ReleaseSRWLockExclusive(ptr {handle})"
+                    );
+                } else {
+                    let rc = self.fresh();
+                    let ok = self.fresh();
+                    let tid = self.tmp;
+                    self.tmp += 1;
+                    let l_ok = format!("mgo_ok_{tid}");
+                    let l_ab = format!("mgo_ab_{tid}");
+                    let _ = writeln!(
+                        self.out,
+                        "  {rc} = call i32 @pthread_mutex_unlock(ptr {handle})"
+                    );
+                    let _ = writeln!(self.out, "  {ok} = icmp eq i32 {rc}, 0");
+                    let _ = writeln!(self.out, "  br i1 {ok}, label %{l_ok}, label %{l_ab}");
+                    let _ = writeln!(self.out, "{l_ab}:");
+                    let _ = writeln!(self.out, "  call void @abort()");
+                    let _ = writeln!(self.out, "  unreachable");
+                    let _ = writeln!(self.out, "{l_ok}:");
+                }
+                Ok(())
+            }
+            TyKind::Opaque(OpaqueTy::ScopeArena { addr }) => {
+                let handle = self.fresh();
+                let _ = writeln!(self.out, "  {handle} = load ptr, ptr {ptr}");
+                match addr {
+                    ScopeAddr::Native => {
+                        let _ = writeln!(
+                            self.out,
+                            "  call void @__zil_scope_arena_drop(ptr {handle})"
+                        );
+                    }
+                    ScopeAddr::U32 | ScopeAddr::U16 => {
+                        let _ = writeln!(
+                            self.out,
+                            "  call void @__zil_compact_arena_drop(ptr {handle})"
+                        );
+                    }
+                }
+                Ok(())
+            }
+            TyKind::Opaque(OpaqueTy::Pool { .. }) => {
+                let handle = self.fresh();
+                let _ = writeln!(self.out, "  {handle} = load ptr, ptr {ptr}");
+                let _ = writeln!(self.out, "  call void @__zil_pool_drop(ptr {handle})");
+                Ok(())
+            }
+            TyKind::Opaque(OpaqueTy::Cell { inner }) => {
+                self.emit_cleanup_ptr(ptr, inner, abandon_mode)
+            }
+            TyKind::OwnedDyn { .. } => {
+                self.emit_owned_dyn_drop(ptr);
+                Ok(())
+            }
+            TyKind::Unit
+            | TyKind::Bool
+            | TyKind::Never
+            | TyKind::Int(_)
+            | TyKind::Float(_)
+            | TyKind::Slice(_)
+            | TyKind::Ref { .. }
+            | TyKind::ScopePtr { .. }
+            | TyKind::RawPtr { .. }
+            | TyKind::Desc(_)
+            | TyKind::FnPtr { .. }
+            | TyKind::Dyn { .. }
+            | TyKind::Param(_)
+            | TyKind::Opaque(_) => Ok(()),
+        }
+    }
+
+    pub(super) fn emit_owned_dyn_drop(&mut self, ptr: &str) {
+        let fat = self.fresh();
+        let data = self.fresh();
+        let vt = self.fresh();
+        let nonnull = self.fresh();
+        let drop_fn = self.fresh();
+        let lbl_drop = format!("od_drop_{}", self.tmp);
+        let lbl_done = format!("od_drop_done_{}", self.tmp);
+        self.tmp += 1;
+        let _ = writeln!(self.out, "  {fat} = load {{ ptr, ptr }}, ptr {ptr}");
+        let _ = writeln!(self.out, "  {data} = extractvalue {{ ptr, ptr }} {fat}, 0");
+        let _ = writeln!(self.out, "  {vt} = extractvalue {{ ptr, ptr }} {fat}, 1");
+        let _ = writeln!(self.out, "  {nonnull} = icmp ne ptr {data}, null");
+        let _ = writeln!(
+            self.out,
+            "  br i1 {nonnull}, label %{lbl_drop}, label %{lbl_done}"
+        );
+        let _ = writeln!(self.out, "{lbl_drop}:");
+        let _ = writeln!(self.out, "  {drop_fn} = load ptr, ptr {vt}");
+        let _ = writeln!(self.out, "  call void {drop_fn}(ptr {data})");
+        let _ = writeln!(self.out, "  br label %{lbl_done}");
+        let _ = writeln!(self.out, "{lbl_done}:");
+    }
+
+    pub(super) fn emit_assign(
+        &mut self,
+        dest: &Place,
+        value: &Rvalue,
+    ) -> Result<(), BodyEmitError> {
+        let (d_ptr, d_ty) = self.emit_place_ptr(dest)?;
+        let d_llvm = llvm_ty(self.tys(), d_ty)?;
+        match value {
+            Rvalue::Use(op) => {
+                let (v, lt, _) = self.emit_operand(op)?;
+                if lt != "void" && d_llvm != "void" {
+                    if let Some(tag) = self.place_tbaa_tag(dest) {
+                        let _ =
+                            writeln!(self.out, "  store {d_llvm} {v}, ptr {d_ptr}, !tbaa !{tag}");
+                    } else {
+                        let _ = writeln!(self.out, "  store {d_llvm} {v}, ptr {d_ptr}");
+                    }
+                }
+                Ok(())
+            }
+            Rvalue::Ref { place, .. } => {
+                let (p_ptr, p_ty) = self.emit_place_ptr(place)?;
+                if matches!(self.tys().get(p_ty), Some(TyKind::Slice(_))) {
+                    let fat = self.fresh();
+                    let _ = writeln!(self.out, "  {fat} = load {{ ptr, i64 }}, ptr {p_ptr}");
+                    let _ = writeln!(self.out, "  store {{ ptr, i64 }} {fat}, ptr {d_ptr}");
+                } else {
+                    let _ = writeln!(self.out, "  store ptr {p_ptr}, ptr {d_ptr}");
+                }
+                Ok(())
+            }
+            Rvalue::SliceRef {
+                place, start, end, ..
+            } => {
+                let (p_ptr, p_ty) = self.emit_place_ptr(place)?;
+                let (base_data, base_len, elem_ty) = match self.tys().get(p_ty) {
+                    Some(TyKind::Array { element, length }) => {
+                        (p_ptr, (*length as i64).to_string(), *element)
+                    }
+                    Some(TyKind::Slice(element)) => {
+                        let dp_slot = self.fresh();
+                        let _ = writeln!(
+                            self.out,
+                            "  {dp_slot} = getelementptr inbounds {{ ptr, i64 }}, ptr {p_ptr}, i32 0, i32 0"
+                        );
+                        let dp = self.fresh();
+                        let _ = writeln!(self.out, "  {dp} = load ptr, ptr {dp_slot}");
+                        let len_slot = self.fresh();
+                        let _ = writeln!(
+                            self.out,
+                            "  {len_slot} = getelementptr inbounds {{ ptr, i64 }}, ptr {p_ptr}, i32 0, i32 1"
+                        );
+                        let len = self.fresh();
+                        let _ = writeln!(self.out, "  {len} = load i64, ptr {len_slot}");
+                        (dp, len, *element)
+                    }
+                    _ => return Err(BodyEmitError::new("SliceRef on non-array/slice")),
+                };
+                let start_v = match start {
+                    Some(op) => self.emit_operand(op)?.0,
+                    None => "0".into(),
+                };
+                let end_v = match end {
+                    Some(op) => self.emit_operand(op)?.0,
+                    None => base_len.clone(),
+                };
+                let tid = self.tmp;
+                self.tmp += 1;
+                let l_ok = format!("slice_ok_{tid}");
+                let l_oob = format!("slice_oob_{tid}");
+                let ok1 = self.fresh();
+                let _ = writeln!(self.out, "  {ok1} = icmp ule i64 {start_v}, {end_v}");
+                let ok2 = self.fresh();
+                let _ = writeln!(self.out, "  {ok2} = icmp ule i64 {end_v}, {base_len}");
+                let ok = self.fresh();
+                let _ = writeln!(self.out, "  {ok} = and i1 {ok1}, {ok2}");
+                let _ = writeln!(self.out, "  br i1 {ok}, label %{l_ok}, label %{l_oob}");
+                let _ = writeln!(self.out, "{l_oob}:");
+                let _ = writeln!(self.out, "  call void @abort()");
+                let _ = writeln!(self.out, "  unreachable");
+                let _ = writeln!(self.out, "{l_ok}:");
+                let elem_llvm = llvm_storage_ty(self.tys(), elem_ty)?;
+                let new_ptr = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {new_ptr} = getelementptr inbounds {elem_llvm}, ptr {base_data}, i64 {start_v}"
+                );
+                let new_len = self.fresh();
+                let _ = writeln!(self.out, "  {new_len} = sub i64 {end_v}, {start_v}");
+                let s0 = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {s0} = insertvalue {{ ptr, i64 }} undef, ptr {new_ptr}, 0"
+                );
+                let s1 = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {s1} = insertvalue {{ ptr, i64 }} {s0}, i64 {new_len}, 1"
+                );
+                let _ = writeln!(self.out, "  store {{ ptr, i64 }} {s1}, ptr {d_ptr}");
+                Ok(())
+            }
+            Rvalue::AddrOf { place, .. } => {
+                let (p_ptr, _) = self.emit_place_ptr(place)?;
+                let _ = writeln!(self.out, "  store ptr {p_ptr}, ptr {d_ptr}");
+                Ok(())
+            }
+            Rvalue::PtrCast { operand, to } => {
+                let (v, from_lt, _) = self.emit_operand(operand)?;
+                let to_lt = llvm_ty(self.tys(), *to)?;
+                if from_lt == to_lt {
+                    let _ = writeln!(self.out, "  store {to_lt} {v}, ptr {d_ptr}");
+                } else if from_lt == "{ ptr, i64 }" && to_lt == "ptr" {
+                    let data = self.fresh();
+                    let _ = writeln!(self.out, "  {data} = extractvalue {{ ptr, i64 }} {v}, 0");
+                    let _ = writeln!(self.out, "  store ptr {data}, ptr {d_ptr}");
+                } else if from_lt == "ptr" && to_lt == "i64" {
+                    let addr = self.fresh();
+                    let _ = writeln!(self.out, "  {addr} = ptrtoint ptr {v} to i64");
+                    let _ = writeln!(self.out, "  store i64 {addr}, ptr {d_ptr}");
+                } else {
+                    return Err(BodyEmitError::new(format!(
+                        "unsupported PtrCast from {from_lt} to {to_lt}"
+                    )));
+                }
+                Ok(())
+            }
+            Rvalue::PtrAdd { ptr, count } => {
+                let (p_val, _, p_ty) = self.emit_operand(ptr)?;
+                let (c_val, _, _) = self.emit_operand(count)?;
+                let pointee = match p_ty.and_then(|t| self.tys().get(t)) {
+                    Some(TyKind::RawPtr { pointee, .. }) => *pointee,
+                    _ => return Err(BodyEmitError::new("PtrAdd on non-raw-pointer")),
+                };
+                let elem_llvm = llvm_storage_ty(self.tys(), pointee)?;
+                let res = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {res} = getelementptr {elem_llvm}, ptr {p_val}, i64 {c_val}"
+                );
+                let _ = writeln!(self.out, "  store ptr {res}, ptr {d_ptr}");
+                Ok(())
+            }
+            Rvalue::Describe { place } => {
+                let (p_ptr, p_ty) = self.emit_place_ptr(place)?;
+                let inline = matches!(
+                    self.tys().get(p_ty),
+                    Some(TyKind::Managed(inner)) if is_inline_managed(self.tys(), *inner)
+                );
+                if inline {
+                    let _ = writeln!(self.out, "  store ptr {p_ptr}, ptr {d_ptr}");
+                } else {
+                    let handle = self.fresh();
+                    let _ = writeln!(self.out, "  {handle} = load ptr, ptr {p_ptr}");
+                    let _ = writeln!(self.out, "  store ptr {handle}, ptr {d_ptr}");
+                }
+                Ok(())
+            }
+            Rvalue::Aggregate { kind, operands } => {
+                if d_llvm == "void" {
+                    return Ok(());
+                }
+                match kind {
+                    AggregateKind::Tuple | AggregateKind::Closure { .. } => {
+                        for (i, op) in operands.iter().enumerate() {
+                            let (v, lt, _) = self.emit_operand(op)?;
+                            let gep = self.fresh();
+                            let _ = writeln!(
+                                self.out,
+                                "  {gep} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 {i}"
+                            );
+                            if lt == "void" {
+                                let _ = writeln!(self.out, "  store i8 0, ptr {gep}");
+                            } else {
+                                let _ = writeln!(self.out, "  store {lt} {v}, ptr {gep}");
+                            }
+                        }
+                        Ok(())
+                    }
+                    AggregateKind::Array { .. } => {
+                        for (i, op) in operands.iter().enumerate() {
+                            let (v, lt, _) = self.emit_operand(op)?;
+                            let gep = self.fresh();
+                            let _ = writeln!(
+                                self.out,
+                                "  {gep} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i64 0, i64 {i}"
+                            );
+                            if lt == "void" {
+                                let _ = writeln!(self.out, "  store i8 0, ptr {gep}");
+                            } else {
+                                let _ = writeln!(self.out, "  store {lt} {v}, ptr {gep}");
+                            }
+                        }
+                        Ok(())
+                    }
+                    AggregateKind::Adt { adt, variant, args } => {
+                        if let Some((_, lt, zero)) = niche_zero_option(self.tys(), *adt, *args) {
+                            if variant.0 == 0 {
+                                let _ = writeln!(self.out, "  store {lt} {zero}, ptr {d_ptr}");
+                            } else if let Some(op) = operands.first() {
+                                let (v, _, _) = self.emit_operand(op)?;
+                                let _ = writeln!(self.out, "  store {lt} {v}, ptr {d_ptr}");
+                            }
+                            return Ok(());
+                        }
+                        let def = self
+                            .tys()
+                            .get_adt(*adt)
+                            .ok_or_else(|| BodyEmitError::new("missing ADT"))?;
+                        match def.kind {
+                            AdtKind::Record | AdtKind::Package | AdtKind::Resource => {
+                                for (i, op) in operands.iter().enumerate() {
+                                    let (v, lt, _) = self.emit_operand(op)?;
+                                    let gep = self.fresh();
+                                    let _ = writeln!(
+                                        self.out,
+                                        "  {gep} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 {i}"
+                                    );
+                                    if lt == "void" {
+                                        let _ = writeln!(self.out, "  store i8 0, ptr {gep}");
+                                    } else {
+                                        let _ = writeln!(self.out, "  store {lt} {v}, ptr {gep}");
+                                    }
+                                }
+                            }
+                            AdtKind::Enum => {
+                                let tag_ptr = self.fresh();
+                                let _ = writeln!(
+                                    self.out,
+                                    "  {tag_ptr} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 0"
+                                );
+                                let _ =
+                                    writeln!(self.out, "  store i32 {}, ptr {tag_ptr}", variant.0);
+                                let v_slot = variant.0 + 1;
+                                for (i, op) in operands.iter().enumerate() {
+                                    let (v, lt, _) = self.emit_operand(op)?;
+                                    let gep = self.fresh();
+                                    let _ = writeln!(
+                                        self.out,
+                                        "  {gep} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 {v_slot}, i32 {i}"
+                                    );
+                                    if lt == "void" {
+                                        let _ = writeln!(self.out, "  store i8 0, ptr {gep}");
+                                    } else {
+                                        let _ = writeln!(self.out, "  store {lt} {v}, ptr {gep}");
+                                    }
+                                }
+                            }
+                        }
+                        Ok(())
+                    }
+                }
+            }
+            Rvalue::ErrorUnion { ok, value, .. } => {
+                let tag_ptr = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {tag_ptr} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 0"
+                );
+                let _ = writeln!(
+                    self.out,
+                    "  store i1 {}, ptr {tag_ptr}",
+                    if *ok { 1 } else { 0 }
+                );
+                let (v, lt, _) = self.emit_operand(value)?;
+                let slot = if *ok { 1 } else { 2 };
+                let val_ptr = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {val_ptr} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 {slot}"
+                );
+                if lt == "void" {
+                    let _ = writeln!(self.out, "  store i8 0, ptr {val_ptr}");
+                } else {
+                    let _ = writeln!(self.out, "  store {lt} {v}, ptr {val_ptr}");
+                }
+                Ok(())
+            }
+            Rvalue::Unary { op, operand } => {
+                let (v, lt, _) = self.emit_operand(operand)?;
+                let res = self.fresh();
+                match op {
+                    UnOp::Not => {
+                        let _ = writeln!(self.out, "  {res} = xor {lt} {v}, -1");
+                    }
+                    UnOp::Neg | UnOp::WrappingNeg => {
+                        if lt == "float" || lt == "double" {
+                            let _ = writeln!(self.out, "  {res} = fneg {lt} {v}");
+                        } else {
+                            let _ = writeln!(self.out, "  {res} = sub {lt} 0, {v}");
+                        }
+                    }
+                }
+                let _ = writeln!(self.out, "  store {d_llvm} {res}, ptr {d_ptr}");
+                Ok(())
+            }
+            Rvalue::Binary { op, lhs, rhs } => {
+                let (lv, lt, l_ty) = self.emit_operand(lhs)?;
+                let (rv, _, _) = self.emit_operand(rhs)?;
+                let signed = match lhs {
+                    Operand::Const(ConstValue::Int { ty, .. }) => ty.signed(),
+                    Operand::Copy(_)
+                    | Operand::Move(_)
+                    | Operand::Const(_)
+                    | Operand::Pooled(_) => l_ty
+                        .and_then(|t| self.tys().get(t))
+                        .is_some_and(|k| matches!(k, TyKind::Int(i) if i.signed())),
+                };
+                let is_float = lt == "float" || lt == "double";
+                let res = self.fresh();
+                let instr = match op {
+                    BinOp::Add | BinOp::WrappingAdd => {
+                        if is_float {
+                            "fadd"
+                        } else {
+                            "add"
+                        }
+                    }
+                    BinOp::Sub | BinOp::WrappingSub => {
+                        if is_float {
+                            "fsub"
+                        } else {
+                            "sub"
+                        }
+                    }
+                    BinOp::Mul | BinOp::WrappingMul => {
+                        if is_float {
+                            "fmul"
+                        } else {
+                            "mul"
+                        }
+                    }
+                    BinOp::Div => {
+                        if is_float {
+                            "fdiv"
+                        } else if signed {
+                            "sdiv"
+                        } else {
+                            "udiv"
+                        }
+                    }
+                    BinOp::Rem => {
+                        if is_float {
+                            "frem"
+                        } else if signed {
+                            "srem"
+                        } else {
+                            "urem"
+                        }
+                    }
+                    BinOp::BitAnd => "and",
+                    BinOp::BitOr => "or",
+                    BinOp::BitXor => "xor",
+                    BinOp::Shl => "shl",
+                    BinOp::Shr => {
+                        if signed {
+                            "ashr"
+                        } else {
+                            "lshr"
+                        }
+                    }
+                    BinOp::Eq => {
+                        if is_float {
+                            "fcmp oeq"
+                        } else {
+                            "icmp eq"
+                        }
+                    }
+                    BinOp::Ne => {
+                        if is_float {
+                            "fcmp one"
+                        } else {
+                            "icmp ne"
+                        }
+                    }
+                    BinOp::Lt => {
+                        if is_float {
+                            "fcmp olt"
+                        } else if signed {
+                            "icmp slt"
+                        } else {
+                            "icmp ult"
+                        }
+                    }
+                    BinOp::Le => {
+                        if is_float {
+                            "fcmp ole"
+                        } else if signed {
+                            "icmp sle"
+                        } else {
+                            "icmp ule"
+                        }
+                    }
+                    BinOp::Gt => {
+                        if is_float {
+                            "fcmp ogt"
+                        } else if signed {
+                            "icmp sgt"
+                        } else {
+                            "icmp ugt"
+                        }
+                    }
+                    BinOp::Ge => {
+                        if is_float {
+                            "fcmp oge"
+                        } else if signed {
+                            "icmp sge"
+                        } else {
+                            "icmp uge"
+                        }
+                    }
+                };
+                let _ = writeln!(self.out, "  {res} = {instr} {lt} {lv}, {rv}");
+                let _ = writeln!(self.out, "  store {d_llvm} {res}, ptr {d_ptr}");
+                Ok(())
+            }
+            Rvalue::Convert { operand, to } => {
+                let (v, from_lt, from_ty) = self.emit_operand(operand)?;
+                let to_lt = llvm_ty(self.tys(), *to)?;
+                if from_lt == to_lt {
+                    let _ = writeln!(self.out, "  store {to_lt} {v}, ptr {d_ptr}");
+                    return Ok(());
+                }
+                let res = self.fresh();
+                let from_int = match operand {
+                    Operand::Const(ConstValue::Int { ty, .. }) => Some(*ty),
+                    Operand::Copy(_)
+                    | Operand::Move(_)
+                    | Operand::Const(_)
+                    | Operand::Pooled(_) => from_ty.and_then(|t| match self.tys().get(t) {
+                        Some(TyKind::Int(i)) => Some(*i),
+                        _ => None,
+                    }),
+                };
+                let from_float = match operand {
+                    Operand::Const(ConstValue::Float { ty, .. }) => Some(*ty),
+                    Operand::Copy(_)
+                    | Operand::Move(_)
+                    | Operand::Const(_)
+                    | Operand::Pooled(_) => from_ty.and_then(|t| {
+                        if let Some(TyKind::Float(f)) = self.tys().get(t) {
+                            Some(*f)
+                        } else {
+                            None
+                        }
+                    }),
+                };
+                let to_kind = self.tys().get(*to);
+                let cast = match (from_int, from_float, to_kind) {
+                    (Some(a), _, Some(TyKind::Int(b))) => {
+                        let ab = a.bits(64);
+                        let bb = b.bits(64);
+                        if ab < bb {
+                            if a.signed() { "sext" } else { "zext" }
+                        } else {
+                            "trunc"
+                        }
+                    }
+                    (Some(a), _, Some(TyKind::Float(_))) => {
+                        if a.signed() {
+                            "sitofp"
+                        } else {
+                            "uitofp"
+                        }
+                    }
+                    (_, Some(_), Some(TyKind::Int(b))) => {
+                        if b.signed() {
+                            "fptosi"
+                        } else {
+                            "fptoui"
+                        }
+                    }
+                    (_, Some(FloatTy::F32), Some(TyKind::Float(FloatTy::F64))) => "fpext",
+                    (_, Some(FloatTy::F64), Some(TyKind::Float(FloatTy::F32))) => "fptrunc",
+                    _ => "bitcast",
+                };
+                let _ = writeln!(self.out, "  {res} = {cast} {from_lt} {v} to {to_lt}");
+                let _ = writeln!(self.out, "  store {to_lt} {res}, ptr {d_ptr}");
+                Ok(())
+            }
+            Rvalue::Discriminant(place) => {
+                let (p_ptr, p_ty) = self.emit_place_ptr(place)?;
+                if let Some(TyKind::Adt { adt, args }) = self.tys().get(p_ty)
+                    && let Some((_, lt, zero)) = niche_zero_option(self.tys(), *adt, *args)
+                {
+                    let p_val = self.fresh();
+                    let _ = writeln!(self.out, "  {p_val} = load {lt}, ptr {p_ptr}");
+                    let is_some = self.fresh();
+                    let _ = writeln!(self.out, "  {is_some} = icmp ne {lt} {p_val}, {zero}");
+                    let tag = self.fresh();
+                    let _ = writeln!(self.out, "  {tag} = zext i1 {is_some} to i32");
+                    let _ = writeln!(self.out, "  store i32 {tag}, ptr {d_ptr}");
+                    return Ok(());
+                }
+                let p_llvm = llvm_storage_ty(self.tys(), p_ty)?;
+                let tag_ptr = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {tag_ptr} = getelementptr inbounds {p_llvm}, ptr {p_ptr}, i32 0, i32 0"
+                );
+                let tag = self.fresh();
+                let _ = writeln!(self.out, "  {tag} = load i32, ptr {tag_ptr}");
+                let _ = writeln!(self.out, "  store i32 {tag}, ptr {d_ptr}");
+                Ok(())
+            }
+            Rvalue::ErrorArm(place) => {
+                let (p_ptr, p_ty) = self.emit_place_ptr(place)?;
+                let p_llvm = llvm_storage_ty(self.tys(), p_ty)?;
+                let tag_ptr = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {tag_ptr} = getelementptr inbounds {p_llvm}, ptr {p_ptr}, i32 0, i32 0"
+                );
+                let tag = self.fresh();
+                let _ = writeln!(self.out, "  {tag} = load i1, ptr {tag_ptr}");
+                let _ = writeln!(self.out, "  store i1 {tag}, ptr {d_ptr}");
+                Ok(())
+            }
+            Rvalue::Len(place) => {
+                let (p_ptr, p_ty) = self.emit_place_ptr(place)?;
+                match self.tys().get(p_ty) {
+                    Some(TyKind::Array { length, .. }) => {
+                        let _ = writeln!(self.out, "  store i64 {length}, ptr {d_ptr}");
+                    }
+                    Some(TyKind::Slice(_)) => {
+                        let len_ptr = self.fresh();
+                        let _ = writeln!(
+                            self.out,
+                            "  {len_ptr} = getelementptr inbounds {{ ptr, i64 }}, ptr {p_ptr}, i32 0, i32 1"
+                        );
+                        let len = self.fresh();
+                        let _ = writeln!(self.out, "  {len} = load i64, ptr {len_ptr}");
+                        let _ = writeln!(self.out, "  store i64 {len}, ptr {d_ptr}");
+                    }
+                    _ => return Err(BodyEmitError::new("Len on non-array/slice")),
+                }
+                Ok(())
+            }
+            Rvalue::FnRef(fid) => {
+                let sym = self.use_fn(*fid);
+                let _ = writeln!(self.out, "  store ptr @{sym}, ptr {d_ptr}");
+                Ok(())
+            }
+            Rvalue::ForeignFnRef(fid) => {
+                let sym = sanitize_symbol(&self.module.foreigns[fid.index()].symbol);
+                let _ = writeln!(self.out, "  store ptr @{sym}, ptr {d_ptr}");
+                Ok(())
+            }
+            Rvalue::StaticUtf(sid) => {
+                let len = self.module.statics[sid.index()].len();
+                let ssym = self.use_static(sid.index());
+                let s0 = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {s0} = insertvalue {{ ptr, i64 }} undef, ptr @{ssym}, 0"
+                );
+                let s1 = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {s1} = insertvalue {{ ptr, i64 }} {s0}, i64 {len}, 1"
+                );
+                let _ = writeln!(self.out, "  store {{ ptr, i64 }} {s1}, ptr {d_ptr}");
+                Ok(())
+            }
+        }
+    }
+
+    pub(super) fn emit_terminator(&mut self, term: &Terminator) -> Result<(), BodyEmitError> {
+        match term {
+            Terminator::Goto { target } => {
+                let _ = writeln!(self.out, "  br label %bb{}", target.0);
+                Ok(())
+            }
+            Terminator::Switch {
+                discr,
+                arms,
+                otherwise,
+            } => {
+                let (v, lt, _) = self.emit_operand(discr)?;
+                let _ = writeln!(self.out, "  switch {lt} {v}, label %bb{} [", otherwise.0);
+                for (val, target) in arms {
+                    let _ = writeln!(self.out, "    {lt} {val}, label %bb{}", target.0);
+                }
+                self.out.push_str("  ]\n");
+                Ok(())
+            }
+            Terminator::Return { value } => {
+                let (v, lt, _) = self.emit_operand(value)?;
+                if self.emit_cancel_clear {
+                    self.out
+                        .push_str("  store i1 false, ptr @__zil_task_cancel_trap\n");
+                }
+                if lt == "void" {
+                    self.out.push_str("  ret void\n");
+                } else {
+                    let _ = writeln!(self.out, "  ret {lt} {v}");
+                }
+                Ok(())
+            }
+            Terminator::Call {
+                callee,
+                args,
+                dest,
+                target,
+                cancel,
+            } => {
+                let (d_ptr, d_ty) = self.emit_place_ptr(dest)?;
+                let d_llvm = llvm_ty(self.tys(), d_ty)?;
+                let was_closing_slot = if cancel.is_some() {
+                    let pre_slot = self.fresh();
+                    let pre_ct = self.fresh();
+                    let pre_has = self.fresh();
+                    let pre_chk = format!("cc_pre_{}", self.tmp);
+                    let pre_done = format!("cc_predone_{}", self.tmp);
+                    self.tmp += 1;
+                    let pre_stp = self.fresh();
+                    let pre_st = self.fresh();
+                    let pre_is = self.fresh();
+                    let _ = writeln!(self.out, "  {pre_slot} = alloca i1");
+                    let _ = writeln!(self.out, "  store i1 0, ptr {pre_slot}");
+                    let _ = writeln!(self.out, "  {pre_ct} = load ptr, ptr @__zil_current_task");
+                    let _ = writeln!(self.out, "  {pre_has} = icmp ne ptr {pre_ct}, null");
+                    let _ = writeln!(
+                        self.out,
+                        "  br i1 {pre_has}, label %{pre_chk}, label %{pre_done}"
+                    );
+                    let _ = writeln!(self.out, "{pre_chk}:");
+                    let _ = writeln!(
+                        self.out,
+                        "  {pre_stp} = getelementptr inbounds %__zil_task_hdr, ptr {pre_ct}, i32 0, i32 0"
+                    );
+                    let _ = writeln!(self.out, "  {pre_st} = load i32, ptr {pre_stp}");
+                    let _ = writeln!(self.out, "  {pre_is} = icmp eq i32 {pre_st}, 4");
+                    let _ = writeln!(self.out, "  store i1 {pre_is}, ptr {pre_slot}");
+                    let _ = writeln!(self.out, "  br label %{pre_done}");
+                    let _ = writeln!(self.out, "{pre_done}:");
+                    Some(pre_slot)
+                } else {
+                    None
+                };
+                match callee {
+                    Callee::Direct(fid) => {
+                        let mut arg_strs = Vec::new();
+                        for a in args {
+                            let (v, lt, _) = self.emit_operand(a)?;
+                            if lt != "void" {
+                                arg_strs.push(format!("{lt} {v}"));
+                            }
+                        }
+                        let sym = self.use_fn(*fid);
+                        if d_llvm == "void" {
+                            let _ =
+                                writeln!(self.out, "  call void @{sym}({})", arg_strs.join(", "));
+                        } else {
+                            let r = self.fresh();
+                            let _ = writeln!(
+                                self.out,
+                                "  {r} = call {d_llvm} @{sym}({})",
+                                arg_strs.join(", ")
+                            );
+                            let _ = writeln!(self.out, "  store {d_llvm} {r}, ptr {d_ptr}");
+                        }
+                    }
+                    Callee::Foreign(fid) => {
+                        let mut arg_strs = Vec::new();
+                        for a in args {
+                            let (v, lt, _) = self.emit_operand(a)?;
+                            if lt != "void" {
+                                arg_strs.push(format!("{lt} {v}"));
+                            }
+                        }
+                        let sym = sanitize_symbol(&self.module.foreigns[fid.index()].symbol);
+                        if d_llvm == "void" {
+                            let _ =
+                                writeln!(self.out, "  call void @{sym}({})", arg_strs.join(", "));
+                        } else {
+                            let r = self.fresh();
+                            let _ = writeln!(
+                                self.out,
+                                "  {r} = call {d_llvm} @{sym}({})",
+                                arg_strs.join(", ")
+                            );
+                            let _ = writeln!(self.out, "  store {d_llvm} {r}, ptr {d_ptr}");
+                        }
+                    }
+                    Callee::Indirect(op) => {
+                        let (fptr, _, _) = self.emit_operand(op)?;
+                        let mut arg_strs = Vec::new();
+                        for a in args {
+                            let (v, lt, _) = self.emit_operand(a)?;
+                            if lt != "void" {
+                                arg_strs.push(format!("{lt} {v}"));
+                            }
+                        }
+                        if d_llvm == "void" {
+                            let _ =
+                                writeln!(self.out, "  call void {fptr}({})", arg_strs.join(", "));
+                        } else {
+                            let r = self.fresh();
+                            let _ = writeln!(
+                                self.out,
+                                "  {r} = call {d_llvm} {fptr}({})",
+                                arg_strs.join(", ")
+                            );
+                            let _ = writeln!(self.out, "  store {d_llvm} {r}, ptr {d_ptr}");
+                        }
+                    }
+                    Callee::Closure {
+                        closure,
+                        mode: ClosureCallMode::Shared | ClosureCallMode::Mut | ClosureCallMode::Once,
+                    } => {
+                        let (env_ptr, c_ty) = self.emit_place_ptr(closure)?;
+                        let Some(TyKind::Closure { def, .. }) = self.tys().get(c_ty) else {
+                            return Err(BodyEmitError::new("closure call on non-closure"));
+                        };
+                        let c_fn_id = self
+                            .module
+                            .functions
+                            .iter()
+                            .position(|f| f.body.closure == Some(*def))
+                            .map(FnId::from_index)
+                            .ok_or_else(|| BodyEmitError::new("closure body function missing"))?;
+                        let sym = self.use_fn(c_fn_id).to_owned();
+                        let mut arg_strs = vec![format!("ptr {env_ptr}")];
+                        for a in args {
+                            let (v, lt, _) = self.emit_operand(a)?;
+                            if lt != "void" {
+                                arg_strs.push(format!("{lt} {v}"));
+                            }
+                        }
+                        if d_llvm == "void" {
+                            let _ =
+                                writeln!(self.out, "  call void @{sym}({})", arg_strs.join(", "));
+                        } else {
+                            let r = self.fresh();
+                            let _ = writeln!(
+                                self.out,
+                                "  {r} = call {d_llvm} @{sym}({})",
+                                arg_strs.join(", ")
+                            );
+                            let _ = writeln!(self.out, "  store {d_llvm} {r}, ptr {d_ptr}");
+                        }
+                    }
+                    Callee::Intrinsic(op) => self.emit_intrinsic(*op, args, &d_ptr, d_ty)?,
+                    Callee::DynSlot { object, slot } => {
+                        let (obj_v, obj_lt, _obj_ty) = self.emit_operand(object)?;
+                        let fat = if obj_lt == "ptr" {
+                            let f = self.fresh();
+                            let _ = writeln!(self.out, "  {f} = load {{ ptr, ptr }}, ptr {obj_v}");
+                            f
+                        } else {
+                            obj_v
+                        };
+                        let data = self.fresh();
+                        let vt = self.fresh();
+                        let slot_p = self.fresh();
+                        let fn_p = self.fresh();
+                        let _ =
+                            writeln!(self.out, "  {data} = extractvalue {{ ptr, ptr }} {fat}, 0");
+                        let _ = writeln!(self.out, "  {vt} = extractvalue {{ ptr, ptr }} {fat}, 1");
+                        let slot_idx = (*slot as u64) + 1;
+                        let _ = writeln!(
+                            self.out,
+                            "  {slot_p} = getelementptr inbounds ptr, ptr {vt}, i64 {slot_idx}"
+                        );
+                        let _ = writeln!(self.out, "  {fn_p} = load ptr, ptr {slot_p}");
+                        let mut arg_strs = Vec::with_capacity(1 + args.len());
+                        arg_strs.push(format!("ptr {data}"));
+                        for a in args {
+                            let (v, lt, _) = self.emit_operand(a)?;
+                            if lt != "void" {
+                                arg_strs.push(format!("{lt} {v}"));
+                            }
+                        }
+                        if d_llvm == "void" {
+                            let _ =
+                                writeln!(self.out, "  call void {fn_p}({})", arg_strs.join(", "));
+                        } else {
+                            let r = self.fresh();
+                            let _ = writeln!(
+                                self.out,
+                                "  {r} = call {d_llvm} {fn_p}({})",
+                                arg_strs.join(", ")
+                            );
+                            let _ = writeln!(self.out, "  store {d_llvm} {r}, ptr {d_ptr}");
+                        }
+                    }
+                }
+                if let Some(cancel_bb) = cancel {
+                    let was_cl = self.fresh();
+                    let ct = self.fresh();
+                    let has_ct = self.fresh();
+                    let not_pre = self.fresh();
+                    let can_chk = self.fresh();
+                    let chk_lbl = format!("cc_chk_{}", self.tmp);
+                    self.tmp += 1;
+                    let cst_p = self.fresh();
+                    let cst = self.fresh();
+                    let is_canc = self.fresh();
+                    let pre_slot = was_closing_slot.as_deref().unwrap();
+                    let _ = writeln!(self.out, "  {was_cl} = load i1, ptr {pre_slot}");
+                    let _ = writeln!(self.out, "  {not_pre} = xor i1 {was_cl}, true");
+                    let _ = writeln!(self.out, "  {ct} = load ptr, ptr @__zil_current_task");
+                    let _ = writeln!(self.out, "  {has_ct} = icmp ne ptr {ct}, null");
+                    let _ = writeln!(self.out, "  {can_chk} = and i1 {not_pre}, {has_ct}");
+                    let _ = writeln!(
+                        self.out,
+                        "  br i1 {can_chk}, label %{chk_lbl}, label %bb{}",
+                        target.0
+                    );
+                    let _ = writeln!(self.out, "{chk_lbl}:");
+                    let _ = writeln!(
+                        self.out,
+                        "  {cst_p} = getelementptr inbounds %__zil_task_hdr, ptr {ct}, i32 0, i32 0"
+                    );
+                    let _ = writeln!(self.out, "  {cst} = load i32, ptr {cst_p}");
+                    let _ = writeln!(self.out, "  {is_canc} = icmp eq i32 {cst}, 4");
+                    let _ = writeln!(
+                        self.out,
+                        "  br i1 {is_canc}, label %bb{}, label %bb{}",
+                        cancel_bb.0, target.0
+                    );
+                } else {
+                    let _ = writeln!(self.out, "  br label %bb{}", target.0);
+                }
+                Ok(())
+            }
+            Terminator::Assert {
+                cond,
+                expected,
+                target,
+                trap:
+                    TrapKind::Bounds
+                    | TrapKind::Overflow
+                    | TrapKind::DivideByZero
+                    | TrapKind::Conversion
+                    | TrapKind::Explicit
+                    | TrapKind::Cancel,
+            } => {
+                let (cv, _, _) = self.emit_operand(cond)?;
+                let fail_bb = self.fresh();
+                let fail_label = &fail_bb[1..];
+                if *expected {
+                    let _ = writeln!(
+                        self.out,
+                        "  br i1 {cv}, label %bb{}, label %{fail_label}",
+                        target.0
+                    );
+                } else {
+                    let _ = writeln!(
+                        self.out,
+                        "  br i1 {cv}, label %{fail_label}, label %bb{}",
+                        target.0
+                    );
+                }
+                let _ = writeln!(
+                    self.out,
+                    "{fail_label}:\n  call void @abort()\n  unreachable"
+                );
+                Ok(())
+            }
+            Terminator::Unreachable => {
+                self.out.push_str("  unreachable\n");
+                Ok(())
+            }
+            Terminator::Trap(TrapKind::Cancel) => {
+                self.out
+                    .push_str("  store i1 true, ptr @__zil_task_cancel_trap\n");
+                let ret_llvm = llvm_ty(self.tys(), self.body.result)?;
+                if ret_llvm == "void" {
+                    self.out.push_str("  ret void\n");
+                } else {
+                    let _ = writeln!(self.out, "  ret {ret_llvm} zeroinitializer");
+                }
+                Ok(())
+            }
+            Terminator::Trap(
+                TrapKind::Bounds
+                | TrapKind::Overflow
+                | TrapKind::DivideByZero
+                | TrapKind::Conversion
+                | TrapKind::Explicit,
+            ) => {
+                self.out.push_str("  call void @abort()\n  unreachable\n");
+                Ok(())
+            }
+        }
+    }
+}

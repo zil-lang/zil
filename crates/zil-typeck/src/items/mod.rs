@@ -1,0 +1,2413 @@
+//! resolve + collect: the item table of a single- or multi-module program
+//! and the semantic form of every declaration.
+//!
+//! Declarations become templates over their own type parameters
+//! (`TyData::Param`). Field identity is "declaration + variant + ordinal";
+//! names are kept for diagnostics and source resolution only.
+
+use crate::ModuleInput;
+use crate::diag;
+use crate::thir::{FnRef, ForeignRef};
+use crate::ty::{AdtRef, OpaqueKind, ScopeAddrSpec, TraitRef, Ty, TyData, Types};
+use std::collections::{HashMap, HashSet};
+use zil_base::{Diagnostic, Span};
+use zil_ir::body::{AdtKind, ClosureKind, FloatTy, IntTy, ScopeAddr};
+use zil_syntax::ast;
+
+/// Context describing what bare `@` (and `self` inside a `struct @S`) binds to
+/// while resolving type expressions.
+#[derive(Clone, Copy, Debug)]
+pub struct BareScopeDefault {
+    pub scope: Option<u32>,
+    pub addr: ScopeAddrSpec,
+}
+
+/// Optional local-scope lookup passed from expression type-checking when
+/// resolving type annotations like `Node@blk` or `Node@g`.
+#[derive(Clone, Debug)]
+pub struct LocalScopeBinding {
+    pub name: String,
+    pub region: Option<u32>,
+    pub addr: ScopeAddrSpec,
+}
+
+/// Synthetic final field name appended to every `struct @S` ADT to hold its
+/// backing `OpaqueKind::ScopeArena(addr)` slot storage.
+pub const SCOPE_ARENA_FIELD_NAME: &str = "__scope_arena";
+
+/// Prelude `AdtRef` for `struct AllocError<T> { pub value: T }`.
+pub const ALLOC_ERROR_ADT: AdtRef = AdtRef(9);
+
+pub fn ast_scope_addr_to_ir(addr: ast::ScopeAddr) -> ScopeAddr {
+    match addr {
+        ast::ScopeAddr::Native => ScopeAddr::Native,
+        ast::ScopeAddr::U32 => ScopeAddr::U32,
+        ast::ScopeAddr::U16 => ScopeAddr::U16,
+    }
+}
+
+mod decls;
+mod generics;
+mod impls;
+mod resolve_ty;
+
+use decls::*;
+use generics::*;
+use impls::*;
+use resolve_ty::*;
+pub use resolve_ty::{resolve_type, resolve_type_in_body};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ModIdx(pub u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ConstRef(pub u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemRef {
+    Fn(FnRef),
+    Adt(AdtRef),
+    Foreign(ForeignRef),
+    Trait(TraitRef),
+    TypeAlias(ModIdx, u32),
+    Const(ConstRef),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FnRoleSpec {
+    Normal,
+    Drop(AdtRef),
+    Abandon(AdtRef),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResultMode {
+    Default,
+    Create,
+    Give,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TraitBound {
+    pub trait_ref: TraitRef,
+    pub trait_args: Vec<Ty>,
+    /// Associated type equality bindings, e.g. `Item = i64` in `Container<Item = i64>`.
+    pub assoc_bindings: Vec<(String, Ty)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct GenericInfo {
+    pub name: String,
+    /// Declared `Copy` bound.
+    pub copy: bool,
+    /// Declared `StoreElement` bound.
+    pub store_element: bool,
+    /// Declared `SyncDrop` bound.
+    pub sync_drop: bool,
+    /// Declared `?Linear` relaxed bound (allows linear type arguments; `zil_scope.md §5.1`).
+    pub maybe_linear: bool,
+    /// Declared `Send` bound.
+    pub send: bool,
+    /// Declared `Share` bound.
+    pub share: bool,
+    /// Declared user trait bounds.
+    pub traits: Vec<TraitBound>,
+    /// Declared `Fn`/`FnMut`/`FnOnce` bound: `(kind, params, result)`.
+    pub callable: Option<(ClosureKind, Vec<Ty>, Ty)>,
+    /// If `Some(ty)`, this is a `const` generic parameter of integer type `ty`.
+    pub const_ty: Option<Ty>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TraitMethodDecl<'a> {
+    pub name: String,
+    pub generics: Vec<GenericInfo>,
+    pub region_params: Vec<String>,
+    pub params: Vec<Ty>,
+    pub result: Ty,
+    pub default_ast: Option<&'a ast::Function>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TraitDecl<'a> {
+    pub module: ModIdx,
+    pub name: String,
+    pub generics: Vec<GenericInfo>,
+    pub region_params: Vec<String>,
+    pub supertraits: Vec<TraitBound>,
+    pub assoc_types: Vec<String>,
+    pub methods: Vec<TraitMethodDecl<'a>>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct TraitImplDecl {
+    pub trait_ref: TraitRef,
+    pub generics: Vec<GenericInfo>,
+    pub where_bounds: Vec<(Ty, TraitBound)>,
+    pub trait_args: Vec<Ty>,
+    pub target: Ty,
+    pub assoc_types: Vec<(String, Ty)>,
+    pub methods: Vec<(String, FnRef)>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct InherentMethodDecl {
+    pub name: String,
+    pub fn_ref: FnRef,
+    pub public: bool,
+    pub has_self: bool,
+    pub impl_generic_count: usize,
+    pub module: ModIdx,
+}
+
+#[derive(Clone, Debug)]
+pub struct InherentImplDecl {
+    pub generics: Vec<GenericInfo>,
+    pub target: Ty,
+    pub methods: Vec<InherentMethodDecl>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ParamInfo {
+    pub name: String,
+    pub ty: Ty,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct FnDecl<'a> {
+    pub module: ModIdx,
+    /// Canonical qualified name (or bare name for an unnamed root module).
+    pub name: String,
+    pub generics: Vec<GenericInfo>,
+    pub region_params: Vec<String>,
+    pub params: Vec<ParamInfo>,
+    pub result: Ty,
+    pub self_ty: Option<Ty>,
+    pub role: FnRoleSpec,
+    pub resume_mode: zil_ir::body::ResumeMode,
+    pub state_contracts: Vec<zil_ir::body::StateContractClause>,
+    /// Unique result-only scope parameter (`fn ring() -> Node@`, `fn chain<@r>(n: i32) -> Node@r?`),
+    /// which becomes the default placement scope for the function body (`zil_scope.md §6.2`).
+    pub result_scope_param: Option<u32>,
+    /// Scope parameter indices that require a hidden `&mut ScopeArena` argument because
+    /// the function (or a callee it invokes) places slots into them.
+    pub placing_scope_params: Vec<u32>,
+    pub ast: &'a ast::Function,
+}
+
+#[derive(Clone, Debug)]
+pub struct InlineMethodDecl {
+    pub name: String,
+    pub fn_ref: FnRef,
+    pub public: bool,
+    pub has_self: bool,
+    pub host_generic_count: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct ForeignDeclInfo {
+    pub name: String,
+    pub symbol: String,
+    pub params: Vec<Ty>,
+    pub noescape_params: Vec<u32>,
+    pub callback_role: Option<zil_ir::body::ForeignCallbackRole>,
+    pub thread_async_driver_transfer: bool,
+    pub result: Ty,
+    pub span: Span,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VariantShape {
+    Unit,
+    Tuple,
+    Record,
+}
+
+#[derive(Clone, Debug)]
+pub struct FieldDecl {
+    pub name: String,
+    pub ty: Ty,
+    pub default: Option<ast::Expr>,
+    pub public: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct VariantDecl {
+    pub name: String,
+    pub shape: VariantShape,
+    pub fields: Vec<FieldDecl>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AdtDecl {
+    pub module: ModIdx,
+    pub name: String,
+    pub kind: AdtKind,
+    pub generics: Vec<String>,
+    /// Per type-generic-parameter flag recording whether `?Linear` was declared (`zil_scope.md §5.1`).
+    pub maybe_linear_params: Vec<bool>,
+    pub region_params: u32,
+    pub variants: Vec<VariantDecl>,
+    pub methods: Vec<InlineMethodDecl>,
+    pub user_drop: bool,
+    /// `true` when `impl Linear for Self` defines `fn abandon(self)` (`zil_scope.md §5.1`).
+    pub is_linear: bool,
+    /// `true` when `impl !Send for Self {}` opts out of auto `Send` (`zil_scope.md §9`).
+    pub not_send: bool,
+    /// `true` when `impl !Share for Self {}` opts out of auto `Share` (`zil_scope.md §9`).
+    pub not_share: bool,
+    /// `Some(addr)` when declared as a scope-owning `struct @S` / `struct @S: u32` / `struct @S: u16`.
+    pub scope_addr: Option<ScopeAddr>,
+    /// `true` when an ordinary struct/enum carries an implicit scope parameter due to bare `T@` fields.
+    pub implicit_scope_param: bool,
+    /// Explicit minimum alignment from `#[align(N)]` (validated power of two).
+    pub min_align: Option<u32>,
+}
+
+impl AdtDecl {
+    pub fn variant_named(&self, name: &str) -> Option<u32> {
+        self.variants
+            .iter()
+            .position(|v| v.name == name)
+            .map(|i| i as u32)
+    }
+
+    pub fn method_named(&self, name: &str) -> Option<&InlineMethodDecl> {
+        self.methods.iter().find(|m| m.name == name)
+    }
+
+    #[allow(dead_code)]
+    pub fn has_scope_arena(&self) -> bool {
+        self.scope_addr.is_some()
+    }
+
+    /// Number of user-visible fields on `variant` (excludes the synthetic `__scope_arena` field).
+    pub fn user_field_count(&self, variant: u32) -> usize {
+        let total = self.variants[variant as usize].fields.len();
+        if self.scope_addr.is_some() && variant == 0 && total > 0 {
+            total - 1
+        } else {
+            total
+        }
+    }
+
+    /// Field index of the synthetic `__scope_arena` field on a `struct @S`.
+    #[allow(dead_code)]
+    pub fn scope_arena_field_idx(&self) -> Option<u32> {
+        if self.scope_addr.is_some() && !self.variants.is_empty() {
+            let n = self.variants[0].fields.len();
+            if n > 0 {
+                return Some((n - 1) as u32);
+            }
+        }
+        None
+    }
+}
+
+#[derive(Default)]
+pub struct ModuleScope {
+    pub path: String,
+    pub names: HashMap<String, ItemRef>,
+    pub publics: HashSet<String>,
+    pub imports: HashMap<String, ModIdx>,
+    pub type_aliases: Vec<(usize, Ty)>,
+    pub const_u32: HashMap<String, u32>,
+}
+
+pub struct ConstDeclInfo<'a> {
+    pub module: ModIdx,
+    pub name: String,
+    pub ty: Option<Ty>,
+    pub value: Option<&'a ast::Expr>,
+}
+
+pub struct Items<'a> {
+    pub modules: Vec<ModuleScope>,
+    pub mod_by_path: HashMap<String, ModIdx>,
+    pub fns: Vec<FnDecl<'a>>,
+    pub adts: Vec<AdtDecl>,
+    pub foreigns: Vec<ForeignDeclInfo>,
+    pub traits: Vec<TraitDecl<'a>>,
+    pub trait_impls: Vec<TraitImplDecl>,
+    pub inherent_impls: Vec<InherentImplDecl>,
+    pub adt_kinds: Vec<AdtKind>,
+    pub adt_scope_addrs: Vec<Option<ScopeAddr>>,
+    pub adt_implicit_scope: Vec<bool>,
+    pub consts: Vec<ConstDeclInfo<'a>>,
+}
+
+impl<'a> Items<'a> {
+    pub fn adt(&self, adt: AdtRef) -> &AdtDecl {
+        &self.adts[adt.0 as usize]
+    }
+    pub fn func(&self, f: FnRef) -> &FnDecl<'a> {
+        &self.fns[f.0 as usize]
+    }
+    pub fn foreign(&self, f: ForeignRef) -> &ForeignDeclInfo {
+        &self.foreigns[f.0 as usize]
+    }
+    pub fn trait_decl(&self, t: TraitRef) -> &TraitDecl<'a> {
+        &self.traits[t.0 as usize]
+    }
+    pub fn const_decl(&self, c: ConstRef) -> &ConstDeclInfo<'a> {
+        &self.consts[c.0 as usize]
+    }
+
+    /// Resolves a bare or module-qualified item path from module `from`.
+    pub fn eval_const_u32(&self, expr: &ast::Expr, from: ModIdx) -> Option<u32> {
+        eval_const_u32(expr, from, &self.modules, &self.mod_by_path)
+    }
+
+    pub fn lookup_item(&self, from: ModIdx, path: &[String]) -> Option<ItemRef> {
+        lookup_item_in(&self.modules, &self.mod_by_path, from, path)
+    }
+
+    /// Resolves a path to an ADT, following type aliases whose target is an ADT.
+    pub fn resolve_adt_of(&self, from: ModIdx, path: &[String], types: &Types) -> Option<AdtRef> {
+        match self.lookup_item(from, path) {
+            Some(ItemRef::Adt(adt)) => Some(adt),
+            Some(ItemRef::TypeAlias(ta_mod, ta_idx)) => {
+                let (_, target) = self.modules[ta_mod.0 as usize].type_aliases[ta_idx as usize];
+                if let TyData::Adt { adt, .. } = types.data(target) {
+                    Some(*adt)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns all trait bounds entailed by `bound` (starting with `bound` itself,
+    /// followed by transitive supertraits with substituted type arguments and
+    /// associated type bindings). Guards against cyclic supertrait hierarchies.
+    pub fn supertrait_closure(
+        &self,
+        bound: &TraitBound,
+        self_ty: Option<Ty>,
+        types: &mut Types,
+    ) -> Vec<TraitBound> {
+        let mut result = Vec::new();
+        let mut visited: Vec<TraitRef> = Vec::new();
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back(bound.clone());
+        while let Some(cur) = queue.pop_front() {
+            if visited.contains(&cur.trait_ref) {
+                continue;
+            }
+            visited.push(cur.trait_ref);
+            let tr = self.trait_decl(cur.trait_ref);
+            let supertraits = tr.supertraits.clone();
+            for st in supertraits {
+                let inst_args: Vec<Ty> = st
+                    .trait_args
+                    .iter()
+                    .map(|t| match self_ty {
+                        Some(st_ty) => types.subst_with_self(*t, &cur.trait_args, st_ty),
+                        None => types.subst(*t, &cur.trait_args),
+                    })
+                    .collect();
+                let inst_assoc: Vec<(String, Ty)> = st
+                    .assoc_bindings
+                    .iter()
+                    .map(|(n, t)| {
+                        let sub = match self_ty {
+                            Some(st_ty) => types.subst_with_self(*t, &cur.trait_args, st_ty),
+                            None => types.subst(*t, &cur.trait_args),
+                        };
+                        (n.clone(), sub)
+                    })
+                    .collect();
+                queue.push_back(TraitBound {
+                    trait_ref: st.trait_ref,
+                    trait_args: inst_args,
+                    assoc_bindings: inst_assoc,
+                });
+            }
+            result.push(cur);
+        }
+        result
+    }
+
+    /// Whether `ty` is `Copy` under the generic environment `env_generics`.
+    pub fn is_copy_in_env(&self, ty: Ty, env_generics: &[GenericInfo], types: &mut Types) -> bool {
+        self.is_copy_depth(ty, env_generics, types, 0)
+    }
+
+    fn is_copy_depth(
+        &self,
+        ty: Ty,
+        env_generics: &[GenericInfo],
+        types: &mut Types,
+        depth: u32,
+    ) -> bool {
+        if depth > 64 {
+            return false;
+        }
+        let ty = self.normalize_ty_in_env(ty, env_generics, types);
+        match types.data(types.shallow(ty)).clone() {
+            TyData::Unit
+            | TyData::Type
+            | TyData::ConstParam(_)
+            | TyData::ConstU32(_)
+            | TyData::Bool
+            | TyData::Never
+            | TyData::Int(_)
+            | TyData::Float(_)
+            | TyData::Error => true,
+            TyData::Tuple(items) | TyData::Union(items) => items
+                .iter()
+                .all(|t| self.is_copy_depth(*t, env_generics, types, depth + 1)),
+            TyData::Array { element, .. } | TyData::ArrayConst { element, .. } => {
+                self.is_copy_depth(element, env_generics, types, depth + 1)
+            }
+            TyData::Slice(_) | TyData::SelfParam => false,
+            TyData::Ref { mutable, .. } => !mutable,
+            TyData::ScopePtr { .. } => true,
+            TyData::RawPtr { .. } => true,
+            TyData::Desc(_) | TyData::FnPtr { .. } => true,
+            TyData::Closure { .. }
+            | TyData::ImplCallable { .. }
+            | TyData::Dyn { .. }
+            | TyData::OwnedDyn { .. } => false,
+            TyData::Managed(_) => false,
+            TyData::Opaque(
+                OpaqueKind::ForeignHandle
+                | OpaqueKind::ForeignCallback { .. }
+                | OpaqueKind::PoolKey(_),
+            ) => true,
+            TyData::Opaque(
+                OpaqueKind::ByteBuffer
+                | OpaqueKind::CVoid
+                | OpaqueKind::OwnedStore(_)
+                | OpaqueKind::Mutex(_)
+                | OpaqueKind::MutexGuard(_)
+                | OpaqueKind::Task { .. }
+                | OpaqueKind::Registration(_)
+                | OpaqueKind::AsyncRegistration(_)
+                | OpaqueKind::SyncCell(_)
+                | OpaqueKind::ScopeArena(_)
+                | OpaqueKind::Pool(_)
+                | OpaqueKind::Cell(_),
+            ) => false,
+            TyData::ErrorUnion { ok, err } => {
+                self.is_copy_depth(ok, env_generics, types, depth + 1)
+                    && self.is_copy_depth(err, env_generics, types, depth + 1)
+            }
+            TyData::Param(i) => env_generics.get(i as usize).is_some_and(|g| g.copy),
+            TyData::Adt { adt, args, .. } => {
+                let decl = self.adt(adt);
+                if decl.scope_addr.is_some() || decl.user_drop || decl.is_linear {
+                    return false;
+                }
+                match decl.kind {
+                    AdtKind::Record | AdtKind::Enum => {
+                        let fields: Vec<Ty> = decl
+                            .variants
+                            .iter()
+                            .flat_map(|v| v.fields.iter().map(|f| f.ty))
+                            .collect();
+                        fields.into_iter().all(|f| {
+                            let t = types.subst(f, &args);
+                            self.is_copy_depth(t, env_generics, types, depth + 1)
+                        })
+                    }
+                    AdtKind::Package | AdtKind::Resource => false,
+                }
+            }
+            TyData::Assoc { .. } | TyData::Var(_) => false,
+        }
+    }
+
+    /// Returns `true` when `ty` carries a linear obligation (`zil_scope.md §5.1`).
+    pub fn is_linear(&self, ty: Ty, env_generics: &[GenericInfo], types: &mut Types) -> bool {
+        self.is_linear_depth(ty, env_generics, types, 0)
+    }
+
+    fn is_linear_depth(
+        &self,
+        ty: Ty,
+        env_generics: &[GenericInfo],
+        types: &mut Types,
+        depth: u32,
+    ) -> bool {
+        if depth > 24 {
+            return false;
+        }
+        let ty = types.shallow(ty);
+        match types.data(ty).clone() {
+            TyData::Adt { adt, args, .. } => {
+                let decl = self.adt(adt);
+                if decl.is_linear {
+                    return true;
+                }
+                let fields: Vec<Ty> = decl
+                    .variants
+                    .iter()
+                    .flat_map(|v| v.fields.iter().map(|f| f.ty))
+                    .collect();
+                fields.into_iter().any(|f| {
+                    let t = types.subst(f, &args);
+                    self.is_linear_depth(t, env_generics, types, depth + 1)
+                })
+            }
+            TyData::Tuple(elems) | TyData::Union(elems) => elems
+                .into_iter()
+                .any(|e| self.is_linear_depth(e, env_generics, types, depth + 1)),
+            TyData::Array { element, .. }
+            | TyData::ArrayConst { element, .. }
+            | TyData::Slice(element)
+            | TyData::Managed(element)
+            | TyData::Desc(element) => {
+                self.is_linear_depth(element, env_generics, types, depth + 1)
+            }
+            TyData::ErrorUnion { ok, err } => {
+                self.is_linear_depth(ok, env_generics, types, depth + 1)
+                    || self.is_linear_depth(err, env_generics, types, depth + 1)
+            }
+            TyData::Opaque(
+                OpaqueKind::OwnedStore(e)
+                | OpaqueKind::Pool(e)
+                | OpaqueKind::Cell(e)
+                | OpaqueKind::Mutex(e)
+                | OpaqueKind::MutexGuard(e),
+            ) => self.is_linear_depth(e, env_generics, types, depth + 1),
+            TyData::Param(i) => env_generics.get(i as usize).is_some_and(|g| g.maybe_linear),
+            TyData::Unit
+            | TyData::Type
+            | TyData::ConstParam(_)
+            | TyData::ConstU32(_)
+            | TyData::Bool
+            | TyData::Never
+            | TyData::Int(_)
+            | TyData::Float(_)
+            | TyData::Ref { .. }
+            | TyData::ScopePtr { .. }
+            | TyData::RawPtr { .. }
+            | TyData::FnPtr { .. }
+            | TyData::Closure { .. }
+            | TyData::ImplCallable { .. }
+            | TyData::Dyn { .. }
+            | TyData::OwnedDyn { .. }
+            | TyData::Assoc { .. }
+            | TyData::SelfParam
+            | TyData::Var(_)
+            | TyData::Error
+            | TyData::Opaque(
+                OpaqueKind::ByteBuffer
+                | OpaqueKind::ForeignHandle
+                | OpaqueKind::CVoid
+                | OpaqueKind::ForeignCallback { .. }
+                | OpaqueKind::SyncCell(_)
+                | OpaqueKind::ScopeArena(_)
+                | OpaqueKind::PoolKey(_)
+                | OpaqueKind::Task { .. }
+                | OpaqueKind::Registration(_)
+                | OpaqueKind::AsyncRegistration(_),
+            ) => false,
+        }
+    }
+
+    /// Returns `true` when `ty` may safely be moved across thread boundaries (`zil_scope.md §9`).
+    pub fn is_send(&self, ty: Ty, env_generics: &[GenericInfo], types: &mut Types) -> bool {
+        self.is_send_depth(ty, env_generics, types, 0)
+    }
+
+    fn is_send_depth(
+        &self,
+        ty: Ty,
+        env_generics: &[GenericInfo],
+        types: &mut Types,
+        depth: u32,
+    ) -> bool {
+        if depth > 24 {
+            return true;
+        }
+        let ty = types.shallow(ty);
+        match types.data(ty).clone() {
+            TyData::Ref {
+                mutable: false,
+                pointee,
+                ..
+            } => self.is_share_depth(pointee, env_generics, types, depth + 1),
+            TyData::Ref {
+                mutable: true,
+                pointee,
+                ..
+            }
+            | TyData::ScopePtr { pointee, .. } => {
+                self.is_send_depth(pointee, env_generics, types, depth + 1)
+            }
+            TyData::RawPtr { .. } => false,
+            TyData::Adt { adt, args, .. } => {
+                let decl = self.adt(adt);
+                if decl.not_send {
+                    return false;
+                }
+                let fields: Vec<Ty> = decl
+                    .variants
+                    .iter()
+                    .flat_map(|v| v.fields.iter().map(|f| f.ty))
+                    .collect();
+                fields.into_iter().all(|f| {
+                    let t = types.subst(f, &args);
+                    self.is_send_depth(t, env_generics, types, depth + 1)
+                })
+            }
+            TyData::Tuple(elems) | TyData::Union(elems) => elems
+                .into_iter()
+                .all(|e| self.is_send_depth(e, env_generics, types, depth + 1)),
+            TyData::Array { element, .. }
+            | TyData::ArrayConst { element, .. }
+            | TyData::Slice(element)
+            | TyData::Managed(element)
+            | TyData::Desc(element) => self.is_send_depth(element, env_generics, types, depth + 1),
+            TyData::ErrorUnion { ok, err } => {
+                self.is_send_depth(ok, env_generics, types, depth + 1)
+                    && self.is_send_depth(err, env_generics, types, depth + 1)
+            }
+            TyData::Opaque(
+                OpaqueKind::OwnedStore(e)
+                | OpaqueKind::Pool(e)
+                | OpaqueKind::Cell(e)
+                | OpaqueKind::Mutex(e),
+            ) => self.is_send_depth(e, env_generics, types, depth + 1),
+            TyData::Opaque(OpaqueKind::MutexGuard(_)) => false,
+            TyData::Param(i) => env_generics.get(i as usize).is_some_and(|g| g.send),
+            TyData::Unit
+            | TyData::Type
+            | TyData::ConstParam(_)
+            | TyData::ConstU32(_)
+            | TyData::Bool
+            | TyData::Never
+            | TyData::Int(_)
+            | TyData::Float(_)
+            | TyData::FnPtr { .. }
+            | TyData::Closure { .. }
+            | TyData::ImplCallable { .. }
+            | TyData::Dyn { .. }
+            | TyData::OwnedDyn { .. }
+            | TyData::Assoc { .. }
+            | TyData::SelfParam
+            | TyData::Var(_)
+            | TyData::Error
+            | TyData::Opaque(
+                OpaqueKind::ByteBuffer
+                | OpaqueKind::ForeignHandle
+                | OpaqueKind::CVoid
+                | OpaqueKind::ForeignCallback { .. }
+                | OpaqueKind::SyncCell(_)
+                | OpaqueKind::ScopeArena(_)
+                | OpaqueKind::PoolKey(_)
+                | OpaqueKind::Task { .. }
+                | OpaqueKind::Registration(_)
+                | OpaqueKind::AsyncRegistration(_),
+            ) => true,
+        }
+    }
+
+    /// Returns `true` when `&T` may safely be shared across thread boundaries (`zil_scope.md §9`).
+    pub fn is_share(&self, ty: Ty, env_generics: &[GenericInfo], types: &mut Types) -> bool {
+        self.is_share_depth(ty, env_generics, types, 0)
+    }
+
+    fn is_share_depth(
+        &self,
+        ty: Ty,
+        env_generics: &[GenericInfo],
+        types: &mut Types,
+        depth: u32,
+    ) -> bool {
+        if depth > 24 {
+            return true;
+        }
+        let ty = types.shallow(ty);
+        match types.data(ty).clone() {
+            TyData::Opaque(OpaqueKind::Cell(_)) | TyData::RawPtr { .. } => false,
+            TyData::Opaque(OpaqueKind::Mutex(e)) => {
+                self.is_send_depth(e, env_generics, types, depth + 1)
+            }
+            TyData::Opaque(OpaqueKind::OwnedStore(e) | OpaqueKind::Pool(e)) => {
+                self.is_share_depth(e, env_generics, types, depth + 1)
+            }
+            TyData::Opaque(OpaqueKind::MutexGuard(_)) => false,
+            TyData::Ref { pointee, .. } | TyData::ScopePtr { pointee, .. } => {
+                self.is_share_depth(pointee, env_generics, types, depth + 1)
+            }
+            TyData::Adt { adt, args, .. } => {
+                let decl = self.adt(adt);
+                if decl.not_share {
+                    return false;
+                }
+                let fields: Vec<Ty> = decl
+                    .variants
+                    .iter()
+                    .flat_map(|v| v.fields.iter().map(|f| f.ty))
+                    .collect();
+                fields.into_iter().all(|f| {
+                    let t = types.subst(f, &args);
+                    self.is_share_depth(t, env_generics, types, depth + 1)
+                })
+            }
+            TyData::Tuple(elems) | TyData::Union(elems) => elems
+                .into_iter()
+                .all(|e| self.is_share_depth(e, env_generics, types, depth + 1)),
+            TyData::Array { element, .. }
+            | TyData::ArrayConst { element, .. }
+            | TyData::Slice(element)
+            | TyData::Managed(element)
+            | TyData::Desc(element) => self.is_share_depth(element, env_generics, types, depth + 1),
+            TyData::ErrorUnion { ok, err } => {
+                self.is_share_depth(ok, env_generics, types, depth + 1)
+                    && self.is_share_depth(err, env_generics, types, depth + 1)
+            }
+            TyData::Param(i) => env_generics.get(i as usize).is_some_and(|g| g.share),
+            TyData::Unit
+            | TyData::Type
+            | TyData::ConstParam(_)
+            | TyData::ConstU32(_)
+            | TyData::Bool
+            | TyData::Never
+            | TyData::Int(_)
+            | TyData::Float(_)
+            | TyData::FnPtr { .. }
+            | TyData::Closure { .. }
+            | TyData::ImplCallable { .. }
+            | TyData::Dyn { .. }
+            | TyData::OwnedDyn { .. }
+            | TyData::Assoc { .. }
+            | TyData::SelfParam
+            | TyData::Var(_)
+            | TyData::Error
+            | TyData::Opaque(
+                OpaqueKind::ByteBuffer
+                | OpaqueKind::ForeignHandle
+                | OpaqueKind::CVoid
+                | OpaqueKind::ForeignCallback { .. }
+                | OpaqueKind::SyncCell(_)
+                | OpaqueKind::ScopeArena(_)
+                | OpaqueKind::PoolKey(_)
+                | OpaqueKind::Task { .. }
+                | OpaqueKind::Registration(_)
+                | OpaqueKind::AsyncRegistration(_),
+            ) => true,
+        }
+    }
+
+    /// Matches a (possibly generic) trait impl's target pattern against `self_ty`
+    /// and verifies all impl generic bounds and `where` predicates.
+    /// Returns the substituted impl generic arguments if matched.
+    pub fn match_impl(
+        &self,
+        imp: &TraitImplDecl,
+        self_ty: Ty,
+        types: &mut Types,
+    ) -> Option<Vec<Ty>> {
+        self.match_impl_depth(imp, self_ty, &[], types, 0)
+    }
+
+    /// Matches a trait impl against `self_ty` under the generic assumptions `env_generics`.
+    pub fn match_impl_in_env(
+        &self,
+        imp: &TraitImplDecl,
+        self_ty: Ty,
+        env_generics: &[GenericInfo],
+        types: &mut Types,
+    ) -> Option<Vec<Ty>> {
+        self.match_impl_depth(imp, self_ty, env_generics, types, 0)
+    }
+
+    fn match_impl_depth(
+        &self,
+        imp: &TraitImplDecl,
+        self_ty: Ty,
+        env_generics: &[GenericInfo],
+        types: &mut Types,
+        depth: u32,
+    ) -> Option<Vec<Ty>> {
+        if depth > 16 {
+            return None;
+        }
+        let mut bindings: Vec<Option<Ty>> = vec![None; imp.generics.len()];
+        if !match_template(imp.target, self_ty, types, &mut bindings) {
+            return None;
+        }
+        let impl_args: Vec<Ty> = bindings.into_iter().collect::<Option<Vec<Ty>>>()?;
+        // Verify all generic parameter bounds on the impl block.
+        for (g, &arg) in imp.generics.iter().zip(impl_args.iter()) {
+            let arg_shallow = types.shallow(arg);
+            if matches!(types.data(arg_shallow), TyData::Error) {
+                continue;
+            }
+            if g.copy && !self.is_copy_in_env(arg_shallow, env_generics, types) {
+                return None;
+            }
+            if g.store_element
+                && matches!(
+                    types.data(arg_shallow),
+                    TyData::Ref { .. } | TyData::Desc(_)
+                )
+            {
+                return None;
+            }
+            for bound in &g.traits {
+                let inst_bound = TraitBound {
+                    trait_ref: bound.trait_ref,
+                    trait_args: bound
+                        .trait_args
+                        .iter()
+                        .map(|t| types.subst(*t, &impl_args))
+                        .collect(),
+                    assoc_bindings: bound
+                        .assoc_bindings
+                        .iter()
+                        .map(|(n, t)| (n.clone(), types.subst(*t, &impl_args)))
+                        .collect(),
+                };
+                if !self.satisfies_trait_bound_depth(
+                    arg_shallow,
+                    &inst_bound,
+                    env_generics,
+                    types,
+                    depth + 1,
+                ) {
+                    return None;
+                }
+            }
+        }
+        // Verify additional `where` predicates on the impl block.
+        for (subj, bound) in &imp.where_bounds {
+            let inst_subj = types.subst(*subj, &impl_args);
+            let inst_bound = TraitBound {
+                trait_ref: bound.trait_ref,
+                trait_args: bound
+                    .trait_args
+                    .iter()
+                    .map(|t| types.subst(*t, &impl_args))
+                    .collect(),
+                assoc_bindings: bound
+                    .assoc_bindings
+                    .iter()
+                    .map(|(n, t)| (n.clone(), types.subst(*t, &impl_args)))
+                    .collect(),
+            };
+            if !self.satisfies_trait_bound_depth(
+                inst_subj,
+                &inst_bound,
+                env_generics,
+                types,
+                depth + 1,
+            ) {
+                return None;
+            }
+        }
+        Some(impl_args)
+    }
+
+    /// Checks whether `self_ty` satisfies `bound` (including supertrait entailment,
+    /// associated type equality bindings, and blanket impl bounds) under `env_generics`.
+    pub fn satisfies_trait_bound(
+        &self,
+        self_ty: Ty,
+        bound: &TraitBound,
+        env_generics: &[GenericInfo],
+        types: &mut Types,
+    ) -> bool {
+        self.satisfies_trait_bound_depth(self_ty, bound, env_generics, types, 0)
+    }
+
+    fn satisfies_trait_bound_depth(
+        &self,
+        self_ty: Ty,
+        bound: &TraitBound,
+        env_generics: &[GenericInfo],
+        types: &mut Types,
+        depth: u32,
+    ) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        let self_ty = self.normalize_ty_in_env(self_ty, env_generics, types);
+        let self_ty = types.shallow(self_ty);
+        if matches!(types.data(self_ty), TyData::Error) {
+            return true;
+        }
+        let req_args: Vec<Ty> = bound
+            .trait_args
+            .iter()
+            .map(|t| self.normalize_ty_in_env(*t, env_generics, types))
+            .collect();
+        let req_assoc: Vec<(String, Ty)> = bound
+            .assoc_bindings
+            .iter()
+            .map(|(n, t)| (n.clone(), self.normalize_ty_in_env(*t, env_generics, types)))
+            .collect();
+
+        // 1. Check generic parameter bounds and their transitive supertrait closure.
+        if let TyData::Param(idx) = *types.data(self_ty)
+            && let Some(g) = env_generics.get(idx as usize)
+        {
+            for g_bound in &g.traits {
+                for entailed in self.supertrait_closure(g_bound, Some(self_ty), types) {
+                    if entailed.trait_ref != bound.trait_ref {
+                        continue;
+                    }
+                    let ent_args: Vec<Ty> = entailed
+                        .trait_args
+                        .iter()
+                        .map(|t| self.normalize_ty_in_env(*t, env_generics, types))
+                        .collect();
+                    if ent_args != req_args {
+                        continue;
+                    }
+                    let assoc_ok = req_assoc.iter().all(|(aname, req_ty)| {
+                        if let Some((_, rhs)) =
+                            entailed.assoc_bindings.iter().find(|(n, _)| n == aname)
+                        {
+                            let norm_rhs = self.normalize_ty_in_env(*rhs, env_generics, types);
+                            norm_rhs == *req_ty
+                        } else {
+                            let proj = types.intern(TyData::Assoc {
+                                base: self_ty,
+                                trait_ref: Some(bound.trait_ref),
+                                name: aname.clone(),
+                            });
+                            let norm_proj = self.normalize_ty_in_env(proj, env_generics, types);
+                            norm_proj == *req_ty
+                        }
+                    });
+                    if assoc_ok {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // 2. Check declared trait impls (concrete and blanket impls).
+        for imp in &self.trait_impls {
+            if imp.trait_ref != bound.trait_ref {
+                continue;
+            }
+            let Some(impl_args) =
+                self.match_impl_depth(imp, self_ty, env_generics, types, depth + 1)
+            else {
+                continue;
+            };
+            let imp_targs: Vec<Ty> = imp
+                .trait_args
+                .iter()
+                .map(|t| {
+                    let s = types.subst(*t, &impl_args);
+                    self.normalize_ty_in_env(s, env_generics, types)
+                })
+                .collect();
+            if imp_targs != req_args {
+                continue;
+            }
+            let assoc_ok = req_assoc.iter().all(|(aname, req_ty)| {
+                if let Some((_, rhs)) = imp.assoc_types.iter().find(|(n, _)| n == aname) {
+                    let s = types.subst(*rhs, &impl_args);
+                    let norm = self.normalize_ty_in_env(s, env_generics, types);
+                    norm == *req_ty
+                } else {
+                    let proj = types.intern(TyData::Assoc {
+                        base: self_ty,
+                        trait_ref: None,
+                        name: aname.clone(),
+                    });
+                    let norm = self.normalize_ty_in_env(proj, env_generics, types);
+                    norm == *req_ty
+                }
+            });
+            if assoc_ok {
+                return true;
+            }
+        }
+
+        false
+    }
+
+    /// Validates that `dyn Trait<trait_args, assoc_bindings>` is object-safe:
+    /// - Trait generic argument arity matches the trait declaration.
+    /// - Every associated type binding names a declared associated type on the trait.
+    /// - Every method has a `self` receiver (`self`, `&self`, or `&mut self`), has no
+    ///   method-level generic type parameters, and does not mention `Self` in any
+    ///   non-receiver parameter or its return type after substituting `assoc_bindings`.
+    pub fn check_dyn_object_safe(
+        &self,
+        tr: TraitRef,
+        trait_args: &[Ty],
+        assoc_bindings: &[(String, Ty)],
+        types: &mut Types,
+    ) -> Result<(), String> {
+        let decl = self.trait_decl(tr);
+        if trait_args.len() != decl.generics.len() {
+            return Err(format!(
+                "trait `{}` expects {} type argument(s), found {}",
+                decl.name,
+                decl.generics.len(),
+                trait_args.len()
+            ));
+        }
+        for (name, _) in assoc_bindings {
+            if !decl.assoc_types.iter().any(|a| a == name) {
+                return Err(format!(
+                    "trait `{}` has no associated type `{name}`",
+                    decl.name
+                ));
+            }
+        }
+        let self_param = types.intern(TyData::SelfParam);
+        let decl_name = decl.name.clone();
+        let methods = decl.methods.clone();
+        for m in methods {
+            if !m.generics.is_empty() {
+                return Err(format!(
+                    "trait `{decl_name}` is not object-safe: method `{}` has generic type parameters",
+                    m.name
+                ));
+            }
+            let Some(&first) = m.params.first() else {
+                return Err(format!(
+                    "trait `{decl_name}` is not object-safe: method `{}` has no `self` receiver",
+                    m.name
+                ));
+            };
+            let valid_receiver = match *types.data(types.shallow(first)) {
+                TyData::SelfParam => true,
+                TyData::Ref { pointee, .. } => {
+                    matches!(*types.data(types.shallow(pointee)), TyData::SelfParam)
+                }
+                TyData::Unit
+                | TyData::Type
+                | TyData::ConstU32(_)
+                | TyData::Bool
+                | TyData::Never
+                | TyData::Int(_)
+                | TyData::Float(_)
+                | TyData::Tuple(_)
+                | TyData::Array { .. }
+                | TyData::ArrayConst { .. }
+                | TyData::Slice(_)
+                | TyData::Adt { .. }
+                | TyData::RawPtr { .. }
+                | TyData::ScopePtr { .. }
+                | TyData::Managed(_)
+                | TyData::Desc(_)
+                | TyData::Opaque(_)
+                | TyData::ErrorUnion { .. }
+                | TyData::Union(_)
+                | TyData::FnPtr { .. }
+                | TyData::Closure { .. }
+                | TyData::ImplCallable { .. }
+                | TyData::Dyn { .. }
+                | TyData::OwnedDyn { .. }
+                | TyData::Param(_)
+                | TyData::ConstParam(_)
+                | TyData::Assoc { .. }
+                | TyData::Var(_)
+                | TyData::Error => false,
+            };
+            if !valid_receiver {
+                return Err(format!(
+                    "trait `{decl_name}` is not object-safe: method `{}` has no `self` receiver",
+                    m.name
+                ));
+            }
+            for &p in m.params.iter().skip(1) {
+                let t = types.subst(p, trait_args);
+                let t = types.subst_self_assoc(t, self_param, tr, assoc_bindings);
+                if types.contains_self_param(t) {
+                    return Err(format!(
+                        "trait `{decl_name}` is not object-safe: method `{}` references `Self` in a parameter type",
+                        m.name
+                    ));
+                }
+            }
+            let ret = types.subst(m.result, trait_args);
+            let ret = types.subst_self_assoc(ret, self_param, tr, assoc_bindings);
+            if types.contains_self_param(ret) {
+                return Err(format!(
+                    "trait `{decl_name}` is not object-safe: method `{}` references `Self` in its return type",
+                    m.name
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Matches a (possibly generic) inherent impl's target pattern against `self_ty`.
+    /// Returns the substituted impl generic arguments if matched.
+    pub fn match_inherent_impl(
+        &self,
+        imp: &InherentImplDecl,
+        self_ty: Ty,
+        types: &Types,
+    ) -> Option<Vec<Ty>> {
+        let mut bindings: Vec<Option<Ty>> = vec![None; imp.generics.len()];
+        if !match_template(imp.target, self_ty, types, &mut bindings) {
+            return None;
+        }
+        bindings.into_iter().collect()
+    }
+
+    /// Normalizes associated type projections (`Drain<Item>.Item -> Item`, etc.)
+    /// wherever the base type matches a declared trait impl.
+    pub fn normalize_ty(&self, ty: Ty, types: &mut Types) -> Ty {
+        self.normalize_ty_depth(ty, &[], types, 0)
+    }
+
+    /// Normalizes associated type projections under generic environment `env_generics`
+    /// (so `T.Item` normalizes to `U` when `T: Container<Item = U>` is in scope).
+    pub fn normalize_ty_in_env(
+        &self,
+        ty: Ty,
+        env_generics: &[GenericInfo],
+        types: &mut Types,
+    ) -> Ty {
+        self.normalize_ty_depth(ty, env_generics, types, 0)
+    }
+
+    fn normalize_ty_depth(
+        &self,
+        ty: Ty,
+        env_generics: &[GenericInfo],
+        types: &mut Types,
+        depth: u32,
+    ) -> Ty {
+        if depth > 32 {
+            return ty;
+        }
+        let ty = types.shallow(ty);
+        match types.data(ty).clone() {
+            TyData::Assoc {
+                base,
+                trait_ref,
+                name,
+            } => {
+                let base = self.normalize_ty_depth(base, env_generics, types, depth + 1);
+                // 1. Check generic parameter associated type equality bindings in scope.
+                if let TyData::Param(idx) = *types.data(types.shallow(base))
+                    && let Some(g) = env_generics.get(idx as usize)
+                {
+                    for g_bound in &g.traits {
+                        for entailed in self.supertrait_closure(g_bound, Some(base), types) {
+                            if trait_ref.is_some_and(|tr| tr != entailed.trait_ref) {
+                                continue;
+                            }
+                            if let Some((_, rhs)) =
+                                entailed.assoc_bindings.iter().find(|(n, _)| *n == name)
+                            {
+                                return self.normalize_ty_depth(
+                                    *rhs,
+                                    env_generics,
+                                    types,
+                                    depth + 1,
+                                );
+                            }
+                        }
+                    }
+                }
+                // 2. Check declared trait impls (respecting trait_ref when qualified).
+                for imp in &self.trait_impls {
+                    if trait_ref.is_some_and(|tr| tr != imp.trait_ref) {
+                        continue;
+                    }
+                    if let Some((_, rhs)) = imp.assoc_types.iter().find(|(n, _)| *n == name)
+                        && let Some(impl_args) =
+                            self.match_impl_depth(imp, base, env_generics, types, 0)
+                    {
+                        let subst = types.subst(*rhs, &impl_args);
+                        return self.normalize_ty_depth(subst, env_generics, types, depth + 1);
+                    }
+                }
+                types.intern(TyData::Assoc {
+                    base,
+                    trait_ref,
+                    name,
+                })
+            }
+            TyData::Adt {
+                adt,
+                args,
+                regions,
+                scope_addrs,
+            } => {
+                let args = args
+                    .into_iter()
+                    .map(|a| self.normalize_ty_depth(a, env_generics, types, depth + 1))
+                    .collect();
+                types.intern(TyData::Adt {
+                    adt,
+                    args,
+                    regions,
+                    scope_addrs,
+                })
+            }
+            TyData::Tuple(items) => {
+                let items = items
+                    .into_iter()
+                    .map(|a| self.normalize_ty_depth(a, env_generics, types, depth + 1))
+                    .collect();
+                types.intern(TyData::Tuple(items))
+            }
+            TyData::Array { element, length } => {
+                let element = self.normalize_ty_depth(element, env_generics, types, depth + 1);
+                types.intern(TyData::Array { element, length })
+            }
+            TyData::Slice(element) => {
+                let element = self.normalize_ty_depth(element, env_generics, types, depth + 1);
+                types.intern(TyData::Slice(element))
+            }
+            TyData::Ref {
+                region,
+                mutable,
+                pointee,
+            } => {
+                let pointee = self.normalize_ty_depth(pointee, env_generics, types, depth + 1);
+                types.intern(TyData::Ref {
+                    region,
+                    mutable,
+                    pointee,
+                })
+            }
+            TyData::ScopePtr {
+                scope,
+                addr,
+                pointee,
+            } => {
+                let pointee = self.normalize_ty_depth(pointee, env_generics, types, depth + 1);
+                types.intern(TyData::ScopePtr {
+                    scope,
+                    addr,
+                    pointee,
+                })
+            }
+            TyData::RawPtr { write, pointee } => {
+                let pointee = self.normalize_ty_depth(pointee, env_generics, types, depth + 1);
+                types.intern(TyData::RawPtr { write, pointee })
+            }
+            TyData::Managed(inner) => {
+                let inner = self.normalize_ty_depth(inner, env_generics, types, depth + 1);
+                types.intern(TyData::Managed(inner))
+            }
+            TyData::Desc(inner) => {
+                let inner = self.normalize_ty_depth(inner, env_generics, types, depth + 1);
+                types.intern(TyData::Desc(inner))
+            }
+            TyData::Opaque(OpaqueKind::OwnedStore(elem)) => {
+                let elem = self.normalize_ty_depth(elem, env_generics, types, depth + 1);
+                types.intern(TyData::Opaque(OpaqueKind::OwnedStore(elem)))
+            }
+            TyData::Opaque(OpaqueKind::Mutex(elem)) => {
+                let elem = self.normalize_ty_depth(elem, env_generics, types, depth + 1);
+                types.intern(TyData::Opaque(OpaqueKind::Mutex(elem)))
+            }
+            TyData::Opaque(OpaqueKind::MutexGuard(elem)) => {
+                let elem = self.normalize_ty_depth(elem, env_generics, types, depth + 1);
+                types.intern(TyData::Opaque(OpaqueKind::MutexGuard(elem)))
+            }
+            TyData::Opaque(OpaqueKind::Pool(elem)) => {
+                let elem = self.normalize_ty_depth(elem, env_generics, types, depth + 1);
+                types.intern(TyData::Opaque(OpaqueKind::Pool(elem)))
+            }
+            TyData::Opaque(OpaqueKind::Cell(elem)) => {
+                let elem = self.normalize_ty_depth(elem, env_generics, types, depth + 1);
+                types.intern(TyData::Opaque(OpaqueKind::Cell(elem)))
+            }
+            TyData::Opaque(OpaqueKind::Task { result, context }) => {
+                let result = self.normalize_ty_depth(result, env_generics, types, depth + 1);
+                let context =
+                    context.map(|c| self.normalize_ty_depth(c, env_generics, types, depth + 1));
+                types.intern(TyData::Opaque(OpaqueKind::Task { result, context }))
+            }
+            TyData::Opaque(OpaqueKind::Registration(elem)) => {
+                let elem = self.normalize_ty_depth(elem, env_generics, types, depth + 1);
+                types.intern(TyData::Opaque(OpaqueKind::Registration(elem)))
+            }
+            TyData::Opaque(OpaqueKind::AsyncRegistration(elem)) => {
+                let elem = self.normalize_ty_depth(elem, env_generics, types, depth + 1);
+                types.intern(TyData::Opaque(OpaqueKind::AsyncRegistration(elem)))
+            }
+            TyData::Opaque(OpaqueKind::ForeignCallback { params, result }) => {
+                let params = params
+                    .into_iter()
+                    .map(|a| self.normalize_ty_depth(a, env_generics, types, depth + 1))
+                    .collect();
+                let result = self.normalize_ty_depth(result, env_generics, types, depth + 1);
+                types.intern(TyData::Opaque(OpaqueKind::ForeignCallback {
+                    params,
+                    result,
+                }))
+            }
+            TyData::Opaque(
+                OpaqueKind::ByteBuffer
+                | OpaqueKind::ForeignHandle
+                | OpaqueKind::CVoid
+                | OpaqueKind::SyncCell(_)
+                | OpaqueKind::ScopeArena(_)
+                | OpaqueKind::PoolKey(_),
+            ) => ty,
+            TyData::Union(items) => {
+                let items = items
+                    .into_iter()
+                    .map(|a| self.normalize_ty_depth(a, env_generics, types, depth + 1))
+                    .collect();
+                types.canonicalize_union_raw(items)
+            }
+            TyData::ErrorUnion { ok, err } => {
+                let ok = self.normalize_ty_depth(ok, env_generics, types, depth + 1);
+                let err = self.normalize_ty_depth(err, env_generics, types, depth + 1);
+                types.intern(TyData::ErrorUnion { ok, err })
+            }
+            TyData::FnPtr { params, result } => {
+                let params = params
+                    .into_iter()
+                    .map(|a| self.normalize_ty_depth(a, env_generics, types, depth + 1))
+                    .collect();
+                let result = self.normalize_ty_depth(result, env_generics, types, depth + 1);
+                types.intern(TyData::FnPtr { params, result })
+            }
+            TyData::Closure {
+                owner,
+                id,
+                owner_args,
+                kind,
+                params,
+                result,
+            } => {
+                let owner_args = owner_args
+                    .into_iter()
+                    .map(|a| self.normalize_ty_depth(a, env_generics, types, depth + 1))
+                    .collect();
+                let params = params
+                    .into_iter()
+                    .map(|a| self.normalize_ty_depth(a, env_generics, types, depth + 1))
+                    .collect();
+                let result = self.normalize_ty_depth(result, env_generics, types, depth + 1);
+                types.intern(TyData::Closure {
+                    owner,
+                    id,
+                    owner_args,
+                    kind,
+                    params,
+                    result,
+                })
+            }
+            TyData::ImplCallable {
+                owner,
+                owner_args,
+                kind,
+                params,
+                result,
+            } => {
+                let owner_args = owner_args
+                    .into_iter()
+                    .map(|a| self.normalize_ty_depth(a, env_generics, types, depth + 1))
+                    .collect();
+                let params = params
+                    .into_iter()
+                    .map(|a| self.normalize_ty_depth(a, env_generics, types, depth + 1))
+                    .collect();
+                let result = self.normalize_ty_depth(result, env_generics, types, depth + 1);
+                types.intern(TyData::ImplCallable {
+                    owner,
+                    owner_args,
+                    kind,
+                    params,
+                    result,
+                })
+            }
+            TyData::ArrayConst { element, length } => {
+                let element = self.normalize_ty_depth(element, env_generics, types, depth + 1);
+                let length = self.normalize_ty_depth(length, env_generics, types, depth + 1);
+                if let TyData::ConstU32(n) = *types.data(length) {
+                    types.intern(TyData::Array { element, length: n })
+                } else {
+                    types.intern(TyData::ArrayConst { element, length })
+                }
+            }
+            TyData::Unit
+            | TyData::Type
+            | TyData::ConstParam(_)
+            | TyData::ConstU32(_)
+            | TyData::Bool
+            | TyData::Never
+            | TyData::Int(_)
+            | TyData::Float(_)
+            | TyData::Dyn { .. }
+            | TyData::OwnedDyn { .. }
+            | TyData::Param(_)
+            | TyData::SelfParam
+            | TyData::Var(_)
+            | TyData::Error => ty,
+        }
+    }
+}
+
+fn match_template(template: Ty, concrete: Ty, types: &Types, bindings: &mut [Option<Ty>]) -> bool {
+    let concrete = types.shallow(concrete);
+    if let TyData::Param(i) = *types.data(template) {
+        let Some(slot) = bindings.get_mut(i as usize) else {
+            return false;
+        };
+        return match *slot {
+            None => {
+                *slot = Some(concrete);
+                true
+            }
+            Some(prev) => prev == concrete,
+        };
+    }
+    match (types.data(template), types.data(concrete)) {
+        (
+            TyData::Adt {
+                adt: a1, args: xs, ..
+            },
+            TyData::Adt {
+                adt: a2, args: ys, ..
+            },
+        ) => {
+            a1 == a2
+                && xs.len() == ys.len()
+                && xs
+                    .iter()
+                    .zip(ys)
+                    .all(|(x, y)| match_template(*x, *y, types, bindings))
+        }
+        (
+            TyData::Ref {
+                mutable: m1,
+                pointee: p1,
+                ..
+            },
+            TyData::Ref {
+                mutable: m2,
+                pointee: p2,
+                ..
+            },
+        ) => m1 == m2 && match_template(*p1, *p2, types, bindings),
+        (TyData::ScopePtr { pointee: p1, .. }, TyData::ScopePtr { pointee: p2, .. }) => {
+            match_template(*p1, *p2, types, bindings)
+        }
+        (TyData::Opaque(OpaqueKind::Pool(e1)), TyData::Opaque(OpaqueKind::Pool(e2))) => {
+            match_template(*e1, *e2, types, bindings)
+        }
+        (TyData::Opaque(OpaqueKind::Cell(e1)), TyData::Opaque(OpaqueKind::Cell(e2))) => {
+            match_template(*e1, *e2, types, bindings)
+        }
+        (TyData::Tuple(xs), TyData::Tuple(ys)) => {
+            xs.len() == ys.len()
+                && xs
+                    .iter()
+                    .zip(ys)
+                    .all(|(x, y)| match_template(*x, *y, types, bindings))
+        }
+        (
+            TyData::Array {
+                element: e1,
+                length: l1,
+            },
+            TyData::Array {
+                element: e2,
+                length: l2,
+            },
+        ) => l1 == l2 && match_template(*e1, *e2, types, bindings),
+        (TyData::Slice(e1), TyData::Slice(e2))
+        | (TyData::Managed(e1), TyData::Managed(e2))
+        | (TyData::Desc(e1), TyData::Desc(e2)) => match_template(*e1, *e2, types, bindings),
+        _ => template == concrete,
+    }
+}
+
+fn lookup_item_in(
+    modules: &[ModuleScope],
+    mod_by_path: &HashMap<String, ModIdx>,
+    from: ModIdx,
+    path: &[String],
+) -> Option<ItemRef> {
+    match path {
+        [name] => modules[from.0 as usize].names.get(name).copied(),
+        [alias, name] => {
+            let target = modules[from.0 as usize]
+                .imports
+                .get(alias)
+                .copied()
+                .or_else(|| mod_by_path.get(alias).copied())?;
+            let scope = &modules[target.0 as usize];
+            if target != from && !scope.publics.contains(name) {
+                return None;
+            }
+            scope.names.get(name).copied()
+        }
+        parts if parts.len() >= 3 => {
+            if parts.len() == 3 && parts[0] == "std" && parts[1] == "task" {
+                match parts[2].as_str() {
+                    "Poll" => return Some(ItemRef::Adt(AdtRef(2))),
+                    "TaskCreateError" => return Some(ItemRef::Adt(AdtRef(3))),
+                    "TaskPollError" | "TaskPollState" => return Some(ItemRef::Adt(AdtRef(4))),
+                    "TaskCreateOwnedFailure" => return Some(ItemRef::Adt(AdtRef(6))),
+                    "TaskThreadScopeResult" => return Some(ItemRef::Adt(AdtRef(7))),
+                    _ => {}
+                }
+            }
+            let mod_path = parts[..parts.len() - 1].join(".");
+            let name = parts.last()?;
+            let target = *mod_by_path.get(&mod_path)?;
+            let scope = &modules[target.0 as usize];
+            if target != from && !scope.publics.contains(name) {
+                return None;
+            }
+            scope.names.get(name).copied()
+        }
+        _ => None,
+    }
+}
+
+pub fn scalar_type(name: &str) -> Option<TyData> {
+    Some(match name {
+        "i8" => TyData::Int(IntTy::I8),
+        "i16" => TyData::Int(IntTy::I16),
+        "i32" => TyData::Int(IntTy::I32),
+        "i64" => TyData::Int(IntTy::I64),
+        "isize" => TyData::Int(IntTy::Isize),
+        "u8" => TyData::Int(IntTy::U8),
+        "u16" => TyData::Int(IntTy::U16),
+        "u32" => TyData::Int(IntTy::U32),
+        "u64" => TyData::Int(IntTy::U64),
+        "usize" => TyData::Int(IntTy::Usize),
+        "f32" => TyData::Float(FloatTy::F32),
+        "f64" => TyData::Float(FloatTy::F64),
+        "bool" => TyData::Bool,
+        "void" => TyData::Unit,
+        "Type" => TyData::Type,
+        "c_handle" => TyData::Opaque(OpaqueKind::ForeignHandle),
+        "AtomicI32" => TyData::Opaque(OpaqueKind::SyncCell(zil_ir::body::SyncCellKind::I32)),
+        "AtomicI64" => TyData::Opaque(OpaqueKind::SyncCell(zil_ir::body::SyncCellKind::I64)),
+        "AtomicUsize" => TyData::Opaque(OpaqueKind::SyncCell(zil_ir::body::SyncCellKind::Usize)),
+        _ => return None,
+    })
+}
+
+fn qualify(mod_path: &str, name: &str) -> String {
+    if mod_path.is_empty() {
+        name.to_string()
+    } else {
+        format!("{mod_path}.{name}")
+    }
+}
+
+/// Builds the item table of a program (one or more modules) and collects
+/// every declaration.
+pub fn collect_program<'a>(
+    inputs: &[ModuleInput<'a>],
+    types: &mut Types,
+    diags: &mut Vec<Diagnostic>,
+) -> Items<'a> {
+    let mut items = Items {
+        modules: Vec::with_capacity(inputs.len()),
+        mod_by_path: HashMap::new(),
+        fns: Vec::new(),
+        adts: Vec::new(),
+        foreigns: Vec::new(),
+        traits: Vec::new(),
+        trait_impls: Vec::new(),
+        inherent_impls: Vec::new(),
+        adt_kinds: Vec::new(),
+        adt_scope_addrs: Vec::new(),
+        adt_implicit_scope: Vec::new(),
+        consts: Vec::new(),
+    };
+    for (i, inp) in inputs.iter().enumerate() {
+        let idx = ModIdx(i as u32);
+        items.modules.push(ModuleScope {
+            path: inp.path.clone(),
+            names: HashMap::new(),
+            publics: HashSet::new(),
+            imports: HashMap::new(),
+            type_aliases: Vec::new(),
+            const_u32: HashMap::new(),
+        });
+        if !inp.path.is_empty() {
+            items.mod_by_path.insert(inp.path.clone(), idx);
+        }
+    }
+
+    // Built-in prelude ADTs:
+    //   AdtRef(0): `enum Option<T> { None, Some(T) }`
+    //   AdtRef(1): `enum DynCreateError { Allocation }`
+    //   ...
+    //   AdtRef(9): `struct AllocError<T> { pub value: T }`
+    let option_adt = AdtRef(0);
+    items.adt_kinds.push(AdtKind::Enum);
+    let option_t = types.intern(TyData::Param(0));
+    items.adts.push(AdtDecl {
+        name: "Option".to_string(),
+        kind: AdtKind::Enum,
+        generics: vec!["T".to_string()],
+        maybe_linear_params: vec![true],
+        region_params: 0,
+        variants: vec![
+            VariantDecl {
+                name: "None".to_string(),
+                shape: VariantShape::Unit,
+                fields: Vec::new(),
+            },
+            VariantDecl {
+                name: "Some".to_string(),
+                shape: VariantShape::Tuple,
+                fields: vec![FieldDecl {
+                    name: "0".to_string(),
+                    ty: option_t,
+                    default: None,
+                    public: true,
+                }],
+            },
+        ],
+        module: ModIdx(0),
+        methods: Vec::new(),
+        user_drop: false,
+        is_linear: false,
+        not_send: false,
+        not_share: false,
+        scope_addr: None,
+        implicit_scope_param: false,
+        min_align: None,
+    });
+    let dyn_create_error_adt = AdtRef(1);
+    items.adt_kinds.push(AdtKind::Enum);
+    items.adts.push(AdtDecl {
+        name: "DynCreateError".to_string(),
+        kind: AdtKind::Enum,
+        generics: Vec::new(),
+        maybe_linear_params: Vec::new(),
+        region_params: 0,
+        variants: vec![VariantDecl {
+            name: "Allocation".to_string(),
+            shape: VariantShape::Unit,
+            fields: Vec::new(),
+        }],
+        module: ModIdx(0),
+        methods: Vec::new(),
+        user_drop: false,
+        is_linear: false,
+        not_send: false,
+        not_share: false,
+        scope_addr: None,
+        implicit_scope_param: false,
+        min_align: None,
+    });
+    let poll_adt = AdtRef(2);
+    items.adt_kinds.push(AdtKind::Enum);
+    items.adts.push(AdtDecl {
+        name: "Poll".to_string(),
+        kind: AdtKind::Enum,
+        generics: vec!["T".to_string()],
+        maybe_linear_params: vec![false],
+        region_params: 0,
+        variants: vec![
+            VariantDecl {
+                name: "Pending".to_string(),
+                shape: VariantShape::Unit,
+                fields: Vec::new(),
+            },
+            VariantDecl {
+                name: "Ready".to_string(),
+                shape: VariantShape::Tuple,
+                fields: vec![FieldDecl {
+                    name: "0".to_string(),
+                    ty: option_t,
+                    default: None,
+                    public: true,
+                }],
+            },
+        ],
+        module: ModIdx(0),
+        methods: Vec::new(),
+        user_drop: false,
+        is_linear: false,
+        not_send: false,
+        not_share: false,
+        scope_addr: None,
+        implicit_scope_param: false,
+        min_align: None,
+    });
+    let task_create_error_adt = AdtRef(3);
+    items.adt_kinds.push(AdtKind::Enum);
+    items.adts.push(AdtDecl {
+        name: "TaskCreateError".to_string(),
+        kind: AdtKind::Enum,
+        generics: Vec::new(),
+        maybe_linear_params: Vec::new(),
+        region_params: 0,
+        variants: vec![VariantDecl {
+            name: "Allocation".to_string(),
+            shape: VariantShape::Unit,
+            fields: Vec::new(),
+        }],
+        module: ModIdx(0),
+        methods: Vec::new(),
+        user_drop: false,
+        is_linear: false,
+        not_send: false,
+        not_share: false,
+        scope_addr: None,
+        implicit_scope_param: false,
+        min_align: None,
+    });
+    let task_poll_error_adt = AdtRef(4);
+    items.adt_kinds.push(AdtKind::Enum);
+    items.adts.push(AdtDecl {
+        name: "TaskPollState".to_string(),
+        kind: AdtKind::Enum,
+        generics: Vec::new(),
+        maybe_linear_params: Vec::new(),
+        region_params: 0,
+        variants: vec![
+            VariantDecl {
+                name: "Cancelled".to_string(),
+                shape: VariantShape::Unit,
+                fields: Vec::new(),
+            },
+            VariantDecl {
+                name: "Complete".to_string(),
+                shape: VariantShape::Unit,
+                fields: Vec::new(),
+            },
+            VariantDecl {
+                name: "Invalid".to_string(),
+                shape: VariantShape::Unit,
+                fields: Vec::new(),
+            },
+        ],
+        module: ModIdx(0),
+        methods: Vec::new(),
+        user_drop: false,
+        is_linear: false,
+        not_send: false,
+        not_share: false,
+        scope_addr: None,
+        implicit_scope_param: false,
+        min_align: None,
+    });
+    let mutex_create_error_adt = AdtRef(5);
+    items.adt_kinds.push(AdtKind::Enum);
+    items.adts.push(AdtDecl {
+        name: "MutexCreateError".to_string(),
+        kind: AdtKind::Enum,
+        generics: Vec::new(),
+        maybe_linear_params: Vec::new(),
+        region_params: 0,
+        variants: vec![VariantDecl {
+            name: "Allocation".to_string(),
+            shape: VariantShape::Unit,
+            fields: Vec::new(),
+        }],
+        module: ModIdx(0),
+        methods: Vec::new(),
+        user_drop: false,
+        is_linear: false,
+        not_send: false,
+        not_share: false,
+        scope_addr: None,
+        implicit_scope_param: false,
+        min_align: None,
+    });
+    let task_create_error_ty = types.intern_adt(task_create_error_adt, Vec::new(), Vec::new());
+    let task_create_owned_failure_adt = AdtRef(6);
+    items.adt_kinds.push(AdtKind::Package);
+    items.adts.push(AdtDecl {
+        name: "TaskCreateOwnedFailure".to_string(),
+        kind: AdtKind::Package,
+        generics: vec!["Inputs".to_string()],
+        maybe_linear_params: vec![false],
+        region_params: 0,
+        variants: vec![VariantDecl {
+            name: "TaskCreateOwnedFailure".to_string(),
+            shape: VariantShape::Record,
+            fields: vec![
+                FieldDecl {
+                    name: "reason".to_string(),
+                    ty: task_create_error_ty,
+                    default: None,
+                    public: true,
+                },
+                FieldDecl {
+                    name: "inputs".to_string(),
+                    ty: option_t,
+                    default: None,
+                    public: true,
+                },
+            ],
+        }],
+        module: ModIdx(0),
+        methods: Vec::new(),
+        user_drop: false,
+        is_linear: false,
+        not_send: false,
+        not_share: false,
+        scope_addr: None,
+        implicit_scope_param: false,
+        min_align: None,
+    });
+    let ts_r1 = types.intern(TyData::Param(1));
+    let ts_r2 = types.intern(TyData::Param(2));
+    let task_thread_scope_result_adt = AdtRef(7);
+    items.adt_kinds.push(AdtKind::Enum);
+    items.adts.push(AdtDecl {
+        name: "TaskThreadScopeResult".to_string(),
+        kind: AdtKind::Enum,
+        generics: vec!["T".to_string(), "R1".to_string(), "R2".to_string()],
+        maybe_linear_params: vec![false, false, false],
+        region_params: 0,
+        variants: vec![
+            VariantDecl {
+                name: "Failed".to_string(),
+                shape: VariantShape::Tuple,
+                fields: vec![FieldDecl {
+                    name: "0".to_string(),
+                    ty: option_t,
+                    default: None,
+                    public: true,
+                }],
+            },
+            VariantDecl {
+                name: "Completed".to_string(),
+                shape: VariantShape::Tuple,
+                fields: vec![
+                    FieldDecl {
+                        name: "0".to_string(),
+                        ty: ts_r1,
+                        default: None,
+                        public: true,
+                    },
+                    FieldDecl {
+                        name: "1".to_string(),
+                        ty: ts_r2,
+                        default: None,
+                        public: true,
+                    },
+                ],
+            },
+        ],
+        module: ModIdx(0),
+        methods: Vec::new(),
+        user_drop: false,
+        is_linear: false,
+        not_send: false,
+        not_share: false,
+        scope_addr: None,
+        implicit_scope_param: false,
+        min_align: None,
+    });
+    let memory_order_adt = AdtRef(8);
+    items.adt_kinds.push(AdtKind::Enum);
+    items.adts.push(AdtDecl {
+        name: "MemoryOrder".to_string(),
+        kind: AdtKind::Enum,
+        generics: Vec::new(),
+        maybe_linear_params: Vec::new(),
+        region_params: 0,
+        variants: vec![
+            VariantDecl {
+                name: "Relaxed".to_string(),
+                shape: VariantShape::Unit,
+                fields: Vec::new(),
+            },
+            VariantDecl {
+                name: "Acquire".to_string(),
+                shape: VariantShape::Unit,
+                fields: Vec::new(),
+            },
+            VariantDecl {
+                name: "Release".to_string(),
+                shape: VariantShape::Unit,
+                fields: Vec::new(),
+            },
+            VariantDecl {
+                name: "AcqRel".to_string(),
+                shape: VariantShape::Unit,
+                fields: Vec::new(),
+            },
+            VariantDecl {
+                name: "SeqCst".to_string(),
+                shape: VariantShape::Unit,
+                fields: Vec::new(),
+            },
+        ],
+        module: ModIdx(0),
+        methods: Vec::new(),
+        user_drop: false,
+        is_linear: false,
+        not_send: false,
+        not_share: false,
+        scope_addr: None,
+        implicit_scope_param: false,
+        min_align: None,
+    });
+    let alloc_error_adt = ALLOC_ERROR_ADT;
+    items.adt_kinds.push(AdtKind::Record);
+    items.adts.push(AdtDecl {
+        name: "AllocError".to_string(),
+        kind: AdtKind::Record,
+        generics: vec!["T".to_string()],
+        maybe_linear_params: vec![true],
+        region_params: 0,
+        variants: vec![VariantDecl {
+            name: "AllocError".to_string(),
+            shape: VariantShape::Record,
+            fields: vec![FieldDecl {
+                name: "value".to_string(),
+                ty: option_t,
+                default: None,
+                public: true,
+            }],
+        }],
+        module: ModIdx(0),
+        methods: Vec::new(),
+        user_drop: false,
+        is_linear: false,
+        not_send: false,
+        not_share: false,
+        scope_addr: None,
+        implicit_scope_param: false,
+        min_align: None,
+    });
+    items.adt_scope_addrs.resize(items.adt_kinds.len(), None);
+    items
+        .adt_implicit_scope
+        .resize(items.adt_kinds.len(), false);
+
+    // Pass 1: top-level names, ADT kinds and module imports.
+    let mut adt_asts: Vec<(ModIdx, AdtAst<'a>)> = Vec::new();
+    let mut fn_asts: Vec<(ModIdx, &'a ast::Function)> = Vec::new();
+    let mut foreign_asts: Vec<(ModIdx, &str, &'a ast::Function, Span)> = Vec::new();
+    let mut impl_asts: Vec<(ModIdx, &'a ast::ImplBlock, Span)> = Vec::new();
+    let mut trait_asts: Vec<(ModIdx, &'a ast::TraitDecl, Span)> = Vec::new();
+    let mut alias_asts: Vec<(ModIdx, u32, &'a ast::TypeAlias, Span)> = Vec::new();
+    let mut const_asts: Vec<(ModIdx, ConstRef, &'a ast::ConstDecl, Span)> = Vec::new();
+
+    for (m_i, inp) in inputs.iter().enumerate() {
+        let mid = ModIdx(m_i as u32);
+        for item in &inp.ast.items {
+            let (name, r) = match &item.kind {
+                ast::ItemKind::Import(imp) => {
+                    if imp.syntax {
+                        diags.push(diag::unsupported("syntax imports", item.span));
+                        continue;
+                    }
+                    let target_path = imp.path.join(".");
+                    let Some(&target_mod) = items.mod_by_path.get(&target_path) else {
+                        diags.push(diag::error(
+                            diag::NAME_UNRESOLVED,
+                            item.span,
+                            format!("unknown module `{target_path}`"),
+                        ));
+                        continue;
+                    };
+                    let alias = imp
+                        .alias
+                        .clone()
+                        .or_else(|| imp.path.last().cloned())
+                        .unwrap_or_default();
+                    items.modules[m_i].imports.insert(alias, target_mod);
+                    continue;
+                }
+                ast::ItemKind::Function(f) => {
+                    fn_asts.push((mid, f));
+                    (&f.name, ItemRef::Fn(FnRef(fn_asts.len() as u32 - 1)))
+                }
+                ast::ItemKind::Aggregate(a) => {
+                    let kind = match a.kind {
+                        ast::AggregateKind::Struct => AdtKind::Record,
+                        ast::AggregateKind::Package => AdtKind::Package,
+                        ast::AggregateKind::Resource => AdtKind::Resource,
+                    };
+                    items.adt_kinds.push(kind);
+                    items
+                        .adt_scope_addrs
+                        .push(a.scope_addr.map(ast_scope_addr_to_ir));
+                    items.adt_implicit_scope.push(false);
+                    adt_asts.push((mid, AdtAst::Aggregate(a, &item.attributes, item.span)));
+                    (
+                        &a.name,
+                        ItemRef::Adt(AdtRef(items.adt_kinds.len() as u32 - 1)),
+                    )
+                }
+                ast::ItemKind::Enum(e) => {
+                    items.adt_kinds.push(AdtKind::Enum);
+                    items.adt_scope_addrs.push(None);
+                    items.adt_implicit_scope.push(false);
+                    adt_asts.push((mid, AdtAst::Enum(e, &item.attributes, item.span)));
+                    (
+                        &e.name,
+                        ItemRef::Adt(AdtRef(items.adt_kinds.len() as u32 - 1)),
+                    )
+                }
+                ast::ItemKind::Extern { abi, function } => {
+                    foreign_asts.push((mid, abi.as_str(), function, item.span));
+                    (
+                        &function.name,
+                        ItemRef::Foreign(ForeignRef(foreign_asts.len() as u32 - 1)),
+                    )
+                }
+                ast::ItemKind::Impl(imp) => {
+                    impl_asts.push((mid, imp, item.span));
+                    continue;
+                }
+                ast::ItemKind::Trait(tr) => {
+                    if let Some(repl) = legacy_trait_replacement(&tr.name) {
+                        diags.push(diag::error(
+                            diag::GENERIC_BOUND,
+                            item.span,
+                            format!(
+                                "legacy trait `{}` has been renamed; `{repl}` is a compiler-derived capability trait and cannot be declared",
+                                tr.name
+                            ),
+                        ));
+                        continue;
+                    }
+                    if is_reserved_capability_trait(&tr.name) {
+                        diags.push(diag::error(
+                            diag::GENERIC_BOUND,
+                            item.span,
+                            format!(
+                                "`{}` is a compiler-derived capability trait and cannot be declared",
+                                tr.name
+                            ),
+                        ));
+                        continue;
+                    }
+                    trait_asts.push((mid, tr, item.span));
+                    (
+                        &tr.name,
+                        ItemRef::Trait(TraitRef(trait_asts.len() as u32 - 1)),
+                    )
+                }
+                ast::ItemKind::TypeAlias(ta) => {
+                    let arity = ta
+                        .generics
+                        .iter()
+                        .filter(|g| matches!(g.kind, ast::GenericParamKind::Type(_)))
+                        .count();
+                    let ta_idx = items.modules[m_i].type_aliases.len() as u32;
+                    items.modules[m_i].type_aliases.push((arity, types.error()));
+                    alias_asts.push((mid, ta_idx, ta, item.span));
+                    (&ta.name, ItemRef::TypeAlias(mid, ta_idx))
+                }
+                ast::ItemKind::Const(c) => {
+                    let cid = ConstRef(items.consts.len() as u32);
+                    items.consts.push(ConstDeclInfo {
+                        module: mid,
+                        name: c.name.clone(),
+                        ty: None,
+                        value: c.value.as_ref(),
+                    });
+                    const_asts.push((mid, cid, c, item.span));
+                    (&c.name, ItemRef::Const(cid))
+                }
+                ast::ItemKind::Meta(_) => {
+                    diags.push(diag::unsupported("meta items", item.span));
+                    continue;
+                }
+            };
+            if items.modules[m_i].names.insert(name.clone(), r).is_some() {
+                diags.push(diag::error(
+                    diag::NAME_DUPLICATE,
+                    item.span,
+                    format!("`{name}` is declared more than once"),
+                ));
+            }
+            if item.public {
+                items.modules[m_i].publics.insert(name.clone());
+            }
+        }
+        items.modules[m_i]
+            .names
+            .entry("Option".to_string())
+            .or_insert(ItemRef::Adt(option_adt));
+        items.modules[m_i]
+            .names
+            .entry("DynCreateError".to_string())
+            .or_insert(ItemRef::Adt(dyn_create_error_adt));
+        items.modules[m_i]
+            .names
+            .entry("Poll".to_string())
+            .or_insert(ItemRef::Adt(poll_adt));
+        items.modules[m_i]
+            .names
+            .entry("TaskCreateError".to_string())
+            .or_insert(ItemRef::Adt(task_create_error_adt));
+        items.modules[m_i]
+            .names
+            .entry("TaskPollError".to_string())
+            .or_insert(ItemRef::Adt(task_poll_error_adt));
+        items.modules[m_i]
+            .names
+            .entry("TaskPollState".to_string())
+            .or_insert(ItemRef::Adt(task_poll_error_adt));
+        items.modules[m_i]
+            .names
+            .entry("MutexCreateError".to_string())
+            .or_insert(ItemRef::Adt(mutex_create_error_adt));
+        items.modules[m_i]
+            .names
+            .entry("TaskCreateOwnedFailure".to_string())
+            .or_insert(ItemRef::Adt(task_create_owned_failure_adt));
+        items.modules[m_i]
+            .names
+            .entry("TaskThreadScopeResult".to_string())
+            .or_insert(ItemRef::Adt(task_thread_scope_result_adt));
+        items.modules[m_i]
+            .names
+            .entry("MemoryOrder".to_string())
+            .or_insert(ItemRef::Adt(memory_order_adt));
+        items.modules[m_i]
+            .names
+            .entry("AllocError".to_string())
+            .or_insert(ItemRef::Adt(alloc_error_adt));
+    }
+
+    // Pass 1a-scope: fixed-point detection of ordinary structs/enums carrying an
+    // implicit scope parameter (`struct Node { next: Node@? }` -> `Node<@r>`, `zil_scope.md §3.1`).
+    {
+        let prelude_count = items.adts.len();
+        loop {
+            let mut changed = false;
+            for (idx, &(mid, item)) in adt_asts.iter().enumerate() {
+                let adt_idx = prelude_count + idx;
+                if items.adt_scope_addrs[adt_idx].is_some() || items.adt_implicit_scope[adt_idx] {
+                    continue;
+                }
+                let needs = match item {
+                    AdtAst::Aggregate(a, _, _) => a.fields.iter().any(|f| {
+                        type_ast_needs_implicit_scope(
+                            &f.ty,
+                            mid,
+                            &items.modules,
+                            &items.mod_by_path,
+                            &items.adt_implicit_scope,
+                        )
+                    }),
+                    AdtAst::Enum(e, _, _) => e.variants.iter().any(|v| match &v.fields {
+                        ast::VariantFields::Unit => false,
+                        ast::VariantFields::Tuple(fs) => fs.iter().any(|f| {
+                            type_ast_needs_implicit_scope(
+                                &f.ty,
+                                mid,
+                                &items.modules,
+                                &items.mod_by_path,
+                                &items.adt_implicit_scope,
+                            )
+                        }),
+                        ast::VariantFields::Record(fs) => fs.iter().any(|f| {
+                            type_ast_needs_implicit_scope(
+                                &f.ty,
+                                mid,
+                                &items.modules,
+                                &items.mod_by_path,
+                                &items.adt_implicit_scope,
+                            )
+                        }),
+                    }),
+                };
+                if needs {
+                    items.adt_implicit_scope[adt_idx] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    // Pass 1a: evaluate integer const items for fixed array lengths `[T; N]`.
+    let max_const_passes = const_asts.len().max(1);
+    for _ in 0..max_const_passes {
+        let mut progress = false;
+        for &(mid, _, c, _) in &const_asts {
+            if items.modules[mid.0 as usize]
+                .const_u32
+                .contains_key(&c.name)
+            {
+                continue;
+            }
+            if let Some(expr) = &c.value
+                && let Some(val) = eval_const_u32(expr, mid, &items.modules, &items.mod_by_path)
+            {
+                items.modules[mid.0 as usize]
+                    .const_u32
+                    .insert(c.name.clone(), val);
+                progress = true;
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
+
+    // Pass 1b: resolve type aliases (fixed-point loop for chained aliases).
+    let max_passes = alias_asts.len().max(1);
+    let mut alias_resolved = vec![false; alias_asts.len()];
+    for pass in 0..max_passes {
+        let mut progress = false;
+        for (i, &(mid, ta_idx, ta, span)) in alias_asts.iter().enumerate() {
+            if alias_resolved[i] {
+                continue;
+            }
+            let Some(val_ast) = &ta.value else {
+                diags.push(diag::error(
+                    diag::NAME_UNRESOLVED,
+                    span,
+                    format!("type alias `{}` requires a target type", ta.name),
+                ));
+                alias_resolved[i] = true;
+                continue;
+            };
+            let gen_names: Vec<String> = ta
+                .generics
+                .iter()
+                .filter(|g| matches!(g.kind, ast::GenericParamKind::Type(_)))
+                .map(|g| g.name.clone())
+                .collect();
+            let lt_names: Vec<String> = ta
+                .generics
+                .iter()
+                .filter(|g| g.kind == ast::GenericParamKind::Scope)
+                .map(|g| g.name.clone())
+                .collect();
+            match resolve_type_full(
+                val_ast,
+                mid,
+                &gen_names,
+                &lt_names,
+                &items.modules,
+                &items.mod_by_path,
+                &items.adt_kinds,
+                &items.adt_implicit_scope,
+                None,
+                None,
+                None,
+                &[],
+                types,
+            ) {
+                Ok(ty) => {
+                    if *types.data(ty) != TyData::Error {
+                        items.modules[mid.0 as usize].type_aliases[ta_idx as usize].1 = ty;
+                        alias_resolved[i] = true;
+                        progress = true;
+                    } else if pass + 1 == max_passes {
+                        diags.push(diag::error(
+                            diag::NAME_UNRESOLVED,
+                            span,
+                            format!("cyclic or unresolved type alias `{}`", ta.name),
+                        ));
+                        alias_resolved[i] = true;
+                    }
+                }
+                Err(d) => {
+                    if pass + 1 == max_passes {
+                        diags.push(d);
+                        alias_resolved[i] = true;
+                    }
+                }
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
+
+    // Pass 2: declarations. Collect traits first so function/ADT generic bounds can reference them.
+    for (ti, (mid, tr, span)) in trait_asts.into_iter().enumerate() {
+        let decl = collect_trait(
+            TraitRef(ti as u32),
+            mid,
+            tr,
+            span,
+            &items.modules,
+            &items.mod_by_path,
+            &items.adt_kinds,
+            types,
+            diags,
+        );
+        items.traits.push(decl);
+    }
+    check_supertrait_cycles(&items.traits, diags);
+    let mut adt_method_asts: Vec<(ModIdx, AdtRef, &'a ast::Aggregate)> = Vec::new();
+    let mut agg_field_asts: Vec<(AdtRef, &'a ast::Aggregate)> = Vec::new();
+    for (mid, item) in adt_asts {
+        let adt_ref = AdtRef(items.adts.len() as u32);
+        if let AdtAst::Aggregate(agg, _, _) = item {
+            agg_field_asts.push((adt_ref, agg));
+            if !agg.methods.is_empty() {
+                adt_method_asts.push((mid, adt_ref, agg));
+            }
+        }
+        let decl = collect_adt(
+            mid,
+            adt_ref,
+            item,
+            &items.modules,
+            &items.mod_by_path,
+            &items.adt_kinds,
+            &items.adt_implicit_scope,
+            types,
+            diags,
+        );
+        items.adts.push(decl);
+    }
+    validate_sibling_field_borrows(&agg_field_asts, &items.adts, types, diags);
+    for (fi, (mid, f)) in fn_asts.into_iter().enumerate() {
+        let decl = collect_fn(
+            mid,
+            FnRef(fi as u32),
+            f,
+            &items.modules,
+            &items.mod_by_path,
+            &items.adt_kinds,
+            &items.adt_implicit_scope,
+            &items.adts,
+            types,
+            diags,
+        );
+        items.fns.push(decl);
+    }
+    for (mid, abi, f, span) in foreign_asts {
+        let decl = collect_foreign(
+            mid,
+            abi,
+            f,
+            span,
+            &items.modules,
+            &items.mod_by_path,
+            &items.adt_kinds,
+            &items.adts,
+            types,
+            diags,
+        );
+        items.foreigns.push(decl);
+    }
+    for (mid, cid, c, _) in const_asts {
+        if let Some(ty_ast) = &c.ty {
+            let resolved = resolve_type(ty_ast, mid, &[], &[], &items, types);
+            match resolved {
+                Ok(ty) => items.consts[cid.0 as usize].ty = Some(ty),
+                Err(d) => diags.push(d),
+            }
+        }
+    }
+    for (mid, adt_ref, agg) in adt_method_asts {
+        collect_adt_methods(mid, adt_ref, agg, &mut items, types, diags);
+    }
+    for (mid, imp, span) in impl_asts {
+        collect_impl(mid, imp, span, &mut items, types, diags);
+    }
+    check_trait_impl_supertraits(&items, types, diags);
+    compute_fn_placing_scopes(&mut items, types);
+    items
+}

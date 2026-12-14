@@ -1,0 +1,1498 @@
+//! LLVM 23 opaque-pointer IR emitter directly consuming `zil_check::VerifiedModule`.
+//!
+//! Only a `VerifiedModule` constructed by `zil_check::check_module` can enter
+//! this emitter. Every `InstructionKind`, `Rvalue`, `Terminator`, and `TyKind`
+//! is matched exhaustively without wildcard arms.
+
+#![deny(clippy::wildcard_enum_match_arm)]
+
+use std::fmt::Write as _;
+use zil_check::VerifiedModule;
+use zil_ir::body::{
+    AdtKind, AggregateKind, BinOp, Block, Body, Callee, ClosureCallMode, ConstValue, FieldRef,
+    FloatTy, FnId, FnRole, Function, InstructionKind, IntTy, IntrinsicOp, Local, Module, OpaqueTy,
+    Operand, ParamEnv, Place, PlaceRoot, Projection, Rvalue, ScopeAddr, ScopeExit, Terminator,
+    TrapKind, TyId, TyKind, TyTable, UnOp,
+};
+
+mod intrinsics_async;
+mod intrinsics_core;
+mod place_assign;
+mod runtime;
+mod tbaa;
+
+pub use runtime::prepare_verified_body_units;
+use tbaa::*;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BodyEmitError {
+    pub message: String,
+    pub unsupported: bool,
+}
+
+impl BodyEmitError {
+    fn new(msg: impl Into<String>) -> Self {
+        Self {
+            message: msg.into(),
+            unsupported: false,
+        }
+    }
+}
+
+/// Emits LLVM 23 opaque-pointer IR for a verified Body IR module as a single unit
+/// targeting the host LLVM triple.
+///
+/// When `emit_c_main` is true and a zero-argument `main` function exists, a C
+/// `main()` entry wrapper is emitted that invokes it and returns its `i32`
+/// result (or 0 for unit).
+pub fn emit_verified_body(
+    verified: &VerifiedModule,
+    emit_c_main: bool,
+) -> Result<String, BodyEmitError> {
+    let host = zil_base::TargetProfile::host_llvm();
+    emit_verified_body_for_target(verified, emit_c_main, &host.triple)
+}
+
+/// Emits LLVM 23 opaque-pointer IR for a verified Body IR module as a single unit
+/// for an explicit LLVM target triple (for example `"x86_64-pc-windows-msvc"`).
+pub fn emit_verified_body_for_target(
+    verified: &VerifiedModule,
+    emit_c_main: bool,
+    target_triple: &str,
+) -> Result<String, BodyEmitError> {
+    let mut units = emit_verified_body_units_for_target(verified, emit_c_main, 1, target_triple)?;
+    Ok(units.pop().unwrap_or_default())
+}
+
+/// Partitions `verified` into `actual_units = requested_units.max(1)`
+/// independent LLVM 23 IR modules suitable for parallel per-unit object generation.
+///
+/// The CGU bucket space depends strictly on `requested_units` (never on total function
+/// count or unreachable dead functions) so adding/removing functions or modules never
+/// shifts existing modules' bucket assignments. Every unit emits only its referenced
+/// external `declare` prototypes and `private` SHA-256 static byte constants.
+/// The C `main()` wrapper (when requested) is emitted in unit 0.
+pub fn emit_verified_body_units(
+    verified: &VerifiedModule,
+    emit_c_main: bool,
+    requested_units: usize,
+) -> Result<Vec<String>, BodyEmitError> {
+    let host = zil_base::TargetProfile::host_llvm();
+    emit_verified_body_units_with_entry_for_target(
+        verified,
+        emit_c_main,
+        requested_units,
+        None,
+        &host.triple,
+    )
+}
+
+/// Partitions `verified` into independent LLVM 23 IR modules for an explicit target triple.
+pub fn emit_verified_body_units_for_target(
+    verified: &VerifiedModule,
+    emit_c_main: bool,
+    requested_units: usize,
+    target_triple: &str,
+) -> Result<Vec<String>, BodyEmitError> {
+    emit_verified_body_units_with_entry_for_target(
+        verified,
+        emit_c_main,
+        requested_units,
+        None,
+        target_triple,
+    )
+}
+
+/// Pre-partitioned CGU emission plan built from a [`VerifiedModule`].
+///
+/// Allows computing direct Body-IR object-cache keys via
+/// [`PreparedBodyUnits::unit_body_fingerprint`] and lazily emitting LLVM IR
+/// ONLY for dirty (cache-miss) CGUs via [`PreparedBodyUnits::emit_unit_ir`].
+pub struct PreparedBodyUnits<'a> {
+    pub(crate) module: &'a Module,
+    pub(crate) is_windows: bool,
+    pub(crate) emit_c_main: bool,
+    pub(crate) custom_entry: bool,
+    pub(crate) actual_units: usize,
+    pub(crate) single_exe: bool,
+    pub(crate) header: String,
+    pub(crate) runtime_defs: String,
+    pub(crate) runtime_decls: String,
+    pub(crate) foreign_header: String,
+    pub(crate) header_fp: zil_base::Fingerprint,
+    pub(crate) runtime_defs_fp: zil_base::Fingerprint,
+    pub(crate) runtime_decls_fp: zil_base::Fingerprint,
+    pub(crate) foreign_header_fp: zil_base::Fingerprint,
+    pub(crate) syms: Vec<String>,
+    pub(crate) static_syms: Vec<String>,
+    pub(crate) main_fn: Option<(FnId, String, TyId)>,
+    pub(crate) reach: CodegenReachability,
+    pub(crate) unit_of_fn: Vec<usize>,
+    pub(crate) unit_fn_lists: Vec<Vec<usize>>,
+    pub(crate) closure_fn_by_def: std::collections::HashMap<zil_ir::body::ClosureId, usize>,
+    pub(crate) drop_fn_by_adt: std::collections::HashMap<zil_ir::body::AdtId, usize>,
+}
+
+impl<'a> PreparedBodyUnits<'a> {
+    pub fn actual_units(&self) -> usize {
+        self.actual_units
+    }
+}
+
+pub fn emit_verified_body_units_with_entry_for_target(
+    verified: &VerifiedModule,
+    emit_c_main: bool,
+    requested_units: usize,
+    entry_name: Option<&str>,
+    target_triple: &str,
+) -> Result<Vec<String>, BodyEmitError> {
+    let plan = prepare_verified_body_units(
+        verified,
+        emit_c_main,
+        requested_units,
+        entry_name,
+        target_triple,
+    )?;
+    plan.emit_all_units_ir()
+}
+
+impl<'a> PreparedBodyUnits<'a> {
+    /// Emits LLVM 23 IR lazily for a single CGU `unit_idx`.
+    pub fn emit_unit_ir(&self, unit_idx: usize) -> Result<String, BodyEmitError> {
+        let module = self.module;
+        let unit_fns = &self.unit_fn_lists[unit_idx];
+        let fn_cfg = FnEmitConfig {
+            is_windows: self.is_windows,
+            internalize: self.single_exe,
+            emit_cancel_clear: self.reach.uses_tasks,
+            syms: &self.syms,
+            static_syms: &self.static_syms,
+        };
+        let mut defs_buf = String::with_capacity(4096);
+        let mut refs = UnitRefs::default();
+
+        // 1. Emit definitions owned by this unit in canonical symbol order, recording exact references.
+        for &idx in unit_fns {
+            let func = &module.functions[idx];
+            emit_function(
+                module,
+                FnId::from_index(idx),
+                func,
+                fn_cfg,
+                &mut refs,
+                &mut defs_buf,
+            )?;
+            defs_buf.push('\n');
+        }
+
+        // Emit dyn Trait vtables, drop shims, and slot thunks in unit 0.
+        if unit_idx == 0 && !module.dyn_impls.is_empty() {
+            emit_dyn_vtables(
+                module,
+                fn_cfg,
+                &self.reach.dyn_impls,
+                &mut refs,
+                &mut defs_buf,
+            )?;
+        }
+
+        // Emit internal per-type slot destructor thunks referenced by ScopePlace/PoolNew in this CGU.
+        if !refs.slot_dtors.is_empty() {
+            emit_slot_dtors(module, fn_cfg, &mut refs, &mut defs_buf)?;
+        }
+
+        // Emit C `main()` wrapper in unit 0.
+        if unit_idx == 0
+            && self.emit_c_main
+            && let Some((main_id, ref sym, res_ty)) = self.main_fn
+        {
+            refs.fns.push(main_id.index());
+            let ret = llvm_ty(&module.tys, res_ty)?;
+            let mut main_extra_defs = String::new();
+            defs_buf.push_str(
+                "define i32 @main(i32 %argc, ptr %argv) {\nentry:\n  store i32 %argc, ptr @zil_process_argc\n  store ptr %argv, ptr @zil_process_argv\n",
+            );
+            if let Some(TyKind::ErrorUnion { ok, err }) = module.tys.get(res_ty) {
+                let ok_ty = *ok;
+                let err_ty = *err;
+                let ok_llvm = llvm_ty(&module.tys, ok_ty)?;
+                let ret_storage = llvm_storage_ty(&module.tys, res_ty)?;
+                let _ = writeln!(defs_buf, "  %r_slot = alloca {ret_storage}");
+                let _ = writeln!(defs_buf, "  %r = call {ret} @{sym}()");
+                let _ = writeln!(defs_buf, "  store {ret} %r, ptr %r_slot");
+                let _ = writeln!(defs_buf, "  %tag = extractvalue {ret} %r, 0");
+                defs_buf.push_str("  br i1 %tag, label %ok_bb, label %err_bb\n");
+                defs_buf.push_str("ok_bb:\n");
+                if ok_llvm == "void" {
+                    defs_buf.push_str("  ret i32 0\n");
+                } else if ok_llvm == "i32" {
+                    let _ = writeln!(defs_buf, "  %v = extractvalue {ret} %r, 1");
+                    if self.custom_entry {
+                        defs_buf.push_str("  %ext = sext i32 %v to i64\n");
+                        defs_buf.push_str(
+                            "  call i32 (ptr, ...) @printf(ptr @__zil_fmt_i64, i64 %ext)\n",
+                        );
+                        defs_buf.push_str("  ret i32 0\n");
+                    } else {
+                        defs_buf.push_str("  ret i32 %v\n");
+                    }
+                } else if ok_llvm == "i64" {
+                    let _ = writeln!(defs_buf, "  %v = extractvalue {ret} %r, 1");
+                    if self.custom_entry {
+                        defs_buf.push_str(
+                            "  call i32 (ptr, ...) @printf(ptr @__zil_fmt_i64, i64 %v)\n",
+                        );
+                        defs_buf.push_str("  ret i32 0\n");
+                    } else {
+                        defs_buf.push_str("  %t = trunc i64 %v to i32\n  ret i32 %t\n");
+                    }
+                } else {
+                    defs_buf.push_str("  ret i32 0\n");
+                }
+                defs_buf.push_str("err_bb:\n");
+                let _ = writeln!(
+                    defs_buf,
+                    "  %err_ptr = getelementptr inbounds {ret_storage}, ptr %r_slot, i32 0, i32 2"
+                );
+                let empty_body = Body {
+                    locals: Vec::new(),
+                    blocks: Vec::new(),
+                    param_count: 0,
+                    result: TyId(0),
+                    captures: Vec::new(),
+                    closure: None,
+                    drop_flags: Vec::new(),
+                    param_env: zil_ir::body::ParamEnv::default(),
+                };
+                {
+                    let mut emitter = FnEmitter {
+                        module,
+                        fn_id: FnId(0),
+                        body: &empty_body,
+                        is_windows: self.is_windows,
+                        emit_cancel_clear: false,
+                        syms: &self.syms,
+                        static_syms: &self.static_syms,
+                        refs: &mut refs,
+                        out: &mut defs_buf,
+                        entry_allocas: None,
+                        extra_defs: String::new(),
+                        tmp: 0,
+                    };
+                    emitter.emit_drop_ptr("%err_ptr", err_ty)?;
+                    main_extra_defs = emitter.extra_defs;
+                }
+                defs_buf.push_str("  ret i32 1\n");
+            } else if ret == "void" {
+                let _ = writeln!(defs_buf, "  call void @{sym}()");
+                defs_buf.push_str("  ret i32 0\n");
+            } else if ret == "i32" {
+                let _ = writeln!(defs_buf, "  %r = call i32 @{sym}()");
+                if self.custom_entry {
+                    defs_buf.push_str("  %ext = sext i32 %r to i64\n");
+                    defs_buf
+                        .push_str("  call i32 (ptr, ...) @printf(ptr @__zil_fmt_i64, i64 %ext)\n");
+                    defs_buf.push_str("  ret i32 0\n");
+                } else {
+                    defs_buf.push_str("  ret i32 %r\n");
+                }
+            } else if ret == "i64" {
+                let _ = writeln!(defs_buf, "  %r = call i64 @{sym}()");
+                if self.custom_entry {
+                    defs_buf
+                        .push_str("  call i32 (ptr, ...) @printf(ptr @__zil_fmt_i64, i64 %r)\n");
+                    defs_buf.push_str("  ret i32 0\n");
+                } else {
+                    defs_buf.push_str("  %t = trunc i64 %r to i32\n  ret i32 %t\n");
+                }
+            } else if ret == "i1" {
+                let _ = writeln!(defs_buf, "  %r = call i1 @{sym}()");
+                defs_buf.push_str("  %t = zext i1 %r to i32\n  ret i32 %t\n");
+            } else {
+                let _ = writeln!(defs_buf, "  %r = call {ret} @{sym}()");
+                defs_buf.push_str("  ret i32 0\n");
+            }
+            defs_buf.push_str("}\n");
+            if !main_extra_defs.is_empty() {
+                defs_buf.push_str(&main_extra_defs);
+            }
+        }
+
+        // 2. Assemble unit with minimal referenced statics and minimal cross-unit decls.
+        let mut out = String::with_capacity(
+            self.header.len()
+                + self.runtime_defs.len()
+                + self.foreign_header.len()
+                + defs_buf.len()
+                + 512,
+        );
+        out.push_str(&self.header);
+        if !refs.statics.is_empty() {
+            refs.statics
+                .sort_by(|&a, &b| self.static_syms[a].cmp(&self.static_syms[b]));
+            let mut emitted_static_syms = std::collections::HashSet::new();
+            for &sidx in &refs.statics {
+                let ssym = &self.static_syms[sidx];
+                if emitted_static_syms.insert(ssym.as_str()) {
+                    let bytes = &module.statics[sidx];
+                    let escaped = escape_llvm_bytes(bytes);
+                    let _ = writeln!(
+                        out,
+                        "@{ssym} = private unnamed_addr constant [{} x i8] c\"{escaped}\", align 1",
+                        bytes.len()
+                    );
+                }
+            }
+            out.push('\n');
+        }
+        if unit_idx == 0 {
+            out.push_str(&self.runtime_defs);
+        } else {
+            out.push_str(&self.runtime_decls);
+        }
+        out.push_str(&self.foreign_header);
+
+        if self.actual_units > 1 {
+            refs.fns.sort_by(|&a, &b| self.syms[a].cmp(&self.syms[b]));
+            refs.fns.dedup();
+            let mut wrote_decl = false;
+            for &idx in &refs.fns {
+                if self.reach.fns[idx] && self.unit_of_fn[idx] != unit_idx {
+                    emit_function_decl(module, &module.functions[idx], &self.syms[idx], &mut out)?;
+                    wrote_decl = true;
+                }
+            }
+            if unit_idx != 0 && !refs.dyns.is_empty() {
+                refs.dyns.sort_unstable();
+                refs.dyns.dedup();
+                for &i in &refs.dyns {
+                    if !self.reach.dyn_impls[i] {
+                        continue;
+                    }
+                    let n = module.dyn_impls[i].methods.len() + 1;
+                    let _ = writeln!(out, "@__zil_vtable_{i} = external constant [{n} x ptr]");
+                    wrote_decl = true;
+                }
+            }
+            if wrote_decl {
+                out.push('\n');
+            }
+        }
+
+        out.push_str(&defs_buf);
+        refs.tbaa.write_ir(&mut out);
+        Ok(out)
+    }
+
+    /// Emits LLVM 23 IR for every CGU in parallel.
+    pub fn emit_all_units_ir(&self) -> Result<Vec<String>, BodyEmitError> {
+        let actual_units = self.actual_units;
+        let workers = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .clamp(1, 16)
+            .min(actual_units);
+        let mut units = Vec::with_capacity(actual_units);
+        if workers <= 1 || actual_units <= 2 {
+            for unit_idx in 0..actual_units {
+                units.push(self.emit_unit_ir(unit_idx)?);
+            }
+        } else {
+            use std::sync::Mutex;
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+            let next_idx = AtomicUsize::new(0);
+            let any_failed = AtomicBool::new(false);
+            let slots: Vec<Mutex<Option<Result<String, BodyEmitError>>>> =
+                (0..actual_units).map(|_| Mutex::new(None)).collect();
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| {
+                        loop {
+                            if any_failed.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let unit_idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                            if unit_idx >= actual_units {
+                                break;
+                            }
+                            let res = self.emit_unit_ir(unit_idx);
+                            if res.is_err() {
+                                any_failed.store(true, Ordering::Relaxed);
+                            }
+                            if let Ok(mut guard) = slots[unit_idx].lock() {
+                                *guard = Some(res);
+                            }
+                        }
+                    });
+                }
+            });
+            for (unit_idx, slot) in slots.into_iter().enumerate() {
+                match slot.into_inner().ok().flatten() {
+                    Some(Ok(ir)) => units.push(ir),
+                    Some(Err(err)) => return Err(err),
+                    None => units.push(self.emit_unit_ir(unit_idx)?),
+                }
+            }
+        }
+
+        Ok(units)
+    }
+}
+
+#[derive(Default)]
+struct UnitRefs {
+    fns: Vec<usize>,
+    dyns: Vec<usize>,
+    statics: Vec<usize>,
+    slot_dtors: Vec<TyId>,
+    tbaa: TbaaTable,
+}
+
+fn fn_module_key(name: &str) -> &str {
+    let head = name.split("::").next().unwrap_or(name);
+    let base = head.split(".__closure_").next().unwrap_or(head);
+    base.rsplit_once('.').map_or("", |(m, _)| m)
+}
+
+/// Deterministic 64-bit hash (FNV-1a + Murmur3 fmix64 finalizer) for stable
+/// module-to-CGU bucketing independent of total module count or import order.
+fn stable_module_hash(key: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in key.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    h ^= h >> 33;
+    h
+}
+
+fn compute_stable_fn_symbols(module: &Module) -> Vec<String> {
+    let mut sanitized_names: Vec<String> = Vec::with_capacity(module.functions.len());
+    let mut counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::with_capacity(module.functions.len());
+    for f in &module.functions {
+        let s = sanitize_symbol(&f.name);
+        *counts.entry(s.clone()).or_insert(0) += 1;
+        sanitized_names.push(s);
+    }
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut out = Vec::with_capacity(module.functions.len());
+    for s in sanitized_names {
+        let total = counts[&s];
+        if total == 1 {
+            out.push(format!("__zil_fn_{s}"));
+        } else {
+            let ord = seen.entry(s.clone()).or_insert(0);
+            let cur = *ord;
+            *ord += 1;
+            out.push(format!("__zil_fn_{s}_{cur}"));
+        }
+    }
+    out
+}
+
+fn compute_stable_static_symbols(module: &Module) -> Vec<String> {
+    module
+        .statics
+        .iter()
+        .map(|bytes| {
+            let hex = zil_base::Fingerprint::of(bytes).to_hex();
+            format!("__zil_str_{hex}")
+        })
+        .collect()
+}
+
+fn sanitize_symbol(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn escape_llvm_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 3);
+    for &b in bytes {
+        let _ = write!(out, "\\{b:02X}");
+    }
+    out
+}
+
+fn llvm_int_ty(i: IntTy) -> &'static str {
+    match i {
+        IntTy::I8 | IntTy::U8 => "i8",
+        IntTy::I16 | IntTy::U16 => "i16",
+        IntTy::I32 | IntTy::U32 => "i32",
+        IntTy::I64 | IntTy::U64 | IntTy::Isize | IntTy::Usize => "i64",
+    }
+}
+
+fn is_inline_managed(tys: &TyTable, inner: TyId) -> bool {
+    matches!(
+        tys.get(inner),
+        Some(
+            TyKind::Adt { .. } | TyKind::Opaque(OpaqueTy::ByteBuffer | OpaqueTy::OwnedStore { .. })
+        )
+    )
+}
+
+/// Returns `(inner_ty, llvm_ty_str, zero_const_str)` when `adt`/`args` is a
+/// niche-zero `Option<T>` (`T^&?`, `T~&?`, `T@?` native/u32/u16; `zil_scope.md §3.3, §4.4, §11`).
+fn niche_zero_option(
+    tys: &TyTable,
+    adt: zil_ir::body::AdtId,
+    args: zil_ir::body::ArgsId,
+) -> Option<(TyId, &'static str, &'static str)> {
+    if !tys.is_option_adt(adt) {
+        return None;
+    }
+    let ga = tys.get_args(args)?;
+    let &inner = ga.tys.first()?;
+    match tys.get(inner) {
+        Some(TyKind::RawPtr { .. })
+        | Some(TyKind::ScopePtr {
+            addr: ScopeAddr::Native,
+            ..
+        }) => Some((inner, "ptr", "null")),
+        Some(TyKind::ScopePtr {
+            addr: ScopeAddr::U32,
+            ..
+        }) => Some((inner, "i32", "0")),
+        Some(TyKind::ScopePtr {
+            addr: ScopeAddr::U16,
+            ..
+        }) => Some((inner, "i16", "0")),
+        _ => None,
+    }
+}
+
+fn llvm_ty(tys: &TyTable, id: TyId) -> Result<String, BodyEmitError> {
+    let kind = tys
+        .get(id)
+        .ok_or_else(|| BodyEmitError::new(format!("missing type {id:?}")))?;
+    Ok(match kind {
+        TyKind::Unit | TyKind::Never => "void".into(),
+        TyKind::Bool => "i1".into(),
+        TyKind::Int(i) => llvm_int_ty(*i).into(),
+        TyKind::Float(FloatTy::F32) => "float".into(),
+        TyKind::Float(FloatTy::F64) => "double".into(),
+        TyKind::Ref { pointee, .. } => {
+            if matches!(tys.get(*pointee), Some(TyKind::Slice(_))) {
+                "{ ptr, i64 }".into()
+            } else {
+                "ptr".into()
+            }
+        }
+        TyKind::ScopePtr { addr, .. } => match addr {
+            ScopeAddr::Native => "ptr".into(),
+            ScopeAddr::U32 => "i32".into(),
+            ScopeAddr::U16 => "i16".into(),
+        },
+        TyKind::RawPtr { .. } => "ptr".into(),
+        TyKind::Managed(inner) => match tys.get(*inner) {
+            Some(TyKind::Adt { .. }) => llvm_storage_ty(tys, *inner)?,
+            Some(TyKind::Opaque(OpaqueTy::ByteBuffer | OpaqueTy::OwnedStore { .. })) => {
+                "{ ptr, i64, i64 }".into()
+            }
+            Some(TyKind::OwnedDyn { .. } | TyKind::Dyn { .. }) => "{ ptr, ptr }".into(),
+            _ => "ptr".into(),
+        },
+        TyKind::Dyn { .. } | TyKind::OwnedDyn { .. } => "{ ptr, ptr }".into(),
+        TyKind::Opaque(OpaqueTy::SyncCell(_) | OpaqueTy::PoolKey { .. }) => "i64".into(),
+        TyKind::Opaque(OpaqueTy::Cell { inner }) => llvm_storage_ty(tys, *inner)?,
+        TyKind::Desc(_) | TyKind::FnPtr { .. } | TyKind::Opaque(_) => "ptr".into(),
+        TyKind::Slice(_) => "{ ptr, i64 }".into(),
+        TyKind::Array { element, length } => {
+            let elem = llvm_storage_ty(tys, *element)?;
+            format!("[{length} x {elem}]")
+        }
+        TyKind::Tuple(items) => {
+            if items.is_empty() {
+                "void".into()
+            } else {
+                let mut fields = Vec::with_capacity(items.len());
+                for &item in items {
+                    fields.push(llvm_storage_ty(tys, item)?);
+                }
+                format!("{{ {} }}", fields.join(", "))
+            }
+        }
+        TyKind::ErrorUnion { ok, err } => {
+            let ok_t = llvm_storage_ty(tys, *ok)?;
+            let err_t = llvm_storage_ty(tys, *err)?;
+            format!("{{ i1, {ok_t}, {err_t} }}")
+        }
+        TyKind::Adt { adt, args } => {
+            if let Some((_, lt, _)) = niche_zero_option(tys, *adt, *args) {
+                return Ok(lt.into());
+            }
+            let def = tys
+                .get_adt(*adt)
+                .ok_or_else(|| BodyEmitError::new(format!("missing ADT {adt:?}")))?;
+            match def.kind {
+                AdtKind::Record | AdtKind::Package | AdtKind::Resource => {
+                    let fields = def
+                        .variants
+                        .first()
+                        .map(|v| &v.fields)
+                        .ok_or_else(|| BodyEmitError::new("ADT has no variant"))?;
+                    if fields.is_empty() {
+                        "{ i8 }".into()
+                    } else {
+                        let mut parts = Vec::with_capacity(fields.len());
+                        for f in fields {
+                            let fty = tys.subst_lookup(f.ty, *args).unwrap_or(f.ty);
+                            parts.push(llvm_storage_ty(tys, fty)?);
+                        }
+                        format!("{{ {} }}", parts.join(", "))
+                    }
+                }
+                AdtKind::Enum => {
+                    // Tagged layout: `{ i32, <v0>, <v1>, ... }` so every variant
+                    // payload has a statically typed GEP slot without bitcast UB.
+                    let mut parts = vec!["i32".to_string()];
+                    for v in &def.variants {
+                        if v.fields.is_empty() {
+                            parts.push("i8".into());
+                        } else {
+                            let mut vfields = Vec::with_capacity(v.fields.len());
+                            for f in &v.fields {
+                                let fty = tys.subst_lookup(f.ty, *args).unwrap_or(f.ty);
+                                vfields.push(llvm_storage_ty(tys, fty)?);
+                            }
+                            parts.push(format!("{{ {} }}", vfields.join(", ")));
+                        }
+                    }
+                    format!("{{ {} }}", parts.join(", "))
+                }
+            }
+        }
+        TyKind::Closure { def, args } => {
+            let cdef = tys
+                .closure(*def)
+                .ok_or_else(|| BodyEmitError::new(format!("missing closure {def:?}")))?;
+            if cdef.captures.is_empty() {
+                "{ i8 }".into()
+            } else {
+                let mut parts = Vec::with_capacity(cdef.captures.len());
+                for &cap in &cdef.captures {
+                    let cty = tys.subst_lookup(cap, *args).unwrap_or(cap);
+                    parts.push(llvm_storage_ty(tys, cty)?);
+                }
+                format!("{{ {} }}", parts.join(", "))
+            }
+        }
+        TyKind::Param(_) => {
+            return Err(BodyEmitError::new(
+                "unmonomorphized generic type parameter in body IR",
+            ));
+        }
+    })
+}
+
+fn llvm_storage_ty(tys: &TyTable, id: TyId) -> Result<String, BodyEmitError> {
+    let t = llvm_ty(tys, id)?;
+    if t == "void" { Ok("i8".into()) } else { Ok(t) }
+}
+
+struct FnEmitter<'a> {
+    module: &'a Module,
+    fn_id: FnId,
+    body: &'a Body,
+    is_windows: bool,
+    emit_cancel_clear: bool,
+    syms: &'a [String],
+    static_syms: &'a [String],
+    refs: &'a mut UnitRefs,
+    out: &'a mut String,
+    entry_allocas: Option<&'a mut String>,
+    extra_defs: String,
+    tmp: u32,
+}
+
+fn emit_function_decl(
+    module: &Module,
+    func: &Function,
+    sym: &str,
+    out: &mut String,
+) -> Result<(), BodyEmitError> {
+    let tys = &module.tys;
+    let ret = llvm_ty(tys, func.sig.result)?;
+    let noalias_flags = eligible_noalias_params(module, func);
+    let mut param_tys = Vec::new();
+    if func.body.closure.is_some() {
+        param_tys.push("ptr".to_string());
+    }
+    for (i, &pt) in func.sig.params.iter().enumerate() {
+        let lt = llvm_ty(tys, pt)?;
+        if lt != "void" {
+            if noalias_flags.get(i).copied().unwrap_or(false) && lt == "ptr" {
+                param_tys.push("ptr noalias".to_string());
+            } else {
+                param_tys.push(lt);
+            }
+        }
+    }
+    let _ = writeln!(out, "declare {ret} @{sym}({})", param_tys.join(", "));
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct FnEmitConfig<'a> {
+    is_windows: bool,
+    internalize: bool,
+    emit_cancel_clear: bool,
+    syms: &'a [String],
+    static_syms: &'a [String],
+}
+
+fn emit_function(
+    module: &Module,
+    fn_id: FnId,
+    func: &Function,
+    cfg: FnEmitConfig<'_>,
+    refs: &mut UnitRefs,
+    out: &mut String,
+) -> Result<(), BodyEmitError> {
+    let sym = &cfg.syms[fn_id.index()];
+    let is_windows = cfg.is_windows;
+    let internalize = cfg.internalize;
+    let emit_cancel_clear = cfg.emit_cancel_clear;
+    let tys = &module.tys;
+    let ret = llvm_ty(tys, func.sig.result)?;
+    let noalias_flags = eligible_noalias_params(module, func);
+    let mut param_sigs = Vec::new();
+    if func.body.closure.is_some() {
+        param_sigs.push("ptr %__env".to_string());
+    }
+    for (i, &pt) in func.sig.params.iter().enumerate() {
+        let lt = llvm_ty(tys, pt)?;
+        if lt != "void" {
+            if noalias_flags.get(i).copied().unwrap_or(false) && lt == "ptr" {
+                param_sigs.push(format!("ptr noalias %p{i}"));
+            } else {
+                param_sigs.push(format!("{lt} %p{i}"));
+            }
+        }
+    }
+    let linkage = if internalize { "internal " } else { "" };
+    let _ = writeln!(
+        out,
+        "define {linkage}{ret} @{sym}({}) {{",
+        param_sigs.join(", ")
+    );
+    out.push_str("entry:\n");
+    for (i, local) in func.body.locals.iter().enumerate() {
+        let st = llvm_storage_ty(tys, local.ty)?;
+        let _ = writeln!(out, "  %l{i} = alloca {st}");
+    }
+    for (i, &pt) in func.sig.params.iter().enumerate() {
+        let lt = llvm_ty(tys, pt)?;
+        if lt != "void" {
+            let _ = writeln!(out, "  store {lt} %p{i}, ptr %l{i}");
+        }
+    }
+    let mut entry_allocas = String::new();
+    let mut body_out = String::new();
+    let extra = {
+        let mut emitter = FnEmitter {
+            module,
+            fn_id,
+            body: &func.body,
+            is_windows,
+            emit_cancel_clear,
+            syms: cfg.syms,
+            static_syms: cfg.static_syms,
+            refs,
+            out: &mut body_out,
+            entry_allocas: Some(&mut entry_allocas),
+            extra_defs: String::new(),
+            tmp: 0,
+        };
+        for (bi, block) in func.body.blocks.iter().enumerate() {
+            emit_block(&mut emitter, bi, block)?;
+        }
+        emitter.extra_defs
+    };
+    out.push_str(&entry_allocas);
+    out.push_str("  br label %bb0\n");
+    out.push_str(&body_out);
+    out.push_str("}\n");
+    out.push_str(&extra);
+    Ok(())
+}
+
+fn emit_block(emitter: &mut FnEmitter<'_>, bi: usize, block: &Block) -> Result<(), BodyEmitError> {
+    let _ = writeln!(emitter.out, "bb{bi}:");
+    for inst in &block.instructions {
+        emitter.emit_instruction(&inst.kind)?;
+    }
+    emitter.emit_terminator(&block.terminator)
+}
+
+fn emit_dyn_vtables(
+    module: &Module,
+    cfg: FnEmitConfig<'_>,
+    reachable_dyn_impls: &[bool],
+    refs: &mut UnitRefs,
+    out: &mut String,
+) -> Result<(), BodyEmitError> {
+    let empty_body = Body {
+        locals: Vec::new(),
+        blocks: Vec::new(),
+        param_count: 0,
+        result: TyId(0),
+        captures: Vec::new(),
+        closure: None,
+        drop_flags: Vec::new(),
+        param_env: zil_ir::body::ParamEnv::default(),
+    };
+    let vtable_linkage = if cfg.internalize { "internal " } else { "" };
+    for (idx, dimpl) in module.dyn_impls.iter().enumerate() {
+        if !reachable_dyn_impls.get(idx).copied().unwrap_or(true) {
+            continue;
+        }
+        let def = module
+            .tys
+            .get_dyn(dimpl.dyn_id)
+            .ok_or_else(|| BodyEmitError::new(format!("missing DynDef {:?}", dimpl.dyn_id)))?;
+        // 1. Drop shim: destruct concrete value and free heap allocation.
+        let drop_sym = format!("__zil_dyn_drop_{idx}");
+        let _ = writeln!(out, "define internal void @{drop_sym}(ptr %data) {{");
+        let _ = writeln!(out, "entry:");
+        let extra_defs = {
+            let mut emitter = FnEmitter {
+                module,
+                fn_id: FnId(0),
+                body: &empty_body,
+                is_windows: cfg.is_windows,
+                emit_cancel_clear: false,
+                syms: cfg.syms,
+                static_syms: cfg.static_syms,
+                refs,
+                out,
+                entry_allocas: None,
+                extra_defs: String::new(),
+                tmp: 0,
+            };
+            emitter.emit_drop_ptr("%data", dimpl.concrete_ty)?;
+            emitter.extra_defs
+        };
+        let _ = writeln!(out, "  call void @free(ptr %data)");
+        let _ = writeln!(out, "  ret void");
+        let _ = writeln!(out, "}}\n");
+        if !extra_defs.is_empty() {
+            out.push_str(&extra_defs);
+        }
+
+        // 2. Method slot thunks.
+        let mut entries = Vec::with_capacity(1 + dimpl.methods.len());
+        entries.push(format!("ptr @{drop_sym}"));
+        let concrete_llvm = llvm_ty(&module.tys, dimpl.concrete_ty)?;
+        for (slot_idx, (slot, &fn_id)) in def.slots.iter().zip(&dimpl.methods).enumerate() {
+            refs.fns.push(fn_id.index());
+            let thunk_sym = format!("__zil_dyn_slot_{idx}_{slot_idx}");
+            let target_sym = &cfg.syms[fn_id.index()];
+            let ret_llvm = llvm_ty(&module.tys, slot.result)?;
+            let mut thunk_params = vec!["ptr %data".to_string()];
+            let mut call_args = Vec::with_capacity(1 + slot.params.len());
+            let mut body_prefix = String::new();
+            if slot.receiver.is_some() {
+                call_args.push("ptr %data".to_string());
+            } else {
+                if concrete_llvm != "void" {
+                    let _ = writeln!(body_prefix, "  %self_val = load {concrete_llvm}, ptr %data");
+                    call_args.push(format!("{concrete_llvm} %self_val"));
+                }
+                let _ = writeln!(body_prefix, "  call void @free(ptr %data)");
+            }
+            for (pi, &pty) in slot.params.iter().enumerate() {
+                let plt = llvm_ty(&module.tys, pty)?;
+                if plt != "void" {
+                    thunk_params.push(format!("{plt} %a{pi}"));
+                    call_args.push(format!("{plt} %a{pi}"));
+                }
+            }
+            let _ = writeln!(
+                out,
+                "define internal {ret_llvm} @{thunk_sym}({}) {{",
+                thunk_params.join(", ")
+            );
+            let _ = writeln!(out, "entry:");
+            out.push_str(&body_prefix);
+            if ret_llvm == "void" {
+                let _ = writeln!(out, "  call void @{target_sym}({})", call_args.join(", "));
+                let _ = writeln!(out, "  ret void");
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  %r = call {ret_llvm} @{target_sym}({})",
+                    call_args.join(", ")
+                );
+                let _ = writeln!(out, "  ret {ret_llvm} %r");
+            }
+            let _ = writeln!(out, "}}\n");
+            entries.push(format!("ptr @{thunk_sym}"));
+        }
+
+        // 3. Static constant vtable global.
+        let n = entries.len();
+        let _ = writeln!(
+            out,
+            "@__zil_vtable_{idx} = {vtable_linkage}constant [{n} x ptr] [{}]\n",
+            entries.join(", ")
+        );
+    }
+    Ok(())
+}
+
+fn emit_slot_dtors(
+    module: &Module,
+    cfg: FnEmitConfig<'_>,
+    refs: &mut UnitRefs,
+    out: &mut String,
+) -> Result<(), BodyEmitError> {
+    let empty_body = Body {
+        locals: Vec::new(),
+        blocks: Vec::new(),
+        param_count: 0,
+        result: TyId(0),
+        captures: Vec::new(),
+        closure: None,
+        drop_flags: Vec::new(),
+        param_env: ParamEnv::default(),
+    };
+    let mut emitted = std::collections::BTreeSet::<TyId>::new();
+    let mut cursor = 0usize;
+    while cursor < refs.slot_dtors.len() {
+        let tid = refs.slot_dtors[cursor];
+        cursor += 1;
+        if !emitted.insert(tid) {
+            continue;
+        }
+        let sym = format!("__zil_slot_dtor_{}", tid.0);
+        let mut entry_allocas = String::new();
+        let mut body_out = String::new();
+        let extra_defs = {
+            let mut emitter = FnEmitter {
+                module,
+                fn_id: FnId(0),
+                body: &empty_body,
+                is_windows: cfg.is_windows,
+                emit_cancel_clear: false,
+                syms: cfg.syms,
+                static_syms: cfg.static_syms,
+                refs,
+                out: &mut body_out,
+                entry_allocas: Some(&mut entry_allocas),
+                extra_defs: String::new(),
+                tmp: 0,
+            };
+            emitter.emit_drop_ptr("%data", tid)?;
+            emitter.extra_defs
+        };
+        let _ = writeln!(out, "define internal void @{sym}(ptr %data) {{");
+        let _ = writeln!(out, "entry:");
+        out.push_str(&entry_allocas);
+        out.push_str(&body_out);
+        let _ = writeln!(out, "  ret void");
+        let _ = writeln!(out, "}}\n");
+        if !extra_defs.is_empty() {
+            out.push_str(&extra_defs);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) struct CodegenReachability {
+    pub(crate) fns: Vec<bool>,
+    pub(crate) dyn_impls: Vec<bool>,
+    pub(crate) uses_tasks: bool,
+    pub(crate) uses_regs: bool,
+    pub(crate) uses_aregs: bool,
+    pub(crate) uses_bytes_grow: bool,
+    pub(crate) uses_scope_arena: bool,
+    pub(crate) uses_compact_arena: bool,
+    pub(crate) uses_pool: bool,
+}
+
+impl CodegenReachability {
+    fn all(module: &Module) -> Self {
+        let mut uses_bytes_grow = false;
+        let mut uses_scope_arena = false;
+        let mut uses_compact_arena = false;
+        let mut uses_pool = false;
+        for f in &module.functions {
+            for b in &f.body.blocks {
+                if let Terminator::Call {
+                    callee: Callee::Intrinsic(op),
+                    ..
+                } = &b.terminator
+                {
+                    if matches!(op, IntrinsicOp::ByteBufferPush) {
+                        uses_bytes_grow = true;
+                    } else if matches!(
+                        op,
+                        IntrinsicOp::ScopeArenaNew {
+                            addr: ScopeAddr::Native,
+                        } | IntrinsicOp::ScopePlace {
+                            addr: ScopeAddr::Native,
+                        } | IntrinsicOp::ScopeTryPlace {
+                            addr: ScopeAddr::Native,
+                        }
+                    ) {
+                        uses_scope_arena = true;
+                    } else if matches!(
+                        op,
+                        IntrinsicOp::ScopeArenaNew {
+                            addr: ScopeAddr::U32 | ScopeAddr::U16,
+                        } | IntrinsicOp::ScopePlace {
+                            addr: ScopeAddr::U32 | ScopeAddr::U16,
+                        } | IntrinsicOp::ScopeTryPlace {
+                            addr: ScopeAddr::U32 | ScopeAddr::U16,
+                        }
+                    ) {
+                        uses_compact_arena = true;
+                    } else if matches!(op, IntrinsicOp::ScopeArenaReset) {
+                        uses_scope_arena = true;
+                        uses_compact_arena = true;
+                    } else if matches!(
+                        op,
+                        IntrinsicOp::PoolNew
+                            | IntrinsicOp::PoolPut
+                            | IntrinsicOp::PoolGet { .. }
+                            | IntrinsicOp::PoolRemove
+                            | IntrinsicOp::PoolLen
+                    ) {
+                        uses_pool = true;
+                    }
+                }
+            }
+            for l in &f.body.locals {
+                if let Some(TyKind::Opaque(OpaqueTy::ScopeArena { addr })) = module.tys.get(l.ty) {
+                    match addr {
+                        ScopeAddr::Native => uses_scope_arena = true,
+                        ScopeAddr::U32 | ScopeAddr::U16 => uses_compact_arena = true,
+                    }
+                } else if matches!(
+                    module.tys.get(l.ty),
+                    Some(TyKind::Opaque(OpaqueTy::Pool { .. }))
+                ) {
+                    uses_pool = true;
+                }
+            }
+        }
+        Self {
+            fns: vec![true; module.functions.len()],
+            dyn_impls: vec![true; module.dyn_impls.len()],
+            uses_tasks: true,
+            uses_regs: true,
+            uses_aregs: true,
+            uses_bytes_grow,
+            uses_scope_arena,
+            uses_compact_arena,
+            uses_pool,
+        }
+    }
+}
+
+fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenReachability {
+    let Some(root) = root else {
+        return CodegenReachability::all(module);
+    };
+    let mut closure_to_fn = std::collections::HashMap::new();
+    for (idx, f) in module.functions.iter().enumerate() {
+        if let Some(cid) = f.body.closure {
+            closure_to_fn.insert(cid, FnId::from_index(idx));
+        }
+    }
+
+    let mut reach = CodegenReachability {
+        fns: vec![false; module.functions.len()],
+        dyn_impls: vec![false; module.dyn_impls.len()],
+        uses_tasks: false,
+        uses_regs: false,
+        uses_aregs: false,
+        uses_bytes_grow: false,
+        uses_scope_arena: false,
+        uses_compact_arena: false,
+        uses_pool: false,
+    };
+    let mut visited_tys = std::collections::HashSet::<TyId>::new();
+    let mut fn_queue = std::collections::VecDeque::<FnId>::new();
+    let mut ty_queue = std::collections::VecDeque::<TyId>::new();
+
+    let enqueue_fn =
+        |fid: FnId, reach: &mut CodegenReachability, q: &mut std::collections::VecDeque<FnId>| {
+            if let Some(slot) = reach.fns.get_mut(fid.index())
+                && !*slot
+            {
+                *slot = true;
+                q.push_back(fid);
+            }
+        };
+    let enqueue_ty = |tid: TyId,
+                      visited: &mut std::collections::HashSet<TyId>,
+                      q: &mut std::collections::VecDeque<TyId>| {
+        if visited.insert(tid) {
+            q.push_back(tid);
+        }
+    };
+
+    enqueue_fn(root, &mut reach, &mut fn_queue);
+
+    while !fn_queue.is_empty() || !ty_queue.is_empty() {
+        while let Some(fid) = fn_queue.pop_front() {
+            let func = &module.functions[fid.index()];
+            enqueue_ty(func.sig.result, &mut visited_tys, &mut ty_queue);
+            for &pt in &func.sig.params {
+                enqueue_ty(pt, &mut visited_tys, &mut ty_queue);
+            }
+            for loc in &func.body.locals {
+                enqueue_ty(loc.ty, &mut visited_tys, &mut ty_queue);
+            }
+            for &cap in &func.body.captures {
+                enqueue_ty(cap, &mut visited_tys, &mut ty_queue);
+            }
+            for block in &func.body.blocks {
+                for inst in &block.instructions {
+                    match &inst.kind {
+                        InstructionKind::Assign { value, .. } => match value {
+                            Rvalue::FnRef(target) => enqueue_fn(*target, &mut reach, &mut fn_queue),
+                            Rvalue::ErrorUnion { ty, .. } => {
+                                enqueue_ty(*ty, &mut visited_tys, &mut ty_queue);
+                            }
+                            Rvalue::Convert { to, .. } | Rvalue::PtrCast { to, .. } => {
+                                enqueue_ty(*to, &mut visited_tys, &mut ty_queue);
+                            }
+                            Rvalue::Aggregate { kind, .. } => match kind {
+                                AggregateKind::Closure { def, .. } => {
+                                    if let Some(&cfn) = closure_to_fn.get(def) {
+                                        enqueue_fn(cfn, &mut reach, &mut fn_queue);
+                                    }
+                                }
+                                AggregateKind::Adt { adt, args, .. } => {
+                                    if let Some(drop_fn) = module.drop_fn(*adt) {
+                                        enqueue_fn(drop_fn, &mut reach, &mut fn_queue);
+                                    }
+                                    if let Some(abandon_fn) = module.abandon_fn(*adt) {
+                                        enqueue_fn(abandon_fn, &mut reach, &mut fn_queue);
+                                    }
+                                    if let Some(ga) = module.tys.get_args(*args) {
+                                        for &t in &ga.tys {
+                                            enqueue_ty(t, &mut visited_tys, &mut ty_queue);
+                                        }
+                                    }
+                                }
+                                AggregateKind::Array { element } => {
+                                    enqueue_ty(*element, &mut visited_tys, &mut ty_queue);
+                                }
+                                AggregateKind::Tuple => {}
+                            },
+                            Rvalue::Use(_)
+                            | Rvalue::Ref { .. }
+                            | Rvalue::SliceRef { .. }
+                            | Rvalue::AddrOf { .. }
+                            | Rvalue::PtrAdd { .. }
+                            | Rvalue::Describe { .. }
+                            | Rvalue::Unary { .. }
+                            | Rvalue::Binary { .. }
+                            | Rvalue::Discriminant(_)
+                            | Rvalue::ErrorArm(_)
+                            | Rvalue::Len(_)
+                            | Rvalue::ForeignFnRef(_)
+                            | Rvalue::StaticUtf(_) => {}
+                        },
+                        InstructionKind::Drop { .. }
+                        | InstructionKind::Abandon { .. }
+                        | InstructionKind::Replace { .. }
+                        | InstructionKind::Swap { .. }
+                        | InstructionKind::StorageLive(_)
+                        | InstructionKind::StorageDead(_)
+                        | InstructionKind::ScopeEnter(_)
+                        | InstructionKind::ScopeExit { .. }
+                        | InstructionKind::UnsafeEnter
+                        | InstructionKind::UnsafeExit
+                        | InstructionKind::RegisterDefer { .. } => {}
+                    }
+                }
+                match &block.terminator {
+                    Terminator::Call { callee, .. } => match callee {
+                        Callee::Direct(target) => enqueue_fn(*target, &mut reach, &mut fn_queue),
+                        Callee::Intrinsic(op) => match op {
+                            IntrinsicOp::ByteBufferPush => {
+                                reach.uses_bytes_grow = true;
+                            }
+                            IntrinsicOp::TaskStart
+                            | IntrinsicOp::TaskCreate
+                            | IntrinsicOp::TaskYield
+                            | IntrinsicOp::TaskValid
+                            | IntrinsicOp::TaskPoll
+                            | IntrinsicOp::TaskRequestCancel
+                            | IntrinsicOp::TaskPollClose
+                            | IntrinsicOp::TaskFinishDestroy => {
+                                reach.uses_tasks = true;
+                            }
+                            IntrinsicOp::RegistrationStart
+                            | IntrinsicOp::RegistrationValid
+                            | IntrinsicOp::RegistrationClose => {
+                                reach.uses_regs = true;
+                            }
+                            IntrinsicOp::AsyncRegistrationStart
+                            | IntrinsicOp::AsyncRegistrationValid
+                            | IntrinsicOp::AsyncRegistrationRequestClose
+                            | IntrinsicOp::AsyncRegistrationPollClose
+                            | IntrinsicOp::AsyncRegistrationFinishDestroy => {
+                                reach.uses_aregs = true;
+                            }
+                            IntrinsicOp::ScopeArenaNew {
+                                addr: ScopeAddr::Native,
+                            }
+                            | IntrinsicOp::ScopePlace {
+                                addr: ScopeAddr::Native,
+                            }
+                            | IntrinsicOp::ScopeTryPlace {
+                                addr: ScopeAddr::Native,
+                            }
+                            | IntrinsicOp::ScopeMergeBegin {
+                                addr: ScopeAddr::Native,
+                            }
+                            | IntrinsicOp::ScopeMergeCommit {
+                                addr: ScopeAddr::Native,
+                            }
+                            | IntrinsicOp::ScopeMergeRollback {
+                                addr: ScopeAddr::Native,
+                            } => {
+                                reach.uses_scope_arena = true;
+                            }
+                            IntrinsicOp::ScopeArenaNew {
+                                addr: ScopeAddr::U32 | ScopeAddr::U16,
+                            }
+                            | IntrinsicOp::ScopePlace {
+                                addr: ScopeAddr::U32 | ScopeAddr::U16,
+                            }
+                            | IntrinsicOp::ScopeTryPlace {
+                                addr: ScopeAddr::U32 | ScopeAddr::U16,
+                            }
+                            | IntrinsicOp::ScopeMergeBegin {
+                                addr: ScopeAddr::U32 | ScopeAddr::U16,
+                            }
+                            | IntrinsicOp::ScopeMergeCommit {
+                                addr: ScopeAddr::U32 | ScopeAddr::U16,
+                            }
+                            | IntrinsicOp::ScopeMergeRollback {
+                                addr: ScopeAddr::U32 | ScopeAddr::U16,
+                            } => {
+                                reach.uses_compact_arena = true;
+                            }
+                            IntrinsicOp::ScopeArenaReset => {
+                                reach.uses_scope_arena = true;
+                                reach.uses_compact_arena = true;
+                            }
+                            IntrinsicOp::PoolNew
+                            | IntrinsicOp::PoolPut
+                            | IntrinsicOp::PoolGet { .. }
+                            | IntrinsicOp::PoolRemove
+                            | IntrinsicOp::PoolLen => {
+                                reach.uses_pool = true;
+                            }
+                            IntrinsicOp::CellNew
+                            | IntrinsicOp::CellGet
+                            | IntrinsicOp::CellSet
+                            | IntrinsicOp::CellReplace
+                            | IntrinsicOp::StoreNew
+                            | IntrinsicOp::StoreReserve
+                            | IntrinsicOp::StorePush
+                            | IntrinsicOp::StorePop
+                            | IntrinsicOp::StoreLen
+                            | IntrinsicOp::StoreCapacity
+                            | IntrinsicOp::StoreBorrow { .. }
+                            | IntrinsicOp::StoreSliceBorrow { .. }
+                            | IntrinsicOp::ByteBufferNew
+                            | IntrinsicOp::ByteBufferReserve
+                            | IntrinsicOp::ByteBufferTruncate
+                            | IntrinsicOp::ByteBufferLen
+                            | IntrinsicOp::ByteBufferCapacity
+                            | IntrinsicOp::ByteBufferBorrow
+                            | IntrinsicOp::MutexCreate
+                            | IntrinsicOp::MutexLock
+                            | IntrinsicOp::MutexValue
+                            | IntrinsicOp::MutexUnlock
+                            | IntrinsicOp::SyncLoad
+                            | IntrinsicOp::SyncStore
+                            | IntrinsicOp::SyncFetchAdd
+                            | IntrinsicOp::SyncCompareExchange
+                            | IntrinsicOp::ManagedCreate
+                            | IntrinsicOp::OwnedDynCreate
+                            | IntrinsicOp::ThreadScope
+                            | IntrinsicOp::SyncInit
+                            | IntrinsicOp::ScopedCallback
+                            | IntrinsicOp::SyncLoadOrdered(_)
+                            | IntrinsicOp::SyncStoreOrdered(_)
+                            | IntrinsicOp::SyncFetchAddOrdered(_)
+                            | IntrinsicOp::SyncExchangeOrdered(_)
+                            | IntrinsicOp::SyncCompareExchangeOrdered { .. }
+                            | IntrinsicOp::CNull
+                            | IntrinsicOp::CCallback => {}
+                        },
+                        Callee::Indirect(_)
+                        | Callee::Closure { .. }
+                        | Callee::DynSlot { .. }
+                        | Callee::Foreign(_) => {}
+                    },
+                    Terminator::Goto { .. }
+                    | Terminator::Switch { .. }
+                    | Terminator::Return { .. }
+                    | Terminator::Assert { .. }
+                    | Terminator::Unreachable
+                    | Terminator::Trap(_) => {}
+                }
+            }
+        }
+
+        while let Some(tid) = ty_queue.pop_front() {
+            let Some(kind) = module.tys.get(tid) else {
+                continue;
+            };
+            match kind {
+                TyKind::Adt { adt, args } => {
+                    if let Some(drop_fn) = module.drop_fn(*adt) {
+                        enqueue_fn(drop_fn, &mut reach, &mut fn_queue);
+                    }
+                    if let Some(abandon_fn) = module.abandon_fn(*adt) {
+                        enqueue_fn(abandon_fn, &mut reach, &mut fn_queue);
+                    }
+                    if let Some(ga) = module.tys.get_args(*args) {
+                        for &t in &ga.tys {
+                            enqueue_ty(t, &mut visited_tys, &mut ty_queue);
+                        }
+                    }
+                    if let Some(def) = module.tys.get_adt(*adt) {
+                        for v in &def.variants {
+                            for f in &v.fields {
+                                enqueue_ty(f.ty, &mut visited_tys, &mut ty_queue);
+                            }
+                        }
+                    }
+                }
+                TyKind::Closure { def, args } => {
+                    if let Some(&cfn) = closure_to_fn.get(def) {
+                        enqueue_fn(cfn, &mut reach, &mut fn_queue);
+                    }
+                    if let Some(ga) = module.tys.get_args(*args) {
+                        for &t in &ga.tys {
+                            enqueue_ty(t, &mut visited_tys, &mut ty_queue);
+                        }
+                    }
+                }
+                TyKind::Dyn { def, .. } | TyKind::OwnedDyn { def, .. } => {
+                    if let TyKind::OwnedDyn {
+                        context: Some(ctx), ..
+                    } = kind
+                    {
+                        enqueue_ty(*ctx, &mut visited_tys, &mut ty_queue);
+                    }
+                    for (idx, dimpl) in module.dyn_impls.iter().enumerate() {
+                        if dimpl.dyn_id == *def && !reach.dyn_impls[idx] {
+                            reach.dyn_impls[idx] = true;
+                            enqueue_ty(dimpl.concrete_ty, &mut visited_tys, &mut ty_queue);
+                            for &mfn in &dimpl.methods {
+                                enqueue_fn(mfn, &mut reach, &mut fn_queue);
+                            }
+                        }
+                    }
+                }
+                TyKind::Tuple(elems) => {
+                    for &t in elems {
+                        enqueue_ty(t, &mut visited_tys, &mut ty_queue);
+                    }
+                }
+                TyKind::Array { element, .. }
+                | TyKind::Slice(element)
+                | TyKind::Ref {
+                    pointee: element, ..
+                }
+                | TyKind::ScopePtr {
+                    pointee: element, ..
+                }
+                | TyKind::RawPtr {
+                    pointee: element, ..
+                }
+                | TyKind::Managed(element)
+                | TyKind::Desc(element) => {
+                    enqueue_ty(*element, &mut visited_tys, &mut ty_queue);
+                }
+                TyKind::ErrorUnion { ok, err } => {
+                    enqueue_ty(*ok, &mut visited_tys, &mut ty_queue);
+                    enqueue_ty(*err, &mut visited_tys, &mut ty_queue);
+                }
+                TyKind::FnPtr { params, result } => {
+                    for &p in params {
+                        enqueue_ty(p, &mut visited_tys, &mut ty_queue);
+                    }
+                    enqueue_ty(*result, &mut visited_tys, &mut ty_queue);
+                }
+                TyKind::Opaque(op) => match op {
+                    OpaqueTy::Task { result, context } => {
+                        reach.uses_tasks = true;
+                        enqueue_ty(*result, &mut visited_tys, &mut ty_queue);
+                        if let Some(ctx) = context {
+                            enqueue_ty(*ctx, &mut visited_tys, &mut ty_queue);
+                        }
+                    }
+                    OpaqueTy::Registration { environment } => {
+                        reach.uses_regs = true;
+                        enqueue_ty(*environment, &mut visited_tys, &mut ty_queue);
+                    }
+                    OpaqueTy::AsyncRegistration { environment } => {
+                        reach.uses_aregs = true;
+                        enqueue_ty(*environment, &mut visited_tys, &mut ty_queue);
+                    }
+                    OpaqueTy::ScopeArena { addr } => match addr {
+                        ScopeAddr::Native => reach.uses_scope_arena = true,
+                        ScopeAddr::U32 | ScopeAddr::U16 => reach.uses_compact_arena = true,
+                    },
+                    OpaqueTy::Pool { element: elem } => {
+                        reach.uses_pool = true;
+                        enqueue_ty(*elem, &mut visited_tys, &mut ty_queue);
+                    }
+                    OpaqueTy::OwnedStore { element: elem }
+                    | OpaqueTy::Cell { inner: elem }
+                    | OpaqueTy::Mutex { payload: elem }
+                    | OpaqueTy::MutexGuard { payload: elem, .. } => {
+                        enqueue_ty(*elem, &mut visited_tys, &mut ty_queue);
+                    }
+                    OpaqueTy::ForeignCallback { params, result } => {
+                        for &p in params {
+                            enqueue_ty(p, &mut visited_tys, &mut ty_queue);
+                        }
+                        enqueue_ty(*result, &mut visited_tys, &mut ty_queue);
+                    }
+                    OpaqueTy::ByteBuffer
+                    | OpaqueTy::ForeignHandle
+                    | OpaqueTy::CWideString
+                    | OpaqueTy::CVoid
+                    | OpaqueTy::SyncCell(_)
+                    | OpaqueTy::PoolKey { .. } => {}
+                },
+                TyKind::Unit
+                | TyKind::Bool
+                | TyKind::Never
+                | TyKind::Int(_)
+                | TyKind::Float(_)
+                | TyKind::Param(_) => {}
+            }
+        }
+    }
+
+    reach
+}

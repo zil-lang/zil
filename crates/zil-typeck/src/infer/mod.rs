@@ -1,0 +1,2325 @@
+//! infer: name resolution inside bodies and type inference, producing THIR.
+//!
+//! Inference is equality-based: every expression gets a type, possibly an
+//! inference variable, and constraints are solved by unification as they
+//! arise. Unsuffixed literals carry kinded variables that default at the
+//! end. `finalize` then zonks every type and applies the typing rules that
+//! need closed types (operator domains, literal ranges, bounds).
+
+use std::collections::{BTreeSet, HashMap};
+
+use crate::diag;
+use crate::items::{
+    ALLOC_ERROR_ADT, BareScopeDefault, ConstRef, FnDecl, ForeignDeclInfo, ItemRef, Items,
+    LocalScopeBinding, ModIdx, VariantShape, resolve_type_in_body, scalar_type,
+};
+use crate::literal;
+use crate::thir::*;
+use crate::ty::{AdtRef, ClosureRef, OpaqueKind, ScopeAddrSpec, Ty, TyData, Types, VarKind};
+use zil_base::{Diagnostic, Span};
+use zil_ir::body::{
+    AdtKind, BinOp, ClosureCallMode, ClosureKind, FloatTy, IntTy, IntrinsicOp, Mutability,
+    ScopeAddr, UnOp,
+};
+use zil_syntax::ast;
+
+mod builtins;
+mod call;
+mod capture;
+mod chain;
+mod expr;
+mod finalize;
+mod stmt;
+
+use capture::*;
+use chain::*;
+use finalize::*;
+pub use finalize::{POINTER_BITS, check_defer_suspend_effects};
+pub(crate) use finalize::{
+    check_defer_suspend_effects_with_seeds, compute_suspend_flags,
+    compute_suspend_flags_with_seeds, resolve_closure_for_suspend,
+};
+
+/// A concrete or parameter-bound scope resolved within a function body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ResolvedScope {
+    target: ScopeTarget,
+    region: Option<u32>,
+    addr: ScopeAddrSpec,
+}
+
+/// Active default-scope or named-block scope frame (`zil_scope.md §6.2`).
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+struct ScopeFrame {
+    label: Option<String>,
+    region: Option<u32>,
+    addr: ScopeAddrSpec,
+    target: Option<ScopeTarget>,
+    lazy_arena_local: Option<LocalId>,
+    is_loop_iter: bool,
+    is_closure_scope: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureSource {
+    Local(LocalId),
+    OuterCapture(u32),
+}
+
+struct CaptureEntry {
+    source: CaptureSource,
+    orig_ty: Ty,
+    by_value: bool,
+    reborrow_mut: bool,
+    mutable: bool,
+    mutated: bool,
+    consumed: bool,
+    field_ty: Ty,
+}
+
+#[derive(Default)]
+struct ClosureUsage {
+    mutated: std::collections::HashSet<String>,
+    moved: std::collections::HashSet<String>,
+    given: std::collections::HashSet<String>,
+    called: std::collections::HashSet<String>,
+    direct_methods: Vec<(String, String)>,
+}
+
+struct CaptureEnv {
+    /// Visible locals in the immediately enclosing function or closure: `(name, local, ty, mutable)`.
+    outer: Vec<(String, LocalId, Ty, bool)>,
+    move_capture: bool,
+    usage: ClosureUsage,
+    captures: Vec<CaptureEntry>,
+}
+
+pub struct FnCx<'c, 'a, 'e> {
+    items: &'c Items<'a>,
+    types: &'c mut Types,
+    diags: &'c mut Vec<Diagnostic>,
+    completed_thir: &'c [Option<ThirFn>],
+    ct: Option<&'e mut dyn crate::ConstEvaluator>,
+    limits: crate::build::Limits,
+    fn_ref: FnRef,
+    decl: &'c FnDecl<'a>,
+    current_module: ModIdx,
+    const_eval_stack: Vec<ConstRef>,
+    opaque_return: Option<ClosureRef>,
+    generic_names: Vec<String>,
+    ret_ty: Ty,
+    locals: Vec<LocalInfo>,
+    scopes: Vec<Vec<(String, LocalId)>>,
+    closures: Vec<ThirClosure>,
+    capture_stack: Vec<CaptureEnv>,
+    loop_depth: u32,
+    defer_depth: u32,
+    in_unsafe: u32,
+    meta_yield_stack: Vec<MetaYieldState>,
+    /// Stack of active default scopes (`§6.2`): function scope, loop iterations, closures, `struct @S` literals.
+    scope_frames: Vec<ScopeFrame>,
+    /// Stack of active labeled block scopes (`blk: { ... }`), which do not override the default scope.
+    named_block_scopes: Vec<ScopeFrame>,
+    /// Maps a local holding a `ScopePtr` (or `Option<ScopePtr>`) to its backing scope target.
+    local_ptr_scopes: HashMap<LocalId, ResolvedScope>,
+    /// One-shot target scope override for `let a: Node@p = ring()` / `return ring()`.
+    override_target_scope: Option<ResolvedScope>,
+}
+
+struct MetaYieldState {
+    yield_ty: Option<Ty>,
+    has_yield: bool,
+}
+
+/// Infers one function body against its declared signature.
+#[allow(clippy::too_many_arguments)]
+pub fn infer_fn<'a>(
+    items: &Items<'a>,
+    types: &mut Types,
+    diags: &mut Vec<Diagnostic>,
+    completed_thir: &[Option<ThirFn>],
+    ct: Option<&mut dyn crate::ConstEvaluator>,
+    limits: crate::build::Limits,
+    f: FnRef,
+) -> Option<ThirFn> {
+    let decl = items.func(f);
+    let errors_before = diags.len();
+    let mut cx = FnCx {
+        items,
+        types,
+        diags,
+        completed_thir,
+        ct,
+        limits,
+        fn_ref: f,
+        decl,
+        current_module: decl.module,
+        const_eval_stack: Vec::new(),
+        opaque_return: None,
+        generic_names: decl.generics.iter().map(|g| g.name.clone()).collect(),
+        ret_ty: decl.result,
+        locals: Vec::new(),
+        scopes: vec![Vec::new()],
+        closures: Vec::new(),
+        capture_stack: Vec::new(),
+        loop_depth: 0,
+        defer_depth: 0,
+        in_unsafe: 0,
+        meta_yield_stack: Vec::new(),
+        scope_frames: Vec::new(),
+        named_block_scopes: Vec::new(),
+        local_ptr_scopes: HashMap::new(),
+        override_target_scope: None,
+    };
+    let mut params = Vec::new();
+    for p in &decl.params {
+        let lid = cx.declare(&p.name, p.ty, false, p.span);
+        params.push(lid);
+        // Record `ScopePtr` parameter scope targets so `x@h` and compact `h.f` work.
+        if let Some(rs) = cx.scope_from_param_ty(p.ty) {
+            cx.local_ptr_scopes.insert(lid, rs);
+        }
+    }
+    // Initialize root default scope frame (`zil_scope.md §6.2`):
+    // 1. Unique result-only scope parameter (`fn ring() -> Node@`, `fn chain<@r>(n: i32) -> Node@r?`).
+    // 2. `self~` (or owned `self`) receiver of a `struct @S`.
+    // 3. Otherwise, the function's own lazy native call scope.
+    let root_frame = if let Some(r_idx) = decl.result_scope_param {
+        ScopeFrame {
+            label: decl.region_params.get(r_idx as usize).cloned(),
+            region: Some(r_idx),
+            addr: ScopeAddrSpec::Param(r_idx),
+            target: Some(ScopeTarget::ParamArena(r_idx)),
+            lazy_arena_local: None,
+            is_loop_iter: false,
+            is_closure_scope: false,
+        }
+    } else if let Some((self_local, adt, is_ref, addr)) = cx.self_scope_struct_receiver(&params) {
+        ScopeFrame {
+            label: Some("self".to_string()),
+            region: None,
+            addr: ScopeAddrSpec::Concrete(addr),
+            target: Some(ScopeTarget::StructLocal {
+                local: self_local,
+                adt,
+                is_ref,
+            }),
+            lazy_arena_local: None,
+            is_loop_iter: false,
+            is_closure_scope: false,
+        }
+    } else {
+        ScopeFrame {
+            label: None,
+            region: None,
+            addr: ScopeAddrSpec::NATIVE,
+            target: None,
+            lazy_arena_local: None,
+            is_loop_iter: false,
+            is_closure_scope: false,
+        }
+    };
+    cx.scope_frames.push(root_frame);
+
+    let mut body = match &decl.ast.body {
+        ast::FunctionBody::Block(b) => cx.block(b),
+        ast::FunctionBody::Expression(e) => {
+            let saved_override = cx.override_target_scope;
+            if let Some(r_idx) = decl.result_scope_param {
+                cx.override_target_scope = Some(ResolvedScope {
+                    target: ScopeTarget::ParamArena(r_idx),
+                    region: Some(r_idx),
+                    addr: ScopeAddrSpec::Param(r_idx),
+                });
+            }
+            let value = cx.infer_expected(e, decl.result);
+            cx.override_target_scope = saved_override;
+            let value = cx.coerce_value(value, decl.result, e.span);
+            let span = e.span;
+            let ty = cx.types.never();
+            Expr {
+                kind: ExprKind::Return(Some(Box::new(value))),
+                ty,
+                span,
+            }
+        }
+        ast::FunctionBody::Declaration => {
+            cx.diags
+                .push(diag::unsupported("body-less declarations", decl.ast.span));
+            return None;
+        }
+    };
+    if let Some(root) = cx.scope_frames.pop()
+        && let Some(arena_local) = root.lazy_arena_local
+    {
+        body = cx.wrap_with_arena_init(arena_local, root.addr, body);
+    }
+    let unit = cx.types.unit();
+    if !cx.types.is_never(body.ty) && decl.result != unit {
+        cx.diags.push(diag::error(
+            diag::MISSING_RETURN,
+            decl.ast.span,
+            format!("`{}` can finish without returning a value", decl.name),
+        ));
+    }
+    let mut thir = ThirFn {
+        locals: cx.locals,
+        params,
+        body,
+        closures: cx.closures,
+        opaque_return: cx.opaque_return,
+    };
+    if diags.len() > errors_before {
+        return None;
+    }
+    let explicit_direct =
+        decl.ast.contract.iter().any(|c| {
+            c.name == "effects" && !c.terms.iter().any(|t| t.path.as_slice() == ["suspend"])
+        });
+    Finalizer {
+        items,
+        types,
+        diags,
+        generics: &decl.generics,
+        explicit_direct,
+        reported_inference: false,
+        reported_linear_generic: std::collections::HashSet::new(),
+    }
+    .function(&mut thir);
+    (diags.len() == errors_before).then_some(thir)
+}
+
+impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
+    fn declare(&mut self, name: &str, ty: Ty, mutable: bool, span: Span) -> LocalId {
+        let id = LocalId(self.locals.len() as u32);
+        self.locals.push(LocalInfo {
+            name: name.to_string(),
+            ty,
+            mutable,
+            span,
+        });
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.push((name.to_string(), id));
+        }
+        id
+    }
+
+    fn declare_hidden(&mut self, name: &str, ty: Ty, mutable: bool, span: Span) -> LocalId {
+        let id = LocalId(self.locals.len() as u32);
+        self.locals.push(LocalInfo {
+            name: name.to_string(),
+            ty,
+            mutable,
+            span,
+        });
+        id
+    }
+
+    fn lookup_local(&self, name: &str) -> Option<LocalId> {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|s| s.iter().rev().find(|(n, _)| n == name).map(|(_, l)| *l))
+    }
+
+    fn error(&mut self, code: &str, span: Span, message: impl Into<String>) {
+        self.diags.push(diag::error(code, span, message));
+    }
+
+    fn unsupported(&mut self, feature: &str, span: Span) {
+        self.diags.push(diag::unsupported(feature, span));
+    }
+
+    fn scope_from_param_ty(&self, ty: Ty) -> Option<ResolvedScope> {
+        let t = self.types.shallow(ty);
+        if let TyData::ScopePtr {
+            scope: Some(r),
+            addr,
+            ..
+        } = self.types.data(t)
+        {
+            return Some(ResolvedScope {
+                target: ScopeTarget::ParamArena(*r),
+                region: Some(*r),
+                addr: *addr,
+            });
+        }
+        if let TyData::Adt {
+            adt: AdtRef(0),
+            args,
+            ..
+        } = self.types.data(t)
+            && args.len() == 1
+        {
+            return self.scope_from_param_ty(args[0]);
+        }
+        None
+    }
+
+    fn self_scope_struct_receiver(
+        &self,
+        params: &[LocalId],
+    ) -> Option<(LocalId, AdtRef, bool, ScopeAddr)> {
+        let &self_lid = params.first()?;
+        if self.locals[self_lid.0 as usize].name != "self" {
+            return None;
+        }
+        let sty = self.types.shallow(self.locals[self_lid.0 as usize].ty);
+        if let TyData::Ref {
+            mutable: true,
+            pointee,
+            ..
+        } = self.types.data(sty)
+        {
+            if let TyData::Adt { adt, .. } = self.types.data(self.types.shallow(*pointee))
+                && let Some(addr) = self.items.adt(*adt).scope_addr
+            {
+                return Some((self_lid, *adt, true, addr));
+            }
+            return None;
+        }
+        if let TyData::Adt { adt, .. } = self.types.data(sty) {
+            return self
+                .items
+                .adt(*adt)
+                .scope_addr
+                .map(|addr| (self_lid, *adt, false, addr));
+        }
+        None
+    }
+
+    fn self_scope_struct_any(&self) -> Option<(LocalId, AdtRef, bool, ScopeAddr)> {
+        let self_lid = self.lookup_local("self")?;
+        let sty = self.types.shallow(self.locals[self_lid.0 as usize].ty);
+        if let TyData::Ref { pointee, .. } = self.types.data(sty) {
+            if let TyData::Adt { adt, .. } = self.types.data(self.types.shallow(*pointee))
+                && let Some(addr) = self.items.adt(*adt).scope_addr
+            {
+                return Some((self_lid, *adt, true, addr));
+            }
+            return None;
+        }
+        if let TyData::Adt { adt, .. } = self.types.data(sty) {
+            return self
+                .items
+                .adt(*adt)
+                .scope_addr
+                .map(|addr| (self_lid, *adt, false, addr));
+        }
+        None
+    }
+
+    fn wrap_with_arena_init(
+        &mut self,
+        arena_local: LocalId,
+        addr: ScopeAddrSpec,
+        inner: Expr,
+    ) -> Expr {
+        let span = inner.span;
+        let inner_ty = inner.ty;
+        let arena_ty = self.locals[arena_local.0 as usize].ty;
+        let init_stmt = Stmt::Let {
+            pattern: Pat {
+                kind: PatKind::Binding(arena_local),
+                ty: arena_ty,
+                span,
+            },
+            init: Expr {
+                kind: ExprKind::ScopeArenaNew { addr },
+                ty: arena_ty,
+                span,
+            },
+        };
+        let stmts = if let ExprKind::Block(mut existing) = inner.kind {
+            existing.insert(0, init_stmt);
+            existing
+        } else {
+            vec![init_stmt, Stmt::Expr(inner)]
+        };
+        Expr {
+            kind: ExprKind::Block(stmts),
+            ty: inner_ty,
+            span,
+        }
+    }
+
+    fn current_bare_scope(&self) -> Option<BareScopeDefault> {
+        if let Some(ov) = self.override_target_scope {
+            return Some(BareScopeDefault {
+                scope: ov.region,
+                addr: ov.addr,
+            });
+        }
+        self.scope_frames.last().map(|f| BareScopeDefault {
+            scope: f.region,
+            addr: f.addr,
+        })
+    }
+
+    fn local_scope_bindings(&self) -> Vec<LocalScopeBinding> {
+        let mut out = Vec::new();
+        for f in &self.named_block_scopes {
+            if let Some(lbl) = &f.label {
+                out.push(LocalScopeBinding {
+                    name: lbl.clone(),
+                    region: f.region,
+                    addr: f.addr,
+                });
+            }
+        }
+        for scope in &self.scopes {
+            for (name, lid) in scope {
+                let ty = self.types.shallow(self.locals[lid.0 as usize].ty);
+                if let TyData::Adt { adt, .. } = self.types.data(ty) {
+                    if let Some(addr) = self.items.adt(*adt).scope_addr {
+                        out.push(LocalScopeBinding {
+                            name: name.clone(),
+                            region: None,
+                            addr: ScopeAddrSpec::Concrete(addr),
+                        });
+                    }
+                } else if let TyData::Ref { pointee, .. } = self.types.data(ty) {
+                    if let TyData::Adt { adt, .. } = self.types.data(self.types.shallow(*pointee))
+                        && let Some(addr) = self.items.adt(*adt).scope_addr
+                    {
+                        out.push(LocalScopeBinding {
+                            name: name.clone(),
+                            region: None,
+                            addr: ScopeAddrSpec::Concrete(addr),
+                        });
+                    }
+                } else if let TyData::ScopePtr { scope, addr, .. } = self.types.data(ty) {
+                    out.push(LocalScopeBinding {
+                        name: name.clone(),
+                        region: *scope,
+                        addr: *addr,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    fn materialize_frame_target(
+        &mut self,
+        frame_idx: usize,
+        is_named_block: bool,
+        span: Span,
+    ) -> ResolvedScope {
+        let frame = if is_named_block {
+            &self.named_block_scopes[frame_idx]
+        } else {
+            &self.scope_frames[frame_idx]
+        };
+        if let Some(target) = frame.target {
+            return ResolvedScope {
+                target,
+                region: frame.region,
+                addr: frame.addr,
+            };
+        }
+        let addr = frame.addr;
+        let region = frame.region;
+        let arena_ty = self
+            .types
+            .intern(TyData::Opaque(OpaqueKind::ScopeArena(addr)));
+        let lid = self.declare_hidden("__scope_arena_local", arena_ty, true, span);
+        let target = ScopeTarget::LocalArena(lid);
+        let frame_mut = if is_named_block {
+            &mut self.named_block_scopes[frame_idx]
+        } else {
+            &mut self.scope_frames[frame_idx]
+        };
+        frame_mut.target = Some(target);
+        frame_mut.lazy_arena_local = Some(lid);
+        ResolvedScope {
+            target,
+            region,
+            addr,
+        }
+    }
+
+    fn ensure_default_scope(&mut self, span: Span) -> ResolvedScope {
+        if let Some(ov) = self.override_target_scope {
+            return ov;
+        }
+        let idx = self.scope_frames.len().saturating_sub(1);
+        self.materialize_frame_target(idx, false, span)
+    }
+
+    fn resolve_named_scope_target(&mut self, name: &str, span: Span) -> Option<ResolvedScope> {
+        // 0. Active labeled merge scope frame `lbl: @g { ... }` (innermost wins).
+        if let Some(idx) = self
+            .scope_frames
+            .iter()
+            .rposition(|f| f.label.as_deref() == Some(name))
+        {
+            return Some(self.materialize_frame_target(idx, false, span));
+        }
+        // 1. Named block label `blk: { ... }` (innermost wins).
+        if let Some(idx) = self
+            .named_block_scopes
+            .iter()
+            .rposition(|f| f.label.as_deref() == Some(name))
+        {
+            return Some(self.materialize_frame_target(idx, true, span));
+        }
+        // 2. Local variable: `struct @S` (by value or `&mut S`) or `ScopePtr` handle `h`.
+        if let Some(lid) = self.lookup_local(name) {
+            let ty = self.types.shallow(self.locals[lid.0 as usize].ty);
+            let td = self.types.data(ty).clone();
+            if let TyData::Adt { adt, .. } = td {
+                if let Some(addr) = self.items.adt(adt).scope_addr {
+                    return Some(ResolvedScope {
+                        target: ScopeTarget::StructLocal {
+                            local: lid,
+                            adt,
+                            is_ref: false,
+                        },
+                        region: None,
+                        addr: ScopeAddrSpec::Concrete(addr),
+                    });
+                }
+            } else if let TyData::Ref {
+                mutable, pointee, ..
+            } = td
+            {
+                let ref_scope =
+                    if let TyData::Adt { adt, .. } = self.types.data(self.types.shallow(pointee)) {
+                        self.items.adt(*adt).scope_addr.map(|addr| (*adt, addr))
+                    } else {
+                        None
+                    };
+                if let Some((adt, addr)) = ref_scope {
+                    if !mutable {
+                        self.error(
+                            diag::ASSIGN_IMMUTABLE,
+                            span,
+                            format!(
+                                "cannot place into shared scope reference `{name}` (requires `~`)"
+                            ),
+                        );
+                    }
+                    return Some(ResolvedScope {
+                        target: ScopeTarget::StructLocal {
+                            local: lid,
+                            adt,
+                            is_ref: true,
+                        },
+                        region: None,
+                        addr: ScopeAddrSpec::Concrete(addr),
+                    });
+                }
+            } else if let TyData::ScopePtr { scope, addr, .. } = td {
+                if let Some(&rs) = self.local_ptr_scopes.get(&lid) {
+                    return Some(rs);
+                }
+                if let Some(r_idx) = scope {
+                    return Some(ResolvedScope {
+                        target: ScopeTarget::ParamArena(r_idx),
+                        region: Some(r_idx),
+                        addr,
+                    });
+                }
+                let def = self.ensure_default_scope(span);
+                return Some(def);
+            }
+        }
+        // 3. Function `<@r>` scope parameter.
+        if let Some(r_idx) = self.decl.region_params.iter().rposition(|r| r == name) {
+            return Some(ResolvedScope {
+                target: ScopeTarget::ParamArena(r_idx as u32),
+                region: Some(r_idx as u32),
+                addr: ScopeAddrSpec::Param(r_idx as u32),
+            });
+        }
+        None
+    }
+
+    fn resolve_scope_target(
+        &mut self,
+        scope_ref: Option<&ast::ScopeRef>,
+        span: Span,
+    ) -> Option<ResolvedScope> {
+        let Some(sr) = scope_ref else {
+            return Some(self.ensure_default_scope(span));
+        };
+        let Some(name) = sr.as_single_name() else {
+            self.error(
+                diag::NAME_UNRESOLVED,
+                span,
+                format!("unsupported scope target `{}`", sr.path.join(".")),
+            );
+            return None;
+        };
+        if let Some(rs) = self.resolve_named_scope_target(name, span) {
+            Some(rs)
+        } else {
+            self.error(
+                diag::NAME_UNRESOLVED,
+                span,
+                format!("unknown scope target `{name}`"),
+            );
+            None
+        }
+    }
+
+    fn extract_type_ref_scope_override(
+        &mut self,
+        t: &ast::TypeRef,
+        span: Span,
+    ) -> Option<ResolvedScope> {
+        if let ast::TypeKind::ScopePtr {
+            scope: Some(sr), ..
+        } = &t.kind
+        {
+            return sr
+                .as_single_name()
+                .and_then(|n| self.resolve_named_scope_target(n, span));
+        }
+        if let ast::TypeKind::Optional { ty }
+        | ast::TypeKind::Group(ty)
+        | ast::TypeKind::ErrorUnion { ok: ty, .. } = &t.kind
+        {
+            return self.extract_type_ref_scope_override(ty, span);
+        }
+        None
+    }
+
+    /// Best-effort deduction of the backing scope target for an expression of type `ScopePtr`
+    /// (or `Option<ScopePtr>`), used for `x@h` and compact `ScopeDeref`.
+    fn infer_expr_scope(&self, e: &Expr) -> Option<ResolvedScope> {
+        if let ExprKind::ScopePlace { target, addr, .. }
+        | ExprKind::ScopeTryPlace { target, addr, .. }
+        | ExprKind::ScopeMerge { target, addr, .. } = &e.kind
+        {
+            let region = match target {
+                ScopeTarget::ParamArena(r) => Some(*r),
+                ScopeTarget::LocalArena(_) | ScopeTarget::StructLocal { .. } => None,
+            };
+            return Some(ResolvedScope {
+                target: *target,
+                region,
+                addr: *addr,
+            });
+        }
+        if let ExprKind::Local(lid) = &e.kind {
+            if let Some(&rs) = self.local_ptr_scopes.get(lid) {
+                return Some(rs);
+            }
+            let ty = self.types.shallow(self.locals[lid.0 as usize].ty);
+            if let TyData::Adt { adt, .. } = self.types.data(ty)
+                && let Some(addr) = self.items.adt(*adt).scope_addr
+            {
+                return Some(ResolvedScope {
+                    target: ScopeTarget::StructLocal {
+                        local: *lid,
+                        adt: *adt,
+                        is_ref: false,
+                    },
+                    region: None,
+                    addr: ScopeAddrSpec::Concrete(addr),
+                });
+            }
+            if let TyData::Ref { pointee, .. } = self.types.data(ty)
+                && let TyData::Adt { adt, .. } = self.types.data(self.types.shallow(*pointee))
+                && let Some(addr) = self.items.adt(*adt).scope_addr
+            {
+                return Some(ResolvedScope {
+                    target: ScopeTarget::StructLocal {
+                        local: *lid,
+                        adt: *adt,
+                        is_ref: true,
+                    },
+                    region: None,
+                    addr: ScopeAddrSpec::Concrete(addr),
+                });
+            }
+            return None;
+        }
+        if let ExprKind::Field { base, adt, .. } = &e.kind {
+            if let Some(addr) = self.items.adt(*adt).scope_addr {
+                if let ExprKind::Local(lid) = base.kind {
+                    return Some(ResolvedScope {
+                        target: ScopeTarget::StructLocal {
+                            local: lid,
+                            adt: *adt,
+                            is_ref: false,
+                        },
+                        region: None,
+                        addr: ScopeAddrSpec::Concrete(addr),
+                    });
+                }
+                if let ExprKind::Deref(inner) = &base.kind
+                    && let ExprKind::Local(lid) = inner.kind
+                {
+                    return Some(ResolvedScope {
+                        target: ScopeTarget::StructLocal {
+                            local: lid,
+                            adt: *adt,
+                            is_ref: true,
+                        },
+                        region: None,
+                        addr: ScopeAddrSpec::Concrete(addr),
+                    });
+                }
+            }
+            return self.infer_expr_scope(base);
+        }
+        if let ExprKind::ScopeDeref { ptr, arena, addr } = &e.kind {
+            if let Some(t) = arena {
+                let region = match t {
+                    ScopeTarget::ParamArena(r) => Some(*r),
+                    ScopeTarget::LocalArena(_) | ScopeTarget::StructLocal { .. } => None,
+                };
+                return Some(ResolvedScope {
+                    target: *t,
+                    region,
+                    addr: *addr,
+                });
+            }
+            return self.infer_expr_scope(ptr);
+        }
+        if let ExprKind::Call {
+            callee,
+            scope_args,
+            scope_addrs,
+            ..
+        } = &e.kind
+        {
+            let r_idx = self.items.func(*callee).result_scope_param?;
+            let target = scope_args
+                .iter()
+                .find(|(ri, _, _)| *ri == r_idx)
+                .map(|(_, t, _)| *t)?;
+            let addr = scope_addrs
+                .get(r_idx as usize)
+                .copied()
+                .unwrap_or(ScopeAddrSpec::NATIVE);
+            let region = match target {
+                ScopeTarget::ParamArena(r) => Some(r),
+                ScopeTarget::LocalArena(_) | ScopeTarget::StructLocal { .. } => None,
+            };
+            return Some(ResolvedScope {
+                target,
+                region,
+                addr,
+            });
+        }
+        if let ExprKind::Try(inner) | ExprKind::Deref(inner) = &e.kind {
+            return self.infer_expr_scope(inner);
+        }
+        if let ExprKind::Adt {
+            adt: AdtRef(0),
+            variant: 1,
+            fields,
+            ..
+        } = &e.kind
+        {
+            return fields.first().and_then(|f| self.infer_expr_scope(f));
+        }
+        if let ExprKind::Block(stmts) = &e.kind {
+            return stmts.last().and_then(|s| {
+                if let Stmt::Expr(inner) = s {
+                    self.infer_expr_scope(inner)
+                } else {
+                    None
+                }
+            });
+        }
+        if let ExprKind::Match { scrutinee, arms } = &e.kind {
+            return arms
+                .iter()
+                .find_map(|a| self.infer_expr_scope(&a.body))
+                .or_else(|| self.infer_expr_scope(scrutinee));
+        }
+        None
+    }
+
+    fn resolve_scope_deref_arena(
+        &self,
+        ptr_expr: &Expr,
+        scope: Option<u32>,
+        addr: ScopeAddrSpec,
+    ) -> Option<ScopeTarget> {
+        if let Some(rs) = self.infer_expr_scope(ptr_expr) {
+            return Some(rs.target);
+        }
+        if let Some(r_idx) = scope {
+            return Some(ScopeTarget::ParamArena(r_idx));
+        }
+        if let Some((lid, adt, is_ref, s_addr)) = self.self_scope_struct_any()
+            && self.types.shallow_scope_addr(addr) == ScopeAddrSpec::Concrete(s_addr)
+        {
+            return Some(ScopeTarget::StructLocal {
+                local: lid,
+                adt,
+                is_ref,
+            });
+        }
+        for f in self.scope_frames.iter().rev() {
+            if let Some(t) = f.target
+                && self.types.shallow_scope_addr(f.addr) == self.types.shallow_scope_addr(addr)
+            {
+                return Some(t);
+            }
+        }
+        None
+    }
+
+    fn infer_const_ref(&mut self, cid: ConstRef, span: Span) -> Expr {
+        if self.const_eval_stack.contains(&cid) {
+            self.error(
+                diag::NAME_UNRESOLVED,
+                span,
+                format!("cyclic constant `{}`", self.items.const_decl(cid).name),
+            );
+            return self.err_expr(span);
+        }
+        let info = self.items.const_decl(cid);
+        let Some(value_ast) = info.value else {
+            self.error(
+                diag::NAME_UNRESOLVED,
+                span,
+                format!("constant `{}` has no value", info.name),
+            );
+            return self.err_expr(span);
+        };
+        let target_mod = info.module;
+        let expected_ty = info.ty;
+        self.const_eval_stack.push(cid);
+        let saved_mod = self.current_module;
+        let saved_scopes = std::mem::take(&mut self.scopes);
+        let saved_cap = std::mem::take(&mut self.capture_stack);
+        self.current_module = target_mod;
+        self.scopes.push(Vec::new());
+        let mut expr = if let Some(ty) = expected_ty {
+            self.infer_expected(value_ast, ty)
+        } else {
+            self.infer(value_ast)
+        };
+        if let Some(ty) = expected_ty {
+            expr = self.coerce_value(expr, ty, span);
+        }
+        expr.span = span;
+        self.current_module = saved_mod;
+        self.scopes = saved_scopes;
+        self.capture_stack = saved_cap;
+        self.const_eval_stack.pop();
+        expr
+    }
+
+    fn infer_slice_borrow(
+        &mut self,
+        object: &ast::Expr,
+        start: Option<&ast::Expr>,
+        end: Option<&ast::Expr>,
+        mutable: bool,
+        span: Span,
+    ) -> Expr {
+        let base = self.infer(object);
+        let base = self.auto_deref(base);
+        if mutable && is_place(&base.kind) {
+            self.check_mutable_place(&base, "borrowed exclusively");
+        }
+        let usize_ty = self.types.int(IntTy::Usize);
+        let start = start.map(|e| {
+            let idx = self.infer(e);
+            let it = self.types.shallow(idx.ty);
+            if let TyData::Var(_) = self.types.data(it) {
+                let _ = self.types.unify(idx.ty, usize_ty);
+            } else if !matches!(self.types.data(it), TyData::Int(_) | TyData::Error) {
+                self.error(diag::OPERATOR_TYPE, e.span, "slice bounds must be integers");
+            }
+            Box::new(idx)
+        });
+        let end = end.map(|e| {
+            let idx = self.infer(e);
+            let it = self.types.shallow(idx.ty);
+            if let TyData::Var(_) = self.types.data(it) {
+                let _ = self.types.unify(idx.ty, usize_ty);
+            } else if !matches!(self.types.data(it), TyData::Int(_) | TyData::Error) {
+                self.error(diag::OPERATOR_TYPE, e.span, "slice bounds must be integers");
+            }
+            Box::new(idx)
+        });
+        let bt = self.types.shallow(base.ty);
+        let elem =
+            if let TyData::Array { element, .. } | TyData::Slice(element) = *self.types.data(bt) {
+                element
+            } else if matches!(self.types.data(bt), TyData::Error) {
+                self.types.error()
+            } else {
+                self.error(
+                    diag::OPERATOR_TYPE,
+                    span,
+                    "only arrays and slices can be sliced",
+                );
+                self.types.error()
+            };
+        let slice_ty = self.types.intern(TyData::Slice(elem));
+        let ty = self.types.intern(TyData::Ref {
+            region: None,
+            mutable,
+            pointee: slice_ty,
+        });
+        Expr {
+            kind: ExprKind::SliceBorrow {
+                mutable,
+                place: Box::new(base),
+                start,
+                end,
+            },
+            ty,
+            span,
+        }
+    }
+
+    fn infer_collection_for(
+        &mut self,
+        pattern: &ast::Pattern,
+        iterable: &ast::Expr,
+        body: &ast::Block,
+        span: Span,
+    ) -> Option<Stmt> {
+        let unit = self.types.unit();
+        let never = self.types.never();
+        let usize_ty = self.types.int(IntTy::Usize);
+        let i64_ty = self.types.int(IntTy::I64);
+        let iter_expr = self.infer(iterable);
+        let iter_ty = self.types.shallow(iter_expr.ty);
+        let data = self.types.data(iter_ty).clone();
+
+        // Case 1: Array `[T; N]`, `&[T; N]`, `&mut [T; N]`, Slice `[T]`, `&[T]`, `&mut [T]`.
+        let seq_info: Option<(Ty, Option<u32>, bool)> =
+            if let TyData::Array { element, length } = data {
+                Some((element, Some(length), false))
+            } else if let TyData::Slice(element) = data {
+                Some((element, None, false))
+            } else if let TyData::Ref { pointee, .. } = data {
+                let p = self.types.data(self.types.shallow(pointee));
+                if let TyData::Array { element, length } = *p {
+                    Some((element, Some(length), true))
+                } else if let TyData::Slice(element) = *p {
+                    Some((element, None, true))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+        if let Some((elem_ty, fixed_len, needs_deref)) = seq_info {
+            self.scopes.push(Vec::new());
+            let src_local = self.declare("__for_src", iter_ty, false, iterable.span);
+            let idx_local = self.declare("__for_idx", usize_ty, true, iterable.span);
+            let len_local = self.declare("__for_len", usize_ty, false, iterable.span);
+
+            let src_place = Expr {
+                kind: ExprKind::Local(src_local),
+                ty: iter_ty,
+                span: iterable.span,
+            };
+            let idx_place = Expr {
+                kind: ExprKind::Local(idx_local),
+                ty: usize_ty,
+                span: iterable.span,
+            };
+            let len_place = Expr {
+                kind: ExprKind::Local(len_local),
+                ty: usize_ty,
+                span: iterable.span,
+            };
+            let base_place = if needs_deref {
+                let inner_ty = if let TyData::Ref { pointee, .. } = *self.types.data(iter_ty) {
+                    pointee
+                } else {
+                    iter_ty
+                };
+                Expr {
+                    kind: ExprKind::Deref(Box::new(src_place.clone())),
+                    ty: inner_ty,
+                    span: iterable.span,
+                }
+            } else {
+                src_place.clone()
+            };
+            let len_init = if let Some(n) = fixed_len {
+                Expr {
+                    kind: ExprKind::Lit(Lit::Int(i128::from(n))),
+                    ty: usize_ty,
+                    span: iterable.span,
+                }
+            } else {
+                Expr {
+                    kind: ExprKind::Convert {
+                        operand: Box::new(Expr {
+                            kind: ExprKind::Len(Box::new(base_place.clone())),
+                            ty: i64_ty,
+                            span: iterable.span,
+                        }),
+                    },
+                    ty: usize_ty,
+                    span: iterable.span,
+                }
+            };
+            let cond = Expr {
+                kind: ExprKind::Binary {
+                    op: BinOp::Ge,
+                    lhs: Box::new(idx_place.clone()),
+                    rhs: Box::new(len_place),
+                },
+                ty: self.types.bool(),
+                span: iterable.span,
+            };
+            let break_stmt = Stmt::Expr(Expr {
+                kind: ExprKind::If {
+                    cond: Box::new(cond),
+                    then: Box::new(Expr {
+                        kind: ExprKind::Block(vec![Stmt::Expr(Expr {
+                            kind: ExprKind::Break,
+                            ty: never,
+                            span: iterable.span,
+                        })]),
+                        ty: unit,
+                        span: iterable.span,
+                    }),
+                    otherwise: None,
+                },
+                ty: unit,
+                span: iterable.span,
+            });
+            self.scopes.push(Vec::new());
+            let pat = self.pattern(pattern, elem_ty, false);
+            let bind_stmt = Stmt::Let {
+                pattern: pat,
+                init: Expr {
+                    kind: ExprKind::Index {
+                        base: Box::new(base_place),
+                        index: Box::new(idx_place.clone()),
+                    },
+                    ty: elem_ty,
+                    span: iterable.span,
+                },
+            };
+            let inc_stmt = Stmt::Expr(Expr {
+                kind: ExprKind::Assign {
+                    place: Box::new(idx_place),
+                    op: Some(BinOp::Add),
+                    value: Box::new(Expr {
+                        kind: ExprKind::Lit(Lit::Int(1)),
+                        ty: usize_ty,
+                        span: iterable.span,
+                    }),
+                },
+                ty: unit,
+                span: iterable.span,
+            });
+            self.loop_depth += 1;
+            self.push_iter_scope();
+            let body_expr = self.block(body);
+            let (body_expr, arena_init) = self.finish_iter_body(body_expr);
+            self.loop_depth -= 1;
+            self.scopes.pop();
+            let loop_expr = Expr {
+                kind: ExprKind::Loop(Box::new(Expr {
+                    kind: ExprKind::Block(vec![
+                        break_stmt,
+                        bind_stmt,
+                        inc_stmt,
+                        Stmt::Expr(body_expr),
+                    ]),
+                    ty: unit,
+                    span: body.span,
+                })),
+                ty: unit,
+                span,
+            };
+            let loop_expr = if let Some((aid, addr)) = arena_init {
+                self.wrap_with_arena_init(aid, addr, loop_expr)
+            } else {
+                loop_expr
+            };
+            self.scopes.pop();
+            let outer_block = Expr {
+                kind: ExprKind::Block(vec![
+                    Stmt::Let {
+                        pattern: Pat {
+                            kind: PatKind::Binding(src_local),
+                            ty: iter_ty,
+                            span: iterable.span,
+                        },
+                        init: iter_expr,
+                    },
+                    Stmt::Let {
+                        pattern: Pat {
+                            kind: PatKind::Binding(idx_local),
+                            ty: usize_ty,
+                            span: iterable.span,
+                        },
+                        init: Expr {
+                            kind: ExprKind::Lit(Lit::Int(0)),
+                            ty: usize_ty,
+                            span: iterable.span,
+                        },
+                    },
+                    Stmt::Let {
+                        pattern: Pat {
+                            kind: PatKind::Binding(len_local),
+                            ty: usize_ty,
+                            span: iterable.span,
+                        },
+                        init: len_init,
+                    },
+                    Stmt::Expr(loop_expr),
+                ]),
+                ty: unit,
+                span,
+            };
+            return Some(Stmt::Expr(outer_block));
+        }
+
+        // Case 2: `Managed<OwnedStore<T>>` or `Desc<OwnedStore<T>>`.
+        let store_info: Option<(Ty, Ty, bool)> = if let TyData::Managed(inner) = data {
+            if let TyData::Opaque(OpaqueKind::OwnedStore(elem)) =
+                *self.types.data(self.types.shallow(inner))
+            {
+                Some((elem, inner, true))
+            } else {
+                None
+            }
+        } else if let TyData::Desc(inner) = data {
+            if let TyData::Opaque(OpaqueKind::OwnedStore(elem)) =
+                *self.types.data(self.types.shallow(inner))
+            {
+                Some((elem, inner, false))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((elem_ty, inner_ty, wrap_desc)) = store_info {
+            let desc_ty = self.types.intern(TyData::Desc(inner_ty));
+            let desc_init = if wrap_desc {
+                Expr {
+                    kind: ExprKind::Describe(Box::new(iter_expr)),
+                    ty: desc_ty,
+                    span: iterable.span,
+                }
+            } else {
+                iter_expr
+            };
+            self.scopes.push(Vec::new());
+            let src_local = self.declare("__for_store", desc_ty, false, iterable.span);
+            let idx_local = self.declare("__for_idx", i64_ty, true, iterable.span);
+            let len_local = self.declare("__for_len", i64_ty, false, iterable.span);
+
+            let src_place = Expr {
+                kind: ExprKind::Local(src_local),
+                ty: desc_ty,
+                span: iterable.span,
+            };
+            let idx_place = Expr {
+                kind: ExprKind::Local(idx_local),
+                ty: i64_ty,
+                span: iterable.span,
+            };
+            let len_place = Expr {
+                kind: ExprKind::Local(len_local),
+                ty: i64_ty,
+                span: iterable.span,
+            };
+            let len_init = Expr {
+                kind: ExprKind::Intrinsic {
+                    op: IntrinsicOp::StoreLen,
+                    args: vec![src_place.clone()],
+                },
+                ty: i64_ty,
+                span: iterable.span,
+            };
+            let cond = Expr {
+                kind: ExprKind::Binary {
+                    op: BinOp::Ge,
+                    lhs: Box::new(idx_place.clone()),
+                    rhs: Box::new(len_place),
+                },
+                ty: self.types.bool(),
+                span: iterable.span,
+            };
+            let break_stmt = Stmt::Expr(Expr {
+                kind: ExprKind::If {
+                    cond: Box::new(cond),
+                    then: Box::new(Expr {
+                        kind: ExprKind::Block(vec![Stmt::Expr(Expr {
+                            kind: ExprKind::Break,
+                            ty: never,
+                            span: iterable.span,
+                        })]),
+                        ty: unit,
+                        span: iterable.span,
+                    }),
+                    otherwise: None,
+                },
+                ty: unit,
+                span: iterable.span,
+            });
+            let elem_ref_ty = self.types.intern(TyData::Ref {
+                region: None,
+                mutable: false,
+                pointee: elem_ty,
+            });
+            let elem_ref = Expr {
+                kind: ExprKind::Intrinsic {
+                    op: IntrinsicOp::StoreBorrow {
+                        mutability: Mutability::Shared,
+                    },
+                    args: vec![src_place, idx_place.clone()],
+                },
+                ty: elem_ref_ty,
+                span: iterable.span,
+            };
+            let elem_val = Expr {
+                kind: ExprKind::Deref(Box::new(elem_ref)),
+                ty: elem_ty,
+                span: iterable.span,
+            };
+            self.scopes.push(Vec::new());
+            let pat = self.pattern(pattern, elem_ty, false);
+            let bind_stmt = Stmt::Let {
+                pattern: pat,
+                init: elem_val,
+            };
+            let inc_stmt = Stmt::Expr(Expr {
+                kind: ExprKind::Assign {
+                    place: Box::new(idx_place),
+                    op: Some(BinOp::Add),
+                    value: Box::new(Expr {
+                        kind: ExprKind::Lit(Lit::Int(1)),
+                        ty: i64_ty,
+                        span: iterable.span,
+                    }),
+                },
+                ty: unit,
+                span: iterable.span,
+            });
+            self.loop_depth += 1;
+            self.push_iter_scope();
+            let body_expr = self.block(body);
+            let (body_expr, arena_init) = self.finish_iter_body(body_expr);
+            self.loop_depth -= 1;
+            self.scopes.pop();
+            let loop_expr = Expr {
+                kind: ExprKind::Loop(Box::new(Expr {
+                    kind: ExprKind::Block(vec![
+                        break_stmt,
+                        bind_stmt,
+                        inc_stmt,
+                        Stmt::Expr(body_expr),
+                    ]),
+                    ty: unit,
+                    span: body.span,
+                })),
+                ty: unit,
+                span,
+            };
+            let loop_expr = if let Some((aid, addr)) = arena_init {
+                self.wrap_with_arena_init(aid, addr, loop_expr)
+            } else {
+                loop_expr
+            };
+            self.scopes.pop();
+            let outer_block = Expr {
+                kind: ExprKind::Block(vec![
+                    Stmt::Let {
+                        pattern: Pat {
+                            kind: PatKind::Binding(src_local),
+                            ty: desc_ty,
+                            span: iterable.span,
+                        },
+                        init: desc_init,
+                    },
+                    Stmt::Let {
+                        pattern: Pat {
+                            kind: PatKind::Binding(idx_local),
+                            ty: i64_ty,
+                            span: iterable.span,
+                        },
+                        init: Expr {
+                            kind: ExprKind::Lit(Lit::Int(0)),
+                            ty: i64_ty,
+                            span: iterable.span,
+                        },
+                    },
+                    Stmt::Let {
+                        pattern: Pat {
+                            kind: PatKind::Binding(len_local),
+                            ty: i64_ty,
+                            span: iterable.span,
+                        },
+                        init: len_init,
+                    },
+                    Stmt::Expr(loop_expr),
+                ]),
+                ty: unit,
+                span,
+            };
+            return Some(Stmt::Expr(outer_block));
+        }
+
+        // Case 3: Any type with a `.next(&mut self) -> Option<T>` method (e.g. `std.iter`).
+        self.scopes.push(Vec::new());
+        let it_local = self.declare("__for_it", iter_ty, true, iterable.span);
+        let diags_before = self.diags.len();
+        let next_callee = ast::Expr {
+            kind: ast::ExprKind::Member {
+                object: Box::new(ast::Expr {
+                    kind: ast::ExprKind::Name("__for_it".to_string()),
+                    span: iterable.span,
+                    semantic: ast::SemanticContextMarker::default(),
+                }),
+                member: ast::MemberName::Name("next".to_string()),
+            },
+            span: iterable.span,
+            semantic: ast::SemanticContextMarker::default(),
+        };
+        let next_call = self.call(&next_callee, &[], iterable.span);
+        let next_ty = self.types.shallow(next_call.ty);
+        if self.diags.len() == diags_before
+            && let TyData::Adt { adt, args, .. } = self.types.data(next_ty).clone()
+            && adt == AdtRef(0)
+            && args.len() == 1
+        {
+            let elem_ty = args[0];
+            self.scopes.push(Vec::new());
+            let pat = self.pattern(pattern, elem_ty, false);
+            self.loop_depth += 1;
+            self.push_iter_scope();
+            let body_expr = self.block(body);
+            let (body_expr, arena_init) = self.finish_iter_body(body_expr);
+            self.loop_depth -= 1;
+            self.scopes.pop();
+            let match_expr = Expr {
+                kind: ExprKind::Match {
+                    scrutinee: Box::new(next_call),
+                    arms: vec![
+                        Arm {
+                            pattern: Pat {
+                                kind: PatKind::Adt {
+                                    adt: AdtRef(0),
+                                    variant: 1, // Option.Some(pat)
+                                    args: args.clone(),
+                                    fields: vec![pat],
+                                },
+                                ty: next_ty,
+                                span: pattern.span,
+                            },
+                            guard: None,
+                            guard_refs: Vec::new(),
+                            body: body_expr,
+                            span: body.span,
+                        },
+                        Arm {
+                            pattern: Pat {
+                                kind: PatKind::Adt {
+                                    adt: AdtRef(0),
+                                    variant: 0, // Option.None
+                                    args,
+                                    fields: Vec::new(),
+                                },
+                                ty: next_ty,
+                                span: iterable.span,
+                            },
+                            guard: None,
+                            guard_refs: Vec::new(),
+                            body: Expr {
+                                kind: ExprKind::Break,
+                                ty: never,
+                                span: iterable.span,
+                            },
+                            span: iterable.span,
+                        },
+                    ],
+                },
+                ty: unit,
+                span,
+            };
+            let loop_expr = Expr {
+                kind: ExprKind::Loop(Box::new(match_expr)),
+                ty: unit,
+                span,
+            };
+            let loop_expr = if let Some((aid, addr)) = arena_init {
+                self.wrap_with_arena_init(aid, addr, loop_expr)
+            } else {
+                loop_expr
+            };
+            // `zil_scope.md §5.1`: if the iterator defines `fn close(self)`, `for` invokes it on
+            // every control-flow exit (natural end, `break`, `return`, `!`, outer `continue`).
+            let has_close_candidate = if let TyData::Adt { adt, .. } = self.types.data(iter_ty) {
+                self.items.adt(*adt).method_named("close").is_some()
+                    || self
+                        .items
+                        .inherent_impls
+                        .iter()
+                        .any(|imp| imp.methods.iter().any(|m| m.name == "close"))
+            } else {
+                false
+            };
+            let loop_expr = if has_close_candidate {
+                let close_diags_before = self.diags.len();
+                let close_callee = ast::Expr {
+                    kind: ast::ExprKind::Member {
+                        object: Box::new(ast::Expr {
+                            kind: ast::ExprKind::Name("__for_it".to_string()),
+                            span: iterable.span,
+                            semantic: ast::SemanticContextMarker::default(),
+                        }),
+                        member: ast::MemberName::Name("close".to_string()),
+                    },
+                    span: iterable.span,
+                    semantic: ast::SemanticContextMarker::default(),
+                };
+                let close_call = self.call(&close_callee, &[], iterable.span);
+                let close_ok = self.diags.len() == close_diags_before
+                    && matches!(
+                        self.types.data(self.types.shallow(close_call.ty)),
+                        TyData::Unit
+                    );
+                if close_ok
+                    && let ExprKind::Call {
+                        callee,
+                        type_args,
+                        scope_addrs,
+                        args: call_args,
+                        ..
+                    } = close_call.kind
+                    && call_args.len() == 1
+                    && matches!(call_args[0].kind, ExprKind::Local(l) if l == it_local)
+                {
+                    Expr {
+                        kind: ExprKind::ForClose {
+                            iter_local: it_local,
+                            close_fn: callee,
+                            args: type_args,
+                            scope_addrs,
+                            body: Box::new(loop_expr),
+                        },
+                        ty: unit,
+                        span,
+                    }
+                } else {
+                    self.diags.truncate(close_diags_before);
+                    loop_expr
+                }
+            } else {
+                loop_expr
+            };
+            self.scopes.pop();
+            let outer_block = Expr {
+                kind: ExprKind::Block(vec![
+                    Stmt::Let {
+                        pattern: Pat {
+                            kind: PatKind::Binding(it_local),
+                            ty: iter_ty,
+                            span: iterable.span,
+                        },
+                        init: iter_expr,
+                    },
+                    Stmt::Expr(loop_expr),
+                ]),
+                ty: unit,
+                span,
+            };
+            return Some(Stmt::Expr(outer_block));
+        }
+        self.diags.truncate(diags_before);
+        self.scopes.pop();
+        self.error(
+            diag::OPERATOR_TYPE,
+            span,
+            "for-in requires a range, array, slice, store, or iterator with `next() -> Option<T>`",
+        );
+        None
+    }
+
+    fn err_expr(&mut self, span: Span) -> Expr {
+        let ty = self.types.error();
+        Expr {
+            kind: ExprKind::Lit(Lit::Unit),
+            ty,
+            span,
+        }
+    }
+
+    fn normalize(&mut self, ty: Ty) -> Ty {
+        self.items
+            .normalize_ty_in_env(ty, &self.decl.generics, self.types)
+    }
+
+    fn coerce(&mut self, value: &Expr, expected: Ty, span: Span) {
+        let got = self.normalize(value.ty);
+        let exp = self.normalize(expected);
+        if self.types.coerce(got, exp).is_err() {
+            self.error(
+                diag::TYPE_MISMATCH,
+                span,
+                "the value does not have the expected type",
+            );
+        }
+    }
+
+    /// Dereferences an address, `ScopePtr`, `Managed` carrier or `Desc` base
+    /// of a member or index access.
+    fn auto_deref(&mut self, mut base: Expr) -> Expr {
+        loop {
+            let bt = self.types.shallow(base.ty);
+            let td = self.types.data(bt).clone();
+            if let TyData::ScopePtr {
+                scope,
+                addr,
+                pointee,
+            } = td
+            {
+                let arena = self.resolve_scope_deref_arena(&base, scope, addr);
+                let span = base.span;
+                base = Expr {
+                    kind: ExprKind::ScopeDeref {
+                        ptr: Box::new(base),
+                        arena,
+                        addr,
+                    },
+                    ty: pointee,
+                    span,
+                };
+                continue;
+            }
+            let inner = if let TyData::Ref { pointee, .. } = td {
+                pointee
+            } else if let TyData::Managed(inner) | TyData::Desc(inner) = td {
+                inner
+            } else {
+                return base;
+            };
+            let span = base.span;
+            base = Expr {
+                kind: ExprKind::Deref(Box::new(base)),
+                ty: inner,
+                span,
+            };
+        }
+    }
+
+    /// Coerces an argument at a call site. An exclusive address held in a
+    /// place is reborrowed (`&mut *p`) instead of moved, and an exclusive
+    /// address converts to a shared one (`&*p`); both are new loans the
+    /// kernel checks like any other.
+    fn coerce_arg(&mut self, value: Expr, expected: Ty, span: Span) -> Expr {
+        self.coerce_value(value, expected, span)
+    }
+
+    /// Unified coercion site: handles reborrow (`&mut -> &mut/&`), auto-describe
+    /// (`Managed<R>` or `&Managed<R>` -> `Desc<R>`), and implicit error-union
+    /// injection (`T` or `E` -> `E!T`).
+    fn coerce_value(&mut self, value: Expr, expected: Ty, span: Span) -> Expr {
+        if self.types.is_never(value.ty) {
+            return value;
+        }
+        let et = self.normalize(expected);
+        let vt = self.normalize(value.ty);
+        let ed = self.types.data(et).clone();
+        let vd = self.types.data(vt).clone();
+
+        // 0. Return-position `impl Fn/FnMut/FnOnce` coercion.
+        if let (
+            TyData::ImplCallable {
+                owner,
+                kind: want_k,
+                params: wp,
+                result: wr,
+                ..
+            },
+            TyData::Closure {
+                id,
+                kind: got_k,
+                params: gp,
+                result: gr,
+                ..
+            },
+        ) = (&ed, &vd)
+            && *owner == self.fn_ref
+        {
+            let kind_ok = matches!(
+                (got_k, want_k),
+                (ClosureKind::Fn, _)
+                    | (ClosureKind::FnMut, ClosureKind::FnMut | ClosureKind::FnOnce)
+                    | (ClosureKind::FnOnce, ClosureKind::FnOnce)
+            );
+            if !kind_ok || gp.len() != wp.len() {
+                self.error(
+                    diag::TYPE_MISMATCH,
+                    span,
+                    "closure does not satisfy the declared `impl` callable return type",
+                );
+                return value;
+            }
+            for (g, w) in gp.iter().zip(wp) {
+                self.unify(*g, *w, span);
+            }
+            self.unify(*gr, *wr, span);
+            self.opaque_return = Some(*id);
+            return value;
+        }
+
+        // 0b. Non-capturing closure -> function pointer coercion.
+        if let (
+            TyData::FnPtr {
+                params: wp,
+                result: wr,
+            },
+            TyData::Closure {
+                id,
+                params: gp,
+                result: gr,
+                ..
+            },
+        ) = (&ed, &vd)
+            && matches!(&value.kind, ExprKind::Closure { captures, .. } if captures.is_empty())
+            && gp.len() == wp.len()
+        {
+            for (g, w) in gp.iter().zip(wp) {
+                self.unify(*g, *w, span);
+            }
+            self.unify(*gr, *wr, span);
+            let vspan = value.span;
+            return Expr {
+                kind: ExprKind::ClosureFnRef(*id),
+                ty: expected,
+                span: vspan,
+            };
+        }
+
+        // 1. Reborrow `&mut T` -> `&mut T` / `&T`.
+        if let (
+            TyData::Ref { mutable: want, .. },
+            TyData::Ref {
+                mutable: true,
+                pointee,
+                ..
+            },
+        ) = (&ed, &vd)
+            && (!want || is_place(&value.kind))
+        {
+            let vspan = value.span;
+            let target = Expr {
+                kind: ExprKind::Deref(Box::new(value)),
+                ty: *pointee,
+                span: vspan,
+            };
+            let ty = self.types.intern(TyData::Ref {
+                region: None,
+                mutable: *want,
+                pointee: *pointee,
+            });
+            let out = Expr {
+                kind: ExprKind::Borrow {
+                    mutable: *want,
+                    place: Box::new(target),
+                },
+                ty,
+                span: vspan,
+            };
+            self.coerce(&out, expected, span);
+            return out;
+        }
+
+        // 1b. Safe raw pointer coercions (§4.4):
+        //     `T~& -> T^&`, `T^ -> T^&`, `T~ -> T~&`/`T^&`, and `-> c_void^&`/`c_void~&`.
+        if let TyData::RawPtr {
+            write: want_write,
+            pointee: want_pt,
+        } = ed
+        {
+            let want_void = matches!(
+                self.types.data(self.types.shallow(want_pt)),
+                TyData::Opaque(OpaqueKind::CVoid)
+            );
+            if let TyData::RawPtr {
+                write: got_write,
+                pointee: got_pt,
+            } = vd
+                && (got_write || !want_write)
+                && (want_void || self.types.can_unify(got_pt, want_pt))
+            {
+                if !want_void {
+                    let _ = self.types.unify(got_pt, want_pt);
+                }
+                if got_write != want_write || want_void {
+                    let vspan = value.span;
+                    return Expr {
+                        kind: ExprKind::PtrCast {
+                            operand: Box::new(value),
+                        },
+                        ty: expected,
+                        span: vspan,
+                    };
+                }
+                return value;
+            } else if let TyData::Ref {
+                mutable: got_mut,
+                pointee: got_pt,
+                ..
+            } = vd
+                && (got_mut || !want_write)
+                && (want_void || self.types.can_unify(got_pt, want_pt))
+            {
+                if !want_void {
+                    let _ = self.types.unify(got_pt, want_pt);
+                }
+                let vspan = value.span;
+                return Expr {
+                    kind: ExprKind::PtrCast {
+                        operand: Box::new(value),
+                    },
+                    ty: expected,
+                    span: vspan,
+                };
+            }
+        }
+
+        // 2. Auto-describe: `Managed<R>` or `&Managed<R>` -> `Desc<R>`, and `&Managed<R>` -> `&Desc<R>`.
+        if let TyData::Desc(want_inner) = ed {
+            if let TyData::Managed(got_inner) = vd {
+                self.unify(got_inner, want_inner, span);
+                let vspan = value.span;
+                return Expr {
+                    kind: ExprKind::Describe(Box::new(value)),
+                    ty: expected,
+                    span: vspan,
+                };
+            } else if let TyData::Ref { pointee, .. } = vd {
+                let pt = self.types.shallow(pointee);
+                if let TyData::Managed(got_inner) = *self.types.data(pt) {
+                    self.unify(got_inner, want_inner, span);
+                    let vspan = value.span;
+                    let deref = Expr {
+                        kind: ExprKind::Deref(Box::new(value)),
+                        ty: pt,
+                        span: vspan,
+                    };
+                    return Expr {
+                        kind: ExprKind::Describe(Box::new(deref)),
+                        ty: expected,
+                        span: vspan,
+                    };
+                }
+            }
+        }
+        if let (
+            TyData::Ref {
+                mutable: want_mut,
+                pointee: want_pt,
+                ..
+            },
+            TyData::Ref {
+                mutable: got_mut,
+                pointee: got_pt,
+                ..
+            },
+        ) = (&ed, &vd)
+            && (!*want_mut || *got_mut)
+        {
+            let want_pt = self.types.shallow(*want_pt);
+            let got_pt = self.types.shallow(*got_pt);
+            if let (TyData::Desc(want_inner), TyData::Managed(got_inner)) = (
+                self.types.data(want_pt).clone(),
+                self.types.data(got_pt).clone(),
+            ) {
+                self.unify(got_inner, want_inner, span);
+                let vspan = value.span;
+                let managed_place = if let ExprKind::Borrow { place, .. } = value.kind {
+                    *place
+                } else {
+                    Expr {
+                        kind: ExprKind::Deref(Box::new(value)),
+                        ty: got_pt,
+                        span: vspan,
+                    }
+                };
+                let desc = Expr {
+                    kind: ExprKind::Describe(Box::new(managed_place)),
+                    ty: want_pt,
+                    span: vspan,
+                };
+                return Expr {
+                    kind: ExprKind::Borrow {
+                        mutable: *want_mut,
+                        place: Box::new(desc),
+                    },
+                    ty: expected,
+                    span: vspan,
+                };
+            }
+        }
+
+        // 3. Implicit error-union injection: `E!T`.
+        if let TyData::ErrorUnion { ok, err } = ed
+            && !matches!(vd, TyData::ErrorUnion { .. } | TyData::Error)
+        {
+            let ok_match = self.types.can_unify(value.ty, ok);
+            let err_match = self.types.can_unify(value.ty, err);
+            match (ok_match, err_match) {
+                (true, false) => {
+                    let _ = self.types.unify(value.ty, ok);
+                    let vspan = value.span;
+                    return Expr {
+                        kind: ExprKind::ErrorInject {
+                            ok: true,
+                            value: Box::new(value),
+                        },
+                        ty: expected,
+                        span: vspan,
+                    };
+                }
+                (false, true) => {
+                    let _ = self.types.unify(value.ty, err);
+                    let vspan = value.span;
+                    return Expr {
+                        kind: ExprKind::ErrorInject {
+                            ok: false,
+                            value: Box::new(value),
+                        },
+                        ty: expected,
+                        span: vspan,
+                    };
+                }
+                (true, true) => {
+                    self.error(
+                        diag::ERROR_INJECTION_AMBIGUOUS,
+                        span,
+                        "value matches both arms of the error union",
+                    );
+                    return self.err_expr(span);
+                }
+                (false, false) => {
+                    let err_norm = self.items.normalize_ty(err, self.types);
+                    if let TyData::Union(members) = self.types.data(err_norm).clone()
+                        && !matches!(vd, TyData::Union(_) | TyData::Never)
+                    {
+                        let matched: Vec<Ty> = members
+                            .into_iter()
+                            .filter(|&m| self.types.can_unify(value.ty, m))
+                            .collect();
+                        if let [target] = matched.as_slice() {
+                            let _ = self.types.unify(value.ty, *target);
+                            let vspan = value.span;
+                            let union_val = Expr {
+                                kind: ExprKind::UnionInject {
+                                    value: Box::new(value),
+                                },
+                                ty: err,
+                                span: vspan,
+                            };
+                            return Expr {
+                                kind: ExprKind::ErrorInject {
+                                    ok: false,
+                                    value: Box::new(union_val),
+                                },
+                                ty: expected,
+                                span: vspan,
+                            };
+                        }
+                    }
+                    self.error(
+                        diag::ERROR_INJECTION,
+                        span,
+                        "value matches neither arm of the error union",
+                    );
+                    return self.err_expr(span);
+                }
+            }
+        }
+
+        // 4. Implicit anonymous-union injection: `A | B`.
+        if let TyData::Union(members) = ed
+            && !matches!(vd, TyData::Union(_) | TyData::Error | TyData::Never)
+        {
+            let mut matched = Vec::new();
+            for &m in &members {
+                if self.types.can_unify(value.ty, m) {
+                    matched.push(m);
+                }
+            }
+            match matched.as_slice() {
+                [target] => {
+                    let _ = self.types.unify(value.ty, *target);
+                    let vspan = value.span;
+                    return Expr {
+                        kind: ExprKind::UnionInject {
+                            value: Box::new(value),
+                        },
+                        ty: expected,
+                        span: vspan,
+                    };
+                }
+                [] => {
+                    self.error(
+                        diag::TYPE_MISMATCH,
+                        span,
+                        "value does not match any member of anonymous union",
+                    );
+                    return self.err_expr(span);
+                }
+                _ => {
+                    self.error(
+                        diag::TYPE_MISMATCH,
+                        span,
+                        "value matches multiple members of anonymous union",
+                    );
+                    return self.err_expr(span);
+                }
+            }
+        }
+
+        self.coerce(&value, expected, span);
+        value
+    }
+
+    fn unify(&mut self, a: Ty, b: Ty, span: Span) {
+        let a = self.normalize(a);
+        let b = self.normalize(b);
+        if self.types.unify(a, b).is_err() {
+            self.error(diag::TYPE_MISMATCH, span, "mismatched types");
+        }
+    }
+
+    /// Least type of two branches: `Never` yields to the other side.
+    fn join(&mut self, a: Ty, b: Ty, span: Span) -> Ty {
+        if self.types.is_never(a) {
+            return b;
+        }
+        if self.types.is_never(b) {
+            return a;
+        }
+        self.unify(a, b, span);
+        a
+    }
+
+    fn resolve_written(&mut self, t: &ast::TypeRef) -> Ty {
+        if let ast::TypeKind::MetaEval(inner_ast) = &t.kind {
+            let meta_ty = self.types.meta_type();
+            let expr = self.infer_expected(inner_ast, meta_ty);
+            let expr = self.coerce_value(expr, meta_ty, inner_ast.span);
+            let Some(ct) = self.ct.as_deref_mut() else {
+                self.unsupported("compile-time types", t.span);
+                return self.types.error();
+            };
+            let mut expr = expr;
+            expr.ty = self.types.zonk(expr.ty).unwrap_or(meta_ty);
+            return crate::build::eval_ct_type_expr(
+                self.items,
+                self.types,
+                self.completed_thir,
+                self.fn_ref,
+                &self.locals,
+                &expr,
+                self.diags,
+                self.limits,
+                ct,
+                t.span,
+            )
+            .unwrap_or_else(|| self.types.error());
+        }
+        let bare_scope = self.current_bare_scope();
+        let local_scopes = self.local_scope_bindings();
+        match resolve_type_in_body(
+            t,
+            self.decl.module,
+            &self.generic_names,
+            &self.decl.region_params,
+            self.decl.self_ty,
+            bare_scope,
+            &local_scopes,
+            self.items,
+            self.types,
+        ) {
+            Ok(ty) => ty,
+            Err(d) => {
+                self.diags.push(d);
+                self.types.error()
+            }
+        }
+    }
+
+    fn resolve_const_generic_arg(&mut self, expr: &ast::Expr) -> Ty {
+        if let Some(n) = self.items.eval_const_u32(expr, self.current_module) {
+            return self.types.intern(TyData::ConstU32(n));
+        }
+        if let ast::ExprKind::Name(cname) = &expr.kind
+            && let Some(idx) = self.generic_names.iter().rposition(|g| g == cname)
+        {
+            return self.types.intern(TyData::ConstParam(idx as u32));
+        }
+        self.error(
+            diag::ARRAY_LENGTH,
+            expr.span,
+            "const generic argument must be a compile-time usize constant",
+        );
+        self.types.error()
+    }
+
+    fn fresh_args(&mut self, adt: AdtRef) -> Vec<Ty> {
+        let n = self.items.adt(adt).generics.len();
+        (0..n).map(|_| self.types.fresh(VarKind::General)).collect()
+    }
+
+    fn adt_ty(&mut self, adt: AdtRef, args: &[Ty]) -> Ty {
+        let decl = self.items.adt(adt);
+        let region_params = decl.region_params as usize;
+        let implicit_scope = decl.implicit_scope_param;
+        let n_scope_addrs = region_params.max(usize::from(implicit_scope));
+        let scope_addrs: Vec<ScopeAddrSpec> = (0..n_scope_addrs)
+            .map(|_| self.types.fresh_scope_addr())
+            .collect();
+        self.types
+            .intern_adt_scoped(adt, args.to_vec(), vec![None; region_params], scope_addrs)
+    }
+
+    fn field_ty(&mut self, adt: AdtRef, variant: u32, field: u32, args: &[Ty]) -> Ty {
+        self.field_ty_scoped(adt, variant, field, args, &[])
+    }
+
+    fn field_ty_scoped(
+        &mut self,
+        adt: AdtRef,
+        variant: u32,
+        field: u32,
+        args: &[Ty],
+        scope_addrs: &[ScopeAddrSpec],
+    ) -> Ty {
+        let declared = self.items.adt(adt).variants[variant as usize].fields[field as usize].ty;
+        let erased = self.types.erase_regions(declared);
+        let sub = self.types.subst(erased, args);
+        if scope_addrs.is_empty() {
+            sub
+        } else {
+            self.types.subst_scope_addrs(sub, scope_addrs)
+        }
+    }
+
+    /// Unify any implicit-scope `Adt` (e.g. `struct Node { next: Node@? }`)
+    /// scope address parameter inside `ty` with the target placement `addr`.
+    fn bind_implicit_scope_addr(&mut self, ty: Ty, target_addr: ScopeAddrSpec, span: Span) {
+        let t = self.types.shallow(ty);
+        if let TyData::Adt {
+            adt,
+            scope_addrs,
+            args,
+            ..
+        } = self.types.data(t).clone()
+        {
+            if self.items.adt(adt).implicit_scope_param {
+                let first = scope_addrs
+                    .first()
+                    .copied()
+                    .unwrap_or(ScopeAddrSpec::NATIVE);
+                if self.types.unify_scope_addr(first, target_addr).is_err() {
+                    self.error(
+                        diag::TYPE_MISMATCH,
+                        span,
+                        "incompatible scope pointer width for placement target",
+                    );
+                }
+            }
+            for a in args {
+                self.bind_implicit_scope_addr(a, target_addr, span);
+            }
+        }
+    }
+
+    /// `Enum.Variant`, `Record`, `mod.Record`, or `mod.Enum.Variant`.
+    fn resolve_variant_path(&mut self, path: &[String], span: Span) -> Option<(AdtRef, u32)> {
+        if path.len() == 1
+            && path[0] == "Self"
+            && let Some(self_ty) = self.decl.self_ty
+            && let TyData::Adt { adt, .. } = *self.types.data(self.types.shallow(self_ty))
+            && self.items.adt(adt).kind != AdtKind::Enum
+        {
+            return Some((adt, 0));
+        }
+        if let Some(adt) = self
+            .items
+            .resolve_adt_of(self.decl.module, path, self.types)
+        {
+            if self.items.adt(adt).kind != AdtKind::Enum {
+                return Some((adt, 0));
+            }
+            self.error(diag::ENUM_VARIANT, span, "an enum needs a variant name");
+            return None;
+        }
+        if path.len() >= 2 {
+            let (enum_path, variant) = (&path[..path.len() - 1], &path[path.len() - 1]);
+            let resolved_enum = if enum_path == ["Self"]
+                && let Some(self_ty) = self.decl.self_ty
+                && let TyData::Adt { adt, .. } = *self.types.data(self.types.shallow(self_ty))
+                && self.items.adt(adt).kind == AdtKind::Enum
+            {
+                Some(adt)
+            } else {
+                self.items
+                    .resolve_adt_of(self.decl.module, enum_path, self.types)
+                    .filter(|&adt| self.items.adt(adt).kind == AdtKind::Enum)
+            };
+            if let Some(adt) = resolved_enum {
+                return match self.items.adt(adt).variant_named(variant) {
+                    Some(v) => Some((adt, v)),
+                    None => {
+                        self.error(
+                            diag::ENUM_VARIANT,
+                            span,
+                            format!("`{}` has no variant `{variant}`", enum_path.join(".")),
+                        );
+                        None
+                    }
+                };
+            }
+        }
+        self.error(
+            diag::NAME_UNRESOLVED,
+            span,
+            format!("unknown type or variant `{}`", path.join(".")),
+        );
+        None
+    }
+
+    fn fn_value(&mut self, f: FnRef, span: Span) -> Expr {
+        let decl = self.items.func(f);
+        let type_args: Vec<Ty> = (0..decl.generics.len())
+            .map(|_| self.types.fresh(VarKind::General))
+            .collect();
+        let params: Vec<Ty> = decl
+            .params
+            .iter()
+            .map(|p| self.types.subst(p.ty, &type_args))
+            .collect();
+        let result = self.types.subst(decl.result, &type_args);
+        let ty = self.types.intern(TyData::FnPtr { params, result });
+        Expr {
+            kind: ExprKind::FnRef { func: f, type_args },
+            ty,
+            span,
+        }
+    }
+
+    /// The written path of an expression made only of names and members.
+    fn expr_path(e: &ast::Expr) -> Option<Vec<String>> {
+        if let ast::ExprKind::Name(n) = &e.kind {
+            return Some(vec![n.clone()]);
+        }
+        if let ast::ExprKind::Group(inner) = &e.kind {
+            return Self::expr_path(inner);
+        }
+        let ast::ExprKind::Member {
+            object,
+            member: ast::MemberName::Name(m),
+        } = &e.kind
+        else {
+            return None;
+        };
+        let mut p = Self::expr_path(object)?;
+        p.push(m.clone());
+        Some(p)
+    }
+
+    /// Whether `path` starts with a local binding (and so is a value).
+    fn path_is_value(&self, path: &[String]) -> bool {
+        path.first().is_some_and(|n| {
+            self.lookup_local(n).is_some()
+                || self
+                    .capture_stack
+                    .iter()
+                    .rev()
+                    .any(|env| env.outer.iter().any(|(name, ..)| name == n))
+        })
+    }
+
+    // ---- blocks and statements ---------------------------------------------
+
+    fn push_iter_scope(&mut self) {
+        self.scope_frames.push(ScopeFrame {
+            label: None,
+            target: None,
+            lazy_arena_local: None,
+            region: None,
+            addr: ScopeAddrSpec::NATIVE,
+            is_loop_iter: true,
+            is_closure_scope: false,
+        });
+    }
+
+    fn finish_iter_body(&mut self, mut body: Expr) -> (Expr, Option<(LocalId, ScopeAddrSpec)>) {
+        let frame = self.scope_frames.pop();
+        let Some(aid) = frame.as_ref().and_then(|f| f.lazy_arena_local) else {
+            return (body, None);
+        };
+        let addr = frame.map(|f| f.addr).unwrap_or(ScopeAddrSpec::NATIVE);
+        let unit = self.types.unit();
+        rewrite_loop_continues_with_reset(&mut body, aid, unit);
+        let span = body.span;
+        let reset_stmt = Stmt::Expr(Expr {
+            kind: ExprKind::ScopeArenaReset {
+                target: ScopeTarget::LocalArena(aid),
+            },
+            ty: unit,
+            span,
+        });
+        let body_ty = body.ty;
+        let stmts = if let ExprKind::Block(mut existing) = body.kind {
+            existing.push(reset_stmt);
+            existing
+        } else {
+            vec![Stmt::Expr(body), reset_stmt]
+        };
+        let wrapped = Expr {
+            kind: ExprKind::Block(stmts),
+            ty: body_ty,
+            span,
+        };
+        (wrapped, Some((aid, addr)))
+    }
+
+    fn record_pat_scope(&mut self, pat: &Pat, rs: ResolvedScope) {
+        match &pat.kind {
+            PatKind::Binding(lid) => {
+                self.local_ptr_scopes.insert(*lid, rs);
+            }
+            PatKind::Adt {
+                adt: AdtRef(0),
+                variant: 1,
+                fields,
+                ..
+            } => {
+                if let Some(f) = fields.first() {
+                    self.record_pat_scope(f, rs);
+                }
+            }
+            PatKind::Adt { fields, .. } | PatKind::Tuple(fields) => {
+                for f in fields {
+                    let ft = self.types.shallow(f.ty);
+                    if matches!(self.types.data(ft), TyData::ScopePtr { .. }) {
+                        self.record_pat_scope(f, rs);
+                    }
+                }
+            }
+            PatKind::ErrorArm { ok: true, inner } => {
+                self.record_pat_scope(inner, rs);
+            }
+            PatKind::Wild
+            | PatKind::Lit(_)
+            | PatKind::RefBinding { .. }
+            | PatKind::Deref(_)
+            | PatKind::ErrorArm { ok: false, .. }
+            | PatKind::UnionArm { .. } => {}
+        }
+    }
+}
