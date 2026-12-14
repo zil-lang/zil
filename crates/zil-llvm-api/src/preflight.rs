@@ -757,7 +757,12 @@ impl<'a> World<'a> {
                     }
                     for (p, a) in sig.params.iter().zip(args) {
                         self.meter.pay(1 + p.attrs.len() + a.attrs.len())?;
-                        if !self.meter.same_type(&p.ty, &a.ty)? || p.attrs != a.attrs {
+                        let abi_attrs_match = p
+                            .attrs
+                            .iter()
+                            .filter(|attr| !matches!(attr, Attr::NoAlias))
+                            .eq(a.attrs.iter().filter(|attr| !matches!(attr, Attr::NoAlias)));
+                        if !self.meter.same_type(&p.ty, &a.ty)? || !abi_attrs_match {
                             return fail(format!("call parameter ABI mismatch for @{name}"));
                         }
                     }

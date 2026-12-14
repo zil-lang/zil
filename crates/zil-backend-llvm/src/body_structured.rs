@@ -1813,4 +1813,44 @@ fail:
         zil_llvm_api::validate_module(&module)
             .expect("__zil_bytes_grow must pass zil-llvm-api preflight");
     }
+
+    #[test]
+    fn noalias_direct_call_and_tbaa_pass_structured_builder_and_preflight() {
+        let ir = r#"; ZIL Verified Body IR -> LLVM 23 IR
+target triple = "x86_64-unknown-linux-gnu"
+
+define internal void @add_disjoint(ptr noalias %a, ptr noalias %b) {
+entry:
+  %va = load i64, ptr %a, !tbaa !4
+  %vb = load i64, ptr %b, !tbaa !4
+  %sum = add i64 %va, %vb
+  store i64 %sum, ptr %a, !tbaa !4
+  ret void
+}
+
+define i64 @caller() {
+entry:
+  %x = alloca { i64, i64 }
+  %p0 = getelementptr inbounds { i64, i64 }, ptr %x, i32 0, i32 0
+  %p1 = getelementptr inbounds { i64, i64 }, ptr %x, i32 0, i32 1
+  store i64 10, ptr %p0, !tbaa !4
+  store i64 32, ptr %p1, !tbaa !5
+  call void @add_disjoint(ptr %p0, ptr %p1)
+  %res = load i64, ptr %p0, !tbaa !4
+  ret i64 %res
+}
+
+!0 = !{!"ZIL TBAA"}
+!1 = !{!"omnipotent char", !0, i64 0}
+!2 = !{!"zil.i64", !1, i64 0}
+!3 = !{!"zil.struct.1", !2, i64 0, !2, i64 8}
+!4 = !{!3, !2, i64 0}
+!5 = !{!3, !2, i64 8}
+"#;
+        let triple = "x86_64-unknown-linux-gnu";
+        let module = build_structured_module(ir, triple, "noalias-tbaa-preflight")
+            .expect("noalias + TBAA IR must parse into structured LLVM API model");
+        zil_llvm_api::validate_module(&module)
+            .expect("noalias direct call + TBAA must pass zil-llvm-api preflight");
+    }
 }
