@@ -11,7 +11,7 @@ import std.io
 import storage
 import commands
 
-fn require_arg(index: i64) -> Managed<ByteBuffer>!storage.TodoError {
+fn require_arg(index: i64) -> Vec<u8>!storage.TodoError {
     match env.arg(index) {
         Option.Some(v) => { return v },
         Option.None() => { return storage.TodoError.BadArgs }
@@ -51,8 +51,8 @@ fn run_cli() -> void!storage.TodoError {
     }
     let db_arg = require_arg(1)!
     let cmd_arg = require_arg(2)!
-    let db_path = bytes_view(db_arg)
-    let cmd = bytes_view(cmd_arg)
+    let db_path = db_arg.as_slice()
+    let cmd = cmd_arg.as_slice()
     let byte_limit: i64 = 16777216
 
     if storage.bytes_eq(cmd, "add") {
@@ -61,7 +61,7 @@ fn run_cli() -> void!storage.TodoError {
         }
         let title_arg = require_arg(3)!
         var list = storage.load(db_path, byte_limit)!
-        let id = commands.add_todo(list~, bytes_view(title_arg), byte_limit)!
+        let id = commands.add_todo(list~, title_arg.as_slice(), byte_limit)!
         storage.save_atomic(db_path, list^)!
         out_print("ADDED ")!
         out_println_i64(id)!
@@ -81,7 +81,7 @@ fn run_cli() -> void!storage.TodoError {
             return storage.TodoError.BadArgs
         }
         let id_arg = require_arg(3)!
-        let target_id = parse_positive_id(bytes_view(id_arg))!
+        let target_id = parse_positive_id(id_arg.as_slice())!
         var list = storage.load(db_path, byte_limit)!
         commands.mark_done(list~, target_id)!
         storage.save_atomic(db_path, list^)!
@@ -95,7 +95,7 @@ fn run_cli() -> void!storage.TodoError {
             return storage.TodoError.BadArgs
         }
         let id_arg = require_arg(3)!
-        let target_id = parse_positive_id(bytes_view(id_arg))!
+        let target_id = parse_positive_id(id_arg.as_slice())!
         var list = storage.load(db_path, byte_limit)!
         commands.remove_todo(list~, target_id)!
         storage.save_atomic(db_path, list^)!

@@ -133,10 +133,10 @@ fn test_http_conn(listener: net.TcpListener^, addr: net.Ipv4Addr, port: i32) -> 
     client.shutdown_write()!
 
     let req_buf = server.read_to_end(4096)!
-    if !bytes_eq(bytes_view(req_buf), req_bytes) {
+    if !bytes_eq(req_buf.as_slice(), req_bytes) {
         return 3
     }
-    match string.from_utf8(bytes_view(req_buf), 4096) {
+    match string.from_utf8(req_buf.as_slice(), 4096) {
         .err(_) => { return 4 },
         .ok(req_str) => {
             match string.starts_with(req_str^, "GET /health HTTP/1.0") {
@@ -155,7 +155,7 @@ fn test_http_conn(listener: net.TcpListener^, addr: net.Ipv4Addr, port: i32) -> 
     server.shutdown_write()!
 
     let resp_buf = client.read_to_end(4096)!
-    if !bytes_eq(bytes_view(resp_buf), resp_bytes) {
+    if !bytes_eq(resp_buf.as_slice(), resp_bytes) {
         return 7
     }
     client.close()!
@@ -193,7 +193,7 @@ fn test_echo_conn(listener: net.TcpListener^, port: i32) -> i32!io.Error {
     server.shutdown_write()!
 
     let echoed = client.read_to_end(1024)!
-    if !bytes_eq(bytes_view(echoed), msg) { return 12 }
+    if !bytes_eq(echoed.as_slice(), msg) { return 12 }
     return 0
 }
 
@@ -263,23 +263,23 @@ fn client_worker(port: i32) -> i32 {
     match net.TcpStream.connect(net.localhost(), port) {
         .err(_) => { return 10 },
         .ok(s) => {
-            var stream = give s
+            var stream = s
             // Build a 4096-byte payload (> 256-byte read chunk) to exercise
-            // multi-chunk streaming and ByteBuffer geometric growth.
-            let payload = bytes_new()
+            // multi-chunk streaming and Vec<u8> geometric growth.
+            var payload: Vec<u8> = Vec.new()
             var i: i64 = 0
             while i < 4096 {
-                if !bytes_push(payload, u8(65 + (i % 26))) { return 15 }
+                payload.push(u8(65 + (i % 26)))
                 i += 1
             }
-            match send_via_mut_ref(stream~, bytes_view(payload)) {
+            match send_via_mut_ref(stream~, payload.as_slice()) {
                 .err(_) => { return 11 },
                 .ok(_) => {}
             }
             match stream.read_to_end(8192) {
                 .err(_) => { return 13 },
                 .ok(reply) => {
-                    if !bytes_eq(bytes_view(reply), bytes_view(payload)) {
+                    if !bytes_eq(reply.as_slice(), payload.as_slice()) {
                         return 14
                     }
                 }
@@ -297,14 +297,14 @@ fn main() -> i32!io.Error {
         match listener.accept() {
             .err(_) => { return 20 },
             .ok(s) => {
-                var srv = give s
+                var srv = s
                 match srv.read_to_end(8192) {
                     .err(_) => { return 21 },
                     .ok(req) => {
-                        if bytes_len(req) != 4096 {
+                        if req.len() != 4096 {
                             return 22
                         }
-                        match srv.write_all(bytes_view(req)) {
+                        match srv.write_all(req.as_slice()) {
                             .err(_) => { return 23 },
                             .ok(_) => {}
                         }
@@ -374,7 +374,7 @@ fn check_exact_limit_and_post_close(listener: net.TcpListener^, lo: net.Ipv4Addr
     c.write_all("exact")!
     c.shutdown_write()!
     let exact_buf = s.read_to_end(5)!
-    if bytes_len(exact_buf) != 5 { return 12 }
+    if exact_buf.len() != 5 { return 12 }
     // Post-close operations on TcpStream must return .err, and second close is idempotent.
     c.close()!
     c.close()!
@@ -578,12 +578,12 @@ fn run_loopback_round(round: i32) -> i32!io.Error {
     client.write_all("wsa-ping")!
     client.shutdown_write()!
     let req = server.read_to_end(64)!
-    if !bytes_eq(bytes_view(req), "wsa-ping") { return 21 }
+    if !bytes_eq(req.as_slice(), "wsa-ping") { return 21 }
 
     server.write_all("wsa-pong")!
     server.shutdown_write()!
     let resp = client.read_to_end(64)!
-    if !bytes_eq(bytes_view(resp), "wsa-pong") { return 22 }
+    if !bytes_eq(resp.as_slice(), "wsa-pong") { return 22 }
 
     if round % 3 == 0 {
         client.close()!

@@ -17,12 +17,12 @@ extern "C" fn zil_glibc_errno_exchange(next: i32) -> i32;
 
 pub enum Error { Duplicate, Open, InvalidPath, Capacity, Allocation, Read, Write, NoProgress, InvalidResult }
 pub struct ReadResult { pub count: i64; pub eof: bool }
-pub resource File { fd: i32 }
-impl Drop for File { fn drop(self: Self) { unsafe { _close(.fd) } } }
+pub struct File { fd: i32 }
+impl Drop for File { fn drop(self: Self~) { unsafe { _close(self.fd) } } }
 
 // The returned duplicate has independent ownership. Dropping it closes only
 // that descriptor; the caller still owns the original fd.
-pub fn duplicate(fd: i32) -> File!Error contract { result(create) } {
+pub fn duplicate(fd: i32) -> File!Error {
     var owned: i32 = -1
     unsafe { owned = _dup(fd) }
     if owned < 0 { return Error.Duplicate }
@@ -30,58 +30,66 @@ pub fn duplicate(fd: i32) -> File!Error contract { result(create) } {
     unsafe { let _ = _setmode(owned, 32768) }
     return File { fd: owned }
 }
-pub fn stdin() -> File!Error contract { result(create) } { return duplicate(0) }
-pub fn stdout() -> File!Error contract { result(create) } { return duplicate(1) }
-pub fn stderr() -> File!Error contract { result(create) } { return duplicate(2) }
+pub fn stdin() -> File!Error { return duplicate(0) }
+pub fn stdout() -> File!Error { return duplicate(1) }
+pub fn stderr() -> File!Error { return duplicate(2) }
 
-fn push_u16_le(buf: ByteBuffer, unit: i32) -> void!Error {
-    if !bytes_push(buf, u8(unit % 256)) { return Error.InvalidResult }
-    if !bytes_push(buf, u8(unit / 256)) { return Error.InvalidResult }
+fn push_u16_le(buf: Vec<u8>~, unit: i32) -> void!Error {
+    match buf.try_push(u8(unit % 256)) {
+        .ok(_) => {},
+        .err(_) => { return Error.InvalidResult }
+    }
+    match buf.try_push(u8(unit / 256)) {
+        .ok(_) => {},
+        .err(_) => { return Error.InvalidResult }
+    }
     return ()
 }
 
 // Encodes a non-empty NUL-free UTF-8 path to NUL-terminated UTF-16LE bytes.
-// ByteBuffer allocates via Win32 HeapAlloc (16-byte aligned >= alignof(wchar_t)).
-fn utf8_path_to_utf16(path: [u8]^) -> ByteBuffer!Error contract { result(create) } {
+// Vec<u8> allocates via malloc/HeapAlloc (16-byte aligned >= alignof(wchar_t)).
+fn utf8_path_to_utf16(path: [u8]^) -> Vec<u8>!Error {
     if path.len() == 0 || path.len() > 4611686018427387900 { return Error.InvalidPath }
-    let encoded = bytes_new()
-    if !bytes_reserve(encoded, (path.len() + 1) * 2) { return Error.Allocation }
+    var encoded: Vec<u8> = Vec.new()
+    if !encoded.reserve((path.len() + 1) * 2) { return Error.Allocation }
     var at: i64 = 0
     while at < path.len() {
         let s = utf8.decode(path, at)
         if s.status != 1 || s.value == 0 { return Error.InvalidPath }
         if s.value < 65536 {
-            push_u16_le(encoded, s.value)!
+            push_u16_le(encoded~, s.value)!
         } else {
             let adj = s.value - 65536
-            push_u16_le(encoded, 55296 + (adj / 1024))!
-            push_u16_le(encoded, 56320 + (adj % 1024))!
+            push_u16_le(encoded~, 55296 + (adj / 1024))!
+            push_u16_le(encoded~, 56320 + (adj % 1024))!
         }
         at = s.next
     }
-    push_u16_le(encoded, 0)!
-    return give encoded
+    push_u16_le(encoded~, 0)!
+    return encoded
 }
 
 // Opens a UTF-8 path read-only in binary mode via UCRT _wsopen_s(_O_RDONLY|_O_BINARY, _SH_DENYNO).
-pub fn open_read(path: [u8]^) -> File!Error contract { result(create) } {
+pub fn open_read(path: [u8]^) -> File!Error {
     let wpath = utf8_path_to_utf16(path)!
+    let view = wpath.as_slice()
     var fd: i32 = -1
     var rc: i32 = -1
     // _O_RDONLY (0) | _O_BINARY (0x8000 = 32768), _SH_DENYNO = 0x40 (64)
-    unsafe { rc = _wsopen_s(fd~, bytes_view(wpath)[0]^, 32768, 64, 0) }
+    unsafe { rc = _wsopen_s(fd~, view[0]^, 32768, 64, 0) }
     if rc != 0 || fd < 0 { return Error.Open }
     return File { fd: fd }
 }
 
 // Creates or truncates a UTF-8 path write-only in binary mode via UCRT _wsopen_s.
-pub fn create_write(path: [u8]^, _mode: i32) -> File!Error contract { result(create) } {
+pub fn create_write(path: [u8]^, _mode: i32) -> File!Error {
     let wpath = utf8_path_to_utf16(path)!
+    let view = wpath.as_slice()
     var fd: i32 = -1
     var rc: i32 = -1
     // _O_WRONLY (1) | _O_CREAT (0x0100) | _O_TRUNC (0x0200) | _O_BINARY (0x8000) = 33537
     // _SH_DENYNO = 0x40 (64), _S_IREAD (0x0100) | _S_IWRITE (0x0080) = 384
-    unsafe { rc = _wsopen_s(fd~, bytes_view(wpath)[0]^, 33537, 64, 384) }
+    unsafe { rc = _wsopen_s(fd~, view[0]^, 33537, 64, 384) }
     if rc != 0 || fd < 0 { return Error.Open }
     return File { fd: fd }
 }
@@ -119,33 +127,37 @@ pub fn read_chunk(file: File^, buffer: [u8; 64]~) -> ReadResult!Error {
 }
 
 // Read to EOF with an explicit byte limit.
-pub fn read_to_end(file: File^, byte_limit: i64) -> ByteBuffer!Error contract { result(create) } {
+pub fn read_to_end(file: File^, byte_limit: i64) -> Vec<u8>!Error {
     if byte_limit < 0 { return Error.Capacity }
-    let data = bytes_new()
+    var data: Vec<u8> = Vec.new()
     var block = empty_buffer()
     loop {
         let result = read_chunk(file, block~)!
         if result.eof { break }
-        let length = bytes_len(data)
+        let length = data.len()
         if length > byte_limit - result.count { return Error.Capacity }
         let needed = length + result.count
-        if needed > bytes_capacity(data) {
-            var next = bytes_capacity(data)
+        let cap = data.capacity()
+        if needed > cap {
+            var next = cap
             if next < 64 { next = 64 }
             while next < needed {
                 if next > byte_limit / 2 { next = byte_limit; break }
                 next *= 2
             }
             if next > byte_limit { next = byte_limit }
-            if !bytes_reserve(data, next) { return Error.Allocation }
+            if !data.reserve(next) { return Error.Allocation }
         }
         var at: i64 = 0
         while at < result.count {
-            if !bytes_push(data, block[at]) { return Error.InvalidResult }
+            match data.try_push(block[at]) {
+                .ok(_) => {},
+                .err(_) => { return Error.InvalidResult }
+            }
             at += 1
         }
     }
-    return give data
+    return data
 }
 
 fn write_fd(fd: i32, source: [u8]^) -> void!Error {

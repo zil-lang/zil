@@ -73,35 +73,35 @@ fn process_single_file(
     output_dir: [u8]^,
     file_name: [u8]^
 ) -> transform.FileStats!BatchError {
-    var in_path = bytes_new()
+    var in_path: Vec<u8> = Vec.new()
     match path.join(input_dir, file_name) {
         .err(_) => { return BatchError.ProcessFailed },
-        .ok(p) => { in_path = give p }
+        .ok(p) => { in_path = p }
     }
-    var out_path = bytes_new()
+    var out_path: Vec<u8> = Vec.new()
     match path.join(output_dir, file_name) {
         .err(_) => { return BatchError.WriteFailed },
-        .ok(p) => { out_path = give p }
+        .ok(p) => { out_path = p }
     }
     let tmp_name = make_temp_name(file_name)!
-    var tmp_path = bytes_new()
+    var tmp_path: Vec<u8> = Vec.new()
     match path.join(output_dir, bytes_view(tmp_name)) {
         .err(_) => { return BatchError.WriteFailed },
-        .ok(p) => { tmp_path = give p }
+        .ok(p) => { tmp_path = p }
     }
 
-    var raw = bytes_new()
-    match fs.read_to_bytes(bytes_view(in_path)) {
+    var raw: Vec<u8> = Vec.new()
+    match fs.read_to_bytes(in_path.as_slice()) {
         .err(_) => { return BatchError.ProcessFailed },
-        .ok(b) => { raw = give b }
+        .ok(b) => { raw = b }
     }
 
-    match transform.process_text(bytes_view(raw)) {
+    match transform.process_text(raw.as_slice()) {
         .err(_) => { return BatchError.ProcessFailed },
         .ok(transformed) => {
-            match fs.write_bytes(bytes_view(tmp_path), transform.content_bytes(transformed^)) {
+            match fs.write_bytes(tmp_path.as_slice(), transform.content_bytes(transformed^)) {
                 .err(_) => {
-                    match fs.remove_file(bytes_view(tmp_path)) {
+                    match fs.remove_file(tmp_path.as_slice()) {
                         .ok(_) => {},
                         .err(_) => {}
                     }
@@ -109,9 +109,9 @@ fn process_single_file(
                 },
                 .ok(_) => {}
             }
-            match fs.rename(bytes_view(tmp_path), bytes_view(out_path)) {
+            match fs.rename(tmp_path.as_slice(), out_path.as_slice()) {
                 .err(_) => {
-                    match fs.remove_file(bytes_view(tmp_path)) {
+                    match fs.remove_file(tmp_path.as_slice()) {
                         .ok(_) => {},
                         .err(_) => {}
                     }
@@ -340,7 +340,7 @@ fn is_target_in_dir(input_dir: [u8]^, name: [u8]^) -> bool!BatchError {
     }
     match path.join(input_dir, name) {
         .err(_) => { return BatchError.ReadDirFailed },
-        .ok(full_path) => { return fs.is_file(bytes_view(full_path)) }
+        .ok(full_path) => { return fs.is_file(full_path.as_slice()) }
     }
 }
 
@@ -358,11 +358,11 @@ pub fn run_batch(input_dir: [u8]^, output_dir: [u8]^) -> void!BatchError {
         .err(_) => { return BatchError.ReadDirFailed },
         .ok(raw_entries) => {
             var idx: i64 = 0
-            while idx < store_len(raw_entries) {
-                let entry_ref = store_at(raw_entries, idx)
-                let keep = is_target_in_dir(input_dir, bytes_view(entry_ref.*))!
+            while idx < raw_entries.len() {
+                let entry_ref = raw_entries.at(idx)
+                let keep = is_target_in_dir(input_dir, entry_ref.as_slice())!
                 if keep {
-                    let copied = copy_bytes(bytes_view(entry_ref.*))!
+                    let copied = copy_bytes(entry_ref.as_slice())!
                     match store.push_growing(targets, give copied) {
                         .err(_) => { return BatchError.Allocation },
                         .ok(_) => {}

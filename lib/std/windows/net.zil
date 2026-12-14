@@ -142,17 +142,17 @@ fn empty_chunk() -> [u8; 256] {
     ]
 }
 
-pub resource TcpStream {
+pub struct TcpStream {
     sock: i64;
     wsa_active: bool
 }
 
 impl Drop for TcpStream {
-    fn drop(self: Self) {
-        if .sock != -1 {
-            unsafe { closesocket(.sock) }
+    fn drop(self: Self~) {
+        if self.sock != -1 {
+            unsafe { closesocket(self.sock) }
         }
-        if .wsa_active {
+        if self.wsa_active {
             release_winsock()
         }
     }
@@ -232,7 +232,7 @@ fn write_sock(sock: i64, data: [u8]^) -> i64!io.Error {
 }
 
 impl TcpStream {
-    pub fn connect(addr: Ipv4Addr, port: i32) -> TcpStream!io.Error contract { result(create) } {
+    pub fn connect(addr: Ipv4Addr, port: i32) -> TcpStream!io.Error {
         if port < 0 || port > 65535 {
             return io.Error.InvalidPath
         }
@@ -280,7 +280,7 @@ impl TcpStream {
         return read_sock(self.sock, buf)
     }
 
-    pub fn read_to_end(self: TcpStream~, byte_limit: i64) -> ByteBuffer!io.Error contract { result(create) } {
+    pub fn read_to_end(self: TcpStream~, byte_limit: i64) -> Vec<u8>!io.Error {
         let sock = self.sock
         if sock == -1 {
             return io.Error.Read
@@ -288,20 +288,21 @@ impl TcpStream {
         if byte_limit < 0 {
             return io.Error.Capacity
         }
-        let data = bytes_new()
+        var data: Vec<u8> = Vec.new()
         var chunk = empty_chunk()
         loop {
             let count = read_sock(sock, chunk[0..256]~)!
             if count == 0 {
                 break
             }
-            let length = bytes_len(data)
+            let length = data.len()
             if length > byte_limit - count {
                 return io.Error.Capacity
             }
             let needed = length + count
-            if needed > bytes_capacity(data) {
-                var next = bytes_capacity(data)
+            let cap = data.capacity()
+            if needed > cap {
+                var next = cap
                 if next < 256 {
                     next = 256
                 }
@@ -315,19 +316,20 @@ impl TcpStream {
                 if next > byte_limit {
                     next = byte_limit
                 }
-                if !bytes_reserve(data, next) {
+                if !data.reserve(next) {
                     return io.Error.Allocation
                 }
             }
             var at: i64 = 0
             while at < count {
-                if !bytes_push(data, chunk[at]) {
-                    return io.Error.InvalidResult
+                match data.try_push(chunk[at]) {
+                    .ok(_) => {},
+                    .err(_) => { return io.Error.InvalidResult }
                 }
                 at += 1
             }
         }
-        return give data
+        return data
     }
 
     pub fn write(self: TcpStream~, data: [u8]^) -> i64!io.Error {
@@ -362,24 +364,24 @@ impl TcpStream {
     }
 }
 
-pub resource TcpListener {
+pub struct TcpListener {
     sock: i64;
     wsa_active: bool
 }
 
 impl Drop for TcpListener {
-    fn drop(self: Self) {
-        if .sock != -1 {
-            unsafe { closesocket(.sock) }
+    fn drop(self: Self~) {
+        if self.sock != -1 {
+            unsafe { closesocket(self.sock) }
         }
-        if .wsa_active {
+        if self.wsa_active {
             release_winsock()
         }
     }
 }
 
 impl TcpListener {
-    pub fn bind(addr: Ipv4Addr, port: i32) -> TcpListener!io.Error contract { result(create) } {
+    pub fn bind(addr: Ipv4Addr, port: i32) -> TcpListener!io.Error {
         if port < 0 || port > 65535 {
             return io.Error.InvalidPath
         }
@@ -432,7 +434,7 @@ impl TcpListener {
         return i32(sa.sin_port_hi) * 256 + i32(sa.sin_port_lo)
     }
 
-    pub fn accept(self: TcpListener^) -> TcpStream!io.Error contract { result(create) } {
+    pub fn accept(self: TcpListener^) -> TcpStream!io.Error {
         if self.sock == -1 {
             return io.Error.Open
         }

@@ -886,7 +886,7 @@ import std.buffered_io
 fn roundtrip() -> i32!io.Error {{
     let path = "{path_str}"
     let wf = io.create_write(path, i32(420))!
-    var w = buffered_io.writer(give wf)
+    var w = buffered_io.writer(wf)
     let msg: [u8; 5] = [u8(72), u8(101), u8(108), u8(108), u8(111)]
     let wrote = buffered_io.write(w~, msg[0..5]^)!
     if wrote != 5 {{ return 3 }}
@@ -900,7 +900,7 @@ fn roundtrip() -> i32!io.Error {{
     }}
 
     let rf = io.open_read(path)!
-    var r = buffered_io.reader(give rf)
+    var r = buffered_io.reader(rf)
     var out: [u8; 6] = [u8(0), u8(0), u8(0), u8(0), u8(0), u8(0)]
     let nread = buffered_io.read(r~, out[0..6]~)!
     if nread != 6 {{ return 9 }}

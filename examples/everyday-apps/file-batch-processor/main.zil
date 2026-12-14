@@ -18,7 +18,7 @@ fn main() -> i32 {
             match env.arg(2) {
                 Option.None() => { return 2 },
                 Option.Some(out_dir) => {
-                    match runner.run_batch(bytes_view(in_dir), bytes_view(out_dir)) {
+                    match runner.run_batch(in_dir.as_slice(), out_dir.as_slice()) {
                         .ok(_) => { return 0 },
                         .err(err) => {
                             match err {

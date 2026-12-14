@@ -3,7 +3,6 @@
 // and UNC prefixes (\\server\share), while emitting '/' separators on join/normalize
 // (universally accepted by Win32/UCRT APIs and matching cross-platform path output).
 import std.io
-import std.store
 
 struct Segment { start: i64; end: i64 }
 
@@ -30,15 +29,33 @@ fn is_absolute(path: [u8]^) -> bool {
     return false
 }
 
-fn copy_bytes(src: [u8]^) -> ByteBuffer!io.Error contract { result(create) } {
-    let out = bytes_new()
-    if !bytes_reserve(out, src.len()) { return io.Error.Allocation }
+fn copy_bytes(src: [u8]^) -> Vec<u8>!io.Error {
+    var out: Vec<u8> = Vec.new()
+    if !out.reserve(src.len()) { return io.Error.Allocation }
     var at: i64 = 0
     while at < src.len() {
-        if !bytes_push(out, src[at]) { return io.Error.InvalidResult }
+        match out.try_push(src[at]) {
+            .ok(_) => {},
+            .err(_) => { return io.Error.InvalidResult }
+        }
         at += 1
     }
-    return give out
+    return out
+}
+
+fn push_seg_growing(stack: Vec<Segment>~, seg: Segment) -> void!io.Error {
+    let length = stack.len()
+    let cap = stack.capacity()
+    if length == cap {
+        if cap > 4611686018427387903 { return io.Error.Allocation }
+        var next: i64 = 8
+        if cap >= 8 { next = cap * 2 }
+        if !stack.reserve(next) { return io.Error.Allocation }
+    }
+    match stack.try_push(seg) {
+        .ok(_) => { return () },
+        .err(_) => { return io.Error.Allocation }
+    }
 }
 
 fn seg_is_dotdot(path: [u8]^, seg: Segment) -> bool {
@@ -47,7 +64,7 @@ fn seg_is_dotdot(path: [u8]^, seg: Segment) -> bool {
 
 // Joins base and child with a single '/' separator.
 // An absolute child replaces base; empty inputs return the other side.
-pub fn join(base: [u8]^, child: [u8]^) -> ByteBuffer!io.Error contract { result(create) } {
+pub fn join(base: [u8]^, child: [u8]^) -> Vec<u8>!io.Error {
     if is_absolute(child) { return copy_bytes(child) }
     if base.len() == 0 { return copy_bytes(child) }
     if child.len() == 0 { return copy_bytes(base) }
@@ -59,22 +76,31 @@ pub fn join(base: [u8]^, child: [u8]^) -> ByteBuffer!io.Error contract { result(
     let prefix_len = base.len() + sep_len
     if prefix_len > 9223372036854775807 - child.len() { return io.Error.Capacity }
     let total = prefix_len + child.len()
-    let out = bytes_new()
-    if !bytes_reserve(out, total) { return io.Error.Allocation }
+    var out: Vec<u8> = Vec.new()
+    if !out.reserve(total) { return io.Error.Allocation }
     var at: i64 = 0
     while at < base.len() {
-        if !bytes_push(out, base[at]) { return io.Error.InvalidResult }
+        match out.try_push(base[at]) {
+            .ok(_) => {},
+            .err(_) => { return io.Error.InvalidResult }
+        }
         at += 1
     }
     if need_sep {
-        if !bytes_push(out, 47u8) { return io.Error.InvalidResult }
+        match out.try_push(47u8) {
+            .ok(_) => {},
+            .err(_) => { return io.Error.InvalidResult }
+        }
     }
     at = 0
     while at < child.len() {
-        if !bytes_push(out, child[at]) { return io.Error.InvalidResult }
+        match out.try_push(child[at]) {
+            .ok(_) => {},
+            .err(_) => { return io.Error.InvalidResult }
+        }
         at += 1
     }
-    return give out
+    return out
 }
 
 // Returns the last non-empty path component after stripping trailing '/' and '\',
@@ -128,10 +154,10 @@ pub fn extension(path: [u8]^) -> [u8]^ {
 // Collapses repeated '/' and '\', resolves '.' segments, and resolves safe '..'
 // segments (clamping at root/drive-root for absolute paths and preserving leading '..'
 // for relative paths).
-pub fn normalize(path: [u8]^) -> ByteBuffer!io.Error contract { result(create) } {
+pub fn normalize(path: [u8]^) -> Vec<u8>!io.Error {
     if path.len() == 0 {
-        let empty = bytes_new()
-        return give empty
+        let empty: Vec<u8> = Vec.new()
+        return empty
     }
     let has_drive = has_drive_prefix(path)
     let is_unc = !has_drive && is_unc_prefix(path)
@@ -149,7 +175,7 @@ pub fn normalize(path: [u8]^) -> ByteBuffer!io.Error contract { result(create) }
         root_abs = true
     }
 
-    let stack: Store<Segment> = store_new()
+    var stack: Vec<Segment> = Vec.new()
     while at < path.len() {
         while at < path.len() && is_sep(path[at]) { at += 1 }
         if at >= path.len() { break }
@@ -160,56 +186,65 @@ pub fn normalize(path: [u8]^) -> ByteBuffer!io.Error contract { result(create) }
         if seg_len == 1 && path[start] == 46u8 {
             // Skip "." segment.
         } else if seg_len == 2 && path[start] == 46u8 && path[start + 1] == 46u8 {
-            let depth = store_len(stack)
+            let depth = stack.len()
             if depth > 0 {
-                let top = store_at(stack, depth - 1).*
+                let top = stack.at(depth - 1).*
                 if seg_is_dotdot(path, top) {
-                    match store.push_growing(stack, seg) {
-                        .err(_) => { return io.Error.Allocation },
-                        .ok(_) => {}
-                    }
+                    push_seg_growing(stack~, seg)!
                 } else {
-                    store_pop(stack)
+                    let _ = stack.pop()
                 }
             } else if !root_abs {
-                match store.push_growing(stack, seg) {
-                    .err(_) => { return io.Error.Allocation },
-                    .ok(_) => {}
-                }
+                push_seg_growing(stack~, seg)!
             }
         } else {
-            match store.push_growing(stack, seg) {
-                .err(_) => { return io.Error.Allocation },
-                .ok(_) => {}
-            }
+            push_seg_growing(stack~, seg)!
         }
     }
 
-    let count = store_len(stack)
+    let count = stack.len()
     if count == 0 {
-        let out = bytes_new()
+        var out: Vec<u8> = Vec.new()
         if has_drive {
             var cap: i64 = 2
             if root_abs { cap = 3 }
-            if !bytes_reserve(out, cap) { return io.Error.Allocation }
-            if !bytes_push(out, path[0]) { return io.Error.InvalidResult }
-            if !bytes_push(out, 58u8) { return io.Error.InvalidResult }
-            if root_abs {
-                if !bytes_push(out, 47u8) { return io.Error.InvalidResult }
+            if !out.reserve(cap) { return io.Error.Allocation }
+            match out.try_push(path[0]) {
+                .ok(_) => {},
+                .err(_) => { return io.Error.InvalidResult }
             }
-            return give out
+            match out.try_push(58u8) {
+                .ok(_) => {},
+                .err(_) => { return io.Error.InvalidResult }
+            }
+            if root_abs {
+                match out.try_push(47u8) {
+                    .ok(_) => {},
+                    .err(_) => { return io.Error.InvalidResult }
+                }
+            }
+            return out
         }
         if is_unc {
-            if !bytes_reserve(out, 2) { return io.Error.Allocation }
-            if !bytes_push(out, 92u8) { return io.Error.InvalidResult }
-            if !bytes_push(out, 92u8) { return io.Error.InvalidResult }
-            return give out
+            if !out.reserve(2) { return io.Error.Allocation }
+            match out.try_push(92u8) {
+                .ok(_) => {},
+                .err(_) => { return io.Error.InvalidResult }
+            }
+            match out.try_push(92u8) {
+                .ok(_) => {},
+                .err(_) => { return io.Error.InvalidResult }
+            }
+            return out
         }
-        if !bytes_reserve(out, 1) { return io.Error.Allocation }
+        if !out.reserve(1) { return io.Error.Allocation }
         var ch: u8 = 46u8
         if root_abs { ch = 47u8 }
-        if !bytes_push(out, ch) { return io.Error.InvalidResult }
-        return give out
+        match out.try_push(ch) {
+            .ok(_) => {},
+            .err(_) => { return io.Error.InvalidResult }
+        }
+        return out
     }
 
     var total: i64 = 0
@@ -227,39 +262,63 @@ pub fn normalize(path: [u8]^) -> ByteBuffer!io.Error contract { result(create) }
             if total == 9223372036854775807 { return io.Error.Capacity }
             total += 1
         }
-        let seg = store_at(stack, idx).*
+        let seg = stack.at(idx).*
         let len = seg.end - seg.start
         if total > 9223372036854775807 - len { return io.Error.Capacity }
         total += len
         idx += 1
     }
 
-    let out = bytes_new()
-    if !bytes_reserve(out, total) { return io.Error.Allocation }
+    var out: Vec<u8> = Vec.new()
+    if !out.reserve(total) { return io.Error.Allocation }
     if has_drive {
-        if !bytes_push(out, path[0]) { return io.Error.InvalidResult }
-        if !bytes_push(out, 58u8) { return io.Error.InvalidResult }
+        match out.try_push(path[0]) {
+            .ok(_) => {},
+            .err(_) => { return io.Error.InvalidResult }
+        }
+        match out.try_push(58u8) {
+            .ok(_) => {},
+            .err(_) => { return io.Error.InvalidResult }
+        }
         if root_abs {
-            if !bytes_push(out, 47u8) { return io.Error.InvalidResult }
+            match out.try_push(47u8) {
+                .ok(_) => {},
+                .err(_) => { return io.Error.InvalidResult }
+            }
         }
     } else if is_unc {
-        if !bytes_push(out, 92u8) { return io.Error.InvalidResult }
-        if !bytes_push(out, 92u8) { return io.Error.InvalidResult }
+        match out.try_push(92u8) {
+            .ok(_) => {},
+            .err(_) => { return io.Error.InvalidResult }
+        }
+        match out.try_push(92u8) {
+            .ok(_) => {},
+            .err(_) => { return io.Error.InvalidResult }
+        }
     } else if root_abs {
-        if !bytes_push(out, 47u8) { return io.Error.InvalidResult }
+        match out.try_push(47u8) {
+            .ok(_) => {},
+            .err(_) => { return io.Error.InvalidResult }
+        }
     }
     idx = 0
     while idx < count {
         if idx > 0 {
-            if !bytes_push(out, 47u8) { return io.Error.InvalidResult }
+            match out.try_push(47u8) {
+                .ok(_) => {},
+                .err(_) => { return io.Error.InvalidResult }
+            }
         }
-        let seg = store_at(stack, idx).*
+        let seg = stack.at(idx).*
         var pos = seg.start
         while pos < seg.end {
-            if !bytes_push(out, path[pos]) { return io.Error.InvalidResult }
+            match out.try_push(path[pos]) {
+                .ok(_) => {},
+                .err(_) => { return io.Error.InvalidResult }
+            }
             pos += 1
         }
         idx += 1
     }
-    return give out
+    return out
 }

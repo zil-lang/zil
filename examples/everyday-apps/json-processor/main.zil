@@ -14,18 +14,16 @@ enum CliError {
     Json(lexer.JsonError),
 }
 
-fn require_arg(index: i64) -> Managed<ByteBuffer>!CliError {
+fn require_arg(index: i64) -> Vec<u8>!CliError {
     match env.arg(index) {
         Option.Some(v) => { return v },
         Option.None() => { return CliError.BadArgs }
     }
 }
 
-fn read_json_bytes(path: [u8]^) -> ByteBuffer!lexer.JsonError
-    contract { result(create) }
-{
+fn read_json_bytes(path: [u8]^) -> Vec<u8>!lexer.JsonError {
     match fs.read_to_bytes(path) {
-        .ok(b) => { return give b },
+        .ok(b) => { return b },
         .err(_) => { return lexer.JsonError.Io }
     }
 }
@@ -46,7 +44,7 @@ fn out_println(s: [u8]^) -> void!lexer.JsonError {
 
 fn load_document(path: [u8]^, byte_limit: i64) -> value.JsonDocument!lexer.JsonError {
     let raw = read_json_bytes(path)!
-    return value.parse(bytes_view(raw), byte_limit)
+    return value.parse(raw.as_slice(), byte_limit)
 }
 
 fn run_validate(file_path: [u8]^, byte_limit: i64) -> void!lexer.JsonError {
@@ -85,8 +83,8 @@ fn run_cli() -> void!CliError {
     }
     let cmd_arg = require_arg(1)!
     let file_arg = require_arg(2)!
-    let cmd = bytes_view(cmd_arg)
-    let file_path = bytes_view(file_arg)
+    let cmd = cmd_arg.as_slice()
+    let file_path = file_arg.as_slice()
     let byte_limit: i64 = 16777216
 
     if lexer.bytes_eq(cmd, "validate") {
@@ -105,7 +103,7 @@ fn run_cli() -> void!CliError {
         }
         if argc == 4 {
             let out_arg = require_arg(3)!
-            match run_format(file_path, true, bytes_view(out_arg), byte_limit) {
+            match run_format(file_path, true, out_arg.as_slice(), byte_limit) {
                 .ok(_) => { return () },
                 .err(e) => { return CliError.Json(e) }
             }
@@ -121,7 +119,7 @@ fn run_cli() -> void!CliError {
             return CliError.BadArgs
         }
         let query_arg = require_arg(3)!
-        match run_query(file_path, bytes_view(query_arg), byte_limit) {
+        match run_query(file_path, query_arg.as_slice(), byte_limit) {
             .ok(_) => { return () },
             .err(e) => { return CliError.Json(e) }
         }

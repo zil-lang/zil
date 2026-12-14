@@ -171,7 +171,7 @@ fn main() -> i32 {
     match env.arg(1) {
         Option.None() => { return 2 },
         Option.Some(spec_path) => {
-            match fs.read_to_bytes(bytes_view(spec_path)) {
+            match fs.read_to_bytes(spec_path.as_slice()) {
                 .err(_) => {
                     match io.eprintln("error: cannot read graph spec file") {
                         .ok(_) => {},
@@ -181,25 +181,25 @@ fn main() -> i32 {
                 },
                 .ok(raw) => {
                     if argc == 2 {
-                        return run_spec(bytes_view(raw), false, "", false, "")
+                        return run_spec(raw.as_slice(), false, "", false, "")
                     }
                     match env.arg(2) {
-                        Option.None() => { return run_spec(bytes_view(raw), false, "", false, "") },
+                        Option.None() => { return run_spec(raw.as_slice(), false, "", false, "") },
                         Option.Some(from_arg) => {
                             if argc == 3 {
-                                return run_spec(bytes_view(raw), true, bytes_view(from_arg), false, "")
+                                return run_spec(raw.as_slice(), true, from_arg.as_slice(), false, "")
                             }
                             match env.arg(3) {
                                 Option.None() => {
-                                    return run_spec(bytes_view(raw), true, bytes_view(from_arg), false, "")
+                                    return run_spec(raw.as_slice(), true, from_arg.as_slice(), false, "")
                                 },
                                 Option.Some(to_arg) => {
                                     return run_spec(
-                                        bytes_view(raw),
+                                        raw.as_slice(),
                                         true,
-                                        bytes_view(from_arg),
+                                        from_arg.as_slice(),
                                         true,
-                                        bytes_view(to_arg)
+                                        to_arg.as_slice()
                                     )
                                 }
                             }

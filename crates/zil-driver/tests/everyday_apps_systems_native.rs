@@ -435,8 +435,8 @@ fn main() -> i32 {
         r#"
 import std.net
 
-package ServerState {
-    manages listener: net.TcpListener
+struct ServerState {
+    listener: net.TcpListener
 }
 
 fn server_worker(cell: Mutex<ServerState>) -> i32 {
@@ -452,7 +452,7 @@ fn main() -> i32 {
     match net.TcpListener.bind(net.localhost(), 0) {
         .err(_) => { return 1 },
         .ok(listener) => {
-            match mutex_create(ServerState { listener: give listener }) {
+            match mutex_create(ServerState { listener: listener }) {
                 .err(_) => { return 2 },
                 .ok(cell) => {
                     let (ok, child, parent) = thread_scope(server_worker, cell, () -> i32 => 0)

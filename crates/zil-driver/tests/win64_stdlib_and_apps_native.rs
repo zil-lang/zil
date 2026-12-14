@@ -64,18 +64,18 @@ fn check_windows_paths() -> i32!io.Error {
     if !bytes_eq(path.parent("C:\\top"), "C:\\") { return 15 }
 
     let n1 = path.normalize("C:\\a\\b\\..\\c//d\\")!
-    if !bytes_eq(bytes_view(n1), "C:/a/c/d") { return 16 }
+    if !bytes_eq(n1.as_slice(), "C:/a/c/d") { return 16 }
     let n2 = path.normalize("C:\\..\\..\\root")!
-    if !bytes_eq(bytes_view(n2), "C:/root") { return 17 }
+    if !bytes_eq(n2.as_slice(), "C:/root") { return 17 }
     let n3 = path.normalize("\\\\srv\\share\\dir\\..\\file.txt")!
-    if !bytes_eq(bytes_view(n3), "\\\\srv/share/file.txt") { return 18 }
+    if !bytes_eq(n3.as_slice(), "\\\\srv/share/file.txt") { return 18 }
 
     let j1 = path.join("C:\\base", "D:\\override\\x.txt")!
-    if !bytes_eq(bytes_view(j1), "D:\\override\\x.txt") { return 19 }
+    if !bytes_eq(j1.as_slice(), "D:\\override\\x.txt") { return 19 }
     let j2 = path.join("C:\\base\\", "child.txt")!
-    if !bytes_eq(bytes_view(j2), "C:\\base\\child.txt") { return 20 }
+    if !bytes_eq(j2.as_slice(), "C:\\base\\child.txt") { return 20 }
     let j3 = path.join("C:\\base", "child.txt")!
-    if !bytes_eq(bytes_view(j3), "C:\\base/child.txt") { return 21 }
+    if !bytes_eq(j3.as_slice(), "C:\\base/child.txt") { return 21 }
     return 0
 }
 
@@ -126,11 +126,11 @@ fn main() -> i32!io.Error {
     // std.env: args, env.get, current_dir.
     if env.arg_count() < 2 { return 51 }
     let cwd = env.current_dir()!
-    if bytes_len(cwd) == 0 { return 52 }
+    if cwd.len() == 0 { return 52 }
     match env.get("ZIL_WIN64_ENV_CHECK") {
         Option.None() => { return 53 }
         Option.Some(val) => {
-            if !bytes_eq(bytes_view(val), "ok_win64") { return 54 }
+            if !bytes_eq(val.as_slice(), "ok_win64") { return 54 }
         }
     }
 
@@ -139,10 +139,10 @@ fn main() -> i32!io.Error {
         Option.None() => { return 55 }
         Option.Some(bin_path) => {
             let raw = [65u8, 10u8, 13u8, 10u8, 0u8, 26u8, 255u8, 90u8]
-            fs.write_bytes(bytes_view(bin_path), raw[0..8]^)!
-            let back = fs.read_to_bytes(bytes_view(bin_path))!
-            if !bytes_eq(bytes_view(back), raw[0..8]^) { return 56 }
-            match fs.remove_file(bytes_view(bin_path)) {
+            fs.write_bytes(bin_path.as_slice(), raw[0..8]^)!
+            let back = fs.read_to_bytes(bin_path.as_slice())!
+            if !bytes_eq(back.as_slice(), raw[0..8]^) { return 56 }
+            match fs.remove_file(bin_path.as_slice()) {
                 .ok(_) => {}
                 .err(_) => { return 57 }
             }
@@ -477,18 +477,18 @@ fn run_unicode_checks() -> i32!io.Error {
     // 1. Lossless UTF-8 CLI args from Win32 GetCommandLineW() (incl. CJK, emoji, quotes, backslashes, empty arg).
     if env.arg_count() != 7 { return 10 }
     let all_args = env.args()!
-    if store_len(all_args) != 7 { return 11 }
-    let root = bytes_view(store_at(all_args, 1).*)
-    if !bytes_eq(bytes_view(store_at(all_args, 2).*), "中文参数") { return 12 }
-    if !bytes_eq(bytes_view(store_at(all_args, 3).*), "emoji 🚀 test") { return 13 }
-    if !bytes_eq(bytes_view(store_at(all_args, 4).*), "a\"b\\c") { return 14 }
-    if !bytes_eq(bytes_view(store_at(all_args, 5).*), "") { return 15 }
-    if !bytes_eq(bytes_view(store_at(all_args, 6).*), "café") { return 16 }
+    if all_args.len() != 7 { return 11 }
+    let root = all_args.at(1).as_slice()
+    if !bytes_eq(all_args.at(2).as_slice(), "中文参数") { return 12 }
+    if !bytes_eq(all_args.at(3).as_slice(), "emoji 🚀 test") { return 13 }
+    if !bytes_eq(all_args.at(4).as_slice(), "a\"b\\c") { return 14 }
+    if !bytes_eq(all_args.at(5).as_slice(), "") { return 15 }
+    if !bytes_eq(all_args.at(6).as_slice(), "café") { return 16 }
 
     match env.arg(2) {
         Option.None() => { return 17 },
         Option.Some(v) => {
-            if !bytes_eq(bytes_view(v), "中文参数") { return 18 }
+            if !bytes_eq(v.as_slice(), "中文参数") { return 18 }
         }
     }
     match env.arg(99) {
@@ -500,7 +500,7 @@ fn run_unicode_checks() -> i32!io.Error {
     match env.get("ZIL_UNICODE_VAR") {
         Option.None() => { return 20 },
         Option.Some(v) => {
-            if !bytes_eq(bytes_view(v), "你好世界🚀") { return 21 }
+            if !bytes_eq(v.as_slice(), "你好世界🚀") { return 21 }
         }
     }
     match env.get("ZIL_UNICODE_UNSET_KEY") {
@@ -515,36 +515,36 @@ fn run_unicode_checks() -> i32!io.Error {
 
     // 3. Unicode current working directory via Win32 GetCurrentDirectoryW().
     let cwd = env.current_dir()!
-    if !ends_with(bytes_view(cwd), "中文工作_cwd_🚀") { return 24 }
+    if !ends_with(cwd.as_slice(), "中文工作_cwd_🚀") { return 24 }
 
     // 4. Unicode filesystem operations via Win32 *W + UCRT _wsopen_s.
     let sub = path.join(root, "中文目录/子目录_αβγ")!
-    fs.mkdir_all(bytes_view(sub))!
-    if !fs.exists(bytes_view(sub)) || !fs.is_dir(bytes_view(sub)) { return 30 }
+    fs.mkdir_all(sub.as_slice())!
+    if !fs.exists(sub.as_slice()) || !fs.is_dir(sub.as_slice()) { return 30 }
 
-    let file1 = path.join(bytes_view(sub), "日本語_🎉.txt")!
+    let file1 = path.join(sub.as_slice(), "日本語_🎉.txt")!
     let payload = "你好，世界！🚀\nsecond-line\0end"
-    fs.write_bytes(bytes_view(file1), payload)!
-    if !fs.exists(bytes_view(file1)) || !fs.is_file(bytes_view(file1)) { return 31 }
-    let meta1 = fs.metadata(bytes_view(file1))!
+    fs.write_bytes(file1.as_slice(), payload)!
+    if !fs.exists(file1.as_slice()) || !fs.is_file(file1.as_slice()) { return 31 }
+    let meta1 = fs.metadata(file1.as_slice())!
     if !meta1.is_file || meta1.is_dir || meta1.size != payload.len() { return 32 }
-    if fs.file_size(bytes_view(file1))! != payload.len() { return 33 }
-    let read1 = fs.read_to_bytes(bytes_view(file1))!
-    if !bytes_eq(bytes_view(read1), payload) { return 34 }
+    if fs.file_size(file1.as_slice())! != payload.len() { return 33 }
+    let read1 = fs.read_to_bytes(file1.as_slice())!
+    if !bytes_eq(read1.as_slice(), payload) { return 34 }
 
-    let file2 = path.join(bytes_view(sub), "café.dat")!
-    fs.write_bytes(bytes_view(file2), "coffee")!
+    let file2 = path.join(sub.as_slice(), "café.dat")!
+    fs.write_bytes(file2.as_slice(), "coffee")!
 
     // Directory traversal must return exact valid UTF-8 filenames via FindFirstFileW/FindNextFileW.
-    let entries = fs.read_dir(bytes_view(sub))!
-    if store_len(entries) != 2 { return 35 }
+    var entries = fs.read_dir(sub.as_slice())!
+    if entries.len() != 2 { return 35 }
     var seen_jp: i32 = 0
     var seen_cafe: i32 = 0
-    while store_len(entries) > 0 {
-        match store_pop(entries) {
-            .err(_) => { return 36 },
-            .ok(item) => {
-                let name = bytes_view(item)
+    while entries.len() > 0 {
+        match entries.pop() {
+            Option.None() => { return 36 },
+            Option.Some(item) => {
+                let name = item.as_slice()
                 if bytes_eq(name, "日本語_🎉.txt") { seen_jp += 1 }
                 else if bytes_eq(name, "café.dat") { seen_cafe += 1 }
                 else { return 37 }
@@ -554,11 +554,11 @@ fn run_unicode_checks() -> i32!io.Error {
     if seen_jp != 1 || seen_cafe != 1 { return 38 }
 
     // Unicode rename via MoveFileExW.
-    let renamed = path.join(bytes_view(sub), "改名_αβγ.txt")!
-    fs.rename(bytes_view(file1), bytes_view(renamed))!
-    if fs.exists(bytes_view(file1)) || !fs.is_file(bytes_view(renamed)) { return 39 }
-    let read_ren = fs.read_to_bytes(bytes_view(renamed))!
-    if !bytes_eq(bytes_view(read_ren), payload) { return 40 }
+    let renamed = path.join(sub.as_slice(), "改名_αβγ.txt")!
+    fs.rename(file1.as_slice(), renamed.as_slice())!
+    if fs.exists(file1.as_slice()) || !fs.is_file(renamed.as_slice()) { return 39 }
+    let read_ren = fs.read_to_bytes(renamed.as_slice())!
+    if !bytes_eq(read_ren.as_slice(), payload) { return 40 }
 
     // 5. Invalid UTF-8 paths must be rejected cleanly without UB.
     if fs.exists(bad_utf8[0..2]^) { return 41 }
@@ -583,16 +583,16 @@ fn run_unicode_checks() -> i32!io.Error {
     }
 
     // Cleanup via DeleteFileW + RemoveDirectoryW.
-    match fs.remove_file(bytes_view(renamed)) {
+    match fs.remove_file(renamed.as_slice()) {
         .ok(_) => {},
         .err(_) => { return 46 }
     }
-    match fs.remove_file(bytes_view(file2)) {
+    match fs.remove_file(file2.as_slice()) {
         .ok(_) => {},
         .err(_) => { return 47 }
     }
-    fs.remove_dir(bytes_view(sub))!
-    let parent_sub = path.parent(bytes_view(sub))
+    fs.remove_dir(sub.as_slice())!
+    let parent_sub = path.parent(sub.as_slice())
     fs.remove_dir(parent_sub)!
     if fs.exists(parent_sub) { return 48 }
 
@@ -727,7 +727,7 @@ fn dump_args() -> i32!io.Error {
         match env.arg(i) {
             Option.None() => { return 21 },
             Option.Some(arg) => {
-                let v = bytes_view(arg)
+                let v = arg.as_slice()
                 io.print_i64(v.len())!
                 io.print(":")!
                 io.print(v)!

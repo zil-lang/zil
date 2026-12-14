@@ -9,13 +9,13 @@ import std.io
 import std.net
 import std.time
 
-fn handle_one_connection(give conn: net.TcpStream) -> i32 {
-    var stream = give conn
+fn handle_one_connection(conn: net.TcpStream) -> i32 {
+    var stream = conn
     match stream.read_to_end(65536) {
         .err(_) => { return 31 },
         .ok(raw_req) => {
             var wire_resp = bytes_new()
-            match protocol.parse_request(bytes_view(raw_req)) {
+            match protocol.parse_request(raw_req.as_slice()) {
                 .err(_) => {
                     match protocol.make_response(400, "Bad Request", "bad request") {
                         .err(_) => { return 32 },
@@ -63,7 +63,7 @@ fn server_worker(port_cell: AtomicI32^) -> i32 {
             return 28
         },
         .ok(bound) => {
-            var listener = give bound
+            var listener = bound
             var port: i32 = 0
             match listener.local_port() {
                 .err(_) => {
@@ -85,7 +85,7 @@ fn server_worker(port_cell: AtomicI32^) -> i32 {
                 match listener.accept() {
                     .err(_) => { return 30 },
                     .ok(accepted) => {
-                        let rc = handle_one_connection(give accepted)
+                        let rc = handle_one_connection(accepted)
                         if rc != 0 { return rc }
                         handled += 1
                     }
@@ -110,7 +110,7 @@ fn send_raw_and_verify(
     match net.TcpStream.connect(net.localhost(), port) {
         .err(_) => { return 40 },
         .ok(conn) => {
-            var stream = give conn
+            var stream = conn
             match stream.write_all(raw_request) {
                 .err(_) => { return 41 },
                 .ok(_) => {}
@@ -126,7 +126,7 @@ fn send_raw_and_verify(
                         .err(_) => { return 44 },
                         .ok(_) => {}
                     }
-                    match protocol.parse_response(bytes_view(raw_resp)) {
+                    match protocol.parse_response(raw_resp.as_slice()) {
                         .err(_) => { return 45 },
                         .ok(resp) => {
                             if resp.status != want_status { return 46 }
