@@ -60,8 +60,8 @@ pub fn prepare_verified_body_units<'a>(
     header.push_str("%__zil_scope_seg = type { ptr, i64 }\n");
     header.push_str("%__zil_scope_dtor = type { ptr, ptr, ptr }\n");
     header.push_str("%__zil_compact_arena = type { ptr, ptr, i64, i64, ptr, i64 }\n");
-    header.push_str("%__zil_pool = type { ptr, ptr, i64, i64, i64, i64, ptr }\n");
-    header.push_str("%__zil_pool_meta = type { i32, i8 }\n");
+    header.push_str("%__zil_pool = type { ptr, ptr, i64, i64, i64, i64, ptr, i32 }\n");
+    header.push_str("%__zil_pool_meta = type { i32, i32 }\n");
 
     let target_entry = entry_name.unwrap_or("main");
     let custom_entry = target_entry != "main";
@@ -715,11 +715,17 @@ fail:\n\
         );
     }
     if reach.uses_pool {
+        // %__zil_pool = { meta, data, len, cnt, cap, stride, dtor, free_head } (64 bytes)
+        // %__zil_pool_meta = { gen: i32, tag_or_next: i32 } (8 bytes):
+        //   tag_or_next == -1 (0xffffffff): LIVE
+        //   tag_or_next == -2 (0xfffffffe): RETIRED (gen wrapped u32::MAX)
+        //   tag_or_next == -3 (0xfffffffd): FREE_END (tail of intrusive free list)
+        //   tag_or_next in 0..0xfffffffd:   FREE (next free slot index)
         let _ = writeln!(
             runtime_defs,
             "define {runtime_linkage}ptr @__zil_pool_new(i64 %stride, ptr %dtor) {{\n\
 entry:\n\
-  %p = call ptr @calloc(i64 1, i64 56)\n\
+  %p = call ptr @calloc(i64 1, i64 64)\n\
   %ok = icmp ne ptr %p, null\n\
   br i1 %ok, label %init, label %oom\n\
 oom:\n\
@@ -730,8 +736,10 @@ init:\n\
   %eff = select i1 %zs, i64 1, i64 %stride\n\
   %sp = getelementptr inbounds %__zil_pool, ptr %p, i32 0, i32 5\n\
   %dp = getelementptr inbounds %__zil_pool, ptr %p, i32 0, i32 6\n\
+  %fp = getelementptr inbounds %__zil_pool, ptr %p, i32 0, i32 7\n\
   store i64 %eff, ptr %sp\n\
   store ptr %dtor, ptr %dp\n\
+  store i32 -3, ptr %fp\n\
   ret ptr %p\n\
 }}\n\
 define {runtime_linkage}ptr @__zil_pool_alloc_slot(ptr %p, ptr %out_key) {{\n\
@@ -742,24 +750,18 @@ entry:\n\
   %cnt_p = getelementptr inbounds %__zil_pool, ptr %p, i32 0, i32 3\n\
   %cap_p = getelementptr inbounds %__zil_pool, ptr %p, i32 0, i32 4\n\
   %str_p = getelementptr inbounds %__zil_pool, ptr %p, i32 0, i32 5\n\
+  %fh_p = getelementptr inbounds %__zil_pool, ptr %p, i32 0, i32 7\n\
   %meta0 = load ptr, ptr %meta_p\n\
-  %cnt0 = load i64, ptr %cnt_p\n\
   %stride = load i64, ptr %str_p\n\
-  br label %scan\n\
-scan:\n\
-  %i = phi i64 [ 0, %entry ], [ %inext, %scan_next ]\n\
-  %more = icmp ult i64 %i, %cnt0\n\
-  br i1 %more, label %scan_chk, label %append\n\
-scan_chk:\n\
-  %st_p = getelementptr inbounds %__zil_pool_meta, ptr %meta0, i64 %i, i32 1\n\
-  %st = load i8, ptr %st_p\n\
-  %is_free = icmp eq i8 %st, 0\n\
-  br i1 %is_free, label %reuse, label %scan_next\n\
-scan_next:\n\
-  %inext = add i64 %i, 1\n\
-  br label %scan\n\
+  %fh = load i32, ptr %fh_p\n\
+  %has_free = icmp ne i32 %fh, -3\n\
+  br i1 %has_free, label %reuse, label %append\n\
 reuse:\n\
-  store i8 1, ptr %st_p\n\
+  %i = zext i32 %fh to i64\n\
+  %st_p = getelementptr inbounds %__zil_pool_meta, ptr %meta0, i64 %i, i32 1\n\
+  %next_fh = load i32, ptr %st_p\n\
+  store i32 %next_fh, ptr %fh_p\n\
+  store i32 -1, ptr %st_p\n\
   %rgen_p = getelementptr inbounds %__zil_pool_meta, ptr %meta0, i64 %i, i32 0\n\
   %rgen = load i32, ptr %rgen_p\n\
   %rlen = load i64, ptr %len_p\n\
@@ -767,14 +769,17 @@ reuse:\n\
   store i64 %rlen1, ptr %len_p\n\
   %rgen64 = zext i32 %rgen to i64\n\
   %rhi = shl i64 %rgen64, 32\n\
-  %rlo = and i64 %i, 4294967295\n\
-  %rkey = or i64 %rhi, %rlo\n\
+  %rkey = or i64 %rhi, %i\n\
   store i64 %rkey, ptr %out_key\n\
   %rdata = load ptr, ptr %data_p\n\
   %roff = mul i64 %i, %stride\n\
   %rslot = getelementptr inbounds i8, ptr %rdata, i64 %roff\n\
   ret ptr %rslot\n\
 append:\n\
+  %cnt0 = load i64, ptr %cnt_p\n\
+  %full32 = icmp uge i64 %cnt0, 4294967293\n\
+  br i1 %full32, label %oom, label %chk_cap\n\
+chk_cap:\n\
   %cap0 = load i64, ptr %cap_p\n\
   %need_grow = icmp eq i64 %cnt0, %cap0\n\
   br i1 %need_grow, label %grow, label %commit_new\n\
@@ -808,7 +813,7 @@ commit_new:\n\
   %ng_p = getelementptr inbounds %__zil_pool_meta, ptr %meta1, i64 %cnt0, i32 0\n\
   %ns_p = getelementptr inbounds %__zil_pool_meta, ptr %meta1, i64 %cnt0, i32 1\n\
   store i32 1, ptr %ng_p\n\
-  store i8 1, ptr %ns_p\n\
+  store i32 -1, ptr %ns_p\n\
   %nlen = load i64, ptr %len_p\n\
   %nlen1 = add i64 %nlen, 1\n\
   store i64 %nlen1, ptr %len_p\n\
@@ -834,9 +839,9 @@ chk:\n\
   %meta = load ptr, ptr %meta_p\n\
   %g_p = getelementptr inbounds %__zil_pool_meta, ptr %meta, i64 %idx, i32 0\n\
   %s_p = getelementptr inbounds %__zil_pool_meta, ptr %meta, i64 %idx, i32 1\n\
-  %st = load i8, ptr %s_p\n\
+  %st = load i32, ptr %s_p\n\
   %sg = load i32, ptr %g_p\n\
-  %live = icmp eq i8 %st, 1\n\
+  %live = icmp eq i32 %st, -1\n\
   %same = icmp eq i32 %sg, %gen\n\
   %hit_ok = and i1 %live, %same\n\
   br i1 %hit_ok, label %hit, label %miss\n\
@@ -866,9 +871,9 @@ chk:\n\
   %meta = load ptr, ptr %meta_p\n\
   %g_p = getelementptr inbounds %__zil_pool_meta, ptr %meta, i64 %idx, i32 0\n\
   %s_p = getelementptr inbounds %__zil_pool_meta, ptr %meta, i64 %idx, i32 1\n\
-  %st = load i8, ptr %s_p\n\
+  %st = load i32, ptr %s_p\n\
   %sg = load i32, ptr %g_p\n\
-  %live = icmp eq i8 %st, 1\n\
+  %live = icmp eq i32 %st, -1\n\
   %same = icmp eq i32 %sg, %gen\n\
   %hit_ok = and i1 %live, %same\n\
   br i1 %hit_ok, label %hit, label %miss\n\
@@ -880,12 +885,15 @@ hit:\n\
   %is_max = icmp eq i32 %sg, -1\n\
   br i1 %is_max, label %retire, label %bump_gen\n\
 retire:\n\
-  store i8 2, ptr %s_p\n\
+  store i32 -2, ptr %s_p\n\
   br label %ret_slot\n\
 bump_gen:\n\
   %ng = add i32 %sg, 1\n\
   store i32 %ng, ptr %g_p\n\
-  store i8 0, ptr %s_p\n\
+  %fh_p = getelementptr inbounds %__zil_pool, ptr %p, i32 0, i32 7\n\
+  %old_fh = load i32, ptr %fh_p\n\
+  store i32 %old_fh, ptr %s_p\n\
+  store i32 %idx32, ptr %fh_p\n\
   br label %ret_slot\n\
 ret_slot:\n\
   %data_p = getelementptr inbounds %__zil_pool, ptr %p, i32 0, i32 1\n\
@@ -927,8 +935,8 @@ dloop:\n\
   br i1 %more, label %dchk, label %free_all\n\
 dchk:\n\
   %s_p = getelementptr inbounds %__zil_pool_meta, ptr %meta, i64 %i, i32 1\n\
-  %st = load i8, ptr %s_p\n\
-  %live = icmp eq i8 %st, 1\n\
+  %st = load i32, ptr %s_p\n\
+  %live = icmp eq i32 %st, -1\n\
   br i1 %live, label %dcall, label %dnext\n\
 dcall:\n\
   %off = mul i64 %i, %stride\n\

@@ -822,3 +822,123 @@ fn main() -> i32 {
 "#;
     expect_safe_reject(&dir, "reject_compact_align", src, Some("E-COMPACT-ALIGN"));
 }
+
+#[test]
+fn pool_o1_freelist_churn_reuse_and_drop_dual_native() {
+    let dir = temp_dir("pool_o1_freelist_churn");
+    let src = r#"
+struct Counter {
+  drops: i64,
+  sum: i64,
+}
+
+struct Item {
+  v: i64,
+  c: Counter~&,
+}
+
+impl Drop for Item {
+  fn drop(self~) {
+    unsafe {
+      self.c.*.drops = self.c.*.drops + 1
+      self.c.*.sum = self.c.*.sum + self.v
+    }
+  }
+}
+
+fn main() -> i32 {
+  var cnt = Counter { drops: 0, sum: 0 }
+  let cp: Counter~& = cnt.~&
+  var expected_sum: i64 = 0
+  inner: {
+    var pool = Pool::<Item>.new()
+    var keys = Vec::<Key<@pool>>.new()
+    var stale = Vec::<Key<@pool>>.new()
+    var i: i64 = 0
+    while i < 4096 {
+      let v = i + 1
+      let k = pool.put(Item { v: v, c: cp })
+      keys.push(k)
+      expected_sum = expected_sum + v
+      i = i + 1
+    }
+    if pool.len() != 4096 {
+      return 1
+    }
+    // Remove every even slot (2,048 items) into the intrusive free list.
+    var r: i64 = 0
+    while r < 4096 {
+      let k = keys.at(r).*
+      match pool.remove(k) {
+        Option.Some(item) => {
+          if item.v != r + 1 {
+            return 2
+          }
+          stale.push(k)
+        }
+        Option.None() => { return 3 }
+      }
+      // Double-remove of the same key must fail immediately.
+      match pool.remove(k) {
+        Option.Some(_) => { return 4 }
+        Option.None() => {}
+      }
+      r = r + 2
+    }
+    if pool.len() != 2048 || cnt.drops != 2048 {
+      return 5
+    }
+    // Re-insert 2,048 items (reusing freed slots in O(1) LIFO order) plus 512 fresh appends.
+    var j: i64 = 0
+    while j < 2560 {
+      let v = 10000 + j
+      let k = pool.put(Item { v: v, c: cp })
+      match pool.get(k) {
+        Option.Some(it) => {
+          if it.v != v {
+            return 6
+          }
+        }
+        Option.None() => { return 7 }
+      }
+      expected_sum = expected_sum + v
+      j = j + 1
+    }
+    if pool.len() != 4608 {
+      return 8
+    }
+    // Every stale key from the deleted slots must still fail lookup after slot reuse.
+    var s: i64 = 0
+    while s < stale.len() {
+      match pool.get(stale.at(s).*) {
+        Option.Some(_) => { return 9 }
+        Option.None() => {}
+      }
+      s = s + 1
+    }
+    // Surviving odd keys from the initial batch must still resolve to their original values.
+    var o: i64 = 1
+    while o < 4096 {
+      match pool.get(keys.at(o).*) {
+        Option.Some(it) => {
+          if it.v != o + 1 {
+            return 10
+          }
+        }
+        Option.None() => { return 11 }
+      }
+      o = o + 2
+    }
+  }
+  // Total inserted = 4096 + 2560 = 6656; every value must have dropped exactly once.
+  if cnt.drops != 6656 {
+    return 12
+  }
+  if cnt.sum != expected_sum {
+    return 13
+  }
+  return 0
+}
+"#;
+    run_dual_native(&dir, "pool_o1_freelist_churn", src, 0);
+}
