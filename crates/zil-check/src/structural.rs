@@ -250,7 +250,9 @@ pub(crate) fn check_linear_abandon_paths(module: &Module) -> Result<(), CheckErr
                             | InstructionKind::ScopeExit { .. }
                             | InstructionKind::RegisterDefer { .. }
                             | InstructionKind::UnsafeEnter
-                            | InstructionKind::UnsafeExit => {}
+                            | InstructionKind::UnsafeExit
+                            | InstructionKind::SyncEnter
+                            | InstructionKind::SyncExit => {}
                         }
                     }
                     // Clear locals overwritten by Call/IndirectCall/etc. terminators before
@@ -479,6 +481,8 @@ pub(crate) fn check_unsafe_raw_pointer_ops(module: &Module) -> Result<(), CheckE
                     | InstructionKind::StorageDead(_)
                     | InstructionKind::ScopeEnter(_)
                     | InstructionKind::ScopeExit { .. }
+                    | InstructionKind::SyncEnter
+                    | InstructionKind::SyncExit
                     | InstructionKind::RegisterDefer { .. } => {}
                 }
                 for acc in inst.kind.accesses() {

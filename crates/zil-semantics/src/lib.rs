@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::wildcard_enum_match_arm)]
 
+mod async_verify;
 mod borrow;
 mod loans;
 mod paths;
@@ -15,6 +16,9 @@ pub mod protocol;
 mod state;
 mod transfer;
 
+pub use async_verify::{
+    compute_stackless_suspend_summary, ty_contains_sync_only, verify_stackless_async_contracts,
+};
 pub use loans::{EXTERNAL, Liveness, Loan, LoanKind, LoanTable, effective_receiver_fields};
 pub use paths::{MovePaths, PathId, tracked_len};
 pub use protocol::{
@@ -745,6 +749,8 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
                             | InstructionKind::ScopeExit { .. }
                             | InstructionKind::UnsafeEnter
                             | InstructionKind::UnsafeExit
+                            | InstructionKind::SyncEnter
+                            | InstructionKind::SyncExit
                             | InstructionKind::RegisterDefer { .. } => {}
                         }
                     }
@@ -1420,6 +1426,8 @@ fn compute_receiver_field_summaries(
                     | InstructionKind::ScopeExit { .. }
                     | InstructionKind::UnsafeEnter
                     | InstructionKind::UnsafeExit
+                    | InstructionKind::SyncEnter
+                    | InstructionKind::SyncExit
                     | InstructionKind::RegisterDefer { .. } => {}
                 }
             }

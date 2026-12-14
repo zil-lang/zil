@@ -19,9 +19,11 @@ mod intrinsics_async;
 mod intrinsics_core;
 mod place_assign;
 mod runtime;
+mod stackless;
 mod tbaa;
 
 pub use runtime::prepare_verified_body_units;
+use stackless::*;
 use tbaa::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -131,6 +133,7 @@ pub struct PreparedBodyUnits<'a> {
     pub(crate) unit_fn_lists: Vec<Vec<usize>>,
     pub(crate) closure_fn_by_def: std::collections::HashMap<zil_ir::body::ClosureId, usize>,
     pub(crate) drop_fn_by_adt: std::collections::HashMap<zil_ir::body::AdtId, usize>,
+    pub(crate) stackless_suspends: Vec<bool>,
 }
 
 impl<'a> PreparedBodyUnits<'a> {
@@ -165,6 +168,8 @@ impl<'a> PreparedBodyUnits<'a> {
             is_windows: self.is_windows,
             internalize: self.single_exe,
             emit_cancel_clear: self.reach.uses_tasks,
+            stackless_suspends: &self.stackless_suspends,
+            closure_to_fn: &self.closure_fn_by_def,
             syms: &self.syms,
             static_syms: &self.static_syms,
         };
@@ -207,6 +212,11 @@ impl<'a> PreparedBodyUnits<'a> {
             && let Some((main_id, ref sym, res_ty)) = self.main_fn
         {
             refs.fns.push(main_id.index());
+            let main_is_stackless = self
+                .stackless_suspends
+                .get(main_id.index())
+                .copied()
+                .unwrap_or(false);
             let ret = llvm_ty(&module.tys, res_ty)?;
             let mut main_extra_defs = String::new();
             defs_buf.push_str(
@@ -218,8 +228,21 @@ impl<'a> PreparedBodyUnits<'a> {
                 let ok_llvm = llvm_ty(&module.tys, ok_ty)?;
                 let ret_storage = llvm_storage_ty(&module.tys, res_ty)?;
                 let _ = writeln!(defs_buf, "  %r_slot = alloca {ret_storage}");
-                let _ = writeln!(defs_buf, "  %r = call {ret} @{sym}()");
-                let _ = writeln!(defs_buf, "  store {ret} %r, ptr %r_slot");
+                if main_is_stackless {
+                    let _ = writeln!(defs_buf, "  %__mf = call ptr @__zil_frame_new_{sym}()");
+                    defs_buf.push_str("  br label %__zil_main_poll\n__zil_main_poll:\n");
+                    let _ = writeln!(
+                        defs_buf,
+                        "  %__mst = call i32 @__zil_frame_poll_{sym}(ptr %__mf, ptr %r_slot)"
+                    );
+                    defs_buf.push_str("  %__mpend = icmp ne i32 %__mst, 0\n");
+                    defs_buf.push_str("  br i1 %__mpend, label %__zil_main_poll, label %__zil_main_done\n__zil_main_done:\n");
+                    let _ = writeln!(defs_buf, "  call void @__zil_frame_drop_{sym}(ptr %__mf)");
+                    let _ = writeln!(defs_buf, "  %r = load {ret}, ptr %r_slot");
+                } else {
+                    let _ = writeln!(defs_buf, "  %r = call {ret} @{sym}()");
+                    let _ = writeln!(defs_buf, "  store {ret} %r, ptr %r_slot");
+                }
                 let _ = writeln!(defs_buf, "  %tag = extractvalue {ret} %r, 0");
                 defs_buf.push_str("  br i1 %tag, label %ok_bb, label %err_bb\n");
                 defs_buf.push_str("ok_bb:\n");
@@ -271,6 +294,10 @@ impl<'a> PreparedBodyUnits<'a> {
                         body: &empty_body,
                         is_windows: self.is_windows,
                         emit_cancel_clear: false,
+                        is_stackless_frame: false,
+                        stackless_suspends: &self.stackless_suspends,
+                        closure_to_fn: &self.closure_fn_by_def,
+                        cur_resume_state: None,
                         syms: &self.syms,
                         static_syms: &self.static_syms,
                         refs: &mut refs,
@@ -284,33 +311,61 @@ impl<'a> PreparedBodyUnits<'a> {
                 }
                 defs_buf.push_str("  ret i32 1\n");
             } else if ret == "void" {
-                let _ = writeln!(defs_buf, "  call void @{sym}()");
+                if main_is_stackless {
+                    let _ = writeln!(defs_buf, "  %__mf = call ptr @__zil_frame_new_{sym}()");
+                    defs_buf.push_str("  br label %__zil_main_poll\n__zil_main_poll:\n");
+                    let _ = writeln!(
+                        defs_buf,
+                        "  %__mst = call i32 @__zil_frame_poll_{sym}(ptr %__mf, ptr null)"
+                    );
+                    defs_buf.push_str("  %__mpend = icmp ne i32 %__mst, 0\n");
+                    defs_buf.push_str("  br i1 %__mpend, label %__zil_main_poll, label %__zil_main_done\n__zil_main_done:\n");
+                    let _ = writeln!(defs_buf, "  call void @__zil_frame_drop_{sym}(ptr %__mf)");
+                } else {
+                    let _ = writeln!(defs_buf, "  call void @{sym}()");
+                }
                 defs_buf.push_str("  ret i32 0\n");
-            } else if ret == "i32" {
-                let _ = writeln!(defs_buf, "  %r = call i32 @{sym}()");
-                if self.custom_entry {
-                    defs_buf.push_str("  %ext = sext i32 %r to i64\n");
-                    defs_buf
-                        .push_str("  call i32 (ptr, ...) @printf(ptr @__zil_fmt_i64, i64 %ext)\n");
-                    defs_buf.push_str("  ret i32 0\n");
-                } else {
-                    defs_buf.push_str("  ret i32 %r\n");
-                }
-            } else if ret == "i64" {
-                let _ = writeln!(defs_buf, "  %r = call i64 @{sym}()");
-                if self.custom_entry {
-                    defs_buf
-                        .push_str("  call i32 (ptr, ...) @printf(ptr @__zil_fmt_i64, i64 %r)\n");
-                    defs_buf.push_str("  ret i32 0\n");
-                } else {
-                    defs_buf.push_str("  %t = trunc i64 %r to i32\n  ret i32 %t\n");
-                }
-            } else if ret == "i1" {
-                let _ = writeln!(defs_buf, "  %r = call i1 @{sym}()");
-                defs_buf.push_str("  %t = zext i1 %r to i32\n  ret i32 %t\n");
             } else {
-                let _ = writeln!(defs_buf, "  %r = call {ret} @{sym}()");
-                defs_buf.push_str("  ret i32 0\n");
+                if main_is_stackless {
+                    let ret_storage = llvm_storage_ty(&module.tys, res_ty)?;
+                    let _ = writeln!(defs_buf, "  %__mret_slot = alloca {ret_storage}");
+                    let _ = writeln!(defs_buf, "  %__mf = call ptr @__zil_frame_new_{sym}()");
+                    defs_buf.push_str("  br label %__zil_main_poll\n__zil_main_poll:\n");
+                    let _ = writeln!(
+                        defs_buf,
+                        "  %__mst = call i32 @__zil_frame_poll_{sym}(ptr %__mf, ptr %__mret_slot)"
+                    );
+                    defs_buf.push_str("  %__mpend = icmp ne i32 %__mst, 0\n");
+                    defs_buf.push_str("  br i1 %__mpend, label %__zil_main_poll, label %__zil_main_done\n__zil_main_done:\n");
+                    let _ = writeln!(defs_buf, "  call void @__zil_frame_drop_{sym}(ptr %__mf)");
+                    let _ = writeln!(defs_buf, "  %r = load {ret}, ptr %__mret_slot");
+                } else {
+                    let _ = writeln!(defs_buf, "  %r = call {ret} @{sym}()");
+                }
+                if ret == "i32" {
+                    if self.custom_entry {
+                        defs_buf.push_str("  %ext = sext i32 %r to i64\n");
+                        defs_buf.push_str(
+                            "  call i32 (ptr, ...) @printf(ptr @__zil_fmt_i64, i64 %ext)\n",
+                        );
+                        defs_buf.push_str("  ret i32 0\n");
+                    } else {
+                        defs_buf.push_str("  ret i32 %r\n");
+                    }
+                } else if ret == "i64" {
+                    if self.custom_entry {
+                        defs_buf.push_str(
+                            "  call i32 (ptr, ...) @printf(ptr @__zil_fmt_i64, i64 %r)\n",
+                        );
+                        defs_buf.push_str("  ret i32 0\n");
+                    } else {
+                        defs_buf.push_str("  %t = trunc i64 %r to i32\n  ret i32 %t\n");
+                    }
+                } else if ret == "i1" {
+                    defs_buf.push_str("  %t = zext i1 %r to i32\n  ret i32 %t\n");
+                } else {
+                    defs_buf.push_str("  ret i32 0\n");
+                }
             }
             defs_buf.push_str("}\n");
             if !main_extra_defs.is_empty() {
@@ -358,7 +413,21 @@ impl<'a> PreparedBodyUnits<'a> {
             let mut wrote_decl = false;
             for &idx in &refs.fns {
                 if self.reach.fns[idx] && self.unit_of_fn[idx] != unit_idx {
-                    emit_function_decl(module, &module.functions[idx], &self.syms[idx], &mut out)?;
+                    if self.stackless_suspends.get(idx).copied().unwrap_or(false) {
+                        emit_stackless_function_decls(
+                            module,
+                            &module.functions[idx],
+                            &self.syms[idx],
+                            &mut out,
+                        )?;
+                    } else {
+                        emit_function_decl(
+                            module,
+                            &module.functions[idx],
+                            &self.syms[idx],
+                            &mut out,
+                        )?;
+                    }
                     wrote_decl = true;
                 }
             }
@@ -710,6 +779,10 @@ struct FnEmitter<'a> {
     body: &'a Body,
     is_windows: bool,
     emit_cancel_clear: bool,
+    is_stackless_frame: bool,
+    stackless_suspends: &'a [bool],
+    closure_to_fn: &'a std::collections::HashMap<zil_ir::body::ClosureId, usize>,
+    cur_resume_state: Option<u32>,
     syms: &'a [String],
     static_syms: &'a [String],
     refs: &'a mut UnitRefs,
@@ -751,6 +824,8 @@ struct FnEmitConfig<'a> {
     is_windows: bool,
     internalize: bool,
     emit_cancel_clear: bool,
+    stackless_suspends: &'a [bool],
+    closure_to_fn: &'a std::collections::HashMap<zil_ir::body::ClosureId, usize>,
     syms: &'a [String],
     static_syms: &'a [String],
 }
@@ -763,6 +838,14 @@ fn emit_function(
     refs: &mut UnitRefs,
     out: &mut String,
 ) -> Result<(), BodyEmitError> {
+    if cfg
+        .stackless_suspends
+        .get(fn_id.index())
+        .copied()
+        .unwrap_or(false)
+    {
+        return emit_stackless_function(module, fn_id, func, cfg, refs, out);
+    }
     let sym = &cfg.syms[fn_id.index()];
     let is_windows = cfg.is_windows;
     let internalize = cfg.internalize;
@@ -810,6 +893,10 @@ fn emit_function(
             body: &func.body,
             is_windows,
             emit_cancel_clear,
+            is_stackless_frame: false,
+            stackless_suspends: cfg.stackless_suspends,
+            closure_to_fn: cfg.closure_to_fn,
+            cur_resume_state: None,
             syms: cfg.syms,
             static_syms: cfg.static_syms,
             refs,
@@ -876,6 +963,10 @@ fn emit_dyn_vtables(
                 body: &empty_body,
                 is_windows: cfg.is_windows,
                 emit_cancel_clear: false,
+                is_stackless_frame: false,
+                stackless_suspends: cfg.stackless_suspends,
+                closure_to_fn: cfg.closure_to_fn,
+                cur_resume_state: None,
                 syms: cfg.syms,
                 static_syms: cfg.static_syms,
                 refs,
@@ -989,6 +1080,10 @@ fn emit_slot_dtors(
                 body: &empty_body,
                 is_windows: cfg.is_windows,
                 emit_cancel_clear: false,
+                is_stackless_frame: false,
+                stackless_suspends: cfg.stackless_suspends,
+                closure_to_fn: cfg.closure_to_fn,
+                cur_resume_state: None,
                 syms: cfg.syms,
                 static_syms: cfg.static_syms,
                 refs,
@@ -1222,6 +1317,8 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                         | InstructionKind::ScopeExit { .. }
                         | InstructionKind::UnsafeEnter
                         | InstructionKind::UnsafeExit
+                        | InstructionKind::SyncEnter
+                        | InstructionKind::SyncExit
                         | InstructionKind::RegisterDefer { .. } => {}
                     }
                 }
@@ -1309,6 +1406,7 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                             | IntrinsicOp::CellGet
                             | IntrinsicOp::CellSet
                             | IntrinsicOp::CellReplace
+                            | IntrinsicOp::YieldNow
                             | IntrinsicOp::StoreNew
                             | IntrinsicOp::StoreReserve
                             | IntrinsicOp::StorePush

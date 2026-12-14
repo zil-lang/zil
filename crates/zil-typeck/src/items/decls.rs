@@ -1252,7 +1252,11 @@ pub(super) fn resolve_with_contract(
     if let Some(contract) = with_contract {
         for item in &contract.items {
             match item {
-                ast::ContractItem::Sync(_) => {}
+                ast::ContractItem::Sync(_) => {
+                    if !state_contracts.contains(&StateContractClause::SyncOnly) {
+                        state_contracts.push(StateContractClause::SyncOnly);
+                    }
+                }
                 ast::ContractItem::Access(access) => match &access.scope {
                     ast::AccessTarget::SelfReceiver => {
                         saw_self_contract = true;

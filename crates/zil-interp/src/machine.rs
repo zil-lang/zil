@@ -279,6 +279,7 @@ fn intrinsic_name(op: IntrinsicOp) -> &'static str {
         IntrinsicOp::CellGet => "intrinsic CellGet",
         IntrinsicOp::CellSet => "intrinsic CellSet",
         IntrinsicOp::CellReplace => "intrinsic CellReplace",
+        IntrinsicOp::YieldNow => "intrinsic YieldNow",
     }
 }
 
@@ -821,7 +822,9 @@ impl<'m> Machine<'m> {
             InstructionKind::ScopeEnter(_)
             | InstructionKind::ScopeExit { .. }
             | InstructionKind::UnsafeEnter
-            | InstructionKind::UnsafeExit => Ok(()),
+            | InstructionKind::UnsafeExit
+            | InstructionKind::SyncEnter
+            | InstructionKind::SyncExit => Ok(()),
             InstructionKind::RegisterDefer { .. } => {
                 Err(self.unsupported("deferred closure registration"))
             }

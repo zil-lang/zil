@@ -1594,6 +1594,7 @@ pub(super) fn rewrite_loop_continues_with_reset(e: &mut Expr, arena: LocalId, un
         | ExprKind::AddrOf { place: inner, .. }
         | ExprKind::PtrCast { operand: inner }
         | ExprKind::UnsafeBlock(inner)
+        | ExprKind::SyncBlock(inner)
         | ExprKind::Len(inner)
         | ExprKind::Give(inner)
         | ExprKind::Describe(inner)
@@ -1715,6 +1716,7 @@ pub(super) fn contains_break(e: &Expr) -> bool {
             | ExprKind::AddrOf { place: inner, .. }
             | ExprKind::PtrCast { operand: inner }
             | ExprKind::UnsafeBlock(inner)
+            | ExprKind::SyncBlock(inner)
             | ExprKind::Len(inner)
             | ExprKind::Give(inner)
             | ExprKind::Describe(inner)

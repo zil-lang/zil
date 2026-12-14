@@ -245,6 +245,10 @@ pub enum InstructionKind {
     UnsafeEnter,
     /// Exit an `unsafe` lexical block.
     UnsafeExit,
+    /// Enter a `sync { ... }` non-suspending lexical block (`zil_async.md §3.2`).
+    SyncEnter,
+    /// Exit a `sync { ... }` non-suspending lexical block.
+    SyncExit,
     /// Register a deferred closure on `scope`; the operand is moved.
     RegisterDefer {
         scope: ScopeId,
@@ -375,6 +379,8 @@ pub enum IntrinsicOp {
     CellSet,
     /// Replace the value inside `&Cell<T>`, returning the previous value.
     CellReplace,
+    /// Stackless cooperative yield point (`yield_now() -> ()`, `zil_async.md §3.1, §10.1`).
+    YieldNow,
 }
 
 /// Explicit atomic memory ordering (`MemoryOrder`).
@@ -801,6 +807,8 @@ pub enum StateContractClause {
         write: bool,
         place: bool,
     },
+    /// `with sync` non-suspending function contract (`zil_async.md §3.2`).
+    SyncOnly,
 }
 
 /// One receiver field access entry in an inferred or declared field-level summary.

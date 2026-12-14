@@ -1602,6 +1602,7 @@ impl<'a> FnEmitter<'a> {
                 Ok(())
             }
             op @ (IntrinsicOp::TaskYield
+            | IntrinsicOp::YieldNow
             | IntrinsicOp::TaskCreate
             | IntrinsicOp::TaskStart
             | IntrinsicOp::TaskValid

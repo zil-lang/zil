@@ -372,7 +372,8 @@ impl<'a> ProtocolVerifier<'a> {
                 StateContractClause::ReceiverFieldsBounded
                 | StateContractClause::ReceiverFieldAccess { .. }
                 | StateContractClause::ExportedReceiverWhole
-                | StateContractClause::ScopeAccess { .. } => {}
+                | StateContractClause::ScopeAccess { .. }
+                | StateContractClause::SyncOnly => {}
             }
         }
         if has_poll_post && !is_poll_ty(tys, func.sig.result) {
@@ -694,6 +695,8 @@ impl<'a> ProtocolVerifier<'a> {
             | InstructionKind::ScopeExit { .. }
             | InstructionKind::UnsafeEnter
             | InstructionKind::UnsafeExit
+            | InstructionKind::SyncEnter
+            | InstructionKind::SyncExit
             | InstructionKind::RegisterDefer { .. } => {}
             InstructionKind::Assign { dest, value } => {
                 self.step_assign(st, dest, value);
@@ -982,7 +985,8 @@ impl<'a> ProtocolVerifier<'a> {
                 StateContractClause::ReceiverFieldsBounded
                 | StateContractClause::ReceiverFieldAccess { .. }
                 | StateContractClause::ExportedReceiverWhole
-                | StateContractClause::ScopeAccess { .. } => {}
+                | StateContractClause::ScopeAccess { .. }
+                | StateContractClause::SyncOnly => {}
             }
         }
         // Verify declared exported projection-invalidation upper bound (`actual ⊆ upper`).

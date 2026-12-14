@@ -1853,4 +1853,94 @@ entry:
         zil_llvm_api::validate_module(&module)
             .expect("noalias direct call + TBAA must pass zil-llvm-api preflight");
     }
+
+    #[test]
+    fn stackless_frame_and_trampoline_pass_structured_builder_and_preflight() {
+        let ir = r#"; ZIL Verified Body IR -> LLVM 23 IR
+target triple = "x86_64-unknown-linux-gnu"
+
+declare ptr @calloc(i64, i64) nobuiltin
+declare void @free(ptr) nobuiltin
+declare void @abort() noreturn
+@zil_process_argc = global i32 0
+@zil_process_argv = global ptr null
+
+define internal ptr @__zil_frame_new___zil_fn_main() {
+entry:
+  %sz_ptr = getelementptr { i32, ptr, ptr, i32 }, ptr null, i32 1
+  %sz = ptrtoint ptr %sz_ptr to i64
+  %frame = call ptr @calloc(i64 1, i64 %sz)
+  %oom = icmp eq ptr %frame, null
+  br i1 %oom, label %oom_bb, label %init_bb
+oom_bb:
+  call void @abort()
+  unreachable
+init_bb:
+  %st_p = getelementptr inbounds { i32, ptr, ptr, i32 }, ptr %frame, i32 0, i32 0
+  store i32 0, ptr %st_p
+  %ch_p = getelementptr inbounds { i32, ptr, ptr, i32 }, ptr %frame, i32 0, i32 1
+  store ptr null, ptr %ch_p
+  ret ptr %frame
+}
+
+define internal void @__zil_frame_drop___zil_fn_main(ptr %__frame) {
+entry:
+  %is_null = icmp eq ptr %__frame, null
+  br i1 %is_null, label %done, label %do_free
+do_free:
+  call void @free(ptr %__frame)
+  br label %done
+done:
+  ret void
+}
+
+define internal i32 @__zil_frame_poll___zil_fn_main(ptr %__frame, ptr %__out_ret) {
+entry:
+  %__st_ptr = getelementptr inbounds { i32, ptr, ptr, i32 }, ptr %__frame, i32 0, i32 0
+  %__ch_ptr = getelementptr inbounds { i32, ptr, ptr, i32 }, ptr %__frame, i32 0, i32 1
+  %l0 = getelementptr inbounds { i32, ptr, ptr, i32 }, ptr %__frame, i32 0, i32 3
+  %__st = load i32, ptr %__st_ptr
+  switch i32 %__st, label %__zil_bad_state [
+    i32 0, label %bb0
+    i32 1, label %__zil_resume_1
+  ]
+bb0:
+  store i32 42, ptr %l0
+  store i32 1, ptr %__st_ptr
+  ret i32 1
+__zil_resume_1:
+  br label %bb1
+bb1:
+  %v = load i32, ptr %l0
+  store i32 %v, ptr %__out_ret
+  store i32 -1, ptr %__st_ptr
+  ret i32 0
+__zil_bad_state:
+  call void @abort()
+  unreachable
+}
+
+define i32 @main(i32 %argc, ptr %argv) {
+entry:
+  store i32 %argc, ptr @zil_process_argc
+  store ptr %argv, ptr @zil_process_argv
+  %__mret_slot = alloca i32
+  %__mf = call ptr @__zil_frame_new___zil_fn_main()
+  br label %__zil_main_poll
+__zil_main_poll:
+  %__mst = call i32 @__zil_frame_poll___zil_fn_main(ptr %__mf, ptr %__mret_slot)
+  %__mpend = icmp ne i32 %__mst, 0
+  br i1 %__mpend, label %__zil_main_poll, label %__zil_main_done
+__zil_main_done:
+  call void @__zil_frame_drop___zil_fn_main(ptr %__mf)
+  %r = load i32, ptr %__mret_slot
+  ret i32 %r
+}
+"#;
+        let triple = "x86_64-unknown-linux-gnu";
+        let module = build_structured_module(ir, triple, "stackless-frame-preflight")
+            .expect("stackless frame IR must parse into structured LLVM API model");
+        zil_llvm_api::validate_module(&module)
+            .expect("stackless frame + root trampoline must pass zil-llvm-api preflight");
+    }
 }

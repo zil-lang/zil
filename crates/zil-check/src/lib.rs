@@ -79,6 +79,12 @@ pub fn check_module(
             ),
         });
     }
+    if let Err((function, reason)) = zil_semantics::verify_stackless_async_contracts(&module) {
+        return Err(CheckError {
+            function,
+            kind: CheckErrorKind::CertificateShape(reason),
+        });
+    }
     let sigs = Sigs {
         functions: &fn_sigs,
         foreigns: &module.foreigns,

@@ -779,6 +779,7 @@ impl Finalizer<'_, '_> {
             | ExprKind::AddrOf { place: inner, .. }
             | ExprKind::PtrCast { operand: inner }
             | ExprKind::UnsafeBlock(inner)
+            | ExprKind::SyncBlock(inner)
             | ExprKind::Len(inner)
             | ExprKind::Give(inner)
             | ExprKind::Describe(inner)
@@ -1038,6 +1039,7 @@ pub(super) fn expr_contains_suspend(e: &Expr) -> bool {
         | ExprKind::AddrOf { place: base, .. }
         | ExprKind::PtrCast { operand: base }
         | ExprKind::UnsafeBlock(base)
+        | ExprKind::SyncBlock(base)
         | ExprKind::Describe(base)
         | ExprKind::Unary { operand: base, .. }
         | ExprKind::Convert { operand: base }
@@ -1183,6 +1185,7 @@ pub(super) fn unwrap_local_ref(e: &Expr) -> Option<LocalId> {
         | ExprKind::PtrCast { .. }
         | ExprKind::PtrAdd { .. }
         | ExprKind::UnsafeBlock(_)
+        | ExprKind::SyncBlock(_)
         | ExprKind::SliceBorrow { .. }
         | ExprKind::Len(_)
         | ExprKind::Describe(_)
@@ -1266,6 +1269,7 @@ pub(super) fn unwrap_local_or_borrow_ref(e: &Expr) -> Option<LocalId> {
         | ExprKind::PtrCast { .. }
         | ExprKind::PtrAdd { .. }
         | ExprKind::UnsafeBlock(_)
+        | ExprKind::SyncBlock(_)
         | ExprKind::SliceBorrow { .. }
         | ExprKind::Len(_)
         | ExprKind::Describe(_)
@@ -1362,6 +1366,7 @@ pub(super) fn expr_any(e: &Expr, pred: &mut impl FnMut(&Expr) -> bool) -> bool {
         | ExprKind::AddrOf { place: base, .. }
         | ExprKind::PtrCast { operand: base }
         | ExprKind::UnsafeBlock(base)
+        | ExprKind::SyncBlock(base)
         | ExprKind::Describe(base)
         | ExprKind::Unary { operand: base, .. }
         | ExprKind::Convert { operand: base }
@@ -1514,6 +1519,7 @@ pub(super) fn propagate_tainted_locals(
                 }
             }
             ExprKind::UnsafeBlock(inner)
+            | ExprKind::SyncBlock(inner)
             | ExprKind::ScopeMerge { body: inner, .. }
             | ExprKind::ForClose { body: inner, .. } => walk(inner, tainted, may_suspend),
             ExprKind::Assign { place, value, .. } | ExprKind::Replace { place, value } => {
@@ -1690,6 +1696,7 @@ pub(super) fn local_is_called(e: &Expr, target: LocalId) -> bool {
         | ExprKind::PtrCast { .. }
         | ExprKind::PtrAdd { .. }
         | ExprKind::UnsafeBlock(_)
+        | ExprKind::SyncBlock(_)
         | ExprKind::SliceBorrow { .. }
         | ExprKind::Len(_)
         | ExprKind::Describe(_)
@@ -1760,6 +1767,7 @@ pub(super) fn unwrap_capture_ref(e: &Expr) -> Option<u32> {
         | ExprKind::PtrCast { .. }
         | ExprKind::PtrAdd { .. }
         | ExprKind::UnsafeBlock(_)
+        | ExprKind::SyncBlock(_)
         | ExprKind::SliceBorrow { .. }
         | ExprKind::Len(_)
         | ExprKind::Describe(_)
@@ -1914,6 +1922,7 @@ pub(super) fn value_is_consumed(
             | ExprKind::ScopeMerge { body: inner, .. }
             | ExprKind::ForClose { body: inner, .. }
             | ExprKind::UnsafeBlock(inner)
+            | ExprKind::SyncBlock(inner)
             | ExprKind::CtEval(inner)
             | ExprKind::Try(inner)
             | ExprKind::Give(inner)
@@ -2029,7 +2038,7 @@ pub(super) fn expr_suspends(
 ) -> bool {
     match &e.kind {
         ExprKind::Intrinsic { op, args } => {
-            *op == IntrinsicOp::TaskYield
+            matches!(*op, IntrinsicOp::TaskYield | IntrinsicOp::YieldNow)
                 || args
                     .iter()
                     .any(|a| expr_suspends(a, items, types, fn_susp, cl_susp))
@@ -2107,6 +2116,7 @@ pub(super) fn expr_suspends(
         | ExprKind::AddrOf { place: x, .. }
         | ExprKind::PtrCast { operand: x }
         | ExprKind::UnsafeBlock(x)
+        | ExprKind::SyncBlock(x)
         | ExprKind::Len(x)
         | ExprKind::Give(x)
         | ExprKind::Describe(x)
@@ -2388,6 +2398,7 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
             | ExprKind::AddrOf { place: x, .. }
             | ExprKind::PtrCast { operand: x }
             | ExprKind::UnsafeBlock(x)
+            | ExprKind::SyncBlock(x)
             | ExprKind::Len(x)
             | ExprKind::Give(x)
             | ExprKind::Describe(x)
@@ -2510,6 +2521,7 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
                 }
             }
             ExprKind::UnsafeBlock(x)
+            | ExprKind::SyncBlock(x)
             | ExprKind::ScopeMerge { body: x, .. }
             | ExprKind::ForClose { body: x, .. } => {
                 walk_for_defers(x, items, types, fn_susp, cl_susp, diags)

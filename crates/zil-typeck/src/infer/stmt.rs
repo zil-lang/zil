@@ -1031,6 +1031,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 | ExprKind::PtrCast { .. }
                 | ExprKind::PtrAdd { .. }
                 | ExprKind::UnsafeBlock(_)
+                | ExprKind::SyncBlock(_)
                 | ExprKind::SliceBorrow { .. }
                 | ExprKind::Len(_)
                 | ExprKind::Give(_)

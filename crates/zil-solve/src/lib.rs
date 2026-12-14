@@ -129,6 +129,20 @@ pub fn solve_module_with_prebuilt_and_cache(
             },
         }]);
     }
+    if let Err((function, reason)) = zil_semantics::verify_stackless_async_contracts(module) {
+        return Err(vec![SolveError::Violation {
+            function,
+            violation: Violation {
+                at: OpLocation {
+                    block: BlockId(0),
+                    instruction: None,
+                },
+                kind: zil_semantics::ViolationKind::Constraint(
+                    zil_ir::body::ConstraintError::Operator { reason },
+                ),
+            },
+        }]);
+    }
     let sigs = Sigs {
         functions: &fn_sigs,
         foreigns: &module.foreigns,

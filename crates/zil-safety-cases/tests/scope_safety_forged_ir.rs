@@ -1351,3 +1351,125 @@ fn main() -> i32 {
         "expected scope contract violation error, got: {msg}"
     );
 }
+
+#[test]
+fn forged_with_sync_contract_on_suspending_fn_is_rejected_by_checker() {
+    let src = r#"
+fn worker() -> i64 {
+    yield_now()
+    return 7
+}
+
+fn main() -> i32 {
+    return i32(worker())
+}
+"#;
+    let mut lowered = zil_typeck::lower_source("forged_with_sync.zil", src).expect("lowers");
+    let cert = solve_module(&lowered.module, SolveBudget { steps: 300_000 })
+        .expect("unconstrained worker solves");
+    let mut patched = false;
+    for f in &mut lowered.module.functions {
+        if f.name.contains("worker") {
+            f.sig.state_contracts.push(StateContractClause::SyncOnly);
+            patched = true;
+        }
+    }
+    assert!(patched, "expected worker function in lowered module");
+    let err = check_module(lowered.module, &cert, CheckBudget { steps: 300_000 })
+        .expect_err("zil-check must reject forged `with sync` on suspending function");
+    let msg = format!("{err:?}");
+    assert!(
+        msg.contains("with sync"),
+        "expected `with sync` violation error, got: {msg}"
+    );
+}
+
+#[test]
+fn forged_yield_now_inside_sync_block_is_rejected_by_checker() {
+    let src = r#"
+fn worker() -> i64 {
+    yield_now()
+    return 11
+}
+
+fn main() -> i32 {
+    return i32(worker())
+}
+"#;
+    let mut lowered = zil_typeck::lower_source("forged_sync_block.zil", src).expect("lowers");
+    let cert = solve_module(&lowered.module, SolveBudget { steps: 300_000 }).expect("solves");
+    let mut patched = false;
+    for f in &mut lowered.module.functions {
+        if f.name.contains("worker") {
+            // Wrap the block containing YieldNow with SyncEnter before and SyncExit on its target.
+            let mut yield_target = None;
+            for blk in &mut f.body.blocks {
+                if let Terminator::Call {
+                    callee: Callee::Intrinsic(IntrinsicOp::YieldNow),
+                    target,
+                    ..
+                } = blk.terminator
+                {
+                    blk.instructions.insert(
+                        0,
+                        Instruction {
+                            kind: InstructionKind::SyncEnter,
+                            span: zil_base::Span::default(),
+                        },
+                    );
+                    yield_target = Some(target);
+                    patched = true;
+                    break;
+                }
+            }
+            if let Some(tgt) = yield_target {
+                f.body.blocks[tgt.index()].instructions.insert(
+                    0,
+                    Instruction {
+                        kind: InstructionKind::SyncExit,
+                        span: zil_base::Span::default(),
+                    },
+                );
+            }
+        }
+    }
+    assert!(patched, "expected YieldNow block in worker");
+    let err = check_module(lowered.module, &cert, CheckBudget { steps: 300_000 })
+        .expect_err("zil-check must reject forged YieldNow inside SyncEnter/SyncExit");
+    let msg = format!("{err:?}");
+    assert!(
+        msg.contains("sync"),
+        "expected sync block violation error, got: {msg}"
+    );
+}
+
+#[test]
+fn forged_unclosed_sync_enter_at_return_is_rejected_by_checker() {
+    let src = r#"
+fn main() -> i32 {
+    let x: i32 = sync { 42 }
+    return x
+}
+"#;
+    let mut lowered = zil_typeck::lower_source("forged_unclosed_sync.zil", src).expect("lowers");
+    let cert = solve_module(&lowered.module, SolveBudget { steps: 300_000 }).expect("solves");
+    let mut stripped = false;
+    for f in &mut lowered.module.functions {
+        for blk in &mut f.body.blocks {
+            let before = blk.instructions.len();
+            blk.instructions
+                .retain(|i| !matches!(i.kind, InstructionKind::SyncExit));
+            if blk.instructions.len() < before {
+                stripped = true;
+            }
+        }
+    }
+    assert!(stripped, "expected SyncExit in lowered module");
+    let err = check_module(lowered.module, &cert, CheckBudget { steps: 300_000 })
+        .expect_err("zil-check must reject unclosed SyncEnter at return");
+    let msg = format!("{err:?}");
+    assert!(
+        msg.contains("sync"),
+        "expected unclosed sync violation error, got: {msg}"
+    );
+}

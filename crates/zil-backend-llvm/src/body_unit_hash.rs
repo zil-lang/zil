@@ -171,6 +171,13 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
             let func = &self.plan.module.functions[idx];
             self.hash_fn_sig(&func.sig);
             self.tag(&[u8::from(func.body.closure.is_some())]);
+            self.tag(&[u8::from(
+                self.plan
+                    .stackless_suspends
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(false),
+            )]);
         } else {
             self.u32(fid.0);
         }
@@ -920,6 +927,8 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
                 }
                 InstructionKind::UnsafeEnter => self.tag(b"UE"),
                 InstructionKind::UnsafeExit => self.tag(b"UX"),
+                InstructionKind::SyncEnter => self.tag(b"YE"),
+                InstructionKind::SyncExit => self.tag(b"YX"),
                 InstructionKind::ScopeExit { scope, exit } => {
                     self.tag(b"SX");
                     self.u32(scope.0);
@@ -1165,6 +1174,7 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
             IntrinsicOp::CellGet => self.tag(&[64]),
             IntrinsicOp::CellSet => self.tag(&[65]),
             IntrinsicOp::CellReplace => self.tag(&[66]),
+            IntrinsicOp::YieldNow => self.tag(&[67]),
         }
     }
 

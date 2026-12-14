@@ -354,7 +354,8 @@ impl ProtocolVerifier<'_> {
                             | StateContractClause::ReceiverFieldsBounded
                             | StateContractClause::ReceiverFieldAccess { .. }
                             | StateContractClause::ExportedReceiverWhole
-                            | StateContractClause::ScopeAccess { .. } => {}
+                            | StateContractClause::ScopeAccess { .. }
+                            | StateContractClause::SyncOnly => {}
                             StateContractClause::Invalidates { param, path } => {
                                 callee_invalidated_targets.push((param as usize, path));
                                 if let Some(Operand::Copy(p) | Operand::Move(p)) =
@@ -1255,7 +1256,8 @@ impl ProtocolVerifier<'_> {
                     | StateContractClause::ReceiverFieldsBounded
                     | StateContractClause::ReceiverFieldAccess { .. }
                     | StateContractClause::ExportedReceiverWhole
-                    | StateContractClause::ScopeAccess { .. } => {}
+                    | StateContractClause::ScopeAccess { .. }
+                    | StateContractClause::SyncOnly => {}
                 }
             }
             // 2. Apply postconditions & projection-scoped invalidation upper bounds.
@@ -1273,7 +1275,8 @@ impl ProtocolVerifier<'_> {
                     | StateContractClause::ReceiverFieldsBounded
                     | StateContractClause::ReceiverFieldAccess { .. }
                     | StateContractClause::ExportedReceiverWhole
-                    | StateContractClause::ScopeAccess { .. } => {}
+                    | StateContractClause::ScopeAccess { .. }
+                    | StateContractClause::SyncOnly => {}
                     StateContractClause::Invalidates { param, path } => {
                         callee_invalidated_targets.push((param as usize, path));
                         if let Some(Operand::Copy(p) | Operand::Move(p)) = args.get(param as usize)
