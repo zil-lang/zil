@@ -17,14 +17,14 @@ mod state;
 mod transfer;
 
 pub use async_verify::{
-    compute_stackless_suspend_summary, ty_contains_sync_only, verify_stackless_async_contracts,
+    compute_stackless_suspend_summary, is_stackless_suspend_intrinsic, ty_contains_sync_only,
+    verify_stackless_async_contracts,
 };
 pub use loans::{EXTERNAL, Liveness, Loan, LoanKind, LoanTable, effective_receiver_fields};
 pub use paths::{MovePaths, PathId, tracked_len};
 pub use protocol::{
-    HandleProtocolSlot, ProtoHandleInfo, StoreProtocolSummary, TASK_OR_ASYNC_REG_POLL_CLOSE_STATES,
-    proto_handle_info, store_element_proto_info, task_or_async_reg_request_close_next,
-    task_poll_next,
+    HandleProtocolSlot, ProtoHandleInfo, StoreProtocolSummary, proto_handle_info,
+    store_element_proto_info,
 };
 pub use state::{BitSet, Carries, InitState, MustFacts, State};
 pub use transfer::{Kernel, Successor, Violation, ViolationKind};
@@ -303,11 +303,10 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
                     }
                     Callee::Closure { .. }
                     | Callee::Intrinsic(
-                        IntrinsicOp::ThreadScope
-                        | IntrinsicOp::ScopedCallback
-                        | IntrinsicOp::TaskCreate
-                        | IntrinsicOp::TaskStart
-                        | IntrinsicOp::AsyncRegistrationStart,
+                        IntrinsicOp::ScopedCallback
+                        | IntrinsicOp::GoSpawn
+                        | IntrinsicOp::SelectRace
+                        | IntrinsicOp::AsyncBlocking,
                     ) => has_closure_consumer = true,
                     Callee::Direct(_)
                     | Callee::Indirect(_)
@@ -1034,25 +1033,16 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
                                         mark_op(a0, &mut mut_param, &mut mut_cap);
                                     }
                                 }
-                                Callee::Intrinsic(IntrinsicOp::ThreadScope) => {
-                                    if let Some(Operand::Copy(p) | Operand::Move(p)) = args.get(2) {
+                                Callee::Intrinsic(IntrinsicOp::GoSpawn) => {
+                                    if let Some(Operand::Copy(p) | Operand::Move(p)) = args.get(1) {
                                         let _ = mark_closure_caps(p, &mut mut_param, &mut mut_cap);
                                     }
-                                    if let Some(cell) = args.get(1) {
-                                        let cx = body.cx(&module.tys);
-                                        let cell_has_desc = match cell {
-                                            Operand::Copy(p) | Operand::Move(p) => {
-                                                zil_ir::body::type_place(p, &cx).map_or(true, |t| {
-                                                    ty_holds_store_or_bytes_desc(
-                                                        &module.tys,
-                                                        t.ty(),
-                                                    )
-                                                })
-                                            }
-                                            Operand::Const(_) | Operand::Pooled(_) => false,
-                                        };
-                                        if cell_has_desc {
-                                            mark_op(cell, &mut mut_param, &mut mut_cap);
+                                }
+                                Callee::Intrinsic(IntrinsicOp::SelectRace) => {
+                                    for a in args {
+                                        if let Operand::Copy(p) | Operand::Move(p) = a {
+                                            let _ =
+                                                mark_closure_caps(p, &mut mut_param, &mut mut_cap);
                                         }
                                     }
                                 }
@@ -1195,9 +1185,7 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
                                         mark_op(a0, &mut addr_store_param, &mut addr_store_cap);
                                     }
                                 }
-                                Callee::Intrinsic(
-                                    IntrinsicOp::ThreadScope | IntrinsicOp::ScopedCallback,
-                                )
+                                Callee::Intrinsic(IntrinsicOp::ScopedCallback)
                                 | Callee::Indirect(_)
                                 | Callee::DynSlot { .. }
                                 | Callee::Foreign(_) => {

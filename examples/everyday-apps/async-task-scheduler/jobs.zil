@@ -220,7 +220,7 @@ pub fn build_default_sinks() -> Vec<OwnedDyn<dyn EventSink>>!SchedulerError {
 // deterministic `defer` unwind on cancellation.
 fn run_work_step(acc: i32~, step: i32, weight: i32) {
     acc.* += (step + 1) * weight
-    task_yield()
+    yield_now()
 }
 
 // Transfer-safe cooperative worker: owns a scratch Vec<u8> to prove

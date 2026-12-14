@@ -13,7 +13,6 @@ mod provenance;
 pub mod scc;
 mod state_protocol;
 mod structural;
-mod suspend;
 
 pub use certificate::{CheckBudget, CheckError, CheckErrorKind, check_function};
 pub use fidelity::{FidelityError, check_fidelity};
@@ -24,7 +23,6 @@ use zil_ir::body::{Certificate, FnId, Module, Sigs};
 
 use crate::contracts::check_contracts;
 use crate::structural::{check_drop_bindings, check_dyn_impls};
-use crate::suspend::check_suspend_effects;
 
 /// A module whose every function passed the checker. The only constructor
 /// is [`check_module`]; the fields are private so no other crate can forge
@@ -55,7 +53,12 @@ pub fn check_module(
         function: e.function,
         kind: CheckErrorKind::CertificateShape(e.reason),
     })?;
-    let can_suspend = check_suspend_effects(&module, &sccs)?;
+    let can_suspend = zil_semantics::verify_stackless_async_contracts(&module).map_err(
+        |(function, reason)| CheckError {
+            function,
+            kind: CheckErrorKind::CertificateShape(reason),
+        },
+    )?;
     check_contracts(&module, &can_suspend, budget)?;
     let fn_sigs = module.fn_sigs();
     let return_summaries = zil_semantics::compute_return_summaries(&module);
@@ -77,12 +80,6 @@ pub fn check_module(
             kind: CheckErrorKind::CertificateShape(
                 "function or Drop cleanup violates declared scope access contract",
             ),
-        });
-    }
-    if let Err((function, reason)) = zil_semantics::verify_stackless_async_contracts(&module) {
-        return Err(CheckError {
-            function,
-            kind: CheckErrorKind::CertificateShape(reason),
         });
     }
     let sigs = Sigs {

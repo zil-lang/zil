@@ -8,7 +8,8 @@ fn worker(cell:Mutex<Payload>)->i32 {
 fn main()->i32!MutexCreateError {
     let bytes=bytes_new()
     let cell=mutex_create(Payload{bytes:give bytes,count:0})!
-    let (created,child,parent)=thread_scope(worker,cell,()->i32=>worker(cell))
-    if !created {return 1}
+    let t = go worker(cell)
+    let parent = worker(cell)
+    let child = t.wait()
     return mutex_with(cell,(value:Payload~)->i32=>value.count-2)+child+parent
 }

@@ -453,6 +453,7 @@ impl Terminator {
                             | IntrinsicOp::TaskWait
                             | IntrinsicOp::TaskCancel
                             | IntrinsicOp::SelectRace
+                            | IntrinsicOp::AsyncBlocking
                     ) {
                         e = e.with(Effect::Suspend);
                     }
@@ -1760,402 +1761,6 @@ fn intrinsic_sig(
             })?;
             Ok((vec![*guard_ref], out_ty))
         }
-        IntrinsicOp::ThreadScope => {
-            let [worker_ty, cell_ty, parent_ty] = found else {
-                return Err(bad("thread.scope takes (worker, cell, parent_callback)"));
-            };
-            let Some(TyKind::FnPtr {
-                params: wparams,
-                result: r1,
-            }) = tys.get(*worker_ty)
-            else {
-                return Err(bad("thread.scope worker must be a function pointer"));
-            };
-            if wparams.as_slice() != [*cell_ty] {
-                return Err(bad("thread.scope worker parameter must match cell"));
-            }
-            let Some(TyKind::Closure { def, args }) = tys.get(*parent_ty) else {
-                return Err(bad("thread.scope parent must be a closure"));
-            };
-            let cdef = tys.closure(*def).ok_or(ConstraintError::MissingType)?;
-            if !cdef.params.is_empty() {
-                return Err(bad("thread.scope parent closure takes no parameters"));
-            }
-            let r2 = tys
-                .subst_lookup(cdef.result, *args)
-                .ok_or(ConstraintError::MissingType)?;
-            let is_task = match tys.get(*cell_ty) {
-                Some(TyKind::Managed(inner)) => match tys.get(*inner) {
-                    Some(TyKind::Opaque(OpaqueTy::Task { context: None, .. })) => true,
-                    Some(TyKind::Opaque(OpaqueTy::Task {
-                        context: Some(_), ..
-                    })) => {
-                        return Err(bad(
-                            "thread.scope cannot transfer a Task with a borrowed Context",
-                        ));
-                    }
-                    _ => false,
-                },
-                _ => false,
-            };
-            if is_task {
-                let Some(TyKind::Adt {
-                    adt,
-                    args: dest_args,
-                }) = tys.get(dest_ty)
-                else {
-                    return Err(bad(
-                        "thread.scope task transfer destination must be TaskThreadScopeResult enum",
-                    ));
-                };
-                let adef = tys.get_adt(*adt).ok_or(ConstraintError::MissingType)?;
-                if adef.kind != AdtKind::Enum || adef.variants.len() != 2 {
-                    return Err(bad(
-                        "thread.scope task transfer destination must be a 2-variant enum",
-                    ));
-                }
-                let v0 = &adef.variants[0].fields;
-                let v1 = &adef.variants[1].fields;
-                if v0.len() != 1 || v1.len() != 2 {
-                    return Err(bad(
-                        "thread.scope task transfer enum variants must be Failed(T) and Completed(R1, R2)",
-                    ));
-                }
-                let v0_t = tys
-                    .subst_lookup(v0[0].ty, *dest_args)
-                    .ok_or(ConstraintError::MissingType)?;
-                let v1_r1 = tys
-                    .subst_lookup(v1[0].ty, *dest_args)
-                    .ok_or(ConstraintError::MissingType)?;
-                let v1_r2 = tys
-                    .subst_lookup(v1[1].ty, *dest_args)
-                    .ok_or(ConstraintError::MissingType)?;
-                if !tys.same_erased_region(v0_t, *cell_ty)
-                    || !tys.same_erased_region(v1_r1, *r1)
-                    || !tys.same_erased_region(v1_r2, r2)
-                {
-                    return Err(bad(
-                        "thread.scope task transfer enum payload types do not match (Task, R1, R2)",
-                    ));
-                }
-                return Ok((vec![*worker_ty, *cell_ty, *parent_ty], dest_ty));
-            }
-            let out_ty = cx.lookup(TyKind::Tuple(vec![bool_ty()?, *r1, r2]))?;
-            Ok((vec![*worker_ty, *cell_ty, *parent_ty], out_ty))
-        }
-        IntrinsicOp::TaskCreate => {
-            let Some((&worker_ty, ctx_args)) = found.split_first() else {
-                return Err(bad("task.create requires a worker function"));
-            };
-            let Some(TyKind::FnPtr { params, result }) = tys.get(worker_ty) else {
-                return Err(bad("task.create worker must be a function pointer"));
-            };
-            if params.len() != ctx_args.len()
-                || !params
-                    .iter()
-                    .zip(ctx_args)
-                    .all(|(p, c)| tys.same_erased_region(*p, *c))
-            {
-                return Err(bad(
-                    "task.create worker parameters must match context arguments",
-                ));
-            }
-            let Some(TyKind::ErrorUnion { ok, err }) = tys.get(dest_ty) else {
-                return Err(bad("task.create requires an error union destination"));
-            };
-            let ok_matches = matches!(
-                tys.get(*ok),
-                Some(TyKind::Managed(inner))
-                    if matches!(
-                        tys.get(*inner),
-                        Some(TyKind::Opaque(OpaqueTy::Task { result: tr, .. }))
-                            if tys.same_erased_region(*tr, *result)
-                    )
-            );
-            let err_is_adt = matches!(
-                tys.get(*err),
-                Some(TyKind::Adt { adt, .. })
-                    if tys.get_adt(*adt).is_some_and(|d| matches!(d.kind, AdtKind::Enum | AdtKind::Package))
-            );
-            if !ok_matches || !err_is_adt {
-                return Err(bad(
-                    "task.create destination must be Error!Managed<Task<T>>",
-                ));
-            }
-            Ok((found.to_vec(), dest_ty))
-        }
-        IntrinsicOp::TaskValid => {
-            let [task_arg] = found else {
-                return Err(bad("task.valid takes one task handle"));
-            };
-            let ok_arg = matches!(
-                tys.get(*task_arg),
-                Some(TyKind::Desc(inner) | TyKind::Managed(inner))
-                    if matches!(tys.get(*inner), Some(TyKind::Opaque(OpaqueTy::Task { .. })))
-            ) || matches!(
-                tys.get(*task_arg),
-                Some(TyKind::Ref { pointee, .. })
-                    if matches!(
-                        tys.get(*pointee),
-                        Some(TyKind::Managed(inner) | TyKind::Desc(inner))
-                            if matches!(tys.get(*inner), Some(TyKind::Opaque(OpaqueTy::Task { .. })))
-                    )
-            );
-            if !ok_arg {
-                return Err(bad("task.valid expects a Task handle"));
-            }
-            Ok((vec![*task_arg], bool_ty()?))
-        }
-        IntrinsicOp::TaskYield => Ok((Vec::new(), cx.lookup(TyKind::Unit)?)),
-        IntrinsicOp::TaskPoll => {
-            let [task_ref] = found else {
-                return Err(bad("task.poll takes &mut Managed<Task<T>>"));
-            };
-            let ok_ref = matches!(
-                tys.get(*task_ref),
-                Some(TyKind::Ref { mutability: Mutability::Exclusive, pointee, .. })
-                    if matches!(
-                        tys.get(*pointee),
-                        Some(TyKind::Managed(inner))
-                            if matches!(tys.get(*inner), Some(TyKind::Opaque(OpaqueTy::Task { .. })))
-                    )
-            );
-            if !ok_ref {
-                return Err(bad("task.poll requires &mut Managed<Task<T>>"));
-            }
-            if !matches!(tys.get(dest_ty), Some(TyKind::ErrorUnion { .. })) {
-                return Err(bad("task.poll destination must be an error union"));
-            }
-            Ok((vec![*task_ref], dest_ty))
-        }
-        IntrinsicOp::TaskRequestCancel => {
-            let [task_ref] = found else {
-                return Err(bad("task.request_cancel takes &mut Managed<Task<T>>"));
-            };
-            let ok_ref = matches!(
-                tys.get(*task_ref),
-                Some(TyKind::Ref { mutability: Mutability::Exclusive, pointee, .. })
-                    if matches!(
-                        tys.get(*pointee),
-                        Some(TyKind::Managed(inner))
-                            if matches!(tys.get(*inner), Some(TyKind::Opaque(OpaqueTy::Task { .. })))
-                    )
-            );
-            if !ok_ref {
-                return Err(bad("task.request_cancel requires &mut Managed<Task<T>>"));
-            }
-            Ok((vec![*task_ref], cx.lookup(TyKind::Unit)?))
-        }
-        IntrinsicOp::TaskPollClose => {
-            let [task_ref] = found else {
-                return Err(bad("task.poll_close takes &mut Managed<Task<T>>"));
-            };
-            let ok_ref = matches!(
-                tys.get(*task_ref),
-                Some(TyKind::Ref { mutability: Mutability::Exclusive, pointee, .. })
-                    if matches!(
-                        tys.get(*pointee),
-                        Some(TyKind::Managed(inner))
-                            if matches!(tys.get(*inner), Some(TyKind::Opaque(OpaqueTy::Task { .. })))
-                    )
-            );
-            if !ok_ref {
-                return Err(bad("task.poll_close requires &mut Managed<Task<T>>"));
-            }
-            let dest_is_enum = matches!(
-                tys.get(dest_ty),
-                Some(TyKind::Adt { adt, .. })
-                    if tys.get_adt(*adt).is_some_and(|d| d.kind == AdtKind::Enum)
-            );
-            if !dest_is_enum {
-                return Err(bad("task.poll_close destination must be Poll<()>"));
-            }
-            Ok((vec![*task_ref], dest_ty))
-        }
-        IntrinsicOp::TaskFinishDestroy => {
-            let [task_ty] = found else {
-                return Err(bad("task.finish_destroy takes Managed<Task<T>>"));
-            };
-            let ok = matches!(
-                tys.get(*task_ty),
-                Some(TyKind::Managed(inner))
-                    if matches!(tys.get(*inner), Some(TyKind::Opaque(OpaqueTy::Task { .. })))
-            );
-            if !ok {
-                return Err(bad("task.finish_destroy requires Managed<Task<T>>"));
-            }
-            Ok((vec![*task_ty], cx.lookup(TyKind::Unit)?))
-        }
-        IntrinsicOp::AsyncRegistrationStart => {
-            let [reg, req, drain, env] = found else {
-                return Err(bad("async_registration.start takes 4 arguments"));
-            };
-            if !is_foreign_register_cb(tys, *reg) {
-                return Err(bad(
-                    "async_registration.start register callback must have ABI extern \"C\" fn(extern \"C\" fn(c_handle, i32) -> i64, c_handle) -> c_handle",
-                ));
-            }
-            if !is_foreign_close_cb(tys, *req) {
-                return Err(bad(
-                    "async_registration.start request_close callback must have ABI extern \"C\" fn(c_handle)",
-                ));
-            }
-            if !is_foreign_drain_cb(tys, *drain) {
-                return Err(bad(
-                    "async_registration.start poll_drain callback must have ABI extern \"C\" fn(c_handle) -> i32",
-                ));
-            }
-            if tys.holds_address(*env) || tys.may_store_address(*env) {
-                return Err(bad(
-                    "async_registration.start environment cannot hold addresses (ClosedEnvironment)",
-                ));
-            }
-            if !ty_is_transfer_safe(tys, *env) {
-                return Err(bad(
-                    "async_registration.start environment must satisfy Transfer (no Task/MutexGuard/Registration/OwnedDyn)",
-                ));
-            }
-            let ok_dest = matches!(
-                tys.get(dest_ty),
-                Some(TyKind::Managed(inner))
-                    if matches!(tys.get(*inner), Some(TyKind::Opaque(OpaqueTy::AsyncRegistration { environment })) if *environment == *env)
-            );
-            if !ok_dest {
-                return Err(bad(
-                    "async_registration.start destination must be Managed<AsyncRegistration<F>>",
-                ));
-            }
-            Ok((vec![*reg, *req, *drain, *env], dest_ty))
-        }
-        IntrinsicOp::AsyncRegistrationValid => {
-            let (d, OpaqueTy::AsyncRegistration { .. }) = desc_arg()? else {
-                return Err(bad(
-                    "async_registration.valid requires AsyncRegistration descriptor",
-                ));
-            };
-            Ok((vec![d], bool_ty()?))
-        }
-        IntrinsicOp::AsyncRegistrationRequestClose => {
-            let [reg_ref] = found else {
-                return Err(bad(
-                    "async_registration.request_close takes &mut Managed<AsyncRegistration<F>>",
-                ));
-            };
-            let ok_ref = matches!(
-                tys.get(*reg_ref),
-                Some(TyKind::Ref { mutability: Mutability::Exclusive, pointee, .. })
-                    if matches!(
-                        tys.get(*pointee),
-                        Some(TyKind::Managed(inner))
-                            if matches!(tys.get(*inner), Some(TyKind::Opaque(OpaqueTy::AsyncRegistration { .. })))
-                    )
-            );
-            if !ok_ref {
-                return Err(bad(
-                    "async_registration.request_close requires &mut Managed<AsyncRegistration<F>>",
-                ));
-            }
-            Ok((vec![*reg_ref], cx.lookup(TyKind::Unit)?))
-        }
-        IntrinsicOp::AsyncRegistrationPollClose => {
-            let [reg_ref] = found else {
-                return Err(bad(
-                    "async_registration.poll_close takes &mut Managed<AsyncRegistration<F>>",
-                ));
-            };
-            let ok_ref = matches!(
-                tys.get(*reg_ref),
-                Some(TyKind::Ref { mutability: Mutability::Exclusive, pointee, .. })
-                    if matches!(
-                        tys.get(*pointee),
-                        Some(TyKind::Managed(inner))
-                            if matches!(tys.get(*inner), Some(TyKind::Opaque(OpaqueTy::AsyncRegistration { .. })))
-                    )
-            );
-            if !ok_ref {
-                return Err(bad(
-                    "async_registration.poll_close requires &mut Managed<AsyncRegistration<F>>",
-                ));
-            }
-            let dest_is_enum = matches!(
-                tys.get(dest_ty),
-                Some(TyKind::Adt { adt, .. })
-                    if tys.get_adt(*adt).is_some_and(|d| d.kind == AdtKind::Enum)
-            );
-            if !dest_is_enum {
-                return Err(bad(
-                    "async_registration.poll_close destination must be Poll<()>",
-                ));
-            }
-            Ok((vec![*reg_ref], dest_ty))
-        }
-        IntrinsicOp::AsyncRegistrationFinishDestroy => {
-            let [reg_ty] = found else {
-                return Err(bad(
-                    "async_registration.finish_destroy takes Managed<AsyncRegistration<F>>",
-                ));
-            };
-            let ok = matches!(
-                tys.get(*reg_ty),
-                Some(TyKind::Managed(inner))
-                    if matches!(tys.get(*inner), Some(TyKind::Opaque(OpaqueTy::AsyncRegistration { .. })))
-            );
-            if !ok {
-                return Err(bad(
-                    "async_registration.finish_destroy requires Managed<AsyncRegistration<F>>",
-                ));
-            }
-            Ok((vec![*reg_ty], cx.lookup(TyKind::Unit)?))
-        }
-        IntrinsicOp::RegistrationStart => {
-            let [reg, close, env] = found else {
-                return Err(bad("registration.start takes 3 arguments"));
-            };
-            if !is_foreign_register_cb(tys, *reg) {
-                return Err(bad(
-                    "registration.start register callback must have ABI extern \"C\" fn(extern \"C\" fn(c_handle, i32) -> i64, c_handle) -> c_handle",
-                ));
-            }
-            if !is_foreign_close_cb(tys, *close) {
-                return Err(bad(
-                    "registration.start close callback must have ABI extern \"C\" fn(c_handle)",
-                ));
-            }
-            if tys.holds_address(*env) || tys.may_store_address(*env) {
-                return Err(bad("registration.start environment cannot hold addresses"));
-            }
-            let ok_dest = matches!(
-                tys.get(dest_ty),
-                Some(TyKind::Managed(inner))
-                    if matches!(tys.get(*inner), Some(TyKind::Opaque(OpaqueTy::Registration { environment })) if *environment == *env)
-            );
-            if !ok_dest {
-                return Err(bad(
-                    "registration.start destination must be Managed<Registration<F>>",
-                ));
-            }
-            Ok((vec![*reg, *close, *env], dest_ty))
-        }
-        IntrinsicOp::RegistrationValid => {
-            let (d, OpaqueTy::Registration { .. }) = desc_arg()? else {
-                return Err(bad("registration.valid requires Registration descriptor"));
-            };
-            Ok((vec![d], bool_ty()?))
-        }
-        IntrinsicOp::RegistrationClose => {
-            let [reg_ty] = found else {
-                return Err(bad("registration.close takes Managed<Registration<F>>"));
-            };
-            let ok = matches!(
-                tys.get(*reg_ty),
-                Some(TyKind::Managed(inner))
-                    if matches!(tys.get(*inner), Some(TyKind::Opaque(OpaqueTy::Registration { .. })))
-            );
-            if !ok {
-                return Err(bad("registration.close requires Managed<Registration<F>>"));
-            }
-            Ok((vec![*reg_ty], cx.lookup(TyKind::Unit)?))
-        }
         IntrinsicOp::MutexUnlock => {
             let [guard_ty] = found else {
                 return Err(bad("mutex.unlock takes one MutexGuard<T>"));
@@ -2425,37 +2030,6 @@ fn intrinsic_sig(
             }
             let out_ty = cx.lookup(TyKind::Tuple(vec![bool_ty()?, i32_ty]))?;
             Ok((vec![*reg_ty, *close_ty, *f_ref_ty, *body_ty], out_ty))
-        }
-        IntrinsicOp::TaskStart => {
-            let Some((&worker_ty, ctx_args)) = found.split_first() else {
-                return Err(bad("task.start requires a worker function"));
-            };
-            let Some(TyKind::FnPtr { params, result }) = tys.get(worker_ty) else {
-                return Err(bad("task.start worker must be a function pointer"));
-            };
-            if params.len() != ctx_args.len()
-                || !params
-                    .iter()
-                    .zip(ctx_args)
-                    .all(|(p, c)| tys.same_erased_region(*p, *c))
-            {
-                return Err(bad(
-                    "task.start worker parameters must match context arguments",
-                ));
-            }
-            let dest_matches = matches!(
-                tys.get(dest_ty),
-                Some(TyKind::Managed(inner))
-                    if matches!(
-                        tys.get(*inner),
-                        Some(TyKind::Opaque(OpaqueTy::Task { result: tr, .. }))
-                            if tys.same_erased_region(*tr, *result)
-                    )
-            );
-            if !dest_matches {
-                return Err(bad("task.start destination must be Managed<Task<T>>"));
-            }
-            Ok((found.to_vec(), dest_ty))
         }
         IntrinsicOp::ScopeArenaNew { addr } => {
             let usize_ty = cx.lookup(TyKind::Int(IntTy::Usize))?;
@@ -3182,6 +2756,61 @@ fn intrinsic_sig(
             }
             Ok((Vec::new(), bool_ty()?))
         }
+        IntrinsicOp::TaskIsReady => {
+            let [tref] = found else {
+                return Err(bad("async.task_is_ready takes (&Task<@s, T>)"));
+            };
+            let ok = matches!(
+                tys.get(*tref),
+                Some(TyKind::Ref {
+                    mutability: Mutability::Shared,
+                    pointee,
+                    ..
+                }) if matches!(
+                    tys.get(*pointee),
+                    Some(TyKind::Opaque(OpaqueTy::AsyncTask { .. }))
+                )
+            );
+            if !ok {
+                return Err(bad("async.task_is_ready requires &Task<@s, T>"));
+            }
+            Ok((vec![*tref], bool_ty()?))
+        }
+        IntrinsicOp::AsyncBlocking => {
+            let [callable_ty] = found else {
+                return Err(bad("async.blocking takes (closure_or_fn)"));
+            };
+            let ret_ty = match tys.get(*callable_ty) {
+                Some(TyKind::Closure { def, args }) => {
+                    let Some(cdef) = tys.closure(*def) else {
+                        return Err(bad("async.blocking closure definition missing"));
+                    };
+                    if !cdef.params.is_empty() {
+                        return Err(bad("async.blocking closure must take no parameters"));
+                    }
+                    tys.subst_lookup(cdef.result, *args).unwrap_or(cdef.result)
+                }
+                Some(TyKind::FnPtr { params, result }) => {
+                    if !params.is_empty() {
+                        return Err(bad(
+                            "async.blocking function pointer must take no parameters",
+                        ));
+                    }
+                    *result
+                }
+                _ => {
+                    return Err(bad(
+                        "async.blocking requires a zero-argument closure or function pointer",
+                    ));
+                }
+            };
+            if !tys.same_erased_region(ret_ty, dest_ty) {
+                return Err(bad(
+                    "async.blocking destination does not match callable result",
+                ));
+            }
+            Ok((vec![*callable_ty], dest_ty))
+        }
     }
 }
 
@@ -3222,25 +2851,8 @@ pub const fn intrinsic_name(op: IntrinsicOp) -> &'static str {
         IntrinsicOp::SyncStore => "sync.store",
         IntrinsicOp::SyncFetchAdd => "sync.fetch_add",
         IntrinsicOp::SyncCompareExchange => "sync.compare_exchange",
-        IntrinsicOp::TaskStart => "task.start",
-        IntrinsicOp::TaskCreate => "task.create",
-        IntrinsicOp::TaskYield => "task.yield",
-        IntrinsicOp::TaskValid => "task.valid",
-        IntrinsicOp::TaskPoll => "task.poll",
-        IntrinsicOp::TaskRequestCancel => "task.request_cancel",
-        IntrinsicOp::TaskPollClose => "task.poll_close",
-        IntrinsicOp::TaskFinishDestroy => "task.finish_destroy",
-        IntrinsicOp::RegistrationStart => "registration.start",
-        IntrinsicOp::RegistrationValid => "registration.valid",
-        IntrinsicOp::RegistrationClose => "registration.close",
-        IntrinsicOp::AsyncRegistrationStart => "async_registration.start",
-        IntrinsicOp::AsyncRegistrationValid => "async_registration.valid",
-        IntrinsicOp::AsyncRegistrationRequestClose => "async_registration.request_close",
-        IntrinsicOp::AsyncRegistrationPollClose => "async_registration.poll_close",
-        IntrinsicOp::AsyncRegistrationFinishDestroy => "async_registration.finish_destroy",
         IntrinsicOp::ManagedCreate => "managed.create",
         IntrinsicOp::OwnedDynCreate => "owned_dyn.create",
-        IntrinsicOp::ThreadScope => "thread.scope",
         IntrinsicOp::ScopedCallback => "scoped_callback",
         IntrinsicOp::SyncLoadOrdered(_) => "sync.load_ordered",
         IntrinsicOp::SyncStoreOrdered(_) => "sync.store_ordered",
@@ -3299,128 +2911,7 @@ pub const fn intrinsic_name(op: IntrinsicOp) -> &'static str {
         IntrinsicOp::TaskCancel => "async.task_cancel",
         IntrinsicOp::SelectRace => "async.select_race",
         IntrinsicOp::AsyncIsCancelled => "async.is_cancelled",
+        IntrinsicOp::TaskIsReady => "async.task_is_ready",
+        IntrinsicOp::AsyncBlocking => "async.blocking",
     }
-}
-
-fn is_foreign_register_cb(tys: &super::ty::TyTable, ty: TyId) -> bool {
-    use super::ty::{IntTy, OpaqueTy};
-    let Some(TyKind::Opaque(OpaqueTy::ForeignCallback { params, result })) = tys.get(ty) else {
-        return false;
-    };
-    if params.len() != 2 {
-        return false;
-    }
-    let cb_ok = matches!(
-        tys.get(params[0]),
-        Some(TyKind::Opaque(OpaqueTy::ForeignCallback {
-            params: inner_params,
-            result: inner_res,
-        })) if inner_params.len() == 2
-            && matches!(tys.get(inner_params[0]), Some(TyKind::Opaque(OpaqueTy::ForeignHandle)))
-            && matches!(tys.get(inner_params[1]), Some(TyKind::Int(IntTy::I32)))
-            && matches!(tys.get(*inner_res), Some(TyKind::Int(IntTy::I64)))
-    );
-    let ctx_ok = matches!(
-        tys.get(params[1]),
-        Some(TyKind::Opaque(OpaqueTy::ForeignHandle))
-    );
-    let res_ok = matches!(
-        tys.get(*result),
-        Some(TyKind::Opaque(OpaqueTy::ForeignHandle))
-    );
-    cb_ok && ctx_ok && res_ok
-}
-
-fn is_foreign_close_cb(tys: &super::ty::TyTable, ty: TyId) -> bool {
-    use super::ty::OpaqueTy;
-    matches!(
-        tys.get(ty),
-        Some(TyKind::Opaque(OpaqueTy::ForeignCallback { params, result }))
-            if params.len() == 1
-                && matches!(tys.get(params[0]), Some(TyKind::Opaque(OpaqueTy::ForeignHandle)))
-                && matches!(tys.get(*result), Some(TyKind::Unit))
-    )
-}
-
-fn is_foreign_drain_cb(tys: &super::ty::TyTable, ty: TyId) -> bool {
-    use super::ty::{IntTy, OpaqueTy};
-    matches!(
-        tys.get(ty),
-        Some(TyKind::Opaque(OpaqueTy::ForeignCallback { params, result }))
-            if params.len() == 1
-                && matches!(tys.get(params[0]), Some(TyKind::Opaque(OpaqueTy::ForeignHandle)))
-                && matches!(tys.get(*result), Some(TyKind::Int(IntTy::I32)))
-    )
-}
-
-/// Checks whether a value of type `ty` satisfies the closed `Transfer` contract
-/// required for cross-thread `AsyncRegistration` environments: no references,
-/// descriptors, thread-affine guards/tasks/registrations, or uncertified erased `dyn` values.
-fn ty_is_transfer_safe(tys: &super::ty::TyTable, ty: TyId) -> bool {
-    use super::ty::{OpaqueTy, TyTable};
-    fn walk(tys: &TyTable, ty: TyId, seen: &mut Vec<TyId>) -> bool {
-        if seen.contains(&ty) {
-            return true;
-        }
-        seen.push(ty);
-        let Some(kind) = tys.get(ty) else {
-            return false;
-        };
-        match kind {
-            TyKind::Unit
-            | TyKind::Never
-            | TyKind::Bool
-            | TyKind::Int(_)
-            | TyKind::Float(_)
-            | TyKind::FnPtr { .. } => true,
-            TyKind::Ref { .. }
-            | TyKind::ScopePtr { .. }
-            | TyKind::RawPtr { .. }
-            | TyKind::Desc(_)
-            | TyKind::Dyn { .. }
-            | TyKind::OwnedDyn { .. } => false,
-            TyKind::Param(_) => false,
-            TyKind::Opaque(op) => match op {
-                OpaqueTy::ByteBuffer
-                | OpaqueTy::ForeignCallback { .. }
-                | OpaqueTy::SyncCell(_)
-                | OpaqueTy::ScopeArena { .. } => true,
-                OpaqueTy::OwnedStore { element }
-                | OpaqueTy::Pool { element }
-                | OpaqueTy::Vec { element }
-                | OpaqueTy::Cell { inner: element }
-                | OpaqueTy::Mutex { payload: element } => walk(tys, *element, seen),
-                OpaqueTy::MutexGuard { .. }
-                | OpaqueTy::PoolKey { .. }
-                | OpaqueTy::AsyncTaskScope { .. }
-                | OpaqueTy::AsyncTask { .. }
-                | OpaqueTy::Task { .. }
-                | OpaqueTy::Registration { .. }
-                | OpaqueTy::AsyncRegistration { .. }
-                | OpaqueTy::ForeignHandle
-                | OpaqueTy::CVoid
-                | OpaqueTy::CWideString => false,
-            },
-            TyKind::Managed(inner)
-            | TyKind::Slice(inner)
-            | TyKind::Array { element: inner, .. } => walk(tys, *inner, seen),
-            TyKind::Tuple(elems) => elems.iter().all(|e| walk(tys, *e, seen)),
-            TyKind::ErrorUnion { ok, err } => walk(tys, *ok, seen) && walk(tys, *err, seen),
-            TyKind::Closure { def, args } => tys.closure(*def).is_some_and(|c| {
-                c.captures.iter().all(|cap| {
-                    tys.subst_lookup(*cap, *args)
-                        .is_some_and(|t| walk(tys, t, seen))
-                })
-            }),
-            TyKind::Adt { adt, args } => tys.get_adt(*adt).is_some_and(|def| {
-                def.variants.iter().all(|v| {
-                    v.fields.iter().all(|f| {
-                        tys.subst_lookup(f.ty, *args)
-                            .is_some_and(|t| walk(tys, t, seen))
-                    })
-                })
-            }),
-        }
-    }
-    walk(tys, ty, &mut Vec::new())
 }

@@ -457,36 +457,40 @@ fn main() -> i32 {
 
 ---
 
-## 10. 结构化并发 `thread_scope` 与仿射 `Mutex<T>`
+## 10. 非染色结构化并发 `go`、`std.task` 与仿射 `Mutex<T>`
 
-ZIL 的原生并发强调**结构化生命周期**与**仿射锁守卫**：
+ZIL 采用**非染色无栈异步与结构化并发**：
 
-- **`Mutex<T>`**：通过 `mutex_create(init)?` 创建，`mutex_lock(m)` 返回仿射 `MutexGuard`，`mutex_value(&mut guard)` 取得受保护数据的独占借用；`guard` 离开作用域时自动确定性解锁，不可复制也不能逃逸到跨线程或跨挂起边界。
-- **`thread_scope(worker, payload, body)`**：创建结构化子线程运行 `worker(payload)`，同时在当前线程运行 `body()`，并在返回前保证子线程已完成汇合；返回三元组 `(created: bool, child_result: i32, parent_result: i32)`。
+- **`go { ... }` / `go f(args)`**：在当前词法域派生结构化子任务并返回 `Task<@s, T>` 句柄；若捕获与返回满足 `Send`，任务可并行调度到工作线程，否则自动固定到当前任务协作推进。离开作用域前自动等待或取消并排空全部子任务，杜绝悬垂借用。
+- **`std.task`**：提供 `Signal`、`Limit`、`Chan<T>`、`TaskSet<@s, T>`、`try_join`、`timeout_ms`、`task.Mutex<T>` 等异步原语。
+- **`Mutex<T>`**：通过 `mutex_create(init)!` 创建，`mutex_lock(m)` 返回 `SyncOnly` 仿射 `MutexGuard`，离开作用域时自动确定性解锁，且静态禁止跨越挂起点持有。
 
 ```zil
+import std.task
+
 fn add_five(cell: Mutex<i64>) {
     var guard = mutex_lock(cell)
     let value = mutex_value(guard~)
     value.* += 5
 }
 
-fn worker(cell: Mutex<i64>) -> i32 {
-    add_five(cell)
-    return 1
-}
-
 fn run_concurrent() -> i32!MutexCreateError {
     let cell = mutex_create(10i64)!
-    let (created, child_rc, parent_rc) = thread_scope(worker, cell, () -> i32 => {
+    let sig = task.Signal.new()
+    let child = go {
         add_five(cell)
-        return 2
-    })
-    if !created || child_rc != 1 || parent_rc != 2 {
+        sig.fire()
+        return 1
+    }
+    sig.wait()
+    add_five(cell)
+    let child_rc = child.wait()
+    if child_rc != 1 {
         return 2
     }
     var guard = mutex_lock(cell)
     let final_val = mutex_value(guard~).*
+    mutex_unlock(guard)
     if final_val == 20 {
         return 0
     }

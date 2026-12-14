@@ -737,6 +737,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         {
                             method_moves = true;
                         }
+                        TyData::Opaque(OpaqueKind::AsyncTask { .. }) if mname == "is_ready" => {}
                         TyData::Unit
                         | TyData::Bool
                         | TyData::Never
@@ -775,6 +776,15 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
 
             let is_non_copy = ty_is_non_copy(self.items, self.types, orig_ty);
             let is_managed = matches!(orig_data, TyData::Managed(_));
+            let param_callable_kind = if let TyData::Param(idx) = orig_data {
+                self.decl
+                    .generics
+                    .get(idx as usize)
+                    .and_then(|g| g.callable.as_ref())
+                    .map(|(k, _, _)| *k)
+            } else {
+                None
+            };
             let is_fn_once = matches!(
                 orig_data,
                 TyData::Closure {
@@ -784,7 +794,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     kind: ClosureKind::FnOnce,
                     ..
                 }
-            );
+            ) || param_callable_kind == Some(ClosureKind::FnOnce);
             let is_fn_mut = matches!(
                 orig_data,
                 TyData::Closure {
@@ -794,7 +804,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     kind: ClosureKind::FnMut,
                     ..
                 }
-            );
+            ) || param_callable_kind == Some(ClosureKind::FnMut);
             let consumed_by_value = if is_managed {
                 given_direct
             } else {

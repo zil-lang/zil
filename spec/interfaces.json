@@ -9,6 +9,7 @@
     "spec/README.md",
     "spec/affine-mutex.md",
     "spec/analysis-inventory-sharing.md",
+    "spec/async.md",
     "spec/attributes.json",
     "spec/authority-manifest.json",
     "spec/closure-receiver-borrows.md",
@@ -31,8 +32,6 @@
     "spec/source-lowering.md",
     "spec/store-growth.md",
     "spec/syntax.md",
-    "spec/task-owned-aggregates.md",
-    "spec/threaded-foreign-registration.md",
     "spec/trait-method-lending.md",
     "validation/product-gates.json"
   ],
@@ -1951,7 +1950,7 @@
     "trust": "Actual input cleanup, lock invariant, once-only unlock, guard-child loans, head retention and thread capability are reconstructed independently. Public transport is not source or machine acceptance."
   },
   "threaded_foreign_registration": {
-    "source": "_zil_design.md#ZIL-FFI; spec/threaded-foreign-registration.md",
+    "source": "_zil_design.md#ZIL-FFI; spec/async.md",
     "schema_version": 46,
     "wire_version": 46,
     "roles": {

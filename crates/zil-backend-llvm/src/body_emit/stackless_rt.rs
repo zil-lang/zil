@@ -20,6 +20,9 @@ pub(super) fn emit_stackless_async_runtime_decls(out: &mut String) {
     out.push_str("declare void @__zil_async_task_drop_result(ptr)\n");
     out.push_str("declare void @__zil_async_scope_cancel_all(ptr)\n");
     out.push_str("declare i1 @__zil_async_scope_poll_drain(ptr)\n");
+    out.push_str("declare ptr @__zil_async_blocking_spawn(ptr, ptr, ptr, ptr)\n");
+    out.push_str("declare i1 @__zil_async_blocking_poll(ptr)\n");
+    out.push_str("declare void @__zil_async_blocking_finish(ptr, i1)\n");
 }
 
 /// Emits LLVM 23 IR definitions for the Linux and Windows host runtime helpers.
@@ -423,6 +426,131 @@ ret_false:\n\
   ret i1 false\n\
 ret_true:\n\
   ret i1 true\n\
+}}\n"
+    );
+
+    // 8. Blocking OS thread offload helpers (`zil_async.md §9`):
+    // Layout `%__zil_async_blocking = { i32 done, i32 joined, i64 os_thread, ptr env, ptr call_fn, ptr res_ptr, ptr res_drop_fn }`.
+    let blk_spawn_ir = if is_windows {
+        "  %h = call ptr @_beginthreadex(ptr null, i32 0, ptr @__zil_async_blocking_entry, ptr %b, i32 0, ptr null)\n\
+  %tok = icmp ne ptr %h, null\n\
+  br i1 %tok, label %save_tid, label %run_inline\n\
+save_tid:\n\
+  %hi = ptrtoint ptr %h to i64\n\
+  %tid_p = getelementptr inbounds %__zil_async_blocking, ptr %b, i32 0, i32 2\n\
+  store i64 %hi, ptr %tid_p\n\
+  br label %done\n"
+    } else {
+        "  %tid_p = getelementptr inbounds %__zil_async_blocking, ptr %b, i32 0, i32 2\n\
+  %rc = call i32 @pthread_create(ptr %tid_p, ptr null, ptr @__zil_async_blocking_entry, ptr %b)\n\
+  %tok = icmp eq i32 %rc, 0\n\
+  br i1 %tok, label %done, label %run_inline\n"
+    };
+    let blk_join_ir = if is_windows {
+        "  %tid_p = getelementptr inbounds %__zil_async_blocking, ptr %b, i32 0, i32 2\n\
+  %hi = load i64, ptr %tid_p\n\
+  %h = inttoptr i64 %hi to ptr\n\
+  %wrc = call i32 @WaitForSingleObject(ptr %h, i32 -1)\n\
+  %crc = call i32 @CloseHandle(ptr %h)\n\
+  store i32 1, ptr %jn_p\n\
+  ret i1 true\n"
+    } else {
+        "  %tid_p = getelementptr inbounds %__zil_async_blocking, ptr %b, i32 0, i32 2\n\
+  %tid = load i64, ptr %tid_p\n\
+  %jrc = call i32 @pthread_join(i64 %tid, ptr null)\n\
+  store i32 1, ptr %jn_p\n\
+  ret i1 true\n"
+    };
+    let _ = write!(
+        out,
+        "define internal {worker_ret_ty} @__zil_async_blocking_entry(ptr %b) {{\n\
+entry:\n\
+  %dn_p = getelementptr inbounds %__zil_async_blocking, ptr %b, i32 0, i32 0\n\
+  %ev_p = getelementptr inbounds %__zil_async_blocking, ptr %b, i32 0, i32 3\n\
+  %cf_p = getelementptr inbounds %__zil_async_blocking, ptr %b, i32 0, i32 4\n\
+  %rp_p = getelementptr inbounds %__zil_async_blocking, ptr %b, i32 0, i32 5\n\
+  %env = load ptr, ptr %ev_p\n\
+  %cfn = load ptr, ptr %cf_p\n\
+  %res = load ptr, ptr %rp_p\n\
+  call void %cfn(ptr %env, ptr %res)\n\
+  %has_env = icmp ne ptr %env, null\n\
+  br i1 %has_env, label %free_env, label %mark_done\n\
+free_env:\n\
+  call void @free(ptr %env)\n\
+  store ptr null, ptr %ev_p\n\
+  br label %mark_done\n\
+mark_done:\n\
+  store atomic i32 1, ptr %dn_p release, align 4\n\
+  ret {worker_ret_val}\n\
+}}\n\
+define {linkage}ptr @__zil_async_blocking_spawn(ptr %env, ptr %call_fn, ptr %res_ptr, ptr %res_drop_fn) {{\n\
+entry:\n\
+  %sz_p = getelementptr %__zil_async_blocking, ptr null, i32 1\n\
+  %sz = ptrtoint ptr %sz_p to i64\n\
+  %b = call ptr @calloc(i64 1, i64 %sz)\n\
+  %oom = icmp eq ptr %b, null\n\
+  br i1 %oom, label %fail, label %init\n\
+fail:\n\
+  call void @abort()\n\
+  unreachable\n\
+init:\n\
+  %ev_p = getelementptr inbounds %__zil_async_blocking, ptr %b, i32 0, i32 3\n\
+  store ptr %env, ptr %ev_p\n\
+  %cf_p = getelementptr inbounds %__zil_async_blocking, ptr %b, i32 0, i32 4\n\
+  store ptr %call_fn, ptr %cf_p\n\
+  %rp_p = getelementptr inbounds %__zil_async_blocking, ptr %b, i32 0, i32 5\n\
+  store ptr %res_ptr, ptr %rp_p\n\
+  %rd_p = getelementptr inbounds %__zil_async_blocking, ptr %b, i32 0, i32 6\n\
+  store ptr %res_drop_fn, ptr %rd_p\n\
+{blk_spawn_ir}\
+run_inline:\n\
+  %jn_p = getelementptr inbounds %__zil_async_blocking, ptr %b, i32 0, i32 1\n\
+  store i32 1, ptr %jn_p\n\
+  %ig = call {worker_ret_ty} @__zil_async_blocking_entry(ptr %b)\n\
+  br label %done\n\
+done:\n\
+  ret ptr %b\n\
+}}\n\
+define {linkage}i1 @__zil_async_blocking_poll(ptr %b) {{\n\
+entry:\n\
+  %dn_p = getelementptr inbounds %__zil_async_blocking, ptr %b, i32 0, i32 0\n\
+  %dn = load atomic i32, ptr %dn_p acquire, align 4\n\
+  %is_done = icmp ne i32 %dn, 0\n\
+  br i1 %is_done, label %check_join, label %still_running\n\
+still_running:\n\
+  ret i1 false\n\
+check_join:\n\
+  %jn_p = getelementptr inbounds %__zil_async_blocking, ptr %b, i32 0, i32 1\n\
+  %jn = load i32, ptr %jn_p\n\
+  %already = icmp ne i32 %jn, 0\n\
+  br i1 %already, label %ret_ok, label %do_join\n\
+do_join:\n\
+{blk_join_ir}\
+ret_ok:\n\
+  ret i1 true\n\
+}}\n\
+define {linkage}void @__zil_async_blocking_finish(ptr %b, i1 %cancelled) {{\n\
+entry:\n\
+  %rp_p = getelementptr inbounds %__zil_async_blocking, ptr %b, i32 0, i32 5\n\
+  %rp = load ptr, ptr %rp_p\n\
+  br i1 %cancelled, label %check_drop, label %free_res\n\
+check_drop:\n\
+  %rd_p = getelementptr inbounds %__zil_async_blocking, ptr %b, i32 0, i32 6\n\
+  %rd = load ptr, ptr %rd_p\n\
+  %has_rd = icmp ne ptr %rd, null\n\
+  br i1 %has_rd, label %do_drop, label %free_res\n\
+do_drop:\n\
+  call void %rd(ptr %rp)\n\
+  br label %free_res\n\
+free_res:\n\
+  %has_rp = icmp ne ptr %rp, null\n\
+  br i1 %has_rp, label %do_free_rp, label %free_b\n\
+do_free_rp:\n\
+  call void @free(ptr %rp)\n\
+  br label %free_b\n\
+free_b:\n\
+  call void @free(ptr %b)\n\
+  ret void\n\
 }}\n"
     );
 }

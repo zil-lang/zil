@@ -677,7 +677,7 @@ fn hash_contracts(h: &mut FingerprintBuilder, clauses: &[ast::ContractClause], s
 ///
 /// Keyed by AST function node pointer (`*const ast::Function as usize`) valid
 /// for the lifetime of `&ast::Module`. If any function or private helper in the
-/// module invokes `task_yield`/`suspend`, reachability is propagated backward
+/// module invokes `yield_now`/`blocking`/`suspend`, reachability is propagated backward
 /// across all intra-module function/method identifier references to a fixpoint.
 #[derive(Default)]
 pub(crate) struct ModuleSuspendSummary {
@@ -721,9 +721,9 @@ pub(crate) fn compute_module_suspend_summary(
     ast_mod: &ast::Module,
     src: &str,
 ) -> ModuleSuspendSummary {
-    // Fast path: if the module source contains none of `task_yield`, `yield_now`, or `suspend`,
+    // Fast path: if the module source contains none of `yield_now`, `blocking`, or `suspend`,
     // no function in this module can directly suspend.
-    if !src.contains("task_yield") && !src.contains("yield_now") && !src.contains("suspend") {
+    if !src.contains("yield_now") && !src.contains("blocking") && !src.contains("suspend") {
         return ModuleSuspendSummary::default();
     }
 
@@ -777,7 +777,7 @@ pub(crate) fn compute_module_suspend_summary(
         if body.is_empty() {
             continue;
         }
-        if body.contains("task_yield") || body.contains("yield_now") || body.contains("suspend") {
+        if body.contains("yield_now") || body.contains("blocking") || body.contains("suspend") {
             may_suspend[caller_idx] = true;
             worklist.push(caller_idx);
         }
@@ -1524,14 +1524,22 @@ impl<'b> PrevModuleIndex<'b> {
     }
 }
 
-/// Checks whether a body contains any `TaskYield` or suspending call (`cancel.is_some()`).
+/// Checks whether a body contains any stackless suspend intrinsic or suspending call (`cancel.is_some()`).
 pub(crate) fn body_contains_suspend(body: &Body) -> bool {
     for blk in &body.blocks {
         if let Terminator::Call { callee, cancel, .. } = &blk.terminator
             && (cancel.is_some()
                 || matches!(
                     callee,
-                    Callee::Intrinsic(zil_ir::body::IntrinsicOp::TaskYield)
+                    Callee::Intrinsic(
+                        zil_ir::body::IntrinsicOp::YieldNow
+                            | zil_ir::body::IntrinsicOp::TaskScopeWait
+                            | zil_ir::body::IntrinsicOp::TaskScopeCancelWait
+                            | zil_ir::body::IntrinsicOp::TaskWait
+                            | zil_ir::body::IntrinsicOp::TaskCancel
+                            | zil_ir::body::IntrinsicOp::SelectRace
+                            | zil_ir::body::IntrinsicOp::AsyncBlocking,
+                    )
                 ))
         {
             return true;
@@ -1774,25 +1782,6 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
                         zil_ir::body::OpaqueTy::MutexGuard {
                             region: *region,
                             payload: self.remap_ty(*payload)?,
-                        }
-                    }
-                    zil_ir::body::OpaqueTy::Task { result, context } => {
-                        zil_ir::body::OpaqueTy::Task {
-                            result: self.remap_ty(*result)?,
-                            context: match context {
-                                Some(c) => Some(self.remap_ty(*c)?),
-                                None => None,
-                            },
-                        }
-                    }
-                    zil_ir::body::OpaqueTy::Registration { environment } => {
-                        zil_ir::body::OpaqueTy::Registration {
-                            environment: self.remap_ty(*environment)?,
-                        }
-                    }
-                    zil_ir::body::OpaqueTy::AsyncRegistration { environment } => {
-                        zil_ir::body::OpaqueTy::AsyncRegistration {
-                            environment: self.remap_ty(*environment)?,
                         }
                     }
                     zil_ir::body::OpaqueTy::ForeignCallback { params, result } => {
@@ -2353,7 +2342,7 @@ mod tests {
 
         let src_pure_a = "fn deep(x: i64) -> i64 { return x + 1 }\nfn mid(x: i64) -> i64 { return deep(x) }\npub fn api(x: i64) -> i64 { return mid(x) }\n";
         let src_pure_b = "fn deep(x: i64) -> i64 { return x + 2 }\nfn mid(x: i64) -> i64 { return deep(x) }\npub fn api(x: i64) -> i64 { return mid(x) }\n";
-        let src_susp = "fn deep(x: i64) -> i64 { task_yield()\n return x + 2 }\nfn mid(x: i64) -> i64 { return deep(x) }\npub fn api(x: i64) -> i64 { return mid(x) }\n";
+        let src_susp = "fn deep(x: i64) -> i64 { yield_now()\n return x + 2 }\nfn mid(x: i64) -> i64 { return deep(x) }\npub fn api(x: i64) -> i64 { return mid(x) }\n";
         let mp_a = parse_mod(src_pure_a);
         let mp_b = parse_mod(src_pure_b);
         let ms = parse_mod(src_susp);
@@ -2366,7 +2355,7 @@ mod tests {
         );
         assert_ne!(
             fp_pure_a, fp_susp,
-            "adding task_yield inside private transitive helper must change export_sig_fp"
+            "adding yield_now inside private transitive helper must change export_sig_fp"
         );
     }
 

@@ -92,9 +92,6 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
             u8::from(self.plan.is_windows),
             u8::from(self.plan.single_exe),
             u8::from(self.plan.actual_units > 1),
-            u8::from(self.plan.reach.uses_tasks),
-            u8::from(self.plan.reach.uses_regs),
-            u8::from(self.plan.reach.uses_aregs),
             u8::from(self.plan.reach.uses_bytes_grow),
             u8::from(self.plan.reach.uses_scope_arena),
             u8::from(self.plan.reach.uses_compact_arena),
@@ -549,25 +546,6 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
                         self.tag(b"MG");
                         self.hash_ty(*payload);
                         self.hash_region(*region);
-                    }
-                    OpaqueTy::Registration { environment } => {
-                        self.tag(b"RG");
-                        self.hash_ty(*environment);
-                    }
-                    OpaqueTy::AsyncRegistration { environment } => {
-                        self.tag(b"AR");
-                        self.hash_ty(*environment);
-                    }
-                    OpaqueTy::Task { result, context } => {
-                        self.tag(b"TK");
-                        self.hash_ty(*result);
-                        match context {
-                            Some(c) => {
-                                self.tag(b"1");
-                                self.hash_ty(*c);
-                            }
-                            None => self.tag(b"0"),
-                        }
                     }
                     OpaqueTy::ForeignHandle => self.tag(b"FH"),
                     OpaqueTy::CWideString => self.tag(b"CW"),
@@ -1103,25 +1081,8 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
             IntrinsicOp::SyncStore => self.tag(&[19]),
             IntrinsicOp::SyncFetchAdd => self.tag(&[20]),
             IntrinsicOp::SyncCompareExchange => self.tag(&[21]),
-            IntrinsicOp::TaskStart => self.tag(&[22]),
-            IntrinsicOp::TaskCreate => self.tag(&[23]),
-            IntrinsicOp::TaskYield => self.tag(&[24]),
-            IntrinsicOp::TaskValid => self.tag(&[25]),
-            IntrinsicOp::TaskPoll => self.tag(&[26]),
-            IntrinsicOp::TaskRequestCancel => self.tag(&[27]),
-            IntrinsicOp::TaskPollClose => self.tag(&[28]),
-            IntrinsicOp::TaskFinishDestroy => self.tag(&[29]),
-            IntrinsicOp::RegistrationStart => self.tag(&[30]),
-            IntrinsicOp::RegistrationValid => self.tag(&[31]),
-            IntrinsicOp::RegistrationClose => self.tag(&[32]),
-            IntrinsicOp::AsyncRegistrationStart => self.tag(&[33]),
-            IntrinsicOp::AsyncRegistrationValid => self.tag(&[34]),
-            IntrinsicOp::AsyncRegistrationRequestClose => self.tag(&[35]),
-            IntrinsicOp::AsyncRegistrationPollClose => self.tag(&[36]),
-            IntrinsicOp::AsyncRegistrationFinishDestroy => self.tag(&[37]),
             IntrinsicOp::ManagedCreate => self.tag(&[38]),
             IntrinsicOp::OwnedDynCreate => self.tag(&[39]),
-            IntrinsicOp::ThreadScope => self.tag(&[40]),
             IntrinsicOp::SyncInit => self.tag(&[41]),
             IntrinsicOp::ScopedCallback => self.tag(&[42]),
             IntrinsicOp::SyncLoadOrdered(ord) => {
@@ -1213,6 +1174,8 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
             IntrinsicOp::TaskCancel => self.tag(&[83]),
             IntrinsicOp::SelectRace => self.tag(&[84]),
             IntrinsicOp::AsyncIsCancelled => self.tag(&[85]),
+            IntrinsicOp::TaskIsReady => self.tag(&[86]),
+            IntrinsicOp::AsyncBlocking => self.tag(&[87]),
         }
     }
 

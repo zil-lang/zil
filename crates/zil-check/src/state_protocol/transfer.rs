@@ -1068,29 +1068,6 @@ impl ProtocolVerifier<'_> {
                     }
                 }
             }
-            Rvalue::Unary {
-                op: zil_ir::body::UnOp::Not,
-                operand,
-            } => {
-                if let Operand::Copy(p) | Operand::Move(p) = operand
-                    && p.projections.is_empty()
-                    && let PlaceRoot::Local(sl) = p.root
-                    && let Some(DiscrTarget::NullableCreateValidCheck {
-                        handle,
-                        kind,
-                        inverted,
-                    }) = st.refinements.discr_of.get(&sl).copied()
-                {
-                    st.refinements.discr_of.insert(
-                        dl,
-                        DiscrTarget::NullableCreateValidCheck {
-                            handle,
-                            kind,
-                            inverted: !inverted,
-                        },
-                    );
-                }
-            }
             Rvalue::Use(_)
             | Rvalue::SliceRef { .. }
             | Rvalue::AddrOf { .. }

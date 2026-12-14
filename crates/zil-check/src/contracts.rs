@@ -16,9 +16,7 @@ pub(crate) fn check_contracts(
     budget: CheckBudget,
 ) -> Result<(), CheckError> {
     use std::collections::{HashMap, VecDeque};
-    use zil_ir::body::{
-        BlockId, Callee, ClosureId, IntrinsicOp, OpLocation, Place, ResumeMode, Terminator,
-    };
+    use zil_ir::body::{BlockId, Callee, ClosureId, OpLocation, Place, ResumeMode, Terminator};
 
     let tys = &module.tys;
     let fail = |f: FnId, reason: &'static str| CheckError {
@@ -126,9 +124,9 @@ pub(crate) fn check_contracts(
             for (bi, block) in func.body.blocks.iter().enumerate() {
                 let suspends_here = match &block.terminator {
                     Terminator::Call {
-                        callee: Callee::Intrinsic(IntrinsicOp::TaskYield),
+                        callee: Callee::Intrinsic(op),
                         ..
-                    } => true,
+                    } if zil_semantics::is_stackless_suspend_intrinsic(*op) => true,
                     Terminator::Call {
                         callee: Callee::Direct(cid),
                         ..

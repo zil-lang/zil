@@ -167,11 +167,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         | OpaqueKind::ForeignCallback { .. }
                         | OpaqueKind::Mutex(_)
                         | OpaqueKind::MutexGuard(_)
-                        | OpaqueKind::Task { .. }
                         | OpaqueKind::AsyncTaskScope(_)
                         | OpaqueKind::AsyncTask { .. }
-                        | OpaqueKind::Registration(_)
-                        | OpaqueKind::AsyncRegistration(_)
                         | OpaqueKind::SyncCell(_) => None,
                     }
                 } else {
@@ -1020,36 +1017,13 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             },
             "c_null" => IntrinsicOp::CNull,
             "c_callback" => IntrinsicOp::CCallback,
-            "thread_scope" => IntrinsicOp::ThreadScope,
-            "task_create" | "task_create_owned" => IntrinsicOp::TaskCreate,
-            "task_valid" => IntrinsicOp::TaskValid,
-            "task_yield" => IntrinsicOp::TaskYield,
             "yield_now" => IntrinsicOp::YieldNow,
             "is_cancelled" => IntrinsicOp::AsyncIsCancelled,
-            "task_poll" => IntrinsicOp::TaskPoll,
-            "task_request_cancel" => IntrinsicOp::TaskRequestCancel,
-            "task_poll_close" => IntrinsicOp::TaskPollClose,
-            "task_finish_destroy" => IntrinsicOp::TaskFinishDestroy,
+            "blocking" => IntrinsicOp::AsyncBlocking,
             "c_with_callback" => IntrinsicOp::ScopedCallback,
-            "c_register" => IntrinsicOp::RegistrationStart,
-            "registration_valid" => IntrinsicOp::RegistrationValid,
-            "registration_close" => IntrinsicOp::RegistrationClose,
-            "c_register_async" => IntrinsicOp::AsyncRegistrationStart,
-            "async_registration_valid" => IntrinsicOp::AsyncRegistrationValid,
-            "async_registration_request_close" => IntrinsicOp::AsyncRegistrationRequestClose,
-            "async_registration_poll_close" => IntrinsicOp::AsyncRegistrationPollClose,
-            "async_registration_finish_destroy" | "async_registration_finish_destroy_checked" => {
-                IntrinsicOp::AsyncRegistrationFinishDestroy
-            }
             _ => return None,
         };
-        if matches!(
-            op,
-            IntrinsicOp::RegistrationStart
-                | IntrinsicOp::AsyncRegistrationStart
-                | IntrinsicOp::ScopedCallback
-        ) && self.in_unsafe == 0
-        {
+        if matches!(op, IntrinsicOp::ScopedCallback) && self.in_unsafe == 0 {
             self.error(
                 diag::FFI_UNSAFE,
                 span,
@@ -1070,153 +1044,6 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         let bytes_inner = self.types.intern(TyData::Opaque(OpaqueKind::ByteBuffer));
         let bytes_desc = self.types.intern(TyData::Desc(bytes_inner));
         let bytes_managed = self.types.intern(TyData::Managed(bytes_inner));
-
-        if op == IntrinsicOp::TaskCreate {
-            if arguments.is_empty() {
-                self.error(
-                    diag::CALL_ARITY,
-                    span,
-                    format!("`{name}` expects at least 1 argument"),
-                );
-                return Some(self.err_expr(span));
-            }
-            let res = self.types.fresh(VarKind::General);
-            let param_tys: Vec<Ty> = (1..arguments.len())
-                .map(|_| self.types.fresh(VarKind::General))
-                .collect();
-            let worker_expected = self.types.intern(TyData::FnPtr {
-                params: param_tys.clone(),
-                result: res,
-            });
-            let worker_raw = self.infer(&arguments[0].value);
-            let worker = self.coerce_arg(worker_raw, worker_expected, arguments[0].span);
-            let mut args = Vec::with_capacity(arguments.len());
-            args.push(worker);
-            for (a, pt) in arguments[1..].iter().zip(&param_tys) {
-                let v = self.infer(&a.value);
-                args.push(self.coerce_arg(v, *pt, a.span));
-            }
-            let full_context = match param_tys.as_slice() {
-                [] => None,
-                [single] => Some(*single),
-                many => Some(self.types.intern(TyData::Tuple(many.to_vec()))),
-            };
-            let borrowed: Vec<Ty> = param_tys
-                .iter()
-                .copied()
-                .filter(|t| self.ty_contains_ref(*t))
-                .collect();
-            let compact_context = match borrowed.as_slice() {
-                [] => None,
-                [single] => Some(*single),
-                many => Some(self.types.intern(TyData::Tuple(many.to_vec()))),
-            };
-            let ret_shallow = self.types.shallow(self.ret_ty);
-            let exp_task_ctx = if let TyData::ErrorUnion { ok, .. } =
-                self.types.data(ret_shallow).clone()
-                && let ok_s = self.types.shallow(ok)
-                && let TyData::Managed(inner) = self.types.data(ok_s).clone()
-                && let inner_s = self.types.shallow(inner)
-                && let TyData::Opaque(OpaqueKind::Task { context, .. }) =
-                    self.types.data(inner_s).clone()
-            {
-                context
-            } else {
-                None
-            };
-            let context = if let (Some(full), Some(exp)) = (full_context, exp_task_ctx)
-                && self.types.can_unify(full, exp)
-            {
-                Some(full)
-            } else {
-                compact_context
-            };
-            let inner = self.types.intern(TyData::Opaque(OpaqueKind::Task {
-                result: res,
-                context,
-            }));
-            let ok = self.types.intern(TyData::Managed(inner));
-            let err = if name == "task_create_owned" {
-                let inputs_ty = self.types.intern(TyData::Tuple(param_tys));
-                self.types.intern(TyData::Adt {
-                    adt: AdtRef(6),
-                    args: vec![inputs_ty],
-                    regions: Vec::new(),
-                    scope_addrs: Vec::new(),
-                })
-            } else {
-                self.types.intern(TyData::Adt {
-                    adt: AdtRef(3),
-                    args: Vec::new(),
-                    regions: Vec::new(),
-                    scope_addrs: Vec::new(),
-                })
-            };
-            let ret_ty = self.types.intern(TyData::ErrorUnion { ok, err });
-            return Some(Expr {
-                kind: ExprKind::Intrinsic { op, args },
-                ty: ret_ty,
-                span,
-            });
-        }
-
-        if op == IntrinsicOp::ThreadScope {
-            let [w_arg, c_arg, p_arg] = arguments else {
-                self.error(diag::CALL_ARITY, span, "`thread_scope` expects 3 arguments");
-                return Some(self.err_expr(span));
-            };
-            let w = self.infer(&w_arg.value);
-            let c = self.infer(&c_arg.value);
-            let p = self.infer(&p_arg.value);
-            let cell_ty = self.types.fresh(VarKind::General);
-            let r1 = self.types.fresh(VarKind::General);
-            let w_expected = self.types.intern(TyData::FnPtr {
-                params: vec![cell_ty],
-                result: r1,
-            });
-            let w = self.coerce_arg(w, w_expected, w_arg.span);
-            let c = self.coerce_arg(c, cell_ty, c_arg.span);
-            let r2 = if let TyData::Closure { params, result, .. } =
-                self.types.data(self.types.shallow(p.ty)).clone()
-                && params.is_empty()
-            {
-                result
-            } else {
-                self.error(
-                    diag::TYPE_MISMATCH,
-                    p_arg.span,
-                    "`thread_scope` third argument must be a 0-argument closure",
-                );
-                self.types.error()
-            };
-            let is_task_transfer =
-                if let TyData::Managed(inner) = self.types.data(self.types.shallow(c.ty)) {
-                    matches!(
-                        self.types.data(self.types.shallow(*inner)),
-                        TyData::Opaque(OpaqueKind::Task { .. })
-                    )
-                } else {
-                    false
-                };
-            let ret_ty = if is_task_transfer {
-                self.types.intern(TyData::Adt {
-                    adt: AdtRef(7),
-                    args: vec![cell_ty, r1, r2],
-                    regions: Vec::new(),
-                    scope_addrs: Vec::new(),
-                })
-            } else {
-                self.types.intern(TyData::Tuple(vec![bool_ty, r1, r2]))
-            };
-            return Some(Expr {
-                kind: ExprKind::Intrinsic {
-                    op,
-                    args: vec![w, c, p],
-                },
-                ty: ret_ty,
-                span,
-            });
-        }
 
         let (param_tys, ret_ty): (Vec<Ty>, Ty) = match op {
             IntrinsicOp::ByteBufferNew => (Vec::new(), bytes_managed),
@@ -1316,7 +1143,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 let inner = self.types.intern(TyData::Opaque(OpaqueKind::Mutex(elem)));
                 let ok = self.types.intern(TyData::Managed(inner));
                 let err = self.types.intern(TyData::Adt {
-                    adt: AdtRef(5),
+                    adt: crate::items::MUTEX_CREATE_ERROR_ADT,
                     args: Vec::new(),
                     regions: Vec::new(),
                     scope_addrs: Vec::new(),
@@ -1352,26 +1179,6 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 });
                 (vec![guard_ref], val_ref)
             }
-            IntrinsicOp::TaskCreate => unreachable!("handled above"),
-            IntrinsicOp::TaskValid => {
-                let res = self.types.fresh(VarKind::General);
-                let inner = self.types.intern(TyData::Opaque(OpaqueKind::Task {
-                    result: res,
-                    context: None,
-                }));
-                let desc = self.types.intern(TyData::Desc(inner));
-                (vec![desc], bool_ty)
-            }
-            IntrinsicOp::TaskYield => {
-                if self.defer_depth > 0 {
-                    self.error(
-                        diag::LOOP_CONTROL,
-                        span,
-                        "cannot suspend with `task_yield` inside a `defer` block",
-                    );
-                }
-                (Vec::new(), unit_ty)
-            }
             IntrinsicOp::YieldNow => {
                 if self.defer_depth > 0 {
                     self.error(
@@ -1383,162 +1190,74 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 (Vec::new(), unit_ty)
             }
             IntrinsicOp::AsyncIsCancelled => (Vec::new(), self.types.bool()),
-            IntrinsicOp::TaskPoll => {
-                let res = self.types.fresh(VarKind::General);
-                let inner = self.types.intern(TyData::Opaque(OpaqueKind::Task {
-                    result: res,
-                    context: None,
-                }));
-                let managed = self.types.intern(TyData::Managed(inner));
-                let task_ref = self.types.intern(TyData::Ref {
-                    region: None,
-                    mutable: true,
-                    pointee: managed,
+            IntrinsicOp::AsyncBlocking => {
+                if self.defer_depth > 0 {
+                    self.error(
+                        diag::LOOP_CONTROL,
+                        span,
+                        "cannot suspend with `blocking` inside a `defer` block",
+                    );
+                }
+                let [f_arg] = arguments else {
+                    self.error(
+                        diag::CALL_ARITY,
+                        span,
+                        format!("`blocking` expects 1 argument, found {}", arguments.len()),
+                    );
+                    return Some(self.err_expr(span));
+                };
+                let f_expr = self.infer(&f_arg.value);
+                let f_ty = self.types.shallow(f_expr.ty);
+                let ret_ty = match self.types.data(f_ty).clone() {
+                    TyData::Closure { params, result, .. } if params.is_empty() => result,
+                    TyData::FnPtr { params, result } if params.is_empty() => result,
+                    TyData::Unit
+                    | TyData::Bool
+                    | TyData::Never
+                    | TyData::Int(_)
+                    | TyData::Float(_)
+                    | TyData::Adt { .. }
+                    | TyData::Tuple(_)
+                    | TyData::Union(_)
+                    | TyData::Array { .. }
+                    | TyData::Slice(_)
+                    | TyData::Ref { .. }
+                    | TyData::ScopePtr { .. }
+                    | TyData::RawPtr { .. }
+                    | TyData::Managed(_)
+                    | TyData::Desc(_)
+                    | TyData::Opaque(_)
+                    | TyData::ErrorUnion { .. }
+                    | TyData::FnPtr { .. }
+                    | TyData::Closure { .. }
+                    | TyData::ImplCallable { .. }
+                    | TyData::Dyn { .. }
+                    | TyData::OwnedDyn { .. }
+                    | TyData::Param(_)
+                    | TyData::SelfParam
+                    | TyData::Assoc { .. }
+                    | TyData::ArrayConst { .. }
+                    | TyData::ConstParam(_)
+                    | TyData::ConstU32(_)
+                    | TyData::Type
+                    | TyData::Var(_)
+                    | TyData::Error => {
+                        self.error(
+                            diag::TYPE_MISMATCH,
+                            f_arg.span,
+                            "`blocking` expects a zero-argument callable `FnOnce() -> T`",
+                        );
+                        return Some(self.err_expr(span));
+                    }
+                };
+                return Some(Expr {
+                    kind: ExprKind::Intrinsic {
+                        op: IntrinsicOp::AsyncBlocking,
+                        args: vec![f_expr],
+                    },
+                    ty: ret_ty,
+                    span,
                 });
-                let ok = self.types.intern(TyData::Adt {
-                    adt: AdtRef(2),
-                    args: vec![res],
-                    regions: Vec::new(),
-                    scope_addrs: Vec::new(),
-                });
-                let err = self.types.intern(TyData::Adt {
-                    adt: AdtRef(4),
-                    args: Vec::new(),
-                    regions: Vec::new(),
-                    scope_addrs: Vec::new(),
-                });
-                (
-                    vec![task_ref],
-                    self.types.intern(TyData::ErrorUnion { ok, err }),
-                )
-            }
-            IntrinsicOp::TaskRequestCancel => {
-                let res = self.types.fresh(VarKind::General);
-                let inner = self.types.intern(TyData::Opaque(OpaqueKind::Task {
-                    result: res,
-                    context: None,
-                }));
-                let managed = self.types.intern(TyData::Managed(inner));
-                let task_ref = self.types.intern(TyData::Ref {
-                    region: None,
-                    mutable: true,
-                    pointee: managed,
-                });
-                (vec![task_ref], unit_ty)
-            }
-            IntrinsicOp::TaskPollClose => {
-                let res = self.types.fresh(VarKind::General);
-                let inner = self.types.intern(TyData::Opaque(OpaqueKind::Task {
-                    result: res,
-                    context: None,
-                }));
-                let managed = self.types.intern(TyData::Managed(inner));
-                let task_ref = self.types.intern(TyData::Ref {
-                    region: None,
-                    mutable: true,
-                    pointee: managed,
-                });
-                let poll_unit = self.types.intern(TyData::Adt {
-                    adt: AdtRef(2),
-                    args: vec![unit_ty],
-                    regions: Vec::new(),
-                    scope_addrs: Vec::new(),
-                });
-                (vec![task_ref], poll_unit)
-            }
-            IntrinsicOp::TaskFinishDestroy => {
-                let res = self.types.fresh(VarKind::General);
-                let inner = self.types.intern(TyData::Opaque(OpaqueKind::Task {
-                    result: res,
-                    context: None,
-                }));
-                let managed = self.types.intern(TyData::Managed(inner));
-                (vec![managed], unit_ty)
-            }
-            IntrinsicOp::AsyncRegistrationStart => {
-                let env = self.types.fresh(VarKind::General);
-                let reg = self.types.fresh(VarKind::General);
-                let req = self.types.fresh(VarKind::General);
-                let drain = self.types.fresh(VarKind::General);
-                let inner = self
-                    .types
-                    .intern(TyData::Opaque(OpaqueKind::AsyncRegistration(env)));
-                let managed = self.types.intern(TyData::Managed(inner));
-                (vec![reg, req, drain, env], managed)
-            }
-            IntrinsicOp::AsyncRegistrationValid => {
-                let env = self.types.fresh(VarKind::General);
-                let inner = self
-                    .types
-                    .intern(TyData::Opaque(OpaqueKind::AsyncRegistration(env)));
-                let desc = self.types.intern(TyData::Desc(inner));
-                (vec![desc], bool_ty)
-            }
-            IntrinsicOp::AsyncRegistrationRequestClose => {
-                let env = self.types.fresh(VarKind::General);
-                let inner = self
-                    .types
-                    .intern(TyData::Opaque(OpaqueKind::AsyncRegistration(env)));
-                let managed = self.types.intern(TyData::Managed(inner));
-                let reg_ref = self.types.intern(TyData::Ref {
-                    region: None,
-                    mutable: true,
-                    pointee: managed,
-                });
-                (vec![reg_ref], unit_ty)
-            }
-            IntrinsicOp::AsyncRegistrationPollClose => {
-                let env = self.types.fresh(VarKind::General);
-                let inner = self
-                    .types
-                    .intern(TyData::Opaque(OpaqueKind::AsyncRegistration(env)));
-                let managed = self.types.intern(TyData::Managed(inner));
-                let reg_ref = self.types.intern(TyData::Ref {
-                    region: None,
-                    mutable: true,
-                    pointee: managed,
-                });
-                let poll_unit = self.types.intern(TyData::Adt {
-                    adt: AdtRef(2),
-                    args: vec![unit_ty],
-                    regions: Vec::new(),
-                    scope_addrs: Vec::new(),
-                });
-                (vec![reg_ref], poll_unit)
-            }
-            IntrinsicOp::AsyncRegistrationFinishDestroy => {
-                let env = self.types.fresh(VarKind::General);
-                let inner = self
-                    .types
-                    .intern(TyData::Opaque(OpaqueKind::AsyncRegistration(env)));
-                let managed = self.types.intern(TyData::Managed(inner));
-                (vec![managed], unit_ty)
-            }
-            IntrinsicOp::RegistrationStart => {
-                let env = self.types.fresh(VarKind::General);
-                let reg = self.types.fresh(VarKind::General);
-                let close = self.types.fresh(VarKind::General);
-                let inner = self
-                    .types
-                    .intern(TyData::Opaque(OpaqueKind::Registration(env)));
-                let managed = self.types.intern(TyData::Managed(inner));
-                (vec![reg, close, env], managed)
-            }
-            IntrinsicOp::RegistrationValid => {
-                let env = self.types.fresh(VarKind::General);
-                let inner = self
-                    .types
-                    .intern(TyData::Opaque(OpaqueKind::Registration(env)));
-                let desc = self.types.intern(TyData::Desc(inner));
-                (vec![desc], bool_ty)
-            }
-            IntrinsicOp::RegistrationClose => {
-                let env = self.types.fresh(VarKind::General);
-                let inner = self
-                    .types
-                    .intern(TyData::Opaque(OpaqueKind::Registration(env)));
-                let managed = self.types.intern(TyData::Managed(inner));
-                (vec![managed], unit_ty)
             }
             IntrinsicOp::MutexUnlock => {
                 let elem = self.types.fresh(VarKind::General);
@@ -1579,7 +1298,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | IntrinsicOp::GoSpawn
             | IntrinsicOp::TaskWait
             | IntrinsicOp::TaskCancel
-            | IntrinsicOp::SelectRace => return None,
+            | IntrinsicOp::SelectRace
+            | IntrinsicOp::TaskIsReady => return None,
             IntrinsicOp::SyncLoad
             | IntrinsicOp::SyncStore
             | IntrinsicOp::SyncFetchAdd
@@ -2044,11 +1764,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     span,
                 });
             }
-            IntrinsicOp::TaskStart
-            | IntrinsicOp::ManagedCreate
-            | IntrinsicOp::OwnedDynCreate
-            | IntrinsicOp::ThreadScope
-            | IntrinsicOp::SyncInit => return None,
+            IntrinsicOp::ManagedCreate | IntrinsicOp::OwnedDynCreate | IntrinsicOp::SyncInit => {
+                return None;
+            }
         };
         if arguments.len() != param_tys.len() {
             self.error(

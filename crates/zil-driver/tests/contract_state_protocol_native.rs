@@ -11,213 +11,6 @@ use contract_semantics_support::{
 use zil_base::ResultCategory;
 
 #[test]
-fn task_resume_local_and_transfer_contracts_execute_natively_on_dual_backends() {
-    let dir = temp_dir("task-contracts-native");
-    let src = r#"
-extern "C" fn putchar(code: i32) -> i32;
-
-resource Token { code: i32 }
-impl Drop for Token {
-    fn drop(self: Self) {
-        unsafe { putchar(self.code) }
-    }
-}
-
-fn local_worker(give tok: Token) -> Token contract { result(give); effects(suspend); resume(local) } {
-    task_yield()
-    return give tok
-}
-
-fn transfer_worker(seed: i32) -> i32 contract { effects(suspend); resume(transfer) } {
-    let saved = seed + 1
-    task_yield()
-    return saved + 4
-}
-
-fn main() -> i32!TaskCreateError {
-    var t1 = task_create(transfer_worker, 37)!
-    var ans = 0
-    loop {
-        match task_poll(t1~) {
-            .ok(p) => {
-                match p {
-                    Poll.Pending() => { continue },
-                    Poll.Ready(v) => { ans = v; break }
-                }
-            },
-            .err(_) => { break }
-        }
-    }
-    task_request_cancel(t1~)
-    loop {
-        match task_poll_close(t1~) {
-            Poll.Pending() => { continue },
-            Poll.Ready(_) => { break }
-        }
-    }
-    task_finish_destroy(give t1)
-
-    let input = Token { code: 65 }
-    var t2 = task_create(local_worker, give input)!
-    loop {
-        match task_poll(t2~) {
-            .ok(p) => {
-                match p {
-                    Poll.Pending() => { continue },
-                    Poll.Ready(tok) => {
-                        let _ = tok
-                        break
-                    }
-                }
-            },
-            .err(_) => { break }
-        }
-    }
-    task_request_cancel(t2~)
-    loop {
-        match task_poll_close(t2~) {
-            Poll.Pending() => { continue },
-            Poll.Ready(_) => { break }
-        }
-    }
-    task_finish_destroy(give t2)
-
-    if ans == 42 {
-        return 0
-    }
-    return 1
-}
-"#;
-    let entry = write_source(&dir, "main.zil", src);
-    let (code, stdout) = build_and_run_dual_with_c(&dir, &entry, &[]);
-    assert_eq!(code, 0);
-    assert_eq!(stdout.as_slice(), b"A");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn extern_async_callback_provider_contracts_and_protocol_state_execute_natively() {
-    let dir = temp_dir("extern-contracts-native");
-    let c_provider = dir.join("provider.c");
-    std::fs::write(
-        &c_provider,
-        r#"
-#include <stdint.h>
-#include <stdlib.h>
-
-typedef int64_t (*cb_fn)(void *, int32_t);
-typedef struct {
-    cb_fn fn;
-    void *ctx;
-    int drained;
-} Provider;
-
-void *p_register(cb_fn fn, void *ctx) {
-    Provider *p = (Provider *)malloc(sizeof(Provider));
-    if (!p) return NULL;
-    p->fn = fn;
-    p->ctx = ctx;
-    p->drained = 0;
-    return (void *)p;
-}
-
-void p_request_close(void *tok) {
-    Provider *p = (Provider *)tok;
-    if (p && p->fn) {
-        (void)p->fn(p->ctx, 40);
-    }
-}
-
-int32_t p_poll_drain(void *tok) {
-    Provider *p = (Provider *)tok;
-    if (!p) return 1;
-    if (!p->drained) {
-        p->drained = 1;
-        return 0;
-    }
-    free(p);
-    return 1;
-}
-"#,
-    )
-    .expect("write provider.c");
-
-    let src = r#"
-extern "C" fn p_register(cb: extern "C" fn(c_handle, i32) -> i64, ctx: c_handle) -> c_handle
-    contract { provides(static_callbacks(), thread_async_callback_register(), thread_async_driver_transfer()); effects(ffi); };
-extern "C" fn p_request_close(tok: c_handle)
-    contract { provides(static_callbacks(), thread_async_callback_request_close(), thread_async_driver_transfer()); effects(ffi); };
-extern "C" fn p_poll_drain(tok: c_handle) -> i32
-    contract { provides(static_callbacks(), thread_async_callback_poll_drain(), thread_async_driver_transfer()); effects(ffi); };
-
-fn close_step<T>(owner: AsyncRegistration<T>~) -> Poll<void>
-    contract { requires(state(owner, Closing, Closed)); provides(on_pending(state(owner, Closing)), on_ready(state(owner, Closed))); }
-{
-    return async_registration_poll_close(owner)
-}
-
-fn retire_owner<T>(give owner: AsyncRegistration<T>)
-    contract { requires(state(owner, Open, Closing, Closed)); provides(retired(owner)); }
-{
-    var cur = give owner
-    async_registration_request_close(cur~)
-    loop {
-        match close_step(cur~) {
-            Poll.Pending() => { continue },
-            Poll.Ready(_) => { break }
-        }
-    }
-    async_registration_finish_destroy_checked(give cur)
-}
-
-fn worker(seed: i32) -> i32 contract { effects(suspend); resume(transfer) } {
-    var acc = seed
-    let cb = move (v: i32) -> i32 => {
-        acc += v
-        return acc
-    }
-    unsafe {
-        var reg = c_register_async(p_register, p_request_close, p_poll_drain, cb)
-        task_yield()
-        retire_owner(give reg)
-    }
-    return seed + 40
-}
-
-fn main() -> i32!TaskCreateError {
-    var t = task_create(worker, 2)!
-    var out = 0
-    loop {
-        match task_poll(t~) {
-            .ok(p) => {
-                match p {
-                    Poll.Pending() => { continue },
-                    Poll.Ready(v) => { out = v; break }
-                }
-            },
-            .err(_) => { break }
-        }
-    }
-    task_request_cancel(t~)
-    loop {
-        match task_poll_close(t~) {
-            Poll.Pending() => { continue },
-            Poll.Ready(_) => { break }
-        }
-    }
-    task_finish_destroy(give t)
-    if out == 42 { return 0 }
-    return 1
-}
-"#;
-    let entry = write_source(&dir, "main.zil", src);
-    let (code, stdout) = build_and_run_dual_with_c(&dir, &entry, &[c_provider]);
-    assert_eq!(code, 0);
-    assert!(stdout.is_empty());
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn invalid_and_unproven_contracts_are_rejected() {
     let dir = temp_dir("contract-negatives");
 
@@ -245,24 +38,7 @@ fn main() -> i32 { let v = 1; return f(v^) }
         "E-SAFETY-CHECK",
     );
 
-    // 3. resume(transfer) suspending with a borrowed local across task_yield().
-    check_rejected(
-        &dir,
-        "resume_transfer_borrowed_local_yield",
-        r#"
-fn f(seed: i32) -> i32 contract { effects(suspend); resume(transfer) } {
-    let x = seed
-    let p = x^
-    task_yield()
-    return p.*
-}
-fn main() -> i32 { return 0 }
-"#,
-        ResultCategory::SafeReject,
-        "E-SAFETY-CHECK",
-    );
-
-    // 4. Unproven effect clauses (spawn, io) remain Unsupported.
+    // 3. Unproven effect clauses (spawn, bogus) remain Unsupported.
     check_rejected(
         &dir,
         "effects_spawn_unsupported",
@@ -284,7 +60,7 @@ fn main() -> i32 { return f() }
         "E-UNSUPPORTED",
     );
 
-    // 5. Unknown contract clause and unknown extern provides clause remain rejected.
+    // 4. Unknown contract clause and unknown extern provides clause remain rejected.
     check_rejected(
         &dir,
         "unknown_clause_unsupported",
@@ -307,7 +83,7 @@ fn main() -> i32 { return 0 }
         "E-UNSUPPORTED",
     );
 
-    // 6. Invalid protocol-state parameter name or state name.
+    // 5. Invalid protocol-state parameter name or state name.
     check_rejected(
         &dir,
         "invalid_state_param",
@@ -329,7 +105,7 @@ fn main() -> i32 { return f(0) }
         "E-RESOURCE-RESULT-MODE",
     );
 
-    // 7. Conflicting callback provider roles on one extern.
+    // 6. Conflicting callback provider roles on one extern.
     check_rejected(
         &dir,
         "conflicting_extern_roles",
@@ -342,202 +118,7 @@ fn main() -> i32 { return 0 }
         "E-FFI-DECLARATION",
     );
 
-    // 8. Swapped callback provider roles in c_register_async.
-    check_rejected(
-        &dir,
-        "swapped_async_callback_roles",
-        r#"
-extern "C" fn p_reg(cb: extern "C" fn(c_handle, i32) -> i64, ctx: c_handle) -> c_handle
-    contract { provides(static_callbacks(), async_callback_poll_drain()); effects(ffi); };
-extern "C" fn p_req(tok: c_handle)
-    contract { provides(static_callbacks(), async_callback_request_close()); effects(ffi); };
-extern "C" fn p_drain(tok: c_handle) -> i32
-    contract { provides(static_callbacks(), async_callback_poll_drain()); effects(ffi); };
-fn main() -> i32 {
-    let cb = move (v: i32) -> i32 => v + 1
-    unsafe {
-        var r = c_register_async(p_reg, p_req, p_drain, cb)
-        async_registration_request_close(r~)
-        loop {
-            match async_registration_poll_close(r~) {
-                Poll.Pending() => { continue },
-                Poll.Ready(_) => { break }
-            }
-        }
-        async_registration_finish_destroy_checked(give r)
-    }
-    return 0
-}
-"#,
-        ResultCategory::SafeReject,
-        "E-SAFETY-CHECK",
-    );
-
-    // 9. Mixing single-thread and threaded callback roles in c_register_async.
-    check_rejected(
-        &dir,
-        "mixed_async_callback_families",
-        r#"
-extern "C" fn p_reg(cb: extern "C" fn(c_handle, i32) -> i64, ctx: c_handle) -> c_handle
-    contract { provides(static_callbacks(), thread_async_callback_register()); effects(ffi); };
-extern "C" fn p_req(tok: c_handle)
-    contract { provides(static_callbacks(), async_callback_request_close()); effects(ffi); };
-extern "C" fn p_drain(tok: c_handle) -> i32
-    contract { provides(static_callbacks(), async_callback_poll_drain()); effects(ffi); };
-fn main() -> i32 {
-    let cb = move (v: i32) -> i32 => v + 1
-    unsafe {
-        var r = c_register_async(p_reg, p_req, p_drain, cb)
-        async_registration_request_close(r~)
-        loop {
-            match async_registration_poll_close(r~) {
-                Poll.Pending() => { continue },
-                Poll.Ready(_) => { break }
-            }
-        }
-        async_registration_finish_destroy_checked(give r)
-    }
-    return 0
-}
-"#,
-        ResultCategory::SafeReject,
-        "E-SAFETY-CHECK",
-    );
-
-    // 10. Non-transfer async provider inside a resume(transfer) function.
-    check_rejected(
-        &dir,
-        "non_transfer_provider_in_resume_transfer",
-        r#"
-extern "C" fn p_reg(cb: extern "C" fn(c_handle, i32) -> i64, ctx: c_handle) -> c_handle
-    contract { provides(static_callbacks(), async_callback_register()); effects(ffi); };
-extern "C" fn p_req(tok: c_handle)
-    contract { provides(static_callbacks(), async_callback_request_close()); effects(ffi); };
-extern "C" fn p_drain(tok: c_handle) -> i32
-    contract { provides(static_callbacks(), async_callback_poll_drain()); effects(ffi); };
-fn worker() -> i32 contract { effects(suspend); resume(transfer) } {
-    let cb = move (v: i32) -> i32 => v + 1
-    unsafe {
-        var r = c_register_async(p_reg, p_req, p_drain, cb)
-        task_yield()
-        async_registration_request_close(r~)
-        loop {
-            match async_registration_poll_close(r~) {
-                Poll.Pending() => { continue },
-                Poll.Ready(_) => { break }
-            }
-        }
-        async_registration_finish_destroy_checked(give r)
-    }
-    return 0
-}
-fn main() -> i32 { return 0 }
-"#,
-        ResultCategory::SafeReject,
-        "E-SAFETY-CHECK",
-    );
-
-    // 11. Transitive suspend via helper holding borrowed local across call in resume(transfer).
-    check_rejected(
-        &dir,
-        "resume_transfer_indirect_helper_borrowed_local",
-        r#"
-fn helper() { task_yield() }
-fn worker(seed: i32) -> i32 contract { effects(suspend); resume(transfer) } {
-    let x = seed
-    let p = x^
-    helper()
-    return p.*
-}
-fn main() -> i32 { return 0 }
-"#,
-        ResultCategory::SafeReject,
-        "E-SAFETY-CHECK",
-    );
-
-    // 12. Transitive suspend helper accepting borrowed &i32 called from resume(transfer).
-    check_rejected(
-        &dir,
-        "resume_transfer_indirect_helper_borrowed_param",
-        r#"
-fn helper(p: i32^) -> i32 {
-    task_yield()
-    return p.*
-}
-fn worker(seed: i32) -> i32 contract { effects(suspend); resume(transfer) } {
-    let x = seed
-    return helper(x^)
-}
-fn main() -> i32 { return 0 }
-"#,
-        ResultCategory::SafeReject,
-        "E-SAFETY-CHECK",
-    );
-
-    // 13. Fail-closed: unannotated extern "C" fn (missing callback_role) in resume(transfer).
-    check_rejected(
-        &dir,
-        "unannotated_extern_provider_in_resume_transfer",
-        r#"
-extern "C" fn p_reg(cb: extern "C" fn(c_handle, i32) -> i64, ctx: c_handle) -> c_handle;
-extern "C" fn p_req(tok: c_handle);
-extern "C" fn p_drain(tok: c_handle) -> i32;
-fn worker() -> i32 contract { effects(suspend); resume(transfer) } {
-    let cb = move (v: i32) -> i32 => v + 1
-    unsafe {
-        var r = c_register_async(p_reg, p_req, p_drain, cb)
-        task_yield()
-        async_registration_request_close(r~)
-        loop {
-            match async_registration_poll_close(r~) {
-                Poll.Pending() => { continue },
-                Poll.Ready(_) => { break }
-            }
-        }
-        async_registration_finish_destroy_checked(give r)
-    }
-    return 0
-}
-fn main() -> i32 { return 0 }
-"#,
-        ResultCategory::SafeReject,
-        "E-SAFETY-CHECK",
-    );
-
-    // 14. Fail-closed: thread_async_callback_* without thread_async_driver_transfer in resume(transfer).
-    check_rejected(
-        &dir,
-        "missing_driver_transfer_in_resume_transfer",
-        r#"
-extern "C" fn p_reg(cb: extern "C" fn(c_handle, i32) -> i64, ctx: c_handle) -> c_handle
-    contract { provides(static_callbacks(), thread_async_callback_register()); effects(ffi); };
-extern "C" fn p_req(tok: c_handle)
-    contract { provides(static_callbacks(), thread_async_callback_request_close()); effects(ffi); };
-extern "C" fn p_drain(tok: c_handle) -> i32
-    contract { provides(static_callbacks(), thread_async_callback_poll_drain()); effects(ffi); };
-fn worker() -> i32 contract { effects(suspend); resume(transfer) } {
-    let cb = move (v: i32) -> i32 => v + 1
-    unsafe {
-        var r = c_register_async(p_reg, p_req, p_drain, cb)
-        task_yield()
-        async_registration_request_close(r~)
-        loop {
-            match async_registration_poll_close(r~) {
-                Poll.Pending() => { continue },
-                Poll.Ready(_) => { break }
-            }
-        }
-        async_registration_finish_destroy_checked(give r)
-    }
-    return 0
-}
-fn main() -> i32 { return 0 }
-"#,
-        ResultCategory::SafeReject,
-        "E-SAFETY-CHECK",
-    );
-
-    // 15. Protocol state contract on non-protocol parameter type (i32).
+    // 7. Protocol state contract on non-protocol parameter type (i32).
     check_rejected(
         &dir,
         "state_contract_on_non_protocol_param",
@@ -547,68 +128,6 @@ fn main() -> i32 { return bad(0) }
 "#,
         ResultCategory::SafeReject,
         "E-RESOURCE-RESULT-MODE",
-    );
-
-    // 16. Unfulfilled provides(on_ready(state(owner, Closed))): fabricating Poll.Ready on Open handle.
-    check_rejected(
-        &dir,
-        "fabricated_poll_ready_violates_closed_contract",
-        r#"
-fn bad<T>(owner: AsyncRegistration<T>~) -> Poll<void>
-    contract { requires(state(owner, Open)); provides(on_ready(state(owner, Closed))); }
-{
-    return Poll.Ready(())
-}
-extern "C" fn p_reg(cb: extern "C" fn(c_handle, i32) -> i64, ctx: c_handle) -> c_handle;
-extern "C" fn p_req(tok: c_handle);
-extern "C" fn p_drain(tok: c_handle) -> i32;
-fn main() -> i32 {
-    let cb = move (v: i32) -> i32 => v + 1
-    unsafe {
-        var r = c_register_async(p_reg, p_req, p_drain, cb)
-        let _ = bad(r~)
-        async_registration_request_close(r~)
-        loop {
-            match async_registration_poll_close(r~) {
-                Poll.Pending() => { continue },
-                Poll.Ready(_) => { break }
-            }
-        }
-        async_registration_finish_destroy_checked(give r)
-    }
-    return 0
-}
-"#,
-        ResultCategory::SafeReject,
-        "E-SAFETY-CHECK",
-    );
-
-    // 17. Unfulfilled provides(retired(owner)): calling finish_destroy without proving Closed.
-    check_rejected(
-        &dir,
-        "unproved_closed_before_finish_destroy",
-        r#"
-fn bad<T>(give owner: AsyncRegistration<T>)
-    contract { requires(state(owner, Open)); provides(retired(owner)); }
-{
-    var cur = give owner
-    async_registration_request_close(cur~)
-    async_registration_finish_destroy_checked(give cur)
-}
-extern "C" fn p_reg(cb: extern "C" fn(c_handle, i32) -> i64, ctx: c_handle) -> c_handle;
-extern "C" fn p_req(tok: c_handle);
-extern "C" fn p_drain(tok: c_handle) -> i32;
-fn main() -> i32 {
-    let cb = move (v: i32) -> i32 => v + 1
-    unsafe {
-        let r = c_register_async(p_reg, p_req, p_drain, cb)
-        bad(give r)
-    }
-    return 0
-}
-"#,
-        ResultCategory::SafeReject,
-        "E-SAFETY-CHECK",
     );
 
     let _ = std::fs::remove_dir_all(&dir);

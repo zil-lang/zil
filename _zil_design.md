@@ -413,26 +413,21 @@ ZIL 的全部源语言类型均唯一归属以下四个类别之一，不允许�
 
 ### 10.1 并发与内存访问规则
 
-- **执行资格与数据竞争自由**：读资格可分份，任何非原子写要求无任何相交读/写持有者。任意两个未同步相交访问若有一方为写，即要求同一份不可复制的执行资格同时存在于两处，静态规则禁止该状态。复制描述不复制或拆分执行资格；同步交接必须经真实 happens-before 建立。
-- **跨线程资格**：`Send`（跨线程安全迁移）与 `Share`（跨线程安全共享）由数据、闭包环境、Cleanup、Resume、allocator、TLS 与 driver 合同联合决定（与 `Linear`、`StableAddr`、`SyncOnly` 同属编译器保留能力 trait，见 [`spec/syntax.md`](spec/syntax.md)）；`Pinned` 不推导线程安全。仅在父线程存活且不由子线程操作/清理的对象不得伪装为子线程载荷。
-- **结构化线程（`thread_scope`）**：`thread_scope(worker, payload, body)`（语法为普通调用，语义保留不可遮蔽）创建真实 OS 线程执行静态 `worker`，父线程执行 `FnOnce` `body` 并在返回前强制 `join`（创建失败时清理已准备 `body` 环境且不运行 `worker`；`join` 无法保证静止时固定 `abort`）。共享借入载荷在创建至 `join` 期间保持活动共享窗口，阻挡父侧相交写、移动或失效扩容；`create`/`join` 建立真实 happens-before。
-- **互斥锁与原子原语**：`Mutex<T>` / `mutex_scope` 基于真实 OS 锁保护临界区，`MutexGuard` 遵循仿射借用与跨线程限制（不可跨越 `thread_scope` 迁移），锁/解锁失败固定 `abort`。`SyncCell` / `atomic_scope` 提供真实硬件原子 load/store/fetch_add 与强 `compare_exchange`，显式核验 `Relaxed`/`Acquire`/`Release`/`AcqRel`/`SeqCst` 内存序矩阵，不使外围非原子字段自动安全。细则见 [`spec/affine-mutex.md`](spec/affine-mutex.md)。
+- **执行资格与数据竞争自由**：读资格可分份，任何非原子写要求无任何相交读/写持有者。任意两个未同步相交访问若有一方为写，即要求同一份不可复制的执行资格同时存在于两处，静态规则禁止该状态。同步交接必须经真实 happens-before 建立。
+- **跨线程资格**：`Send`（跨线程安全迁移）与 `Share`（跨线程安全共享）由数据、闭包环境、Cleanup 与外部边界联合推导（与 `Linear`、`StableAddr`、`SyncOnly` 同属编译器保留能力 trait，见 [`spec/syntax.md`](spec/syntax.md) 与 [`spec/scope.md`](spec/scope.md) §9）；支持 `impl !Send` / `impl !Share` 显式收窄。仅在当前线程或当前同步域内有效的对象（如 `Cell<T>`、`MutexGuard`、`SyncOnly`、裸指针与 `c_handle`）不得跨线程发送或跨挂起点保留。
+- **阻塞与多线程执行**：在异步或多线程上下文中执行可能阻塞 OS 线程的同步工作，统一通过 `blocking(f)` 转交阻塞线程池（要求 `f` 为 `with sync` 且捕获与结果均满足 `Send`），并可通过 `go blocking(...)` 与常规任务并行组合；详见 [`spec/async.md`](spec/async.md) §9。
+- **互斥锁与原子原语**：`Mutex<T>` 基于真实 OS 锁保护临界区，`MutexGuard` 遵循仿射借用、`!Send` 与 `SyncOnly`（不可跨越挂起点持有），锁/解锁失败固定 `abort`。`AtomicI32`/`AtomicI64`/`AtomicU64`/`AtomicUsize`（及 `atomic_scope`）提供真实硬件原子 load/store/fetch_add 与强 `compare_exchange`，显式核验 `Relaxed`/`Acquire`/`Release`/`AcqRel`/`SeqCst` 内存序矩阵。细则见 [`spec/affine-mutex.md`](spec/affine-mutex.md)。
 
 <a id="ZIL-ASYNC"></a>
 
-### 10.2 异步任务、取消、外部登记与 FFI
+### 10.2 非染色无栈异步、取消与 FFI
 
-- **Direct vs Suspend 与拥有 `Task<T>`**：无挂起函数使用普通 Direct ABI；可能挂起的函数（显式 `effects(suspend)`、`resume(...)` 或可达 `task_yield()`）使用显式 SABI（`init`/`poll`/`request_cancel`/`poll_close`/`finish_destroy`）。同步入口、普通函数指针、裸 OS 线程 worker 与 FFI 回调不得直接进入 Suspend 图或隐式阻塞。无环子帧按并存区间静态布局；挂起递归环须使用显式间接存储，不隐式堆装箱。
-  - `task_create(worker, args...) -> Task<T>!TaskCreateError` 显式可失败创建拥有任务（分配失败清理已转交输入恰一次）；
-  - `task_poll(task~) -> Poll<T>!TaskPollState` 推进任务，`Ready(T)` 仅移出结果一次；
-  - `task_request_cancel(task~)` 幂等请求取消；
-  - `task_poll_close(task~) -> Poll<()>` 按创建序排空子帧与外部根；
-  - `task_finish_destroy(give task)` 仅消费已达 `Closed` 的任务头（未 `Closed` 固定中止）。Direct 默认 `Drop` 仅在已证 `Closed` 或关闭必同步完成时合法。细则见 [`spec/task-owned-aggregates.md`](spec/task-owned-aggregates.md)。
-- **异常与 `PendingExit`**：不得先展开直接调用栈再声称其局部缓冲已移交异步 draining；发布给外部的地址必须位于稳定帧、稳定包或结构化同步作用域覆盖的存储内。Suspend 边界将 panic 转为 `PendingExit(Panic)`，与 `Error`/`Cancel` 共用确定性收口（主体异常优先，其次按创建序选择未观察子错误），清理期二次 panic 按固定策略进入 Faulted/abort。
-- **外部用户与登记对象**：全部外部使用者（callback、timer、waker、DMA、OS 登记）均纳入静止条件；`active == 0` 单独不证明未来无新回调，须取得提供者 no-future / drain 保证后方能回收。
-  - **同线程登记**：`unsafe c_register(register, close, callback)` 产出 `Registration<F>`，`registration_valid` 只读观察，`registration_close(give owner)` 强关闭后销毁环境。
-  - **跨线程可轮询登记**：`unsafe c_register_async(register, request_close, poll_drain, callback)` 产出 `AsyncRegistration<F>`，绑定 `Open`/`Closing`/`Closed` 三态协议，经 `async_registration_request_close`、`async_registration_poll_close`（`Ready` 证明 `Closed`）与 `async_registration_finish_destroy` 守住回收边界；`FnMut`、`ClosedEnvironment`、`Send`、`SyncDrop` 与密封 `ThreadCallable` 各自独立核验。细则见 [`spec/threaded-foreign-registration.md`](spec/threaded-foreign-registration.md)。
-- **设备与 C FFI**：CPU release/acquire 不替代 DMA 映射与设备屏障。FFI 调用、裸指针解引用/偏移与登记必须位于 `unsafe` 块内（裸指针规则见 [`spec/syntax.md`](spec/syntax.md)）；`provides(noescape(...))`、`provides(static_callbacks())` 与 `effects(ffi)` 均为显式 `unsafe` 承诺，不得跨界 unwind、`longjmp` 或挂起。`T^&`、`T~&`、`c_void^&`、`c_void~&`、`T^&?`（空指针 niche）、`c_handle`（`c_null()`）、`c_wstr`（静态 UTF-16 NUL 终结只读指针）、`extern "C" fn(...) -> T` 与标量类型按目标 C ABI 传递。`unsafe c_with_callback(register, close, f~, body)` 在稳定栈槽上运行同步外部回调循环，关闭确保 no-future 后释放独占借用，无隐式堆分配。
+- **完整规范见 [`spec/async.md`](spec/async.md)（§1–§12）**（示例与 Rust/Go 对照见 [`docs/guide/async-guide.md`](docs/guide/async-guide.md)）：
+  - **无栈非染色异步**：函数不写 `async`/`.await`，编译器按函数体与跨包有效签名自动推导“可能挂起”属性；普通不挂起函数使用直接 ABI（零异步开销），可能挂起函数使用可恢复双 ABI 与编译期定长稳定帧，自动固定且不在宿主路径产生隐式堆装箱。
+  - **禁止挂起边界**：`sync { ... }` 与 `with sync` 显式禁止挂起；`Drop`、`Linear::abandon`、`defer`、`blocking(...)` 回调与 `extern "C"` 外部函数及回调均不得挂起；`SyncOnly` 值不得跨挂起点存活。
+  - **结构化任务与等待**：`go expr` 与 `go@s expr` 启动归属于词法任务域的任务 `Task<@s, T>`（支持 `t.wait()`、`t.cancel() -> T?`、`t.is_ready()`）；退出任务域前自动取消并等待所有未完成子任务静止。`select { ... }` 对多路就绪事件竞速并取消未中标分支。
+  - **协作取消、`for` 自动 `close` 与标准库原语**：取消是协作式的，只在取消点（`yield_now()`、等待/阻塞点）生效；清理与返回值交付期间屏蔽取消。`for` 循环离开任何控制流路径时对定义了 `close(self)` 的迭代器自动调用 `close`（异步源可据此挂起并完成静止）。标准库 [`lib/std/task.zil`](lib/std/task.zil) 提供零隐式堆的 `Signal`、`Limit`/`Permit<@l>`、`Chan<T>`、`TaskSet<@s, T>`、`task.Mutex<T>`、`sleep*`/`timeout*`、`try_join` 等原语。
+- **设备与 C FFI**：CPU release/acquire 不替代 DMA 映射与设备屏障。FFI 调用、裸指针解引用/偏移与回调绑定必须位于 `unsafe` 块内（裸指针规则见 [`spec/syntax.md`](spec/syntax.md)）；`provides(noescape(...))`、`provides(static_callbacks())` 与 `effects(ffi)` 均为显式 `unsafe` 承诺，不得跨界 unwind、`longjmp` 或挂起。`T^&`、`T~&`、`c_void^&`、`c_void~&`、`T^&?`（空指针 niche）、`c_handle`（`c_null()`）、`c_wstr`（静态 UTF-16 NUL 终结只读指针）、`extern "C" fn(...) -> T` 与标量类型按目标 C ABI 传递。`unsafe c_with_callback(register, close, f~, body)` 在稳定栈槽上运行同步外部回调循环，关闭确保 no-future 后释放独占借用，无隐式堆分配。
 
 ---
 

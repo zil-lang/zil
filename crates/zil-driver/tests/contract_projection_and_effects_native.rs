@@ -2018,9 +2018,9 @@ fn raw_wire_complete_type_graph_param_dyn_and_opaque_checked() {
                         adt: ctx_adt,
                         args: empty_args,
                     });
-                    let task_ty = tys.intern(TyKind::Opaque(OpaqueTy::Task {
-                        result: unit_ty,
-                        context: Some(ctx_ty),
+                    let task_ty = tys.intern(TyKind::Opaque(OpaqueTy::AsyncTask {
+                        region: Region::Static,
+                        result: ctx_ty,
                     }));
                     tys.intern(TyKind::Ref {
                         region: Region::Static,

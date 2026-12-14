@@ -1282,24 +1282,6 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                     region: Region::Static,
                 })
             }
-            TyData::Opaque(OpaqueKind::Task { result, context }) => {
-                let result = self.lower_ty(result, span)?;
-                let context = match context {
-                    Some(c) => Some(self.lower_ty(c, span)?),
-                    None => None,
-                };
-                TyKind::Opaque(OpaqueTy::Task { result, context })
-            }
-            TyData::Opaque(OpaqueKind::Registration(environment)) => {
-                TyKind::Opaque(OpaqueTy::Registration {
-                    environment: self.lower_ty(environment, span)?,
-                })
-            }
-            TyData::Opaque(OpaqueKind::AsyncRegistration(environment)) => {
-                TyKind::Opaque(OpaqueTy::AsyncRegistration {
-                    environment: self.lower_ty(environment, span)?,
-                })
-            }
             TyData::Opaque(OpaqueKind::ForeignCallback { params, result }) => {
                 let mut ps = Vec::with_capacity(params.len());
                 for p in params {

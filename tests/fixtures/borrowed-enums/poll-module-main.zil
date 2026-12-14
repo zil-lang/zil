@@ -1,6 +1,6 @@
 import api
-fn bridge<@a>(value:Poll<i32^a>!TaskPollState)->Poll<i32^a>!TaskPollState{return api.relay(value)}
-fn main()->i32!TaskPollState{
+fn bridge<@a>(value:api.Poll<i32^a>!api.PollErr)->api.Poll<i32^a>!api.PollErr{return api.relay(value)}
+fn main()->i32!api.PollErr{
  let number=39
  var spare=1
  let failed=api.failed(spare^)

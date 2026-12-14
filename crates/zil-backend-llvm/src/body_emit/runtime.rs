@@ -30,17 +30,8 @@ pub fn prepare_verified_body_units<'a>(
         header.push_str("declare ptr @_beginthreadex(ptr, i32, ptr, ptr, i32, ptr)\n");
         header.push_str("declare i32 @WaitForSingleObject(ptr, i32)\n");
         header.push_str("declare i32 @CloseHandle(ptr)\n");
-        header.push_str("declare ptr @ConvertThreadToFiber(ptr)\n");
-        header.push_str("declare ptr @CreateFiberEx(i64, i64, i32, ptr, ptr)\n");
-        header.push_str("declare void @SwitchToFiber(ptr)\n");
-        header.push_str("declare void @DeleteFiber(ptr)\n");
         header.push_str("declare void @Sleep(i32)\n");
-        header.push_str("%__zil_task_hdr = type { i32, ptr, ptr, ptr, ptr, ptr, ptr }\n");
     } else {
-        header.push_str("declare i32 @getcontext(ptr)\n");
-        header.push_str("declare void @makecontext(ptr, ptr, i32, ...)\n");
-        header.push_str("declare i32 @swapcontext(ptr, ptr)\n");
-        header.push_str("declare i32 @mprotect(ptr, i64, i32)\n");
         header.push_str("declare i32 @pthread_create(ptr, ptr, ptr, ptr)\n");
         header.push_str("declare i32 @pthread_join(i64, ptr)\n");
         header.push_str("declare i32 @sched_yield()\n");
@@ -48,12 +39,7 @@ pub fn prepare_verified_body_units<'a>(
         header.push_str("declare i32 @pthread_mutex_destroy(ptr)\n");
         header.push_str("declare i32 @pthread_mutex_lock(ptr)\n");
         header.push_str("declare i32 @pthread_mutex_unlock(ptr)\n");
-        header.push_str(
-            "%__zil_task_hdr = type { i32, ptr, [128 x i64], [128 x i64], [9216 x i64], ptr, ptr }\n",
-        );
     }
-    header.push_str("%__zil_reg_hdr = type { i32, ptr, ptr, ptr }\n");
-    header.push_str("%__zil_areg_hdr = type { i32, i32, i32, ptr, ptr, ptr, ptr }\n");
     header.push_str("%__zil_scope_arena = type { ptr, ptr, ptr, ptr, ptr, i64 }\n");
     header.push_str("%__zil_scope_seg = type { ptr, i64 }\n");
     header.push_str("%__zil_scope_dtor = type { ptr, ptr, ptr }\n");
@@ -62,6 +48,7 @@ pub fn prepare_verified_body_units<'a>(
     header.push_str("%__zil_pool_meta = type { i32, i8 }\n");
     header.push_str("%__zil_async_scope = type { ptr }\n");
     header.push_str("%__zil_async_task = type { i32, i32, i32, i32, i32, i32, i32, i64, ptr, ptr, ptr, ptr, ptr, ptr, ptr }\n");
+    header.push_str("%__zil_async_blocking = type { i32, i32, i64, ptr, ptr, ptr, ptr }\n");
 
     let target_entry = entry_name.unwrap_or("main");
     let custom_entry = target_entry != "main";
@@ -80,44 +67,20 @@ pub fn prepare_verified_body_units<'a>(
 
     let prune_exe = emit_c_main && main_fn.is_some();
     let single_exe = actual_units == 1 && prune_exe;
-    let mut reach = if prune_exe {
+    let reach = if prune_exe {
         compute_codegen_reachability(module, main_fn.as_ref().map(|(id, _, _)| *id))
     } else {
         CodegenReachability::all(module)
     };
-    if actual_units > 1 {
-        // Preserve multi-unit runtime helper definitions/declarations in unit 0..N
-        // while pruning all unreachable ZIL/std functions across units.
-        reach.uses_regs = true;
-        reach.uses_aregs = true;
-    }
     let runtime_linkage = if single_exe { "internal " } else { "" };
 
     let mut runtime_defs = String::with_capacity(4096);
-    runtime_defs.push_str("@__zil_current_task = thread_local global ptr null\n");
-    runtime_defs.push_str("@__zil_task_cancel_trap = thread_local global i1 false\n");
-    if is_windows {
-        runtime_defs.push_str("@__zil_current_fiber = thread_local global ptr null\n");
-    }
     runtime_defs.push_str("@zil_process_argc = global i32 0\n");
     runtime_defs.push_str("@zil_process_argv = global ptr null\n");
 
     let mut runtime_decls = String::with_capacity(512);
-    runtime_decls.push_str("@__zil_current_task = external thread_local global ptr\n");
-    runtime_decls.push_str("@__zil_task_cancel_trap = external thread_local global i1\n");
-    if is_windows {
-        runtime_decls.push_str("@__zil_current_fiber = external thread_local global ptr\n");
-        runtime_decls.push_str("declare ptr @__zil_ensure_fiber()\n");
-    }
     runtime_decls.push_str("@zil_process_argc = external global i32\n");
     runtime_decls.push_str("@zil_process_argv = external global ptr\n");
-    runtime_decls.push_str("declare void @__zil_reg_drop_frame(ptr)\n");
-    runtime_decls.push_str("declare void @__zil_task_drop_frame(ptr)\n");
-    runtime_decls.push_str("declare void @__zil_areg_mark_closing(ptr)\n");
-    runtime_decls.push_str("declare void @__zil_areg_request_close(ptr)\n");
-    runtime_decls.push_str("declare i1 @__zil_areg_poll_close(ptr)\n");
-    runtime_decls.push_str("declare void @__zil_areg_finish_destroy(ptr)\n");
-    runtime_decls.push_str("declare void @__zil_areg_drop_frame(ptr)\n");
     if reach.uses_scope_arena {
         runtime_decls.push_str("declare ptr @__zil_scope_arena_new(i64)\n");
         runtime_decls.push_str("declare ptr @__zil_scope_arena_alloc(ptr, i64, i64)\n");
@@ -150,435 +113,6 @@ pub fn prepare_verified_body_units<'a>(
         stackless_rt::emit_stackless_async_runtime_decls(&mut runtime_decls);
     }
 
-    if reach.uses_tasks && is_windows {
-        runtime_defs.push_str(
-            "define ptr @__zil_ensure_fiber() {\n\
-entry:\n\
-  %cur = load ptr, ptr @__zil_current_fiber\n\
-  %has = icmp ne ptr %cur, null\n\
-  br i1 %has, label %ret_cur, label %convert\n\
-convert:\n\
-  %fib = call ptr @ConvertThreadToFiber(ptr null)\n\
-  %ok = icmp ne ptr %fib, null\n\
-  br i1 %ok, label %save, label %fail\n\
-save:\n\
-  store ptr %fib, ptr @__zil_current_fiber\n\
-  ret ptr %fib\n\
-ret_cur:\n\
-  ret ptr %cur\n\
-fail:\n\
-  call void @abort()\n\
-  unreachable\n\
-}\n\
-define void @__zil_task_drop_frame(ptr %child) {\n\
-entry:\n\
-  %is_null = icmp eq ptr %child, null\n\
-  br i1 %is_null, label %done, label %check\n\
-check:\n\
-  %st_p = getelementptr inbounds %__zil_task_hdr, ptr %child, i32 0, i32 0\n\
-  %st = load i32, ptr %st_p\n\
-  switch i32 %st, label %close_unstarted [\n\
-    i32 1, label %req_close\n\
-    i32 2, label %close_ready\n\
-    i32 4, label %drive_close\n\
-    i32 5, label %do_free\n\
-    i32 6, label %done\n\
-  ]\n\
-req_close:\n\
-  store i32 4, ptr %st_p\n\
-  br label %drive_close\n\
-drive_close:\n\
-  %prev = load ptr, ptr @__zil_current_task\n\
-  %cfib = call ptr @__zil_ensure_fiber()\n\
-  %cctx = getelementptr inbounds %__zil_task_hdr, ptr %child, i32 0, i32 2\n\
-  store ptr %cfib, ptr %cctx\n\
-  %wctx = getelementptr inbounds %__zil_task_hdr, ptr %child, i32 0, i32 3\n\
-  %wfib = load ptr, ptr %wctx\n\
-  store ptr %child, ptr @__zil_current_task\n\
-  store ptr %wfib, ptr @__zil_current_fiber\n\
-  call void @SwitchToFiber(ptr %wfib)\n\
-  store ptr %cfib, ptr @__zil_current_fiber\n\
-  store ptr %prev, ptr @__zil_current_task\n\
-  %st2 = load i32, ptr %st_p\n\
-  %is_closed = icmp eq i32 %st2, 5\n\
-  br i1 %is_closed, label %do_free, label %maybe_yield\n\
-maybe_yield:\n\
-  %has_parent = icmp ne ptr %prev, null\n\
-  br i1 %has_parent, label %yield_parent, label %drive_close\n\
-yield_parent:\n\
-  %pcctx = getelementptr inbounds %__zil_task_hdr, ptr %prev, i32 0, i32 2\n\
-  %pcfib = load ptr, ptr %pcctx\n\
-  call void @SwitchToFiber(ptr %pcfib)\n\
-  br label %drive_close\n\
-close_unstarted:\n\
-  %da_slot = getelementptr inbounds %__zil_task_hdr, ptr %child, i32 0, i32 6\n\
-  %da_fn = load ptr, ptr %da_slot\n\
-  %has_da = icmp ne ptr %da_fn, null\n\
-  br i1 %has_da, label %call_da, label %close_ready\n\
-call_da:\n\
-  store ptr null, ptr %da_slot\n\
-  call void %da_fn(ptr %child)\n\
-  br label %close_ready\n\
-close_ready:\n\
-  store i32 5, ptr %st_p\n\
-  br label %do_free\n\
-do_free:\n\
-  store i32 6, ptr %st_p\n\
-  %wf_slot = getelementptr inbounds %__zil_task_hdr, ptr %child, i32 0, i32 3\n\
-  %wf = load ptr, ptr %wf_slot\n\
-  %has_wf = icmp ne ptr %wf, null\n\
-  br i1 %has_wf, label %del_fiber, label %free_now\n\
-del_fiber:\n\
-  store ptr null, ptr %wf_slot\n\
-  call void @DeleteFiber(ptr %wf)\n\
-  br label %free_now\n\
-free_now:\n\
-  call void @free(ptr %child)\n\
-  br label %done\n\
-done:\n\
-  ret void\n\
-}\n",
-        );
-    } else if reach.uses_tasks {
-        runtime_defs.push_str(
-            "define void @__zil_task_drop_frame(ptr %child) {\n\
-entry:\n\
-  %is_null = icmp eq ptr %child, null\n\
-  br i1 %is_null, label %done, label %check\n\
-check:\n\
-  %st_p = getelementptr inbounds %__zil_task_hdr, ptr %child, i32 0, i32 0\n\
-  %st = load i32, ptr %st_p\n\
-  switch i32 %st, label %close_unstarted [\n\
-    i32 1, label %req_close\n\
-    i32 2, label %close_ready\n\
-    i32 4, label %drive_close\n\
-    i32 5, label %do_free\n\
-    i32 6, label %done\n\
-  ]\n\
-req_close:\n\
-  store i32 4, ptr %st_p\n\
-  br label %drive_close\n\
-drive_close:\n\
-  %prev = load ptr, ptr @__zil_current_task\n\
-  store ptr %child, ptr @__zil_current_task\n\
-  %cctx = getelementptr inbounds %__zil_task_hdr, ptr %child, i32 0, i32 2\n\
-  %wctx = getelementptr inbounds %__zil_task_hdr, ptr %child, i32 0, i32 3\n\
-  %sc1 = call i32 @swapcontext(ptr %cctx, ptr %wctx)\n\
-  %sc1_ok = icmp eq i32 %sc1, 0\n\
-  br i1 %sc1_ok, label %after_sc1, label %sys_abort\n\
-after_sc1:\n\
-  store ptr %prev, ptr @__zil_current_task\n\
-  %st2 = load i32, ptr %st_p\n\
-  %is_closed = icmp eq i32 %st2, 5\n\
-  br i1 %is_closed, label %do_free, label %maybe_yield\n\
-maybe_yield:\n\
-  %has_parent = icmp ne ptr %prev, null\n\
-  br i1 %has_parent, label %yield_parent, label %drive_close\n\
-yield_parent:\n\
-  %pcctx = getelementptr inbounds %__zil_task_hdr, ptr %prev, i32 0, i32 2\n\
-  %pwctx = getelementptr inbounds %__zil_task_hdr, ptr %prev, i32 0, i32 3\n\
-  %sc2 = call i32 @swapcontext(ptr %pwctx, ptr %pcctx)\n\
-  %sc2_ok = icmp eq i32 %sc2, 0\n\
-  br i1 %sc2_ok, label %drive_close, label %sys_abort\n\
-close_unstarted:\n\
-  %da_slot = getelementptr inbounds %__zil_task_hdr, ptr %child, i32 0, i32 6\n\
-  %da_fn = load ptr, ptr %da_slot\n\
-  %has_da = icmp ne ptr %da_fn, null\n\
-  br i1 %has_da, label %call_da, label %close_ready\n\
-call_da:\n\
-  store ptr null, ptr %da_slot\n\
-  call void %da_fn(ptr %child)\n\
-  br label %close_ready\n\
-close_ready:\n\
-  store i32 5, ptr %st_p\n\
-  br label %do_free\n\
-do_free:\n\
-  store i32 6, ptr %st_p\n\
-  %gp_slot = getelementptr inbounds %__zil_task_hdr, ptr %child, i32 0, i32 5\n\
-  %gp = load ptr, ptr %gp_slot\n\
-  %has_gp = icmp ne ptr %gp, null\n\
-  br i1 %has_gp, label %unprotect, label %free_now\n\
-unprotect:\n\
-  %up_rc = call i32 @mprotect(ptr %gp, i64 4096, i32 3)\n\
-  %up_ok = icmp eq i32 %up_rc, 0\n\
-  br i1 %up_ok, label %free_now, label %sys_abort\n\
-free_now:\n\
-  call void @free(ptr %child)\n\
-  br label %done\n\
-sys_abort:\n\
-  call void @abort()\n\
-  unreachable\n\
-done:\n\
-  ret void\n\
-}\n",
-        );
-    }
-    if reach.uses_regs {
-        runtime_defs.push_str(
-            "define void @__zil_reg_drop_frame(ptr %frame) {\n\
-entry:\n\
-  %is_null = icmp eq ptr %frame, null\n\
-  br i1 %is_null, label %done, label %close_step\n\
-close_step:\n\
-  %gate_p = getelementptr inbounds %__zil_reg_hdr, ptr %frame, i32 0, i32 0\n\
-  store i32 2, ptr %gate_p\n\
-  %cfn_p = getelementptr inbounds %__zil_reg_hdr, ptr %frame, i32 0, i32 2\n\
-  %cfn = load ptr, ptr %cfn_p\n\
-  %has_cfn = icmp ne ptr %cfn, null\n\
-  br i1 %has_cfn, label %check_tok, label %drop_env\n\
-check_tok:\n\
-  store ptr null, ptr %cfn_p\n\
-  %tok_p = getelementptr inbounds %__zil_reg_hdr, ptr %frame, i32 0, i32 1\n\
-  %tok = load ptr, ptr %tok_p\n\
-  %has_tok = icmp ne ptr %tok, null\n\
-  br i1 %has_tok, label %call_close, label %drop_env\n\
-call_close:\n\
-  call void %cfn(ptr %tok)\n\
-  br label %drop_env\n\
-drop_env:\n\
-  %dfn_p = getelementptr inbounds %__zil_reg_hdr, ptr %frame, i32 0, i32 3\n\
-  %dfn = load ptr, ptr %dfn_p\n\
-  %has_dfn = icmp ne ptr %dfn, null\n\
-  br i1 %has_dfn, label %call_drop, label %do_free\n\
-call_drop:\n\
-  store ptr null, ptr %dfn_p\n\
-  call void %dfn(ptr %frame)\n\
-  br label %do_free\n\
-do_free:\n\
-  call void @free(ptr %frame)\n\
-  br label %done\n\
-done:\n\
-  ret void\n\
-}\n",
-        );
-    }
-    if reach.uses_aregs {
-        runtime_defs.push_str(
-            "define void @__zil_areg_mark_closing(ptr %frame) {\n\
-entry:\n\
-  %gate_p = getelementptr inbounds %__zil_areg_hdr, ptr %frame, i32 0, i32 0\n\
-  %g0 = load atomic i32, ptr %gate_p acquire, align 4\n\
-  br label %loop\n\
-loop:\n\
-  %g = phi i32 [ %g0, %entry ], [ %g_next, %retry ]\n\
-  %already = icmp uge i32 %g, 2\n\
-  br i1 %already, label %done, label %try_cas\n\
-try_cas:\n\
-  %target = or i32 %g, 2\n\
-  %res = cmpxchg ptr %gate_p, i32 %g, i32 %target acq_rel acquire\n\
-  %ok = extractvalue { i32, i1 } %res, 1\n\
-  br i1 %ok, label %done, label %retry\n\
-retry:\n\
-  %g_next = extractvalue { i32, i1 } %res, 0\n\
-  br label %loop\n\
-done:\n\
-  ret void\n\
-}\n\
-define void @__zil_areg_request_close(ptr %frame) {\n\
-entry:\n\
-  %is_null = icmp eq ptr %frame, null\n\
-  br i1 %is_null, label %done, label %mark\n\
-mark:\n\
-  call void @__zil_areg_mark_closing(ptr %frame)\n\
-  %drv_p = getelementptr inbounds %__zil_areg_hdr, ptr %frame, i32 0, i32 1\n\
-  %lock_res = cmpxchg ptr %drv_p, i32 0, i32 1 acq_rel acquire\n\
-  %got_lock = extractvalue { i32, i1 } %lock_res, 1\n\
-  br i1 %got_lock, label %check_sent, label %done\n\
-check_sent:\n\
-  %sent_p = getelementptr inbounds %__zil_areg_hdr, ptr %frame, i32 0, i32 2\n\
-  %sent = load i32, ptr %sent_p\n\
-  %need_send = icmp eq i32 %sent, 0\n\
-  br i1 %need_send, label %do_send, label %unlock\n\
-do_send:\n\
-  store i32 1, ptr %sent_p\n\
-  %rfn_p = getelementptr inbounds %__zil_areg_hdr, ptr %frame, i32 0, i32 4\n\
-  %rfn = load ptr, ptr %rfn_p\n\
-  %tok_p = getelementptr inbounds %__zil_areg_hdr, ptr %frame, i32 0, i32 3\n\
-  %tok_i64 = load atomic i64, ptr %tok_p acquire, align 8\n\
-  %tok = inttoptr i64 %tok_i64 to ptr\n\
-  %has_rfn = icmp ne ptr %rfn, null\n\
-  %has_tok = icmp ne ptr %tok, null\n\
-  %can_call = and i1 %has_rfn, %has_tok\n\
-  br i1 %can_call, label %call_req, label %unlock\n\
-call_req:\n\
-  call void %rfn(ptr %tok)\n\
-  br label %unlock\n\
-unlock:\n\
-  store atomic i32 0, ptr %drv_p release, align 4\n\
-  br label %done\n\
-done:\n\
-  ret void\n\
-}\n\
-define i1 @__zil_areg_poll_close(ptr %frame) {\n\
-entry:\n\
-  %is_null = icmp eq ptr %frame, null\n\
-  br i1 %is_null, label %ret_ready, label %try_lock\n\
-try_lock:\n\
-  %drv_p = getelementptr inbounds %__zil_areg_hdr, ptr %frame, i32 0, i32 1\n\
-  %lock_res = cmpxchg ptr %drv_p, i32 0, i32 1 acq_rel acquire\n\
-  %got_lock = extractvalue { i32, i1 } %lock_res, 1\n\
-  br i1 %got_lock, label %ensure_req, label %ret_pending\n\
-ensure_req:\n\
-  %sent_p = getelementptr inbounds %__zil_areg_hdr, ptr %frame, i32 0, i32 2\n\
-  %sent = load i32, ptr %sent_p\n\
-  %need_send = icmp eq i32 %sent, 0\n\
-  br i1 %need_send, label %do_req, label %check_gate\n\
-do_req:\n\
-  call void @__zil_areg_mark_closing(ptr %frame)\n\
-  store i32 1, ptr %sent_p\n\
-  %rfn_p = getelementptr inbounds %__zil_areg_hdr, ptr %frame, i32 0, i32 4\n\
-  %rfn = load ptr, ptr %rfn_p\n\
-  %tok_p0 = getelementptr inbounds %__zil_areg_hdr, ptr %frame, i32 0, i32 3\n\
-  %tok0_i64 = load atomic i64, ptr %tok_p0 acquire, align 8\n\
-  %tok0 = inttoptr i64 %tok0_i64 to ptr\n\
-  %has_rfn = icmp ne ptr %rfn, null\n\
-  %has_tok0 = icmp ne ptr %tok0, null\n\
-  %can_req = and i1 %has_rfn, %has_tok0\n\
-  br i1 %can_req, label %call_req, label %check_gate\n\
-call_req:\n\
-  call void %rfn(ptr %tok0)\n\
-  br label %check_gate\n\
-check_gate:\n\
-  %gate_p = getelementptr inbounds %__zil_areg_hdr, ptr %frame, i32 0, i32 0\n\
-  %g = load atomic i32, ptr %gate_p acquire, align 4\n\
-  %is_closed = icmp eq i32 %g, 4\n\
-  br i1 %is_closed, label %unlock_ready, label %check_idle\n\
-check_idle:\n\
-  %is_idle = icmp eq i32 %g, 2\n\
-  br i1 %is_idle, label %call_drain, label %unlock_pending\n\
-call_drain:\n\
-  %pfn_p = getelementptr inbounds %__zil_areg_hdr, ptr %frame, i32 0, i32 5\n\
-  %pfn = load ptr, ptr %pfn_p\n\
-  %tok_p = getelementptr inbounds %__zil_areg_hdr, ptr %frame, i32 0, i32 3\n\
-  %tok_i64 = load atomic i64, ptr %tok_p acquire, align 8\n\
-  %tok = inttoptr i64 %tok_i64 to ptr\n\
-  %has_pfn = icmp ne ptr %pfn, null\n\
-  %has_tok = icmp ne ptr %tok, null\n\
-  %can_drain = and i1 %has_pfn, %has_tok\n\
-  br i1 %can_drain, label %do_drain, label %cleanup\n\
-do_drain:\n\
-  %rc = call i32 %pfn(ptr %tok)\n\
-  %rc_pend = icmp eq i32 %rc, 0\n\
-  br i1 %rc_pend, label %unlock_pending, label %check_rc_one\n\
-check_rc_one:\n\
-  %rc_done = icmp eq i32 %rc, 1\n\
-  br i1 %rc_done, label %recheck_idle, label %invalid_drain\n\
-recheck_idle:\n\
-  %g2 = load atomic i32, ptr %gate_p acquire, align 4\n\
-  %still_idle = icmp eq i32 %g2, 2\n\
-  br i1 %still_idle, label %cleanup, label %unlock_pending\n\
-cleanup:\n\
-  %dfn_p = getelementptr inbounds %__zil_areg_hdr, ptr %frame, i32 0, i32 6\n\
-  %dfn = load ptr, ptr %dfn_p\n\
-  %has_dfn = icmp ne ptr %dfn, null\n\
-  br i1 %has_dfn, label %call_drop, label %publish_closed\n\
-call_drop:\n\
-  store ptr null, ptr %dfn_p\n\
-  call void %dfn(ptr %frame)\n\
-  br label %publish_closed\n\
-publish_closed:\n\
-  store atomic i32 4, ptr %gate_p release, align 4\n\
-  br label %unlock_ready\n\
-invalid_drain:\n\
-  store atomic i32 0, ptr %drv_p release, align 4\n\
-  call void @abort()\n\
-  unreachable\n\
-unlock_pending:\n\
-  store atomic i32 0, ptr %drv_p release, align 4\n\
-  br label %ret_pending\n\
-unlock_ready:\n\
-  store atomic i32 0, ptr %drv_p release, align 4\n\
-  br label %ret_ready\n\
-ret_pending:\n\
-  ret i1 0\n\
-ret_ready:\n\
-  ret i1 1\n\
-}\n\
-define void @__zil_areg_finish_destroy(ptr %frame) {\n\
-entry:\n\
-  %is_null = icmp eq ptr %frame, null\n\
-  br i1 %is_null, label %done, label %check\n\
-check:\n\
-  %gate_p = getelementptr inbounds %__zil_areg_hdr, ptr %frame, i32 0, i32 0\n\
-  %g = load atomic i32, ptr %gate_p acquire, align 4\n\
-  %is_closed = icmp eq i32 %g, 4\n\
-  br i1 %is_closed, label %do_free, label %early_abort\n\
-early_abort:\n\
-  call void @abort()\n\
-  unreachable\n\
-do_free:\n\
-  call void @free(ptr %frame)\n\
-  br label %done\n\
-done:\n\
-  ret void\n\
-}\n",
-        );
-        if is_windows {
-            runtime_defs.push_str(
-                "define void @__zil_areg_drop_frame(ptr %frame) {\n\
-entry:\n\
-  %is_null = icmp eq ptr %frame, null\n\
-  br i1 %is_null, label %done, label %loop\n\
-loop:\n\
-  %ready = call i1 @__zil_areg_poll_close(ptr %frame)\n\
-  br i1 %ready, label %finish, label %maybe_yield\n\
-maybe_yield:\n\
-  %cur = load ptr, ptr @__zil_current_task\n\
-  %in_task = icmp ne ptr %cur, null\n\
-  br i1 %in_task, label %yield_task, label %loop\n\
-yield_task:\n\
-  %st_p = getelementptr inbounds %__zil_task_hdr, ptr %cur, i32 0, i32 0\n\
-  %cur_st = load i32, ptr %st_p\n\
-  %is_cl = icmp eq i32 %cur_st, 4\n\
-  %next_st = select i1 %is_cl, i32 4, i32 1\n\
-  store i32 %next_st, ptr %st_p\n\
-  %cctx = getelementptr inbounds %__zil_task_hdr, ptr %cur, i32 0, i32 2\n\
-  %cfib = load ptr, ptr %cctx\n\
-  call void @SwitchToFiber(ptr %cfib)\n\
-  br label %loop\n\
-finish:\n\
-  call void @__zil_areg_finish_destroy(ptr %frame)\n\
-  br label %done\n\
-done:\n\
-  ret void\n\
-}\n",
-            );
-        } else {
-            runtime_defs.push_str(
-                "define void @__zil_areg_drop_frame(ptr %frame) {\n\
-entry:\n\
-  %is_null = icmp eq ptr %frame, null\n\
-  br i1 %is_null, label %done, label %loop\n\
-loop:\n\
-  %ready = call i1 @__zil_areg_poll_close(ptr %frame)\n\
-  br i1 %ready, label %finish, label %maybe_yield\n\
-maybe_yield:\n\
-  %cur = load ptr, ptr @__zil_current_task\n\
-  %in_task = icmp ne ptr %cur, null\n\
-  br i1 %in_task, label %yield_task, label %loop\n\
-yield_task:\n\
-  %st_p = getelementptr inbounds %__zil_task_hdr, ptr %cur, i32 0, i32 0\n\
-  %cur_st = load i32, ptr %st_p\n\
-  %is_cl = icmp eq i32 %cur_st, 4\n\
-  %next_st = select i1 %is_cl, i32 4, i32 1\n\
-  store i32 %next_st, ptr %st_p\n\
-  %cctx = getelementptr inbounds %__zil_task_hdr, ptr %cur, i32 0, i32 2\n\
-  %wctx = getelementptr inbounds %__zil_task_hdr, ptr %cur, i32 0, i32 3\n\
-  %sc = call i32 @swapcontext(ptr %wctx, ptr %cctx)\n\
-  %sc_ok = icmp eq i32 %sc, 0\n\
-  br i1 %sc_ok, label %loop, label %sys_abort\n\
-sys_abort:\n\
-  call void @abort()\n\
-  unreachable\n\
-finish:\n\
-  call void @__zil_areg_finish_destroy(ptr %frame)\n\
-  br label %done\n\
-done:\n\
-  ret void\n\
-}\n",
-            );
-        }
-    }
     if reach.uses_scope_arena {
         let _ = writeln!(
             runtime_defs,
@@ -1385,18 +919,10 @@ fail:\n\
             "_beginthreadex",
             "WaitForSingleObject",
             "CloseHandle",
-            "ConvertThreadToFiber",
-            "CreateFiberEx",
-            "SwitchToFiber",
-            "DeleteFiber",
             "Sleep",
         ]);
     } else {
         emitted_foreigns.extend([
-            "getcontext",
-            "makecontext",
-            "swapcontext",
-            "mprotect",
             "pthread_create",
             "pthread_join",
             "sched_yield",

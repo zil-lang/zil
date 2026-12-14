@@ -431,12 +431,9 @@ pub fn run_batch(input_dir: [u8]^, output_dir: [u8]^) -> void!BatchError {
     }) {
         .err(_) => { return BatchError.Allocation },
         .ok(cell) => {
-            let (created, child_rc, parent_rc) = thread_scope(
-                worker,
-                cell,
-                () -> i32 => worker(cell)
-            )
-            if !created { return BatchError.ThreadFailed }
+            let child = go worker(cell)
+            let parent_rc = worker(cell)
+            let child_rc = child.wait()
             if child_rc != 0 || parent_rc != 0 {
                 if child_rc == 2 || parent_rc == 2 { return BatchError.WriteFailed }
                 return BatchError.ProcessFailed

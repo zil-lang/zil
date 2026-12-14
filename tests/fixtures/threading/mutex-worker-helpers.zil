@@ -17,11 +17,14 @@ fn worker(cell:Mutex<i32>)->i32{
     return 1
 }
 fn run(cell:Mutex<i32>)->i32{
-    let (created,child,parent)=thread_scope(worker,cell,()->i32=>worker(cell))
-    if !created{return 90}
+    let t = go worker(cell)
+    let parent = worker(cell)
+    let child = t.wait()
     var guard=mutex_lock(cell)
     let value=mutex_value(guard~)
-    if value.*==2 && child==0 && parent==0{return 0}
+    let count=value.*
+    mutex_unlock(guard)
+    if count==2 && child==0 && parent==0{return 0}
     return 92
 }
 fn entry()->i32!MutexCreateError{

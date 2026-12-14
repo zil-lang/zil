@@ -1206,11 +1206,8 @@ fn ty_needs_drop(ty: Ty, items: &Items<'_>, types: &Types, seen: &mut Vec<AdtRef
             | OpaqueKind::ScopeArena(_)
             | OpaqueKind::Mutex(_)
             | OpaqueKind::MutexGuard(_)
-            | OpaqueKind::Task { .. }
             | OpaqueKind::AsyncTaskScope(_)
-            | OpaqueKind::AsyncTask { .. }
-            | OpaqueKind::Registration(_)
-            | OpaqueKind::AsyncRegistration(_),
+            | OpaqueKind::AsyncTask { .. },
         ) => true,
         TyData::Opaque(OpaqueKind::Cell(inner)) => ty_needs_drop(*inner, items, types, seen),
         TyData::Tuple(elems) | TyData::Union(elems) => {

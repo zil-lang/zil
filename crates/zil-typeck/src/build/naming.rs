@@ -467,25 +467,6 @@ pub(super) fn hash_canonical_ty(
                     h.update(&[4]);
                     hash_canonical_ty(types, items, *e, h, next);
                 }
-                OpaqueKind::Task { result, context } => {
-                    h.update(&[5]);
-                    hash_canonical_ty(types, items, *result, h, next);
-                    match context {
-                        Some(ctx) => {
-                            h.update(&[1]);
-                            hash_canonical_ty(types, items, *ctx, h, next);
-                        }
-                        None => h.update(&[0]),
-                    }
-                }
-                OpaqueKind::Registration(e) => {
-                    h.update(&[6]);
-                    hash_canonical_ty(types, items, *e, h, next);
-                }
-                OpaqueKind::AsyncRegistration(e) => {
-                    h.update(&[7]);
-                    hash_canonical_ty(types, items, *e, h, next);
-                }
                 OpaqueKind::ForeignHandle => h.update(&[8]),
                 OpaqueKind::ForeignCallback { params, result } => {
                     h.update(&[9]);
@@ -811,25 +792,6 @@ pub(super) fn format_mono_ty(
             }
             OpaqueKind::MutexGuard(e) => {
                 out.push_str("MutexGuard<");
-                format_mono_ty(types, items, *e, out, depth + 1, max_depth);
-                out.push('>');
-            }
-            OpaqueKind::Task { result, context } => {
-                out.push_str("Task<");
-                format_mono_ty(types, items, *result, out, depth + 1, max_depth);
-                if let Some(ctx) = context {
-                    out.push(',');
-                    format_mono_ty(types, items, *ctx, out, depth + 1, max_depth);
-                }
-                out.push('>');
-            }
-            OpaqueKind::Registration(e) => {
-                out.push_str("Registration<");
-                format_mono_ty(types, items, *e, out, depth + 1, max_depth);
-                out.push('>');
-            }
-            OpaqueKind::AsyncRegistration(e) => {
-                out.push_str("AsyncRegistration<");
                 format_mono_ty(types, items, *e, out, depth + 1, max_depth);
                 out.push('>');
             }

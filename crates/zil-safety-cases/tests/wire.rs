@@ -328,7 +328,7 @@ fn main() -> i32 {
         "cross-concrete-type DynSlotImpl substitution must be rejected"
     );
 
-    // Attack 3: inject a TaskYield suspension effect into an authorized DynSlotImpl body.
+    // Attack 3: inject a YieldNow suspension effect into an authorized DynSlotImpl body.
     let mut attack3 = decoded.clone();
     let a_method_id = attack3.dyn_impls[a_impl_idx].methods[0];
     let unit_ty = attack3.tys.intern(zil_ir::body::TyKind::Unit);
@@ -343,7 +343,7 @@ fn main() -> i32 {
     let old_entry_term = std::mem::replace(
         &mut a_body.blocks[0].terminator,
         Terminator::Call {
-            callee: Callee::Intrinsic(IntrinsicOp::TaskYield),
+            callee: Callee::Intrinsic(IntrinsicOp::YieldNow),
             args: Vec::new(),
             dest: zil_ir::body::Place::local(tmp_local),
             target: next_block,
@@ -358,11 +358,11 @@ fn main() -> i32 {
     let d3 = decode_module(&encode_module(&attack3)).expect("decode attack3");
     assert!(
         check_module(d3, &cert, CheckBudget { steps: 1_000_000 }).is_err(),
-        "TaskYield effect inside synchronous DynSlotImpl must be rejected"
+        "YieldNow effect inside synchronous DynSlotImpl must be rejected"
     );
 
-    // Attack 4: transitive Suspend — inject TaskYield into `spoof`, and make A::read
-    // call `spoof` via `Callee::Direct` (A::read itself has no direct TaskYield).
+    // Attack 4: transitive Suspend — inject YieldNow into `spoof`, and make A::read
+    // call `spoof` via `Callee::Direct` (A::read itself has no direct YieldNow).
     let mut attack4 = decoded.clone();
     let unit_ty4 = attack4.tys.intern(zil_ir::body::TyKind::Unit);
     let spoof_body = &mut attack4.functions[spoof_id.index()].body;
@@ -376,7 +376,7 @@ fn main() -> i32 {
     let s_old = std::mem::replace(
         &mut spoof_body.blocks[0].terminator,
         Terminator::Call {
-            callee: Callee::Intrinsic(IntrinsicOp::TaskYield),
+            callee: Callee::Intrinsic(IntrinsicOp::YieldNow),
             args: Vec::new(),
             dest: zil_ir::body::Place::local(s_tmp),
             target: s_next,
@@ -418,6 +418,6 @@ fn main() -> i32 {
     let d4 = decode_module(&encode_module(&attack4)).expect("decode attack4");
     assert!(
         check_module(d4, &cert, CheckBudget { steps: 1_000_000 }).is_err(),
-        "transitive DynSlotImpl -> helper -> TaskYield must be rejected"
+        "transitive DynSlotImpl -> helper -> YieldNow must be rejected"
     );
 }

@@ -633,7 +633,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 }
                 let operands: Vec<Operand> = args.iter().map(|a| self.operand(a)).collect();
                 let target = self.new_block(span);
-                let cancel = if matches!(op, IntrinsicOp::TaskYield | IntrinsicOp::YieldNow)
+                let cancel = if matches!(op, IntrinsicOp::YieldNow | IntrinsicOp::AsyncBlocking)
                     && !self.in_defer_unwind
                 {
                     Some(self.build_cancel_block(span))
@@ -1692,7 +1692,9 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     continue_to: head,
                     depth: self.frames.len(),
                 });
+                self.enter_frame();
                 self.effect(body);
+                self.exit_frame(span);
                 self.loops.pop();
                 self.goto(head, span);
                 self.cur = exit;

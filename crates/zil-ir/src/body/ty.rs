@@ -119,16 +119,6 @@ pub enum OpaqueTy {
         payload: TyId,
         region: Region,
     },
-    Registration {
-        environment: TyId,
-    },
-    AsyncRegistration {
-        environment: TyId,
-    },
-    Task {
-        result: TyId,
-        context: Option<TyId>,
-    },
     ForeignHandle,
     CWideString,
     /// Opaque C void target (`c_void`), valid only behind `RawPtr` (`c_void^&` / `c_void~&`).
@@ -715,6 +705,7 @@ impl TyTable {
                 | OpaqueTy::ForeignCallback { .. }
                 | OpaqueTy::PoolKey { .. } => ValueClass::Copy,
                 OpaqueTy::MutexGuard { .. }
+                | OpaqueTy::SyncCell(_)
                 | OpaqueTy::ScopeArena { .. }
                 | OpaqueTy::Pool { .. }
                 | OpaqueTy::Vec { .. }
@@ -724,11 +715,7 @@ impl TyTable {
                 OpaqueTy::ByteBuffer
                 | OpaqueTy::CVoid
                 | OpaqueTy::OwnedStore { .. }
-                | OpaqueTy::Mutex { .. }
-                | OpaqueTy::Registration { .. }
-                | OpaqueTy::AsyncRegistration { .. }
-                | OpaqueTy::Task { .. }
-                | OpaqueTy::SyncCell(_) => ValueClass::NotValue,
+                | OpaqueTy::Mutex { .. } => ValueClass::NotValue,
             },
         }
     }
@@ -890,9 +877,6 @@ impl TyTable {
                 OpaqueTy::Mutex { payload } => self.is_linear_in(*payload, visiting),
                 OpaqueTy::ByteBuffer
                 | OpaqueTy::MutexGuard { .. }
-                | OpaqueTy::Registration { .. }
-                | OpaqueTy::AsyncRegistration { .. }
-                | OpaqueTy::Task { .. }
                 | OpaqueTy::ForeignHandle
                 | OpaqueTy::CWideString
                 | OpaqueTy::CVoid
@@ -976,18 +960,16 @@ impl TyTable {
                 | OpaqueTy::Vec { element } => self.is_send_in(*element, visiting),
                 OpaqueTy::Mutex { payload } => self.is_send_in(*payload, visiting),
                 OpaqueTy::AsyncTask { result, .. } => self.is_send_in(*result, visiting),
-                OpaqueTy::MutexGuard { .. } | OpaqueTy::AsyncTaskScope { .. } => false,
+                OpaqueTy::MutexGuard { .. }
+                | OpaqueTy::AsyncTaskScope { .. }
+                | OpaqueTy::ForeignHandle => false,
                 OpaqueTy::ByteBuffer
-                | OpaqueTy::ForeignHandle
                 | OpaqueTy::CWideString
                 | OpaqueTy::CVoid
                 | OpaqueTy::ForeignCallback { .. }
                 | OpaqueTy::SyncCell(_)
                 | OpaqueTy::ScopeArena { .. }
-                | OpaqueTy::PoolKey { .. }
-                | OpaqueTy::Registration { .. }
-                | OpaqueTy::AsyncRegistration { .. }
-                | OpaqueTy::Task { .. } => true,
+                | OpaqueTy::PoolKey { .. } => true,
             },
             TyKind::Dyn { .. } | TyKind::OwnedDyn { .. } | TyKind::Param(_) => true,
         };
@@ -1035,6 +1017,7 @@ impl TyTable {
             }),
             TyKind::Adt { adt, args } => self.get_adt(*adt).is_some_and(|def| {
                 !def.not_share
+                    && !(def.not_send && self.class(ty, &ParamEnv::default()) == ValueClass::Copy)
                     && def.variants.iter().enumerate().all(|(v, variant)| {
                         (0..variant.fields.len()).all(|f| {
                             self.field_ty(
@@ -1050,23 +1033,20 @@ impl TyTable {
             TyKind::Opaque(o) => match o {
                 OpaqueTy::Cell { .. }
                 | OpaqueTy::AsyncTaskScope { .. }
-                | OpaqueTy::AsyncTask { .. } => false,
+                | OpaqueTy::AsyncTask { .. }
+                | OpaqueTy::ForeignHandle => false,
                 OpaqueTy::OwnedStore { element }
                 | OpaqueTy::Pool { element }
                 | OpaqueTy::Vec { element } => self.is_share_in(*element, visiting),
                 OpaqueTy::Mutex { payload } => self.is_send_in(*payload, visiting),
                 OpaqueTy::MutexGuard { payload, .. } => self.is_share_in(*payload, visiting),
                 OpaqueTy::ByteBuffer
-                | OpaqueTy::ForeignHandle
                 | OpaqueTy::CWideString
                 | OpaqueTy::CVoid
                 | OpaqueTy::ForeignCallback { .. }
                 | OpaqueTy::SyncCell(_)
                 | OpaqueTy::ScopeArena { .. }
-                | OpaqueTy::PoolKey { .. }
-                | OpaqueTy::Registration { .. }
-                | OpaqueTy::AsyncRegistration { .. }
-                | OpaqueTy::Task { .. } => true,
+                | OpaqueTy::PoolKey { .. } => true,
             },
             TyKind::Dyn { .. } | TyKind::OwnedDyn { .. } | TyKind::Param(_) => true,
         };
@@ -1740,23 +1720,6 @@ impl TyTable {
                 TyKind::Opaque(OpaqueTy::Cell { inner: ia }),
                 TyKind::Opaque(OpaqueTy::Cell { inner: ib }),
             ) => self.same_erased_region(*ia, *ib),
-            (
-                TyKind::Opaque(OpaqueTy::Task {
-                    result: ra,
-                    context: ca,
-                }),
-                TyKind::Opaque(OpaqueTy::Task {
-                    result: rb,
-                    context: cb,
-                }),
-            ) => {
-                self.same_erased_region(*ra, *rb)
-                    && match (ca, cb) {
-                        (None, None) => true,
-                        (Some(a), Some(b)) => self.same_erased_region(*a, *b),
-                        (None, Some(_)) | (Some(_), None) => false,
-                    }
-            }
             (TyKind::Dyn { def: da, .. }, TyKind::Dyn { def: db, .. }) => da == db,
             (
                 TyKind::OwnedDyn {
@@ -2026,16 +1989,6 @@ pub fn map_kind(
                 payload: ty(payload),
                 region: region(r),
             },
-            OpaqueTy::Registration { environment } => OpaqueTy::Registration {
-                environment: ty(environment),
-            },
-            OpaqueTy::AsyncRegistration { environment } => OpaqueTy::AsyncRegistration {
-                environment: ty(environment),
-            },
-            OpaqueTy::Task { result, context } => OpaqueTy::Task {
-                result: ty(result),
-                context: context.map(ty),
-            },
             OpaqueTy::ForeignCallback { params, result } => OpaqueTy::ForeignCallback {
                 params: params.into_iter().map(&mut *ty).collect(),
                 result: ty(result),
@@ -2064,16 +2017,6 @@ fn opaque_contents(o: &OpaqueTy) -> Option<Vec<TyId>> {
         OpaqueTy::AsyncTask { result, .. } => Some(vec![*result]),
         OpaqueTy::Cell { inner } => Some(vec![*inner]),
         OpaqueTy::Mutex { payload } | OpaqueTy::MutexGuard { payload, .. } => Some(vec![*payload]),
-        OpaqueTy::Registration { environment } | OpaqueTy::AsyncRegistration { environment } => {
-            Some(vec![*environment])
-        }
-        OpaqueTy::Task { result, context } => {
-            let mut v = vec![*result];
-            if let Some(c) = context {
-                v.push(*c);
-            }
-            Some(v)
-        }
         OpaqueTy::CWideString => None,
     }
 }

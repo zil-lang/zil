@@ -518,8 +518,8 @@ fn main() -> i32 {
     let old = c.val.replace(20)
     c.val.set(old + c.val.get())
     let local_sum = c.val.get()
-    let (ok, w_res, p_res) = thread_scope(worker, local_sum, () -> i32 => 0)
-    if ok && w_res == 42 && p_res == 0 {
+    let w_res = blocking(() => worker(local_sum))
+    if w_res == 42 {
         return 42
     }
     return 1
@@ -820,7 +820,7 @@ fn main() -> i32 {
 }
 
 #[test]
-fn reject_sharing_cell_ref_across_thread_scope() {
+fn reject_sharing_cell_ref_across_blocking_thread() {
     // §12 L533: 共享借用 Cell 字段后跨线程传递 -> 拒绝
     let dir = temp_dir("reject-cell-ref-thread");
     let src = r#"
@@ -830,7 +830,7 @@ fn worker(c: Cell<i32>^) -> i32 {
 
 fn main() -> i32 {
     let cell = Cell.new(5)
-    let (_ok, r1, _r2) = thread_scope(worker, cell^, () -> i32 => 0)
+    let r1 = blocking(() => worker(cell^))
     return r1
 }
 "#;
@@ -839,7 +839,7 @@ fn main() -> i32 {
 }
 
 #[test]
-fn reject_sending_not_send_struct_across_thread_scope() {
+fn reject_sending_not_send_struct_across_blocking_thread() {
     // §9: impl !Send for LocalOnly {} 不可跨线程发送 -> 拒绝
     let dir = temp_dir("reject-not-send-thread");
     let src = r#"
@@ -855,7 +855,7 @@ fn worker(x: LocalOnly) -> i32 {
 
 fn main() -> i32 {
     let lo = LocalOnly { v: 7 }
-    let (_ok, r1, _r2) = thread_scope(worker, lo, () -> i32 => 0)
+    let r1 = blocking(() => worker(lo))
     return r1
 }
 "#;

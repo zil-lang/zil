@@ -168,7 +168,6 @@ impl<'a> PreparedBodyUnits<'a> {
         let fn_cfg = FnEmitConfig {
             is_windows: self.is_windows,
             internalize: self.single_exe,
-            emit_cancel_clear: self.reach.uses_tasks,
             stackless_suspends: &self.stackless_suspends,
             closure_to_fn: &self.closure_fn_by_def,
             syms: &self.syms,
@@ -302,7 +301,6 @@ impl<'a> PreparedBodyUnits<'a> {
                         fn_id: FnId(0),
                         body: &empty_body,
                         is_windows: self.is_windows,
-                        emit_cancel_clear: false,
                         is_stackless_frame: false,
                         stackless_suspends: &self.stackless_suspends,
                         closure_to_fn: &self.closure_fn_by_def,
@@ -804,7 +802,6 @@ struct FnEmitter<'a> {
     fn_id: FnId,
     body: &'a Body,
     is_windows: bool,
-    emit_cancel_clear: bool,
     is_stackless_frame: bool,
     stackless_suspends: &'a [bool],
     closure_to_fn: &'a std::collections::HashMap<zil_ir::body::ClosureId, usize>,
@@ -849,7 +846,6 @@ fn emit_function_decl(
 struct FnEmitConfig<'a> {
     is_windows: bool,
     internalize: bool,
-    emit_cancel_clear: bool,
     stackless_suspends: &'a [bool],
     closure_to_fn: &'a std::collections::HashMap<zil_ir::body::ClosureId, usize>,
     syms: &'a [String],
@@ -875,7 +871,6 @@ fn emit_function(
     let sym = &cfg.syms[fn_id.index()];
     let is_windows = cfg.is_windows;
     let internalize = cfg.internalize;
-    let emit_cancel_clear = cfg.emit_cancel_clear;
     let tys = &module.tys;
     let ret = llvm_ty(tys, func.sig.result)?;
     let noalias_flags = eligible_noalias_params(module, func);
@@ -918,7 +913,6 @@ fn emit_function(
             fn_id,
             body: &func.body,
             is_windows,
-            emit_cancel_clear,
             is_stackless_frame: false,
             stackless_suspends: cfg.stackless_suspends,
             closure_to_fn: cfg.closure_to_fn,
@@ -988,7 +982,6 @@ fn emit_dyn_vtables(
                 fn_id: FnId(0),
                 body: &empty_body,
                 is_windows: cfg.is_windows,
-                emit_cancel_clear: false,
                 is_stackless_frame: false,
                 stackless_suspends: cfg.stackless_suspends,
                 closure_to_fn: cfg.closure_to_fn,
@@ -1105,7 +1098,6 @@ fn emit_slot_dtors(
                 fn_id: FnId(0),
                 body: &empty_body,
                 is_windows: cfg.is_windows,
-                emit_cancel_clear: false,
                 is_stackless_frame: false,
                 stackless_suspends: cfg.stackless_suspends,
                 closure_to_fn: cfg.closure_to_fn,
@@ -1137,9 +1129,6 @@ fn emit_slot_dtors(
 pub(crate) struct CodegenReachability {
     pub(crate) fns: Vec<bool>,
     pub(crate) dyn_impls: Vec<bool>,
-    pub(crate) uses_tasks: bool,
-    pub(crate) uses_regs: bool,
-    pub(crate) uses_aregs: bool,
     pub(crate) uses_bytes_grow: bool,
     pub(crate) uses_scope_arena: bool,
     pub(crate) uses_compact_arena: bool,
@@ -1207,6 +1196,8 @@ impl CodegenReachability {
                             | IntrinsicOp::TaskCancel
                             | IntrinsicOp::SelectRace
                             | IntrinsicOp::AsyncIsCancelled
+                            | IntrinsicOp::TaskIsReady
+                            | IntrinsicOp::AsyncBlocking
                     ) {
                         uses_stackless_async = true;
                     }
@@ -1236,9 +1227,6 @@ impl CodegenReachability {
         Self {
             fns: vec![true; module.functions.len()],
             dyn_impls: vec![true; module.dyn_impls.len()],
-            uses_tasks: true,
-            uses_regs: true,
-            uses_aregs: true,
             uses_bytes_grow,
             uses_scope_arena,
             uses_compact_arena,
@@ -1262,9 +1250,6 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
     let mut reach = CodegenReachability {
         fns: vec![false; module.functions.len()],
         dyn_impls: vec![false; module.dyn_impls.len()],
-        uses_tasks: false,
-        uses_regs: false,
-        uses_aregs: false,
         uses_bytes_grow: false,
         uses_scope_arena: false,
         uses_compact_arena: false,
@@ -1378,28 +1363,6 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                             IntrinsicOp::ByteBufferPush => {
                                 reach.uses_bytes_grow = true;
                             }
-                            IntrinsicOp::TaskStart
-                            | IntrinsicOp::TaskCreate
-                            | IntrinsicOp::TaskYield
-                            | IntrinsicOp::TaskValid
-                            | IntrinsicOp::TaskPoll
-                            | IntrinsicOp::TaskRequestCancel
-                            | IntrinsicOp::TaskPollClose
-                            | IntrinsicOp::TaskFinishDestroy => {
-                                reach.uses_tasks = true;
-                            }
-                            IntrinsicOp::RegistrationStart
-                            | IntrinsicOp::RegistrationValid
-                            | IntrinsicOp::RegistrationClose => {
-                                reach.uses_regs = true;
-                            }
-                            IntrinsicOp::AsyncRegistrationStart
-                            | IntrinsicOp::AsyncRegistrationValid
-                            | IntrinsicOp::AsyncRegistrationRequestClose
-                            | IntrinsicOp::AsyncRegistrationPollClose
-                            | IntrinsicOp::AsyncRegistrationFinishDestroy => {
-                                reach.uses_aregs = true;
-                            }
                             IntrinsicOp::ScopeArenaNew {
                                 addr: ScopeAddr::Native,
                             }
@@ -1458,7 +1421,9 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                             | IntrinsicOp::TaskWait
                             | IntrinsicOp::TaskCancel
                             | IntrinsicOp::SelectRace
-                            | IntrinsicOp::AsyncIsCancelled => {
+                            | IntrinsicOp::AsyncIsCancelled
+                            | IntrinsicOp::TaskIsReady
+                            | IntrinsicOp::AsyncBlocking => {
                                 reach.uses_stackless_async = true;
                             }
                             IntrinsicOp::CellNew
@@ -1500,7 +1465,6 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                             | IntrinsicOp::SyncCompareExchange
                             | IntrinsicOp::ManagedCreate
                             | IntrinsicOp::OwnedDynCreate
-                            | IntrinsicOp::ThreadScope
                             | IntrinsicOp::SyncInit
                             | IntrinsicOp::ScopedCallback
                             | IntrinsicOp::SyncLoadOrdered(_)
@@ -1609,27 +1573,12 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                     enqueue_ty(*result, &mut visited_tys, &mut ty_queue);
                 }
                 TyKind::Opaque(op) => match op {
-                    OpaqueTy::Task { result, context } => {
-                        reach.uses_tasks = true;
-                        enqueue_ty(*result, &mut visited_tys, &mut ty_queue);
-                        if let Some(ctx) = context {
-                            enqueue_ty(*ctx, &mut visited_tys, &mut ty_queue);
-                        }
-                    }
                     OpaqueTy::AsyncTaskScope { .. } => {
                         reach.uses_stackless_async = true;
                     }
                     OpaqueTy::AsyncTask { result, .. } => {
                         reach.uses_stackless_async = true;
                         enqueue_ty(*result, &mut visited_tys, &mut ty_queue);
-                    }
-                    OpaqueTy::Registration { environment } => {
-                        reach.uses_regs = true;
-                        enqueue_ty(*environment, &mut visited_tys, &mut ty_queue);
-                    }
-                    OpaqueTy::AsyncRegistration { environment } => {
-                        reach.uses_aregs = true;
-                        enqueue_ty(*environment, &mut visited_tys, &mut ty_queue);
                     }
                     OpaqueTy::ScopeArena { addr } => match addr {
                         ScopeAddr::Native => reach.uses_scope_arena = true,

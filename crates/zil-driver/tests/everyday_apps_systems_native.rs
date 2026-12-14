@@ -427,8 +427,8 @@ fn main() -> i32 {
         "E-SAFETY-",
     );
 
-    // Control 2 (HTTP mini service domain): moving a Mutex containing a foreign-Drop
-    // `TcpListener` across `thread_scope` must be rejected by the independent verifier.
+    // Control 2 (HTTP mini service domain): moving a `!Send` listener wrapper
+    // across `blocking` onto an OS thread must be rejected by the independent verifier.
     assert_safe_reject(
         &work,
         "http_mutex_listener_thread_escape.zil",
@@ -439,10 +439,10 @@ struct ServerState {
     listener: net.TcpListener
 }
 
-fn server_worker(cell: Mutex<ServerState>) -> i32 {
-    var guard = mutex_lock(cell)
-    let state = mutex_value(guard~)
-    match state.listener.local_port() {
+impl !Send for ServerState {}
+
+fn server_worker(st: ServerState) -> i32 {
+    match st.listener.local_port() {
         .ok(_) => { return 0 },
         .err(_) => { return 1 }
     }
@@ -452,14 +452,8 @@ fn main() -> i32 {
     match net.TcpListener.bind(net.localhost(), 0) {
         .err(_) => { return 1 },
         .ok(listener) => {
-            match mutex_create(ServerState { listener: listener }) {
-                .err(_) => { return 2 },
-                .ok(cell) => {
-                    let (ok, child, parent) = thread_scope(server_worker, cell, () -> i32 => 0)
-                    if !ok { return 3 }
-                    return child + parent
-                }
-            }
+            let st = ServerState { listener: listener }
+            return blocking(() => server_worker(st))
         }
     }
 }
@@ -468,7 +462,7 @@ fn main() -> i32 {
     );
 
     // Control 3 (File batch processor domain): sending a locked `MutexGuard`
-    // across `thread_scope` to a worker thread must be rejected.
+    // across `blocking` onto a worker thread must be rejected.
     assert_safe_reject(
         &work,
         "file_batch_mutex_guard_thread_escape.zil",
@@ -488,9 +482,7 @@ fn main() -> i32!MutexCreateError {
         next_index: 0
     })!
     let guard = mutex_lock(cell)
-    let (ok, child, parent) = thread_scope(bad_worker, guard, () -> i32 => 0)
-    if !ok { return 1 }
-    return child + parent
+    return blocking(() => bad_worker(guard))
 }
 "#,
         "E-SAFETY-",

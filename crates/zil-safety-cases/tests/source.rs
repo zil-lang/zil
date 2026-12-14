@@ -1075,15 +1075,28 @@ fn dyn_owned_user_drop_store_is_admitted_end_to_end() {
     assert_eq!(format!("{:?}", verdict(lowered.module)), "Accepted");
 }
 
-// ---- P3 concurrency & async protocols (Task, Mutex, AsyncRegistration) -----
+// ---- P3 concurrency & stackless async protocols ----------------------------
 
 #[test]
-fn task_owner_transport_closed_task_fnonce_is_admitted_end_to_end() {
-    let src = include_str!(
-        "../../../tests/language-readiness/task-owner-transport/closed-task-fnonce.zil"
-    );
+fn stackless_async_go_select_and_blocking_admitted_end_to_end() {
+    let src = r#"
+fn worker(x: i32) -> i32 {
+    yield_now()
+    return x + 1
+}
+fn main() -> i32 {
+    let a = go worker(10)
+    let b = go worker(20)
+    let first = select {
+        v = a.wait() => v,
+        v = b.wait() => v,
+    }
+    let sync_v = blocking(() => first + 1)
+    return sync_v
+}
+"#;
     let lowered =
-        zil_typeck::lower_source("closed-task-fnonce.zil", src).expect("closed-task-fnonce lowers");
+        zil_typeck::lower_source("stackless_async_ok.zil", src).expect("stackless async lowers");
     assert_eq!(format!("{:?}", verdict(lowered.module)), "Accepted");
 }
 
@@ -1096,38 +1109,34 @@ fn threading_mutex_worker_helpers_is_admitted_end_to_end() {
 }
 
 #[test]
-fn foreign_thread_registration_threaded_generic_sync_drop_is_admitted_end_to_end() {
-    let src = include_str!(
-        "../../../tests/language-readiness/foreign-thread-registration/threaded-generic-sync-drop.zil"
-    );
-    let lowered = zil_typeck::lower_source("threaded-generic-sync-drop.zil", src)
-        .expect("threaded-generic-sync-drop lowers");
-    assert_eq!(format!("{:?}", verdict(lowered.module)), "Accepted");
+fn stackless_async_sync_block_and_not_send_blocking_are_rejected() {
+    let sync_bad = r#"
+fn main() -> i32 {
+    sync { yield_now() }
+    return 0
 }
+"#;
+    let lowered = zil_typeck::lower_source("sync_bad.zil", sync_bad).expect("lowers");
+    assert_ne!(
+        format!("{:?}", verdict(lowered.module)),
+        "Accepted",
+        "yield_now inside sync block must be rejected"
+    );
 
-#[test]
-fn foreign_thread_registration_threaded_generic_missing_sync_drop_is_rejected() {
-    let src = include_str!(
-        "../../../tests/language-readiness/foreign-thread-registration/threaded-generic.zil"
-    );
-    let err = zil_typeck::lower_source("threaded-generic.zil", src)
-        .expect_err("missing SyncDrop on c_register_async must be rejected");
-    assert!(
-        err.iter().any(|d| d.code == "E-GENERIC-ARGUMENT"),
-        "expected E-GENERIC-ARGUMENT, got {err:?}"
-    );
+    let not_send_bad = r#"
+struct Local { v: i32 }
+impl !Send for Local {}
+fn f(x: Local) -> i32 { return x.v }
+fn main() -> i32 {
+    let lo = Local { v: 1 }
+    return blocking(() => f(lo))
 }
-
-#[test]
-fn foreign_thread_registration_unused_install_missing_sync_drop_is_rejected() {
-    let src = include_str!(
-        "../../../tests/language-readiness/foreign-thread-registration/unused-install-missing-sync-drop.zil"
-    );
-    let err = zil_typeck::lower_source("unused-install-missing-sync-drop.zil", src)
-        .expect_err("missing SyncDrop on unused install must be rejected");
-    assert!(
-        err.iter().any(|d| d.code == "E-GENERIC-ARGUMENT"),
-        "expected E-GENERIC-ARGUMENT, got {err:?}"
+"#;
+    let lowered2 = zil_typeck::lower_source("not_send_bad.zil", not_send_bad).expect("lowers");
+    assert_ne!(
+        format!("{:?}", verdict(lowered2.module)),
+        "Accepted",
+        "!Send value passed across blocking() must be rejected"
     );
 }
 

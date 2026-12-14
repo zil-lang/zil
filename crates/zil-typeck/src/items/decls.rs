@@ -566,13 +566,7 @@ pub(super) fn protocol_state_domain<'a>(
         inner = *pointee;
     }
     match types.data(inner) {
-        TyData::Opaque(
-            OpaqueKind::Task { .. }
-            | OpaqueKind::Registration(_)
-            | OpaqueKind::AsyncRegistration(_),
-        )
-        | TyData::Param(_)
-        | TyData::Error => Some(ProtocolStateDomain::Builtin),
+        TyData::Param(_) | TyData::Error => Some(ProtocolStateDomain::Builtin),
         TyData::Adt { adt, .. } => {
             let decl = adts.get(adt.0 as usize)?;
             if decl.kind == AdtKind::Enum && !decl.variants.is_empty() && decl.variants.len() <= 64
