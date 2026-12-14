@@ -1089,6 +1089,7 @@ pub(crate) struct CodegenReachability {
     pub(crate) uses_scope_arena: bool,
     pub(crate) uses_compact_arena: bool,
     pub(crate) uses_pool: bool,
+    pub(crate) uses_vec: bool,
     pub(crate) uses_stackless_async: bool,
     pub(crate) uses_bounded_async: bool,
 }
@@ -1098,6 +1099,7 @@ impl CodegenReachability {
         let mut uses_scope_arena = false;
         let mut uses_compact_arena = false;
         let mut uses_pool = false;
+        let mut uses_vec = false;
         let mut uses_stackless_async = false;
         let mut uses_bounded_async = false;
         for f in &module.functions {
@@ -1141,6 +1143,8 @@ impl CodegenReachability {
                             | IntrinsicOp::PoolLen
                     ) {
                         uses_pool = true;
+                    } else if matches!(op, IntrinsicOp::VecReserve | IntrinsicOp::VecPush) {
+                        uses_vec = true;
                     } else if matches!(
                         op,
                         IntrinsicOp::TaskGroupNew
@@ -1163,6 +1167,14 @@ impl CodegenReachability {
                             | IntrinsicOp::AsyncIsCancelled
                             | IntrinsicOp::TaskIsReady
                             | IntrinsicOp::AsyncBlocking
+                            | IntrinsicOp::YieldNow
+                            | IntrinsicOp::AsyncSleepUntil
+                            | IntrinsicOp::AsyncWaitI32
+                            | IntrinsicOp::AsyncWakeI32
+                            | IntrinsicOp::AsyncWaitI64
+                            | IntrinsicOp::AsyncWakeI64
+                            | IntrinsicOp::AsyncTaskScopeEpoch
+                            | IntrinsicOp::AsyncWaitTaskScope
                     ) {
                         uses_stackless_async = true;
                     }
@@ -1203,6 +1215,7 @@ impl CodegenReachability {
             uses_scope_arena,
             uses_compact_arena,
             uses_pool,
+            uses_vec,
             uses_stackless_async,
             uses_bounded_async,
         }
@@ -1226,6 +1239,7 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
         uses_scope_arena: false,
         uses_compact_arena: false,
         uses_pool: false,
+        uses_vec: false,
         uses_stackless_async: false,
         uses_bounded_async: false,
     };
@@ -1411,6 +1425,9 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                             | IntrinsicOp::AsyncWaitTaskScope => {
                                 reach.uses_stackless_async = true;
                             }
+                            IntrinsicOp::VecReserve | IntrinsicOp::VecPush => {
+                                reach.uses_vec = true;
+                            }
                             IntrinsicOp::CellNew
                             | IntrinsicOp::CellGet
                             | IntrinsicOp::CellSet
@@ -1418,8 +1435,6 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                             | IntrinsicOp::VecNew
                             | IntrinsicOp::VecLen
                             | IntrinsicOp::VecCapacity
-                            | IntrinsicOp::VecReserve
-                            | IntrinsicOp::VecPush
                             | IntrinsicOp::VecTryPush
                             | IntrinsicOp::VecPop
                             | IntrinsicOp::VecTruncate

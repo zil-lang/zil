@@ -1,6 +1,6 @@
 # ZIL 编译器架构与实现合同
 
-> 适用规范版本：**`ZIL-LANG-1.5`** · 语言语义总权威：[`_zil_design.md`](../../_zil_design.md) · 中段内核合同：[`spec/semantic-kernel.md`](../../spec/semantic-kernel.md) · 降低合同：[`spec/source-lowering.md`](../../spec/source-lowering.md) · 依赖边约束：[`policy/dependencies.json`](../../policy/dependencies.json)
+> 适用规范版本：**`ZIL-LANG-0.1`** · 语言语义总权威：[`_zil_design.md`](../../_zil_design.md) · 中段内核合同：[`spec/semantic-kernel.md`](../../spec/semantic-kernel.md) · 降低合同：[`spec/source-lowering.md`](../../spec/source-lowering.md) · 依赖边约束：[`policy/dependencies.json`](../../policy/dependencies.json)
 
 本文规定 ZIL 主编译器的内部架构、阶段职责、分析/核验算法、增量编译与缓存架构、以及 LLVM/目标后端降低合同。
 

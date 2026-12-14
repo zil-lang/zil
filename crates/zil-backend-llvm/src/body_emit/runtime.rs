@@ -134,6 +134,10 @@ pub fn prepare_verified_body_units<'a>(
         runtime_decls.push_str("declare i64 @__zil_pool_len(ptr)\n");
         runtime_decls.push_str("declare void @__zil_pool_drop(ptr)\n");
     }
+    if reach.uses_vec {
+        runtime_decls.push_str("declare void @__zil_vec_grow(ptr, i64)\n");
+        runtime_decls.push_str("declare i1 @__zil_vec_reserve(ptr, i64, i64)\n");
+    }
     if reach.uses_stackless_async {
         stackless_rt::emit_stackless_async_runtime_decls(
             &mut runtime_decls,
@@ -665,6 +669,48 @@ free_lane:\n\
   br label %done\n\
 done:\n\
   ret void\n\
+}}\n"
+        );
+    }
+    if reach.uses_vec {
+        let _ = writeln!(
+            runtime_defs,
+            "define {runtime_linkage}void @__zil_vec_grow(ptr %v, i64 %elem_sz) noinline {{\n\
+entry:\n\
+  %data_slot = getelementptr inbounds {{ ptr, i64, i64 }}, ptr %v, i32 0, i32 0\n\
+  %cap_slot = getelementptr inbounds {{ ptr, i64, i64 }}, ptr %v, i32 0, i32 2\n\
+  %cap = load i64, ptr %cap_slot\n\
+  %is_zero = icmp eq i64 %cap, 0\n\
+  %doubled = shl i64 %cap, 1\n\
+  %new_cap = select i1 %is_zero, i64 8, i64 %doubled\n\
+  %total_bytes = mul i64 %new_cap, %elem_sz\n\
+  %old_data = load ptr, ptr %data_slot\n\
+  %new_data = call ptr @realloc(ptr %old_data, i64 %total_bytes)\n\
+  %ok = icmp ne ptr %new_data, null\n\
+  br i1 %ok, label %commit, label %oom\n\
+oom:\n\
+  call void @abort()\n\
+  unreachable\n\
+commit:\n\
+  store ptr %new_data, ptr %data_slot\n\
+  store i64 %new_cap, ptr %cap_slot\n\
+  ret void\n\
+}}\n\
+define {runtime_linkage}i1 @__zil_vec_reserve(ptr %v, i64 %need, i64 %elem_sz) noinline {{\n\
+entry:\n\
+  %data_slot = getelementptr inbounds {{ ptr, i64, i64 }}, ptr %v, i32 0, i32 0\n\
+  %cap_slot = getelementptr inbounds {{ ptr, i64, i64 }}, ptr %v, i32 0, i32 2\n\
+  %total_bytes = mul i64 %need, %elem_sz\n\
+  %old_data = load ptr, ptr %data_slot\n\
+  %new_data = call ptr @realloc(ptr %old_data, i64 %total_bytes)\n\
+  %ok = icmp ne ptr %new_data, null\n\
+  br i1 %ok, label %commit, label %fail\n\
+commit:\n\
+  store ptr %new_data, ptr %data_slot\n\
+  store i64 %need, ptr %cap_slot\n\
+  ret i1 true\n\
+fail:\n\
+  ret i1 false\n\
 }}\n"
         );
     }

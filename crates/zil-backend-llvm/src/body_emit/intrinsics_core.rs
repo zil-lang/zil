@@ -696,11 +696,6 @@ impl<'a> FnEmitter<'a> {
                 let (need, _, _) = self.emit_operand(&args[1])?;
                 let elem = self.store_elem_ty(h_ty)?;
                 let elem_llvm = llvm_storage_ty(self.tys(), elem)?;
-                let data_slot = self.fresh();
-                let _ = writeln!(
-                    self.out,
-                    "  {data_slot} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {h}, i32 0, i32 0"
-                );
                 let cap_slot = self.fresh();
                 let _ = writeln!(
                     self.out,
@@ -723,30 +718,15 @@ impl<'a> FnEmitter<'a> {
                 );
                 let elem_sz = self.fresh();
                 let _ = writeln!(self.out, "  {elem_sz} = ptrtoint ptr {sz_ptr} to i64");
-                let total_bytes = self.fresh();
-                let _ = writeln!(self.out, "  {total_bytes} = mul i64 {need}, {elem_sz}");
-                let old_data = self.fresh();
-                let _ = writeln!(self.out, "  {old_data} = load ptr, ptr {data_slot}");
-                let new_data = self.fresh();
+                let ok_grow = self.fresh();
                 let _ = writeln!(
                     self.out,
-                    "  {new_data} = call ptr @realloc(ptr {old_data}, i64 {total_bytes})"
+                    "  {ok_grow} = call i1 @__zil_vec_reserve(ptr {h}, i64 {need}, i64 {elem_sz})"
                 );
-                let not_null = self.fresh();
-                let _ = writeln!(self.out, "  {not_null} = icmp ne ptr {new_data}, null");
-                let commit_bb = self.fresh();
-                let fail_bb = self.fresh();
-                let (cl, fl) = (&commit_bb[1..], &fail_bb[1..]);
-                let _ = writeln!(self.out, "  br i1 {not_null}, label %{cl}, label %{fl}");
-                let _ = writeln!(self.out, "{cl}:");
-                let _ = writeln!(self.out, "  store ptr {new_data}, ptr {data_slot}");
-                let _ = writeln!(self.out, "  store i64 {need}, ptr {cap_slot}");
-                let _ = writeln!(self.out, "  br label %{ol}");
+                let _ = writeln!(self.out, "  store i1 {ok_grow}, ptr {d_ptr}");
+                let _ = writeln!(self.out, "  br label %{dl}");
                 let _ = writeln!(self.out, "{ol}:");
                 let _ = writeln!(self.out, "  store i1 1, ptr {d_ptr}");
-                let _ = writeln!(self.out, "  br label %{dl}");
-                let _ = writeln!(self.out, "{fl}:");
-                let _ = writeln!(self.out, "  store i1 0, ptr {d_ptr}");
                 let _ = writeln!(self.out, "  br label %{dl}");
                 let _ = writeln!(self.out, "{dl}:");
                 Ok(())
@@ -854,20 +834,10 @@ impl<'a> FnEmitter<'a> {
                 let full = self.fresh();
                 let _ = writeln!(self.out, "  {full} = icmp eq i64 {len}, {cap}");
                 let grow_bb = self.fresh();
-                let oom_bb = self.fresh();
                 let write_bb = self.fresh();
-                let (gl, ol, wl) = (&grow_bb[1..], &oom_bb[1..], &write_bb[1..]);
+                let (gl, wl) = (&grow_bb[1..], &write_bb[1..]);
                 let _ = writeln!(self.out, "  br i1 {full}, label %{gl}, label %{wl}");
                 let _ = writeln!(self.out, "{gl}:");
-                let is_zero = self.fresh();
-                let _ = writeln!(self.out, "  {is_zero} = icmp eq i64 {cap}, 0");
-                let doubled = self.fresh();
-                let _ = writeln!(self.out, "  {doubled} = shl i64 {cap}, 1");
-                let new_cap = self.fresh();
-                let _ = writeln!(
-                    self.out,
-                    "  {new_cap} = select i1 {is_zero}, i64 8, i64 {doubled}"
-                );
                 let sz_ptr = self.fresh();
                 let _ = writeln!(
                     self.out,
@@ -875,26 +845,10 @@ impl<'a> FnEmitter<'a> {
                 );
                 let elem_sz = self.fresh();
                 let _ = writeln!(self.out, "  {elem_sz} = ptrtoint ptr {sz_ptr} to i64");
-                let total_bytes = self.fresh();
-                let _ = writeln!(self.out, "  {total_bytes} = mul i64 {new_cap}, {elem_sz}");
-                let old_data = self.fresh();
-                let _ = writeln!(self.out, "  {old_data} = load ptr, ptr {data_slot}");
-                let new_data = self.fresh();
                 let _ = writeln!(
                     self.out,
-                    "  {new_data} = call ptr @realloc(ptr {old_data}, i64 {total_bytes})"
+                    "  call void @__zil_vec_grow(ptr {h}, i64 {elem_sz})"
                 );
-                let not_null = self.fresh();
-                let _ = writeln!(self.out, "  {not_null} = icmp ne ptr {new_data}, null");
-                let commit_bb = self.fresh();
-                let cl = &commit_bb[1..];
-                let _ = writeln!(self.out, "  br i1 {not_null}, label %{cl}, label %{ol}");
-                let _ = writeln!(self.out, "{ol}:");
-                let _ = writeln!(self.out, "  call void @abort()");
-                let _ = writeln!(self.out, "  unreachable");
-                let _ = writeln!(self.out, "{cl}:");
-                let _ = writeln!(self.out, "  store ptr {new_data}, ptr {data_slot}");
-                let _ = writeln!(self.out, "  store i64 {new_cap}, ptr {cap_slot}");
                 let _ = writeln!(self.out, "  br label %{wl}");
                 let _ = writeln!(self.out, "{wl}:");
                 let data = self.fresh();

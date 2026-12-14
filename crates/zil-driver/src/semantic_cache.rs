@@ -400,7 +400,7 @@ mod tests {
             &target,
             &limits,
             SEMANTIC_CACHE_ABI_VERSION,
-            "1.0.0-alpha.2",
+            "0.1.0",
             WIRE_VERSION,
         );
         let bumped_abi = program_semantic_key_with_abi(
@@ -408,7 +408,7 @@ mod tests {
             &target,
             &limits,
             SEMANTIC_CACHE_ABI_VERSION + 1,
-            "1.0.0-alpha.2",
+            "0.1.0",
             WIRE_VERSION,
         );
         let bumped_compiler = program_semantic_key_with_abi(
@@ -416,7 +416,7 @@ mod tests {
             &target,
             &limits,
             SEMANTIC_CACHE_ABI_VERSION,
-            "1.0.0-alpha.3",
+            "0.1.1",
             WIRE_VERSION,
         );
         let bumped_wire = program_semantic_key_with_abi(
@@ -424,7 +424,7 @@ mod tests {
             &target,
             &limits,
             SEMANTIC_CACHE_ABI_VERSION,
-            "1.0.0-alpha.2",
+            "0.1.0",
             WIRE_VERSION + 1,
         );
 
