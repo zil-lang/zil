@@ -303,7 +303,11 @@ mod windows_native {
         out
     }
 
-    fn build_and_run_o0_o2(dir: &PathBuf, entry: &PathBuf, c_files: &[PathBuf]) -> i32 {
+    fn build_and_run_o0_o2(
+        dir: &std::path::Path,
+        entry: &std::path::Path,
+        c_files: &[PathBuf],
+    ) -> i32 {
         let mut last_code = -1;
         for backend in dual_backends() {
             for opt in [Optimization::O0, Optimization::O2] {
@@ -313,14 +317,12 @@ mod windows_native {
                     entry,
                     &CompileOptions {
                         stop_after: Stage::Build,
+                        optimization: opt,
                         backend,
                         target: TargetProfile::windows_x64_llvm(),
-                        codegen: CodegenOptions {
-                            output_path: Some(exe.clone()),
-                            optimization: opt,
-                            c_sources: c_files.to_vec(),
-                            ..CodegenOptions::default()
-                        },
+                        output: Some(exe.clone()),
+                        extra_c_sources: c_files.to_vec(),
+                        codegen: CodegenOptions { units: 1, jobs: 1 },
                         ..CompileOptions::default()
                     },
                 );

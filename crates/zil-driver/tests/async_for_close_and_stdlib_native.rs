@@ -114,6 +114,8 @@ struct Counter {
     closed: AtomicI32;
     dropped: AtomicI32;
     ret_dropped: AtomicI32;
+    entered_close: AtomicI32;
+    entered_loop: AtomicI32;
 }
 
 struct RetGuard<@c> {
@@ -152,6 +154,7 @@ impl<@c> AsyncCursor<@c> {
     }
 
     fn close(self) {
+        let _ = atomic_fetch_add_ordered(self.ctr.entered_close^, 1, MemoryOrder.SeqCst);
         var i: i32 = 0;
         while i < self.close_yields {
             yield_now();
@@ -187,6 +190,8 @@ fn main() -> i32 {
         closed: AtomicI32.new(0),
         dropped: AtomicI32.new(0),
         ret_dropped: AtomicI32.new(0),
+        entered_close: AtomicI32.new(0),
+        entered_loop: AtomicI32.new(0),
     };
 
     // 1. Normal completion calls suspending close() once (and Drop runs inside close).
@@ -235,12 +240,14 @@ fn main() -> i32 {
     let t1 = go {
         let it_c = AsyncCursor { ctr: ctr^, cur: 0, limit: 1000, close_yields: 2 };
         for x in it_c {
+            let _ = atomic_fetch_add_ordered(ctr.entered_loop^, 1, MemoryOrder.SeqCst);
             yield_now();
             let _ = x;
         }
     };
-    yield_now();
-    yield_now();
+    while atomic_load_ordered(ctr.entered_loop^, MemoryOrder.SeqCst) == 0 {
+        yield_now();
+    }
     let _ = t1.cancel();
     if atomic_load_ordered(ctr.closed^, MemoryOrder.SeqCst) != closed_before { return 12; }
     if atomic_load_ordered(ctr.dropped^, MemoryOrder.SeqCst) != dropped_before + 1 { return 13; }
@@ -251,14 +258,13 @@ fn main() -> i32 {
     let ret_drop_before = atomic_load_ordered(ctr.ret_dropped^, MemoryOrder.SeqCst);
     let drop_before2 = atomic_load_ordered(ctr.dropped^, MemoryOrder.SeqCst);
     let closed_before2 = atomic_load_ordered(ctr.closed^, MemoryOrder.SeqCst);
+    let entered_close_before = atomic_load_ordered(ctr.entered_close^, MemoryOrder.SeqCst);
     let t2 = go {
-        return iter_return_helper(ctr^, 10000);
+        return iter_return_helper(ctr^, 100000);
     };
-    // Let t2 enter `return` -> `close()` -> yield_now loop.
-    var k: i32 = 0;
-    while k < 12 {
+    // Deterministically wait until t2 has entered close() after constructing RetGuard.
+    while atomic_load_ordered(ctr.entered_close^, MemoryOrder.SeqCst) == entered_close_before {
         yield_now();
-        k += 1;
     }
     let _ = t2.cancel();
     if atomic_load_ordered(ctr.closed^, MemoryOrder.SeqCst) != closed_before2 { return 14; }
