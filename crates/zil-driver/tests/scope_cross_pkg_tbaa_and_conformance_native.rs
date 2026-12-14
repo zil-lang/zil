@@ -886,3 +886,208 @@ fn main() -> i32 {
         None,
     );
 }
+
+// ============================================================================
+// 7. Exclusive-slice if-conversion, non-escaping Vec realloc, and nonlazybind
+// ============================================================================
+
+#[test]
+fn exclusive_slice_if_convert_emits_branchless_select_and_executes_dual_native() {
+    let dir = temp_dir("excl_slice_if_convert");
+    let src = r#"
+fn uppercase_ascii(items: [u8]~) {
+    var i: i64 = 0
+    while i < items.len() {
+        let b = items[i]
+        if b >= u8(97) && b <= u8(122) {
+            items[i] = b - u8(32)
+        }
+        i = i + 1
+    }
+}
+
+fn clamp_i64(items: [i64]~, lo: i64, hi: i64) {
+    var i: usize = 0
+    while i < usize(items.len()) {
+        let v = items[i]
+        if v < lo {
+            items[i] = lo
+        }
+        let v2 = items[i]
+        if v2 > hi {
+            items[i] = hi
+        }
+        i = i + 1
+    }
+}
+
+pub fn main() -> i32 {
+    var bytes: Vec<u8> = Vec.new()
+    bytes.push(u8(97))  // 'a' -> 'A' (65)
+    bytes.push(u8(66))  // 'B' -> 'B' (66)
+    bytes.push(u8(122)) // 'z' -> 'Z' (90)
+    bytes.push(u8(48))  // '0' -> '0' (48)
+    uppercase_ascii(bytes.as_mut_slice())
+    if bytes[0] != u8(65) || bytes[1] != u8(66) || bytes[2] != u8(90) || bytes[3] != u8(48) {
+        return 1
+    }
+
+    var nums: Vec<i64> = Vec.new()
+    nums.push(-5)
+    nums.push(10)
+    nums.push(42)
+    clamp_i64(nums.as_mut_slice(), 0, 20)
+    if nums[0] != 0 || nums[1] != 10 || nums[2] != 20 {
+        return 2
+    }
+    return 0
+}
+"#;
+    let ir = emit_and_check_structured_ir("excl_slice_if_convert", src);
+    let upper_body = ir
+        .split("define internal void @__zil_fn_uppercase_ascii")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}\n").next())
+        .expect("uppercase_ascii function present in IR");
+    assert!(
+        upper_body.contains("select i1 "),
+        "expected exclusive-slice if-conversion to emit branchless `select i1` in uppercase_ascii:\n{upper_body}"
+    );
+    let clamp_body = ir
+        .split("define internal void @__zil_fn_clamp_i64")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}\n").next())
+        .expect("clamp_i64 function present in IR");
+    assert!(
+        clamp_body.contains("select i1 "),
+        "expected exclusive-slice if-conversion to emit branchless `select i1` in clamp_i64:\n{clamp_body}"
+    );
+    run_dual_native(&dir, "excl_slice_if_convert", src, 0);
+}
+
+#[test]
+fn exclusive_slice_if_convert_guards_non_dominated_bounds_traps_and_unsafe_dual_native() {
+    let dir = temp_dir("excl_slice_if_convert_guards");
+    let src = r#"
+fn guarded_oob(items: [u8]~, flag: bool, idx: i64) {
+    // `items[idx]` is NOT dominated by a prior bounds check; must NOT speculate.
+    if flag {
+        items[idx] = u8(1)
+    }
+}
+
+fn guarded_div(items: [i64]~, denom: i64) {
+    var i: i64 = 0
+    while i < items.len() {
+        let v = items[i]
+        // `items[i]` IS dominated, but `/` can trap on denom == 0; must NOT speculate.
+        if denom != 0 {
+            items[i] = v / denom
+        }
+        i = i + 1
+    }
+}
+
+fn unsafe_disables_if_convert(items: [u8]~) {
+    var i: i64 = 0
+    while i < items.len() {
+        let b = items[i]
+        unsafe {}
+        if b >= u8(97) {
+            items[i] = b - u8(32)
+        }
+        i = i + 1
+    }
+}
+
+pub fn main() -> i32 {
+    var bytes: Vec<u8> = Vec.new()
+    bytes.push(u8(97))
+    bytes.push(u8(65))
+    guarded_oob(bytes.as_mut_slice(), false, 9999)
+    if bytes[0] != u8(97) || bytes[1] != u8(65) {
+        return 1
+    }
+
+    var nums: Vec<i64> = Vec.new()
+    nums.push(10)
+    nums.push(20)
+    guarded_div(nums.as_mut_slice(), 0)
+    if nums[0] != 10 || nums[1] != 20 {
+        return 2
+    }
+    guarded_div(nums.as_mut_slice(), 5)
+    if nums[0] != 2 || nums[1] != 4 {
+        return 3
+    }
+
+    unsafe_disables_if_convert(bytes.as_mut_slice())
+    if bytes[0] != u8(65) || bytes[1] != u8(65) {
+        return 4
+    }
+    return 0
+}
+"#;
+    let ir = emit_and_check_structured_ir("excl_slice_if_convert_guards", src);
+    for fn_name in [
+        "@__zil_fn_guarded_oob",
+        "@__zil_fn_guarded_div",
+        "@__zil_fn_unsafe_disables_if_convert",
+    ] {
+        let body = ir
+            .split(fn_name)
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .unwrap_or_else(|| panic!("{fn_name} missing in IR"));
+        assert!(
+            !body.contains("select i1 "),
+            "safety guard must prevent if-conversion in {fn_name}, got:\n{body}"
+        );
+    }
+    run_dual_native(&dir, "excl_slice_if_convert_guards", src, 0);
+}
+
+#[test]
+fn non_escaping_vec_realloc_and_linux_nonlazybind_pass_structured_ir_and_native() {
+    let dir = temp_dir("vec_non_escaping_and_nonlazybind");
+    let src = r#"
+extern "C" fn abs(x: i32) -> i32;
+
+pub fn main() -> i32 {
+    var v: Vec<u8> = Vec.new()
+    if !v.reserve(16) {
+        return 1
+    }
+    var i: i64 = 0
+    while i < 40 {
+        v.push(u8(i))
+        i = i + 1
+    }
+    if v.len() != 40 || v[39] != u8(39) {
+        return 2
+    }
+    var a: i32 = 0
+    unsafe { a = abs(-7) }
+    if a != 7 {
+        return 3
+    }
+    return 0
+}
+"#;
+    let ir = emit_and_check_structured_ir("vec_non_escaping_and_nonlazybind", src);
+    assert!(
+        ir.contains("@__zil_vec_try_realloc("),
+        "expected non-escaping @__zil_vec_try_realloc helper in IR"
+    );
+    assert!(
+        ir.contains("@__zil_vec_realloc_or_abort("),
+        "expected non-escaping @__zil_vec_realloc_or_abort helper in IR"
+    );
+    if !cfg!(windows) {
+        assert!(
+            ir.contains("declare i32 @abs(i32) nonlazybind"),
+            "expected nonlazybind on Linux foreign declaration in IR"
+        );
+    }
+    run_dual_native(&dir, "vec_non_escaping_and_nonlazybind", src, 0);
+}

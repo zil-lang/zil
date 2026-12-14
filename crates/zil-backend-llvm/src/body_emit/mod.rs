@@ -15,6 +15,7 @@ use zil_ir::body::{
     TrapKind, TyId, TyKind, TyTable, UnOp,
 };
 
+mod if_convert;
 mod intrinsics_async;
 mod intrinsics_core;
 mod place_assign;
@@ -897,6 +898,15 @@ fn emit_block(emitter: &mut FnEmitter<'_>, bi: usize, block: &Block) -> Result<(
     let _ = writeln!(emitter.out, "bb{bi}:");
     for inst in &block.instructions {
         emitter.emit_instruction(&inst.kind)?;
+    }
+    if let Terminator::Switch {
+        discr,
+        arms,
+        otherwise,
+    } = &block.terminator
+        && emitter.try_emit_exclusive_slice_if_convert(bi, discr, arms, *otherwise)?
+    {
+        return Ok(());
     }
     emitter.emit_terminator(&block.terminator)
 }

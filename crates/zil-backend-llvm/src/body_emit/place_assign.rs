@@ -1026,12 +1026,22 @@ impl<'a> FnEmitter<'a> {
         value: &Rvalue,
     ) -> Result<(), BodyEmitError> {
         let (d_ptr, d_ty) = self.emit_place_ptr(dest)?;
+        self.emit_assign_to_ptr(&d_ptr, d_ty, Some(dest), value)
+    }
+
+    pub(super) fn emit_assign_to_ptr(
+        &mut self,
+        d_ptr: &str,
+        d_ty: TyId,
+        tbaa_dest: Option<&Place>,
+        value: &Rvalue,
+    ) -> Result<(), BodyEmitError> {
         let d_llvm = llvm_ty(self.tys(), d_ty)?;
         match value {
             Rvalue::Use(op) => {
                 let (v, lt, _) = self.emit_operand(op)?;
                 if lt != "void" && d_llvm != "void" {
-                    if let Some(tag) = self.place_tbaa_tag(dest) {
+                    if let Some(tag) = tbaa_dest.and_then(|d| self.place_tbaa_tag(d)) {
                         let _ =
                             writeln!(self.out, "  store {d_llvm} {v}, ptr {d_ptr}, !tbaa !{tag}");
                     } else {
