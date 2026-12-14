@@ -1,11 +1,11 @@
 //! Lightweight Waker atomic state machine (`IDLE=0`, `RUNNING=1`, `NOTIFIED=2`,
 //! `DONE=3`), thread-local active waker slot, cooperative `yield_cur`, and
-//! root `block_on` driver (zero busy-waiting).
+//! root `block_on` driver (brief bounded spin before zero-CPU condvar sleep).
 //!
 //! `%__zil_waker = type { i32 sched_state, i32 kind, ptr target, ptr owner, ptr q_next, ptr scope }`
 //! - `kind == 0`: movable pool task (`target = %__zil_async_task*`)
 //! - `kind == 1`: pinned owner-thread task (`target = %__zil_async_task*`, `owner = parent %__zil_waker*`)
-//! - `kind == 2`: root `main` waiter (`target = %__zil_root_sync* = { [8 x i64] mu, [8 x i64] cv }`)
+//! - `kind == 2`: root `main` waiter (`target = { [8 x i64] mu, [8 x i64] cv, i32 sleeping }*`)
 
 use std::fmt::Write as _;
 
@@ -13,6 +13,102 @@ pub(super) fn emit_defs(out: &mut String, linkage: &str) {
     let _ = write!(
         out,
         "\n@__zil_tls_cur_waker = internal thread_local global ptr null\n\
+@__zil_tls_fc_ptrs = internal thread_local global [8 x ptr] zeroinitializer\n\
+@__zil_tls_fc_caps = internal thread_local global [8 x i64] zeroinitializer\n\
+@__zil_tls_fc_len = internal thread_local global i32 0\n\
+define {linkage}ptr @__zil_async_frame_alloc(i64 %sz) {{\n\
+entry:\n\
+  %n = load i32, ptr @__zil_tls_fc_len\n\
+  %has = icmp sgt i32 %n, 0\n\
+  br i1 %has, label %scan_init, label %do_calloc\n\
+scan_init:\n\
+  %max_cap = shl i64 %sz, 2\n\
+  %nm1 = sub i32 %n, 1\n\
+  br label %scan\n\
+scan:\n\
+  %idx = phi i32 [ %nm1, %scan_init ], [ %idx_prev, %scan_next ]\n\
+  %idx64 = sext i32 %idx to i64\n\
+  %cp = getelementptr inbounds [8 x i64], ptr @__zil_tls_fc_caps, i64 0, i64 %idx64\n\
+  %cap = load i64, ptr %cp\n\
+  %ge = icmp uge i64 %cap, %sz\n\
+  %le = icmp ule i64 %cap, %max_cap\n\
+  %fit = and i1 %ge, %le\n\
+  br i1 %fit, label %hit, label %scan_next\n\
+scan_next:\n\
+  %more = icmp sgt i32 %idx, 0\n\
+  %idx_prev = sub i32 %idx, 1\n\
+  br i1 %more, label %scan, label %do_calloc\n\
+hit:\n\
+  %pp = getelementptr inbounds [8 x ptr], ptr @__zil_tls_fc_ptrs, i64 0, i64 %idx64\n\
+  %p = load ptr, ptr %pp\n\
+  %last64 = sext i32 %nm1 to i64\n\
+  %lpp = getelementptr inbounds [8 x ptr], ptr @__zil_tls_fc_ptrs, i64 0, i64 %last64\n\
+  %lcp = getelementptr inbounds [8 x i64], ptr @__zil_tls_fc_caps, i64 0, i64 %last64\n\
+  %lp = load ptr, ptr %lpp\n\
+  %lc = load i64, ptr %lcp\n\
+  store ptr %lp, ptr %pp\n\
+  store i64 %lc, ptr %cp\n\
+  store i32 %nm1, ptr @__zil_tls_fc_len\n\
+  %words = lshr i64 %sz, 3\n\
+  br label %zword\n\
+zword:\n\
+  %wi = phi i64 [ 0, %hit ], [ %wi1, %zword_body ]\n\
+  %wmore = icmp ult i64 %wi, %words\n\
+  br i1 %wmore, label %zword_body, label %ztail_init\n\
+zword_body:\n\
+  %wslot = getelementptr inbounds i64, ptr %p, i64 %wi\n\
+  store i64 0, ptr %wslot\n\
+  %wi1 = add i64 %wi, 1\n\
+  br label %zword\n\
+ztail_init:\n\
+  %woff = shl i64 %words, 3\n\
+  br label %zbyte\n\
+zbyte:\n\
+  %bi = phi i64 [ %woff, %ztail_init ], [ %bi1, %zbyte_body ]\n\
+  %bmore = icmp ult i64 %bi, %sz\n\
+  br i1 %bmore, label %zbyte_body, label %ret_hit\n\
+zbyte_body:\n\
+  %bslot = getelementptr inbounds i8, ptr %p, i64 %bi\n\
+  store i8 0, ptr %bslot\n\
+  %bi1 = add i64 %bi, 1\n\
+  br label %zbyte\n\
+ret_hit:\n\
+  ret ptr %p\n\
+do_calloc:\n\
+  %np = call ptr @calloc(i64 1, i64 %sz)\n\
+  %oom = icmp eq ptr %np, null\n\
+  br i1 %oom, label %fail_oom, label %ret_new\n\
+fail_oom:\n\
+  call void @abort()\n\
+  unreachable\n\
+ret_new:\n\
+  ret ptr %np\n\
+}}\n\
+define {linkage}void @__zil_async_frame_free(ptr %p, i64 %sz) {{\n\
+entry:\n\
+  %is_null = icmp eq ptr %p, null\n\
+  br i1 %is_null, label %done, label %chk_cache\n\
+chk_cache:\n\
+  %n = load i32, ptr @__zil_tls_fc_len\n\
+  %room = icmp slt i32 %n, 8\n\
+  %small = icmp ule i64 %sz, 4096\n\
+  %keep = and i1 %room, %small\n\
+  br i1 %keep, label %push_cache, label %do_free\n\
+push_cache:\n\
+  %n64 = sext i32 %n to i64\n\
+  %pp = getelementptr inbounds [8 x ptr], ptr @__zil_tls_fc_ptrs, i64 0, i64 %n64\n\
+  %cp = getelementptr inbounds [8 x i64], ptr @__zil_tls_fc_caps, i64 0, i64 %n64\n\
+  store ptr %p, ptr %pp\n\
+  store i64 %sz, ptr %cp\n\
+  %n1 = add i32 %n, 1\n\
+  store i32 %n1, ptr @__zil_tls_fc_len\n\
+  ret void\n\
+do_free:\n\
+  call void @free(ptr %p)\n\
+  br label %done\n\
+done:\n\
+  ret void\n\
+}}\n\
 define internal ptr @__zil_async_cur_waker() {{\n\
 entry:\n\
   %w = load ptr, ptr @__zil_tls_cur_waker\n\
@@ -28,7 +124,7 @@ cas_loop:\n\
   %is_idle = icmp eq i32 %cur, 0\n\
   br i1 %is_idle, label %try_idle, label %check_run\n\
 try_idle:\n\
-  %r0 = cmpxchg ptr %st_p, i32 0, i32 2 acq_rel acquire\n\
+  %r0 = cmpxchg ptr %st_p, i32 0, i32 2 seq_cst acquire\n\
   %ok0 = extractvalue {{ i32, i1 }} %r0, 1\n\
   br i1 %ok0, label %dispatch, label %cas_loop\n\
 check_run:\n\
@@ -67,8 +163,13 @@ wake_owner:\n\
 wake_root:\n\
   %tp = getelementptr inbounds %__zil_waker, ptr %w, i32 0, i32 2\n\
   %rs = load ptr, ptr %tp\n\
-  %mu_p = getelementptr inbounds {{ [8 x i64], [8 x i64] }}, ptr %rs, i32 0, i32 0\n\
-  %cv_p = getelementptr inbounds {{ [8 x i64], [8 x i64] }}, ptr %rs, i32 0, i32 1\n\
+  %slp_p = getelementptr inbounds {{ [8 x i64], [8 x i64], i32 }}, ptr %rs, i32 0, i32 2\n\
+  %slp = load atomic i32, ptr %slp_p seq_cst, align 4\n\
+  %need_sig = icmp ne i32 %slp, 0\n\
+  br i1 %need_sig, label %wake_root_cv, label %done\n\
+wake_root_cv:\n\
+  %mu_p = getelementptr inbounds {{ [8 x i64], [8 x i64], i32 }}, ptr %rs, i32 0, i32 0\n\
+  %cv_p = getelementptr inbounds {{ [8 x i64], [8 x i64], i32 }}, ptr %rs, i32 0, i32 1\n\
   call void @__zil_os_mu_lock(ptr %mu_p)\n\
   call void @__zil_os_cv_signal(ptr %cv_p)\n\
   call void @__zil_os_mu_unlock(ptr %mu_p)\n\
@@ -84,10 +185,11 @@ entry:\n\
 }}\n\
 define {linkage}i32 @__zil_async_block_on(ptr %frame, ptr %poll_fn, ptr %out_ret) {{\n\
 entry:\n\
-  %rs = alloca {{ [8 x i64], [8 x i64] }}\n\
-  store {{ [8 x i64], [8 x i64] }} zeroinitializer, ptr %rs\n\
-  %mu_p = getelementptr inbounds {{ [8 x i64], [8 x i64] }}, ptr %rs, i32 0, i32 0\n\
-  %cv_p = getelementptr inbounds {{ [8 x i64], [8 x i64] }}, ptr %rs, i32 0, i32 1\n\
+  %rs = alloca {{ [8 x i64], [8 x i64], i32 }}\n\
+  store {{ [8 x i64], [8 x i64], i32 }} zeroinitializer, ptr %rs\n\
+  %mu_p = getelementptr inbounds {{ [8 x i64], [8 x i64], i32 }}, ptr %rs, i32 0, i32 0\n\
+  %cv_p = getelementptr inbounds {{ [8 x i64], [8 x i64], i32 }}, ptr %rs, i32 0, i32 1\n\
+  %slp_p = getelementptr inbounds {{ [8 x i64], [8 x i64], i32 }}, ptr %rs, i32 0, i32 2\n\
   call void @__zil_os_mu_init(ptr %mu_p)\n\
   call void @__zil_os_cv_init(ptr %cv_p)\n\
   %w = alloca %__zil_waker\n\
@@ -111,18 +213,29 @@ poll_loop:\n\
 try_park:\n\
   %cas = cmpxchg ptr %st_p, i32 1, i32 0 acq_rel acquire\n\
   %parked = extractvalue {{ i32, i1 }} %cas, 1\n\
-  br i1 %parked, label %sleep_enter, label %poll_loop\n\
+  br i1 %parked, label %spin_wait, label %poll_loop\n\
+spin_wait:\n\
+  %sp_i = phi i32 [ 0, %try_park ], [ %sp_next, %spin_more ]\n\
+  %s_sp = load atomic i32, ptr %st_p acquire, align 4\n\
+  %sp_woke = icmp ne i32 %s_sp, 0\n\
+  br i1 %sp_woke, label %poll_loop, label %spin_more\n\
+spin_more:\n\
+  %sp_next = add i32 %sp_i, 1\n\
+  %sp_cont = icmp slt i32 %sp_next, 256\n\
+  br i1 %sp_cont, label %spin_wait, label %sleep_enter\n\
 sleep_enter:\n\
   call void @__zil_os_mu_lock(ptr %mu_p)\n\
+  %__slp1 = atomicrmw xchg ptr %slp_p, i32 1 seq_cst, align 4\n\
   br label %sleep_check\n\
 sleep_check:\n\
-  %s_now = load atomic i32, ptr %st_p acquire, align 4\n\
+  %s_now = load atomic i32, ptr %st_p seq_cst, align 4\n\
   %still_idle = icmp eq i32 %s_now, 0\n\
   br i1 %still_idle, label %do_wait, label %sleep_exit\n\
 do_wait:\n\
   call void @__zil_os_cv_wait(ptr %cv_p, ptr %mu_p)\n\
   br label %sleep_check\n\
 sleep_exit:\n\
+  store atomic i32 0, ptr %slp_p release, align 4\n\
   call void @__zil_os_mu_unlock(ptr %mu_p)\n\
   br label %poll_loop\n\
 finish:\n\

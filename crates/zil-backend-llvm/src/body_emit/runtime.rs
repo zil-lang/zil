@@ -88,7 +88,7 @@ pub fn prepare_verified_body_units<'a>(
     header
         .push_str("%__zil_wait_node = type { i32, i32, i32, i32, ptr, ptr, ptr, ptr, ptr, i64 }\n");
     header.push_str("%__zil_waker = type { i32, i32, ptr, ptr, ptr, ptr }\n");
-    header.push_str("%__zil_park_bucket = type { [8 x i64], ptr, ptr }\n");
+    header.push_str("%__zil_park_bucket = type { [8 x i64], ptr, ptr, i32, i32, [5 x i64] }\n");
     header.push_str("%__zil_async_scope = type { ptr, i32, i32 }\n");
     if reach.uses_bounded_async {
         header.push_str("%__zil_async_group = type { i64, i64, i64, i64, i64 }\n");

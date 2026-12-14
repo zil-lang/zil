@@ -109,7 +109,7 @@ entry:\n\
   %rp = getelementptr inbounds ptr, ptr %data, i64 %idx\n\
   %rem = load ptr, ptr %rp\n\
   %r_hi = getelementptr inbounds %__zil_wait_node, ptr %rem, i32 0, i32 1\n\
-  store i32 -1, ptr %r_hi\n\
+  store atomic i32 -1, ptr %r_hi release, align 4\n\
   %was_last = icmp eq i64 %idx, %nlen\n\
   br i1 %was_last, label %done, label %move_last\n\
 move_last:\n\
@@ -129,9 +129,13 @@ done:\n\
 }}\n\
 define internal void @__zil_async_timer_disarm(ptr %node) {{\n\
 entry:\n\
-  call void @__zil_os_mu_lock(ptr @__zil_exec_mu)\n\
   %hi_p = getelementptr inbounds %__zil_wait_node, ptr %node, i32 0, i32 1\n\
-  %hi = load i32, ptr %hi_p\n\
+  %hi0 = load atomic i32, ptr %hi_p acquire, align 4\n\
+  %in_fast = icmp sge i32 %hi0, 0\n\
+  br i1 %in_fast, label %lock_rem, label %clear_ta\n\
+lock_rem:\n\
+  call void @__zil_os_mu_lock(ptr @__zil_exec_mu)\n\
+  %hi = load atomic i32, ptr %hi_p acquire, align 4\n\
   %in_heap = icmp sge i32 %hi, 0\n\
   br i1 %in_heap, label %do_rem, label %unlock\n\
 do_rem:\n\
@@ -140,6 +144,8 @@ do_rem:\n\
   br label %unlock\n\
 unlock:\n\
   call void @__zil_os_mu_unlock(ptr @__zil_exec_mu)\n\
+  br label %clear_ta\n\
+clear_ta:\n\
   %ta_p = getelementptr inbounds %__zil_wait_node, ptr %node, i32 0, i32 2\n\
   store i32 0, ptr %ta_p\n\
   ret void\n\
@@ -225,7 +231,7 @@ insert:\n\
   %wp = getelementptr inbounds %__zil_wait_node, ptr %node, i32 0, i32 4\n\
   %dl_p = getelementptr inbounds %__zil_wait_node, ptr %node, i32 0, i32 9\n\
   %len32 = trunc i64 %len to i32\n\
-  store i32 %len32, ptr %hi_p\n\
+  store atomic i32 %len32, ptr %hi_p release, align 4\n\
   store i32 1, ptr %ta_p\n\
   store ptr %w, ptr %wp\n\
   store i64 %deadline_ns, ptr %dl_p\n\
