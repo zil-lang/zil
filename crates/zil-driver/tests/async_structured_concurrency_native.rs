@@ -434,6 +434,8 @@ fn main() -> i32 {
 #[test]
 fn windows_x64_structured_concurrency_ir_and_preflight() {
     let src = r#"
+extern "C" fn Sleep(ms: u32);
+
 fn worker(x: i64) -> i64 {
     if is_cancelled() {
         return 0
@@ -454,6 +456,7 @@ fn cancel_or_zero<@s>(t: Task<@s, i64>) -> i64 {
 }
 
 fn main() -> i32 {
+    unsafe { Sleep(0u32) }
     let t1 = start_one(10)
     let t2 = go worker(20)
     let r: i64 = select {
@@ -481,6 +484,11 @@ fn main() -> i32 {
             && ir.contains("@CloseHandle")
             && ir.contains("@Sleep"),
         "Windows x64 structured concurrency IR must use Win32 thread & Sleep APIs"
+    );
+    assert_eq!(
+        ir.matches("declare void @Sleep(i32)").count(),
+        1,
+        "Win32 Sleep must not be declared twice when user/stdlib also declares extern Sleep"
     );
     zil_backend_llvm::build_structured_module(&ir, &win_triple, "win64-sc-fp")
         .unwrap_or_else(|e| panic!("win64 build_structured_module failed: {e:?}\n{ir}"));

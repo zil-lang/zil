@@ -1375,7 +1375,37 @@ fail:\n\
     );
 
     let mut foreign_header = String::new();
-    let mut emitted_foreigns = std::collections::BTreeSet::new();
+    let mut emitted_foreigns =
+        std::collections::BTreeSet::from(["calloc", "realloc", "free", "abort", "printf"]);
+    if is_windows {
+        emitted_foreigns.extend([
+            "InitializeSRWLock",
+            "AcquireSRWLockExclusive",
+            "ReleaseSRWLockExclusive",
+            "_beginthreadex",
+            "WaitForSingleObject",
+            "CloseHandle",
+            "ConvertThreadToFiber",
+            "CreateFiberEx",
+            "SwitchToFiber",
+            "DeleteFiber",
+            "Sleep",
+        ]);
+    } else {
+        emitted_foreigns.extend([
+            "getcontext",
+            "makecontext",
+            "swapcontext",
+            "mprotect",
+            "pthread_create",
+            "pthread_join",
+            "sched_yield",
+            "pthread_mutex_init",
+            "pthread_mutex_destroy",
+            "pthread_mutex_lock",
+            "pthread_mutex_unlock",
+        ]);
+    }
     for f in &module.foreigns {
         if !emitted_foreigns.insert(f.symbol.as_str()) {
             continue;
