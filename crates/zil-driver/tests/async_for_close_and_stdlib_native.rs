@@ -241,7 +241,9 @@ fn main() -> i32 {
         let it_c = AsyncCursor { ctr: ctr^, cur: 0, limit: 1000, close_yields: 2 };
         for x in it_c {
             let _ = atomic_fetch_add_ordered(ctr.entered_loop^, 1, MemoryOrder.SeqCst);
-            yield_now();
+            while atomic_load_ordered(ctr.entered_loop^, MemoryOrder.SeqCst) > 0 {
+                yield_now();
+            }
             let _ = x;
         }
     };
