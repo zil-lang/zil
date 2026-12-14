@@ -3,8 +3,8 @@
   "manifest": "spec/authority-manifest.json",
   "algorithm": "sha256 of sorted path + NUL + sha256 + LF entries",
   "tier_hashes": {
-    "language_spec": "1c9fc8adfdb689df6ce18be7f187582d31a20400bec9473edcb8a31ca0fccaf3",
-    "compiler_contracts": "861b69f5449be74059f71c69f0d1fd5271060934123c65e1cbf64eb8cbb468c5",
+    "language_spec": "155f72b6c756ced103d3fbf31d82e51c40c22c2433b1a0c7f69fc31740ec0281",
+    "compiler_contracts": "34f0eda1556653649a4eda435c26cdd438698731315cea7484280fa4d9b8edbd",
     "validation_contracts": "854f3e77804d0dc997ab166dc6e904d55e9ba1a79320a93267c3492955e713d2"
   },
   "files": {
@@ -22,7 +22,7 @@
     "spec/dyn-implementation-witnesses.md": "428331d97f4584faa561b1a2884fb9a97ee2326ff61d8d96b9796985b2dd3d33",
     "spec/error-union-construction.md": "b3a27bdb2395673eaf622b141a6c1c885c5d57ea8556efbceee1224762ac1174",
     "spec/grammar.ebnf": "dcafd4eacc381f0b459a165a235e8886746cf35026932cb62353c6797efb7cb8",
-    "spec/interfaces.json": "5fadcfe3bd1a80c6c8843a64dbe2f9df4a14edaa83558e0f54e280205961662c",
+    "spec/interfaces.json": "66c1d72cae5c2e82956b4d41e0e8cb5a2129d1d2ff71c05212a2a0c0b624bef8",
     "spec/mutable-stored-holder.md": "ee4ce5a9523fffdd56463dd66cd96dce0c64c5179e8d0b431ef0fe33392d8f2c",
     "spec/ordinary-values-and-cleanup.md": "38c1967ea80ba6b6624e1d146147e1845041db6f216c2a6bd376f78c3d9c4a2c",
     "spec/owned-dyn-storage.md": "40994d72b77037e046e2e29eb2cf5f4f899688925bd8c1ddd16fb61bf3fb1080",
@@ -30,12 +30,12 @@
     "spec/returned-capture-provenance.md": "13c69f2153155474f0ac5861ee3ba172862dd5f82cb2f2b855d03535218bfa1b",
     "spec/scope.md": "a96a166595f5ba8a4ffd9e6d47b1955f591e9994de769ad7a9346b59bcb6a666",
     "spec/semantic-kernel.md": "3a40d11cfa668948fe7e6da6086ecc4ecf7dd5926a3ded2fb3a442e7acb2279f",
-    "spec/semantic-scopes.md": "cf63cf826332374eb33abce2761b6e3f9771341967435cb05efb3956e0b9950a",
+    "spec/semantic-scopes.md": "96b3ef05f8f391b7ada4ca71f3f93671df3e7a169441ba45335798f81084212f",
     "spec/shared-dyn-dispatch.md": "d1c272c34674c70c12e5fdd05c44cb98d5deb323edd0b6884ae506d6c71ea7e5",
     "spec/source-lowering.md": "f8bfa8f608d881db5f17a3c3e1e4d5881643acca3f248e8f24a9f1495a8cfcfb",
     "spec/syntax.md": "b49dda4bfd5106e8e1b22cfbe0ae24780303eb7c626b9d5d37eb80f8f90d2239",
     "spec/trait-method-lending.md": "4d2fa0f9e57e8fbe89df84de8eb0e3ae06fcd8a59c7f36f120d32b8bd28dce55",
     "validation/product-gates.json": "e9829d6efca138bfdb17152b252047929b72c64fa2e26186217dea1f00d33311"
   },
-  "normative_hash": "59813983ae682ee4ca127f9bf9d837ffab871b5bc0e5655e972194ddcf9a4ff9"
+  "normative_hash": "050f7b9a3e17c8779d9371f96488db5a884279f5d7d7fb3daa348112865733a7"
 }

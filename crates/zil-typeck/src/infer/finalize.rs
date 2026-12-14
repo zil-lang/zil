@@ -919,7 +919,13 @@ impl Finalizer<'_, '_> {
 pub(super) fn expr_contains_suspend(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Intrinsic {
-            op: IntrinsicOp::YieldNow | IntrinsicOp::AsyncBlocking,
+            op:
+                IntrinsicOp::YieldNow
+                | IntrinsicOp::AsyncBlocking
+                | IntrinsicOp::AsyncSleepUntil
+                | IntrinsicOp::AsyncWaitI32
+                | IntrinsicOp::AsyncWaitI64
+                | IntrinsicOp::AsyncWaitTaskScope,
             ..
         }
         | ExprKind::TaskScopeNew
@@ -2240,10 +2246,17 @@ pub(super) fn expr_suspends(
 ) -> bool {
     match &e.kind {
         ExprKind::Intrinsic { op, args } => {
-            matches!(*op, IntrinsicOp::YieldNow | IntrinsicOp::AsyncBlocking)
-                || args
-                    .iter()
-                    .any(|a| expr_suspends(a, items, types, fn_susp, cl_susp))
+            matches!(
+                *op,
+                IntrinsicOp::YieldNow
+                    | IntrinsicOp::AsyncBlocking
+                    | IntrinsicOp::AsyncSleepUntil
+                    | IntrinsicOp::AsyncWaitI32
+                    | IntrinsicOp::AsyncWaitI64
+                    | IntrinsicOp::AsyncWaitTaskScope
+            ) || args
+                .iter()
+                .any(|a| expr_suspends(a, items, types, fn_susp, cl_susp))
         }
         ExprKind::TaskScopeNew
         | ExprKind::TaskWait(_)
@@ -2605,7 +2618,15 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
                 ));
             }
             ExprKind::Intrinsic { op, args } => {
-                if matches!(*op, IntrinsicOp::YieldNow | IntrinsicOp::AsyncBlocking) {
+                if matches!(
+                    *op,
+                    IntrinsicOp::YieldNow
+                        | IntrinsicOp::AsyncBlocking
+                        | IntrinsicOp::AsyncSleepUntil
+                        | IntrinsicOp::AsyncWaitI32
+                        | IntrinsicOp::AsyncWaitI64
+                        | IntrinsicOp::AsyncWaitTaskScope
+                ) {
                     diags.push(diag::error(
                         diag::LOOP_CONTROL,
                         e.span,

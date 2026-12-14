@@ -2461,7 +2461,14 @@ fn intrinsic_rule(op: zil_ir::body::IntrinsicOp) -> Result<(), &'static str> {
         | I::TaskGroupCapacity
         | I::TaskGroupAvailable
         | I::TaskTryReserve
-        | I::TaskReserveStart => Ok(()),
+        | I::TaskReserveStart
+        | I::AsyncSleepUntil
+        | I::AsyncWaitI32
+        | I::AsyncWakeI32
+        | I::AsyncWaitI64
+        | I::AsyncWakeI64
+        | I::AsyncTaskScopeEpoch
+        | I::AsyncWaitTaskScope => Ok(()),
     }
 }
 

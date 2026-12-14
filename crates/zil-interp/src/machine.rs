@@ -272,6 +272,13 @@ fn intrinsic_name(op: IntrinsicOp) -> &'static str {
         IntrinsicOp::TaskGroupAvailable => "intrinsic TaskGroupAvailable",
         IntrinsicOp::TaskTryReserve => "intrinsic TaskTryReserve",
         IntrinsicOp::TaskReserveStart => "intrinsic TaskReserveStart",
+        IntrinsicOp::AsyncSleepUntil => "intrinsic AsyncSleepUntil",
+        IntrinsicOp::AsyncWaitI32 => "intrinsic AsyncWaitI32",
+        IntrinsicOp::AsyncWakeI32 => "intrinsic AsyncWakeI32",
+        IntrinsicOp::AsyncWaitI64 => "intrinsic AsyncWaitI64",
+        IntrinsicOp::AsyncWakeI64 => "intrinsic AsyncWakeI64",
+        IntrinsicOp::AsyncTaskScopeEpoch => "intrinsic AsyncTaskScopeEpoch",
+        IntrinsicOp::AsyncWaitTaskScope => "intrinsic AsyncWaitTaskScope",
     }
 }
 

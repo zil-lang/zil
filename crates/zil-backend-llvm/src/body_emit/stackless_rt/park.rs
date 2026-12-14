@@ -1,0 +1,317 @@
+//! 64-shard async wait table with zero-allocation per-frame `%__zil_wait_node`
+//! registration (`__zil_async_park_i32`, `__zil_async_park_i64`,
+//! `__zil_async_wake_addr`, `__zil_async_node_disarm`).
+//!
+//! `%__zil_park_bucket = type { [8 x i64] mu, ptr head, ptr tail }`
+//! `%__zil_wait_node = type { i32 in_list, i32 heap_idx, i32 timer_armed, i32 _pad, ptr waker, ptr addr, ptr bucket, ptr next, ptr prev, i64 deadline_ns }`
+
+use std::fmt::Write as _;
+
+pub(super) fn emit_defs(out: &mut String, linkage: &str) {
+    let _ = write!(
+        out,
+        "\n@__zil_park_init_state = internal global i32 0\n\
+@__zil_park_buckets = internal global [64 x %__zil_park_bucket] zeroinitializer\n\
+define internal void @__zil_async_park_ensure() {{\n\
+entry:\n\
+  %s0 = load atomic i32, ptr @__zil_park_init_state acquire, align 4\n\
+  %ready = icmp eq i32 %s0, 2\n\
+  br i1 %ready, label %done, label %try_init\n\
+try_init:\n\
+  %cas = cmpxchg ptr @__zil_park_init_state, i32 0, i32 1 acq_rel acquire\n\
+  %won = extractvalue {{ i32, i1 }} %cas, 1\n\
+  br i1 %won, label %do_init, label %wait_init\n\
+do_init:\n\
+  br label %loop\n\
+loop:\n\
+  %i = phi i64 [ 0, %do_init ], [ %inext, %body ]\n\
+  %more = icmp slt i64 %i, 64\n\
+  br i1 %more, label %body, label %init_done\n\
+body:\n\
+  %bp = getelementptr inbounds [64 x %__zil_park_bucket], ptr @__zil_park_buckets, i64 0, i64 %i, i32 0\n\
+  call void @__zil_os_mu_init(ptr %bp)\n\
+  %inext = add i64 %i, 1\n\
+  br label %loop\n\
+init_done:\n\
+  store atomic i32 2, ptr @__zil_park_init_state release, align 4\n\
+  ret void\n\
+wait_init:\n\
+  %sw = load atomic i32, ptr @__zil_park_init_state acquire, align 4\n\
+  %ok = icmp eq i32 %sw, 2\n\
+  br i1 %ok, label %done, label %wait_init\n\
+done:\n\
+  ret void\n\
+}}\n\
+define internal ptr @__zil_park_bucket_for(ptr %addr) {{\n\
+entry:\n\
+  %ai = ptrtoint ptr %addr to i64\n\
+  %s1 = lshr i64 %ai, 4\n\
+  %s2 = lshr i64 %ai, 12\n\
+  %x = xor i64 %s1, %s2\n\
+  %idx = and i64 %x, 63\n\
+  %b = getelementptr inbounds [64 x %__zil_park_bucket], ptr @__zil_park_buckets, i64 0, i64 %idx\n\
+  ret ptr %b\n\
+}}\n\
+define internal void @__zil_park_unlink_locked(ptr %b, ptr %node) {{\n\
+entry:\n\
+  %in_p = getelementptr inbounds %__zil_wait_node, ptr %node, i32 0, i32 0\n\
+  store i32 0, ptr %in_p\n\
+  %nx_p = getelementptr inbounds %__zil_wait_node, ptr %node, i32 0, i32 7\n\
+  %pv_p = getelementptr inbounds %__zil_wait_node, ptr %node, i32 0, i32 8\n\
+  %nx = load ptr, ptr %nx_p\n\
+  %pv = load ptr, ptr %pv_p\n\
+  store ptr null, ptr %nx_p\n\
+  store ptr null, ptr %pv_p\n\
+  %has_pv = icmp ne ptr %pv, null\n\
+  br i1 %has_pv, label %fix_pv, label %fix_head\n\
+fix_pv:\n\
+  %pv_nx_p = getelementptr inbounds %__zil_wait_node, ptr %pv, i32 0, i32 7\n\
+  store ptr %nx, ptr %pv_nx_p\n\
+  br label %after_pv\n\
+fix_head:\n\
+  %hd_p = getelementptr inbounds %__zil_park_bucket, ptr %b, i32 0, i32 1\n\
+  store ptr %nx, ptr %hd_p\n\
+  br label %after_pv\n\
+after_pv:\n\
+  %has_nx = icmp ne ptr %nx, null\n\
+  br i1 %has_nx, label %fix_nx, label %fix_tail\n\
+fix_nx:\n\
+  %nx_pv_p = getelementptr inbounds %__zil_wait_node, ptr %nx, i32 0, i32 8\n\
+  store ptr %pv, ptr %nx_pv_p\n\
+  ret void\n\
+fix_tail:\n\
+  %tl_p = getelementptr inbounds %__zil_park_bucket, ptr %b, i32 0, i32 2\n\
+  store ptr %pv, ptr %tl_p\n\
+  ret void\n\
+}}\n\
+define {linkage}void @__zil_async_node_disarm(ptr %node) {{\n\
+entry:\n\
+  %is_null = icmp eq ptr %node, null\n\
+  br i1 %is_null, label %done, label %chk_b\n\
+chk_b:\n\
+  %bp_p = getelementptr inbounds %__zil_wait_node, ptr %node, i32 0, i32 6\n\
+  %b = load ptr, ptr %bp_p\n\
+  %has_b = icmp ne ptr %b, null\n\
+  br i1 %has_b, label %unpark_b, label %chk_t\n\
+unpark_b:\n\
+  %mu_p = getelementptr inbounds %__zil_park_bucket, ptr %b, i32 0, i32 0\n\
+  call void @__zil_os_mu_lock(ptr %mu_p)\n\
+  %in_p = getelementptr inbounds %__zil_wait_node, ptr %node, i32 0, i32 0\n\
+  %in_v = load i32, ptr %in_p\n\
+  %linked = icmp ne i32 %in_v, 0\n\
+  br i1 %linked, label %do_unlink, label %unlock_b\n\
+do_unlink:\n\
+  call void @__zil_park_unlink_locked(ptr %b, ptr %node)\n\
+  br label %unlock_b\n\
+unlock_b:\n\
+  call void @__zil_os_mu_unlock(ptr %mu_p)\n\
+  store ptr null, ptr %bp_p\n\
+  br label %chk_t\n\
+chk_t:\n\
+  %ta_p = getelementptr inbounds %__zil_wait_node, ptr %node, i32 0, i32 2\n\
+  %ta = load i32, ptr %ta_p\n\
+  %has_t = icmp ne i32 %ta, 0\n\
+  br i1 %has_t, label %disarm_t, label %done\n\
+disarm_t:\n\
+  call void @__zil_async_timer_disarm(ptr %node)\n\
+  br label %done\n\
+done:\n\
+  ret void\n\
+}}\n\
+define {linkage}i32 @__zil_async_park_i32(ptr %node, ptr %addr, i32 %expected, ptr %cancel_ptr) {{\n\
+entry:\n\
+  call void @__zil_async_node_disarm(ptr %node)\n\
+  %has_c = icmp ne ptr %cancel_ptr, null\n\
+  br i1 %has_c, label %chk_c1, label %do_park\n\
+chk_c1:\n\
+  %c1 = load atomic i32, ptr %cancel_ptr acquire, align 4\n\
+  %is_c1 = icmp ne i32 %c1, 0\n\
+  br i1 %is_c1, label %ret_canc, label %do_park\n\
+do_park:\n\
+  call void @__zil_async_park_ensure()\n\
+  %b = call ptr @__zil_park_bucket_for(ptr %addr)\n\
+  %mu_p = getelementptr inbounds %__zil_park_bucket, ptr %b, i32 0, i32 0\n\
+  call void @__zil_os_mu_lock(ptr %mu_p)\n\
+  %cur = load atomic i32, ptr %addr acquire, align 4\n\
+  %same = icmp eq i32 %cur, %expected\n\
+  br i1 %same, label %link_in, label %changed\n\
+changed:\n\
+  call void @__zil_os_mu_unlock(ptr %mu_p)\n\
+  ret i32 0\n\
+link_in:\n\
+  %w = call ptr @__zil_async_cur_waker()\n\
+  %in_p = getelementptr inbounds %__zil_wait_node, ptr %node, i32 0, i32 0\n\
+  %wp = getelementptr inbounds %__zil_wait_node, ptr %node, i32 0, i32 4\n\
+  %ap = getelementptr inbounds %__zil_wait_node, ptr %node, i32 0, i32 5\n\
+  %bp = getelementptr inbounds %__zil_wait_node, ptr %node, i32 0, i32 6\n\
+  %nx_p = getelementptr inbounds %__zil_wait_node, ptr %node, i32 0, i32 7\n\
+  %pv_p = getelementptr inbounds %__zil_wait_node, ptr %node, i32 0, i32 8\n\
+  store i32 1, ptr %in_p\n\
+  store ptr %w, ptr %wp\n\
+  store ptr %addr, ptr %ap\n\
+  store ptr %b, ptr %bp\n\
+  store ptr null, ptr %nx_p\n\
+  %tl_p = getelementptr inbounds %__zil_park_bucket, ptr %b, i32 0, i32 2\n\
+  %tl = load ptr, ptr %tl_p\n\
+  store ptr %tl, ptr %pv_p\n\
+  %empty = icmp eq ptr %tl, null\n\
+  br i1 %empty, label %ins_empty, label %ins_tail\n\
+ins_empty:\n\
+  %hd_p = getelementptr inbounds %__zil_park_bucket, ptr %b, i32 0, i32 1\n\
+  store ptr %node, ptr %hd_p\n\
+  store ptr %node, ptr %tl_p\n\
+  br label %after_ins\n\
+ins_tail:\n\
+  %t_nx = getelementptr inbounds %__zil_wait_node, ptr %tl, i32 0, i32 7\n\
+  store ptr %node, ptr %t_nx\n\
+  store ptr %node, ptr %tl_p\n\
+  br label %after_ins\n\
+after_ins:\n\
+  call void @__zil_os_mu_unlock(ptr %mu_p)\n\
+  br i1 %has_c, label %chk_c2, label %ret_pend\n\
+chk_c2:\n\
+  %c2 = load atomic i32, ptr %cancel_ptr acquire, align 4\n\
+  %is_c2 = icmp ne i32 %c2, 0\n\
+  br i1 %is_c2, label %cancel_after, label %ret_pend\n\
+cancel_after:\n\
+  call void @__zil_async_node_disarm(ptr %node)\n\
+  ret i32 2\n\
+ret_pend:\n\
+  ret i32 1\n\
+ret_canc:\n\
+  ret i32 2\n\
+}}\n\
+define {linkage}i32 @__zil_async_park_i64(ptr %node, ptr %addr, i64 %expected, ptr %cancel_ptr) {{\n\
+entry:\n\
+  call void @__zil_async_node_disarm(ptr %node)\n\
+  %has_c = icmp ne ptr %cancel_ptr, null\n\
+  br i1 %has_c, label %chk_c1, label %do_park\n\
+chk_c1:\n\
+  %c1 = load atomic i32, ptr %cancel_ptr acquire, align 4\n\
+  %is_c1 = icmp ne i32 %c1, 0\n\
+  br i1 %is_c1, label %ret_canc, label %do_park\n\
+do_park:\n\
+  call void @__zil_async_park_ensure()\n\
+  %b = call ptr @__zil_park_bucket_for(ptr %addr)\n\
+  %mu_p = getelementptr inbounds %__zil_park_bucket, ptr %b, i32 0, i32 0\n\
+  call void @__zil_os_mu_lock(ptr %mu_p)\n\
+  %cur = load atomic i64, ptr %addr acquire, align 8\n\
+  %same = icmp eq i64 %cur, %expected\n\
+  br i1 %same, label %link_in, label %changed\n\
+changed:\n\
+  call void @__zil_os_mu_unlock(ptr %mu_p)\n\
+  ret i32 0\n\
+link_in:\n\
+  %w = call ptr @__zil_async_cur_waker()\n\
+  %in_p = getelementptr inbounds %__zil_wait_node, ptr %node, i32 0, i32 0\n\
+  %wp = getelementptr inbounds %__zil_wait_node, ptr %node, i32 0, i32 4\n\
+  %ap = getelementptr inbounds %__zil_wait_node, ptr %node, i32 0, i32 5\n\
+  %bp = getelementptr inbounds %__zil_wait_node, ptr %node, i32 0, i32 6\n\
+  %nx_p = getelementptr inbounds %__zil_wait_node, ptr %node, i32 0, i32 7\n\
+  %pv_p = getelementptr inbounds %__zil_wait_node, ptr %node, i32 0, i32 8\n\
+  store i32 1, ptr %in_p\n\
+  store ptr %w, ptr %wp\n\
+  store ptr %addr, ptr %ap\n\
+  store ptr %b, ptr %bp\n\
+  store ptr null, ptr %nx_p\n\
+  %tl_p = getelementptr inbounds %__zil_park_bucket, ptr %b, i32 0, i32 2\n\
+  %tl = load ptr, ptr %tl_p\n\
+  store ptr %tl, ptr %pv_p\n\
+  %empty = icmp eq ptr %tl, null\n\
+  br i1 %empty, label %ins_empty, label %ins_tail\n\
+ins_empty:\n\
+  %hd_p = getelementptr inbounds %__zil_park_bucket, ptr %b, i32 0, i32 1\n\
+  store ptr %node, ptr %hd_p\n\
+  store ptr %node, ptr %tl_p\n\
+  br label %after_ins\n\
+ins_tail:\n\
+  %t_nx = getelementptr inbounds %__zil_wait_node, ptr %tl, i32 0, i32 7\n\
+  store ptr %node, ptr %t_nx\n\
+  store ptr %node, ptr %tl_p\n\
+  br label %after_ins\n\
+after_ins:\n\
+  call void @__zil_os_mu_unlock(ptr %mu_p)\n\
+  br i1 %has_c, label %chk_c2, label %ret_pend\n\
+chk_c2:\n\
+  %c2 = load atomic i32, ptr %cancel_ptr acquire, align 4\n\
+  %is_c2 = icmp ne i32 %c2, 0\n\
+  br i1 %is_c2, label %cancel_after, label %ret_pend\n\
+cancel_after:\n\
+  call void @__zil_async_node_disarm(ptr %node)\n\
+  ret i32 2\n\
+ret_pend:\n\
+  ret i32 1\n\
+ret_canc:\n\
+  ret i32 2\n\
+}}\n\
+define {linkage}void @__zil_async_wake_addr(ptr %addr, i1 %all) {{\n\
+entry:\n\
+  %st = atomicrmw add ptr @__zil_park_init_state, i32 0 seq_cst, align 4\n\
+  %ready = icmp eq i32 %st, 2\n\
+  br i1 %ready, label %start, label %done\n\
+start:\n\
+  %batch = alloca [64 x ptr]\n\
+  %b = call ptr @__zil_park_bucket_for(ptr %addr)\n\
+  %mu_p = getelementptr inbounds %__zil_park_bucket, ptr %b, i32 0, i32 0\n\
+  %hd_p = getelementptr inbounds %__zil_park_bucket, ptr %b, i32 0, i32 1\n\
+  br label %outer\n\
+outer:\n\
+  call void @__zil_os_mu_lock(ptr %mu_p)\n\
+  %hd = load ptr, ptr %hd_p\n\
+  br label %scan\n\
+scan:\n\
+  %cur = phi ptr [ %hd, %outer ], [ %next, %advance ]\n\
+  %cnt = phi i32 [ 0, %outer ], [ %cnt_next, %advance ]\n\
+  %end = icmp eq ptr %cur, null\n\
+  br i1 %end, label %unlock_wake, label %visit\n\
+visit:\n\
+  %nx_p = getelementptr inbounds %__zil_wait_node, ptr %cur, i32 0, i32 7\n\
+  %next = load ptr, ptr %nx_p\n\
+  %ap = getelementptr inbounds %__zil_wait_node, ptr %cur, i32 0, i32 5\n\
+  %na = load ptr, ptr %ap\n\
+  %match = icmp eq ptr %na, %addr\n\
+  br i1 %match, label %take, label %advance\n\
+take:\n\
+  %wp = getelementptr inbounds %__zil_wait_node, ptr %cur, i32 0, i32 4\n\
+  %w = load ptr, ptr %wp\n\
+  call void @__zil_park_unlink_locked(ptr %b, ptr %cur)\n\
+  %c64 = sext i32 %cnt to i64\n\
+  %slot = getelementptr inbounds [64 x ptr], ptr %batch, i64 0, i64 %c64\n\
+  store ptr %w, ptr %slot\n\
+  %cnt1 = add i32 %cnt, 1\n\
+  %stop_one = xor i1 %all, true\n\
+  %batch_full = icmp eq i32 %cnt1, 64\n\
+  %stop_now = or i1 %stop_one, %batch_full\n\
+  br i1 %stop_now, label %unlock_wake_full, label %advance\n\
+advance:\n\
+  %cnt_next = phi i32 [ %cnt, %visit ], [ %cnt1, %take ]\n\
+  br label %scan\n\
+unlock_wake_full:\n\
+  call void @__zil_os_mu_unlock(ptr %mu_p)\n\
+  br label %wake_loop\n\
+unlock_wake:\n\
+  call void @__zil_os_mu_unlock(ptr %mu_p)\n\
+  br label %wake_loop\n\
+wake_loop:\n\
+  %total = phi i32 [ %cnt1, %unlock_wake_full ], [ %cnt, %unlock_wake ]\n\
+  %more_batches = phi i1 [ %batch_full, %unlock_wake_full ], [ false, %unlock_wake ]\n\
+  br label %w_iter\n\
+w_iter:\n\
+  %wi = phi i32 [ 0, %wake_loop ], [ %wi_next, %w_step ]\n\
+  %w_more = icmp slt i32 %wi, %total\n\
+  br i1 %w_more, label %w_step, label %after_batch\n\
+w_step:\n\
+  %wi64 = sext i32 %wi to i64\n\
+  %wsl = getelementptr inbounds [64 x ptr], ptr %batch, i64 0, i64 %wi64\n\
+  %wk = load ptr, ptr %wsl\n\
+  call void @__zil_async_waker_wake(ptr %wk)\n\
+  %wi_next = add i32 %wi, 1\n\
+  br label %w_iter\n\
+after_batch:\n\
+  %cont = and i1 %all, %more_batches\n\
+  br i1 %cont, label %outer, label %done\n\
+done:\n\
+  ret void\n\
+}}\n"
+    );
+}

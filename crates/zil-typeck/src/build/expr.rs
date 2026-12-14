@@ -633,8 +633,15 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 }
                 let operands: Vec<Operand> = args.iter().map(|a| self.operand(a)).collect();
                 let target = self.new_block(span);
-                let cancel = if matches!(op, IntrinsicOp::YieldNow | IntrinsicOp::AsyncBlocking)
-                    && !self.in_defer_unwind
+                let cancel = if matches!(
+                    op,
+                    IntrinsicOp::YieldNow
+                        | IntrinsicOp::AsyncBlocking
+                        | IntrinsicOp::AsyncSleepUntil
+                        | IntrinsicOp::AsyncWaitI32
+                        | IntrinsicOp::AsyncWaitI64
+                        | IntrinsicOp::AsyncWaitTaskScope
+                ) && !self.in_defer_unwind
                 {
                     Some(self.build_cancel_block(span))
                 } else {

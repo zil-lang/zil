@@ -162,10 +162,8 @@ pub(crate) fn check_contracts(
         }
 
         // 2 & 2b. Path-sensitive forward CFG fixed-point provenance verification:
-        //         - `AsyncRegistrationStart` provider identity & roles (fail-closed in `transfer_reachable`);
         //         - `ScopedCallback` (`c_with_callback`) provider roles & no direct `Callee::Foreign` calls;
-        //         - `ThreadScope` cross-thread `Managed<Task<...>>` transfer requires every reaching path
-        //           to originate from a `TaskCreate` whose worker declares `ResumeMode::Transfer`.
+        //         - FFI drop boundaries and stackless async provenance.
         verify_fn_provenance(module, fn_id, func, transfer_reachable[fi])?;
 
         Ok(())

@@ -27,18 +27,34 @@ pub fn prepare_verified_body_units<'a>(
         header.push_str("declare void @InitializeSRWLock(ptr)\n");
         header.push_str("declare void @AcquireSRWLockExclusive(ptr)\n");
         header.push_str("declare void @ReleaseSRWLockExclusive(ptr)\n");
+        header.push_str("declare void @InitializeConditionVariable(ptr)\n");
+        header.push_str("declare i32 @SleepConditionVariableSRW(ptr, ptr, i32, i32)\n");
+        header.push_str("declare void @WakeConditionVariable(ptr)\n");
+        header.push_str("declare void @WakeAllConditionVariable(ptr)\n");
         header.push_str("declare ptr @_beginthreadex(ptr, i32, ptr, ptr, i32, ptr)\n");
         header.push_str("declare i32 @WaitForSingleObject(ptr, i32)\n");
         header.push_str("declare i32 @CloseHandle(ptr)\n");
-        header.push_str("declare void @Sleep(i32)\n");
+        header.push_str("declare i32 @QueryPerformanceCounter(ptr)\n");
+        header.push_str("declare i32 @QueryPerformanceFrequency(ptr)\n");
+        header.push_str("declare void @GetSystemInfo(ptr)\n");
     } else {
         header.push_str("declare i32 @pthread_create(ptr, ptr, ptr, ptr)\n");
+        header.push_str("declare i32 @pthread_detach(i64)\n");
         header.push_str("declare i32 @pthread_join(i64, ptr)\n");
-        header.push_str("declare i32 @sched_yield()\n");
         header.push_str("declare i32 @pthread_mutex_init(ptr, ptr)\n");
         header.push_str("declare i32 @pthread_mutex_destroy(ptr)\n");
         header.push_str("declare i32 @pthread_mutex_lock(ptr)\n");
         header.push_str("declare i32 @pthread_mutex_unlock(ptr)\n");
+        header.push_str("declare i32 @pthread_condattr_init(ptr)\n");
+        header.push_str("declare i32 @pthread_condattr_setclock(ptr, i32)\n");
+        header.push_str("declare i32 @pthread_condattr_destroy(ptr)\n");
+        header.push_str("declare i32 @pthread_cond_init(ptr, ptr)\n");
+        header.push_str("declare i32 @pthread_cond_wait(ptr, ptr)\n");
+        header.push_str("declare i32 @pthread_cond_timedwait(ptr, ptr, ptr)\n");
+        header.push_str("declare i32 @pthread_cond_signal(ptr)\n");
+        header.push_str("declare i32 @pthread_cond_broadcast(ptr)\n");
+        header.push_str("declare i32 @clock_gettime(i32, ptr)\n");
+        header.push_str("declare i64 @sysconf(i32)\n");
     }
     header.push_str("%__zil_scope_arena = type { ptr, ptr, ptr, ptr, ptr, i64 }\n");
     header.push_str("%__zil_scope_seg = type { ptr, i64 }\n");
@@ -69,14 +85,18 @@ pub fn prepare_verified_body_units<'a>(
     } else {
         CodegenReachability::all(module)
     };
-    header.push_str("%__zil_async_scope = type { ptr }\n");
+    header
+        .push_str("%__zil_wait_node = type { i32, i32, i32, i32, ptr, ptr, ptr, ptr, ptr, i64 }\n");
+    header.push_str("%__zil_waker = type { i32, i32, ptr, ptr, ptr, ptr }\n");
+    header.push_str("%__zil_park_bucket = type { [8 x i64], ptr, ptr }\n");
+    header.push_str("%__zil_async_scope = type { ptr, i32, i32 }\n");
     if reach.uses_bounded_async {
         header.push_str("%__zil_async_group = type { i64, i64, i64, i64, i64 }\n");
-        header.push_str("%__zil_async_task = type { i32, i32, i32, i32, i32, i32, i32, i64, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, i32 }\n");
+        header.push_str("%__zil_async_task = type { i32, i32, i32, i32, i32, i32, i32, i64, ptr, ptr, ptr, ptr, ptr, ptr, ptr, %__zil_waker, ptr, i32 }\n");
     } else {
-        header.push_str("%__zil_async_task = type { i32, i32, i32, i32, i32, i32, i32, i64, ptr, ptr, ptr, ptr, ptr, ptr, ptr }\n");
+        header.push_str("%__zil_async_task = type { i32, i32, i32, i32, i32, i32, i32, i64, ptr, ptr, ptr, ptr, ptr, ptr, ptr, %__zil_waker }\n");
     }
-    header.push_str("%__zil_async_blocking = type { i32, i32, i64, ptr, ptr, ptr, ptr }\n");
+    header.push_str("%__zil_async_blocking = type { i32, i32, ptr, ptr, ptr, ptr, ptr }\n");
     let runtime_linkage = if single_exe { "internal " } else { "" };
 
     let mut runtime_defs = String::with_capacity(4096);
@@ -903,20 +923,36 @@ done:\n\
             "InitializeSRWLock",
             "AcquireSRWLockExclusive",
             "ReleaseSRWLockExclusive",
+            "InitializeConditionVariable",
+            "SleepConditionVariableSRW",
+            "WakeConditionVariable",
+            "WakeAllConditionVariable",
             "_beginthreadex",
             "WaitForSingleObject",
             "CloseHandle",
-            "Sleep",
+            "QueryPerformanceCounter",
+            "QueryPerformanceFrequency",
+            "GetSystemInfo",
         ]);
     } else {
         emitted_foreigns.extend([
             "pthread_create",
+            "pthread_detach",
             "pthread_join",
-            "sched_yield",
             "pthread_mutex_init",
             "pthread_mutex_destroy",
             "pthread_mutex_lock",
             "pthread_mutex_unlock",
+            "pthread_condattr_init",
+            "pthread_condattr_setclock",
+            "pthread_condattr_destroy",
+            "pthread_cond_init",
+            "pthread_cond_wait",
+            "pthread_cond_timedwait",
+            "pthread_cond_signal",
+            "pthread_cond_broadcast",
+            "clock_gettime",
+            "sysconf",
         ]);
     }
     for f in &module.foreigns {

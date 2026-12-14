@@ -1413,6 +1413,13 @@ fn encode_intrinsic(w: &mut Writer, op: IntrinsicOp) {
         IntrinsicOp::TaskGroupAvailable => w.u8(90),
         IntrinsicOp::TaskTryReserve => w.u8(91),
         IntrinsicOp::TaskReserveStart => w.u8(92),
+        IntrinsicOp::AsyncSleepUntil => w.u8(93),
+        IntrinsicOp::AsyncWaitI32 => w.u8(94),
+        IntrinsicOp::AsyncWakeI32 => w.u8(95),
+        IntrinsicOp::AsyncWaitI64 => w.u8(96),
+        IntrinsicOp::AsyncWakeI64 => w.u8(97),
+        IntrinsicOp::AsyncTaskScopeEpoch => w.u8(98),
+        IntrinsicOp::AsyncWaitTaskScope => w.u8(99),
     }
 }
 fn encode_memory_order(w: &mut Writer, o: super::inst::MemoryOrder) {
@@ -1522,6 +1529,13 @@ fn decode_intrinsic(r: &mut Reader<'_>) -> Result<IntrinsicOp, WireError> {
         90 => Ok(IntrinsicOp::TaskGroupAvailable),
         91 => Ok(IntrinsicOp::TaskTryReserve),
         92 => Ok(IntrinsicOp::TaskReserveStart),
+        93 => Ok(IntrinsicOp::AsyncSleepUntil),
+        94 => Ok(IntrinsicOp::AsyncWaitI32),
+        95 => Ok(IntrinsicOp::AsyncWakeI32),
+        96 => Ok(IntrinsicOp::AsyncWaitI64),
+        97 => Ok(IntrinsicOp::AsyncWakeI64),
+        98 => Ok(IntrinsicOp::AsyncTaskScopeEpoch),
+        99 => Ok(IntrinsicOp::AsyncWaitTaskScope),
         t => Err(WireError::InvalidTag("IntrinsicOp", t)),
     }
 }

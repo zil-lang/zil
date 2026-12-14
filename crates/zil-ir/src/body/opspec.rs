@@ -445,6 +445,10 @@ impl Terminator {
                             | IntrinsicOp::TaskCancel
                             | IntrinsicOp::SelectRace
                             | IntrinsicOp::AsyncBlocking
+                            | IntrinsicOp::AsyncSleepUntil
+                            | IntrinsicOp::AsyncWaitI32
+                            | IntrinsicOp::AsyncWaitI64
+                            | IntrinsicOp::AsyncWaitTaskScope
                     ) {
                         e = e.with(Effect::Suspend);
                     }
@@ -2805,6 +2809,175 @@ fn intrinsic_sig(
             }
             Ok((vec![*sref, *res_ty, *closure_ty], dest_ty))
         }
+        IntrinsicOp::AsyncSleepUntil => {
+            let [deadline_ty] = found else {
+                return Err(bad(
+                    "async.sleep_until expects 1 argument (deadline_ns: u64)",
+                ));
+            };
+            if *tys.kind(*deadline_ty) != TyKind::Int(IntTy::U64) {
+                return Err(bad("async.sleep_until deadline_ns must be u64"));
+            }
+            if *tys.kind(dest_ty) != TyKind::Unit {
+                return Err(bad("async.sleep_until destination must be unit"));
+            }
+            Ok((vec![*deadline_ty], dest_ty))
+        }
+        IntrinsicOp::AsyncWaitI32 => {
+            let [atom_ref, exp_ty] = found else {
+                return Err(bad("async.wait_i32 expects 2 arguments (AtomicI32^, i32)"));
+            };
+            let Some(TyKind::Ref {
+                mutability: Mutability::Shared,
+                pointee,
+                ..
+            }) = tys.get(*atom_ref)
+            else {
+                return Err(bad("async.wait_i32 arg 0 must be AtomicI32^"));
+            };
+            if *tys.kind(*pointee)
+                != TyKind::Opaque(OpaqueTy::SyncCell(super::ty::SyncCellKind::I32))
+            {
+                return Err(bad("async.wait_i32 arg 0 must point to AtomicI32"));
+            }
+            if *tys.kind(*exp_ty) != TyKind::Int(IntTy::I32) {
+                return Err(bad("async.wait_i32 arg 1 must be i32"));
+            }
+            if *tys.kind(dest_ty) != TyKind::Unit {
+                return Err(bad("async.wait_i32 destination must be unit"));
+            }
+            Ok((vec![*atom_ref, *exp_ty], dest_ty))
+        }
+        IntrinsicOp::AsyncWakeI32 => {
+            let [atom_ref, all_ty] = found else {
+                return Err(bad("async.wake_i32 expects 2 arguments (AtomicI32^, bool)"));
+            };
+            let Some(TyKind::Ref {
+                mutability: Mutability::Shared,
+                pointee,
+                ..
+            }) = tys.get(*atom_ref)
+            else {
+                return Err(bad("async.wake_i32 arg 0 must be AtomicI32^"));
+            };
+            if *tys.kind(*pointee)
+                != TyKind::Opaque(OpaqueTy::SyncCell(super::ty::SyncCellKind::I32))
+            {
+                return Err(bad("async.wake_i32 arg 0 must point to AtomicI32"));
+            }
+            if *tys.kind(*all_ty) != TyKind::Bool {
+                return Err(bad("async.wake_i32 arg 1 must be bool"));
+            }
+            if *tys.kind(dest_ty) != TyKind::Unit {
+                return Err(bad("async.wake_i32 destination must be unit"));
+            }
+            Ok((vec![*atom_ref, *all_ty], dest_ty))
+        }
+        IntrinsicOp::AsyncWaitI64 => {
+            let [atom_ref, exp_ty] = found else {
+                return Err(bad("async.wait_i64 expects 2 arguments (AtomicI64^, i64)"));
+            };
+            let Some(TyKind::Ref {
+                mutability: Mutability::Shared,
+                pointee,
+                ..
+            }) = tys.get(*atom_ref)
+            else {
+                return Err(bad("async.wait_i64 arg 0 must be AtomicI64^"));
+            };
+            if *tys.kind(*pointee)
+                != TyKind::Opaque(OpaqueTy::SyncCell(super::ty::SyncCellKind::I64))
+            {
+                return Err(bad("async.wait_i64 arg 0 must point to AtomicI64"));
+            }
+            if *tys.kind(*exp_ty) != TyKind::Int(IntTy::I64) {
+                return Err(bad("async.wait_i64 arg 1 must be i64"));
+            }
+            if *tys.kind(dest_ty) != TyKind::Unit {
+                return Err(bad("async.wait_i64 destination must be unit"));
+            }
+            Ok((vec![*atom_ref, *exp_ty], dest_ty))
+        }
+        IntrinsicOp::AsyncWakeI64 => {
+            let [atom_ref, all_ty] = found else {
+                return Err(bad("async.wake_i64 expects 2 arguments (AtomicI64^, bool)"));
+            };
+            let Some(TyKind::Ref {
+                mutability: Mutability::Shared,
+                pointee,
+                ..
+            }) = tys.get(*atom_ref)
+            else {
+                return Err(bad("async.wake_i64 arg 0 must be AtomicI64^"));
+            };
+            if *tys.kind(*pointee)
+                != TyKind::Opaque(OpaqueTy::SyncCell(super::ty::SyncCellKind::I64))
+            {
+                return Err(bad("async.wake_i64 arg 0 must point to AtomicI64"));
+            }
+            if *tys.kind(*all_ty) != TyKind::Bool {
+                return Err(bad("async.wake_i64 arg 1 must be bool"));
+            }
+            if *tys.kind(dest_ty) != TyKind::Unit {
+                return Err(bad("async.wake_i64 destination must be unit"));
+            }
+            Ok((vec![*atom_ref, *all_ty], dest_ty))
+        }
+        IntrinsicOp::AsyncTaskScopeEpoch => {
+            let [tref] = found else {
+                return Err(bad(
+                    "async.task_scope_epoch expects 1 argument (Task<@s, T>^)",
+                ));
+            };
+            let Some(TyKind::Ref {
+                mutability: Mutability::Shared,
+                pointee,
+                ..
+            }) = tys.get(*tref)
+            else {
+                return Err(bad("async.task_scope_epoch arg 0 must be Task<@s, T>^"));
+            };
+            if !matches!(
+                tys.get(*pointee),
+                Some(TyKind::Opaque(OpaqueTy::AsyncTask { .. }))
+            ) {
+                return Err(bad(
+                    "async.task_scope_epoch arg 0 must point to Task<@s, T>",
+                ));
+            }
+            if *tys.kind(dest_ty) != TyKind::Int(IntTy::I32) {
+                return Err(bad("async.task_scope_epoch destination must be i32"));
+            }
+            Ok((vec![*tref], dest_ty))
+        }
+        IntrinsicOp::AsyncWaitTaskScope => {
+            let [tref, ep_ty] = found else {
+                return Err(bad(
+                    "async.wait_task_scope expects 2 arguments (Task<@s, T>^, i32)",
+                ));
+            };
+            let Some(TyKind::Ref {
+                mutability: Mutability::Shared,
+                pointee,
+                ..
+            }) = tys.get(*tref)
+            else {
+                return Err(bad("async.wait_task_scope arg 0 must be Task<@s, T>^"));
+            };
+            if !matches!(
+                tys.get(*pointee),
+                Some(TyKind::Opaque(OpaqueTy::AsyncTask { .. }))
+            ) {
+                return Err(bad("async.wait_task_scope arg 0 must point to Task<@s, T>"));
+            }
+            if *tys.kind(*ep_ty) != TyKind::Int(IntTy::I32) {
+                return Err(bad("async.wait_task_scope arg 1 must be i32"));
+            }
+            if *tys.kind(dest_ty) != TyKind::Unit {
+                return Err(bad("async.wait_task_scope destination must be unit"));
+            }
+            Ok((vec![*tref, *ep_ty], dest_ty))
+        }
     }
 }
 
@@ -2886,5 +3059,12 @@ pub const fn intrinsic_name(op: IntrinsicOp) -> &'static str {
         IntrinsicOp::TaskGroupAvailable => "async.task_group_available",
         IntrinsicOp::TaskTryReserve => "async.task_try_reserve",
         IntrinsicOp::TaskReserveStart => "async.task_reserve_start",
+        IntrinsicOp::AsyncSleepUntil => "async.sleep_until",
+        IntrinsicOp::AsyncWaitI32 => "async.wait_i32",
+        IntrinsicOp::AsyncWakeI32 => "async.wake_i32",
+        IntrinsicOp::AsyncWaitI64 => "async.wait_i64",
+        IntrinsicOp::AsyncWakeI64 => "async.wake_i64",
+        IntrinsicOp::AsyncTaskScopeEpoch => "async.task_scope_epoch",
+        IntrinsicOp::AsyncWaitTaskScope => "async.wait_task_scope",
     }
 }
