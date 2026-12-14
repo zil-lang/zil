@@ -33,8 +33,6 @@ loop:\n\
   %more = icmp slt i64 %i, 16\n\
   br i1 %more, label %body, label %init_done\n\
 body:\n\
-  %mu = getelementptr inbounds [16 x %__zil_timer_shard], ptr @__zil_timer_shards, i64 0, i64 %i, i32 0\n\
-  call void @__zil_os_mu_init(ptr %mu)\n\
   %ep = getelementptr inbounds [16 x %__zil_timer_shard], ptr @__zil_timer_shards, i64 0, i64 %i, i32 4\n\
   store atomic i64 9223372036854775807, ptr %ep release, align 8\n\
   %inext = add i64 %i, 1\n\
@@ -208,7 +206,7 @@ entry:\n\
 lock_rem:\n\
   %sh = call ptr @__zil_timer_shard_for(ptr %node)\n\
   %mu = getelementptr inbounds %__zil_timer_shard, ptr %sh, i32 0, i32 0\n\
-  call void @__zil_os_mu_lock(ptr %mu)\n\
+  call void @__zil_park_lock(ptr %mu)\n\
   %hi = load atomic i32, ptr %hi_p acquire, align 4\n\
   %in_heap = icmp sge i32 %hi, 0\n\
   br i1 %in_heap, label %do_rem, label %unlock\n\
@@ -217,7 +215,7 @@ do_rem:\n\
   call void @__zil_timer_remove_at_locked(ptr %sh, i64 %hi64)\n\
   br label %unlock\n\
 unlock:\n\
-  call void @__zil_os_mu_unlock(ptr %mu)\n\
+  call void @__zil_park_unlock(ptr %mu)\n\
   br label %clear_ta\n\
 clear_ta:\n\
   %ta_p = getelementptr inbounds %__zil_wait_node, ptr %node, i32 0, i32 2\n\
@@ -281,7 +279,7 @@ chk_shard:\n\
   br i1 %due, label %lock_shard, label %shard_next\n\
 lock_shard:\n\
   %mu = getelementptr inbounds %__zil_timer_shard, ptr %sh, i32 0, i32 0\n\
-  call void @__zil_os_mu_lock(ptr %mu)\n\
+  call void @__zil_park_lock(ptr %mu)\n\
   %lp_sh = getelementptr inbounds %__zil_timer_shard, ptr %sh, i32 0, i32 2\n\
   %dp_sh = getelementptr inbounds %__zil_timer_shard, ptr %sh, i32 0, i32 1\n\
   br label %pop_loop\n\
@@ -310,7 +308,7 @@ do_pop:\n\
   %pcnt1 = add i32 %pcnt, 1\n\
   br label %pop_loop\n\
 unlock_shard:\n\
-  call void @__zil_os_mu_unlock(ptr %mu)\n\
+  call void @__zil_park_unlock(ptr %mu)\n\
   br label %shard_next\n\
 shard_next:\n\
   %cnt_out = phi i32 [ %cnt, %chk_shard ], [ %pcnt, %unlock_shard ]\n\
@@ -341,7 +339,7 @@ arm:\n\
   %lp = getelementptr inbounds %__zil_timer_shard, ptr %sh, i32 0, i32 2\n\
   %cp = getelementptr inbounds %__zil_timer_shard, ptr %sh, i32 0, i32 3\n\
   %ep = getelementptr inbounds %__zil_timer_shard, ptr %sh, i32 0, i32 4\n\
-  call void @__zil_os_mu_lock(ptr %mu)\n\
+  call void @__zil_park_lock(ptr %mu)\n\
   %old_earliest = load atomic i64, ptr %ep acquire, align 8\n\
   %len = load i64, ptr %lp\n\
   %cap = load i64, ptr %cp\n\
@@ -387,7 +385,7 @@ upd_e:\n\
   store atomic i64 %deadline_ns, ptr %ep seq_cst, align 8\n\
   br label %unlock\n\
 unlock:\n\
-  call void @__zil_os_mu_unlock(ptr %mu)\n\
+  call void @__zil_park_unlock(ptr %mu)\n\
   br i1 %is_earlier, label %chk_wake_exec, label %after_wake\n\
 chk_wake_exec:\n\
   %slp = load atomic i32, ptr @__zil_exec_sleeping seq_cst, align 4\n\
