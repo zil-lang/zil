@@ -821,7 +821,7 @@ package TodoItem {
     pub title: string.String;
 }
 
-package TodoList {
+struct TodoList {
     pub next_id: i64;
     items: Vec<TodoItem>;
 }
