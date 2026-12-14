@@ -161,11 +161,9 @@ fn decode_store_utf8(raw: [u8]^, byte_limit: i64) -> string.String!TodoError {
     }
 }
 
-fn split_store_lines(text: string.String^, byte_limit: i64) -> Store<string.String>!TodoError
-    contract { result(create) }
-{
+fn split_store_lines(text: string.String^, byte_limit: i64) -> Vec<string.String>!TodoError {
     match string.lines(text, byte_limit) {
-        .ok(ls) => { return give ls },
+        .ok(ls) => { return ls },
         .err(_) => { return TodoError.Allocation }
     }
 }
@@ -272,14 +270,14 @@ pub fn load(store_path: [u8]^, byte_limit: i64) -> TodoList!TodoError {
     let raw = read_store_bytes(store_path)!
     let text = decode_store_utf8(bytes_view(raw), byte_limit)!
     let split_lines = split_store_lines(text^, byte_limit)!
-    let line_count = store_len(split_lines)
+    let line_count = split_lines.len()
     if line_count == 0 {
         return TodoList {
             next_id: 1,
             items: store_new(),
         }
     }
-    let header_line = string.as_bytes(store_at(split_lines, 0))
+    let header_line = string.as_bytes(split_lines.at(0))
     if header_line.len() < 6 || !bytes_eq(header_line[0..5]^, "NEXT ") {
         return TodoError.CorruptStore
     }
@@ -290,7 +288,7 @@ pub fn load(store_path: [u8]^, byte_limit: i64) -> TodoList!TodoError {
     let items: Store<TodoItem> = store_new()
     var idx: i64 = 1
     while idx < line_count {
-        let line_bytes = string.as_bytes(store_at(split_lines, idx))
+        let line_bytes = string.as_bytes(split_lines.at(idx))
         if line_bytes.len() > 0 {
             let item = parse_item_line(line_bytes, byte_limit)!
             push_item(items, item)!

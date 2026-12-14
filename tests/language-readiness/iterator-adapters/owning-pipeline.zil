@@ -17,18 +17,18 @@ impl iter.Predicate<Item> for Even {
     fn keep(self:Self~,value:Item^)->bool {return value.value%2==0}
 }
 fn run()->i32!void {
-    let values:Store<Item>=store_new()
-    if !store_reserve(values,3){return 1}
-    store_push(values,Item{mark:Mark{code:65},value:1})
-    store_push(values,Item{mark:Mark{code:66},value:2})
-    store_push(values,Item{mark:Mark{code:67},value:3})
-    let input=iter.into_iter::<Item>(give values)!
+    var values:Vec<Item>=Vec.new()
+    if !values.reserve(3){return 1}
+    values.push(Item{mark:Mark{code:65},value:1})
+    values.push(Item{mark:Mark{code:66},value:2})
+    values.push(Item{mark:Mark{code:67},value:3})
+    let input=iter.into_iter::<Item>(values)!
     let selected=iter.filter(input,Even{mark:Mark{code:80}})
     let mapped=iter.map(selected,Wrap{mark:Mark{code:87}})
     let collected=iter.collect(mapped)!
-    let output=iter.into_store(collected)
-    if store_len(output)!=1{return 2}
-    let value=store_at(output,0)
+    let output=iter.into_vec(collected)
+    if output.len()!=1{return 2}
+    let value=output.at(0)
     if value.value!=4 || value.item.value!=2{return 3}
     return 0
 }

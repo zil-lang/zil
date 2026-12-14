@@ -1943,4 +1943,58 @@ __zil_main_done:
         zil_llvm_api::validate_module(&module)
             .expect("stackless frame + root trampoline must pass zil-llvm-api preflight");
     }
+
+    #[test]
+    fn owned_vec_push_pop_and_drop_pass_llvm_api_preflight() {
+        let ir = r#"
+declare ptr @realloc(ptr, i64)
+declare void @free(ptr)
+declare void @abort()
+
+define i32 @vec_demo() {
+entry:
+  %v = alloca { ptr, i64, i64 }
+  store { ptr, i64, i64 } zeroinitializer, ptr %v
+  %data_slot = getelementptr inbounds { ptr, i64, i64 }, ptr %v, i32 0, i32 0
+  %len_slot = getelementptr inbounds { ptr, i64, i64 }, ptr %v, i32 0, i32 1
+  %cap_slot = getelementptr inbounds { ptr, i64, i64 }, ptr %v, i32 0, i32 2
+  %len = load i64, ptr %len_slot
+  %cap = load i64, ptr %cap_slot
+  %full = icmp eq i64 %len, %cap
+  br i1 %full, label %grow, label %write
+grow:
+  %is_zero = icmp eq i64 %cap, 0
+  %doubled = shl i64 %cap, 1
+  %new_cap = select i1 %is_zero, i64 8, i64 %doubled
+  %sz_ptr = getelementptr i64, ptr null, i32 1
+  %elem_sz = ptrtoint ptr %sz_ptr to i64
+  %bytes = mul i64 %new_cap, %elem_sz
+  %old = load ptr, ptr %data_slot
+  %new_data = call ptr @realloc(ptr %old, i64 %bytes)
+  %ok = icmp ne ptr %new_data, null
+  br i1 %ok, label %commit, label %oom
+oom:
+  call void @abort()
+  unreachable
+commit:
+  store ptr %new_data, ptr %data_slot
+  store i64 %new_cap, ptr %cap_slot
+  br label %write
+write:
+  %data = load ptr, ptr %data_slot
+  %dst = getelementptr inbounds i64, ptr %data, i64 %len
+  store i64 42, ptr %dst
+  %nlen = add i64 %len, 1
+  store i64 %nlen, ptr %len_slot
+  %d2 = load ptr, ptr %data_slot
+  call void @free(ptr %d2)
+  ret i32 0
+}
+"#;
+        let triple = "x86_64-unknown-linux-gnu";
+        let module = build_structured_module(ir, triple, "owned-vec-preflight")
+            .expect("owned Vec IR must parse into structured LLVM API model");
+        zil_llvm_api::validate_module(&module)
+            .expect("owned Vec push/drop IR must pass zil-llvm-api preflight");
+    }
 }

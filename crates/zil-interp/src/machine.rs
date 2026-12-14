@@ -279,6 +279,16 @@ fn intrinsic_name(op: IntrinsicOp) -> &'static str {
         IntrinsicOp::CellGet => "intrinsic CellGet",
         IntrinsicOp::CellSet => "intrinsic CellSet",
         IntrinsicOp::CellReplace => "intrinsic CellReplace",
+        IntrinsicOp::VecNew => "intrinsic VecNew",
+        IntrinsicOp::VecLen => "intrinsic VecLen",
+        IntrinsicOp::VecCapacity => "intrinsic VecCapacity",
+        IntrinsicOp::VecReserve => "intrinsic VecReserve",
+        IntrinsicOp::VecPush => "intrinsic VecPush",
+        IntrinsicOp::VecTryPush => "intrinsic VecTryPush",
+        IntrinsicOp::VecPop => "intrinsic VecPop",
+        IntrinsicOp::VecTruncate => "intrinsic VecTruncate",
+        IntrinsicOp::VecBorrow { .. } => "intrinsic VecBorrow",
+        IntrinsicOp::VecSlice { .. } => "intrinsic VecSlice",
         IntrinsicOp::YieldNow => "intrinsic YieldNow",
     }
 }

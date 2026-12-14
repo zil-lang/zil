@@ -4,13 +4,13 @@ resource Mark {code:i32}
 impl Drop for Mark {fn drop(self:Self){unsafe{putchar(.code)}}}
 package Item {manages mark:Mark; value:i32}
 fn run()->i32!void {
-    let values:Store<Item>=store_new()
-    if !store_reserve(values,2){return ()}
-    store_push(values,Item{mark:Mark{code:65},value:10})
-    store_push(values,Item{mark:Mark{code:66},value:32})
+    var values:Vec<Item>=Vec.new()
+    if !values.reserve(2){return ()}
+    values.push(Item{mark:Mark{code:65},value:10})
+    values.push(Item{mark:Mark{code:66},value:32})
     let nested:Store<iter.Drain<Item>>=store_new()
     if !store_reserve(nested,1){return ()}
-    store_push(nested,iter.drain(give values))
+    store_push(nested,iter.drain(values))
     var cursor=store_pop(nested)!
     var total:i32=0
     var visit=(item:Item)=>{total+=item.value}

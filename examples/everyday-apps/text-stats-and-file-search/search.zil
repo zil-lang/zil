@@ -30,11 +30,9 @@ fn map_print_i64(n: i64) -> void!SearchError {
     }
 }
 
-fn split_lines(content: string.String^, byte_limit: i64) -> Store<string.String>!SearchError
-    contract { result(create) }
-{
+fn split_lines(content: string.String^, byte_limit: i64) -> Vec<string.String>!SearchError {
     match string.lines(content, byte_limit) {
-        .ok(v) => { return give v },
+        .ok(v) => { return v },
         .err(_) => { return SearchError.Capacity }
     }
 }
@@ -65,9 +63,9 @@ pub fn search_content(
     let lines = split_lines(content, byte_limit)!
     var matches: i64 = 0
     var idx: i64 = 0
-    let total_lines = store_len(lines)
+    let total_lines = lines.len()
     while idx < total_lines {
-        let line = store_at(lines, idx)
+        let line = lines.at(idx)
         let found = line_contains(line, query)!
         if found {
             let trimmed = line_trim(line, byte_limit)!

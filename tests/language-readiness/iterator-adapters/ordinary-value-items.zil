@@ -9,10 +9,10 @@ impl iter.Iterator for Generate{
  fn next(self:Self~)->iter.Drain<Item>!void{
   if self.sent{return ()}
   self.sent=true
-  let values:Store<Item>=store_new()
-  if !store_reserve(values,1){return ()}
-  store_push(values,Item{mark:Mark{code:65},value:42})
-  return iter.drain(give values)
+  var values:Vec<Item>=Vec.new()
+  if !values.reserve(1){return ()}
+  values.push(Item{mark:Mark{code:65},value:42})
+  return iter.drain(values)
  }
 }
 package Keep{manages mark:Mark}

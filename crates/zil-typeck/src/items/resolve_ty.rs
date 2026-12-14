@@ -452,7 +452,18 @@ pub(super) fn resolve_type_full(
                     };
                     return Ok(types.intern(TyData::Opaque(OpaqueKind::PoolKey(region))));
                 }
-                if name == "Store" || name == "Vec" {
+                if name == "Vec" && lookup_item_in(modules, mod_by_path, from, path).is_none() {
+                    let [ast::GenericArg::Type(elem)] = args.as_slice() else {
+                        return Err(diag::error(
+                            diag::TYPE_ARGUMENT,
+                            t.span,
+                            "`Vec<T>` takes one type argument",
+                        ));
+                    };
+                    let elem = rec!(elem)?;
+                    return Ok(types.intern(TyData::Opaque(OpaqueKind::Vec(elem))));
+                }
+                if name == "Store" {
                     let [ast::GenericArg::Type(elem)] = args.as_slice() else {
                         return Err(diag::error(
                             diag::TYPE_ARGUMENT,
@@ -1191,6 +1202,7 @@ pub(super) fn collect_scope_ptr_regions_only(ty: Ty, types: &Types, out: &mut Ha
             | OpaqueKind::Mutex(e)
             | OpaqueKind::MutexGuard(e)
             | OpaqueKind::Pool(e)
+            | OpaqueKind::Vec(e)
             | OpaqueKind::Cell(e)
             | OpaqueKind::Registration(e)
             | OpaqueKind::AsyncRegistration(e),

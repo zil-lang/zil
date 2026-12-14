@@ -308,7 +308,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// sidecars. Bump whenever `body_emit`, `body_structured`, `zil-llvm-api` builder
 /// lowering, or machine object emission changes in a way that can alter output bytes.
 #[cfg_attr(not(feature = "llvm-api"), allow(dead_code))]
-pub const OBJECT_CACHE_CODEGEN_ABI: u32 = 6;
+pub const OBJECT_CACHE_CODEGEN_ABI: u32 = 7;
 
 #[cfg(feature = "llvm-api")]
 fn body_unit_cache_key(

@@ -401,7 +401,12 @@ pub fn type_place(place: &Place, cx: &dyn PlaceTypes) -> Result<PlaceTyping, Pla
                     *err
                 }
             }
-            (Projection::Index(index), TyKind::Array { element, .. } | TyKind::Slice(element)) => {
+            (
+                Projection::Index(index),
+                TyKind::Array { element, .. }
+                | TyKind::Slice(element)
+                | TyKind::Opaque(super::ty::OpaqueTy::Vec { element }),
+            ) => {
                 let index_ty = cx
                     .local_ty(*index)
                     .ok_or(PlaceTyError::UnknownLocal(*index))?;

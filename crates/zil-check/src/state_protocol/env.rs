@@ -878,7 +878,9 @@ impl EntryCapScan<'_> {
                 OpaqueTy::ScopeArena { .. } => {
                     out_params.insert((self.param_idx, prefix.clone()));
                 }
-                OpaqueTy::OwnedStore { element } | OpaqueTy::Pool { element } => {
+                OpaqueTy::OwnedStore { element }
+                | OpaqueTy::Pool { element }
+                | OpaqueTy::Vec { element } => {
                     out_params.insert((self.param_idx, prefix.clone()));
                     self.scan_container_member(
                         *element,

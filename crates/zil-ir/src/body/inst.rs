@@ -381,6 +381,30 @@ pub enum IntrinsicOp {
     CellReplace,
     /// Stackless cooperative yield point (`yield_now() -> ()`, `zil_async.md §3.1, §10.1`).
     YieldNow,
+    /// Construct an empty owned `Vec<T>` (`Vec.new()`).
+    VecNew,
+    /// Number of elements in `&Vec<T>` (`v.len() -> i64`).
+    VecLen,
+    /// Capacity of `&Vec<T>` (`v.capacity() -> i64`).
+    VecCapacity,
+    /// Reserve capacity in `&mut Vec<T>` (`v.reserve(cap) -> bool`).
+    VecReserve,
+    /// Auto-growing push into `&mut Vec<T>` (`v.push(val)`).
+    VecPush,
+    /// Fallible within-capacity push into `&mut Vec<T>` (`v.try_push(val) -> void!T`).
+    VecTryPush,
+    /// Pop last element from `&mut Vec<T>` (`v.pop() -> Option<T>`).
+    VecPop,
+    /// Truncate `&mut Vec<T>` to `new_len`, dropping trailing elements (`v.truncate(n) -> bool`).
+    VecTruncate,
+    /// Bounds-checked element borrow from `&Vec<T>` / `&mut Vec<T>` (`v.at(i)` / `v.at_mut(i)` / `v[i]`).
+    VecBorrow {
+        mutability: Mutability,
+    },
+    /// Borrow backing slice `[T]^` / `[T]~` from `&Vec<T>` / `&mut Vec<T>`.
+    VecSlice {
+        mutability: Mutability,
+    },
 }
 
 /// Explicit atomic memory ordering (`MemoryOrder`).

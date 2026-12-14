@@ -220,8 +220,8 @@ pub fn parse_spec(raw: [u8]^) -> DepGraph!GraphError {
         .err(_) => { return GraphError.ParseError },
         .ok(line_store) => {
             var i: i64 = 0
-            while i < store_len(line_store) {
-                let raw_line = string.as_bytes(store_at(line_store, i))
+            while i < line_store.len() {
+                let raw_line = string.as_bytes(line_store.at(i))
                 let line = trim_ascii(raw_line)
                 if line.len() == 0 || line[0] == 35u8 {
                     // Blank or comment line.

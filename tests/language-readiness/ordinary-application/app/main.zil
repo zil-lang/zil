@@ -31,13 +31,13 @@ fn run()->i32!void {
     let query=records.Key{id:read()}
     match owning_hash_map.get::<records.Key,records.Packet>(map^,query^){Option.Some(found)=>{if records.amount(found)!=21u32{return 3}},Option.None()=>{return 4}}
     let entries=owning_hash_map.into_entries(map)
-    let input=iter.into_iter(give entries)!
+    let input=iter.into_iter(entries)!
     let selected=iter.filter(input,Select{minimum:21u32})
     let output=iter.collect(iter.map(selected,Unwrap{}))!
-    let items=iter.into_store(output)
-    if store_len(items)!=2{return 5}
-    let first=store_at(items,0)
-    let second=store_at(items,1)
+    let items=iter.into_vec(output)
+    if items.len()!=2{return 5}
+    let first=items.at(0)
+    let second=items.at(1)
     if records.amount(first)+records.amount(second)!=expected+1u32{return 6}
     return 0
 }

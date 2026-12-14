@@ -2841,6 +2841,179 @@ fn intrinsic_sig(
             }
             Ok((Vec::new(), cx.lookup(TyKind::Unit)?))
         }
+        IntrinsicOp::VecNew => {
+            if !found.is_empty() {
+                return Err(bad("vec.new takes no arguments"));
+            }
+            let Some(TyKind::Opaque(OpaqueTy::Vec { element })) = tys.get(dest_ty) else {
+                return Err(bad("vec.new destination must be Vec<T>"));
+            };
+            if tys.is_linear(*element) {
+                return Err(bad("Vec<T> cannot hold Linear elements"));
+            }
+            Ok((Vec::new(), dest_ty))
+        }
+        IntrinsicOp::VecLen | IntrinsicOp::VecCapacity => {
+            let [vref] = found else {
+                return Err(bad("vec.len/capacity takes (&Vec<T>)"));
+            };
+            let ok = matches!(
+                tys.get(*vref),
+                Some(TyKind::Ref { pointee, .. })
+                    if matches!(tys.get(*pointee), Some(TyKind::Opaque(OpaqueTy::Vec { .. })))
+            );
+            if !ok {
+                return Err(bad("vec.len/capacity requires &Vec<T>"));
+            }
+            Ok((vec![*vref], i64_ty()?))
+        }
+        IntrinsicOp::VecReserve | IntrinsicOp::VecTruncate => {
+            let [vref, n_ty] = found else {
+                return Err(bad("vec.reserve/truncate takes (&mut Vec<T>, i64)"));
+            };
+            let ok = matches!(
+                tys.get(*vref),
+                Some(TyKind::Ref { mutability: Mutability::Exclusive, pointee, .. })
+                    if matches!(tys.get(*pointee), Some(TyKind::Opaque(OpaqueTy::Vec { .. })))
+            );
+            if !ok {
+                return Err(bad("vec.reserve/truncate requires &mut Vec<T>"));
+            }
+            let i64t = i64_ty()?;
+            if *n_ty != i64t {
+                return Err(bad("vec.reserve/truncate count must be i64"));
+            }
+            Ok((vec![*vref, i64t], bool_ty()?))
+        }
+        IntrinsicOp::VecPush => {
+            let [vref, val_ty] = found else {
+                return Err(bad("vec.push takes (&mut Vec<T>, value)"));
+            };
+            let element = match tys.get(*vref) {
+                Some(TyKind::Ref {
+                    mutability: Mutability::Exclusive,
+                    pointee,
+                    ..
+                }) => match tys.get(*pointee) {
+                    Some(TyKind::Opaque(OpaqueTy::Vec { element })) => *element,
+                    _ => return Err(bad("vec.push requires &mut Vec<T>")),
+                },
+                _ => return Err(bad("vec.push requires &mut Vec<T>")),
+            };
+            if !tys.same_erased_region(element, *val_ty) {
+                return Err(bad("vec.push value type does not match Vec<T>"));
+            }
+            Ok((vec![*vref, *val_ty], cx.lookup(TyKind::Unit)?))
+        }
+        IntrinsicOp::VecTryPush => {
+            let [vref, val_ty] = found else {
+                return Err(bad("vec.try_push takes (&mut Vec<T>, value)"));
+            };
+            let element = match tys.get(*vref) {
+                Some(TyKind::Ref {
+                    mutability: Mutability::Exclusive,
+                    pointee,
+                    ..
+                }) => match tys.get(*pointee) {
+                    Some(TyKind::Opaque(OpaqueTy::Vec { element })) => *element,
+                    _ => return Err(bad("vec.try_push requires &mut Vec<T>")),
+                },
+                _ => return Err(bad("vec.try_push requires &mut Vec<T>")),
+            };
+            if !tys.same_erased_region(element, *val_ty) {
+                return Err(bad("vec.try_push value type does not match Vec<T>"));
+            }
+            let unit = cx.lookup(TyKind::Unit)?;
+            let out_ty = cx.lookup(TyKind::ErrorUnion {
+                ok: unit,
+                err: element,
+            })?;
+            Ok((vec![*vref, *val_ty], out_ty))
+        }
+        IntrinsicOp::VecPop => {
+            let [vref] = found else {
+                return Err(bad("vec.pop takes (&mut Vec<T>)"));
+            };
+            let element = match tys.get(*vref) {
+                Some(TyKind::Ref {
+                    mutability: Mutability::Exclusive,
+                    pointee,
+                    ..
+                }) => match tys.get(*pointee) {
+                    Some(TyKind::Opaque(OpaqueTy::Vec { element })) => *element,
+                    _ => return Err(bad("vec.pop requires &mut Vec<T>")),
+                },
+                _ => return Err(bad("vec.pop requires &mut Vec<T>")),
+            };
+            let dest_ok = matches!(
+                tys.get(dest_ty),
+                Some(TyKind::Adt { adt, args })
+                    if tys.is_option_adt(*adt)
+                        && tys
+                            .get_args(*args)
+                            .and_then(|g| g.tys.first().copied())
+                            .is_some_and(|inner| tys.same_erased_region(inner, element))
+            );
+            if !dest_ok {
+                return Err(bad("vec.pop destination must be Option<T>"));
+            }
+            Ok((vec![*vref], dest_ty))
+        }
+        IntrinsicOp::VecBorrow { mutability } => {
+            let [vref, idx_ty] = found else {
+                return Err(bad("vec.at takes (&Vec<T>, i64)"));
+            };
+            let (ref_mut, element) = match tys.get(*vref) {
+                Some(TyKind::Ref {
+                    mutability: m,
+                    pointee,
+                    ..
+                }) => match tys.get(*pointee) {
+                    Some(TyKind::Opaque(OpaqueTy::Vec { element })) => (*m, *element),
+                    _ => return Err(bad("vec.at requires &Vec<T> or &mut Vec<T>")),
+                },
+                _ => return Err(bad("vec.at requires &Vec<T> or &mut Vec<T>")),
+            };
+            if mutability == Mutability::Exclusive && ref_mut != Mutability::Exclusive {
+                return Err(bad("vec.at_mut requires &mut Vec<T>"));
+            }
+            let i64t = i64_ty()?;
+            if *idx_ty != i64t {
+                return Err(bad("vec.at index must be i64"));
+            }
+            let out_ty = cx.lookup(TyKind::Ref {
+                region: super::ty::Region::Static,
+                mutability,
+                pointee: element,
+            })?;
+            Ok((vec![*vref, i64t], out_ty))
+        }
+        IntrinsicOp::VecSlice { mutability } => {
+            let [vref] = found else {
+                return Err(bad("vec.as_slice takes (&Vec<T>)"));
+            };
+            let (ref_mut, element) = match tys.get(*vref) {
+                Some(TyKind::Ref {
+                    mutability: m,
+                    pointee,
+                    ..
+                }) => match tys.get(*pointee) {
+                    Some(TyKind::Opaque(OpaqueTy::Vec { element })) => (*m, *element),
+                    _ => return Err(bad("vec.as_slice requires &Vec<T> or &mut Vec<T>")),
+                },
+                _ => return Err(bad("vec.as_slice requires &Vec<T> or &mut Vec<T>")),
+            };
+            if mutability == Mutability::Exclusive && ref_mut != Mutability::Exclusive {
+                return Err(bad("vec.as_mut_slice requires &mut Vec<T>"));
+            }
+            let slice_ty = cx.lookup(TyKind::Slice(element))?;
+            let out_ty = cx.lookup(TyKind::Ref {
+                region: super::ty::Region::Static,
+                mutability,
+                pointee: slice_ty,
+            })?;
+            Ok((vec![*vref], out_ty))
+        }
     }
 }
 
@@ -2930,6 +3103,26 @@ pub const fn intrinsic_name(op: IntrinsicOp) -> &'static str {
         IntrinsicOp::CellSet => "cell.set",
         IntrinsicOp::CellReplace => "cell.replace",
         IntrinsicOp::YieldNow => "async.yield_now",
+        IntrinsicOp::VecNew => "vec.new",
+        IntrinsicOp::VecLen => "vec.len",
+        IntrinsicOp::VecCapacity => "vec.capacity",
+        IntrinsicOp::VecReserve => "vec.reserve",
+        IntrinsicOp::VecPush => "vec.push",
+        IntrinsicOp::VecTryPush => "vec.try_push",
+        IntrinsicOp::VecPop => "vec.pop",
+        IntrinsicOp::VecTruncate => "vec.truncate",
+        IntrinsicOp::VecBorrow {
+            mutability: Mutability::Shared,
+        } => "vec.at",
+        IntrinsicOp::VecBorrow {
+            mutability: Mutability::Exclusive,
+        } => "vec.at_mut",
+        IntrinsicOp::VecSlice {
+            mutability: Mutability::Shared,
+        } => "vec.as_slice",
+        IntrinsicOp::VecSlice {
+            mutability: Mutability::Exclusive,
+        } => "vec.as_mut_slice",
     }
 }
 
@@ -3018,6 +3211,7 @@ fn ty_is_transfer_safe(tys: &super::ty::TyTable, ty: TyId) -> bool {
                 | OpaqueTy::ScopeArena { .. } => true,
                 OpaqueTy::OwnedStore { element }
                 | OpaqueTy::Pool { element }
+                | OpaqueTy::Vec { element }
                 | OpaqueTy::Cell { inner: element }
                 | OpaqueTy::Mutex { payload: element } => walk(tys, *element, seen),
                 OpaqueTy::MutexGuard { .. }

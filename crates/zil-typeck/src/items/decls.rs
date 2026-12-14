@@ -1053,7 +1053,11 @@ pub(super) fn parse_fn_contracts(
 pub(crate) fn is_stable_addr(ty: Ty, types: &Types, adts: &[AdtDecl]) -> bool {
     match types.data(ty) {
         TyData::Opaque(
-            OpaqueKind::ByteBuffer | OpaqueKind::OwnedStore(_) | OpaqueKind::ScopeArena(_),
+            OpaqueKind::ByteBuffer
+            | OpaqueKind::OwnedStore(_)
+            | OpaqueKind::ScopeArena(_)
+            | OpaqueKind::Pool(_)
+            | OpaqueKind::Vec(_),
         ) => true,
         TyData::OwnedDyn { .. } => true,
         TyData::Managed(inner) | TyData::Desc(inner) => is_stable_addr(*inner, types, adts),

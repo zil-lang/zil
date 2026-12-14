@@ -69,6 +69,7 @@ impl Finalizer<'_, '_> {
             TyData::Opaque(
                 OpaqueKind::OwnedStore(e)
                 | OpaqueKind::Pool(e)
+                | OpaqueKind::Vec(e)
                 | OpaqueKind::Cell(e)
                 | OpaqueKind::Mutex(e)
                 | OpaqueKind::MutexGuard(e),
@@ -1809,12 +1810,186 @@ pub(super) fn unwrap_capture_ref(e: &Expr) -> Option<u32> {
     }
 }
 
+pub(super) fn pat_binds_local(pat: &Pat, target: LocalId) -> bool {
+    match &pat.kind {
+        PatKind::Binding(l) | PatKind::RefBinding { local: l, .. } => *l == target,
+        PatKind::Deref(inner)
+        | PatKind::ErrorArm { inner, .. }
+        | PatKind::UnionArm { inner, .. } => pat_binds_local(inner, target),
+        PatKind::Tuple(ps) | PatKind::Adt { fields: ps, .. } => {
+            ps.iter().any(|p| pat_binds_local(p, target))
+        }
+        PatKind::Wild | PatKind::Lit(_) => false,
+    }
+}
+
+pub(super) fn expr_declares_local(e: &Expr, target: LocalId) -> bool {
+    match &e.kind {
+        ExprKind::Block(stmts) => stmts.iter().any(|s| match s {
+            Stmt::Let { pattern, init } => {
+                pat_binds_local(pattern, target) || expr_declares_local(init, target)
+            }
+            Stmt::Expr(x) | Stmt::Defer(x) => expr_declares_local(x, target),
+        }),
+        ExprKind::If {
+            cond,
+            then,
+            otherwise,
+        } => {
+            expr_declares_local(cond, target)
+                || expr_declares_local(then, target)
+                || otherwise
+                    .as_deref()
+                    .is_some_and(|x| expr_declares_local(x, target))
+        }
+        ExprKind::While { cond, body } => {
+            expr_declares_local(cond, target) || expr_declares_local(body, target)
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            expr_declares_local(scrutinee, target)
+                || arms.iter().any(|a| {
+                    pat_binds_local(&a.pattern, target)
+                        || a.guard
+                            .as_deref()
+                            .is_some_and(|g| expr_declares_local(g, target))
+                        || expr_declares_local(&a.body, target)
+                })
+        }
+        ExprKind::Loop(inner)
+        | ExprKind::ScopeMerge { body: inner, .. }
+        | ExprKind::ForClose { body: inner, .. }
+        | ExprKind::UnsafeBlock(inner)
+        | ExprKind::SyncBlock(inner)
+        | ExprKind::CtEval(inner)
+        | ExprKind::Try(inner)
+        | ExprKind::Give(inner)
+        | ExprKind::Deref(inner)
+        | ExprKind::ScopeDeref { ptr: inner, .. }
+        | ExprKind::PoolLen { pool: inner }
+        | ExprKind::CellGet { cell: inner }
+        | ExprKind::CellNew { value: inner }
+        | ExprKind::ScopePlace { value: inner, .. }
+        | ExprKind::ScopeTryPlace { value: inner, .. }
+        | ExprKind::ErrorInject { value: inner, .. }
+        | ExprKind::UnionInject { value: inner }
+        | ExprKind::Len(inner)
+        | ExprKind::Unary { operand: inner, .. }
+        | ExprKind::Convert { operand: inner }
+        | ExprKind::PtrCast { operand: inner }
+        | ExprKind::Field { base: inner, .. }
+        | ExprKind::TupleField { base: inner, .. }
+        | ExprKind::Return(Some(inner)) => expr_declares_local(inner, target),
+        ExprKind::Binary { lhs, rhs, .. }
+        | ExprKind::Logical { lhs, rhs, .. }
+        | ExprKind::Index {
+            base: lhs,
+            index: rhs,
+        }
+        | ExprKind::PtrAdd {
+            ptr: lhs,
+            count: rhs,
+        }
+        | ExprKind::Assign {
+            place: lhs,
+            value: rhs,
+            ..
+        }
+        | ExprKind::Swap {
+            left: lhs,
+            right: rhs,
+        }
+        | ExprKind::Replace {
+            place: lhs,
+            value: rhs,
+        }
+        | ExprKind::PoolPut {
+            pool: lhs,
+            value: rhs,
+        }
+        | ExprKind::PoolGet {
+            pool: lhs,
+            key: rhs,
+            ..
+        }
+        | ExprKind::PoolRemove {
+            pool: lhs,
+            key: rhs,
+        }
+        | ExprKind::CellSet {
+            cell: lhs,
+            value: rhs,
+        }
+        | ExprKind::CellReplace {
+            cell: lhs,
+            value: rhs,
+        } => expr_declares_local(lhs, target) || expr_declares_local(rhs, target),
+        ExprKind::Call { args, .. }
+        | ExprKind::TraitCall { args, .. }
+        | ExprKind::ForeignCall { args, .. }
+        | ExprKind::Intrinsic { args, .. }
+        | ExprKind::Tuple(args)
+        | ExprKind::Array(args)
+        | ExprKind::ManagedCreate { fields: args, .. }
+        | ExprKind::Adt { fields: args, .. }
+        | ExprKind::Closure { captures: args, .. } => {
+            args.iter().any(|a| expr_declares_local(a, target))
+        }
+        ExprKind::ClosureCall { closure, args, .. }
+        | ExprKind::IndirectCall {
+            callee: closure,
+            args,
+        }
+        | ExprKind::DynCall {
+            object: closure,
+            args,
+            ..
+        } => {
+            expr_declares_local(closure, target)
+                || args.iter().any(|a| expr_declares_local(a, target))
+        }
+        ExprKind::SliceBorrow {
+            place, start, end, ..
+        } => {
+            expr_declares_local(place, target)
+                || start
+                    .as_deref()
+                    .is_some_and(|s| expr_declares_local(s, target))
+                || end
+                    .as_deref()
+                    .is_some_and(|s| expr_declares_local(s, target))
+        }
+        ExprKind::Borrow { place, .. }
+        | ExprKind::AddrOf { place, .. }
+        | ExprKind::Describe(place) => expr_declares_local(place, target),
+        ExprKind::Lit(_)
+        | ExprKind::ConstGeneric(_)
+        | ExprKind::StaticUtf(_)
+        | ExprKind::Local(_)
+        | ExprKind::Capture(_)
+        | ExprKind::FnRef { .. }
+        | ExprKind::ForeignRef(_)
+        | ExprKind::ClosureFnRef(_)
+        | ExprKind::ScopeArenaNew { .. }
+        | ExprKind::ScopeArenaReset { .. }
+        | ExprKind::PoolNew
+        | ExprKind::Break
+        | ExprKind::Continue
+        | ExprKind::Trap
+        | ExprKind::Return(None) => false,
+    }
+}
+
 pub(super) fn value_is_consumed(
     e: &Expr,
     root_local: Option<LocalId>,
     root_cap: Option<u32>,
 ) -> bool {
-    pub(super) fn walk(e: &Expr, aliases: &mut Vec<LocalId>, root_cap: Option<u32>) -> bool {
+    pub(super) fn walk(
+        e: &Expr,
+        aliases: &mut Vec<LocalId>,
+        root_local: Option<LocalId>,
+        root_cap: Option<u32>,
+    ) -> bool {
         let is_alias = |x: &Expr, aliases: &[LocalId]| {
             unwrap_local_ref(x).is_some_and(|l| aliases.contains(&l))
                 || (root_cap.is_some() && unwrap_capture_ref(x) == root_cap)
@@ -1828,12 +2003,12 @@ pub(super) fn value_is_consumed(
                                 if let PatKind::Binding(local) = pattern.kind {
                                     aliases.push(local);
                                 }
-                            } else if walk(init, aliases, root_cap) {
+                            } else if walk(init, aliases, root_local, root_cap) {
                                 return true;
                             }
                         }
                         Stmt::Expr(x) | Stmt::Defer(x) => {
-                            if walk(x, aliases, root_cap) {
+                            if walk(x, aliases, root_local, root_cap) {
                                 return true;
                             }
                             if matches!(x.kind, ExprKind::Return(_)) {
@@ -1855,7 +2030,8 @@ pub(super) fn value_is_consumed(
                 if args.iter().any(|a| is_alias(a, aliases)) {
                     return true;
                 }
-                walk(closure, aliases, root_cap) || args.iter().any(|a| walk(a, aliases, root_cap))
+                walk(closure, aliases, root_local, root_cap)
+                    || args.iter().any(|a| walk(a, aliases, root_local, root_cap))
             }
             ExprKind::Call { args, .. }
             | ExprKind::TraitCall { args, .. }
@@ -1867,7 +2043,7 @@ pub(super) fn value_is_consumed(
             | ExprKind::Adt { fields: args, .. }
             | ExprKind::Closure { captures: args, .. } => {
                 args.iter().any(|a| is_alias(a, aliases))
-                    || args.iter().any(|a| walk(a, aliases, root_cap))
+                    || args.iter().any(|a| walk(a, aliases, root_local, root_cap))
             }
             ExprKind::IndirectCall { callee, args }
             | ExprKind::DynCall {
@@ -1876,24 +2052,26 @@ pub(super) fn value_is_consumed(
                 ..
             } => {
                 args.iter().any(|a| is_alias(a, aliases))
-                    || walk(callee, aliases, root_cap)
-                    || args.iter().any(|a| walk(a, aliases, root_cap))
+                    || walk(callee, aliases, root_local, root_cap)
+                    || args.iter().any(|a| walk(a, aliases, root_local, root_cap))
             }
-            ExprKind::Return(Some(v)) => is_alias(v, aliases) || walk(v, aliases, root_cap),
+            ExprKind::Return(Some(v)) => {
+                is_alias(v, aliases) || walk(v, aliases, root_local, root_cap)
+            }
             ExprKind::Return(None) => false,
             ExprKind::ErrorInject { value, .. }
             | ExprKind::UnionInject { value }
             | ExprKind::ScopePlace { value, .. }
             | ExprKind::ScopeTryPlace { value, .. }
             | ExprKind::CellNew { value } => {
-                is_alias(value, aliases) || walk(value, aliases, root_cap)
+                is_alias(value, aliases) || walk(value, aliases, root_local, root_cap)
             }
             ExprKind::PoolPut { pool, value }
             | ExprKind::CellSet { cell: pool, value }
             | ExprKind::CellReplace { cell: pool, value } => {
                 is_alias(value, aliases)
-                    || walk(pool, aliases, root_cap)
-                    || walk(value, aliases, root_cap)
+                    || walk(pool, aliases, root_local, root_cap)
+                    || walk(value, aliases, root_local, root_cap)
             }
             ExprKind::Borrow { .. }
             | ExprKind::AddrOf { .. }
@@ -1904,19 +2082,46 @@ pub(super) fn value_is_consumed(
                 then,
                 otherwise,
             } => {
-                walk(cond, aliases, root_cap)
-                    || (walk(then, &mut aliases.clone(), root_cap)
+                if let Some(l) = root_local {
+                    if expr_declares_local(then, l) {
+                        return walk(then, &mut aliases.clone(), root_local, root_cap);
+                    }
+                    if otherwise
+                        .as_deref()
+                        .is_some_and(|x| expr_declares_local(x, l))
+                    {
+                        return otherwise
+                            .as_deref()
+                            .is_some_and(|x| walk(x, &mut aliases.clone(), root_local, root_cap));
+                    }
+                }
+                walk(cond, aliases, root_local, root_cap)
+                    || (walk(then, &mut aliases.clone(), root_local, root_cap)
                         && otherwise
                             .as_deref()
-                            .is_some_and(|x| walk(x, &mut aliases.clone(), root_cap)))
+                            .is_some_and(|x| walk(x, &mut aliases.clone(), root_local, root_cap)))
             }
-            ExprKind::While { cond, .. } => walk(cond, aliases, root_cap),
+            ExprKind::While { cond, body } => {
+                if let Some(l) = root_local
+                    && expr_declares_local(body, l)
+                {
+                    return walk(body, &mut aliases.clone(), root_local, root_cap);
+                }
+                walk(cond, aliases, root_local, root_cap)
+            }
             ExprKind::Match { scrutinee, arms } => {
-                walk(scrutinee, aliases, root_cap)
+                if let Some(l) = root_local
+                    && let Some(arm) = arms
+                        .iter()
+                        .find(|a| pat_binds_local(&a.pattern, l) || expr_declares_local(&a.body, l))
+                {
+                    return walk(&arm.body, &mut aliases.clone(), root_local, root_cap);
+                }
+                walk(scrutinee, aliases, root_local, root_cap)
                     || (!arms.is_empty()
                         && arms
                             .iter()
-                            .all(|a| walk(&a.body, &mut aliases.clone(), root_cap)))
+                            .all(|a| walk(&a.body, &mut aliases.clone(), root_local, root_cap)))
             }
             ExprKind::Loop(inner)
             | ExprKind::ScopeMerge { body: inner, .. }
@@ -1935,7 +2140,9 @@ pub(super) fn value_is_consumed(
             | ExprKind::Convert { operand: inner }
             | ExprKind::PtrCast { operand: inner }
             | ExprKind::Field { base: inner, .. }
-            | ExprKind::TupleField { base: inner, .. } => walk(inner, aliases, root_cap),
+            | ExprKind::TupleField { base: inner, .. } => {
+                walk(inner, aliases, root_local, root_cap)
+            }
             ExprKind::Index { base, index }
             | ExprKind::PtrAdd {
                 ptr: base,
@@ -1959,14 +2166,18 @@ pub(super) fn value_is_consumed(
                 lhs: base,
                 rhs: index,
                 ..
-            } => walk(base, aliases, root_cap) || walk(index, aliases, root_cap),
+            } => {
+                walk(base, aliases, root_local, root_cap)
+                    || walk(index, aliases, root_local, root_cap)
+            }
             ExprKind::Assign { place, value, .. } | ExprKind::Replace { place, value } => {
                 is_alias(value, aliases)
-                    || walk(place, aliases, root_cap)
-                    || walk(value, aliases, root_cap)
+                    || walk(place, aliases, root_local, root_cap)
+                    || walk(value, aliases, root_local, root_cap)
             }
             ExprKind::Swap { left, right } => {
-                walk(left, aliases, root_cap) || walk(right, aliases, root_cap)
+                walk(left, aliases, root_local, root_cap)
+                    || walk(right, aliases, root_local, root_cap)
             }
             ExprKind::Lit(_)
             | ExprKind::ConstGeneric(_)
@@ -1985,7 +2196,7 @@ pub(super) fn value_is_consumed(
         }
     }
     let mut aliases: Vec<LocalId> = root_local.into_iter().collect();
-    walk(e, &mut aliases, root_cap)
+    walk(e, &mut aliases, root_local, root_cap)
 }
 
 pub(crate) fn resolve_closure_for_suspend(types: &Types, mut ty: Ty) -> Option<(usize, usize)> {

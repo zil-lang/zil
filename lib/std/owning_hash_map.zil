@@ -2,148 +2,186 @@
 // equal keys must have equal hashes. Buckets own indices, never borrowed keys.
 import std.owning_entries
 import std.owning_map
-import std.store
 
-pub trait KeyHash { fn hash(self:Self^)->i64; }
+pub trait KeyHash { fn hash(self: Self^) -> i64; }
 pub enum Error { Capacity, Allocation, Internal }
-struct Slot { bucket:i64; entry:i64 }
-pub package OwningHashMap<K:StoreElement+owning_map.KeyEq+KeyHash,V:StoreElement> {
-    manages entries:Store<owning_entries.Entry<K,V>>
-    manages buckets:Store<i64>
-    limit:i64
+struct Slot { bucket: i64; entry: i64 }
+
+pub struct OwningHashMap<K: owning_map.KeyEq + KeyHash, V> {
+    entries: Vec<owning_entries.Entry<K, V>>
+    buckets: Vec<i64>
+    limit: i64
 }
 
-pub fn new<K:StoreElement+owning_map.KeyEq+KeyHash,V:StoreElement>()->OwningHashMap<K,V> {
-    return OwningHashMap::<K,V>{entries:store_new(),buckets:store_new(),limit:0}
-}
-pub fn len<K:StoreElement+owning_map.KeyEq+KeyHash,V:StoreElement>(map:OwningHashMap<K,V>^)->i64 {return store_len(map.entries)}
-pub fn capacity<K:StoreElement+owning_map.KeyEq+KeyHash,V:StoreElement>(map:OwningHashMap<K,V>^)->i64 {return map.limit}
-fn locate<K:StoreElement+owning_map.KeyEq+KeyHash,V:StoreElement>(map:OwningHashMap<K,V>^,key:K^)->Slot {
-    let count=store_len(map.buckets)
-    if count==0 {return Slot{bucket:-1,entry:-1}}
-    var at=key.hash()%count
-    if at<0 {at+=count}
-    var first:i64=-1
-    var seen:i64=0
-    while seen<count {
-        let marker=store_at(map.buckets,at).*
-        if marker==0 {
-            if first>=0 {return Slot{bucket:first,entry:-1}}
-            return Slot{bucket:at,entry:-1}
+fn vec_remove_at<T>(items: Vec<T>~, index: i64) -> T!void {
+    let length = items.len()
+    if index < 0 || index >= length { return () }
+    var suffix: Vec<T> = Vec.new()
+    if !suffix.reserve(length - index - 1) { return () }
+    while items.len() > index + 1 {
+        match items.pop() {
+            Option.None() => { return () },
+            Option.Some(value) => { suffix.push(value) }
         }
-        if marker<0 {if first<0 {first=at}}
-        else {
-            let entry=store_at(map.entries,marker-1)
-            let stored=entry.key^
-            if stored.same(key) {return Slot{bucket:at,entry:marker-1}}
-        }
-        at+=1
-        if at==count {at=0}
-        seen+=1
     }
-    return Slot{bucket:first,entry:-1}
+    match items.pop() {
+        Option.None() => { return () },
+        Option.Some(removed) => {
+            while suffix.len() > 0 {
+                match suffix.pop() {
+                    Option.None() => { return () },
+                    Option.Some(value) => { items.push(value) }
+                }
+            }
+            return removed
+        }
+    }
 }
-pub fn contains<K:StoreElement+owning_map.KeyEq+KeyHash,V:StoreElement>(map:OwningHashMap<K,V>^,key:K^)->bool {let found=locate::<K,V>(map,key);return found.entry>=0}
-pub fn get<@s,K:StoreElement+owning_map.KeyEq+KeyHash,V:StoreElement>(map:OwningHashMap<K,V>^s,key:K^)->Option<V^s> {
-    let found=locate::<K,V>(map,key)
-    if found.entry<0 {return Option::<V^s>.None()}
-    let entry=store_at(map.entries,found.entry)
+
+pub fn new<K: owning_map.KeyEq + KeyHash, V>() -> OwningHashMap<K, V> {
+    return OwningHashMap::<K, V> { entries: Vec.new(), buckets: Vec.new(), limit: 0 }
+}
+
+pub fn len<K: owning_map.KeyEq + KeyHash, V>(map: OwningHashMap<K, V>^) -> i64 { return map.entries.len() }
+pub fn capacity<K: owning_map.KeyEq + KeyHash, V>(map: OwningHashMap<K, V>^) -> i64 { return map.limit }
+
+fn locate<K: owning_map.KeyEq + KeyHash, V>(map: OwningHashMap<K, V>^, key: K^) -> Slot {
+    let count = map.buckets.len()
+    if count == 0 { return Slot { bucket: -1, entry: -1 } }
+    var at = key.hash() % count
+    if at < 0 { at += count }
+    var first: i64 = -1
+    var seen: i64 = 0
+    while seen < count {
+        let marker = map.buckets.at(at).*
+        if marker == 0 {
+            if first >= 0 { return Slot { bucket: first, entry: -1 } }
+            return Slot { bucket: at, entry: -1 }
+        }
+        if marker < 0 { if first < 0 { first = at } }
+        else {
+            let entry = map.entries.at(marker - 1)
+            let stored = entry.key^
+            if stored.same(key) { return Slot { bucket: at, entry: marker - 1 } }
+        }
+        at += 1
+        if at == count { at = 0 }
+        seen += 1
+    }
+    return Slot { bucket: first, entry: -1 }
+}
+
+pub fn contains<K: owning_map.KeyEq + KeyHash, V>(map: OwningHashMap<K, V>^, key: K^) -> bool {
+    let found = locate::<K, V>(map, key)
+    return found.entry >= 0
+}
+
+pub fn get<@s, K: owning_map.KeyEq + KeyHash, V>(map: OwningHashMap<K, V>^s, key: K^) -> Option<V^s> {
+    let found = locate::<K, V>(map, key)
+    if found.entry < 0 { return Option::<V^s>.None() }
+    let entry = map.entries.at(found.entry)
     return Option::<V^s>.Some(entry.value^)
 }
-pub fn key_at<@s,K:StoreElement+owning_map.KeyEq+KeyHash,V:StoreElement>(map:OwningHashMap<K,V>^s,index:i64)->Option<K^s> {
-    if index<0 || index>=store_len(map.entries) {return Option::<K^s>.None()}
-    let entry=store_at(map.entries,index)
+
+pub fn key_at<@s, K: owning_map.KeyEq + KeyHash, V>(map: OwningHashMap<K, V>^s, index: i64) -> Option<K^s> {
+    if index < 0 || index >= map.entries.len() { return Option::<K^s>.None() }
+    let entry = map.entries.at(index)
     return Option::<K^s>.Some(entry.key^)
 }
+
 // Prepare every fallible bucket operation first. The entries reserve is the
 // last allocation; failure leaves all old entries, indices and capacity intact.
-pub fn reserve<K:StoreElement+owning_map.KeyEq+KeyHash,V:StoreElement>(map:OwningHashMap<K,V>~,capacity:i64)->void!Error {
-    if capacity<0 || capacity>4611686018427387903 {return Error.Capacity}
-    if capacity<=map.limit {return ()}
-    let buckets:Store<i64>=store_new()
-    let count=capacity*2+1
-    if !store_reserve(buckets,count) {return Error.Allocation}
-    var at:i64=0
-    while at<count {
-        match store_push(buckets,0) {.err(_)=>{return Error.Internal},.ok(_)=>{}}
-        at+=1
+pub fn reserve<K: owning_map.KeyEq + KeyHash, V>(map: OwningHashMap<K, V>~, capacity: i64) -> void!Error {
+    if capacity < 0 || capacity > 4611686018427387903 { return Error.Capacity }
+    if capacity <= map.limit { return () }
+    var buckets: Vec<i64> = Vec.new()
+    let count = capacity * 2 + 1
+    if !buckets.reserve(count) { return Error.Allocation }
+    var at: i64 = 0
+    while at < count {
+        match buckets.try_push(0) { .err(_) => { return Error.Internal }, .ok(_) => {} }
+        at += 1
     }
-    at=0
-    while at<store_len(map.entries) {
-        let entry=store_at(map.entries,at)
-        let key=entry.key^
-        var bucket=key.hash()%count
-        if bucket<0 {bucket+=count}
-        while store_at(buckets,bucket).*!=0 {bucket+=1;if bucket==count {bucket=0}}
-        let place=store_at_mut(buckets,bucket)
-        place.*=at+1
-        at+=1
+    at = 0
+    while at < map.entries.len() {
+        let entry = map.entries.at(at)
+        let key = entry.key^
+        var bucket = key.hash() % count
+        if bucket < 0 { bucket += count }
+        while buckets.at(bucket).* != 0 { bucket += 1; if bucket == count { bucket = 0 } }
+        let place = buckets.at_mut(bucket)
+        place.* = at + 1
+        at += 1
     }
-    if !store_reserve(map.entries,capacity) {return Error.Allocation}
-    map.buckets=give buckets
-    map.limit=capacity
+    if !map.entries.reserve(capacity) { return Error.Allocation }
+    map.buckets = buckets
+    map.limit = capacity
     return ()
 }
+
 // Removal preserves dense order. Preparing the suffix can fail before any
 // move. Reindexing is O(capacity); successful lookup remains hash based.
-fn reindex_removed<K:StoreElement+owning_map.KeyEq+KeyHash,V:StoreElement>(map:OwningHashMap<K,V>~,removed:i64) {
-    var at:i64=0
-    while at<store_len(map.buckets) {
-        let place=store_at_mut(map.buckets,at)
-        if place.*==removed+1 {place.*=-1}
-        else {if place.*>removed+1 {place.*-=1}}
-        at+=1
+fn reindex_removed<K: owning_map.KeyEq + KeyHash, V>(map: OwningHashMap<K, V>~, removed: i64) {
+    var at: i64 = 0
+    while at < map.buckets.len() {
+        let place = map.buckets.at_mut(at)
+        if place.* == removed + 1 { place.* = -1 }
+        else { if place.* > removed + 1 { place.* -= 1 } }
+        at += 1
     }
 }
-pub fn take<K:StoreElement+owning_map.KeyEq+KeyHash,V:StoreElement>(map:OwningHashMap<K,V>~,key:K^)->owning_entries.Entry<K,V>!void {
-    let found=locate::<K,V>(map,key)
-    if found.entry<0 {return ()}
-    let old=store.remove::<owning_entries.Entry<K,V>>(map.entries,found.entry)!
-    reindex_removed::<K,V>(map,found.entry)
+
+pub fn take<K: owning_map.KeyEq + KeyHash, V>(map: OwningHashMap<K, V>~, key: K^) -> owning_entries.Entry<K, V>!void {
+    let found = locate::<K, V>(map, key)
+    if found.entry < 0 { return () }
+    let old = vec_remove_at::<owning_entries.Entry<K, V>>(map.entries~, found.entry)!
+    reindex_removed::<K, V>(map, found.entry)
     return old
 }
+
 // Error returns the complete incoming key and value. New keys grow
 // geometrically; replacing an existing key does not grow or rehash.
-pub fn insert<K:StoreElement+owning_map.KeyEq+KeyHash,V:StoreElement>(map:OwningHashMap<K,V>~,entry:owning_entries.Entry<K,V>)->bool!owning_entries.Entry<K,V> {
-    let found=locate::<K,V>(map,entry.key^)
-    if found.entry>=0 {
-        match store.remove::<owning_entries.Entry<K,V>>(map.entries,found.entry) {
-            .err(_)=>{return entry},
-            .ok(old)=>{
-                reindex_removed::<K,V>(map,found.entry)
-                let index=store_len(map.entries)
-                match store_push(map.entries,entry) {.err(original)=>{return original},.ok(_)=>{}}
-                let place=store_at_mut(map.buckets,found.bucket)
-                place.*=index+1
+pub fn insert<K: owning_map.KeyEq + KeyHash, V>(map: OwningHashMap<K, V>~, entry: owning_entries.Entry<K, V>) -> bool!owning_entries.Entry<K, V> {
+    let found = locate::<K, V>(map, entry.key^)
+    if found.entry >= 0 {
+        match vec_remove_at::<owning_entries.Entry<K, V>>(map.entries~, found.entry) {
+            .err(_) => { return entry },
+            .ok(old) => {
+                reindex_removed::<K, V>(map, found.entry)
+                let index = map.entries.len()
+                match map.entries.try_push(entry) { .err(original) => { return original }, .ok(_) => {} }
+                let place = map.buckets.at_mut(found.bucket)
+                place.* = index + 1
                 return true
             }
         }
     }
-    if store_len(map.entries)>=map.limit {
-        if map.limit>=4611686018427387903 {return entry}
-        var next:i64=1
-        if map.limit>2305843009213693951 {next=4611686018427387903}
-        else {if map.limit>0 {next=map.limit*2}}
-        match reserve::<K,V>(map,next) {.err(_)=>{return entry},.ok(_)=>{}}
+    if map.entries.len() >= map.limit {
+        if map.limit >= 4611686018427387903 { return entry }
+        var next: i64 = 1
+        if map.limit > 2305843009213693951 { next = 4611686018427387903 }
+        else { if map.limit > 0 { next = map.limit * 2 } }
+        match reserve::<K, V>(map, next) { .err(_) => { return entry }, .ok(_) => {} }
     }
-    let prepared=locate::<K,V>(map,entry.key^)
-    if prepared.bucket<0 {return entry}
-    let index=store_len(map.entries)
-    match store_push(map.entries,entry) {.err(original)=>{return original},.ok(_)=>{}}
-    let place=store_at_mut(map.buckets,prepared.bucket)
-    place.*=index+1
+    let prepared = locate::<K, V>(map, entry.key^)
+    if prepared.bucket < 0 { return entry }
+    let index = map.entries.len()
+    match map.entries.try_push(entry) { .err(original) => { return original }, .ok(_) => {} }
+    let place = map.buckets.at_mut(prepared.bucket)
+    place.* = index + 1
     return false
 }
-pub fn clear<K:StoreElement+owning_map.KeyEq+KeyHash,V:StoreElement>(map:OwningHashMap<K,V>~)->i64 {
-    let count=store_len(map.entries)
-    while store_len(map.entries)>0 {store_pop(map.entries)}
-    var at:i64=0
-    while at<store_len(map.buckets) {let place=store_at_mut(map.buckets,at);place.*=0;at+=1}
+
+pub fn clear<K: owning_map.KeyEq + KeyHash, V>(map: OwningHashMap<K, V>~) -> i64 {
+    let count = map.entries.len()
+    map.entries.clear()
+    var at: i64 = 0
+    while at < map.buckets.len() { let place = map.buckets.at_mut(at); place.* = 0; at += 1 }
     return count
 }
 
 // Consume the map and transfer its dense owning rows. The bucket allocation
 // is released once; no key or value is copied or destroyed by this transfer.
-pub fn into_entries<K:StoreElement+owning_map.KeyEq+KeyHash,V:StoreElement>(map:OwningHashMap<K,V>)->Store<owning_entries.Entry<K,V>> contract {result(give)} {
-    return give map.entries
+pub fn into_entries<K: owning_map.KeyEq + KeyHash, V>(map: OwningHashMap<K, V>) -> Vec<owning_entries.Entry<K, V>> {
+    return map.entries
 }

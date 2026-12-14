@@ -510,6 +510,10 @@ pub(super) fn hash_canonical_ty(
                     h.update(&[13]);
                     hash_canonical_ty(types, items, *e, h, next);
                 }
+                OpaqueKind::Vec(e) => {
+                    h.update(&[16]);
+                    hash_canonical_ty(types, items, *e, h, next);
+                }
                 OpaqueKind::Cell(e) => {
                     h.update(&[15]);
                     hash_canonical_ty(types, items, *e, h, next);
@@ -824,6 +828,11 @@ pub(super) fn format_mono_ty(
             OpaqueKind::ScopeArena(a) => out.push_str(&format!("ScopeArena<{a:?}>")),
             OpaqueKind::Pool(e) => {
                 out.push_str("Pool<");
+                format_mono_ty(types, items, *e, out, depth + 1, max_depth);
+                out.push('>');
+            }
+            OpaqueKind::Vec(e) => {
+                out.push_str("Vec<");
                 format_mono_ty(types, items, *e, out, depth + 1, max_depth);
                 out.push('>');
             }

@@ -158,8 +158,8 @@ pub fn process_text(raw: [u8]^) -> TransformedFile!TransformError {
             var total_words: i64 = 0
             var total_redacted: i64 = 0
             var idx: i64 = 0
-            while idx < store_len(line_store) {
-                let raw_line = store_at(line_store, idx)
+            while idx < line_store.len() {
+                let raw_line = line_store.at(idx)
                 match string.trim(raw_line, byte_limit) {
                     .err(_) => { return TransformError.Capacity },
                     .ok(trimmed) => {

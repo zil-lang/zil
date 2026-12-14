@@ -678,6 +678,7 @@ fn llvm_ty(tys: &TyTable, id: TyId) -> Result<String, BodyEmitError> {
         TyKind::Dyn { .. } | TyKind::OwnedDyn { .. } => "{ ptr, ptr }".into(),
         TyKind::Opaque(OpaqueTy::SyncCell(_) | OpaqueTy::PoolKey { .. }) => "i64".into(),
         TyKind::Opaque(OpaqueTy::Cell { inner }) => llvm_storage_ty(tys, *inner)?,
+        TyKind::Opaque(OpaqueTy::Vec { .. }) => "{ ptr, i64, i64 }".into(),
         TyKind::Desc(_) | TyKind::FnPtr { .. } | TyKind::Opaque(_) => "ptr".into(),
         TyKind::Slice(_) => "{ ptr, i64 }".into(),
         TyKind::Array { element, length } => {
@@ -1406,6 +1407,16 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                             | IntrinsicOp::CellGet
                             | IntrinsicOp::CellSet
                             | IntrinsicOp::CellReplace
+                            | IntrinsicOp::VecNew
+                            | IntrinsicOp::VecLen
+                            | IntrinsicOp::VecCapacity
+                            | IntrinsicOp::VecReserve
+                            | IntrinsicOp::VecPush
+                            | IntrinsicOp::VecTryPush
+                            | IntrinsicOp::VecPop
+                            | IntrinsicOp::VecTruncate
+                            | IntrinsicOp::VecBorrow { .. }
+                            | IntrinsicOp::VecSlice { .. }
                             | IntrinsicOp::YieldNow
                             | IntrinsicOp::StoreNew
                             | IntrinsicOp::StoreReserve
@@ -1564,6 +1575,7 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                         enqueue_ty(*elem, &mut visited_tys, &mut ty_queue);
                     }
                     OpaqueTy::OwnedStore { element: elem }
+                    | OpaqueTy::Vec { element: elem }
                     | OpaqueTy::Cell { inner: elem }
                     | OpaqueTy::Mutex { payload: elem }
                     | OpaqueTy::MutexGuard { payload: elem, .. } => {

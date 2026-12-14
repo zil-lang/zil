@@ -61,6 +61,45 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     span,
                 };
             }
+            let vec_elem = if matches!(&object.kind, ast::ExprKind::Name(n) if n == "Vec")
+                && self.lookup_local("Vec").is_none()
+            {
+                Some(self.types.fresh(VarKind::General))
+            } else if let ast::ExprKind::TypeApply {
+                callee: host_callee,
+                arguments: host_type_args,
+            } = &object.kind
+                && matches!(&host_callee.kind, ast::ExprKind::Name(n) if n == "Vec")
+                && self.lookup_local("Vec").is_none()
+            {
+                if let [ast::GenericArg::Type(t)] = host_type_args.as_slice() {
+                    Some(self.resolve_written(t))
+                } else {
+                    self.error(
+                        diag::TYPE_ARGUMENT,
+                        object.span,
+                        "`Vec::<T>.new()` requires 1 type argument",
+                    );
+                    return self.err_expr(span);
+                }
+            } else {
+                None
+            };
+            if let Some(elem_ty) = vec_elem {
+                if !arguments.is_empty() {
+                    self.error(diag::CALL_ARITY, span, "`Vec.new()` takes 0 arguments");
+                    return self.err_expr(span);
+                }
+                let ty = self.types.intern(TyData::Opaque(OpaqueKind::Vec(elem_ty)));
+                return Expr {
+                    kind: ExprKind::Intrinsic {
+                        op: IntrinsicOp::VecNew,
+                        args: Vec::new(),
+                    },
+                    ty,
+                    span,
+                };
+            }
             let cell_elem = if matches!(&object.kind, ast::ExprKind::Name(n) if n == "Cell")
                 && self.lookup_local("Cell").is_none()
             {
@@ -1101,6 +1140,318 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                     pool: Box::new(pool_ref),
                                 },
                                 ty: usize_ty,
+                                span,
+                            };
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            // `Vec<T>` methods: `len`, `capacity`, `is_empty`, `reserve`, `push`,
+            // `try_push`, `pop`, `truncate`, `clear`, `at`, `at_mut`, `as_slice`, `as_mut_slice`.
+            if explicit.is_none()
+                && matches!(
+                    mname.as_str(),
+                    "len"
+                        | "capacity"
+                        | "is_empty"
+                        | "reserve"
+                        | "push"
+                        | "try_push"
+                        | "pop"
+                        | "truncate"
+                        | "clear"
+                        | "at"
+                        | "at_mut"
+                        | "as_slice"
+                        | "as_mut_slice"
+                )
+            {
+                let derefed = self.auto_deref(receiver.clone());
+                let bt = self.types.shallow(derefed.ty);
+                if let TyData::Opaque(OpaqueKind::Vec(elem_ty)) = *self.types.data(bt) {
+                    let needs_mut = matches!(
+                        mname.as_str(),
+                        "reserve"
+                            | "push"
+                            | "try_push"
+                            | "pop"
+                            | "truncate"
+                            | "clear"
+                            | "at_mut"
+                            | "as_mut_slice"
+                    );
+                    let vec_ref = if let TyData::Ref {
+                        mutable: rec_mut, ..
+                    } = *self.types.data(rec_ty)
+                    {
+                        if needs_mut && !rec_mut {
+                            self.error(
+                                diag::ASSIGN_IMMUTABLE,
+                                span,
+                                format!("`Vec.{mname}` requires an exclusive reference `~`"),
+                            );
+                        }
+                        if rec_mut {
+                            // Reborrow `~` (either as `~` or downgraded to `^`) so repeated calls
+                            // on a `v: Vec<T>~` parameter do not move `v`.
+                            let ref_ty = self.types.intern(TyData::Ref {
+                                region: None,
+                                mutable: needs_mut,
+                                pointee: bt,
+                            });
+                            Expr {
+                                kind: ExprKind::Borrow {
+                                    mutable: needs_mut,
+                                    place: Box::new(derefed),
+                                },
+                                ty: ref_ty,
+                                span: object.span,
+                            }
+                        } else {
+                            receiver.clone()
+                        }
+                    } else {
+                        if needs_mut {
+                            self.check_mutable_place(&receiver, "mutated");
+                        }
+                        let ref_ty = self.types.intern(TyData::Ref {
+                            region: None,
+                            mutable: needs_mut,
+                            pointee: bt,
+                        });
+                        Expr {
+                            kind: ExprKind::Borrow {
+                                mutable: needs_mut,
+                                place: Box::new(receiver.clone()),
+                            },
+                            ty: ref_ty,
+                            span: object.span,
+                        }
+                    };
+                    let i64_ty = self.types.int(IntTy::I64);
+                    let bool_ty = self.types.bool();
+                    let unit_ty = self.types.unit();
+                    match mname.as_str() {
+                        "len" | "capacity" => {
+                            if !arguments.is_empty() {
+                                self.error(
+                                    diag::CALL_ARITY,
+                                    span,
+                                    format!("`Vec.{mname}` takes 0 arguments"),
+                                );
+                                return self.err_expr(span);
+                            }
+                            let op = if mname == "len" {
+                                IntrinsicOp::VecLen
+                            } else {
+                                IntrinsicOp::VecCapacity
+                            };
+                            return Expr {
+                                kind: ExprKind::Intrinsic {
+                                    op,
+                                    args: vec![vec_ref],
+                                },
+                                ty: i64_ty,
+                                span,
+                            };
+                        }
+                        "is_empty" => {
+                            if !arguments.is_empty() {
+                                self.error(
+                                    diag::CALL_ARITY,
+                                    span,
+                                    "`Vec.is_empty` takes 0 arguments",
+                                );
+                                return self.err_expr(span);
+                            }
+                            let len_expr = Expr {
+                                kind: ExprKind::Intrinsic {
+                                    op: IntrinsicOp::VecLen,
+                                    args: vec![vec_ref],
+                                },
+                                ty: i64_ty,
+                                span,
+                            };
+                            let zero = Expr {
+                                kind: ExprKind::Lit(Lit::Int(0)),
+                                ty: i64_ty,
+                                span,
+                            };
+                            return Expr {
+                                kind: ExprKind::Binary {
+                                    op: BinOp::Eq,
+                                    lhs: Box::new(len_expr),
+                                    rhs: Box::new(zero),
+                                },
+                                ty: bool_ty,
+                                span,
+                            };
+                        }
+                        "reserve" | "truncate" => {
+                            let [n_arg] = arguments else {
+                                self.error(
+                                    diag::CALL_ARITY,
+                                    span,
+                                    format!("`Vec.{mname}` expects 1 argument"),
+                                );
+                                return self.err_expr(span);
+                            };
+                            let n = self.infer_expected(&n_arg.value, i64_ty);
+                            let n = self.coerce_value(n, i64_ty, n_arg.span);
+                            let op = if mname == "reserve" {
+                                IntrinsicOp::VecReserve
+                            } else {
+                                IntrinsicOp::VecTruncate
+                            };
+                            return Expr {
+                                kind: ExprKind::Intrinsic {
+                                    op,
+                                    args: vec![vec_ref, n],
+                                },
+                                ty: bool_ty,
+                                span,
+                            };
+                        }
+                        "clear" => {
+                            if !arguments.is_empty() {
+                                self.error(diag::CALL_ARITY, span, "`Vec.clear` takes 0 arguments");
+                                return self.err_expr(span);
+                            }
+                            let zero = Expr {
+                                kind: ExprKind::Lit(Lit::Int(0)),
+                                ty: i64_ty,
+                                span,
+                            };
+                            let trunc = Expr {
+                                kind: ExprKind::Intrinsic {
+                                    op: IntrinsicOp::VecTruncate,
+                                    args: vec![vec_ref, zero],
+                                },
+                                ty: bool_ty,
+                                span,
+                            };
+                            return Expr {
+                                kind: ExprKind::Block(vec![Stmt::Expr(trunc)]),
+                                ty: unit_ty,
+                                span,
+                            };
+                        }
+                        "push" => {
+                            let [v_arg] = arguments else {
+                                self.error(diag::CALL_ARITY, span, "`Vec.push` expects 1 argument");
+                                return self.err_expr(span);
+                            };
+                            let val = self.infer_expected(&v_arg.value, elem_ty);
+                            let val = self.coerce_value(val, elem_ty, v_arg.span);
+                            return Expr {
+                                kind: ExprKind::Intrinsic {
+                                    op: IntrinsicOp::VecPush,
+                                    args: vec![vec_ref, val],
+                                },
+                                ty: unit_ty,
+                                span,
+                            };
+                        }
+                        "try_push" => {
+                            let [v_arg] = arguments else {
+                                self.error(
+                                    diag::CALL_ARITY,
+                                    span,
+                                    "`Vec.try_push` expects 1 argument",
+                                );
+                                return self.err_expr(span);
+                            };
+                            let val = self.infer_expected(&v_arg.value, elem_ty);
+                            let val = self.coerce_value(val, elem_ty, v_arg.span);
+                            let res_ty = self.types.intern(TyData::ErrorUnion {
+                                ok: unit_ty,
+                                err: elem_ty,
+                            });
+                            return Expr {
+                                kind: ExprKind::Intrinsic {
+                                    op: IntrinsicOp::VecTryPush,
+                                    args: vec![vec_ref, val],
+                                },
+                                ty: res_ty,
+                                span,
+                            };
+                        }
+                        "pop" => {
+                            if !arguments.is_empty() {
+                                self.error(diag::CALL_ARITY, span, "`Vec.pop` takes 0 arguments");
+                                return self.err_expr(span);
+                            }
+                            let opt_ty = self.adt_ty(AdtRef(0), &[elem_ty]);
+                            return Expr {
+                                kind: ExprKind::Intrinsic {
+                                    op: IntrinsicOp::VecPop,
+                                    args: vec![vec_ref],
+                                },
+                                ty: opt_ty,
+                                span,
+                            };
+                        }
+                        "at" | "at_mut" => {
+                            let [i_arg] = arguments else {
+                                self.error(
+                                    diag::CALL_ARITY,
+                                    span,
+                                    format!("`Vec.{mname}` expects 1 argument"),
+                                );
+                                return self.err_expr(span);
+                            };
+                            let idx = self.infer_expected(&i_arg.value, i64_ty);
+                            let idx = self.coerce_value(idx, i64_ty, i_arg.span);
+                            let is_mut = mname == "at_mut";
+                            let ref_ty = self.types.intern(TyData::Ref {
+                                region: None,
+                                mutable: is_mut,
+                                pointee: elem_ty,
+                            });
+                            return Expr {
+                                kind: ExprKind::Intrinsic {
+                                    op: IntrinsicOp::VecBorrow {
+                                        mutability: if is_mut {
+                                            Mutability::Exclusive
+                                        } else {
+                                            Mutability::Shared
+                                        },
+                                    },
+                                    args: vec![vec_ref, idx],
+                                },
+                                ty: ref_ty,
+                                span,
+                            };
+                        }
+                        "as_slice" | "as_mut_slice" => {
+                            if !arguments.is_empty() {
+                                self.error(
+                                    diag::CALL_ARITY,
+                                    span,
+                                    format!("`Vec.{mname}` takes 0 arguments"),
+                                );
+                                return self.err_expr(span);
+                            }
+                            let is_mut = mname == "as_mut_slice";
+                            let slice_ty = self.types.intern(TyData::Slice(elem_ty));
+                            let ref_ty = self.types.intern(TyData::Ref {
+                                region: None,
+                                mutable: is_mut,
+                                pointee: slice_ty,
+                            });
+                            return Expr {
+                                kind: ExprKind::Intrinsic {
+                                    op: IntrinsicOp::VecSlice {
+                                        mutability: if is_mut {
+                                            Mutability::Exclusive
+                                        } else {
+                                            Mutability::Shared
+                                        },
+                                    },
+                                    args: vec![vec_ref],
+                                },
+                                ty: ref_ty,
                                 span,
                             };
                         }

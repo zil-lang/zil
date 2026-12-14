@@ -132,7 +132,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 let element = match self.types.data(bt) {
                     TyData::Array { element, .. }
                     | TyData::ArrayConst { element, .. }
-                    | TyData::Slice(element) => *element,
+                    | TyData::Slice(element)
+                    | TyData::Opaque(OpaqueKind::Vec(element)) => *element,
                     TyData::Error => self.types.error(),
                     TyData::Unit
                     | TyData::Type
@@ -712,12 +713,12 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                 method_mutates = true;
                             }
                         }
-                        TyData::Opaque(OpaqueKind::ByteBuffer | OpaqueKind::OwnedStore(_)) => {
-                            match mname.as_str() {
-                                "len" | "is_empty" | "capacity" | "get" | "as_slice" | "at" => {}
-                                _ => method_mutates = true,
-                            }
-                        }
+                        TyData::Opaque(
+                            OpaqueKind::ByteBuffer | OpaqueKind::OwnedStore(_) | OpaqueKind::Vec(_),
+                        ) => match mname.as_str() {
+                            "len" | "is_empty" | "capacity" | "get" | "as_slice" | "at" => {}
+                            _ => method_mutates = true,
+                        },
                         TyData::Unit
                         | TyData::Bool
                         | TyData::Never
