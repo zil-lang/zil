@@ -517,6 +517,35 @@ pub(super) fn hash_canonical_ty(
                     }
                     hash_canonical_ty(types, items, *result, h, next);
                 }
+                OpaqueKind::AsyncTaskGroup => {
+                    h.update(&[18]);
+                }
+                OpaqueKind::AsyncTaskReservation {
+                    region,
+                    target_fn,
+                    type_args,
+                    params,
+                    result,
+                } => {
+                    h.update(&[19]);
+                    match region {
+                        Some(r) => {
+                            h.update(&[1]);
+                            h.update(&r.to_le_bytes());
+                        }
+                        None => h.update(&[0]),
+                    }
+                    h.update(&target_fn.0.to_le_bytes());
+                    h.update(&(type_args.len() as u32).to_le_bytes());
+                    for t in type_args {
+                        hash_canonical_ty(types, items, *t, h, next);
+                    }
+                    h.update(&(params.len() as u32).to_le_bytes());
+                    for p in params {
+                        hash_canonical_ty(types, items, *p, h, next);
+                    }
+                    hash_canonical_ty(types, items, *result, h, next);
+                }
             }
         }
         TyData::ErrorUnion { ok, err } => {
@@ -807,6 +836,15 @@ pub(super) fn format_mono_ty(
                 match region {
                     Some(r) => out.push_str(&format!("Task<r{r},")),
                     None => out.push_str("Task<,"),
+                }
+                format_mono_ty(types, items, *result, out, depth + 1, max_depth);
+                out.push('>');
+            }
+            OpaqueKind::AsyncTaskGroup => out.push_str("TaskGroup"),
+            OpaqueKind::AsyncTaskReservation { region, result, .. } => {
+                match region {
+                    Some(r) => out.push_str(&format!("TaskReservation<r{r},")),
+                    None => out.push_str("TaskReservation<,"),
                 }
                 format_mono_ty(types, items, *result, out, depth + 1, max_depth);
                 out.push('>');

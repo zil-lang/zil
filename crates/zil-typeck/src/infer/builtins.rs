@@ -1128,7 +1128,12 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | IntrinsicOp::TaskWait
             | IntrinsicOp::TaskCancel
             | IntrinsicOp::SelectRace
-            | IntrinsicOp::TaskIsReady => return None,
+            | IntrinsicOp::TaskIsReady
+            | IntrinsicOp::TaskGroupNew
+            | IntrinsicOp::TaskGroupCapacity
+            | IntrinsicOp::TaskGroupAvailable
+            | IntrinsicOp::TaskTryReserve
+            | IntrinsicOp::TaskReserveStart => return None,
             IntrinsicOp::SyncLoad
             | IntrinsicOp::SyncStore
             | IntrinsicOp::SyncFetchAdd

@@ -733,6 +733,11 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             method_moves = true;
                         }
                         TyData::Opaque(OpaqueKind::AsyncTask { .. }) if mname == "is_ready" => {}
+                        TyData::Opaque(OpaqueKind::AsyncTaskGroup)
+                            if matches!(
+                                mname.as_str(),
+                                "capacity" | "available" | "try_reserve"
+                            ) => {}
                         TyData::Unit
                         | TyData::Bool
                         | TyData::Never

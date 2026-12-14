@@ -381,6 +381,16 @@ pub enum IntrinsicOp {
     TaskIsReady,
     /// Run a non-suspending `Send` closure or function pointer on a blocking OS thread (`blocking(f) -> T`, `zil_async.md §9`).
     AsyncBlocking,
+    /// Create a bounded-capacity task group `task.Group.new(capacity)` (`spec/async.md §4.5–§4.6`).
+    TaskGroupNew,
+    /// Query fixed capacity of `&AsyncTaskGroup` (`group.capacity() -> i64`).
+    TaskGroupCapacity,
+    /// Query currently free slot count of `&AsyncTaskGroup` (`group.available() -> i64`).
+    TaskGroupAvailable,
+    /// Non-suspending capacity reservation `task.try_reserve(f)` / `group.try_reserve(f)` (`spec/async.md §4.5`).
+    TaskTryReserve,
+    /// Consume one-shot `AsyncTaskReservation` to start a task in its bound `AsyncTaskScope` (`spec/async.md §4.5`).
+    TaskReserveStart,
 }
 
 /// Explicit atomic memory ordering (`MemoryOrder`).

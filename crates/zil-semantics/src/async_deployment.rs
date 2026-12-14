@@ -1,0 +1,1046 @@
+//! Static deployment-policy, capacity, and RAM upper-bound verifier
+//! (`spec/async.md §10.3–§10.4`).
+//!
+//! Shared by `zil-semantics` and `zil-check` so the independent checker enforces
+//! bare-metal, zero-heap, fallible-capacity, and RAM-budget constraints directly
+//! from Body IR without trusting solver certificates. Ordinary host builds where
+//! `AsyncDeploymentPolicy::is_active() == false` skip this pass completely (`§10.2`).
+
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use zil_base::{AsyncCapacityReport, AsyncDeploymentPolicy, AsyncEntryLayout};
+use zil_ir::body::{
+    Callee, ClosureId, ConstValue, FnId, InstructionKind, IntrinsicOp, Local, Module, Operand,
+    Rvalue, ScopeAddr, Terminator, TyId, TyKind, TyTable,
+};
+
+use crate::async_verify::compute_stackless_suspend_summary;
+
+/// Diagnostic error returned when a module violates an active `AsyncDeploymentPolicy`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AsyncDeploymentViolation {
+    pub function: FnId,
+    pub code: &'static str,
+    pub message: String,
+}
+
+const TASK_HEADER_BYTES: u64 = 128;
+const DIRECT_FRAME_OVERHEAD_BYTES: u64 = 16;
+const BASE_SYNC_STACK_RESERVE_BYTES: u64 = 1024;
+const LOOP_WIDEN_LIMIT: u32 = 32;
+
+fn align_up(offset: u64, align: u64) -> Option<u64> {
+    let a = align.max(1);
+    let rem = offset % a;
+    if rem == 0 {
+        Some(offset)
+    } else {
+        offset.checked_add(a - rem)
+    }
+}
+
+/// Checked-widening `(size, align)` calculation for Body IR types (`spec/async.md §10.4.1`).
+fn ty_size_align(
+    tys: &TyTable,
+    ty: TyId,
+    seen: &mut Vec<TyId>,
+) -> Result<(u64, u64), &'static str> {
+    if seen.contains(&ty) {
+        return Ok((8, 8));
+    }
+    seen.push(ty);
+    let res = match tys.get(ty) {
+        None | Some(TyKind::Unit | TyKind::Never) => Ok((0, 1)),
+        Some(TyKind::Bool) => Ok((1, 1)),
+        Some(TyKind::Int(it)) => {
+            use zil_ir::body::IntTy;
+            match it {
+                IntTy::I8 | IntTy::U8 => Ok((1, 1)),
+                IntTy::I16 | IntTy::U16 => Ok((2, 2)),
+                IntTy::I32 | IntTy::U32 => Ok((4, 4)),
+                IntTy::I64 | IntTy::U64 | IntTy::Isize | IntTy::Usize => Ok((8, 8)),
+            }
+        }
+        Some(TyKind::Float(ft)) => {
+            use zil_ir::body::FloatTy;
+            match ft {
+                FloatTy::F32 => Ok((4, 4)),
+                FloatTy::F64 => Ok((8, 8)),
+            }
+        }
+        Some(TyKind::Ref { pointee, .. }) => {
+            if matches!(
+                tys.get(*pointee),
+                Some(TyKind::Slice(_) | TyKind::Dyn { .. })
+            ) {
+                Ok((16, 8))
+            } else {
+                Ok((8, 8))
+            }
+        }
+        Some(TyKind::ScopePtr { addr, .. }) => match addr {
+            ScopeAddr::Native => Ok((8, 8)),
+            ScopeAddr::U32 => Ok((4, 4)),
+            ScopeAddr::U16 => Ok((2, 2)),
+        },
+        Some(
+            TyKind::RawPtr { .. } | TyKind::FnPtr { .. } | TyKind::Param(_) | TyKind::Opaque(_),
+        ) => Ok((8, 8)),
+        Some(TyKind::Slice(_) | TyKind::Dyn { .. } | TyKind::BoxDyn { .. }) => Ok((16, 8)),
+        Some(TyKind::Array { element, length }) => {
+            let (es, ea) = ty_size_align(tys, *element, seen)?;
+            let stride = align_up(es, ea).ok_or("array stride overflow")?;
+            let total = stride
+                .checked_mul(*length as u64)
+                .ok_or("array size overflow")?;
+            Ok((total, ea))
+        }
+        Some(TyKind::Tuple(elems)) => layout_seq(tys, elems.iter().copied(), seen),
+        Some(TyKind::ErrorUnion { ok, err }) => {
+            let (os, oa) = ty_size_align(tys, *ok, seen)?;
+            let (es, ea) = ty_size_align(tys, *err, seen)?;
+            let payload_align = oa.max(ea).max(1);
+            let payload_size = os.max(es);
+            let off = align_up(1, payload_align).ok_or("error union offset overflow")?;
+            let end = off
+                .checked_add(payload_size)
+                .ok_or("error union size overflow")?;
+            let total = align_up(end, payload_align).ok_or("error union align overflow")?;
+            Ok((total, payload_align))
+        }
+        Some(TyKind::Adt { adt, args }) => {
+            let Some(def) = tys.get_adt(*adt) else {
+                return Ok((8, 8));
+            };
+            let mut max_size = 0u64;
+            let mut max_align = 1u64;
+            for variant in &def.variants {
+                let mut field_tys = Vec::with_capacity(variant.fields.len());
+                for f in &variant.fields {
+                    field_tys.push(tys.subst_lookup(f.ty, *args).unwrap_or(f.ty));
+                }
+                let (vs, va) = layout_seq(tys, field_tys.into_iter(), seen)?;
+                max_size = max_size.max(vs);
+                max_align = max_align.max(va);
+            }
+            if def.variants.len() > 1 {
+                let off = align_up(1, max_align).ok_or("enum offset overflow")?;
+                let end = off.checked_add(max_size).ok_or("enum size overflow")?;
+                let total = align_up(end, max_align).ok_or("enum align overflow")?;
+                Ok((total, max_align))
+            } else {
+                Ok((max_size, max_align))
+            }
+        }
+        Some(TyKind::Closure { def, args }) => {
+            let Some(cdef) = tys.closure(*def) else {
+                return Ok((8, 8));
+            };
+            let cap_tys: Vec<TyId> = cdef
+                .captures
+                .iter()
+                .map(|c| tys.subst_lookup(*c, *args).unwrap_or(*c))
+                .collect();
+            layout_seq(tys, cap_tys.into_iter(), seen)
+        }
+    };
+    seen.pop();
+    res
+}
+
+fn layout_seq(
+    tys: &TyTable,
+    items: impl Iterator<Item = TyId>,
+    seen: &mut Vec<TyId>,
+) -> Result<(u64, u64), &'static str> {
+    let mut offset = 0u64;
+    let mut max_align = 1u64;
+    for ty in items {
+        let (sz, al) = ty_size_align(tys, ty, seen)?;
+        max_align = max_align.max(al);
+        offset = align_up(offset, al).ok_or("struct field offset overflow")?;
+        offset = offset.checked_add(sz).ok_or("struct size overflow")?;
+    }
+    let total = align_up(offset, max_align).ok_or("struct tail padding overflow")?;
+    Ok((total, max_align))
+}
+
+fn resolve_closure_operand_fn(
+    module: &Module,
+    body: &zil_ir::body::Body,
+    op: &Operand,
+    closure_to_fn: &HashMap<ClosureId, FnId>,
+) -> Option<FnId> {
+    let p = match op {
+        Operand::Copy(p) | Operand::Move(p) => p,
+        Operand::Const(_) | Operand::Pooled(_) => return None,
+    };
+    let cx = body.cx(&module.tys);
+    let mut ty = zil_ir::body::type_place(p, &cx).ok()?.ty();
+    for _ in 0..4 {
+        match module.tys.get(ty)? {
+            TyKind::Ref { pointee, .. } => ty = *pointee,
+            TyKind::Closure { def, .. } => return closure_to_fn.get(def).copied(),
+            TyKind::Unit
+            | TyKind::Bool
+            | TyKind::Int(_)
+            | TyKind::Float(_)
+            | TyKind::Never
+            | TyKind::Tuple(_)
+            | TyKind::Array { .. }
+            | TyKind::Slice(_)
+            | TyKind::ScopePtr { .. }
+            | TyKind::RawPtr { .. }
+            | TyKind::Adt { .. }
+            | TyKind::ErrorUnion { .. }
+            | TyKind::FnPtr { .. }
+            | TyKind::Dyn { .. }
+            | TyKind::BoxDyn { .. }
+            | TyKind::Opaque(_)
+            | TyKind::Param(_) => return None,
+        }
+    }
+    None
+}
+
+fn is_general_heap_op(op: IntrinsicOp) -> bool {
+    matches!(
+        op,
+        IntrinsicOp::VecReserve
+            | IntrinsicOp::VecPush
+            | IntrinsicOp::VecTryPush
+            | IntrinsicOp::BoxDynCreate
+            | IntrinsicOp::MutexCreate
+    )
+}
+
+/// Computes reachable functions starting from `main` (if present) or all module functions.
+fn compute_reachable(
+    module: &Module,
+    closure_to_fn: &HashMap<ClosureId, FnId>,
+) -> (Vec<usize>, Vec<bool>, Vec<Vec<usize>>) {
+    let n = module.functions.len();
+    let mut roots = Vec::new();
+    for (i, func) in module.functions.iter().enumerate() {
+        let name = func.name.as_str();
+        if name == "main" || name.ends_with("::main") || name.ends_with(".main") {
+            roots.push(i);
+        }
+    }
+    if roots.is_empty() {
+        roots.extend(0..n);
+    }
+
+    let mut edges = vec![Vec::new(); n];
+    for (fi, func) in module.functions.iter().enumerate() {
+        let mut out = Vec::new();
+        for block in &func.body.blocks {
+            for inst in &block.instructions {
+                match &inst.kind {
+                    InstructionKind::Assign {
+                        value: Rvalue::FnRef(target),
+                        ..
+                    } if target.index() < n => {
+                        out.push(target.index());
+                    }
+                    InstructionKind::RegisterDefer { closure, .. } => {
+                        if let Some(cfn) =
+                            resolve_closure_operand_fn(module, &func.body, closure, closure_to_fn)
+                        {
+                            out.push(cfn.index());
+                        }
+                    }
+                    InstructionKind::Assign { .. }
+                    | InstructionKind::Drop { .. }
+                    | InstructionKind::Abandon { .. }
+                    | InstructionKind::Replace { .. }
+                    | InstructionKind::Swap { .. }
+                    | InstructionKind::StorageLive(_)
+                    | InstructionKind::StorageDead(_)
+                    | InstructionKind::ScopeEnter(_)
+                    | InstructionKind::ScopeExit { .. }
+                    | InstructionKind::UnsafeEnter
+                    | InstructionKind::UnsafeExit
+                    | InstructionKind::SyncEnter
+                    | InstructionKind::SyncExit => {}
+                }
+            }
+            if let Terminator::Call { callee, args, .. } = &block.terminator {
+                match callee {
+                    Callee::Direct(target) if target.index() < n => {
+                        out.push(target.index());
+                    }
+                    Callee::Closure { closure, .. } => {
+                        let op = Operand::Copy(closure.clone());
+                        if let Some(cfn) =
+                            resolve_closure_operand_fn(module, &func.body, &op, closure_to_fn)
+                        {
+                            out.push(cfn.index());
+                        }
+                    }
+                    Callee::Intrinsic(IntrinsicOp::GoSpawn) => {
+                        if let Some(a1) = args.get(1)
+                            && let Some(cfn) =
+                                resolve_closure_operand_fn(module, &func.body, a1, closure_to_fn)
+                        {
+                            out.push(cfn.index());
+                        }
+                    }
+                    Callee::Intrinsic(IntrinsicOp::TaskReserveStart) => {
+                        if let Some(a2) = args.get(2)
+                            && let Some(cfn) =
+                                resolve_closure_operand_fn(module, &func.body, a2, closure_to_fn)
+                        {
+                            out.push(cfn.index());
+                        }
+                    }
+                    Callee::Intrinsic(IntrinsicOp::SelectRace) => {
+                        for arg in args {
+                            if let Some(cfn) =
+                                resolve_closure_operand_fn(module, &func.body, arg, closure_to_fn)
+                            {
+                                out.push(cfn.index());
+                            }
+                        }
+                    }
+                    Callee::Intrinsic(IntrinsicOp::AsyncBlocking) => {
+                        if let Some(a0) = args.first()
+                            && let Some(cfn) =
+                                resolve_closure_operand_fn(module, &func.body, a0, closure_to_fn)
+                        {
+                            out.push(cfn.index());
+                        }
+                    }
+                    Callee::Direct(_)
+                    | Callee::Indirect(_)
+                    | Callee::DynSlot { .. }
+                    | Callee::Foreign(_)
+                    | Callee::Intrinsic(_) => {}
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        edges[fi] = out;
+    }
+
+    let mut reachable = vec![false; n];
+    let mut queue = VecDeque::new();
+    for &r in &roots {
+        if r < n && !reachable[r] {
+            reachable[r] = true;
+            queue.push_back(r);
+        }
+    }
+    while let Some(u) = queue.pop_front() {
+        for &v in &edges[u] {
+            if v < n && !reachable[v] {
+                reachable[v] = true;
+                queue.push_back(v);
+            }
+        }
+    }
+
+    (roots, reachable, edges)
+}
+
+/// Computes local infallible `GoSpawn` peak concurrency inside a single function body.
+/// Returns `None` when a loop spawns without waiting inside the loop (unbounded).
+fn compute_local_infallible_spawn_peak(body: &zil_ir::body::Body) -> Option<u32> {
+    if body.blocks.is_empty() {
+        return Some(0);
+    }
+
+    #[derive(Clone, PartialEq, Eq)]
+    struct SpawnFlow {
+        /// Number of live unwaited `GoSpawn` tasks (None = Unbounded).
+        live_count: Option<u32>,
+        /// Locals currently holding an unwaited `GoSpawn` task handle.
+        active_locals: Vec<bool>,
+    }
+
+    let num_locals = body.locals.len();
+    let mut in_state: Vec<Option<SpawnFlow>> = vec![None; body.blocks.len()];
+    in_state[0] = Some(SpawnFlow {
+        live_count: Some(0),
+        active_locals: vec![false; num_locals],
+    });
+    let mut worklist = vec![0usize];
+    let mut peak: Option<u32> = Some(0);
+
+    while let Some(bi) = worklist.pop() {
+        let mut st = in_state[bi].clone().unwrap();
+        let block = &body.blocks[bi];
+
+        for inst in &block.instructions {
+            match &inst.kind {
+                InstructionKind::Assign { dest, value } => {
+                    if let Some(dl) = dest.as_local()
+                        && dl.index() < num_locals
+                    {
+                        let moved_active =
+                            if let Rvalue::Use(Operand::Move(p) | Operand::Copy(p)) = value {
+                                p.as_local().is_some_and(|sl| {
+                                    sl.index() < num_locals && st.active_locals[sl.index()]
+                                })
+                            } else {
+                                false
+                            };
+                        if let Rvalue::Use(Operand::Move(p)) = value
+                            && let Some(sl) = p.as_local()
+                            && sl.index() < num_locals
+                        {
+                            st.active_locals[sl.index()] = false;
+                        }
+                        st.active_locals[dl.index()] = moved_active;
+                    }
+                }
+                InstructionKind::Drop { place } => {
+                    // Dropping a Task handle does NOT release its slot until TaskScopeWait (`§4.6`)!
+                    if let Some(l) = place.as_local()
+                        && l.index() < num_locals
+                    {
+                        st.active_locals[l.index()] = false;
+                    }
+                }
+                InstructionKind::Abandon { .. }
+                | InstructionKind::Replace { .. }
+                | InstructionKind::Swap { .. }
+                | InstructionKind::StorageLive(_)
+                | InstructionKind::StorageDead(_)
+                | InstructionKind::ScopeEnter(_)
+                | InstructionKind::ScopeExit { .. }
+                | InstructionKind::UnsafeEnter
+                | InstructionKind::UnsafeExit
+                | InstructionKind::SyncEnter
+                | InstructionKind::SyncExit
+                | InstructionKind::RegisterDefer { .. } => {}
+            }
+        }
+
+        if let Terminator::Call {
+            callee: Callee::Intrinsic(op),
+            args,
+            dest,
+            ..
+        } = &block.terminator
+        {
+            match op {
+                IntrinsicOp::GoSpawn => {
+                    st.live_count = st.live_count.and_then(|c| {
+                        let next = c.saturating_add(1);
+                        if next > LOOP_WIDEN_LIMIT {
+                            None
+                        } else {
+                            Some(next)
+                        }
+                    });
+                    peak = match (peak, st.live_count) {
+                        (Some(p), Some(c)) => Some(p.max(c)),
+                        _ => None,
+                    };
+                    if let Some(dl) = dest.as_local()
+                        && dl.index() < num_locals
+                    {
+                        st.active_locals[dl.index()] = true;
+                    }
+                }
+                IntrinsicOp::TaskWait | IntrinsicOp::TaskCancel => {
+                    if let Some(Operand::Move(p) | Operand::Copy(p)) = args.first()
+                        && let Some(tl) = p.as_local()
+                        && tl.index() < num_locals
+                        && st.active_locals[tl.index()]
+                    {
+                        st.active_locals[tl.index()] = false;
+                        if let Some(c) = st.live_count {
+                            st.live_count = Some(c.saturating_sub(1));
+                        }
+                    }
+                }
+                IntrinsicOp::TaskScopeWait | IntrinsicOp::TaskScopeCancelWait => {
+                    // Waiting the task scope drains all tasks owned by the scope (`§5.1`).
+                    st.live_count = Some(0);
+                    st.active_locals.fill(false);
+                }
+                IntrinsicOp::BoxDynCreate
+                | IntrinsicOp::MutexCreate
+                | IntrinsicOp::MutexLock
+                | IntrinsicOp::MutexValue
+                | IntrinsicOp::MutexUnlock
+                | IntrinsicOp::SyncInit
+                | IntrinsicOp::SyncLoad
+                | IntrinsicOp::SyncStore
+                | IntrinsicOp::SyncFetchAdd
+                | IntrinsicOp::SyncCompareExchange
+                | IntrinsicOp::SyncLoadOrdered(_)
+                | IntrinsicOp::SyncStoreOrdered(_)
+                | IntrinsicOp::SyncFetchAddOrdered(_)
+                | IntrinsicOp::SyncExchangeOrdered(_)
+                | IntrinsicOp::SyncCompareExchangeOrdered { .. }
+                | IntrinsicOp::CNull
+                | IntrinsicOp::CCallback
+                | IntrinsicOp::ScopedCallback
+                | IntrinsicOp::ScopeArenaNew { .. }
+                | IntrinsicOp::ScopeArenaReset
+                | IntrinsicOp::ScopePlace { .. }
+                | IntrinsicOp::ScopeTryPlace { .. }
+                | IntrinsicOp::ScopeMergeBegin { .. }
+                | IntrinsicOp::ScopeMergeCommit { .. }
+                | IntrinsicOp::ScopeMergeRollback { .. }
+                | IntrinsicOp::PoolNew
+                | IntrinsicOp::PoolPut
+                | IntrinsicOp::PoolGet { .. }
+                | IntrinsicOp::PoolRemove
+                | IntrinsicOp::PoolLen
+                | IntrinsicOp::CellNew
+                | IntrinsicOp::CellGet
+                | IntrinsicOp::CellSet
+                | IntrinsicOp::CellReplace
+                | IntrinsicOp::VecNew
+                | IntrinsicOp::VecLen
+                | IntrinsicOp::VecCapacity
+                | IntrinsicOp::VecReserve
+                | IntrinsicOp::VecPush
+                | IntrinsicOp::VecTryPush
+                | IntrinsicOp::VecPop
+                | IntrinsicOp::VecTruncate
+                | IntrinsicOp::VecBorrow { .. }
+                | IntrinsicOp::VecSlice { .. }
+                | IntrinsicOp::YieldNow
+                | IntrinsicOp::TaskScopeNew
+                | IntrinsicOp::SelectRace
+                | IntrinsicOp::AsyncIsCancelled
+                | IntrinsicOp::TaskIsReady
+                | IntrinsicOp::AsyncBlocking
+                | IntrinsicOp::TaskGroupNew
+                | IntrinsicOp::TaskGroupCapacity
+                | IntrinsicOp::TaskGroupAvailable
+                | IntrinsicOp::TaskTryReserve
+                | IntrinsicOp::TaskReserveStart => {}
+            }
+        }
+
+        for (_, target) in block.terminator.edges() {
+            let ti = target.index();
+            if ti >= body.blocks.len() {
+                continue;
+            }
+            match &mut in_state[ti] {
+                None => {
+                    in_state[ti] = Some(st.clone());
+                    worklist.push(ti);
+                }
+                Some(existing) => {
+                    let mut changed = false;
+                    // Monotone widening: if a revisit strictly raises `live_count`, widen to None (unbounded loop).
+                    match (existing.live_count, st.live_count) {
+                        (None, _) => {}
+                        (Some(_), None) => {
+                            existing.live_count = None;
+                            peak = None;
+                            changed = true;
+                        }
+                        (Some(old), Some(new)) if new > old => {
+                            // Strictly increasing count on merge/back-edge -> check if revisiting a loop header.
+                            if ti <= bi {
+                                existing.live_count = None;
+                                peak = None;
+                            } else {
+                                existing.live_count = Some(new);
+                            }
+                            changed = true;
+                        }
+                        (Some(_), Some(_)) => {}
+                    }
+                    // For active_locals, intersect on merge (must-be-active to safely decrement on wait).
+                    for (e, &n_val) in existing.active_locals.iter_mut().zip(&st.active_locals) {
+                        if *e && !n_val {
+                            *e = false;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        worklist.push(ti);
+                    }
+                }
+            }
+        }
+    }
+
+    peak
+}
+
+/// Finds a constant `i64` assigned to `local` in `body` (for static `TaskGroup.new(N)` sizing).
+fn resolve_const_i64(body: &zil_ir::body::Body, op: &Operand) -> Option<u64> {
+    match op {
+        Operand::Const(ConstValue::Int { bits, .. }) => {
+            let signed = *bits as i64;
+            if signed >= 0 {
+                Some(signed as u64)
+            } else {
+                None
+            }
+        }
+        Operand::Copy(p) | Operand::Move(p) => {
+            let l: Local = p.as_local()?;
+            for block in &body.blocks {
+                for inst in &block.instructions {
+                    if let InstructionKind::Assign {
+                        dest,
+                        value: Rvalue::Use(Operand::Const(ConstValue::Int { bits, .. })),
+                    } = &inst.kind
+                        && dest.as_local() == Some(l)
+                    {
+                        let signed = *bits as i64;
+                        if signed >= 0 {
+                            return Some(signed as u64);
+                        }
+                    }
+                }
+            }
+            None
+        }
+        Operand::Const(_) | Operand::Pooled(_) => None,
+    }
+}
+
+/// Verifies `module` against an active `AsyncDeploymentPolicy` (`spec/async.md §10.3–§10.4`)
+/// and computes the static per-entry frame layout and RAM upper-bound report.
+pub fn verify_async_deployment(
+    module: &Module,
+    policy: &AsyncDeploymentPolicy,
+) -> Result<AsyncCapacityReport, AsyncDeploymentViolation> {
+    let mut closure_to_fn: HashMap<ClosureId, FnId> = HashMap::new();
+    for (i, func) in module.functions.iter().enumerate() {
+        if let Some(cid) = func.body.closure {
+            closure_to_fn.insert(cid, FnId::from_index(i));
+        }
+    }
+
+    let suspends = compute_stackless_suspend_summary(module);
+    let (roots, reachable, edges) = compute_reachable(module, &closure_to_fn);
+    let n = module.functions.len();
+
+    // 1. Check bare_metal & no_heap violations across all reachable functions (`§10.3`).
+    let mut unverified_chains: Vec<String> = Vec::new();
+    let mut static_group_slots_total: u64 = 0;
+
+    for (fi, func) in module.functions.iter().enumerate() {
+        if !reachable[fi] {
+            continue;
+        }
+        let fid = FnId::from_index(fi);
+        for block in &func.body.blocks {
+            if let Terminator::Call { callee, args, .. } = &block.terminator {
+                match callee {
+                    Callee::Intrinsic(IntrinsicOp::AsyncBlocking) => {
+                        if policy.bare_metal && !policy.has_blocking_pool {
+                            return Err(AsyncDeploymentViolation {
+                                function: fid,
+                                code: "E-ASYNC-BARE-METAL-BLOCKING",
+                                message: format!(
+                                    "`blocking(...)` in `{}` requires a blocking thread pool unavailable on bare-metal target (`spec/async.md §10.3`)",
+                                    func.name
+                                ),
+                            });
+                        }
+                    }
+                    Callee::Intrinsic(op) if is_general_heap_op(*op) => {
+                        if policy.no_heap {
+                            return Err(AsyncDeploymentViolation {
+                                function: fid,
+                                code: "E-ASYNC-NO-HEAP",
+                                message: format!(
+                                    "reachable general-heap operation `{op:?}` in `{}` is forbidden under `--no-heap` (`spec/async.md §10.3`)",
+                                    func.name
+                                ),
+                            });
+                        }
+                    }
+                    Callee::Intrinsic(IntrinsicOp::GoSpawn) => {
+                        if policy.no_heap && policy.default_group_capacity.is_none() {
+                            return Err(AsyncDeploymentViolation {
+                                function: fid,
+                                code: "E-ASYNC-NO-HEAP",
+                                message: format!(
+                                    "unbounded `go` in `{}` requires general heap allocation under `--no-heap`; configure `--default-task-capacity` or use a bounded `task.Group` (`spec/async.md §10.3`)",
+                                    func.name
+                                ),
+                            });
+                        }
+                        if policy.fallible_capacity && policy.default_group_capacity.is_none() {
+                            return Err(AsyncDeploymentViolation {
+                                function: fid,
+                                code: "E-ASYNC-CAPACITY-EXCEEDED",
+                                message: format!(
+                                    "infallible `go` in `{}` requires a bounded `--default-task-capacity` when `--fallible-capacity` is active (`spec/async.md §4.5, §10.3`)",
+                                    func.name
+                                ),
+                            });
+                        }
+                    }
+                    Callee::Intrinsic(IntrinsicOp::TaskGroupNew) => {
+                        if let Some(a0) = args.first()
+                            && let Some(cap) = resolve_const_i64(&func.body, a0)
+                        {
+                            static_group_slots_total = static_group_slots_total
+                                .checked_add(cap)
+                                .ok_or(AsyncDeploymentViolation {
+                                    function: fid,
+                                    code: "E-ASYNC-RAM-BUDGET",
+                                    message: "bounded task group slot count overflow".into(),
+                                })?;
+                        } else if policy.no_heap || policy.fallible_capacity {
+                            unverified_chains
+                                .push(format!("{}: dynamic task.Group capacity", func.name));
+                        }
+                    }
+                    Callee::Indirect(_) | Callee::DynSlot { .. } => {
+                        if suspends[fi] {
+                            unverified_chains
+                                .push(format!("{}: dynamic or indirect call", func.name));
+                        }
+                    }
+                    Callee::Direct(_)
+                    | Callee::Closure { .. }
+                    | Callee::Foreign(_)
+                    | Callee::Intrinsic(_) => {}
+                }
+            }
+        }
+    }
+
+    // 2. Detect cycles among reachable suspending functions (`§10.4.4`).
+    let mut color = vec![0u8; n]; // 0 = white, 1 = gray, 2 = black
+    let mut in_cycle = vec![false; n];
+    fn dfs_cycle(
+        u: usize,
+        edges: &[Vec<usize>],
+        reachable: &[bool],
+        suspends: &[bool],
+        color: &mut [u8],
+        in_cycle: &mut [bool],
+    ) {
+        color[u] = 1;
+        for &v in &edges[u] {
+            if !reachable[v] {
+                continue;
+            }
+            if color[v] == 1 {
+                if suspends[u] || suspends[v] {
+                    in_cycle[u] = true;
+                    in_cycle[v] = true;
+                }
+            } else if color[v] == 0 {
+                dfs_cycle(v, edges, reachable, suspends, color, in_cycle);
+            }
+        }
+        color[u] = 2;
+    }
+    for i in 0..n {
+        if reachable[i] && color[i] == 0 {
+            dfs_cycle(i, &edges, &reachable, &suspends, &mut color, &mut in_cycle);
+        }
+    }
+    for (fi, &cyc) in in_cycle.iter().enumerate() {
+        if cyc {
+            unverified_chains.push(format!(
+                "{}: recursive suspending call chain",
+                module.functions[fi].name
+            ));
+        }
+    }
+
+    // 3. Compute local self-frame size & alignment for each reachable function (`§10.4.1`).
+    let mut self_frame_bytes = vec![0u64; n];
+    let mut self_frame_align = vec![8u64; n];
+    for (fi, func) in module.functions.iter().enumerate() {
+        if !reachable[fi] {
+            continue;
+        }
+        let fid = FnId::from_index(fi);
+        let mut seen = Vec::new();
+        let (locals_bytes, locals_align) = layout_seq(
+            &module.tys,
+            func.body.locals.iter().map(|l| l.ty),
+            &mut seen,
+        )
+        .map_err(|reason| AsyncDeploymentViolation {
+            function: fid,
+            code: "E-ASYNC-RAM-BUDGET",
+            message: format!("frame layout overflow in `{}`: {reason}", func.name),
+        })?;
+        let base = if suspends[fi] {
+            TASK_HEADER_BYTES
+        } else {
+            DIRECT_FRAME_OVERHEAD_BYTES
+        };
+        let align = locals_align.max(8);
+        let off = align_up(base, align).ok_or(AsyncDeploymentViolation {
+            function: fid,
+            code: "E-ASYNC-RAM-BUDGET",
+            message: format!("frame header alignment overflow in `{}`", func.name),
+        })?;
+        let total = off
+            .checked_add(locals_bytes)
+            .and_then(|v| align_up(v, align))
+            .ok_or(AsyncDeploymentViolation {
+                function: fid,
+                code: "E-ASYNC-RAM-BUDGET",
+                message: format!("frame size overflow in `{}`", func.name),
+            })?;
+        self_frame_bytes[fi] = total;
+        self_frame_align[fi] = align;
+    }
+
+    // 4. Compute transitive frame sizes (sequential calls take max; `SelectRace` sums arms)
+    //    and local + transitive infallible spawn peaks.
+    let mut local_peaks: Vec<Option<u32>> = vec![Some(0); n];
+    for (fi, func) in module.functions.iter().enumerate() {
+        if reachable[fi] {
+            local_peaks[fi] = compute_local_infallible_spawn_peak(&func.body);
+        }
+    }
+
+    let mut total_frame_bytes = self_frame_bytes.clone();
+    let mut total_frame_align = self_frame_align.clone();
+    let mut total_peaks = local_peaks.clone();
+
+    // Fixed-point propagation over non-cyclic call edges (bounded rounds for safety).
+    for _ in 0..n.max(1) {
+        let mut changed = false;
+        for (fi, func) in module.functions.iter().enumerate() {
+            if !reachable[fi] || in_cycle[fi] {
+                continue;
+            }
+            let fid = FnId::from_index(fi);
+            let mut max_child_frame = 0u64;
+            let mut max_child_align = self_frame_align[fi];
+            let mut max_child_peak: Option<u32> = Some(0);
+
+            for block in &func.body.blocks {
+                if let Terminator::Call { callee, args, .. } = &block.terminator {
+                    match callee {
+                        Callee::Direct(target) if target.index() < n && target.index() != fi => {
+                            let ti = target.index();
+                            if suspends[ti] {
+                                max_child_frame = max_child_frame.max(total_frame_bytes[ti]);
+                                max_child_align = max_child_align.max(total_frame_align[ti]);
+                            }
+                            max_child_peak = match (max_child_peak, total_peaks[ti]) {
+                                (Some(a), Some(b)) => Some(a.max(b)),
+                                _ => None,
+                            };
+                        }
+                        Callee::Intrinsic(IntrinsicOp::SelectRace) => {
+                            // `SelectRace` runs arms concurrently in the same task: sum arm frames (`§10.1`).
+                            let mut arm_sum = 0u64;
+                            let mut arm_peak: Option<u32> = Some(0);
+                            for arg in args {
+                                if let Some(cfn) = resolve_closure_operand_fn(
+                                    module,
+                                    &func.body,
+                                    arg,
+                                    &closure_to_fn,
+                                ) {
+                                    let ci = cfn.index();
+                                    arm_sum = arm_sum.checked_add(total_frame_bytes[ci]).ok_or(
+                                        AsyncDeploymentViolation {
+                                            function: fid,
+                                            code: "E-ASYNC-RAM-BUDGET",
+                                            message: format!(
+                                                "select frame sum overflow in `{}`",
+                                                func.name
+                                            ),
+                                        },
+                                    )?;
+                                    max_child_align = max_child_align.max(total_frame_align[ci]);
+                                    arm_peak = match (arm_peak, total_peaks[ci]) {
+                                        (Some(a), Some(b)) => a.checked_add(b),
+                                        _ => None,
+                                    };
+                                }
+                            }
+                            max_child_frame = max_child_frame.max(arm_sum);
+                            max_child_peak = match (max_child_peak, arm_peak) {
+                                (Some(a), Some(b)) => Some(a.max(b)),
+                                _ => None,
+                            };
+                        }
+                        Callee::Direct(_)
+                        | Callee::Indirect(_)
+                        | Callee::Closure { .. }
+                        | Callee::DynSlot { .. }
+                        | Callee::Foreign(_)
+                        | Callee::Intrinsic(_) => {}
+                    }
+                }
+            }
+
+            let combined_frame = self_frame_bytes[fi]
+                .checked_add(max_child_frame)
+                .and_then(|v| align_up(v, max_child_align))
+                .ok_or(AsyncDeploymentViolation {
+                    function: fid,
+                    code: "E-ASYNC-RAM-BUDGET",
+                    message: format!("transitive frame size overflow in `{}`", func.name),
+                })?;
+            if combined_frame > total_frame_bytes[fi] {
+                total_frame_bytes[fi] = combined_frame;
+                changed = true;
+            }
+            if max_child_align > total_frame_align[fi] {
+                total_frame_align[fi] = max_child_align;
+                changed = true;
+            }
+            let combined_peak = match (local_peaks[fi], max_child_peak) {
+                (Some(lp), Some(cp)) => lp.checked_add(cp),
+                _ => None,
+            };
+            if combined_peak != total_peaks[fi] {
+                total_peaks[fi] = combined_peak;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // 5. Enforce `--fallible-capacity` proof obligations (`§4.5, §10.3, §10.4.3–4`).
+    if policy.fallible_capacity {
+        if !unverified_chains.is_empty() {
+            let fid = FnId::from_index(*roots.first().unwrap_or(&0));
+            return Err(AsyncDeploymentViolation {
+                function: fid,
+                code: "E-ASYNC-CAPACITY-EXCEEDED",
+                message: format!(
+                    "cannot statically prove async capacity due to unverified call chain(s): {} (`spec/async.md §10.4`)",
+                    unverified_chains.join("; ")
+                ),
+            });
+        }
+        if let Some(cap) = policy.default_group_capacity {
+            for (fi, func) in module.functions.iter().enumerate() {
+                if !reachable[fi] {
+                    continue;
+                }
+                let fid = FnId::from_index(fi);
+                match total_peaks[fi] {
+                    None => {
+                        return Err(AsyncDeploymentViolation {
+                            function: fid,
+                            code: "E-ASYNC-CAPACITY-EXCEEDED",
+                            message: format!(
+                                "infallible `go` in `{}` has unbounded concurrent spawns under `--fallible-capacity` (default capacity = {}); use `task.try_reserve` or wait inside the loop (`spec/async.md §4.5, §10.4`)",
+                                func.name, cap
+                            ),
+                        });
+                    }
+                    Some(peak) if peak > cap => {
+                        return Err(AsyncDeploymentViolation {
+                            function: fid,
+                            code: "E-ASYNC-CAPACITY-EXCEEDED",
+                            message: format!(
+                                "infallible `go` in `{}` requires peak {} concurrent task slots, exceeding bounded default capacity {} (`spec/async.md §4.5, §12`)",
+                                func.name, peak, cap
+                            ),
+                        });
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+
+    // 6. Assemble report and enforce `--ram-budget` (`§10.4`).
+    let mut entries = Vec::new();
+    let mut max_task_frame = TASK_HEADER_BYTES;
+    let mut root_frames_sum = 0u64;
+    let mut sync_stack_max = 0u64;
+    let root_set: HashSet<usize> = roots.iter().copied().collect();
+
+    for (fi, func) in module.functions.iter().enumerate() {
+        if !reachable[fi] {
+            continue;
+        }
+        if suspends[fi] {
+            max_task_frame = max_task_frame.max(total_frame_bytes[fi]);
+        } else {
+            sync_stack_max = sync_stack_max.max(total_frame_bytes[fi]);
+        }
+        if root_set.contains(&fi) {
+            root_frames_sum = root_frames_sum.checked_add(total_frame_bytes[fi]).ok_or(
+                AsyncDeploymentViolation {
+                    function: FnId::from_index(fi),
+                    code: "E-ASYNC-RAM-BUDGET",
+                    message: "root task frame sum overflow".into(),
+                },
+            )?;
+        }
+        entries.push(AsyncEntryLayout {
+            fn_index: fi as u32,
+            name: func.name.clone(),
+            suspends: suspends[fi],
+            frame_bytes: total_frame_bytes[fi],
+            frame_align: total_frame_align[fi],
+            peak_concurrent_spawns: total_peaks[fi],
+            bounded_group_capacity: policy.default_group_capacity,
+        });
+    }
+
+    let default_slots = u64::from(policy.default_group_capacity.unwrap_or(0));
+    let total_group_slots =
+        default_slots
+            .checked_add(static_group_slots_total)
+            .ok_or(AsyncDeploymentViolation {
+                function: FnId::from_index(*roots.first().unwrap_or(&0)),
+                code: "E-ASYNC-RAM-BUDGET",
+                message: "total bounded group slots overflow".into(),
+            })?;
+    let static_groups_bytes =
+        total_group_slots
+            .checked_mul(max_task_frame)
+            .ok_or(AsyncDeploymentViolation {
+                function: FnId::from_index(*roots.first().unwrap_or(&0)),
+                code: "E-ASYNC-RAM-BUDGET",
+                message: "static group RAM upper bound overflow".into(),
+            })?;
+    let sync_stack_reserve_bytes = BASE_SYNC_STACK_RESERVE_BYTES
+        .checked_add(sync_stack_max)
+        .ok_or(AsyncDeploymentViolation {
+            function: FnId::from_index(*roots.first().unwrap_or(&0)),
+            code: "E-ASYNC-RAM-BUDGET",
+            message: "sync stack reserve overflow".into(),
+        })?;
+    let total_ram_upper_bound = root_frames_sum
+        .checked_add(static_groups_bytes)
+        .and_then(|v| v.checked_add(sync_stack_reserve_bytes))
+        .ok_or(AsyncDeploymentViolation {
+            function: FnId::from_index(*roots.first().unwrap_or(&0)),
+            code: "E-ASYNC-RAM-BUDGET",
+            message: "total RAM upper bound overflow".into(),
+        })?;
+
+    if let Some(budget) = policy.ram_budget_bytes
+        && total_ram_upper_bound > budget
+    {
+        return Err(AsyncDeploymentViolation {
+            function: FnId::from_index(*roots.first().unwrap_or(&0)),
+            code: "E-ASYNC-RAM-BUDGET",
+            message: format!(
+                "static RAM upper bound {} bytes exceeds configured budget {} bytes (`spec/async.md §10.4`)",
+                total_ram_upper_bound, budget
+            ),
+        });
+    }
+
+    Ok(AsyncCapacityReport {
+        entries,
+        static_groups_bytes,
+        sync_stack_reserve_bytes,
+        total_ram_upper_bound,
+        ram_budget_bytes: policy.ram_budget_bytes,
+        unverified_chains,
+    })
+}

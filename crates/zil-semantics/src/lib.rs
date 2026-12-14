@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::wildcard_enum_match_arm)]
 
+mod async_deployment;
 mod async_verify;
 mod borrow;
 mod loans;
@@ -16,6 +17,7 @@ pub mod protocol;
 mod state;
 mod transfer;
 
+pub use async_deployment::{AsyncDeploymentViolation, verify_async_deployment};
 pub use async_verify::{
     compute_stackless_suspend_summary, is_stackless_suspend_intrinsic, ty_contains_sync_only,
     verify_stackless_async_contracts,
@@ -308,6 +310,7 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
                     | Callee::Intrinsic(
                         IntrinsicOp::ScopedCallback
                         | IntrinsicOp::GoSpawn
+                        | IntrinsicOp::TaskReserveStart
                         | IntrinsicOp::SelectRace
                         | IntrinsicOp::AsyncBlocking,
                     ) => has_closure_consumer = true,
@@ -1030,6 +1033,11 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
                                 }
                                 Callee::Intrinsic(IntrinsicOp::GoSpawn) => {
                                     if let Some(Operand::Copy(p) | Operand::Move(p)) = args.get(1) {
+                                        let _ = mark_closure_caps(p, &mut mut_param, &mut mut_cap);
+                                    }
+                                }
+                                Callee::Intrinsic(IntrinsicOp::TaskReserveStart) => {
+                                    if let Some(Operand::Copy(p) | Operand::Move(p)) = args.get(2) {
                                         let _ = mark_closure_caps(p, &mut mut_param, &mut mut_cap);
                                     }
                                 }

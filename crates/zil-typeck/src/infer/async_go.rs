@@ -536,6 +536,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 Some((cid, vec![*inner]))
             }
             ExprKind::Lit(_)
+            | ExprKind::TaskTryReserve { .. }
+            | ExprKind::TaskReserveStart { .. }
             | ExprKind::ConstGeneric(_)
             | ExprKind::StaticUtf(_)
             | ExprKind::Local(_)
@@ -965,6 +967,185 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         Expr {
             kind: ExprKind::Select { arms: thir_arms },
             ty,
+            span,
+        }
+    }
+
+    /// Infers `task.try_reserve(f)`, `task_try_reserve(f)`, and `grp.try_reserve(f)`
+    /// (`spec/async.md §4.5`).
+    pub(super) fn infer_try_reserve(
+        &mut self,
+        group: Option<Expr>,
+        arguments: &[ast::Argument],
+        span: Span,
+    ) -> Expr {
+        let [fn_arg] = arguments else {
+            self.error(
+                diag::CALL_ARITY,
+                span,
+                "`try_reserve(f)` expects 1 argument (a function item)",
+            );
+            return self.err_expr(span);
+        };
+        let (fn_expr, explicit_type_args) =
+            if let ast::ExprKind::TypeApply { callee, arguments } = &fn_arg.value.kind {
+                (callee.as_ref(), Some(arguments.as_slice()))
+            } else {
+                (&fn_arg.value, None)
+            };
+        let Some(path) = Self::expr_path(fn_expr).filter(|p| !self.path_is_value(p)) else {
+            self.error(
+                diag::TYPE_MISMATCH,
+                fn_arg.span,
+                "`try_reserve(f)` requires a concrete function item (`spec/async.md §4.5`)",
+            );
+            return self.err_expr(span);
+        };
+        let Some(ItemRef::Fn(fn_ref)) = self.items.lookup_item(self.decl.module, &path) else {
+            self.error(
+                diag::NAME_UNRESOLVED,
+                fn_arg.span,
+                format!(
+                    "`try_reserve` requires a concrete function item, could not resolve `{}`",
+                    path.join(".")
+                ),
+            );
+            return self.err_expr(span);
+        };
+        let f_decl = self.items.func(fn_ref);
+        let generic_count = f_decl.generics.len();
+        let mut type_args = Vec::with_capacity(generic_count);
+        if let Some(explicit) = explicit_type_args {
+            for g in explicit {
+                match g {
+                    ast::GenericArg::Type(t) => type_args.push(self.resolve_written(t)),
+                    ast::GenericArg::Const(e) => type_args.push(self.resolve_const_generic_arg(e)),
+                    ast::GenericArg::Scope(_) => {}
+                    ast::GenericArg::AssociatedBinding(_) => {
+                        self.unsupported("non-type generic arguments", fn_arg.span);
+                        type_args.push(self.types.error());
+                    }
+                }
+            }
+            if type_args.len() != generic_count {
+                self.error(
+                    diag::TYPE_ARGUMENT,
+                    fn_arg.span,
+                    format!(
+                        "function expects {} type argument(s), found {}",
+                        generic_count,
+                        type_args.len()
+                    ),
+                );
+                return self.err_expr(span);
+            }
+        } else {
+            for _ in 0..generic_count {
+                type_args.push(self.types.fresh(VarKind::General));
+            }
+        }
+        let raw_params: Vec<Ty> = f_decl.params.iter().map(|p| p.ty).collect();
+        let raw_result = f_decl.result;
+        let params: Vec<Ty> = raw_params
+            .into_iter()
+            .map(|p| self.types.subst(p, &type_args))
+            .collect();
+        let result = self.types.subst(raw_result, &type_args);
+        if self
+            .items
+            .is_linear(result, &self.decl.generics, self.types)
+        {
+            self.error(
+                diag::TYPE_ARGUMENT,
+                span,
+                "`Task<@s, T>` cannot carry a `Linear` result type (`spec/async.md §4.3`)",
+            );
+            return self.err_expr(span);
+        }
+        let scope_target = self.ensure_default_task_scope(span);
+        let res_ty = self
+            .types
+            .intern(TyData::Opaque(OpaqueKind::AsyncTaskReservation {
+                region: None,
+                target_fn: fn_ref,
+                type_args,
+                params,
+                result,
+            }));
+        let opt_ty = self.types.intern(TyData::Adt {
+            adt: AdtRef(0),
+            args: vec![res_ty],
+            regions: Vec::new(),
+            scope_addrs: Vec::new(),
+        });
+        Expr {
+            kind: ExprKind::TaskTryReserve {
+                scope: scope_target,
+                group: group.map(Box::new),
+            },
+            ty: opt_ty,
+            span,
+        }
+    }
+
+    /// Infers `start(args...)` consuming a one-shot `AsyncTaskReservation`
+    /// (`spec/async.md §4.5.1, §4.5.4`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn infer_reservation_start(
+        &mut self,
+        callee_expr: Expr,
+        region: Option<u32>,
+        target_fn: FnRef,
+        type_args: Vec<Ty>,
+        params: Vec<Ty>,
+        result: Ty,
+        arguments: &[ast::Argument],
+        span: Span,
+    ) -> Expr {
+        if arguments.len() != params.len() {
+            self.error(
+                diag::CALL_ARITY,
+                span,
+                format!(
+                    "reserved task starter expects {} argument(s), found {}",
+                    params.len(),
+                    arguments.len()
+                ),
+            );
+            return self.err_expr(span);
+        }
+        let mut checked_args = Vec::with_capacity(arguments.len());
+        for (a, p) in arguments.iter().zip(&params) {
+            let v = self.infer_expected(&a.value, *p);
+            checked_args.push(self.coerce_arg(v, *p, a.span));
+        }
+        let synth_call = Expr {
+            kind: ExprKind::Call {
+                callee: target_fn,
+                type_args,
+                scope_addrs: Vec::new(),
+                scope_args: Vec::new(),
+                task_scope_args: Vec::new(),
+                args: checked_args,
+            },
+            ty: result,
+            span,
+        };
+        let Some((closure_id, captures)) = self.lift_call_to_go_closure(synth_call, span) else {
+            return self.err_expr(span);
+        };
+        let scope_target = self.ensure_default_task_scope(span);
+        let task_ty = self
+            .types
+            .intern(TyData::Opaque(OpaqueKind::AsyncTask { region, result }));
+        Expr {
+            kind: ExprKind::TaskReserveStart {
+                scope: scope_target,
+                reservation: Box::new(callee_expr),
+                closure: closure_id,
+                captures,
+            },
+            ty: task_ty,
             span,
         }
     }

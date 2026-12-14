@@ -97,6 +97,16 @@ pub enum OpaqueKind {
         region: Option<u32>,
         result: Ty,
     },
+    /// Bounded task launch group `TaskGroup` / `task.Group` (`spec/async.md §4.6`).
+    AsyncTaskGroup,
+    /// One-shot launch reservation returned by `try_reserve(f)` (`spec/async.md §4.5`).
+    AsyncTaskReservation {
+        region: Option<u32>,
+        target_fn: FnRef,
+        type_args: Vec<Ty>,
+        params: Vec<Ty>,
+        result: Ty,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -313,6 +323,8 @@ fn opaque_rank(o: &OpaqueKind) -> u8 {
         OpaqueKind::Vec(_) => 15,
         OpaqueKind::AsyncTaskScope(_) => 16,
         OpaqueKind::AsyncTask { .. } => 17,
+        OpaqueKind::AsyncTaskGroup => 18,
+        OpaqueKind::AsyncTaskReservation { .. } => 19,
     }
 }
 
@@ -885,13 +897,24 @@ impl Types {
             TyData::Opaque(OpaqueKind::ForeignCallback { params, result }) => {
                 params.iter().any(|t| self.occurs(v, *t)) || self.occurs(v, *result)
             }
+            TyData::Opaque(OpaqueKind::AsyncTaskReservation {
+                type_args,
+                params,
+                result,
+                ..
+            }) => {
+                type_args.iter().any(|t| self.occurs(v, *t))
+                    || params.iter().any(|t| self.occurs(v, *t))
+                    || self.occurs(v, *result)
+            }
             TyData::Opaque(
                 OpaqueKind::ForeignHandle
                 | OpaqueKind::CVoid
                 | OpaqueKind::SyncCell(_)
                 | OpaqueKind::ScopeArena(_)
                 | OpaqueKind::PoolKey(_)
-                | OpaqueKind::AsyncTaskScope(_),
+                | OpaqueKind::AsyncTaskScope(_)
+                | OpaqueKind::AsyncTaskGroup,
             ) => false,
             TyData::ErrorUnion { ok, err } => self.occurs(v, *ok) || self.occurs(v, *err),
             TyData::FnPtr { params, result } => {
@@ -1431,12 +1454,37 @@ impl Types {
                 let result = self.zonk(result)?;
                 self.intern(TyData::Opaque(OpaqueKind::AsyncTask { region, result }))
             }
+            TyData::Opaque(OpaqueKind::AsyncTaskReservation {
+                region,
+                target_fn,
+                type_args,
+                params,
+                result,
+            }) => {
+                let type_args = type_args
+                    .iter()
+                    .map(|t| self.zonk(*t))
+                    .collect::<Option<Vec<_>>>()?;
+                let params = params
+                    .iter()
+                    .map(|t| self.zonk(*t))
+                    .collect::<Option<Vec<_>>>()?;
+                let result = self.zonk(result)?;
+                self.intern(TyData::Opaque(OpaqueKind::AsyncTaskReservation {
+                    region,
+                    target_fn,
+                    type_args,
+                    params,
+                    result,
+                }))
+            }
             TyData::Opaque(
                 OpaqueKind::ForeignHandle
                 | OpaqueKind::CVoid
                 | OpaqueKind::SyncCell(_)
                 | OpaqueKind::PoolKey(_)
-                | OpaqueKind::AsyncTaskScope(_),
+                | OpaqueKind::AsyncTaskScope(_)
+                | OpaqueKind::AsyncTaskGroup,
             ) => ty,
             TyData::ErrorUnion { ok, err } => {
                 let ok = self.zonk(ok)?;
@@ -1692,13 +1740,38 @@ impl Types {
                 let result = self.subst_with_self(result, args, self_ty);
                 self.intern(TyData::Opaque(OpaqueKind::AsyncTask { region, result }))
             }
+            TyData::Opaque(OpaqueKind::AsyncTaskReservation {
+                region,
+                target_fn,
+                type_args,
+                params,
+                result,
+            }) => {
+                let type_args = type_args
+                    .iter()
+                    .map(|t| self.subst_with_self(*t, args, self_ty))
+                    .collect();
+                let params = params
+                    .iter()
+                    .map(|t| self.subst_with_self(*t, args, self_ty))
+                    .collect();
+                let result = self.subst_with_self(result, args, self_ty);
+                self.intern(TyData::Opaque(OpaqueKind::AsyncTaskReservation {
+                    region,
+                    target_fn,
+                    type_args,
+                    params,
+                    result,
+                }))
+            }
             TyData::Opaque(
                 OpaqueKind::ForeignHandle
                 | OpaqueKind::CVoid
                 | OpaqueKind::SyncCell(_)
                 | OpaqueKind::ScopeArena(_)
                 | OpaqueKind::PoolKey(_)
-                | OpaqueKind::AsyncTaskScope(_),
+                | OpaqueKind::AsyncTaskScope(_)
+                | OpaqueKind::AsyncTaskGroup,
             ) => ty,
             TyData::ErrorUnion { ok, err } => {
                 let ok = self.subst_with_self(ok, args, self_ty);
@@ -1936,13 +2009,32 @@ impl Types {
                 let result = self.subst(result, args);
                 self.intern(TyData::Opaque(OpaqueKind::AsyncTask { region, result }))
             }
+            TyData::Opaque(OpaqueKind::AsyncTaskReservation {
+                region,
+                target_fn,
+                type_args,
+                params,
+                result,
+            }) => {
+                let type_args = type_args.iter().map(|t| self.subst(*t, args)).collect();
+                let params = params.iter().map(|t| self.subst(*t, args)).collect();
+                let result = self.subst(result, args);
+                self.intern(TyData::Opaque(OpaqueKind::AsyncTaskReservation {
+                    region,
+                    target_fn,
+                    type_args,
+                    params,
+                    result,
+                }))
+            }
             TyData::Opaque(
                 OpaqueKind::ForeignHandle
                 | OpaqueKind::CVoid
                 | OpaqueKind::SyncCell(_)
                 | OpaqueKind::ScopeArena(_)
                 | OpaqueKind::PoolKey(_)
-                | OpaqueKind::AsyncTaskScope(_),
+                | OpaqueKind::AsyncTaskScope(_)
+                | OpaqueKind::AsyncTaskGroup,
             ) => ty,
             TyData::ErrorUnion { ok, err } => {
                 let ok = self.subst(ok, args);
@@ -2168,6 +2260,25 @@ impl Types {
                         region: map_reg(region),
                         result: self.subst_regions(result, region_map),
                     },
+                    OpaqueKind::AsyncTaskReservation {
+                        region,
+                        target_fn,
+                        type_args,
+                        params,
+                        result,
+                    } => OpaqueKind::AsyncTaskReservation {
+                        region: map_reg(region),
+                        target_fn,
+                        type_args: type_args
+                            .iter()
+                            .map(|t| self.subst_regions(*t, region_map))
+                            .collect(),
+                        params: params
+                            .iter()
+                            .map(|t| self.subst_regions(*t, region_map))
+                            .collect(),
+                        result: self.subst_regions(result, region_map),
+                    },
                     OpaqueKind::ForeignCallback { params, result } => OpaqueKind::ForeignCallback {
                         params: params
                             .iter()
@@ -2178,7 +2289,8 @@ impl Types {
                     OpaqueKind::ForeignHandle
                     | OpaqueKind::CVoid
                     | OpaqueKind::SyncCell(_)
-                    | OpaqueKind::ScopeArena(_) => o,
+                    | OpaqueKind::ScopeArena(_)
+                    | OpaqueKind::AsyncTaskGroup => o,
                 };
                 self.intern(TyData::Opaque(o))
             }
@@ -2424,11 +2536,31 @@ impl Types {
                         region,
                         result: self.subst_scope_addrs(result, addr_map),
                     },
+                    OpaqueKind::AsyncTaskReservation {
+                        region,
+                        target_fn,
+                        type_args,
+                        params,
+                        result,
+                    } => OpaqueKind::AsyncTaskReservation {
+                        region,
+                        target_fn,
+                        type_args: type_args
+                            .iter()
+                            .map(|t| self.subst_scope_addrs(*t, addr_map))
+                            .collect(),
+                        params: params
+                            .iter()
+                            .map(|t| self.subst_scope_addrs(*t, addr_map))
+                            .collect(),
+                        result: self.subst_scope_addrs(result, addr_map),
+                    },
                     OpaqueKind::ForeignHandle
                     | OpaqueKind::CVoid
                     | OpaqueKind::SyncCell(_)
                     | OpaqueKind::PoolKey(_)
-                    | OpaqueKind::AsyncTaskScope(_) => o,
+                    | OpaqueKind::AsyncTaskScope(_)
+                    | OpaqueKind::AsyncTaskGroup => o,
                 };
                 self.intern(TyData::Opaque(o))
             }
@@ -2785,13 +2917,24 @@ impl Types {
                 | OpaqueKind::SyncCell(_)
                 | OpaqueKind::ScopeArena(_)
                 | OpaqueKind::PoolKey(_)
-                | OpaqueKind::AsyncTaskScope(_) => false,
+                | OpaqueKind::AsyncTaskScope(_)
+                | OpaqueKind::AsyncTaskGroup => false,
                 OpaqueKind::Mutex(t)
                 | OpaqueKind::MutexGuard(t)
                 | OpaqueKind::Pool(t)
                 | OpaqueKind::Vec(t)
                 | OpaqueKind::Cell(t)
                 | OpaqueKind::AsyncTask { result: t, .. } => self.contains_self_param(*t),
+                OpaqueKind::AsyncTaskReservation {
+                    type_args,
+                    params,
+                    result,
+                    ..
+                } => {
+                    type_args.iter().any(|p| self.contains_self_param(*p))
+                        || params.iter().any(|p| self.contains_self_param(*p))
+                        || self.contains_self_param(*result)
+                }
                 OpaqueKind::ForeignCallback { params, result } => {
                     params.iter().any(|p| self.contains_self_param(*p))
                         || self.contains_self_param(*result)

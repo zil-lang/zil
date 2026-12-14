@@ -779,6 +779,19 @@ impl Finalizer<'_, '_> {
             ExprKind::Closure { captures, .. } | ExprKind::Go { captures, .. } => {
                 captures.iter_mut().for_each(|c| self.expr(c));
             }
+            ExprKind::TaskTryReserve { group, .. } => {
+                if let Some(g) = group {
+                    self.expr(g);
+                }
+            }
+            ExprKind::TaskReserveStart {
+                reservation,
+                captures,
+                ..
+            } => {
+                self.expr(reservation);
+                captures.iter_mut().for_each(|c| self.expr(c));
+            }
             ExprKind::Select { arms } => {
                 for arm in arms.iter_mut() {
                     arm.captures.iter_mut().for_each(|c| self.expr(c));
@@ -914,6 +927,14 @@ pub(super) fn expr_contains_suspend(e: &Expr) -> bool {
         | ExprKind::TaskCancel(_)
         | ExprKind::Select { .. } => true,
         ExprKind::Go { captures, .. } => captures.iter().any(expr_contains_suspend),
+        ExprKind::TaskTryReserve { group, .. } => {
+            group.as_deref().is_some_and(expr_contains_suspend)
+        }
+        ExprKind::TaskReserveStart {
+            reservation,
+            captures,
+            ..
+        } => expr_contains_suspend(reservation) || captures.iter().any(expr_contains_suspend),
         ExprKind::Lit(_)
         | ExprKind::ConstGeneric(_)
         | ExprKind::StaticUtf(_)
@@ -1091,6 +1112,8 @@ pub(super) fn unwrap_local_ref(e: &Expr) -> Option<LocalId> {
         | ExprKind::Go { .. }
         | ExprKind::TaskWait(_)
         | ExprKind::TaskCancel(_)
+        | ExprKind::TaskTryReserve { .. }
+        | ExprKind::TaskReserveStart { .. }
         | ExprKind::Select { .. }
         | ExprKind::SliceBorrow { .. }
         | ExprKind::Len(_)
@@ -1172,6 +1195,8 @@ pub(super) fn unwrap_local_or_borrow_ref(e: &Expr) -> Option<LocalId> {
         | ExprKind::Go { .. }
         | ExprKind::TaskWait(_)
         | ExprKind::TaskCancel(_)
+        | ExprKind::TaskTryReserve { .. }
+        | ExprKind::TaskReserveStart { .. }
         | ExprKind::Select { .. }
         | ExprKind::SliceBorrow { .. }
         | ExprKind::Len(_)
@@ -1253,6 +1278,14 @@ pub(super) fn expr_any(e: &Expr, pred: &mut impl FnMut(&Expr) -> bool) -> bool {
         | ExprKind::Continue
         | ExprKind::Trap => false,
         ExprKind::Go { captures, .. } => captures.iter().any(|c| expr_any(c, pred)),
+        ExprKind::TaskTryReserve { group, .. } => {
+            group.as_deref().is_some_and(|g| expr_any(g, pred))
+        }
+        ExprKind::TaskReserveStart {
+            reservation,
+            captures,
+            ..
+        } => expr_any(reservation, pred) || captures.iter().any(|c| expr_any(c, pred)),
         ExprKind::Select { arms } => arms
             .iter()
             .any(|a| a.captures.iter().any(|c| expr_any(c, pred)) || expr_any(&a.handler, pred)),
@@ -1501,6 +1534,8 @@ pub(super) fn propagate_tainted_locals(
             | ExprKind::Go { .. }
             | ExprKind::TaskWait(_)
             | ExprKind::TaskCancel(_)
+            | ExprKind::TaskTryReserve { .. }
+            | ExprKind::TaskReserveStart { .. }
             | ExprKind::ScopePlace { .. }
             | ExprKind::ScopeTryPlace { .. }
             | ExprKind::PoolNew
@@ -1600,6 +1635,8 @@ pub(super) fn local_is_called(e: &Expr, target: LocalId) -> bool {
         | ExprKind::Go { .. }
         | ExprKind::TaskWait(_)
         | ExprKind::TaskCancel(_)
+        | ExprKind::TaskTryReserve { .. }
+        | ExprKind::TaskReserveStart { .. }
         | ExprKind::Select { .. }
         | ExprKind::SliceBorrow { .. }
         | ExprKind::Len(_)
@@ -1673,6 +1710,8 @@ pub(super) fn unwrap_capture_ref(e: &Expr) -> Option<u32> {
         | ExprKind::Go { .. }
         | ExprKind::TaskWait(_)
         | ExprKind::TaskCancel(_)
+        | ExprKind::TaskTryReserve { .. }
+        | ExprKind::TaskReserveStart { .. }
         | ExprKind::Select { .. }
         | ExprKind::SliceBorrow { .. }
         | ExprKind::Len(_)
@@ -1764,6 +1803,17 @@ pub(super) fn expr_declares_local(e: &Expr, target: LocalId) -> bool {
                 || expr_declares_local(&a.handler, target)
         }),
         ExprKind::Go { captures, .. } => captures.iter().any(|c| expr_declares_local(c, target)),
+        ExprKind::TaskTryReserve { group, .. } => group
+            .as_deref()
+            .is_some_and(|g| expr_declares_local(g, target)),
+        ExprKind::TaskReserveStart {
+            reservation,
+            captures,
+            ..
+        } => {
+            expr_declares_local(reservation, target)
+                || captures.iter().any(|c| expr_declares_local(c, target))
+        }
         ExprKind::TaskScopeNew => false,
         ExprKind::Loop(inner)
         | ExprKind::ScopeMerge { body: inner, .. }
@@ -2051,6 +2101,19 @@ pub(super) fn value_is_consumed(
             ExprKind::Go { captures, .. } => captures
                 .iter()
                 .any(|c| walk(c, aliases, root_local, root_cap)),
+            ExprKind::TaskTryReserve { group, .. } => group
+                .as_deref()
+                .is_some_and(|g| walk(g, aliases, root_local, root_cap)),
+            ExprKind::TaskReserveStart {
+                reservation,
+                captures,
+                ..
+            } => {
+                walk(reservation, aliases, root_local, root_cap)
+                    || captures
+                        .iter()
+                        .any(|c| walk(c, aliases, root_local, root_cap))
+            }
             ExprKind::TaskScopeNew => false,
             ExprKind::Loop(inner)
             | ExprKind::ScopeMerge { body: inner, .. }
@@ -2189,6 +2252,19 @@ pub(super) fn expr_suspends(
         ExprKind::Go { captures, .. } => captures
             .iter()
             .any(|c| expr_suspends(c, items, types, fn_susp, cl_susp)),
+        ExprKind::TaskTryReserve { group, .. } => group
+            .as_deref()
+            .is_some_and(|g| expr_suspends(g, items, types, fn_susp, cl_susp)),
+        ExprKind::TaskReserveStart {
+            reservation,
+            captures,
+            ..
+        } => {
+            expr_suspends(reservation, items, types, fn_susp, cl_susp)
+                || captures
+                    .iter()
+                    .any(|c| expr_suspends(c, items, types, fn_susp, cl_susp))
+        }
         ExprKind::Call { callee, args, .. } => {
             fn_susp.get(callee.0 as usize).copied().unwrap_or(false)
                 || args
@@ -2550,6 +2626,21 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
                     check_defer_expr(a, items, types, fn_susp, cl_susp, diags);
                 }
             }
+            ExprKind::TaskTryReserve { group, .. } => {
+                if let Some(g) = group {
+                    check_defer_expr(g, items, types, fn_susp, cl_susp, diags);
+                }
+            }
+            ExprKind::TaskReserveStart {
+                reservation,
+                captures,
+                ..
+            } => {
+                check_defer_expr(reservation, items, types, fn_susp, cl_susp, diags);
+                for a in captures {
+                    check_defer_expr(a, items, types, fn_susp, cl_susp, diags);
+                }
+            }
             ExprKind::ForClose { close_fn, body, .. } => {
                 if fn_susp.get(close_fn.0 as usize).copied().unwrap_or(false) {
                     diags.push(diag::error(
@@ -2746,6 +2837,8 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
             | ExprKind::Go { .. }
             | ExprKind::TaskWait(_)
             | ExprKind::TaskCancel(_)
+            | ExprKind::TaskTryReserve { .. }
+            | ExprKind::TaskReserveStart { .. }
             | ExprKind::ScopePlace { .. }
             | ExprKind::ScopeTryPlace { .. }
             | ExprKind::PoolNew

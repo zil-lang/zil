@@ -958,6 +958,24 @@ impl<'a> FnEmitter<'a> {
                 );
                 Ok(())
             }
+            TyKind::Opaque(OpaqueTy::AsyncTaskGroup) => {
+                let handle = self.fresh();
+                let _ = writeln!(self.out, "  {handle} = load ptr, ptr {ptr}");
+                let _ = writeln!(
+                    self.out,
+                    "  call void @__zil_async_group_drop(ptr {handle})"
+                );
+                Ok(())
+            }
+            TyKind::Opaque(OpaqueTy::AsyncTaskReservation { .. }) => {
+                let handle = self.fresh();
+                let _ = writeln!(self.out, "  {handle} = load ptr, ptr {ptr}");
+                let _ = writeln!(
+                    self.out,
+                    "  call void @__zil_async_reservation_drop(ptr {handle})"
+                );
+                Ok(())
+            }
             TyKind::BoxDyn { .. } => {
                 self.emit_owned_dyn_drop(ptr);
                 Ok(())

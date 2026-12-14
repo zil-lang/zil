@@ -18,6 +18,8 @@ pub(super) fn ty_is_non_copy(items: &Items, types: &mut crate::ty::Types, ty: Ty
                 | OpaqueKind::MutexGuard(_)
                 | OpaqueKind::AsyncTaskScope(_)
                 | OpaqueKind::AsyncTask { .. }
+                | OpaqueKind::AsyncTaskGroup
+                | OpaqueKind::AsyncTaskReservation { .. }
                 | OpaqueKind::SyncCell(_),
             ) => true,
             TyData::Adt { adt, args, .. } => {
@@ -119,6 +121,8 @@ pub(super) fn capture_place_field(expr: &Expr) -> Option<(u32, Option<u32>)> {
             | ExprKind::Go { .. }
             | ExprKind::TaskWait(_)
             | ExprKind::TaskCancel(_)
+            | ExprKind::TaskTryReserve { .. }
+            | ExprKind::TaskReserveStart { .. }
             | ExprKind::Select { .. }
             | ExprKind::SliceBorrow { .. }
             | ExprKind::Deref(_)
@@ -204,6 +208,8 @@ pub(super) fn direct_capture_assign_target(expr: &Expr) -> Option<(u32, Option<u
             | ExprKind::Go { .. }
             | ExprKind::TaskWait(_)
             | ExprKind::TaskCancel(_)
+            | ExprKind::TaskTryReserve { .. }
+            | ExprKind::TaskReserveStart { .. }
             | ExprKind::Select { .. }
             | ExprKind::SliceBorrow { .. }
             | ExprKind::Deref(_)
@@ -278,6 +284,8 @@ pub(super) fn direct_capture_assign_target(expr: &Expr) -> Option<(u32, Option<u
             | ExprKind::Go { .. }
             | ExprKind::TaskWait(_)
             | ExprKind::TaskCancel(_)
+            | ExprKind::TaskTryReserve { .. }
+            | ExprKind::TaskReserveStart { .. }
             | ExprKind::Select { .. }
             | ExprKind::SliceBorrow { .. }
             | ExprKind::Deref(_)
@@ -348,6 +356,8 @@ pub(super) fn direct_capture_assign_target(expr: &Expr) -> Option<(u32, Option<u
         | ExprKind::Go { .. }
         | ExprKind::TaskWait(_)
         | ExprKind::TaskCancel(_)
+        | ExprKind::TaskTryReserve { .. }
+        | ExprKind::TaskReserveStart { .. }
         | ExprKind::Select { .. }
         | ExprKind::SliceBorrow { .. }
         | ExprKind::Deref(_)
@@ -530,6 +540,8 @@ pub(super) fn analyze_capture_moves(
             | ExprKind::Go { .. }
             | ExprKind::TaskWait(_)
             | ExprKind::TaskCancel(_)
+            | ExprKind::TaskTryReserve { .. }
+            | ExprKind::TaskReserveStart { .. }
             | ExprKind::Select { .. }
             | ExprKind::SliceBorrow { .. }
             | ExprKind::ScopeArenaNew { .. }
@@ -649,7 +661,7 @@ pub(super) fn analyze_capture_moves(
             | ExprKind::CellNew { value: inner }
             | ExprKind::CellGet { cell: inner }
             | ExprKind::Unary { operand: inner, .. }
-            | ExprKind::Convert { operand: inner, .. }
+            | ExprKind::Convert { operand: inner }
             | ExprKind::PtrCast { operand: inner }
             | ExprKind::UnsafeBlock(inner)
             | ExprKind::SyncBlock(inner) => walk_expr(ctx, inner, state, res, break_uninit),
@@ -736,6 +748,25 @@ pub(super) fn analyze_capture_moves(
                     }
                 }
                 false
+            }
+            ExprKind::TaskTryReserve { group, .. } => {
+                if let Some(g) = group {
+                    walk_expr(ctx, g, state, res, break_uninit)
+                } else {
+                    false
+                }
+            }
+            ExprKind::TaskReserveStart {
+                reservation,
+                captures,
+                ..
+            } => {
+                for c in captures {
+                    if walk_expr(ctx, c, state, res, break_uninit.as_deref_mut()) {
+                        return true;
+                    }
+                }
+                walk_expr(ctx, reservation, state, res, break_uninit)
             }
             ExprKind::Select { arms } => {
                 for arm in arms {

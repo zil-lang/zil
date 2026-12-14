@@ -176,6 +176,47 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     span,
                 };
             }
+            let is_task_group = (matches!(&object.kind, ast::ExprKind::Name(n) if n == "TaskGroup")
+                && self.lookup_local("TaskGroup").is_none())
+                || Self::expr_path(object).is_some_and(|p| {
+                    (p == ["task", "Group"] || p == ["std", "task", "Group"])
+                        && !self.path_is_value(&p)
+                });
+            if is_task_group {
+                let [cap_arg] = arguments else {
+                    self.error(
+                        diag::CALL_ARITY,
+                        span,
+                        "`TaskGroup.new(capacity)` expects 1 argument",
+                    );
+                    return self.err_expr(span);
+                };
+                let i64_ty = self.types.intern(TyData::Int(IntTy::I64));
+                let cap = self.infer_expected(&cap_arg.value, i64_ty);
+                let cap = self.coerce_arg(cap, i64_ty, cap_arg.span);
+                let ty = self
+                    .types
+                    .intern(TyData::Opaque(OpaqueKind::AsyncTaskGroup));
+                return Expr {
+                    kind: ExprKind::Intrinsic {
+                        op: IntrinsicOp::TaskGroupNew,
+                        args: vec![cap],
+                    },
+                    ty,
+                    span,
+                };
+            }
+        }
+        // `task.try_reserve(f)` / `std.task.try_reserve(f)` / `task_try_reserve(f)` (`spec/async.md §4.5`)
+        if explicit.is_none()
+            && Self::expr_path(callee).is_some_and(|p| {
+                (p == ["task", "try_reserve"]
+                    || p == ["std", "task", "try_reserve"]
+                    || p == ["task_try_reserve"])
+                    && !self.path_is_value(&p)
+            })
+        {
+            return self.infer_try_reserve(None, arguments, span);
         }
         // Explicit generic enum variant call: `Option::<u8>.None()`, `Option::<u8>.Some(x)`.
         if explicit.is_none()
@@ -1551,6 +1592,64 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     };
                 }
             }
+            if explicit.is_none()
+                && matches!(mname.as_str(), "capacity" | "available" | "try_reserve")
+            {
+                let derefed = self.auto_deref(receiver.clone());
+                let bt = self.types.shallow(derefed.ty);
+                if matches!(
+                    self.types.data(bt),
+                    TyData::Opaque(OpaqueKind::AsyncTaskGroup)
+                ) {
+                    let sh_ty = self.types.intern(TyData::Ref {
+                        region: None,
+                        mutable: false,
+                        pointee: bt,
+                    });
+                    let grp_ref =
+                        if let TyData::Ref { mutable: false, .. } = *self.types.data(rec_ty) {
+                            receiver.clone()
+                        } else {
+                            Expr {
+                                kind: ExprKind::Borrow {
+                                    mutable: false,
+                                    place: Box::new(derefed),
+                                },
+                                ty: sh_ty,
+                                span: object.span,
+                            }
+                        };
+                    match mname.as_str() {
+                        "capacity" | "available" => {
+                            if !arguments.is_empty() {
+                                self.error(
+                                    diag::CALL_ARITY,
+                                    span,
+                                    format!("`TaskGroup.{mname}` takes 0 arguments"),
+                                );
+                                return self.err_expr(span);
+                            }
+                            let op = if mname == "capacity" {
+                                IntrinsicOp::TaskGroupCapacity
+                            } else {
+                                IntrinsicOp::TaskGroupAvailable
+                            };
+                            return Expr {
+                                kind: ExprKind::Intrinsic {
+                                    op,
+                                    args: vec![grp_ref],
+                                },
+                                ty: self.types.intern(TyData::Int(IntTy::I64)),
+                                span,
+                            };
+                        }
+                        "try_reserve" => {
+                            return self.infer_try_reserve(Some(grp_ref), arguments, span);
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            }
             if explicit.is_none() && matches!(mname.as_str(), "get" | "set" | "replace") {
                 let derefed = self.auto_deref(receiver.clone());
                 let bt = self.types.shallow(derefed.ty);
@@ -2843,6 +2942,24 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 ty: result,
                 span,
             }
+        } else if let TyData::Opaque(OpaqueKind::AsyncTaskReservation {
+            region,
+            target_fn,
+            type_args,
+            params,
+            result,
+        }) = self.types.data(ct).clone()
+        {
+            self.infer_reservation_start(
+                callee_expr,
+                region,
+                target_fn,
+                type_args,
+                params,
+                result,
+                arguments,
+                span,
+            )
         } else {
             let callable_sig: Option<(ClosureKind, Vec<Ty>, Ty)> = if let TyData::Closure {
                 kind,

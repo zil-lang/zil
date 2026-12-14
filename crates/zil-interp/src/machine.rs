@@ -267,6 +267,11 @@ fn intrinsic_name(op: IntrinsicOp) -> &'static str {
         IntrinsicOp::AsyncIsCancelled => "intrinsic AsyncIsCancelled",
         IntrinsicOp::TaskIsReady => "intrinsic TaskIsReady",
         IntrinsicOp::AsyncBlocking => "intrinsic AsyncBlocking",
+        IntrinsicOp::TaskGroupNew => "intrinsic TaskGroupNew",
+        IntrinsicOp::TaskGroupCapacity => "intrinsic TaskGroupCapacity",
+        IntrinsicOp::TaskGroupAvailable => "intrinsic TaskGroupAvailable",
+        IntrinsicOp::TaskTryReserve => "intrinsic TaskTryReserve",
+        IntrinsicOp::TaskReserveStart => "intrinsic TaskReserveStart",
     }
 }
 

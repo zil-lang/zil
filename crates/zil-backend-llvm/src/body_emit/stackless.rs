@@ -355,6 +355,7 @@ pub(super) fn emit_stackless_function(
             body: &func.body,
             is_windows: cfg.is_windows,
             is_stackless_frame: true,
+            uses_bounded_async: cfg.uses_bounded_async,
             stackless_suspends: cfg.stackless_suspends,
             closure_to_fn: cfg.closure_to_fn,
             cur_resume_state: None,
@@ -786,6 +787,12 @@ impl<'a> FnEmitter<'a> {
             let _ = writeln!(self.out, "  {rv} = load {dest_llvm}, ptr {rp}");
             let _ = writeln!(self.out, "  store {dest_llvm} {rv}, ptr {d_ptr}");
         }
+        if self.uses_bounded_async {
+            let _ = writeln!(
+                self.out,
+                "  call void @__zil_async_task_release_group(ptr {t})"
+            );
+        }
         let _ = writeln!(self.out, "  br label %bb{}", target.0);
 
         let _ = writeln!(self.out, "__zil_tw_ca_{state_id}:");
@@ -888,10 +895,22 @@ impl<'a> FnEmitter<'a> {
             let _ = writeln!(self.out, "  {rp} = load ptr, ptr {rp_p}");
             let _ = writeln!(self.out, "  {v} = load {lt}, ptr {rp}");
             let _ = writeln!(self.out, "  store {lt} {v}, ptr {d_ptr}");
+            if self.uses_bounded_async {
+                let _ = writeln!(
+                    self.out,
+                    "  call void @__zil_async_task_release_group(ptr {t})"
+                );
+            }
             let _ = writeln!(self.out, "  br label %bb{}", target.0);
 
             let _ = writeln!(self.out, "__zil_tc_none_{state_id}:");
             let _ = writeln!(self.out, "  store {lt} {zero}, ptr {d_ptr}");
+            if self.uses_bounded_async {
+                let _ = writeln!(
+                    self.out,
+                    "  call void @__zil_async_task_release_group(ptr {t})"
+                );
+            }
             let _ = writeln!(self.out, "  br label %bb{}", target.0);
         } else {
             let d_llvm = llvm_storage_ty(self.tys(), d_ty)?;
@@ -926,6 +945,12 @@ impl<'a> FnEmitter<'a> {
                 );
                 let _ = writeln!(self.out, "  store {elem_lt} {v}, ptr {pay1}");
             }
+            if self.uses_bounded_async {
+                let _ = writeln!(
+                    self.out,
+                    "  call void @__zil_async_task_release_group(ptr {t})"
+                );
+            }
             let _ = writeln!(self.out, "  br label %bb{}", target.0);
 
             let _ = writeln!(self.out, "__zil_tc_none_{state_id}:");
@@ -935,6 +960,12 @@ impl<'a> FnEmitter<'a> {
                 "  {tag0} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 0"
             );
             let _ = writeln!(self.out, "  store i32 0, ptr {tag0}");
+            if self.uses_bounded_async {
+                let _ = writeln!(
+                    self.out,
+                    "  call void @__zil_async_task_release_group(ptr {t})"
+                );
+            }
             let _ = writeln!(self.out, "  br label %bb{}", target.0);
         }
         Ok(())

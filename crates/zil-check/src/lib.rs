@@ -16,8 +16,9 @@ mod structural;
 pub use certificate::{CheckBudget, CheckError, CheckErrorKind, check_function};
 pub use fidelity::{FidelityError, check_fidelity};
 pub use scc::{CallScc, SccContractError, call_graph_sccs, validate_scc_contracts};
-pub use zil_semantics::{Violation, ViolationKind};
+pub use zil_semantics::{AsyncDeploymentViolation, Violation, ViolationKind};
 
+use zil_base::{AsyncCapacityReport, AsyncDeploymentPolicy};
 use zil_ir::body::{Certificate, FnId, Module, Sigs};
 
 use crate::contracts::check_contracts;
@@ -35,6 +36,16 @@ impl VerifiedModule {
     pub fn module(&self) -> &Module {
         &self.module
     }
+}
+
+/// Independently verifies `module` against an active `AsyncDeploymentPolicy`
+/// (`spec/async.md §10.3–§10.4`) directly from Body IR without trusting any
+/// solver or frontend certificate.
+pub fn check_async_deployment(
+    module: &Module,
+    policy: &AsyncDeploymentPolicy,
+) -> Result<AsyncCapacityReport, AsyncDeploymentViolation> {
+    zil_semantics::verify_async_deployment(module, policy)
 }
 
 /// Checks `certificate` against `module` and grants admission.

@@ -18,6 +18,7 @@ pub use zil_backend_llvm::{
     CodegenOptions, CodegenSummary, FunctionMerging, NativeBackend, Optimization,
     WindowsLinkOptions,
 };
+pub use zil_base::{AsyncCapacityReport, AsyncDeploymentPolicy, AsyncEntryLayout};
 pub use zil_db::CancellationToken;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -31,7 +32,9 @@ use zil_base::{
     CompileResult, Diagnostic, FileId, Fingerprint, Limits, ModuleId, Phase, ResultCategory,
     SourceUnit, Span, TargetProfile, json_string,
 };
-use zil_check::{CheckBudget, check_fidelity, check_module};
+use zil_check::{
+    CheckBudget, VerifiedModule, check_async_deployment, check_fidelity, check_module,
+};
 use zil_solve::{Budget as SolveBudget, CertCacheKey, solve_module};
 use zil_syntax::parse_with_limits;
 use zil_typeck::{Limits as TypeckLimits, ModuleInput, lower_program};
@@ -185,6 +188,8 @@ pub struct CompileOptions {
     pub build_inputs: Fingerprint,
     pub syntax_lock: Option<SyntaxLock>,
     pub profile: ExecutionProfile,
+    /// Independent bare-metal, no-heap, fallible-capacity, and static RAM upper-bound policy (`spec/async.md §10.3–§10.4`).
+    pub async_policy: AsyncDeploymentPolicy,
 }
 
 impl Default for CompileOptions {
@@ -217,6 +222,7 @@ impl Default for CompileOptions {
             build_inputs: Fingerprint::ZERO,
             syntax_lock: None,
             profile: ExecutionProfile::Native,
+            async_policy: AsyncDeploymentPolicy::default(),
         }
     }
 }
@@ -280,6 +286,7 @@ pub struct CompileReport {
     pub total_typeck_fns: usize,
     pub reused_cert_fns: usize,
     pub source_files: BTreeMap<FileId, String>,
+    pub async_capacity_report: Option<AsyncCapacityReport>,
 }
 
 impl CompileReport {
@@ -301,12 +308,13 @@ impl CompileReport {
             total_typeck_fns: 0,
             reused_cert_fns: 0,
             source_files: BTreeMap::from([(source.file_id, source.path.clone())]),
+            async_capacity_report: None,
         }
     }
 
     pub fn to_json(&self) -> String {
         format!(
-            "{{\"status\":{},\"phase\":{},\"diagnostics\":[{}],\"artifacts\":{{{}}},\"input_fingerprint\":{},\"seconds\":{},\"cache_hit\":{},\"commands\":[{}],\"native_codegen\":{},\"disk_cache\":{},\"query_events\":[{}],\"verification_runs\":{},\"reused_typeck_fns\":{},\"total_typeck_fns\":{},\"reused_cert_fns\":{},\"source_files\":{{{}}}}}",
+            "{{\"status\":{},\"phase\":{},\"diagnostics\":[{}],\"artifacts\":{{{}}},\"input_fingerprint\":{},\"seconds\":{},\"cache_hit\":{},\"commands\":[{}],\"native_codegen\":{},\"disk_cache\":{},\"query_events\":[{}],\"verification_runs\":{},\"reused_typeck_fns\":{},\"total_typeck_fns\":{},\"reused_cert_fns\":{},\"source_files\":{{{}}},\"async_capacity_report\":{}}}",
             json_string(self.status.as_str()),
             json_string(self.phase.as_str()),
             self.diagnostics
@@ -364,7 +372,49 @@ impl CompileReport {
                 ))
                 .collect::<Vec<_>>()
                 .join(","),
+            self.async_capacity_report
+                .as_ref()
+                .map_or_else(|| "null".into(), AsyncCapacityReport::to_json),
         )
+    }
+}
+
+fn apply_async_deployment_check(
+    verified: &VerifiedModule,
+    options: &CompileOptions,
+    report: &mut CompileReport,
+) -> bool {
+    if !options.async_policy.is_active() {
+        return true;
+    }
+    match check_async_deployment(verified.module(), &options.async_policy) {
+        Ok(cap_report) => {
+            if options.async_policy.emit_capacity_report {
+                if let Some(dir) = options.emit_dir.as_deref()
+                    && fs::create_dir_all(dir).is_ok()
+                {
+                    let report_path = dir.join("async-capacity-report.json");
+                    if fs::write(&report_path, cap_report.to_json()).is_ok() {
+                        report
+                            .artifacts
+                            .insert("async_capacity_report".into(), report_path);
+                    }
+                }
+                report.async_capacity_report = Some(cap_report);
+            }
+            true
+        }
+        Err(violation) => {
+            report.phase = Phase::Verify;
+            report.status = ResultCategory::SafeReject;
+            report.diagnostics.push(Diagnostic::error(
+                Phase::Verify,
+                violation.code,
+                None,
+                violation.message,
+            ));
+            false
+        }
     }
 }
 
@@ -535,6 +585,7 @@ impl CompilationSession {
                         FileId(0),
                         path.to_string_lossy().into_owned(),
                     )]),
+                    async_capacity_report: None,
                 };
             }
         };
@@ -1625,6 +1676,11 @@ impl CompilationSession {
         observer(&verify_ev);
         report.query_events.push(verify_ev);
 
+        if !apply_async_deployment_check(&verified, options, &mut report) {
+            report.seconds = start.elapsed().as_secs_f64();
+            return report;
+        }
+
         if options.stop_after <= Stage::Lower {
             report.phase = Phase::Verify;
             report.seconds = start.elapsed().as_secs_f64();
@@ -1988,6 +2044,7 @@ pub fn compile_project(project: &ProjectSources, options: &CompileOptions) -> Co
             total_typeck_fns: 0,
             reused_cert_fns: 0,
             source_files: BTreeMap::new(),
+            async_capacity_report: None,
         };
     };
     let start = Instant::now();
@@ -2011,6 +2068,10 @@ pub fn compile_project(project: &ProjectSources, options: &CompileOptions) -> Co
         Ok(verified) => {
             report.verification_runs = 1;
             report.phase = Phase::Verify;
+            if !apply_async_deployment_check(&verified, options, &mut report) {
+                report.seconds = start.elapsed().as_secs_f64();
+                return report;
+            }
             if options.stop_after >= Stage::Build {
                 let out_path = options.output.clone().unwrap_or_else(|| {
                     PathBuf::from(if options.target.triple.contains("windows") {

@@ -1598,13 +1598,18 @@ pub(super) fn rewrite_loop_continues_with_reset(e: &mut Expr, arena: LocalId, un
             object: a,
             args: xs,
             ..
+        }
+        | ExprKind::TaskReserveStart {
+            reservation: a,
+            captures: xs,
+            ..
         } => {
             rewrite_loop_continues_with_reset(a, arena, unit_ty);
             for x in xs {
                 rewrite_loop_continues_with_reset(x, arena, unit_ty);
             }
         }
-        ExprKind::Return(opt) => {
+        ExprKind::TaskTryReserve { group: opt, .. } | ExprKind::Return(opt) => {
             if let Some(v) = opt {
                 rewrite_loop_continues_with_reset(v, arena, unit_ty);
             }
@@ -1637,6 +1642,12 @@ pub(super) fn contains_break(e: &Expr) -> bool {
                 .iter()
                 .any(|a| a.captures.iter().any(walk) || walk(&a.handler)),
             ExprKind::Go { captures, .. } => captures.iter().any(walk),
+            ExprKind::TaskTryReserve { group, .. } => group.as_deref().is_some_and(walk),
+            ExprKind::TaskReserveStart {
+                reservation,
+                captures,
+                ..
+            } => walk(reservation) || captures.iter().any(walk),
             ExprKind::SliceBorrow {
                 place, start, end, ..
             } => {
