@@ -1,0 +1,2532 @@
+use super::*;
+
+impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
+    pub(super) fn call(
+        &mut self,
+        callee: &ast::Expr,
+        arguments: &[ast::Argument],
+        span: Span,
+    ) -> Expr {
+        if let Some(a) = arguments.iter().find(|a| a.spread) {
+            self.unsupported("spread arguments", a.span);
+            return self.err_expr(span);
+        }
+        let (callee, explicit) =
+            if let ast::ExprKind::TypeApply { callee, arguments } = &callee.kind {
+                (callee.as_ref(), Some(arguments))
+            } else {
+                (callee, None)
+            };
+        // `Pool.new()` / `Pool::<T>.new()`
+        if explicit.is_none()
+            && let ast::ExprKind::Member {
+                object,
+                member: ast::MemberName::Name(mname),
+            } = &callee.kind
+            && mname == "new"
+        {
+            let pool_elem = if matches!(&object.kind, ast::ExprKind::Name(n) if n == "Pool")
+                && self.lookup_local("Pool").is_none()
+            {
+                Some(self.types.fresh(VarKind::General))
+            } else if let ast::ExprKind::TypeApply {
+                callee: host_callee,
+                arguments: host_type_args,
+            } = &object.kind
+                && matches!(&host_callee.kind, ast::ExprKind::Name(n) if n == "Pool")
+                && self.lookup_local("Pool").is_none()
+            {
+                if let [ast::GenericArg::Type(t)] = host_type_args.as_slice() {
+                    Some(self.resolve_written(t))
+                } else {
+                    self.error(
+                        diag::TYPE_ARGUMENT,
+                        object.span,
+                        "`Pool::<T>.new()` requires 1 type argument",
+                    );
+                    return self.err_expr(span);
+                }
+            } else {
+                None
+            };
+            if let Some(elem_ty) = pool_elem {
+                if !arguments.is_empty() {
+                    self.error(diag::CALL_ARITY, span, "`Pool.new()` takes 0 arguments");
+                    return self.err_expr(span);
+                }
+                let ty = self.types.intern(TyData::Opaque(OpaqueKind::Pool(elem_ty)));
+                return Expr {
+                    kind: ExprKind::PoolNew,
+                    ty,
+                    span,
+                };
+            }
+            let cell_elem = if matches!(&object.kind, ast::ExprKind::Name(n) if n == "Cell")
+                && self.lookup_local("Cell").is_none()
+            {
+                Some(self.types.fresh(VarKind::General))
+            } else if let ast::ExprKind::TypeApply {
+                callee: host_callee,
+                arguments: host_type_args,
+            } = &object.kind
+                && matches!(&host_callee.kind, ast::ExprKind::Name(n) if n == "Cell")
+                && self.lookup_local("Cell").is_none()
+            {
+                if let [ast::GenericArg::Type(t)] = host_type_args.as_slice() {
+                    Some(self.resolve_written(t))
+                } else {
+                    self.error(
+                        diag::TYPE_ARGUMENT,
+                        object.span,
+                        "`Cell::<T>.new(v)` requires 1 type argument",
+                    );
+                    return self.err_expr(span);
+                }
+            } else {
+                None
+            };
+            if let Some(elem_ty) = cell_elem {
+                let [v_arg] = arguments else {
+                    self.error(diag::CALL_ARITY, span, "`Cell.new(v)` expects 1 argument");
+                    return self.err_expr(span);
+                };
+                let val = self.infer_expected(&v_arg.value, elem_ty);
+                let val = self.coerce_value(val, elem_ty, v_arg.span);
+                let ty = self.types.intern(TyData::Opaque(OpaqueKind::Cell(elem_ty)));
+                return Expr {
+                    kind: ExprKind::CellNew {
+                        value: Box::new(val),
+                    },
+                    ty,
+                    span,
+                };
+            }
+        }
+        // Explicit generic enum variant call: `Option::<u8>.None()`, `Option::<u8>.Some(x)`.
+        if explicit.is_none()
+            && let ast::ExprKind::Member {
+                object,
+                member: ast::MemberName::Name(variant),
+            } = &callee.kind
+            && let ast::ExprKind::TypeApply {
+                callee: enum_callee,
+                arguments: enum_type_args,
+            } = &object.kind
+            && let Some(enum_path) = Self::expr_path(enum_callee).filter(|p| !self.path_is_value(p))
+            && let Some(adt) = self
+                .items
+                .resolve_adt_of(self.decl.module, &enum_path, self.types)
+            && self.items.adt(adt).kind == AdtKind::Enum
+            && let Some(v_idx) = self.items.adt(adt).variant_named(variant)
+        {
+            let v = &self.items.adt(adt).variants[v_idx as usize];
+            let shape_ok = v.shape == VariantShape::Tuple
+                || (v.shape == VariantShape::Unit && arguments.is_empty());
+            if !shape_ok || v.fields.len() != arguments.len() {
+                self.error(
+                    diag::ENUM_ARITY,
+                    span,
+                    "the arguments do not match the variant's fields",
+                );
+                return self.err_expr(span);
+            }
+            let expected_n = self.items.adt(adt).generics.len();
+            let mut explicit_tys = Vec::new();
+            for g in enum_type_args {
+                match g {
+                    ast::GenericArg::Type(t) => explicit_tys.push(self.resolve_written(t)),
+                    ast::GenericArg::Scope(_) => {}
+                    ast::GenericArg::Const(expr) => {
+                        explicit_tys.push(self.resolve_const_generic_arg(expr));
+                    }
+                    ast::GenericArg::AssociatedBinding(_) => {
+                        self.unsupported("non-type generic arguments", span);
+                        explicit_tys.push(self.types.error());
+                    }
+                }
+            }
+            let args = if explicit_tys.is_empty() {
+                self.fresh_args(adt)
+            } else if explicit_tys.len() != expected_n {
+                self.error(diag::TYPE_ARGUMENT, span, "wrong number of type arguments");
+                self.fresh_args(adt)
+            } else {
+                explicit_tys
+            };
+            let mut fields = Vec::new();
+            for (i, a) in arguments.iter().enumerate() {
+                let value = self.infer(&a.value);
+                let ft = self.field_ty(adt, v_idx, i as u32, &args);
+                let value = self.coerce_value(value, ft, a.span);
+                fields.push(value);
+            }
+            let ty = self.adt_ty(adt, &args);
+            return Expr {
+                kind: ExprKind::Adt {
+                    adt,
+                    variant: v_idx,
+                    args,
+                    fields,
+                },
+                ty,
+                span,
+            };
+        }
+        // Static method call with explicit host generics: `Host::<T>.method::<U>(args...)`.
+        if let ast::ExprKind::Member {
+            object,
+            member: ast::MemberName::Name(mname),
+        } = &callee.kind
+            && let ast::ExprKind::TypeApply {
+                callee: host_callee,
+                arguments: host_type_args,
+            } = &object.kind
+            && let Some(host_path) = Self::expr_path(host_callee).filter(|p| !self.path_is_value(p))
+            && let Some(adt) = self
+                .items
+                .resolve_adt_of(self.decl.module, &host_path, self.types)
+        {
+            if let Some(method) = self.items.adt(adt).method_named(mname).cloned() {
+                if !method.public && self.decl.module != self.items.adt(adt).module {
+                    self.error(
+                        "E-VISIBILITY",
+                        span,
+                        format!(
+                            "method `{mname}` on `{}` is private",
+                            self.items.adt(adt).name
+                        ),
+                    );
+                    return self.err_expr(span);
+                }
+                let Some(mut full_args) = self.resolve_explicit_type_args(
+                    Some(host_type_args.as_slice()),
+                    method.host_generic_count,
+                    object.span,
+                ) else {
+                    return self.err_expr(span);
+                };
+                let method_n = self
+                    .items
+                    .func(method.fn_ref)
+                    .generics
+                    .len()
+                    .saturating_sub(method.host_generic_count);
+                let Some(method_args) =
+                    self.resolve_explicit_type_args(explicit.map(Vec::as_slice), method_n, span)
+                else {
+                    return self.err_expr(span);
+                };
+                full_args.extend(method_args);
+                return self.direct_call_with_args(method.fn_ref, full_args, None, arguments, span);
+            }
+            let expected_host_n = self.items.adt(adt).generics.len();
+            if let Some(host_args) = self.resolve_explicit_type_args(
+                Some(host_type_args.as_slice()),
+                expected_host_n,
+                object.span,
+            ) {
+                let host_adt_ty = self.adt_ty(adt, &host_args);
+                let host_ty = if self.items.adt(adt).kind == AdtKind::Resource {
+                    self.types.intern(TyData::Desc(host_adt_ty))
+                } else {
+                    host_adt_ty
+                };
+                if let Some((method, impl_args)) =
+                    self.items.inherent_impls.iter().find_map(|imp| {
+                        let impl_args = self.items.match_inherent_impl(imp, host_ty, self.types)?;
+                        imp.methods
+                            .iter()
+                            .find(|m| m.name == *mname)
+                            .cloned()
+                            .map(|m| (m, impl_args))
+                    })
+                {
+                    if !method.public && self.decl.module != method.module {
+                        self.error(
+                            "E-VISIBILITY",
+                            span,
+                            format!(
+                                "method `{mname}` on `{}` is private",
+                                self.items.adt(adt).name
+                            ),
+                        );
+                        return self.err_expr(span);
+                    }
+                    let method_n = self
+                        .items
+                        .func(method.fn_ref)
+                        .generics
+                        .len()
+                        .saturating_sub(method.impl_generic_count);
+                    let Some(method_args) = self.resolve_explicit_type_args(
+                        explicit.map(Vec::as_slice),
+                        method_n,
+                        span,
+                    ) else {
+                        return self.err_expr(span);
+                    };
+                    let mut full_args = impl_args;
+                    full_args.extend(method_args);
+                    return self.direct_call_with_args(
+                        method.fn_ref,
+                        full_args,
+                        None,
+                        arguments,
+                        span,
+                    );
+                }
+                if explicit.is_none()
+                    && let Some((tr_ref, tr_args, m_params, m_result)) =
+                        self.items.trait_impls.iter().find_map(|imp| {
+                            let impl_args = self.items.match_impl(imp, host_ty, self.types)?;
+                            let tr = self.items.trait_decl(imp.trait_ref);
+                            tr.methods.iter().find(|m| m.name == *mname).map(|m| {
+                                let resolved_targs: Vec<Ty> = imp
+                                    .trait_args
+                                    .iter()
+                                    .map(|t| self.types.subst(*t, &impl_args))
+                                    .collect();
+                                (imp.trait_ref, resolved_targs, m.params.clone(), m.result)
+                            })
+                        })
+                {
+                    if arguments.len() != m_params.len() {
+                        self.error(
+                            diag::CALL_ARITY,
+                            span,
+                            format!(
+                                "`{}.{mname}` expects {} argument(s), found {}",
+                                host_path.join("."),
+                                m_params.len(),
+                                arguments.len()
+                            ),
+                        );
+                        return self.err_expr(span);
+                    }
+                    let mut args = Vec::with_capacity(arguments.len());
+                    for (a, pt) in arguments.iter().zip(&m_params) {
+                        let expected = self.types.subst_with_self(*pt, &tr_args, host_ty);
+                        let expected = self.items.normalize_ty(expected, self.types);
+                        let v = self.infer(&a.value);
+                        args.push(self.coerce_arg(v, expected, a.span));
+                    }
+                    let ret = self.types.subst_with_self(m_result, &tr_args, host_ty);
+                    let ret = self.items.normalize_ty(ret, self.types);
+                    return Expr {
+                        kind: ExprKind::TraitCall {
+                            trait_ref: tr_ref,
+                            trait_args: tr_args,
+                            method_args: Vec::new(),
+                            self_ty: host_ty,
+                            method: mname.clone(),
+                            args,
+                        },
+                        ty: ret,
+                        span,
+                    };
+                }
+            }
+        }
+        if let Some(path) = Self::expr_path(callee).filter(|p| !self.path_is_value(p)) {
+            if let [name] = path.as_slice()
+                && scalar_type(name).is_some()
+                && explicit.is_none()
+            {
+                let target = self
+                    .types
+                    .intern(scalar_type(name).unwrap_or(TyData::Error));
+                let [arg] = arguments else {
+                    self.error(diag::CALL_ARITY, span, "a conversion takes one argument");
+                    return self.err_expr(span);
+                };
+                let operand = self.infer(&arg.value);
+                return Expr {
+                    kind: ExprKind::Convert {
+                        operand: Box::new(operand),
+                    },
+                    ty: target,
+                    span,
+                };
+            }
+            if let Some(item) = self.items.lookup_item(self.decl.module, &path) {
+                match item {
+                    ItemRef::Fn(f) => {
+                        return self.direct_call(f, explicit.map(Vec::as_slice), arguments, span);
+                    }
+                    ItemRef::Foreign(f) => {
+                        if explicit.is_some() {
+                            self.error(
+                                diag::TYPE_ARGUMENT,
+                                span,
+                                "extern \"C\" functions take no type arguments",
+                            );
+                        }
+                        return self.foreign_call(f, arguments, span);
+                    }
+                    ItemRef::Const(_) => {
+                        self.error(
+                            diag::ENUM_VARIANT,
+                            span,
+                            "a constant cannot be called directly",
+                        );
+                        return self.err_expr(span);
+                    }
+                    ItemRef::Adt(_) | ItemRef::Trait(_) | ItemRef::TypeAlias(_, _) => {
+                        self.error(diag::ENUM_VARIANT, span, "a type cannot be called directly");
+                        return self.err_expr(span);
+                    }
+                }
+            }
+            if path.len() >= 2 && explicit.is_none() {
+                let (enum_path, variant) = (&path[..path.len() - 1], &path[path.len() - 1]);
+                let resolved_enum = if enum_path == ["Self"]
+                    && let Some(self_ty) = self.decl.self_ty
+                    && let TyData::Adt { adt, .. } = *self.types.data(self.types.shallow(self_ty))
+                    && self.items.adt(adt).kind == AdtKind::Enum
+                {
+                    Some(adt)
+                } else {
+                    self.items
+                        .resolve_adt_of(self.decl.module, enum_path, self.types)
+                        .filter(|&adt| self.items.adt(adt).kind == AdtKind::Enum)
+                };
+                if let Some(adt) = resolved_enum
+                    && let Some(v_idx) = self.items.adt(adt).variant_named(variant)
+                {
+                    let v = &self.items.adt(adt).variants[v_idx as usize];
+                    let shape_ok = v.shape == VariantShape::Tuple
+                        || (v.shape == VariantShape::Unit && arguments.is_empty());
+                    if !shape_ok || v.fields.len() != arguments.len() {
+                        self.error(
+                            diag::ENUM_ARITY,
+                            span,
+                            "the arguments do not match the variant's fields",
+                        );
+                        return self.err_expr(span);
+                    }
+                    let args = self.fresh_args(adt);
+                    let mut fields = Vec::new();
+                    for (i, a) in arguments.iter().enumerate() {
+                        let value = self.infer(&a.value);
+                        let ft = self.field_ty(adt, v_idx, i as u32, &args);
+                        let value = self.coerce_value(value, ft, a.span);
+                        fields.push(value);
+                    }
+                    let ty = self.adt_ty(adt, &args);
+                    return Expr {
+                        kind: ExprKind::Adt {
+                            adt,
+                            variant: v_idx,
+                            args,
+                            fields,
+                        },
+                        ty,
+                        span,
+                    };
+                }
+            }
+            if path.len() >= 2 {
+                let (host_path, mname) = (&path[..path.len() - 1], &path[path.len() - 1]);
+                let resolved_host = if host_path == ["Self"]
+                    && let Some(self_ty) = self.decl.self_ty
+                    && let TyData::Adt { adt, args, .. } =
+                        self.types.data(self.types.shallow(self_ty)).clone()
+                {
+                    Some((adt, Some(args)))
+                } else {
+                    self.items
+                        .resolve_adt_of(self.decl.module, host_path, self.types)
+                        .map(|adt| (adt, None))
+                };
+                if let Some((adt, self_args)) = resolved_host
+                    && let Some(method) = self.items.adt(adt).method_named(mname).cloned()
+                {
+                    if !method.public && self.decl.module != self.items.adt(adt).module {
+                        self.error(
+                            "E-VISIBILITY",
+                            span,
+                            format!(
+                                "method `{mname}` on `{}` is private",
+                                self.items.adt(adt).name
+                            ),
+                        );
+                        return self.err_expr(span);
+                    }
+                    let mut full_args = match self_args {
+                        Some(args) => args,
+                        None => (0..method.host_generic_count)
+                            .map(|_| self.types.fresh(VarKind::General))
+                            .collect(),
+                    };
+                    let method_n = self
+                        .items
+                        .func(method.fn_ref)
+                        .generics
+                        .len()
+                        .saturating_sub(method.host_generic_count);
+                    let Some(method_args) = self.resolve_explicit_type_args(
+                        explicit.map(Vec::as_slice),
+                        method_n,
+                        span,
+                    ) else {
+                        return self.err_expr(span);
+                    };
+                    full_args.extend(method_args);
+                    return self.direct_call_with_args(
+                        method.fn_ref,
+                        full_args,
+                        None,
+                        arguments,
+                        span,
+                    );
+                }
+                // Static inherent impl method call: `Type.fn(...)`, `Self.fn(...)`, `i64.fn(...)`.
+                let exact_host_ty: Option<Ty> = if host_path == ["Self"] {
+                    self.decl.self_ty.map(|t| self.types.shallow(t))
+                } else if let [scalar_name] = host_path
+                    && let Some(scalar) = scalar_type(scalar_name)
+                {
+                    Some(self.types.intern(scalar))
+                } else if let Some(ItemRef::TypeAlias(ta_mod, ta_idx)) =
+                    self.items.lookup_item(self.decl.module, host_path)
+                {
+                    Some(self.items.modules[ta_mod.0 as usize].type_aliases[ta_idx as usize].1)
+                } else {
+                    None
+                };
+                let bare_host_adt = if exact_host_ty.is_none() {
+                    self.items
+                        .resolve_adt_of(self.decl.module, host_path, self.types)
+                } else {
+                    None
+                };
+                let found_inherent = if let Some(host_ty) = exact_host_ty {
+                    self.items.inherent_impls.iter().find_map(|imp| {
+                        let impl_args = self.items.match_inherent_impl(imp, host_ty, self.types)?;
+                        imp.methods
+                            .iter()
+                            .find(|m| m.name == *mname)
+                            .cloned()
+                            .map(|m| (m, impl_args))
+                    })
+                } else if let Some(adt) = bare_host_adt {
+                    self.items.inherent_impls.iter().find_map(|imp| {
+                        let target_matches = match *self.types.data(imp.target) {
+                            TyData::Adt { adt: imp_adt, .. } => imp_adt == adt,
+                            TyData::Desc(inner) => matches!(
+                                *self.types.data(inner),
+                                TyData::Adt { adt: imp_adt, .. } if imp_adt == adt
+                            ),
+                            TyData::Unit
+                            | TyData::Type
+                            | TyData::ConstParam(_)
+                            | TyData::ConstU32(_)
+                            | TyData::Bool
+                            | TyData::Never
+                            | TyData::Int(_)
+                            | TyData::Float(_)
+                            | TyData::Tuple(_)
+                            | TyData::Array { .. }
+                            | TyData::ArrayConst { .. }
+                            | TyData::Slice(_)
+                            | TyData::Ref { .. }
+                            | TyData::RawPtr { .. }
+                            | TyData::ScopePtr { .. }
+                            | TyData::Managed(_)
+                            | TyData::Opaque(_)
+                            | TyData::ErrorUnion { .. }
+                            | TyData::FnPtr { .. }
+                            | TyData::Closure { .. }
+                            | TyData::ImplCallable { .. }
+                            | TyData::Dyn { .. }
+                            | TyData::OwnedDyn { .. }
+                            | TyData::Param(_)
+                            | TyData::SelfParam
+                            | TyData::Assoc { .. }
+                            | TyData::Var(_)
+                            | TyData::Union(_)
+                            | TyData::Error => false,
+                        };
+                        if !target_matches {
+                            return None;
+                        }
+                        let m = imp.methods.iter().find(|m| m.name == *mname)?.clone();
+                        let impl_args = (0..imp.generics.len())
+                            .map(|_| self.types.fresh(VarKind::General))
+                            .collect();
+                        Some((m, impl_args))
+                    })
+                } else {
+                    None
+                };
+                if let Some((method, impl_args)) = found_inherent {
+                    if !method.public && self.decl.module != method.module {
+                        self.error(
+                            "E-VISIBILITY",
+                            span,
+                            format!("method `{mname}` on `{}` is private", host_path.join(".")),
+                        );
+                        return self.err_expr(span);
+                    }
+                    let method_n = self
+                        .items
+                        .func(method.fn_ref)
+                        .generics
+                        .len()
+                        .saturating_sub(method.impl_generic_count);
+                    let Some(method_args) = self.resolve_explicit_type_args(
+                        explicit.map(Vec::as_slice),
+                        method_n,
+                        span,
+                    ) else {
+                        return self.err_expr(span);
+                    };
+                    let mut full_args = impl_args;
+                    full_args.extend(method_args);
+                    return self.direct_call_with_args(
+                        method.fn_ref,
+                        full_args,
+                        None,
+                        arguments,
+                        span,
+                    );
+                }
+                // Static trait impl method call on concrete types, Self, primitives, or bare ADTs.
+                if explicit.is_none() {
+                    let found_static_trait = if let Some(host_ty) = exact_host_ty {
+                        self.items.trait_impls.iter().find_map(|imp| {
+                            let impl_args = self.items.match_impl(imp, host_ty, self.types)?;
+                            let tr = self.items.trait_decl(imp.trait_ref);
+                            tr.methods.iter().find(|m| m.name == *mname).map(|m| {
+                                let resolved_targs: Vec<Ty> = imp
+                                    .trait_args
+                                    .iter()
+                                    .map(|t| self.types.subst(*t, &impl_args))
+                                    .collect();
+                                (
+                                    imp.trait_ref,
+                                    resolved_targs,
+                                    host_ty,
+                                    m.params.clone(),
+                                    m.result,
+                                )
+                            })
+                        })
+                    } else if let Some(adt) = bare_host_adt {
+                        self.items.trait_impls.iter().find_map(|imp| {
+                            let target_matches = match *self.types.data(imp.target) {
+                                TyData::Adt { adt: imp_adt, .. } => imp_adt == adt,
+                                TyData::Desc(inner) => matches!(
+                                    *self.types.data(inner),
+                                    TyData::Adt { adt: imp_adt, .. } if imp_adt == adt
+                                ),
+                                TyData::Unit
+                                | TyData::Type
+                                | TyData::ConstParam(_)
+                                | TyData::ConstU32(_)
+                                | TyData::Bool
+                                | TyData::Never
+                                | TyData::Int(_)
+                                | TyData::Float(_)
+                                | TyData::Tuple(_)
+                                | TyData::Array { .. }
+                                | TyData::ArrayConst { .. }
+                                | TyData::Slice(_)
+                                | TyData::Ref { .. }
+                                | TyData::RawPtr { .. }
+                                | TyData::ScopePtr { .. }
+                                | TyData::Managed(_)
+                                | TyData::Opaque(_)
+                                | TyData::ErrorUnion { .. }
+                                | TyData::FnPtr { .. }
+                                | TyData::Closure { .. }
+                                | TyData::ImplCallable { .. }
+                                | TyData::Dyn { .. }
+                                | TyData::OwnedDyn { .. }
+                                | TyData::Param(_)
+                                | TyData::SelfParam
+                                | TyData::Assoc { .. }
+                                | TyData::Var(_)
+                                | TyData::Union(_)
+                                | TyData::Error => false,
+                            };
+                            if !target_matches {
+                                return None;
+                            }
+                            let tr = self.items.trait_decl(imp.trait_ref);
+                            tr.methods.iter().find(|m| m.name == *mname).map(|m| {
+                                let impl_args: Vec<Ty> = (0..imp.generics.len())
+                                    .map(|_| self.types.fresh(VarKind::General))
+                                    .collect();
+                                let self_ty = self.types.subst(imp.target, &impl_args);
+                                let resolved_targs: Vec<Ty> = imp
+                                    .trait_args
+                                    .iter()
+                                    .map(|t| self.types.subst(*t, &impl_args))
+                                    .collect();
+                                (
+                                    imp.trait_ref,
+                                    resolved_targs,
+                                    self_ty,
+                                    m.params.clone(),
+                                    m.result,
+                                )
+                            })
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some((tr_ref, tr_args, self_ty, m_params, m_result)) = found_static_trait
+                    {
+                        if arguments.len() != m_params.len() {
+                            self.error(
+                                diag::CALL_ARITY,
+                                span,
+                                format!(
+                                    "`{}.{mname}` expects {} argument(s), found {}",
+                                    host_path.join("."),
+                                    m_params.len(),
+                                    arguments.len()
+                                ),
+                            );
+                            return self.err_expr(span);
+                        }
+                        let mut args = Vec::with_capacity(arguments.len());
+                        for (a, pt) in arguments.iter().zip(&m_params) {
+                            let expected = self.types.subst_with_self(*pt, &tr_args, self_ty);
+                            let expected = self.items.normalize_ty(expected, self.types);
+                            let v = self.infer(&a.value);
+                            args.push(self.coerce_arg(v, expected, a.span));
+                        }
+                        let ret = self.types.subst_with_self(m_result, &tr_args, self_ty);
+                        let ret = self.items.normalize_ty(ret, self.types);
+                        return Expr {
+                            kind: ExprKind::TraitCall {
+                                trait_ref: tr_ref,
+                                trait_args: tr_args,
+                                method_args: Vec::new(),
+                                self_ty,
+                                method: mname.clone(),
+                                args,
+                            },
+                            ty: ret,
+                            span,
+                        };
+                    }
+                }
+            }
+            if let [param_name, method_name] = path.as_slice()
+                && let Some(param_idx) = self.generic_names.iter().rposition(|g| g == param_name)
+            {
+                let bounds = self.decl.generics[param_idx].traits.clone();
+                let self_ty = self.types.intern(TyData::Param(param_idx as u32));
+                for bound in &bounds {
+                    let closure = self
+                        .items
+                        .supertrait_closure(bound, Some(self_ty), self.types);
+                    for entailed in closure {
+                        let tr = self.items.trait_decl(entailed.trait_ref);
+                        if let Some(m) = tr.methods.iter().find(|m| m.name == *method_name) {
+                            if arguments.len() != m.params.len() {
+                                self.error(
+                                    diag::CALL_ARITY,
+                                    span,
+                                    format!(
+                                        "`{param_name}.{method_name}` expects {} argument(s), found {}",
+                                        m.params.len(),
+                                        arguments.len()
+                                    ),
+                                );
+                                return self.err_expr(span);
+                            }
+                            let m_generics_len = m.generics.len();
+                            let m_params = m.params.clone();
+                            let m_result = m.result;
+                            let Some(method_args) = self.resolve_explicit_type_args(
+                                explicit.map(Vec::as_slice),
+                                m_generics_len,
+                                span,
+                            ) else {
+                                return self.err_expr(span);
+                            };
+                            let mut full_subst = entailed.trait_args.clone();
+                            full_subst.extend(method_args.iter().copied());
+                            let mut args = Vec::with_capacity(arguments.len());
+                            for (a, pt) in arguments.iter().zip(&m_params) {
+                                let expected =
+                                    self.types.subst_with_self(*pt, &full_subst, self_ty);
+                                let expected = self.normalize(expected);
+                                let v = self.infer(&a.value);
+                                args.push(self.coerce_arg(v, expected, a.span));
+                            }
+                            let ret = self.types.subst_with_self(m_result, &full_subst, self_ty);
+                            let ret = self.normalize(ret);
+                            return Expr {
+                                kind: ExprKind::TraitCall {
+                                    trait_ref: entailed.trait_ref,
+                                    trait_args: entailed.trait_args,
+                                    method_args,
+                                    self_ty,
+                                    method: method_name.clone(),
+                                    args,
+                                },
+                                ty: ret,
+                                span,
+                            };
+                        }
+                    }
+                }
+            }
+            if let [name] = path.as_slice()
+                && let Some(expr) =
+                    self.builtin_call(name, explicit.map(Vec::as_slice), arguments, span)
+            {
+                return expr;
+            }
+            self.error(
+                diag::NAME_UNRESOLVED,
+                span,
+                format!("unknown function `{}`", path.join(".")),
+            );
+            return self.err_expr(span);
+        }
+
+        // Built-in `.len()`, inherent inline methods, and trait/dyn calls (`receiver.method(args...)`).
+        let mut fallback_callee: Option<Expr> = None;
+        if let ast::ExprKind::Member {
+            object,
+            member: ast::MemberName::Name(mname),
+        } = &callee.kind
+        {
+            let receiver = self.infer(object);
+            let rec_ty = self.types.shallow(receiver.ty);
+            if matches!(
+                mname.as_str(),
+                "addr" | "add" | "cast" | "cast_mut" | "cast_const"
+            ) {
+                let derefed = self.auto_deref(receiver.clone());
+                let bt = self.types.shallow(derefed.ty);
+                if let TyData::RawPtr { write, pointee } = self.types.data(bt).clone() {
+                    match mname.as_str() {
+                        "addr" => {
+                            if explicit.is_some() || !arguments.is_empty() {
+                                self.error(
+                                    diag::CALL_ARITY,
+                                    span,
+                                    "raw pointer `.addr()` takes 0 arguments",
+                                );
+                                return self.err_expr(span);
+                            }
+                            let usize_ty = self.types.int(IntTy::Usize);
+                            return Expr {
+                                kind: ExprKind::PtrCast {
+                                    operand: Box::new(derefed),
+                                },
+                                ty: usize_ty,
+                                span,
+                            };
+                        }
+                        "add" => {
+                            if explicit.is_some() || arguments.len() != 1 {
+                                self.error(
+                                    diag::CALL_ARITY,
+                                    span,
+                                    "raw pointer `.add(n)` takes 1 argument",
+                                );
+                                return self.err_expr(span);
+                            }
+                            if self.in_unsafe == 0 {
+                                self.error(
+                                    "E-UNSAFE-REQUIRED",
+                                    span,
+                                    "raw pointer arithmetic `.add()` requires an `unsafe` block",
+                                );
+                            }
+                            if matches!(
+                                self.types.data(self.types.shallow(pointee)),
+                                TyData::Opaque(OpaqueKind::CVoid)
+                            ) {
+                                self.error(
+                                    diag::OPERATOR_TYPE,
+                                    span,
+                                    "cannot perform pointer arithmetic on a `c_void` raw pointer",
+                                );
+                                return self.err_expr(span);
+                            }
+                            let usize_ty = self.types.int(IntTy::Usize);
+                            let count = self.infer_expected(&arguments[0].value, usize_ty);
+                            let count = self.coerce_value(count, usize_ty, arguments[0].span);
+                            return Expr {
+                                kind: ExprKind::PtrAdd {
+                                    ptr: Box::new(derefed),
+                                    count: Box::new(count),
+                                },
+                                ty: bt,
+                                span,
+                            };
+                        }
+                        "cast_const" => {
+                            if explicit.is_some() || !arguments.is_empty() {
+                                self.error(
+                                    diag::CALL_ARITY,
+                                    span,
+                                    "raw pointer `.cast_const()` takes 0 arguments",
+                                );
+                                return self.err_expr(span);
+                            }
+                            let dst = self.types.intern(TyData::RawPtr {
+                                write: false,
+                                pointee,
+                            });
+                            return Expr {
+                                kind: ExprKind::PtrCast {
+                                    operand: Box::new(derefed),
+                                },
+                                ty: dst,
+                                span,
+                            };
+                        }
+                        "cast_mut" => {
+                            if explicit.is_some() || !arguments.is_empty() {
+                                self.error(
+                                    diag::CALL_ARITY,
+                                    span,
+                                    "raw pointer `.cast_mut()` takes 0 arguments",
+                                );
+                                return self.err_expr(span);
+                            }
+                            if !write && self.in_unsafe == 0 {
+                                self.error(
+                                    "E-UNSAFE-REQUIRED",
+                                    span,
+                                    "casting a read-only raw pointer to writable requires an `unsafe` block",
+                                );
+                            }
+                            let dst = self.types.intern(TyData::RawPtr {
+                                write: true,
+                                pointee,
+                            });
+                            return Expr {
+                                kind: ExprKind::PtrCast {
+                                    operand: Box::new(derefed),
+                                },
+                                ty: dst,
+                                span,
+                            };
+                        }
+                        "cast" => {
+                            if !arguments.is_empty() {
+                                self.error(
+                                    diag::CALL_ARITY,
+                                    span,
+                                    "raw pointer `.cast::<U>()` takes 0 arguments",
+                                );
+                                return self.err_expr(span);
+                            }
+                            let Some([ast::GenericArg::Type(t)]) = explicit.map(Vec::as_slice)
+                            else {
+                                self.error(
+                                    diag::TYPE_ARGUMENT,
+                                    span,
+                                    "raw pointer `.cast::<U>()` requires 1 type argument",
+                                );
+                                return self.err_expr(span);
+                            };
+                            let target_pt = if let ast::TypeKind::Named { path, args } = &t.kind
+                                && path.as_slice() == ["c_void"]
+                                && args.is_empty()
+                            {
+                                self.types.intern(TyData::Opaque(OpaqueKind::CVoid))
+                            } else {
+                                self.resolve_written(t)
+                            };
+                            let target_void = matches!(
+                                self.types.data(self.types.shallow(target_pt)),
+                                TyData::Opaque(OpaqueKind::CVoid)
+                            );
+                            let same_pt =
+                                self.types.shallow(target_pt) == self.types.shallow(pointee);
+                            if !target_void && !same_pt && self.in_unsafe == 0 {
+                                self.error(
+                                    "E-UNSAFE-REQUIRED",
+                                    span,
+                                    "raw pointer `.cast::<U>()` requires an `unsafe` block",
+                                );
+                            }
+                            let dst = self.types.intern(TyData::RawPtr {
+                                write,
+                                pointee: target_pt,
+                            });
+                            return Expr {
+                                kind: ExprKind::PtrCast {
+                                    operand: Box::new(derefed),
+                                },
+                                ty: dst,
+                                span,
+                            };
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            // `Pool<T>` methods: `put`, `get`, `get_mut`, `remove`, `len`.
+            if explicit.is_none()
+                && matches!(mname.as_str(), "put" | "get" | "get_mut" | "remove" | "len")
+            {
+                let derefed = self.auto_deref(receiver.clone());
+                let bt = self.types.shallow(derefed.ty);
+                if let TyData::Opaque(OpaqueKind::Pool(elem_ty)) = *self.types.data(bt) {
+                    let needs_mut = matches!(mname.as_str(), "put" | "get_mut" | "remove");
+                    let pool_ref = if let TyData::Ref {
+                        mutable: rec_mut, ..
+                    } = *self.types.data(rec_ty)
+                    {
+                        if needs_mut && !rec_mut {
+                            self.error(
+                                diag::ASSIGN_IMMUTABLE,
+                                span,
+                                format!("`Pool.{mname}` requires an exclusive reference `~`"),
+                            );
+                        }
+                        if !needs_mut && rec_mut {
+                            let sh_ty = self.types.intern(TyData::Ref {
+                                region: None,
+                                mutable: false,
+                                pointee: bt,
+                            });
+                            Expr {
+                                kind: ExprKind::Borrow {
+                                    mutable: false,
+                                    place: Box::new(derefed),
+                                },
+                                ty: sh_ty,
+                                span: object.span,
+                            }
+                        } else {
+                            receiver.clone()
+                        }
+                    } else {
+                        if needs_mut {
+                            self.check_mutable_place(&receiver, "mutated");
+                        }
+                        let ref_ty = self.types.intern(TyData::Ref {
+                            region: None,
+                            mutable: needs_mut,
+                            pointee: bt,
+                        });
+                        Expr {
+                            kind: ExprKind::Borrow {
+                                mutable: needs_mut,
+                                place: Box::new(receiver.clone()),
+                            },
+                            ty: ref_ty,
+                            span: object.span,
+                        }
+                    };
+                    let key_ty = self.types.intern(TyData::Opaque(OpaqueKind::PoolKey(None)));
+                    match mname.as_str() {
+                        "put" => {
+                            let [v_arg] = arguments else {
+                                self.error(diag::CALL_ARITY, span, "`Pool.put` expects 1 argument");
+                                return self.err_expr(span);
+                            };
+                            let val = self.infer_expected(&v_arg.value, elem_ty);
+                            let val = self.coerce_value(val, elem_ty, v_arg.span);
+                            return Expr {
+                                kind: ExprKind::PoolPut {
+                                    pool: Box::new(pool_ref),
+                                    value: Box::new(val),
+                                },
+                                ty: key_ty,
+                                span,
+                            };
+                        }
+                        "get" | "get_mut" => {
+                            let [k_arg] = arguments else {
+                                self.error(
+                                    diag::CALL_ARITY,
+                                    span,
+                                    format!("`Pool.{mname}` expects 1 argument"),
+                                );
+                                return self.err_expr(span);
+                            };
+                            let key = self.infer_expected(&k_arg.value, key_ty);
+                            let key = self.coerce_value(key, key_ty, k_arg.span);
+                            let is_mut = mname == "get_mut";
+                            let ref_ty = self.types.intern(TyData::Ref {
+                                region: None,
+                                mutable: is_mut,
+                                pointee: elem_ty,
+                            });
+                            let opt_ty = self.adt_ty(AdtRef(0), &[ref_ty]);
+                            return Expr {
+                                kind: ExprKind::PoolGet {
+                                    pool: Box::new(pool_ref),
+                                    key: Box::new(key),
+                                    mutable: is_mut,
+                                },
+                                ty: opt_ty,
+                                span,
+                            };
+                        }
+                        "remove" => {
+                            let [k_arg] = arguments else {
+                                self.error(
+                                    diag::CALL_ARITY,
+                                    span,
+                                    "`Pool.remove` expects 1 argument",
+                                );
+                                return self.err_expr(span);
+                            };
+                            let key = self.infer_expected(&k_arg.value, key_ty);
+                            let key = self.coerce_value(key, key_ty, k_arg.span);
+                            let opt_ty = self.adt_ty(AdtRef(0), &[elem_ty]);
+                            return Expr {
+                                kind: ExprKind::PoolRemove {
+                                    pool: Box::new(pool_ref),
+                                    key: Box::new(key),
+                                },
+                                ty: opt_ty,
+                                span,
+                            };
+                        }
+                        "len" => {
+                            if !arguments.is_empty() {
+                                self.error(diag::CALL_ARITY, span, "`Pool.len` takes 0 arguments");
+                                return self.err_expr(span);
+                            }
+                            let usize_ty = self.types.int(IntTy::Usize);
+                            return Expr {
+                                kind: ExprKind::PoolLen {
+                                    pool: Box::new(pool_ref),
+                                },
+                                ty: usize_ty,
+                                span,
+                            };
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if explicit.is_none() && matches!(mname.as_str(), "get" | "set" | "replace") {
+                let derefed = self.auto_deref(receiver.clone());
+                let bt = self.types.shallow(derefed.ty);
+                if let TyData::Opaque(OpaqueKind::Cell(elem_ty)) = *self.types.data(bt) {
+                    let sh_ty = self.types.intern(TyData::Ref {
+                        region: None,
+                        mutable: false,
+                        pointee: bt,
+                    });
+                    let cell_ref =
+                        if let TyData::Ref { mutable: false, .. } = *self.types.data(rec_ty) {
+                            receiver.clone()
+                        } else {
+                            Expr {
+                                kind: ExprKind::Borrow {
+                                    mutable: false,
+                                    place: Box::new(derefed),
+                                },
+                                ty: sh_ty,
+                                span: object.span,
+                            }
+                        };
+                    match mname.as_str() {
+                        "get" => {
+                            if !arguments.is_empty() {
+                                self.error(diag::CALL_ARITY, span, "`Cell.get` takes 0 arguments");
+                                return self.err_expr(span);
+                            }
+                            return Expr {
+                                kind: ExprKind::CellGet {
+                                    cell: Box::new(cell_ref),
+                                },
+                                ty: elem_ty,
+                                span,
+                            };
+                        }
+                        "set" => {
+                            let [v_arg] = arguments else {
+                                self.error(diag::CALL_ARITY, span, "`Cell.set` expects 1 argument");
+                                return self.err_expr(span);
+                            };
+                            let val = self.infer_expected(&v_arg.value, elem_ty);
+                            let val = self.coerce_value(val, elem_ty, v_arg.span);
+                            return Expr {
+                                kind: ExprKind::CellSet {
+                                    cell: Box::new(cell_ref),
+                                    value: Box::new(val),
+                                },
+                                ty: self.types.unit(),
+                                span,
+                            };
+                        }
+                        "replace" => {
+                            let [v_arg] = arguments else {
+                                self.error(
+                                    diag::CALL_ARITY,
+                                    span,
+                                    "`Cell.replace` expects 1 argument",
+                                );
+                                return self.err_expr(span);
+                            };
+                            let val = self.infer_expected(&v_arg.value, elem_ty);
+                            let val = self.coerce_value(val, elem_ty, v_arg.span);
+                            return Expr {
+                                kind: ExprKind::CellReplace {
+                                    cell: Box::new(cell_ref),
+                                    value: Box::new(val),
+                                },
+                                ty: elem_ty,
+                                span,
+                            };
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            // `AllocError<T>.into_inner() -> T`
+            if explicit.is_none() && mname == "into_inner" && arguments.is_empty() {
+                let bt = self.types.shallow(receiver.ty);
+                if let TyData::Adt {
+                    adt: ALLOC_ERROR_ADT,
+                    args,
+                    ..
+                } = self.types.data(bt).clone()
+                    && args.len() == 1
+                {
+                    return Expr {
+                        kind: ExprKind::Field {
+                            base: Box::new(receiver),
+                            adt: ALLOC_ERROR_ADT,
+                            variant: 0,
+                            field: 0,
+                            args: args.clone(),
+                        },
+                        ty: args[0],
+                        span,
+                    };
+                }
+            }
+            if explicit.is_none() && mname == "len" && arguments.is_empty() {
+                let derefed = self.auto_deref(receiver.clone());
+                let bt = self.types.shallow(derefed.ty);
+                if matches!(self.types.data(bt), TyData::Array { .. } | TyData::Slice(_)) {
+                    let i64_ty = self.types.int(IntTy::I64);
+                    return Expr {
+                        kind: ExprKind::Len(Box::new(derefed)),
+                        ty: i64_ty,
+                        span,
+                    };
+                }
+            }
+            if explicit.is_none()
+                && matches!(
+                    mname.as_str(),
+                    "is_some"
+                        | "is_none"
+                        | "is_ok"
+                        | "is_err"
+                        | "unwrap"
+                        | "expect"
+                        | "unwrap_or"
+                        | "ok_or"
+                )
+            {
+                let derefed = self.auto_deref(receiver.clone());
+                let bt = self.types.shallow(derefed.ty);
+                let bt_data = self.types.data(bt).clone();
+                if let TyData::Adt {
+                    adt: AdtRef(0),
+                    ref args,
+                    ..
+                } = bt_data
+                    && args.len() == 1
+                    && matches!(
+                        mname.as_str(),
+                        "is_some" | "is_none" | "unwrap" | "expect" | "unwrap_or" | "ok_or"
+                    )
+                {
+                    let args = args.clone();
+                    let ok_ty = args[0];
+                    let bool_ty = self.types.bool();
+                    let never_ty = self.types.never();
+                    match mname.as_str() {
+                        "is_some" | "is_none" => {
+                            if !arguments.is_empty() {
+                                self.error(
+                                    diag::CALL_ARITY,
+                                    span,
+                                    format!("`Option.{mname}` takes 0 arguments"),
+                                );
+                                return self.err_expr(span);
+                            }
+                            let is_some = mname == "is_some";
+                            return Expr {
+                                kind: ExprKind::Match {
+                                    scrutinee: Box::new(derefed),
+                                    arms: vec![
+                                        Arm {
+                                            pattern: Pat {
+                                                kind: PatKind::Adt {
+                                                    adt: AdtRef(0),
+                                                    variant: 1,
+                                                    args: args.clone(),
+                                                    fields: vec![self.wild(ok_ty, span)],
+                                                },
+                                                ty: bt,
+                                                span,
+                                            },
+                                            guard: None,
+                                            guard_refs: Vec::new(),
+                                            body: Expr {
+                                                kind: ExprKind::Lit(Lit::Bool(is_some)),
+                                                ty: bool_ty,
+                                                span,
+                                            },
+                                            span,
+                                        },
+                                        Arm {
+                                            pattern: Pat {
+                                                kind: PatKind::Adt {
+                                                    adt: AdtRef(0),
+                                                    variant: 0,
+                                                    args,
+                                                    fields: Vec::new(),
+                                                },
+                                                ty: bt,
+                                                span,
+                                            },
+                                            guard: None,
+                                            guard_refs: Vec::new(),
+                                            body: Expr {
+                                                kind: ExprKind::Lit(Lit::Bool(!is_some)),
+                                                ty: bool_ty,
+                                                span,
+                                            },
+                                            span,
+                                        },
+                                    ],
+                                },
+                                ty: bool_ty,
+                                span,
+                            };
+                        }
+                        "unwrap" | "expect" => {
+                            let want_args = usize::from(mname == "expect");
+                            if arguments.len() != want_args {
+                                self.error(
+                                    diag::CALL_ARITY,
+                                    span,
+                                    format!("`Option.{mname}` takes {want_args} argument(s)"),
+                                );
+                                return self.err_expr(span);
+                            }
+                            if let Some(msg_arg) = arguments.first() {
+                                let _ = self.infer(&msg_arg.value);
+                            }
+                            self.scopes.push(Vec::new());
+                            let val_local = self.declare("__opt_val", ok_ty, false, span);
+                            self.scopes.pop();
+                            return Expr {
+                                kind: ExprKind::Match {
+                                    scrutinee: Box::new(derefed),
+                                    arms: vec![
+                                        Arm {
+                                            pattern: Pat {
+                                                kind: PatKind::Adt {
+                                                    adt: AdtRef(0),
+                                                    variant: 1,
+                                                    args: args.clone(),
+                                                    fields: vec![Pat {
+                                                        kind: PatKind::Binding(val_local),
+                                                        ty: ok_ty,
+                                                        span,
+                                                    }],
+                                                },
+                                                ty: bt,
+                                                span,
+                                            },
+                                            guard: None,
+                                            guard_refs: Vec::new(),
+                                            body: Expr {
+                                                kind: ExprKind::Local(val_local),
+                                                ty: ok_ty,
+                                                span,
+                                            },
+                                            span,
+                                        },
+                                        Arm {
+                                            pattern: Pat {
+                                                kind: PatKind::Adt {
+                                                    adt: AdtRef(0),
+                                                    variant: 0,
+                                                    args,
+                                                    fields: Vec::new(),
+                                                },
+                                                ty: bt,
+                                                span,
+                                            },
+                                            guard: None,
+                                            guard_refs: Vec::new(),
+                                            body: Expr {
+                                                kind: ExprKind::Trap,
+                                                ty: never_ty,
+                                                span,
+                                            },
+                                            span,
+                                        },
+                                    ],
+                                },
+                                ty: ok_ty,
+                                span,
+                            };
+                        }
+                        "ok_or" => {
+                            if arguments.len() != 1 {
+                                self.error(
+                                    diag::CALL_ARITY,
+                                    span,
+                                    "`Option.ok_or` takes 1 argument",
+                                );
+                                return self.err_expr(span);
+                            }
+                            let err_arg = &arguments[0].value;
+                            let err_expr = self.infer(err_arg);
+                            let err_ty = err_expr.ty;
+                            let res_ty = self.types.intern(TyData::ErrorUnion {
+                                ok: ok_ty,
+                                err: err_ty,
+                            });
+                            self.scopes.push(Vec::new());
+                            let scrut_local = self.declare("__opt_scrut", bt, false, span);
+                            let err_local = self.declare("__opt_err", err_ty, false, err_arg.span);
+                            let val_local = self.declare("__opt_val", ok_ty, false, span);
+                            self.scopes.pop();
+                            return Expr {
+                                kind: ExprKind::Block(vec![
+                                    Stmt::Let {
+                                        pattern: Pat {
+                                            kind: PatKind::Binding(scrut_local),
+                                            ty: bt,
+                                            span,
+                                        },
+                                        init: derefed,
+                                    },
+                                    Stmt::Let {
+                                        pattern: Pat {
+                                            kind: PatKind::Binding(err_local),
+                                            ty: err_ty,
+                                            span: err_arg.span,
+                                        },
+                                        init: err_expr,
+                                    },
+                                    Stmt::Expr(Expr {
+                                        kind: ExprKind::Match {
+                                            scrutinee: Box::new(Expr {
+                                                kind: ExprKind::Local(scrut_local),
+                                                ty: bt,
+                                                span,
+                                            }),
+                                            arms: vec![
+                                                Arm {
+                                                    pattern: Pat {
+                                                        kind: PatKind::Adt {
+                                                            adt: AdtRef(0),
+                                                            variant: 1,
+                                                            args: args.clone(),
+                                                            fields: vec![Pat {
+                                                                kind: PatKind::Binding(val_local),
+                                                                ty: ok_ty,
+                                                                span,
+                                                            }],
+                                                        },
+                                                        ty: bt,
+                                                        span,
+                                                    },
+                                                    guard: None,
+                                                    guard_refs: Vec::new(),
+                                                    body: Expr {
+                                                        kind: ExprKind::ErrorInject {
+                                                            ok: true,
+                                                            value: Box::new(Expr {
+                                                                kind: ExprKind::Local(val_local),
+                                                                ty: ok_ty,
+                                                                span,
+                                                            }),
+                                                        },
+                                                        ty: res_ty,
+                                                        span,
+                                                    },
+                                                    span,
+                                                },
+                                                Arm {
+                                                    pattern: Pat {
+                                                        kind: PatKind::Adt {
+                                                            adt: AdtRef(0),
+                                                            variant: 0,
+                                                            args,
+                                                            fields: Vec::new(),
+                                                        },
+                                                        ty: bt,
+                                                        span,
+                                                    },
+                                                    guard: None,
+                                                    guard_refs: Vec::new(),
+                                                    body: Expr {
+                                                        kind: ExprKind::ErrorInject {
+                                                            ok: false,
+                                                            value: Box::new(Expr {
+                                                                kind: ExprKind::Local(err_local),
+                                                                ty: err_ty,
+                                                                span: err_arg.span,
+                                                            }),
+                                                        },
+                                                        ty: res_ty,
+                                                        span: err_arg.span,
+                                                    },
+                                                    span,
+                                                },
+                                            ],
+                                        },
+                                        ty: res_ty,
+                                        span,
+                                    }),
+                                ]),
+                                ty: res_ty,
+                                span,
+                            };
+                        }
+                        "unwrap_or" => {
+                            if arguments.len() != 1 {
+                                self.error(
+                                    diag::CALL_ARITY,
+                                    span,
+                                    "`Option.unwrap_or` takes 1 argument",
+                                );
+                                return self.err_expr(span);
+                            }
+                            let def_arg = &arguments[0].value;
+                            let def_expr = self.infer_expected(def_arg, ok_ty);
+                            let def_expr = self.coerce_value(def_expr, ok_ty, def_arg.span);
+                            self.scopes.push(Vec::new());
+                            let scrut_local = self.declare("__opt_scrut", bt, false, span);
+                            let def_local =
+                                self.declare("__opt_default", ok_ty, false, def_arg.span);
+                            let val_local = self.declare("__opt_val", ok_ty, false, span);
+                            self.scopes.pop();
+                            return Expr {
+                                kind: ExprKind::Block(vec![
+                                    Stmt::Let {
+                                        pattern: Pat {
+                                            kind: PatKind::Binding(scrut_local),
+                                            ty: bt,
+                                            span,
+                                        },
+                                        init: derefed,
+                                    },
+                                    Stmt::Let {
+                                        pattern: Pat {
+                                            kind: PatKind::Binding(def_local),
+                                            ty: ok_ty,
+                                            span: def_arg.span,
+                                        },
+                                        init: def_expr,
+                                    },
+                                    Stmt::Expr(Expr {
+                                        kind: ExprKind::Match {
+                                            scrutinee: Box::new(Expr {
+                                                kind: ExprKind::Local(scrut_local),
+                                                ty: bt,
+                                                span,
+                                            }),
+                                            arms: vec![
+                                                Arm {
+                                                    pattern: Pat {
+                                                        kind: PatKind::Adt {
+                                                            adt: AdtRef(0),
+                                                            variant: 1,
+                                                            args: args.clone(),
+                                                            fields: vec![Pat {
+                                                                kind: PatKind::Binding(val_local),
+                                                                ty: ok_ty,
+                                                                span,
+                                                            }],
+                                                        },
+                                                        ty: bt,
+                                                        span,
+                                                    },
+                                                    guard: None,
+                                                    guard_refs: Vec::new(),
+                                                    body: Expr {
+                                                        kind: ExprKind::Local(val_local),
+                                                        ty: ok_ty,
+                                                        span,
+                                                    },
+                                                    span,
+                                                },
+                                                Arm {
+                                                    pattern: Pat {
+                                                        kind: PatKind::Adt {
+                                                            adt: AdtRef(0),
+                                                            variant: 0,
+                                                            args,
+                                                            fields: Vec::new(),
+                                                        },
+                                                        ty: bt,
+                                                        span,
+                                                    },
+                                                    guard: None,
+                                                    guard_refs: Vec::new(),
+                                                    body: Expr {
+                                                        kind: ExprKind::Local(def_local),
+                                                        ty: ok_ty,
+                                                        span: def_arg.span,
+                                                    },
+                                                    span,
+                                                },
+                                            ],
+                                        },
+                                        ty: ok_ty,
+                                        span,
+                                    }),
+                                ]),
+                                ty: ok_ty,
+                                span,
+                            };
+                        }
+                        _ => {}
+                    }
+                } else if let TyData::ErrorUnion {
+                    ok: ok_ty,
+                    err: err_ty,
+                } = bt_data
+                    && matches!(
+                        mname.as_str(),
+                        "is_ok" | "is_err" | "unwrap" | "expect" | "unwrap_or"
+                    )
+                {
+                    let bool_ty = self.types.bool();
+                    let never_ty = self.types.never();
+                    match mname.as_str() {
+                        "is_ok" | "is_err" => {
+                            if !arguments.is_empty() {
+                                self.error(
+                                    diag::CALL_ARITY,
+                                    span,
+                                    format!("error union `.{mname}` takes 0 arguments"),
+                                );
+                                return self.err_expr(span);
+                            }
+                            let is_ok = mname == "is_ok";
+                            return Expr {
+                                kind: ExprKind::Match {
+                                    scrutinee: Box::new(derefed),
+                                    arms: vec![
+                                        Arm {
+                                            pattern: Pat {
+                                                kind: PatKind::ErrorArm {
+                                                    ok: true,
+                                                    inner: Box::new(self.wild(ok_ty, span)),
+                                                },
+                                                ty: bt,
+                                                span,
+                                            },
+                                            guard: None,
+                                            guard_refs: Vec::new(),
+                                            body: Expr {
+                                                kind: ExprKind::Lit(Lit::Bool(is_ok)),
+                                                ty: bool_ty,
+                                                span,
+                                            },
+                                            span,
+                                        },
+                                        Arm {
+                                            pattern: Pat {
+                                                kind: PatKind::ErrorArm {
+                                                    ok: false,
+                                                    inner: Box::new(self.wild(err_ty, span)),
+                                                },
+                                                ty: bt,
+                                                span,
+                                            },
+                                            guard: None,
+                                            guard_refs: Vec::new(),
+                                            body: Expr {
+                                                kind: ExprKind::Lit(Lit::Bool(!is_ok)),
+                                                ty: bool_ty,
+                                                span,
+                                            },
+                                            span,
+                                        },
+                                    ],
+                                },
+                                ty: bool_ty,
+                                span,
+                            };
+                        }
+                        "unwrap" | "expect" => {
+                            let want_args = usize::from(mname == "expect");
+                            if arguments.len() != want_args {
+                                self.error(
+                                    diag::CALL_ARITY,
+                                    span,
+                                    format!("error union `.{mname}` takes {want_args} argument(s)"),
+                                );
+                                return self.err_expr(span);
+                            }
+                            if let Some(msg_arg) = arguments.first() {
+                                let _ = self.infer(&msg_arg.value);
+                            }
+                            self.scopes.push(Vec::new());
+                            let val_local = self.declare("__ok_val", ok_ty, false, span);
+                            self.scopes.pop();
+                            return Expr {
+                                kind: ExprKind::Match {
+                                    scrutinee: Box::new(derefed),
+                                    arms: vec![
+                                        Arm {
+                                            pattern: Pat {
+                                                kind: PatKind::ErrorArm {
+                                                    ok: true,
+                                                    inner: Box::new(Pat {
+                                                        kind: PatKind::Binding(val_local),
+                                                        ty: ok_ty,
+                                                        span,
+                                                    }),
+                                                },
+                                                ty: bt,
+                                                span,
+                                            },
+                                            guard: None,
+                                            guard_refs: Vec::new(),
+                                            body: Expr {
+                                                kind: ExprKind::Local(val_local),
+                                                ty: ok_ty,
+                                                span,
+                                            },
+                                            span,
+                                        },
+                                        Arm {
+                                            pattern: Pat {
+                                                kind: PatKind::ErrorArm {
+                                                    ok: false,
+                                                    inner: Box::new(self.wild(err_ty, span)),
+                                                },
+                                                ty: bt,
+                                                span,
+                                            },
+                                            guard: None,
+                                            guard_refs: Vec::new(),
+                                            body: Expr {
+                                                kind: ExprKind::Trap,
+                                                ty: never_ty,
+                                                span,
+                                            },
+                                            span,
+                                        },
+                                    ],
+                                },
+                                ty: ok_ty,
+                                span,
+                            };
+                        }
+                        "unwrap_or" => {
+                            if arguments.len() != 1 {
+                                self.error(
+                                    diag::CALL_ARITY,
+                                    span,
+                                    "error union `.unwrap_or` takes 1 argument",
+                                );
+                                return self.err_expr(span);
+                            }
+                            let def_arg = &arguments[0].value;
+                            let def_expr = self.infer_expected(def_arg, ok_ty);
+                            let def_expr = self.coerce_value(def_expr, ok_ty, def_arg.span);
+                            self.scopes.push(Vec::new());
+                            let scrut_local = self.declare("__err_scrut", bt, false, span);
+                            let def_local =
+                                self.declare("__err_default", ok_ty, false, def_arg.span);
+                            let val_local = self.declare("__ok_val", ok_ty, false, span);
+                            self.scopes.pop();
+                            return Expr {
+                                kind: ExprKind::Block(vec![
+                                    Stmt::Let {
+                                        pattern: Pat {
+                                            kind: PatKind::Binding(scrut_local),
+                                            ty: bt,
+                                            span,
+                                        },
+                                        init: derefed,
+                                    },
+                                    Stmt::Let {
+                                        pattern: Pat {
+                                            kind: PatKind::Binding(def_local),
+                                            ty: ok_ty,
+                                            span: def_arg.span,
+                                        },
+                                        init: def_expr,
+                                    },
+                                    Stmt::Expr(Expr {
+                                        kind: ExprKind::Match {
+                                            scrutinee: Box::new(Expr {
+                                                kind: ExprKind::Local(scrut_local),
+                                                ty: bt,
+                                                span,
+                                            }),
+                                            arms: vec![
+                                                Arm {
+                                                    pattern: Pat {
+                                                        kind: PatKind::ErrorArm {
+                                                            ok: true,
+                                                            inner: Box::new(Pat {
+                                                                kind: PatKind::Binding(val_local),
+                                                                ty: ok_ty,
+                                                                span,
+                                                            }),
+                                                        },
+                                                        ty: bt,
+                                                        span,
+                                                    },
+                                                    guard: None,
+                                                    guard_refs: Vec::new(),
+                                                    body: Expr {
+                                                        kind: ExprKind::Local(val_local),
+                                                        ty: ok_ty,
+                                                        span,
+                                                    },
+                                                    span,
+                                                },
+                                                Arm {
+                                                    pattern: Pat {
+                                                        kind: PatKind::ErrorArm {
+                                                            ok: false,
+                                                            inner: Box::new(
+                                                                self.wild(err_ty, span),
+                                                            ),
+                                                        },
+                                                        ty: bt,
+                                                        span,
+                                                    },
+                                                    guard: None,
+                                                    guard_refs: Vec::new(),
+                                                    body: Expr {
+                                                        kind: ExprKind::Local(def_local),
+                                                        ty: ok_ty,
+                                                        span: def_arg.span,
+                                                    },
+                                                    span,
+                                                },
+                                            ],
+                                        },
+                                        ty: ok_ty,
+                                        span,
+                                    }),
+                                ]),
+                                ty: ok_ty,
+                                span,
+                            };
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let self_ty = if let TyData::Ref { pointee, .. } = *self.types.data(rec_ty) {
+                self.types.shallow(pointee)
+            } else if let TyData::ScopePtr { pointee, .. } = *self.types.data(rec_ty) {
+                self.types.shallow(pointee)
+            } else {
+                rec_ty
+            };
+            let inherent_adt =
+                if let TyData::Adt { adt, args, .. } = self.types.data(self_ty).clone() {
+                    Some((adt, args, false))
+                } else if let TyData::Managed(inner) = *self.types.data(self_ty)
+                    && let TyData::Adt { adt, args, .. } =
+                        self.types.data(self.types.shallow(inner)).clone()
+                {
+                    Some((adt, args, true))
+                } else if let TyData::Desc(inner) = *self.types.data(self_ty)
+                    && let TyData::Adt { adt, args, .. } =
+                        self.types.data(self.types.shallow(inner)).clone()
+                {
+                    Some((adt, args, false))
+                } else {
+                    None
+                };
+            if let Some((adt, adt_args, is_managed)) = inherent_adt
+                && let Some(method) = self.items.adt(adt).method_named(mname).cloned()
+            {
+                if !method.public && self.decl.module != self.items.adt(adt).module {
+                    self.error(
+                        "E-VISIBILITY",
+                        span,
+                        format!(
+                            "method `{mname}` on `{}` is private",
+                            self.items.adt(adt).name
+                        ),
+                    );
+                    return self.err_expr(span);
+                }
+                if !method.has_self {
+                    self.error(
+                        diag::CALL_ARITY,
+                        span,
+                        format!("associated function `{mname}` takes no `self` receiver"),
+                    );
+                    return self.err_expr(span);
+                }
+                let method_n = self
+                    .items
+                    .func(method.fn_ref)
+                    .generics
+                    .len()
+                    .saturating_sub(method.host_generic_count);
+                let Some(method_args) =
+                    self.resolve_explicit_type_args(explicit.map(Vec::as_slice), method_n, span)
+                else {
+                    return self.err_expr(span);
+                };
+                let mut full_args = adt_args;
+                full_args.extend(method_args);
+                let expected_self = self
+                    .types
+                    .subst(self.items.func(method.fn_ref).params[0].ty, &full_args);
+                let expected_self = self.types.shallow(expected_self);
+                let rec_expr = if let TyData::Ref { mutable, .. } = *self.types.data(expected_self)
+                {
+                    if matches!(self.types.data(rec_ty), TyData::Ref { .. }) {
+                        receiver
+                    } else if let TyData::ScopePtr {
+                        scope,
+                        addr,
+                        pointee,
+                    } = *self.types.data(rec_ty)
+                    {
+                        let arena = self.resolve_scope_deref_arena(&receiver, scope, addr);
+                        let deref_expr = Expr {
+                            kind: ExprKind::ScopeDeref {
+                                ptr: Box::new(receiver),
+                                arena,
+                                addr,
+                            },
+                            ty: pointee,
+                            span: object.span,
+                        };
+                        let borrow_ty = self.types.intern(TyData::Ref {
+                            region: None,
+                            mutable,
+                            pointee,
+                        });
+                        Expr {
+                            kind: ExprKind::Borrow {
+                                mutable,
+                                place: Box::new(deref_expr),
+                            },
+                            ty: borrow_ty,
+                            span: object.span,
+                        }
+                    } else {
+                        if mutable {
+                            self.check_mutable_place(&receiver, "borrowed mutably");
+                        }
+                        let borrow_ty = self.types.intern(TyData::Ref {
+                            region: None,
+                            mutable,
+                            pointee: rec_ty,
+                        });
+                        Expr {
+                            kind: ExprKind::Borrow {
+                                mutable,
+                                place: Box::new(receiver),
+                            },
+                            ty: borrow_ty,
+                            span: object.span,
+                        }
+                    }
+                } else if is_managed && let TyData::Desc(inner) = *self.types.data(expected_self) {
+                    let desc_ty = self.types.intern(TyData::Desc(inner));
+                    Expr {
+                        kind: ExprKind::Describe(Box::new(receiver)),
+                        ty: desc_ty,
+                        span: object.span,
+                    }
+                } else {
+                    receiver
+                };
+                return self.direct_call_with_args(
+                    method.fn_ref,
+                    full_args,
+                    Some(rec_expr),
+                    arguments,
+                    span,
+                );
+            }
+            let found_inherent_method = self
+                .items
+                .inherent_impls
+                .iter()
+                .find_map(|imp| {
+                    let impl_args = self.items.match_inherent_impl(imp, self_ty, self.types)?;
+                    imp.methods
+                        .iter()
+                        .find(|m| m.name == *mname)
+                        .cloned()
+                        .map(|m| (m, impl_args, false))
+                })
+                .or_else(|| {
+                    if let TyData::Managed(inner) = *self.types.data(self_ty) {
+                        let desc_ty = self.types.intern(TyData::Desc(inner));
+                        self.items.inherent_impls.iter().find_map(|imp| {
+                            let impl_args =
+                                self.items.match_inherent_impl(imp, desc_ty, self.types)?;
+                            imp.methods
+                                .iter()
+                                .find(|m| m.name == *mname)
+                                .cloned()
+                                .map(|m| (m, impl_args, true))
+                        })
+                    } else {
+                        None
+                    }
+                });
+            if let Some((method, impl_args, is_managed)) = found_inherent_method {
+                if !method.public && self.decl.module != method.module {
+                    self.error("E-VISIBILITY", span, format!("method `{mname}` is private"));
+                    return self.err_expr(span);
+                }
+                if !method.has_self {
+                    self.error(
+                        diag::CALL_ARITY,
+                        span,
+                        format!("associated function `{mname}` takes no `self` receiver"),
+                    );
+                    return self.err_expr(span);
+                }
+                let method_n = self
+                    .items
+                    .func(method.fn_ref)
+                    .generics
+                    .len()
+                    .saturating_sub(method.impl_generic_count);
+                let Some(method_args) =
+                    self.resolve_explicit_type_args(explicit.map(Vec::as_slice), method_n, span)
+                else {
+                    return self.err_expr(span);
+                };
+                let mut full_args = impl_args;
+                full_args.extend(method_args);
+                let expected_self = self
+                    .types
+                    .subst(self.items.func(method.fn_ref).params[0].ty, &full_args);
+                let expected_self = self.types.shallow(expected_self);
+                let rec_expr = if let TyData::Ref { mutable, .. } = *self.types.data(expected_self)
+                {
+                    if matches!(self.types.data(rec_ty), TyData::Ref { .. }) {
+                        receiver
+                    } else if let TyData::ScopePtr {
+                        scope,
+                        addr,
+                        pointee,
+                    } = *self.types.data(rec_ty)
+                    {
+                        let arena = self.resolve_scope_deref_arena(&receiver, scope, addr);
+                        let deref_expr = Expr {
+                            kind: ExprKind::ScopeDeref {
+                                ptr: Box::new(receiver),
+                                arena,
+                                addr,
+                            },
+                            ty: pointee,
+                            span: object.span,
+                        };
+                        let borrow_ty = self.types.intern(TyData::Ref {
+                            region: None,
+                            mutable,
+                            pointee,
+                        });
+                        Expr {
+                            kind: ExprKind::Borrow {
+                                mutable,
+                                place: Box::new(deref_expr),
+                            },
+                            ty: borrow_ty,
+                            span: object.span,
+                        }
+                    } else {
+                        if mutable {
+                            self.check_mutable_place(&receiver, "borrowed mutably");
+                        }
+                        let borrow_ty = self.types.intern(TyData::Ref {
+                            region: None,
+                            mutable,
+                            pointee: rec_ty,
+                        });
+                        Expr {
+                            kind: ExprKind::Borrow {
+                                mutable,
+                                place: Box::new(receiver),
+                            },
+                            ty: borrow_ty,
+                            span: object.span,
+                        }
+                    }
+                } else if is_managed && let TyData::Desc(inner) = *self.types.data(expected_self) {
+                    let desc_ty = self.types.intern(TyData::Desc(inner));
+                    Expr {
+                        kind: ExprKind::Describe(Box::new(receiver)),
+                        ty: desc_ty,
+                        span: object.span,
+                    }
+                } else {
+                    receiver
+                };
+                return self.direct_call_with_args(
+                    method.fn_ref,
+                    full_args,
+                    Some(rec_expr),
+                    arguments,
+                    span,
+                );
+            }
+            if let TyData::Dyn {
+                trait_ref: tr,
+                trait_args,
+                trait_regions,
+                assoc_bindings,
+            }
+            | TyData::OwnedDyn {
+                trait_ref: tr,
+                trait_args,
+                trait_regions,
+                assoc_bindings,
+                ..
+            } = self.types.data(self_ty).clone()
+            {
+                if explicit.is_some() {
+                    self.error(
+                        diag::TYPE_ARGUMENT,
+                        span,
+                        format!("dyn method `{mname}` does not accept explicit type arguments"),
+                    );
+                    return self.err_expr(span);
+                }
+                let tr_decl = self.items.trait_decl(tr);
+                let tr_region_count = tr_decl.region_params.len();
+                if let Some((slot, m)) = tr_decl
+                    .methods
+                    .iter()
+                    .enumerate()
+                    .find(|(_, m)| m.name == *mname && !m.params.is_empty())
+                {
+                    let m_params = m.params.clone();
+                    let m_result = m.result;
+                    if arguments.len() + 1 != m_params.len() {
+                        self.error(
+                            diag::CALL_ARITY,
+                            span,
+                            format!(
+                                "method `{mname}` expects {} argument(s), found {}",
+                                m_params.len().saturating_sub(1),
+                                arguments.len()
+                            ),
+                        );
+                        return self.err_expr(span);
+                    }
+                    let recv_region = if let TyData::Ref { region, .. } =
+                        *self.types.data(self.types.shallow(m_params[0]))
+                    {
+                        region
+                    } else {
+                        None
+                    };
+                    let mut method_region_map: Vec<Option<u32>> = (0..tr_region_count)
+                        .map(|i| {
+                            if recv_region == Some(i as u32) {
+                                None
+                            } else {
+                                trait_regions.get(i).copied().flatten()
+                            }
+                        })
+                        .collect();
+                    // If the receiver had no explicit trait lifetime args in source
+                    // (e.g. elided or erased), keep length == tr_region_count so
+                    // method-local lifetimes (`>= tr_region_count`) still erase to `None`.
+                    method_region_map.resize(tr_region_count, None);
+                    let rec_expr = if let TyData::Ref { mutable, .. } =
+                        *self.types.data(self.types.shallow(m_params[0]))
+                    {
+                        if let TyData::Ref { .. } = *self.types.data(rec_ty) {
+                            let want_ref = self.types.intern(TyData::Ref {
+                                region: None,
+                                mutable,
+                                pointee: self_ty,
+                            });
+                            self.coerce_arg(receiver, want_ref, object.span)
+                        } else {
+                            if mutable {
+                                self.check_mutable_place(&receiver, "exclusively borrowed");
+                            }
+                            let borrow_ty = self.types.intern(TyData::Ref {
+                                region: None,
+                                mutable,
+                                pointee: rec_ty,
+                            });
+                            Expr {
+                                kind: ExprKind::Borrow {
+                                    mutable,
+                                    place: Box::new(receiver),
+                                },
+                                ty: borrow_ty,
+                                span: object.span,
+                            }
+                        }
+                    } else {
+                        receiver
+                    };
+                    let mut args = Vec::with_capacity(arguments.len());
+                    for (a, pt) in arguments.iter().zip(&m_params[1..]) {
+                        let expected = self.types.subst_with_self(*pt, &trait_args, self_ty);
+                        let expected =
+                            self.types
+                                .subst_self_assoc(expected, self_ty, tr, &assoc_bindings);
+                        let expected = self.types.subst_regions(expected, &method_region_map);
+                        let expected = self.normalize(expected);
+                        let v = self.infer_expected(&a.value, expected);
+                        args.push(self.coerce_arg(v, expected, a.span));
+                    }
+                    let ret = self.types.subst_with_self(m_result, &trait_args, self_ty);
+                    let ret = self
+                        .types
+                        .subst_self_assoc(ret, self_ty, tr, &assoc_bindings);
+                    let ret = self.types.subst_regions(ret, &method_region_map);
+                    let ret = self.normalize(ret);
+                    return Expr {
+                        kind: ExprKind::DynCall {
+                            object: Box::new(rec_expr),
+                            slot: slot as u32,
+                            args,
+                        },
+                        ty: ret,
+                        span,
+                    };
+                }
+            }
+            let mut resolved_self_ty = self_ty;
+            let mut receiver = receiver;
+            let found_trait = if let TyData::Param(param_idx) = *self.types.data(self_ty) {
+                let bounds = self
+                    .decl
+                    .generics
+                    .get(param_idx as usize)
+                    .map(|g| g.traits.clone())
+                    .unwrap_or_default();
+                let mut found = None;
+                'search_bounds: for bound in &bounds {
+                    let closure = self
+                        .items
+                        .supertrait_closure(bound, Some(self_ty), self.types);
+                    for entailed in closure {
+                        let tr = self.items.trait_decl(entailed.trait_ref);
+                        if let Some(m) = tr
+                            .methods
+                            .iter()
+                            .find(|m| m.name == *mname && !m.params.is_empty())
+                        {
+                            found = Some((
+                                entailed.trait_ref,
+                                entailed.trait_args,
+                                m.generics.len(),
+                                m.params.clone(),
+                                m.result,
+                            ));
+                            break 'search_bounds;
+                        }
+                    }
+                }
+                if found.is_none() {
+                    // Also allow blanket impls whose bounds are satisfied by `Param(param_idx)`.
+                    let env_generics = &self.decl.generics;
+                    found = self.items.trait_impls.iter().find_map(|imp| {
+                        let impl_args =
+                            self.items
+                                .match_impl_in_env(imp, self_ty, env_generics, self.types)?;
+                        let tr = self.items.trait_decl(imp.trait_ref);
+                        tr.methods
+                            .iter()
+                            .find(|m| m.name == *mname && !m.params.is_empty())
+                            .map(|m| {
+                                let resolved_targs: Vec<Ty> = imp
+                                    .trait_args
+                                    .iter()
+                                    .map(|t| self.types.subst(*t, &impl_args))
+                                    .collect();
+                                (
+                                    imp.trait_ref,
+                                    resolved_targs,
+                                    m.generics.len(),
+                                    m.params.clone(),
+                                    m.result,
+                                )
+                            })
+                    });
+                }
+                found
+            } else {
+                let env_generics = &self.decl.generics;
+                let try_lookup = |target_ty: Ty, types: &mut Types| {
+                    self.items.trait_impls.iter().find_map(|imp| {
+                        let impl_args =
+                            self.items
+                                .match_impl_in_env(imp, target_ty, env_generics, types)?;
+                        let tr = self.items.trait_decl(imp.trait_ref);
+                        tr.methods
+                            .iter()
+                            .find(|m| m.name == *mname && !m.params.is_empty())
+                            .map(|m| {
+                                let resolved_targs: Vec<Ty> = imp
+                                    .trait_args
+                                    .iter()
+                                    .map(|t| types.subst(*t, &impl_args))
+                                    .collect();
+                                (
+                                    imp.trait_ref,
+                                    resolved_targs,
+                                    m.generics.len(),
+                                    m.params.clone(),
+                                    m.result,
+                                )
+                            })
+                    })
+                };
+                if let Some(found) = try_lookup(self_ty, self.types) {
+                    Some(found)
+                } else if let TyData::Managed(inner) = *self.types.data(self_ty) {
+                    let desc_ty = self.types.intern(TyData::Desc(inner));
+                    if let Some(found) = try_lookup(desc_ty, self.types) {
+                        resolved_self_ty = desc_ty;
+                        receiver = Expr {
+                            kind: ExprKind::Describe(Box::new(receiver)),
+                            ty: desc_ty,
+                            span: object.span,
+                        };
+                        Some(found)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            let self_ty = resolved_self_ty;
+            if let Some((tr_ref, tr_args, m_generics_len, m_params, m_result)) = found_trait {
+                if arguments.len() + 1 != m_params.len() {
+                    self.error(
+                        diag::CALL_ARITY,
+                        span,
+                        format!(
+                            "method `{mname}` expects {} argument(s), found {}",
+                            m_params.len().saturating_sub(1),
+                            arguments.len()
+                        ),
+                    );
+                    return self.err_expr(span);
+                }
+                let Some(method_args) = self.resolve_explicit_type_args(
+                    explicit.map(Vec::as_slice),
+                    m_generics_len,
+                    span,
+                ) else {
+                    return self.err_expr(span);
+                };
+                let mut full_subst = tr_args.clone();
+                full_subst.extend(method_args.iter().copied());
+                let expected_self = self
+                    .types
+                    .subst_with_self(m_params[0], &full_subst, self_ty);
+                let expected_self = self.normalize(expected_self);
+                let expected_self_shallow = self.types.shallow(expected_self);
+                let rec_expr = if let TyData::Ref { mutable, .. } =
+                    *self.types.data(expected_self_shallow)
+                    && !matches!(self.types.data(rec_ty), TyData::Ref { .. })
+                {
+                    let borrow_ty = self.types.intern(TyData::Ref {
+                        region: None,
+                        mutable,
+                        pointee: rec_ty,
+                    });
+                    Expr {
+                        kind: ExprKind::Borrow {
+                            mutable,
+                            place: Box::new(receiver),
+                        },
+                        ty: borrow_ty,
+                        span: object.span,
+                    }
+                } else {
+                    receiver
+                };
+                let mut args = Vec::with_capacity(m_params.len());
+                args.push(self.coerce_arg(rec_expr, expected_self, object.span));
+                for (a, pt) in arguments.iter().zip(&m_params[1..]) {
+                    let expected = self.types.subst_with_self(*pt, &full_subst, self_ty);
+                    let expected = self.normalize(expected);
+                    let v = self.infer(&a.value);
+                    args.push(self.coerce_arg(v, expected, a.span));
+                }
+                let ret = self.types.subst_with_self(m_result, &full_subst, self_ty);
+                let ret = self.normalize(ret);
+                return Expr {
+                    kind: ExprKind::TraitCall {
+                        trait_ref: tr_ref,
+                        trait_args: tr_args,
+                        method_args,
+                        self_ty,
+                        method: mname.clone(),
+                        args,
+                    },
+                    ty: ret,
+                    span,
+                };
+            }
+            if explicit.is_some() {
+                self.error(
+                    diag::TYPE_ARGUMENT,
+                    span,
+                    format!("method `{mname}` does not accept explicit type arguments here"),
+                );
+                return self.err_expr(span);
+            }
+            fallback_callee = Some(self.member_on_kind(
+                receiver,
+                &ast::MemberName::Name(mname.clone()),
+                callee.span,
+            ));
+        }
+
+        // Value call: function pointer, closure, `impl` callable or generic `F: Fn*`.
+        if explicit.is_some() {
+            self.error(
+                diag::TYPE_ARGUMENT,
+                span,
+                "indirect calls take no explicit type arguments",
+            );
+        }
+        let callee_expr = fallback_callee.unwrap_or_else(|| self.infer(callee));
+        let callee_expr = self.auto_deref(callee_expr);
+        let ct = self.types.shallow(callee_expr.ty);
+        if let TyData::FnPtr { params, result } = self.types.data(ct).clone() {
+            if arguments.len() != params.len() {
+                self.error(
+                    diag::CALL_ARITY,
+                    span,
+                    format!(
+                        "function expects {} argument(s), found {}",
+                        params.len(),
+                        arguments.len()
+                    ),
+                );
+                return self.err_expr(span);
+            }
+            let mut args = Vec::new();
+            for (a, p) in arguments.iter().zip(&params) {
+                let v = self.infer_expected(&a.value, *p);
+                args.push(self.coerce_arg(v, *p, a.span));
+            }
+            Expr {
+                kind: ExprKind::IndirectCall {
+                    callee: Box::new(callee_expr),
+                    args,
+                },
+                ty: result,
+                span,
+            }
+        } else if matches!(self.types.data(ct), TyData::Var(_)) {
+            let mut args = Vec::with_capacity(arguments.len());
+            let mut param_tys = Vec::with_capacity(arguments.len());
+            for a in arguments {
+                let v = self.infer(&a.value);
+                param_tys.push(v.ty);
+                args.push(v);
+            }
+            let result = self.types.fresh(VarKind::General);
+            let fn_ptr = self.types.intern(TyData::FnPtr {
+                params: param_tys,
+                result,
+            });
+            self.unify(ct, fn_ptr, span);
+            Expr {
+                kind: ExprKind::IndirectCall {
+                    callee: Box::new(callee_expr),
+                    args,
+                },
+                ty: result,
+                span,
+            }
+        } else {
+            let callable_sig: Option<(ClosureKind, Vec<Ty>, Ty)> = if let TyData::Closure {
+                kind,
+                params,
+                result,
+                ..
+            }
+            | TyData::ImplCallable {
+                kind,
+                params,
+                result,
+                ..
+            } =
+                self.types.data(ct).clone()
+            {
+                Some((kind, params, result))
+            } else if let TyData::Param(idx) = self.types.data(ct) {
+                self.decl
+                    .generics
+                    .get(*idx as usize)
+                    .and_then(|g| g.callable.clone())
+            } else {
+                None
+            };
+            if let Some((kind, params, result)) = callable_sig {
+                let mode = match kind {
+                    ClosureKind::Fn => ClosureCallMode::Shared,
+                    ClosureKind::FnMut => ClosureCallMode::Mut,
+                    ClosureKind::FnOnce => ClosureCallMode::Once,
+                };
+                if mode == ClosureCallMode::Mut && is_place(&callee_expr.kind) {
+                    self.check_mutable_place(&callee_expr, "called as a mutable closure");
+                }
+                if arguments.len() != params.len() {
+                    self.error(
+                        diag::CALL_ARITY,
+                        span,
+                        format!(
+                            "closure expects {} argument(s), found {}",
+                            params.len(),
+                            arguments.len()
+                        ),
+                    );
+                    return self.err_expr(span);
+                }
+                let mut args = Vec::new();
+                for (a, p) in arguments.iter().zip(&params) {
+                    let v = self.infer(&a.value);
+                    args.push(self.coerce_arg(v, *p, a.span));
+                }
+                Expr {
+                    kind: ExprKind::ClosureCall {
+                        closure: Box::new(callee_expr),
+                        mode,
+                        args,
+                    },
+                    ty: result,
+                    span,
+                }
+            } else if matches!(self.types.data(ct), TyData::Error) {
+                self.err_expr(span)
+            } else {
+                self.unsupported("calls of values and methods", span);
+                self.err_expr(span)
+            }
+        }
+    }
+}

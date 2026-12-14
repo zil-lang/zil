@@ -1,0 +1,2254 @@
+use super::*;
+
+impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
+    pub(super) fn assign(&mut self, dest: Place, value: Rvalue, span: Span) {
+        self.push(InstructionKind::Assign { dest, value }, span);
+    }
+
+    pub(super) fn into(&mut self, dest: Place, e: &Expr) {
+        let span = e.span;
+        match &e.kind {
+            ExprKind::If {
+                cond,
+                then,
+                otherwise,
+            } => {
+                let (t, f) = self.branch(cond);
+                let join = self.new_block(span);
+                self.cur = t;
+                self.into(dest.clone(), then);
+                self.goto(join, span);
+                self.cur = f;
+                match otherwise {
+                    Some(o) => self.into(dest, o),
+                    None => self.assign(dest, Rvalue::Use(Operand::Const(ConstValue::Unit)), span),
+                }
+                self.goto(join, span);
+                self.cur = join;
+            }
+            ExprKind::Logical { and, lhs, rhs } => {
+                let (t, f) = self.branch(lhs);
+                let join = self.new_block(span);
+                let (eval_rhs, short) = if *and { (t, f) } else { (f, t) };
+                self.cur = short;
+                self.assign(
+                    dest.clone(),
+                    Rvalue::Use(Operand::Const(ConstValue::Bool(!*and))),
+                    span,
+                );
+                self.goto(join, span);
+                self.cur = eval_rhs;
+                let v = self.operand(rhs);
+                self.assign(dest, Rvalue::Use(v), span);
+                self.goto(join, span);
+                self.cur = join;
+            }
+            ExprKind::Call {
+                callee,
+                type_args,
+                scope_addrs,
+                scope_args,
+                args,
+            } => {
+                let closed: Vec<Ty> = type_args.iter().map(|a| self.closed(*a)).collect();
+                let closed_scope_addrs: Vec<ScopeAddr> = scope_addrs
+                    .iter()
+                    .map(|s| self.resolve_scope_addr(*s))
+                    .collect();
+                let mut operands: Vec<Operand> = args.iter().map(|a| self.operand(a)).collect();
+                let decl = self.mono.items.func(*callee);
+                let callee_regions = decl.region_params.len() as u32;
+                let callee_placing = decl.placing_scope_params.clone();
+                for r_idx in 0..callee_regions {
+                    let addr = closed_scope_addrs
+                        .get(r_idx as usize)
+                        .copied()
+                        .unwrap_or(ScopeAddr::Native);
+                    let placing = callee_placing.contains(&r_idx);
+                    if placing || addr != ScopeAddr::Native {
+                        if let Some(&(_, target, _)) =
+                            scope_args.iter().find(|(r, _, _)| *r == r_idx)
+                        {
+                            let arena_op = self.scope_target_ref_operand(target, placing, span);
+                            operands.push(arena_op);
+                        } else {
+                            self.failed = true;
+                            return;
+                        }
+                    }
+                }
+                let Some(f) = self
+                    .mono
+                    .instance_scoped(*callee, closed, closed_scope_addrs, span)
+                else {
+                    self.failed = true;
+                    return;
+                };
+                let target = self.new_block(span);
+                let callee_suspends = self
+                    .mono
+                    .fn_susp
+                    .get(callee.0 as usize)
+                    .copied()
+                    .unwrap_or(false);
+                let cancel = if callee_suspends && !self.in_defer_unwind {
+                    Some(self.build_cancel_block(span))
+                } else {
+                    None
+                };
+                self.terminate(
+                    Terminator::Call {
+                        callee: Callee::Direct(f),
+                        args: operands,
+                        dest,
+                        target,
+                        cancel,
+                    },
+                    span,
+                );
+                self.cur = target;
+            }
+            ExprKind::ScopeArenaNew { addr } => {
+                let addr = self.resolve_scope_addr(*addr);
+                let _ = self.mono.module.tys.intern(TyKind::Int(IntTy::Usize));
+                let _ = self
+                    .mono
+                    .module
+                    .tys
+                    .intern(TyKind::Opaque(OpaqueTy::ScopeArena { addr }));
+                let target = self.new_block(span);
+                self.terminate(
+                    Terminator::Call {
+                        callee: Callee::Intrinsic(IntrinsicOp::ScopeArenaNew { addr }),
+                        args: vec![Operand::Const(ConstValue::Int {
+                            ty: IntTy::Usize,
+                            bits: 0,
+                        })],
+                        dest,
+                        target,
+                        cancel: None,
+                    },
+                    span,
+                );
+                self.cur = target;
+            }
+            ExprKind::ScopeArenaReset { target } => {
+                let _ = self.mono.module.tys.intern(TyKind::Unit);
+                let arena_op = self.scope_target_ref_operand(*target, true, span);
+                let next = self.new_block(span);
+                self.terminate(
+                    Terminator::Call {
+                        callee: Callee::Intrinsic(IntrinsicOp::ScopeArenaReset),
+                        args: vec![arena_op],
+                        dest,
+                        target: next,
+                        cancel: None,
+                    },
+                    span,
+                );
+                self.cur = next;
+            }
+            ExprKind::ScopePlace {
+                target,
+                addr,
+                value,
+            } => {
+                let addr = self.resolve_scope_addr(*addr);
+                let val_op = self.operand(value);
+                let arena_op = self.scope_target_ref_operand(*target, true, span);
+                let next = self.new_block(span);
+                self.terminate(
+                    Terminator::Call {
+                        callee: Callee::Intrinsic(IntrinsicOp::ScopePlace { addr }),
+                        args: vec![arena_op, val_op],
+                        dest,
+                        target: next,
+                        cancel: None,
+                    },
+                    span,
+                );
+                self.cur = next;
+            }
+            ExprKind::ScopeTryPlace {
+                target,
+                addr,
+                value,
+            } => {
+                let addr = self.resolve_scope_addr(*addr);
+                let val_op = self.operand(value);
+                let arena_op = self.scope_target_ref_operand(*target, true, span);
+                let next = self.new_block(span);
+                self.terminate(
+                    Terminator::Call {
+                        callee: Callee::Intrinsic(IntrinsicOp::ScopeTryPlace { addr }),
+                        args: vec![arena_op, val_op],
+                        dest,
+                        target: next,
+                        cancel: None,
+                    },
+                    span,
+                );
+                self.cur = next;
+            }
+            ExprKind::PoolNew => {
+                let next = self.new_block(span);
+                self.terminate(
+                    Terminator::Call {
+                        callee: Callee::Intrinsic(IntrinsicOp::PoolNew),
+                        args: Vec::new(),
+                        dest,
+                        target: next,
+                        cancel: None,
+                    },
+                    span,
+                );
+                self.cur = next;
+            }
+            ExprKind::PoolPut { pool, value } => {
+                let val_op = self.operand(value);
+                let pool_op = self.pool_ref_operand(pool, true, span);
+                let next = self.new_block(span);
+                self.terminate(
+                    Terminator::Call {
+                        callee: Callee::Intrinsic(IntrinsicOp::PoolPut),
+                        args: vec![pool_op, val_op],
+                        dest,
+                        target: next,
+                        cancel: None,
+                    },
+                    span,
+                );
+                self.cur = next;
+            }
+            ExprKind::PoolGet { pool, key, mutable } => {
+                let key_op = self.operand(key);
+                let pool_op = self.pool_ref_operand(pool, *mutable, span);
+                let mutability = if *mutable {
+                    Mutability::Exclusive
+                } else {
+                    Mutability::Shared
+                };
+                let next = self.new_block(span);
+                self.terminate(
+                    Terminator::Call {
+                        callee: Callee::Intrinsic(IntrinsicOp::PoolGet { mutability }),
+                        args: vec![pool_op, key_op],
+                        dest,
+                        target: next,
+                        cancel: None,
+                    },
+                    span,
+                );
+                self.cur = next;
+            }
+            ExprKind::PoolRemove { pool, key } => {
+                let key_op = self.operand(key);
+                let pool_op = self.pool_ref_operand(pool, true, span);
+                let next = self.new_block(span);
+                self.terminate(
+                    Terminator::Call {
+                        callee: Callee::Intrinsic(IntrinsicOp::PoolRemove),
+                        args: vec![pool_op, key_op],
+                        dest,
+                        target: next,
+                        cancel: None,
+                    },
+                    span,
+                );
+                self.cur = next;
+            }
+            ExprKind::PoolLen { pool } => {
+                let _ = self.mono.module.tys.intern(TyKind::Int(IntTy::Usize));
+                let pool_op = self.pool_ref_operand(pool, false, span);
+                let next = self.new_block(span);
+                self.terminate(
+                    Terminator::Call {
+                        callee: Callee::Intrinsic(IntrinsicOp::PoolLen),
+                        args: vec![pool_op],
+                        dest,
+                        target: next,
+                        cancel: None,
+                    },
+                    span,
+                );
+                self.cur = next;
+            }
+            ExprKind::ScopeMerge {
+                target,
+                lane_local,
+                addr,
+                body,
+            } => {
+                let ir_addr = self.resolve_scope_addr(*addr);
+                let lane_info = self.locals_info[lane_local.0 as usize].clone();
+                let lane = self.bind_local(*lane_local, &lane_info);
+                self.push(InstructionKind::StorageLive(lane), span);
+                let begin_arena_op = self.scope_target_ref_operand(*target, true, span);
+                let body_start = self.new_block(span);
+                self.terminate(
+                    Terminator::Call {
+                        callee: Callee::Intrinsic(IntrinsicOp::ScopeMergeBegin { addr: ir_addr }),
+                        args: vec![begin_arena_op],
+                        dest: Place::local(lane),
+                        target: body_start,
+                        cancel: None,
+                    },
+                    span,
+                );
+                self.cur = body_start;
+                let res_ty = self.ty(e.ty, span);
+                let res_local = self.temp(res_ty);
+                self.enter_frame();
+                if let Some(f) = self.frames.last_mut() {
+                    f.cleanups.push(FrameCleanup::MergeRollback {
+                        target: *target,
+                        lane_local: lane,
+                        addr: ir_addr,
+                    });
+                }
+                self.into(Place::local(res_local), body);
+                self.exit_frame(span);
+                let body_ty = self.closed(body.ty);
+                let is_never = self.mono.types.is_never(body_ty);
+                if !is_never {
+                    let commit_arena_op = self.scope_target_ref_operand(*target, true, span);
+                    let next = self.new_block(span);
+                    self.terminate(
+                        Terminator::Call {
+                            callee: Callee::Intrinsic(IntrinsicOp::ScopeMergeCommit {
+                                addr: ir_addr,
+                            }),
+                            args: vec![
+                                commit_arena_op,
+                                Operand::Move(Place::local(lane)),
+                                Operand::Move(Place::local(res_local)),
+                            ],
+                            dest,
+                            target: next,
+                            cancel: None,
+                        },
+                        span,
+                    );
+                    self.cur = next;
+                    self.push(InstructionKind::StorageDead(lane), span);
+                }
+            }
+            ExprKind::ForClose {
+                iter_local,
+                close_fn,
+                args,
+                scope_addrs,
+                body,
+            } => {
+                let it = self.local(*iter_local);
+                self.enter_frame();
+                if let Some(f) = self.frames.last_mut() {
+                    f.cleanups.push(FrameCleanup::ForClose {
+                        iter_local: it,
+                        close_fn: *close_fn,
+                        args: args.clone(),
+                        scope_addrs: scope_addrs.clone(),
+                    });
+                }
+                self.effect(body);
+                self.exit_frame(span);
+                let unit_ty = self.mono.module.tys.intern(TyKind::Unit);
+                if self.ty(e.ty, span) == unit_ty {
+                    self.assign(dest, Rvalue::Use(Operand::Const(ConstValue::Unit)), span);
+                }
+            }
+            ExprKind::CellNew { value } => {
+                let val_op = self.operand(value);
+                let next = self.new_block(span);
+                self.terminate(
+                    Terminator::Call {
+                        callee: Callee::Intrinsic(IntrinsicOp::CellNew),
+                        args: vec![val_op],
+                        dest,
+                        target: next,
+                        cancel: None,
+                    },
+                    span,
+                );
+                self.cur = next;
+            }
+            ExprKind::CellGet { cell } => {
+                let cell_op = self.operand(cell);
+                let next = self.new_block(span);
+                self.terminate(
+                    Terminator::Call {
+                        callee: Callee::Intrinsic(IntrinsicOp::CellGet),
+                        args: vec![cell_op],
+                        dest,
+                        target: next,
+                        cancel: None,
+                    },
+                    span,
+                );
+                self.cur = next;
+            }
+            ExprKind::CellSet { cell, value } => {
+                let cell_op = self.operand(cell);
+                let val_op = self.operand(value);
+                let next = self.new_block(span);
+                self.terminate(
+                    Terminator::Call {
+                        callee: Callee::Intrinsic(IntrinsicOp::CellSet),
+                        args: vec![cell_op, val_op],
+                        dest,
+                        target: next,
+                        cancel: None,
+                    },
+                    span,
+                );
+                self.cur = next;
+            }
+            ExprKind::CellReplace { cell, value } => {
+                let cell_op = self.operand(cell);
+                let val_op = self.operand(value);
+                let next = self.new_block(span);
+                self.terminate(
+                    Terminator::Call {
+                        callee: Callee::Intrinsic(IntrinsicOp::CellReplace),
+                        args: vec![cell_op, val_op],
+                        dest,
+                        target: next,
+                        cancel: None,
+                    },
+                    span,
+                );
+                self.cur = next;
+            }
+            ExprKind::ClosureCall {
+                closure,
+                mode,
+                args,
+            } => {
+                let place = self.place(closure);
+                let operands: Vec<Operand> = args.iter().map(|a| self.operand(a)).collect();
+                let target = self.new_block(span);
+                let cl_ty = self.closed(closure.ty);
+                let closure_suspends = resolve_closure_for_suspend(self.mono.types, cl_ty)
+                    .is_some_and(|(o, i)| {
+                        self.mono
+                            .cl_susp
+                            .get(o)
+                            .and_then(|v| v.get(i))
+                            .copied()
+                            .unwrap_or(false)
+                    });
+                let cancel = if closure_suspends && !self.in_defer_unwind {
+                    Some(self.build_cancel_block(span))
+                } else {
+                    None
+                };
+                self.terminate(
+                    Terminator::Call {
+                        callee: Callee::Closure {
+                            closure: place,
+                            mode: *mode,
+                        },
+                        args: operands,
+                        dest,
+                        target,
+                        cancel,
+                    },
+                    span,
+                );
+                self.cur = target;
+            }
+            ExprKind::TraitCall {
+                trait_ref,
+                trait_args,
+                method_args,
+                self_ty,
+                method,
+                args,
+            } => {
+                let closed_self = self.closed(*self_ty);
+                let closed_args: Vec<Ty> = trait_args.iter().map(|a| self.closed(*a)).collect();
+                let closed_method_args: Vec<Ty> =
+                    method_args.iter().map(|a| self.closed(*a)).collect();
+                let mut found: Option<(FnRef, Vec<Ty>)> = None;
+                let impls = self.mono.items.trait_impls.clone();
+                for imp in &impls {
+                    if imp.trait_ref != *trait_ref {
+                        continue;
+                    }
+                    let Some(impl_args) =
+                        self.mono
+                            .items
+                            .match_impl(imp, closed_self, self.mono.types)
+                    else {
+                        continue;
+                    };
+                    let imp_targs: Vec<Ty> = imp
+                        .trait_args
+                        .iter()
+                        .map(|t| {
+                            let s = self.mono.types.subst(*t, &impl_args);
+                            self.mono.items.normalize_ty(s, self.mono.types)
+                        })
+                        .collect();
+                    if imp_targs != closed_args {
+                        continue;
+                    }
+                    if let Some((_, fn_ref)) = imp.methods.iter().find(|(n, _)| n == method) {
+                        found = Some((*fn_ref, impl_args));
+                        break;
+                    }
+                }
+                let Some((fn_ref, mut full_args)) = found else {
+                    self.failed = true;
+                    return;
+                };
+                full_args.extend(closed_method_args);
+                let operands: Vec<Operand> = args.iter().map(|a| self.operand(a)).collect();
+                let Some(f) = self.mono.instance(fn_ref, full_args, span) else {
+                    self.failed = true;
+                    return;
+                };
+                let target = self.new_block(span);
+                let callee_suspends = self
+                    .mono
+                    .fn_susp
+                    .get(fn_ref.0 as usize)
+                    .copied()
+                    .unwrap_or(false);
+                let cancel = if callee_suspends && !self.in_defer_unwind {
+                    Some(self.build_cancel_block(span))
+                } else {
+                    None
+                };
+                self.terminate(
+                    Terminator::Call {
+                        callee: Callee::Direct(f),
+                        args: operands,
+                        dest,
+                        target,
+                        cancel,
+                    },
+                    span,
+                );
+                self.cur = target;
+            }
+            ExprKind::DynCall { object, slot, args } => {
+                let obj = self.operand(object);
+                let operands: Vec<Operand> = args.iter().map(|a| self.operand(a)).collect();
+                let target = self.new_block(span);
+                self.terminate(
+                    Terminator::Call {
+                        callee: Callee::DynSlot {
+                            object: obj,
+                            slot: *slot,
+                        },
+                        args: operands,
+                        dest,
+                        target,
+                        cancel: None,
+                    },
+                    span,
+                );
+                self.cur = target;
+            }
+            ExprKind::IndirectCall { callee, args } => {
+                let target_fn = self.operand(callee);
+                let operands: Vec<Operand> = args.iter().map(|a| self.operand(a)).collect();
+                let target = self.new_block(span);
+                self.terminate(
+                    Terminator::Call {
+                        callee: Callee::Indirect(target_fn),
+                        args: operands,
+                        dest,
+                        target,
+                        cancel: None,
+                    },
+                    span,
+                );
+                self.cur = target;
+            }
+            ExprKind::Len(inner) => {
+                let place = self.place(inner);
+                let usize_ty = self.mono.module.tys.intern(TyKind::Int(IntTy::Usize));
+                let i64_ty = self.mono.module.tys.intern(TyKind::Int(IntTy::I64));
+                let raw = self.temp(usize_ty);
+                self.assign(Place::local(raw), Rvalue::Len(place), span);
+                self.assign(
+                    dest,
+                    Rvalue::Convert {
+                        operand: Operand::Copy(Place::local(raw)),
+                        to: i64_ty,
+                    },
+                    span,
+                );
+            }
+            ExprKind::ForeignCall { callee, args } => {
+                let operands: Vec<Operand> = args.iter().map(|a| self.operand(a)).collect();
+                let target = self.new_block(span);
+                self.terminate(
+                    Terminator::Call {
+                        callee: Callee::Foreign(ForeignId(callee.0)),
+                        args: operands,
+                        dest,
+                        target,
+                        cancel: None,
+                    },
+                    span,
+                );
+                self.cur = target;
+            }
+            ExprKind::Intrinsic { op, args } => {
+                if *op == IntrinsicOp::OwnedDynCreate
+                    && let [arg0] = args.as_slice()
+                {
+                    let closed_ret = self.closed(e.ty);
+                    if let TyData::ErrorUnion { ok, .. } = *self.mono.types.data(closed_ret)
+                        && let TyData::OwnedDyn {
+                            trait_ref: tr,
+                            trait_args,
+                            assoc_bindings,
+                            ..
+                        } = self.mono.types.data(ok).clone()
+                    {
+                        let closed_concrete = self.closed(arg0.ty);
+                        self.mono.ensure_dyn_impl(
+                            tr,
+                            &trait_args,
+                            &assoc_bindings,
+                            closed_concrete,
+                            span,
+                        );
+                    }
+                }
+                let operands: Vec<Operand> = args.iter().map(|a| self.operand(a)).collect();
+                let target = self.new_block(span);
+                let cancel = if *op == IntrinsicOp::TaskYield && !self.in_defer_unwind {
+                    Some(self.build_cancel_block(span))
+                } else {
+                    None
+                };
+                self.terminate(
+                    Terminator::Call {
+                        callee: Callee::Intrinsic(*op),
+                        args: operands,
+                        dest,
+                        target,
+                        cancel,
+                    },
+                    span,
+                );
+                self.cur = target;
+            }
+            ExprKind::ManagedCreate { fields, .. } => {
+                let operands: Vec<Operand> = fields.iter().map(|f| self.operand(f)).collect();
+                let target = self.new_block(span);
+                self.terminate(
+                    Terminator::Call {
+                        callee: Callee::Intrinsic(IntrinsicOp::ManagedCreate),
+                        args: operands,
+                        dest,
+                        target,
+                        cancel: None,
+                    },
+                    span,
+                );
+                self.cur = target;
+            }
+            ExprKind::Try(inner) => {
+                let is_temp = !is_place(&inner.kind);
+                let src = self.place(inner);
+                let inner_ty = self.ty(inner.ty, inner.span);
+                if let TyKind::ErrorUnion {
+                    ok: ok_ty,
+                    err: err_ty,
+                } = self.tys().kind(inner_ty).clone()
+                {
+                    let bool_ty = self.mono.module.tys.intern(TyKind::Bool);
+                    let tag = self.temp(bool_ty);
+                    self.assign(Place::local(tag), Rvalue::ErrorArm(src.clone()), span);
+                    let ok_bb = self.new_block(span);
+                    let err_bb = self.new_block(span);
+                    self.terminate(
+                        Terminator::Switch {
+                            discr: Operand::Copy(Place::local(tag)),
+                            arms: vec![(1, ok_bb)],
+                            otherwise: err_bb,
+                        },
+                        span,
+                    );
+                    // Error arm: extract error payload, auto-inject into union if needed, settle temp, wrap into enclosing error union, unwind and return.
+                    self.cur = err_bb;
+                    let err_place = src.clone().project(Projection::ErrorArm(false));
+                    if let Some(r) = self.ret {
+                        let ret_err_ty = if let TyKind::ErrorUnion { err, .. } =
+                            self.tys().kind(self.sig.result)
+                        {
+                            Some(*err)
+                        } else {
+                            None
+                        };
+                        let injected_err = if ret_err_ty == Some(err_ty) {
+                            self.use_place(err_place, err_ty)
+                        } else if let Some(ret_err_ty) = ret_err_ty
+                            && let TyKind::Adt {
+                                adt: ret_err_adt,
+                                args: ret_err_args,
+                            } = *self.tys().kind(ret_err_ty)
+                        {
+                            let direct_variant = self
+                                .tys()
+                                .adt(ret_err_adt)
+                                .variants
+                                .iter()
+                                .position(|v| v.fields.len() == 1 && v.fields[0].ty == err_ty);
+                            if let Some(v_idx) = direct_variant {
+                                let err_val = self.use_place(err_place, err_ty);
+                                let u_tmp = self.temp(ret_err_ty);
+                                self.assign(
+                                    Place::local(u_tmp),
+                                    Rvalue::Aggregate {
+                                        kind: AggregateKind::Adt {
+                                            adt: ret_err_adt,
+                                            variant: VariantIdx(v_idx as u32),
+                                            args: ret_err_args,
+                                        },
+                                        operands: vec![err_val],
+                                    },
+                                    span,
+                                );
+                                self.use_place(Place::local(u_tmp), ret_err_ty)
+                            } else if let TyKind::Adt {
+                                adt: src_err_adt,
+                                args: src_err_args,
+                            } = *self.tys().kind(err_ty)
+                            {
+                                let src_variants: Vec<TyId> = self
+                                    .tys()
+                                    .adt(src_err_adt)
+                                    .variants
+                                    .iter()
+                                    .filter_map(|v| (v.fields.len() == 1).then_some(v.fields[0].ty))
+                                    .collect();
+                                let dst_variants: Vec<TyId> = self
+                                    .tys()
+                                    .adt(ret_err_adt)
+                                    .variants
+                                    .iter()
+                                    .filter_map(|v| (v.fields.len() == 1).then_some(v.fields[0].ty))
+                                    .collect();
+                                if src_variants.len() == self.tys().adt(src_err_adt).variants.len()
+                                    && src_variants.iter().all(|st| dst_variants.contains(st))
+                                {
+                                    let u_tmp = self.temp(ret_err_ty);
+                                    let i32_ty =
+                                        self.mono.module.tys.intern(TyKind::Int(IntTy::I32));
+                                    let d_tag = self.temp(i32_ty);
+                                    self.assign(
+                                        Place::local(d_tag),
+                                        Rvalue::Discriminant(err_place.clone()),
+                                        span,
+                                    );
+                                    let join_bb = self.new_block(span);
+                                    let mut arms = Vec::with_capacity(src_variants.len());
+                                    let mut arm_bbs = Vec::with_capacity(src_variants.len());
+                                    for (sv_i, &sv_ty) in src_variants.iter().enumerate() {
+                                        let bb = self.new_block(span);
+                                        let dv_i = dst_variants
+                                            .iter()
+                                            .position(|&dt| dt == sv_ty)
+                                            .unwrap_or(0);
+                                        arms.push((sv_i as u128, bb));
+                                        arm_bbs.push((sv_i, dv_i, sv_ty, bb));
+                                    }
+                                    let trap_bb = self.new_block(span);
+                                    self.terminate(
+                                        Terminator::Switch {
+                                            discr: Operand::Copy(Place::local(d_tag)),
+                                            arms,
+                                            otherwise: trap_bb,
+                                        },
+                                        span,
+                                    );
+                                    self.cur = trap_bb;
+                                    self.terminate(
+                                        Terminator::Trap(zil_ir::body::TrapKind::Explicit),
+                                        span,
+                                    );
+                                    for (sv_i, dv_i, sv_ty, bb) in arm_bbs {
+                                        self.cur = bb;
+                                        let mut fp = err_place.clone();
+                                        fp.projections.push(Projection::Field(FieldRef {
+                                            adt: src_err_adt,
+                                            variant: VariantIdx(sv_i as u32),
+                                            field: FieldIdx(0),
+                                            args: src_err_args,
+                                        }));
+                                        let fv = self.use_place(fp, sv_ty);
+                                        self.assign(
+                                            Place::local(u_tmp),
+                                            Rvalue::Aggregate {
+                                                kind: AggregateKind::Adt {
+                                                    adt: ret_err_adt,
+                                                    variant: VariantIdx(dv_i as u32),
+                                                    args: ret_err_args,
+                                                },
+                                                operands: vec![fv],
+                                            },
+                                            span,
+                                        );
+                                        self.goto(join_bb, span);
+                                    }
+                                    self.cur = join_bb;
+                                    self.use_place(Place::local(u_tmp), ret_err_ty)
+                                } else {
+                                    self.failed = true;
+                                    self.use_place(err_place, err_ty)
+                                }
+                            } else {
+                                self.failed = true;
+                                self.use_place(err_place, err_ty)
+                            }
+                        } else {
+                            self.use_place(err_place, err_ty)
+                        };
+                        self.assign(
+                            Place::local(r),
+                            Rvalue::ErrorUnion {
+                                ok: false,
+                                value: injected_err,
+                                ty: self.sig.result,
+                            },
+                            span,
+                        );
+                    }
+                    if is_temp && let Some(tl) = src.as_local() {
+                        self.push(InstructionKind::StorageDead(tl), span);
+                    }
+                    self.unwind_to(0, span);
+                    let ret_op = match self.ret {
+                        Some(r) => self.use_place(Place::local(r), self.sig.result),
+                        None => Operand::Const(ConstValue::Unit),
+                    };
+                    self.terminate(Terminator::Return { value: ret_op }, span);
+                    // Success arm: extract ok payload into `dest` and settle the temp immediately.
+                    self.cur = ok_bb;
+                    let ok_place = src.clone().project(Projection::ErrorArm(true));
+                    let ok_val = self.use_place(ok_place, ok_ty);
+                    self.assign(dest, Rvalue::Use(ok_val), span);
+                    if is_temp && let Some(tl) = src.as_local() {
+                        self.push(InstructionKind::StorageDead(tl), span);
+                    }
+                } else if matches!(self.tys().kind(inner_ty), TyKind::Adt { .. }) {
+                    let t = self.mono.types.subst(inner.ty, &self.subst);
+                    let closed = self.mono.items.normalize_ty(t, self.mono.types);
+                    let closed = self.mono.types.shallow(closed);
+                    let TyData::Adt {
+                        adt: AdtRef(0),
+                        args,
+                        ..
+                    } = self.mono.types.data(closed).clone()
+                    else {
+                        self.failed = true;
+                        return;
+                    };
+                    if args.len() != 1 {
+                        self.failed = true;
+                        return;
+                    }
+                    let ok_ty = self.ty(args[0], inner.span);
+                    let i32_ty = self.mono.module.tys.intern(TyKind::Int(IntTy::I32));
+                    let tag = self.temp(i32_ty);
+                    self.assign(Place::local(tag), Rvalue::Discriminant(src.clone()), span);
+                    let ok_bb = self.new_block(span);
+                    let none_bb = self.new_block(span);
+                    self.terminate(
+                        Terminator::Switch {
+                            discr: Operand::Copy(Place::local(tag)),
+                            arms: vec![(1, ok_bb)],
+                            otherwise: none_bb,
+                        },
+                        span,
+                    );
+                    // None arm: return Option.None (or .ok(Option.None) for U?!E).
+                    self.cur = none_bb;
+                    if let Some(r) = self.ret {
+                        if let TyKind::Adt {
+                            adt: ret_adt,
+                            args: ret_args,
+                        } = *self.tys().kind(self.sig.result)
+                        {
+                            self.assign(
+                                Place::local(r),
+                                Rvalue::Aggregate {
+                                    kind: AggregateKind::Adt {
+                                        adt: ret_adt,
+                                        variant: VariantIdx(0),
+                                        args: ret_args,
+                                    },
+                                    operands: Vec::new(),
+                                },
+                                span,
+                            );
+                        } else if let TyKind::ErrorUnion { ok: ret_ok_ty, .. } =
+                            *self.tys().kind(self.sig.result)
+                        {
+                            if let TyKind::Adt {
+                                adt: ret_adt,
+                                args: ret_args,
+                            } = *self.tys().kind(ret_ok_ty)
+                            {
+                                let none_tmp = self.temp(ret_ok_ty);
+                                self.assign(
+                                    Place::local(none_tmp),
+                                    Rvalue::Aggregate {
+                                        kind: AggregateKind::Adt {
+                                            adt: ret_adt,
+                                            variant: VariantIdx(0),
+                                            args: ret_args,
+                                        },
+                                        operands: Vec::new(),
+                                    },
+                                    span,
+                                );
+                                let none_op = self.use_place(Place::local(none_tmp), ret_ok_ty);
+                                self.assign(
+                                    Place::local(r),
+                                    Rvalue::ErrorUnion {
+                                        ok: true,
+                                        value: none_op,
+                                        ty: self.sig.result,
+                                    },
+                                    span,
+                                );
+                            } else {
+                                self.failed = true;
+                                return;
+                            }
+                        } else {
+                            self.failed = true;
+                            return;
+                        }
+                    }
+                    if is_temp && let Some(tl) = src.as_local() {
+                        self.push(InstructionKind::StorageDead(tl), span);
+                    }
+                    self.unwind_to(0, span);
+                    let ret_op = match self.ret {
+                        Some(r) => self.use_place(Place::local(r), self.sig.result),
+                        None => Operand::Const(ConstValue::Unit),
+                    };
+                    self.terminate(Terminator::Return { value: ret_op }, span);
+                    // Some arm: extract payload field 0 into `dest` and settle temp.
+                    self.cur = ok_bb;
+                    let mut ok_place = src.clone();
+                    match self.field_ref(&src, AdtRef(0), 1, 0, &args, span) {
+                        Some(f) => ok_place.projections.push(Projection::Field(f)),
+                        None => {
+                            self.failed = true;
+                            return;
+                        }
+                    }
+                    let ok_val = self.use_place(ok_place, ok_ty);
+                    self.assign(dest, Rvalue::Use(ok_val), span);
+                    if is_temp && let Some(tl) = src.as_local() {
+                        self.push(InstructionKind::StorageDead(tl), span);
+                    }
+                } else {
+                    self.failed = true;
+                }
+            }
+            ExprKind::CtEval(inner) => {
+                let ty = self.ty(e.ty, span);
+                if let Some(val) = self.eval_ct(inner, e.ty, span) {
+                    self.emit_ct_value(dest, &val, ty, span);
+                }
+            }
+            ExprKind::UnsafeBlock(inner) => {
+                self.enter_frame();
+                self.push(InstructionKind::UnsafeEnter, span);
+                if let Some(f) = self.frames.last_mut() {
+                    f.cleanups.push(FrameCleanup::UnsafeExit);
+                }
+                self.into(dest, inner);
+                self.exit_frame(span);
+            }
+            ExprKind::Block(stmts) => {
+                self.enter_frame();
+                let last_idx = stmts.len().saturating_sub(1);
+                for (i, s) in stmts.iter().enumerate() {
+                    match s {
+                        Stmt::Let { pattern, init } => self.let_stmt(pattern, init),
+                        Stmt::Expr(x) if i == last_idx => self.into(dest.clone(), x),
+                        Stmt::Expr(x) => self.effect(x),
+                        Stmt::Defer(x) => {
+                            if let Some(f) = self.frames.last_mut() {
+                                f.cleanups.push(FrameCleanup::Defer(x.clone()));
+                            }
+                        }
+                    }
+                }
+                if !matches!(stmts.last(), Some(Stmt::Expr(_))) {
+                    let unit = self.tys().lookup(&TyKind::Unit);
+                    if Some(self.ty(e.ty, span)) == unit {
+                        self.assign(dest, Rvalue::Use(Operand::Const(ConstValue::Unit)), span);
+                    }
+                }
+                self.exit_frame(span);
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                let unit = self.tys().lookup(&TyKind::Unit);
+                if Some(self.ty(e.ty, span)) == unit {
+                    self.lower_match(scrutinee, arms, None, span);
+                    self.assign(dest, Rvalue::Use(Operand::Const(ConstValue::Unit)), span);
+                } else {
+                    self.lower_match(scrutinee, arms, Some(dest), span);
+                }
+            }
+            ExprKind::Trap => {
+                self.terminate(Terminator::Trap(zil_ir::body::TrapKind::Explicit), span);
+            }
+            ExprKind::Loop(_)
+            | ExprKind::While { .. }
+            | ExprKind::Break
+            | ExprKind::Continue
+            | ExprKind::Return(_)
+            | ExprKind::Assign { .. }
+            | ExprKind::Swap { .. } => {
+                self.effect(e);
+                let unit = self.tys().lookup(&TyKind::Unit);
+                if Some(self.ty(e.ty, span)) == unit {
+                    self.assign(dest, Rvalue::Use(Operand::Const(ConstValue::Unit)), span);
+                }
+            }
+            ExprKind::Replace { place, value } => {
+                let ty = self.ty(place.ty, place.span);
+                let p = self.place(place);
+                let rv = self.rvalue(value);
+                let v = self.temp(ty);
+                self.assign(Place::local(v), rv, span);
+                if let Some(dl) = dest.as_local() {
+                    self.push(
+                        InstructionKind::Replace {
+                            place: p,
+                            value: Operand::Move(Place::local(v)),
+                            old: dl,
+                        },
+                        span,
+                    );
+                } else {
+                    let old = self.temp(ty);
+                    self.push(
+                        InstructionKind::Replace {
+                            place: p,
+                            value: Operand::Move(Place::local(v)),
+                            old,
+                        },
+                        span,
+                    );
+                    self.assign(dest, Rvalue::Use(Operand::Move(Place::local(old))), span);
+                }
+            }
+            ExprKind::Lit(_)
+            | ExprKind::ConstGeneric(_)
+            | ExprKind::StaticUtf(_)
+            | ExprKind::Local(_)
+            | ExprKind::Capture(_)
+            | ExprKind::Field { .. }
+            | ExprKind::TupleField { .. }
+            | ExprKind::Index { .. }
+            | ExprKind::Deref(_)
+            | ExprKind::ScopeDeref { .. }
+            | ExprKind::Borrow { .. }
+            | ExprKind::AddrOf { .. }
+            | ExprKind::PtrCast { .. }
+            | ExprKind::PtrAdd { .. }
+            | ExprKind::SliceBorrow { .. }
+            | ExprKind::Give(_)
+            | ExprKind::FnRef { .. }
+            | ExprKind::ForeignRef(_)
+            | ExprKind::Closure { .. }
+            | ExprKind::ClosureFnRef(_)
+            | ExprKind::Describe(_)
+            | ExprKind::ErrorInject { .. }
+            | ExprKind::UnionInject { .. }
+            | ExprKind::Unary { .. }
+            | ExprKind::Binary { .. }
+            | ExprKind::Convert { .. }
+            | ExprKind::Adt { .. }
+            | ExprKind::Tuple(_)
+            | ExprKind::Array(_) => {
+                let rv = self.rvalue(e);
+                self.assign(dest, rv, span);
+            }
+        }
+    }
+
+    pub(super) fn is_ct_escapable(&mut self, ty: Ty, depth: u32) -> bool {
+        if depth > 64 {
+            return false;
+        }
+        let ty = self.mono.items.normalize_ty(ty, self.mono.types);
+        let data = self.mono.types.data(self.mono.types.shallow(ty)).clone();
+        match data {
+            TyData::Unit
+            | TyData::Bool
+            | TyData::Int(_)
+            | TyData::Float(_)
+            | TyData::FnPtr { .. } => true,
+            TyData::Tuple(items) => items.iter().all(|t| self.is_ct_escapable(*t, depth + 1)),
+            TyData::Array { element, .. } => self.is_ct_escapable(element, depth + 1),
+            TyData::ErrorUnion { ok, err } => {
+                self.is_ct_escapable(ok, depth + 1) && self.is_ct_escapable(err, depth + 1)
+            }
+            TyData::Adt { adt, args, .. } => {
+                let decl = self.mono.items.adt(adt);
+                match decl.kind {
+                    AdtKind::Record | AdtKind::Enum => {
+                        let fields: Vec<Ty> = decl
+                            .variants
+                            .iter()
+                            .flat_map(|v| v.fields.iter().map(|f| f.ty))
+                            .collect();
+                        fields.into_iter().all(|f| {
+                            let ft = self.mono.types.subst(f, &args);
+                            self.is_ct_escapable(ft, depth + 1)
+                        })
+                    }
+                    AdtKind::Package | AdtKind::Resource => false,
+                }
+            }
+            TyData::Type
+            | TyData::Never
+            | TyData::Slice(_)
+            | TyData::Ref { .. }
+            | TyData::ScopePtr { .. }
+            | TyData::RawPtr { .. }
+            | TyData::Managed(_)
+            | TyData::Desc(_)
+            | TyData::Opaque(_)
+            | TyData::Union(_)
+            | TyData::Closure { .. }
+            | TyData::ImplCallable { .. }
+            | TyData::Dyn { .. }
+            | TyData::OwnedDyn { .. }
+            | TyData::Param(_)
+            | TyData::ConstParam(_)
+            | TyData::ConstU32(_)
+            | TyData::ArrayConst { .. }
+            | TyData::SelfParam
+            | TyData::Assoc { .. }
+            | TyData::Var(_)
+            | TyData::Error => false,
+        }
+    }
+
+    pub(super) fn eval_ct(&mut self, inner: &Expr, result_ty: Ty, span: Span) -> Option<CtValue> {
+        if self.mono.ct.is_none() {
+            self.mono
+                .diags
+                .push(diag::unsupported("compile-time evaluation", span));
+            self.failed = true;
+            return None;
+        }
+        let closed_ty = self.closed(result_ty);
+        if !self.mono.is_ct_eval && !self.is_ct_escapable(closed_ty, 0) {
+            self.mono.diags.push(diag::error(
+                diag::RESOURCE_TYPE,
+                span,
+                "non-serializable or owning value cannot escape from compile-time evaluation to runtime",
+            ));
+            self.failed = true;
+            return None;
+        }
+        let subst = self.subst.clone();
+        let ct_handle = self.mono.ct.take();
+        let mut ct_mono = Mono::new(
+            self.mono.items,
+            self.mono.types,
+            self.mono.thir,
+            self.mono.diags,
+            self.mono.limits,
+            ct_handle,
+        );
+        ct_mono.is_ct_eval = true;
+        ct_mono.lower_foreigns();
+        let Some(result) = ct_mono.lower_ty(closed_ty, span) else {
+            self.mono.ct = ct_mono.ct.take();
+            self.failed = true;
+            return None;
+        };
+        let sig = FnSig {
+            params: Vec::new(),
+            result,
+            type_params: 0,
+            region_params: 0,
+            role: FnRole::Normal,
+            resume_mode: ResumeMode::Local,
+            state_contracts: Vec::new(),
+        };
+        let body_expr = if ct_mono.types.is_never(inner.ty) {
+            inner.clone()
+        } else {
+            Expr {
+                kind: ExprKind::Return(Some(Box::new(inner.clone()))),
+                ty: inner.ty,
+                span,
+            }
+        };
+        let synthetic_thir = ThirFn {
+            locals: self.locals_info.clone(),
+            params: Vec::new(),
+            body: body_expr,
+            closures: Vec::new(),
+            opaque_return: None,
+        };
+        let mut b = Builder::new(
+            &mut ct_mono,
+            self.owner_fn,
+            &synthetic_thir,
+            subst,
+            self.scope_addrs.clone(),
+            sig.clone(),
+        );
+        b.function(&synthetic_thir);
+        let failed = b.failed;
+        let (body, _) = b.finish();
+        if failed {
+            self.mono.ct = ct_mono.ct.take();
+            self.failed = true;
+            return None;
+        }
+        let entry = FnId::from_index(ct_mono.module.functions.len());
+        ct_mono.module.functions.push(Function {
+            name: "$ct_eval".to_string(),
+            sig,
+            body,
+        });
+        ct_mono.run();
+        let ct_module = std::mem::take(&mut ct_mono.module);
+        self.mono.ct = ct_mono.ct.take();
+        drop(ct_mono);
+        let evaluator = self.mono.ct.as_deref_mut()?;
+        match evaluator.eval(ct_module, entry, span) {
+            Ok(v) => Some(v),
+            Err(d) => {
+                self.mono.diags.push(d);
+                self.failed = true;
+                None
+            }
+        }
+    }
+
+    pub(super) fn emit_ct_value(&mut self, dest: Place, val: &CtValue, ty: TyId, span: Span) {
+        match val {
+            CtValue::Unit => {
+                self.assign(dest, Rvalue::Use(Operand::Const(ConstValue::Unit)), span);
+            }
+            CtValue::Bool(b) => {
+                self.assign(
+                    dest,
+                    Rvalue::Use(Operand::Const(ConstValue::Bool(*b))),
+                    span,
+                );
+            }
+            CtValue::Int { ty: ity, bits } => {
+                self.assign(
+                    dest,
+                    Rvalue::Use(Operand::Const(ConstValue::Int {
+                        ty: *ity,
+                        bits: *bits,
+                    })),
+                    span,
+                );
+            }
+            CtValue::Float { ty: fty, bits } => {
+                self.assign(
+                    dest,
+                    Rvalue::Use(Operand::Const(ConstValue::Float {
+                        ty: *fty,
+                        bits: *bits,
+                    })),
+                    span,
+                );
+            }
+            CtValue::Aggregate { variant, fields } => {
+                let kind_ty = self.tys().kind(ty).clone();
+                match kind_ty {
+                    TyKind::Tuple(elem_tys) => {
+                        let mut ops = Vec::with_capacity(fields.len());
+                        for (f, ft) in fields.iter().zip(elem_tys) {
+                            ops.push(self.emit_ct_operand(f, ft, span));
+                        }
+                        self.assign(
+                            dest,
+                            Rvalue::Aggregate {
+                                kind: AggregateKind::Tuple,
+                                operands: ops,
+                            },
+                            span,
+                        );
+                    }
+                    TyKind::Array { element, .. } => {
+                        let mut ops = Vec::with_capacity(fields.len());
+                        for f in fields {
+                            ops.push(self.emit_ct_operand(f, element, span));
+                        }
+                        self.assign(
+                            dest,
+                            Rvalue::Aggregate {
+                                kind: AggregateKind::Array { element },
+                                operands: ops,
+                            },
+                            span,
+                        );
+                    }
+                    TyKind::Adt { adt, args } => {
+                        let v_idx = VariantIdx(variant.unwrap_or(0));
+                        let mut ops = Vec::with_capacity(fields.len());
+                        for (i, f) in fields.iter().enumerate() {
+                            let ft = self
+                                .tys()
+                                .field_ty(adt, v_idx, FieldIdx::from_index(i), args)
+                                .unwrap_or_else(|| self.mono.module.tys.intern(TyKind::Unit));
+                            ops.push(self.emit_ct_operand(f, ft, span));
+                        }
+                        self.assign(
+                            dest,
+                            Rvalue::Aggregate {
+                                kind: AggregateKind::Adt {
+                                    adt,
+                                    variant: v_idx,
+                                    args,
+                                },
+                                operands: ops,
+                            },
+                            span,
+                        );
+                    }
+                    TyKind::Unit
+                    | TyKind::Bool
+                    | TyKind::Never
+                    | TyKind::Int(_)
+                    | TyKind::Float(_)
+                    | TyKind::Slice(_)
+                    | TyKind::Ref { .. }
+                    | TyKind::ScopePtr { .. }
+                    | TyKind::RawPtr { .. }
+                    | TyKind::Managed(_)
+                    | TyKind::Desc(_)
+                    | TyKind::ErrorUnion { .. }
+                    | TyKind::FnPtr { .. }
+                    | TyKind::Closure { .. }
+                    | TyKind::Dyn { .. }
+                    | TyKind::OwnedDyn { .. }
+                    | TyKind::Param(_)
+                    | TyKind::Opaque(_) => {
+                        self.failed = true;
+                    }
+                }
+            }
+            CtValue::ErrorUnion { ok, payload } => {
+                let TyKind::ErrorUnion {
+                    ok: ok_ty,
+                    err: err_ty,
+                } = self.tys().kind(ty).clone()
+                else {
+                    self.failed = true;
+                    return;
+                };
+                let arm_ty = if *ok { ok_ty } else { err_ty };
+                let op = self.emit_ct_operand(payload, arm_ty, span);
+                self.assign(
+                    dest,
+                    Rvalue::ErrorUnion {
+                        ok: *ok,
+                        value: op,
+                        ty,
+                    },
+                    span,
+                );
+            }
+        }
+    }
+
+    pub(super) fn emit_ct_operand(&mut self, val: &CtValue, ty: TyId, span: Span) -> Operand {
+        match val {
+            CtValue::Unit => Operand::Const(ConstValue::Unit),
+            CtValue::Bool(b) => Operand::Const(ConstValue::Bool(*b)),
+            CtValue::Int { ty: ity, bits } => Operand::Const(ConstValue::Int {
+                ty: *ity,
+                bits: *bits,
+            }),
+            CtValue::Float { ty: fty, bits } => Operand::Const(ConstValue::Float {
+                ty: *fty,
+                bits: *bits,
+            }),
+            CtValue::Aggregate { .. } | CtValue::ErrorUnion { .. } => {
+                let t = self.temp(ty);
+                self.emit_ct_value(Place::local(t), val, ty, span);
+                self.use_place(Place::local(t), ty)
+            }
+        }
+    }
+
+    /// Evaluates a boolean and returns the (true, false) successor blocks.
+    pub(super) fn branch(&mut self, cond: &Expr) -> (BlockId, BlockId) {
+        let c = self.operand(cond);
+        let t = self.new_block(cond.span);
+        let f = self.new_block(cond.span);
+        self.terminate(
+            Terminator::Switch {
+                discr: c,
+                arms: vec![(0, f)],
+                otherwise: t,
+            },
+            cond.span,
+        );
+        (t, f)
+    }
+
+    // ---- statements --------------------------------------------------------
+
+    pub(super) fn effect(&mut self, e: &Expr) {
+        let span = e.span;
+        match &e.kind {
+            ExprKind::UnsafeBlock(inner) => {
+                self.enter_frame();
+                self.push(InstructionKind::UnsafeEnter, span);
+                if let Some(f) = self.frames.last_mut() {
+                    f.cleanups.push(FrameCleanup::UnsafeExit);
+                }
+                self.effect(inner);
+                self.exit_frame(span);
+            }
+            ExprKind::Block(stmts) => {
+                self.enter_frame();
+                for s in stmts {
+                    match s {
+                        Stmt::Let { pattern, init } => self.let_stmt(pattern, init),
+                        Stmt::Expr(x) => self.effect(x),
+                        Stmt::Defer(x) => {
+                            if let Some(f) = self.frames.last_mut() {
+                                f.cleanups.push(FrameCleanup::Defer(x.clone()));
+                            }
+                        }
+                    }
+                }
+                self.exit_frame(span);
+            }
+            ExprKind::If {
+                cond,
+                then,
+                otherwise,
+            } => {
+                let (t, f) = self.branch(cond);
+                let join = self.new_block(span);
+                self.cur = t;
+                self.effect(then);
+                self.goto(join, span);
+                self.cur = f;
+                if let Some(o) = otherwise {
+                    self.effect(o);
+                }
+                self.goto(join, span);
+                self.cur = join;
+            }
+            ExprKind::Match { scrutinee, arms } => self.lower_match(scrutinee, arms, None, span),
+            ExprKind::Loop(body) => {
+                let head = self.new_block(span);
+                let exit = self.new_block(span);
+                self.goto(head, span);
+                self.cur = head;
+                self.loops.push(LoopFrame {
+                    break_to: exit,
+                    continue_to: head,
+                    depth: self.frames.len(),
+                });
+                self.effect(body);
+                self.loops.pop();
+                self.goto(head, span);
+                self.cur = exit;
+            }
+            ExprKind::While { cond, body } => {
+                let head = self.new_block(span);
+                let exit = self.new_block(span);
+                self.goto(head, span);
+                self.cur = head;
+                let (t, f) = self.branch(cond);
+                self.cur = f;
+                self.goto(exit, span);
+                self.cur = t;
+                self.loops.push(LoopFrame {
+                    break_to: exit,
+                    continue_to: head,
+                    depth: self.frames.len(),
+                });
+                self.effect(body);
+                self.loops.pop();
+                self.goto(head, span);
+                self.cur = exit;
+            }
+            ExprKind::Trap => {
+                self.terminate(Terminator::Trap(zil_ir::body::TrapKind::Explicit), span);
+            }
+            ExprKind::Break | ExprKind::Continue => {
+                let Some(l) = self.loops.last() else {
+                    self.failed = true;
+                    return;
+                };
+                let (depth, target) = if matches!(e.kind, ExprKind::Break) {
+                    (l.depth, l.break_to)
+                } else {
+                    (l.depth, l.continue_to)
+                };
+                self.unwind_to(depth, span);
+                self.goto(target, span);
+            }
+            ExprKind::Return(value) => {
+                if let (Some(v), Some(r)) = (value, self.ret) {
+                    self.into(Place::local(r), v);
+                }
+                self.unwind_to(0, span);
+                let operand = match self.ret {
+                    Some(r) => {
+                        let ty = self.sig.result;
+                        self.use_place(Place::local(r), ty)
+                    }
+                    None => Operand::Const(ConstValue::Unit),
+                };
+                self.terminate(Terminator::Return { value: operand }, span);
+            }
+            ExprKind::Assign { place, op, value } => {
+                let ty = self.ty(place.ty, place.span);
+                let p = self.place(place);
+                let rv = match op {
+                    Some(op) => {
+                        let rhs = self.operand(value);
+                        Rvalue::Binary {
+                            op: *op,
+                            lhs: Operand::Copy(p.clone()),
+                            rhs,
+                        }
+                    }
+                    None => self.rvalue(value),
+                };
+                if !self.needs_cleanup(ty) {
+                    self.assign(p, rv, span);
+                } else if p.first_deref().is_some() {
+                    let v = self.temp(ty);
+                    self.assign(Place::local(v), rv, span);
+                    let old = self.temp(ty);
+                    self.push(
+                        InstructionKind::Replace {
+                            place: p,
+                            value: Operand::Move(Place::local(v)),
+                            old,
+                        },
+                        span,
+                    );
+                    self.push(
+                        InstructionKind::Drop {
+                            place: Place::local(old),
+                        },
+                        span,
+                    );
+                } else {
+                    let v = self.temp(ty);
+                    self.assign(Place::local(v), rv, span);
+                    let idx = self.blocks[self.cur.index()].instructions.len();
+                    self.push(InstructionKind::Drop { place: p.clone() }, span);
+                    self.auto_drops.insert((self.cur, idx));
+                    self.assign(p, Rvalue::Use(Operand::Move(Place::local(v))), span);
+                }
+            }
+            ExprKind::Swap { left, right } => {
+                let lp = self.place(left);
+                let rp = self.place(right);
+                self.push(
+                    InstructionKind::Swap {
+                        left: lp,
+                        right: rp,
+                    },
+                    span,
+                );
+            }
+            ExprKind::Lit(_)
+            | ExprKind::ConstGeneric(_)
+            | ExprKind::StaticUtf(_)
+            | ExprKind::Local(_)
+            | ExprKind::Capture(_) => {}
+            ExprKind::Call { .. }
+            | ExprKind::Replace { .. }
+            | ExprKind::IndirectCall { .. }
+            | ExprKind::Closure { .. }
+            | ExprKind::ClosureFnRef(_)
+            | ExprKind::ClosureCall { .. }
+            | ExprKind::TraitCall { .. }
+            | ExprKind::DynCall { .. }
+            | ExprKind::FnRef { .. }
+            | ExprKind::ForeignRef(_)
+            | ExprKind::ForeignCall { .. }
+            | ExprKind::Intrinsic { .. }
+            | ExprKind::ManagedCreate { .. }
+            | ExprKind::Try(_)
+            | ExprKind::CtEval(_)
+            | ExprKind::Logical { .. }
+            | ExprKind::Field { .. }
+            | ExprKind::TupleField { .. }
+            | ExprKind::Index { .. }
+            | ExprKind::Deref(_)
+            | ExprKind::ScopeDeref { .. }
+            | ExprKind::ScopeArenaNew { .. }
+            | ExprKind::ScopeArenaReset { .. }
+            | ExprKind::ScopePlace { .. }
+            | ExprKind::ScopeTryPlace { .. }
+            | ExprKind::ScopeMerge { .. }
+            | ExprKind::ForClose { .. }
+            | ExprKind::PoolNew
+            | ExprKind::PoolPut { .. }
+            | ExprKind::PoolGet { .. }
+            | ExprKind::PoolRemove { .. }
+            | ExprKind::PoolLen { .. }
+            | ExprKind::CellNew { .. }
+            | ExprKind::CellGet { .. }
+            | ExprKind::CellSet { .. }
+            | ExprKind::CellReplace { .. }
+            | ExprKind::Borrow { .. }
+            | ExprKind::AddrOf { .. }
+            | ExprKind::PtrCast { .. }
+            | ExprKind::PtrAdd { .. }
+            | ExprKind::SliceBorrow { .. }
+            | ExprKind::Len(_)
+            | ExprKind::Give(_)
+            | ExprKind::Describe(_)
+            | ExprKind::ErrorInject { .. }
+            | ExprKind::UnionInject { .. }
+            | ExprKind::Unary { .. }
+            | ExprKind::Binary { .. }
+            | ExprKind::Convert { .. }
+            | ExprKind::Adt { .. }
+            | ExprKind::Tuple(_)
+            | ExprKind::Array(_) => {
+                // Evaluated for its side effects/checks; the value is discarded.
+                let ty = self.ty(e.ty, span);
+                let t = self.temp(ty);
+                self.into(Place::local(t), e);
+                if self.needs_cleanup(ty) {
+                    self.push(
+                        InstructionKind::Drop {
+                            place: Place::local(t),
+                        },
+                        span,
+                    );
+                }
+            }
+        }
+    }
+
+    pub(super) fn let_stmt(&mut self, pattern: &Pat, init: &Expr) {
+        if let PatKind::Binding(l) = pattern.kind {
+            let info = self.locals_info[l.0 as usize].clone();
+            let local = self.bind_local(l, &info);
+            self.declare(local, pattern.span);
+            self.into(Place::local(local), init);
+            return;
+        }
+        let source = self.place(init);
+        self.bind_irrefutable(pattern, source);
+    }
+
+    pub(super) fn bind_irrefutable(&mut self, pattern: &Pat, source: Place) {
+        let rows = vec![Row {
+            cols: vec![(source, pattern)],
+            bindings: Vec::new(),
+            arm: 0,
+        }];
+        // An irrefutable pattern simplifies to bindings only.
+        let mut rows = rows;
+        self.simplify(&mut rows);
+        let row = rows.pop();
+        if let Some(row) = row {
+            for (local, place, ref_mut) in row.bindings {
+                self.declare(local, pattern.span);
+                let rv = match ref_mut {
+                    Some(mutability) => Rvalue::Ref {
+                        region: Region::Static,
+                        mutability,
+                        place,
+                    },
+                    None => {
+                        let ty = self.locals[local.index()].ty;
+                        Rvalue::Use(self.use_place(place, ty))
+                    }
+                };
+                self.assign(Place::local(local), rv, pattern.span);
+            }
+        }
+    }
+
+    // ---- match -------------------------------------------------------------
+
+    pub(super) fn lower_match(
+        &mut self,
+        scrutinee: &Expr,
+        arms: &[Arm],
+        dest: Option<Place>,
+        span: Span,
+    ) {
+        self.enter_frame();
+        let source = self.place(scrutinee);
+        let match_temps = self
+            .frames
+            .last()
+            .map(|f| f.temps.clone())
+            .unwrap_or_default();
+        let arm_blocks: Vec<BlockId> = arms.iter().map(|a| self.new_block(a.span)).collect();
+        let join = self.new_block(span);
+        let rows: Vec<Row<'_>> = arms
+            .iter()
+            .enumerate()
+            .map(|(i, a)| Row {
+                cols: vec![(source.clone(), &a.pattern)],
+                bindings: Vec::new(),
+                arm: i,
+            })
+            .collect();
+        let mut arm_bindings: Vec<Vec<Local>> = vec![Vec::new(); arms.len()];
+        self.decide(rows, arms, &arm_blocks, &mut arm_bindings, span);
+        self.frames.pop();
+        for (i, arm) in arms.iter().enumerate() {
+            self.cur = arm_blocks[i];
+            for t in match_temps.iter().rev().copied() {
+                self.push_auto_drop(t, arm.span);
+                self.push(InstructionKind::StorageDead(t), arm.span);
+            }
+            self.enter_frame();
+            if let Some(f) = self.frames.last_mut() {
+                f.cleanups = arm_bindings[i]
+                    .iter()
+                    .rev()
+                    .copied()
+                    .map(FrameCleanup::Local)
+                    .collect();
+            }
+            match &dest {
+                Some(d) => self.into(d.clone(), &arm.body),
+                None => self.effect(&arm.body),
+            }
+            self.exit_frame(arm.span);
+            self.goto(join, arm.span);
+        }
+        self.cur = join;
+    }
+
+    /// Expands irrefutable structure: wildcards vanish, bindings are
+    /// recorded, tuples and single-variant records become sub-columns.
+    pub(super) fn simplify<'t>(&mut self, rows: &mut [Row<'t>]) {
+        for row in rows.iter_mut() {
+            let mut out = Vec::new();
+            let mut work: VecDeque<(Place, &'t Pat)> = row.cols.drain(..).collect();
+            while let Some((place, pat)) = work.pop_front() {
+                match &pat.kind {
+                    PatKind::Wild => {}
+                    PatKind::Binding(l) => {
+                        let local = match self.map[l.0 as usize] {
+                            Some(local) => local,
+                            None => {
+                                let info = self.locals_info[l.0 as usize].clone();
+                                self.bind_local(*l, &info)
+                            }
+                        };
+                        row.bindings.push((local, place, None));
+                    }
+                    PatKind::RefBinding { local: l, mutable } => {
+                        let local = match self.map[l.0 as usize] {
+                            Some(local) => local,
+                            None => {
+                                let info = self.locals_info[l.0 as usize].clone();
+                                self.bind_local(*l, &info)
+                            }
+                        };
+                        let m = if *mutable {
+                            Mutability::Exclusive
+                        } else {
+                            Mutability::Shared
+                        };
+                        row.bindings.push((local, place, Some(m)));
+                    }
+                    PatKind::Deref(inner) => {
+                        let mut sub = place.clone();
+                        sub.projections.push(Projection::Deref);
+                        work.push_back((sub, inner.as_ref()));
+                    }
+                    PatKind::Tuple(items) => {
+                        for (i, p) in items.iter().enumerate() {
+                            let mut sub = place.clone();
+                            sub.projections.push(Projection::TupleField(i as u32));
+                            work.push_back((sub, p));
+                        }
+                    }
+                    PatKind::Adt {
+                        adt,
+                        variant,
+                        args,
+                        fields,
+                    } if self.mono.items.adt(*adt).kind != AdtKind::Enum => {
+                        for (i, p) in fields.iter().enumerate() {
+                            let mut sub = place.clone();
+                            match self.field_ref(&place, *adt, *variant, i as u32, args, pat.span) {
+                                Some(f) => sub.projections.push(Projection::Field(f)),
+                                None => self.failed = true,
+                            }
+                            work.push_back((sub, p));
+                        }
+                    }
+                    PatKind::Lit(_)
+                    | PatKind::Adt { .. }
+                    | PatKind::ErrorArm { .. }
+                    | PatKind::UnionArm { .. } => out.push((place, pat)),
+                }
+            }
+            row.cols = out;
+        }
+    }
+
+    pub(super) fn decide<'t>(
+        &mut self,
+        mut rows: Vec<Row<'t>>,
+        match_arms: &[Arm],
+        arm_blocks: &[BlockId],
+        arm_bindings: &mut [Vec<Local>],
+        span: Span,
+    ) {
+        self.simplify(&mut rows);
+        let Some(first) = rows.first().cloned() else {
+            if !self.reported_exhaustive {
+                self.reported_exhaustive = true;
+                self.mono.diags.push(diag::error(
+                    diag::MATCH_NONEXHAUSTIVE,
+                    span,
+                    "the patterns do not cover every value",
+                ));
+            }
+            self.failed = true;
+            self.terminate(Terminator::Unreachable, span);
+            return;
+        };
+        let Some((test_place, test_pat)) = first.cols.first().cloned() else {
+            // Leaf: bind and enter the arm (or evaluate guard and fall through on false).
+            if let Some(guard) = &match_arms[first.arm].guard {
+                let mut guard_ref_map: HashMap<Local, Local> = HashMap::new();
+                for &(arm_lid, guard_lid) in &match_arms[first.arm].guard_refs {
+                    let arm_mir = self.local(arm_lid);
+                    let guard_mir = match self.map[guard_lid.0 as usize] {
+                        Some(local) => local,
+                        None => {
+                            let info = self.locals_info[guard_lid.0 as usize].clone();
+                            self.bind_local(guard_lid, &info)
+                        }
+                    };
+                    guard_ref_map.insert(arm_mir, guard_mir);
+                }
+
+                // 1. Bind guard-scope locals without moving non-Copy values or
+                //    creating exclusive borrows of the scrutinee.
+                let mut guard_only_locals = Vec::new();
+                let mut copy_bound_locals = Vec::new();
+                let mut deferred_arm_bindings = Vec::new();
+                for (local, place, ref_mut) in first.bindings {
+                    if !arm_bindings[first.arm].contains(&local) {
+                        arm_bindings[first.arm].push(local);
+                    }
+                    if let Some(&guard_local) = guard_ref_map.get(&local) {
+                        self.push(InstructionKind::StorageLive(guard_local), span);
+                        guard_only_locals.push(guard_local);
+                        self.assign(
+                            Place::local(guard_local),
+                            Rvalue::Ref {
+                                region: Region::Static,
+                                mutability: Mutability::Shared,
+                                place: place.clone(),
+                            },
+                            span,
+                        );
+                        deferred_arm_bindings.push((local, place, ref_mut));
+                    } else {
+                        self.push(InstructionKind::StorageLive(local), span);
+                        copy_bound_locals.push(local);
+                        let rv = match ref_mut {
+                            Some(mutability) => Rvalue::Ref {
+                                region: Region::Static,
+                                mutability,
+                                place,
+                            },
+                            None => {
+                                let ty = self.locals[local.index()].ty;
+                                Rvalue::Use(self.use_place(place, ty))
+                            }
+                        };
+                        self.assign(Place::local(local), rv, span);
+                    }
+                }
+
+                // 2. Evaluate the guard in its own temp frame so any temporaries
+                //    created during guard evaluation are cleaned up on both branches.
+                self.enter_frame();
+                let cond = self.operand(guard);
+                let guard_temps = self.frames.pop().map(|f| f.temps).unwrap_or_default();
+
+                let then_bb = self.new_block(guard.span);
+                let else_bb = self.new_block(guard.span);
+                self.terminate(
+                    Terminator::Switch {
+                        discr: cond,
+                        arms: vec![(1, then_bb)],
+                        otherwise: else_bb,
+                    },
+                    guard.span,
+                );
+
+                // 3. True branch: clean up guard temps, end guard-only shared
+                //    borrows, then perform the real by-value / ref-mut bindings
+                //    and enter the arm body.
+                self.cur = then_bb;
+                for t in guard_temps.iter().rev().copied() {
+                    self.push_auto_drop(t, guard.span);
+                    self.push(InstructionKind::StorageDead(t), guard.span);
+                }
+                for local in guard_only_locals.iter().rev().copied() {
+                    self.push(InstructionKind::StorageDead(local), guard.span);
+                }
+                for (local, place, ref_mut) in deferred_arm_bindings {
+                    self.push(InstructionKind::StorageLive(local), span);
+                    let rv = match ref_mut {
+                        Some(mutability) => Rvalue::Ref {
+                            region: Region::Static,
+                            mutability,
+                            place,
+                        },
+                        None => {
+                            let ty = self.locals[local.index()].ty;
+                            Rvalue::Use(self.use_place(place, ty))
+                        }
+                    };
+                    self.assign(Place::local(local), rv, span);
+                }
+                self.goto(arm_blocks[first.arm], span);
+
+                // 4. False branch: clean up guard temps, guard-only shared
+                //    borrows, and any Copy bindings created for the guard,
+                //    leaving the scrutinee intact for subsequent arms.
+                self.cur = else_bb;
+                for t in guard_temps.into_iter().rev() {
+                    self.push_auto_drop(t, guard.span);
+                    self.push(InstructionKind::StorageDead(t), guard.span);
+                }
+                for local in guard_only_locals.into_iter().rev() {
+                    self.push(InstructionKind::StorageDead(local), guard.span);
+                }
+                for local in copy_bound_locals.into_iter().rev() {
+                    self.push(InstructionKind::StorageDead(local), guard.span);
+                }
+                self.decide(
+                    rows[1..].to_vec(),
+                    match_arms,
+                    arm_blocks,
+                    arm_bindings,
+                    span,
+                );
+            } else {
+                for (local, place, ref_mut) in first.bindings {
+                    self.push(InstructionKind::StorageLive(local), span);
+                    if !arm_bindings[first.arm].contains(&local) {
+                        arm_bindings[first.arm].push(local);
+                    }
+                    let rv = match ref_mut {
+                        Some(mutability) => Rvalue::Ref {
+                            region: Region::Static,
+                            mutability,
+                            place,
+                        },
+                        None => {
+                            let ty = self.locals[local.index()].ty;
+                            Rvalue::Use(self.use_place(place, ty))
+                        }
+                    };
+                    self.assign(Place::local(local), rv, span);
+                }
+                self.goto(arm_blocks[first.arm], span);
+            }
+            return;
+        };
+        match &test_pat.kind {
+            PatKind::Adt { adt, args, .. } => {
+                let adt = *adt;
+                let args = args.clone();
+                let count = self.mono.items.adt(adt).variants.len() as u32;
+                let i32_ty = self.mono.module.tys.intern(TyKind::Int(IntTy::I32));
+                let tag = self.temp(i32_ty);
+                self.assign(
+                    Place::local(tag),
+                    Rvalue::Discriminant(test_place.clone()),
+                    span,
+                );
+                let mut targets = Vec::new();
+                let mut specialized = Vec::new();
+                for v in 0..count {
+                    let mut sub_rows = Vec::new();
+                    for row in &rows {
+                        let mut row = row.clone();
+                        match row.cols.iter().position(|(p, _)| *p == test_place) {
+                            None => sub_rows.push(row),
+                            Some(k) => {
+                                let (_, pat) = row.cols.remove(k);
+                                if let PatKind::Adt {
+                                    variant, fields, ..
+                                } = &pat.kind
+                                    && *variant == v
+                                {
+                                    for (i, fp) in fields.iter().enumerate() {
+                                        let mut sub = test_place.clone();
+                                        match self.field_ref(
+                                            &test_place,
+                                            adt,
+                                            v,
+                                            i as u32,
+                                            &args,
+                                            span,
+                                        ) {
+                                            Some(f) => sub.projections.push(Projection::Field(f)),
+                                            None => self.failed = true,
+                                        }
+                                        row.cols.insert(k + i, (sub, fp));
+                                    }
+                                    sub_rows.push(row);
+                                }
+                            }
+                        }
+                    }
+                    let bb = self.new_block(span);
+                    targets.push((u128::from(v), bb));
+                    specialized.push((bb, sub_rows));
+                }
+                let unreachable = self.new_block(span);
+                self.terminate(
+                    Terminator::Switch {
+                        discr: Operand::Copy(Place::local(tag)),
+                        arms: targets,
+                        otherwise: unreachable,
+                    },
+                    span,
+                );
+                for (bb, sub_rows) in specialized {
+                    self.cur = bb;
+                    self.decide(sub_rows, match_arms, arm_blocks, arm_bindings, span);
+                }
+            }
+            PatKind::Lit(_) => {
+                let ty = self.ty(test_pat.ty, test_pat.span);
+                let is_bool = matches!(self.tys().kind(ty), TyKind::Bool);
+                if matches!(self.tys().kind(ty), TyKind::Float(_)) {
+                    self.mono
+                        .diags
+                        .push(diag::unsupported("float literal patterns", test_pat.span));
+                    self.failed = true;
+                    return;
+                }
+                let mut values: Vec<u128> = Vec::new();
+                for row in &rows {
+                    for (p, pat) in &row.cols {
+                        if *p == test_place
+                            && let PatKind::Lit(l) = &pat.kind
+                        {
+                            let v = self.lit_bits(*l, ty);
+                            if !values.contains(&v) {
+                                values.push(v);
+                            }
+                        }
+                    }
+                }
+                let specialize = |rows: &[Row<'t>], value: Option<u128>, b: &Self| {
+                    rows.iter()
+                        .filter_map(|row| {
+                            let mut row = row.clone();
+                            match row.cols.iter().position(|(p, _)| *p == test_place) {
+                                None => Some(row),
+                                Some(k) => {
+                                    let (_, pat) = row.cols.remove(k);
+                                    match (&pat.kind, value) {
+                                        (PatKind::Lit(l), Some(v)) if b.lit_bits(*l, ty) == v => {
+                                            Some(row)
+                                        }
+                                        _ => None,
+                                    }
+                                }
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let mut arms = Vec::new();
+                let mut pending = Vec::new();
+                let both_bools = is_bool && values.contains(&0) && values.contains(&1);
+                let listed: Vec<u128> = if both_bools { vec![1] } else { values.clone() };
+                for v in &listed {
+                    let bb = self.new_block(span);
+                    arms.push((*v, bb));
+                    pending.push((bb, specialize(&rows, Some(*v), self)));
+                }
+                let otherwise = self.new_block(span);
+                let default_rows = if both_bools {
+                    specialize(&rows, Some(0), self)
+                } else {
+                    specialize(&rows, None, self)
+                };
+                pending.push((otherwise, default_rows));
+                self.terminate(
+                    Terminator::Switch {
+                        discr: Operand::Copy(test_place.clone()),
+                        arms,
+                        otherwise,
+                    },
+                    span,
+                );
+                for (bb, sub_rows) in pending {
+                    self.cur = bb;
+                    self.decide(sub_rows, match_arms, arm_blocks, arm_bindings, span);
+                }
+            }
+            PatKind::ErrorArm { .. } => {
+                let bool_ty = self.mono.module.tys.intern(TyKind::Bool);
+                let tag = self.temp(bool_ty);
+                self.assign(
+                    Place::local(tag),
+                    Rvalue::ErrorArm(test_place.clone()),
+                    span,
+                );
+                let mut targets = Vec::new();
+                let mut specialized = Vec::new();
+                for arm_ok in [false, true] {
+                    let mut sub_rows = Vec::new();
+                    for row in &rows {
+                        let mut row = row.clone();
+                        match row.cols.iter().position(|(p, _)| *p == test_place) {
+                            None => sub_rows.push(row),
+                            Some(k) => {
+                                let (_, pat) = row.cols.remove(k);
+                                if let PatKind::ErrorArm { ok, inner } = &pat.kind
+                                    && *ok == arm_ok
+                                {
+                                    let sub =
+                                        test_place.clone().project(Projection::ErrorArm(arm_ok));
+                                    row.cols.insert(k, (sub, inner.as_ref()));
+                                    sub_rows.push(row);
+                                }
+                            }
+                        }
+                    }
+                    let bb = self.new_block(span);
+                    targets.push((u128::from(arm_ok), bb));
+                    specialized.push((bb, sub_rows));
+                }
+                let unreachable = self.new_block(span);
+                self.terminate(
+                    Terminator::Switch {
+                        discr: Operand::Copy(Place::local(tag)),
+                        arms: targets,
+                        otherwise: unreachable,
+                    },
+                    span,
+                );
+                for (bb, sub_rows) in specialized {
+                    self.cur = bb;
+                    self.decide(sub_rows, match_arms, arm_blocks, arm_bindings, span);
+                }
+            }
+            PatKind::UnionArm { .. } => {
+                let union_ty = self.closed(test_pat.ty);
+                let TyData::Union(members) = self.mono.types.data(union_ty).clone() else {
+                    self.failed = true;
+                    self.terminate(Terminator::Unreachable, span);
+                    return;
+                };
+                let Some((adt, member_ids)) = self.mono.union_adt(&members, span) else {
+                    self.failed = true;
+                    self.terminate(Terminator::Unreachable, span);
+                    return;
+                };
+                let Some(empty_args) = self.mono.args_id(&[], span) else {
+                    self.failed = true;
+                    self.terminate(Terminator::Unreachable, span);
+                    return;
+                };
+                let count = member_ids.len() as u32;
+                let i32_ty = self.mono.module.tys.intern(TyKind::Int(IntTy::I32));
+                let tag = self.temp(i32_ty);
+                self.assign(
+                    Place::local(tag),
+                    Rvalue::Discriminant(test_place.clone()),
+                    span,
+                );
+                let mut targets = Vec::new();
+                let mut specialized = Vec::new();
+                for v in 0..count {
+                    let expected_member_id = member_ids[v as usize];
+                    let mut sub_rows = Vec::new();
+                    for row in &rows {
+                        let mut row = row.clone();
+                        match row.cols.iter().position(|(p, _)| *p == test_place) {
+                            None => sub_rows.push(row),
+                            Some(k) => {
+                                let (_, pat) = row.cols.remove(k);
+                                if let PatKind::UnionArm { member_ty, inner } = &pat.kind {
+                                    let m_id = self.ty(*member_ty, pat.span);
+                                    if m_id == expected_member_id {
+                                        let mut sub = test_place.clone();
+                                        sub.projections.push(Projection::Field(FieldRef {
+                                            adt,
+                                            variant: VariantIdx(v),
+                                            field: FieldIdx(0),
+                                            args: empty_args,
+                                        }));
+                                        row.cols.insert(k, (sub, inner.as_ref()));
+                                        sub_rows.push(row);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let bb = self.new_block(span);
+                    targets.push((u128::from(v), bb));
+                    specialized.push((bb, sub_rows));
+                }
+                let unreachable = self.new_block(span);
+                self.terminate(
+                    Terminator::Switch {
+                        discr: Operand::Copy(Place::local(tag)),
+                        arms: targets,
+                        otherwise: unreachable,
+                    },
+                    span,
+                );
+                for (bb, sub_rows) in specialized {
+                    self.cur = bb;
+                    self.decide(sub_rows, match_arms, arm_blocks, arm_bindings, span);
+                }
+            }
+            PatKind::Wild
+            | PatKind::Binding(_)
+            | PatKind::RefBinding { .. }
+            | PatKind::Deref(_)
+            | PatKind::Tuple(_) => {
+                // `simplify` removed these columns.
+                self.failed = true;
+            }
+        }
+    }
+
+    pub(super) fn lit_bits(&self, lit: Lit, ty: TyId) -> u128 {
+        match (lit, self.tys().kind(ty)) {
+            (Lit::Bool(b), _) => u128::from(b),
+            (Lit::Int(v), TyKind::Int(t)) => literal::int_bits(v, *t, POINTER_BITS),
+            (Lit::Unit | Lit::Int(_) | Lit::Float(_), _) => 0,
+        }
+    }
+}
