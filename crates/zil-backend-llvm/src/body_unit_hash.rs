@@ -96,6 +96,7 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
             u8::from(self.plan.reach.uses_compact_arena),
             u8::from(self.plan.reach.uses_pool),
             u8::from(self.plan.reach.uses_stackless_async),
+            u8::from(self.plan.reach.uses_bounded_async),
         ]);
         self.h.update(&self.plan.header_fp.0);
         if is_unit0 {
@@ -577,6 +578,14 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
                     }
                     OpaqueTy::AsyncTask { region, result } => {
                         self.tag(b"ATK");
+                        self.hash_region(*region);
+                        self.hash_ty(*result);
+                    }
+                    OpaqueTy::AsyncTaskGroup => {
+                        self.tag(b"ATG");
+                    }
+                    OpaqueTy::AsyncTaskReservation { region, result } => {
+                        self.tag(b"ATR");
                         self.hash_region(*region);
                         self.hash_ty(*result);
                     }
@@ -1134,6 +1143,11 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
             IntrinsicOp::AsyncIsCancelled => self.tag(&[85]),
             IntrinsicOp::TaskIsReady => self.tag(&[86]),
             IntrinsicOp::AsyncBlocking => self.tag(&[87]),
+            IntrinsicOp::TaskGroupNew => self.tag(&[88]),
+            IntrinsicOp::TaskGroupCapacity => self.tag(&[89]),
+            IntrinsicOp::TaskGroupAvailable => self.tag(&[90]),
+            IntrinsicOp::TaskTryReserve => self.tag(&[91]),
+            IntrinsicOp::TaskReserveStart => self.tag(&[92]),
         }
     }
 

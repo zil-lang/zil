@@ -2636,6 +2636,175 @@ fn intrinsic_sig(
             }
             Ok((vec![*callable_ty], dest_ty))
         }
+        IntrinsicOp::TaskGroupNew => {
+            let [cap_ty] = found else {
+                return Err(bad("async.task_group_new takes (i64)"));
+            };
+            if !matches!(tys.get(*cap_ty), Some(TyKind::Int(IntTy::I64))) {
+                return Err(bad("async.task_group_new capacity must be i64"));
+            }
+            if !matches!(
+                tys.get(dest_ty),
+                Some(TyKind::Opaque(OpaqueTy::AsyncTaskGroup))
+            ) {
+                return Err(bad(
+                    "async.task_group_new destination must be AsyncTaskGroup",
+                ));
+            }
+            Ok((vec![*cap_ty], dest_ty))
+        }
+        IntrinsicOp::TaskGroupCapacity | IntrinsicOp::TaskGroupAvailable => {
+            let [gref] = found else {
+                return Err(bad("async.task_group query takes (&AsyncTaskGroup)"));
+            };
+            let ok_grp = matches!(
+                tys.get(*gref),
+                Some(TyKind::Ref { pointee, .. })
+                    if matches!(tys.get(*pointee), Some(TyKind::Opaque(OpaqueTy::AsyncTaskGroup)))
+            );
+            if !ok_grp {
+                return Err(bad("async.task_group query requires &AsyncTaskGroup"));
+            }
+            if !matches!(tys.get(dest_ty), Some(TyKind::Int(IntTy::I64))) {
+                return Err(bad("async.task_group query destination must be i64"));
+            }
+            Ok((vec![*gref], dest_ty))
+        }
+        IntrinsicOp::TaskTryReserve => {
+            if found.is_empty() || found.len() > 2 {
+                return Err(bad(
+                    "async.task_try_reserve takes (&mut AsyncTaskScope [, &AsyncTaskGroup])",
+                ));
+            }
+            let sref = found[0];
+            let Some(TyKind::Ref {
+                mutability: Mutability::Exclusive,
+                pointee: scope_pointee,
+                ..
+            }) = tys.get(sref)
+            else {
+                return Err(bad(
+                    "async.task_try_reserve arg 0 must be &mut AsyncTaskScope",
+                ));
+            };
+            let Some(TyKind::Opaque(OpaqueTy::AsyncTaskScope { region: scope_reg })) =
+                tys.get(*scope_pointee)
+            else {
+                return Err(bad(
+                    "async.task_try_reserve arg 0 must point to AsyncTaskScope",
+                ));
+            };
+            if let Some(&gref) = found.get(1) {
+                let ok_grp = matches!(
+                    tys.get(gref),
+                    Some(TyKind::Ref { pointee, .. })
+                        if matches!(
+                            tys.get(*pointee),
+                            Some(TyKind::Opaque(OpaqueTy::AsyncTaskGroup))
+                        )
+                );
+                if !ok_grp {
+                    return Err(bad("async.task_try_reserve arg 1 must be &AsyncTaskGroup"));
+                }
+            }
+            let dest_ok = matches!(
+                tys.get(dest_ty),
+                Some(TyKind::Adt { adt, args })
+                    if tys.is_option_adt(*adt)
+                        && tys
+                            .get_args(*args)
+                            .and_then(|g| g.tys.first().copied())
+                            .and_then(|inner| tys.get(inner))
+                            .is_some_and(|k| matches!(
+                                k,
+                                TyKind::Opaque(OpaqueTy::AsyncTaskReservation { region, .. })
+                                    if *region == *scope_reg
+                            ))
+            );
+            if !dest_ok {
+                return Err(bad(
+                    "async.task_try_reserve destination must be Option<AsyncTaskReservation<@s, T>> matching scope region",
+                ));
+            }
+            Ok((found.to_vec(), dest_ty))
+        }
+        IntrinsicOp::TaskReserveStart => {
+            let [sref, res_ty, closure_ty] = found else {
+                return Err(bad(
+                    "async.task_reserve_start takes (&mut AsyncTaskScope, AsyncTaskReservation, closure)",
+                ));
+            };
+            let Some(TyKind::Ref {
+                mutability: Mutability::Exclusive,
+                pointee: scope_pointee,
+                ..
+            }) = tys.get(*sref)
+            else {
+                return Err(bad(
+                    "async.task_reserve_start arg 0 must be &mut AsyncTaskScope",
+                ));
+            };
+            let Some(TyKind::Opaque(OpaqueTy::AsyncTaskScope { region: scope_reg })) =
+                tys.get(*scope_pointee)
+            else {
+                return Err(bad(
+                    "async.task_reserve_start arg 0 must point to AsyncTaskScope",
+                ));
+            };
+            let Some(TyKind::Opaque(OpaqueTy::AsyncTaskReservation {
+                region: res_reg,
+                result: res_result,
+            })) = tys.get(*res_ty)
+            else {
+                return Err(bad(
+                    "async.task_reserve_start arg 1 must be AsyncTaskReservation",
+                ));
+            };
+            if *res_reg != *scope_reg {
+                return Err(bad(
+                    "async.task_reserve_start reservation scope region does not match target AsyncTaskScope (`zil_async.md §4.5`)",
+                ));
+            }
+            let Some(TyKind::Closure { def, args }) = tys.get(*closure_ty) else {
+                return Err(bad(
+                    "async.task_reserve_start requires a zero-argument closure",
+                ));
+            };
+            let Some(cdef) = tys.closure(*def) else {
+                return Err(bad("async.task_reserve_start closure definition missing"));
+            };
+            if !cdef.params.is_empty() {
+                return Err(bad(
+                    "async.task_reserve_start closure must take no parameters",
+                ));
+            }
+            let ret_ty = tys.subst_lookup(cdef.result, *args).unwrap_or(cdef.result);
+            let Some(TyKind::Opaque(OpaqueTy::AsyncTask {
+                region: task_reg,
+                result: task_res,
+            })) = tys.get(dest_ty)
+            else {
+                return Err(bad(
+                    "async.task_reserve_start destination must be Task<@s, T>",
+                ));
+            };
+            if *task_reg != *scope_reg {
+                return Err(bad(
+                    "async.task_reserve_start destination Task region does not match scope",
+                ));
+            }
+            if !tys.same_erased_region(*task_res, ret_ty)
+                || !tys.same_erased_region(*res_result, ret_ty)
+            {
+                return Err(bad(
+                    "async.task_reserve_start result type does not match reservation and closure",
+                ));
+            }
+            if tys.is_linear(*task_res) {
+                return Err(bad("Task<@s, T> cannot have a Linear result type"));
+            }
+            Ok((vec![*sref, *res_ty, *closure_ty], dest_ty))
+        }
     }
 }
 
@@ -2712,5 +2881,10 @@ pub const fn intrinsic_name(op: IntrinsicOp) -> &'static str {
         IntrinsicOp::AsyncIsCancelled => "async.is_cancelled",
         IntrinsicOp::TaskIsReady => "async.task_is_ready",
         IntrinsicOp::AsyncBlocking => "async.blocking",
+        IntrinsicOp::TaskGroupNew => "async.task_group_new",
+        IntrinsicOp::TaskGroupCapacity => "async.task_group_capacity",
+        IntrinsicOp::TaskGroupAvailable => "async.task_group_available",
+        IntrinsicOp::TaskTryReserve => "async.task_try_reserve",
+        IntrinsicOp::TaskReserveStart => "async.task_reserve_start",
     }
 }

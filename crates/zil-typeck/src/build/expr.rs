@@ -1074,6 +1074,71 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 );
                 self.cur = target;
             }
+            ExprKind::TaskTryReserve { scope, group } => {
+                let sref = self.task_scope_target_ref_operand(*scope, span);
+                let mut call_args = vec![sref];
+                if let Some(grp) = group {
+                    call_args.push(self.operand(grp));
+                }
+                let target = self.new_block(span);
+                self.terminate(
+                    Terminator::Call {
+                        callee: Callee::Intrinsic(IntrinsicOp::TaskTryReserve),
+                        args: call_args,
+                        dest,
+                        target,
+                        cancel: None,
+                    },
+                    span,
+                );
+                self.cur = target;
+            }
+            ExprKind::TaskReserveStart {
+                scope,
+                reservation,
+                closure,
+                captures,
+            } => {
+                // Evaluate task arguments BEFORE moving the reservation (`spec/async.md §4.5.5`):
+                // if argument evaluation returns early or propagates `!`, `drop_elab` drops
+                // the unconsumed reservation synchronously and returns the reserved slot.
+                let cap_ops: Vec<Operand> = captures.iter().map(|c| self.operand(c)).collect();
+                let res_op = self.operand(reservation);
+                let Some(def) =
+                    self.mono
+                        .ensure_closure(self.owner_fn, self.subst.clone(), *closure, span)
+                else {
+                    self.failed = true;
+                    return;
+                };
+                let Some(args) = self.mono.args_id(&[], span) else {
+                    self.failed = true;
+                    return;
+                };
+                let cl_ty = self.mono.module.tys.intern(TyKind::Closure { def, args });
+                let cl_tmp = self.temp(cl_ty);
+                self.assign(
+                    Place::local(cl_tmp),
+                    Rvalue::Aggregate {
+                        kind: AggregateKind::Closure { def, args },
+                        operands: cap_ops,
+                    },
+                    span,
+                );
+                let sref = self.task_scope_target_ref_operand(*scope, span);
+                let target = self.new_block(span);
+                self.terminate(
+                    Terminator::Call {
+                        callee: Callee::Intrinsic(IntrinsicOp::TaskReserveStart),
+                        args: vec![sref, res_op, Operand::Move(Place::local(cl_tmp))],
+                        dest,
+                        target,
+                        cancel: None,
+                    },
+                    span,
+                );
+                self.cur = target;
+            }
             ExprKind::Select { arms } => {
                 let mut cand_ops = Vec::with_capacity(arms.len());
                 let mut arm_ret_tys = Vec::with_capacity(arms.len());
@@ -1824,6 +1889,8 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | ExprKind::Go { .. }
             | ExprKind::TaskWait(_)
             | ExprKind::TaskCancel(_)
+            | ExprKind::TaskTryReserve { .. }
+            | ExprKind::TaskReserveStart { .. }
             | ExprKind::Select { .. }
             | ExprKind::PoolNew
             | ExprKind::PoolPut { .. }

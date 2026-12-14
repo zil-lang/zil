@@ -1310,6 +1310,13 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                     result: self.lower_ty(result, span)?,
                 })
             }
+            TyData::Opaque(OpaqueKind::AsyncTaskGroup) => TyKind::Opaque(OpaqueTy::AsyncTaskGroup),
+            TyData::Opaque(OpaqueKind::AsyncTaskReservation { region, result, .. }) => {
+                TyKind::Opaque(OpaqueTy::AsyncTaskReservation {
+                    region: region.map(Region::Param).unwrap_or(Region::Static),
+                    result: self.lower_ty(result, span)?,
+                })
+            }
             TyData::Union(members) => {
                 let (adt, _) = self.union_adt(&members, span)?;
                 let args = self.args_id(&[], span)?;

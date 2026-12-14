@@ -9,8 +9,8 @@ use std::collections::HashMap;
 
 use zil_ir::body::{
     Callee, ClosureId, EdgeKind, FnId, FnRole, InstructionKind, IntrinsicOp, Local, Module,
-    OpaqueTy, Operand, Place, PlaceAccess, PlaceRoot, PlaceTypes, StateContractClause, Terminator,
-    TyId, TyKind, TyTable, type_place,
+    OpaqueTy, Operand, Place, PlaceAccess, PlaceRoot, PlaceTypes, Projection, Rvalue,
+    StateContractClause, Terminator, TyId, TyKind, TyTable, type_place,
 };
 
 struct BodyPlaceCx<'a> {
@@ -163,7 +163,9 @@ fn ty_contains_sync_only_inner(module: &Module, ty: TyId, seen: &mut Vec<TyId>) 
     seen.push(ty);
     let tys = &module.tys;
     let res = match tys.get(ty) {
-        Some(TyKind::Opaque(OpaqueTy::MutexGuard { .. })) => true,
+        Some(TyKind::Opaque(
+            OpaqueTy::MutexGuard { .. } | OpaqueTy::AsyncTaskReservation { .. },
+        )) => true,
         Some(TyKind::Tuple(elems)) => elems
             .iter()
             .any(|&e| ty_contains_sync_only_inner(module, e, seen)),
@@ -211,6 +213,155 @@ fn ty_contains_sync_only_inner(module: &Module, ty: TyId, seen: &mut Vec<TyId>) 
     };
     seen.pop();
     res
+}
+
+fn place_move_clears_all_sync_only(
+    module: &Module,
+    local_ty: TyId,
+    projections: &[Projection],
+) -> bool {
+    if projections.is_empty() {
+        return true;
+    }
+    if projections.len() > 1 {
+        return false;
+    }
+    let tys = &module.tys;
+    match (projections[0], tys.get(local_ty)) {
+        (Projection::Field(fref), Some(TyKind::Adt { adt, args })) => {
+            let Some(def) = tys.get_adt(*adt) else {
+                return false;
+            };
+            let Some(variant) = def.variants.get(fref.variant.0 as usize) else {
+                return false;
+            };
+            // Moving `fref` clears all SyncOnly state in the local iff no sibling field
+            // in the active variant holds another SyncOnly value.
+            variant.fields.iter().enumerate().all(|(idx, f)| {
+                if idx == fref.field.0 as usize {
+                    true
+                } else {
+                    let fty = tys.subst_lookup(f.ty, *args).unwrap_or(f.ty);
+                    !ty_contains_sync_only(module, fty)
+                }
+            })
+        }
+        (Projection::TupleField(slot), Some(TyKind::Tuple(elems))) => elems
+            .iter()
+            .enumerate()
+            .all(|(idx, &ety)| idx == slot as usize || !ty_contains_sync_only(module, ety)),
+        (Projection::ErrorArm(_), Some(TyKind::ErrorUnion { .. })) => true,
+        (
+            Projection::Field(_)
+            | Projection::TupleField(_)
+            | Projection::ErrorArm(_)
+            | Projection::Index(_)
+            | Projection::ConstIndex(_)
+            | Projection::Deref
+            | Projection::CompactDeref(_),
+            _,
+        ) => false,
+    }
+}
+
+fn switch_arm_has_sync_only(module: &Module, src_ty: TyId, is_error_arm: bool, val: u128) -> bool {
+    let tys = &module.tys;
+    match tys.get(src_ty) {
+        Some(TyKind::ErrorUnion { ok, err }) if is_error_arm => {
+            if val == 0 {
+                ty_contains_sync_only(module, *ok)
+            } else {
+                ty_contains_sync_only(module, *err)
+            }
+        }
+        Some(TyKind::Adt { adt, args }) if !is_error_arm => {
+            let Some(def) = tys.get_adt(*adt) else {
+                return true;
+            };
+            let Some(variant) = def.variants.get(val as usize) else {
+                return true;
+            };
+            variant.fields.iter().any(|f| {
+                let fty = tys.subst_lookup(f.ty, *args).unwrap_or(f.ty);
+                ty_contains_sync_only(module, fty)
+            })
+        }
+        Some(
+            TyKind::Unit
+            | TyKind::Bool
+            | TyKind::Never
+            | TyKind::Int(_)
+            | TyKind::Float(_)
+            | TyKind::Ref { .. }
+            | TyKind::ScopePtr { .. }
+            | TyKind::RawPtr { .. }
+            | TyKind::FnPtr { .. }
+            | TyKind::Tuple(_)
+            | TyKind::Array { .. }
+            | TyKind::Slice(_)
+            | TyKind::Adt { .. }
+            | TyKind::ErrorUnion { .. }
+            | TyKind::Closure { .. }
+            | TyKind::Dyn { .. }
+            | TyKind::BoxDyn { .. }
+            | TyKind::Param(_)
+            | TyKind::Opaque(_),
+        )
+        | None => true,
+    }
+}
+
+fn switch_otherwise_has_sync_only(
+    module: &Module,
+    src_ty: TyId,
+    is_error_arm: bool,
+    arms: &[(u128, zil_ir::body::BlockId)],
+) -> bool {
+    let tys = &module.tys;
+    match tys.get(src_ty) {
+        Some(TyKind::ErrorUnion { ok, err }) if is_error_arm => {
+            let covers_ok = arms.iter().any(|(v, _)| *v == 0);
+            let covers_err = arms.iter().any(|(v, _)| *v == 1);
+            (!covers_ok && ty_contains_sync_only(module, *ok))
+                || (!covers_err && ty_contains_sync_only(module, *err))
+        }
+        Some(TyKind::Adt { adt, args }) if !is_error_arm => {
+            let Some(def) = tys.get_adt(*adt) else {
+                return true;
+            };
+            def.variants.iter().enumerate().any(|(vi, variant)| {
+                if arms.iter().any(|(v, _)| *v == vi as u128) {
+                    return false;
+                }
+                variant.fields.iter().any(|f| {
+                    let fty = tys.subst_lookup(f.ty, *args).unwrap_or(f.ty);
+                    ty_contains_sync_only(module, fty)
+                })
+            })
+        }
+        Some(
+            TyKind::Unit
+            | TyKind::Bool
+            | TyKind::Never
+            | TyKind::Int(_)
+            | TyKind::Float(_)
+            | TyKind::Ref { .. }
+            | TyKind::ScopePtr { .. }
+            | TyKind::RawPtr { .. }
+            | TyKind::FnPtr { .. }
+            | TyKind::Tuple(_)
+            | TyKind::Array { .. }
+            | TyKind::Slice(_)
+            | TyKind::Adt { .. }
+            | TyKind::ErrorUnion { .. }
+            | TyKind::Closure { .. }
+            | TyKind::Dyn { .. }
+            | TyKind::BoxDyn { .. }
+            | TyKind::Param(_)
+            | TyKind::Opaque(_),
+        )
+        | None => true,
+    }
 }
 
 fn callee_stackless_suspends(
@@ -471,13 +622,18 @@ pub fn verify_stackless_async_contracts(
                 // First process source moves/drops in evaluation order.
                 for acc in inst.kind.accesses() {
                     if let PlaceRoot::Local(l) = acc.place.root
-                        && acc.place.projections.is_empty()
                         && l.index() < num_locals
                         && sync_only_locals[l.index()]
                     {
                         match acc.access {
                             PlaceAccess::Move | PlaceAccess::Drop => {
-                                may_init[l.index()] = false;
+                                if place_move_clears_all_sync_only(
+                                    module,
+                                    body.locals[l.index()].ty,
+                                    &acc.place.projections,
+                                ) {
+                                    may_init[l.index()] = false;
+                                }
                             }
                             PlaceAccess::Init => {
                                 may_init[l.index()] = true;
@@ -508,8 +664,12 @@ pub fn verify_stackless_async_contracts(
                     }
                     InstructionKind::Drop { place } | InstructionKind::Abandon { place } => {
                         if let PlaceRoot::Local(l) = place.root
-                            && place.projections.is_empty()
                             && l.index() < num_locals
+                            && place_move_clears_all_sync_only(
+                                module,
+                                body.locals[l.index()].ty,
+                                &place.projections,
+                            )
                         {
                             may_init[l.index()] = false;
                         }
@@ -530,10 +690,14 @@ pub fn verify_stackless_async_contracts(
             // Process terminator argument accesses BEFORE checking suspension.
             for acc in block.terminator.accesses() {
                 if let PlaceRoot::Local(l) = acc.place.root
-                    && acc.place.projections.is_empty()
                     && l.index() < num_locals
                     && sync_only_locals[l.index()]
                     && matches!(acc.access, PlaceAccess::Move | PlaceAccess::Drop)
+                    && place_move_clears_all_sync_only(
+                        module,
+                        body.locals[l.index()].ty,
+                        &acc.place.projections,
+                    )
                 {
                     may_init[l.index()] = false;
                 }
@@ -555,12 +719,87 @@ pub fn verify_stackless_async_contracts(
                 ));
             }
 
+            // Detect `Switch` on a discriminant/error-arm local computed in this block so
+            // branches whose variant carries no `SyncOnly` fields clear `edge_state[src]`.
+            let switch_src: Option<(Local, bool)> = if let Terminator::Switch {
+                discr: Operand::Copy(dp) | Operand::Move(dp),
+                ..
+            } = &block.terminator
+                && dp.projections.is_empty()
+                && let PlaceRoot::Local(tag_l) = dp.root
+            {
+                block.instructions.iter().rev().find_map(|inst| {
+                    if let InstructionKind::Assign { dest, value } = &inst.kind
+                        && dest.projections.is_empty()
+                        && dest.root == PlaceRoot::Local(tag_l)
+                    {
+                        match value {
+                            Rvalue::Discriminant(src) if src.projections.is_empty() => {
+                                if let PlaceRoot::Local(src_l) = src.root {
+                                    return Some((src_l, false));
+                                }
+                            }
+                            Rvalue::ErrorArm(src) if src.projections.is_empty() => {
+                                if let PlaceRoot::Local(src_l) = src.root {
+                                    return Some((src_l, true));
+                                }
+                            }
+                            Rvalue::Use(_)
+                            | Rvalue::Ref { .. }
+                            | Rvalue::SliceRef { .. }
+                            | Rvalue::AddrOf { .. }
+                            | Rvalue::PtrCast { .. }
+                            | Rvalue::PtrAdd { .. }
+                            | Rvalue::Aggregate { .. }
+                            | Rvalue::ErrorUnion { .. }
+                            | Rvalue::Unary { .. }
+                            | Rvalue::Binary { .. }
+                            | Rvalue::Convert { .. }
+                            | Rvalue::Discriminant(_)
+                            | Rvalue::ErrorArm(_)
+                            | Rvalue::Len(_)
+                            | Rvalue::FnRef(_)
+                            | Rvalue::ForeignFnRef(_)
+                            | Rvalue::StaticUtf(_) => {}
+                        }
+                    }
+                    None
+                })
+            } else {
+                None
+            };
+
             for (edge_kind, target) in block.terminator.edges() {
                 let ti = target.index();
                 if ti >= body.blocks.len() {
                     continue;
                 }
                 let mut edge_state = may_init.clone();
+                if let Some((src_l, is_error_arm)) = switch_src
+                    && src_l.index() < num_locals
+                    && sync_only_locals[src_l.index()]
+                {
+                    let src_ty = body.locals[src_l.index()].ty;
+                    let clears = match edge_kind {
+                        EdgeKind::SwitchArm(val) => {
+                            !switch_arm_has_sync_only(module, src_ty, is_error_arm, val)
+                        }
+                        EdgeKind::SwitchOtherwise => {
+                            if let Terminator::Switch { arms, .. } = &block.terminator {
+                                !switch_otherwise_has_sync_only(module, src_ty, is_error_arm, arms)
+                            } else {
+                                false
+                            }
+                        }
+                        EdgeKind::Goto
+                        | EdgeKind::CallReturn
+                        | EdgeKind::CallCancel
+                        | EdgeKind::AssertOk => false,
+                    };
+                    if clears {
+                        edge_state[src_l.index()] = false;
+                    }
+                }
                 if edge_kind == EdgeKind::CallReturn
                     && let Terminator::Call { dest, .. } = &block.terminator
                     && let PlaceRoot::Local(l) = dest.root
@@ -631,13 +870,19 @@ pub fn verify_stackless_async_contracts(
         }
         for block in &body.blocks {
             if let Terminator::Call {
-                callee: Callee::Intrinsic(IntrinsicOp::GoSpawn),
+                callee:
+                    Callee::Intrinsic(op @ (IntrinsicOp::GoSpawn | IntrinsicOp::TaskReserveStart)),
                 args,
                 ..
             } = &block.terminator
             {
                 has_task_scope_ops = true;
-                if let Some(Operand::Copy(p) | Operand::Move(p)) = args.get(1)
+                let closure_idx = if *op == IntrinsicOp::TaskReserveStart {
+                    2
+                } else {
+                    1
+                };
+                if let Some(Operand::Copy(p) | Operand::Move(p)) = args.get(closure_idx)
                     && let Ok(pt) = type_place(p, &cx)
                     && ty_contains_sync_only(module, pt.ty())
                 {
@@ -791,7 +1036,7 @@ pub fn verify_stackless_async_contracts(
                     }
                 }
                 Terminator::Call {
-                    callee: Callee::Intrinsic(IntrinsicOp::GoSpawn),
+                    callee: Callee::Intrinsic(IntrinsicOp::GoSpawn | IntrinsicOp::TaskReserveStart),
                     args,
                     dest,
                     ..

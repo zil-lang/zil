@@ -483,7 +483,9 @@ impl<'a> Items<'a> {
                 | OpaqueKind::Vec(_)
                 | OpaqueKind::Cell(_)
                 | OpaqueKind::AsyncTaskScope(_)
-                | OpaqueKind::AsyncTask { .. },
+                | OpaqueKind::AsyncTask { .. }
+                | OpaqueKind::AsyncTaskGroup
+                | OpaqueKind::AsyncTaskReservation { .. },
             ) => false,
             TyData::ErrorUnion { ok, err } => {
                 self.is_copy_depth(ok, env_generics, types, depth + 1)
@@ -593,7 +595,9 @@ impl<'a> Items<'a> {
                 | OpaqueKind::ScopeArena(_)
                 | OpaqueKind::PoolKey(_)
                 | OpaqueKind::AsyncTaskScope(_)
-                | OpaqueKind::AsyncTask { .. },
+                | OpaqueKind::AsyncTask { .. }
+                | OpaqueKind::AsyncTaskGroup
+                | OpaqueKind::AsyncTaskReservation { .. },
             ) => false,
         }
     }
@@ -664,6 +668,7 @@ impl<'a> Items<'a> {
             TyData::Opaque(
                 OpaqueKind::MutexGuard(_)
                 | OpaqueKind::AsyncTaskScope(_)
+                | OpaqueKind::AsyncTaskReservation { .. }
                 | OpaqueKind::ForeignHandle,
             ) => false,
             TyData::Param(i) => env_generics.get(i as usize).is_some_and(|g| g.send),
@@ -689,7 +694,8 @@ impl<'a> Items<'a> {
                 | OpaqueKind::ForeignCallback { .. }
                 | OpaqueKind::SyncCell(_)
                 | OpaqueKind::ScopeArena(_)
-                | OpaqueKind::PoolKey(_),
+                | OpaqueKind::PoolKey(_)
+                | OpaqueKind::AsyncTaskGroup,
             ) => true,
         }
     }
@@ -722,6 +728,7 @@ impl<'a> Items<'a> {
                 OpaqueKind::MutexGuard(_)
                 | OpaqueKind::AsyncTaskScope(_)
                 | OpaqueKind::AsyncTask { .. }
+                | OpaqueKind::AsyncTaskReservation { .. }
                 | OpaqueKind::ForeignHandle,
             ) => false,
             TyData::Ref { pointee, .. } | TyData::ScopePtr { pointee, .. } => {
@@ -778,7 +785,8 @@ impl<'a> Items<'a> {
                 | OpaqueKind::ForeignCallback { .. }
                 | OpaqueKind::SyncCell(_)
                 | OpaqueKind::ScopeArena(_)
-                | OpaqueKind::PoolKey(_),
+                | OpaqueKind::PoolKey(_)
+                | OpaqueKind::AsyncTaskGroup,
             ) => true,
         }
     }
@@ -1301,13 +1309,38 @@ impl<'a> Items<'a> {
                 let result = self.normalize_ty_depth(result, env_generics, types, depth + 1);
                 types.intern(TyData::Opaque(OpaqueKind::AsyncTask { region, result }))
             }
+            TyData::Opaque(OpaqueKind::AsyncTaskReservation {
+                region,
+                target_fn,
+                type_args,
+                params,
+                result,
+            }) => {
+                let type_args = type_args
+                    .into_iter()
+                    .map(|t| self.normalize_ty_depth(t, env_generics, types, depth + 1))
+                    .collect();
+                let params = params
+                    .into_iter()
+                    .map(|t| self.normalize_ty_depth(t, env_generics, types, depth + 1))
+                    .collect();
+                let result = self.normalize_ty_depth(result, env_generics, types, depth + 1);
+                types.intern(TyData::Opaque(OpaqueKind::AsyncTaskReservation {
+                    region,
+                    target_fn,
+                    type_args,
+                    params,
+                    result,
+                }))
+            }
             TyData::Opaque(
                 OpaqueKind::ForeignHandle
                 | OpaqueKind::CVoid
                 | OpaqueKind::SyncCell(_)
                 | OpaqueKind::ScopeArena(_)
                 | OpaqueKind::PoolKey(_)
-                | OpaqueKind::AsyncTaskScope(_),
+                | OpaqueKind::AsyncTaskScope(_)
+                | OpaqueKind::AsyncTaskGroup,
             ) => ty,
             TyData::Union(items) => {
                 let items = items
@@ -1541,6 +1574,7 @@ pub fn scalar_type(name: &str) -> Option<TyData> {
         "AtomicI32" => TyData::Opaque(OpaqueKind::SyncCell(zil_ir::body::SyncCellKind::I32)),
         "AtomicI64" => TyData::Opaque(OpaqueKind::SyncCell(zil_ir::body::SyncCellKind::I64)),
         "AtomicUsize" => TyData::Opaque(OpaqueKind::SyncCell(zil_ir::body::SyncCellKind::Usize)),
+        "TaskGroup" => TyData::Opaque(OpaqueKind::AsyncTaskGroup),
         _ => return None,
     })
 }

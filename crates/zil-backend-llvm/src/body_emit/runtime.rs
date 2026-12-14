@@ -46,9 +46,6 @@ pub fn prepare_verified_body_units<'a>(
     header.push_str("%__zil_compact_arena = type { ptr, ptr, i64, i64, ptr, i64 }\n");
     header.push_str("%__zil_pool = type { ptr, ptr, i64, i64, i64, i64, ptr }\n");
     header.push_str("%__zil_pool_meta = type { i32, i8 }\n");
-    header.push_str("%__zil_async_scope = type { ptr }\n");
-    header.push_str("%__zil_async_task = type { i32, i32, i32, i32, i32, i32, i32, i64, ptr, ptr, ptr, ptr, ptr, ptr, ptr }\n");
-    header.push_str("%__zil_async_blocking = type { i32, i32, i64, ptr, ptr, ptr, ptr }\n");
 
     let target_entry = entry_name.unwrap_or("main");
     let custom_entry = target_entry != "main";
@@ -72,6 +69,14 @@ pub fn prepare_verified_body_units<'a>(
     } else {
         CodegenReachability::all(module)
     };
+    header.push_str("%__zil_async_scope = type { ptr }\n");
+    if reach.uses_bounded_async {
+        header.push_str("%__zil_async_group = type { i64, i64, i64, i64, i64 }\n");
+        header.push_str("%__zil_async_task = type { i32, i32, i32, i32, i32, i32, i32, i64, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, i32 }\n");
+    } else {
+        header.push_str("%__zil_async_task = type { i32, i32, i32, i32, i32, i32, i32, i64, ptr, ptr, ptr, ptr, ptr, ptr, ptr }\n");
+    }
+    header.push_str("%__zil_async_blocking = type { i32, i32, i64, ptr, ptr, ptr, ptr }\n");
     let runtime_linkage = if single_exe { "internal " } else { "" };
 
     let mut runtime_defs = String::with_capacity(4096);
@@ -110,7 +115,10 @@ pub fn prepare_verified_body_units<'a>(
         runtime_decls.push_str("declare void @__zil_pool_drop(ptr)\n");
     }
     if reach.uses_stackless_async {
-        stackless_rt::emit_stackless_async_runtime_decls(&mut runtime_decls);
+        stackless_rt::emit_stackless_async_runtime_decls(
+            &mut runtime_decls,
+            reach.uses_bounded_async,
+        );
     }
 
     if reach.uses_scope_arena {
@@ -879,6 +887,7 @@ done:\n\
             &mut runtime_defs,
             runtime_linkage,
             is_windows,
+            reach.uses_bounded_async,
         );
     }
     let _ = runtime_linkage;

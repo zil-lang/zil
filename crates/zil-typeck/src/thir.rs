@@ -252,6 +252,18 @@ pub enum ExprKind {
     TaskWait(Box<Expr>),
     /// `t.cancel()` -> `Option<T>` (`zil_async.md §4.3`).
     TaskCancel(Box<Expr>),
+    /// `task.try_reserve(f)` / `grp.try_reserve(f)` -> `Option<AsyncTaskReservation>` (`spec/async.md §4.5`).
+    TaskTryReserve {
+        scope: TaskScopeTarget,
+        group: Option<Box<Expr>>,
+    },
+    /// `start(args...)`: consume reservation and launch child task into `scope` (`spec/async.md §4.5`).
+    TaskReserveStart {
+        scope: TaskScopeTarget,
+        reservation: Box<Expr>,
+        closure: ClosureRef,
+        captures: Vec<Expr>,
+    },
     /// `select { p = e => h, ... }` (`zil_async.md §7`).
     Select {
         arms: Vec<ThirSelectArm>,
@@ -434,6 +446,8 @@ pub fn is_place(kind: &ExprKind) -> bool {
         | ExprKind::Go { .. }
         | ExprKind::TaskWait(_)
         | ExprKind::TaskCancel(_)
+        | ExprKind::TaskTryReserve { .. }
+        | ExprKind::TaskReserveStart { .. }
         | ExprKind::Select { .. }
         | ExprKind::SliceBorrow { .. }
         | ExprKind::Len(_)

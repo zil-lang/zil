@@ -62,6 +62,42 @@
       ]
     },
     {
+      "code": "E-ASYNC-BARE-METAL-BLOCKING",
+      "phases": [
+        "verify"
+      ],
+      "requirements": [
+        "ZIL-ASYNC"
+      ]
+    },
+    {
+      "code": "E-ASYNC-CAPACITY-EXCEEDED",
+      "phases": [
+        "verify"
+      ],
+      "requirements": [
+        "ZIL-ASYNC"
+      ]
+    },
+    {
+      "code": "E-ASYNC-NO-HEAP",
+      "phases": [
+        "verify"
+      ],
+      "requirements": [
+        "ZIL-ASYNC"
+      ]
+    },
+    {
+      "code": "E-ASYNC-RAM-BUDGET",
+      "phases": [
+        "verify"
+      ],
+      "requirements": [
+        "ZIL-ASYNC"
+      ]
+    },
+    {
       "code": "E-BORROW-CONFLICT",
       "phases": [
         "analyze",

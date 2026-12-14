@@ -1081,14 +1081,31 @@ impl Kernel<'_> {
                     zil_ir::body::Callee::Intrinsic(
                         zil_ir::body::IntrinsicOp::ScopePlace { .. }
                         | zil_ir::body::IntrinsicOp::ScopeTryPlace { .. }
-                        | zil_ir::body::IntrinsicOp::GoSpawn,
+                        | zil_ir::body::IntrinsicOp::GoSpawn
+                        | zil_ir::body::IntrinsicOp::TaskTryReserve,
                     ),
                 ..
             } => {
-                // Placement/GoSpawn returns a handle tracked by `ptr_scopes`, never a borrow
-                // loan of `&mut ScopeArena`/`&mut AsyncTaskScope` (`arg 0`). Only propagate loans
-                // carried inside the placed value or spawned closure (`arg 1`).
+                // Placement/GoSpawn/TaskTryReserve returns a handle tracked by `ptr_scopes`, never
+                // a borrow loan of `&mut ScopeArena`/`&mut AsyncTaskScope` (`arg 0`). Only propagate
+                // loans carried inside `arg 1` (placed value, spawned closure, or optional `&AsyncTaskGroup`).
                 let val_accesses = accesses.iter().filter(|a| a.role == OperandRole::Arg(1));
+                let out = self.operand_loans(
+                    state,
+                    val_accesses.map(|a| (a.role, a.access, a.place.as_ref())),
+                );
+                (out, None)
+            }
+            Terminator::Call {
+                callee: zil_ir::body::Callee::Intrinsic(zil_ir::body::IntrinsicOp::TaskReserveStart),
+                ..
+            } => {
+                // `TaskReserveStart(&mut scope, reservation, closure) -> Task<@s, T>`:
+                // propagate loans from `reservation` (`arg 1`, optional `&AsyncTaskGroup`)
+                // and `closure` (`arg 2`, captured borrows), never `&mut scope` (`arg 0`).
+                let val_accesses = accesses
+                    .iter()
+                    .filter(|a| matches!(a.role, OperandRole::Arg(1) | OperandRole::Arg(2)));
                 let out = self.operand_loans(
                     state,
                     val_accesses.map(|a| (a.role, a.access, a.place.as_ref())),
@@ -1155,7 +1172,10 @@ impl Kernel<'_> {
                         | zil_ir::body::IntrinsicOp::TaskScopeWait
                         | zil_ir::body::IntrinsicOp::TaskScopeCancelWait
                         | zil_ir::body::IntrinsicOp::AsyncIsCancelled
-                        | zil_ir::body::IntrinsicOp::TaskIsReady,
+                        | zil_ir::body::IntrinsicOp::TaskIsReady
+                        | zil_ir::body::IntrinsicOp::TaskGroupNew
+                        | zil_ir::body::IntrinsicOp::TaskGroupCapacity
+                        | zil_ir::body::IntrinsicOp::TaskGroupAvailable,
                     ),
                 ..
             } => (self.empty_loans(), None),
@@ -1263,7 +1283,12 @@ impl Kernel<'_> {
                         | zil_ir::body::IntrinsicOp::SelectRace
                         | zil_ir::body::IntrinsicOp::AsyncIsCancelled
                         | zil_ir::body::IntrinsicOp::TaskIsReady
-                        | zil_ir::body::IntrinsicOp::AsyncBlocking,
+                        | zil_ir::body::IntrinsicOp::AsyncBlocking
+                        | zil_ir::body::IntrinsicOp::TaskGroupNew
+                        | zil_ir::body::IntrinsicOp::TaskGroupCapacity
+                        | zil_ir::body::IntrinsicOp::TaskGroupAvailable
+                        | zil_ir::body::IntrinsicOp::TaskTryReserve
+                        | zil_ir::body::IntrinsicOp::TaskReserveStart,
                     ),
                 ..
             } => false,
@@ -1430,7 +1455,9 @@ impl Kernel<'_> {
                             | zil_ir::body::IntrinsicOp::TaskWait
                             | zil_ir::body::IntrinsicOp::TaskCancel
                             | zil_ir::body::IntrinsicOp::TaskIsReady
-                            | zil_ir::body::IntrinsicOp::SelectRace,
+                            | zil_ir::body::IntrinsicOp::SelectRace
+                            | zil_ir::body::IntrinsicOp::TaskTryReserve
+                            | zil_ir::body::IntrinsicOp::TaskReserveStart,
                     )
                 );
                 if !is_protocol_intrinsic {
@@ -1794,8 +1821,13 @@ impl Kernel<'_> {
                     mutated.union_with(&self.reach(state, p.root));
                 }
             }
-            Callee::Intrinsic(IntrinsicOp::GoSpawn) => {
-                if let Some(Operand::Copy(p) | Operand::Move(p)) = args.get(1) {
+            Callee::Intrinsic(op @ (IntrinsicOp::GoSpawn | IntrinsicOp::TaskReserveStart)) => {
+                let cidx = if *op == IntrinsicOp::TaskReserveStart {
+                    2
+                } else {
+                    1
+                };
+                if let Some(Operand::Copy(p) | Operand::Move(p)) = args.get(cidx) {
                     thread_parent_mut_caps = self
                         .closure_def_of_place(p)
                         .and_then(|(def, _)| {
@@ -1878,12 +1910,19 @@ impl Kernel<'_> {
             None
         };
         let self_closure_skip = match callee {
-            Callee::Intrinsic(IntrinsicOp::GoSpawn) => match args.get(1) {
-                Some(Operand::Copy(p) | Operand::Move(p)) if p.projections.is_empty() => {
-                    p.as_local().map(|l| (l, thread_parent_mut_caps))
+            Callee::Intrinsic(op @ (IntrinsicOp::GoSpawn | IntrinsicOp::TaskReserveStart)) => {
+                let cidx = if *op == IntrinsicOp::TaskReserveStart {
+                    2
+                } else {
+                    1
+                };
+                match args.get(cidx) {
+                    Some(Operand::Copy(p) | Operand::Move(p)) if p.projections.is_empty() => {
+                        p.as_local().map(|l| (l, thread_parent_mut_caps))
+                    }
+                    _ => None,
                 }
-                _ => None,
-            },
+            }
             Callee::Closure { closure, .. } if closure.projections.is_empty() => {
                 closure.as_local().map(|l| (l, closure_mut_caps))
             }
@@ -1922,7 +1961,10 @@ impl Kernel<'_> {
                 continue;
             }
             if let Operand::Copy(p) | Operand::Move(p) = arg {
-                let skip = if matches!(callee, Callee::Intrinsic(IntrinsicOp::GoSpawn)) && ai == 1 {
+                let skip = if (matches!(callee, Callee::Intrinsic(IntrinsicOp::GoSpawn)) && ai == 1)
+                    || (matches!(callee, Callee::Intrinsic(IntrinsicOp::TaskReserveStart))
+                        && ai == 2)
+                {
                     thread_parent_mut_caps
                 } else {
                     0

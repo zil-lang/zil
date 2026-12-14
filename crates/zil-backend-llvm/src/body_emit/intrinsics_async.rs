@@ -331,21 +331,35 @@ reject:\n\
                 }
                 Ok(())
             }
-            IntrinsicOp::GoSpawn => {
-                if args.len() != 2 {
-                    return Err(BodyEmitError::new(
-                        "GoSpawn expects (&mut AsyncTaskScope, closure)",
-                    ));
+            IntrinsicOp::GoSpawn | IntrinsicOp::TaskReserveStart => {
+                let is_reserved = op == IntrinsicOp::TaskReserveStart;
+                let expected_args = if is_reserved { 3 } else { 2 };
+                if args.len() != expected_args {
+                    return Err(BodyEmitError::new(if is_reserved {
+                        "TaskReserveStart expects (&mut AsyncTaskScope, AsyncTaskReservation, closure)"
+                    } else {
+                        "GoSpawn expects (&mut AsyncTaskScope, closure)"
+                    }));
                 }
                 let (sref_v, _, _) = self.emit_operand(&args[0])?;
                 let scope_ptr = self.fresh();
                 let _ = writeln!(self.out, "  {scope_ptr} = load ptr, ptr {sref_v}");
 
-                let (cl_v, cl_lt, cl_ty_opt) = self.emit_operand(&args[1])?;
+                let res_ptr_arg = if is_reserved {
+                    let (rv, _, _) = self.emit_operand(&args[1])?;
+                    Some(rv)
+                } else {
+                    None
+                };
+
+                let cl_arg_idx = if is_reserved { 2 } else { 1 };
+                let (cl_v, cl_lt, cl_ty_opt) = self.emit_operand(&args[cl_arg_idx])?;
                 let cl_ty = cl_ty_opt
                     .ok_or_else(|| BodyEmitError::new("GoSpawn closure operand missing type"))?;
                 let Some(TyKind::Closure { def, .. }) = self.tys().get(cl_ty).cloned() else {
-                    return Err(BodyEmitError::new("GoSpawn arg 1 is not a closure"));
+                    return Err(BodyEmitError::new(
+                        "GoSpawn closure argument is not a closure",
+                    ));
                 };
                 let c_fn_id = self
                     .closure_to_fn
@@ -496,11 +510,112 @@ run:\n\
                 };
 
                 let task_h = self.fresh();
+                if let Some(res_arg) = res_ptr_arg {
+                    let _ = writeln!(
+                        self.out,
+                        "  {task_h} = call ptr @__zil_async_task_spawn_reserved(ptr {scope_ptr}, ptr {res_arg}, i32 {pinned}, ptr {task_frame}, ptr {poll_fn}, ptr {drop_fn}, ptr {res_ptr}, ptr {res_drop_fn})"
+                    );
+                } else {
+                    let _ = writeln!(
+                        self.out,
+                        "  {task_h} = call ptr @__zil_async_task_spawn(ptr {scope_ptr}, i32 {pinned}, ptr {task_frame}, ptr {poll_fn}, ptr {drop_fn}, ptr {res_ptr}, ptr {res_drop_fn})"
+                    );
+                }
+                let _ = writeln!(self.out, "  store ptr {task_h}, ptr {d_ptr}");
+                Ok(())
+            }
+            IntrinsicOp::TaskGroupNew => {
+                let (cap_v, _, _) = self.emit_operand(&args[0])?;
+                let grp = self.fresh();
                 let _ = writeln!(
                     self.out,
-                    "  {task_h} = call ptr @__zil_async_task_spawn(ptr {scope_ptr}, i32 {pinned}, ptr {task_frame}, ptr {poll_fn}, ptr {drop_fn}, ptr {res_ptr}, ptr {res_drop_fn})"
+                    "  {grp} = call ptr @__zil_async_group_new(i64 {cap_v})"
                 );
-                let _ = writeln!(self.out, "  store ptr {task_h}, ptr {d_ptr}");
+                let _ = writeln!(self.out, "  store ptr {grp}, ptr {d_ptr}");
+                Ok(())
+            }
+            IntrinsicOp::TaskGroupCapacity => {
+                let (gref_v, _, _) = self.emit_operand(&args[0])?;
+                let grp = self.fresh();
+                let cap = self.fresh();
+                let _ = writeln!(self.out, "  {grp} = load ptr, ptr {gref_v}");
+                let _ = writeln!(
+                    self.out,
+                    "  {cap} = call i64 @__zil_async_group_capacity(ptr {grp})"
+                );
+                let _ = writeln!(self.out, "  store i64 {cap}, ptr {d_ptr}");
+                Ok(())
+            }
+            IntrinsicOp::TaskGroupAvailable => {
+                let (gref_v, _, _) = self.emit_operand(&args[0])?;
+                let grp = self.fresh();
+                let avail = self.fresh();
+                let _ = writeln!(self.out, "  {grp} = load ptr, ptr {gref_v}");
+                let _ = writeln!(
+                    self.out,
+                    "  {avail} = call i64 @__zil_async_group_available(ptr {grp})"
+                );
+                let _ = writeln!(self.out, "  store i64 {avail}, ptr {d_ptr}");
+                Ok(())
+            }
+            IntrinsicOp::TaskTryReserve => {
+                let grp_ptr = if let Some(garg) = args.get(1) {
+                    let (gref_v, _, _) = self.emit_operand(garg)?;
+                    let g = self.fresh();
+                    let _ = writeln!(self.out, "  {g} = load ptr, ptr {gref_v}");
+                    g
+                } else {
+                    "null".to_string()
+                };
+                let res_h = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {res_h} = call ptr @__zil_async_group_try_reserve(ptr {grp_ptr})"
+                );
+                let is_some = self.fresh();
+                let _ = writeln!(self.out, "  {is_some} = icmp ne ptr {res_h}, null");
+                let niche = if let Some(TyKind::Adt { adt, args: d_args }) = self.tys().get(d_ty) {
+                    niche_zero_option(self.tys(), *adt, *d_args)
+                } else {
+                    None
+                };
+                if niche.is_some() {
+                    let _ = writeln!(self.out, "  store ptr {res_h}, ptr {d_ptr}");
+                } else {
+                    let d_llvm = llvm_storage_ty(self.tys(), d_ty)?;
+                    let tid = self.tmp;
+                    self.tmp += 1;
+                    let l_some = format!("tr_some_{tid}");
+                    let l_none = format!("tr_none_{tid}");
+                    let l_done = format!("tr_done_{tid}");
+                    let _ = writeln!(
+                        self.out,
+                        "  br i1 {is_some}, label %{l_some}, label %{l_none}"
+                    );
+                    let _ = writeln!(self.out, "{l_some}:");
+                    let tag1 = self.fresh();
+                    let pay1 = self.fresh();
+                    let _ = writeln!(
+                        self.out,
+                        "  {tag1} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 0"
+                    );
+                    let _ = writeln!(self.out, "  store i32 1, ptr {tag1}");
+                    let _ = writeln!(
+                        self.out,
+                        "  {pay1} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 2, i32 0"
+                    );
+                    let _ = writeln!(self.out, "  store ptr {res_h}, ptr {pay1}");
+                    let _ = writeln!(self.out, "  br label %{l_done}");
+                    let _ = writeln!(self.out, "{l_none}:");
+                    let tag0 = self.fresh();
+                    let _ = writeln!(
+                        self.out,
+                        "  {tag0} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 0"
+                    );
+                    let _ = writeln!(self.out, "  store i32 0, ptr {tag0}");
+                    let _ = writeln!(self.out, "  br label %{l_done}");
+                    let _ = writeln!(self.out, "{l_done}:");
+                }
                 Ok(())
             }
             IntrinsicOp::TaskIsReady => {

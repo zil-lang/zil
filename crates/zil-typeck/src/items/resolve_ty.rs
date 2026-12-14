@@ -342,6 +342,17 @@ pub(super) fn resolve_type_full(
                         name: assoc.clone(),
                     }));
                 }
+                if base == "task" && assoc == "Group" {
+                    return Ok(types.intern(TyData::Opaque(OpaqueKind::AsyncTaskGroup)));
+                }
+            }
+            if let [a, b, c] = path.as_slice()
+                && a == "std"
+                && b == "task"
+                && c == "Group"
+                && args.is_empty()
+            {
+                return Ok(types.intern(TyData::Opaque(OpaqueKind::AsyncTaskGroup)));
             }
             if let [name] = path.as_slice() {
                 if name == "Self"
@@ -1116,7 +1127,8 @@ pub(super) fn collect_scope_ptr_regions_only(ty: Ty, types: &Types, out: &mut Ha
             | OpaqueKind::Pool(e)
             | OpaqueKind::Vec(e)
             | OpaqueKind::Cell(e)
-            | OpaqueKind::AsyncTask { result: e, .. },
+            | OpaqueKind::AsyncTask { result: e, .. }
+            | OpaqueKind::AsyncTaskReservation { result: e, .. },
         ) => collect_scope_ptr_regions_only(*e, types, out),
         TyData::Opaque(
             OpaqueKind::ForeignHandle
@@ -1125,7 +1137,8 @@ pub(super) fn collect_scope_ptr_regions_only(ty: Ty, types: &Types, out: &mut Ha
             | OpaqueKind::SyncCell(_)
             | OpaqueKind::ScopeArena(_)
             | OpaqueKind::PoolKey(_)
-            | OpaqueKind::AsyncTaskScope(_),
+            | OpaqueKind::AsyncTaskScope(_)
+            | OpaqueKind::AsyncTaskGroup,
         )
         | TyData::FnPtr { .. }
         | TyData::Closure { .. }

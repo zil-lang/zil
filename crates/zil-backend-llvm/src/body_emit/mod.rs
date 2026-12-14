@@ -168,6 +168,7 @@ impl<'a> PreparedBodyUnits<'a> {
         let fn_cfg = FnEmitConfig {
             is_windows: self.is_windows,
             internalize: self.single_exe,
+            uses_bounded_async: self.reach.uses_bounded_async,
             stackless_suspends: &self.stackless_suspends,
             closure_to_fn: &self.closure_fn_by_def,
             syms: &self.syms,
@@ -302,6 +303,7 @@ impl<'a> PreparedBodyUnits<'a> {
                         body: &empty_body,
                         is_windows: self.is_windows,
                         is_stackless_frame: false,
+                        uses_bounded_async: self.reach.uses_bounded_async,
                         stackless_suspends: &self.stackless_suspends,
                         closure_to_fn: &self.closure_fn_by_def,
                         cur_resume_state: None,
@@ -786,6 +788,7 @@ struct FnEmitter<'a> {
     body: &'a Body,
     is_windows: bool,
     is_stackless_frame: bool,
+    uses_bounded_async: bool,
     stackless_suspends: &'a [bool],
     closure_to_fn: &'a std::collections::HashMap<zil_ir::body::ClosureId, usize>,
     cur_resume_state: Option<u32>,
@@ -829,6 +832,7 @@ fn emit_function_decl(
 struct FnEmitConfig<'a> {
     is_windows: bool,
     internalize: bool,
+    uses_bounded_async: bool,
     stackless_suspends: &'a [bool],
     closure_to_fn: &'a std::collections::HashMap<zil_ir::body::ClosureId, usize>,
     syms: &'a [String],
@@ -897,6 +901,7 @@ fn emit_function(
             body: &func.body,
             is_windows,
             is_stackless_frame: false,
+            uses_bounded_async: cfg.uses_bounded_async,
             stackless_suspends: cfg.stackless_suspends,
             closure_to_fn: cfg.closure_to_fn,
             cur_resume_state: None,
@@ -966,6 +971,7 @@ fn emit_dyn_vtables(
                 body: &empty_body,
                 is_windows: cfg.is_windows,
                 is_stackless_frame: false,
+                uses_bounded_async: cfg.uses_bounded_async,
                 stackless_suspends: cfg.stackless_suspends,
                 closure_to_fn: cfg.closure_to_fn,
                 cur_resume_state: None,
@@ -1082,6 +1088,7 @@ fn emit_slot_dtors(
                 body: &empty_body,
                 is_windows: cfg.is_windows,
                 is_stackless_frame: false,
+                uses_bounded_async: cfg.uses_bounded_async,
                 stackless_suspends: cfg.stackless_suspends,
                 closure_to_fn: cfg.closure_to_fn,
                 cur_resume_state: None,
@@ -1116,6 +1123,7 @@ pub(crate) struct CodegenReachability {
     pub(crate) uses_compact_arena: bool,
     pub(crate) uses_pool: bool,
     pub(crate) uses_stackless_async: bool,
+    pub(crate) uses_bounded_async: bool,
 }
 
 impl CodegenReachability {
@@ -1124,6 +1132,7 @@ impl CodegenReachability {
         let mut uses_compact_arena = false;
         let mut uses_pool = false;
         let mut uses_stackless_async = false;
+        let mut uses_bounded_async = false;
         for f in &module.functions {
             for b in &f.body.blocks {
                 if let Terminator::Call {
@@ -1167,6 +1176,16 @@ impl CodegenReachability {
                         uses_pool = true;
                     } else if matches!(
                         op,
+                        IntrinsicOp::TaskGroupNew
+                            | IntrinsicOp::TaskGroupCapacity
+                            | IntrinsicOp::TaskGroupAvailable
+                            | IntrinsicOp::TaskTryReserve
+                            | IntrinsicOp::TaskReserveStart
+                    ) {
+                        uses_stackless_async = true;
+                        uses_bounded_async = true;
+                    } else if matches!(
+                        op,
                         IntrinsicOp::TaskScopeNew
                             | IntrinsicOp::TaskScopeWait
                             | IntrinsicOp::TaskScopeCancelWait
@@ -1196,6 +1215,14 @@ impl CodegenReachability {
                 } else if matches!(
                     module.tys.get(l.ty),
                     Some(TyKind::Opaque(
+                        OpaqueTy::AsyncTaskGroup | OpaqueTy::AsyncTaskReservation { .. }
+                    ))
+                ) {
+                    uses_stackless_async = true;
+                    uses_bounded_async = true;
+                } else if matches!(
+                    module.tys.get(l.ty),
+                    Some(TyKind::Opaque(
                         OpaqueTy::AsyncTaskScope { .. } | OpaqueTy::AsyncTask { .. }
                     ))
                 ) {
@@ -1210,6 +1237,7 @@ impl CodegenReachability {
             uses_compact_arena,
             uses_pool,
             uses_stackless_async,
+            uses_bounded_async,
         }
     }
 }
@@ -1232,6 +1260,7 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
         uses_compact_arena: false,
         uses_pool: false,
         uses_stackless_async: false,
+        uses_bounded_async: false,
     };
     let mut visited_tys = std::collections::HashSet::<TyId>::new();
     let mut fn_queue = std::collections::VecDeque::<FnId>::new();
@@ -1387,6 +1416,14 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                             | IntrinsicOp::PoolLen => {
                                 reach.uses_pool = true;
                             }
+                            IntrinsicOp::TaskGroupNew
+                            | IntrinsicOp::TaskGroupCapacity
+                            | IntrinsicOp::TaskGroupAvailable
+                            | IntrinsicOp::TaskTryReserve
+                            | IntrinsicOp::TaskReserveStart => {
+                                reach.uses_stackless_async = true;
+                                reach.uses_bounded_async = true;
+                            }
                             IntrinsicOp::TaskScopeNew
                             | IntrinsicOp::TaskScopeWait
                             | IntrinsicOp::TaskScopeCancelWait
@@ -1534,6 +1571,15 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                     }
                     OpaqueTy::AsyncTask { result, .. } => {
                         reach.uses_stackless_async = true;
+                        enqueue_ty(*result, &mut visited_tys, &mut ty_queue);
+                    }
+                    OpaqueTy::AsyncTaskGroup => {
+                        reach.uses_stackless_async = true;
+                        reach.uses_bounded_async = true;
+                    }
+                    OpaqueTy::AsyncTaskReservation { result, .. } => {
+                        reach.uses_stackless_async = true;
+                        reach.uses_bounded_async = true;
                         enqueue_ty(*result, &mut visited_tys, &mut ty_queue);
                     }
                     OpaqueTy::ScopeArena { addr } => match addr {

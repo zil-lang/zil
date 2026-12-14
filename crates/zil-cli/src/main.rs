@@ -25,7 +25,7 @@ const DEFAULT_BACKEND: NativeBackend = if cfg!(feature = "llvm-api") {
 const HELP: &str = concat!(
     "ZIL ",
     env!("CARGO_PKG_VERSION"),
-    " — ZIL 1.0 Alpha compiler\n\nUsage:\n  zil check FILE [--stop-after parse|core|types|analyze|verify] [--json]\n  zil build FILE [-o OUTPUT] [--entry NAME] [--emit-dir DIR] [--json]\n  zil run FILE [--entry NAME] [--emit-dir DIR] [--json]\n  zil test [PROJECT] [--test-timeout-ms N] [--json]\n  zil fix PATH [--write] [--check] [--json]\n  zil lock [PROJECT]\n  zil qc [--tool PATH] COMMAND [OPTIONS]\n  zil version\n\nOptions:\n  --resident               Explicit JSON stdio session for check/build; compile/clear/stats/quit\n  --resident-capacity N    Raw query entries, 8..16384 (default: 32; not a byte bound)\n  --resident-reset-after N Drop all retained state every N requests, 1..4096 (default: 64)\n  --cache-dir DIR           Store unverified source candidates\n  --semantic-cache DIR      Trusted-local semantic build cache (opt-in; fresh Verify always runs)\n  --syntax-lock PATH        Read a locked syntax-provider registry\n  --object-cache DIR        Trusted local LLVM API object cache (opt-in)\n  --object-cache-max-mb N   Best-effort soft LRU budget in MiB (default: 32; 0=unlimited; active build objects kept)\n  --backend clang|llvm-api  Object generation strategy (standard build: llvm-api)\n  --clang PATH              LLVM clang executable (default: ZIL_CLANG or clang)\n  --emit-dir DIR            Write actual phase artifacts\n  --target native|win64     Select the checked target ABI\n  --windows-lib PATH        Explicit Win64 import archive (repeatable)\n  --linker PATH             Win64 lld-link executable\n  --closed-executable      Linux build: generated ZIL symbols have no export contract\n  --incremental-o2         O2 build: bounded complete imports or ordinary multi-unit fallback\n  --function-merging MODE   O2 build: off|after|before-and-after (default: off)\n  --opt O0|O2               Native LLVM optimization level\n  --codegen-units N         Maximum native units, 1..64 (default: 1)\n  --codegen-jobs N          Concurrent native compiles, 1..64 (default: 1)\n  --compile-timeout-ms N    Cooperative deadline checked between compiler phases\n  --test-timeout-ms N       Per-test native execution deadline (default: 5000)\n  --profile native|managed  Managed is explicitly Unsupported\n  --work-profile standard|alpha  Bounded compiler work quota (default: alpha)\n\nNative run requires an explicit main; it adds no implicit module execution or GC.\nUnsupported language features return Unsupported; they are never silently accepted.\n"
+    " — ZIL 1.0 Alpha compiler\n\nUsage:\n  zil check FILE [--stop-after parse|core|types|analyze|verify] [--json]\n  zil build FILE [-o OUTPUT] [--entry NAME] [--emit-dir DIR] [--json]\n  zil run FILE [--entry NAME] [--emit-dir DIR] [--json]\n  zil test [PROJECT] [--test-timeout-ms N] [--json]\n  zil fix PATH [--write] [--check] [--json]\n  zil lock [PROJECT]\n  zil qc [--tool PATH] COMMAND [OPTIONS]\n  zil version\n\nOptions:\n  --resident               Explicit JSON stdio session for check/build; compile/clear/stats/quit\n  --resident-capacity N    Raw query entries, 8..16384 (default: 32; not a byte bound)\n  --resident-reset-after N Drop all retained state every N requests, 1..4096 (default: 64)\n  --cache-dir DIR           Store unverified source candidates\n  --semantic-cache DIR      Trusted-local semantic build cache (opt-in; fresh Verify always runs)\n  --syntax-lock PATH        Read a locked syntax-provider registry\n  --object-cache DIR        Trusted local LLVM API object cache (opt-in)\n  --object-cache-max-mb N   Best-effort soft LRU budget in MiB (default: 32; 0=unlimited; active build objects kept)\n  --backend clang|llvm-api  Object generation strategy (standard build: llvm-api)\n  --clang PATH              LLVM clang executable (default: ZIL_CLANG or clang)\n  --emit-dir DIR            Write actual phase artifacts\n  --target native|win64     Select the checked target ABI\n  --windows-lib PATH        Explicit Win64 import archive (repeatable)\n  --linker PATH             Win64 lld-link executable\n  --closed-executable      Linux build: generated ZIL symbols have no export contract\n  --incremental-o2         O2 build: bounded complete imports or ordinary multi-unit fallback\n  --function-merging MODE   O2 build: off|after|before-and-after (default: off)\n  --opt O0|O2               Native LLVM optimization level\n  --codegen-units N         Maximum native units, 1..64 (default: 1)\n  --codegen-jobs N          Concurrent native compiles, 1..64 (default: 1)\n  --compile-timeout-ms N    Cooperative deadline checked between compiler phases\n  --test-timeout-ms N       Per-test native execution deadline (default: 5000)\n  --profile native|managed  Managed is explicitly Unsupported\n  --work-profile standard|alpha  Bounded compiler work quota (default: alpha)\n  --bare-metal              Bare-metal async target: reject blocking(...) unless --with-blocking-pool\n  --with-blocking-pool      Declare that a bare-metal target supplies a blocking thread pool\n  --no-heap                 Reject reachable general-purpose heap allocation and unbounded go\n  --fallible-capacity       Require static capacity proof for every infallible go\n  --default-task-capacity N Static slot bound for the default task group\n  --ram-budget BYTES        Enforce static async RAM upper bound in bytes\n  --async-capacity-report   Emit static frame/group/RAM upper-bound report\n\nNative run requires an explicit main; it adds no implicit module execution or GC.\nUnsupported language features return Unsupported; they are never silently accepted.\n"
 );
 fn usage(message: &str, json: bool) -> ExitCode {
     let diagnostic = Diagnostic::error(Phase::Driver, "E-CLI-ARGUMENT", None, message);
@@ -171,6 +171,7 @@ fn main() -> ExitCode {
     let mut work_profile = WorkProfile::default();
     work_profile.apply(&mut options.limits);
     let mut work_profile_seen = false;
+    let mut bare_metal_blocking_pool = false;
     let mut resident_mode = false;
     let mut resident_config = resident::Config::default();
     let mut resident_tuned = false;
@@ -180,6 +181,17 @@ fn main() -> ExitCode {
     while index < args.len() {
         match args[index].as_str() {
             "--json" => {}
+            "--bare-metal" => {
+                options.async_policy.bare_metal = true;
+                options.async_policy.has_blocking_pool = bare_metal_blocking_pool;
+            }
+            "--with-blocking-pool" => {
+                bare_metal_blocking_pool = true;
+                options.async_policy.has_blocking_pool = true;
+            }
+            "--no-heap" => options.async_policy.no_heap = true,
+            "--fallible-capacity" => options.async_policy.fallible_capacity = true,
+            "--async-capacity-report" => options.async_policy.emit_capacity_report = true,
             "--work-profile" => {
                 if work_profile_seen {
                     return usage("--work-profile may be specified only once", json);
@@ -250,7 +262,9 @@ fn main() -> ExitCode {
             | "--codegen-units"
             | "--codegen-jobs"
             | "--profile"
-            | "--compile-timeout-ms" => {
+            | "--compile-timeout-ms"
+            | "--default-task-capacity"
+            | "--ram-budget" => {
                 if index + 1 == args.len() {
                     return usage("option requires a value", json);
                 }
@@ -370,6 +384,21 @@ fn main() -> ExitCode {
                         resident_config.timeout = Some(Duration::from_millis(millis));
                         options.cancellation =
                             CancellationToken::with_timeout(Duration::from_millis(millis));
+                    }
+                    "--default-task-capacity" => {
+                        let Ok(cap @ 1..=1_048_576) = value.parse::<u32>() else {
+                            return usage(
+                                "default-task-capacity must be an integer in 1..=1048576",
+                                json,
+                            );
+                        };
+                        options.async_policy.default_group_capacity = Some(cap);
+                    }
+                    "--ram-budget" => {
+                        let Ok(bytes) = value.parse::<u64>() else {
+                            return usage("ram-budget must be a non-negative byte integer", json);
+                        };
+                        options.async_policy.ram_budget_bytes = Some(bytes);
                     }
                     "--stop-after" => {
                         if action != "check" {
@@ -499,10 +528,21 @@ fn main() -> ExitCode {
     }
     if json {
         println!("{}", work_profile.report_json(&report, &options.limits));
-    } else if let Some(path) = report.artifacts.get("executable") {
-        println!("{}", path.display());
     } else {
-        println!("{}: {}", input.display(), report.phase);
+        if let Some(cap) = &report.async_capacity_report {
+            eprintln!(
+                "async capacity report: total_ram_upper_bound={} bytes (groups={} bytes, sync_stack={} bytes, entries={})",
+                cap.total_ram_upper_bound,
+                cap.static_groups_bytes,
+                cap.sync_stack_reserve_bytes,
+                cap.entries.len()
+            );
+        }
+        if let Some(path) = report.artifacts.get("executable") {
+            println!("{}", path.display());
+        } else {
+            println!("{}: {}", input.display(), report.phase);
+        }
     }
     ExitCode::SUCCESS
 }

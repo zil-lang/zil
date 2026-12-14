@@ -450,6 +450,12 @@ fn encode_opaque(w: &mut Writer, o: &OpaqueTy) {
             encode_region(w, region);
             w.u32(result.0);
         }
+        OpaqueTy::AsyncTaskGroup => w.u8(19),
+        OpaqueTy::AsyncTaskReservation { region, result } => {
+            w.u8(20);
+            encode_region(w, region);
+            w.u32(result.0);
+        }
     }
 }
 fn decode_opaque(r: &mut Reader<'_>) -> Result<OpaqueTy, WireError> {
@@ -490,6 +496,11 @@ fn decode_opaque(r: &mut Reader<'_>) -> Result<OpaqueTy, WireError> {
             region: decode_region(r)?,
         }),
         18 => Ok(OpaqueTy::AsyncTask {
+            region: decode_region(r)?,
+            result: TyId(r.u32()?),
+        }),
+        19 => Ok(OpaqueTy::AsyncTaskGroup),
+        20 => Ok(OpaqueTy::AsyncTaskReservation {
             region: decode_region(r)?,
             result: TyId(r.u32()?),
         }),
@@ -1397,6 +1408,11 @@ fn encode_intrinsic(w: &mut Writer, op: IntrinsicOp) {
         IntrinsicOp::AsyncIsCancelled => w.u8(85),
         IntrinsicOp::TaskIsReady => w.u8(86),
         IntrinsicOp::AsyncBlocking => w.u8(87),
+        IntrinsicOp::TaskGroupNew => w.u8(88),
+        IntrinsicOp::TaskGroupCapacity => w.u8(89),
+        IntrinsicOp::TaskGroupAvailable => w.u8(90),
+        IntrinsicOp::TaskTryReserve => w.u8(91),
+        IntrinsicOp::TaskReserveStart => w.u8(92),
     }
 }
 fn encode_memory_order(w: &mut Writer, o: super::inst::MemoryOrder) {
@@ -1501,6 +1517,11 @@ fn decode_intrinsic(r: &mut Reader<'_>) -> Result<IntrinsicOp, WireError> {
         85 => Ok(IntrinsicOp::AsyncIsCancelled),
         86 => Ok(IntrinsicOp::TaskIsReady),
         87 => Ok(IntrinsicOp::AsyncBlocking),
+        88 => Ok(IntrinsicOp::TaskGroupNew),
+        89 => Ok(IntrinsicOp::TaskGroupCapacity),
+        90 => Ok(IntrinsicOp::TaskGroupAvailable),
+        91 => Ok(IntrinsicOp::TaskTryReserve),
+        92 => Ok(IntrinsicOp::TaskReserveStart),
         t => Err(WireError::InvalidTag("IntrinsicOp", t)),
     }
 }

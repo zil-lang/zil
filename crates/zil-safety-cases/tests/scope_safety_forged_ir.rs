@@ -1643,3 +1643,224 @@ fn main() -> i32 {
         "expected SyncOnly rejection, got: {msg}"
     );
 }
+
+#[test]
+fn forged_reservation_across_suspend_is_rejected_by_checker() {
+    // Hand-forged Body IR: hold an initialized `AsyncTaskReservation` local live across
+    // a `YieldNow` suspension point. `zil-check` must reject it independently because
+    // `AsyncTaskReservation` is `SyncOnly` (`spec/async.md §4.5, §12`).
+    let src = r#"
+fn work(x: i32) -> i32 {
+    return x + 1
+}
+
+fn main() -> i32 {
+    let grp = TaskGroup.new(1)
+    if let Option.Some(start) = grp.try_reserve(work) {
+        let t = start(41)
+        return t.wait()
+    }
+    return 0
+}
+"#;
+    let mut lowered = zil_typeck::lower_source("forged_res_yield.zil", src).expect("lowers");
+    let cert = solve_module(&lowered.module, SolveBudget { steps: 300_000 }).expect("solves");
+
+    // Insert a `YieldNow` block right before the `TaskReserveStart` call while the reservation
+    // local is initialized and live!
+    let mut injected = false;
+    for f in &mut lowered.module.functions {
+        let mut target_blk = None;
+        for (bi, blk) in f.body.blocks.iter().enumerate() {
+            if matches!(
+                blk.terminator,
+                Terminator::Call {
+                    callee: Callee::Intrinsic(IntrinsicOp::TaskReserveStart),
+                    ..
+                }
+            ) {
+                target_blk = Some(bi);
+                break;
+            }
+        }
+        if let Some(bi) = target_blk {
+            let unit_ty = lowered.module.tys.intern(TyKind::Unit);
+            let yield_dest = Local(f.body.locals.len() as u32);
+            f.body.locals.push(LocalDecl {
+                ty: unit_ty,
+                name: Some("forged_yield".into()),
+            });
+            let orig_term =
+                std::mem::replace(&mut f.body.blocks[bi].terminator, Terminator::Unreachable);
+            let next_id = BlockId::from_index(f.body.blocks.len());
+            f.body.blocks[bi].terminator = Terminator::Call {
+                callee: Callee::Intrinsic(IntrinsicOp::YieldNow),
+                args: Vec::new(),
+                dest: Place::local(yield_dest),
+                target: next_id,
+                cancel: None,
+            };
+            f.body.blocks.push(Block {
+                instructions: Vec::new(),
+                terminator: orig_term,
+                terminator_span: Span::new(zil_base::FileId(0), 0, 0),
+            });
+            injected = true;
+            break;
+        }
+    }
+    assert!(
+        injected,
+        "expected TaskReserveStart block in lowered main to inject YieldNow"
+    );
+    let err = check_module(lowered.module, &cert, CheckBudget { steps: 300_000 })
+        .expect_err("zil-check must reject AsyncTaskReservation live across forged YieldNow");
+    let msg = format!("{err:?}");
+    assert!(
+        msg.contains("SyncOnly") || msg.contains("suspend") || msg.contains("EdgeNotCovered"),
+        "expected SyncOnly/suspend rejection, got: {msg}"
+    );
+}
+
+#[test]
+fn forged_reservation_wrong_scope_at_start_is_rejected_by_checker() {
+    // Forged Body IR: redirect `TaskReserveStart`'s `args[0]` (target scope handle) to a
+    // DIFFERENT `AsyncTaskScope` local than the one recorded when `TaskTryReserve` ran.
+    // `zil-check` must reject the scope identity mismatch (`spec/async.md §4.5`).
+    let src = r#"
+fn work(x: i32) -> i32 {
+    return x + 1
+}
+
+fn main() -> i32 {
+    let grp = TaskGroup.new(2)
+    let r = go { 1 }
+    let a = r.wait()
+    if let Option.Some(start) = grp.try_reserve(work) {
+        let t = start(a)
+        return t.wait()
+    }
+    return 0
+}
+"#;
+    let mut lowered = zil_typeck::lower_source("forged_res_scope.zil", src).expect("lowers");
+    let cert = solve_module(&lowered.module, SolveBudget { steps: 300_000 }).expect("solves");
+
+    // In main, create a fresh `AsyncTaskScope` local via `TaskScopeNew` and swap `args[0]`
+    // of `TaskReserveStart` to point to this unrelated scope!
+    let mut patched = false;
+    for f in &mut lowered.module.functions {
+        let scope_ty = f
+            .body
+            .locals
+            .iter()
+            .find(|l| {
+                matches!(
+                    lowered.module.tys.get(l.ty),
+                    Some(TyKind::Opaque(OpaqueTy::AsyncTaskScope { .. }))
+                )
+            })
+            .map(|l| l.ty);
+        let Some(scope_ty) = scope_ty else {
+            continue;
+        };
+        let mut start_bi = None;
+        for (bi, blk) in f.body.blocks.iter().enumerate() {
+            if matches!(
+                blk.terminator,
+                Terminator::Call {
+                    callee: Callee::Intrinsic(IntrinsicOp::TaskReserveStart),
+                    ..
+                }
+            ) {
+                start_bi = Some(bi);
+                break;
+            }
+        }
+        if let Some(bi) = start_bi {
+            let fake_scope = Local(f.body.locals.len() as u32);
+            f.body.locals.push(LocalDecl {
+                ty: scope_ty,
+                name: Some("forged_scope".into()),
+            });
+            let mut orig_term =
+                std::mem::replace(&mut f.body.blocks[bi].terminator, Terminator::Unreachable);
+            if let Terminator::Call { ref mut args, .. } = orig_term {
+                args[0] = Operand::Copy(Place::local(fake_scope));
+            }
+            let next_id = BlockId::from_index(f.body.blocks.len());
+            f.body.blocks[bi].terminator = Terminator::Call {
+                callee: Callee::Intrinsic(IntrinsicOp::TaskScopeNew),
+                args: Vec::new(),
+                dest: Place::local(fake_scope),
+                target: next_id,
+                cancel: None,
+            };
+            f.body.blocks.push(Block {
+                instructions: Vec::new(),
+                terminator: orig_term,
+                terminator_span: Span::new(zil_base::FileId(0), 0, 0),
+            });
+            patched = true;
+            break;
+        }
+    }
+    assert!(patched, "expected TaskReserveStart in main");
+    let err = check_module(lowered.module, &cert, CheckBudget { steps: 300_000 })
+        .expect_err("zil-check must reject TaskReserveStart targeting mismatched scope");
+    let msg = format!("{err:?}");
+    assert!(
+        msg.contains("scope") || msg.contains("Scope") || msg.contains("EdgeNotCovered"),
+        "expected scope mismatch rejection, got: {msg}"
+    );
+}
+
+#[test]
+fn independent_check_async_deployment_rejects_policy_violations() {
+    use zil_base::AsyncDeploymentPolicy;
+    use zil_check::check_async_deployment;
+
+    // 1. Bare-metal without blocking pool rejects `blocking(...)`.
+    let blocking_src = r#"
+fn main() -> i32 {
+    return blocking(() -> i32 => 5)
+}
+"#;
+    let lowered = zil_typeck::lower_source("dep_block.zil", blocking_src).expect("lowers");
+    let cert = solve_module(&lowered.module, SolveBudget { steps: 300_000 }).expect("solves");
+    let verified =
+        check_module(lowered.module, &cert, CheckBudget { steps: 300_000 }).expect("checks");
+    let bm = AsyncDeploymentPolicy {
+        bare_metal: true,
+        has_blocking_pool: false,
+        ..AsyncDeploymentPolicy::default()
+    };
+    let err = check_async_deployment(verified.module(), &bm)
+        .expect_err("independent checker must reject blocking on bare-metal without pool");
+    assert_eq!(err.code, "E-ASYNC-BARE-METAL-BLOCKING");
+
+    // 2. Fallible capacity with cap=1 rejects 2 concurrent `go` spawns.
+    let two_go_src = r#"
+fn work(x: i32) -> i32 {
+    yield_now()
+    return x
+}
+fn main() -> i32 {
+    let a = go { work(1) }
+    let b = go { work(2) }
+    return a.wait() + b.wait()
+}
+"#;
+    let lowered = zil_typeck::lower_source("dep_cap.zil", two_go_src).expect("lowers");
+    let cert = solve_module(&lowered.module, SolveBudget { steps: 300_000 }).expect("solves");
+    let verified =
+        check_module(lowered.module, &cert, CheckBudget { steps: 300_000 }).expect("checks");
+    let cap1 = AsyncDeploymentPolicy {
+        fallible_capacity: true,
+        default_group_capacity: Some(1),
+        ..AsyncDeploymentPolicy::default()
+    };
+    let err = check_async_deployment(verified.module(), &cap1)
+        .expect_err("independent checker must reject 2 concurrent go under cap=1");
+    assert_eq!(err.code, "E-ASYNC-CAPACITY-EXCEEDED");
+}

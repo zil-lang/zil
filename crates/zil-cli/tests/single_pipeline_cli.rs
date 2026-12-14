@@ -132,3 +132,64 @@ fn cli_resident_reuses_parse_and_always_runs_fresh_verify() {
     assert!(text.contains("\"disposition\":\"reused\""), "{text}");
     assert!(text.contains("\"verification_runs\":1"), "{text}");
 }
+
+#[test]
+fn cli_async_deployment_flags_and_capacity_report() {
+    let dir = Scratch::new();
+    let src = dir.0.join("bm.zil");
+    fs::write(
+        &src,
+        "fn work(x: i32) -> i32 {\n    yield_now()\n    return x + 1\n}\nfn main() -> i32 {\n    let t = go { work(41) }\n    return t.wait()\n}\n",
+    )
+    .unwrap();
+    let ok = Command::new(env!("CARGO_BIN_EXE_zil"))
+        .args([
+            "check",
+            src.to_str().unwrap(),
+            "--bare-metal",
+            "--no-heap",
+            "--fallible-capacity",
+            "--default-task-capacity",
+            "1",
+            "--ram-budget",
+            "65536",
+            "--async-capacity-report",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(ok.status.success(), "{ok:?}");
+    let out = String::from_utf8(ok.stdout).unwrap();
+    assert!(
+        out.contains("\"async_capacity_report\":{\"entries\":["),
+        "{out}"
+    );
+    assert!(out.contains("\"total_ram_upper_bound\":"), "{out}");
+
+    // Bare-metal without --with-blocking-pool rejects blocking(...), while --with-blocking-pool accepts.
+    let blk = dir.0.join("bm_block.zil");
+    fs::write(
+        &blk,
+        "fn main() -> i32 {\n    return blocking(() -> i32 => 7)\n}\n",
+    )
+    .unwrap();
+    let rej = Command::new(env!("CARGO_BIN_EXE_zil"))
+        .args(["check", blk.to_str().unwrap(), "--bare-metal", "--json"])
+        .output()
+        .unwrap();
+    assert!(!rej.status.success(), "expected SafeReject: {rej:?}");
+    let rej_out = String::from_utf8(rej.stdout).unwrap();
+    assert!(rej_out.contains("E-ASYNC-BARE-METAL-BLOCKING"), "{rej_out}");
+
+    let acc = Command::new(env!("CARGO_BIN_EXE_zil"))
+        .args([
+            "check",
+            blk.to_str().unwrap(),
+            "--with-blocking-pool",
+            "--bare-metal",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(acc.status.success(), "{acc:?}");
+}

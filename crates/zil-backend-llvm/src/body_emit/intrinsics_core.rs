@@ -1372,6 +1372,11 @@ impl<'a> FnEmitter<'a> {
             | IntrinsicOp::AsyncIsCancelled
             | IntrinsicOp::TaskIsReady
             | IntrinsicOp::AsyncBlocking
+            | IntrinsicOp::TaskGroupNew
+            | IntrinsicOp::TaskGroupCapacity
+            | IntrinsicOp::TaskGroupAvailable
+            | IntrinsicOp::TaskTryReserve
+            | IntrinsicOp::TaskReserveStart
             | IntrinsicOp::BoxDynCreate
             | IntrinsicOp::ScopedCallback) => {
                 self.emit_async_and_reg_intrinsic(op, args, d_ptr, d_ty)

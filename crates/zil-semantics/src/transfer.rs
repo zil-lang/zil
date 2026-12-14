@@ -1239,6 +1239,13 @@ impl<'a> Kernel<'a> {
                     return Err(fail(ViolationKind::Constraint(ConstraintError::Operator {
                         reason: "Pool key does not belong to this Pool instance",
                     })));
+                } else if matches!(op, I::TaskReserveStart)
+                    && let (Some(sid), Some(rid)) = (call_arg0_scope, call_arg1_scope)
+                    && sid != rid
+                {
+                    return Err(fail(ViolationKind::Constraint(ConstraintError::Operator {
+                        reason: "task reservation does not belong to target AsyncTaskScope (`zil_async.md §4.5`)",
+                    })));
                 }
             }
             Terminator::Goto { .. }
@@ -1375,11 +1382,16 @@ impl<'a> Kernel<'a> {
                             | zil_ir::body::IntrinsicOp::PoolPut
                             | zil_ir::body::IntrinsicOp::PoolGet { .. }
                             | zil_ir::body::IntrinsicOp::GoSpawn
+                            | zil_ir::body::IntrinsicOp::TaskTryReserve
+                            | zil_ir::body::IntrinsicOp::TaskReserveStart
                     )
                 ) {
                     if matches!(
                         callee,
-                        zil_ir::body::Callee::Intrinsic(zil_ir::body::IntrinsicOp::GoSpawn)
+                        zil_ir::body::Callee::Intrinsic(
+                            zil_ir::body::IntrinsicOp::GoSpawn
+                                | zil_ir::body::IntrinsicOp::TaskReserveStart
+                        )
                     ) && matches!(call_arg0_scope, Some(zil_ir::body::ScopeIdentity::Param(_)))
                         && let Some(loan) = self.anchored(&flows.ret_loans)
                     {
@@ -1963,6 +1975,10 @@ impl<'a> Kernel<'a> {
                 | Some(TyKind::Opaque(zil_ir::body::OpaqueTy::AsyncTask {
                     region: zil_ir::body::Region::Param(r),
                     ..
+                }))
+                | Some(TyKind::Opaque(zil_ir::body::OpaqueTy::AsyncTaskReservation {
+                    region: zil_ir::body::Region::Param(r),
+                    ..
                 })) => return Some(zil_ir::body::ScopeIdentity::Param(*r)),
                 _ => {}
             }
@@ -1985,7 +2001,8 @@ impl<'a> Kernel<'a> {
                 Some(TyKind::ScopePtr { .. })
                 | Some(TyKind::Opaque(
                     zil_ir::body::OpaqueTy::PoolKey { .. }
-                    | zil_ir::body::OpaqueTy::AsyncTask { .. },
+                    | zil_ir::body::OpaqueTy::AsyncTask { .. }
+                    | zil_ir::body::OpaqueTy::AsyncTaskReservation { .. },
                 )) => true,
                 Some(TyKind::Ref { .. }) => include_refs,
                 Some(TyKind::Tuple(elems)) => elems.iter().any(|&e| go(tys, e, include_refs, seen)),
@@ -2024,7 +2041,9 @@ impl<'a> Kernel<'a> {
         match self.tys.get(ty) {
             Some(TyKind::ScopePtr { .. })
             | Some(TyKind::Opaque(
-                zil_ir::body::OpaqueTy::PoolKey { .. } | zil_ir::body::OpaqueTy::AsyncTask { .. },
+                zil_ir::body::OpaqueTy::PoolKey { .. }
+                | zil_ir::body::OpaqueTy::AsyncTask { .. }
+                | zil_ir::body::OpaqueTy::AsyncTaskReservation { .. },
             )) => true,
             Some(TyKind::Adt { adt, args }) if self.tys.is_option_adt(*adt) => self
                 .tys
@@ -2437,7 +2456,12 @@ fn intrinsic_rule(op: zil_ir::body::IntrinsicOp) -> Result<(), &'static str> {
         | I::SelectRace
         | I::AsyncIsCancelled
         | I::TaskIsReady
-        | I::AsyncBlocking => Ok(()),
+        | I::AsyncBlocking
+        | I::TaskGroupNew
+        | I::TaskGroupCapacity
+        | I::TaskGroupAvailable
+        | I::TaskTryReserve
+        | I::TaskReserveStart => Ok(()),
     }
 }
 

@@ -1040,6 +1040,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 | ExprKind::Go { .. }
                 | ExprKind::TaskWait(_)
                 | ExprKind::TaskCancel(_)
+                | ExprKind::TaskTryReserve { .. }
+                | ExprKind::TaskReserveStart { .. }
                 | ExprKind::Select { .. }
                 | ExprKind::Loop(_)
                 | ExprKind::While { .. }
@@ -1500,6 +1502,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     OpaqueKind::Mutex(_) => single == Some("Mutex"),
                     OpaqueKind::MutexGuard(_) => single == Some("MutexGuard"),
                     OpaqueKind::AsyncTask { .. } => single == Some("Task"),
+                    OpaqueKind::AsyncTaskGroup => single == Some("TaskGroup"),
                     OpaqueKind::ForeignHandle => single == Some("ForeignHandle"),
                     OpaqueKind::Pool(_) => single == Some("Pool"),
                     OpaqueKind::Vec(_) => single == Some("Vec"),
@@ -1507,6 +1510,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     OpaqueKind::Cell(_) => single == Some("Cell"),
                     OpaqueKind::ScopeArena(_)
                     | OpaqueKind::AsyncTaskScope(_)
+                    | OpaqueKind::AsyncTaskReservation { .. }
                     | OpaqueKind::CVoid
                     | OpaqueKind::ForeignCallback { .. }
                     | OpaqueKind::SyncCell(_) => false,

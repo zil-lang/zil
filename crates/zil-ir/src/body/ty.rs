@@ -153,6 +153,13 @@ pub enum OpaqueTy {
         region: Region,
         result: TyId,
     },
+    /// Bounded-capacity task group `task.Group` (`spec/async.md §4.5–§4.6`).
+    AsyncTaskGroup,
+    /// One-shot affine `SyncOnly` task start reservation (`spec/async.md §4.5`).
+    AsyncTaskReservation {
+        region: Region,
+        result: TyId,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -692,7 +699,9 @@ impl TyTable {
                 | OpaqueTy::Pool { .. }
                 | OpaqueTy::Vec { .. }
                 | OpaqueTy::AsyncTaskScope { .. }
-                | OpaqueTy::AsyncTask { .. } => ValueClass::Affine,
+                | OpaqueTy::AsyncTask { .. }
+                | OpaqueTy::AsyncTaskGroup
+                | OpaqueTy::AsyncTaskReservation { .. } => ValueClass::Affine,
                 OpaqueTy::Cell { inner } => self.class_depth(*inner, env, depth + 1),
                 OpaqueTy::CVoid => ValueClass::NotValue,
             },
@@ -780,7 +789,9 @@ impl TyTable {
                 | OpaqueTy::Pool { .. }
                 | OpaqueTy::Vec { .. }
                 | OpaqueTy::AsyncTaskScope { .. }
-                | OpaqueTy::AsyncTask { .. },
+                | OpaqueTy::AsyncTask { .. }
+                | OpaqueTy::AsyncTaskGroup
+                | OpaqueTy::AsyncTaskReservation { .. },
             ) => true,
             TyKind::Param(_) | TyKind::Opaque(_) => self.class(ty, env) != ValueClass::Copy,
         };
@@ -856,7 +867,9 @@ impl TyTable {
                 | OpaqueTy::ScopeArena { .. }
                 | OpaqueTy::PoolKey { .. }
                 | OpaqueTy::AsyncTaskScope { .. }
-                | OpaqueTy::AsyncTask { .. } => false,
+                | OpaqueTy::AsyncTask { .. }
+                | OpaqueTy::AsyncTaskGroup
+                | OpaqueTy::AsyncTaskReservation { .. } => false,
             },
         };
         visiting.pop();
@@ -932,13 +945,15 @@ impl TyTable {
                 OpaqueTy::AsyncTask { result, .. } => self.is_send_in(*result, visiting),
                 OpaqueTy::MutexGuard { .. }
                 | OpaqueTy::AsyncTaskScope { .. }
+                | OpaqueTy::AsyncTaskReservation { .. }
                 | OpaqueTy::ForeignHandle => false,
                 OpaqueTy::CWideString
                 | OpaqueTy::CVoid
                 | OpaqueTy::ForeignCallback { .. }
                 | OpaqueTy::SyncCell(_)
                 | OpaqueTy::ScopeArena { .. }
-                | OpaqueTy::PoolKey { .. } => true,
+                | OpaqueTy::PoolKey { .. }
+                | OpaqueTy::AsyncTaskGroup => true,
             },
             TyKind::Dyn { .. } | TyKind::BoxDyn { .. } | TyKind::Param(_) => true,
         };
@@ -1002,6 +1017,7 @@ impl TyTable {
                 OpaqueTy::Cell { .. }
                 | OpaqueTy::AsyncTaskScope { .. }
                 | OpaqueTy::AsyncTask { .. }
+                | OpaqueTy::AsyncTaskReservation { .. }
                 | OpaqueTy::ForeignHandle => false,
                 OpaqueTy::Pool { element } | OpaqueTy::Vec { element } => {
                     self.is_share_in(*element, visiting)
@@ -1013,7 +1029,8 @@ impl TyTable {
                 | OpaqueTy::ForeignCallback { .. }
                 | OpaqueTy::SyncCell(_)
                 | OpaqueTy::ScopeArena { .. }
-                | OpaqueTy::PoolKey { .. } => true,
+                | OpaqueTy::PoolKey { .. }
+                | OpaqueTy::AsyncTaskGroup => true,
             },
             TyKind::Dyn { .. } | TyKind::BoxDyn { .. } | TyKind::Param(_) => true,
         };
@@ -1053,7 +1070,8 @@ impl TyTable {
             TyKind::Opaque(
                 OpaqueTy::PoolKey { .. }
                 | OpaqueTy::AsyncTaskScope { .. }
-                | OpaqueTy::AsyncTask { .. },
+                | OpaqueTy::AsyncTask { .. }
+                | OpaqueTy::AsyncTaskReservation { .. },
             ) => true,
             TyKind::Opaque(o) => match opaque_contents(o) {
                 Some(parts) => parts.iter().any(|t| self.holds_address_in(*t, visiting)),
@@ -1675,6 +1693,14 @@ impl TyTable {
                 TyKind::Opaque(OpaqueTy::AsyncTask { result: rb, .. }),
             ) => self.same_erased_region(*ra, *rb),
             (
+                TyKind::Opaque(OpaqueTy::AsyncTaskGroup),
+                TyKind::Opaque(OpaqueTy::AsyncTaskGroup),
+            ) => true,
+            (
+                TyKind::Opaque(OpaqueTy::AsyncTaskReservation { result: ra, .. }),
+                TyKind::Opaque(OpaqueTy::AsyncTaskReservation { result: rb, .. }),
+            ) => self.same_erased_region(*ra, *rb),
+            (
                 TyKind::Opaque(OpaqueTy::Cell { inner: ia }),
                 TyKind::Opaque(OpaqueTy::Cell { inner: ib }),
             ) => self.same_erased_region(*ia, *ib),
@@ -1818,6 +1844,16 @@ impl TyTable {
                 }
                 None
             }
+            TyKind::Opaque(OpaqueTy::AsyncTaskReservation { result, .. }) => {
+                for (i, k) in self.kinds.iter().enumerate() {
+                    if let TyKind::Opaque(OpaqueTy::AsyncTaskReservation { result: r, .. }) = k
+                        && self.same_erased_region(*r, *result)
+                    {
+                        return Some(TyId::from_index(i));
+                    }
+                }
+                None
+            }
             TyKind::Unit
             | TyKind::Bool
             | TyKind::Never
@@ -1931,6 +1967,13 @@ pub fn map_kind(
                 region: region(r),
                 result: ty(result),
             },
+            OpaqueTy::AsyncTaskGroup => OpaqueTy::AsyncTaskGroup,
+            OpaqueTy::AsyncTaskReservation { region: r, result } => {
+                OpaqueTy::AsyncTaskReservation {
+                    region: region(r),
+                    result: ty(result),
+                }
+            }
             OpaqueTy::Cell { inner } => OpaqueTy::Cell { inner: ty(inner) },
             OpaqueTy::Mutex { payload } => OpaqueTy::Mutex {
                 payload: ty(payload),
@@ -1958,9 +2001,12 @@ fn opaque_contents(o: &OpaqueTy) -> Option<Vec<TyId>> {
         | OpaqueTy::SyncCell(_)
         | OpaqueTy::ScopeArena { .. }
         | OpaqueTy::PoolKey { .. }
-        | OpaqueTy::AsyncTaskScope { .. } => Some(Vec::new()),
+        | OpaqueTy::AsyncTaskScope { .. }
+        | OpaqueTy::AsyncTaskGroup => Some(Vec::new()),
         OpaqueTy::Pool { element } | OpaqueTy::Vec { element } => Some(vec![*element]),
-        OpaqueTy::AsyncTask { result, .. } => Some(vec![*result]),
+        OpaqueTy::AsyncTask { result, .. } | OpaqueTy::AsyncTaskReservation { result, .. } => {
+            Some(vec![*result])
+        }
         OpaqueTy::Cell { inner } => Some(vec![*inner]),
         OpaqueTy::Mutex { payload } | OpaqueTy::MutexGuard { payload, .. } => Some(vec![*payload]),
         OpaqueTy::CWideString => None,

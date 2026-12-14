@@ -555,6 +555,130 @@ pub fn json_escape(text: &str) -> String {
     quoted[1..quoted.len() - 1].to_owned()
 }
 
+/// Three independent deployment build choices (`spec/async.md §10.3`) plus
+/// optional bounded-group capacity and static RAM budget verification (`§10.4`).
+///
+/// Ordinary host builds keep `AsyncDeploymentPolicy::default()` (all checks off,
+/// zero compile-time or runtime overhead per `spec/async.md §10.2`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct AsyncDeploymentPolicy {
+    /// No OS dependency; `blocking(...)` requires `has_blocking_pool == true`.
+    pub bare_metal: bool,
+    /// Whether the target supplies a blocking thread pool for `blocking(...)`.
+    pub has_blocking_pool: bool,
+    /// All reachable paths must be free of general-purpose heap allocation.
+    pub no_heap: bool,
+    /// Every infallible `go` must statically prove capacity in its bounded group.
+    pub fallible_capacity: bool,
+    /// Optional default bounded task group capacity (in simultaneous task slots).
+    pub default_group_capacity: Option<u32>,
+    /// Optional static RAM upper-bound budget in bytes (`spec/async.md §10.4`).
+    pub ram_budget_bytes: Option<u64>,
+    /// Emit structured per-entry layout and RAM upper-bound report.
+    pub emit_capacity_report: bool,
+}
+
+impl Default for AsyncDeploymentPolicy {
+    fn default() -> Self {
+        Self {
+            bare_metal: false,
+            has_blocking_pool: true,
+            no_heap: false,
+            fallible_capacity: false,
+            default_group_capacity: None,
+            ram_budget_bytes: None,
+            emit_capacity_report: false,
+        }
+    }
+}
+
+impl AsyncDeploymentPolicy {
+    pub fn is_active(&self) -> bool {
+        self.bare_metal
+            || self.no_heap
+            || self.fallible_capacity
+            || self.default_group_capacity.is_some()
+            || self.ram_budget_bytes.is_some()
+            || self.emit_capacity_report
+    }
+}
+
+/// Static layout & concurrency summary for one reachable function (`spec/async.md §10.4`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AsyncEntryLayout {
+    pub fn_index: u32,
+    pub name: String,
+    pub suspends: bool,
+    pub frame_bytes: u64,
+    pub frame_align: u64,
+    /// `None` indicates an unbounded peak (e.g., loop spawn without per-iteration wait).
+    pub peak_concurrent_spawns: Option<u32>,
+    pub bounded_group_capacity: Option<u32>,
+}
+
+/// Static capacity and RAM upper-bound verification report (`spec/async.md §10.4`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AsyncCapacityReport {
+    pub entries: Vec<AsyncEntryLayout>,
+    pub static_groups_bytes: u64,
+    pub sync_stack_reserve_bytes: u64,
+    pub total_ram_upper_bound: u64,
+    pub ram_budget_bytes: Option<u64>,
+    pub unverified_chains: Vec<String>,
+}
+
+impl AsyncCapacityReport {
+    pub fn to_json(&self) -> String {
+        use fmt::Write;
+        let mut out = String::new();
+        out.push_str("{\"entries\":[");
+        for (i, e) in self.entries.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let peak = match e.peak_concurrent_spawns {
+                Some(v) => v.to_string(),
+                None => "null".to_string(),
+            };
+            let cap = match e.bounded_group_capacity {
+                Some(v) => v.to_string(),
+                None => "null".to_string(),
+            };
+            let _ = write!(
+                out,
+                "{{\"fn_index\":{},\"name\":{},\"suspends\":{},\"frame_bytes\":{},\"frame_align\":{},\"peak_concurrent_spawns\":{},\"bounded_group_capacity\":{}}}",
+                e.fn_index,
+                json_string(&e.name),
+                e.suspends,
+                e.frame_bytes,
+                e.frame_align,
+                peak,
+                cap,
+            );
+        }
+        let budget = match self.ram_budget_bytes {
+            Some(v) => v.to_string(),
+            None => "null".to_string(),
+        };
+        let _ = write!(
+            out,
+            "],\"static_groups_bytes\":{},\"sync_stack_reserve_bytes\":{},\"total_ram_upper_bound\":{},\"ram_budget_bytes\":{},\"unverified_chains\":[",
+            self.static_groups_bytes,
+            self.sync_stack_reserve_bytes,
+            self.total_ram_upper_bound,
+            budget,
+        );
+        for (i, chain) in self.unverified_chains.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&json_string(chain));
+        }
+        out.push_str("]}");
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
