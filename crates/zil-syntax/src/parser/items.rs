@@ -25,7 +25,13 @@ impl Parser<'_> {
                 return Ok(Item{kind:ItemKind::Meta(MetaItem::Emit(p.quote_dummy(p.span_from(start)))),attributes,public,span:p.span_from(start)});
             }
             let kind = if p.at_word("fn") { ItemKind::Function(p.function()?) }
-                else if p.at_word("struct") || p.at_word("resource") || p.at_word("package") { ItemKind::Aggregate(p.aggregate()?) }
+                else if p.at_word("struct") { ItemKind::Aggregate(p.aggregate()?) }
+                else if p.at_word("resource") || p.at_word("package") {
+                    return p.fail(
+                        "E-PARSE-RETIRED-AGGREGATE",
+                        "`resource` and `package` have been removed; declare an owned `struct` with `Drop` or `Linear` (or `struct @S` for grouped scope teardown)",
+                    );
+                }
                 else if p.at_word("enum") { ItemKind::Enum(p.enum_decl()?) }
                 else if p.at_word("trait") { ItemKind::Trait(p.trait_decl()?) }
                 else if p.at_word("impl") { ItemKind::Impl(p.impl_block()?) }
@@ -169,8 +175,12 @@ impl Parser<'_> {
         self.newlines();
         let with_contract = self.with_contract()?;
         self.newlines();
-        let contract = self.contract()?;
-        self.newlines();
+        if self.at_word("contract") {
+            return self.fail(
+                "E-PARSE-RETIRED-CONTRACT",
+                "`contract { ... }` has been removed; use `with ...` contract clauses",
+            );
+        }
         let body = if self.at(Symbol::LBrace) {
             FunctionBody::Block(self.block(false)?)
         } else if self.eat(Symbol::FatArrow) {
@@ -197,7 +207,6 @@ impl Parser<'_> {
             params,
             return_type,
             where_clause,
-            contract,
             with_contract,
             body,
             span: self.span_from(start),
@@ -339,7 +348,12 @@ impl Parser<'_> {
     fn parameter(&mut self) -> P<Param> {
         let start = self.peek().span;
         let attributes = self.attributes()?;
-        let give = self.eat_word("give");
+        if self.at_word("give") {
+            return self.fail(
+                "E-PARSE-RETIRED-GIVE",
+                "`give` has been removed; owned values move implicitly (`self` for consuming receivers)",
+            );
+        }
         let name = self.ident_kind(QuoteNameNamespace::Value, QuoteNameRole::Binding)?;
         let ty = if name == "self" && !self.at(Symbol::Colon) {
             let self_ty = TypeRef {
@@ -403,21 +417,14 @@ impl Parser<'_> {
         Ok(Param {
             name,
             ty,
-            give,
             attributes,
             span: self.span_from(start),
         })
     }
     fn aggregate(&mut self) -> P<Aggregate> {
-        let kind = if self.eat_word("struct") {
-            AggregateKind::Struct
-        } else if self.eat_word("resource") {
-            AggregateKind::Resource
-        } else {
-            self.expect_word("package")?;
-            AggregateKind::Package
-        };
-        let has_scope_at = kind == AggregateKind::Struct && self.eat(Symbol::At);
+        self.expect_word("struct")?;
+        let kind = AggregateKind::Struct;
+        let has_scope_at = self.eat(Symbol::At);
         let name = self.ident_kind(QuoteNameNamespace::Type, QuoteNameRole::Binding)?;
         let generics = self.generics()?;
         let scope_addr = if has_scope_at {
@@ -461,20 +468,13 @@ impl Parser<'_> {
                         span: p.span_from(start),
                     });
                 } else {
-                    let manages = p.eat_word("manages");
-                    if manages && kind != AggregateKind::Package {
+                    if p.at_word("manages") {
                         return p.fail(
-                            "E-PARSE-MANAGED-FIELD",
-                            "manages fields are declared only in package",
+                            "E-PARSE-RETIRED-MANAGES",
+                            "`manages` has been removed; declare ordinary owned fields on `struct`",
                         );
                     }
-                    if manages && public {
-                        return p.fail(
-                            "E-PARSE-MANAGED-FIELD",
-                            "a managed field does not accept pub",
-                        );
-                    }
-                    fields.push(p.field_after_prefix(start, attributes, public, manages)?);
+                    fields.push(p.field_after_prefix(start, attributes, public)?);
                 }
                 p.separators();
             }
@@ -494,7 +494,6 @@ impl Parser<'_> {
         start: Span,
         attributes: Vec<Attribute>,
         public: bool,
-        manages: bool,
     ) -> P<Field> {
         let name = self.ident_kind(QuoteNameNamespace::Member, QuoteNameRole::Binding)?;
         self.expect(Symbol::Colon)?;
@@ -511,7 +510,6 @@ impl Parser<'_> {
             ty,
             default,
             public,
-            manages,
             attributes,
             span: self.span_from(start),
         })
@@ -535,11 +533,15 @@ impl Parser<'_> {
                         p.newlines();
                         while !p.at(Symbol::RParen) {
                             let start = p.peek().span;
-                            let manages = p.eat_word("manages");
+                            if p.at_word("manages") {
+                                return p.fail(
+                                    "E-PARSE-RETIRED-MANAGES",
+                                    "`manages` has been removed; declare ordinary owned fields",
+                                );
+                            }
                             let ty = p.ty()?;
                             fields.push(VariantTupleField {
                                 ty,
-                                manages,
                                 span: p.span_from(start),
                             });
                             p.newlines();
@@ -559,8 +561,13 @@ impl Parser<'_> {
                         let start = p.peek().span;
                         let attributes = p.attributes()?;
                         let public = p.eat_word("pub");
-                        let manages = p.eat_word("manages");
-                        fields.push(p.field_after_prefix(start, attributes, public, manages)?);
+                        if p.at_word("manages") {
+                            return p.fail(
+                                "E-PARSE-RETIRED-MANAGES",
+                                "`manages` has been removed; declare ordinary owned fields",
+                            );
+                        }
+                        fields.push(p.field_after_prefix(start, attributes, public)?);
                         p.separators();
                     }
                     p.expect(Symbol::RBrace)?;
@@ -777,82 +784,6 @@ impl Parser<'_> {
         };
         self.end()?;
         Ok(ConstDecl { name, ty, value })
-    }
-    fn contract(&mut self) -> P<Vec<ContractClause>> {
-        if !self.eat_word("contract") {
-            return Ok(Vec::new());
-        }
-        self.expect(Symbol::LBrace)?;
-        self.scoped(false, |p| {
-            let mut clauses = Vec::new();
-            p.separators();
-            while !p.at(Symbol::RBrace) {
-                let start = p.peek().span;
-                let name = p.ident()?;
-                if !matches!(
-                    name.as_str(),
-                    "result" | "requires" | "provides" | "effects" | "resume"
-                ) {
-                    return p.fail("E-PARSE-CONTRACT-CLAUSE", "unknown contract clause");
-                }
-                p.expect(Symbol::LParen)?;
-                let terms = p.contract_terms()?;
-                p.end()?;
-                clauses.push(ContractClause {
-                    name,
-                    terms,
-                    span: p.span_from(start),
-                });
-                p.separators();
-            }
-            p.expect(Symbol::RBrace)?;
-            Ok(clauses)
-        })
-    }
-    fn contract_terms(&mut self) -> P<Vec<ContractTerm>> {
-        self.scoped(true, |p| {
-            let mut terms = Vec::new();
-            while !p.at(Symbol::RParen) {
-                terms.push(p.contract_term()?);
-                if !p.eat(Symbol::Comma) {
-                    break;
-                }
-            }
-            p.expect(Symbol::RParen)?;
-            Ok(terms)
-        })
-    }
-    fn contract_term(&mut self) -> P<ContractTerm> {
-        self.nested(|p| {
-            let start = p.peek().span;
-            // `give` is a reserved expression prefix, and also a specified atom
-            // of the finite contract DSL: `result(give)`.
-            let path = if p.eat_word("give") {
-                vec!["give".to_owned()]
-            } else {
-                p.qualified()?
-            };
-            let type_args = if p.at(Symbol::Lt) {
-                p.type_args()?
-            } else {
-                Vec::new()
-            };
-            let mut arguments = Vec::new();
-            let mut index = None;
-            if p.eat(Symbol::LParen) {
-                arguments = p.contract_terms()?;
-            } else if p.eat(Symbol::LBracket) {
-                index = Some(Box::new(p.contract_term()?));
-                p.expect(Symbol::RBracket)?;
-            }
-            Ok(ContractTerm {
-                path,
-                type_args,
-                arguments,
-                index,
-                span: p.span_from(start),
-            })
-        })
     }
     fn meta_item(&mut self) -> P<MetaItem> {
         self.expect(Symbol::Hash)?;

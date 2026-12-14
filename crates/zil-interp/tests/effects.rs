@@ -61,13 +61,13 @@ fn field_wise_initialization_and_storage_markers() {
 }
 
 #[test]
-fn replace_and_drop_of_an_owning_package() {
-    // package P { a: (i32,) }  — affine by declaration.
+fn replace_and_drop_of_a_record() {
+    // struct P { a: (i32,) }
     // fn f() -> i32 { let p = P((1,)); replace p with P((2,)) -> old; drop old; p.a.0 }
     let mut m = ModuleBuilder::new();
     let i32t = m.int(IntTy::I32);
     let inner = m.ty(TyKind::Tuple(vec![i32t]));
-    let (adt, p_ty) = m.adt("m.P", AdtKind::Package, &[("P", &[inner])]);
+    let (adt, p_ty) = m.adt("m.P", AdtKind::Record, &[("P", &[inner])]);
     let empty = m.empty;
     let mut f = FnBuilder::new("f", &[], i32t);
     let p = f.local(p_ty);

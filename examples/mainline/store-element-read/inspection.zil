@@ -8,11 +8,11 @@ pub fn code(item: model.Item^) -> i32 {
     return metadata.code
 }
 
-pub fn sum(storage: Store<model.Item>) -> i32 {
+pub fn sum(storage: Vec<model.Item>) -> i32 {
     var index: i64 = 0
     var total: i32 = 0
-    while index < store_len(storage) {
-        let item = store_at(storage, index)
+    while index < storage.len() {
+        let item = storage.at(index)
         total += code(item)
         index += 1
     }

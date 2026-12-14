@@ -1,9 +1,9 @@
 extern "C" fn component_register(callback:extern "C" fn(c_handle,i32)->i64,data:c_handle)->c_handle
-contract{provides(static_callbacks(),scoped_callback_register());effects(ffi);};
+;
 extern "C" fn component_close(token:c_handle)
-contract{provides(static_callbacks(),scoped_callback_close());effects(ffi);};
+;
 extern "C" fn component_pump(value:i32)->i32
-contract{provides(static_callbacks());effects(ffi);};
+;
 extern "C" fn component_mode()->i32;
 extern "C" fn component_drop(code:i32);
 extern "C" fn component_after();

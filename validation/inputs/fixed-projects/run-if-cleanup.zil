@@ -2,16 +2,16 @@ import helpers
 
 extern "C" fn putchar(value: i32) -> i32;
 
-resource Token { mark: i32; value: i32 }
+struct Token { mark: i32; value: i32 }
 impl Drop for Token {
-    fn drop(self: Self) { unsafe { putchar(.mark) } }
+    fn drop(self~) { unsafe { putchar(self.mark) } }
 }
-fn consume(give token: Token) -> i32 { return token.value }
+fn consume(token: Token) -> i32 { return token.value }
 fn make(mark: i32) -> impl FnOnce() -> i32 {
     let token = Token { mark: mark, value: 42 }
     return move () => {
         unsafe { putchar(67) }
-        return consume(give token)
+        return consume(token)
     }
 }
 fn main() -> i32 {

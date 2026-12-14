@@ -1,9 +1,9 @@
-package Child<@a>{manages bytes:ByteBuffer;pointer:i32~a}
-package Outer<@a>{left:Child<@a>;right:Child<@a>}
+struct Child<@a>{bytes:Vec<u8>;pointer:i32~a}
+struct Outer<@a>{left:Child<@a>;right:Child<@a>}
 fn make<@a>(left:i32~a,right:i32~a)->Outer<@a>{
-    var a=bytes_new()
-    var b=bytes_new()
-    return Outer::<@a>{left:Child::<@a>{bytes:give a,pointer:left},right:Child::<@a>{bytes:give b,pointer:right}}
+    var a=Vec.new()
+    var b=Vec.new()
+    return Outer::<@a>{left:Child::<@a>{bytes:a,pointer:left},right:Child::<@a>{bytes:b,pointer:right}}
 }
 fn bump<@a>(outer:Outer<@a>~){
     let pointer=outer.left.pointer

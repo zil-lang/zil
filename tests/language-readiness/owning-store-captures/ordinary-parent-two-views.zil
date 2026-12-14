@@ -1,14 +1,14 @@
-package Pair { manages first:Store<u64>; manages second:Store<u64> }
+struct Pair { first:Vec<u64>; second:Vec<u64> }
 fn result()->u64 {
-    let a:Store<u64>=store_new()
-    let b:Store<u64>=store_new()
-    store_reserve(a,1)
-    store_reserve(b,1)
-    store_push(a,18446744073709551610u64)
-    store_push(b,2u64)
-    let parent=Pair{first:give a,second:give b}
-    let first=store_at_mut(parent.first,0)
-    let second=store_at_mut(parent.second,0)
+    let a:Vec<u64>=Vec.new()
+    let b:Vec<u64>=Vec.new()
+    a.reserve(1)
+    b.reserve(1)
+    a.push(18446744073709551610u64)
+    b.push(2u64)
+    let parent=Pair{first:a,second:b}
+    let first=parent.first.at_mut(0)
+    let second=parent.second.at_mut(0)
     second.*=3u64
     return first.*+second.*
 }

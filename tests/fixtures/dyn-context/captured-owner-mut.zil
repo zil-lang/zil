@@ -6,7 +6,7 @@ impl<@a> Counter for Provider<@a>{
 }
 fn keep<F:FnMut()->i32>(input:F)->F{return input}
 fn run<@a>(data:i32^a)->i32{
-    match owned_dyn::<dyn Counter,Context<@a>>(Provider::<@a>{pointer:data,count:0}){
+    match box_new::<dyn Counter,Context<@a>>(Provider::<@a>{pointer:data,count:0}){
         .err(_)=>{return 99},
         .ok(owner)=>{
             var current=owner;

@@ -20,10 +20,10 @@ fn main() -> i32!void {
     while at < iterations {
         if at == 1 { at += 1; continue }
         if at == 4 { break }
-        let first = store_at_mut(items, 0)
+        let first = items.at_mut(0)
         let result_a = state.invoke(first.a~, completed + 1)
         if result_a != 0 { return result_a }
-        let second = store_at_mut(items, 0)
+        let second = items.at_mut(0)
         let result_b = state.invoke(second.b~, completed + 1)
         if result_b != 0 { return result_b }
         completed += 1
@@ -61,17 +61,17 @@ fn main() -> i32!void {
         store_helpers.push(items, updated)
     }
     if store_helpers.len(items) != 1 { return 8 }
-    let saved = store_at(items, 0)
+    let saved = items.at(0)
     if saved.tag.sequence != i64(mode) || !saved.tag.valid { return 8 }
     var expected_a = 2
     if mode == 2 { expected_a = completed + 1 }
-    let changed = store_at_mut(items, 0)
+    let changed = items.at_mut(0)
     let result_a = state.invoke(changed.a~, expected_a)
     if result_a != 0 { return result_a }
-    let sibling = store_at_mut(items, 0)
+    let sibling = items.at_mut(0)
     let result_b = state.invoke(sibling.b~, completed + 1)
     if result_b != 0 { return result_b }
-    let repeated = store_at_mut(items, 0)
+    let repeated = items.at_mut(0)
     let result_again = state.invoke(repeated.a~, expected_a + 1)
     if result_again != 0 { return result_again }
 

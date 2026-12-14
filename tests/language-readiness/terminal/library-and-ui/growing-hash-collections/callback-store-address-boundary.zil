@@ -1,22 +1,22 @@
-package Holder<T:StoreElement> { manages items:Store<T> }
-fn replace<T:StoreElement>(holder:Holder<T>~,give next:Store<T>) { holder.items=give next }
+struct Holder<T> { items:Vec<T> }
+fn replace<T>(holder:Holder<T>~,next:Vec<T>) { holder.items=next }
 fn invoke<F:FnMut()->void>(action:F~) { action() }
 fn forward<F:FnMut()->void>(action:F~) { invoke(action) }
 fn main()->i32 {
-    let original:Store<i64>=store_new()
-    if !store_reserve(original,1) {return 1}
-    store_push(original,11)
-    var holder=Holder::<i64>{items:give original}
+    let original:Vec<i64>=Vec.new()
+    if !original.reserve(1) {return 1}
+    original.push(11)
+    var holder=Holder::<i64>{items:original}
     let old=holder.items
-    if store_len(old)!=1 {return 2}
+    if old.len()!=1 {return 2}
     let target=holder~
     var action=()=>{
-        let next:Store<i64>=store_new()
-        if store_reserve(next,1) {
-            store_push(next,22)
-            replace(target,give next)
+        let next:Vec<i64>=Vec.new()
+        if next.reserve(1) {
+            next.push(22)
+            replace(target,next)
         }
     }
     forward(action~)
-    return i32(store_at(holder.items,0).*)-22
+    return i32(holder.items.at(0).*)-22
 }

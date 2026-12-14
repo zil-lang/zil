@@ -28,16 +28,16 @@ fn main() -> i32!void {
     while at < count {
         if at == 1 { at += 1; continue }
         if at == 4 { break }
-        let a = store_at_mut(items, 0)
+        let a = items.at_mut(0)
         let first_result = state.invoke(a.active~, values[..]~, completed * 2 + 1)
         if first_result != 0 { return first_result }
-        let c = store_at_mut(items, 1)
+        let c = items.at_mut(1)
         let second_result = state.invoke(c.active~, values[..]~, completed * 2 + 1)
         if second_result != 0 { return second_result }
-        let reverse_c = store_at_mut(items, 1)
+        let reverse_c = items.at_mut(1)
         let third_result = state.invoke(reverse_c.active~, values[..]~, completed * 2 + 2)
         if third_result != 0 { return third_result }
-        let reverse_a = store_at_mut(items, 0)
+        let reverse_a = items.at_mut(0)
         let fourth_result = state.invoke(reverse_a.active~, values[..]~, completed * 2 + 2)
         if fourth_result != 0 { return fourth_result }
         completed += 1

@@ -262,10 +262,8 @@ fn conforms_in(
             };
             let v = match (def.kind, variant) {
                 (AdtKind::Enum, Some(v)) => *v,
-                (AdtKind::Record | AdtKind::Package, None) => 0,
-                (AdtKind::Enum, None)
-                | (AdtKind::Record | AdtKind::Package, Some(_))
-                | (AdtKind::Resource, _) => return false,
+                (AdtKind::Record, None) => 0,
+                (AdtKind::Enum, None) | (AdtKind::Record, Some(_)) => return false,
             };
             let Some(vdef) = def.variant(VariantIdx(v)) else {
                 return false;
@@ -336,10 +334,8 @@ fn conforms_in(
         | TyKind::Ref { .. }
         | TyKind::ScopePtr { .. }
         | TyKind::RawPtr { .. }
-        | TyKind::Managed(_)
-        | TyKind::Desc(_)
         | TyKind::Dyn { .. }
-        | TyKind::OwnedDyn { .. }
+        | TyKind::BoxDyn { .. }
         | TyKind::Param(_)
         | TyKind::Opaque(_) => false,
     }

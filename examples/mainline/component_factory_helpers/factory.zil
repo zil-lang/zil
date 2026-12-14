@@ -1,14 +1,14 @@
 import helpers
 import io
 
-resource Initializer { code: i32 }
+struct Initializer { code: i32 }
 impl Drop for Initializer {
-    fn drop(self: Self) { io.emit(.code); }
+    fn drop(self~) { io.emit(self.code); }
 }
 
-resource Model { count: i64 }
+struct Model { count: i64 }
 impl Drop for Model {
-    fn drop(self: Self) { io.emit(82); }
+    fn drop(self~) { io.emit(82); }
 }
 
 pub fn make(seed: i64) -> impl FnMut(i64) -> i64 {

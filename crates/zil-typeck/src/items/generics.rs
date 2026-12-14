@@ -280,8 +280,7 @@ pub(super) fn is_reserved_capability_trait(name: &str) -> bool {
 }
 
 pub(super) fn is_builtin_marker_bound(name: &str) -> bool {
-    is_reserved_capability_trait(name)
-        || matches!(name, "Value" | "ClosedEnvironment" | "ThreadCallable")
+    is_reserved_capability_trait(name) || matches!(name, "ClosedEnvironment" | "ThreadCallable")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -321,10 +320,6 @@ pub(super) fn apply_single_bound(
     if let ast::TypeKind::Named { path, args } = &b.kind {
         if args.is_empty() && path == &["Copy"] {
             info.copy = true;
-        } else if args.is_empty() && path == &["StoreElement"] {
-            info.store_element = true;
-        } else if args.is_empty() && path == &["SyncDrop"] {
-            info.sync_drop = true;
         } else if args.is_empty() && path == &["Send"] {
             info.send = true;
         } else if args.is_empty() && path == &["Share"] {
@@ -424,8 +419,6 @@ pub(super) fn type_generics_in_scope(
                 let mut info = GenericInfo {
                     name: g.name.clone(),
                     copy: false,
-                    store_element: false,
-                    sync_drop: false,
                     maybe_linear: false,
                     send: false,
                     share: false,
@@ -478,8 +471,6 @@ pub(super) fn type_generics_in_scope(
                 out.push(GenericInfo {
                     name: g.name.clone(),
                     copy: true,
-                    store_element: false,
-                    sync_drop: false,
                     maybe_linear: false,
                     send: true,
                     share: true,
@@ -568,7 +559,7 @@ pub(super) fn apply_where_clause(
                                     path.as_slice(),
                                     [s] if matches!(
                                         s.as_str(),
-                                        "Copy" | "StoreElement" | "SyncDrop"
+                                        "Copy"
                                     ) || is_builtin_marker_bound(s)
                                 )
                             {
@@ -662,7 +653,7 @@ pub(super) fn collect_trait<'a>(
             } else if args.is_empty()
                 && matches!(
                     path.as_slice(),
-                    [s] if matches!(s.as_str(), "Copy" | "StoreElement" | "SyncDrop")
+                    [s] if s == "Copy"
                         || is_builtin_marker_bound(s)
                 )
             {

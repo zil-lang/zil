@@ -57,14 +57,7 @@ impl<'a> Checker<'a, '_, '_> {
                     && (scalar(&path[0]).is_some()
                         || matches!(
                             path[0].as_str(),
-                            "ByteBuffer"
-                                | "ForeignHandle"
-                                | "CWideString"
-                                | "Managed"
-                                | "Desc"
-                                | "Store"
-                                | "Mutex"
-                                | "Task"
+                            "ForeignHandle" | "CWideString" | "Vec" | "Pool" | "Mutex" | "Task"
                         ))
                 {
                     return Ok(false);
@@ -351,10 +344,7 @@ impl<'a> Checker<'a, '_, '_> {
                 "CT call cannot execute an external or nonfunction declaration",
             ));
         };
-        if !row.item.attributes.is_empty()
-            || !function.contract.is_empty()
-            || function.with_contract.is_some()
-        {
+        if !row.item.attributes.is_empty() || function.with_contract.is_some() {
             return Err(bad(
                 row.item.span,
                 "pure CT original function has runtime declaration attributes or contracts",
@@ -368,10 +358,7 @@ impl<'a> Checker<'a, '_, '_> {
             env.result = self.duplicate_type(&result, function.span)?;
             let mut names = BTreeSet::new();
             for (parameter, ty) in function.params.iter().zip(parameters) {
-                if !names.insert(parameter.name.as_str())
-                    || parameter.give
-                    || !parameter.attributes.is_empty()
-                {
+                if !names.insert(parameter.name.as_str()) || !parameter.attributes.is_empty() {
                     return Err(bad(
                         parameter.span,
                         "CT value parameter has duplicate name, ownership mode, or attributes",
@@ -794,12 +781,6 @@ impl<'a> Checker<'a, '_, '_> {
                             if aggregate.kind == s::AggregateKind::Struct =>
                         {
                             for field in &aggregate.fields {
-                                if field.manages {
-                                    return Err(bad(
-                                        field.span,
-                                        "Copy CT argument has an owning field",
-                                    ));
-                                }
                                 let ty = self.ty(&mut target, &field.ty, true, depth + 1)?;
                                 self.copy_argument(&ty, span, depth + 1)?;
                             }
@@ -810,12 +791,6 @@ impl<'a> Checker<'a, '_, '_> {
                                 match &variant.fields {
                                     s::VariantFields::Tuple(fields) => {
                                         for field in fields {
-                                            if field.manages {
-                                                return Err(bad(
-                                                    field.span,
-                                                    "Copy CT enum argument has an owning field",
-                                                ));
-                                            }
                                             let ty =
                                                 self.ty(&mut target, &field.ty, true, depth + 1)?;
                                             self.copy_argument(&ty, span, depth + 1)?;
@@ -823,12 +798,6 @@ impl<'a> Checker<'a, '_, '_> {
                                     }
                                     s::VariantFields::Record(fields) => {
                                         for field in fields {
-                                            if field.manages {
-                                                return Err(bad(
-                                                    field.span,
-                                                    "Copy CT enum argument has an owning field",
-                                                ));
-                                            }
                                             let ty =
                                                 self.ty(&mut target, &field.ty, true, depth + 1)?;
                                             self.copy_argument(&ty, span, depth + 1)?;
@@ -879,10 +848,7 @@ impl<'a> Checker<'a, '_, '_> {
                             }
                             let mut names = BTreeSet::new();
                             for field in &aggregate.fields {
-                                if !names.insert(&field.name)
-                                    || field.manages
-                                    || !field.attributes.is_empty()
-                                {
+                                if !names.insert(&field.name) || !field.attributes.is_empty() {
                                     return Err(bad(
                                         field.span,
                                         "CT nominal field duplicates a name or carries runtime obligations",
@@ -907,12 +873,6 @@ impl<'a> Checker<'a, '_, '_> {
                                 match &variant.fields {
                                     s::VariantFields::Tuple(fields) => {
                                         for field in fields {
-                                            if field.manages {
-                                                return Err(bad(
-                                                    field.span,
-                                                    "CT enum cannot own a managed field",
-                                                ));
-                                            }
                                             let ty =
                                                 self.ty(&mut env, &field.ty, false, depth + 1)?;
                                             self.copy_type(&ty, field.span, depth + 1)?;
@@ -920,12 +880,6 @@ impl<'a> Checker<'a, '_, '_> {
                                     }
                                     s::VariantFields::Record(fields) => {
                                         for field in fields {
-                                            if field.manages {
-                                                return Err(bad(
-                                                    field.span,
-                                                    "CT enum cannot own a managed field",
-                                                ));
-                                            }
                                             let ty =
                                                 self.ty(&mut env, &field.ty, false, depth + 1)?;
                                             self.copy_type(&ty, field.span, depth + 1)?;
@@ -1040,16 +994,14 @@ impl<'a> Checker<'a, '_, '_> {
                 }
                 if represented {
                     let runtime = match path[0].as_str() {
-                        "ByteBuffer" => Some("ByteBuffer"),
                         "ForeignHandle" => Some("ForeignHandle"),
                         "CWideString" => Some("CWideString"),
-                        "Managed" => Some("Managed"),
-                        "Desc" => Some("Desc"),
-                        "Store" => Some("Store"),
+                        "Vec" => Some("Vec"),
+                        "Pool" => Some("Pool"),
                         _ => None,
                     };
                     if let Some(runtime) = runtime {
-                        let count = if matches!(runtime, "Managed" | "Desc" | "Store") {
+                        let count = if matches!(runtime, "Vec" | "Pool") {
                             1
                         } else {
                             0

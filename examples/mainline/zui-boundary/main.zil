@@ -2,19 +2,19 @@
 import state
 import queue
 fn render()->impl FnMut(i32)->i64 {
-    var data=bytes_new()
+    var data=Vec.new()
     var cursor=state.make()
     return move(event:i32)->i64=>{
-        if event == -1 {data=bytes_new();return bytes_capacity(data)}
+        if event == -1 {data=Vec.new();return data.capacity()}
         if event == -2 {
-            let view=bytes_view(data)
+            let view=data.as_slice()
             for i in 0..view.len() {if view[i]!=u8(i%256) {return -8}}
             return view.len()
         }
         if event == -3 {return cursor.position()}
         if event<0 || event>255 {return -7}
-        if !bytes_reserve(data,8192) {return -6}
-        if !bytes_push(data,u8(event)) {return -5}
+        if !data.reserve(8192) {return -6}
+        if !data.push(u8(event)) {return -5}
         cursor.advance(1)
         return cursor.position()
     }

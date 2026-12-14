@@ -1,7 +1,7 @@
 extern "C" fn putchar(code:i32)->i32;
 struct Tag<@s>{p:i64^s}
-resource Mark{code:i32,n:i32}
-impl Drop for Mark{fn drop(self:Self){unsafe{putchar(.code)}}}
+struct Mark{code:i32,n:i32}
+impl Drop for Mark{fn drop(self~) {unsafe{putchar(self.code)}}}
 fn once<@s,F:FnOnce(Tag<@s>^)->i32>(f:F,x:Tag<@s>^,invoke:bool)->i32{if invoke{return f(x)}return 0}
 fn shared<@s>(left:Tag<@s>^,invoke:bool)->i32{
     let mark=Mark{code:65,n:7};

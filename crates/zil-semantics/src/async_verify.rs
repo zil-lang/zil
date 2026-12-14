@@ -59,12 +59,10 @@ fn resolve_closure_fn(
             | TyKind::ScopePtr { .. }
             | TyKind::RawPtr { .. }
             | TyKind::Adt { .. }
-            | TyKind::Managed(_)
-            | TyKind::Desc(_)
             | TyKind::ErrorUnion { .. }
             | TyKind::FnPtr { .. }
             | TyKind::Dyn { .. }
-            | TyKind::OwnedDyn { .. }
+            | TyKind::BoxDyn { .. }
             | TyKind::Opaque(_)
             | TyKind::Param(_) => return None,
         }
@@ -172,8 +170,6 @@ fn ty_contains_sync_only_inner(module: &Module, ty: TyId, seen: &mut Vec<TyId>) 
         Some(
             TyKind::Array { element: inner, .. }
             | TyKind::Slice(inner)
-            | TyKind::Managed(inner)
-            | TyKind::Desc(inner)
             | TyKind::Ref { pointee: inner, .. }
             | TyKind::ScopePtr { pointee: inner, .. },
         ) => ty_contains_sync_only_inner(module, *inner, seen),
@@ -195,7 +191,7 @@ fn ty_contains_sync_only_inner(module: &Module, ty: TyId, seen: &mut Vec<TyId>) 
                 ty_contains_sync_only_inner(module, cty, seen)
             })
         }),
-        Some(TyKind::Dyn { def, .. } | TyKind::OwnedDyn { def, .. }) => module
+        Some(TyKind::Dyn { def, .. } | TyKind::BoxDyn { def, .. }) => module
             .dyn_impls
             .iter()
             .filter(|di| di.dyn_id == *def)
@@ -489,7 +485,6 @@ pub fn verify_stackless_async_contracts(
                             PlaceAccess::Copy
                             | PlaceAccess::Borrow(_)
                             | PlaceAccess::AddrOf { .. }
-                            | PlaceAccess::Describe
                             | PlaceAccess::ReplaceInstance
                             | PlaceAccess::InspectTag
                             | PlaceAccess::InspectLen

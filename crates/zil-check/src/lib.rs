@@ -11,7 +11,6 @@ pub mod ct_original;
 pub mod fidelity;
 mod provenance;
 pub mod scc;
-mod state_protocol;
 mod structural;
 
 pub use certificate::{CheckBudget, CheckError, CheckErrorKind, check_function};

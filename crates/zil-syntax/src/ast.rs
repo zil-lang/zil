@@ -52,9 +52,7 @@ pub struct Function {
     pub params: Vec<Param>,
     pub return_type: Option<TypeRef>,
     pub where_clause: Vec<BoundClause>,
-    /// Legacy 1.5 `contract { ... }` clauses (retired in Stage 3).
-    pub contract: Vec<ContractClause>,
-    /// ZIL 2.0 `with ...` contract (`Contract` node from `zil_scope.md §2.5`, `zil_async.md §2`).
+    /// `with ...` contract (`Contract` node from `spec/scope.md §2.5`, `spec/async.md §2`).
     pub with_contract: Option<Contract>,
     pub body: FunctionBody,
     pub span: Span,
@@ -71,7 +69,6 @@ pub enum FunctionBody {
 pub struct Param {
     pub name: String,
     pub ty: TypeRef,
-    pub give: bool,
     pub attributes: Vec<Attribute>,
     pub span: Span,
 }
@@ -310,8 +307,6 @@ pub enum GenericArg {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AggregateKind {
     Struct,
-    Resource,
-    Package,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -331,7 +326,6 @@ pub struct Field {
     pub ty: TypeRef,
     pub default: Option<Expr>,
     pub public: bool,
-    pub manages: bool,
     pub attributes: Vec<Attribute>,
     pub span: Span,
 }
@@ -358,11 +352,9 @@ pub enum VariantFields {
     Record(Vec<Field>),
 }
 
-/// Explicit ownership belongs to this enum field, not to a general type name.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VariantTupleField {
     pub ty: TypeRef,
-    pub manages: bool,
     pub span: Span,
 }
 impl std::ops::Deref for VariantTupleField {
@@ -410,22 +402,6 @@ pub struct ConstDecl {
     pub name: String,
     pub ty: Option<TypeRef>,
     pub value: Option<Expr>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct ContractClause {
-    pub name: String,
-    pub terms: Vec<ContractTerm>,
-    pub span: Span,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct ContractTerm {
-    pub path: Vec<String>,
-    pub type_args: Vec<GenericArg>,
-    pub arguments: Vec<ContractTerm>,
-    pub index: Option<Box<ContractTerm>>,
-    pub span: Span,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -767,10 +743,6 @@ pub enum ExprKind {
     Xor {
         left: Box<Expr>,
         right: Box<Expr>,
-    },
-    /// Legacy `give expr` (retained temporarily during Stages 1–2; deleted in Stage 3).
-    Give {
-        expr: Box<Expr>,
     },
     Binary {
         op: BinaryOp,

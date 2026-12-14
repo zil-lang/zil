@@ -571,9 +571,6 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | ExprKind::Select { .. }
             | ExprKind::SliceBorrow { .. }
             | ExprKind::Len(_)
-            | ExprKind::Give(_)
-            | ExprKind::Describe(_)
-            | ExprKind::ManagedCreate { .. }
             | ExprKind::Unary { .. }
             | ExprKind::Binary { .. }
             | ExprKind::Logical { .. }

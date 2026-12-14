@@ -443,22 +443,9 @@ pub(super) fn hash_canonical_ty(
             h.update(&[30, u8::from(*write)]);
             hash_canonical_ty(types, items, *pointee, h, next);
         }
-        TyData::Managed(inner) => {
-            h.update(&[12]);
-            hash_canonical_ty(types, items, *inner, h, next);
-        }
-        TyData::Desc(inner) => {
-            h.update(&[13]);
-            hash_canonical_ty(types, items, *inner, h, next);
-        }
         TyData::Opaque(op) => {
             h.update(&[14]);
             match op {
-                OpaqueKind::ByteBuffer => h.update(&[1]),
-                OpaqueKind::OwnedStore(e) => {
-                    h.update(&[2]);
-                    hash_canonical_ty(types, items, *e, h, next);
-                }
                 OpaqueKind::Mutex(e) => {
                     h.update(&[3]);
                     hash_canonical_ty(types, items, *e, h, next);
@@ -595,7 +582,7 @@ pub(super) fn hash_canonical_ty(
                 hash_canonical_ty(types, items, *a, h, next);
             }
         }
-        TyData::OwnedDyn {
+        TyData::BoxDyn {
             trait_ref,
             trait_args,
             context,
@@ -767,24 +754,8 @@ pub(super) fn format_mono_ty(
             out.push_str(if *write { "raw_mut_" } else { "raw_const_" });
             format_mono_ty(types, items, *pointee, out, depth + 1, max_depth);
         }
-        TyData::Managed(inner) => {
-            out.push_str("Managed<");
-            format_mono_ty(types, items, *inner, out, depth + 1, max_depth);
-            out.push('>');
-        }
-        TyData::Desc(inner) => {
-            out.push_str("Desc<");
-            format_mono_ty(types, items, *inner, out, depth + 1, max_depth);
-            out.push('>');
-        }
         TyData::Opaque(op) => match op {
-            OpaqueKind::ByteBuffer => out.push_str("ByteBuffer"),
             OpaqueKind::CVoid => out.push_str("c_void"),
-            OpaqueKind::OwnedStore(e) => {
-                out.push_str("OwnedStore<");
-                format_mono_ty(types, items, *e, out, depth + 1, max_depth);
-                out.push('>');
-            }
             OpaqueKind::Mutex(e) => {
                 out.push_str("Mutex<");
                 format_mono_ty(types, items, *e, out, depth + 1, max_depth);
@@ -904,7 +875,7 @@ pub(super) fn format_mono_ty(
             }
             out.push('>');
         }
-        TyData::OwnedDyn {
+        TyData::BoxDyn {
             trait_ref,
             trait_args,
             context,

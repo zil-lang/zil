@@ -1,7 +1,7 @@
 extern "C" fn putchar(code:i32)->i32;
-resource R{code:i32}
-impl Drop for R{fn drop(self:Self){unsafe{putchar(.code)}}}
-package P{manages owner:R;n:i32}
+struct R{code:i32}
+impl Drop for R{fn drop(self~) {unsafe{putchar(self.code)}}}
+struct P{owner:R;n:i32}
 enum F{Bad}
 fn fail()->i32!F{return F.Bad()}
 fn replace(target:P~)->i32!F{target.owner=R{code:fail()!};return 0}

@@ -8,10 +8,10 @@ impl<@p> Set<@p> for Pointer<@p>{
     fn set(self:Self~,next:i32^p){self.value=next}
     fn read(self:Self^)->i32{return self.value.*}
 }
-fn create<@a>(initial:i32^a)->OwnedDyn<dyn Set<@a>,Context<@a>>!DynCreateError{
-    return owned_dyn::<dyn Set<@a>,Context<@a>>(Pointer::<@a>{value:initial})
+fn create<@a>(initial:i32^a)->Box<dyn Set<@a>,Context<@a>>!DynCreateError{
+    return box_new::<dyn Set<@a>,Context<@a>>(Pointer::<@a>{value:initial})
 }
-fn update<@a>(owner:OwnedDyn<dyn Set<@a>,Context<@a>>~,next:i32^a){
+fn update<@a>(owner:Box<dyn Set<@a>,Context<@a>>~,next:i32^a){
     owner.set(next)
 }
 fn run<@a>(initial:i32^a,next:i32^a)->i32{

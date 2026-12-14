@@ -19,7 +19,7 @@ pub(crate) fn check_drop_bindings(module: &Module) -> Result<(), CheckError> {
             continue;
         };
         let def = tys.get_adt(adt).ok_or(fail(i, "unknown resource"))?;
-        let allows_drop = matches!(def.kind, AdtKind::Resource | AdtKind::Record) && def.user_drop;
+        let allows_drop = def.kind == AdtKind::Record && def.user_drop;
         if !allows_drop {
             return Err(fail(i, "cleanup entry of a type without a user drop"));
         }
@@ -27,33 +27,18 @@ pub(crate) fn check_drop_bindings(module: &Module) -> Result<(), CheckError> {
             return Err(fail(i, "generic cleanup entry"));
         }
         let param_ok = match f.sig.params.as_slice() {
-            [p] => match (def.kind, tys.get(*p)) {
-                (AdtKind::Resource, Some(TyKind::Desc(payload))) => {
-                    matches!(tys.get(*payload), Some(TyKind::Adt { adt: a, .. }) if *a == adt)
-                }
-                (
-                    AdtKind::Record,
-                    Some(TyKind::Ref {
-                        mutability: zil_ir::body::Mutability::Exclusive,
-                        pointee,
-                        ..
-                    }),
-                ) => {
-                    matches!(tys.get(*pointee), Some(TyKind::Adt { adt: a, .. }) if *a == adt)
-                }
-                _ => false,
-            },
+            [p] => matches!(
+                tys.get(*p),
+                Some(TyKind::Ref {
+                    mutability: zil_ir::body::Mutability::Exclusive,
+                    pointee,
+                    ..
+                }) if matches!(tys.get(*pointee), Some(TyKind::Adt { adt: a, .. }) if *a == adt)
+            ),
             _ => false,
         };
         if !param_ok || !matches!(tys.get(f.sig.result), Some(TyKind::Unit)) {
-            return Err(fail(
-                i,
-                if def.kind == AdtKind::Record {
-                    "cleanup entry signature is not fn(&mut Self)"
-                } else {
-                    "cleanup entry signature is not fn(Desc<R>)"
-                },
-            ));
+            return Err(fail(i, "cleanup entry signature is not fn(Self~)"));
         }
         if bound.contains(&adt) {
             return Err(fail(i, "resource bound to two cleanup entries"));
@@ -63,10 +48,7 @@ pub(crate) fn check_drop_bindings(module: &Module) -> Result<(), CheckError> {
     for a in 0..tys.adt_count() {
         let adt = AdtId::from_index(a);
         let def = tys.adt(adt);
-        if matches!(def.kind, AdtKind::Resource | AdtKind::Record)
-            && def.user_drop
-            && !bound.contains(&adt)
-        {
+        if def.kind == AdtKind::Record && def.user_drop && !bound.contains(&adt) {
             return Err(fail(0, "resource with a user drop has no cleanup entry"));
         }
     }
@@ -206,7 +188,6 @@ pub(crate) fn check_linear_abandon_paths(module: &Module) -> Result<(), CheckErr
                                         | Rvalue::AddrOf { .. }
                                         | Rvalue::PtrCast { .. }
                                         | Rvalue::PtrAdd { .. }
-                                        | Rvalue::Describe { .. }
                                         | Rvalue::Aggregate { .. }
                                         | Rvalue::ErrorUnion { .. }
                                         | Rvalue::Unary { .. }
@@ -524,7 +505,6 @@ pub(crate) fn check_unsafe_raw_pointer_ops(module: &Module) -> Result<(), CheckE
                         | Rvalue::AddrOf { .. }
                         | Rvalue::PtrCast { .. }
                         | Rvalue::PtrAdd { .. }
-                        | Rvalue::Describe { .. }
                         | Rvalue::Aggregate { .. }
                         | Rvalue::ErrorUnion { .. }
                         | Rvalue::Unary { .. }

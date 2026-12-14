@@ -644,35 +644,6 @@ fn hash_bound_clauses(h: &mut FingerprintBuilder, clauses: &[ast::BoundClause], 
     }
 }
 
-fn hash_contract_term(h: &mut FingerprintBuilder, term: &ast::ContractTerm, src: &str) {
-    hash_path(h, &term.path);
-    h.update(&(term.type_args.len() as u64).to_le_bytes());
-    for a in &term.type_args {
-        hash_generic_arg(h, a, src);
-    }
-    h.update(&(term.arguments.len() as u64).to_le_bytes());
-    for a in &term.arguments {
-        hash_contract_term(h, a, src);
-    }
-    if let Some(idx) = &term.index {
-        h.update(b"1");
-        hash_contract_term(h, idx, src);
-    } else {
-        h.update(b"0");
-    }
-}
-
-fn hash_contracts(h: &mut FingerprintBuilder, clauses: &[ast::ContractClause], src: &str) {
-    h.update(&(clauses.len() as u64).to_le_bytes());
-    for c in clauses {
-        hash_str(h, &c.name);
-        h.update(&(c.terms.len() as u64).to_le_bytes());
-        for t in &c.terms {
-            hash_contract_term(h, t, src);
-        }
-    }
-}
-
 /// Intra-module conservative transitive suspend reachability summary.
 ///
 /// Keyed by AST function node pointer (`*const ast::Function as usize`) valid
@@ -829,7 +800,6 @@ fn hash_fn_signature(
     h.update(&(f.params.len() as u64).to_le_bytes());
     for p in &f.params {
         hash_str(h, &p.name);
-        h.update(&[u8::from(p.give)]);
         hash_attrs(h, &p.attributes, src);
         hash_type_ref(h, &p.ty, src);
     }
@@ -840,7 +810,6 @@ fn hash_fn_signature(
         h.update(b"0");
     }
     hash_bound_clauses(h, &f.where_clause, src);
-    hash_contracts(h, &f.contract, src);
     // Conservative transitive suspend bit (covers private intra-module helpers too).
     let body_has_suspend = susp.may_suspend(f);
     h.update(&[u8::from(body_has_suspend)]);
@@ -861,7 +830,7 @@ fn hash_fn_signature(
 
 fn hash_field(h: &mut FingerprintBuilder, f: &ast::Field, src: &str) {
     hash_str(h, &f.name);
-    h.update(&[u8::from(f.public), u8::from(f.manages)]);
+    h.update(&[u8::from(f.public)]);
     hash_attrs(h, &f.attributes, src);
     hash_type_ref(h, &f.ty, src);
     if let Some(def) = &f.default {
@@ -885,8 +854,6 @@ fn hash_aggregate(
         u8::from(public),
         match agg.kind {
             ast::AggregateKind::Struct => 0,
-            ast::AggregateKind::Resource => 1,
-            ast::AggregateKind::Package => 2,
         },
     ]);
     hash_attrs(h, attrs, src);
@@ -928,7 +895,6 @@ fn hash_enum(
                 h.update(b"T");
                 h.update(&(fs.len() as u64).to_le_bytes());
                 for f in fs {
-                    h.update(&[u8::from(f.manages)]);
                     hash_type_ref(h, &f.ty, src);
                 }
             }
@@ -1407,7 +1373,6 @@ fn expr_has_comptime(e: &ast::Expr) -> bool {
         | ast::ExprKind::Place { expr: inner, .. }
         | ast::ExprKind::AddrOf { expr: inner, .. }
         | ast::ExprKind::Propagate { expr: inner }
-        | ast::ExprKind::Give { expr: inner }
         | ast::ExprKind::Member { object: inner, .. } => expr_has_comptime(inner),
         ast::ExprKind::OptionalChain { expr, postfix } => {
             expr_has_comptime(expr) || postfix.iter().any(chain_step_has_comptime)
@@ -1740,8 +1705,6 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
                 addr: *addr,
                 pointee: self.remap_ty(*pointee)?,
             },
-            TyKind::Managed(inner) => TyKind::Managed(self.remap_ty(*inner)?),
-            TyKind::Desc(inner) => TyKind::Desc(self.remap_ty(*inner)?),
             TyKind::ErrorUnion { ok, err } => TyKind::ErrorUnion {
                 ok: self.remap_ty(*ok)?,
                 err: self.remap_ty(*err)?,
@@ -1757,7 +1720,7 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
                 }
             }
             // Bail out cleanly for closures/dyn so fresh Mono creates ClosureDef/DynImpl tables identically.
-            TyKind::Closure { .. } | TyKind::Dyn { .. } | TyKind::OwnedDyn { .. } => return None,
+            TyKind::Closure { .. } | TyKind::Dyn { .. } | TyKind::BoxDyn { .. } => return None,
             TyKind::Param(p) => TyKind::Param(*p),
             TyKind::Opaque(o) => {
                 let remapped = match o {
@@ -1770,11 +1733,6 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
                     zil_ir::body::OpaqueTy::Cell { inner } => zil_ir::body::OpaqueTy::Cell {
                         inner: self.remap_ty(*inner)?,
                     },
-                    zil_ir::body::OpaqueTy::OwnedStore { element } => {
-                        zil_ir::body::OpaqueTy::OwnedStore {
-                            element: self.remap_ty(*element)?,
-                        }
-                    }
                     zil_ir::body::OpaqueTy::Mutex { payload } => zil_ir::body::OpaqueTy::Mutex {
                         payload: self.remap_ty(*payload)?,
                     },
@@ -1800,8 +1758,7 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
                             result: self.remap_ty(*result)?,
                         }
                     }
-                    zil_ir::body::OpaqueTy::ByteBuffer
-                    | zil_ir::body::OpaqueTy::ForeignHandle
+                    zil_ir::body::OpaqueTy::ForeignHandle
                     | zil_ir::body::OpaqueTy::CVoid
                     | zil_ir::body::OpaqueTy::CWideString
                     | zil_ir::body::OpaqueTy::SyncCell(_)
@@ -1962,9 +1919,6 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
                     Some(e) => Some(self.remap_operand(e)?),
                     None => None,
                 },
-            },
-            Rvalue::Describe { place } => Rvalue::Describe {
-                place: self.remap_place(place)?,
             },
             Rvalue::Aggregate { kind, operands } => {
                 let rkind = match kind {

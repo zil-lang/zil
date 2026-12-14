@@ -1,6 +1,6 @@
-package Session<@a,@b>{manages bytes:ByteBuffer;left:i32^a;right:i32~b}
+struct Session<@a,@b>{bytes:Vec<u8>;left:i32^a;right:i32~b}
 fn make<@a,@b>(left:i32^a,right:i32~b)->Session<@a, @b>{
-    return Session::<@a, @b>{bytes:bytes_new(),left:left,right:right}
+    return Session::<@a, @b>{bytes:Vec.new(),left:left,right:right}
 }
 fn replace<@a,@b>(session:Session<@a, @b>~,next:i32~b){
     session.right=next

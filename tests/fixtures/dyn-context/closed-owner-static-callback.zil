@@ -4,7 +4,7 @@ impl Read for Value{fn read(self:Self^)->i32{return self.number}}
 fn keep<F:Fn()->i32>(input:F)->F{return input}
 fn main()->i32{
     let text="abc";
-    match owned_dyn::<dyn Read>(Value{number:20}){
+    match box_new::<dyn Read>(Value{number:20}){
         .err(_)=>{return 99},
         .ok(owner)=>{
             let callback=keep(move()=>owner.read()+i32(text[0]));

@@ -23,7 +23,7 @@ fn pkgs(user_drop: bool) -> Pkgs {
     let i32 = m.t.i32;
     let (pkg, pkg_ty) = m.adt(
         "m.Owner",
-        AdtKind::Package,
+        AdtKind::Record,
         user_drop,
         &[("Owner", &[managed, i32])],
     );
@@ -199,7 +199,7 @@ fn partial_move_does_not_forgive_other_managed_fields() {
     let (_, _, managed) = m.resource("m.File");
     let (pkg, pkg_ty) = m.adt(
         "m.Two",
-        AdtKind::Package,
+        AdtKind::Record,
         false,
         &[("Two", &[managed, managed])],
     );

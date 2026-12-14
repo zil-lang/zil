@@ -1,7 +1,7 @@
 // Everyday App: HTTP/1.1 mini service and client over loopback POSIX TCP.
 // Spawns a real server worker via structured `go` synchronized via `AtomicI32`
 // Acquire/Release port publication, dispatches routes through
-// `OwnedDyn<dyn router.Handler>`, verifies HTTP/1.1 status/headers/body from a
+// `Box<dyn router.Handler>`, verifies HTTP/1.1 status/headers/body from a
 // real `TcpStream` client, and enforces deterministic socket teardown.
 import protocol
 import router

@@ -1,16 +1,16 @@
 // Synchronous component update kernel; no platform window or GPU yet.
 import io
 import events
-resource Model { count: i32; frames: i32; dirty: bool }
-resource Surface { width: i32 }
-resource Subscription { active: bool }
-impl Drop for Model { fn drop(self: Self) { io.emit(77) } }
-impl Drop for Surface { fn drop(self: Self) { io.emit(83) } }
-impl Drop for Subscription { fn drop(self: Self) { io.emit(85) } }
-package Window {
-    manages model: Model
-    manages surface: Surface
-    manages subscription: Subscription
+struct Model { count: i32; frames: i32; dirty: bool }
+struct Surface { width: i32 }
+struct Subscription { active: bool }
+impl Drop for Model { fn drop(self~) { io.emit(77) } }
+impl Drop for Surface { fn drop(self~) { io.emit(83) } }
+impl Drop for Subscription { fn drop(self~) { io.emit(85) } }
+struct Window {
+    model: Model
+    surface: Surface
+    subscription: Subscription
     serial: i32 = 0
 }
 fn create() -> Window {
@@ -21,7 +21,7 @@ fn create() -> Window {
     }
 }
 fn relay(window: Window) -> Window { return window }
-fn refresh(give old: Surface) -> Surface contract { result(create) } {
+fn refresh(old: Surface) -> Surface {
     return Surface { width: old.width + 1 }
 }
 fn render(window: Window) -> Window {
@@ -57,11 +57,11 @@ pub fn run() -> i32!events.Fault {
             state.dirty = true
         }
         if command == 116 {
-            app.surface = refresh(give app.surface)
+            app.surface = refresh(app.surface)
             state.dirty = true
         }
         if command == 98 {
-            if app.serial == 0 { let removed = give app.surface; app.serial = 1 }
+            if app.serial == 0 { let removed = app.surface; app.serial = 1 }
             else { app.serial = 0 }
             // One path has an empty field; the other still owns the old one.
             app.surface = Surface { width: 80 }

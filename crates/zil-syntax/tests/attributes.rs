@@ -58,13 +58,11 @@ fn registry_matches_frozen_normative_input() {
 #[test]
 fn all_builtin_attachment_targets_are_checked() {
     // Independent source fixtures cover all declared attachment categories,
-    // including resource versus package and fn-shaped associated/extern items.
+    // including struct, enum, and fn-shaped associated/extern items.
     let templates = [
         "@\nfn f() {}",
         "@\nstruct S {}",
         "@\nenum E { A }",
-        "@\nresource R {}",
-        "@\npackage P {}",
         "@\ntrait T { fn f(); }",
         "@\nimpl S { fn f() {} }",
         "@\ntype Number = i32;",
@@ -75,16 +73,16 @@ fn all_builtin_attachment_targets_are_checked() {
         "@\nextern \"C\" fn f();",
         "struct S {\n@\nfn f() {}\n}",
     ];
-    let all: &[usize] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+    let all: &[usize] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
     let cases: &[(&str, &[usize])] = &[
         ("#[cfg(true)]", all),
-        ("#[repr(C)]", &[1, 2, 4]),
-        ("#[align(8)]", &[1, 2, 4, 9]),
-        ("#[derive(Debug)]", &[1, 2, 4]),
-        ("#[inline]", &[0, 12, 13]),
+        ("#[repr(C)]", &[1, 2]),
+        ("#[align(8)]", &[1, 2, 7]),
+        ("#[derive(Debug)]", &[1, 2]),
+        ("#[inline]", &[0, 10, 11]),
         ("#[doc = \"help\"]", all),
         ("#[allow(unused)]", all),
-        ("#[test]", &[0, 12, 13]),
+        ("#[test]", &[0, 10, 11]),
     ];
     for &(attribute, targets) in cases {
         for (index, template) in templates.iter().enumerate() {

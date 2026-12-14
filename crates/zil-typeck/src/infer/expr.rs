@@ -114,7 +114,6 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             ast::ExprKind::Neg { expr } => self.infer_neg(expr, span),
             ast::ExprKind::Borrow { expr, unique } => self.infer_borrow(expr, *unique, span),
             ast::ExprKind::Deref { expr } => self.infer_deref(expr, span),
-            ast::ExprKind::Give { expr } => self.infer_give(expr, span),
             ast::ExprKind::Xor { left, right } => self.infer_xor(left, right, span),
             ast::ExprKind::Binary { op, left, right } => self.binary(*op, left, right, span),
             ast::ExprKind::Member { object, member } => self.member(e, object, member, span),
@@ -148,8 +147,6 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     | TyData::Ref { .. }
                     | TyData::RawPtr { .. }
                     | TyData::ScopePtr { .. }
-                    | TyData::Managed(_)
-                    | TyData::Desc(_)
                     | TyData::Opaque(_)
                     | TyData::ErrorUnion { .. }
                     | TyData::Union(_)
@@ -157,7 +154,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     | TyData::Closure { .. }
                     | TyData::ImplCallable { .. }
                     | TyData::Dyn { .. }
-                    | TyData::OwnedDyn { .. }
+                    | TyData::BoxDyn { .. }
                     | TyData::Param(_)
                     | TyData::SelfParam
                     | TyData::Assoc { .. }
@@ -726,9 +723,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                 method_mutates = true;
                             }
                         }
-                        TyData::Opaque(
-                            OpaqueKind::ByteBuffer | OpaqueKind::OwnedStore(_) | OpaqueKind::Vec(_),
-                        ) => match mname.as_str() {
+                        TyData::Opaque(OpaqueKind::Vec(_)) => match mname.as_str() {
                             "len" | "is_empty" | "capacity" | "get" | "as_slice" | "at" => {}
                             _ => method_mutates = true,
                         },
@@ -746,8 +741,6 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         | TyData::Ref { .. }
                         | TyData::RawPtr { .. }
                         | TyData::ScopePtr { .. }
-                        | TyData::Managed(_)
-                        | TyData::Desc(_)
                         | TyData::Tuple(_)
                         | TyData::Array { .. }
                         | TyData::Slice(_)
@@ -757,7 +750,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         | TyData::Closure { .. }
                         | TyData::ImplCallable { .. }
                         | TyData::Dyn { .. }
-                        | TyData::OwnedDyn { .. }
+                        | TyData::BoxDyn { .. }
                         | TyData::Opaque(_)
                         | TyData::Param(_)
                         | TyData::SelfParam
@@ -774,8 +767,83 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 }
             }
 
+            let value_field_paths: Vec<Vec<String>> = self.capture_stack[depth]
+                .usage
+                .value_field_paths
+                .iter()
+                .filter(|(v, _)| v == name)
+                .map(|(_, segs)| segs.clone())
+                .collect();
+            let mut field_moves = false;
+            if !move_capture && !reborrow_mut {
+                for segs in &value_field_paths {
+                    let mut cur_ty = orig_ty;
+                    let mut resolved = true;
+                    for seg in segs {
+                        let s = self.types.shallow(cur_ty);
+                        match self.types.data(s).clone() {
+                            TyData::Adt { adt, args, .. } => {
+                                let decl = self.items.adt(adt);
+                                if decl.kind == AdtKind::Record
+                                    && let Some(v) = decl.variants.first()
+                                    && let Some(f) = v.fields.iter().find(|f| f.name == *seg)
+                                {
+                                    cur_ty = self.types.subst(f.ty, &args);
+                                } else {
+                                    resolved = false;
+                                    break;
+                                }
+                            }
+                            TyData::Tuple(xs) => {
+                                if let Ok(i) = seg.parse::<usize>()
+                                    && let Some(&elem) = xs.get(i)
+                                {
+                                    cur_ty = elem;
+                                } else {
+                                    resolved = false;
+                                    break;
+                                }
+                            }
+                            TyData::Unit
+                            | TyData::Bool
+                            | TyData::Never
+                            | TyData::Int(_)
+                            | TyData::Float(_)
+                            | TyData::Union(_)
+                            | TyData::Array { .. }
+                            | TyData::Slice(_)
+                            | TyData::Ref { .. }
+                            | TyData::ScopePtr { .. }
+                            | TyData::RawPtr { .. }
+                            | TyData::Opaque(_)
+                            | TyData::ErrorUnion { .. }
+                            | TyData::FnPtr { .. }
+                            | TyData::Closure { .. }
+                            | TyData::ImplCallable { .. }
+                            | TyData::Dyn { .. }
+                            | TyData::BoxDyn { .. }
+                            | TyData::Param(_)
+                            | TyData::SelfParam
+                            | TyData::Assoc { .. }
+                            | TyData::ArrayConst { .. }
+                            | TyData::ConstParam(_)
+                            | TyData::ConstU32(_)
+                            | TyData::Type
+                            | TyData::Var(_)
+                            | TyData::Error => {
+                                resolved = false;
+                                break;
+                            }
+                        }
+                    }
+                    if resolved && ty_is_non_copy(self.items, self.types, cur_ty) {
+                        field_moves = true;
+                        break;
+                    }
+                }
+            }
+
             let is_non_copy = ty_is_non_copy(self.items, self.types, orig_ty);
-            let is_managed = matches!(orig_data, TyData::Managed(_));
             let param_callable_kind = if let TyData::Param(idx) = orig_data {
                 self.decl
                     .generics
@@ -805,11 +873,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     ..
                 }
             ) || param_callable_kind == Some(ClosureKind::FnMut);
-            let consumed_by_value = if is_managed {
-                given_direct
-            } else {
-                is_non_copy && (moved_direct || given_direct || method_moves)
-            };
+            let consumed_by_value =
+                is_non_copy && (moved_direct || given_direct || method_moves || field_moves);
             let move_by_value = !move_capture
                 && !reborrow_mut
                 && (consumed_by_value || (is_fn_once && called_direct));
@@ -1045,7 +1110,6 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | ast::ExprKind::Propagate { .. }
             | ast::ExprKind::OptionalChain { .. }
             | ast::ExprKind::Xor { .. }
-            | ast::ExprKind::Give { .. }
             | ast::ExprKind::Binary { .. }
             | ast::ExprKind::Pipeline { .. }
             | ast::ExprKind::Member { .. }
@@ -1524,15 +1588,13 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | TyData::Ref { .. }
             | TyData::RawPtr { .. }
             | TyData::ScopePtr { .. }
-            | TyData::Managed(_)
-            | TyData::Desc(_)
             | TyData::Opaque(_)
             | TyData::ErrorUnion { .. }
             | TyData::FnPtr { .. }
             | TyData::Closure { .. }
             | TyData::ImplCallable { .. }
             | TyData::Dyn { .. }
-            | TyData::OwnedDyn { .. }
+            | TyData::BoxDyn { .. }
             | TyData::Param(_)
             | TyData::SelfParam
             | TyData::Assoc { .. }
@@ -1619,8 +1681,6 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | TyData::Array { .. }
             | TyData::ArrayConst { .. }
             | TyData::Slice(_)
-            | TyData::Managed(_)
-            | TyData::Desc(_)
             | TyData::Opaque(_)
             | TyData::ErrorUnion { .. }
             | TyData::Union(_)
@@ -1628,7 +1688,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | TyData::Closure { .. }
             | TyData::ImplCallable { .. }
             | TyData::Dyn { .. }
-            | TyData::OwnedDyn { .. }
+            | TyData::BoxDyn { .. }
             | TyData::Param(_)
             | TyData::SelfParam
             | TyData::Assoc { .. } => {
@@ -1700,46 +1760,6 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             },
             ty,
         )
-    }
-
-    pub(super) fn infer_give(&mut self, operand: &ast::Expr, span: Span) -> Expr {
-        let mk = |kind, ty| Expr { kind, ty, span };
-        let x = self.infer(operand);
-        if !is_place(&x.kind) {
-            self.error(
-                diag::GIVE_TYPE,
-                span,
-                "`give` requires a place holding a managed resource",
-            );
-            return self.err_expr(span);
-        }
-        let xt = self.types.shallow(x.ty);
-        if matches!(self.types.data(xt), TyData::Managed(_)) {
-            if let ExprKind::Capture(idx) = x.kind
-                && let Some(env) = self.capture_stack.last_mut()
-                && let Some(entry) = env.captures.get_mut(idx as usize)
-            {
-                entry.consumed = true;
-            }
-            let ty = x.ty;
-            mk(ExprKind::Give(Box::new(x)), ty)
-        } else if matches!(self.types.data(xt), TyData::Desc(_)) {
-            self.error(
-                diag::GIVE_DESCRIPTOR,
-                span,
-                "cannot `give` a resource descriptor",
-            );
-            self.err_expr(span)
-        } else if matches!(self.types.data(xt), TyData::Error) {
-            self.err_expr(span)
-        } else {
-            self.error(
-                diag::GIVE_TYPE,
-                span,
-                "`give` requires a `Managed` resource place",
-            );
-            self.err_expr(span)
-        }
     }
 
     pub(super) fn infer_xor(&mut self, left: &ast::Expr, right: &ast::Expr, span: Span) -> Expr {
@@ -2180,14 +2200,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         if struct_arena.is_some() {
             self.scope_frames.pop();
         }
-        let result = if self.items.adt(adt).kind == AdtKind::Resource {
-            let ty = self.types.intern(TyData::Managed(adt_ty));
-            Expr {
-                kind: ExprKind::ManagedCreate { args, fields: out },
-                ty,
-                span,
-            }
-        } else {
+        let result = {
             Expr {
                 kind: ExprKind::Adt {
                     adt,

@@ -1,4 +1,4 @@
-resource R{n:i32}
+struct R{n:i32}
 fn keep<F:FnMut(i32~)->i32>(f:F)->F{return f}
 fn main()->i32{
     let r=R{n:1}

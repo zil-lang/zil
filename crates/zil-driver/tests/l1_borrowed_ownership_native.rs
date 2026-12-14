@@ -107,7 +107,7 @@ struct View<@a> {
     value: i32~a
 }
 
-fn identity<T: Value>(value: T) -> T {
+fn identity<T>(value: T) -> T {
     return value
 }
 
@@ -157,20 +157,20 @@ fn main() -> i32 {
         "E-SAFETY",
     );
 
-    // Negative 2: `struct` still cannot declare `manages` fields (must be `package`)
+    // Negative 2: retired `manages` keyword is rejected at parse time
     check_rejected(
         &dir,
         "neg_struct_manages",
         r#"
 struct Bad {
-    manages buf: ByteBuffer
+    manages buf: Vec<u8>
 }
 
 fn main() -> i32 {
     return 0
 }
 "#,
-        "E-PARSE-MANAGED-FIELD",
+        "E-PARSE-RETIRED-MANAGES",
     );
 }
 
@@ -178,16 +178,16 @@ fn main() -> i32 {
 fn reborrow_mut_field_behind_mut_ref_native_and_safety() {
     let dir = temp_dir("reborrow-mut-field");
     let pos_src = r#"
-package Session<@a> {
-    manages bytes: ByteBuffer
+struct Session<@a> {
+    bytes: Vec<u8>
     pointer: i32~a
 }
 
 fn make_session<@a>(pointer: i32~a) -> Session<@a> {
-    var bytes = bytes_new()
-    bytes_reserve(bytes, 2)
-    bytes_push(bytes, 65u8)
-    return Session::<@a> { bytes: give bytes, pointer: pointer }
+    var bytes: Vec<u8> = Vec.new()
+    let _ = bytes.reserve(2)
+    bytes.push(65u8)
+    return Session::<@a> { bytes: bytes, pointer: pointer }
 }
 
 fn main() -> i32 {
@@ -198,7 +198,7 @@ fn main() -> i32 {
         let sref = s~
         let p = sref.pointer
         p.* += 10
-        if bytes_len(s.bytes) == 1 {
+        if s.bytes.len() == 1 {
             extra = 1
         }
     }
@@ -210,17 +210,17 @@ fn main() -> i32 {
     // 42 + 1 = 43
     assert_eq!(code, 43);
 
-    // Negative 1: moving an OWNED `ByteBuffer` out of `&mut Session` must STILL be rejected
+    // Negative 1: moving an OWNED `Vec<u8>` out of `Session~` must STILL be rejected
     check_rejected(
         &dir,
         "neg_move_owned_from_borrowed",
         r#"
-package Session<@a> {
-    manages bytes: ByteBuffer
+struct Session<@a> {
+    bytes: Vec<u8>
     pointer: i32~a
 }
 
-fn steal<@a>(session: Session<@a>~) -> ByteBuffer {
+fn steal<@a>(session: Session<@a>~) -> Vec<u8> {
     return session.bytes
 }
 
@@ -231,13 +231,13 @@ fn main() -> i32 {
         "E-SAFETY",
     );
 
-    // Negative 2: exclusively reborrowing `&mut i32` field through SHARED `&Session` must be rejected
+    // Negative 2: exclusively reborrowing `i32~` field through SHARED `Session^` must be rejected
     check_rejected(
         &dir,
         "neg_mut_reborrow_through_shared",
         r#"
-package Session<@a> {
-    manages bytes: ByteBuffer
+struct Session<@a> {
+    bytes: Vec<u8>
     pointer: i32~a
 }
 
@@ -258,23 +258,23 @@ fn main() -> i32 {
 fn closure_reborrow_mut_capture_native_and_fnmut_escape_rejection() {
     let dir = temp_dir("closure-reborrow-mut");
     let pos_src = r#"
-package Packet {
-    manages data: ByteBuffer
+struct Packet {
+    data: Vec<u8>
     n: i32
 }
 
 fn main() -> i32 {
-    var packet = Packet { data: bytes_new(), n: 10 }
-    bytes_push(packet.data~, 1u8)
+    var packet = Packet { data: Vec.new(), n: 10 }
+    packet.data.push(1u8)
     let target = packet~
     var reset = () -> void => {
-        var fresh = bytes_new()
-        bytes_push(fresh~, 2u8)
-        bytes_push(fresh~, 3u8)
+        var fresh: Vec<u8> = Vec.new()
+        fresh.push(2u8)
+        fresh.push(3u8)
         target.* = Packet { data: fresh, n: 40 }
     }
     reset()
-    let extra: i32 = if bytes_len(packet.data^) == 2 { 2 } else { 0 }
+    let extra: i32 = if packet.data.len() == 2 { 2 } else { 0 }
     return packet.n + extra
 }
 "#;
@@ -283,7 +283,7 @@ fn main() -> i32 {
     // 40 + 2 = 42
     assert_eq!(code, 42);
 
-    // Negative 1 (P0 soundness): `FnMut` capturing `&'a mut i32` by move cannot escape it into outliving `&mut Holder<'a>`
+    // Negative 1 (P0 soundness): `FnMut` capturing `i32~a` by move cannot escape it into outliving `Holder<@a>~`
     check_rejected(
         &dir,
         "neg_fnmut_exclusive_capture_escape",
@@ -315,21 +315,21 @@ fn main() -> i32 {
         "E-SAFETY",
     );
 
-    // Negative 2: reading `packet.n` while `reset` (holding `&mut *target`) is still live and called later
+    // Negative 2: reading `packet.n` while `reset` (holding `target.*~`) is still live and called later
     check_rejected(
         &dir,
         "neg_closure_reborrow_conflict",
         r#"
-package Packet {
-    manages data: ByteBuffer
+struct Packet {
+    data: Vec<u8>
     n: i32
 }
 
 fn main() -> i32 {
-    var packet = Packet { data: bytes_new(), n: 10 }
+    var packet = Packet { data: Vec.new(), n: 10 }
     let target = packet~
     var reset = () -> void => {
-        target.* = Packet { data: bytes_new(), n: 40 }
+        target.* = Packet { data: Vec.new(), n: 40 }
     }
     let conflict = packet.n
     reset()

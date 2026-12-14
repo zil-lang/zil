@@ -2,9 +2,9 @@ import api
 import model
 import io
 
-resource Model { count: i64 }
+struct Model { count: i64 }
 impl Drop for Model {
-    fn drop(self: Self) { io.emit(82); }
+    fn drop(self~) { io.emit(82); }
 }
 
 pub fn make(seed: i64) -> impl FnMut(api.Event) -> i64 {

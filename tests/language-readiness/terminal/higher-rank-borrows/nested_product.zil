@@ -1,5 +1,5 @@
 import std.string
-package Composition { text:string.String; active:bool }
+struct Composition { text:string.String; active:bool }
 fn begin(session:Composition~) { string.clear(session.text~);session.active=true }
 fn preedit(session:Composition^)->[u8]^ { return string.as_bytes(session.text^) }
 fn main()->i32!string.Error {

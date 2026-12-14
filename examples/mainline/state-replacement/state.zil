@@ -1,10 +1,10 @@
 import portable
 
-resource Mark { code: i32 }
-impl Drop for Mark { fn drop(self: Self) { portable.emit(.code) } }
+struct Mark { code: i32 }
+impl Drop for Mark { fn drop(self~) { portable.emit(self.code) } }
 
-pub package State<T,F> {
-    manages marker: Mark
+pub struct State<T,F> {
+    marker: Mark
     pub a: F
     pub b: F
     pub tag: T
@@ -14,7 +14,7 @@ pub fn pack<T: Copy, F: FnMut(i32) -> i32>(a: F, b: F, tag: T) -> State<T,F> {
     return State::<T,F> { marker: Mark { code: 83 }, a: a, b: b, tag: tag }
 }
 
-pub fn replace<T: Copy, F: FnMut(i32) -> i32 + SyncDrop>(
+pub fn replace<T: Copy, F: FnMut(i32) -> i32>(
     state: State<T,F>, replacement: F, cancel: bool
 ) -> State<T,F> {
     var next = state
@@ -25,7 +25,7 @@ pub fn replace<T: Copy, F: FnMut(i32) -> i32 + SyncDrop>(
     return next
 }
 
-pub fn replace_first<T: Copy, F: FnMut(i32) -> i32 + SyncDrop>(
+pub fn replace_first<T: Copy, F: FnMut(i32) -> i32>(
     replacement: F, stamp: i64, state: State<T,F>, cancel: bool
 ) -> State<T,F> {
     if stamp != i64(42) { return state }

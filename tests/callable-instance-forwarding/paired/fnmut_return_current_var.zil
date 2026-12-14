@@ -1,7 +1,7 @@
 extern "C" fn putchar(code:i32)->i32;
 fn emit(code:i32){unsafe{putchar(code)}}
-resource Mark{code:i32}
-impl Drop for Mark{fn drop(self:Self){emit(.code)}}
+struct Mark{code:i32}
+impl Drop for Mark{fn drop(self~) {emit(self.code)}}
 fn keep<F:FnOnce(i32)->i32>(f:F)->F{return f}
 fn outer<F:FnMut(i32)->i32>(f:F)->F{
     var current=keep(f)

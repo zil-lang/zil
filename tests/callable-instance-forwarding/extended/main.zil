@@ -78,7 +78,7 @@ fn later(cancel:bool)->i32!model.Fault{
     let spare=model.Mark{code:104}
     let handler=move()->i32=>{
         model.emit(67)
-        let held=give active
+        let held=active
         let label=spare.code
         return 0
     }

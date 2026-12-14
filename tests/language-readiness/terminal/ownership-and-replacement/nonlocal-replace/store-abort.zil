@@ -1,17 +1,17 @@
 extern "C" fn putchar(code:i32)->i32;
-resource R{code:i32}
-impl Drop for R{fn drop(self:Self){unsafe{putchar(.code)}}}
-package P{manages owner:R;n:i32}
+struct R{code:i32}
+impl Drop for R{fn drop(self~) {unsafe{putchar(self.code)}}}
+struct P{owner:R;n:i32}
 enum F{Bad}
 fn fail()->i32!F{return F.Bad()}
-fn assemble(give spare:R,n:i32)->P{return P{owner:R{code:n},n:42}}
+fn assemble(spare:R,n:i32)->P{return P{owner:R{code:n},n:42}}
 fn work()->i32!F{
-    let items:Store<P>=store_new();
-    if !store_reserve(items,1){return 1}
-    match store_push(items,P{owner:R{code:65},n:0}){
+    let items:Vec<P>=Vec.new();
+    if !items.reserve(1){return 1}
+    match items.push(P{owner:R{code:65},n:0}){
         .ok(_)=>{},.err(_)=>{return 2}
     }
-    let target=store_at_mut(items,0);
+    let target=items.at_mut(0);
     target.*=assemble(R{code:66},fail()!);
     return 3;
 }

@@ -1,11 +1,11 @@
 // Linux x86_64: fixed, fully initialized buffers. Foreign calls do not retain
 // addresses, reenter ZIL, or unwind; counts are bounded by the 64-byte object.
 extern "C" fn read(fd: i32, buffer: [u8; 64]~, count: i64) -> i64
-contract { provides(noescape(buffer)); effects(ffi); };
+;
 extern "C" fn write(fd: i32, buffer: [u8; 64]^, count: i64) -> i64
-contract { provides(noescape(buffer)); effects(ffi); };
+;
 extern "C" fn pipe(fds: [i32; 2]~) -> i32
-contract { provides(noescape(fds)); effects(ffi); };
+;
 extern "C" fn close(fd: i32) -> i32;
 extern "C" fn dup(fd: i32) -> i32;
 extern "C" fn putchar(code: i32) -> i32;

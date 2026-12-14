@@ -1,6 +1,6 @@
 import model
 
-pub fn empty() -> Store<model.Item> contract { result(create) } { return store_new() }
-pub fn relay(give value: Store<model.Item>) -> Store<model.Item> contract { result(give) } { return give value }
-pub fn append(value: Store<model.Item>, item: model.Item) -> void!model.Item { return store_push(value, item) }
-pub fn tail(value: Store<model.Item>) -> model.Item!void { return store_pop(value) }
+pub fn empty() -> Vec<model.Item> { return Vec.new() }
+pub fn relay(value: Vec<model.Item>) -> Vec<model.Item> { return value }
+pub fn append(value: Vec<model.Item>, item: model.Item) -> void!model.Item { return value.push(item) }
+pub fn tail(value: Vec<model.Item>) -> model.Item!void { return value.pop() }

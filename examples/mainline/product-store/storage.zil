@@ -1,9 +1,9 @@
 import model
 
-pub fn empty()->Store<model.Root> contract { result(create) } {
-    return store_new()
+pub fn empty()->Vec<model.Root> {
+    return Vec.new()
 }
 
-pub fn pop(items:Store<model.Root>)->model.Root!void {
-    return store_pop(items)
+pub fn pop(items:Vec<model.Root>)->model.Root!void {
+    return items.pop()
 }

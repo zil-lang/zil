@@ -96,13 +96,12 @@ impl ModuleBuilder {
         (id, ty)
     }
 
-    /// A resource payload and its carrier/descriptor types.
+    /// An owned affine struct (containing a `Vec<i32>` field so it requires cleanup).
     pub fn resource(&mut self, name: &str) -> (AdtId, TyId, TyId) {
         let i32 = self.t.i32;
-        let (id, payload) = self.adt(name, AdtKind::Resource, false, &[(name, &[i32])]);
-        let managed = self.ty(TyKind::Managed(payload));
-        self.ty(TyKind::Desc(payload));
-        (id, payload, managed)
+        let vec_i32 = self.ty(TyKind::Opaque(OpaqueTy::Vec { element: i32 }));
+        let (id, owned) = self.adt(name, AdtKind::Record, false, &[(name, &[vec_i32])]);
+        (id, owned, owned)
     }
 
     pub fn field(&self, adt: AdtId, variant: u32, index: u32) -> FieldRef {

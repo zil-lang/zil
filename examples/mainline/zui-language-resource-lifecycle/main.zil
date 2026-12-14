@@ -9,7 +9,7 @@ fn route(event: i32) -> i32 {
             let cursor = model.cursor(event)
             let value = adapter.read(cursor^)
             let first = payload.read()
-            let last = (give payload).take()
+            let last = (payload).take()
             return first + value + last
         }
         return inner()
@@ -18,14 +18,14 @@ fn route(event: i32) -> i32 {
 }
 
 fn main() -> i32 {
-    let output = bytes_new()
-    if !bytes_reserve(output, 1024) { return 1 }
+    let output = Vec.new()
+    if !output.reserve(1024) { return 1 }
     for event in 0..1024 {
         let result = route(event)
         if result != event * 3 { return 2 }
-        if !bytes_push(output, u8(result % 256)) { return 3 }
+        if !output.push(u8(result % 256)) { return 3 }
     }
-    let view = bytes_view(output)
+    let view = output.as_slice()
     if view.len() != 1024 { return 4 }
     for i in 0..view.len() {
         if view[i] != u8((i * 3) % 256) { return 5 }

@@ -8,8 +8,8 @@ fn main() -> i32!void {
     if count < 0 || count > 9 { return () }
     let value = storage.empty()
     work.fill(value, count)
-    if store_len(value) != i64(count) { return () }
-    let moved = storage.relay(give value)
+    if value.len() != i64(count) { return () }
+    let moved = storage.relay(value)
     let sum = work.drain(moved)!
     return sum - (count * 65 + count * (count - 1) / 2)
 }

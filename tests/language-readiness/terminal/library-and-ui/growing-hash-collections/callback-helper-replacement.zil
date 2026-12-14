@@ -1,5 +1,5 @@
-resource Token { n:i64 }
-package Holder { manages marker:Token }
+struct Token { n:i64 }
+struct Holder { marker:Token }
 fn replace(holder:Holder~) { holder.marker=Token{n:22} }
 fn invoke<F:FnMut()->void>(action:F~) { action() }
 fn forward<F:FnMut()->void>(action:F~) { invoke(action) }

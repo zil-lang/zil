@@ -1,19 +1,19 @@
 extern "C" fn putchar(c:i32)->i32;
-resource Mark{code:i32}
-impl Drop for Mark{fn drop(self:Self){unsafe{putchar(.code)}}}
-package Child<@a>{manages bytes:ByteBuffer;manages mark:Mark;pointer:i32~a}
-package Outer<@a>{child:Child<@a>}
+struct Mark{code:i32}
+impl Drop for Mark{fn drop(self~) {unsafe{putchar(self.code)}}}
+struct Child<@a>{bytes:Vec<u8>;mark:Mark;pointer:i32~a}
+struct Outer<@a>{child:Child<@a>}
 fn make<@a>(pointer:i32~a)->Outer<@a>{
-    var bytes=bytes_new()
-    bytes_reserve(bytes,1)
-    bytes_push(bytes,65u8)
-    return Outer::<@a>{child:Child::<@a>{bytes:give bytes,mark:Mark{code:77},pointer:pointer}}
+    var bytes=Vec.new()
+    bytes.reserve(1)
+    bytes.push(65u8)
+    return Outer::<@a>{child:Child::<@a>{bytes:bytes,mark:Mark{code:77},pointer:pointer}}
 }
 fn main()->i32{
     var value=1
     if true{
         var outer=make(value~)
-        var child=give outer.child
+        var child=outer.child
         outer.child=child
     }
     return 0

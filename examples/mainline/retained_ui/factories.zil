@@ -1,9 +1,9 @@
 import io
 import events
 
-resource Token { code: i32; count: i32 }
-impl Drop for Token { fn drop(self: Self) { io.emit(.code) } }
-fn consume(give token: Token) -> i32 { return token.count }
+struct Token { code: i32; count: i32 }
+impl Drop for Token { fn drop(self~) { io.emit(self.code) } }
+fn consume(token: Token) -> i32 { return token.count }
 
 pub fn reader(seed: i32) -> impl Fn() -> i32 {
     let token = Token { code: 66, count: seed }
@@ -20,7 +20,7 @@ pub fn counter(seed: i32) -> impl FnMut(i32) -> i32 {
 pub fn once(seed: i32) -> impl FnOnce() -> i32 {
     let first = Token { code: 67, count: seed }
     let second = Token { code: 68, count: 0 }
-    return move () => { let result = consume(give first); return result + second.count }
+    return move () => { let result = consume(first); return result + second.count }
 }
 
 pub fn fallible(stop: i32) -> impl FnMut() -> i32!events.Fault {

@@ -95,7 +95,6 @@ fn conflicts(access: PlaceAccess, kind: LoanKind) -> bool {
         PlaceAccess::Copy
         | PlaceAccess::InspectLen
         | PlaceAccess::Borrow(Mutability::Shared)
-        | PlaceAccess::Describe
         | PlaceAccess::CallClosure(zil_ir::body::ClosureCallMode::Shared) => {
             kind == LoanKind::Exclusive
         }
@@ -119,7 +118,6 @@ fn flows_value(role: OperandRole, access: PlaceAccess) -> bool {
         PlaceAccess::Init
         | PlaceAccess::Borrow(_)
         | PlaceAccess::AddrOf { .. }
-        | PlaceAccess::Describe
         | PlaceAccess::Drop
         | PlaceAccess::ReplaceInstance
         | PlaceAccess::InspectTag
@@ -228,9 +226,7 @@ impl Kernel<'_> {
             Projection::Field(fr) => {
                 let adt = self.tys.get_adt(fr.adt)?;
                 match adt.kind {
-                    zil_ir::body::AdtKind::Record
-                    | zil_ir::body::AdtKind::Package
-                    | zil_ir::body::AdtKind::Resource => Some(fr.field.index()),
+                    zil_ir::body::AdtKind::Record => Some(fr.field.index()),
                     zil_ir::body::AdtKind::Enum => None,
                 }
             }
@@ -477,9 +473,7 @@ impl Kernel<'_> {
         match kind {
             InstructionKind::Assign { dest, value } => {
                 let loans = match value {
-                    Rvalue::Ref { place, .. }
-                    | Rvalue::SliceRef { place, .. }
-                    | Rvalue::Describe { place } => {
+                    Rvalue::Ref { place, .. } | Rvalue::SliceRef { place, .. } => {
                         let mut b = self.empty_loans();
                         if let Some(id) = self.loans.created_at(at) {
                             b.insert(id);
@@ -523,9 +517,7 @@ impl Kernel<'_> {
                                 | zil_ir::body::AggregateKind::Tuple => true,
                                 zil_ir::body::AggregateKind::Adt { adt, .. } => {
                                     self.tys.get_adt(*adt).is_some_and(|def| match def.kind {
-                                        zil_ir::body::AdtKind::Record
-                                        | zil_ir::body::AdtKind::Package
-                                        | zil_ir::body::AdtKind::Resource => true,
+                                        zil_ir::body::AdtKind::Record => true,
                                         zil_ir::body::AdtKind::Enum => false,
                                     })
                                 }
@@ -570,7 +562,6 @@ impl Kernel<'_> {
                         | Rvalue::AddrOf { .. }
                         | Rvalue::PtrCast { .. }
                         | Rvalue::PtrAdd { .. }
-                        | Rvalue::Describe { .. }
                         | Rvalue::Unary { .. }
                         | Rvalue::Binary { .. }
                         | Rvalue::Convert { .. }
@@ -775,7 +766,7 @@ impl Kernel<'_> {
         &self,
         state: &State,
         term: &Terminator,
-        at: OpLocation,
+        _at: OpLocation,
     ) -> TermFlows {
         let accesses = term.accesses();
         let loans = self.operand_loans(
@@ -937,8 +928,8 @@ impl Kernel<'_> {
                     let ty = t.ty();
                     if let zil_ir::body::TyKind::Closure { def, .. } = self.tys.kind(ty) {
                         Some(*def)
-                    } else if let zil_ir::body::TyKind::Managed(inner)
-                    | zil_ir::body::TyKind::Ref { pointee: inner, .. } = self.tys.kind(ty)
+                    } else if let zil_ir::body::TyKind::Ref { pointee: inner, .. } =
+                        self.tys.kind(ty)
                     {
                         if let zil_ir::body::TyKind::Closure { def, .. } = self.tys.kind(*inner) {
                             Some(*def)
@@ -1004,20 +995,6 @@ impl Kernel<'_> {
                 }
             }
             Terminator::Call {
-                callee:
-                    zil_ir::body::Callee::Intrinsic(
-                        zil_ir::body::IntrinsicOp::StoreBorrow { .. }
-                        | zil_ir::body::IntrinsicOp::StoreSliceBorrow { .. },
-                    ),
-                ..
-            } => {
-                let mut rl = loans.clone();
-                if let Some(id) = self.loans.created_at(at) {
-                    rl.insert(id);
-                }
-                (rl, None)
-            }
-            Terminator::Call {
                 callee: zil_ir::body::Callee::DynSlot { slot, .. },
                 dest,
                 ..
@@ -1032,7 +1009,7 @@ impl Kernel<'_> {
                     && let Some(zil_ir::body::TyKind::Ref { pointee, .. }) =
                         self.tys.get(recv_t.ty())
                     && let Some((dyn_id, pointee_named_only)) = match self.tys.get(*pointee) {
-                        Some(zil_ir::body::TyKind::OwnedDyn {
+                        Some(zil_ir::body::TyKind::BoxDyn {
                             def,
                             regions,
                             context,
@@ -1068,7 +1045,7 @@ impl Kernel<'_> {
                     // The slot returns borrows tied strictly to trait lifetime
                     // parameters (independently verified against every DynImpl),
                     // never to `&self`. Unwrap the direct receiver borrow so the
-                    // `OwnedDyn` / `&dyn` handle's own local borrow is released
+                    // `Box<dyn>` / `dyn^` handle's own local borrow is released
                     // while all external/context loans remain tracked.
                     if let PlaceRoot::Local(rl) = recv_access.place.root {
                         for id in state.carries.of(rl).iter() {
@@ -1079,8 +1056,8 @@ impl Kernel<'_> {
                                     out.insert(EXTERNAL);
                                 }
                             } else if id == EXTERNAL && pointee_named_only {
-                                // Outer `&` invocation borrow on a parameter
-                                // `&OwnedDyn<..., Context<'a>>` / `&dyn Trait<'a>`
+                                // Outer `^` invocation borrow on a parameter
+                                // `Box<dyn ..., Context<@a>>^` / `dyn Trait<@a>^`
                                 // does not flow into a Fixed trait-lifetime return.
                             } else {
                                 out.insert(id);
@@ -1208,8 +1185,7 @@ impl Kernel<'_> {
             Terminator::Call {
                 callee:
                     zil_ir::body::Callee::Intrinsic(
-                        zil_ir::body::IntrinsicOp::StorePop
-                        | zil_ir::body::IntrinsicOp::PoolRemove
+                        zil_ir::body::IntrinsicOp::PoolRemove
                         | zil_ir::body::IntrinsicOp::VecPop
                         | zil_ir::body::IntrinsicOp::CellGet
                         | zil_ir::body::IntrinsicOp::CellReplace,
@@ -1256,14 +1232,7 @@ impl Kernel<'_> {
             Terminator::Call {
                 callee:
                     zil_ir::body::Callee::Intrinsic(
-                        zil_ir::body::IntrinsicOp::StoreReserve
-                        | zil_ir::body::IntrinsicOp::StorePush
-                        | zil_ir::body::IntrinsicOp::StorePop
-                        | zil_ir::body::IntrinsicOp::StoreLen
-                        | zil_ir::body::IntrinsicOp::StoreCapacity
-                        | zil_ir::body::IntrinsicOp::StoreBorrow { .. }
-                        | zil_ir::body::IntrinsicOp::StoreSliceBorrow { .. }
-                        | zil_ir::body::IntrinsicOp::ScopeArenaNew { .. }
+                        zil_ir::body::IntrinsicOp::ScopeArenaNew { .. }
                         | zil_ir::body::IntrinsicOp::ScopeArenaReset
                         | zil_ir::body::IntrinsicOp::ScopePlace { .. }
                         | zil_ir::body::IntrinsicOp::ScopeTryPlace { .. }
@@ -1383,9 +1352,8 @@ impl Kernel<'_> {
             }
             Terminator::Call { callee, .. } => {
                 // Region-contract invariance check: if a direct callee binds
-                // multiple Task<_, &'r mut _> parameters to the same region
-                // parameter `r`, their carried local loan sets cannot be
-                // disjoint (they belong to distinct local borrow classes).
+                // multiple invariant parameters to the same region parameter `r`,
+                // their carried local loan sets cannot be disjoint.
                 if let zil_ir::body::Callee::Direct(f) = callee
                     && let Some(sig) = self.sigs.functions.get(f.index())
                     && sig.region_params > 0
@@ -1397,16 +1365,13 @@ impl Kernel<'_> {
                                 return false;
                             }
                             let inner = match self.tys.get(*pt) {
-                                Some(
-                                    zil_ir::body::TyKind::Managed(t)
-                                    | zil_ir::body::TyKind::Ref { pointee: t, .. },
-                                ) => *t,
+                                Some(zil_ir::body::TyKind::Ref { pointee: t, .. }) => *t,
                                 _ => *pt,
                             };
                             matches!(
                                 self.tys.get(inner),
                                 Some(
-                                    zil_ir::body::TyKind::OwnedDyn {
+                                    zil_ir::body::TyKind::BoxDyn {
                                         context: Some(_),
                                         ..
                                     } | zil_ir::body::TyKind::Closure { .. }
@@ -1690,9 +1655,7 @@ impl Kernel<'_> {
             let ty = t.ty();
             if let zil_ir::body::TyKind::Closure { def, args } = self.tys.kind(ty) {
                 Some((*def, *args))
-            } else if let zil_ir::body::TyKind::Managed(inner)
-            | zil_ir::body::TyKind::Ref { pointee: inner, .. } = self.tys.kind(ty)
-            {
+            } else if let zil_ir::body::TyKind::Ref { pointee: inner, .. } = self.tys.kind(ty) {
                 if let zil_ir::body::TyKind::Closure { def, args } = self.tys.kind(*inner) {
                     Some((*def, *args))
                 } else {
@@ -1804,89 +1767,9 @@ impl Kernel<'_> {
         Ok(())
     }
 
-    /// Rejects `StoreBorrow` (`store_at` / `store_at_mut`) when an overlapping
-    /// live shared/exclusive loan on the same store conflicts with the requested
-    /// borrow mutability.
-    pub(crate) fn check_store_borrow_conflict(
-        &self,
-        state: &State,
-        term: &Terminator,
-        at: OpLocation,
-    ) -> Result<(), ViolationKind> {
-        let Terminator::Call {
-            callee:
-                zil_ir::body::Callee::Intrinsic(
-                    zil_ir::body::IntrinsicOp::StoreBorrow { mutability }
-                    | zil_ir::body::IntrinsicOp::StoreSliceBorrow { mutability },
-                ),
-            ..
-        } = term
-        else {
-            return Ok(());
-        };
-        let Some(new_id) = self.loans.created_at(at) else {
-            return Ok(());
-        };
-        let Some(new_loan) = self.loans.get(new_id) else {
-            return Ok(());
-        };
-        if state.carries.is_empty() {
-            return Ok(());
-        }
-        for id in state.carries.all().iter() {
-            let Some(loan) = self.loans.get(id) else {
-                continue;
-            };
-            if loan.kind == LoanKind::Desc {
-                continue;
-            }
-            if loan.place.root != new_loan.place.root {
-                if loan.is_store_borrow {
-                    if new_loan.proven_unique_owner && loan.proven_unique_owner {
-                        continue;
-                    }
-                } else {
-                    let cx = self.body.cx(self.tys);
-                    let loan_holds_store = type_place(&loan.place, &cx).map_or(true, |t| {
-                        crate::ty_holds_store_or_bytes_desc(self.tys, t.ty())
-                    });
-                    if !loan_holds_store
-                        || (new_loan.proven_unique_owner && loan.proven_unique_owner)
-                    {
-                        continue;
-                    }
-                }
-            } else if let Some(fields) = &loan.field_mask {
-                for (fref, fkind) in fields {
-                    let fp = loan.place.clone().field(*fref);
-                    if !places_disjoint_in_state(state, &new_loan.place, &fp)
-                        && conflicts(PlaceAccess::Borrow(*mutability), *fkind)
-                    {
-                        return Err(ViolationKind::LoanConflict {
-                            place: new_loan.place.clone(),
-                            loan: loan.origin,
-                        });
-                    }
-                }
-                continue;
-            } else if places_disjoint_in_state(state, &new_loan.place, &loan.place) {
-                continue;
-            }
-            if conflicts(PlaceAccess::Borrow(*mutability), loan.kind) {
-                return Err(ViolationKind::LoanConflict {
-                    place: new_loan.place.clone(),
-                    loan: loan.origin,
-                });
-            }
-        }
-        Ok(())
-    }
-
-    /// Rejects any call that may structurally mutate a `Store` or `ByteBuffer`
-    /// (`store_reserve`/`store_push`/`store_pop`/`bytes_reserve`/`bytes_push`/
-    /// `bytes_truncate`, directly or transitively through helpers, closures, or
-    /// `go`/`select` closures) while a reference borrowing from overlapping
-    /// storage is live or passed concurrently into the same call.
+    /// Rejects any call that may structurally mutate a `Vec`, `Pool`, or `ScopeArena`
+    /// while a reference borrowing from overlapping storage is live or passed
+    /// concurrently into the same call.
     pub(crate) fn check_store_mutation_conflict(
         &self,
         state: &State,
@@ -1970,7 +1853,7 @@ impl Kernel<'_> {
                 for (ai, arg) in args.iter().enumerate() {
                     if let Operand::Copy(p) | Operand::Move(p) = arg
                         && type_place(p, &cx).map_or(true, |t| {
-                            crate::ty_holds_store_or_bytes_desc(self.tys, t.ty())
+                            crate::ty_holds_mut_container_ref(self.tys, t.ty())
                         })
                     {
                         if ai < 64 {

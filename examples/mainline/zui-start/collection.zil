@@ -1,19 +1,19 @@
-pub fn seed<T:StoreElement>(value:T)->Store<T> contract{result(create)}{
-    let items:Store<T>=store_new()
-    if !store_reserve(items,3){return give items}
-    store_push(items,value)
-    return give items
+pub fn seed<T>(value:T)->Vec<T>{
+    let items:Vec<T>=Vec.new()
+    if !items.reserve(3){return items}
+    items.push(value)
+    return items
 }
-pub fn push<T:StoreElement>(items:Store<T>,value:T)->void!T{return store_push(items,value)}
-pub fn pop<T:StoreElement>(items:Store<T>)->T!void{return store_pop(items)}
-pub fn release<T:StoreElement>(value:T){}
-pub fn erase<T:StoreElement>(items:Store<T>,at:i64)->i32!void{
-    let count=store_len(items)
+pub fn push<T>(items:Vec<T>,value:T)->void!T{return items.push(value)}
+pub fn pop<T>(items:Vec<T>)->T!void{return items.pop()}
+pub fn release<T>(value:T){}
+pub fn erase<T>(items:Vec<T>,at:i64)->i32!void{
+    let count=items.len()
     if at<0||at>=count{return 9}
-    let suffix:Store<T>=store_new()
-    if !store_reserve(suffix,count){return 1}
-    while store_len(items)>at+1{let value=store_pop(items)!;store_push(suffix,value)}
-    release(store_pop(items)!)
-    while store_len(suffix)>0{let value=store_pop(suffix)!;store_push(items,value)}
+    let suffix:Vec<T>=Vec.new()
+    if !suffix.reserve(count){return 1}
+    while items.len()>at+1{let value=items.pop()!;suffix.push(value)}
+    release(items.pop()!)
+    while suffix.len()>0{let value=suffix.pop()!;items.push(value)}
     return 0
 }

@@ -3,7 +3,7 @@
 // -5 cancel/discard; -6 closed flag. Close drains, cancel releases immediately.
 // Post failures: -1 closed, -2 maximum reached, -3 invalid/failed initialization,
 // -5 invalid command, -6 growth allocation failed. Receive empty is -4.
-package Queue {manages data:ByteBuffer; head:i64; count:i64; closed:bool; ready:bool}
+struct Queue {data:Vec<u8>; head:i64; count:i64; closed:bool; ready:bool}
 
 fn reverse(data:[u8]~,start:i64,end:i64) {
     var left=start
@@ -23,64 +23,64 @@ fn rotate(data:[u8]~,head:i64) {
     reverse(data,head,length)
     reverse(data,0,length)
 }
-fn set(data:ByteBuffer,index:i64,value:u8) {
-    let view=bytes_view_mut(data)
+fn set(data:Vec<u8>,index:i64,value:u8) {
+    let view=data.as_mut_slice()
     view[index]=value
 }
 // No content/length mutation until reserve has succeeded. Existing bytes are
 // rotated in place; clipped final growth does not require a second allocation.
-fn grow(data:ByteBuffer,head:i64,next:i64)->bool {
-    let old=bytes_len(data)
+fn grow(data:Vec<u8>,head:i64,next:i64)->bool {
+    let old=data.len()
     if head<0 || head>old || next<=old {return false}
-    if !bytes_reserve(data,next) {return false}
-    rotate(bytes_view_mut(data),head)
+    if !data.reserve(next) {return false}
+    rotate(data.as_mut_slice(),head)
     var at=old
-    while at<next {bytes_push(data,0u8);at+=1}
+    while at<next {data.push(0u8);at+=1}
     return true
 }
 pub fn make(initial:i64,maximum:i64)->impl FnMut(i32)->i64 {
-    let data=bytes_new()
+    let data=Vec.new()
     let valid=initial>=0 && maximum>0 && initial<=maximum
-    let ready=valid && bytes_reserve(data,initial)
+    let ready=valid && data.reserve(initial)
     if ready {
         var at:i64=0
-        while at<initial {bytes_push(data,0u8);at+=1}
+        while at<initial {data.push(0u8);at+=1}
     }
-    var state=Queue{data:give data,head:0,count:0,closed:false,ready:ready}
+    var state=Queue{data:data,head:0,count:0,closed:false,ready:ready}
     return move(command:i32)->i64=>{
         if !state.ready {return -3}
         if command == -3 {return state.count}
-        if command == -4 {return bytes_capacity(state.data)}
+        if command == -4 {return state.data.capacity()}
         if command == -6 {if state.closed {return 1};return 0}
         if command == -5 {
             let discarded=state.count
             state.closed=true
-            state.data=bytes_new()
+            state.data=Vec.new()
             state.count=0
             state.head=0
             return discarded
         }
         if command == -2 {
             state.closed=true
-            if state.count==0 {state.data=bytes_new();state.head=0}
+            if state.count==0 {state.data=Vec.new();state.head=0}
             return state.count
         }
         if command == -1 {
             if state.count==0 {return -4}
-            let value=bytes_view(state.data)[state.head]
-            let capacity=bytes_len(state.data)
+            let value=state.data.as_slice()[state.head]
+            let capacity=state.data.len()
             state.head=(state.head+1)%capacity
             state.count-=1
             if state.count==0 {
                 state.head=0
-                if state.closed {state.data=bytes_new()}
+                if state.closed {state.data=Vec.new()}
             }
             return i64(value)
         }
         if command<0 || command>255 {return -5}
         if state.closed {return -1}
         if state.count>=maximum {return -2}
-        var capacity=bytes_len(state.data)
+        var capacity=state.data.len()
         if state.count==capacity {
             var next:i64=1
             if capacity>0 {

@@ -1,11 +1,11 @@
 import state
 
 fn direct() -> impl FnMut(u8) -> i64 {
-    let data = bytes_new()
-    bytes_reserve(data, 8)
+    let data = Vec.new()
+    data.reserve(8)
     return move(value) => {
-        bytes_push(data, value)
-        let values = bytes_view(data)
+        data.push(value)
+        let values = data.as_slice()
         return i64(values[0]) + values.len()
     }
 }

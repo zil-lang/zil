@@ -24,7 +24,7 @@ impl Scorer for Counter {
     }
 }
 
-fn eval_dyn(item: OwnedDyn<dyn Scorer>^) -> i32 {
+fn eval_dyn(item: Box<dyn Scorer>^) -> i32 {
     return item.score()
 }
 
@@ -32,12 +32,12 @@ fn identity<T>(x: T) -> T {
     return x
 }
 
-resource Token {
+struct Token {
     id: i32;
 }
 
 impl Drop for Token {
-    fn drop(self: Self) {
+    fn drop(self~) {
         let _ = self.id
     }
 }
@@ -56,25 +56,25 @@ fn maybe_compute(fail: bool) -> i32!ErrKind {
 
 fn main() -> i32 {
     var s: i32 = 0
-    match owned_dyn::<dyn Scorer>(Counter { base: 7 }) {
+    match box_new::<dyn Scorer>(Counter { base: 7 }) {
         .ok(obj) => { s = eval_dyn(obj^) }
         .err(_) => { s = 0 }
     }
     let three: i32 = 3
     let id_val = identity(three)
 
-    let buf = bytes_new()
-    bytes_reserve(buf, 8)
-    bytes_push(buf, u8(4))
-    bytes_push(buf, u8(6))
-    let view = bytes_view(buf)
+    var buf: Vec<u8> = Vec.new()
+    let _ = buf.reserve(8)
+    buf.push(u8(4))
+    buf.push(u8(6))
+    let view = buf.as_slice()
     let bsum = i32(view[0]) + i32(view[1])
 
-    let st = store_new()
-    store_reserve(st, 4)
-    store_push(st, Token { id: 1 })
-    store_push(st, Token { id: 2 })
-    let slen = i32(store_len(st))
+    var st: Vec<Token> = Vec.new()
+    let _ = st.reserve(4)
+    st.push(Token { id: 1 })
+    st.push(Token { id: 2 })
+    let slen = i32(st.len())
 
     let add_one = (n: i32) -> i32 => { return n + 1 }
     var ok_val: i32 = 0
@@ -117,16 +117,16 @@ impl Value for Boxed {
     }
 }
 
-fn read_dyn(v: OwnedDyn<dyn Value>^) -> i32 {
+fn read_dyn(v: Box<dyn Value>^) -> i32 {
     return v.value()
 }
 
-resource DropTag {
+struct DropTag {
     tag: i32;
 }
 
 impl Drop for DropTag {
-    fn drop(self: Self) {
+    fn drop(self~) {
         unsafe { win64_obs_drop(self.tag) }
     }
 }
@@ -145,23 +145,23 @@ fn scoped_cleanup(should_fail: bool) -> i32!Fail {
 
 fn main() -> i32 {
     var d: i32 = 0
-    match owned_dyn::<dyn Value>(Boxed { n: 10 }) {
+    match box_new::<dyn Value>(Boxed { n: 10 }) {
         .ok(obj) => { d = read_dyn(obj^) }
         .err(_) => { d = 0 }
     }
 
-    let buf = bytes_new()
-    bytes_reserve(buf, 4)
-    bytes_push(buf, u8(3))
-    bytes_push(buf, u8(4))
-    let view = bytes_view(buf)
+    var buf: Vec<u8> = Vec.new()
+    let _ = buf.reserve(4)
+    buf.push(u8(3))
+    buf.push(u8(4))
+    let view = buf.as_slice()
     let bsum = i32(view[0]) + i32(view[1])
 
-    let st = store_new()
-    store_reserve(st, 4)
-    store_push(st, DropTag { tag: 2 })
-    store_push(st, DropTag { tag: 3 })
-    store_pop(st)
+    var st: Vec<DropTag> = Vec.new()
+    let _ = st.reserve(4)
+    st.push(DropTag { tag: 2 })
+    st.push(DropTag { tag: 3 })
+    st.pop()
 
     var r1: i32 = 0
     match scoped_cleanup(true) {
@@ -236,7 +236,7 @@ fn win64_ir_targets_msvc_and_omits_posix_symbols() {
 fn win64_concurrency_and_tasks_emit_win32_runtime_without_posix() {
     let concurrency_src = r#"
 fn worker(m: Mutex<i32>) -> i32 {
-    var g = mutex_lock(m)
+    var g = mutex_lock(m^)
     let p = mutex_value(g~)
     p.* = p.* + 3
     return p.*
@@ -306,12 +306,12 @@ fn main() -> i32 {
 #[test]
 fn win64_safety_negative_rejected_before_codegen() {
     let use_after_move = r#"
-resource Handle {
+struct Handle {
     fd: i32;
 }
 
 impl Drop for Handle {
-    fn drop(self: Self) {
+    fn drop(self~) {
         let _ = self.fd
     }
 }
@@ -322,8 +322,8 @@ fn consume(h: Handle) -> i32 {
 
 fn main() -> i32 {
     let h = Handle { fd: 9 }
-    let a = consume(give h)
-    let b = consume(give h)
+    let a = consume(h)
+    let b = consume(h)
     return a + b
 }
 "#;

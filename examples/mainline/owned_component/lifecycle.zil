@@ -1,8 +1,8 @@
 import io
 import events
-resource Token { code: i32 }
-impl Drop for Token { fn drop(self: Self) { io.emit(.code) } }
-package Group { manages first: Token; manages second: Token; manages third: Token; count: i32 = 0 }
+struct Token { code: i32 }
+impl Drop for Token { fn drop(self~) { io.emit(self.code) } }
+struct Group { first: Token; second: Token; third: Token; count: i32 = 0 }
 fn make() -> Group { return Group { first: Token { code: 65 }, second: Token { code: 66 }, third: Token { code: 67 } } }
 fn reader(group: Group) -> impl Fn() -> i32 { return move () => group.first.code + group.count }
 fn updater() -> impl FnMut(i32) -> i32!events.Fault {
@@ -12,7 +12,7 @@ fn updater() -> impl FnMut(i32) -> i32!events.Fault {
         if stage == 3 { group.first = Token { code: 68 } }
         if stage == 4 { let whole = group; group = whole }
         if stage == 7 {
-            for i in 0..3 { let old = give group.first; group.first = Token { code: old.code + 1 } }
+            for i in 0..3 { let old = group.first; group.first = Token { code: old.code + 1 } }
         }
         return group.first.code
     }
@@ -23,7 +23,7 @@ fn partial() -> impl FnOnce() -> i32 {
     let after = Token { code: 89 }
     return move () => {
         let n = before.code - 88
-        let removed = give group.second
+        let removed = group.second
         return n + removed.code - 66 + after.code - 89
     }
 }
@@ -40,7 +40,7 @@ fn whole() -> impl FnOnce() -> i32 {
 fn fallible() -> impl FnOnce() -> i32!events.Fault {
     let group = make()
     return move () => {
-        let removed = give group.second
+        let removed = group.second
         return removed.code + events.prepare(0, 0)!
     }
 }

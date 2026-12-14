@@ -338,12 +338,12 @@ fn owned_option_session_fixture_is_admitted_end_to_end() {
 #[test]
 fn conditional_give_uses_drop_flag_and_is_admitted() {
     admit(
-        "resource Mark { code: i32 }\n\
-         impl Drop for Mark { fn drop(self: Self) {} }\n\
-         fn consume(give m: Mark) {}\n\
+        "struct Mark { code: i32 }\n\
+         impl Drop for Mark { fn drop(self~) {} }\n\
+         fn consume(m: Mark) {}\n\
          fn f(c: bool) {\n\
              let m = Mark { code: 1 }\n\
-             if c { consume(give m) }\n\
+             if c { consume(m) }\n\
          }",
     );
 }
@@ -351,10 +351,11 @@ fn conditional_give_uses_drop_flag_and_is_admitted() {
 #[test]
 fn conditional_give_of_parameter_is_admitted() {
     admit(
-        "resource Mark { code: i32 }\n\
-         fn consume(give m: Mark) {}\n\
-         fn f(give m: Mark, c: bool) {\n\
-             if c { consume(give m) }\n\
+        "struct Mark { code: i32 }\n\
+         impl Drop for Mark { fn drop(self~) {} }\n\
+         fn consume(m: Mark) {}\n\
+         fn f(m: Mark, c: bool) {\n\
+             if c { consume(m) }\n\
          }",
     );
 }
@@ -362,12 +363,13 @@ fn conditional_give_of_parameter_is_admitted() {
 #[test]
 fn using_a_resource_after_give_is_unsafe() {
     unsafe_program(
-        "resource Mark { code: i32 }\n\
-         fn consume(give m: Mark) {}\n\
+        "struct Mark { code: i32 }\n\
+         impl Drop for Mark { fn drop(self~) {} }\n\
+         fn consume(m: Mark) {}\n\
          fn f() {\n\
              let m = Mark { code: 1 }\n\
-             consume(give m)\n\
-             consume(give m)\n\
+             consume(m)\n\
+             consume(m)\n\
          }",
         "UseOfUninit",
     );
@@ -375,11 +377,12 @@ fn using_a_resource_after_give_is_unsafe() {
 
 #[test]
 fn giving_a_descriptor_is_rejected() {
-    reject(
-        "resource Mark { code: i32 }\n\
-         fn consume(give m: Mark) {}\n\
-         fn f(m: Mark) { consume(give m) }",
-        "E-GIVE-DESCRIPTOR",
+    unsafe_program(
+        "struct Mark { code: i32 }\n\
+         impl Drop for Mark { fn drop(self~) {} }\n\
+         fn consume(m: Mark) {}\n\
+         fn f(m: Mark^) { consume(m.*) }",
+        "MoveFromBorrowed",
     );
 }
 
@@ -395,9 +398,9 @@ fn extern_c_without_unsafe_is_rejected() {
 #[test]
 fn duplicate_impl_drop_is_rejected() {
     reject(
-        "resource Mark { code: i32 }\n\
-         impl Drop for Mark { fn drop(self: Self) {} }\n\
-         impl Drop for Mark { fn drop(self: Self) {} }",
+        "struct Mark { code: i32 }\n\
+         impl Drop for Mark { fn drop(self~) {} }\n\
+         impl Drop for Mark { fn drop(self~) {} }",
         "E-DROP-DUPLICATE",
     );
 }
@@ -780,7 +783,6 @@ fn fn_mut_closure_mutating_captured_local_executes_in_interp() {
 fn full_mainline_draft_foundations_example_is_admitted_end_to_end() {
     let lowered = zil_typeck::lower_sources(
         &[
-            ("std.store", include_str!("../../../lib/std/store.zil")),
             (
                 "api",
                 include_str!("../../../examples/mainline/draft_foundations/api.zil"),
@@ -873,7 +875,7 @@ fn full_mainline_generic_callbacks_example_is_admitted_end_to_end() {
     );
 }
 
-// ---- state-replacement (generic packages, partial move + refill, ? unwind) -
+// ---- state-replacement (generic structs, partial move + refill, ! unwind) --
 
 #[test]
 fn full_mainline_state_replacement_example_is_admitted_end_to_end() {
@@ -906,7 +908,7 @@ fn full_mainline_state_replacement_example_is_admitted_end_to_end() {
     assert_eq!(format!("{:?}", verdict(lowered.module)), "Accepted");
 }
 
-// ---- buffered-io (extern noescape, StaticUtf, Option<T>, partial move drop) -
+// ---- buffered-io (extern raw ptr, StaticUtf, Option<T>, partial move drop) -
 
 #[test]
 fn buffered_io_short_io_fixture_is_admitted_end_to_end() {
@@ -928,81 +930,42 @@ fn buffered_io_short_io_fixture_is_admitted_end_to_end() {
     assert_eq!(format!("{:?}", verdict(lowered.module)), "Accepted");
 }
 
-// ---- original-obligations: missing SyncDrop negative tests -----------------
+// ---- generic ?Linear cleanup negative tests (spec/scope.md §5.2) -----------
 
 #[test]
-fn state_replacement_missing_sync_drop_main_is_rejected() {
-    let err = zil_typeck::lower_sources(
-        &[
-            (
-                "portable",
-                include_str!(
-                    "../../../tests/language-readiness/original-obligations/state-replacement-missing-sync-drop/portable.zil"
-                ),
-            ),
-            (
-                "store_helpers",
-                include_str!(
-                    "../../../tests/language-readiness/original-obligations/state-replacement-missing-sync-drop/store_helpers.zil"
-                ),
-            ),
-            (
-                "factory",
-                include_str!(
-                    "../../../tests/language-readiness/original-obligations/state-replacement-missing-sync-drop/factory.zil"
-                ),
-            ),
-            (
-                "state",
-                include_str!(
-                    "../../../tests/language-readiness/original-obligations/state-replacement-missing-sync-drop/state.zil"
-                ),
-            ),
-            (
-                "main",
-                include_str!(
-                    "../../../tests/language-readiness/original-obligations/state-replacement-missing-sync-drop/main.zil"
-                ),
-            ),
-        ],
-        None,
-    )
-    .expect_err("missing SyncDrop on generic overwrite must be rejected");
-    assert!(
-        err.iter().any(|d| d.code == "E-GENERIC-ARGUMENT"),
-        "expected E-GENERIC-ARGUMENT, got {err:?}"
+fn generic_maybe_linear_overwrite_is_rejected() {
+    unsafe_program(
+        "struct Lin { id: i32 }\n\
+         impl Linear for Lin { fn abandon(self) {} }\n\
+         struct Boxed<T: ?Linear> { val: T }\n\
+         fn overwrite<T: ?Linear>(b: Boxed<T>, next: T) -> Boxed<T> {\n\
+             var cur = b\n\
+             cur.val = next\n\
+             return cur\n\
+         }\n\
+         fn consume_lin(x: Lin) { let Lin { id: _ } = x }\n\
+         fn main() -> i32 {\n\
+             let b = overwrite(Boxed { val: Lin { id: 1 } }, Lin { id: 2 })\n\
+             consume_lin(b.val)\n\
+             return 0\n\
+         }",
+        "linear",
     );
 }
 
 #[test]
-fn state_replacement_missing_sync_drop_unused_is_rejected() {
-    let err = zil_typeck::lower_sources(
-        &[
-            (
-                "portable",
-                include_str!(
-                    "../../../tests/language-readiness/original-obligations/state-replacement-missing-sync-drop/portable.zil"
-                ),
-            ),
-            (
-                "state",
-                include_str!(
-                    "../../../tests/language-readiness/original-obligations/state-replacement-missing-sync-drop/state.zil"
-                ),
-            ),
-            (
-                "main",
-                include_str!(
-                    "../../../tests/language-readiness/original-obligations/state-replacement-missing-sync-drop/unused.zil"
-                ),
-            ),
-        ],
-        None,
-    )
-    .expect_err("missing SyncDrop must be rejected even when unused");
-    assert!(
-        err.iter().any(|d| d.code == "E-GENERIC-ARGUMENT"),
-        "expected E-GENERIC-ARGUMENT, got {err:?}"
+fn generic_maybe_linear_implicit_drop_is_rejected() {
+    unsafe_program(
+        "struct Lin { id: i32 }\n\
+         impl Linear for Lin { fn abandon(self) {} }\n\
+         fn discard<T: ?Linear>(x: T) {\n\
+             let _ = x\n\
+         }\n\
+         fn main() -> i32 {\n\
+             discard(Lin { id: 1 })\n\
+             return 0\n\
+         }",
+        "linear",
     );
 }
 
@@ -1012,7 +975,6 @@ fn state_replacement_missing_sync_drop_unused_is_rejected() {
 fn owning_hash_collections_replacement_recovery_is_admitted_end_to_end() {
     let lowered = zil_typeck::lower_sources(
         &[
-            ("std.store", include_str!("../../../lib/std/store.zil")),
             (
                 "std.owning_entries",
                 include_str!("../../../lib/std/owning_entries.zil"),
@@ -1048,7 +1010,6 @@ fn owning_hash_collections_replacement_recovery_is_admitted_end_to_end() {
 fn iterator_adapters_owning_pipeline_is_admitted_end_to_end() {
     let lowered = zil_typeck::lower_sources(
         &[
-            ("std.store", include_str!("../../../lib/std/store.zil")),
             ("std.iter", include_str!("../../../lib/std/iter.zil")),
             (
                 "main",

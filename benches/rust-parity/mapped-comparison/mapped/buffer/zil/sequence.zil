@@ -7,7 +7,7 @@ pub fn tail_mut<T: Copy>(items: [T]~, start: i64) -> [T]~ {
     return items[start..]~
 }
 
-pub fn put<T: SyncDrop>(items: [T]~, index: i64, value: T) {
+pub fn put<T>(items: [T]~, index: i64, value: T) {
     items[index] = value
 }
 

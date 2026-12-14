@@ -1,10 +1,10 @@
-pub fn append(buffer:ByteBuffer,byte:u8)->bool {
-    let length=bytes_len(buffer);
-    let capacity=bytes_capacity(buffer);
+pub fn append(buffer:Vec<u8>,byte:u8)->bool {
+    let length=buffer.len();
+    let capacity=buffer.capacity();
     if length==capacity{
         var next:i64=8;
         if capacity>0{next=capacity*2}
-        if !bytes_reserve(buffer,next){return false}
+        if !buffer.reserve(next){return false}
     }
-    return bytes_push(buffer,byte)
+    return buffer.push(byte)
 }

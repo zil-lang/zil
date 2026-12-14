@@ -81,12 +81,10 @@ pub(super) fn resolve_closure_fn_id(
             | TyKind::ScopePtr { .. }
             | TyKind::RawPtr { .. }
             | TyKind::Adt { .. }
-            | TyKind::Managed(_)
-            | TyKind::Desc(_)
             | TyKind::ErrorUnion { .. }
             | TyKind::FnPtr { .. }
             | TyKind::Dyn { .. }
-            | TyKind::OwnedDyn { .. }
+            | TyKind::BoxDyn { .. }
             | TyKind::Opaque(_)
             | TyKind::Param(_) => return None,
         }

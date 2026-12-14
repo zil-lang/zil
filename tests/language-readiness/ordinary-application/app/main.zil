@@ -9,7 +9,7 @@ impl iter.Predicate<owning_entries.Entry<records.Key,records.Packet>> for Select
     fn keep(self:Self~,value:owning_entries.Entry<records.Key,records.Packet>^)->bool {return value.key.id>=self.minimum}
 }
 impl iter.Mapper<owning_entries.Entry<records.Key,records.Packet>> for Unwrap {
-    type Output:StoreElement=records.Packet;
+    type Output=records.Packet;
     fn map(self:Self~,value:owning_entries.Entry<records.Key,records.Packet>)->records.Packet {return value.value}
 }
 fn make(value:u32^)->impl Fn()->u32 {return move()=>value.*}

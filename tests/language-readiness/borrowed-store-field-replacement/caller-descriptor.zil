@@ -1,17 +1,17 @@
-package Holder<T:StoreElement> { manages items:Store<T> }
-fn refill<T:StoreElement>(holder:Holder<T>~,give next:Store<T>) {
-    holder.items=give next
+struct Holder<T> { items:Vec<T> }
+fn refill<T>(holder:Holder<T>~,next:Vec<T>) {
+    holder.items=next
 }
 fn main()->i32 {
-    let original:Store<i64>=store_new()
-    if !store_reserve(original,1) {return 1}
-    store_push(original,11)
-    var holder=Holder::<i64>{items:give original}
-    let replacement:Store<i64>=store_new()
-    if !store_reserve(replacement,1) {return 2}
-    store_push(replacement,22)
+    let original:Vec<i64>=Vec.new()
+    if !original.reserve(1) {return 1}
+    original.push(11)
+    var holder=Holder::<i64>{items:original}
+    let replacement:Vec<i64>=Vec.new()
+    if !replacement.reserve(1) {return 2}
+    replacement.push(22)
     let old=holder.items
-    if store_len(old)!=1 {return 3}
-    refill(holder~,give replacement)
-    return i32(store_at(holder.items,0).*)-22
+    if old.len()!=1 {return 3}
+    refill(holder~,replacement)
+    return i32(holder.items.at(0).*)-22
 }

@@ -4,10 +4,8 @@ struct Timespec {
     tv_nsec:i64
 }
 
-extern "C" fn clock_gettime(clk_id:i32,tp:Timespec~)->i32
-contract {provides(noescape(tp));effects(ffi);};
-extern "C" fn nanosleep(req:Timespec^,rem:Timespec~)->i32
-contract {provides(noescape(req),noescape(rem));effects(ffi);};
+extern "C" fn clock_gettime(clk_id:i32,tp:Timespec~&)->i32;
+extern "C" fn nanosleep(req:Timespec^&,rem:Timespec~&)->i32;
 
 // Returns monotonic clock nanoseconds via CLOCK_MONOTONIC (1).
 pub fn monotonic_ns()->u64 {

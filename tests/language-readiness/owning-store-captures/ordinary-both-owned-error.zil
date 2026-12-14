@@ -1,21 +1,21 @@
 struct Cell { n:u64; tag:i32 }
-fn make(ok:bool)->Store<Cell>!Store<u64> contract{result(create)} {
+fn make(ok:bool)->Vec<Cell>!Vec<u64> {
     if ok {
-        let records:Store<Cell>=store_new()
-        store_reserve(records,1)
-        store_push(records,Cell{n:18446744073709551610u64,tag:7})
-        return give records
+        let records:Vec<Cell>=Vec.new()
+        records.reserve(1)
+        records.push(Cell{n:18446744073709551610u64,tag:7})
+        return records
     }
-    let numbers:Store<u64>=store_new()
-    store_reserve(numbers,1)
-    store_push(numbers,18446744073709551613u64)
-    return give numbers
+    let numbers:Vec<u64>=Vec.new()
+    numbers.reserve(1)
+    numbers.push(18446744073709551613u64)
+    return numbers
 }
 fn result()->u64 {
     var observed:u64=0u64
     match make(true) {
         .ok(records)=>{
-            let cell=store_at(records,0)
+            let cell=records.at(0)
             if cell.tag!=7 { return 1u64 }
             observed=cell.n
         },
@@ -24,6 +24,6 @@ fn result()->u64 {
     if observed!=18446744073709551610u64 { return 3u64 }
     match make(false) {
         .ok(_)=>{return 4u64},
-        .err(numbers)=>{return store_at(numbers,0).*}
+        .err(numbers)=>{return numbers.at(0).*}
     }
 }

@@ -16,22 +16,14 @@ struct Win32FileAttrData {
     n_file_size_low: u32
 }
 
-extern "C" fn GetFileAttributesW(path: u8^) -> u32
-contract { provides(noescape(path)); effects(ffi); };
-extern "C" fn DeleteFileW(path: u8^) -> i32
-contract { provides(noescape(path)); effects(ffi); };
-extern "C" fn GetFileAttributesExW(path: u8^, info_level: i32, info: Win32FileAttrData~) -> i32
-contract { provides(noescape(path), noescape(info)); effects(ffi); };
-extern "C" fn CreateDirectoryW(path: u8^, security_attrs: c_handle) -> i32
-contract { provides(noescape(path)); effects(ffi); };
-extern "C" fn RemoveDirectoryW(path: u8^) -> i32
-contract { provides(noescape(path)); effects(ffi); };
-extern "C" fn MoveFileExW(from: u8^, to: u8^, flags: u32) -> i32
-contract { provides(noescape(from), noescape(to)); effects(ffi); };
-extern "C" fn FindFirstFileW(pattern: u8^, find_data: u8~) -> i64
-contract { provides(noescape(pattern), noescape(find_data)); effects(ffi); };
-extern "C" fn FindNextFileW(handle: i64, find_data: u8~) -> i32
-contract { provides(noescape(find_data)); effects(ffi); };
+extern "C" fn GetFileAttributesW(path: u8^&) -> u32;
+extern "C" fn DeleteFileW(path: u8^&) -> i32;
+extern "C" fn GetFileAttributesExW(path: u8^&, info_level: i32, info: Win32FileAttrData~&) -> i32;
+extern "C" fn CreateDirectoryW(path: u8^&, security_attrs: c_handle) -> i32;
+extern "C" fn RemoveDirectoryW(path: u8^&) -> i32;
+extern "C" fn MoveFileExW(from: u8^&, to: u8^&, flags: u32) -> i32;
+extern "C" fn FindFirstFileW(pattern: u8^&, find_data: u8~&) -> i64;
+extern "C" fn FindNextFileW(handle: i64, find_data: u8~&) -> i32;
 extern "C" fn FindClose(handle: i64) -> i32;
 extern "C" fn GetLastError() -> u32;
 

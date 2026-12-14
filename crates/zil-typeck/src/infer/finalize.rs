@@ -59,9 +59,7 @@ impl Finalizer<'_, '_> {
             }
             | TyData::RawPtr {
                 pointee: element, ..
-            }
-            | TyData::Managed(element)
-            | TyData::Desc(element) => self.check_adt_linear_args(element, span, depth + 1),
+            } => self.check_adt_linear_args(element, span, depth + 1),
             TyData::ErrorUnion { ok, err } => {
                 self.check_adt_linear_args(ok, span, depth + 1);
                 self.check_adt_linear_args(err, span, depth + 1);
@@ -77,8 +75,7 @@ impl Finalizer<'_, '_> {
                 self.check_adt_linear_args(result, span, depth + 1);
             }
             TyData::Opaque(
-                OpaqueKind::OwnedStore(e)
-                | OpaqueKind::Pool(e)
+                OpaqueKind::Pool(e)
                 | OpaqueKind::Vec(e)
                 | OpaqueKind::Cell(e)
                 | OpaqueKind::Mutex(e)
@@ -94,7 +91,7 @@ impl Finalizer<'_, '_> {
             | TyData::Closure { .. }
             | TyData::ImplCallable { .. }
             | TyData::Dyn { .. }
-            | TyData::OwnedDyn { .. }
+            | TyData::BoxDyn { .. }
             | TyData::Param(_)
             | TyData::SelfParam
             | TyData::Assoc { .. }
@@ -146,72 +143,6 @@ impl Finalizer<'_, '_> {
                 l.ty = self.zonk(l.ty, lspan);
             }
             self.expr(&mut c.body);
-        }
-        if !expr_contains_suspend(&f.body) {
-            for &p in &f.params {
-                let l = &f.locals[p.0 as usize];
-                if let TyData::Param(i) = self.data(l.ty)
-                    && let Some(g) = self.generics.get(i as usize)
-                    && !g.copy
-                    && !g.sync_drop
-                    && !g.store_element
-                    && !local_is_consumed(&f.body, p)
-                {
-                    let mut d = diag::error(
-                        "E-ORIGINAL-CLEANUP",
-                        l.span,
-                        "live original value has no independent SyncDrop proof",
-                    );
-                    d.notes
-                        .push(format!("original scope cleanup binding \"{}\"", l.name));
-                    self.diags.push(d);
-                }
-            }
-            for (li, l) in f.locals.iter().enumerate() {
-                let lid = LocalId(li as u32);
-                if f.params.contains(&lid) {
-                    continue;
-                }
-                if let TyData::Param(i) = self.data(l.ty)
-                    && let Some(g) = self.generics.get(i as usize)
-                    && !g.copy
-                    && !g.sync_drop
-                    && !g.store_element
-                    && !local_is_consumed(&f.body, lid)
-                {
-                    let mut d = diag::error(
-                        "E-ORIGINAL-CLEANUP",
-                        l.span,
-                        "live original value has no independent SyncDrop proof",
-                    );
-                    d.notes
-                        .push(format!("original scope cleanup binding \"{}\"", l.name));
-                    self.diags.push(d);
-                }
-            }
-        }
-        for c in &f.closures {
-            if expr_contains_suspend(&c.body) {
-                continue;
-            }
-            for (ci, &cap_ty) in c.capture_tys.iter().enumerate() {
-                if let TyData::Param(i) = self.data(cap_ty)
-                    && let Some(g) = self.generics.get(i as usize)
-                    && !g.copy
-                    && !g.sync_drop
-                    && !g.store_element
-                    && !capture_is_consumed(&c.body, ci as u32)
-                {
-                    self.diags.push(diag::error(
-                        diag::GENERIC_BOUND,
-                        c.body.span,
-                        format!(
-                            "dropping unconsumed capture of generic type `{}` requires `Copy` or `SyncDrop`",
-                            g.name
-                        ),
-                    ));
-                }
-            }
         }
         if !expr_contains_suspend(&f.body) {
             let mut reported: std::collections::HashSet<LocalId> = std::collections::HashSet::new();
@@ -270,7 +201,6 @@ impl Finalizer<'_, '_> {
             return false;
         }
         match self.data(ty) {
-            TyData::Managed(inner) => self.ty_owns_task_or_async_reg(inner, depth + 1),
             TyData::Tuple(xs) | TyData::Union(xs) => xs
                 .iter()
                 .any(|&x| self.ty_owns_task_or_async_reg(x, depth + 1)),
@@ -312,8 +242,7 @@ impl Finalizer<'_, '_> {
             | TyData::Closure { .. }
             | TyData::ImplCallable { .. }
             | TyData::Dyn { .. }
-            | TyData::OwnedDyn { .. }
-            | TyData::Desc(_)
+            | TyData::BoxDyn { .. }
             | TyData::Opaque(_)
             | TyData::SelfParam
             | TyData::Assoc { .. }
@@ -333,8 +262,7 @@ impl Finalizer<'_, '_> {
                 }
             }
             TyData::ImplCallable { .. } => true,
-            TyData::Managed(_)
-            | TyData::Tuple(_)
+            TyData::Tuple(_)
             | TyData::Array { .. }
             | TyData::ArrayConst { .. }
             | TyData::ErrorUnion { .. }
@@ -356,8 +284,7 @@ impl Finalizer<'_, '_> {
             | TyData::ScopePtr { .. }
             | TyData::FnPtr { .. }
             | TyData::Dyn { .. }
-            | TyData::OwnedDyn { .. }
-            | TyData::Desc(_)
+            | TyData::BoxDyn { .. }
             | TyData::Opaque(_)
             | TyData::SelfParam
             | TyData::Assoc { .. }
@@ -381,13 +308,6 @@ impl Finalizer<'_, '_> {
         span: Span,
     ) {
         for (g, a) in generics.iter().zip(type_args.iter()) {
-            if g.store_element && matches!(self.data(*a), TyData::Ref { .. } | TyData::Desc(_)) {
-                self.diags.push(diag::error(
-                    diag::GENERIC_BOUND,
-                    span,
-                    format!("type argument for `{}` must satisfy StoreElement", g.name),
-                ));
-            }
             if g.copy && !self.is_copy(*a) {
                 self.diags.push(diag::error(
                     diag::GENERIC_BOUND,
@@ -590,10 +510,8 @@ impl Finalizer<'_, '_> {
             TyData::Ref { .. }
             | TyData::RawPtr { .. }
             | TyData::FnPtr { .. }
-            | TyData::Managed(_)
-            | TyData::Desc(_)
             | TyData::Dyn { .. }
-            | TyData::OwnedDyn { .. }
+            | TyData::BoxDyn { .. }
             | TyData::Opaque(_) => 8,
             TyData::ScopePtr { addr, .. } => match self.types.zonk_scope_addr(addr) {
                 ScopeAddrSpec::Concrete(ScopeAddr::U16) => 2,
@@ -785,8 +703,6 @@ impl Finalizer<'_, '_> {
             | ExprKind::TaskWait(inner)
             | ExprKind::TaskCancel(inner)
             | ExprKind::Len(inner)
-            | ExprKind::Give(inner)
-            | ExprKind::Describe(inner)
             | ExprKind::ErrorInject { value: inner, .. }
             | ExprKind::UnionInject { value: inner }
             | ExprKind::Try(inner)
@@ -916,7 +832,7 @@ impl Finalizer<'_, '_> {
             ExprKind::Intrinsic { args, .. } => {
                 args.iter_mut().for_each(|a| self.expr(a));
             }
-            ExprKind::ManagedCreate { args, fields, .. } | ExprKind::Adt { args, fields, .. } => {
+            ExprKind::Adt { args, fields, .. } => {
                 for a in args.iter_mut() {
                     *a = self.zonk(*a, span);
                 }
@@ -973,20 +889,6 @@ impl Finalizer<'_, '_> {
                 if let Some(op) = *op {
                     let ty = place.ty;
                     self.binary_domain(op, ty, span);
-                } else if let TyData::Param(i) = self.data(place.ty)
-                    && let Some(g) = self.generics.get(i as usize)
-                    && !g.copy
-                    && !g.sync_drop
-                    && !matches!(g.callable, Some((ClosureKind::FnOnce, _, _)))
-                {
-                    self.diags.push(diag::error(
-                        diag::GENERIC_BOUND,
-                        span,
-                        format!(
-                            "overwriting a value of generic type `{}` requires `Copy` or `SyncDrop`",
-                            g.name
-                        ),
-                    ));
                 }
             }
             ExprKind::Swap { left, right } => {
@@ -1037,13 +939,11 @@ pub(super) fn expr_contains_suspend(e: &Expr) -> bool {
         | ExprKind::PoolLen { pool: base }
         | ExprKind::CellNew { value: base }
         | ExprKind::CellGet { cell: base }
-        | ExprKind::Give(base)
         | ExprKind::Borrow { place: base, .. }
         | ExprKind::AddrOf { place: base, .. }
         | ExprKind::PtrCast { operand: base }
         | ExprKind::UnsafeBlock(base)
         | ExprKind::SyncBlock(base)
-        | ExprKind::Describe(base)
         | ExprKind::Unary { operand: base, .. }
         | ExprKind::Convert { operand: base }
         | ExprKind::Len(base)
@@ -1114,7 +1014,6 @@ pub(super) fn expr_contains_suspend(e: &Expr) -> bool {
         | ExprKind::TraitCall { args: xs, .. }
         | ExprKind::ForeignCall { args: xs, .. }
         | ExprKind::Intrinsic { args: xs, .. }
-        | ExprKind::ManagedCreate { fields: xs, .. }
         | ExprKind::Adt { fields: xs, .. }
         | ExprKind::Closure { captures: xs, .. } => xs.iter().any(expr_contains_suspend),
         ExprKind::IndirectCall { callee, args }
@@ -1158,7 +1057,6 @@ pub(super) fn expr_contains_suspend(e: &Expr) -> bool {
 pub(super) fn unwrap_local_ref(e: &Expr) -> Option<LocalId> {
     match &e.kind {
         ExprKind::Local(l) => Some(*l),
-        ExprKind::Give(inner) => unwrap_local_ref(inner),
         ExprKind::Lit(_)
         | ExprKind::ConstGeneric(_)
         | ExprKind::StaticUtf(_)
@@ -1196,8 +1094,6 @@ pub(super) fn unwrap_local_ref(e: &Expr) -> Option<LocalId> {
         | ExprKind::Select { .. }
         | ExprKind::SliceBorrow { .. }
         | ExprKind::Len(_)
-        | ExprKind::Describe(_)
-        | ExprKind::ManagedCreate { .. }
         | ExprKind::Unary { .. }
         | ExprKind::Binary { .. }
         | ExprKind::Logical { .. }
@@ -1239,16 +1135,10 @@ pub(super) fn local_is_consumed(e: &Expr, root: LocalId) -> bool {
     value_is_consumed(e, Some(root), None)
 }
 
-pub(super) fn capture_is_consumed(e: &Expr, cap: u32) -> bool {
-    value_is_consumed(e, None, Some(cap))
-}
-
 pub(super) fn unwrap_local_or_borrow_ref(e: &Expr) -> Option<LocalId> {
     match &e.kind {
         ExprKind::Local(l) => Some(*l),
-        ExprKind::Give(inner) | ExprKind::Borrow { place: inner, .. } => {
-            unwrap_local_or_borrow_ref(inner)
-        }
+        ExprKind::Borrow { place: inner, .. } => unwrap_local_or_borrow_ref(inner),
         ExprKind::Lit(_)
         | ExprKind::ConstGeneric(_)
         | ExprKind::StaticUtf(_)
@@ -1285,8 +1175,6 @@ pub(super) fn unwrap_local_or_borrow_ref(e: &Expr) -> Option<LocalId> {
         | ExprKind::Select { .. }
         | ExprKind::SliceBorrow { .. }
         | ExprKind::Len(_)
-        | ExprKind::Describe(_)
-        | ExprKind::ManagedCreate { .. }
         | ExprKind::Unary { .. }
         | ExprKind::Binary { .. }
         | ExprKind::Logical { .. }
@@ -1379,7 +1267,6 @@ pub(super) fn expr_any(e: &Expr, pred: &mut impl FnMut(&Expr) -> bool) -> bool {
         | ExprKind::PoolLen { pool: base }
         | ExprKind::CellNew { value: base }
         | ExprKind::CellGet { cell: base }
-        | ExprKind::Give(base)
         | ExprKind::Borrow { place: base, .. }
         | ExprKind::AddrOf { place: base, .. }
         | ExprKind::PtrCast { operand: base }
@@ -1387,7 +1274,6 @@ pub(super) fn expr_any(e: &Expr, pred: &mut impl FnMut(&Expr) -> bool) -> bool {
         | ExprKind::SyncBlock(base)
         | ExprKind::TaskWait(base)
         | ExprKind::TaskCancel(base)
-        | ExprKind::Describe(base)
         | ExprKind::Unary { operand: base, .. }
         | ExprKind::Convert { operand: base }
         | ExprKind::Len(base)
@@ -1457,8 +1343,7 @@ pub(super) fn expr_any(e: &Expr, pred: &mut impl FnMut(&Expr) -> bool) -> bool {
             value: index,
         } => expr_any(base, pred) || expr_any(index, pred),
         ExprKind::Return(v) => v.as_deref().is_some_and(|x| expr_any(x, pred)),
-        ExprKind::ManagedCreate { fields, .. }
-        | ExprKind::Adt { fields, .. }
+        ExprKind::Adt { fields, .. }
         | ExprKind::Tuple(fields)
         | ExprKind::Array(fields)
         | ExprKind::Closure {
@@ -1627,15 +1512,12 @@ pub(super) fn propagate_tainted_locals(
             | ExprKind::CellGet { .. }
             | ExprKind::CellSet { .. }
             | ExprKind::CellReplace { .. }
-            | ExprKind::Give(_)
             | ExprKind::Borrow { .. }
             | ExprKind::AddrOf { .. }
             | ExprKind::PtrCast { .. }
             | ExprKind::PtrAdd { .. }
             | ExprKind::SliceBorrow { .. }
             | ExprKind::Len(_)
-            | ExprKind::Describe(_)
-            | ExprKind::ManagedCreate { .. }
             | ExprKind::Unary { .. }
             | ExprKind::Binary { .. }
             | ExprKind::Logical { .. }
@@ -1708,7 +1590,6 @@ pub(super) fn local_is_called(e: &Expr, target: LocalId) -> bool {
         | ExprKind::CellGet { .. }
         | ExprKind::CellSet { .. }
         | ExprKind::CellReplace { .. }
-        | ExprKind::Give(_)
         | ExprKind::Borrow { .. }
         | ExprKind::AddrOf { .. }
         | ExprKind::PtrCast { .. }
@@ -1722,8 +1603,6 @@ pub(super) fn local_is_called(e: &Expr, target: LocalId) -> bool {
         | ExprKind::Select { .. }
         | ExprKind::SliceBorrow { .. }
         | ExprKind::Len(_)
-        | ExprKind::Describe(_)
-        | ExprKind::ManagedCreate { .. }
         | ExprKind::Unary { .. }
         | ExprKind::Binary { .. }
         | ExprKind::Logical { .. }
@@ -1760,7 +1639,6 @@ pub(super) fn local_is_called(e: &Expr, target: LocalId) -> bool {
 pub(super) fn unwrap_capture_ref(e: &Expr) -> Option<u32> {
     match &e.kind {
         ExprKind::Capture(c) => Some(*c),
-        ExprKind::Give(inner) => unwrap_capture_ref(inner),
         ExprKind::Lit(_)
         | ExprKind::ConstGeneric(_)
         | ExprKind::StaticUtf(_)
@@ -1798,8 +1676,6 @@ pub(super) fn unwrap_capture_ref(e: &Expr) -> Option<u32> {
         | ExprKind::Select { .. }
         | ExprKind::SliceBorrow { .. }
         | ExprKind::Len(_)
-        | ExprKind::Describe(_)
-        | ExprKind::ManagedCreate { .. }
         | ExprKind::Unary { .. }
         | ExprKind::Binary { .. }
         | ExprKind::Logical { .. }
@@ -1898,7 +1774,6 @@ pub(super) fn expr_declares_local(e: &Expr, target: LocalId) -> bool {
         | ExprKind::TaskCancel(inner)
         | ExprKind::CtEval(inner)
         | ExprKind::Try(inner)
-        | ExprKind::Give(inner)
         | ExprKind::Deref(inner)
         | ExprKind::ScopeDeref { ptr: inner, .. }
         | ExprKind::PoolLen { pool: inner }
@@ -1965,7 +1840,6 @@ pub(super) fn expr_declares_local(e: &Expr, target: LocalId) -> bool {
         | ExprKind::Intrinsic { args, .. }
         | ExprKind::Tuple(args)
         | ExprKind::Array(args)
-        | ExprKind::ManagedCreate { fields: args, .. }
         | ExprKind::Adt { fields: args, .. }
         | ExprKind::Closure { captures: args, .. } => {
             args.iter().any(|a| expr_declares_local(a, target))
@@ -1994,9 +1868,9 @@ pub(super) fn expr_declares_local(e: &Expr, target: LocalId) -> bool {
                     .as_deref()
                     .is_some_and(|s| expr_declares_local(s, target))
         }
-        ExprKind::Borrow { place, .. }
-        | ExprKind::AddrOf { place, .. }
-        | ExprKind::Describe(place) => expr_declares_local(place, target),
+        ExprKind::Borrow { place, .. } | ExprKind::AddrOf { place, .. } => {
+            expr_declares_local(place, target)
+        }
         ExprKind::Lit(_)
         | ExprKind::ConstGeneric(_)
         | ExprKind::StaticUtf(_)
@@ -2075,7 +1949,6 @@ pub(super) fn value_is_consumed(
             | ExprKind::Intrinsic { args, .. }
             | ExprKind::Tuple(args)
             | ExprKind::Array(args)
-            | ExprKind::ManagedCreate { fields: args, .. }
             | ExprKind::Adt { fields: args, .. }
             | ExprKind::Closure { captures: args, .. } => {
                 args.iter().any(|a| is_alias(a, aliases))
@@ -2109,10 +1982,9 @@ pub(super) fn value_is_consumed(
                     || walk(pool, aliases, root_local, root_cap)
                     || walk(value, aliases, root_local, root_cap)
             }
-            ExprKind::Borrow { .. }
-            | ExprKind::AddrOf { .. }
-            | ExprKind::SliceBorrow { .. }
-            | ExprKind::Describe(_) => false,
+            ExprKind::Borrow { .. } | ExprKind::AddrOf { .. } | ExprKind::SliceBorrow { .. } => {
+                false
+            }
             ExprKind::If {
                 cond,
                 then,
@@ -2189,7 +2061,6 @@ pub(super) fn value_is_consumed(
             | ExprKind::TaskCancel(inner)
             | ExprKind::CtEval(inner)
             | ExprKind::Try(inner)
-            | ExprKind::Give(inner)
             | ExprKind::Deref(inner)
             | ExprKind::ScopeDeref { ptr: inner, .. }
             | ExprKind::PoolLen { pool: inner }
@@ -2276,15 +2147,13 @@ pub(crate) fn resolve_closure_for_suspend(types: &Types, mut ty: Ty) -> Option<(
             | TyData::Slice(_)
             | TyData::RawPtr { .. }
             | TyData::ScopePtr { .. }
-            | TyData::Managed(_)
-            | TyData::Desc(_)
             | TyData::Opaque(_)
             | TyData::ErrorUnion { .. }
             | TyData::Union(_)
             | TyData::FnPtr { .. }
             | TyData::ImplCallable { .. }
             | TyData::Dyn { .. }
-            | TyData::OwnedDyn { .. }
+            | TyData::BoxDyn { .. }
             | TyData::Param(_)
             | TyData::SelfParam
             | TyData::Assoc { .. }
@@ -2371,7 +2240,6 @@ pub(super) fn expr_suspends(
                     .any(|a| expr_suspends(a, items, types, fn_susp, cl_susp))
         }
         ExprKind::ForeignCall { args, .. }
-        | ExprKind::ManagedCreate { fields: args, .. }
         | ExprKind::Adt { fields: args, .. }
         | ExprKind::Tuple(args)
         | ExprKind::Array(args)
@@ -2398,8 +2266,6 @@ pub(super) fn expr_suspends(
         | ExprKind::UnsafeBlock(x)
         | ExprKind::SyncBlock(x)
         | ExprKind::Len(x)
-        | ExprKind::Give(x)
-        | ExprKind::Describe(x)
         | ExprKind::Unary { operand: x, .. }
         | ExprKind::Convert { operand: x }
         | ExprKind::ErrorInject { value: x, .. }
@@ -2675,7 +2541,6 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
                 }
             }
             ExprKind::ForeignCall { args, .. }
-            | ExprKind::ManagedCreate { fields: args, .. }
             | ExprKind::Adt { fields: args, .. }
             | ExprKind::Tuple(args)
             | ExprKind::Array(args)
@@ -2711,8 +2576,6 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
             | ExprKind::UnsafeBlock(x)
             | ExprKind::SyncBlock(x)
             | ExprKind::Len(x)
-            | ExprKind::Give(x)
-            | ExprKind::Describe(x)
             | ExprKind::Unary { operand: x, .. }
             | ExprKind::Convert { operand: x }
             | ExprKind::ErrorInject { value: x, .. }
@@ -2900,9 +2763,6 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
             | ExprKind::PtrAdd { .. }
             | ExprKind::SliceBorrow { .. }
             | ExprKind::Len(_)
-            | ExprKind::Give(_)
-            | ExprKind::Describe(_)
-            | ExprKind::ManagedCreate { .. }
             | ExprKind::Unary { .. }
             | ExprKind::Binary { .. }
             | ExprKind::Logical { .. }

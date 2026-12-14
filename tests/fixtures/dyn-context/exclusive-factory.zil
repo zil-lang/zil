@@ -4,8 +4,8 @@ trait Change{fn step(self:Self~)->i32;}
 impl<@a> Change for Provider<@a>{
     fn step(self:Self~)->i32{self.pointer.*+=1;return self.pointer.*}
 }
-fn create<@a>(value:i32~a)->OwnedDyn<dyn Change,Context<@a>>!DynCreateError{
-    return owned_dyn::<dyn Change,Context<@a>>(Provider::<@a>{pointer:value})
+fn create<@a>(value:i32~a)->Box<dyn Change,Context<@a>>!DynCreateError{
+    return box_new::<dyn Change,Context<@a>>(Provider::<@a>{pointer:value})
 }
 fn run<@a>(value:i32~a)->i32{
     match create(value){

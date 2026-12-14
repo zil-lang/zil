@@ -60,8 +60,6 @@ pub enum PlaceAccess {
     AddrOf {
         write: bool,
     },
-    /// Create a descriptor of the reached resource.
-    Describe,
     /// End the lifetime of the value and run its cleanup.
     Drop,
     /// Swap the instance at a live place.
@@ -92,7 +90,6 @@ pub enum Effect {
     Init,
     Move,
     Borrow,
-    Describe,
     Drop,
     ChangeVariant,
     Relocate,
@@ -108,13 +105,12 @@ pub enum Effect {
 }
 
 impl Effect {
-    pub const ALL: [Effect; 18] = [
+    pub const ALL: [Effect; 17] = [
         Effect::Read,
         Effect::Write,
         Effect::Init,
         Effect::Move,
         Effect::Borrow,
-        Effect::Describe,
         Effect::Drop,
         Effect::ChangeVariant,
         Effect::Relocate,
@@ -161,7 +157,6 @@ impl PlaceAccess {
             PlaceAccess::Init => e.with(Effect::Write).with(Effect::Init),
             PlaceAccess::Borrow(_) => e.with(Effect::Borrow),
             PlaceAccess::AddrOf { .. } => e,
-            PlaceAccess::Describe => e.with(Effect::Describe),
             PlaceAccess::Drop => e.with(Effect::Drop).with(Effect::EndLifetime),
             PlaceAccess::ReplaceInstance => e
                 .with(Effect::Write)
@@ -254,9 +249,6 @@ fn push_rvalue<'a>(out: &mut Vec<Access<'a>>, rvalue: &'a Rvalue) {
         Rvalue::PtrAdd { ptr, count } => {
             push_operand(out, ptr, OperandRole::Lhs);
             push_operand(out, count, OperandRole::Rhs);
-        }
-        Rvalue::Describe { place } => {
-            push_place(out, place, PlaceAccess::Describe, OperandRole::Target)
         }
         Rvalue::Aggregate { operands, .. } => {
             for (i, o) in operands.iter().enumerate() {
@@ -372,7 +364,6 @@ fn rvalue_effects(rvalue: &Rvalue) -> EffectSet {
         | Rvalue::AddrOf { .. }
         | Rvalue::PtrCast { .. }
         | Rvalue::PtrAdd { .. }
-        | Rvalue::Describe { .. }
         | Rvalue::Aggregate { .. }
         | Rvalue::ErrorUnion { .. }
         | Rvalue::Unary { .. }
@@ -698,17 +689,6 @@ pub fn rvalue_ty(rvalue: &Rvalue, cx: &ConstraintCx<'_>) -> Result<TyId, Constra
             }
             Ok(p_ty)
         }
-        Rvalue::Describe { place } => {
-            let ty = cx.place_ty(place)?;
-            let payload = if let TyKind::Managed(p) | TyKind::Desc(p) = tys.kind(ty) {
-                *p
-            } else if tys.adt_kind(ty) == Some(AdtKind::Resource) {
-                ty
-            } else {
-                return Err(ConstraintError::NotDescribable(ty));
-            };
-            cx.lookup(TyKind::Desc(payload))
-        }
         Rvalue::Aggregate { kind, operands } => aggregate_ty(kind, operands, cx),
         Rvalue::ErrorUnion { ok, value, ty } => {
             let found = operand_ty(value, cx)?;
@@ -891,12 +871,6 @@ fn aggregate_ty(
             let def = tys.get_adt(*adt).ok_or(ConstraintError::Aggregate {
                 reason: "unknown declaration",
             })?;
-            if def.kind == AdtKind::Resource {
-                // Resource payloads only exist behind a created head.
-                return Err(ConstraintError::Aggregate {
-                    reason: "resource payload outside create",
-                });
-            }
             let v = def.variant(*variant).ok_or(ConstraintError::Aggregate {
                 reason: "unknown variant",
             })?;
@@ -1023,7 +997,6 @@ pub fn check_access(access: &Access<'_>, cx: &ConstraintCx<'_>) -> Result<(), Co
     };
     match access.access {
         PlaceAccess::Copy
-        | PlaceAccess::Describe
         | PlaceAccess::InspectTag
         | PlaceAccess::InspectLen
         | PlaceAccess::Borrow(Mutability::Shared)
@@ -1372,17 +1345,17 @@ fn callee_sig(
                     pointee,
                     ..
                 } => {
-                    if let TyKind::Dyn { def: d, .. } | TyKind::OwnedDyn { def: d, .. } =
+                    if let TyKind::Dyn { def: d, .. } | TyKind::BoxDyn { def: d, .. } =
                         *tys.get(*pointee).ok_or(ConstraintError::MissingType)?
                     {
                         (d, Some(*mutability))
                     } else {
                         return Err(ConstraintError::Operator {
-                            reason: "dynamic slot receiver must be a dyn or OwnedDyn reference",
+                            reason: "dynamic slot receiver must be a dyn or Box<dyn> reference",
                         });
                     }
                 }
-                TyKind::OwnedDyn { def: d, .. } => (*d, None),
+                TyKind::BoxDyn { def: d, .. } => (*d, None),
                 TyKind::Unit
                 | TyKind::Bool
                 | TyKind::Never
@@ -1394,8 +1367,6 @@ fn callee_sig(
                 | TyKind::Slice(_)
                 | TyKind::ScopePtr { .. }
                 | TyKind::RawPtr { .. }
-                | TyKind::Managed(_)
-                | TyKind::Desc(_)
                 | TyKind::ErrorUnion { .. }
                 | TyKind::FnPtr { .. }
                 | TyKind::Closure { .. }
@@ -1403,7 +1374,7 @@ fn callee_sig(
                 | TyKind::Param(_)
                 | TyKind::Opaque(_) => {
                     return Err(ConstraintError::Operator {
-                        reason: "dynamic slot receiver must be a dyn or OwnedDyn value",
+                        reason: "dynamic slot receiver must be a dyn or Box<dyn> value",
                     });
                 }
             };
@@ -1474,75 +1445,25 @@ fn intrinsic_sig(
     let bad = |reason| ConstraintError::Operator { reason };
     let i64_ty = || cx.lookup(TyKind::Int(IntTy::I64));
     let bool_ty = || cx.lookup(TyKind::Bool);
-    // The opaque payload of a `Managed` destination.
-    let managed_dest = || match tys.get(dest_ty) {
-        Some(TyKind::Managed(p)) => tys.get(*p).cloned().map(|k| (*p, k)),
-        Some(_) | None => None,
-    };
-    // The opaque payload behind the descriptor in argument 0.
-    let desc_arg = || -> Result<(TyId, OpaqueTy), ConstraintError> {
-        let first = *found.first().ok_or(bad("intrinsic without a descriptor"))?;
-        match tys.get(first) {
-            Some(TyKind::Desc(p)) => match tys.get(*p) {
-                Some(TyKind::Opaque(o)) => Ok((first, o.clone())),
-                Some(_) | None => Err(bad("descriptor of the wrong resource")),
-            },
-            Some(_) | None => Err(bad("intrinsic without a descriptor")),
-        }
-    };
-    let store = || match desc_arg()? {
-        (d, OpaqueTy::OwnedStore { element }) => Ok((d, element)),
-        (_, _) => Err(bad("store intrinsic on a non-store")),
-    };
-    let bytes = || match desc_arg()? {
-        (d, OpaqueTy::ByteBuffer) => Ok(d),
-        (_, _) => Err(bad("byte buffer intrinsic on a non-buffer")),
-    };
     match op {
-        IntrinsicOp::ManagedCreate => {
-            let Some((_, TyKind::Adt { adt, args })) = managed_dest() else {
-                return Err(bad("create without a managed resource destination"));
-            };
-            let def = tys.get_adt(adt).ok_or(ConstraintError::MissingType)?;
-            if def.kind != AdtKind::Resource {
-                return Err(bad("create of a non-resource"));
-            }
-            let fields = def.variants.first().map(|v| v.fields.len()).unwrap_or(0);
-            let mut params = Vec::with_capacity(fields);
-            for f in 0..fields {
-                let ty = tys
-                    .field_ty(
-                        adt,
-                        super::ids::VariantIdx(0),
-                        FieldIdx::from_index(f),
-                        args,
-                    )
-                    .ok_or(ConstraintError::MissingType)?;
-                if tys.class(ty, &cx.body.body.param_env) != ValueClass::Copy {
-                    return Err(bad("resource payload field is not Copy"));
-                }
-                params.push(ty);
-            }
-            Ok((params, dest_ty))
-        }
-        IntrinsicOp::OwnedDynCreate => {
+        IntrinsicOp::BoxDynCreate => {
             let [val_ty] = found else {
-                return Err(bad("owned_dyn.create takes one argument"));
+                return Err(bad("box_new takes one argument"));
             };
             let Some(TyKind::ErrorUnion { ok, err }) = tys.get(dest_ty) else {
-                return Err(bad("owned_dyn.create requires an error union destination"));
+                return Err(bad("box_new requires an error union destination"));
             };
-            let Some(TyKind::OwnedDyn {
+            let Some(TyKind::BoxDyn {
                 regions, context, ..
             }) = tys.get(*ok)
             else {
-                return Err(bad("owned_dyn.create ok arm must be OwnedDyn"));
+                return Err(bad("box_new ok arm must be Box<dyn Trait>"));
             };
             match context {
                 None => {
                     if tys.holds_address(*val_ty) || tys.may_store_address(*val_ty) {
                         return Err(bad(
-                            "owned_dyn.create cannot erase an address-holding value without a Context bound",
+                            "box_new cannot erase an address-holding value without a Context bound",
                         ));
                     }
                     if regions
@@ -1550,7 +1471,7 @@ fn intrinsic_sig(
                         .any(|r| matches!(r, super::ty::Region::Param(_)))
                     {
                         return Err(bad(
-                            "owned_dyn.create cannot erase a trait lifetime parameter without a Context bound",
+                            "box_new cannot erase a trait lifetime parameter without a Context bound",
                         ));
                     }
                 }
@@ -1559,14 +1480,14 @@ fn intrinsic_sig(
                     let ctx_regions = tys.regions_in(*ctx_ty);
                     if val_regions.iter().any(|r| !ctx_regions.contains(r)) {
                         return Err(bad(
-                            "owned_dyn.create provider region escapes OwnedDyn Context bound",
+                            "box_new provider region escapes Box<dyn Trait> Context bound",
                         ));
                     }
                     if regions.iter().any(|r| {
                         matches!(r, super::ty::Region::Param(idx) if !ctx_regions.contains(idx))
                     }) {
                         return Err(bad(
-                            "owned_dyn.create trait region escapes OwnedDyn Context bound",
+                            "box_new trait region escapes Box<dyn Trait> Context bound",
                         ));
                     }
                     if (tys.holds_address(*val_ty) || tys.may_store_address(*val_ty))
@@ -1574,17 +1495,17 @@ fn intrinsic_sig(
                         && !tys.may_store_address(*ctx_ty)
                     {
                         return Err(bad(
-                            "owned_dyn.create borrowed provider requires address-bearing Context bound",
+                            "box_new borrowed provider requires address-bearing Context bound",
                         ));
                     }
                     if tys.may_store_address(*val_ty) && !tys.may_store_address(*ctx_ty) {
                         return Err(bad(
-                            "owned_dyn.create writable-address provider requires writable-address Context bound",
+                            "box_new writable-address provider requires writable-address Context bound",
                         ));
                     }
                     if tys.holds_exclusive_ref(*val_ty) && !tys.holds_exclusive_ref(*ctx_ty) {
                         return Err(bad(
-                            "owned_dyn.create exclusive-ref provider requires exclusive-ref Context bound",
+                            "box_new exclusive-ref provider requires exclusive-ref Context bound",
                         ));
                     }
                 }
@@ -1595,108 +1516,9 @@ fn intrinsic_sig(
                     if tys.get_adt(*adt).is_some_and(|d| d.kind == AdtKind::Enum)
             );
             if !err_is_enum {
-                return Err(bad("owned_dyn.create error arm must be an enum"));
+                return Err(bad("box_new error arm must be an enum"));
             }
             Ok((vec![*val_ty], dest_ty))
-        }
-        IntrinsicOp::StoreNew => match managed_dest() {
-            Some((_, TyKind::Opaque(OpaqueTy::OwnedStore { element })))
-                if (!tys.holds_address(element) && !tys.may_store_address(element))
-                    || matches!(
-                        tys.get(element),
-                        Some(TyKind::OwnedDyn {
-                            context: Some(_),
-                            ..
-                        })
-                    ) =>
-            {
-                Ok((Vec::new(), dest_ty))
-            }
-            Some(_) | None => Err(bad("store.new without a store destination")),
-        },
-        IntrinsicOp::StoreReserve => {
-            let (d, _) = store()?;
-            Ok((vec![d, i64_ty()?], bool_ty()?))
-        }
-        IntrinsicOp::StorePush => {
-            let (d, element) = store()?;
-            let unit = cx.lookup(TyKind::Unit)?;
-            Ok((
-                vec![d, element],
-                cx.lookup(TyKind::ErrorUnion {
-                    ok: unit,
-                    err: element,
-                })?,
-            ))
-        }
-        IntrinsicOp::StorePop => {
-            let (d, element) = store()?;
-            let unit = cx.lookup(TyKind::Unit)?;
-            Ok((
-                vec![d],
-                cx.lookup(TyKind::ErrorUnion {
-                    ok: element,
-                    err: unit,
-                })?,
-            ))
-        }
-        IntrinsicOp::StoreLen | IntrinsicOp::StoreCapacity => {
-            let (d, _) = store()?;
-            Ok((vec![d], i64_ty()?))
-        }
-        IntrinsicOp::ByteBufferNew => match managed_dest() {
-            Some((_, TyKind::Opaque(OpaqueTy::ByteBuffer))) => Ok((Vec::new(), dest_ty)),
-            Some(_) | None => Err(bad("bytes.new without a buffer destination")),
-        },
-        IntrinsicOp::ByteBufferReserve | IntrinsicOp::ByteBufferTruncate => {
-            Ok((vec![bytes()?, i64_ty()?], bool_ty()?))
-        }
-        IntrinsicOp::ByteBufferPush => Ok((
-            vec![bytes()?, cx.lookup(TyKind::Int(IntTy::U8))?],
-            bool_ty()?,
-        )),
-        IntrinsicOp::ByteBufferLen | IntrinsicOp::ByteBufferCapacity => {
-            Ok((vec![bytes()?], i64_ty()?))
-        }
-        IntrinsicOp::StoreBorrow { mutability } => {
-            let (d, element) = store()?;
-            Ok((
-                vec![d, i64_ty()?],
-                cx.lookup(TyKind::Ref {
-                    region: super::ty::Region::Static,
-                    mutability,
-                    pointee: element,
-                })?,
-            ))
-        }
-        IntrinsicOp::StoreSliceBorrow { mutability } => {
-            let (d, element) = store()?;
-            let slice_ty = cx.lookup(TyKind::Slice(element))?;
-            Ok((
-                vec![d],
-                cx.lookup(TyKind::Ref {
-                    region: super::ty::Region::Static,
-                    mutability,
-                    pointee: slice_ty,
-                })?,
-            ))
-        }
-        IntrinsicOp::ByteBufferBorrow => {
-            let d = bytes()?;
-            let u8_ty = cx.lookup(TyKind::Int(IntTy::U8))?;
-            let slice_u8 = cx.lookup(TyKind::Slice(u8_ty))?;
-            let mutability = match tys.get(dest_ty) {
-                Some(TyKind::Ref { mutability, .. }) => *mutability,
-                _ => Mutability::Shared,
-            };
-            Ok((
-                vec![d],
-                cx.lookup(TyKind::Ref {
-                    region: super::ty::Region::Static,
-                    mutability,
-                    pointee: slice_u8,
-                })?,
-            ))
         }
         IntrinsicOp::MutexCreate => {
             let [init_ty] = found else {
@@ -1710,8 +1532,7 @@ fn intrinsic_sig(
             };
             let ok_matches = matches!(
                 tys.get(*ok),
-                Some(TyKind::Managed(inner))
-                    if matches!(tys.get(*inner), Some(TyKind::Opaque(OpaqueTy::Mutex { payload })) if *payload == *init_ty)
+                Some(TyKind::Opaque(OpaqueTy::Mutex { payload })) if *payload == *init_ty
             );
             let err_is_enum = matches!(
                 tys.get(*err),
@@ -1719,24 +1540,28 @@ fn intrinsic_sig(
                     if tys.get_adt(*adt).is_some_and(|d| d.kind == AdtKind::Enum)
             );
             if !ok_matches || !err_is_enum {
-                return Err(bad(
-                    "mutex.create destination must be Error!Managed<Mutex<T>>",
-                ));
+                return Err(bad("mutex.create destination must be Mutex<T>!Error"));
             }
             Ok((vec![*init_ty], dest_ty))
         }
         IntrinsicOp::MutexLock => {
-            let (d, OpaqueTy::Mutex { payload }) = desc_arg()? else {
-                return Err(bad("mutex.lock requires a Mutex descriptor"));
+            let [m_ref] = found else {
+                return Err(bad("mutex.lock takes Mutex<T>^"));
+            };
+            let Some(TyKind::Ref { pointee, .. }) = tys.get(*m_ref) else {
+                return Err(bad("mutex.lock requires a Mutex<T>^ borrow"));
+            };
+            let Some(TyKind::Opaque(OpaqueTy::Mutex { payload })) = tys.get(*pointee) else {
+                return Err(bad("mutex.lock requires a Mutex<T>^ borrow"));
             };
             let Some(TyKind::Opaque(OpaqueTy::MutexGuard { payload: gp, .. })) = tys.get(dest_ty)
             else {
                 return Err(bad("mutex.lock destination must be MutexGuard<T>"));
             };
-            if *gp != payload {
+            if *gp != *payload {
                 return Err(bad("mutex.lock guard payload mismatch"));
             }
-            Ok((vec![d], dest_ty))
+            Ok((vec![*m_ref], dest_ty))
         }
         IntrinsicOp::MutexValue => {
             let [guard_ref] = found else {
@@ -2817,31 +2642,6 @@ fn intrinsic_sig(
 /// Stable diagnostic name of each intrinsic. Exhaustive.
 pub const fn intrinsic_name(op: IntrinsicOp) -> &'static str {
     match op {
-        IntrinsicOp::StoreNew => "store.new",
-        IntrinsicOp::StoreReserve => "store.reserve",
-        IntrinsicOp::StorePush => "store.push",
-        IntrinsicOp::StorePop => "store.pop",
-        IntrinsicOp::StoreLen => "store.len",
-        IntrinsicOp::StoreCapacity => "store.capacity",
-        IntrinsicOp::StoreBorrow {
-            mutability: Mutability::Shared,
-        } => "store.at",
-        IntrinsicOp::StoreBorrow {
-            mutability: Mutability::Exclusive,
-        } => "store.at_mut",
-        IntrinsicOp::StoreSliceBorrow {
-            mutability: Mutability::Shared,
-        } => "store.view",
-        IntrinsicOp::StoreSliceBorrow {
-            mutability: Mutability::Exclusive,
-        } => "store.view_mut",
-        IntrinsicOp::ByteBufferNew => "bytes.new",
-        IntrinsicOp::ByteBufferReserve => "bytes.reserve",
-        IntrinsicOp::ByteBufferPush => "bytes.push",
-        IntrinsicOp::ByteBufferTruncate => "bytes.truncate",
-        IntrinsicOp::ByteBufferLen => "bytes.len",
-        IntrinsicOp::ByteBufferCapacity => "bytes.capacity",
-        IntrinsicOp::ByteBufferBorrow => "bytes.borrow",
         IntrinsicOp::MutexCreate => "mutex.create",
         IntrinsicOp::MutexLock => "mutex.lock",
         IntrinsicOp::MutexValue => "mutex.value",
@@ -2851,8 +2651,7 @@ pub const fn intrinsic_name(op: IntrinsicOp) -> &'static str {
         IntrinsicOp::SyncStore => "sync.store",
         IntrinsicOp::SyncFetchAdd => "sync.fetch_add",
         IntrinsicOp::SyncCompareExchange => "sync.compare_exchange",
-        IntrinsicOp::ManagedCreate => "managed.create",
-        IntrinsicOp::OwnedDynCreate => "owned_dyn.create",
+        IntrinsicOp::BoxDynCreate => "box_new",
         IntrinsicOp::ScopedCallback => "scoped_callback",
         IntrinsicOp::SyncLoadOrdered(_) => "sync.load_ordered",
         IntrinsicOp::SyncStoreOrdered(_) => "sync.store_ordered",

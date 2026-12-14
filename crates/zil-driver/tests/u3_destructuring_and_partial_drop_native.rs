@@ -126,8 +126,8 @@ enum Fault {
     Missing(i32)
 }
 
-package BufWrap {
-    manages buf: ByteBuffer
+struct BufWrap {
+    buf: Vec<u8>
     tag: i32
 }
 
@@ -161,7 +161,7 @@ fn bump_entry_mut(r: Entry~) -> i32 {
 fn inspect_error_union_ref(r: (BufWrap!Fault)^) -> i32 {
     match r {
         .ok(wrap^)^ => {
-            return i32(bytes_len(wrap.buf^)) + wrap.tag
+            return i32(wrap.buf.len()) + wrap.tag
         },
         .err(e^)^ => {
             match e {
@@ -181,7 +181,7 @@ fn double_ref_read(r: (i32^)^) -> i32 {
 fn read_wrap_ref(r: BufWrap^) -> i32 {
     match r {
         BufWrap { buf: b^, tag: t }^ => {
-            return i32(bytes_len(b)) + t
+            return i32(b.len()) + t
         }
     }
 }
@@ -196,36 +196,36 @@ fn main() -> i32 {
         Point { x: _, y: _ }^ => { s2 = 0 }
     }
 
-    // 2. `&(a, b)`
+    // 2. `(a, b)^`
     let tup: (i32, i32) = (2, 3)
     let s3 = sum_tuple_ref(tup^)
 
-    // 3. `&mut Enum.Variant(ref mut x)`
+    // 3. `Enum.Variant(x~)~`
     var e = Entry.Val(10)
     let s4 = bump_entry_mut(e~)
 
-    // 4. `&.ok(ref v)` and `&.err(ref e)`
-    var buf: ByteBuffer = bytes_new()
-    bytes_push(buf~, 1)
-    bytes_push(buf~, 2)
-    bytes_push(buf~, 3)
-    let ok_res: BufWrap!Fault = BufWrap { buf: give buf, tag: 0 }
+    // 4. `.ok(v^)^` and `.err(e^)^`
+    var buf: Vec<u8> = Vec.new()
+    buf.push(1)
+    buf.push(2)
+    buf.push(3)
+    let ok_res: BufWrap!Fault = BufWrap { buf: buf, tag: 0 }
     let err_res: BufWrap!Fault = Fault.Missing(6)
     let s5 = inspect_error_union_ref(ok_res^)
     let s6 = inspect_error_union_ref(err_res^)
 
-    // 5. `&&v` double deref pattern
+    // 5. `((v)^)^` double deref pattern
     let n: i32 = 8
     let rn: i32^ = n^
     let s7 = double_ref_read(rn^)
 
-    // 6. `&Package { buf: ref b, tag: t }` borrowing managed field without moving
-    var buf2: ByteBuffer = bytes_new()
-    bytes_push(buf2~, 9)
-    let wrap = BufWrap { buf: give buf2, tag: 2 }
+    // 6. `BufWrap { buf: b^, tag: t }^` borrowing owned field without moving
+    var buf2: Vec<u8> = Vec.new()
+    buf2.push(9)
+    let wrap = BufWrap { buf: buf2, tag: 2 }
     let s8 = read_wrap_ref(wrap^) + read_wrap_ref(wrap^)
 
-    // 7. Nested `ref (a, b)` binding mode
+    // 7. Nested `(pa, pb)^` binding mode
     let pair: (i32, i32) = (1, 4)
     let (pa, pb)^ = pair
     let s9 = pa.* + pb.*
@@ -246,23 +246,23 @@ fn u3_conditional_partial_move_and_refill_drop_elab_native() {
     let src = r#"
 extern "C" fn putchar(c: i32) -> i32;
 
-resource Probe {
+struct Probe {
     code: i32
 }
 
 impl Drop for Probe {
-    fn drop(self: Self) {
-        unsafe { putchar(.code); }
+    fn drop(self~) {
+        unsafe { putchar(self.code); }
     }
 }
 
-package PairPkg {
-    manages a: Probe
-    manages b: Probe
+struct PairPkg {
+    a: Probe
+    b: Probe
 }
 
-package Single {
-    manages p: Probe
+struct Single {
+    p: Probe
 }
 
 struct PairRec {
@@ -270,32 +270,32 @@ struct PairRec {
     b: Single
 }
 
-package OuterPkg {
+struct OuterPkg {
     inner: PairPkg
-    manages c: Probe
+    c: Probe
 }
 
-// 1. Package conditional partial move WITHOUT refill.
+// 1. Struct conditional partial move WITHOUT refill.
 fn pkg_cond_move(cond: bool) {
     let p = PairPkg {
         a: Probe { code: 65 },
         b: Probe { code: 66 }
     }
     if cond {
-        let moved = give p.a
+        let moved = p.a
         // `moved` ('A') drops here; at function exit only `p.b` ('B') drops.
     }
     unsafe { putchar(124); }
 }
 
-// 2. Package conditional partial move + conditional refill (all 4 combinations).
+// 2. Struct conditional partial move + conditional refill (all 4 combinations).
 fn pkg_cond_move_cond_refill(do_move: bool, do_refill: bool) {
     var p = PairPkg {
         a: Probe { code: 65 },
         b: Probe { code: 66 }
     }
     if do_move {
-        let moved = give p.a
+        let moved = p.a
     }
     if do_refill {
         p.a = Probe { code: 67 }
@@ -303,14 +303,14 @@ fn pkg_cond_move_cond_refill(do_move: bool, do_refill: bool) {
     unsafe { putchar(124); }
 }
 
-// 3. Package conditional partial move + UNCONDITIONAL refill.
+// 3. Struct conditional partial move + UNCONDITIONAL refill.
 fn pkg_cond_move_uncond_refill(do_move: bool) -> i32 {
     var p = PairPkg {
         a: Probe { code: 65 },
         b: Probe { code: 66 }
     }
     if do_move {
-        let moved = give p.a
+        let moved = p.a
     }
     p.a = Probe { code: 67 }
     unsafe { putchar(124); }
@@ -357,33 +357,33 @@ fn nested_cond_move(do_move: bool) {
         c: Probe { code: 99 }
     }
     if do_move {
-        let moved = give o.inner.a
+        let moved = o.inner.a
     }
     unsafe { putchar(124); }
 }
 
-// 7. Store/ByteBuffer conditional partial move + refill (real heap owners).
-package StoreHolder {
-    manages items: Store<i64>
-    manages buf: ByteBuffer
+// 7. Vec conditional partial move + refill (real heap owners).
+struct StoreHolder {
+    items: Vec<i64>
+    buf: Vec<u8>
 }
 
 fn store_partial_refill(do_move: bool) -> i32 {
-    let s1: Store<i64> = store_new()
-    if !store_reserve(s1, 1) { return -1 }
-    store_push(s1, 10)
-    var b1: ByteBuffer = bytes_new()
-    bytes_push(b1~, 7)
-    var h = StoreHolder { items: give s1, buf: give b1 }
+    var s1: Vec<i64> = Vec.new()
+    if !s1.reserve(1) { return -1 }
+    s1.push(10)
+    var b1: Vec<u8> = Vec.new()
+    b1.push(7)
+    var h = StoreHolder { items: s1, buf: b1 }
     if do_move {
-        let taken = give h.items
-        if store_len(taken) != 1 { return -2 }
+        let taken = h.items
+        if taken.len() != 1 { return -2 }
     }
-    let s2: Store<i64> = store_new()
-    if !store_reserve(s2, 1) { return -3 }
-    store_push(s2, 20)
-    h.items = give s2
-    return i32(store_at(h.items, 0).*) + i32(bytes_len(h.buf^))
+    var s2: Vec<i64> = Vec.new()
+    if !s2.reserve(1) { return -3 }
+    s2.push(20)
+    h.items = s2
+    return i32(h.items.at(0).*) + i32(h.buf.len())
 }
 
 fn main() -> i32 {
@@ -457,23 +457,23 @@ fn u3_error_union_partial_and_conditional_drop_native() {
     let src = r#"
 extern "C" fn putchar(c: i32) -> i32;
 
-resource Probe {
+struct Probe {
     code: i32
 }
 
 impl Drop for Probe {
-    fn drop(self: Self) {
-        unsafe { putchar(.code); }
+    fn drop(self~) {
+        unsafe { putchar(self.code); }
     }
 }
 
-package Pair {
-    manages a: Probe
-    manages b: Probe
+struct Pair {
+    a: Probe
+    b: Probe
 }
 
-package ErrOwner {
-    manages e: Probe
+struct ErrOwner {
+    e: Probe
 }
 
 fn make_pair_res(is_ok: bool) -> Pair!ErrOwner {
@@ -501,8 +501,8 @@ fn partial_ok_destructure(is_ok: bool) {
     unsafe { putchar(124); }
 }
 
-package OkOwner {
-    manages o: Probe
+struct OkOwner {
+    o: Probe
 }
 
 fn make_probe_res(is_ok: bool) -> OkOwner!ErrOwner {
@@ -573,18 +573,18 @@ fn main() -> i32 {
 fn u3_safety_negatives_safe_reject() {
     let dir = temp_dir("safety-negatives");
 
-    // Negative 1: Moving a non-Copy field out through a shared `&` nested pattern.
+    // Negative 1: Moving a non-Copy field out through a shared `^` nested pattern.
     check_rejected(
         &dir,
         "neg_move_through_shared_ref_pattern",
         r#"
-package Holder {
-    manages buf: ByteBuffer
+struct Holder {
+    buf: Vec<u8>
 }
 
 fn bad(r: Holder^) -> i32 {
     let Holder { buf: b }^ = r
-    return i32(bytes_len(b^))
+    return i32(b.len())
 }
 
 fn main() -> i32 {
@@ -599,13 +599,13 @@ fn main() -> i32 {
         &dir,
         "neg_move_through_mut_ref_pattern",
         r#"
-package Holder {
-    manages buf: ByteBuffer
+struct Holder {
+    buf: Vec<u8>
 }
 
 fn bad(r: Holder~) -> i32 {
     let Holder { buf: b }~ = r
-    return i32(bytes_len(b^))
+    return i32(b.len())
 }
 
 fn main() -> i32 {
@@ -668,17 +668,17 @@ fn main() -> i32 {
         &dir,
         "neg_use_maybe_uninit_field",
         r#"
-package Pair {
-    manages a: ByteBuffer
-    manages b: ByteBuffer
+struct Pair {
+    a: Vec<u8>
+    b: Vec<u8>
 }
 
 fn bad(cond: bool) -> i32 {
-    let p = Pair { a: bytes_new(), b: bytes_new() }
+    let p = Pair { a: Vec.new(), b: Vec.new() }
     if cond {
-        let taken = give p.a
+        let taken = p.a
     }
-    return i32(bytes_len(p.a^))
+    return i32(p.a.len())
 }
 
 fn main() -> i32 {
@@ -693,22 +693,22 @@ fn main() -> i32 {
         &dir,
         "neg_partial_move_user_drop",
         r#"
-package Wrap {
-    manages buf: ByteBuffer
+struct Wrap {
+    buf: Vec<u8>
 }
 
-resource Guard {
+struct Guard {
     inner: Wrap
 }
 
 impl Drop for Guard {
-    fn drop(self: Self) {
-        let _ = .inner
+    fn drop(self~) {
+        let _ = self.inner.buf.len()
     }
 }
 
 fn bad(cond: bool) -> i32 {
-    let g = Guard { inner: Wrap { buf: bytes_new() } }
+    let g = Guard { inner: Wrap { buf: Vec.new() } }
     if cond {
         let taken = g.inner
     }

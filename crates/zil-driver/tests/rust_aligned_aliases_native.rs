@@ -13,16 +13,16 @@ fn vec_store_view_and_store_view_mut_execute_natively() {
     let dir = temp_dir("rust-aliases-vec-store-view");
     let src = r#"
 pub fn main() -> i32 {
-    var xs: Store<i64> = store_new()
-    if !store_reserve(xs, 4) { return 1 }
-    store_push(xs, 10)
-    store_push(xs, 20)
-    store_push(xs, 12)
+    var xs: Vec<i64> = Vec.new()
+    if !xs.reserve(4) { return 1 }
+    xs.push(10)
+    xs.push(20)
+    xs.push(12)
     if true {
-        let s: [i64]~ = store_view_mut(xs)
+        let s: [i64]~ = xs.as_mut_slice()
         s[1] = s[1] + 5
     }
-    let ro: [i64]^ = store_view(xs)
+    let ro: [i64]^ = xs.as_slice()
     let total = ro[0] + ro[1] + ro[2]
     if total == 47 { return 0 }
     return 2
@@ -37,11 +37,11 @@ fn store_view_rejects_concurrent_store_mutation() {
     let dir = temp_dir("rust-aliases-store-view-conflict");
     let src = r#"
 pub fn main() -> i32 {
-    var xs: Store<i64> = store_new()
-    store_reserve(xs, 4)
-    store_push(xs, 1)
-    let ro: [i64]^ = store_view(xs)
-    store_push(xs, 2)
+    var xs: Vec<i64> = Vec.new()
+    xs.reserve(4)
+    xs.push(1)
+    let ro: [i64]^ = xs.as_slice()
+    xs.push(2)
     return i32(ro[0])
 }
 "#;

@@ -225,10 +225,10 @@ fn main() -> i32 {
     )
     if s != 36 { return 1 }
 
-    // Large capture environment (>80 bytes) mixing owned ByteBuffer + multiple scalars.
-    let buf = bytes_new()
-    bytes_reserve(buf, 8)
-    bytes_push(buf, 7u8)
+    // Large capture environment (>80 bytes) mixing owned Vec<u8> + multiple scalars.
+    var buf: Vec<u8> = Vec.new()
+    let _ = buf.reserve(8)
+    buf.push(7u8)
     let k0: i64 = 10
     let k1: i64 = 20
     let k2: i64 = 30
@@ -239,7 +239,7 @@ fn main() -> i32 {
     let k7: i64 = 80
     var acc: i64 = 0
     var large_cb = move (x: i64) -> i64 => {
-        acc = acc + x + k0 + k1 + k2 + k3 + k4 + k5 + k6 + k7 + bytes_len(buf)
+        acc = acc + x + k0 + k1 + k2 + k3 + k4 + k5 + k6 + k7 + buf.len()
         return acc
     }
     let total = call_twice(large_cb~, 1)
@@ -263,7 +263,7 @@ fn l4_c_abi_safety_negatives_and_raw_wire_ccallback_rejected() {
         (
             "capturing_closure_c_callback.zil",
             r#"
-extern "C" fn take_cb(cb: extern "C" fn(i32) -> i32) -> i32 contract { provides(static_callbacks()); effects(ffi); };
+extern "C" fn take_cb(cb: extern "C" fn(i32) -> i32) -> i32;
 fn main() -> i32 {
     let k: i32 = 5
     let cl = (x: i32) -> i32 => x + k
@@ -275,8 +275,8 @@ fn main() -> i32 {
         (
             "non_pod_package_extern.zil",
             r#"
-package Owned { manages b: ByteBuffer }
-extern "C" fn bad(p: Owned^) -> i32 contract { provides(noescape(p)); effects(ffi); };
+struct Owned { b: Vec<u8> }
+extern "C" fn bad(p: Owned^) -> i32;
 fn main() -> i32 { return 0 }
 "#,
             "E-FFI-DECLARATION",

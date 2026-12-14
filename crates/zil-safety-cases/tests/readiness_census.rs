@@ -488,7 +488,7 @@ fn helper_and_readiness_explicit_manifest() {
             "tests/language-readiness/controls/static-trait-control.zil",
             Expected::Admitted,
         ),
-        // tests/language-readiness/store-allocation (4/4 Admitted)
+        // tests/language-readiness/store-allocation (3/3 Admitted)
         (
             "tests/language-readiness/store-allocation/allocation.zil",
             Expected::Admitted,
@@ -499,10 +499,6 @@ fn helper_and_readiness_explicit_manifest() {
         ),
         (
             "tests/language-readiness/store-allocation/shared.zil",
-            Expected::Admitted,
-        ),
-        (
-            "tests/language-readiness/store-allocation/std-store.zil",
             Expected::Admitted,
         ),
         // tests/language-readiness/store-lending (4/4 Admitted)
@@ -522,17 +518,13 @@ fn helper_and_readiness_explicit_manifest() {
             "tests/language-readiness/store-lending/shared-owned-element-return.zil",
             Expected::Admitted,
         ),
-        // tests/language-readiness/store-mutation (2/2 Admitted)
+        // tests/language-readiness/store-mutation (1/1 Admitted)
         (
             "tests/language-readiness/store-mutation/direct.zil",
             Expected::Admitted,
         ),
-        (
-            "tests/language-readiness/store-mutation/std-store.zil",
-            Expected::Admitted,
-        ),
     ];
 
-    assert_eq!(manifest.len(), 60);
+    assert_eq!(manifest.len(), 58);
     verify_manifest(&root, &discovered, manifest);
 }

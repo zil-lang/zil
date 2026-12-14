@@ -266,14 +266,14 @@ ZIL 同时支持零开销静态分发闭包与显式 `dyn Trait` 动态派发：
 
 - **闭包写法**：`(x: i64) -> i64 => expr` 或带块体 `() -> i64 => { ... }`；加 `move` 按值捕获外部状态（如 `move (v: i64) -> i64 => v + base`）。
 - **高阶函数约束**：通过 `Fn` / `FnMut` / `FnOnce` 区分只读可重入、可变可重入与一次性消费闭包。
-- **动态派发（`OwnedDyn<dyn Trait>`）**：ZIL 不做隐式堆装箱；需要运行时多态对象时，显式调用 `owned_dyn::<dyn Trait>(value)`（若实现包含借入上下文则显式标注 `Context<'a>`），返回可失败的 `DynCreateError!OwnedDyn<dyn Trait>`，并在离开作用域时自动执行具体类型的析构与堆释放。
+- **动态派发（`Box<dyn Trait>`）**：ZIL 不做隐式堆装箱；需要运行时多态对象时，显式调用 `box_new::<dyn Trait>(value)`（若实现包含借入上下文则显式标注 `Context<@a>`），返回可失败的 `Box<dyn Trait>!DynCreateError`，并在离开作用域时自动执行具体类型的析构与堆释放。
 
 ```zil
 trait Metric {
     fn score(self: Self^) -> i64;
 }
 
-struct Linear {
+struct Identity {
     base: i64
 }
 
@@ -281,7 +281,7 @@ struct Doubled {
     base: i64
 }
 
-impl Metric for Linear {
+impl Metric for Identity {
     fn score(self: Self^) -> i64 {
         return self.base
     }
@@ -297,15 +297,15 @@ fn apply_twice<F: FnMut(i64) -> i64>(x: i64, f: F~) -> i64 {
     return f(f(x))
 }
 
-fn make_metric(doubled: bool, base: i64) -> OwnedDyn<dyn Metric>!DynCreateError {
+fn make_metric(doubled: bool, base: i64) -> Box<dyn Metric>!DynCreateError {
     if doubled {
-        return owned_dyn::<dyn Metric>(Doubled { base: base })
+        return box_new::<dyn Metric>(Doubled { base: base })
     }
-    return owned_dyn::<dyn Metric>(Linear { base: base })
+    return box_new::<dyn Metric>(Identity { base: base })
 }
 
 fn eval_dyn(doubled: bool, base: i64) -> i64!DynCreateError {
-    let target: OwnedDyn<dyn Metric> = make_metric(doubled, base)!
+    let target: Box<dyn Metric> = make_metric(doubled, base)!
     return target.score()
 }
 
@@ -463,12 +463,12 @@ ZIL 采用**非染色无栈异步与结构化并发**：
 
 - **`go { ... }` / `go f(args)`**：在当前词法域派生结构化子任务并返回 `Task<@s, T>` 句柄；若捕获与返回满足 `Send`，任务可并行调度到工作线程，否则自动固定到当前任务协作推进。离开作用域前自动等待或取消并排空全部子任务，杜绝悬垂借用。
 - **`std.task`**：提供 `Signal`、`Limit`、`Chan<T>`、`TaskSet<@s, T>`、`try_join`、`timeout_ms`、`task.Mutex<T>` 等异步原语。
-- **`Mutex<T>`**：通过 `mutex_create(init)!` 创建，`mutex_lock(m)` 返回 `SyncOnly` 仿射 `MutexGuard`，离开作用域时自动确定性解锁，且静态禁止跨越挂起点持有。
+- **`Mutex<T>`**：通过 `mutex_create(init)!` 创建，`mutex_lock(m^)` 返回 `SyncOnly` 仿射 `MutexGuard`，离开作用域时自动确定性解锁，且静态禁止跨越挂起点持有。
 
 ```zil
 import std.task
 
-fn add_five(cell: Mutex<i64>) {
+fn add_five(cell: Mutex<i64>^) {
     var guard = mutex_lock(cell)
     let value = mutex_value(guard~)
     value.* += 5
@@ -478,17 +478,17 @@ fn run_concurrent() -> i32!MutexCreateError {
     let cell = mutex_create(10i64)!
     let sig = task.Signal.new()
     let child = go {
-        add_five(cell)
+        add_five(cell^)
         sig.fire()
         return 1
     }
     sig.wait()
-    add_five(cell)
+    add_five(cell^)
     let child_rc = child.wait()
     if child_rc != 1 {
         return 2
     }
-    var guard = mutex_lock(cell)
+    var guard = mutex_lock(cell^)
     let final_val = mutex_value(guard~).*
     mutex_unlock(guard)
     if final_val == 20 {

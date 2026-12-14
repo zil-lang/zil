@@ -1,5 +1,5 @@
 struct Tag<@s>{p:i64^s}
-resource Mark{n:i32}
+struct Mark{n:i32}
 fn twice<@s,F:Fn(Tag<@s>^)->i32>(f:F^,x:Tag<@s>^)->i32{return f(x)+f(x)}
 fn apply<@s>(left:Tag<@s>^)->i32{
     let mark=Mark{n:7};

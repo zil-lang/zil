@@ -112,11 +112,6 @@ CAPABILITY_TARGETS: dict[str, list[tuple[str, str]]] = {
         ("zil-driver", "l1_borrowed_ownership_native"),
         ("zil-driver", "u5_field_borrows_and_closure_captures_native"),
         ("zil-driver", "multi_input_borrows_and_generic_lending_native"),
-        ("zil-driver", "contract_state_protocol_native"),
-        ("zil-driver", "contract_replace_protocol_native"),
-        ("zil-driver", "contract_store_protocol_native"),
-        ("zil-driver", "contract_managed_and_nested_alias_native"),
-        ("zil-driver", "contract_projection_and_effects_native"),
     ],
     "dynamic-abstraction": [
         ("zil-driver", "l2_borrowed_dyn_provider_native"),
@@ -247,11 +242,6 @@ WINDOWS_CAPABILITY_TARGETS: dict[str, list[tuple[str, str]]] = {
         ("zil-driver", "l1_borrowed_ownership_native"),
         ("zil-driver", "u5_field_borrows_and_closure_captures_native"),
         ("zil-driver", "multi_input_borrows_and_generic_lending_native"),
-        ("zil-driver", "contract_state_protocol_native"),
-        ("zil-driver", "contract_replace_protocol_native"),
-        ("zil-driver", "contract_store_protocol_native"),
-        ("zil-driver", "contract_managed_and_nested_alias_native"),
-        ("zil-driver", "contract_projection_and_effects_native"),
     ],
     "dynamic-abstraction": [
         ("zil-driver", "l2_borrowed_dyn_provider_native"),

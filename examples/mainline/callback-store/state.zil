@@ -1,17 +1,17 @@
 import portable
 
-resource Mark { code: i32 }
-impl Drop for Mark { fn drop(self: Self) { portable.emit(.code) } }
+struct Mark { code: i32 }
+impl Drop for Mark { fn drop(self~) { portable.emit(self.code) } }
 
-pub package Pair<T,F> {
-    manages marker: Mark
+pub struct Pair<T,F> {
+    marker: Mark
     first: F
     second: F
     tag: T
 }
 
-package Item<T,F> {
-    manages marker: Mark
+struct Item<T,F> {
+    marker: Mark
     callback: F
     tag: T
 }
@@ -37,12 +37,12 @@ pub fn drive<T: Copy, G: FnMut([u8]~) -> i32>(
     pair: Pair<T,G>, values: [u8]~, count: i32
 ) -> (i32, T)!void {
     let tag = pair.tag
-    let items: Store<Item<T,G>> = store_new()
-    if !store_reserve(items, 2) { return (1, tag) }
-    store_push(items, Item::<T,G> {
+    let items: Vec<Item<T,G>> = Vec.new()
+    if !items.reserve(2) { return (1, tag) }
+    items.push(Item::<T, G> {
         marker: Mark { code: 49 }, callback: pair.first, tag: tag
     })
-    store_push(items, Item::<T,G> {
+    items.push(Item::<T, G> {
         marker: Mark { code: 50 }, callback: pair.second, tag: tag
     })
     var at = 0
@@ -53,28 +53,28 @@ pub fn drive<T: Copy, G: FnMut([u8]~) -> i32>(
             continue
         }
         if at == 4 { break }
-        let a = store_at_mut(items, 0)
+        let a = items.at_mut(0)
         let first = invoke(a.callback~, values, completed * 2 + 1)
         if first != 0 { return (first, tag) }
-        let b = store_at_mut(items, 1)
+        let b = items.at_mut(1)
         let second = invoke(b.callback~, values, completed * 2 + 1)
         if second != 0 { return (second, tag) }
-        let reverse_b = store_at_mut(items, 1)
+        let reverse_b = items.at_mut(1)
         let third = invoke(reverse_b.callback~, values, completed * 2 + 2)
         if third != 0 { return (third, tag) }
-        let reverse_a = store_at_mut(items, 0)
+        let reverse_a = items.at_mut(0)
         let fourth = invoke(reverse_a.callback~, values, completed * 2 + 2)
         if fourth != 0 { return (fourth, tag) }
         completed += 1
         at += 1
     }
-    if !store_reserve(items, 4) {
-        if store_len(items) != 2 || store_capacity(items) != 2 { return (8, tag) }
+    if !items.reserve(4) {
+        if items.len() != 2 || items.capacity() != 2 { return (8, tag) }
         return (1, tag)
     }
-    if store_len(items) != 2 || store_capacity(items) != 4 { return (8, tag) }
-    var last = store_pop(items)!
-    if store_len(items) != 1 { return (8, tag) }
+    if items.len() != 2 || items.capacity() != 4 { return (8, tag) }
+    var last = items.pop()!
+    if items.len() != 1 { return (8, tag) }
     if count > 0 {
         let final = invoke(last.callback~, values, completed * 2 + 1)
         if final != 0 { return (final, tag) }

@@ -4,7 +4,7 @@ trait Read{fn read(self:Self^)->i32;}
 impl<@a> Read for Provider<@a>{fn read(self:Self^)->i32{return self.pointer.*}}
 fn keep<F:Fn()->i32>(input:F)->F{return input}
 fn run<@a>(data:i32^a)->i32{
-    match owned_dyn::<dyn Read,Context<@a>>(Provider::<@a>{pointer:data}){
+    match box_new::<dyn Read,Context<@a>>(Provider::<@a>{pointer:data}){
         .err(_)=>{return 99},
         .ok(owner)=>{
             let callback=keep(move()=>owner.read());

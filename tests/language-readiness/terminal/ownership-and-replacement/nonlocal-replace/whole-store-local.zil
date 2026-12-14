@@ -1,7 +1,7 @@
 extern "C" fn putchar(code:i32)->i32;
-resource R{code:i32}
-impl Drop for R{fn drop(self:Self){unsafe{putchar(.code)}}}
-package P{manages owner:R;n:i32}
-fn populated(code:i32)->Store<P> contract{result(create)}{let cells:Store<P>=store_new();store_reserve(cells,1);store_push(cells,P{owner:R{code:code},n:42});return give cells}
-fn work()->i32{var cells=populated(65);cells=populated(66);let next=store_at_mut(cells,0);let current=next.owner;return next.n+current.code-66}
+struct R{code:i32}
+impl Drop for R{fn drop(self~) {unsafe{putchar(self.code)}}}
+struct P{owner:R;n:i32}
+fn populated(code:i32)->Vec<P>{let cells:Vec<P>=Vec.new();cells.reserve(1);cells.push(P{owner:R{code:code},n:42});return cells}
+fn work()->i32{var cells=populated(65);cells=populated(66);let next=cells.at_mut(0);let current=next.owner;return next.n+current.code-66}
 fn main()->i32{let seen=work();unsafe{putchar(48+seen/10);putchar(48+seen%10);putchar(10)}return 0}

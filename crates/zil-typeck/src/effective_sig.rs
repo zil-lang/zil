@@ -362,8 +362,6 @@ pub fn extract_effective_signature(
                 name: n.clone(),
                 const_ty: None,
                 copy: false,
-                sync_drop: false,
-                store_element: false,
                 maybe_linear: adt.maybe_linear_params.get(i).copied().unwrap_or(false),
                 send: true,
                 share: true,
@@ -375,8 +373,7 @@ pub fn extract_effective_signature(
         let is_send = collected.is_send(self_ty, &gen_infos, &mut types);
         let is_share = collected.is_share(self_ty, &gen_infos, &mut types);
         let is_linear = collected.is_linear(self_ty, &gen_infos, &mut types);
-        let is_copy = adt.kind != AdtKind::Resource
-            && !adt.user_drop
+        let is_copy = !adt.user_drop
             && !adt.is_linear
             && adt.scope_addr.is_none()
             && adt.variants.iter().all(|v| {
@@ -1043,8 +1040,7 @@ fn accumulate_variances(
             accumulate_variances(*inner, Variance::Invariant, types, ty_vars, reg_vars);
         }
         TyData::Opaque(
-            OpaqueKind::OwnedStore(inner)
-            | OpaqueKind::Pool(inner)
+            OpaqueKind::Pool(inner)
             | OpaqueKind::Vec(inner)
             | OpaqueKind::AsyncTask { result: inner, .. },
         ) => {
@@ -1057,9 +1053,7 @@ fn accumulate_variances(
         }
         TyData::Array { element, .. }
         | TyData::ArrayConst { element, .. }
-        | TyData::Slice(element)
-        | TyData::Managed(element)
-        | TyData::Desc(element) => {
+        | TyData::Slice(element) => {
             accumulate_variances(*element, pos, types, ty_vars, reg_vars);
         }
         TyData::ErrorUnion { ok, err } => {
@@ -1093,7 +1087,7 @@ fn accumulate_variances(
         | TyData::Closure { .. }
         | TyData::ImplCallable { .. }
         | TyData::Dyn { .. }
-        | TyData::OwnedDyn { .. }
+        | TyData::BoxDyn { .. }
         | TyData::SelfParam
         | TyData::Assoc { .. }
         | TyData::ConstParam(_)
@@ -1119,8 +1113,7 @@ fn ty_is_copy_simple(ty: Ty, items: &Items<'_>, types: &Types) -> bool {
         TyData::Array { element, .. } => ty_is_copy_simple(*element, items, types),
         TyData::Adt { adt, .. } => {
             let d = items.adt(*adt);
-            d.kind != AdtKind::Resource
-                && !d.user_drop
+            !d.user_drop
                 && !d.is_linear
                 && d.scope_addr.is_none()
                 && d.variants.iter().all(|v| {
@@ -1130,15 +1123,13 @@ fn ty_is_copy_simple(ty: Ty, items: &Items<'_>, types: &Types) -> bool {
                 })
         }
         TyData::Slice(_)
-        | TyData::Managed(_)
-        | TyData::Desc(_)
         | TyData::Opaque(_)
         | TyData::ErrorUnion { .. }
         | TyData::Union(_)
         | TyData::Closure { .. }
         | TyData::ImplCallable { .. }
         | TyData::Dyn { .. }
-        | TyData::OwnedDyn { .. }
+        | TyData::BoxDyn { .. }
         | TyData::Param(_)
         | TyData::SelfParam
         | TyData::Assoc { .. }
@@ -1153,14 +1144,8 @@ fn ty_is_copy_simple(ty: Ty, items: &Items<'_>, types: &Types) -> bool {
 
 fn ty_is_stable_addr(ty: Ty, items: &Items<'_>, types: &Types) -> bool {
     match types.data(ty) {
-        TyData::Opaque(
-            OpaqueKind::OwnedStore(_)
-            | OpaqueKind::ByteBuffer
-            | OpaqueKind::Pool(_)
-            | OpaqueKind::Vec(_)
-            | OpaqueKind::ScopeArena(_),
-        )
-        | TyData::OwnedDyn { .. }
+        TyData::Opaque(OpaqueKind::Pool(_) | OpaqueKind::Vec(_) | OpaqueKind::ScopeArena(_))
+        | TyData::BoxDyn { .. }
         | TyData::ScopePtr { .. } => true,
         TyData::Adt { adt, .. } => items.adt(*adt).scope_addr.is_some(),
         TyData::Unit
@@ -1175,8 +1160,6 @@ fn ty_is_stable_addr(ty: Ty, items: &Items<'_>, types: &Types) -> bool {
         | TyData::Slice(_)
         | TyData::Ref { .. }
         | TyData::RawPtr { .. }
-        | TyData::Managed(_)
-        | TyData::Desc(_)
         | TyData::Opaque(_)
         | TyData::ErrorUnion { .. }
         | TyData::FnPtr { .. }
@@ -1196,12 +1179,9 @@ fn ty_is_stable_addr(ty: Ty, items: &Items<'_>, types: &Types) -> bool {
 
 fn ty_needs_drop(ty: Ty, items: &Items<'_>, types: &Types, seen: &mut Vec<AdtRef>) -> bool {
     match types.data(ty) {
-        TyData::Managed(_)
-        | TyData::OwnedDyn { .. }
+        TyData::BoxDyn { .. }
         | TyData::Opaque(
-            OpaqueKind::OwnedStore(_)
-            | OpaqueKind::ByteBuffer
-            | OpaqueKind::Pool(_)
+            OpaqueKind::Pool(_)
             | OpaqueKind::Vec(_)
             | OpaqueKind::ScopeArena(_)
             | OpaqueKind::Mutex(_)
@@ -1246,7 +1226,6 @@ fn ty_needs_drop(ty: Ty, items: &Items<'_>, types: &Types, seen: &mut Vec<AdtRef
         | TyData::Ref { .. }
         | TyData::ScopePtr { .. }
         | TyData::RawPtr { .. }
-        | TyData::Desc(_)
         | TyData::Opaque(_)
         | TyData::FnPtr { .. }
         | TyData::Closure { .. }
@@ -1338,12 +1317,10 @@ fn format_ty_canonical(ty: Ty, items: &Items<'_>, types: &Types) -> String {
         other @ (TyData::Union(_)
         | TyData::Array { .. }
         | TyData::Slice(_)
-        | TyData::Managed(_)
-        | TyData::Desc(_)
         | TyData::Closure { .. }
         | TyData::ImplCallable { .. }
         | TyData::Dyn { .. }
-        | TyData::OwnedDyn { .. }
+        | TyData::BoxDyn { .. }
         | TyData::Assoc { .. }
         | TyData::ArrayConst { .. }
         | TyData::ConstParam(_)

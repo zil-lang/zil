@@ -2,9 +2,9 @@ struct Holder<@b>{pointer:i32^b}
 fn hold<@b>(pointer:i32^b)->Holder<@b>{return Holder::<@b>{pointer:pointer}}
 fn make<@a,@b>(holder:Holder<@b>~a,other:i32^b)->impl FnOnce()->Holder<@b>~a{
  return move()=>{
-  let pointer=give holder
+  let pointer=holder
   pointer.pointer=other
-  return give pointer
+  return pointer
  }
 }
 fn main()->i32{

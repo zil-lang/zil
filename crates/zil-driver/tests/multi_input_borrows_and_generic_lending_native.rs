@@ -99,16 +99,16 @@ fn assert_safe_reject(dir: &Path, name: &str, src: &str) {
 fn multi_input_shared_and_selective_lifetime_returns_native() {
     let dir = temp_dir("shared-and-selective");
     let src = r#"
-package Holder<@a> {
-    manages buf: ByteBuffer;
+struct Holder<@a> {
+    buf: Vec<u8>;
     tag: i32^a;
 }
 
 fn make_holder<@a>(tag: i32^a, byte: u8) -> Holder<@a> {
-    let b = bytes_new()
-    let _ = bytes_reserve(b, 4)
-    let _ = bytes_push(b, byte)
-    return Holder::<@a> { buf: give b, tag: tag }
+    var b: Vec<u8> = Vec.new()
+    let _ = b.reserve(4)
+    b.push(byte)
+    return Holder::<@a> { buf: b, tag: tag }
 }
 
 fn select_shared<@a>(a: i32^a, b: i32^a, take_a: bool) -> i32^a {
@@ -116,7 +116,7 @@ fn select_shared<@a>(a: i32^a, b: i32^a, take_a: bool) -> i32^a {
     return b
 }
 
-fn choose_generic<@a, T: Value>(a: T^a, b: T^a, take_a: bool) -> T^a {
+fn choose_generic<@a, T>(a: T^a, b: T^a, take_a: bool) -> T^a {
     if take_a { return a }
     return b
 }
@@ -149,16 +149,16 @@ fn main() -> i32 {
     let s1 = pick_slice("hello", "world!", false)
     let sum1 = r1.* + r2.* + g1.* + i32(s1.len())
 
-    // Selective lifetime: `r_only_x` depends only on `x` ('a), so `y` ('b) can be mutated while `r_only_x` is live.
+    // Selective lifetime: `r_only_x` depends only on `x` (@a), so `y` (@b) can be mutated while `r_only_x` is live.
     let r_only_x = pick_first(x^, y^)
     y += 5
     let sum2 = r_only_x.* + y
 
-    // Multi-input shared return of owning Package holding an external borrow.
+    // Multi-input shared return of owning struct holding an external borrow.
     let h1 = make_holder(x^, 65u8)
     let h2 = make_holder(x^, 66u8)
     let picked = choose_holder(h1^, h2^, false)
-    let pv = bytes_view(picked.buf)
+    let pv = picked.buf.as_slice()
     let sum3 = picked.tag.* + i32(pv[0])
 
     // sum1 = 10 + 20 + 20 + 6 = 56
@@ -393,13 +393,13 @@ trait ByteView {
     fn view_bytes(self: Self^) -> [u8]^;
 }
 
-package OwnedDoc {
-    manages buf: ByteBuffer;
+struct OwnedDoc {
+    buf: Vec<u8>;
 }
 
 impl ByteView for OwnedDoc {
     fn view_bytes(self: Self^) -> [u8]^ {
-        return bytes_view(self.buf)
+        return self.buf.as_slice()
     }
 }
 
@@ -414,14 +414,14 @@ impl<@a> ByteView for SliceView<@a> {
 }
 
 fn make_doc(text: [u8]^) -> OwnedDoc {
-    let b = bytes_new()
-    let _ = bytes_reserve(b, text.len())
+    var b: Vec<u8> = Vec.new()
+    let _ = b.reserve(text.len())
     var i: i64 = 0
     while i < text.len() {
-        let _ = bytes_push(b, text[i])
+        b.push(text[i])
         i += 1
     }
-    return OwnedDoc { buf: give b }
+    return OwnedDoc { buf: b }
 }
 
 fn pick_longer<@a, A: ByteView, B: ByteView>(a: A^a, b: B^a) -> [u8]^a {
@@ -431,9 +431,9 @@ fn pick_longer<@a, A: ByteView, B: ByteView>(a: A^a, b: B^a) -> [u8]^a {
     return vb
 }
 
-fn pick_store_elem<T: StoreElement>(items: Store<T>, first: i64, second: i64, use_first: bool) -> T^ {
-    if use_first { return store_at(items, first) }
-    return store_at(items, second)
+fn pick_store_elem<T>(items: Vec<T>^, first: i64, second: i64, use_first: bool) -> T^ {
+    if use_first { return items.at(first) }
+    return items.at(second)
 }
 
 fn main() -> i32 {
@@ -442,11 +442,11 @@ fn main() -> i32 {
     let longer = pick_longer(doc^, slice^)
     let len1 = i32(longer.len())
 
-    let docs: Store<OwnedDoc> = store_new()
-    let _ = store_reserve(docs, 4)
-    let _ = store_push(docs, make_doc("one"))
-    let _ = store_push(docs, make_doc("twenty-two"))
-    let picked = pick_store_elem(docs, 0, 1, false)
+    var docs: Vec<OwnedDoc> = Vec.new()
+    let _ = docs.reserve(4)
+    docs.push(make_doc("one"))
+    docs.push(make_doc("twenty-two"))
+    let picked = pick_store_elem(docs^, 0, 1, false)
     let len2 = i32(picked.view_bytes().len())
 
     // 11 + 10 = 21
@@ -456,38 +456,38 @@ fn main() -> i32 {
     let entry = write_source(&dir, "pos.zil", src);
     assert_eq!(build_and_run_dual(&dir, &entry), 21);
 
-    // Negative 1: mutating `Store<OwnedDoc>` via `store_push` while a reference borrowed via
+    // Negative 1: mutating `Vec<OwnedDoc>` via `push` while a reference borrowed via
     // generic `pick_store_elem` is still live must be rejected!
     assert_safe_reject(
         &dir,
         "neg_store_push_while_generic_lending_live",
         r#"
-package OwnedDoc {
-    manages buf: ByteBuffer;
+struct OwnedDoc {
+    buf: Vec<u8>;
 }
 
 fn make_doc() -> OwnedDoc {
-    return OwnedDoc { buf: bytes_new() }
+    return OwnedDoc { buf: Vec.new() }
 }
 
-fn pick_store_elem<T: StoreElement>(items: Store<T>, first: i64, second: i64, use_first: bool) -> T^ {
-    if use_first { return store_at(items, first) }
-    return store_at(items, second)
+fn pick_store_elem<T>(items: Vec<T>^, first: i64, second: i64, use_first: bool) -> T^ {
+    if use_first { return items.at(first) }
+    return items.at(second)
 }
 
 fn main() -> i32 {
-    let docs: Store<OwnedDoc> = store_new()
-    let _ = store_reserve(docs, 4)
-    let _ = store_push(docs, make_doc())
-    let _ = store_push(docs, make_doc())
-    let picked = pick_store_elem(docs, 0, 1, false)
-    let _ = store_push(docs, make_doc())
-    return i32(bytes_len(picked.buf))
+    var docs: Vec<OwnedDoc> = Vec.new()
+    let _ = docs.reserve(4)
+    docs.push(make_doc())
+    docs.push(make_doc())
+    let picked = pick_store_elem(docs^, 0, 1, false)
+    docs.push(make_doc())
+    return i32(picked.buf.len())
 }
 "#,
     );
 
-    // Negative 2: returning a local slice through an impl<life a> unannotated `&[u8]` trait method must be rejected.
+    // Negative 2: returning a local slice through an impl<@a> unannotated `[u8]^` trait method must be rejected.
     assert_safe_reject(
         &dir,
         "neg_dangling_unannotated_lending_method",
@@ -518,7 +518,7 @@ fn main() -> i32 {
 "#,
     );
 
-    // Negative 3: mutating the backing array while an unannotated `&[u8]` view from `SliceView<'a>::view_bytes` is live must be rejected.
+    // Negative 3: mutating the backing array while an unannotated `[u8]^` view from `SliceView<@a>::view_bytes` is live must be rejected.
     assert_safe_reject(
         &dir,
         "neg_mutate_backing_while_unannotated_lending_live",
@@ -547,7 +547,7 @@ fn main() -> i32 {
 "#,
     );
 
-    // Negative 4: mixed named + unannotated tuple return MUST still reject returning `'b` where `'a` is declared.
+    // Negative 4: mixed named + unannotated tuple return MUST still reject returning `@b` where `@a` is declared.
     assert_safe_reject(
         &dir,
         "neg_mixed_named_and_unannotated_region_sneak",
@@ -565,7 +565,7 @@ fn main() -> i32 {
 "#,
     );
 
-    // Negative 5: mutating backing array of `SliceView<'_>` while `pick_longer(&doc, &slice)` result is live must be rejected.
+    // Negative 5: mutating backing array of `SliceView<@_>` while `pick_longer(doc^, slice^)` result is live must be rejected.
     assert_safe_reject(
         &dir,
         "neg_mutate_slice_backing_while_pick_longer_live",
@@ -574,13 +574,13 @@ trait ByteView {
     fn view_bytes(self: Self^) -> [u8]^;
 }
 
-package OwnedDoc {
-    manages buf: ByteBuffer;
+struct OwnedDoc {
+    buf: Vec<u8>;
 }
 
 impl ByteView for OwnedDoc {
     fn view_bytes(self: Self^) -> [u8]^ {
-        return bytes_view(self.buf)
+        return self.buf.as_slice()
     }
 }
 
@@ -602,7 +602,7 @@ fn pick_longer<@a, A: ByteView, B: ByteView>(a: A^a, b: B^a) -> [u8]^a {
 }
 
 fn main() -> i32 {
-    let doc = OwnedDoc { buf: bytes_new() }
+    let doc = OwnedDoc { buf: Vec.new() }
     var raw = [65u8, 66u8, 67u8]
     let sv = SliceView::<@_> { data: raw[..]^ }
     let picked = pick_longer(doc^, sv^)

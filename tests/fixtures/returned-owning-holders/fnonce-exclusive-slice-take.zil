@@ -1,4 +1,4 @@
-fn make<@a>(bytes:[u8]~a)->impl FnOnce()->[u8]~a{return move()=>give bytes}
+fn make<@a>(bytes:[u8]~a)->impl FnOnce()->[u8]~a{return move()=>bytes}
 fn main()->i32{
  var bytes=[7u8,20u8,21u8,9u8]
  let f=make(bytes[1..3]~)

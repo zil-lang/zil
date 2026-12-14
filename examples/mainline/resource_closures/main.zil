@@ -33,7 +33,7 @@ fn consumed() -> i32 {
     let s = token.make(66)
     let once = move () => {
         token.read(s)
-        token.consume(give r, 2)
+        token.consume(r, 2)
         9
     }
     if once() != 9 { return 1 }

@@ -197,25 +197,10 @@ impl<'a> Migrator<'a> {
         for w in &f.where_clause {
             self.collect_where(w, edits);
         }
-        for c in &f.contract {
-            for t in &c.terms {
-                self.collect_contract_term(t, edits);
-            }
-        }
         match &f.body {
             FunctionBody::Block(b) => self.collect_block(b, edits),
             FunctionBody::Expression(e) => self.collect_expr(e, edits),
             FunctionBody::Declaration => {}
-        }
-    }
-
-    fn collect_contract_term(&self, t: &ContractTerm, edits: &mut Vec<Edit>) {
-        self.collect_generic_args(&t.type_args, edits);
-        for a in &t.arguments {
-            self.collect_contract_term(a, edits);
-        }
-        if let Some(i) = &t.index {
-            self.collect_contract_term(i, edits);
         }
     }
 
@@ -724,7 +709,6 @@ impl<'a> Migrator<'a> {
                 | ExprKind::Pipeline { .. }
                 | ExprKind::Not { .. }
                 | ExprKind::Neg { .. }
-                | ExprKind::Give { .. }
                 | ExprKind::Closure { .. }
                 | ExprKind::Go { .. }
                 | ExprKind::Return(_)
@@ -749,7 +733,6 @@ impl<'a> Migrator<'a> {
             | ExprKind::Continue => {}
             ExprKind::Group(inner)
             | ExprKind::Neg { expr: inner }
-            | ExprKind::Give { expr: inner }
             | ExprKind::Place { expr: inner, .. }
             | ExprKind::AddrOf { expr: inner, .. }
             | ExprKind::MetaEval(inner)

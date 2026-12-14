@@ -232,70 +232,76 @@ fn emit(code: i32) {
     unsafe { putchar(code) }
 }
 
-resource ResA {
+struct ResA {
     code: i32,
 }
 impl Drop for ResA {
-    fn drop(self: Self) {
-        emit(.code)
+    fn drop(self~) {
+        emit(self.code)
     }
 }
 
-resource ResB {
+struct ResB {
     code: i32,
 }
 impl Drop for ResB {
-    fn drop(self: Self) {
-        emit(.code)
+    fn drop(self~) {
+        emit(self.code)
     }
 }
 
-fn make_res(pick_a: bool, c: i32) -> Managed<ResA> | Managed<ResB> {
+fn make_res(pick_a: bool, c: i32) -> ResA | ResB {
     if pick_a {
         return ResA { code: c }
     }
     return ResB { code: c }
 }
 
-fn make_buf_or_store(pick_buf: bool) -> ByteBuffer | Store<i64>
-    contract { result(give) }
-{
-    if pick_buf {
-        let b = bytes_new()
-        let _ = bytes_reserve(b, 2)
-        bytes_push(b, 65u8)
-        bytes_push(b, 66u8)
-        return give b
-    }
-    let s: Store<i64> = store_new()
-    let _ = store_reserve(s, 2)
-    store_push(s, 10i64)
-    store_push(s, 32i64)
-    return give s
+struct BytesOwner {
+    buf: Vec<u8>,
 }
 
-fn inspect_buf_or_store(u: Managed<ByteBuffer> | Managed<Store<i64>>) -> i64 {
+struct IntsOwner {
+    items: Vec<i64>,
+}
+
+fn make_buf_or_store(pick_buf: bool) -> BytesOwner | IntsOwner {
+    if pick_buf {
+        var b: Vec<u8> = Vec.new()
+        let _ = b.reserve(2)
+        b.push(65u8)
+        b.push(66u8)
+        return BytesOwner { buf: b }
+    }
+    var s: Vec<i64> = Vec.new()
+    let _ = s.reserve(2)
+    s.push(10i64)
+    s.push(32i64)
+    return IntsOwner { items: s }
+}
+
+fn inspect_buf_or_store(u: BytesOwner | IntsOwner) -> i64 {
     match u {
-        ByteBuffer(b) => { return bytes_len(b) }
-        Store(s) => { return store_len(s) * 10 }
+        BytesOwner(b) => { return b.buf.len() }
+        IntsOwner(s) => { return s.items.len() * 10 }
     }
 }
 
 fn scope_exit_a() {
-    let u: Managed<ResA> | Managed<ResB> = make_res(true, 65)
+    let u: ResA | ResB = make_res(true, 65)
 }
 
 fn scope_exit_b() {
-    let u: Managed<ResB> | Managed<ResA> = make_res(false, 66)
+    let u: ResB | ResA = make_res(false, 66)
 }
 
 fn scope_reassign() {
-    var u: Managed<ResA> | Managed<ResB> = make_res(true, 67)
+    var u: ResA | ResB = make_res(true, 67)
     u = make_res(false, 68)
 }
 
 fn scope_match_move() {
-    let u: Managed<ResA> | Managed<ResB> = make_res(true, 69)
+    let u: ResA | ResB = make_res(true, 69)
     match u {
         ResA(a) => {
             emit(109)
@@ -358,16 +364,16 @@ fn main() -> i32 { return f(1) }
 "#,
     );
 
-    // 4. Double-consume / use-after-move of owning `Managed<ResA> | Managed<ResB>`.
+    // 4. Double-consume / use-after-move of owning `ResA | ResB`.
     assert_safe_reject(
         "neg_double_consume",
         r#"
-resource ResA { code: i32 }
-impl Drop for ResA { fn drop(self: Self) {} }
-resource ResB { code: i32 }
-impl Drop for ResB { fn drop(self: Self) {} }
+struct ResA { code: i32 }
+impl Drop for ResA { fn drop(self~) {} }
+struct ResB { code: i32 }
+impl Drop for ResB { fn drop(self~) {} }
 
-fn eat(u: Managed<ResA> | Managed<ResB>) {
+fn eat(u: ResA | ResB) {
     match u {
         ResA(a) => {}
         ResB(b) => {}
@@ -375,7 +381,7 @@ fn eat(u: Managed<ResA> | Managed<ResB>) {
 }
 
 fn main() -> i32 {
-    let u: Managed<ResA> | Managed<ResB> = ResA { code: 1 }
+    let u: ResA | ResB = ResA { code: 1 }
     eat(u)
     eat(u)
     return 0

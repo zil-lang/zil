@@ -321,11 +321,11 @@ fn sync_only_mutex_guard_unlocked_before_yield_now_accepted_native() {
 fn main() -> i32 {
     match mutex_create(10) {
         .ok(m) => {
-            var g = mutex_lock(m)
+            var g = mutex_lock(m^)
             let v = mutex_value(g~).*
             mutex_unlock(g)
             yield_now()
-            var g2 = mutex_lock(m)
+            var g2 = mutex_lock(m^)
             let p2 = mutex_value(g2~)
             p2.* = v + 17
             let out = p2.*
@@ -483,7 +483,7 @@ fn sync_only_mutex_guard_held_across_yield_now_rejected() {
 fn main() -> i32 {
     match mutex_create(10) {
         .ok(m) => {
-            var g = mutex_lock(m)
+            var g = mutex_lock(m^)
             yield_now()
             let v = mutex_value(g~).*
             mutex_unlock(g)
@@ -503,7 +503,7 @@ fn helper() {
 fn main() -> i32 {
     match mutex_create(10) {
         .ok(m) => {
-            var g = mutex_lock(m)
+            var g = mutex_lock(m^)
             helper()
             let v = mutex_value(g~).*
             mutex_unlock(g)

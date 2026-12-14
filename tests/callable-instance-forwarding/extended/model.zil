@@ -2,30 +2,30 @@ extern "C" fn getchar()->i32;
 extern "C" fn putchar(code:i32)->i32;
 pub fn read()->i32{unsafe{return getchar()}}
 pub fn emit(code:i32){unsafe{putchar(code)}}
-pub resource Mark{pub code:i32}
-impl Drop for Mark{fn drop(self:Self){emit(.code)}}
+pub struct Mark{pub code:i32}
+impl Drop for Mark{fn drop(self~) {emit(self.code)}}
 pub enum Fault{NoMemory,Cancelled}
-pub package Leaf{manages mark:Mark;manages bytes:ByteBuffer;pub code:i32}
-pub package Items{manages values:Store<Leaf>}
+pub struct Leaf{mark:Mark;bytes:Vec<u8>;pub code:i32}
+pub struct Items{values:Vec<Leaf>}
 pub enum Packet{Empty,Stored(Items)}
-pub package FaultData{pub packet:Packet}
+pub struct FaultData{pub packet:Packet}
 pub fn prepare(base:i32,cancel:bool)->Items!Fault{
-    let values:Store<Leaf>=store_new()
-    if !store_reserve(values,2){return Fault.NoMemory}
+    let values:Vec<Leaf>=Vec.new()
+    if !values.reserve(2){return Fault.NoMemory}
     for i in 0..2{
         let mark=Mark{code:base+i}
-        let bytes=bytes_new()
-        if !bytes_reserve(bytes,1){return Fault.NoMemory}
-        bytes_push(bytes,85u8)
-        store_push(values,Leaf{mark:give mark,bytes:give bytes,code:85})
+        let bytes=Vec.new()
+        if !bytes.reserve(1){return Fault.NoMemory}
+        bytes.push(85u8)
+        values.push(Leaf{mark:mark,bytes:bytes,code:85})
     }
     if cancel{return Fault.Cancelled}
-    return Items{values:give values}
+    return Items{values:values}
 }
 pub fn checked(items:Items)->Items{
-    if store_len(items.values)!=2{emit(88)}
+    if items.values.len()!=2{emit(88)}
     for i in 0..2{
-        let leaf=store_at(items.values,i64(i))
+        let leaf=items.values.at(i64(i))
         if leaf.code!=85{emit(88)}
     }
     return items

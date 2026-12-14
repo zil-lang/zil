@@ -1,7 +1,7 @@
 import helpers
 
 struct Row { byte: u8, wide: i64 }
-fn discard(give buffer: ByteBuffer) {}
+fn discard(buffer: Vec<u8>) {}
 fn sum(values: [u8]^) -> i64 {
     var result: i64 = 0
     var at: i64 = 0
@@ -63,9 +63,9 @@ pub fn check() -> i32 {
 
     // Consuming an empty owned buffer makes the concrete environment FnOnce
     // without introducing an allocation into this ABI control.
-    let owned = bytes_new()
+    let owned = Vec.new()
     let once = move (input: [u8]~) => {
-        discard(give owned)
+        discard(owned)
         input[0] += 1u8
         return i32(input[0])
     }

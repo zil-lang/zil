@@ -1,7 +1,7 @@
 extern "C" fn putchar(code:i32)->i32;
 struct Tag<@s>{p:i64^s}
-resource Mark{code:i32}
-impl Drop for Mark{fn drop(self:Self){unsafe{putchar(.code)}}}
+struct Mark{code:i32}
+impl Drop for Mark{fn drop(self~) {unsafe{putchar(self.code)}}}
 fn peek<@s,@env,F:Fn(Tag<@s>^)->i32^>(f:F^env,x:Tag<@s>^)->i32^env{return f(x)}
 fn dispatch<@s,F:FnOnce(Tag<@s>^)->i32,G:FnMut(Tag<@s>^)->i32,H:Fn(Tag<@s>^)->i32,K:FnOnce(Tag<@s>^)->i32,L:FnOnce(Tag<@s>^)->i32>(f:F,g:G~,h:H^,k:K,last:L,x:Tag<@s>^,invoke:bool)->i32{
     let pending=f;
@@ -17,9 +17,9 @@ fn apply<@s>(left:Tag<@s>^,invoke:bool)->i32{
     let first=Mark{code:65};
     let second=Mark{code:66};
     let third=Mark{code:67};
-    let f=move(p:Tag<@s>^)->i32=>{let taken=give first;return i32(p.p.*+left.p.*)+taken.code-65};
-    let k=move(p:Tag<@s>^)->i32=>{let taken=give second;return i32(p.p.*+left.p.*)+taken.code-66};
-    let last=move(p:Tag<@s>^)->i32=>{let taken=give third;return i32(p.p.*+left.p.*)+taken.code-67};
+    let f=move(p:Tag<@s>^)->i32=>{let taken=first;return i32(p.p.*+left.p.*)+taken.code-65};
+    let k=move(p:Tag<@s>^)->i32=>{let taken=second;return i32(p.p.*+left.p.*)+taken.code-66};
+    let last=move(p:Tag<@s>^)->i32=>{let taken=third;return i32(p.p.*+left.p.*)+taken.code-67};
     var state=0;
     var g=move(p:Tag<@s>^)->i32=>{let observed=p.p.*+left.p.*;observed;state=state+1;return state};
     let base=4;

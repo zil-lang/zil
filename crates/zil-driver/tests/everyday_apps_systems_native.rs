@@ -405,17 +405,17 @@ fn everyday_apps_paired_nearest_safety_negative_controls() {
     let work = temp_dir("safety-negatives");
 
     // Control 1 (HTTP mini service domain): returning a borrowed slice pointing into
-    // a local request ByteBuffer dropped at function exit must be rejected.
+    // a local request Vec<u8> dropped at function exit must be rejected.
     assert_safe_reject(
         &work,
         "http_dangling_request_slice.zil",
         r#"
 fn dangling_request_line() -> [u8]^ {
-    let raw = bytes_new()
-    bytes_push(raw, 71u8)
-    bytes_push(raw, 69u8)
-    bytes_push(raw, 84u8)
-    return bytes_view(raw)
+    var raw: Vec<u8> = Vec.new()
+    raw.push(71u8)
+    raw.push(69u8)
+    raw.push(84u8)
+    return raw.as_slice()
 }
 
 fn main() -> i32 {
@@ -467,8 +467,8 @@ fn main() -> i32 {
         &work,
         "file_batch_mutex_guard_thread_escape.zil",
         r#"
-package BatchQueue {
-    manages work_buf: ByteBuffer;
+struct BatchQueue {
+    pub work_buf: Vec<u8>;
     pub next_index: i64
 }
 
@@ -478,10 +478,10 @@ fn bad_worker(guard: MutexGuard<BatchQueue>) -> i32 {
 
 fn main() -> i32!MutexCreateError {
     let cell = mutex_create(BatchQueue {
-        work_buf: bytes_new(),
+        work_buf: Vec.new(),
         next_index: 0
     })!
-    let guard = mutex_lock(cell)
+    let guard = mutex_lock(cell^)
     return blocking(() => bad_worker(guard))
 }
 "#,
@@ -489,31 +489,31 @@ fn main() -> i32!MutexCreateError {
     );
 
     // Control 4 (Graph dependency analyzer domain): holding a borrowed node name
-    // reference from `store_at` across a mutating `store_push` on the same `Store`
+    // reference from `Vec.at` across a mutating `Vec.try_push` on the same `Vec`
     // must be rejected (prevents reallocation dangling reference).
     assert_safe_reject(
         &work,
-        "graph_store_borrow_across_push.zil",
+        "graph_vec_borrow_across_push.zil",
         r#"
 import std.string
 
 fn main() -> i32 {
-    let names: Store<string.String> = store_new()
-    store_reserve(names, 4)
+    var names: Vec<string.String> = Vec.new()
+    names.reserve(4)
     match string.from_utf8("core", 64) {
         .err(_) => { return 1 },
         .ok(first) => {
-            match store_push(names, first) {
+            match names.try_push(first) {
                 .err(_) => { return 2 },
                 .ok(_) => {}
             }
         }
     }
-    let borrowed = store_at(names, 0)
+    let borrowed = names.at(0)
     match string.from_utf8("net", 64) {
         .err(_) => { return 3 },
         .ok(second) => {
-            match store_push(names, second) {
+            match names.try_push(second) {
                 .err(_) => { return 4 },
                 .ok(_) => {}
             }

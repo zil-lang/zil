@@ -1,10 +1,7 @@
-extern "C" fn scope_register(callback:extern "C" fn(c_handle,i32)->i64,userdata:c_handle)->c_handle
-contract{provides(static_callbacks(),scoped_callback_register());effects(ffi);};
-extern "C" fn scope_close(token:c_handle)
-contract{provides(static_callbacks(),scoped_callback_close());effects(ffi);};
+extern "C" fn scope_register(callback:extern "C" fn(c_handle,i32)->i64,userdata:c_handle)->c_handle;
+extern "C" fn scope_close(token:c_handle);
 extern "C" fn driver_configure(mode:i32);
-extern "C" fn driver_pump(value:i32)->i32
-contract{provides(static_callbacks());effects(ffi);};
+extern "C" fn driver_pump(value:i32)->i32;
 extern "C" fn driver_roots()->i32;
 extern "C" fn driver_body()->i32;
 extern "C" fn driver_hit(label:i32);

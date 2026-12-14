@@ -17,7 +17,7 @@ fn main()->i32!model.Error {
     let buffer=adapter.buffer(factory.buffer(mode))!;
     let store=adapter.store(factory.store(mode))!;
     if mode==3 { return model.Error.Failed };
-    let bytes=bytes_view(buffer);
+    let bytes=buffer.as_slice();
     model.emit(i32(bytes[0]));
     return i32(bytes[0])+model.score(store)-72
 }

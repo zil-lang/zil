@@ -1,21 +1,21 @@
 struct Cell { n:u64 }
-package Pair { manages left:Store<u64>; manages right:Store<Cell> }
+struct Pair { left:Vec<u64>; right:Vec<Cell> }
 enum Fault { Bad }
 fn fail()->u64!Fault { return Fault.Bad() }
-fn make_left(n:u64)->Store<u64> contract{result(create)} {
-    let values:Store<u64>=store_new()
-    store_reserve(values,1)
-    store_push(values,n)
-    return give values
+fn make_left(n:u64)->Vec<u64> {
+    let values:Vec<u64>=Vec.new()
+    values.reserve(1)
+    values.push(n)
+    return values
 }
-fn make_right(n:u64)->Store<Cell> contract{result(create)} {
-    let values:Store<Cell>=store_new()
-    store_reserve(values,1)
-    store_push(values,Cell{n:n})
-    return give values
+fn make_right(n:u64)->Vec<Cell> {
+    let values:Vec<Cell>=Vec.new()
+    values.reserve(1)
+    values.push(Cell{n:n})
+    return values
 }
-fn stage(give prepared:Store<Cell>,n:u64)->Store<Cell> contract{result(give)} {
-    return give prepared
+fn stage(prepared:Vec<Cell>,n:u64)->Vec<Cell> {
+    return prepared
 }
 fn replace(target:Pair~)->u64!Fault {
     target.right=stage(make_right(18446744073709551613u64),fail()!)
@@ -26,8 +26,8 @@ fn result()->u64 {
     match replace(pair~) {
         .ok(_)=>{return 1u64},
         .err(_)=>{
-            if store_at(pair.left,0).*!=18446744073709551610u64 { return 2u64 }
-            return store_at(pair.right,0).n
+            if pair.left.at(0).*!=18446744073709551610u64 { return 2u64 }
+            return pair.right.at(0).n
         }
     }
 }

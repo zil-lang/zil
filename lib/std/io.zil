@@ -1,15 +1,11 @@
 // Linux x86_64 POSIX byte I/O. The foreign calls are synchronous, do not
 // retain buffer addresses, reenter ZIL, or unwind. A File owns exactly one fd.
-extern "C" fn read(fd: i32, buffer: [u8; 64]~, count: i64) -> i64
-contract { provides(noescape(buffer)); effects(ffi); };
-extern "C" fn write(fd: i32, buffer: [u8; 64]^, count: i64) -> i64
-contract { provides(noescape(buffer)); effects(ffi); };
+extern "C" fn read(fd: i32, buffer: [u8; 64]~&, count: i64) -> i64;
+extern "C" fn write(fd: i32, buffer: [u8; 64]^&, count: i64) -> i64;
 extern "C" fn dup(fd: i32) -> i32;
 extern "C" fn close(fd: i32) -> i32;
-extern "C" fn open(path: u8^, flags: i32) -> i32
-contract { provides(noescape(path)); effects(ffi); };
-extern "C" fn creat(path: u8^, mode: i32) -> i32
-contract { provides(noescape(path)); effects(ffi); };
+extern "C" fn open(path: u8^&, flags: i32) -> i32;
+extern "C" fn creat(path: u8^&, mode: i32) -> i32;
 extern "C" fn zil_glibc_errno_exchange(next: i32) -> i32;
 
 pub enum Error { Duplicate, Open, InvalidPath, Capacity, Allocation, Read, Write, NoProgress, InvalidResult }

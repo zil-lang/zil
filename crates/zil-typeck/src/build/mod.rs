@@ -149,9 +149,6 @@ fn max_region_param_count(tys: &zil_ir::body::TyTable, params: &[TyId], result: 
                 walk_ty(tys, *ok, visited, out);
                 walk_ty(tys, *err, visited, out);
             }
-            TyKind::Managed(inner) | TyKind::Desc(inner) => {
-                walk_ty(tys, *inner, visited, out);
-            }
             TyKind::Dyn { regions, .. } => {
                 for r in regions {
                     if let Region::Param(i) = r {
@@ -159,7 +156,7 @@ fn max_region_param_count(tys: &zil_ir::body::TyTable, params: &[TyId], result: 
                     }
                 }
             }
-            TyKind::OwnedDyn {
+            TyKind::BoxDyn {
                 regions, context, ..
             } => {
                 for r in regions {
@@ -1265,14 +1262,8 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 write,
                 pointee: self.lower_ty(pointee, span)?,
             },
-            TyData::Managed(inner) => TyKind::Managed(self.lower_ty(inner, span)?),
-            TyData::Desc(inner) => TyKind::Desc(self.lower_ty(inner, span)?),
-            TyData::Opaque(OpaqueKind::ByteBuffer) => TyKind::Opaque(OpaqueTy::ByteBuffer),
             TyData::Opaque(OpaqueKind::ForeignHandle) => TyKind::Opaque(OpaqueTy::ForeignHandle),
             TyData::Opaque(OpaqueKind::CVoid) => TyKind::Opaque(OpaqueTy::CVoid),
-            TyData::Opaque(OpaqueKind::OwnedStore(elem)) => TyKind::Opaque(OpaqueTy::OwnedStore {
-                element: self.lower_ty(elem, span)?,
-            }),
             TyData::Opaque(OpaqueKind::Mutex(payload)) => TyKind::Opaque(OpaqueTy::Mutex {
                 payload: self.lower_ty(payload, span)?,
             }),
@@ -1373,7 +1364,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                     .collect();
                 TyKind::Dyn { def, regions }
             }
-            TyData::OwnedDyn {
+            TyData::BoxDyn {
                 trait_ref,
                 trait_args,
                 trait_regions,
@@ -1389,7 +1380,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                     Some(c) => Some(self.lower_ty(c, span)?),
                     None => None,
                 };
-                TyKind::OwnedDyn {
+                TyKind::BoxDyn {
                     def,
                     regions,
                     context,
@@ -1447,16 +1438,12 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             }
             | TyKind::RawPtr {
                 pointee: element, ..
-            }
-            | TyKind::Managed(element)
-            | TyKind::Desc(element) => self.ensure_instance(element),
+            } => self.ensure_instance(element),
             TyKind::ErrorUnion { ok, err } => {
                 self.ensure_instance(ok);
                 self.ensure_instance(err);
             }
-            TyKind::Opaque(OpaqueTy::OwnedStore { element } | OpaqueTy::Pool { element }) => {
-                self.ensure_instance(element)
-            }
+            TyKind::Opaque(OpaqueTy::Pool { element }) => self.ensure_instance(element),
             TyKind::Unit
             | TyKind::Bool
             | TyKind::Never
@@ -1465,7 +1452,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             | TyKind::FnPtr { .. }
             | TyKind::Closure { .. }
             | TyKind::Dyn { .. }
-            | TyKind::OwnedDyn { .. }
+            | TyKind::BoxDyn { .. }
             | TyKind::Param(_)
             | TyKind::Opaque(_) => {}
         }

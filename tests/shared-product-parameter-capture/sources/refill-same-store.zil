@@ -1,5 +1,5 @@
-resource Mark{n:i32}
-package Panel{manages mark:Mark;count:i32}
-package DB{manages left:Store<Panel>;manages right:Store<Panel>}
-fn render(panel:Panel^,give items:Store<Panel>)->i32{let body=()->i32=>panel.count;return body()}
-fn main()->i32{let left:Store<Panel>=store_new();store_reserve(left,1);store_push(left,Panel{mark:Mark{n:3},count:7});let right:Store<Panel>=store_new();let third:Store<Panel>=store_new();let p=store_at(left,0);var db=DB{left:give third,right:give right};db.left=give left;return render(p,give db.left)-7}
+struct Mark{n:i32}
+struct Panel{mark:Mark;count:i32}
+struct DB{left:Vec<Panel>;right:Vec<Panel>}
+fn render(panel:Panel^,items:Vec<Panel>)->i32{let body=()->i32=>panel.count;return body()}
+fn main()->i32{let left:Vec<Panel>=Vec.new();left.reserve(1);left.push(Panel{mark:Mark{n:3},count:7});let right:Vec<Panel>=Vec.new();let third:Vec<Panel>=Vec.new();let p=left.at(0);var db=DB{left:third,right:right};db.left=left;return render(p,db.left)-7}

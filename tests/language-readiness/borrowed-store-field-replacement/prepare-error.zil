@@ -1,29 +1,29 @@
 extern "C" fn putchar(value:i32)->i32;
 fn tick(){unsafe{putchar(88)}}
 enum Fault { Requested }
-package Holder<T:StoreElement> { manages items:Store<T> }
+struct Holder<T> { items:Vec<T> }
 fn fail()->i32!Fault {return Fault.Requested()}
-fn stage<T:StoreElement>(give prepared:Store<T>,n:i32)->Store<T> contract{result(give)} {
+fn stage<T>(prepared:Vec<T>,n:i32)->Vec<T> {
     tick()
-    return give prepared
+    return prepared
 }
-fn refill<T:StoreElement>(holder:Holder<T>~,give next:Store<T>)->i32!Fault {
-    (holder.*).items=stage(give next,fail()!)
+fn refill<T>(holder:Holder<T>~,next:Vec<T>)->i32!Fault {
+    (holder.*).items=stage(next,fail()!)
     return 0
 }
 fn main()->i32 {
-    let original:Store<i64>=store_new()
-    if !store_reserve(original,1) {return 1}
-    store_push(original,11)
-    var holder=Holder::<i64>{items:give original}
-    let replacement:Store<i64>=store_new()
-    if !store_reserve(replacement,1) {return 2}
-    store_push(replacement,22)
-    match refill(holder~,give replacement) {
+    let original:Vec<i64>=Vec.new()
+    if !original.reserve(1) {return 1}
+    original.push(11)
+    var holder=Holder::<i64>{items:original}
+    let replacement:Vec<i64>=Vec.new()
+    if !replacement.reserve(1) {return 2}
+    replacement.push(22)
+    match refill(holder~,replacement) {
         .ok(_)=>{return 3},
         .err(_)=>{
-            if store_len(holder.items)!=1 {return 4}
-            return i32(store_at(holder.items,0).*)-11
+            if holder.items.len()!=1 {return 4}
+            return i32(holder.items.at(0).*)-11
         }
     }
 }

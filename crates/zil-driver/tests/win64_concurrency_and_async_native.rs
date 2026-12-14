@@ -23,22 +23,22 @@ const WIN64_MUTEX_OWNED_RESOURCE_PROGRAM: &str = r#"
 extern "C" fn win32_obs_drop(tag: i32);
 extern "C" fn win32_obs_total() -> i32;
 
-resource Vault {
+struct Vault {
     val: i32;
 }
 
 impl Drop for Vault {
-    fn drop(self: Self) {
+    fn drop(self~) {
         unsafe { win32_obs_drop(self.val) }
     }
 }
 
-package SharedBox {
-    manages bytes: ByteBuffer;
+struct SharedBox {
+    bytes: Vec<u8>;
     pub count: i32;
 }
 
-fn worker(m: Mutex<SharedBox>) -> i32 {
+fn worker(m: Mutex<SharedBox>^) -> i32 {
     var g = mutex_lock(m)
     let p = mutex_value(g~)
     p.count = p.count + 15
@@ -51,7 +51,7 @@ fn main() -> i32 {
     var local_val: i32 = 0
     match mutex_create(Vault { val: 11 }) {
         .ok(mv) => {
-            var gv = mutex_lock(mv)
+            var gv = mutex_lock(mv^)
             let pv = mutex_value(gv~)
             pv.val = pv.val + 11
             local_val = pv.val
@@ -61,10 +61,10 @@ fn main() -> i32 {
     }
 
     var sum: i32 = 0
-    let buf = bytes_new()
-    match mutex_create(SharedBox { bytes: give buf, count: 7 }) {
+    let buf: Vec<u8> = Vec.new()
+    match mutex_create(SharedBox { bytes: buf, count: 7 }) {
         .ok(m) => {
-            let r1 = blocking(() => worker(m))
+            let r1 = blocking(() => worker(m^))
             sum = r1 + 5
         }
         .err(_) => { sum = 0 }
@@ -80,7 +80,7 @@ fn main() -> i32 {
 "#;
 
 const WIN64_MUTEX_SRWLOCK_CONTENTION_PROGRAM: &str = r#"
-fn hammer(cell: Mutex<i32>) -> i32 {
+fn hammer(cell: Mutex<i32>^) -> i32 {
     var i: i32 = 0
     while i < 500 {
         var g = mutex_lock(cell)
@@ -95,13 +95,13 @@ fn hammer(cell: Mutex<i32>) -> i32 {
 fn main() -> i32 {
     match mutex_create(0) {
         .ok(cell) => {
-            let t = go blocking(() => hammer(cell))
-            let r2 = hammer(cell)
+            let t = go blocking(() => hammer(cell^))
+            let r2 = hammer(cell^)
             let r1 = t.wait()
             if r1 != 0 || r2 != 0 {
                 return 2
             }
-            var g = mutex_lock(cell)
+            var g = mutex_lock(cell^)
             let p = mutex_value(g~)
             let total = p.*
             mutex_unlock(g)

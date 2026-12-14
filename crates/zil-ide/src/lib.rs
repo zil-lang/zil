@@ -147,9 +147,10 @@ fn main() -> i32 { return id(42); }
                 .any(|event| event.disposition == QueryDisposition::Reused)
         );
         let changed = r#"
-resource Tok { code: i32; }
+struct Tok { code: i32; }
+impl Drop for Tok { fn drop(self~) {} }
 fn id<T: Copy>(x: T) -> T { return x; }
-fn main() -> i32 { let t = Tok { code: 1 }; let _ = id(give t); return 0; }
+fn main() -> i32 { let t = Tok { code: 1 }; let _ = id(t); return 0; }
 "#;
         let edited = SourceUnit::new(FileId(0), ModuleId(0), "lib_store_template.zil", changed);
         let cli = zil_driver::compile_source(&edited, &options);

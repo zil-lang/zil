@@ -1,32 +1,37 @@
-extern "C" fn getchar()->i32;
-extern "C" fn putchar(code:i32)->i32;
-fn read()->i32{unsafe{return getchar()}}
-fn emit(code:i32){unsafe{putchar(code)}}
-resource Mark{code:i32}
-impl Drop for Mark{fn drop(self:Self){emit(.code)}}
-package Leaf{manages mark:Mark;manages bytes:ByteBuffer}
-fn make_flat(fail:bool)->Leaf!void{
-    let mark=Mark{code:65}
-    let bytes=bytes_new()
-    if !bytes_reserve(bytes,1){return ()}
-    if fail{return ()}
-    bytes_push(bytes,7u8)
-    return Leaf{mark:give mark,bytes:give bytes}
+extern "C" fn getchar() -> i32;
+extern "C" fn putchar(code: i32) -> i32;
+fn read() -> i32 { unsafe { return getchar() } }
+fn emit(code: i32) { unsafe { putchar(code) } }
+
+struct Mark { code: i32 }
+impl Drop for Mark { fn drop(self~) { emit(self.code) } }
+struct Leaf { mark: Mark; bytes: Vec<u8> }
+
+fn make_flat(fail: bool) -> Leaf!void {
+    let mark = Mark { code: 65 }
+    var bytes: Vec<u8> = Vec.new()
+    if !bytes.reserve(1) { return () }
+    if fail { return () }
+    bytes.push(7u8)
+    return Leaf { mark: mark, bytes: bytes }
 }
-package SubscriptionSet{manages items:Store<Leaf>}
-package Session{subscriptions:SubscriptionSet;ready:bool}
-fn prepare(fail:bool)->Session!void{
-    let items:Store<Leaf>=store_new()
-    if !store_reserve(items,1){return ()}
-    let item=make_flat(fail)!
-    store_push(items,item)
-    return Session{subscriptions:SubscriptionSet{items:give items},ready:true}
+
+struct SubscriptionSet { items: Vec<Leaf> }
+struct Session { subscriptions: SubscriptionSet; ready: bool }
+
+fn prepare(fail: bool) -> Session!void {
+    var items: Vec<Leaf> = Vec.new()
+    if !items.reserve(1) { return () }
+    let item = make_flat(fail)!
+    items.push(item)
+    return Session { subscriptions: SubscriptionSet { items: items }, ready: true }
 }
-fn main()->i32!void{
-    let input=read()
+
+fn main() -> i32!void {
+    let input = read()
     emit(83)
-    let result=prepare(input==49)
-    let held=result!
+    let result = prepare(input == 49)
+    let held = result!
     emit(82)
     return 0
 }

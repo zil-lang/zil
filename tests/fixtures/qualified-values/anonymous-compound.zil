@@ -1,4 +1,4 @@
-fn identity<T:Value>(value:T)->T{return value}
+fn identity<T>(value:T)->T{return value}
 fn sum<@a,@b>(first:i32^a,second:i32^b)->i32{
  let pair=identity::<(i32^a,i32^b)>((first,second))
  let (left,right)=pair

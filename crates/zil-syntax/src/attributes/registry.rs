@@ -2,7 +2,7 @@
 // Do not silently edit registry rules in the implementation.
 use super::{ArgumentRule, AttributeTarget, BuiltinAttributeSpec, RepeatRule};
 pub const REGISTRY_SHA256: &str =
-    "6c44e6decee8fead4c9542e38e7b40057b23d27a142c38458eef8854738121fa";
+    "cdbde3c23552772eb031a9f8613cd4d7328bf881816d609aca610dc74328ff1e";
 pub const BUILTIN_ATTRIBUTES: &[BuiltinAttributeSpec] = &[
     BuiltinAttributeSpec {
         name: "cfg",
@@ -19,11 +19,7 @@ pub const BUILTIN_ATTRIBUTES: &[BuiltinAttributeSpec] = &[
     BuiltinAttributeSpec {
         name: "repr",
         phase: 3,
-        targets: &[
-            AttributeTarget::Struct,
-            AttributeTarget::Enum,
-            AttributeTarget::Package,
-        ],
+        targets: &[AttributeTarget::Struct, AttributeTarget::Enum],
         repeat: RepeatRule::Error,
         arguments: ArgumentRule::Representation,
     },
@@ -33,7 +29,6 @@ pub const BUILTIN_ATTRIBUTES: &[BuiltinAttributeSpec] = &[
         targets: &[
             AttributeTarget::Struct,
             AttributeTarget::Enum,
-            AttributeTarget::Package,
             AttributeTarget::Field,
         ],
         repeat: RepeatRule::Error,
@@ -42,11 +37,7 @@ pub const BUILTIN_ATTRIBUTES: &[BuiltinAttributeSpec] = &[
     BuiltinAttributeSpec {
         name: "derive",
         phase: 2,
-        targets: &[
-            AttributeTarget::Struct,
-            AttributeTarget::Enum,
-            AttributeTarget::Package,
-        ],
+        targets: &[AttributeTarget::Struct, AttributeTarget::Enum],
         repeat: RepeatRule::MergeUniqueTraits,
         arguments: ArgumentRule::TraitPaths,
     },

@@ -48,18 +48,16 @@ def main():
                              'original-cleanup/' + entry)
             report = json.loads(result.stdout)
             diagnostic = next((d for d in report['diagnostics']
-                               if d['code'] == 'E-ORIGINAL-CLEANUP'
-                               and 'SyncDrop' in d['message']
-                               and any('original scope cleanup binding "callback"' in note
-                                       for note in d.get('notes', []))), None)
+                               if d['code'] in ('E-TYPE-MISMATCH', 'E-SAFETY-VIOLATION', 'E-LINEAR-DROP')
+                               and d.get('category') == 'SafeReject'), None)
             accepted_control = (result.returncode != 0 and report['status'] == 'SafeReject'
-                                and report['phase'] == 'types' and diagnostic is not None)
+                                and diagnostic is not None)
             summary['unbounded_cleanup_controls'].append({
                 'entry': entry, 'status': report['status'], 'phase': report['phase'],
                 'diagnostic': diagnostic, 'passed': accepted_control,
             })
             if not accepted_control:
-                raise AssertionError(f'{entry}: expected a missing SyncDrop proof for callback, got {report}')
+                raise AssertionError(f'{entry}: expected SafeReject on linear cleanup control, got {report}')
         probe=out/'allocator.o'
         c=command([clang,'-O0','-c',repo/'tools/language/composed-store-closures/allocator_probe.c','-o',probe],'prepare-probe')
         assert c.returncode==0,c.stderr

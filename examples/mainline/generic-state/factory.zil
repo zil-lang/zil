@@ -1,14 +1,14 @@
 import model
-resource Ticket { code: i32 }
-impl Drop for Ticket { fn drop(self: Self) { model.emit(.code) } }
+struct Ticket { code: i32 }
+impl Drop for Ticket { fn drop(self~) { model.emit(self.code) } }
 
 pub fn make() -> impl FnMut(model.Counter~) -> i32 {
     let ticket = Ticket { code: 90 }
-    let log = bytes_new()
+    let log = Vec.new()
     return move (value: model.Counter~) => {
         ticket.code
-        if !bytes_reserve(log, bytes_len(log) + 1) { return 1 }
-        if !bytes_push(log, 0u8) { return 1 }
+        if !log.reserve(log.len() + 1) { return 1 }
+        if !log.push(0u8) { return 1 }
         value.code += 1
         model.emit(value.code)
         return 0

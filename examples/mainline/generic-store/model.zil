@@ -1,20 +1,20 @@
 extern "C" fn putchar(value: i32) -> i32;
 
-pub resource Ticket { pub code: i32 }
-impl Drop for Ticket { fn drop(self: Self) { unsafe { putchar(.code) } } }
+pub struct Ticket { pub code: i32 }
+impl Drop for Ticket { fn drop(self~) { unsafe { putchar(self.code) } } }
 
-pub package Item { manages ticket: Ticket; pub value: i32 }
-pub package Other { manages ticket: Ticket; manages bytes: ByteBuffer; pub value: i64 }
+pub struct Item { ticket: Ticket; pub value: i32 }
+pub struct Other { ticket: Ticket; bytes: Vec<u8>; pub value: i64 }
 
 pub fn item(code: i32) -> Item {
     return Item { ticket: Ticket { code: code }, value: code }
 }
 
 pub fn other(code: i32) -> Other!void {
-    let bytes = bytes_new()
-    if !bytes_reserve(bytes, 1) { return () }
-    if !bytes_push(bytes, u8(code)) { return () }
-    return Other { ticket: Ticket { code: code }, bytes: give bytes, value: i64(code) }
+    let bytes = Vec.new()
+    if !bytes.reserve(1) { return () }
+    if !bytes.push(u8(code)) { return () }
+    return Other { ticket: Ticket { code: code }, bytes: bytes, value: i64(code) }
 }
 
 pub fn callback() -> impl FnMut() -> i32 {

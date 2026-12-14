@@ -1,21 +1,21 @@
 struct Leaf{n:i64}
-package Holder<T:StoreElement> { manages items:Store<T> }
-fn refill<T:StoreElement>(holder:Holder<T>~,give next:Store<T>) {
-    holder.items=give next
+struct Holder<T> { items:Vec<T> }
+fn refill<T>(holder:Holder<T>~,next:Vec<T>) {
+    holder.items=next
 }
 fn main()->i32 {
-    let original:Store<Leaf>=store_new()
-    if !store_reserve(original,1) {return 1}
-    store_push(original,Leaf{n:11})
-    var holder=Holder::<Leaf>{items:give original}
-    let replacement:Store<Leaf>=store_new()
-    if !store_reserve(replacement,3) {return 2}
-    store_push(replacement,Leaf{n:22})
-    store_push(replacement,Leaf{n:33})
-    store_push(replacement,Leaf{n:44})
-    refill(holder~,give replacement)
-    if store_len(holder.items)!=3 || store_capacity(holder.items)<3 {return 4}
-    let value=store_at(holder.items,0).*
-    let last=store_at(holder.items,2).*
+    let original:Vec<Leaf>=Vec.new()
+    if !original.reserve(1) {return 1}
+    original.push(Leaf{n:11})
+    var holder=Holder::<Leaf>{items:original}
+    let replacement:Vec<Leaf>=Vec.new()
+    if !replacement.reserve(3) {return 2}
+    replacement.push(Leaf{n:22})
+    replacement.push(Leaf{n:33})
+    replacement.push(Leaf{n:44})
+    refill(holder~,replacement)
+    if holder.items.len()!=3 || holder.items.capacity()<3 {return 4}
+    let value=holder.items.at(0).*
+    let last=holder.items.at(2).*
     return i32(value.n+last.n)-66
 }

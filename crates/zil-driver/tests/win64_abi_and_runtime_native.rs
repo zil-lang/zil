@@ -51,7 +51,7 @@ extern "C" fn win64_sum16(
 
 extern "C" fn win64_invoke_cb10(
     cb: extern "C" fn(i64, i64, i64, i64, i64, f64, f64, f64, f64, f64) -> i64
-) -> i64 contract { provides(static_callbacks()); effects(ffi); };
+) -> i64;
 
 fn zil_cb10(
     a0: i64, a1: i64, a2: i64, a3: i64, a4: i64,
@@ -111,9 +111,9 @@ fn main() -> i32 {
     if touch_large_stack_frame(10) != 75 { return 3 }
 
     // Large closure environment (>80 bytes) mixing owned ByteBuffer + 8 scalars.
-    let buf = bytes_new()
-    bytes_reserve(buf, 8)
-    bytes_push(buf, 7u8)
+    var buf: Vec<u8> = Vec.new()
+    buf.reserve(8)
+    buf.push(7u8)
     let k0: i64 = 10
     let k1: i64 = 20
     let k2: i64 = 30
@@ -124,7 +124,7 @@ fn main() -> i32 {
     let k7: i64 = 80
     var acc: i64 = 0
     var large_cb = move (x: i64) -> i64 => {
-        acc = acc + x + k0 + k1 + k2 + k3 + k4 + k5 + k6 + k7 + bytes_len(buf)
+        acc = acc + x + k0 + k1 + k2 + k3 + k4 + k5 + k6 + k7 + buf.len()
         return acc
     }
     let total = call_twice(large_cb~, 1)
@@ -136,15 +136,15 @@ fn main() -> i32 {
 const SYNC_REG_SRC: &str = r#"
 extern "C" fn putchar(c: i32) -> i32;
 extern "C" fn sync_register_ok(cb: extern "C" fn(c_handle, i32) -> i64, ctx: c_handle) -> c_handle
-    contract { provides(static_callbacks(), scoped_callback_register()); effects(ffi); };
+;
 extern "C" fn sync_close(tok: c_handle)
-    contract { provides(scoped_callback_close()); effects(ffi); };
+;
 extern "C" fn sync_invoke(arg: i32) -> i64
-    contract { effects(ffi); };
+;
 
-resource Tag { code: i32 }
+struct Tag { code: i32 }
 impl Drop for Tag {
-    fn drop(self: Self) { unsafe { putchar(.code) } }
+    fn drop(self~) { unsafe { putchar(.code) } }
 }
 
 fn main() -> i32 {
@@ -223,18 +223,18 @@ trait Worker {
     fn work(self: Self^) -> i64;
 }
 
-resource Item {
+struct Item {
     weight: i64;
 }
 
 impl Drop for Item {
-    fn drop(self: Self) {
+    fn drop(self~) {
         unsafe { oom_record_drop(self.weight) }
     }
 }
 
-package DynItem {
-    item: Managed<Item>;
+struct DynItem {
+    item: Item;
 }
 
 impl Worker for DynItem {
@@ -244,29 +244,23 @@ impl Worker for DynItem {
 }
 
 fn run_workload() -> i64 {
-    let buf = bytes_new()
-    if !bytes_reserve(buf, 16) { return 0 }
-    if !bytes_push(buf, 1u8) { return 0 }
-    if !bytes_push(buf, 2u8) { return 0 }
+    var buf: Vec<u8> = Vec.new()
+    if !buf.reserve(16) { return 0 }
+    buf.push(1u8)
+    buf.push(2u8)
 
-    let st = store_new()
-    if !store_reserve(st, 4) { return 0 }
-    match store_push(st, Item { weight: 3 }) {
-        .ok(_) => {}
-        .err(_) => { return 0 }
-    }
-    match store_push(st, Item { weight: 5 }) {
-        .ok(_) => {}
-        .err(_) => { return 0 }
-    }
+    var st: Vec<Item> = Vec.new()
+    if !st.reserve(4) { return 0 }
+    st.push(Item { weight: 3 })
+    st.push(Item { weight: 5 })
 
     var dyn_val: i64 = 0
     let third = Item { weight: 7 }
-    match owned_dyn::<dyn Worker>(DynItem { item: give third }) {
+    match box_new::<dyn Worker>(DynItem { item: third }) {
         .ok(obj) => { dyn_val = obj.work() }
         .err(_) => { return 0 }
     }
-    return dyn_val + bytes_len(buf) + store_len(st)
+    return dyn_val + buf.len() + st.len()
 }
 
 fn main() -> i32 {
@@ -359,9 +353,9 @@ fn win64_c_abi_safety_negatives_rejected_before_codegen() {
         (
             "non_pod_resource_in_extern_c",
             r#"
-resource Owned { fd: i32; }
-impl Drop for Owned { fn drop(self: Self) { let _ = self.fd } }
-extern "C" fn bad_ref(p: Owned^) -> i32 contract { provides(noescape(p)); effects(ffi); };
+struct Owned { fd: i32; }
+impl Drop for Owned { fn drop(self~) { let _ = self.fd } }
+extern "C" fn bad_ref(p: Owned^) -> i32;
 fn main() -> i32 { return 0 }
 "#,
         ),
@@ -376,7 +370,7 @@ fn main() -> i32 { return 0 }
         (
             "capturing_closure_to_c_callback",
             r#"
-extern "C" fn take_cb(cb: extern "C" fn(i32) -> i32) -> i32 contract { provides(static_callbacks()); effects(ffi); };
+extern "C" fn take_cb(cb: extern "C" fn(i32) -> i32) -> i32;
 fn main() -> i32 {
     let bias: i32 = 5
     let cb = (x: i32) -> i32 => x + bias

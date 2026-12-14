@@ -74,9 +74,7 @@ pub enum DerefBase {
     ScopePtr(ScopeAddr),
     RawRead,
     RawWrite,
-    Managed,
-    Desc,
-    OwnedDyn,
+    BoxDyn,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -345,13 +343,11 @@ pub fn arena_local_scope_addr(tys: &TyTable, ty: TyId) -> Option<ScopeAddr> {
         | TyKind::Ref { .. }
         | TyKind::ScopePtr { .. }
         | TyKind::RawPtr { .. }
-        | TyKind::Managed(_)
-        | TyKind::Desc(_)
         | TyKind::ErrorUnion { .. }
         | TyKind::FnPtr { .. }
         | TyKind::Closure { .. }
         | TyKind::Dyn { .. }
-        | TyKind::OwnedDyn { .. }
+        | TyKind::BoxDyn { .. }
         | TyKind::Param(_)
         | TyKind::Opaque(_) => None,
     }
@@ -484,21 +480,13 @@ pub fn type_place(place: &Place, cx: &dyn PlaceTypes) -> Result<PlaceTyping, Pla
                 });
                 *pointee
             }
-            (Projection::Deref, TyKind::Managed(payload)) => {
-                derefs.push(DerefBase::Managed);
-                *payload
-            }
-            (Projection::Deref, TyKind::Desc(payload)) => {
-                derefs.push(DerefBase::Desc);
-                *payload
-            }
             (
                 Projection::Deref,
-                TyKind::OwnedDyn {
+                TyKind::BoxDyn {
                     def: d, regions, ..
                 },
             ) => {
-                derefs.push(DerefBase::OwnedDyn);
+                derefs.push(DerefBase::BoxDyn);
                 tys.lookup(&TyKind::Dyn {
                     def: *d,
                     regions: regions.clone(),

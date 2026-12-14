@@ -605,7 +605,7 @@ fn main() -> i32 {
 fn main() -> i32 {
     match mutex_create(1) {
         .ok(m) => {
-            let g = mutex_lock(m)
+            let g = mutex_lock(m^)
             let t = go {
                 let _g = g
                 1
@@ -626,7 +626,7 @@ fn main() -> i32 {
                 yield_now()
                 1
             }
-            let g = mutex_lock(m)
+            let g = mutex_lock(m^)
             let v = t.wait()
             mutex_unlock(g)
             return v
@@ -642,7 +642,7 @@ fn main() -> i32 {
     match mutex_create(1) {
         .ok(m) => {
             let _u = s: {
-                let g = mutex_lock(m)
+                let g = mutex_lock(m^)
                 let _t = go@s {
                     yield_now()
                     1

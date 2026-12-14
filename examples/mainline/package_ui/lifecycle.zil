@@ -1,12 +1,12 @@
 import io
 import events
 
-resource Token { code: i32 }
-impl Drop for Token { fn drop(self: Self) { io.emit(.code) } }
-package Group {
-    manages first: Token
-    manages second: Token
-    manages third: Token
+struct Token { code: i32 }
+impl Drop for Token { fn drop(self~) { io.emit(self.code) } }
+struct Group {
+    first: Token
+    second: Token
+    third: Token
     count: i32 = 3
 }
 fn relay(group: Group) -> Group { return group }

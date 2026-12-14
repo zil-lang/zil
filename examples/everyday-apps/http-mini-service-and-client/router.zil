@@ -1,4 +1,4 @@
-// Heterogeneous HTTP route dispatch via `trait Handler` and `OwnedDyn<dyn Handler>`.
+// Heterogeneous HTTP route dispatch via `trait Handler` and `Box<dyn Handler>`.
 import protocol
 import std.int
 
@@ -117,27 +117,27 @@ fn make_echo_prefix() -> Vec<u8>!protocol.ProtocolError {
     return buf
 }
 
-fn select_handler(method: [u8]^, path: [u8]^) -> OwnedDyn<dyn Handler>!protocol.ProtocolError {
+fn select_handler(method: [u8]^, path: [u8]^) -> Box<dyn Handler>!protocol.ProtocolError {
     if protocol.bytes_eq(method, "GET") && protocol.bytes_eq(path, "/health") {
-        match owned_dyn::<dyn Handler>(HealthHandler { version: 1 }) {
+        match box_new::<dyn Handler>(HealthHandler { version: 1 }) {
             .ok(h) => { return h },
             .err(_) => { return protocol.ProtocolError.Allocation }
         }
     }
     if protocol.bytes_eq(method, "GET") && protocol.bytes_eq(path, "/echo") {
         let prefix = make_echo_prefix()!
-        match owned_dyn::<dyn Handler>(EchoHandler { prefix: prefix }) {
+        match box_new::<dyn Handler>(EchoHandler { prefix: prefix }) {
             .ok(h) => { return h },
             .err(_) => { return protocol.ProtocolError.Allocation }
         }
     }
     if protocol.bytes_eq(method, "POST") && protocol.bytes_eq(path, "/upper") {
-        match owned_dyn::<dyn Handler>(UpperHandler {}) {
+        match box_new::<dyn Handler>(UpperHandler {}) {
             .ok(h) => { return h },
             .err(_) => { return protocol.ProtocolError.Allocation }
         }
     }
-    match owned_dyn::<dyn Handler>(NotFoundHandler {}) {
+    match box_new::<dyn Handler>(NotFoundHandler {}) {
         .ok(h) => { return h },
         .err(_) => { return protocol.ProtocolError.Allocation }
     }

@@ -1,6 +1,6 @@
 pub struct Tag { pub sequence: i64; pub valid: bool }
-pub resource Guard { pub code: i32 }
-impl Drop for Guard { fn drop(self: Self) { emit(.code) } }
+pub struct Guard { pub code: i32 }
+impl Drop for Guard { fn drop(self~) { emit(self.code) } }
 
 extern "C" fn putchar(value: i32) -> i32;
 extern "C" fn getchar() -> i32;

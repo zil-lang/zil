@@ -109,22 +109,6 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     span,
                 })
             }
-            TyData::Opaque(OpaqueKind::ByteBuffer) => Some(Expr {
-                kind: ExprKind::Intrinsic {
-                    op: IntrinsicOp::ByteBufferNew,
-                    args: Vec::new(),
-                },
-                ty,
-                span,
-            }),
-            TyData::Opaque(OpaqueKind::OwnedStore(_)) => Some(Expr {
-                kind: ExprKind::Intrinsic {
-                    op: IntrinsicOp::StoreNew,
-                    args: Vec::new(),
-                },
-                ty,
-                span,
-            }),
             TyData::Opaque(OpaqueKind::Pool(_)) => Some(Expr {
                 kind: ExprKind::PoolNew,
                 ty,
@@ -138,43 +122,6 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 ty,
                 span,
             }),
-            TyData::Managed(inner) => {
-                if let TyData::Opaque(op) = self.types.data(self.types.shallow(inner)).clone() {
-                    match op {
-                        OpaqueKind::ByteBuffer => Some(Expr {
-                            kind: ExprKind::Intrinsic {
-                                op: IntrinsicOp::ByteBufferNew,
-                                args: Vec::new(),
-                            },
-                            ty,
-                            span,
-                        }),
-                        OpaqueKind::OwnedStore(_) => Some(Expr {
-                            kind: ExprKind::Intrinsic {
-                                op: IntrinsicOp::StoreNew,
-                                args: Vec::new(),
-                            },
-                            ty,
-                            span,
-                        }),
-                        OpaqueKind::ScopeArena(_)
-                        | OpaqueKind::Pool(_)
-                        | OpaqueKind::Vec(_)
-                        | OpaqueKind::PoolKey(_)
-                        | OpaqueKind::Cell(_)
-                        | OpaqueKind::CVoid
-                        | OpaqueKind::ForeignHandle
-                        | OpaqueKind::ForeignCallback { .. }
-                        | OpaqueKind::Mutex(_)
-                        | OpaqueKind::MutexGuard(_)
-                        | OpaqueKind::AsyncTaskScope(_)
-                        | OpaqueKind::AsyncTask { .. }
-                        | OpaqueKind::SyncCell(_) => None,
-                    }
-                } else {
-                    None
-                }
-            }
             TyData::Adt { adt, args, .. } => {
                 let decl = self.items.adt(adt);
                 if decl.scope_addr.is_some() {
@@ -200,7 +147,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             span,
                         })
                     }
-                    AdtKind::Record | AdtKind::Package => {
+                    AdtKind::Record => {
                         let vfields: Vec<(Ty, Option<ast::Expr>)> = decl
                             .variants
                             .first()?
@@ -229,7 +176,6 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             span,
                         })
                     }
-                    AdtKind::Resource => None,
                 }
             }
             TyData::Type
@@ -240,14 +186,13 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | TyData::Ref { .. }
             | TyData::RawPtr { .. }
             | TyData::ScopePtr { .. }
-            | TyData::Desc(_)
             | TyData::ErrorUnion { .. }
             | TyData::Union(_)
             | TyData::FnPtr { .. }
             | TyData::Closure { .. }
             | TyData::ImplCallable { .. }
             | TyData::Dyn { .. }
-            | TyData::OwnedDyn { .. }
+            | TyData::BoxDyn { .. }
             | TyData::Param(_)
             | TyData::SelfParam
             | TyData::Assoc { .. }
@@ -447,7 +392,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 span,
             });
         }
-        if name == "owned_dyn" || name == "box_new" {
+        if name == "box_new" {
             let (t, ctx_ast) = match explicit {
                 Some([ast::GenericArg::Type(t)]) => (t, None),
                 Some([ast::GenericArg::Type(t), ast::GenericArg::Type(c)]) => (t, Some(c)),
@@ -455,7 +400,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     self.error(
                         diag::TYPE_ARGUMENT,
                         span,
-                        "`owned_dyn` requires one or two type arguments (`dyn Trait[, Context]`)",
+                        "`box_new` requires one or two type arguments (`dyn Trait[, Context]`)",
                     );
                     return Some(self.err_expr(span));
                 }
@@ -471,7 +416,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 self.error(
                     diag::TYPE_ARGUMENT,
                     span,
-                    "`owned_dyn` first type argument must be `dyn Trait`",
+                    "`box_new` first type argument must be `dyn Trait`",
                 );
                 return Some(self.err_expr(span));
             };
@@ -484,7 +429,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             }
             let context = ctx_ast.map(|c| self.resolve_written(c));
             let [arg] = arguments else {
-                self.error(diag::CALL_ARITY, span, "`owned_dyn` takes one argument");
+                self.error(diag::CALL_ARITY, span, "`box_new` takes one argument");
                 return Some(self.err_expr(span));
             };
             let val = self.infer(&arg.value);
@@ -506,13 +451,13 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         diag::GENERIC_BOUND,
                         arg.span,
                         format!(
-                            "value does not satisfy trait `{trait_name}` required by `owned_dyn`"
+                            "value does not satisfy trait `{trait_name}` required by `box_new`"
                         ),
                     );
                     return Some(self.err_expr(span));
                 }
             }
-            let ok = self.types.intern(TyData::OwnedDyn {
+            let ok = self.types.intern(TyData::BoxDyn {
                 trait_ref: tr,
                 trait_args,
                 trait_regions,
@@ -528,7 +473,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             let ret = self.types.intern(TyData::ErrorUnion { ok, err });
             return Some(Expr {
                 kind: ExprKind::Intrinsic {
-                    op: IntrinsicOp::OwnedDynCreate,
+                    op: IntrinsicOp::BoxDynCreate,
                     args: vec![val],
                 },
                 ty: ret,
@@ -792,8 +737,12 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             let body_expr = self.infer(&body_arg.value);
             let elem = self.types.fresh(VarKind::General);
             let mutex_inner = self.types.intern(TyData::Opaque(OpaqueKind::Mutex(elem)));
-            let mutex_desc = self.types.intern(TyData::Desc(mutex_inner));
-            let cell_expr = self.coerce_value(cell_expr, mutex_desc, cell_arg.span);
+            let mutex_ref = self.types.intern(TyData::Ref {
+                region: None,
+                mutable: false,
+                pointee: mutex_inner,
+            });
+            let cell_expr = self.coerce_value(cell_expr, mutex_ref, cell_arg.span);
             let guard_ty = self
                 .types
                 .intern(TyData::Opaque(OpaqueKind::MutexGuard(elem)));
@@ -966,31 +915,6 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             return Some(block);
         }
         let op = match name {
-            "bytes_new" => IntrinsicOp::ByteBufferNew,
-            "bytes_reserve" => IntrinsicOp::ByteBufferReserve,
-            "bytes_push" => IntrinsicOp::ByteBufferPush,
-            "bytes_truncate" => IntrinsicOp::ByteBufferTruncate,
-            "bytes_len" => IntrinsicOp::ByteBufferLen,
-            "bytes_capacity" => IntrinsicOp::ByteBufferCapacity,
-            "store_new" => IntrinsicOp::StoreNew,
-            "store_reserve" => IntrinsicOp::StoreReserve,
-            "store_push" => IntrinsicOp::StorePush,
-            "store_pop" => IntrinsicOp::StorePop,
-            "store_len" => IntrinsicOp::StoreLen,
-            "store_capacity" => IntrinsicOp::StoreCapacity,
-            "store_at" => IntrinsicOp::StoreBorrow {
-                mutability: Mutability::Shared,
-            },
-            "store_at_mut" => IntrinsicOp::StoreBorrow {
-                mutability: Mutability::Exclusive,
-            },
-            "store_view" => IntrinsicOp::StoreSliceBorrow {
-                mutability: Mutability::Shared,
-            },
-            "store_view_mut" => IntrinsicOp::StoreSliceBorrow {
-                mutability: Mutability::Exclusive,
-            },
-            "bytes_view" | "bytes_view_mut" => IntrinsicOp::ByteBufferBorrow,
             "mutex_create" => IntrinsicOp::MutexCreate,
             "mutex_lock" => IntrinsicOp::MutexLock,
             "mutex_value" => IntrinsicOp::MutexValue,
@@ -1038,110 +962,13 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             );
         }
         let i64_ty = self.types.int(IntTy::I64);
-        let u8_ty = self.types.int(IntTy::U8);
         let bool_ty = self.types.bool();
         let unit_ty = self.types.unit();
-        let bytes_inner = self.types.intern(TyData::Opaque(OpaqueKind::ByteBuffer));
-        let bytes_desc = self.types.intern(TyData::Desc(bytes_inner));
-        let bytes_managed = self.types.intern(TyData::Managed(bytes_inner));
 
         let (param_tys, ret_ty): (Vec<Ty>, Ty) = match op {
-            IntrinsicOp::ByteBufferNew => (Vec::new(), bytes_managed),
-            IntrinsicOp::ByteBufferReserve | IntrinsicOp::ByteBufferTruncate => {
-                (vec![bytes_desc, i64_ty], bool_ty)
-            }
-            IntrinsicOp::ByteBufferPush => (vec![bytes_desc, u8_ty], bool_ty),
-            IntrinsicOp::ByteBufferLen | IntrinsicOp::ByteBufferCapacity => {
-                (vec![bytes_desc], i64_ty)
-            }
-            IntrinsicOp::StoreNew => {
-                let elem = self.types.fresh(VarKind::General);
-                let inner = self
-                    .types
-                    .intern(TyData::Opaque(OpaqueKind::OwnedStore(elem)));
-                let managed = self.types.intern(TyData::Managed(inner));
-                (Vec::new(), managed)
-            }
-            IntrinsicOp::StoreReserve => {
-                let elem = self.types.fresh(VarKind::General);
-                let inner = self
-                    .types
-                    .intern(TyData::Opaque(OpaqueKind::OwnedStore(elem)));
-                let desc = self.types.intern(TyData::Desc(inner));
-                (vec![desc, i64_ty], bool_ty)
-            }
-            IntrinsicOp::StorePush => {
-                let elem = self.types.fresh(VarKind::General);
-                let inner = self
-                    .types
-                    .intern(TyData::Opaque(OpaqueKind::OwnedStore(elem)));
-                let desc = self.types.intern(TyData::Desc(inner));
-                let res = self.types.intern(TyData::ErrorUnion {
-                    ok: unit_ty,
-                    err: elem,
-                });
-                (vec![desc, elem], res)
-            }
-            IntrinsicOp::StorePop => {
-                let elem = self.types.fresh(VarKind::General);
-                let inner = self
-                    .types
-                    .intern(TyData::Opaque(OpaqueKind::OwnedStore(elem)));
-                let desc = self.types.intern(TyData::Desc(inner));
-                let res = self.types.intern(TyData::ErrorUnion {
-                    ok: elem,
-                    err: unit_ty,
-                });
-                (vec![desc], res)
-            }
-            IntrinsicOp::StoreLen | IntrinsicOp::StoreCapacity => {
-                let elem = self.types.fresh(VarKind::General);
-                let inner = self
-                    .types
-                    .intern(TyData::Opaque(OpaqueKind::OwnedStore(elem)));
-                let desc = self.types.intern(TyData::Desc(inner));
-                (vec![desc], i64_ty)
-            }
-            IntrinsicOp::StoreBorrow { mutability } => {
-                let elem = self.types.fresh(VarKind::General);
-                let inner = self
-                    .types
-                    .intern(TyData::Opaque(OpaqueKind::OwnedStore(elem)));
-                let desc = self.types.intern(TyData::Desc(inner));
-                let res = self.types.intern(TyData::Ref {
-                    region: None,
-                    mutable: mutability == Mutability::Exclusive,
-                    pointee: elem,
-                });
-                (vec![desc, i64_ty], res)
-            }
-            IntrinsicOp::StoreSliceBorrow { mutability } => {
-                let elem = self.types.fresh(VarKind::General);
-                let inner = self
-                    .types
-                    .intern(TyData::Opaque(OpaqueKind::OwnedStore(elem)));
-                let desc = self.types.intern(TyData::Desc(inner));
-                let slice_elem = self.types.intern(TyData::Slice(elem));
-                let res = self.types.intern(TyData::Ref {
-                    region: None,
-                    mutable: mutability == Mutability::Exclusive,
-                    pointee: slice_elem,
-                });
-                (vec![desc], res)
-            }
-            IntrinsicOp::ByteBufferBorrow => {
-                let slice_u8 = self.types.intern(TyData::Slice(u8_ty));
-                let res = self.types.intern(TyData::Ref {
-                    region: None,
-                    mutable: name == "bytes_view_mut",
-                    pointee: slice_u8,
-                });
-                (vec![bytes_desc], res)
-            }
             IntrinsicOp::MutexCreate => {
                 let elem = self.types.fresh(VarKind::General);
-                let inner = self.types.intern(TyData::Opaque(OpaqueKind::Mutex(elem)));
-                let ok = self.types.intern(TyData::Managed(inner));
+                let ok = self.types.intern(TyData::Opaque(OpaqueKind::Mutex(elem)));
                 let err = self.types.intern(TyData::Adt {
                     adt: crate::items::MUTEX_CREATE_ERROR_ADT,
                     args: Vec::new(),
@@ -1156,11 +983,15 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             IntrinsicOp::MutexLock => {
                 let elem = self.types.fresh(VarKind::General);
                 let inner = self.types.intern(TyData::Opaque(OpaqueKind::Mutex(elem)));
-                let desc = self.types.intern(TyData::Desc(inner));
+                let mutex_ref = self.types.intern(TyData::Ref {
+                    region: None,
+                    mutable: false,
+                    pointee: inner,
+                });
                 let guard = self
                     .types
                     .intern(TyData::Opaque(OpaqueKind::MutexGuard(elem)));
-                (vec![desc], guard)
+                (vec![mutex_ref], guard)
             }
             IntrinsicOp::MutexValue => {
                 let elem = self.types.fresh(VarKind::General);
@@ -1224,15 +1055,13 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     | TyData::Ref { .. }
                     | TyData::ScopePtr { .. }
                     | TyData::RawPtr { .. }
-                    | TyData::Managed(_)
-                    | TyData::Desc(_)
                     | TyData::Opaque(_)
                     | TyData::ErrorUnion { .. }
                     | TyData::FnPtr { .. }
                     | TyData::Closure { .. }
                     | TyData::ImplCallable { .. }
                     | TyData::Dyn { .. }
-                    | TyData::OwnedDyn { .. }
+                    | TyData::BoxDyn { .. }
                     | TyData::Param(_)
                     | TyData::SelfParam
                     | TyData::Assoc { .. }
@@ -1581,45 +1410,19 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 let f_expr = self.infer(&f_arg.value);
                 let body_expr = self.infer(&body_arg.value);
 
-                let check_role = |this: &mut Self,
-                                  e: &Expr,
-                                  arg_span: Span,
-                                  want: zil_ir::body::ForeignCallbackRole,
-                                  label: &str| {
-                    if let ExprKind::ForeignRef(fref) = e.kind {
-                        if this.items.foreign(fref).callback_role != Some(want) {
-                            this.error(
-                                diag::FFI_DECLARATION,
-                                arg_span,
-                                format!(
-                                    "`c_with_callback` {label} must declare `provides(scoped_callback_{label}())`"
-                                ),
-                            );
-                        }
-                    } else {
+                let check_foreign = |this: &mut Self, e: &Expr, arg_span: Span, label: &str| {
+                    if !matches!(e.kind, ExprKind::ForeignRef(_)) {
                         this.error(
                             diag::FFI_DECLARATION,
                             arg_span,
                             format!(
-                                "`c_with_callback` {label} must be a direct `extern \"C\"` function with `scoped_callback_{label}()` role"
+                                "`c_with_callback` {label} must be a direct `extern \"C\"` function"
                             ),
                         );
                     }
                 };
-                check_role(
-                    self,
-                    &reg_expr,
-                    reg_arg.span,
-                    zil_ir::body::ForeignCallbackRole::ScopedRegister,
-                    "register",
-                );
-                check_role(
-                    self,
-                    &close_expr,
-                    close_arg.span,
-                    zil_ir::body::ForeignCallbackRole::ScopedClose,
-                    "close",
-                );
+                check_foreign(self, &reg_expr, reg_arg.span, "register");
+                check_foreign(self, &close_expr, close_arg.span, "close");
 
                 let i32_ty = self.types.intern(TyData::Int(IntTy::I32));
                 let handle_ty = self.types.intern(TyData::Opaque(OpaqueKind::ForeignHandle));
@@ -1764,7 +1567,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     span,
                 });
             }
-            IntrinsicOp::ManagedCreate | IntrinsicOp::OwnedDynCreate | IntrinsicOp::SyncInit => {
+            IntrinsicOp::BoxDynCreate | IntrinsicOp::SyncInit => {
                 return None;
             }
         };

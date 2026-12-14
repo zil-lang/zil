@@ -1,7 +1,7 @@
 extern "C" fn putchar(code:i32)->i32;
 struct Tag<@s>{p:i64^s}
-resource Mark{code:i32,n:i32}
-impl Drop for Mark{fn drop(self:Self){unsafe{putchar(.code)}}}
+struct Mark{code:i32,n:i32}
+impl Drop for Mark{fn drop(self~) {unsafe{putchar(self.code)}}}
 fn twice<@s,F:Fn(Tag<@s>^)->i32>(f:F^,x:Tag<@s>^)->i32{return f(x)+f(x)}
 fn twice_mut<@s,F:FnMut(Tag<@s>^)->i32>(f:F~,x:Tag<@s>^)->i32{return f(x)+f(x)}
 fn peek_mut<@s,@env,F:FnMut(Tag<@s>^)->i32^>(f:F~env,x:Tag<@s>^)->i32^env{return f(x)}

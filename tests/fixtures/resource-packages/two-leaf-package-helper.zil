@@ -1,7 +1,7 @@
 extern "C" fn putchar(code:i32)->i32;
-resource R{code:i32}
-impl Drop for R{fn drop(self:Self){unsafe{putchar(.code)}}}
-package P{manages first:R;manages second:R;n:i32}
+struct R{code:i32}
+impl Drop for R{fn drop(self~) {unsafe{putchar(self.code)}}}
+struct P{first:R;second:R;n:i32}
 fn reset(target:P~){target.*=P{first:R{code:67},second:R{code:68},n:42}}
 fn work()->i32{
     var packet=P{first:R{code:65},second:R{code:66},n:0};

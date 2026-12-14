@@ -9,26 +9,22 @@ impl<'a> FnEmitter<'a> {
         d_ty: TyId,
     ) -> Result<(), BodyEmitError> {
         match op {
-            IntrinsicOp::OwnedDynCreate => {
+            IntrinsicOp::BoxDynCreate => {
                 let arg0 = args
                     .first()
-                    .ok_or_else(|| BodyEmitError::new("OwnedDynCreate missing value operand"))?;
+                    .ok_or_else(|| BodyEmitError::new("BoxDynCreate missing value operand"))?;
                 let (v0, lt0, concrete_ty_opt) = self.emit_operand(arg0)?;
                 let concrete_ty = concrete_ty_opt
-                    .ok_or_else(|| BodyEmitError::new("OwnedDynCreate missing concrete type"))?;
+                    .ok_or_else(|| BodyEmitError::new("BoxDynCreate missing concrete type"))?;
                 let dyn_id = if let Some(TyKind::ErrorUnion { ok, .. }) = self.tys().get(d_ty) {
-                    if let Some(TyKind::OwnedDyn { def: id, .. }) = self.tys().get(*ok) {
-                        *id
-                    } else if let Some(TyKind::Managed(inner)) = self.tys().get(*ok)
-                        && let Some(TyKind::OwnedDyn { def: id, .. }) = self.tys().get(*inner)
-                    {
+                    if let Some(TyKind::BoxDyn { def: id, .. }) = self.tys().get(*ok) {
                         *id
                     } else {
-                        return Err(BodyEmitError::new("OwnedDynCreate ok arm is not OwnedDyn"));
+                        return Err(BodyEmitError::new("BoxDynCreate ok arm is not BoxDyn"));
                     }
                 } else {
                     return Err(BodyEmitError::new(
-                        "OwnedDynCreate destination is not ErrorUnion",
+                        "BoxDynCreate destination is not ErrorUnion",
                     ));
                 };
                 let vt_idx = self
@@ -38,7 +34,7 @@ impl<'a> FnEmitter<'a> {
                     .position(|d| d.dyn_id == dyn_id && d.concrete_ty == concrete_ty)
                     .ok_or_else(|| {
                         BodyEmitError::new(format!(
-                            "OwnedDynCreate missing DynImpl for ({dyn_id:?}, {concrete_ty:?})"
+                            "BoxDynCreate missing DynImpl for ({dyn_id:?}, {concrete_ty:?})"
                         ))
                     })?;
                 let d_llvm = llvm_ty(self.tys(), d_ty)?;
@@ -559,22 +555,6 @@ run:\n\
             | IntrinsicOp::VecTruncate
             | IntrinsicOp::VecBorrow { .. }
             | IntrinsicOp::VecSlice { .. }
-            | IntrinsicOp::ManagedCreate
-            | IntrinsicOp::ByteBufferNew
-            | IntrinsicOp::StoreNew
-            | IntrinsicOp::ByteBufferLen
-            | IntrinsicOp::StoreLen
-            | IntrinsicOp::ByteBufferCapacity
-            | IntrinsicOp::StoreCapacity
-            | IntrinsicOp::ByteBufferTruncate
-            | IntrinsicOp::ByteBufferBorrow
-            | IntrinsicOp::StoreSliceBorrow { .. }
-            | IntrinsicOp::ByteBufferReserve
-            | IntrinsicOp::StoreReserve
-            | IntrinsicOp::ByteBufferPush
-            | IntrinsicOp::StorePush
-            | IntrinsicOp::StorePop
-            | IntrinsicOp::StoreBorrow { .. }
             | IntrinsicOp::MutexCreate
             | IntrinsicOp::MutexLock
             | IntrinsicOp::MutexValue

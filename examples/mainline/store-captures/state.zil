@@ -1,10 +1,10 @@
 import portable
 
-resource Mark { code: i32 }
-impl Drop for Mark { fn drop(self: Self) { portable.emit(.code) } }
+struct Mark { code: i32 }
+impl Drop for Mark { fn drop(self~) { portable.emit(self.code) } }
 
-pub package State<T,F,G> {
-    manages marker: Mark
+pub struct State<T,F,G> {
+    marker: Mark
     pub active: F
     once: G
     tag: T

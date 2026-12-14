@@ -140,19 +140,19 @@ struct Pair<@a, @b> {
     second: i32^b,
 }
 
-package Session<@a, @b> {
-    manages bytes: ByteBuffer
+struct Session<@a, @b> {
+    bytes: Vec<u8>
     reader: i32^a
     writer: i32~b
 }
 
 fn make_session<@a, @b>(reader: i32^a, writer: i32~b) -> Session<@a, @b> {
-    var bytes = bytes_new()
-    bytes_reserve(bytes, 4)
-    bytes_push(bytes, 1u8)
-    bytes_push(bytes, 2u8)
+    var bytes: Vec<u8> = Vec.new()
+    let _ = bytes.reserve(4)
+    bytes.push(1u8)
+    bytes.push(2u8)
     return Session::<@a, @b> {
-        bytes: give bytes,
+        bytes: bytes,
         reader: reader,
         writer: writer,
     }
@@ -169,7 +169,7 @@ fn main() -> i32 {
     x += 5
     let s1 = p.first.* + p.second.* + x // 3 + 7 + 15 = 25
 
-    // 2. Package with owned ByteBuffer + shared & exclusive borrowed fields.
+    // 2. Struct with owned Vec<u8> + shared & exclusive borrowed fields.
     var a: i32 = 4
     var b: i32 = 6
     let c: i32 = 2
@@ -180,7 +180,7 @@ fn main() -> i32 {
         // `a` is released by overwriting `sess.reader`, while `sess.writer` stays live!
         a += 8
         sess.writer.* += 3
-        let blen: i32 = if bytes_len(sess.bytes) == 2 { 2 } else { 0 }
+        let blen: i32 = if sess.bytes.len() == 2 { 2 } else { 0 }
         s2 = sess.reader.* + a + blen // 2 + 12 + 2 = 16
     }
 
@@ -255,30 +255,30 @@ fn main() -> i32 {
 fn closure_capture_precision_readonly_var_fnonce_and_negatives() {
     let dir = temp_dir("closure-captures");
     let pos_src = r#"
-resource DropCounter {
+struct DropCounter {
     delta: i32,
 }
 
 impl Drop for DropCounter {
-    fn drop(self: Self) {
+    fn drop(self~) {
         let _ = self.delta
     }
 }
 
-package Token {
-    manages dc: DropCounter
+struct Token {
+    dc: DropCounter
     weight: i32
 }
 
-fn consume_bytes(b: Managed<ByteBuffer>) -> i32 {
-    if bytes_len(b) == 3 {
+fn consume_bytes(b: Vec<u8>) -> i32 {
+    if b.len() == 3 {
         return 3
     }
     return 0
 }
 
-fn consume_store(s: Managed<Store<Token>>) -> i32 {
-    if store_len(s) == 2 {
+fn consume_store(s: Vec<Token>) -> i32 {
+    if s.len() == 2 {
         return 2
     }
     return 0
@@ -288,7 +288,7 @@ fn consume_token(t: Token) -> i32 {
     return t.weight
 }
 
-fn consume_dc(d: Managed<DropCounter>) -> i32 {
+fn consume_dc(d: DropCounter) -> i32 {
     return d.delta
 }
 
@@ -315,13 +315,13 @@ fn main() -> i32 {
     // After read-only closures end (NLL), `count` can be mutated again.
     count += 5
 
-    // 2. Read-only capture of `var` ByteBuffer via `bytes_len`.
-    var ro_buf = bytes_new()
-    bytes_reserve(ro_buf, 4)
-    bytes_push(ro_buf, 10u8)
-    bytes_push(ro_buf, 20u8)
-    let rb = () -> i32 => if bytes_len(ro_buf) == 2 { 2 } else { 0 }
-    let direct_len: i32 = if bytes_len(ro_buf) == 2 { 2 } else { 0 }
+    // 2. Read-only capture of `var` Vec<u8> via `.len()`.
+    var ro_buf: Vec<u8> = Vec.new()
+    let _ = ro_buf.reserve(4)
+    ro_buf.push(10u8)
+    ro_buf.push(20u8)
+    let rb = () -> i32 => if ro_buf.len() == 2 { 2 } else { 0 }
+    let direct_len: i32 = if ro_buf.len() == 2 { 2 } else { 0 }
     let buf_ro_sum = direct_len + call_fn(rb^) // 2 + 4 = 6
 
     // 3. FnMut closure mutating a `var` outer local.
@@ -332,24 +332,24 @@ fn main() -> i32 {
     }
     let mut_sum = call_fn_mut(mut_c~) // 4 + 7 = 11
 
-    // 4. Non-`move` closure consuming an owned `ByteBuffer` (`FnOnce`).
-    var owned_buf = bytes_new()
-    bytes_reserve(owned_buf, 4)
-    bytes_push(owned_buf, 1u8)
-    bytes_push(owned_buf, 2u8)
-    bytes_push(owned_buf, 3u8)
-    let once_buf = () -> i32 => consume_bytes(give owned_buf)
+    // 4. Non-`move` closure consuming an owned `Vec<u8>` (`FnOnce`).
+    var owned_buf: Vec<u8> = Vec.new()
+    let _ = owned_buf.reserve(4)
+    owned_buf.push(1u8)
+    owned_buf.push(2u8)
+    owned_buf.push(3u8)
+    let once_buf = () -> i32 => consume_bytes(owned_buf)
     let once_buf_val = call_fn_once(once_buf) // 3
 
-    // 5. Non-`move` closure consuming an owned `Store<Token>` (`FnOnce`) with deterministic Drop.
-    var owned_store: Store<Token> = store_new()
-    store_reserve(owned_store, 2)
-    store_push(owned_store, Token { dc: DropCounter { delta: 1 }, weight: 7 })
-    store_push(owned_store, Token { dc: DropCounter { delta: 2 }, weight: 8 })
-    let once_store = () -> i32 => consume_store(give owned_store)
+    // 5. Non-`move` closure consuming an owned `Vec<Token>` (`FnOnce`) with deterministic Drop.
+    var owned_store: Vec<Token> = Vec.new()
+    let _ = owned_store.reserve(2)
+    owned_store.push(Token { dc: DropCounter { delta: 1 }, weight: 7 })
+    owned_store.push(Token { dc: DropCounter { delta: 2 }, weight: 8 })
+    let once_store = () -> i32 => consume_store(owned_store)
     let once_store_val = call_fn_once(once_store) // 2
 
-    // 6. Nested closure consuming an outer captured owned `Package` (checks !is_copy, not just Managed).
+    // 6. Nested closure consuming an outer captured owned struct.
     let tok = Token { dc: DropCounter { delta: 3 }, weight: 9 }
     let outer_once = () -> i32 => {
         let inner_once = () -> i32 => consume_token(tok)
@@ -357,9 +357,9 @@ fn main() -> i32 {
     }
     let nested_val = call_fn_once(outer_once) // 9
 
-    // 7. Non-`move` closure consuming `give cap.field` (`FnOnce`).
+    // 7. Non-`move` closure consuming `cap.field` (`FnOnce`).
     let tok2 = Token { dc: DropCounter { delta: 4 }, weight: 1 }
-    let give_field_once = () -> i32 => consume_dc(give tok2.dc)
+    let give_field_once = () -> i32 => consume_dc(tok2.dc)
     let give_field_val = call_fn_once(give_field_once) // 4
 
     // 56 + 15 + 6 + 11 + 3 + 2 + 9 + 4 = 106
@@ -390,18 +390,18 @@ fn main() -> i32 {
         &dir,
         "neg_double_call_fnonce_capture",
         r#"
-fn consume_bytes(b: Managed<ByteBuffer>) -> i32 {
-    if bytes_len(b) == 1 {
+fn consume_bytes(b: Vec<u8>) -> i32 {
+    if b.len() == 1 {
         return 1
     }
     return 0
 }
 
 fn main() -> i32 {
-    var buf = bytes_new()
-    bytes_reserve(buf, 2)
-    bytes_push(buf, 1u8)
-    let c = () -> i32 => consume_bytes(give buf)
+    var buf: Vec<u8> = Vec.new()
+    let _ = buf.reserve(2)
+    buf.push(1u8)
+    let c = () -> i32 => consume_bytes(buf)
     let a = c()
     let b = c()
     return a + b
@@ -415,20 +415,20 @@ fn main() -> i32 {
         &dir,
         "neg_double_consume_inside_closure",
         r#"
-fn consume_bytes(b: Managed<ByteBuffer>) -> i32 {
-    if bytes_len(b) == 1 {
+fn consume_bytes(b: Vec<u8>) -> i32 {
+    if b.len() == 1 {
         return 1
     }
     return 0
 }
 
 fn main() -> i32 {
-    var buf = bytes_new()
-    bytes_reserve(buf, 2)
-    bytes_push(buf, 1u8)
+    var buf: Vec<u8> = Vec.new()
+    let _ = buf.reserve(2)
+    buf.push(1u8)
     let c = () -> i32 => {
-        let a = consume_bytes(give buf)
-        let b = consume_bytes(give buf)
+        let a = consume_bytes(buf)
+        let b = consume_bytes(buf)
         return a + b
     }
     return c()
@@ -833,11 +833,11 @@ fn u5_closure_fnmut_path_sensitive_refill_safereject_and_native() {
         &dir,
         "assign_before_give_not_fnmut",
         r#"
-resource Token { id: i64 }
+struct Token { id: i64 }
 impl Drop for Token {
-    fn drop(self: Self) { let _ = .id }
+    fn drop(self~) { let _ = self.id }
 }
-package Holder { manages item: Token }
+struct Holder { item: Token }
 
 fn call_twice<F: FnMut() -> i64>(f: F~) -> i64 {
     return f() + f()
@@ -847,7 +847,7 @@ fn main() -> i32 {
     var h = Holder { item: Token { id: 1 } }
     var f = move () -> i64 => {
         h.item = Token { id: 2 }
-        let old = give h.item
+        let old = h.item
         return old.id
     }
     let total = call_twice(f~)
@@ -857,17 +857,17 @@ fn main() -> i32 {
         "E-GENERIC-ARGUMENT",
     );
 
-    // 2. Negative: `give` and refill assignment are in mutually exclusive branches —
+    // 2. Negative: move and refill assignment are in mutually exclusive branches —
     // one path exits with `h.item` uninitialized, so MUST NOT be classified as FnMut.
     check_rejected(
         &dir,
         "exclusive_branch_give_not_fnmut",
         r#"
-resource Token { id: i64 }
+struct Token { id: i64 }
 impl Drop for Token {
-    fn drop(self: Self) { let _ = .id }
+    fn drop(self~) { let _ = self.id }
 }
-package Holder { manages item: Token }
+struct Holder { item: Token }
 
 fn call_twice<F: FnMut(bool) -> i64>(f: F~) -> i64 {
     return f(true) + f(false)
@@ -877,7 +877,7 @@ fn main() -> i32 {
     var h = Holder { item: Token { id: 1 } }
     var f = move (flag: bool) -> i64 => {
         if flag {
-            let old = give h.item
+            let old = h.item
             return old.id
         } else {
             h.item = Token { id: 2 }
@@ -891,17 +891,17 @@ fn main() -> i32 {
         "E-GENERIC-ARGUMENT",
     );
 
-    // 3. Negative: `give` followed by conditional early `return` before refill —
+    // 3. Negative: move followed by conditional early `return` before refill —
     // early exit leaves `h.item` uninitialized, so MUST NOT be classified as FnMut.
     check_rejected(
         &dir,
         "early_return_before_refill_not_fnmut",
         r#"
-resource Token { id: i64 }
+struct Token { id: i64 }
 impl Drop for Token {
-    fn drop(self: Self) { let _ = .id }
+    fn drop(self~) { let _ = self.id }
 }
-package Holder { manages item: Token }
+struct Holder { item: Token }
 
 fn call_twice<F: FnMut(bool) -> i64>(f: F~) -> i64 {
     return f(true) + f(false)
@@ -910,7 +910,7 @@ fn call_twice<F: FnMut(bool) -> i64>(f: F~) -> i64 {
 fn main() -> i32 {
     var h = Holder { item: Token { id: 1 } }
     var f = move (flag: bool) -> i64 => {
-        let old = give h.item
+        let old = h.item
         if flag {
             return old.id
         }
@@ -924,7 +924,7 @@ fn main() -> i32 {
         "E-GENERIC-ARGUMENT",
     );
 
-    // 4. Negative: `give` followed by `?` early exit before refill —
+    // 4. Negative: move followed by `!` early exit before refill —
     // error exit leaves `h.item` uninitialized, so MUST NOT be classified as FnMut.
     check_rejected(
         &dir,
@@ -933,11 +933,11 @@ fn main() -> i32 {
 enum Fail {
     Boom,
 }
-resource Token { id: i64 }
+struct Token { id: i64 }
 impl Drop for Token {
-    fn drop(self: Self) { let _ = .id }
+    fn drop(self~) { let _ = self.id }
 }
-package Holder { manages item: Token }
+struct Holder { item: Token }
 
 fn maybe_fail(flag: bool) -> i64!Fail {
     if flag {
@@ -955,7 +955,7 @@ fn call_twice<F: FnMut(bool) -> i64!Fail>(f: F~) -> i64 {
 fn main() -> i32 {
     var h = Holder { item: Token { id: 1 } }
     var f = move (flag: bool) -> i64!Fail => {
-        let old = give h.item
+        let old = h.item
         let v = maybe_fail(flag)!
         h.item = Token { id: 2 }
         return old.id + v
@@ -967,22 +967,22 @@ fn main() -> i32 {
         "E-GENERIC-ARGUMENT",
     );
 
-    // 5. Positive: `give` followed by refill on ALL branches is validly FnMut,
+    // 5. Positive: move followed by refill on ALL branches is validly FnMut,
     // runs across Clang O0/O2 + LLVM C-API O0/O2 with exact Drop execution.
     let pos_src = r#"
 extern "C" fn putchar(c: i32) -> i32;
 
-resource Token {
+struct Token {
     tag: i32,
     val: i64,
 }
 impl Drop for Token {
-    fn drop(self: Self) {
-        unsafe { putchar(.tag) }
+    fn drop(self~) {
+        unsafe { putchar(self.tag) }
     }
 }
-package Holder {
-    manages item: Token,
+struct Holder {
+    item: Token,
 }
 
 fn run_twice<F: FnMut(bool) -> i64>(f: F~) -> i64 {
@@ -994,7 +994,7 @@ fn run_twice<F: FnMut(bool) -> i64>(f: F~) -> i64 {
 fn main() -> i32 {
     var h = Holder { item: Token { tag: 65, val: 10 } }
     var f = move (flag: bool) -> i64 => {
-        let old = give h.item
+        let old = h.item
         let v = old.val
         if flag {
             h.item = Token { tag: 66, val: 20 }
@@ -1029,11 +1029,14 @@ fn raw_wire_valid_cert_forged_fnmut_uninit_capture_rejected() {
         tys: Vec::new(),
         regions: Vec::new(),
     });
+    let vec_i64 = tys.intern(TyKind::Opaque(zil_ir::body::OpaqueTy::Vec {
+        element: i64_ty,
+    }));
     let tok_adt = tys.add_adt(AdtDef {
         name: "Tok".into(),
         type_params: 0,
         region_params: 0,
-        kind: AdtKind::Resource,
+        kind: AdtKind::Record,
         user_drop: false,
         is_linear: false,
         not_send: false,
@@ -1043,15 +1046,14 @@ fn raw_wire_valid_cert_forged_fnmut_uninit_capture_rejected() {
             name: "Tok".into(),
             fields: vec![FieldDef {
                 name: "v".into(),
-                ty: i64_ty,
+                ty: vec_i64,
             }],
         }],
     });
-    let tok_res_ty = tys.intern(TyKind::Adt {
+    let tok_ty = tys.intern(TyKind::Adt {
         adt: tok_adt,
         args: empty_args,
     });
-    let tok_ty = tys.intern(TyKind::Managed(tok_res_ty));
     let holder_adt = tys.add_adt(AdtDef {
         name: "Holder".into(),
         type_params: 0,
@@ -1238,12 +1240,12 @@ fn u5_match_pattern_implicit_move_three_layer_closure_audit() {
         &dir,
         "match_move_no_refill_not_fnmut",
         r#"
-resource Token { id: i64 }
+struct Token { id: i64 }
 impl Drop for Token {
-    fn drop(self: Self) { let _ = .id }
+    fn drop(self~) { let _ = self.id }
 }
 enum Slot {
-    Some(manages Token),
+    Some(Token),
     None,
 }
 struct Holder { slot: Slot }
@@ -1270,12 +1272,12 @@ fn main() -> i32 {
         &dir,
         "match_move_no_refill_not_fn",
         r#"
-resource Token { id: i64 }
+struct Token { id: i64 }
 impl Drop for Token {
-    fn drop(self: Self) { let _ = .id }
+    fn drop(self~) { let _ = self.id }
 }
 enum Slot {
-    Some(manages Token),
+    Some(Token),
     None,
 }
 struct Holder { slot: Slot }
@@ -1305,12 +1307,12 @@ fn main() -> i32 {
     //   - Forged FnMut mutation on the lowered MIR: rejected by BOTH Solver and zil-check
     //     (with valid cert) with exact UseOfUninit / UseOfMaybeUninit.
     let fnonce_src = r#"
-resource Token { id: i64 }
+struct Token { id: i64 }
 impl Drop for Token {
-    fn drop(self: Self) { let _ = .id }
+    fn drop(self~) { let _ = self.id }
 }
 enum Slot {
-    Some(manages Token),
+    Some(Token),
     None,
 }
 struct Holder { slot: Slot }
@@ -1453,12 +1455,12 @@ fn main() -> i32 {
         &dir,
         "match_move_partial_refill_not_fnmut",
         r#"
-resource Token { id: i64 }
+struct Token { id: i64 }
 impl Drop for Token {
-    fn drop(self: Self) { let _ = .id }
+    fn drop(self~) { let _ = self.id }
 }
 enum Slot {
-    Some(manages Token),
+    Some(Token),
     None,
 }
 struct Holder { slot: Slot }
@@ -1495,17 +1497,17 @@ fn main() -> i32 {
     let refill_pos_src = r#"
 extern "C" fn putchar(c: i32) -> i32;
 
-resource Token {
+struct Token {
     tag: i32,
     val: i64,
 }
 impl Drop for Token {
-    fn drop(self: Self) {
-        unsafe { putchar(.tag) }
+    fn drop(self~) {
+        unsafe { putchar(self.tag) }
     }
 }
-package Holder {
-    manages item: Token,
+struct Holder {
+    item: Token,
 }
 
 fn call_twice<F: FnMut(bool) -> i64>(f: F~) -> i64 {
@@ -1542,21 +1544,21 @@ fn main() -> i32 {
         "expected exact 3-token Drop sequence ABC on match-move all-path refill FnMut"
     );
 
-    // 4. Positive: `match` with `ref` binding borrows without moving -> valid `Fn`.
+    // 4. Positive: `match` with borrow binding borrows without moving -> valid `Fn`.
     let ref_pat_src = r#"
 extern "C" fn putchar(c: i32) -> i32;
 
-resource Token {
+struct Token {
     tag: i32,
     val: i64,
 }
 impl Drop for Token {
-    fn drop(self: Self) {
-        unsafe { putchar(.tag) }
+    fn drop(self~) {
+        unsafe { putchar(self.tag) }
     }
 }
 enum Slot {
-    Some(manages Token),
+    Some(Token),
     None,
 }
 struct Holder {
@@ -1593,22 +1595,22 @@ fn main() -> i32 {
 fn u5_loop_break_refill_after_loop_fnmut_native() {
     let dir = temp_dir("loop-break-refill");
 
-    // 1. Positive (P1 precision): `give h.item` before `break` inside a loop,
+    // 1. Positive (P1 precision): move `h.item` before `break` inside a loop,
     // refilled immediately after the loop exits -> validly FnMut with exact Drop stdout "ABC".
     let pos_src = r#"
 extern "C" fn putchar(c: i32) -> i32;
 
-resource Token {
+struct Token {
     tag: i32,
     val: i64,
 }
 impl Drop for Token {
-    fn drop(self: Self) {
-        unsafe { putchar(.tag) }
+    fn drop(self~) {
+        unsafe { putchar(self.tag) }
     }
 }
-package Holder {
-    manages item: Token,
+struct Holder {
+    item: Token,
 }
 
 fn run_twice<F: FnMut(i32) -> i64>(f: F~) -> i64 {
@@ -1623,7 +1625,7 @@ fn main() -> i32 {
         var extracted: i64 = 0
         var i: i64 = 0
         while i < 1 {
-            let old = give h.item
+            let old = h.item
             extracted = old.val
             break
         }
@@ -1643,16 +1645,16 @@ fn main() -> i32 {
         "loop break-then-refill FnMut must execute exact 3-token Drop sequence ABC"
     );
 
-    // 2. Negative: `give h.item` before `break` WITHOUT post-loop refill -> MUST NOT be FnMut.
+    // 2. Negative: move `h.item` before `break` WITHOUT post-loop refill -> MUST NOT be FnMut.
     check_rejected(
         &dir,
         "break_without_refill_not_fnmut",
         r#"
-resource Token { id: i64 }
+struct Token { id: i64 }
 impl Drop for Token {
-    fn drop(self: Self) { let _ = .id }
+    fn drop(self~) { let _ = self.id }
 }
-package Holder { manages item: Token }
+struct Holder { item: Token }
 
 fn run_twice<F: FnMut() -> i64>(f: F~) -> i64 {
     return f() + f()
@@ -1664,7 +1666,7 @@ fn main() -> i32 {
         var extracted: i64 = 0
         var i: i64 = 0
         while i < 1 {
-            let old = give h.item
+            let old = h.item
             extracted = old.id
             break
         }
@@ -1687,11 +1689,11 @@ fn u5_let_destructuring_closure_capture_regression() {
         &dir,
         "let_destructure_unrefilled_not_fnmut",
         r#"
-resource Token { id: i64 }
+struct Token { id: i64 }
 impl Drop for Token {
-    fn drop(self: Self) { let _ = .id }
+    fn drop(self~) { let _ = self.id }
 }
-package Holder { manages item: Token }
+struct Holder { item: Token }
 
 fn run_twice<F: FnMut() -> i64>(f: F~) -> i64 {
     return f() + f()
@@ -1715,13 +1717,13 @@ fn main() -> i32 {
         &dir,
         "let_destructure_partial_field_refill_not_fnmut",
         r#"
-resource Token { id: i64 }
+struct Token { id: i64 }
 impl Drop for Token {
-    fn drop(self: Self) { let _ = .id }
+    fn drop(self~) { let _ = self.id }
 }
-package PairHolder {
-    manages first: Token,
-    manages second: Token,
+struct PairHolder {
+    first: Token,
+    second: Token,
 }
 
 fn run_twice<F: FnMut() -> i64>(f: F~) -> i64 {
@@ -1747,17 +1749,17 @@ fn main() -> i32 {
     let pos_src = r#"
 extern "C" fn putchar(c: i32) -> i32;
 
-resource Token {
+struct Token {
     tag: i32,
     val: i64,
 }
 impl Drop for Token {
-    fn drop(self: Self) {
-        unsafe { putchar(.tag) }
+    fn drop(self~) {
+        unsafe { putchar(self.tag) }
     }
 }
-package Holder {
-    manages item: Token,
+struct Holder {
+    item: Token,
 }
 
 fn run_twice<F: FnMut(i32) -> i64>(f: F~) -> i64 {

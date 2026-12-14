@@ -21,13 +21,13 @@ fn mutating()->i32!model.Fault{
     model.emit(83)
     defer{model.emit(81)}
     let mark=model.Mark{code:77}
-    let bytes=bytes_new()
-    if !bytes_reserve(bytes,1){return model.Fault.NoMemory}
-    bytes_push(bytes,7u8)
+    let bytes=Vec.new()
+    if !bytes.reserve(1){return model.Fault.NoMemory}
+    bytes.push(7u8)
     var count=0
     var handler=move(delta:i32)->i32=>{
         let label=mark.code
-        if bytes_len(bytes)!=1{return 99}
+        if bytes.len()!=1{return 99}
         count+=delta
         model.emit(48+count)
         return count
@@ -42,14 +42,14 @@ fn once_owned(call:bool,cancel:bool)->i32!model.Fault{
     defer{model.emit(81)}
     let active=model.Mark{code:72}
     let spare=model.Mark{code:104}
-    let bytes=bytes_new()
-    if !bytes_reserve(bytes,1){return model.Fault.NoMemory}
-    bytes_push(bytes,7u8)
+    let bytes=Vec.new()
+    if !bytes.reserve(1){return model.Fault.NoMemory}
+    bytes.push(7u8)
     let handler=move(event:model.Event)->model.Reply=>{
         model.emit(67)
-        let held=give active
+        let held=active
         let label=spare.code
-        let length=bytes_len(bytes)
+        let length=bytes.len()
         return model.reply(event,1)
     }
     let current=relay.owned_nested(handler,model.Packet.Data(model.prepare(68,0,cancel)!),call)

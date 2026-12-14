@@ -247,7 +247,6 @@ fn collect_expr_islands(e: &Expr, out: &mut Vec<Span>) {
         | ExprKind::Ascribed { value: inner, .. }
         | ExprKind::Not { expr: inner }
         | ExprKind::Neg { expr: inner }
-        | ExprKind::Give { expr: inner }
         | ExprKind::Borrow { expr: inner, .. }
         | ExprKind::Deref { expr: inner }
         | ExprKind::Place { expr: inner, .. }

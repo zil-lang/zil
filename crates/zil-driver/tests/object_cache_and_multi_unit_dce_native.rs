@@ -1450,7 +1450,7 @@ fn generics_monomorphization_cgu_sharding_and_link_skip_self_healing() {
 
     std::fs::write(
         dir.join("core_gen.zil"),
-        "pub trait Reducer {\n\tfn reduce(self: Self^, acc: i64) -> i64;\n}\npub fn identity<T: Value>(v: T) -> T {\n\treturn v\n}\npub fn apply_pair<A: Value, B: Value>(a: A, b: B) -> (B, A) {\n\treturn (b, a)\n}\n",
+        "pub trait Reducer {\n\tfn reduce(self: Self^, acc: i64) -> i64;\n}\npub fn identity<T>(v: T) -> T {\n\treturn v\n}\npub fn apply_pair<A, B>(a: A, b: B) -> (B, A) {\n\treturn (b, a)\n}\n",
     )
     .expect("write core_gen");
 

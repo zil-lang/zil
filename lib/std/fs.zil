@@ -1,24 +1,16 @@
 // Linux x86_64 POSIX filesystem convenience helpers built on std.io.
 import std.io
 
-extern "C" fn access(path: u8^, mode: i32) -> i32
-contract { provides(noescape(path)); effects(ffi); };
-extern "C" fn unlink(path: u8^) -> i32
-contract { provides(noescape(path)); effects(ffi); };
-extern "C" fn stat(path: u8^, buf: [u64; 18]~) -> i32
-contract { provides(noescape(path), noescape(buf)); effects(ffi); };
-extern "C" fn mkdirat(dirfd: i32, path: u8^, mode: u32) -> i32
-contract { provides(noescape(path)); effects(ffi); };
-extern "C" fn rmdir(path: u8^) -> i32
-contract { provides(noescape(path)); effects(ffi); };
-extern "C" fn renameat(olddirfd: i32, oldpath: u8^, newdirfd: i32, newpath: u8^) -> i32
-contract { provides(noescape(oldpath), noescape(newpath)); effects(ffi); };
-extern "C" fn opendir(path: u8^) -> c_handle
-contract { provides(noescape(path)); effects(ffi); };
+extern "C" fn access(path: u8^&, mode: i32) -> i32;
+extern "C" fn unlink(path: u8^&) -> i32;
+extern "C" fn stat(path: u8^&, buf: [u64; 18]~&) -> i32;
+extern "C" fn mkdirat(dirfd: i32, path: u8^&, mode: u32) -> i32;
+extern "C" fn rmdir(path: u8^&) -> i32;
+extern "C" fn renameat(olddirfd: i32, oldpath: u8^&, newdirfd: i32, newpath: u8^&) -> i32;
+extern "C" fn opendir(path: u8^&) -> c_handle;
 extern "C" fn readdir(dirp: c_handle) -> c_handle;
 extern "C" fn closedir(dirp: c_handle) -> i32;
-extern "C" fn memcpy(dst: u8~, src: c_handle, n: usize) -> c_handle
-contract { provides(noescape(dst)); effects(ffi); };
+extern "C" fn memcpy(dst: u8~&, src: c_handle, n: usize) -> c_handle;
 extern "C" fn zil_glibc_errno_exchange(next: i32) -> i32;
 
 pub enum RemoveError { InvalidPath, Allocation, InvalidResult, Remove }

@@ -24,8 +24,7 @@ MODULE_CATEGORIES: list[tuple[str, str, list[str]]] = [
         "集合、存储与图",
         "Collections, Storage & Graphs",
         [
-            "store",
-            "collections",
+                    "collections",
             "pod_hash_map",
             "pod_hash_set",
             "i64_hash_map",

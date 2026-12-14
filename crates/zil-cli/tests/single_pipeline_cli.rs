@@ -76,10 +76,10 @@ fn cli_build_and_run_execute_store_and_bytes_at_o0_and_o2() {
         &src,
         r#"
 fn main() -> i32 {
-    let b = bytes_new();
-    bytes_push(b, u8(12));
-    bytes_push(b, u8(30));
-    let v = bytes_view(b);
+    var b: Vec<u8> = Vec.new();
+    b.push(u8(12));
+    b.push(u8(30));
+    let v = b.as_slice();
     return i32(v[0]) + i32(v[1]);
 }
 "#,

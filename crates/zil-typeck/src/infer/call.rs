@@ -301,11 +301,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 object.span,
             ) {
                 let host_adt_ty = self.adt_ty(adt, &host_args);
-                let host_ty = if self.items.adt(adt).kind == AdtKind::Resource {
-                    self.types.intern(TyData::Desc(host_adt_ty))
-                } else {
-                    host_adt_ty
-                };
+                let host_ty = host_adt_ty;
                 if let Some((method, impl_args)) =
                     self.items.inherent_impls.iter().find_map(|imp| {
                         let impl_args = self.items.match_inherent_impl(imp, host_ty, self.types)?;
@@ -588,10 +584,6 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     self.items.inherent_impls.iter().find_map(|imp| {
                         let target_matches = match *self.types.data(imp.target) {
                             TyData::Adt { adt: imp_adt, .. } => imp_adt == adt,
-                            TyData::Desc(inner) => matches!(
-                                *self.types.data(inner),
-                                TyData::Adt { adt: imp_adt, .. } if imp_adt == adt
-                            ),
                             TyData::Unit
                             | TyData::Type
                             | TyData::ConstParam(_)
@@ -607,14 +599,13 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             | TyData::Ref { .. }
                             | TyData::RawPtr { .. }
                             | TyData::ScopePtr { .. }
-                            | TyData::Managed(_)
                             | TyData::Opaque(_)
                             | TyData::ErrorUnion { .. }
                             | TyData::FnPtr { .. }
                             | TyData::Closure { .. }
                             | TyData::ImplCallable { .. }
                             | TyData::Dyn { .. }
-                            | TyData::OwnedDyn { .. }
+                            | TyData::BoxDyn { .. }
                             | TyData::Param(_)
                             | TyData::SelfParam
                             | TyData::Assoc { .. }
@@ -691,10 +682,6 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         self.items.trait_impls.iter().find_map(|imp| {
                             let target_matches = match *self.types.data(imp.target) {
                                 TyData::Adt { adt: imp_adt, .. } => imp_adt == adt,
-                                TyData::Desc(inner) => matches!(
-                                    *self.types.data(inner),
-                                    TyData::Adt { adt: imp_adt, .. } if imp_adt == adt
-                                ),
                                 TyData::Unit
                                 | TyData::Type
                                 | TyData::ConstParam(_)
@@ -710,14 +697,13 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                 | TyData::Ref { .. }
                                 | TyData::RawPtr { .. }
                                 | TyData::ScopePtr { .. }
-                                | TyData::Managed(_)
                                 | TyData::Opaque(_)
                                 | TyData::ErrorUnion { .. }
                                 | TyData::FnPtr { .. }
                                 | TyData::Closure { .. }
                                 | TyData::ImplCallable { .. }
                                 | TyData::Dyn { .. }
-                                | TyData::OwnedDyn { .. }
+                                | TyData::BoxDyn { .. }
                                 | TyData::Param(_)
                                 | TyData::SelfParam
                                 | TyData::Assoc { .. }
@@ -2296,21 +2282,11 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             };
             let inherent_adt =
                 if let TyData::Adt { adt, args, .. } = self.types.data(self_ty).clone() {
-                    Some((adt, args, false))
-                } else if let TyData::Managed(inner) = *self.types.data(self_ty)
-                    && let TyData::Adt { adt, args, .. } =
-                        self.types.data(self.types.shallow(inner)).clone()
-                {
-                    Some((adt, args, true))
-                } else if let TyData::Desc(inner) = *self.types.data(self_ty)
-                    && let TyData::Adt { adt, args, .. } =
-                        self.types.data(self.types.shallow(inner)).clone()
-                {
-                    Some((adt, args, false))
+                    Some((adt, args))
                 } else {
                     None
                 };
-            if let Some((adt, adt_args, is_managed)) = inherent_adt
+            if let Some((adt, adt_args)) = inherent_adt
                 && let Some(method) = self.items.adt(adt).method_named(mname).cloned()
             {
                 if !method.public && self.decl.module != self.items.adt(adt).module {
@@ -2400,13 +2376,6 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             span: object.span,
                         }
                     }
-                } else if is_managed && let TyData::Desc(inner) = *self.types.data(expected_self) {
-                    let desc_ty = self.types.intern(TyData::Desc(inner));
-                    Expr {
-                        kind: ExprKind::Describe(Box::new(receiver)),
-                        ty: desc_ty,
-                        span: object.span,
-                    }
                 } else {
                     receiver
                 };
@@ -2418,35 +2387,15 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     span,
                 );
             }
-            let found_inherent_method = self
-                .items
-                .inherent_impls
-                .iter()
-                .find_map(|imp| {
-                    let impl_args = self.items.match_inherent_impl(imp, self_ty, self.types)?;
-                    imp.methods
-                        .iter()
-                        .find(|m| m.name == *mname)
-                        .cloned()
-                        .map(|m| (m, impl_args, false))
-                })
-                .or_else(|| {
-                    if let TyData::Managed(inner) = *self.types.data(self_ty) {
-                        let desc_ty = self.types.intern(TyData::Desc(inner));
-                        self.items.inherent_impls.iter().find_map(|imp| {
-                            let impl_args =
-                                self.items.match_inherent_impl(imp, desc_ty, self.types)?;
-                            imp.methods
-                                .iter()
-                                .find(|m| m.name == *mname)
-                                .cloned()
-                                .map(|m| (m, impl_args, true))
-                        })
-                    } else {
-                        None
-                    }
-                });
-            if let Some((method, impl_args, is_managed)) = found_inherent_method {
+            let found_inherent_method = self.items.inherent_impls.iter().find_map(|imp| {
+                let impl_args = self.items.match_inherent_impl(imp, self_ty, self.types)?;
+                imp.methods
+                    .iter()
+                    .find(|m| m.name == *mname)
+                    .cloned()
+                    .map(|m| (m, impl_args, false))
+            });
+            if let Some((method, impl_args, _is_managed)) = found_inherent_method {
                 if !method.public && self.decl.module != method.module {
                     self.error("E-VISIBILITY", span, format!("method `{mname}` is private"));
                     return self.err_expr(span);
@@ -2527,13 +2476,6 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             span: object.span,
                         }
                     }
-                } else if is_managed && let TyData::Desc(inner) = *self.types.data(expected_self) {
-                    let desc_ty = self.types.intern(TyData::Desc(inner));
-                    Expr {
-                        kind: ExprKind::Describe(Box::new(receiver)),
-                        ty: desc_ty,
-                        span: object.span,
-                    }
                 } else {
                     receiver
                 };
@@ -2551,7 +2493,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 trait_regions,
                 assoc_bindings,
             }
-            | TyData::OwnedDyn {
+            | TyData::BoxDyn {
                 trait_ref: tr,
                 trait_args,
                 trait_regions,
@@ -2668,8 +2610,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     };
                 }
             }
-            let mut resolved_self_ty = self_ty;
-            let mut receiver = receiver;
+            let resolved_self_ty = self_ty;
             let found_trait = if let TyData::Param(param_idx) = *self.types.data(self_ty) {
                 let bounds = self
                     .decl
@@ -2755,24 +2696,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             })
                     })
                 };
-                if let Some(found) = try_lookup(self_ty, self.types) {
-                    Some(found)
-                } else if let TyData::Managed(inner) = *self.types.data(self_ty) {
-                    let desc_ty = self.types.intern(TyData::Desc(inner));
-                    if let Some(found) = try_lookup(desc_ty, self.types) {
-                        resolved_self_ty = desc_ty;
-                        receiver = Expr {
-                            kind: ExprKind::Describe(Box::new(receiver)),
-                            ty: desc_ty,
-                            span: object.span,
-                        };
-                        Some(found)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
+                try_lookup(self_ty, self.types)
             };
             let self_ty = resolved_self_ty;
             if let Some((tr_ref, tr_args, m_generics_len, m_params, m_result)) = found_trait {

@@ -2,9 +2,9 @@
 extern "C" fn dup(fd: i32) -> i32;
 extern "C" fn close(fd: i32) -> i32;
 extern "C" fn putchar(code: i32) -> i32;
-resource Handle { fd: i32 }
-impl Drop for Handle { fn drop(self: Self) { unsafe { close(.fd) } } }
-package Pair { manages first: Handle; manages second: Handle }
+struct Handle { fd: i32 }
+impl Drop for Handle { fn drop(self~) { unsafe { close(self.fd) } } }
+struct Pair { first: Handle; second: Handle }
 fn duplicate(fd: i32) -> i32 { unsafe { return dup(fd) } }
 fn closed(fd: i32) -> bool {
     let probe = duplicate(fd)
@@ -23,7 +23,7 @@ fn main() -> i32 {
         pair.first = Handle { fd: third }
         if !closed(first) { return 13 }
         // The moved field is independently cleaned at the nested scope exit.
-        if true { let removed = give pair.second }
+        if true { let removed = pair.second }
         if !closed(second) { return 14 }
         if pair.first.fd != third { return 15 }
     }

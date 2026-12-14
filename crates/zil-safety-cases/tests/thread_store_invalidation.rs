@@ -1,14 +1,6 @@
-//! P0 safety regression tests: concurrent `Store` structural mutation
-//! (`store_reserve`/`store_push`/`store_pop`) invalidating an active element
-//! borrow across `thread_scope`, closures, helpers, and direct calls.
-//!
-//! Covers:
-//! - Exact Source negatives (`thread-capture-invalidates-store.zil` and
-//!   `thread-helper-invalidates-store.zil`)
-//! - Same-function `store_at` + `store_reserve` + use negative
-//! - Independent `zil-check` raw + wire forged-certificate rejection
-//! - Legal non-conflicting controls (disjoint stores, read-only `store_len`,
-//!   NLL dead borrow before `store_reserve`, unrelated reference passed to helper)
+//! P0 safety regression tests: concurrent `Vec` structural mutation
+//! (`reserve`/`push`/`pop`) invalidating an active element borrow across
+//! `go`, closures, helpers, and direct calls.
 
 use std::path::PathBuf;
 use zil_check::{CheckBudget, check_module};
@@ -32,15 +24,14 @@ fn assert_rejected_source_raw_and_wire(name: &str, src: &str) {
         panic!("{name}: expected lowering to succeed before safety rejection, got {e:?}")
     });
 
-    // 1. Solver must reject with a safety violation.
-    let solve_err = solve_module(&lowered.module, SolveBudget { steps: 200_000 })
-        .expect_err(&format!("{name}: solver must reject store invalidation"));
+    let solve_err = solve_module(&lowered.module, SolveBudget { steps: 200_000 }).expect_err(
+        &format!("{name}: solver must reject container invalidation"),
+    );
     assert!(
         format!("{solve_err:?}").contains("LoanConflict"),
         "{name}: expected LoanConflict from solver, got {solve_err:?}"
     );
 
-    // 2. Independent checker must reject raw module with forged certificate.
     let forged = Certificate {
         functions: lowered
             .module
@@ -62,7 +53,6 @@ fn assert_rejected_source_raw_and_wire(name: &str, src: &str) {
         "{name}: independent checker must reject forged raw cert"
     ));
 
-    // 3. Independent checker must reject wire-decoded module and certificate.
     let mod_bytes = encode_module(&lowered.module);
     let cert_bytes = encode_certificate(&forged);
     let wire_mod = decode_module(&mod_bytes).expect("wire module decodes");
@@ -101,96 +91,97 @@ fn thread_helper_invalidates_store_rejected_source_raw_wire() {
 #[test]
 fn direct_same_function_store_reserve_while_element_borrowed_rejected() {
     let src = r#"
-resource R { code: i32 }
-package P { manages r: R; n: i32 }
-fn empty() -> Store<P> contract { result(create) } { return store_new() }
+struct R { code: i32 }
+impl Drop for R { fn drop(self~) {} }
+struct P { r: R; n: i32 }
+fn empty() -> Vec<P> { return Vec.new() }
 fn main() -> i32 {
-    let s = empty()
-    store_reserve(s, 1)
-    store_push(s, P { r: R { code: 1 }, n: 7 })
-    let item = store_at(s, 0)
+    var s = empty()
+    s.reserve(1)
+    s.push(P { r: R { code: 1 }, n: 7 })
+    let item = s.at(0)
     let p = item.n^
-    store_reserve(s, 4)
+    s.reserve(4)
     return p.*
 }
 "#;
-    assert_rejected_source_raw_and_wire("direct-store-reserve-invalidation.zil", src);
+    assert_rejected_source_raw_and_wire("direct-vec-reserve-invalidation.zil", src);
 }
 
 #[test]
 fn legal_non_conflicting_thread_and_store_controls_admitted() {
-    // 1. Disjoint stores: worker reads from s1 while parent grows s2.
     let disjoint_stores = r#"
-resource R { code: i32 }
-package P { manages r: R; n: i32 }
-fn empty() -> Store<P> contract { result(create) } { return store_new() }
+struct R { code: i32 }
+impl Drop for R { fn drop(self~) {} }
+struct P { r: R; n: i32 }
+fn empty() -> Vec<P> { return Vec.new() }
 fn read(p: i32^) -> i32 { return p.* }
 fn main() -> i32 {
-    let s1 = empty()
-    let s2 = empty()
-    store_reserve(s1, 1)
-    store_push(s1, P { r: R { code: 1 }, n: 7 })
-    let item = store_at(s1, 0)
+    var s1 = empty()
+    var s2 = empty()
+    s1.reserve(1)
+    s1.push(P { r: R { code: 1 }, n: 7 })
+    let item = s1.at(0)
     let p = item.n^
     let t = go read(p)
-    store_reserve(s2, 4)
+    s2.reserve(4)
     return t.wait()
 }
 "#;
-    assert_admitted("disjoint-stores-go.zil", disjoint_stores);
+    assert_admitted("disjoint-vecs-go.zil", disjoint_stores);
 
-    // 2. Read-only query (store_len) while worker reads element from same store.
     let readonly_query = r#"
-resource R { code: i32 }
-package P { manages r: R; n: i32 }
-fn empty() -> Store<P> contract { result(create) } { return store_new() }
+struct R { code: i32 }
+impl Drop for R { fn drop(self~) {} }
+struct P { r: R; n: i32 }
+fn empty() -> Vec<P> { return Vec.new() }
 fn read(p: i32^) -> i32 { return p.* }
 fn main() -> i32 {
-    let s = empty()
-    store_reserve(s, 1)
-    store_push(s, P { r: R { code: 1 }, n: 7 })
-    let item = store_at(s, 0)
+    var s = empty()
+    s.reserve(1)
+    s.push(P { r: R { code: 1 }, n: 7 })
+    let item = s.at(0)
     let p = item.n^
     let t = go read(p)
-    let n = store_len(s)
+    let n = s.len()
     let parent = if n > 0 { 1 } else { 0 }
     return t.wait() + parent
 }
 "#;
-    assert_admitted("readonly-store-len-go.zil", readonly_query);
+    assert_admitted("readonly-vec-len-go.zil", readonly_query);
 
-    // 3. NLL: element borrow ends before store_reserve.
     let nll_sequential = r#"
-resource R { code: i32 }
-package P { manages r: R; n: i32 }
-fn empty() -> Store<P> contract { result(create) } { return store_new() }
+struct R { code: i32 }
+impl Drop for R { fn drop(self~) {} }
+struct P { r: R; n: i32 }
+fn empty() -> Vec<P> { return Vec.new() }
 fn main() -> i32 {
-    let s = empty()
-    store_reserve(s, 1)
-    store_push(s, P { r: R { code: 1 }, n: 7 })
-    let item = store_at(s, 0)
+    var s = empty()
+    s.reserve(1)
+    s.push(P { r: R { code: 1 }, n: 7 })
+    let item = s.at(0)
     let v = item.n
-    store_reserve(s, 4)
+    s.reserve(4)
     return v
 }
 "#;
-    assert_admitted("nll-sequential-store-reserve.zil", nll_sequential);
+    assert_admitted("nll-sequential-vec-reserve.zil", nll_sequential);
 
-    // 4. Helper receives unrelated &i32 alongside mutated Store<P>.
     let unrelated_ref_helper = r#"
-resource R { code: i32 }
-package P { manages r: R; n: i32 }
-fn empty() -> Store<P> contract { result(create) } { return store_new() }
+struct R { code: i32 }
+impl Drop for R { fn drop(self~) {} }
+struct P { r: R; n: i32 }
+fn empty() -> Vec<P> { return Vec.new() }
 fn read(p: i32^) -> i32 { return p.* }
-fn run(p: i32^, s: Store<P>) -> i32 {
+fn run(p: i32^, s: Vec<P>~) -> i32 {
     let t = go read(p)
-    store_reserve(s, 4)
+    s.reserve(4)
     return t.wait()
 }
 fn main() -> i32 {
-    let s = empty()
+    var s = empty()
     let x: i32 = 42
-    return run(x^, s)
+    return run(x^, s~)
 }
 "#;
     assert_admitted("unrelated-ref-helper-go.zil", unrelated_ref_helper);

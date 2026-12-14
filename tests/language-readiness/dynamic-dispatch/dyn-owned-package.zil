@@ -1,20 +1,20 @@
 trait Read{fn read(self:Self^)->i32;}
 struct Meta{a:i32;b:i64}
 enum Tag{Zero,Value(i32)}
-package Inner{manages data:ByteBuffer;pub x:i32}
-package A{manages data:ByteBuffer;pub n:i32}
-package B{manages data:ByteBuffer;inner:Inner;manages spare:ByteBuffer;meta:Meta;tag:Tag;pair:(i32,i32);codes:[i32;2];pub n:i32;pub extra:i32}
+struct Inner{data:Vec<u8>;pub x:i32}
+struct A{data:Vec<u8>;pub n:i32}
+struct B{data:Vec<u8>;inner:Inner;spare:Vec<u8>;meta:Meta;tag:Tag;pair:(i32,i32);codes:[i32;2];pub n:i32;pub extra:i32}
 impl Read for A{fn read(self:Self^)->i32{return self.n}}
 impl Read for B{fn read(self:Self^)->i32{return self.extra}}
-fn select(which:bool)->OwnedDyn<dyn Read>!DynCreateError{
-    if which{return owned_dyn::<dyn Read>(A{data:bytes_new(),n:11})}
-    return owned_dyn::<dyn Read>(B{data:bytes_new(),inner:Inner{data:bytes_new(),x:5},spare:bytes_new(),meta:Meta{a:1,b:2},tag:Tag.Value(4),pair:(3,4),codes:[1,2],n:17,extra:19})
+fn select(which:bool)->Box<dyn Read>!DynCreateError{
+    if which{return box_new::<dyn Read>(A{data:Vec.new(),n:11})}
+    return box_new::<dyn Read>(B{data:Vec.new(),inner:Inner{data:Vec.new(),x:5},spare:Vec.new(),meta:Meta{a:1,b:2},tag:Tag.Value(4),pair:(3,4),codes:[1,2],n:17,extra:19})
 }
 fn read_one(which:bool)->i32!DynCreateError{
     let owned=select(which)!;
     return consume(owned)
 }
-fn consume(owned:OwnedDyn<dyn Read>)->i32{
+fn consume(owned:Box<dyn Read>)->i32{
     return owned.read()
 }
 fn main()->i32{

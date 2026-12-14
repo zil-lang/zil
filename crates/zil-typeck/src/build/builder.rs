@@ -838,9 +838,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 Projection::Deref => {
                     if let TyKind::Ref { pointee, .. }
                     | TyKind::ScopePtr { pointee, .. }
-                    | TyKind::RawPtr { pointee, .. }
-                    | TyKind::Managed(pointee)
-                    | TyKind::Desc(pointee) = *self.tys().get(ty)?
+                    | TyKind::RawPtr { pointee, .. } = *self.tys().get(ty)?
                     {
                         pointee
                     } else {
@@ -880,14 +878,10 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 }
             };
         }
-        loop {
-            if let TyKind::Adt { adt, args } = *self.tys().get(ty)? {
-                return Some((adt, args));
-            } else if let TyKind::Managed(inner) | TyKind::Desc(inner) = *self.tys().get(ty)? {
-                ty = inner;
-            } else {
-                return None;
-            }
+        if let TyKind::Adt { adt, args } = *self.tys().get(ty)? {
+            Some((adt, args))
+        } else {
+            None
         }
     }
 
@@ -1218,9 +1212,6 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | ExprKind::Select { .. }
             | ExprKind::SliceBorrow { .. }
             | ExprKind::Len(_)
-            | ExprKind::Give(_)
-            | ExprKind::Describe(_)
-            | ExprKind::ManagedCreate { .. }
             | ExprKind::ForeignCall { .. }
             | ExprKind::Intrinsic { .. }
             | ExprKind::ErrorInject { .. }
@@ -1315,9 +1306,6 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 })
                 .unwrap_or(0);
             return self.constant(Lit::Int(val as i128), ty, e.span);
-        }
-        if let ExprKind::Give(inner) = &e.kind {
-            return Operand::Move(self.place(inner));
         }
         let ty = self.ty(e.ty, e.span);
         let p = self.place(e);
@@ -1493,9 +1481,6 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     end,
                 }
             }
-            ExprKind::Describe(inner) => Rvalue::Describe {
-                place: self.place(inner),
-            },
             ExprKind::Closure { id, captures } => {
                 let operands = captures.iter().map(|c| self.operand(c)).collect();
                 let Some(def) =
@@ -1574,8 +1559,6 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             }
             ExprKind::Lit(_)
             | ExprKind::Len(_)
-            | ExprKind::Give(_)
-            | ExprKind::ManagedCreate { .. }
             | ExprKind::ForeignCall { .. }
             | ExprKind::Intrinsic { .. }
             | ExprKind::Try(_)

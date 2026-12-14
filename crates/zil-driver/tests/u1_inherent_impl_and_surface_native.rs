@@ -137,25 +137,25 @@ impl Counter {
     }
 }
 
-package Packet {
-    manages buf: ByteBuffer
+struct Packet {
+    buf: Vec<u8>
     tag: i64
 }
 
 impl Packet {
     pub fn make(tag: i64) -> Self {
-        var b = bytes_new()
-        bytes_push(b~, 10u8)
-        bytes_push(b~, 20u8)
+        var b: Vec<u8> = Vec.new()
+        b.push(10u8)
+        b.push(20u8)
         return Self { buf: b, tag: tag }
     }
 
     pub fn score(self: Self^) -> i64 {
-        return self.tag + bytes_len(self.buf^)
+        return self.tag + self.buf.len()
     }
 
     pub fn push_byte(self: Self~, v: u8) {
-        bytes_push(self.buf~, v)
+        self.buf.push(v)
     }
 }
 
@@ -441,8 +441,8 @@ struct Point {
     z: i32
 }
 
-package OwnedBuf {
-    manages buf: ByteBuffer
+struct OwnedBuf {
+    buf: Vec<u8>
 }
 
 struct Holder {
@@ -459,16 +459,16 @@ fn add_mul(x: i32, a: i32, b: i32) -> i32 {
 }
 
 fn make_owned() -> OwnedBuf {
-    var b = bytes_new()
-    bytes_push(b~, 1u8)
-    bytes_push(b~, 2u8)
+    var b: Vec<u8> = Vec.new()
+    b.push(1u8)
+    b.push(2u8)
     return OwnedBuf { buf: b }
 }
 
 fn push_and_len(pkt: OwnedBuf, v: u8) -> i32 {
     var p = pkt
-    bytes_push(p.buf~, v)
-    return i32(bytes_len(p.buf^))
+    p.buf.push(v)
+    return i32(p.buf.len())
 }
 
 fn classify_char(c: u32) -> i32 {
@@ -494,7 +494,7 @@ fn main() -> i32 {
     // Record update (struct with owning field moved to updated value)
     let h1 = Holder { tag: 5, pkt: make_owned() }
     let h2 = Holder { ...h1, tag: 9 }
-    let h_sum = h2.tag + i32(bytes_len(h2.pkt.buf^)) // 9 + 2 = 11
+    let h_sum = h2.tag + i32(h2.pkt.buf.len()) // 9 + 2 = 11
 
     // Character literals & match patterns
     let c1 = classify_char('a')      // 10
@@ -546,15 +546,15 @@ fn main() -> i32 {
         &dir,
         "use-after-record-update-move",
         r#"
-package OwnedBuf {
-    manages buf: ByteBuffer
+struct OwnedBuf {
+    buf: Vec<u8>
 }
 struct Holder {
     tag: i32
     pkt: OwnedBuf
 }
 fn main() -> i32 {
-    let p = OwnedBuf { buf: bytes_new() }
+    let p = OwnedBuf { buf: Vec.new() }
     let h1 = Holder { tag: 1, pkt: p }
     let h2 = Holder { ...h1, tag: 2 }
     return h1.tag + h2.tag
@@ -563,10 +563,10 @@ fn main() -> i32 {
         "E-",
     );
 
-    // Negative 3: record update on `package` is forbidden by design spec §15.5.
+    // Negative 3: retired `package` declaration is rejected at parse time with migration hint.
     check_rejected(
         &dir,
-        "package-record-update",
+        "package-retired",
         r#"
 package Pkg {
     x: i32
@@ -578,7 +578,7 @@ fn main() -> i32 {
     return q.x
 }
 "#,
-        "E-RECORD-UPDATE",
+        "E-PARSE-RETIRED-AGGREGATE",
     );
 
     let _ = std::fs::remove_dir_all(&dir);

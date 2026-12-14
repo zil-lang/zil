@@ -1573,7 +1573,7 @@ fn forged_go_spawn_capturing_sync_only_is_rejected_by_checker() {
 fn main() -> i32 {
     match mutex_create(1) {
         .ok(m) => {
-            let g = mutex_lock(m)
+            let g = mutex_lock(m^)
             mutex_unlock(g)
             let t = go { 1 }
             return t.wait()
@@ -1589,13 +1589,11 @@ fn main() -> i32 {
         .functions
         .iter()
         .flat_map(|f| f.body.locals.iter().map(|l| l.ty))
-        .find(|&ty| match lowered.module.tys.get(ty) {
-            Some(TyKind::Opaque(OpaqueTy::MutexGuard { .. })) => true,
-            Some(TyKind::Managed(inner)) => matches!(
-                lowered.module.tys.get(*inner),
+        .find(|&ty| {
+            matches!(
+                lowered.module.tys.get(ty),
                 Some(TyKind::Opaque(OpaqueTy::MutexGuard { .. }))
-            ),
-            _ => false,
+            )
         })
         .expect("MutexGuard local ty in module");
 

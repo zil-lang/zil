@@ -1,16 +1,16 @@
-pub fn reserve<T: StoreElement>(items: Store<T>, capacity: i64) -> bool {
-    return store_reserve(items, capacity)
+pub fn reserve<T>(items: Vec<T>, capacity: i64) -> bool {
+    return items.reserve(capacity)
 }
-pub fn push<T: StoreElement>(items: Store<T>, item: T) -> void!T {
-    return store_push(items, item)
+pub fn push<T>(items: Vec<T>, item: T) -> void!T {
+    return items.push(item)
 }
-pub fn pop<T: StoreElement>(items: Store<T>) -> T!void { return store_pop(items) }
-pub fn len<T: StoreElement>(items: Store<T>) -> i64 { return store_len(items) }
-pub fn capacity<T: StoreElement>(items: Store<T>) -> i64 { return store_capacity(items) }
-pub fn identity<T: StoreElement>(value: T) -> T { return value }
-pub fn seed<T: StoreElement>(value: T, capacity: i64) -> Store<T> contract { result(create) } {
-    let items: Store<T> = store_new()
-    if !store_reserve(items, capacity) { return give items }
-    store_push(items, value)
-    return give items
+pub fn pop<T>(items: Vec<T>) -> T!void { return items.pop() }
+pub fn len<T>(items: Vec<T>) -> i64 { return items.len() }
+pub fn capacity<T>(items: Vec<T>) -> i64 { return items.capacity() }
+pub fn identity<T>(value: T) -> T { return value }
+pub fn seed<T>(value: T, capacity: i64) -> Vec<T> {
+    let items: Vec<T> = Vec.new()
+    if !items.reserve(capacity) { return items }
+    items.push(value)
+    return items
 }

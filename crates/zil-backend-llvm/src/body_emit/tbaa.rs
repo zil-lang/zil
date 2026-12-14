@@ -86,11 +86,9 @@ pub(super) fn tbaa_scalar_kind(tys: &TyTable, id: TyId) -> Option<TbaaScalarKind
         TyKind::Unit
         | TyKind::Never
         | TyKind::RawPtr { .. }
-        | TyKind::Managed(_)
-        | TyKind::Desc(_)
         | TyKind::Opaque(_)
         | TyKind::Dyn { .. }
-        | TyKind::OwnedDyn { .. }
+        | TyKind::BoxDyn { .. }
         | TyKind::Slice(_)
         | TyKind::Array { .. }
         | TyKind::Tuple(_)
@@ -299,11 +297,9 @@ pub(super) fn ty_disqualifies_noalias(tys: &TyTable, id: TyId, visiting: &mut Ve
         }),
         TyKind::RawPtr { .. }
         | TyKind::ScopePtr { .. }
-        | TyKind::Managed(_)
-        | TyKind::Desc(_)
         | TyKind::Opaque(_)
         | TyKind::Dyn { .. }
-        | TyKind::OwnedDyn { .. }
+        | TyKind::BoxDyn { .. }
         | TyKind::FnPtr { .. }
         | TyKind::Closure { .. }
         | TyKind::Param(_) => true,
@@ -348,7 +344,6 @@ pub(super) fn eligible_noalias_params(module: &Module, func: &Function) -> Vec<b
                     Rvalue::AddrOf { .. }
                     | Rvalue::PtrCast { .. }
                     | Rvalue::PtrAdd { .. }
-                    | Rvalue::Describe { .. }
                     | Rvalue::FnRef(_)
                     | Rvalue::ForeignFnRef(_)
                     | Rvalue::StaticUtf(_) => return flags,

@@ -195,28 +195,28 @@ fn managed_enum_tuple_fields_native_and_safety() {
     let dir = temp_dir("managed-enum");
     let pos_src = r#"
 enum Holder {
-    Owned(manages ByteBuffer),
-    Pair(manages ByteBuffer, manages ByteBuffer),
+    Owned(Vec<u8>),
+    Pair(Vec<u8>, Vec<u8>),
     Empty
 }
 
 fn inspect_and_consume(flag: bool) -> i32 {
     var h: Holder = Holder.Empty
     if flag {
-        var buf: ByteBuffer = bytes_new()
-        bytes_push(buf~, 11)
-        bytes_push(buf~, 31)
+        var buf: Vec<u8> = Vec.new()
+        buf.push(11)
+        buf.push(31)
         h = Holder.Owned(buf)
     }
     match h {
         Holder.Owned(b) => {
-            if bytes_len(b^) == 2 {
+            if b.len() == 2 {
                 return 42
             }
             return 1
         },
         Holder.Pair(b1, _) => {
-            if bytes_len(b1^) == 1 {
+            if b1.len() == 1 {
                 return 10
             }
             return 2
@@ -228,15 +228,15 @@ fn inspect_and_consume(flag: bool) -> i32 {
 }
 
 fn partial_move_pair() -> i32 {
-    var a: ByteBuffer = bytes_new()
-    bytes_push(a~, 1)
-    var b: ByteBuffer = bytes_new()
-    bytes_push(b~, 2)
-    bytes_push(b~, 3)
+    var a: Vec<u8> = Vec.new()
+    a.push(1)
+    var b: Vec<u8> = Vec.new()
+    b.push(2)
+    b.push(3)
     let h: Holder = Holder.Pair(a, b)
     match h {
         Holder.Pair(first, _) => {
-            if bytes_len(first^) == 1 {
+            if first.len() == 1 {
                 return 10
             }
             return 0
@@ -247,8 +247,8 @@ fn partial_move_pair() -> i32 {
 }
 
 fn drop_without_match() -> i32 {
-    var buf: ByteBuffer = bytes_new()
-    bytes_push(buf~, 99)
+    var buf: Vec<u8> = Vec.new()
+    buf.push(99)
     let _h: Holder = Holder.Owned(buf)
     return 5
 }
@@ -266,7 +266,7 @@ fn main() -> i32 {
     // a = 42, b = 7, c = 5, d = 10 => 64
     assert_eq!(code, 64);
 
-    // Negative 1: `manages` on non-resource type
+    // Negative 1: retired `manages` keyword in enum tuple variant
     check_rejected(
         &dir,
         "neg_non_resource",
@@ -279,21 +279,21 @@ fn main() -> i32 {
     return 0
 }
 "#,
-        "E-RESOURCE-TYPE",
+        "E-PARSE-RETIRED-MANAGES",
     );
 
-    // Negative 2: use-after-move of managed enum payload
+    // Negative 2: use-after-move of owned enum payload
     check_rejected(
         &dir,
         "neg_use_after_move",
         r#"
 enum Holder {
-    Owned(manages ByteBuffer),
+    Owned(Vec<u8>),
     Empty
 }
 
 fn main() -> i32 {
-    let buf: ByteBuffer = bytes_new()
+    let buf: Vec<u8> = Vec.new()
     let h: Holder = Holder.Owned(buf)
     let _moved: Holder = h
     match h {
@@ -316,7 +316,7 @@ enum Entry {
 }
 
 enum BufBox {
-    Has(manages ByteBuffer),
+    Has(Vec<u8>),
     None
 }
 
@@ -335,7 +335,7 @@ fn mutate_entry(e: Entry~) -> i32 {
 fn read_buf_len(b: BufBox^) -> i32 {
     match b.* {
         BufBox.Has(buf^) => {
-            if bytes_len(buf) == 3 {
+            if buf.len() == 3 {
                 return 3
             }
             return 0
@@ -347,7 +347,7 @@ fn read_buf_len(b: BufBox^) -> i32 {
 }
 
 fn main() -> i32 {
-    // 1. `ref mut x` mutates payload in place without moving enum.
+    // 1. `x~` mutates payload in place without moving enum.
     var e: Entry = Entry.Val(10)
     let _ = mutate_entry(e~)
     var after_mut: i32 = 0
@@ -356,16 +356,16 @@ fn main() -> i32 {
         Entry.Empty() => { after_mut = 0 }
     }
 
-    // 2. `ref buf` borrows a managed ByteBuffer inside an enum without moving it.
-    var buf: ByteBuffer = bytes_new()
-    bytes_push(buf~, 1)
-    bytes_push(buf~, 2)
-    bytes_push(buf~, 3)
+    // 2. `buf^` borrows an owned Vec<u8> inside an enum without moving it.
+    var buf: Vec<u8> = Vec.new()
+    buf.push(1)
+    buf.push(2)
+    buf.push(3)
     let box_val: BufBox = BufBox.Has(buf)
     let first_len: i32 = read_buf_len(box_val^)
     let second_len: i32 = read_buf_len(box_val^)
 
-    // 3. Irrefutable `let` destructuring with `ref` and `ref mut`.
+    // 3. Irrefutable `let` destructuring with `^` and `~`.
     var pair: (i32, i32) = (4, 6)
     let (a^, b~) = pair
     b.* += a.*

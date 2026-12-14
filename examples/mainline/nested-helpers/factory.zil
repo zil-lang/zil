@@ -1,23 +1,23 @@
 import helpers
 
-resource Ticket { code: i32 }
-impl Drop for Ticket { fn drop(self: Self) { helpers.emit(.code) } }
+struct Ticket { code: i32 }
+impl Drop for Ticket { fn drop(self~) { helpers.emit(self.code) } }
 
 pub fn snapshot(value: u8) -> impl Fn() -> [u8]^ {
     let ticket = Ticket { code: 90 }
-    let bytes = bytes_new()
-    bytes_reserve(bytes, 1)
-    bytes_push(bytes, value)
-    return move () => { ticket.code; return bytes_view(bytes) }
+    let bytes = Vec.new()
+    bytes.reserve(1)
+    bytes.push(value)
+    return move () => { ticket.code; return bytes.as_slice() }
 }
 
 pub fn grow() -> impl FnMut(u8) -> [u8]^ {
     let ticket = Ticket { code: 72 }
-    let bytes = bytes_new()
+    let bytes = Vec.new()
     return move (value) => {
         ticket.code
-        bytes_reserve(bytes, bytes_len(bytes) + 1)
-        bytes_push(bytes, value)
-        return bytes_view(bytes)
+        bytes.reserve(bytes.len() + 1)
+        bytes.push(value)
+        return bytes.as_slice()
     }
 }

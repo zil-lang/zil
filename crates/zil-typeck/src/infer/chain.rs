@@ -1534,8 +1534,6 @@ pub(super) fn rewrite_loop_continues_with_reset(e: &mut Expr, arena: LocalId, un
         | ExprKind::TaskWait(inner)
         | ExprKind::TaskCancel(inner)
         | ExprKind::Len(inner)
-        | ExprKind::Give(inner)
-        | ExprKind::Describe(inner)
         | ExprKind::ErrorInject { value: inner, .. }
         | ExprKind::UnionInject { value: inner }
         | ExprKind::Try(inner)
@@ -1580,7 +1578,6 @@ pub(super) fn rewrite_loop_continues_with_reset(e: &mut Expr, arena: LocalId, un
         | ExprKind::TraitCall { args: xs, .. }
         | ExprKind::Closure { captures: xs, .. }
         | ExprKind::Go { captures: xs, .. }
-        | ExprKind::ManagedCreate { fields: xs, .. }
         | ExprKind::Adt { fields: xs, .. }
         | ExprKind::Tuple(xs)
         | ExprKind::Array(xs) => {
@@ -1663,8 +1660,6 @@ pub(super) fn contains_break(e: &Expr) -> bool {
             | ExprKind::TaskWait(inner)
             | ExprKind::TaskCancel(inner)
             | ExprKind::Len(inner)
-            | ExprKind::Give(inner)
-            | ExprKind::Describe(inner)
             | ExprKind::ErrorInject { value: inner, .. }
             | ExprKind::UnionInject { value: inner }
             | ExprKind::Try(inner)
@@ -1720,7 +1715,6 @@ pub(super) fn contains_break(e: &Expr) -> bool {
             | ExprKind::DynCall { .. }
             | ExprKind::ForeignCall { .. }
             | ExprKind::Intrinsic { .. }
-            | ExprKind::ManagedCreate { .. }
             | ExprKind::Adt { .. }
             | ExprKind::Tuple(_)
             | ExprKind::Array(_)

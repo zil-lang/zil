@@ -1,7 +1,7 @@
-package Session<@a>{manages bytes:ByteBuffer;pointer:i32~a}
-fn make<@a>(pointer:i32~a)->Session<@a>{return Session::<@a>{bytes:bytes_new(),pointer:pointer}}
+struct Session<@a>{bytes:Vec<u8>;pointer:i32~a}
+fn make<@a>(pointer:i32~a)->Session<@a>{return Session::<@a>{bytes:Vec.new(),pointer:pointer}}
 fn replace<@a>(old:Session<@a>,next:i32~a)->Session<@a>{
-    return Session::<@a>{bytes:bytes_new(),pointer:next}
+    return Session::<@a>{bytes:Vec.new(),pointer:next}
 }
 fn main()->i32{
     var first=10

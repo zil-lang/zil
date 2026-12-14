@@ -1,5 +1,5 @@
 import buffer
-package State { manages data: ByteBuffer; sum: i64 }
+struct State { data: Vec<u8>; sum: i64 }
 pub fn make() -> impl FnMut(u8) -> i64 {
     var state = State { data: buffer.create(), sum: i64(0) }
     return move(byte) => {
@@ -8,11 +8,11 @@ pub fn make() -> impl FnMut(u8) -> i64 {
             state.sum = 0
             return i64(0)
         }
-        if !buffer.append(state.data, byte) { return i64(-1) }
+        if !buffer.append(state.data~, byte) { return i64(-1) }
         state.sum += i64(byte)
-        let length = bytes_len(state.data)
+        let length = state.data.len()
         let index = (state.sum + length) % length
-        let history = buffer.view(state.data)[index]
+        let history = buffer.view(state.data^)[index]
         return (state.sum + length + i64(history)) % 251
     }
 }
