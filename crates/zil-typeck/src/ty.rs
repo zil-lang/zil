@@ -98,6 +98,13 @@ pub enum OpaqueKind {
     Cell(Ty),
     /// First-class owned growable array `Vec<T>` (value-owned, no legacy Desc wrapper).
     Vec(Ty),
+    /// Structured-concurrency task scope (`zil_async.md §4.1, §5.1`).
+    AsyncTaskScope(Option<u32>),
+    /// Structured-concurrency task handle `Task<@s, T>` (`zil_async.md §4.3`).
+    AsyncTask {
+        region: Option<u32>,
+        result: Ty,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -321,6 +328,8 @@ fn opaque_rank(o: &OpaqueKind) -> u8 {
         OpaqueKind::PoolKey(_) => 13,
         OpaqueKind::Cell(_) => 14,
         OpaqueKind::Vec(_) => 15,
+        OpaqueKind::AsyncTaskScope(_) => 16,
+        OpaqueKind::AsyncTask { .. } => 17,
     }
 }
 
@@ -631,7 +640,22 @@ impl Types {
                     (OpaqueKind::ScopeArena(a1), OpaqueKind::ScopeArena(a2)) => self
                         .shallow_scope_addr(*a1)
                         .cmp(&self.shallow_scope_addr(*a2)),
-                    (OpaqueKind::PoolKey(r1), OpaqueKind::PoolKey(r2)) => r1.cmp(r2),
+                    (OpaqueKind::PoolKey(r1), OpaqueKind::PoolKey(r2))
+                    | (OpaqueKind::AsyncTaskScope(r1), OpaqueKind::AsyncTaskScope(r2)) => {
+                        r1.cmp(r2)
+                    }
+                    (
+                        OpaqueKind::AsyncTask {
+                            region: reg1,
+                            result: res1,
+                        },
+                        OpaqueKind::AsyncTask {
+                            region: reg2,
+                            result: res2,
+                        },
+                    ) => reg1
+                        .cmp(reg2)
+                        .then_with(|| self.cmp_ty_depth(*res1, *res2, depth + 1)),
                     (
                         OpaqueKind::Task {
                             result: r1,
@@ -894,7 +918,8 @@ impl Types {
                 | OpaqueKind::AsyncRegistration(elem)
                 | OpaqueKind::Pool(elem)
                 | OpaqueKind::Vec(elem)
-                | OpaqueKind::Cell(elem),
+                | OpaqueKind::Cell(elem)
+                | OpaqueKind::AsyncTask { result: elem, .. },
             ) => self.occurs(v, *elem),
             TyData::Opaque(OpaqueKind::Task { result, context }) => {
                 self.occurs(v, *result) || context.is_some_and(|c| self.occurs(v, c))
@@ -908,7 +933,8 @@ impl Types {
                 | OpaqueKind::CVoid
                 | OpaqueKind::SyncCell(_)
                 | OpaqueKind::ScopeArena(_)
-                | OpaqueKind::PoolKey(_),
+                | OpaqueKind::PoolKey(_)
+                | OpaqueKind::AsyncTaskScope(_),
             ) => false,
             TyData::ErrorUnion { ok, err } => self.occurs(v, *ok) || self.occurs(v, *err),
             TyData::FnPtr { params, result } => {
@@ -1155,12 +1181,31 @@ impl Types {
                 TyData::Opaque(OpaqueKind::ScopeArena(a2)),
             ) => self.unify_scope_addr(a1, a2),
             (TyData::Opaque(OpaqueKind::PoolKey(r1)), TyData::Opaque(OpaqueKind::PoolKey(r2)))
-                if match (r1, r2) {
-                    (Some(a), Some(b)) => a == b,
-                    _ => true,
-                } =>
+            | (
+                TyData::Opaque(OpaqueKind::AsyncTaskScope(r1)),
+                TyData::Opaque(OpaqueKind::AsyncTaskScope(r2)),
+            ) if match (r1, r2) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            } =>
             {
                 Ok(())
+            }
+            (
+                TyData::Opaque(OpaqueKind::AsyncTask {
+                    region: r1,
+                    result: res1,
+                }),
+                TyData::Opaque(OpaqueKind::AsyncTask {
+                    region: r2,
+                    result: res2,
+                }),
+            ) if match (r1, r2) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            } =>
+            {
+                self.unify(res1, res2)
             }
             (
                 TyData::Opaque(OpaqueKind::Task {
@@ -1483,12 +1528,17 @@ impl Types {
                     result,
                 }))
             }
+            TyData::Opaque(OpaqueKind::AsyncTask { region, result }) => {
+                let result = self.zonk(result)?;
+                self.intern(TyData::Opaque(OpaqueKind::AsyncTask { region, result }))
+            }
             TyData::Opaque(
                 OpaqueKind::ByteBuffer
                 | OpaqueKind::ForeignHandle
                 | OpaqueKind::CVoid
                 | OpaqueKind::SyncCell(_)
-                | OpaqueKind::PoolKey(_),
+                | OpaqueKind::PoolKey(_)
+                | OpaqueKind::AsyncTaskScope(_),
             ) => ty,
             TyData::ErrorUnion { ok, err } => {
                 let ok = self.zonk(ok)?;
@@ -1765,13 +1815,18 @@ impl Types {
                     result,
                 }))
             }
+            TyData::Opaque(OpaqueKind::AsyncTask { region, result }) => {
+                let result = self.subst_with_self(result, args, self_ty);
+                self.intern(TyData::Opaque(OpaqueKind::AsyncTask { region, result }))
+            }
             TyData::Opaque(
                 OpaqueKind::ByteBuffer
                 | OpaqueKind::ForeignHandle
                 | OpaqueKind::CVoid
                 | OpaqueKind::SyncCell(_)
                 | OpaqueKind::ScopeArena(_)
-                | OpaqueKind::PoolKey(_),
+                | OpaqueKind::PoolKey(_)
+                | OpaqueKind::AsyncTaskScope(_),
             ) => ty,
             TyData::ErrorUnion { ok, err } => {
                 let ok = self.subst_with_self(ok, args, self_ty);
@@ -2030,13 +2085,18 @@ impl Types {
                     result,
                 }))
             }
+            TyData::Opaque(OpaqueKind::AsyncTask { region, result }) => {
+                let result = self.subst(result, args);
+                self.intern(TyData::Opaque(OpaqueKind::AsyncTask { region, result }))
+            }
             TyData::Opaque(
                 OpaqueKind::ByteBuffer
                 | OpaqueKind::ForeignHandle
                 | OpaqueKind::CVoid
                 | OpaqueKind::SyncCell(_)
                 | OpaqueKind::ScopeArena(_)
-                | OpaqueKind::PoolKey(_),
+                | OpaqueKind::PoolKey(_)
+                | OpaqueKind::AsyncTaskScope(_),
             ) => ty,
             TyData::ErrorUnion { ok, err } => {
                 let ok = self.subst(ok, args);
@@ -2268,6 +2328,11 @@ impl Types {
                     OpaqueKind::Vec(e) => OpaqueKind::Vec(self.subst_regions(e, region_map)),
                     OpaqueKind::Cell(e) => OpaqueKind::Cell(self.subst_regions(e, region_map)),
                     OpaqueKind::PoolKey(r) => OpaqueKind::PoolKey(map_reg(r)),
+                    OpaqueKind::AsyncTaskScope(r) => OpaqueKind::AsyncTaskScope(map_reg(r)),
+                    OpaqueKind::AsyncTask { region, result } => OpaqueKind::AsyncTask {
+                        region: map_reg(region),
+                        result: self.subst_regions(result, region_map),
+                    },
                     OpaqueKind::Task { result, context } => OpaqueKind::Task {
                         result: self.subst_regions(result, region_map),
                         context: context.map(|c| self.subst_regions(c, region_map)),
@@ -2552,11 +2617,16 @@ impl Types {
                             .collect(),
                         result: self.subst_scope_addrs(result, addr_map),
                     },
+                    OpaqueKind::AsyncTask { region, result } => OpaqueKind::AsyncTask {
+                        region,
+                        result: self.subst_scope_addrs(result, addr_map),
+                    },
                     OpaqueKind::ByteBuffer
                     | OpaqueKind::ForeignHandle
                     | OpaqueKind::CVoid
                     | OpaqueKind::SyncCell(_)
-                    | OpaqueKind::PoolKey(_) => o,
+                    | OpaqueKind::PoolKey(_)
+                    | OpaqueKind::AsyncTaskScope(_) => o,
                 };
                 self.intern(TyData::Opaque(o))
             }
@@ -2750,8 +2820,25 @@ impl Types {
                 record(*s1, *s2, bindings);
                 self.collect_region_bindings(*p1, *p2, bindings);
             }
-            (TyData::Opaque(OpaqueKind::PoolKey(r1)), TyData::Opaque(OpaqueKind::PoolKey(r2))) => {
+            (TyData::Opaque(OpaqueKind::PoolKey(r1)), TyData::Opaque(OpaqueKind::PoolKey(r2)))
+            | (
+                TyData::Opaque(OpaqueKind::AsyncTaskScope(r1)),
+                TyData::Opaque(OpaqueKind::AsyncTaskScope(r2)),
+            ) => {
                 record(*r1, *r2, bindings);
+            }
+            (
+                TyData::Opaque(OpaqueKind::AsyncTask {
+                    region: r1,
+                    result: res1,
+                }),
+                TyData::Opaque(OpaqueKind::AsyncTask {
+                    region: r2,
+                    result: res2,
+                }),
+            ) => {
+                record(*r1, *r2, bindings);
+                self.collect_region_bindings(*res1, *res2, bindings);
             }
             (
                 TyData::Adt {
@@ -2926,7 +3013,8 @@ impl Types {
                 | OpaqueKind::CVoid
                 | OpaqueKind::SyncCell(_)
                 | OpaqueKind::ScopeArena(_)
-                | OpaqueKind::PoolKey(_) => false,
+                | OpaqueKind::PoolKey(_)
+                | OpaqueKind::AsyncTaskScope(_) => false,
                 OpaqueKind::OwnedStore(t)
                 | OpaqueKind::Mutex(t)
                 | OpaqueKind::MutexGuard(t)
@@ -2934,7 +3022,8 @@ impl Types {
                 | OpaqueKind::AsyncRegistration(t)
                 | OpaqueKind::Pool(t)
                 | OpaqueKind::Vec(t)
-                | OpaqueKind::Cell(t) => self.contains_self_param(*t),
+                | OpaqueKind::Cell(t)
+                | OpaqueKind::AsyncTask { result: t, .. } => self.contains_self_param(*t),
                 OpaqueKind::Task { result, context } => {
                     self.contains_self_param(*result)
                         || context.is_some_and(|c| self.contains_self_param(c))

@@ -524,6 +524,30 @@ pub(super) fn resolve_type_full(
                     name.as_str(),
                     "Task" | "Mutex" | "MutexGuard" | "Registration" | "AsyncRegistration"
                 ) {
+                    if name == "Task"
+                        && let [
+                            ast::GenericArg::Scope(scope_ref),
+                            ast::GenericArg::Type(res_ast),
+                        ] = args.as_slice()
+                    {
+                        let region = scope_ref.as_single_name().and_then(|s| {
+                            lifetimes
+                                .iter()
+                                .rposition(|l| l == s)
+                                .map(|i| i as u32)
+                                .or_else(|| {
+                                    local_scopes
+                                        .iter()
+                                        .rev()
+                                        .find(|ls| ls.name == s)
+                                        .and_then(|ls| ls.region)
+                                })
+                        });
+                        let result = rec!(res_ast)?;
+                        return Ok(
+                            types.intern(TyData::Opaque(OpaqueKind::AsyncTask { region, result }))
+                        );
+                    }
                     let (elem_ast, ctx_ty) = match (name.as_str(), args.as_slice()) {
                         ("Task", [ast::GenericArg::Type(r), ast::GenericArg::Type(ctx)]) => {
                             let c = rec!(ctx)?;
@@ -1205,7 +1229,8 @@ pub(super) fn collect_scope_ptr_regions_only(ty: Ty, types: &Types, out: &mut Ha
             | OpaqueKind::Vec(e)
             | OpaqueKind::Cell(e)
             | OpaqueKind::Registration(e)
-            | OpaqueKind::AsyncRegistration(e),
+            | OpaqueKind::AsyncRegistration(e)
+            | OpaqueKind::AsyncTask { result: e, .. },
         ) => collect_scope_ptr_regions_only(*e, types, out),
         TyData::Opaque(OpaqueKind::Task { result, context }) => {
             collect_scope_ptr_regions_only(*result, types, out);
@@ -1220,7 +1245,8 @@ pub(super) fn collect_scope_ptr_regions_only(ty: Ty, types: &Types, out: &mut Ha
             | OpaqueKind::ForeignCallback { .. }
             | OpaqueKind::SyncCell(_)
             | OpaqueKind::ScopeArena(_)
-            | OpaqueKind::PoolKey(_),
+            | OpaqueKind::PoolKey(_)
+            | OpaqueKind::AsyncTaskScope(_),
         )
         | TyData::FnPtr { .. }
         | TyData::Closure { .. }
@@ -1373,6 +1399,298 @@ pub(super) fn compute_fn_placing_scopes(items: &mut Items<'_>, types: &Types) {
         let mut v: Vec<u32> = set.into_iter().collect();
         v.sort_unstable();
         items.fns[fi].placing_scope_params = v;
+    }
+}
+
+/// Computes `FnDecl.task_scope_params` across all functions (`zil_async.md §4.2`).
+/// A scope parameter `@s` becomes a task-scope parameter when the function body
+/// contains `go@s ...` or forwards a call to another function whose return type
+/// is `Task<@s, T>` and which requires `@s` as a task-scope parameter.
+pub(super) fn compute_fn_task_scopes(items: &mut Items<'_>, types: &Types) {
+    let fn_count = items.fns.len();
+    let mut task_scopes: Vec<HashSet<u32>> = vec![HashSet::new(); fn_count];
+
+    for (fi, decl) in items.fns.iter().enumerate() {
+        if decl.region_params.is_empty() {
+            continue;
+        }
+        let mut region_by_name: HashMap<&str, u32> = HashMap::new();
+        for (ri, rname) in decl.region_params.iter().enumerate() {
+            region_by_name.insert(rname.as_str(), ri as u32);
+        }
+        let mut go_targets: Vec<String> = Vec::new();
+        match &decl.ast.body {
+            ast::FunctionBody::Block(b) => collect_go_scope_targets_block(b, &mut go_targets),
+            ast::FunctionBody::Expression(e) => collect_go_scope_targets_expr(e, &mut go_targets),
+            ast::FunctionBody::Declaration => {}
+        }
+        for name in go_targets {
+            if let Some(&ri) = region_by_name.get(name.as_str()) {
+                task_scopes[fi].insert(ri);
+            }
+        }
+    }
+
+    // Fixed-point propagation for wrapper functions that forward `fn wrap<@s>(...) -> Task<@s, T>`.
+    let mut fn_by_short_name: HashMap<String, Vec<usize>> = HashMap::new();
+    for (fi, decl) in items.fns.iter().enumerate() {
+        let short = decl
+            .name
+            .rsplit("::")
+            .next()
+            .unwrap_or(&decl.name)
+            .rsplit('.')
+            .next()
+            .unwrap_or(&decl.name)
+            .to_string();
+        fn_by_short_name.entry(short).or_default().push(fi);
+    }
+    loop {
+        let mut changed = false;
+        for fi in 0..fn_count {
+            let decl = &items.fns[fi];
+            let TyData::Opaque(OpaqueKind::AsyncTask {
+                region: Some(ri), ..
+            }) = types.data(types.shallow(decl.result))
+            else {
+                continue;
+            };
+            let ret_reg = *ri;
+            if task_scopes[fi].contains(&ret_reg) {
+                continue;
+            }
+            let mut calls: Vec<(String, Vec<String>)> = Vec::new();
+            match &decl.ast.body {
+                ast::FunctionBody::Block(b) => collect_calls_block(b, &mut calls),
+                ast::FunctionBody::Expression(e) => collect_calls_expr(e, &mut calls),
+                ast::FunctionBody::Declaration => {}
+            }
+            for (cname, _) in calls {
+                if let Some(cands) = fn_by_short_name.get(&cname) {
+                    for &gi in cands {
+                        if !task_scopes[gi].is_empty() && task_scopes[fi].insert(ret_reg) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    for (fi, set) in task_scopes.into_iter().enumerate() {
+        let mut v: Vec<u32> = set.into_iter().collect();
+        v.sort_unstable();
+        items.fns[fi].task_scope_params = v;
+    }
+}
+
+fn collect_go_scope_targets_block(b: &ast::Block, out: &mut Vec<String>) {
+    for s in &b.statements {
+        collect_go_scope_targets_stmt(s, out);
+    }
+}
+
+fn collect_go_scope_targets_cond(c: &ast::Condition, out: &mut Vec<String>) {
+    match c {
+        ast::Condition::Expression(e) | ast::Condition::Let { value: e, .. } => {
+            collect_go_scope_targets_expr(e, out)
+        }
+    }
+}
+
+fn collect_go_scope_targets_stmt(s: &ast::Stmt, out: &mut Vec<String>) {
+    match &s.kind {
+        ast::StmtKind::Binding { value, .. }
+        | ast::StmtKind::Yield(value)
+        | ast::StmtKind::Expression(value) => collect_go_scope_targets_expr(value, out),
+        ast::StmtKind::Return(Some(e)) => collect_go_scope_targets_expr(e, out),
+        ast::StmtKind::Return(None) | ast::StmtKind::Break | ast::StmtKind::Continue => {}
+        ast::StmtKind::Defer(blk) | ast::StmtKind::Unsafe(blk) => {
+            collect_go_scope_targets_block(blk, out)
+        }
+        ast::StmtKind::If {
+            condition,
+            then_body,
+            else_body,
+        } => {
+            collect_go_scope_targets_cond(condition, out);
+            collect_go_scope_targets_block(then_body, out);
+            if let Some(eb) = else_body {
+                match eb {
+                    ast::ElseBranch::Block(blk) => collect_go_scope_targets_block(blk, out),
+                    ast::ElseBranch::If(stmt) => collect_go_scope_targets_stmt(stmt, out),
+                }
+            }
+        }
+        ast::StmtKind::While {
+            condition, body, ..
+        } => {
+            collect_go_scope_targets_cond(condition, out);
+            collect_go_scope_targets_block(body, out);
+        }
+        ast::StmtKind::For { iterable, body, .. } => {
+            collect_go_scope_targets_expr(iterable, out);
+            collect_go_scope_targets_block(body, out);
+        }
+        ast::StmtKind::Loop { body, .. } => collect_go_scope_targets_block(body, out),
+        ast::StmtKind::Match { value, arms } => {
+            collect_go_scope_targets_expr(value, out);
+            for a in arms {
+                if let Some(g) = &a.guard {
+                    collect_go_scope_targets_expr(g, out);
+                }
+                match &a.body {
+                    ast::ArrowBody::Expression(e) => collect_go_scope_targets_expr(e, out),
+                    ast::ArrowBody::Block(blk) => collect_go_scope_targets_block(blk, out),
+                }
+            }
+        }
+        ast::StmtKind::Assign { target, value, .. }
+        | ast::StmtKind::CoalesceAssign { target, value }
+        | ast::StmtKind::XorAssign { target, value } => {
+            collect_go_scope_targets_expr(target, out);
+            collect_go_scope_targets_expr(value, out);
+        }
+        ast::StmtKind::Meta(_) => {}
+    }
+}
+
+fn collect_go_scope_targets_expr(e: &ast::Expr, out: &mut Vec<String>) {
+    match &e.kind {
+        ast::ExprKind::Go { scope, body } => {
+            if let Some(sr) = scope
+                && let Some(name) = sr.as_single_name()
+            {
+                out.push(name.to_string());
+            }
+            match body {
+                ast::GoBody::Expr(inner) => collect_go_scope_targets_expr(inner, out),
+                ast::GoBody::Block(b) => collect_go_scope_targets_block(b, out),
+            }
+        }
+        ast::ExprKind::Block { block, .. }
+        | ast::ExprKind::Merge { body: block, .. }
+        | ast::ExprKind::SyncBlock { block } => collect_go_scope_targets_block(block, out),
+        ast::ExprKind::Select { arms } => {
+            for arm in arms {
+                collect_go_scope_targets_expr(&arm.candidate, out);
+                match &arm.handler {
+                    ast::ArrowBody::Block(b) => collect_go_scope_targets_block(b, out),
+                    ast::ArrowBody::Expression(x) => collect_go_scope_targets_expr(x, out),
+                }
+            }
+        }
+        ast::ExprKind::Call { callee, arguments } => {
+            collect_go_scope_targets_expr(callee, out);
+            for a in arguments {
+                collect_go_scope_targets_expr(&a.value, out);
+            }
+        }
+        ast::ExprKind::If {
+            condition,
+            then_value,
+            else_value,
+        } => {
+            collect_go_scope_targets_expr(condition, out);
+            collect_go_scope_targets_expr(then_value, out);
+            collect_go_scope_targets_expr(else_value, out);
+        }
+        ast::ExprKind::Binary { left, right, .. }
+        | ast::ExprKind::Xor { left, right }
+        | ast::ExprKind::Pipeline {
+            input: left,
+            target: right,
+        }
+        | ast::ExprKind::Index {
+            object: left,
+            index: right,
+        }
+        | ast::ExprKind::Coalesce {
+            expr: left,
+            else_expr: right,
+        } => {
+            collect_go_scope_targets_expr(left, out);
+            collect_go_scope_targets_expr(right, out);
+        }
+        ast::ExprKind::Group(inner)
+        | ast::ExprKind::Ascribed { value: inner, .. }
+        | ast::ExprKind::Not { expr: inner }
+        | ast::ExprKind::Neg { expr: inner }
+        | ast::ExprKind::Borrow { expr: inner, .. }
+        | ast::ExprKind::Deref { expr: inner }
+        | ast::ExprKind::AddrOf { expr: inner, .. }
+        | ast::ExprKind::Propagate { expr: inner }
+        | ast::ExprKind::Give { expr: inner }
+        | ast::ExprKind::Place { expr: inner, .. }
+        | ast::ExprKind::Member { object: inner, .. }
+        | ast::ExprKind::TypeApply { callee: inner, .. }
+        | ast::ExprKind::Return(Some(inner)) => collect_go_scope_targets_expr(inner, out),
+        ast::ExprKind::Slice { object, start, end } => {
+            collect_go_scope_targets_expr(object, out);
+            if let Some(s) = start {
+                collect_go_scope_targets_expr(s, out);
+            }
+            if let Some(en) = end {
+                collect_go_scope_targets_expr(en, out);
+            }
+        }
+        ast::ExprKind::OptionalChain { expr, postfix } => {
+            collect_go_scope_targets_expr(expr, out);
+            for step in postfix {
+                match step {
+                    ast::ChainStep::Call { arguments, .. } => {
+                        for a in arguments {
+                            collect_go_scope_targets_expr(&a.value, out);
+                        }
+                    }
+                    ast::ChainStep::Index { index, .. } => {
+                        collect_go_scope_targets_expr(index, out)
+                    }
+                    ast::ChainStep::Slice { start, end, .. } => {
+                        if let Some(s) = start {
+                            collect_go_scope_targets_expr(s, out);
+                        }
+                        if let Some(en) = end {
+                            collect_go_scope_targets_expr(en, out);
+                        }
+                    }
+                    ast::ChainStep::Member { .. }
+                    | ast::ChainStep::TypeApply { .. }
+                    | ast::ChainStep::Propagate { .. }
+                    | ast::ChainStep::Deref { .. }
+                    | ast::ChainStep::Borrow { .. }
+                    | ast::ChainStep::AddrOf { .. }
+                    | ast::ChainStep::Place { .. } => {}
+                }
+            }
+        }
+        ast::ExprKind::Tuple(xs) | ast::ExprKind::Array(xs) => {
+            for x in xs {
+                collect_go_scope_targets_expr(x, out);
+            }
+        }
+        ast::ExprKind::Record { fields, .. } => {
+            for f in fields {
+                if let Some(v) = &f.value {
+                    collect_go_scope_targets_expr(v, out);
+                }
+            }
+        }
+        ast::ExprKind::Closure { .. }
+        | ast::ExprKind::Literal(_)
+        | ast::ExprKind::Name(_)
+        | ast::ExprKind::ReceiverMember(_)
+        | ast::ExprKind::Return(None)
+        | ast::ExprKind::Break
+        | ast::ExprKind::Continue
+        | ast::ExprKind::MetaEval(_)
+        | ast::ExprKind::MetaSplice(_)
+        | ast::ExprKind::Quote { .. }
+        | ast::ExprKind::MetaBlock(_)
+        | ast::ExprKind::SyntaxExt { .. } => {}
     }
 }
 

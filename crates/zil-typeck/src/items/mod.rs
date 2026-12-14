@@ -195,6 +195,9 @@ pub struct FnDecl<'a> {
     /// Scope parameter indices that require a hidden `&mut ScopeArena` argument because
     /// the function (or a callee it invokes) places slots into them.
     pub placing_scope_params: Vec<u32>,
+    /// Scope parameter indices that require a hidden `&mut AsyncTaskScope` argument because
+    /// the function (or a callee it invokes) spawns structured tasks into them (`zil_async.md §4.2`).
+    pub task_scope_params: Vec<u32>,
     pub ast: &'a ast::Function,
 }
 
@@ -492,7 +495,9 @@ impl<'a> Items<'a> {
                 | OpaqueKind::ScopeArena(_)
                 | OpaqueKind::Pool(_)
                 | OpaqueKind::Vec(_)
-                | OpaqueKind::Cell(_),
+                | OpaqueKind::Cell(_)
+                | OpaqueKind::AsyncTaskScope(_)
+                | OpaqueKind::AsyncTask { .. },
             ) => false,
             TyData::ErrorUnion { ok, err } => {
                 self.is_copy_depth(ok, env_generics, types, depth + 1)
@@ -607,6 +612,8 @@ impl<'a> Items<'a> {
                 | OpaqueKind::ScopeArena(_)
                 | OpaqueKind::PoolKey(_)
                 | OpaqueKind::Task { .. }
+                | OpaqueKind::AsyncTaskScope(_)
+                | OpaqueKind::AsyncTask { .. }
                 | OpaqueKind::Registration(_)
                 | OpaqueKind::AsyncRegistration(_),
             ) => false,
@@ -676,9 +683,10 @@ impl<'a> Items<'a> {
                 | OpaqueKind::Pool(e)
                 | OpaqueKind::Vec(e)
                 | OpaqueKind::Cell(e)
-                | OpaqueKind::Mutex(e),
+                | OpaqueKind::Mutex(e)
+                | OpaqueKind::AsyncTask { result: e, .. },
             ) => self.is_send_depth(e, env_generics, types, depth + 1),
-            TyData::Opaque(OpaqueKind::MutexGuard(_)) => false,
+            TyData::Opaque(OpaqueKind::MutexGuard(_) | OpaqueKind::AsyncTaskScope(_)) => false,
             TyData::Param(i) => env_generics.get(i as usize).is_some_and(|g| g.send),
             TyData::Unit
             | TyData::Type
@@ -736,7 +744,11 @@ impl<'a> Items<'a> {
             TyData::Opaque(
                 OpaqueKind::OwnedStore(e) | OpaqueKind::Pool(e) | OpaqueKind::Vec(e),
             ) => self.is_share_depth(e, env_generics, types, depth + 1),
-            TyData::Opaque(OpaqueKind::MutexGuard(_)) => false,
+            TyData::Opaque(
+                OpaqueKind::MutexGuard(_)
+                | OpaqueKind::AsyncTaskScope(_)
+                | OpaqueKind::AsyncTask { .. },
+            ) => false,
             TyData::Ref { pointee, .. } | TyData::ScopePtr { pointee, .. } => {
                 self.is_share_depth(pointee, env_generics, types, depth + 1)
             }
@@ -1350,13 +1362,18 @@ impl<'a> Items<'a> {
                     result,
                 }))
             }
+            TyData::Opaque(OpaqueKind::AsyncTask { region, result }) => {
+                let result = self.normalize_ty_depth(result, env_generics, types, depth + 1);
+                types.intern(TyData::Opaque(OpaqueKind::AsyncTask { region, result }))
+            }
             TyData::Opaque(
                 OpaqueKind::ByteBuffer
                 | OpaqueKind::ForeignHandle
                 | OpaqueKind::CVoid
                 | OpaqueKind::SyncCell(_)
                 | OpaqueKind::ScopeArena(_)
-                | OpaqueKind::PoolKey(_),
+                | OpaqueKind::PoolKey(_)
+                | OpaqueKind::AsyncTaskScope(_),
             ) => ty,
             TyData::Union(items) => {
                 let items = items
@@ -1509,6 +1526,10 @@ fn match_template(template: Ty, concrete: Ty, types: &Types, bindings: &mut [Opt
         (TyData::Opaque(OpaqueKind::Cell(e1)), TyData::Opaque(OpaqueKind::Cell(e2))) => {
             match_template(*e1, *e2, types, bindings)
         }
+        (
+            TyData::Opaque(OpaqueKind::AsyncTask { result: e1, .. }),
+            TyData::Opaque(OpaqueKind::AsyncTask { result: e2, .. }),
+        ) => match_template(*e1, *e2, types, bindings),
         (TyData::Tuple(xs), TyData::Tuple(ys)) => {
             xs.len() == ys.len()
                 && xs
@@ -2419,5 +2440,6 @@ pub fn collect_program<'a>(
     }
     check_trait_impl_supertraits(&items, types, diags);
     compute_fn_placing_scopes(&mut items, types);
+    compute_fn_task_scopes(&mut items, types);
     items
 }

@@ -815,6 +815,38 @@ impl<'a> Kernel<'a> {
                 }
             }
         }
+        // Before `Drop` or `Aggregate` consumes a `Task<@s, T>` handle without waiting on it,
+        // transfer its carried loans to its owning `AsyncTaskScope` so borrowed buffers stay
+        // locked until `TaskScopeWait` / `TaskScopeCancelWait` (`zil_async.md §4.3, §12`).
+        let mut abandoned_task_transfers: Vec<(Local, crate::state::BitSet)> = Vec::new();
+        if let InstructionKind::Drop { place } = kind {
+            if let Some(tl) = place.as_local()
+                && self.is_async_task_local(tl)
+                && let Some(ts_l) = self.task_owner_scope_local(state, tl)
+            {
+                let loans = state.carries.of(tl).clone();
+                if !loans.is_empty() {
+                    abandoned_task_transfers.push((ts_l, loans));
+                }
+            }
+        } else if let InstructionKind::Assign {
+            value: Rvalue::Aggregate { operands, .. },
+            ..
+        } = kind
+        {
+            for op in operands {
+                if let Operand::Move(p) = op
+                    && let Some(tl) = p.as_local()
+                    && self.is_async_task_local(tl)
+                    && let Some(ts_l) = self.task_owner_scope_local(state, tl)
+                {
+                    let loans = state.carries.of(tl).clone();
+                    if !loans.is_empty() {
+                        abandoned_task_transfers.push((ts_l, loans));
+                    }
+                }
+            }
+        }
         for access in kind.accesses() {
             let mask = if matches!(access.access, PlaceAccess::Borrow(_)) {
                 borrow_field_mask
@@ -824,6 +856,9 @@ impl<'a> Kernel<'a> {
             self.access_with_mask(state, &access, mask).map_err(fail)?;
         }
         self.apply_flows(state, flows).map_err(fail)?;
+        for (ts_l, loans) in abandoned_task_transfers {
+            state.carries.add(ts_l, &loans);
+        }
         // Facts established by the completed operation.
         for pair in propagated_neq {
             state.neq.insert(pair, ());
@@ -1050,6 +1085,32 @@ impl<'a> Kernel<'a> {
                 })
             } else {
                 None
+            };
+        let call_abandoned_tasks: Vec<(Local, crate::state::BitSet)> =
+            if let Terminator::Call { callee, args, .. } = term
+                && !matches!(
+                    callee,
+                    zil_ir::body::Callee::Intrinsic(
+                        zil_ir::body::IntrinsicOp::TaskWait | zil_ir::body::IntrinsicOp::TaskCancel
+                    )
+                )
+            {
+                let mut out = Vec::new();
+                for a in args {
+                    if let Operand::Move(p) = a
+                        && let Some(tl) = p.as_local()
+                        && self.is_async_task_local(tl)
+                        && let Some(ts_l) = self.task_owner_scope_local(&state, tl)
+                    {
+                        let loans = state.carries.of(tl).clone();
+                        if !loans.is_empty() {
+                            out.push((ts_l, loans));
+                        }
+                    }
+                }
+                out
+            } else {
+                Vec::new()
             };
         let mut place_final_lexical_owner: Option<(Local, crate::state::BitSet)> = None;
         let call_direct_ret_scope: Option<zil_ir::body::ScopeIdentity> = if let Terminator::Call {
@@ -1320,12 +1381,33 @@ impl<'a> Kernel<'a> {
                 } else if matches!(
                     callee,
                     zil_ir::body::Callee::Intrinsic(
+                        zil_ir::body::IntrinsicOp::TaskScopeWait
+                            | zil_ir::body::IntrinsicOp::TaskScopeCancelWait
+                    )
+                ) {
+                    if let Some(id) = call_arg0_scope
+                        && let Some(ts_l) = self.scope_owner_local(&s, id)
+                    {
+                        s.carries.clear(ts_l);
+                    }
+                } else if matches!(
+                    callee,
+                    zil_ir::body::Callee::Intrinsic(
                         zil_ir::body::IntrinsicOp::ScopePlace { .. }
                             | zil_ir::body::IntrinsicOp::ScopeTryPlace { .. }
                             | zil_ir::body::IntrinsicOp::PoolPut
                             | zil_ir::body::IntrinsicOp::PoolGet { .. }
+                            | zil_ir::body::IntrinsicOp::GoSpawn
                     )
                 ) {
+                    if matches!(
+                        callee,
+                        zil_ir::body::Callee::Intrinsic(zil_ir::body::IntrinsicOp::GoSpawn)
+                    ) && matches!(call_arg0_scope, Some(zil_ir::body::ScopeIdentity::Param(_)))
+                        && let Some(loan) = self.anchored(&flows.ret_loans)
+                    {
+                        return Err(fail(ViolationKind::ReturnsLocalBorrow { loan }));
+                    }
                     if let (Some(dl), Some(id)) = (dest.as_local(), call_arg0_scope) {
                         s.ptr_scopes.insert(dl, id);
                     }
@@ -1339,6 +1421,9 @@ impl<'a> Kernel<'a> {
                     {
                         s.ptr_scopes.insert(dl, id);
                     }
+                }
+                for (ts_l, loans) in &call_abandoned_tasks {
+                    s.carries.add(*ts_l, loans);
                 }
             }
             self.prune(&mut s, &self.live.entry(target).clone());
@@ -1761,11 +1846,35 @@ impl<'a> Kernel<'a> {
         (None, lexical_local)
     }
 
-    /// True if values of `ty` own a scope arena (`ScopeArena`, `struct @S`, or `Pool<T>`).
+    fn is_async_task_local(&self, local: Local) -> bool {
+        self.body.locals.get(local.index()).is_some_and(|d| {
+            matches!(
+                self.tys.get(d.ty),
+                Some(TyKind::Opaque(zil_ir::body::OpaqueTy::AsyncTask { .. }))
+            )
+        })
+    }
+
+    fn scope_owner_local(&self, state: &State, id: zil_ir::body::ScopeIdentity) -> Option<Local> {
+        state
+            .scope_owners
+            .iter()
+            .find(|(_, v)| **v == id)
+            .and_then(|(p, _)| p.as_local())
+    }
+
+    fn task_owner_scope_local(&self, state: &State, task_local: Local) -> Option<Local> {
+        let id = state.ptr_scopes.get(&task_local).copied()?;
+        self.scope_owner_local(state, id)
+    }
+
+    /// True if values of `ty` own a scope arena (`ScopeArena`, `struct @S`, `Pool<T>`, or `AsyncTaskScope`).
     fn ty_owns_scope(&self, ty: zil_ir::body::TyId) -> bool {
         match self.tys.get(ty) {
             Some(TyKind::Opaque(
-                zil_ir::body::OpaqueTy::ScopeArena { .. } | zil_ir::body::OpaqueTy::Pool { .. },
+                zil_ir::body::OpaqueTy::ScopeArena { .. }
+                | zil_ir::body::OpaqueTy::Pool { .. }
+                | zil_ir::body::OpaqueTy::AsyncTaskScope { .. },
             )) => true,
             Some(TyKind::Adt { adt, .. }) => self
                 .tys
@@ -1876,6 +1985,10 @@ impl<'a> Kernel<'a> {
                 })
                 | Some(TyKind::Opaque(zil_ir::body::OpaqueTy::PoolKey {
                     region: zil_ir::body::Region::Param(r),
+                }))
+                | Some(TyKind::Opaque(zil_ir::body::OpaqueTy::AsyncTask {
+                    region: zil_ir::body::Region::Param(r),
+                    ..
                 })) => return Some(zil_ir::body::ScopeIdentity::Param(*r)),
                 _ => {}
             }
@@ -1896,7 +2009,10 @@ impl<'a> Kernel<'a> {
             seen.push(ty);
             match tys.get(ty) {
                 Some(TyKind::ScopePtr { .. })
-                | Some(TyKind::Opaque(zil_ir::body::OpaqueTy::PoolKey { .. })) => true,
+                | Some(TyKind::Opaque(
+                    zil_ir::body::OpaqueTy::PoolKey { .. }
+                    | zil_ir::body::OpaqueTy::AsyncTask { .. },
+                )) => true,
                 Some(TyKind::Ref { .. }) | Some(TyKind::Desc(_)) => include_refs,
                 Some(TyKind::Tuple(elems)) => elems.iter().any(|&e| go(tys, e, include_refs, seen)),
                 Some(TyKind::Array { element: elem, .. }) | Some(TyKind::Slice(elem)) => {
@@ -1933,7 +2049,9 @@ impl<'a> Kernel<'a> {
     fn ty_carries_scope_ptr(&self, ty: zil_ir::body::TyId) -> bool {
         match self.tys.get(ty) {
             Some(TyKind::ScopePtr { .. })
-            | Some(TyKind::Opaque(zil_ir::body::OpaqueTy::PoolKey { .. })) => true,
+            | Some(TyKind::Opaque(
+                zil_ir::body::OpaqueTy::PoolKey { .. } | zil_ir::body::OpaqueTy::AsyncTask { .. },
+            )) => true,
             Some(TyKind::Adt { adt, args }) if self.tys.is_option_adt(*adt) => self
                 .tys
                 .get_args(*args)
@@ -2362,6 +2480,14 @@ fn intrinsic_rule(op: zil_ir::body::IntrinsicOp) -> Result<(), &'static str> {
         | I::TaskValid
         | I::TaskYield
         | I::YieldNow
+        | I::TaskScopeNew
+        | I::TaskScopeWait
+        | I::TaskScopeCancelWait
+        | I::GoSpawn
+        | I::TaskWait
+        | I::TaskCancel
+        | I::SelectRace
+        | I::AsyncIsCancelled
         | I::TaskPoll
         | I::TaskRequestCancel
         | I::TaskPollClose

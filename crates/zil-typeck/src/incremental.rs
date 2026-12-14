@@ -1805,13 +1805,20 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
                             result: self.remap_ty(*result)?,
                         }
                     }
+                    zil_ir::body::OpaqueTy::AsyncTask { region, result } => {
+                        zil_ir::body::OpaqueTy::AsyncTask {
+                            region: *region,
+                            result: self.remap_ty(*result)?,
+                        }
+                    }
                     zil_ir::body::OpaqueTy::ByteBuffer
                     | zil_ir::body::OpaqueTy::ForeignHandle
                     | zil_ir::body::OpaqueTy::CVoid
                     | zil_ir::body::OpaqueTy::CWideString
                     | zil_ir::body::OpaqueTy::SyncCell(_)
                     | zil_ir::body::OpaqueTy::ScopeArena { .. }
-                    | zil_ir::body::OpaqueTy::PoolKey { .. } => o.clone(),
+                    | zil_ir::body::OpaqueTy::PoolKey { .. }
+                    | zil_ir::body::OpaqueTy::AsyncTaskScope { .. } => o.clone(),
                 };
                 TyKind::Opaque(remapped)
             }

@@ -512,6 +512,7 @@ pub(super) fn collect_adt_methods<'a>(
                     state_contracts,
                     result_scope_param,
                     placing_scope_params: Vec::new(),
+                    task_scope_params: Vec::new(),
                     ast: f,
                 });
                 items.adts[adt_ref.0 as usize]
@@ -1562,6 +1563,7 @@ pub(super) fn collect_fn<'a>(
         state_contracts,
         result_scope_param,
         placing_scope_params: Vec::new(),
+        task_scope_params: Vec::new(),
         ast: f,
     }
 }

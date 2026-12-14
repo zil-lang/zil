@@ -1997,4 +1997,43 @@ write:
         zil_llvm_api::validate_module(&module)
             .expect("owned Vec push/drop IR must pass zil-llvm-api preflight");
     }
+
+    #[test]
+    fn stackless_structured_concurrency_runtime_passes_llvm_api_preflight() {
+        let ir = r#"
+declare ptr @calloc(i64, i64) nobuiltin
+declare void @free(ptr) nobuiltin
+declare void @abort() noreturn
+declare i32 @pthread_create(ptr, ptr, ptr, ptr)
+declare i32 @pthread_join(i64, ptr)
+declare i32 @sched_yield()
+
+%__zil_async_scope = type { ptr }
+%__zil_async_task = type { i32, i32, i32, i32, i32, i32, i32, i64, ptr, ptr, ptr, ptr, ptr, ptr, ptr }
+
+define internal i32 @__zil_frame_poll_demo(ptr %__frame, ptr %__out_ret, ptr %__cancel_ptr) {
+entry:
+  %c = load atomic i32, ptr %__cancel_ptr acquire, align 4
+  %is_c = icmp ne i32 %c, 0
+  br i1 %is_c, label %cancelled, label %done
+cancelled:
+  ret i32 2
+done:
+  store i32 42, ptr %__out_ret
+  ret i32 0
+}
+
+define internal void @__zil_async_task_cancel_req_demo(ptr %task) {
+entry:
+  %cf_p = getelementptr inbounds %__zil_async_task, ptr %task, i32 0, i32 1
+  store atomic i32 1, ptr %cf_p release, align 4
+  ret void
+}
+"#;
+        let triple = "x86_64-unknown-linux-gnu";
+        let module = build_structured_module(ir, triple, "stackless-sc-preflight")
+            .expect("structured concurrency IR must parse into structured LLVM API model");
+        zil_llvm_api::validate_module(&module)
+            .expect("structured concurrency 3-arg poll + atomics must pass zil-llvm-api preflight");
+    }
 }

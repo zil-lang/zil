@@ -457,6 +457,15 @@ fn encode_opaque(w: &mut Writer, o: &OpaqueTy) {
             w.u8(16);
             w.u32(element.0);
         }
+        OpaqueTy::AsyncTaskScope { region } => {
+            w.u8(17);
+            encode_region(w, region);
+        }
+        OpaqueTy::AsyncTask { region, result } => {
+            w.u8(18);
+            encode_region(w, region);
+            w.u32(result.0);
+        }
     }
 }
 fn decode_opaque(r: &mut Reader<'_>) -> Result<OpaqueTy, WireError> {
@@ -504,6 +513,13 @@ fn decode_opaque(r: &mut Reader<'_>) -> Result<OpaqueTy, WireError> {
         }),
         16 => Ok(OpaqueTy::Vec {
             element: TyId(r.u32()?),
+        }),
+        17 => Ok(OpaqueTy::AsyncTaskScope {
+            region: decode_region(r)?,
+        }),
+        18 => Ok(OpaqueTy::AsyncTask {
+            region: decode_region(r)?,
+            result: TyId(r.u32()?),
         }),
         t => Err(WireError::InvalidTag("OpaqueTy", t)),
     }
@@ -1450,6 +1466,14 @@ fn encode_intrinsic(w: &mut Writer, op: IntrinsicOp) {
             w.u8(77);
             encode_mutability(w, mutability);
         }
+        IntrinsicOp::TaskScopeNew => w.u8(78),
+        IntrinsicOp::TaskScopeWait => w.u8(79),
+        IntrinsicOp::TaskScopeCancelWait => w.u8(80),
+        IntrinsicOp::GoSpawn => w.u8(81),
+        IntrinsicOp::TaskWait => w.u8(82),
+        IntrinsicOp::TaskCancel => w.u8(83),
+        IntrinsicOp::SelectRace => w.u8(84),
+        IntrinsicOp::AsyncIsCancelled => w.u8(85),
     }
 }
 fn encode_memory_order(w: &mut Writer, o: super::inst::MemoryOrder) {
@@ -1578,6 +1602,14 @@ fn decode_intrinsic(r: &mut Reader<'_>) -> Result<IntrinsicOp, WireError> {
         77 => Ok(IntrinsicOp::VecSlice {
             mutability: decode_mutability(r)?,
         }),
+        78 => Ok(IntrinsicOp::TaskScopeNew),
+        79 => Ok(IntrinsicOp::TaskScopeWait),
+        80 => Ok(IntrinsicOp::TaskScopeCancelWait),
+        81 => Ok(IntrinsicOp::GoSpawn),
+        82 => Ok(IntrinsicOp::TaskWait),
+        83 => Ok(IntrinsicOp::TaskCancel),
+        84 => Ok(IntrinsicOp::SelectRace),
+        85 => Ok(IntrinsicOp::AsyncIsCancelled),
         t => Err(WireError::InvalidTag("IntrinsicOp", t)),
     }
 }

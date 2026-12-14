@@ -405,6 +405,22 @@ pub enum IntrinsicOp {
     VecSlice {
         mutability: Mutability,
     },
+    /// Create a structured-concurrency task scope handle for lexical scope `@s` (`zil_async.md §4.1, §5.1`).
+    TaskScopeNew,
+    /// Normal-exit wait on a task scope: wait for all child tasks (forwarding parent cancel) before value drops (`zil_async.md §5.1`).
+    TaskScopeWait,
+    /// Failure-exit cancel+wait on a task scope: cancel all child tasks and wait for quiescence before value drops (`zil_async.md §5.1`).
+    TaskScopeCancelWait,
+    /// Spawn a structured child task into `@s`, returning `Task<@s, T>` (`zil_async.md §4.1`).
+    GoSpawn,
+    /// Consume `Task<@s, T>`, wait for completion (propagating cancellation), and return `T` (`zil_async.md §4.3`).
+    TaskWait,
+    /// Consume `Task<@s, T>`, request cancellation, wait for quiescence, and return `Option<T>` (`zil_async.md §4.3`).
+    TaskCancel,
+    /// Race N candidate closures in source order, cancelling and draining started losers to quiescence (`zil_async.md §7`).
+    SelectRace,
+    /// Query whether the current stackless task has an active cancellation request (`zil_async.md §6.1`).
+    AsyncIsCancelled,
 }
 
 /// Explicit atomic memory ordering (`MemoryOrder`).

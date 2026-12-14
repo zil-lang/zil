@@ -1850,6 +1850,14 @@ impl<'a> FnEmitter<'a> {
             }
             op @ (IntrinsicOp::TaskYield
             | IntrinsicOp::YieldNow
+            | IntrinsicOp::TaskScopeNew
+            | IntrinsicOp::TaskScopeWait
+            | IntrinsicOp::TaskScopeCancelWait
+            | IntrinsicOp::GoSpawn
+            | IntrinsicOp::TaskWait
+            | IntrinsicOp::TaskCancel
+            | IntrinsicOp::SelectRace
+            | IntrinsicOp::AsyncIsCancelled
             | IntrinsicOp::TaskCreate
             | IntrinsicOp::TaskStart
             | IntrinsicOp::TaskValid

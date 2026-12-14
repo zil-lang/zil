@@ -301,6 +301,14 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 self.infer_slice_borrow(object, start.as_deref(), end.as_deref(), false, span)
             }
             ast::ExprKind::Propagate { expr: inner } => {
+                if self.in_select_candidate {
+                    self.error(
+                        diag::LOOP_CONTROL,
+                        span,
+                        "cannot propagate (`!`) out of a `select` candidate expression (`zil_async.md §7.2`)",
+                    );
+                    return self.err_expr(span);
+                }
                 if self.defer_depth > 0 {
                     self.error(
                         diag::LOOP_CONTROL,
@@ -440,14 +448,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             ast::ExprKind::Merge { label, scope, body } => {
                 self.infer_merge(label.as_deref(), scope, body, None, span)
             }
-            ast::ExprKind::Go { .. } => {
-                self.unsupported("async go expressions", span);
-                self.err_expr(span)
-            }
-            ast::ExprKind::Select { .. } => {
-                self.unsupported("async select expressions", span);
-                self.err_expr(span)
-            }
+            ast::ExprKind::Go { scope, body } => self.infer_go(scope.as_ref(), body, span),
+            ast::ExprKind::Select { arms } => self.infer_select(arms, None, span),
             ast::ExprKind::SyncBlock { block } => {
                 let inner = self.block_value(block, None);
                 let ty = inner.ty;
@@ -464,18 +466,29 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         is_loop_iter: false,
                         is_closure_scope: false,
                     });
+                    self.push_labeled_task_scope(lbl.clone());
                 }
-                let mut expr = self.block(block);
-                if label.is_some()
-                    && let Some(frame) = self.named_block_scopes.pop()
-                    && let Some(aid) = frame.lazy_arena_local
-                {
-                    expr = self.wrap_with_arena_init(aid, frame.addr, expr);
+                let mut expr = self.block_value(block, None);
+                if label.is_some() {
+                    expr = self.pop_and_wrap_task_scope(expr);
+                    if let Some(frame) = self.named_block_scopes.pop()
+                        && let Some(aid) = frame.lazy_arena_local
+                    {
+                        expr = self.wrap_with_arena_init(aid, frame.addr, expr);
+                    }
                 }
                 expr.span = span;
                 expr
             }
             ast::ExprKind::Return(val_opt) => {
+                if self.in_select_candidate {
+                    self.error(
+                        diag::LOOP_CONTROL,
+                        span,
+                        "cannot `return` out of a `select` candidate expression (`zil_async.md §7.2`)",
+                    );
+                    return self.err_expr(span);
+                }
                 if self.defer_depth > 0 {
                     self.error(
                         diag::LOOP_CONTROL,
@@ -719,6 +732,11 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             "len" | "is_empty" | "capacity" | "get" | "as_slice" | "at" => {}
                             _ => method_mutates = true,
                         },
+                        TyData::Opaque(OpaqueKind::AsyncTask { .. })
+                            if matches!(mname.as_str(), "wait" | "cancel") =>
+                        {
+                            method_moves = true;
+                        }
                         TyData::Unit
                         | TyData::Bool
                         | TyData::Never
@@ -1026,8 +1044,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | ast::ExprKind::Index { .. }
             | ast::ExprKind::Slice { .. }
             | ast::ExprKind::Record { .. }
-            | ast::ExprKind::Go { .. }
-            | ast::ExprKind::Select { .. } => self.infer(expr),
+            | ast::ExprKind::Go { .. } => self.infer(expr),
+            ast::ExprKind::Select { arms } => self.infer_select(arms, Some(expected), expr.span),
             ast::ExprKind::SyncBlock { block } => {
                 let inner = self.block_value(block, Some(expected));
                 let ty = inner.ty;
@@ -1124,7 +1142,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             is_loop_iter: false,
             is_closure_scope: false,
         });
+        self.push_default_task_scope(label.map(str::to_string));
         let body_expr = self.block_value(body, expected);
+        let body_expr = self.pop_and_wrap_task_scope(body_expr);
         let _ = self.scope_frames.pop();
         self.override_target_scope = saved_ov;
         let ty = body_expr.ty;
@@ -1201,6 +1221,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         let saved_loop = self.loop_depth;
         let saved_defer = self.defer_depth;
         let saved_unsafe = self.in_unsafe;
+        let saved_select_cand = self.in_select_candidate;
 
         self.scopes.push(Vec::new());
         self.scope_frames.push(ScopeFrame {
@@ -1212,9 +1233,11 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             is_loop_iter: false,
             is_closure_scope: true,
         });
+        self.push_default_task_scope(None);
         self.loop_depth = 0;
         self.defer_depth = 0;
         self.in_unsafe = 0;
+        self.in_select_candidate = false;
         let usage = if move_capture {
             ClosureUsage::default()
         } else {
@@ -1260,6 +1283,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 }
             }
         };
+        body_expr = self.pop_and_wrap_task_scope(body_expr);
         if let Some(frame) = self.scope_frames.pop()
             && let Some(aid) = frame.lazy_arena_local
         {
@@ -1292,6 +1316,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         self.loop_depth = saved_loop;
         self.defer_depth = saved_defer;
         self.in_unsafe = saved_unsafe;
+        self.in_select_candidate = saved_select_cand;
 
         let mut env = self
             .capture_stack
