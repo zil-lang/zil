@@ -272,7 +272,7 @@ chk_waiters:\n\
   %has_w = icmp sgt i32 %wc, 0\n\
   br i1 %has_w, label %start, label %done\n\
 start:\n\
-  %batch = alloca [64 x ptr]\n\
+  %batch = alloca [256 x ptr]\n\
   %mu_p = getelementptr inbounds %__zil_park_bucket, ptr %b, i32 0, i32 0\n\
   %hd_p = getelementptr inbounds %__zil_park_bucket, ptr %b, i32 0, i32 1\n\
   br label %outer\n\
@@ -297,11 +297,11 @@ take:\n\
   %w = load ptr, ptr %wp\n\
   call void @__zil_park_unlink_locked(ptr %b, ptr %cur)\n\
   %c64 = sext i32 %cnt to i64\n\
-  %slot = getelementptr inbounds [64 x ptr], ptr %batch, i64 0, i64 %c64\n\
+  %slot = getelementptr inbounds [256 x ptr], ptr %batch, i64 0, i64 %c64\n\
   store ptr %w, ptr %slot\n\
   %cnt1 = add i32 %cnt, 1\n\
   %stop_one = xor i1 %all, true\n\
-  %batch_full = icmp eq i32 %cnt1, 64\n\
+  %batch_full = icmp eq i32 %cnt1, 256\n\
   %stop_now = or i1 %stop_one, %batch_full\n\
   br i1 %stop_now, label %unlock_wake_full, label %advance\n\
 advance:\n\
@@ -316,18 +316,72 @@ unlock_wake:\n\
 wake_loop:\n\
   %total = phi i32 [ %cnt1, %unlock_wake_full ], [ %cnt, %unlock_wake ]\n\
   %more_batches = phi i1 [ %batch_full, %unlock_wake_full ], [ false, %unlock_wake ]\n\
-  br label %w_iter\n\
-w_iter:\n\
-  %wi = phi i32 [ 0, %wake_loop ], [ %wi_next, %w_step ]\n\
+  %is_multi = icmp sgt i32 %total, 1\n\
+  br i1 %is_multi, label %multi_iter, label %single_iter\n\
+single_iter:\n\
+  %has_one = icmp eq i32 %total, 1\n\
+  br i1 %has_one, label %do_one, label %after_batch\n\
+do_one:\n\
+  %wsl0 = getelementptr inbounds [256 x ptr], ptr %batch, i64 0, i64 0\n\
+  %wk0 = load ptr, ptr %wsl0\n\
+  call void @__zil_async_waker_wake(ptr %wk0)\n\
+  br label %after_batch\n\
+multi_iter:\n\
+  %wi = phi i32 [ 0, %wake_loop ], [ %wi_next, %m_adv ]\n\
+  %ch_hd = phi ptr [ null, %wake_loop ], [ %ch_hd_next, %m_adv ]\n\
+  %ch_tl = phi ptr [ null, %wake_loop ], [ %ch_tl_next, %m_adv ]\n\
+  %ch_n = phi i32 [ 0, %wake_loop ], [ %ch_n_next, %m_adv ]\n\
   %w_more = icmp slt i32 %wi, %total\n\
-  br i1 %w_more, label %w_step, label %after_batch\n\
-w_step:\n\
+  br i1 %w_more, label %m_step, label %flush_chain\n\
+m_step:\n\
   %wi64 = sext i32 %wi to i64\n\
-  %wsl = getelementptr inbounds [64 x ptr], ptr %batch, i64 0, i64 %wi64\n\
+  %wsl = getelementptr inbounds [256 x ptr], ptr %batch, i64 0, i64 %wi64\n\
   %wk = load ptr, ptr %wsl\n\
+  %is_wn = icmp eq ptr %wk, null\n\
+  br i1 %is_wn, label %m_adv, label %m_chk_kind\n\
+m_chk_kind:\n\
+  %wkp = getelementptr inbounds %__zil_waker, ptr %wk, i32 0, i32 1\n\
+  %wkind = load i32, ptr %wkp\n\
+  %is_pool = icmp eq i32 %wkind, 0\n\
+  br i1 %is_pool, label %m_cas_loop, label %m_non_pool\n\
+m_cas_loop:\n\
+  %wst_p = getelementptr inbounds %__zil_waker, ptr %wk, i32 0, i32 0\n\
+  %wcur = load atomic i32, ptr %wst_p acquire, align 4\n\
+  %wis_idle = icmp eq i32 %wcur, 0\n\
+  br i1 %wis_idle, label %m_try_idle, label %m_chk_run\n\
+m_try_idle:\n\
+  %mr0 = cmpxchg ptr %wst_p, i32 0, i32 2 seq_cst acquire\n\
+  %mok0 = extractvalue {{ i32, i1 }} %mr0, 1\n\
+  br i1 %mok0, label %m_link_pool, label %m_cas_loop\n\
+m_chk_run:\n\
+  %wis_run = icmp eq i32 %wcur, 1\n\
+  br i1 %wis_run, label %m_try_run, label %m_adv\n\
+m_try_run:\n\
+  %mr1 = cmpxchg ptr %wst_p, i32 1, i32 2 acq_rel acquire\n\
+  %mok1 = extractvalue {{ i32, i1 }} %mr1, 1\n\
+  br i1 %mok1, label %m_adv, label %m_cas_loop\n\
+m_link_pool:\n\
+  %wnx_p = getelementptr inbounds %__zil_waker, ptr %wk, i32 0, i32 4\n\
+  store ptr %ch_hd, ptr %wnx_p\n\
+  %was_empty = icmp eq ptr %ch_tl, null\n\
+  %new_tl = select i1 %was_empty, ptr %wk, ptr %ch_tl\n\
+  %new_n = add i32 %ch_n, 1\n\
+  br label %m_adv\n\
+m_non_pool:\n\
   call void @__zil_async_waker_wake(ptr %wk)\n\
+  br label %m_adv\n\
+m_adv:\n\
+  %ch_hd_next = phi ptr [ %ch_hd, %m_step ], [ %ch_hd, %m_chk_run ], [ %ch_hd, %m_try_run ], [ %wk, %m_link_pool ], [ %ch_hd, %m_non_pool ]\n\
+  %ch_tl_next = phi ptr [ %ch_tl, %m_step ], [ %ch_tl, %m_chk_run ], [ %ch_tl, %m_try_run ], [ %new_tl, %m_link_pool ], [ %ch_tl, %m_non_pool ]\n\
+  %ch_n_next = phi i32 [ %ch_n, %m_step ], [ %ch_n, %m_chk_run ], [ %ch_n, %m_try_run ], [ %new_n, %m_link_pool ], [ %ch_n, %m_non_pool ]\n\
   %wi_next = add i32 %wi, 1\n\
-  br label %w_iter\n\
+  br label %multi_iter\n\
+flush_chain:\n\
+  %has_ch = icmp sgt i32 %ch_n, 0\n\
+  br i1 %has_ch, label %do_flush, label %after_batch\n\
+do_flush:\n\
+  call void @__zil_async_pool_enqueue_chain(ptr %ch_hd, ptr %ch_tl, i32 %ch_n)\n\
+  br label %after_batch\n\
 after_batch:\n\
   %cont = and i1 %all, %more_batches\n\
   br i1 %cont, label %outer, label %done\n\

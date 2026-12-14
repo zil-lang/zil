@@ -878,3 +878,126 @@ fn batch_cancel_scope(never: task.Signal^, ready: AtomicI64^, cleaned: AtomicI64
 "#;
     run_dual_native(&dir, "chan_ring_wrap_and_batch_cancel", src, 0);
 }
+
+#[test]
+fn work_stealing_scope_slab_drop_and_sharded_timers_native() {
+    let dir = temp_dir("ws_slab_and_sharded_timers");
+    let src = r#"
+import std.task;
+
+struct DropVal<@c> {
+    counter: AtomicI64^c;
+    weight: i64;
+}
+
+impl<@c> Drop for DropVal<@c> {
+    fn drop(self~) {
+        let _ = atomic_fetch_add_ordered(self.counter, self.weight, MemoryOrder.AcqRel);
+    }
+}
+
+fn work_item(v: i64) -> i64 {
+    yield_now();
+    return v * 2i64;
+}
+
+fn make_drop_val<@c>(counter: AtomicI64^c) -> DropVal<@c> {
+    return DropVal { counter: counter, weight: 1i64 };
+}
+
+fn timer_item(ms: u64, done: AtomicI64^) {
+    task.sleep_ms(ms);
+    let _ = atomic_fetch_add_ordered(done, 1i64, MemoryOrder.AcqRel);
+}
+
+fn fan_item(sig: task.Signal^, ready: AtomicI64^, woken: AtomicI64^) {
+    let _ = atomic_fetch_add_ordered(ready, 1i64, MemoryOrder.AcqRel);
+    let w = select {
+        _ = sig.wait() => 1i64,
+        _ = task.sleep_ms(30000u64) => 0i64,
+    };
+    let _ = atomic_fetch_add_ordered(woken, w, MemoryOrder.AcqRel);
+}
+
+fn spawn_nested_wave<@c>(counter: AtomicI64^c, count: i64) -> i64 {
+    var acc: i64 = 0i64;
+    nested: {
+        var handles: Vec<Task<@nested, i64>> = Vec.new();
+        let _ = handles.reserve(count);
+        var i: i64 = 0i64;
+        while i < count {
+            handles.push(go@nested work_item(i + 1i64));
+            i += 1i64;
+        }
+        // Spawn unawaited tasks returning DropVal to verify slab drain runs res_drop_fn.
+        var d: i64 = 0i64;
+        while d < 16i64 {
+            let _unawaited = go@nested make_drop_val(counter);
+            d += 1i64;
+        }
+        loop {
+            match handles.pop() {
+                Option.Some(t) => { acc += t.wait(); }
+                Option.None() => { break; }
+            }
+        }
+    }
+    return acc;
+}
+
+fn main() -> i32 {
+    // 1. Nested worker-thread spawning >256 tasks per worker (exercises local ring, overflow, steal, and slab Drop).
+    let drops = AtomicI64.new(0i64);
+    var total: i64 = 0i64;
+    outer: {
+        var waves: Vec<Task<@outer, i64>> = Vec.new();
+        var w: i64 = 0i64;
+        while w < 4i64 {
+            waves.push(go@outer spawn_nested_wave(drops^, 320i64));
+            w += 1i64;
+        }
+        loop {
+            match waves.pop() {
+                Option.Some(t) => { total += t.wait(); }
+                Option.None() => { break; }
+            }
+        }
+    }
+    // Each wave sums 2*(1..=320) = 320*321 = 102720; 4 waves = 410880.
+    if total != 410880i64 { return 1; }
+    // 4 waves * 16 unawaited DropVal results must all be dropped cleanly on scope slab drain.
+    if atomic_load_ordered(drops^, MemoryOrder.Acquire) != 64i64 { return 2; }
+
+    // 2. 512-way Signal batch-splice wake + 16-shard timer arm/disarm mix.
+    let sig = task.Signal.new();
+    let ready = AtomicI64.new(0i64);
+    let woken = AtomicI64.new(0i64);
+    fan: {
+        var i: i64 = 0i64;
+        while i < 512i64 {
+            let _t = go@fan fan_item(sig^, ready^, woken^);
+            i += 1i64;
+        }
+        while atomic_load_ordered(ready^, MemoryOrder.Acquire) < 512i64 {
+            task.sleep_ms(1u64);
+        }
+        sig.fire();
+    }
+    if atomic_load_ordered(woken^, MemoryOrder.Acquire) != 512i64 { return 3; }
+
+    // 3. 64 concurrent short timers expiring across all 16 shards.
+    let timers_done = AtomicI64.new(0i64);
+    tgrp: {
+        var j: i64 = 0i64;
+        while j < 64i64 {
+            let ms = u64((j % 4i64) + 1i64);
+            let _t = go@tgrp timer_item(ms, timers_done^);
+            j += 1i64;
+        }
+    }
+    if atomic_load_ordered(timers_done^, MemoryOrder.Acquire) != 64i64 { return 4; }
+    return 0;
+}
+"#;
+    run_dual_native(&dir, "ws_slab_and_sharded_timers", src, 0);
+}

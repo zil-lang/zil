@@ -381,16 +381,13 @@ reject:\n\
                     1
                 };
 
-                // Heap-allocate closure environment and move captured values into it.
+                // Allocate closure environment inside the owning scope's bump slab.
                 let cl_stor = llvm_storage_ty(self.tys(), cl_ty)?;
                 let cl_sz_p = self.fresh();
                 let cl_sz = self.fresh();
                 let env_ptr = self.fresh();
-                let env_oom = self.fresh();
                 let tid = self.tmp;
                 self.tmp += 1;
-                let l_env_oom = format!("go_eoom_{tid}");
-                let l_env_ok = format!("go_eok_{tid}");
                 let _ = writeln!(
                     self.out,
                     "  {cl_sz_p} = getelementptr {cl_stor}, ptr null, i32 1"
@@ -398,21 +395,13 @@ reject:\n\
                 let _ = writeln!(self.out, "  {cl_sz} = ptrtoint ptr {cl_sz_p} to i64");
                 let _ = writeln!(
                     self.out,
-                    "  {env_ptr} = call ptr @calloc(i64 1, i64 {cl_sz})"
+                    "  {env_ptr} = call ptr @__zil_async_scope_alloc(ptr {scope_ptr}, i64 {cl_sz})"
                 );
-                let _ = writeln!(self.out, "  {env_oom} = icmp eq ptr {env_ptr}, null");
-                let _ = writeln!(
-                    self.out,
-                    "  br i1 {env_oom}, label %{l_env_oom}, label %{l_env_ok}"
-                );
-                let _ = writeln!(self.out, "{l_env_oom}:");
-                self.out.push_str("  call void @abort()\n  unreachable\n");
-                let _ = writeln!(self.out, "{l_env_ok}:");
                 if cl_lt != "void" {
                     let _ = writeln!(self.out, "  store {cl_lt} {cl_v}, ptr {env_ptr}");
                 }
 
-                // Allocate result slot if result is non-void.
+                // Allocate result slot inside the owning scope's bump slab if non-void.
                 let res_llvm = llvm_ty(self.tys(), res_ty)?;
                 let res_ptr = if res_llvm == "void" {
                     "null".to_string()
@@ -421,23 +410,15 @@ reject:\n\
                     let r_sz_p = self.fresh();
                     let r_sz = self.fresh();
                     let rp = self.fresh();
-                    let r_oom = self.fresh();
-                    let l_r_oom = format!("go_room_{tid}");
-                    let l_r_ok = format!("go_rok_{tid}");
                     let _ = writeln!(
                         self.out,
                         "  {r_sz_p} = getelementptr {res_stor}, ptr null, i32 1"
                     );
                     let _ = writeln!(self.out, "  {r_sz} = ptrtoint ptr {r_sz_p} to i64");
-                    let _ = writeln!(self.out, "  {rp} = call ptr @calloc(i64 1, i64 {r_sz})");
-                    let _ = writeln!(self.out, "  {r_oom} = icmp eq ptr {rp}, null");
                     let _ = writeln!(
                         self.out,
-                        "  br i1 {r_oom}, label %{l_r_oom}, label %{l_r_ok}"
+                        "  {rp} = call ptr @__zil_async_scope_alloc(ptr {scope_ptr}, i64 {r_sz})"
                     );
-                    let _ = writeln!(self.out, "{l_r_oom}:");
-                    self.out.push_str("  call void @abort()\n  unreachable\n");
-                    let _ = writeln!(self.out, "{l_r_ok}:");
                     rp
                 };
                 let res_drop_fn = if res_llvm != "void"
@@ -459,22 +440,10 @@ reject:\n\
                         self.out,
                         "  {frame} = call ptr @__zil_frame_new_{csym}(ptr {env_ptr})"
                     );
-                    let drop_sym = format!("__zil_go_drop_f{}_{tid}", self.fn_id.0);
-                    let _ = writeln!(
-                        self.extra_defs,
-                        "\ndefine internal void @{drop_sym}(ptr %frame) {{\n\
-entry:\n\
-  %ep = getelementptr inbounds {{ i32, ptr, ptr }}, ptr %frame, i32 0, i32 2\n\
-  %env = load ptr, ptr %ep\n\
-  call void @__zil_frame_drop_{csym}(ptr %frame)\n\
-  call void @free(ptr %env)\n\
-  ret void\n\
-}}"
-                    );
                     (
                         frame,
                         format!("@__zil_frame_poll_{csym}"),
-                        format!("@{drop_sym}"),
+                        format!("@__zil_frame_drop_{csym}"),
                     )
                 } else {
                     let direct_sym = format!("__zil_go_direct_f{}_{tid}", self.fn_id.0);
@@ -506,7 +475,7 @@ run:\n\
   ret i32 0\n\
 }}"
                     );
-                    (env_ptr, format!("@{direct_sym}"), "@free".to_string())
+                    (env_ptr, format!("@{direct_sym}"), "null".to_string())
                 };
 
                 let task_h = self.fresh();

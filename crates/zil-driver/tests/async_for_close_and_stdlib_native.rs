@@ -155,6 +155,11 @@ impl<@c> AsyncCursor<@c> {
 
     fn close(self) {
         let _ = atomic_fetch_add_ordered(self.ctr.entered_close^, 1, MemoryOrder.SeqCst);
+        if self.close_yields < 0 {
+            loop {
+                yield_now();
+            }
+        }
         var i: i32 = 0;
         while i < self.close_yields {
             yield_now();
@@ -262,7 +267,7 @@ fn main() -> i32 {
     let closed_before2 = atomic_load_ordered(ctr.closed^, MemoryOrder.SeqCst);
     let entered_close_before = atomic_load_ordered(ctr.entered_close^, MemoryOrder.SeqCst);
     let t2 = go {
-        return iter_return_helper(ctr^, 100000);
+        return iter_return_helper(ctr^, -1);
     };
     // Deterministically wait until t2 has entered close() after constructing RetGuard.
     while atomic_load_ordered(ctr.entered_close^, MemoryOrder.SeqCst) == entered_close_before {

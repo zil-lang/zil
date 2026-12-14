@@ -13,8 +13,8 @@ pub(super) fn emit_defs(out: &mut String, linkage: &str) {
     let _ = write!(
         out,
         "\n@__zil_tls_cur_waker = internal thread_local global ptr null\n\
-@__zil_tls_fc_ptrs = internal thread_local global [8 x ptr] zeroinitializer\n\
-@__zil_tls_fc_caps = internal thread_local global [8 x i64] zeroinitializer\n\
+@__zil_tls_fc_ptrs = internal thread_local global [32 x ptr] zeroinitializer\n\
+@__zil_tls_fc_caps = internal thread_local global [32 x i64] zeroinitializer\n\
 @__zil_tls_fc_len = internal thread_local global i32 0\n\
 define {linkage}ptr @__zil_async_frame_alloc(i64 %sz) {{\n\
 entry:\n\
@@ -28,7 +28,7 @@ scan_init:\n\
 scan:\n\
   %idx = phi i32 [ %nm1, %scan_init ], [ %idx_prev, %scan_next ]\n\
   %idx64 = sext i32 %idx to i64\n\
-  %cp = getelementptr inbounds [8 x i64], ptr @__zil_tls_fc_caps, i64 0, i64 %idx64\n\
+  %cp = getelementptr inbounds [32 x i64], ptr @__zil_tls_fc_caps, i64 0, i64 %idx64\n\
   %cap = load i64, ptr %cp\n\
   %ge = icmp uge i64 %cap, %sz\n\
   %le = icmp ule i64 %cap, %max_cap\n\
@@ -39,11 +39,11 @@ scan_next:\n\
   %idx_prev = sub i32 %idx, 1\n\
   br i1 %more, label %scan, label %do_calloc\n\
 hit:\n\
-  %pp = getelementptr inbounds [8 x ptr], ptr @__zil_tls_fc_ptrs, i64 0, i64 %idx64\n\
+  %pp = getelementptr inbounds [32 x ptr], ptr @__zil_tls_fc_ptrs, i64 0, i64 %idx64\n\
   %p = load ptr, ptr %pp\n\
   %last64 = sext i32 %nm1 to i64\n\
-  %lpp = getelementptr inbounds [8 x ptr], ptr @__zil_tls_fc_ptrs, i64 0, i64 %last64\n\
-  %lcp = getelementptr inbounds [8 x i64], ptr @__zil_tls_fc_caps, i64 0, i64 %last64\n\
+  %lpp = getelementptr inbounds [32 x ptr], ptr @__zil_tls_fc_ptrs, i64 0, i64 %last64\n\
+  %lcp = getelementptr inbounds [32 x i64], ptr @__zil_tls_fc_caps, i64 0, i64 %last64\n\
   %lp = load ptr, ptr %lpp\n\
   %lc = load i64, ptr %lcp\n\
   store ptr %lp, ptr %pp\n\
@@ -90,14 +90,14 @@ entry:\n\
   br i1 %is_null, label %done, label %chk_cache\n\
 chk_cache:\n\
   %n = load i32, ptr @__zil_tls_fc_len\n\
-  %room = icmp slt i32 %n, 8\n\
-  %small = icmp ule i64 %sz, 4096\n\
+  %room = icmp slt i32 %n, 32\n\
+  %small = icmp ule i64 %sz, 8192\n\
   %keep = and i1 %room, %small\n\
   br i1 %keep, label %push_cache, label %do_free\n\
 push_cache:\n\
   %n64 = sext i32 %n to i64\n\
-  %pp = getelementptr inbounds [8 x ptr], ptr @__zil_tls_fc_ptrs, i64 0, i64 %n64\n\
-  %cp = getelementptr inbounds [8 x i64], ptr @__zil_tls_fc_caps, i64 0, i64 %n64\n\
+  %pp = getelementptr inbounds [32 x ptr], ptr @__zil_tls_fc_ptrs, i64 0, i64 %n64\n\
+  %cp = getelementptr inbounds [32 x i64], ptr @__zil_tls_fc_caps, i64 0, i64 %n64\n\
   store ptr %p, ptr %pp\n\
   store i64 %sz, ptr %cp\n\
   %n1 = add i32 %n, 1\n\
