@@ -1477,7 +1477,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     | OpaqueKind::Mutex(e)
                     | OpaqueKind::MutexGuard(e)
                     | OpaqueKind::Registration(e)
-                    | OpaqueKind::AsyncRegistration(e),
+                    | OpaqueKind::AsyncRegistration(e)
+                    | OpaqueKind::AsyncTask { result: e, .. },
                 ) => walk(types, e, depth + 1),
                 TyData::ScopePtr { pointee, .. } => walk(types, pointee, depth + 1),
                 TyData::Unit
@@ -1504,7 +1505,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     | OpaqueKind::ForeignCallback { .. }
                     | OpaqueKind::SyncCell(_)
                     | OpaqueKind::ScopeArena(_)
-                    | OpaqueKind::PoolKey(_),
+                    | OpaqueKind::PoolKey(_)
+                    | OpaqueKind::AsyncTaskScope(_),
                 )
                 | TyData::ImplCallable { .. }
                 | TyData::SelfParam
@@ -1568,6 +1570,14 @@ pub(super) fn rewrite_loop_continues_with_reset(e: &mut Expr, arena: LocalId, un
                 rewrite_loop_continues_with_reset(&mut a.body, arena, unit_ty);
             }
         }
+        ExprKind::Select { arms } => {
+            for a in arms {
+                for c in &mut a.captures {
+                    rewrite_loop_continues_with_reset(c, arena, unit_ty);
+                }
+                rewrite_loop_continues_with_reset(&mut a.handler, arena, unit_ty);
+            }
+        }
         ExprKind::Lit(_)
         | ExprKind::ConstGeneric(_)
         | ExprKind::StaticUtf(_)
@@ -1578,6 +1588,7 @@ pub(super) fn rewrite_loop_continues_with_reset(e: &mut Expr, arena: LocalId, un
         | ExprKind::ClosureFnRef(_)
         | ExprKind::ScopeArenaNew { .. }
         | ExprKind::ScopeArenaReset { .. }
+        | ExprKind::TaskScopeNew
         | ExprKind::PoolNew
         | ExprKind::Break
         | ExprKind::Trap => {}
@@ -1596,6 +1607,8 @@ pub(super) fn rewrite_loop_continues_with_reset(e: &mut Expr, arena: LocalId, un
         | ExprKind::PtrCast { operand: inner }
         | ExprKind::UnsafeBlock(inner)
         | ExprKind::SyncBlock(inner)
+        | ExprKind::TaskWait(inner)
+        | ExprKind::TaskCancel(inner)
         | ExprKind::Len(inner)
         | ExprKind::Give(inner)
         | ExprKind::Describe(inner)
@@ -1642,6 +1655,7 @@ pub(super) fn rewrite_loop_continues_with_reset(e: &mut Expr, arena: LocalId, un
         | ExprKind::Intrinsic { args: xs, .. }
         | ExprKind::TraitCall { args: xs, .. }
         | ExprKind::Closure { captures: xs, .. }
+        | ExprKind::Go { captures: xs, .. }
         | ExprKind::ManagedCreate { fields: xs, .. }
         | ExprKind::Adt { fields: xs, .. }
         | ExprKind::Tuple(xs)
@@ -1698,6 +1712,10 @@ pub(super) fn contains_break(e: &Expr) -> bool {
                         .iter()
                         .any(|a| a.guard.as_deref().is_some_and(walk) || walk(&a.body))
             }
+            ExprKind::Select { arms } => arms
+                .iter()
+                .any(|a| a.captures.iter().any(walk) || walk(&a.handler)),
+            ExprKind::Go { captures, .. } => captures.iter().any(walk),
             ExprKind::SliceBorrow {
                 place, start, end, ..
             } => {
@@ -1718,6 +1736,8 @@ pub(super) fn contains_break(e: &Expr) -> bool {
             | ExprKind::PtrCast { operand: inner }
             | ExprKind::UnsafeBlock(inner)
             | ExprKind::SyncBlock(inner)
+            | ExprKind::TaskWait(inner)
+            | ExprKind::TaskCancel(inner)
             | ExprKind::Len(inner)
             | ExprKind::Give(inner)
             | ExprKind::Describe(inner)
@@ -1754,6 +1774,7 @@ pub(super) fn contains_break(e: &Expr) -> bool {
             | ExprKind::Capture(_)
             | ExprKind::ScopeArenaNew { .. }
             | ExprKind::ScopeArenaReset { .. }
+            | ExprKind::TaskScopeNew
             | ExprKind::PoolNew
             | ExprKind::Continue
             | ExprKind::Trap

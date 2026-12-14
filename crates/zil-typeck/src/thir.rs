@@ -30,6 +30,26 @@ pub enum ScopeTarget {
     ParamArena(u32),
 }
 
+/// Identifies the target `AsyncTaskScope` for `go` / `go@s` (`zil_async.md §4.1, §4.2`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TaskScopeTarget {
+    /// Local holding an owned `OpaqueKind::AsyncTaskScope`.
+    Local(LocalId),
+    /// Hidden `&mut AsyncTaskScope` parameter for the enclosing function's `u32`-th scope parameter.
+    Param(u32),
+}
+
+/// One candidate/handler arm of `select { p = e => h, ... }` (`zil_async.md §7`).
+#[derive(Clone, Debug)]
+pub struct ThirSelectArm {
+    pub closure: ClosureRef,
+    pub captures: Vec<Expr>,
+    pub cand_ty: Ty,
+    pub pat: Pat,
+    pub handler: Expr,
+    pub span: Span,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FnRef(pub u32);
 
@@ -220,6 +240,22 @@ pub enum ExprKind {
     UnsafeBlock(Box<Expr>),
     /// `sync { ... }` non-suspending block emitted with balanced `SyncEnter`/`SyncExit` instructions (`zil_async.md §3.2`).
     SyncBlock(Box<Expr>),
+    /// Create a fresh `AsyncTaskScope` local for a lexical task scope (`zil_async.md §4.1`).
+    TaskScopeNew,
+    /// `go f(a)` / `go { ... }` / `go@s ...`: spawn a structured child task into `scope` (`zil_async.md §4.1`).
+    Go {
+        scope: TaskScopeTarget,
+        closure: ClosureRef,
+        captures: Vec<Expr>,
+    },
+    /// `t.wait()` -> `T` (`zil_async.md §4.3`).
+    TaskWait(Box<Expr>),
+    /// `t.cancel()` -> `Option<T>` (`zil_async.md §4.3`).
+    TaskCancel(Box<Expr>),
+    /// `select { p = e => h, ... }` (`zil_async.md §7`).
+    Select {
+        arms: Vec<ThirSelectArm>,
+    },
     /// `&place[start..end]` / `&mut place[start..end]`.
     SliceBorrow {
         mutable: bool,
@@ -268,6 +304,8 @@ pub enum ExprKind {
         scope_addrs: Vec<ScopeAddrSpec>,
         /// Hidden arena arguments `(callee_region_idx, target, mutable)` for placing / compact scope params.
         scope_args: Vec<(u32, ScopeTarget, bool)>,
+        /// Hidden `&mut AsyncTaskScope` arguments `(callee_region_idx, target)` for cross-function `go@s`.
+        task_scope_args: Vec<(u32, TaskScopeTarget)>,
         args: Vec<Expr>,
     },
     IndirectCall {
@@ -401,6 +439,11 @@ pub fn is_place(kind: &ExprKind) -> bool {
         | ExprKind::PtrAdd { .. }
         | ExprKind::UnsafeBlock(_)
         | ExprKind::SyncBlock(_)
+        | ExprKind::TaskScopeNew
+        | ExprKind::Go { .. }
+        | ExprKind::TaskWait(_)
+        | ExprKind::TaskCancel(_)
+        | ExprKind::Select { .. }
         | ExprKind::SliceBorrow { .. }
         | ExprKind::Len(_)
         | ExprKind::Give(_)

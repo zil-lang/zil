@@ -1459,6 +1459,40 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     }
                 }
             }
+            if explicit.is_none() && matches!(mname.as_str(), "wait" | "cancel") {
+                let bt = self.types.shallow(rec_ty);
+                if let TyData::Opaque(OpaqueKind::AsyncTask { result, .. }) = *self.types.data(bt) {
+                    if !arguments.is_empty() {
+                        self.error(
+                            diag::CALL_ARITY,
+                            span,
+                            format!("`Task.{mname}` takes 0 arguments"),
+                        );
+                        return self.err_expr(span);
+                    }
+                    return match mname.as_str() {
+                        "wait" => Expr {
+                            kind: ExprKind::TaskWait(Box::new(receiver)),
+                            ty: result,
+                            span,
+                        },
+                        "cancel" => {
+                            let opt_ty = self.types.intern(TyData::Adt {
+                                adt: AdtRef(0),
+                                args: vec![result],
+                                regions: Vec::new(),
+                                scope_addrs: Vec::new(),
+                            });
+                            Expr {
+                                kind: ExprKind::TaskCancel(Box::new(receiver)),
+                                ty: opt_ty,
+                                span,
+                            }
+                        }
+                        _ => unreachable!(),
+                    };
+                }
+            }
             if explicit.is_none() && matches!(mname.as_str(), "get" | "set" | "replace") {
                 let derefed = self.auto_deref(receiver.clone());
                 let bt = self.types.shallow(derefed.ty);

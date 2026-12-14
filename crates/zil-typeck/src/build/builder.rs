@@ -15,11 +15,13 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             subst,
             scope_addrs,
             param_scope_arenas: HashMap::new(),
+            param_task_scopes: HashMap::new(),
             locals: Vec::new(),
             blocks: Vec::new(),
             cur: BlockId(0),
             map: vec![None; thir.locals.len()],
             frames: vec![Frame {
+                task_scope: None,
                 cleanups: Vec::new(),
                 temps: Vec::new(),
             }],
@@ -174,9 +176,100 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
 
     pub(super) fn enter_frame(&mut self) {
         self.frames.push(Frame {
+            task_scope: None,
             cleanups: Vec::new(),
             temps: Vec::new(),
         });
+    }
+
+    pub(super) fn task_scope_target_ref_operand(
+        &mut self,
+        target: TaskScopeTarget,
+        span: Span,
+    ) -> Operand {
+        match target {
+            TaskScopeTarget::Local(lid) => {
+                let local = self.local(lid);
+                let pointee = self.locals[local.index()].ty;
+                let ref_ty = self.mono.module.tys.intern(TyKind::Ref {
+                    region: Region::Static,
+                    mutability: Mutability::Exclusive,
+                    pointee,
+                });
+                let tmp = self.temp(ref_ty);
+                self.assign(
+                    Place::local(tmp),
+                    Rvalue::Ref {
+                        region: Region::Static,
+                        mutability: Mutability::Exclusive,
+                        place: Place::local(local),
+                    },
+                    span,
+                );
+                Operand::Move(Place::local(tmp))
+            }
+            TaskScopeTarget::Param(r_idx) => {
+                let Some(&param_local) = self.param_task_scopes.get(&r_idx) else {
+                    self.failed = true;
+                    return Operand::Const(ConstValue::Unit);
+                };
+                let ref_ty = self.locals[param_local.index()].ty;
+                let tmp = self.temp(ref_ty);
+                self.assign(
+                    Place::local(tmp),
+                    Rvalue::Ref {
+                        region: Region::Static,
+                        mutability: Mutability::Exclusive,
+                        place: Place::local(param_local).deref(),
+                    },
+                    span,
+                );
+                Operand::Move(Place::local(tmp))
+            }
+        }
+    }
+
+    pub(super) fn emit_task_scope_exit(&mut self, ts_local: Local, cancel: bool, span: Span) {
+        let pointee = self.locals[ts_local.index()].ty;
+        let ref_ty = self.mono.module.tys.intern(TyKind::Ref {
+            region: Region::Static,
+            mutability: Mutability::Exclusive,
+            pointee,
+        });
+        let sref = self.temp(ref_ty);
+        self.assign(
+            Place::local(sref),
+            Rvalue::Ref {
+                region: Region::Static,
+                mutability: Mutability::Exclusive,
+                place: Place::local(ts_local),
+            },
+            span,
+        );
+        let unit_ty = self.mono.module.tys.intern(TyKind::Unit);
+        let dummy = self.temp(unit_ty);
+        let next = self.new_block(span);
+        let op = if cancel {
+            IntrinsicOp::TaskScopeCancelWait
+        } else {
+            IntrinsicOp::TaskScopeWait
+        };
+        let cancel_blk = if !cancel && !self.in_defer_unwind {
+            Some(self.build_cancel_block(span))
+        } else {
+            None
+        };
+        self.terminate(
+            Terminator::Call {
+                callee: Callee::Intrinsic(op),
+                args: vec![Operand::Move(Place::local(sref))],
+                dest: Place::local(dummy),
+                target: next,
+                cancel: cancel_blk,
+            },
+            span,
+        );
+        self.cur = next;
     }
 
     pub(super) fn needs_cleanup(&self, ty: TyId) -> bool {
@@ -258,14 +351,66 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
         self.cur = next;
     }
 
+    fn is_async_task_local(&self, local: Local) -> bool {
+        matches!(
+            self.tys().kind(self.locals[local.index()].ty),
+            TyKind::Opaque(OpaqueTy::AsyncTask { .. })
+        )
+    }
+
     pub(super) fn exit_frame(&mut self, span: Span) {
+        let has_ts = self.frames.last().and_then(|f| f.task_scope);
+        let mut hoisted_tasks: HashSet<Local> = HashSet::new();
+        if let Some(ts) = has_ts {
+            if let Some(frame) = self.frames.last() {
+                let task_temps: Vec<Local> = frame
+                    .temps
+                    .iter()
+                    .rev()
+                    .copied()
+                    .filter(|&l| self.is_async_task_local(l))
+                    .collect();
+                let task_locals: Vec<Local> = frame
+                    .cleanups
+                    .iter()
+                    .rev()
+                    .filter_map(|item| {
+                        if let FrameCleanup::Local(l) = item
+                            && self.is_async_task_local(*l)
+                        {
+                            Some(*l)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                for t in task_temps {
+                    self.push_auto_drop(t, span);
+                    hoisted_tasks.insert(t);
+                }
+                for l in task_locals {
+                    self.push_auto_drop(l, span);
+                    self.push(InstructionKind::StorageDead(l), span);
+                    hoisted_tasks.insert(l);
+                }
+            }
+            self.emit_task_scope_exit(ts, false, span);
+        }
         if let Some(frame) = self.frames.pop() {
             for t in frame.temps.into_iter().rev() {
-                self.push_auto_drop(t, span);
+                if !hoisted_tasks.contains(&t) {
+                    self.push_auto_drop(t, span);
+                }
             }
             for item in frame.cleanups.into_iter().rev() {
                 match item {
                     FrameCleanup::Local(l) => {
+                        if !hoisted_tasks.contains(&l) {
+                            self.push_auto_drop(l, span);
+                            self.push(InstructionKind::StorageDead(l), span);
+                        }
+                    }
+                    FrameCleanup::TaskScopeDrop(l) => {
                         self.push_auto_drop(l, span);
                         self.push(InstructionKind::StorageDead(l), span);
                     }
@@ -299,29 +444,69 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
         let cancel_blk = self.new_block(span);
         let saved = self.cur;
         self.cur = cancel_blk;
-        self.unwind_to_impl(0, true, span);
+        self.unwind_to_impl(0, true, true, span);
         self.terminate(Terminator::Trap(zil_ir::body::TrapKind::Cancel), span);
         self.cur = saved;
         cancel_blk
     }
 
     pub(super) fn unwind_to(&mut self, depth: usize, span: Span) {
-        self.unwind_to_impl(depth, false, span);
+        self.unwind_to_impl(depth, false, false, span);
     }
 
-    pub(super) fn unwind_to_impl(&mut self, depth: usize, is_cancel: bool, span: Span) {
-        let frames: Vec<(Vec<Local>, Vec<FrameCleanup>)> = self.frames[depth..]
+    pub(super) fn unwind_to_failure(&mut self, depth: usize, span: Span) {
+        self.unwind_to_impl(depth, false, true, span);
+    }
+
+    pub(super) fn unwind_to_impl(
+        &mut self,
+        depth: usize,
+        is_cancel: bool,
+        cancel_tasks: bool,
+        span: Span,
+    ) {
+        let frames: Vec<(Option<Local>, Vec<Local>, Vec<FrameCleanup>)> = self.frames[depth..]
             .iter()
             .rev()
-            .map(|f| (f.temps.clone(), f.cleanups.clone()))
+            .map(|f| (f.task_scope, f.temps.clone(), f.cleanups.clone()))
             .collect();
-        for (temps, cleanups) in frames {
+        for (task_scope, temps, cleanups) in frames {
+            let mut hoisted_tasks: HashSet<Local> = HashSet::new();
+            if let Some(ts) = task_scope {
+                for &t in temps.iter().rev() {
+                    if self.is_async_task_local(t) {
+                        self.push_auto_drop(t, span);
+                        hoisted_tasks.insert(t);
+                    }
+                }
+                for item in cleanups.iter().rev() {
+                    if let FrameCleanup::Local(l) = item
+                        && self.is_async_task_local(*l)
+                    {
+                        self.push_auto_drop(*l, span);
+                        self.push(InstructionKind::StorageDead(*l), span);
+                        hoisted_tasks.insert(*l);
+                    }
+                }
+                let saved_defer = self.in_defer_unwind;
+                self.in_defer_unwind = true;
+                self.emit_task_scope_exit(ts, cancel_tasks, span);
+                self.in_defer_unwind = saved_defer;
+            }
             for t in temps.into_iter().rev() {
-                self.push_auto_drop(t, span);
+                if !hoisted_tasks.contains(&t) {
+                    self.push_auto_drop(t, span);
+                }
             }
             for item in cleanups.into_iter().rev() {
                 match item {
                     FrameCleanup::Local(l) => {
+                        if !hoisted_tasks.contains(&l) {
+                            self.push_auto_drop(l, span);
+                            self.push(InstructionKind::StorageDead(l), span);
+                        }
+                    }
+                    FrameCleanup::TaskScopeDrop(l) => {
                         self.push_auto_drop(l, span);
                         self.push(InstructionKind::StorageDead(l), span);
                     }
@@ -433,8 +618,17 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
 
     pub(super) fn declare(&mut self, l: Local, span: Span) {
         self.push(InstructionKind::StorageLive(l), span);
+        let is_task_scope = matches!(
+            self.tys().kind(self.locals[l.index()].ty),
+            TyKind::Opaque(OpaqueTy::AsyncTaskScope { .. })
+        );
         if let Some(f) = self.frames.last_mut() {
-            f.cleanups.push(FrameCleanup::Local(l));
+            if is_task_scope {
+                f.task_scope = Some(l);
+                f.cleanups.push(FrameCleanup::TaskScopeDrop(l));
+            } else {
+                f.cleanups.push(FrameCleanup::Local(l));
+            }
         }
     }
 
@@ -451,11 +645,12 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             self.map[p.0 as usize] = Some(local);
             self.param_locals.push(local);
         }
-        // Bind hidden scope-arena parameters appended by `instance_scoped`.
+        // Bind hidden scope-arena and task-scope parameters appended by `instance_scoped`.
         if self.sig.params.len() > thir.params.len() {
             let decl = self.mono.items.func(self.owner_fn);
             let region_count = decl.region_params.len() as u32;
             let placing = decl.placing_scope_params.clone();
+            let task_scopes = decl.task_scope_params.clone();
             let mut next_param = thir.params.len();
             for r_idx in 0..region_count {
                 let addr = self
@@ -473,6 +668,18 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     });
                     self.param_locals.push(local);
                     self.param_scope_arenas.insert(r_idx, local);
+                    next_param += 1;
+                }
+            }
+            for r_idx in task_scopes {
+                if let Some(&ty) = self.sig.params.get(next_param) {
+                    let local = Local::from_index(self.locals.len());
+                    self.locals.push(LocalDecl {
+                        ty,
+                        name: Some(format!("__task_scope_param_{r_idx}")),
+                    });
+                    self.param_locals.push(local);
+                    self.param_task_scopes.insert(r_idx, local);
                     next_param += 1;
                 }
             }
@@ -965,6 +1172,11 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | ExprKind::PtrAdd { .. }
             | ExprKind::UnsafeBlock(_)
             | ExprKind::SyncBlock(_)
+            | ExprKind::TaskScopeNew
+            | ExprKind::Go { .. }
+            | ExprKind::TaskWait(_)
+            | ExprKind::TaskCancel(_)
+            | ExprKind::Select { .. }
             | ExprKind::SliceBorrow { .. }
             | ExprKind::Len(_)
             | ExprKind::Give(_)
@@ -1363,6 +1575,11 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | ExprKind::Block(_)
             | ExprKind::UnsafeBlock(_)
             | ExprKind::SyncBlock(_)
+            | ExprKind::TaskScopeNew
+            | ExprKind::Go { .. }
+            | ExprKind::TaskWait(_)
+            | ExprKind::TaskCancel(_)
+            | ExprKind::Select { .. }
             | ExprKind::Loop(_)
             | ExprKind::While { .. }
             | ExprKind::Break

@@ -35,7 +35,7 @@ pub(crate) struct TermFlows {
     loans: BitSet,
     /// Loans that flow into the destination of a `Call` according to its region
     /// contract (equals `loans` when the callee has no region parameters).
-    ret_loans: BitSet,
+    pub(crate) ret_loans: BitSet,
     /// Optional per-field loan breakdown for a closure returned by a `Call`.
     ret_field_loans: Option<Vec<BitSet>>,
     /// Some operand grants a callee write access to external storage that
@@ -258,7 +258,7 @@ impl Kernel<'_> {
     }
 
     /// A loan of this frame's own storage in `set`, if any.
-    fn anchored(&self, set: &BitSet) -> Option<OpLocation> {
+    pub(crate) fn anchored(&self, set: &BitSet) -> Option<OpLocation> {
         set.iter()
             .filter_map(|id| self.loans.get(id))
             .find(|l| l.anchored)
@@ -862,6 +862,7 @@ impl Kernel<'_> {
                                         self.tys.get(*pointee),
                                         Some(zil_ir::body::TyKind::Opaque(
                                             zil_ir::body::OpaqueTy::ScopeArena { .. }
+                                                | zil_ir::body::OpaqueTy::AsyncTaskScope { .. }
                                         ))
                                     )
                             ) {
@@ -1111,19 +1112,43 @@ impl Kernel<'_> {
                 callee:
                     zil_ir::body::Callee::Intrinsic(
                         zil_ir::body::IntrinsicOp::ScopePlace { .. }
-                        | zil_ir::body::IntrinsicOp::ScopeTryPlace { .. },
+                        | zil_ir::body::IntrinsicOp::ScopeTryPlace { .. }
+                        | zil_ir::body::IntrinsicOp::GoSpawn,
                     ),
                 ..
             } => {
-                // Placement returns a `ScopePtr` (tracked by `ptr_scopes`), never a borrow
-                // loan of `&mut ScopeArena` (`arg 0`). Only propagate loans carried inside
-                // the placed value (`arg 1`).
+                // Placement/GoSpawn returns a handle tracked by `ptr_scopes`, never a borrow
+                // loan of `&mut ScopeArena`/`&mut AsyncTaskScope` (`arg 0`). Only propagate loans
+                // carried inside the placed value or spawned closure (`arg 1`).
                 let val_accesses = accesses.iter().filter(|a| a.role == OperandRole::Arg(1));
                 let out = self.operand_loans(
                     state,
                     val_accesses.map(|a| (a.role, a.access, a.place.as_ref())),
                 );
                 (out, None)
+            }
+            Terminator::Call {
+                callee:
+                    zil_ir::body::Callee::Intrinsic(
+                        zil_ir::body::IntrinsicOp::TaskWait
+                        | zil_ir::body::IntrinsicOp::TaskCancel
+                        | zil_ir::body::IntrinsicOp::SelectRace,
+                    ),
+                dest,
+                ..
+            } => {
+                // Only propagate carried borrows to `dest` if the result type actually holds
+                // references/addresses (`zil_async.md §4.3, §7.4, §12`). Otherwise waiting/cancelling
+                // releases the task's borrowed inputs immediately (`§13.5`).
+                let cx = self.body.cx(self.tys);
+                let keeps = type_place(dest, &cx)
+                    .ok()
+                    .is_some_and(|pt| self.tys.holds_address(pt.ty()));
+                if keeps {
+                    (loans.clone(), None)
+                } else {
+                    (self.empty_loans(), None)
+                }
             }
             Terminator::Call {
                 callee:
@@ -1157,7 +1182,11 @@ impl Kernel<'_> {
                         | zil_ir::body::IntrinsicOp::VecCapacity
                         | zil_ir::body::IntrinsicOp::VecReserve
                         | zil_ir::body::IntrinsicOp::VecPush
-                        | zil_ir::body::IntrinsicOp::VecTruncate,
+                        | zil_ir::body::IntrinsicOp::VecTruncate
+                        | zil_ir::body::IntrinsicOp::TaskScopeNew
+                        | zil_ir::body::IntrinsicOp::TaskScopeWait
+                        | zil_ir::body::IntrinsicOp::TaskScopeCancelWait
+                        | zil_ir::body::IntrinsicOp::AsyncIsCancelled,
                     ),
                 ..
             } => (self.empty_loans(), None),
@@ -1274,7 +1303,15 @@ impl Kernel<'_> {
                         | zil_ir::body::IntrinsicOp::VecPop
                         | zil_ir::body::IntrinsicOp::VecTruncate
                         | zil_ir::body::IntrinsicOp::VecBorrow { .. }
-                        | zil_ir::body::IntrinsicOp::VecSlice { .. },
+                        | zil_ir::body::IntrinsicOp::VecSlice { .. }
+                        | zil_ir::body::IntrinsicOp::TaskScopeNew
+                        | zil_ir::body::IntrinsicOp::TaskScopeWait
+                        | zil_ir::body::IntrinsicOp::TaskScopeCancelWait
+                        | zil_ir::body::IntrinsicOp::GoSpawn
+                        | zil_ir::body::IntrinsicOp::TaskWait
+                        | zil_ir::body::IntrinsicOp::TaskCancel
+                        | zil_ir::body::IntrinsicOp::SelectRace
+                        | zil_ir::body::IntrinsicOp::AsyncIsCancelled,
                     ),
                 ..
             } => false,
@@ -1452,7 +1489,13 @@ impl Kernel<'_> {
                             | zil_ir::body::IntrinsicOp::AsyncRegistrationPollClose
                             | zil_ir::body::IntrinsicOp::AsyncRegistrationFinishDestroy
                             | zil_ir::body::IntrinsicOp::RegistrationValid
-                            | zil_ir::body::IntrinsicOp::RegistrationClose,
+                            | zil_ir::body::IntrinsicOp::RegistrationClose
+                            | zil_ir::body::IntrinsicOp::GoSpawn
+                            | zil_ir::body::IntrinsicOp::TaskScopeWait
+                            | zil_ir::body::IntrinsicOp::TaskScopeCancelWait
+                            | zil_ir::body::IntrinsicOp::TaskWait
+                            | zil_ir::body::IntrinsicOp::TaskCancel
+                            | zil_ir::body::IntrinsicOp::SelectRace,
                     )
                 );
                 if !is_protocol_intrinsic {

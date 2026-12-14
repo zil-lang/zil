@@ -528,6 +528,27 @@ pub(super) fn hash_canonical_ty(
                         None => h.update(&[0]),
                     }
                 }
+                OpaqueKind::AsyncTaskScope(scope) => {
+                    h.update(&[16]);
+                    match scope {
+                        Some(r) => {
+                            h.update(&[1]);
+                            h.update(&r.to_le_bytes());
+                        }
+                        None => h.update(&[0]),
+                    }
+                }
+                OpaqueKind::AsyncTask { region, result } => {
+                    h.update(&[17]);
+                    match region {
+                        Some(r) => {
+                            h.update(&[1]);
+                            h.update(&r.to_le_bytes());
+                        }
+                        None => h.update(&[0]),
+                    }
+                    hash_canonical_ty(types, items, *result, h, next);
+                }
             }
         }
         TyData::ErrorUnion { ok, err } => {
@@ -845,6 +866,18 @@ pub(super) fn format_mono_ty(
                 Some(r) => out.push_str(&format!("Key<r{r}>")),
                 None => out.push_str("Key"),
             },
+            OpaqueKind::AsyncTaskScope(s) => match s {
+                Some(r) => out.push_str(&format!("AsyncTaskScope<r{r}>")),
+                None => out.push_str("AsyncTaskScope"),
+            },
+            OpaqueKind::AsyncTask { region, result } => {
+                match region {
+                    Some(r) => out.push_str(&format!("Task<r{r},")),
+                    None => out.push_str("Task<,"),
+                }
+                format_mono_ty(types, items, *result, out, depth + 1, max_depth);
+                out.push('>');
+            }
         },
         TyData::ErrorUnion { ok, err } => {
             out.push_str("err(");

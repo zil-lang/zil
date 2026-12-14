@@ -113,6 +113,14 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 Some(Stmt::Let { pattern, init })
             }
             ast::StmtKind::Return(value) => {
+                if self.in_select_candidate {
+                    self.error(
+                        diag::LOOP_CONTROL,
+                        span,
+                        "cannot `return` out of a `select` candidate expression (`zil_async.md §7.2`)",
+                    );
+                    return None;
+                }
                 if !self.meta_yield_stack.is_empty() {
                     self.error(
                         diag::LOOP_CONTROL,
@@ -1065,6 +1073,11 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 | ExprKind::If { .. }
                 | ExprKind::Match { .. }
                 | ExprKind::Block(_)
+                | ExprKind::TaskScopeNew
+                | ExprKind::Go { .. }
+                | ExprKind::TaskWait(_)
+                | ExprKind::TaskCancel(_)
+                | ExprKind::Select { .. }
                 | ExprKind::Loop(_)
                 | ExprKind::While { .. }
                 | ExprKind::Break
@@ -1531,7 +1544,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     OpaqueKind::OwnedStore(_) => matches!(single, Some("Store" | "Vec")),
                     OpaqueKind::Mutex(_) => single == Some("Mutex"),
                     OpaqueKind::MutexGuard(_) => single == Some("MutexGuard"),
-                    OpaqueKind::Task { .. } => single == Some("Task"),
+                    OpaqueKind::Task { .. } | OpaqueKind::AsyncTask { .. } => {
+                        single == Some("Task")
+                    }
                     OpaqueKind::Registration(_) => single == Some("Registration"),
                     OpaqueKind::AsyncRegistration(_) => single == Some("AsyncRegistration"),
                     OpaqueKind::ForeignHandle => single == Some("ForeignHandle"),
@@ -1540,6 +1555,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     OpaqueKind::PoolKey(_) => single == Some("Key"),
                     OpaqueKind::Cell(_) => single == Some("Cell"),
                     OpaqueKind::ScopeArena(_)
+                    | OpaqueKind::AsyncTaskScope(_)
                     | OpaqueKind::CVoid
                     | OpaqueKind::ForeignCallback { .. }
                     | OpaqueKind::SyncCell(_) => false,

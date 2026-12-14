@@ -23,6 +23,7 @@ use zil_ir::body::{
 };
 use zil_syntax::ast;
 
+mod async_go;
 mod builtins;
 mod call;
 mod capture;
@@ -31,6 +32,7 @@ mod expr;
 mod finalize;
 mod stmt;
 
+use async_go::TaskScopeFrame;
 use capture::*;
 use chain::*;
 use finalize::*;
@@ -125,6 +127,10 @@ pub struct FnCx<'c, 'a, 'e> {
     local_ptr_scopes: HashMap<LocalId, ResolvedScope>,
     /// One-shot target scope override for `let a: Node@p = ring()` / `return ring()`.
     override_target_scope: Option<ResolvedScope>,
+    /// Stack of active lexical task-scope frames (`zil_async.md §4.1`).
+    task_scope_frames: Vec<TaskScopeFrame>,
+    /// `true` while inferring a `select` candidate expression (forbids `return`/`!`; `zil_async.md §7.2`).
+    in_select_candidate: bool,
 }
 
 struct MetaYieldState {
@@ -171,6 +177,8 @@ pub fn infer_fn<'a>(
         named_block_scopes: Vec::new(),
         local_ptr_scopes: HashMap::new(),
         override_target_scope: None,
+        task_scope_frames: Vec::new(),
+        in_select_candidate: false,
     };
     let mut params = Vec::new();
     for p in &decl.params {
@@ -221,6 +229,7 @@ pub fn infer_fn<'a>(
         }
     };
     cx.scope_frames.push(root_frame);
+    cx.push_default_task_scope(None);
 
     let mut body = match &decl.ast.body {
         ast::FunctionBody::Block(b) => cx.block(b),
@@ -250,6 +259,7 @@ pub fn infer_fn<'a>(
             return None;
         }
     };
+    body = cx.pop_and_wrap_task_scope(body);
     if let Some(root) = cx.scope_frames.pop()
         && let Some(arena_local) = root.lazy_arena_local
     {

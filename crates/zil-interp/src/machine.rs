@@ -290,6 +290,14 @@ fn intrinsic_name(op: IntrinsicOp) -> &'static str {
         IntrinsicOp::VecBorrow { .. } => "intrinsic VecBorrow",
         IntrinsicOp::VecSlice { .. } => "intrinsic VecSlice",
         IntrinsicOp::YieldNow => "intrinsic YieldNow",
+        IntrinsicOp::TaskScopeNew => "intrinsic TaskScopeNew",
+        IntrinsicOp::TaskScopeWait => "intrinsic TaskScopeWait",
+        IntrinsicOp::TaskScopeCancelWait => "intrinsic TaskScopeCancelWait",
+        IntrinsicOp::GoSpawn => "intrinsic GoSpawn",
+        IntrinsicOp::TaskWait => "intrinsic TaskWait",
+        IntrinsicOp::TaskCancel => "intrinsic TaskCancel",
+        IntrinsicOp::SelectRace => "intrinsic SelectRace",
+        IntrinsicOp::AsyncIsCancelled => "intrinsic AsyncIsCancelled",
     }
 }
 

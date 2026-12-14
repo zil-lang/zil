@@ -22,6 +22,8 @@ pub(super) fn ty_is_non_copy(items: &Items, types: &mut crate::ty::Types, ty: Ty
                 | OpaqueKind::Mutex(_)
                 | OpaqueKind::MutexGuard(_)
                 | OpaqueKind::Task { .. }
+                | OpaqueKind::AsyncTaskScope(_)
+                | OpaqueKind::AsyncTask { .. }
                 | OpaqueKind::Registration(_)
                 | OpaqueKind::AsyncRegistration(_)
                 | OpaqueKind::SyncCell(_),
@@ -124,6 +126,11 @@ pub(super) fn capture_place_field(expr: &Expr) -> Option<(u32, Option<u32>)> {
             | ExprKind::PtrAdd { .. }
             | ExprKind::UnsafeBlock(_)
             | ExprKind::SyncBlock(_)
+            | ExprKind::TaskScopeNew
+            | ExprKind::Go { .. }
+            | ExprKind::TaskWait(_)
+            | ExprKind::TaskCancel(_)
+            | ExprKind::Select { .. }
             | ExprKind::SliceBorrow { .. }
             | ExprKind::Deref(_)
             | ExprKind::ScopeDeref { .. }
@@ -207,6 +214,11 @@ pub(super) fn direct_capture_assign_target(expr: &Expr) -> Option<(u32, Option<u
             | ExprKind::PtrAdd { .. }
             | ExprKind::UnsafeBlock(_)
             | ExprKind::SyncBlock(_)
+            | ExprKind::TaskScopeNew
+            | ExprKind::Go { .. }
+            | ExprKind::TaskWait(_)
+            | ExprKind::TaskCancel(_)
+            | ExprKind::Select { .. }
             | ExprKind::SliceBorrow { .. }
             | ExprKind::Deref(_)
             | ExprKind::ScopeDeref { .. }
@@ -279,6 +291,11 @@ pub(super) fn direct_capture_assign_target(expr: &Expr) -> Option<(u32, Option<u
             | ExprKind::PtrAdd { .. }
             | ExprKind::UnsafeBlock(_)
             | ExprKind::SyncBlock(_)
+            | ExprKind::TaskScopeNew
+            | ExprKind::Go { .. }
+            | ExprKind::TaskWait(_)
+            | ExprKind::TaskCancel(_)
+            | ExprKind::Select { .. }
             | ExprKind::SliceBorrow { .. }
             | ExprKind::Deref(_)
             | ExprKind::ScopeDeref { .. }
@@ -347,6 +364,11 @@ pub(super) fn direct_capture_assign_target(expr: &Expr) -> Option<(u32, Option<u
         | ExprKind::PtrAdd { .. }
         | ExprKind::UnsafeBlock(_)
         | ExprKind::SyncBlock(_)
+        | ExprKind::TaskScopeNew
+        | ExprKind::Go { .. }
+        | ExprKind::TaskWait(_)
+        | ExprKind::TaskCancel(_)
+        | ExprKind::Select { .. }
         | ExprKind::SliceBorrow { .. }
         | ExprKind::Deref(_)
         | ExprKind::ScopeDeref { .. }
@@ -527,6 +549,11 @@ pub(super) fn analyze_capture_moves(
             | ExprKind::PtrAdd { .. }
             | ExprKind::UnsafeBlock(_)
             | ExprKind::SyncBlock(_)
+            | ExprKind::TaskScopeNew
+            | ExprKind::Go { .. }
+            | ExprKind::TaskWait(_)
+            | ExprKind::TaskCancel(_)
+            | ExprKind::Select { .. }
             | ExprKind::SliceBorrow { .. }
             | ExprKind::ScopeArenaNew { .. }
             | ExprKind::ScopeArenaReset { .. }
@@ -643,6 +670,15 @@ pub(super) fn analyze_capture_moves(
                 res.escaped_uninit.extend(state.uninit.iter().copied());
                 div
             }
+            ExprKind::TaskWait(inner) | ExprKind::TaskCancel(inner) => {
+                if let ExprKind::Capture(idx) = inner.kind {
+                    res.whole_moved.insert(idx);
+                    state.uninit.insert((idx, None));
+                    false
+                } else {
+                    walk_expr(ctx, inner, state, res, break_uninit)
+                }
+            }
             ExprKind::ErrorInject { value: inner, .. }
             | ExprKind::UnionInject { value: inner }
             | ExprKind::ScopePlace { value: inner, .. }
@@ -732,13 +768,43 @@ pub(super) fn analyze_capture_moves(
                 }
                 false
             }
-            ExprKind::Closure { captures, .. } => {
+            ExprKind::Closure { captures, .. } | ExprKind::Go { captures, .. } => {
                 for c in captures {
                     if walk_expr(ctx, c, state, res, break_uninit.as_deref_mut()) {
                         return true;
                     }
                 }
                 false
+            }
+            ExprKind::Select { arms } => {
+                for arm in arms {
+                    for c in &arm.captures {
+                        if walk_expr(ctx, c, state, res, break_uninit.as_deref_mut()) {
+                            return true;
+                        }
+                    }
+                }
+                let mut merged = BTreeSet::new();
+                let mut any_normal = false;
+                for arm in arms {
+                    let mut arm_state = state.clone();
+                    if !walk_expr(
+                        ctx,
+                        &arm.handler,
+                        &mut arm_state,
+                        res,
+                        break_uninit.as_deref_mut(),
+                    ) {
+                        any_normal = true;
+                        merged.extend(arm_state.uninit);
+                    }
+                }
+                if any_normal {
+                    state.uninit = merged;
+                    false
+                } else {
+                    true
+                }
             }
             ExprKind::Call { args, .. }
             | ExprKind::ForeignCall { args, .. }
@@ -958,6 +1024,7 @@ pub(super) fn analyze_capture_moves(
             | ExprKind::ClosureFnRef(_)
             | ExprKind::ScopeArenaNew { .. }
             | ExprKind::ScopeArenaReset { .. }
+            | ExprKind::TaskScopeNew
             | ExprKind::PoolNew
             | ExprKind::CtEval(_) => false,
         }

@@ -767,7 +767,9 @@ impl<'a> FnEmitter<'a> {
                             | OpaqueTy::Pool { .. }
                             | OpaqueTy::Vec { .. }
                             | OpaqueTy::PoolKey { .. }
-                            | OpaqueTy::Cell { .. },
+                            | OpaqueTy::Cell { .. }
+                            | OpaqueTy::AsyncTaskScope { .. }
+                            | OpaqueTy::AsyncTask { .. },
                         ),
                     )
                     | None => {}
@@ -1097,6 +1099,24 @@ impl<'a> FnEmitter<'a> {
             }
             TyKind::Opaque(OpaqueTy::Cell { inner }) => {
                 self.emit_cleanup_ptr(ptr, inner, abandon_mode)
+            }
+            TyKind::Opaque(OpaqueTy::AsyncTaskScope { .. }) => {
+                let handle = self.fresh();
+                let _ = writeln!(self.out, "  {handle} = load ptr, ptr {ptr}");
+                let _ = writeln!(
+                    self.out,
+                    "  call void @__zil_async_scope_drop(ptr {handle})"
+                );
+                Ok(())
+            }
+            TyKind::Opaque(OpaqueTy::AsyncTask { .. }) => {
+                let handle = self.fresh();
+                let _ = writeln!(self.out, "  {handle} = load ptr, ptr {ptr}");
+                let _ = writeln!(
+                    self.out,
+                    "  call void @__zil_async_task_drop_handle(ptr {handle})"
+                );
+                Ok(())
             }
             TyKind::OwnedDyn { .. } => {
                 self.emit_owned_dyn_drop(ptr);
@@ -1757,7 +1777,7 @@ impl<'a> FnEmitter<'a> {
                 target,
                 cancel,
             } => {
-                if self.try_emit_stackless_call(callee, args, dest, *target)? {
+                if self.try_emit_stackless_call(callee, args, dest, *target, *cancel)? {
                     return Ok(());
                 }
                 let (d_ptr, d_ty) = self.emit_place_ptr(dest)?;
@@ -2022,7 +2042,7 @@ impl<'a> FnEmitter<'a> {
             Terminator::Trap(TrapKind::Cancel) => {
                 if self.is_stackless_frame {
                     self.out.push_str("  store i32 -1, ptr %__st_ptr\n");
-                    self.out.push_str("  ret i32 0\n");
+                    self.out.push_str("  ret i32 2\n");
                     return Ok(());
                 }
                 self.out

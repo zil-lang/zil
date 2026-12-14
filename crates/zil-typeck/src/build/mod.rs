@@ -174,8 +174,13 @@ fn max_region_param_count(tys: &zil_ir::body::TyTable, params: &[TyId], result: 
             TyKind::Opaque(OpaqueTy::Pool { element }) => {
                 walk_ty(tys, *element, visited, out);
             }
-            TyKind::Opaque(OpaqueTy::PoolKey { region }) => {
+            TyKind::Opaque(OpaqueTy::PoolKey { region })
+            | TyKind::Opaque(OpaqueTy::AsyncTaskScope { region }) => {
                 walk_region(*region, out);
+            }
+            TyKind::Opaque(OpaqueTy::AsyncTask { region, result }) => {
+                walk_region(*region, out);
+                walk_ty(tys, *result, visited, out);
             }
             TyKind::Unit
             | TyKind::Bool
@@ -209,6 +214,7 @@ pub struct Mono<'c, 'a, 'e> {
     queue: VecDeque<(FnRef, Vec<Ty>, Vec<ScopeAddr>, FnId)>,
     adts: HashMap<(AdtRef, Vec<u32>, Vec<ScopeAddr>), AdtId>,
     unions: HashMap<Vec<TyId>, AdtId>,
+    select_outcomes: HashMap<Vec<TyId>, AdtId>,
     dyns: HashMap<DynKey, DynId>,
     closures: HashMap<(FnRef, Vec<Ty>, ClosureRef), ClosureId>,
     closure_queue: VecDeque<(FnRef, Vec<Ty>, ClosureRef, ClosureId)>,
@@ -264,6 +270,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             queue: VecDeque::new(),
             adts: HashMap::new(),
             unions: HashMap::new(),
+            select_outcomes: HashMap::new(),
             dyns: HashMap::new(),
             closures: HashMap::new(),
             closure_queue: VecDeque::new(),
@@ -315,6 +322,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             queue: VecDeque::new(),
             adts: parts.adts,
             unions: HashMap::new(),
+            select_outcomes: HashMap::new(),
             dyns: HashMap::new(),
             closures: HashMap::new(),
             closure_queue: VecDeque::new(),
@@ -450,6 +458,22 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 });
                 params.push(ref_ty);
             }
+        }
+        // Append hidden `&mut AsyncTaskScope` references for cross-function `go@s` parameters.
+        let task_scope_params = decl.task_scope_params.clone();
+        for r_idx in task_scope_params {
+            let scope_ty = self
+                .module
+                .tys
+                .intern(TyKind::Opaque(OpaqueTy::AsyncTaskScope {
+                    region: Region::Param(r_idx),
+                }));
+            let ref_ty = self.module.tys.intern(TyKind::Ref {
+                region: Region::Param(r_idx),
+                mutability: Mutability::Exclusive,
+                pointee: scope_ty,
+            });
+            params.push(ref_ty);
         }
         let role = match decl.role {
             FnRoleSpec::Normal => {
@@ -926,6 +950,40 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
         Some((id, lowered))
     }
 
+    /// Synthesizes or reuses an internal N-variant enum `SelectOutcome` for `SelectRace`.
+    fn select_outcome_adt(&mut self, arm_tys: &[TyId]) -> AdtId {
+        let key = arm_tys.to_vec();
+        if let Some(&id) = self.select_outcomes.get(&key) {
+            return id;
+        }
+        let variants = arm_tys
+            .iter()
+            .enumerate()
+            .map(|(i, &ty)| VariantDef {
+                name: format!("Arm{i}"),
+                fields: vec![FieldDef {
+                    name: "0".to_string(),
+                    ty,
+                }],
+            })
+            .collect();
+        let name = format!("__SelectOutcome${}", self.select_outcomes.len());
+        let id = self.module.tys.add_adt(AdtDef {
+            name,
+            kind: AdtKind::Enum,
+            type_params: 0,
+            region_params: 0,
+            variants,
+            user_drop: false,
+            is_linear: false,
+            not_send: false,
+            not_share: false,
+            scope_addr: None,
+        });
+        self.select_outcomes.insert(key, id);
+        id
+    }
+
     fn args_id(&mut self, args: &[Ty], span: Span) -> Option<ArgsId> {
         self.args_id_with_regions(args, &[], span)
     }
@@ -1268,6 +1326,17 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             TyData::Opaque(OpaqueKind::PoolKey(scope)) => TyKind::Opaque(OpaqueTy::PoolKey {
                 region: scope.map(Region::Param).unwrap_or(Region::Static),
             }),
+            TyData::Opaque(OpaqueKind::AsyncTaskScope(scope)) => {
+                TyKind::Opaque(OpaqueTy::AsyncTaskScope {
+                    region: scope.map(Region::Param).unwrap_or(Region::Static),
+                })
+            }
+            TyData::Opaque(OpaqueKind::AsyncTask { region, result }) => {
+                TyKind::Opaque(OpaqueTy::AsyncTask {
+                    region: region.map(Region::Param).unwrap_or(Region::Static),
+                    result: self.lower_ty(result, span)?,
+                })
+            }
             TyData::Union(members) => {
                 let (adt, _) = self.union_adt(&members, span)?;
                 let args = self.args_id(&[], span)?;
@@ -1440,9 +1509,15 @@ enum FrameCleanup {
         args: Vec<Ty>,
         scope_addrs: Vec<ScopeAddrSpec>,
     },
+    /// Drops and ends storage for the frame's `AsyncTaskScope` AFTER its tasks have completed
+    /// and all other locals of the frame have been dropped.
+    TaskScopeDrop(Local),
 }
 
 struct Frame {
+    /// Optional structured-concurrency task scope owned by this lexical frame (`zil_async.md §5.1`).
+    /// Waited (or cancelled+waited on failure/cancel exit) BEFORE dropping any locals in this frame.
+    task_scope: Option<Local>,
     /// User bindings and `defer` blocks declared in this lexical scope, in declaration order.
     cleanups: Vec<FrameCleanup>,
     /// Compiler temporaries needing cleanup created in this scope (no StorageLive/Dead).
@@ -1469,6 +1544,7 @@ struct Builder<'m, 'c, 'a, 'e> {
     subst: Vec<Ty>,
     scope_addrs: Vec<ScopeAddr>,
     param_scope_arenas: HashMap<u32, Local>,
+    param_task_scopes: HashMap<u32, Local>,
     locals: Vec<LocalDecl>,
     blocks: Vec<Block>,
     cur: BlockId,

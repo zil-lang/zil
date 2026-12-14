@@ -66,6 +66,16 @@ impl Finalizer<'_, '_> {
                 self.check_adt_linear_args(ok, span, depth + 1);
                 self.check_adt_linear_args(err, span, depth + 1);
             }
+            TyData::Opaque(OpaqueKind::AsyncTask { result, .. }) => {
+                if self.items.is_linear(result, self.generics, self.types) {
+                    self.diags.push(diag::error(
+                        diag::TYPE_ARGUMENT,
+                        span,
+                        "`Task<@s, T>` cannot carry a `Linear` result type (`zil_async.md §4.3`)",
+                    ));
+                }
+                self.check_adt_linear_args(result, span, depth + 1);
+            }
             TyData::Opaque(
                 OpaqueKind::OwnedStore(e)
                 | OpaqueKind::Pool(e)
@@ -781,6 +791,8 @@ impl Finalizer<'_, '_> {
             | ExprKind::PtrCast { operand: inner }
             | ExprKind::UnsafeBlock(inner)
             | ExprKind::SyncBlock(inner)
+            | ExprKind::TaskWait(inner)
+            | ExprKind::TaskCancel(inner)
             | ExprKind::Len(inner)
             | ExprKind::Give(inner)
             | ExprKind::Describe(inner)
@@ -840,6 +852,7 @@ impl Finalizer<'_, '_> {
                 type_args,
                 scope_addrs,
                 scope_args: _,
+                task_scope_args: _,
                 args,
             } => {
                 for a in type_args.iter_mut() {
@@ -856,9 +869,18 @@ impl Finalizer<'_, '_> {
                 self.expr(callee);
                 args.iter_mut().for_each(|a| self.expr(a));
             }
-            ExprKind::Closure { captures, .. } => {
+            ExprKind::Closure { captures, .. } | ExprKind::Go { captures, .. } => {
                 captures.iter_mut().for_each(|c| self.expr(c));
             }
+            ExprKind::Select { arms } => {
+                for arm in arms.iter_mut() {
+                    arm.captures.iter_mut().for_each(|c| self.expr(c));
+                    arm.cand_ty = self.zonk(arm.cand_ty, arm.span);
+                    self.pat(&mut arm.pat);
+                    self.expr(&mut arm.handler);
+                }
+            }
+            ExprKind::TaskScopeNew => {}
             ExprKind::ClosureCall { closure, args, .. } => {
                 self.expr(closure);
                 args.iter_mut().for_each(|a| self.expr(a));
@@ -1007,9 +1029,14 @@ impl Finalizer<'_, '_> {
 pub(super) fn expr_contains_suspend(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Intrinsic {
-            op: IntrinsicOp::TaskYield,
+            op: IntrinsicOp::TaskYield | IntrinsicOp::YieldNow,
             ..
-        } => true,
+        }
+        | ExprKind::TaskScopeNew
+        | ExprKind::TaskWait(_)
+        | ExprKind::TaskCancel(_)
+        | ExprKind::Select { .. } => true,
+        ExprKind::Go { captures, .. } => captures.iter().any(expr_contains_suspend),
         ExprKind::Lit(_)
         | ExprKind::ConstGeneric(_)
         | ExprKind::StaticUtf(_)
@@ -1187,6 +1214,11 @@ pub(super) fn unwrap_local_ref(e: &Expr) -> Option<LocalId> {
         | ExprKind::PtrAdd { .. }
         | ExprKind::UnsafeBlock(_)
         | ExprKind::SyncBlock(_)
+        | ExprKind::TaskScopeNew
+        | ExprKind::Go { .. }
+        | ExprKind::TaskWait(_)
+        | ExprKind::TaskCancel(_)
+        | ExprKind::Select { .. }
         | ExprKind::SliceBorrow { .. }
         | ExprKind::Len(_)
         | ExprKind::Describe(_)
@@ -1271,6 +1303,11 @@ pub(super) fn unwrap_local_or_borrow_ref(e: &Expr) -> Option<LocalId> {
         | ExprKind::PtrAdd { .. }
         | ExprKind::UnsafeBlock(_)
         | ExprKind::SyncBlock(_)
+        | ExprKind::TaskScopeNew
+        | ExprKind::Go { .. }
+        | ExprKind::TaskWait(_)
+        | ExprKind::TaskCancel(_)
+        | ExprKind::Select { .. }
         | ExprKind::SliceBorrow { .. }
         | ExprKind::Len(_)
         | ExprKind::Describe(_)
@@ -1347,10 +1384,15 @@ pub(super) fn expr_any(e: &Expr, pred: &mut impl FnMut(&Expr) -> bool) -> bool {
         | ExprKind::ClosureFnRef(_)
         | ExprKind::ScopeArenaNew { .. }
         | ExprKind::ScopeArenaReset { .. }
+        | ExprKind::TaskScopeNew
         | ExprKind::PoolNew
         | ExprKind::Break
         | ExprKind::Continue
         | ExprKind::Trap => false,
+        ExprKind::Go { captures, .. } => captures.iter().any(|c| expr_any(c, pred)),
+        ExprKind::Select { arms } => arms
+            .iter()
+            .any(|a| a.captures.iter().any(|c| expr_any(c, pred)) || expr_any(&a.handler, pred)),
         ExprKind::Field { base, .. }
         | ExprKind::TupleField { base, .. }
         | ExprKind::Deref(base)
@@ -1368,6 +1410,8 @@ pub(super) fn expr_any(e: &Expr, pred: &mut impl FnMut(&Expr) -> bool) -> bool {
         | ExprKind::PtrCast { operand: base }
         | ExprKind::UnsafeBlock(base)
         | ExprKind::SyncBlock(base)
+        | ExprKind::TaskWait(base)
+        | ExprKind::TaskCancel(base)
         | ExprKind::Describe(base)
         | ExprKind::Unary { operand: base, .. }
         | ExprKind::Convert { operand: base }
@@ -1576,6 +1620,11 @@ pub(super) fn propagate_tainted_locals(
                 walk(cond, tainted, may_suspend);
                 walk(body, tainted, may_suspend);
             }
+            ExprKind::Select { arms } => {
+                for arm in arms {
+                    walk(&arm.handler, tainted, may_suspend);
+                }
+            }
             ExprKind::Lit(_)
             | ExprKind::ConstGeneric(_)
             | ExprKind::StaticUtf(_)
@@ -1588,6 +1637,10 @@ pub(super) fn propagate_tainted_locals(
             | ExprKind::ScopeDeref { .. }
             | ExprKind::ScopeArenaNew { .. }
             | ExprKind::ScopeArenaReset { .. }
+            | ExprKind::TaskScopeNew
+            | ExprKind::Go { .. }
+            | ExprKind::TaskWait(_)
+            | ExprKind::TaskCancel(_)
             | ExprKind::ScopePlace { .. }
             | ExprKind::ScopeTryPlace { .. }
             | ExprKind::PoolNew
@@ -1698,6 +1751,11 @@ pub(super) fn local_is_called(e: &Expr, target: LocalId) -> bool {
         | ExprKind::PtrAdd { .. }
         | ExprKind::UnsafeBlock(_)
         | ExprKind::SyncBlock(_)
+        | ExprKind::TaskScopeNew
+        | ExprKind::Go { .. }
+        | ExprKind::TaskWait(_)
+        | ExprKind::TaskCancel(_)
+        | ExprKind::Select { .. }
         | ExprKind::SliceBorrow { .. }
         | ExprKind::Len(_)
         | ExprKind::Describe(_)
@@ -1769,6 +1827,11 @@ pub(super) fn unwrap_capture_ref(e: &Expr) -> Option<u32> {
         | ExprKind::PtrAdd { .. }
         | ExprKind::UnsafeBlock(_)
         | ExprKind::SyncBlock(_)
+        | ExprKind::TaskScopeNew
+        | ExprKind::Go { .. }
+        | ExprKind::TaskWait(_)
+        | ExprKind::TaskCancel(_)
+        | ExprKind::Select { .. }
         | ExprKind::SliceBorrow { .. }
         | ExprKind::Len(_)
         | ExprKind::Describe(_)
@@ -1855,11 +1918,20 @@ pub(super) fn expr_declares_local(e: &Expr, target: LocalId) -> bool {
                         || expr_declares_local(&a.body, target)
                 })
         }
+        ExprKind::Select { arms } => arms.iter().any(|a| {
+            a.captures.iter().any(|c| expr_declares_local(c, target))
+                || pat_binds_local(&a.pat, target)
+                || expr_declares_local(&a.handler, target)
+        }),
+        ExprKind::Go { captures, .. } => captures.iter().any(|c| expr_declares_local(c, target)),
+        ExprKind::TaskScopeNew => false,
         ExprKind::Loop(inner)
         | ExprKind::ScopeMerge { body: inner, .. }
         | ExprKind::ForClose { body: inner, .. }
         | ExprKind::UnsafeBlock(inner)
         | ExprKind::SyncBlock(inner)
+        | ExprKind::TaskWait(inner)
+        | ExprKind::TaskCancel(inner)
         | ExprKind::CtEval(inner)
         | ExprKind::Try(inner)
         | ExprKind::Give(inner)
@@ -2123,11 +2195,34 @@ pub(super) fn value_is_consumed(
                             .iter()
                             .all(|a| walk(&a.body, &mut aliases.clone(), root_local, root_cap)))
             }
+            ExprKind::Select { arms } => {
+                if let Some(l) = root_local
+                    && let Some(arm) = arms
+                        .iter()
+                        .find(|a| pat_binds_local(&a.pat, l) || expr_declares_local(&a.handler, l))
+                {
+                    return walk(&arm.handler, &mut aliases.clone(), root_local, root_cap);
+                }
+                arms.iter().any(|a| {
+                    a.captures
+                        .iter()
+                        .any(|c| walk(c, aliases, root_local, root_cap))
+                }) || (!arms.is_empty()
+                    && arms
+                        .iter()
+                        .all(|a| walk(&a.handler, &mut aliases.clone(), root_local, root_cap)))
+            }
+            ExprKind::Go { captures, .. } => captures
+                .iter()
+                .any(|c| walk(c, aliases, root_local, root_cap)),
+            ExprKind::TaskScopeNew => false,
             ExprKind::Loop(inner)
             | ExprKind::ScopeMerge { body: inner, .. }
             | ExprKind::ForClose { body: inner, .. }
             | ExprKind::UnsafeBlock(inner)
             | ExprKind::SyncBlock(inner)
+            | ExprKind::TaskWait(inner)
+            | ExprKind::TaskCancel(inner)
             | ExprKind::CtEval(inner)
             | ExprKind::Try(inner)
             | ExprKind::Give(inner)
@@ -2254,6 +2349,13 @@ pub(super) fn expr_suspends(
                     .iter()
                     .any(|a| expr_suspends(a, items, types, fn_susp, cl_susp))
         }
+        ExprKind::TaskScopeNew
+        | ExprKind::TaskWait(_)
+        | ExprKind::TaskCancel(_)
+        | ExprKind::Select { .. } => true,
+        ExprKind::Go { captures, .. } => captures
+            .iter()
+            .any(|c| expr_suspends(c, items, types, fn_susp, cl_susp)),
         ExprKind::Call { callee, args, .. } => {
             fn_susp.get(callee.0 as usize).copied().unwrap_or(false)
                 || args
@@ -2583,13 +2685,24 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
                     check_defer_expr(a, items, types, fn_susp, cl_susp, diags);
                 }
             }
+            ExprKind::TaskScopeNew
+            | ExprKind::TaskWait(_)
+            | ExprKind::TaskCancel(_)
+            | ExprKind::Select { .. } => {
+                diags.push(diag::error(
+                    diag::LOOP_CONTROL,
+                    e.span,
+                    "cannot suspend inside a `defer` block (`zil_async.md §3.2`)",
+                ));
+            }
             ExprKind::Intrinsic { args, .. }
             | ExprKind::ForeignCall { args, .. }
             | ExprKind::ManagedCreate { fields: args, .. }
             | ExprKind::Adt { fields: args, .. }
             | ExprKind::Tuple(args)
             | ExprKind::Array(args)
-            | ExprKind::Closure { captures: args, .. } => {
+            | ExprKind::Closure { captures: args, .. }
+            | ExprKind::Go { captures: args, .. } => {
                 for a in args {
                     check_defer_expr(a, items, types, fn_susp, cl_susp, diags);
                 }
@@ -2762,6 +2875,11 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
                 walk_for_defers(cond, items, types, fn_susp, cl_susp, diags);
                 walk_for_defers(body, items, types, fn_susp, cl_susp, diags);
             }
+            ExprKind::Select { arms } => {
+                for arm in arms {
+                    walk_for_defers(&arm.handler, items, types, fn_susp, cl_susp, diags);
+                }
+            }
             ExprKind::Lit(_)
             | ExprKind::ConstGeneric(_)
             | ExprKind::StaticUtf(_)
@@ -2774,6 +2892,10 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
             | ExprKind::ScopeDeref { .. }
             | ExprKind::ScopeArenaNew { .. }
             | ExprKind::ScopeArenaReset { .. }
+            | ExprKind::TaskScopeNew
+            | ExprKind::Go { .. }
+            | ExprKind::TaskWait(_)
+            | ExprKind::TaskCancel(_)
             | ExprKind::ScopePlace { .. }
             | ExprKind::ScopeTryPlace { .. }
             | ExprKind::PoolNew

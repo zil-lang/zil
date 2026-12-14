@@ -86,6 +86,18 @@ pub fn compute_stackless_suspend_summary(module: &Module) -> Vec<bool> {
     compute_stackless_suspend_summary_inner(module, &closure_to_fn)
 }
 
+fn is_stackless_suspend_intrinsic(op: IntrinsicOp) -> bool {
+    matches!(
+        op,
+        IntrinsicOp::YieldNow
+            | IntrinsicOp::TaskScopeWait
+            | IntrinsicOp::TaskScopeCancelWait
+            | IntrinsicOp::TaskWait
+            | IntrinsicOp::TaskCancel
+            | IntrinsicOp::SelectRace
+    )
+}
+
 fn compute_stackless_suspend_summary_inner(
     module: &Module,
     closure_to_fn: &HashMap<ClosureId, FnId>,
@@ -103,7 +115,7 @@ fn compute_stackless_suspend_summary_inner(
             for block in &func.body.blocks {
                 if let Terminator::Call { callee, .. } = &block.terminator {
                     match callee {
-                        Callee::Intrinsic(IntrinsicOp::YieldNow) => {
+                        Callee::Intrinsic(op) if is_stackless_suspend_intrinsic(*op) => {
                             found = true;
                             break;
                         }
@@ -212,7 +224,7 @@ fn callee_stackless_suspends(
     closure_to_fn: &HashMap<ClosureId, FnId>,
 ) -> bool {
     match callee {
-        Callee::Intrinsic(IntrinsicOp::YieldNow) => true,
+        Callee::Intrinsic(op) if is_stackless_suspend_intrinsic(*op) => true,
         Callee::Direct(target) => stackless_suspends
             .get(target.index())
             .copied()
@@ -594,6 +606,294 @@ pub fn verify_stackless_async_contracts(
                     Some(existing) => {
                         let mut grew = false;
                         for (e, &n_val) in existing.iter_mut().zip(&edge_state) {
+                            if n_val && !*e {
+                                *e = true;
+                                grew = true;
+                            }
+                        }
+                        if grew {
+                            worklist.push(ti);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Verify structured task-scope invariants (`zil_async.md §3.3, §4.2, §5.1`):
+    //    (a) `GoSpawn` cannot capture or transfer a `SyncOnly` value (`§3.3`).
+    //    (b) Every local `AsyncTaskScope` that has spawned a task MUST be waited via
+    //        `TaskScopeWait` / `TaskScopeCancelWait` before `Drop`, `StorageDead`, or `Return` (`§5.1`).
+    //    (c) External-scope `go@s` (targeting a `&mut AsyncTaskScope` param) may register at most
+    //        one task per path, and its handle must be directly returned (`§4.2, §12`).
+    for (fi, func) in module.functions.iter().enumerate() {
+        let fid = FnId::from_index(fi);
+        let body = &func.body;
+        if body.blocks.is_empty() {
+            continue;
+        }
+        let cx = BodyPlaceCx {
+            body,
+            tys: &module.tys,
+        };
+        let mut has_task_scope_ops = false;
+        let mut task_scope_locals: Vec<bool> = vec![false; body.locals.len()];
+        let mut ext_task_scope_params: Vec<bool> = vec![false; body.locals.len()];
+        for (li, decl) in body.locals.iter().enumerate() {
+            match module.tys.get(decl.ty) {
+                Some(TyKind::Opaque(OpaqueTy::AsyncTaskScope { .. })) => {
+                    task_scope_locals[li] = true;
+                    has_task_scope_ops = true;
+                }
+                Some(TyKind::Ref { pointee, .. })
+                    if li < body.param_count as usize
+                        && matches!(
+                            module.tys.get(*pointee),
+                            Some(TyKind::Opaque(OpaqueTy::AsyncTaskScope { .. }))
+                        ) =>
+                {
+                    ext_task_scope_params[li] = true;
+                    has_task_scope_ops = true;
+                }
+                _ => {}
+            }
+        }
+        for block in &body.blocks {
+            if let Terminator::Call {
+                callee: Callee::Intrinsic(IntrinsicOp::GoSpawn),
+                args,
+                ..
+            } = &block.terminator
+            {
+                has_task_scope_ops = true;
+                if let Some(Operand::Copy(p) | Operand::Move(p)) = args.get(1)
+                    && let Ok(pt) = type_place(p, &cx)
+                    && ty_contains_sync_only(module, pt.ty())
+                {
+                    return Err((
+                        fid,
+                        "cannot capture or transfer `SyncOnly` value into a spawned task",
+                    ));
+                }
+            }
+        }
+        if !has_task_scope_ops {
+            continue;
+        }
+
+        // Map temporary `&mut AsyncTaskScope` ref locals back to the scope local they borrow.
+        let mut ref_to_scope: HashMap<Local, Local> = HashMap::new();
+        for block in &body.blocks {
+            for inst in &block.instructions {
+                if let InstructionKind::Assign {
+                    dest,
+                    value: zil_ir::body::Rvalue::Ref { place, .. },
+                } = &inst.kind
+                    && let Some(dl) = dest.as_local()
+                    && let PlaceRoot::Local(src_l) = place.root
+                    && (task_scope_locals
+                        .get(src_l.index())
+                        .copied()
+                        .unwrap_or(false)
+                        || ext_task_scope_params
+                            .get(src_l.index())
+                            .copied()
+                            .unwrap_or(false))
+                {
+                    ref_to_scope.insert(dl, src_l);
+                }
+            }
+        }
+
+        let resolve_ts_arg = |arg: &Operand| -> Option<Local> {
+            let p = match arg {
+                Operand::Copy(p) | Operand::Move(p) => p,
+                Operand::Const(_) | Operand::Pooled(_) => return None,
+            };
+            let l = p.as_local()?;
+            if let Some(&target) = ref_to_scope.get(&l) {
+                return Some(target);
+            }
+            if task_scope_locals.get(l.index()).copied().unwrap_or(false)
+                || ext_task_scope_params
+                    .get(l.index())
+                    .copied()
+                    .unwrap_or(false)
+            {
+                return Some(l);
+            }
+            None
+        };
+
+        // Forward dataflow:
+        // - `dirty_local_scopes[l]`: local `AsyncTaskScope` `l` may have unwaited tasks.
+        // - `ext_spawn_count`: 0, 1, or 2 (capped) tasks registered on an external scope param.
+        // - `ext_handle_dropped`: an external-scope task handle was dropped instead of returned.
+        let num_locals = body.locals.len();
+        #[derive(Clone, PartialEq, Eq)]
+        struct ScopeFlowState {
+            dirty_local_scopes: Vec<bool>,
+            ext_spawn_count: u8,
+            ext_handle_locals: Vec<bool>,
+        }
+        let mut in_states: Vec<Option<ScopeFlowState>> = vec![None; body.blocks.len()];
+        in_states[0] = Some(ScopeFlowState {
+            dirty_local_scopes: vec![false; num_locals],
+            ext_spawn_count: 0,
+            ext_handle_locals: vec![false; num_locals],
+        });
+        let mut worklist = vec![0usize];
+        while let Some(bi) = worklist.pop() {
+            let mut st = in_states[bi].clone().unwrap();
+            let block = &body.blocks[bi];
+            for inst in &block.instructions {
+                match &inst.kind {
+                    InstructionKind::Drop { place } => {
+                        if let Some(l) = place.as_local()
+                            && l.index() < num_locals
+                        {
+                            if st.dirty_local_scopes[l.index()] {
+                                return Err((
+                                    fid,
+                                    "AsyncTaskScope dropped with unwaited child tasks (`zil_async.md §5.1`)",
+                                ));
+                            }
+                            if st.ext_handle_locals[l.index()] {
+                                return Err((
+                                    fid,
+                                    "external-scope task spawned with `go@s` cannot be dropped; it must be returned (`zil_async.md §4.2, §12`)",
+                                ));
+                            }
+                        }
+                    }
+                    InstructionKind::StorageDead(l) => {
+                        if l.index() < num_locals && st.dirty_local_scopes[l.index()] {
+                            return Err((
+                                fid,
+                                "AsyncTaskScope storage ended with unwaited child tasks (`zil_async.md §5.1`)",
+                            ));
+                        }
+                    }
+                    InstructionKind::Assign { dest, value } => {
+                        if let Some(dl) = dest.as_local()
+                            && dl.index() < num_locals
+                        {
+                            let moved_ext = if let zil_ir::body::Rvalue::Use(
+                                Operand::Move(p) | Operand::Copy(p),
+                            ) = value
+                            {
+                                p.as_local().is_some_and(|sl| {
+                                    sl.index() < num_locals && st.ext_handle_locals[sl.index()]
+                                })
+                            } else {
+                                false
+                            };
+                            if let zil_ir::body::Rvalue::Use(Operand::Move(p)) = value
+                                && let Some(sl) = p.as_local()
+                                && sl.index() < num_locals
+                            {
+                                st.ext_handle_locals[sl.index()] = false;
+                            }
+                            st.ext_handle_locals[dl.index()] = moved_ext;
+                        }
+                    }
+                    InstructionKind::Abandon { .. }
+                    | InstructionKind::Replace { .. }
+                    | InstructionKind::Swap { .. }
+                    | InstructionKind::StorageLive(_)
+                    | InstructionKind::ScopeEnter(_)
+                    | InstructionKind::ScopeExit { .. }
+                    | InstructionKind::UnsafeEnter
+                    | InstructionKind::UnsafeExit
+                    | InstructionKind::SyncEnter
+                    | InstructionKind::SyncExit
+                    | InstructionKind::RegisterDefer { .. } => {}
+                }
+            }
+            match &block.terminator {
+                Terminator::Return { .. } => {
+                    if st.dirty_local_scopes.iter().any(|&d| d) {
+                        return Err((
+                            fid,
+                            "function returned with unwaited child tasks in AsyncTaskScope (`zil_async.md §5.1`)",
+                        ));
+                    }
+                }
+                Terminator::Call {
+                    callee: Callee::Intrinsic(IntrinsicOp::GoSpawn),
+                    args,
+                    dest,
+                    ..
+                } => {
+                    if let Some(ts_l) = args.first().and_then(resolve_ts_arg) {
+                        if task_scope_locals[ts_l.index()] {
+                            st.dirty_local_scopes[ts_l.index()] = true;
+                        } else if ext_task_scope_params[ts_l.index()] {
+                            if st.ext_spawn_count >= 1 {
+                                return Err((
+                                    fid,
+                                    "cannot register multiple tasks onto an external scope parameter (`zil_async.md §4.2, §12`)",
+                                ));
+                            }
+                            st.ext_spawn_count = st.ext_spawn_count.saturating_add(1);
+                            if let Some(dl) = dest.as_local()
+                                && dl.index() < num_locals
+                            {
+                                st.ext_handle_locals[dl.index()] = true;
+                            }
+                        }
+                    }
+                }
+                Terminator::Call {
+                    callee:
+                        Callee::Intrinsic(IntrinsicOp::TaskScopeWait | IntrinsicOp::TaskScopeCancelWait),
+                    args,
+                    ..
+                } => {
+                    if let Some(ts_l) = args.first().and_then(resolve_ts_arg)
+                        && task_scope_locals[ts_l.index()]
+                    {
+                        st.dirty_local_scopes[ts_l.index()] = false;
+                    }
+                }
+                Terminator::Call { .. }
+                | Terminator::Goto { .. }
+                | Terminator::Switch { .. }
+                | Terminator::Assert { .. }
+                | Terminator::Unreachable
+                | Terminator::Trap(_) => {}
+            }
+            for (_, target) in block.terminator.edges() {
+                let ti = target.index();
+                if ti >= body.blocks.len() {
+                    continue;
+                }
+                match &mut in_states[ti] {
+                    None => {
+                        in_states[ti] = Some(st.clone());
+                        worklist.push(ti);
+                    }
+                    Some(existing) => {
+                        let mut grew = false;
+                        for (e, &n_val) in existing
+                            .dirty_local_scopes
+                            .iter_mut()
+                            .zip(&st.dirty_local_scopes)
+                        {
+                            if n_val && !*e {
+                                *e = true;
+                                grew = true;
+                            }
+                        }
+                        if st.ext_spawn_count > existing.ext_spawn_count {
+                            existing.ext_spawn_count = st.ext_spawn_count;
+                            grew = true;
+                        }
+                        for (e, &n_val) in existing
+                            .ext_handle_locals
+                            .iter_mut()
+                            .zip(&st.ext_handle_locals)
+                        {
                             if n_val && !*e {
                                 *e = true;
                                 grew = true;

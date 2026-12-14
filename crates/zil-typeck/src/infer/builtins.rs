@@ -168,6 +168,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         | OpaqueKind::Mutex(_)
                         | OpaqueKind::MutexGuard(_)
                         | OpaqueKind::Task { .. }
+                        | OpaqueKind::AsyncTaskScope(_)
+                        | OpaqueKind::AsyncTask { .. }
                         | OpaqueKind::Registration(_)
                         | OpaqueKind::AsyncRegistration(_)
                         | OpaqueKind::SyncCell(_) => None,
@@ -1023,6 +1025,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             "task_valid" => IntrinsicOp::TaskValid,
             "task_yield" => IntrinsicOp::TaskYield,
             "yield_now" => IntrinsicOp::YieldNow,
+            "is_cancelled" => IntrinsicOp::AsyncIsCancelled,
             "task_poll" => IntrinsicOp::TaskPoll,
             "task_request_cancel" => IntrinsicOp::TaskRequestCancel,
             "task_poll_close" => IntrinsicOp::TaskPollClose,
@@ -1379,6 +1382,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 }
                 (Vec::new(), unit_ty)
             }
+            IntrinsicOp::AsyncIsCancelled => (Vec::new(), self.types.bool()),
             IntrinsicOp::TaskPoll => {
                 let res = self.types.fresh(VarKind::General);
                 let inner = self.types.intern(TyData::Opaque(OpaqueKind::Task {
@@ -1568,7 +1572,14 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | IntrinsicOp::VecPop
             | IntrinsicOp::VecTruncate
             | IntrinsicOp::VecBorrow { .. }
-            | IntrinsicOp::VecSlice { .. } => return None,
+            | IntrinsicOp::VecSlice { .. }
+            | IntrinsicOp::TaskScopeNew
+            | IntrinsicOp::TaskScopeWait
+            | IntrinsicOp::TaskScopeCancelWait
+            | IntrinsicOp::GoSpawn
+            | IntrinsicOp::TaskWait
+            | IntrinsicOp::TaskCancel
+            | IntrinsicOp::SelectRace => return None,
             IntrinsicOp::SyncLoad
             | IntrinsicOp::SyncStore
             | IntrinsicOp::SyncFetchAdd
@@ -2301,6 +2312,12 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             }
             self.types.subst_regions(ty, &region_map)
         };
+        let task_scope_params = self.items.func(f).task_scope_params.clone();
+        let mut task_scope_args = Vec::new();
+        for ru in task_scope_params {
+            let target = self.ensure_default_task_scope(span);
+            task_scope_args.push((ru, target));
+        }
         let ty = self.normalize(ty);
         Expr {
             kind: ExprKind::Call {
@@ -2308,6 +2325,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 type_args,
                 scope_addrs,
                 scope_args,
+                task_scope_args,
                 args,
             },
             ty,

@@ -34,6 +34,7 @@ pub fn prepare_verified_body_units<'a>(
         header.push_str("declare ptr @CreateFiberEx(i64, i64, i32, ptr, ptr)\n");
         header.push_str("declare void @SwitchToFiber(ptr)\n");
         header.push_str("declare void @DeleteFiber(ptr)\n");
+        header.push_str("declare void @Sleep(i32)\n");
         header.push_str("%__zil_task_hdr = type { i32, ptr, ptr, ptr, ptr, ptr, ptr }\n");
     } else {
         header.push_str("declare i32 @getcontext(ptr)\n");
@@ -42,6 +43,7 @@ pub fn prepare_verified_body_units<'a>(
         header.push_str("declare i32 @mprotect(ptr, i64, i32)\n");
         header.push_str("declare i32 @pthread_create(ptr, ptr, ptr, ptr)\n");
         header.push_str("declare i32 @pthread_join(i64, ptr)\n");
+        header.push_str("declare i32 @sched_yield()\n");
         header.push_str("declare i32 @pthread_mutex_init(ptr, ptr)\n");
         header.push_str("declare i32 @pthread_mutex_destroy(ptr)\n");
         header.push_str("declare i32 @pthread_mutex_lock(ptr)\n");
@@ -58,6 +60,8 @@ pub fn prepare_verified_body_units<'a>(
     header.push_str("%__zil_compact_arena = type { ptr, ptr, i64, i64, ptr, i64 }\n");
     header.push_str("%__zil_pool = type { ptr, ptr, i64, i64, i64, i64, ptr }\n");
     header.push_str("%__zil_pool_meta = type { i32, i8 }\n");
+    header.push_str("%__zil_async_scope = type { ptr }\n");
+    header.push_str("%__zil_async_task = type { i32, i32, i32, i32, i32, i32, i32, i64, ptr, ptr, ptr, ptr, ptr, ptr, ptr }\n");
 
     let target_entry = entry_name.unwrap_or("main");
     let custom_entry = target_entry != "main";
@@ -141,6 +145,9 @@ pub fn prepare_verified_body_units<'a>(
         runtime_decls.push_str("declare ptr @__zil_pool_remove(ptr, i64)\n");
         runtime_decls.push_str("declare i64 @__zil_pool_len(ptr)\n");
         runtime_decls.push_str("declare void @__zil_pool_drop(ptr)\n");
+    }
+    if reach.uses_stackless_async {
+        stackless_rt::emit_stackless_async_runtime_decls(&mut runtime_decls);
     }
 
     if reach.uses_tasks && is_windows {
@@ -1333,6 +1340,13 @@ done:\n\
 }}\n"
         );
     }
+    if reach.uses_stackless_async {
+        stackless_rt::emit_stackless_async_runtime_defs(
+            &mut runtime_defs,
+            runtime_linkage,
+            is_windows,
+        );
+    }
     let _ = runtime_linkage;
     if reach.uses_bytes_grow {
         header.push_str(
@@ -1361,7 +1375,37 @@ fail:\n\
     );
 
     let mut foreign_header = String::new();
-    let mut emitted_foreigns = std::collections::BTreeSet::new();
+    let mut emitted_foreigns =
+        std::collections::BTreeSet::from(["calloc", "realloc", "free", "abort", "printf"]);
+    if is_windows {
+        emitted_foreigns.extend([
+            "InitializeSRWLock",
+            "AcquireSRWLockExclusive",
+            "ReleaseSRWLockExclusive",
+            "_beginthreadex",
+            "WaitForSingleObject",
+            "CloseHandle",
+            "ConvertThreadToFiber",
+            "CreateFiberEx",
+            "SwitchToFiber",
+            "DeleteFiber",
+            "Sleep",
+        ]);
+    } else {
+        emitted_foreigns.extend([
+            "getcontext",
+            "makecontext",
+            "swapcontext",
+            "mprotect",
+            "pthread_create",
+            "pthread_join",
+            "sched_yield",
+            "pthread_mutex_init",
+            "pthread_mutex_destroy",
+            "pthread_mutex_lock",
+            "pthread_mutex_unlock",
+        ]);
+    }
     for f in &module.foreigns {
         if !emitted_foreigns.insert(f.symbol.as_str()) {
             continue;

@@ -445,7 +445,15 @@ impl Terminator {
                 let mut e = EffectSet::EMPTY.with(Effect::Call);
                 if let Callee::Intrinsic(op) = callee {
                     e = e.with(Effect::Protocol);
-                    if matches!(op, IntrinsicOp::YieldNow) {
+                    if matches!(
+                        op,
+                        IntrinsicOp::YieldNow
+                            | IntrinsicOp::TaskScopeWait
+                            | IntrinsicOp::TaskScopeCancelWait
+                            | IntrinsicOp::TaskWait
+                            | IntrinsicOp::TaskCancel
+                            | IntrinsicOp::SelectRace
+                    ) {
                         e = e.with(Effect::Suspend);
                     }
                 }
@@ -3014,6 +3022,166 @@ fn intrinsic_sig(
             })?;
             Ok((vec![*vref], out_ty))
         }
+        IntrinsicOp::TaskScopeNew => {
+            if !found.is_empty() {
+                return Err(bad("async.task_scope_new takes no arguments"));
+            }
+            if !matches!(
+                tys.get(dest_ty),
+                Some(TyKind::Opaque(OpaqueTy::AsyncTaskScope { .. }))
+            ) {
+                return Err(bad(
+                    "async.task_scope_new destination must be AsyncTaskScope",
+                ));
+            }
+            Ok((Vec::new(), dest_ty))
+        }
+        IntrinsicOp::TaskScopeWait | IntrinsicOp::TaskScopeCancelWait => {
+            let [sref] = found else {
+                return Err(bad("async.task_scope_wait takes (&mut AsyncTaskScope)"));
+            };
+            let ok = matches!(
+                tys.get(*sref),
+                Some(TyKind::Ref {
+                    mutability: Mutability::Exclusive,
+                    pointee,
+                    ..
+                }) if matches!(
+                    tys.get(*pointee),
+                    Some(TyKind::Opaque(OpaqueTy::AsyncTaskScope { .. }))
+                )
+            );
+            if !ok {
+                return Err(bad("async.task_scope_wait requires &mut AsyncTaskScope"));
+            }
+            Ok((vec![*sref], cx.lookup(TyKind::Unit)?))
+        }
+        IntrinsicOp::GoSpawn => {
+            let [sref, closure_ty] = found else {
+                return Err(bad("async.go_spawn takes (&mut AsyncTaskScope, closure)"));
+            };
+            let ok_scope = matches!(
+                tys.get(*sref),
+                Some(TyKind::Ref {
+                    mutability: Mutability::Exclusive,
+                    pointee,
+                    ..
+                }) if matches!(
+                    tys.get(*pointee),
+                    Some(TyKind::Opaque(OpaqueTy::AsyncTaskScope { .. }))
+                )
+            );
+            if !ok_scope {
+                return Err(bad("async.go_spawn requires &mut AsyncTaskScope"));
+            }
+            let Some(TyKind::Closure { def, args }) = tys.get(*closure_ty) else {
+                return Err(bad("async.go_spawn requires a zero-argument closure"));
+            };
+            let Some(cdef) = tys.closure(*def) else {
+                return Err(bad("async.go_spawn closure definition missing"));
+            };
+            if !cdef.params.is_empty() {
+                return Err(bad("async.go_spawn closure must take no parameters"));
+            }
+            let ret_ty = tys.subst_lookup(cdef.result, *args).unwrap_or(cdef.result);
+            let Some(TyKind::Opaque(OpaqueTy::AsyncTask { result, .. })) = tys.get(dest_ty) else {
+                return Err(bad("async.go_spawn destination must be Task<@s, T>"));
+            };
+            if !tys.same_erased_region(*result, ret_ty) {
+                return Err(bad("async.go_spawn result type does not match closure"));
+            }
+            if tys.is_linear(*result) {
+                return Err(bad("Task<@s, T> cannot have a Linear result type"));
+            }
+            Ok((vec![*sref, *closure_ty], dest_ty))
+        }
+        IntrinsicOp::TaskWait => {
+            let [task_ty] = found else {
+                return Err(bad("async.task_wait takes (Task<@s, T>)"));
+            };
+            let Some(TyKind::Opaque(OpaqueTy::AsyncTask { result, .. })) = tys.get(*task_ty) else {
+                return Err(bad("async.task_wait requires Task<@s, T>"));
+            };
+            if !tys.same_erased_region(*result, dest_ty) {
+                return Err(bad(
+                    "async.task_wait destination does not match task result",
+                ));
+            }
+            Ok((vec![*task_ty], dest_ty))
+        }
+        IntrinsicOp::TaskCancel => {
+            let [task_ty] = found else {
+                return Err(bad("async.task_cancel takes (Task<@s, T>)"));
+            };
+            let Some(TyKind::Opaque(OpaqueTy::AsyncTask { result, .. })) = tys.get(*task_ty) else {
+                return Err(bad("async.task_cancel requires Task<@s, T>"));
+            };
+            let dest_ok = matches!(
+                tys.get(dest_ty),
+                Some(TyKind::Adt { adt, args })
+                    if tys.is_option_adt(*adt)
+                        && tys
+                            .get_args(*args)
+                            .and_then(|g| g.tys.first().copied())
+                            .is_some_and(|inner| tys.same_erased_region(inner, *result))
+            );
+            if !dest_ok {
+                return Err(bad("async.task_cancel destination must be Option<T>"));
+            }
+            Ok((vec![*task_ty], dest_ty))
+        }
+        IntrinsicOp::SelectRace => {
+            if found.is_empty() {
+                return Err(bad("async.select_race requires at least one candidate arm"));
+            }
+            let Some(TyKind::Adt { adt, args }) = tys.get(dest_ty) else {
+                return Err(bad(
+                    "async.select_race destination must be a select outcome enum",
+                ));
+            };
+            let Some(adt_def) = tys.get_adt(*adt) else {
+                return Err(bad("async.select_race destination enum missing"));
+            };
+            if adt_def.variants.len() != found.len() {
+                return Err(bad(
+                    "async.select_race destination enum variant count must match arm count",
+                ));
+            }
+            for (idx, &cand_ty) in found.iter().enumerate() {
+                let Some(TyKind::Closure { def, args: cargs }) = tys.get(cand_ty) else {
+                    return Err(bad("async.select_race arm must be a zero-argument closure"));
+                };
+                let Some(cdef) = tys.closure(*def) else {
+                    return Err(bad("async.select_race arm closure definition missing"));
+                };
+                if !cdef.params.is_empty() {
+                    return Err(bad("async.select_race arm closure must take no parameters"));
+                }
+                let arm_ret = tys.subst_lookup(cdef.result, *cargs).unwrap_or(cdef.result);
+                let Some(vfield) = tys.field_ty(
+                    *adt,
+                    super::ids::VariantIdx::from_index(idx),
+                    super::ids::FieldIdx::from_index(0),
+                    *args,
+                ) else {
+                    return Err(bad(
+                        "async.select_race outcome variant missing payload field",
+                    ));
+                };
+                if !tys.same_erased_region(vfield, arm_ret) {
+                    return Err(bad(
+                        "async.select_race outcome variant payload type does not match arm",
+                    ));
+                }
+            }
+            Ok((found.to_vec(), dest_ty))
+        }
+        IntrinsicOp::AsyncIsCancelled => {
+            if !found.is_empty() {
+                return Err(bad("async.is_cancelled takes no arguments"));
+            }
+            Ok((Vec::new(), bool_ty()?))
+        }
     }
 }
 
@@ -3123,6 +3291,14 @@ pub const fn intrinsic_name(op: IntrinsicOp) -> &'static str {
         IntrinsicOp::VecSlice {
             mutability: Mutability::Exclusive,
         } => "vec.as_mut_slice",
+        IntrinsicOp::TaskScopeNew => "async.task_scope_new",
+        IntrinsicOp::TaskScopeWait => "async.task_scope_wait",
+        IntrinsicOp::TaskScopeCancelWait => "async.task_scope_cancel_wait",
+        IntrinsicOp::GoSpawn => "async.go_spawn",
+        IntrinsicOp::TaskWait => "async.task_wait",
+        IntrinsicOp::TaskCancel => "async.task_cancel",
+        IntrinsicOp::SelectRace => "async.select_race",
+        IntrinsicOp::AsyncIsCancelled => "async.is_cancelled",
     }
 }
 
@@ -3216,6 +3392,8 @@ fn ty_is_transfer_safe(tys: &super::ty::TyTable, ty: TyId) -> bool {
                 | OpaqueTy::Mutex { payload: element } => walk(tys, *element, seen),
                 OpaqueTy::MutexGuard { .. }
                 | OpaqueTy::PoolKey { .. }
+                | OpaqueTy::AsyncTaskScope { .. }
+                | OpaqueTy::AsyncTask { .. }
                 | OpaqueTy::Task { .. }
                 | OpaqueTy::Registration { .. }
                 | OpaqueTy::AsyncRegistration { .. }

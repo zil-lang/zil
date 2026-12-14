@@ -99,6 +99,7 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
             u8::from(self.plan.reach.uses_scope_arena),
             u8::from(self.plan.reach.uses_compact_arena),
             u8::from(self.plan.reach.uses_pool),
+            u8::from(self.plan.reach.uses_stackless_async),
         ]);
         self.h.update(&self.plan.header_fp.0);
         if is_unit0 {
@@ -607,6 +608,15 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
                     OpaqueTy::Vec { element } => {
                         self.tag(b"VC");
                         self.hash_ty(*element);
+                    }
+                    OpaqueTy::AsyncTaskScope { region } => {
+                        self.tag(b"ATS");
+                        self.hash_region(*region);
+                    }
+                    OpaqueTy::AsyncTask { region, result } => {
+                        self.tag(b"ATK");
+                        self.hash_region(*region);
+                        self.hash_ty(*result);
                     }
                 }
             }
@@ -1195,6 +1205,14 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
                 self.tag(&[77]);
                 self.hash_mutability(mutability);
             }
+            IntrinsicOp::TaskScopeNew => self.tag(&[78]),
+            IntrinsicOp::TaskScopeWait => self.tag(&[79]),
+            IntrinsicOp::TaskScopeCancelWait => self.tag(&[80]),
+            IntrinsicOp::GoSpawn => self.tag(&[81]),
+            IntrinsicOp::TaskWait => self.tag(&[82]),
+            IntrinsicOp::TaskCancel => self.tag(&[83]),
+            IntrinsicOp::SelectRace => self.tag(&[84]),
+            IntrinsicOp::AsyncIsCancelled => self.tag(&[85]),
         }
     }
 

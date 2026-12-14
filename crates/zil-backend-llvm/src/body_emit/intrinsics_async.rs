@@ -1865,6 +1865,206 @@ reject:\n\
                 let _ = writeln!(self.out, "{l_done}:");
                 Ok(())
             }
+            IntrinsicOp::TaskScopeNew => {
+                let s = self.fresh();
+                let _ = writeln!(self.out, "  {s} = call ptr @__zil_async_scope_new()");
+                let _ = writeln!(self.out, "  store ptr {s}, ptr {d_ptr}");
+                Ok(())
+            }
+            IntrinsicOp::AsyncIsCancelled => {
+                if self.is_stackless_frame {
+                    let c = self.fresh();
+                    let b = self.fresh();
+                    let _ = writeln!(
+                        self.out,
+                        "  {c} = load atomic i32, ptr %__cancel_ptr acquire, align 4"
+                    );
+                    let _ = writeln!(self.out, "  {b} = icmp ne i32 {c}, 0");
+                    let _ = writeln!(self.out, "  store i1 {b}, ptr {d_ptr}");
+                } else {
+                    let _ = writeln!(self.out, "  store i1 false, ptr {d_ptr}");
+                }
+                Ok(())
+            }
+            IntrinsicOp::GoSpawn => {
+                if args.len() != 2 {
+                    return Err(BodyEmitError::new(
+                        "GoSpawn expects (&mut AsyncTaskScope, closure)",
+                    ));
+                }
+                let (sref_v, _, _) = self.emit_operand(&args[0])?;
+                let scope_ptr = self.fresh();
+                let _ = writeln!(self.out, "  {scope_ptr} = load ptr, ptr {sref_v}");
+
+                let (cl_v, cl_lt, cl_ty_opt) = self.emit_operand(&args[1])?;
+                let cl_ty = cl_ty_opt
+                    .ok_or_else(|| BodyEmitError::new("GoSpawn closure operand missing type"))?;
+                let Some(TyKind::Closure { def, .. }) = self.tys().get(cl_ty).cloned() else {
+                    return Err(BodyEmitError::new("GoSpawn arg 1 is not a closure"));
+                };
+                let c_fn_id = self
+                    .closure_to_fn
+                    .get(&def)
+                    .copied()
+                    .map(FnId::from_index)
+                    .ok_or_else(|| BodyEmitError::new("GoSpawn closure body function missing"))?;
+                let csym = self.use_fn(c_fn_id).to_owned();
+                let res_ty = match self.tys().get(d_ty) {
+                    Some(TyKind::Opaque(OpaqueTy::AsyncTask { result, .. })) => *result,
+                    _ => return Err(BodyEmitError::new("GoSpawn dest is not AsyncTask")),
+                };
+
+                // Auto-pinning (`zil_async.md §4.4`): movable to OS worker thread iff
+                // both closure captures and result type satisfy `Send`.
+                let pinned = if self.tys().is_send(cl_ty) && self.tys().is_send(res_ty) {
+                    0
+                } else {
+                    1
+                };
+
+                // Heap-allocate closure environment and move captured values into it.
+                let cl_stor = llvm_storage_ty(self.tys(), cl_ty)?;
+                let cl_sz_p = self.fresh();
+                let cl_sz = self.fresh();
+                let env_ptr = self.fresh();
+                let env_oom = self.fresh();
+                let tid = self.tmp;
+                self.tmp += 1;
+                let l_env_oom = format!("go_eoom_{tid}");
+                let l_env_ok = format!("go_eok_{tid}");
+                let _ = writeln!(
+                    self.out,
+                    "  {cl_sz_p} = getelementptr {cl_stor}, ptr null, i32 1"
+                );
+                let _ = writeln!(self.out, "  {cl_sz} = ptrtoint ptr {cl_sz_p} to i64");
+                let _ = writeln!(
+                    self.out,
+                    "  {env_ptr} = call ptr @calloc(i64 1, i64 {cl_sz})"
+                );
+                let _ = writeln!(self.out, "  {env_oom} = icmp eq ptr {env_ptr}, null");
+                let _ = writeln!(
+                    self.out,
+                    "  br i1 {env_oom}, label %{l_env_oom}, label %{l_env_ok}"
+                );
+                let _ = writeln!(self.out, "{l_env_oom}:");
+                self.out.push_str("  call void @abort()\n  unreachable\n");
+                let _ = writeln!(self.out, "{l_env_ok}:");
+                if cl_lt != "void" {
+                    let _ = writeln!(self.out, "  store {cl_lt} {cl_v}, ptr {env_ptr}");
+                }
+
+                // Allocate result slot if result is non-void.
+                let res_llvm = llvm_ty(self.tys(), res_ty)?;
+                let res_ptr = if res_llvm == "void" {
+                    "null".to_string()
+                } else {
+                    let res_stor = llvm_storage_ty(self.tys(), res_ty)?;
+                    let r_sz_p = self.fresh();
+                    let r_sz = self.fresh();
+                    let rp = self.fresh();
+                    let r_oom = self.fresh();
+                    let l_r_oom = format!("go_room_{tid}");
+                    let l_r_ok = format!("go_rok_{tid}");
+                    let _ = writeln!(
+                        self.out,
+                        "  {r_sz_p} = getelementptr {res_stor}, ptr null, i32 1"
+                    );
+                    let _ = writeln!(self.out, "  {r_sz} = ptrtoint ptr {r_sz_p} to i64");
+                    let _ = writeln!(self.out, "  {rp} = call ptr @calloc(i64 1, i64 {r_sz})");
+                    let _ = writeln!(self.out, "  {r_oom} = icmp eq ptr {rp}, null");
+                    let _ = writeln!(
+                        self.out,
+                        "  br i1 {r_oom}, label %{l_r_oom}, label %{l_r_ok}"
+                    );
+                    let _ = writeln!(self.out, "{l_r_oom}:");
+                    self.out.push_str("  call void @abort()\n  unreachable\n");
+                    let _ = writeln!(self.out, "{l_r_ok}:");
+                    rp
+                };
+                let res_drop_fn = if res_llvm != "void"
+                    && self.tys().needs_cleanup(res_ty, &ParamEnv::default())
+                {
+                    format!("@{}", self.use_slot_dtor(res_ty))
+                } else {
+                    "null".to_string()
+                };
+
+                let is_susp = self
+                    .stackless_suspends
+                    .get(c_fn_id.index())
+                    .copied()
+                    .unwrap_or(false);
+                let (task_frame, poll_fn, drop_fn) = if is_susp {
+                    let frame = self.fresh();
+                    let _ = writeln!(
+                        self.out,
+                        "  {frame} = call ptr @__zil_frame_new_{csym}(ptr {env_ptr})"
+                    );
+                    let drop_sym = format!("__zil_go_drop_f{}_{tid}", self.fn_id.0);
+                    let _ = writeln!(
+                        self.extra_defs,
+                        "\ndefine internal void @{drop_sym}(ptr %frame) {{\n\
+entry:\n\
+  %ep = getelementptr inbounds {{ i32, ptr, ptr }}, ptr %frame, i32 0, i32 2\n\
+  %env = load ptr, ptr %ep\n\
+  call void @__zil_frame_drop_{csym}(ptr %frame)\n\
+  call void @free(ptr %env)\n\
+  ret void\n\
+}}"
+                    );
+                    (
+                        frame,
+                        format!("@__zil_frame_poll_{csym}"),
+                        format!("@{drop_sym}"),
+                    )
+                } else {
+                    let direct_sym = format!("__zil_go_direct_f{}_{tid}", self.fn_id.0);
+                    let cancel_drop_ir = if self.tys().needs_cleanup(cl_ty, &ParamEnv::default()) {
+                        let cl_dtor = self.use_slot_dtor(cl_ty);
+                        format!("  call void @{cl_dtor}(ptr %env)\n")
+                    } else {
+                        String::new()
+                    };
+                    let run_ir = if res_llvm == "void" {
+                        format!("  call void @{csym}(ptr %env)\n")
+                    } else {
+                        format!(
+                            "  %rv = call {res_llvm} @{csym}(ptr %env)\n  store {res_llvm} %rv, ptr %out_ret\n"
+                        )
+                    };
+                    let _ = writeln!(
+                        self.extra_defs,
+                        "\ndefine internal i32 @{direct_sym}(ptr %env, ptr %out_ret, ptr %cancel_ptr) {{\n\
+entry:\n\
+  %c = load atomic i32, ptr %cancel_ptr acquire, align 4\n\
+  %is_c = icmp ne i32 %c, 0\n\
+  br i1 %is_c, label %cancelled, label %run\n\
+cancelled:\n\
+{cancel_drop_ir}\
+  ret i32 2\n\
+run:\n\
+{run_ir}\
+  ret i32 0\n\
+}}"
+                    );
+                    (env_ptr, format!("@{direct_sym}"), "@free".to_string())
+                };
+
+                let task_h = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {task_h} = call ptr @__zil_async_task_spawn(ptr {scope_ptr}, i32 {pinned}, ptr {task_frame}, ptr {poll_fn}, ptr {drop_fn}, ptr {res_ptr}, ptr {res_drop_fn})"
+                );
+                let _ = writeln!(self.out, "  store ptr {task_h}, ptr {d_ptr}");
+                Ok(())
+            }
+            IntrinsicOp::TaskScopeWait
+            | IntrinsicOp::TaskScopeCancelWait
+            | IntrinsicOp::TaskWait
+            | IntrinsicOp::TaskCancel
+            | IntrinsicOp::SelectRace => Err(BodyEmitError::new(
+                "suspending structured async intrinsic reached direct-ABI emitter",
+            )),
             IntrinsicOp::ScopeArenaNew { .. }
             | IntrinsicOp::ScopeArenaReset
             | IntrinsicOp::ScopePlace { .. }

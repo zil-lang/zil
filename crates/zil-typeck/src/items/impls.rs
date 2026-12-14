@@ -386,6 +386,7 @@ pub(super) fn collect_impl<'a>(
         state_contracts,
         result_scope_param: None,
         placing_scope_params: Vec::new(),
+        task_scope_params: Vec::new(),
         ast: f,
     });
 }
@@ -580,6 +581,7 @@ pub(super) fn collect_linear_impl<'a>(
         state_contracts: Vec::new(),
         result_scope_param: None,
         placing_scope_params: Vec::new(),
+        task_scope_params: Vec::new(),
         ast: f,
     });
 }
@@ -1212,6 +1214,7 @@ pub(super) fn collect_inherent_impl<'a>(
                     state_contracts,
                     result_scope_param,
                     placing_scope_params: Vec::new(),
+                    task_scope_params: Vec::new(),
                     ast: f,
                 });
                 methods.push(InherentMethodDecl {
@@ -1505,6 +1508,7 @@ pub(super) fn collect_trait_impl<'a>(
                     state_contracts,
                     result_scope_param: None,
                     placing_scope_params: Vec::new(),
+                    task_scope_params: Vec::new(),
                     ast: f,
                 });
                 methods.push((f.name.clone(), fn_ref));
@@ -1602,6 +1606,7 @@ pub(super) fn collect_trait_impl<'a>(
             state_contracts,
             result_scope_param: None,
             placing_scope_params: Vec::new(),
+            task_scope_params: Vec::new(),
             ast: default_f,
         });
         methods.push((mname, fn_ref));

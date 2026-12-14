@@ -1528,3 +1528,120 @@ fn main() -> i32 {
     check_module(lowered.module, &cert, CheckBudget { steps: 300_000 })
         .expect_err("zil-check must reject forged VecPush taking &Vec<i64>");
 }
+
+#[test]
+fn forged_async_task_scope_dropped_without_wait_is_rejected_by_checker() {
+    // Strip `TaskScopeWait` from a valid `go` program so its `AsyncTaskScope` is dropped
+    // without draining spawned children. `zil-check` must reject independently (`zil_async.md §5.1`).
+    let src = r#"
+fn main() -> i32 {
+    let t = go { 1 }
+    return t.wait()
+}
+"#;
+    let mut lowered = zil_typeck::lower_source("forged_no_scope_wait.zil", src).expect("lowers");
+    let cert = solve_module(&lowered.module, SolveBudget { steps: 300_000 }).expect("solves");
+    let mut stripped = false;
+    for f in &mut lowered.module.functions {
+        for blk in &mut f.body.blocks {
+            if let Terminator::Call {
+                callee: Callee::Intrinsic(IntrinsicOp::TaskScopeWait),
+                target,
+                ..
+            } = blk.terminator
+            {
+                blk.terminator = Terminator::Goto { target };
+                stripped = true;
+            }
+        }
+    }
+    assert!(stripped, "expected TaskScopeWait in lowered main");
+    let err = check_module(lowered.module, &cert, CheckBudget { steps: 300_000 })
+        .expect_err("zil-check must reject AsyncTaskScope dropped without TaskScopeWait");
+    let msg = format!("{err:?}");
+    assert!(
+        msg.contains("task scope") || msg.contains("AsyncTaskScope") || msg.contains("wait"),
+        "expected unawaited task scope error, got: {msg}"
+    );
+}
+
+#[test]
+fn forged_go_spawn_capturing_sync_only_is_rejected_by_checker() {
+    // Even if typeck checks are bypassed via hand-crafted/forged Body IR, `zil-check`
+    // must reject any `GoSpawn` whose closure captures a `SyncOnly` type (`MutexGuard`).
+    let src = r#"
+fn main() -> i32 {
+    match mutex_create(1) {
+        .ok(m) => {
+            let g = mutex_lock(m)
+            mutex_unlock(g)
+            let t = go { 1 }
+            return t.wait()
+        }
+        .err(_) => return 0,
+    }
+}
+"#;
+    let mut lowered = zil_typeck::lower_source("forged_go_synconly.zil", src).expect("lowers");
+    let cert = solve_module(&lowered.module, SolveBudget { steps: 300_000 }).expect("solves");
+    let guard_ty = lowered
+        .module
+        .functions
+        .iter()
+        .flat_map(|f| f.body.locals.iter().map(|l| l.ty))
+        .find(|&ty| match lowered.module.tys.get(ty) {
+            Some(TyKind::Opaque(OpaqueTy::MutexGuard { .. })) => true,
+            Some(TyKind::Managed(inner)) => matches!(
+                lowered.module.tys.get(*inner),
+                Some(TyKind::Opaque(OpaqueTy::MutexGuard { .. }))
+            ),
+            _ => false,
+        })
+        .expect("MutexGuard local ty in module");
+
+    // Forge a new `ClosureDef` carrying `guard_ty` in its captures and point `GoSpawn`'s closure local at it!
+    let mut injected = false;
+    let mut patch: Option<(usize, Local, zil_ir::body::ClosureId, zil_ir::body::ArgsId)> = None;
+    for (fi, f) in lowered.module.functions.iter().enumerate() {
+        for blk in &f.body.blocks {
+            if let Terminator::Call {
+                callee: Callee::Intrinsic(IntrinsicOp::GoSpawn),
+                args,
+                ..
+            } = &blk.terminator
+                && let Some(Operand::Move(p) | Operand::Copy(p)) = args.get(1)
+                && let PlaceRoot::Local(cl_loc) = p.root
+                && let Some(TyKind::Closure { def, args: cargs }) = lowered
+                    .module
+                    .tys
+                    .get(f.body.locals[cl_loc.index()].ty)
+                    .cloned()
+            {
+                patch = Some((fi, cl_loc, def, cargs));
+                break;
+            }
+        }
+    }
+    if let Some((fi, cl_loc, def, cargs)) = patch {
+        let mut new_def = lowered.module.tys.closure(def).expect("cdef").clone();
+        new_def.captures.push(guard_ty);
+        let new_cid = lowered.module.tys.add_closure(new_def);
+        let new_ty = lowered.module.tys.intern(TyKind::Closure {
+            def: new_cid,
+            args: cargs,
+        });
+        lowered.module.functions[fi].body.locals[cl_loc.index()].ty = new_ty;
+        injected = true;
+    }
+    assert!(
+        injected,
+        "expected GoSpawn closure to inject SyncOnly capture"
+    );
+    let err = check_module(lowered.module, &cert, CheckBudget { steps: 300_000 })
+        .expect_err("zil-check must reject forged GoSpawn closure capturing SyncOnly");
+    let msg = format!("{err:?}");
+    assert!(
+        msg.contains("SyncOnly") || msg.contains("sync"),
+        "expected SyncOnly rejection, got: {msg}"
+    );
+}

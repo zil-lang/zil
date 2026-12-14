@@ -267,6 +267,14 @@ fn verify_sealed_thread_callable(
                         | IntrinsicOp::TaskStart
                         | IntrinsicOp::TaskCreate
                         | IntrinsicOp::TaskYield
+                        | IntrinsicOp::TaskScopeNew
+                        | IntrinsicOp::TaskScopeWait
+                        | IntrinsicOp::TaskScopeCancelWait
+                        | IntrinsicOp::GoSpawn
+                        | IntrinsicOp::TaskWait
+                        | IntrinsicOp::TaskCancel
+                        | IntrinsicOp::SelectRace
+                        | IntrinsicOp::AsyncIsCancelled
                         | IntrinsicOp::TaskValid
                         | IntrinsicOp::TaskPoll
                         | IntrinsicOp::TaskRequestCancel

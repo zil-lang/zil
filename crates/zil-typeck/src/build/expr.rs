@@ -48,6 +48,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 type_args,
                 scope_addrs,
                 scope_args,
+                task_scope_args,
                 args,
             } => {
                 let closed: Vec<Ty> = type_args.iter().map(|a| self.closed(*a)).collect();
@@ -59,6 +60,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 let decl = self.mono.items.func(*callee);
                 let callee_regions = decl.region_params.len() as u32;
                 let callee_placing = decl.placing_scope_params.clone();
+                let callee_task_scopes = decl.task_scope_params.clone();
                 for r_idx in 0..callee_regions {
                     let addr = closed_scope_addrs
                         .get(r_idx as usize)
@@ -75,6 +77,15 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                             self.failed = true;
                             return;
                         }
+                    }
+                }
+                for r_idx in callee_task_scopes {
+                    if let Some(&(_, target)) = task_scope_args.iter().find(|(r, _)| *r == r_idx) {
+                        let ts_op = self.task_scope_target_ref_operand(target, span);
+                        operands.push(ts_op);
+                    } else {
+                        self.failed = true;
+                        return;
                     }
                 }
                 let Some(f) = self
@@ -826,7 +837,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     if is_temp && let Some(tl) = src.as_local() {
                         self.push(InstructionKind::StorageDead(tl), span);
                     }
-                    self.unwind_to(0, span);
+                    self.unwind_to_failure(0, span);
                     let ret_op = match self.ret {
                         Some(r) => self.use_place(Place::local(r), self.sig.result),
                         None => Operand::Const(ConstValue::Unit),
@@ -934,7 +945,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     if is_temp && let Some(tl) = src.as_local() {
                         self.push(InstructionKind::StorageDead(tl), span);
                     }
-                    self.unwind_to(0, span);
+                    self.unwind_to_failure(0, span);
                     let ret_op = match self.ret {
                         Some(r) => self.use_place(Place::local(r), self.sig.result),
                         None => Operand::Const(ConstValue::Unit),
@@ -982,6 +993,203 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 }
                 self.into(dest, inner);
                 self.exit_frame(span);
+            }
+            ExprKind::TaskScopeNew => {
+                let target = self.new_block(span);
+                self.terminate(
+                    Terminator::Call {
+                        callee: Callee::Intrinsic(IntrinsicOp::TaskScopeNew),
+                        args: Vec::new(),
+                        dest,
+                        target,
+                        cancel: None,
+                    },
+                    span,
+                );
+                self.cur = target;
+            }
+            ExprKind::Go {
+                scope,
+                closure,
+                captures,
+            } => {
+                let cap_ops: Vec<Operand> = captures.iter().map(|c| self.operand(c)).collect();
+                let Some(def) =
+                    self.mono
+                        .ensure_closure(self.owner_fn, self.subst.clone(), *closure, span)
+                else {
+                    self.failed = true;
+                    return;
+                };
+                let Some(args) = self.mono.args_id(&[], span) else {
+                    self.failed = true;
+                    return;
+                };
+                let cl_ty = self.mono.module.tys.intern(TyKind::Closure { def, args });
+                let cl_tmp = self.temp(cl_ty);
+                self.assign(
+                    Place::local(cl_tmp),
+                    Rvalue::Aggregate {
+                        kind: AggregateKind::Closure { def, args },
+                        operands: cap_ops,
+                    },
+                    span,
+                );
+                let sref = self.task_scope_target_ref_operand(*scope, span);
+                let target = self.new_block(span);
+                self.terminate(
+                    Terminator::Call {
+                        callee: Callee::Intrinsic(IntrinsicOp::GoSpawn),
+                        args: vec![sref, Operand::Move(Place::local(cl_tmp))],
+                        dest,
+                        target,
+                        cancel: None,
+                    },
+                    span,
+                );
+                self.cur = target;
+            }
+            ExprKind::TaskWait(inner) => {
+                let task_op = self.operand(inner);
+                let target = self.new_block(span);
+                let cancel = if !self.in_defer_unwind {
+                    Some(self.build_cancel_block(span))
+                } else {
+                    None
+                };
+                self.terminate(
+                    Terminator::Call {
+                        callee: Callee::Intrinsic(IntrinsicOp::TaskWait),
+                        args: vec![task_op],
+                        dest,
+                        target,
+                        cancel,
+                    },
+                    span,
+                );
+                self.cur = target;
+            }
+            ExprKind::TaskCancel(inner) => {
+                let task_op = self.operand(inner);
+                let target = self.new_block(span);
+                let cancel = if !self.in_defer_unwind {
+                    Some(self.build_cancel_block(span))
+                } else {
+                    None
+                };
+                self.terminate(
+                    Terminator::Call {
+                        callee: Callee::Intrinsic(IntrinsicOp::TaskCancel),
+                        args: vec![task_op],
+                        dest,
+                        target,
+                        cancel,
+                    },
+                    span,
+                );
+                self.cur = target;
+            }
+            ExprKind::Select { arms } => {
+                let mut cand_ops = Vec::with_capacity(arms.len());
+                let mut arm_ret_tys = Vec::with_capacity(arms.len());
+                for arm in arms {
+                    let cap_ops: Vec<Operand> =
+                        arm.captures.iter().map(|c| self.operand(c)).collect();
+                    let Some(def) = self.mono.ensure_closure(
+                        self.owner_fn,
+                        self.subst.clone(),
+                        arm.closure,
+                        arm.span,
+                    ) else {
+                        self.failed = true;
+                        return;
+                    };
+                    let Some(args) = self.mono.args_id(&[], arm.span) else {
+                        self.failed = true;
+                        return;
+                    };
+                    let cl_ty = self.mono.module.tys.intern(TyKind::Closure { def, args });
+                    let cl_tmp = self.temp(cl_ty);
+                    self.assign(
+                        Place::local(cl_tmp),
+                        Rvalue::Aggregate {
+                            kind: AggregateKind::Closure { def, args },
+                            operands: cap_ops,
+                        },
+                        arm.span,
+                    );
+                    cand_ops.push(Operand::Move(Place::local(cl_tmp)));
+                    arm_ret_tys.push(self.ty(arm.cand_ty, arm.span));
+                }
+                let outcome_adt = self.mono.select_outcome_adt(&arm_ret_tys);
+                let Some(empty_args) = self.mono.args_id(&[], span) else {
+                    self.failed = true;
+                    return;
+                };
+                let outcome_ty = self.mono.module.tys.intern(TyKind::Adt {
+                    adt: outcome_adt,
+                    args: empty_args,
+                });
+                let outcome_tmp = self.temp(outcome_ty);
+                let dispatch_bb = self.new_block(span);
+                let cancel = if !self.in_defer_unwind {
+                    Some(self.build_cancel_block(span))
+                } else {
+                    None
+                };
+                self.terminate(
+                    Terminator::Call {
+                        callee: Callee::Intrinsic(IntrinsicOp::SelectRace),
+                        args: cand_ops,
+                        dest: Place::local(outcome_tmp),
+                        target: dispatch_bb,
+                        cancel,
+                    },
+                    span,
+                );
+                self.cur = dispatch_bb;
+                let i32_ty = self.mono.module.tys.intern(TyKind::Int(IntTy::I32));
+                let tag = self.temp(i32_ty);
+                self.assign(
+                    Place::local(tag),
+                    Rvalue::Discriminant(Place::local(outcome_tmp)),
+                    span,
+                );
+                let mut switch_arms = Vec::with_capacity(arms.len());
+                let mut arm_bbs = Vec::with_capacity(arms.len());
+                for (i, arm) in arms.iter().enumerate() {
+                    let bb = self.new_block(arm.span);
+                    switch_arms.push((i as u128, bb));
+                    arm_bbs.push(bb);
+                }
+                let unreach = self.new_block(span);
+                self.terminate(
+                    Terminator::Switch {
+                        discr: Operand::Copy(Place::local(tag)),
+                        arms: switch_arms,
+                        otherwise: unreach,
+                    },
+                    span,
+                );
+                self.cur = unreach;
+                self.terminate(Terminator::Unreachable, span);
+
+                let join = self.new_block(span);
+                for (i, (arm, bb)) in arms.iter().zip(arm_bbs).enumerate() {
+                    self.cur = bb;
+                    self.enter_frame();
+                    let field_place = Place::local(outcome_tmp).field(FieldRef {
+                        adt: outcome_adt,
+                        variant: VariantIdx::from_index(i),
+                        field: FieldIdx(0),
+                        args: empty_args,
+                    });
+                    self.bind_irrefutable(&arm.pat, field_place);
+                    self.into(dest.clone(), &arm.handler);
+                    self.exit_frame(arm.span);
+                    self.goto(join, arm.span);
+                }
+                self.cur = join;
             }
             ExprKind::Block(stmts) => {
                 self.enter_frame();
@@ -1525,10 +1733,19 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 self.goto(target, span);
             }
             ExprKind::Return(value) => {
-                if let (Some(v), Some(r)) = (value, self.ret) {
-                    self.into(Place::local(r), v);
+                let is_failure = value.as_deref().is_some_and(is_statically_failure_return);
+                if let Some(v) = value {
+                    if let Some(r) = self.ret {
+                        self.into(Place::local(r), v);
+                    } else {
+                        self.effect(v);
+                    }
                 }
-                self.unwind_to(0, span);
+                if is_failure {
+                    self.unwind_to_failure(0, span);
+                } else {
+                    self.unwind_to(0, span);
+                }
                 let operand = match self.ret {
                     Some(r) => {
                         let ty = self.sig.result;
@@ -1624,6 +1841,11 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | ExprKind::ScopeTryPlace { .. }
             | ExprKind::ScopeMerge { .. }
             | ExprKind::ForClose { .. }
+            | ExprKind::TaskScopeNew
+            | ExprKind::Go { .. }
+            | ExprKind::TaskWait(_)
+            | ExprKind::TaskCancel(_)
+            | ExprKind::Select { .. }
             | ExprKind::PoolNew
             | ExprKind::PoolPut { .. }
             | ExprKind::PoolGet { .. }
@@ -2271,4 +2493,20 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             (Lit::Unit | Lit::Int(_) | Lit::Float(_), _) => 0,
         }
     }
+}
+
+/// Returns `true` when `expr` is statically known to construct an error or `Option.None`
+/// return value (`zil_async.md §5.1`: failure exits cancel and wait tasks in exited scopes).
+fn is_statically_failure_return(expr: &Expr) -> bool {
+    if let ExprKind::ErrorInject { ok, value, .. } = &expr.kind {
+        return !*ok || is_statically_failure_return(value);
+    }
+    matches!(
+        &expr.kind,
+        ExprKind::Adt {
+            adt: AdtRef(0),
+            variant: 0,
+            ..
+        }
+    )
 }

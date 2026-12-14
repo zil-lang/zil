@@ -875,7 +875,7 @@ impl EntryCapScan<'_> {
                 | OpaqueTy::CVoid
                 | OpaqueTy::ForeignCallback { .. }
                 | OpaqueTy::PoolKey { .. } => {}
-                OpaqueTy::ScopeArena { .. } => {
+                OpaqueTy::ScopeArena { .. } | OpaqueTy::AsyncTaskScope { .. } => {
                     out_params.insert((self.param_idx, prefix.clone()));
                 }
                 OpaqueTy::OwnedStore { element }
@@ -938,6 +938,12 @@ impl EntryCapScan<'_> {
                             *ctx_ty, prefix, false, true, depth, visiting, out_params, out_nested,
                         );
                     }
+                }
+                OpaqueTy::AsyncTask { result, .. } => {
+                    out_params.insert((self.param_idx, prefix.clone()));
+                    self.scan_container_member(
+                        *result, prefix, false, true, depth, visiting, out_params, out_nested,
+                    );
                 }
             },
             TyKind::Param(_) => {

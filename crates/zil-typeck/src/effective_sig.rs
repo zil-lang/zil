@@ -1043,7 +1043,10 @@ fn accumulate_variances(
             accumulate_variances(*inner, Variance::Invariant, types, ty_vars, reg_vars);
         }
         TyData::Opaque(
-            OpaqueKind::OwnedStore(inner) | OpaqueKind::Pool(inner) | OpaqueKind::Vec(inner),
+            OpaqueKind::OwnedStore(inner)
+            | OpaqueKind::Pool(inner)
+            | OpaqueKind::Vec(inner)
+            | OpaqueKind::AsyncTask { result: inner, .. },
         ) => {
             accumulate_variances(*inner, pos, types, ty_vars, reg_vars);
         }
@@ -1204,6 +1207,8 @@ fn ty_needs_drop(ty: Ty, items: &Items<'_>, types: &Types, seen: &mut Vec<AdtRef
             | OpaqueKind::Mutex(_)
             | OpaqueKind::MutexGuard(_)
             | OpaqueKind::Task { .. }
+            | OpaqueKind::AsyncTaskScope(_)
+            | OpaqueKind::AsyncTask { .. }
             | OpaqueKind::Registration(_)
             | OpaqueKind::AsyncRegistration(_),
         ) => true,

@@ -158,6 +158,15 @@ pub enum OpaqueTy {
     Vec {
         element: TyId,
     },
+    /// Lexical structured-concurrency task scope (`zil_async.md §4.1, §5.1`).
+    AsyncTaskScope {
+        region: Region,
+    },
+    /// Structured-concurrency task handle `Task<@s, T>` (`zil_async.md §4.3`).
+    AsyncTask {
+        region: Region,
+        result: TyId,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -708,7 +717,9 @@ impl TyTable {
                 OpaqueTy::MutexGuard { .. }
                 | OpaqueTy::ScopeArena { .. }
                 | OpaqueTy::Pool { .. }
-                | OpaqueTy::Vec { .. } => ValueClass::Affine,
+                | OpaqueTy::Vec { .. }
+                | OpaqueTy::AsyncTaskScope { .. }
+                | OpaqueTy::AsyncTask { .. } => ValueClass::Affine,
                 OpaqueTy::Cell { inner } => self.class_depth(*inner, env, depth + 1),
                 OpaqueTy::ByteBuffer
                 | OpaqueTy::CVoid
@@ -804,7 +815,11 @@ impl TyTable {
                 self.needs_cleanup_in(*inner, env, visiting)
             }
             TyKind::Opaque(
-                OpaqueTy::ScopeArena { .. } | OpaqueTy::Pool { .. } | OpaqueTy::Vec { .. },
+                OpaqueTy::ScopeArena { .. }
+                | OpaqueTy::Pool { .. }
+                | OpaqueTy::Vec { .. }
+                | OpaqueTy::AsyncTaskScope { .. }
+                | OpaqueTy::AsyncTask { .. },
             ) => true,
             TyKind::Param(_) | TyKind::Opaque(_) => self.class(ty, env) != ValueClass::Copy,
         };
@@ -884,7 +899,9 @@ impl TyTable {
                 | OpaqueTy::ForeignCallback { .. }
                 | OpaqueTy::SyncCell(_)
                 | OpaqueTy::ScopeArena { .. }
-                | OpaqueTy::PoolKey { .. } => false,
+                | OpaqueTy::PoolKey { .. }
+                | OpaqueTy::AsyncTaskScope { .. }
+                | OpaqueTy::AsyncTask { .. } => false,
             },
         };
         visiting.pop();
@@ -958,7 +975,8 @@ impl TyTable {
                 | OpaqueTy::Pool { element }
                 | OpaqueTy::Vec { element } => self.is_send_in(*element, visiting),
                 OpaqueTy::Mutex { payload } => self.is_send_in(*payload, visiting),
-                OpaqueTy::MutexGuard { .. } => false,
+                OpaqueTy::AsyncTask { result, .. } => self.is_send_in(*result, visiting),
+                OpaqueTy::MutexGuard { .. } | OpaqueTy::AsyncTaskScope { .. } => false,
                 OpaqueTy::ByteBuffer
                 | OpaqueTy::ForeignHandle
                 | OpaqueTy::CWideString
@@ -1030,7 +1048,9 @@ impl TyTable {
                     })
             }),
             TyKind::Opaque(o) => match o {
-                OpaqueTy::Cell { .. } => false,
+                OpaqueTy::Cell { .. }
+                | OpaqueTy::AsyncTaskScope { .. }
+                | OpaqueTy::AsyncTask { .. } => false,
                 OpaqueTy::OwnedStore { element }
                 | OpaqueTy::Pool { element }
                 | OpaqueTy::Vec { element } => self.is_share_in(*element, visiting),
@@ -1083,7 +1103,11 @@ impl TyTable {
                 context.is_some_and(|c| self.holds_address_in(c, visiting))
             }
             TyKind::Ref { .. } | TyKind::ScopePtr { .. } | TyKind::Desc(_) => true,
-            TyKind::Opaque(OpaqueTy::PoolKey { .. }) => true,
+            TyKind::Opaque(
+                OpaqueTy::PoolKey { .. }
+                | OpaqueTy::AsyncTaskScope { .. }
+                | OpaqueTy::AsyncTask { .. },
+            ) => true,
             TyKind::Opaque(o) => match opaque_contents(o) {
                 Some(parts) => parts.iter().any(|t| self.holds_address_in(*t, visiting)),
                 None => true,
@@ -1703,7 +1727,15 @@ impl TyTable {
             (
                 TyKind::Opaque(OpaqueTy::PoolKey { .. }),
                 TyKind::Opaque(OpaqueTy::PoolKey { .. }),
+            )
+            | (
+                TyKind::Opaque(OpaqueTy::AsyncTaskScope { .. }),
+                TyKind::Opaque(OpaqueTy::AsyncTaskScope { .. }),
             ) => true,
+            (
+                TyKind::Opaque(OpaqueTy::AsyncTask { result: ra, .. }),
+                TyKind::Opaque(OpaqueTy::AsyncTask { result: rb, .. }),
+            ) => self.same_erased_region(*ra, *rb),
             (
                 TyKind::Opaque(OpaqueTy::Cell { inner: ia }),
                 TyKind::Opaque(OpaqueTy::Cell { inner: ib }),
@@ -1847,6 +1879,24 @@ impl TyTable {
                 }
                 None
             }
+            TyKind::Opaque(OpaqueTy::AsyncTaskScope { .. }) => {
+                for (i, k) in self.kinds.iter().enumerate() {
+                    if matches!(k, TyKind::Opaque(OpaqueTy::AsyncTaskScope { .. })) {
+                        return Some(TyId::from_index(i));
+                    }
+                }
+                None
+            }
+            TyKind::Opaque(OpaqueTy::AsyncTask { result, .. }) => {
+                for (i, k) in self.kinds.iter().enumerate() {
+                    if let TyKind::Opaque(OpaqueTy::AsyncTask { result: r, .. }) = k
+                        && self.same_erased_region(*r, *result)
+                    {
+                        return Some(TyId::from_index(i));
+                    }
+                }
+                None
+            }
             TyKind::Unit
             | TyKind::Bool
             | TyKind::Never
@@ -1958,6 +2008,13 @@ pub fn map_kind(
                 element: ty(element),
             },
             OpaqueTy::PoolKey { region: r } => OpaqueTy::PoolKey { region: region(r) },
+            OpaqueTy::AsyncTaskScope { region: r } => {
+                OpaqueTy::AsyncTaskScope { region: region(r) }
+            }
+            OpaqueTy::AsyncTask { region: r, result } => OpaqueTy::AsyncTask {
+                region: region(r),
+                result: ty(result),
+            },
             OpaqueTy::Cell { inner } => OpaqueTy::Cell { inner: ty(inner) },
             OpaqueTy::OwnedStore { element } => OpaqueTy::OwnedStore {
                 element: ty(element),
@@ -1999,10 +2056,12 @@ fn opaque_contents(o: &OpaqueTy) -> Option<Vec<TyId>> {
         | OpaqueTy::ForeignCallback { .. }
         | OpaqueTy::SyncCell(_)
         | OpaqueTy::ScopeArena { .. }
-        | OpaqueTy::PoolKey { .. } => Some(Vec::new()),
+        | OpaqueTy::PoolKey { .. }
+        | OpaqueTy::AsyncTaskScope { .. } => Some(Vec::new()),
         OpaqueTy::OwnedStore { element }
         | OpaqueTy::Pool { element }
         | OpaqueTy::Vec { element } => Some(vec![*element]),
+        OpaqueTy::AsyncTask { result, .. } => Some(vec![*result]),
         OpaqueTy::Cell { inner } => Some(vec![*inner]),
         OpaqueTy::Mutex { payload } | OpaqueTy::MutexGuard { payload, .. } => Some(vec![*payload]),
         OpaqueTy::Registration { environment } | OpaqueTy::AsyncRegistration { environment } => {
