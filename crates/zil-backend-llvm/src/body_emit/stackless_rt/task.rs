@@ -261,6 +261,26 @@ pin_done:\n\
   ret i32 %fst\n\
 still_running:\n\
   ret i32 0\n\
+}}\n\
+define {linkage}i1 @__zil_async_task_is_ready(ptr %task) {{\n\
+entry:\n\
+  %st_p = getelementptr inbounds %__zil_async_task, ptr %task, i32 0, i32 0\n\
+  %st = load atomic i32, ptr %st_p acquire, align 4\n\
+  %done = icmp ne i32 %st, 0\n\
+  br i1 %done, label %ret_true, label %chk_pin\n\
+chk_pin:\n\
+  %pin_p = getelementptr inbounds %__zil_async_task, ptr %task, i32 0, i32 2\n\
+  %pin = load i32, ptr %pin_p\n\
+  %is_pin = icmp ne i32 %pin, 0\n\
+  br i1 %is_pin, label %step_pin, label %ret_false\n\
+step_pin:\n\
+  %pst = call i32 @__zil_async_task_step_single(ptr %task)\n\
+  %p_done = icmp ne i32 %pst, 0\n\
+  ret i1 %p_done\n\
+ret_true:\n\
+  ret i1 true\n\
+ret_false:\n\
+  ret i1 false\n\
 }}\n"
     );
 

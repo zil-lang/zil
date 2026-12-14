@@ -624,14 +624,12 @@ run:\n\
                 }
                 let (tref_v, _, _) = self.emit_operand(&args[0])?;
                 let task_ptr = self.fresh();
-                let st = self.fresh();
                 let ready = self.fresh();
                 let _ = writeln!(self.out, "  {task_ptr} = load ptr, ptr {tref_v}");
                 let _ = writeln!(
                     self.out,
-                    "  {st} = call i32 @__zil_async_task_step_single(ptr {task_ptr})"
+                    "  {ready} = call i1 @__zil_async_task_is_ready(ptr {task_ptr})"
                 );
-                let _ = writeln!(self.out, "  {ready} = icmp ne i32 {st}, 0");
                 let _ = writeln!(self.out, "  store i1 {ready}, ptr {d_ptr}");
                 Ok(())
             }

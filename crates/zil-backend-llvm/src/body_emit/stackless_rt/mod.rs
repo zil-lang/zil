@@ -39,6 +39,7 @@ pub(super) fn emit_stackless_async_runtime_decls(out: &mut String, uses_bounded_
     out.push_str("declare void @__zil_async_scope_drop(ptr)\n");
     out.push_str("declare ptr @__zil_async_task_spawn(ptr, i32, ptr, ptr, ptr, ptr, ptr)\n");
     out.push_str("declare i32 @__zil_async_task_step_single(ptr)\n");
+    out.push_str("declare i1 @__zil_async_task_is_ready(ptr)\n");
     out.push_str("declare i32 @__zil_async_task_step(ptr, ptr)\n");
     out.push_str("declare i32 @__zil_async_task_scope_epoch(ptr)\n");
     out.push_str("declare i32 @__zil_async_task_wait_scope(ptr, i32, ptr, ptr)\n");
