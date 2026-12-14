@@ -186,6 +186,12 @@ unsafe extern "C" {
     fn LLVMCreateEnumAttribute(context: Handle, kind: c_uint, value: u64) -> Handle;
     fn LLVMAddAttributeAtIndex(function: Handle, index: c_uint, attribute: Handle);
     fn LLVMAddCallSiteAttribute(call: Handle, index: c_uint, attribute: Handle);
+    fn LLVMGetMDKindIDInContext(context: Handle, name: *const c_char, slen: c_uint) -> c_uint;
+    fn LLVMMDStringInContext2(context: Handle, s: *const c_char, slen: usize) -> Handle;
+    fn LLVMValueAsMetadata(val: Handle) -> Handle;
+    fn LLVMMDNodeInContext2(context: Handle, mds: *mut Handle, count: usize) -> Handle;
+    fn LLVMMetadataAsValue(context: Handle, md: Handle) -> Handle;
+    fn LLVMSetMetadata(val: Handle, kind_id: c_uint, node: Handle);
 }
 owned!(Builder, LLVMDisposeBuilder);
 
@@ -211,6 +217,8 @@ struct Construction<'a> {
     function_types: HashMap<&'a str, Handle>,
     locals: HashMap<&'a str, Handle>,
     blocks: HashMap<&'a str, Handle>,
+    tbaa_kind: c_uint,
+    tbaa_md: HashMap<u32, Handle>,
 }
 impl<'a> Construction<'a> {
     fn ty(&mut self, ty: &m::Ty) -> Result<Handle, Error> {
@@ -651,6 +659,18 @@ impl<'a> Construction<'a> {
         if out.is_null() {
             return Err(error(ErrorKind::Emit, "LLVMBuilder returned NULL"));
         }
+        if let Some(tid) = inst.tbaa {
+            let md = *self
+                .tbaa_md
+                .get(&tid)
+                .ok_or_else(|| error(ErrorKind::Verify, format!("unbuilt TBAA node !{tid}")))?;
+            // SAFETY: preflight verified `!tid` is a valid TBAA metadata node in
+            // this context and `out` is a `Load` or `Store` instruction.
+            unsafe {
+                let md_val = LLVMMetadataAsValue(self.context, md);
+                LLVMSetMetadata(out, self.tbaa_kind, md_val);
+            }
+        }
         if let Some(name) = &inst.result {
             self.locals.insert(name.as_str(), out);
         }
@@ -769,6 +789,7 @@ pub(super) fn build(
     if builder.0.is_null() {
         return Err(error(ErrorKind::Emit, "LLVM builder creation failed"));
     }
+    let tbaa_kind = unsafe { LLVMGetMDKindIDInContext(context, c"tbaa".as_ptr(), 4) };
     let mut state = Construction {
         context,
         module: &module,
@@ -778,7 +799,37 @@ pub(super) fn build(
         function_types: HashMap::with_capacity(program.items.len()),
         locals: HashMap::with_capacity(128),
         blocks: HashMap::with_capacity(32),
+        tbaa_kind,
+        tbaa_md: HashMap::new(),
     };
+    let i64_ty = state.ty(&m::Ty::Int(64))?;
+    for item in &program.items {
+        if let m::Item::TbaaNode(node) = item {
+            let mut ops = Vec::with_capacity(node.operands.len());
+            for op in &node.operands {
+                let md = match op {
+                    m::TbaaOperand::Str(s) => unsafe {
+                        LLVMMDStringInContext2(context, s.as_ptr().cast(), s.len())
+                    },
+                    m::TbaaOperand::Node(ref_id) => {
+                        *state.tbaa_md.get(ref_id).ok_or_else(|| {
+                            error(ErrorKind::Verify, format!("unbuilt TBAA ref !{ref_id}"))
+                        })?
+                    }
+                    m::TbaaOperand::I64(val) => unsafe {
+                        let c = LLVMConstInt(i64_ty, *val, 0);
+                        LLVMValueAsMetadata(c)
+                    },
+                };
+                ops.push(md);
+            }
+            let md_node = unsafe { LLVMMDNodeInContext2(context, ops.as_mut_ptr(), ops.len()) };
+            if md_node.is_null() {
+                return Err(error(ErrorKind::Emit, "LLVM TBAA node creation failed"));
+            }
+            state.tbaa_md.insert(node.id, md_node);
+        }
+    }
     for item in &program.items {
         if let m::Item::NamedType(name, _) = item {
             let c = cstring(name)?;

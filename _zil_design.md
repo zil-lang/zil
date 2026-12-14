@@ -290,6 +290,8 @@ ZIL 的全部源语言类型均唯一归属以下四个类别之一，不允许�
 
 ## 7. 所有权、借用、资源包与访问安全
 
+> 所有权、借用、域指针（`T@p`、`struct @S` 与紧凑域）、并入块（`@g { ... }`）、线性类型（`Linear` / `?Linear` / `abandon`）、方法与跨包有效签名（`with self{...}` / `with @p`）、`Drop` 全清理合同以及结构路径 TBAA / `noalias` 别名规则由规范附件 [`spec/scope.md`](spec/scope.md) 统一规范；示例与对照见 [`docs/guide/scope-ownership-guide.md`](docs/guide/scope-ownership-guide.md)。
+
 ### 7.1 资源拥有转移（`give`）与构造位置
 
 `give place` 将 `place` 持有的 `Managed` 资源载体与唯一清理责任从当前上下文转移至目标槽（如函数参数 `take(give r)`、返回值 `return give r`、`move` 闭包或 `package` 字段）：

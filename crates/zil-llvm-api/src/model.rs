@@ -98,6 +98,8 @@ pub enum Attr {
     SignExt,
     NoBuiltin,
     NoReturn,
+    /// Conservative pointer parameter non-aliasing attribute (`zil_scope.md §11.1`).
+    NoAlias,
 }
 impl Attr {
     pub fn name(self) -> &'static str {
@@ -108,6 +110,7 @@ impl Attr {
             Self::NoInline => "noinline",
             Self::NoBuiltin => "nobuiltin",
             Self::NoReturn => "noreturn",
+            Self::NoAlias => "noalias",
         }
     }
 }
@@ -582,13 +585,35 @@ impl Op {
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum TbaaOperand {
+    Str(String),
+    Node(u32),
+    I64(u64),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TbaaNode {
+    pub id: u32,
+    pub operands: Vec<TbaaOperand>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Inst {
     pub result: Option<String>,
     pub op: Op,
+    pub tbaa: Option<u32>,
 }
 impl Inst {
     pub fn new(result: Option<String>, op: Op) -> Self {
-        Self { result, op }
+        Self {
+            result,
+            op,
+            tbaa: None,
+        }
+    }
+    pub fn with_tbaa(mut self, tbaa: Option<u32>) -> Self {
+        self.tbaa = tbaa;
+        self
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -676,6 +701,7 @@ pub enum Item {
     NamedType(String, Vec<Ty>),
     Global(Global),
     Function(Function),
+    TbaaNode(TbaaNode),
 }
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Module {
@@ -841,6 +867,24 @@ fn render_module(module: &Module) -> String {
                 }
                 write_alignment(&mut s, global.alignment);
                 s.push('\n');
+            }
+            Item::TbaaNode(node) => {
+                write!(s, "!{} = !{{", node.id).unwrap();
+                for (i, op) in node.operands.iter().enumerate() {
+                    if i != 0 {
+                        s.push_str(", ");
+                    }
+                    match op {
+                        TbaaOperand::Str(name) => {
+                            s.push_str("!\"");
+                            s.push_str(name);
+                            s.push('"');
+                        }
+                        TbaaOperand::Node(id) => write!(s, "!{id}").unwrap(),
+                        TbaaOperand::I64(val) => write!(s, "i64 {val}").unwrap(),
+                    }
+                }
+                s.push_str("}\n");
             }
             Item::Function(function) => {
                 s.push_str(if function.blocks.is_some() {
@@ -1044,6 +1088,9 @@ fn write_inst(s: &mut String, instruction: &Inst) {
             s.push_str(", ptr ");
             write_value(s, ptr);
             write_alignment(s, *align);
+            if let Some(tbaa) = instruction.tbaa {
+                write!(s, ", !tbaa !{tbaa}").unwrap();
+            }
         }
         Op::Store { arg, ptr, align } => {
             s.push_str("store ");
@@ -1051,6 +1098,9 @@ fn write_inst(s: &mut String, instruction: &Inst) {
             s.push_str(", ptr ");
             write_value(s, ptr);
             write_alignment(s, *align);
+            if let Some(tbaa) = instruction.tbaa {
+                write!(s, ", !tbaa !{tbaa}").unwrap();
+            }
         }
         Op::AtomicLoad {
             ty,

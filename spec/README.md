@@ -50,6 +50,7 @@
 | 文件 | 所属主规范规则 | 主题 |
 | --- | --- | --- |
 | [`syntax.md`](syntax.md) | `ZIL-SYNTAX` | 具名语义节点、表面符号终态、链式处理（`!` / `?.` / `?[ ` / `??` / `??=`）、裸指针与保留能力 trait |
+| [`scope.md`](scope.md) | `ZIL-ACCESS` / `ZIL-CLEANUP` | 所有权、借用、域指针（`T@p` / `struct @S` / 紧凑域）、并入块、线性类型、跨包有效签名与 §11.1 别名规则 |
 | [`ordinary-values-and-cleanup.md`](ordinary-values-and-cleanup.md) | `ZIL-PACKAGE` / `ZIL-CLEANUP` | 普通拥有值组合与同步迭代清理细则 |
 | [`ordinary-store-ownership.md`](ordinary-store-ownership.md) | `ZIL-PACKAGE` | `OwnedStore<T>` 元素拥有与前缀不变量 |
 | [`store-growth.md`](store-growth.md) | `ZIL-PACKAGE` / `ZIL-ACCESS` | `OwnedStore<T>` 按需增长追加边界 |
