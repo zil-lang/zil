@@ -5166,11 +5166,17 @@ fn collect_impl<'a>(
         collect_trait_impl(mid, imp, span, items, types, diags);
         return;
     }
-    if !imp.generics.is_empty() || !imp.where_clause.is_empty() || imp.receiver_default.is_some() {
+    if imp
+        .generics
+        .iter()
+        .any(|gp| gp.kind != ast::GenericParamKind::Scope)
+        || !imp.where_clause.is_empty()
+        || imp.receiver_default.is_some()
+    {
         diags.push(diag::error(
             diag::DROP_BINDING,
             span,
-            "`impl Drop` cannot declare generics, where clauses or receiver defaults",
+            "`impl Drop` cannot declare type/const generics, where clauses or receiver defaults",
         ));
         return;
     }
@@ -5182,11 +5188,27 @@ fn collect_impl<'a>(
         ));
         return;
     };
-    if path.len() != 1 || !args.is_empty() {
+    let impl_region_params: Vec<String> = imp
+        .generics
+        .iter()
+        .filter_map(|gp| {
+            if gp.kind == ast::GenericParamKind::Scope {
+                Some(gp.name.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
+    let impl_has_non_region = imp
+        .generics
+        .iter()
+        .any(|gp| gp.kind != ast::GenericParamKind::Scope);
+    let target_args_regions_only = args.iter().all(|a| matches!(a, ast::GenericArg::Scope(_)));
+    if path.len() != 1 || impl_has_non_region || (!args.is_empty() && !target_args_regions_only) {
         diags.push(diag::error(
             diag::DROP_BINDING,
             imp.target.span,
-            "`impl Drop` target must be a local `resource` name",
+            "`impl Drop` target must be a local `struct` or `resource` name",
         ));
         return;
     }
@@ -5201,7 +5223,7 @@ fn collect_impl<'a>(
                 diags.push(diag::error(
                     diag::DROP_BINDING,
                     imp.target.span,
-                    "`impl Drop` target type cannot be generic",
+                    "`impl Drop` target type cannot be generic over type parameters",
                 ));
                 return;
             }
@@ -5284,7 +5306,23 @@ fn collect_impl<'a>(
         ));
         return;
     }
-    let payload_ty = types.intern_adt(target_adt, Vec::new(), Vec::new());
+    let adt_region_count = items.adts[target_adt.0 as usize].region_params as usize;
+    let payload_regions: Vec<Option<u32>> = if args.is_empty() {
+        (0..adt_region_count).map(|i| Some(i as u32)).collect()
+    } else {
+        args.iter()
+            .map(|a| match a {
+                ast::GenericArg::Scope(sr) => sr
+                    .as_single_name()
+                    .and_then(|name| impl_region_params.iter().position(|r| r == name))
+                    .map(|i| i as u32),
+                ast::GenericArg::Type(_)
+                | ast::GenericArg::Const(_)
+                | ast::GenericArg::AssociatedBinding(_) => None,
+            })
+            .collect()
+    };
+    let payload_ty = types.intern_adt(target_adt, Vec::new(), payload_regions);
     let expected_self = if is_record {
         types.intern(TyData::Ref {
             region: None,
@@ -5306,7 +5344,7 @@ fn collect_impl<'a>(
         &p.ty,
         mid,
         &[],
-        &[],
+        &impl_region_params,
         &items.modules,
         &items.mod_by_path,
         &items.adt_kinds,
@@ -5326,7 +5364,7 @@ fn collect_impl<'a>(
             t,
             mid,
             &[],
-            &[],
+            &impl_region_params,
             &items.modules,
             &items.mod_by_path,
             &items.adt_kinds,
@@ -5359,23 +5397,35 @@ fn collect_impl<'a>(
         ));
         return;
     }
+    let mut state_contracts = Vec::new();
+    let drop_params = vec![ParamInfo {
+        name: p.name.clone(),
+        ty: expected_self,
+        span: p.span,
+    }];
+    resolve_with_contract(
+        f.with_contract.as_ref(),
+        false,
+        &drop_params,
+        &impl_region_params,
+        &items.adts,
+        types,
+        &mut state_contracts,
+        diags,
+    );
     items.adts[target_adt.0 as usize].user_drop = true;
     let drop_name = format!("{}.$drop", items.adts[target_adt.0 as usize].name);
     items.fns.push(FnDecl {
         module: mid,
         name: drop_name,
         generics: Vec::new(),
-        region_params: Vec::new(),
-        params: vec![ParamInfo {
-            name: p.name.clone(),
-            ty: expected_self,
-            span: p.span,
-        }],
+        region_params: impl_region_params,
+        params: drop_params,
         result: types.unit(),
         self_ty: Some(self_subst_ty),
         role: FnRoleSpec::Drop(target_adt),
         resume_mode: zil_ir::body::ResumeMode::Local,
-        state_contracts: Vec::new(),
+        state_contracts,
         result_scope_param: None,
         placing_scope_params: Vec::new(),
         ast: f,
@@ -7426,8 +7476,23 @@ fn resolve_type_full(
             result,
             contract,
         } => {
-            if contract.is_some() {
-                return Err(diag::unsupported("function type contracts", t.span));
+            if let Some(c) = contract {
+                for item in &c.items {
+                    if let ast::ContractItem::Access(access) = item
+                        && let ast::AccessTarget::Scope(sr) = &access.scope
+                    {
+                        let valid = sr
+                            .as_single_name()
+                            .is_some_and(|n| lifetimes.iter().any(|r| r == n));
+                        if !valid {
+                            return Err(diag::error(
+                                diag::NAME_UNRESOLVED,
+                                access.span,
+                                "unknown scope parameter in function type `with` contract",
+                            ));
+                        }
+                    }
+                }
             }
             let mut ps = Vec::with_capacity(params.len());
             for p in params {

@@ -1238,3 +1238,116 @@ fn forged_merge_commit_wrong_parent_is_rejected_by_checker() {
         "expected merge parent mismatch rejection, got: {msg}"
     );
 }
+
+#[test]
+fn forged_drop_with_read_only_scope_contract_violated_by_field_drop_is_rejected_by_checker() {
+    // Lower a valid program where `Outer<@p>` has `fn drop(self~)` (unconstrained)
+    // and field `Inner<@p>`'s `Drop` writes through `@p`. Then forge
+    // `StateContractClause::ScopeReadOnly { region: 0 }` onto `Outer`'s `Drop`
+    // signature and pass the original certificate directly to `zil-check`.
+    // `zil-check` must independently reject the full-cleanup violation (§12 L530).
+    let src = r#"
+struct @S {
+    val: i64,
+}
+
+struct Inner<@p> {
+    node: S@p,
+}
+
+impl<@p> Drop for Inner<@p> {
+    fn drop(self: Self~) {
+        self.node.*.val = 99
+    }
+}
+
+struct Outer<@p> {
+    inner: Inner<@p>,
+}
+
+impl<@p> Drop for Outer<@p> {
+    fn drop(self: Self~) {
+        let _y: i64 = self.inner.node.*.val
+    }
+}
+
+fn main() -> i32 {
+    if true {
+        let n: S@ = S { val: 7 }@
+        let _o: Outer<@n> = Outer { inner: Inner { node: n } }
+    }
+    return 0
+}
+"#;
+    let mut lowered = zil_typeck::lower_source("forged_drop_with.zil", src).expect("lowers");
+    let cert = solve_module(&lowered.module, SolveBudget { steps: 300_000 })
+        .expect("unconstrained Drop solves");
+    let mut patched = false;
+    for f in &mut lowered.module.functions {
+        if matches!(f.sig.role, FnRole::Drop(_)) && f.name.contains("Outer") {
+            f.sig
+                .state_contracts
+                .push(StateContractClause::ScopeAccess {
+                    scope_region: 0,
+                    write: false,
+                    place: false,
+                });
+            patched = true;
+        }
+    }
+    assert!(patched, "expected Outer::drop function in lowered module");
+    let err = check_module(lowered.module, &cert, CheckBudget { steps: 300_000 })
+        .expect_err("zil-check must reject forged Drop with @p^ violated by field Inner::drop");
+    let msg = format!("{err:?}");
+    assert!(
+        msg.contains("scope access contract"),
+        "expected scope contract violation error, got: {msg}"
+    );
+}
+
+#[test]
+fn forged_fn_with_read_only_scope_contract_writing_scope_ptr_is_rejected_by_checker() {
+    // Lower a valid function writing through `Node@p` with no contract, then
+    // forge `StateContractClause::ScopeAccess { scope_region: 0, write: false, place: false }`
+    // onto its signature and hand the original certificate directly to `zil-check`.
+    let src = r#"
+struct @Node {
+    x: i64,
+}
+
+fn mutate_node<@p>(n: Node@p) {
+    n.*.x = 42
+}
+
+fn main() -> i32 {
+    let n: Node@ = Node { x: 1 }@
+    mutate_node(n)
+    return i32(n.*.x)
+}
+"#;
+    let mut lowered = zil_typeck::lower_source("forged_fn_scope_ro.zil", src).expect("lowers");
+    let cert = solve_module(&lowered.module, SolveBudget { steps: 300_000 })
+        .expect("unconstrained mutate_node solves");
+    let mut patched = false;
+    for f in &mut lowered.module.functions {
+        if f.name.contains("mutate_node") {
+            f.sig
+                .state_contracts
+                .push(StateContractClause::ScopeAccess {
+                    scope_region: 0,
+                    write: false,
+                    place: false,
+                });
+            patched = true;
+        }
+    }
+    assert!(patched, "expected mutate_node function in lowered module");
+    let err = check_module(lowered.module, &cert, CheckBudget { steps: 300_000 }).expect_err(
+        "zil-check must reject forged ScopeAccess read-only on a function that writes @p",
+    );
+    let msg = format!("{err:?}");
+    assert!(
+        msg.contains("scope access contract"),
+        "expected scope contract violation error, got: {msg}"
+    );
+}

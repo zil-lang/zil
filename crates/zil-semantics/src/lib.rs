@@ -1673,6 +1673,362 @@ pub fn verify_receiver_contracts(
     Ok(())
 }
 
+/// Independently verifies that every function (and every `Drop` implementation,
+/// covering full transitive cleanup of its fields) declaring `with @p^` / `with @p{...}`
+/// (`StateContractClause::ScopeAccess`) does not write or place into scope region `p`
+/// beyond its declared contract (`zil_scope.md §7.3, §12 L530`).
+pub fn verify_scope_access_contracts(
+    module: &zil_ir::body::Module,
+) -> Result<(), (zil_ir::body::FnId, u32, bool, bool)> {
+    use std::collections::{BTreeMap, BTreeSet};
+    use zil_ir::body::{
+        Callee, FnId, FnRole, InstructionKind, IntrinsicOp, Mutability, Operand, PlaceAccess,
+        PlaceRoot, PlaceTypes, Projection, Region, StateContractClause, Terminator, TyId, TyKind,
+        TyTable,
+    };
+
+    let has_any_scope_contract = module.functions.iter().any(|f| {
+        f.sig
+            .state_contracts
+            .iter()
+            .any(|c| matches!(c, StateContractClause::ScopeAccess { .. }))
+    });
+    if !has_any_scope_contract {
+        return Ok(());
+    }
+
+    let access_writes = |acc: PlaceAccess| -> bool {
+        match acc {
+            PlaceAccess::Copy
+            | PlaceAccess::InspectLen
+            | PlaceAccess::InspectTag
+            | PlaceAccess::Borrow(Mutability::Shared)
+            | PlaceAccess::CallClosure(zil_ir::body::ClosureCallMode::Shared) => false,
+            PlaceAccess::AddrOf { write } => write,
+            PlaceAccess::Move
+            | PlaceAccess::Drop
+            | PlaceAccess::Init
+            | PlaceAccess::ReplaceInstance
+            | PlaceAccess::Describe
+            | PlaceAccess::Borrow(Mutability::Exclusive)
+            | PlaceAccess::CallClosure(
+                zil_ir::body::ClosureCallMode::Mut | zil_ir::body::ClosureCallMode::Once,
+            ) => true,
+        }
+    };
+
+    fn collect_region_map(
+        tys: &TyTable,
+        callee_ty: TyId,
+        caller_ty: TyId,
+        out: &mut BTreeMap<u32, BTreeSet<u32>>,
+        depth: usize,
+    ) {
+        if depth > 16 {
+            return;
+        }
+        match (tys.get(callee_ty), tys.get(caller_ty)) {
+            (
+                Some(TyKind::ScopePtr {
+                    region: Region::Param(cr),
+                    pointee: cp,
+                    ..
+                }),
+                Some(TyKind::ScopePtr {
+                    region: Region::Param(ar),
+                    pointee: ap,
+                    ..
+                }),
+            ) => {
+                out.entry(*cr).or_default().insert(*ar);
+                collect_region_map(tys, *cp, *ap, out, depth + 1);
+            }
+            (
+                Some(TyKind::Ref {
+                    region: cr,
+                    pointee: cp,
+                    ..
+                }),
+                Some(TyKind::Ref {
+                    region: ar,
+                    pointee: ap,
+                    ..
+                }),
+            ) => {
+                if let (Region::Param(ci), Region::Param(ai)) = (*cr, *ar) {
+                    out.entry(ci).or_default().insert(ai);
+                }
+                collect_region_map(tys, *cp, *ap, out, depth + 1);
+            }
+            (
+                Some(TyKind::Adt {
+                    adt: ca,
+                    args: cargs,
+                }),
+                Some(TyKind::Adt {
+                    adt: aa,
+                    args: aargs,
+                }),
+            ) if ca == aa => {
+                if let (Some(cg), Some(ag)) = (tys.get_args(*cargs), tys.get_args(*aargs)) {
+                    for (cr, ar) in cg.regions.iter().zip(ag.regions.iter()) {
+                        if let (Region::Param(ci), Region::Param(ai)) = (*cr, *ar) {
+                            out.entry(ci).or_default().insert(ai);
+                        }
+                    }
+                    for (&ct, &at) in cg.tys.iter().zip(ag.tys.iter()) {
+                        collect_region_map(tys, ct, at, out, depth + 1);
+                    }
+                }
+            }
+            (Some(TyKind::Tuple(cs)), Some(TyKind::Tuple(as_))) => {
+                for (&ct, &at) in cs.iter().zip(as_.iter()) {
+                    collect_region_map(tys, ct, at, out, depth + 1);
+                }
+            }
+            (
+                Some(TyKind::ErrorUnion { ok: co, err: ce }),
+                Some(TyKind::ErrorUnion { ok: ao, err: ae }),
+            ) => {
+                collect_region_map(tys, *co, *ao, out, depth + 1);
+                collect_region_map(tys, *ce, *ae, out, depth + 1);
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_drop_edges_for_ty(
+        module: &zil_ir::body::Module,
+        ty: TyId,
+        edges: &mut Vec<(usize, BTreeMap<u32, BTreeSet<u32>>)>,
+        seen: &mut Vec<TyId>,
+    ) {
+        if seen.contains(&ty) {
+            return;
+        }
+        seen.push(ty);
+        match module.tys.get(ty) {
+            Some(TyKind::Adt { adt, args }) => {
+                let mut rmap: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+                if let Some(ga) = module.tys.get_args(*args) {
+                    for (k, r) in ga.regions.iter().enumerate() {
+                        if let Region::Param(outer_r) = *r {
+                            rmap.entry(k as u32).or_default().insert(outer_r);
+                        }
+                    }
+                }
+                if let Some(df) = module.drop_fn(*adt) {
+                    edges.push((df.index(), rmap.clone()));
+                }
+                if let Some(def) = module.tys.get_adt(*adt) {
+                    for v in &def.variants {
+                        for f in &v.fields {
+                            let fty = module.tys.subst_lookup(f.ty, *args).unwrap_or(f.ty);
+                            collect_drop_edges_for_ty(module, fty, edges, seen);
+                        }
+                    }
+                }
+            }
+            Some(TyKind::Tuple(elems)) => {
+                for &e in elems {
+                    collect_drop_edges_for_ty(module, e, edges, seen);
+                }
+            }
+            Some(TyKind::Array { element, .. }) => {
+                collect_drop_edges_for_ty(module, *element, edges, seen);
+            }
+            Some(TyKind::ErrorUnion { ok, err }) => {
+                collect_drop_edges_for_ty(module, *ok, edges, seen);
+                collect_drop_edges_for_ty(module, *err, edges, seen);
+            }
+            _ => {}
+        }
+    }
+
+    type ScopeCallEdge = (usize, BTreeMap<u32, BTreeSet<u32>>);
+    let n = module.functions.len();
+    let mut writes: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); n];
+    let mut places: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); n];
+    let mut call_edges: Vec<Vec<ScopeCallEdge>> = vec![Vec::new(); n];
+
+    for (fi, func) in module.functions.iter().enumerate() {
+        let cx = func.body.cx(&module.tys);
+        // For `Drop(adt)`, full cleanup includes dropping every field of `adt` (`§7.3, §12 L530`).
+        if let FnRole::Drop(adt) = func.sig.role
+            && let Some(def) = module.tys.get_adt(adt)
+        {
+            for v in &def.variants {
+                for f in &v.fields {
+                    collect_drop_edges_for_ty(module, f.ty, &mut call_edges[fi], &mut Vec::new());
+                }
+            }
+        }
+        let record_access =
+            |writes_set: &mut BTreeSet<u32>, place: &zil_ir::body::Place, acc: PlaceAccess| {
+                if !access_writes(acc) || place.first_deref().is_none() {
+                    return;
+                }
+                let mut cur_ty = match place.root {
+                    PlaceRoot::Local(l) => cx.local_ty(l),
+                    PlaceRoot::Capture(i) => cx.capture_ty(i),
+                };
+                for (idx, step) in place.projections.iter().enumerate() {
+                    let Some(ct) = cur_ty else { break };
+                    if matches!(step, Projection::Deref | Projection::CompactDeref(_))
+                        && let Some(TyKind::ScopePtr {
+                            region: Region::Param(r),
+                            ..
+                        }) = module.tys.get(ct)
+                    {
+                        writes_set.insert(*r);
+                    }
+                    cur_ty = zil_ir::body::type_place(&place.prefix(idx + 1), &cx)
+                        .ok()
+                        .map(|p| p.ty());
+                }
+            };
+
+        for block in &func.body.blocks {
+            for inst in &block.instructions {
+                for acc in inst.kind.accesses() {
+                    record_access(&mut writes[fi], acc.place.as_ref(), acc.access);
+                }
+                if let InstructionKind::Drop { place } | InstructionKind::Abandon { place } =
+                    &inst.kind
+                    && let Ok(pt) = zil_ir::body::type_place(place, &cx)
+                {
+                    collect_drop_edges_for_ty(
+                        module,
+                        pt.ty(),
+                        &mut call_edges[fi],
+                        &mut Vec::new(),
+                    );
+                }
+            }
+            for acc in block.terminator.accesses() {
+                record_access(&mut writes[fi], acc.place.as_ref(), acc.access);
+            }
+            if let Terminator::Call {
+                callee, args, dest, ..
+            } = &block.terminator
+            {
+                match callee {
+                    Callee::Intrinsic(
+                        IntrinsicOp::ScopePlace { .. } | IntrinsicOp::ScopeTryPlace { .. },
+                    ) => {
+                        if let Ok(dt) = zil_ir::body::type_place(dest, &cx) {
+                            let scope_r = match module.tys.get(dt.ty()) {
+                                Some(TyKind::ScopePtr {
+                                    region: Region::Param(r),
+                                    ..
+                                }) => Some(*r),
+                                Some(TyKind::ErrorUnion { ok, .. }) => match module.tys.get(*ok) {
+                                    Some(TyKind::ScopePtr {
+                                        region: Region::Param(r),
+                                        ..
+                                    }) => Some(*r),
+                                    _ => None,
+                                },
+                                _ => None,
+                            };
+                            if let Some(r) = scope_r {
+                                places[fi].insert(r);
+                                writes[fi].insert(r);
+                            }
+                        }
+                    }
+                    Callee::Direct(callee_fid) => {
+                        if let Some(callee_fn) = module.functions.get(callee_fid.index()) {
+                            let mut rmap = BTreeMap::new();
+                            for (arg, &pty) in args.iter().zip(callee_fn.sig.params.iter()) {
+                                if let Operand::Copy(p) | Operand::Move(p) = arg
+                                    && let Ok(at) = zil_ir::body::type_place(p, &cx)
+                                {
+                                    collect_region_map(&module.tys, pty, at.ty(), &mut rmap, 0);
+                                }
+                            }
+                            if let Ok(dt) = zil_ir::body::type_place(dest, &cx) {
+                                collect_region_map(
+                                    &module.tys,
+                                    callee_fn.sig.result,
+                                    dt.ty(),
+                                    &mut rmap,
+                                    0,
+                                );
+                            }
+                            call_edges[fi].push((callee_fid.index(), rmap));
+                        }
+                    }
+                    Callee::Intrinsic(_)
+                    | Callee::Indirect(_)
+                    | Callee::Closure { .. }
+                    | Callee::DynSlot { .. }
+                    | Callee::Foreign(_) => {}
+                }
+            }
+        }
+    }
+
+    // Fixed-point propagation across call & Drop edges.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for fi in 0..n {
+            let mut add_w = Vec::new();
+            let mut add_p = Vec::new();
+            for (callee_idx, rmap) in &call_edges[fi] {
+                for &cr in &writes[*callee_idx] {
+                    if let Some(targets) = rmap.get(&cr) {
+                        for &tr in targets {
+                            if !writes[fi].contains(&tr) {
+                                add_w.push(tr);
+                            }
+                        }
+                    }
+                }
+                for &cr in &places[*callee_idx] {
+                    if let Some(targets) = rmap.get(&cr) {
+                        for &tr in targets {
+                            if !places[fi].contains(&tr) {
+                                add_p.push(tr);
+                            }
+                        }
+                    }
+                }
+            }
+            for r in add_w {
+                if writes[fi].insert(r) {
+                    changed = true;
+                }
+            }
+            for r in add_p {
+                if places[fi].insert(r) {
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    // Check every declared `StateContractClause::ScopeAccess` against transitive effects.
+    for (fi, func) in module.functions.iter().enumerate() {
+        for clause in &func.sig.state_contracts {
+            if let StateContractClause::ScopeAccess {
+                scope_region,
+                write,
+                place,
+            } = *clause
+            {
+                let did_write = writes[fi].contains(&scope_region);
+                let did_place = places[fi].contains(&scope_region);
+                if (did_write && !write) || (did_place && !place) {
+                    return Err((FnId(fi as u32), scope_region, did_write, did_place));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Verifies that every `DynImpl` method implementing a `DynSlotSig` whose
 /// result borrows strictly from trait lifetime parameters (`Region::Param`,
 /// no unannotated `Region::Static` references) preserves that fixed-region

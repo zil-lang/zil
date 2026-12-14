@@ -680,12 +680,12 @@ fn hash_contracts(h: &mut FingerprintBuilder, clauses: &[ast::ContractClause], s
 /// module invokes `task_yield`/`suspend`, reachability is propagated backward
 /// across all intra-module function/method identifier references to a fixpoint.
 #[derive(Default)]
-struct ModuleSuspendSummary {
+pub(crate) struct ModuleSuspendSummary {
     suspending_fns: HashSet<usize>,
 }
 
 impl ModuleSuspendSummary {
-    fn may_suspend(&self, f: &ast::Function) -> bool {
+    pub(crate) fn may_suspend(&self, f: &ast::Function) -> bool {
         self.suspending_fns
             .contains(&(f as *const ast::Function as usize))
     }
@@ -717,7 +717,10 @@ fn collect_body_idents<'a>(body: &'a str, out: &mut HashSet<&'a str>) {
     }
 }
 
-fn compute_module_suspend_summary(ast_mod: &ast::Module, src: &str) -> ModuleSuspendSummary {
+pub(crate) fn compute_module_suspend_summary(
+    ast_mod: &ast::Module,
+    src: &str,
+) -> ModuleSuspendSummary {
     // Fast path: if the module source contains neither `task_yield` nor `suspend`,
     // no function in this module can directly suspend.
     if !src.contains("task_yield") && !src.contains("suspend") {

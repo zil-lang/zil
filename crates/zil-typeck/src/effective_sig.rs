@@ -1,0 +1,1349 @@
+//! Cross-package effective signatures and compatibility checking (`zil_scope.md §7.3, §12`).
+//!
+//! An effective signature captures an exported item's explicit signature plus
+//! every derived fact that downstream packages may query during type and borrow
+//! checking:
+//! - `Send`, `Share`, `Linear`, `Copy`, `StableAddr`, `needs_drop`, `scope_addr`
+//! - type and scope parameter variance
+//! - public fields borrowed by private fields, together with borrow mode (`^` vs `~`)
+//! - `may_suspend` and explicit `with` contracts (including visibility-partitioned `_`
+//!   and callback upper bounds)
+//!
+//! Modifying a library's private function bodies or private fields without changing
+//! the effective signature leaves downstream borrow checking unaffected (`§12 L520`).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use zil_base::{Diagnostic, Fingerprint, FingerprintBuilder};
+use zil_ir::body::{AdtKind, ScopeAddr};
+use zil_syntax::ast;
+
+use crate::ModuleInput;
+use crate::incremental::compute_module_suspend_summary;
+use crate::items::{self, FnRoleSpec, Items, ModIdx};
+use crate::ty::{AdtRef, OpaqueKind, Ty, TyData, Types};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Variance {
+    Bivariant,
+    Covariant,
+    Contravariant,
+    Invariant,
+}
+
+impl Variance {
+    fn tag(self) -> u8 {
+        match self {
+            Variance::Bivariant => 0,
+            Variance::Covariant => 1,
+            Variance::Contravariant => 2,
+            Variance::Invariant => 3,
+        }
+    }
+
+    fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Variance::Bivariant, v) | (v, Variance::Bivariant) => v,
+            (a, b) if a == b => a,
+            _ => Variance::Invariant,
+        }
+    }
+
+    fn invert(self) -> Self {
+        match self {
+            Variance::Covariant => Variance::Contravariant,
+            Variance::Contravariant => Variance::Covariant,
+            Variance::Bivariant => Variance::Bivariant,
+            Variance::Invariant => Variance::Invariant,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EffectiveReceiverContract {
+    None,
+    Whole,
+    /// Map from visible field name (or `"_"` for the visibility partition of
+    /// all non-exported fields) to `write` (`false` = shared `^`, `true` = exclusive `~`).
+    Bounded(BTreeMap<String, bool>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EffectiveScopePerm {
+    pub region: u32,
+    pub write: bool,
+    pub place: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EffectiveCallbackBound {
+    pub param_index: usize,
+    pub scope_perms: Vec<EffectiveScopePerm>,
+    pub sync_only: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EffectiveAdtSig {
+    pub name: String,
+    pub is_send: bool,
+    pub is_share: bool,
+    pub is_linear: bool,
+    pub is_copy: bool,
+    pub is_stable_addr: bool,
+    pub needs_drop: bool,
+    pub scope_addr: Option<ScopeAddr>,
+    pub type_variances: Vec<Variance>,
+    pub region_variances: Vec<Variance>,
+    pub public_fields: Vec<(String, String)>,
+    /// Public fields referenced as borrow sources (`T^pub_f` / `T~pub_f`) by
+    /// private fields of this struct, with `true` if any private field takes an
+    /// exclusive borrow (`§7.3, §12 L528–L529`).
+    pub private_borrows_of_public: BTreeMap<String, bool>,
+    pub drop_contracts: Vec<EffectiveScopePerm>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EffectiveFnSig {
+    pub name: String,
+    pub type_params: usize,
+    pub region_params: usize,
+    pub param_types: Vec<String>,
+    pub result_type: String,
+    pub receiver_contract: EffectiveReceiverContract,
+    pub scope_contracts: Vec<EffectiveScopePerm>,
+    pub callback_bounds: Vec<EffectiveCallbackBound>,
+    pub may_suspend: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EffectiveModuleSignature {
+    pub module_path: String,
+    pub adts: BTreeMap<String, EffectiveAdtSig>,
+    pub functions: BTreeMap<String, EffectiveFnSig>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EffectiveSigBreak {
+    RemovedItem {
+        item: String,
+    },
+    LostCapability {
+        item: String,
+        capability: &'static str,
+    },
+    GainedObligation {
+        item: String,
+        obligation: &'static str,
+    },
+    ChangedPrivateBorrowOfPublic {
+        adt: String,
+        field: String,
+        old_exclusive: Option<bool>,
+        new_exclusive: Option<bool>,
+    },
+    ChangedVariance {
+        adt: String,
+        param_index: usize,
+    },
+    ExpandedContract {
+        item: String,
+        detail: String,
+    },
+    NarrowedCallbackUpperBound {
+        item: String,
+        param_index: usize,
+        detail: String,
+    },
+    GainedMaySuspend {
+        item: String,
+    },
+    SignatureMismatch {
+        item: String,
+        detail: String,
+    },
+}
+
+fn hash_str(h: &mut FingerprintBuilder, s: &str) {
+    h.update(&(s.len() as u64).to_le_bytes());
+    h.update(s.as_bytes());
+}
+
+impl EffectiveModuleSignature {
+    /// Deterministic SHA-256 fingerprint of this module's effective signature.
+    /// Invariant to private function body edits and private field edits that
+    /// preserve all derived facts (`zil_scope.md §7.3, §12 L520`).
+    pub fn fingerprint(&self) -> Fingerprint {
+        let mut h = FingerprintBuilder::new();
+        h.update(b"zil-effective-sig-v1\0");
+        hash_str(&mut h, &self.module_path);
+        h.update(&(self.adts.len() as u64).to_le_bytes());
+        for adt in self.adts.values() {
+            h.update(b"ADT");
+            hash_str(&mut h, &adt.name);
+            h.update(&[
+                u8::from(adt.is_send),
+                u8::from(adt.is_share),
+                u8::from(adt.is_linear),
+                u8::from(adt.is_copy),
+                u8::from(adt.is_stable_addr),
+                u8::from(adt.needs_drop),
+                match adt.scope_addr {
+                    None => 0,
+                    Some(ScopeAddr::Native) => 1,
+                    Some(ScopeAddr::U32) => 2,
+                    Some(ScopeAddr::U16) => 3,
+                },
+            ]);
+            h.update(&(adt.type_variances.len() as u64).to_le_bytes());
+            for v in &adt.type_variances {
+                h.update(&[v.tag()]);
+            }
+            h.update(&(adt.region_variances.len() as u64).to_le_bytes());
+            for v in &adt.region_variances {
+                h.update(&[v.tag()]);
+            }
+            h.update(&(adt.public_fields.len() as u64).to_le_bytes());
+            for (fname, fty) in &adt.public_fields {
+                hash_str(&mut h, fname);
+                hash_str(&mut h, fty);
+            }
+            h.update(&(adt.private_borrows_of_public.len() as u64).to_le_bytes());
+            for (fname, &excl) in &adt.private_borrows_of_public {
+                hash_str(&mut h, fname);
+                h.update(&[u8::from(excl)]);
+            }
+            h.update(&(adt.drop_contracts.len() as u64).to_le_bytes());
+            for c in &adt.drop_contracts {
+                h.update(&c.region.to_le_bytes());
+                h.update(&[u8::from(c.write), u8::from(c.place)]);
+            }
+        }
+        h.update(&(self.functions.len() as u64).to_le_bytes());
+        for func in self.functions.values() {
+            h.update(b"FN");
+            hash_str(&mut h, &func.name);
+            h.update(&(func.type_params as u64).to_le_bytes());
+            h.update(&(func.region_params as u64).to_le_bytes());
+            h.update(&(func.param_types.len() as u64).to_le_bytes());
+            for p in &func.param_types {
+                hash_str(&mut h, p);
+            }
+            hash_str(&mut h, &func.result_type);
+            match &func.receiver_contract {
+                EffectiveReceiverContract::None => h.update(&[0]),
+                EffectiveReceiverContract::Whole => h.update(&[1]),
+                EffectiveReceiverContract::Bounded(map) => {
+                    h.update(&[2]);
+                    h.update(&(map.len() as u64).to_le_bytes());
+                    for (k, &w) in map {
+                        hash_str(&mut h, k);
+                        h.update(&[u8::from(w)]);
+                    }
+                }
+            }
+            h.update(&(func.scope_contracts.len() as u64).to_le_bytes());
+            for c in &func.scope_contracts {
+                h.update(&c.region.to_le_bytes());
+                h.update(&[u8::from(c.write), u8::from(c.place)]);
+            }
+            h.update(&(func.callback_bounds.len() as u64).to_le_bytes());
+            for cb in &func.callback_bounds {
+                h.update(&(cb.param_index as u64).to_le_bytes());
+                h.update(&[u8::from(cb.sync_only)]);
+                h.update(&(cb.scope_perms.len() as u64).to_le_bytes());
+                for sp in &cb.scope_perms {
+                    h.update(&sp.region.to_le_bytes());
+                    h.update(&[u8::from(sp.write), u8::from(sp.place)]);
+                }
+            }
+            h.update(&[u8::from(func.may_suspend)]);
+        }
+        h.digest()
+    }
+}
+
+/// Extracts the cross-package effective signature for module `target_idx`.
+pub fn extract_effective_signature(
+    modules: &[ModuleInput<'_>],
+    target_idx: usize,
+    target_src: &str,
+) -> Result<EffectiveModuleSignature, Vec<Diagnostic>> {
+    let mut types = Types::default();
+    let mut diags = Vec::new();
+    let collected = items::collect_program(modules, &mut types, &mut diags);
+    if !diags.is_empty() {
+        return Err(diags);
+    }
+    let target = &modules[target_idx];
+    let target_mid = ModIdx(target_idx as u32);
+    let susp = compute_module_suspend_summary(target.ast, target_src);
+
+    // Collect public ADT names and public-field sets from the AST so we can scan
+    // private fields for sibling borrows of public fields (`§12 L528–L529`).
+    let mut pub_adts: BTreeSet<String> = BTreeSet::new();
+    let mut ast_private_borrows: BTreeMap<String, BTreeMap<String, bool>> = BTreeMap::new();
+    let mut pub_fn_asts: BTreeMap<String, &ast::Function> = BTreeMap::new();
+    for item in &target.ast.items {
+        match &item.kind {
+            ast::ItemKind::Aggregate(agg) if item.public => {
+                pub_adts.insert(agg.name.clone());
+                let pub_fields: BTreeSet<&str> = agg
+                    .fields
+                    .iter()
+                    .filter(|f| f.public)
+                    .map(|f| f.name.as_str())
+                    .collect();
+                let mut borrows: BTreeMap<String, bool> = BTreeMap::new();
+                for f in &agg.fields {
+                    if !f.public {
+                        collect_sibling_borrows_in_type(&f.ty, &pub_fields, &mut borrows);
+                    }
+                }
+                ast_private_borrows.insert(agg.name.clone(), borrows);
+                for m in &agg.methods {
+                    if m.public
+                        && let ast::ItemKind::Function(f) = &m.kind
+                    {
+                        pub_fn_asts.insert(format!("{}.{}", agg.name, f.name), f);
+                    }
+                }
+            }
+            ast::ItemKind::Enum(en) if item.public => {
+                pub_adts.insert(en.name.clone());
+            }
+            ast::ItemKind::Function(f) if item.public => {
+                pub_fn_asts.insert(f.name.clone(), f);
+            }
+            ast::ItemKind::Impl(imp) => {
+                if let ast::TypeKind::Named { path, .. } = &imp.target.kind
+                    && let Some(tname) = path.last()
+                {
+                    for member in &imp.members {
+                        if member.public
+                            && let ast::ItemKind::Function(f) = &member.kind
+                        {
+                            pub_fn_asts.insert(format!("{tname}.{}", f.name), f);
+                        }
+                    }
+                }
+            }
+            ast::ItemKind::Aggregate(_)
+            | ast::ItemKind::Enum(_)
+            | ast::ItemKind::Function(_)
+            | ast::ItemKind::Import(_)
+            | ast::ItemKind::Trait(_)
+            | ast::ItemKind::TypeAlias(_)
+            | ast::ItemKind::Const(_)
+            | ast::ItemKind::Extern { .. }
+            | ast::ItemKind::Meta(_) => {}
+        }
+    }
+
+    let mut adts = BTreeMap::new();
+    for (idx, adt) in collected.adts.iter().enumerate() {
+        if adt.module != target_mid {
+            continue;
+        }
+        let short_name = strip_module_prefix(&adt.name, &target.path);
+        if !pub_adts.contains(&short_name) {
+            continue;
+        }
+        let adt_ref = AdtRef(idx as u32);
+        let generic_args: Vec<Ty> = (0..adt.generics.len())
+            .map(|i| types.intern(TyData::Param(i as u32)))
+            .collect();
+        let region_args: Vec<Option<u32>> = (0..adt.region_params).map(Some).collect();
+        let self_ty = types.intern_adt(adt_ref, generic_args, region_args);
+        let gen_infos: Vec<items::GenericInfo> = adt
+            .generics
+            .iter()
+            .enumerate()
+            .map(|(i, n)| items::GenericInfo {
+                name: n.clone(),
+                const_ty: None,
+                copy: false,
+                sync_drop: false,
+                store_element: false,
+                maybe_linear: adt.maybe_linear_params.get(i).copied().unwrap_or(false),
+                send: true,
+                share: true,
+                callable: None,
+                traits: Vec::new(),
+            })
+            .collect();
+
+        let is_send = collected.is_send(self_ty, &gen_infos, &mut types);
+        let is_share = collected.is_share(self_ty, &gen_infos, &mut types);
+        let is_linear = collected.is_linear(self_ty, &gen_infos, &mut types);
+        let is_copy = adt.kind != AdtKind::Resource
+            && !adt.user_drop
+            && !adt.is_linear
+            && adt.scope_addr.is_none()
+            && adt.variants.iter().all(|v| {
+                v.fields
+                    .iter()
+                    .all(|f| ty_is_copy_simple(f.ty, &collected, &types))
+            });
+        let is_stable_addr = !adt.is_linear
+            && (adt.scope_addr.is_some()
+                || adt.variants.iter().all(|v| {
+                    v.fields
+                        .iter()
+                        .all(|f| ty_is_stable_addr(f.ty, &collected, &types))
+                }));
+        let needs_drop = adt.user_drop
+            || adt.scope_addr.is_some()
+            || adt.variants.iter().any(|v| {
+                v.fields
+                    .iter()
+                    .any(|f| ty_needs_drop(f.ty, &collected, &types, &mut Vec::new()))
+            });
+
+        let mut type_variances = vec![Variance::Bivariant; adt.generics.len()];
+        let mut region_variances = vec![Variance::Bivariant; adt.region_params as usize];
+        for v in &adt.variants {
+            for f in &v.fields {
+                accumulate_variances(
+                    f.ty,
+                    Variance::Covariant,
+                    &types,
+                    &mut type_variances,
+                    &mut region_variances,
+                );
+            }
+        }
+
+        let public_fields = if adt.kind == AdtKind::Enum {
+            Vec::new()
+        } else {
+            adt.variants
+                .first()
+                .map(|v| {
+                    v.fields
+                        .iter()
+                        .filter(|f| f.public)
+                        .map(|f| {
+                            (
+                                f.name.clone(),
+                                format_ty_canonical(f.ty, &collected, &types),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        let mut drop_contracts = Vec::new();
+        for fdecl in &collected.fns {
+            if fdecl.role == FnRoleSpec::Drop(adt_ref) {
+                for clause in &fdecl.state_contracts {
+                    if let zil_ir::body::StateContractClause::ScopeAccess {
+                        scope_region,
+                        write,
+                        place,
+                    } = *clause
+                    {
+                        drop_contracts.push(EffectiveScopePerm {
+                            region: scope_region,
+                            write,
+                            place,
+                        });
+                    }
+                }
+            }
+        }
+        drop_contracts.sort();
+        drop_contracts.dedup();
+
+        let private_borrows_of_public = ast_private_borrows.remove(&short_name).unwrap_or_default();
+
+        adts.insert(
+            short_name.clone(),
+            EffectiveAdtSig {
+                name: short_name,
+                is_send,
+                is_share,
+                is_linear,
+                is_copy,
+                is_stable_addr,
+                needs_drop,
+                scope_addr: adt.scope_addr,
+                type_variances,
+                region_variances,
+                public_fields,
+                private_borrows_of_public,
+                drop_contracts,
+            },
+        );
+    }
+
+    let mut functions = BTreeMap::new();
+    for fdecl in &collected.fns {
+        if fdecl.module != target_mid || fdecl.role != FnRoleSpec::Normal {
+            continue;
+        }
+        let short_name = strip_module_prefix(&fdecl.name, &target.path);
+        let Some(ast_fn) = pub_fn_asts.get(&short_name) else {
+            continue;
+        };
+
+        let param_types: Vec<String> = fdecl
+            .params
+            .iter()
+            .map(|p| format_ty_canonical(p.ty, &collected, &types))
+            .collect();
+        let result_type = format_ty_canonical(fdecl.result, &collected, &types);
+
+        let receiver_contract = extract_receiver_contract(ast_fn, fdecl, &types);
+
+        let mut scope_contracts = Vec::new();
+        for clause in &fdecl.state_contracts {
+            if let zil_ir::body::StateContractClause::ScopeAccess {
+                scope_region,
+                write,
+                place,
+            } = *clause
+            {
+                scope_contracts.push(EffectiveScopePerm {
+                    region: scope_region,
+                    write,
+                    place,
+                });
+            }
+        }
+        scope_contracts.sort();
+        scope_contracts.dedup();
+
+        let callback_bounds = extract_callback_bounds(ast_fn, &fdecl.region_params);
+        let may_suspend = susp.may_suspend(ast_fn);
+
+        functions.insert(
+            short_name.clone(),
+            EffectiveFnSig {
+                name: short_name,
+                type_params: fdecl.generics.len(),
+                region_params: fdecl.region_params.len(),
+                param_types,
+                result_type,
+                receiver_contract,
+                scope_contracts,
+                callback_bounds,
+                may_suspend,
+            },
+        );
+    }
+
+    Ok(EffectiveModuleSignature {
+        module_path: target.path.clone(),
+        adts,
+        functions,
+    })
+}
+
+/// Checks whether upgrading `old` to `new` preserves cross-package compatibility
+/// (`zil_scope.md §7.3, §12 L520–L521, L528–L529, L531`).
+pub fn check_effective_sig_compat(
+    old: &EffectiveModuleSignature,
+    new: &EffectiveModuleSignature,
+) -> Vec<EffectiveSigBreak> {
+    let mut breaks = Vec::new();
+
+    for (name, old_adt) in &old.adts {
+        let Some(new_adt) = new.adts.get(name) else {
+            breaks.push(EffectiveSigBreak::RemovedItem { item: name.clone() });
+            continue;
+        };
+        if old_adt.is_send && !new_adt.is_send {
+            breaks.push(EffectiveSigBreak::LostCapability {
+                item: name.clone(),
+                capability: "Send",
+            });
+        }
+        if old_adt.is_share && !new_adt.is_share {
+            breaks.push(EffectiveSigBreak::LostCapability {
+                item: name.clone(),
+                capability: "Share",
+            });
+        }
+        if old_adt.is_copy && !new_adt.is_copy {
+            breaks.push(EffectiveSigBreak::LostCapability {
+                item: name.clone(),
+                capability: "Copy",
+            });
+        }
+        if old_adt.is_stable_addr && !new_adt.is_stable_addr {
+            breaks.push(EffectiveSigBreak::LostCapability {
+                item: name.clone(),
+                capability: "StableAddr",
+            });
+        }
+        if !old_adt.is_linear && new_adt.is_linear {
+            breaks.push(EffectiveSigBreak::GainedObligation {
+                item: name.clone(),
+                obligation: "Linear",
+            });
+        }
+        if !old_adt.needs_drop && new_adt.needs_drop {
+            breaks.push(EffectiveSigBreak::GainedObligation {
+                item: name.clone(),
+                obligation: "Drop",
+            });
+        }
+        if old_adt.scope_addr != new_adt.scope_addr {
+            breaks.push(EffectiveSigBreak::SignatureMismatch {
+                item: name.clone(),
+                detail: format!(
+                    "scope addressing changed from {:?} to {:?}",
+                    old_adt.scope_addr, new_adt.scope_addr
+                ),
+            });
+        }
+        // Check public fields borrowed by private fields & borrow mode (`§12 L528–L529`).
+        let mut all_borrowed: BTreeSet<&String> = BTreeSet::new();
+        all_borrowed.extend(old_adt.private_borrows_of_public.keys());
+        all_borrowed.extend(new_adt.private_borrows_of_public.keys());
+        for field in all_borrowed {
+            let old_m = old_adt.private_borrows_of_public.get(field).copied();
+            let new_m = new_adt.private_borrows_of_public.get(field).copied();
+            // Adding a new borrow of a public field, or upgrading `^` to `~`, is breaking.
+            let breaking = match (old_m, new_m) {
+                (None, Some(_)) => true,
+                (Some(false), Some(true)) => true,
+                (Some(_), None) | (Some(true), Some(false)) => false,
+                (a, b) => a != b,
+            };
+            if breaking {
+                breaks.push(EffectiveSigBreak::ChangedPrivateBorrowOfPublic {
+                    adt: name.clone(),
+                    field: field.clone(),
+                    old_exclusive: old_m,
+                    new_exclusive: new_m,
+                });
+            }
+        }
+        // Check variance weakening (e.g. Covariant -> Invariant).
+        for (pi, (&ov, &nv)) in old_adt
+            .type_variances
+            .iter()
+            .zip(new_adt.type_variances.iter())
+            .enumerate()
+        {
+            if !variance_compat(ov, nv) {
+                breaks.push(EffectiveSigBreak::ChangedVariance {
+                    adt: name.clone(),
+                    param_index: pi,
+                });
+            }
+        }
+        // Check public fields compatibility.
+        for (pf, pty) in &old_adt.public_fields {
+            if !new_adt
+                .public_fields
+                .iter()
+                .any(|(nf, nty)| nf == pf && nty == pty)
+            {
+                breaks.push(EffectiveSigBreak::SignatureMismatch {
+                    item: format!("{name}.{pf}"),
+                    detail: format!("public field `{pf}: {pty}` removed or changed"),
+                });
+            }
+        }
+    }
+
+    for (name, old_fn) in &old.functions {
+        let Some(new_fn) = new.functions.get(name) else {
+            breaks.push(EffectiveSigBreak::RemovedItem { item: name.clone() });
+            continue;
+        };
+        if old_fn.param_types != new_fn.param_types || old_fn.result_type != new_fn.result_type {
+            breaks.push(EffectiveSigBreak::SignatureMismatch {
+                item: name.clone(),
+                detail: "parameter or return types changed".to_string(),
+            });
+        }
+        if !old_fn.may_suspend && new_fn.may_suspend {
+            breaks.push(EffectiveSigBreak::GainedMaySuspend { item: name.clone() });
+        }
+        // Receiver contract compatibility: new must not demand more permissions than old.
+        match (&old_fn.receiver_contract, &new_fn.receiver_contract) {
+            (EffectiveReceiverContract::Whole, _) => {}
+            (EffectiveReceiverContract::None, EffectiveReceiverContract::None) => {}
+            (EffectiveReceiverContract::Bounded(_), EffectiveReceiverContract::Whole) => {
+                breaks.push(EffectiveSigBreak::ExpandedContract {
+                    item: name.clone(),
+                    detail: "bounded `with self{...}` widened to whole receiver".to_string(),
+                });
+            }
+            (
+                EffectiveReceiverContract::Bounded(old_map),
+                EffectiveReceiverContract::Bounded(new_map),
+            ) => {
+                for (field, &new_write) in new_map {
+                    match old_map.get(field).copied() {
+                        None => breaks.push(EffectiveSigBreak::ExpandedContract {
+                            item: name.clone(),
+                            detail: format!("receiver contract added access to `{field}`"),
+                        }),
+                        Some(false) if new_write => {
+                            breaks.push(EffectiveSigBreak::ExpandedContract {
+                                item: name.clone(),
+                                detail: format!(
+                                    "receiver contract upgraded `{field}` from `^` to `~`"
+                                ),
+                            })
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+            _ => {
+                breaks.push(EffectiveSigBreak::ExpandedContract {
+                    item: name.clone(),
+                    detail: "receiver contract shape changed".to_string(),
+                });
+            }
+        }
+        // Scope contract compatibility: new must not demand more scope permissions than old.
+        for nsp in &new_fn.scope_contracts {
+            let covered = old_fn.scope_contracts.iter().any(|osp| {
+                osp.region == nsp.region && (!nsp.write || osp.write) && (!nsp.place || osp.place)
+            });
+            if !covered && !old_fn.scope_contracts.is_empty() {
+                breaks.push(EffectiveSigBreak::ExpandedContract {
+                    item: name.clone(),
+                    detail: format!(
+                        "scope contract for region {} expanded (write={}, place={})",
+                        nsp.region, nsp.write, nsp.place
+                    ),
+                });
+            }
+        }
+        // Callback upper-bound compatibility (contravariant: new must NOT narrow the
+        // permissions accepted by a callback parameter, `§7.3, §12 L531`).
+        for old_cb in &old_fn.callback_bounds {
+            let Some(new_cb) = new_fn
+                .callback_bounds
+                .iter()
+                .find(|c| c.param_index == old_cb.param_index)
+            else {
+                continue;
+            };
+            if !old_cb.sync_only && new_cb.sync_only {
+                breaks.push(EffectiveSigBreak::NarrowedCallbackUpperBound {
+                    item: name.clone(),
+                    param_index: old_cb.param_index,
+                    detail: "callback parameter narrowed to `with sync`".to_string(),
+                });
+            }
+            for osp in &old_cb.scope_perms {
+                let still_allowed = new_cb.scope_perms.iter().any(|nsp| {
+                    nsp.region == osp.region
+                        && (!osp.write || nsp.write)
+                        && (!osp.place || nsp.place)
+                });
+                if !still_allowed {
+                    breaks.push(EffectiveSigBreak::NarrowedCallbackUpperBound {
+                        item: name.clone(),
+                        param_index: old_cb.param_index,
+                        detail: format!(
+                            "callback upper bound narrowed for region {} (old write={}, place={})",
+                            osp.region, osp.write, osp.place
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    breaks
+}
+
+fn variance_compat(old: Variance, new: Variance) -> bool {
+    match (old, new) {
+        (a, b) if a == b => true,
+        (_, Variance::Bivariant) => true,
+        (Variance::Invariant, _) => true,
+        _ => false,
+    }
+}
+
+fn collect_source_ref_names(
+    src: &ast::SourceRef,
+    pub_fields: &BTreeSet<&str>,
+    unique: bool,
+    out: &mut BTreeMap<String, bool>,
+) {
+    match src {
+        ast::SourceRef::Path(parts) => {
+            if let Some(first) = parts.first()
+                && pub_fields.contains(first.as_str())
+            {
+                let e = out.entry(first.clone()).or_insert(false);
+                if unique {
+                    *e = true;
+                }
+            }
+        }
+        ast::SourceRef::Set(items) => {
+            for item in items {
+                collect_source_ref_names(item, pub_fields, unique, out);
+            }
+        }
+    }
+}
+
+fn collect_sibling_borrows_in_type(
+    ty: &ast::TypeRef,
+    pub_fields: &BTreeSet<&str>,
+    out: &mut BTreeMap<String, bool>,
+) {
+    match &ty.kind {
+        ast::TypeKind::Ref {
+            ty: pointee,
+            unique,
+            source,
+        } => {
+            if let Some(src) = source {
+                collect_source_ref_names(src, pub_fields, *unique, out);
+            }
+            collect_sibling_borrows_in_type(pointee, pub_fields, out);
+        }
+        ast::TypeKind::Named { args, .. } => {
+            for arg in args {
+                if let ast::GenericArg::Type(t) = arg {
+                    collect_sibling_borrows_in_type(t, pub_fields, out);
+                }
+            }
+        }
+        ast::TypeKind::Tuple(elems) | ast::TypeKind::Union(elems) => {
+            for e in elems {
+                collect_sibling_borrows_in_type(e, pub_fields, out);
+            }
+        }
+        ast::TypeKind::Array { element, .. }
+        | ast::TypeKind::Optional { ty: element }
+        | ast::TypeKind::ScopePtr { ty: element, .. }
+        | ast::TypeKind::RawPtr { ty: element, .. }
+        | ast::TypeKind::Group(element)
+        | ast::TypeKind::Relaxed(element) => {
+            collect_sibling_borrows_in_type(element, pub_fields, out);
+        }
+        ast::TypeKind::ErrorUnion { ok, err } => {
+            collect_sibling_borrows_in_type(ok, pub_fields, out);
+            collect_sibling_borrows_in_type(err, pub_fields, out);
+        }
+        ast::TypeKind::Function { params, result, .. }
+        | ast::TypeKind::ForeignFunction { params, result, .. } => {
+            for p in params {
+                collect_sibling_borrows_in_type(p, pub_fields, out);
+            }
+            collect_sibling_borrows_in_type(result, pub_fields, out);
+        }
+        ast::TypeKind::Dyn { .. }
+        | ast::TypeKind::ForScope { .. }
+        | ast::TypeKind::Impl(_)
+        | ast::TypeKind::MetaEval(_)
+        | ast::TypeKind::MetaSplice(_)
+        | ast::TypeKind::MetaBlock(_) => {}
+    }
+}
+
+fn extract_receiver_contract(
+    ast_fn: &ast::Function,
+    fdecl: &items::FnDecl<'_>,
+    types: &Types,
+) -> EffectiveReceiverContract {
+    let has_recv = fdecl.self_ty.is_some()
+        && fdecl
+            .params
+            .first()
+            .is_some_and(|p| matches!(types.data(p.ty), TyData::Ref { .. }));
+    if !has_recv {
+        return EffectiveReceiverContract::None;
+    }
+    let Some(contract) = &ast_fn.with_contract else {
+        return EffectiveReceiverContract::Whole;
+    };
+    let mut saw_self = false;
+    let mut map: BTreeMap<String, bool> = BTreeMap::new();
+    for item in &contract.items {
+        if let ast::ContractItem::Access(access) = item
+            && matches!(access.scope, ast::AccessTarget::SelfReceiver)
+        {
+            saw_self = true;
+            match &access.mode {
+                ast::AccessMode::Write => return EffectiveReceiverContract::Whole,
+                ast::AccessMode::Read => {
+                    map.insert("*".to_string(), false);
+                }
+                ast::AccessMode::Fields(fas) => {
+                    for fa in fas {
+                        if let ast::FieldAccess::Field {
+                            path,
+                            wildcard,
+                            unique,
+                            ..
+                        } = fa
+                        {
+                            let key = if *wildcard {
+                                "_".to_string()
+                            } else {
+                                path.join(".")
+                            };
+                            let e = map.entry(key).or_insert(false);
+                            if *unique {
+                                *e = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if saw_self {
+        EffectiveReceiverContract::Bounded(map)
+    } else {
+        EffectiveReceiverContract::Whole
+    }
+}
+
+fn extract_callback_bounds(
+    ast_fn: &ast::Function,
+    region_params: &[String],
+) -> Vec<EffectiveCallbackBound> {
+    let mut out = Vec::new();
+    for (idx, p) in ast_fn.params.iter().enumerate() {
+        if let Some(contract) = find_fn_type_with_contract(&p.ty) {
+            let mut scope_perms = Vec::new();
+            let mut sync_only = false;
+            for item in &contract.items {
+                match item {
+                    ast::ContractItem::Sync(_) => sync_only = true,
+                    ast::ContractItem::Access(access) => {
+                        if let ast::AccessTarget::Scope(sr) = &access.scope {
+                            let ridx = sr
+                                .as_single_name()
+                                .and_then(|n| region_params.iter().rposition(|r| r == n))
+                                .unwrap_or(0) as u32;
+                            let (write, place) = match &access.mode {
+                                ast::AccessMode::Read => (false, false),
+                                ast::AccessMode::Write => (true, true),
+                                ast::AccessMode::Fields(fas) => (
+                                    fas.iter().any(|fa| {
+                                        matches!(fa, ast::FieldAccess::Field { unique: true, .. })
+                                    }),
+                                    fas.iter()
+                                        .any(|fa| matches!(fa, ast::FieldAccess::Place(_))),
+                                ),
+                            };
+                            scope_perms.push(EffectiveScopePerm {
+                                region: ridx,
+                                write,
+                                place,
+                            });
+                        }
+                    }
+                }
+            }
+            scope_perms.sort();
+            scope_perms.dedup();
+            out.push(EffectiveCallbackBound {
+                param_index: idx,
+                scope_perms,
+                sync_only,
+            });
+        }
+    }
+    out
+}
+
+fn find_fn_type_with_contract(ty: &ast::TypeRef) -> Option<&ast::Contract> {
+    match &ty.kind {
+        ast::TypeKind::Function { contract, .. } => contract.as_ref(),
+        ast::TypeKind::Ref { ty: pointee, .. }
+        | ast::TypeKind::Group(pointee)
+        | ast::TypeKind::Optional { ty: pointee } => find_fn_type_with_contract(pointee),
+        ast::TypeKind::Named { args, .. } => args.iter().find_map(|a| {
+            if let ast::GenericArg::Type(t) = a {
+                find_fn_type_with_contract(t)
+            } else {
+                None
+            }
+        }),
+        ast::TypeKind::Dyn { .. }
+        | ast::TypeKind::ScopePtr { .. }
+        | ast::TypeKind::RawPtr { .. }
+        | ast::TypeKind::Tuple(_)
+        | ast::TypeKind::Array { .. }
+        | ast::TypeKind::ForeignFunction { .. }
+        | ast::TypeKind::ErrorUnion { .. }
+        | ast::TypeKind::Union(_)
+        | ast::TypeKind::ForScope { .. }
+        | ast::TypeKind::Relaxed(_)
+        | ast::TypeKind::Impl(_)
+        | ast::TypeKind::MetaEval(_)
+        | ast::TypeKind::MetaSplice(_)
+        | ast::TypeKind::MetaBlock(_) => None,
+    }
+}
+
+fn strip_module_prefix(full: &str, mod_path: &str) -> String {
+    if mod_path.is_empty() {
+        return full.to_string();
+    }
+    let dot_prefix = format!("{mod_path}.");
+    if let Some(rest) = full.strip_prefix(&dot_prefix) {
+        return rest.to_string();
+    }
+    let colon_prefix = format!("{mod_path}::");
+    full.strip_prefix(&colon_prefix).unwrap_or(full).to_string()
+}
+
+fn accumulate_variances(
+    ty: Ty,
+    pos: Variance,
+    types: &Types,
+    ty_vars: &mut [Variance],
+    reg_vars: &mut [Variance],
+) {
+    match types.data(ty) {
+        TyData::Param(i) => {
+            if let Some(slot) = ty_vars.get_mut(*i as usize) {
+                *slot = slot.combine(pos);
+            }
+        }
+        TyData::Ref {
+            region,
+            mutable,
+            pointee,
+        } => {
+            if let Some(r) = region
+                && let Some(slot) = reg_vars.get_mut(*r as usize)
+            {
+                *slot = slot.combine(pos);
+            }
+            let inner_pos = if *mutable { Variance::Invariant } else { pos };
+            accumulate_variances(*pointee, inner_pos, types, ty_vars, reg_vars);
+        }
+        TyData::ScopePtr { scope, pointee, .. } => {
+            if let Some(r) = scope
+                && let Some(slot) = reg_vars.get_mut(*r as usize)
+            {
+                *slot = slot.combine(Variance::Invariant);
+            }
+            accumulate_variances(*pointee, Variance::Invariant, types, ty_vars, reg_vars);
+        }
+        TyData::RawPtr { write, pointee } => {
+            let inner_pos = if *write { Variance::Invariant } else { pos };
+            accumulate_variances(*pointee, inner_pos, types, ty_vars, reg_vars);
+        }
+        TyData::Opaque(
+            OpaqueKind::Cell(inner) | OpaqueKind::Mutex(inner) | OpaqueKind::MutexGuard(inner),
+        ) => {
+            accumulate_variances(*inner, Variance::Invariant, types, ty_vars, reg_vars);
+        }
+        TyData::Opaque(OpaqueKind::OwnedStore(inner) | OpaqueKind::Pool(inner)) => {
+            accumulate_variances(*inner, pos, types, ty_vars, reg_vars);
+        }
+        TyData::Tuple(elems) | TyData::Union(elems) => {
+            for e in elems {
+                accumulate_variances(*e, pos, types, ty_vars, reg_vars);
+            }
+        }
+        TyData::Array { element, .. }
+        | TyData::ArrayConst { element, .. }
+        | TyData::Slice(element)
+        | TyData::Managed(element)
+        | TyData::Desc(element) => {
+            accumulate_variances(*element, pos, types, ty_vars, reg_vars);
+        }
+        TyData::ErrorUnion { ok, err } => {
+            accumulate_variances(*ok, pos, types, ty_vars, reg_vars);
+            accumulate_variances(*err, pos, types, ty_vars, reg_vars);
+        }
+        TyData::Adt { args, regions, .. } => {
+            for a in args {
+                accumulate_variances(*a, pos, types, ty_vars, reg_vars);
+            }
+            for r in regions {
+                if let Some(ri) = r
+                    && let Some(slot) = reg_vars.get_mut(*ri as usize)
+                {
+                    *slot = slot.combine(pos);
+                }
+            }
+        }
+        TyData::FnPtr { params, result } => {
+            for p in params {
+                accumulate_variances(*p, pos.invert(), types, ty_vars, reg_vars);
+            }
+            accumulate_variances(*result, pos, types, ty_vars, reg_vars);
+        }
+        TyData::Unit
+        | TyData::Bool
+        | TyData::Never
+        | TyData::Int(_)
+        | TyData::Float(_)
+        | TyData::Opaque(_)
+        | TyData::Closure { .. }
+        | TyData::ImplCallable { .. }
+        | TyData::Dyn { .. }
+        | TyData::OwnedDyn { .. }
+        | TyData::SelfParam
+        | TyData::Assoc { .. }
+        | TyData::ConstParam(_)
+        | TyData::ConstU32(_)
+        | TyData::Type
+        | TyData::Var(_)
+        | TyData::Error => {}
+    }
+}
+
+fn ty_is_copy_simple(ty: Ty, items: &Items<'_>, types: &Types) -> bool {
+    match types.data(ty) {
+        TyData::Unit
+        | TyData::Bool
+        | TyData::Never
+        | TyData::Int(_)
+        | TyData::Float(_)
+        | TyData::RawPtr { .. }
+        | TyData::ScopePtr { .. }
+        | TyData::FnPtr { .. } => true,
+        TyData::Ref { mutable, .. } => !mutable,
+        TyData::Tuple(elems) => elems.iter().all(|e| ty_is_copy_simple(*e, items, types)),
+        TyData::Array { element, .. } => ty_is_copy_simple(*element, items, types),
+        TyData::Adt { adt, .. } => {
+            let d = items.adt(*adt);
+            d.kind != AdtKind::Resource
+                && !d.user_drop
+                && !d.is_linear
+                && d.scope_addr.is_none()
+                && d.variants.iter().all(|v| {
+                    v.fields
+                        .iter()
+                        .all(|f| ty_is_copy_simple(f.ty, items, types))
+                })
+        }
+        TyData::Slice(_)
+        | TyData::Managed(_)
+        | TyData::Desc(_)
+        | TyData::Opaque(_)
+        | TyData::ErrorUnion { .. }
+        | TyData::Union(_)
+        | TyData::Closure { .. }
+        | TyData::ImplCallable { .. }
+        | TyData::Dyn { .. }
+        | TyData::OwnedDyn { .. }
+        | TyData::Param(_)
+        | TyData::SelfParam
+        | TyData::Assoc { .. }
+        | TyData::ArrayConst { .. }
+        | TyData::ConstParam(_)
+        | TyData::ConstU32(_)
+        | TyData::Type
+        | TyData::Var(_)
+        | TyData::Error => false,
+    }
+}
+
+fn ty_is_stable_addr(ty: Ty, items: &Items<'_>, types: &Types) -> bool {
+    match types.data(ty) {
+        TyData::Opaque(
+            OpaqueKind::OwnedStore(_)
+            | OpaqueKind::ByteBuffer
+            | OpaqueKind::Pool(_)
+            | OpaqueKind::ScopeArena(_),
+        )
+        | TyData::OwnedDyn { .. }
+        | TyData::ScopePtr { .. } => true,
+        TyData::Adt { adt, .. } => items.adt(*adt).scope_addr.is_some(),
+        TyData::Unit
+        | TyData::Bool
+        | TyData::Never
+        | TyData::Int(_)
+        | TyData::Float(_)
+        | TyData::Tuple(_)
+        | TyData::Union(_)
+        | TyData::Array { .. }
+        | TyData::ArrayConst { .. }
+        | TyData::Slice(_)
+        | TyData::Ref { .. }
+        | TyData::RawPtr { .. }
+        | TyData::Managed(_)
+        | TyData::Desc(_)
+        | TyData::Opaque(_)
+        | TyData::ErrorUnion { .. }
+        | TyData::FnPtr { .. }
+        | TyData::Closure { .. }
+        | TyData::ImplCallable { .. }
+        | TyData::Dyn { .. }
+        | TyData::Param(_)
+        | TyData::SelfParam
+        | TyData::Assoc { .. }
+        | TyData::ConstParam(_)
+        | TyData::ConstU32(_)
+        | TyData::Type
+        | TyData::Var(_)
+        | TyData::Error => false,
+    }
+}
+
+fn ty_needs_drop(ty: Ty, items: &Items<'_>, types: &Types, seen: &mut Vec<AdtRef>) -> bool {
+    match types.data(ty) {
+        TyData::Managed(_)
+        | TyData::OwnedDyn { .. }
+        | TyData::Opaque(
+            OpaqueKind::OwnedStore(_)
+            | OpaqueKind::ByteBuffer
+            | OpaqueKind::Pool(_)
+            | OpaqueKind::ScopeArena(_)
+            | OpaqueKind::Mutex(_)
+            | OpaqueKind::MutexGuard(_)
+            | OpaqueKind::Task { .. }
+            | OpaqueKind::Registration(_)
+            | OpaqueKind::AsyncRegistration(_),
+        ) => true,
+        TyData::Opaque(OpaqueKind::Cell(inner)) => ty_needs_drop(*inner, items, types, seen),
+        TyData::Tuple(elems) | TyData::Union(elems) => {
+            elems.iter().any(|e| ty_needs_drop(*e, items, types, seen))
+        }
+        TyData::Array { element, .. } | TyData::ArrayConst { element, .. } => {
+            ty_needs_drop(*element, items, types, seen)
+        }
+        TyData::ErrorUnion { ok, err } => {
+            ty_needs_drop(*ok, items, types, seen) || ty_needs_drop(*err, items, types, seen)
+        }
+        TyData::Adt { adt, args, .. } => {
+            if seen.contains(adt) {
+                return false;
+            }
+            seen.push(*adt);
+            let d = items.adt(*adt);
+            if d.user_drop || d.scope_addr.is_some() {
+                return true;
+            }
+            if args.iter().any(|a| ty_needs_drop(*a, items, types, seen)) {
+                return true;
+            }
+            d.variants.iter().any(|v| {
+                v.fields
+                    .iter()
+                    .any(|f| ty_needs_drop(f.ty, items, types, seen))
+            })
+        }
+        TyData::Unit
+        | TyData::Bool
+        | TyData::Never
+        | TyData::Int(_)
+        | TyData::Float(_)
+        | TyData::Slice(_)
+        | TyData::Ref { .. }
+        | TyData::ScopePtr { .. }
+        | TyData::RawPtr { .. }
+        | TyData::Desc(_)
+        | TyData::Opaque(_)
+        | TyData::FnPtr { .. }
+        | TyData::Closure { .. }
+        | TyData::ImplCallable { .. }
+        | TyData::Dyn { .. }
+        | TyData::Param(_)
+        | TyData::SelfParam
+        | TyData::Assoc { .. }
+        | TyData::ConstParam(_)
+        | TyData::ConstU32(_)
+        | TyData::Type
+        | TyData::Var(_)
+        | TyData::Error => false,
+    }
+}
+
+fn format_ty_canonical(ty: Ty, items: &Items<'_>, types: &Types) -> String {
+    match types.data(ty) {
+        TyData::Unit => "()".to_string(),
+        TyData::Bool => "bool".to_string(),
+        TyData::Never => "never".to_string(),
+        TyData::Int(i) => format!("{i:?}"),
+        TyData::Float(f) => format!("{f:?}"),
+        TyData::Param(i) => format!("T{i}"),
+        TyData::SelfParam => "Self".to_string(),
+        TyData::Ref {
+            region,
+            mutable,
+            pointee,
+        } => {
+            let sigil = if *mutable { "~" } else { "^" };
+            let r = region.map(|i| format!("r{i}")).unwrap_or_default();
+            format!("{}{sigil}{r}", format_ty_canonical(*pointee, items, types))
+        }
+        TyData::ScopePtr {
+            scope,
+            pointee,
+            addr,
+        } => {
+            let r = scope.map(|i| format!("r{i}")).unwrap_or_default();
+            format!(
+                "{}@{r}:{addr:?}",
+                format_ty_canonical(*pointee, items, types)
+            )
+        }
+        TyData::RawPtr { write, pointee } => {
+            let sigil = if *write { "~&" } else { "^&" };
+            format!("{}{sigil}", format_ty_canonical(*pointee, items, types))
+        }
+        TyData::Tuple(elems) => {
+            let parts: Vec<String> = elems
+                .iter()
+                .map(|e| format_ty_canonical(*e, items, types))
+                .collect();
+            format!("({})", parts.join(","))
+        }
+        TyData::ErrorUnion { ok, err } => format!(
+            "{}!{}",
+            format_ty_canonical(*ok, items, types),
+            format_ty_canonical(*err, items, types)
+        ),
+        TyData::Adt {
+            adt, args, regions, ..
+        } => {
+            let name = items.adt(*adt).name.clone();
+            if args.is_empty() && regions.is_empty() {
+                name
+            } else {
+                let mut parts: Vec<String> = regions
+                    .iter()
+                    .map(|r| r.map(|i| format!("@r{i}")).unwrap_or_else(|| "@_".into()))
+                    .collect();
+                parts.extend(args.iter().map(|a| format_ty_canonical(*a, items, types)));
+                format!("{name}<{}>", parts.join(","))
+            }
+        }
+        TyData::Opaque(k) => format!("Opaque({k:?})"),
+        TyData::FnPtr { params, result } => {
+            let ps: Vec<String> = params
+                .iter()
+                .map(|p| format_ty_canonical(*p, items, types))
+                .collect();
+            format!(
+                "fn({})->{}",
+                ps.join(","),
+                format_ty_canonical(*result, items, types)
+            )
+        }
+        other @ (TyData::Union(_)
+        | TyData::Array { .. }
+        | TyData::Slice(_)
+        | TyData::Managed(_)
+        | TyData::Desc(_)
+        | TyData::Closure { .. }
+        | TyData::ImplCallable { .. }
+        | TyData::Dyn { .. }
+        | TyData::OwnedDyn { .. }
+        | TyData::Assoc { .. }
+        | TyData::ArrayConst { .. }
+        | TyData::ConstParam(_)
+        | TyData::ConstU32(_)
+        | TyData::Type
+        | TyData::Var(_)
+        | TyData::Error) => format!("{other:?}"),
+    }
+}

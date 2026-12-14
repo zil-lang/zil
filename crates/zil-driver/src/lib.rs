@@ -661,6 +661,7 @@ impl CompilationSession {
         // Recursively discover imported modules when compiling from a filesystem path.
         struct LoadedMod {
             logical_path: String,
+            fs_path: Option<PathBuf>,
             file_id: u32,
             fingerprint: Fingerprint,
             text: String,
@@ -669,6 +670,7 @@ impl CompilationSession {
         }
         let mut loaded: Vec<LoadedMod> = vec![LoadedMod {
             logical_path: String::new(),
+            fs_path: fs::canonicalize(&source.path).ok(),
             file_id: source.file_id.0,
             fingerprint: source.fingerprint(),
             text: source.text.clone(),
@@ -764,6 +766,19 @@ impl CompilationSession {
                         } else {
                             // Leave unresolved for typeck to report a clean E-NAME-UNRESOLVED.
                             continue;
+                        }
+                    } else if let Some(project) = options.project.as_deref()
+                        && let Some(importer_path) = loaded[idx].fs_path.as_deref()
+                    {
+                        let Some(mod_file) =
+                            project.resolve(importer_path, &imp_path, imp_span).ok()
+                        else {
+                            continue;
+                        };
+                        PendingSource::File {
+                            path: mod_file,
+                            file_id: FileId(next_id),
+                            module_id: ModuleId(next_id),
                         }
                     } else if let Some(root_dir) = search_root {
                         let Some(mod_file) =
@@ -889,8 +904,10 @@ impl CompilationSession {
                             return report;
                         }
                     };
+                    let mod_fs_path = fs::canonicalize(&mod_unit.path).ok();
                     loaded.push(LoadedMod {
                         logical_path: logical,
+                        fs_path: mod_fs_path,
                         file_id: mod_unit.file_id.0,
                         fingerprint: mod_unit.fingerprint(),
                         text: mod_unit.text,
@@ -990,8 +1007,10 @@ impl CompilationSession {
                             return report;
                         }
                     };
+                    let mod_fs_path = fs::canonicalize(&mod_unit.path).ok();
                     loaded.push(LoadedMod {
                         logical_path: logical,
+                        fs_path: mod_fs_path,
                         file_id: mod_unit.file_id.0,
                         fingerprint: keys[i].text_fp,
                         text: mod_unit.text,

@@ -24,6 +24,7 @@
     "spec/pod-store-elements.md",
     "spec/reserved-module-trait-names.md",
     "spec/returned-capture-provenance.md",
+    "spec/scope.md",
     "spec/semantic-kernel.md",
     "spec/semantic-scopes.md",
     "spec/shared-dyn-dispatch.md",

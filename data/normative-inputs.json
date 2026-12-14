@@ -3,25 +3,25 @@
   "manifest": "spec/authority-manifest.json",
   "algorithm": "sha256 of sorted path + NUL + sha256 + LF entries",
   "tier_hashes": {
-    "language_spec": "97ffb8b91b1f8b7694f1104874ad67f4029daccd5360ac232fa4412bcd957e68",
-    "compiler_contracts": "25781523c57c050ee0c15ee7459015fb50dde9c06c2b872994052f3a0b419653",
+    "language_spec": "c68ead1922e5f705b61b6c4894f8e3a93e3f339da328c9e61e5bdde3dc67a875",
+    "compiler_contracts": "867427afedfe3dbdc6f9598d1fb67612c24d373a2bde743fe6c6933e37711101",
     "validation_contracts": "854f3e77804d0dc997ab166dc6e904d55e9ba1a79320a93267c3492955e713d2"
   },
   "files": {
-    "_zil_design.md": "61a982d4ba9dc698b1275fc2546ff0a52784f56822099d8ae20e0f7881b12b6c",
+    "_zil_design.md": "4ccebb83ca3e15ebe7b10222fcc6da81b6b5664c72b650e52e5c980cf93e93c4",
     "docs/architecture/compiler.md": "7f5e0d9fa94d545c9029d5405c5ff94a9824d204fe5624c2745a2f0d475f5de8",
     "policy/dependencies.json": "6efd6b0e7a3480950b195fafc14794ef9286885acfeae756afde07d184962dc4",
-    "spec/README.md": "2ea534962951e9d8acdebe16c7603decd5cf6c9500cf350a183aae79d071bd08",
+    "spec/README.md": "38b9f6154c6df57bdeaf2beb6bcefbd4b4e0dc667542bf3f026fb4d325f4059f",
     "spec/affine-mutex.md": "b1b58791ed113881a3d7c927b8360e1dcb662eec34527260e074e71106c5edee",
     "spec/analysis-inventory-sharing.md": "ad84b40465356ec3af07fe916120066b9185da4f61efbf8fee5bfa7318a62921",
     "spec/attributes.json": "6c44e6decee8fead4c9542e38e7b40057b23d27a142c38458eef8854738121fa",
-    "spec/authority-manifest.json": "61151a9f9d30f8600d6be0ba76684a645e2befedfb644535aeb065bb866cb378",
+    "spec/authority-manifest.json": "7c2db7e3144aae48e9d66441e54d67f5e8ef7772caa2f9c919f285d0da1af741",
     "spec/closure-receiver-borrows.md": "583ca65100b6b355ca6c3554293fbe7d5b8b0574d5455c6829a9967cbc8483dd",
     "spec/diagnostics.json": "f4dd54d228ee87375c12168bee728d2b2f99bb3bc1170ae875dea97cec94d9ae",
     "spec/dyn-implementation-witnesses.md": "428331d97f4584faa561b1a2884fb9a97ee2326ff61d8d96b9796985b2dd3d33",
     "spec/error-union-construction.md": "b3a27bdb2395673eaf622b141a6c1c885c5d57ea8556efbceee1224762ac1174",
     "spec/grammar.ebnf": "0aec33e460fe141e078860faafa0920f926fbf8dce66d3848dcdecf795f8a519",
-    "spec/interfaces.json": "6c0b017c81ff666f83d91c239e265861cd98b3711373c227f13fe4d73a036a5a",
+    "spec/interfaces.json": "378079a4d9b7714753d99961120481296e96d6802a75c0f6b9c0c77515070eff",
     "spec/mutable-stored-holder.md": "ee4ce5a9523fffdd56463dd66cd96dce0c64c5179e8d0b431ef0fe33392d8f2c",
     "spec/ordinary-store-ownership.md": "7b905c5dc4b1e3432dd38a1eb1732bf3cdf1d5fbf69204dac1e19b3888534891",
     "spec/ordinary-values-and-cleanup.md": "38c1967ea80ba6b6624e1d146147e1845041db6f216c2a6bd376f78c3d9c4a2c",
@@ -29,6 +29,7 @@
     "spec/pod-store-elements.md": "6730351a62828283a8e41089003df91cd8f58059e685a99b47baf9dced98c255",
     "spec/reserved-module-trait-names.md": "57596233f79ac7b3094ffb41e427d4711463a5efc0d52c7b7ca9fc11838de2ba",
     "spec/returned-capture-provenance.md": "13c69f2153155474f0ac5861ee3ba172862dd5f82cb2f2b855d03535218bfa1b",
+    "spec/scope.md": "a96a166595f5ba8a4ffd9e6d47b1955f591e9994de769ad7a9346b59bcb6a666",
     "spec/semantic-kernel.md": "3a40d11cfa668948fe7e6da6086ecc4ecf7dd5926a3ded2fb3a442e7acb2279f",
     "spec/semantic-scopes.md": "cf63cf826332374eb33abce2761b6e3f9771341967435cb05efb3956e0b9950a",
     "spec/shared-dyn-dispatch.md": "d1c272c34674c70c12e5fdd05c44cb98d5deb323edd0b6884ae506d6c71ea7e5",
@@ -40,5 +41,5 @@
     "spec/trait-method-lending.md": "4d2fa0f9e57e8fbe89df84de8eb0e3ae06fcd8a59c7f36f120d32b8bd28dce55",
     "validation/product-gates.json": "e9829d6efca138bfdb17152b252047929b72c64fa2e26186217dea1f00d33311"
   },
-  "normative_hash": "eaaf4a60b1188b69dd02813029a1183cbfbeddfba8689f5280687e9b44b3803c"
+  "normative_hash": "26461c339a27f1fc400204ec876113c03662811e12d576238d5b26a30619a853"
 }

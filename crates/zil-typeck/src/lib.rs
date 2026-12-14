@@ -11,6 +11,7 @@
 mod build;
 mod diag;
 mod drop_elab;
+mod effective_sig;
 mod incremental;
 mod infer;
 mod items;
@@ -19,6 +20,11 @@ mod thir;
 mod ty;
 
 pub use build::Limits;
+pub use effective_sig::{
+    EffectiveAdtSig, EffectiveCallbackBound, EffectiveFnSig, EffectiveModuleSignature,
+    EffectiveReceiverContract, EffectiveScopePerm, EffectiveSigBreak, Variance,
+    check_effective_sig_compat, extract_effective_signature,
+};
 pub use incremental::{
     IncrementalBaseline, ModuleDepRecord, compute_module_dep_records, compute_reusable_modules,
     module_export_signature_fp,

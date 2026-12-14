@@ -8,7 +8,7 @@
 
 use zil_llvm_api::model::{
     Arg, AtomicOrdering, AtomicRmwOp, Attr, Block, Function, Global, Inst, Item, Linkage, Module,
-    Op, Param, Signature, Ty, Val,
+    Op, Param, Signature, TbaaNode, TbaaOperand, Ty, Val,
 };
 
 #[derive(Clone, Debug)]
@@ -54,6 +54,8 @@ pub fn build_structured_module(
             let (func, next_i) = parse_define(line, &raw_lines, i)?;
             items.push(Item::Function(func));
             i = next_i;
+        } else if line.starts_with('!') && line.contains(" = !{") {
+            items.push(Item::TbaaNode(parse_tbaa_node(line)?));
         } else {
             return Err(StructuredBuildError::new(format!(
                 "unexpected top-level IR line: {line}"
@@ -66,6 +68,67 @@ pub fn build_structured_module(
         fingerprint: fingerprint.to_owned(),
         items,
     })
+}
+
+fn parse_tbaa_node(line: &str) -> Result<TbaaNode, StructuredBuildError> {
+    let (lhs, rhs) = line
+        .split_once(" = ")
+        .ok_or_else(|| StructuredBuildError::new(format!("malformed metadata node: {line}")))?;
+    let id = lhs
+        .trim()
+        .strip_prefix('!')
+        .ok_or_else(|| StructuredBuildError::new(format!("expected !N metadata id: {line}")))?
+        .parse::<u32>()
+        .map_err(|_| StructuredBuildError::new(format!("invalid metadata id in: {line}")))?;
+    let mut cur = Cursor::new(rhs.trim());
+    cur.expect_char('!')?;
+    cur.expect_char('{')?;
+    let mut operands = Vec::new();
+    cur.skip_ws();
+    if !cur.eat_char('}') {
+        loop {
+            cur.skip_ws();
+            if cur.eat_str("!\"") {
+                let start = cur.pos;
+                while let Some(c) = cur.peek_char() {
+                    if c == '"' {
+                        break;
+                    }
+                    cur.advance(c.len_utf8());
+                }
+                let s = cur.s[start..cur.pos].to_owned();
+                cur.expect_char('"')?;
+                operands.push(TbaaOperand::Str(s));
+            } else if cur.eat_char('!') {
+                let ref_id = cur.parse_u32()?;
+                operands.push(TbaaOperand::Node(ref_id));
+            } else if cur.eat_word("i64") {
+                cur.skip_ws();
+                let start = cur.pos;
+                while let Some(c) = cur.peek_char() {
+                    if c.is_ascii_digit() {
+                        cur.advance(1);
+                    } else {
+                        break;
+                    }
+                }
+                let val = cur.s[start..cur.pos].parse::<u64>().map_err(|_| {
+                    StructuredBuildError::new(format!("invalid i64 metadata operand in: {line}"))
+                })?;
+                operands.push(TbaaOperand::I64(val));
+            } else {
+                return Err(StructuredBuildError::new(format!(
+                    "unsupported TBAA metadata operand in: {line}"
+                )));
+            }
+            cur.skip_ws();
+            if cur.eat_char('}') {
+                break;
+            }
+            cur.expect_char(',')?;
+        }
+    }
+    Ok(TbaaNode { id, operands })
 }
 
 fn parse_named_type(line: &str) -> Result<Item, StructuredBuildError> {
@@ -359,6 +422,10 @@ fn parse_fn_header(
                         cur.advance("signext".len());
                         pattrs.push(Attr::SignExt);
                     }
+                    Some("noalias") => {
+                        cur.advance("noalias".len());
+                        pattrs.push(Attr::NoAlias);
+                    }
                     _ => break,
                 }
             }
@@ -530,6 +597,7 @@ fn parse_instruction(stmt: &str) -> Result<Inst, StructuredBuildError> {
         .take_word()
         .ok_or_else(|| StructuredBuildError::new(format!("missing opcode in: {stmt}")))?;
 
+    let mut tbaa: Option<u32> = None;
     let op = match opcode {
         "alloca" => {
             let ty = cur.parse_type()?;
@@ -564,6 +632,7 @@ fn parse_instruction(stmt: &str) -> Result<Inst, StructuredBuildError> {
                 cur.expect_word("ptr")?;
                 let ptr = cur.parse_val(&Ty::Ptr)?;
                 let align = parse_optional_align(&mut cur)?;
+                tbaa = parse_optional_tbaa(&mut cur)?;
                 Op::Load { ty, ptr, align }
             }
         }
@@ -597,6 +666,7 @@ fn parse_instruction(stmt: &str) -> Result<Inst, StructuredBuildError> {
                 cur.expect_word("ptr")?;
                 let ptr = cur.parse_val(&Ty::Ptr)?;
                 let align = parse_optional_align(&mut cur)?;
+                tbaa = parse_optional_tbaa(&mut cur)?;
                 Op::Store {
                     arg: Arg::new(ty, val),
                     ptr,
@@ -886,6 +956,10 @@ fn parse_instruction(stmt: &str) -> Result<Inst, StructuredBuildError> {
                                 cur.advance("signext".len());
                                 aattrs.push(Attr::SignExt);
                             }
+                            Some("noalias") => {
+                                cur.advance("noalias".len());
+                                aattrs.push(Attr::NoAlias);
+                            }
                             _ => break,
                         }
                     }
@@ -947,7 +1021,7 @@ fn parse_instruction(stmt: &str) -> Result<Inst, StructuredBuildError> {
         }
     };
 
-    Ok(Inst::new(result, op))
+    Ok(Inst::new(result, op).with_tbaa(tbaa))
 }
 
 fn natural_align(ty: &Ty) -> u32 {
@@ -961,13 +1035,30 @@ fn natural_align(ty: &Ty) -> u32 {
 
 fn parse_optional_align(cur: &mut Cursor<'_>) -> Result<u32, StructuredBuildError> {
     cur.skip_ws();
+    let saved = cur.pos;
     if cur.eat_char(',') {
         cur.skip_ws();
         if cur.eat_word("align") {
             return cur.parse_u32();
         }
+        cur.pos = saved;
     }
     Ok(0)
+}
+
+fn parse_optional_tbaa(cur: &mut Cursor<'_>) -> Result<Option<u32>, StructuredBuildError> {
+    cur.skip_ws();
+    let saved = cur.pos;
+    if cur.eat_char(',') {
+        cur.skip_ws();
+        if cur.eat_str("!tbaa") {
+            cur.skip_ws();
+            cur.expect_char('!')?;
+            return Ok(Some(cur.parse_u32()?));
+        }
+        cur.pos = saved;
+    }
+    Ok(None)
 }
 
 fn parse_ordering(cur: &mut Cursor<'_>) -> Result<AtomicOrdering, StructuredBuildError> {

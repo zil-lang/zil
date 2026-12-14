@@ -89,6 +89,20 @@ fn original(module: &Module) -> String {
                     s.push('\n');
                 }
             }
+            Item::TbaaNode(node) => {
+                write!(s, "!{} = !{{", node.id).unwrap();
+                for (i, op) in node.operands.iter().enumerate() {
+                    if i != 0 {
+                        s.push_str(", ");
+                    }
+                    match op {
+                        TbaaOperand::Str(name) => write!(s, "!\"{name}\"").unwrap(),
+                        TbaaOperand::Node(id) => write!(s, "!{id}").unwrap(),
+                        TbaaOperand::I64(val) => write!(s, "i64 {val}").unwrap(),
+                    }
+                }
+                s.push_str("}\n");
+            }
         }
     }
     s
@@ -111,12 +125,18 @@ fn write_inst(s: &mut String, i: &Inst) {
             if *align != 0 {
                 write!(s, ", align {align}").unwrap();
             }
+            if let Some(tbaa) = i.tbaa {
+                write!(s, ", !tbaa !{tbaa}").unwrap();
+            }
             Ok(())
         }
         Op::Store { arg, ptr, align } => {
             write!(s, "store {arg}, ptr {ptr}").unwrap();
             if *align != 0 {
                 write!(s, ", align {align}").unwrap();
+            }
+            if let Some(tbaa) = i.tbaa {
+                write!(s, ", !tbaa !{tbaa}").unwrap();
             }
             Ok(())
         }

@@ -69,6 +69,16 @@ pub fn check_module(
             ),
         });
     }
+    if let Err((function, _region, _write, _place)) =
+        zil_semantics::verify_scope_access_contracts(&module)
+    {
+        return Err(CheckError {
+            function,
+            kind: CheckErrorKind::CertificateShape(
+                "function or Drop cleanup violates declared scope access contract",
+            ),
+        });
+    }
     let sigs = Sigs {
         functions: &fn_sigs,
         foreigns: &module.foreigns,

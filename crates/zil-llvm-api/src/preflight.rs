@@ -240,6 +240,7 @@ fn attrs(a: &[Attr], ty: Option<&Ty>) -> Result<()> {
         }
         match (x, ty) {
             (Attr::ZeroExt | Attr::SignExt, Some(Ty::Int(1 | 8 | 16 | 32 | 64))) => {}
+            (Attr::NoAlias, Some(Ty::Ptr)) => {}
             (Attr::NonLazyBind | Attr::NoInline | Attr::NoBuiltin | Attr::NoReturn, None) => {}
             _ => return fail("attribute is invalid for its machine ABI position"),
         }
@@ -1376,6 +1377,7 @@ fn validate_metered<const COLLECT_SCHEDULE: bool>(
         symbols: BTreeMap::new(),
         valid_named: RefCell::new(BTreeMap::new()),
     };
+    let mut tbaa_ids: BTreeSet<u32> = BTreeSet::new();
     for item in &module.items {
         meter.pay(1)?;
         match item {
@@ -1391,6 +1393,21 @@ fn validate_metered<const COLLECT_SCHEDULE: bool>(
                     return fail(format!("duplicate/invalid global symbol {name}"));
                 }
             }
+            Item::TbaaNode(node) => {
+                if !tbaa_ids.insert(node.id) {
+                    return fail(format!("duplicate TBAA metadata node !{}", node.id));
+                }
+                for op in &node.operands {
+                    if let crate::model::TbaaOperand::Node(ref_id) = *op
+                        && (ref_id >= node.id || !tbaa_ids.contains(&ref_id))
+                    {
+                        return fail(format!(
+                            "TBAA node !{} references undeclared or non-earlier node !{ref_id}",
+                            node.id
+                        ));
+                    }
+                }
+            }
         }
     }
     let mut functions = BTreeMap::new();
@@ -1399,6 +1416,7 @@ fn validate_metered<const COLLECT_SCHEDULE: bool>(
         meter.pay(1)?;
         match item {
             Item::NamedType(n, _) => world.check_ty(&Ty::Named(n.clone()), false)?,
+            Item::TbaaNode(_) => {}
             Item::Global(g) => {
                 if g.linkage == Linkage::AvailableExternally {
                     return fail("available-externally globals are not supported");
@@ -1428,6 +1446,20 @@ fn validate_metered<const COLLECT_SCHEDULE: bool>(
                     && (f.linkage.is_local() || f.linkage == Linkage::AvailableExternally)
                 {
                     return fail("local function without definition");
+                }
+                if let Some(blocks) = &f.blocks {
+                    for b in blocks {
+                        for inst in &b.instructions {
+                            if let Some(tid) = inst.tbaa {
+                                if !matches!(inst.op, Op::Load { .. } | Op::Store { .. }) {
+                                    return fail("TBAA metadata only valid on Load/Store");
+                                }
+                                if !tbaa_ids.contains(&tid) {
+                                    return fail(format!("unknown TBAA metadata node !{tid}"));
+                                }
+                            }
+                        }
+                    }
                 }
                 if COLLECT_SCHEDULE {
                     functions.insert(f.name.clone(), function::<true>(&world, f, &mut scratch)?);

@@ -23,7 +23,7 @@ pub(crate) fn check_drop_bindings(module: &Module) -> Result<(), CheckError> {
         if !allows_drop {
             return Err(fail(i, "cleanup entry of a type without a user drop"));
         }
-        if def.type_params != 0 || def.region_params != 0 || f.sig.type_params != 0 {
+        if def.type_params != 0 || f.sig.type_params != 0 {
             return Err(fail(i, "generic cleanup entry"));
         }
         let param_ok = match f.sig.params.as_slice() {
