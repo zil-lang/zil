@@ -115,16 +115,29 @@ impl EventSink for CounterSink {
     }
 }
 
-// Owning sink recording structured event lines into a managed ByteBuffer.
-pub package AuditLogSink {
-    manages log: ByteBuffer;
+// Owning sink recording structured event lines into a Vec<u8>.
+pub struct AuditLogSink {
+    log: Vec<u8>;
     pub events: i32
 }
 
-fn append_bytes(dst: ByteBuffer, src: [u8]^) -> bool {
+fn push_byte_bool(dst: Vec<u8>~, b: u8) -> bool {
+    let cur = dst.len()
+    if cur >= dst.capacity() {
+        var next: i64 = 16
+        if cur >= 16 { next = cur * 2 }
+        if !dst.reserve(next) { return false }
+    }
+    match dst.try_push(b) {
+        .ok(()) => { return true },
+        .err(_) => { return false }
+    }
+}
+
+fn append_bytes(dst: Vec<u8>~, src: [u8]^) -> bool {
     var i: i64 = 0
     while i < src.len() {
-        if !bytes_push(dst, src[i]) {
+        if !push_byte_bool(dst, src[i]) {
             return false
         }
         i += 1
@@ -132,11 +145,11 @@ fn append_bytes(dst: ByteBuffer, src: [u8]^) -> bool {
     return true
 }
 
-fn append_i32(dst: ByteBuffer, v: i32) -> bool {
+fn append_i32(dst: Vec<u8>~, v: i32) -> bool {
     let dec = int.format_i32(v)
     var i: i64 = 0
     while i < dec.len {
-        if !bytes_push(dst, dec.bytes[i]) {
+        if !push_byte_bool(dst, dec.bytes[i]) {
             return false
         }
         i += 1
@@ -147,59 +160,59 @@ fn append_i32(dst: ByteBuffer, v: i32) -> bool {
 impl EventSink for AuditLogSink {
     fn on_complete(self: Self~, job_id: i32, value: i32, ticks: i32) -> i32 {
         self.events += 1
-        let _ = append_bytes(self.log, "OK#")
-        let _ = append_i32(self.log, job_id)
-        let _ = append_bytes(self.log, "=")
-        let _ = append_i32(self.log, value)
-        let _ = append_bytes(self.log, "@")
-        let _ = append_i32(self.log, ticks)
-        let _ = append_bytes(self.log, ";")
+        let _ = append_bytes(self.log~, "OK#")
+        let _ = append_i32(self.log~, job_id)
+        let _ = append_bytes(self.log~, "=")
+        let _ = append_i32(self.log~, value)
+        let _ = append_bytes(self.log~, "@")
+        let _ = append_i32(self.log~, ticks)
+        let _ = append_bytes(self.log~, ";")
         return self.events
     }
 
     fn on_cancel(self: Self~, job_id: i32, ticks: i32) -> i32 {
         self.events += 1
-        let _ = append_bytes(self.log, "CANCEL#")
-        let _ = append_i32(self.log, job_id)
-        let _ = append_bytes(self.log, "@")
-        let _ = append_i32(self.log, ticks)
-        let _ = append_bytes(self.log, ";")
+        let _ = append_bytes(self.log~, "CANCEL#")
+        let _ = append_i32(self.log~, job_id)
+        let _ = append_bytes(self.log~, "@")
+        let _ = append_i32(self.log~, ticks)
+        let _ = append_bytes(self.log~, ";")
         return self.events
     }
 
     fn summary_metric(self: Self^) -> i32 {
-        return self.events * 1000 + i32(bytes_len(self.log))
+        return self.events * 1000 + i32(self.log.len())
     }
 }
 
-pub fn build_default_sinks() -> Store<OwnedDyn<dyn EventSink>>!SchedulerError contract { result(create) } {
-    let sinks: Store<OwnedDyn<dyn EventSink>> = store_new()
-    if !store_reserve(sinks, 2) {
+pub fn build_default_sinks() -> Vec<OwnedDyn<dyn EventSink>>!SchedulerError {
+    var sinks: Vec<OwnedDyn<dyn EventSink>> = Vec.new()
+    if !sinks.reserve(2) {
         return SchedulerError.Allocation
     }
     match owned_dyn::<dyn EventSink>(CounterSink { completed: 0, cancelled: 0, checksum: 0 }) {
         .err(_) => { return SchedulerError.Allocation },
         .ok(counter) => {
-            match store_push(sinks, counter) {
+            match sinks.try_push(counter) {
                 .err(_) => { return SchedulerError.Allocation },
-                .ok(_) => {}
+                .ok(()) => {}
             }
         }
     }
-    let buf = bytes_new()
-    if !bytes_reserve(buf, 128) {
+    var buf: Vec<u8> = Vec.new()
+    if !buf.reserve(128) {
         return SchedulerError.Allocation
     }
-    match owned_dyn::<dyn EventSink>(AuditLogSink { log: give buf, events: 0 }) {
+    match owned_dyn::<dyn EventSink>(AuditLogSink { log: buf, events: 0 }) {
         .err(_) => { return SchedulerError.Allocation },
         .ok(audit) => {
-            match store_push(sinks, audit) {
+            match sinks.try_push(audit) {
                 .err(_) => { return SchedulerError.Allocation },
-                .ok(_) => {}
+                .ok(()) => {}
             }
         }
     }
-    return give sinks
+    return sinks
 }
 
 // Cooperative suspending helper performing one unit of work and yielding.
@@ -210,13 +223,13 @@ fn run_work_step(acc: i32~, step: i32, weight: i32) {
     task_yield()
 }
 
-// Transfer-safe cooperative worker: owns a scratch ByteBuffer to prove
+// Transfer-safe cooperative worker: owns a scratch Vec<u8> to prove
 // deterministic single-drop cleanup on both normal completion and mid-flight cancel.
 pub fn cooperative_worker(job_id: i32, steps: i32, weight: i32) -> i32 {
-    let scratch = bytes_new()
-    let _ = bytes_reserve(scratch, 16)
-    let _ = bytes_push(scratch, u8(65 + (job_id % 26)))
-    var acc = i32(bytes_len(scratch)) - 1
+    var scratch: Vec<u8> = Vec.new()
+    let _ = scratch.reserve(16)
+    let _ = scratch.try_push(u8(65 + (job_id % 26)))
+    var acc = i32(scratch.len()) - 1
     var step = 0
     while step < steps {
         run_work_step(acc~, step, weight)
@@ -243,7 +256,7 @@ pub fn parse_manifest_line(line: [u8]^, default_id: i32) -> Option<JobSpec>!Sche
         return Option.None()
     }
     // Format: "<steps> <weight>" or "<id> <steps> <weight>"
-    var fields = store_new()
+    var fields: Vec<i32> = Vec.new()
     var i: i64 = 0
     while i < trimmed.len() {
         while i < trimmed.len() && (trimmed[i] == 32u8 || trimmed[i] == 9u8) {
@@ -259,29 +272,30 @@ pub fn parse_manifest_line(line: [u8]^, default_id: i32) -> Option<JobSpec>!Sche
         match int.parse_i32(trimmed[start..i]) {
             .err(_) => { return SchedulerError.InvalidManifest },
             .ok(val) => {
-                if !store_reserve(fields, store_len(fields) + 1) {
+                let next = fields.len() + 1
+                if !fields.reserve(next) {
                     return SchedulerError.Allocation
                 }
-                match store_push(fields, val) {
+                match fields.try_push(val) {
                     .err(_) => { return SchedulerError.Allocation },
-                    .ok(_) => {}
+                    .ok(()) => {}
                 }
             }
         }
     }
-    let count = store_len(fields)
+    let count = fields.len()
     if count == 2 {
-        let steps = store_at(fields, 0).*
-        let weight = store_at(fields, 1).*
+        let steps = fields.at(0).*
+        let weight = fields.at(1).*
         if steps < 0 || weight < 0 {
             return SchedulerError.InvalidManifest
         }
         return Option.Some(JobSpec { id: default_id, steps: steps, weight: weight })
     }
     if count == 3 {
-        let id = store_at(fields, 0).*
-        let steps = store_at(fields, 1).*
-        let weight = store_at(fields, 2).*
+        let id = fields.at(0).*
+        let steps = fields.at(1).*
+        let weight = fields.at(2).*
         if id <= 0 || steps < 0 || weight < 0 {
             return SchedulerError.InvalidManifest
         }

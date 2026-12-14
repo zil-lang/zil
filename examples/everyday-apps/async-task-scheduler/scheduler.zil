@@ -1,11 +1,11 @@
 // Bounded-concurrency cooperative round-robin async task scheduler.
-// Pulls arbitrary-length job queues from `Store<jobs.JobSpec>`, schedules
+// Pulls arbitrary-length job queues from `Vec<jobs.JobSpec>`, schedules
 // concurrent waves of up to 3 live `Task<i32>` workers simultaneously, enforces
 // per-job and global tick budgets via explicit `task_request_cancel ->
 // task_poll_close -> task_finish_destroy`, proves every `jobs.JobHandle`
 // transition (`Queued -> Running -> Completed | Cancelled`) via `match h.state`
 // state-protocol refinement, and fans out events to heterogeneous
-// `Store<OwnedDyn<dyn jobs.EventSink>>`.
+// `Vec<OwnedDyn<dyn jobs.EventSink>>`.
 import jobs
 import std.io
 import std.int
@@ -31,41 +31,42 @@ fn close_and_destroy_task(t: Managed<Task<i32>>) {
 }
 
 fn notify_complete(
-    sinks: Store<OwnedDyn<dyn jobs.EventSink>>,
+    sinks: Vec<OwnedDyn<dyn jobs.EventSink>>~,
     job_id: i32,
     value: i32,
     ticks: i32,
 ) {
-    let n = store_len(sinks)
+    let n = sinks.len()
     var i: i64 = 0
     while i < n {
-        let s = store_at_mut(sinks, i)
+        let s = sinks.at_mut(i)
         let _ = s.on_complete(job_id, value, ticks)
         i += 1
     }
 }
 
 fn notify_cancel(
-    sinks: Store<OwnedDyn<dyn jobs.EventSink>>,
+    sinks: Vec<OwnedDyn<dyn jobs.EventSink>>~,
     job_id: i32,
     ticks: i32,
 ) {
-    let n = store_len(sinks)
+    let n = sinks.len()
     var i: i64 = 0
     while i < n {
-        let s = store_at_mut(sinks, i)
+        let s = sinks.at_mut(i)
         let _ = s.on_cancel(job_id, ticks)
         i += 1
     }
 }
 
-fn push_handle(dst: Store<jobs.JobHandle>, h: jobs.JobHandle) -> void!jobs.SchedulerError {
-    if !store_reserve(dst, store_len(dst) + 1) {
+fn push_handle(dst: Vec<jobs.JobHandle>~, h: jobs.JobHandle) -> void!jobs.SchedulerError {
+    let next = dst.len() + 1
+    if !dst.reserve(next) {
         return jobs.SchedulerError.Allocation
     }
-    match store_push(dst, h) {
+    match dst.try_push(h) {
         .err(_) => { return jobs.SchedulerError.Allocation },
-        .ok(_) => { return () }
+        .ok(()) => { return () }
     }
 }
 
@@ -120,7 +121,7 @@ fn step_running_slot(
 fn dispatch_slot_step(
     task: Task<i32>~,
     handle: jobs.JobHandle~,
-    sinks: Store<OwnedDyn<dyn jobs.EventSink>>,
+    sinks: Vec<OwnedDyn<dyn jobs.EventSink>>~,
     per_job_budget: i32,
     completed: i32~,
     cancelled: i32~,
@@ -149,7 +150,7 @@ fn dispatch_slot_step(
 
 fn cancel_if_running(
     handle: jobs.JobHandle~,
-    sinks: Store<OwnedDyn<dyn jobs.EventSink>>,
+    sinks: Vec<OwnedDyn<dyn jobs.EventSink>>~,
     cancelled: i32~,
 ) {
     match handle.state {
@@ -169,9 +170,9 @@ fn cancel_if_running(
 }
 
 fn run_wave1(
-    specs: Store<jobs.JobSpec>,
-    handles: Store<jobs.JobHandle>,
-    sinks: Store<OwnedDyn<dyn jobs.EventSink>>,
+    specs: Vec<jobs.JobSpec>^,
+    handles: Vec<jobs.JobHandle>~,
+    sinks: Vec<OwnedDyn<dyn jobs.EventSink>>~,
     i0: i64,
     per_job_budget: i32,
     global_budget: i32,
@@ -179,7 +180,7 @@ fn run_wave1(
     completed: i32~,
     cancelled: i32~,
 ) -> void!jobs.SchedulerError {
-    let sp0 = store_at(specs, i0).*
+    let sp0 = specs.at(i0).*
     match task_create(jobs.cooperative_worker, sp0.id, sp0.steps, sp0.weight) {
         .err(_) => { return jobs.SchedulerError.TaskSpawn },
         .ok(raw0) => {
@@ -217,9 +218,9 @@ fn run_wave1(
 }
 
 fn run_wave2(
-    specs: Store<jobs.JobSpec>,
-    handles: Store<jobs.JobHandle>,
-    sinks: Store<OwnedDyn<dyn jobs.EventSink>>,
+    specs: Vec<jobs.JobSpec>^,
+    handles: Vec<jobs.JobHandle>~,
+    sinks: Vec<OwnedDyn<dyn jobs.EventSink>>~,
     i0: i64,
     i1: i64,
     per_job_budget: i32,
@@ -228,8 +229,8 @@ fn run_wave2(
     completed: i32~,
     cancelled: i32~,
 ) -> void!jobs.SchedulerError {
-    let sp0 = store_at(specs, i0).*
-    let sp1 = store_at(specs, i1).*
+    let sp0 = specs.at(i0).*
+    let sp1 = specs.at(i1).*
     match task_create(jobs.cooperative_worker, sp0.id, sp0.steps, sp0.weight) {
         .err(_) => { return jobs.SchedulerError.TaskSpawn },
         .ok(raw0) => {
@@ -301,9 +302,9 @@ fn run_wave2(
 }
 
 fn run_wave3(
-    specs: Store<jobs.JobSpec>,
-    handles: Store<jobs.JobHandle>,
-    sinks: Store<OwnedDyn<dyn jobs.EventSink>>,
+    specs: Vec<jobs.JobSpec>^,
+    handles: Vec<jobs.JobHandle>~,
+    sinks: Vec<OwnedDyn<dyn jobs.EventSink>>~,
     i0: i64,
     i1: i64,
     i2: i64,
@@ -313,9 +314,9 @@ fn run_wave3(
     completed: i32~,
     cancelled: i32~,
 ) -> void!jobs.SchedulerError {
-    let sp0 = store_at(specs, i0).*
-    let sp1 = store_at(specs, i1).*
-    let sp2 = store_at(specs, i2).*
+    let sp0 = specs.at(i0).*
+    let sp1 = specs.at(i1).*
+    let sp2 = specs.at(i2).*
     match task_create(jobs.cooperative_worker, sp0.id, sp0.steps, sp0.weight) {
         .err(_) => { return jobs.SchedulerError.TaskSpawn },
         .ok(raw0) => {
@@ -459,18 +460,18 @@ fn print_job_summary(h: jobs.JobHandle^) {
 // Each job may run at most `per_job_budget` ticks (0 = unlimited), and the
 // whole schedule runs at most `global_budget` scheduler rounds (0 = unlimited).
 pub fn run_schedule(
-    specs: Store<jobs.JobSpec>,
+    specs: Vec<jobs.JobSpec>^,
     per_job_budget: i32,
     global_budget: i32,
     verbose: bool,
 ) -> ScheduleReport!jobs.SchedulerError {
-    let total = store_len(specs)
-    let handles: Store<jobs.JobHandle> = store_new()
-    if !store_reserve(handles, total) {
+    let total = specs.len()
+    var handles: Vec<jobs.JobHandle> = Vec.new()
+    if !handles.reserve(total) {
         return jobs.SchedulerError.Allocation
     }
 
-    let sinks = jobs.build_default_sinks()!
+    var sinks = jobs.build_default_sinks()!
     var completed = 0
     var cancelled = 0
     var total_ticks = 0
@@ -478,7 +479,7 @@ pub fn run_schedule(
 
     while cursor < total {
         if global_budget > 0 && total_ticks >= global_budget {
-            let sp = store_at(specs, cursor).*
+            let sp = specs.at(cursor).*
             var h = jobs.JobHandle {
                 state: jobs.JobPhase.Queued,
                 id: sp.id,
@@ -489,8 +490,8 @@ pub fn run_schedule(
             }
             jobs.mark_job_cancelled(h~)
             cancelled += 1
-            notify_cancel(sinks, h.id, 0)
-            push_handle(handles, h)!
+            notify_cancel(sinks~, h.id, 0)
+            push_handle(handles~, h)!
             cursor += 1
             continue
         }
@@ -498,8 +499,8 @@ pub fn run_schedule(
         if remaining >= 3 {
             run_wave3(
                 specs,
-                handles,
-                sinks,
+                handles~,
+                sinks~,
                 cursor,
                 cursor + 1,
                 cursor + 2,
@@ -514,8 +515,8 @@ pub fn run_schedule(
             if remaining == 2 {
                 run_wave2(
                     specs,
-                    handles,
-                    sinks,
+                    handles~,
+                    sinks~,
                     cursor,
                     cursor + 1,
                     per_job_budget,
@@ -528,8 +529,8 @@ pub fn run_schedule(
             } else {
                 run_wave1(
                     specs,
-                    handles,
-                    sinks,
+                    handles~,
+                    sinks~,
                     cursor,
                     per_job_budget,
                     global_budget,
@@ -544,14 +545,14 @@ pub fn run_schedule(
 
     if verbose {
         var pi: i64 = 0
-        while pi < store_len(handles) {
-            print_job_summary(store_at(handles, pi))
+        while pi < handles.len() {
+            print_job_summary(handles.at(pi))
             pi += 1
         }
     }
 
-    let counter_checksum = store_at(sinks, 0).summary_metric()
-    let audit_metric = store_at(sinks, 1).summary_metric()
+    let counter_checksum = sinks.at(0).summary_metric()
+    let audit_metric = sinks.at(1).summary_metric()
 
     return ScheduleReport {
         completed: completed,

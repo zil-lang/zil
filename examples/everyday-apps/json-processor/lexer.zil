@@ -1,5 +1,4 @@
 // RFC 8259 JSON lexer and string unescaper.
-import std.store
 import std.string
 import std.utf8
 
@@ -54,9 +53,9 @@ pub fn bytes_eq(a: [u8]^, b: [u8]^) -> bool {
     return true
 }
 
-pub fn push_byte(buf: ByteBuffer, byte: u8) -> void!JsonError {
-    let cur = bytes_len(buf)
-    if cur >= bytes_capacity(buf) {
+pub fn push_byte(buf: Vec<u8>~, byte: u8) -> void!JsonError {
+    let cur = buf.len()
+    if cur >= buf.capacity() {
         var next: i64 = 32
         if cur >= 32 {
             if cur > 4611686018427387903 {
@@ -64,17 +63,17 @@ pub fn push_byte(buf: ByteBuffer, byte: u8) -> void!JsonError {
             }
             next = cur * 2
         }
-        if !bytes_reserve(buf, next) {
+        if !buf.reserve(next) {
             return JsonError.Allocation
         }
     }
-    if !bytes_push(buf, byte) {
-        return JsonError.Allocation
+    match buf.try_push(byte) {
+        .ok(()) => { return () },
+        .err(_) => { return JsonError.Allocation }
     }
-    return ()
 }
 
-pub fn push_slice(buf: ByteBuffer, slice: [u8]^) -> void!JsonError {
+pub fn push_slice(buf: Vec<u8>~, slice: [u8]^) -> void!JsonError {
     var at: i64 = 0
     while at < slice.len() {
         push_byte(buf, slice[at])!
@@ -128,9 +127,22 @@ fn match_keyword(src: [u8]^, pos: i64, kw: [u8]^) -> bool {
     return true
 }
 
-fn push_token(tokens: Store<Token>, tok: Token) -> void!JsonError {
-    match store.push_growing(tokens, tok) {
-        .ok(_) => { return () },
+fn push_token(tokens: Vec<Token>~, tok: Token) -> void!JsonError {
+    let cur = tokens.len()
+    if cur >= tokens.capacity() {
+        var next: i64 = 16
+        if cur >= 16 {
+            if cur > 4611686018427387903 {
+                return JsonError.Allocation
+            }
+            next = cur * 2
+        }
+        if !tokens.reserve(next) {
+            return JsonError.Allocation
+        }
+    }
+    match tokens.try_push(tok) {
+        .ok(()) => { return () },
         .err(_) => { return JsonError.Allocation }
     }
 }
@@ -247,63 +259,61 @@ fn scan_number(src: [u8]^, start: i64) -> i64!JsonError {
     return at
 }
 
-pub fn tokenize(src: [u8]^) -> Store<Token>!JsonError
-    contract { result(create) }
-{
-    let tokens: Store<Token> = store_new()
+pub fn tokenize(src: [u8]^) -> Vec<Token>!JsonError {
+    var tokens: Vec<Token> = Vec.new()
     var at: i64 = 0
     while at < src.len() {
         let ch = src[at]
         if is_ws(ch) {
             at += 1
         } else if ch == 123u8 {
-            push_token(tokens, Token { kind: TokenKind.LBrace, start: at, end: at + 1 })!
+            push_token(tokens~, Token { kind: TokenKind.LBrace, start: at, end: at + 1 })!
             at += 1
         } else if ch == 125u8 {
-            push_token(tokens, Token { kind: TokenKind.RBrace, start: at, end: at + 1 })!
+            push_token(tokens~, Token { kind: TokenKind.RBrace, start: at, end: at + 1 })!
             at += 1
         } else if ch == 91u8 {
-            push_token(tokens, Token { kind: TokenKind.LBracket, start: at, end: at + 1 })!
+            push_token(tokens~, Token { kind: TokenKind.LBracket, start: at, end: at + 1 })!
             at += 1
         } else if ch == 93u8 {
-            push_token(tokens, Token { kind: TokenKind.RBracket, start: at, end: at + 1 })!
+            push_token(tokens~, Token { kind: TokenKind.RBracket, start: at, end: at + 1 })!
             at += 1
         } else if ch == 58u8 {
-            push_token(tokens, Token { kind: TokenKind.Colon, start: at, end: at + 1 })!
+            push_token(tokens~, Token { kind: TokenKind.Colon, start: at, end: at + 1 })!
             at += 1
         } else if ch == 44u8 {
-            push_token(tokens, Token { kind: TokenKind.Comma, start: at, end: at + 1 })!
+            push_token(tokens~, Token { kind: TokenKind.Comma, start: at, end: at + 1 })!
             at += 1
         } else if ch == 34u8 {
             let end = scan_string(src, at)!
-            push_token(tokens, Token { kind: TokenKind.String, start: at, end: end })!
+            push_token(tokens~, Token { kind: TokenKind.String, start: at, end: end })!
             at = end
         } else if ch == 45u8 || is_digit(ch) {
             let end = scan_number(src, at)!
-            push_token(tokens, Token { kind: TokenKind.Number, start: at, end: end })!
+            push_token(tokens~, Token { kind: TokenKind.Number, start: at, end: end })!
             at = end
         } else if match_keyword(src, at, "true") {
-            push_token(tokens, Token { kind: TokenKind.True, start: at, end: at + 4 })!
+            push_token(tokens~, Token { kind: TokenKind.True, start: at, end: at + 4 })!
             at += 4
         } else if match_keyword(src, at, "false") {
-            push_token(tokens, Token { kind: TokenKind.False, start: at, end: at + 5 })!
+            push_token(tokens~, Token { kind: TokenKind.False, start: at, end: at + 5 })!
             at += 5
         } else if match_keyword(src, at, "null") {
-            push_token(tokens, Token { kind: TokenKind.Null, start: at, end: at + 4 })!
+            push_token(tokens~, Token { kind: TokenKind.Null, start: at, end: at + 4 })!
             at += 4
         } else {
             return JsonError.UnexpectedChar
         }
     }
-    push_token(tokens, Token { kind: TokenKind.Eof, start: src.len(), end: src.len() })!
-    return give tokens
+    push_token(tokens~, Token { kind: TokenKind.Eof, start: src.len(), end: src.len() })!
+    return tokens
 }
 
 pub fn unescape_string(src: [u8]^, start: i64, end: i64, byte_limit: i64) -> string.String!JsonError {
     if end - start < 2 || src[start] != 34u8 || src[end - 1] != 34u8 {
         return JsonError.UnterminatedString
     }
-    let out = bytes_new()
+    var out: Vec<u8> = Vec.new()
     var at = start + 1
     let inner_end = end - 1
     while at < inner_end {
@@ -312,28 +322,28 @@ pub fn unescape_string(src: [u8]^, start: i64, end: i64, byte_limit: i64) -> str
             at += 1
             let esc = src[at]
             if esc == 34u8 {
-                push_byte(out, 34u8)!
+                push_byte(out~, 34u8)!
                 at += 1
             } else if esc == 92u8 {
-                push_byte(out, 92u8)!
+                push_byte(out~, 92u8)!
                 at += 1
             } else if esc == 47u8 {
-                push_byte(out, 47u8)!
+                push_byte(out~, 47u8)!
                 at += 1
             } else if esc == 98u8 {
-                push_byte(out, 8u8)!
+                push_byte(out~, 8u8)!
                 at += 1
             } else if esc == 102u8 {
-                push_byte(out, 12u8)!
+                push_byte(out~, 12u8)!
                 at += 1
             } else if esc == 110u8 {
-                push_byte(out, 10u8)!
+                push_byte(out~, 10u8)!
                 at += 1
             } else if esc == 114u8 {
-                push_byte(out, 13u8)!
+                push_byte(out~, 13u8)!
                 at += 1
             } else if esc == 116u8 {
-                push_byte(out, 9u8)!
+                push_byte(out~, 9u8)!
                 at += 1
             } else if esc == 117u8 {
                 let u1 = parse_hex4(src, at + 1, inner_end)
@@ -360,17 +370,17 @@ pub fn unescape_string(src: [u8]^, start: i64, end: i64, byte_limit: i64) -> str
                 if width <= 0 {
                     return JsonError.InvalidEscape
                 }
-                push_slice(out, enc[0..width]^)!
+                push_slice(out~, enc[0..width]^)!
                 at += step
             } else {
                 return JsonError.InvalidEscape
             }
         } else {
-            push_byte(out, ch)!
+            push_byte(out~, ch)!
             at += 1
         }
     }
-    match string.from_utf8(bytes_view(out), byte_limit) {
+    match string.from_utf8(out.as_slice(), byte_limit) {
         .ok(s) => { return s },
         .err(_) => { return JsonError.InvalidUtf8 }
     }

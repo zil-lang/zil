@@ -29,31 +29,32 @@ fn print_report(rep: scheduler.ScheduleReport) {
     let _ = io.print("\n")
 }
 
-fn push_spec(specs: Store<jobs.JobSpec>, id: i32, steps: i32, weight: i32) -> bool {
-    if !store_reserve(specs, store_len(specs) + 1) {
+fn push_spec(specs: Vec<jobs.JobSpec>~, id: i32, steps: i32, weight: i32) -> bool {
+    let next = specs.len() + 1
+    if !specs.reserve(next) {
         return false
     }
-    match store_push(specs, jobs.JobSpec { id: id, steps: steps, weight: weight }) {
+    match specs.try_push(jobs.JobSpec { id: id, steps: steps, weight: weight }) {
         .err(_) => { return false },
-        .ok(_) => { return true }
+        .ok(()) => { return true }
     }
 }
 
 fn run_demo() -> i32 {
-    let specs: Store<jobs.JobSpec> = store_new()
+    var specs: Vec<jobs.JobSpec> = Vec.new()
     // 5 jobs across 3 concurrent slots with per-job budget = 4 ticks:
     // - job 1 (2 steps, weight 3): completes in 3 ticks, value = (1+2)*3 + 1 = 10
     // - job 2 (6 steps, weight 2): exceeds per-job budget (4 ticks) -> cancelled mid-flight!
     // - job 3 (1 step,  weight 5): completes in 2 ticks, value = 1*5 + 3 = 8
     // - job 4 (3 steps, weight 4): completes in 4 ticks, value = (1+2+3)*4 + 4 = 28
     // - job 5 (0 steps, weight 7): completes in 1 tick,  value = 0 + 5 = 5
-    if !push_spec(specs, 1, 2, 3) { return 10 }
-    if !push_spec(specs, 2, 6, 2) { return 10 }
-    if !push_spec(specs, 3, 1, 5) { return 10 }
-    if !push_spec(specs, 4, 3, 4) { return 10 }
-    if !push_spec(specs, 5, 0, 7) { return 10 }
+    if !push_spec(specs~, 1, 2, 3) { return 10 }
+    if !push_spec(specs~, 2, 6, 2) { return 10 }
+    if !push_spec(specs~, 3, 1, 5) { return 10 }
+    if !push_spec(specs~, 4, 3, 4) { return 10 }
+    if !push_spec(specs~, 5, 0, 7) { return 10 }
 
-    match scheduler.run_schedule(specs, 4, 32, true) {
+    match scheduler.run_schedule(specs^, 4, 32, true) {
         .err(_) => {
             let _ = io.print("ERROR scheduler failure\n")
             return 1
@@ -65,12 +66,12 @@ fn run_demo() -> i32 {
     }
 }
 
-fn load_manifest_specs(path: [u8]^) -> Store<jobs.JobSpec>!jobs.SchedulerError contract { result(create) } {
+fn load_manifest_specs(path: [u8]^) -> Vec<jobs.JobSpec>!jobs.SchedulerError {
     match fs.read_to_bytes(path) {
         .err(_) => { return jobs.SchedulerError.Io },
         .ok(content) => {
             let data = content.as_slice()
-            let specs: Store<jobs.JobSpec> = store_new()
+            var specs: Vec<jobs.JobSpec> = Vec.new()
             var next_id = 1
             var start: i64 = 0
             var i: i64 = 0
@@ -81,7 +82,7 @@ fn load_manifest_specs(path: [u8]^) -> Store<jobs.JobSpec>!jobs.SchedulerError c
                     match jobs.parse_manifest_line(line, next_id)! {
                         Option.None() => {},
                         Option.Some(spec) => {
-                            if !push_spec(specs, spec.id, spec.steps, spec.weight) {
+                            if !push_spec(specs~, spec.id, spec.steps, spec.weight) {
                                 return jobs.SchedulerError.Allocation
                             }
                             next_id += 1
@@ -91,7 +92,7 @@ fn load_manifest_specs(path: [u8]^) -> Store<jobs.JobSpec>!jobs.SchedulerError c
                 }
                 i += 1
             }
-            return give specs
+            return specs
         }
     }
 }
@@ -119,7 +120,7 @@ fn run_batch(path: [u8]^, per_job_budget: i32) -> i32 {
             }
         },
         .ok(specs) => {
-            match scheduler.run_schedule(specs, per_job_budget, 256, true) {
+            match scheduler.run_schedule(specs^, per_job_budget, 256, true) {
                 .err(_) => {
                     let _ = io.print("ERROR scheduler failure\n")
                     return 1

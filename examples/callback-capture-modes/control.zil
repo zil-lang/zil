@@ -1,6 +1,6 @@
 extern "C" fn putchar(code:i32)->i32;
-resource Token { code:i32 }
-impl Drop for Token { fn drop(self:Self) { unsafe { putchar(.code) } } }
+struct Token { code:i32 }
+impl Drop for Token { fn drop(self~) { unsafe { putchar(self.code) } } }
 fn early() {
     let first=Token{code:65};
     let read_first=move ()=>first.code;

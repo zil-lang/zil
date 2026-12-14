@@ -9,13 +9,13 @@ import std.env
 import std.fs
 import std.io
 
-fn print_node_list(g: graph.DepGraph^, ids: Store<i64>, sep: [u8]^) -> void!io.Error {
+fn print_node_list(g: graph.DepGraph^, ids: Vec<i64>^, sep: [u8]^) -> void!io.Error {
     var i: i64 = 0
-    while i < store_len(ids) {
+    while i < ids.len() {
         if i > 0 {
             io.print(sep)!
         }
-        let id = store_at(ids, i).*
+        let id = ids.at(i).*
         io.print(graph.node_name(g, id))!
         i += 1
     }
@@ -106,10 +106,10 @@ fn run_spec(raw: [u8]^, has_from: bool, from_name: [u8]^, has_to: bool, to_name:
                                         match io.print("CLOSURE ") { .ok(_) => {}, .err(_) => { return 5 } }
                                         match io.print(from_name) { .ok(_) => {}, .err(_) => { return 5 } }
                                         match io.print(" ") { .ok(_) => {}, .err(_) => { return 5 } }
-                                        if store_len(closure) == 0 {
+                                        if closure.len() == 0 {
                                             match io.println("NONE") { .ok(_) => {}, .err(_) => { return 5 } }
                                         } else {
-                                            match print_node_list(g^, closure, ",") {
+                                            match print_node_list(g^, closure^, ",") {
                                                 .ok(_) => {},
                                                 .err(_) => { return 5 }
                                             }
@@ -136,10 +136,10 @@ fn run_spec(raw: [u8]^, has_from: bool, from_name: [u8]^, has_to: bool, to_name:
                                                     match io.print(" -> ") { .ok(_) => {}, .err(_) => { return 5 } }
                                                     match io.print(to_name) { .ok(_) => {}, .err(_) => { return 5 } }
                                                     match io.print(" ") { .ok(_) => {}, .err(_) => { return 5 } }
-                                                    if store_len(spath) == 0 {
+                                                    if spath.len() == 0 {
                                                         match io.println("NONE") { .ok(_) => {}, .err(_) => { return 5 } }
                                                     } else {
-                                                        match print_node_list(g^, spath, " -> ") {
+                                                        match print_node_list(g^, spath^, " -> ") {
                                                             .ok(_) => {},
                                                             .err(_) => { return 5 }
                                                         }

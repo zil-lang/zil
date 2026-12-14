@@ -1,13 +1,13 @@
 extern "C" fn putchar(value: i32) -> i32;
-resource Token { code: i32 }
+struct Token { code: i32 }
 impl Drop for Token {
-    fn drop(self: Self) { unsafe { putchar(.code) } }
+    fn drop(self~) { unsafe { putchar(self.code) } }
 }
-fn make(code: i32) -> Token contract { result(create) } {
+fn make(code: i32) -> Token {
     return Token { code }
 }
-fn read(token: Token) -> i32 { return token.code }
-fn consume(give token: Token) {}
+fn read(token: Token^) -> i32 { return token.code }
+fn consume(token: Token) {}
 fn paths(which: i32) {
     let z = make(65)
     if which == 0 {
@@ -25,12 +25,13 @@ fn paths(which: i32) {
 }
 fn maybe(flag: bool) {
     let token = make(74)
-    if flag { consume(give token) }
+    if flag { consume(token) }
 }
 fn main() -> i32 {
     paths(0)
     paths(1)
-    read(make(71))
+    let tmp = make(71)
+    read(tmp^)
     make(72)
     maybe(true)
     maybe(false)

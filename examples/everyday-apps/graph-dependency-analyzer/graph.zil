@@ -1,5 +1,4 @@
 // Directed dependency graph storage, spec parser, and generic two-stack FIFO Queue<T>.
-import std.store
 import std.string
 import std.string_map
 
@@ -10,38 +9,55 @@ pub enum GraphError {
     EmptySpec
 }
 
-// Generic amortized-O(1) FIFO queue backed by two owning Stores.
-pub package Queue<T: StoreElement> {
-    manages inbox: Store<T>;
-    manages outbox: Store<T>
+fn push_vec_growing<T>(items: Vec<T>~, item: T) -> void!T {
+    let cur = items.len()
+    if cur >= items.capacity() {
+        var next: i64 = 8
+        if cur >= 8 {
+            if cur > 4611686018427387903 { return item }
+            next = cur * 2
+        }
+        if !items.reserve(next) { return item }
+    }
+    return items.try_push(item)
 }
 
-pub fn queue_new<T: StoreElement>() -> Queue<T> {
+// Generic amortized-O(1) FIFO queue backed by two owning Vecs.
+pub struct Queue<T> {
+    inbox: Vec<T>;
+    outbox: Vec<T>
+}
+
+pub fn queue_new<T>() -> Queue<T> {
     return Queue::<T> {
-        inbox: store_new(),
-        outbox: store_new()
+        inbox: Vec.new(),
+        outbox: Vec.new()
     }
 }
 
-pub fn queue_is_empty<T: StoreElement>(q: Queue<T>^) -> bool {
-    return store_len(q.inbox) == 0 && store_len(q.outbox) == 0
+pub fn queue_is_empty<T>(q: Queue<T>^) -> bool {
+    return q.inbox.len() == 0 && q.outbox.len() == 0
 }
 
-pub fn queue_push<T: StoreElement>(q: Queue<T>~, item: T) -> void!T {
-    return store.push_growing(q.inbox, item)
+pub fn queue_push<T>(q: Queue<T>~, item: T) -> void!T {
+    return push_vec_growing::<T>(q.inbox~, item)
 }
 
-pub fn queue_pop<T: StoreElement>(q: Queue<T>~) -> T!void {
-    if store_len(q.outbox) == 0 {
-        while store_len(q.inbox) > 0 {
-            let moved = store_pop(q.inbox)!
-            match store.push_growing(q.outbox, moved) {
-                .ok(_) => {},
-                .err(_) => { return () }
+pub fn queue_pop<T>(q: Queue<T>~) -> Option<T> {
+    if q.outbox.len() == 0 {
+        while q.inbox.len() > 0 {
+            match q.inbox.pop() {
+                Option.None() => { break },
+                Option.Some(moved) => {
+                    match push_vec_growing::<T>(q.outbox~, moved) {
+                        .ok(_) => {},
+                        .err(_) => { return Option::<T>.None() }
+                    }
+                }
             }
         }
     }
-    return store_pop(q.outbox)
+    return q.outbox.pop()
 }
 
 // Edge `dependent -> prerequisite` means `dependent` requires `prerequisite` first.
@@ -50,9 +66,9 @@ pub struct DepEdge {
     pub prerequisite: i64
 }
 
-pub package DepGraph {
-    manages names: Store<string.String>;
-    manages edges: Store<DepEdge>;
+pub struct DepGraph {
+    names: Vec<string.String>;
+    edges: Vec<DepEdge>;
     name_to_id: string_map.StringMap
 }
 
@@ -80,26 +96,26 @@ pub fn bytes_cmp(a: [u8]^, b: [u8]^) -> i32 {
 
 pub fn new_graph() -> DepGraph {
     return DepGraph {
-        names: store_new(),
-        edges: store_new(),
+        names: Vec.new(),
+        edges: Vec.new(),
         name_to_id: string_map.new()
     }
 }
 
 pub fn node_count(g: DepGraph^) -> i64 {
-    return store_len(g.names)
+    return g.names.len()
 }
 
 pub fn edge_count(g: DepGraph^) -> i64 {
-    return store_len(g.edges)
+    return g.edges.len()
 }
 
 pub fn node_name(g: DepGraph^, id: i64) -> [u8]^ {
-    return string.as_bytes(store_at(g.names, id))
+    return string.as_bytes(g.names.at(id))
 }
 
 pub fn edge_at(g: DepGraph^, index: i64) -> DepEdge {
-    return store_at(g.edges, index).*
+    return g.edges.at(index).*
 }
 
 pub fn find_node(g: DepGraph^, name: [u8]^) -> Option<i64> {
@@ -125,7 +141,7 @@ fn ensure_node(g: DepGraph~, name: [u8]^) -> i64!GraphError {
             match string_map.get(g.name_to_id^, key^) {
                 Option.Some(existing_id) => { return existing_id },
                 Option.None() => {
-                    let next_id = store_len(g.names)
+                    let next_id = g.names.len()
                     match string.clone(key^, 4096) {
                         .err(_) => { return GraphError.Allocation },
                         .ok(key_copy) => {
@@ -135,7 +151,7 @@ fn ensure_node(g: DepGraph~, name: [u8]^) -> i64!GraphError {
                             }
                         }
                     }
-                    match store.push_growing(g.names, key) {
+                    match push_vec_growing::<string.String>(g.names~, key) {
                         .err(_) => { return GraphError.Allocation },
                         .ok(_) => { return next_id }
                     }
@@ -147,8 +163,8 @@ fn ensure_node(g: DepGraph~, name: [u8]^) -> i64!GraphError {
 
 fn has_edge(g: DepGraph^, dependent: i64, prerequisite: i64) -> bool {
     var i: i64 = 0
-    while i < store_len(g.edges) {
-        let e = store_at(g.edges, i).*
+    while i < g.edges.len() {
+        let e = g.edges.at(i).*
         if e.dependent == dependent && e.prerequisite == prerequisite {
             return true
         }
@@ -161,7 +177,7 @@ fn add_edge(g: DepGraph~, dependent: i64, prerequisite: i64) -> void!GraphError 
     if has_edge(g, dependent, prerequisite) {
         return ()
     }
-    match store.push_growing(g.edges, DepEdge {
+    match push_vec_growing::<DepEdge>(g.edges~, DepEdge {
         dependent: dependent,
         prerequisite: prerequisite
     }) {

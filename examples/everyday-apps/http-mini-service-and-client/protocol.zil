@@ -9,18 +9,18 @@ pub enum ProtocolError {
     Allocation
 }
 
-pub package HttpRequest {
-    manages method: ByteBuffer;
-    manages target: ByteBuffer;
-    manages path: ByteBuffer;
-    manages query: ByteBuffer;
-    manages body: ByteBuffer
+pub struct HttpRequest {
+    method: Vec<u8>;
+    target: Vec<u8>;
+    path: Vec<u8>;
+    query: Vec<u8>;
+    body: Vec<u8>
 }
 
-pub package HttpResponse {
+pub struct HttpResponse {
     pub status: i32;
-    manages reason: ByteBuffer;
-    manages body: ByteBuffer
+    reason: Vec<u8>;
+    body: Vec<u8>
 }
 
 pub fn bytes_eq(a: [u8]^, b: [u8]^) -> bool {
@@ -50,29 +50,32 @@ fn bytes_eq_ascii_icase(a: [u8]^, b: [u8]^) -> bool {
     return true
 }
 
-fn append_bytes(buf: ByteBuffer, data: [u8]^) -> void!ProtocolError {
-    let cur = bytes_len(buf)
+fn append_bytes(buf: Vec<u8>~, data: [u8]^) -> void!ProtocolError {
+    let cur = buf.len()
     let needed = cur + data.len()
-    if needed > bytes_capacity(buf) {
-        var next = bytes_capacity(buf)
+    if needed > buf.capacity() {
+        var next = buf.capacity()
         if next < 64 { next = 64 }
         while next < needed {
             next *= 2
         }
-        if !bytes_reserve(buf, next) { return ProtocolError.Allocation }
+        if !buf.reserve(next) { return ProtocolError.Allocation }
     }
     var i: i64 = 0
     while i < data.len() {
-        if !bytes_push(buf, data[i]) { return ProtocolError.Allocation }
+        match buf.try_push(data[i]) {
+            .ok(()) => {},
+            .err(_) => { return ProtocolError.Allocation }
+        }
         i += 1
     }
     return ()
 }
 
-fn copy_slice(data: [u8]^) -> ByteBuffer!ProtocolError contract { result(create) } {
-    let out = bytes_new()
-    append_bytes(out, data)!
-    return give out
+fn copy_slice(data: [u8]^) -> Vec<u8>!ProtocolError {
+    var out: Vec<u8> = Vec.new()
+    append_bytes(out~, data)!
+    return out
 }
 
 fn find_byte(hay: [u8]^, start: i64, needle: u8) -> i64 {
@@ -159,37 +162,37 @@ pub fn make_response(status: i32, reason: [u8]^, body: [u8]^) -> HttpResponse!Pr
     let body_buf = copy_slice(body)!
     return HttpResponse {
         status: status,
-        reason: give reason_buf,
-        body: give body_buf
+        reason: reason_buf,
+        body: body_buf
     }
 }
 
 pub fn request_method(req: HttpRequest^) -> [u8]^ {
-    return bytes_view(req.method)
+    return req.method.as_slice()
 }
 
 pub fn request_target(req: HttpRequest^) -> [u8]^ {
-    return bytes_view(req.target)
+    return req.target.as_slice()
 }
 
 pub fn request_path(req: HttpRequest^) -> [u8]^ {
-    return bytes_view(req.path)
+    return req.path.as_slice()
 }
 
 pub fn request_query(req: HttpRequest^) -> [u8]^ {
-    return bytes_view(req.query)
+    return req.query.as_slice()
 }
 
 pub fn request_body(req: HttpRequest^) -> [u8]^ {
-    return bytes_view(req.body)
+    return req.body.as_slice()
 }
 
 pub fn response_reason(resp: HttpResponse^) -> [u8]^ {
-    return bytes_view(resp.reason)
+    return resp.reason.as_slice()
 }
 
 pub fn response_body(resp: HttpResponse^) -> [u8]^ {
-    return bytes_view(resp.body)
+    return resp.body.as_slice()
 }
 
 pub fn parse_request(raw: [u8]^) -> HttpRequest!ProtocolError {
@@ -251,41 +254,41 @@ pub fn parse_request(raw: [u8]^) -> HttpRequest!ProtocolError {
     let query_buf = copy_slice(query_slice)!
     let body_buf = copy_slice(body_slice)!
     return HttpRequest {
-        method: give method_buf,
-        target: give target_buf,
-        path: give path_buf,
-        query: give query_buf,
-        body: give body_buf
+        method: method_buf,
+        target: target_buf,
+        path: path_buf,
+        query: query_buf,
+        body: body_buf
     }
 }
 
-pub fn format_request(method: [u8]^, target: [u8]^, body: [u8]^) -> ByteBuffer!ProtocolError contract { result(create) } {
-    let out = bytes_new()
-    append_bytes(out, method)!
-    append_bytes(out, " ")!
-    append_bytes(out, target)!
-    append_bytes(out, " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: ")!
+pub fn format_request(method: [u8]^, target: [u8]^, body: [u8]^) -> Vec<u8>!ProtocolError {
+    var out: Vec<u8> = Vec.new()
+    append_bytes(out~, method)!
+    append_bytes(out~, " ")!
+    append_bytes(out~, target)!
+    append_bytes(out~, " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: ")!
     let len_dec = int.format_i64(body.len())
-    append_bytes(out, len_dec.bytes[0..len_dec.len]^)!
-    append_bytes(out, "\r\n\r\n")!
-    append_bytes(out, body)!
-    return give out
+    append_bytes(out~, len_dec.bytes[0..len_dec.len]^)!
+    append_bytes(out~, "\r\n\r\n")!
+    append_bytes(out~, body)!
+    return out
 }
 
-pub fn format_response(resp: HttpResponse^) -> ByteBuffer!ProtocolError contract { result(create) } {
-    let out = bytes_new()
-    append_bytes(out, "HTTP/1.1 ")!
+pub fn format_response(resp: HttpResponse^) -> Vec<u8>!ProtocolError {
+    var out: Vec<u8> = Vec.new()
+    append_bytes(out~, "HTTP/1.1 ")!
     let status_dec = int.format_i32(resp.status)
-    append_bytes(out, status_dec.bytes[0..status_dec.len]^)!
-    append_bytes(out, " ")!
-    append_bytes(out, bytes_view(resp.reason))!
-    append_bytes(out, "\r\nContent-Type: text/plain\r\nContent-Length: ")!
-    let body_view = bytes_view(resp.body)
+    append_bytes(out~, status_dec.bytes[0..status_dec.len]^)!
+    append_bytes(out~, " ")!
+    append_bytes(out~, resp.reason.as_slice())!
+    append_bytes(out~, "\r\nContent-Type: text/plain\r\nContent-Length: ")!
+    let body_view = resp.body.as_slice()
     let len_dec = int.format_i64(body_view.len())
-    append_bytes(out, len_dec.bytes[0..len_dec.len]^)!
-    append_bytes(out, "\r\nConnection: close\r\n\r\n")!
-    append_bytes(out, body_view)!
-    return give out
+    append_bytes(out~, len_dec.bytes[0..len_dec.len]^)!
+    append_bytes(out~, "\r\nConnection: close\r\n\r\n")!
+    append_bytes(out~, body_view)!
+    return out
 }
 
 pub fn parse_response(raw: [u8]^) -> HttpResponse!ProtocolError {
@@ -338,12 +341,12 @@ pub fn parse_response(raw: [u8]^) -> HttpResponse!ProtocolError {
     let body_buf = copy_slice(body_slice)!
     return HttpResponse {
         status: status,
-        reason: give reason_buf,
-        body: give body_buf
+        reason: reason_buf,
+        body: body_buf
     }
 }
 
-pub fn query_param(query: [u8]^, key: [u8]^) -> Option<Managed<ByteBuffer>>!ProtocolError {
+pub fn query_param(query: [u8]^, key: [u8]^) -> Option<Vec<u8>>!ProtocolError {
     var pos: i64 = 0
     while pos < query.len() {
         var amp = find_byte(query, pos, 38u8)
@@ -355,10 +358,10 @@ pub fn query_param(query: [u8]^, key: [u8]^) -> Option<Managed<ByteBuffer>>!Prot
             let v = pair[eq + 1..pair.len()]^
             if bytes_eq(k, key) {
                 let copied = copy_slice(v)!
-                return Option::<Managed<ByteBuffer>>.Some(give copied)
+                return Option::<Vec<u8>>.Some(copied)
             }
         }
         pos = amp + 1
     }
-    return Option::<Managed<ByteBuffer>>.None()
+    return Option::<Vec<u8>>.None()
 }

@@ -84,7 +84,7 @@ fn load_table(path: [u8]^, byte_limit: i64) -> parser.CsvTable!parser.CsvError {
 fn run_normalize(in_path: [u8]^, out_path: [u8]^, byte_limit: i64) -> void!parser.CsvError {
     let table = load_table(in_path, byte_limit)!
     let formatted = parser.format_csv(table^)!
-    return write_output_bytes(out_path, bytes_view(formatted))
+    return write_output_bytes(out_path, formatted.as_slice())
 }
 
 fn run_agg(in_path: [u8]^, col_name: [u8]^, byte_limit: i64) -> void!parser.CsvError {
@@ -117,9 +117,9 @@ fn run_filter_agg(
     let summary = agg.aggregate_i64(filtered^, agg_col, byte_limit)!
     let formatted = parser.format_csv(filtered^)!
     if has_out {
-        write_output_bytes(out_path, bytes_view(formatted))!
+        write_output_bytes(out_path, formatted.as_slice())!
     } else {
-        out_print(bytes_view(formatted))!
+        out_print(formatted.as_slice())!
     }
     return print_summary(summary)
 }
