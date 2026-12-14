@@ -1,0 +1,15 @@
+[workspace]
+
+[package]
+name = "zil-async-tokio-bench"
+version = "0.9.0"
+edition = "2021"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+async-channel = "2"
+
+[profile.release]
+opt-level = 2
+overflow-checks = true
+panic = "abort"

@@ -22,6 +22,10 @@ on:
         description: 'Comma-separated MB budgets for Experiment C (0=uncapped)'
         required: false
         default: '0,16,32,64'
+      run_throughput_suites:
+        description: 'Also run Group B (async-throughput vs Rust/Tokio & Go) and Group C (scope-throughput + rust-parity)'
+        required: false
+        default: 'true'
 
 permissions:
   contents: read
@@ -141,6 +145,21 @@ jobs:
               --with-cargo-workspace \
               --cargo-mods 400 \
               --json-out "$OUT/p11_extended_o2.json"
+
+            if [ "${{ inputs.run_throughput_suites }}" = "true" ]; then
+              echo "=== Group B: Async Throughput Suite (ZIL 0.9 vs Rust/Tokio & Go) ==="
+              python3 benches/async-throughput/run_bench.py \
+                --zil "$ZIL_BIN" \
+                --samples "${{ inputs.samples }}" \
+                --with-tokio \
+                --json-out "$OUT/group_b_async_throughput.json"
+
+              echo "=== Group C: Scope Model & Rust-Parity Suite (ZIL 0.9 vs Rust O2) ==="
+              python3 benches/scope-throughput/run_bench.py \
+                --zil "$ZIL_BIN" \
+                --samples "${{ inputs.samples }}" \
+                --json-out "$OUT/group_c_scope_and_parity.json"
+            fi
           } | tee "$OUT/benchmark.log"
       - name: Upload raw benchmark JSON artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
