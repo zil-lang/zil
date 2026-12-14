@@ -64,16 +64,16 @@ fn run_format(
     let doc = load_document(file_path, byte_limit)!
     let serialized = value.serialize_node(doc^, doc.root)!
     if has_out {
-        return write_json_bytes(out_path, bytes_view(serialized))
+        return write_json_bytes(out_path, serialized.as_slice())
     }
-    return out_println(bytes_view(serialized))
+    return out_println(serialized.as_slice())
 }
 
 fn run_query(file_path: [u8]^, query: [u8]^, byte_limit: i64) -> void!lexer.JsonError {
     let doc = load_document(file_path, byte_limit)!
     let target_idx = value.query_path(doc^, query)!
     let serialized = value.serialize_node(doc^, target_idx)!
-    return out_println(bytes_view(serialized))
+    return out_println(serialized.as_slice())
 }
 
 fn run_cli() -> void!CliError {

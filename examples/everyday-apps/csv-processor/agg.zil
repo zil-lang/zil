@@ -17,7 +17,7 @@ impl RowFilter for AllFilter {
     }
 }
 
-pub package EqualsFilter {
+pub struct EqualsFilter {
     pub col: i64;
     pub expected: string.String;
 }
@@ -58,35 +58,35 @@ pub fn filter_rows<F: RowFilter>(
     filter: F^,
     byte_limit: i64,
 ) -> parser.CsvTable!parser.CsvError {
-    let out_headers: Store<string.String> = store_new()
+    var out_headers: Vec<string.String> = Vec.new()
     var h_idx: i64 = 0
     let h_count = parser.header_count(table)
     while h_idx < h_count {
         let copy = parser.header_clone(table, h_idx, byte_limit)!
-        parser.push_string(out_headers, copy)!
+        parser.push_string(out_headers~, copy)!
         h_idx += 1
     }
 
-    let out_rows: Store<parser.CsvRow> = store_new()
+    var out_rows: Vec<parser.CsvRow> = Vec.new()
     var r_idx: i64 = 0
     let r_count = parser.row_count(table)
     while r_idx < r_count {
         let row = parser.row_at(table, r_idx)
         if filter.matches(row) {
-            let fields: Store<string.String> = store_new()
+            var fields: Vec<string.String> = Vec.new()
             var c_idx: i64 = 0
             let c_count = parser.row_len(row)
             while c_idx < c_count {
                 let copy = parser.row_field_clone(row, c_idx, byte_limit)!
-                parser.push_string(fields, copy)!
+                parser.push_string(fields~, copy)!
                 c_idx += 1
             }
-            parser.push_row(out_rows, parser.make_row(give fields))!
+            parser.push_row(out_rows~, parser.make_row(fields))!
         }
         r_idx += 1
     }
 
-    return parser.make_table(give out_headers, give out_rows)
+    return parser.make_table(out_headers, out_rows)
 }
 
 pub fn aggregate_i64(

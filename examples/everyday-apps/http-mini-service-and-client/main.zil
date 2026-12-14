@@ -14,7 +14,7 @@ fn handle_one_connection(conn: net.TcpStream) -> i32 {
     match stream.read_to_end(65536) {
         .err(_) => { return 31 },
         .ok(raw_req) => {
-            var wire_resp = bytes_new()
+            var wire_resp: Vec<u8> = Vec.new()
             match protocol.parse_request(raw_req.as_slice()) {
                 .err(_) => {
                     match protocol.make_response(400, "Bad Request", "bad request") {
@@ -22,7 +22,7 @@ fn handle_one_connection(conn: net.TcpStream) -> i32 {
                         .ok(bad_resp) => {
                             match protocol.format_response(bad_resp^) {
                                 .err(_) => { return 33 },
-                                .ok(formatted) => { wire_resp = give formatted }
+                                .ok(formatted) => { wire_resp = formatted }
                             }
                         }
                     }
@@ -33,13 +33,13 @@ fn handle_one_connection(conn: net.TcpStream) -> i32 {
                         .ok(resp) => {
                             match protocol.format_response(resp^) {
                                 .err(_) => { return 35 },
-                                .ok(formatted) => { wire_resp = give formatted }
+                                .ok(formatted) => { wire_resp = formatted }
                             }
                         }
                     }
                 }
             }
-            match stream.write_all(bytes_view(wire_resp)) {
+            match stream.write_all(wire_resp.as_slice()) {
                 .err(_) => { return 36 },
                 .ok(_) => {}
             }
@@ -166,7 +166,7 @@ fn send_http_and_verify(
             return send_raw_and_verify(
                 port,
                 label,
-                bytes_view(req_bytes),
+                req_bytes.as_slice(),
                 want_status,
                 want_reason,
                 want_body

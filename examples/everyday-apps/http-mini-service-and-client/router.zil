@@ -6,31 +6,44 @@ pub trait Handler {
     fn handle(self: Self^, req: protocol.HttpRequest^) -> protocol.HttpResponse!protocol.ProtocolError;
 }
 
+fn push_byte_err(buf: Vec<u8>~, b: u8) -> void!protocol.ProtocolError {
+    let cur = buf.len()
+    if cur >= buf.capacity() {
+        var next: i64 = 16
+        if cur >= 16 { next = cur * 2 }
+        if !buf.reserve(next) { return protocol.ProtocolError.Allocation }
+    }
+    match buf.try_push(b) {
+        .ok(()) => { return () },
+        .err(_) => { return protocol.ProtocolError.Allocation }
+    }
+}
+
 pub struct HealthHandler {
     pub version: i32
 }
 
 impl Handler for HealthHandler {
     fn handle(self: Self^, req: protocol.HttpRequest^) -> protocol.HttpResponse!protocol.ProtocolError {
-        let out = bytes_new()
+        var out: Vec<u8> = Vec.new()
         let prefix = "ok:v"
         var i: i64 = 0
         while i < prefix.len() {
-            if !bytes_push(out, prefix[i]) { return protocol.ProtocolError.Allocation }
+            push_byte_err(out~, prefix[i])!
             i += 1
         }
         let dec = int.format_i32(self.version)
         var j: i64 = 0
         while j < dec.len {
-            if !bytes_push(out, dec.bytes[j]) { return protocol.ProtocolError.Allocation }
+            push_byte_err(out~, dec.bytes[j])!
             j += 1
         }
-        return protocol.make_response(200, "OK", bytes_view(out))
+        return protocol.make_response(200, "OK", out.as_slice())
     }
 }
 
-pub package EchoHandler {
-    manages prefix: ByteBuffer
+pub struct EchoHandler {
+    prefix: Vec<u8>
 }
 
 impl Handler for EchoHandler {
@@ -40,23 +53,23 @@ impl Handler for EchoHandler {
                 return protocol.make_response(400, "Bad Request", "missing msg")
             },
             Option.Some(msg_buf) => {
-                let prefix = bytes_view(self.prefix)
-                let msg = bytes_view(msg_buf)
-                let out = bytes_new()
-                if !bytes_reserve(out, prefix.len() + msg.len()) {
+                let prefix = self.prefix.as_slice()
+                let msg = msg_buf.as_slice()
+                var out: Vec<u8> = Vec.new()
+                if !out.reserve(prefix.len() + msg.len()) {
                     return protocol.ProtocolError.Allocation
                 }
                 var i: i64 = 0
                 while i < prefix.len() {
-                    if !bytes_push(out, prefix[i]) { return protocol.ProtocolError.Allocation }
+                    push_byte_err(out~, prefix[i])!
                     i += 1
                 }
                 var j: i64 = 0
                 while j < msg.len() {
-                    if !bytes_push(out, msg[j]) { return protocol.ProtocolError.Allocation }
+                    push_byte_err(out~, msg[j])!
                     j += 1
                 }
-                return protocol.make_response(200, "OK", bytes_view(out))
+                return protocol.make_response(200, "OK", out.as_slice())
             }
         }
     }
@@ -67,8 +80,8 @@ pub struct UpperHandler {}
 impl Handler for UpperHandler {
     fn handle(self: Self^, req: protocol.HttpRequest^) -> protocol.HttpResponse!protocol.ProtocolError {
         let src = protocol.request_body(req)
-        let out = bytes_new()
-        if !bytes_reserve(out, src.len()) {
+        var out: Vec<u8> = Vec.new()
+        if !out.reserve(src.len()) {
             return protocol.ProtocolError.Allocation
         }
         var i: i64 = 0
@@ -77,10 +90,10 @@ impl Handler for UpperHandler {
             if ch >= 97u8 && ch <= 122u8 {
                 ch = ch - 32u8
             }
-            if !bytes_push(out, ch) { return protocol.ProtocolError.Allocation }
+            push_byte_err(out~, ch)!
             i += 1
         }
-        return protocol.make_response(200, "OK", bytes_view(out))
+        return protocol.make_response(200, "OK", out.as_slice())
     }
 }
 
@@ -92,16 +105,16 @@ impl Handler for NotFoundHandler {
     }
 }
 
-fn make_echo_prefix() -> ByteBuffer!protocol.ProtocolError contract { result(create) } {
+fn make_echo_prefix() -> Vec<u8>!protocol.ProtocolError {
     let text = "echo:"
-    let buf = bytes_new()
-    if !bytes_reserve(buf, text.len()) { return protocol.ProtocolError.Allocation }
+    var buf: Vec<u8> = Vec.new()
+    if !buf.reserve(text.len()) { return protocol.ProtocolError.Allocation }
     var i: i64 = 0
     while i < text.len() {
-        if !bytes_push(buf, text[i]) { return protocol.ProtocolError.Allocation }
+        push_byte_err(buf~, text[i])!
         i += 1
     }
-    return give buf
+    return buf
 }
 
 fn select_handler(method: [u8]^, path: [u8]^) -> OwnedDyn<dyn Handler>!protocol.ProtocolError {
@@ -113,7 +126,7 @@ fn select_handler(method: [u8]^, path: [u8]^) -> OwnedDyn<dyn Handler>!protocol.
     }
     if protocol.bytes_eq(method, "GET") && protocol.bytes_eq(path, "/echo") {
         let prefix = make_echo_prefix()!
-        match owned_dyn::<dyn Handler>(EchoHandler { prefix: give prefix }) {
+        match owned_dyn::<dyn Handler>(EchoHandler { prefix: prefix }) {
             .ok(h) => { return h },
             .err(_) => { return protocol.ProtocolError.Allocation }
         }

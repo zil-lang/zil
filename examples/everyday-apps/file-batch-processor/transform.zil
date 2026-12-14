@@ -16,13 +16,13 @@ pub struct FileStats {
     pub checksum: u64
 }
 
-pub package TransformedFile {
-    manages content: ByteBuffer;
+pub struct TransformedFile {
+    content: Vec<u8>;
     pub stats: FileStats
 }
 
 pub fn content_bytes(file: TransformedFile^) -> [u8]^ {
-    return bytes_view(file.content)
+    return file.content.as_slice()
 }
 
 pub fn bytes_eq(a: [u8]^, b: [u8]^) -> bool {
@@ -92,38 +92,44 @@ fn count_occurrences(text: string.String^, needle: [u8]^) -> i64 {
     return count
 }
 
-fn append_bytes(buf: ByteBuffer, data: [u8]^) -> void!TransformError {
-    let cur = bytes_len(buf)
+fn append_bytes(buf: Vec<u8>~, data: [u8]^) -> void!TransformError {
+    let cur = buf.len()
     let needed = cur + data.len()
-    if needed > bytes_capacity(buf) {
-        var next = bytes_capacity(buf)
+    if needed > buf.capacity() {
+        var next = buf.capacity()
         if next < 64 { next = 64 }
         while next < needed {
             next *= 2
         }
-        if !bytes_reserve(buf, next) { return TransformError.Allocation }
+        if !buf.reserve(next) { return TransformError.Allocation }
     }
     var i: i64 = 0
     while i < data.len() {
-        if !bytes_push(buf, data[i]) { return TransformError.Allocation }
+        match buf.try_push(data[i]) {
+            .ok(()) => {},
+            .err(_) => { return TransformError.Allocation }
+        }
         i += 1
     }
     return ()
 }
 
-fn uppercase_ascii(src: [u8]^) -> ByteBuffer!TransformError contract { result(create) } {
-    let out = bytes_new()
-    if !bytes_reserve(out, src.len()) { return TransformError.Allocation }
+fn uppercase_ascii(src: [u8]^) -> Vec<u8>!TransformError {
+    var out: Vec<u8> = Vec.new()
+    if !out.reserve(src.len()) { return TransformError.Allocation }
     var i: i64 = 0
     while i < src.len() {
         var b = src[i]
         if b >= 97u8 && b <= 122u8 {
             b = b - 32u8
         }
-        if !bytes_push(out, b) { return TransformError.Allocation }
+        match out.try_push(b) {
+            .ok(()) => {},
+            .err(_) => { return TransformError.Allocation }
+        }
         i += 1
     }
-    return give out
+    return out
 }
 
 fn compute_checksum(data: [u8]^) -> u64 {
@@ -153,7 +159,7 @@ pub fn process_text(raw: [u8]^) -> TransformedFile!TransformError {
     match string.lines(doc^, byte_limit) {
         .err(_) => { return TransformError.Capacity },
         .ok(line_store) => {
-            let out = bytes_new()
+            var out: Vec<u8> = Vec.new()
             var kept_lines: i64 = 0
             var total_words: i64 = 0
             var total_redacted: i64 = 0
@@ -165,7 +171,7 @@ pub fn process_text(raw: [u8]^) -> TransformedFile!TransformError {
                     .ok(trimmed) => {
                         if !string.is_empty(trimmed^) {
                             let upper_buf = uppercase_ascii(string.as_bytes(trimmed^))!
-                            match string.from_utf8(bytes_view(upper_buf), byte_limit) {
+                            match string.from_utf8(upper_buf.as_slice(), byte_limit) {
                                 .err(_) => { return TransformError.InvalidUtf8 },
                                 .ok(upper_str) => {
                                     let secret_hits = count_occurrences(upper_str^, "SECRET")
@@ -175,8 +181,8 @@ pub fn process_text(raw: [u8]^) -> TransformedFile!TransformError {
                                         .ok(redacted_str) => {
                                             let line_bytes = string.as_bytes(redacted_str^)
                                             total_words += count_words(line_bytes)
-                                            append_bytes(out, line_bytes)!
-                                            append_bytes(out, "\n")!
+                                            append_bytes(out~, line_bytes)!
+                                            append_bytes(out~, "\n")!
                                             kept_lines += 1
                                         }
                                     }
@@ -187,7 +193,7 @@ pub fn process_text(raw: [u8]^) -> TransformedFile!TransformError {
                 }
                 idx += 1
             }
-            let out_view = bytes_view(out)
+            let out_view = out.as_slice()
             let stats = FileStats {
                 lines: kept_lines,
                 words: total_words,
@@ -196,7 +202,7 @@ pub fn process_text(raw: [u8]^) -> TransformedFile!TransformError {
                 checksum: compute_checksum(out_view)
             }
             return TransformedFile {
-                content: give out,
+                content: out,
                 stats: stats
             }
         }

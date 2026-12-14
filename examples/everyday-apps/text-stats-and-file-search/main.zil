@@ -7,7 +7,6 @@ import std.env
 import std.fs
 import std.io
 import std.path
-import std.store
 import std.string
 import stats
 import search

@@ -176,39 +176,39 @@ fn main() -> i32 {
 
 ---
 
-## 4. 所有权、`package`、`manages` 与显式转移 `give`
+## 4. 所有权、`struct`、确定性 `Drop` 与隐式移动
 
-ZIL 将「普通可复制值」与「拥有清理责任的资源」在类型语法上显式区分：
+ZIL 使用统一的**拥有值（`T`）与借用（`T^`/`T~`）**模型管理内存与系统资源：
 
-- **`struct`**：普通值聚集类型；若全部字段可复制，则可按值拷贝。
-- **`resource`**：原生线性/仿射资源句柄（如文件描述符、`TcpStream`），通过 `impl Drop for R` 定义确定性清理。
-- **`package` + `manages`**：拥有一个或多个资源成员的组合载体（如封装 `ByteBuffer`、`Store<T>` 或其他 `package`）。
-- **`give`**：显式移交受管资源所有权的关键字。当函数参数标注 `give buf: ByteBuffer` 或将受管资源移入 `package` 的 `manages` 字段时，调用点必须写 `give`；整个 `package` 本身作为拥有型值按值移交所有权，旧绑定在移交后静态失效。
-- **与只读视图/句柄区分**：借用切片 `[u8]^`（或协议中的描述符 `Desc`）不拥有释放权，不能超过其真实拥有者的存活期。
+- **`struct`**：统一的数据与资源聚集类型；全部字段为 `Copy` 且未实现 `Drop` 时可按值复制，包含拥有成员（如 `Vec<T>`、文件句柄、`TcpStream`）或实现 `impl Drop for T` 时为仿射拥有类型。
+- **隐式移动**：将拥有值传入按值参数、装入 `struct` 字段或作为返回值时自动移交所有权，旧绑定在移交后静态失效，无须额外转移关键字。
+- **`Linear`**：对必须显式完成的协议类型实现 `impl Linear for T { fn abandon(self) { ... } }`，禁止静默丢弃。
+- **与只读视图/借用区分**：借用切片 `[u8]^` 或只读引用 `T^` 不拥有释放权，不能超过其真实拥有者的存活期。
 
 ```zil
-package Message {
-    manages payload: ByteBuffer
+struct Message {
+    payload: Vec<u8>
     pub tag: i32
 }
 
-fn wrap_message(give buf: ByteBuffer, tag: i32) -> Message {
-    return Message { payload: give buf, tag: tag }
+fn wrap_message(buf: Vec<u8>, tag: i32) -> Message {
+    return Message { payload: buf, tag: tag }
 }
 
 fn consume_len(msg: Message) -> i64 {
-    let view: [u8]^ = bytes_view(msg.payload)
+    let view: [u8]^ = msg.payload.as_slice()
     let n = view.len()
     // 函数结束时 msg.payload 自动确定性释放，无须手工 free
     return n
 }
 
 fn main() -> i32 {
-    let buf: ByteBuffer = bytes_new()
-    bytes_push(buf, 122u8) // 'z'
-    bytes_push(buf, 105u8) // 'i'
-    bytes_push(buf, 108u8) // 'l'
-    let m = wrap_message(give buf, 7)
+    var buf: Vec<u8> = Vec.new()
+    if !buf.reserve(3) { return 2 }
+    let _ = buf.try_push(122u8) // 'z'
+    let _ = buf.try_push(105u8) // 'i'
+    let _ = buf.try_push(108u8) // 'l'
+    let m = wrap_message(buf, 7)
     let tag = m.tag
     let n = consume_len(m)
     // 此处 buf 和 m 均已移交所有权，静态上不可再使用
@@ -503,13 +503,12 @@ fn main() -> i32 {
 
 ---
 
-## 11. 组合标准库：`std.string`、`std.store` 与 `std.iter`
+## 11. 组合标准库：`std.string`、`Vec<T>` 与 `std.iter`
 
-在 ZIL 中，双引号字符串字面量直接表示 UTF-8 只读字节切片 `&[u8]`。下面展示如何组合使用标准库中的 UTF-8 拥有字符串 `std.string`、动态拥有容器 `std.store` 与 `std.iter`：
+在 ZIL 中，双引号字符串字面量直接表示 UTF-8 只读字节切片 `[u8]^`。下面展示如何组合使用标准库中的 UTF-8 拥有字符串 `std.string`、动态拥有容器 `Vec<T>` 与 `std.iter`：
 
 ```zil
 import std.string
-import std.store
 import std.iter
 
 fn demo() -> i64!string.Error {
@@ -519,18 +518,18 @@ fn demo() -> i64!string.Error {
         return -1
     }
 
-    let items: Store<i64> = store.new()
-    if !store.reserve(items, 4) {
+    var items: Vec<i64> = Vec.new()
+    if !items.reserve(4) {
         return -2
     }
-    match store.push(items, 10) { .ok(()) => {}, .err(_) => { return -3 } }
-    match store.push(items, 20) { .ok(()) => {}, .err(_) => { return -3 } }
-    match store.push(items, 30) { .ok(()) => {}, .err(_) => { return -3 } }
+    match items.try_push(10) { .ok(()) => {}, .err(_) => { return -3 } }
+    match items.try_push(20) { .ok(()) => {}, .err(_) => { return -3 } }
+    match items.try_push(30) { .ok(()) => {}, .err(_) => { return -3 } }
 
     let slice_buf: [i64; 3] = [
-        store_at(items, 0).*,
-        store_at(items, 1).*,
-        store_at(items, 2).*,
+        items.at(0).*,
+        items.at(1).*,
+        items.at(2).*,
     ]
     var add = (a: i64, b: i64) -> i64 => a + b
     let sum = iter.fold(slice_buf[..]^, 0i64, add~)

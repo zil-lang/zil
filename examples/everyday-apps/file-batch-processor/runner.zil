@@ -3,7 +3,6 @@ import std.fs
 import std.int
 import std.io
 import std.path
-import std.store
 import transform
 
 pub enum BatchError {
@@ -16,56 +15,108 @@ pub enum BatchError {
     Allocation
 }
 
-pub package FileReport {
-    manages name: ByteBuffer;
+pub struct FileReport {
+    name: Vec<u8>;
     pub stats: transform.FileStats
 }
 
-package SharedBatch {
-    manages input_dir: ByteBuffer;
-    manages output_dir: ByteBuffer;
-    manages files: Store<Managed<ByteBuffer>>;
+struct SharedBatch {
+    input_dir: Vec<u8>;
+    output_dir: Vec<u8>;
+    files: Vec<Vec<u8>>;
     pub next_index: i64;
-    manages reports: Store<FileReport>;
+    reports: Vec<FileReport>;
     pub failed_code: i32
 }
 
-package WorkItem {
+struct WorkItem {
     pub has_work: bool;
-    manages input_dir: ByteBuffer;
-    manages output_dir: ByteBuffer;
-    manages file_name: ByteBuffer
+    input_dir: Vec<u8>;
+    output_dir: Vec<u8>;
+    file_name: Vec<u8>
 }
 
-fn copy_bytes(src: [u8]^) -> ByteBuffer!BatchError contract { result(create) } {
-    let out = bytes_new()
-    if !bytes_reserve(out, src.len()) { return BatchError.Allocation }
+fn push_byte_vec(buf: Vec<u8>~, b: u8) -> void!BatchError {
+    let cur = buf.len()
+    if cur >= buf.capacity() {
+        var next: i64 = 16
+        if cur >= 16 { next = cur * 2 }
+        if !buf.reserve(next) { return BatchError.Allocation }
+    }
+    match buf.try_push(b) {
+        .ok(()) => { return () },
+        .err(_) => { return BatchError.Allocation }
+    }
+}
+
+fn push_bytes_vec(items: Vec<Vec<u8>>~, item: Vec<u8>) -> void!BatchError {
+    let cur = items.len()
+    if cur >= items.capacity() {
+        var next: i64 = 8
+        if cur >= 8 { next = cur * 2 }
+        if !items.reserve(next) { return BatchError.Allocation }
+    }
+    match items.try_push(item) {
+        .ok(()) => { return () },
+        .err(_) => { return BatchError.Allocation }
+    }
+}
+
+fn push_report_vec(items: Vec<FileReport>~, item: FileReport) -> void!BatchError {
+    let cur = items.len()
+    if cur >= items.capacity() {
+        var next: i64 = 8
+        if cur >= 8 { next = cur * 2 }
+        if !items.reserve(next) { return BatchError.Allocation }
+    }
+    match items.try_push(item) {
+        .ok(()) => { return () },
+        .err(_) => { return BatchError.Allocation }
+    }
+}
+
+fn push_i64_vec(items: Vec<i64>~, item: i64) -> void!BatchError {
+    let cur = items.len()
+    if cur >= items.capacity() {
+        var next: i64 = 8
+        if cur >= 8 { next = cur * 2 }
+        if !items.reserve(next) { return BatchError.Allocation }
+    }
+    match items.try_push(item) {
+        .ok(()) => { return () },
+        .err(_) => { return BatchError.Allocation }
+    }
+}
+
+fn copy_bytes(src: [u8]^) -> Vec<u8>!BatchError {
+    var out: Vec<u8> = Vec.new()
+    if !out.reserve(src.len()) { return BatchError.Allocation }
     var i: i64 = 0
     while i < src.len() {
-        if !bytes_push(out, src[i]) { return BatchError.Allocation }
+        push_byte_vec(out~, src[i])!
         i += 1
     }
-    return give out
+    return out
 }
 
-fn make_temp_name(file_name: [u8]^) -> ByteBuffer!BatchError contract { result(create) } {
+fn make_temp_name(file_name: [u8]^) -> Vec<u8>!BatchError {
     let suffix = ".tmp"
-    let out = bytes_new()
-    if !bytes_reserve(out, 1 + file_name.len() + suffix.len()) {
+    var out: Vec<u8> = Vec.new()
+    if !out.reserve(1 + file_name.len() + suffix.len()) {
         return BatchError.Allocation
     }
-    if !bytes_push(out, 46u8) { return BatchError.Allocation }
+    push_byte_vec(out~, 46u8)!
     var i: i64 = 0
     while i < file_name.len() {
-        if !bytes_push(out, file_name[i]) { return BatchError.Allocation }
+        push_byte_vec(out~, file_name[i])!
         i += 1
     }
     var j: i64 = 0
     while j < suffix.len() {
-        if !bytes_push(out, suffix[j]) { return BatchError.Allocation }
+        push_byte_vec(out~, suffix[j])!
         j += 1
     }
-    return give out
+    return out
 }
 
 fn process_single_file(
@@ -85,7 +136,7 @@ fn process_single_file(
     }
     let tmp_name = make_temp_name(file_name)!
     var tmp_path: Vec<u8> = Vec.new()
-    match path.join(output_dir, bytes_view(tmp_name)) {
+    match path.join(output_dir, tmp_name.as_slice()) {
         .err(_) => { return BatchError.WriteFailed },
         .ok(p) => { tmp_path = p }
     }
@@ -124,61 +175,61 @@ fn process_single_file(
     }
 }
 
-fn copy_file_name_at(files: Store<Managed<ByteBuffer>>, idx: i64) -> ByteBuffer!BatchError contract { result(create) } {
-    let name_ref = store_at(files, idx)
-    return copy_bytes(bytes_view(name_ref.*))
+fn copy_file_name_at(files: Vec<Vec<u8>>^, idx: i64) -> Vec<u8>!BatchError {
+    let name_ref = files.at(idx)
+    return copy_bytes(name_ref.as_slice())
 }
 
 fn take_next_work(cell: Mutex<SharedBatch>) -> WorkItem {
     return mutex_with(cell, (state: SharedBatch~) -> WorkItem => {
-        if state.failed_code != 0 || state.next_index >= store_len(state.files) {
+        if state.failed_code != 0 || state.next_index >= state.files.len() {
             return WorkItem {
                 has_work: false,
-                input_dir: bytes_new(),
-                output_dir: bytes_new(),
-                file_name: bytes_new()
+                input_dir: Vec.new(),
+                output_dir: Vec.new(),
+                file_name: Vec.new()
             }
         }
         let idx = state.next_index
         state.next_index = idx + 1
-        match copy_bytes(bytes_view(state.input_dir)) {
+        match copy_bytes(state.input_dir.as_slice()) {
             .err(_) => {
                 state.failed_code = 3
                 return WorkItem {
                     has_work: false,
-                    input_dir: bytes_new(),
-                    output_dir: bytes_new(),
-                    file_name: bytes_new()
+                    input_dir: Vec.new(),
+                    output_dir: Vec.new(),
+                    file_name: Vec.new()
                 }
             },
             .ok(in_copy) => {
-                match copy_bytes(bytes_view(state.output_dir)) {
+                match copy_bytes(state.output_dir.as_slice()) {
                     .err(_) => {
                         state.failed_code = 3
                         return WorkItem {
                             has_work: false,
-                            input_dir: bytes_new(),
-                            output_dir: bytes_new(),
-                            file_name: bytes_new()
+                            input_dir: Vec.new(),
+                            output_dir: Vec.new(),
+                            file_name: Vec.new()
                         }
                     },
                     .ok(out_copy) => {
-                        match copy_file_name_at(state.files, idx) {
+                        match copy_file_name_at(state.files^, idx) {
                             .err(_) => {
                                 state.failed_code = 3
                                 return WorkItem {
                                     has_work: false,
-                                    input_dir: bytes_new(),
-                                    output_dir: bytes_new(),
-                                    file_name: bytes_new()
+                                    input_dir: Vec.new(),
+                                    output_dir: Vec.new(),
+                                    file_name: Vec.new()
                                 }
                             },
                             .ok(name_copy) => {
                                 return WorkItem {
                                     has_work: true,
-                                    input_dir: give in_copy,
-                                    output_dir: give out_copy,
-                                    file_name: give name_copy
+                                    input_dir: in_copy,
+                                    output_dir: out_copy,
+                                    file_name: name_copy
                                 }
                             }
                         }
@@ -190,7 +241,7 @@ fn take_next_work(cell: Mutex<SharedBatch>) -> WorkItem {
 }
 
 fn push_report_locked(state: SharedBatch~, report: FileReport) -> i32 {
-    match store.push_growing(state.reports, report) {
+    match push_report_vec(state.reports~, report) {
         .err(_) => {
             state.failed_code = 3
             return 3
@@ -214,9 +265,9 @@ fn worker(cell: Mutex<SharedBatch>) -> i32 {
             break
         }
         match process_single_file(
-            bytes_view(item.input_dir),
-            bytes_view(item.output_dir),
-            bytes_view(item.file_name)
+            item.input_dir.as_slice(),
+            item.output_dir.as_slice(),
+            item.file_name.as_slice()
         ) {
             .err(err_kind) => {
                 var code: i32 = 1
@@ -234,11 +285,11 @@ fn worker(cell: Mutex<SharedBatch>) -> i32 {
                 return code
             },
             .ok(stats) => {
-                match copy_bytes(bytes_view(item.file_name)) {
+                match copy_bytes(item.file_name.as_slice()) {
                     .err(_) => { return 3 },
                     .ok(name_copy) => {
                         let report = FileReport {
-                            name: give name_copy,
+                            name: name_copy,
                             stats: stats
                         }
                         let rc = record_report(cell, report)
@@ -256,38 +307,35 @@ fn print_u64(val: u64) -> void!io.Error {
     return io.print(dec.bytes[0..dec.len]^)
 }
 
-fn print_sorted_reports(reports: Store<FileReport>) -> void!BatchError {
-    let count = store_len(reports)
-    let order: Store<i64> = store_new()
+fn print_sorted_reports(reports: Vec<FileReport>^) -> void!BatchError {
+    let count = reports.len()
+    var order: Vec<i64> = Vec.new()
     var i: i64 = 0
     while i < count {
-        match store.push_growing(order, i) {
-            .err(_) => { return BatchError.Allocation },
-            .ok(_) => {}
-        }
+        push_i64_vec(order~, i)!
         i += 1
     }
 
     // Insertion sort indices by filename for deterministic output across threads.
     var a: i64 = 1
     while a < count {
-        let key_idx = store_at(order, a).*
+        let key_idx = order.at(a).*
         var b = a - 1
         while b >= 0 {
-            let cur_idx = store_at(order, b).*
+            let cur_idx = order.at(b).*
             let cmp = transform.bytes_cmp(
-                bytes_view(store_at(reports, cur_idx).name),
-                bytes_view(store_at(reports, key_idx).name)
+                reports.at(cur_idx).name.as_slice(),
+                reports.at(key_idx).name.as_slice()
             )
             if cmp > 0 {
-                let dst = store_at_mut(order, b + 1)
+                let dst = order.at_mut(b + 1)
                 dst.* = cur_idx
                 b -= 1
             } else {
                 break
             }
         }
-        let place = store_at_mut(order, b + 1)
+        let place = order.at_mut(b + 1)
         place.* = key_idx
         a += 1
     }
@@ -298,15 +346,15 @@ fn print_sorted_reports(reports: Store<FileReport>) -> void!BatchError {
     var total_bytes: i64 = 0
     var pos: i64 = 0
     while pos < count {
-        let idx = store_at(order, pos).*
-        let rep = store_at(reports, idx)
+        let idx = order.at(pos).*
+        let rep = reports.at(idx)
         total_lines += rep.stats.lines
         total_words += rep.stats.words
         total_redacted += rep.stats.redacted
         total_bytes += rep.stats.output_bytes
 
         match io.print("FILE ") { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
-        match io.print(bytes_view(rep.name)) { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
+        match io.print(rep.name.as_slice()) { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
         match io.print(" lines=") { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
         match io.print_i64(rep.stats.lines) { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
         match io.print(" words=") { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
@@ -353,7 +401,7 @@ pub fn run_batch(input_dir: [u8]^, output_dir: [u8]^) -> void!BatchError {
         .ok(_) => {}
     }
 
-    let targets: Store<Managed<ByteBuffer>> = store_new()
+    var targets: Vec<Vec<u8>> = Vec.new()
     match fs.read_dir(input_dir) {
         .err(_) => { return BatchError.ReadDirFailed },
         .ok(raw_entries) => {
@@ -363,10 +411,7 @@ pub fn run_batch(input_dir: [u8]^, output_dir: [u8]^) -> void!BatchError {
                 let keep = is_target_in_dir(input_dir, entry_ref.as_slice())!
                 if keep {
                     let copied = copy_bytes(entry_ref.as_slice())!
-                    match store.push_growing(targets, give copied) {
-                        .err(_) => { return BatchError.Allocation },
-                        .ok(_) => {}
-                    }
+                    push_bytes_vec(targets~, copied)!
                 }
                 idx += 1
             }
@@ -375,13 +420,13 @@ pub fn run_batch(input_dir: [u8]^, output_dir: [u8]^) -> void!BatchError {
 
     let in_copy = copy_bytes(input_dir)!
     let out_copy = copy_bytes(output_dir)!
-    let reports: Store<FileReport> = store_new()
+    let reports: Vec<FileReport> = Vec.new()
     match mutex_create(SharedBatch {
-        input_dir: give in_copy,
-        output_dir: give out_copy,
-        files: give targets,
+        input_dir: in_copy,
+        output_dir: out_copy,
+        files: targets,
         next_index: 0,
-        reports: give reports,
+        reports: reports,
         failed_code: 0
     }) {
         .err(_) => { return BatchError.Allocation },
@@ -407,7 +452,7 @@ pub fn run_batch(input_dir: [u8]^, output_dir: [u8]^) -> void!BatchError {
 
             var guard = mutex_lock(cell)
             let state = mutex_value(guard~)
-            let res = print_sorted_reports(state.reports)
+            let res = print_sorted_reports(state.reports^)
             mutex_unlock(guard)
             return res
         }
