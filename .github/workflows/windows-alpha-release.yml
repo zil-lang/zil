@@ -3,9 +3,9 @@ on:
   workflow_dispatch:
     inputs:
       release_name:
-        description: Release bundle identifier (default v0.1.0-alpha.1)
+        description: Release bundle identifier (default v0.9.0)
         required: false
-        default: v0.1.0-alpha.1
+        default: v0.9.0
   push:
     tags:
       - 'v*'
@@ -92,7 +92,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          $releaseName = "${{ github.event.inputs.release_name || 'v0.1.0-alpha.1' }}"
+          $releaseName = "${{ github.event.inputs.release_name || 'v0.9.0' }}"
           if ("${{ github.ref }}".StartsWith("refs/tags/")) {
             $releaseName = "${{ github.ref_name }}"
           }
@@ -206,7 +206,7 @@ jobs:
               --prerelease \
               --latest=false \
               --title "ZIL ${GITHUB_REF_NAME} (Linux x86_64 & Windows x64)" \
-              --notes "ZIL 0.1 Alpha preview (ZIL-LANG-0.1) for Linux x86_64 & Windows x64 bound to the exact same commit (${GITHUB_SHA}). Note: earlier v1.0.0-alpha.2 / ZIL-LANG-1.5 releases are archived legacy prototypes. Verified by same-commit Linux acceptance (${ACCEPTANCE_URL}), Windows dual-backend acceptance, and isolated clean-environment installation receipts (no Rust/Cargo required; system C linker required for final native linking)." \
+              --notes "ZIL 0.9 (ZIL-0.9) for Linux x86_64 & Windows x64 bound to the exact same commit (${GITHUB_SHA}). Verified by same-commit Linux acceptance (${ACCEPTANCE_URL}), Windows dual-backend acceptance, and isolated clean-environment installation receipts (no Rust/Cargo required; system C linker required for final native linking)." \
               || true
           fi
           gh release upload "${GITHUB_REF_NAME}" \

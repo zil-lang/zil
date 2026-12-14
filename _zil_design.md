@@ -1,6 +1,6 @@
 # ZIL 语言规范与参考（ZIL Language Specification）
 
-> 规范版本：**`ZIL-LANG-0.1`** · 本文是 ZIL 源语言语义与形式安全模型的唯一文字权威源。本规范定义终态语言要求，不代表全部能力均已在当前发行版中实现；当前实际可用范围与 profile 限额见 [`docs/guide/supported-language.md`](docs/guide/supported-language.md)。注：早期的 `v1.0.0-alpha.2` / `ZIL-LANG-1.5` 为旧原型阶段归档版本，已由本规范（`0.1.0` / `ZIL-LANG-0.1`）完全取代；正式稳定版再升 `1.0.0`。
+> 规范版本：**`ZIL-0.9`** · 本文是 ZIL 源语言语义与形式安全模型的唯一文字权威源。本规范定义终态语言要求，当前实际可用范围与 profile 限额见 [`docs/guide/supported-language.md`](docs/guide/supported-language.md)。
 
 ## 0. 规范权威、附件边界与写作约定
 
@@ -287,7 +287,7 @@ ZIL 的全部源语言类型统一归属以下四类形式（完整定义与安�
 
 - **名义 Trait 与一致性**：支持方法、默认方法体、Supertrait、关联类型/常量与关联合同。`impl` 遵循孤儿规则（trait 或 `Self` 最外层名义定义属于当前包），已发布实现不得重叠；不支持回溯选择、负约束试探或 impl specialization。未实例化泛型定义与默认方法须在定义期按声明约束独立检查。保留 trait（`Copy`、`Send`、`Share`、`Drop`、`Linear`、`StableAddr`、`SyncOnly`、`Fn*`）排他规则见 [`spec/reserved-module-trait-names.md`](spec/reserved-module-trait-names.md)。
 - **关联约束**：关联等式不得循环自证；内联约束与 `where` 约束语义等价。
-- **域参数与 Lending**：`<@a>` 与 `T^a` / `T~a` / `T@a` 区分环境固定依赖（`Fixed`）与逐调用新鲜依赖（`Invocation`）；可变字段与容器参数保持不变型，禁止缩短表面借期将短命引用写入长命容器。支持函数与 trait 方法 lending、高阶借用函数指针 `for<@a> fn(T^a) -> T^a` 与可变存储持有者。细则见 [`spec/trait-method-lending.md`](spec/trait-method-lending.md)、[`spec/mutable-stored-holder.md`](spec/mutable-stored-holder.md) 与 [`spec/semantic-scopes.md`](spec/semantic-scopes.md)。
+- **域参数与 Lending**：`<@a>` 与 `T^a` / `T~a` / `T@a` 区分环境固定依赖（`Fixed`）与逐调用新鲜依赖（`Invocation`）；可变字段与容器参数保持不变型，禁止缩短表面借期将短命引用写入长命容器。支持函数与 trait 方法 lending、高阶借用函数指针 `for<@a> fn(T^a) -> T^a` 与可变存储持有者。细则见 [`spec/trait-method-lending.md`](spec/trait-method-lending.md)、[`spec/scope.md`](spec/scope.md) 与 [`spec/semantic-scopes.md`](spec/semantic-scopes.md)。
 - **可替换表面语法（`syntax use`）**：`syntax use path as alias` 绑定锁定清单中的已核语法提供者，通过 `#alias { ... }` 调用，无全局 token 抢占或导入顺序依赖。扩展仅能产生未核 AST/CoreAST 并附卫生作用域与源映射，产物须完整经过后续类型、分析与独立安全核验，不得绕过安全核。
 
 ---
@@ -331,7 +331,7 @@ ZIL 的全部源语言类型统一归属以下四类形式（完整定义与安�
   - `struct` 按字段声明序清理；数组与 `Vec<T>` 按 `[0, len)` 清理；`enum` / `T!E` 仅清理活动分支；`Closure` 按捕获声明序清理；递归 by-value 布局拒绝。
   - `Vec<T>` 恒维持前缀不变量：`reserve` 失败保留原头与元素；`pop` 先缩短前缀再转交末项。
   - 完整聚合的 `T^`/`T~` 要求全部字段完整初始化；整值赋值与字段替换按“先源序准备 RHS → 清理旧值 → 无失败发布新值”执行。
-  - 细则见 [`spec/scope.md`](spec/scope.md) 与 [`spec/ordinary-values-and-cleanup.md`](spec/ordinary-values-and-cleanup.md)。
+  - 细则见 [`spec/scope.md`](spec/scope.md)。
 
 <a id="ZIL-ROUTE"></a>
 

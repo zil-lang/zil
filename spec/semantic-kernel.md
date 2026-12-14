@@ -25,10 +25,10 @@
 
 ## 3. Body IR
 
-- **类型。** 类型驻留在表中，用 `TyId` 引用。名义类型通过 `AdtId` 指向唯一的 `AdtDef`：类别为 Record/Package/Resource/Enum，含变体和字段声明（每个字段带类型与拥有标记）。`Managed`、`Desc`、`Ref{region, mut}`、`ErrorUnion`、`Tuple`、`Array`、`Slice`、`Closure`、`Dyn`、`Task` 等都是类型构造子。区域是一等参数。
+- **类型。** 类型驻留在表中，用 `TyId` 引用。名义类型通过 `AdtId` 指向唯一的 `AdtDef`：类别为 Struct / Enum（含可选域归属 `struct @S` 与紧凑域配置），含变体和字段声明（每个字段带类型与所有权标记）。`Ref{unique, source}`（`T^` / `T~`）、`ScopePtr`（`T@p`）、`RawPtr{write}`（`T^&` / `T~&`）、`ErrorUnion`（`T!E`）、`Tuple`、`Array`、`Slice`、`Closure`、`Dyn`（`dyn Trait^` / `dyn Trait~` / `Box<dyn Trait>`）、`Task` 等都是类型构造子。域是一等参数。
 - **字段身份。** `FieldRef = {adt, variant, field, args}`，表示一个字段声明。名字只用于诊断。
 - **位置身份。** `Place = Root + [Field(FieldRef) | Variant(VariantRef) | ErrorArm(bool) | Index(Operand) | ConstIndex(u32) | Deref]`，其中 `Root ∈ {Local, Capture(u32), Param(u32), Static}`。不同实例上的同一 FieldRef 是不同的 Place。
-- **操作集合。** 按语义族合并为：Place 访问（读、拷贝、取走、写入、借用、描述、标签、丢弃、预留/提交/放弃替换）、值构造（聚合、变体、错误联合、资源头、闭包）、标量运算与转换、调用（`Callee = Direct | Indirect | Closure(mode) | DynSlot | Foreign`）、内建协议 `Intrinsic{id}`（Task、Registration、Mutex、Store、ByteBuffer、Sync），以及作用域与存储标记。旧 IR 中 Local/Address 成对、逐容器、逐类型的变体不再保留。
+- **操作集合。** 按语义族合并为：Place 访问（读、拷贝、取走、写入、借用、域安置、标签、丢弃、预留/提交/放弃替换）、值构造（聚合、变体、错误联合、闭包）、标量运算与转换、调用（`Callee = Direct | Indirect | Closure(mode) | DynSlot | Foreign`）、内建协议 `Intrinsic{id}`（`Vec`、`Pool`、`Box<dyn Trait>`、`Mutex`、无栈异步原语、`Sync`），以及作用域与存储标记。旧 IR 中 Local/Address 成对、逐容器、逐类型的变体不再保留。
 
 ## 4. OpSpec
 
@@ -39,7 +39,7 @@ OpSpec 是 `InstructionKind` 上的一组穷尽静态方法，不在运行时构
 | operands | 每个操作数的角色：Consume、Copy、Borrow{mut}、PlaceBase、Index、Callee、Arg(n)、Receiver |
 | places | 指令作用的规范 Place 及其投影路径 |
 | constraints | 只依赖声明与类型的结构约束：字段存在、字段类型允许该访问模式、结果类型规则 |
-| effects | 静态效果，即该指令“尝试”做的操作：Read、Write、Init、Move、Borrow、Describe、Drop、ChangeVariant、Relocate、ReplaceInstance、EndLifetime、Create、Call、Protocol、Scope、Storage（对应 `_zil_design.md` `ZIL-ORIGIN` / `ZIL-ACCESS`） |
+| effects | 静态效果，即该指令“尝试”做的操作：Read、Write、Init、Move、Borrow、PlaceInScope、Drop、ChangeVariant、Relocate、ReplaceInstance、EndLifetime、Create、Call、Protocol、Scope、Storage（对应 `_zil_design.md` `ZIL-ORIGIN` / `ZIL-ACCESS`） |
 
 **覆盖规则。** OpSpec 与 `zil-semantics` 的转移函数对全部指令穷尽匹配，在模块级 `deny(clippy::wildcard_enum_match_arm)`。每条与安全相关的指令必须给出转移规则或明确的拒绝规则。只关心部分效果的检查器可以按效果类别显式忽略其余操作。
 
@@ -47,27 +47,27 @@ OpSpec 是 `InstructionKind` 上的一组穷尽静态方法，不在运行时构
 
 ## 5. 语义内核
 
-- **状态域。** 每个规范 Place 的初始化/移出状态；活动借用与描述（来源、投影、模式、依赖）；责任载体状态；协议状态；区域变量。基数分 One/Many，强更新只作用于 One（`docs/architecture/compiler.md` `ZIL-ARCH` / `_zil_design.md` `ZIL-ORIGIN`）。
+- **状态域。** 每个规范 Place 的初始化/移出状态；活动借用与域来源（来源、投影、模式、依赖）；拥有值与线性类型（`Linear`）清理义务；协议与挂起状态；域约束变量。基数分 One/Many，强更新只作用于 One（`docs/architecture/compiler.md` `ZIL-ARCH` / `_zil_design.md` `ZIL-ORIGIN`）。
 - **转移。** `transition(op, state, ctx) → Result<Successors, Violation>`。后继可以多于一个，并可带分支条件，例如容量满、错误分支、Pending/Ready。
 - **边语义。** 正常、错误、取消、挂起、隐式清理和循环出口都是显式边，各自带边上的效果。
-- **出口义务。** 每个函数出口必须结算全部责任、借用与协议状态。
-- **调用。** 用 callee 摘要实例化调用合同；摘要本身是证书的一部分。
-- **区域。** 内核给出约束的生成规则和约束成立的判定，不负责搜索区域解。
+- **出口义务。** 每个函数出口必须结算全部所有权、线性类型、借用与任务域静止义务。
+- **调用。** 用 callee 有效签名摘要实例化调用合同；摘要本身是证书的一部分。
+- **域约束。** 内核给出约束的生成规则和约束成立的判定，不负责搜索区域解。
 - **检查陷阱归属。** 带检查的算术、移位、转换和 `Index` 投影的越界检查都由操作本身承担，机器降级必须在操作处生成检查；内核与核验器不依赖生产者额外插入的 `Assert`。
 - **tag 分支收窄。** 对 tag 局部（读自某 Place 的 `Discriminant`/`ErrorArm`）做 `Switch` 时，每个 arm 边确立对应 variant；otherwise 边上，若 arm 已覆盖全部 variant 则该边不可行，若只剩一个 variant 则确立该 variant。穷尽 match 因此可以把 otherwise 指向 `Unreachable`，由语义证明其不可达。
 - **drop flag。** Body 可声明 `(flag, place)`：flag 是非参数的 `Bool` 局部，place 是不含 `Deref`/`Index` 的局部内联 Place，每个 flag 至多声明一次。声明本身不授予任何事实。执行 `flag = true`（或 `false`）时，若 place 的整棵子树确定已初始化（或确定未初始化），确立 must 事实"flag 等于 place 已初始化"；合流取交集。对 `flag` 做 `Switch` 时，取值固定为 0 的边上 place 子树置为未初始化，固定为 1 的边上置为已初始化。证书以 `FlagClaim` 陈述，必须与声明一致。这是 `_zil_design.md`（`ZIL-CLEANUP`）条件关闭中的 flag 形式。
-- **键控事实失效（共用规则）。** 以局部为键的事实（tag、flag）在该局部被写入、移出、存储起止或被创建可写 loan 时失效；被描述 Place 发生相交写入时同样失效。flag 事实对 place 内部的任何写入也失效，因为那会改变初始化状态。
+- **键控事实失效（共用规则）。** 以局部为键的事实（tag、flag）在该局部被写入、移出、存储起止或被创建可写 loan 时失效；被借用 Place 发生相交写入时同样失效。flag 事实对 place 内部的任何写入也失效，因为那会改变初始化状态。
 
 ### 5.1 借用（loan）模型
 
-- **loan 身份。** 每个 `Ref`/`Describe` 赋值位置产生一个 loan，记录 Place、种类（Shared / Exclusive / Desc）、是否锚定本帧存储（路径上没有 Deref），以及被借存储能否再保存地址。另设伪 loan `EXTERNAL`，代表本帧以外的存储。loan 表与局部活跃性只由 IR 推出，求解器和核验器各自独立构建，结果相同。证书只能用创建位置引用 loan，不能改写 loan 的 Place 或种类。
-- **携带关系（may 事实）。** 记录每个局部可能让哪些 loan 保持存活；合流取并集，`⊑` 为逐局部的子集关系。参数和捕获只要类型可能含地址，就携带 `EXTERNAL`。
+- **loan 身份。** 每个 `Ref`（`x^` / `x~`）借用点产生一个 loan，记录 Place、种类（Shared / Exclusive）、是否锚定本帧存储（路径上没有 Deref），以及被借存储能否再保存引用。另设伪 loan `EXTERNAL`，代表本帧以外的存储。loan 表与局部活跃性只由 IR 推出，求解器和核验器各自独立构建，结果相同。证书只能用创建位置引用 loan，不能改写 loan 的 Place 或种类。
+- **携带关系（may 事实）。** 记录每个局部可能让哪些 loan 保持存活；合流取并集，`⊑` 为逐局部的子集关系。参数和捕获只要类型可能含引用，就携带 `EXTERNAL`。
 - **存活判定。** 先取活跃局部，再闭包加入“被已保留局部的 loan 所借的局部”，得到保留集。loan 存活，当且仅当保留集中有局部携带它。每条指令之后、每条边上都按此修剪。
-- **冲突判定。** 只比较同一 root 上相交的 Place。跨 root 的别名一律经由地址所携带的 loan 体现，而每次创建 loan 都要与全部存活 loan 核对。读、共享借用、描述只与 Exclusive 冲突；读 tag 还与可写 loan（Exclusive、Desc）冲突；移动、写、释放、独占借用、存储开始或结束与任何 loan 冲突。
+- **冲突判定。** 只比较同一 root 上相交的 Place。跨 root 的别名一律经由引用所携带的 loan 体现，而每次创建 loan 都要与全部存活 loan 核对。读、共享借用只与 Exclusive 冲突；读 tag 还与 Exclusive loan 冲突；移动、写、释放、独占借用、存储开始或结束与任何 loan 冲突。
 - **流动。** 写入值所携带的 loan 流向被写存储：
   - 写整个局部是强更新，写局部的部分是弱更新。
-  - 经地址写入时，流向该地址可写 loan 的锚定局部；若可达 `EXTERNAL`，不得写入锚定本帧的 loan。
-  - 调用时，实参 loan 流入其可写、可存地址的锚定存储。任一实参只要可达 `EXTERNAL` 且类型可存地址，就不得同时传入锚定本帧的 loan，直到 P4 的区域合同提供更精确的摘要。
+  - 经引用写入时，流向该引用可写 loan 的锚定局部；若可达 `EXTERNAL`，不得写入锚定本帧的 loan。
+  - 调用时，实参 loan 流入其可写、可存引用的锚定存储。任一实参只要可达 `EXTERNAL` 且类型可存引用，就不得同时传入锚定本帧的 loan，除非经已核验的域合同提供精确摘要。
 - **事实失效。** 创建可写 loan 时，被借 Place 上的 variant/tag 事实立即失效；loan 存活期间，冲突规则阻止重新建立这些事实。
 - **出口。** 返回值的 loan 闭包中不得含锚定本帧的 loan。
 

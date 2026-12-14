@@ -4,7 +4,7 @@
 >
 > - 完整标准库公开 API：[`docs/guide/stdlib-reference.md`](stdlib-reference.md)
 > - 当前开发预览能力与边界：[`docs/guide/supported-language.md`](supported-language.md)
-> - 正式语言规范（`ZIL-LANG-0.1`）：[`_zil_design.md`](../../_zil_design.md)
+> - 正式语言规范（`ZIL-0.9`）：[`_zil_design.md`](../../_zil_design.md)
 > - 编译器架构与缓存管线：[`docs/architecture/compiler.md`](../architecture/compiler.md)
 
 ---

@@ -38,4 +38,4 @@
 
 ## 4. 推进顺序
 
-先打通核心子集：标量、记录、枚举、元组、数组、控制流、match、引用、函数调用、`T: Copy` 泛型。随后依次是闭包、trait 与方法、Package/资源与清理、错误联合与 `?`、Store 等协议内建、dyn、CT。每一步都以真实 `.zil` 程序走完 Source → Body IR → solve → check 作为验收。
+先打通核心子集：标量、结构体、枚举、元组、数组、控制流、match、引用、函数调用、`T: Copy` 泛型。随后依次是闭包、trait 与方法、域指针与 `struct + Drop` 清理、错误联合（`T!E`）与 `!` / `?.` / `??` 链式处理、`Vec`/`Pool` 与无栈异步原语、dyn、CT。每一步都以真实 `.zil` 程序走完 Source → Body IR → solve → check 作为验收。

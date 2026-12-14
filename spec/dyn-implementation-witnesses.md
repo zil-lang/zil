@@ -8,38 +8,39 @@ implementation or a source permission. Missing recipes remain Unknown.
 
 A complete type value is `(ty, life, classes)`. `life` is the complete local
 `StorageLifeShape`, independently reconstructed from the actual complete type,
-nominal instance and opaque inventory. It includes outer Address/Desc leaves,
-nested retained domains, ordered nominal occurrences and phantom classes.
-`classes` maps every local class exactly once into the current Context Fixed
-domain. A method actual may instead use that method's declared Invocation
-domain. Root receivers, trait applications and persistent witness actuals cannot
-use Invocation classes. A bare `DynGenericActual::Type` is valid only for a
-complete independently proved zero-domain type; raw Address and tuples containing
-Address are not zero-domain types.
+nominal instance and opaque inventory. It includes outer borrow (`T^` / `T~`) and
+scope-pointer (`T@p`) leaves, nested retained domains, ordered nominal occurrences
+and phantom classes. `classes` maps every local class exactly once into the
+current Context Fixed domain. A method actual may instead use that method's
+declared Invocation domain. Root receivers, trait applications and persistent
+witness actuals cannot use Invocation classes. A bare `DynGenericActual::Type` is
+valid only for a complete independently proved zero-domain type; raw borrows and
+tuples containing borrows are not zero-domain types.
 
 Recipe constructors preserve Source's canonical complete Typed form. A Tuple
 with a nonzero whole persistent domain, including retained or phantom classes,
 is a BorrowedStorage<Tuple> with that complete joint shape. A Known0 anonymous
 Tuple remains raw Tuple. Never strip an existing nominal BorrowedStorage wrapper
-merely because its class count is zero. A root Address remains raw Address whose
-inner type retains its complete qualified form; its outer borrow occurrence is
-represented in the type value's external life domain. Do not substitute a
-BorrowedStorage<Address> or compare only physical layouts against actual headers.
+merely because its class count is zero. A root borrow (`T^` / `T~`) or scope
+pointer (`T@p`) remains its canonical pointer node whose inner type retains its
+complete qualified form; its outer scope occurrence is represented in the type
+value's external domain. Do not substitute a BorrowedStorage wrapper around a
+root pointer or compare only physical layouts against actual headers.
 
-The independently validated complete external lifetime domain of a root
-Address, Desc or Managed has no distinguished numeric ordering beyond its
-complete occurrence directory. Comparing two such type
-values therefore permits an alpha bijection of that outer domain. Derive the
-bijection from every actual occurrence: physical slot path and borrow mode,
-retained path and child intrinsic class, and nominal path, full declaration
-identity and original full argument ordinal. Require complete coverage in both
-directions, a bijection of the entire outer domain, and equal class images after
-that bijection. Matching a subset of slots or comparing only the number of
-classes is insufficient. Desc preserves its outer description occurrence and
-mode. Managed introduces no borrow slot; it composes only its actual payload's
-complete domain. Every path must already be legal for that wrapper. This rule
-neither extends projection syntax nor applies to a root BorrowedStorage embedded
-domain or a root opaque intrinsic domain.
+The independently validated complete external scope domain of a root borrow
+(`T^` / `T~`) or scope pointer (`T@p`) has no distinguished numeric ordering
+beyond its complete occurrence directory. Comparing two such type values
+therefore permits an alpha bijection of that outer domain. Derive the bijection
+from every actual occurrence: physical slot path and borrow mode, retained path
+and child intrinsic class, and nominal path, full declaration identity and
+original full argument ordinal. Require complete coverage in both directions, a
+bijection of the entire outer domain, and equal class images after that
+bijection. Matching a subset of slots or comparing only the number of classes is
+insufficient. Scope pointers preserve their outer scope-origin occurrence and
+access mode. Owned wrappers compose their actual payload's complete domain
+without introducing a borrow slot. Every path must already be legal for that
+wrapper. This rule neither extends projection syntax nor applies to a root
+BorrowedStorage embedded domain or a root opaque intrinsic domain.
 
 This renames only the outer domain's row binders and corresponding class-map
 indices. It does not rename the inner Type, a BorrowedStorage or opaque type's
@@ -63,7 +64,7 @@ For a root BorrowedStorage type, the external `life` must equal the complete
 embedded shape, and the domain is counted once. Nested BorrowedStorage types
 retain their local domains and compose through explicit retained occurrences.
 Equal slots alone do not establish equal shapes. Preserve all nominal arguments,
-retained rows and phantoms. No unknown Managed, Closure, Task or erased-owner
+retained rows and phantoms. No unknown owned wrapper, Closure, Task or erased-owner
 shell counts as an empty domain.
 
 A type argument's child class is related to its parent through the exact original
@@ -74,13 +75,13 @@ Multiple source classes may map to one actual class only when the complete
 actual joint relation proves that equality. This does not make targets equal or
 apart, and it does not erase the original occurrences.
 
-Type, constant and lifetime parameters distinguish the full original declaration
+Type, constant and scope parameters distinguish the full original declaration
 ordinal from a method ordinal. `Bound { depth, index }` names an enclosing
-for-life binder, while `Invocation` names an ordinary method call domain. These
+`for<@a>` binder, while `Invocation` names an ordinary method call domain. These
 namespaces do not coincide. Universally quantified callable requirements are
 checked with fresh skolems, rather than one convenient Fixed or Invocation
 instance. A signature recipe evaluates its complete scoped type patterns and
-thereby derives every outer, nested and phantom lifetime occurrence; it cannot
+thereby derives every outer, nested and phantom scope occurrence; it cannot
 claim an arbitrary constant number of classes for an unknown Type parameter.
 
 `SelfType` may occur only after establishing the actual receiver, including in
@@ -92,7 +93,7 @@ another module.
 
 An implementation witness has the exact key `(complete receiver type value,
 complete trait application)`. It names one actual impl and its complete original
-ordered Type/Const/Life actuals. Substituting the impl Self pattern and implemented
+ordered Type/Const/Scope actuals. Substituting the impl Self pattern and implemented
 trait pattern must produce that key exactly. The proof also discharges trait
 parameter bounds, impl where requirements, direct super obligations and associated
 bounds. Each reachable key has one legal impl and complete associated results.
@@ -115,8 +116,8 @@ Every direct super edge and original argument occurrence is retained. Reject a
 self edge or SCC in the declaration-level super graph, including growing edges
 such as `A<T>: A<List<T>>`. Instantiate edges into one actual Context domain and
 then deduplicate complete applications. A diamond reaching the same actual
-`Base<a>` has one public member per `(application, member ordinal, method
-actuals)`, while preserving proof of both incoming edges. `Base<a>` and `Base<b>`
+`Base<@a>` has one public member per `(application, member ordinal, method
+actuals)`, while preserving proof of both incoming edges. `Base<@a>` and `Base<@b>`
 remain different when their actual classes differ; genuinely equal actuals may
 merge them after complete joint normalization. Different declarations' same-named
 methods do not merge. All incoming witnesses must agree on the actual impl and
@@ -130,7 +131,7 @@ hits the explicit resource limit or remains Unknown; it never becomes empty.
 All expansion, owned snapshots, comparisons and fingerprinting are prepaid.
 
 A trait method retains its original complete signature and declaration contract,
-including parameter/result modes, call kind, lifetime relation, prerequisites,
+including parameter/result modes, call kind, scope relation, prerequisites,
 access, effects, result, cleanup, resume and thread bounds. Instantiating the
 trait and method actuals must produce the public slot. A slot's unique executable
 key includes its full method actuals. An impl/default definition has its original
@@ -144,8 +145,8 @@ or choosing another same-ABI member cannot authenticate the link.
 The virtual `StorageBase::Receiver` belongs only to a checked actual borrowed
 callable environment head. Ordinary trait Self remains Parameter(0). A nested
 callable requirement does not grant a Receiver unless its actual callable context
-has that head. No source/class metadata grants a loan, resource responsibility,
-Transfer or Share capability; runtime construction, captures, calls and cleanup
+has that head. No source/class metadata grants a loan, ownership responsibility,
+`Send` or `Share` capability; runtime construction, captures, calls and cleanup
 still reconstruct and transport actual targets and every parent separately.
 
 Minimum independent raw and Wire checks keep actual headers/SSA and original
@@ -160,14 +161,14 @@ cycle or an actual projection-query cycle; change a slot and entry ABI while
 leaving the original method signature fixed; or retag another same-ABI function
 without changing the original definition's exact specialization target list.
 
-Copy, Value, SyncDrop and StoreElement are sealed structural predicates in bound
-position. They are preserved explicitly as Structural obligations for original
-trait parameters, impl where clauses, associated bounds and method requirements.
-Prove them from the complete actual type, opaque inventory, actual cleanup and
-ordinary language qualification rules. A specialized producer having passed a
-bound does not let raw transport omit it. A structural predicate is not satisfied
-by an unrelated same-named user trait; ordinary nominal types named Value or
-SyncDrop in type position retain their actual declaration identity.
+`Copy`, `Send`, `Share`, `Drop`, `Linear`, `StableAddr` and `SyncOnly` are
+sealed built-in capability traits in bound position. They are preserved
+explicitly for original trait parameters, impl where clauses, associated bounds
+and method requirements. Prove them from the complete actual type, opaque
+inventory, actual cleanup and ordinary language qualification rules (`spec/scope.md`
+and `spec/async.md`). A specialized producer having passed a bound does not let
+raw transport omit it. A reserved capability trait is not satisfied by an
+unrelated user trait (`spec/reserved-module-trait-names.md`).
 
 Original associated bindings remain explicit equality premises. A requirement
 such as `T: A<Item = i32>` contains both the Trait obligation for the actual T
