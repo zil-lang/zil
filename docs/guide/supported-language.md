@@ -1,32 +1,32 @@
 # ZIL 当前支持范围（开发预览）
 
-> **状态**：`0.1.0` 开发预览（预发布标签 `v0.1.0-alpha.1`；早期 `v1.0.0-alpha.2` / `ZIL-LANG-1.5` 为旧原型阶段归档版本，正式稳定版再升 `1.0.0`）。支持环境为 Linux x86_64 与 Windows x64（Rust `1.100.0` + Clang / LLVM `23.1.4`）。
+> **状态**：`0.9.0`（规范 `ZIL-0.9`）。支持环境为 Linux x86_64 与 Windows x64（Rust `1.100.0` + Clang / LLVM `23.1.4`）。
 >
 > - **新手入门**：先看 [快速开始](quickstart.md) 与 [语言导览](language-tour.md)
 > - **标准库 API**：[`stdlib-reference.md`](stdlib-reference.md)
-> - **语言权威规范**：[`_zil_design.md`](../../_zil_design.md)（`ZIL-LANG-0.1`）
+> - **语言权威规范**：[`_zil_design.md`](../../_zil_design.md)（`ZIL-0.9`）
 > - **量化产品门与验收资产**：[`validation/README.md`](../../validation/README.md) 与 [`validation/product-gates.json`](../../validation/product-gates.json)
 
 ---
 
 ## 一、快速试跑
 
-### 方式 A：使用预构建 Alpha 归档包（无需 Rust 或源码树）
+### 方式 A：使用预构建归档包（无需 Rust 或源码树）
 
 - **Linux x86_64**（需系统 `clang` 链接器与 `libzstd1`/`libxml2`/`zlib1g`）：
 
 ```sh
 sha256sum -c SHA256SUMS.txt
-tar -xzf zil-v0.1.0-alpha.1-linux-x86_64.tar.gz
-./zil-v0.1.0-alpha.1-linux-x86_64/bin/zil version
-./zil-v0.1.0-alpha.1-linux-x86_64/bin/zil build zil-v0.1.0-alpha.1-linux-x86_64/examples/everyday-apps/json-processor -o ./json-processor --opt O2
+tar -xzf zil-v0.9.0-linux-x86_64.tar.gz
+./zil-v0.9.0-linux-x86_64/bin/zil version
+./zil-v0.9.0-linux-x86_64/bin/zil build zil-v0.9.0-linux-x86_64/examples/everyday-apps/json-processor -o ./json-processor --opt O2
 ```
 
 - **Windows x64**（内置 `zil.exe` 与 `LLVM-C.dll`，需系统 `clang.exe` 与 Windows SDK/MSVC UCRT 导入库）：
 
 ```powershell
-.\zil-v0.1.0-alpha.1-windows-x86_64\bin\zil.exe version
-.\zil-v0.1.0-alpha.1-windows-x86_64\bin\zil.exe build .\zil-v0.1.0-alpha.1-windows-x86_64\examples\everyday-apps\json-processor -o .\json-processor.exe --opt O2
+.\zil-v0.9.0-windows-x86_64\bin\zil.exe version
+.\zil-v0.9.0-windows-x86_64\bin\zil.exe build .\zil-v0.9.0-windows-x86_64\examples\everyday-apps\json-processor -o .\json-processor.exe --opt O2
 ```
 
 ### 方式 B：从源码构建
@@ -43,7 +43,7 @@ cargo build --locked --no-default-features -p zil-cli
 
 ## 二、当前已支持的语言与标准库能力
 
-| 能力域 | 当前可用能力 | 已知边界 / Post-0.1 |
+| 能力域 | 当前可用能力 | 已知边界 / Post-0.9 |
 | --- | --- | --- |
 | **标量与基础值** | 10 种整数（`i8`..`i64`/`isize`、`u8`..`u64`/`usize`）、`f32`/`f64`、`bool`、`char`；checked 默认算术 + 显式回绕（`+%`/`-%`/`*%`）；统一取反 `!x`、异或 `\|^`/`\|^=`；显式检查转换（`u8(x)`..`f64(x)`）；定长数组 `[T; N]`、切片 `[T]^`/`[T]~`、元组；裸指针 `T^&`/`T~&`/`c_void`（含 `Option<RawPtr>` 空指针 niche） | 浮点字面量模式匹配（`float literal patterns`） |
 | **聚合与错误模型** | `struct`、`struct @S`（原生、`: u32`、`: u16` 紧凑域）、`enum`、`Option<T>`（`T?`）、错误联合 `T!E`（成功在前，显式 `.ok`/`.err`）；完整链式处理（`!` 传播含联合错误自动注入、`?.`/`?[` 可选链、`??`/`??=` 空替代与写回、`a?.f = rhs`）、匿名 Sum `A \| B`、具名/位置/后缀借用/非空解构（`p^`/`p~`/`p?`）与确定性 `defer { ... }` | — |
@@ -60,4 +60,4 @@ cargo build --locked --no-default-features -p zil-cli
 
 - **8 类完整多模块日常应用**（[`examples/everyday-apps/`](../../examples/everyday-apps)）：文本统计与文件搜索、CSV 处理、JSON 解析与序列化、CLI Todo、HTTP/1.1 服务与客户端、文件批处理、图依赖分析、异步任务调度器。
 - **独立安全核验与失败分类**：CLI 严格区分 `Success`、`SafeReject`（安全拒绝，不得生成产物）、`Unsupported`（未实现能力显式拒绝）、`ResourceLimit`（超配额）与 `InfraError`。
-- **产品验收声明**：本 `0.1.0`（`ZIL-LANG-0.1`）预览已通过全套语言能力族、8 类日常应用、10,000 并发无栈异步与 Rust 对照基准校验；[`validation/product-gates.json`](../../validation/product-gates.json) 规定的正式稳定版产品门持续独立跟踪，正式稳定版将升至 `1.0.0`。
+- **产品验收声明**：本 `0.9.0`（`ZIL-0.9`）版本已通过全套语言能力族、8 类日常应用、10,000 并发无栈异步与 Rust 对照基准校验；[`validation/product-gates.json`](../../validation/product-gates.json) 规定的正式稳定版产品门持续独立跟踪，正式稳定版将升至 `1.0.0`。

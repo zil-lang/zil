@@ -18,8 +18,6 @@
     "spec/error-union-construction.md",
     "spec/grammar.ebnf",
     "spec/interfaces.json",
-    "spec/mutable-stored-holder.md",
-    "spec/ordinary-values-and-cleanup.md",
     "spec/owned-dyn-storage.md",
     "spec/reserved-module-trait-names.md",
     "spec/returned-capture-provenance.md",
