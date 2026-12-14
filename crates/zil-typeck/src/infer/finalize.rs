@@ -270,16 +270,7 @@ impl Finalizer<'_, '_> {
             return false;
         }
         match self.data(ty) {
-            TyData::Managed(inner) => {
-                if matches!(
-                    self.data(inner),
-                    TyData::Opaque(OpaqueKind::Task { .. } | OpaqueKind::AsyncRegistration(_))
-                ) {
-                    true
-                } else {
-                    self.ty_owns_task_or_async_reg(inner, depth + 1)
-                }
-            }
+            TyData::Managed(inner) => self.ty_owns_task_or_async_reg(inner, depth + 1),
             TyData::Tuple(xs) | TyData::Union(xs) => xs
                 .iter()
                 .any(|&x| self.ty_owns_task_or_async_reg(x, depth + 1)),
@@ -922,24 +913,8 @@ impl Finalizer<'_, '_> {
             ExprKind::ForeignCall { args, .. } => {
                 args.iter_mut().for_each(|a| self.expr(a));
             }
-            ExprKind::Intrinsic { op, args } => {
+            ExprKind::Intrinsic { args, .. } => {
                 args.iter_mut().for_each(|a| self.expr(a));
-                if *op == IntrinsicOp::AsyncRegistrationStart
-                    && let Some(env_arg) = args.get(3)
-                    && let TyData::Param(i) = self.data(env_arg.ty)
-                    && let Some(g) = self.generics.get(i as usize)
-                    && !g.copy
-                    && !g.sync_drop
-                {
-                    self.diags.push(diag::error(
-                        diag::GENERIC_BOUND,
-                        span,
-                        format!(
-                            "`c_register_async` requires `SyncDrop` on generic callback type `{}`",
-                            g.name
-                        ),
-                    ));
-                }
             }
             ExprKind::ManagedCreate { args, fields, .. } | ExprKind::Adt { args, fields, .. } => {
                 for a in args.iter_mut() {
@@ -1029,7 +1004,7 @@ impl Finalizer<'_, '_> {
 pub(super) fn expr_contains_suspend(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Intrinsic {
-            op: IntrinsicOp::TaskYield | IntrinsicOp::YieldNow,
+            op: IntrinsicOp::YieldNow | IntrinsicOp::AsyncBlocking,
             ..
         }
         | ExprKind::TaskScopeNew
@@ -1692,19 +1667,8 @@ pub(super) fn propagate_tainted_locals(
     walk(e, tainted, &mut may_suspend);
 }
 
-pub(super) fn local_is_poll_closed(e: &Expr, target: LocalId) -> bool {
-    expr_any(e, &mut |sub| {
-        matches!(
-            &sub.kind,
-            ExprKind::Intrinsic {
-                op: IntrinsicOp::TaskPollClose | IntrinsicOp::AsyncRegistrationPollClose,
-                args,
-            } if args
-                .first()
-                .and_then(unwrap_local_or_borrow_ref)
-                == Some(target)
-        )
-    })
+pub(super) fn local_is_poll_closed(_e: &Expr, _target: LocalId) -> bool {
+    false
 }
 
 pub(super) fn local_is_called(e: &Expr, target: LocalId) -> bool {
@@ -2344,7 +2308,7 @@ pub(super) fn expr_suspends(
 ) -> bool {
     match &e.kind {
         ExprKind::Intrinsic { op, args } => {
-            matches!(*op, IntrinsicOp::TaskYield | IntrinsicOp::YieldNow)
+            matches!(*op, IntrinsicOp::YieldNow | IntrinsicOp::AsyncBlocking)
                 || args
                     .iter()
                     .any(|a| expr_suspends(a, items, types, fn_susp, cl_susp))
@@ -2414,6 +2378,10 @@ pub(super) fn expr_suspends(
         | ExprKind::Closure { captures: args, .. } => args
             .iter()
             .any(|a| expr_suspends(a, items, types, fn_susp, cl_susp)),
+        ExprKind::ForClose { close_fn, body, .. } => {
+            fn_susp.get(close_fn.0 as usize).copied().unwrap_or(false)
+                || expr_suspends(body, items, types, fn_susp, cl_susp)
+        }
         ExprKind::Field { base: x, .. }
         | ExprKind::TupleField { base: x, .. }
         | ExprKind::Deref(x)
@@ -2421,7 +2389,6 @@ pub(super) fn expr_suspends(
         | ExprKind::ScopePlace { value: x, .. }
         | ExprKind::ScopeTryPlace { value: x, .. }
         | ExprKind::ScopeMerge { body: x, .. }
-        | ExprKind::ForClose { body: x, .. }
         | ExprKind::PoolLen { pool: x }
         | ExprKind::CellNew { value: x }
         | ExprKind::CellGet { cell: x }
@@ -2695,8 +2662,19 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
                     "cannot suspend inside a `defer` block (`zil_async.md §3.2`)",
                 ));
             }
-            ExprKind::Intrinsic { args, .. }
-            | ExprKind::ForeignCall { args, .. }
+            ExprKind::Intrinsic { op, args } => {
+                if matches!(*op, IntrinsicOp::YieldNow | IntrinsicOp::AsyncBlocking) {
+                    diags.push(diag::error(
+                        diag::LOOP_CONTROL,
+                        e.span,
+                        "cannot suspend inside a `defer` block (`zil_async.md §3.2`)",
+                    ));
+                }
+                for a in args {
+                    check_defer_expr(a, items, types, fn_susp, cl_susp, diags);
+                }
+            }
+            ExprKind::ForeignCall { args, .. }
             | ExprKind::ManagedCreate { fields: args, .. }
             | ExprKind::Adt { fields: args, .. }
             | ExprKind::Tuple(args)
@@ -2707,6 +2685,16 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
                     check_defer_expr(a, items, types, fn_susp, cl_susp, diags);
                 }
             }
+            ExprKind::ForClose { close_fn, body, .. } => {
+                if fn_susp.get(close_fn.0 as usize).copied().unwrap_or(false) {
+                    diags.push(diag::error(
+                        diag::LOOP_CONTROL,
+                        e.span,
+                        "cannot run suspending iterator `close()` inside a `defer` block (`zil_async.md §8`)",
+                    ));
+                }
+                check_defer_expr(body, items, types, fn_susp, cl_susp, diags);
+            }
             ExprKind::Field { base: x, .. }
             | ExprKind::TupleField { base: x, .. }
             | ExprKind::Deref(x)
@@ -2714,7 +2702,6 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
             | ExprKind::ScopePlace { value: x, .. }
             | ExprKind::ScopeTryPlace { value: x, .. }
             | ExprKind::ScopeMerge { body: x, .. }
-            | ExprKind::ForClose { body: x, .. }
             | ExprKind::PoolLen { pool: x }
             | ExprKind::CellNew { value: x }
             | ExprKind::CellGet { cell: x }

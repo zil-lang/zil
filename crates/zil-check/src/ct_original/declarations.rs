@@ -60,14 +60,11 @@ impl<'a> Checker<'a, '_, '_> {
                             "ByteBuffer"
                                 | "ForeignHandle"
                                 | "CWideString"
-                                | "TaskI32"
                                 | "Managed"
                                 | "Desc"
                                 | "Store"
                                 | "Mutex"
                                 | "Task"
-                                | "Registration"
-                                | "AsyncRegistration"
                         ))
                 {
                     return Ok(false);

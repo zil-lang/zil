@@ -1,5 +1,5 @@
 // Everyday App: HTTP/1.1 mini service and client over loopback POSIX TCP.
-// Spawns a real server worker via `thread_scope` synchronized via `AtomicI32`
+// Spawns a real server worker via structured `go` synchronized via `AtomicI32`
 // Acquire/Release port publication, dispatches routes through
 // `OwnedDyn<dyn router.Handler>`, verifies HTTP/1.1 status/headers/body from a
 // real `TcpStream` client, and enforces deterministic socket teardown.
@@ -313,31 +313,21 @@ fn run_client_suite(port: i32) -> i32 {
 }
 
 fn main() -> i32 {
-    let (ok, rc) = atomic_scope(0, (port_cell: AtomicI32^) -> i32 => {
-        let (created, server_rc, client_rc) = thread_scope(
-            server_worker,
-            port_cell,
-            () -> i32 => {
-                let port = wait_for_port(port_cell)
-                if port <= 0 { return 10 }
-                return run_client_suite(port)
-            }
-        )
-        if !created { return 5 }
-        if server_rc != 0 { return server_rc }
-        if client_rc != 0 { return client_rc }
+    let port_cell = AtomicI32.new(0)
+    let server_task = go server_worker(port_cell^)
+    let port = wait_for_port(port_cell^)
+    let client_rc = if port <= 0 { 10 } else { run_client_suite(port) }
+    let server_rc = server_task.wait()
+    if server_rc != 0 { return server_rc }
+    if client_rc != 0 { return client_rc }
 
-        // Verify deterministic teardown: listener is already closed by server_worker.
-        let closed_port = atomic_load_ordered(port_cell, MemoryOrder.Acquire)
-        if closed_port <= 0 { return 6 }
-        match net.TcpStream.connect(net.localhost(), closed_port) {
-            .ok(_) => { return 7 },
-            .err(_) => {}
-        }
-        return 0
-    })
-    if !ok { return 1 }
-    if rc != 0 { return rc }
+    // Verify deterministic teardown: listener is already closed by server_worker.
+    let closed_port = atomic_load_ordered(port_cell^, MemoryOrder.Acquire)
+    if closed_port <= 0 { return 6 }
+    match net.TcpStream.connect(net.localhost(), closed_port) {
+        .ok(_) => { return 7 },
+        .err(_) => {}
+    }
 
     match io.print("SERVED ") { .ok(_) => {}, .err(_) => { return 8 } }
     match io.println_i64(11) { .ok(_) => {}, .err(_) => { return 8 } }

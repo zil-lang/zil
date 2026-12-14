@@ -685,41 +685,7 @@ fn replace_with_init_then_open(ch: OwnedChannel~, fresh: OwnedChannel)
     open_channel(ch)
 }
 
-// 4. Built-in Task protocol: close a Task, replace `*slot` with a fresh Open Task,
-//    then close the new Task and satisfy `provides(state(slot, Closed))`.
-fn worker(v: i32) -> i32 contract { effects(suspend) } {
-    task_yield()
-    return v + 1
-}
-
-fn close_task(t: Task<i32>~)
-    contract {
-        requires(state(t, Open, Closing, Closed));
-        provides(state(t, Closed));
-    }
-{
-    task_request_cancel(t)
-    loop {
-        match task_poll_close(t) {
-            Poll.Pending() => { continue },
-            Poll.Ready(_) => { break }
-        }
-    }
-}
-
-fn close_replace_and_close_new_task(slot: Task<i32>~, give fresh: Task<i32>)
-    contract {
-        requires(state(slot, Open, Closing, Closed));
-        requires(state(fresh, Open, Closing, Closed));
-        provides(state(slot, Closed));
-    }
-{
-    close_task(slot)
-    slot.* = give fresh
-    close_task(slot)
-}
-
-fn main() -> i32!TaskCreateError {
+fn main() -> i32 {
     let b0 = bytes_new()
     bytes_push(b0, 10u8)
     var ch = OwnedChannel { state: ChanState.Open, buf: give b0, tag: 1 }
@@ -740,11 +706,6 @@ fn main() -> i32!TaskCreateError {
     replace_with_init_then_open(ch~, fresh3)
     let t3 = require_open(ch^)
 
-    var task0 = task_create(worker, 10)!
-    let task1 = task_create(worker, 20)!
-    close_replace_and_close_new_task(task0~, give task1)
-    task_finish_destroy(give task0)
-
     if t1 == 2 && t2 == 99 && byte2 == 77u8 && t3 == 3 {
         return 0
     }
@@ -762,47 +723,7 @@ fn main() -> i32!TaskCreateError {
 fn replace_state_protocol_retired_clearing_state_and_rollback_violations_are_rejected() {
     let dir = temp_dir("replace-protocol-reject");
 
-    // 1. Closing a Task (`Closed`), then replacing `*slot = give fresh` with an unclosed Task,
-    //    must replace the slot's Closed state so calling `task_finish_destroy` afterwards is rejected.
-    check_rejected_with_reason(
-        &dir,
-        "replace_closed_task_then_finish_destroy_violation",
-        r#"
-fn worker(v: i32) -> i32 contract { effects(suspend) } {
-    task_yield()
-    return v
-}
-
-fn close_task(t: Task<i32>~)
-    contract {
-        requires(state(t, Open, Closing, Closed));
-        provides(state(t, Closed));
-    }
-{
-    task_request_cancel(t)
-    loop {
-        match task_poll_close(t) {
-            Poll.Pending() => { continue },
-            Poll.Ready(_) => { break }
-        }
-    }
-}
-
-fn main() -> i32!TaskCreateError {
-    var t0 = task_create(worker, 1)!
-    close_task(t0~)
-    let t1 = task_create(worker, 2)!
-    let slot = t0~
-    slot.* = give t1
-    task_finish_destroy(give t0)
-    return 0
-}
-"#,
-        "E-SAFETY-CHECK",
-        "Closed",
-    );
-
-    // 2. Replacing an Open slot with an Init handle updates the slot to Init,
+    // 1. Replacing an Open slot with an Init handle updates the slot to Init,
     //    so requiring Open afterwards must be rejected.
     check_rejected_with_reason(
         &dir,
@@ -870,46 +791,7 @@ fn main() -> i32 {
         "rollback",
     );
 
-    // 4. Replacing a Closed Task slot with an unclosed Task must NOT retain Closed on `*slot`.
-    check_rejected_with_reason(
-        &dir,
-        "replace_closed_task_with_open_loses_closed_violation",
-        r#"
-fn worker(v: i32) -> i32 contract { effects(suspend) } {
-    task_yield()
-    return v
-}
-
-fn bad(slot: Task<i32>~, give fresh: Task<i32>)
-    contract {
-        requires(state(slot, Closed));
-        requires(state(fresh, Open, Closing, Closed));
-        provides(state(slot, Closed));
-    }
-{
-    slot.* = give fresh
-}
-
-fn main() -> i32!TaskCreateError {
-    var t0 = task_create(worker, 1)!
-    task_request_cancel(t0~)
-    loop {
-        match task_poll_close(t0~) {
-            Poll.Pending() => { continue },
-            Poll.Ready(_) => { break }
-        }
-    }
-    let t1 = task_create(worker, 2)!
-    bad(t0~, give t1)
-    task_finish_destroy(give t0)
-    return 0
-}
-"#,
-        "E-SAFETY-CHECK",
-        "provides(state",
-    );
-
-    // 5. Ambiguous merged `&mut` reference weak-replace with an Init handle widens
+    // 3. Ambiguous merged `&mut` reference weak-replace with an Init handle widens
     //    candidate targets to Open|Init, so claiming `provides(state(a, Open))` fails.
     check_rejected_with_reason(
         &dir,
@@ -949,10 +831,10 @@ fn main() -> i32 {
 fn raw_wire_replace_old_transfer_history_isolation_and_retirement_checked() {
     use zil_ir::body::{
         AdtDef, AdtKind, Block, BlockId, Body, Callee, ConstValue, FieldDef, FnId, FnRole, FnSig,
-        Function, GenericArgs, Instruction, InstructionKind, IntrinsicOp, Local, LocalDecl, Module,
-        Mutability, OpaqueTy, Operand, ParamEnv, Place, PlaceRoot, Projection, ProtocolStateSet,
-        Region, ResumeMode, Rvalue, StateContractClause, Terminator, TyKind, TyTable, VariantDef,
-        decode_module, encode_module,
+        Function, GenericArgs, Instruction, InstructionKind, Local, LocalDecl, Module, Mutability,
+        Operand, ParamEnv, Place, PlaceRoot, Projection, ProtocolStateSet, Region, ResumeMode,
+        Rvalue, StateContractClause, Terminator, TyKind, TyTable, VariantDef, decode_module,
+        encode_module,
     };
 
     // Part 1: User-defined protocol handle `Replace { place: *slot, value: Move(fresh), old }`
@@ -1271,249 +1153,6 @@ fn raw_wire_replace_old_transfer_history_isolation_and_retirement_checked() {
         let err =
             zil_check::check_module(decoded, &cert, zil_check::CheckBudget { steps: 1_000_000 })
                 .expect_err("checker must reject treating slot(Open) as Closed after Replace");
-        assert_eq!(err.function, FnId(0));
-        assert!(matches!(
-            err.kind,
-            zil_check::CheckErrorKind::CertificateShape(_)
-        ));
-    }
-
-    // Part 2: Built-in `Managed<Task<unit>>` Replace -> `TaskFinishDestroy(old)`.
-    // Verifies old resource's Closed/Open state transfers completely to `old`.
-    let build_task_replace_mod =
-        |slot_init: ProtocolStateSet, fresh_init: ProtocolStateSet| -> Module {
-            let mut tys = TyTable::new();
-            let unit_ty = tys.intern(TyKind::Unit);
-            let task_inner = tys.intern(TyKind::Opaque(OpaqueTy::Task {
-                result: unit_ty,
-                context: None,
-            }));
-            let managed_task = tys.intern(TyKind::Managed(task_inner));
-            let mut_task = tys.intern(TyKind::Ref {
-                region: Region::Static,
-                mutability: Mutability::Exclusive,
-                pointee: managed_task,
-            });
-            let func = Function {
-                name: "replace_task_and_destroy_old".into(),
-                sig: FnSig {
-                    params: vec![mut_task, managed_task],
-                    result: unit_ty,
-                    type_params: 0,
-                    region_params: 0,
-                    role: FnRole::Normal,
-                    resume_mode: ResumeMode::Local,
-                    state_contracts: vec![
-                        StateContractClause::RequiresState {
-                            param: 0,
-                            states: slot_init,
-                        },
-                        StateContractClause::RequiresState {
-                            param: 1,
-                            states: fresh_init,
-                        },
-                    ],
-                },
-                body: Body {
-                    param_count: 2,
-                    locals: vec![
-                        LocalDecl {
-                            ty: mut_task,
-                            name: Some("slot".into()),
-                        },
-                        LocalDecl {
-                            ty: managed_task,
-                            name: Some("fresh".into()),
-                        },
-                        LocalDecl {
-                            ty: managed_task,
-                            name: Some("old".into()),
-                        },
-                        LocalDecl {
-                            ty: unit_ty,
-                            name: Some("tmp".into()),
-                        },
-                    ],
-                    captures: vec![],
-                    closure: None,
-                    result: unit_ty,
-                    param_env: ParamEnv::default(),
-                    drop_flags: vec![],
-                    blocks: vec![
-                        Block {
-                            instructions: vec![Instruction {
-                                kind: InstructionKind::Replace {
-                                    place: Place {
-                                        root: PlaceRoot::Local(Local(0)),
-                                        projections: vec![Projection::Deref],
-                                    },
-                                    value: Operand::Move(Place::local(Local(1))),
-                                    old: Local(2),
-                                },
-                                span: zil_base::Span::default(),
-                            }],
-                            terminator: Terminator::Call {
-                                callee: Callee::Intrinsic(IntrinsicOp::TaskFinishDestroy),
-                                args: vec![Operand::Move(Place::local(Local(2)))],
-                                dest: Place::local(Local(3)),
-                                target: BlockId(1),
-                                cancel: None,
-                            },
-                            terminator_span: zil_base::Span::default(),
-                        },
-                        Block {
-                            instructions: vec![],
-                            terminator: Terminator::Return {
-                                value: Operand::Const(ConstValue::Unit),
-                            },
-                            terminator_span: zil_base::Span::default(),
-                        },
-                    ],
-                },
-            };
-            Module {
-                tys,
-                functions: vec![func],
-                foreigns: vec![],
-                statics: vec![],
-                dyn_impls: vec![],
-            }
-        };
-
-    let task_open = ProtocolStateSet(ProtocolStateSet::OPEN);
-    let task_closed = ProtocolStateSet(ProtocolStateSet::CLOSED);
-
-    // 2a. Positive: Closed Task in `*slot` replaced by Open Task -> `TaskFinishDestroy(old)` succeeds.
-    {
-        let m = build_task_replace_mod(task_closed, task_open);
-        let decoded = decode_module(&encode_module(&m)).expect("decode task replace ok");
-        let cert = zil_solve::solve_module(&decoded, zil_solve::Budget { steps: 1_000_000 })
-            .expect("solve task replace ok");
-        zil_check::check_module(decoded, &cert, zil_check::CheckBudget { steps: 1_000_000 })
-            .expect("checker must allow TaskFinishDestroy on Closed old task moved out by Replace");
-    }
-
-    // 2b. Negative: Open Task in `*slot` replaced by Closed Task -> `TaskFinishDestroy(old)` MUST reject!
-    {
-        let m = build_task_replace_mod(task_open, task_closed);
-        let decoded = decode_module(&encode_module(&m)).expect("decode task replace bad");
-        let cert = zil_solve::solve_module(&decoded, zil_solve::Budget { steps: 1_000_000 })
-            .expect("solve task replace bad");
-        let err =
-            zil_check::check_module(decoded, &cert, zil_check::CheckBudget { steps: 1_000_000 })
-                .expect_err(
-                    "checker must reject TaskFinishDestroy on Open old task moved out by Replace",
-                );
-        assert_eq!(err.function, FnId(0));
-        assert!(matches!(
-            err.kind,
-            zil_check::CheckErrorKind::CertificateShape(_)
-        ));
-    }
-
-    // Part 3: Raw/Wire stale-retired clearing when replacing a retired owning handle parameter
-    // with a fresh unretired handle -> MUST reject `provides(retired(slot))` at FnId(0)!
-    {
-        let mut tys = TyTable::new();
-        let unit_ty = tys.intern(TyKind::Unit);
-        let task_inner = tys.intern(TyKind::Opaque(OpaqueTy::Task {
-            result: unit_ty,
-            context: None,
-        }));
-        let managed_task = tys.intern(TyKind::Managed(task_inner));
-        let func = Function {
-            name: "retire_then_reassign_unretired".into(),
-            sig: FnSig {
-                params: vec![managed_task, managed_task],
-                result: unit_ty,
-                type_params: 0,
-                region_params: 0,
-                role: FnRole::Normal,
-                resume_mode: ResumeMode::Local,
-                state_contracts: vec![
-                    StateContractClause::RequiresState {
-                        param: 0,
-                        states: task_closed,
-                    },
-                    StateContractClause::RequiresState {
-                        param: 1,
-                        states: task_open,
-                    },
-                    StateContractClause::ProvidesRetired { param: 0 },
-                ],
-            },
-            body: Body {
-                param_count: 2,
-                locals: vec![
-                    LocalDecl {
-                        ty: managed_task,
-                        name: Some("slot".into()),
-                    },
-                    LocalDecl {
-                        ty: managed_task,
-                        name: Some("fresh".into()),
-                    },
-                    LocalDecl {
-                        ty: unit_ty,
-                        name: Some("tmp".into()),
-                    },
-                ],
-                captures: vec![],
-                closure: None,
-                result: unit_ty,
-                param_env: ParamEnv::default(),
-                drop_flags: vec![],
-                blocks: vec![
-                    Block {
-                        instructions: vec![],
-                        terminator: Terminator::Call {
-                            callee: Callee::Intrinsic(IntrinsicOp::TaskFinishDestroy),
-                            args: vec![Operand::Move(Place::local(Local(0)))],
-                            dest: Place::local(Local(2)),
-                            target: BlockId(1),
-                            cancel: None,
-                        },
-                        terminator_span: zil_base::Span::default(),
-                    },
-                    Block {
-                        instructions: vec![
-                            Instruction {
-                                kind: InstructionKind::Assign {
-                                    dest: Place::local(Local(0)),
-                                    value: Rvalue::Use(Operand::Move(Place::local(Local(1)))),
-                                },
-                                span: zil_base::Span::default(),
-                            },
-                            Instruction {
-                                kind: InstructionKind::Drop {
-                                    place: Place::local(Local(0)),
-                                },
-                                span: zil_base::Span::default(),
-                            },
-                        ],
-                        terminator: Terminator::Return {
-                            value: Operand::Const(ConstValue::Unit),
-                        },
-                        terminator_span: zil_base::Span::default(),
-                    },
-                ],
-            },
-        };
-        let m = Module {
-            tys,
-            functions: vec![func],
-            foreigns: vec![],
-            statics: vec![],
-            dyn_impls: vec![],
-        };
-        let decoded = decode_module(&encode_module(&m)).expect("decode stale retired reassign");
-        let cert = zil_solve::solve_module(&decoded, zil_solve::Budget { steps: 1_000_000 })
-            .expect("solve stale retired reassign");
-        let err =
-            zil_check::check_module(decoded, &cert, zil_check::CheckBudget { steps: 1_000_000 })
-                .expect_err(
-                    "checker must reject stale retired after replacing retired handle with fresh unretired handle",
-                );
         assert_eq!(err.function, FnId(0));
         assert!(matches!(
             err.kind,

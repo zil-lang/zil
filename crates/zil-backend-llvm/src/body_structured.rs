@@ -1446,8 +1446,8 @@ target triple = "x86_64-unknown-linux-gnu"
 declare ptr @calloc(i64, i64) nobuiltin
 declare void @abort() noreturn
 declare i32 @printf(ptr, ...)
-@__zil_current_task = linkonce_odr thread_local global ptr null
-%__zil_task_hdr = type { i32, ptr, [2 x i64] }
+@__zil_async_state = linkonce_odr thread_local global ptr null
+%__zil_async_hdr = type { i32, ptr, [2 x i64] }
 @__zil_fmt_i64 = private unnamed_addr constant [6 x i8] c"%lld\0A\00", align 1
 
 define linkonce_odr i32 @check(i32 %x, ptr %p) {
@@ -1583,8 +1583,8 @@ target triple = "x86_64-pc-windows-msvc"
 declare ptr @calloc(i64, i64) nobuiltin
 declare void @free(ptr) nobuiltin
 declare ptr @_errno()
-@__zil_current_task = linkonce_odr thread_local global ptr null
-@__zil_task_cancel_trap = linkonce_odr thread_local global i1 false
+@__zil_async_state = linkonce_odr thread_local global ptr null
+@__zil_async_flag = linkonce_odr thread_local global i1 false
 @zil_process_argc = linkonce_odr global i32 0
 @zil_process_argv = linkonce_odr global ptr null
 
@@ -1640,17 +1640,17 @@ entry:
 target triple = "x86_64-pc-windows-msvc"
 
 declare void @free(ptr) nobuiltin
-%__zil_reg_hdr = type { i32, ptr, ptr, ptr }
-@__zil_current_task = external thread_local global ptr
-@__zil_task_cancel_trap = external thread_local global i1
+%__zil_async_scope = type { ptr }
+@__zil_async_state = external thread_local global ptr
+@__zil_async_flag = external thread_local global i1
 @zil_process_argc = external global i32
 @zil_process_argv = external global ptr
-declare void @__zil_reg_drop_frame(ptr)
+declare void @__zil_async_scope_drop(ptr)
 
 define i32 @unit1_helper(ptr %frame) {
 entry:
-  call void @__zil_reg_drop_frame(ptr %frame)
-  store i1 false, ptr @__zil_task_cancel_trap
+  call void @__zil_async_scope_drop(ptr %frame)
+  store i1 false, ptr @__zil_async_flag
   %c = load i32, ptr @zil_process_argc
   ret i32 %c
 }
@@ -1678,8 +1678,8 @@ entry:
     }
 
     #[test]
-    fn win64_msvc_w3_concurrency_and_fiber_runtime_emits_coff() {
-        let ir = r#"; ZIL Verified Body IR -> LLVM 23 IR (Win64 W3 concurrency/async)
+    fn win64_msvc_w3_concurrency_and_stackless_runtime_emits_coff() {
+        let ir = r#"; ZIL Verified Body IR -> LLVM 23 IR (Win64 W3 concurrency/stackless async)
 target triple = "x86_64-pc-windows-msvc"
 
 declare void @abort() noreturn
@@ -1690,48 +1690,15 @@ declare void @ReleaseSRWLockExclusive(ptr)
 declare ptr @_beginthreadex(ptr, i32, ptr, ptr, i32, ptr)
 declare i32 @WaitForSingleObject(ptr, i32)
 declare i32 @CloseHandle(ptr)
-declare ptr @ConvertThreadToFiber(ptr)
-declare ptr @CreateFiberEx(i64, i64, i32, ptr, ptr)
-declare void @SwitchToFiber(ptr)
-declare void @DeleteFiber(ptr)
+declare void @Sleep(i32)
 
-%__zil_task_hdr = type { i32, ptr, ptr, ptr, ptr, ptr, ptr }
-@__zil_current_task = thread_local global ptr null
-@__zil_current_fiber = thread_local global ptr null
-
-define ptr @__zil_ensure_fiber() {
-entry:
-  %cur = load ptr, ptr @__zil_current_fiber
-  %has = icmp ne ptr %cur, null
-  br i1 %has, label %ret_cur, label %convert
-convert:
-  %fib = call ptr @ConvertThreadToFiber(ptr null)
-  %ok = icmp ne ptr %fib, null
-  br i1 %ok, label %save, label %fail
-save:
-  store ptr %fib, ptr @__zil_current_fiber
-  ret ptr %fib
-ret_cur:
-  ret ptr %cur
-fail:
-  call void @abort()
-  unreachable
-}
+%__zil_async_task = type { i32, i32, i32, i32, i32, i32, i32, i64, ptr, ptr, ptr, ptr, ptr, ptr, ptr }
 
 define internal i32 @worker_thread(ptr %arg) {
 entry:
   call void @AcquireSRWLockExclusive(ptr %arg)
   call void @ReleaseSRWLockExclusive(ptr %arg)
   ret i32 0
-}
-
-define internal void @fiber_entry(ptr %frame) {
-entry:
-  %cctx = getelementptr inbounds %__zil_task_hdr, ptr %frame, i32 0, i32 2
-  %cfib = load ptr, ptr %cctx
-  call void @SwitchToFiber(ptr %cfib)
-  call void @abort()
-  unreachable
 }
 
 define i32 @main(i32 %argc, ptr %argv) {
@@ -1741,20 +1708,17 @@ entry:
   %th = call ptr @_beginthreadex(ptr null, i32 0, ptr @worker_thread, ptr %lock, i32 0, ptr null)
   %wrc = call i32 @WaitForSingleObject(ptr %th, i32 -1)
   %crc = call i32 @CloseHandle(ptr %th)
-  %cfib = call ptr @__zil_ensure_fiber()
-  %frame = alloca %__zil_task_hdr
-  %cctx = getelementptr inbounds %__zil_task_hdr, ptr %frame, i32 0, i32 2
-  store ptr %cfib, ptr %cctx
-  %wfib = call ptr @CreateFiberEx(i64 16384, i64 131072, i32 1, ptr @fiber_entry, ptr %frame)
-  call void @SwitchToFiber(ptr %wfib)
-  call void @DeleteFiber(ptr %wfib)
+  %task = alloca %__zil_async_task
+  %st_p = getelementptr inbounds %__zil_async_task, ptr %task, i32 0, i32 0
+  store i32 1, ptr %st_p
+  call void @Sleep(i32 0)
   %sum = add i32 %wrc, %crc
   ret i32 %sum
 }
 "#;
         let triple = "x86_64-pc-windows-msvc";
         let module = build_structured_module(ir, triple, "win64-w3-runtime")
-            .expect("Win64 W3 concurrency/fiber structured build should succeed");
+            .expect("Win64 W3 concurrency/stackless structured build should succeed");
         zil_llvm_api::validate_module(&module)
             .expect("Win64 W3 structured module should pass zil-llvm-api preflight");
 

@@ -223,15 +223,14 @@ fn main() -> i32 {
         )
         if obs2 != 30 || won2 { return 4 }
         atomic_store_ordered(cell, 0, MemoryOrder.SeqCst)
-        let (created, c_ret, p_ret) = thread_scope(producer, cell, () -> i32 => {
-            var j = 0
-            while j < 200 {
-                atomic_fetch_add_ordered(cell, 1, MemoryOrder.AcqRel)
-                j = j + 1
-            }
-            return 0
-        })
-        if !created || c_ret != 0 || p_ret != 0 { return 5 }
+        let t = go producer(cell)
+        var j = 0
+        while j < 200 {
+            atomic_fetch_add_ordered(cell, 1, MemoryOrder.AcqRel)
+            j = j + 1
+        }
+        let c_ret = t.wait()
+        if c_ret != 0 { return 5 }
         let final_v = atomic_load_ordered(cell, MemoryOrder.SeqCst)
         if final_v != 400 { return 6 }
         return 0
@@ -258,8 +257,8 @@ fn l3_b2_safety_negatives_rejected() {
         check_rejected_path(&root.join(name));
     }
 
-    // Exact phase/code/reason bindings for L3-A ordered atomics, Transfer/Share,
-    // raw c_handle transfer, and Mutex<Resource> foreign-Drop rejection.
+    // Exact phase/code/reason bindings for ordered atomics, Send/Share,
+    // raw c_handle transfer, and !Send Mutex payload rejection.
     let exact_cases: [(&str, Phase, &str, &str); 4] = [
         (
             "cas-failure-order-reject.zil",
@@ -269,9 +268,9 @@ fn l3_b2_safety_negatives_rejected() {
         ),
         (
             "capability-copy-handle-thread-reject.zil",
-            Phase::Verify,
-            "E-SAFETY-CHECK",
-            "raw c_handle (ForeignHandle) is not Transfer",
+            Phase::Analyze,
+            "E-SAFETY-SOLVE",
+            "Send",
         ),
         (
             "capability-empty-impl-reject.zil",
@@ -281,9 +280,9 @@ fn l3_b2_safety_negatives_rejected() {
         ),
         (
             "mutex-drop-tls-reject.zil",
-            Phase::Verify,
-            "E-SAFETY-CHECK",
-            "Mutex payload with non-thread-safe foreign Drop",
+            Phase::Analyze,
+            "E-SAFETY-SOLVE",
+            "Send",
         ),
     ];
     for (name, expected_phase, expected_code, expected_reason) in exact_cases {

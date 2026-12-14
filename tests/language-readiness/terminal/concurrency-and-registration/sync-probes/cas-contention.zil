@@ -9,8 +9,10 @@ fn increment(cell:AtomicI32^)->i32 {
 }
 fn main()->i32 {
     let (ok,value)=atomic_scope(0,(cell:AtomicI32^)->i32=>{
-        let (created,child,parent)=thread_scope(increment,cell,()->i32=>increment(cell))
-        if !created {return 2} return atomic_load(cell)-256+child+parent
+        let t = go increment(cell)
+        let parent = increment(cell)
+        let child = t.wait()
+        return atomic_load(cell)-256+child+parent
     })
     if !ok {return 1} return value
 }

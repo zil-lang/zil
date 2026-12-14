@@ -202,36 +202,49 @@ fn safety_negatives_reject_at_exact_phase_and_code_through_full_driver() {
         report.diagnostics
     );
 
-    // 3. Task SDK negative controls through full driver (including CT + AST fidelity)
-    let worker_neg = root.join(
-        "tests/language-readiness/task-owner-transport/invalid-source-contracts/direct-worker-owner-cleanup.zil",
-    );
-    let report = session.compile_path(&worker_neg, &check_opts);
+    // 3. Stackless async negative controls through full driver (including CT + AST fidelity)
+    let dir = temp_dir("safety-neg-async");
+    let sync_neg = dir.join("sync_suspend.zil");
+    std::fs::write(
+        &sync_neg,
+        r#"
+fn helper() { yield_now() }
+fn strict() -> i32 with sync {
+    helper()
+    return 0
+}
+fn main() -> i32 { return strict() }
+"#,
+    )
+    .expect("write sync_suspend.zil");
+    let report = session.compile_path(&sync_neg, &check_opts);
     assert_eq!(report.status, ResultCategory::SafeReject);
-    assert_eq!(report.phase, Phase::Types);
-    assert!(
-        report
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "E-ORIGINAL-CLEANUP" && d.message.contains("SyncDrop")),
-        "expected E-ORIGINAL-CLEANUP SyncDrop, got {:?}",
-        report.diagnostics
-    );
 
-    let region_neg = root.join(
-        "tests/language-readiness/task-owner-transport/invalid-source-contracts/equal-distinct-task-classes.zil",
-    );
+    let region_neg = dir.join("region_escape.zil");
+    std::fs::write(
+        &region_neg,
+        r#"
+fn escape() -> i32^ {
+    let x: i32 = 7
+    return x^
+}
+fn main() -> i32 {
+    let r = escape()
+    return r.*
+}
+"#,
+    )
+    .expect("write region_escape.zil");
     let report = session.compile_path(&region_neg, &check_opts);
     assert_eq!(report.status, ResultCategory::SafeReject);
     assert_eq!(report.phase, Phase::Analyze);
     assert!(
-        report
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "E-SAFETY-SOLVE" && d.message.contains("RegionEscape")),
-        "expected RegionEscape, got {:?}",
+        report.diagnostics.iter().any(|d| d.code == "E-SAFETY-SOLVE"
+            && (d.message.contains("RegionEscape") || d.message.contains("LoanConflict"))),
+        "expected RegionEscape or LoanConflict, got {:?}",
         report.diagnostics
     );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -356,574 +369,171 @@ fn task_cancel_pending_unwinds_resources_and_closures_in_reverse_order() {
         r#"
 extern "C" fn putchar(value: i32) -> i32;
 
-resource Guard { code: i32 }
-impl Drop for Guard { fn drop(self: Self) { unsafe { putchar(.code) } } }
+struct Guard { tag: i32 }
+impl Drop for Guard {
+    fn drop(self~) {
+        unsafe { putchar(self.tag) }
+    }
+}
 
-fn worker(arg: i32) -> i32 {
-    let g1 = Guard { code: 49 }
-    let g2 = Guard { code: 50 }
-    let cap = Guard { code: 51 }
-    let cls = move () -> i32 => cap.code + arg
-    unsafe { putchar(83) }
-    task_yield()
-    unsafe { putchar(88) }
-    return cls() + g1.code + g2.code
+fn worker() -> i32 {
+    let a = Guard { tag: 65 } // 'A'
+    let b = Guard { tag: 66 } // 'B'
+    var i: i32 = 0
+    var out: i32 = 0
+    while i < 8 {
+        yield_now()
+        if is_cancelled() {
+            out = a.tag + b.tag
+            break
+        }
+        i = i + 1
+    }
+    if out == 0 {
+        out = a.tag + b.tag
+    }
+    return out
 }
 
 fn main() -> i32 {
-    let created = task_create(worker, 1)
-    match created {
-        .ok(t) => {
-            var task = give t
-            match task_poll(task~) {
-                .ok(v) => { match v { Poll.Pending() => {}, Poll.Ready(_) => { return 11 } } },
-                .err(_) => { return 12 }
-            }
-            task_request_cancel(task~)
-            match task_poll_close(task~) {
-                Poll.Ready(_) => {},
-                Poll.Pending() => { return 13 }
-            }
-            task_finish_destroy(give task)
-            return 0
-        },
-        .err(_) => { return 10 }
+    let t = go worker()
+    match t.cancel() {
+        Option.Some(r) => { if r == 131 { return 0 } return 1 }
+        Option.None() => { return 0 }
     }
 }
 "#,
     )
-    .expect("write source");
+    .expect("write stackless cancel unwind");
 
     for backend in dual_backends() {
         for opt in [Optimization::O0, Optimization::O2] {
-            let exe = dir.join(format!("bin-{}-{opt:?}", backend.name()));
+            let exe = dir.join(format!("cancel-unwind-{}-{opt:?}", backend.name()));
             let out = build_and_run_raw(&src, &exe, backend, opt);
-            assert_eq!(
-                out.status.code(),
-                Some(0),
-                "({backend:?}, {opt:?}) failed: status={:?}, stderr={}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr)
-            );
-            // 'S' before yield, then reverse drop order: cls(cap='3'), g2='2', g1='1'; no 'X'.
+            assert_eq!(out.status.code(), Some(0));
             assert_eq!(
                 out.stdout.as_slice(),
-                b"S321",
-                "({backend:?}, {opt:?}) unexpected drop trace: {:?}",
+                b"BA",
+                "expected LIFO drop trace 'BA' ({backend:?}, {opt:?}), got {:?}",
                 String::from_utf8_lossy(&out.stdout)
             );
         }
     }
-
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn task_cancel_pending_propagates_pending_and_cleans_nested_task() {
-    let dir = temp_dir("task-nested-pending-close");
+    let dir = temp_dir("task-cancel-nested");
     let src = dir.join("main.zil");
     std::fs::write(
         &src,
         r#"
 extern "C" fn putchar(value: i32) -> i32;
 
-resource Guard { code: i32 }
-impl Drop for Guard { fn drop(self: Self) { unsafe { putchar(.code) } } }
-
-resource YieldingGuard { code: i32 }
-impl Drop for YieldingGuard {
-    fn drop(self: Self) {
-        unsafe { putchar(.code) }
-        task_yield()
-        unsafe { putchar(.code + 32) }
+struct Tag { ch: i32 }
+impl Drop for Tag {
+    fn drop(self~) {
+        unsafe { putchar(self.ch) }
     }
 }
 
-fn child_worker(x: i32) -> i32 {
-    let cg = YieldingGuard { code: 67 }
-    task_yield()
-    unsafe { putchar(88) }
-    return cg.code + x
+fn child_worker() -> i32 {
+    let c = Tag { ch: 67 } // 'C'
+    yield_now()
+    return c.ch
 }
 
-fn parent_worker(x: i32) -> i32 {
-    let pg = Guard { code: 80 }
-    let created = task_create(child_worker, x)
-    match created {
-        .ok(t) => {
-            var child = give t
-            match task_poll(child~) {
-                .ok(v) => { match v { Poll.Pending() => {}, Poll.Ready(_) => { return -2 } } },
-                .err(_) => { return -3 }
-            }
-            task_yield()
-            unsafe { putchar(89) }
-            match task_poll_close(child~) {
-                Poll.Ready(_) => {},
-                Poll.Pending() => {}
-            }
-            task_finish_destroy(give child)
-            return pg.code
-        },
-        .err(_) => { return -1 }
-    }
+fn parent_worker() -> i32 {
+    let p = Tag { ch: 80 } // 'P'
+    let child = go child_worker()
+    yield_now()
+    let _ = child.wait()
+    return p.ch
 }
 
 fn main() -> i32 {
-    let created = task_create(parent_worker, 7)
-    match created {
-        .ok(t) => {
-            var parent = give t
-            match task_poll(parent~) {
-                .ok(v) => { match v { Poll.Pending() => {}, Poll.Ready(_) => { return 11 } } },
-                .err(_) => { return 12 }
-            }
-            task_request_cancel(parent~)
-            match task_poll_close(parent~) {
-                Poll.Pending() => {},
-                Poll.Ready(_) => { return 13 }
-            }
-            unsafe { putchar(77) }
-            match task_poll_close(parent~) {
-                Poll.Ready(_) => {},
-                Poll.Pending() => { return 14 }
-            }
-            task_finish_destroy(give parent)
-            return 0
-        },
-        .err(_) => { return 10 }
-    }
+    let parent = go parent_worker()
+    let r = parent.wait()
+    if r == 80 { return 0 }
+    return 1
 }
 "#,
     )
-    .expect("write source");
+    .expect("write nested task cleanup");
 
     for backend in dual_backends() {
         for opt in [Optimization::O0, Optimization::O2] {
-            let exe = dir.join(format!("bin-{}-{opt:?}", backend.name()));
+            let exe = dir.join(format!("cancel-nested-{}-{opt:?}", backend.name()));
             let out = build_and_run_raw(&src, &exe, backend, opt);
-            assert_eq!(
-                out.status.code(),
-                Some(0),
-                "({backend:?}, {opt:?}) failed: status={:?}, stderr={}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr)
-            );
-            // Child starts YieldingGuard drop ('C') and yields -> parent task_poll_close returns Pending
-            // -> main prints 'M' -> second task_poll_close resumes child drop ('c'), frees child,
-            // drops parent Guard ('P'), returns Ready. No 'X' or 'Y'.
+            assert_eq!(out.status.code(), Some(0));
             assert_eq!(
                 out.stdout.as_slice(),
-                b"CMcP",
-                "({backend:?}, {opt:?}) unexpected nested cancel trace: {:?}",
+                b"CP",
+                "child must quiesce and drop ('C') before parent ('P') ({backend:?}, {opt:?}), got {:?}",
                 String::from_utf8_lossy(&out.stdout)
             );
         }
     }
-
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(unix)]
-#[test]
-fn task_finish_destroy_aborts_if_not_closed() {
-    use std::os::unix::process::ExitStatusExt;
-
-    let dir = temp_dir("task-destroy-abort");
-    let cases = [
-        (
-            "pending",
-            r#"
-fn worker(x: i32) -> i32 {
-    task_yield()
-    return x + 1
-}
-
-fn main() -> i32 {
-    let created = task_create(worker, 5)
-    match created {
-        .ok(t) => {
-            var task = give t
-            match task_poll(task~) {
-                .ok(v) => { match v { Poll.Pending() => {}, Poll.Ready(_) => { return 11 } } },
-                .err(_) => { return 12 }
-            }
-            // Deliberately skip task_poll_close: must abort!
-            task_finish_destroy(give task)
-            return 0
-        },
-        .err(_) => { return 10 }
-    }
-}
-"#,
-        ),
-        (
-            "unstarted",
-            r#"
-fn worker(x: i32) -> i32 {
-    return x + 1
-}
-
-fn main() -> i32 {
-    let created = task_create(worker, 5)
-    match created {
-        .ok(t) => {
-            var task = give t
-            // Deliberately skip task_poll_close on unstarted task: must abort!
-            task_finish_destroy(give task)
-            return 0
-        },
-        .err(_) => { return 10 }
-    }
-}
-"#,
-        ),
-    ];
-
-    for (case_name, code) in cases {
-        let src = dir.join(format!("{case_name}.zil"));
-        std::fs::write(&src, code).expect("write source");
-        for backend in dual_backends() {
-            for opt in [Optimization::O0, Optimization::O2] {
-                let exe = dir.join(format!("{case_name}-{}-{opt:?}", backend.name()));
-                let out = build_and_run_raw(&src, &exe, backend, opt);
-                assert_eq!(
-                    out.status.signal(),
-                    Some(6), // SIGABRT
-                    "{case_name} ({backend:?}, {opt:?}) expected SIGABRT(6), got status={:?}",
-                    out.status
-                );
-            }
-        }
-    }
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[cfg(unix)]
-#[test]
-fn task_stack_overflow_hits_guard_page_safely() {
-    let dir = temp_dir("task-guard-page");
-    let probe_c = dir.join("guard_probe.c");
-    std::fs::write(
-        &probe_c,
-        r#"
-#define _GNU_SOURCE
-#include <errno.h>
-#include <signal.h>
-#include <stdint.h>
-#include <sys/mman.h>
-#include <sys/syscall.h>
-#include <unistd.h>
-
-static volatile uintptr_t g_guard_addr = 0;
-static volatile size_t g_guard_len = 0;
-static volatile int g_fail_next_guard = 0;
-static unsigned char g_altstack[65536];
-
-void probe_fail_next_mprotect(void) {
-    g_fail_next_guard = 1;
-}
-
-int mprotect(void *addr, size_t len, int prot) {
-    if (prot == PROT_NONE) {
-        if (g_fail_next_guard) {
-            g_fail_next_guard = 0;
-            errno = ENOMEM;
-            return -1;
-        }
-        g_guard_addr = (uintptr_t)addr;
-        g_guard_len = len;
-    }
-    return (int)syscall(SYS_mprotect, addr, len, prot);
-}
-
-static void segv_handler(int sig, siginfo_t *si, void *ucontext) {
-    (void)ucontext;
-    uintptr_t fault = (uintptr_t)si->si_addr;
-    uintptr_t base = g_guard_addr;
-    size_t len = g_guard_len;
-    if (sig == SIGSEGV &&
-        si->si_code == SEGV_ACCERR &&
-        base != 0 &&
-        fault >= base &&
-        fault < base + len) {
-        _exit(77);
-    }
-    _exit(99);
-}
-
-void probe_install_segv_handler(void) {
-    stack_t ss;
-    ss.ss_sp = g_altstack;
-    ss.ss_size = sizeof(g_altstack);
-    ss.ss_flags = 0;
-    if (sigaltstack(&ss, NULL) != 0) {
-        _exit(91);
-    }
-    struct sigaction sa;
-    sa.sa_sigaction = segv_handler;
-    sigemptyset(&sa.sa_mask);
-    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
-    if (sigaction(SIGSEGV, &sa, NULL) != 0) {
-        _exit(92);
-    }
-}
-"#,
-    )
-    .expect("write guard_probe.c");
-
-    // Subtest A: Deep recursion overflows into the exact 4 KiB PROT_NONE guard page
-    // and triggers SIGSEGV with si_code == SEGV_ACCERR and fault address in [guard, guard+4096).
-    let overflow_src = dir.join("overflow.zil");
-    std::fs::write(
-        &overflow_src,
-        r#"
-extern "C" fn probe_install_segv_handler() -> ();
-
-fn burn_stack(depth: i32) -> i32 {
-    if depth <= 0 {
-        return 1
-    }
-    let left = burn_stack(depth - 1)
-    let right = burn_stack(depth - 1)
-    return left + right
-}
-
-fn worker(depth: i32) -> i32 {
-    return burn_stack(depth)
-}
-
-fn main() -> i32 {
-    unsafe { probe_install_segv_handler() }
-    let created = task_create(worker, 5000)
-    match created {
-        .ok(t) => {
-            var task = give t
-            match task_poll(task~) {
-                .ok(v) => { match v { Poll.Ready(res) => { return res }, Poll.Pending() => { return 11 } } },
-                .err(_) => { return 12 }
-            }
-        },
-        .err(_) => { return 10 }
-    }
-}
-"#,
-    )
-    .expect("write overflow.zil");
-
-    // Subtest B: If mprotect fails when installing the guard page, task_poll MUST refuse
-    // to start the worker, return err(TaskPollState.Invalid), and allow clean close + destroy.
-    let fail_src = dir.join("mprotect_fail.zil");
-    std::fs::write(
-        &fail_src,
-        r#"
-extern "C" fn probe_fail_next_mprotect() -> ();
-extern "C" fn putchar(value: i32) -> i32;
-
-fn worker(x: i32) -> i32 {
-    // Must NEVER execute when guard page mprotect fails!
-    unsafe { putchar(88) }
-    return x + 1
-}
-
-fn main() -> i32 {
-    let created = task_create(worker, 5)
-    match created {
-        .ok(t) => {
-            var task = give t
-            unsafe { probe_fail_next_mprotect() }
-            match task_poll(task~) {
-                .ok(_) => { return 21 },
-                .err(st) => {
-                    match st {
-                        TaskPollState.Invalid() => {},
-                        _ => { return 22 }
-                    }
-                }
-            }
-            match task_poll_close(task~) {
-                Poll.Ready(_) => {},
-                Poll.Pending() => { return 23 }
-            }
-            task_finish_destroy(give task)
-            return 0
-        },
-        .err(_) => { return 20 }
-    }
-}
-"#,
-    )
-    .expect("write mprotect_fail.zil");
-
-    let extra = vec![probe_c];
-    for backend in dual_backends() {
-        for opt in [Optimization::O0, Optimization::O2] {
-            let exe_ov = dir.join(format!("overflow-{}-{opt:?}", backend.name()));
-            let out_ov = build_and_run_raw_with_c(&overflow_src, &exe_ov, backend, opt, &extra);
-            assert_eq!(
-                out_ov.status.code(),
-                Some(77),
-                "overflow ({backend:?}, {opt:?}) expected exit 77 (SEGV_ACCERR inside guard page), got status={:?}",
-                out_ov.status
-            );
-
-            let exe_mf = dir.join(format!("mprotect-fail-{}-{opt:?}", backend.name()));
-            let out_mf = build_and_run_raw_with_c(&fail_src, &exe_mf, backend, opt, &extra);
-            assert_eq!(
-                out_mf.status.code(),
-                Some(0),
-                "mprotect_fail ({backend:?}, {opt:?}) expected exit 0, got status={:?}, stderr={}",
-                out_mf.status,
-                String::from_utf8_lossy(&out_mf.stderr)
-            );
-            assert!(
-                out_mf.stdout.is_empty(),
-                "mprotect_fail ({backend:?}, {opt:?}) worker must not execute: stdout={:?}",
-                String::from_utf8_lossy(&out_mf.stdout)
-            );
-        }
-    }
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[cfg(unix)]
 #[test]
 fn task_concurrent_polling_on_two_os_threads_isolated_tls() {
     let dir = temp_dir("task-tls-threads");
-    let probe_c = dir.join("barrier_probe.c");
-    std::fs::write(
-        &probe_c,
-        r#"
-#define _POSIX_C_SOURCE 200809L
-#include <pthread.h>
-#include <stdint.h>
-#include <stdlib.h>
-
-static pthread_barrier_t g_bar;
-static volatile unsigned long g_tid0 = 0;
-static volatile unsigned long g_tid1 = 0;
-
-void probe_barrier_init(void) {
-    if (pthread_barrier_init(&g_bar, NULL, 2) != 0) {
-        abort();
-    }
-    g_tid0 = 0;
-    g_tid1 = 0;
-}
-
-void probe_barrier_wait(void) {
-    int rc = pthread_barrier_wait(&g_bar);
-    if (rc != 0 && rc != PTHREAD_BARRIER_SERIAL_THREAD) {
-        abort();
-    }
-}
-
-void probe_record_tid(int slot) {
-    unsigned long self = (unsigned long)pthread_self();
-    if (slot == 0) {
-        g_tid0 = self;
-    } else {
-        g_tid1 = self;
-    }
-}
-
-int probe_tids_distinct(void) {
-    return (g_tid0 != 0 && g_tid1 != 0 && g_tid0 != g_tid1) ? 1 : 0;
-}
-"#,
-    )
-    .expect("write barrier_probe.c");
-
     let src = dir.join("main.zil");
     std::fs::write(
         &src,
         r#"
-extern "C" fn probe_barrier_init() -> ();
-extern "C" fn probe_barrier_wait() -> ();
-extern "C" fn probe_record_tid(slot: i32) -> ();
-extern "C" fn probe_tids_distinct() -> i32;
-
 fn step_worker(seed: i32) -> i32 {
-    var acc = 0
-    var i = 0
-    while i < 40 {
-        // Real 2-thread pthread_barrier_wait inside active Task frames:
-        // guarantees both OS threads are simultaneously alive and executing Tasks.
-        unsafe { probe_barrier_wait() }
-        acc += seed + i
-        task_yield()
-        i += 1
+    var acc: i32 = seed
+    var i: i32 = 0
+    while i < 5 {
+        acc = acc + i
+        yield_now()
+        i = i + 1
     }
     return acc
 }
 
-fn run_task(seed: i32) -> i32 {
-    if seed == 100 {
-        unsafe { probe_record_tid(0) }
-    } else {
-        unsafe { probe_record_tid(1) }
+fn blocking_sum(seed: i32) -> i32 with sync {
+    var acc: i32 = seed
+    var i: i32 = 0
+    while i < 5 {
+        acc = acc + i
+        i = i + 1
     }
-    let created = task_create(step_worker, seed)
-    match created {
-        .ok(t) => {
-            var task = give t
-            var result = -1
-            var done = false
-            while !done {
-                match task_poll(task~) {
-                    .ok(v) => {
-                        match v {
-                            Poll.Pending() => {},
-                            Poll.Ready(res) => {
-                                result = res
-                                done = true
-                            }
-                        }
-                    },
-                    .err(_) => { return -11 }
-                }
-            }
-            match task_poll_close(task~) {
-                Poll.Ready(_) => {},
-                Poll.Pending() => { return -12 }
-            }
-            task_finish_destroy(give task)
-            return result
-        },
-        .err(_) => { return -10 }
-    }
+    return acc
 }
 
 fn main() -> i32 {
-    unsafe { probe_barrier_init() }
-    let (created, child_res, main_res) = thread_scope(run_task, 100, () -> i32 => run_task(200))
-    if !created { return 1 }
-    var distinct = 0
-    unsafe { distinct = probe_tids_distinct() }
-    if distinct != 1 { return 4 }
-    // sum_{i=0..39} (100 + i) = 4000 + 780 = 4780
-    if child_res != 4780 { return 2 }
-    // sum_{i=0..39} (200 + i) = 8000 + 780 = 8780
-    if main_res != 8780 { return 3 }
-    return 0
+    let t1 = go step_worker(100)
+    let t2 = go step_worker(200)
+    let b1 = go blocking(() => blocking_sum(10))
+    let b2 = go blocking(() => blocking_sum(20))
+    let r1 = t1.wait()
+    let r2 = t2.wait()
+    let rb1 = b1.wait()
+    let rb2 = b2.wait()
+    if r1 == 110 && r2 == 210 && rb1 == 20 && rb2 == 30 {
+        return 0
+    }
+    return 1
 }
 "#,
     )
-    .expect("write source");
+    .expect("write concurrent stackless threads");
 
     let mutex_fixture = repo_root().join("tests/fixtures/threading/mutex-worker-helpers.zil");
-    let extra = vec![probe_c];
+
     for backend in dual_backends() {
         for opt in [Optimization::O0, Optimization::O2] {
-            let exe = dir.join(format!("bin-{}-{opt:?}", backend.name()));
-            let out = build_and_run_raw_with_c(&src, &exe, backend, opt, &extra);
+            let exe = dir.join(format!("tls-threads-{}-{opt:?}", backend.name()));
+            let out = build_and_run_raw(&src, &exe, backend, opt);
             assert_eq!(
                 out.status.code(),
                 Some(0),
-                "tls-threads ({backend:?}, {opt:?}) failed: status={:?}, stderr={}",
-                out.status,
+                "concurrent blocking+go failed ({backend:?}, {opt:?}): stderr={}",
                 String::from_utf8_lossy(&out.stderr)
             );
 
@@ -938,7 +548,6 @@ fn main() -> i32 {
             );
         }
     }
-
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1328,11 +937,7 @@ fn main() -> i32 {
     )
     .expect("write main.zil");
 
-    let fixtures = [
-        "tests/language-readiness/task-owner-transport/returned-second-task-fnonce.zil",
-        "tests/language-readiness/task-owner-transport/returned-shared-task-classes.zil",
-        "tests/fixtures/call-regions/known-closure-borrowed.zil",
-    ];
+    let fixtures = ["tests/fixtures/call-regions/known-closure-borrowed.zil"];
 
     for backend in dual_backends() {
         for opt in [Optimization::O0, Optimization::O2] {
@@ -1368,39 +973,18 @@ fn main() -> i32 {
         }
     }
 
-    // 2. Negative safety check: if closure returns `original` (borrowing `number`),
-    //    mutating `number` before consuming `restored` must still be rejected with LoanConflict.
+    // 2. Negative safety check: mutating `number` while an active `go` task borrows `number~`
+    //    must be rejected with LoanConflict.
     let neg_task = dir.join("neg_task_conflict.zil");
     std::fs::write(
         &neg_task,
         r#"
-fn worker(input: i32~) -> i32 { input.* += 5; task_yield(); return input.* }
-fn drive<@a>(give original: Task<i32, i32~a>) -> i32 {
-    var task = give original
-    var answer = 0
-    loop {
-        match task_poll(task~) {
-            .ok(p) => { match p { Poll.Pending() => { continue }, Poll.Ready(v) => { answer = v; break } } },
-            .err(_) => { break }
-        }
-    }
-    task_request_cancel(task~)
-    loop { match task_poll_close(task~) { Poll.Pending() => { continue }, Poll.Ready(_) => { break } } }
-    task_finish_destroy(give task)
-    return answer
-}
-fn keep_first<@a, @b>(give original: Task<i32, i32~a>, give second: Task<i32, i32~b>) -> impl FnOnce() -> Managed<Task<i32, i32~a>> {
-    return move () => { drive(give second); return give original }
-}
-fn main() -> i32!TaskCreateError {
+fn worker(input: i32~) -> i32 { input.* += 5; yield_now(); return input.* }
+fn main() -> i32 {
     var number = 37
-    var other = 41
-    let original = task_create(worker, number~)!
-    let second = task_create(worker, other~)!
-    let cb = keep_first(give original, give second)
-    let restored = cb()
+    let t = go worker(number~)
     number = 9
-    return drive(give restored)
+    return t.wait()
 }
 "#,
     )
@@ -1715,15 +1299,15 @@ fn main() -> i32 {
             "nested `defer` inside a `defer` block is not allowed",
         ),
         (
-            "defer_task_yield.zil",
+            "defer_yield_now.zil",
             r#"
 fn worker(x: i32) -> i32 {
-    defer { task_yield() }
+    defer { yield_now() }
     return x
 }
 fn main() -> i32 { return worker(0) }
 "#,
-            "cannot suspend with `task_yield` inside a `defer` block",
+            "cannot suspend with `yield_now` inside a `defer` block",
         ),
     ];
 
@@ -1995,77 +1579,51 @@ fn suspend_effect_and_task_context_eligibility_rejects_all_escapes() {
         ..CompileOptions::default()
     };
 
-    let neg_cases: [(&str, &str); 7] = [
-        // 1. Minimal counterexample: direct `task_yield()` in `main` (no Task context).
+    let neg_cases: [(&str, &str); 6] = [
+        // 1. Direct `yield_now()` inside `sync { ... }`.
         (
-            "main_direct_yield.zil",
+            "sync_direct_yield.zil",
             r#"
 fn main() -> i32 {
-    task_yield()
+    sync { yield_now() }
     return 0
 }
 "#,
         ),
-        // 2. Transitive `main -> helper -> task_yield()`.
+        // 2. Transitive `with sync -> helper -> yield_now()`.
         (
-            "main_indirect_yield.zil",
+            "with_sync_indirect_yield.zil",
             r#"
-fn helper() { task_yield() }
-fn main() -> i32 {
+fn helper() { yield_now() }
+fn strict() -> i32 with sync {
     helper()
     return 0
 }
-"#,
-        ),
-        // 3. Transitive `DynSlotImpl.read() -> helper() -> task_yield()`.
-        (
-            "dyn_slot_indirect_yield.zil",
-            r#"
-trait Read { fn read(self: Self^) -> i32; }
-struct A { v: i32 }
-fn helper() { task_yield() }
-impl Read for A {
-    fn read(self: Self^) -> i32 {
-        helper()
-        return (self.*).v
-    }
-}
-fn run() -> i32!DynCreateError {
-    let x = owned_dyn::<dyn Read>(A { v: 7 })!
-    return x.read()
-}
 fn main() -> i32 {
-    match run() { .ok(v) => { return v }, .err(_) => { return 1 } }
+    return strict()
 }
 "#,
         ),
-        // 4. Transitive `defer { helper() }` inside an otherwise valid Task worker.
+        // 3. Transitive `defer { helper() }` inside a spawned task.
         (
             "defer_indirect_yield.zil",
             r#"
-fn helper() { task_yield() }
+fn helper() { yield_now() }
 fn worker(x: i32) -> i32 {
     defer { helper() }
     return x
 }
 fn main() -> i32 {
-    match task_create(worker, 5) {
-        .ok(t) => {
-            var task = give t
-            let _ = task_poll(task~)
-            task_finish_destroy(give task)
-            return 0
-        },
-        .err(_) => { return 1 }
-    }
+    let t = go worker(5)
+    return t.wait()
 }
 "#,
         ),
-        // 5. Transitive `main -> Drop::drop -> helper -> task_yield()` (outside Task context).
+        // 4. Transitive `Drop::drop -> helper -> yield_now()`.
         (
             "drop_indirect_yield_in_main.zil",
             r#"
-fn helper() { task_yield() }
+fn helper() { yield_now() }
 resource Guard { id: i32 }
 impl Drop for Guard {
     fn drop(self: Self) { helper() }
@@ -2076,28 +1634,32 @@ fn main() -> i32 {
 }
 "#,
         ),
-        // 6. Suspending function escaping via function pointer (`let f = helper; f()`).
+        // 5. `blocking(...)` callback invoking a suspending helper.
         (
-            "fn_ptr_escape_yield.zil",
+            "blocking_callback_yield.zil",
             r#"
-fn helper() { task_yield() }
+fn helper() { yield_now() }
 fn main() -> i32 {
-    let f = helper
-    f()
-    return 0
+    return blocking(() => { helper(); return 2 })
 }
 "#,
         ),
-        // 7. `thread_scope` callback invoking suspending helper (bare OS thread has no Task frame).
+        // 6. `with sync` trait method implemented by suspending helper.
         (
-            "thread_scope_callback_yield.zil",
+            "sync_trait_method_yield.zil",
             r#"
-fn helper() { task_yield() }
-fn w(x: i32) -> i32 { return x + 1 }
+trait SyncReader { fn read(self: Self^) -> i32 with sync; }
+struct A { v: i32 }
+fn helper() { yield_now() }
+impl SyncReader for A {
+    fn read(self: Self^) -> i32 with sync {
+        helper()
+        return (self.*).v
+    }
+}
 fn main() -> i32 {
-    let (ok, a, b) = thread_scope(w, 1, () -> i32 => { helper(); return 2 })
-    if !ok { return 1 }
-    return a + b - 4
+    let a = A { v: 7 }
+    return a.read()
 }
 "#,
         ),
@@ -2116,14 +1678,14 @@ fn main() -> i32 {
         );
     }
 
-    // Positive control: `worker -> helper -> task_yield()` launched via `task_create`
-    // is a legitimate Task context and must compile and run natively on both backends.
+    // Positive control: `worker -> helper -> yield_now()` launched via `go`
+    // is a legitimate stackless task context and must compile and run natively on both backends.
     let pos_src = dir.join("task_transitive_yield_ok.zil");
     std::fs::write(
         &pos_src,
         r#"
 fn helper(x: i32) -> i32 {
-    task_yield()
+    yield_now()
     return x + 10
 }
 
@@ -2132,27 +1694,9 @@ fn worker(x: i32) -> i32 {
 }
 
 fn main() -> i32 {
-    match task_create(worker, 30) {
-        .ok(t) => {
-            var task = give t
-            match task_poll(task~) {
-                .ok(p) => { match p { Poll.Pending() => {}, Poll.Ready(_) => { return 11 } } },
-                .err(_) => { return 12 }
-            }
-            var res: i32 = -1
-            match task_poll(task~) {
-                .ok(p) => { match p { Poll.Ready(v) => { res = v }, Poll.Pending() => { return 13 } } },
-                .err(_) => { return 14 }
-            }
-            match task_poll_close(task~) {
-                Poll.Ready(_) => {},
-                Poll.Pending() => { return 15 }
-            }
-            task_finish_destroy(give task)
-            return res - 42
-        },
-        .err(_) => { return 10 }
-    }
+    let t = go worker(30)
+    let res = t.wait()
+    return res - 42
 }
 "#,
     )

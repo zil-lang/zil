@@ -86,7 +86,7 @@ pub fn compute_stackless_suspend_summary(module: &Module) -> Vec<bool> {
     compute_stackless_suspend_summary_inner(module, &closure_to_fn)
 }
 
-fn is_stackless_suspend_intrinsic(op: IntrinsicOp) -> bool {
+pub fn is_stackless_suspend_intrinsic(op: IntrinsicOp) -> bool {
     matches!(
         op,
         IntrinsicOp::YieldNow
@@ -95,6 +95,7 @@ fn is_stackless_suspend_intrinsic(op: IntrinsicOp) -> bool {
             | IntrinsicOp::TaskWait
             | IntrinsicOp::TaskCancel
             | IntrinsicOp::SelectRace
+            | IntrinsicOp::AsyncBlocking
     )
 }
 
@@ -240,7 +241,7 @@ fn callee_stackless_suspends(
 }
 
 /// Verifies all stackless async invariants across `module`:
-/// 1. `with sync`, `Drop`, `Abandon`, `DynSlotImpl`, `ThreadScope`, and `RegisterDefer`
+/// 1. `with sync`, `Drop`, `Abandon`, `DynSlotImpl`, and `RegisterDefer`
 ///    entries cannot transitively suspend (`zil_async.md §3.2`).
 /// 2. `SyncEnter`/`SyncExit` nesting is balanced along every CFG path and no
 ///    suspend point occurs while `sync_depth > 0` (`zil_async.md §3.2`).
@@ -260,42 +261,6 @@ pub fn verify_stackless_async_contracts(
 
     let stackless_suspends = compute_stackless_suspend_summary_inner(module, &closure_to_fn);
 
-    // Also compute legacy TaskYield summary solely to enforce `with sync` uniformly.
-    let n = module.functions.len();
-    let mut legacy_suspends = vec![false; n];
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for (fi, func) in module.functions.iter().enumerate() {
-            if legacy_suspends[fi] {
-                continue;
-            }
-            for block in &func.body.blocks {
-                if let Terminator::Call { callee, .. } = &block.terminator {
-                    let hits = match callee {
-                        Callee::Intrinsic(IntrinsicOp::TaskYield) => true,
-                        Callee::Direct(target) => {
-                            target.index() < n && legacy_suspends[target.index()]
-                        }
-                        Callee::Closure { closure, .. } => {
-                            resolve_closure_fn(module, &func.body, closure, &closure_to_fn)
-                                .is_some_and(|cfn| legacy_suspends[cfn.index()])
-                        }
-                        Callee::Indirect(_)
-                        | Callee::DynSlot { .. }
-                        | Callee::Foreign(_)
-                        | Callee::Intrinsic(_) => false,
-                    };
-                    if hits {
-                        legacy_suspends[fi] = true;
-                        changed = true;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
     // 1. Check function-level synchronous contracts and forbidden roles.
     for (fi, func) in module.functions.iter().enumerate() {
         let fid = FnId::from_index(fi);
@@ -303,7 +268,7 @@ pub fn verify_stackless_async_contracts(
             .sig
             .state_contracts
             .contains(&StateContractClause::SyncOnly);
-        if is_sync_contract && (stackless_suspends[fi] || legacy_suspends[fi]) {
+        if is_sync_contract && stackless_suspends[fi] {
             return Err((fid, "function declared `with sync` cannot suspend"));
         }
         if stackless_suspends[fi] {
@@ -326,7 +291,7 @@ pub fn verify_stackless_async_contracts(
             }
         }
 
-        // Reject suspending closures passed to `RegisterDefer`, `ThreadScope`, or C registrations.
+        // Reject suspending closures passed to `RegisterDefer`, `blocking`, or C callbacks.
         for block in &func.body.blocks {
             for inst in &block.instructions {
                 if let InstructionKind::RegisterDefer {
@@ -342,24 +307,42 @@ pub fn verify_stackless_async_contracts(
             if let Terminator::Call {
                 callee: Callee::Intrinsic(op),
                 args,
+                dest,
                 ..
             } = &block.terminator
             {
-                let cb_arg = if matches!(
-                    op,
-                    IntrinsicOp::ThreadScope | IntrinsicOp::RegistrationStart
-                ) {
-                    args.get(2)
-                } else if *op == IntrinsicOp::AsyncRegistrationStart {
-                    args.get(3)
-                } else {
-                    None
-                };
-                if let Some(Operand::Copy(p) | Operand::Move(p)) = cb_arg
+                if *op == IntrinsicOp::AsyncBlocking {
+                    let cx = BodyPlaceCx {
+                        body: &func.body,
+                        tys: &module.tys,
+                    };
+                    if let Some(Operand::Copy(p) | Operand::Move(p)) = args.first() {
+                        if let Some(cfn) = resolve_closure_fn(module, &func.body, p, &closure_to_fn)
+                            && stackless_suspends[cfn.index()]
+                        {
+                            return Err((
+                                fid,
+                                "`blocking` callable must be `with sync` and cannot suspend",
+                            ));
+                        }
+                        if let Ok(pty) = type_place(p, &cx)
+                            && !module.tys.is_send(pty.ty())
+                        {
+                            return Err((fid, "`blocking` callable must satisfy `Send`"));
+                        }
+                    }
+                    if let Ok(dty) = type_place(dest, &cx)
+                        && !module.tys.is_send(dty.ty())
+                    {
+                        return Err((fid, "`blocking` result type must satisfy `Send`"));
+                    }
+                }
+                if *op == IntrinsicOp::ScopedCallback
+                    && let Some(Operand::Copy(p) | Operand::Move(p)) = args.get(3)
                     && let Some(cfn) = resolve_closure_fn(module, &func.body, p, &closure_to_fn)
                     && stackless_suspends[cfn.index()]
                 {
-                    return Err((fid, "foreign or thread_scope callback cannot suspend"));
+                    return Err((fid, "foreign callback body cannot suspend"));
                 }
             }
         }
@@ -418,13 +401,6 @@ pub fn verify_stackless_async_contracts(
                             body,
                             &stackless_suspends,
                             &closure_to_fn,
-                        ) || matches!(
-                            callee,
-                            Callee::Intrinsic(IntrinsicOp::TaskYield)
-                        ) || matches!(
-                            callee,
-                            Callee::Direct(target)
-                                if legacy_suspends.get(target.index()).copied().unwrap_or(false)
                         );
                         if is_susp {
                             return Err((fid, "cannot suspend inside a `sync` block"));

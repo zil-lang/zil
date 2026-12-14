@@ -1787,6 +1787,7 @@ const EMBEDDED_STD_MODULES: &[(&str, &str)] = &[
         "string_map",
         include_str!("../../../lib/std/string_map.zil"),
     ),
+    ("task", include_str!("../../../lib/std/task.zil")),
     ("text_edit", include_str!("../../../lib/std/text_edit.zil")),
     ("time", include_str!("../../../lib/std/time.zil")),
     ("ui_input", include_str!("../../../lib/std/ui_input.zil")),

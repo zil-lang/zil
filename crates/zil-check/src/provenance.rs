@@ -1,452 +1,9 @@
 //! Forward CFG provenance verification for `AsyncRegistrationStart`, `ScopedCallback`,
 //! `ThreadScope` task transfer, sealed `ThreadCallable` profiles, and FFI drop boundaries.
 
-use zil_ir::body::{FnId, FnRole, Module, TyKind};
+use zil_ir::body::{FnId, Module};
 
 use crate::{CheckError, CheckErrorKind};
-
-/// Conservatively verifies the sealed `ThreadCallable` execution profile
-/// (`spec/threaded-foreign-registration.md` §Separate callable obligations)
-/// over the complete transitive call graph of an `AsyncRegistrationStart`
-/// callback.
-///
-/// Admits checked synchronous scalar/product/capture operations, `ByteBuffer`
-/// length/capacity/borrow, `Store` length/borrow, atomic `Sync*` operations,
-/// and statically proved `Callee::Direct` / known `Callee::Closure` calls.
-/// Conservatively rejects unknown `extern "C"` foreign calls, indirect calls,
-/// erased `DynSlot` calls, unproved closures, non-sealed intrinsics, and
-/// temporary user `Drop` cleanup executed during cross-thread invocation.
-fn verify_sealed_thread_callable(
-    module: &Module,
-    caller_fn: FnId,
-    entry_fn: FnId,
-    closure_to_fn: &std::collections::HashMap<zil_ir::body::ClosureId, FnId>,
-    drop_fn_by_adt: &std::collections::HashMap<zil_ir::body::AdtId, FnId>,
-) -> Result<(), CheckError> {
-    use zil_ir::body::{
-        Callee, InstructionKind, IntrinsicOp, Local, Operand, Place, Terminator, TyKind,
-    };
-
-    let fail = |reason: &'static str| CheckError {
-        function: caller_fn,
-        kind: CheckErrorKind::CertificateShape(reason),
-    };
-
-    fn ty_has_user_drop(
-        tys: &zil_ir::body::TyTable,
-        ty: zil_ir::body::TyId,
-        drop_fn_by_adt: &std::collections::HashMap<zil_ir::body::AdtId, FnId>,
-        seen: &mut Vec<zil_ir::body::TyId>,
-    ) -> bool {
-        if seen.contains(&ty) {
-            return false;
-        }
-        seen.push(ty);
-        let Some(kind) = tys.get(ty) else {
-            return false;
-        };
-        match kind {
-            TyKind::Adt { adt, .. } => {
-                if drop_fn_by_adt.contains_key(adt) {
-                    return true;
-                }
-                let def = tys.adt(*adt);
-                if def.user_drop {
-                    return true;
-                }
-                def.variants.iter().any(|v| {
-                    v.fields
-                        .iter()
-                        .any(|f| ty_has_user_drop(tys, f.ty, drop_fn_by_adt, seen))
-                })
-            }
-            TyKind::Managed(inner) | TyKind::Desc(inner) | TyKind::Array { element: inner, .. } => {
-                ty_has_user_drop(tys, *inner, drop_fn_by_adt, seen)
-            }
-            TyKind::ErrorUnion { ok, err } => {
-                ty_has_user_drop(tys, *ok, drop_fn_by_adt, seen)
-                    || ty_has_user_drop(tys, *err, drop_fn_by_adt, seen)
-            }
-            TyKind::Tuple(items) => items
-                .iter()
-                .any(|&it| ty_has_user_drop(tys, it, drop_fn_by_adt, seen)),
-            TyKind::Closure { def, .. } => tys.closure(*def).is_some_and(|c| {
-                c.captures
-                    .iter()
-                    .any(|&cap| ty_has_user_drop(tys, cap, drop_fn_by_adt, seen))
-            }),
-            TyKind::Unit
-            | TyKind::Bool
-            | TyKind::Int(_)
-            | TyKind::Float(_)
-            | TyKind::Never
-            | TyKind::Ref { .. }
-            | TyKind::ScopePtr { .. }
-            | TyKind::RawPtr { .. }
-            | TyKind::Slice(_)
-            | TyKind::FnPtr { .. }
-            | TyKind::Dyn { .. }
-            | TyKind::OwnedDyn { .. }
-            | TyKind::Opaque(_)
-            | TyKind::Param(_) => false,
-        }
-    }
-
-    struct BodyPlaceTypes<'a> {
-        body: &'a zil_ir::body::Body,
-        tys: &'a zil_ir::body::TyTable,
-    }
-    impl zil_ir::body::PlaceTypes for BodyPlaceTypes<'_> {
-        fn local_ty(&self, local: Local) -> Option<zil_ir::body::TyId> {
-            self.body.locals.get(local.index()).map(|d| d.ty)
-        }
-        fn capture_ty(&self, index: u32) -> Option<zil_ir::body::TyId> {
-            let cid = self.body.closure?;
-            self.tys.closure(cid)?.captures.get(index as usize).copied()
-        }
-        fn tys(&self) -> &zil_ir::body::TyTable {
-            self.tys
-        }
-    }
-
-    let resolve_closure = |body: &zil_ir::body::Body, place: &Place| -> Option<FnId> {
-        let cx = BodyPlaceTypes {
-            body,
-            tys: &module.tys,
-        };
-        let mut ty = zil_ir::body::type_place(place, &cx).ok()?.ty();
-        loop {
-            match module.tys.get(ty)? {
-                TyKind::Closure { def, .. } => return closure_to_fn.get(def).copied(),
-                TyKind::Ref { pointee, .. } => ty = *pointee,
-                TyKind::Unit
-                | TyKind::Bool
-                | TyKind::Never
-                | TyKind::Int(_)
-                | TyKind::Float(_)
-                | TyKind::Adt { .. }
-                | TyKind::Tuple(_)
-                | TyKind::Array { .. }
-                | TyKind::Slice(_)
-                | TyKind::ScopePtr { .. }
-                | TyKind::RawPtr { .. }
-                | TyKind::Managed(_)
-                | TyKind::Desc(_)
-                | TyKind::ErrorUnion { .. }
-                | TyKind::FnPtr { .. }
-                | TyKind::Dyn { .. }
-                | TyKind::OwnedDyn { .. }
-                | TyKind::Param(_)
-                | TyKind::Opaque(_) => return None,
-            }
-        }
-    };
-
-    let mut visited = Vec::new();
-    let mut worklist = vec![entry_fn];
-    while let Some(cur) = worklist.pop() {
-        if visited.contains(&cur) {
-            continue;
-        }
-        visited.push(cur);
-        let Some(func) = module.functions.get(cur.index()) else {
-            return Err(fail("ThreadCallable call graph references invalid FnId"));
-        };
-        for block in &func.body.blocks {
-            for inst in &block.instructions {
-                match &inst.kind {
-                    InstructionKind::Drop { place } | InstructionKind::Abandon { place } => {
-                        if let zil_ir::body::PlaceRoot::Local(local) = place.root
-                            && let Some(decl) = func.body.locals.get(local.index())
-                        {
-                            let mut seen = Vec::new();
-                            if ty_has_user_drop(&module.tys, decl.ty, drop_fn_by_adt, &mut seen) {
-                                return Err(fail(
-                                    "ThreadCallable callback cannot execute user Drop during cross-thread invocation",
-                                ));
-                            }
-                        }
-                    }
-                    InstructionKind::RegisterDefer {
-                        closure: Operand::Copy(dp) | Operand::Move(dp),
-                        ..
-                    } => {
-                        let Some(dfn) = resolve_closure(&func.body, dp) else {
-                            return Err(fail(
-                                "ThreadCallable callback cannot register unproved defer closure",
-                            ));
-                        };
-                        worklist.push(dfn);
-                    }
-                    InstructionKind::RegisterDefer {
-                        closure: Operand::Const(_) | Operand::Pooled(_),
-                        ..
-                    } => {
-                        return Err(fail(
-                            "ThreadCallable callback cannot register constant defer closure",
-                        ));
-                    }
-                    InstructionKind::Assign { .. }
-                    | InstructionKind::Replace { .. }
-                    | InstructionKind::Swap { .. }
-                    | InstructionKind::StorageLive(_)
-                    | InstructionKind::StorageDead(_)
-                    | InstructionKind::ScopeEnter(_)
-                    | InstructionKind::ScopeExit { .. }
-                    | InstructionKind::UnsafeEnter
-                    | InstructionKind::UnsafeExit
-                    | InstructionKind::SyncEnter
-                    | InstructionKind::SyncExit => {}
-                }
-            }
-            if let Terminator::Call { callee, .. } = &block.terminator {
-                match callee {
-                    Callee::Direct(target) => worklist.push(*target),
-                    Callee::Closure { closure, .. } => {
-                        let Some(cfn) = resolve_closure(&func.body, closure) else {
-                            return Err(fail(
-                                "ThreadCallable callback cannot invoke unproved closure",
-                            ));
-                        };
-                        worklist.push(cfn);
-                    }
-                    Callee::Foreign(_) => {
-                        return Err(fail(
-                            "ThreadCallable callback cannot call unknown extern \"C\" function",
-                        ));
-                    }
-                    Callee::Indirect(_) => {
-                        return Err(fail(
-                            "ThreadCallable callback cannot perform indirect function-pointer call",
-                        ));
-                    }
-                    Callee::DynSlot { .. } => {
-                        return Err(fail(
-                            "ThreadCallable callback cannot perform erased dyn dispatch",
-                        ));
-                    }
-                    Callee::Intrinsic(op) => match op {
-                        IntrinsicOp::ByteBufferLen
-                        | IntrinsicOp::ByteBufferCapacity
-                        | IntrinsicOp::ByteBufferBorrow
-                        | IntrinsicOp::StoreLen
-                        | IntrinsicOp::StoreBorrow { .. }
-                        | IntrinsicOp::StoreSliceBorrow { .. }
-                        | IntrinsicOp::VecLen
-                        | IntrinsicOp::VecCapacity
-                        | IntrinsicOp::VecBorrow { .. }
-                        | IntrinsicOp::VecSlice { .. }
-                        | IntrinsicOp::SyncLoad
-                        | IntrinsicOp::SyncStore
-                        | IntrinsicOp::SyncFetchAdd
-                        | IntrinsicOp::SyncCompareExchange
-                        | IntrinsicOp::SyncLoadOrdered(_)
-                        | IntrinsicOp::SyncStoreOrdered(_)
-                        | IntrinsicOp::SyncFetchAddOrdered(_)
-                        | IntrinsicOp::SyncExchangeOrdered(_)
-                        | IntrinsicOp::SyncCompareExchangeOrdered { .. } => {}
-                        IntrinsicOp::StoreNew
-                        | IntrinsicOp::StoreReserve
-                        | IntrinsicOp::StorePush
-                        | IntrinsicOp::StorePop
-                        | IntrinsicOp::StoreCapacity
-                        | IntrinsicOp::VecNew
-                        | IntrinsicOp::VecReserve
-                        | IntrinsicOp::VecPush
-                        | IntrinsicOp::VecTryPush
-                        | IntrinsicOp::VecPop
-                        | IntrinsicOp::VecTruncate
-                        | IntrinsicOp::ByteBufferNew
-                        | IntrinsicOp::ByteBufferReserve
-                        | IntrinsicOp::ByteBufferPush
-                        | IntrinsicOp::ByteBufferTruncate
-                        | IntrinsicOp::MutexCreate
-                        | IntrinsicOp::MutexLock
-                        | IntrinsicOp::MutexValue
-                        | IntrinsicOp::MutexUnlock
-                        | IntrinsicOp::TaskStart
-                        | IntrinsicOp::TaskCreate
-                        | IntrinsicOp::TaskYield
-                        | IntrinsicOp::TaskScopeNew
-                        | IntrinsicOp::TaskScopeWait
-                        | IntrinsicOp::TaskScopeCancelWait
-                        | IntrinsicOp::GoSpawn
-                        | IntrinsicOp::TaskWait
-                        | IntrinsicOp::TaskCancel
-                        | IntrinsicOp::SelectRace
-                        | IntrinsicOp::AsyncIsCancelled
-                        | IntrinsicOp::TaskValid
-                        | IntrinsicOp::TaskPoll
-                        | IntrinsicOp::TaskRequestCancel
-                        | IntrinsicOp::TaskPollClose
-                        | IntrinsicOp::TaskFinishDestroy
-                        | IntrinsicOp::RegistrationStart
-                        | IntrinsicOp::RegistrationValid
-                        | IntrinsicOp::RegistrationClose
-                        | IntrinsicOp::AsyncRegistrationStart
-                        | IntrinsicOp::AsyncRegistrationValid
-                        | IntrinsicOp::AsyncRegistrationRequestClose
-                        | IntrinsicOp::AsyncRegistrationPollClose
-                        | IntrinsicOp::AsyncRegistrationFinishDestroy
-                        | IntrinsicOp::ManagedCreate
-                        | IntrinsicOp::OwnedDynCreate
-                        | IntrinsicOp::ThreadScope
-                        | IntrinsicOp::SyncInit
-                        | IntrinsicOp::ScopedCallback
-                        | IntrinsicOp::CNull
-                        | IntrinsicOp::CCallback
-                        | IntrinsicOp::ScopeArenaNew { .. }
-                        | IntrinsicOp::ScopeArenaReset
-                        | IntrinsicOp::ScopePlace { .. }
-                        | IntrinsicOp::ScopeTryPlace { .. }
-                        | IntrinsicOp::ScopeMergeBegin { .. }
-                        | IntrinsicOp::ScopeMergeCommit { .. }
-                        | IntrinsicOp::ScopeMergeRollback { .. }
-                        | IntrinsicOp::PoolNew
-                        | IntrinsicOp::PoolPut
-                        | IntrinsicOp::PoolGet { .. }
-                        | IntrinsicOp::PoolRemove
-                        | IntrinsicOp::PoolLen
-                        | IntrinsicOp::CellNew
-                        | IntrinsicOp::CellGet
-                        | IntrinsicOp::CellSet
-                        | IntrinsicOp::CellReplace
-                        | IntrinsicOp::YieldNow => {
-                            return Err(fail(
-                                "ThreadCallable callback cannot invoke non-sealed runtime intrinsic",
-                            ));
-                        }
-                    },
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn ty_contains_mutex_guard(
-    tys: &zil_ir::body::TyTable,
-    dyn_impls: &[zil_ir::body::DynImpl],
-    ty: zil_ir::body::TyId,
-    seen: &mut Vec<zil_ir::body::TyId>,
-) -> bool {
-    use zil_ir::body::OpaqueTy;
-    if seen.contains(&ty) {
-        return false;
-    }
-    seen.push(ty);
-    match tys.get(ty) {
-        Some(TyKind::Opaque(OpaqueTy::MutexGuard { .. })) => true,
-        Some(TyKind::Tuple(elems)) => elems
-            .iter()
-            .any(|e| ty_contains_mutex_guard(tys, dyn_impls, *e, seen)),
-        Some(
-            TyKind::Array { element: inner, .. }
-            | TyKind::Slice(inner)
-            | TyKind::Ref { pointee: inner, .. }
-            | TyKind::ScopePtr { pointee: inner, .. }
-            | TyKind::Managed(inner)
-            | TyKind::Desc(inner),
-        ) => ty_contains_mutex_guard(tys, dyn_impls, *inner, seen),
-        Some(TyKind::ErrorUnion { ok, err }) => {
-            ty_contains_mutex_guard(tys, dyn_impls, *ok, seen)
-                || ty_contains_mutex_guard(tys, dyn_impls, *err, seen)
-        }
-        Some(TyKind::Adt { adt, args }) => tys.get_adt(*adt).is_some_and(|def| {
-            def.variants.iter().any(|v| {
-                v.fields.iter().any(|f| {
-                    let fty = tys.subst_lookup(f.ty, *args).unwrap_or(f.ty);
-                    ty_contains_mutex_guard(tys, dyn_impls, fty, seen)
-                })
-            })
-        }),
-        Some(TyKind::Closure { def, args }) => tys.closure(*def).is_some_and(|cdef| {
-            cdef.captures.iter().any(|cap| {
-                let cty = tys.subst_lookup(*cap, *args).unwrap_or(*cap);
-                ty_contains_mutex_guard(tys, dyn_impls, cty, seen)
-            })
-        }),
-        Some(TyKind::Dyn { def: dyn_id, .. } | TyKind::OwnedDyn { def: dyn_id, .. }) => dyn_impls
-            .iter()
-            .filter(|di| di.dyn_id == *dyn_id)
-            .any(|di| ty_contains_mutex_guard(tys, dyn_impls, di.concrete_ty, seen)),
-        Some(
-            TyKind::Unit
-            | TyKind::Bool
-            | TyKind::Never
-            | TyKind::Int(_)
-            | TyKind::Float(_)
-            | TyKind::RawPtr { .. }
-            | TyKind::FnPtr { .. }
-            | TyKind::Param(_)
-            | TyKind::Opaque(_),
-        )
-        | None => false,
-    }
-}
-
-pub(crate) fn ty_contains_raw_foreign_handle(
-    tys: &zil_ir::body::TyTable,
-    dyn_impls: &[zil_ir::body::DynImpl],
-    ty: zil_ir::body::TyId,
-    seen: &mut Vec<zil_ir::body::TyId>,
-) -> bool {
-    use zil_ir::body::OpaqueTy;
-    if seen.contains(&ty) {
-        return false;
-    }
-    seen.push(ty);
-    match tys.get(ty) {
-        Some(TyKind::Opaque(OpaqueTy::ForeignHandle) | TyKind::RawPtr { .. }) => true,
-        Some(TyKind::Opaque(OpaqueTy::Mutex { payload })) => {
-            ty_contains_raw_foreign_handle(tys, dyn_impls, *payload, seen)
-        }
-        Some(TyKind::Tuple(elems)) => elems
-            .iter()
-            .any(|e| ty_contains_raw_foreign_handle(tys, dyn_impls, *e, seen)),
-        Some(
-            TyKind::Array { element: inner, .. }
-            | TyKind::Slice(inner)
-            | TyKind::Ref { pointee: inner, .. }
-            | TyKind::ScopePtr { pointee: inner, .. }
-            | TyKind::Managed(inner)
-            | TyKind::Desc(inner),
-        ) => ty_contains_raw_foreign_handle(tys, dyn_impls, *inner, seen),
-        Some(TyKind::ErrorUnion { ok, err }) => {
-            ty_contains_raw_foreign_handle(tys, dyn_impls, *ok, seen)
-                || ty_contains_raw_foreign_handle(tys, dyn_impls, *err, seen)
-        }
-        Some(TyKind::Adt { adt, args }) => tys.get_adt(*adt).is_some_and(|def| {
-            def.variants.iter().any(|v| {
-                v.fields.iter().any(|f| {
-                    let fty = tys.subst_lookup(f.ty, *args).unwrap_or(f.ty);
-                    ty_contains_raw_foreign_handle(tys, dyn_impls, fty, seen)
-                })
-            })
-        }),
-        Some(TyKind::Closure { def, args }) => tys.closure(*def).is_some_and(|cdef| {
-            cdef.captures.iter().any(|cap| {
-                let cty = tys.subst_lookup(*cap, *args).unwrap_or(*cap);
-                ty_contains_raw_foreign_handle(tys, dyn_impls, cty, seen)
-            })
-        }),
-        Some(TyKind::Dyn { def: dyn_id, .. } | TyKind::OwnedDyn { def: dyn_id, .. }) => dyn_impls
-            .iter()
-            .filter(|di| di.dyn_id == *dyn_id)
-            .any(|di| ty_contains_raw_foreign_handle(tys, dyn_impls, di.concrete_ty, seen)),
-        Some(
-            TyKind::Unit
-            | TyKind::Bool
-            | TyKind::Never
-            | TyKind::Int(_)
-            | TyKind::Float(_)
-            | TyKind::FnPtr { .. }
-            | TyKind::Param(_)
-            | TyKind::Opaque(_),
-        )
-        | None => false,
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Prov<T> {
@@ -533,23 +90,6 @@ impl ProvState {
         changed
     }
 
-    fn exact_fn(&self, op: &zil_ir::body::Operand) -> Option<FnId> {
-        use zil_ir::body::{Operand, PlaceRoot};
-        let (Operand::Copy(p) | Operand::Move(p)) = op else {
-            return None;
-        };
-        if !p.projections.is_empty() {
-            return None;
-        }
-        let PlaceRoot::Local(l) = p.root else {
-            return None;
-        };
-        match self.fn_ref.get(l.index()).copied() {
-            Some(Prov::Exact(fid)) => Some(fid),
-            Some(Prov::Bot | Prov::Top) | None => None,
-        }
-    }
-
     fn exact_foreign(&self, op: &zil_ir::body::Operand) -> Option<zil_ir::body::ForeignId> {
         use zil_ir::body::{Operand, PlaceRoot};
         let (Operand::Copy(p) | Operand::Move(p)) = op else {
@@ -566,20 +106,6 @@ impl ProvState {
             Some(Prov::Bot | Prov::Top) | None => None,
         }
     }
-
-    fn is_proved_transfer_task(&self, op: &zil_ir::body::Operand) -> bool {
-        use zil_ir::body::{Operand, PlaceRoot};
-        let (Operand::Copy(p) | Operand::Move(p)) = op else {
-            return false;
-        };
-        if !p.projections.is_empty() {
-            return false;
-        }
-        let PlaceRoot::Local(l) = p.root else {
-            return false;
-        };
-        matches!(self.task_transfer.get(l.index()), Some(Prov::Exact(true)))
-    }
 }
 
 /// Identifies locals that are solely produced by `&mut place` and consumed
@@ -590,8 +116,7 @@ impl ProvState {
 /// conservatively kills provenance.
 fn compute_task_ops_only_refs(body: &zil_ir::body::Body) -> Vec<bool> {
     use zil_ir::body::{
-        Callee, InstructionKind, IntrinsicOp, Mutability, Operand, Place, PlaceRoot, Rvalue,
-        Terminator,
+        Callee, InstructionKind, Mutability, Operand, Place, PlaceRoot, Rvalue, Terminator,
     };
 
     let n = body.locals.len();
@@ -691,14 +216,6 @@ fn compute_task_ops_only_refs(body: &zil_ir::body::Body) -> Vec<bool> {
                 callee, args, dest, ..
             } => {
                 disqualify_place(dest, &mut eligible);
-                let is_task_state_op = matches!(
-                    callee,
-                    Callee::Intrinsic(
-                        IntrinsicOp::TaskPoll
-                            | IntrinsicOp::TaskRequestCancel
-                            | IntrinsicOp::TaskPollClose
-                    )
-                );
                 match callee {
                     Callee::Indirect(op) | Callee::DynSlot { object: op, .. } => {
                         disqualify_op(op, &mut eligible);
@@ -709,15 +226,6 @@ fn compute_task_ops_only_refs(body: &zil_ir::body::Body) -> Vec<bool> {
                     Callee::Direct(_) | Callee::Foreign(_) | Callee::Intrinsic(_) => {}
                 }
                 for arg in args {
-                    if is_task_state_op
-                        && matches!(
-                            arg,
-                            Operand::Copy(p) | Operand::Move(p)
-                            if p.projections.is_empty() && matches!(p.root, PlaceRoot::Local(_))
-                        )
-                    {
-                        continue;
-                    }
                     disqualify_op(arg, &mut eligible);
                 }
             }
@@ -901,10 +409,7 @@ pub(crate) fn verify_fn_provenance(
     func: &zil_ir::body::Function,
     transfer_reachable: bool,
 ) -> Result<(), CheckError> {
-    use zil_ir::body::{
-        Callee, ForeignCallbackRole, IntrinsicOp, OpaqueTy, Operand, PlaceRoot, ResumeMode,
-        Terminator,
-    };
+    use zil_ir::body::{Callee, ForeignCallbackRole, IntrinsicOp, PlaceRoot, Terminator};
 
     let n_blocks = func.body.blocks.len();
     if n_blocks == 0 {
@@ -921,12 +426,7 @@ pub(crate) fn verify_fn_provenance(
             )
         }),
         Terminator::Call {
-            callee:
-                Callee::Intrinsic(
-                    IntrinsicOp::AsyncRegistrationStart
-                    | IntrinsicOp::ScopedCallback
-                    | IntrinsicOp::ThreadScope,
-                ),
+            callee: Callee::Intrinsic(IntrinsicOp::ScopedCallback),
             ..
         } => true,
         Terminator::Call { .. }
@@ -940,6 +440,7 @@ pub(crate) fn verify_fn_provenance(
     if !needs_provenance {
         return Ok(());
     }
+    let _ = transfer_reachable;
     let n_locals = func.body.locals.len();
     let fail = |reason: &'static str| CheckError {
         function: fn_id,
@@ -998,36 +499,14 @@ pub(crate) fn verify_fn_provenance(
                 propagate(target.index(), &state, &mut in_states, &mut worklist);
             }
             Terminator::Call {
-                callee,
-                args,
                 dest,
                 target,
                 cancel,
+                ..
             } => {
                 let mut normal_out = state.clone();
                 if let PlaceRoot::Local(dl) = dest.root {
-                    if dest.projections.is_empty()
-                        && matches!(
-                            callee,
-                            Callee::Intrinsic(IntrinsicOp::TaskCreate | IntrinsicOp::TaskStart)
-                        )
-                    {
-                        let transfer_ok = args
-                            .first()
-                            .and_then(|a| state.exact_fn(a))
-                            .and_then(|wf| module.functions.get(wf.index()))
-                            .is_some_and(|wf| wf.sig.resume_mode == ResumeMode::Transfer);
-                        let di = dl.index();
-                        normal_out.fn_ref[di] = Prov::Top;
-                        normal_out.foreign_ref[di] = Prov::Top;
-                        normal_out.task_transfer[di] = if transfer_ok {
-                            Prov::Exact(true)
-                        } else {
-                            Prov::Top
-                        };
-                    } else {
-                        normal_out.kill(dl);
-                    }
+                    normal_out.kill(dl);
                 }
                 propagate(target.index(), &normal_out, &mut in_states, &mut worklist);
                 if let Some(c) = cancel {
@@ -1068,118 +547,6 @@ pub(crate) fn verify_fn_provenance(
                     ));
                 }
             }
-            Callee::Intrinsic(IntrinsicOp::AsyncRegistrationStart) => {
-                let mut family_threaded: Option<bool> = None;
-                let mut proved_single_thread_slots = 0usize;
-                for (slot_idx, arg) in args.iter().take(3).enumerate() {
-                    let Some(fid) = state.exact_foreign(arg) else {
-                        if transfer_reachable {
-                            return Err(fail(
-                                "resume(transfer) requires statically known extern callback provider with thread_async_driver_transfer",
-                            ));
-                        }
-                        continue;
-                    };
-                    let Some(fdecl) = module.foreigns.get(fid.index()) else {
-                        return Err(fail("c_register_async references unknown ForeignId"));
-                    };
-                    if transfer_reachable {
-                        let want_role = match slot_idx {
-                            0 => ForeignCallbackRole::ThreadAsyncRegister,
-                            1 => ForeignCallbackRole::ThreadAsyncRequestClose,
-                            2 => ForeignCallbackRole::ThreadAsyncPollDrain,
-                            _ => unreachable!(),
-                        };
-                        if fdecl.callback_role != Some(want_role)
-                            || !fdecl.thread_async_driver_transfer
-                        {
-                            return Err(fail(
-                                "resume(transfer) requires explicit thread_async_callback_* role and thread_async_driver_transfer on all providers",
-                            ));
-                        }
-                    } else if let Some(role) = fdecl.callback_role {
-                        let role_ok = match slot_idx {
-                            0 => matches!(
-                                role,
-                                ForeignCallbackRole::AsyncRegister
-                                    | ForeignCallbackRole::ThreadAsyncRegister
-                            ),
-                            1 => matches!(
-                                role,
-                                ForeignCallbackRole::AsyncRequestClose
-                                    | ForeignCallbackRole::ThreadAsyncRequestClose
-                            ),
-                            2 => matches!(
-                                role,
-                                ForeignCallbackRole::AsyncPollDrain
-                                    | ForeignCallbackRole::ThreadAsyncPollDrain
-                            ),
-                            _ => true,
-                        };
-                        if !role_ok {
-                            return Err(fail(
-                                "c_register_async slot does not match extern callback provider role",
-                            ));
-                        }
-                        let threaded = role.is_threaded();
-                        if let Some(prev) = family_threaded {
-                            if prev != threaded {
-                                return Err(fail(
-                                    "c_register_async mixes single-thread and threaded extern callback providers",
-                                ));
-                            }
-                        } else {
-                            family_threaded = Some(threaded);
-                        }
-                        if !threaded {
-                            proved_single_thread_slots += 1;
-                        }
-                    }
-                }
-                let proved_single_thread = !transfer_reachable
-                    && family_threaded == Some(false)
-                    && proved_single_thread_slots == 3;
-                if !proved_single_thread {
-                    let cb_fn = args.get(3).and_then(|arg| match arg {
-                        Operand::Copy(p) | Operand::Move(p) => {
-                            let ty = zil_ir::body::type_place(p, &func.body.cx(&module.tys))
-                                .ok()?
-                                .ty();
-                            if let TyKind::Closure { def, .. } = module.tys.kind(ty) {
-                                module.functions.iter().enumerate().find_map(|(i, f)| {
-                                    (f.body.closure == Some(*def)).then_some(FnId::from_index(i))
-                                })
-                            } else {
-                                None
-                            }
-                        }
-                        Operand::Const(_) | Operand::Pooled(_) => None,
-                    });
-                    let Some(entry_fn) = cb_fn else {
-                        return Err(fail(
-                            "async_registration.start callback must resolve to a statically proved sealed ThreadCallable closure",
-                        ));
-                    };
-                    let mut closure_to_fn = std::collections::HashMap::new();
-                    let mut drop_fn_by_adt = std::collections::HashMap::new();
-                    for (i, f) in module.functions.iter().enumerate() {
-                        let id = FnId::from_index(i);
-                        if let Some(cid) = f.body.closure {
-                            closure_to_fn.insert(cid, id);
-                        }
-                        if let FnRole::Drop(adt) = f.sig.role {
-                            drop_fn_by_adt.insert(adt, id);
-                        }
-                    }
-                    verify_sealed_thread_callable(
-                        module,
-                        fn_id,
-                        entry_fn,
-                        &closure_to_fn,
-                        &drop_fn_by_adt,
-                    )?;
-                }
-            }
             Callee::Intrinsic(IntrinsicOp::ScopedCallback) => {
                 for (slot_idx, want_role) in [
                     (0usize, ForeignCallbackRole::ScopedRegister),
@@ -1205,29 +572,6 @@ pub(crate) fn verify_fn_provenance(
                     }
                 }
             }
-            Callee::Intrinsic(IntrinsicOp::ThreadScope) => {
-                if let Some(arg) = args.get(1)
-                    && let Operand::Copy(p) | Operand::Move(p) = arg
-                {
-                    let is_task = zil_ir::body::type_place(p, &func.body.cx(&module.tys))
-                        .ok()
-                        .and_then(|t| match module.tys.get(t.ty()) {
-                            Some(TyKind::Managed(inner)) => Some(*inner),
-                            _ => None,
-                        })
-                        .is_some_and(|inner| {
-                            matches!(
-                                module.tys.get(inner),
-                                Some(TyKind::Opaque(OpaqueTy::Task { .. }))
-                            )
-                        });
-                    if is_task && !state.is_proved_transfer_task(arg) {
-                        return Err(fail(
-                            "thread_scope task transfer requires a Task proved on all paths to originate from a resume(transfer) worker",
-                        ));
-                    }
-                }
-            }
             Callee::Direct(_)
             | Callee::Indirect(_)
             | Callee::Closure { .. }
@@ -1236,170 +580,4 @@ pub(crate) fn verify_fn_provenance(
         }
     }
     Ok(())
-}
-
-fn collect_drop_fns_recursive(
-    tys: &zil_ir::body::TyTable,
-    ty: zil_ir::body::TyId,
-    drop_fn_by_adt: &std::collections::HashMap<zil_ir::body::AdtId, FnId>,
-    seen: &mut Vec<zil_ir::body::TyId>,
-    out: &mut Vec<FnId>,
-) {
-    use zil_ir::body::OpaqueTy;
-    if seen.contains(&ty) {
-        return;
-    }
-    seen.push(ty);
-    match tys.get(ty) {
-        Some(TyKind::Adt { adt, args }) => {
-            if let Some(&dfn) = drop_fn_by_adt.get(adt)
-                && !out.contains(&dfn)
-            {
-                out.push(dfn);
-            }
-            if let Some(def) = tys.get_adt(*adt) {
-                for v in &def.variants {
-                    for f in &v.fields {
-                        let fty = tys.subst_lookup(f.ty, *args).unwrap_or(f.ty);
-                        collect_drop_fns_recursive(tys, fty, drop_fn_by_adt, seen, out);
-                    }
-                }
-            }
-        }
-        Some(TyKind::Tuple(elems)) => {
-            for e in elems {
-                collect_drop_fns_recursive(tys, *e, drop_fn_by_adt, seen, out);
-            }
-        }
-        Some(
-            TyKind::Array { element: inner, .. } | TyKind::Managed(inner) | TyKind::Desc(inner),
-        ) => collect_drop_fns_recursive(tys, *inner, drop_fn_by_adt, seen, out),
-        Some(TyKind::ErrorUnion { ok, err }) => {
-            collect_drop_fns_recursive(tys, *ok, drop_fn_by_adt, seen, out);
-            collect_drop_fns_recursive(tys, *err, drop_fn_by_adt, seen, out);
-        }
-        Some(TyKind::Opaque(
-            OpaqueTy::Mutex { payload }
-            | OpaqueTy::OwnedStore { element: payload }
-            | OpaqueTy::Pool { element: payload }
-            | OpaqueTy::Vec { element: payload }
-            | OpaqueTy::Cell { inner: payload },
-        )) => {
-            collect_drop_fns_recursive(tys, *payload, drop_fn_by_adt, seen, out);
-        }
-        Some(
-            TyKind::Unit
-            | TyKind::Bool
-            | TyKind::Never
-            | TyKind::Int(_)
-            | TyKind::Float(_)
-            | TyKind::Slice(_)
-            | TyKind::Ref { .. }
-            | TyKind::ScopePtr { .. }
-            | TyKind::RawPtr { .. }
-            | TyKind::FnPtr { .. }
-            | TyKind::Closure { .. }
-            | TyKind::Dyn { .. }
-            | TyKind::OwnedDyn { .. }
-            | TyKind::Param(_)
-            | TyKind::Opaque(_),
-        )
-        | None => {}
-    }
-}
-
-pub(crate) fn collect_mutex_payload_drop_fns(
-    tys: &zil_ir::body::TyTable,
-    ty: zil_ir::body::TyId,
-    drop_fn_by_adt: &std::collections::HashMap<zil_ir::body::AdtId, FnId>,
-    seen: &mut Vec<zil_ir::body::TyId>,
-    out: &mut Vec<FnId>,
-) {
-    use zil_ir::body::OpaqueTy;
-    if seen.contains(&ty) {
-        return;
-    }
-    seen.push(ty);
-    match tys.get(ty) {
-        Some(TyKind::Opaque(OpaqueTy::Mutex { payload })) => {
-            let mut inner_seen = Vec::new();
-            collect_drop_fns_recursive(tys, *payload, drop_fn_by_adt, &mut inner_seen, out);
-        }
-        Some(
-            TyKind::Managed(inner)
-            | TyKind::Desc(inner)
-            | TyKind::Ref { pointee: inner, .. }
-            | TyKind::ScopePtr { pointee: inner, .. }
-            | TyKind::Array { element: inner, .. },
-        ) => collect_mutex_payload_drop_fns(tys, *inner, drop_fn_by_adt, seen, out),
-        Some(TyKind::Tuple(elems)) => {
-            for e in elems {
-                collect_mutex_payload_drop_fns(tys, *e, drop_fn_by_adt, seen, out);
-            }
-        }
-        Some(TyKind::Adt { adt, args }) => {
-            if let Some(def) = tys.get_adt(*adt) {
-                for v in &def.variants {
-                    for f in &v.fields {
-                        let fty = tys.subst_lookup(f.ty, *args).unwrap_or(f.ty);
-                        collect_mutex_payload_drop_fns(tys, fty, drop_fn_by_adt, seen, out);
-                    }
-                }
-            }
-        }
-        Some(
-            TyKind::Unit
-            | TyKind::Bool
-            | TyKind::Never
-            | TyKind::Int(_)
-            | TyKind::Float(_)
-            | TyKind::Slice(_)
-            | TyKind::RawPtr { .. }
-            | TyKind::ErrorUnion { .. }
-            | TyKind::FnPtr { .. }
-            | TyKind::Closure { .. }
-            | TyKind::Dyn { .. }
-            | TyKind::OwnedDyn { .. }
-            | TyKind::Param(_)
-            | TyKind::Opaque(_),
-        )
-        | None => {}
-    }
-}
-
-pub(crate) fn fn_transitively_calls_foreign(
-    module: &Module,
-    entry: FnId,
-    closure_to_fn: &std::collections::HashMap<zil_ir::body::ClosureId, FnId>,
-) -> bool {
-    use zil_ir::body::{Callee, Terminator};
-    let mut visited = std::collections::HashSet::new();
-    let mut worklist = vec![entry];
-    while let Some(cur) = worklist.pop() {
-        if !visited.insert(cur) {
-            continue;
-        }
-        let Some(func) = module.functions.get(cur.index()) else {
-            continue;
-        };
-        for block in &func.body.blocks {
-            if let Terminator::Call { callee, .. } = &block.terminator {
-                match callee {
-                    Callee::Foreign(_) => return true,
-                    Callee::Direct(target) => worklist.push(*target),
-                    Callee::Closure { closure, .. } => {
-                        if let Ok(cty) =
-                            zil_ir::body::type_place(closure, &func.body.cx(&module.tys))
-                            && let Some(TyKind::Closure { def, .. }) = module.tys.get(cty.ty())
-                            && let Some(&cfn) = closure_to_fn.get(def)
-                        {
-                            worklist.push(cfn);
-                        }
-                    }
-                    Callee::Indirect(_) | Callee::DynSlot { .. } | Callee::Intrinsic(_) => {}
-                }
-            }
-        }
-    }
-    false
 }

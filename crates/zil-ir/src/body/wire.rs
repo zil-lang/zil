@@ -412,19 +412,7 @@ fn encode_opaque(w: &mut Writer, o: &OpaqueTy) {
             w.u32(payload.0);
             encode_region(w, region);
         }
-        OpaqueTy::Registration { environment } => {
-            w.u8(4);
-            w.u32(environment.0);
-        }
-        OpaqueTy::AsyncRegistration { environment } => {
-            w.u8(5);
-            w.u32(environment.0);
-        }
-        OpaqueTy::Task { result, context } => {
-            w.u8(6);
-            w.u32(result.0);
-            w.opt(context.as_ref(), |w, t| w.u32(t.0));
-        }
+        // Wire tags 4..=6 were retired with legacy Registration/AsyncRegistration/Task.
         OpaqueTy::ForeignHandle => w.u8(7),
         OpaqueTy::CWideString => w.u8(8),
         OpaqueTy::ForeignCallback { params, result } => {
@@ -481,16 +469,7 @@ fn decode_opaque(r: &mut Reader<'_>) -> Result<OpaqueTy, WireError> {
             payload: TyId(r.u32()?),
             region: decode_region(r)?,
         }),
-        4 => Ok(OpaqueTy::Registration {
-            environment: TyId(r.u32()?),
-        }),
-        5 => Ok(OpaqueTy::AsyncRegistration {
-            environment: TyId(r.u32()?),
-        }),
-        6 => Ok(OpaqueTy::Task {
-            result: TyId(r.u32()?),
-            context: r.opt(|r| Ok(TyId(r.u32()?)))?,
-        }),
+        // Tags 4..=6 retired with legacy Registration/AsyncRegistration/Task.
         7 => Ok(OpaqueTy::ForeignHandle),
         8 => Ok(OpaqueTy::CWideString),
         9 => Ok(OpaqueTy::ForeignCallback {
@@ -1364,25 +1343,9 @@ fn encode_intrinsic(w: &mut Writer, op: IntrinsicOp) {
         IntrinsicOp::SyncStore => w.u8(19),
         IntrinsicOp::SyncFetchAdd => w.u8(20),
         IntrinsicOp::SyncCompareExchange => w.u8(21),
-        IntrinsicOp::TaskStart => w.u8(22),
-        IntrinsicOp::TaskCreate => w.u8(23),
-        IntrinsicOp::TaskYield => w.u8(24),
-        IntrinsicOp::TaskValid => w.u8(25),
-        IntrinsicOp::TaskPoll => w.u8(26),
-        IntrinsicOp::TaskRequestCancel => w.u8(27),
-        IntrinsicOp::TaskPollClose => w.u8(28),
-        IntrinsicOp::TaskFinishDestroy => w.u8(29),
-        IntrinsicOp::RegistrationStart => w.u8(30),
-        IntrinsicOp::RegistrationValid => w.u8(31),
-        IntrinsicOp::RegistrationClose => w.u8(32),
-        IntrinsicOp::AsyncRegistrationStart => w.u8(33),
-        IntrinsicOp::AsyncRegistrationValid => w.u8(34),
-        IntrinsicOp::AsyncRegistrationRequestClose => w.u8(35),
-        IntrinsicOp::AsyncRegistrationPollClose => w.u8(36),
-        IntrinsicOp::AsyncRegistrationFinishDestroy => w.u8(37),
+        // Wire tags 22..=37 and 40 were retired with legacy Task/Registration/ThreadScope.
         IntrinsicOp::ManagedCreate => w.u8(38),
         IntrinsicOp::OwnedDynCreate => w.u8(39),
-        IntrinsicOp::ThreadScope => w.u8(40),
         IntrinsicOp::SyncInit => w.u8(41),
         IntrinsicOp::ScopedCallback => w.u8(42),
         IntrinsicOp::SyncLoadOrdered(o) => {
@@ -1474,6 +1437,8 @@ fn encode_intrinsic(w: &mut Writer, op: IntrinsicOp) {
         IntrinsicOp::TaskCancel => w.u8(83),
         IntrinsicOp::SelectRace => w.u8(84),
         IntrinsicOp::AsyncIsCancelled => w.u8(85),
+        IntrinsicOp::TaskIsReady => w.u8(86),
+        IntrinsicOp::AsyncBlocking => w.u8(87),
     }
 }
 fn encode_memory_order(w: &mut Writer, o: super::inst::MemoryOrder) {
@@ -1523,25 +1488,9 @@ fn decode_intrinsic(r: &mut Reader<'_>) -> Result<IntrinsicOp, WireError> {
         19 => Ok(IntrinsicOp::SyncStore),
         20 => Ok(IntrinsicOp::SyncFetchAdd),
         21 => Ok(IntrinsicOp::SyncCompareExchange),
-        22 => Ok(IntrinsicOp::TaskStart),
-        23 => Ok(IntrinsicOp::TaskCreate),
-        24 => Ok(IntrinsicOp::TaskYield),
-        25 => Ok(IntrinsicOp::TaskValid),
-        26 => Ok(IntrinsicOp::TaskPoll),
-        27 => Ok(IntrinsicOp::TaskRequestCancel),
-        28 => Ok(IntrinsicOp::TaskPollClose),
-        29 => Ok(IntrinsicOp::TaskFinishDestroy),
-        30 => Ok(IntrinsicOp::RegistrationStart),
-        31 => Ok(IntrinsicOp::RegistrationValid),
-        32 => Ok(IntrinsicOp::RegistrationClose),
-        33 => Ok(IntrinsicOp::AsyncRegistrationStart),
-        34 => Ok(IntrinsicOp::AsyncRegistrationValid),
-        35 => Ok(IntrinsicOp::AsyncRegistrationRequestClose),
-        36 => Ok(IntrinsicOp::AsyncRegistrationPollClose),
-        37 => Ok(IntrinsicOp::AsyncRegistrationFinishDestroy),
+        // Wire tags 22..=37 and 40 were retired with legacy Task/Registration/ThreadScope.
         38 => Ok(IntrinsicOp::ManagedCreate),
         39 => Ok(IntrinsicOp::OwnedDynCreate),
-        40 => Ok(IntrinsicOp::ThreadScope),
         41 => Ok(IntrinsicOp::SyncInit),
         42 => Ok(IntrinsicOp::ScopedCallback),
         43 => Ok(IntrinsicOp::SyncLoadOrdered(decode_memory_order(r)?)),
@@ -1610,6 +1559,8 @@ fn decode_intrinsic(r: &mut Reader<'_>) -> Result<IntrinsicOp, WireError> {
         83 => Ok(IntrinsicOp::TaskCancel),
         84 => Ok(IntrinsicOp::SelectRace),
         85 => Ok(IntrinsicOp::AsyncIsCancelled),
+        86 => Ok(IntrinsicOp::TaskIsReady),
+        87 => Ok(IntrinsicOp::AsyncBlocking),
         t => Err(WireError::InvalidTag("IntrinsicOp", t)),
     }
 }

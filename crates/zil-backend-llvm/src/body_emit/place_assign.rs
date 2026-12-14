@@ -719,21 +719,6 @@ impl<'a> FnEmitter<'a> {
                         }
                         return Ok(());
                     }
-                    Some(TyKind::Opaque(OpaqueTy::Task { .. })) => {
-                        let _ =
-                            writeln!(self.out, "  call void @__zil_task_drop_frame(ptr {handle})");
-                        return Ok(());
-                    }
-                    Some(TyKind::Opaque(OpaqueTy::Registration { .. })) => {
-                        let _ =
-                            writeln!(self.out, "  call void @__zil_reg_drop_frame(ptr {handle})");
-                        return Ok(());
-                    }
-                    Some(TyKind::Opaque(OpaqueTy::AsyncRegistration { .. })) => {
-                        let _ =
-                            writeln!(self.out, "  call void @__zil_areg_drop_frame(ptr {handle})");
-                        return Ok(());
-                    }
                     Some(TyKind::OwnedDyn { .. }) => {
                         self.emit_owned_dyn_drop(ptr);
                         return Ok(());
@@ -1759,10 +1744,6 @@ impl<'a> FnEmitter<'a> {
                     self.out.push_str("  ret i32 0\n");
                     return Ok(());
                 }
-                if self.emit_cancel_clear {
-                    self.out
-                        .push_str("  store i1 false, ptr @__zil_task_cancel_trap\n");
-                }
                 if lt == "void" {
                     self.out.push_str("  ret void\n");
                 } else {
@@ -1782,38 +1763,6 @@ impl<'a> FnEmitter<'a> {
                 }
                 let (d_ptr, d_ty) = self.emit_place_ptr(dest)?;
                 let d_llvm = llvm_ty(self.tys(), d_ty)?;
-                let was_closing_slot = if cancel.is_some() {
-                    let pre_slot = self.fresh();
-                    let pre_ct = self.fresh();
-                    let pre_has = self.fresh();
-                    let pre_chk = format!("cc_pre_{}", self.tmp);
-                    let pre_done = format!("cc_predone_{}", self.tmp);
-                    self.tmp += 1;
-                    let pre_stp = self.fresh();
-                    let pre_st = self.fresh();
-                    let pre_is = self.fresh();
-                    let _ = writeln!(self.out, "  {pre_slot} = alloca i1");
-                    let _ = writeln!(self.out, "  store i1 0, ptr {pre_slot}");
-                    let _ = writeln!(self.out, "  {pre_ct} = load ptr, ptr @__zil_current_task");
-                    let _ = writeln!(self.out, "  {pre_has} = icmp ne ptr {pre_ct}, null");
-                    let _ = writeln!(
-                        self.out,
-                        "  br i1 {pre_has}, label %{pre_chk}, label %{pre_done}"
-                    );
-                    let _ = writeln!(self.out, "{pre_chk}:");
-                    let _ = writeln!(
-                        self.out,
-                        "  {pre_stp} = getelementptr inbounds %__zil_task_hdr, ptr {pre_ct}, i32 0, i32 0"
-                    );
-                    let _ = writeln!(self.out, "  {pre_st} = load i32, ptr {pre_stp}");
-                    let _ = writeln!(self.out, "  {pre_is} = icmp eq i32 {pre_st}, 4");
-                    let _ = writeln!(self.out, "  store i1 {pre_is}, ptr {pre_slot}");
-                    let _ = writeln!(self.out, "  br label %{pre_done}");
-                    let _ = writeln!(self.out, "{pre_done}:");
-                    Some(pre_slot)
-                } else {
-                    None
-                };
                 match callee {
                     Callee::Direct(fid) => {
                         let mut arg_strs = Vec::new();
@@ -1962,43 +1911,7 @@ impl<'a> FnEmitter<'a> {
                         }
                     }
                 }
-                if let Some(cancel_bb) = cancel {
-                    let was_cl = self.fresh();
-                    let ct = self.fresh();
-                    let has_ct = self.fresh();
-                    let not_pre = self.fresh();
-                    let can_chk = self.fresh();
-                    let chk_lbl = format!("cc_chk_{}", self.tmp);
-                    self.tmp += 1;
-                    let cst_p = self.fresh();
-                    let cst = self.fresh();
-                    let is_canc = self.fresh();
-                    let pre_slot = was_closing_slot.as_deref().unwrap();
-                    let _ = writeln!(self.out, "  {was_cl} = load i1, ptr {pre_slot}");
-                    let _ = writeln!(self.out, "  {not_pre} = xor i1 {was_cl}, true");
-                    let _ = writeln!(self.out, "  {ct} = load ptr, ptr @__zil_current_task");
-                    let _ = writeln!(self.out, "  {has_ct} = icmp ne ptr {ct}, null");
-                    let _ = writeln!(self.out, "  {can_chk} = and i1 {not_pre}, {has_ct}");
-                    let _ = writeln!(
-                        self.out,
-                        "  br i1 {can_chk}, label %{chk_lbl}, label %bb{}",
-                        target.0
-                    );
-                    let _ = writeln!(self.out, "{chk_lbl}:");
-                    let _ = writeln!(
-                        self.out,
-                        "  {cst_p} = getelementptr inbounds %__zil_task_hdr, ptr {ct}, i32 0, i32 0"
-                    );
-                    let _ = writeln!(self.out, "  {cst} = load i32, ptr {cst_p}");
-                    let _ = writeln!(self.out, "  {is_canc} = icmp eq i32 {cst}, 4");
-                    let _ = writeln!(
-                        self.out,
-                        "  br i1 {is_canc}, label %bb{}, label %bb{}",
-                        cancel_bb.0, target.0
-                    );
-                } else {
-                    let _ = writeln!(self.out, "  br label %bb{}", target.0);
-                }
+                let _ = writeln!(self.out, "  br label %bb{}", target.0);
                 Ok(())
             }
             Terminator::Assert {
@@ -2045,8 +1958,6 @@ impl<'a> FnEmitter<'a> {
                     self.out.push_str("  ret i32 2\n");
                     return Ok(());
                 }
-                self.out
-                    .push_str("  store i1 true, ptr @__zil_task_cancel_trap\n");
                 let ret_llvm = llvm_ty(self.tys(), self.body.result)?;
                 if ret_llvm == "void" {
                     self.out.push_str("  ret void\n");

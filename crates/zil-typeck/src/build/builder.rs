@@ -321,6 +321,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
         close_fn: FnRef,
         args: &[Ty],
         scope_addrs: &[ScopeAddrSpec],
+        cancel_frame_limit: usize,
         span: Span,
     ) {
         let closed: Vec<Ty> = args.iter().map(|t| self.closed(*t)).collect();
@@ -338,13 +339,24 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
         let unit_ty = self.mono.module.tys.intern(TyKind::Unit);
         let dummy = self.temp(unit_ty);
         let next = self.new_block(span);
+        let close_susp = self
+            .mono
+            .fn_susp
+            .get(close_fn.0 as usize)
+            .copied()
+            .unwrap_or(false);
+        let cancel = if !self.in_defer_unwind && close_susp {
+            Some(self.build_cancel_block_below(cancel_frame_limit, span))
+        } else {
+            None
+        };
         self.terminate(
             Terminator::Call {
                 callee: Callee::Direct(f),
                 args: vec![Operand::Move(Place::local(iter_local))],
                 dest: Place::local(dummy),
                 target: next,
-                cancel: None,
+                cancel,
             },
             span,
         );
@@ -397,6 +409,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             self.emit_task_scope_exit(ts, false, span);
         }
         if let Some(frame) = self.frames.pop() {
+            let remaining_frames = self.frames.len();
             for t in frame.temps.into_iter().rev() {
                 if !hoisted_tasks.contains(&t) {
                     self.push_auto_drop(t, span);
@@ -430,7 +443,14 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                         args,
                         scope_addrs,
                     } => {
-                        self.emit_for_close(iter_local, close_fn, &args, &scope_addrs, span);
+                        self.emit_for_close(
+                            iter_local,
+                            close_fn,
+                            &args,
+                            &scope_addrs,
+                            remaining_frames,
+                            span,
+                        );
                     }
                 }
             }
@@ -441,36 +461,48 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
     /// them (a jump out of nested scopes). When unwinding to depth 0 (function
     /// exit), owning parameters are also dropped in reverse order.
     pub(super) fn build_cancel_block(&mut self, span: Span) -> BlockId {
+        self.build_cancel_block_below(self.frames.len(), span)
+    }
+
+    pub(super) fn build_cancel_block_below(&mut self, frame_limit: usize, span: Span) -> BlockId {
         let cancel_blk = self.new_block(span);
         let saved = self.cur;
         self.cur = cancel_blk;
-        self.unwind_to_impl(0, true, true, span);
+        self.unwind_to_range(0, frame_limit, true, true, span);
+        if let Some(r) = self.ret {
+            self.push_auto_drop(r, span);
+        }
         self.terminate(Terminator::Trap(zil_ir::body::TrapKind::Cancel), span);
         self.cur = saved;
         cancel_blk
     }
 
     pub(super) fn unwind_to(&mut self, depth: usize, span: Span) {
-        self.unwind_to_impl(depth, false, false, span);
+        self.unwind_to_range(depth, self.frames.len(), false, false, span);
     }
 
     pub(super) fn unwind_to_failure(&mut self, depth: usize, span: Span) {
-        self.unwind_to_impl(depth, false, true, span);
+        self.unwind_to_range(depth, self.frames.len(), false, true, span);
     }
 
-    pub(super) fn unwind_to_impl(
+    pub(super) fn unwind_to_range(
         &mut self,
         depth: usize,
+        upper: usize,
         is_cancel: bool,
         cancel_tasks: bool,
         span: Span,
     ) {
-        let frames: Vec<(Option<Local>, Vec<Local>, Vec<FrameCleanup>)> = self.frames[depth..]
-            .iter()
+        let upper = upper.min(self.frames.len());
+        let depth = depth.min(upper);
+        let frames: Vec<_> = (depth..upper)
             .rev()
-            .map(|f| (f.task_scope, f.temps.clone(), f.cleanups.clone()))
+            .map(|idx| {
+                let f = &self.frames[idx];
+                (idx, f.task_scope, f.temps.clone(), f.cleanups.clone())
+            })
             .collect();
-        for (task_scope, temps, cleanups) in frames {
+        for (frame_idx, task_scope, temps, cleanups) in frames {
             let mut hoisted_tasks: HashSet<Local> = HashSet::new();
             if let Some(ts) = task_scope {
                 for &t in temps.iter().rev() {
@@ -537,7 +569,14 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                         scope_addrs,
                     } => {
                         if !is_cancel {
-                            self.emit_for_close(iter_local, close_fn, &args, &scope_addrs, span);
+                            self.emit_for_close(
+                                iter_local,
+                                close_fn,
+                                &args,
+                                &scope_addrs,
+                                frame_idx,
+                                span,
+                            );
                         }
                     }
                 }

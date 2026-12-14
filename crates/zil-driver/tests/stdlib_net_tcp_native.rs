@@ -235,7 +235,7 @@ fn main() -> i32!io.Error {
 }
 
 #[test]
-fn std_net_multithreaded_client_server_with_thread_scope_dual_backend() {
+fn std_net_multithreaded_client_server_with_go_dual_backend() {
     let dir = temp_dir("threaded-tcp");
     let entry = write_source(
         &dir,
@@ -293,32 +293,33 @@ fn main() -> i32!io.Error {
     let listener = net.TcpListener.bind(net.localhost(), 0)!
     let port = listener.local_port()!
 
-    let (created, child_rc, parent_rc) = thread_scope(client_worker, port, () -> i32 => {
-        match listener.accept() {
-            .err(_) => { return 20 },
-            .ok(s) => {
-                var srv = s
-                match srv.read_to_end(8192) {
-                    .err(_) => { return 21 },
-                    .ok(req) => {
-                        if req.len() != 4096 {
-                            return 22
-                        }
+    let client_task = go client_worker(port)
+    var parent_rc: i32 = 0
+    match listener.accept() {
+        .err(_) => { parent_rc = 20 },
+        .ok(s) => {
+            var srv = s
+            match srv.read_to_end(8192) {
+                .err(_) => { parent_rc = 21 },
+                .ok(req) => {
+                    if req.len() != 4096 {
+                        parent_rc = 22
+                    } else {
                         match srv.write_all(req.as_slice()) {
-                            .err(_) => { return 23 },
-                            .ok(_) => {}
+                            .err(_) => { parent_rc = 23 },
+                            .ok(_) => {
+                                match srv.shutdown_write() {
+                                    .err(_) => { parent_rc = 24 },
+                                    .ok(_) => {}
+                                }
+                            }
                         }
                     }
                 }
-                match srv.shutdown_write() {
-                    .err(_) => { return 24 },
-                    .ok(_) => {}
-                }
-                return 0
             }
         }
-    })
-    if !created { return 1 }
+    }
+    let child_rc = client_task.wait()
     if child_rc != 0 { return child_rc }
     if parent_rc != 0 { return parent_rc }
     return 0

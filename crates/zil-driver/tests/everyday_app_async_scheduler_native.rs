@@ -256,25 +256,21 @@ fn async_task_scheduler_paired_nearest_safety_negative_controls() {
         );
     };
 
-    // 1. Destroying a Task handle without closing it first (protocol violation).
+    // 1. Escaping a Task<@s, T> handle out of its hosting lexical task scope.
     expect_safe_reject(
-        "destroy_unclosed_task",
+        "task_handle_escapes_scope",
         r#"
 fn worker(n: i32) -> i32 {
-    task_yield()
+    yield_now()
     return n + 1
 }
 
-fn bad_retire(t: Task<i32>) contract { requires(state(t, Open)); } {
-    task_finish_destroy(give t)
-}
-
 fn main() -> i32 {
-    match task_create(worker, 1) {
-        .err(_) => { return 1 }
-        .ok(t) => { bad_retire(give t) }
+    let escaped = s: {
+        let t = go@s worker(1)
+        t
     }
-    return 0
+    return escaped.wait()
 }
 "#,
     );
@@ -309,61 +305,33 @@ fn main() -> i32 {
         "suspend_inside_defer",
         r#"
 fn yield_once() {
-    task_yield()
+    yield_now()
 }
 
 fn bad_worker() -> i32 {
     defer { yield_once() }
-    task_yield()
+    yield_now()
     return 1
 }
 
 fn main() -> i32 {
-    match task_create(bad_worker) {
-        .err(_) => { return 1 }
-        .ok(t) => {
-            var owned = give t
-            task_request_cancel(owned~)
-            loop {
-                match task_poll_close(owned~) {
-                    std.task.Poll.Pending() => { continue }
-                    std.task.Poll.Ready(_) => { break }
-                }
-            }
-            task_finish_destroy(give owned)
-        }
-    }
-    return 0
+    let t = go bad_worker()
+    return t.wait()
 }
 "#,
     );
 
-    // 4. `resume(transfer)` worker capturing a stack reference across `task_yield()`.
+    // 4. Suspending inside a `with sync` function (or holding `SyncOnly` guard across `yield_now()`).
     expect_safe_reject(
-        "transfer_worker_captures_borrowed_ref",
+        "suspend_in_with_sync_worker",
         r#"
-fn bad_transfer(r: i32^) -> i32 contract { resume(transfer); } {
-    task_yield()
-    return r.*
+fn bad_sync_worker(x: i32) -> i32 with sync {
+    yield_now()
+    return x
 }
 
 fn main() -> i32 {
-    let x = 7
-    match task_create(bad_transfer, x^) {
-        .err(_) => { return 1 }
-        .ok(t) => {
-            var owned = give t
-            task_request_cancel(owned~)
-            loop {
-                match task_poll_close(owned~) {
-                    std.task.Poll.Pending() => { continue }
-                    std.task.Poll.Ready(_) => { break }
-                }
-            }
-            task_finish_destroy(give owned)
-        }
-    }
-    return 0
+    return bad_sync_worker(7)
 }
 "#,
     );

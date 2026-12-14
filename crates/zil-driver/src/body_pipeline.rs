@@ -508,10 +508,10 @@ fn main() -> i32 {
     var msum = 0;
     match mutex_create(6) {
         .ok(m) => {
-            let (ok, r1, r2) = thread_scope(worker, m, () -> i32 => 2);
-            if ok {
-                msum = r1 + r2;
-            }
+            let t = go worker(m);
+            let r2 = 2;
+            let r1 = t.wait();
+            msum = r1 + r2;
         },
         .err(_) => {
             msum = 0;

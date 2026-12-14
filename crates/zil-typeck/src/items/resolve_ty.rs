@@ -520,57 +520,49 @@ pub(super) fn resolve_type_full(
                         context,
                     }));
                 }
-                if matches!(
-                    name.as_str(),
-                    "Task" | "Mutex" | "MutexGuard" | "Registration" | "AsyncRegistration"
-                ) {
-                    if name == "Task"
-                        && let [
-                            ast::GenericArg::Scope(scope_ref),
-                            ast::GenericArg::Type(res_ast),
-                        ] = args.as_slice()
-                    {
-                        let region = scope_ref.as_single_name().and_then(|s| {
-                            lifetimes
-                                .iter()
-                                .rposition(|l| l == s)
-                                .map(|i| i as u32)
-                                .or_else(|| {
-                                    local_scopes
-                                        .iter()
-                                        .rev()
-                                        .find(|ls| ls.name == s)
-                                        .and_then(|ls| ls.region)
-                                })
-                        });
-                        let result = rec!(res_ast)?;
-                        return Ok(
-                            types.intern(TyData::Opaque(OpaqueKind::AsyncTask { region, result }))
-                        );
-                    }
-                    let (elem_ast, ctx_ty) = match (name.as_str(), args.as_slice()) {
-                        ("Task", [ast::GenericArg::Type(r), ast::GenericArg::Type(ctx)]) => {
-                            let c = rec!(ctx)?;
-                            (r, Some(c))
-                        }
-                        (_, [ast::GenericArg::Type(elem)]) => (elem, None),
-                        _ => {
-                            return Err(diag::error(
-                                diag::TYPE_ARGUMENT,
-                                t.span,
-                                format!("`{name}<T>` takes one type argument"),
-                            ));
-                        }
+                if name == "Task" {
+                    let [
+                        ast::GenericArg::Scope(scope_ref),
+                        ast::GenericArg::Type(res_ast),
+                    ] = args.as_slice()
+                    else {
+                        return Err(diag::error(
+                            diag::TYPE_ARGUMENT,
+                            t.span,
+                            "`Task<@s, T>` takes a scope argument `@s` and a result type `T`",
+                        ));
+                    };
+                    let region = scope_ref.as_single_name().and_then(|s| {
+                        lifetimes
+                            .iter()
+                            .rposition(|l| l == s)
+                            .map(|i| i as u32)
+                            .or_else(|| {
+                                local_scopes
+                                    .iter()
+                                    .rev()
+                                    .find(|ls| ls.name == s)
+                                    .and_then(|ls| ls.region)
+                            })
+                    });
+                    let result = rec!(res_ast)?;
+                    return Ok(
+                        types.intern(TyData::Opaque(OpaqueKind::AsyncTask { region, result }))
+                    );
+                }
+                let is_builtin_mutex = (name == "Mutex"
+                    || (name == "MutexGuard" && args.len() == 1))
+                    && lookup_item_in(modules, mod_by_path, from, path).is_none();
+                if is_builtin_mutex {
+                    let [ast::GenericArg::Type(elem_ast)] = args.as_slice() else {
+                        return Err(diag::error(
+                            diag::TYPE_ARGUMENT,
+                            t.span,
+                            format!("`{name}<T>` takes one type argument"),
+                        ));
                     };
                     let elem = rec!(elem_ast)?;
                     return match name.as_str() {
-                        "Task" => {
-                            let inner = types.intern(TyData::Opaque(OpaqueKind::Task {
-                                result: elem,
-                                context: ctx_ty,
-                            }));
-                            Ok(types.intern(TyData::Desc(inner)))
-                        }
                         "Mutex" => {
                             let resource_inner = if let TyData::Desc(inner) = types.data(elem) {
                                 Some(*inner)
@@ -592,19 +584,7 @@ pub(super) fn resolve_type_full(
                             let inner = types.intern(TyData::Opaque(OpaqueKind::Mutex(payload)));
                             Ok(types.intern(TyData::Desc(inner)))
                         }
-                        "MutexGuard" => {
-                            Ok(types.intern(TyData::Opaque(OpaqueKind::MutexGuard(elem))))
-                        }
-                        "Registration" => {
-                            let inner =
-                                types.intern(TyData::Opaque(OpaqueKind::Registration(elem)));
-                            Ok(types.intern(TyData::Desc(inner)))
-                        }
-                        _ => {
-                            let inner =
-                                types.intern(TyData::Opaque(OpaqueKind::AsyncRegistration(elem)));
-                            Ok(types.intern(TyData::Desc(inner)))
-                        }
+                        _ => Ok(types.intern(TyData::Opaque(OpaqueKind::MutexGuard(elem)))),
                     };
                 }
                 if name == "Managed" {
@@ -785,20 +765,7 @@ pub(super) fn resolve_type_full(
             unique,
             source,
         } => {
-            let mut pointee = rec!(inner)?;
-            if *unique
-                && let TyData::Desc(inner_ty) = *types.data(pointee)
-                && matches!(
-                    types.data(inner_ty),
-                    TyData::Opaque(
-                        OpaqueKind::Task { .. }
-                            | OpaqueKind::Registration(_)
-                            | OpaqueKind::AsyncRegistration(_),
-                    )
-                )
-            {
-                pointee = types.intern(TyData::Managed(inner_ty));
-            }
+            let pointee = rec!(inner)?;
             let region = source
                 .as_ref()
                 .and_then(|s| s.as_single_name())
@@ -1228,16 +1195,8 @@ pub(super) fn collect_scope_ptr_regions_only(ty: Ty, types: &Types, out: &mut Ha
             | OpaqueKind::Pool(e)
             | OpaqueKind::Vec(e)
             | OpaqueKind::Cell(e)
-            | OpaqueKind::Registration(e)
-            | OpaqueKind::AsyncRegistration(e)
             | OpaqueKind::AsyncTask { result: e, .. },
         ) => collect_scope_ptr_regions_only(*e, types, out),
-        TyData::Opaque(OpaqueKind::Task { result, context }) => {
-            collect_scope_ptr_regions_only(*result, types, out);
-            if let Some(c) = context {
-                collect_scope_ptr_regions_only(*c, types, out);
-            }
-        }
         TyData::Opaque(
             OpaqueKind::ByteBuffer
             | OpaqueKind::ForeignHandle

@@ -10,27 +10,10 @@ use zil_ir::body::{
 use zil_semantics::{HandleProtocolSlot, StoreProtocolSummary};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum NullableStartKind {
-    Task,
-    AsyncRegistration,
-    Registration,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum DiscrTarget {
     Poll(Local),
     ErrorUnion(Local),
     HandleState(usize),
-    /// Validity check on a freshly nullable-created handle (`TaskStart`,
-    /// `AsyncRegistrationStart`, `RegistrationStart`): `valid == true` refines
-    /// to `Open`; `valid == false` NEVER implies `Closed` (though for
-    /// `AsyncRegistration`, it records `null_uninstalled_async_reg` so the
-    /// null-guarded no-op `AsyncRegistrationFinishDestroy` remains callable).
-    NullableCreateValidCheck {
-        handle: usize,
-        kind: NullableStartKind,
-        inverted: bool,
-    },
 }
 
 /// Branch-sensitive outcome of a `StorePush` or `StorePop` call returning an `ErrorUnion`.
@@ -204,14 +187,6 @@ pub(super) struct RefinementEnv {
     pub(super) eu_payload_slot: HashMap<(Local, bool), HandleProtocolSlot>,
     /// Must-map: `StorePush`/`StorePop` ErrorUnion local -> branch-sensitive store recovery facts.
     pub(super) store_op_of: HashMap<Local, StoreOpOutcome>,
-    /// Must-map: handle indices freshly created by nullable start ops (`TaskStart`,
-    /// `AsyncRegistrationStart`, `RegistrationStart`) prior to any state transition.
-    pub(super) nullable_fresh_handles: HashMap<usize, NullableStartKind>,
-    /// Must-set: freshly failed `AsyncRegistrationStart` handles whose `valid == false`
-    /// branch proved the handle is null/uninstalled. This NEVER implies protocol state
-    /// `Closed`; it solely permits invoking the null-guarded no-op
-    /// `AsyncRegistrationFinishDestroy`.
-    pub(super) null_uninstalled_async_reg: BTreeSet<usize>,
     /// Must-map: discriminant/tag local -> target.
     pub(super) discr_of: HashMap<Local, DiscrTarget>,
 }
@@ -267,18 +242,6 @@ impl RefinementEnv {
         if self.store_op_of.len() != prev_so {
             changed = true;
         }
-        let prev_nf = self.nullable_fresh_handles.len();
-        self.nullable_fresh_handles
-            .retain(|h, k| other.nullable_fresh_handles.get(h) == Some(k));
-        if self.nullable_fresh_handles.len() != prev_nf {
-            changed = true;
-        }
-        let prev_nu = self.null_uninstalled_async_reg.len();
-        self.null_uninstalled_async_reg
-            .retain(|h| other.null_uninstalled_async_reg.contains(h));
-        if self.null_uninstalled_async_reg.len() != prev_nu {
-            changed = true;
-        }
         let prev_discr = self.discr_of.len();
         self.discr_of
             .retain(|k, v| other.discr_of.get(k) == Some(v));
@@ -297,8 +260,6 @@ impl RefinementEnv {
         self.eu_payload_slot.remove(&(local, true));
         self.eu_payload_slot.remove(&(local, false));
         self.store_op_of.remove(&local);
-        self.nullable_fresh_handles.remove(&local.index());
-        self.null_uninstalled_async_reg.remove(&local.index());
         self.discr_of.remove(&local);
     }
 
@@ -309,16 +270,8 @@ impl RefinementEnv {
             !entries.is_empty()
         });
         self.state_field_of.retain(|_, h| *h != h_idx);
-        self.nullable_fresh_handles.remove(&h_idx);
-        self.null_uninstalled_async_reg.remove(&h_idx);
-        self.discr_of.retain(|_, t| {
-            !matches!(
-                t,
-                DiscrTarget::HandleState(h)
-                    | DiscrTarget::NullableCreateValidCheck { handle: h, .. }
-                    if *h == h_idx
-            )
-        });
+        self.discr_of
+            .retain(|_, t| !matches!(t, DiscrTarget::HandleState(h) if *h == h_idx));
     }
 
     /// Invalidates any pending `StorePush`/`StorePop` branch recovery referencing `s_idx`
@@ -915,29 +868,6 @@ impl EntryCapScan<'_> {
                     self.scan_container_member(
                         *payload, prefix, false, true, depth, visiting, out_params, out_nested,
                     );
-                }
-                OpaqueTy::Registration { environment }
-                | OpaqueTy::AsyncRegistration { environment } => {
-                    self.scan_container_member(
-                        *environment,
-                        prefix,
-                        false,
-                        true,
-                        depth,
-                        visiting,
-                        out_params,
-                        out_nested,
-                    );
-                }
-                OpaqueTy::Task { result, context } => {
-                    self.scan_container_member(
-                        *result, prefix, false, true, depth, visiting, out_params, out_nested,
-                    );
-                    if let Some(ctx_ty) = context {
-                        self.scan_container_member(
-                            *ctx_ty, prefix, false, true, depth, visiting, out_params, out_nested,
-                        );
-                    }
                 }
                 OpaqueTy::AsyncTask { result, .. } => {
                     out_params.insert((self.param_idx, prefix.clone()));

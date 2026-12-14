@@ -49,6 +49,7 @@ fn is_stackless_suspend_intrinsic(op: IntrinsicOp) -> bool {
             | IntrinsicOp::TaskWait
             | IntrinsicOp::TaskCancel
             | IntrinsicOp::SelectRace
+            | IntrinsicOp::AsyncBlocking
     )
 }
 
@@ -355,7 +356,6 @@ pub(super) fn emit_stackless_function(
             fn_id,
             body: &func.body,
             is_windows: cfg.is_windows,
-            emit_cancel_clear: false,
             is_stackless_frame: true,
             stackless_suspends: cfg.stackless_suspends,
             closure_to_fn: cfg.closure_to_fn,
@@ -475,6 +475,10 @@ impl<'a> FnEmitter<'a> {
             }
             Callee::Intrinsic(IntrinsicOp::SelectRace) => {
                 self.emit_stackless_select_race(state_id, args, dest, target, cancel)?;
+                Ok(true)
+            }
+            Callee::Intrinsic(IntrinsicOp::AsyncBlocking) => {
+                self.emit_stackless_blocking(state_id, args, dest, target, cancel)?;
                 Ok(true)
             }
             Callee::Direct(fid)
@@ -1518,6 +1522,250 @@ impl<'a> FnEmitter<'a> {
             self.out.push_str("  store ptr null, ptr %__ch_ptr\n");
             let _ = writeln!(self.out, "  br label %bb{}", target.0);
         }
+        Ok(())
+    }
+
+    fn emit_stackless_blocking(
+        &mut self,
+        state_id: u32,
+        args: &[Operand],
+        dest: &Place,
+        target: BlockId,
+        cancel: Option<BlockId>,
+    ) -> Result<(), BodyEmitError> {
+        if args.len() != 1 {
+            return Err(BodyEmitError::new(
+                "AsyncBlocking expects 1 callable argument",
+            ));
+        }
+        let cx = BackendPlaceCx {
+            body: self.body,
+            tys: self.tys(),
+        };
+        let dest_ty = type_place(dest, &cx)
+            .map_err(|_| BodyEmitError::new("failed to type AsyncBlocking dest"))?
+            .ty();
+        let dest_llvm = llvm_ty(self.tys(), dest_ty)?;
+
+        let (f_v, f_lt, f_ty_opt) = self.emit_operand(&args[0])?;
+        let f_ty = f_ty_opt
+            .ok_or_else(|| BodyEmitError::new("AsyncBlocking callable operand missing type"))?;
+
+        let tid = self.tmp;
+        self.tmp += 1;
+        let tramp_sym = format!("__zil_blk_tramp_f{}_{tid}", self.fn_id.0);
+
+        let (env_ptr, env_dtor) = match self.tys().get(f_ty).cloned() {
+            Some(TyKind::Closure { def, .. }) => {
+                let c_fn_id = self
+                    .closure_to_fn
+                    .get(&def)
+                    .copied()
+                    .map(FnId::from_index)
+                    .ok_or_else(|| {
+                        BodyEmitError::new("AsyncBlocking closure body function missing")
+                    })?;
+                let csym = self.use_fn(c_fn_id).to_owned();
+                let cl_stor = llvm_storage_ty(self.tys(), f_ty)?;
+                let sz_p = self.fresh();
+                let sz = self.fresh();
+                let ep = self.fresh();
+                let oom = self.fresh();
+                let l_oom = format!("blk_eoom_{tid}");
+                let l_ok = format!("blk_eok_{tid}");
+                let _ = writeln!(
+                    self.out,
+                    "  {sz_p} = getelementptr {cl_stor}, ptr null, i32 1"
+                );
+                let _ = writeln!(self.out, "  {sz} = ptrtoint ptr {sz_p} to i64");
+                let _ = writeln!(self.out, "  {ep} = call ptr @calloc(i64 1, i64 {sz})");
+                let _ = writeln!(self.out, "  {oom} = icmp eq ptr {ep}, null");
+                let _ = writeln!(self.out, "  br i1 {oom}, label %{l_oom}, label %{l_ok}");
+                let _ = writeln!(self.out, "{l_oom}:");
+                self.out.push_str("  call void @abort()\n  unreachable\n");
+                let _ = writeln!(self.out, "{l_ok}:");
+                if f_lt != "void" {
+                    let _ = writeln!(self.out, "  store {f_lt} {f_v}, ptr {ep}");
+                }
+                let run_ir = if dest_llvm == "void" {
+                    format!("  call void @{csym}(ptr %env)\n")
+                } else {
+                    format!(
+                        "  %rv = call {dest_llvm} @{csym}(ptr %env)\n  store {dest_llvm} %rv, ptr %out_ret\n"
+                    )
+                };
+                let _ = writeln!(
+                    self.extra_defs,
+                    "\ndefine internal void @{tramp_sym}(ptr %env, ptr %out_ret) {{\n\
+entry:\n\
+{run_ir}\
+  ret void\n\
+}}"
+                );
+                let dtor = if self.tys().needs_cleanup(f_ty, &ParamEnv::default()) {
+                    Some(self.use_slot_dtor(f_ty))
+                } else {
+                    None
+                };
+                (ep, dtor)
+            }
+            Some(TyKind::FnPtr { .. }) => {
+                let ep = self.fresh();
+                let oom = self.fresh();
+                let l_oom = format!("blk_foom_{tid}");
+                let l_ok = format!("blk_fok_{tid}");
+                let _ = writeln!(self.out, "  {ep} = call ptr @calloc(i64 1, i64 8)");
+                let _ = writeln!(self.out, "  {oom} = icmp eq ptr {ep}, null");
+                let _ = writeln!(self.out, "  br i1 {oom}, label %{l_oom}, label %{l_ok}");
+                let _ = writeln!(self.out, "{l_oom}:");
+                self.out.push_str("  call void @abort()\n  unreachable\n");
+                let _ = writeln!(self.out, "{l_ok}:");
+                let _ = writeln!(self.out, "  store ptr {f_v}, ptr {ep}");
+                let run_ir = if dest_llvm == "void" {
+                    "  %fp = load ptr, ptr %env\n  call void %fp()\n".to_string()
+                } else {
+                    format!(
+                        "  %fp = load ptr, ptr %env\n  %rv = call {dest_llvm} %fp()\n  store {dest_llvm} %rv, ptr %out_ret\n"
+                    )
+                };
+                let _ = writeln!(
+                    self.extra_defs,
+                    "\ndefine internal void @{tramp_sym}(ptr %env, ptr %out_ret) {{\n\
+entry:\n\
+{run_ir}\
+  ret void\n\
+}}"
+                );
+                (ep, None)
+            }
+            _ => {
+                return Err(BodyEmitError::new(
+                    "AsyncBlocking arg must be closure or function pointer",
+                ));
+            }
+        };
+
+        // Check cancellation BEFORE spawning OS thread (`zil_async.md §9`).
+        if cancel.is_some() {
+            let c0 = self.fresh();
+            let is_c0 = self.fresh();
+            let _ = writeln!(
+                self.out,
+                "  {c0} = load atomic i32, ptr %__cancel_ptr acquire, align 4"
+            );
+            let _ = writeln!(self.out, "  {is_c0} = icmp ne i32 {c0}, 0");
+            let _ = writeln!(
+                self.out,
+                "  br i1 {is_c0}, label %__zil_blk_precanc_{state_id}, label %__zil_blk_start_{state_id}"
+            );
+            let _ = writeln!(self.out, "__zil_blk_precanc_{state_id}:");
+            if let Some(dtor) = &env_dtor {
+                let _ = writeln!(self.out, "  call void @{dtor}(ptr {env_ptr})");
+            }
+            let _ = writeln!(self.out, "  call void @free(ptr {env_ptr})");
+            self.emit_stackless_cancel_jump(cancel);
+            let _ = writeln!(self.out, "__zil_blk_start_{state_id}:");
+        }
+
+        // Allocate result slot if non-void.
+        let res_ptr = if dest_llvm == "void" {
+            "null".to_string()
+        } else {
+            let dest_stor = llvm_storage_ty(self.tys(), dest_ty)?;
+            let r_sz_p = self.fresh();
+            let r_sz = self.fresh();
+            let rp = self.fresh();
+            let r_oom = self.fresh();
+            let l_r_oom = format!("blk_room_{tid}");
+            let l_r_ok = format!("blk_rok_{tid}");
+            let _ = writeln!(
+                self.out,
+                "  {r_sz_p} = getelementptr {dest_stor}, ptr null, i32 1"
+            );
+            let _ = writeln!(self.out, "  {r_sz} = ptrtoint ptr {r_sz_p} to i64");
+            let _ = writeln!(self.out, "  {rp} = call ptr @calloc(i64 1, i64 {r_sz})");
+            let _ = writeln!(self.out, "  {r_oom} = icmp eq ptr {rp}, null");
+            let _ = writeln!(
+                self.out,
+                "  br i1 {r_oom}, label %{l_r_oom}, label %{l_r_ok}"
+            );
+            let _ = writeln!(self.out, "{l_r_oom}:");
+            self.out.push_str("  call void @abort()\n  unreachable\n");
+            let _ = writeln!(self.out, "{l_r_ok}:");
+            rp
+        };
+        let res_drop_fn =
+            if dest_llvm != "void" && self.tys().needs_cleanup(dest_ty, &ParamEnv::default()) {
+                format!("@{}", self.use_slot_dtor(dest_ty))
+            } else {
+                "null".to_string()
+            };
+
+        let blk_h = self.fresh();
+        let _ = writeln!(
+            self.out,
+            "  {blk_h} = call ptr @__zil_async_blocking_spawn(ptr {env_ptr}, ptr @{tramp_sym}, ptr {res_ptr}, ptr {res_drop_fn})"
+        );
+        let _ = writeln!(self.out, "  store ptr {blk_h}, ptr %__ch_ptr");
+        let _ = writeln!(self.out, "  store i32 {state_id}, ptr %__st_ptr");
+        let _ = writeln!(self.out, "  br label %__zil_resume_{state_id}");
+
+        let _ = writeln!(self.out, "__zil_resume_{state_id}:");
+        let rb = self.fresh();
+        let ready = self.fresh();
+        let _ = writeln!(self.out, "  {rb} = load ptr, ptr %__ch_ptr");
+        let _ = writeln!(
+            self.out,
+            "  {ready} = call i1 @__zil_async_blocking_poll(ptr {rb})"
+        );
+        let _ = writeln!(
+            self.out,
+            "  br i1 {ready}, label %__zil_blk_done_{state_id}, label %__zil_blk_pend_{state_id}"
+        );
+
+        let _ = writeln!(self.out, "__zil_blk_pend_{state_id}:");
+        self.out.push_str("  ret i32 1\n");
+
+        let _ = writeln!(self.out, "__zil_blk_done_{state_id}:");
+        self.out.push_str("  store ptr null, ptr %__ch_ptr\n");
+        if cancel.is_some() {
+            let c1 = self.fresh();
+            let is_c1 = self.fresh();
+            let _ = writeln!(
+                self.out,
+                "  {c1} = load atomic i32, ptr %__cancel_ptr acquire, align 4"
+            );
+            let _ = writeln!(self.out, "  {is_c1} = icmp ne i32 {c1}, 0");
+            let _ = writeln!(
+                self.out,
+                "  br i1 {is_c1}, label %__zil_blk_postcanc_{state_id}, label %__zil_blk_ok_{state_id}"
+            );
+            let _ = writeln!(self.out, "__zil_blk_postcanc_{state_id}:");
+            let _ = writeln!(
+                self.out,
+                "  call void @__zil_async_blocking_finish(ptr {rb}, i1 true)"
+            );
+            self.emit_stackless_cancel_jump(cancel);
+            let _ = writeln!(self.out, "__zil_blk_ok_{state_id}:");
+        }
+        if dest_llvm != "void" {
+            let (d_ptr, _) = self.emit_place_ptr(dest)?;
+            let rp_p = self.fresh();
+            let rp = self.fresh();
+            let rv = self.fresh();
+            let _ = writeln!(
+                self.out,
+                "  {rp_p} = getelementptr inbounds %__zil_async_blocking, ptr {rb}, i32 0, i32 5"
+            );
+            let _ = writeln!(self.out, "  {rp} = load ptr, ptr {rp_p}");
+            let _ = writeln!(self.out, "  {rv} = load {dest_llvm}, ptr {rp}");
+            let _ = writeln!(self.out, "  store {dest_llvm} {rv}, ptr {d_ptr}");
+        }
+        let _ = writeln!(
+            self.out,
+            "  call void @__zil_async_blocking_finish(ptr {rb}, i1 false)"
+        );
+        let _ = writeln!(self.out, "  br label %bb{}", target.0);
         Ok(())
     }
 }

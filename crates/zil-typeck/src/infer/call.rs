@@ -140,6 +140,42 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     span,
                 };
             }
+            let atomic_kind = if let ast::ExprKind::Name(n) = &object.kind
+                && self.lookup_local(n).is_none()
+            {
+                match n.as_str() {
+                    "AtomicI32" => Some((zil_ir::body::SyncCellKind::I32, IntTy::I32)),
+                    "AtomicI64" => Some((zil_ir::body::SyncCellKind::I64, IntTy::I64)),
+                    "AtomicUsize" => Some((zil_ir::body::SyncCellKind::Usize, IntTy::Usize)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some((cell_kind, int_ty)) = atomic_kind {
+                let [v_arg] = arguments else {
+                    self.error(
+                        diag::CALL_ARITY,
+                        span,
+                        "`Atomic*.new(v)` expects 1 argument",
+                    );
+                    return self.err_expr(span);
+                };
+                let elem_ty = self.types.intern(TyData::Int(int_ty));
+                let val = self.infer_expected(&v_arg.value, elem_ty);
+                let val = self.coerce_arg(val, elem_ty, v_arg.span);
+                let ty = self
+                    .types
+                    .intern(TyData::Opaque(OpaqueKind::SyncCell(cell_kind)));
+                return Expr {
+                    kind: ExprKind::Intrinsic {
+                        op: IntrinsicOp::SyncInit,
+                        args: vec![val],
+                    },
+                    ty,
+                    span,
+                };
+            }
         }
         // Explicit generic enum variant call: `Option::<u8>.None()`, `Option::<u8>.Some(x)`.
         if explicit.is_none()
@@ -1459,7 +1495,43 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     }
                 }
             }
-            if explicit.is_none() && matches!(mname.as_str(), "wait" | "cancel") {
+            if explicit.is_none() && matches!(mname.as_str(), "wait" | "cancel" | "is_ready") {
+                if mname == "is_ready" {
+                    let derefed = self.auto_deref(receiver.clone());
+                    let bt = self.types.shallow(derefed.ty);
+                    if let TyData::Opaque(OpaqueKind::AsyncTask { .. }) = *self.types.data(bt) {
+                        if !arguments.is_empty() {
+                            self.error(diag::CALL_ARITY, span, "`Task.is_ready` takes 0 arguments");
+                            return self.err_expr(span);
+                        }
+                        let sh_ty = self.types.intern(TyData::Ref {
+                            region: None,
+                            mutable: false,
+                            pointee: bt,
+                        });
+                        let task_ref =
+                            if let TyData::Ref { mutable: false, .. } = *self.types.data(rec_ty) {
+                                receiver.clone()
+                            } else {
+                                Expr {
+                                    kind: ExprKind::Borrow {
+                                        mutable: false,
+                                        place: Box::new(derefed),
+                                    },
+                                    ty: sh_ty,
+                                    span: object.span,
+                                }
+                            };
+                        return Expr {
+                            kind: ExprKind::Intrinsic {
+                                op: IntrinsicOp::TaskIsReady,
+                                args: vec![task_ref],
+                            },
+                            ty: self.types.bool(),
+                            span,
+                        };
+                    }
+                }
                 let bt = self.types.shallow(rec_ty);
                 if let TyData::Opaque(OpaqueKind::AsyncTask { result, .. }) = *self.types.data(bt) {
                     if !arguments.is_empty() {

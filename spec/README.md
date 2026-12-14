@@ -62,8 +62,7 @@
 | [`dyn-implementation-witnesses.md`](dyn-implementation-witnesses.md) | `ZIL-CAPTURE` / `ZIL-TRAIT` | 动态派发声明与实现见证保真 |
 | [`owned-dyn-storage.md`](owned-dyn-storage.md) | `ZIL-CAPTURE` / `ZIL-PACKAGE` | 显式拥有动态存储（`OwnedDyn<dyn Trait>`） |
 | [`affine-mutex.md`](affine-mutex.md) | `ZIL-CONCURRENCY` | `Mutex<T>` 所有权与仿射 `MutexGuard` 借用 |
-| [`task-owned-aggregates.md`](task-owned-aggregates.md) | `ZIL-ASYNC` | `Task<T>` 拥有聚合、取消与关闭协议 |
-| [`threaded-foreign-registration.md`](threaded-foreign-registration.md) | `ZIL-ASYNC` / `ZIL-CONCURRENCY` | 跨线程外部回调登记（`AsyncRegistration<F>`）状态机 |
+| [`async.md`](async.md) | `ZIL-ASYNC` / `ZIL-CONCURRENCY` | 非染色无栈异步、挂起推导、双 ABI、稳定帧、任务域、`go`/`select`/`sync`/`with sync`、`for` 自动 `close`、标准库异步原语与裸机合同 |
 | [`reserved-module-trait-names.md`](reserved-module-trait-names.md) | `ZIL-TRAIT` | 模块重写后的保留 trait 排他名称检查 |
 | [`trait-method-lending.md`](trait-method-lending.md) | `ZIL-TRAIT` | Trait 方法逐调用 lending 与高阶生命周期 |
 | [`mutable-stored-holder.md`](mutable-stored-holder.md) | `ZIL-TRAIT` / `ZIL-ACCESS` | 可变存储持有者与 `StorageLifeContract` |

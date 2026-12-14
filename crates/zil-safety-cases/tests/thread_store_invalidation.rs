@@ -132,12 +132,12 @@ fn main() -> i32 {
     store_push(s1, P { r: R { code: 1 }, n: 7 })
     let item = store_at(s1, 0)
     let p = item.n^
-    let body = () -> i32 => { store_reserve(s2, 4); return 0 }
-    let (created, child, parent) = thread_scope(read, p, body)
-    return child + parent
+    let t = go read(p)
+    store_reserve(s2, 4)
+    return t.wait()
 }
 "#;
-    assert_admitted("disjoint-stores-thread-scope.zil", disjoint_stores);
+    assert_admitted("disjoint-stores-go.zil", disjoint_stores);
 
     // 2. Read-only query (store_len) while worker reads element from same store.
     let readonly_query = r#"
@@ -151,12 +151,13 @@ fn main() -> i32 {
     store_push(s, P { r: R { code: 1 }, n: 7 })
     let item = store_at(s, 0)
     let p = item.n^
-    let body = () -> i32 => { let n = store_len(s); if n > 0 { return 1 } return 0 }
-    let (created, child, parent) = thread_scope(read, p, body)
-    return child + parent
+    let t = go read(p)
+    let n = store_len(s)
+    let parent = if n > 0 { 1 } else { 0 }
+    return t.wait() + parent
 }
 "#;
-    assert_admitted("readonly-store-len-thread-scope.zil", readonly_query);
+    assert_admitted("readonly-store-len-go.zil", readonly_query);
 
     // 3. NLL: element borrow ends before store_reserve.
     let nll_sequential = r#"
@@ -182,9 +183,9 @@ package P { manages r: R; n: i32 }
 fn empty() -> Store<P> contract { result(create) } { return store_new() }
 fn read(p: i32^) -> i32 { return p.* }
 fn run(p: i32^, s: Store<P>) -> i32 {
-    let body = () -> i32 => { store_reserve(s, 4); return 0 }
-    let (created, child, parent) = thread_scope(read, p, body)
-    return child + parent
+    let t = go read(p)
+    store_reserve(s, 4)
+    return t.wait()
 }
 fn main() -> i32 {
     let s = empty()
@@ -192,8 +193,5 @@ fn main() -> i32 {
     return run(x^, s)
 }
 "#;
-    assert_admitted(
-        "unrelated-ref-helper-thread-scope.zil",
-        unrelated_ref_helper,
-    );
+    assert_admitted("unrelated-ref-helper-go.zil", unrelated_ref_helper);
 }

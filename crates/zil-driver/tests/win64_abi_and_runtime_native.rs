@@ -135,44 +135,42 @@ fn main() -> i32 {
 
 const SYNC_REG_SRC: &str = r#"
 extern "C" fn putchar(c: i32) -> i32;
-extern "C" fn sync_register_ok(cb: extern "C" fn(c_handle, i32) -> i64, ctx: c_handle) -> c_handle;
-extern "C" fn sync_register_fail(cb: extern "C" fn(c_handle, i32) -> i64, ctx: c_handle) -> c_handle;
-extern "C" fn sync_close(tok: c_handle);
-extern "C" fn sync_invoke(arg: i32) -> i64;
-extern "C" fn sync_closes() -> i32;
+extern "C" fn sync_register_ok(cb: extern "C" fn(c_handle, i32) -> i64, ctx: c_handle) -> c_handle
+    contract { provides(static_callbacks(), scoped_callback_register()); effects(ffi); };
+extern "C" fn sync_close(tok: c_handle)
+    contract { provides(scoped_callback_close()); effects(ffi); };
+extern "C" fn sync_invoke(arg: i32) -> i64
+    contract { effects(ffi); };
 
 resource Tag { code: i32 }
 impl Drop for Tag {
     fn drop(self: Self) { unsafe { putchar(.code) } }
 }
 
-fn install_ok<F: FnMut(i32) -> i32 + ClosedEnvironment + SyncDrop>(cb: F) -> Managed<Registration<F>> {
-    unsafe { return c_register(sync_register_ok, sync_close, cb) }
-}
-
 fn main() -> i32 {
-    unsafe {
-        let fail_tag = Tag { code: 70 }
-        let fail_cb = move (x: i32) -> i32 => x + fail_tag.code
-        let bad = c_register(sync_register_fail, sync_close, fail_cb)
-        if registration_valid(bad) { return 11 }
-        registration_close(give bad)
-
-        let tag = Tag { code: 65 }
-        var acc: i32 = 10
-        let cb = move (x: i32) -> i32 => {
-            acc = acc + x
-            return acc + tag.code
-        }
-        let reg = install_ok(cb)
-        if !registration_valid(reg) { return 12 }
-        if sync_invoke(5) != 80 { return 13 }
-        if sync_invoke(7) != 87 { return 14 }
-        registration_close(give reg)
-        if sync_closes() != 1 { return 15 }
-        if sync_invoke(1) != -1 { return 16 }
-        return 0
+    let tag = Tag { code: 65 }
+    var acc: i32 = 10
+    var cb = move (x: i32) -> i32 => {
+        acc = acc + x
+        return acc + tag.code
     }
+    var ok: bool = false
+    var r: i32 = 12
+    unsafe {
+        let (b, code) = c_with_callback(sync_register_ok, sync_close, cb~, () -> i32 => {
+            unsafe {
+                let r1 = sync_invoke(5)
+                if r1 != 80 { return 13 }
+                let r2 = sync_invoke(7)
+                if r2 != 87 { return 14 }
+                return 0
+            }
+        })
+        ok = b
+        r = code
+    }
+    if !ok { return 12 }
+    return r
 }
 "#;
 
@@ -325,25 +323,16 @@ fn win64_multi_unit_ir_defines_runtime_only_in_unit_zero() {
         .expect("Win64 multi-unit IR emission must succeed");
     assert_eq!(units.len(), 3, "expected 3 distinct IR units");
 
-    assert!(units[0].contains("@__zil_current_task = thread_local global ptr null"));
-    assert!(units[0].contains("@__zil_task_cancel_trap = thread_local global i1 false"));
     assert!(units[0].contains("@zil_process_argc = global i32 0"));
     assert!(units[0].contains("@zil_process_argv = global ptr null"));
-    assert!(units[0].contains("define void @__zil_reg_drop_frame(ptr %frame)"));
     assert!(units[0].contains("define i32 @main("));
+    assert!(!units[0].contains("@__zil_current_task"));
+    assert!(!units[0].contains("@__zil_task_cancel_trap"));
 
     for (idx, unit) in units.iter().enumerate().skip(1) {
         assert!(
             unit.contains("target triple = \"x86_64-pc-windows-msvc\""),
             "unit {idx} missing Win64 triple"
-        );
-        assert!(
-            unit.contains("@__zil_current_task = external thread_local global ptr"),
-            "unit {idx} must declare @__zil_current_task externally"
-        );
-        assert!(
-            unit.contains("@__zil_task_cancel_trap = external thread_local global i1"),
-            "unit {idx} must declare @__zil_task_cancel_trap externally"
         );
         assert!(
             unit.contains("@zil_process_argc = external global i32"),
@@ -352,10 +341,6 @@ fn win64_multi_unit_ir_defines_runtime_only_in_unit_zero() {
         assert!(
             unit.contains("@zil_process_argv = external global ptr"),
             "unit {idx} must declare @zil_process_argv externally"
-        );
-        assert!(
-            unit.contains("declare void @__zil_reg_drop_frame(ptr)"),
-            "unit {idx} must declare @__zil_reg_drop_frame externally"
         );
         assert!(
             !unit.contains("define void @__zil_reg_drop_frame"),
@@ -575,7 +560,6 @@ int64_t win64_invoke_cb10(cb10_t cb) {
 typedef int64_t (*cb_fn)(void *, int32_t);
 static cb_fn saved_cb = 0;
 static void *saved_ctx = 0;
-static int32_t closes = 0;
 static int32_t token_slot = 0;
 
 void *sync_register_ok(cb_fn cb, void *ctx) {
@@ -584,15 +568,8 @@ void *sync_register_ok(cb_fn cb, void *ctx) {
     return &token_slot;
 }
 
-void *sync_register_fail(cb_fn cb, void *ctx) {
-    (void)cb;
-    (void)ctx;
-    return 0;
-}
-
 void sync_close(void *tok) {
     if (tok == &token_slot) {
-        closes += 1;
         saved_cb = 0;
         saved_ctx = 0;
     }
@@ -602,10 +579,6 @@ int64_t sync_invoke(int32_t arg) {
     if (!saved_cb) return -1;
     return saved_cb(saved_ctx, arg);
 }
-
-int32_t sync_closes(void) {
-    return closes;
-}
 "#,
         )
         .expect("write sync_host.c");
@@ -614,7 +587,7 @@ int32_t sync_closes(void) {
         std::fs::write(&entry, SYNC_REG_SRC).expect("write main.zil");
         let (code, stdout) = build_and_run_o0_o2(&dir, &entry, &[c_host], None);
         assert_eq!(code, 0);
-        assert_eq!(stdout, "FA", "expected fail drop 'F' then close drop 'A'");
+        assert_eq!(stdout, "A", "expected Tag drop 'A'");
         let _ = std::fs::remove_dir_all(&dir);
 
         // Also run the repo's foreign-scoped-callback fixtures natively on Windows x64.

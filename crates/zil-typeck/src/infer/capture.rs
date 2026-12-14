@@ -21,11 +21,8 @@ pub(super) fn ty_is_non_copy(items: &Items, types: &mut crate::ty::Types, ty: Ty
                 | OpaqueKind::Cell(_)
                 | OpaqueKind::Mutex(_)
                 | OpaqueKind::MutexGuard(_)
-                | OpaqueKind::Task { .. }
                 | OpaqueKind::AsyncTaskScope(_)
                 | OpaqueKind::AsyncTask { .. }
-                | OpaqueKind::Registration(_)
-                | OpaqueKind::AsyncRegistration(_)
                 | OpaqueKind::SyncCell(_),
             ) => true,
             TyData::Adt { adt, args, .. } => {
@@ -1400,9 +1397,6 @@ pub(super) fn scan_closure_usage(
                                 | "mutex_lock"
                                 | "atomic_load"
                                 | "atomic_load_ordered"
-                                | "task_valid"
-                                | "registration_valid"
-                                | "async_registration_valid"
                         );
                         let is_mut_intrinsic = matches!(
                             n.as_str(),
@@ -1423,15 +1417,6 @@ pub(super) fn scan_closure_usage(
                                 | "atomic_fetch_add_ordered"
                                 | "atomic_exchange_ordered"
                                 | "atomic_compare_exchange_ordered"
-                                | "task_poll"
-                                | "task_request_cancel"
-                                | "task_poll_close"
-                                | "task_finish_destroy"
-                                | "registration_close"
-                                | "async_registration_request_close"
-                                | "async_registration_poll_close"
-                                | "async_registration_finish_destroy"
-                                | "async_registration_finish_destroy_checked"
                         );
                         if (is_shared_intrinsic || is_mut_intrinsic) && !arguments.is_empty() {
                             skip_first_arg = true;

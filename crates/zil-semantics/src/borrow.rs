@@ -1004,15 +1004,6 @@ impl Kernel<'_> {
                 }
             }
             Terminator::Call {
-                callee: zil_ir::body::Callee::Intrinsic(zil_ir::body::IntrinsicOp::TaskPoll),
-                args,
-                ..
-            } => (
-                self.task_poll_ret_loans(state, args, &loans)
-                    .unwrap_or_else(|| loans.clone()),
-                None,
-            ),
-            Terminator::Call {
                 callee:
                     zil_ir::body::Callee::Intrinsic(
                         zil_ir::body::IntrinsicOp::StoreBorrow { .. }
@@ -1186,7 +1177,8 @@ impl Kernel<'_> {
                         | zil_ir::body::IntrinsicOp::TaskScopeNew
                         | zil_ir::body::IntrinsicOp::TaskScopeWait
                         | zil_ir::body::IntrinsicOp::TaskScopeCancelWait
-                        | zil_ir::body::IntrinsicOp::AsyncIsCancelled,
+                        | zil_ir::body::IntrinsicOp::AsyncIsCancelled
+                        | zil_ir::body::IntrinsicOp::TaskIsReady,
                     ),
                 ..
             } => (self.empty_loans(), None),
@@ -1264,18 +1256,7 @@ impl Kernel<'_> {
             Terminator::Call {
                 callee:
                     zil_ir::body::Callee::Intrinsic(
-                        zil_ir::body::IntrinsicOp::TaskPoll
-                        | zil_ir::body::IntrinsicOp::TaskRequestCancel
-                        | zil_ir::body::IntrinsicOp::TaskPollClose
-                        | zil_ir::body::IntrinsicOp::TaskFinishDestroy
-                        | zil_ir::body::IntrinsicOp::TaskValid
-                        | zil_ir::body::IntrinsicOp::AsyncRegistrationValid
-                        | zil_ir::body::IntrinsicOp::AsyncRegistrationRequestClose
-                        | zil_ir::body::IntrinsicOp::AsyncRegistrationPollClose
-                        | zil_ir::body::IntrinsicOp::AsyncRegistrationFinishDestroy
-                        | zil_ir::body::IntrinsicOp::RegistrationValid
-                        | zil_ir::body::IntrinsicOp::RegistrationClose
-                        | zil_ir::body::IntrinsicOp::StoreReserve
+                        zil_ir::body::IntrinsicOp::StoreReserve
                         | zil_ir::body::IntrinsicOp::StorePush
                         | zil_ir::body::IntrinsicOp::StorePop
                         | zil_ir::body::IntrinsicOp::StoreLen
@@ -1311,7 +1292,9 @@ impl Kernel<'_> {
                         | zil_ir::body::IntrinsicOp::TaskWait
                         | zil_ir::body::IntrinsicOp::TaskCancel
                         | zil_ir::body::IntrinsicOp::SelectRace
-                        | zil_ir::body::IntrinsicOp::AsyncIsCancelled,
+                        | zil_ir::body::IntrinsicOp::AsyncIsCancelled
+                        | zil_ir::body::IntrinsicOp::TaskIsReady
+                        | zil_ir::body::IntrinsicOp::AsyncBlocking,
                     ),
                 ..
             } => false,
@@ -1423,10 +1406,7 @@ impl Kernel<'_> {
                             matches!(
                                 self.tys.get(inner),
                                 Some(
-                                    zil_ir::body::TyKind::Opaque(zil_ir::body::OpaqueTy::Task {
-                                        context: Some(_),
-                                        ..
-                                    }) | zil_ir::body::TyKind::OwnedDyn {
+                                    zil_ir::body::TyKind::OwnedDyn {
                                         context: Some(_),
                                         ..
                                     } | zil_ir::body::TyKind::Closure { .. }
@@ -1479,22 +1459,12 @@ impl Kernel<'_> {
                 let is_protocol_intrinsic = matches!(
                     callee,
                     zil_ir::body::Callee::Intrinsic(
-                        zil_ir::body::IntrinsicOp::TaskPoll
-                            | zil_ir::body::IntrinsicOp::TaskRequestCancel
-                            | zil_ir::body::IntrinsicOp::TaskPollClose
-                            | zil_ir::body::IntrinsicOp::TaskFinishDestroy
-                            | zil_ir::body::IntrinsicOp::TaskValid
-                            | zil_ir::body::IntrinsicOp::AsyncRegistrationValid
-                            | zil_ir::body::IntrinsicOp::AsyncRegistrationRequestClose
-                            | zil_ir::body::IntrinsicOp::AsyncRegistrationPollClose
-                            | zil_ir::body::IntrinsicOp::AsyncRegistrationFinishDestroy
-                            | zil_ir::body::IntrinsicOp::RegistrationValid
-                            | zil_ir::body::IntrinsicOp::RegistrationClose
-                            | zil_ir::body::IntrinsicOp::GoSpawn
+                        zil_ir::body::IntrinsicOp::GoSpawn
                             | zil_ir::body::IntrinsicOp::TaskScopeWait
                             | zil_ir::body::IntrinsicOp::TaskScopeCancelWait
                             | zil_ir::body::IntrinsicOp::TaskWait
                             | zil_ir::body::IntrinsicOp::TaskCancel
+                            | zil_ir::body::IntrinsicOp::TaskIsReady
                             | zil_ir::body::IntrinsicOp::SelectRace,
                     )
                 );
@@ -1571,11 +1541,17 @@ impl Kernel<'_> {
                     for y in writable {
                         let mut filtered = self.empty_loans();
                         for id in flows.loans.iter() {
-                            if self
-                                .loans
-                                .get(id)
-                                .is_some_and(|l| l.place.root == PlaceRoot::Local(y))
-                            {
+                            if self.loans.get(id).is_some_and(|l| {
+                                l.place.root == PlaceRoot::Local(y)
+                                    || (matches!(
+                                        l.place.projections.first(),
+                                        Some(Projection::Deref)
+                                    ) && self.reach(state, l.place.root).iter().any(|rid| {
+                                        self.loans
+                                            .get(rid)
+                                            .is_some_and(|rl| rl.place.root == PlaceRoot::Local(y))
+                                    }))
+                            }) {
                                 continue;
                             }
                             filtered.insert(id);
@@ -1685,227 +1661,6 @@ impl Kernel<'_> {
             state.carries.clear(Local::from_index(l));
         }
         state.ptr_scopes.retain(|l, _| keep.contains(l.index()));
-    }
-
-    fn extract_task_result_ty(&self, mut ty: zil_ir::body::TyId) -> Option<zil_ir::body::TyId> {
-        for _ in 0..8 {
-            match self.tys.get(ty)? {
-                zil_ir::body::TyKind::Opaque(zil_ir::body::OpaqueTy::Task { result, .. }) => {
-                    return Some(*result);
-                }
-                zil_ir::body::TyKind::Managed(inner)
-                | zil_ir::body::TyKind::Desc(inner)
-                | zil_ir::body::TyKind::Ref { pointee: inner, .. } => ty = *inner,
-                zil_ir::body::TyKind::ErrorUnion { ok, .. } => ty = *ok,
-                zil_ir::body::TyKind::Unit
-                | zil_ir::body::TyKind::Bool
-                | zil_ir::body::TyKind::Never
-                | zil_ir::body::TyKind::Int(_)
-                | zil_ir::body::TyKind::Float(_)
-                | zil_ir::body::TyKind::Adt { .. }
-                | zil_ir::body::TyKind::Tuple(_)
-                | zil_ir::body::TyKind::Array { .. }
-                | zil_ir::body::TyKind::Slice(_)
-                | zil_ir::body::TyKind::ScopePtr { .. }
-                | zil_ir::body::TyKind::RawPtr { .. }
-                | zil_ir::body::TyKind::FnPtr { .. }
-                | zil_ir::body::TyKind::Closure { .. }
-                | zil_ir::body::TyKind::Dyn { .. }
-                | zil_ir::body::TyKind::OwnedDyn { .. }
-                | zil_ir::body::TyKind::Param(_)
-                | zil_ir::body::TyKind::Opaque(_) => return None,
-            }
-        }
-        None
-    }
-
-    fn collect_local_origin_loans(&self, root: Local, out: &mut BitSet) {
-        let mut work = vec![root];
-        let mut seen = Vec::new();
-        while let Some(l) = work.pop() {
-            if seen.contains(&l) {
-                continue;
-            }
-            seen.push(l);
-            if self.body.is_param(l)
-                && let Some(decl) = self.body.locals.get(l.index())
-            {
-                let regs = self.tys.regions_in(decl.ty);
-                if regs.is_empty() {
-                    out.insert(EXTERNAL);
-                } else {
-                    for r in regs {
-                        if let Some(id) = self.loans.region_loan(r) {
-                            out.insert(id);
-                        }
-                    }
-                }
-            }
-            for (b, block) in self.body.blocks.iter().enumerate() {
-                for (i, inst) in block.instructions.iter().enumerate() {
-                    if let InstructionKind::Assign { dest, value } = &inst.kind
-                        && dest.as_local() == Some(l)
-                    {
-                        match value {
-                            Rvalue::Ref { place, .. }
-                            | Rvalue::SliceRef { place, .. }
-                            | Rvalue::Describe { place } => {
-                                if let Some(id) = self.loans.created_at(OpLocation {
-                                    block: zil_ir::body::BlockId::from_index(b),
-                                    instruction: Some(i as u32),
-                                }) {
-                                    out.insert(id);
-                                }
-                                if let PlaceRoot::Local(src) = place.root {
-                                    work.push(src);
-                                }
-                            }
-                            Rvalue::Use(
-                                zil_ir::body::Operand::Move(p) | zil_ir::body::Operand::Copy(p),
-                            ) => {
-                                if let PlaceRoot::Local(src) = p.root {
-                                    work.push(src);
-                                }
-                            }
-                            Rvalue::Use(
-                                zil_ir::body::Operand::Const(_) | zil_ir::body::Operand::Pooled(_),
-                            )
-                            | Rvalue::AddrOf { .. }
-                            | Rvalue::PtrCast { .. }
-                            | Rvalue::PtrAdd { .. }
-                            | Rvalue::Aggregate { .. }
-                            | Rvalue::ErrorUnion { .. }
-                            | Rvalue::Unary { .. }
-                            | Rvalue::Binary { .. }
-                            | Rvalue::Convert { .. }
-                            | Rvalue::Discriminant(_)
-                            | Rvalue::ErrorArm(_)
-                            | Rvalue::Len(_)
-                            | Rvalue::FnRef(_)
-                            | Rvalue::ForeignFnRef(_)
-                            | Rvalue::StaticUtf(_) => {}
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn task_poll_ret_loans(
-        &self,
-        state: &State,
-        args: &[zil_ir::body::Operand],
-        carried: &BitSet,
-    ) -> Option<BitSet> {
-        let arg0 = match args.first()? {
-            zil_ir::body::Operand::Copy(p) | zil_ir::body::Operand::Move(p) => p.as_local()?,
-            zil_ir::body::Operand::Const(_) | zil_ir::body::Operand::Pooled(_) => return None,
-        };
-        let mut work: Vec<Local> = Vec::new();
-        for id in self.direct(state, PlaceRoot::Local(arg0)).iter() {
-            if let Some(loan) = self.loans.get(id)
-                && let Some(owner) = loan.place.as_local()
-            {
-                work.push(owner);
-            }
-        }
-        if work.is_empty() {
-            return None;
-        }
-        let mut seen: Vec<Local> = Vec::new();
-        let mut allowed = self.empty_loans();
-        let mut found_source = false;
-        while let Some(cur) = work.pop() {
-            if seen.contains(&cur) {
-                continue;
-            }
-            seen.push(cur);
-            if self.body.is_param(cur) {
-                return None;
-            }
-            for block in &self.body.blocks {
-                for inst in &block.instructions {
-                    if let InstructionKind::Assign { dest, value } = &inst.kind
-                        && dest.as_local() == Some(cur)
-                        && let Rvalue::Use(
-                            zil_ir::body::Operand::Move(p) | zil_ir::body::Operand::Copy(p),
-                        ) = value
-                        && let PlaceRoot::Local(src) = p.root
-                    {
-                        work.push(src);
-                    }
-                }
-                if let Terminator::Call {
-                    callee,
-                    args: call_args,
-                    dest,
-                    ..
-                } = &block.terminator
-                    && dest.as_local() == Some(cur)
-                {
-                    match callee {
-                        zil_ir::body::Callee::Direct(f) => {
-                            let sig = self.sigs.functions.get(f.index())?;
-                            let task_res = self.extract_task_result_ty(sig.result)?;
-                            if sig.region_params == 0 {
-                                return None;
-                            }
-                            if call_args.len() == 1
-                                && sig
-                                    .params
-                                    .first()
-                                    .and_then(|pt| self.extract_task_result_ty(*pt))
-                                    .is_some()
-                            {
-                                if let zil_ir::body::Operand::Move(p)
-                                | zil_ir::body::Operand::Copy(p) = &call_args[0]
-                                    && let PlaceRoot::Local(src) = p.root
-                                {
-                                    work.push(src);
-                                    continue;
-                                }
-                                return None;
-                            }
-                            let ret_regions = self.tys.regions_in(task_res);
-                            found_source = true;
-                            for (idx, a) in call_args.iter().enumerate() {
-                                let matches_ret = sig.params.get(idx).is_some_and(|pt| {
-                                    self.tys
-                                        .regions_in(*pt)
-                                        .iter()
-                                        .any(|r| ret_regions.contains(r))
-                                });
-                                if matches_ret {
-                                    if let zil_ir::body::Operand::Move(p)
-                                    | zil_ir::body::Operand::Copy(p) = a
-                                        && let PlaceRoot::Local(al) = p.root
-                                    {
-                                        self.collect_local_origin_loans(al, &mut allowed);
-                                    } else {
-                                        return None;
-                                    }
-                                }
-                            }
-                        }
-                        zil_ir::body::Callee::Indirect(_)
-                        | zil_ir::body::Callee::Closure { .. }
-                        | zil_ir::body::Callee::DynSlot { .. }
-                        | zil_ir::body::Callee::Foreign(_)
-                        | zil_ir::body::Callee::Intrinsic(_) => return None,
-                    }
-                }
-            }
-        }
-        if !found_source {
-            return None;
-        }
-        let mut out = self.empty_loans();
-        for id in carried.iter() {
-            if allowed.contains(id) {
-                out.insert(id);
-            }
-        }
-        Some(out)
     }
 
     fn loans_overlap(&self, a: &BitSet, b: &BitSet) -> Option<OpLocation> {
@@ -2130,7 +1885,7 @@ impl Kernel<'_> {
     /// Rejects any call that may structurally mutate a `Store` or `ByteBuffer`
     /// (`store_reserve`/`store_push`/`store_pop`/`bytes_reserve`/`bytes_push`/
     /// `bytes_truncate`, directly or transitively through helpers, closures, or
-    /// `thread_scope` callbacks) while a reference borrowing from overlapping
+    /// `go`/`select` closures) while a reference borrowing from overlapping
     /// storage is live or passed concurrently into the same call.
     pub(crate) fn check_store_mutation_conflict(
         &self,
@@ -2156,8 +1911,8 @@ impl Kernel<'_> {
                     mutated.union_with(&self.reach(state, p.root));
                 }
             }
-            Callee::Intrinsic(IntrinsicOp::ThreadScope) => {
-                if let Some(Operand::Copy(p) | Operand::Move(p)) = args.get(2) {
+            Callee::Intrinsic(IntrinsicOp::GoSpawn) => {
+                if let Some(Operand::Copy(p) | Operand::Move(p)) = args.get(1) {
                     thread_parent_mut_caps = self
                         .closure_def_of_place(p)
                         .and_then(|(def, _)| {
@@ -2168,13 +1923,11 @@ impl Kernel<'_> {
                         .map_or(0, |s| s.mutating_captures);
                     let _ = self.add_closure_mutated_loans(state, p, &mut mutated);
                 }
-                if let Some(Operand::Copy(p) | Operand::Move(p)) = args.get(1) {
-                    let cx = self.body.cx(self.tys);
-                    if type_place(p, &cx).map_or(true, |t| {
-                        crate::ty_holds_store_or_bytes_desc(self.tys, t.ty())
-                    }) {
-                        mutated_arg_mask |= 1u64 << 1;
-                        mutated.union_with(&self.reach(state, p.root));
+            }
+            Callee::Intrinsic(IntrinsicOp::SelectRace) => {
+                for arg in args {
+                    if let Operand::Copy(p) | Operand::Move(p) = arg {
+                        let _ = self.add_closure_mutated_loans(state, p, &mut mutated);
                     }
                 }
             }
@@ -2242,7 +1995,7 @@ impl Kernel<'_> {
             None
         };
         let self_closure_skip = match callee {
-            Callee::Intrinsic(IntrinsicOp::ThreadScope) => match args.get(2) {
+            Callee::Intrinsic(IntrinsicOp::GoSpawn) => match args.get(1) {
                 Some(Operand::Copy(p) | Operand::Move(p)) if p.projections.is_empty() => {
                     p.as_local().map(|l| (l, thread_parent_mut_caps))
                 }
@@ -2280,19 +2033,17 @@ impl Kernel<'_> {
             self.check_place_ref_conflict(state, &Place::local(l), &mutated, skip)?;
         }
 
-        // 2. Reference arguments passed into this call (e.g., `run(p, s)` or
-        //    `thread_scope(read, p, body)`) cannot alias the mutated store.
+        // 2. Reference arguments passed into this call cannot alias the mutated store.
         for (ai, arg) in args.iter().enumerate() {
             if ai < 64 && (mutated_arg_mask & (1u64 << ai)) != 0 {
                 continue;
             }
             if let Operand::Copy(p) | Operand::Move(p) = arg {
-                let skip =
-                    if matches!(callee, Callee::Intrinsic(IntrinsicOp::ThreadScope)) && ai == 2 {
-                        thread_parent_mut_caps
-                    } else {
-                        0
-                    };
+                let skip = if matches!(callee, Callee::Intrinsic(IntrinsicOp::GoSpawn)) && ai == 1 {
+                    thread_parent_mut_caps
+                } else {
+                    0
+                };
                 self.check_place_ref_conflict(state, p, &mutated, skip)?;
             }
         }

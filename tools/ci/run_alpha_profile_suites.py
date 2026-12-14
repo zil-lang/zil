@@ -127,17 +127,15 @@ CAPABILITY_TARGETS: dict[str, list[tuple[str, str]]] = {
         ("zil-driver", "everyday_apps_systems_native"),
     ],
     "async-ownership": [
-        ("zil-driver", "l3_task_transfer_and_await_native"),
-        ("zil-driver", "l3_pending_exit_and_task_closure_native"),
-        ("zil-driver", "contract_task_registration_protocol_native"),
-        ("zil-driver", "contract_cancel_edge_protocol_native"),
+        ("zil-driver", "async_stackless_abi_and_frames_native"),
+        ("zil-driver", "async_structured_concurrency_native"),
+        ("zil-driver", "async_for_close_and_stdlib_native"),
     ],
     "threads-and-synchronization": [
         ("zil-driver", "l3_sync_atomics_and_mutex_native"),
-        ("zil-driver", "l3_async_registration_and_thread_native"),
+        ("zil-driver", "scope_merge_linear_threads_native"),
     ],
     "foreign-lifecycle": [
-        ("zil-driver", "foreign_registration_native"),
         ("zil-driver", "l3_scoped_foreign_callback_native"),
     ],
     "standard-library": [
@@ -264,8 +262,9 @@ WINDOWS_CAPABILITY_TARGETS: dict[str, list[tuple[str, str]]] = {
         ("zil-driver", "everyday_apps_systems_native"),
     ],
     "async-ownership": [
-        ("zil-driver", "contract_task_registration_protocol_native"),
-        ("zil-driver", "contract_cancel_edge_protocol_native"),
+        ("zil-driver", "async_stackless_abi_and_frames_native"),
+        ("zil-driver", "async_structured_concurrency_native"),
+        ("zil-driver", "async_for_close_and_stdlib_native"),
         ("zil-driver", "win64_concurrency_and_async_native"),
     ],
     "threads-and-synchronization": [
@@ -275,7 +274,6 @@ WINDOWS_CAPABILITY_TARGETS: dict[str, list[tuple[str, str]]] = {
     "foreign-lifecycle": [
         ("zil-driver", "l3_scoped_foreign_callback_native"),
         ("zil-driver", "win64_abi_and_runtime_native"),
-        ("zil-driver", "win64_concurrency_and_async_native"),
     ],
     "standard-library": [
         ("zil-driver", "l4_stdlib_native"),

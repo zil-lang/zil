@@ -294,29 +294,11 @@ pub enum IntrinsicOp {
     SyncStore,
     SyncFetchAdd,
     SyncCompareExchange,
-    TaskStart,
-    TaskCreate,
-    TaskYield,
-    TaskValid,
-    TaskPoll,
-    TaskRequestCancel,
-    TaskPollClose,
-    TaskFinishDestroy,
-    RegistrationStart,
-    RegistrationValid,
-    RegistrationClose,
-    AsyncRegistrationStart,
-    AsyncRegistrationValid,
-    AsyncRegistrationRequestClose,
-    AsyncRegistrationPollClose,
-    AsyncRegistrationFinishDestroy,
     /// Allocate a resource head from a payload value (`create`).
     ManagedCreate,
     /// Allocate an `OwnedDyn<dyn Trait>` from a concrete value (`owned_dyn`).
     OwnedDynCreate,
-    /// Run a scoped child thread alongside a parent callback (`thread_scope`).
-    ThreadScope,
-    /// Initialize an in-place `SyncCell` slot (`atomic_scope`).
+    /// Initialize an in-place `SyncCell` slot (`Atomic*.new`).
     SyncInit,
     /// Run a scoped foreign callback registration (`c_with_callback`).
     ScopedCallback,
@@ -421,6 +403,10 @@ pub enum IntrinsicOp {
     SelectRace,
     /// Query whether the current stackless task has an active cancellation request (`zil_async.md §6.1`).
     AsyncIsCancelled,
+    /// Non-blocking readiness poll on `Task<@s, T>^` (`t.is_ready() -> bool`, advancing pinned tasks once).
+    TaskIsReady,
+    /// Run a non-suspending `Send` closure or function pointer on a blocking OS thread (`blocking(f) -> T`, `zil_async.md §9`).
+    AsyncBlocking,
 }
 
 /// Explicit atomic memory ordering (`MemoryOrder`).

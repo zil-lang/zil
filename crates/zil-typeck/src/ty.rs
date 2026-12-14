@@ -75,12 +75,6 @@ pub enum OpaqueKind {
     OwnedStore(Ty),
     Mutex(Ty),
     MutexGuard(Ty),
-    Task {
-        result: Ty,
-        context: Option<Ty>,
-    },
-    Registration(Ty),
-    AsyncRegistration(Ty),
     ForeignHandle,
     CVoid,
     ForeignCallback {
@@ -316,9 +310,6 @@ fn opaque_rank(o: &OpaqueKind) -> u8 {
         OpaqueKind::OwnedStore(_) => 1,
         OpaqueKind::Mutex(_) => 2,
         OpaqueKind::MutexGuard(_) => 3,
-        OpaqueKind::Task { .. } => 4,
-        OpaqueKind::Registration(_) => 5,
-        OpaqueKind::AsyncRegistration(_) => 6,
         OpaqueKind::ForeignHandle => 7,
         OpaqueKind::ForeignCallback { .. } => 8,
         OpaqueKind::SyncCell(_) => 9,
@@ -630,8 +621,6 @@ impl Types {
                     (OpaqueKind::OwnedStore(e1), OpaqueKind::OwnedStore(e2))
                     | (OpaqueKind::Mutex(e1), OpaqueKind::Mutex(e2))
                     | (OpaqueKind::MutexGuard(e1), OpaqueKind::MutexGuard(e2))
-                    | (OpaqueKind::Registration(e1), OpaqueKind::Registration(e2))
-                    | (OpaqueKind::AsyncRegistration(e1), OpaqueKind::AsyncRegistration(e2))
                     | (OpaqueKind::Pool(e1), OpaqueKind::Pool(e2))
                     | (OpaqueKind::Vec(e1), OpaqueKind::Vec(e2))
                     | (OpaqueKind::Cell(e1), OpaqueKind::Cell(e2)) => {
@@ -656,18 +645,6 @@ impl Types {
                     ) => reg1
                         .cmp(reg2)
                         .then_with(|| self.cmp_ty_depth(*res1, *res2, depth + 1)),
-                    (
-                        OpaqueKind::Task {
-                            result: r1,
-                            context: c1,
-                        },
-                        OpaqueKind::Task {
-                            result: r2,
-                            context: c2,
-                        },
-                    ) => self
-                        .cmp_ty_depth(*r1, *r2, depth + 1)
-                        .then_with(|| self.cmp_opt_ty(*c1, *c2, depth)),
                     (
                         OpaqueKind::ForeignCallback {
                             params: p1,
@@ -914,16 +891,11 @@ impl Types {
                 OpaqueKind::OwnedStore(elem)
                 | OpaqueKind::Mutex(elem)
                 | OpaqueKind::MutexGuard(elem)
-                | OpaqueKind::Registration(elem)
-                | OpaqueKind::AsyncRegistration(elem)
                 | OpaqueKind::Pool(elem)
                 | OpaqueKind::Vec(elem)
                 | OpaqueKind::Cell(elem)
                 | OpaqueKind::AsyncTask { result: elem, .. },
             ) => self.occurs(v, *elem),
-            TyData::Opaque(OpaqueKind::Task { result, context }) => {
-                self.occurs(v, *result) || context.is_some_and(|c| self.occurs(v, c))
-            }
             TyData::Opaque(OpaqueKind::ForeignCallback { params, result }) => {
                 params.iter().any(|t| self.occurs(v, *t)) || self.occurs(v, *result)
             }
@@ -1163,14 +1135,6 @@ impl Types {
                 TyData::Opaque(OpaqueKind::MutexGuard(x)),
                 TyData::Opaque(OpaqueKind::MutexGuard(y)),
             )
-            | (
-                TyData::Opaque(OpaqueKind::Registration(x)),
-                TyData::Opaque(OpaqueKind::Registration(y)),
-            )
-            | (
-                TyData::Opaque(OpaqueKind::AsyncRegistration(x)),
-                TyData::Opaque(OpaqueKind::AsyncRegistration(y)),
-            )
             | (TyData::Opaque(OpaqueKind::Pool(x)), TyData::Opaque(OpaqueKind::Pool(y)))
             | (TyData::Opaque(OpaqueKind::Vec(x)), TyData::Opaque(OpaqueKind::Vec(y)))
             | (TyData::Opaque(OpaqueKind::Cell(x)), TyData::Opaque(OpaqueKind::Cell(y))) => {
@@ -1206,22 +1170,6 @@ impl Types {
             } =>
             {
                 self.unify(res1, res2)
-            }
-            (
-                TyData::Opaque(OpaqueKind::Task {
-                    result: r1,
-                    context: c1,
-                }),
-                TyData::Opaque(OpaqueKind::Task {
-                    result: r2,
-                    context: c2,
-                }),
-            ) => {
-                self.unify(r1, r2)?;
-                match (c1, c2) {
-                    (Some(a), Some(b)) => self.unify(a, b),
-                    (None, None) | (None, Some(_)) | (Some(_), None) => Ok(()),
-                }
             }
             (
                 TyData::Dyn {
@@ -1501,22 +1449,6 @@ impl Types {
                 let addr = self.zonk_scope_addr(addr);
                 self.intern(TyData::Opaque(OpaqueKind::ScopeArena(addr)))
             }
-            TyData::Opaque(OpaqueKind::Task { result, context }) => {
-                let result = self.zonk(result)?;
-                let context = match context {
-                    Some(c) => Some(self.zonk(c)?),
-                    None => None,
-                };
-                self.intern(TyData::Opaque(OpaqueKind::Task { result, context }))
-            }
-            TyData::Opaque(OpaqueKind::Registration(elem)) => {
-                let elem = self.zonk(elem)?;
-                self.intern(TyData::Opaque(OpaqueKind::Registration(elem)))
-            }
-            TyData::Opaque(OpaqueKind::AsyncRegistration(elem)) => {
-                let elem = self.zonk(elem)?;
-                self.intern(TyData::Opaque(OpaqueKind::AsyncRegistration(elem)))
-            }
             TyData::Opaque(OpaqueKind::ForeignCallback { params, result }) => {
                 let params = params
                     .iter()
@@ -1791,19 +1723,6 @@ impl Types {
                 let elem = self.subst_with_self(elem, args, self_ty);
                 self.intern(TyData::Opaque(OpaqueKind::Cell(elem)))
             }
-            TyData::Opaque(OpaqueKind::Task { result, context }) => {
-                let result = self.subst_with_self(result, args, self_ty);
-                let context = context.map(|c| self.subst_with_self(c, args, self_ty));
-                self.intern(TyData::Opaque(OpaqueKind::Task { result, context }))
-            }
-            TyData::Opaque(OpaqueKind::Registration(elem)) => {
-                let elem = self.subst_with_self(elem, args, self_ty);
-                self.intern(TyData::Opaque(OpaqueKind::Registration(elem)))
-            }
-            TyData::Opaque(OpaqueKind::AsyncRegistration(elem)) => {
-                let elem = self.subst_with_self(elem, args, self_ty);
-                self.intern(TyData::Opaque(OpaqueKind::AsyncRegistration(elem)))
-            }
             TyData::Opaque(OpaqueKind::ForeignCallback { params, result }) => {
                 let params = params
                     .iter()
@@ -2064,19 +1983,6 @@ impl Types {
                 let elem = self.subst(elem, args);
                 self.intern(TyData::Opaque(OpaqueKind::Cell(elem)))
             }
-            TyData::Opaque(OpaqueKind::Task { result, context }) => {
-                let result = self.subst(result, args);
-                let context = context.map(|c| self.subst(c, args));
-                self.intern(TyData::Opaque(OpaqueKind::Task { result, context }))
-            }
-            TyData::Opaque(OpaqueKind::Registration(elem)) => {
-                let elem = self.subst(elem, args);
-                self.intern(TyData::Opaque(OpaqueKind::Registration(elem)))
-            }
-            TyData::Opaque(OpaqueKind::AsyncRegistration(elem)) => {
-                let elem = self.subst(elem, args);
-                self.intern(TyData::Opaque(OpaqueKind::AsyncRegistration(elem)))
-            }
             TyData::Opaque(OpaqueKind::ForeignCallback { params, result }) => {
                 let params = params.iter().map(|t| self.subst(*t, args)).collect();
                 let result = self.subst(result, args);
@@ -2333,16 +2239,6 @@ impl Types {
                         region: map_reg(region),
                         result: self.subst_regions(result, region_map),
                     },
-                    OpaqueKind::Task { result, context } => OpaqueKind::Task {
-                        result: self.subst_regions(result, region_map),
-                        context: context.map(|c| self.subst_regions(c, region_map)),
-                    },
-                    OpaqueKind::Registration(e) => {
-                        OpaqueKind::Registration(self.subst_regions(e, region_map))
-                    }
-                    OpaqueKind::AsyncRegistration(e) => {
-                        OpaqueKind::AsyncRegistration(self.subst_regions(e, region_map))
-                    }
                     OpaqueKind::ForeignCallback { params, result } => OpaqueKind::ForeignCallback {
                         params: params
                             .iter()
@@ -2599,16 +2495,6 @@ impl Types {
                     OpaqueKind::Cell(e) => OpaqueKind::Cell(self.subst_scope_addrs(e, addr_map)),
                     OpaqueKind::ScopeArena(a) => {
                         OpaqueKind::ScopeArena(self.subst_scope_addr(a, addr_map))
-                    }
-                    OpaqueKind::Task { result, context } => OpaqueKind::Task {
-                        result: self.subst_scope_addrs(result, addr_map),
-                        context: context.map(|c| self.subst_scope_addrs(c, addr_map)),
-                    },
-                    OpaqueKind::Registration(e) => {
-                        OpaqueKind::Registration(self.subst_scope_addrs(e, addr_map))
-                    }
-                    OpaqueKind::AsyncRegistration(e) => {
-                        OpaqueKind::AsyncRegistration(self.subst_scope_addrs(e, addr_map))
                     }
                     OpaqueKind::ForeignCallback { params, result } => OpaqueKind::ForeignCallback {
                         params: params
@@ -2942,33 +2828,10 @@ impl Types {
                 TyData::Opaque(OpaqueKind::MutexGuard(e1)),
                 TyData::Opaque(OpaqueKind::MutexGuard(e2)),
             )
-            | (
-                TyData::Opaque(OpaqueKind::Registration(e1)),
-                TyData::Opaque(OpaqueKind::Registration(e2)),
-            )
-            | (
-                TyData::Opaque(OpaqueKind::AsyncRegistration(e1)),
-                TyData::Opaque(OpaqueKind::AsyncRegistration(e2)),
-            )
             | (TyData::Opaque(OpaqueKind::Pool(e1)), TyData::Opaque(OpaqueKind::Pool(e2)))
             | (TyData::Opaque(OpaqueKind::Vec(e1)), TyData::Opaque(OpaqueKind::Vec(e2)))
             | (TyData::Opaque(OpaqueKind::Cell(e1)), TyData::Opaque(OpaqueKind::Cell(e2))) => {
                 self.collect_region_bindings(*e1, *e2, bindings);
-            }
-            (
-                TyData::Opaque(OpaqueKind::Task {
-                    result: r1,
-                    context: c1,
-                }),
-                TyData::Opaque(OpaqueKind::Task {
-                    result: r2,
-                    context: c2,
-                }),
-            ) => {
-                self.collect_region_bindings(*r1, *r2, bindings);
-                if let (Some(x), Some(y)) = (*c1, *c2) {
-                    self.collect_region_bindings(x, y, bindings);
-                }
             }
             _ => {}
         }
@@ -3018,16 +2881,10 @@ impl Types {
                 OpaqueKind::OwnedStore(t)
                 | OpaqueKind::Mutex(t)
                 | OpaqueKind::MutexGuard(t)
-                | OpaqueKind::Registration(t)
-                | OpaqueKind::AsyncRegistration(t)
                 | OpaqueKind::Pool(t)
                 | OpaqueKind::Vec(t)
                 | OpaqueKind::Cell(t)
                 | OpaqueKind::AsyncTask { result: t, .. } => self.contains_self_param(*t),
-                OpaqueKind::Task { result, context } => {
-                    self.contains_self_param(*result)
-                        || context.is_some_and(|c| self.contains_self_param(c))
-                }
                 OpaqueKind::ForeignCallback { params, result } => {
                     params.iter().any(|p| self.contains_self_param(*p))
                         || self.contains_self_param(*result)

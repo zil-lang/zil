@@ -1,10 +1,9 @@
-// Bounded-concurrency cooperative round-robin async task scheduler.
+// Bounded-concurrency cooperative round-robin stackless async task scheduler.
 // Pulls arbitrary-length job queues from `Vec<jobs.JobSpec>`, schedules
-// concurrent waves of up to 3 live `Task<i32>` workers simultaneously, enforces
-// per-job and global tick budgets via explicit `task_request_cancel ->
-// task_poll_close -> task_finish_destroy`, proves every `jobs.JobHandle`
-// transition (`Queued -> Running -> Completed | Cancelled`) via `match h.state`
-// state-protocol refinement, and fans out events to heterogeneous
+// concurrent waves of up to 3 live `Task<@w, i32>` workers simultaneously via
+// structured `go@w`, enforces per-job and global tick budgets via `Task.cancel()`,
+// proves every `jobs.JobHandle` transition (`Queued -> Running -> Completed | Cancelled`)
+// via `match h.state`, and fans out events to heterogeneous
 // `Vec<OwnedDyn<dyn jobs.EventSink>>`.
 import jobs
 import std.io
@@ -16,18 +15,6 @@ pub struct ScheduleReport {
     pub total_ticks: i32,
     pub counter_checksum: i32,
     pub audit_metric: i32,
-}
-
-fn close_and_destroy_task(t: Managed<Task<i32>>) {
-    var owned = give t
-    task_request_cancel(owned~)
-    loop {
-        match task_poll_close(owned~) {
-            std.task.Poll.Pending() => { continue },
-            std.task.Poll.Ready(_) => { break }
-        }
-    }
-    task_finish_destroy(give owned)
 }
 
 fn notify_complete(
@@ -76,96 +63,89 @@ enum SlotOutcome {
     Cancelled,
 }
 
-// Polls one `Running` job handle + task pair. State-protocol contract enforces
-// that callers only poll jobs proved `Running`, transitioning them to
-// `Running`, `Completed`, or `Cancelled`.
-fn step_running_slot(
-    task: Task<i32>~,
+// Steps one auto-pinned stackless task slot by a single cooperative tick.
+fn step_slot<@w>(
+    slot: Option<Task<@w, i32>>,
     handle: jobs.JobHandle~,
     per_job_budget: i32,
-) -> SlotOutcome
-    contract {
-        requires(state(handle, JobPhase.Running));
-        provides(state(
-            handle,
-            JobPhase.Running,
-            JobPhase.Completed,
-            JobPhase.Cancelled
-        ));
-    }
-{
-    handle.ticks_used += 1
-    match task_poll(task) {
-        .err(_) => {
-            jobs.mark_job_cancelled(handle)
-            return SlotOutcome.Cancelled()
-        },
-        .ok(p) => {
-            match p {
-                std.task.Poll.Ready(val) => {
-                    jobs.mark_job_completed(handle, val)
-                    return SlotOutcome.Completed(val)
-                },
-                std.task.Poll.Pending() => {
-                    if per_job_budget > 0 && handle.ticks_used >= per_job_budget {
-                        jobs.mark_job_cancelled(handle)
-                        return SlotOutcome.Cancelled()
-                    }
-                    return SlotOutcome.Pending()
+) -> (Option<Task<@w, i32>>, SlotOutcome) {
+    match slot {
+        Option.None() => { return (Option.None(), SlotOutcome.Cancelled()) },
+        Option.Some(task) => {
+            handle.ticks_used += 1
+            let done = chk: { task.is_ready() }
+            if done {
+                let val = task.wait()
+                match handle.state {
+                    jobs.JobPhase.Running() => { jobs.mark_job_completed(handle, val) },
+                    jobs.JobPhase.Queued() => {},
+                    jobs.JobPhase.Completed() => {},
+                    jobs.JobPhase.Cancelled() => {},
                 }
+                return (Option.None(), SlotOutcome.Completed(val))
             }
+            if per_job_budget > 0 && handle.ticks_used >= per_job_budget {
+                let _ = task.cancel()
+                match handle.state {
+                    jobs.JobPhase.Running() => { jobs.mark_job_cancelled(handle) },
+                    jobs.JobPhase.Queued() => { jobs.mark_job_cancelled(handle) },
+                    jobs.JobPhase.Completed() => {},
+                    jobs.JobPhase.Cancelled() => {},
+                }
+                return (Option.None(), SlotOutcome.Cancelled())
+            }
+            return (Option.Some(task), SlotOutcome.Pending())
         }
     }
 }
 
-fn dispatch_slot_step(
-    task: Task<i32>~,
-    handle: jobs.JobHandle~,
+fn apply_outcome(
+    out: SlotOutcome,
+    handle: jobs.JobHandle^,
     sinks: Vec<OwnedDyn<dyn jobs.EventSink>>~,
-    per_job_budget: i32,
     completed: i32~,
     cancelled: i32~,
 ) -> bool {
-    match handle.state {
-        jobs.JobPhase.Running() => {
-            match step_running_slot(task, handle, per_job_budget) {
-                SlotOutcome.Pending() => { return true },
-                SlotOutcome.Completed(val) => {
-                    completed.* += 1
-                    notify_complete(sinks, handle.id, val, handle.ticks_used)
-                    return false
-                },
-                SlotOutcome.Cancelled() => {
-                    cancelled.* += 1
-                    notify_cancel(sinks, handle.id, handle.ticks_used)
-                    return false
-                }
-            }
+    match out {
+        SlotOutcome.Pending() => { return true },
+        SlotOutcome.Completed(val) => {
+            completed.* += 1
+            notify_complete(sinks, handle.id, val, handle.ticks_used)
+            return false
         },
-        jobs.JobPhase.Queued() => { return false },
-        jobs.JobPhase.Completed() => { return false },
-        jobs.JobPhase.Cancelled() => { return false },
+        SlotOutcome.Cancelled() => {
+            cancelled.* += 1
+            notify_cancel(sinks, handle.id, handle.ticks_used)
+            return false
+        }
     }
 }
 
-fn cancel_if_running(
+fn cancel_slot_if_alive<@w>(
+    slot: Option<Task<@w, i32>>,
     handle: jobs.JobHandle~,
     sinks: Vec<OwnedDyn<dyn jobs.EventSink>>~,
     cancelled: i32~,
 ) {
-    match handle.state {
-        jobs.JobPhase.Running() => {
-            jobs.mark_job_cancelled(handle)
-            cancelled.* += 1
-            notify_cancel(sinks, handle.id, handle.ticks_used)
-        },
-        jobs.JobPhase.Queued() => {
-            jobs.mark_job_cancelled(handle)
-            cancelled.* += 1
-            notify_cancel(sinks, handle.id, handle.ticks_used)
-        },
-        jobs.JobPhase.Completed() => {},
-        jobs.JobPhase.Cancelled() => {},
+    match slot {
+        Option.None() => {},
+        Option.Some(task) => {
+            let _ = task.cancel()
+            match handle.state {
+                jobs.JobPhase.Running() => {
+                    jobs.mark_job_cancelled(handle)
+                    cancelled.* += 1
+                    notify_cancel(sinks, handle.id, handle.ticks_used)
+                },
+                jobs.JobPhase.Queued() => {
+                    jobs.mark_job_cancelled(handle)
+                    cancelled.* += 1
+                    notify_cancel(sinks, handle.id, handle.ticks_used)
+                },
+                jobs.JobPhase.Completed() => {},
+                jobs.JobPhase.Cancelled() => {},
+            }
+        }
     }
 }
 
@@ -181,40 +161,38 @@ fn run_wave1(
     cancelled: i32~,
 ) -> void!jobs.SchedulerError {
     let sp0 = specs.at(i0).*
-    match task_create(jobs.cooperative_worker, sp0.id, sp0.steps, sp0.weight) {
-        .err(_) => { return jobs.SchedulerError.TaskSpawn },
-        .ok(raw0) => {
-            var t0 = give raw0
-            var h0 = jobs.JobHandle {
-                state: jobs.JobPhase.Queued,
-                id: sp0.id,
-                steps: sp0.steps,
-                weight: sp0.weight,
-                ticks_used: 0,
-                result: 0,
-            }
-            jobs.mark_job_running(h0~)
-            var alive0 = true
-            while alive0 {
-                if global_budget > 0 && total_ticks.* >= global_budget {
-                    break
-                }
-                total_ticks.* += 1
-                alive0 = dispatch_slot_step(
-                    t0~,
-                    h0~,
-                    sinks,
-                    per_job_budget,
-                    completed,
-                    cancelled,
-                )
-            }
-            cancel_if_running(h0~, sinks, cancelled)
-            close_and_destroy_task(give t0)
-            push_handle(handles, h0)!
-            return ()
-        }
+    let pin = Cell.new(0)
+    var h0 = jobs.JobHandle {
+        state: jobs.JobPhase.Queued,
+        id: sp0.id,
+        steps: sp0.steps,
+        weight: sp0.weight,
+        ticks_used: 0,
+        result: 0,
     }
+    jobs.mark_job_running(h0~)
+    let _ = w: {
+        var s0: Option<Task<@w, i32>> = Option.Some(go@w {
+            let _ = pin.get()
+            return jobs.cooperative_worker(sp0.id, sp0.steps, sp0.weight)
+        })
+        var alive0 = true
+        while alive0 {
+            if global_budget > 0 && total_ticks.* >= global_budget {
+                break
+            }
+            total_ticks.* += 1
+            let cur0 = replace(s0, Option.None())
+            let (next0, out0) = step_slot(cur0, h0~, per_job_budget)
+            s0 = next0
+            alive0 = apply_outcome(out0, h0^, sinks, completed, cancelled)
+        }
+        let rem0 = replace(s0, Option.None())
+        cancel_slot_if_alive(rem0, h0~, sinks, cancelled)
+        0
+    }
+    push_handle(handles, h0)!
+    return ()
 }
 
 fn run_wave2(
@@ -231,74 +209,67 @@ fn run_wave2(
 ) -> void!jobs.SchedulerError {
     let sp0 = specs.at(i0).*
     let sp1 = specs.at(i1).*
-    match task_create(jobs.cooperative_worker, sp0.id, sp0.steps, sp0.weight) {
-        .err(_) => { return jobs.SchedulerError.TaskSpawn },
-        .ok(raw0) => {
-            var t0 = give raw0
-            match task_create(jobs.cooperative_worker, sp1.id, sp1.steps, sp1.weight) {
-                .err(_) => {
-                    close_and_destroy_task(give t0)
-                    return jobs.SchedulerError.TaskSpawn
-                },
-                .ok(raw1) => {
-                    var t1 = give raw1
-                    var h0 = jobs.JobHandle {
-                        state: jobs.JobPhase.Queued,
-                        id: sp0.id,
-                        steps: sp0.steps,
-                        weight: sp0.weight,
-                        ticks_used: 0,
-                        result: 0,
-                    }
-                    var h1 = jobs.JobHandle {
-                        state: jobs.JobPhase.Queued,
-                        id: sp1.id,
-                        steps: sp1.steps,
-                        weight: sp1.weight,
-                        ticks_used: 0,
-                        result: 0,
-                    }
-                    jobs.mark_job_running(h0~)
-                    jobs.mark_job_running(h1~)
-                    var alive0 = true
-                    var alive1 = true
-                    while alive0 || alive1 {
-                        if global_budget > 0 && total_ticks.* >= global_budget {
-                            break
-                        }
-                        total_ticks.* += 1
-                        if alive0 {
-                            alive0 = dispatch_slot_step(
-                                t0~,
-                                h0~,
-                                sinks,
-                                per_job_budget,
-                                completed,
-                                cancelled,
-                            )
-                        }
-                        if alive1 {
-                            alive1 = dispatch_slot_step(
-                                t1~,
-                                h1~,
-                                sinks,
-                                per_job_budget,
-                                completed,
-                                cancelled,
-                            )
-                        }
-                    }
-                    cancel_if_running(h0~, sinks, cancelled)
-                    cancel_if_running(h1~, sinks, cancelled)
-                    close_and_destroy_task(give t1)
-                    close_and_destroy_task(give t0)
-                    push_handle(handles, h0)!
-                    push_handle(handles, h1)!
-                    return ()
+    let pin = Cell.new(0)
+    var h0 = jobs.JobHandle {
+        state: jobs.JobPhase.Queued,
+        id: sp0.id,
+        steps: sp0.steps,
+        weight: sp0.weight,
+        ticks_used: 0,
+        result: 0,
+    }
+    var h1 = jobs.JobHandle {
+        state: jobs.JobPhase.Queued,
+        id: sp1.id,
+        steps: sp1.steps,
+        weight: sp1.weight,
+        ticks_used: 0,
+        result: 0,
+    }
+    jobs.mark_job_running(h0~)
+    jobs.mark_job_running(h1~)
+    let _ = w: {
+        var s0: Option<Task<@w, i32>> = Option.Some(go@w {
+            let _ = pin.get()
+            return jobs.cooperative_worker(sp0.id, sp0.steps, sp0.weight)
+        })
+        var s1: Option<Task<@w, i32>> = Option.Some(go@w {
+            let _ = pin.get()
+            return jobs.cooperative_worker(sp1.id, sp1.steps, sp1.weight)
+        })
+        var alive0 = true
+        var alive1 = true
+        while alive0 || alive1 {
+            if alive0 {
+                if global_budget > 0 && total_ticks.* >= global_budget {
+                    break
                 }
+                total_ticks.* += 1
+                let cur0 = replace(s0, Option.None())
+                let (next0, out0) = step_slot(cur0, h0~, per_job_budget)
+                s0 = next0
+                alive0 = apply_outcome(out0, h0^, sinks, completed, cancelled)
+            }
+            if alive1 {
+                if global_budget > 0 && total_ticks.* >= global_budget {
+                    break
+                }
+                total_ticks.* += 1
+                let cur1 = replace(s1, Option.None())
+                let (next1, out1) = step_slot(cur1, h1~, per_job_budget)
+                s1 = next1
+                alive1 = apply_outcome(out1, h1^, sinks, completed, cancelled)
             }
         }
+        let rem0 = replace(s0, Option.None())
+        let rem1 = replace(s1, Option.None())
+        cancel_slot_if_alive(rem0, h0~, sinks, cancelled)
+        cancel_slot_if_alive(rem1, h1~, sinks, cancelled)
+        0
     }
+    push_handle(handles, h0)!
+    push_handle(handles, h1)!
+    return ()
 }
 
 fn run_wave3(
@@ -317,166 +288,140 @@ fn run_wave3(
     let sp0 = specs.at(i0).*
     let sp1 = specs.at(i1).*
     let sp2 = specs.at(i2).*
-    match task_create(jobs.cooperative_worker, sp0.id, sp0.steps, sp0.weight) {
-        .err(_) => { return jobs.SchedulerError.TaskSpawn },
-        .ok(raw0) => {
-            var t0 = give raw0
-            match task_create(jobs.cooperative_worker, sp1.id, sp1.steps, sp1.weight) {
-                .err(_) => {
-                    close_and_destroy_task(give t0)
-                    return jobs.SchedulerError.TaskSpawn
-                },
-                .ok(raw1) => {
-                    var t1 = give raw1
-                    match task_create(jobs.cooperative_worker, sp2.id, sp2.steps, sp2.weight) {
-                        .err(_) => {
-                            close_and_destroy_task(give t1)
-                            close_and_destroy_task(give t0)
-                            return jobs.SchedulerError.TaskSpawn
-                        },
-                        .ok(raw2) => {
-                            var t2 = give raw2
-                            var h0 = jobs.JobHandle {
-                                state: jobs.JobPhase.Queued,
-                                id: sp0.id,
-                                steps: sp0.steps,
-                                weight: sp0.weight,
-                                ticks_used: 0,
-                                result: 0,
-                            }
-                            var h1 = jobs.JobHandle {
-                                state: jobs.JobPhase.Queued,
-                                id: sp1.id,
-                                steps: sp1.steps,
-                                weight: sp1.weight,
-                                ticks_used: 0,
-                                result: 0,
-                            }
-                            var h2 = jobs.JobHandle {
-                                state: jobs.JobPhase.Queued,
-                                id: sp2.id,
-                                steps: sp2.steps,
-                                weight: sp2.weight,
-                                ticks_used: 0,
-                                result: 0,
-                            }
-                            jobs.mark_job_running(h0~)
-                            jobs.mark_job_running(h1~)
-                            jobs.mark_job_running(h2~)
-                            var alive0 = true
-                            var alive1 = true
-                            var alive2 = true
-                            while alive0 || alive1 || alive2 {
-                                if global_budget > 0 && total_ticks.* >= global_budget {
-                                    break
-                                }
-                                total_ticks.* += 1
-                                if alive0 {
-                                    alive0 = dispatch_slot_step(
-                                        t0~,
-                                        h0~,
-                                        sinks,
-                                        per_job_budget,
-                                        completed,
-                                        cancelled,
-                                    )
-                                }
-                                if alive1 {
-                                    alive1 = dispatch_slot_step(
-                                        t1~,
-                                        h1~,
-                                        sinks,
-                                        per_job_budget,
-                                        completed,
-                                        cancelled,
-                                    )
-                                }
-                                if alive2 {
-                                    alive2 = dispatch_slot_step(
-                                        t2~,
-                                        h2~,
-                                        sinks,
-                                        per_job_budget,
-                                        completed,
-                                        cancelled,
-                                    )
-                                }
-                            }
-                            cancel_if_running(h0~, sinks, cancelled)
-                            cancel_if_running(h1~, sinks, cancelled)
-                            cancel_if_running(h2~, sinks, cancelled)
-                            close_and_destroy_task(give t2)
-                            close_and_destroy_task(give t1)
-                            close_and_destroy_task(give t0)
-                            push_handle(handles, h0)!
-                            push_handle(handles, h1)!
-                            push_handle(handles, h2)!
-                            return ()
-                        }
-                    }
+    let pin = Cell.new(0)
+    var h0 = jobs.JobHandle {
+        state: jobs.JobPhase.Queued,
+        id: sp0.id,
+        steps: sp0.steps,
+        weight: sp0.weight,
+        ticks_used: 0,
+        result: 0,
+    }
+    var h1 = jobs.JobHandle {
+        state: jobs.JobPhase.Queued,
+        id: sp1.id,
+        steps: sp1.steps,
+        weight: sp1.weight,
+        ticks_used: 0,
+        result: 0,
+    }
+    var h2 = jobs.JobHandle {
+        state: jobs.JobPhase.Queued,
+        id: sp2.id,
+        steps: sp2.steps,
+        weight: sp2.weight,
+        ticks_used: 0,
+        result: 0,
+    }
+    jobs.mark_job_running(h0~)
+    jobs.mark_job_running(h1~)
+    jobs.mark_job_running(h2~)
+    let _ = w: {
+        var s0: Option<Task<@w, i32>> = Option.Some(go@w {
+            let _ = pin.get()
+            return jobs.cooperative_worker(sp0.id, sp0.steps, sp0.weight)
+        })
+        var s1: Option<Task<@w, i32>> = Option.Some(go@w {
+            let _ = pin.get()
+            return jobs.cooperative_worker(sp1.id, sp1.steps, sp1.weight)
+        })
+        var s2: Option<Task<@w, i32>> = Option.Some(go@w {
+            let _ = pin.get()
+            return jobs.cooperative_worker(sp2.id, sp2.steps, sp2.weight)
+        })
+        var alive0 = true
+        var alive1 = true
+        var alive2 = true
+        while alive0 || alive1 || alive2 {
+            if alive0 {
+                if global_budget > 0 && total_ticks.* >= global_budget {
+                    break
                 }
+                total_ticks.* += 1
+                let cur0 = replace(s0, Option.None())
+                let (next0, out0) = step_slot(cur0, h0~, per_job_budget)
+                s0 = next0
+                alive0 = apply_outcome(out0, h0^, sinks, completed, cancelled)
+            }
+            if alive1 {
+                if global_budget > 0 && total_ticks.* >= global_budget {
+                    break
+                }
+                total_ticks.* += 1
+                let cur1 = replace(s1, Option.None())
+                let (next1, out1) = step_slot(cur1, h1~, per_job_budget)
+                s1 = next1
+                alive1 = apply_outcome(out1, h1^, sinks, completed, cancelled)
+            }
+            if alive2 {
+                if global_budget > 0 && total_ticks.* >= global_budget {
+                    break
+                }
+                total_ticks.* += 1
+                let cur2 = replace(s2, Option.None())
+                let (next2, out2) = step_slot(cur2, h2~, per_job_budget)
+                s2 = next2
+                alive2 = apply_outcome(out2, h2^, sinks, completed, cancelled)
             }
         }
+        let rem0 = replace(s0, Option.None())
+        let rem1 = replace(s1, Option.None())
+        let rem2 = replace(s2, Option.None())
+        cancel_slot_if_alive(rem0, h0~, sinks, cancelled)
+        cancel_slot_if_alive(rem1, h1~, sinks, cancelled)
+        cancel_slot_if_alive(rem2, h2~, sinks, cancelled)
+        0
     }
+    push_handle(handles, h0)!
+    push_handle(handles, h1)!
+    push_handle(handles, h2)!
+    return ()
 }
 
-fn print_i32(v: i32) {
+fn write_i32(v: i32) {
     let dec = int.format_i32(v)
     let _ = io.print(dec.bytes[0..dec.len])
 }
 
 fn print_job_summary(h: jobs.JobHandle^) {
+    let _ = io.print("JOB ")
+    write_i32(h.id)
     match h.state {
         jobs.JobPhase.Completed() => {
-            let _ = io.print("JOB ")
-            print_i32(h.id)
             let _ = io.print(" COMPLETED value=")
-            print_i32(h.result)
+            write_i32(h.result)
             let _ = io.print(" ticks=")
-            print_i32(h.ticks_used)
+            write_i32(h.ticks_used)
             let _ = io.print("\n")
         },
         jobs.JobPhase.Cancelled() => {
-            let _ = io.print("JOB ")
-            print_i32(h.id)
             let _ = io.print(" CANCELLED ticks=")
-            print_i32(h.ticks_used)
+            write_i32(h.ticks_used)
             let _ = io.print("\n")
         },
         jobs.JobPhase.Queued() => {
-            let _ = io.print("JOB ")
-            print_i32(h.id)
             let _ = io.print(" QUEUED\n")
         },
         jobs.JobPhase.Running() => {
-            let _ = io.print("JOB ")
-            print_i32(h.id)
             let _ = io.print(" RUNNING\n")
         }
     }
 }
 
-// Runs all `specs` in bounded-concurrency waves of up to 3 round-robin tasks.
-// Each job may run at most `per_job_budget` ticks (0 = unlimited), and the
-// whole schedule runs at most `global_budget` scheduler rounds (0 = unlimited).
 pub fn run_schedule(
     specs: Vec<jobs.JobSpec>^,
     per_job_budget: i32,
     global_budget: i32,
     verbose: bool,
 ) -> ScheduleReport!jobs.SchedulerError {
-    let total = specs.len()
-    var handles: Vec<jobs.JobHandle> = Vec.new()
-    if !handles.reserve(total) {
-        return jobs.SchedulerError.Allocation
-    }
-
     var sinks = jobs.build_default_sinks()!
+    var handles: Vec<jobs.JobHandle> = Vec.new()
+    var total_ticks = 0
     var completed = 0
     var cancelled = 0
-    var total_ticks = 0
-    var cursor: i64 = 0
 
+    let total = specs.len()
+    var cursor: i64 = 0
     while cursor < total {
         if global_budget > 0 && total_ticks >= global_budget {
             let sp = specs.at(cursor).*
@@ -563,30 +508,22 @@ pub fn run_schedule(
     }
 }
 
-// Stress-tests repeated spawn -> partial poll -> cancel -> close -> destroy cycles
+// Stress-tests repeated spawn -> partial poll -> cancel -> quiescence cycles
 // to verify deterministic teardown and zero leaked task frames or buffers.
 pub fn run_cancel_stress(rounds: i32) -> i32!jobs.SchedulerError {
     var cancelled = 0
     var r = 0
+    let pin = Cell.new(0)
     while r < rounds {
-        match task_create(jobs.cooperative_worker, r + 1, 20, 3) {
-            .err(_) => { return jobs.SchedulerError.TaskSpawn },
-            .ok(task) => {
-                var t = give task
-                // Poll once so the task actually allocates its scratch buffer and suspends mid-loop.
-                match task_poll(t~) {
-                    .err(_) => {},
-                    .ok(p) => {
-                        match p {
-                            std.task.Poll.Pending() => {},
-                            std.task.Poll.Ready(_) => {}
-                        }
-                    }
-                }
-                close_and_destroy_task(give t)
-                cancelled += 1
-            }
+        let rid = r + 1
+        let t = go {
+            let _ = pin.get()
+            return jobs.cooperative_worker(rid, 20, 3)
         }
+        // Step once so the task allocates its scratch buffer and suspends mid-loop.
+        let _ = t.is_ready()
+        let _ = t.cancel()
+        cancelled += 1
         r += 1
     }
     return cancelled

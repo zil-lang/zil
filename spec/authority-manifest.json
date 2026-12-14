@@ -11,6 +11,7 @@
       "spec/attributes.json",
       "spec/diagnostics.json",
       "spec/affine-mutex.md",
+      "spec/async.md",
       "spec/closure-receiver-borrows.md",
       "spec/dyn-implementation-witnesses.md",
       "spec/error-union-construction.md",
@@ -26,8 +27,6 @@
       "spec/shared-dyn-dispatch.md",
       "spec/store-growth.md",
       "spec/syntax.md",
-      "spec/task-owned-aggregates.md",
-      "spec/threaded-foreign-registration.md",
       "spec/trait-method-lending.md"
     ],
     "compiler_contracts": [

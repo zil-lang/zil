@@ -3,25 +3,26 @@
   "manifest": "spec/authority-manifest.json",
   "algorithm": "sha256 of sorted path + NUL + sha256 + LF entries",
   "tier_hashes": {
-    "language_spec": "c68ead1922e5f705b61b6c4894f8e3a93e3f339da328c9e61e5bdde3dc67a875",
-    "compiler_contracts": "867427afedfe3dbdc6f9598d1fb67612c24d373a2bde743fe6c6933e37711101",
+    "language_spec": "f1c96f2eb7b587934cc29fff950b8ee02276558e73be4ffd364baadec03a9b86",
+    "compiler_contracts": "e145af3c26e35aa7df79d4783437bbde0185ae7c83aaf4af9870eeabf42dafc2",
     "validation_contracts": "854f3e77804d0dc997ab166dc6e904d55e9ba1a79320a93267c3492955e713d2"
   },
   "files": {
-    "_zil_design.md": "4ccebb83ca3e15ebe7b10222fcc6da81b6b5664c72b650e52e5c980cf93e93c4",
+    "_zil_design.md": "f32f0078f8965729de074dde3b5083acd642c2e025ab78e94d497d77b8f4aa06",
     "docs/architecture/compiler.md": "7f5e0d9fa94d545c9029d5405c5ff94a9824d204fe5624c2745a2f0d475f5de8",
     "policy/dependencies.json": "6efd6b0e7a3480950b195fafc14794ef9286885acfeae756afde07d184962dc4",
-    "spec/README.md": "38b9f6154c6df57bdeaf2beb6bcefbd4b4e0dc667542bf3f026fb4d325f4059f",
+    "spec/README.md": "12616f4b4f1e5720dd603827e7349d85e41b094f66e4a5e4bbed6c783308be06",
     "spec/affine-mutex.md": "b1b58791ed113881a3d7c927b8360e1dcb662eec34527260e074e71106c5edee",
     "spec/analysis-inventory-sharing.md": "ad84b40465356ec3af07fe916120066b9185da4f61efbf8fee5bfa7318a62921",
+    "spec/async.md": "0a0154e336c02181c203618e555876e6986c2cf5e60677f7e4758a8b66f40524",
     "spec/attributes.json": "6c44e6decee8fead4c9542e38e7b40057b23d27a142c38458eef8854738121fa",
-    "spec/authority-manifest.json": "7c2db7e3144aae48e9d66441e54d67f5e8ef7772caa2f9c919f285d0da1af741",
+    "spec/authority-manifest.json": "08de7fa0735b5689bf179c93ac04ce2adacedc738c2cdd27a4d6dcd4d0da231c",
     "spec/closure-receiver-borrows.md": "583ca65100b6b355ca6c3554293fbe7d5b8b0574d5455c6829a9967cbc8483dd",
     "spec/diagnostics.json": "f4dd54d228ee87375c12168bee728d2b2f99bb3bc1170ae875dea97cec94d9ae",
     "spec/dyn-implementation-witnesses.md": "428331d97f4584faa561b1a2884fb9a97ee2326ff61d8d96b9796985b2dd3d33",
     "spec/error-union-construction.md": "b3a27bdb2395673eaf622b141a6c1c885c5d57ea8556efbceee1224762ac1174",
     "spec/grammar.ebnf": "0aec33e460fe141e078860faafa0920f926fbf8dce66d3848dcdecf795f8a519",
-    "spec/interfaces.json": "378079a4d9b7714753d99961120481296e96d6802a75c0f6b9c0c77515070eff",
+    "spec/interfaces.json": "1316e9195ea192fefc0d0cf2fdda2d9d1693ffce5696f83220b4b58510a91986",
     "spec/mutable-stored-holder.md": "ee4ce5a9523fffdd56463dd66cd96dce0c64c5179e8d0b431ef0fe33392d8f2c",
     "spec/ordinary-store-ownership.md": "7b905c5dc4b1e3432dd38a1eb1732bf3cdf1d5fbf69204dac1e19b3888534891",
     "spec/ordinary-values-and-cleanup.md": "38c1967ea80ba6b6624e1d146147e1845041db6f216c2a6bd376f78c3d9c4a2c",
@@ -36,10 +37,8 @@
     "spec/source-lowering.md": "f8bfa8f608d881db5f17a3c3e1e4d5881643acca3f248e8f24a9f1495a8cfcfb",
     "spec/store-growth.md": "c756a6ea3a70a4be90d2611053703d129e2393c2cbd64ce3cd685ee6316c7d05",
     "spec/syntax.md": "b49dda4bfd5106e8e1b22cfbe0ae24780303eb7c626b9d5d37eb80f8f90d2239",
-    "spec/task-owned-aggregates.md": "5ef8c3c3cbeeab1b8549877a1fc83cf3343b55809c779ade3f8e411306990468",
-    "spec/threaded-foreign-registration.md": "79b320af682968b03d1c803d643f92fd1a11b6260eb80ba540c77cb12c61f8c8",
     "spec/trait-method-lending.md": "4d2fa0f9e57e8fbe89df84de8eb0e3ae06fcd8a59c7f36f120d32b8bd28dce55",
     "validation/product-gates.json": "e9829d6efca138bfdb17152b252047929b72c64fa2e26186217dea1f00d33311"
   },
-  "normative_hash": "26461c339a27f1fc400204ec876113c03662811e12d576238d5b26a30619a853"
+  "normative_hash": "1f653826f669bf97cdf1eff669a55b964c15a700f0cdc32208af53f5bc546961"
 }

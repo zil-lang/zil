@@ -1238,21 +1238,6 @@ impl<'a> Kernel<'a> {
                             reason: "merge lane does not belong to target parent scope",
                         })));
                     }
-                } else if matches!(op, I::ThreadScope) {
-                    // Cross-thread `Send`/`Share` verification (`§9, §12 L533, L534`).
-                    let cx = self.body.cx(self.tys);
-                    for idx in [0usize, 1usize] {
-                        if let Some(Operand::Copy(p) | Operand::Move(p)) = args.get(idx)
-                            && let Ok(pt) = type_place(p, &cx)
-                            && !self.tys.is_send(pt.ty())
-                        {
-                            return Err(fail(ViolationKind::Constraint(
-                                ConstraintError::Operator {
-                                    reason: "value transferred across thread_scope must implement Send",
-                                },
-                            )));
-                        }
-                    }
                 } else if matches!(op, I::PoolGet { .. } | I::PoolRemove)
                     && let (Some(pid), Some(kid)) = (call_arg0_scope, call_arg1_scope)
                     && pid != kid
@@ -2473,12 +2458,7 @@ fn intrinsic_rule(op: zil_ir::body::IntrinsicOp) -> Result<(), &'static str> {
         | I::VecTruncate
         | I::VecBorrow { .. }
         | I::VecSlice { .. }
-        | I::ThreadScope
         | I::ScopedCallback
-        | I::TaskStart
-        | I::TaskCreate
-        | I::TaskValid
-        | I::TaskYield
         | I::YieldNow
         | I::TaskScopeNew
         | I::TaskScopeWait
@@ -2488,18 +2468,8 @@ fn intrinsic_rule(op: zil_ir::body::IntrinsicOp) -> Result<(), &'static str> {
         | I::TaskCancel
         | I::SelectRace
         | I::AsyncIsCancelled
-        | I::TaskPoll
-        | I::TaskRequestCancel
-        | I::TaskPollClose
-        | I::TaskFinishDestroy
-        | I::RegistrationStart
-        | I::RegistrationValid
-        | I::RegistrationClose
-        | I::AsyncRegistrationStart
-        | I::AsyncRegistrationValid
-        | I::AsyncRegistrationRequestClose
-        | I::AsyncRegistrationPollClose
-        | I::AsyncRegistrationFinishDestroy => Ok(()),
+        | I::TaskIsReady
+        | I::AsyncBlocking => Ok(()),
     }
 }
 

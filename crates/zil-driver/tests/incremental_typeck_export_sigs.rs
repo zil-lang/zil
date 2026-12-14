@@ -595,13 +595,13 @@ fn main() -> i32 {
     );
     assert_eq!(rep1.verification_runs, 1);
 
-    // Add `task_yield()` inside leaf's PRIVATE helper WITHOUT touching leaf.pub api's signature or body!
+    // Add `yield_now()` inside leaf's PRIVATE helper WITHOUT touching leaf.pub api's signature or body!
     // Both `mid` and `main` MUST invalidate and `main`'s `defer { mid.call_api(5) }` MUST be rejected!
     fs::write(
         dir.join("leaf.zil"),
         r#"
 fn priv_helper(x: i64) -> i64 {
-    task_yield()
+    yield_now()
     return x + 1
 }
 pub fn api(x: i64) -> i64 {
@@ -609,7 +609,7 @@ pub fn api(x: i64) -> i64 {
 }
 "#,
     )
-    .expect("edit leaf.zil private helper with task_yield");
+    .expect("edit leaf.zil private helper with yield_now");
 
     // Test both resident session AND fresh CLI session reading disk baseline!
     let rep_res = session.compile_path(&main_path, &opts);

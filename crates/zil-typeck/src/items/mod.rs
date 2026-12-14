@@ -35,8 +35,11 @@ pub struct LocalScopeBinding {
 /// backing `OpaqueKind::ScopeArena(addr)` slot storage.
 pub const SCOPE_ARENA_FIELD_NAME: &str = "__scope_arena";
 
+/// Prelude `AdtRef` for `enum MutexCreateError { Allocation }`.
+pub const MUTEX_CREATE_ERROR_ADT: AdtRef = AdtRef(2);
+
 /// Prelude `AdtRef` for `struct AllocError<T> { pub value: T }`.
-pub const ALLOC_ERROR_ADT: AdtRef = AdtRef(9);
+pub const ALLOC_ERROR_ADT: AdtRef = AdtRef(4);
 
 pub fn ast_scope_addr_to_ir(addr: ast::ScopeAddr) -> ScopeAddr {
     match addr {
@@ -488,9 +491,6 @@ impl<'a> Items<'a> {
                 | OpaqueKind::OwnedStore(_)
                 | OpaqueKind::Mutex(_)
                 | OpaqueKind::MutexGuard(_)
-                | OpaqueKind::Task { .. }
-                | OpaqueKind::Registration(_)
-                | OpaqueKind::AsyncRegistration(_)
                 | OpaqueKind::SyncCell(_)
                 | OpaqueKind::ScopeArena(_)
                 | OpaqueKind::Pool(_)
@@ -611,11 +611,8 @@ impl<'a> Items<'a> {
                 | OpaqueKind::SyncCell(_)
                 | OpaqueKind::ScopeArena(_)
                 | OpaqueKind::PoolKey(_)
-                | OpaqueKind::Task { .. }
                 | OpaqueKind::AsyncTaskScope(_)
-                | OpaqueKind::AsyncTask { .. }
-                | OpaqueKind::Registration(_)
-                | OpaqueKind::AsyncRegistration(_),
+                | OpaqueKind::AsyncTask { .. },
             ) => false,
         }
     }
@@ -686,7 +683,11 @@ impl<'a> Items<'a> {
                 | OpaqueKind::Mutex(e)
                 | OpaqueKind::AsyncTask { result: e, .. },
             ) => self.is_send_depth(e, env_generics, types, depth + 1),
-            TyData::Opaque(OpaqueKind::MutexGuard(_) | OpaqueKind::AsyncTaskScope(_)) => false,
+            TyData::Opaque(
+                OpaqueKind::MutexGuard(_)
+                | OpaqueKind::AsyncTaskScope(_)
+                | OpaqueKind::ForeignHandle,
+            ) => false,
             TyData::Param(i) => env_generics.get(i as usize).is_some_and(|g| g.send),
             TyData::Unit
             | TyData::Type
@@ -707,15 +708,11 @@ impl<'a> Items<'a> {
             | TyData::Error
             | TyData::Opaque(
                 OpaqueKind::ByteBuffer
-                | OpaqueKind::ForeignHandle
                 | OpaqueKind::CVoid
                 | OpaqueKind::ForeignCallback { .. }
                 | OpaqueKind::SyncCell(_)
                 | OpaqueKind::ScopeArena(_)
-                | OpaqueKind::PoolKey(_)
-                | OpaqueKind::Task { .. }
-                | OpaqueKind::Registration(_)
-                | OpaqueKind::AsyncRegistration(_),
+                | OpaqueKind::PoolKey(_),
             ) => true,
         }
     }
@@ -747,14 +744,16 @@ impl<'a> Items<'a> {
             TyData::Opaque(
                 OpaqueKind::MutexGuard(_)
                 | OpaqueKind::AsyncTaskScope(_)
-                | OpaqueKind::AsyncTask { .. },
+                | OpaqueKind::AsyncTask { .. }
+                | OpaqueKind::ForeignHandle,
             ) => false,
             TyData::Ref { pointee, .. } | TyData::ScopePtr { pointee, .. } => {
                 self.is_share_depth(pointee, env_generics, types, depth + 1)
             }
             TyData::Adt { adt, args, .. } => {
                 let decl = self.adt(adt);
-                if decl.not_share {
+                if decl.not_share || (decl.not_send && self.is_copy_in_env(ty, env_generics, types))
+                {
                     return false;
                 }
                 let fields: Vec<Ty> = decl
@@ -799,15 +798,11 @@ impl<'a> Items<'a> {
             | TyData::Error
             | TyData::Opaque(
                 OpaqueKind::ByteBuffer
-                | OpaqueKind::ForeignHandle
                 | OpaqueKind::CVoid
                 | OpaqueKind::ForeignCallback { .. }
                 | OpaqueKind::SyncCell(_)
                 | OpaqueKind::ScopeArena(_)
-                | OpaqueKind::PoolKey(_)
-                | OpaqueKind::Task { .. }
-                | OpaqueKind::Registration(_)
-                | OpaqueKind::AsyncRegistration(_),
+                | OpaqueKind::PoolKey(_),
             ) => true,
         }
     }
@@ -1337,20 +1332,6 @@ impl<'a> Items<'a> {
                 let elem = self.normalize_ty_depth(elem, env_generics, types, depth + 1);
                 types.intern(TyData::Opaque(OpaqueKind::Cell(elem)))
             }
-            TyData::Opaque(OpaqueKind::Task { result, context }) => {
-                let result = self.normalize_ty_depth(result, env_generics, types, depth + 1);
-                let context =
-                    context.map(|c| self.normalize_ty_depth(c, env_generics, types, depth + 1));
-                types.intern(TyData::Opaque(OpaqueKind::Task { result, context }))
-            }
-            TyData::Opaque(OpaqueKind::Registration(elem)) => {
-                let elem = self.normalize_ty_depth(elem, env_generics, types, depth + 1);
-                types.intern(TyData::Opaque(OpaqueKind::Registration(elem)))
-            }
-            TyData::Opaque(OpaqueKind::AsyncRegistration(elem)) => {
-                let elem = self.normalize_ty_depth(elem, env_generics, types, depth + 1);
-                types.intern(TyData::Opaque(OpaqueKind::AsyncRegistration(elem)))
-            }
             TyData::Opaque(OpaqueKind::ForeignCallback { params, result }) => {
                 let params = params
                     .into_iter()
@@ -1575,16 +1556,6 @@ fn lookup_item_in(
             scope.names.get(name).copied()
         }
         parts if parts.len() >= 3 => {
-            if parts.len() == 3 && parts[0] == "std" && parts[1] == "task" {
-                match parts[2].as_str() {
-                    "Poll" => return Some(ItemRef::Adt(AdtRef(2))),
-                    "TaskCreateError" => return Some(ItemRef::Adt(AdtRef(3))),
-                    "TaskPollError" | "TaskPollState" => return Some(ItemRef::Adt(AdtRef(4))),
-                    "TaskCreateOwnedFailure" => return Some(ItemRef::Adt(AdtRef(6))),
-                    "TaskThreadScopeResult" => return Some(ItemRef::Adt(AdtRef(7))),
-                    _ => {}
-                }
-            }
             let mod_path = parts[..parts.len() - 1].join(".");
             let name = parts.last()?;
             let target = *mod_by_path.get(&mod_path)?;
@@ -1670,8 +1641,9 @@ pub fn collect_program<'a>(
     // Built-in prelude ADTs:
     //   AdtRef(0): `enum Option<T> { None, Some(T) }`
     //   AdtRef(1): `enum DynCreateError { Allocation }`
-    //   ...
-    //   AdtRef(9): `struct AllocError<T> { pub value: T }`
+    //   AdtRef(2): `enum MutexCreateError { Allocation }`
+    //   AdtRef(3): `enum MemoryOrder { Relaxed, Acquire, Release, AcqRel, SeqCst }`
+    //   AdtRef(4): `struct AllocError<T> { pub value: T }`
     let option_adt = AdtRef(0);
     items.adt_kinds.push(AdtKind::Enum);
     let option_t = types.intern(TyData::Param(0));
@@ -1731,100 +1703,7 @@ pub fn collect_program<'a>(
         implicit_scope_param: false,
         min_align: None,
     });
-    let poll_adt = AdtRef(2);
-    items.adt_kinds.push(AdtKind::Enum);
-    items.adts.push(AdtDecl {
-        name: "Poll".to_string(),
-        kind: AdtKind::Enum,
-        generics: vec!["T".to_string()],
-        maybe_linear_params: vec![false],
-        region_params: 0,
-        variants: vec![
-            VariantDecl {
-                name: "Pending".to_string(),
-                shape: VariantShape::Unit,
-                fields: Vec::new(),
-            },
-            VariantDecl {
-                name: "Ready".to_string(),
-                shape: VariantShape::Tuple,
-                fields: vec![FieldDecl {
-                    name: "0".to_string(),
-                    ty: option_t,
-                    default: None,
-                    public: true,
-                }],
-            },
-        ],
-        module: ModIdx(0),
-        methods: Vec::new(),
-        user_drop: false,
-        is_linear: false,
-        not_send: false,
-        not_share: false,
-        scope_addr: None,
-        implicit_scope_param: false,
-        min_align: None,
-    });
-    let task_create_error_adt = AdtRef(3);
-    items.adt_kinds.push(AdtKind::Enum);
-    items.adts.push(AdtDecl {
-        name: "TaskCreateError".to_string(),
-        kind: AdtKind::Enum,
-        generics: Vec::new(),
-        maybe_linear_params: Vec::new(),
-        region_params: 0,
-        variants: vec![VariantDecl {
-            name: "Allocation".to_string(),
-            shape: VariantShape::Unit,
-            fields: Vec::new(),
-        }],
-        module: ModIdx(0),
-        methods: Vec::new(),
-        user_drop: false,
-        is_linear: false,
-        not_send: false,
-        not_share: false,
-        scope_addr: None,
-        implicit_scope_param: false,
-        min_align: None,
-    });
-    let task_poll_error_adt = AdtRef(4);
-    items.adt_kinds.push(AdtKind::Enum);
-    items.adts.push(AdtDecl {
-        name: "TaskPollState".to_string(),
-        kind: AdtKind::Enum,
-        generics: Vec::new(),
-        maybe_linear_params: Vec::new(),
-        region_params: 0,
-        variants: vec![
-            VariantDecl {
-                name: "Cancelled".to_string(),
-                shape: VariantShape::Unit,
-                fields: Vec::new(),
-            },
-            VariantDecl {
-                name: "Complete".to_string(),
-                shape: VariantShape::Unit,
-                fields: Vec::new(),
-            },
-            VariantDecl {
-                name: "Invalid".to_string(),
-                shape: VariantShape::Unit,
-                fields: Vec::new(),
-            },
-        ],
-        module: ModIdx(0),
-        methods: Vec::new(),
-        user_drop: false,
-        is_linear: false,
-        not_send: false,
-        not_share: false,
-        scope_addr: None,
-        implicit_scope_param: false,
-        min_align: None,
-    });
-    let mutex_create_error_adt = AdtRef(5);
+    let mutex_create_error_adt = MUTEX_CREATE_ERROR_ADT;
     items.adt_kinds.push(AdtKind::Enum);
     items.adts.push(AdtDecl {
         name: "MutexCreateError".to_string(),
@@ -1847,94 +1726,7 @@ pub fn collect_program<'a>(
         implicit_scope_param: false,
         min_align: None,
     });
-    let task_create_error_ty = types.intern_adt(task_create_error_adt, Vec::new(), Vec::new());
-    let task_create_owned_failure_adt = AdtRef(6);
-    items.adt_kinds.push(AdtKind::Package);
-    items.adts.push(AdtDecl {
-        name: "TaskCreateOwnedFailure".to_string(),
-        kind: AdtKind::Package,
-        generics: vec!["Inputs".to_string()],
-        maybe_linear_params: vec![false],
-        region_params: 0,
-        variants: vec![VariantDecl {
-            name: "TaskCreateOwnedFailure".to_string(),
-            shape: VariantShape::Record,
-            fields: vec![
-                FieldDecl {
-                    name: "reason".to_string(),
-                    ty: task_create_error_ty,
-                    default: None,
-                    public: true,
-                },
-                FieldDecl {
-                    name: "inputs".to_string(),
-                    ty: option_t,
-                    default: None,
-                    public: true,
-                },
-            ],
-        }],
-        module: ModIdx(0),
-        methods: Vec::new(),
-        user_drop: false,
-        is_linear: false,
-        not_send: false,
-        not_share: false,
-        scope_addr: None,
-        implicit_scope_param: false,
-        min_align: None,
-    });
-    let ts_r1 = types.intern(TyData::Param(1));
-    let ts_r2 = types.intern(TyData::Param(2));
-    let task_thread_scope_result_adt = AdtRef(7);
-    items.adt_kinds.push(AdtKind::Enum);
-    items.adts.push(AdtDecl {
-        name: "TaskThreadScopeResult".to_string(),
-        kind: AdtKind::Enum,
-        generics: vec!["T".to_string(), "R1".to_string(), "R2".to_string()],
-        maybe_linear_params: vec![false, false, false],
-        region_params: 0,
-        variants: vec![
-            VariantDecl {
-                name: "Failed".to_string(),
-                shape: VariantShape::Tuple,
-                fields: vec![FieldDecl {
-                    name: "0".to_string(),
-                    ty: option_t,
-                    default: None,
-                    public: true,
-                }],
-            },
-            VariantDecl {
-                name: "Completed".to_string(),
-                shape: VariantShape::Tuple,
-                fields: vec![
-                    FieldDecl {
-                        name: "0".to_string(),
-                        ty: ts_r1,
-                        default: None,
-                        public: true,
-                    },
-                    FieldDecl {
-                        name: "1".to_string(),
-                        ty: ts_r2,
-                        default: None,
-                        public: true,
-                    },
-                ],
-            },
-        ],
-        module: ModIdx(0),
-        methods: Vec::new(),
-        user_drop: false,
-        is_linear: false,
-        not_send: false,
-        not_share: false,
-        scope_addr: None,
-        implicit_scope_param: false,
-        min_align: None,
-    });
-    let memory_order_adt = AdtRef(8);
+    let memory_order_adt = AdtRef(3);
     items.adt_kinds.push(AdtKind::Enum);
     items.adts.push(AdtDecl {
         name: "MemoryOrder".to_string(),
@@ -2166,32 +1958,8 @@ pub fn collect_program<'a>(
             .or_insert(ItemRef::Adt(dyn_create_error_adt));
         items.modules[m_i]
             .names
-            .entry("Poll".to_string())
-            .or_insert(ItemRef::Adt(poll_adt));
-        items.modules[m_i]
-            .names
-            .entry("TaskCreateError".to_string())
-            .or_insert(ItemRef::Adt(task_create_error_adt));
-        items.modules[m_i]
-            .names
-            .entry("TaskPollError".to_string())
-            .or_insert(ItemRef::Adt(task_poll_error_adt));
-        items.modules[m_i]
-            .names
-            .entry("TaskPollState".to_string())
-            .or_insert(ItemRef::Adt(task_poll_error_adt));
-        items.modules[m_i]
-            .names
             .entry("MutexCreateError".to_string())
             .or_insert(ItemRef::Adt(mutex_create_error_adt));
-        items.modules[m_i]
-            .names
-            .entry("TaskCreateOwnedFailure".to_string())
-            .or_insert(ItemRef::Adt(task_create_owned_failure_adt));
-        items.modules[m_i]
-            .names
-            .entry("TaskThreadScopeResult".to_string())
-            .or_insert(ItemRef::Adt(task_thread_scope_result_adt));
         items.modules[m_i]
             .names
             .entry("MemoryOrder".to_string())

@@ -243,7 +243,7 @@ fn worker(m: Mutex<i32>) -> i32 {
 }
 
 fn task_body(x: i32) -> i32 {
-    task_yield()
+    yield_now()
     return x + 1
 }
 
@@ -251,45 +251,21 @@ fn main() -> i32 {
     var acc: i32 = 0
     match mutex_create(4) {
         .ok(m) => {
-            let (ok, r1, r2) = thread_scope(worker, m, () -> i32 => 5)
-            if ok {
-                acc = r1 + r2
-            }
+            let r1 = blocking(() => worker(m))
+            acc = r1 + 5
         }
         .err(_) => { acc = 0 }
     }
-    match task_create(task_body, acc) {
-        .ok(t) => {
-            var handle = give t
-            match task_poll(handle~) {
-                .ok(p) => {
-                    match p {
-                        Poll.Pending() => {}
-                        Poll.Ready(v) => { acc = v }
-                    }
-                }
-                .err(_) => {}
-            }
-            match task_poll(handle~) {
-                .ok(p) => {
-                    match p {
-                        Poll.Pending() => {}
-                        Poll.Ready(v) => { acc = v }
-                    }
-                }
-                .err(_) => {}
-            }
-        }
-        .err(_) => {}
-    }
+    let t = go task_body(acc)
+    acc = t.wait()
     return acc
 }
 "#;
     let target = TargetProfile::windows_x64_llvm();
     let verified = verify_body_program(&[("win64_concurrency.zil", concurrency_src)])
-        .expect("Win64 W3 concurrency/task source must pass independent zil-check");
+        .expect("Win64 stackless concurrency/task source must pass independent zil-check");
     let ir = emit_verified_body_for_target(&verified, true, &target.triple)
-        .expect("Win64 W3 concurrency/task IR emission must succeed");
+        .expect("Win64 stackless concurrency/task IR emission must succeed");
     assert!(ir.contains("target triple = \"x86_64-pc-windows-msvc\""));
     for expected in [
         "@InitializeSRWLock",
@@ -298,16 +274,10 @@ fn main() -> i32 {
         "@_beginthreadex",
         "@WaitForSingleObject",
         "@CloseHandle",
-        "@ConvertThreadToFiber",
-        "@CreateFiberEx",
-        "@SwitchToFiber",
-        "@DeleteFiber",
-        "@__zil_ensure_fiber",
-        "@__zil_current_fiber",
     ] {
         assert!(
             ir.contains(expected),
-            "Win64 W3 IR must contain Win32 concurrency/fiber symbol {expected}"
+            "Win64 IR must contain Win32 concurrency symbol {expected}"
         );
     }
     for forbidden in [
@@ -321,10 +291,14 @@ fn main() -> i32 {
         "@makecontext",
         "@swapcontext",
         "@mprotect",
+        "@ConvertThreadToFiber",
+        "@CreateFiberEx",
+        "@SwitchToFiber",
+        "@DeleteFiber",
     ] {
         assert!(
             !ir.contains(forbidden),
-            "Win64 W3 IR must not contain Linux POSIX symbol {forbidden}"
+            "Win64 IR must not contain POSIX or retired fiber symbol {forbidden}"
         );
     }
 }

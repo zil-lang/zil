@@ -6,10 +6,9 @@
 use std::fs;
 use std::path::PathBuf;
 use zil_base::{Phase, ResultCategory};
-use zil_driver::{
-    CodegenOptions, CompilationSession, CompileOptions, NativeBackend, Optimization,
-    QueryDisposition, Stage, compile_path,
-};
+#[cfg(feature = "llvm-api")]
+use zil_driver::{CodegenOptions, NativeBackend, Optimization};
+use zil_driver::{CompilationSession, CompileOptions, QueryDisposition, Stage, compile_path};
 
 fn make_temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("zil_p7_{name}_{}", std::process::id()));

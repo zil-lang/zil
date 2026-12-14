@@ -1544,11 +1544,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     OpaqueKind::OwnedStore(_) => matches!(single, Some("Store" | "Vec")),
                     OpaqueKind::Mutex(_) => single == Some("Mutex"),
                     OpaqueKind::MutexGuard(_) => single == Some("MutexGuard"),
-                    OpaqueKind::Task { .. } | OpaqueKind::AsyncTask { .. } => {
-                        single == Some("Task")
-                    }
-                    OpaqueKind::Registration(_) => single == Some("Registration"),
-                    OpaqueKind::AsyncRegistration(_) => single == Some("AsyncRegistration"),
+                    OpaqueKind::AsyncTask { .. } => single == Some("Task"),
                     OpaqueKind::ForeignHandle => single == Some("ForeignHandle"),
                     OpaqueKind::Pool(_) => single == Some("Pool"),
                     OpaqueKind::Vec(_) => single == Some("Vec"),
