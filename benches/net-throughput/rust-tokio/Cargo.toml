@@ -1,0 +1,14 @@
+[workspace]
+
+[package]
+name = "zil-net-tokio-bench"
+version = "0.9.0"
+edition = "2021"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
+
+[profile.release]
+opt-level = 2
+overflow-checks = true
+panic = "abort"
