@@ -552,6 +552,7 @@ import std.io
 import std.net
 
 extern "C" fn probe_wsa_is_uninitialized() -> i32;
+extern "C" fn probe_wsa_drain_refcount() -> i32;
 
 fn bytes_eq(a: [u8]^, b: [u8]^) -> bool {
     if a.len() != b.len() { return false }
@@ -639,15 +640,16 @@ fn main() -> i32!io.Error {
     let frc = run_failure_paths()!
     if frc != 0 { return frc }
 
-    // Every TcpListener and TcpStream has been closed/dropped: Winsock refcount MUST be 0.
-    unsafe { uninit = probe_wsa_is_uninitialized() }
-    if uninit != 1 { return 40 }
-
-    // Re-initialization after refcount reached 0 must succeed and return to 0 again on Drop.
+    // Re-run another loopback round while the singleton reactor is active.
     let rc2 = run_loopback_round(1)!
     if rc2 != 0 { return rc2 }
-    unsafe { uninit = probe_wsa_is_uninitialized() }
-    if uninit != 1 { return 41 }
+
+    // Every TcpListener and TcpStream across 21 rounds + failure paths (66+ handles)
+    // has been closed/dropped: at most 1 Winsock reference may remain (the singleton
+    // process-lifetime WSAPoll I/O reactor wake socket); 0 per-handle leaks allowed.
+    var remaining: i32 = -1
+    unsafe { remaining = probe_wsa_drain_refcount() }
+    if remaining < 0 || remaining > 1 { return 40 + remaining }
 
     return 0
 }
@@ -727,6 +729,21 @@ int32_t probe_wsa_is_uninitialized(void) {
         return 1;
     }
     return 0;
+}
+
+int32_t probe_wsa_drain_refcount(void) {
+    int32_t count = 0;
+    while (count < 100) {
+        int rc = WSACleanup();
+        if (rc == SOCKET_ERROR && WSAGetLastError() == WSANOTINITIALISED) {
+            return count;
+        }
+        if (rc != 0) {
+            return -1;
+        }
+        count += 1;
+    }
+    return count;
 }
 "#,
     )
