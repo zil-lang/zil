@@ -122,8 +122,9 @@ jobs:
           import json
           m = json.load(open("validation/inputs/fixed-projects/manifest.json", encoding="utf-8"))
           commits = set()
-          if isinstance(m.get("frozen_source_commit"), str):
-              commits.add(m["frozen_source_commit"])
+          fsc = m.get("frozen_source_commit")
+          if isinstance(fsc, str) and len(fsc) == 40:
+              commits.add(fsc)
           def walk(node):
               if isinstance(node, dict):
                   sc = node.get("source_commit")
