@@ -285,11 +285,20 @@ pub fn observed(expected: &Value, observation: Value, compile: &Value) -> Value 
                 "E-ASSIGN-IMMUTABLE",
                 "a place behind a shared address cannot be called as a mutable closure"
             ) | (
+                "E-ASSIGN-IMMUTABLE",
+                "a place behind a shared reference cannot be called as a mutable closure"
+            ) | (
                 "E-ADDRESS-PERMISSION",
                 "a shared address cannot grant exclusive access"
             ) | (
                 "E-ADDRESS-PERMISSION",
+                "a shared reference cannot grant exclusive access"
+            ) | (
+                "E-ADDRESS-PERMISSION",
                 "shared address cannot be reborrowed exclusively"
+            ) | (
+                "E-ADDRESS-PERMISSION",
+                "shared reference cannot be reborrowed exclusively"
             )
         ),
         Some("nominal-error") => {

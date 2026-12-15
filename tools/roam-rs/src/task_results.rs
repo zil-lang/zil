@@ -158,7 +158,6 @@ pub fn source(program: &Value, fault: bool) -> Result<String, String> {
     } else {
         ""
     };
-    let cap: i64 = if p.exit == Exit::AllocationError { 0 } else { 1 };
     let fault = i32::from(fault && p.premise == Premise::Complete);
     let prefix_arg = if p.complete_context { "7," } else { "" };
     let prefix_param = if p.complete_context { "prefix:i32," } else { "" };
@@ -179,6 +178,7 @@ pub fn source(program: &Value, fault: bool) -> Result<String, String> {
             r#"
     {prefix_use}
     let _p=pin.get()
+    if is_cancelled() {{ return {result} }}
     unsafe{{roam_task_emit(65)}}
     yield_now()
     unsafe{{roam_task_emit(66)}}
@@ -209,45 +209,46 @@ pub fn source(program: &Value, fault: bool) -> Result<String, String> {
         }
     };
 
-    let start_call = match p.exit {
-        Exit::CancelBeforeStart => format!("worker({prefix_arg}scratch_parent^,q^,pin^)"),
-        Exit::CancelAfterPending => format!("worker({prefix_arg}scratch_parent^,q^,entered^,hold^)"),
-        Exit::Ready | Exit::AllocationError => format!("worker({prefix_arg}scratch_parent^,q^)"),
+    let start_args = match p.exit {
+        Exit::CancelBeforeStart => format!("{prefix_arg}scratch_parent.*^,q.*^,pin^"),
+        Exit::CancelAfterPending => format!("{prefix_arg}scratch_parent.*^,q.*^,entered^,hold^"),
+        Exit::Ready | Exit::AllocationError => format!("{prefix_arg}scratch_parent.*^,q.*^"),
     };
 
-    let task_expr = wrap_task(&format!("res.start@s(() => {start_call})"));
+    let task_expr = wrap_task(&format!("go@s worker({start_args})"));
     let failed = released_inputs(31, 29, fault);
 
     let main_body = match p.exit {
-        Exit::Ready | Exit::AllocationError => format!(
+        Exit::Ready => format!(
             r#"
-    let grp=task.Group.new({cap}i64)
-    var got_ok=false
     var observed=0
     s:{{
-        match grp.try_reserve(() => {start_call}){{
-            Option.Some(res)=>{{
-                unsafe{{roam_task_mark(1)}}
-                let owner={task_expr}
-                {write}
-                let ptr_res=owner.wait()
-                observed=ptr_res.*
-                got_ok=true
-            }},
-            Option.None()=>{{
-                unsafe{{roam_task_mark(3)}}
-            }}
-        }}
+        unsafe{{roam_task_mark(1)}}
+        let owner={task_expr}
+        {write}
+        let ptr_res=owner.wait()
+        observed=ptr_res.*
     }}
-    if got_ok {{
-        unsafe{{roam_task_mark(2)}}
-        if grp.available() != 1i64 {{ return 94 }}
-        scratch_parent.*=10
-        let released=scratch_parent.*
-        q.*=43
-        let changed=q.*
-        let restored=p.*
-        return observed+released+changed+restored-96+{fault}
+    unsafe{{roam_task_mark(2)}}
+    scratch_parent.*=10
+    let released=scratch_parent.*
+    q.*=43
+    let changed=q.*
+    let restored=p.*
+    return observed+released+changed+restored-96+{fault}
+"#
+        ),
+        Exit::AllocationError => format!(
+            r#"
+    let grp: task.Group = task.Group.new(0i64)
+    match grp.try_reserve(worker){{
+        Option.Some(start)=>{{
+            let _t=start({start_args})
+            return 92
+        }},
+        Option.None()=>{{
+            unsafe{{roam_task_mark(3)}}
+        }}
     }}
     {failed}
 "#
@@ -256,20 +257,13 @@ pub fn source(program: &Value, fault: bool) -> Result<String, String> {
             let released = released_inputs(13, 17, fault);
             format!(
                 r#"
-    let grp=task.Group.new(1i64)
     let pin=Cell.new(0)
     s:{{
-        match grp.try_reserve(() => {start_call}){{
-            Option.Some(res)=>{{
-                unsafe{{roam_task_mark(1)}}
-                let owner={task_expr}
-                let _=owner.cancel()
-            }},
-            Option.None()=>{{ return 92 }}
-        }}
+        unsafe{{roam_task_mark(1)}}
+        let owner={task_expr}
+        let _=owner.cancel()
     }}
     unsafe{{roam_task_mark(2)}}
-    if grp.available() != 1i64 {{ return 94 }}
     {released}
 "#
             )
@@ -278,22 +272,15 @@ pub fn source(program: &Value, fault: bool) -> Result<String, String> {
             let released = released_inputs(13, 23, fault);
             format!(
                 r#"
-    let grp=task.Group.new(1i64)
     let entered=task.Signal.new()
     let hold=task.Signal.new()
     s:{{
-        match grp.try_reserve(() => {start_call}){{
-            Option.Some(res)=>{{
-                unsafe{{roam_task_mark(1)}}
-                let owner={task_expr}
-                entered.wait()
-                let _=owner.cancel()
-            }},
-            Option.None()=>{{ return 92 }}
-        }}
+        unsafe{{roam_task_mark(1)}}
+        let owner={task_expr}
+        entered.wait()
+        let _=owner.cancel()
     }}
     unsafe{{roam_task_mark(2)}}
-    if grp.available() != 1i64 {{ return 94 }}
     {released}
 "#
             )
