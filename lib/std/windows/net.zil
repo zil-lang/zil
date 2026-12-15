@@ -1,8 +1,12 @@
-// Windows x64 Winsock2 TCP networking (IPv4 TcpListener and TcpStream).
-// Each TcpStream and TcpListener owns at most one SOCKET handle (INVALID_SOCKET = -1)
-// AND its own paired WSAStartup(0x0202) initialization reference, deterministically
-// closing the socket via closesocket and releasing the Winsock reference via WSACleanup
-// on every success, explicit close, Drop, and error path.
+// Windows x64 non-blocking event-driven Winsock2 TCP & UDP networking
+// (`TcpListener`, `TcpStream`, `UdpSocket`).
+// Colorless async: all sockets are switched to non-blocking mode via
+// `ioctlsocket(FIONBIO, 1)` and park on the on-demand Winsock2 `WSAPoll`
+// reactor (`async_io_wait`) on `WSAEWOULDBLOCK`/`WSAEINPROGRESS`, supporting
+// `select` and `task.timeout_ms` cooperative cancellation.
+// Each handle owns its paired `WSAStartup(0x0202)` reference and
+// deterministically unregisters (`async_io_close`), closes (`closesocket`),
+// and releases Winsock (`WSACleanup`) on `close()`, `Drop`, or cancellation.
 import std.io
 
 struct SockAddrIn {
@@ -32,7 +36,9 @@ extern "C" fn WSAStartup(version_requested: u16, wsa_data: WsaDataBuf~&) -> i32;
 extern "C" fn WSACleanup() -> i32;
 extern "C" fn WSAGetLastError() -> i32;
 extern "C" fn socket(domain: i32, sock_type: i32, protocol: i32) -> i64;
+extern "C" fn ioctlsocket(sock: i64, cmd: i32, argp: i32~&) -> i32;
 extern "C" fn setsockopt(sock: i64, level: i32, optname: i32, optval: i32^&, optlen: i32) -> i32;
+extern "C" fn getsockopt(sock: i64, level: i32, optname: i32, optval: i32~&, optlen: i32~&) -> i32;
 extern "C" fn bind(sock: i64, addr: SockAddrIn^&, addrlen: i32) -> i32;
 extern "C" fn listen(sock: i64, backlog: i32) -> i32;
 extern "C" fn accept(sock: i64, addr: c_handle, addrlen: c_handle) -> i64;
@@ -40,6 +46,8 @@ extern "C" fn connect(sock: i64, addr: SockAddrIn^&, addrlen: i32) -> i32;
 extern "C" fn getsockname(sock: i64, addr: SockAddrIn~&, addrlen: i32~&) -> i32;
 extern "C" fn recv(sock: i64, buf: u8~&, len: i32, flags: i32) -> i32;
 extern "C" fn send(sock: i64, buf: u8^&, len: i32, flags: i32) -> i32;
+extern "C" fn recvfrom(sock: i64, buf: u8~&, len: i32, flags: i32, addr: SockAddrIn~&, addrlen: i32~&) -> i32;
+extern "C" fn sendto(sock: i64, buf: u8^&, len: i32, flags: i32, addr: SockAddrIn^&, addrlen: i32) -> i32;
 extern "C" fn shutdown(sock: i64, how: i32) -> i32;
 extern "C" fn closesocket(sock: i64) -> i32;
 
@@ -48,6 +56,12 @@ pub struct Ipv4Addr {
     pub b: u8;
     pub c: u8;
     pub d: u8
+}
+
+pub struct UdpRecv {
+    pub len: i64;
+    pub ip: Ipv4Addr;
+    pub port: i32
 }
 
 pub fn ipv4(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr {
@@ -83,6 +97,20 @@ fn acquire_winsock() -> void!io.Error {
 
 fn release_winsock() {
     unsafe { let _ = WSACleanup() }
+}
+
+fn set_nonblocking_sock(sock: i64) -> bool {
+    var nonblock: i32 = 1
+    var rc: i32 = -1
+    // FIONBIO = 0x8004667E (-2147195266)
+    unsafe { rc = ioctlsocket(sock, -2147195266, nonblock~) }
+    return rc == 0
+}
+
+fn enable_tcp_nodelay(sock: i64) {
+    let one: i32 = 1
+    // IPPROTO_TCP = 6, TCP_NODELAY = 1 on Winsock2
+    unsafe { setsockopt(sock, 6, 1, one^, 4) }
 }
 
 fn make_sockaddr_in(addr: Ipv4Addr, port: i32) -> SockAddrIn {
@@ -143,9 +171,13 @@ pub struct TcpStream {
 impl Drop for TcpStream {
     fn drop(self: Self~) {
         if self.sock != -1 {
-            unsafe { closesocket(self.sock) }
+            let sock = self.sock
+            self.sock = -1
+            async_io_close(sock)
+            unsafe { closesocket(sock) }
         }
         if self.wsa_active {
+            self.wsa_active = false
             release_winsock()
         }
     }
@@ -173,6 +205,14 @@ fn read_sock(sock: i64, buf: [u8]~) -> i64!io.Error {
             unsafe { err = WSAGetLastError() }
             // WSAEINTR = 10004
             if err == 10004 {
+                continue
+            }
+            // WSAEWOULDBLOCK = 10035
+            if err == 10035 {
+                let ev = async_io_wait(sock, 1)
+                if ev < 0 {
+                    return io.Error.Read
+                }
                 continue
             }
             return io.Error.Read
@@ -210,6 +250,14 @@ fn write_sock(sock: i64, data: [u8]^) -> i64!io.Error {
             if err == 10004 {
                 continue
             }
+            // WSAEWOULDBLOCK = 10035
+            if err == 10035 {
+                let ev = async_io_wait(sock, 2)
+                if ev < 0 {
+                    return io.Error.Write
+                }
+                continue
+            }
             return io.Error.Write
         }
         break
@@ -237,15 +285,35 @@ impl TcpStream {
             release_winsock()
             return io.Error.Open
         }
+        let stream = TcpStream { sock: sock, wsa_active: true }
+        if !set_nonblocking_sock(sock) {
+            return io.Error.Open
+        }
+        enable_tcp_nodelay(sock)
         let sa = make_sockaddr_in(addr, port)
         var status: i32 = -1
         unsafe { status = connect(sock, sa^, 16) }
         if status != 0 {
-            unsafe { closesocket(sock) }
-            release_winsock()
-            return io.Error.Open
+            var err: i32 = 0
+            unsafe { err = WSAGetLastError() }
+            // WSAEWOULDBLOCK = 10035, WSAEINPROGRESS = 10036
+            if err != 10035 && err != 10036 {
+                return io.Error.Open
+            }
+            let ev = async_io_wait(sock, 2)
+            if ev < 0 {
+                return io.Error.Open
+            }
+            var so_err: i32 = 0
+            var so_len: i32 = 4
+            var grc: i32 = -1
+            // SOL_SOCKET = 65535, SO_ERROR = 4103
+            unsafe { grc = getsockopt(sock, 65535, 4103, so_err~, so_len~) }
+            if grc != 0 || so_err != 0 {
+                return io.Error.Open
+            }
         }
-        return TcpStream { sock: sock, wsa_active: true }
+        return stream
     }
 
     pub fn close(self: TcpStream~) -> void!io.Error {
@@ -253,6 +321,7 @@ impl TcpStream {
         if self.sock != -1 {
             let sock = self.sock
             self.sock = -1
+            async_io_close(sock)
             var status: i32 = -1
             unsafe { status = closesocket(sock) }
             if status != 0 {
@@ -343,6 +412,29 @@ impl TcpStream {
         return ()
     }
 
+    pub fn flush(self: TcpStream~) -> void!io.Error {
+        if self.sock == -1 {
+            return io.Error.Write
+        }
+        return ()
+    }
+
+    pub fn set_nodelay(self: TcpStream~, enabled: bool) -> void!io.Error {
+        if self.sock == -1 {
+            return io.Error.Write
+        }
+        var val: i32 = 0
+        if enabled {
+            val = 1
+        }
+        var rc: i32 = -1
+        unsafe { rc = setsockopt(self.sock, 6, 1, val^, 4) }
+        if rc != 0 {
+            return io.Error.Write
+        }
+        return ()
+    }
+
     pub fn shutdown_write(self: TcpStream~) -> void!io.Error {
         if self.sock == -1 {
             return io.Error.Write
@@ -365,9 +457,13 @@ pub struct TcpListener {
 impl Drop for TcpListener {
     fn drop(self: Self~) {
         if self.sock != -1 {
-            unsafe { closesocket(self.sock) }
+            let sock = self.sock
+            self.sock = -1
+            async_io_close(sock)
+            unsafe { closesocket(sock) }
         }
         if self.wsa_active {
+            self.wsa_active = false
             release_winsock()
         }
     }
@@ -386,31 +482,29 @@ impl TcpListener {
             release_winsock()
             return io.Error.Open
         }
+        let listener = TcpListener { sock: sock, wsa_active: true }
+        if !set_nonblocking_sock(sock) {
+            return io.Error.Open
+        }
         let reuse: i32 = 1
         var opt_status: i32 = -1
         // SOL_SOCKET = 0xFFFF (65535), SO_REUSEADDR = 4 on Winsock2
         unsafe { opt_status = setsockopt(sock, 65535, 4, reuse^, 4) }
         if opt_status != 0 {
-            unsafe { closesocket(sock) }
-            release_winsock()
             return io.Error.Open
         }
         let sa = make_sockaddr_in(addr, port)
         var bind_status: i32 = -1
         unsafe { bind_status = bind(sock, sa^, 16) }
         if bind_status != 0 {
-            unsafe { closesocket(sock) }
-            release_winsock()
             return io.Error.Open
         }
         var listen_status: i32 = -1
-        unsafe { listen_status = listen(sock, 128) }
+        unsafe { listen_status = listen(sock, 4096) }
         if listen_status != 0 {
-            unsafe { closesocket(sock) }
-            release_winsock()
             return io.Error.Open
         }
-        return TcpListener { sock: sock, wsa_active: true }
+        return listener
     }
 
     pub fn local_port(self: TcpListener^) -> i32!io.Error {
@@ -443,12 +537,20 @@ impl TcpListener {
                 if err == 10004 {
                     continue
                 }
+                // WSAEWOULDBLOCK = 10035
+                if err == 10035 {
+                    let ev = async_io_wait(self.sock, 1)
+                    if ev < 0 {
+                        return io.Error.Open
+                    }
+                    continue
+                }
                 return io.Error.Open
             }
             break
         }
         // Acquire an independent WSAStartup reference for the returned TcpStream so
-        // it remains valid even if the listener closes/drops first, and releases it on Drop.
+        // closing the listener before the stream never drops the last Winsock ref.
         match acquire_winsock() {
             .ok(_) => {},
             .err(_) => {
@@ -456,7 +558,12 @@ impl TcpListener {
                 return io.Error.Open
             }
         }
-        return TcpStream { sock: client_sock, wsa_active: true }
+        let stream = TcpStream { sock: client_sock, wsa_active: true }
+        if !set_nonblocking_sock(client_sock) {
+            return io.Error.Open
+        }
+        enable_tcp_nodelay(client_sock)
+        return stream
     }
 
     pub fn close(self: TcpListener~) -> void!io.Error {
@@ -464,6 +571,173 @@ impl TcpListener {
         if self.sock != -1 {
             let sock = self.sock
             self.sock = -1
+            async_io_close(sock)
+            var status: i32 = -1
+            unsafe { status = closesocket(sock) }
+            if status != 0 {
+                close_err = true
+            }
+        }
+        if self.wsa_active {
+            self.wsa_active = false
+            release_winsock()
+        }
+        if close_err {
+            return io.Error.Write
+        }
+        return ()
+    }
+}
+
+pub struct UdpSocket {
+    sock: i64;
+    wsa_active: bool
+}
+
+impl Drop for UdpSocket {
+    fn drop(self: Self~) {
+        if self.sock != -1 {
+            let sock = self.sock
+            self.sock = -1
+            async_io_close(sock)
+            unsafe { closesocket(sock) }
+        }
+        if self.wsa_active {
+            self.wsa_active = false
+            release_winsock()
+        }
+    }
+}
+
+impl UdpSocket {
+    pub fn bind(addr: Ipv4Addr, port: i32) -> UdpSocket!io.Error {
+        if port < 0 || port > 65535 {
+            return io.Error.InvalidPath
+        }
+        acquire_winsock()!
+        var sock: i64 = -1
+        // AF_INET = 2, SOCK_DGRAM = 2, IPPROTO_UDP = 17
+        unsafe { sock = socket(2, 2, 17) }
+        if sock == -1 {
+            release_winsock()
+            return io.Error.Open
+        }
+        let udp = UdpSocket { sock: sock, wsa_active: true }
+        if !set_nonblocking_sock(sock) {
+            return io.Error.Open
+        }
+        let sa = make_sockaddr_in(addr, port)
+        var bind_status: i32 = -1
+        unsafe { bind_status = bind(sock, sa^, 16) }
+        if bind_status != 0 {
+            return io.Error.Open
+        }
+        return udp
+    }
+
+    pub fn local_port(self: UdpSocket^) -> i32!io.Error {
+        if self.sock == -1 {
+            return io.Error.Read
+        }
+        var sa = zero_sockaddr_in()
+        var len: i32 = 16
+        var status: i32 = -1
+        unsafe { status = getsockname(self.sock, sa~, len~) }
+        if status != 0 || len < 4 {
+            return io.Error.Read
+        }
+        return i32(sa.sin_port_hi) * 256 + i32(sa.sin_port_lo)
+    }
+
+    pub fn send_to(self: UdpSocket^, data: [u8]^, addr: Ipv4Addr, port: i32) -> i64!io.Error {
+        if self.sock == -1 {
+            return io.Error.Write
+        }
+        if port < 0 || port > 65535 {
+            return io.Error.InvalidPath
+        }
+        let len = data.len()
+        if len == 0 {
+            return 0
+        }
+        var req = len
+        if req > 1073741824 {
+            req = 1073741824
+        }
+        let sa = make_sockaddr_in(addr, port)
+        var written: i32 = 0
+        loop {
+            unsafe {
+                written = sendto(self.sock, data[0]^, i32(req), 0, sa^, 16)
+            }
+            if written < 0 {
+                var err: i32 = 0
+                unsafe { err = WSAGetLastError() }
+                if err == 10004 {
+                    continue
+                }
+                if err == 10035 {
+                    let ev = async_io_wait(self.sock, 2)
+                    if ev < 0 {
+                        return io.Error.Write
+                    }
+                    continue
+                }
+                return io.Error.Write
+            }
+            break
+        }
+        return i64(written)
+    }
+
+    pub fn recv_from(self: UdpSocket^, buf: [u8]~) -> UdpRecv!io.Error {
+        if self.sock == -1 {
+            return io.Error.Read
+        }
+        let len = buf.len()
+        if len == 0 {
+            return UdpRecv { len: 0, ip: ipv4(0u8, 0u8, 0u8, 0u8), port: 0 }
+        }
+        var req = len
+        if req > 1073741824 {
+            req = 1073741824
+        }
+        var sa = zero_sockaddr_in()
+        var salen: i32 = 16
+        var count: i32 = 0
+        loop {
+            salen = 16
+            unsafe {
+                count = recvfrom(self.sock, buf[0]~, i32(req), 0, sa~, salen~)
+            }
+            if count < 0 {
+                var err: i32 = 0
+                unsafe { err = WSAGetLastError() }
+                if err == 10004 {
+                    continue
+                }
+                if err == 10035 {
+                    let ev = async_io_wait(self.sock, 1)
+                    if ev < 0 {
+                        return io.Error.Read
+                    }
+                    continue
+                }
+                return io.Error.Read
+            }
+            break
+        }
+        let peer_ip = ipv4(sa.addr0, sa.addr1, sa.addr2, sa.addr3)
+        let peer_port = i32(sa.sin_port_hi) * 256 + i32(sa.sin_port_lo)
+        return UdpRecv { len: i64(count), ip: peer_ip, port: peer_port }
+    }
+
+    pub fn close(self: UdpSocket~) -> void!io.Error {
+        var close_err = false
+        if self.sock != -1 {
+            let sock = self.sock
+            self.sock = -1
+            async_io_close(sock)
             var status: i32 = -1
             unsafe { status = closesocket(sock) }
             if status != 0 {

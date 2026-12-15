@@ -1,7 +1,10 @@
-// Linux x86_64 POSIX TCP networking (IPv4 TcpListener and TcpStream).
-// All foreign calls are synchronous, do not retain buffer addresses, reenter
-// ZIL, or unwind. Each TcpStream and TcpListener owns at most one socket fd
-// and deterministically closes it on explicit close() or Drop.
+// Linux x86_64 non-blocking event-driven TCP & UDP networking
+// (`TcpListener`, `TcpStream`, `UdpSocket`).
+// Colorless async: all sockets use `SOCK_NONBLOCK | SOCK_CLOEXEC` and park on
+// the on-demand epoll I/O reactor (`async_io_wait`) on `EAGAIN`/`EINPROGRESS`,
+// supporting `select` and `task.timeout_ms` cooperative cancellation.
+// Each handle deterministically unregisters (`async_io_close`) and closes its
+// fd on explicit `close()` or `Drop` (including cancellation paths).
 import std.io
 
 struct SockAddrIn {
@@ -17,13 +20,16 @@ struct SockAddrIn {
 
 extern "C" fn socket(domain: i32, sock_type: i32, protocol: i32) -> i32;
 extern "C" fn setsockopt(fd: i32, level: i32, optname: i32, optval: i32^&, optlen: u32) -> i32;
+extern "C" fn getsockopt(fd: i32, level: i32, optname: i32, optval: i32~&, optlen: u32~&) -> i32;
 extern "C" fn bind(fd: i32, addr: SockAddrIn^&, addrlen: u32) -> i32;
 extern "C" fn listen(fd: i32, backlog: i32) -> i32;
-extern "C" fn accept(fd: i32, addr: c_handle, addrlen: c_handle) -> i32;
+extern "C" fn accept4(fd: i32, addr: c_handle, addrlen: c_handle, flags: i32) -> i32;
 extern "C" fn connect(fd: i32, addr: SockAddrIn^&, addrlen: u32) -> i32;
 extern "C" fn getsockname(fd: i32, addr: SockAddrIn~&, addrlen: u32~&) -> i32;
 extern "C" fn recv(fd: i32, buf: u8~&, len: usize, flags: i32) -> i64;
 extern "C" fn send(fd: i32, buf: u8^&, len: usize, flags: i32) -> i64;
+extern "C" fn recvfrom(fd: i32, buf: u8~&, len: usize, flags: i32, addr: SockAddrIn~&, addrlen: u32~&) -> i64;
+extern "C" fn sendto(fd: i32, buf: u8^&, len: usize, flags: i32, addr: SockAddrIn^&, addrlen: u32) -> i64;
 extern "C" fn shutdown(fd: i32, how: i32) -> i32;
 extern "C" fn close(fd: i32) -> i32;
 extern "C" fn zil_glibc_errno_exchange(next: i32) -> i32;
@@ -33,6 +39,12 @@ pub struct Ipv4Addr {
     pub b: u8;
     pub c: u8;
     pub d: u8
+}
+
+pub struct UdpRecv {
+    pub len: i64;
+    pub ip: Ipv4Addr;
+    pub port: i32
 }
 
 pub fn ipv4(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr {
@@ -93,6 +105,12 @@ fn empty_chunk() -> [u8; 256] {
     ]
 }
 
+fn enable_tcp_nodelay(fd: i32) {
+    let one: i32 = 1
+    // IPPROTO_TCP = 6, TCP_NODELAY = 1 on Linux x86_64
+    unsafe { setsockopt(fd, 6, 1, one^, 4u32) }
+}
+
 pub struct TcpStream {
     fd: i32
 }
@@ -100,7 +118,10 @@ pub struct TcpStream {
 impl Drop for TcpStream {
     fn drop(self: Self~) {
         if self.fd >= 0 {
-            unsafe { close(self.fd) }
+            let fd = self.fd
+            self.fd = -1
+            async_io_close(i64(fd))
+            unsafe { close(fd) }
         }
     }
 }
@@ -124,6 +145,14 @@ fn read_fd(fd: i32, buf: [u8]~) -> i64!io.Error {
             unsafe { err = zil_glibc_errno_exchange(0) }
             // EINTR = 4 on Linux x86_64
             if err == 4 {
+                continue
+            }
+            // EAGAIN / EWOULDBLOCK = 11 on Linux x86_64
+            if err == 11 {
+                let ev = async_io_wait(i64(fd), 1)
+                if ev < 0 {
+                    return io.Error.Read
+                }
                 continue
             }
             return io.Error.Read
@@ -158,6 +187,14 @@ fn write_fd(fd: i32, data: [u8]^) -> i64!io.Error {
             if err == 4 {
                 continue
             }
+            // EAGAIN / EWOULDBLOCK = 11 on Linux x86_64
+            if err == 11 {
+                let ev = async_io_wait(i64(fd), 2)
+                if ev < 0 {
+                    return io.Error.Write
+                }
+                continue
+            }
             return io.Error.Write
         }
         break
@@ -177,19 +214,42 @@ impl TcpStream {
             return io.Error.InvalidPath
         }
         var fd: i32 = -1
-        // AF_INET = 2, SOCK_STREAM = 1, protocol = 0
-        unsafe { fd = socket(2, 1, 0) }
+        // AF_INET = 2, SOCK_STREAM(1) | SOCK_NONBLOCK(2048) | SOCK_CLOEXEC(524288) = 526337
+        unsafe { fd = socket(2, 526337, 0) }
         if fd < 0 {
             return io.Error.Open
         }
+        enable_tcp_nodelay(fd)
+        // Wrap in TcpStream immediately so cancellation while suspended in
+        // async_io_wait deterministically unregisters and closes the fd via Drop.
+        let stream = TcpStream { fd: fd }
         let sa = make_sockaddr_in(addr, port)
         var status: i32 = -1
-        unsafe { status = connect(fd, sa^, 16u32) }
-        if status < 0 {
-            unsafe { close(fd) }
-            return io.Error.Open
+        unsafe {
+            zil_glibc_errno_exchange(0)
+            status = connect(fd, sa^, 16u32)
         }
-        return TcpStream { fd: fd }
+        if status < 0 {
+            var err: i32 = 0
+            unsafe { err = zil_glibc_errno_exchange(0) }
+            // EINPROGRESS = 115, EAGAIN = 11, EINTR = 4
+            if err != 115 && err != 11 && err != 4 {
+                return io.Error.Open
+            }
+            let ev = async_io_wait(i64(fd), 2)
+            if ev < 0 {
+                return io.Error.Open
+            }
+            var so_err: i32 = 0
+            var so_len: u32 = 4u32
+            var grc: i32 = -1
+            // SOL_SOCKET = 1, SO_ERROR = 4
+            unsafe { grc = getsockopt(fd, 1, 4, so_err~, so_len~) }
+            if grc < 0 || so_err != 0 {
+                return io.Error.Open
+            }
+        }
+        return stream
     }
 
     pub fn close(self: TcpStream~) -> void!io.Error {
@@ -198,6 +258,7 @@ impl TcpStream {
         }
         let fd = self.fd
         self.fd = -1
+        async_io_close(i64(fd))
         var status: i32 = -1
         unsafe { status = close(fd) }
         if status < 0 {
@@ -280,6 +341,29 @@ impl TcpStream {
         return ()
     }
 
+    pub fn flush(self: TcpStream~) -> void!io.Error {
+        if self.fd < 0 {
+            return io.Error.Write
+        }
+        return ()
+    }
+
+    pub fn set_nodelay(self: TcpStream~, enabled: bool) -> void!io.Error {
+        if self.fd < 0 {
+            return io.Error.Write
+        }
+        var val: i32 = 0
+        if enabled {
+            val = 1
+        }
+        var rc: i32 = -1
+        unsafe { rc = setsockopt(self.fd, 6, 1, val^, 4u32) }
+        if rc < 0 {
+            return io.Error.Write
+        }
+        return ()
+    }
+
     pub fn shutdown_write(self: TcpStream~) -> void!io.Error {
         if self.fd < 0 {
             return io.Error.Write
@@ -301,7 +385,10 @@ pub struct TcpListener {
 impl Drop for TcpListener {
     fn drop(self: Self~) {
         if self.fd >= 0 {
-            unsafe { close(self.fd) }
+            let fd = self.fd
+            self.fd = -1
+            async_io_close(i64(fd))
+            unsafe { close(fd) }
         }
     }
 }
@@ -312,8 +399,8 @@ impl TcpListener {
             return io.Error.InvalidPath
         }
         var fd: i32 = -1
-        // AF_INET = 2, SOCK_STREAM = 1, protocol = 0
-        unsafe { fd = socket(2, 1, 0) }
+        // AF_INET = 2, SOCK_STREAM(1) | SOCK_NONBLOCK(2048) | SOCK_CLOEXEC(524288) = 526337
+        unsafe { fd = socket(2, 526337, 0) }
         if fd < 0 {
             return io.Error.Open
         }
@@ -333,7 +420,7 @@ impl TcpListener {
             return io.Error.Open
         }
         var listen_status: i32 = -1
-        unsafe { listen_status = listen(fd, 128) }
+        unsafe { listen_status = listen(fd, 4096) }
         if listen_status < 0 {
             unsafe { close(fd) }
             return io.Error.Open
@@ -363,7 +450,8 @@ impl TcpListener {
         loop {
             unsafe {
                 zil_glibc_errno_exchange(0)
-                client_fd = accept(self.fd, c_null(), c_null())
+                // SOCK_NONBLOCK(2048) | SOCK_CLOEXEC(524288) = 526336
+                client_fd = accept4(self.fd, c_null(), c_null(), 526336)
             }
             if client_fd < 0 {
                 var err: i32 = 0
@@ -372,10 +460,19 @@ impl TcpListener {
                 if err == 4 {
                     continue
                 }
+                // EAGAIN / EWOULDBLOCK = 11 on Linux x86_64
+                if err == 11 {
+                    let ev = async_io_wait(i64(self.fd), 1)
+                    if ev < 0 {
+                        return io.Error.Open
+                    }
+                    continue
+                }
                 return io.Error.Open
             }
             break
         }
+        enable_tcp_nodelay(client_fd)
         return TcpStream { fd: client_fd }
     }
 
@@ -385,6 +482,150 @@ impl TcpListener {
         }
         let fd = self.fd
         self.fd = -1
+        async_io_close(i64(fd))
+        var status: i32 = -1
+        unsafe { status = close(fd) }
+        if status < 0 {
+            return io.Error.Write
+        }
+        return ()
+    }
+}
+
+pub struct UdpSocket {
+    fd: i32
+}
+
+impl Drop for UdpSocket {
+    fn drop(self: Self~) {
+        if self.fd >= 0 {
+            let fd = self.fd
+            self.fd = -1
+            async_io_close(i64(fd))
+            unsafe { close(fd) }
+        }
+    }
+}
+
+impl UdpSocket {
+    pub fn bind(addr: Ipv4Addr, port: i32) -> UdpSocket!io.Error {
+        if port < 0 || port > 65535 {
+            return io.Error.InvalidPath
+        }
+        var fd: i32 = -1
+        // AF_INET = 2, SOCK_DGRAM(2) | SOCK_NONBLOCK(2048) | SOCK_CLOEXEC(524288) = 526338
+        unsafe { fd = socket(2, 526338, 0) }
+        if fd < 0 {
+            return io.Error.Open
+        }
+        let sa = make_sockaddr_in(addr, port)
+        var bind_status: i32 = -1
+        unsafe { bind_status = bind(fd, sa^, 16u32) }
+        if bind_status < 0 {
+            unsafe { close(fd) }
+            return io.Error.Open
+        }
+        return UdpSocket { fd: fd }
+    }
+
+    pub fn local_port(self: UdpSocket^) -> i32!io.Error {
+        if self.fd < 0 {
+            return io.Error.Read
+        }
+        var sa = zero_sockaddr_in()
+        var len: u32 = 16u32
+        var status: i32 = -1
+        unsafe { status = getsockname(self.fd, sa~, len~) }
+        if status < 0 || len < 4u32 {
+            return io.Error.Read
+        }
+        return i32(sa.sin_port_hi) * 256 + i32(sa.sin_port_lo)
+    }
+
+    pub fn send_to(self: UdpSocket^, data: [u8]^, addr: Ipv4Addr, port: i32) -> i64!io.Error {
+        if self.fd < 0 {
+            return io.Error.Write
+        }
+        if port < 0 || port > 65535 {
+            return io.Error.InvalidPath
+        }
+        let len = data.len()
+        if len == 0 {
+            return 0
+        }
+        let sa = make_sockaddr_in(addr, port)
+        var written: i64 = 0
+        loop {
+            unsafe {
+                zil_glibc_errno_exchange(0)
+                written = sendto(self.fd, data[0]^, usize(len), 16384, sa^, 16u32)
+            }
+            if written < 0 {
+                var err: i32 = 0
+                unsafe { err = zil_glibc_errno_exchange(0) }
+                if err == 4 {
+                    continue
+                }
+                if err == 11 {
+                    let ev = async_io_wait(i64(self.fd), 2)
+                    if ev < 0 {
+                        return io.Error.Write
+                    }
+                    continue
+                }
+                return io.Error.Write
+            }
+            break
+        }
+        return written
+    }
+
+    pub fn recv_from(self: UdpSocket^, buf: [u8]~) -> UdpRecv!io.Error {
+        if self.fd < 0 {
+            return io.Error.Read
+        }
+        let len = buf.len()
+        if len == 0 {
+            return UdpRecv { len: 0, ip: ipv4(0u8, 0u8, 0u8, 0u8), port: 0 }
+        }
+        var sa = zero_sockaddr_in()
+        var salen: u32 = 16u32
+        var count: i64 = 0
+        loop {
+            salen = 16u32
+            unsafe {
+                zil_glibc_errno_exchange(0)
+                count = recvfrom(self.fd, buf[0]~, usize(len), 0, sa~, salen~)
+            }
+            if count < 0 {
+                var err: i32 = 0
+                unsafe { err = zil_glibc_errno_exchange(0) }
+                if err == 4 {
+                    continue
+                }
+                if err == 11 {
+                    let ev = async_io_wait(i64(self.fd), 1)
+                    if ev < 0 {
+                        return io.Error.Read
+                    }
+                    continue
+                }
+                return io.Error.Read
+            }
+            break
+        }
+        let peer_ip = ipv4(sa.addr0, sa.addr1, sa.addr2, sa.addr3)
+        let peer_port = i32(sa.sin_port_hi) * 256 + i32(sa.sin_port_lo)
+        return UdpRecv { len: count, ip: peer_ip, port: peer_port }
+    }
+
+    pub fn close(self: UdpSocket~) -> void!io.Error {
+        if self.fd < 0 {
+            return ()
+        }
+        let fd = self.fd
+        self.fd = -1
+        async_io_close(i64(fd))
         var status: i32 = -1
         unsafe { status = close(fd) }
         if status < 0 {
