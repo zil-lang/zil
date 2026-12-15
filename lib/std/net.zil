@@ -137,7 +137,6 @@ fn read_fd(fd: i32, buf: [u8]~) -> i64!io.Error {
     var count: i64 = 0
     loop {
         unsafe {
-            zil_glibc_errno_exchange(0)
             count = recv(fd, buf[0]~, usize(len), 0)
         }
         if count < 0 {
@@ -176,7 +175,6 @@ fn write_fd(fd: i32, data: [u8]^) -> i64!io.Error {
     var written: i64 = 0
     loop {
         unsafe {
-            zil_glibc_errno_exchange(0)
             // MSG_NOSIGNAL = 0x4000 (16384) on Linux x86_64 prevents SIGPIPE.
             written = send(fd, data[0]^, usize(len), 16384)
         }
@@ -226,7 +224,6 @@ impl TcpStream {
         let sa = make_sockaddr_in(addr, port)
         var status: i32 = -1
         unsafe {
-            zil_glibc_errno_exchange(0)
             status = connect(fd, sa^, 16u32)
         }
         if status < 0 {
@@ -449,7 +446,6 @@ impl TcpListener {
         var client_fd: i32 = -1
         loop {
             unsafe {
-                zil_glibc_errno_exchange(0)
                 // SOCK_NONBLOCK(2048) | SOCK_CLOEXEC(524288) = 526336
                 client_fd = accept4(self.fd, c_null(), c_null(), 526336)
             }
@@ -557,7 +553,6 @@ impl UdpSocket {
         var written: i64 = 0
         loop {
             unsafe {
-                zil_glibc_errno_exchange(0)
                 written = sendto(self.fd, data[0]^, usize(len), 16384, sa^, 16u32)
             }
             if written < 0 {
@@ -594,7 +589,6 @@ impl UdpSocket {
         loop {
             salen = 16u32
             unsafe {
-                zil_glibc_errno_exchange(0)
                 count = recvfrom(self.fd, buf[0]~, usize(len), 0, sa~, salen~)
             }
             if count < 0 {

@@ -177,6 +177,205 @@ wake_root_cv:\n\
 done:\n\
   ret void\n\
 }}\n\
+define internal void @__zil_async_waker_wake_batch(ptr %wakes, i32 %count) {{\n\
+entry:\n\
+  br label %loop\n\
+loop:\n\
+  %i = phi i32 [ 0, %entry ], [ %i1, %next ]\n\
+  %hd = phi ptr [ null, %entry ], [ %hd_next, %next ]\n\
+  %tl = phi ptr [ null, %entry ], [ %tl_next, %next ]\n\
+  %cn = phi i32 [ 0, %entry ], [ %cn_next, %next ]\n\
+  %more = icmp slt i32 %i, %count\n\
+  br i1 %more, label %body, label %flush\n\
+body:\n\
+  %i64 = sext i32 %i to i64\n\
+  %wp = getelementptr inbounds ptr, ptr %wakes, i64 %i64\n\
+  %w = load ptr, ptr %wp\n\
+  %is_null = icmp eq ptr %w, null\n\
+  br i1 %is_null, label %next, label %cas_loop\n\
+cas_loop:\n\
+  %st_p = getelementptr inbounds %__zil_waker, ptr %w, i32 0, i32 0\n\
+  %cur = load atomic i32, ptr %st_p acquire, align 4\n\
+  %is_idle = icmp eq i32 %cur, 0\n\
+  br i1 %is_idle, label %try_idle, label %check_run\n\
+try_idle:\n\
+  %r0 = cmpxchg ptr %st_p, i32 0, i32 2 seq_cst acquire\n\
+  %ok0 = extractvalue {{ i32, i1 }} %r0, 1\n\
+  br i1 %ok0, label %dispatch, label %cas_loop\n\
+check_run:\n\
+  %is_run = icmp eq i32 %cur, 1\n\
+  br i1 %is_run, label %try_run, label %next\n\
+try_run:\n\
+  %r1 = cmpxchg ptr %st_p, i32 1, i32 2 acq_rel acquire\n\
+  %ok1 = extractvalue {{ i32, i1 }} %r1, 1\n\
+  br i1 %ok1, label %next, label %cas_loop\n\
+dispatch:\n\
+  %kp = getelementptr inbounds %__zil_waker, ptr %w, i32 0, i32 1\n\
+  %kind = load i32, ptr %kp\n\
+  %is_pool = icmp eq i32 %kind, 0\n\
+  br i1 %is_pool, label %link_pool, label %wake_non_pool\n\
+link_pool:\n\
+  %nx_p = getelementptr inbounds %__zil_waker, ptr %w, i32 0, i32 4\n\
+  store ptr null, ptr %nx_p\n\
+  %first_in = icmp eq ptr %hd, null\n\
+  br i1 %first_in, label %set_first, label %append_tl\n\
+set_first:\n\
+  br label %next\n\
+append_tl:\n\
+  %tl_nx = getelementptr inbounds %__zil_waker, ptr %tl, i32 0, i32 4\n\
+  store ptr %w, ptr %tl_nx\n\
+  %cn1 = add i32 %cn, 1\n\
+  br label %next\n\
+wake_non_pool:\n\
+  %is_pin = icmp eq i32 %kind, 1\n\
+  br i1 %is_pin, label %wake_pin, label %wake_root\n\
+wake_pin:\n\
+  %scp = getelementptr inbounds %__zil_waker, ptr %w, i32 0, i32 5\n\
+  %sc = load ptr, ptr %scp\n\
+  %has_sc = icmp ne ptr %sc, null\n\
+  br i1 %has_sc, label %bump_sc, label %wake_owner\n\
+bump_sc:\n\
+  %ep_p = getelementptr inbounds %__zil_async_scope, ptr %sc, i32 0, i32 1\n\
+  %__ep = atomicrmw add ptr %ep_p, i32 1 acq_rel, align 4\n\
+  call void @__zil_async_wake_addr(ptr %ep_p, i1 true)\n\
+  br label %wake_owner\n\
+wake_owner:\n\
+  %owp = getelementptr inbounds %__zil_waker, ptr %w, i32 0, i32 3\n\
+  %ow = load ptr, ptr %owp\n\
+  call void @__zil_async_waker_wake(ptr %ow)\n\
+  br label %next\n\
+wake_root:\n\
+  %tp = getelementptr inbounds %__zil_waker, ptr %w, i32 0, i32 2\n\
+  %rs = load ptr, ptr %tp\n\
+  %slp_p = getelementptr inbounds {{ [8 x i64], [8 x i64], i32 }}, ptr %rs, i32 0, i32 2\n\
+  %slp = load atomic i32, ptr %slp_p seq_cst, align 4\n\
+  %need_sig = icmp ne i32 %slp, 0\n\
+  br i1 %need_sig, label %wake_root_cv, label %next\n\
+wake_root_cv:\n\
+  %mu_p = getelementptr inbounds {{ [8 x i64], [8 x i64], i32 }}, ptr %rs, i32 0, i32 0\n\
+  %cv_p = getelementptr inbounds {{ [8 x i64], [8 x i64], i32 }}, ptr %rs, i32 0, i32 1\n\
+  call void @__zil_os_mu_lock(ptr %mu_p)\n\
+  call void @__zil_os_cv_signal(ptr %cv_p)\n\
+  call void @__zil_os_mu_unlock(ptr %mu_p)\n\
+  br label %next\n\
+next:\n\
+  %hd_next = phi ptr [ %hd, %body ], [ %hd, %check_run ], [ %hd, %try_run ], [ %w, %set_first ], [ %hd, %append_tl ], [ %hd, %wake_owner ], [ %hd, %wake_root ], [ %hd, %wake_root_cv ]\n\
+  %tl_next = phi ptr [ %tl, %body ], [ %tl, %check_run ], [ %tl, %try_run ], [ %w, %set_first ], [ %w, %append_tl ], [ %tl, %wake_owner ], [ %tl, %wake_root ], [ %tl, %wake_root_cv ]\n\
+  %cn_next = phi i32 [ %cn, %body ], [ %cn, %check_run ], [ %cn, %try_run ], [ 1, %set_first ], [ %cn1, %append_tl ], [ %cn, %wake_owner ], [ %cn, %wake_root ], [ %cn, %wake_root_cv ]\n\
+  %i1 = add i32 %i, 1\n\
+  br label %loop\n\
+flush:\n\
+  %has_chain = icmp sgt i32 %cn, 0\n\
+  br i1 %has_chain, label %do_flush, label %done\n\
+do_flush:\n\
+  call void @__zil_async_pool_enqueue_chain(ptr %hd, ptr %tl, i32 %cn)\n\
+  ret void\n\
+done:\n\
+  ret void\n\
+}}\n\
+define internal ptr @__zil_async_waker_wake_batch_local(i32 %wid, ptr %wakes, i32 %count) {{\n\
+entry:\n\
+  br label %loop\n\
+loop:\n\
+  %i = phi i32 [ 0, %entry ], [ %i1, %next ]\n\
+  %first_out = phi ptr [ null, %entry ], [ %fo_next, %next ]\n\
+  %hd = phi ptr [ null, %entry ], [ %hd_next, %next ]\n\
+  %tl = phi ptr [ null, %entry ], [ %tl_next, %next ]\n\
+  %cn = phi i32 [ 0, %entry ], [ %cn_next, %next ]\n\
+  %more = icmp slt i32 %i, %count\n\
+  br i1 %more, label %body, label %flush\n\
+body:\n\
+  %i64 = sext i32 %i to i64\n\
+  %wp = getelementptr inbounds ptr, ptr %wakes, i64 %i64\n\
+  %w = load ptr, ptr %wp\n\
+  %is_null = icmp eq ptr %w, null\n\
+  br i1 %is_null, label %next, label %cas_loop\n\
+cas_loop:\n\
+  %st_p = getelementptr inbounds %__zil_waker, ptr %w, i32 0, i32 0\n\
+  %cur = load atomic i32, ptr %st_p acquire, align 4\n\
+  %is_idle = icmp eq i32 %cur, 0\n\
+  br i1 %is_idle, label %try_idle, label %check_run\n\
+try_idle:\n\
+  %r0 = cmpxchg ptr %st_p, i32 0, i32 2 seq_cst acquire\n\
+  %ok0 = extractvalue {{ i32, i1 }} %r0, 1\n\
+  br i1 %ok0, label %dispatch, label %cas_loop\n\
+check_run:\n\
+  %is_run = icmp eq i32 %cur, 1\n\
+  br i1 %is_run, label %try_run, label %next\n\
+try_run:\n\
+  %r1 = cmpxchg ptr %st_p, i32 1, i32 2 acq_rel acquire\n\
+  %ok1 = extractvalue {{ i32, i1 }} %r1, 1\n\
+  br i1 %ok1, label %next, label %cas_loop\n\
+dispatch:\n\
+  %kp = getelementptr inbounds %__zil_waker, ptr %w, i32 0, i32 1\n\
+  %kind = load i32, ptr %kp\n\
+  %is_pool = icmp eq i32 %kind, 0\n\
+  br i1 %is_pool, label %take_pool, label %wake_non_pool\n\
+take_pool:\n\
+  %nx_p = getelementptr inbounds %__zil_waker, ptr %w, i32 0, i32 4\n\
+  store ptr null, ptr %nx_p\n\
+  %no_first = icmp eq ptr %first_out, null\n\
+  br i1 %no_first, label %set_fo, label %link_pool\n\
+set_fo:\n\
+  br label %next\n\
+link_pool:\n\
+  %first_in = icmp eq ptr %hd, null\n\
+  br i1 %first_in, label %set_first, label %append_tl\n\
+set_first:\n\
+  br label %next\n\
+append_tl:\n\
+  %tl_nx = getelementptr inbounds %__zil_waker, ptr %tl, i32 0, i32 4\n\
+  store ptr %w, ptr %tl_nx\n\
+  %cn1 = add i32 %cn, 1\n\
+  br label %next\n\
+wake_non_pool:\n\
+  %is_pin = icmp eq i32 %kind, 1\n\
+  br i1 %is_pin, label %wake_pin, label %wake_root\n\
+wake_pin:\n\
+  %scp = getelementptr inbounds %__zil_waker, ptr %w, i32 0, i32 5\n\
+  %sc = load ptr, ptr %scp\n\
+  %has_sc = icmp ne ptr %sc, null\n\
+  br i1 %has_sc, label %bump_sc, label %wake_owner\n\
+bump_sc:\n\
+  %ep_p = getelementptr inbounds %__zil_async_scope, ptr %sc, i32 0, i32 1\n\
+  %__ep = atomicrmw add ptr %ep_p, i32 1 acq_rel, align 4\n\
+  call void @__zil_async_wake_addr(ptr %ep_p, i1 true)\n\
+  br label %wake_owner\n\
+wake_owner:\n\
+  %owp = getelementptr inbounds %__zil_waker, ptr %w, i32 0, i32 3\n\
+  %ow = load ptr, ptr %owp\n\
+  call void @__zil_async_waker_wake(ptr %ow)\n\
+  br label %next\n\
+wake_root:\n\
+  %tp = getelementptr inbounds %__zil_waker, ptr %w, i32 0, i32 2\n\
+  %rs = load ptr, ptr %tp\n\
+  %slp_p = getelementptr inbounds {{ [8 x i64], [8 x i64], i32 }}, ptr %rs, i32 0, i32 2\n\
+  %slp = load atomic i32, ptr %slp_p seq_cst, align 4\n\
+  %need_sig = icmp ne i32 %slp, 0\n\
+  br i1 %need_sig, label %wake_root_cv, label %next\n\
+wake_root_cv:\n\
+  %mu_p = getelementptr inbounds {{ [8 x i64], [8 x i64], i32 }}, ptr %rs, i32 0, i32 0\n\
+  %cv_p = getelementptr inbounds {{ [8 x i64], [8 x i64], i32 }}, ptr %rs, i32 0, i32 1\n\
+  call void @__zil_os_mu_lock(ptr %mu_p)\n\
+  call void @__zil_os_cv_signal(ptr %cv_p)\n\
+  call void @__zil_os_mu_unlock(ptr %mu_p)\n\
+  br label %next\n\
+next:\n\
+  %fo_next = phi ptr [ %first_out, %body ], [ %first_out, %check_run ], [ %first_out, %try_run ], [ %w, %set_fo ], [ %first_out, %set_first ], [ %first_out, %append_tl ], [ %first_out, %wake_owner ], [ %first_out, %wake_root ], [ %first_out, %wake_root_cv ]\n\
+  %hd_next = phi ptr [ %hd, %body ], [ %hd, %check_run ], [ %hd, %try_run ], [ %hd, %set_fo ], [ %w, %set_first ], [ %hd, %append_tl ], [ %hd, %wake_owner ], [ %hd, %wake_root ], [ %hd, %wake_root_cv ]\n\
+  %tl_next = phi ptr [ %tl, %body ], [ %tl, %check_run ], [ %tl, %try_run ], [ %tl, %set_fo ], [ %w, %set_first ], [ %w, %append_tl ], [ %tl, %wake_owner ], [ %tl, %wake_root ], [ %tl, %wake_root_cv ]\n\
+  %cn_next = phi i32 [ %cn, %body ], [ %cn, %check_run ], [ %cn, %try_run ], [ %cn, %set_fo ], [ 1, %set_first ], [ %cn1, %append_tl ], [ %cn, %wake_owner ], [ %cn, %wake_root ], [ %cn, %wake_root_cv ]\n\
+  %i1 = add i32 %i, 1\n\
+  br label %loop\n\
+flush:\n\
+  %has_chain = icmp sgt i32 %cn, 0\n\
+  br i1 %has_chain, label %do_flush, label %done\n\
+do_flush:\n\
+  call void @__zil_async_pool_dispatch_batch(i32 %wid, ptr %hd, ptr %tl, i32 %cn)\n\
+  ret ptr %first_out\n\
+done:\n\
+  ret ptr %first_out\n\
+}}\n\
 define {linkage}void @__zil_async_yield_cur() {{\n\
 entry:\n\
   %w = load ptr, ptr @__zil_tls_cur_waker\n\
