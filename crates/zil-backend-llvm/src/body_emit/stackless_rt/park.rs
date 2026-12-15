@@ -10,7 +10,8 @@ use std::fmt::Write as _;
 pub(super) fn emit_defs(out: &mut String, linkage: &str) {
     let _ = write!(
         out,
-        "\n@__zil_park_buckets = internal global [64 x %__zil_park_bucket] zeroinitializer\n\
+        "\ndeclare void @llvm.x86.sse2.pause()\n\
+@__zil_park_buckets = internal global [64 x %__zil_park_bucket] zeroinitializer\n\
 @__zil_tls_fence = internal thread_local global i32 0\n\
 define internal void @__zil_park_lock(ptr %mu) {{\n\
 entry:\n\
@@ -18,6 +19,7 @@ entry:\n\
   %ok0 = extractvalue {{ i32, i1 }} %r0, 1\n\
   br i1 %ok0, label %done, label %spin\n\
 spin:\n\
+  call void @llvm.x86.sse2.pause()\n\
   %v = load atomic i32, ptr %mu monotonic, align 4\n\
   %free = icmp eq i32 %v, 0\n\
   br i1 %free, label %retry, label %spin\n\
