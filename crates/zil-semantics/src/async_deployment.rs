@@ -523,7 +523,9 @@ fn compute_local_infallible_spawn_peak(body: &zil_ir::body::Body) -> Option<u32>
                 | IntrinsicOp::AsyncWaitI64
                 | IntrinsicOp::AsyncWakeI64
                 | IntrinsicOp::AsyncTaskScopeEpoch
-                | IntrinsicOp::AsyncWaitTaskScope => {}
+                | IntrinsicOp::AsyncWaitTaskScope
+                | IntrinsicOp::AsyncIoWait
+                | IntrinsicOp::AsyncIoClose => {}
             }
         }
 

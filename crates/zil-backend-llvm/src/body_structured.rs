@@ -24,6 +24,18 @@ impl StructuredBuildError {
     }
 }
 
+/// Converts a canonical `body_emit` LLVM unit into a structured `zil_llvm_api::model::Module`
+/// and runs `zil_llvm_api::validate_module` preflight verification on it.
+pub fn preflight_structured_ir(
+    unit_ir: &str,
+    triple: &str,
+    fingerprint: &str,
+) -> Result<(), StructuredBuildError> {
+    let module = build_structured_module(unit_ir, triple, fingerprint)?;
+    zil_llvm_api::validate_module(&module)
+        .map_err(|e| StructuredBuildError::new(format!("zil-llvm-api validate_module failed: {e}")))
+}
+
 /// Converts a canonical `body_emit` LLVM unit into a structured `zil_llvm_api::model::Module`.
 pub fn build_structured_module(
     unit_ir: &str,

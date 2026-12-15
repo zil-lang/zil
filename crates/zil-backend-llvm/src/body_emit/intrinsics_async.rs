@@ -651,6 +651,14 @@ run:\n\
                 let _ = writeln!(self.out, "  store i32 {ep}, ptr {d_ptr}");
                 Ok(())
             }
+            IntrinsicOp::AsyncIoClose => {
+                let Some(fd_arg) = args.first() else {
+                    return Err(BodyEmitError::new("async.io_close expects 1 argument (fd)"));
+                };
+                let (fd_v, _, _) = self.emit_operand(fd_arg)?;
+                let _ = writeln!(self.out, "  call void @__zil_async_io_close(i64 {fd_v})");
+                Ok(())
+            }
             IntrinsicOp::TaskScopeWait
             | IntrinsicOp::TaskScopeCancelWait
             | IntrinsicOp::TaskWait
@@ -660,7 +668,8 @@ run:\n\
             | IntrinsicOp::AsyncSleepUntil
             | IntrinsicOp::AsyncWaitI32
             | IntrinsicOp::AsyncWaitI64
-            | IntrinsicOp::AsyncWaitTaskScope => Err(BodyEmitError::new(
+            | IntrinsicOp::AsyncWaitTaskScope
+            | IntrinsicOp::AsyncIoWait => Err(BodyEmitError::new(
                 "suspending structured async intrinsic reached direct-ABI emitter",
             )),
             IntrinsicOp::ScopeArenaNew { .. }

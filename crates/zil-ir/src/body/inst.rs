@@ -405,6 +405,12 @@ pub enum IntrinsicOp {
     AsyncTaskScopeEpoch,
     /// Park the current task on `Task<@s, T>^`'s owning scope iff `done_epoch == expected_epoch`.
     AsyncWaitTaskScope,
+    /// Suspend cooperatively on the async I/O reactor until `fd: i64` becomes ready for `events: i32`
+    /// (`1 = READ`, `2 = WRITE`, `3 = READ|WRITE`), returning ready event bitmask or `< 0` on error.
+    AsyncIoWait,
+    /// Synchronously deregister `fd: i64` from the async I/O reactor and bump its generation/epoch
+    /// before closing the underlying OS descriptor (non-suspending, `Drop`-safe).
+    AsyncIoClose,
 }
 
 /// Explicit atomic memory ordering (`MemoryOrder`).

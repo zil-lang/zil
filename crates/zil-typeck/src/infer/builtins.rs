@@ -951,6 +951,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             "async_wake_i64" => IntrinsicOp::AsyncWakeI64,
             "task_scope_epoch" => IntrinsicOp::AsyncTaskScopeEpoch,
             "async_wait_task_scope" => IntrinsicOp::AsyncWaitTaskScope,
+            "async_io_wait" => IntrinsicOp::AsyncIoWait,
+            "async_io_close" => IntrinsicOp::AsyncIoClose,
             "c_with_callback" => IntrinsicOp::ScopedCallback,
             _ => return None,
         };
@@ -1038,6 +1040,18 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 let u64_ty = self.types.int(IntTy::U64);
                 (vec![u64_ty], unit_ty)
             }
+            IntrinsicOp::AsyncIoWait => {
+                if self.defer_depth > 0 {
+                    self.error(
+                        diag::LOOP_CONTROL,
+                        span,
+                        "cannot suspend with `async_io_wait` inside a `defer` block",
+                    );
+                }
+                let i32_ty = self.types.int(IntTy::I32);
+                (vec![i64_ty, i32_ty], i32_ty)
+            }
+            IntrinsicOp::AsyncIoClose => (vec![i64_ty], unit_ty),
             IntrinsicOp::AsyncWaitI32 => {
                 if self.defer_depth > 0 {
                     self.error(

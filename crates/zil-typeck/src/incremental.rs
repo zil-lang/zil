@@ -1507,7 +1507,8 @@ pub(crate) fn body_contains_suspend(body: &Body) -> bool {
                             | zil_ir::body::IntrinsicOp::AsyncSleepUntil
                             | zil_ir::body::IntrinsicOp::AsyncWaitI32
                             | zil_ir::body::IntrinsicOp::AsyncWaitI64
-                            | zil_ir::body::IntrinsicOp::AsyncWaitTaskScope,
+                            | zil_ir::body::IntrinsicOp::AsyncWaitTaskScope
+                            | zil_ir::body::IntrinsicOp::AsyncIoWait,
                     )
                 ))
         {

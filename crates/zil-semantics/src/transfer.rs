@@ -2468,7 +2468,9 @@ fn intrinsic_rule(op: zil_ir::body::IntrinsicOp) -> Result<(), &'static str> {
         | I::AsyncWaitI64
         | I::AsyncWakeI64
         | I::AsyncTaskScopeEpoch
-        | I::AsyncWaitTaskScope => Ok(()),
+        | I::AsyncWaitTaskScope
+        | I::AsyncIoWait
+        | I::AsyncIoClose => Ok(()),
     }
 }
 

@@ -56,6 +56,7 @@ fn is_stackless_suspend_intrinsic(op: IntrinsicOp) -> bool {
             | IntrinsicOp::AsyncWaitI32
             | IntrinsicOp::AsyncWaitI64
             | IntrinsicOp::AsyncWaitTaskScope
+            | IntrinsicOp::AsyncIoWait
     )
 }
 
@@ -71,6 +72,7 @@ fn intrinsic_uses_wait_node(op: IntrinsicOp) -> bool {
             | IntrinsicOp::AsyncWaitI32
             | IntrinsicOp::AsyncWaitI64
             | IntrinsicOp::AsyncWaitTaskScope
+            | IntrinsicOp::AsyncIoWait
     )
 }
 
@@ -959,6 +961,10 @@ impl<'a> FnEmitter<'a> {
             }
             Callee::Intrinsic(IntrinsicOp::AsyncWaitTaskScope) => {
                 self.emit_stackless_wait_task_scope(state_id, args, target, cancel)?;
+                Ok(true)
+            }
+            Callee::Intrinsic(IntrinsicOp::AsyncIoWait) => {
+                self.emit_stackless_io_wait(state_id, args, dest, target, cancel)?;
                 Ok(true)
             }
             Callee::Direct(fid)
@@ -2726,6 +2732,61 @@ entry:\n\
         }
 
         let _ = writeln!(self.out, "__zil_wts_canc_{state_id}:");
+        self.emit_stackless_cancel_jump(cancel);
+        Ok(())
+    }
+
+    fn emit_stackless_io_wait(
+        &mut self,
+        state_id: u32,
+        args: &[Operand],
+        dest: &Place,
+        target: BlockId,
+        cancel: Option<BlockId>,
+    ) -> Result<(), BodyEmitError> {
+        if args.len() != 2 {
+            return Err(BodyEmitError::new(
+                "AsyncIoWait expects (fd: i64, events: i32)",
+            ));
+        }
+        let (fd_v, _, _) = self.emit_operand(&args[0])?;
+        let (ev_v, _, _) = self.emit_operand(&args[1])?;
+        let (d_ptr0, _) = self.emit_place_ptr(dest)?;
+        let cancel_arg = if cancel.is_some() {
+            "%__cancel_ptr"
+        } else {
+            "null"
+        };
+        let r0 = self.fresh();
+        let _ = writeln!(
+            self.out,
+            "  {r0} = call i32 @__zil_async_io_arm(ptr %__wn_ptr, i64 {fd_v}, i32 {ev_v}, ptr {cancel_arg}, ptr {d_ptr0})"
+        );
+        let _ = writeln!(
+            self.out,
+            "  switch i32 {r0}, label %__zil_io_canc_{state_id} [ i32 0, label %bb{} i32 1, label %__zil_io_pend_{state_id} ]",
+            target.0
+        );
+        let _ = writeln!(self.out, "__zil_io_pend_{state_id}:");
+        let _ = writeln!(self.out, "  store i32 {state_id}, ptr %__st_ptr");
+        self.out.push_str("  ret i32 1\n");
+
+        let _ = writeln!(self.out, "__zil_resume_{state_id}:");
+        let (d_ptr1, _) = self.emit_place_ptr(dest)?;
+        let r1 = self.fresh();
+        let _ = writeln!(
+            self.out,
+            "  {r1} = call i32 @__zil_async_io_poll(ptr %__wn_ptr, ptr {cancel_arg}, ptr {d_ptr1})"
+        );
+        let _ = writeln!(
+            self.out,
+            "  switch i32 {r1}, label %__zil_io_canc_{state_id} [ i32 0, label %bb{} i32 1, label %__zil_io_rpend_{state_id} ]",
+            target.0
+        );
+        let _ = writeln!(self.out, "__zil_io_rpend_{state_id}:");
+        self.out.push_str("  ret i32 1\n");
+
+        let _ = writeln!(self.out, "__zil_io_canc_{state_id}:");
         self.emit_stackless_cancel_jump(cancel);
         Ok(())
     }
