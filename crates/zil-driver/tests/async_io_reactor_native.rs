@@ -793,6 +793,11 @@ fn main() -> i32 {
         "@WSAPoll",
         "@WSAStartup",
         "@ioctlsocket",
+        "@realloc",
+        "@__zil_io_chunks",
+        "@__zil_io_ent_lock",
+        "@__zil_async_waker_wake_batch",
+        "1048576",
         "@__zil_async_io_arm",
         "@__zil_async_io_poll",
         "@__zil_async_io_disarm",
@@ -803,10 +808,17 @@ fn main() -> i32 {
             "Win64 io reactor IR missing {required}"
         );
     }
-    for forbidden in ["@epoll_create1", "@epoll_ctl", "@epoll_wait", "@eventfd"] {
+    for forbidden in [
+        "@epoll_create1",
+        "@epoll_ctl",
+        "@epoll_wait",
+        "@eventfd",
+        "calloc(i64 16384, i64 80",
+        "calloc(i64 16385",
+    ] {
         assert!(
             !win_ir.contains(forbidden),
-            "Win64 io reactor IR must not contain Linux symbol {forbidden}"
+            "Win64 io reactor IR must not contain {forbidden}"
         );
     }
     // Also validate Linux io_reactor IR through the structured LLVM-API builder.
@@ -832,6 +844,25 @@ fn main() -> i32 {
     );
     let linux_ir =
         std::fs::read_to_string(format!("{}.ll", linux_out.display())).expect("read linux_io.ll");
+    for required in [
+        "@__zil_io_chunks",
+        "@__zil_io_fd_chunks",
+        "@__zil_io_ent_lock",
+        "@__zil_io_poll_once",
+        "@__zil_async_waker_wake_batch_local",
+        "1048576",
+    ] {
+        assert!(
+            linux_ir.contains(required),
+            "Linux io reactor IR missing {required}"
+        );
+    }
+    for forbidden in ["@__zil_io_reactor_thread", "calloc(i64 16384"] {
+        assert!(
+            !linux_ir.contains(forbidden),
+            "Linux io reactor IR must not contain {forbidden}"
+        );
+    }
     zil_backend_llvm::preflight_structured_ir(
         &linux_ir,
         "x86_64-unknown-linux-gnu",
@@ -868,6 +899,288 @@ fn main() -> i32 {
         "Win64 io reactor LLVM IR verification failed:\n{}",
         String::from_utf8_lossy(&check.stderr)
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_io_reactor_multichunk_20k_cycles_and_detached_recycling() {
+    let dir = temp_dir("linux-multichunk-20k-detached");
+    let src = r#"
+import std.task
+
+extern "C" fn pipe2(fds: i32~&, flags: i32) -> i32;
+extern "C" fn dup2(oldfd: i32, newfd: i32) -> i32;
+extern "C" fn read(fd: i32, buf: u8~&, count: usize) -> i64;
+extern "C" fn write(fd: i32, buf: u8^&, count: usize) -> i64;
+extern "C" fn close(fd: i32) -> i32;
+extern "C" fn getrlimit(res: i32, rlim: i64~&) -> i32;
+extern "C" fn setrlimit(res: i32, rlim: i64^&) -> i32;
+
+fn raise_nofile_if_possible(target: i64) -> i64 {
+    // RLIMIT_NOFILE = 7 on Linux x86_64: struct rlimit { rlim_cur: u64, rlim_max: u64 }
+    var rlim: [i64; 2] = [0i64, 0i64]
+    var rc: i32 = -1
+    unsafe { rc = getrlimit(7, rlim[0].~&) }
+    if rc != 0 { return 1024i64 }
+    var desired = target
+    if desired > rlim[1] { desired = rlim[1] }
+    if desired > rlim[0] {
+        rlim[0] = desired
+        unsafe { rc = setrlimit(7, rlim[0].^&) }
+        if rc == 0 { return desired }
+    }
+    return rlim[0]
+}
+
+// Part A: Place pipe fds above chunk boundaries (> 1024, > 2048) via dup2 to
+// exercise multi-chunk `@__zil_io_fd_chunks` lookup and cleanup.
+fn test_multichunk_high_fd(nofile_lim: i64) -> i32 {
+    var target_fd: i32 = 2500
+    if nofile_lim <= 2600i64 {
+        target_fd = i32(nofile_lim) - 64
+    }
+    if target_fd < 128 { return 1 }
+
+    var fds: [i32; 2] = [-1, -1]
+    var rc: i32 = -1
+    // O_NONBLOCK(2048) | O_CLOEXEC(524288) = 526336
+    unsafe { rc = pipe2(fds[0].~&, 526336) }
+    if rc != 0 { return 2 }
+    var hi_r: i32 = -1
+    unsafe { hi_r = dup2(fds[0], target_fd) }
+    unsafe { close(fds[0]) }
+    if hi_r != target_fd {
+        unsafe { close(fds[1]) }
+        return 3
+    }
+    let wfd = fds[1]
+    var got_byte: u8 = 0u8
+    s: {
+        let writer = go@s {
+            task.sleep_ms(2u64)
+            var b: [u8; 1] = [99u8]
+            unsafe { write(wfd, b[0].^&, 1usize) }
+        }
+        let ev = async_io_wait(i64(hi_r), 1)
+        if ev <= 0 {
+            writer.wait()
+            async_io_close(i64(hi_r))
+            unsafe { close(hi_r); close(wfd) }
+            return 4
+        }
+        var out: [u8; 1] = [0u8]
+        var n: i64 = -1i64
+        unsafe { n = read(hi_r, out[0].~&, 1usize) }
+        if n == 1i64 { got_byte = out[0] }
+        writer.wait()
+    }
+    async_io_close(i64(hi_r))
+    unsafe { close(hi_r); close(wfd) }
+    if got_byte != 99u8 { return 5 }
+    return 0
+}
+
+// Part B: 20,000 (> 16,384) register/wait/close cycles proving slot recycling,
+// epoch monotonicity, and zero fd leaks.
+fn test_20k_io_cycles() -> i32 {
+    var probe0: [i32; 2] = [-1, -1]
+    var rc0: i32 = -1
+    unsafe { rc0 = pipe2(probe0[0].~&, 526336) }
+    if rc0 != 0 { return 10 }
+    let base_fd = probe0[0]
+    unsafe { close(probe0[0]); close(probe0[1]) }
+
+    var round: i32 = 0
+    while round < 20000 {
+        var p: [i32; 2] = [-1, -1]
+        var r: i32 = -1
+        unsafe { r = pipe2(p[0].~&, 526336) }
+        if r != 0 { return 11 }
+        var msg: [u8; 1] = [u8(round & 255)]
+        unsafe { write(p[1], msg[0].^&, 1usize) }
+        // Register + close every cycle; every 500th cycle also parks on empty pipe.
+        if (round % 500) == 0 {
+            var tmp: [u8; 1] = [0u8]
+            unsafe { read(p[0], tmp[0].~&, 1usize) }
+            let rfd = p[0]
+            let wfd = p[1]
+            let ch: task.Chan<i32> = task.Chan.new(1i64)
+            w: {
+                let t = go@w {
+                    let _ = ch.recv()
+                    var b: [u8; 1] = [77u8]
+                    unsafe { write(wfd, b[0].^&, 1usize) }
+                }
+                let _ = ch.send(1)
+                let ev = async_io_wait(i64(rfd), 1)
+                if ev <= 0 {
+                    t.wait()
+                    async_io_close(i64(rfd))
+                    unsafe { close(rfd); close(wfd) }
+                    return 12
+                }
+                var out: [u8; 1] = [0u8]
+                var n: i64 = -1i64
+                unsafe { n = read(rfd, out[0].~&, 1usize) }
+                t.wait()
+                if n != 1i64 || out[0] != 77u8 {
+                    async_io_close(i64(rfd))
+                    unsafe { close(rfd); close(wfd) }
+                    return 13
+                }
+            }
+            async_io_close(i64(rfd))
+            unsafe { close(rfd); close(wfd) }
+        } else {
+            // Fast immediate-ready epoll registration + close cycle (>16,384 unique cycles).
+            let ev = async_io_wait(i64(p[0]), 1)
+            async_io_close(i64(p[0]))
+            unsafe { close(p[0]); close(p[1]) }
+            if ev <= 0 { return 14 }
+        }
+        round += 1
+    }
+
+    var probe1: [i32; 2] = [-1, -1]
+    var rc1: i32 = -1
+    unsafe { rc1 = pipe2(probe1[0].~&, 526336) }
+    if rc1 != 0 { return 15 }
+    let end_fd = probe1[0]
+    unsafe { close(probe1[0]); close(probe1[1]) }
+    if end_fd != base_fd { return 16 }
+    return 0
+}
+
+// Part C: 20,000 detached `let _ = go@conns ...` tasks inside a single long-lived
+// scope verifying detached block recycling (bounded memory + exact count).
+fn detached_worker(done_cnt: AtomicI64^, v: i64) {
+    yield_now()
+    let _ = atomic_fetch_add_ordered(done_cnt, v, MemoryOrder.AcqRel)
+}
+
+fn test_20k_detached_recycling() -> i32 {
+    let done_cnt = AtomicI64.new(0i64)
+    conns: {
+        var wave: i64 = 0i64
+        while wave < 200i64 {
+            var i: i64 = 0i64
+            while i < 100i64 {
+                let _ = go@conns detached_worker(done_cnt^, 1i64)
+                i += 1i64
+            }
+            let target = (wave + 1i64) * 100i64
+            while atomic_load_ordered(done_cnt^, MemoryOrder.Acquire) < target {
+                yield_now()
+            }
+            wave += 1i64
+        }
+    }
+    if atomic_load_ordered(done_cnt^, MemoryOrder.Acquire) != 20000i64 {
+        return 20
+    }
+    return 0
+}
+
+fn main() -> i32 {
+    let lim = raise_nofile_if_possible(4096i64)
+    let r1 = test_multichunk_high_fd(lim)
+    if r1 != 0 { return r1 }
+    let r2 = test_20k_io_cycles()
+    if r2 != 0 { return r2 }
+    let r3 = test_20k_detached_recycling()
+    if r3 != 0 { return r3 }
+    return 0
+}
+"#;
+    for (label, backend, opt) in backend_configs() {
+        let exe = dir.join(format!("mc_{label}"));
+        let unit = SourceUnit::new(FileId(0), ModuleId(0), "mc.zil", src);
+        let rep = compile_source(
+            &unit,
+            &CompileOptions {
+                stop_after: Stage::Build,
+                optimization: opt,
+                backend,
+                output: Some(exe.clone()),
+                codegen: CodegenOptions { units: 1, jobs: 1 },
+                ..CompileOptions::default()
+            },
+        );
+        assert_eq!(
+            rep.status,
+            ResultCategory::Success,
+            "multichunk_20k_detached ({label}) build failed: {:?}",
+            rep.diagnostics
+        );
+        let run = Command::new(&exe)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run multichunk_20k_detached");
+        assert_eq!(
+            run.status.code(),
+            Some(0),
+            "multichunk_20k_detached ({label}) failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+
+    // Also run under ASAN/LSAN and TSAN on Linux!
+    let ll_out = dir.join("mc_san");
+    let unit = SourceUnit::new(FileId(0), ModuleId(0), "mc_san.zil", src);
+    let rep = compile_source(
+        &unit,
+        &CompileOptions {
+            stop_after: Stage::Build,
+            optimization: Optimization::O2,
+            backend: NativeBackend::Clang,
+            clang: Some(PathBuf::from("/bin/true")),
+            output: Some(ll_out.clone()),
+            codegen: CodegenOptions { units: 1, jobs: 1 },
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(rep.status, ResultCategory::Success, "{:?}", rep.diagnostics);
+    let ll_path = PathBuf::from(format!("{}.ll", ll_out.display()));
+    for (label, flag) in [
+        ("asan", "-fsanitize=address"),
+        ("tsan", "-fsanitize=thread"),
+    ] {
+        let bin = dir.join(format!("mc_{label}"));
+        let build = Command::new("clang")
+            .args([
+                "-O1",
+                flag,
+                "-fno-omit-frame-pointer",
+                "-Wno-override-module",
+            ])
+            .arg(&ll_path)
+            .args(["-o"])
+            .arg(&bin)
+            .args(["-pthread", "-lm"])
+            .output()
+            .expect("invoke clang sanitizer");
+        assert!(
+            build.status.success(),
+            "clang {flag} failed:\n{}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let run = Command::new(&bin)
+            .env("ASAN_OPTIONS", "detect_leaks=1:halt_on_error=1")
+            .env("TSAN_OPTIONS", "halt_on_error=1")
+            .output()
+            .expect("run sanitizer binary");
+        assert_eq!(
+            run.status.code(),
+            Some(0),
+            "multichunk_20k_detached ({label}) failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

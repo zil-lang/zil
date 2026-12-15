@@ -16,21 +16,133 @@
 
 use std::fmt::Write as _;
 
-pub(super) fn emit_defs(out: &mut String, is_windows: bool) {
+pub(super) fn emit_defs(out: &mut String, is_windows: bool, uses_async_io: bool) {
     let entry_ret_ty = if is_windows { "i32" } else { "ptr" };
+    let linux_io_driver = uses_async_io && !is_windows;
+    let cv_slp_global = if linux_io_driver {
+        "@__zil_exec_cv_sleeping = internal global i32 0\n"
+    } else {
+        ""
+    };
+    let wake_io_prefix = if linux_io_driver {
+        "  %dp = load atomic i32, ptr @__zil_io_driver_parked seq_cst, align 4\n\
+  %has_dp = icmp ne i32 %dp, 0\n\
+  br i1 %has_dp, label %wake_evfd, label %chk_cv_slp\n\
+wake_evfd:\n\
+  call void @__zil_io_wake_eventfd()\n\
+  br i1 %broadcast, label %chk_cv_slp, label %ret_early\n\
+chk_cv_slp:\n\
+  %cvs = load atomic i32, ptr @__zil_exec_cv_sleeping seq_cst, align 4\n\
+  %has_cvs = icmp sgt i32 %cvs, 0\n\
+  br i1 %has_cvs, label %lock_cv, label %ret_early\n\
+ret_early:\n\
+  ret void\n\
+lock_cv:\n"
+    } else {
+        ""
+    };
+    let io_alloca = if linux_io_driver {
+        "  %io_out = alloca ptr\n"
+    } else {
+        ""
+    };
+    let periodic_io_ir = if linux_io_driver {
+        "  %p_io_did = call i1 @__zil_io_poll_once(i32 %wid, i32 0, i32 0, ptr %io_out)\n\
+  %p_io_w = load ptr, ptr %io_out\n\
+  %p_io_ok = icmp ne ptr %p_io_w, null\n\
+  br i1 %p_io_ok, label %run_waker, label %periodic_inj\n"
+    } else {
+        "  br label %periodic_inj\n"
+    };
+    let periodic_io_phi = if linux_io_driver {
+        ", [ %p_io_w, %periodic_io ], [ %s_io_w, %io_park_got ]"
+    } else {
+        ""
+    };
+    let search_fail_io_ir = if linux_io_driver {
+        "  %s_dl = call i64 @__zil_async_timer_earliest_ns()\n\
+  %s_no_t = icmp eq i64 %s_dl, 9223372036854775807\n\
+  br i1 %s_no_t, label %io_park_inf, label %io_park_timed\n\
+io_park_inf:\n\
+  br label %io_park_call\n\
+io_park_timed:\n\
+  %s_now = call i64 @__zil_os_now_ns()\n\
+  %s_due = icmp ule i64 %s_dl, %s_now\n\
+  br i1 %s_due, label %next_work, label %io_calc_ms\n\
+io_calc_ms:\n\
+  %s_diff = sub i64 %s_dl, %s_now\n\
+  %s_r = add i64 %s_diff, 999999\n\
+  %s_ms64 = udiv i64 %s_r, 1000000\n\
+  %s_gt = icmp ugt i64 %s_ms64, 60000\n\
+  %s_cl = select i1 %s_gt, i64 60000, i64 %s_ms64\n\
+  %s_lt1 = icmp ult i64 %s_cl, 1\n\
+  %s_cl2 = select i1 %s_lt1, i64 1, i64 %s_cl\n\
+  %s_ms32 = trunc i64 %s_cl2 to i32\n\
+  br label %io_park_call\n\
+io_park_call:\n\
+  %io_tms = phi i32 [ -1, %io_park_inf ], [ %s_ms32, %io_calc_ms ]\n\
+  %did_io = call i1 @__zil_io_poll_once(i32 %wid, i32 %nw, i32 %io_tms, ptr %io_out)\n\
+  br i1 %did_io, label %io_park_got, label %cv_sleep_enter\n\
+io_park_got:\n\
+  %s_io_w = load ptr, ptr %io_out\n\
+  %s_io_ok = icmp ne ptr %s_io_w, null\n\
+  br i1 %s_io_ok, label %run_waker, label %next_work\n\
+cv_sleep_enter:\n"
+    } else {
+        ""
+    };
+    let cv_slp_inc = if linux_io_driver {
+        "  %__cvs_inc = atomicrmw add ptr @__zil_exec_cv_sleeping, i32 1 seq_cst, align 4\n"
+    } else {
+        ""
+    };
+    let cv_slp_dec_a = if linux_io_driver {
+        "  %__cvs_a = atomicrmw sub ptr @__zil_exec_cv_sleeping, i32 1 seq_cst, align 4\n"
+    } else {
+        ""
+    };
+    let cv_slp_dec_d = if linux_io_driver {
+        "  %__cvs_d = atomicrmw sub ptr @__zil_exec_cv_sleeping, i32 1 seq_cst, align 4\n"
+    } else {
+        ""
+    };
     let _ = write!(
         out,
         "\n@__zil_exec_init_state = internal global i32 0\n\
 @__zil_exec_nworkers = internal global i32 0\n\
 @__zil_exec_mu = internal global [8 x i64] zeroinitializer\n\
 @__zil_exec_cv = internal global [8 x i64] zeroinitializer\n\
-@__zil_exec_inj_head = internal global i64 0\n\
+@__zil_exec_inj_lock = internal global i32 0\n\
+@__zil_exec_inj_head = internal global ptr null\n\
+@__zil_exec_inj_tail = internal global ptr null\n\
+@__zil_exec_inj_len = internal global i32 0\n\
 @__zil_exec_sleeping = internal global i32 0\n\
+{cv_slp_global}\
 @__zil_exec_searching = internal global i32 0\n\
 @__zil_exec_workers = internal global [16 x %__zil_worker_q] zeroinitializer\n\
 @__zil_tls_worker_id = internal thread_local global i32 -1\n\
 @__zil_tls_runnext = internal thread_local global ptr null\n\
 @__zil_tls_rng = internal thread_local global i32 246353424\n\
+define internal void @__zil_inj_lock() {{\n\
+entry:\n\
+  br label %try_lock\n\
+try_lock:\n\
+  %cas = cmpxchg ptr @__zil_exec_inj_lock, i32 0, i32 1 acquire monotonic\n\
+  %won = extractvalue {{ i32, i1 }} %cas, 1\n\
+  br i1 %won, label %done, label %spin\n\
+spin:\n\
+  call void @llvm.x86.sse2.pause()\n\
+  %v = load atomic i32, ptr @__zil_exec_inj_lock monotonic, align 4\n\
+  %free = icmp eq i32 %v, 0\n\
+  br i1 %free, label %try_lock, label %spin\n\
+done:\n\
+  ret void\n\
+}}\n\
+define internal void @__zil_inj_unlock() {{\n\
+entry:\n\
+  store atomic i32 0, ptr @__zil_exec_inj_lock release, align 4\n\
+  ret void\n\
+}}\n\
 define internal void @__zil_async_exec_ensure() {{\n\
 entry:\n\
   %s0 = load atomic i32, ptr @__zil_exec_init_state acquire, align 4\n\
@@ -68,6 +180,7 @@ done:\n\
 }}\n\
 define internal void @__zil_async_pool_wake_sleepers(i1 %broadcast) {{\n\
 entry:\n\
+{wake_io_prefix}\
   call void @__zil_os_mu_lock(ptr @__zil_exec_mu)\n\
   br i1 %broadcast, label %do_bc, label %do_sig\n\
 do_bc:\n\
@@ -83,17 +196,26 @@ unlock:\n\
 define internal void @__zil_async_pool_enqueue_chain(ptr %first, ptr %last, i32 %count) {{\n\
 entry:\n\
   call void @__zil_async_exec_ensure()\n\
-  %fi = ptrtoint ptr %first to i64\n\
   %lnx_p = getelementptr inbounds %__zil_waker, ptr %last, i32 0, i32 4\n\
-  br label %cas_loop\n\
-cas_loop:\n\
-  %old_i = load atomic i64, ptr @__zil_exec_inj_head acquire, align 8\n\
-  %old_p = inttoptr i64 %old_i to ptr\n\
-  store ptr %old_p, ptr %lnx_p\n\
-  %cas = cmpxchg ptr @__zil_exec_inj_head, i64 %old_i, i64 %fi seq_cst acquire\n\
-  %won = extractvalue {{ i64, i1 }} %cas, 1\n\
-  br i1 %won, label %chk_wake, label %cas_loop\n\
-chk_wake:\n\
+  store ptr null, ptr %lnx_p\n\
+  call void @__zil_inj_lock()\n\
+  %tl = load ptr, ptr @__zil_exec_inj_tail\n\
+  %was_empty = icmp eq ptr %tl, null\n\
+  br i1 %was_empty, label %set_empty, label %append_tail\n\
+set_empty:\n\
+  store ptr %first, ptr @__zil_exec_inj_head\n\
+  store ptr %last, ptr @__zil_exec_inj_tail\n\
+  br label %upd_len\n\
+append_tail:\n\
+  %tnx_p = getelementptr inbounds %__zil_waker, ptr %tl, i32 0, i32 4\n\
+  store ptr %first, ptr %tnx_p\n\
+  store ptr %last, ptr @__zil_exec_inj_tail\n\
+  br label %upd_len\n\
+upd_len:\n\
+  %l0 = load i32, ptr @__zil_exec_inj_len\n\
+  %l1 = add i32 %l0, %count\n\
+  store atomic i32 %l1, ptr @__zil_exec_inj_len seq_cst, align 4\n\
+  call void @__zil_inj_unlock()\n\
   %slp = load atomic i32, ptr @__zil_exec_sleeping seq_cst, align 4\n\
   %has_slp = icmp sgt i32 %slp, 0\n\
   br i1 %has_slp, label %chk_multi, label %done\n\
@@ -107,6 +229,67 @@ chk_search:\n\
 do_wake:\n\
   call void @__zil_async_pool_wake_sleepers(i1 %is_multi)\n\
   br label %done\n\
+done:\n\
+  ret void\n\
+}}\n\
+define internal void @__zil_async_pool_dispatch_batch(i32 %wid, ptr %first, ptr %last, i32 %count) {{\n\
+entry:\n\
+  %w64 = sext i32 %wid to i64\n\
+  %mq = getelementptr inbounds [16 x %__zil_worker_q], ptr @__zil_exec_workers, i64 0, i64 %w64\n\
+  %mhp = getelementptr inbounds %__zil_worker_q, ptr %mq, i32 0, i32 0\n\
+  %mtp = getelementptr inbounds %__zil_worker_q, ptr %mq, i32 0, i32 2\n\
+  %mh_pk = load atomic i64, ptr %mhp acquire, align 8\n\
+  %m_steal = lshr i64 %mh_pk, 32\n\
+  %m_t0 = load i64, ptr %mtp\n\
+  %m_diff = sub i64 %m_t0, %m_steal\n\
+  %m_used = and i64 %m_diff, 4294967295\n\
+  %room_raw = sub i64 256, %m_used\n\
+  %cap64 = icmp ugt i64 %room_raw, 64\n\
+  %lim0 = select i1 %cap64, i64 64, i64 %room_raw\n\
+  %nw0 = load atomic i32, ptr @__zil_exec_nworkers acquire, align 4\n\
+  %nw_ok = icmp sgt i32 %nw0, 0\n\
+  %nw = select i1 %nw_ok, i32 %nw0, i32 1\n\
+  %sh32 = sdiv i32 %count, %nw\n\
+  %sh_pos = icmp sgt i32 %sh32, 0\n\
+  %sh_cl = select i1 %sh_pos, i32 %sh32, i32 0\n\
+  %sh64 = zext i32 %sh_cl to i64\n\
+  %use_sh = icmp ult i64 %sh64, %lim0\n\
+  %limit = select i1 %use_sh, i64 %sh64, i64 %lim0\n\
+  br label %fill_loop\n\
+fill_loop:\n\
+  %cur = phi ptr [ %first, %entry ], [ %cnx, %fill_step ]\n\
+  %cnt = phi i64 [ 0, %entry ], [ %cnt1, %fill_step ]\n\
+  %has_c = icmp ne ptr %cur, null\n\
+  %under = icmp ult i64 %cnt, %limit\n\
+  %go = and i1 %has_c, %under\n\
+  br i1 %go, label %fill_step, label %fill_done\n\
+fill_step:\n\
+  %cnx_p = getelementptr inbounds %__zil_waker, ptr %cur, i32 0, i32 4\n\
+  %cnx = load ptr, ptr %cnx_p\n\
+  store ptr null, ptr %cnx_p\n\
+  %mi_raw = add i64 %m_t0, %cnt\n\
+  %mi = and i64 %mi_raw, 255\n\
+  %mslot = getelementptr inbounds %__zil_worker_q, ptr %mq, i32 0, i32 4, i64 %mi\n\
+  store ptr %cur, ptr %mslot\n\
+  %cnt1 = add i64 %cnt, 1\n\
+  br label %fill_loop\n\
+fill_done:\n\
+  %pushed = icmp ugt i64 %cnt, 0\n\
+  br i1 %pushed, label %pub_tail, label %chk_rem\n\
+pub_tail:\n\
+  %m_t1 = add i64 %m_t0, %cnt\n\
+  store atomic i64 %m_t1, ptr %mtp seq_cst, align 8\n\
+  br label %chk_rem\n\
+chk_rem:\n\
+  %has_rem = icmp ne ptr %cur, null\n\
+  br i1 %has_rem, label %push_rem, label %done\n\
+push_rem:\n\
+  %cnt32 = trunc i64 %cnt to i32\n\
+  %rem_c = sub i32 %count, %cnt32\n\
+  %rc_ok = icmp sgt i32 %rem_c, 0\n\
+  %rc_final = select i1 %rc_ok, i32 %rem_c, i32 1\n\
+  call void @__zil_async_pool_enqueue_chain(ptr %cur, ptr %last, i32 %rc_final)\n\
+  ret void\n\
 done:\n\
   ret void\n\
 }}\n\
@@ -275,20 +458,30 @@ ret_null:\n\
 }}\n\
 define internal ptr @__zil_ws_pop_injector(i32 %wid) {{\n\
 entry:\n\
-  %h0 = load atomic i64, ptr @__zil_exec_inj_head acquire, align 8\n\
-  %is0 = icmp eq i64 %h0, 0\n\
-  br i1 %is0, label %ret_null, label %take_all\n\
-take_all:\n\
-  %taken_i = atomicrmw xchg ptr @__zil_exec_inj_head, i64 0 seq_cst, align 8\n\
-  %got0 = icmp eq i64 %taken_i, 0\n\
-  br i1 %got0, label %ret_null, label %split\n\
-split:\n\
-  %first = inttoptr i64 %taken_i to ptr\n\
+  %l0 = load atomic i32, ptr @__zil_exec_inj_len acquire, align 4\n\
+  %is0 = icmp sle i32 %l0, 0\n\
+  br i1 %is0, label %ret_null, label %take_locked\n\
+take_locked:\n\
+  call void @__zil_inj_lock()\n\
+  %first = load ptr, ptr @__zil_exec_inj_head\n\
+  %got0 = icmp eq ptr %first, null\n\
+  br i1 %got0, label %unlock_null, label %pop_head\n\
+unlock_null:\n\
+  call void @__zil_inj_unlock()\n\
+  ret ptr null\n\
+pop_head:\n\
   %fnx_p = getelementptr inbounds %__zil_waker, ptr %first, i32 0, i32 4\n\
   %next0 = load ptr, ptr %fnx_p\n\
   store ptr null, ptr %fnx_p\n\
+  %cur_len = load i32, ptr @__zil_exec_inj_len\n\
   %only1 = icmp eq ptr %next0, null\n\
-  br i1 %only1, label %ret_first, label %fill_local_init\n\
+  br i1 %only1, label %finish_one, label %fill_local_init\n\
+finish_one:\n\
+  store ptr null, ptr @__zil_exec_inj_head\n\
+  store ptr null, ptr @__zil_exec_inj_tail\n\
+  store atomic i32 0, ptr @__zil_exec_inj_len release, align 4\n\
+  call void @__zil_inj_unlock()\n\
+  ret ptr %first\n\
 fill_local_init:\n\
   %w64 = sext i32 %wid to i64\n\
   %mq = getelementptr inbounds [16 x %__zil_worker_q], ptr @__zil_exec_workers, i64 0, i64 %w64\n\
@@ -301,7 +494,17 @@ fill_local_init:\n\
   %m_used = and i64 %m_diff, 4294967295\n\
   %room_raw = sub i64 256, %m_used\n\
   %cap64 = icmp ugt i64 %room_raw, 64\n\
-  %limit = select i1 %cap64, i64 64, i64 %room_raw\n\
+  %lim0 = select i1 %cap64, i64 64, i64 %room_raw\n\
+  %nw0 = load atomic i32, ptr @__zil_exec_nworkers acquire, align 4\n\
+  %nw_ok = icmp sgt i32 %nw0, 0\n\
+  %nw = select i1 %nw_ok, i32 %nw0, i32 1\n\
+  %rem_after1 = sub i32 %cur_len, 1\n\
+  %share32 = sdiv i32 %rem_after1, %nw\n\
+  %share_pos = icmp sgt i32 %share32, 0\n\
+  %share_cl = select i1 %share_pos, i32 %share32, i32 0\n\
+  %share64 = zext i32 %share_cl to i64\n\
+  %use_sh = icmp ult i64 %share64, %lim0\n\
+  %limit = select i1 %use_sh, i64 %share64, i64 %lim0\n\
   br label %fill_loop\n\
 fill_loop:\n\
   %cur = phi ptr [ %next0, %fill_local_init ], [ %cnx, %fill_step ]\n\
@@ -321,46 +524,38 @@ fill_step:\n\
   %cnt1 = add i64 %cnt, 1\n\
   br label %fill_loop\n\
 fill_done:\n\
+  store ptr %cur, ptr @__zil_exec_inj_head\n\
+  %now_empty = icmp eq ptr %cur, null\n\
+  br i1 %now_empty, label %clr_tail, label %upd_rem_len\n\
+clr_tail:\n\
+  store ptr null, ptr @__zil_exec_inj_tail\n\
+  br label %upd_rem_len\n\
+upd_rem_len:\n\
+  %cnt32 = trunc i64 %cnt to i32\n\
+  %popped = add i32 %cnt32, 1\n\
+  %rem_raw = sub i32 %cur_len, %popped\n\
+  %rem_neg = icmp slt i32 %rem_raw, 0\n\
+  %rem_len = select i1 %rem_neg, i32 0, i32 %rem_raw\n\
+  %final_len = select i1 %now_empty, i32 0, i32 %rem_len\n\
+  store atomic i32 %final_len, ptr @__zil_exec_inj_len release, align 4\n\
+  call void @__zil_inj_unlock()\n\
   %pushed = icmp ugt i64 %cnt, 0\n\
-  br i1 %pushed, label %pub_tail, label %chk_rem\n\
+  br i1 %pushed, label %pub_tail, label %chk_wake\n\
 pub_tail:\n\
   %m_t1 = add i64 %m_t0, %cnt\n\
   store atomic i64 %m_t1, ptr %mtp seq_cst, align 8\n\
-  br label %chk_rem\n\
-chk_rem:\n\
-  %has_rem = icmp ne ptr %cur, null\n\
-  br i1 %has_rem, label %put_back_fast, label %chk_wake_for_local\n\
-put_back_fast:\n\
-  %rem_i = ptrtoint ptr %cur to i64\n\
-  %fast_cas = cmpxchg ptr @__zil_exec_inj_head, i64 0, i64 %rem_i seq_cst acquire\n\
-  %fast_ok = extractvalue {{ i64, i1 }} %fast_cas, 1\n\
-  br i1 %fast_ok, label %wake_rem, label %find_tail_loop\n\
-find_tail_loop:\n\
-  %ft = phi ptr [ %cur, %put_back_fast ], [ %ft_nx, %find_tail_step ]\n\
-  %ft_p = getelementptr inbounds %__zil_waker, ptr %ft, i32 0, i32 4\n\
-  %ft_nx = load ptr, ptr %ft_p\n\
-  %ft_end = icmp eq ptr %ft_nx, null\n\
-  br i1 %ft_end, label %splice_rem, label %find_tail_step\n\
-find_tail_step:\n\
-  br label %find_tail_loop\n\
-splice_rem:\n\
-  call void @__zil_async_pool_enqueue_chain(ptr %cur, ptr %ft, i32 2)\n\
-  br label %ret_first\n\
-wake_rem:\n\
-  %slp_r = load atomic i32, ptr @__zil_exec_sleeping seq_cst, align 4\n\
-  %has_slp_r = icmp sgt i32 %slp_r, 0\n\
-  br i1 %has_slp_r, label %do_wake_r, label %ret_first\n\
-do_wake_r:\n\
-  call void @__zil_async_pool_wake_sleepers(i1 true)\n\
-  br label %ret_first\n\
-chk_wake_for_local:\n\
-  br i1 %pushed, label %chk_slp_l, label %ret_first\n\
-chk_slp_l:\n\
+  br label %chk_wake\n\
+chk_wake:\n\
+  %has_rem = icmp sgt i32 %final_len, 0\n\
+  %any_more = or i1 %has_rem, %pushed\n\
+  br i1 %any_more, label %chk_slp, label %ret_first\n\
+chk_slp:\n\
   %slp_l = load atomic i32, ptr @__zil_exec_sleeping seq_cst, align 4\n\
   %has_slp_l = icmp sgt i32 %slp_l, 0\n\
   br i1 %has_slp_l, label %do_wake_l, label %ret_first\n\
 do_wake_l:\n\
-  call void @__zil_async_pool_wake_sleepers(i1 false)\n\
+  %bc = icmp sgt i32 %final_len, 1\n\
+  call void @__zil_async_pool_wake_sleepers(i1 %bc)\n\
   br label %ret_first\n\
 ret_first:\n\
   ret ptr %first\n\
@@ -400,8 +595,8 @@ push_inj:\n\
 }}\n\
 define internal i1 @__zil_ws_any_work_visible(i32 %nw) {{\n\
 entry:\n\
-  %inj = load atomic i64, ptr @__zil_exec_inj_head seq_cst, align 8\n\
-  %has_inj = icmp ne i64 %inj, 0\n\
+  %inj = load atomic i32, ptr @__zil_exec_inj_len seq_cst, align 4\n\
+  %has_inj = icmp sgt i32 %inj, 0\n\
   br i1 %has_inj, label %ret_true, label %scan_init\n\
 scan_init:\n\
   br label %scan_loop\n\
@@ -439,6 +634,7 @@ entry:\n\
   %seed = select i1 %seed_z, i32 1, i32 %seed1\n\
   store i32 %seed, ptr @__zil_tls_rng\n\
   %exp_buf = alloca [32 x ptr]\n\
+{io_alloca}\
   %tick = alloca i32\n\
   %lifo = alloca i32\n\
   store i32 0, ptr %tick\n\
@@ -454,7 +650,9 @@ next_work:\n\
 periodic_check:\n\
   %p_exp = call i32 @__zil_async_timer_pop_expired(ptr %exp_buf, i32 32)\n\
   %p_has_exp = icmp sgt i32 %p_exp, 0\n\
-  br i1 %p_has_exp, label %fire_timers, label %periodic_inj\n\
+  br i1 %p_has_exp, label %fire_timers, label %periodic_io\n\
+periodic_io:\n\
+{periodic_io_ir}\
 periodic_inj:\n\
   %pi_w = call ptr @__zil_ws_pop_injector(i32 %wid)\n\
   %pi_ok = icmp ne ptr %pi_w, null\n\
@@ -562,8 +760,10 @@ notify_next:\n\
   br label %run_waker\n\
 search_fail:\n\
   %__sdec_fail = atomicrmw sub ptr @__zil_exec_searching, i32 1 acq_rel, align 4\n\
+{search_fail_io_ir}\
   call void @__zil_os_mu_lock(ptr @__zil_exec_mu)\n\
   %__slp_inc = atomicrmw add ptr @__zil_exec_sleeping, i32 1 seq_cst, align 4\n\
+{cv_slp_inc}\
   %any_v = call i1 @__zil_ws_any_work_visible(i32 %nw)\n\
   br i1 %any_v, label %abort_sleep, label %chk_timer_sleep\n\
 chk_timer_sleep:\n\
@@ -581,15 +781,17 @@ wait_forever:\n\
   call void @__zil_os_cv_wait(ptr @__zil_exec_cv, ptr @__zil_exec_mu)\n\
   br label %wake_from_sleep\n\
 abort_sleep:\n\
+{cv_slp_dec_a}\
   %__slp_a = atomicrmw sub ptr @__zil_exec_sleeping, i32 1 seq_cst, align 4\n\
   call void @__zil_os_mu_unlock(ptr @__zil_exec_mu)\n\
   br label %next_work\n\
 wake_from_sleep:\n\
+{cv_slp_dec_d}\
   %__slp_d = atomicrmw sub ptr @__zil_exec_sleeping, i32 1 seq_cst, align 4\n\
   call void @__zil_os_mu_unlock(ptr @__zil_exec_mu)\n\
   br label %next_work\n\
 run_waker:\n\
-  %hd = phi ptr [ %pi_w, %periodic_inj ], [ %rn, %use_lifo ], [ %loc_w, %try_local ], [ %inj_w, %try_inj ], [ %rn_d, %use_deferred_rn ], [ %found_w, %search_won ], [ %found_w, %chk_notify_next ], [ %found_w, %notify_next ]\n\
+  %hd = phi ptr [ %pi_w, %periodic_inj ], [ %rn, %use_lifo ], [ %loc_w, %try_local ], [ %inj_w, %try_inj ], [ %rn_d, %use_deferred_rn ], [ %found_w, %search_won ], [ %found_w, %chk_notify_next ], [ %found_w, %notify_next ]{periodic_io_phi}\n\
   %wst_p = getelementptr inbounds %__zil_waker, ptr %hd, i32 0, i32 0\n\
   %__wprev = atomicrmw xchg ptr %wst_p, i32 1 seq_cst, align 4\n\
   %tp = getelementptr inbounds %__zil_waker, ptr %hd, i32 0, i32 2\n\

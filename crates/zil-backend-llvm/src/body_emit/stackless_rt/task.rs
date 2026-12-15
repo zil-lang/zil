@@ -3,29 +3,32 @@
 //! elided finish, wake-driven `wait`/`cancel`/`drain`, and quiescence cleanup.
 //!
 //! Layout of `%__zil_async_scope`:
-//! - `0: ptr head` (intrusive singly-linked list of tasks)
+//! - `0: ptr head` (intrusive FIFO singly-linked list of active tasks; oldest at head)
 //! - `1: i32 done_epoch` (atomic, bumped only when `waiters > 0`)
 //! - `2: i32 waiters` (atomic sticky flag: 1 iff scope-epoch waiter registered)
 //! - `3: ptr slab_head` (linked list of bump-allocated slab chunks; first 16 bytes = `{ ptr next, i64 _pad }`)
 //! - `4: ptr bump_cur`
 //! - `5: ptr bump_end`
-//! - `6: i64 next_slab_sz` (starts at 4096, doubles up to 262144)
+//! - `6: i64 next_slab_sz` (starts at 4096, doubles up to 65536)
+//! - `7: ptr tail` (tail of intrusive FIFO active task list; newest at tail)
+//! - `8: ptr recycle_head` (free-list of finished detached contiguous task blocks)
+//! - `9: i32 has_detached` (atomic sticky flag: 1 iff any handle in scope was dropped)
 //!
 //! Layout of `%__zil_async_task`:
 //! - `0: i32 state_word` (atomic bitfield: `bits 0..1` = `0` Running / `1` Ready / `2` Cancelled; `bit 2 (4)` = `HAS_WAITER`)
 //! - `1: i32 cancel_flag` (atomic: `0` = active, `1` = cancel requested)
 //! - `2: i32 pinned` (`0` = M:N pool task, `1` = cooperative owner-thread task)
-//! - `3: i32 quiesced` (atomic bitfield: `bit 0 (1)` = `QUIESCED`; `bit 1 (2)` = `HAS_Q_WAITER`)
-//! - `4: i32 handle_dropped` (atomic)
+//! - `3: i32 quiesced` (atomic bitfield: `bit 0 (1)` = `QUIESCED`, final access to `%task` in `task_finish`; `bit 1 (2)` = `HAS_Q_WAITER`)
+//! - `4: i32 handle_dropped` (atomic; set as final store in `drop_handle`)
 //! - `5: i32 result_consumed` (`0` = owns result if Ready, `1` = moved/dropped)
 //! - `6: i32 in_step` (reentrancy guard for owner-thread cooperative stepping)
-//! - `7: i64 _pad`
+//! - `7: i64 block_cap` (byte capacity of contiguous `(task + env + res + frame)` block)
 //! - `8: ptr frame` (stackless frame or direct closure env)
 //! - `9: ptr poll_fn` (`i32 (ptr %frame, ptr %res_ptr, ptr %cancel_ptr)`)
 //! - `10: ptr drop_fn` (`void (ptr %frame)` or `null`)
-//! - `11: ptr res_ptr` (slab-allocated result slot or `null`)
+//! - `11: ptr res_ptr` (contiguous result slot or `null`)
 //! - `12: ptr res_drop_fn` (`void (ptr %res_ptr)` or `null`)
-//! - `13: ptr next` (intrusive list link in owning `%__zil_async_scope`)
+//! - `13: ptr next` (intrusive list link in owning `%__zil_async_scope` or `recycle_head`)
 //! - `14: ptr scope` (back-pointer to owning `%__zil_async_scope`)
 //! - `15: %__zil_waker waker`
 //!
@@ -51,15 +54,16 @@ pub(super) fn emit_defs(out: &mut String, linkage: &str, uses_bounded_async: boo
   %st_dh_raw = load atomic i32, ptr %st_dh_p acquire, align 4\n\
   %st_dh0 = and i32 %st_dh_raw, 3\n\
   %q_dh = icmp ne i32 %st_dh0, 0\n\
-  br i1 %q_dh, label %quiesced, label %done\n\
+  br i1 %q_dh, label %quiesced, label %mark_det\n\
 quiesced:\n\
   call void @__zil_async_task_drop_result(ptr %task)\n\
-  br label %done\n"
+  br label %mark_det\n"
     } else {
-        "  br label %done\n"
+        "  br label %mark_det\n"
     };
 
-    // 1. `@__zil_async_scope_new`, `@__zil_async_scope_alloc`, `@__zil_async_scope_free_slabs`, `@__zil_async_scope_drop`
+    // 1. `@__zil_async_scope_new`, `@__zil_async_scope_alloc`, `@__zil_async_scope_alloc_task`,
+    //    `@__zil_async_scope_free_slabs`, `@__zil_async_scope_drop`
     let _ = write!(
         out,
         "\ndefine {linkage}ptr @__zil_async_scope_new() {{\n\
@@ -126,6 +130,125 @@ link:\n\
   store i64 %ns_next, ptr %ns_p\n\
   ret ptr %res\n\
 }}\n\
+define {linkage}ptr @__zil_async_scope_alloc_task(ptr %scope, i64 %bytes) {{\n\
+entry:\n\
+  %b0 = add i64 %bytes, 15\n\
+  %aligned0 = and i64 %b0, -16\n\
+  %is0 = icmp eq i64 %aligned0, 0\n\
+  %aligned = select i1 %is0, i64 16, i64 %aligned0\n\
+  %det_p = getelementptr inbounds %__zil_async_scope, ptr %scope, i32 0, i32 9\n\
+  %det = load atomic i32, ptr %det_p acquire, align 4\n\
+  %has_det = icmp ne i32 %det, 0\n\
+  br i1 %has_det, label %sweep_init, label %alloc_fresh\n\
+sweep_init:\n\
+  %hd_p = getelementptr inbounds %__zil_async_scope, ptr %scope, i32 0, i32 0\n\
+  %tl_p = getelementptr inbounds %__zil_async_scope, ptr %scope, i32 0, i32 7\n\
+  %rh_p = getelementptr inbounds %__zil_async_scope, ptr %scope, i32 0, i32 8\n\
+  %hd0 = load ptr, ptr %hd_p\n\
+  br label %sweep_loop\n\
+sweep_loop:\n\
+  %scur = phi ptr [ %hd0, %sweep_init ], [ %snxt, %sweep_next ]\n\
+  %sprev = phi ptr [ null, %sweep_init ], [ %sprev_next, %sweep_next ]\n\
+  %sstep = phi i32 [ 0, %sweep_init ], [ %sstep1, %sweep_next ]\n\
+  %s_has = icmp ne ptr %scur, null\n\
+  %s_lim = icmp slt i32 %sstep, 8\n\
+  %s_go = and i1 %s_has, %s_lim\n\
+  br i1 %s_go, label %sweep_chk, label %recycle_init\n\
+sweep_chk:\n\
+  %snx_p = getelementptr inbounds %__zil_async_task, ptr %scur, i32 0, i32 13\n\
+  %snxt = load ptr, ptr %snx_p\n\
+  %shd_p = getelementptr inbounds %__zil_async_task, ptr %scur, i32 0, i32 4\n\
+  %shd = load atomic i32, ptr %shd_p acquire, align 4\n\
+  %sq_p = getelementptr inbounds %__zil_async_task, ptr %scur, i32 0, i32 3\n\
+  %sq = load atomic i32, ptr %sq_p acquire, align 4\n\
+  %sq_r = and i32 %sq, 1\n\
+  %c_hd = icmp ne i32 %shd, 0\n\
+  %c_q = icmp ne i32 %sq_r, 0\n\
+  %can_recl = and i1 %c_hd, %c_q\n\
+  br i1 %can_recl, label %sweep_unlink, label %sweep_keep\n\
+sweep_unlink:\n\
+  %p_is_null = icmp eq ptr %sprev, null\n\
+  br i1 %p_is_null, label %unlink_hd, label %unlink_mid\n\
+unlink_hd:\n\
+  store ptr %snxt, ptr %hd_p\n\
+  br label %chk_unlink_tl\n\
+unlink_mid:\n\
+  %pnx_p = getelementptr inbounds %__zil_async_task, ptr %sprev, i32 0, i32 13\n\
+  store ptr %snxt, ptr %pnx_p\n\
+  br label %chk_unlink_tl\n\
+chk_unlink_tl:\n\
+  %is_tl = icmp eq ptr %snxt, null\n\
+  br i1 %is_tl, label %fix_tl, label %push_rec\n\
+fix_tl:\n\
+  store ptr %sprev, ptr %tl_p\n\
+  br label %push_rec\n\
+push_rec:\n\
+  call void @__zil_async_task_drop_result(ptr %scur)\n\
+  %old_rh = load ptr, ptr %rh_p\n\
+  store ptr %old_rh, ptr %snx_p\n\
+  store ptr %scur, ptr %rh_p\n\
+  br label %sweep_next\n\
+sweep_keep:\n\
+  br label %sweep_next\n\
+sweep_next:\n\
+  %sprev_next = phi ptr [ %sprev, %push_rec ], [ %scur, %sweep_keep ]\n\
+  %sstep1 = add i32 %sstep, 1\n\
+  br label %sweep_loop\n\
+recycle_init:\n\
+  %rh0 = load ptr, ptr %rh_p\n\
+  %max_cap = shl i64 %aligned, 1\n\
+  br label %rec_loop\n\
+rec_loop:\n\
+  %rcur = phi ptr [ %rh0, %recycle_init ], [ %rnxt, %rec_step ]\n\
+  %rprev = phi ptr [ null, %recycle_init ], [ %rcur, %rec_step ]\n\
+  %rstep = phi i32 [ 0, %recycle_init ], [ %rstep1, %rec_step ]\n\
+  %r_has = icmp ne ptr %rcur, null\n\
+  %r_lim = icmp slt i32 %rstep, 8\n\
+  %r_go = and i1 %r_has, %r_lim\n\
+  br i1 %r_go, label %rec_chk, label %alloc_fresh\n\
+rec_chk:\n\
+  %rnx_p = getelementptr inbounds %__zil_async_task, ptr %rcur, i32 0, i32 13\n\
+  %rnxt = load ptr, ptr %rnx_p\n\
+  %rcap_p = getelementptr inbounds %__zil_async_task, ptr %rcur, i32 0, i32 7\n\
+  %rcap = load i64, ptr %rcap_p\n\
+  %r_ge = icmp uge i64 %rcap, %aligned\n\
+  %r_le = icmp ule i64 %rcap, %max_cap\n\
+  %r_fit = and i1 %r_ge, %r_le\n\
+  br i1 %r_fit, label %rec_hit, label %rec_step\n\
+rec_step:\n\
+  %rstep1 = add i32 %rstep, 1\n\
+  br label %rec_loop\n\
+rec_hit:\n\
+  %rp_null = icmp eq ptr %rprev, null\n\
+  br i1 %rp_null, label %rec_pop_hd, label %rec_pop_mid\n\
+rec_pop_hd:\n\
+  store ptr %rnxt, ptr %rh_p\n\
+  br label %rec_zero_init\n\
+rec_pop_mid:\n\
+  %rpnx_p = getelementptr inbounds %__zil_async_task, ptr %rprev, i32 0, i32 13\n\
+  store ptr %rnxt, ptr %rpnx_p\n\
+  br label %rec_zero_init\n\
+rec_zero_init:\n\
+  %words = lshr i64 %aligned, 3\n\
+  br label %rec_zero\n\
+rec_zero:\n\
+  %wi = phi i64 [ 0, %rec_zero_init ], [ %wi1, %rec_zero_body ]\n\
+  %wmore = icmp ult i64 %wi, %words\n\
+  br i1 %wmore, label %rec_zero_body, label %rec_done\n\
+rec_zero_body:\n\
+  %wslot = getelementptr inbounds i64, ptr %rcur, i64 %wi\n\
+  store i64 0, ptr %wslot\n\
+  %wi1 = add i64 %wi, 1\n\
+  br label %rec_zero\n\
+rec_done:\n\
+  store i64 %rcap, ptr %rcap_p\n\
+  ret ptr %rcur\n\
+alloc_fresh:\n\
+  %fresh = call ptr @__zil_async_scope_alloc(ptr %scope, i64 %aligned)\n\
+  %fcap_p = getelementptr inbounds %__zil_async_task, ptr %fresh, i32 0, i32 7\n\
+  store i64 %aligned, ptr %fcap_p\n\
+  ret ptr %fresh\n\
+}}\n\
 define internal void @__zil_async_scope_free_slabs(ptr %scope) {{\n\
 entry:\n\
   %sh_p = getelementptr inbounds %__zil_async_scope, ptr %scope, i32 0, i32 3\n\
@@ -163,6 +286,7 @@ done:\n\
     // 2. `@__zil_async_task_finish(ptr %task, i32 %pst)`
     // Waiter-bit elision: skips `wake_addr` and `scope->done_epoch` writes
     // completely when no waiter is parked (zero cross-core contention on scope).
+    // `mark_q` (`atomicrmw or %q_p, 1 seq_cst`) is the final access to `%task`.
     let _ = write!(
         out,
         "define internal void @__zil_async_task_finish(ptr %task, i32 %pst) {{\n\
@@ -222,42 +346,39 @@ done:\n\
 
     // 3. `@__zil_async_task_spawn_impl` & `@__zil_async_task_spawn`
     let grp_store = if uses_bounded_async {
-        "  %grp_p = getelementptr inbounds %__zil_async_task, ptr %t, i32 0, i32 16\n\
+        "  %grp_p = getelementptr inbounds %__zil_async_task, ptr %task_mem, i32 0, i32 16\n\
   store ptr %grp, ptr %grp_p\n"
     } else {
         ""
     };
     let spawn_sig = if uses_bounded_async {
-        "define internal ptr @__zil_async_task_spawn_impl(ptr %scope, ptr %grp, i32 %pinned, ptr %frame, ptr %poll_fn, ptr %drop_fn, ptr %res_ptr, ptr %res_drop_fn)"
+        "define internal ptr @__zil_async_task_spawn_impl(ptr %scope, ptr %grp, ptr %task_mem, i32 %pinned, ptr %frame, ptr %poll_fn, ptr %drop_fn, ptr %res_ptr, ptr %res_drop_fn)"
     } else {
-        "define internal ptr @__zil_async_task_spawn_impl(ptr %scope, i32 %pinned, ptr %frame, ptr %poll_fn, ptr %drop_fn, ptr %res_ptr, ptr %res_drop_fn)"
+        "define internal ptr @__zil_async_task_spawn_impl(ptr %scope, ptr %task_mem, i32 %pinned, ptr %frame, ptr %poll_fn, ptr %drop_fn, ptr %res_ptr, ptr %res_drop_fn)"
     };
     let spawn_fwd = if uses_bounded_async {
-        "  %t = call ptr @__zil_async_task_spawn_impl(ptr %scope, ptr null, i32 %pinned, ptr %frame, ptr %poll_fn, ptr %drop_fn, ptr %res_ptr, ptr %res_drop_fn)\n"
+        "  %t = call ptr @__zil_async_task_spawn_impl(ptr %scope, ptr null, ptr %task_mem, i32 %pinned, ptr %frame, ptr %poll_fn, ptr %drop_fn, ptr %res_ptr, ptr %res_drop_fn)\n"
     } else {
-        "  %t = call ptr @__zil_async_task_spawn_impl(ptr %scope, i32 %pinned, ptr %frame, ptr %poll_fn, ptr %drop_fn, ptr %res_ptr, ptr %res_drop_fn)\n"
+        "  %t = call ptr @__zil_async_task_spawn_impl(ptr %scope, ptr %task_mem, i32 %pinned, ptr %frame, ptr %poll_fn, ptr %drop_fn, ptr %res_ptr, ptr %res_drop_fn)\n"
     };
     let _ = write!(
         out,
         "{spawn_sig} {{\n\
 entry:\n\
-  %sz_p = getelementptr %__zil_async_task, ptr null, i32 1\n\
-  %sz = ptrtoint ptr %sz_p to i64\n\
-  %t = call ptr @__zil_async_scope_alloc(ptr %scope, i64 %sz)\n\
-  %pin_p = getelementptr inbounds %__zil_async_task, ptr %t, i32 0, i32 2\n\
+  %pin_p = getelementptr inbounds %__zil_async_task, ptr %task_mem, i32 0, i32 2\n\
   store i32 %pinned, ptr %pin_p\n\
-  %fr_p = getelementptr inbounds %__zil_async_task, ptr %t, i32 0, i32 8\n\
+  %fr_p = getelementptr inbounds %__zil_async_task, ptr %task_mem, i32 0, i32 8\n\
   store ptr %frame, ptr %fr_p\n\
-  %pf_p = getelementptr inbounds %__zil_async_task, ptr %t, i32 0, i32 9\n\
+  %pf_p = getelementptr inbounds %__zil_async_task, ptr %task_mem, i32 0, i32 9\n\
   store ptr %poll_fn, ptr %pf_p\n\
-  %df_p = getelementptr inbounds %__zil_async_task, ptr %t, i32 0, i32 10\n\
+  %df_p = getelementptr inbounds %__zil_async_task, ptr %task_mem, i32 0, i32 10\n\
   store ptr %drop_fn, ptr %df_p\n\
-  %rp_p = getelementptr inbounds %__zil_async_task, ptr %t, i32 0, i32 11\n\
+  %rp_p = getelementptr inbounds %__zil_async_task, ptr %task_mem, i32 0, i32 11\n\
   store ptr %res_ptr, ptr %rp_p\n\
-  %rd_p = getelementptr inbounds %__zil_async_task, ptr %t, i32 0, i32 12\n\
+  %rd_p = getelementptr inbounds %__zil_async_task, ptr %task_mem, i32 0, i32 12\n\
   store ptr %res_drop_fn, ptr %rd_p\n\
 {grp_store}\
-  %w_p = getelementptr inbounds %__zil_async_task, ptr %t, i32 0, i32 15\n\
+  %w_p = getelementptr inbounds %__zil_async_task, ptr %task_mem, i32 0, i32 15\n\
   %wst_p = getelementptr inbounds %__zil_waker, ptr %w_p, i32 0, i32 0\n\
   %wk_p = getelementptr inbounds %__zil_waker, ptr %w_p, i32 0, i32 1\n\
   %wt_p = getelementptr inbounds %__zil_waker, ptr %w_p, i32 0, i32 2\n\
@@ -265,26 +386,38 @@ entry:\n\
   %wsc_p = getelementptr inbounds %__zil_waker, ptr %w_p, i32 0, i32 5\n\
   store atomic i32 2, ptr %wst_p release, align 4\n\
   store i32 %pinned, ptr %wk_p\n\
-  store ptr %t, ptr %wt_p\n\
+  store ptr %task_mem, ptr %wt_p\n\
   store ptr %scope, ptr %wsc_p\n\
-  %hd_p = getelementptr inbounds %__zil_async_scope, ptr %scope, i32 0, i32 0\n\
-  %old_hd = load ptr, ptr %hd_p\n\
-  %nx_p = getelementptr inbounds %__zil_async_task, ptr %t, i32 0, i32 13\n\
-  store ptr %old_hd, ptr %nx_p\n\
-  %sc_p = getelementptr inbounds %__zil_async_task, ptr %t, i32 0, i32 14\n\
+  %nx_p = getelementptr inbounds %__zil_async_task, ptr %task_mem, i32 0, i32 13\n\
+  store ptr null, ptr %nx_p\n\
+  %sc_p = getelementptr inbounds %__zil_async_task, ptr %task_mem, i32 0, i32 14\n\
   store ptr %scope, ptr %sc_p\n\
-  store ptr %t, ptr %hd_p\n\
+  %hd_p = getelementptr inbounds %__zil_async_scope, ptr %scope, i32 0, i32 0\n\
+  %tl_p = getelementptr inbounds %__zil_async_scope, ptr %scope, i32 0, i32 7\n\
+  %old_tl = load ptr, ptr %tl_p\n\
+  %tl_null = icmp eq ptr %old_tl, null\n\
+  br i1 %tl_null, label %link_first, label %link_tail\n\
+link_first:\n\
+  store ptr %task_mem, ptr %hd_p\n\
+  store ptr %task_mem, ptr %tl_p\n\
+  br label %after_link\n\
+link_tail:\n\
+  %ot_nx = getelementptr inbounds %__zil_async_task, ptr %old_tl, i32 0, i32 13\n\
+  store ptr %task_mem, ptr %ot_nx\n\
+  store ptr %task_mem, ptr %tl_p\n\
+  br label %after_link\n\
+after_link:\n\
   %is_pinned = icmp ne i32 %pinned, 0\n\
   br i1 %is_pinned, label %set_owner, label %enqueue_pool\n\
 set_owner:\n\
   %cur_w = call ptr @__zil_async_cur_waker()\n\
   store ptr %cur_w, ptr %wo_p\n\
-  ret ptr %t\n\
+  ret ptr %task_mem\n\
 enqueue_pool:\n\
   call void @__zil_async_pool_enqueue_global(ptr %w_p)\n\
-  ret ptr %t\n\
+  ret ptr %task_mem\n\
 }}\n\
-define {linkage}ptr @__zil_async_task_spawn(ptr %scope, i32 %pinned, ptr %frame, ptr %poll_fn, ptr %drop_fn, ptr %res_ptr, ptr %res_drop_fn) {{\n\
+define {linkage}ptr @__zil_async_task_spawn(ptr %scope, ptr %task_mem, i32 %pinned, ptr %frame, ptr %poll_fn, ptr %drop_fn, ptr %res_ptr, ptr %res_drop_fn) {{\n\
 entry:\n\
 {spawn_fwd}\
   ret ptr %t\n\
@@ -580,9 +713,24 @@ entry:\n\
   %is_null = icmp eq ptr %task, null\n\
   br i1 %is_null, label %done, label %set\n\
 set:\n\
+{drop_handle_quiesce_ir}\
+mark_det:\n\
+  %sc_p = getelementptr inbounds %__zil_async_task, ptr %task, i32 0, i32 14\n\
+  %sc = load ptr, ptr %sc_p\n\
+  %has_sc = icmp ne ptr %sc, null\n\
+  br i1 %has_sc, label %chk_det, label %set_hd\n\
+chk_det:\n\
+  %det_p = getelementptr inbounds %__zil_async_scope, ptr %sc, i32 0, i32 9\n\
+  %det0 = load atomic i32, ptr %det_p monotonic, align 4\n\
+  %need_det = icmp eq i32 %det0, 0\n\
+  br i1 %need_det, label %set_det, label %set_hd\n\
+set_det:\n\
+  store atomic i32 1, ptr %det_p release, align 4\n\
+  br label %set_hd\n\
+set_hd:\n\
   %hd_p = getelementptr inbounds %__zil_async_task, ptr %task, i32 0, i32 4\n\
   store atomic i32 1, ptr %hd_p release, align 4\n\
-{drop_handle_quiesce_ir}\
+  br label %done\n\
 done:\n\
   ret void\n\
 }}\n\
@@ -744,6 +892,10 @@ free_body:\n\
   br label %free_loop\n\
 clear_head:\n\
   store ptr null, ptr %hd_p\n\
+  %tl_clr = getelementptr inbounds %__zil_async_scope, ptr %scope, i32 0, i32 7\n\
+  %rh_clr = getelementptr inbounds %__zil_async_scope, ptr %scope, i32 0, i32 8\n\
+  store ptr null, ptr %tl_clr\n\
+  store ptr null, ptr %rh_clr\n\
   call void @__zil_async_scope_free_slabs(ptr %scope)\n\
   br label %ret_true\n\
 ret_false:\n\

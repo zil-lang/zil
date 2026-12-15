@@ -45,8 +45,9 @@ pub(super) fn emit_stackless_async_runtime_decls(
     out.push_str("declare i32 @__zil_async_sleep_poll(ptr, i64, ptr)\n");
     out.push_str("declare ptr @__zil_async_scope_new()\n");
     out.push_str("declare ptr @__zil_async_scope_alloc(ptr, i64)\n");
+    out.push_str("declare ptr @__zil_async_scope_alloc_task(ptr, i64)\n");
     out.push_str("declare void @__zil_async_scope_drop(ptr)\n");
-    out.push_str("declare ptr @__zil_async_task_spawn(ptr, i32, ptr, ptr, ptr, ptr, ptr)\n");
+    out.push_str("declare ptr @__zil_async_task_spawn(ptr, ptr, i32, ptr, ptr, ptr, ptr, ptr)\n");
     out.push_str("declare i32 @__zil_async_task_step_single(ptr)\n");
     out.push_str("declare i1 @__zil_async_task_is_ready(ptr)\n");
     out.push_str("declare i32 @__zil_async_task_step(ptr, ptr)\n");
@@ -80,7 +81,7 @@ pub(super) fn emit_stackless_async_runtime_defs(
     waker::emit_defs(out, linkage);
     park::emit_defs(out, linkage, uses_async_io);
     timer::emit_defs(out, linkage);
-    pool::emit_defs(out, is_windows);
+    pool::emit_defs(out, is_windows, uses_async_io);
     task::emit_defs(out, linkage, uses_bounded_async);
     blocking::emit_defs(out, linkage, is_windows);
     if uses_bounded_async {

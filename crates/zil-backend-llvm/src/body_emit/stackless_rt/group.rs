@@ -17,7 +17,7 @@ pub(super) fn emit_decls(out: &mut String) {
     out.push_str("declare ptr @__zil_async_group_try_reserve(ptr)\n");
     out.push_str("declare void @__zil_async_reservation_drop(ptr)\n");
     out.push_str(
-        "declare ptr @__zil_async_task_spawn_reserved(ptr, ptr, i32, ptr, ptr, ptr, ptr, ptr)\n",
+        "declare ptr @__zil_async_task_spawn_reserved(ptr, ptr, ptr, i32, ptr, ptr, ptr, ptr, ptr)\n",
     );
     out.push_str("declare void @__zil_async_task_release_group(ptr)\n");
 }
@@ -152,7 +152,7 @@ ret_slot:\n\
 done:\n\
   ret void\n\
 }}\n\
-define {linkage}ptr @__zil_async_task_spawn_reserved(ptr %scope, ptr %res, i32 %pinned, ptr %frame, ptr %poll_fn, ptr %drop_fn, ptr %res_ptr, ptr %res_drop_fn) {{\n\
+define {linkage}ptr @__zil_async_task_spawn_reserved(ptr %scope, ptr %res, ptr %task_mem, i32 %pinned, ptr %frame, ptr %poll_fn, ptr %drop_fn, ptr %res_ptr, ptr %res_drop_fn) {{\n\
 entry:\n\
   %ri = ptrtoint ptr %res to i64\n\
   %is_grp = icmp ugt i64 %ri, 1\n\
@@ -162,10 +162,10 @@ bounded:\n\
   %ac_p = getelementptr inbounds %__zil_async_group, ptr %res, i32 0, i32 3\n\
   %__r = atomicrmw sub ptr %rs_p, i64 1 acq_rel, align 8\n\
   %__a = atomicrmw add ptr %ac_p, i64 1 release, align 8\n\
-  %tb = call ptr @__zil_async_task_spawn_impl(ptr %scope, ptr %res, i32 %pinned, ptr %frame, ptr %poll_fn, ptr %drop_fn, ptr %res_ptr, ptr %res_drop_fn)\n\
+  %tb = call ptr @__zil_async_task_spawn_impl(ptr %scope, ptr %res, ptr %task_mem, i32 %pinned, ptr %frame, ptr %poll_fn, ptr %drop_fn, ptr %res_ptr, ptr %res_drop_fn)\n\
   ret ptr %tb\n\
 unbounded:\n\
-  %tu = call ptr @__zil_async_task_spawn_impl(ptr %scope, ptr null, i32 %pinned, ptr %frame, ptr %poll_fn, ptr %drop_fn, ptr %res_ptr, ptr %res_drop_fn)\n\
+  %tu = call ptr @__zil_async_task_spawn_impl(ptr %scope, ptr null, ptr %task_mem, i32 %pinned, ptr %frame, ptr %poll_fn, ptr %drop_fn, ptr %res_ptr, ptr %res_drop_fn)\n\
   ret ptr %tu\n\
 }}\n"
     );

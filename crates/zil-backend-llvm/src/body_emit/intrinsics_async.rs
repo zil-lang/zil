@@ -381,43 +381,113 @@ reject:\n\
                     1
                 };
 
-                // Allocate closure environment inside the owning scope's bump slab.
+                // Allocate one contiguous zeroed block `(task + env + res + inline_frame)`
+                // from the owning scope (reusing finished detached task blocks in O(1)).
                 let cl_stor = llvm_storage_ty(self.tys(), cl_ty)?;
-                let cl_sz_p = self.fresh();
-                let cl_sz = self.fresh();
-                let env_ptr = self.fresh();
                 let tid = self.tmp;
                 self.tmp += 1;
+
+                let t_sz_p = self.fresh();
+                let t_sz_raw = self.fresh();
+                let t_sz_a0 = self.fresh();
+                let env_off = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {t_sz_p} = getelementptr %__zil_async_task, ptr null, i32 1"
+                );
+                let _ = writeln!(self.out, "  {t_sz_raw} = ptrtoint ptr {t_sz_p} to i64");
+                let _ = writeln!(self.out, "  {t_sz_a0} = add i64 {t_sz_raw}, 15");
+                let _ = writeln!(self.out, "  {env_off} = and i64 {t_sz_a0}, -16");
+
+                let cl_sz_p = self.fresh();
+                let cl_sz_raw = self.fresh();
+                let cl_sz_a0 = self.fresh();
+                let cl_sz_al = self.fresh();
+                let res_off = self.fresh();
                 let _ = writeln!(
                     self.out,
                     "  {cl_sz_p} = getelementptr {cl_stor}, ptr null, i32 1"
                 );
-                let _ = writeln!(self.out, "  {cl_sz} = ptrtoint ptr {cl_sz_p} to i64");
+                let _ = writeln!(self.out, "  {cl_sz_raw} = ptrtoint ptr {cl_sz_p} to i64");
+                let _ = writeln!(self.out, "  {cl_sz_a0} = add i64 {cl_sz_raw}, 15");
+                let _ = writeln!(self.out, "  {cl_sz_al} = and i64 {cl_sz_a0}, -16");
+                let _ = writeln!(self.out, "  {res_off} = add i64 {env_off}, {cl_sz_al}");
+
+                let res_llvm = llvm_ty(self.tys(), res_ty)?;
+                let frame_off = if res_llvm == "void" {
+                    res_off.clone()
+                } else {
+                    let res_stor = llvm_storage_ty(self.tys(), res_ty)?;
+                    let r_sz_p = self.fresh();
+                    let r_sz_raw = self.fresh();
+                    let r_sz_a0 = self.fresh();
+                    let r_sz_al = self.fresh();
+                    let fo = self.fresh();
+                    let _ = writeln!(
+                        self.out,
+                        "  {r_sz_p} = getelementptr {res_stor}, ptr null, i32 1"
+                    );
+                    let _ = writeln!(self.out, "  {r_sz_raw} = ptrtoint ptr {r_sz_p} to i64");
+                    let _ = writeln!(self.out, "  {r_sz_a0} = add i64 {r_sz_raw}, 15");
+                    let _ = writeln!(self.out, "  {r_sz_al} = and i64 {r_sz_a0}, -16");
+                    let _ = writeln!(self.out, "  {fo} = add i64 {res_off}, {r_sz_al}");
+                    fo
+                };
+
+                let is_susp = self
+                    .stackless_suspends
+                    .get(c_fn_id.index())
+                    .copied()
+                    .unwrap_or(false);
+                let inline_layout = if is_susp {
+                    self.inline_frames
+                        .layout(c_fn_id)
+                        .filter(|layout| layout.inlineable)
+                } else {
+                    None
+                };
+
+                let total_sz = if let Some(layout) = inline_layout {
+                    let fsz_p = self.fresh();
+                    let fsz_raw = self.fresh();
+                    let fsz_a0 = self.fresh();
+                    let fsz_al = self.fresh();
+                    let tot = self.fresh();
+                    let _ = writeln!(
+                        self.out,
+                        "  {fsz_p} = getelementptr {}, ptr null, i32 1",
+                        layout.frame_ty
+                    );
+                    let _ = writeln!(self.out, "  {fsz_raw} = ptrtoint ptr {fsz_p} to i64");
+                    let _ = writeln!(self.out, "  {fsz_a0} = add i64 {fsz_raw}, 15");
+                    let _ = writeln!(self.out, "  {fsz_al} = and i64 {fsz_a0}, -16");
+                    let _ = writeln!(self.out, "  {tot} = add i64 {frame_off}, {fsz_al}");
+                    tot
+                } else {
+                    frame_off.clone()
+                };
+
+                let task_mem = self.fresh();
                 let _ = writeln!(
                     self.out,
-                    "  {env_ptr} = call ptr @__zil_async_scope_alloc(ptr {scope_ptr}, i64 {cl_sz})"
+                    "  {task_mem} = call ptr @__zil_async_scope_alloc_task(ptr {scope_ptr}, i64 {total_sz})"
+                );
+                let env_ptr = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {env_ptr} = getelementptr inbounds i8, ptr {task_mem}, i64 {env_off}"
                 );
                 if cl_lt != "void" {
                     let _ = writeln!(self.out, "  store {cl_lt} {cl_v}, ptr {env_ptr}");
                 }
 
-                // Allocate result slot inside the owning scope's bump slab if non-void.
-                let res_llvm = llvm_ty(self.tys(), res_ty)?;
                 let res_ptr = if res_llvm == "void" {
                     "null".to_string()
                 } else {
-                    let res_stor = llvm_storage_ty(self.tys(), res_ty)?;
-                    let r_sz_p = self.fresh();
-                    let r_sz = self.fresh();
                     let rp = self.fresh();
                     let _ = writeln!(
                         self.out,
-                        "  {r_sz_p} = getelementptr {res_stor}, ptr null, i32 1"
-                    );
-                    let _ = writeln!(self.out, "  {r_sz} = ptrtoint ptr {r_sz_p} to i64");
-                    let _ = writeln!(
-                        self.out,
-                        "  {rp} = call ptr @__zil_async_scope_alloc(ptr {scope_ptr}, i64 {r_sz})"
+                        "  {rp} = getelementptr inbounds i8, ptr {task_mem}, i64 {res_off}"
                     );
                     rp
                 };
@@ -429,27 +499,12 @@ reject:\n\
                     "null".to_string()
                 };
 
-                let is_susp = self
-                    .stackless_suspends
-                    .get(c_fn_id.index())
-                    .copied()
-                    .unwrap_or(false);
                 let (task_frame, poll_fn, drop_fn) = if is_susp {
-                    if let Some(layout) = self.inline_frames.layout(c_fn_id)
-                        && layout.inlineable
-                    {
-                        let fsz_p = self.fresh();
-                        let fsz = self.fresh();
+                    if let Some(layout) = inline_layout {
                         let frame = self.fresh();
                         let _ = writeln!(
                             self.out,
-                            "  {fsz_p} = getelementptr {}, ptr null, i32 1",
-                            layout.frame_ty
-                        );
-                        let _ = writeln!(self.out, "  {fsz} = ptrtoint ptr {fsz_p} to i64");
-                        let _ = writeln!(
-                            self.out,
-                            "  {frame} = call ptr @__zil_async_scope_alloc(ptr {scope_ptr}, i64 {fsz})"
+                            "  {frame} = getelementptr inbounds i8, ptr {task_mem}, i64 {frame_off}"
                         );
                         let _ = writeln!(
                             self.out,
@@ -510,12 +565,12 @@ run:\n\
                 if let Some(res_arg) = res_ptr_arg {
                     let _ = writeln!(
                         self.out,
-                        "  {task_h} = call ptr @__zil_async_task_spawn_reserved(ptr {scope_ptr}, ptr {res_arg}, i32 {pinned}, ptr {task_frame}, ptr {poll_fn}, ptr {drop_fn}, ptr {res_ptr}, ptr {res_drop_fn})"
+                        "  {task_h} = call ptr @__zil_async_task_spawn_reserved(ptr {scope_ptr}, ptr {res_arg}, ptr {task_mem}, i32 {pinned}, ptr {task_frame}, ptr {poll_fn}, ptr {drop_fn}, ptr {res_ptr}, ptr {res_drop_fn})"
                     );
                 } else {
                     let _ = writeln!(
                         self.out,
-                        "  {task_h} = call ptr @__zil_async_task_spawn(ptr {scope_ptr}, i32 {pinned}, ptr {task_frame}, ptr {poll_fn}, ptr {drop_fn}, ptr {res_ptr}, ptr {res_drop_fn})"
+                        "  {task_h} = call ptr @__zil_async_task_spawn(ptr {scope_ptr}, ptr {task_mem}, i32 {pinned}, ptr {task_frame}, ptr {poll_fn}, ptr {drop_fn}, ptr {res_ptr}, ptr {res_drop_fn})"
                     );
                 }
                 let _ = writeln!(self.out, "  store ptr {task_h}, ptr {d_ptr}");

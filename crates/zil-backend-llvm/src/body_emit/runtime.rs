@@ -91,7 +91,9 @@ pub fn prepare_verified_body_units<'a>(
     header.push_str("%__zil_park_bucket = type { [8 x i64], ptr, ptr, i32, i32, [5 x i64] }\n");
     header.push_str("%__zil_timer_shard = type { [8 x i64], ptr, i64, i64, i64, [4 x i64] }\n");
     header.push_str("%__zil_worker_q = type { i64, [7 x i64], i64, [7 x i64], [256 x ptr] }\n");
-    header.push_str("%__zil_async_scope = type { ptr, i32, i32, ptr, ptr, ptr, i64 }\n");
+    header.push_str(
+        "%__zil_async_scope = type { ptr, i32, i32, ptr, ptr, ptr, i64, ptr, ptr, i32 }\n",
+    );
     if reach.uses_bounded_async {
         header.push_str("%__zil_async_group = type { i64, i64, i64, i64, i64 }\n");
         header.push_str("%__zil_async_task = type { i32, i32, i32, i32, i32, i32, i32, i64, ptr, ptr, ptr, ptr, ptr, ptr, ptr, %__zil_waker, ptr, i32 }\n");
