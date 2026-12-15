@@ -751,10 +751,10 @@ UI 软件光栅化基础原语。源码：[`lib/std/ui_raster.zil`](../../lib/st
 - [`L44`](../../lib/std/task.zil#L44) `pub struct Signal { fired: AtomicI32; }`
 - [`L74`](../../lib/std/task.zil#L74) `pub struct Limit { avail: AtomicI64; }`
 - [`L78`](../../lib/std/task.zil#L78) `pub struct Permit<@l> { limit: Limit^l; }`
-- [`L176`](../../lib/std/task.zil#L176) `pub struct Chan<T> { lock: AtomicI32; recv_epoch: AtomicI32; send_epoch: AtomicI32; state: ChanState<T>; }`
-- [`L683`](../../lib/std/task.zil#L683) `pub struct TaskSet<@s, T> { tasks: Vec<Task<@s, T>>; }`
-- [`L831`](../../lib/std/task.zil#L831) `pub struct Mutex<T> { locked: AtomicI32; data: T; }`
-- [`L836`](../../lib/std/task.zil#L836) `pub struct MutexGuard<@m, T> { release: AsyncLockRelease<@m>; data: T^m; }`
+- [`L166`](../../lib/std/task.zil#L166) `pub struct Chan<T> { slots: Vec<ChanSlot<T>>; cap: i64; mask: i64; is_pow2: bool; _pad0: [i64; 3]; enq_pos: AtomicI64; _pad1: [i64; 7]; deq_pos: AtomicI64; _pad2: [i64; 7]; recv_waiters: AtomicI64; recv_epoch: AtomicI32; _pad3: [i64; 6]; send_waiters: AtomicI64; send_epoch: AtomicI32; _pad4: [i64; 6]; }`
+- [`L630`](../../lib/std/task.zil#L630) `pub struct TaskSet<@s, T> { tasks: Vec<Task<@s, T>>; }`
+- [`L778`](../../lib/std/task.zil#L778) `pub struct Mutex<T> { locked: AtomicI32; data: T; }`
+- [`L783`](../../lib/std/task.zil#L783) `pub struct MutexGuard<@m, T> { release: AsyncLockRelease<@m>; data: T^m; }`
 
 **方法（`impl Signal`，[`L48`](../../lib/std/task.zil#L48)）**
 
@@ -770,36 +770,36 @@ UI 软件光栅化基础原语。源码：[`lib/std/ui_raster.zil`](../../lib/st
 - [`L101`](../../lib/std/task.zil#L101) `pub fn try_take<@l>(self^l) -> Option<Permit<@l>>`
 - [`L120`](../../lib/std/task.zil#L120) `pub fn take<@l>(self^l) -> Permit<@l>`
 
-**方法（`impl<T> Chan<T>`，[`L183`](../../lib/std/task.zil#L183)）**
+**方法（`impl<T> Chan<T>`，[`L184`](../../lib/std/task.zil#L184)）**
 
-- [`L184`](../../lib/std/task.zil#L184) `pub fn new(capacity: i64) -> Chan<T>`
-- [`L572`](../../lib/std/task.zil#L572) `pub fn try_send(self^, val: T) -> Option<T>`
-- [`L602`](../../lib/std/task.zil#L602) `pub fn send(self^, val: T) -> bool`
-- [`L611`](../../lib/std/task.zil#L611) `pub fn try_recv(self^) -> Option<T>`
-- [`L642`](../../lib/std/task.zil#L642) `pub fn recv(self^) -> Option<T>`
-- [`L651`](../../lib/std/task.zil#L651) `pub fn close(self^)`
-- [`L665`](../../lib/std/task.zil#L665) `pub fn is_closed(self^) -> bool`
-- [`L672`](../../lib/std/task.zil#L672) `pub fn len(self^) -> i64`
+- [`L185`](../../lib/std/task.zil#L185) `pub fn new(capacity: i64) -> Chan<T>`
+- [`L547`](../../lib/std/task.zil#L547) `pub fn try_send(self^, val: T) -> Option<T>`
+- [`L557`](../../lib/std/task.zil#L557) `pub fn send(self^, val: T) -> bool`
+- [`L566`](../../lib/std/task.zil#L566) `pub fn try_recv(self^) -> Option<T>`
+- [`L576`](../../lib/std/task.zil#L576) `pub fn recv(self^) -> Option<T>`
+- [`L585`](../../lib/std/task.zil#L585) `pub fn close(self^)`
+- [`L609`](../../lib/std/task.zil#L609) `pub fn is_closed(self^) -> bool`
+- [`L613`](../../lib/std/task.zil#L613) `pub fn len(self^) -> i64`
 
-**方法（`impl<@s, T> TaskSet<@s, T>`，[`L687`](../../lib/std/task.zil#L687)）**
+**方法（`impl<@s, T> TaskSet<@s, T>`，[`L634`](../../lib/std/task.zil#L634)）**
 
-- [`L688`](../../lib/std/task.zil#L688) `pub fn new() -> TaskSet<@s, T>`
-- [`L694`](../../lib/std/task.zil#L694) `pub fn len(self^) -> i64`
-- [`L698`](../../lib/std/task.zil#L698) `pub fn is_empty(self^) -> bool`
-- [`L702`](../../lib/std/task.zil#L702) `pub fn add(self~, t: Task<@s, T>)`
-- [`L708`](../../lib/std/task.zil#L708) `pub fn next(self~) -> Option<T>`
-- [`L743`](../../lib/std/task.zil#L743) `pub fn cancel_all(self~)`
+- [`L635`](../../lib/std/task.zil#L635) `pub fn new() -> TaskSet<@s, T>`
+- [`L641`](../../lib/std/task.zil#L641) `pub fn len(self^) -> i64`
+- [`L645`](../../lib/std/task.zil#L645) `pub fn is_empty(self^) -> bool`
+- [`L649`](../../lib/std/task.zil#L649) `pub fn add(self~, t: Task<@s, T>)`
+- [`L655`](../../lib/std/task.zil#L655) `pub fn next(self~) -> Option<T>`
+- [`L690`](../../lib/std/task.zil#L690) `pub fn cancel_all(self~)`
 
-**方法（`impl<@m, T> MutexGuard<@m, T>`，[`L841`](../../lib/std/task.zil#L841)）**
+**方法（`impl<@m, T> MutexGuard<@m, T>`，[`L788`](../../lib/std/task.zil#L788)）**
 
-- [`L842`](../../lib/std/task.zil#L842) `pub fn get(self^) -> T^`
-- [`L846`](../../lib/std/task.zil#L846) `pub fn get_mut(self~) -> T~`
+- [`L789`](../../lib/std/task.zil#L789) `pub fn get(self^) -> T^`
+- [`L793`](../../lib/std/task.zil#L793) `pub fn get_mut(self~) -> T~`
 
-**方法（`impl<T> Mutex<T>`，[`L855`](../../lib/std/task.zil#L855)）**
+**方法（`impl<T> Mutex<T>`，[`L802`](../../lib/std/task.zil#L802)）**
 
-- [`L856`](../../lib/std/task.zil#L856) `pub fn new(value: T) -> Mutex<T>`
-- [`L863`](../../lib/std/task.zil#L863) `pub fn try_lock<@m>(self^m) -> Option<MutexGuard<@m, T>>`
-- [`L880`](../../lib/std/task.zil#L880) `pub fn lock<@m>(self^m) -> MutexGuard<@m, T>`
+- [`L803`](../../lib/std/task.zil#L803) `pub fn new(value: T) -> Mutex<T>`
+- [`L810`](../../lib/std/task.zil#L810) `pub fn try_lock<@m>(self^m) -> Option<MutexGuard<@m, T>>`
+- [`L827`](../../lib/std/task.zil#L827) `pub fn lock<@m>(self^m) -> MutexGuard<@m, T>`
 
 **公开函数**
 
@@ -809,15 +809,15 @@ UI 软件光栅化基础原语。源码：[`lib/std/ui_raster.zil`](../../lib/st
 - [`L28`](../../lib/std/task.zil#L28) `pub fn sleep_ms(ms: u64)`
 - [`L33`](../../lib/std/task.zil#L33) `pub fn sleep(ms: u64)`
 - [`L38`](../../lib/std/task.zil#L38) `pub fn sleep_until(deadline_ns: u64)`
-- [`L758`](../../lib/std/task.zil#L758) `pub fn timeout_ns<T, F: FnOnce() -> T>(ns: u64, f: F) -> Option<T>`
-- [`L767`](../../lib/std/task.zil#L767) `pub fn timeout_ms<T, F: FnOnce() -> T>(ms: u64, f: F) -> Option<T>`
-- [`L772`](../../lib/std/task.zil#L772) `pub fn timeout<T, F: FnOnce() -> T>(ms: u64, f: F) -> Option<T>`
-- [`L779`](../../lib/std/task.zil#L779) `pub fn try_join<A, B, E, FA: FnOnce() -> A!E, FB: FnOnce() -> B!E>(fa: FA, fb: FB) -> (A, B)!E`
+- [`L705`](../../lib/std/task.zil#L705) `pub fn timeout_ns<T, F: FnOnce() -> T>(ns: u64, f: F) -> Option<T>`
+- [`L714`](../../lib/std/task.zil#L714) `pub fn timeout_ms<T, F: FnOnce() -> T>(ms: u64, f: F) -> Option<T>`
+- [`L719`](../../lib/std/task.zil#L719) `pub fn timeout<T, F: FnOnce() -> T>(ms: u64, f: F) -> Option<T>`
+- [`L726`](../../lib/std/task.zil#L726) `pub fn try_join<A, B, E, FA: FnOnce() -> A!E, FB: FnOnce() -> B!E>(fa: FA, fb: FB) -> (A, B)!E`
 
 **Trait 实现**
 
 - [`L82`](../../lib/std/task.zil#L82) `impl<@l> Drop for Permit<@l>`
-- [`L821`](../../lib/std/task.zil#L821) `impl<@m> Drop for AsyncLockRelease<@m>`
+- [`L768`](../../lib/std/task.zil#L768) `impl<@m> Drop for AsyncLockRelease<@m>`
 
 ## Windows 平台模块（`lib/std/windows/`）
 
