@@ -21,16 +21,16 @@ from typing import Any
 
 
 SAFE_REJECT_SOURCE = """\
-package Owned {
-    manages buf: ByteBuffer;
+struct Owned {
+    buf: Vec<u8>;
 }
 
 fn consume(o: Owned) -> i64 {
-    return bytes_len(o.buf)
+    return o.buf.len()
 }
 
 fn main() -> i32 {
-    let x = Owned { buf: bytes_new() }
+    let x = Owned { buf: Vec.new() }
     let a = consume(x)
     let b = consume(x)
     if a == b { return 0 }

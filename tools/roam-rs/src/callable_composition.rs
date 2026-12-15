@@ -94,7 +94,7 @@ fn invocation(
             // The helper receives a reference. A projected child is a place,
             // so passing that child to another helper needs an explicit loan.
             let receiver = if receiver.is_empty() && rest.starts_with('h') {
-                "&mut "
+                "~"
             } else {
                 receiver
             };
@@ -105,14 +105,13 @@ fn invocation(
             let name = format!("relay{}", shape.len());
             let projections = rest.bytes().filter(|b| *b == b'p').count();
             let param = slot_type(projections);
-            let value_bound = if projections == 0 { "" } else { "Value + " };
             let nested = invocation(rest, "root", "", "input", helpers);
             helpers.push(format!(
-                "fn {name}<F:{value_bound}FnMut(i32)->Fault!i32>(root:&mut {param},input:i32)->Fault!i32{{return {nested}}}"
+                "fn {name}<F:FnMut(i32)->i32!Fault>(root:{param}~,input:i32)->i32!Fault{{return {nested}}}"
             ));
-            format!("{name}({receiver}{place},{input})")
+            format!("{name}({place}{receiver},{input})")
         }
-        None => format!("({receiver}{place})({input})"),
+        None => format!("({place}{receiver})({input})"),
         _ => unreachable!(),
     }
 }
@@ -128,9 +127,9 @@ pub fn property(program: &Value) -> &'static str {
 pub fn source(program: &Value, fault: bool) -> Result<String, String> {
     let p = Program::parse(program)?;
     let receiver = if p.premise == Premise::SharedReceiver {
-        "&"
+        "^"
     } else {
-        "&mut "
+        "~"
     };
     let constructor_error = if p.premise == Premise::OtherErrorType {
         "OtherFault"
@@ -155,7 +154,7 @@ pub fn source(program: &Value, fault: bool) -> Result<String, String> {
         factory = format!("hold({factory})");
     }
     let slot = if p.shape.contains('p') {
-        "resource SlotTag{marker:i32}\npackage Slot<F:Value>{manages marker:SlotTag;callback:F}\nimpl Drop for SlotTag{fn drop(self:Self){}}\nfn hold<F:Value>(callback:F)->Slot<F>{return Slot::<F>{marker:SlotTag{marker:0},callback:callback}}"
+        "struct SlotTag{marker:i32}\nstruct Slot<F>{marker:SlotTag;callback:F}\nimpl Drop for SlotTag{fn drop(self:Self~){}}\nfn hold<F>(callback:F)->Slot<F>{return Slot::<F>{marker:SlotTag{marker:0},callback:callback}}"
     } else {
         ""
     };
@@ -165,25 +164,25 @@ extern "C" fn putchar(code:i32)->i32;
 fn emit(code:i32){{unsafe{{putchar(code);}}}}
 enum Fault{{Decode,Prepare}}
 enum OtherFault{{Decode,Prepare}}
-resource Token{{code:i32}}
-package State{{manages token:Token}}
-impl Drop for Token{{fn drop(self:Self){{emit(.code);}}}}
+struct Token{{code:i32}}
+struct State{{token:Token}}
+impl Drop for Token{{fn drop(self:Self~){{emit(self.code);}}}}
 {slot}
-fn decode(n:i32)->{constructor_error}!i32{{if n==2{{return {constructor_error}.Decode}}return n}}
-fn prepare(n:i32)->{constructor_error}!i32{{if n==3{{return {constructor_error}.Prepare}}return 66}}
-fn make()->impl FnMut(i32)->{constructor_error}!i32{{
+fn decode(n:i32)->i32!{constructor_error}{{if n==2{{return {constructor_error}.Decode}}return n}}
+fn prepare(n:i32)->i32!{constructor_error}{{if n==3{{return {constructor_error}.Prepare}}return 66}}
+fn make()->impl FnMut(i32)->i32!{constructor_error}{{
     var state=State{{token:Token{{code:65}}}}
     return move(n)=>{{
         if n==0{{return state.token.code}}
-        let command=decode(n)?
-        state.token=Token{{code:prepare(command)?}}
+        let command=decode(n)!
+        state.token=Token{{code:prepare(command)!}}
         return state.token.code
     }}
 }}
 {}
 fn main()->i32{{
     var selected={factory}
-    let result:Fault!i32={call}
+    let result:i32!Fault={call}
     match result{{
         .ok(value)=>{{emit(value);return 0}},
         .err(error)=>{{
