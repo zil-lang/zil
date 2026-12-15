@@ -3,11 +3,11 @@ import token
 
 fn described() -> i32 {
     let r = token.make(65)
-    let read = () => token.read(r)
+    let read = () => token.read(r^)
     if read() != 65 { return 1 }
-    token.bump(r, 1)
+    token.bump(r^, 1)
     if read() != 66 { return 2 }
-    let write = () => { token.bump(r, 1); }
+    let write = () => { token.bump(r^, 1); }
     write()
     if read() != 67 { return 3 }
     return 0
@@ -15,7 +15,7 @@ fn described() -> i32 {
 
 fn owned_shared() -> i32 {
     let r = token.make(65)
-    let read = move () => token.read(r)
+    let read = move () => token.read(r^)
     if read() != 65 { return 1 }
     if read() != 65 { return 2 }
     return 0
@@ -24,7 +24,7 @@ fn owned_shared() -> i32 {
 fn uncalled() -> i32 {
     let r = token.make(65)
     let s = token.make(66)
-    let unused = move () -> i32 => { token.read(r); token.read(s) }
+    let unused = move () -> i32 => { token.read(r^); token.read(s^) }
     return 0
 }
 
@@ -32,7 +32,7 @@ fn consumed() -> i32 {
     let r = token.make(65)
     let s = token.make(66)
     let once = move () => {
-        token.read(s)
+        token.read(s^)
         token.consume(r, 2)
         9
     }
@@ -42,7 +42,7 @@ fn consumed() -> i32 {
 
 fn owned_mutable() -> i32 {
     let r = token.make(65)
-    var update = move () => { token.bump(r, 1); token.read(r) }
+    var update = move () => { token.bump(r^, 1); token.read(r^) }
     if update() != 66 { return 1 }
     if update() != 67 { return 2 }
     return 0
@@ -50,13 +50,13 @@ fn owned_mutable() -> i32 {
 
 fn early() -> i32 {
     let r = token.make(65)
-    let unused = move () -> i32 => token.read(r)
+    let unused = move () -> i32 => token.read(r^)
     return 7
 }
 
 fn transferred() -> i32 {
     let r = token.make(65)
-    let first = move () => token.read(r)
+    let first = move () => token.read(r^)
     let second = first
     if second() != 65 { return 1 }
     return 0
@@ -65,7 +65,7 @@ fn transferred() -> i32 {
 fn loop_exit() -> i32 {
     for i in 0..3 {
         let r = token.make(65 + i)
-        let read = move () => token.read(r)
+        let read = move () => token.read(r^)
         if i == 0 { continue }
         if read() != 66 { return 1 }
         break
@@ -79,7 +79,7 @@ fn transaction(stage: i32) -> Outcome {
     let outer = token.make(65)
     if stage == 0 { return Outcome.Failed(1) }
     let item = token.make(66)
-    let callback = move () => token.read(item)
+    let callback = move () => token.read(item^)
     if stage == 1 { return Outcome.Failed(2) }
     let tail = token.make(67)
     if stage == 2 { return Outcome.Failed(3) }

@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "frozen_source_commit": "32c89775179d85351bf885b8f21185fc3a25c017",
+  "frozen_source_commit": "candidate",
   "historical_contract": {
     "compiler": "365ee0748469ac073b0f39786d5f768a343d2050",
     "goal_commit": "4ba44662cff0ab1bfe9b1867bb9269542a9ffce3",
@@ -128,8 +128,8 @@
     },
     {
       "label": "generic-module-enums",
-      "tree": "b3dafaebc18a10ccea86a8267149063ad42ee089",
-      "source_sha256": "e3c08c2826701268013b38cceac2bc9e95af5abf231ec637fbe66a7cda03fe5b",
+      "tree": "3f2581edd35ee61aeda0c3a24b4d21c51e4c2467",
+      "source_sha256": "8ceda65b6080ff17804d711212785bc1d73d2faa83ae1df4d2cee7e931691064",
       "reference": {
         "path": "oracle.rs",
         "sha256": "6ce5f919e77a9b9191065df7eec6e57a78db6f9991714b694b7552727331a5e5"
@@ -141,9 +141,9 @@
         "file": "model.zil"
       },
       "control": {
-        "source_commit": "33450fa4efe078457d253a388814219b1ef5868e",
-        "tree": "b6f040e0685640ead1e159f307a74874db7b279d",
-        "obligation": "Give the user enum its own name and prove formation and cleanup in each original generic definition.",
+        "source_commit": "candidate",
+        "tree": "3f2581edd35ee61aeda0c3a24b4d21c51e4c2467",
+        "obligation": "Keep user-defined enum name distinct from reserved built-in Option family in ZIL-0.9.",
         "entry": "result",
         "cases": [
           {
@@ -153,7 +153,18 @@
           }
         ]
       },
-      "normalized_example_tree": "b6f040e0685640ead1e159f307a74874db7b279d"
+      "normalized_example_tree": "3f2581edd35ee61aeda0c3a24b4d21c51e4c2467",
+      "rejection_replacements": {
+        "model.zil": {
+          "edits": [
+            [
+              "pub enum LegacyOption<T>",
+              "pub enum Option<T>"
+            ]
+          ],
+          "sha256": "c3c072517c694dbdeb5de90775319c6cdfc683699d91313ce97d6eaafce37698"
+        }
+      }
     },
     {
       "label": "generic-option-result",
@@ -165,14 +176,14 @@
       },
       "expected_rejection": {
         "phase": "types",
-        "code": "E-ORIGINAL-CLEANUP",
-        "message": "live original value has no independent SyncDrop proof",
+        "code": "E-GENERIC-ARGUMENT",
+        "message": "linear type argument for `LegacyOption<T>` requires `T: ?Linear`",
         "file": "main.zil"
       },
       "control": {
-        "source_commit": "33450fa4efe078457d253a388814219b1ef5868e",
-        "tree": "ab54f5d03083f7a716641d13bd9227771dcbb9f0",
-        "obligation": "Prove ordinary formation with Value and independent cleanup of the live fallback on the payload-success exit with SyncDrop.",
+        "source_commit": "candidate",
+        "tree": "099d5c9ba31d44fc7dcfb0e22fb00bf5160823cf",
+        "obligation": "Keep generic fallback payload non-linear or satisfy ?Linear constraint on generic container in ZIL-0.9.",
         "entry": "answer",
         "cases": [
           {
@@ -182,12 +193,23 @@
           }
         ]
       },
-      "normalized_example_tree": "ab54f5d03083f7a716641d13bd9227771dcbb9f0"
+      "normalized_example_tree": "099d5c9ba31d44fc7dcfb0e22fb00bf5160823cf",
+      "rejection_replacements": {
+        "main.zil": {
+          "edits": [
+            [
+              "fn select<T>(",
+              "fn select<T: ?Linear>("
+            ]
+          ],
+          "sha256": "326dc639a7dcab9b88bda8e0a80d49b27b0d280680a4fd3857d8efa2553d48a1"
+        }
+      }
     },
     {
       "label": "mainline/app",
-      "tree": "a638e14da322b49412115417ce85d541bd98897c",
-      "source_sha256": "fd683cb866844325a9c8474f374580a36bddb953da1d42d361bdea8ddfe4c011",
+      "tree": "e17f43913588f1c5ad61b81a706bf3f0f2879ff8",
+      "source_sha256": "f0426dcc7638a0110fd6c07dd247dccc611d55b087577037a62a42596cefb66a",
       "reference": {
         "path": "main.rs",
         "sha256": "bb592f1996ab773892b02c3d63429977e317c1432fb32f51302cd8231d7c2e90"
@@ -221,8 +243,8 @@
     },
     {
       "label": "mainline/byte_buffer",
-      "tree": "507206f2913cc0f02e0d71339ad97019f3268e0b",
-      "source_sha256": "7f5c31626124ad018cd70f42892c9367e2f0fc51131bd8b0a5a99643abeccb64",
+      "tree": "bc0f2263f492037e80a2ecfe6971b27c8bf4faf0",
+      "source_sha256": "d60de369892cd6e1124d0d47e6e6ffdbf6999fa8dd3ef11bc197ae95ba8481e6",
       "reference": {
         "path": "main.rs",
         "sha256": "db3aab699a4a6e40a71f83d3559858b012bfcd1873438ecf68e37e5237fcecd4"
@@ -255,7 +277,7 @@
     },
     {
       "label": "mainline/byte_buffer_owned",
-      "tree": "3eb08becb677ebb59aad1d6c0c2013b2d67cd7d3",
+      "tree": "f0257cdc46132e96371c5f5509b8200b3c42c045",
       "source_sha256": "f6bc3af455251f202ac3c332add80dfe7a70ee6675f59fab06a7b30a67dfb7a8",
       "reference": {
         "path": "main.rs",
@@ -289,8 +311,8 @@
     },
     {
       "label": "mainline/byte_io",
-      "tree": "5831a7d1eed45571428f1550453fd48a311895ed",
-      "source_sha256": "e52ef18e5502b5f1523913f2a28dbbbcf7d1d4934e23247e481c4219edf6833e",
+      "tree": "c837d6b9e0fa0e25e183b718cfba3093757a2a78",
+      "source_sha256": "cac2abe78d481152d21daaebbd8195022bf076361ac4072b4b3ebb45061c7e07",
       "reference": {
         "path": "main.rs",
         "sha256": "9e9b431cd9bb608162eac59d9f7816b47d2bd4ddcda286662661df12e60c2638"
@@ -323,8 +345,8 @@
     },
     {
       "label": "mainline/error_cleanup",
-      "tree": "f796e081bd2dbce4d9f19aee278714369716c42d",
-      "source_sha256": "c39867ea2eedbda442e0444667af2cf9460fd01c916b866050df1b75d47a48b1",
+      "tree": "e90bd757443323630d1374b19877c64581e4faa9",
+      "source_sha256": "2449a581a94c1bc1cf4ae7ee1957a32f22d3c10c8447bd974e21661c90314d13",
       "reference": {
         "path": "main.rs",
         "sha256": "e400fcf947a9c60b62915c64671af304e6900cc0268926eaccbda616101aa775"
@@ -357,34 +379,23 @@
     },
     {
       "label": "mainline/helper_ui",
-      "tree": "be6f581317b51c57a69da23a8d109c70b2c360f6",
-      "source_sha256": "ed3ce80958dbbb5a31476c84ac35dffeaa24c02c043223bfb3c8f80bf11f6c2b",
+      "tree": "a8bfc15470854ac241a4dbb159a92268df91df63",
+      "source_sha256": "bd1130ed6730745ed37bdd74126b56e038054c58bf0c9b4adcb6f2b835cb937b",
       "reference": {
         "path": "main.rs",
         "sha256": "e8471e3d45b141c08087e4a2c37eca54ba3091a924a4d78e4b23b2b7e9f01827"
       },
       "expected_rejection": {
         "phase": "types",
-        "code": "E-ORIGINAL-CLEANUP",
-        "message": "live original value has no independent SyncDrop proof",
+        "code": "E-ASSIGN-IMMUTABLE",
+        "message": "a place behind a shared reference cannot be called as a mutable closure",
         "file": "helpers.zil"
       },
       "control": {
-        "source_commit": "32c89775179d85351bf885b8f21185fc3a25c017",
-        "tree": "be6f581317b51c57a69da23a8d109c70b2c360f6",
-        "obligation": "Prove independent SyncDrop for the uncalled by-value callback on the false edge.",
+        "source_commit": "candidate",
+        "tree": "a8bfc15470854ac241a4dbb159a92268df91df63",
+        "obligation": "Require exclusive receiver F~ for FnMut helper and verify deterministic Drop cleanup on uncalled FnOnce callback.",
         "entry": "main",
-        "replacements": {
-          "helpers.zil": {
-            "edits": [
-              [
-                "pub fn run_if<F: FnOnce() -> i32>",
-                "pub fn run_if<F: FnOnce() -> i32 + SyncDrop>"
-              ]
-            ],
-            "sha256": "47fa3458d8ea14abd372a318bb74ae8bedf2400de2e6fa3151812fcbd418bdce"
-          }
-        },
         "cleanup_control": true,
         "cases": [
           {
@@ -408,12 +419,23 @@
             "expected_stdout": "4c3cbd9b79b210cc5408f336053a4f14122fc3439ec00fe2b91d3ef053f905d1"
           }
         ]
+      },
+      "rejection_replacements": {
+        "helpers.zil": {
+          "edits": [
+            [
+              "pub fn update_twice<F: FnMut() -> i32>(f: F~)",
+              "pub fn update_twice<F: FnMut() -> i32>(f: F^)"
+            ]
+          ],
+          "sha256": "a7d689fbafb74da125fa13556ca5204c6796c98351afcee5eba15f11ac5e1fdf"
+        }
       }
     },
     {
       "label": "mainline/owned_component",
-      "tree": "af7a05cdc57f19f6c0e78b62f7fd83795a91d8b4",
-      "source_sha256": "726d3f97326c1d505f97dfd67b1086b22b6a510e5b2f492c99031380f265e488",
+      "tree": "a7365194fe3e3e54474641100f9465e56c1b5254",
+      "source_sha256": "41387d64979020e6e9e818caa24aeb82279e2e58db8e9dd08f9edcf3a0d5132c",
       "reference": {
         "path": "main.rs",
         "sha256": "d980ea2549c86ab2a6d6139769011ae9f982489903af4b5e2c5c6f4413daef1e"
@@ -446,8 +468,8 @@
     },
     {
       "label": "mainline/package_ui",
-      "tree": "b7c9bb8fdd8bd983ba944f8bc1acc1da95ef3463",
-      "source_sha256": "ed3ce80958dbbb5a31476c84ac35dffeaa24c02c043223bfb3c8f80bf11f6c2b",
+      "tree": "f0ebafedb3f361e8c571e76b420c0742c9ff210b",
+      "source_sha256": "bd1130ed6730745ed37bdd74126b56e038054c58bf0c9b4adcb6f2b835cb937b",
       "reference": {
         "path": "main.rs",
         "sha256": "53cf1905d34d94221a2bb7fa3269bedf5273997a1dd1c66a00c9b767c9a29cd4"
@@ -480,8 +502,8 @@
     },
     {
       "label": "mainline/resource_closures",
-      "tree": "7aec36073b6cd5eb3eddd3d8f838642e786da73f",
-      "source_sha256": "76ebf368ce2308e03c14e77fc5c1ad63a9010c834571a9967dd5db8f92b7d9f3",
+      "tree": "c0c478900d98f73d235e13c65393d7ba5dbd5107",
+      "source_sha256": "ed35dde8c9ef8150d41abea9bdc6b702aa2ef0f7ecdf0c81e86d52ca0c190b42",
       "reference": {
         "path": "main.rs",
         "sha256": "baf0c3cb98fb3c4cce8f58a081f8f890b126e66abc40116b361b1d581175dc00"
@@ -557,8 +579,8 @@
     },
     {
       "label": "mainline/resources",
-      "tree": "7969e8aa952fe2f682ba7cb5c76448fe95487df3",
-      "source_sha256": "c9a24cfc5bc07b056f7edd6de5e573dd7b983e10acfa3fdba3c7adbbbff2c18c",
+      "tree": "1004ae667b58c32e33aff56b094b12f4dae5bada",
+      "source_sha256": "20e1ceec7d6e73469a0e71b9c3e11f4e8e2e1c34c941150c613faefc530fff2c",
       "reference": {
         "path": "main.rs",
         "sha256": "d61cfc5481159a4203abd558091983c6949d784955481256eed568a4498a071b"
@@ -591,47 +613,23 @@
     },
     {
       "label": "mainline/retained_ui",
-      "tree": "3de176cc1a1e90ae5e10c332a2b8168f3c4eb0b1",
-      "source_sha256": "7c3b9cac48a7d1d3d883d6c5e966caa99f65448649997654f10ce4a21afe2d7f",
+      "tree": "2eab2dab7d75b047d8d62529c6e9f917d331fe2d",
+      "source_sha256": "03b69c7794f494fafe69e235c2a7d5d72e2b0f5c65f4efac8c830bbedbf0fb11",
       "reference": {
         "path": "main.rs",
         "sha256": "72d7d207f5297d6c62a032fcb13e97bfcad60383b045f033ad7edfaead33f097"
       },
       "expected_rejection": {
         "phase": "types",
-        "code": "E-ORIGINAL-CLEANUP",
-        "message": "live original value has no independent SyncDrop proof",
+        "code": "E-ASSIGN-IMMUTABLE",
+        "message": "a place behind a shared reference cannot be called as a mutable closure",
         "file": "helpers.zil"
       },
       "control": {
-        "source_commit": "32c89775179d85351bf885b8f21185fc3a25c017",
-        "tree": "3de176cc1a1e90ae5e10c332a2b8168f3c4eb0b1",
-        "obligation": "Prove independent SyncDrop for the uncalled by-value callback on the false edge and mark the two mutated owned roots as var.",
+        "source_commit": "candidate",
+        "tree": "2eab2dab7d75b047d8d62529c6e9f917d331fe2d",
+        "obligation": "Require exclusive receiver F~ for FnMut helper and verify deterministic Drop cleanup on uncalled FnOnce callback.",
         "entry": "main",
-        "replacements": {
-          "helpers.zil": {
-            "edits": [
-              [
-                "pub fn run_if<F: FnOnce() -> i32>",
-                "pub fn run_if<F: FnOnce() -> i32 + SyncDrop>"
-              ]
-            ],
-            "sha256": "41bf93f50694cf2d22a61c0c0de2ac77965ae7279805c4e9c754edbf2858ddfc"
-          },
-          "factories.zil": {
-            "edits": [
-              [
-                "let token = Token { code: 65",
-                "var token = Token { code: 65"
-              ],
-              [
-                "let token = Token { code: 69",
-                "var token = Token { code: 69"
-              ]
-            ],
-            "sha256": "c7b2b99f06f4487652219642643b6cd49fb92ea2c760d38ad58027be6cf6b7e4"
-          }
-        },
         "cleanup_control": true,
         "cases": [
           {
@@ -680,12 +678,23 @@
             "expected_stdout": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
           }
         ]
+      },
+      "rejection_replacements": {
+        "helpers.zil": {
+          "edits": [
+            [
+              "pub fn update_twice<F: FnMut(i32) -> i32>(f: F~)",
+              "pub fn update_twice<F: FnMut(i32) -> i32>(f: F^)"
+            ]
+          ],
+          "sha256": "2c3cf4ccc58f2f6d15ea4cf847c3f4543c594d04fca2e318d2341101bee5986c"
+        }
       }
     },
     {
       "label": "mainline/slices",
-      "tree": "ebc0e56bea1cf52204cd2e29f873f337a7a27008",
-      "source_sha256": "0e9fa649bfed26a3368e71196d3d1351d2a816c5f6f3aa80a1b86d7cc806ef58",
+      "tree": "70d05bd9f638a528f5b01aef3aa2652732a17995",
+      "source_sha256": "3e13038c2d6f0e00bc6ab306f4d336496098395985d9ef8029ca655bd835652b",
       "reference": {
         "path": "main.rs",
         "sha256": "82e044ce3380ef81657125101c57f593996df96c186c827781dd836a126ef064"
@@ -718,7 +727,7 @@
     },
     {
       "label": "mainline/stream",
-      "tree": "2c7b19e521cd24205292ae717f8774986f81c1f7",
+      "tree": "fec8ac5f5fb37b77d918685ae53de8460574a213",
       "source_sha256": "a3c2cb97017c05273bb3ae692e65de8dd75854502b37c26f6de82d4ca2fc4ba4",
       "reference": {
         "path": "main.rs",
@@ -757,8 +766,8 @@
     },
     {
       "label": "mainline/update_ui",
-      "tree": "64cebfbe9213ab478685ba0767467ac7adb13edd",
-      "source_sha256": "afdd544516f87c0964f650bab7afd2380fbf234a050e0af55474437d674cf6ff",
+      "tree": "bdcdc66002e20fc4af30339267fd548d061b82c8",
+      "source_sha256": "9f5db4e6f27daa72602799137cd7244eb80dfa651290b32b94f14d6e91f4b203",
       "reference": {
         "path": "main.rs",
         "sha256": "59f069d9b8aff4feeb418ed1e809a5e2919ca8ef5d9a63845559d4558cc8c512"
@@ -791,8 +800,8 @@
     },
     {
       "label": "mixed-captures",
-      "tree": "d801fe888cb3d1b9d77a2871d00ada444292d3af",
-      "source_sha256": "88487fe5980b19b9f7e51e033e313a271e3cf85136805a59fb92665ef35b2f8c",
+      "tree": "c796bad9d39f76c67af4fd46c15d07253e4a952d",
+      "source_sha256": "ff7e494beb030f461d373f83d860d7f381cad3c24572945a0983fe2ba3eb52a0",
       "reference": {
         "path": "main.rs",
         "sha256": "be4b7f6bb8313fb3f86d2853cbf8989811c3c8f79d2eb09d301808b9886f068a"

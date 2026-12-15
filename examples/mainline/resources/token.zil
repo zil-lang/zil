@@ -14,13 +14,14 @@ pub fn relay(token: Token) -> Token {
     return token
 }
 
-pub fn bump(token: Token, amount: i32) {
+pub fn bump(token: Token~, amount: i32) {
     token.code = token.code + amount
 }
 
-pub fn read(token: Token) -> i32 { return token.code }
+pub fn read(token: Token^) -> i32 { return token.code }
 
 pub fn consume(token: Token, amount: i32) -> i32 {
-    bump(token, amount)
-    return token.code
+    var t = token
+    bump(t~, amount)
+    return t.code
 }

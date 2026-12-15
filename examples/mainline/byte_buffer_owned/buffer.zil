@@ -7,7 +7,7 @@ pub fn relay(value: Vec<u8>) -> Vec<u8> {
     return value
 }
 
-pub fn append(value: Vec<u8>, byte: u8) -> bool {
+pub fn append(value: Vec<u8>~, byte: u8) -> bool {
     let length = value.len()
     let capacity = value.capacity()
     if length == capacity {
@@ -18,13 +18,16 @@ pub fn append(value: Vec<u8>, byte: u8) -> bool {
         }
         if !value.reserve(next) { return false }
     }
-    return value.push(byte)
+    match value.try_push(byte) {
+        .ok(_) => { return true },
+        .err(_) => { return false }
+    }
 }
 
-pub fn view(value: Vec<u8>) -> [u8]^ {
+pub fn view(value: Vec<u8>^) -> [u8]^ {
     return value.as_slice()
 }
 
-pub fn view_mut(value: Vec<u8>) -> [u8]~ {
+pub fn view_mut(value: Vec<u8>~) -> [u8]~ {
     return value.as_mut_slice()
 }

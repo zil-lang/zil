@@ -210,7 +210,8 @@ def inline_cases(plan):
 def check_control(args, project, directory):
     control = project['control']
     source_dir = directory / 'source'
-    archive_project(args.repo, dict(control, label=project['label']), control['source_commit'], source_dir)
+    commit = args.candidate if control['source_commit'] == 'candidate' else control['source_commit']
+    archive_project(args.repo, dict(control, label=project['label']), commit, source_dir)
     for filename, replacement in control.get('replacements', {}).items():
         path = source_dir / filename
         data = path.read_bytes()
@@ -245,11 +246,22 @@ def check_control(args, project, directory):
 def check_project(args, project, inputs):
     directory = args.out / 'projects' / project['label']
     source_dir = directory / 'source'
-    archive_project(args.repo, project, args.manifest['frozen_source_commit'], source_dir)
+    frozen_commit = args.manifest['frozen_source_commit']
+    commit = args.candidate if frozen_commit == 'candidate' else frozen_commit
+    archive_project(args.repo, project, commit, source_dir)
     source = source_dir / 'main.zil'
     require_digest(source, project['source_sha256'])
     reference = source_dir / project['reference']['path']
     require_digest(reference, project['reference']['sha256'])
+    for filename, replacement in project.get('rejection_replacements', {}).items():
+        path = source_dir / filename
+        data = path.read_bytes()
+        for old, new in replacement['edits']:
+            if data.count(old.encode()) != 1:
+                raise ValueError(f'{path} lacks a unique occurrence of {old!r}')
+            data = data.replace(old.encode(), new.encode(), 1)
+        path.write_bytes(data)
+        require_digest(path, replacement['sha256'])
     candidate_path = f"{args.candidate}:examples/{project['label']}"
     try:
         candidate_tree = git(args.repo, 'rev-parse', '--verify', '--quiet', candidate_path).decode().strip()

@@ -121,37 +121,14 @@ pub fn property(program: &Value) -> &'static str {
     }
 }
 
-const PENDING: &str = r#"
-    match task_poll(&mut owner){
-      .ok(value)=>{match value{Poll.Pending()=>{},Poll.Ready(_)=>{return 91}}},
-      .err(_)=>{return 92}
-    }
-"#;
-
-const DESTROY: &str = r#"
-    match task_poll_close(&mut owner){Poll.Pending()=>{return 94},Poll.Ready(_)=>{}}
-    task_finish_destroy(give owner)
-"#;
-
-const CANCELLED: &str = r#"
-    match task_poll(&mut owner){
-      .ok(_)=>{return 96},
-      .err(state)=>{match state{
-        TaskPollState.Cancelled()=>{},
-        TaskPollState.Complete()=>{return 97},
-        TaskPollState.Invalid()=>{return 98}
-      }}
-    }
-"#;
-
 fn released_inputs(scratch: i32, number: i32, fault: i32) -> String {
     format!(
         r#"
-       *scratch_parent={scratch}
-       *q={number}
-       let released=*scratch_parent
-       let changed=*q
-       let restored=*p
+       scratch_parent.*={scratch}
+       q.*={number}
+       let released=scratch_parent.*
+       let changed=q.*
+       let restored=p.*
        return released+changed+restored-{scratch}-{number}+{fault}
     "#
     )
@@ -159,23 +136,17 @@ fn released_inputs(scratch: i32, number: i32, fault: i32) -> String {
 
 pub fn source(program: &Value, fault: bool) -> Result<String, String> {
     let p = Program::parse(program)?;
-    let context = if p.complete_context {
-        "(i32,&'a i32,&'b i32)"
-    } else {
-        "(&'a i32,&'b i32)"
-    };
-    let task = format!("Task<&'b i32,{context}>");
     let relay = if p.relay {
-        format!(
-            "fn relay<life a,life b>(give frame:{task})->{task} contract{{result(give)}}{{return give frame}}"
-        )
+        "fn relay<@s,@b>(t:Task<@s,i32^b>)->Task<@s,i32^b>{return t}"
     } else {
-        String::new()
+        ""
     };
-    let transfer = if p.relay {
-        "relay(give frame)"
-    } else {
-        "give frame"
+    let wrap_task = |expr: &str| {
+        if p.relay {
+            format!("relay({expr})")
+        } else {
+            expr.to_string()
+        }
     };
     let result = if p.premise == Premise::WorkerResultSource {
         "scratch"
@@ -183,76 +154,153 @@ pub fn source(program: &Value, fault: bool) -> Result<String, String> {
         "pointer"
     };
     let write = if p.premise == Premise::ActiveInputWrite {
-        "*scratch_parent=99"
+        "scratch_parent.*=99"
     } else {
         ""
     };
     let fault = i32::from(fault && p.premise == Premise::Complete);
-    let failed = released_inputs(31, 29, fault);
-    let successful = match p.exit {
+    let prefix_arg = if p.complete_context { "7," } else { "" };
+    let prefix_param = if p.complete_context { "prefix:i32," } else { "" };
+    let prefix_use = if p.complete_context { "let local=prefix;" } else { "" };
+
+    let worker_body = match p.exit {
         Exit::Ready | Exit::AllocationError => format!(
             r#"
-            {write}
-            {PENDING}
-            match task_poll(&mut owner){{
-                .ok(value)=>{{match value{{
-                    Poll.Pending()=>{{return 93}},
-                    Poll.Ready(pointer)=>{{
-                        {DESTROY}
-                        *scratch_parent=10
-                        let released=*scratch_parent
-                        let observed=*pointer
-                        *q=43
-                        let changed=*q
-                        let restored=*p
-                        return observed+released+changed+restored-96+{fault}
-                    }}
-                }}}},
-                .err(_)=>{{return 95}}
-            }}
-        "#
+    {prefix_use}
+    unsafe{{roam_task_emit(65)}}
+    yield_now()
+    let observed=scratch.*
+    unsafe{{roam_task_emit(66)}}
+    return {result}
+"#
         ),
-        Exit::CancelBeforeStart | Exit::CancelAfterPending => {
-            let (pending, cancelled, number) = if p.exit == Exit::CancelAfterPending {
-                (PENDING, "", 23)
-            } else {
-                ("", CANCELLED, 17)
-            };
-            let released = released_inputs(13, number, fault);
+        Exit::CancelBeforeStart => format!(
+            r#"
+    {prefix_use}
+    let _p=pin.get()
+    if is_cancelled() {{ return {result} }}
+    unsafe{{roam_task_emit(65)}}
+    yield_now()
+    unsafe{{roam_task_emit(66)}}
+    return {result}
+"#
+        ),
+        Exit::CancelAfterPending => format!(
+            r#"
+    {prefix_use}
+    unsafe{{roam_task_emit(65)}}
+    entered.fire()
+    hold.wait()
+    unsafe{{roam_task_emit(66)}}
+    return {result}
+"#
+        ),
+    };
+
+    let worker_sig = match p.exit {
+        Exit::CancelBeforeStart => format!(
+            "fn worker<@a,@b,@c>({prefix_param}scratch:i32^a,pointer:i32^b,pin:Cell<i32>^c)->i32^b"
+        ),
+        Exit::CancelAfterPending => format!(
+            "fn worker<@a,@b,@c,@d>({prefix_param}scratch:i32^a,pointer:i32^b,entered:task.Signal^c,hold:task.Signal^d)->i32^b"
+        ),
+        Exit::Ready | Exit::AllocationError => {
+            format!("fn worker<@a,@b>({prefix_param}scratch:i32^a,pointer:i32^b)->i32^b")
+        }
+    };
+
+    let start_args = match p.exit {
+        Exit::CancelBeforeStart => format!("{prefix_arg}scratch_parent.*^,q.*^,pin^"),
+        Exit::CancelAfterPending => format!("{prefix_arg}scratch_parent.*^,q.*^,entered^,hold^"),
+        Exit::Ready | Exit::AllocationError => format!("{prefix_arg}scratch_parent.*^,q.*^"),
+    };
+
+    let task_expr = wrap_task(&format!("go@s worker({start_args})"));
+    let failed = released_inputs(31, 29, fault);
+
+    let main_body = match p.exit {
+        Exit::Ready => format!(
+            r#"
+    var observed=0
+    s:{{
+        unsafe{{roam_task_mark(1)}}
+        let owner={task_expr}
+        {write}
+        let ptr_res=owner.wait()
+        observed=ptr_res.*
+    }}
+    unsafe{{roam_task_mark(2)}}
+    scratch_parent.*=10
+    let released=scratch_parent.*
+    q.*=43
+    let changed=q.*
+    let restored=p.*
+    return observed+released+changed+restored-96+{fault}
+"#
+        ),
+        Exit::AllocationError => format!(
+            r#"
+    let grp: task.Group = task.Group.new(0i64)
+    match grp.try_reserve(worker){{
+        Option.Some(start)=>{{
+            let _t=start({start_args})
+            return 92
+        }},
+        Option.None()=>{{
+            unsafe{{roam_task_mark(3)}}
+        }}
+    }}
+    {failed}
+"#
+        ),
+        Exit::CancelBeforeStart => {
+            let released = released_inputs(13, 17, fault);
             format!(
-                "{pending}\n task_request_cancel(&mut owner)\n {cancelled}\n {DESTROY}\n {released}"
+                r#"
+    let pin=Cell.new(0)
+    s:{{
+        unsafe{{roam_task_mark(1)}}
+        let owner={task_expr}
+        let _=owner.cancel()
+    }}
+    unsafe{{roam_task_mark(2)}}
+    {released}
+"#
+            )
+        }
+        Exit::CancelAfterPending => {
+            let released = released_inputs(13, 23, fault);
+            format!(
+                r#"
+    let entered=task.Signal.new()
+    let hold=task.Signal.new()
+    s:{{
+        unsafe{{roam_task_mark(1)}}
+        let owner={task_expr}
+        entered.wait()
+        let _=owner.cancel()
+    }}
+    unsafe{{roam_task_mark(2)}}
+    {released}
+"#
             )
         }
     };
+
     Ok(format!(
         r#"
+import std.task;
 extern "C" fn roam_task_emit(byte:i32);
-fn worker<life a,life b>(prefix:i32,scratch:&'a i32,pointer:&'b i32)->&'b i32{{
-    let local=prefix
-    unsafe{{roam_task_emit(65)}}
-    task_yield()
-    let observed=*scratch
-    unsafe{{roam_task_emit(66)}}
-    return {result}
-}}
-fn start<life a,life b>(scratch:&'a i32,pointer:&'b i32)->TaskCreateError!{task} contract{{result(give)}}{{
-    return task_create(worker,7,scratch,pointer)
-}}
+extern "C" fn roam_task_mark(kind:i32);
+{worker_sig}{{{worker_body}}}
 {relay}
 fn main()->i32{{
     var scratch=9
-    let scratch_parent=&mut scratch
+    let scratch_parent=scratch~
     var number=42
-    let p=&mut number
-    let q=&mut *p
-    let created=start(&*scratch_parent,&*q)
-    match created{{
-        .ok(frame)=>{{
-            var owner={transfer}
-            {successful}
-        }},
-        .err(_)=>{{{failed}}}
-    }}
+    let p=number~
+    let q=p.*~
+    {main_body}
 }}
 "#
     ))

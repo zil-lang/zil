@@ -12,7 +12,7 @@ pub fn make() -> impl FnMut(u8) -> i64 {
             state.sum = 0
             return i64(0)
         }
-        if !buffer.append(state.data, byte) { return i64(-1) }
+        if !buffer.append(state.data~, byte) { return i64(-1) }
         state.sum += i64(byte)
         return (state.sum + state.data.len()) % 251
     }

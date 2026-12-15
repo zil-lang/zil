@@ -249,8 +249,6 @@ pub fn clang_proxy(args: &[String]) -> Result<u8, String> {
             "-x".into(),
             "c".into(),
             path.to_string_lossy().into_owned(),
-            "-Wl,--wrap=calloc".into(),
-            "-Wl,--wrap=free".into(),
         ]);
         Some(("taskFrameObserver", path, config))
     } else {
