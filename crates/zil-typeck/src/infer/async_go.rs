@@ -849,11 +849,34 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     ty: cap.orig_ty,
                     span,
                 },
-                CaptureSource::OuterCapture(ci) => Expr {
-                    kind: ExprKind::Capture(ci),
-                    ty: cap.orig_ty,
-                    span,
-                },
+                CaptureSource::OuterCapture(ci) => {
+                    let is_non_copy = ty_is_non_copy(self.items, self.types, cap.orig_ty);
+                    let outer_env = self
+                        .capture_stack
+                        .last_mut()
+                        .expect("OuterCapture requires enclosing closure");
+                    let outer_cap = &mut outer_env.captures[ci as usize];
+                    if cap.consumed || (cap.by_value && is_non_copy) {
+                        outer_cap.consumed = true;
+                    }
+                    if cap.mutated || (!cap.by_value && cap.mutable) {
+                        outer_cap.mutated = true;
+                    }
+                    let cap_expr = Expr {
+                        kind: ExprKind::Capture(ci),
+                        ty: outer_cap.field_ty,
+                        span,
+                    };
+                    if outer_cap.by_value {
+                        cap_expr
+                    } else {
+                        Expr {
+                            kind: ExprKind::Deref(Box::new(cap_expr)),
+                            ty: outer_cap.orig_ty,
+                            span,
+                        }
+                    }
+                }
             };
             let expr = if cap.by_value {
                 if cap.reborrow_mut {
@@ -882,7 +905,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             } else {
                 Expr {
                     kind: ExprKind::Borrow {
-                        mutable: cap.mutated,
+                        mutable: cap.mutable,
                         place: Box::new(place),
                     },
                     ty: cap.field_ty,
