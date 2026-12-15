@@ -28,7 +28,7 @@ pub fn handler() -> impl FnMut(i32) -> i32!events.Fault {
     return move (code) => {
         if code == 35 { return app.model.frames }
         let command = events.decode(code)!
-        let state = app.model
+        let state = app.model~
         if command == 43 && state.count < 50 { state.count += 1; state.dirty = true }
         if command == 45 && state.count > -50 { state.count -= 1; state.dirty = true }
         if command == 114 {

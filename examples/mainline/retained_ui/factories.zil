@@ -13,7 +13,7 @@ pub fn reader(seed: i32) -> impl Fn() -> i32 {
 pub fn counter(seed: i32) -> impl FnMut(i32) -> i32 {
     // F is destroyed when the factory returns; A remains in the returned value.
     let temporary = Token { code: 70, count: 0 }
-    let token = Token { code: 65, count: seed }
+    var token = Token { code: 65, count: seed }
     return move (delta) => { token.count += delta; return token.count }
 }
 
@@ -24,7 +24,7 @@ pub fn once(seed: i32) -> impl FnOnce() -> i32 {
 }
 
 pub fn fallible(stop: i32) -> impl FnMut() -> i32!events.Fault {
-    let token = Token { code: 69, count: 0 }
+    var token = Token { code: 69, count: 0 }
     return move () => {
         token.count += 1
         io.number(token.count)

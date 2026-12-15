@@ -25,15 +25,19 @@ fn refresh(old: Surface) -> Surface {
     return Surface { width: old.width + 1 }
 }
 fn render(window: Window) -> Window {
-    let state = window.model
-    if state.dirty && window.surface.width > 0 && window.subscription.active {
-        let view = () => state.count
+    var w = window
+    let should_draw = w.model.dirty && w.surface.width > 0 && w.subscription.active
+    if should_draw {
+        let state_ro = w.model^
+        let view = () => state_ro.count
         io.number(view())
         io.emit(10)
-        state.frames += 1
-        state.dirty = false
     }
-    return window
+    if should_draw {
+        w.model.frames += 1
+        w.model.dirty = false
+    }
+    return w
 }
 fn finish(window: Window) -> i32 {
     io.emit(35)
@@ -49,29 +53,27 @@ pub fn run() -> i32!events.Fault {
         if code < 0 || code == 113 { return finish(app) }
         if code == 10 || code == 13 || code == 32 { continue }
         let command = events.decode(code)!
-        let state = app.model
-        if command == 43 && state.count < 50 { state.count += 1; state.dirty = true }
-        if command == 45 && state.count > -50 { state.count -= 1; state.dirty = true }
+        if command == 43 && app.model.count < 50 { app.model.count += 1; app.model.dirty = true }
+        if command == 45 && app.model.count > -50 { app.model.count -= 1; app.model.dirty = true }
         if command == 114 {
             app.surface = Surface { width: 80 }
-            state.dirty = true
+            app.model.dirty = true
         }
         if command == 116 {
             app.surface = refresh(app.surface)
-            state.dirty = true
+            app.model.dirty = true
         }
         if command == 98 {
             if app.serial == 0 { let removed = app.surface; app.serial = 1 }
             else { app.serial = 0 }
             // One path has an empty field; the other still owns the old one.
             app.surface = Surface { width: 80 }
-            state.dirty = true
+            app.model.dirty = true
         }
         if command == 102 {
             // Preparation fails before old-surface cleanup.
             app.surface = Surface { width: 80 + events.prepare(command, 102)! }
         }
-        // The sibling Model description stays valid across Surface changes.
         app = render(app)
     }
     return events.Fault.Limit

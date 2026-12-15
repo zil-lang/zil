@@ -27,31 +27,34 @@ pub fn create() -> Window {
 pub fn relay(window: Window) -> Window { return window }
 
 pub fn frame(window: Window, command: i32) -> Window {
-    let state = window.model
-    if command == 43 && state.count < 50 {
-        state.count = state.count + 1
-        state.dirty = true
+    var w = window
+    if command == 43 && w.model.count < 50 {
+        w.model.count = w.model.count + 1
+        w.model.dirty = true
     }
-    if command == 45 && state.count > -50 {
-        state.count = state.count - 1
-        state.dirty = true
+    if command == 45 && w.model.count > -50 {
+        w.model.count = w.model.count - 1
+        w.model.dirty = true
     }
-    if command == 114 { state.dirty = true }
-    let surface = window.surface
-    let subscription = window.subscription
-    // Capture an actual field description. No package enters the environment.
-    let view = () => state.count
-    if state.dirty && subscription.active && surface.width > 0 && surface.height > 0 {
+    if command == 114 { w.model.dirty = true }
+    let surface = w.surface^
+    let subscription = w.subscription^
+    let state_ro = w.model^
+    let view = () => state_ro.count
+    let should_draw = state_ro.dirty && subscription.active && surface.width > 0 && surface.height > 0
+    if should_draw {
         io.number(view())
         io.emit(10)
-        state.frames = state.frames + 1
-        state.dirty = false
     }
-    return window
+    if should_draw {
+        w.model.frames = w.model.frames + 1
+        w.model.dirty = false
+    }
+    return w
 }
 
 pub fn finish(window: Window) -> i32 {
-    let state = window.model
+    let state = window.model^
     io.emit(35)
     io.number(state.frames)
     io.emit(10)
