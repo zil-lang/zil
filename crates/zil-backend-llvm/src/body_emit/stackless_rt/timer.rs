@@ -86,8 +86,8 @@ swap:\n\
   %p_hi = getelementptr inbounds %__zil_wait_node, ptr %p, i32 0, i32 1\n\
   %par32 = trunc i64 %parent to i32\n\
   %idx32 = trunc i64 %idx to i32\n\
-  store i32 %par32, ptr %n_hi\n\
-  store i32 %idx32, ptr %p_hi\n\
+  store atomic i32 %par32, ptr %n_hi release, align 4\n\
+  store atomic i32 %idx32, ptr %p_hi release, align 4\n\
   br label %loop\n\
 done:\n\
   ret void\n\
@@ -141,8 +141,8 @@ swap:\n\
   %i_hi = getelementptr inbounds %__zil_wait_node, ptr %in, i32 0, i32 1\n\
   %idx32 = trunc i64 %idx to i32\n\
   %best32 = trunc i64 %best to i32\n\
-  store i32 %idx32, ptr %b_hi\n\
-  store i32 %best32, ptr %i_hi\n\
+  store atomic i32 %idx32, ptr %b_hi release, align 4\n\
+  store atomic i32 %best32, ptr %i_hi release, align 4\n\
   br label %loop\n\
 done:\n\
   ret void\n\
@@ -187,9 +187,9 @@ move_last:\n\
   store ptr %last, ptr %rp\n\
   %l_hi = getelementptr inbounds %__zil_wait_node, ptr %last, i32 0, i32 1\n\
   %idx32 = trunc i64 %idx to i32\n\
-  store i32 %idx32, ptr %l_hi\n\
+  store atomic i32 %idx32, ptr %l_hi release, align 4\n\
   call void @__zil_timer_sift_up(ptr %sh, i64 %idx)\n\
-  %cur_hi = load i32, ptr %l_hi\n\
+  %cur_hi = load atomic i32, ptr %l_hi acquire, align 4\n\
   %cur64 = sext i32 %cur_hi to i64\n\
   call void @__zil_timer_sift_down(ptr %sh, i64 %cur64)\n\
   br label %upd_earliest\n\
