@@ -7,7 +7,21 @@
 
 use std::fmt::Write as _;
 
-pub(super) fn emit_defs(out: &mut String, linkage: &str) {
+pub(super) fn emit_defs(out: &mut String, linkage: &str, uses_async_io: bool) {
+    let io_disarm_tail = if uses_async_io {
+        "  br label %chk_io\n\
+chk_io:\n\
+  %io_p = getelementptr inbounds %__zil_wait_node, ptr %node, i32 0, i32 3\n\
+  %io_sl = load atomic i32, ptr %io_p acquire, align 4\n\
+  %has_io = icmp sgt i32 %io_sl, 0\n\
+  br i1 %has_io, label %disarm_io, label %done\n\
+disarm_io:\n\
+  call void @__zil_async_io_disarm(ptr %node)\n\
+  br label %done\n"
+    } else {
+        "  br label %done\n"
+    };
+    let io_chk_target = if uses_async_io { "%chk_io" } else { "%done" };
     let _ = write!(
         out,
         "\ndeclare void @llvm.x86.sse2.pause()\n\
@@ -112,10 +126,10 @@ chk_t:\n\
   %ta_p = getelementptr inbounds %__zil_wait_node, ptr %node, i32 0, i32 2\n\
   %ta = load i32, ptr %ta_p\n\
   %has_t = icmp ne i32 %ta, 0\n\
-  br i1 %has_t, label %disarm_t, label %done\n\
+  br i1 %has_t, label %disarm_t, label {io_chk_target}\n\
 disarm_t:\n\
   call void @__zil_async_timer_disarm(ptr %node)\n\
-  br label %done\n\
+{io_disarm_tail}\
 done:\n\
   ret void\n\
 }}\n\

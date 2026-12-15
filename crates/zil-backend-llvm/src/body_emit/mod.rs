@@ -1124,6 +1124,7 @@ pub(crate) struct CodegenReachability {
     pub(crate) uses_vec: bool,
     pub(crate) uses_stackless_async: bool,
     pub(crate) uses_bounded_async: bool,
+    pub(crate) uses_async_io: bool,
 }
 
 impl CodegenReachability {
@@ -1134,6 +1135,7 @@ impl CodegenReachability {
         let mut uses_vec = false;
         let mut uses_stackless_async = false;
         let mut uses_bounded_async = false;
+        let mut uses_async_io = false;
         for f in &module.functions {
             for b in &f.body.blocks {
                 if let Terminator::Call {
@@ -1187,6 +1189,9 @@ impl CodegenReachability {
                     ) {
                         uses_stackless_async = true;
                         uses_bounded_async = true;
+                    } else if matches!(op, IntrinsicOp::AsyncIoWait | IntrinsicOp::AsyncIoClose) {
+                        uses_stackless_async = true;
+                        uses_async_io = true;
                     } else if matches!(
                         op,
                         IntrinsicOp::TaskScopeNew
@@ -1250,6 +1255,7 @@ impl CodegenReachability {
             uses_vec,
             uses_stackless_async,
             uses_bounded_async,
+            uses_async_io,
         }
     }
 }
@@ -1274,6 +1280,7 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
         uses_vec: false,
         uses_stackless_async: false,
         uses_bounded_async: false,
+        uses_async_io: false,
     };
     let mut visited_tys = std::collections::HashSet::<TyId>::new();
     let mut fn_queue = std::collections::VecDeque::<FnId>::new();
@@ -1436,6 +1443,10 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                             | IntrinsicOp::TaskReserveStart => {
                                 reach.uses_stackless_async = true;
                                 reach.uses_bounded_async = true;
+                            }
+                            IntrinsicOp::AsyncIoWait | IntrinsicOp::AsyncIoClose => {
+                                reach.uses_stackless_async = true;
+                                reach.uses_async_io = true;
                             }
                             IntrinsicOp::TaskScopeNew
                             | IntrinsicOp::TaskScopeWait

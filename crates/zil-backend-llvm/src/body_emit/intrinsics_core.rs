@@ -1376,6 +1376,8 @@ impl<'a> FnEmitter<'a> {
             | IntrinsicOp::AsyncWakeI64
             | IntrinsicOp::AsyncTaskScopeEpoch
             | IntrinsicOp::AsyncWaitTaskScope
+            | IntrinsicOp::AsyncIoWait
+            | IntrinsicOp::AsyncIoClose
             | IntrinsicOp::BoxDynCreate
             | IntrinsicOp::ScopedCallback) => {
                 self.emit_async_and_reg_intrinsic(op, args, d_ptr, d_ty)

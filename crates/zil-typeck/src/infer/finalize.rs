@@ -925,7 +925,8 @@ pub(super) fn expr_contains_suspend(e: &Expr) -> bool {
                 | IntrinsicOp::AsyncSleepUntil
                 | IntrinsicOp::AsyncWaitI32
                 | IntrinsicOp::AsyncWaitI64
-                | IntrinsicOp::AsyncWaitTaskScope,
+                | IntrinsicOp::AsyncWaitTaskScope
+                | IntrinsicOp::AsyncIoWait,
             ..
         }
         | ExprKind::TaskScopeNew
@@ -2254,6 +2255,7 @@ pub(super) fn expr_suspends(
                     | IntrinsicOp::AsyncWaitI32
                     | IntrinsicOp::AsyncWaitI64
                     | IntrinsicOp::AsyncWaitTaskScope
+                    | IntrinsicOp::AsyncIoWait
             ) || args
                 .iter()
                 .any(|a| expr_suspends(a, items, types, fn_susp, cl_susp))
@@ -2626,6 +2628,7 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
                         | IntrinsicOp::AsyncWaitI32
                         | IntrinsicOp::AsyncWaitI64
                         | IntrinsicOp::AsyncWaitTaskScope
+                        | IntrinsicOp::AsyncIoWait
                 ) {
                     diags.push(diag::error(
                         diag::LOOP_CONTROL,

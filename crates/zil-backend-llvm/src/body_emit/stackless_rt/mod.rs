@@ -15,9 +15,11 @@
 //! - `task`: structured `%__zil_async_scope` & `%__zil_async_task` spawn/step/cancel/quiescence
 //! - `blocking`: lazy reusable bounded blocking OS thread pool
 //! - `group`: optional bounded `TaskGroup` & one-shot reservation helpers
+//! - `io_reactor`: optional event-driven async I/O reactor (`epoll` / `WSAPoll`)
 
 mod blocking;
 mod group;
+mod io_reactor;
 mod os;
 mod park;
 mod pool;
@@ -26,7 +28,11 @@ mod timer;
 mod waker;
 
 /// Emits cross-CGU `declare` prototypes for the stackless async runtime helpers.
-pub(super) fn emit_stackless_async_runtime_decls(out: &mut String, uses_bounded_async: bool) {
+pub(super) fn emit_stackless_async_runtime_decls(
+    out: &mut String,
+    uses_bounded_async: bool,
+    uses_async_io: bool,
+) {
     out.push_str("declare ptr @__zil_async_frame_alloc(i64)\n");
     out.push_str("declare void @__zil_async_frame_free(ptr, i64)\n");
     out.push_str("declare i32 @__zil_async_block_on(ptr, ptr, ptr)\n");
@@ -57,6 +63,9 @@ pub(super) fn emit_stackless_async_runtime_decls(out: &mut String, uses_bounded_
     if uses_bounded_async {
         group::emit_decls(out);
     }
+    if uses_async_io {
+        io_reactor::emit_decls(out);
+    }
 }
 
 /// Emits all LLVM 23 IR definitions for the wake-driven M:N host executor.
@@ -65,15 +74,19 @@ pub(super) fn emit_stackless_async_runtime_defs(
     linkage: &str,
     is_windows: bool,
     uses_bounded_async: bool,
+    uses_async_io: bool,
 ) {
     os::emit_defs(out, is_windows);
     waker::emit_defs(out, linkage);
-    park::emit_defs(out, linkage);
+    park::emit_defs(out, linkage, uses_async_io);
     timer::emit_defs(out, linkage);
     pool::emit_defs(out, is_windows);
     task::emit_defs(out, linkage, uses_bounded_async);
     blocking::emit_defs(out, linkage, is_windows);
     if uses_bounded_async {
         group::emit_defs(out, linkage);
+    }
+    if uses_async_io {
+        io_reactor::emit_defs(out, linkage, is_windows);
     }
 }

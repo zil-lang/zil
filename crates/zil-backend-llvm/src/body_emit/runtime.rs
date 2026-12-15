@@ -144,7 +144,27 @@ pub fn prepare_verified_body_units<'a>(
         stackless_rt::emit_stackless_async_runtime_decls(
             &mut runtime_decls,
             reach.uses_bounded_async,
+            reach.uses_async_io,
         );
+    }
+    if reach.uses_async_io {
+        if is_windows {
+            header.push_str("declare i32 @WSAPoll(ptr, i32, i32)\n");
+            header.push_str("declare i32 @WSAStartup(i16, ptr)\n");
+            header.push_str("declare i64 @socket(i32, i32, i32)\n");
+            header.push_str("declare i32 @ioctlsocket(i64, i32, ptr)\n");
+            header.push_str("declare i32 @bind(i64, ptr, i32)\n");
+            header.push_str("declare i32 @getsockname(i64, ptr, ptr)\n");
+            header.push_str("declare i32 @sendto(i64, ptr, i32, i32, ptr, i32)\n");
+            header.push_str("declare i32 @recvfrom(i64, ptr, i32, i32, ptr, ptr)\n");
+        } else {
+            header.push_str("declare i32 @epoll_create1(i32)\n");
+            header.push_str("declare i32 @epoll_ctl(i32, i32, i32, ptr)\n");
+            header.push_str("declare i32 @epoll_wait(i32, ptr, i32, i32)\n");
+            header.push_str("declare i32 @eventfd(i32, i32)\n");
+            header.push_str("declare i32 @eventfd_read(i32, ptr)\n");
+            header.push_str("declare i32 @eventfd_write(i32, i64)\n");
+        }
     }
 
     if reach.uses_scope_arena {
@@ -945,6 +965,7 @@ done:\n\
             runtime_linkage,
             is_windows,
             reach.uses_bounded_async,
+            reach.uses_async_io,
         );
     }
     let _ = runtime_linkage;
@@ -971,6 +992,18 @@ done:\n\
             "QueryPerformanceFrequency",
             "GetSystemInfo",
         ]);
+        if reach.uses_async_io {
+            emitted_foreigns.extend([
+                "WSAPoll",
+                "WSAStartup",
+                "socket",
+                "ioctlsocket",
+                "bind",
+                "getsockname",
+                "sendto",
+                "recvfrom",
+            ]);
+        }
     } else {
         emitted_foreigns.extend([
             "pthread_create",
@@ -991,6 +1024,16 @@ done:\n\
             "clock_gettime",
             "sysconf",
         ]);
+        if reach.uses_async_io {
+            emitted_foreigns.extend([
+                "epoll_create1",
+                "epoll_ctl",
+                "epoll_wait",
+                "eventfd",
+                "eventfd_read",
+                "eventfd_write",
+            ]);
+        }
     }
     for f in &module.foreigns {
         if !emitted_foreigns.insert(f.symbol.as_str()) {

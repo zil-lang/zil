@@ -279,6 +279,8 @@ fn intrinsic_name(op: IntrinsicOp) -> &'static str {
         IntrinsicOp::AsyncWakeI64 => "intrinsic AsyncWakeI64",
         IntrinsicOp::AsyncTaskScopeEpoch => "intrinsic AsyncTaskScopeEpoch",
         IntrinsicOp::AsyncWaitTaskScope => "intrinsic AsyncWaitTaskScope",
+        IntrinsicOp::AsyncIoWait => "intrinsic AsyncIoWait",
+        IntrinsicOp::AsyncIoClose => "intrinsic AsyncIoClose",
     }
 }
 

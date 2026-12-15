@@ -449,6 +449,7 @@ impl Terminator {
                             | IntrinsicOp::AsyncWaitI32
                             | IntrinsicOp::AsyncWaitI64
                             | IntrinsicOp::AsyncWaitTaskScope
+                            | IntrinsicOp::AsyncIoWait
                     ) {
                         e = e.with(Effect::Suspend);
                     }
@@ -2978,6 +2979,35 @@ fn intrinsic_sig(
             }
             Ok((vec![*tref, *ep_ty], dest_ty))
         }
+        IntrinsicOp::AsyncIoWait => {
+            let [fd_ty, ev_ty] = found else {
+                return Err(bad(
+                    "async.io_wait expects 2 arguments (fd: i64, events: i32)",
+                ));
+            };
+            if *tys.kind(*fd_ty) != TyKind::Int(IntTy::I64) {
+                return Err(bad("async.io_wait arg 0 (fd) must be i64"));
+            }
+            if *tys.kind(*ev_ty) != TyKind::Int(IntTy::I32) {
+                return Err(bad("async.io_wait arg 1 (events) must be i32"));
+            }
+            if *tys.kind(dest_ty) != TyKind::Int(IntTy::I32) {
+                return Err(bad("async.io_wait destination must be i32"));
+            }
+            Ok((vec![*fd_ty, *ev_ty], dest_ty))
+        }
+        IntrinsicOp::AsyncIoClose => {
+            let [fd_ty] = found else {
+                return Err(bad("async.io_close expects 1 argument (fd: i64)"));
+            };
+            if *tys.kind(*fd_ty) != TyKind::Int(IntTy::I64) {
+                return Err(bad("async.io_close arg 0 (fd) must be i64"));
+            }
+            if *tys.kind(dest_ty) != TyKind::Unit {
+                return Err(bad("async.io_close destination must be unit"));
+            }
+            Ok((vec![*fd_ty], dest_ty))
+        }
     }
 }
 
@@ -3066,5 +3096,7 @@ pub const fn intrinsic_name(op: IntrinsicOp) -> &'static str {
         IntrinsicOp::AsyncWakeI64 => "async.wake_i64",
         IntrinsicOp::AsyncTaskScopeEpoch => "async.task_scope_epoch",
         IntrinsicOp::AsyncWaitTaskScope => "async.wait_task_scope",
+        IntrinsicOp::AsyncIoWait => "async.io_wait",
+        IntrinsicOp::AsyncIoClose => "async.io_close",
     }
 }

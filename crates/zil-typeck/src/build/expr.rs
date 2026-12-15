@@ -641,6 +641,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                         | IntrinsicOp::AsyncWaitI32
                         | IntrinsicOp::AsyncWaitI64
                         | IntrinsicOp::AsyncWaitTaskScope
+                        | IntrinsicOp::AsyncIoWait
                 ) && !self.in_defer_unwind
                 {
                     Some(self.build_cancel_block(span))
