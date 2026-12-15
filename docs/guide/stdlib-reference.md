@@ -655,35 +655,35 @@ IPv4 TCP 监听与连接（`TcpListener` / `TcpStream`）。源码：[`lib/std/n
 - [`L37`](../../lib/std/net.zil#L37) `pub struct Ipv4Addr { pub a: u8; pub b: u8; pub c: u8; pub d: u8 }`
 - [`L44`](../../lib/std/net.zil#L44) `pub struct UdpRecv { pub len: i64; pub ip: Ipv4Addr; pub port: i32 }`
 - [`L114`](../../lib/std/net.zil#L114) `pub struct TcpStream { fd: i32 }`
-- [`L381`](../../lib/std/net.zil#L381) `pub struct TcpListener { fd: i32 }`
-- [`L495`](../../lib/std/net.zil#L495) `pub struct UdpSocket { fd: i32 }`
+- [`L378`](../../lib/std/net.zil#L378) `pub struct TcpListener { fd: i32 }`
+- [`L491`](../../lib/std/net.zil#L491) `pub struct UdpSocket { fd: i32 }`
 
-**方法（`impl TcpStream`，[`L211`](../../lib/std/net.zil#L211)）**
+**方法（`impl TcpStream`，[`L209`](../../lib/std/net.zil#L209)）**
 
-- [`L212`](../../lib/std/net.zil#L212) `pub fn connect(addr: Ipv4Addr, port: i32) -> TcpStream!io.Error`
-- [`L255`](../../lib/std/net.zil#L255) `pub fn close(self: TcpStream~) -> void!io.Error`
-- [`L270`](../../lib/std/net.zil#L270) `pub fn read(self: TcpStream~, buf: [u8]~) -> i64!io.Error`
-- [`L274`](../../lib/std/net.zil#L274) `pub fn read_to_end(self: TcpStream~, byte_limit: i64) -> Vec<u8>!io.Error`
-- [`L326`](../../lib/std/net.zil#L326) `pub fn write(self: TcpStream~, data: [u8]^) -> i64!io.Error`
-- [`L330`](../../lib/std/net.zil#L330) `pub fn write_all(self: TcpStream~, data: [u8]^) -> void!io.Error`
-- [`L344`](../../lib/std/net.zil#L344) `pub fn flush(self: TcpStream~) -> void!io.Error`
-- [`L351`](../../lib/std/net.zil#L351) `pub fn set_nodelay(self: TcpStream~, enabled: bool) -> void!io.Error`
-- [`L367`](../../lib/std/net.zil#L367) `pub fn shutdown_write(self: TcpStream~) -> void!io.Error`
+- [`L210`](../../lib/std/net.zil#L210) `pub fn connect(addr: Ipv4Addr, port: i32) -> TcpStream!io.Error`
+- [`L252`](../../lib/std/net.zil#L252) `pub fn close(self: TcpStream~) -> void!io.Error`
+- [`L267`](../../lib/std/net.zil#L267) `pub fn read(self: TcpStream~, buf: [u8]~) -> i64!io.Error`
+- [`L271`](../../lib/std/net.zil#L271) `pub fn read_to_end(self: TcpStream~, byte_limit: i64) -> Vec<u8>!io.Error`
+- [`L323`](../../lib/std/net.zil#L323) `pub fn write(self: TcpStream~, data: [u8]^) -> i64!io.Error`
+- [`L327`](../../lib/std/net.zil#L327) `pub fn write_all(self: TcpStream~, data: [u8]^) -> void!io.Error`
+- [`L341`](../../lib/std/net.zil#L341) `pub fn flush(self: TcpStream~) -> void!io.Error`
+- [`L348`](../../lib/std/net.zil#L348) `pub fn set_nodelay(self: TcpStream~, enabled: bool) -> void!io.Error`
+- [`L364`](../../lib/std/net.zil#L364) `pub fn shutdown_write(self: TcpStream~) -> void!io.Error`
 
-**方法（`impl TcpListener`，[`L396`](../../lib/std/net.zil#L396)）**
+**方法（`impl TcpListener`，[`L393`](../../lib/std/net.zil#L393)）**
 
-- [`L397`](../../lib/std/net.zil#L397) `pub fn bind(addr: Ipv4Addr, port: i32) -> TcpListener!io.Error`
-- [`L431`](../../lib/std/net.zil#L431) `pub fn local_port(self: TcpListener^) -> i32!io.Error`
-- [`L445`](../../lib/std/net.zil#L445) `pub fn accept(self: TcpListener^) -> TcpStream!io.Error`
-- [`L479`](../../lib/std/net.zil#L479) `pub fn close(self: TcpListener~) -> void!io.Error`
+- [`L394`](../../lib/std/net.zil#L394) `pub fn bind(addr: Ipv4Addr, port: i32) -> TcpListener!io.Error`
+- [`L428`](../../lib/std/net.zil#L428) `pub fn local_port(self: TcpListener^) -> i32!io.Error`
+- [`L442`](../../lib/std/net.zil#L442) `pub fn accept(self: TcpListener^) -> TcpStream!io.Error`
+- [`L475`](../../lib/std/net.zil#L475) `pub fn close(self: TcpListener~) -> void!io.Error`
 
-**方法（`impl UdpSocket`，[`L510`](../../lib/std/net.zil#L510)）**
+**方法（`impl UdpSocket`，[`L506`](../../lib/std/net.zil#L506)）**
 
-- [`L511`](../../lib/std/net.zil#L511) `pub fn bind(addr: Ipv4Addr, port: i32) -> UdpSocket!io.Error`
-- [`L531`](../../lib/std/net.zil#L531) `pub fn local_port(self: UdpSocket^) -> i32!io.Error`
-- [`L545`](../../lib/std/net.zil#L545) `pub fn send_to(self: UdpSocket^, data: [u8]^, addr: Ipv4Addr, port: i32) -> i64!io.Error`
-- [`L583`](../../lib/std/net.zil#L583) `pub fn recv_from(self: UdpSocket^, buf: [u8]~) -> UdpRecv!io.Error`
-- [`L622`](../../lib/std/net.zil#L622) `pub fn close(self: UdpSocket~) -> void!io.Error`
+- [`L507`](../../lib/std/net.zil#L507) `pub fn bind(addr: Ipv4Addr, port: i32) -> UdpSocket!io.Error`
+- [`L527`](../../lib/std/net.zil#L527) `pub fn local_port(self: UdpSocket^) -> i32!io.Error`
+- [`L541`](../../lib/std/net.zil#L541) `pub fn send_to(self: UdpSocket^, data: [u8]^, addr: Ipv4Addr, port: i32) -> i64!io.Error`
+- [`L578`](../../lib/std/net.zil#L578) `pub fn recv_from(self: UdpSocket^, buf: [u8]~) -> UdpRecv!io.Error`
+- [`L616`](../../lib/std/net.zil#L616) `pub fn close(self: UdpSocket~) -> void!io.Error`
 
 **公开函数**
 
@@ -693,8 +693,8 @@ IPv4 TCP 监听与连接（`TcpListener` / `TcpStream`）。源码：[`lib/std/n
 **Trait 实现**
 
 - [`L118`](../../lib/std/net.zil#L118) `impl Drop for TcpStream`
-- [`L385`](../../lib/std/net.zil#L385) `impl Drop for TcpListener`
-- [`L499`](../../lib/std/net.zil#L499) `impl Drop for UdpSocket`
+- [`L382`](../../lib/std/net.zil#L382) `impl Drop for TcpListener`
+- [`L495`](../../lib/std/net.zil#L495) `impl Drop for UdpSocket`
 
 ## 界面与图形基础（UI Foundations）
 
