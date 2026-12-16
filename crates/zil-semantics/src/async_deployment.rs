@@ -1060,17 +1060,28 @@ pub fn verify_async_deployment(
             message: "total RAM upper bound overflow".into(),
         })?;
 
-    if let Some(budget) = policy.ram_budget_bytes
-        && total_ram_upper_bound > budget
-    {
-        return Err(AsyncDeploymentViolation {
-            function: FnId::from_index(*roots.first().unwrap_or(&0)),
-            code: "E-ASYNC-RAM-BUDGET",
-            message: format!(
-                "static RAM upper bound {} bytes exceeds configured budget {} bytes (`spec/async.md §10.4`)",
-                total_ram_upper_bound, budget
-            ),
-        });
+    if let Some(budget) = policy.ram_budget_bytes {
+        if !unverified_chains.is_empty() {
+            return Err(AsyncDeploymentViolation {
+                function: FnId::from_index(*roots.first().unwrap_or(&0)),
+                code: "E-ASYNC-RAM-BUDGET",
+                message: format!(
+                    "cannot prove static RAM upper bound within {} bytes due to unverified call chain(s): {} (`spec/async.md §10.4`)",
+                    budget,
+                    unverified_chains.join("; ")
+                ),
+            });
+        }
+        if total_ram_upper_bound > budget {
+            return Err(AsyncDeploymentViolation {
+                function: FnId::from_index(*roots.first().unwrap_or(&0)),
+                code: "E-ASYNC-RAM-BUDGET",
+                message: format!(
+                    "static RAM upper bound {} bytes exceeds configured budget {} bytes (`spec/async.md §10.4`)",
+                    total_ram_upper_bound, budget
+                ),
+            });
+        }
     }
 
     Ok(AsyncCapacityReport {

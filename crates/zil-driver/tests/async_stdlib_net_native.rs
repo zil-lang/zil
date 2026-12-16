@@ -711,6 +711,7 @@ fn linux_async_stdlib_net_asan_and_tsan_clean() {
     );
     let ll_path = PathBuf::from(format!("{}.ll", ir_out.display()));
 
+    let mut ran_count = 0usize;
     for (name, flag, extra_env) in [
         (
             "asan",
@@ -753,7 +754,12 @@ fn linux_async_stdlib_net_asan_and_tsan_clean() {
             String::from_utf8_lossy(&run.stdout),
             String::from_utf8_lossy(&run.stderr)
         );
+        ran_count += 1;
     }
+    assert!(
+        ran_count > 0,
+        "expected clang with ASAN or TSAN runtime on Linux test host"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

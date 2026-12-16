@@ -4,18 +4,6 @@ struct Mark {code:i32}
 impl Drop for Mark {fn drop(self~){unsafe{putchar(self.code)}}}
 struct Item {mark:Mark; value:i32}
 struct Output {item:Item; value:i32}
-struct Wrap {mark:Mark}
-struct Even {mark:Mark}
-impl iter.Mapper<Item> for Wrap {
-    type Output=Output;
-    fn map(self:Self~,value:Item)->Output {
-        let doubled=value.value*2
-        return Output{item:value,value:doubled}
-    }
-}
-impl iter.Predicate<Item> for Even {
-    fn keep(self:Self~,value:Item^)->bool {return value.value%2==0}
-}
 fn run()->i32!void {
     var values:Vec<Item>=Vec.new()
     if !values.reserve(3){return 1}
@@ -23,8 +11,10 @@ fn run()->i32!void {
     values.push(Item{mark:Mark{code:66},value:2})
     values.push(Item{mark:Mark{code:67},value:3})
     let input=iter.into_iter::<Item>(values)!
-    let selected=iter.filter(input,Even{mark:Mark{code:80}})
-    let mapped=iter.map(selected,Wrap{mark:Mark{code:87}})
+    let even_mark=Mark{code:80}
+    let wrap_mark=Mark{code:87}
+    let selected=iter.filter(input,move(value:Item^)=>{let _=even_mark.code; return value.value%2==0})
+    let mapped=iter.map(selected,move(value:Item)=>{let _=wrap_mark.code; let doubled=value.value*2; return Output{item:value,value:doubled}})
     let collected=iter.collect(mapped)!
     let output=iter.into_vec(collected)
     if output.len()!=1{return 2}

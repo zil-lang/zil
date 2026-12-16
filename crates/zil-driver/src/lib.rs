@@ -33,7 +33,7 @@ use zil_base::{
     SourceUnit, Span, TargetProfile, json_string,
 };
 use zil_check::{
-    CheckBudget, VerifiedModule, check_async_deployment, check_fidelity, check_module,
+    CheckBudget, VerifiedModule, check_async_deployment, check_fidelity_with_modules, check_module,
 };
 use zil_solve::{Budget as SolveBudget, CertCacheKey, solve_module};
 use zil_syntax::parse_with_limits;
@@ -1096,7 +1096,10 @@ impl CompilationSession {
             }
         }
 
-        let ast_refs: Vec<&zil_syntax::ast::Module> = loaded.iter().map(|m| &m.ast).collect();
+        let ast_pairs: Vec<(&str, &zil_syntax::ast::Module)> = loaded
+            .iter()
+            .map(|m| (m.logical_path.as_str(), &m.ast))
+            .collect();
         let ct_import_vecs: Vec<Vec<zil_check::ct_original::CtOriginalImport<'_>>> = loaded
             .iter()
             .map(|m| {
@@ -1171,7 +1174,8 @@ impl CompilationSession {
             });
             let analysis_steps = options.limits.max_analysis_steps as u64;
             if let Some((cand_deps, cand_mod, cand_smap, cand_cert)) = candidate {
-                let fidelity_ok = check_fidelity(&cand_mod, &cand_smap, &ast_refs).is_ok();
+                let fidelity_ok =
+                    check_fidelity_with_modules(&cand_mod, &cand_smap, &ast_pairs).is_ok();
                 if fidelity_ok {
                     match check_module(
                         cand_mod,
@@ -1395,7 +1399,9 @@ impl CompilationSession {
                 return report;
             }
 
-            if let Err(e) = check_fidelity(&lowered.module, &lowered.source_map, &ast_refs) {
+            if let Err(e) =
+                check_fidelity_with_modules(&lowered.module, &lowered.source_map, &ast_pairs)
+            {
                 if used_incremental {
                     // Fail-closed fallback: purge baseline and re-lower freshly.
                     used_incremental = false;
@@ -1414,8 +1420,11 @@ impl CompilationSession {
                             return report;
                         }
                     };
-                    if let Err(e2) = check_fidelity(&lowered.module, &lowered.source_map, &ast_refs)
-                    {
+                    if let Err(e2) = check_fidelity_with_modules(
+                        &lowered.module,
+                        &lowered.source_map,
+                        &ast_pairs,
+                    ) {
                         report.phase = Phase::Verify;
                         report.status = ResultCategory::SafeReject;
                         report.diagnostics.push(Diagnostic::error(

@@ -804,6 +804,7 @@ impl<'a> Items<'a> {
         self.match_impl_depth(imp, self_ty, &[], types, 0)
     }
 
+    /// Matches an inherent `impl<...> Target` block against a concrete `self_ty`.
     /// Matches a trait impl against `self_ty` under the generic assumptions `env_generics`.
     pub fn match_impl_in_env(
         &self,

@@ -131,7 +131,7 @@ fn emit_llvm_ir(dir: &Path, label: &str, src: &str) -> String {
 ///    x (sync consumer / real suspending consumer),
 ///    including holding a slice borrow across a forced real suspension & resume.
 /// 2. Verifies `Option<T!E>` and `Option<T?>` vs `Option.None` exhaustion distinction.
-/// 3. Verifies lazy `map_fn`/`filter_fn` do not invoke callbacks until `next()`,
+/// 3. Verifies lazy `map`/`filter` do not invoke callbacks until `next()`,
 ///    and sync creation inside `sync { ... }` succeeds even when the callback suspends.
 #[test]
 fn generic_iter_four_way_matrix_option_protocol_and_lazy_adapters_native() {
@@ -342,7 +342,7 @@ fn main() -> i32 {
     }
     if present_sum != 12 || inner_nones != 1 { return 7 }
 
-    // Case 8: Lazy `map_fn` / `filter_fn` creation never invokes callback,
+    // Case 8: Lazy `map` / `filter` creation never invokes callback,
     // even inside `sync { ... }` with a suspending callback!
     let invoked = AtomicI32.new(0)
     let lazy_gate = task.Signal.new()
@@ -350,8 +350,8 @@ fn main() -> i32 {
         task.sleep_ms(5)
         lazy_gate.fire()
     }
-    var lazy_pipeline = iter.map_fn(
-        iter.filter_fn(
+    var lazy_pipeline = iter.map(
+        iter.filter(
             iter.slice_iter(nums[..]^),
             (x: i64^) => { return x.* % 2 == 0 },
         ),
@@ -371,11 +371,11 @@ fn main() -> i32 {
     // Evens [2, 4] -> mapped [10, 20] -> sum 30; invoked == 2
     if lazy_total != 30 || atomic_load_ordered(invoked^, MemoryOrder.SeqCst) != 2 { return 9 }
 
-    // Pure sync lazy `map_fn` + `filter_fn` + `fold_owned` inside `sync { ... }`.
+    // Pure sync lazy `map` + `filter` + `fold_owned` inside `sync { ... }`.
     var sync_pipe: i64 = 0
     sync {
-        let p = iter.map_fn(
-            iter.filter_fn(iter.slice_iter(nums[..]^), (x: i64^) => x.* >= 2),
+        let p = iter.map(
+            iter.filter(iter.slice_iter(nums[..]^), (x: i64^) => x.* >= 2),
             (x: i64) => x + 1,
         )
         var acc_fn = (a: i64, b: i64) => a + b
@@ -419,8 +419,8 @@ fn count_matching_bytes<S: buffered_io.BufSource>(source: S~, target: u8) -> i64
 
 fn main() -> i32 {
     let nums: [i64; 4] = [1, 2, 3, 4]
-    let p = iter.map_fn(
-        iter.filter_fn(iter.slice_iter(nums[..]^), (x: i64^) => x.* % 2 == 0),
+    let p = iter.map(
+        iter.filter(iter.slice_iter(nums[..]^), (x: i64^) => x.* % 2 == 0),
         (x: i64) => x * 10,
     )
     var f = (a: i64, b: i64) => a + b
@@ -939,10 +939,10 @@ fn main() -> i32 {
         &["synconly", "suspend"],
     );
 
-    // 6. Calling suspending `map_fn` instance inside `sync { ... }` MUST be rejected.
+    // 6. Calling suspending `map` instance inside `sync { ... }` MUST be rejected.
     expect_safe_reject(
         &dir,
-        "suspending_map_fn_in_sync_rejected",
+        "suspending_map_in_sync_rejected",
         r#"
 import std.iter
 import std.task
@@ -950,7 +950,7 @@ import std.task
 fn main() -> i32 {
     let nums: [i64; 2] = [1, 2]
     let sig = task.Signal.new()
-    var pipe = iter.map_fn(iter.slice_iter(nums[..]^), (x: i64) => {
+    var pipe = iter.map(iter.slice_iter(nums[..]^), (x: i64) => {
         sig.wait()
         return x + 1
     })

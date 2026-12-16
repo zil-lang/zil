@@ -1741,6 +1741,19 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
 // ---- function builder -------------------------------------------------------
 
 #[derive(Clone)]
+pub(super) enum ForClosePlan {
+    Direct {
+        close_fn: FnRef,
+        args: Vec<Ty>,
+        scope_addrs: Vec<ScopeAddrSpec>,
+    },
+    WrapField {
+        field_idx: usize,
+        inner: Box<ForClosePlan>,
+    },
+}
+
+#[derive(Clone)]
 enum FrameCleanup {
     Local(Local),
     Defer(Expr),
@@ -1753,9 +1766,7 @@ enum FrameCleanup {
     },
     ForClose {
         iter_local: Local,
-        close_fn: FnRef,
-        args: Vec<Ty>,
-        scope_addrs: Vec<ScopeAddrSpec>,
+        plan: ForClosePlan,
     },
     /// Drops and ends storage for the frame's `AsyncTaskScope` AFTER its tasks have completed
     /// and all other locals of the frame have been dropped.

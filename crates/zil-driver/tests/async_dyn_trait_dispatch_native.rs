@@ -1311,9 +1311,59 @@ fn annotate_llvm_ir_for_sanitizer(ir: &str, attr: &str) -> String {
 }
 
 #[cfg(target_os = "linux")]
+fn clang_supports_sanitizer(dir: &Path, flag: &str) -> bool {
+    let probe_c = dir.join(format!(
+        "san_probe_{}.c",
+        flag.trim_start_matches('-').replace('=', "_")
+    ));
+    let probe_bin = dir.join(format!(
+        "san_probe_{}",
+        flag.trim_start_matches('-').replace('=', "_")
+    ));
+    std::fs::write(&probe_c, "int main(void) { return 0; }\n").expect("write probe c");
+    let Ok(out) = Command::new("clang")
+        .args([
+            flag,
+            probe_c.to_str().unwrap(),
+            "-o",
+            probe_bin.to_str().unwrap(),
+        ])
+        .output()
+    else {
+        return false;
+    };
+    out.status.success()
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn linux_asan_lsan_and_tsan_resumable_dyn_dispatch() {
     let dir = temp_dir("sanitizers");
+    let available: Vec<(&str, &str, &str, &str, &str)> = [
+        (
+            "sanitize_address",
+            "-fsanitize=address",
+            "asan",
+            "ASAN_OPTIONS",
+            "detect_leaks=1:halt_on_error=1",
+        ),
+        (
+            "sanitize_thread",
+            "-fsanitize=thread",
+            "tsan",
+            "TSAN_OPTIONS",
+            "halt_on_error=1:second_deadlock_stack=1",
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, flag, _, _, _)| clang_supports_sanitizer(&dir, flag))
+    .collect();
+    assert!(
+        !available.is_empty(),
+        "expected clang with ASAN or TSAN runtime on Linux test host"
+    );
+
+    let mut ran_count = 0usize;
     for (workload_name, src) in [
         ("runtime_switch", RUNTIME_SWITCH_AND_OWNED_DYN_SRC),
         ("nested_cancel", NESTED_AND_CANCEL_QUIESCENCE_SRC),
@@ -1341,27 +1391,12 @@ fn linux_asan_lsan_and_tsan_resumable_dyn_dispatch() {
         let ll_path = ir_rep.artifacts.get("llvm").expect("llvm artifact path");
         let ir = std::fs::read_to_string(ll_path).expect("read llvm ir");
 
-        for (ir_attr, flag, name, env_key, env_val) in [
-            (
-                "sanitize_address",
-                "-fsanitize=address",
-                "asan",
-                "ASAN_OPTIONS",
-                "detect_leaks=1:halt_on_error=1",
-            ),
-            (
-                "sanitize_thread",
-                "-fsanitize=thread",
-                "tsan",
-                "TSAN_OPTIONS",
-                "halt_on_error=1:second_deadlock_stack=1",
-            ),
-        ] {
+        for &(ir_attr, flag, name, env_key, env_val) in &available {
             let patched = annotate_llvm_ir_for_sanitizer(&ir, ir_attr);
             let san_ll = dir.join(format!("dyn_san_{workload_name}_{name}.ll"));
             std::fs::write(&san_ll, patched).expect("write sanitized ll");
             let exe = dir.join(format!("dyn_san_{workload_name}_{name}"));
-            let compile = Command::new("clang")
+            let c_out = Command::new("clang")
                 .args([
                     "-O1",
                     "-g",
@@ -1373,14 +1408,13 @@ fn linux_asan_lsan_and_tsan_resumable_dyn_dispatch() {
                     "-o",
                     exe.to_str().unwrap(),
                 ])
-                .output();
-            let Ok(c_out) = compile else {
-                continue;
-            };
-            if !c_out.status.success() {
-                // Skip gracefully if the host lacks clang sanitizer runtime libraries.
-                continue;
-            }
+                .output()
+                .expect("invoke clang for sanitizer build");
+            assert!(
+                c_out.status.success(),
+                "{workload_name}/{name} emitted IR failed to compile under {flag}:\n{}",
+                String::from_utf8_lossy(&c_out.stderr),
+            );
             let run = Command::new(&exe)
                 .env(env_key, env_val)
                 .output()
@@ -1393,6 +1427,8 @@ fn linux_asan_lsan_and_tsan_resumable_dyn_dispatch() {
                 String::from_utf8_lossy(&run.stdout),
                 String::from_utf8_lossy(&run.stderr),
             );
+            ran_count += 1;
         }
     }
+    assert_eq!(ran_count, available.len() * 2);
 }

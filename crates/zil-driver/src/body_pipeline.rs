@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 use zil_backend_llvm::{BodyBuildOptions, Optimization, build_verified_body};
 use zil_base::{Diagnostic, FileId, ModuleId, Phase, SourceUnit, Span};
-use zil_check::{CheckBudget, VerifiedModule, check_fidelity, check_module};
+use zil_check::{CheckBudget, VerifiedModule, check_fidelity_with_modules, check_module};
 use zil_interp::{EvalBudget, Value, evaluate};
 use zil_ir::body::{FnId, Module};
 use zil_solve::{Budget as SolveBudget, solve_module};
@@ -261,7 +261,9 @@ pub fn verify_body_program(sources: &[(&str, &str)]) -> Result<VerifiedModule, B
             }
         })?;
 
-    check_fidelity(&lowered.module, &lowered.source_map, &ast_refs).map_err(|e| {
+    let ast_pairs: Vec<(&str, &zil_syntax::ast::Module)> =
+        parsed.iter().map(|(p, ast)| (*p, ast)).collect();
+    check_fidelity_with_modules(&lowered.module, &lowered.source_map, &ast_pairs).map_err(|e| {
         BodyCompileError {
             phase: Phase::Verify,
             message: format!("fidelity check failed in {:?}: {}", e.function, e.reason),

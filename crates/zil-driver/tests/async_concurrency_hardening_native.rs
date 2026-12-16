@@ -531,6 +531,7 @@ fn run_sanitizer_suite_on_src(dir: &Path, label: &str, src: &str) {
         ),
     ];
 
+    let mut ran_count = 0usize;
     for (san_name, ir_attr, flag, env_key, env_val) in sanitizers {
         if !clang_supports_sanitizer(dir, flag) {
             continue;
@@ -572,7 +573,12 @@ fn run_sanitizer_suite_on_src(dir: &Path, label: &str, src: &str) {
             "{label} ({san_name}) reported warnings:\n{}",
             String::from_utf8_lossy(&run.stderr)
         );
+        ran_count += 1;
     }
+    assert!(
+        ran_count > 0,
+        "expected clang with ASAN or TSAN runtime on Linux test host for {label}"
+    );
 }
 
 #[cfg(target_os = "linux")]

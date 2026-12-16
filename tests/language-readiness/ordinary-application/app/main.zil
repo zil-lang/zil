@@ -3,15 +3,6 @@ import std.int as number
 import std.iter
 import std.owning_entries
 import std.owning_hash_map
-struct Select {minimum:u32}
-struct Unwrap {}
-impl iter.Predicate<owning_entries.Entry<records.Key,records.Packet>> for Select {
-    fn keep(self:Self~,value:owning_entries.Entry<records.Key,records.Packet>^)->bool {return value.key.id>=self.minimum}
-}
-impl iter.Mapper<owning_entries.Entry<records.Key,records.Packet>> for Unwrap {
-    type Output=records.Packet;
-    fn map(self:Self~,value:owning_entries.Entry<records.Key,records.Packet>)->records.Packet {return value.value}
-}
 fn make(value:u32^)->impl Fn()->u32 {return move()=>value.*}
 fn relay<F:Fn()->u32>(value:F)->F {return value}
 fn run()->i32!void {
@@ -32,8 +23,9 @@ fn run()->i32!void {
     match owning_hash_map.get::<records.Key,records.Packet>(map^,query^){Option.Some(found)=>{if records.amount(found)!=21u32{return 3}},Option.None()=>{return 4}}
     let entries=owning_hash_map.into_entries(map)
     let input=iter.into_iter(entries)!
-    let selected=iter.filter(input,Select{minimum:21u32})
-    let output=iter.collect(iter.map(selected,Unwrap{}))!
+    let minimum=21u32
+    let selected=iter.filter(input,move(value:owning_entries.Entry<records.Key,records.Packet>^)=>value.key.id>=minimum)
+    let output=iter.collect(iter.map(selected,(value:owning_entries.Entry<records.Key,records.Packet>)=>value.value))!
     let items=iter.into_vec(output)
     if items.len()!=2{return 5}
     let first=items.at(0)

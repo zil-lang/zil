@@ -1408,8 +1408,11 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             } else {
                 loop_expr
             };
-            // `zil_scope.md §5.1`: if the iterator defines `fn close(self)`, `for` invokes it on
-            // every control-flow exit (natural end, `break`, `return`, `!`, outer `continue`).
+            // `zil_scope.md §5.1` / `spec/async.md §8`: if the owned iterator (or an upstream
+            // iterator wrapped by a generic parameter or adapter such as `Map`/`Filter`) defines
+            // `fn close(self)`, `for` invokes it on every control-flow exit. Borrowed iterators
+            // (`TyData::Ref`) are never auto-closed.
+            let iter_is_owned = !matches!(self.types.data(iter_ty), TyData::Ref { .. });
             let has_close_candidate = if let TyData::Adt { adt, .. } = self.types.data(iter_ty) {
                 self.items.adt(*adt).method_named("close").is_some()
                     || self
@@ -1454,7 +1457,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     Expr {
                         kind: ExprKind::ForClose {
                             iter_local: it_local,
-                            close_fn: callee,
+                            iter_ty,
+                            close_fn: Some(callee),
                             args: type_args,
                             scope_addrs,
                             body: Box::new(loop_expr),
@@ -1464,7 +1468,35 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     }
                 } else {
                     self.diags.truncate(close_diags_before);
-                    loop_expr
+                    if iter_is_owned {
+                        Expr {
+                            kind: ExprKind::ForClose {
+                                iter_local: it_local,
+                                iter_ty,
+                                close_fn: None,
+                                args: Vec::new(),
+                                scope_addrs: Vec::new(),
+                                body: Box::new(loop_expr),
+                            },
+                            ty: unit,
+                            span,
+                        }
+                    } else {
+                        loop_expr
+                    }
+                }
+            } else if iter_is_owned {
+                Expr {
+                    kind: ExprKind::ForClose {
+                        iter_local: it_local,
+                        iter_ty,
+                        close_fn: None,
+                        args: Vec::new(),
+                        scope_addrs: Vec::new(),
+                        body: Box::new(loop_expr),
+                    },
+                    ty: unit,
+                    span,
                 }
             } else {
                 loop_expr

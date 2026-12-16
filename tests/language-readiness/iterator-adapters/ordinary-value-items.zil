@@ -15,13 +15,9 @@ impl iter.Iterator for Generate{
   return Option::<iter.Drain<Item>>.Some(iter.drain(values))
  }
 }
-struct Keep{mark:Mark}
-impl iter.Mapper<iter.Drain<Item>> for Keep{
- type Output:=iter.Drain<Item>;
- fn map(self:Self~,value:iter.Drain<Item>)->iter.Drain<Item>{return value}
-}
 fn main()->i32{
- var cursor=iter.map(Generate{mark:Mark{code:71},sent:false},Keep{mark:Mark{code:75}})
+ let keep_mark=Mark{code:75}
+ var cursor=iter.map(Generate{mark:Mark{code:71},sent:false},move(value:iter.Drain<Item>)=>{let _=keep_mark.code; return value})
  var total:i32=0
  var take=(value:iter.Drain<Item>)=>{
   var current=value

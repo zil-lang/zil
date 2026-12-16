@@ -2358,7 +2358,7 @@ pub(super) fn expr_suspends(
             .iter()
             .any(|a| expr_suspends(a, items, types, fn_susp, cl_susp)),
         ExprKind::ForClose { close_fn, body, .. } => {
-            fn_susp.get(close_fn.0 as usize).copied().unwrap_or(false)
+            close_fn.is_some_and(|cf| fn_susp.get(cf.0 as usize).copied().unwrap_or(false))
                 || expr_suspends(body, items, types, fn_susp, cl_susp)
         }
         ExprKind::Field { base: x, .. }
@@ -2553,7 +2553,7 @@ pub(crate) fn compute_may_suspend_for_cancel_with_seeds(
                         .any(|a| expr_may_susp(a, items, types, fn_susp, cl_susp))
             }
             ExprKind::ForClose { close_fn, body, .. } => {
-                fn_susp.get(close_fn.0 as usize).copied().unwrap_or(false)
+                close_fn.is_some_and(|cf| fn_susp.get(cf.0 as usize).copied().unwrap_or(false))
                     || expr_may_susp(body, items, types, fn_susp, cl_susp)
             }
             ExprKind::Intrinsic { op, args } => {
@@ -2936,7 +2936,7 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
                 }
             }
             ExprKind::ForClose { close_fn, body, .. } => {
-                if fn_susp.get(close_fn.0 as usize).copied().unwrap_or(false) {
+                if close_fn.is_some_and(|cf| fn_susp.get(cf.0 as usize).copied().unwrap_or(false)) {
                     diags.push(diag::error(
                         diag::LOOP_CONTROL,
                         e.span,
