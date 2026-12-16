@@ -89,11 +89,13 @@ pub fn next_copy<I: LendingIterator>(cursor: I~) -> Option<I.Item> where I.Item:
     }
 }
 
-// Owning iteration. An error means exhaustion; obtaining the next element
-// transfers its complete ownership from the iterator to the caller.
+// Owning and sequential iteration (`spec/async.md §8`).
+// `Option.None` means exhaustion; `Option.Some(item)` transfers the yielded item.
+// Fallible streams yield `Option<T!E>` so exhaustion stays distinct from errors.
+// Implementations may remain purely synchronous or suspend cooperatively.
 pub trait Iterator {
     type Item;
-    fn next(self: Self~) -> Self.Item!void;
+    fn next(self: Self~) -> Option<Self.Item>;
 }
 
 // Ordinary callback protocols keep both their input and output identities.
@@ -106,6 +108,28 @@ pub trait Predicate<T> {
     fn keep(self: Self~, value: T^) -> bool;
 }
 
+// Non-allocating synchronous iterator over a borrowed Copy slice.
+pub struct SliceIter<@a, T: Copy> {
+    values: [T]^a;
+    index: i64;
+}
+
+pub fn slice_iter<@a, T: Copy>(values: [T]^a) -> SliceIter<@a, T> {
+    return SliceIter::<@a, T> { values: values, index: 0 }
+}
+
+impl<@a, T: Copy> Iterator for SliceIter<@a, T> {
+    type Item = T;
+    fn next(self: Self~) -> Option<T> {
+        if self.index >= self.values.len() {
+            return Option::<T>.None()
+        }
+        let value = self.values[self.index]
+        self.index += 1
+        return Option::<T>.Some(value)
+    }
+}
+
 // Drain visits the last stored element first and never allocates on next.
 pub struct Drain<T> { items: Vec<T> }
 
@@ -115,11 +139,8 @@ pub fn drain<T>(items: Vec<T>) -> Drain<T> {
 
 impl<T> Iterator for Drain<T> {
     type Item = T;
-    fn next(self: Self~) -> T!void {
-        match self.items.pop() {
-            Option.Some(v) => { return v },
-            Option.None() => { return () }
-        }
+    fn next(self: Self~) -> Option<T> {
+        return self.items.pop()
     }
 }
 
@@ -140,6 +161,8 @@ pub fn into_iter<T>(items: Vec<T>) -> Drain<T>!void {
 
 // Adapters are lazy, own their complete source and callback, and can themselves
 // be used as the source of another adapter without an intermediate collection.
+// Constructing an adapter never invokes the source or callback; actual calls
+// occur on `next()` and propagate suspension per concrete instantiation.
 pub struct Map<I: Iterator, M: Mapper<I.Item>> { input: I; callback: M }
 
 pub fn map<I: Iterator, M: Mapper<I.Item>>(input: I, callback: M) -> Map<I, M> {
@@ -148,9 +171,33 @@ pub fn map<I: Iterator, M: Mapper<I.Item>>(input: I, callback: M) -> Map<I, M> {
 
 impl<I: Iterator, M: Mapper<I.Item>> Iterator for Map<I, M> {
     type Item = M.Output;
-    fn next(self: Self~) -> M.Output!void {
-        let value = self.input.next()!
-        return self.callback.map(value)
+    fn next(self: Self~) -> Option<M.Output> {
+        match self.input.next() {
+            Option.Some(value) => { return Option::<M.Output>.Some(self.callback.map(value)) },
+            Option.None() => { return Option::<M.Output>.None() }
+        }
+    }
+}
+
+// Closure-backed lazy map adapter. Creation stores the upstream iterator and
+// closure without invoking either; `next()` invokes both and propagates actual
+// suspension per instantiation.
+pub struct MapFn<I: Iterator, O, F: FnMut(I.Item) -> O> { input: I; callback: F }
+
+pub fn map_fn<I: Iterator, O, F: FnMut(I.Item) -> O>(input: I, callback: F) -> MapFn<I, O, F> {
+    return MapFn::<I, O, F> { input: input, callback: callback }
+}
+
+impl<I: Iterator, O, F: FnMut(I.Item) -> O> Iterator for MapFn<I, O, F> {
+    type Item = O;
+    fn next(self: Self~) -> Option<O> {
+        match self.input.next() {
+            Option.Some(value) => {
+                let cb = self.callback~
+                return Option::<O>.Some(cb(value))
+            },
+            Option.None() => { return Option::<O>.None() }
+        }
     }
 }
 
@@ -162,50 +209,72 @@ pub fn filter<I: Iterator, P: Predicate<I.Item>>(input: I, predicate: P) -> Filt
 
 impl<I: Iterator, P: Predicate<I.Item>> Iterator for Filter<I, P> {
     type Item = I.Item;
-    fn next(self: Self~) -> I.Item!void {
+    fn next(self: Self~) -> Option<I.Item> {
         while true {
-            let value = self.input.next()!
-            if self.predicate.keep(value^) { return value }
+            match self.input.next() {
+                Option.Some(value) => {
+                    if self.predicate.keep(value^) {
+                        return Option::<I.Item>.Some(value)
+                    }
+                },
+                Option.None() => { return Option::<I.Item>.None() }
+            }
         }
     }
 }
 
-pub fn next<I: Iterator>(cursor: I~) -> I.Item!void { return cursor.next() }
+// Closure-backed lazy filter adapter.
+pub struct FilterFn<I: Iterator, F: FnMut(I.Item^) -> bool> { input: I; predicate: F }
+
+pub fn filter_fn<I: Iterator, F: FnMut(I.Item^) -> bool>(input: I, predicate: F) -> FilterFn<I, F> {
+    return FilterFn::<I, F> { input: input, predicate: predicate }
+}
+
+impl<I: Iterator, F: FnMut(I.Item^) -> bool> Iterator for FilterFn<I, F> {
+    type Item = I.Item;
+    fn next(self: Self~) -> Option<I.Item> {
+        while true {
+            match self.input.next() {
+                Option.Some(value) => {
+                    let pred = self.predicate~
+                    if pred(value^) {
+                        return Option::<I.Item>.Some(value)
+                    }
+                },
+                Option.None() => { return Option::<I.Item>.None() }
+            }
+        }
+    }
+}
+
+pub fn next<I: Iterator>(cursor: I~) -> Option<I.Item> { return cursor.next() }
 
 pub struct Collected<T> { items: Vec<T> }
 
 // A failed allocation drops the yielded element, the partial result and the
 // remaining source exactly once. Success transfers the complete result.
 pub fn collect<I: Iterator>(input: I) -> Collected<I.Item>!void {
-    var cursor = input
     var items: Vec<I.Item> = Vec.new()
-    while true {
-        match cursor.next() {
-            .ok(value) => {
-                let length = items.len()
-                if length >= items.capacity() {
-                    if length >= 9223372036854775807 { return () }
-                    var next_cap: i64 = 1
-                    if length > 4611686018427387903 { next_cap = 9223372036854775807 }
-                    else if length > 0 { next_cap = length * 2 }
-                    if !items.reserve(next_cap) { return () }
-                }
-                match items.try_push(value) {
-                    .ok(_) => {},
-                    .err(_) => { return () }
-                }
-            },
-            .err(_) => { return Collected::<I.Item> { items: items } }
+    for value in input {
+        let length = items.len()
+        if length >= items.capacity() {
+            if length >= 9223372036854775807 { return () }
+            var next_cap: i64 = 1
+            if length > 4611686018427387903 { next_cap = 9223372036854775807 }
+            else if length > 0 { next_cap = length * 2 }
+            if !items.reserve(next_cap) { return () }
+        }
+        match items.try_push(value) {
+            .ok(_) => {},
+            .err(_) => { return () }
         }
     }
+    return Collected::<I.Item> { items: items }
 }
 
 pub fn for_each_owned<I: Iterator, F: FnMut(I.Item) -> void>(cursor: I~, callback: F~) {
-    while true {
-        match cursor.next() {
-            .ok(value) => { callback(value) },
-            .err(_) => { return }
-        }
+    for value in cursor {
+        callback(value)
     }
 }
 
@@ -224,12 +293,9 @@ pub fn into_vec<T>(values: Collected<T>) -> Vec<T> { return values.items }
 // The accumulator may itself own storage. Each callback consumes its previous
 // accumulator and the yielded element, then returns the next complete owner.
 pub fn fold_owned<I: Iterator, A, F: FnMut(A, I.Item) -> A>(input: I, initial: A, callback: F~) -> A {
-    var cursor = input
     var result = initial
-    while true {
-        match cursor.next() {
-            .ok(value) => { result = callback(result, value) },
-            .err(_) => { return result }
-        }
+    for value in input {
+        result = callback(result, value)
     }
+    return result
 }

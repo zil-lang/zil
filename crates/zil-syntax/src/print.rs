@@ -905,8 +905,20 @@ impl Printer {
                 self.push("yield ");
                 self.expr(val);
             }
-            StmtKind::Break => self.push("break"),
-            StmtKind::Continue => self.push("continue"),
+            StmtKind::Break(label) => {
+                self.push("break");
+                if let Some(l) = label {
+                    self.push(" ");
+                    self.push(l);
+                }
+            }
+            StmtKind::Continue(label) => {
+                self.push("continue");
+                if let Some(l) = label {
+                    self.push(" ");
+                    self.push(l);
+                }
+            }
             StmtKind::Defer(body) => {
                 self.push("defer ");
                 // Parser wraps defer body in a single Closure expression; unwrap if present.
@@ -1528,8 +1540,20 @@ impl Printer {
                     self.expr(v);
                 }
             }
-            ExprKind::Break => self.push("break"),
-            ExprKind::Continue => self.push("continue"),
+            ExprKind::Break(label) => {
+                self.push("break");
+                if let Some(l) = label {
+                    self.push(" ");
+                    self.push(l);
+                }
+            }
+            ExprKind::Continue(label) => {
+                self.push("continue");
+                if let Some(l) = label {
+                    self.push(" ");
+                    self.push(l);
+                }
+            }
             ExprKind::MetaEval(e) => {
                 self.push("#(");
                 self.expr(e);
@@ -1969,7 +1993,7 @@ fn strip_stmt(s: &mut Stmt, z: Span) {
             }
         }
         StmtKind::Yield(e) | StmtKind::Expression(e) => strip_expr(e, z),
-        StmtKind::Break | StmtKind::Continue => {}
+        StmtKind::Break(_) | StmtKind::Continue(_) => {}
         StmtKind::Defer(b) | StmtKind::Unsafe(b) | StmtKind::Loop { body: b, .. } => {
             strip_block(b, z)
         }
@@ -2086,8 +2110,8 @@ fn strip_expr(e: &mut Expr, z: Span) {
         ExprKind::Literal(_)
         | ExprKind::Name(_)
         | ExprKind::ReceiverMember(_)
-        | ExprKind::Break
-        | ExprKind::Continue => {}
+        | ExprKind::Break(_)
+        | ExprKind::Continue(_) => {}
         ExprKind::Group(x)
         | ExprKind::Not { expr: x }
         | ExprKind::Neg { expr: x }

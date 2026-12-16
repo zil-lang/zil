@@ -38,8 +38,8 @@ use chain::*;
 use finalize::*;
 pub use finalize::{POINTER_BITS, check_defer_suspend_effects};
 pub(crate) use finalize::{
-    check_defer_suspend_effects_with_seeds, compute_suspend_flags,
-    compute_suspend_flags_with_seeds, resolve_closure_for_suspend,
+    check_defer_suspend_effects_with_seeds, compute_may_suspend_for_cancel_with_seeds,
+    resolve_closure_for_suspend,
 };
 
 /// A concrete or parameter-bound scope resolved within a function body.
@@ -116,7 +116,7 @@ pub struct FnCx<'c, 'a, 'e> {
     scopes: Vec<Vec<(String, LocalId)>>,
     closures: Vec<ThirClosure>,
     capture_stack: Vec<CaptureEnv>,
-    loop_depth: u32,
+    loop_stack: Vec<Option<String>>,
     defer_depth: u32,
     in_unsafe: u32,
     meta_yield_stack: Vec<MetaYieldState>,
@@ -170,7 +170,7 @@ pub fn infer_fn<'a>(
         scopes: vec![Vec::new()],
         closures: Vec::new(),
         capture_stack: Vec::new(),
-        loop_depth: 0,
+        loop_stack: Vec::new(),
         defer_depth: 0,
         in_unsafe: 0,
         meta_yield_stack: Vec::new(),
@@ -988,8 +988,36 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         }
     }
 
+    pub(super) fn resolve_loop_target(
+        &mut self,
+        label: Option<&str>,
+        is_break: bool,
+        span: Span,
+    ) -> usize {
+        let kw = if is_break { "break" } else { "continue" };
+        if self.loop_stack.is_empty() {
+            self.error(diag::LOOP_CONTROL, span, format!("`{kw}` outside a loop"));
+            return 0;
+        }
+        let Some(name) = label else {
+            return 0;
+        };
+        for (up, slot) in self.loop_stack.iter().rev().enumerate() {
+            if slot.as_deref() == Some(name) {
+                return up;
+            }
+        }
+        self.error(
+            diag::LOOP_CONTROL,
+            span,
+            format!("unknown loop label `{name}` for `{kw}`"),
+        );
+        0
+    }
+
     fn infer_collection_for(
         &mut self,
+        label: Option<&String>,
         pattern: &ast::Pattern,
         iterable: &ast::Expr,
         body: &ast::Block,
@@ -1191,7 +1219,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     cond: Box::new(cond),
                     then: Box::new(Expr {
                         kind: ExprKind::Block(vec![Stmt::Expr(Expr {
-                            kind: ExprKind::Break,
+                            kind: ExprKind::Break(0),
                             ty: never,
                             span: iterable.span,
                         })]),
@@ -1229,11 +1257,11 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 ty: unit,
                 span: iterable.span,
             });
-            self.loop_depth += 1;
+            self.loop_stack.push(label.cloned());
             self.push_iter_scope();
             let body_expr = self.block(body);
             let (body_expr, arena_init) = self.finish_iter_body(body_expr);
-            self.loop_depth -= 1;
+            self.loop_stack.pop();
             self.scopes.pop();
             let loop_expr = Expr {
                 kind: ExprKind::Loop(Box::new(Expr {
@@ -1319,11 +1347,11 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             let elem_ty = args[0];
             self.scopes.push(Vec::new());
             let pat = self.pattern(pattern, elem_ty, false);
-            self.loop_depth += 1;
+            self.loop_stack.push(label.cloned());
             self.push_iter_scope();
             let body_expr = self.block(body);
             let (body_expr, arena_init) = self.finish_iter_body(body_expr);
-            self.loop_depth -= 1;
+            self.loop_stack.pop();
             self.scopes.pop();
             let match_expr = Expr {
                 kind: ExprKind::Match {
@@ -1359,7 +1387,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             guard: None,
                             guard_refs: Vec::new(),
                             body: Expr {
-                                kind: ExprKind::Break,
+                                kind: ExprKind::Break(0),
                                 ty: never,
                                 span: iterable.span,
                             },

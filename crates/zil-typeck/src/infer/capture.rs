@@ -157,8 +157,8 @@ pub(super) fn capture_place_field(expr: &Expr) -> Option<(u32, Option<u32>)> {
             | ExprKind::Match { .. }
             | ExprKind::Loop(_)
             | ExprKind::While { .. }
-            | ExprKind::Break
-            | ExprKind::Continue
+            | ExprKind::Break(_)
+            | ExprKind::Continue(_)
             | ExprKind::Trap
             | ExprKind::Return(_)
             | ExprKind::Assign { .. }
@@ -244,8 +244,8 @@ pub(super) fn direct_capture_assign_target(expr: &Expr) -> Option<(u32, Option<u
             | ExprKind::Match { .. }
             | ExprKind::Loop(_)
             | ExprKind::While { .. }
-            | ExprKind::Break
-            | ExprKind::Continue
+            | ExprKind::Break(_)
+            | ExprKind::Continue(_)
             | ExprKind::Trap
             | ExprKind::Return(_)
             | ExprKind::Assign { .. }
@@ -320,8 +320,8 @@ pub(super) fn direct_capture_assign_target(expr: &Expr) -> Option<(u32, Option<u
             | ExprKind::Match { .. }
             | ExprKind::Loop(_)
             | ExprKind::While { .. }
-            | ExprKind::Break
-            | ExprKind::Continue
+            | ExprKind::Break(_)
+            | ExprKind::Continue(_)
             | ExprKind::Trap
             | ExprKind::Return(_)
             | ExprKind::Assign { .. }
@@ -392,8 +392,8 @@ pub(super) fn direct_capture_assign_target(expr: &Expr) -> Option<(u32, Option<u
         | ExprKind::Match { .. }
         | ExprKind::Loop(_)
         | ExprKind::While { .. }
-        | ExprKind::Break
-        | ExprKind::Continue
+        | ExprKind::Break(_)
+        | ExprKind::Continue(_)
         | ExprKind::Trap
         | ExprKind::Return(_)
         | ExprKind::Assign { .. }
@@ -574,8 +574,8 @@ pub(super) fn analyze_capture_moves(
             | ExprKind::Match { .. }
             | ExprKind::Loop(_)
             | ExprKind::While { .. }
-            | ExprKind::Break
-            | ExprKind::Continue
+            | ExprKind::Break(_)
+            | ExprKind::Continue(_)
             | ExprKind::Trap
             | ExprKind::Return(_)
             | ExprKind::Assign { .. }
@@ -994,8 +994,10 @@ pub(super) fn analyze_capture_moves(
                 res.escaped_uninit.extend(state.uninit.iter().copied());
                 true
             }
-            ExprKind::Break => {
-                if let Some(bu) = break_uninit {
+            ExprKind::Break(up) => {
+                if *up == 0
+                    && let Some(bu) = break_uninit
+                {
                     bu.extend(state.uninit.iter().copied());
                 } else {
                     res.escaped_uninit.extend(state.uninit.iter().copied());
@@ -1003,7 +1005,7 @@ pub(super) fn analyze_capture_moves(
                 true
             }
             ExprKind::Trap => true,
-            ExprKind::Continue => {
+            ExprKind::Continue(_) => {
                 res.escaped_uninit.extend(state.uninit.iter().copied());
                 true
             }
@@ -1100,8 +1102,8 @@ pub(super) fn scan_closure_usage(
             | ast::ExprKind::SyncBlock { .. }
             | ast::ExprKind::Block { .. }
             | ast::ExprKind::Return(_)
-            | ast::ExprKind::Break
-            | ast::ExprKind::Continue
+            | ast::ExprKind::Break(_)
+            | ast::ExprKind::Continue(_)
             | ast::ExprKind::MetaEval(_)
             | ast::ExprKind::MetaSplice(_)
             | ast::ExprKind::Quote { .. }
@@ -1169,8 +1171,8 @@ pub(super) fn scan_closure_usage(
             | ast::ExprKind::SyncBlock { .. }
             | ast::ExprKind::Block { .. }
             | ast::ExprKind::Return(_)
-            | ast::ExprKind::Break
-            | ast::ExprKind::Continue
+            | ast::ExprKind::Break(_)
+            | ast::ExprKind::Continue(_)
             | ast::ExprKind::MetaEval(_)
             | ast::ExprKind::MetaSplice(_)
             | ast::ExprKind::Quote { .. }
@@ -1217,8 +1219,8 @@ pub(super) fn scan_closure_usage(
                 | ast::ExprKind::SyncBlock { .. }
                 | ast::ExprKind::Block { .. }
                 | ast::ExprKind::Return(_)
-                | ast::ExprKind::Break
-                | ast::ExprKind::Continue
+                | ast::ExprKind::Break(_)
+                | ast::ExprKind::Continue(_)
                 | ast::ExprKind::MetaEval(_)
                 | ast::ExprKind::MetaSplice(_)
                 | ast::ExprKind::Quote { .. }
@@ -1385,8 +1387,8 @@ pub(super) fn scan_closure_usage(
                             | ast::ExprKind::SyncBlock { .. }
                             | ast::ExprKind::Block { .. }
                             | ast::ExprKind::Return(_)
-                            | ast::ExprKind::Break
-                            | ast::ExprKind::Continue
+                            | ast::ExprKind::Break(_)
+                            | ast::ExprKind::Continue(_)
                             | ast::ExprKind::MetaEval(_)
                             | ast::ExprKind::MetaSplice(_)
                             | ast::ExprKind::Quote { .. }
@@ -1511,8 +1513,8 @@ pub(super) fn scan_closure_usage(
                     | ast::ExprKind::SyncBlock { .. }
                     | ast::ExprKind::Block { .. }
                     | ast::ExprKind::Return(_)
-                    | ast::ExprKind::Break
-                    | ast::ExprKind::Continue
+                    | ast::ExprKind::Break(_)
+                    | ast::ExprKind::Continue(_)
                     | ast::ExprKind::MetaEval(_)
                     | ast::ExprKind::MetaSplice(_)
                     | ast::ExprKind::Quote { .. }
@@ -1598,8 +1600,8 @@ pub(super) fn scan_closure_usage(
             }
             ast::ExprKind::Return(Some(e)) => scan_expr(e, true, force_move, bound, out),
             ast::ExprKind::Return(None)
-            | ast::ExprKind::Break
-            | ast::ExprKind::Continue
+            | ast::ExprKind::Break(_)
+            | ast::ExprKind::Continue(_)
             | ast::ExprKind::Literal(_)
             | ast::ExprKind::ReceiverMember(_)
             | ast::ExprKind::MetaEval(_)
@@ -1659,8 +1661,8 @@ pub(super) fn scan_closure_usage(
                 scan_expr(e, true, force_move, bound, out);
             }
             ast::StmtKind::Return(None)
-            | ast::StmtKind::Break
-            | ast::StmtKind::Continue
+            | ast::StmtKind::Break(_)
+            | ast::StmtKind::Continue(_)
             | ast::StmtKind::Meta(_) => {}
             ast::StmtKind::Defer(b)
             | ast::StmtKind::Loop { body: b, .. }

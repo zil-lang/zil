@@ -163,7 +163,7 @@ fn collect_stmt_islands(s: &Stmt, out: &mut Vec<Span>) {
             collect_expr_islands(value, out)
         }
         StmtKind::Return(Some(v)) => collect_expr_islands(v, out),
-        StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => {}
+        StmtKind::Return(None) | StmtKind::Break(_) | StmtKind::Continue(_) => {}
         StmtKind::Defer(b) | StmtKind::Unsafe(b) | StmtKind::Loop { body: b, .. } => {
             collect_block_islands(b, out)
         }
@@ -362,8 +362,8 @@ fn collect_expr_islands(e: &Expr, out: &mut Vec<Span>) {
         | ExprKind::Name(_)
         | ExprKind::ReceiverMember(_)
         | ExprKind::Return(None)
-        | ExprKind::Break
-        | ExprKind::Continue => {}
+        | ExprKind::Break(_)
+        | ExprKind::Continue(_) => {}
     }
 }
 fn same_tokens(before: &[Token], before_text: &str, after: &[Token], after_text: &str) -> bool {

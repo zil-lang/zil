@@ -473,9 +473,19 @@ impl Parser<'_> {
             };
             ExprKind::Return(value)
         } else if self.eat_word("break") {
-            ExprKind::Break
+            let label = if self.peek().kind == TokenKind::Identifier {
+                Some(self.ident_kind(QuoteNameNamespace::Label, QuoteNameRole::Reference)?)
+            } else {
+                None
+            };
+            ExprKind::Break(label)
         } else if self.eat_word("continue") {
-            ExprKind::Continue
+            let label = if self.peek().kind == TokenKind::Identifier {
+                Some(self.ident_kind(QuoteNameNamespace::Label, QuoteNameRole::Reference)?)
+            } else {
+                None
+            };
+            ExprKind::Continue(label)
         } else if self.eat_word("if") {
             let condition = self.expr(false)?;
             self.newlines();

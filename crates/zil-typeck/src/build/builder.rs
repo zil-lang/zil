@@ -1244,8 +1244,8 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | ExprKind::Block(_)
             | ExprKind::Loop(_)
             | ExprKind::While { .. }
-            | ExprKind::Break
-            | ExprKind::Continue
+            | ExprKind::Break(_)
+            | ExprKind::Continue(_)
             | ExprKind::Return(_)
             | ExprKind::Assign { .. }
             | ExprKind::Swap { .. }
@@ -1608,8 +1608,8 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | ExprKind::Select { .. }
             | ExprKind::Loop(_)
             | ExprKind::While { .. }
-            | ExprKind::Break
-            | ExprKind::Continue
+            | ExprKind::Break(_)
+            | ExprKind::Continue(_)
             | ExprKind::Return(_)
             | ExprKind::Assign { .. }
             | ExprKind::Swap { .. }

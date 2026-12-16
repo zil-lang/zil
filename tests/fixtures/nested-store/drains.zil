@@ -18,8 +18,8 @@ fn main() -> i32 {
     if true {
         let current = outer.at_mut(0)
         match current.next() {
-            .ok(item) => { total += item.value }
-            .err(_) => { return 3 }
+            Option.Some(item) => { total += item.value }
+            Option.None() => { return 3 }
         }
     }
     if !outer.reserve(4) { return 4 }
@@ -27,8 +27,8 @@ fn main() -> i32 {
         Option.Some(current) => {
             var moved = current
             match moved.next() {
-                .ok(item) => { total += item.value }
-                .err(_) => { return 5 }
+                Option.Some(item) => { total += item.value }
+                Option.None() => { return 5 }
             }
         }
         Option.None() => { return 6 }

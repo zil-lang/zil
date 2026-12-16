@@ -22,8 +22,8 @@ mod ty;
 pub use build::Limits;
 pub use effective_sig::{
     EffectiveAdtSig, EffectiveCallbackBound, EffectiveFnSig, EffectiveModuleSignature,
-    EffectiveReceiverContract, EffectiveScopePerm, EffectiveSigBreak, Variance,
-    check_effective_sig_compat, extract_effective_signature,
+    EffectiveReceiverContract, EffectiveScopePerm, EffectiveSigBreak, EffectiveSuspendCondition,
+    Variance, check_effective_sig_compat, extract_effective_signature,
 };
 pub use incremental::{
     IncrementalBaseline, ModuleDepRecord, compute_module_dep_records, compute_reusable_modules,

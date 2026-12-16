@@ -542,7 +542,7 @@ impl<'a> Migrator<'a> {
                 }
             }
             StmtKind::Yield(e) | StmtKind::Expression(e) => self.collect_expr(e, edits),
-            StmtKind::Break | StmtKind::Continue => {}
+            StmtKind::Break(_) | StmtKind::Continue(_) => {}
             StmtKind::Defer(body) => {
                 if let [
                     Stmt {
@@ -729,8 +729,8 @@ impl<'a> Migrator<'a> {
             ExprKind::Literal(_)
             | ExprKind::Name(_)
             | ExprKind::ReceiverMember(_)
-            | ExprKind::Break
-            | ExprKind::Continue => {}
+            | ExprKind::Break(_)
+            | ExprKind::Continue(_) => {}
             ExprKind::Group(inner)
             | ExprKind::Neg { expr: inner }
             | ExprKind::Place { expr: inner, .. }

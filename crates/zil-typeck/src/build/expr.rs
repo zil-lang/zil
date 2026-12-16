@@ -1286,8 +1286,8 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             }
             ExprKind::Loop(_)
             | ExprKind::While { .. }
-            | ExprKind::Break
-            | ExprKind::Continue
+            | ExprKind::Break(_)
+            | ExprKind::Continue(_)
             | ExprKind::Return(_)
             | ExprKind::Assign { .. }
             | ExprKind::Swap { .. } => {
@@ -1772,12 +1772,13 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             ExprKind::Trap => {
                 self.terminate(Terminator::Trap(zil_ir::body::TrapKind::Explicit), span);
             }
-            ExprKind::Break | ExprKind::Continue => {
-                let Some(l) = self.loops.last() else {
+            ExprKind::Break(up) | ExprKind::Continue(up) => {
+                let Some(idx) = self.loops.len().checked_sub(1 + *up) else {
                     self.failed = true;
                     return;
                 };
-                let (depth, target) = if matches!(e.kind, ExprKind::Break) {
+                let l = &self.loops[idx];
+                let (depth, target) = if matches!(e.kind, ExprKind::Break(_)) {
                     (l.depth, l.break_to)
                 } else {
                     (l.depth, l.continue_to)

@@ -436,8 +436,8 @@ pub enum StmtKind {
     },
     Return(Option<Expr>),
     Yield(Expr),
-    Break,
-    Continue,
+    Break(Option<String>),
+    Continue(Option<String>),
     Defer(Block),
     If {
         condition: Condition,
@@ -817,8 +817,8 @@ pub enum ExprKind {
     },
     /// Diverging control expressions (used e.g. as RHS of `??`: `m.get(k) ?? continue`).
     Return(Option<Box<Expr>>),
-    Break,
-    Continue,
+    Break(Option<String>),
+    Continue(Option<String>),
     MetaEval(Box<Expr>),
     MetaSplice(Box<Expr>),
     Quote {

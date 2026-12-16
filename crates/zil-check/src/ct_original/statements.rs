@@ -169,7 +169,7 @@ impl Checker<'_, '_, '_> {
                 self.invalidate_values(env);
                 Ok(!Self::has_break(body))
             }
-            s::StmtKind::Break | s::StmtKind::Continue => {
+            s::StmtKind::Break(_) | s::StmtKind::Continue(_) => {
                 if env.loops == 0 {
                     return Err(bad(span, "original CT break/continue has no lexical loop"));
                 }
@@ -624,6 +624,6 @@ impl Checker<'_, '_, '_> {
         }
     }
     fn has_break(block: &s::Block) -> bool {
-        block.statements.iter().any(|statement|match &statement.kind{s::StmtKind::Break=>true,s::StmtKind::If{then_body,else_body,..}=>Self::has_break(then_body)||matches!(else_body,Some(s::ElseBranch::Block(body))if Self::has_break(body)),s::StmtKind::Match{arms,..}=>arms.iter().any(|arm|matches!(&arm.body,s::ArrowBody::Block(body)if Self::has_break(body))),_=>false})
+        block.statements.iter().any(|statement|match &statement.kind{s::StmtKind::Break(_)=>true,s::StmtKind::If{then_body,else_body,..}=>Self::has_break(then_body)||matches!(else_body,Some(s::ElseBranch::Block(body))if Self::has_break(body)),s::StmtKind::Match{arms,..}=>arms.iter().any(|arm|matches!(&arm.body,s::ArrowBody::Block(body)if Self::has_break(body))),_=>false})
     }
 }
