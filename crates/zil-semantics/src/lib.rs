@@ -312,6 +312,7 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
                         | IntrinsicOp::GoSpawn
                         | IntrinsicOp::TaskReserveStart
                         | IntrinsicOp::SelectRace
+                        | IntrinsicOp::TryJoin
                         | IntrinsicOp::AsyncBlocking,
                     ) => has_closure_consumer = true,
                     Callee::Direct(_)
@@ -1041,7 +1042,9 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
                                         let _ = mark_closure_caps(p, &mut mut_param, &mut mut_cap);
                                     }
                                 }
-                                Callee::Intrinsic(IntrinsicOp::SelectRace) => {
+                                Callee::Intrinsic(
+                                    IntrinsicOp::SelectRace | IntrinsicOp::TryJoin,
+                                ) => {
                                     for a in args {
                                         if let Operand::Copy(p) | Operand::Move(p) = a {
                                             let _ =

@@ -178,15 +178,33 @@ impl Kernel<'_> {
                 .cloned()
                 .unwrap_or_else(|| self.external()),
             PlaceRoot::Capture(c) => {
-                let holds = self
-                    .body
-                    .captures
-                    .get(c as usize)
-                    .is_none_or(|t| self.tys.holds_address(*t));
-                if holds {
+                let Some(&cap_ty) = self.body.captures.get(c as usize) else {
+                    return self.external();
+                };
+                if !self.tys.holds_address(cap_ty) {
+                    return self.empty_loans();
+                }
+                let regions = self.tys.regions_in(cap_ty);
+                if regions.is_empty() {
                     self.external()
                 } else {
-                    self.empty_loans()
+                    let outer_is_named_ref = matches!(
+                        self.tys.get(cap_ty),
+                        Some(zil_ir::body::TyKind::Ref {
+                            region: zil_ir::body::Region::Param(_),
+                            ..
+                        })
+                    );
+                    let mut set = self.empty_loans();
+                    if !outer_is_named_ref && self.tys.has_unannotated_ref(cap_ty) {
+                        set.insert(EXTERNAL);
+                    }
+                    for r in regions {
+                        if let Some(id) = self.loans.region_loan(r) {
+                            set.insert(id);
+                        }
+                    }
+                    set
                 }
             }
         }
@@ -1116,9 +1134,7 @@ impl Kernel<'_> {
             Terminator::Call {
                 callee:
                     zil_ir::body::Callee::Intrinsic(
-                        zil_ir::body::IntrinsicOp::TaskWait
-                        | zil_ir::body::IntrinsicOp::TaskCancel
-                        | zil_ir::body::IntrinsicOp::SelectRace,
+                        zil_ir::body::IntrinsicOp::TaskWait | zil_ir::body::IntrinsicOp::TaskCancel,
                     ),
                 dest,
                 ..
@@ -1134,6 +1150,118 @@ impl Kernel<'_> {
                     (loans.clone(), None)
                 } else {
                     (self.empty_loans(), None)
+                }
+            }
+            Terminator::Call {
+                callee:
+                    zil_ir::body::Callee::Intrinsic(
+                        zil_ir::body::IntrinsicOp::SelectRace | zil_ir::body::IntrinsicOp::TryJoin,
+                    ),
+                args,
+                dest,
+                ..
+            } => {
+                let cx = self.body.cx(self.tys);
+                let keeps = type_place(dest, &cx)
+                    .ok()
+                    .is_some_and(|pt| self.tys.holds_address(pt.ty()));
+                if !keeps {
+                    (self.empty_loans(), None)
+                } else {
+                    let mut out = self.empty_loans();
+                    for arg in args {
+                        let (zil_ir::body::Operand::Copy(p) | zil_ir::body::Operand::Move(p)) = arg
+                        else {
+                            continue;
+                        };
+                        let Some((cdef_id, cargs)) = self.closure_def_of_place(p) else {
+                            out.union_with(&self.reach_place(state, p));
+                            continue;
+                        };
+                        let summary = self
+                            .sigs
+                            .return_summaries
+                            .and_then(|ms| ms.iter().find(|s| s.closure == Some(cdef_id)));
+                        let Some(csum) = summary else {
+                            out.union_with(&self.reach_place(state, p));
+                            continue;
+                        };
+                        if csum.capture_mask == 0 {
+                            continue;
+                        }
+                        if p.projections.is_empty()
+                            && let PlaceRoot::Local(rl) = p.root
+                            && let Some(rfields) = state.carries.fields_of(rl)
+                        {
+                            let max_bit = if rfields.len() >= 64 {
+                                u64::MAX
+                            } else {
+                                (1u64 << rfields.len()) - 1
+                            };
+                            if (csum.capture_mask & !max_bit) == 0 {
+                                for (ci, fl) in rfields.iter().enumerate() {
+                                    if (csum.capture_mask & (1u64 << ci)) != 0 {
+                                        out.union_with(fl);
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                        let reached = self.reach_place(state, p);
+                        if let Some(cdef) = self.tys.closure(cdef_id)
+                            && cdef.captures.len() <= 64
+                        {
+                            let mut allow_external = false;
+                            let mut allowed_regions = Vec::new();
+                            for (ci, cap) in cdef.captures.iter().enumerate() {
+                                if (csum.capture_mask & (1u64 << ci)) == 0 {
+                                    continue;
+                                }
+                                let Some(cap_ty) = self.tys.subst_lookup(*cap, cargs) else {
+                                    allow_external = true;
+                                    continue;
+                                };
+                                for r in self.tys.regions_in(cap_ty) {
+                                    if !allowed_regions.contains(&r) {
+                                        allowed_regions.push(r);
+                                    }
+                                }
+                                // A by-ref capture `&T` of a strictly named-region value (e.g.
+                                // `&(AtomicI32^a)`) dereferences to `T` inside the closure; the
+                                // outer capture borrow itself is not propagated into a named return.
+                                let outer_unwrapped = matches!(
+                                    self.tys.get(cap_ty),
+                                    Some(zil_ir::body::TyKind::Ref {
+                                        region: zil_ir::body::Region::Static,
+                                        pointee,
+                                        ..
+                                    }) if !self.tys.regions_in(*pointee).is_empty()
+                                        && !self.tys.has_unannotated_ref(*pointee)
+                                );
+                                if !outer_unwrapped && self.tys.has_unannotated_ref(cap_ty) {
+                                    allow_external = true;
+                                }
+                            }
+                            for id in reached.iter() {
+                                if self.loans.get(id).is_some() {
+                                    out.insert(id);
+                                } else if id == EXTERNAL {
+                                    if allow_external {
+                                        out.insert(id);
+                                    }
+                                } else if let Some(r) = self.loans.loan_region(id) {
+                                    if allowed_regions.contains(&r) {
+                                        out.insert(id);
+                                    }
+                                } else {
+                                    out.insert(id);
+                                }
+                            }
+                        } else {
+                            out.union_with(&reached);
+                        }
+                    }
+                    (out, None)
                 }
             }
             Terminator::Call {
@@ -1282,6 +1410,7 @@ impl Kernel<'_> {
                         | zil_ir::body::IntrinsicOp::TaskWait
                         | zil_ir::body::IntrinsicOp::TaskCancel
                         | zil_ir::body::IntrinsicOp::SelectRace
+                        | zil_ir::body::IntrinsicOp::TryJoin
                         | zil_ir::body::IntrinsicOp::AsyncIsCancelled
                         | zil_ir::body::IntrinsicOp::TaskIsReady
                         | zil_ir::body::IntrinsicOp::AsyncBlocking
@@ -1542,6 +1671,7 @@ impl Kernel<'_> {
                             | zil_ir::body::IntrinsicOp::TaskCancel
                             | zil_ir::body::IntrinsicOp::TaskIsReady
                             | zil_ir::body::IntrinsicOp::SelectRace
+                            | zil_ir::body::IntrinsicOp::TryJoin
                             | zil_ir::body::IntrinsicOp::TaskTryReserve
                             | zil_ir::body::IntrinsicOp::TaskReserveStart,
                     )
@@ -1925,7 +2055,7 @@ impl Kernel<'_> {
                     let _ = self.add_closure_mutated_loans(state, p, &mut mutated);
                 }
             }
-            Callee::Intrinsic(IntrinsicOp::SelectRace) => {
+            Callee::Intrinsic(IntrinsicOp::SelectRace | IntrinsicOp::TryJoin) => {
                 for arg in args {
                     if let Operand::Copy(p) | Operand::Move(p) = arg {
                         let _ = self.add_closure_mutated_loans(state, p, &mut mutated);

@@ -752,6 +752,7 @@ fn expr_directly_suspends(e: &ast::Expr) -> bool {
                         | "blocking"
                         | "suspend"
                         | "async_io_wait"
+                        | "async_try_join"
                         | "async_sleep_until"
                         | "async_wait_i32"
                         | "async_wait_i64"

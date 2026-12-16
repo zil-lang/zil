@@ -51,6 +51,7 @@ fn is_stackless_suspend_intrinsic(op: IntrinsicOp) -> bool {
             | IntrinsicOp::TaskWait
             | IntrinsicOp::TaskCancel
             | IntrinsicOp::SelectRace
+            | IntrinsicOp::TryJoin
             | IntrinsicOp::AsyncBlocking
             | IntrinsicOp::AsyncSleepUntil
             | IntrinsicOp::AsyncWaitI32
@@ -158,6 +159,39 @@ fn resolve_select_race_arms(
     Some(arms)
 }
 
+fn resolve_try_join_arms(
+    module: &Module,
+    body: &Body,
+    args: &[Operand],
+    closure_to_fn: &HashMap<ClosureId, usize>,
+) -> Option<Vec<(TyId, TyId, FnId)>> {
+    if args.len() != 2 {
+        return None;
+    }
+    let cx = BackendPlaceCx {
+        body,
+        tys: &module.tys,
+    };
+    let mut arms = Vec::with_capacity(2);
+    for arg in args {
+        let cl_ty = match arg {
+            Operand::Copy(p) | Operand::Move(p) => type_place(p, &cx).ok()?.ty(),
+            Operand::Const(_) | Operand::Pooled(_) => return None,
+        };
+        let TyKind::Closure { def, args: cargs } = module.tys.get(cl_ty).cloned()? else {
+            return None;
+        };
+        let c_fn_id = FnId::from_index(*closure_to_fn.get(&def)?);
+        let cdef = module.tys.closure(def)?;
+        let res_ty = module
+            .tys
+            .subst_lookup(cdef.result, cargs)
+            .unwrap_or(cdef.result);
+        arms.push((cl_ty, res_ty, c_fn_id));
+    }
+    Some(arms)
+}
+
 fn build_select_race_state_ty(
     tys: &TyTable,
     arms: &[(TyId, TyId, FnId)],
@@ -234,6 +268,17 @@ pub(super) fn build_unit_inline_frame_plan(
                     Callee::Intrinsic(IntrinsicOp::SelectRace) => {
                         if let Some(arms) =
                             resolve_select_race_arms(module, &func.body, args, dest, closure_to_fn)
+                        {
+                            for (_, _, c_fn_id) in arms {
+                                if in_unit.contains(&c_fn_id.index()) {
+                                    adj.push(c_fn_id.index());
+                                }
+                            }
+                        }
+                    }
+                    Callee::Intrinsic(IntrinsicOp::TryJoin) => {
+                        if let Some(arms) =
+                            resolve_try_join_arms(module, &func.body, args, closure_to_fn)
                         {
                             for (_, _, c_fn_id) in arms {
                                 if in_unit.contains(&c_fn_id.index()) {
@@ -414,6 +459,22 @@ pub(super) fn build_unit_inline_frame_plan(
                 Callee::Intrinsic(IntrinsicOp::SelectRace) => {
                     if let Some(arms) =
                         resolve_select_race_arms(module, &func.body, args, dest, closure_to_fn)
+                    {
+                        let (st_ty, arm_inline) = build_select_race_state_ty(
+                            tys,
+                            &arms,
+                            syms,
+                            stackless_suspends,
+                            &inlineable,
+                        )?;
+                        let field_idx = frame_fields.len();
+                        frame_fields.push(st_ty.clone());
+                        select_state_field.insert(bi, (field_idx, st_ty, arm_inline));
+                    }
+                }
+                Callee::Intrinsic(IntrinsicOp::TryJoin) => {
+                    if let Some(arms) =
+                        resolve_try_join_arms(module, &func.body, args, closure_to_fn)
                     {
                         let (st_ty, arm_inline) = build_select_race_state_ty(
                             tys,
@@ -912,7 +973,7 @@ pub(super) fn emit_stackless_function(
 
 impl<'a> FnEmitter<'a> {
     /// Emits a jump to `cancel_bb` (when present) or directly returns `2` (Cancelled).
-    fn emit_stackless_cancel_jump(&mut self, cancel: Option<BlockId>) {
+    pub(super) fn emit_stackless_cancel_jump(&mut self, cancel: Option<BlockId>) {
         if let Some(cbb) = cancel {
             let _ = writeln!(self.out, "  br label %bb{}", cbb.0);
         } else {
@@ -994,6 +1055,10 @@ impl<'a> FnEmitter<'a> {
             }
             Callee::Intrinsic(IntrinsicOp::SelectRace) => {
                 self.emit_stackless_select_race(state_id, args, dest, target, cancel)?;
+                Ok(true)
+            }
+            Callee::Intrinsic(IntrinsicOp::TryJoin) => {
+                self.emit_stackless_try_join(state_id, args, dest, target, cancel)?;
                 Ok(true)
             }
             Callee::Intrinsic(IntrinsicOp::AsyncBlocking) => {

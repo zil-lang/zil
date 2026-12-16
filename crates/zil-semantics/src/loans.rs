@@ -257,6 +257,11 @@ impl LoanTable {
                 }
             }
         }
+        for &cap_ty in &body.captures {
+            for r in tys.regions_in(cap_ty) {
+                region_count = region_count.max(r + 1);
+            }
+        }
         for r in tys.regions_in(body.result) {
             region_count = region_count.max(r + 1);
         }

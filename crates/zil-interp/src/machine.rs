@@ -264,6 +264,7 @@ fn intrinsic_name(op: IntrinsicOp) -> &'static str {
         IntrinsicOp::TaskWait => "intrinsic TaskWait",
         IntrinsicOp::TaskCancel => "intrinsic TaskCancel",
         IntrinsicOp::SelectRace => "intrinsic SelectRace",
+        IntrinsicOp::TryJoin => "intrinsic TryJoin",
         IntrinsicOp::AsyncIsCancelled => "intrinsic AsyncIsCancelled",
         IntrinsicOp::TaskIsReady => "intrinsic TaskIsReady",
         IntrinsicOp::AsyncBlocking => "intrinsic AsyncBlocking",

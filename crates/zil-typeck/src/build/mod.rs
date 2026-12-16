@@ -815,6 +815,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                     | IntrinsicOp::TaskWait
                     | IntrinsicOp::TaskCancel
                     | IntrinsicOp::SelectRace
+                    | IntrinsicOp::TryJoin
                     | IntrinsicOp::AsyncBlocking
                     | IntrinsicOp::AsyncSleepUntil
                     | IntrinsicOp::AsyncWaitI32

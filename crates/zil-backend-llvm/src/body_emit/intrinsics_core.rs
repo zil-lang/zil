@@ -1361,6 +1361,7 @@ impl<'a> FnEmitter<'a> {
             | IntrinsicOp::TaskWait
             | IntrinsicOp::TaskCancel
             | IntrinsicOp::SelectRace
+            | IntrinsicOp::TryJoin
             | IntrinsicOp::AsyncIsCancelled
             | IntrinsicOp::TaskIsReady
             | IntrinsicOp::AsyncBlocking
