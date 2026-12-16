@@ -384,8 +384,8 @@ pub enum ExprKind {
         cond: Box<Expr>,
         body: Box<Expr>,
     },
-    Break,
-    Continue,
+    Break(usize),
+    Continue(usize),
     Return(Option<Box<Expr>>),
     /// `place = value`, or `place = place op value` for a compound
     /// assignment (the place is evaluated once).
@@ -478,8 +478,8 @@ pub fn is_place(kind: &ExprKind) -> bool {
         | ExprKind::Block(_)
         | ExprKind::Loop(_)
         | ExprKind::While { .. }
-        | ExprKind::Break
-        | ExprKind::Continue
+        | ExprKind::Break(_)
+        | ExprKind::Continue(_)
         | ExprKind::Return(_)
         | ExprKind::Assign { .. }
         | ExprKind::Swap { .. }

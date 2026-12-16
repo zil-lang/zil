@@ -1399,7 +1399,7 @@ fn collect_go_scope_targets_stmt(s: &ast::Stmt, out: &mut Vec<String>) {
         | ast::StmtKind::Yield(value)
         | ast::StmtKind::Expression(value) => collect_go_scope_targets_expr(value, out),
         ast::StmtKind::Return(Some(e)) => collect_go_scope_targets_expr(e, out),
-        ast::StmtKind::Return(None) | ast::StmtKind::Break | ast::StmtKind::Continue => {}
+        ast::StmtKind::Return(None) | ast::StmtKind::Break(_) | ast::StmtKind::Continue(_) => {}
         ast::StmtKind::Defer(blk) | ast::StmtKind::Unsafe(blk) => {
             collect_go_scope_targets_block(blk, out)
         }
@@ -1575,8 +1575,8 @@ fn collect_go_scope_targets_expr(e: &ast::Expr, out: &mut Vec<String>) {
         | ast::ExprKind::Name(_)
         | ast::ExprKind::ReceiverMember(_)
         | ast::ExprKind::Return(None)
-        | ast::ExprKind::Break
-        | ast::ExprKind::Continue
+        | ast::ExprKind::Break(_)
+        | ast::ExprKind::Continue(_)
         | ast::ExprKind::MetaEval(_)
         | ast::ExprKind::MetaSplice(_)
         | ast::ExprKind::Quote { .. }
@@ -1591,7 +1591,7 @@ pub(super) fn collect_place_targets_stmt(s: &ast::Stmt, out: &mut Vec<Option<Str
         | ast::StmtKind::Yield(value)
         | ast::StmtKind::Expression(value) => collect_place_targets_expr(value, out),
         ast::StmtKind::Return(Some(e)) => collect_place_targets_expr(e, out),
-        ast::StmtKind::Return(None) | ast::StmtKind::Break | ast::StmtKind::Continue => {}
+        ast::StmtKind::Return(None) | ast::StmtKind::Break(_) | ast::StmtKind::Continue(_) => {}
         ast::StmtKind::Defer(blk) | ast::StmtKind::Unsafe(blk) => {
             collect_place_targets_block(blk, out)
         }
@@ -1798,8 +1798,8 @@ pub(super) fn collect_place_targets_expr(e: &ast::Expr, out: &mut Vec<Option<Str
         | ast::ExprKind::Name(_)
         | ast::ExprKind::ReceiverMember(_)
         | ast::ExprKind::Return(None)
-        | ast::ExprKind::Break
-        | ast::ExprKind::Continue
+        | ast::ExprKind::Break(_)
+        | ast::ExprKind::Continue(_)
         | ast::ExprKind::MetaEval(_)
         | ast::ExprKind::MetaSplice(_)
         | ast::ExprKind::Quote { .. }
@@ -1865,8 +1865,8 @@ pub(super) fn collect_calls_stmt(s: &ast::Stmt, out: &mut Vec<(String, Vec<Strin
             collect_calls_expr(value, out);
         }
         ast::StmtKind::Return(None)
-        | ast::StmtKind::Break
-        | ast::StmtKind::Continue
+        | ast::StmtKind::Break(_)
+        | ast::StmtKind::Continue(_)
         | ast::StmtKind::Meta(_) => {}
     }
 }
@@ -1967,8 +1967,8 @@ pub(super) fn collect_calls_expr(e: &ast::Expr, out: &mut Vec<(String, Vec<Strin
         | ast::ExprKind::Go { .. }
         | ast::ExprKind::Select { .. }
         | ast::ExprKind::Return(_)
-        | ast::ExprKind::Break
-        | ast::ExprKind::Continue
+        | ast::ExprKind::Break(_)
+        | ast::ExprKind::Continue(_)
         | ast::ExprKind::MetaEval(_)
         | ast::ExprKind::MetaSplice(_)
         | ast::ExprKind::Quote { .. }

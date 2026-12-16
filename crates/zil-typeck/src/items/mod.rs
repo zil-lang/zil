@@ -117,6 +117,7 @@ pub struct TraitMethodDecl<'a> {
     pub region_params: Vec<String>,
     pub params: Vec<Ty>,
     pub result: Ty,
+    pub sync_only: bool,
     pub default_ast: Option<&'a ast::Function>,
 }
 

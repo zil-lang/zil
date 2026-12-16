@@ -688,16 +688,205 @@ fn collect_body_idents<'a>(body: &'a str, out: &mut HashSet<&'a str>) {
     }
 }
 
+fn fn_directly_suspends(f: &ast::Function) -> bool {
+    fn block_susp(b: &ast::Block) -> bool {
+        b.statements.iter().any(stmt_susp)
+    }
+    fn cond_susp(c: &ast::Condition) -> bool {
+        match c {
+            ast::Condition::Expression(e) => expr_susp(e),
+            ast::Condition::Let { value, .. } => expr_susp(value),
+        }
+    }
+    fn arrow_susp(a: &ast::ArrowBody) -> bool {
+        match a {
+            ast::ArrowBody::Expression(e) => expr_susp(e),
+            ast::ArrowBody::Block(b) => block_susp(b),
+        }
+    }
+    fn stmt_susp(s: &ast::Stmt) -> bool {
+        match &s.kind {
+            ast::StmtKind::Binding { value, .. }
+            | ast::StmtKind::Yield(value)
+            | ast::StmtKind::Expression(value) => expr_susp(value),
+            ast::StmtKind::Return(opt) => opt.as_ref().is_some_and(expr_susp),
+            ast::StmtKind::Break(_) | ast::StmtKind::Continue(_) | ast::StmtKind::Meta(_) => false,
+            ast::StmtKind::Defer(b)
+            | ast::StmtKind::Unsafe(b)
+            | ast::StmtKind::Loop { body: b, .. } => block_susp(b),
+            ast::StmtKind::If {
+                condition,
+                then_body,
+                else_body,
+            } => {
+                cond_susp(condition)
+                    || block_susp(then_body)
+                    || else_body.as_ref().is_some_and(|eb| match eb {
+                        ast::ElseBranch::Block(b) => block_susp(b),
+                        ast::ElseBranch::If(st) => stmt_susp(st),
+                    })
+            }
+            ast::StmtKind::While {
+                condition, body, ..
+            } => cond_susp(condition) || block_susp(body),
+            ast::StmtKind::For { iterable, body, .. } => expr_susp(iterable) || block_susp(body),
+            ast::StmtKind::Match { value, arms } => {
+                expr_susp(value)
+                    || arms
+                        .iter()
+                        .any(|a| a.guard.as_ref().is_some_and(expr_susp) || arrow_susp(&a.body))
+            }
+            ast::StmtKind::Assign { target, value, .. }
+            | ast::StmtKind::CoalesceAssign { target, value }
+            | ast::StmtKind::XorAssign { target, value } => expr_susp(target) || expr_susp(value),
+        }
+    }
+    fn expr_susp(e: &ast::Expr) -> bool {
+        match &e.kind {
+            // `select` and `go` (implicit task-scope wait at scope exit) suspend.
+            ast::ExprKind::Select { .. } | ast::ExprKind::Go { .. } => true,
+            // Closures do not suspend the enclosing function merely by being constructed.
+            ast::ExprKind::Closure { .. } => false,
+            ast::ExprKind::Call { callee, arguments } => {
+                let direct_name = if let ast::ExprKind::Name(n) = &callee.kind {
+                    Some(n.as_str())
+                } else if let ast::ExprKind::TypeApply { callee: inner, .. } = &callee.kind {
+                    if let ast::ExprKind::Name(n) = &inner.kind {
+                        Some(n.as_str())
+                    } else if let ast::ExprKind::Member {
+                        member: ast::MemberName::Name(n),
+                        ..
+                    } = &inner.kind
+                    {
+                        Some(n.as_str())
+                    } else {
+                        None
+                    }
+                } else if let ast::ExprKind::Member {
+                    member: ast::MemberName::Name(n),
+                    ..
+                } = &callee.kind
+                {
+                    Some(n.as_str())
+                } else {
+                    None
+                };
+                if matches!(
+                    direct_name,
+                    Some(
+                        "yield_now"
+                            | "blocking"
+                            | "suspend"
+                            | "async_io_wait"
+                            | "async_sleep_until"
+                            | "async_wait_i32"
+                            | "async_wait_i64"
+                            | "async_wait_task_scope"
+                            | "sleep_until_ns"
+                            | "sleep_ns"
+                            | "sleep_ms"
+                            | "sleep"
+                            | "sleep_until"
+                            | "wait"
+                            | "cancel"
+                    )
+                ) {
+                    return true;
+                }
+                expr_susp(callee) || arguments.iter().any(|a| expr_susp(&a.value))
+            }
+            ast::ExprKind::Group(x)
+            | ast::ExprKind::Ascribed { value: x, .. }
+            | ast::ExprKind::Not { expr: x }
+            | ast::ExprKind::Neg { expr: x }
+            | ast::ExprKind::Borrow { expr: x, .. }
+            | ast::ExprKind::Deref { expr: x }
+            | ast::ExprKind::Place { expr: x, .. }
+            | ast::ExprKind::AddrOf { expr: x, .. }
+            | ast::ExprKind::Propagate { expr: x }
+            | ast::ExprKind::TypeApply { callee: x, .. }
+            | ast::ExprKind::Member { object: x, .. }
+            | ast::ExprKind::MetaEval(x)
+            | ast::ExprKind::MetaSplice(x) => expr_susp(x),
+            ast::ExprKind::Binary { left, right, .. }
+            | ast::ExprKind::Xor { left, right }
+            | ast::ExprKind::Coalesce {
+                expr: left,
+                else_expr: right,
+            }
+            | ast::ExprKind::Pipeline {
+                input: left,
+                target: right,
+            }
+            | ast::ExprKind::Index {
+                object: left,
+                index: right,
+            } => expr_susp(left) || expr_susp(right),
+            ast::ExprKind::Slice { object, start, end } => {
+                expr_susp(object)
+                    || start.as_deref().is_some_and(expr_susp)
+                    || end.as_deref().is_some_and(expr_susp)
+            }
+            ast::ExprKind::OptionalChain { expr, postfix } => {
+                expr_susp(expr)
+                    || postfix.iter().any(|st| match st {
+                        ast::ChainStep::Call { arguments, .. } => {
+                            arguments.iter().any(|a| expr_susp(&a.value))
+                        }
+                        ast::ChainStep::Index { index, .. } => expr_susp(index),
+                        ast::ChainStep::Slice { start, end, .. } => {
+                            start.as_deref().is_some_and(expr_susp)
+                                || end.as_deref().is_some_and(expr_susp)
+                        }
+                        ast::ChainStep::Member { .. }
+                        | ast::ChainStep::TypeApply { .. }
+                        | ast::ChainStep::Propagate { .. }
+                        | ast::ChainStep::Deref { .. }
+                        | ast::ChainStep::Borrow { .. }
+                        | ast::ChainStep::AddrOf { .. }
+                        | ast::ChainStep::Place { .. } => false,
+                    })
+            }
+            ast::ExprKind::If {
+                condition,
+                then_value,
+                else_value,
+            } => expr_susp(condition) || expr_susp(then_value) || expr_susp(else_value),
+            ast::ExprKind::Tuple(xs) | ast::ExprKind::Array(xs) => xs.iter().any(expr_susp),
+            ast::ExprKind::Record {
+                ty, base, fields, ..
+            } => {
+                ty.as_deref().is_some_and(expr_susp)
+                    || base.as_deref().is_some_and(expr_susp)
+                    || fields
+                        .iter()
+                        .any(|f| f.value.as_ref().is_some_and(expr_susp))
+            }
+            ast::ExprKind::Merge { body: block, .. }
+            | ast::ExprKind::SyncBlock { block }
+            | ast::ExprKind::Block { block, .. }
+            | ast::ExprKind::MetaBlock(block) => block_susp(block),
+            ast::ExprKind::Return(opt) => opt.as_deref().is_some_and(expr_susp),
+            ast::ExprKind::Literal(_)
+            | ast::ExprKind::Name(_)
+            | ast::ExprKind::ReceiverMember(_)
+            | ast::ExprKind::Break(_)
+            | ast::ExprKind::Continue(_)
+            | ast::ExprKind::Quote { .. }
+            | ast::ExprKind::SyntaxExt { .. } => false,
+        }
+    }
+    match &f.body {
+        ast::FunctionBody::Block(b) => block_susp(b),
+        ast::FunctionBody::Expression(e) => expr_susp(e),
+        ast::FunctionBody::Declaration => false,
+    }
+}
+
 pub(crate) fn compute_module_suspend_summary(
     ast_mod: &ast::Module,
     src: &str,
 ) -> ModuleSuspendSummary {
-    // Fast path: if the module source contains none of `yield_now`, `blocking`, or `suspend`,
-    // no function in this module can directly suspend.
-    if !src.contains("yield_now") && !src.contains("blocking") && !src.contains("suspend") {
-        return ModuleSuspendSummary::default();
-    }
-
     let mut fns: Vec<&ast::Function> = Vec::new();
     for item in &ast_mod.items {
         match &item.kind {
@@ -748,7 +937,7 @@ pub(crate) fn compute_module_suspend_summary(
         if body.is_empty() {
             continue;
         }
-        if body.contains("yield_now") || body.contains("blocking") || body.contains("suspend") {
+        if fn_directly_suspends(f) {
             may_suspend[caller_idx] = true;
             worklist.push(caller_idx);
         }
@@ -1279,7 +1468,7 @@ fn stmt_has_comptime(stmt: &ast::Stmt) -> bool {
         }
         ast::StmtKind::Return(e) => e.as_ref().is_some_and(expr_has_comptime),
         ast::StmtKind::Yield(e) => expr_has_comptime(e),
-        ast::StmtKind::Break | ast::StmtKind::Continue => false,
+        ast::StmtKind::Break(_) | ast::StmtKind::Continue(_) => false,
         ast::StmtKind::Defer(b)
         | ast::StmtKind::Loop { body: b, .. }
         | ast::StmtKind::Unsafe(b) => block_has_comptime(b),
@@ -1362,8 +1551,8 @@ fn expr_has_comptime(e: &ast::Expr) -> bool {
         ast::ExprKind::Literal(_)
         | ast::ExprKind::Name(_)
         | ast::ExprKind::ReceiverMember(_)
-        | ast::ExprKind::Break
-        | ast::ExprKind::Continue => false,
+        | ast::ExprKind::Break(_)
+        | ast::ExprKind::Continue(_) => false,
         ast::ExprKind::Return(inner) => inner.as_ref().is_some_and(|e| expr_has_comptime(e)),
         ast::ExprKind::Group(inner)
         | ast::ExprKind::Not { expr: inner }

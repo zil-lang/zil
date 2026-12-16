@@ -61,7 +61,7 @@ impl Parser<'_> {
     fn closure_path_ends(&mut self, statement: &Stmt) -> P<bool> {
         self.nested(|p| {
             Ok(match &statement.kind {
-                StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue => true,
+                StmtKind::Return(_) | StmtKind::Break(_) | StmtKind::Continue(_) => true,
                 StmtKind::Unsafe(body) => p.closure_block_ends(body)?,
                 StmtKind::If {
                     then_body,
@@ -216,11 +216,21 @@ impl Parser<'_> {
             self.end()?;
             StmtKind::Yield(value)
         } else if self.eat_word("break") {
+            let label = if self.peek().kind == TokenKind::Identifier {
+                Some(self.ident_kind(QuoteNameNamespace::Label, QuoteNameRole::Reference)?)
+            } else {
+                None
+            };
             self.end()?;
-            StmtKind::Break
+            StmtKind::Break(label)
         } else if self.eat_word("continue") {
+            let label = if self.peek().kind == TokenKind::Identifier {
+                Some(self.ident_kind(QuoteNameNamespace::Label, QuoteNameRole::Reference)?)
+            } else {
+                None
+            };
             self.end()?;
-            StmtKind::Continue
+            StmtKind::Continue(label)
         } else if self.eat_word("defer") {
             self.newlines();
             let body = self.block(false)?;

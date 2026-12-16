@@ -771,12 +771,18 @@ pub(super) fn collect_trait<'a>(
                     }
                     None => types.unit(),
                 };
+                let sync_only = f.with_contract.as_ref().is_some_and(|c| {
+                    c.items
+                        .iter()
+                        .any(|it| matches!(it, ast::ContractItem::Sync(_)))
+                });
                 methods.push(TraitMethodDecl {
                     name: f.name.clone(),
                     generics: m_generics,
                     region_params: m_lifetimes,
                     params,
                     result,
+                    sync_only,
                     default_ast: if matches!(f.body, ast::FunctionBody::Declaration) {
                         None
                     } else {

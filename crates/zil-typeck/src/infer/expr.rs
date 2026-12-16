@@ -522,8 +522,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 self.override_target_scope = saved_ov;
                 mk(ExprKind::Return(value), self.types.never())
             }
-            ast::ExprKind::Break | ast::ExprKind::Continue => {
-                let is_break = matches!(e.kind, ast::ExprKind::Break);
+            ast::ExprKind::Break(label) | ast::ExprKind::Continue(label) => {
+                let is_break = matches!(e.kind, ast::ExprKind::Break(_));
                 if self.defer_depth > 0 {
                     self.error(
                         diag::LOOP_CONTROL,
@@ -536,23 +536,12 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     );
                     return self.err_expr(span);
                 }
-                if self.loop_depth == 0 {
-                    self.error(
-                        diag::LOOP_CONTROL,
-                        span,
-                        if is_break {
-                            "`break` outside of a loop"
-                        } else {
-                            "`continue` outside of a loop"
-                        },
-                    );
-                    return self.err_expr(span);
-                }
+                let up = self.resolve_loop_target(label.as_deref(), is_break, span);
                 mk(
                     if is_break {
-                        ExprKind::Break
+                        ExprKind::Break(up)
                     } else {
-                        ExprKind::Continue
+                        ExprKind::Continue(up)
                     },
                     self.types.never(),
                 )
@@ -599,7 +588,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         // Compile-time blocks cannot observe enclosing runtime locals, loops, or defers.
         let saved_scopes = std::mem::take(&mut self.scopes);
         self.scopes.push(Vec::new());
-        let saved_loop = std::mem::replace(&mut self.loop_depth, 0);
+        let saved_loop = std::mem::take(&mut self.loop_stack);
         let saved_defer = std::mem::replace(&mut self.defer_depth, 0);
         let seeded = expected.filter(|t| {
             !matches!(
@@ -617,7 +606,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             .pop()
             .expect("balanced meta yield stack");
         self.scopes = saved_scopes;
-        self.loop_depth = saved_loop;
+        self.loop_stack = saved_loop;
         self.defer_depth = saved_defer;
 
         let unit = self.types.unit();
@@ -1136,8 +1125,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             }
             ast::ExprKind::Block { .. }
             | ast::ExprKind::Return(_)
-            | ast::ExprKind::Break
-            | ast::ExprKind::Continue
+            | ast::ExprKind::Break(_)
+            | ast::ExprKind::Continue(_)
             | ast::ExprKind::MetaEval(_)
             | ast::ExprKind::MetaSplice(_)
             | ast::ExprKind::Quote { .. }
@@ -1297,7 +1286,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         let saved_ptr_scopes = std::mem::take(&mut self.local_ptr_scopes);
         let saved_override = self.override_target_scope.take();
         let saved_ret = self.ret_ty;
-        let saved_loop = self.loop_depth;
+        let saved_loop = std::mem::take(&mut self.loop_stack);
         let saved_defer = self.defer_depth;
         let saved_unsafe = self.in_unsafe;
         let saved_select_cand = self.in_select_candidate;
@@ -1313,7 +1302,6 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             is_closure_scope: true,
         });
         self.push_default_task_scope(None);
-        self.loop_depth = 0;
         self.defer_depth = 0;
         self.in_unsafe = 0;
         self.in_select_candidate = false;
@@ -1392,7 +1380,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         self.local_ptr_scopes = saved_ptr_scopes;
         self.override_target_scope = saved_override;
         self.ret_ty = saved_ret;
-        self.loop_depth = saved_loop;
+        self.loop_stack = saved_loop;
         self.defer_depth = saved_defer;
         self.in_unsafe = saved_unsafe;
         self.in_select_candidate = saved_select_cand;

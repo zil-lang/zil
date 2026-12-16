@@ -1443,217 +1443,233 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
 }
 
 pub(super) fn rewrite_loop_continues_with_reset(e: &mut Expr, arena: LocalId, unit_ty: Ty) {
-    let span = e.span;
-    match &mut e.kind {
-        ExprKind::Continue => {
-            e.kind = ExprKind::Block(vec![
-                Stmt::Expr(Expr {
-                    kind: ExprKind::ScopeArenaReset {
-                        target: ScopeTarget::LocalArena(arena),
-                    },
-                    ty: unit_ty,
-                    span,
-                }),
-                Stmt::Expr(Expr {
-                    kind: ExprKind::Continue,
-                    ty: e.ty,
-                    span,
-                }),
-            ]);
-        }
-        ExprKind::Loop(_) | ExprKind::While { .. } | ExprKind::ForClose { .. } => {}
-        ExprKind::Block(stmts) => {
-            for s in stmts {
-                match s {
-                    Stmt::Let { init, .. } => {
-                        rewrite_loop_continues_with_reset(init, arena, unit_ty)
+    fn walk(e: &mut Expr, arena: LocalId, unit_ty: Ty, depth: usize) {
+        let span = e.span;
+        match &mut e.kind {
+            ExprKind::Continue(up) if *up == depth => {
+                let target_up = *up;
+                e.kind = ExprKind::Block(vec![
+                    Stmt::Expr(Expr {
+                        kind: ExprKind::ScopeArenaReset {
+                            target: ScopeTarget::LocalArena(arena),
+                        },
+                        ty: unit_ty,
+                        span,
+                    }),
+                    Stmt::Expr(Expr {
+                        kind: ExprKind::Continue(target_up),
+                        ty: e.ty,
+                        span,
+                    }),
+                ]);
+            }
+            ExprKind::Loop(body) => walk(body, arena, unit_ty, depth + 1),
+            ExprKind::While { cond, body } => {
+                walk(cond, arena, unit_ty, depth);
+                walk(body, arena, unit_ty, depth + 1);
+            }
+            ExprKind::ForClose { body, .. } => walk(body, arena, unit_ty, depth),
+            ExprKind::Block(stmts) => {
+                for s in stmts {
+                    match s {
+                        Stmt::Let { init, .. } => walk(init, arena, unit_ty, depth),
+                        Stmt::Expr(inner) | Stmt::Defer(inner) => {
+                            walk(inner, arena, unit_ty, depth)
+                        }
                     }
-                    Stmt::Expr(inner) | Stmt::Defer(inner) => {
-                        rewrite_loop_continues_with_reset(inner, arena, unit_ty)
+                }
+            }
+            ExprKind::If {
+                cond,
+                then,
+                otherwise,
+            } => {
+                walk(cond, arena, unit_ty, depth);
+                walk(then, arena, unit_ty, depth);
+                if let Some(o) = otherwise {
+                    walk(o, arena, unit_ty, depth);
+                }
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                walk(scrutinee, arena, unit_ty, depth);
+                for a in arms {
+                    if let Some(g) = &mut a.guard {
+                        walk(g, arena, unit_ty, depth);
                     }
+                    walk(&mut a.body, arena, unit_ty, depth);
                 }
             }
-        }
-        ExprKind::If {
-            cond,
-            then,
-            otherwise,
-        } => {
-            rewrite_loop_continues_with_reset(cond, arena, unit_ty);
-            rewrite_loop_continues_with_reset(then, arena, unit_ty);
-            if let Some(o) = otherwise {
-                rewrite_loop_continues_with_reset(o, arena, unit_ty);
-            }
-        }
-        ExprKind::Match { scrutinee, arms } => {
-            rewrite_loop_continues_with_reset(scrutinee, arena, unit_ty);
-            for a in arms {
-                if let Some(g) = &mut a.guard {
-                    rewrite_loop_continues_with_reset(g, arena, unit_ty);
+            ExprKind::Select { arms } => {
+                for a in arms {
+                    for c in &mut a.captures {
+                        walk(c, arena, unit_ty, depth);
+                    }
+                    walk(&mut a.handler, arena, unit_ty, depth);
                 }
-                rewrite_loop_continues_with_reset(&mut a.body, arena, unit_ty);
             }
-        }
-        ExprKind::Select { arms } => {
-            for a in arms {
-                for c in &mut a.captures {
-                    rewrite_loop_continues_with_reset(c, arena, unit_ty);
+            ExprKind::Lit(_)
+            | ExprKind::ConstGeneric(_)
+            | ExprKind::StaticUtf(_)
+            | ExprKind::Local(_)
+            | ExprKind::Capture(_)
+            | ExprKind::FnRef { .. }
+            | ExprKind::ForeignRef(_)
+            | ExprKind::ClosureFnRef(_)
+            | ExprKind::ScopeArenaNew { .. }
+            | ExprKind::ScopeArenaReset { .. }
+            | ExprKind::TaskScopeNew
+            | ExprKind::PoolNew
+            | ExprKind::Break(_)
+            | ExprKind::Continue(_)
+            | ExprKind::Trap => {}
+            ExprKind::Field { base: inner, .. }
+            | ExprKind::TupleField { base: inner, .. }
+            | ExprKind::Deref(inner)
+            | ExprKind::ScopeDeref { ptr: inner, .. }
+            | ExprKind::ScopePlace { value: inner, .. }
+            | ExprKind::ScopeTryPlace { value: inner, .. }
+            | ExprKind::ScopeMerge { body: inner, .. }
+            | ExprKind::PoolLen { pool: inner }
+            | ExprKind::CellNew { value: inner }
+            | ExprKind::CellGet { cell: inner }
+            | ExprKind::Borrow { place: inner, .. }
+            | ExprKind::AddrOf { place: inner, .. }
+            | ExprKind::PtrCast { operand: inner }
+            | ExprKind::UnsafeBlock(inner)
+            | ExprKind::SyncBlock(inner)
+            | ExprKind::TaskWait(inner)
+            | ExprKind::TaskCancel(inner)
+            | ExprKind::Len(inner)
+            | ExprKind::ErrorInject { value: inner, .. }
+            | ExprKind::UnionInject { value: inner }
+            | ExprKind::Try(inner)
+            | ExprKind::CtEval(inner)
+            | ExprKind::Unary { operand: inner, .. }
+            | ExprKind::Convert { operand: inner } => {
+                walk(inner, arena, unit_ty, depth);
+            }
+            ExprKind::SliceBorrow {
+                place, start, end, ..
+            } => {
+                walk(place, arena, unit_ty, depth);
+                if let Some(s) = start {
+                    walk(s, arena, unit_ty, depth);
                 }
-                rewrite_loop_continues_with_reset(&mut a.handler, arena, unit_ty);
+                if let Some(en) = end {
+                    walk(en, arena, unit_ty, depth);
+                }
             }
-        }
-        ExprKind::Lit(_)
-        | ExprKind::ConstGeneric(_)
-        | ExprKind::StaticUtf(_)
-        | ExprKind::Local(_)
-        | ExprKind::Capture(_)
-        | ExprKind::FnRef { .. }
-        | ExprKind::ForeignRef(_)
-        | ExprKind::ClosureFnRef(_)
-        | ExprKind::ScopeArenaNew { .. }
-        | ExprKind::ScopeArenaReset { .. }
-        | ExprKind::TaskScopeNew
-        | ExprKind::PoolNew
-        | ExprKind::Break
-        | ExprKind::Trap => {}
-        ExprKind::Field { base: inner, .. }
-        | ExprKind::TupleField { base: inner, .. }
-        | ExprKind::Deref(inner)
-        | ExprKind::ScopeDeref { ptr: inner, .. }
-        | ExprKind::ScopePlace { value: inner, .. }
-        | ExprKind::ScopeTryPlace { value: inner, .. }
-        | ExprKind::ScopeMerge { body: inner, .. }
-        | ExprKind::PoolLen { pool: inner }
-        | ExprKind::CellNew { value: inner }
-        | ExprKind::CellGet { cell: inner }
-        | ExprKind::Borrow { place: inner, .. }
-        | ExprKind::AddrOf { place: inner, .. }
-        | ExprKind::PtrCast { operand: inner }
-        | ExprKind::UnsafeBlock(inner)
-        | ExprKind::SyncBlock(inner)
-        | ExprKind::TaskWait(inner)
-        | ExprKind::TaskCancel(inner)
-        | ExprKind::Len(inner)
-        | ExprKind::ErrorInject { value: inner, .. }
-        | ExprKind::UnionInject { value: inner }
-        | ExprKind::Try(inner)
-        | ExprKind::CtEval(inner)
-        | ExprKind::Unary { operand: inner, .. }
-        | ExprKind::Convert { operand: inner } => {
-            rewrite_loop_continues_with_reset(inner, arena, unit_ty);
-        }
-        ExprKind::SliceBorrow {
-            place, start, end, ..
-        } => {
-            rewrite_loop_continues_with_reset(place, arena, unit_ty);
-            if let Some(s) = start {
-                rewrite_loop_continues_with_reset(s, arena, unit_ty);
+            ExprKind::Index { base: a, index: b }
+            | ExprKind::PtrAdd { ptr: a, count: b }
+            | ExprKind::Binary { lhs: a, rhs: b, .. }
+            | ExprKind::Logical { lhs: a, rhs: b, .. }
+            | ExprKind::Assign {
+                place: a, value: b, ..
             }
-            if let Some(en) = end {
-                rewrite_loop_continues_with_reset(en, arena, unit_ty);
+            | ExprKind::Swap { left: a, right: b }
+            | ExprKind::Replace { place: a, value: b }
+            | ExprKind::PoolPut { pool: a, value: b }
+            | ExprKind::PoolGet {
+                pool: a, key: b, ..
             }
-        }
-        ExprKind::Index { base: a, index: b }
-        | ExprKind::PtrAdd { ptr: a, count: b }
-        | ExprKind::Binary { lhs: a, rhs: b, .. }
-        | ExprKind::Logical { lhs: a, rhs: b, .. }
-        | ExprKind::Assign {
-            place: a, value: b, ..
-        }
-        | ExprKind::Swap { left: a, right: b }
-        | ExprKind::Replace { place: a, value: b }
-        | ExprKind::PoolPut { pool: a, value: b }
-        | ExprKind::PoolGet {
-            pool: a, key: b, ..
-        }
-        | ExprKind::PoolRemove { pool: a, key: b }
-        | ExprKind::CellSet { cell: a, value: b }
-        | ExprKind::CellReplace { cell: a, value: b } => {
-            rewrite_loop_continues_with_reset(a, arena, unit_ty);
-            rewrite_loop_continues_with_reset(b, arena, unit_ty);
-        }
-        ExprKind::Call { args: xs, .. }
-        | ExprKind::ForeignCall { args: xs, .. }
-        | ExprKind::Intrinsic { args: xs, .. }
-        | ExprKind::TraitCall { args: xs, .. }
-        | ExprKind::Closure { captures: xs, .. }
-        | ExprKind::Go { captures: xs, .. }
-        | ExprKind::Adt { fields: xs, .. }
-        | ExprKind::Tuple(xs)
-        | ExprKind::Array(xs) => {
-            for x in xs {
-                rewrite_loop_continues_with_reset(x, arena, unit_ty);
+            | ExprKind::PoolRemove { pool: a, key: b }
+            | ExprKind::CellSet { cell: a, value: b }
+            | ExprKind::CellReplace { cell: a, value: b } => {
+                walk(a, arena, unit_ty, depth);
+                walk(b, arena, unit_ty, depth);
             }
-        }
-        ExprKind::IndirectCall {
-            callee: a,
-            args: xs,
-        }
-        | ExprKind::ClosureCall {
-            closure: a,
-            args: xs,
-            ..
-        }
-        | ExprKind::DynCall {
-            object: a,
-            args: xs,
-            ..
-        }
-        | ExprKind::TaskReserveStart {
-            reservation: a,
-            captures: xs,
-            ..
-        } => {
-            rewrite_loop_continues_with_reset(a, arena, unit_ty);
-            for x in xs {
-                rewrite_loop_continues_with_reset(x, arena, unit_ty);
+            ExprKind::Call { args: xs, .. }
+            | ExprKind::ForeignCall { args: xs, .. }
+            | ExprKind::Intrinsic { args: xs, .. }
+            | ExprKind::TraitCall { args: xs, .. }
+            | ExprKind::Closure { captures: xs, .. }
+            | ExprKind::Go { captures: xs, .. }
+            | ExprKind::Adt { fields: xs, .. }
+            | ExprKind::Tuple(xs)
+            | ExprKind::Array(xs) => {
+                for x in xs {
+                    walk(x, arena, unit_ty, depth);
+                }
             }
-        }
-        ExprKind::TaskTryReserve { group: opt, .. } | ExprKind::Return(opt) => {
-            if let Some(v) = opt {
-                rewrite_loop_continues_with_reset(v, arena, unit_ty);
+            ExprKind::IndirectCall {
+                callee: a,
+                args: xs,
+            }
+            | ExprKind::ClosureCall {
+                closure: a,
+                args: xs,
+                ..
+            }
+            | ExprKind::DynCall {
+                object: a,
+                args: xs,
+                ..
+            }
+            | ExprKind::TaskReserveStart {
+                reservation: a,
+                captures: xs,
+                ..
+            } => {
+                walk(a, arena, unit_ty, depth);
+                for x in xs {
+                    walk(x, arena, unit_ty, depth);
+                }
+            }
+            ExprKind::TaskTryReserve { group: opt, .. } | ExprKind::Return(opt) => {
+                if let Some(v) = opt {
+                    walk(v, arena, unit_ty, depth);
+                }
             }
         }
     }
+    walk(e, arena, unit_ty, 0);
 }
 
 pub(super) fn contains_break(e: &Expr) -> bool {
-    // `break` inside a nested loop belongs to that loop.
-    pub(super) fn walk(e: &Expr) -> bool {
+    // `break` inside a nested loop belongs to that loop unless its outward depth targets us.
+    pub(super) fn walk(e: &Expr, depth: usize) -> bool {
         match &e.kind {
-            ExprKind::Break => true,
-            ExprKind::Loop(_) | ExprKind::While { .. } | ExprKind::ForClose { .. } => false,
+            ExprKind::Break(up) => *up == depth,
+            ExprKind::Loop(body) => walk(body, depth + 1),
+            ExprKind::While { cond, body } => walk(cond, depth) || walk(body, depth + 1),
+            ExprKind::ForClose { body, .. } => walk(body, depth),
             ExprKind::Block(stmts) => stmts.iter().any(|s| match s {
-                Stmt::Let { init, .. } => walk(init),
-                Stmt::Expr(e) | Stmt::Defer(e) => walk(e),
+                Stmt::Let { init, .. } => walk(init, depth),
+                Stmt::Expr(e) | Stmt::Defer(e) => walk(e, depth),
             }),
             ExprKind::If {
                 cond,
                 then,
                 otherwise,
-            } => walk(cond) || walk(then) || otherwise.as_deref().is_some_and(walk),
+            } => {
+                walk(cond, depth)
+                    || walk(then, depth)
+                    || otherwise.as_deref().is_some_and(|o| walk(o, depth))
+            }
             ExprKind::Match { scrutinee, arms } => {
-                walk(scrutinee)
-                    || arms
-                        .iter()
-                        .any(|a| a.guard.as_deref().is_some_and(walk) || walk(&a.body))
+                walk(scrutinee, depth)
+                    || arms.iter().any(|a| {
+                        a.guard.as_deref().is_some_and(|g| walk(g, depth)) || walk(&a.body, depth)
+                    })
             }
             ExprKind::Select { arms } => arms
                 .iter()
-                .any(|a| a.captures.iter().any(walk) || walk(&a.handler)),
-            ExprKind::Go { captures, .. } => captures.iter().any(walk),
-            ExprKind::TaskTryReserve { group, .. } => group.as_deref().is_some_and(walk),
+                .any(|a| a.captures.iter().any(|c| walk(c, depth)) || walk(&a.handler, depth)),
+            ExprKind::Go { captures, .. } => captures.iter().any(|c| walk(c, depth)),
+            ExprKind::TaskTryReserve { group, .. } => {
+                group.as_deref().is_some_and(|g| walk(g, depth))
+            }
             ExprKind::TaskReserveStart {
                 reservation,
                 captures,
                 ..
-            } => walk(reservation) || captures.iter().any(walk),
+            } => walk(reservation, depth) || captures.iter().any(|c| walk(c, depth)),
             ExprKind::SliceBorrow {
                 place, start, end, ..
             } => {
-                walk(place)
-                    || start.as_deref().is_some_and(walk)
-                    || end.as_deref().is_some_and(walk)
+                walk(place, depth)
+                    || start.as_deref().is_some_and(|s| walk(s, depth))
+                    || end.as_deref().is_some_and(|en| walk(en, depth))
             }
             ExprKind::Deref(inner)
             | ExprKind::ScopeDeref { ptr: inner, .. }
@@ -1674,7 +1690,7 @@ pub(super) fn contains_break(e: &Expr) -> bool {
             | ExprKind::ErrorInject { value: inner, .. }
             | ExprKind::UnionInject { value: inner }
             | ExprKind::Try(inner)
-            | ExprKind::CtEval(inner) => walk(inner),
+            | ExprKind::CtEval(inner) => walk(inner, depth),
             ExprKind::PtrAdd { ptr, count }
             | ExprKind::PoolPut {
                 pool: ptr,
@@ -1696,7 +1712,7 @@ pub(super) fn contains_break(e: &Expr) -> bool {
             | ExprKind::CellReplace {
                 cell: ptr,
                 value: count,
-            } => walk(ptr) || walk(count),
+            } => walk(ptr, depth) || walk(count, depth),
             ExprKind::Lit(_)
             | ExprKind::ConstGeneric(_)
             | ExprKind::StaticUtf(_)
@@ -1706,7 +1722,7 @@ pub(super) fn contains_break(e: &Expr) -> bool {
             | ExprKind::ScopeArenaReset { .. }
             | ExprKind::TaskScopeNew
             | ExprKind::PoolNew
-            | ExprKind::Continue
+            | ExprKind::Continue(_)
             | ExprKind::Trap
             | ExprKind::Field { .. }
             | ExprKind::TupleField { .. }
@@ -1735,7 +1751,7 @@ pub(super) fn contains_break(e: &Expr) -> bool {
             | ExprKind::Replace { .. } => false,
         }
     }
-    walk(e)
+    walk(e, 0)
 }
 
 // ---- finalize -------------------------------------------------------------

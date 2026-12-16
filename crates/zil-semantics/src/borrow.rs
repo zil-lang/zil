@@ -15,7 +15,8 @@ use crate::state::{BitSet, State};
 use crate::transfer::{Kernel, ViolationKind};
 use zil_ir::body::{
     EdgeKind, InstructionKind, Local, Mutability, OpLocation, OperandRole, Place, PlaceAccess,
-    PlaceRelation, PlaceRoot, Projection, Rvalue, Terminator, type_place,
+    PlaceRelation, PlaceRoot, Projection, Region, Rvalue, Terminator, TyId, TyKind, TyTable,
+    type_place,
 };
 
 /// Effects of one instruction on carried loans, computed from the state
@@ -1303,10 +1304,51 @@ impl Kernel<'_> {
             {
                 false
             }
-            Terminator::Call { .. } => {
+            Terminator::Call { callee, .. } => {
                 let cx = self.body.cx(self.tys);
+                let direct_addr_store_mask = match callee {
+                    zil_ir::body::Callee::Direct(f) => self
+                        .sigs
+                        .return_summaries
+                        .and_then(|ms| ms.get(f.index()))
+                        .map(|s| s.addr_store_params),
+                    zil_ir::body::Callee::Indirect(_)
+                    | zil_ir::body::Callee::Closure { .. }
+                    | zil_ir::body::Callee::DynSlot { .. }
+                    | zil_ir::body::Callee::Foreign(_)
+                    | zil_ir::body::Callee::Intrinsic(_) => None,
+                };
+                // Only apply direct-body `addr_store_params` precision when a
+                // closure argument is passed alongside writable external storage
+                // (e.g. `for_each_chunk(source: MemoryBufReader<@m>~, cb~)`),
+                // preserving signature-level `EscapingLocalBorrow` checks for
+                // plain `&T` / `&mut T` arguments.
+                let has_closure_arg = accesses.iter().any(|a| {
+                    matches!(a.role, OperandRole::Arg(_))
+                        && type_place(&a.place, &cx).ok().is_some_and(|t| {
+                            let inner = if let Some(zil_ir::body::TyKind::Ref { pointee, .. }) =
+                                self.tys.get(t.ty())
+                            {
+                                *pointee
+                            } else {
+                                t.ty()
+                            };
+                            matches!(
+                                self.tys.get(inner),
+                                Some(zil_ir::body::TyKind::Closure { .. })
+                            )
+                        })
+                });
                 accesses.iter().any(|a| {
                     if !flows_value(a.role, a.access) || !self.place_may_store_address(&a.place) {
+                        return false;
+                    }
+                    if has_closure_arg
+                        && let (Some(mask), OperandRole::Arg(idx)) =
+                            (direct_addr_store_mask, a.role)
+                        && idx < 64
+                        && (mask & (1u64 << idx)) == 0
+                    {
                         return false;
                     }
                     let direct_external = self.storage_targets(state, a.place.root, true).1;
@@ -1357,11 +1399,55 @@ impl Kernel<'_> {
                 if let Some(loan) = self.anchored(&flows.loans) {
                     return Err(ViolationKind::ReturnsLocalBorrow { loan });
                 }
-                let allowed = self.tys.regions_in(self.body.result);
+                let mut allowed = self.tys.regions_in(self.body.result);
                 let has_unannotated = self.tys.has_unannotated_ref(self.body.result);
                 let unannotated_only = allowed.is_empty() && has_unannotated;
                 let require_named =
                     self.body.closure.is_none() && !allowed.is_empty() && !has_unannotated;
+                if !allowed.is_empty() {
+                    let mut implied_edges: Vec<(u32, u32)> = Vec::new();
+                    for param_local in self.body.params() {
+                        if let Some(decl) = self.body.locals.get(param_local.index()) {
+                            collect_param_implied_outlives(
+                                self.tys,
+                                decl.ty,
+                                &mut implied_edges,
+                                &mut Vec::new(),
+                            );
+                        }
+                    }
+                    if !implied_edges.is_empty() {
+                        let mut covariant = Vec::new();
+                        let mut invariant = Vec::new();
+                        collect_result_region_variance(
+                            self.tys,
+                            self.body.result,
+                            false,
+                            &mut covariant,
+                            &mut invariant,
+                            &mut Vec::new(),
+                        );
+                        let mut expandable: Vec<u32> = covariant
+                            .into_iter()
+                            .filter(|r| !invariant.contains(r))
+                            .collect();
+                        loop {
+                            let mut changed = false;
+                            for &(longer, shorter) in &implied_edges {
+                                if expandable.contains(&shorter) && !allowed.contains(&longer) {
+                                    allowed.push(longer);
+                                    if !expandable.contains(&longer) {
+                                        expandable.push(longer);
+                                    }
+                                    changed = true;
+                                }
+                            }
+                            if !changed {
+                                break;
+                            }
+                        }
+                    }
+                }
                 for id in self.close(state, &flows.loans).iter() {
                     if !unannotated_only
                         && let Some(region) = self.loans.loan_region(id)
@@ -1981,4 +2067,200 @@ impl Kernel<'_> {
 
         Ok(())
     }
+}
+
+/// Extracts well-formedness implied outlives edges `(longer, shorter)` from a
+/// parameter type: any reference `Ref { region: Param(outer), pointee }` (or
+/// `ScopePtr`) implies every region `inner` referenced inside `pointee` lives
+/// at least as long as `outer` (`inner >= outer`).
+fn collect_param_implied_outlives(
+    tys: &TyTable,
+    ty: TyId,
+    edges: &mut Vec<(u32, u32)>,
+    visiting: &mut Vec<TyId>,
+) {
+    if visiting.contains(&ty) {
+        return;
+    }
+    let Some(kind) = tys.get(ty) else {
+        return;
+    };
+    visiting.push(ty);
+    match kind {
+        TyKind::Ref {
+            region: Region::Param(outer),
+            pointee,
+            ..
+        }
+        | TyKind::ScopePtr {
+            region: Region::Param(outer),
+            pointee,
+            ..
+        } => {
+            for inner in tys.regions_in(*pointee) {
+                if inner != *outer && !edges.contains(&(inner, *outer)) {
+                    edges.push((inner, *outer));
+                }
+            }
+            collect_param_implied_outlives(tys, *pointee, edges, visiting);
+        }
+        TyKind::Ref { pointee, .. }
+        | TyKind::ScopePtr { pointee, .. }
+        | TyKind::RawPtr { pointee, .. }
+        | TyKind::Array {
+            element: pointee, ..
+        }
+        | TyKind::Slice(pointee) => collect_param_implied_outlives(tys, *pointee, edges, visiting),
+        TyKind::Tuple(items) => {
+            for &t in items {
+                collect_param_implied_outlives(tys, t, edges, visiting);
+            }
+        }
+        TyKind::ErrorUnion { ok, err } => {
+            collect_param_implied_outlives(tys, *ok, edges, visiting);
+            collect_param_implied_outlives(tys, *err, edges, visiting);
+        }
+        TyKind::Adt { args, .. } => {
+            if let Some(a) = tys.get_args(*args) {
+                for &t in &a.tys {
+                    collect_param_implied_outlives(tys, t, edges, visiting);
+                }
+            }
+        }
+        TyKind::Unit
+        | TyKind::Bool
+        | TyKind::Never
+        | TyKind::Int(_)
+        | TyKind::Float(_)
+        | TyKind::FnPtr { .. }
+        | TyKind::Closure { .. }
+        | TyKind::Dyn { .. }
+        | TyKind::BoxDyn { .. }
+        | TyKind::Param(_)
+        | TyKind::Opaque(_) => {}
+    }
+    visiting.pop();
+}
+
+/// Classifies `Region::Param` occurrences in a function's return type into
+/// `covariant` vs `invariant` positions. Only regions occurring strictly in
+/// covariant positions (never behind `&mut` pointees, `BoxDyn`, `FnPtr`, etc.)
+/// may accept longer implied-outlives regions on return.
+fn collect_result_region_variance(
+    tys: &TyTable,
+    ty: TyId,
+    in_invariant: bool,
+    covariant: &mut Vec<u32>,
+    invariant: &mut Vec<u32>,
+    visiting: &mut Vec<TyId>,
+) {
+    if visiting.contains(&ty) {
+        return;
+    }
+    let Some(kind) = tys.get(ty) else {
+        return;
+    };
+    let push_reg = |r: u32, is_inv: bool, cov: &mut Vec<u32>, inv: &mut Vec<u32>| {
+        if is_inv {
+            if !inv.contains(&r) {
+                inv.push(r);
+            }
+        } else if !cov.contains(&r) {
+            cov.push(r);
+        }
+    };
+    visiting.push(ty);
+    match kind {
+        TyKind::Ref {
+            mutability,
+            region,
+            pointee,
+        } => {
+            if let Region::Param(r) = region {
+                push_reg(*r, in_invariant, covariant, invariant);
+            }
+            collect_result_region_variance(
+                tys,
+                *pointee,
+                in_invariant || matches!(mutability, Mutability::Exclusive),
+                covariant,
+                invariant,
+                visiting,
+            );
+        }
+        TyKind::ScopePtr {
+            region, pointee, ..
+        } => {
+            if let Region::Param(r) = region {
+                push_reg(*r, in_invariant, covariant, invariant);
+            }
+            collect_result_region_variance(tys, *pointee, true, covariant, invariant, visiting);
+        }
+        TyKind::Array {
+            element: pointee, ..
+        }
+        | TyKind::Slice(pointee) => {
+            collect_result_region_variance(
+                tys,
+                *pointee,
+                in_invariant,
+                covariant,
+                invariant,
+                visiting,
+            );
+        }
+        TyKind::Tuple(items) => {
+            for &t in items {
+                collect_result_region_variance(
+                    tys,
+                    t,
+                    in_invariant,
+                    covariant,
+                    invariant,
+                    visiting,
+                );
+            }
+        }
+        TyKind::ErrorUnion { ok, err } => {
+            collect_result_region_variance(tys, *ok, in_invariant, covariant, invariant, visiting);
+            collect_result_region_variance(tys, *err, in_invariant, covariant, invariant, visiting);
+        }
+        TyKind::Adt { args, .. } => {
+            if let Some(a) = tys.get_args(*args) {
+                for r in &a.regions {
+                    if let Region::Param(idx) = r {
+                        // Treat ADT region parameters conservatively as invariant unless proven covariant.
+                        push_reg(*idx, true, covariant, invariant);
+                    }
+                }
+                for &t in &a.tys {
+                    collect_result_region_variance(
+                        tys,
+                        t,
+                        in_invariant,
+                        covariant,
+                        invariant,
+                        visiting,
+                    );
+                }
+            }
+        }
+        TyKind::Unit
+        | TyKind::Bool
+        | TyKind::Never
+        | TyKind::Int(_)
+        | TyKind::Float(_)
+        | TyKind::RawPtr { .. }
+        | TyKind::FnPtr { .. }
+        | TyKind::Closure { .. }
+        | TyKind::Dyn { .. }
+        | TyKind::BoxDyn { .. }
+        | TyKind::Param(_)
+        | TyKind::Opaque(_) => {
+            for r in tys.regions_in(ty) {
+                push_reg(r, true, covariant, invariant);
+            }
+        }
+    }
+    visiting.pop();
 }

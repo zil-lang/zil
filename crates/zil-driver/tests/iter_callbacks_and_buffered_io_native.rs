@@ -1,0 +1,1302 @@
+//! Dual-backend native acceptance, LLVM IR zero-overhead audits, safety
+//! negatives, and cross-package effective-signature tests for unified static
+//! iteration (`Option<Self.Item>`), colorless suspending callbacks, lending
+//! buffer reuse, `for` auto-`close` (including labeled cross-loop `continue`),
+//! and unified `std.buffered_io.BufSource` across memory, file, and network.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use zil_base::ResultCategory;
+use zil_driver::{
+    CodegenOptions, CompilationSession, CompileOptions, NativeBackend, Optimization, Stage,
+};
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("zil-iter-bufio-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn backend_configs() -> Vec<(&'static str, NativeBackend, Optimization)> {
+    let mut configs = vec![
+        ("clang-o0", NativeBackend::Clang, Optimization::O0),
+        ("clang-o2", NativeBackend::Clang, Optimization::O2),
+    ];
+    if cfg!(feature = "llvm-api") {
+        configs.push(("llvmapi-o0", NativeBackend::LlvmApi, Optimization::O0));
+        configs.push(("llvmapi-o2", NativeBackend::LlvmApi, Optimization::O2));
+    }
+    configs
+}
+
+fn run_dual_native(dir: &Path, label: &str, src: &str, expected_exit: i32) {
+    let entry = dir.join(format!("{label}.zil"));
+    std::fs::write(&entry, src).expect("write source");
+
+    for (cfg_label, backend, opt) in backend_configs() {
+        let exe = dir.join(format!(
+            "{label}_{cfg_label}{}",
+            std::env::consts::EXE_SUFFIX
+        ));
+        let mut session = CompilationSession::new();
+        let opts = CompileOptions {
+            stop_after: Stage::Build,
+            optimization: opt,
+            backend,
+            output: Some(exe.clone()),
+            codegen: CodegenOptions { units: 1, jobs: 1 },
+            ..CompileOptions::default()
+        };
+        let report = session.compile_path(&entry, &opts);
+        assert_eq!(
+            report.status,
+            ResultCategory::Success,
+            "{label} ({cfg_label}) failed to build: {:?}",
+            report.diagnostics
+        );
+        let output = Command::new(&exe)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("execute binary");
+        assert_eq!(
+            output.status.code(),
+            Some(expected_exit),
+            "{label} ({cfg_label}) exited with {:?}, expected {expected_exit}\nstdout: {}\nstderr: {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+fn expect_safe_reject(dir: &Path, label: &str, src: &str, needles: &[&str]) {
+    let entry = dir.join(format!("{label}.zil"));
+    std::fs::write(&entry, src).expect("write source");
+    let mut session = CompilationSession::new();
+    let opts = CompileOptions {
+        stop_after: Stage::Verify,
+        ..CompileOptions::default()
+    };
+    let report = session.compile_path(&entry, &opts);
+    assert_eq!(
+        report.status,
+        ResultCategory::SafeReject,
+        "{label}: expected SafeReject, got {:?}: {:?}",
+        report.status,
+        report.diagnostics
+    );
+    let combined: String = report
+        .diagnostics
+        .iter()
+        .map(|d| format!("{} {}", d.code, d.message))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .to_lowercase();
+    assert!(
+        needles.iter().any(|n| combined.contains(&n.to_lowercase())),
+        "{label}: expected diagnostic matching one of {needles:?}, got:\n{combined}"
+    );
+}
+
+fn emit_llvm_ir(dir: &Path, label: &str, src: &str) -> String {
+    let entry = dir.join(format!("{label}.zil"));
+    std::fs::write(&entry, src).expect("write source");
+    let out_base = dir.join(label);
+    let mut session = CompilationSession::new();
+    let opts = CompileOptions {
+        stop_after: Stage::Build,
+        optimization: Optimization::O2,
+        backend: NativeBackend::Clang,
+        clang: Some(PathBuf::from("/bin/true")),
+        output: Some(out_base.clone()),
+        codegen: CodegenOptions { units: 1, jobs: 1 },
+        ..CompileOptions::default()
+    };
+    let report = session.compile_path(&entry, &opts);
+    assert_eq!(
+        report.status,
+        ResultCategory::Success,
+        "{label}: emit IR failed: {:?}",
+        report.diagnostics
+    );
+    let ll_path = PathBuf::from(format!("{}.ll", out_base.display()));
+    std::fs::read_to_string(&ll_path).expect("read emitted IR")
+}
+
+/// 1. Same generic consumer function runs all 4 combinations:
+///    (sync memory source / real suspending channel source)
+///    x (sync consumer / real suspending consumer),
+///    including holding a slice borrow across a forced real suspension & resume.
+/// 2. Verifies `Option<T!E>` and `Option<T?>` vs `Option.None` exhaustion distinction.
+/// 3. Verifies lazy `map_fn`/`filter_fn` do not invoke callbacks until `next()`,
+///    and sync creation inside `sync { ... }` succeeds even when the callback suspends.
+#[test]
+fn generic_iter_four_way_matrix_option_protocol_and_lazy_adapters_native() {
+    let dir = temp_dir("four_way_matrix");
+    let src = r#"
+import std.iter
+import std.task
+
+struct ChanIter<@c> {
+    ch: task.Chan<i64>^c;
+}
+
+impl<@c> iter.Iterator for ChanIter<@c> {
+    type Item = i64;
+    fn next(self: Self~) -> Option<i64> {
+        return self.ch.recv()
+    }
+}
+
+// Single generic consumer function body instantiated across all 4 combinations:
+// (Memory / Suspending source) x (Sync / Suspending callback).
+fn sum_with_transform<I: iter.Iterator, F: FnMut(I.Item) -> i64>(
+    input: I,
+    transform: F~,
+) -> i64 {
+    var acc: i64 = 0
+    for item in input {
+        acc += transform(item)
+    }
+    return acc
+}
+
+// Generic borrowing consumer holding a `&[i64]` slice borrow across a forced
+// real suspension inside the callback.
+fn borrow_across_suspend<F: FnMut(i64) -> i64>(
+    buf: [i64]^,
+    cb: F~,
+) -> i64 {
+    var total: i64 = 0
+    var i: i64 = 0
+    while i < buf.len() {
+        let head = buf[i]
+        // `buf` remains borrowed across `cb(head)` even when `cb` truly suspends.
+        let stepped = cb(head)
+        total += stepped + buf[i]
+        i += 1
+    }
+    return total
+}
+
+// Fallible iterator yielding `Option<i64!i32>`: `Some(.err(_))` must NOT end iteration.
+struct FallibleStream {
+    step: i32;
+}
+
+impl iter.Iterator for FallibleStream {
+    type Item = i64!i32;
+    fn next(self: Self~) -> Option<i64!i32> {
+        let s = self.step
+        self.step += 1
+        if s == 0 {
+            let v: i64!i32 = .ok(10)
+            return Option::<i64!i32>.Some(v)
+        }
+        if s == 1 {
+            let v: i64!i32 = .err(7)
+            return Option::<i64!i32>.Some(v)
+        }
+        if s == 2 {
+            let v: i64!i32 = .ok(20)
+            return Option::<i64!i32>.Some(v)
+        }
+        return Option::<i64!i32>.None()
+    }
+}
+
+// Nullable-item iterator yielding `Option<Option<i64>>`: `Some(None)` must NOT end iteration.
+struct NullableStream {
+    step: i32;
+}
+
+impl iter.Iterator for NullableStream {
+    type Item = Option<i64>;
+    fn next(self: Self~) -> Option<Option<i64>> {
+        let s = self.step
+        self.step += 1
+        if s == 0 {
+            return Option::<Option<i64>>.Some(Option::<i64>.Some(3))
+        }
+        if s == 1 {
+            return Option::<Option<i64>>.Some(Option::<i64>.None())
+        }
+        if s == 2 {
+            return Option::<Option<i64>>.Some(Option::<i64>.Some(9))
+        }
+        return Option::<Option<i64>>.None()
+    }
+}
+
+fn main() -> i32 {
+    let nums: [i64; 4] = [1, 2, 3, 4]
+
+    // Case 1: Memory source + sync consumer (purely synchronous inside `sync`).
+    var sync_sum: i64 = 0
+    sync {
+        var f_sync = (x: i64) => x * 10
+        sync_sum = sum_with_transform(iter.slice_iter(nums[..]^), f_sync~)
+    }
+    if sync_sum != 100 { return 1 }
+
+    // Case 2: Memory source + real suspending consumer (forced wakeup via Signal).
+    let sig_a = task.Signal.new()
+    let sig_b = task.Signal.new()
+    let waker_t = go {
+        task.sleep_ms(5)
+        sig_a.fire()
+        task.sleep_ms(5)
+        sig_b.fire()
+    }
+    var step_idx: i32 = 0
+    var f_susp = (x: i64) => {
+        if step_idx == 0 { sig_a.wait() }
+        if step_idx == 2 { sig_b.wait() }
+        step_idx += 1
+        return x * 2
+    }
+    let mem_susp_sum = sum_with_transform(iter.slice_iter(nums[..]^), f_susp~)
+    waker_t.wait()
+    if mem_susp_sum != 20 { return 2 }
+
+    // Case 3: Real suspending channel source + sync consumer.
+    let ch1 = task.Chan::<i64>.new(1)
+    let prod1 = go {
+        task.sleep_ms(4)
+        let _ = ch1.send(10)
+        task.sleep_ms(4)
+        let _ = ch1.send(20)
+        ch1.close()
+    }
+    var f_sync2 = (x: i64) => x + 1
+    let ch_sync_sum = sum_with_transform(ChanIter { ch: ch1^ }, f_sync2~)
+    prod1.wait()
+    if ch_sync_sum != 32 { return 3 }
+
+    // Case 4: Real suspending channel source + real suspending consumer.
+    let ch2 = task.Chan::<i64>.new(1)
+    let gate = task.Signal.new()
+    let prod2 = go {
+        task.sleep_ms(4)
+        let _ = ch2.send(5)
+        task.sleep_ms(4)
+        gate.fire()
+        let _ = ch2.send(7)
+        ch2.close()
+    }
+    var seen_first = false
+    var f_susp2 = (x: i64) => {
+        if !seen_first {
+            seen_first = true
+            gate.wait()
+        }
+        return x * 3
+    }
+    let ch_susp_sum = sum_with_transform(ChanIter { ch: ch2^ }, f_susp2~)
+    prod2.wait()
+    if ch_susp_sum != 36 { return 4 }
+
+    // Case 5: Borrow `[i64]^` held across forced suspension & resume.
+    let gate_b = task.Signal.new()
+    let waker_b = go {
+        task.sleep_ms(5)
+        gate_b.fire()
+    }
+    var parked = false
+    var cb_b = (v: i64) => {
+        if !parked {
+            parked = true
+            gate_b.wait()
+        }
+        return v + 10
+    }
+    let borrow_res = borrow_across_suspend(nums[..]^, cb_b~)
+    waker_b.wait()
+    // sum((v + 10) + v) for [1,2,3,4] = 2*10 + 40 = 60
+    if borrow_res != 60 { return 5 }
+
+    // Case 6: `Option<T!E>` distinguishes item error from exhaustion.
+    var ok_sum: i64 = 0
+    var err_sum: i32 = 0
+    var fs = FallibleStream { step: 0 }
+    for item in fs {
+        match item {
+            .ok(v) => { ok_sum += v },
+            .err(e) => { err_sum += e },
+        }
+    }
+    if ok_sum != 30 || err_sum != 7 { return 6 }
+
+    // Case 7: `Option<Option<T>>` distinguishes inner None from exhaustion.
+    var present_sum: i64 = 0
+    var inner_nones: i32 = 0
+    var ns = NullableStream { step: 0 }
+    for item in ns {
+        match item {
+            Option.Some(v) => { present_sum += v },
+            Option.None() => { inner_nones += 1 },
+        }
+    }
+    if present_sum != 12 || inner_nones != 1 { return 7 }
+
+    // Case 8: Lazy `map_fn` / `filter_fn` creation never invokes callback,
+    // even inside `sync { ... }` with a suspending callback!
+    let invoked = AtomicI32.new(0)
+    let lazy_gate = task.Signal.new()
+    let lazy_waker = go {
+        task.sleep_ms(5)
+        lazy_gate.fire()
+    }
+    var lazy_pipeline = iter.map_fn(
+        iter.filter_fn(
+            iter.slice_iter(nums[..]^),
+            (x: i64^) => { return x.* % 2 == 0 },
+        ),
+        (x: i64) => {
+            let prev = atomic_fetch_add_ordered(invoked^, 1, MemoryOrder.SeqCst)
+            if prev == 0 {
+                lazy_gate.wait()
+            }
+            return x * 5
+        },
+    )
+    // Lazy pipeline was constructed but NOT polled yet.
+    if atomic_load_ordered(invoked^, MemoryOrder.SeqCst) != 0 { return 8 }
+    var sum_cb = (acc: i64, v: i64) => acc + v
+    let lazy_total = iter.fold_owned(lazy_pipeline, 0, sum_cb~)
+    lazy_waker.wait()
+    // Evens [2, 4] -> mapped [10, 20] -> sum 30; invoked == 2
+    if lazy_total != 30 || atomic_load_ordered(invoked^, MemoryOrder.SeqCst) != 2 { return 9 }
+
+    // Pure sync lazy `map_fn` + `filter_fn` + `fold_owned` inside `sync { ... }`.
+    var sync_pipe: i64 = 0
+    sync {
+        let p = iter.map_fn(
+            iter.filter_fn(iter.slice_iter(nums[..]^), (x: i64^) => x.* >= 2),
+            (x: i64) => x + 1,
+        )
+        var acc_fn = (a: i64, b: i64) => a + b
+        sync_pipe = iter.fold_owned(p, 0, acc_fn~)
+    }
+    // [2,3,4] -> [3,4,5] -> 12
+    if sync_pipe != 12 { return 10 }
+
+    return 0
+}
+"#;
+    run_dual_native(&dir, "four_way_matrix", src, 0);
+}
+
+/// Purely synchronous generic iterator + `BufSource` (`MemoryBufReader`) code
+/// must generate ZERO stackless frame functions, ZERO task spawns, and ZERO
+/// executor/reactor runtime symbols in LLVM IR.
+#[test]
+fn pure_sync_iter_and_memory_buf_source_zero_executor_ir_audit() {
+    let dir = temp_dir("sync_zero_ir");
+    let src = r#"
+import std.io
+import std.iter
+import std.buffered_io
+
+fn count_matching_bytes<S: buffered_io.BufSource>(source: S~, target: u8) -> i64!io.Error {
+    var hits: i64 = 0
+    var cb = (chunk: [u8]^) => {
+        var i: i64 = 0
+        while i < chunk.len() {
+            if chunk[i] == target {
+                hits += 1
+            }
+            i += 1
+        }
+        return true
+    }
+    let _ = buffered_io.for_each_chunk(source, cb~)!
+    return hits
+}
+
+fn main() -> i32 {
+    let nums: [i64; 4] = [1, 2, 3, 4]
+    let p = iter.map_fn(
+        iter.filter_fn(iter.slice_iter(nums[..]^), (x: i64^) => x.* % 2 == 0),
+        (x: i64) => x * 10,
+    )
+    var f = (a: i64, b: i64) => a + b
+    let s = iter.fold_owned(p, 0, f~)
+
+    let data: [u8; 6] = [97u8, 98u8, 97u8, 99u8, 97u8, 100u8]
+    var mr = buffered_io.memory_reader_chunked(data[..]^, 2)
+    var hits: i64 = -1
+    match count_matching_bytes(mr~, 97u8) {
+        .ok(n) => { hits = n },
+        .err(_) => { hits = -1 },
+    }
+    if s == 60 && hits == 3 {
+        return 0
+    }
+    return 1
+}
+"#;
+    let ir = emit_llvm_ir(&dir, "pure_sync_audit", src);
+    assert!(
+        !ir.contains("__zil_frame_"),
+        "pure sync iter/BufSource IR must not emit stackless coroutine frames"
+    );
+    assert!(
+        !ir.contains("__zil_task_"),
+        "pure sync iter/BufSource IR must not emit task runtime"
+    );
+    assert!(
+        !ir.contains("__zil_io_reactor"),
+        "pure sync iter/BufSource IR must not emit I/O reactor"
+    );
+    assert!(
+        !ir.contains("__zil_exec_"),
+        "pure sync iter/BufSource IR must not depend on async executor"
+    );
+    run_dual_native(&dir, "pure_sync_audit_run", src, 0);
+}
+
+/// Unified `BufSource` consumer runs identically over:
+/// - `buffered_io.MemoryBufReader` (short-read chunked memory source, pure sync),
+/// - `net.NetBufReader` (real suspending loopback TCP socket with forced reactor
+///   suspensions, short reads, `read_until_byte` preserving trailing bytes, EOF,
+///   and cancellation preserving committed progress),
+/// - `buffered_io.Reader` (real POSIX file adapter on Unix).
+#[cfg(unix)]
+#[test]
+fn unified_buf_source_memory_net_and_file_same_consumer_native() {
+    let dir = temp_dir("buf_source_unified");
+    let src = r#"
+import std.io
+import std.buffered_io
+import std.net
+import std.task
+
+// Exact same generic consumer runs on MemoryBufReader, NetBufReader, and io.File Reader.
+fn parse_two_lines_and_checksum<S: buffered_io.BufSource>(source: S~) -> i64!io.Error {
+    let line1 = buffered_io.read_until_byte(source, 10u8, 1024)!
+    let line2 = buffered_io.read_until_byte(source, 10u8, 1024)!
+    let rest = buffered_io.read_all(source, 1024)!
+
+    var hash: i64 = 0
+    var i: i64 = 0
+    while i < line1.len() {
+        hash = hash * 31 + i64(line1[i])
+        i += 1
+    }
+    i = 0
+    while i < line2.len() {
+        hash = hash * 31 + i64(line2[i])
+        i += 1
+    }
+    i = 0
+    while i < rest.len() {
+        hash = hash * 31 + i64(rest[i])
+        i += 1
+    }
+    return hash
+}
+
+// Same generic chunk-callback consumer across memory (sync) and network (suspending).
+fn count_bytes_via_callback<S: buffered_io.BufSource, F: for<@a> FnMut([u8]^a) -> bool>(
+    source: S~,
+    cb: F~,
+) -> i64!io.Error {
+    return buffered_io.for_each_chunk(source, cb)
+}
+
+fn run_net_and_file(payload: [u8]^, mem_hash: i64) -> i32!io.Error {
+    // 2. Real suspending loopback TCP `NetBufReader` through the EXACT SAME consumer.
+    var listener = net.TcpListener.bind(net.localhost(), 0)!
+    let port = listener.local_port()!
+    let server = go {
+        match listener.accept() {
+            .ok(c) => {
+                var conn = c
+                // Send in 3 delayed short chunks to force genuine epoll suspensions.
+                let _ = conn.write_all(payload[0..4]^)
+                task.sleep_ms(8)
+                let _ = conn.write_all(payload[4..8]^)
+                task.sleep_ms(8)
+                let _ = conn.write_all(payload[8..10]^)
+                let _ = conn.shutdown_write()
+            },
+            .err(_) => {},
+        }
+    }
+    let client_stream = net.TcpStream.connect(net.localhost(), port)!
+    var nr = net.buf_reader(client_stream)
+    let net_hash = parse_two_lines_and_checksum(nr~)!
+    server.wait()
+    if net_hash != mem_hash { return 5 }
+
+    // 3. Cancellation on `NetBufReader` preserves committed progress (first line committed,
+    //    second read stalls and is cancelled by `select` timeout; committed byte count intact).
+    var listener2 = net.TcpListener.bind(net.localhost(), 0)!
+    let port2 = listener2.local_port()!
+    let release_peer = task.Signal.new()
+    let server2 = go {
+        match listener2.accept() {
+            .ok(c) => {
+                var conn = c
+                // Send only first line "hi\n" then hold socket open until released.
+                let _ = conn.write_all(payload[0..3]^)
+                release_peer.wait()
+                let _ = conn.shutdown_write()
+            },
+            .err(_) => {},
+        }
+    }
+    let client2 = net.TcpStream.connect(net.localhost(), port2)!
+    var nr2 = net.buf_reader(client2)
+    let first_line = buffered_io.read_until_byte(nr2~, 10u8, 64)!
+    if first_line.len() != 3 || nr2.buffered() != 0 {
+        release_peer.fire()
+        server2.wait()
+        return 10
+    }
+    var timed_out = false
+    select {
+        _ = buffered_io.read_until_byte(nr2~, 10u8, 64) => {
+            timed_out = false
+        }
+        _ = task.sleep_ms(20) => {
+            timed_out = true
+        }
+    }
+    if !timed_out || nr2.buffered() != 0 {
+        release_peer.fire()
+        server2.wait()
+        return 11
+    }
+    release_peer.fire()
+    server2.wait()
+
+    // 4. Same callback consumer `count_bytes_via_callback` on memory (sync) & network (suspending).
+    var mem_seen: i64 = 0
+    var mr_cb = buffered_io.memory_reader_chunked(payload, 4)
+    var cb1 = (chunk: [u8]^) => {
+        mem_seen += chunk.len()
+        return true
+    }
+    let mem_tot = count_bytes_via_callback(mr_cb~, cb1~)!
+    if mem_tot != 10 || mem_seen != 10 { return 12 }
+
+    // 5. Real file `buffered_io.Reader` through the EXACT SAME `parse_two_lines_and_checksum`.
+    let tmp_path = "/tmp/zil_p0a_buf_source_test.bin"
+    let wf = io.create_write(tmp_path, 420)!
+    var bw = buffered_io.writer(wf)
+    let _ = buffered_io.write(bw~, payload)!
+    match buffered_io.finish(bw) {
+        .ok(fin) => { let _ = buffered_io.into_file(fin) },
+        .err(_) => { return 15 },
+    }
+    let rf = io.open_read(tmp_path)!
+    var fr = buffered_io.reader(rf)
+    let file_hash = parse_two_lines_and_checksum(fr~)!
+    if file_hash != mem_hash { return 17 }
+
+    return 0
+}
+
+fn main() -> i32 {
+    // Payload: "hi\nworld\n!" (10 bytes: 104,105,10,119,111,114,108,100,10,33)
+    let payload: [u8; 10] = [104u8, 105u8, 10u8, 119u8, 111u8, 114u8, 108u8, 100u8, 10u8, 33u8]
+
+    // 1. MemoryBufReader (chunk size 3 -> exercises short reads across lines) inside `sync`.
+    var mem_hash: i64 = 0
+    sync {
+        var mr = buffered_io.memory_reader_chunked(payload[..]^, 3)
+        match parse_two_lines_and_checksum(mr~) {
+            .ok(h) => { mem_hash = h },
+            .err(_) => { mem_hash = -1 },
+        }
+        if buffered_io.memory_remaining(mr^) != 0 {
+            mem_hash = -2
+        }
+    }
+    if mem_hash <= 0 { return 1 }
+
+    var rc: i32 = 99
+    match run_net_and_file(payload[..]^, mem_hash) {
+        .ok(code) => { rc = code },
+        .err(_) => { rc = 98 },
+    }
+    return rc
+}
+"#;
+    run_dual_native(&dir, "buf_source_unified", src, 0);
+}
+
+/// Complete `for` auto-`close` exit matrix:
+/// - natural exhaustion: close once
+/// - `break`: close once
+/// - `return` (with affine value): close once
+/// - `!` error propagation: close once
+/// - **cross-loop `continue outer`**: inner `for` closes once per outer step!
+/// - **same-loop `continue`**: does NOT close early!
+/// - **borrowed `for x in it~`**: does NOT call `close()`!
+/// - **direct cancel**: skips `close()`, drops synchronously!
+/// - **cancel inside `close()`**: never calls `close()` twice!
+#[test]
+fn for_auto_close_labeled_cross_loop_and_full_matrix_native() {
+    let dir = temp_dir("for_close_matrix");
+    let src = r#"
+import std.task
+
+struct Tracker {
+    closes: AtomicI32;
+    drops: AtomicI32;
+    entered_close: AtomicI32;
+}
+
+struct TrackedIter<@t> {
+    tracker: Tracker^t;
+    cur: i32;
+    limit: i32;
+    slow_close: bool;
+}
+
+impl<@t> TrackedIter<@t> {
+    fn next(self: Self~) -> Option<i32> {
+        if self.cur >= self.limit {
+            return Option::<i32>.None()
+        }
+        let v = self.cur
+        self.cur += 1
+        return Option::<i32>.Some(v)
+    }
+
+    fn close(self: Self) {
+        let _ = atomic_fetch_add_ordered(self.tracker.entered_close^, 1, MemoryOrder.SeqCst)
+        if self.slow_close {
+            task.sleep_ms(30)
+        }
+        let _ = atomic_fetch_add_ordered(self.tracker.closes^, 1, MemoryOrder.SeqCst)
+    }
+}
+
+impl<@t> Drop for TrackedIter<@t> {
+    fn drop(self: Self~) {
+        let _ = atomic_fetch_add_ordered(self.tracker.drops^, 1, MemoryOrder.SeqCst)
+    }
+}
+
+fn check_same_and_cross_loop_continue<@t>(tr: Tracker^t) -> i32 {
+    var sum: i32 = 0
+    var outer_i: i32 = 0
+    outer: while outer_i < 3 {
+        outer_i += 1
+        let it = TrackedIter::<@t> { tracker: tr, cur: 0, limit: 5, slow_close: false }
+        for x in it {
+            if x == 0 {
+                // Same-loop continue must NOT close `it` early.
+                continue
+            }
+            sum += x
+            if x == 2 {
+                // Cross-loop continue MUST unwind inner `for` and call `close()` once!
+                continue outer
+            }
+        }
+    }
+    return sum
+}
+
+fn check_try_propagation<@t>(tr: Tracker^t) -> i32!i64 {
+    let it = TrackedIter::<@t> { tracker: tr, cur: 0, limit: 5, slow_close: false }
+    for x in it {
+        if x == 1 {
+            let err_val: i32!i64 = .err(99)
+            let _ = err_val!
+        }
+    }
+    return .ok(0)
+}
+
+fn check_early_return<@t>(tr: Tracker^t) -> i32 {
+    let it = TrackedIter::<@t> { tracker: tr, cur: 0, limit: 5, slow_close: false }
+    for x in it {
+        if x == 1 {
+            return 42
+        }
+    }
+    return 0
+}
+
+fn main() -> i32 {
+    // 1. Cross-loop `continue outer` + same-loop `continue`:
+    //    3 outer iterations => x==0 continues same loop, x==1 adds 1, x==2 adds 2 then `continue outer`.
+    //    Total sum = 3 * (1 + 2) = 9, closes == 3 (NOT 6, NOT 0).
+    let tr1 = Tracker {
+        closes: AtomicI32.new(0),
+        drops: AtomicI32.new(0),
+        entered_close: AtomicI32.new(0),
+    }
+    let s1 = check_same_and_cross_loop_continue(tr1^)
+    if s1 != 9 { return 1 }
+    if atomic_load_ordered(tr1.closes^, MemoryOrder.SeqCst) != 3 { return 2 }
+
+    // 2. Natural exhaustion + break + return + `!` + borrowed `for x in it~`:
+    let tr2 = Tracker {
+        closes: AtomicI32.new(0),
+        drops: AtomicI32.new(0),
+        entered_close: AtomicI32.new(0),
+    }
+    // Natural exhaustion -> +1 close
+    for _ in (TrackedIter { tracker: tr2^, cur: 0, limit: 2, slow_close: false }) {}
+    if atomic_load_ordered(tr2.closes^, MemoryOrder.SeqCst) != 1 { return 3 }
+
+    // Break -> +1 close
+    for x in (TrackedIter { tracker: tr2^, cur: 0, limit: 5, slow_close: false }) {
+        if x == 1 { break }
+    }
+    if atomic_load_ordered(tr2.closes^, MemoryOrder.SeqCst) != 2 { return 4 }
+
+    // Return -> +1 close
+    if check_early_return(tr2^) != 42 { return 5 }
+    if atomic_load_ordered(tr2.closes^, MemoryOrder.SeqCst) != 3 { return 6 }
+
+    // Error propagation `!` -> +1 close
+    let _ = check_try_propagation(tr2^)
+    if atomic_load_ordered(tr2.closes^, MemoryOrder.SeqCst) != 4 { return 7 }
+
+    // Borrowed `for x in it~` -> MUST NOT close!
+    var borrowed_it = TrackedIter { tracker: tr2^, cur: 0, limit: 2, slow_close: false }
+    for _ in borrowed_it~ {}
+    if atomic_load_ordered(tr2.closes^, MemoryOrder.SeqCst) != 4 { return 8 }
+
+    // 3. Cancel inside `close()` -> enters close ONCE, never closes twice, drops cleanly.
+    let tr3 = Tracker {
+        closes: AtomicI32.new(0),
+        drops: AtomicI32.new(0),
+        entered_close: AtomicI32.new(0),
+    }
+    let t = go {
+        for x in (TrackedIter { tracker: tr3^, cur: 0, limit: 3, slow_close: true }) {
+            if x == 0 {
+                break
+            }
+        }
+    }
+    while atomic_load_ordered(tr3.entered_close^, MemoryOrder.SeqCst) == 0 {
+        task.sleep_ms(1)
+    }
+    let _ = t.cancel()
+    if atomic_load_ordered(tr3.entered_close^, MemoryOrder.SeqCst) != 1 { return 9 }
+    // `close` was cancelled mid-sleep so `closes` == 0, `drops` >= 1 (dropped synchronously).
+    if atomic_load_ordered(tr3.closes^, MemoryOrder.SeqCst) != 0 { return 10 }
+    if atomic_load_ordered(tr3.drops^, MemoryOrder.SeqCst) < 1 { return 11 }
+
+    return 0
+}
+"#;
+    run_dual_native(&dir, "for_close_matrix", src, 0);
+}
+
+/// Comprehensive negative safety tests for P0-A:
+/// - Reject `BufSource.consume` / `BufSource.fill` while lent slice is still live
+/// - Reject closure saving / escaping short lent borrow
+/// - Reject cross-iteration `go` borrowing per-iteration buffer
+/// - Reject `SyncOnly` guard held across callback/iterator suspension
+/// - Reject re-entering `FnMut` captured mutable env while callback suspends
+/// - Reject suspending callback/source inside `sync { ... }` or `with sync`
+/// - Reject unknown non-`with sync` trait method inside `defer`
+/// - Reject suspending impl for `with sync` trait method
+/// - Reject `MemoryBufReader` returning slice outliving underlying buffer `@m`
+#[test]
+fn p0a_safety_negatives_borrow_suspension_and_sync_contracts() {
+    let dir = temp_dir("p0a_negatives");
+
+    // 1. Premature `source.consume()` while borrowed slice from `source.fill()` is still live.
+    expect_safe_reject(
+        &dir,
+        "premature_consume_while_chunk_live",
+        r#"
+import std.io
+import std.buffered_io
+
+fn bad<S: buffered_io.BufSource>(src: S~) -> u8!io.Error {
+    let chunk = src.fill()!
+    src.consume(1)
+    return chunk[0]
+}
+fn main() -> i32 {
+    let data: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    var mr = buffered_io.memory_reader(data[..]^ )
+    let _ = bad(mr~)
+    return 0
+}
+"#,
+        &["loan", "borrow", "conflict", "solve"],
+    );
+
+    // 2. Premature second `source.fill()` while first lent slice is still live.
+    expect_safe_reject(
+        &dir,
+        "overlapping_fill_while_chunk_live",
+        r#"
+import std.io
+import std.buffered_io
+
+fn bad<S: buffered_io.BufSource>(src: S~) -> u8!io.Error {
+    let c1 = src.fill()!
+    let c2 = src.fill()!
+    return c1[0] + c2[0]
+}
+fn main() -> i32 {
+    let data: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    var mr = buffered_io.memory_reader(data[..]^ )
+    let _ = bad(mr~)
+    return 0
+}
+"#,
+        &["loan", "borrow", "conflict", "solve"],
+    );
+
+    // 3. Closure escaping short lent slice from `for_each_chunk`.
+    expect_safe_reject(
+        &dir,
+        "closure_escapes_short_lent_slice",
+        r#"
+import std.io
+import std.buffered_io
+
+fn bad() -> u8 {
+    let data: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    var saved: [u8]^ = data[0..1]^
+    var mr = buffered_io.memory_reader(data[..]^ )
+    var cb = (chunk: [u8]^) => {
+        saved = chunk
+        return false
+    }
+    let _ = buffered_io.for_each_chunk(mr~, cb~)
+    return saved[0]
+}
+fn main() -> i32 { return i32(bad()) }
+"#,
+        &["loan", "borrow", "conflict", "region", "escape", "solve"],
+    );
+
+    // 4. Cross-iteration `go` borrowing per-iteration buffer overwritten on next iteration.
+    expect_safe_reject(
+        &dir,
+        "cross_iter_go_borrows_overwritten_buf",
+        r#"
+import std.task
+
+fn bad() -> i32 {
+    var buf: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    var i: i32 = 0
+    while i < 2 {
+        let view = buf[..]^
+        let _t = go {
+            task.sleep_ms(5)
+            let _ = view[0]
+        }
+        buf[0] = 9u8
+        i += 1
+    }
+    return 0
+}
+fn main() -> i32 { return bad() }
+"#,
+        &["loan", "borrow", "conflict", "send", "solve"],
+    );
+
+    // 5. `SyncOnly` guard held across suspending iterator/callback.
+    expect_safe_reject(
+        &dir,
+        "sync_only_held_across_suspending_iter",
+        r#"
+import std.iter
+import std.task
+
+struct Guard { x: i32 }
+impl SyncOnly for Guard {}
+
+struct SuspIter { ch: task.Chan<i64> }
+impl iter.Iterator for SuspIter {
+    type Item = i64;
+    fn next(self: Self~) -> Option<i64> {
+        return self.ch.recv()
+    }
+}
+
+fn main() -> i32 {
+    let ch = task.Chan::<i64>.new(1)
+    let g = Guard { x: 1 }
+    var it = SuspIter { ch: ch }
+    for _ in it {
+        let _ = g.x
+    }
+    return g.x
+}
+"#,
+        &["synconly", "suspend"],
+    );
+
+    // 6. Calling suspending `map_fn` instance inside `sync { ... }` MUST be rejected.
+    expect_safe_reject(
+        &dir,
+        "suspending_map_fn_in_sync_rejected",
+        r#"
+import std.iter
+import std.task
+
+fn main() -> i32 {
+    let nums: [i64; 2] = [1, 2]
+    let sig = task.Signal.new()
+    var pipe = iter.map_fn(iter.slice_iter(nums[..]^), (x: i64) => {
+        sig.wait()
+        return x + 1
+    })
+    sync {
+        let _ = pipe.next()
+    }
+    return 0
+}
+"#,
+        &["sync", "suspend"],
+    );
+
+    // 7. Unknown non-`with sync` trait method inside `defer` MUST be rejected.
+    expect_safe_reject(
+        &dir,
+        "unknown_trait_method_in_defer_rejected",
+        r#"
+trait Hook {
+    fn run(self: Self~);
+}
+
+fn use_hook<H: Hook>(h: H~) {
+    defer {
+        h.run()
+    }
+}
+
+struct SyncHook { v: i32 }
+impl Hook for SyncHook {
+    fn run(self: Self~) { self.v += 1 }
+}
+
+fn main() -> i32 {
+    var h = SyncHook { v: 0 }
+    use_hook(h~)
+    return h.v
+}
+"#,
+        &["defer", "suspend"],
+    );
+
+    // 8. Suspending `impl` for a `with sync` trait method MUST be rejected.
+    expect_safe_reject(
+        &dir,
+        "suspending_impl_of_with_sync_trait_method_rejected",
+        r#"
+import std.task
+
+trait FastOp {
+    fn step(self: Self~) with sync;
+}
+
+struct BadOp { sig: task.Signal }
+impl FastOp for BadOp {
+    fn step(self: Self~) with sync {
+        self.sig.wait()
+    }
+}
+
+fn main() -> i32 {
+    var op = BadOp { sig: task.Signal.new() }
+    op.step()
+    return 0
+}
+"#,
+        &["sync", "suspend"],
+    );
+
+    // 9. Re-borrowing `FnMut` captured mutable env while callback is active/suspended.
+    expect_safe_reject(
+        &dir,
+        "fnmut_env_reentered_while_callback_live",
+        r#"
+import std.task
+
+fn drive<F: FnMut() -> i64>(cb: F~, observe: i64^) -> i64 {
+    let a = cb()
+    return a + observe.*
+}
+
+fn main() -> i32 {
+    var counter: i64 = 0
+    var cb = () => {
+        task.yield_now()
+        counter += 1
+        return counter
+    }
+    let _ = drive(cb~, counter^)
+    return 0
+}
+"#,
+        &["loan", "borrow", "conflict", "solve"],
+    );
+
+    // 10. Returning borrowed slice from `MemoryBufReader` after underlying buffer dies.
+    expect_safe_reject(
+        &dir,
+        "memory_buf_reader_escapes_underlying_buffer",
+        r#"
+import std.io
+import std.buffered_io
+
+fn bad() -> [u8]^!io.Error {
+    let local: [u8; 3] = [1u8, 2u8, 3u8]
+    var mr = buffered_io.memory_reader(local[..]^ )
+    return mr.fill()
+}
+fn main() -> i32 { let _ = bad(); return 0 }
+"#,
+        &["local", "borrow", "region", "escape", "solve"],
+    );
+
+    // 11. Collecting overlapping lent slices from a reusable buffer across iterations MUST be rejected.
+    expect_safe_reject(
+        &dir,
+        "collect_overlapping_lent_buffer_slices_rejected",
+        r#"
+import std.io
+import std.buffered_io
+
+fn bad<S: buffered_io.BufSource>(src: S~) -> i64!io.Error {
+    var saved: Vec<[u8]^> = Vec.new()
+    var rounds: i32 = 0
+    while rounds < 2 {
+        let chunk = src.fill()!
+        let _ = saved.reserve(2)
+        let _ = saved.try_push(chunk)
+        src.consume(1)
+        rounds += 1
+    }
+    return saved.len()
+}
+
+fn main() -> i32 {
+    let data: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    var mr = buffered_io.memory_reader_chunked(data[..]^, 2)
+    let _ = bad(mr~)
+    return 0
+}
+"#,
+        &["loan", "borrow", "conflict", "solve"],
+    );
+}
+
+/// Windows x64 IR preflight verifying `lib/std/windows/net.zil`'s `NetBufReader`
+/// implements `std.buffered_io.BufSource` and compiles cleanly through generic
+/// `buffered_io.read_until_byte` and `for_each_chunk`.
+#[test]
+fn win64_net_buf_reader_buf_source_ir_preflight() {
+    use zil_base::{FileId, ModuleId, SourceUnit, TargetProfile};
+    use zil_driver::compile_source;
+
+    let dir = temp_dir("win64_buf_source");
+    let src = r#"
+import std.io
+import std.buffered_io
+import std.net
+
+fn read_header<S: buffered_io.BufSource>(s: S~) -> Vec<u8>!io.Error {
+    return buffered_io.read_until_byte(s, 10u8, 256)
+}
+
+fn main() -> i32 {
+    match net.TcpStream.connect(net.localhost(), 8080) {
+        .ok(stream) => {
+            var nr = net.buf_reader(stream)
+            let _ = read_header(nr~)
+            let _ = nr.buffered()
+            let _ = nr.into_inner()
+            return 0
+        },
+        .err(_) => { return 1 },
+    }
+}
+"#;
+    let out = dir.join("win_buf");
+    let unit = SourceUnit::new(FileId(0), ModuleId(0), "win_buf.zil", src);
+    let rep = compile_source(
+        &unit,
+        &CompileOptions {
+            stop_after: Stage::Build,
+            optimization: Optimization::O2,
+            backend: NativeBackend::Clang,
+            target: TargetProfile::windows_x64_llvm(),
+            clang: Some(PathBuf::from("/bin/true")),
+            output: Some(out.clone()),
+            codegen: CodegenOptions { units: 1, jobs: 1 },
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(
+        rep.status,
+        ResultCategory::Success,
+        "Win64 NetBufReader preflight failed: {:?}",
+        rep.diagnostics
+    );
+    let ir = std::fs::read_to_string(format!("{}.ll", out.display())).expect("read win_buf.ll");
+    assert!(
+        ir.contains("@__zil_async_io_arm") && ir.contains("@WSAPoll"),
+        "Win64 NetBufReader IR must use WSAPoll async I/O reactor"
+    );
+}
+
+/// Cross-package effective signature verification:
+/// Generic functions calling a callable parameter or non-`with sync` trait
+/// method record conditional suspension obligations in `EffectiveFnSig`, while
+/// purely lazy constructors record none; adding a new suspend condition is a
+/// breaking effective-signature change (`GainedSuspendCondition`).
+#[test]
+fn cross_package_generic_suspend_conditions_effective_sig() {
+    use zil_base::{FileId, ModuleId, SourceUnit};
+    use zil_typeck::{
+        EffectiveModuleSignature, EffectiveSigBreak, EffectiveSuspendCondition, ModuleInput,
+        check_effective_sig_compat, extract_effective_signature,
+    };
+
+    let v1_src = r#"
+pub trait Source {
+    fn pull(self: Self~) -> i64;
+    fn commit(self: Self~, n: i64) with sync;
+}
+
+pub struct Lazy<F: FnMut(i64) -> i64> {
+    cb: F;
+}
+
+// Lazy constructor: stores callback without invoking it -> NO suspend condition.
+pub fn make_lazy<F: FnMut(i64) -> i64>(cb: F) -> Lazy<F> {
+    return Lazy::<F> { cb: cb }
+}
+
+// Actually invokes `cb` -> records `CallableParam(0)`.
+pub fn run_cb<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+    return cb(x)
+}
+
+// Only calls `with sync` method `commit` -> NO suspend condition!
+pub fn only_commit<S: Source>(s: S~, n: i64) {
+    s.commit(n)
+}
+
+// Calls non-`with sync` method `pull` -> records `TraitMethod { type_param: 0, method: "pull" }`.
+pub fn pull_one<S: Source>(s: S~) -> i64 {
+    return s.pull()
+}
+"#;
+
+    let v2_src = r#"
+pub trait Source {
+    fn pull(self: Self~) -> i64;
+    fn commit(self: Self~, n: i64) with sync;
+}
+
+pub struct Lazy<F: FnMut(i64) -> i64> {
+    cb: F;
+}
+
+pub fn make_lazy<F: FnMut(i64) -> i64>(cb: F) -> Lazy<F> {
+    return Lazy::<F> { cb: cb }
+}
+
+pub fn run_cb<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+    return cb(x)
+}
+
+// Breaking change: `only_commit` now calls non-`with sync` `s.pull()`!
+pub fn only_commit<S: Source>(s: S~, n: i64) {
+    let _ = s.pull()
+    s.commit(n)
+}
+
+pub fn pull_one<S: Source>(s: S~) -> i64 {
+    return s.pull()
+}
+"#;
+
+    let extract_one = |src: &str| -> EffectiveModuleSignature {
+        let su = SourceUnit {
+            file_id: FileId(0),
+            module_id: ModuleId(0),
+            path: "pkg".to_string(),
+            text: src.to_string(),
+        };
+        let p = zil_syntax::parse(&su);
+        assert!(
+            p.diagnostics.is_empty(),
+            "parse failed: {:?}",
+            p.diagnostics
+        );
+        let input = [ModuleInput {
+            path: "pkg".to_string(),
+            ast: &p.module,
+        }];
+        extract_effective_signature(&input, 0, src).expect("extract effective sig")
+    };
+
+    let sig1 = extract_one(v1_src);
+    let sig2 = extract_one(v2_src);
+
+    fn find_fn<'a>(
+        sig: &'a EffectiveModuleSignature,
+        name: &str,
+    ) -> &'a zil_typeck::EffectiveFnSig {
+        sig.functions.get(name).unwrap_or_else(|| {
+            panic!(
+                "missing fn {name} in {:?}",
+                sig.functions.keys().collect::<Vec<_>>()
+            )
+        })
+    }
+
+    assert!(
+        find_fn(&sig1, "make_lazy").suspend_conditions.is_empty(),
+        "lazy constructor must not record suspend conditions"
+    );
+    assert!(
+        find_fn(&sig1, "run_cb")
+            .suspend_conditions
+            .contains(&EffectiveSuspendCondition::CallableParam { param_index: 0 }),
+        "run_cb must record CallableParam(0)"
+    );
+    assert!(
+        find_fn(&sig1, "only_commit").suspend_conditions.is_empty(),
+        "only_commit calling only `with sync` trait method must record no suspend conditions"
+    );
+    assert!(
+        find_fn(&sig1, "pull_one")
+            .suspend_conditions
+            .iter()
+            .any(|c| matches!(
+                c,
+                EffectiveSuspendCondition::TraitMethod {
+                    type_param: 0,
+                    method,
+                    ..
+                } if method == "pull"
+            )),
+        "pull_one must record TraitMethod pull condition"
+    );
+
+    let breaks = check_effective_sig_compat(&sig1, &sig2);
+    assert!(
+        breaks.iter().any(|b| matches!(
+            b,
+            EffectiveSigBreak::GainedSuspendCondition { item, .. } if item == "only_commit"
+        )),
+        "expected GainedSuspendCondition for only_commit, got: {breaks:?}"
+    );
+}

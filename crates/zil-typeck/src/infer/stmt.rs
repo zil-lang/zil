@@ -128,18 +128,13 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 self.override_target_scope = saved_ov;
                 e(ExprKind::Return(value), never)
             }
-            ast::StmtKind::Break | ast::StmtKind::Continue => {
-                if self.loop_depth == 0 {
-                    self.error(
-                        diag::LOOP_CONTROL,
-                        span,
-                        "`break`/`continue` outside a loop",
-                    );
-                }
-                let kind = if matches!(s.kind, ast::StmtKind::Break) {
-                    ExprKind::Break
+            ast::StmtKind::Break(label) | ast::StmtKind::Continue(label) => {
+                let is_break = matches!(s.kind, ast::StmtKind::Break(_));
+                let up = self.resolve_loop_target(label.as_deref(), is_break, span);
+                let kind = if is_break {
+                    ExprKind::Break(up)
                 } else {
-                    ExprKind::Continue
+                    ExprKind::Continue(up)
                 };
                 e(kind, never)
             }
@@ -158,10 +153,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 condition,
                 body,
             } => {
-                if label.is_some() {
-                    self.unsupported("labeled while loops", span);
-                }
-                self.loop_depth += 1;
+                self.loop_stack.push(label.clone());
                 let (loop_expr, arena_init) = match condition {
                     ast::Condition::Expression(c) => {
                         let cond = self.infer(c);
@@ -210,7 +202,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             span: pattern.span,
                         };
                         let brk = Expr {
-                            kind: ExprKind::Break,
+                            kind: ExprKind::Break(0),
                             ty: never,
                             span,
                         };
@@ -247,7 +239,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         )
                     }
                 };
-                self.loop_depth -= 1;
+                self.loop_stack.pop();
                 let final_expr = if let Some((aid, addr)) = arena_init {
                     self.wrap_with_arena_init(aid, addr, loop_expr)
                 } else {
@@ -256,14 +248,11 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 Some(Stmt::Expr(final_expr))
             }
             ast::StmtKind::Loop { label, body } => {
-                if label.is_some() {
-                    self.unsupported("labeled loops", span);
-                }
-                self.loop_depth += 1;
+                self.loop_stack.push(label.clone());
                 self.push_iter_scope();
                 let body = self.block(body);
                 let (body, arena_init) = self.finish_iter_body(body);
-                self.loop_depth -= 1;
+                self.loop_stack.pop();
                 // A loop without `break` never finishes.
                 let ty = if contains_break(&body) { unit } else { never };
                 let loop_expr = Expr {
@@ -572,8 +561,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     );
                     return None;
                 }
-                let saved_loop = self.loop_depth;
-                self.loop_depth = 0;
+                let saved_loop = std::mem::take(&mut self.loop_stack);
                 self.defer_depth += 1;
                 let expr = if block.statements.len() == 1
                     && let ast::StmtKind::Expression(act) = &block.statements[0].kind
@@ -589,7 +577,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     self.block(block)
                 };
                 self.defer_depth -= 1;
-                self.loop_depth = saved_loop;
+                self.loop_stack = saved_loop;
                 Some(Stmt::Defer(expr))
             }
             ast::StmtKind::For {
@@ -598,9 +586,6 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 iterable,
                 body,
             } => {
-                if label.is_some() {
-                    self.unsupported("labeled for loops", span);
-                }
                 if let ast::ExprKind::Binary {
                     op: op @ (ast::BinaryOp::Range | ast::BinaryOp::RangeInclusive),
                     left,
@@ -655,7 +640,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             cond: Box::new(cond),
                             then: Box::new(Expr {
                                 kind: ExprKind::Block(vec![Stmt::Expr(Expr {
-                                    kind: ExprKind::Break,
+                                    kind: ExprKind::Break(0),
                                     ty: never,
                                     span: iterable.span,
                                 })]),
@@ -735,11 +720,11 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         Stmt::Expr(inc_only)
                     };
 
-                    self.loop_depth += 1;
+                    self.loop_stack.push(label.clone());
                     self.push_iter_scope();
                     let body_expr = self.block(body);
                     let (body_expr, arena_init) = self.finish_iter_body(body_expr);
-                    self.loop_depth -= 1;
+                    self.loop_stack.pop();
                     self.scopes.pop();
 
                     let loop_expr = Expr {
@@ -807,7 +792,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     };
                     Some(Stmt::Expr(outer_block))
                 } else {
-                    self.infer_collection_for(pattern, iterable, body, span)
+                    self.infer_collection_for(label.as_ref(), pattern, iterable, body, span)
                 }
             }
             ast::StmtKind::Unsafe(b) => {
@@ -1045,8 +1030,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 | ExprKind::Select { .. }
                 | ExprKind::Loop(_)
                 | ExprKind::While { .. }
-                | ExprKind::Break
-                | ExprKind::Continue
+                | ExprKind::Break(_)
+                | ExprKind::Continue(_)
                 | ExprKind::Trap
                 | ExprKind::Return(_)
                 | ExprKind::Assign { .. }

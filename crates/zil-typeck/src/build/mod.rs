@@ -9,7 +9,7 @@
 //! exhaustive tag switches send the remaining edge to `Unreachable`; the
 //! kernel proves that edge infeasible.
 
-use crate::infer::{POINTER_BITS, compute_suspend_flags, resolve_closure_for_suspend};
+use crate::infer::{POINTER_BITS, resolve_closure_for_suspend};
 use crate::items::{FnRoleSpec, Items};
 use crate::literal;
 use crate::thir::*;
@@ -251,7 +251,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
         let (fn_susp, cl_susp) = if thir.is_empty() {
             (Vec::new(), Vec::new())
         } else {
-            compute_suspend_flags(items, types, thir)
+            crate::infer::compute_may_suspend_for_cancel_with_seeds(items, types, thir, &[])
         };
         Mono {
             items,
@@ -303,7 +303,12 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
         let (fn_susp, cl_susp) = if thir.is_empty() {
             (Vec::new(), Vec::new())
         } else {
-            crate::infer::compute_suspend_flags_with_seeds(items, types, thir, seeded_fn_susp)
+            crate::infer::compute_may_suspend_for_cancel_with_seeds(
+                items,
+                types,
+                thir,
+                seeded_fn_susp,
+            )
         };
         Mono {
             items,
@@ -781,6 +786,232 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                     .functions
                     .push(build_fn_source_map(fn_id, decl_span, &cbody, ceval_rels));
                 self.module.functions[fn_id.index()].body = cbody;
+            }
+        }
+        self.prune_non_suspending_cancel_edges();
+    }
+
+    /// Strips conservative `Terminator::Call { cancel: Some(...) }` edges whose
+    /// concrete monomorphized callee cannot actually suspend, then compacts any
+    /// unreachable cancel blocks and remaps `source_map` block coordinates.
+    fn prune_non_suspending_cancel_edges(&mut self) {
+        fn is_susp_intrinsic(op: IntrinsicOp) -> bool {
+            matches!(
+                op,
+                IntrinsicOp::YieldNow
+                    | IntrinsicOp::TaskScopeWait
+                    | IntrinsicOp::TaskScopeCancelWait
+                    | IntrinsicOp::TaskWait
+                    | IntrinsicOp::TaskCancel
+                    | IntrinsicOp::SelectRace
+                    | IntrinsicOp::AsyncBlocking
+                    | IntrinsicOp::AsyncSleepUntil
+                    | IntrinsicOp::AsyncWaitI32
+                    | IntrinsicOp::AsyncWaitI64
+                    | IntrinsicOp::AsyncWaitTaskScope
+                    | IntrinsicOp::AsyncIoWait
+            )
+        }
+        fn resolve_cl_fn(
+            module: &Module,
+            body: &Body,
+            place: &Place,
+            cl_to_fn: &HashMap<ClosureId, FnId>,
+        ) -> Option<FnId> {
+            let cx = body.cx(&module.tys);
+            let mut ty = zil_ir::body::type_place(place, &cx).ok()?.ty();
+            for _ in 0..4 {
+                if let Some(TyKind::Ref { pointee, .. }) = module.tys.get(ty) {
+                    ty = *pointee;
+                } else if let Some(TyKind::Closure { def, .. }) = module.tys.get(ty) {
+                    return cl_to_fn.get(def).copied();
+                } else {
+                    return None;
+                }
+            }
+            None
+        }
+        let n = self.module.functions.len();
+        let mut cl_to_fn: HashMap<ClosureId, FnId> = HashMap::new();
+        for (i, func) in self.module.functions.iter().enumerate() {
+            if let Some(cid) = func.body.closure {
+                cl_to_fn.insert(cid, FnId::from_index(i));
+            }
+        }
+        let mut susp = vec![false; n];
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (fi, func) in self.module.functions.iter().enumerate() {
+                if susp[fi] {
+                    continue;
+                }
+                let found = func.body.blocks.iter().any(|b| {
+                    if let Terminator::Call { callee, .. } = &b.terminator {
+                        match callee {
+                            Callee::Intrinsic(op) => is_susp_intrinsic(*op),
+                            Callee::Direct(t) => t.index() < n && susp[t.index()],
+                            Callee::Closure { closure, .. } => {
+                                resolve_cl_fn(&self.module, &func.body, closure, &cl_to_fn)
+                                    .is_some_and(|cfn| susp[cfn.index()])
+                            }
+                            Callee::Indirect(_) | Callee::DynSlot { .. } | Callee::Foreign(_) => {
+                                false
+                            }
+                        }
+                    } else {
+                        false
+                    }
+                });
+                if found {
+                    susp[fi] = true;
+                    changed = true;
+                }
+            }
+        }
+
+        let mut sm_by_fn: HashMap<FnId, usize> = HashMap::new();
+        for (idx, sm) in self.source_map.functions.iter().enumerate() {
+            sm_by_fn.insert(sm.function, idx);
+        }
+
+        for fi in 0..n {
+            if self.module.functions[fi].body.blocks.is_empty() {
+                continue;
+            }
+            // Collect calls whose cancel edge can be stripped without borrowing `self.module` mutably.
+            let mut strip_blocks: Vec<usize> = Vec::new();
+            {
+                let func = &self.module.functions[fi];
+                for (bi, blk) in func.body.blocks.iter().enumerate() {
+                    if let Terminator::Call {
+                        callee,
+                        cancel: Some(_),
+                        ..
+                    } = &blk.terminator
+                    {
+                        let callee_susp = match callee {
+                            Callee::Intrinsic(op) => is_susp_intrinsic(*op),
+                            Callee::Direct(t) => t.index() < n && susp[t.index()],
+                            Callee::Closure { closure, .. } => {
+                                resolve_cl_fn(&self.module, &func.body, closure, &cl_to_fn)
+                                    .is_some_and(|cfn| susp[cfn.index()])
+                            }
+                            Callee::Indirect(_) | Callee::DynSlot { .. } | Callee::Foreign(_) => {
+                                false
+                            }
+                        };
+                        if !callee_susp {
+                            strip_blocks.push(bi);
+                        }
+                    }
+                }
+            }
+            if strip_blocks.is_empty() {
+                continue;
+            }
+            let body = &mut self.module.functions[fi].body;
+            for bi in strip_blocks {
+                if let Terminator::Call { cancel, .. } = &mut body.blocks[bi].terminator {
+                    *cancel = None;
+                }
+            }
+            // Compact unreachable blocks created by stripping dead cancel edges.
+            let bcount = body.blocks.len();
+            let mut reachable = vec![false; bcount];
+            let mut work = VecDeque::new();
+            reachable[0] = true;
+            work.push_back(0usize);
+            while let Some(cur) = work.pop_front() {
+                let mut push_bb = |bb: BlockId| {
+                    let i = bb.index();
+                    if i < bcount && !reachable[i] {
+                        reachable[i] = true;
+                        work.push_back(i);
+                    }
+                };
+                match &body.blocks[cur].terminator {
+                    Terminator::Goto { target: t } => push_bb(*t),
+                    Terminator::Switch {
+                        arms, otherwise, ..
+                    } => {
+                        for (_, t) in arms {
+                            push_bb(*t);
+                        }
+                        push_bb(*otherwise);
+                    }
+                    Terminator::Call { target, cancel, .. } => {
+                        push_bb(*target);
+                        if let Some(c) = cancel {
+                            push_bb(*c);
+                        }
+                    }
+                    Terminator::Assert { target, .. } => push_bb(*target),
+                    Terminator::Return { .. } | Terminator::Trap(_) | Terminator::Unreachable => {}
+                }
+            }
+            if reachable.iter().all(|&r| r) {
+                continue;
+            }
+            let mut remap: Vec<Option<BlockId>> = vec![None; bcount];
+            let mut new_blocks = Vec::with_capacity(bcount);
+            for (old_idx, blk) in body.blocks.drain(..).enumerate() {
+                if reachable[old_idx] {
+                    let new_id = BlockId(new_blocks.len() as u32);
+                    remap[old_idx] = Some(new_id);
+                    new_blocks.push(blk);
+                }
+            }
+            let map_bb = |bb: &mut BlockId| {
+                if let Some(new_id) = remap.get(bb.index()).copied().flatten() {
+                    *bb = new_id;
+                }
+            };
+            for blk in &mut new_blocks {
+                match &mut blk.terminator {
+                    Terminator::Goto { target: t } => map_bb(t),
+                    Terminator::Switch {
+                        arms, otherwise, ..
+                    } => {
+                        for (_, t) in arms {
+                            map_bb(t);
+                        }
+                        map_bb(otherwise);
+                    }
+                    Terminator::Call { target, cancel, .. } => {
+                        map_bb(target);
+                        if let Some(c) = cancel {
+                            map_bb(c);
+                        }
+                    }
+                    Terminator::Assert { target, .. } => map_bb(target),
+                    Terminator::Return { .. } | Terminator::Trap(_) | Terminator::Unreachable => {}
+                }
+            }
+            body.blocks = new_blocks;
+            if let Some(&sm_idx) = sm_by_fn.get(&FnId::from_index(fi)) {
+                let sm = &mut self.source_map.functions[sm_idx];
+                sm.spans.retain_mut(|(loc, _)| {
+                    if let Some(new_id) = remap.get(loc.block.index()).copied().flatten() {
+                        loc.block = new_id;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                sm.relations.retain_mut(|rel| match rel {
+                    SourceRelation::Binding { .. } => true,
+                    SourceRelation::FieldSelect { at, .. }
+                    | SourceRelation::Evaluation { at, .. }
+                    | SourceRelation::ResourceOp { at, .. } => {
+                        if let Some(new_id) = remap.get(at.block.index()).copied().flatten() {
+                            at.block = new_id;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                });
             }
         }
     }

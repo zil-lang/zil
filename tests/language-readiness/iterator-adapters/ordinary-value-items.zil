@@ -6,13 +6,13 @@ struct Item{mark:Mark;value:i32}
 struct Generate{mark:Mark;sent:bool}
 impl iter.Iterator for Generate{
  type Item:=iter.Drain<Item>;
- fn next(self:Self~)->iter.Drain<Item>!void{
-  if self.sent{return ()}
+ fn next(self:Self~)->Option<iter.Drain<Item>>{
+  if self.sent{return Option::<iter.Drain<Item>>.None()}
   self.sent=true
   var values:Vec<Item>=Vec.new()
-  if !values.reserve(1){return ()}
+  if !values.reserve(1){return Option::<iter.Drain<Item>>.None()}
   values.push(Item{mark:Mark{code:65},value:42})
-  return iter.drain(values)
+  return Option::<iter.Drain<Item>>.Some(iter.drain(values))
  }
 }
 struct Keep{mark:Mark}
@@ -25,7 +25,7 @@ fn main()->i32{
  var total:i32=0
  var take=(value:iter.Drain<Item>)=>{
   var current=value
-  match current.next(){.ok(item)=>{total+=item.value},.err(_)=>{}}
+  match current.next(){Option.Some(item)=>{total+=item.value},Option.None()=>{}}
  }
  iter.for_each_owned(cursor~,take~)
  return total-42

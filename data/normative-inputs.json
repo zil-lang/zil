@@ -3,7 +3,7 @@
   "manifest": "spec/authority-manifest.json",
   "algorithm": "sha256 of sorted path + NUL + sha256 + LF entries",
   "tier_hashes": {
-    "language_spec": "32385500881dec4a5b3569590850998ccd35ccf9c641e158e9a6cfb07bd577e9",
+    "language_spec": "7a2f1d3a2fc4afb1857e53b1c48387e1885af6a35830943c071d5d244287b775",
     "compiler_contracts": "ea20bca9053d2e64e2bb4942cb3fd9b7da496c1d1ce37e1da41f51891bd20716",
     "validation_contracts": "854f3e77804d0dc997ab166dc6e904d55e9ba1a79320a93267c3492955e713d2"
   },
@@ -32,8 +32,8 @@
     "spec/shared-dyn-dispatch.md": "e4e20c9c33dd3382cf124196722c9bf123fab4be33ac256991aafcad00bb3ebd",
     "spec/source-lowering.md": "47ad79613b3d920696f03343e4539065f26cff908b1e1ba395c9ce898bbe8336",
     "spec/syntax.md": "b49dda4bfd5106e8e1b22cfbe0ae24780303eb7c626b9d5d37eb80f8f90d2239",
-    "spec/trait-method-lending.md": "61fc21bd4afff49433065baa171466a11f5dba093f58881f0786f6b52d02e639",
+    "spec/trait-method-lending.md": "f77cbd22c95a6abc3d22b93aa9b94214941afda8cffbdd3a8dded7aba9e68e55",
     "validation/product-gates.json": "e9829d6efca138bfdb17152b252047929b72c64fa2e26186217dea1f00d33311"
   },
-  "normative_hash": "e7cc7fa3bb77723807adfca78678718a71fcb4e1f05f936b9fea5bf149fd731a"
+  "normative_hash": "2c7b56b506c45b06616f95ecba30c86f6e781651a3518d0cea626b119978732b"
 }

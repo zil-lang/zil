@@ -102,6 +102,18 @@ pub struct EffectiveAdtSig {
     pub drop_contracts: Vec<EffectiveScopePerm>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EffectiveSuspendCondition {
+    /// Function invokes generic callable parameter at `param_index`.
+    CallableParam { param_index: usize },
+    /// Function invokes a non-`with sync` trait method on generic type parameter `type_param`.
+    TraitMethod {
+        type_param: usize,
+        trait_name: String,
+        method: String,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EffectiveFnSig {
     pub name: String,
@@ -113,6 +125,8 @@ pub struct EffectiveFnSig {
     pub scope_contracts: Vec<EffectiveScopePerm>,
     pub callback_bounds: Vec<EffectiveCallbackBound>,
     pub may_suspend: bool,
+    /// Conditional suspension dependencies on generic parameters (`spec/async.md §3.2`).
+    pub suspend_conditions: Vec<EffectiveSuspendCondition>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -156,6 +170,10 @@ pub enum EffectiveSigBreak {
     },
     GainedMaySuspend {
         item: String,
+    },
+    GainedSuspendCondition {
+        item: String,
+        condition: EffectiveSuspendCondition,
     },
     SignatureMismatch {
         item: String,
@@ -257,6 +275,25 @@ impl EffectiveModuleSignature {
                 }
             }
             h.update(&[u8::from(func.may_suspend)]);
+            h.update(&(func.suspend_conditions.len() as u64).to_le_bytes());
+            for cond in &func.suspend_conditions {
+                match cond {
+                    EffectiveSuspendCondition::CallableParam { param_index } => {
+                        h.update(&[0]);
+                        h.update(&(*param_index as u64).to_le_bytes());
+                    }
+                    EffectiveSuspendCondition::TraitMethod {
+                        type_param,
+                        trait_name,
+                        method,
+                    } => {
+                        h.update(&[1]);
+                        h.update(&(*type_param as u64).to_le_bytes());
+                        hash_str(&mut h, trait_name);
+                        hash_str(&mut h, method);
+                    }
+                }
+            }
         }
         h.digest()
     }
@@ -513,6 +550,7 @@ pub fn extract_effective_signature(
 
         let callback_bounds = extract_callback_bounds(ast_fn, &fdecl.region_params);
         let may_suspend = susp.may_suspend(ast_fn);
+        let suspend_conditions = extract_suspend_conditions(ast_fn, fdecl, &collected, &types);
 
         functions.insert(
             short_name.clone(),
@@ -526,6 +564,7 @@ pub fn extract_effective_signature(
                 scope_contracts,
                 callback_bounds,
                 may_suspend,
+                suspend_conditions,
             },
         );
     }
@@ -660,6 +699,16 @@ pub fn check_effective_sig_compat(
         }
         if !old_fn.may_suspend && new_fn.may_suspend {
             breaks.push(EffectiveSigBreak::GainedMaySuspend { item: name.clone() });
+        }
+        if !old_fn.may_suspend {
+            for cond in &new_fn.suspend_conditions {
+                if !old_fn.suspend_conditions.contains(cond) {
+                    breaks.push(EffectiveSigBreak::GainedSuspendCondition {
+                        item: name.clone(),
+                        condition: cond.clone(),
+                    });
+                }
+            }
         }
         // Receiver contract compatibility: new must not demand more permissions than old.
         match (&old_fn.receiver_contract, &new_fn.receiver_contract) {
@@ -952,6 +1001,333 @@ fn extract_callback_bounds(
         }
     }
     out
+}
+
+fn extract_suspend_conditions(
+    ast_fn: &ast::Function,
+    fdecl: &items::FnDecl<'_>,
+    items: &Items<'_>,
+    types: &Types,
+) -> Vec<EffectiveSuspendCondition> {
+    use std::collections::HashMap;
+
+    let mut callable_names: HashMap<String, usize> = HashMap::new();
+    let mut trait_var_params: HashMap<String, usize> = HashMap::new();
+    for (pidx, p) in fdecl.params.iter().enumerate() {
+        let mut t = types.shallow(p.ty);
+        while let TyData::Ref { pointee, .. } = *types.data(t) {
+            t = types.shallow(pointee);
+        }
+        if let TyData::Param(tp) = *types.data(t)
+            && let Some(g) = fdecl.generics.get(tp as usize)
+        {
+            if g.callable.is_some() {
+                callable_names.insert(p.name.clone(), pidx);
+            }
+            if !g.traits.is_empty() {
+                trait_var_params.insert(p.name.clone(), tp as usize);
+            }
+        }
+    }
+    if callable_names.is_empty() && trait_var_params.is_empty() {
+        return Vec::new();
+    }
+
+    struct Walker<'a> {
+        fdecl: &'a items::FnDecl<'a>,
+        items: &'a Items<'a>,
+        callable_names: HashMap<String, usize>,
+        trait_var_params: HashMap<String, usize>,
+        out: Vec<EffectiveSuspendCondition>,
+    }
+
+    impl<'a> Walker<'a> {
+        fn record_trait_method(&mut self, var_name: &str, method: &str) {
+            let Some(&tp) = self.trait_var_params.get(var_name) else {
+                return;
+            };
+            let Some(g) = self.fdecl.generics.get(tp) else {
+                return;
+            };
+            for bound in &g.traits {
+                let tr = self.items.trait_decl(bound.trait_ref);
+                if let Some(m) = tr.methods.iter().find(|m| m.name == method)
+                    && !m.sync_only
+                {
+                    self.out.push(EffectiveSuspendCondition::TraitMethod {
+                        type_param: tp,
+                        trait_name: tr.name.clone(),
+                        method: method.to_string(),
+                    });
+                }
+            }
+        }
+
+        fn base_ident(e: &ast::Expr) -> Option<&str> {
+            if let ast::ExprKind::Name(n) = &e.kind {
+                Some(n.as_str())
+            } else if let ast::ExprKind::Group(inner)
+            | ast::ExprKind::Borrow { expr: inner, .. }
+            | ast::ExprKind::Deref { expr: inner } = &e.kind
+            {
+                Self::base_ident(inner)
+            } else {
+                None
+            }
+        }
+
+        fn walk_block(&mut self, b: &ast::Block) {
+            for s in &b.statements {
+                self.walk_stmt(s);
+            }
+        }
+
+        fn walk_cond(&mut self, c: &ast::Condition) {
+            match c {
+                ast::Condition::Expression(e) => self.walk_expr(e),
+                ast::Condition::Let { value, .. } => self.walk_expr(value),
+            }
+        }
+
+        fn walk_arrow(&mut self, a: &ast::ArrowBody) {
+            match a {
+                ast::ArrowBody::Expression(e) => self.walk_expr(e),
+                ast::ArrowBody::Block(b) => self.walk_block(b),
+            }
+        }
+
+        fn walk_stmt(&mut self, s: &ast::Stmt) {
+            match &s.kind {
+                ast::StmtKind::Binding { pattern, value, .. } => {
+                    self.walk_expr(value);
+                    if let ast::PatternKind::Name(dst) = &pattern.kind
+                        && let Some(src) = Self::base_ident(value)
+                    {
+                        if let Some(&pidx) = self.callable_names.get(src) {
+                            self.callable_names.insert(dst.clone(), pidx);
+                        }
+                        if let Some(&tp) = self.trait_var_params.get(src) {
+                            self.trait_var_params.insert(dst.clone(), tp);
+                        }
+                    }
+                }
+                ast::StmtKind::Yield(e) | ast::StmtKind::Expression(e) => self.walk_expr(e),
+                ast::StmtKind::Return(opt) => {
+                    if let Some(e) = opt {
+                        self.walk_expr(e);
+                    }
+                }
+                ast::StmtKind::Break(_) | ast::StmtKind::Continue(_) | ast::StmtKind::Meta(_) => {}
+                ast::StmtKind::Defer(b)
+                | ast::StmtKind::Unsafe(b)
+                | ast::StmtKind::Loop { body: b, .. } => self.walk_block(b),
+                ast::StmtKind::If {
+                    condition,
+                    then_body,
+                    else_body,
+                } => {
+                    self.walk_cond(condition);
+                    self.walk_block(then_body);
+                    if let Some(eb) = else_body {
+                        match eb {
+                            ast::ElseBranch::Block(b) => self.walk_block(b),
+                            ast::ElseBranch::If(st) => self.walk_stmt(st),
+                        }
+                    }
+                }
+                ast::StmtKind::While {
+                    condition, body, ..
+                } => {
+                    self.walk_cond(condition);
+                    self.walk_block(body);
+                }
+                ast::StmtKind::For { iterable, body, .. } => {
+                    if let Some(src) = Self::base_ident(iterable) {
+                        self.record_trait_method(src, "next");
+                    }
+                    self.walk_expr(iterable);
+                    self.walk_block(body);
+                }
+                ast::StmtKind::Match { value, arms } => {
+                    self.walk_expr(value);
+                    for a in arms {
+                        if let Some(g) = &a.guard {
+                            self.walk_expr(g);
+                        }
+                        self.walk_arrow(&a.body);
+                    }
+                }
+                ast::StmtKind::Assign { target, value, .. }
+                | ast::StmtKind::CoalesceAssign { target, value }
+                | ast::StmtKind::XorAssign { target, value } => {
+                    self.walk_expr(target);
+                    self.walk_expr(value);
+                }
+            }
+        }
+
+        fn walk_expr(&mut self, e: &ast::Expr) {
+            match &e.kind {
+                // Lazy closure creation does not invoke parameters during enclosing call.
+                ast::ExprKind::Closure { .. } => {}
+                ast::ExprKind::Call { callee, arguments } => {
+                    if let ast::ExprKind::Name(n) = &callee.kind {
+                        if let Some(&pidx) = self.callable_names.get(n) {
+                            self.out.push(EffectiveSuspendCondition::CallableParam {
+                                param_index: pidx,
+                            });
+                        }
+                    } else if let ast::ExprKind::Member {
+                        object,
+                        member: ast::MemberName::Name(m),
+                    } = &callee.kind
+                        && let Some(src) = Self::base_ident(object)
+                    {
+                        self.record_trait_method(src, m);
+                    }
+                    self.walk_expr(callee);
+                    for a in arguments {
+                        self.walk_expr(&a.value);
+                    }
+                }
+                ast::ExprKind::Group(x)
+                | ast::ExprKind::Ascribed { value: x, .. }
+                | ast::ExprKind::Not { expr: x }
+                | ast::ExprKind::Neg { expr: x }
+                | ast::ExprKind::Borrow { expr: x, .. }
+                | ast::ExprKind::Deref { expr: x }
+                | ast::ExprKind::Place { expr: x, .. }
+                | ast::ExprKind::AddrOf { expr: x, .. }
+                | ast::ExprKind::Propagate { expr: x }
+                | ast::ExprKind::TypeApply { callee: x, .. }
+                | ast::ExprKind::Member { object: x, .. }
+                | ast::ExprKind::MetaEval(x)
+                | ast::ExprKind::MetaSplice(x) => self.walk_expr(x),
+                ast::ExprKind::Binary { left, right, .. }
+                | ast::ExprKind::Xor { left, right }
+                | ast::ExprKind::Coalesce {
+                    expr: left,
+                    else_expr: right,
+                }
+                | ast::ExprKind::Pipeline {
+                    input: left,
+                    target: right,
+                }
+                | ast::ExprKind::Index {
+                    object: left,
+                    index: right,
+                } => {
+                    self.walk_expr(left);
+                    self.walk_expr(right);
+                }
+                ast::ExprKind::Slice { object, start, end } => {
+                    self.walk_expr(object);
+                    if let Some(s) = start {
+                        self.walk_expr(s);
+                    }
+                    if let Some(en) = end {
+                        self.walk_expr(en);
+                    }
+                }
+                ast::ExprKind::OptionalChain { expr, postfix } => {
+                    self.walk_expr(expr);
+                    for st in postfix {
+                        match st {
+                            ast::ChainStep::Call { arguments, .. } => {
+                                for a in arguments {
+                                    self.walk_expr(&a.value);
+                                }
+                            }
+                            ast::ChainStep::Index { index, .. } => self.walk_expr(index),
+                            ast::ChainStep::Slice { start, end, .. } => {
+                                if let Some(s) = start {
+                                    self.walk_expr(s);
+                                }
+                                if let Some(en) = end {
+                                    self.walk_expr(en);
+                                }
+                            }
+                            ast::ChainStep::Member { .. }
+                            | ast::ChainStep::TypeApply { .. }
+                            | ast::ChainStep::Propagate { .. }
+                            | ast::ChainStep::Deref { .. }
+                            | ast::ChainStep::Borrow { .. }
+                            | ast::ChainStep::AddrOf { .. }
+                            | ast::ChainStep::Place { .. } => {}
+                        }
+                    }
+                }
+                ast::ExprKind::If {
+                    condition,
+                    then_value,
+                    else_value,
+                } => {
+                    self.walk_expr(condition);
+                    self.walk_expr(then_value);
+                    self.walk_expr(else_value);
+                }
+                ast::ExprKind::Select { arms } => {
+                    for a in arms {
+                        self.walk_expr(&a.candidate);
+                        self.walk_arrow(&a.handler);
+                    }
+                }
+                ast::ExprKind::Go { .. } => {}
+                ast::ExprKind::Tuple(xs) | ast::ExprKind::Array(xs) => {
+                    for x in xs {
+                        self.walk_expr(x);
+                    }
+                }
+                ast::ExprKind::Record {
+                    ty, base, fields, ..
+                } => {
+                    if let Some(t) = ty {
+                        self.walk_expr(t);
+                    }
+                    if let Some(b) = base {
+                        self.walk_expr(b);
+                    }
+                    for f in fields {
+                        if let Some(v) = &f.value {
+                            self.walk_expr(v);
+                        }
+                    }
+                }
+                ast::ExprKind::Merge { body: block, .. }
+                | ast::ExprKind::SyncBlock { block }
+                | ast::ExprKind::Block { block, .. }
+                | ast::ExprKind::MetaBlock(block) => self.walk_block(block),
+                ast::ExprKind::Return(opt) => {
+                    if let Some(x) = opt {
+                        self.walk_expr(x);
+                    }
+                }
+                ast::ExprKind::Literal(_)
+                | ast::ExprKind::Name(_)
+                | ast::ExprKind::ReceiverMember(_)
+                | ast::ExprKind::Break(_)
+                | ast::ExprKind::Continue(_)
+                | ast::ExprKind::Quote { .. }
+                | ast::ExprKind::SyntaxExt { .. } => {}
+            }
+        }
+    }
+
+    let mut w = Walker {
+        fdecl,
+        items,
+        callable_names,
+        trait_var_params,
+        out: Vec::new(),
+    };
+    match &ast_fn.body {
+        ast::FunctionBody::Block(b) => w.walk_block(b),
+        ast::FunctionBody::Expression(e) => w.walk_expr(e),
+        ast::FunctionBody::Declaration => {}
+    }
+    w.out.sort();
+    w.out.dedup();
+    w.out
 }
 
 fn find_fn_type_with_contract(ty: &ast::TypeRef) -> Option<&ast::Contract> {

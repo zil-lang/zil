@@ -8,6 +8,7 @@
 // deterministically unregisters (`async_io_close`), closes (`closesocket`),
 // and releases Winsock (`WSACleanup`) on `close()`, `Drop`, or cancellation.
 import std.io
+import std.buffered_io
 
 struct SockAddrIn {
     sin_family: u16;
@@ -754,3 +755,65 @@ impl UdpSocket {
         return ()
     }
 }
+
+// Non-blocking buffered reader over `TcpStream` implementing
+// `std.buffered_io.BufSource`. `fill` parks on the Winsock2 reactor when no
+// buffered bytes remain; `consume` commits progress synchronously without I/O.
+pub struct NetBufReader {
+    stream: TcpStream;
+    block: [u8; 256];
+    begin: i64;
+    end: i64;
+    eof: bool
+}
+
+pub fn buf_reader(stream: TcpStream) -> NetBufReader {
+    return NetBufReader {
+        stream: stream,
+        block: empty_chunk(),
+        begin: 0,
+        end: 0,
+        eof: false,
+    }
+}
+
+impl NetBufReader {
+    pub fn buffered(self: NetBufReader^) -> i64 with sync {
+        return self.end - self.begin
+    }
+
+    pub fn into_inner(self: NetBufReader) -> TcpStream with sync {
+        return self.stream
+    }
+}
+
+impl buffered_io.BufSource for NetBufReader {
+    fn fill<@a>(self: Self~a) -> [u8]^a!io.Error {
+        if self.begin == self.end {
+            if self.eof {
+                return self.block[0..0]^
+            }
+            let count = read_sock(self.stream.sock, self.block[0..256]~)!
+            self.begin = 0
+            self.end = count
+            if count == 0 {
+                self.eof = true
+                return self.block[0..0]^
+            }
+        }
+        return self.block[self.begin..self.end]^
+    }
+
+    fn consume(self: Self~, n: i64) with sync {
+        var step = n
+        if step < 0 {
+            step = 0
+        }
+        let avail = self.end - self.begin
+        if step > avail {
+            step = avail
+        }
+        self.begin += step
+    }
+}
+

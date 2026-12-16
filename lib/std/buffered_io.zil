@@ -69,3 +69,238 @@ pub fn finish(value: Writer) -> Finished!Writer {
     var owned = value
     match flush(owned~) { .err(_) => { return owned }, .ok(_) => { return Finished { file: owned.file } } }
 }
+
+// Unified buffered reading protocol shared across memory, file, and colorless
+// suspending network sources. `fill` borrows buffered bytes tied to `self~a`;
+// an empty slice signals EOF. `consume` commits progress synchronously without
+// performing I/O.
+pub trait BufSource {
+    fn fill<@a>(self: Self~a) -> [u8]^a!io.Error;
+    fn consume(self: Self~, n: i64) with sync;
+}
+
+impl BufSource for Reader {
+    fn fill<@a>(self: Self~a) -> [u8]^a!io.Error {
+        if self.begin == self.end {
+            if self.eof {
+                return self.block[0..0]^
+            }
+            let result = io.read_chunk(self.file^, self.block~)!
+            self.begin = 0
+            self.end = result.count
+            self.eof = result.eof
+            if result.eof {
+                return self.block[0..0]^
+            }
+        }
+        return self.block[self.begin..self.end]^
+    }
+
+    fn consume(self: Self~, n: i64) with sync {
+        var step = n
+        if step < 0 {
+            step = 0
+        }
+        let avail = self.end - self.begin
+        if step > avail {
+            step = avail
+        }
+        self.begin += step
+    }
+}
+
+// Zero-copy purely synchronous memory buffered source. Setting `max_chunk > 0`
+// bounds each `fill` window to exercise short-read chunking through the same
+// generic consumer as network or file sources.
+pub struct MemoryBufReader<@m> {
+    data: [u8]^m;
+    pos: i64;
+    max_chunk: i64
+}
+
+pub fn memory_reader<@m>(data: [u8]^m) -> MemoryBufReader<@m> with sync {
+    return MemoryBufReader::<@m> { data: data, pos: 0, max_chunk: 0 }
+}
+
+pub fn memory_reader_chunked<@m>(data: [u8]^m, max_chunk: i64) -> MemoryBufReader<@m> with sync {
+    return MemoryBufReader::<@m> { data: data, pos: 0, max_chunk: max_chunk }
+}
+
+pub fn memory_remaining<@m>(value: MemoryBufReader<@m>^) -> i64 with sync {
+    return value.data.len() - value.pos
+}
+
+impl<@m> BufSource for MemoryBufReader<@m> {
+    fn fill<@a>(self: Self~a) -> [u8]^a!io.Error {
+        let total = self.data.len()
+        if self.pos >= total {
+            return self.data[total..total]^
+        }
+        var end = total
+        if self.max_chunk > 0 && self.pos + self.max_chunk < end {
+            end = self.pos + self.max_chunk
+        }
+        return self.data[self.pos..end]^
+    }
+
+    fn consume(self: Self~, n: i64) with sync {
+        var step = n
+        if step < 0 {
+            step = 0
+        }
+        let avail = self.data.len() - self.pos
+        if step > avail {
+            step = avail
+        }
+        self.pos += step
+    }
+}
+
+// Streams chunks from any `BufSource` into a borrowing callback. Progress is
+// committed only after each callback step returns; returning `false` stops
+// immediately after committing that chunk.
+pub fn for_each_chunk<S: BufSource, F: for<@a> FnMut([u8]^a) -> bool>(
+    source: S~,
+    callback: F~,
+) -> i64!io.Error {
+    var total: i64 = 0
+    loop {
+        let chunk = source.fill()!
+        let n = chunk.len()
+        if n == 0 {
+            break
+        }
+        let keep_going = callback(chunk)
+        source.consume(n)
+        total += n
+        if !keep_going {
+            break
+        }
+    }
+    return total
+}
+
+// Reads bytes up to and including `delim` (or EOF) from any `BufSource`,
+// committing only the consumed prefix so trailing buffered bytes remain unread.
+pub fn read_until_byte<S: BufSource>(
+    source: S~,
+    delim: u8,
+    byte_limit: i64,
+) -> Vec<u8>!io.Error {
+    if byte_limit < 0 {
+        return io.Error.Capacity
+    }
+    var out: Vec<u8> = Vec.new()
+    loop {
+        let chunk = source.fill()!
+        let n = chunk.len()
+        if n == 0 {
+            break
+        }
+        var take: i64 = 0
+        var found = false
+        var err_kind: i32 = 0
+        while take < n {
+            let b = chunk[take]
+            let length = out.len()
+            if length >= byte_limit {
+                err_kind = 1
+                break
+            }
+            if length >= out.capacity() {
+                var next = out.capacity() * 2
+                if next < 64 {
+                    next = 64
+                }
+                if next > byte_limit {
+                    next = byte_limit
+                }
+                if !out.reserve(next) {
+                    err_kind = 2
+                    break
+                }
+            }
+            match out.try_push(b) {
+                .ok(_) => {},
+                .err(_) => {
+                    err_kind = 2
+                    break
+                }
+            }
+            take += 1
+            if b == delim {
+                found = true
+                break
+            }
+        }
+        source.consume(take)
+        if err_kind == 1 {
+            return io.Error.Capacity
+        }
+        if err_kind == 2 {
+            return io.Error.Allocation
+        }
+        if found {
+            break
+        }
+    }
+    return out
+}
+
+// Drains all remaining bytes from any `BufSource` up to `byte_limit`,
+// committing copied bytes before returning any error.
+pub fn read_all<S: BufSource>(source: S~, byte_limit: i64) -> Vec<u8>!io.Error {
+    if byte_limit < 0 {
+        return io.Error.Capacity
+    }
+    var out: Vec<u8> = Vec.new()
+    loop {
+        let chunk = source.fill()!
+        let n = chunk.len()
+        if n == 0 {
+            break
+        }
+        let length = out.len()
+        if length > byte_limit - n {
+            return io.Error.Capacity
+        }
+        let needed = length + n
+        if needed > out.capacity() {
+            var next = out.capacity()
+            if next < 64 {
+                next = 64
+            }
+            while next < needed {
+                if next > byte_limit / 2 {
+                    next = byte_limit
+                    break
+                }
+                next *= 2
+            }
+            if next > byte_limit {
+                next = byte_limit
+            }
+            if !out.reserve(next) {
+                return io.Error.Allocation
+            }
+        }
+        var at: i64 = 0
+        var alloc_failed = false
+        while at < n {
+            match out.try_push(chunk[at]) {
+                .ok(_) => {},
+                .err(_) => {
+                    alloc_failed = true
+                    break
+                }
+            }
+            at += 1
+        }
+        source.consume(at)
+        if alloc_failed {
+            return io.Error.Allocation
+        }
+    }
+    return out
+}
+

@@ -1379,6 +1379,16 @@ pub(super) fn collect_trait_impl<'a>(
                     &mut state_contracts,
                     diags,
                 );
+                let trait_method_sync = items
+                    .traits
+                    .get(trait_ref.0 as usize)
+                    .and_then(|tr| tr.methods.iter().find(|m| m.name == f.name))
+                    .is_some_and(|m| m.sync_only);
+                if trait_method_sync
+                    && !state_contracts.contains(&zil_ir::body::StateContractClause::SyncOnly)
+                {
+                    state_contracts.push(zil_ir::body::StateContractClause::SyncOnly);
+                }
                 items.fns.push(FnDecl {
                     module: mid,
                     name: format!("{impl_target_label}::{trait_name}::{}", f.name),
@@ -1428,6 +1438,7 @@ pub(super) fn collect_trait_impl<'a>(
         let tm_regions = tm.region_params;
         let tm_params = tm.params;
         let tm_result = tm.result;
+        let tm_sync_only = tm.sync_only;
         let mut subst_vec = trait_args.clone();
         for j in 0..tm_generics.len() {
             subst_vec.push(types.intern(TyData::Param((impl_generics.len() + j) as u32)));
@@ -1477,6 +1488,9 @@ pub(super) fn collect_trait_impl<'a>(
             &mut state_contracts,
             diags,
         );
+        if tm_sync_only && !state_contracts.contains(&zil_ir::body::StateContractClause::SyncOnly) {
+            state_contracts.push(zil_ir::body::StateContractClause::SyncOnly);
+        }
         items.fns.push(FnDecl {
             module: trait_module,
             name: format!("{impl_target_label}::{trait_name}::{mname}"),
