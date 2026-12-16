@@ -2454,6 +2454,7 @@ fn intrinsic_rule(op: zil_ir::body::IntrinsicOp) -> Result<(), &'static str> {
         | I::TaskWait
         | I::TaskCancel
         | I::SelectRace
+        | I::TryJoin
         | I::AsyncIsCancelled
         | I::TaskIsReady
         | I::AsyncBlocking

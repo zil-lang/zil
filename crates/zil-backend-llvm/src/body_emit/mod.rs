@@ -22,6 +22,7 @@ mod place_assign;
 mod runtime;
 mod stackless;
 mod stackless_rt;
+mod stackless_try_join;
 mod tbaa;
 
 pub use runtime::prepare_verified_body_units;
@@ -1395,6 +1396,7 @@ impl CodegenReachability {
                             | IntrinsicOp::TaskWait
                             | IntrinsicOp::TaskCancel
                             | IntrinsicOp::SelectRace
+                            | IntrinsicOp::TryJoin
                             | IntrinsicOp::AsyncIsCancelled
                             | IntrinsicOp::TaskIsReady
                             | IntrinsicOp::AsyncBlocking
@@ -1649,6 +1651,7 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                             | IntrinsicOp::TaskWait
                             | IntrinsicOp::TaskCancel
                             | IntrinsicOp::SelectRace
+                            | IntrinsicOp::TryJoin
                             | IntrinsicOp::AsyncIsCancelled
                             | IntrinsicOp::TaskIsReady
                             | IntrinsicOp::AsyncBlocking

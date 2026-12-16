@@ -411,6 +411,10 @@ pub enum IntrinsicOp {
     /// Synchronously deregister `fd: i64` from the async I/O reactor and bump its generation/epoch
     /// before closing the underlying OS descriptor (non-suspending, `Drop`-safe).
     AsyncIoClose,
+    /// Run two fallible zero-arg closures `fa: () -> A!E` and `fb: () -> B!E` concurrently
+    /// on the current task (`spec/async.md §5.2, §9, §10.1`), keeping an earlier `.ok` alive
+    /// until the sibling finishes and cancelling the sibling to quiescence on first `.err(e)`.
+    TryJoin,
 }
 
 /// Explicit atomic memory ordering (`MemoryOrder`).

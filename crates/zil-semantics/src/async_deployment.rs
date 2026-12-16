@@ -294,7 +294,7 @@ fn compute_reachable(
                             out.push(cfn.index());
                         }
                     }
-                    Callee::Intrinsic(IntrinsicOp::SelectRace) => {
+                    Callee::Intrinsic(IntrinsicOp::SelectRace | IntrinsicOp::TryJoin) => {
                         for arg in args {
                             if let Some(cfn) =
                                 resolve_closure_operand_fn(module, &func.body, arg, closure_to_fn)
@@ -522,6 +522,7 @@ fn compute_local_infallible_spawn_peak(body: &zil_ir::body::Body) -> Option<u32>
                 | IntrinsicOp::YieldNow
                 | IntrinsicOp::TaskScopeNew
                 | IntrinsicOp::SelectRace
+                | IntrinsicOp::TryJoin
                 | IntrinsicOp::AsyncIsCancelled
                 | IntrinsicOp::TaskIsReady
                 | IntrinsicOp::AsyncBlocking
@@ -870,8 +871,8 @@ pub fn verify_async_deployment(
                                 _ => None,
                             };
                         }
-                        Callee::Intrinsic(IntrinsicOp::SelectRace) => {
-                            // `SelectRace` runs arms concurrently in the same task: sum arm frames (`§10.1`).
+                        Callee::Intrinsic(IntrinsicOp::SelectRace | IntrinsicOp::TryJoin) => {
+                            // `SelectRace`/`TryJoin` run arms concurrently in the same task: sum arm frames (`§10.1`).
                             let mut arm_sum = 0u64;
                             let mut arm_peak: Option<u32> = Some(0);
                             for arg in args {

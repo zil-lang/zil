@@ -1424,6 +1424,7 @@ fn encode_intrinsic(w: &mut Writer, op: IntrinsicOp) {
         IntrinsicOp::AsyncWaitTaskScope => w.u8(99),
         IntrinsicOp::AsyncIoWait => w.u8(100),
         IntrinsicOp::AsyncIoClose => w.u8(101),
+        IntrinsicOp::TryJoin => w.u8(102),
     }
 }
 fn encode_memory_order(w: &mut Writer, o: super::inst::MemoryOrder) {
@@ -1542,6 +1543,7 @@ fn decode_intrinsic(r: &mut Reader<'_>) -> Result<IntrinsicOp, WireError> {
         99 => Ok(IntrinsicOp::AsyncWaitTaskScope),
         100 => Ok(IntrinsicOp::AsyncIoWait),
         101 => Ok(IntrinsicOp::AsyncIoClose),
+        102 => Ok(IntrinsicOp::TryJoin),
         t => Err(WireError::InvalidTag("IntrinsicOp", t)),
     }
 }

@@ -1158,6 +1158,7 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
             IntrinsicOp::AsyncWaitTaskScope => self.tag(&[99]),
             IntrinsicOp::AsyncIoWait => self.tag(&[100]),
             IntrinsicOp::AsyncIoClose => self.tag(&[101]),
+            IntrinsicOp::TryJoin => self.tag(&[102]),
         }
     }
 

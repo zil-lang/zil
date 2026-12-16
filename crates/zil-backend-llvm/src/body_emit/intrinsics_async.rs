@@ -719,6 +719,7 @@ run:\n\
             | IntrinsicOp::TaskWait
             | IntrinsicOp::TaskCancel
             | IntrinsicOp::SelectRace
+            | IntrinsicOp::TryJoin
             | IntrinsicOp::AsyncBlocking
             | IntrinsicOp::AsyncSleepUntil
             | IntrinsicOp::AsyncWaitI32

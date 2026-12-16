@@ -953,6 +953,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             "async_wait_task_scope" => IntrinsicOp::AsyncWaitTaskScope,
             "async_io_wait" => IntrinsicOp::AsyncIoWait,
             "async_io_close" => IntrinsicOp::AsyncIoClose,
+            "async_try_join" => IntrinsicOp::TryJoin,
             "c_with_callback" => IntrinsicOp::ScopedCallback,
             _ => return None,
         };
@@ -1262,6 +1263,88 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     kind: ExprKind::Intrinsic {
                         op: IntrinsicOp::AsyncBlocking,
                         args: vec![f_expr],
+                    },
+                    ty: ret_ty,
+                    span,
+                });
+            }
+            IntrinsicOp::TryJoin => {
+                if self.defer_depth > 0 {
+                    self.error(
+                        diag::LOOP_CONTROL,
+                        span,
+                        "cannot suspend with `try_join` inside a `defer` block",
+                    );
+                }
+                let [a_arg, b_arg] = arguments else {
+                    self.error(
+                        diag::CALL_ARITY,
+                        span,
+                        format!(
+                            "`async_try_join` expects 2 arguments, found {}",
+                            arguments.len()
+                        ),
+                    );
+                    return Some(self.err_expr(span));
+                };
+                let a_expr = self.infer(&a_arg.value);
+                let b_expr = self.infer(&b_arg.value);
+                let a_cl_ty = self.types.shallow(a_expr.ty);
+                let b_cl_ty = self.types.shallow(b_expr.ty);
+                let extract_arm_ret = |this: &mut Self, cl_ty: Ty, arg_span: Span| -> Option<Ty> {
+                    if let TyData::Closure { params, result, .. } = this.types.data(cl_ty).clone()
+                        && params.is_empty()
+                    {
+                        Some(result)
+                    } else if let TyData::Param(idx) = this.types.data(cl_ty).clone()
+                        && let Some((_, params, result)) = this
+                            .decl
+                            .generics
+                            .get(idx as usize)
+                            .and_then(|g| g.callable.clone())
+                        && params.is_empty()
+                    {
+                        Some(result)
+                    } else {
+                        this.error(
+                            diag::OPERATOR_TYPE,
+                            arg_span,
+                            "`async_try_join` expects two zero-argument closures `() -> T!E`",
+                        );
+                        None
+                    }
+                };
+                let (Some(a_ret), Some(b_ret)) = (
+                    extract_arm_ret(self, a_cl_ty, a_arg.span),
+                    extract_arm_ret(self, b_cl_ty, b_arg.span),
+                ) else {
+                    return Some(self.err_expr(span));
+                };
+                let ok_a = self.types.fresh(VarKind::General);
+                let ok_b = self.types.fresh(VarKind::General);
+                let err_ty = self.types.fresh(VarKind::General);
+                let exp_a = self.types.intern(TyData::ErrorUnion {
+                    ok: ok_a,
+                    err: err_ty,
+                });
+                let exp_b = self.types.intern(TyData::ErrorUnion {
+                    ok: ok_b,
+                    err: err_ty,
+                });
+                self.unify(a_ret, exp_a, a_arg.span);
+                self.unify(b_ret, exp_b, b_arg.span);
+                let ok_a_res = self.types.shallow(ok_a);
+                let ok_b_res = self.types.shallow(ok_b);
+                let err_res = self.types.shallow(err_ty);
+                let pair_ty = self.types.intern(TyData::Tuple(vec![ok_a_res, ok_b_res]));
+                let ret_ty = self.types.intern(TyData::ErrorUnion {
+                    ok: pair_ty,
+                    err: err_res,
+                });
+                return Some(Expr {
+                    kind: ExprKind::Intrinsic {
+                        op: IntrinsicOp::TryJoin,
+                        args: vec![a_expr, b_expr],
                     },
                     ty: ret_ty,
                     span,

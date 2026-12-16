@@ -720,44 +720,12 @@ pub fn timeout<T, F: FnOnce() -> T>(ms: u64, f: F) -> Option<T> {
     return timeout_ms(ms, f);
 }
 
-// Runs two fallible operations concurrently (`spec/async.md §9`).
+// Runs two fallible operations concurrently on the SAME task (`spec/async.md §5.2, §9, §10.1`).
 // Keeps an earlier success alive until the sibling finishes; on the first observed
 // error, cancels the sibling and waits for its cleanup before returning the error.
+// Spawns no child tasks (`go`) and imposes no `Send` bound on captures.
 pub fn try_join<A, B, E, FA: FnOnce() -> A!E, FB: FnOnce() -> B!E>(fa: FA, fb: FB) -> (A, B)!E {
-    var ta = go { fa() };
-    var tb = go { fb() };
-    loop {
-        let ep = task_scope_epoch(ta^);
-        if ta.is_ready() {
-            match ta.wait() {
-                .ok(a) => {
-                    match tb.wait() {
-                        .ok(b) => { return .ok((a, b)); }
-                        .err(e) => { return .err(e); }
-                    }
-                }
-                .err(e) => {
-                    let _ = tb.cancel();
-                    return .err(e);
-                }
-            }
-        }
-        if tb.is_ready() {
-            match tb.wait() {
-                .ok(b) => {
-                    match ta.wait() {
-                        .ok(a) => { return .ok((a, b)); }
-                        .err(e) => { return .err(e); }
-                    }
-                }
-                .err(e) => {
-                    let _ = ta.cancel();
-                    return .err(e);
-                }
-            }
-        }
-        async_wait_task_scope(ta^, ep);
-    }
+    return async_try_join(fa, fb);
 }
 
 // Non-generic RAII release token for `task.Mutex<T>`.

@@ -93,6 +93,7 @@ pub fn is_stackless_suspend_intrinsic(op: IntrinsicOp) -> bool {
             | IntrinsicOp::TaskWait
             | IntrinsicOp::TaskCancel
             | IntrinsicOp::SelectRace
+            | IntrinsicOp::TryJoin
             | IntrinsicOp::AsyncBlocking
             | IntrinsicOp::AsyncSleepUntil
             | IntrinsicOp::AsyncWaitI32

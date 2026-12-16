@@ -444,6 +444,7 @@ impl Terminator {
                             | IntrinsicOp::TaskWait
                             | IntrinsicOp::TaskCancel
                             | IntrinsicOp::SelectRace
+                            | IntrinsicOp::TryJoin
                             | IntrinsicOp::AsyncBlocking
                             | IntrinsicOp::AsyncSleepUntil
                             | IntrinsicOp::AsyncWaitI32
@@ -2580,6 +2581,58 @@ fn intrinsic_sig(
             }
             Ok((found.to_vec(), dest_ty))
         }
+        IntrinsicOp::TryJoin => {
+            if found.len() != 2 {
+                return Err(bad("async.try_join expects exactly 2 closure arguments"));
+            }
+            let Some(TyKind::ErrorUnion {
+                ok: pair_ty,
+                err: dest_err,
+            }) = tys.get(dest_ty).cloned()
+            else {
+                return Err(bad("async.try_join destination must be (A, B)!E"));
+            };
+            let Some(TyKind::Tuple(elems)) = tys.get(pair_ty).cloned() else {
+                return Err(bad(
+                    "async.try_join destination ok payload must be a 2-tuple (A, B)",
+                ));
+            };
+            if elems.len() != 2 {
+                return Err(bad(
+                    "async.try_join destination ok payload must have exactly 2 elements",
+                ));
+            }
+            for (idx, &arm_ty) in found.iter().enumerate() {
+                let Some(TyKind::Closure { def, args: cargs }) = tys.get(arm_ty) else {
+                    return Err(bad("async.try_join arm must be a zero-argument closure"));
+                };
+                let Some(cdef) = tys.closure(*def) else {
+                    return Err(bad("async.try_join arm closure definition missing"));
+                };
+                if !cdef.params.is_empty() {
+                    return Err(bad("async.try_join arm closure must take no parameters"));
+                }
+                let arm_ret = tys.subst_lookup(cdef.result, *cargs).unwrap_or(cdef.result);
+                let Some(TyKind::ErrorUnion {
+                    ok: arm_ok,
+                    err: arm_err,
+                }) = tys.get(arm_ret).cloned()
+                else {
+                    return Err(bad("async.try_join arm closure must return T!E"));
+                };
+                if !tys.same_erased_region(arm_ok, elems[idx]) {
+                    return Err(bad(
+                        "async.try_join arm ok type does not match destination tuple element",
+                    ));
+                }
+                if !tys.same_erased_region(arm_err, dest_err) {
+                    return Err(bad(
+                        "async.try_join arm error type does not match destination error type",
+                    ));
+                }
+            }
+            Ok((found.to_vec(), dest_ty))
+        }
         IntrinsicOp::AsyncIsCancelled => {
             if !found.is_empty() {
                 return Err(bad("async.is_cancelled takes no arguments"));
@@ -3098,5 +3151,6 @@ pub const fn intrinsic_name(op: IntrinsicOp) -> &'static str {
         IntrinsicOp::AsyncWaitTaskScope => "async.wait_task_scope",
         IntrinsicOp::AsyncIoWait => "async.io_wait",
         IntrinsicOp::AsyncIoClose => "async.io_close",
+        IntrinsicOp::TryJoin => "async.try_join",
     }
 }

@@ -926,7 +926,8 @@ pub(super) fn expr_contains_suspend(e: &Expr) -> bool {
                 | IntrinsicOp::AsyncWaitI32
                 | IntrinsicOp::AsyncWaitI64
                 | IntrinsicOp::AsyncWaitTaskScope
-                | IntrinsicOp::AsyncIoWait,
+                | IntrinsicOp::AsyncIoWait
+                | IntrinsicOp::TryJoin,
             ..
         }
         | ExprKind::TaskScopeNew
@@ -2275,6 +2276,7 @@ pub(super) fn expr_suspends(
                     | IntrinsicOp::AsyncWaitI64
                     | IntrinsicOp::AsyncWaitTaskScope
                     | IntrinsicOp::AsyncIoWait
+                    | IntrinsicOp::TryJoin
             ) || args
                 .iter()
                 .any(|a| expr_suspends(a, items, types, fn_susp, cl_susp))
@@ -2566,6 +2568,7 @@ pub(crate) fn compute_may_suspend_for_cancel_with_seeds(
                         | IntrinsicOp::AsyncWaitI64
                         | IntrinsicOp::AsyncWaitTaskScope
                         | IntrinsicOp::AsyncIoWait
+                        | IntrinsicOp::TryJoin
                 ) || args
                     .iter()
                     .any(|a| expr_may_susp(a, items, types, fn_susp, cl_susp))
@@ -2899,6 +2902,7 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
                         | IntrinsicOp::AsyncWaitI64
                         | IntrinsicOp::AsyncWaitTaskScope
                         | IntrinsicOp::AsyncIoWait
+                        | IntrinsicOp::TryJoin
                 ) {
                     diags.push(diag::error(
                         diag::LOOP_CONTROL,
