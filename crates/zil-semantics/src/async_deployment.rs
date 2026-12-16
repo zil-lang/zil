@@ -311,9 +311,22 @@ fn compute_reachable(
                             out.push(cfn.index());
                         }
                     }
+                    Callee::DynSlot { object, slot } => {
+                        if let Some(dyn_id) =
+                            crate::async_verify::resolve_dyn_id(module, &func.body, object)
+                        {
+                            for dimpl in &module.dyn_impls {
+                                if dimpl.dyn_id == dyn_id
+                                    && let Some(&target_fn) = dimpl.methods.get(*slot as usize)
+                                    && target_fn.index() < n
+                                {
+                                    out.push(target_fn.index());
+                                }
+                            }
+                        }
+                    }
                     Callee::Direct(_)
                     | Callee::Indirect(_)
-                    | Callee::DynSlot { .. }
                     | Callee::Foreign(_)
                     | Callee::Intrinsic(_) => {}
                 }
@@ -704,10 +717,26 @@ pub fn verify_async_deployment(
                                 .push(format!("{}: dynamic task.Group capacity", func.name));
                         }
                     }
-                    Callee::Indirect(_) | Callee::DynSlot { .. } => {
-                        if suspends[fi] {
+                    Callee::DynSlot { object, slot } => {
+                        if crate::async_verify::dyn_slot_suspends(module, &func.body, object, *slot)
+                        {
+                            if policy.no_heap {
+                                return Err(AsyncDeploymentViolation {
+                                    function: fid,
+                                    code: "E-ASYNC-NO-HEAP",
+                                    message: format!(
+                                        "resumable dynamic trait dispatch in `{}` has statically unknown child frame layout and is forbidden under `--no-heap` (`zil_async.md §10.4`)",
+                                        func.name
+                                    ),
+                                });
+                            }
                             unverified_chains
-                                .push(format!("{}: dynamic or indirect call", func.name));
+                                .push(format!("{}: resumable dynamic dispatch", func.name));
+                        }
+                    }
+                    Callee::Indirect(_) => {
+                        if suspends[fi] {
+                            unverified_chains.push(format!("{}: indirect call", func.name));
                         }
                     }
                     Callee::Direct(_)

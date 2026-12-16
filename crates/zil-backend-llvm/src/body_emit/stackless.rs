@@ -22,9 +22,9 @@ use super::*;
 
 const MAX_INLINE_FRAME_DEPTH: usize = 16;
 
-struct BackendPlaceCx<'a> {
-    body: &'a Body,
-    tys: &'a TyTable,
+pub(super) struct BackendPlaceCx<'a> {
+    pub(super) body: &'a Body,
+    pub(super) tys: &'a TyTable,
 }
 
 impl PlaceTypes for BackendPlaceCx<'_> {
@@ -91,9 +91,16 @@ fn fn_uses_wait_node(func: &Function) -> bool {
 pub(super) struct FnInlineFrameLayout {
     pub(super) frame_ty: String,
     pub(super) uses_wait_node: bool,
+    pub(super) dyn_call_slot_field: Option<usize>,
     pub(super) inlineable: bool,
     pub(super) call_child_field: HashMap<usize, (usize, FnId)>,
     pub(super) select_state_field: HashMap<usize, (usize, String, Vec<bool>)>,
+}
+
+impl FnInlineFrameLayout {
+    pub(super) fn needs_deinit(&self) -> bool {
+        self.uses_wait_node || self.dyn_call_slot_field.is_some()
+    }
 }
 
 #[derive(Default)]
@@ -371,6 +378,7 @@ pub(super) fn build_unit_inline_frame_plan(
         let mut call_child_field = HashMap::new();
         let mut callee_to_field: HashMap<usize, usize> = HashMap::new();
         let mut select_state_field = HashMap::new();
+        let mut dyn_call_slot_field: Option<usize> = None;
 
         for (bi, block) in func.body.blocks.iter().enumerate() {
             let Terminator::Call {
@@ -419,10 +427,16 @@ pub(super) fn build_unit_inline_frame_plan(
                         select_state_field.insert(bi, (field_idx, st_ty, arm_inline));
                     }
                 }
-                Callee::Indirect(_)
-                | Callee::DynSlot { .. }
-                | Callee::Foreign(_)
-                | Callee::Intrinsic(_) => {}
+                Callee::DynSlot { object, slot } => {
+                    if dyn_call_slot_field.is_none()
+                        && dyn_slot_suspends(module, &func.body, object, *slot)
+                    {
+                        let idx = frame_fields.len();
+                        frame_fields.push("{ ptr, ptr }".to_string());
+                        dyn_call_slot_field = Some(idx);
+                    }
+                }
+                Callee::Indirect(_) | Callee::Foreign(_) | Callee::Intrinsic(_) => {}
             }
         }
 
@@ -437,6 +451,7 @@ pub(super) fn build_unit_inline_frame_plan(
             FnInlineFrameLayout {
                 frame_ty,
                 uses_wait_node,
+                dyn_call_slot_field,
                 inlineable: inlineable.get(&u).copied().unwrap_or(false),
                 call_child_field,
                 select_state_field,
@@ -523,10 +538,13 @@ pub(super) fn compute_stackless_suspends(
                                 break;
                             }
                         }
-                        Callee::Indirect(_)
-                        | Callee::DynSlot { .. }
-                        | Callee::Foreign(_)
-                        | Callee::Intrinsic(_) => {}
+                        Callee::DynSlot { object, slot } => {
+                            if dyn_slot_suspends(module, &func.body, object, *slot) {
+                                found = true;
+                                break;
+                            }
+                        }
+                        Callee::Indirect(_) | Callee::Foreign(_) | Callee::Intrinsic(_) => {}
                     }
                 }
             }
@@ -589,10 +607,8 @@ fn block_is_stackless_suspend(
                 .and_then(|cfn| stackless_suspends.get(cfn.index()).copied())
                 .unwrap_or(false)
         }
-        Callee::Indirect(_)
-        | Callee::DynSlot { .. }
-        | Callee::Foreign(_)
-        | Callee::Intrinsic(_) => false,
+        Callee::DynSlot { object, slot } => dyn_slot_suspends(module, body, object, *slot),
+        Callee::Indirect(_) | Callee::Foreign(_) | Callee::Intrinsic(_) => false,
     }
 }
 
@@ -682,6 +698,16 @@ pub(super) fn emit_stackless_function(
         );
         out.push_str("  store ptr null, ptr %wn_bk_p\n");
     }
+    if let Some(df) = layout.dyn_call_slot_field {
+        let _ = writeln!(
+            out,
+            "  %dc_p = getelementptr inbounds {frame_ty}, ptr %__frame, i32 0, i32 {df}"
+        );
+        out.push_str("  %dc_pp = getelementptr inbounds { ptr, ptr }, ptr %dc_p, i32 0, i32 0\n");
+        out.push_str("  store ptr null, ptr %dc_pp\n");
+        out.push_str("  %dc_dp = getelementptr inbounds { ptr, ptr }, ptr %dc_p, i32 0, i32 1\n");
+        out.push_str("  store ptr null, ptr %dc_dp\n");
+    }
     for (i, &pt) in func.sig.params.iter().enumerate() {
         let lt = llvm_ty(tys, pt)?;
         if lt != "void" {
@@ -702,16 +728,43 @@ pub(super) fn emit_stackless_function(
         "define internal void @__zil_frame_deinit_{sym}(ptr %__frame) {{"
     );
     out.push_str("entry:\n");
-    if uses_wait_node {
+    if layout.needs_deinit() {
         out.push_str("  %is_null = icmp eq ptr %__frame, null\n");
-        out.push_str("  br i1 %is_null, label %done, label %do_disarm\n");
-        out.push_str("do_disarm:\n");
-        let _ = writeln!(
-            out,
-            "  %wn_p = getelementptr inbounds {frame_ty}, ptr %__frame, i32 0, i32 3"
-        );
-        out.push_str("  call void @__zil_async_node_disarm(ptr %wn_p)\n");
-        out.push_str("  br label %done\n");
+        out.push_str("  br i1 %is_null, label %done, label %do_deinit\n");
+        out.push_str("do_deinit:\n");
+        if uses_wait_node {
+            let _ = writeln!(
+                out,
+                "  %wn_p = getelementptr inbounds {frame_ty}, ptr %__frame, i32 0, i32 3"
+            );
+            out.push_str("  call void @__zil_async_node_disarm(ptr %wn_p)\n");
+        }
+        if let Some(df) = layout.dyn_call_slot_field {
+            let _ = writeln!(
+                out,
+                "  %dc_p = getelementptr inbounds {frame_ty}, ptr %__frame, i32 0, i32 {df}"
+            );
+            out.push_str(
+                "  %dc_dp = getelementptr inbounds { ptr, ptr }, ptr %dc_p, i32 0, i32 1\n",
+            );
+            out.push_str("  %dc_drop = load ptr, ptr %dc_dp\n");
+            let _ = writeln!(
+                out,
+                "  %ch_p = getelementptr inbounds {frame_ty}, ptr %__frame, i32 0, i32 1"
+            );
+            out.push_str("  %ch = load ptr, ptr %ch_p\n");
+            out.push_str("  %has_drop = icmp ne ptr %dc_drop, null\n");
+            out.push_str("  %has_ch = icmp ne ptr %ch, null\n");
+            out.push_str("  %need_dc = and i1 %has_drop, %has_ch\n");
+            out.push_str("  br i1 %need_dc, label %do_dc_drop, label %done\n");
+            out.push_str("do_dc_drop:\n");
+            out.push_str("  call void %dc_drop(ptr %ch)\n");
+            out.push_str("  store ptr null, ptr %ch_p\n");
+            out.push_str("  store ptr null, ptr %dc_dp\n");
+            out.push_str("  br label %done\n");
+        } else {
+            out.push_str("  br label %done\n");
+        }
         out.push_str("done:\n");
     }
     out.push_str("  ret void\n");
@@ -747,7 +800,7 @@ pub(super) fn emit_stackless_function(
     out.push_str("  %is_null = icmp eq ptr %__frame, null\n");
     out.push_str("  br i1 %is_null, label %done, label %do_free\n");
     out.push_str("do_free:\n");
-    if uses_wait_node {
+    if layout.needs_deinit() {
         let _ = writeln!(out, "  call void @__zil_frame_deinit_{sym}(ptr %__frame)");
     }
     let _ = writeln!(out, "  %fsz_p = getelementptr {frame_ty}, ptr null, i32 1");
@@ -987,7 +1040,7 @@ impl<'a> FnEmitter<'a> {
                     let callee_uses_wn = self
                         .inline_frames
                         .layout(callee_fid)
-                        .is_some_and(|cl| cl.uses_wait_node);
+                        .is_some_and(|cl| cl.needs_deinit());
                     Some((l.frame_ty.clone(), field_idx, callee_uses_wn))
                 });
                 if let Some((ref parent_frame_ty, child_field, _)) = inline_child {
@@ -1058,7 +1111,7 @@ impl<'a> FnEmitter<'a> {
                     let callee_uses_wn = self
                         .inline_frames
                         .layout(callee_fid)
-                        .is_some_and(|cl| cl.uses_wait_node);
+                        .is_some_and(|cl| cl.needs_deinit());
                     Some((l.frame_ty.clone(), field_idx, callee_uses_wn))
                 });
                 if let Some((ref parent_frame_ty, child_field, _)) = inline_child {
@@ -1096,6 +1149,183 @@ impl<'a> FnEmitter<'a> {
                         .as_ref()
                         .map(|(ty, f, wn)| (ty.as_str(), *f, *wn)),
                 )?;
+                Ok(true)
+            }
+            Callee::DynSlot { object, slot }
+                if dyn_slot_suspends(self.module, self.body, object, *slot) =>
+            {
+                let dyn_id = resolve_dyn_id(self.module, self.body, object).ok_or_else(|| {
+                    BodyEmitError::new("unable to resolve DynId for resumable DynSlot call")
+                })?;
+                let dyn_def = self
+                    .module
+                    .tys
+                    .get_dyn(dyn_id)
+                    .ok_or_else(|| BodyEmitError::new(format!("missing DynDef {dyn_id:?}")))?;
+                let slot_base = vtable_slot_offset(dyn_def, *slot as usize) as u64;
+                let (parent_frame_ty, dyn_field) = self
+                    .inline_frames
+                    .layout(self.fn_id)
+                    .and_then(|l| Some((l.frame_ty.clone(), l.dyn_call_slot_field?)))
+                    .ok_or_else(|| {
+                        BodyEmitError::new("missing dyn_call_slot_field in stackless frame layout")
+                    })?;
+
+                let (obj_v, obj_lt, _obj_ty) = self.emit_operand(object)?;
+                let fat = if obj_lt == "ptr" {
+                    let f = self.fresh();
+                    let _ = writeln!(self.out, "  {f} = load {{ ptr, ptr }}, ptr {obj_v}");
+                    f
+                } else {
+                    obj_v
+                };
+                let data = self.fresh();
+                let vt = self.fresh();
+                let start_p = self.fresh();
+                let start_fn = self.fresh();
+                let poll_p = self.fresh();
+                let poll_fn = self.fresh();
+                let drop_p = self.fresh();
+                let drop_fn = self.fresh();
+                let _ = writeln!(self.out, "  {data} = extractvalue {{ ptr, ptr }} {fat}, 0");
+                let _ = writeln!(self.out, "  {vt} = extractvalue {{ ptr, ptr }} {fat}, 1");
+                let _ = writeln!(
+                    self.out,
+                    "  {start_p} = getelementptr inbounds ptr, ptr {vt}, i64 {slot_base}"
+                );
+                let _ = writeln!(self.out, "  {start_fn} = load ptr, ptr {start_p}");
+                let _ = writeln!(
+                    self.out,
+                    "  {poll_p} = getelementptr inbounds ptr, ptr {vt}, i64 {}",
+                    slot_base + 1
+                );
+                let _ = writeln!(self.out, "  {poll_fn} = load ptr, ptr {poll_p}");
+                let _ = writeln!(
+                    self.out,
+                    "  {drop_p} = getelementptr inbounds ptr, ptr {vt}, i64 {}",
+                    slot_base + 2
+                );
+                let _ = writeln!(self.out, "  {drop_fn} = load ptr, ptr {drop_p}");
+
+                let cx = BackendPlaceCx {
+                    body: self.body,
+                    tys: self.tys(),
+                };
+                let dest_ty = type_place(dest, &cx)
+                    .map_err(|_| BodyEmitError::new("failed to type resumable DynSlot dest"))?
+                    .ty();
+                let dest_llvm = llvm_ty(self.tys(), dest_ty)?;
+                let out_ptr = if dest_llvm == "void" {
+                    "null".to_string()
+                } else {
+                    let (d_ptr, _) = self.emit_place_ptr(dest)?;
+                    d_ptr
+                };
+
+                let mut arg_strs = Vec::with_capacity(4 + args.len());
+                arg_strs.push(format!("ptr {data}"));
+                for a in args {
+                    let (v, lt, _) = self.emit_operand(a)?;
+                    if lt != "void" {
+                        arg_strs.push(format!("{lt} {v}"));
+                    }
+                }
+                arg_strs.push(format!("ptr {out_ptr}"));
+                arg_strs.push("ptr %__cancel_ptr".to_string());
+                arg_strs.push("ptr %__ch_ptr".to_string());
+
+                let st0 = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {st0} = call i32 {start_fn}({})",
+                    arg_strs.join(", ")
+                );
+                let _ = writeln!(
+                    self.out,
+                    "  switch i32 {st0}, label %__zil_dcanc_{state_id} [ i32 0, label %__zil_dready_{state_id} i32 1, label %__zil_dpend_{state_id} ]"
+                );
+
+                let _ = writeln!(self.out, "__zil_dpend_{state_id}:");
+                let dc_p = self.fresh();
+                let dc_pp = self.fresh();
+                let dc_dp = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {dc_p} = getelementptr inbounds {parent_frame_ty}, ptr %__frame, i32 0, i32 {dyn_field}"
+                );
+                let _ = writeln!(
+                    self.out,
+                    "  {dc_pp} = getelementptr inbounds {{ ptr, ptr }}, ptr {dc_p}, i32 0, i32 0"
+                );
+                let _ = writeln!(self.out, "  store ptr {poll_fn}, ptr {dc_pp}");
+                let _ = writeln!(
+                    self.out,
+                    "  {dc_dp} = getelementptr inbounds {{ ptr, ptr }}, ptr {dc_p}, i32 0, i32 1"
+                );
+                let _ = writeln!(self.out, "  store ptr {drop_fn}, ptr {dc_dp}");
+                let _ = writeln!(self.out, "  store i32 {state_id}, ptr %__st_ptr");
+                self.out.push_str("  ret i32 1\n");
+
+                let _ = writeln!(self.out, "__zil_dready_{state_id}:");
+                let _ = writeln!(self.out, "  br label %bb{}", target.0);
+
+                let _ = writeln!(self.out, "__zil_dcanc_{state_id}:");
+                self.emit_stackless_cancel_jump(cancel);
+
+                // Resume entry when woken after suspending in the dynamic callee.
+                let _ = writeln!(self.out, "__zil_resume_{state_id}:");
+                let rch = self.fresh();
+                let rdc_p = self.fresh();
+                let rdc_pp = self.fresh();
+                let rdc_dp = self.fresh();
+                let rpoll = self.fresh();
+                let rdrop = self.fresh();
+                let _ = writeln!(self.out, "  {rch} = load ptr, ptr %__ch_ptr");
+                let _ = writeln!(
+                    self.out,
+                    "  {rdc_p} = getelementptr inbounds {parent_frame_ty}, ptr %__frame, i32 0, i32 {dyn_field}"
+                );
+                let _ = writeln!(
+                    self.out,
+                    "  {rdc_pp} = getelementptr inbounds {{ ptr, ptr }}, ptr {rdc_p}, i32 0, i32 0"
+                );
+                let _ = writeln!(self.out, "  {rpoll} = load ptr, ptr {rdc_pp}");
+                let _ = writeln!(
+                    self.out,
+                    "  {rdc_dp} = getelementptr inbounds {{ ptr, ptr }}, ptr {rdc_p}, i32 0, i32 1"
+                );
+                let _ = writeln!(self.out, "  {rdrop} = load ptr, ptr {rdc_dp}");
+                let rout_ptr = if dest_llvm == "void" {
+                    "null".to_string()
+                } else {
+                    let (d_ptr, _) = self.emit_place_ptr(dest)?;
+                    d_ptr
+                };
+                let rpst = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {rpst} = call i32 {rpoll}(ptr {rch}, ptr {rout_ptr}, ptr %__cancel_ptr)"
+                );
+                let _ = writeln!(
+                    self.out,
+                    "  switch i32 {rpst}, label %__zil_rcanc_{state_id} [ i32 0, label %__zil_rready_{state_id} i32 1, label %__zil_rpend_{state_id} ]"
+                );
+
+                let _ = writeln!(self.out, "__zil_rpend_{state_id}:");
+                self.out.push_str("  ret i32 1\n");
+
+                let _ = writeln!(self.out, "__zil_rready_{state_id}:");
+                let _ = writeln!(self.out, "  call void {rdrop}(ptr {rch})");
+                self.out.push_str("  store ptr null, ptr %__ch_ptr\n");
+                let _ = writeln!(self.out, "  store ptr null, ptr {rdc_dp}");
+                let _ = writeln!(self.out, "  br label %bb{}", target.0);
+
+                let _ = writeln!(self.out, "__zil_rcanc_{state_id}:");
+                let _ = writeln!(self.out, "  call void {rdrop}(ptr {rch})");
+                self.out.push_str("  store ptr null, ptr %__ch_ptr\n");
+                let _ = writeln!(self.out, "  store ptr null, ptr {rdc_dp}");
+                self.emit_stackless_cancel_jump(cancel);
+
                 Ok(true)
             }
             Callee::Direct(_)
@@ -1634,7 +1864,7 @@ impl<'a> FnEmitter<'a> {
             let uses_wait_node = self
                 .inline_frames
                 .layout(c_fn_id)
-                .is_some_and(|l| l.uses_wait_node);
+                .is_some_and(|l| l.needs_deinit());
             let res_ty = self
                 .tys()
                 .field_ty(

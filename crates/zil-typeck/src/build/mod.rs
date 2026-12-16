@@ -564,6 +564,17 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             &params,
             result,
         ));
+        let slot_sync_only = self
+            .module
+            .tys
+            .get_dyn(dyn_id)
+            .and_then(|d| d.slots.get(slot as usize))
+            .is_some_and(|s| s.sync_only);
+        let mut state_contracts = decl.state_contracts.clone();
+        if slot_sync_only && !state_contracts.contains(&zil_ir::body::StateContractClause::SyncOnly)
+        {
+            state_contracts.push(zil_ir::body::StateContractClause::SyncOnly);
+        }
         self.module.functions.push(Function {
             name,
             sig: FnSig {
@@ -577,7 +588,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                     slot,
                 },
                 resume_mode: ResumeMode::Local,
-                state_contracts: Vec::new(),
+                state_contracts,
             },
             body: Body {
                 param_count: 0,
@@ -831,6 +842,33 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             }
             None
         }
+        fn dyn_slot_susp(module: &Module, body: &Body, object: &Operand, slot: u32) -> bool {
+            let p = match object {
+                Operand::Copy(p) | Operand::Move(p) => p,
+                Operand::Const(_) | Operand::Pooled(_) => return true,
+            };
+            let cx = body.cx(&module.tys);
+            let Ok(pt) = zil_ir::body::type_place(p, &cx) else {
+                return true;
+            };
+            let mut ty = pt.ty();
+            for _ in 0..4 {
+                if let Some(TyKind::Ref { pointee, .. }) = module.tys.get(ty) {
+                    ty = *pointee;
+                } else if let Some(TyKind::Dyn { def, .. } | TyKind::BoxDyn { def, .. }) =
+                    module.tys.get(ty)
+                {
+                    return module
+                        .tys
+                        .get_dyn(*def)
+                        .and_then(|d| d.slots.get(slot as usize))
+                        .is_none_or(|s| !s.sync_only);
+                } else {
+                    return true;
+                }
+            }
+            true
+        }
         let n = self.module.functions.len();
         let mut cl_to_fn: HashMap<ClosureId, FnId> = HashMap::new();
         for (i, func) in self.module.functions.iter().enumerate() {
@@ -855,9 +893,10 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                                 resolve_cl_fn(&self.module, &func.body, closure, &cl_to_fn)
                                     .is_some_and(|cfn| susp[cfn.index()])
                             }
-                            Callee::Indirect(_) | Callee::DynSlot { .. } | Callee::Foreign(_) => {
-                                false
+                            Callee::DynSlot { object, slot } => {
+                                dyn_slot_susp(&self.module, &func.body, object, *slot)
                             }
+                            Callee::Indirect(_) | Callee::Foreign(_) => false,
                         }
                     } else {
                         false
@@ -897,9 +936,10 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                                 resolve_cl_fn(&self.module, &func.body, closure, &cl_to_fn)
                                     .is_some_and(|cfn| susp[cfn.index()])
                             }
-                            Callee::Indirect(_) | Callee::DynSlot { .. } | Callee::Foreign(_) => {
-                                false
+                            Callee::DynSlot { object, slot } => {
+                                dyn_slot_susp(&self.module, &func.body, object, *slot)
                             }
+                            Callee::Indirect(_) | Callee::Foreign(_) => false,
                         };
                         if !callee_susp {
                             strip_blocks.push(bi);
@@ -1314,6 +1354,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 receiver,
                 params,
                 result,
+                sync_only: m.sync_only,
             });
         }
         let id = self.module.tys.add_dyn(DynDef { name, slots });

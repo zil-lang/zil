@@ -485,6 +485,7 @@ fn raw_wire_forged_owned_dyn_context_bypass_is_rejected_by_checker() {
             receiver: Some(Mutability::Exclusive),
             params: vec![],
             result: i32_ty,
+            sync_only: false,
         }],
     });
     let forged_owned_dyn = tys.intern(TyKind::BoxDyn {
@@ -943,6 +944,7 @@ fn raw_wire_valid_cert_forged_exclusive_provider_in_shared_context_rejected() {
             receiver: Some(Mutability::Exclusive),
             params: vec![],
             result: i32_ty,
+            sync_only: false,
         }],
     });
     let forged_dyn_ty = tys.intern(TyKind::BoxDyn {
@@ -1437,6 +1439,7 @@ fn raw_wire_forged_dyn_lifetime_return_attacks_rejected() {
                 receiver: Some(Mutability::Shared),
                 params: vec![],
                 result: slot_ret_ty,
+                sync_only: false,
             }],
         });
         let dyn_regions = match slot_result_region {

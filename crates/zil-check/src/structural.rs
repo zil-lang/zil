@@ -391,6 +391,17 @@ pub(crate) fn check_dyn_impls(module: &Module) -> Result<(), CheckError> {
             if !tys.same_erased_region(func.sig.result, slot.result) {
                 return Err(fail(fn_id, "dyn impl method return type mismatch"));
             }
+            if slot.sync_only
+                && !func
+                    .sig
+                    .state_contracts
+                    .contains(&zil_ir::body::StateContractClause::SyncOnly)
+            {
+                return Err(fail(
+                    fn_id,
+                    "`with sync` dyn slot implementation lacks SyncOnly state contract",
+                ));
+            }
             if bound_fns.contains(&fn_id) {
                 return Err(fail(fn_id, "dyn impl method bound to multiple slots"));
             }

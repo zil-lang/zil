@@ -2238,6 +2238,25 @@ pub(crate) fn resolve_closure_for_suspend(types: &Types, mut ty: Ty) -> Option<(
     None
 }
 
+fn dyn_call_is_sync_only(items: &Items<'_>, types: &Types, object_ty: Ty, slot: u32) -> bool {
+    let mut cur = types.shallow(object_ty);
+    for _ in 0..4 {
+        let data = types.data(cur);
+        if let TyData::Ref { pointee, .. } = data {
+            cur = types.shallow(*pointee);
+        } else if let TyData::Dyn { trait_ref, .. } | TyData::BoxDyn { trait_ref, .. } = data {
+            return items
+                .trait_decl(*trait_ref)
+                .methods
+                .get(slot as usize)
+                .is_some_and(|m| m.sync_only);
+        } else {
+            return false;
+        }
+    }
+    false
+}
+
 pub(super) fn expr_suspends(
     e: &Expr,
     items: &Items<'_>,
@@ -2324,8 +2343,9 @@ pub(super) fn expr_suspends(
                     .iter()
                     .any(|a| expr_suspends(a, items, types, fn_susp, cl_susp))
         }
-        ExprKind::DynCall { object, args, .. } => {
-            expr_suspends(object, items, types, fn_susp, cl_susp)
+        ExprKind::DynCall { object, slot, args } => {
+            !dyn_call_is_sync_only(items, types, object.ty, *slot)
+                || expr_suspends(object, items, types, fn_susp, cl_susp)
                 || args
                     .iter()
                     .any(|a| expr_suspends(a, items, types, fn_susp, cl_susp))
@@ -2576,8 +2596,9 @@ pub(crate) fn compute_may_suspend_for_cancel_with_seeds(
                         .iter()
                         .any(|a| expr_may_susp(a, items, types, fn_susp, cl_susp))
             }
-            ExprKind::DynCall { object, args, .. } => {
-                expr_may_susp(object, items, types, fn_susp, cl_susp)
+            ExprKind::DynCall { object, slot, args } => {
+                !dyn_call_is_sync_only(items, types, object.ty, *slot)
+                    || expr_may_susp(object, items, types, fn_susp, cl_susp)
                     || args
                         .iter()
                         .any(|a| expr_may_susp(a, items, types, fn_susp, cl_susp))
@@ -2845,7 +2866,14 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
                     check_defer_expr(a, items, types, fn_susp, cl_susp, diags);
                 }
             }
-            ExprKind::DynCall { object, args, .. } => {
+            ExprKind::DynCall { object, slot, args } => {
+                if !dyn_call_is_sync_only(items, types, object.ty, *slot) {
+                    diags.push(diag::error(
+                        diag::LOOP_CONTROL,
+                        e.span,
+                        "cannot call suspending dynamic trait method inside a `defer` block (`zil_async.md §3.2`)",
+                    ));
+                }
                 check_defer_expr(object, items, types, fn_susp, cl_susp, diags);
                 for a in args {
                     check_defer_expr(a, items, types, fn_susp, cl_susp, diags);

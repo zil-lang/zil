@@ -1267,6 +1267,7 @@ fn raw_wire_valid_cert_owned_dyn_double_byval_consume_rejected() {
             receiver: None,
             params: Vec::new(),
             result: i64_ty,
+            sync_only: false,
         }],
     });
     let owned_dyn_ty = tys.intern(TyKind::BoxDyn {

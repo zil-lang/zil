@@ -378,6 +378,7 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
                     self.hash_ty(p);
                 }
                 self.hash_ty(slot.result);
+                self.tag(if slot.sync_only { b"S" } else { b"A" });
             }
         }
         self.seen_dyns.remove(&did);
