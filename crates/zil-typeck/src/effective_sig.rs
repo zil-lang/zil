@@ -130,10 +130,18 @@ pub struct EffectiveFnSig {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EffectiveTraitSig {
+    pub name: String,
+    /// Map from trait method name to `sync_only` (`with sync`) contract bit.
+    pub method_sync_only: BTreeMap<String, bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EffectiveModuleSignature {
     pub module_path: String,
     pub adts: BTreeMap<String, EffectiveAdtSig>,
     pub functions: BTreeMap<String, EffectiveFnSig>,
+    pub traits: BTreeMap<String, EffectiveTraitSig>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -293,6 +301,16 @@ impl EffectiveModuleSignature {
                         hash_str(&mut h, method);
                     }
                 }
+            }
+        }
+        h.update(&(self.traits.len() as u64).to_le_bytes());
+        for tr in self.traits.values() {
+            h.update(b"TR");
+            hash_str(&mut h, &tr.name);
+            h.update(&(tr.method_sync_only.len() as u64).to_le_bytes());
+            for (mname, &sync_only) in &tr.method_sync_only {
+                hash_str(&mut h, mname);
+                h.update(&[u8::from(sync_only)]);
             }
         }
         h.digest()
@@ -569,10 +587,37 @@ pub fn extract_effective_signature(
         );
     }
 
+    let mut traits = BTreeMap::new();
+    for item in &target.ast.items {
+        if item.public
+            && let ast::ItemKind::Trait(tr) = &item.kind
+        {
+            let mut method_sync_only = BTreeMap::new();
+            for member in &tr.members {
+                if let ast::ItemKind::Function(f) = &member.kind {
+                    let is_sync = f.with_contract.as_ref().is_some_and(|c| {
+                        c.items
+                            .iter()
+                            .any(|it| matches!(it, ast::ContractItem::Sync(_)))
+                    });
+                    method_sync_only.insert(f.name.clone(), is_sync);
+                }
+            }
+            traits.insert(
+                tr.name.clone(),
+                EffectiveTraitSig {
+                    name: tr.name.clone(),
+                    method_sync_only,
+                },
+            );
+        }
+    }
+
     Ok(EffectiveModuleSignature {
         module_path: target.path.clone(),
         adts,
         functions,
+        traits,
     })
 }
 
@@ -797,6 +842,31 @@ pub fn check_effective_sig_compat(
                         ),
                     });
                 }
+            }
+        }
+    }
+
+    for (tname, old_tr) in &old.traits {
+        let Some(new_tr) = new.traits.get(tname) else {
+            breaks.push(EffectiveSigBreak::RemovedItem {
+                item: tname.clone(),
+            });
+            continue;
+        };
+        for (mname, &old_sync) in &old_tr.method_sync_only {
+            let item = format!("{tname}.{mname}");
+            let Some(&new_sync) = new_tr.method_sync_only.get(mname) else {
+                breaks.push(EffectiveSigBreak::RemovedItem { item });
+                continue;
+            };
+            if old_sync && !new_sync {
+                breaks.push(EffectiveSigBreak::GainedMaySuspend { item });
+            } else if !old_sync && new_sync {
+                breaks.push(EffectiveSigBreak::ExpandedContract {
+                    item,
+                    detail: "trait method narrowed to `with sync` (breaks suspending impls)"
+                        .to_string(),
+                });
             }
         }
     }

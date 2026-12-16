@@ -301,6 +301,10 @@ pub struct DynSlotSig {
     pub receiver: Option<Mutability>,
     pub params: Vec<TyId>,
     pub result: TyId,
+    /// `true` when the trait method declares `with sync` (guaranteed non-suspending,
+    /// direct ABI). `false` by default for bodyless ZIL trait methods (`spec/async.md §3.2`),
+    /// which use the resumable vtable slot ABI `(start, poll, drop)`.
+    pub sync_only: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -437,6 +441,9 @@ impl TyTable {
     }
     pub fn get_dyn(&self, id: DynId) -> Option<&DynDef> {
         self.dyns.get(id.index())
+    }
+    pub fn get_dyn_mut(&mut self, id: DynId) -> Option<&mut DynDef> {
+        self.dyns.get_mut(id.index())
     }
     /// Interns `ty` with `args` substituted for declaration parameters.
     pub fn subst(&mut self, ty: TyId, args: ArgsId) -> TyId {

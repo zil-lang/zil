@@ -935,6 +935,15 @@ pub(crate) fn compute_module_suspend_summary(
     for (caller_idx, f) in fns.iter().enumerate() {
         let body = fn_body_text(f, src);
         if body.is_empty() {
+            let is_sync = f.with_contract.as_ref().is_some_and(|c| {
+                c.items
+                    .iter()
+                    .any(|it| matches!(it, ast::ContractItem::Sync(_)))
+            });
+            if matches!(f.body, ast::FunctionBody::Declaration) && !is_sync {
+                may_suspend[caller_idx] = true;
+                worklist.push(caller_idx);
+            }
             continue;
         }
         if fn_directly_suspends(f) {
@@ -997,6 +1006,12 @@ fn hash_fn_signature(
         hash_type_ref(h, rt, src);
     } else {
         h.update(b"0");
+    }
+    if let Some(wc) = &f.with_contract {
+        h.update(b"W1");
+        hash_span_slice(h, src, wc.span);
+    } else {
+        h.update(b"W0");
     }
     hash_bound_clauses(h, &f.where_clause, src);
     // Conservative transitive suspend bit (covers private intra-module helpers too).

@@ -19,8 +19,8 @@ mod transfer;
 
 pub use async_deployment::{AsyncDeploymentViolation, verify_async_deployment};
 pub use async_verify::{
-    compute_stackless_suspend_summary, is_stackless_suspend_intrinsic, ty_contains_sync_only,
-    verify_stackless_async_contracts,
+    compute_stackless_suspend_summary, dyn_slot_suspends, is_stackless_suspend_intrinsic,
+    resolve_dyn_id, ty_contains_sync_only, verify_stackless_async_contracts,
 };
 pub use loans::{EXTERNAL, Liveness, Loan, LoanKind, LoanTable, effective_receiver_fields};
 pub use paths::{MovePaths, PathId, tracked_len};

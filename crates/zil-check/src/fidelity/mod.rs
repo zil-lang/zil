@@ -30,6 +30,7 @@ pub fn check_fidelity(
     let ast_fields = collect_ast_field_indices(sources);
     let ast_selects = collect_ast_field_selects(sources);
     let ast_impl_methods = collect_ast_impl_methods(sources);
+    let ast_trait_slot_sync = collect_ast_trait_slot_sync(sources);
     let mut seen_fns = HashSet::with_capacity(source_map.functions.len());
     for fn_map in &source_map.functions {
         if !seen_fns.insert(fn_map.function) {
@@ -83,6 +84,19 @@ pub fn check_fidelity(
                     "dyn slot impl function does not originate from matching AST impl Trait for Concrete method",
                 ));
             };
+            // Verify DynSlotSig.sync_only matches the AST trait declaration's `with sync` contract
+            // so a forged wire module cannot flip a resumable trait slot into `sync_only: true`.
+            if let Some(&(_, _, ast_sync)) =
+                ast_trait_slot_sync.iter().find(|(tr_name, m_name, _)| {
+                    let tail = dyn_def.name.rsplit('.').next().unwrap_or(&dyn_def.name);
+                    *tr_name == tail && *m_name == expected_method
+                })
+                && slot_def.sync_only != ast_sync
+            {
+                return Err(fail(
+                    "dyn slot `sync_only` flag disagrees with AST trait method `with sync` contract",
+                ));
+            }
             // Prevent SourceMap.declaration spoofing: every non-empty instruction/terminator
             // span of the DynSlotImpl function must lie within the AST method's source range.
             for (_, sp) in &fn_map.spans {
@@ -491,6 +505,27 @@ fn collect_ast_impl_methods<'a>(sources: &[&'a ast::Module]) -> Vec<AstImplMetho
                             target_path,
                             method_name: f.name.as_str(),
                         });
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn collect_ast_trait_slot_sync<'a>(sources: &[&'a ast::Module]) -> Vec<(&'a str, &'a str, bool)> {
+    let mut out = Vec::new();
+    for m in sources {
+        for item in &m.items {
+            if let ast::ItemKind::Trait(tr) = &item.kind {
+                for member in &tr.members {
+                    if let ast::ItemKind::Function(f) = &member.kind {
+                        let sync_only = f.with_contract.as_ref().is_some_and(|c| {
+                            c.items
+                                .iter()
+                                .any(|it| matches!(it, ast::ContractItem::Sync(_)))
+                        });
+                        out.push((tr.name.as_str(), f.name.as_str(), sync_only));
                     }
                 }
             }

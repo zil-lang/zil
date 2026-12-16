@@ -240,18 +240,18 @@ fn same_signature_dyn_impl_substitution_attack_is_rejected() {
     // and is referenced from `main` so it is lowered into the Body IR module.
     let src = r#"
 trait Read {
-    fn read(self: Self^) -> i32;
+    fn read(self: Self^) -> i32 with sync;
 }
 
 struct A { v: i32 }
 struct B { v: i32 }
 
 impl Read for A {
-    fn read(self: Self^) -> i32 { return (self.*).v }
+    fn read(self: Self^) -> i32 with sync { return (self.*).v }
 }
 
 impl Read for B {
-    fn read(self: Self^) -> i32 { return (self.*).v + 10 }
+    fn read(self: Self^) -> i32 with sync { return (self.*).v + 10 }
 }
 
 fn spoof(a: A^) -> i32 {

@@ -138,10 +138,13 @@ fn compute_stackless_suspend_summary_inner(
                                 break;
                             }
                         }
-                        Callee::Indirect(_)
-                        | Callee::DynSlot { .. }
-                        | Callee::Foreign(_)
-                        | Callee::Intrinsic(_) => {}
+                        Callee::DynSlot { object, slot } => {
+                            if dyn_slot_suspends(module, &func.body, object, *slot) {
+                                found = true;
+                                break;
+                            }
+                        }
+                        Callee::Indirect(_) | Callee::Foreign(_) | Callee::Intrinsic(_) => {}
                     }
                 }
             }
@@ -152,6 +155,67 @@ fn compute_stackless_suspend_summary_inner(
         }
     }
     suspends
+}
+
+/// Resolves the `DynId` of a `Callee::DynSlot`'s receiver operand (unwrapping
+/// `&dyn`/`&mut dyn`/`Box<dyn>`).
+pub fn resolve_dyn_id(
+    module: &Module,
+    body: &zil_ir::body::Body,
+    object: &Operand,
+) -> Option<zil_ir::body::DynId> {
+    let p = match object {
+        Operand::Copy(p) | Operand::Move(p) => p,
+        Operand::Const(_) | Operand::Pooled(_) => return None,
+    };
+    let cx = BodyPlaceCx {
+        body,
+        tys: &module.tys,
+    };
+    let mut ty = zil_ir::body::type_place(p, &cx).ok()?.ty();
+    for _ in 0..4 {
+        match module.tys.get(ty)? {
+            TyKind::Ref { pointee, .. } => ty = *pointee,
+            TyKind::Dyn { def, .. } | TyKind::BoxDyn { def, .. } => return Some(*def),
+            TyKind::Unit
+            | TyKind::Bool
+            | TyKind::Int(_)
+            | TyKind::Float(_)
+            | TyKind::Never
+            | TyKind::Tuple(_)
+            | TyKind::Array { .. }
+            | TyKind::Slice(_)
+            | TyKind::ScopePtr { .. }
+            | TyKind::RawPtr { .. }
+            | TyKind::Adt { .. }
+            | TyKind::ErrorUnion { .. }
+            | TyKind::FnPtr { .. }
+            | TyKind::Closure { .. }
+            | TyKind::Opaque(_)
+            | TyKind::Param(_) => return None,
+        }
+    }
+    None
+}
+
+/// Returns `true` if calling `Callee::DynSlot { object, slot }` may suspend.
+/// Bodyless ZIL trait methods default to may-suspend (`spec/async.md §3.2`)
+/// unless explicitly narrowed with `with sync` (`DynSlotSig.sync_only == true`).
+/// Fail-closed: returns `true` if the `DynId` or slot index cannot be resolved.
+pub fn dyn_slot_suspends(
+    module: &Module,
+    body: &zil_ir::body::Body,
+    object: &Operand,
+    slot: u32,
+) -> bool {
+    let Some(dyn_id) = resolve_dyn_id(module, body, object) else {
+        return true;
+    };
+    module
+        .tys
+        .get_dyn(dyn_id)
+        .and_then(|d| d.slots.get(slot as usize))
+        .is_none_or(|s| !s.sync_only)
 }
 
 /// Returns true if `ty` transitively contains a `SyncOnly` value (e.g. an OS
@@ -385,19 +449,18 @@ fn callee_stackless_suspends(
         Callee::Closure { closure, .. } => resolve_closure_fn(module, body, closure, closure_to_fn)
             .and_then(|cfn| stackless_suspends.get(cfn.index()).copied())
             .unwrap_or(false),
-        Callee::Indirect(_)
-        | Callee::DynSlot { .. }
-        | Callee::Foreign(_)
-        | Callee::Intrinsic(_) => false,
+        Callee::DynSlot { object, slot } => dyn_slot_suspends(module, body, object, *slot),
+        Callee::Indirect(_) | Callee::Foreign(_) | Callee::Intrinsic(_) => false,
     }
 }
 
 /// Verifies all stackless async invariants across `module`:
-/// 1. `with sync`, `Drop`, `Abandon`, `DynSlotImpl`, and `RegisterDefer`
+/// 1. `with sync`, `Drop`, `Abandon`, `with sync` `DynSlotImpl`, and `RegisterDefer`
 ///    entries cannot transitively suspend (`zil_async.md §3.2`).
-/// 2. `SyncEnter`/`SyncExit` nesting is balanced along every CFG path and no
+/// 2. Direct function pointers (`Rvalue::FnRef`) cannot target suspending functions.
+/// 3. `SyncEnter`/`SyncExit` nesting is balanced along every CFG path and no
 ///    suspend point occurs while `sync_depth > 0` (`zil_async.md §3.2`).
-/// 3. No `SyncOnly` value (such as `MutexGuard`) is initialized/live across any
+/// 4. No `SyncOnly` value (such as `MutexGuard`) is initialized/live across any
 ///    stackless suspend point (`zil_async.md §3.3`).
 ///
 /// Returns the computed `stackless_suspends` vector on success.
@@ -434,8 +497,18 @@ pub fn verify_stackless_async_contracts(
                 FnRole::Abandon(_) => {
                     return Err((fid, "linear `abandon` entry is terminal and cannot suspend"));
                 }
-                FnRole::DynSlotImpl { .. } => {
-                    return Err((fid, "dynamic interface slot implementation cannot suspend"));
+                FnRole::DynSlotImpl { dyn_id, slot, .. } => {
+                    let slot_sync_only = module
+                        .tys
+                        .get_dyn(dyn_id)
+                        .and_then(|d| d.slots.get(slot as usize))
+                        .is_none_or(|s| s.sync_only);
+                    if slot_sync_only {
+                        return Err((
+                            fid,
+                            "`with sync` dynamic interface slot implementation cannot suspend",
+                        ));
+                    }
                 }
                 FnRole::Normal | FnRole::LinearMethod(_) => {
                     // `main` IS the root task (`zil_async.md §3.1`) and may suspend!
@@ -443,9 +516,24 @@ pub fn verify_stackless_async_contracts(
             }
         }
 
-        // Reject suspending closures passed to `RegisterDefer`, `blocking`, or C callbacks.
+        // Reject suspending closures passed to `RegisterDefer`, `blocking`, or C callbacks,
+        // and reject taking direct function pointers (`Rvalue::FnRef`) to suspending functions.
         for block in &func.body.blocks {
             for inst in &block.instructions {
+                if let InstructionKind::Assign {
+                    value: Rvalue::FnRef(target),
+                    ..
+                } = &inst.kind
+                    && stackless_suspends
+                        .get(target.index())
+                        .copied()
+                        .unwrap_or(false)
+                {
+                    return Err((
+                        fid,
+                        "cannot convert suspending function to direct function pointer",
+                    ));
+                }
                 if let InstructionKind::RegisterDefer {
                     closure: Operand::Copy(p) | Operand::Move(p),
                     ..

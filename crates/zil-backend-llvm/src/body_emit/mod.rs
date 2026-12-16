@@ -232,6 +232,11 @@ impl<'a> PreparedBodyUnits<'a> {
             defs_buf.push_str(
                 "define i32 @main(i32 %argc, ptr %argv) {\nentry:\n  store i32 %argc, ptr @zil_process_argc\n  store ptr %argv, ptr @zil_process_argv\n",
             );
+            let main_stack_frame_ty = if main_is_stackless {
+                inline_frames.layout(main_id).map(|l| l.frame_ty.clone())
+            } else {
+                None
+            };
             if let Some(TyKind::ErrorUnion { ok, err }) = module.tys.get(res_ty) {
                 let ok_ty = *ok;
                 let err_ty = *err;
@@ -239,12 +244,25 @@ impl<'a> PreparedBodyUnits<'a> {
                 let ret_storage = llvm_storage_ty(&module.tys, res_ty)?;
                 let _ = writeln!(defs_buf, "  %r_slot = alloca {ret_storage}");
                 if main_is_stackless {
-                    let _ = writeln!(defs_buf, "  %__mf = call ptr @__zil_frame_new_{sym}()");
-                    let _ = writeln!(
-                        defs_buf,
-                        "  %__mst = call i32 @__zil_async_block_on(ptr %__mf, ptr @__zil_frame_poll_{sym}, ptr %r_slot)"
-                    );
-                    let _ = writeln!(defs_buf, "  call void @__zil_frame_drop_{sym}(ptr %__mf)");
+                    if let Some(ref fty) = main_stack_frame_ty {
+                        let _ = writeln!(defs_buf, "  %__mf = alloca {fty}");
+                        let _ =
+                            writeln!(defs_buf, "  call void @__zil_frame_init_{sym}(ptr %__mf)");
+                        let _ = writeln!(
+                            defs_buf,
+                            "  %__mst = call i32 @__zil_async_block_on(ptr %__mf, ptr @__zil_frame_poll_{sym}, ptr %r_slot)"
+                        );
+                        let _ =
+                            writeln!(defs_buf, "  call void @__zil_frame_deinit_{sym}(ptr %__mf)");
+                    } else {
+                        let _ = writeln!(defs_buf, "  %__mf = call ptr @__zil_frame_new_{sym}()");
+                        let _ = writeln!(
+                            defs_buf,
+                            "  %__mst = call i32 @__zil_async_block_on(ptr %__mf, ptr @__zil_frame_poll_{sym}, ptr %r_slot)"
+                        );
+                        let _ =
+                            writeln!(defs_buf, "  call void @__zil_frame_drop_{sym}(ptr %__mf)");
+                    }
                     let _ = writeln!(defs_buf, "  %r = load {ret}, ptr %r_slot");
                 } else {
                     let _ = writeln!(defs_buf, "  %r = call {ret} @{sym}()");
@@ -321,12 +339,25 @@ impl<'a> PreparedBodyUnits<'a> {
                 defs_buf.push_str("  ret i32 1\n");
             } else if ret == "void" {
                 if main_is_stackless {
-                    let _ = writeln!(defs_buf, "  %__mf = call ptr @__zil_frame_new_{sym}()");
-                    let _ = writeln!(
-                        defs_buf,
-                        "  %__mst = call i32 @__zil_async_block_on(ptr %__mf, ptr @__zil_frame_poll_{sym}, ptr null)"
-                    );
-                    let _ = writeln!(defs_buf, "  call void @__zil_frame_drop_{sym}(ptr %__mf)");
+                    if let Some(ref fty) = main_stack_frame_ty {
+                        let _ = writeln!(defs_buf, "  %__mf = alloca {fty}");
+                        let _ =
+                            writeln!(defs_buf, "  call void @__zil_frame_init_{sym}(ptr %__mf)");
+                        let _ = writeln!(
+                            defs_buf,
+                            "  %__mst = call i32 @__zil_async_block_on(ptr %__mf, ptr @__zil_frame_poll_{sym}, ptr null)"
+                        );
+                        let _ =
+                            writeln!(defs_buf, "  call void @__zil_frame_deinit_{sym}(ptr %__mf)");
+                    } else {
+                        let _ = writeln!(defs_buf, "  %__mf = call ptr @__zil_frame_new_{sym}()");
+                        let _ = writeln!(
+                            defs_buf,
+                            "  %__mst = call i32 @__zil_async_block_on(ptr %__mf, ptr @__zil_frame_poll_{sym}, ptr null)"
+                        );
+                        let _ =
+                            writeln!(defs_buf, "  call void @__zil_frame_drop_{sym}(ptr %__mf)");
+                    }
                 } else {
                     let _ = writeln!(defs_buf, "  call void @{sym}()");
                 }
@@ -335,12 +366,25 @@ impl<'a> PreparedBodyUnits<'a> {
                 if main_is_stackless {
                     let ret_storage = llvm_storage_ty(&module.tys, res_ty)?;
                     let _ = writeln!(defs_buf, "  %__mret_slot = alloca {ret_storage}");
-                    let _ = writeln!(defs_buf, "  %__mf = call ptr @__zil_frame_new_{sym}()");
-                    let _ = writeln!(
-                        defs_buf,
-                        "  %__mst = call i32 @__zil_async_block_on(ptr %__mf, ptr @__zil_frame_poll_{sym}, ptr %__mret_slot)"
-                    );
-                    let _ = writeln!(defs_buf, "  call void @__zil_frame_drop_{sym}(ptr %__mf)");
+                    if let Some(ref fty) = main_stack_frame_ty {
+                        let _ = writeln!(defs_buf, "  %__mf = alloca {fty}");
+                        let _ =
+                            writeln!(defs_buf, "  call void @__zil_frame_init_{sym}(ptr %__mf)");
+                        let _ = writeln!(
+                            defs_buf,
+                            "  %__mst = call i32 @__zil_async_block_on(ptr %__mf, ptr @__zil_frame_poll_{sym}, ptr %__mret_slot)"
+                        );
+                        let _ =
+                            writeln!(defs_buf, "  call void @__zil_frame_deinit_{sym}(ptr %__mf)");
+                    } else {
+                        let _ = writeln!(defs_buf, "  %__mf = call ptr @__zil_frame_new_{sym}()");
+                        let _ = writeln!(
+                            defs_buf,
+                            "  %__mst = call i32 @__zil_async_block_on(ptr %__mf, ptr @__zil_frame_poll_{sym}, ptr %__mret_slot)"
+                        );
+                        let _ =
+                            writeln!(defs_buf, "  call void @__zil_frame_drop_{sym}(ptr %__mf)");
+                    }
                     let _ = writeln!(defs_buf, "  %r = load {ret}, ptr %__mret_slot");
                 } else {
                     let _ = writeln!(defs_buf, "  %r = call {ret} @{sym}()");
@@ -929,6 +973,69 @@ fn emit_block(emitter: &mut FnEmitter<'_>, bi: usize, block: &Block) -> Result<(
     emitter.emit_terminator(&block.terminator)
 }
 
+/// Computes the pointer-slot offset inside `@__zil_vtable_<idx>` for method `slot_idx`.
+/// Slot 0 is always the drop shim; each `sync_only` method occupies 1 entry (direct thunk),
+/// and each resumable method occupies 3 entries `(start_fn, poll_fn, drop_fn)`.
+pub(super) fn vtable_slot_offset(def: &zil_ir::body::DynDef, slot_idx: usize) -> usize {
+    1 + def
+        .slots
+        .iter()
+        .take(slot_idx)
+        .map(|s| if s.sync_only { 1 } else { 3 })
+        .sum::<usize>()
+}
+
+/// Resolves the `DynId` of the object operand in `Callee::DynSlot`.
+pub(super) fn resolve_dyn_id(
+    module: &Module,
+    body: &Body,
+    object: &Operand,
+) -> Option<zil_ir::body::DynId> {
+    let place = match object {
+        Operand::Copy(p) | Operand::Move(p) => p,
+        Operand::Const(_) | Operand::Pooled(_) => return None,
+    };
+    let cx = BackendPlaceCx {
+        body,
+        tys: &module.tys,
+    };
+    let mut ty = zil_ir::body::type_place(place, &cx).ok()?.ty();
+    for _ in 0..4 {
+        match module.tys.get(ty)? {
+            TyKind::Ref { pointee, .. } => ty = *pointee,
+            TyKind::Dyn { def, .. } | TyKind::BoxDyn { def, .. } => return Some(*def),
+            TyKind::Unit
+            | TyKind::Bool
+            | TyKind::Int(_)
+            | TyKind::Float(_)
+            | TyKind::Never
+            | TyKind::RawPtr { .. }
+            | TyKind::Slice(_)
+            | TyKind::Array { .. }
+            | TyKind::Tuple(_)
+            | TyKind::Adt { .. }
+            | TyKind::ErrorUnion { .. }
+            | TyKind::ScopePtr { .. }
+            | TyKind::FnPtr { .. }
+            | TyKind::Closure { .. }
+            | TyKind::Param(_)
+            | TyKind::Opaque(_) => return None,
+        }
+    }
+    None
+}
+
+/// Returns `true` iff `Callee::DynSlot { object, slot }` is a resumable (non-`with sync`) slot.
+pub(super) fn dyn_slot_suspends(module: &Module, body: &Body, object: &Operand, slot: u32) -> bool {
+    let Some(did) = resolve_dyn_id(module, body, object) else {
+        return true;
+    };
+    let Some(def) = module.tys.get_dyn(did) else {
+        return true;
+    };
+    def.slots.get(slot as usize).is_none_or(|s| !s.sync_only)
+}
+
 fn emit_dyn_vtables(
     module: &Module,
     cfg: FnEmitConfig<'_>,
@@ -947,6 +1054,7 @@ fn emit_dyn_vtables(
         param_env: zil_ir::body::ParamEnv::default(),
     };
     let vtable_linkage = if cfg.internalize { "internal " } else { "" };
+    let mut emitted_noop_helpers = false;
     for (idx, dimpl) in module.dyn_impls.iter().enumerate() {
         if !reachable_dyn_impls.get(idx).copied().unwrap_or(true) {
             continue;
@@ -955,6 +1063,20 @@ fn emit_dyn_vtables(
             .tys
             .get_dyn(dimpl.dyn_id)
             .ok_or_else(|| BodyEmitError::new(format!("missing DynDef {:?}", dimpl.dyn_id)))?;
+        if !emitted_noop_helpers && def.slots.iter().any(|s| !s.sync_only) {
+            emitted_noop_helpers = true;
+            out.push_str(
+                "define internal i32 @__zil_dyn_noop_poll(ptr %frame, ptr %out, ptr %cancel) {\n\
+                 entry:\n\
+                   call void @abort()\n\
+                   unreachable\n\
+                 }\n\n\
+                 define internal void @__zil_dyn_noop_drop(ptr %frame) {\n\
+                 entry:\n\
+                   ret void\n\
+                 }\n\n",
+            );
+        }
         // 1. Drop shim: destruct concrete value and free heap allocation.
         let drop_sym = format!("__zil_dyn_drop_{idx}");
         let _ = writeln!(out, "define internal void @{drop_sym}(ptr %data) {{");
@@ -991,12 +1113,16 @@ fn emit_dyn_vtables(
         }
 
         // 2. Method slot thunks.
-        let mut entries = Vec::with_capacity(1 + dimpl.methods.len());
+        let total_entries: usize = 1 + def
+            .slots
+            .iter()
+            .map(|s| if s.sync_only { 1 } else { 3 })
+            .sum::<usize>();
+        let mut entries = Vec::with_capacity(total_entries);
         entries.push(format!("ptr @{drop_sym}"));
         let concrete_llvm = llvm_ty(&module.tys, dimpl.concrete_ty)?;
         for (slot_idx, (slot, &fn_id)) in def.slots.iter().zip(&dimpl.methods).enumerate() {
             refs.fns.push(fn_id.index());
-            let thunk_sym = format!("__zil_dyn_slot_{idx}_{slot_idx}");
             let target_sym = &cfg.syms[fn_id.index()];
             let ret_llvm = llvm_ty(&module.tys, slot.result)?;
             let mut thunk_params = vec!["ptr %data".to_string()];
@@ -1018,26 +1144,94 @@ fn emit_dyn_vtables(
                     call_args.push(format!("{plt} %a{pi}"));
                 }
             }
-            let _ = writeln!(
-                out,
-                "define internal {ret_llvm} @{thunk_sym}({}) {{",
-                thunk_params.join(", ")
-            );
-            let _ = writeln!(out, "entry:");
-            out.push_str(&body_prefix);
-            if ret_llvm == "void" {
-                let _ = writeln!(out, "  call void @{target_sym}({})", call_args.join(", "));
-                let _ = writeln!(out, "  ret void");
-            } else {
+            if slot.sync_only {
+                // Direct zero-overhead ABI for `with sync` trait methods.
+                let thunk_sym = format!("__zil_dyn_slot_{idx}_{slot_idx}");
                 let _ = writeln!(
                     out,
-                    "  %r = call {ret_llvm} @{target_sym}({})",
-                    call_args.join(", ")
+                    "define internal {ret_llvm} @{thunk_sym}({}) {{",
+                    thunk_params.join(", ")
                 );
-                let _ = writeln!(out, "  ret {ret_llvm} %r");
+                let _ = writeln!(out, "entry:");
+                out.push_str(&body_prefix);
+                if ret_llvm == "void" {
+                    let _ = writeln!(out, "  call void @{target_sym}({})", call_args.join(", "));
+                    let _ = writeln!(out, "  ret void");
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "  %r = call {ret_llvm} @{target_sym}({})",
+                        call_args.join(", ")
+                    );
+                    let _ = writeln!(out, "  ret {ret_llvm} %r");
+                }
+                let _ = writeln!(out, "}}\n");
+                entries.push(format!("ptr @{thunk_sym}"));
+            } else {
+                // Resumable vtable slot `(start_fn, poll_fn, drop_fn)`:
+                // - Synchronous concrete impls execute inline inside `start_fn` with ZERO heap allocation.
+                // - Suspending concrete impls allocate a per-call child frame, poll once, and return
+                //   Pending with `*out_child = child` (caller owns and frees frame on completion/cancel).
+                let start_sym = format!("__zil_dyn_start_{idx}_{slot_idx}");
+                let mut start_params = thunk_params;
+                start_params.push("ptr %out_ret".to_string());
+                start_params.push("ptr %cancel_ptr".to_string());
+                start_params.push("ptr %out_child".to_string());
+                let impl_suspends = cfg
+                    .stackless_suspends
+                    .get(fn_id.index())
+                    .copied()
+                    .unwrap_or(false);
+                let _ = writeln!(
+                    out,
+                    "define internal i32 @{start_sym}({}) {{",
+                    start_params.join(", ")
+                );
+                let _ = writeln!(out, "entry:");
+                out.push_str(&body_prefix);
+                if !impl_suspends {
+                    if ret_llvm == "void" {
+                        let _ =
+                            writeln!(out, "  call void @{target_sym}({})", call_args.join(", "));
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "  %r = call {ret_llvm} @{target_sym}({})",
+                            call_args.join(", ")
+                        );
+                        let _ = writeln!(out, "  store {ret_llvm} %r, ptr %out_ret");
+                    }
+                    out.push_str("  store ptr null, ptr %out_child\n");
+                    out.push_str("  ret i32 0\n");
+                    out.push_str("}\n\n");
+                    entries.push(format!("ptr @{start_sym}"));
+                    entries.push("ptr @__zil_dyn_noop_poll".to_string());
+                    entries.push("ptr @__zil_dyn_noop_drop".to_string());
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "  %ch = call ptr @__zil_frame_new_{target_sym}({})",
+                        call_args.join(", ")
+                    );
+                    let _ = writeln!(
+                        out,
+                        "  %st = call i32 @__zil_frame_poll_{target_sym}(ptr %ch, ptr %out_ret, ptr %cancel_ptr)"
+                    );
+                    out.push_str("  %is_pend = icmp eq i32 %st, 1\n");
+                    out.push_str("  br i1 %is_pend, label %pend, label %done\n");
+                    out.push_str("pend:\n");
+                    out.push_str("  store ptr %ch, ptr %out_child\n");
+                    out.push_str("  ret i32 1\n");
+                    out.push_str("done:\n");
+                    let _ = writeln!(out, "  call void @__zil_frame_drop_{target_sym}(ptr %ch)");
+                    out.push_str("  store ptr null, ptr %out_child\n");
+                    out.push_str("  ret i32 %st\n");
+                    out.push_str("}\n\n");
+                    entries.push(format!("ptr @{start_sym}"));
+                    entries.push(format!("ptr @__zil_frame_poll_{target_sym}"));
+                    entries.push(format!("ptr @__zil_frame_drop_{target_sym}"));
+                }
             }
-            let _ = writeln!(out, "}}\n");
-            entries.push(format!("ptr @{thunk_sym}"));
         }
 
         // 3. Static constant vtable global.
@@ -1502,10 +1696,12 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                             | IntrinsicOp::CNull
                             | IntrinsicOp::CCallback => {}
                         },
-                        Callee::Indirect(_)
-                        | Callee::Closure { .. }
-                        | Callee::DynSlot { .. }
-                        | Callee::Foreign(_) => {}
+                        Callee::DynSlot { object, slot } => {
+                            if dyn_slot_suspends(module, &func.body, object, *slot) {
+                                reach.uses_stackless_async = true;
+                            }
+                        }
+                        Callee::Indirect(_) | Callee::Closure { .. } | Callee::Foreign(_) => {}
                     },
                     Terminator::Goto { .. }
                     | Terminator::Switch { .. }

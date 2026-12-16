@@ -32,7 +32,7 @@ const MODULE_MAGIC: &[u8; 4] = b"ZIRB";
 const CERT_MAGIC: &[u8; 4] = b"ZIRC";
 const SEM_MAGIC: &[u8; 4] = b"ZSEM";
 const FN_CERT_MAGIC: &[u8; 4] = b"ZIFC";
-pub const WIRE_VERSION: u32 = 2;
+pub const WIRE_VERSION: u32 = 3;
 const MAX_INPUT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SEQ_LEN: usize = 65_536;
 const MAX_STRING_BYTES: usize = 1024 * 1024;
@@ -785,6 +785,7 @@ fn encode_dyn_def(w: &mut Writer, d: &DynDef) {
         w.opt(s.receiver.as_ref(), |w, m| encode_mutability(w, *m));
         w.vec(&s.params, |w, t| w.u32(t.0));
         w.u32(s.result.0);
+        w.bool(s.sync_only);
     });
 }
 fn decode_dyn_def(r: &mut Reader<'_>) -> Result<DynDef, WireError> {
@@ -795,6 +796,7 @@ fn decode_dyn_def(r: &mut Reader<'_>) -> Result<DynDef, WireError> {
             receiver: r.opt(decode_mutability)?,
             params: r.vec(|r| Ok(TyId(r.u32()?)))?,
             result: TyId(r.u32()?),
+            sync_only: r.bool()?,
         })
     })?;
     Ok(DynDef { name, slots })

@@ -1736,6 +1736,14 @@ impl<'a> FnEmitter<'a> {
                     Callee::Intrinsic(op) => self.emit_intrinsic(*op, args, &d_ptr, d_ty)?,
                     Callee::DynSlot { object, slot } => {
                         let (obj_v, obj_lt, _obj_ty) = self.emit_operand(object)?;
+                        let dyn_id =
+                            resolve_dyn_id(self.module, self.body, object).ok_or_else(|| {
+                                BodyEmitError::new("unable to resolve DynId for DynSlot call")
+                            })?;
+                        let dyn_def = self.module.tys.get_dyn(dyn_id).ok_or_else(|| {
+                            BodyEmitError::new(format!("missing DynDef {dyn_id:?}"))
+                        })?;
+                        let slot_idx = vtable_slot_offset(dyn_def, *slot as usize) as u64;
                         let fat = if obj_lt == "ptr" {
                             let f = self.fresh();
                             let _ = writeln!(self.out, "  {f} = load {{ ptr, ptr }}, ptr {obj_v}");
@@ -1750,7 +1758,6 @@ impl<'a> FnEmitter<'a> {
                         let _ =
                             writeln!(self.out, "  {data} = extractvalue {{ ptr, ptr }} {fat}, 0");
                         let _ = writeln!(self.out, "  {vt} = extractvalue {{ ptr, ptr }} {fat}, 1");
-                        let slot_idx = (*slot as u64) + 1;
                         let _ = writeln!(
                             self.out,
                             "  {slot_p} = getelementptr inbounds ptr, ptr {vt}, i64 {slot_idx}"

@@ -544,9 +544,38 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 self.cur = target;
             }
             ExprKind::DynCall { object, slot, args } => {
+                let obj_ty = self.ty(object.ty, object.span);
+                let slot_sync_only = {
+                    let mut cur = obj_ty;
+                    let mut sync = false;
+                    for _ in 0..4 {
+                        if let Some(TyKind::Ref { pointee, .. }) = self.mono.module.tys.get(cur) {
+                            cur = *pointee;
+                        } else if let Some(TyKind::Dyn { def, .. } | TyKind::BoxDyn { def, .. }) =
+                            self.mono.module.tys.get(cur)
+                        {
+                            sync = self
+                                .mono
+                                .module
+                                .tys
+                                .get_dyn(*def)
+                                .and_then(|d| d.slots.get(*slot as usize))
+                                .is_some_and(|s| s.sync_only);
+                            break;
+                        } else {
+                            break;
+                        }
+                    }
+                    sync
+                };
                 let obj = self.operand(object);
                 let operands: Vec<Operand> = args.iter().map(|a| self.operand(a)).collect();
                 let target = self.new_block(span);
+                let cancel = if !self.in_defer_unwind && !slot_sync_only {
+                    Some(self.build_cancel_block(span))
+                } else {
+                    None
+                };
                 self.terminate(
                     Terminator::Call {
                         callee: Callee::DynSlot {
@@ -556,7 +585,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                         args: operands,
                         dest,
                         target,
-                        cancel: None,
+                        cancel,
                     },
                     span,
                 );
