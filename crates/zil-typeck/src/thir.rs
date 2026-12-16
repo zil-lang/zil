@@ -191,9 +191,13 @@ pub enum ExprKind {
     },
     /// Wrapper around a `for` loop body that invokes `close_fn(iter_local)` on every
     /// control-flow exit (`natural end`, `break`, `return`, `!`, outer `continue`; `zil_scope.md §5.1`).
+    /// When `close_fn` is `None`, the concrete monomorphized iterator type (including generic
+    /// type parameters and adapter wrappers such as `Map`/`Filter`) is inspected at lowering
+    /// time to resolve any direct or upstream `close(self)` method.
     ForClose {
         iter_local: LocalId,
-        close_fn: FnRef,
+        iter_ty: Ty,
+        close_fn: Option<FnRef>,
         args: Vec<Ty>,
         scope_addrs: Vec<ScopeAddrSpec>,
         body: Box<Expr>,

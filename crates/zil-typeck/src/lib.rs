@@ -16,6 +16,7 @@ mod incremental;
 mod infer;
 mod items;
 mod literal;
+mod suspend_summary;
 mod thir;
 mod ty;
 

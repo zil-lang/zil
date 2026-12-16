@@ -346,19 +346,29 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             }
             ExprKind::ForClose {
                 iter_local,
+                iter_ty,
                 close_fn,
                 args,
                 scope_addrs,
                 body,
             } => {
                 let it = self.local(*iter_local);
-                self.enter_frame();
-                if let Some(f) = self.frames.last_mut() {
-                    f.cleanups.push(FrameCleanup::ForClose {
-                        iter_local: it,
-                        close_fn: *close_fn,
+                let plan = if let Some(cf) = *close_fn {
+                    Some(ForClosePlan::Direct {
+                        close_fn: cf,
                         args: args.clone(),
                         scope_addrs: scope_addrs.clone(),
+                    })
+                } else {
+                    self.resolve_for_close_plan(*iter_ty, 0)
+                };
+                self.enter_frame();
+                if let Some(plan) = plan
+                    && let Some(f) = self.frames.last_mut()
+                {
+                    f.cleanups.push(FrameCleanup::ForClose {
+                        iter_local: it,
+                        plan,
                     });
                 }
                 self.effect(body);

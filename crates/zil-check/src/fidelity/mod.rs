@@ -27,10 +27,23 @@ pub fn check_fidelity(
     source_map: &SourceMap,
     sources: &[&ast::Module],
 ) -> Result<(), FidelityError> {
-    let ast_fields = collect_ast_field_indices(sources);
-    let ast_selects = collect_ast_field_selects(sources);
-    let ast_impl_methods = collect_ast_impl_methods(sources);
+    let pairs: Vec<(&str, &ast::Module)> = sources.iter().map(|&m| ("", m)).collect();
+    check_fidelity_with_modules(module, source_map, &pairs)
+}
+
+/// Module-path-aware fidelity check that disambiguates same-named traits across
+/// distinct modules (`mod_a.Op` vs `mod_b.Op`).
+pub fn check_fidelity_with_modules(
+    module: &Module,
+    source_map: &SourceMap,
+    sources: &[(&str, &ast::Module)],
+) -> Result<(), FidelityError> {
+    let ast_only: Vec<&ast::Module> = sources.iter().map(|(_, m)| *m).collect();
+    let ast_fields = collect_ast_field_indices(&ast_only);
+    let ast_selects = collect_ast_field_selects(&ast_only);
+    let ast_impl_methods = collect_ast_impl_methods(&ast_only);
     let ast_trait_slot_sync = collect_ast_trait_slot_sync(sources);
+    let has_module_paths = sources.iter().any(|(p, _)| !p.is_empty());
     let mut seen_fns = HashSet::with_capacity(source_map.functions.len());
     for fn_map in &source_map.functions {
         if !seen_fns.insert(fn_map.function) {
@@ -84,13 +97,46 @@ pub fn check_fidelity(
                     "dyn slot impl function does not originate from matching AST impl Trait for Concrete method",
                 ));
             };
-            // Verify DynSlotSig.sync_only matches the AST trait declaration's `with sync` contract
-            // so a forged wire module cannot flip a resumable trait slot into `sync_only: true`.
-            if let Some(&(_, _, ast_sync)) =
-                ast_trait_slot_sync.iter().find(|(tr_name, m_name, _)| {
-                    let tail = dyn_def.name.rsplit('.').next().unwrap_or(&dyn_def.name);
-                    *tr_name == tail && *m_name == expected_method
-                })
+            // Verify DynSlotSig.sync_only matches the exact module-qualified AST trait declaration's
+            // `with sync` contract so neither cross-module same-named traits nor forged wire modules
+            // can flip a resumable trait slot into `sync_only: true`.
+            let exact_matches: Vec<bool> = ast_trait_slot_sync
+                .iter()
+                .filter(|(qual, _, m_name, _)| qual == &dyn_def.name && *m_name == expected_method)
+                .map(|(_, _, _, s)| *s)
+                .collect();
+            let resolved_ast_sync = if exact_matches.len() == 1 {
+                Some(exact_matches[0])
+            } else if exact_matches.len() > 1 {
+                if exact_matches.iter().all(|&s| s == exact_matches[0]) {
+                    Some(exact_matches[0])
+                } else {
+                    return Err(fail(
+                        "ambiguous duplicate AST trait declarations with conflicting `with sync` contracts",
+                    ));
+                }
+            } else if !has_module_paths {
+                let tail = dyn_def.name.rsplit('.').next().unwrap_or(&dyn_def.name);
+                let bare_matches: Vec<bool> = ast_trait_slot_sync
+                    .iter()
+                    .filter(|(_, bare, m_name, _)| *bare == tail && *m_name == expected_method)
+                    .map(|(_, _, _, s)| *s)
+                    .collect();
+                if bare_matches.is_empty() {
+                    None
+                } else if bare_matches.iter().all(|&s| s == bare_matches[0]) {
+                    Some(bare_matches[0])
+                } else {
+                    return Err(fail(
+                        "ambiguous AST trait declarations across modules without module paths",
+                    ));
+                }
+            } else {
+                return Err(fail(
+                    "dyn slot trait has no matching module-qualified AST trait declaration",
+                ));
+            };
+            if let Some(ast_sync) = resolved_ast_sync
                 && slot_def.sync_only != ast_sync
             {
                 return Err(fail(
@@ -155,9 +201,10 @@ pub fn check_fidelity(
                         ));
                     }
                     // 2. Cross-check source expression field name against IR field name.
-                    // Enum variant payload fields (matched via pattern destructuring) and
-                    // compiler-inserted partial-move Drop instructions (anchored at scope
-                    // exit spans) do not correspond to `base.field` syntax.
+                    // Enum variant payload fields (matched via pattern destructuring),
+                    // compiler-inserted partial-move Drop instructions, and compiler-inserted
+                    // `for` auto-`close(self)` calls unwrapping adapter fields (anchored at
+                    // scope/loop exit spans) do not correspond to `base.field` syntax.
                     let is_drop = at
                         .instruction
                         .and_then(|i| body.block(at.block)?.instructions.get(i as usize))
@@ -167,8 +214,30 @@ pub fn check_fidelity(
                                 InstructionKind::Drop { .. } | InstructionKind::Abandon { .. }
                             )
                         });
+                    let is_for_close_call = at.instruction.is_none()
+                        && body.block(at.block).is_some_and(|blk| {
+                            if let Terminator::Call {
+                                callee: zil_ir::body::Callee::Direct(fid),
+                                args,
+                                ..
+                            } = &blk.terminator
+                                && args.len() == 1
+                                && let Some(callee_fn) = module.functions.get(fid.index())
+                            {
+                                let base = callee_fn
+                                    .name
+                                    .split("::<")
+                                    .next()
+                                    .unwrap_or(&callee_fn.name);
+                                let tail = base.rsplit(['.', ':']).next().unwrap_or(base);
+                                tail == "close"
+                            } else {
+                                false
+                            }
+                        });
                     if adt.kind != zil_ir::body::AdtKind::Enum
                         && !is_drop
+                        && !is_for_close_call
                         && fdef.name != "__scope_arena"
                         && let Some(sp) = span_by_loc.get(at)
                         && let Some(file_selects) = ast_selects.get(&sp.file)
@@ -513,11 +582,18 @@ fn collect_ast_impl_methods<'a>(sources: &[&'a ast::Module]) -> Vec<AstImplMetho
     out
 }
 
-fn collect_ast_trait_slot_sync<'a>(sources: &[&'a ast::Module]) -> Vec<(&'a str, &'a str, bool)> {
+fn collect_ast_trait_slot_sync<'a>(
+    sources: &[(&str, &'a ast::Module)],
+) -> Vec<(String, &'a str, &'a str, bool)> {
     let mut out = Vec::new();
-    for m in sources {
+    for &(mod_path, m) in sources {
         for item in &m.items {
             if let ast::ItemKind::Trait(tr) = &item.kind {
+                let qual = if mod_path.is_empty() {
+                    tr.name.clone()
+                } else {
+                    format!("{mod_path}.{}", tr.name)
+                };
                 for member in &tr.members {
                     if let ast::ItemKind::Function(f) = &member.kind {
                         let sync_only = f.with_contract.as_ref().is_some_and(|c| {
@@ -525,7 +601,7 @@ fn collect_ast_trait_slot_sync<'a>(sources: &[&'a ast::Module]) -> Vec<(&'a str,
                                 .iter()
                                 .any(|it| matches!(it, ast::ContractItem::Sync(_)))
                         });
-                        out.push((tr.name.as_str(), f.name.as_str(), sync_only));
+                        out.push((qual.clone(), tr.name.as_str(), f.name.as_str(), sync_only));
                     }
                 }
             }

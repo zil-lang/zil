@@ -2192,7 +2192,9 @@ fn collect_result_region_variance(
             region, pointee, ..
         } => {
             if let Region::Param(r) = region {
-                push_reg(*r, in_invariant, covariant, invariant);
+                // Scope identity `@p` in `T@p` is strictly invariant (`spec/scope.md §3`);
+                // it can never shorten covariantly via borrow outlives.
+                push_reg(*r, true, covariant, invariant);
             }
             collect_result_region_variance(tys, *pointee, true, covariant, invariant, visiting);
         }

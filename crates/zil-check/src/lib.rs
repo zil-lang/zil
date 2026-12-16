@@ -14,7 +14,7 @@ pub mod scc;
 mod structural;
 
 pub use certificate::{CheckBudget, CheckError, CheckErrorKind, check_function};
-pub use fidelity::{FidelityError, check_fidelity};
+pub use fidelity::{FidelityError, check_fidelity, check_fidelity_with_modules};
 pub use scc::{CallScc, SccContractError, call_graph_sccs, validate_scc_contracts};
 pub use zil_semantics::{AsyncDeploymentViolation, Violation, ViolationKind};
 

@@ -19,8 +19,8 @@ use zil_ir::body::{AdtKind, ScopeAddr};
 use zil_syntax::ast;
 
 use crate::ModuleInput;
-use crate::incremental::compute_module_suspend_summary;
 use crate::items::{self, FnRoleSpec, Items, ModIdx};
+use crate::suspend_summary::compute_module_suspend_summary;
 use crate::ty::{AdtRef, OpaqueKind, Ty, TyData, Types};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -568,7 +568,8 @@ pub fn extract_effective_signature(
 
         let callback_bounds = extract_callback_bounds(ast_fn, &fdecl.region_params);
         let may_suspend = susp.may_suspend(ast_fn);
-        let suspend_conditions = extract_suspend_conditions(ast_fn, fdecl, &collected, &types);
+        let suspend_conditions =
+            extract_suspend_conditions(ast_fn, fdecl, &collected, &types, modules, target_idx);
 
         functions.insert(
             short_name.clone(),
@@ -1078,8 +1079,10 @@ fn extract_suspend_conditions(
     fdecl: &items::FnDecl<'_>,
     items: &Items<'_>,
     types: &Types,
+    modules: &[ModuleInput<'_>],
+    target_idx: usize,
 ) -> Vec<EffectiveSuspendCondition> {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     let mut callable_names: HashMap<String, usize> = HashMap::new();
     let mut trait_var_params: HashMap<String, usize> = HashMap::new();
@@ -1106,12 +1109,78 @@ fn extract_suspend_conditions(
     struct Walker<'a> {
         fdecl: &'a items::FnDecl<'a>,
         items: &'a Items<'a>,
+        modules: &'a [ModuleInput<'a>],
+        cur_mod_idx: usize,
         callable_names: HashMap<String, usize>,
         trait_var_params: HashMap<String, usize>,
+        visited: HashSet<usize>,
         out: Vec<EffectiveSuspendCondition>,
     }
 
     impl<'a> Walker<'a> {
+        fn find_free_fn(&self, mod_idx: usize, name: &str) -> Option<&'a ast::Function> {
+            let m = self.modules.get(mod_idx)?;
+            for item in &m.ast.items {
+                if let ast::ItemKind::Function(f) = &item.kind
+                    && f.name == name
+                {
+                    return Some(f);
+                }
+            }
+            None
+        }
+
+        fn find_imported_fn(&self, alias: &str, name: &str) -> Option<(usize, &'a ast::Function)> {
+            for (midx, m) in self.modules.iter().enumerate() {
+                let tail = m.path.rsplit('.').next().unwrap_or(m.path.as_str());
+                if (tail == alias || m.path == alias)
+                    && let Some(f) = self.find_free_fn(midx, name)
+                {
+                    return Some((midx, f));
+                }
+            }
+            None
+        }
+
+        fn forward_into_callee(
+            &mut self,
+            callee_mod_idx: usize,
+            callee_fn: &'a ast::Function,
+            arguments: &[ast::Argument],
+        ) {
+            let ptr = (callee_fn as *const ast::Function) as usize;
+            if !self.visited.insert(ptr) {
+                return;
+            }
+            let mut sub_callable = HashMap::new();
+            let mut sub_trait = HashMap::new();
+            for (arg, param) in arguments.iter().zip(callee_fn.params.iter()) {
+                if let Some(src) = Self::base_ident(&arg.value) {
+                    if let Some(&pidx) = self.callable_names.get(src) {
+                        sub_callable.insert(param.name.clone(), pidx);
+                    }
+                    if let Some(&tp) = self.trait_var_params.get(src) {
+                        sub_trait.insert(param.name.clone(), tp);
+                    }
+                }
+            }
+            if !sub_callable.is_empty() || !sub_trait.is_empty() {
+                let saved_mod = self.cur_mod_idx;
+                let saved_callable = std::mem::replace(&mut self.callable_names, sub_callable);
+                let saved_trait = std::mem::replace(&mut self.trait_var_params, sub_trait);
+                self.cur_mod_idx = callee_mod_idx;
+                match &callee_fn.body {
+                    ast::FunctionBody::Block(b) => self.walk_block(b),
+                    ast::FunctionBody::Expression(e) => self.walk_expr(e),
+                    ast::FunctionBody::Declaration => {}
+                }
+                self.cur_mod_idx = saved_mod;
+                self.callable_names = saved_callable;
+                self.trait_var_params = saved_trait;
+            }
+            self.visited.remove(&ptr);
+        }
+
         fn record_trait_method(&mut self, var_name: &str, method: &str) {
             let Some(&tp) = self.trait_var_params.get(var_name) else {
                 return;
@@ -1241,19 +1310,30 @@ fn extract_suspend_conditions(
                 // Lazy closure creation does not invoke parameters during enclosing call.
                 ast::ExprKind::Closure { .. } => {}
                 ast::ExprKind::Call { callee, arguments } => {
-                    if let ast::ExprKind::Name(n) = &callee.kind {
+                    let unwrapped =
+                        if let ast::ExprKind::TypeApply { callee: inner, .. } = &callee.kind {
+                            inner.as_ref()
+                        } else {
+                            callee.as_ref()
+                        };
+                    if let ast::ExprKind::Name(n) = &unwrapped.kind {
                         if let Some(&pidx) = self.callable_names.get(n) {
                             self.out.push(EffectiveSuspendCondition::CallableParam {
                                 param_index: pidx,
                             });
+                        } else if let Some(callee_fn) = self.find_free_fn(self.cur_mod_idx, n) {
+                            self.forward_into_callee(self.cur_mod_idx, callee_fn, arguments);
                         }
                     } else if let ast::ExprKind::Member {
                         object,
                         member: ast::MemberName::Name(m),
-                    } = &callee.kind
+                    } = &unwrapped.kind
                         && let Some(src) = Self::base_ident(object)
                     {
                         self.record_trait_method(src, m);
+                        if let Some((midx, callee_fn)) = self.find_imported_fn(src, m) {
+                            self.forward_into_callee(midx, callee_fn, arguments);
+                        }
                     }
                     self.walk_expr(callee);
                     for a in arguments {
@@ -1383,11 +1463,16 @@ fn extract_suspend_conditions(
         }
     }
 
+    let mut visited = HashSet::new();
+    visited.insert((ast_fn as *const ast::Function) as usize);
     let mut w = Walker {
         fdecl,
         items,
+        modules,
+        cur_mod_idx: target_idx,
         callable_names,
         trait_var_params,
+        visited,
         out: Vec::new(),
     };
     match &ast_fn.body {

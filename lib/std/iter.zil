@@ -98,16 +98,6 @@ pub trait Iterator {
     fn next(self: Self~) -> Option<Self.Item>;
 }
 
-// Ordinary callback protocols keep both their input and output identities.
-pub trait Mapper<T> {
-    type Output;
-    fn map(self: Self~, value: T) -> Self.Output;
-}
-
-pub trait Predicate<T> {
-    fn keep(self: Self~, value: T^) -> bool;
-}
-
 // Non-allocating synchronous iterator over a borrowed Copy slice.
 pub struct SliceIter<@a, T: Copy> {
     values: [T]^a;
@@ -159,36 +149,17 @@ pub fn into_iter<T>(items: Vec<T>) -> Drain<T>!void {
     return Drain::<T> { items: reversed }
 }
 
-// Adapters are lazy, own their complete source and callback, and can themselves
-// be used as the source of another adapter without an intermediate collection.
-// Constructing an adapter never invokes the source or callback; actual calls
-// occur on `next()` and propagate suspension per concrete instantiation.
-pub struct Map<I: Iterator, M: Mapper<I.Item>> { input: I; callback: M }
+// Adapters are lazy, own their complete source and closure callback, and can
+// themselves be used as the source of another adapter without an intermediate
+// collection. Constructing an adapter never invokes the source or callback;
+// actual calls occur on `next()` and propagate suspension per instantiation.
+pub struct Map<I: Iterator, O, F: FnMut(I.Item) -> O> { input: I; callback: F }
 
-pub fn map<I: Iterator, M: Mapper<I.Item>>(input: I, callback: M) -> Map<I, M> {
-    return Map::<I, M> { input: input, callback: callback }
+pub fn map<I: Iterator, O, F: FnMut(I.Item) -> O>(input: I, callback: F) -> Map<I, O, F> {
+    return Map::<I, O, F> { input: input, callback: callback }
 }
 
-impl<I: Iterator, M: Mapper<I.Item>> Iterator for Map<I, M> {
-    type Item = M.Output;
-    fn next(self: Self~) -> Option<M.Output> {
-        match self.input.next() {
-            Option.Some(value) => { return Option::<M.Output>.Some(self.callback.map(value)) },
-            Option.None() => { return Option::<M.Output>.None() }
-        }
-    }
-}
-
-// Closure-backed lazy map adapter. Creation stores the upstream iterator and
-// closure without invoking either; `next()` invokes both and propagates actual
-// suspension per instantiation.
-pub struct MapFn<I: Iterator, O, F: FnMut(I.Item) -> O> { input: I; callback: F }
-
-pub fn map_fn<I: Iterator, O, F: FnMut(I.Item) -> O>(input: I, callback: F) -> MapFn<I, O, F> {
-    return MapFn::<I, O, F> { input: input, callback: callback }
-}
-
-impl<I: Iterator, O, F: FnMut(I.Item) -> O> Iterator for MapFn<I, O, F> {
+impl<I: Iterator, O, F: FnMut(I.Item) -> O> Iterator for Map<I, O, F> {
     type Item = O;
     fn next(self: Self~) -> Option<O> {
         match self.input.next() {
@@ -201,36 +172,13 @@ impl<I: Iterator, O, F: FnMut(I.Item) -> O> Iterator for MapFn<I, O, F> {
     }
 }
 
-pub struct Filter<I: Iterator, P: Predicate<I.Item>> { input: I; predicate: P }
+pub struct Filter<I: Iterator, F: FnMut(I.Item^) -> bool> { input: I; predicate: F }
 
-pub fn filter<I: Iterator, P: Predicate<I.Item>>(input: I, predicate: P) -> Filter<I, P> {
-    return Filter::<I, P> { input: input, predicate: predicate }
+pub fn filter<I: Iterator, F: FnMut(I.Item^) -> bool>(input: I, predicate: F) -> Filter<I, F> {
+    return Filter::<I, F> { input: input, predicate: predicate }
 }
 
-impl<I: Iterator, P: Predicate<I.Item>> Iterator for Filter<I, P> {
-    type Item = I.Item;
-    fn next(self: Self~) -> Option<I.Item> {
-        while true {
-            match self.input.next() {
-                Option.Some(value) => {
-                    if self.predicate.keep(value^) {
-                        return Option::<I.Item>.Some(value)
-                    }
-                },
-                Option.None() => { return Option::<I.Item>.None() }
-            }
-        }
-    }
-}
-
-// Closure-backed lazy filter adapter.
-pub struct FilterFn<I: Iterator, F: FnMut(I.Item^) -> bool> { input: I; predicate: F }
-
-pub fn filter_fn<I: Iterator, F: FnMut(I.Item^) -> bool>(input: I, predicate: F) -> FilterFn<I, F> {
-    return FilterFn::<I, F> { input: input, predicate: predicate }
-}
-
-impl<I: Iterator, F: FnMut(I.Item^) -> bool> Iterator for FilterFn<I, F> {
+impl<I: Iterator, F: FnMut(I.Item^) -> bool> Iterator for Filter<I, F> {
     type Item = I.Item;
     fn next(self: Self~) -> Option<I.Item> {
         while true {

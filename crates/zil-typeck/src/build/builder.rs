@@ -315,52 +315,204 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
         self.push(InstructionKind::StorageDead(lane_local), span);
     }
 
+    pub(super) fn resolve_for_close_plan(&mut self, ty: Ty, depth: u32) -> Option<ForClosePlan> {
+        if depth > 16 {
+            return None;
+        }
+        let closed_ty = self.closed(ty);
+        let norm = self.mono.items.normalize_ty(closed_ty, self.mono.types);
+        let TyData::Adt { adt, args, .. } = self.mono.types.data(norm).clone() else {
+            return None;
+        };
+
+        let is_consuming_close =
+            |items: &Items<'_>, types: &Types, fn_ref: FnRef, gen_len: usize| {
+                let decl = items.func(fn_ref);
+                decl.params.len() == 1
+                    && decl.generics.len() == gen_len
+                    && !matches!(
+                        types.data(types.shallow(decl.params[0].ty)),
+                        TyData::Ref { .. }
+                    )
+                    && matches!(types.data(types.shallow(decl.result)), TyData::Unit)
+            };
+
+        // 1. Direct inline `fn close(self)` on the ADT.
+        if let Some(m) = self.mono.items.adt(adt).method_named("close")
+            && is_consuming_close(self.mono.items, self.mono.types, m.fn_ref, args.len())
+        {
+            return Some(ForClosePlan::Direct {
+                close_fn: m.fn_ref,
+                args,
+                scope_addrs: Vec::new(),
+            });
+        }
+
+        // 2. Direct inherent `impl<...> Target { fn close(self) }`.
+        let inherent_impls = self.mono.items.inherent_impls.clone();
+        for imp in &inherent_impls {
+            if let Some(m) = imp.methods.iter().find(|m| m.name == "close")
+                && let Some(impl_args) =
+                    self.mono
+                        .items
+                        .match_inherent_impl(imp, norm, self.mono.types)
+                && is_consuming_close(self.mono.items, self.mono.types, m.fn_ref, impl_args.len())
+            {
+                return Some(ForClosePlan::Direct {
+                    close_fn: m.fn_ref,
+                    args: impl_args,
+                    scope_addrs: Vec::new(),
+                });
+            }
+        }
+
+        // 3. Direct trait `impl<...> Trait for Target { fn close(self) }`.
+        let trait_impls = self.mono.items.trait_impls.clone();
+        for imp in &trait_impls {
+            if let Some((_, fn_ref)) = imp.methods.iter().find(|(n, _)| n == "close")
+                && let Some(impl_args) = self.mono.items.match_impl(imp, norm, self.mono.types)
+                && is_consuming_close(self.mono.items, self.mono.types, *fn_ref, impl_args.len())
+            {
+                return Some(ForClosePlan::Direct {
+                    close_fn: *fn_ref,
+                    args: impl_args,
+                    scope_addrs: Vec::new(),
+                });
+            }
+        }
+
+        // 4. Adapter wrapper record struct (e.g. `Map<I, O, F>`, `Filter<I, F>`) without custom
+        // `Drop` or scope arena: forward `close(self)` to its wrapped upstream iterator field.
+        let adt_decl = self.mono.items.adt(adt);
+        if adt_decl.kind == AdtKind::Record
+            && !adt_decl.user_drop
+            && adt_decl.scope_addr.is_none()
+            && adt_decl.variants.len() == 1
+        {
+            let fields = adt_decl.variants[0].fields.clone();
+            // Prefer an explicitly named `input` field first, then scan remaining fields.
+            let mut order: Vec<usize> = Vec::with_capacity(fields.len());
+            for (i, f) in fields.iter().enumerate() {
+                if f.name == "input" {
+                    order.push(i);
+                }
+            }
+            for i in 0..fields.len() {
+                if !order.contains(&i) {
+                    order.push(i);
+                }
+            }
+            for fi in order {
+                let fty = self.mono.types.subst(fields[fi].ty, &args);
+                if let Some(inner) = self.resolve_for_close_plan(fty, depth + 1) {
+                    return Some(ForClosePlan::WrapField {
+                        field_idx: fi,
+                        inner: Box::new(inner),
+                    });
+                }
+            }
+        }
+
+        None
+    }
+
     pub(super) fn emit_for_close(
         &mut self,
         iter_local: Local,
-        close_fn: FnRef,
-        args: &[Ty],
-        scope_addrs: &[ScopeAddrSpec],
+        plan: &ForClosePlan,
         cancel_frame_limit: usize,
         span: Span,
     ) {
-        let closed: Vec<Ty> = args.iter().map(|t| self.closed(*t)).collect();
-        let closed_scope_addrs: Vec<ScopeAddr> = scope_addrs
-            .iter()
-            .map(|a| self.resolve_scope_addr(*a))
-            .collect();
-        let Some(f) = self
-            .mono
-            .instance_scoped(close_fn, closed, closed_scope_addrs, span)
-        else {
-            self.failed = true;
-            return;
+        self.emit_for_close_place(Place::local(iter_local), plan, cancel_frame_limit, span);
+    }
+
+    fn emit_for_close_place(
+        &mut self,
+        place: Place,
+        plan: &ForClosePlan,
+        cancel_frame_limit: usize,
+        span: Span,
+    ) {
+        match plan {
+            ForClosePlan::Direct {
+                close_fn,
+                args,
+                scope_addrs,
+            } => {
+                let closed: Vec<Ty> = args.iter().map(|t| self.closed(*t)).collect();
+                let closed_scope_addrs: Vec<ScopeAddr> = scope_addrs
+                    .iter()
+                    .map(|a| self.resolve_scope_addr(*a))
+                    .collect();
+                let Some(f) =
+                    self.mono
+                        .instance_scoped(*close_fn, closed, closed_scope_addrs, span)
+                else {
+                    self.failed = true;
+                    return;
+                };
+                let unit_ty = self.mono.module.tys.intern(TyKind::Unit);
+                let dummy = self.temp(unit_ty);
+                let next = self.new_block(span);
+                // Conservatively emit a cancel edge for any non-defer `close(self)`;
+                // `prune_non_suspending_cancel_edges` strips it if `f` does not suspend.
+                let cancel = if !self.in_defer_unwind {
+                    Some(self.build_cancel_block_below(cancel_frame_limit, span))
+                } else {
+                    None
+                };
+                self.terminate(
+                    Terminator::Call {
+                        callee: Callee::Direct(f),
+                        args: vec![Operand::Move(place)],
+                        dest: Place::local(dummy),
+                        target: next,
+                        cancel,
+                    },
+                    span,
+                );
+                self.cur = next;
+            }
+            ForClosePlan::WrapField { field_idx, inner } => {
+                let place_ty = self.place_ty_ir(&place);
+                let Some(TyKind::Adt { adt, args }) =
+                    place_ty.and_then(|t| self.tys().get(t).cloned())
+                else {
+                    self.failed = true;
+                    return;
+                };
+                let field_place = place.project(Projection::Field(FieldRef {
+                    adt,
+                    variant: VariantIdx(0),
+                    field: FieldIdx::from_index(*field_idx),
+                    args,
+                }));
+                self.emit_for_close_place(field_place, inner, cancel_frame_limit, span);
+            }
+        }
+    }
+
+    fn place_ty_ir(&self, place: &Place) -> Option<TyId> {
+        let mut ty = match place.root {
+            zil_ir::body::PlaceRoot::Local(l) => self.locals.get(l.index())?.ty,
+            zil_ir::body::PlaceRoot::Capture(c) => *self.captures.get(c as usize)?,
         };
-        let unit_ty = self.mono.module.tys.intern(TyKind::Unit);
-        let dummy = self.temp(unit_ty);
-        let next = self.new_block(span);
-        let close_susp = self
-            .mono
-            .fn_susp
-            .get(close_fn.0 as usize)
-            .copied()
-            .unwrap_or(false);
-        let cancel = if !self.in_defer_unwind && close_susp {
-            Some(self.build_cancel_block_below(cancel_frame_limit, span))
-        } else {
-            None
-        };
-        self.terminate(
-            Terminator::Call {
-                callee: Callee::Direct(f),
-                args: vec![Operand::Move(Place::local(iter_local))],
-                dest: Place::local(dummy),
-                target: next,
-                cancel,
-            },
-            span,
-        );
-        self.cur = next;
+        for proj in &place.projections {
+            match *proj {
+                Projection::Field(fref) => {
+                    ty = self
+                        .tys()
+                        .field_ty(fref.adt, fref.variant, fref.field, fref.args)?;
+                }
+                Projection::Deref
+                | Projection::CompactDeref(_)
+                | Projection::Index(_)
+                | Projection::ConstIndex(_)
+                | Projection::TupleField(_)
+                | Projection::ErrorArm(_) => return None,
+            }
+        }
+        Some(ty)
     }
 
     fn is_async_task_local(&self, local: Local) -> bool {
@@ -437,20 +589,8 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                         self.push(InstructionKind::SyncExit, span);
                     }
                     FrameCleanup::MergeRollback { .. } => {}
-                    FrameCleanup::ForClose {
-                        iter_local,
-                        close_fn,
-                        args,
-                        scope_addrs,
-                    } => {
-                        self.emit_for_close(
-                            iter_local,
-                            close_fn,
-                            &args,
-                            &scope_addrs,
-                            remaining_frames,
-                            span,
-                        );
+                    FrameCleanup::ForClose { iter_local, plan } => {
+                        self.emit_for_close(iter_local, &plan, remaining_frames, span);
                     }
                 }
             }
@@ -562,21 +702,9 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     } => {
                         self.emit_merge_rollback(target, lane_local, addr, span);
                     }
-                    FrameCleanup::ForClose {
-                        iter_local,
-                        close_fn,
-                        args,
-                        scope_addrs,
-                    } => {
+                    FrameCleanup::ForClose { iter_local, plan } => {
                         if !is_cancel {
-                            self.emit_for_close(
-                                iter_local,
-                                close_fn,
-                                &args,
-                                &scope_addrs,
-                                frame_idx,
-                                span,
-                            );
+                            self.emit_for_close(iter_local, &plan, frame_idx, span);
                         }
                     }
                 }

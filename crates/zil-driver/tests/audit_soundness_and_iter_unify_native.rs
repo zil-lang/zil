@@ -1,0 +1,903 @@
+//! Regression tests for P0 audit soundness fixes and `std.iter` unification:
+//! 1. `ScopePtr` (`T@p`) region invariance (rejects covariant shortening, vs covariant `T^p`).
+//! 2. Generic `for` consumers (`collect`, `fold_owned`, custom generics) and lazy adapter chains
+//!    (`iter.map`, `iter.filter`, nested `Map<Filter<...>>`) auto-invoking upstream `close(self)`
+//!    (both sync and suspending, plus single `Drop` on captured closure state).
+//! 3. Module-qualified `dyn Trait` fidelity verification across same-named traits in distinct modules.
+//! 4. AST-aware module suspend summary & transitive generic/callable forwarding in effective sigs.
+//! 5. `--ram-budget` alone rejecting unverified resumable `dyn Trait` dispatch (`E-ASYNC-RAM-BUDGET`).
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use zil_base::{FileId, ModuleId, ResultCategory, SourceUnit};
+use zil_driver::{
+    AsyncDeploymentPolicy, CodegenOptions, CompilationSession, CompileOptions, NativeBackend,
+    Optimization, Stage,
+};
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("zil_p0_audit_{tag}_{}_{}", std::process::id(), n));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn compile_source(
+    dir: &Path,
+    name: &str,
+    src: &str,
+    opts: &CompileOptions,
+) -> zil_driver::CompileReport {
+    let entry = dir.join(format!("{name}.zil"));
+    std::fs::write(&entry, src).expect("write source");
+    let mut session = CompilationSession::new();
+    session.compile_path(&entry, opts)
+}
+
+fn run_dual_native(dir: &Path, name: &str, src: &str, expected_exit: i32) {
+    #[allow(unused_mut)]
+    let mut backends = vec![("clang", NativeBackend::Clang)];
+    #[cfg(feature = "llvm-api")]
+    backends.push(("llvm_api", NativeBackend::LlvmApi));
+    let opts = [("o0", Optimization::O0), ("o2", Optimization::O2)];
+    for (bname, backend) in backends {
+        for (oname, opt) in opts {
+            let label = format!("{name}_{bname}_{oname}");
+            let out_bin = dir.join(&label);
+            let report = compile_source(
+                dir,
+                &label,
+                src,
+                &CompileOptions {
+                    stop_after: Stage::Build,
+                    optimization: opt,
+                    backend,
+                    output: Some(out_bin.clone()),
+                    codegen: CodegenOptions { units: 1, jobs: 1 },
+                    ..CompileOptions::default()
+                },
+            );
+            assert_eq!(
+                report.status,
+                ResultCategory::Success,
+                "{label} build failed: {:?}",
+                report.diagnostics
+            );
+            let run = Command::new(&out_bin).output().expect("execute binary");
+            assert_eq!(
+                run.status.code(),
+                Some(expected_exit),
+                "{label} exited with {:?} (expected {expected_exit})\nstdout: {}\nstderr: {}",
+                run.status.code(),
+                String::from_utf8_lossy(&run.stdout),
+                String::from_utf8_lossy(&run.stderr),
+            );
+        }
+    }
+}
+
+fn expect_safe_reject(dir: &Path, name: &str, src: &str, expected_tokens: &[&str]) {
+    let report = compile_source(
+        dir,
+        name,
+        src,
+        &CompileOptions {
+            stop_after: Stage::Verify,
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(
+        report.status,
+        ResultCategory::SafeReject,
+        "{name} expected SafeReject, got {:?}: {:?}",
+        report.status,
+        report.diagnostics
+    );
+    let combined = report
+        .diagnostics
+        .iter()
+        .map(|d| format!("{} {}", d.code, d.message))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .to_ascii_lowercase();
+    assert!(
+        expected_tokens
+            .iter()
+            .any(|tok| combined.contains(&tok.to_ascii_lowercase())),
+        "{name} diagnostics did not match any of {expected_tokens:?}:\n{combined}"
+    );
+}
+
+/// `ScopePtr` (`T@p`) region is strictly invariant and must never shorten covariantly
+/// via implied borrow outlives `(T@a)^b`, whereas shared borrows `T^a` remain covariant.
+#[test]
+fn scope_ptr_invariance_rejects_covariant_shortening_source_and_raw_wire() {
+    let dir = temp_dir("scope_invariance");
+
+    // Positive control: shared reference `i64^a` CAN shorten to `i64^b` when `(i64^a)^b` is in scope.
+    let pos_src = r#"
+fn shorten_ref<@a, @b>(w: (i64^a)^b) -> i64^b {
+    let inner = w.*
+    return inner.*^
+}
+
+fn main() -> i32 {
+    let v: i64 = 42
+    let r = v^
+    let w = r^
+    let out = shorten_ref(w)
+    if out.* == 42 { return 0 }
+    return 1
+}
+"#;
+    run_dual_native(&dir, "covariant_ref_control", pos_src, 0);
+
+    // Negative: `Node@a` MUST NOT shorten to `Node@b` even when `(Node@a)^b` is in scope,
+    // because scope identity (`T@p`) is invariant (`spec/scope.md §4.1`).
+    let neg_src = r#"
+struct Node {
+    v: i64;
+}
+
+fn bad_scope_ptr<@a, @b>(x: Node@a, _witness: (Node@a)^b) -> Node@b {
+    return x
+}
+
+fn main() -> i32 {
+    s: {
+        let p = Node { v: 7 }@s
+        let r = p^
+        let _ = bad_scope_ptr(p, r)
+    }
+    return 0
+}
+"#;
+    expect_safe_reject(
+        &dir,
+        "scope_ptr_covariant_shortening_rejected",
+        neg_src,
+        &["region", "scope", "outlive", "mismatch", "e-"],
+    );
+
+    // Independent IR/Wire check: lower valid `id_scope_ptr<@a, @b>(x: Node@a, _w: (Node@a)^b) -> Node@a`,
+    // then tamper the return type region to `Region(1)` (`@b`) and confirm `zil_check` rejects it.
+    let valid_for_tamper = r#"
+struct Node {
+    v: i64;
+}
+
+fn id_scope_ptr<@a, @b>(x: Node@a, _witness: (Node@a)^b) -> Node@a {
+    return x
+}
+
+fn main() -> i32 {
+    s: {
+        let p = Node { v: 7 }@s
+        let r = p^
+        let q = id_scope_ptr(p, r)
+        if q.v == 7 { return 0 }
+    }
+    return 1
+}
+"#;
+    let su = SourceUnit {
+        file_id: FileId(0),
+        module_id: ModuleId(0),
+        path: "main".to_string(),
+        text: valid_for_tamper.to_string(),
+    };
+    let parsed = zil_syntax::parse(&su);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let lowered = zil_typeck::lower_module(&parsed.module, zil_typeck::Limits::default())
+        .expect("lower valid module");
+    let cert = zil_solve::solve_module(&lowered.module, zil_solve::Budget { steps: 1_000_000 })
+        .expect("solve valid module");
+    zil_check::check_module(
+        lowered.module.clone(),
+        &cert,
+        zil_check::CheckBudget { steps: 1_000_000 },
+    )
+    .expect("honest check passes");
+
+    let mut tampered = lowered.module.clone();
+    let mut patched = false;
+    for f in &mut tampered.functions {
+        if f.name.contains("id_scope_ptr") {
+            let ret_kind = tampered.tys.kind(f.sig.result).clone();
+            if let zil_ir::body::TyKind::ScopePtr { pointee, addr, .. } = ret_kind {
+                let forged_ret = tampered.tys.intern(zil_ir::body::TyKind::ScopePtr {
+                    pointee,
+                    region: zil_ir::body::Region::Param(1),
+                    addr,
+                });
+                f.sig.result = forged_ret;
+                f.body.locals[0].ty = forged_ret;
+                patched = true;
+            }
+        }
+    }
+    assert!(patched, "expected to find id_scope_ptr returning ScopePtr");
+    assert!(
+        zil_solve::solve_module(&tampered, zil_solve::Budget { steps: 1_000_000 }).is_err(),
+        "solver must reject tampered ScopePtr region shortening"
+    );
+    assert!(
+        zil_check::check_module(tampered, &cert, zil_check::CheckBudget { steps: 1_000_000 },)
+            .is_err(),
+        "independent zil-check must reject tampered ScopePtr region shortening"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Generic `for` consumers (`collect`, `fold_owned`, custom generics with `break`/`return`)
+/// and lazy adapter chains (`iter.map`, `iter.filter`, nested `Map<Filter<...>>`) must auto-invoke
+/// upstream `fn close(self)` exactly once (including suspending `close`), drop captured closure
+/// state exactly once, and reject suspending wrapped `close` inside `sync { ... }`.
+#[test]
+fn generic_iter_and_adapter_chains_auto_close_sync_and_suspending_native() {
+    let dir = temp_dir("generic_for_close");
+    let src = r#"
+import std.iter
+import std.task
+
+struct ClosableRange<@a> {
+    cur: i64;
+    end: i64;
+    closes: AtomicI32^a;
+}
+
+impl<@a> iter.Iterator for ClosableRange<@a> {
+    type Item = i64;
+    fn next(self: Self~) -> Option<i64> {
+        if self.cur >= self.end {
+            return Option.None()
+        }
+        let v = self.cur
+        self.cur += 1
+        return Option.Some(v)
+    }
+}
+
+impl<@a> ClosableRange<@a> {
+    fn close(self) {
+        let _ = atomic_fetch_add_ordered(self.closes, 1, MemoryOrder.SeqCst)
+    }
+}
+
+struct SuspClosable<@a> {
+    cur: i64;
+    end: i64;
+    sig: task.Signal^a;
+    closes: AtomicI32^a;
+}
+
+impl<@a> iter.Iterator for SuspClosable<@a> {
+    type Item = i64;
+    fn next(self: Self~) -> Option<i64> {
+        if self.cur >= self.end {
+            return Option.None()
+        }
+        let v = self.cur
+        self.cur += 1
+        return Option.Some(v)
+    }
+}
+
+impl<@a> SuspClosable<@a> {
+    fn close(self) {
+        self.sig.wait()
+        let _ = atomic_fetch_add_ordered(self.closes, 1, MemoryOrder.SeqCst)
+    }
+}
+
+struct DropMark<@a> {
+    drops: AtomicI32^a;
+    bias: i64;
+}
+
+impl<@a> Drop for DropMark<@a> {
+    fn drop(self: Self~) {
+        let _ = atomic_fetch_add_ordered(self.drops, 1, MemoryOrder.SeqCst)
+    }
+}
+
+fn take_first<I: iter.Iterator>(it: I) -> Option<I.Item> {
+    for x in it {
+        return Option.Some(x)
+    }
+    return Option.None()
+}
+
+fn break_after_two<I: iter.Iterator>(it: I) -> i64 {
+    var count: i64 = 0
+    for _ in it {
+        count += 1
+        if count == 2 {
+            break
+        }
+    }
+    return count
+}
+
+fn main() -> i32 {
+    let closes = AtomicI32.new(0)
+    let drops = AtomicI32.new(0)
+
+    // 1. Generic `iter.collect` on closable iterator.
+    match iter.collect(ClosableRange { cur: 1, end: 5, closes: closes^ }) {
+        .ok(c1) => {
+            let v1 = iter.into_vec(c1)
+            if v1.len() != 4 || atomic_load_ordered(closes^, MemoryOrder.SeqCst) != 1 { return 1 }
+        },
+        .err(_) => { return 11 },
+    }
+
+    // 2. Generic `iter.fold_owned` on closable iterator.
+    var add = (a: i64, b: i64) => a + b
+    let s2 = iter.fold_owned(ClosableRange { cur: 1, end: 5, closes: closes^ }, 0, add~)
+    if s2 != 10 || atomic_load_ordered(closes^, MemoryOrder.SeqCst) != 2 { return 2 }
+
+    // 3. Custom generic early `return` inside `for`.
+    match take_first(ClosableRange { cur: 10, end: 20, closes: closes^ }) {
+        Option.Some(v) => {
+            if v != 10 { return 3 }
+        },
+        Option.None() => { return 3 },
+    }
+    if atomic_load_ordered(closes^, MemoryOrder.SeqCst) != 3 { return 4 }
+
+    // 4. Custom generic early `break` inside `for`.
+    let c4 = break_after_two(ClosableRange { cur: 0, end: 10, closes: closes^ })
+    if c4 != 2 || atomic_load_ordered(closes^, MemoryOrder.SeqCst) != 4 { return 5 }
+
+    // 5. Direct `for` with `break` over `iter.map(ClosableRange, move-closure owning DropMark)`.
+    var sum5: i64 = 0
+    let m5 = DropMark { drops: drops^, bias: 100 }
+    for x in iter.map(ClosableRange { cur: 1, end: 6, closes: closes^ }, move(v: i64) => v + m5.bias) {
+        sum5 += x
+        if x == 102 {
+            break
+        }
+    }
+    if sum5 != 203 || atomic_load_ordered(closes^, MemoryOrder.SeqCst) != 5 || atomic_load_ordered(drops^, MemoryOrder.SeqCst) != 1 {
+        return 6
+    }
+
+    // 6. Nested `iter.map(iter.filter(ClosableRange, pred_with_DropMark), cb_with_DropMark)`
+    // passed into generic `iter.collect`!
+    let mf = DropMark { drops: drops^, bias: 2 }
+    let mm = DropMark { drops: drops^, bias: 10 }
+    let nested = iter.map(
+        iter.filter(
+            ClosableRange { cur: 1, end: 7, closes: closes^ },
+            move(v: i64^) => v.* % mf.bias == 0,
+        ),
+        move(v: i64) => v * mm.bias,
+    )
+    match iter.collect(nested) {
+        .ok(c6) => {
+            let v6 = iter.into_vec(c6)
+            // Evens in 1..7 are [2, 4, 6] -> [20, 40, 60]
+            if v6.len() != 3 || v6.at(0).* != 20 || v6.at(2).* != 60 { return 7 }
+        },
+        .err(_) => { return 12 },
+    }
+    if atomic_load_ordered(closes^, MemoryOrder.SeqCst) != 6 { return 8 }
+    if atomic_load_ordered(drops^, MemoryOrder.SeqCst) != 3 { return 9 }
+
+    // 7. Suspending `close(self)` wrapped inside `iter.map` and consumed by generic `iter.fold_owned`.
+    let sig = task.Signal.new()
+    let waker = go {
+        task.sleep_ms(5)
+        sig.fire()
+    }
+    let susp_pipe = iter.map(
+        SuspClosable { cur: 1, end: 4, sig: sig^, closes: closes^ },
+        (v: i64) => v * 3,
+    )
+    var add2 = (a: i64, b: i64) => a + b
+    let s7 = iter.fold_owned(susp_pipe, 0, add2~)
+    waker.wait()
+    // [1, 2, 3] * 3 = [3, 6, 9] -> 18; suspending close ran once -> closes == 7
+    if s7 != 18 || atomic_load_ordered(closes^, MemoryOrder.SeqCst) != 7 { return 10 }
+
+    return 0
+}
+"#;
+    run_dual_native(&dir, "generic_for_close", src, 0);
+
+    // Negative: suspending upstream `close(self)` wrapped inside `iter.map` MUST be rejected
+    // inside `sync { ... }` (proving `resolve_for_close_plan` + `async_verify` close the loop).
+    let neg_sync_src = r#"
+import std.iter
+import std.task
+
+struct SuspClosable<@a> {
+    cur: i64;
+    sig: task.Signal^a;
+}
+
+impl<@a> iter.Iterator for SuspClosable<@a> {
+    type Item = i64;
+    fn next(self: Self~) -> Option<i64> {
+        if self.cur >= 1 { return Option.None() }
+        self.cur += 1
+        return Option.Some(1)
+    }
+}
+
+impl<@a> SuspClosable<@a> {
+    fn close(self) {
+        self.sig.wait()
+    }
+}
+
+fn main() -> i32 {
+    let sig = task.Signal.new()
+    sync {
+        let p = iter.map(SuspClosable { cur: 0, sig: sig^ }, (x: i64) => x + 1)
+        let _ = iter.collect(p)
+    }
+    return 0
+}
+"#;
+    expect_safe_reject(
+        &dir,
+        "suspending_wrapped_close_in_sync_rejected",
+        neg_sync_src,
+        &["sync", "suspend"],
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Multi-module same-named `dyn Trait` (`mod_a.Op` with `with sync` vs `mod_b.Op` resumable):
+/// honest build + native execution succeeds, module-qualified fidelity rejects tampering
+/// `mod_b.Op`'s `sync_only = true` even though `mod_a.Op` IS `with sync`, and bare
+/// `check_fidelity` without module paths fails closed on ambiguous short name `Op`.
+#[test]
+fn multi_module_same_named_dyn_trait_fidelity_accepts_honest_and_rejects_tamper() {
+    let dir = temp_dir("multi_mod_dyn");
+
+    let mod_a_src = r#"
+pub trait Op {
+    fn run(self: Self^) -> i64 with sync;
+}
+
+pub struct SyncA {
+    pub v: i64;
+}
+
+impl Op for SyncA {
+    fn run(self: Self^) -> i64 with sync {
+        return self.v
+    }
+}
+"#;
+    let mod_b_src = r#"
+pub trait Op {
+    fn run(self: Self^) -> i64;
+}
+
+pub struct AsyncB {
+    pub v: i64;
+}
+
+impl Op for AsyncB {
+    fn run(self: Self^) -> i64 {
+        yield_now()
+        return self.v
+    }
+}
+"#;
+    let main_src = r#"
+import mod_a
+import mod_b
+
+fn call_a(o: Box<dyn mod_a.Op>^) -> i64 with sync {
+    return o.run()
+}
+
+fn call_b(o: Box<dyn mod_b.Op>^) -> i64 {
+    return o.run()
+}
+
+fn main() -> i32 {
+    let a = box_new::<dyn mod_a.Op>(mod_a.SyncA { v: 19 })
+    let b = box_new::<dyn mod_b.Op>(mod_b.AsyncB { v: 23 })
+    var ra: i64 = 0
+    var rb: i64 = 0
+    match a {
+        .ok(ba) => {
+            sync {
+                ra = call_a(ba^)
+            }
+        },
+        .err(_) => { return 2 },
+    }
+    match b {
+        .ok(bb) => {
+            rb = call_b(bb^)
+        },
+        .err(_) => { return 3 },
+    }
+    if ra + rb == 42 { return 0 }
+    return 1
+}
+"#;
+
+    let mod_a_path = dir.join("mod_a.zil");
+    let mod_b_path = dir.join("mod_b.zil");
+    let main_path = dir.join("main.zil");
+    std::fs::write(&mod_a_path, mod_a_src).expect("write mod_a");
+    std::fs::write(&mod_b_path, mod_b_src).expect("write mod_b");
+    std::fs::write(&main_path, main_src).expect("write main");
+
+    // 1. Honest dual-backend native build + run succeeds!
+    #[allow(unused_mut)]
+    let mut backends = vec![("clang", NativeBackend::Clang)];
+    #[cfg(feature = "llvm-api")]
+    backends.push(("llvm_api", NativeBackend::LlvmApi));
+    for (bname, backend) in backends {
+        let out_bin = dir.join(format!("multi_mod_{bname}"));
+        let mut session = CompilationSession::new();
+        let rep = session.compile_path(
+            &main_path,
+            &CompileOptions {
+                stop_after: Stage::Build,
+                optimization: Optimization::O2,
+                backend,
+                output: Some(out_bin.clone()),
+                codegen: CodegenOptions { units: 1, jobs: 1 },
+                ..CompileOptions::default()
+            },
+        );
+        assert_eq!(
+            rep.status,
+            ResultCategory::Success,
+            "honest multi-module build failed ({bname}): {:?}",
+            rep.diagnostics
+        );
+        let run = Command::new(&out_bin).output().expect("run binary");
+        assert_eq!(run.status.code(), Some(0));
+    }
+
+    // 2. Direct `check_fidelity_with_modules` tamper test.
+    let su_a = SourceUnit {
+        file_id: FileId(0),
+        module_id: ModuleId(0),
+        path: "mod_a".to_string(),
+        text: mod_a_src.to_string(),
+    };
+    let su_b = SourceUnit {
+        file_id: FileId(1),
+        module_id: ModuleId(1),
+        path: "mod_b".to_string(),
+        text: mod_b_src.to_string(),
+    };
+    let su_main = SourceUnit {
+        file_id: FileId(2),
+        module_id: ModuleId(2),
+        path: "main".to_string(),
+        text: main_src.to_string(),
+    };
+    let pa = zil_syntax::parse(&su_a);
+    let pb = zil_syntax::parse(&su_b);
+    let pm = zil_syntax::parse(&su_main);
+    assert!(pa.diagnostics.is_empty() && pb.diagnostics.is_empty() && pm.diagnostics.is_empty());
+
+    let inputs = [
+        zil_typeck::ModuleInput {
+            path: "mod_a".to_string(),
+            ast: &pa.module,
+        },
+        zil_typeck::ModuleInput {
+            path: "mod_b".to_string(),
+            ast: &pb.module,
+        },
+        zil_typeck::ModuleInput {
+            path: "main".to_string(),
+            ast: &pm.module,
+        },
+    ];
+    let lowered = zil_typeck::lower_program(&inputs, zil_typeck::Limits::default(), None)
+        .expect("lower multi-module program");
+
+    let named_asts = [
+        ("mod_a", &pa.module),
+        ("mod_b", &pb.module),
+        ("main", &pm.module),
+    ];
+    zil_check::check_fidelity_with_modules(&lowered.module, &lowered.source_map, &named_asts)
+        .expect("honest module-qualified fidelity must pass");
+
+    // Tamper `mod_b.Op`'s slot to forge `sync_only = true`: MUST be rejected even though
+    // `mod_a.Op` has `with sync`!
+    let mut tampered = lowered.module.clone();
+    let mod_b_dyn_id = tampered
+        .dyn_impls
+        .iter()
+        .find_map(|di| {
+            let def = tampered.tys.get_dyn(di.dyn_id)?;
+            (def.name == "mod_b.Op").then_some(di.dyn_id)
+        })
+        .expect("expected mod_b.Op in dyn_impls");
+    {
+        let def = tampered.tys.get_dyn_mut(mod_b_dyn_id).expect("dyn def");
+        for s in &mut def.slots {
+            assert!(!s.sync_only, "mod_b.Op.run must start resumable");
+            s.sync_only = true;
+        }
+    }
+    let err = zil_check::check_fidelity_with_modules(&tampered, &lowered.source_map, &named_asts)
+        .expect_err("forging sync_only=true on mod_b.Op must fail fidelity check");
+    assert!(
+        format!("{err:?}").to_ascii_lowercase().contains("sync"),
+        "expected sync mismatch diagnostic, got: {err:?}"
+    );
+
+    // Calling legacy bare `check_fidelity` without module paths must fail closed on ambiguity.
+    let bare_asts = [&pa.module, &pb.module, &pm.module];
+    assert!(
+        zil_check::check_fidelity(&lowered.module, &lowered.source_map, &bare_asts).is_err(),
+        "bare check_fidelity without module paths must fail closed on ambiguous trait name `Op`"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// AST-aware suspend summary avoids same-named method false positives (`SyncS.run` vs `AsyncS.run`)
+/// and propagates transitive generic trait/callable forwarding and invoked suspending closures.
+#[test]
+fn ast_suspend_summary_disambiguates_methods_and_tracks_generic_forwarding() {
+    use zil_typeck::{EffectiveSuspendCondition, ModuleInput, extract_effective_signature};
+
+    let src = r#"
+pub struct SyncS {
+    v: i64;
+}
+
+impl SyncS {
+    pub fn run(self: Self^) -> i64 {
+        return self.v
+    }
+}
+
+pub struct AsyncS {
+    v: i64;
+}
+
+impl AsyncS {
+    pub fn run(self: Self^) -> i64 {
+        yield_now()
+        return self.v
+    }
+}
+
+pub fn call_sync(s: SyncS^) -> i64 {
+    return s.run()
+}
+
+pub fn call_async(a: AsyncS^) -> i64 {
+    return a.run()
+}
+
+pub trait Work {
+    fn step(self: Self^) -> i64;
+    fn peek(self: Self^) -> i64 with sync;
+}
+
+fn helper_trait<T: Work>(x: T^) -> i64 {
+    return x.step()
+}
+
+pub fn fwd_trait<T: Work>(x: T^) -> i64 {
+    return helper_trait(x)
+}
+
+fn helper_peek<T: Work>(x: T^) -> i64 {
+    return x.peek()
+}
+
+pub fn fwd_peek<T: Work>(x: T^) -> i64 {
+    return helper_peek(x)
+}
+
+fn helper_cb<F: Fn() -> i64>(f: F) -> i64 {
+    return f()
+}
+
+pub fn fwd_cb<F: Fn() -> i64>(f: F) -> i64 {
+    return helper_cb(f)
+}
+
+pub fn call_cb_with_susp_closure() -> i64 {
+    return helper_cb(() => {
+        yield_now()
+        return 3
+    })
+}
+
+pub fn call_cb_with_sync_closure() -> i64 {
+    return helper_cb(() => 4)
+}
+"#;
+
+    let su = SourceUnit {
+        file_id: FileId(0),
+        module_id: ModuleId(0),
+        path: "pkg".to_string(),
+        text: src.to_string(),
+    };
+    let parsed = zil_syntax::parse(&su);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let inputs = [ModuleInput {
+        path: "pkg".to_string(),
+        ast: &parsed.module,
+    }];
+    let sig = extract_effective_signature(&inputs, 0, src).expect("extract effective sig");
+
+    assert!(
+        !sig.functions["call_sync"].may_suspend,
+        "call_sync calling SyncS.run must NOT false-positive from unrelated AsyncS.run"
+    );
+    assert!(
+        sig.functions["call_async"].may_suspend,
+        "call_async calling AsyncS.run must be marked may_suspend"
+    );
+    assert!(
+        sig.functions["fwd_trait"]
+            .suspend_conditions
+            .iter()
+            .any(|c| matches!(
+                c,
+                EffectiveSuspendCondition::TraitMethod {
+                    type_param: 0,
+                    method,
+                    ..
+                } if method == "step"
+            )),
+        "fwd_trait must propagate TraitMethod(step) through helper_trait: {:?}",
+        sig.functions["fwd_trait"].suspend_conditions
+    );
+    assert!(
+        sig.functions["fwd_peek"].suspend_conditions.is_empty(),
+        "fwd_peek calling only `with sync` method must have empty suspend_conditions: {:?}",
+        sig.functions["fwd_peek"].suspend_conditions
+    );
+    assert!(
+        sig.functions["fwd_cb"]
+            .suspend_conditions
+            .contains(&EffectiveSuspendCondition::CallableParam { param_index: 0 }),
+        "fwd_cb must propagate CallableParam(0) through helper_cb: {:?}",
+        sig.functions["fwd_cb"].suspend_conditions
+    );
+    assert!(
+        sig.functions["call_cb_with_susp_closure"].may_suspend,
+        "passing suspending closure to invoked callback helper must mark caller may_suspend"
+    );
+    assert!(
+        !sig.functions["call_cb_with_sync_closure"].may_suspend,
+        "passing pure sync closure to invoked callback helper must remain sync"
+    );
+}
+
+/// Enabling `--ram-budget` alone (without `--no-heap` or `--fallible-capacity`) must
+/// reject unverified resumable `dyn Trait` dispatch with `E-ASYNC-RAM-BUDGET`, while
+/// accepting `with sync` `dyn Trait` dispatch.
+#[test]
+fn ram_budget_alone_rejects_resumable_dyn_and_accepts_with_sync_dyn() {
+    let dir = temp_dir("ram_budget_dyn");
+    let budget_only = AsyncDeploymentPolicy {
+        ram_budget_bytes: Some(1_000_000),
+        ..AsyncDeploymentPolicy::default()
+    };
+
+    let resumable_dyn_src = r#"
+trait Worker {
+    fn work(self: Self^) -> i64;
+}
+
+struct W {
+    v: i64;
+}
+
+impl Worker for W {
+    fn work(self: Self^) -> i64 {
+        yield_now()
+        return self.v
+    }
+}
+
+fn dispatch(w: Box<dyn Worker>^) -> i64 {
+    return w.work()
+}
+
+fn main() -> i32 {
+    match box_new::<dyn Worker>(W { v: 1 }) {
+        .ok(bw) => {
+            if dispatch(bw^) == 1 { return 0 }
+            return 1
+        },
+        .err(_) => { return 2 },
+    }
+}
+"#;
+    let rep_reject = compile_source(
+        &dir,
+        "ram_budget_resumable_dyn",
+        resumable_dyn_src,
+        &CompileOptions {
+            stop_after: Stage::Verify,
+            async_policy: budget_only.clone(),
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(
+        rep_reject.status,
+        ResultCategory::SafeReject,
+        "ram_budget alone must reject resumable dyn dispatch: {:?}",
+        rep_reject.diagnostics
+    );
+    assert!(
+        rep_reject
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E-ASYNC-RAM-BUDGET"),
+        "expected E-ASYNC-RAM-BUDGET diagnostic, got: {:?}",
+        rep_reject.diagnostics
+    );
+
+    let sync_dyn_src = r#"
+trait SyncWorker {
+    fn work(self: Self^) -> i64 with sync;
+}
+
+struct SW {
+    v: i64;
+}
+
+impl SyncWorker for SW {
+    fn work(self: Self^) -> i64 with sync {
+        return self.v
+    }
+}
+
+fn dispatch(w: Box<dyn SyncWorker>^) -> i64 with sync {
+    return w.work()
+}
+
+fn main() -> i32 {
+    match box_new::<dyn SyncWorker>(SW { v: 1 }) {
+        .ok(bw) => {
+            if dispatch(bw^) == 1 { return 0 }
+            return 1
+        },
+        .err(_) => { return 2 },
+    }
+}
+"#;
+    let rep_ok = compile_source(
+        &dir,
+        "ram_budget_sync_dyn",
+        sync_dyn_src,
+        &CompileOptions {
+            stop_after: Stage::Verify,
+            async_policy: budget_only,
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(
+        rep_ok.status,
+        ResultCategory::Success,
+        "ram_budget alone must accept with-sync dyn dispatch: {:?}",
+        rep_ok.diagnostics
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
