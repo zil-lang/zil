@@ -89,7 +89,7 @@ spin:\n\
   %busy = icmp ne i32 %v, 0\n\
   br i1 %busy, label %spin, label %try_acq\n\
 try_acq:\n\
-  %cas = cmpxchg weak ptr @__zil_noheap_pool_lock, i32 0, i32 1 acquire monotonic\n\
+  %cas = cmpxchg ptr @__zil_noheap_pool_lock, i32 0, i32 1 acq_rel acquire\n\
   %ok = extractvalue {{ i32, i1 }} %cas, 1\n\
   br i1 %ok, label %done, label %spin\n\
 done:\n\
