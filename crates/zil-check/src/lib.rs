@@ -24,8 +24,8 @@ pub use zil_semantics::{
     ASYNC_TIMER_SHARD_BYTES, ASYNC_TIMER_SHARDS_COUNT, ASYNC_WAIT_NODE_BYTES, ASYNC_WAKER_BYTES,
     ASYNC_WORKER_Q_BYTES, ASYNC_WORKER_QS_COUNT, AsyncDeploymentViolation,
     HOST_SCOPE_SLAB_HEADER_BYTES, HOST_SCOPE_SLAB_MAX_BYTES, HOST_SCOPE_SLAB_MIN_BYTES,
-    NO_HEAP_TIMER_POOL_BYTES, Violation, ViolationKind, host_multi_scope_slabs_upper_bound,
-    host_single_scope_slabs_bytes,
+    NO_HEAP_TIMER_POOL_BYTES, Violation, ViolationKind, host_heterogeneous_scope_slabs_upper_bound,
+    host_multi_scope_slabs_upper_bound, host_single_scope_slabs_bytes,
 };
 
 use zil_base::{AsyncCapacityReport, AsyncDeploymentPolicy};

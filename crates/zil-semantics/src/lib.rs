@@ -25,8 +25,8 @@ pub use async_deployment::{
     ASYNC_TIMER_SHARD_BYTES, ASYNC_TIMER_SHARDS_COUNT, ASYNC_WAIT_NODE_BYTES, ASYNC_WAKER_BYTES,
     ASYNC_WORKER_Q_BYTES, ASYNC_WORKER_QS_COUNT, AsyncDeploymentViolation,
     HOST_SCOPE_SLAB_HEADER_BYTES, HOST_SCOPE_SLAB_MAX_BYTES, HOST_SCOPE_SLAB_MIN_BYTES,
-    NO_HEAP_TIMER_POOL_BYTES, host_multi_scope_slabs_upper_bound, host_single_scope_slabs_bytes,
-    verify_async_deployment,
+    NO_HEAP_TIMER_POOL_BYTES, host_heterogeneous_scope_slabs_upper_bound,
+    host_multi_scope_slabs_upper_bound, host_single_scope_slabs_bytes, verify_async_deployment,
 };
 pub use async_verify::{
     compute_stackless_suspend_summary, dyn_slot_suspends, is_stackless_suspend_intrinsic,

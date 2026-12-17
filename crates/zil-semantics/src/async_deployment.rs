@@ -13,7 +13,7 @@ use zil_base::{
 };
 use zil_ir::body::{
     AdtKind, Callee, ClosureId, ConstValue, FnId, InstructionKind, IntrinsicOp, Local, Module,
-    OpaqueTy, Operand, Rvalue, ScopeAddr, Terminator, TyId, TyKind, TyTable,
+    Mutability, OpaqueTy, Operand, PlaceRoot, Rvalue, ScopeAddr, Terminator, TyId, TyKind, TyTable,
 };
 
 use crate::async_verify::compute_stackless_suspend_summary;
@@ -127,6 +127,49 @@ pub fn host_single_scope_slabs_bytes(count: u64, block_bytes: u64) -> Option<u64
             });
     }
     Some(total)
+}
+
+/// Provably sound worst-case total slab bytes allocated by host `@__zil_async_scope_alloc`
+/// (`task.rs`) for `count` fresh task blocks of heterogeneous sizes each `<= max_block_bytes`
+/// inside a single `%__zil_async_scope`.
+///
+/// Any sequence of `count` allocations `a_1, ..., a_count <= M` (16-byte aligned) allocates
+/// `r` pre-cap slabs (`s_1, ..., s_r < 65_536`, with `0 <= r <= min(4, count)` because
+/// `s_1 >= 4096` and `s_{i+1} >= 2 * s_i`) followed by capped slabs of size
+/// `S_cap = max(M + 16, 65_536)`.
+/// - Each pre-cap slab `i` (`1 <= i <= r`) satisfies both `s_i <= B0 << (i - 1)` (where
+///   `B0 = max(M + 16, 4096)`) and `s_i < 65_536 >> (r - i)`.
+/// - Every capped slab that overflows to trigger another slab must absorb at least
+///   `per_cap = (S_cap - 16) / M` allocations (otherwise `(k + 1) * M <= S_cap - 16`,
+///   contradicting overflow). Since the `r` pre-cap slabs absorb at least `r` allocations,
+///   at most `ceil((count - r) / per_cap)` capped slabs are allocated.
+/// - Also bounded above by `count * S_cap` (each fresh allocation triggers at most one slab).
+pub fn host_heterogeneous_scope_slabs_upper_bound(count: u64, max_block_bytes: u64) -> Option<u64> {
+    if count == 0 {
+        return Some(0);
+    }
+    let aligned = align_up(max_block_bytes, 16)?.max(16);
+    let need = aligned.checked_add(HOST_SCOPE_SLAB_HEADER_BYTES)?;
+    let b0 = need.max(HOST_SCOPE_SLAB_MIN_BYTES);
+    let s_cap = need.max(HOST_SCOPE_SLAB_MAX_BYTES);
+    let per_cap = ((s_cap - HOST_SCOPE_SLAB_HEADER_BYTES) / aligned).max(1);
+    let max_r = count.min(4);
+    let mut worst = 0u64;
+    for r in 0..=max_r {
+        let mut pre_sum = 0u64;
+        for i in 1..=r {
+            let by_b0 = b0.checked_shl((i - 1) as u32).unwrap_or(u64::MAX);
+            let by_cap = HOST_SCOPE_SLAB_MAX_BYTES >> (r - i);
+            pre_sum = pre_sum.checked_add(by_b0.min(by_cap))?;
+        }
+        let rem = count - r;
+        let cap_slabs = rem.div_ceil(per_cap);
+        let cap_bytes = cap_slabs.checked_mul(s_cap)?;
+        let total = pre_sum.checked_add(cap_bytes)?;
+        worst = worst.max(total);
+    }
+    let trivial_cap = count.checked_mul(s_cap)?;
+    Some(worst.min(trivial_cap))
 }
 
 /// Sound worst-case total host bump-slab bytes across `live_scopes` scopes sharing `total_tasks`
@@ -863,8 +906,20 @@ fn block_in_loop(body: &zil_ir::body::Body, start_bi: usize) -> bool {
     false
 }
 
-/// Finds a constant `i64` assigned to `local` in `body` (for static `TaskGroup.new(N)` sizing).
+/// Proves that `op` evaluates to a single non-negative constant `i64` in `body`
+/// (for static `TaskGroup.new(N)` sizing).
+///
+/// Rejects function parameters, locals with multiple assignments or non-constant
+/// assignments, `Call` outputs, `Replace`/`Swap` targets, and any local whose
+/// mutable reference or raw address is taken.
 fn resolve_const_i64(body: &zil_ir::body::Body, op: &Operand) -> Option<u64> {
+    resolve_const_i64_inner(body, op, 8)
+}
+
+fn resolve_const_i64_inner(body: &zil_ir::body::Body, op: &Operand, depth: u8) -> Option<u64> {
+    if depth == 0 {
+        return None;
+    }
     match op {
         Operand::Const(ConstValue::Int { bits, .. }) => {
             let signed = *bits as i64;
@@ -876,22 +931,77 @@ fn resolve_const_i64(body: &zil_ir::body::Body, op: &Operand) -> Option<u64> {
         }
         Operand::Copy(p) | Operand::Move(p) => {
             let l: Local = p.as_local()?;
+            if body.is_param(l) {
+                return None;
+            }
+            let target_root = PlaceRoot::Local(l);
+            let mut assign_count = 0usize;
+            let mut unique_rhs: Option<&Operand> = None;
             for block in &body.blocks {
                 for inst in &block.instructions {
-                    if let InstructionKind::Assign {
-                        dest,
-                        value: Rvalue::Use(Operand::Const(ConstValue::Int { bits, .. })),
-                    } = &inst.kind
-                        && dest.as_local() == Some(l)
-                    {
-                        let signed = *bits as i64;
-                        if signed >= 0 {
-                            return Some(signed as u64);
+                    match &inst.kind {
+                        InstructionKind::Assign { dest, value } => {
+                            if matches!(
+                                value,
+                                Rvalue::Ref {
+                                    mutability: Mutability::Exclusive,
+                                    place,
+                                    ..
+                                } | Rvalue::SliceRef {
+                                    mutability: Mutability::Exclusive,
+                                    place,
+                                    ..
+                                } | Rvalue::AddrOf { place, .. }
+                                if place.root == target_root
+                            ) {
+                                return None;
+                            }
+                            if dest.root == target_root {
+                                assign_count += 1;
+                                if assign_count > 1 || dest.as_local() != Some(l) {
+                                    return None;
+                                }
+                                if let Rvalue::Use(inner) = value {
+                                    unique_rhs = Some(inner);
+                                } else {
+                                    return None;
+                                }
+                            }
                         }
+                        InstructionKind::Replace { place, old, .. } => {
+                            if place.root == target_root || *old == l {
+                                return None;
+                            }
+                        }
+                        InstructionKind::Swap { left, right } => {
+                            if left.root == target_root || right.root == target_root {
+                                return None;
+                            }
+                        }
+                        InstructionKind::Drop { .. }
+                        | InstructionKind::Abandon { .. }
+                        | InstructionKind::StorageLive(_)
+                        | InstructionKind::StorageDead(_)
+                        | InstructionKind::ScopeEnter(_)
+                        | InstructionKind::ScopeExit { .. }
+                        | InstructionKind::UnsafeEnter
+                        | InstructionKind::UnsafeExit
+                        | InstructionKind::SyncEnter
+                        | InstructionKind::SyncExit
+                        | InstructionKind::RegisterDefer { .. } => {}
                     }
                 }
+                if let Terminator::Call { dest, .. } = &block.terminator
+                    && dest.root == target_root
+                {
+                    return None;
+                }
             }
-            None
+            if assign_count == 1 {
+                resolve_const_i64_inner(body, unique_rhs?, depth - 1)
+            } else {
+                None
+            }
         }
         Operand::Const(_) | Operand::Pooled(_) => None,
     }
@@ -998,12 +1108,12 @@ pub fn verify_async_deployment(
                     Callee::Intrinsic(IntrinsicOp::GoSpawn) => {
                         has_any_go_spawn = true;
                         has_infallible_go_spawn = true;
-                        if policy.no_heap && policy.default_group_capacity.is_none() {
+                        if policy.no_heap && policy.default_group_capacity.unwrap_or(0) == 0 {
                             return Err(AsyncDeploymentViolation {
                                 function: fid,
                                 code: "E-ASYNC-NO-HEAP",
                                 message: format!(
-                                    "unbounded `go` in `{}` requires general heap allocation under `--no-heap`; configure `--default-task-capacity` or use a bounded `task.Group` (`spec/async.md §10.3`)",
+                                    "unbounded `go` in `{}` requires general heap allocation under `--no-heap`; configure a non-zero `--default-task-capacity` or use a bounded `task.Group` (`spec/async.md §10.3`)",
                                     func.name
                                 ),
                             });
@@ -1055,6 +1165,16 @@ pub fn verify_async_deployment(
                         uses_bounded_async = true;
                         if args.len() < 2 {
                             has_unbounded_host_try_reserve = true;
+                            if policy.no_heap && policy.default_group_capacity.unwrap_or(0) == 0 {
+                                return Err(AsyncDeploymentViolation {
+                                    function: fid,
+                                    code: "E-ASYNC-NO-HEAP",
+                                    message: format!(
+                                        "default-pool `task.try_reserve` in `{}` requires a non-zero `--default-task-capacity` under `--no-heap` (or use a bounded `TaskGroup`) (`spec/async.md §4.6, §10.3`)",
+                                        func.name
+                                    ),
+                                });
+                            }
                         }
                     }
                     Callee::Intrinsic(
@@ -1583,7 +1703,42 @@ pub fn verify_async_deployment(
         }
     }
 
-    // 5. Enforce `--fallible-capacity` proof obligations (`§4.5, §10.3, §10.4.3–4`).
+    // Propagate nested `go` spawns performed inside spawned closures (bounded when acyclic).
+    let mut spawn_subtree_go: Vec<Option<u64>> =
+        total_peaks.iter().map(|p| p.map(u64::from)).collect();
+    for _ in 0..=n {
+        let mut changed = false;
+        for fi in 0..n {
+            if !reachable[fi] || in_cycle[fi] {
+                continue;
+            }
+            let mut max_child_sub: Option<u64> = Some(0);
+            for &ci in &fn_spawn_callees[fi] {
+                if ci < n && ci != fi {
+                    max_child_sub = match (max_child_sub, spawn_subtree_go[ci]) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        _ => None,
+                    };
+                }
+            }
+            let next_val = match (total_peaks[fi], max_child_sub) {
+                (Some(d), Some(sub)) => {
+                    let d64 = u64::from(d);
+                    d64.checked_mul(sub).and_then(|m| d64.checked_add(m))
+                }
+                _ => None,
+            };
+            if next_val != spawn_subtree_go[fi] {
+                spawn_subtree_go[fi] = next_val;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // 5. Enforce `--fallible-capacity` proof obligations (`§4.5, §4.6, §10.3, §10.4.3–4`).
     if policy.fallible_capacity {
         if !unverified_chains.is_empty() {
             let fid = FnId::from_index(*roots.first().unwrap_or(&0));
@@ -1596,13 +1751,22 @@ pub fn verify_async_deployment(
                 ),
             });
         }
+        if has_infallible_go_spawn && has_unbounded_host_try_reserve {
+            let fid = FnId::from_index(*roots.first().unwrap_or(&0));
+            return Err(AsyncDeploymentViolation {
+                function: fid,
+                code: "E-ASYNC-CAPACITY-EXCEEDED",
+                message: "cannot mix infallible `go` and default-pool `task.try_reserve` under `--fallible-capacity` because default-pool reservations can starve infallible `go`; use an explicit `TaskGroup` (`spec/async.md §4.5, §4.6, §10.3`)".into(),
+            });
+        }
         if let Some(cap) = policy.default_group_capacity {
+            let cap64 = u64::from(cap);
             for (fi, func) in module.functions.iter().enumerate() {
                 if !reachable[fi] {
                     continue;
                 }
                 let fid = FnId::from_index(fi);
-                match total_peaks[fi] {
+                match spawn_subtree_go[fi] {
                     None => {
                         return Err(AsyncDeploymentViolation {
                             function: fid,
@@ -1613,7 +1777,7 @@ pub fn verify_async_deployment(
                             ),
                         });
                     }
-                    Some(peak) if peak > cap => {
+                    Some(peak) if peak > cap64 => {
                         return Err(AsyncDeploymentViolation {
                             function: fid,
                             code: "E-ASYNC-CAPACITY-EXCEEDED",
@@ -1912,41 +2076,6 @@ pub fn verify_async_deployment(
         }
     }
 
-    // Propagate nested `go` spawns performed inside spawned closures (bounded when acyclic).
-    let mut spawn_subtree_go: Vec<Option<u64>> =
-        total_peaks.iter().map(|p| p.map(u64::from)).collect();
-    for _ in 0..=n {
-        let mut changed = false;
-        for fi in 0..n {
-            if !reachable[fi] || in_cycle[fi] {
-                continue;
-            }
-            let mut max_child_sub: Option<u64> = Some(0);
-            for &ci in &fn_spawn_callees[fi] {
-                if ci < n && ci != fi {
-                    max_child_sub = match (max_child_sub, spawn_subtree_go[ci]) {
-                        (Some(a), Some(b)) => Some(a.max(b)),
-                        _ => None,
-                    };
-                }
-            }
-            let next_val = match (total_peaks[fi], max_child_sub) {
-                (Some(d), Some(sub)) => {
-                    let d64 = u64::from(d);
-                    d64.checked_mul(sub).and_then(|m| d64.checked_add(m))
-                }
-                _ => None,
-            };
-            if next_val != spawn_subtree_go[fi] {
-                spawn_subtree_go[fi] = next_val;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
     let default_slots = u64::from(policy.default_group_capacity.unwrap_or(0));
     let mut root_peak_spawns: Option<u64> = Some(0);
     for &r in &roots {
@@ -2010,7 +2139,10 @@ pub fn verify_async_deployment(
     } else {
         // Host mode (`!policy.no_heap`): `default_group_capacity` does NOT cap `go` at runtime,
         // so infallible `go` spawns and unbounded host `task.try_reserve` without a `TaskGroup`
-        // must be proven bounded independently of any `TaskGroup` slots.
+        // must each be proven bounded independently of any `TaskGroup` slots.
+        if has_unbounded_host_try_reserve && policy.ram_budget_bytes.is_some() {
+            unverified_chains.push("unbounded host task.try_reserve without TaskGroup".to_string());
+        }
         let host_go_slots = if has_infallible_go_spawn {
             match (root_peak_spawns, max_spawned_go_subtree) {
                 (Some(p), Some(sub)) => {
@@ -2026,9 +2158,6 @@ pub fn verify_async_deployment(
                     default_slots
                 }
             }
-        } else if has_unbounded_host_try_reserve && policy.ram_budget_bytes.is_some() {
-            unverified_chains.push("unbounded host task.try_reserve without TaskGroup".to_string());
-            0
         } else {
             0
         };
@@ -2160,9 +2289,10 @@ pub fn verify_async_deployment(
             // Sound multi-size-class bound: with full detached-task sweep and full recycle-list
             // scan (including smallest-oversize fallback), a scope with peak `N` live tasks and
             // `K` distinct spawn block sizes allocates at most `N * K` fresh blocks across its
-            // lifetime (`N` when homogeneous `K == 1`). Because each live scope owns a private
-            // recycle list, `active_scopes` concurrently live scopes retain at most
-            // `active_scopes * host_single_scope_slabs_bytes(N * K, max_block_sz)`.
+            // lifetime (`N` when homogeneous `K == 1`). When `K == 1`, `host_single_scope_slabs_bytes`
+            // is exact; when `K > 1`, smaller initial allocations can shift the doubling progression
+            // base (e.g. 3 x 8,192 B followed by 3 x 11,264 B), so we use the provably sound
+            // `host_heterogeneous_scope_slabs_upper_bound(N * K, max_block_sz)`.
             let size_classes = (distinct_block_sizes.len() as u64).max(1);
             let host_alloc_slots =
                 effective_task_slots
@@ -2175,7 +2305,12 @@ pub fn verify_async_deployment(
             let slab_bytes = if has_any_go_spawn || host_alloc_slots > 0 {
                 let active_scopes = live_scopes_bound.max(1);
                 let block_sz = max_task_block_bytes.max(task_hdr_aligned);
-                host_single_scope_slabs_bytes(host_alloc_slots.max(1), block_sz)
+                let per_scope = if distinct_block_sizes.len() <= 1 {
+                    host_single_scope_slabs_bytes(host_alloc_slots.max(1), block_sz)
+                } else {
+                    host_heterogeneous_scope_slabs_upper_bound(host_alloc_slots.max(1), block_sz)
+                };
+                per_scope
                     .and_then(|per_scope| active_scopes.checked_mul(per_scope))
                     .ok_or(AsyncDeploymentViolation {
                         function: FnId::from_index(*roots.first().unwrap_or(&0)),
@@ -2385,5 +2520,57 @@ mod tests {
         assert_eq!(host_multi_scope_slabs_upper_bound(2, 2, 2048), Some(12_288));
         // 3 tasks across 2 scopes: (2 in A = 12,288) + (1 in B = 4,096) = 16,384.
         assert_eq!(host_multi_scope_slabs_upper_bound(2, 3, 2048), Some(16_384));
+
+        // Heterogeneous bump-slab simulation helper mirroring host `@__zil_async_scope_alloc`.
+        let sim_seq = |sizes: &[u64]| -> u64 {
+            let mut next_slab = HOST_SCOPE_SLAB_MIN_BYTES;
+            let mut rem = 0u64;
+            let mut total = 0u64;
+            for &raw in sizes {
+                let aligned = align_up(raw, 16).unwrap().max(16);
+                if rem >= aligned {
+                    rem -= aligned;
+                } else {
+                    let need = aligned + HOST_SCOPE_SLAB_HEADER_BYTES;
+                    let slab_sz = need.max(next_slab);
+                    total += slab_sz;
+                    rem = slab_sz - HOST_SCOPE_SLAB_HEADER_BYTES - aligned;
+                    next_slab = (slab_sz * 2).min(HOST_SCOPE_SLAB_MAX_BYTES);
+                }
+            }
+            total
+        };
+        // Exact counterexample: 3 x 8,192 B followed by 3 x 11,264 B allocates 122,992 B
+        // (8,208 + 16,416 + 32,832 + 65,536), exceeding 6 x 11,264 B homogeneous = 78,960 B.
+        let mix_3_3 = [8192, 8192, 8192, 11264, 11264, 11264];
+        assert_eq!(sim_seq(&mix_3_3), 122_992);
+        let het_bound = host_heterogeneous_scope_slabs_upper_bound(6, 11_264).unwrap();
+        assert!(
+            (122_992..6 * 65_536).contains(&het_bound),
+            "heterogeneous bound ({het_bound}) must cover 122,992 B while staying tighter than trivial 6*64KiB"
+        );
+        // Verify soundness over adversarial mixed sequences across 4 KiB / 64 KiB / >64 KiB boundaries.
+        let adversarial: &[(&[u64], u64)] = &[
+            (&[11264, 11264, 11264, 8192, 8192, 8192], 11264),
+            (&[2048, 4096, 8192, 16384, 32768, 32768], 32768),
+            (&[4080, 8176, 16368, 32752, 32768, 32768], 32768),
+            (&[256, 70_000, 256, 70_000], 70_000),
+            (&[16, 16, 16, 2048, 2048, 2048, 2048, 2048], 2048),
+            (&[5120, 5120, 5120, 5120, 12000, 12000, 12000, 12000], 12000),
+        ];
+        for &(seq, max_blk) in adversarial {
+            let actual = sim_seq(seq);
+            let bound = host_heterogeneous_scope_slabs_upper_bound(seq.len() as u64, max_blk)
+                .expect("bound");
+            assert!(
+                bound >= actual,
+                "heterogeneous bound ({bound}) underestimated actual ({actual}) for {seq:?}"
+            );
+            let single = host_single_scope_slabs_bytes(seq.len() as u64, max_blk).unwrap();
+            assert!(
+                bound >= single,
+                "heterogeneous bound ({bound}) must dominate homogeneous ({single})"
+            );
+        }
     }
 }
