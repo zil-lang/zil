@@ -20,7 +20,7 @@ pub(super) fn emit_defs(out: &mut String, linkage: &str, no_heap: bool) {
         out,
         "\n@__zil_timer_init_state = internal global i32 0\n\
 @__zil_timer_active = internal global i32 0\n\
-@__zil_timer_shards = internal global [16 x %__zil_timer_shard] zeroinitializer\n\
+@__zil_timer_shards = internal global [16 x %__zil_timer_shard] zeroinitializer, align 64\n\
 define internal void @__zil_timer_ensure() {{\n\
 entry:\n\
   %s0 = load atomic i32, ptr @__zil_timer_init_state acquire, align 4\n\
@@ -447,7 +447,7 @@ fn emit_noheap_intrusive_defs(out: &mut String, linkage: &str) {
         out,
         "\n@__zil_timer_init_state = internal global i32 0\n\
 @__zil_timer_active = internal global i32 0\n\
-@__zil_timer_shards = internal global [16 x %__zil_timer_shard] zeroinitializer\n\
+@__zil_timer_shards = internal global [16 x %__zil_timer_shard] zeroinitializer, align 64\n\
 define internal void @__zil_timer_ensure() {{\n\
 entry:\n\
   %s0 = load atomic i32, ptr @__zil_timer_init_state acquire, align 4\n\

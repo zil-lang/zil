@@ -119,7 +119,7 @@ cv_sleep_enter:\n"
 @__zil_exec_sleeping = internal global i32 0\n\
 {cv_slp_global}\
 @__zil_exec_searching = internal global i32 0\n\
-@__zil_exec_workers = internal global [16 x %__zil_worker_q] zeroinitializer\n\
+@__zil_exec_workers = internal global [16 x %__zil_worker_q] zeroinitializer, align 64\n\
 @__zil_tls_worker_id = internal thread_local global i32 -1\n\
 @__zil_tls_runnext = internal thread_local global ptr null\n\
 @__zil_tls_rng = internal thread_local global i32 246353424\n\

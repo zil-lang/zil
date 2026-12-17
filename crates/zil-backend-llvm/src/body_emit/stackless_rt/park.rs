@@ -25,7 +25,7 @@ disarm_io:\n\
     let _ = write!(
         out,
         "\ndeclare void @llvm.x86.sse2.pause()\n\
-@__zil_park_buckets = internal global [64 x %__zil_park_bucket] zeroinitializer\n\
+@__zil_park_buckets = internal global [64 x %__zil_park_bucket] zeroinitializer, align 64\n\
 @__zil_tls_fence = internal thread_local global i32 0\n\
 define internal void @__zil_park_lock(ptr %mu) {{\n\
 entry:\n\

@@ -1393,10 +1393,21 @@ fn main() -> i32 {
                 let cols: Vec<&str> = data_line.split_whitespace().collect();
                 if let Some(bss_str) = cols.get(2)
                     && let Ok(bss_bytes) = bss_str.parse::<u64>()
+                    && cap.total_ram_upper_bound < bss_bytes
                 {
-                    assert!(
-                        cap.total_ram_upper_bound >= bss_bytes,
-                        "total_ram_upper_bound ({}) must cover linked ELF .bss ({bss_bytes} B); static_runtime_tables={}, static_groups={}",
+                    let nm_out = std::process::Command::new("nm")
+                        .args(["-S", "--size-sort"])
+                        .arg(&out_bin)
+                        .output()
+                        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                        .unwrap_or_default();
+                    let bss_syms: String = nm_out
+                        .lines()
+                        .filter(|l| l.contains(" b ") || l.contains(" B "))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    panic!(
+                        "total_ram_upper_bound ({}) must cover linked ELF .bss ({bss_bytes} B); static_runtime_tables={}, static_groups={}\n.bss symbols:\n{bss_syms}",
                         cap.total_ram_upper_bound,
                         cap.static_runtime_tables_bytes,
                         cap.static_groups_bytes
