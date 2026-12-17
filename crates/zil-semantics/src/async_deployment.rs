@@ -99,19 +99,32 @@ pub fn host_single_scope_slabs_bytes(count: u64, block_bytes: u64) -> Option<u64
     let mut next_slab = HOST_SCOPE_SLAB_MIN_BYTES;
     let mut rem = 0u64;
     let mut total = 0u64;
-    for _ in 0..count {
+    let mut placed = 0u64;
+    while placed < count {
         if rem >= aligned {
-            rem -= aligned;
-        } else {
-            let slab_sz = need.max(next_slab);
-            total = total.checked_add(slab_sz)?;
-            rem = slab_sz - HOST_SCOPE_SLAB_HEADER_BYTES - aligned;
-            next_slab = slab_sz
-                .checked_mul(2)
-                .map_or(HOST_SCOPE_SLAB_MAX_BYTES, |d| {
-                    d.min(HOST_SCOPE_SLAB_MAX_BYTES)
-                });
+            let take = (rem / aligned).min(count - placed);
+            rem -= take * aligned;
+            placed += take;
+            continue;
         }
+        if next_slab >= HOST_SCOPE_SLAB_MAX_BYTES {
+            let slab_sz = need.max(HOST_SCOPE_SLAB_MAX_BYTES);
+            let per_slab = (slab_sz - HOST_SCOPE_SLAB_HEADER_BYTES) / aligned;
+            let left = count - placed;
+            let num_slabs = left.div_ceil(per_slab);
+            let add_bytes = num_slabs.checked_mul(slab_sz)?;
+            total = total.checked_add(add_bytes)?;
+            break;
+        }
+        let slab_sz = need.max(next_slab);
+        total = total.checked_add(slab_sz)?;
+        rem = slab_sz - HOST_SCOPE_SLAB_HEADER_BYTES - aligned;
+        placed += 1;
+        next_slab = slab_sz
+            .checked_mul(2)
+            .map_or(HOST_SCOPE_SLAB_MAX_BYTES, |d| {
+                d.min(HOST_SCOPE_SLAB_MAX_BYTES)
+            });
     }
     Some(total)
 }
@@ -789,7 +802,7 @@ fn compute_local_infallible_spawn_peak(body: &zil_ir::body::Body) -> Option<u32>
                         }
                         (Some(old), Some(new)) if new > old => {
                             // Strictly increasing count on merge/back-edge -> check if revisiting a loop header.
-                            if ti <= bi {
+                            if ti <= bi || block_in_loop(body, ti) {
                                 existing.live_count = None;
                                 peak = None;
                             } else {
@@ -815,6 +828,39 @@ fn compute_local_infallible_spawn_peak(body: &zil_ir::body::Body) -> Option<u32>
     }
 
     peak
+}
+
+/// Returns `true` iff `start_bi` lies on a non-empty directed CFG cycle inside `body`.
+fn block_in_loop(body: &zil_ir::body::Body, start_bi: usize) -> bool {
+    let n = body.blocks.len();
+    if start_bi >= n {
+        return false;
+    }
+    let mut visited = vec![false; n];
+    let mut stack = Vec::new();
+    for (_, target) in body.blocks[start_bi].terminator.edges() {
+        let ti = target.index();
+        if ti == start_bi {
+            return true;
+        }
+        if ti < n && !visited[ti] {
+            visited[ti] = true;
+            stack.push(ti);
+        }
+    }
+    while let Some(bi) = stack.pop() {
+        for (_, target) in body.blocks[bi].terminator.edges() {
+            let ti = target.index();
+            if ti == start_bi {
+                return true;
+            }
+            if ti < n && !visited[ti] {
+                visited[ti] = true;
+                stack.push(ti);
+            }
+        }
+    }
+    false
 }
 
 /// Finds a constant `i64` assigned to `local` in `body` (for static `TaskGroup.new(N)` sizing).
@@ -877,9 +923,13 @@ pub fn verify_async_deployment(
     let mut uses_timer = false;
     let mut uses_async_io = false;
     let mut has_any_go_spawn = false;
+    let mut has_infallible_go_spawn = false;
+    let mut has_unbounded_host_try_reserve = false;
     let mut own_scope_new = vec![0u64; n];
     let mut own_group_new = vec![0u64; n];
+    let mut own_group_slots = vec![0u64; n];
     let mut spawn_sites: Vec<(TyId, TyId, FnId)> = Vec::new();
+    let mut fn_spawn_callees: Vec<Vec<usize>> = vec![Vec::new(); n];
 
     for (fi, func) in module.functions.iter().enumerate() {
         if !reachable[fi] {
@@ -896,7 +946,7 @@ pub fn verify_async_deployment(
                 uses_bounded_async = true;
             }
         }
-        for block in &func.body.blocks {
+        for (bi, block) in func.body.blocks.iter().enumerate() {
             if let Terminator::Call {
                 callee, args, dest, ..
             } = &block.terminator
@@ -947,6 +997,7 @@ pub fn verify_async_deployment(
                     }
                     Callee::Intrinsic(IntrinsicOp::GoSpawn) => {
                         has_any_go_spawn = true;
+                        has_infallible_go_spawn = true;
                         if policy.no_heap && policy.default_group_capacity.is_none() {
                             return Err(AsyncDeploymentViolation {
                                 function: fid,
@@ -979,6 +1030,7 @@ pub fn verify_async_deployment(
                                 _ => d_pt.ty(),
                             };
                             spawn_sites.push((cl_pt.ty(), res_ty, c_fn));
+                            fn_spawn_callees[fi].push(c_fn.index());
                         }
                     }
                     Callee::Intrinsic(IntrinsicOp::TaskReserveStart) => {
@@ -996,21 +1048,41 @@ pub fn verify_async_deployment(
                                 _ => d_pt.ty(),
                             };
                             spawn_sites.push((cl_pt.ty(), res_ty, c_fn));
+                            fn_spawn_callees[fi].push(c_fn.index());
+                        }
+                    }
+                    Callee::Intrinsic(IntrinsicOp::TaskTryReserve) => {
+                        uses_bounded_async = true;
+                        if args.len() < 2 {
+                            has_unbounded_host_try_reserve = true;
                         }
                     }
                     Callee::Intrinsic(
-                        IntrinsicOp::TaskGroupCapacity
-                        | IntrinsicOp::TaskGroupAvailable
-                        | IntrinsicOp::TaskTryReserve,
+                        IntrinsicOp::TaskGroupCapacity | IntrinsicOp::TaskGroupAvailable,
                     ) => {
                         uses_bounded_async = true;
                     }
                     Callee::Intrinsic(IntrinsicOp::TaskGroupNew) => {
                         uses_bounded_async = true;
                         own_group_new[fi] = own_group_new[fi].saturating_add(1);
+                        if block_in_loop(&func.body, bi)
+                            && (policy.no_heap
+                                || policy.fallible_capacity
+                                || policy.ram_budget_bytes.is_some())
+                        {
+                            unverified_chains
+                                .push(format!("{}: task.Group.new inside loop", func.name));
+                        }
                         if let Some(a0) = args.first()
                             && let Some(cap) = resolve_const_i64(&func.body, a0)
                         {
+                            own_group_slots[fi] = own_group_slots[fi].checked_add(cap).ok_or(
+                                AsyncDeploymentViolation {
+                                    function: fid,
+                                    code: "E-ASYNC-RAM-BUDGET",
+                                    message: "bounded task group slot count overflow".into(),
+                                },
+                            )?;
                             static_group_slots_total = static_group_slots_total
                                 .checked_add(cap)
                                 .ok_or(AsyncDeploymentViolation {
@@ -1018,7 +1090,10 @@ pub fn verify_async_deployment(
                                     code: "E-ASYNC-RAM-BUDGET",
                                     message: "bounded task group slot count overflow".into(),
                                 })?;
-                        } else if policy.no_heap || policy.fallible_capacity {
+                        } else if policy.no_heap
+                            || policy.fallible_capacity
+                            || policy.ram_budget_bytes.is_some()
+                        {
                             unverified_chains
                                 .push(format!("{}: dynamic task.Group capacity", func.name));
                         }
@@ -1680,10 +1755,11 @@ pub fn verify_async_deployment(
         max_task_block_bytes = max_task_block_bytes.max(block_sz);
     }
 
-    // Bottom-up upper bound on concurrently live `AsyncTaskScope` and `TaskGroup` allocations
-    // along any call tree (bounded by total static `TaskScopeNew`/`TaskGroupNew` sites).
+    // Bottom-up upper bound on concurrently live `AsyncTaskScope`, `TaskGroup`, and group slot
+    // allocations along any call tree.
     let mut tree_scopes = own_scope_new.clone();
     let mut tree_groups = own_group_new.clone();
+    let mut tree_group_slots = own_group_slots.clone();
     for _ in 0..=n {
         let mut changed = false;
         for (fi, func) in module.functions.iter().enumerate() {
@@ -1691,14 +1767,17 @@ pub fn verify_async_deployment(
                 continue;
             }
             let mut max_child_scopes = 0u64;
-            let mut max_child_groups = 0u64;
+            let mut sum_child_groups = 0u64;
+            let mut sum_child_group_slots = 0u64;
             for block in &func.body.blocks {
                 if let Terminator::Call { callee, args, .. } = &block.terminator {
                     match callee {
                         Callee::Direct(target) if target.index() < n && target.index() != fi => {
                             let ti = target.index();
                             max_child_scopes = max_child_scopes.max(tree_scopes[ti]);
-                            max_child_groups = max_child_groups.max(tree_groups[ti]);
+                            sum_child_groups = sum_child_groups.saturating_add(tree_groups[ti]);
+                            sum_child_group_slots =
+                                sum_child_group_slots.saturating_add(tree_group_slots[ti]);
                         }
                         Callee::Closure { closure, .. } => {
                             if let Some(cfn) = resolve_closure_place_fn(
@@ -1711,12 +1790,13 @@ pub fn verify_async_deployment(
                             {
                                 let ci = cfn.index();
                                 max_child_scopes = max_child_scopes.max(tree_scopes[ci]);
-                                max_child_groups = max_child_groups.max(tree_groups[ci]);
+                                sum_child_groups = sum_child_groups.saturating_add(tree_groups[ci]);
+                                sum_child_group_slots =
+                                    sum_child_group_slots.saturating_add(tree_group_slots[ci]);
                             }
                         }
                         Callee::Intrinsic(IntrinsicOp::SelectRace | IntrinsicOp::TryJoin) => {
                             let mut arm_s = 0u64;
-                            let mut arm_g = 0u64;
                             for arg in args {
                                 if let Some(cfn) = resolve_closure_operand_fn(
                                     module,
@@ -1726,12 +1806,15 @@ pub fn verify_async_deployment(
                                 ) && cfn.index() < n
                                     && cfn.index() != fi
                                 {
-                                    arm_s = arm_s.saturating_add(tree_scopes[cfn.index()]);
-                                    arm_g = arm_g.saturating_add(tree_groups[cfn.index()]);
+                                    let ci = cfn.index();
+                                    arm_s = arm_s.saturating_add(tree_scopes[ci]);
+                                    sum_child_groups =
+                                        sum_child_groups.saturating_add(tree_groups[ci]);
+                                    sum_child_group_slots =
+                                        sum_child_group_slots.saturating_add(tree_group_slots[ci]);
                                 }
                             }
                             max_child_scopes = max_child_scopes.max(arm_s);
-                            max_child_groups = max_child_groups.max(arm_g);
                         }
                         Callee::Direct(_)
                         | Callee::Indirect(_)
@@ -1742,13 +1825,120 @@ pub fn verify_async_deployment(
                 }
             }
             let ns = own_scope_new[fi].saturating_add(max_child_scopes);
-            let ng = own_group_new[fi].saturating_add(max_child_groups);
+            let ng = own_group_new[fi].saturating_add(sum_child_groups);
+            let ngs = own_group_slots[fi].saturating_add(sum_child_group_slots);
             if ns > tree_scopes[fi] {
                 tree_scopes[fi] = ns;
                 changed = true;
             }
             if ng > tree_groups[fi] {
                 tree_groups[fi] = ng;
+                changed = true;
+            }
+            if ngs > tree_group_slots[fi] {
+                tree_group_slots[fi] = ngs;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    if policy.no_heap || policy.fallible_capacity || policy.ram_budget_bytes.is_some() {
+        for (fi, func) in module.functions.iter().enumerate() {
+            if !reachable[fi] || in_cycle[fi] {
+                continue;
+            }
+            for (bi, block) in func.body.blocks.iter().enumerate() {
+                if !block_in_loop(&func.body, bi) {
+                    continue;
+                }
+                if let Terminator::Call { callee, args, .. } = &block.terminator {
+                    match callee {
+                        Callee::Direct(target) if target.index() < n => {
+                            let ti = target.index();
+                            if tree_groups[ti] > 0 || tree_group_slots[ti] > 0 {
+                                unverified_chains.push(format!(
+                                    "{}: task.Group creation inside loop via `{}`",
+                                    func.name, module.functions[ti].name
+                                ));
+                            }
+                        }
+                        Callee::Closure { closure, .. } => {
+                            if let Some(cfn) = resolve_closure_place_fn(
+                                module,
+                                &func.body,
+                                closure,
+                                &closure_to_fn,
+                            ) && cfn.index() < n
+                                && (tree_groups[cfn.index()] > 0
+                                    || tree_group_slots[cfn.index()] > 0)
+                            {
+                                unverified_chains.push(format!(
+                                    "{}: task.Group creation inside loop via `{}`",
+                                    func.name,
+                                    module.functions[cfn.index()].name
+                                ));
+                            }
+                        }
+                        Callee::Intrinsic(IntrinsicOp::SelectRace | IntrinsicOp::TryJoin) => {
+                            for arg in args {
+                                if let Some(cfn) = resolve_closure_operand_fn(
+                                    module,
+                                    &func.body,
+                                    arg,
+                                    &closure_to_fn,
+                                ) && cfn.index() < n
+                                    && (tree_groups[cfn.index()] > 0
+                                        || tree_group_slots[cfn.index()] > 0)
+                                {
+                                    unverified_chains.push(format!(
+                                        "{}: task.Group creation inside loop via `{}`",
+                                        func.name,
+                                        module.functions[cfn.index()].name
+                                    ));
+                                }
+                            }
+                        }
+                        Callee::Direct(_)
+                        | Callee::Indirect(_)
+                        | Callee::DynSlot { .. }
+                        | Callee::Foreign(_)
+                        | Callee::Intrinsic(_) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    // Propagate nested `go` spawns performed inside spawned closures (bounded when acyclic).
+    let mut spawn_subtree_go: Vec<Option<u64>> =
+        total_peaks.iter().map(|p| p.map(u64::from)).collect();
+    for _ in 0..=n {
+        let mut changed = false;
+        for fi in 0..n {
+            if !reachable[fi] || in_cycle[fi] {
+                continue;
+            }
+            let mut max_child_sub: Option<u64> = Some(0);
+            for &ci in &fn_spawn_callees[fi] {
+                if ci < n && ci != fi {
+                    max_child_sub = match (max_child_sub, spawn_subtree_go[ci]) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        _ => None,
+                    };
+                }
+            }
+            let next_val = match (total_peaks[fi], max_child_sub) {
+                (Some(d), Some(sub)) => {
+                    let d64 = u64::from(d);
+                    d64.checked_mul(sub).and_then(|m| d64.checked_add(m))
+                }
+                _ => None,
+            };
+            if next_val != spawn_subtree_go[fi] {
+                spawn_subtree_go[fi] = next_val;
                 changed = true;
             }
         }
@@ -1758,14 +1948,6 @@ pub fn verify_async_deployment(
     }
 
     let default_slots = u64::from(policy.default_group_capacity.unwrap_or(0));
-    let configured_group_slots =
-        default_slots
-            .checked_add(static_group_slots_total)
-            .ok_or(AsyncDeploymentViolation {
-                function: FnId::from_index(*roots.first().unwrap_or(&0)),
-                code: "E-ASYNC-RAM-BUDGET",
-                message: "total bounded group slots overflow".into(),
-            })?;
     let mut root_peak_spawns: Option<u64> = Some(0);
     for &r in &roots {
         root_peak_spawns = match (root_peak_spawns, total_peaks[r]) {
@@ -1773,19 +1955,94 @@ pub fn verify_async_deployment(
             _ => None,
         };
     }
-    let effective_task_slots = if configured_group_slots > 0 {
-        configured_group_slots
-    } else if has_any_go_spawn {
-        match root_peak_spawns {
-            Some(p) => p.max(1),
-            None => {
-                unverified_chains
-                    .push("unbounded `go` spawns without bounded group capacity".to_string());
-                0
+    let root_group_slots_sum: u64 = roots
+        .iter()
+        .map(|&r| tree_group_slots[r])
+        .fold(0u64, u64::saturating_add);
+    let max_spawned_group_slots = spawn_sites
+        .iter()
+        .filter_map(|&(_, _, c_fn)| tree_group_slots.get(c_fn.index()).copied())
+        .max()
+        .unwrap_or(0);
+    let mut max_spawned_go_subtree: Option<u64> = Some(0);
+    for &(_, _, c_fn) in &spawn_sites {
+        let sub = spawn_subtree_go
+            .get(c_fn.index())
+            .copied()
+            .unwrap_or(Some(0));
+        max_spawned_go_subtree = match (max_spawned_go_subtree, sub) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            _ => None,
+        };
+    }
+
+    let overflow_err = || AsyncDeploymentViolation {
+        function: FnId::from_index(*roots.first().unwrap_or(&0)),
+        code: "E-ASYNC-RAM-BUDGET",
+        message: "total bounded group slots overflow".into(),
+    };
+    let effective_task_slots = if policy.no_heap {
+        let base_noheap = default_slots
+            .checked_add(root_group_slots_sum)
+            .ok_or_else(overflow_err)?;
+        let live_group_slots_bound = base_noheap
+            .checked_mul(max_spawned_group_slots)
+            .and_then(|m| root_group_slots_sum.checked_add(m))
+            .ok_or_else(overflow_err)?
+            .max(static_group_slots_total);
+        let configured = default_slots
+            .checked_add(live_group_slots_bound)
+            .ok_or_else(overflow_err)?;
+        if configured > 0 {
+            configured
+        } else if has_any_go_spawn {
+            match root_peak_spawns {
+                Some(p) => p.max(1),
+                None => {
+                    unverified_chains
+                        .push("unbounded `go` spawns without bounded group capacity".to_string());
+                    0
+                }
             }
+        } else {
+            0
         }
     } else {
-        0
+        // Host mode (`!policy.no_heap`): `default_group_capacity` does NOT cap `go` at runtime,
+        // so infallible `go` spawns and unbounded host `task.try_reserve` without a `TaskGroup`
+        // must be proven bounded independently of any `TaskGroup` slots.
+        let host_go_slots = if has_infallible_go_spawn {
+            match (root_peak_spawns, max_spawned_go_subtree) {
+                (Some(p), Some(sub)) => {
+                    let root_go = p.max(default_slots);
+                    let base_for_nested = root_go
+                        .checked_add(root_group_slots_sum)
+                        .ok_or_else(overflow_err)?;
+                    let nested_go = base_for_nested.checked_mul(sub).ok_or_else(overflow_err)?;
+                    root_go.checked_add(nested_go).ok_or_else(overflow_err)?
+                }
+                _ => {
+                    unverified_chains.push("unbounded `go` spawns in host mode".to_string());
+                    default_slots
+                }
+            }
+        } else if has_unbounded_host_try_reserve && policy.ram_budget_bytes.is_some() {
+            unverified_chains.push("unbounded host task.try_reserve without TaskGroup".to_string());
+            0
+        } else {
+            0
+        };
+        let base_host = host_go_slots
+            .checked_add(root_group_slots_sum)
+            .ok_or_else(overflow_err)?;
+        let live_group_slots_bound = base_host
+            .checked_mul(max_spawned_group_slots)
+            .and_then(|m| root_group_slots_sum.checked_add(m))
+            .ok_or_else(overflow_err)?
+            .max(static_group_slots_total);
+        host_go_slots
+            .checked_add(live_group_slots_bound)
+            .ok_or_else(overflow_err)?
     };
     if effective_task_slots > 0 && max_task_block_bytes == 0 {
         max_task_block_bytes = task_hdr_aligned;
@@ -1900,18 +2157,26 @@ pub fn verify_async_deployment(
                     message: "async group storage size overflow".into(),
                 },
             )?;
-            let recycle_headroom = (distinct_block_sizes.len() as u64).saturating_sub(1);
-            let host_alloc_slots = effective_task_slots.checked_add(recycle_headroom).ok_or(
-                AsyncDeploymentViolation {
-                    function: FnId::from_index(*roots.first().unwrap_or(&0)),
-                    code: "E-ASYNC-RAM-BUDGET",
-                    message: "host task slot count overflow".into(),
-                },
-            )?;
+            // Sound multi-size-class bound: with full detached-task sweep and full recycle-list
+            // scan (including smallest-oversize fallback), a scope with peak `N` live tasks and
+            // `K` distinct spawn block sizes allocates at most `N * K` fresh blocks across its
+            // lifetime (`N` when homogeneous `K == 1`). Because each live scope owns a private
+            // recycle list, `active_scopes` concurrently live scopes retain at most
+            // `active_scopes * host_single_scope_slabs_bytes(N * K, max_block_sz)`.
+            let size_classes = (distinct_block_sizes.len() as u64).max(1);
+            let host_alloc_slots =
+                effective_task_slots
+                    .checked_mul(size_classes)
+                    .ok_or(AsyncDeploymentViolation {
+                        function: FnId::from_index(*roots.first().unwrap_or(&0)),
+                        code: "E-ASYNC-RAM-BUDGET",
+                        message: "host task slot count overflow".into(),
+                    })?;
             let slab_bytes = if has_any_go_spawn || host_alloc_slots > 0 {
                 let active_scopes = live_scopes_bound.max(1);
                 let block_sz = max_task_block_bytes.max(task_hdr_aligned);
-                host_multi_scope_slabs_upper_bound(active_scopes, host_alloc_slots.max(1), block_sz)
+                host_single_scope_slabs_bytes(host_alloc_slots.max(1), block_sz)
+                    .and_then(|per_scope| active_scopes.checked_mul(per_scope))
                     .ok_or(AsyncDeploymentViolation {
                         function: FnId::from_index(*roots.first().unwrap_or(&0)),
                         code: "E-ASYNC-RAM-BUDGET",
@@ -2085,6 +2350,37 @@ mod tests {
         assert_eq!(host_single_scope_slabs_bytes(2, 2048), Some(12_288));
         assert_eq!(host_single_scope_slabs_bytes(4, 2048), Some(12_288));
         assert_eq!(host_single_scope_slabs_bytes(5, 2048), Some(28_672));
+        // 8 retained + 1 looped = 9 x 2048 B blocks fit in [4096, 8192, 16384] = 28,672 B
+        // (1 + 3 + 7 = 11 total 2048 B slots across the three slabs).
+        assert_eq!(host_single_scope_slabs_bytes(9, 2048), Some(28_672));
+        assert_eq!(host_single_scope_slabs_bytes(11, 2048), Some(28_672));
+        assert_eq!(host_single_scope_slabs_bytes(12, 2048), Some(61_440));
+        // Large count parity with naive step-by-step simulation:
+        let naive = |count: u64, block: u64| -> u64 {
+            let aligned = align_up(block, 16).unwrap().max(16);
+            let need = aligned + HOST_SCOPE_SLAB_HEADER_BYTES;
+            let mut next_slab = HOST_SCOPE_SLAB_MIN_BYTES;
+            let mut rem = 0u64;
+            let mut total = 0u64;
+            for _ in 0..count {
+                if rem >= aligned {
+                    rem -= aligned;
+                } else {
+                    let slab_sz = need.max(next_slab);
+                    total += slab_sz;
+                    rem = slab_sz - HOST_SCOPE_SLAB_HEADER_BYTES - aligned;
+                    next_slab = (slab_sz * 2).min(HOST_SCOPE_SLAB_MAX_BYTES);
+                }
+            }
+            total
+        };
+        for &(cnt, blk) in &[(1, 256), (17, 2048), (128, 2048), (500, 384), (64, 70_000)] {
+            assert_eq!(
+                host_single_scope_slabs_bytes(cnt, blk),
+                Some(naive(cnt, blk)),
+                "O(1) mismatch for count={cnt}, block={blk}"
+            );
+        }
         // Worst-case split across 2 scopes: 2 in one scope = 12,288 > 2 * 4,096.
         assert_eq!(host_multi_scope_slabs_upper_bound(2, 2, 2048), Some(12_288));
         // 3 tasks across 2 scopes: (2 in A = 12,288) + (1 in B = 4,096) = 16,384.

@@ -2106,3 +2106,523 @@ int main(void) {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Host runtime slab allocator upper-bound regression:
+/// Intercepts every `@calloc` inside the emitted host stackless runtime IR and verifies:
+/// 1. Retaining 8 finished unwaited 2,048 B tasks (`handle_dropped == 0`) and then looping
+///    64, 512, and 2,048 times allocating + finishing + dropping a 9th 2,048 B task keeps
+///    cumulative bump-slab bytes at EXACTLY 28,672 B (`host_single_scope_slabs_bytes(9, 2048)`),
+///    eliminating the 8-item sweep/recycle-cap leak.
+/// 2. Heterogeneous size classes (512 B, 2,048 B, 256 B) with peak 4 live tasks stay strictly
+///    within the multi-size-class proof `host_single_scope_slabs_bytes(4 * 3, 2048) == 61,440 B`
+///    even across hundreds of alternating iterations.
+/// 3. Two concurrently open scopes each allocating 2 x 2,048 B stay within
+///    `2 * host_single_scope_slabs_bytes(2, 2048) == 24,576 B`.
+#[cfg(target_os = "linux")]
+#[test]
+fn host_runtime_retained_tasks_full_sweep_slab_bound() {
+    let dir = temp_dir("host_slab_upper_bound_rt");
+    let src = r#"
+fn worker(x: i32) -> i32 {
+    yield_now()
+    return x + 1
+}
+
+fn main() -> i32 {
+    let t = go { worker(41) }
+    return t.wait()
+}
+"#;
+    let src_path = dir.join("seed.zil");
+    std::fs::write(&src_path, src).expect("write seed");
+    let bin_path = dir.join("seed.bin");
+    let rep = zil_driver::compile_path(
+        &src_path,
+        &CompileOptions {
+            stop_after: Stage::Build,
+            optimization: Optimization::O0,
+            backend: NativeBackend::Clang,
+            output: Some(bin_path),
+            emit_dir: Some(dir.clone()),
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(
+        rep.status,
+        ResultCategory::Success,
+        "compile host seed failed: {:?}",
+        rep.diagnostics
+    );
+    let ll_path = rep.artifacts.get("llvm").expect("llvm IR");
+    let raw_ir = std::fs::read_to_string(ll_path).expect("read seed IR");
+
+    let mut exposed_ir = raw_ir
+        .replace(
+            "define i32 @main(",
+            "define internal i32 @__zil_unused_main(",
+        )
+        .replace(
+            "define internal ptr @__zil_async_scope_new(",
+            "define ptr @__zil_async_scope_new(",
+        )
+        .replace(
+            "define internal void @__zil_async_scope_drop(",
+            "define void @__zil_async_scope_drop(",
+        )
+        .replace(
+            "define internal ptr @__zil_async_scope_alloc_task(",
+            "define ptr @__zil_async_scope_alloc_task(",
+        )
+        .replace(
+            "define internal ptr @__zil_async_task_spawn(",
+            "define ptr @__zil_async_task_spawn(",
+        )
+        .replace(
+            "define internal i32 @__zil_async_task_step_single(",
+            "define i32 @__zil_async_task_step_single(",
+        )
+        .replace(
+            "define internal void @__zil_async_task_drop_handle(",
+            "define void @__zil_async_task_drop_handle(",
+        )
+        .replace("@calloc(", "@__test_calloc(");
+    assert!(
+        exposed_ir.contains("@__zil_host_try_pop_recycled("),
+        "host IR must emit full-scan recycle helper"
+    );
+    exposed_ir.push('\n');
+    let rt_ll = dir.join("host_rt.ll");
+    std::fs::write(&rt_ll, exposed_ir).expect("write host_rt.ll");
+
+    let expected_9 = zil_check::host_single_scope_slabs_bytes(9, 2048).unwrap();
+    let expected_het = zil_check::host_single_scope_slabs_bytes(4 * 3, 2048).unwrap();
+    let expected_2sc = 2 * zil_check::host_single_scope_slabs_bytes(2, 2048).unwrap();
+    assert_eq!(expected_9, 28_672);
+    assert_eq!(expected_het, 61_440);
+    assert_eq!(expected_2sc, 24_576);
+
+    let harness_c = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+static uint64_t g_slab_bytes = 0;
+static uint64_t g_scope_bytes = 0;
+
+void* __test_calloc(size_t nmemb, size_t size) {
+    uint64_t total = (uint64_t)nmemb * (uint64_t)size;
+    if (total == 72) {
+        g_scope_bytes += total;
+    } else if (total >= 4096) {
+        g_slab_bytes += total;
+    }
+    return calloc(nmemb, size);
+}
+
+extern void* __zil_async_scope_new(void);
+extern void __zil_async_scope_drop(void* scope);
+extern void* __zil_async_scope_alloc_task(void* scope, int64_t bytes);
+extern void* __zil_async_task_spawn(void* scope, void* task_mem, int32_t pinned,
+                                    void* frame, void* poll_fn, void* drop_fn,
+                                    void* res_ptr, void* res_drop_fn);
+extern int32_t __zil_async_task_step_single(void* task);
+extern void __zil_async_task_drop_handle(void* task);
+
+static int32_t immediate_poll(void* frame, void* res, void* cancel) {
+    (void)frame; (void)res; (void)cancel;
+    return 0;
+}
+
+int main(void) {
+    // 1. Retain 8 finished unwaited 2,048 B tasks, then loop 64 / 512 / 2048 times
+    //    spawning + finishing + dropping a 9th 2,048 B task.
+    g_slab_bytes = 0;
+    g_scope_bytes = 0;
+    void* sc1 = __zil_async_scope_new();
+    void* retained[8];
+    for (int i = 0; i < 8; i++) {
+        void* m = __zil_async_scope_alloc_task(sc1, 2048);
+        retained[i] = __zil_async_task_spawn(sc1, m, 1, NULL, (void*)immediate_poll, NULL, NULL, NULL);
+        if (__zil_async_task_step_single(retained[i]) != 1) return 10;
+    }
+    for (int iter = 1; iter <= 2048; iter++) {
+        void* m = __zil_async_scope_alloc_task(sc1, 2048);
+        void* t = __zil_async_task_spawn(sc1, m, 1, NULL, (void*)immediate_poll, NULL, NULL, NULL);
+        if (__zil_async_task_step_single(t) != 1) return 11;
+        __zil_async_task_drop_handle(t);
+        if (iter == 64 || iter == 512 || iter == 2048) {
+            if (g_slab_bytes != 28672ULL) {
+                fprintf(stderr, "iter=%d expected 28672 got %llu\n",
+                        iter, (unsigned long long)g_slab_bytes);
+                return 12;
+            }
+        }
+    }
+    for (int i = 0; i < 8; i++) {
+        __zil_async_task_drop_handle(retained[i]);
+    }
+    __zil_async_scope_drop(sc1);
+
+    // 2. Heterogeneous size classes (512 B, 2048 B, 256 B) with peak 4 live tasks.
+    g_slab_bytes = 0;
+    void* sc2 = __zil_async_scope_new();
+    const int64_t sizes[3] = { 512, 2048, 256 };
+    for (int round = 0; round < 120; round++) {
+        int64_t sz = sizes[round % 3];
+        void* batch[4];
+        for (int j = 0; j < 4; j++) {
+            void* m = __zil_async_scope_alloc_task(sc2, sz);
+            batch[j] = __zil_async_task_spawn(sc2, m, 1, NULL, (void*)immediate_poll, NULL, NULL, NULL);
+            if (__zil_async_task_step_single(batch[j]) != 1) return 20;
+        }
+        for (int j = 0; j < 4; j++) {
+            __zil_async_task_drop_handle(batch[j]);
+        }
+    }
+    if (g_slab_bytes > 61440ULL) {
+        fprintf(stderr, "heterogeneous slab bytes %llu exceeded 61440\n",
+                (unsigned long long)g_slab_bytes);
+        return 21;
+    }
+    __zil_async_scope_drop(sc2);
+
+    // 3. Two concurrently open scopes each running 2 concurrent x 2,048 B tasks.
+    g_slab_bytes = 0;
+    void* sa = __zil_async_scope_new();
+    void* sb = __zil_async_scope_new();
+    void* ta[2];
+    for (int k = 0; k < 2; k++) {
+        void* ma = __zil_async_scope_alloc_task(sa, 2048);
+        ta[k] = __zil_async_task_spawn(sa, ma, 1, NULL, (void*)immediate_poll, NULL, NULL, NULL);
+        if (__zil_async_task_step_single(ta[k]) != 1) return 30;
+    }
+    for (int k = 0; k < 2; k++) {
+        __zil_async_task_drop_handle(ta[k]);
+    }
+    void* tb[2];
+    for (int k = 0; k < 2; k++) {
+        void* mb = __zil_async_scope_alloc_task(sb, 2048);
+        tb[k] = __zil_async_task_spawn(sb, mb, 1, NULL, (void*)immediate_poll, NULL, NULL, NULL);
+        if (__zil_async_task_step_single(tb[k]) != 1) return 31;
+    }
+    for (int k = 0; k < 2; k++) {
+        __zil_async_task_drop_handle(tb[k]);
+    }
+    if (g_slab_bytes != 24576ULL) {
+        fprintf(stderr, "two-scope slab bytes expected 24576 got %llu\n",
+                (unsigned long long)g_slab_bytes);
+        return 32;
+    }
+    __zil_async_scope_drop(sb);
+    __zil_async_scope_drop(sa);
+    return 0;
+}
+"#;
+    let c_path = dir.join("harness.c");
+    let exe_path = dir.join("harness.bin");
+    std::fs::write(&c_path, harness_c).expect("write harness.c");
+    let clang_status = std::process::Command::new("clang")
+        .args([
+            "-O1",
+            "-pthread",
+            rt_ll.to_str().unwrap(),
+            c_path.to_str().unwrap(),
+            "-o",
+            exe_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run clang for host slab harness");
+    assert!(
+        clang_status.status.success(),
+        "clang host slab harness build failed:\n{}",
+        String::from_utf8_lossy(&clang_status.stderr)
+    );
+    let run = std::process::Command::new(&exe_path)
+        .output()
+        .expect("run host slab harness");
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "host slab harness failed with status {:?}\nstdout: {}\nstderr: {}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// End-to-end host `--ram-budget` proof regressions:
+/// 1. Mixed ordinary `go` (8 concurrent) + `TaskGroup.new(1)` must account for all 9 task slots
+///    rather than letting `TaskGroup.new(1)` hide the 8 `go` tasks.
+/// 2. Unbounded loop `go` in host mode (`no_heap = false`) with `default_group_capacity = Some(2)`
+///    and `ram_budget_bytes = Some(...)` MUST be rejected (`E-ASYNC-RAM-BUDGET`).
+/// 3. Concurrent `try_join` arms calling the same `TaskGroup.new(2)` helper must sum group slots
+///    across arms (4 slots total, not 2).
+/// 4. `TaskGroup.new(2)` inside a CFG loop under host `--ram-budget` MUST be rejected.
+#[test]
+fn host_ram_budget_mixed_go_group_concurrent_and_unbounded_proof() {
+    let dir = temp_dir("host_ram_budget_proofs");
+
+    // 1. Mixed 8 concurrent `go` + `TaskGroup.new(1)` with big 2,048 B payload:
+    //    1 slot would only budget 4,096 B, whereas 9 slots require >= 28,672 B in slabs.
+    let mixed_src = r#"
+struct Row8 { a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64, a7: i64 }
+struct Slab4 { p0: Row8, p1: Row8, p2: Row8, p3: Row8 }
+struct BlockK { b0: Slab4, b1: Slab4, b2: Slab4, b3: Slab4 }
+struct Block2K { k0: BlockK, k1: BlockK }
+
+fn make_pad(seed: i64) -> Block2K {
+    let p = Row8 { a0: seed, a1: seed, a2: seed, a3: seed, a4: seed, a5: seed, a6: seed, a7: seed }
+    let b = Slab4 { p0: p, p1: p, p2: p, p3: p }
+    let k = BlockK { b0: b, b1: b, b2: b, b3: b }
+    return Block2K { k0: k, k1: k }
+}
+
+fn big_work(seed: i64, ret_val: i32) -> i32 {
+    let pad = make_pad(seed)
+    yield_now()
+    if pad.k0.b0.p0.a0 == seed {
+        return ret_val
+    }
+    return 0
+}
+
+fn main() -> i32 {
+    let grp = TaskGroup.new(1)
+    let t1 = go { big_work(1, 2) }
+    let t2 = go { big_work(2, 3) }
+    let t3 = go { big_work(3, 4) }
+    let t4 = go { big_work(4, 5) }
+    let t5 = go { big_work(5, 6) }
+    let t6 = go { big_work(6, 7) }
+    let t7 = go { big_work(7, 8) }
+    let t8 = go { big_work(8, 9) }
+    var acc: i32 = 0
+    if let Option.Some(s) = grp.try_reserve(big_work) {
+        let tg = s(9, 10)
+        acc = acc + tg.wait()
+    }
+    acc = acc + t1.wait() + t2.wait() + t3.wait() + t4.wait()
+    acc = acc + t5.wait() + t6.wait() + t7.wait() + t8.wait()
+    return acc
+}
+"#;
+    let mixed_path = dir.join("mixed_probe.zil");
+    std::fs::write(&mixed_path, mixed_src).expect("write mixed_probe");
+    let mixed_probe = zil_driver::compile_path(
+        &mixed_path,
+        &CompileOptions {
+            stop_after: Stage::Verify,
+            async_policy: AsyncDeploymentPolicy {
+                emit_capacity_report: true,
+                ..AsyncDeploymentPolicy::default()
+            },
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(
+        mixed_probe.status,
+        ResultCategory::Success,
+        "verify mixed go+group failed: {:?}",
+        mixed_probe.diagnostics
+    );
+    let mixed_rep = mixed_probe
+        .async_capacity_report
+        .expect("mixed async_capacity_report");
+    assert!(
+        mixed_rep.static_groups_bytes >= 28_672,
+        "mixed 8 go + TaskGroup(1) must reserve slabs for all 9 tasks (>= 28,672 B), got {}",
+        mixed_rep.static_groups_bytes
+    );
+    // Exact upper bound succeeds natively; budget - 1 fails with E-ASYNC-RAM-BUDGET.
+    run_dual_native_with_policy(
+        &dir,
+        "mixed_go_group",
+        mixed_src,
+        AsyncDeploymentPolicy {
+            ram_budget_bytes: Some(mixed_rep.total_ram_upper_bound),
+            emit_capacity_report: true,
+            ..AsyncDeploymentPolicy::default()
+        },
+        54,
+    );
+    assert_rejected_with_policy(
+        &dir,
+        "mixed_go_group_tight",
+        mixed_src,
+        AsyncDeploymentPolicy {
+            ram_budget_bytes: Some(mixed_rep.total_ram_upper_bound - 1),
+            ..AsyncDeploymentPolicy::default()
+        },
+        &["E-ASYNC-RAM-BUDGET"],
+    );
+
+    // 2. Host unbounded loop `go` with `default_group_capacity = Some(2)` (no `--no-heap`) MUST fail!
+    let unbounded_host_src = r#"
+fn tick(x: i32) -> i32 {
+    yield_now()
+    return x
+}
+
+fn main() -> i32 {
+    var i: i32 = 0
+    while i < 16 {
+        let _t = go { tick(1) }
+        i = i + 1
+    }
+    return 0
+}
+"#;
+    assert_rejected_with_policy(
+        &dir,
+        "host_unbounded_with_default_cap",
+        unbounded_host_src,
+        AsyncDeploymentPolicy {
+            default_group_capacity: Some(2),
+            ram_budget_bytes: Some(1_000_000),
+            ..AsyncDeploymentPolicy::default()
+        },
+        &["E-ASYNC-RAM-BUDGET", "unbounded"],
+    );
+
+    // 3. Concurrent `try_join` arms both calling the same `TaskGroup.new(2)` helper:
+    //    must sum group slots across both arms (4 total, not static single-site 2).
+    let concurrent_grp_src = r#"
+import std.task
+
+struct Row8 { a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64, a7: i64 }
+struct Slab4 { p0: Row8, p1: Row8, p2: Row8, p3: Row8 }
+struct BlockK { b0: Slab4, b1: Slab4, b2: Slab4, b3: Slab4 }
+struct Block2K { k0: BlockK, k1: BlockK }
+
+fn make_pad(seed: i64) -> Block2K {
+    let p = Row8 { a0: seed, a1: seed, a2: seed, a3: seed, a4: seed, a5: seed, a6: seed, a7: seed }
+    let b = Slab4 { p0: p, p1: p, p2: p, p3: p }
+    let k = BlockK { b0: b, b1: b, b2: b, b3: b }
+    return Block2K { k0: k, k1: k }
+}
+
+fn work(seed: i64, ret_val: i32) -> i32 {
+    let pad = make_pad(seed)
+    yield_now()
+    if pad.k0.b0.p0.a0 == seed {
+        return ret_val
+    }
+    return 0
+}
+
+fn run_pair(base: i32) -> i32!i32 {
+    let grp = TaskGroup.new(2)
+    var total: i32 = 0
+    if let Option.Some(s1) = grp.try_reserve(work) {
+        if let Option.Some(s2) = grp.try_reserve(work) {
+            let t1 = s1(1, base)
+            let t2 = s2(2, base + 1)
+            total = t1.wait() + t2.wait()
+        }
+    }
+    return .ok(total)
+}
+
+fn main() -> i32 {
+    match task.try_join(() => run_pair(10), () => run_pair(20)) {
+        .ok((a, b)) => return a + b,
+        .err(_) => return 99,
+    }
+}
+"#;
+    let cg_path = dir.join("concurrent_grp.zil");
+    std::fs::write(&cg_path, concurrent_grp_src).expect("write concurrent_grp.zil");
+    // Single-site 2 slots for 1 scope would only need 12,288 B; 2 concurrent arms with 4 slots
+    // and 2 live scopes must exceed 12,288 B (specifically >= 2 * 12,288 = 24,576 B).
+    let tight_budget = zil_check::ASYNC_RUNTIME_GLOBAL_TABLES_BYTES
+        + zil_check::ASYNC_RUNTIME_MISC_GLOBALS_BYTES
+        + 18_000;
+    let tight_rep = zil_driver::compile_path(
+        &cg_path,
+        &CompileOptions {
+            stop_after: Stage::Verify,
+            async_policy: AsyncDeploymentPolicy {
+                ram_budget_bytes: Some(tight_budget),
+                ..AsyncDeploymentPolicy::default()
+            },
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(
+        tight_rep.status,
+        ResultCategory::SafeReject,
+        "concurrent try_join TaskGroup arms must exceed single-site 2-slot budget: {:?}",
+        tight_rep.diagnostics
+    );
+    assert!(
+        tight_rep
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E-ASYNC-RAM-BUDGET" || d.message.contains("E-ASYNC-RAM-BUDGET")),
+        "expected E-ASYNC-RAM-BUDGET, got: {:?}",
+        tight_rep.diagnostics
+    );
+    // With adequate budget it compiles and runs cleanly.
+    let cg_exe = dir.join(format!("concurrent_grp{}", std::env::consts::EXE_SUFFIX));
+    let rep = zil_driver::compile_path(
+        &cg_path,
+        &CompileOptions {
+            stop_after: Stage::Build,
+            optimization: Optimization::O2,
+            backend: NativeBackend::Clang,
+            output: Some(cg_exe.clone()),
+            emit_dir: Some(dir.clone()),
+            async_policy: AsyncDeploymentPolicy {
+                ram_budget_bytes: Some(256_000),
+                ..AsyncDeploymentPolicy::default()
+            },
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(
+        rep.status,
+        ResultCategory::Success,
+        "compile concurrent_grp with sufficient budget failed: {:?}",
+        rep.diagnostics
+    );
+    let run = std::process::Command::new(&cg_exe)
+        .output()
+        .expect("run concurrent_grp");
+    // (10 + 11) + (20 + 21) = 62
+    assert_eq!(run.status.code(), Some(62));
+
+    // 4. `TaskGroup.new(2)` inside a CFG loop under host `--ram-budget` MUST be rejected.
+    let loop_grp_src = r#"
+fn step(x: i32) -> i32 {
+    yield_now()
+    return x
+}
+
+fn main() -> i32 {
+    var i: i32 = 0
+    while i < 4 {
+        let cur: i32 = i
+        let g = TaskGroup.new(2)
+        if let Option.Some(s) = g.try_reserve(step) {
+            let t = s(cur)
+            let _ = t.wait()
+        }
+        i = i + 1
+    }
+    return 0
+}
+"#;
+    assert_rejected_with_policy(
+        &dir,
+        "loop_task_group_budget",
+        loop_grp_src,
+        AsyncDeploymentPolicy {
+            ram_budget_bytes: Some(1_000_000),
+            ..AsyncDeploymentPolicy::default()
+        },
+        &["E-ASYNC-RAM-BUDGET", "loop"],
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

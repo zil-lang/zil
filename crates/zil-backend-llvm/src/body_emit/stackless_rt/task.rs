@@ -577,30 +577,110 @@ link:\n\
   store i64 %ns_next, ptr %ns_p\n\
   ret ptr %res\n\
 }}\n\
+define internal ptr @__zil_host_try_pop_recycled(ptr %rh_p, i64 %aligned) {{\n\
+entry:\n\
+  %rh0 = load ptr, ptr %rh_p\n\
+  %is_empty = icmp eq ptr %rh0, null\n\
+  br i1 %is_empty, label %ret_null, label %scan_init\n\
+scan_init:\n\
+  %max_cap = shl i64 %aligned, 1\n\
+  br label %rec_loop\n\
+rec_loop:\n\
+  %rcur = phi ptr [ %rh0, %scan_init ], [ %rnxt, %rec_step ]\n\
+  %rprev = phi ptr [ null, %scan_init ], [ %rcur, %rec_step ]\n\
+  %best = phi ptr [ null, %scan_init ], [ %best_next, %rec_step ]\n\
+  %best_prev = phi ptr [ null, %scan_init ], [ %best_prev_next, %rec_step ]\n\
+  %best_cap = phi i64 [ -1, %scan_init ], [ %best_cap_next, %rec_step ]\n\
+  %r_has = icmp ne ptr %rcur, null\n\
+  br i1 %r_has, label %rec_chk, label %chk_best\n\
+rec_chk:\n\
+  %rnx_p = getelementptr inbounds %__zil_async_task, ptr %rcur, i32 0, i32 13\n\
+  %rnxt = load ptr, ptr %rnx_p\n\
+  %rcap_p = getelementptr inbounds %__zil_async_task, ptr %rcur, i32 0, i32 7\n\
+  %rcap = load i64, ptr %rcap_p\n\
+  %r_ge = icmp uge i64 %rcap, %aligned\n\
+  %r_le = icmp ule i64 %rcap, %max_cap\n\
+  %r_fit = and i1 %r_ge, %r_le\n\
+  br i1 %r_fit, label %rec_hit, label %chk_better\n\
+chk_better:\n\
+  %smaller = icmp ult i64 %rcap, %best_cap\n\
+  %take_best = and i1 %r_ge, %smaller\n\
+  %best_next = select i1 %take_best, ptr %rcur, ptr %best\n\
+  %best_prev_next = select i1 %take_best, ptr %rprev, ptr %best_prev\n\
+  %best_cap_next = select i1 %take_best, i64 %rcap, i64 %best_cap\n\
+  br label %rec_step\n\
+rec_step:\n\
+  br label %rec_loop\n\
+chk_best:\n\
+  %has_best = icmp ne ptr %best, null\n\
+  br i1 %has_best, label %use_best, label %ret_null\n\
+use_best:\n\
+  %bnx_p = getelementptr inbounds %__zil_async_task, ptr %best, i32 0, i32 13\n\
+  %bnxt = load ptr, ptr %bnx_p\n\
+  br label %unlink_hit\n\
+rec_hit:\n\
+  br label %unlink_hit\n\
+unlink_hit:\n\
+  %hit = phi ptr [ %rcur, %rec_hit ], [ %best, %use_best ]\n\
+  %hit_prev = phi ptr [ %rprev, %rec_hit ], [ %best_prev, %use_best ]\n\
+  %hit_nxt = phi ptr [ %rnxt, %rec_hit ], [ %bnxt, %use_best ]\n\
+  %hit_cap = phi i64 [ %rcap, %rec_hit ], [ %best_cap, %use_best ]\n\
+  %hp_null = icmp eq ptr %hit_prev, null\n\
+  br i1 %hp_null, label %pop_hd, label %pop_mid\n\
+pop_hd:\n\
+  store ptr %hit_nxt, ptr %rh_p\n\
+  br label %zero_init\n\
+pop_mid:\n\
+  %hpnx_p = getelementptr inbounds %__zil_async_task, ptr %hit_prev, i32 0, i32 13\n\
+  store ptr %hit_nxt, ptr %hpnx_p\n\
+  br label %zero_init\n\
+zero_init:\n\
+  %words = lshr i64 %aligned, 3\n\
+  br label %zero_loop\n\
+zero_loop:\n\
+  %wi = phi i64 [ 0, %zero_init ], [ %wi1, %zero_body ]\n\
+  %wmore = icmp ult i64 %wi, %words\n\
+  br i1 %wmore, label %zero_body, label %zero_done\n\
+zero_body:\n\
+  %wslot = getelementptr inbounds i64, ptr %hit, i64 %wi\n\
+  store i64 0, ptr %wslot\n\
+  %wi1 = add i64 %wi, 1\n\
+  br label %zero_loop\n\
+zero_done:\n\
+  %hcap_p = getelementptr inbounds %__zil_async_task, ptr %hit, i32 0, i32 7\n\
+  store i64 %hit_cap, ptr %hcap_p\n\
+  ret ptr %hit\n\
+ret_null:\n\
+  ret ptr null\n\
+}}\n\
 define {linkage}ptr @__zil_async_scope_alloc_task(ptr %scope, i64 %bytes) {{\n\
 entry:\n\
   %b0 = add i64 %bytes, 15\n\
   %aligned0 = and i64 %b0, -16\n\
   %is0 = icmp eq i64 %aligned0, 0\n\
   %aligned = select i1 %is0, i64 16, i64 %aligned0\n\
+  %rh_p = getelementptr inbounds %__zil_async_scope, ptr %scope, i32 0, i32 8\n\
+  %fast_rec = call ptr @__zil_host_try_pop_recycled(ptr %rh_p, i64 %aligned)\n\
+  %got_fast = icmp ne ptr %fast_rec, null\n\
+  br i1 %got_fast, label %ret_fast, label %chk_hint\n\
+ret_fast:\n\
+  ret ptr %fast_rec\n\
+chk_hint:\n\
   %det_p = getelementptr inbounds %__zil_async_scope, ptr %scope, i32 0, i32 9\n\
-  %det = load atomic i32, ptr %det_p acquire, align 4\n\
-  %has_det = icmp ne i32 %det, 0\n\
+  %det_old = atomicrmw xchg ptr %det_p, i32 0 seq_cst, align 4\n\
+  %has_det = icmp ne i32 %det_old, 0\n\
   br i1 %has_det, label %sweep_init, label %alloc_fresh\n\
 sweep_init:\n\
   %hd_p = getelementptr inbounds %__zil_async_scope, ptr %scope, i32 0, i32 0\n\
   %tl_p = getelementptr inbounds %__zil_async_scope, ptr %scope, i32 0, i32 7\n\
-  %rh_p = getelementptr inbounds %__zil_async_scope, ptr %scope, i32 0, i32 8\n\
   %hd0 = load ptr, ptr %hd_p\n\
   br label %sweep_loop\n\
 sweep_loop:\n\
   %scur = phi ptr [ %hd0, %sweep_init ], [ %snxt, %sweep_next ]\n\
   %sprev = phi ptr [ null, %sweep_init ], [ %sprev_next, %sweep_next ]\n\
-  %sstep = phi i32 [ 0, %sweep_init ], [ %sstep1, %sweep_next ]\n\
+  %keep_hint = phi i1 [ false, %sweep_init ], [ %keep_hint_next, %sweep_next ]\n\
   %s_has = icmp ne ptr %scur, null\n\
-  %s_lim = icmp slt i32 %sstep, 8\n\
-  %s_go = and i1 %s_has, %s_lim\n\
-  br i1 %s_go, label %sweep_chk, label %recycle_init\n\
+  br i1 %s_has, label %sweep_chk, label %sweep_done\n\
 sweep_chk:\n\
   %snx_p = getelementptr inbounds %__zil_async_task, ptr %scur, i32 0, i32 13\n\
   %snxt = load ptr, ptr %snx_p\n\
@@ -635,60 +715,24 @@ push_rec:\n\
   store ptr %scur, ptr %rh_p\n\
   br label %sweep_next\n\
 sweep_keep:\n\
+  %still_det = icmp ne i32 %shd, 0\n\
+  %kh_upd = or i1 %keep_hint, %still_det\n\
   br label %sweep_next\n\
 sweep_next:\n\
   %sprev_next = phi ptr [ %sprev, %push_rec ], [ %scur, %sweep_keep ]\n\
-  %sstep1 = add i32 %sstep, 1\n\
+  %keep_hint_next = phi i1 [ %keep_hint, %push_rec ], [ %kh_upd, %sweep_keep ]\n\
   br label %sweep_loop\n\
-recycle_init:\n\
-  %rh0 = load ptr, ptr %rh_p\n\
-  %max_cap = shl i64 %aligned, 1\n\
-  br label %rec_loop\n\
-rec_loop:\n\
-  %rcur = phi ptr [ %rh0, %recycle_init ], [ %rnxt, %rec_step ]\n\
-  %rprev = phi ptr [ null, %recycle_init ], [ %rcur, %rec_step ]\n\
-  %rstep = phi i32 [ 0, %recycle_init ], [ %rstep1, %rec_step ]\n\
-  %r_has = icmp ne ptr %rcur, null\n\
-  %r_lim = icmp slt i32 %rstep, 8\n\
-  %r_go = and i1 %r_has, %r_lim\n\
-  br i1 %r_go, label %rec_chk, label %alloc_fresh\n\
-rec_chk:\n\
-  %rnx_p = getelementptr inbounds %__zil_async_task, ptr %rcur, i32 0, i32 13\n\
-  %rnxt = load ptr, ptr %rnx_p\n\
-  %rcap_p = getelementptr inbounds %__zil_async_task, ptr %rcur, i32 0, i32 7\n\
-  %rcap = load i64, ptr %rcap_p\n\
-  %r_ge = icmp uge i64 %rcap, %aligned\n\
-  %r_le = icmp ule i64 %rcap, %max_cap\n\
-  %r_fit = and i1 %r_ge, %r_le\n\
-  br i1 %r_fit, label %rec_hit, label %rec_step\n\
-rec_step:\n\
-  %rstep1 = add i32 %rstep, 1\n\
-  br label %rec_loop\n\
-rec_hit:\n\
-  %rp_null = icmp eq ptr %rprev, null\n\
-  br i1 %rp_null, label %rec_pop_hd, label %rec_pop_mid\n\
-rec_pop_hd:\n\
-  store ptr %rnxt, ptr %rh_p\n\
-  br label %rec_zero_init\n\
-rec_pop_mid:\n\
-  %rpnx_p = getelementptr inbounds %__zil_async_task, ptr %rprev, i32 0, i32 13\n\
-  store ptr %rnxt, ptr %rpnx_p\n\
-  br label %rec_zero_init\n\
-rec_zero_init:\n\
-  %words = lshr i64 %aligned, 3\n\
-  br label %rec_zero\n\
-rec_zero:\n\
-  %wi = phi i64 [ 0, %rec_zero_init ], [ %wi1, %rec_zero_body ]\n\
-  %wmore = icmp ult i64 %wi, %words\n\
-  br i1 %wmore, label %rec_zero_body, label %rec_done\n\
-rec_zero_body:\n\
-  %wslot = getelementptr inbounds i64, ptr %rcur, i64 %wi\n\
-  store i64 0, ptr %wslot\n\
-  %wi1 = add i64 %wi, 1\n\
-  br label %rec_zero\n\
-rec_done:\n\
-  store i64 %rcap, ptr %rcap_p\n\
-  ret ptr %rcur\n\
+sweep_done:\n\
+  br i1 %keep_hint, label %restore_hint, label %retry_rec\n\
+restore_hint:\n\
+  store atomic i32 1, ptr %det_p release, align 4\n\
+  br label %retry_rec\n\
+retry_rec:\n\
+  %after_rec = call ptr @__zil_host_try_pop_recycled(ptr %rh_p, i64 %aligned)\n\
+  %got_after = icmp ne ptr %after_rec, null\n\
+  br i1 %got_after, label %ret_after, label %alloc_fresh\n\
+ret_after:\n\
+  ret ptr %after_rec\n\
 alloc_fresh:\n\
   %fresh = call ptr @__zil_async_scope_alloc(ptr %scope, i64 %aligned)\n\
   %fcap_p = getelementptr inbounds %__zil_async_task, ptr %fresh, i32 0, i32 7\n\
