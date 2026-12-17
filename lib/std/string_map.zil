@@ -32,8 +32,7 @@ fn vec_remove_at<T>(items: Vec<T>~, index: i64) -> T!void {
     }
 }
 
-fn index(keys: Vec<string.String>^, key: string.String^) -> i64 {
-    let target = string.as_bytes(key)
+fn index_bytes(keys: Vec<string.String>^, target: [u8]^) -> i64 {
     var at: i64 = 0
     while at < keys.len() {
         let stored = keys.at(at)
@@ -48,6 +47,10 @@ fn index(keys: Vec<string.String>^, key: string.String^) -> i64 {
     return -1
 }
 
+fn index(keys: Vec<string.String>^, key: string.String^) -> i64 {
+    return index_bytes(keys, string.as_bytes(key))
+}
+
 fn at_value(items: Vec<i64>^, at: i64) -> i64 { return items.at(at).* }
 fn set_value(items: Vec<i64>~, at: i64, value: i64) { let slot = items.at_mut(at); slot.* = value }
 
@@ -58,6 +61,18 @@ pub fn get(map: StringMap^, key: string.String^) -> Option<i64> {
     let at = index(map.keys^, key)
     if at < 0 { return Option.None }
     return Option.Some(at_value(map.values^, at))
+}
+
+pub fn get_str<@a>(map: StringMap^, key: string.Str<@a>) -> Option<i64> {
+    let at = index_bytes(map.keys^, string.str_as_bytes(key))
+    if at < 0 { return Option.None }
+    return Option.Some(at_value(map.values^, at))
+}
+
+pub fn key_at<@a>(map: StringMap^a, index: i64) -> Option<string.Str<@a>> {
+    if index < 0 || index >= map.keys.len() { return Option::<string.Str<@a>>.None() }
+    let key = map.keys.at(index)
+    return Option::<string.Str<@a>>.Some(string.as_str(key))
 }
 
 // Indexed traversal preserves insertion order. Cloning makes the returned key
