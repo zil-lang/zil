@@ -1430,5 +1430,8 @@ fn linux_asan_lsan_and_tsan_resumable_dyn_dispatch() {
             ran_count += 1;
         }
     }
-    assert_eq!(ran_count, available.len() * 2);
+    assert!(
+        ran_count > 0 && ran_count == available.len() * 2,
+        "expected at least one sanitizer workload to compile and execute, ran {ran_count}"
+    );
 }

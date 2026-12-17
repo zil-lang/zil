@@ -963,3 +963,182 @@ pub fn drive<S: Puller>(s: S~) -> i64 {
 
     let _ = fs::remove_dir_all(&dir2);
 }
+
+/// Real two-package (`Zil.toml` `[dependencies]`) on-disk `--semantic-cache` test:
+/// verifies cold populate -> warm `.zsem` disk hit -> non-breaking private edit
+/// reusing unchanged peer via `.zbase` -> breaking private-helper generic suspend
+/// edit rejecting `app` identically to cold build -> restore back to green.
+#[test]
+fn cross_package_on_disk_semantic_cache_hit_edit_and_restore() {
+    use std::sync::Arc;
+    use zil_driver::ProjectManifest;
+
+    let dir = temp_dir("xpkg-disk-cache");
+    let dep_dir = dir.join("dep");
+    let app_dir = dir.join("app");
+    let sem_cache = dir.join("sem-cache");
+    fs::create_dir_all(&dep_dir).expect("create dep_dir");
+    fs::create_dir_all(&app_dir).expect("create app_dir");
+
+    fs::write(dep_dir.join("Zil.toml"), "[package]\nroot = \"lib.zil\"\n").expect("write dep toml");
+    fs::write(
+        app_dir.join("Zil.toml"),
+        "[package]\nroot = \"main.zil\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n",
+    )
+    .expect("write app toml");
+
+    let dep_v1 = r#"
+fn priv_run<F: FnMut(i64) -> i64>(_cb: F~, x: i64) -> i64 {
+    return x + 1
+}
+
+pub fn run<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+    return priv_run(cb, x)
+}
+"#;
+    let dep_v1_arith = r#"
+fn priv_run<F: FnMut(i64) -> i64>(_cb: F~, x: i64) -> i64 {
+    return x + 2
+}
+
+pub fn run<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+    return priv_run(cb, x)
+}
+"#;
+    let dep_v2_susp = r#"
+fn priv_run<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+    return cb(x)
+}
+
+pub fn run<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+    return priv_run(cb, x)
+}
+"#;
+
+    fs::write(dep_dir.join("lib.zil"), dep_v1).expect("write dep v1");
+    fs::write(
+        app_dir.join("peer.zil"),
+        r#"
+pub fn helper_a(x: i64) -> i64 { return x * 3 }
+pub fn helper_b(x: i64) -> i64 { return helper_a(x) + 7 }
+"#,
+    )
+    .expect("write peer.zil");
+    let main_path = app_dir.join("main.zil");
+    fs::write(
+        &main_path,
+        r#"
+import dep
+import peer
+
+fn main() -> i32 {
+    var cb = (x: i64) -> i64 => {
+        yield_now()
+        return x + 10
+    }
+    let a = sync {
+        dep.run(cb~, 5)
+    }
+    return i32(a + peer.helper_b(2))
+}
+"#,
+    )
+    .expect("write app main.zil");
+
+    let open_manifest = || {
+        Arc::new(
+            ProjectManifest::open(&app_dir.join("Zil.toml"), &Default::default())
+                .expect("open app manifest"),
+        )
+    };
+    let make_opts = |with_cache: bool| CompileOptions {
+        stop_after: Stage::Verify,
+        semantic_cache: with_cache.then(|| sem_cache.clone()),
+        project: Some(open_manifest()),
+        ..Default::default()
+    };
+
+    // 1. Cold build populates on-disk `.zsem` / `.zbase`.
+    let cold_v1 = zil_driver::compile_path(&main_path, &make_opts(true));
+    assert_eq!(
+        cold_v1.status,
+        ResultCategory::Success,
+        "cross-package v1 cold build must succeed: {:?}",
+        cold_v1.diagnostics
+    );
+    assert_eq!(cold_v1.verification_runs, 1);
+    assert!(!cold_v1.cache_hit, "cold v1 must not report cache hit");
+    let has_zsem = fs::read_dir(&sem_cache)
+        .expect("read sem_cache")
+        .flatten()
+        .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("zsem"));
+    assert!(has_zsem, "cold v1 must populate on-disk .zsem cache file");
+
+    // 2. Warm fresh-process build MUST hit on-disk semantic cache cleanly.
+    let warm_v1 = zil_driver::compile_path(&main_path, &make_opts(true));
+    assert_eq!(warm_v1.status, ResultCategory::Success);
+    assert!(
+        warm_v1.cache_hit
+            && warm_v1.reused_typeck_fns == warm_v1.total_typeck_fns
+            && warm_v1.reused_typeck_fns > 0,
+        "warm cross-package rebuild must hit on-disk semantic cache (cache_hit={}, reused={}/{})",
+        warm_v1.cache_hit,
+        warm_v1.reused_typeck_fns,
+        warm_v1.total_typeck_fns
+    );
+    assert_eq!(warm_v1.verification_runs, 1);
+
+    // 3. Non-breaking private arithmetic edit in `dep`: export sig unchanged,
+    //    unchanged `peer` functions reused via `.zbase`, matches fresh cold build.
+    fs::write(dep_dir.join("lib.zil"), dep_v1_arith).expect("write dep v1_arith");
+    let arith_cached = zil_driver::compile_path(&main_path, &make_opts(true));
+    let arith_fresh = zil_driver::compile_path(&main_path, &make_opts(false));
+    assert_eq!(
+        arith_cached.status,
+        ResultCategory::Success,
+        "non-breaking dep edit must succeed: {:?}",
+        arith_cached.diagnostics
+    );
+    assert_eq!(arith_cached.status, arith_fresh.status);
+    assert!(
+        arith_cached.reused_typeck_fns >= 2,
+        "unchanged app/peer fns must be reused via on-disk baseline after non-breaking dep edit, got {}/{}",
+        arith_cached.reused_typeck_fns,
+        arith_cached.total_typeck_fns
+    );
+
+    // 4. Breaking private helper edit in `dep` (now invokes `cb`, adding generic
+    //    `CallableParam` suspend condition): cached rebuild MUST reject `app`
+    //    identically to a fresh cold build without cache.
+    fs::write(dep_dir.join("lib.zil"), dep_v2_susp).expect("write dep v2_susp");
+    let v2_cached = zil_driver::compile_path(&main_path, &make_opts(true));
+    let v2_fresh = zil_driver::compile_path(&main_path, &make_opts(false));
+    assert_eq!(
+        v2_cached.status,
+        ResultCategory::SafeReject,
+        "cached cross-package rebuild MUST reject after dep private helper starts invoking cb"
+    );
+    assert_eq!(v2_cached.status, v2_fresh.status);
+
+    // 5. Restore `dep` to v1: cached rebuild MUST succeed again (and hit `.zsem`)
+    //    identically to a fresh cold build.
+    fs::write(dep_dir.join("lib.zil"), dep_v1).expect("restore dep v1");
+    let restore_cached = zil_driver::compile_path(&main_path, &make_opts(true));
+    let restore_fresh = zil_driver::compile_path(&main_path, &make_opts(false));
+    assert_eq!(
+        restore_cached.status,
+        ResultCategory::Success,
+        "restored dep v1 must succeed with on-disk semantic cache: {:?}",
+        restore_cached.diagnostics
+    );
+    assert_eq!(restore_cached.status, restore_fresh.status);
+    assert!(
+        restore_cached.cache_hit && restore_cached.reused_typeck_fns > 0,
+        "restoring dep v1 should hit the previously populated on-disk `.zsem` entry (cache_hit={}, reused={}/{})",
+        restore_cached.cache_hit,
+        restore_cached.reused_typeck_fns,
+        restore_cached.total_typeck_fns
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

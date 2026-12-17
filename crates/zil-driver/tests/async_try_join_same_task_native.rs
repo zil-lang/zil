@@ -1436,7 +1436,10 @@ fn linux_asan_lsan_and_tsan_same_task_try_join() {
         );
         ran_count += 1;
     }
-    assert_eq!(ran_count, available.len());
+    assert!(
+        ran_count > 0 && ran_count == available.len(),
+        "expected at least one sanitizer run for try_join, ran {ran_count}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
