@@ -266,7 +266,7 @@ impl<'a> FnEmitter<'a> {
             "  {err_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 1"
         );
 
-        // Check parent cancellation when still joining (phase == 0).
+        // Check parent cancellation when joining (phase == 0) or draining after first error (phase == 1).
         if cancel.is_some() {
             let ph0 = self.fresh();
             let is_join = self.fresh();
@@ -274,7 +274,7 @@ impl<'a> FnEmitter<'a> {
             let is_c = self.fresh();
             let do_pc = self.fresh();
             let _ = writeln!(self.out, "  {ph0} = load i32, ptr {phase_p}");
-            let _ = writeln!(self.out, "  {is_join} = icmp eq i32 {ph0}, 0");
+            let _ = writeln!(self.out, "  {is_join} = icmp ult i32 {ph0}, 2");
             let _ = writeln!(
                 self.out,
                 "  {c} = load atomic i32, ptr %__cancel_ptr acquire, align 4"

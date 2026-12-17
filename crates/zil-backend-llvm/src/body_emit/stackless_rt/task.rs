@@ -18,8 +18,8 @@
 //! - `0: i32 state_word` (atomic bitfield: `bits 0..1` = `0` Running / `1` Ready / `2` Cancelled; `bit 2 (4)` = `HAS_WAITER`)
 //! - `1: i32 cancel_flag` (atomic: `0` = active, `1` = cancel requested)
 //! - `2: i32 pinned` (`0` = M:N pool task, `1` = cooperative owner-thread task)
-//! - `3: i32 quiesced` (atomic bitfield: `bit 0 (1)` = `QUIESCED`, final access to `%task` in `task_finish`; `bit 1 (2)` = `HAS_Q_WAITER`)
-//! - `4: i32 handle_dropped` (atomic; set as final store in `drop_handle`)
+//! - `3: i32 quiesced` (atomic two-token lifecycle bitfield: `bit 0 (1)` = `QUIESCED`, `bit 1 (2)` = `HAS_Q_WAITER`, `bit 2 (4)` = `HANDLE_RELEASED`, `bit 3 (8)` = `RECLAIMABLE` [both tokens released & teardown complete], `bit 4 (16)` = `EXEC_CLOSING` [host Dekker partner])
+//! - `4: i32 handle_dropped` (atomic: `1` = dropping result, `2` = result drop complete; never permits slot reuse alone)
 //! - `5: i32 result_consumed` (`0` = owns result if Ready, `1` = moved/dropped)
 //! - `6: i32 in_step` (reentrancy guard for owner-thread cooperative stepping)
 //! - `7: i64 block_cap` (byte capacity of contiguous `(task + env + res + frame)` block)
@@ -193,6 +193,63 @@ dec:\n\
   %bv = load i32, ptr %bp\n\
   %bv1 = sub i32 %bv, 1\n\
   store i32 %bv1, ptr %bp\n\
+  %now_free = icmp eq i32 %bv1, 0\n\
+  br i1 %now_free, label %chk_flush, label %unlock\n\
+chk_flush:\n\
+  %su_p = getelementptr inbounds [{s_slots} x i32], ptr @__zil_noheap_scope_used, i64 0, i64 %idx\n\
+  %su = load atomic i32, ptr %su_p acquire, align 4\n\
+  %is_open = icmp eq i32 %su, 1\n\
+  %det_p = getelementptr inbounds %__zil_async_scope, ptr %scope, i32 0, i32 9\n\
+  %det = load atomic i32, ptr %det_p acquire, align 4\n\
+  %has_det = icmp ne i32 %det, 0\n\
+  %do_flush = and i1 %is_open, %has_det\n\
+  br i1 %do_flush, label %flush_init, label %unlock\n\
+flush_init:\n\
+  %hd_p = getelementptr inbounds %__zil_async_scope, ptr %scope, i32 0, i32 0\n\
+  %tl_p = getelementptr inbounds %__zil_async_scope, ptr %scope, i32 0, i32 7\n\
+  %hd0 = load ptr, ptr %hd_p\n\
+  br label %flush_loop\n\
+flush_loop:\n\
+  %cur = phi ptr [ %hd0, %flush_init ], [ %nxt, %flush_next ]\n\
+  %prev = phi ptr [ null, %flush_init ], [ %prev_next, %flush_next ]\n\
+  %has = icmp ne ptr %cur, null\n\
+  br i1 %has, label %flush_chk, label %unlock\n\
+flush_chk:\n\
+  %nx_p = getelementptr inbounds %__zil_async_task, ptr %cur, i32 0, i32 13\n\
+  %nxt = load ptr, ptr %nx_p\n\
+  %q_f = getelementptr inbounds %__zil_async_task, ptr %cur, i32 0, i32 3\n\
+  %q_v = load atomic i32, ptr %q_f acquire, align 4\n\
+  %q_r = and i32 %q_v, 8\n\
+  %can_recl = icmp ne i32 %q_r, 0\n\
+  br i1 %can_recl, label %flush_unlink, label %flush_keep\n\
+flush_unlink:\n\
+  %p_null = icmp eq ptr %prev, null\n\
+  br i1 %p_null, label %fu_hd, label %fu_mid\n\
+fu_hd:\n\
+  store ptr %nxt, ptr %hd_p\n\
+  br label %fu_tl\n\
+fu_mid:\n\
+  %pnx_p = getelementptr inbounds %__zil_async_task, ptr %prev, i32 0, i32 13\n\
+  store ptr %nxt, ptr %pnx_p\n\
+  br label %fu_tl\n\
+fu_tl:\n\
+  %is_tl = icmp eq ptr %nxt, null\n\
+  br i1 %is_tl, label %fu_fix_tl, label %fu_rel\n\
+fu_fix_tl:\n\
+  store ptr %prev, ptr %tl_p\n\
+  br label %fu_rel\n\
+fu_rel:\n\
+  store ptr null, ptr %nx_p\n\
+{rel_list_claim_grp}\
+  call void @__zil_noheap_release_slot(ptr %cur)\n\
+{rel_list_finish_grp}\
+  br label %flush_next\n\
+flush_keep:\n\
+  br label %flush_next\n\
+flush_next:\n\
+  %prev_next = phi ptr [ %prev, %fu_rel ], [ %cur, %flush_keep ]\n\
+  br label %flush_loop\n\
+unlock:\n\
   call void @__zil_noheap_unlock()\n\
   br label %done\n\
 done:\n\
@@ -239,14 +296,10 @@ t_loop:\n\
 t_chk:\n\
   %nx_p = getelementptr inbounds %__zil_async_task, ptr %cur, i32 0, i32 13\n\
   %nxt = load ptr, ptr %nx_p\n\
-  %hd_f = getelementptr inbounds %__zil_async_task, ptr %cur, i32 0, i32 4\n\
-  %hd_v = load atomic i32, ptr %hd_f acquire, align 4\n\
   %q_f = getelementptr inbounds %__zil_async_task, ptr %cur, i32 0, i32 3\n\
   %q_v = load atomic i32, ptr %q_f acquire, align 4\n\
-  %q_r = and i32 %q_v, 1\n\
-  %c_hd = icmp eq i32 %hd_v, 2\n\
-  %c_q = icmp ne i32 %q_r, 0\n\
-  %recl0 = and i1 %c_hd, %c_q\n\
+  %q_r = and i32 %q_v, 8\n\
+  %recl0 = icmp ne i32 %q_r, 0\n\
   br i1 %recl0, label %t_chk_rng, label %t_keep\n\
 t_chk_rng:\n\
   %cur_i = ptrtoint ptr %cur to i64\n\
@@ -276,8 +329,10 @@ fix_tl:\n\
   br label %u_done\n\
 u_done:\n\
   store ptr null, ptr %nx_p\n\
+{rel_list_claim_grp}\
   call void @__zil_noheap_unlock()\n\
   call void @__zil_noheap_release_slot(ptr %cur)\n\
+{rel_list_finish_grp}\
   ret i1 true\n\
 s_unlock_next:\n\
   call void @__zil_noheap_unlock()\n\
@@ -287,6 +342,11 @@ s_next:\n\
   br label %s_loop\n\
 ret_false:\n\
   ret i1 false\n\
+}}\n\
+define internal i1 @__zil_noheap_reclaim_group_slots() {{\n\
+entry:\n\
+  %r = call i1 @__zil_noheap_reclaim_range(i64 {d_slots}, i64 {t_slots})\n\
+  ret i1 %r\n\
 }}\n\
 define internal ptr @__zil_noheap_claim_range(i64 %lo, i64 %hi, i32 %target_state) {{\n\
 entry:\n\
@@ -516,7 +576,7 @@ entry:\n\
   br i1 %too_big, label %noheap_oom, label %chk_slot\n\
 chk_slot:\n\
   %is_slot = call i1 @__zil_noheap_is_task_slot(ptr %res)\n\
-  br i1 %is_slot, label %use_reserved, label %try_grp_alloc\n\
+  br i1 %is_slot, label %use_reserved, label %noheap_oom\n\
 use_reserved:\n\
 {save_res_grp}\
   call void @__zil_noheap_zero_slot(ptr %res, i64 %aligned)\n\
@@ -530,21 +590,9 @@ use_reserved:\n\
   %rcap_p = getelementptr inbounds %__zil_async_task, ptr %res, i32 0, i32 7\n\
   store i64 {t_bytes}, ptr %rcap_p\n\
   ret ptr %res\n\
-try_grp_alloc:\n\
-  %gfresh = call ptr @__zil_noheap_claim_range(i64 {d_slots}, i64 {t_slots}, i32 1)\n\
-  %got_g = icmp ne ptr %gfresh, null\n\
-  br i1 %got_g, label %grp_ok, label %try_grp_reclaim\n\
-try_grp_reclaim:\n\
-  %gfreed = call i1 @__zil_noheap_reclaim_range(i64 {d_slots}, i64 {t_slots})\n\
-  br i1 %gfreed, label %try_grp_alloc, label %noheap_oom\n\
 noheap_oom:\n\
   call void @abort()\n\
   unreachable\n\
-grp_ok:\n\
-  call void @__zil_noheap_zero_slot(ptr %gfresh, i64 %aligned)\n\
-  %gcap_p = getelementptr inbounds %__zil_async_task, ptr %gfresh, i32 0, i32 7\n\
-  store i64 {t_bytes}, ptr %gcap_p\n\
-  ret ptr %gfresh\n\
 }}\n\
 define internal void @__zil_noheap_release_task_list(ptr %head) {{\n\
 entry:\n\
@@ -786,10 +834,8 @@ sweep_chk:\n\
   %shd = load atomic i32, ptr %shd_p acquire, align 4\n\
   %sq_p = getelementptr inbounds %__zil_async_task, ptr %scur, i32 0, i32 3\n\
   %sq = load atomic i32, ptr %sq_p acquire, align 4\n\
-  %sq_r = and i32 %sq, 1\n\
-  %c_hd = icmp eq i32 %shd, 2\n\
-  %c_q = icmp ne i32 %sq_r, 0\n\
-  %can_recl = and i1 %c_hd, %c_q\n\
+  %sq_r = and i32 %sq, 8\n\
+  %can_recl = icmp ne i32 %sq_r, 0\n\
   br i1 %can_recl, label %sweep_unlink, label %sweep_keep\n\
 sweep_unlink:\n\
   %p_is_null = icmp eq ptr %sprev, null\n\
@@ -888,10 +934,14 @@ done:\n\
     // 2. `@__zil_async_task_finish(ptr %task, i32 %pst)`
     // Waiter-bit elision: skips `wake_addr` and `scope->done_epoch` writes
     // completely when no waiter is parked (zero cross-core contention on scope).
-    // Dekker `seq_cst` handoff with `@__zil_async_task_drop_handle`: if the handle
-    // was already dropped (`hd != 0`), drops any unclaimed result and releases any
-    // bounded `TaskGroup` slot immediately (on the owner thread for pinned tasks)
-    // BEFORE publishing `QUIESCED`. `mark_q` is the final access to `%task`.
+    // Two-token `q_p` lifecycle handoff with `@__zil_async_task_drop_handle`:
+    // - `task_finish` releases the `EXEC` token (`QUIESCED = 1` under noheap lock;
+    //   `EXEC_CLOSING = 16` then `QUIESCED = 1` / `9` in host mode).
+    // - `task_drop_handle` releases the `HANDLE` token (`HANDLE_RELEASED = 4`).
+    // - Only the unique LAST-OUT token holder tears down group capacity & marks
+    //   `RECLAIMABLE = 8` (or unlinks & frees the physical slot immediately in
+    //   no-heap mode). Neither thread ever touches `%task` after releasing its
+    //   token unless it won the teardown race, making stale-handle ABA impossible.
     let mark_q_ir = if no_heap.is_some() {
         let claim_ir = if uses_bounded_async {
             "  %grp_fin = call ptr @__zil_async_task_claim_group(ptr %task)\n"
@@ -906,53 +956,52 @@ done:\n\
         format!(
             "mark_q:\n\
   call void @__zil_noheap_lock()\n\
-  %hd_q = load atomic i32, ptr %hd_p_fin seq_cst, align 4\n\
-  %is_det_done = icmp eq i32 %hd_q, 2\n\
-  br i1 %is_det_done, label %mq_det, label %mq_live\n\
-mq_det:\n\
-{claim_ir}\
-  %prev_q_d = atomicrmw or ptr %q_p, i32 1 seq_cst, align 4\n\
+  %prev_q = atomicrmw or ptr %q_p, i32 1 seq_cst, align 4\n\
+  %h_rel = and i32 %prev_q, 4\n\
+  %both_done = icmp ne i32 %h_rel, 0\n\
+  br i1 %both_done, label %mq_teardown, label %mq_unlock\n\
+mq_teardown:\n\
   %unl_d = call i1 @__zil_noheap_try_unlink_locked(ptr %sc, ptr %task)\n\
-  br i1 %unl_d, label %mq_det_free, label %mq_det_grp\n\
+  br i1 %unl_d, label %mq_det_free, label %mq_det_defer\n\
 mq_det_free:\n\
+{claim_ir}\
   call void @__zil_noheap_release_slot(ptr %task)\n\
-  br label %mq_det_grp\n\
-mq_det_grp:\n\
 {finish_grp_ir}\
+  br label %mq_unlock\n\
+mq_det_defer:\n\
+  %__r_bit = atomicrmw or ptr %q_p, i32 8 seq_cst, align 4\n\
+  br label %mq_unlock\n\
+mq_unlock:\n\
   call void @__zil_noheap_unlock()\n\
-  br label %mq_chk_wake\n\
-mq_live:\n\
-  %prev_q_l = atomicrmw or ptr %q_p, i32 1 seq_cst, align 4\n\
-  call void @__zil_noheap_unlock()\n\
-  br label %mq_chk_wake\n\
-mq_chk_wake:\n\
-  %prev_q = phi i32 [ %prev_q_d, %mq_det_grp ], [ %prev_q_l, %mq_live ]\n\
   %qw = and i32 %prev_q, 2\n\
   %need_w_q = icmp ne i32 %qw, 0\n\
   br i1 %need_w_q, label %wake_q, label %done\n"
         )
-    } else if uses_bounded_async {
-        "mark_q:\n\
-  %__q_close = atomicrmw or ptr %q_p, i32 4 seq_cst, align 4\n\
-  %hd_q = load atomic i32, ptr %hd_p_fin seq_cst, align 4\n\
-  %is_det_done = icmp eq i32 %hd_q, 2\n\
-  br i1 %is_det_done, label %mq_rel_grp, label %mq_pub\n\
-mq_rel_grp:\n\
-  call void @__zil_async_task_release_group(ptr %task)\n\
-  br label %mq_pub\n\
-mq_pub:\n\
-  %prev_q = atomicrmw or ptr %q_p, i32 1 seq_cst, align 4\n\
-  %qw = and i32 %prev_q, 2\n\
-  %need_w_q = icmp ne i32 %qw, 0\n\
-  br i1 %need_w_q, label %wake_q, label %done\n"
-            .to_string()
     } else {
-        "mark_q:\n\
-  %prev_q = atomicrmw or ptr %q_p, i32 1 seq_cst, align 4\n\
+        let host_rel_grp_ir = if uses_bounded_async {
+            "  call void @__zil_async_task_release_group(ptr %task)\n"
+        } else {
+            ""
+        };
+        format!(
+            "mark_q:\n\
+  %prev_ec = atomicrmw or ptr %q_p, i32 16 seq_cst, align 4\n\
+  %h_rel = and i32 %prev_ec, 4\n\
+  %both_done = icmp ne i32 %h_rel, 0\n\
+  br i1 %both_done, label %mq_rel_both, label %mq_pub_only\n\
+mq_rel_both:\n\
+{host_rel_grp_ir}\
+  %prev_q_b = atomicrmw or ptr %q_p, i32 9 seq_cst, align 4\n\
+  br label %mq_chk_wake\n\
+mq_pub_only:\n\
+  %prev_q_o = atomicrmw or ptr %q_p, i32 1 seq_cst, align 4\n\
+  br label %mq_chk_wake\n\
+mq_chk_wake:\n\
+  %prev_q = phi i32 [ %prev_q_b, %mq_rel_both ], [ %prev_q_o, %mq_pub_only ]\n\
   %qw = and i32 %prev_q, 2\n\
   %need_w_q = icmp ne i32 %qw, 0\n\
   br i1 %need_w_q, label %wake_q, label %done\n"
-            .to_string()
+        )
     };
     let _ = write!(
         out,
@@ -1301,7 +1350,8 @@ park_quiesce:\n\
   %pq_done = icmp ne i32 %pq_bit, 0\n\
   br i1 %pq_done, label %retry, label %do_park_q\n\
 do_park_q:\n\
-  %pkq = call i32 @__zil_async_park_i32(ptr %node, ptr %q_p, i32 2, ptr null)\n\
+  %exp_q = or i32 %prev_q, 2\n\
+  %pkq = call i32 @__zil_async_park_i32(ptr %node, ptr %q_p, i32 %exp_q, ptr null)\n\
   %pkq_chg = icmp eq i32 %pkq, 0\n\
   br i1 %pkq_chg, label %retry, label %ret_zero\n\
 ret_zero:\n\
@@ -1420,39 +1470,50 @@ done:\n\
             "after_det:\n\
   call void @__zil_noheap_lock()\n\
   %q_dh_p = getelementptr inbounds %__zil_async_task, ptr %task, i32 0, i32 3\n\
-  %q_dh = load atomic i32, ptr %q_dh_p seq_cst, align 4\n\
-  %q_dh_bit = and i32 %q_dh, 1\n\
+  %prev_dh = atomicrmw or ptr %q_dh_p, i32 4 seq_cst, align 4\n\
+  %q_dh_bit = and i32 %prev_dh, 1\n\
   %dh_is_q = icmp ne i32 %q_dh_bit, 0\n\
   br i1 %dh_is_q, label %dh_fin, label %dh_unlock\n\
 dh_fin:\n\
-{claim_ir}\
   %dh_unl = call i1 @__zil_noheap_try_unlink_locked(ptr %sc, ptr %task)\n\
-  br i1 %dh_unl, label %dh_free, label %dh_grp\n\
+  br i1 %dh_unl, label %dh_free, label %dh_defer\n\
 dh_free:\n\
+{claim_ir}\
   call void @__zil_noheap_release_slot(ptr %task)\n\
-  br label %dh_grp\n\
-dh_grp:\n\
 {finish_grp_ir}\
+  br label %dh_unlock\n\
+dh_defer:\n\
+  %__dh_r = atomicrmw or ptr %q_dh_p, i32 8 seq_cst, align 4\n\
   br label %dh_unlock\n\
 dh_unlock:\n\
   call void @__zil_noheap_unlock()\n\
   br label %done\n"
         )
-    } else if uses_bounded_async {
-        "after_det:\n\
-  %q_dh_p = getelementptr inbounds %__zil_async_task, ptr %task, i32 0, i32 3\n\
-  %q_dh = load atomic i32, ptr %q_dh_p seq_cst, align 4\n\
-  %q_dh_bit = and i32 %q_dh, 5\n\
-  %dh_is_q = icmp ne i32 %q_dh_bit, 0\n\
-  br i1 %dh_is_q, label %dh_rel_grp, label %done\n\
-dh_rel_grp:\n\
-  call void @__zil_async_task_release_group(ptr %task)\n\
-  br label %done\n"
-            .to_string()
     } else {
-        "after_det:\n\
+        let host_dh_rel_grp_ir = if uses_bounded_async {
+            "  call void @__zil_async_task_release_group(ptr %task)\n"
+        } else {
+            ""
+        };
+        format!(
+            "after_det:\n\
+  %q_dh_p = getelementptr inbounds %__zil_async_task, ptr %task, i32 0, i32 3\n\
+  %prev_dh = atomicrmw or ptr %q_dh_p, i32 4 seq_cst, align 4\n\
+  %q_dh_ec = and i32 %prev_dh, 16\n\
+  %dh_is_last = icmp ne i32 %q_dh_ec, 0\n\
+  br i1 %dh_is_last, label %dh_rel_both, label %done\n\
+dh_rel_both:\n\
+{host_dh_rel_grp_ir}\
+  br label %dh_wait_q\n\
+dh_wait_q:\n\
+  %q_spin = load atomic i32, ptr %q_dh_p acquire, align 4\n\
+  %q_is_1 = and i32 %q_spin, 1\n\
+  %q_ready = icmp ne i32 %q_is_1, 0\n\
+  br i1 %q_ready, label %dh_mark_recl, label %dh_wait_q\n\
+dh_mark_recl:\n\
+  %__dh_r = atomicrmw or ptr %q_dh_p, i32 8 seq_cst, align 4\n\
   br label %done\n"
-            .to_string()
+        )
     };
     let _ = write!(
         out,
@@ -1631,7 +1692,8 @@ park_unq:\n\
   %pq_done = icmp ne i32 %pq_bit, 0\n\
   br i1 %pq_done, label %retry, label %do_park_unq\n\
 do_park_unq:\n\
-  %pku = call i32 @__zil_async_park_i32(ptr %node, ptr %uq_p, i32 2, ptr null)\n\
+  %exp_uq = or i32 %pq, 2\n\
+  %pku = call i32 @__zil_async_park_i32(ptr %node, ptr %uq_p, i32 %exp_uq, ptr null)\n\
   %pku_chg = icmp eq i32 %pku, 0\n\
   br i1 %pku_chg, label %retry, label %ret_false\n\
 chk_rt:\n\
