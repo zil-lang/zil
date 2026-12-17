@@ -1892,12 +1892,16 @@ fn main() -> i32 {
 }
 
 /// Real loopback TCP fragmented-packet regression for `NetBufReader` + `BufSource`:
-/// - Server streams 4 delayed small fragments (`"AB"`, `"CD"`, `"EF\n"`, `"GH\n"`) forcing
-///   real non-blocking `EAGAIN` reactor suspensions in `NetBufReader.fill()`.
-/// - Client exercises `fill()` -> partial `consume(1)` -> re-`fill()` seeing the remaining
-///   uncommitted byte -> `read_until_byte(..., byte_limit=2)` failing with `io.Error.Capacity`
-///   WITHOUT swallowing the unread chunk -> retrying with `byte_limit=32` recovers the complete
-///   intact payload and subsequent line with zero dropped bytes.
+/// - Uses explicit `task.Signal` handshakes so the server NEVER sends the next fragment until
+///   the client has drained the prior fragment — proving genuine `EAGAIN` reactor suspension
+///   rather than coalesced loopback reads.
+/// - Verifies:
+///   1. Chunk 1 (`"AB"`): `fill()` -> partial `consume(1)` -> re-`fill()` preserving `'B'` -> `consume(1)`.
+///   2. Chunk 2 (`"CDEF\n"`): `read_until_byte(..., byte_limit=2)` failing with `io.Error.Capacity`
+///      on chunk 2 AFTER chunk 1 was consumed, preserving chunk 2 intact, and recovering `"CDEF\n"` on retry.
+///   3. Chunk 3 (`"GH"` + `"IJ\n"`): multi-fragment reassembly across reactor suspension.
+///   4. Mid-stream `select` timeout cancellation while parked waiting for chunk 4 preserves
+///      prior committed state and leaves `NetBufReader` usable for chunk 4 (`"KL\n"`) + clean EOF.
 #[test]
 fn tcp_fragmented_net_buf_reader_suspend_partial_consume_and_capacity_preserves_chunk_native() {
     let dir = temp_dir("tcp_frag_bufsource_capacity");
@@ -1907,21 +1911,34 @@ import std.buffered_io
 import std.net
 import std.task
 
-fn serve_fragments(listener: net.TcpListener) -> i32 {
+fn serve_fragments(
+    listener: net.TcpListener,
+    sig_c2: task.Signal^,
+    sig_c3: task.Signal^,
+    sig_after_cancel: task.Signal^,
+) -> i32 {
     var l = listener
     match l.accept() {
         .ok(c) => {
             var conn = c
             let f1: [u8; 2] = [65u8, 66u8]
-            let f2: [u8; 2] = [67u8, 68u8]
-            let f3: [u8; 3] = [69u8, 70u8, 10u8]
-            let f4: [u8; 3] = [71u8, 72u8, 10u8]
+            let f2: [u8; 5] = [67u8, 68u8, 69u8, 70u8, 10u8]
+            let f3a: [u8; 2] = [71u8, 72u8]
+            let f3b: [u8; 3] = [73u8, 74u8, 10u8]
+            let f4: [u8; 3] = [75u8, 76u8, 10u8]
+            // Chunk 1: send "AB", then wait until client finishes consuming 'A' and 'B'.
             let _ = conn.write_all(f1[..]^ )
-            task.sleep_ms(15)
+            sig_c2.wait()
+            // Brief yield so client is already parked in reactor EAGAIN on chunk 2.
+            task.sleep_ms(8)
             let _ = conn.write_all(f2[..]^ )
-            task.sleep_ms(15)
-            let _ = conn.write_all(f3[..]^ )
-            task.sleep_ms(15)
+            sig_c3.wait()
+            task.sleep_ms(8)
+            let _ = conn.write_all(f3a[..]^ )
+            task.sleep_ms(12)
+            let _ = conn.write_all(f3b[..]^ )
+            // Hold back chunk 4 until client completes mid-stream select timeout cancel.
+            sig_after_cancel.wait()
             let _ = conn.write_all(f4[..]^ )
             let _ = conn.shutdown_write()
             return 0
@@ -1930,26 +1947,27 @@ fn serve_fragments(listener: net.TcpListener) -> i32 {
     }
 }
 
-fn run_client(port: i32) -> i32!io.Error {
+fn run_client(
+    port: i32,
+    sig_c2: task.Signal^,
+    sig_c3: task.Signal^,
+    sig_after_cancel: task.Signal^,
+) -> i32!io.Error {
     let stream = net.TcpStream.connect(net.localhost(), port)!
     var nr = net.buf_reader(stream)
 
-    // 1. First fragment ("AB") arrives -> partial consume(1) eats 'A', leaving 'B' buffered.
+    // 1. Chunk 1 ("AB"): partial consume(1) eats 'A', re-fill exposes 'B', consume(1) drains.
     let c0 = nr.fill()!
-    if c0.len() < 1 || c0[0] != 65u8 { return 10 }
+    if c0.len() != 2 || c0[0] != 65u8 || c0[1] != 66u8 { return 10 }
     nr.consume(1)
-
-    // 2. Re-fill() MUST expose remaining buffered byte 'B' (or 'B' + subsequent arrived bytes)
-    //    without discarding uncommitted data.
     let c1 = nr.fill()!
-    if c1.len() < 1 || c1[0] != 66u8 { return 11 }
+    if c1.len() != 1 || c1[0] != 66u8 { return 11 }
     nr.consume(1)
 
-    // 3. `read_until_byte` with byte_limit=2 MUST fail with `io.Error.Capacity` on the next
-    //    chunk ("CDEF\n") WITHOUT consuming the failing chunk.
-    let mem_data: [u8; 7] = [67u8, 68u8, 69u8, 70u8, 10u8, 71u8, 72u8]
-    var mr = buffered_io.memory_reader_chunked(mem_data[..]^, 5)
-    match buffered_io.read_until_byte(mr~, 10u8, 2) {
+    // 2. Chunk 2 ("CDEF\n"): release server ONLY after chunk 1 is drained, then trigger
+    //    `io.Error.Capacity` with byte_limit=2 on chunk 2 and verify chunk 2 is preserved.
+    sig_c2.fire()
+    match buffered_io.read_until_byte(nr~, 10u8, 2) {
         .ok(_) => { return 12 },
         .err(e) => {
             match e {
@@ -1958,33 +1976,36 @@ fn run_client(port: i32) -> i32!io.Error {
             }
         },
     }
-    // Failing chunk [0..5] ("CDEF\n") must remain intact and unread in `mr`.
-    let recovered_mem = buffered_io.read_until_byte(mr~, 10u8, 32)!
-    if recovered_mem.len() != 5 || recovered_mem[0] != 67u8 || recovered_mem[4] != 10u8 {
+    let line2 = buffered_io.read_until_byte(nr~, 10u8, 32)!
+    if line2.len() != 5 || line2[0] != 67u8 || line2[1] != 68u8 || line2[2] != 69u8 || line2[3] != 70u8 || line2[4] != 10u8 {
         return 14
     }
 
-    // 4. On live TCP `NetBufReader`: trigger `Capacity` with limit=1 on first incoming chunk,
-    //    then retry with limit=32 to read the entire intact line "CDEF\n" across multiple
-    //    reactor suspensions, followed by "GH\n".
-    match buffered_io.read_until_byte(nr~, 10u8, 1) {
-        .ok(_) => { return 15 },
-        .err(e) => {
-            match e {
-                io.Error.Capacity() => {},
-                _ => { return 16 },
-            }
+    // 3. Chunk 3 ("GH" + delayed "IJ\n"): reassembles across two separate TCP packets.
+    sig_c3.fire()
+    let line3 = buffered_io.read_until_byte(nr~, 10u8, 32)!
+    if line3.len() != 5 || line3[0] != 71u8 || line3[1] != 72u8 || line3[2] != 73u8 || line3[3] != 74u8 || line3[4] != 10u8 {
+        return 15
+    }
+
+    // 4. Mid-stream cancellation via `select` timeout while server holds chunk 4.
+    var cancelled_ok = false
+    select {
+        _ = buffered_io.read_until_byte(nr~, 10u8, 32) => {
+            return 16
+        },
+        _ = task.sleep_ms(20) => {
+            cancelled_ok = true
         },
     }
-    let line1 = buffered_io.read_until_byte(nr~, 10u8, 32)!
-    if line1.len() != 5 || line1[0] != 67u8 || line1[1] != 68u8 || line1[2] != 69u8 || line1[3] != 70u8 || line1[4] != 10u8 {
-        return 17
-    }
-    let line2 = buffered_io.read_until_byte(nr~, 10u8, 32)!
-    if line2.len() != 3 || line2[0] != 71u8 || line2[1] != 72u8 || line2[2] != 10u8 {
+    if !cancelled_ok { return 17 }
+
+    // 5. Release chunk 4 ("KL\n") after cancellation and verify clean recovery + EOF.
+    sig_after_cancel.fire()
+    let line4 = buffered_io.read_until_byte(nr~, 10u8, 32)!
+    if line4.len() != 3 || line4[0] != 75u8 || line4[1] != 76u8 || line4[2] != 10u8 {
         return 18
     }
-    // Clean EOF after server shutdown.
     let eof = nr.fill()!
     if eof.len() != 0 { return 19 }
     return 0
@@ -1993,8 +2014,11 @@ fn run_client(port: i32) -> i32!io.Error {
 fn run_all() -> i32!io.Error {
     var listener = net.TcpListener.bind(net.localhost(), 0)!
     let port = listener.local_port()!
-    let srv = go { serve_fragments(listener) }
-    let cli_code = run_client(port)!
+    let sig_c2 = task.Signal.new()
+    let sig_c3 = task.Signal.new()
+    let sig_after_cancel = task.Signal.new()
+    let srv = go { serve_fragments(listener, sig_c2^, sig_c3^, sig_after_cancel^) }
+    let cli_code = run_client(port, sig_c2^, sig_c3^, sig_after_cancel^)!
     let srv_code = srv.wait()
     if srv_code != 0 { return 20 + srv_code }
     return cli_code
@@ -2008,5 +2032,99 @@ fn main() -> i32 {
 }
 "#;
     run_dual_native(&dir, "tcp_frag_capacity", src, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Linux-only zero-fd-leak regression for repeated mid-stream `select` cancellation of
+/// `NetBufReader` reads: compares `/proc/self/fd` entry count before and after 12 rounds
+/// of bind/accept/connect/committed-prefix-read/timeout-cancel/teardown.
+#[cfg(target_os = "linux")]
+#[test]
+fn tcp_net_buf_reader_midstream_cancel_zero_fd_leak_linux_native() {
+    let dir = temp_dir("tcp_cancel_zero_fd_leak");
+    let src = r#"
+import std.fs
+import std.io
+import std.buffered_io
+import std.net
+import std.task
+
+fn count_open_fds() -> i64!io.Error {
+    let entries = fs.read_dir("/proc/self/fd")!
+    return entries.len()
+}
+
+fn one_cancel_round() -> i32!io.Error {
+    var listener = net.TcpListener.bind(net.localhost(), 0)!
+    let port = listener.local_port()!
+    let sig_done = task.Signal.new()
+    let srv = go {
+        var l = listener
+        match l.accept() {
+            .ok(c) => {
+                var conn = c
+                let head: [u8; 3] = [79u8, 75u8, 10u8]
+                let _ = conn.write_all(head[..]^ )
+                // Hold connection open while client times out on the second line.
+                sig_done.wait()
+                return 0
+            },
+            .err(_) => { return 1 },
+        }
+    }
+    let stream = net.TcpStream.connect(net.localhost(), port)!
+    var nr = net.buf_reader(stream)
+    let first = buffered_io.read_until_byte(nr~, 10u8, 32)!
+    if first.len() != 3 || first[0] != 79u8 || first[1] != 75u8 || first[2] != 10u8 {
+        sig_done.fire()
+        let _ = srv.wait()
+        return 10
+    }
+    var timed_out = false
+    select {
+        _ = buffered_io.read_until_byte(nr~, 10u8, 32) => {
+            sig_done.fire()
+            let _ = srv.wait()
+            return 11
+        },
+        _ = task.sleep_ms(12) => {
+            timed_out = true
+        },
+    }
+    sig_done.fire()
+    let srv_rc = srv.wait()
+    if !timed_out || srv_rc != 0 {
+        return 12
+    }
+    return 0
+}
+
+fn run_all() -> i32!io.Error {
+    // Warm up reactor/worker initialization on round 0 so baseline fd count includes the
+    // lazy singleton epoll/eventfd handles.
+    let warm = one_cancel_round()!
+    if warm != 0 { return warm }
+    let before = count_open_fds()!
+    var i: i32 = 0
+    while i < 12 {
+        let rc = one_cancel_round()!
+        if rc != 0 { return rc }
+        i = i + 1
+    }
+    let after = count_open_fds()!
+    if after != before {
+        return 30
+    }
+    return 0
+}
+
+fn main() -> i32 {
+    match run_all() {
+        .ok(code) => { return code },
+        .err(_) => { return 40 },
+    }
+}
+"#;
+    run_dual_native(&dir, "tcp_cancel_zero_fd_leak", src, 0);
     let _ = std::fs::remove_dir_all(&dir);
 }

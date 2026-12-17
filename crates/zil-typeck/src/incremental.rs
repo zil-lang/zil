@@ -681,9 +681,21 @@ fn hash_fn_signature(
         h.update(b"W0");
     }
     hash_bound_clauses(h, &f.where_clause, src);
-    // Conservative transitive suspend bit (covers private intra-module helpers too).
+    // Conservative transitive suspend bit and generic parameter suspend conditions
+    // (covers private intra- and cross-module helpers too).
     let body_has_suspend = susp.may_suspend(f);
     h.update(&[u8::from(body_has_suspend)]);
+    let inv_params = susp.invoked_params(f);
+    h.update(&(inv_params.len() as u64).to_le_bytes());
+    for &pi in inv_params {
+        h.update(&(pi as u64).to_le_bytes());
+    }
+    let inv_methods = susp.invoked_param_methods(f);
+    h.update(&(inv_methods.len() as u64).to_le_bytes());
+    for (pi, mname) in inv_methods {
+        h.update(&(*pi as u64).to_le_bytes());
+        hash_str(h, mname);
+    }
     if include_body {
         match &f.body {
             ast::FunctionBody::Block(b) => {
@@ -2199,6 +2211,168 @@ mod tests {
         assert_ne!(
             fp_pure_a, fp_susp,
             "adding yield_now inside private transitive helper must change export_sig_fp"
+        );
+    }
+
+    #[test]
+    fn private_helper_changing_generic_suspend_conditions_changes_export_and_dep_fp() {
+        // 1. Generic CallableParam forwarding through a private helper (`app -> mid -> lib`):
+        let lib_v1 = r#"
+fn priv_helper<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+    return x
+}
+pub fn run<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+    return priv_helper(cb, x)
+}
+"#;
+        let lib_v1_pure = r#"
+fn priv_helper<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+    return x + 1
+}
+pub fn run<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+    return priv_helper(cb, x)
+}
+"#;
+        let lib_v2_invokes_cb = r#"
+fn priv_helper<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+    return cb(x)
+}
+pub fn run<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+    return priv_helper(cb, x)
+}
+"#;
+        let mid_src = r#"
+import lib
+pub fn wrap<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+    return lib.run(cb, x)
+}
+"#;
+        let app_src = r#"
+import mid
+fn main() -> i32 {
+    return 0
+}
+"#;
+        let ast_mid = parse_mod(mid_src);
+        let ast_app = parse_mod(app_src);
+        let file_ids = [0u32, 1, 2];
+        let import_edges = vec![vec![1usize], vec![2usize], vec![]];
+
+        let run_records = |lib_src: &str| {
+            let ast_lib = parse_mod(lib_src);
+            let inputs = vec![
+                ModuleInput {
+                    path: "app".into(),
+                    ast: &ast_app,
+                },
+                ModuleInput {
+                    path: "mid".into(),
+                    ast: &ast_mid,
+                },
+                ModuleInput {
+                    path: "lib".into(),
+                    ast: &ast_lib,
+                },
+            ];
+            let text_fps = vec![
+                Fingerprint::of(app_src.as_bytes()),
+                Fingerprint::of(mid_src.as_bytes()),
+                Fingerprint::of(lib_src.as_bytes()),
+            ];
+            let texts = [app_src, mid_src, lib_src];
+            compute_module_dep_records(&inputs, &file_ids, &text_fps, &texts, &import_edges)
+        };
+
+        let rec_v1 = run_records(lib_v1);
+        let rec_v1_pure = run_records(lib_v1_pure);
+        let rec_v2 = run_records(lib_v2_invokes_cb);
+
+        assert_eq!(
+            rec_v1[2].export_sig_fp, rec_v1_pure[2].export_sig_fp,
+            "pure private generic helper edit must preserve lib export_sig_fp"
+        );
+        assert_eq!(
+            rec_v1[0].dep_iface_fp, rec_v1_pure[0].dep_iface_fp,
+            "pure private generic helper edit must preserve app dep_iface_fp"
+        );
+        assert_ne!(
+            rec_v1[2].export_sig_fp, rec_v2[2].export_sig_fp,
+            "private helper starting to invoke generic callback must change lib export_sig_fp"
+        );
+        assert_ne!(
+            rec_v1[1].export_sig_fp, rec_v2[1].export_sig_fp,
+            "transitive wrapper mid must observe changed generic callback suspend condition"
+        );
+        assert_ne!(
+            rec_v1[0].dep_iface_fp, rec_v2[0].dep_iface_fp,
+            "downstream app dep_iface_fp must change when private helper adds callback call"
+        );
+
+        // 2. Generic TraitMethod forwarding through a private helper (`app -> mid -> lib`):
+        let t_lib_v1 = r#"
+pub trait Puller {
+    fn pull(self~) -> i64;
+    fn peek(self~) -> i64 with sync;
+}
+fn priv_drive<S: Puller>(s: S~) -> i64 {
+    return s.peek()
+}
+pub fn drive<S: Puller>(s: S~) -> i64 {
+    return priv_drive(s)
+}
+"#;
+        let t_lib_v2 = r#"
+pub trait Puller {
+    fn pull(self~) -> i64;
+    fn peek(self~) -> i64 with sync;
+}
+fn priv_drive<S: Puller>(s: S~) -> i64 {
+    return s.pull()
+}
+pub fn drive<S: Puller>(s: S~) -> i64 {
+    return priv_drive(s)
+}
+"#;
+        let t_mid_src = r#"
+import lib
+pub fn forward_drive<S: lib.Puller>(s: S~) -> i64 {
+    return lib.drive(s)
+}
+"#;
+        let ast_t_mid = parse_mod(t_mid_src);
+        let run_trait_records = |lib_src: &str| {
+            let ast_lib = parse_mod(lib_src);
+            let inputs = vec![
+                ModuleInput {
+                    path: "app".into(),
+                    ast: &ast_app,
+                },
+                ModuleInput {
+                    path: "mid".into(),
+                    ast: &ast_t_mid,
+                },
+                ModuleInput {
+                    path: "lib".into(),
+                    ast: &ast_lib,
+                },
+            ];
+            let text_fps = vec![
+                Fingerprint::of(app_src.as_bytes()),
+                Fingerprint::of(t_mid_src.as_bytes()),
+                Fingerprint::of(lib_src.as_bytes()),
+            ];
+            let texts = [app_src, t_mid_src, lib_src];
+            compute_module_dep_records(&inputs, &file_ids, &text_fps, &texts, &import_edges)
+        };
+        let trec_v1 = run_trait_records(t_lib_v1);
+        let trec_v2 = run_trait_records(t_lib_v2);
+        assert_ne!(
+            trec_v1[2].export_sig_fp, trec_v2[2].export_sig_fp,
+            "private helper switching trait method from sync peek() to pull() must change lib export_sig_fp"
+        );
+        assert_ne!(
+            trec_v1[0].dep_iface_fp, trec_v2[0].dep_iface_fp,
+            "downstream app dep_iface_fp must change when private helper switches trait method"
         );
     }
 
