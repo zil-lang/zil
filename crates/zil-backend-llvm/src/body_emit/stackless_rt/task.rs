@@ -77,8 +77,196 @@ quiesced:\n\
             out,
             "\n@__zil_noheap_scopes = internal global [{s_slots} x %__zil_async_scope] zeroinitializer, align 8\n\
 @__zil_noheap_scope_used = internal global [{s_slots} x i32] zeroinitializer, align 4\n\
+@__zil_noheap_scope_busy = internal global [{s_slots} x i32] zeroinitializer, align 4\n\
 @__zil_noheap_tasks = internal global [{t_slots} x [{t_bytes} x i8]] zeroinitializer, align 16\n\
 @__zil_noheap_task_used = internal global [{t_slots} x i32] zeroinitializer, align 4\n\
+@__zil_noheap_pool_lock = internal global i32 0, align 4\n\
+define internal void @__zil_noheap_lock() {{\n\
+entry:\n\
+  br label %spin\n\
+spin:\n\
+  %v = load atomic i32, ptr @__zil_noheap_pool_lock monotonic, align 4\n\
+  %busy = icmp ne i32 %v, 0\n\
+  br i1 %busy, label %spin, label %try_acq\n\
+try_acq:\n\
+  %cas = cmpxchg ptr @__zil_noheap_pool_lock, i32 0, i32 1 acq_rel acquire\n\
+  %ok = extractvalue {{ i32, i1 }} %cas, 1\n\
+  br i1 %ok, label %done, label %spin\n\
+done:\n\
+  ret void\n\
+}}\n\
+define internal void @__zil_noheap_unlock() {{\n\
+entry:\n\
+  store atomic i32 0, ptr @__zil_noheap_pool_lock release, align 4\n\
+  ret void\n\
+}}\n\
+define internal void @__zil_noheap_release_slot(ptr %task) {{\n\
+entry:\n\
+  %base_i = ptrtoint ptr @__zil_noheap_tasks to i64\n\
+  %cur_i = ptrtoint ptr %task to i64\n\
+  %diff = sub i64 %cur_i, %base_i\n\
+  %idx = udiv i64 %diff, {t_bytes}\n\
+  %ok = icmp ult i64 %idx, {t_slots}\n\
+  br i1 %ok, label %rel, label %done\n\
+rel:\n\
+  %up = getelementptr inbounds [{t_slots} x i32], ptr @__zil_noheap_task_used, i64 0, i64 %idx\n\
+  store atomic i32 0, ptr %up release, align 4\n\
+  br label %done\n\
+done:\n\
+  ret void\n\
+}}\n\
+define internal void @__zil_noheap_scope_walk_enter(ptr %scope) {{\n\
+entry:\n\
+  %base_i = ptrtoint ptr @__zil_noheap_scopes to i64\n\
+  %sc_i = ptrtoint ptr %scope to i64\n\
+  %diff = sub i64 %sc_i, %base_i\n\
+  %sz_p = getelementptr %__zil_async_scope, ptr null, i32 1\n\
+  %sz = ptrtoint ptr %sz_p to i64\n\
+  %idx = udiv i64 %diff, %sz\n\
+  %ok = icmp ult i64 %idx, {s_slots}\n\
+  br i1 %ok, label %inc, label %done\n\
+inc:\n\
+  call void @__zil_noheap_lock()\n\
+  %bp = getelementptr inbounds [{s_slots} x i32], ptr @__zil_noheap_scope_busy, i64 0, i64 %idx\n\
+  %bv = load i32, ptr %bp\n\
+  %bv1 = add i32 %bv, 1\n\
+  store i32 %bv1, ptr %bp\n\
+  call void @__zil_noheap_unlock()\n\
+  br label %done\n\
+done:\n\
+  ret void\n\
+}}\n\
+define internal void @__zil_noheap_scope_walk_exit(ptr %scope) {{\n\
+entry:\n\
+  %base_i = ptrtoint ptr @__zil_noheap_scopes to i64\n\
+  %sc_i = ptrtoint ptr %scope to i64\n\
+  %diff = sub i64 %sc_i, %base_i\n\
+  %sz_p = getelementptr %__zil_async_scope, ptr null, i32 1\n\
+  %sz = ptrtoint ptr %sz_p to i64\n\
+  %idx = udiv i64 %diff, %sz\n\
+  %ok = icmp ult i64 %idx, {s_slots}\n\
+  br i1 %ok, label %dec, label %done\n\
+dec:\n\
+  call void @__zil_noheap_lock()\n\
+  %bp = getelementptr inbounds [{s_slots} x i32], ptr @__zil_noheap_scope_busy, i64 0, i64 %idx\n\
+  %bv = load i32, ptr %bp\n\
+  %bv1 = sub i32 %bv, 1\n\
+  store i32 %bv1, ptr %bp\n\
+  call void @__zil_noheap_unlock()\n\
+  br label %done\n\
+done:\n\
+  ret void\n\
+}}\n\
+define internal i1 @__zil_noheap_reclaim_one() {{\n\
+entry:\n\
+  br label %s_loop\n\
+s_loop:\n\
+  %si = phi i64 [ 0, %entry ], [ %si1, %s_next ]\n\
+  %s_more = icmp ult i64 %si, {s_slots}\n\
+  br i1 %s_more, label %s_chk, label %ret_false\n\
+s_chk:\n\
+  %su_p = getelementptr inbounds [{s_slots} x i32], ptr @__zil_noheap_scope_used, i64 0, i64 %si\n\
+  %su = load atomic i32, ptr %su_p acquire, align 4\n\
+  %is_open = icmp eq i32 %su, 1\n\
+  br i1 %is_open, label %s_chk_det, label %s_next\n\
+s_chk_det:\n\
+  %sc = getelementptr inbounds [{s_slots} x %__zil_async_scope], ptr @__zil_noheap_scopes, i64 0, i64 %si\n\
+  %det_p = getelementptr inbounds %__zil_async_scope, ptr %sc, i32 0, i32 9\n\
+  %det = load atomic i32, ptr %det_p acquire, align 4\n\
+  %has_det = icmp ne i32 %det, 0\n\
+  br i1 %has_det, label %s_lock, label %s_next\n\
+s_lock:\n\
+  call void @__zil_noheap_lock()\n\
+  %su2 = load atomic i32, ptr %su_p acquire, align 4\n\
+  %still_open = icmp eq i32 %su2, 1\n\
+  %sb_p = getelementptr inbounds [{s_slots} x i32], ptr @__zil_noheap_scope_busy, i64 0, i64 %si\n\
+  %sb = load i32, ptr %sb_p\n\
+  %not_busy = icmp eq i32 %sb, 0\n\
+  %can_scan = and i1 %still_open, %not_busy\n\
+  br i1 %can_scan, label %scan_init, label %s_unlock_next\n\
+scan_init:\n\
+  %hd_p = getelementptr inbounds %__zil_async_scope, ptr %sc, i32 0, i32 0\n\
+  %tl_p = getelementptr inbounds %__zil_async_scope, ptr %sc, i32 0, i32 7\n\
+  %hd0 = load ptr, ptr %hd_p\n\
+  br label %t_loop\n\
+t_loop:\n\
+  %cur = phi ptr [ %hd0, %scan_init ], [ %nxt, %t_keep ]\n\
+  %prev = phi ptr [ null, %scan_init ], [ %cur, %t_keep ]\n\
+  %t_has = icmp ne ptr %cur, null\n\
+  br i1 %t_has, label %t_chk, label %s_unlock_next\n\
+t_chk:\n\
+  %nx_p = getelementptr inbounds %__zil_async_task, ptr %cur, i32 0, i32 13\n\
+  %nxt = load ptr, ptr %nx_p\n\
+  %hd_f = getelementptr inbounds %__zil_async_task, ptr %cur, i32 0, i32 4\n\
+  %hd_v = load atomic i32, ptr %hd_f acquire, align 4\n\
+  %q_f = getelementptr inbounds %__zil_async_task, ptr %cur, i32 0, i32 3\n\
+  %q_v = load atomic i32, ptr %q_f acquire, align 4\n\
+  %q_r = and i32 %q_v, 1\n\
+  %c_hd = icmp ne i32 %hd_v, 0\n\
+  %c_q = icmp ne i32 %q_r, 0\n\
+  %recl = and i1 %c_hd, %c_q\n\
+  br i1 %recl, label %t_unlink, label %t_keep\n\
+t_keep:\n\
+  br label %t_loop\n\
+t_unlink:\n\
+  %p_null = icmp eq ptr %prev, null\n\
+  br i1 %p_null, label %u_hd, label %u_mid\n\
+u_hd:\n\
+  store ptr %nxt, ptr %hd_p\n\
+  br label %u_tl\n\
+u_mid:\n\
+  %pnx_p = getelementptr inbounds %__zil_async_task, ptr %prev, i32 0, i32 13\n\
+  store ptr %nxt, ptr %pnx_p\n\
+  br label %u_tl\n\
+u_tl:\n\
+  %is_tl = icmp eq ptr %nxt, null\n\
+  br i1 %is_tl, label %fix_tl, label %u_done\n\
+fix_tl:\n\
+  store ptr %prev, ptr %tl_p\n\
+  br label %u_done\n\
+u_done:\n\
+  store ptr null, ptr %nx_p\n\
+  call void @__zil_noheap_unlock()\n\
+  call void @__zil_async_task_drop_result(ptr %cur)\n\
+  call void @__zil_noheap_release_slot(ptr %cur)\n\
+  ret i1 true\n\
+s_unlock_next:\n\
+  call void @__zil_noheap_unlock()\n\
+  br label %s_next\n\
+s_next:\n\
+  %si1 = add i64 %si, 1\n\
+  br label %s_loop\n\
+ret_false:\n\
+  ret i1 false\n\
+}}\n\
+define internal void @__zil_noheap_scope_mark_draining(ptr %scope) {{\n\
+entry:\n\
+  %is_null = icmp eq ptr %scope, null\n\
+  br i1 %is_null, label %done, label %chk\n\
+chk:\n\
+  %base_i = ptrtoint ptr @__zil_noheap_scopes to i64\n\
+  %sc_i = ptrtoint ptr %scope to i64\n\
+  %diff = sub i64 %sc_i, %base_i\n\
+  %sz_p = getelementptr %__zil_async_scope, ptr null, i32 1\n\
+  %sz = ptrtoint ptr %sz_p to i64\n\
+  %idx = udiv i64 %diff, %sz\n\
+  %ok = icmp ult i64 %idx, {s_slots}\n\
+  br i1 %ok, label %mark, label %done\n\
+mark:\n\
+  call void @__zil_noheap_lock()\n\
+  %up = getelementptr inbounds [{s_slots} x i32], ptr @__zil_noheap_scope_used, i64 0, i64 %idx\n\
+  %cur = load atomic i32, ptr %up acquire, align 4\n\
+  %was_open = icmp eq i32 %cur, 1\n\
+  br i1 %was_open, label %set_drain, label %unlock\n\
+set_drain:\n\
+  store atomic i32 2, ptr %up release, align 4\n\
+  br label %unlock\n\
+unlock:\n\
+  call void @__zil_noheap_unlock()\n\
+  br label %done\n\
+done:\n\
+  ret void\n\
+}}\n\
 define {linkage}ptr @__zil_async_scope_new() {{\n\
 entry:\n\
   br label %scan\n\
@@ -88,7 +276,7 @@ scan:\n\
   br i1 %more, label %try_slot, label %fail\n\
 try_slot:\n\
   %up = getelementptr inbounds [{s_slots} x i32], ptr @__zil_noheap_scope_used, i64 0, i64 %idx\n\
-  %cas = cmpxchg ptr %up, i32 0, i32 1 acq_rel acquire\n\
+  %cas = cmpxchg ptr %up, i32 0, i32 3 acq_rel acquire\n\
   %won = extractvalue {{ i32, i1 }} %cas, 1\n\
   br i1 %won, label %ok, label %next\n\
 next:\n\
@@ -113,6 +301,7 @@ zbody:\n\
   %wi1 = add i64 %wi, 1\n\
   br label %zloop\n\
 zdone:\n\
+  store atomic i32 1, ptr %up release, align 4\n\
   ret ptr %s\n\
 }}\n\
 define {linkage}ptr @__zil_async_scope_alloc(ptr %scope, i64 %bytes) {{\n\
@@ -155,6 +344,87 @@ zbody:\n\
   br label %zloop\n\
 zdone:\n\
   ret ptr %slot\n\
+}}\n\
+define {linkage}ptr @__zil_async_scope_alloc_task(ptr %scope, i64 %bytes) {{\n\
+entry:\n\
+  %b0 = add i64 %bytes, 15\n\
+  %aligned0 = and i64 %b0, -16\n\
+  %is0 = icmp eq i64 %aligned0, 0\n\
+  %aligned = select i1 %is0, i64 16, i64 %aligned0\n\
+  br label %try_alloc\n\
+try_alloc:\n\
+  %fresh = call ptr @__zil_async_scope_alloc(ptr %scope, i64 %aligned)\n\
+  %got_fresh = icmp ne ptr %fresh, null\n\
+  br i1 %got_fresh, label %fresh_ok, label %try_reclaim\n\
+try_reclaim:\n\
+  %freed = call i1 @__zil_noheap_reclaim_one()\n\
+  br i1 %freed, label %try_alloc, label %noheap_oom\n\
+noheap_oom:\n\
+  call void @abort()\n\
+  unreachable\n\
+fresh_ok:\n\
+  %fcap_p = getelementptr inbounds %__zil_async_task, ptr %fresh, i32 0, i32 7\n\
+  store i64 {t_bytes}, ptr %fcap_p\n\
+  ret ptr %fresh\n\
+}}\n\
+define internal void @__zil_noheap_release_task_list(ptr %head) {{\n\
+entry:\n\
+  br label %loop\n\
+loop:\n\
+  %cur = phi ptr [ %head, %entry ], [ %nx, %step ]\n\
+  %end = icmp eq ptr %cur, null\n\
+  br i1 %end, label %done, label %step\n\
+step:\n\
+  %nx_p = getelementptr inbounds %__zil_async_task, ptr %cur, i32 0, i32 13\n\
+  %nx = load ptr, ptr %nx_p\n\
+  call void @__zil_async_task_drop_result(ptr %cur)\n\
+  call void @__zil_noheap_release_slot(ptr %cur)\n\
+  br label %loop\n\
+done:\n\
+  ret void\n\
+}}\n\
+define internal void @__zil_async_scope_free_slabs(ptr %scope) {{\n\
+entry:\n\
+  call void @__zil_noheap_lock()\n\
+  %hd_p = getelementptr inbounds %__zil_async_scope, ptr %scope, i32 0, i32 0\n\
+  %tl_p = getelementptr inbounds %__zil_async_scope, ptr %scope, i32 0, i32 7\n\
+  %rh_p = getelementptr inbounds %__zil_async_scope, ptr %scope, i32 0, i32 8\n\
+  %hd0 = load ptr, ptr %hd_p\n\
+  %rh0 = load ptr, ptr %rh_p\n\
+  store ptr null, ptr %hd_p\n\
+  store ptr null, ptr %tl_p\n\
+  store ptr null, ptr %rh_p\n\
+  call void @__zil_noheap_unlock()\n\
+  call void @__zil_noheap_release_task_list(ptr %hd0)\n\
+  call void @__zil_noheap_release_task_list(ptr %rh0)\n\
+  ret void\n\
+}}\n\
+define {linkage}void @__zil_async_scope_drop(ptr %scope) {{\n\
+entry:\n\
+  %is_null = icmp eq ptr %scope, null\n\
+  br i1 %is_null, label %done, label %do_free\n\
+do_free:\n\
+  %base_i = ptrtoint ptr @__zil_noheap_scopes to i64\n\
+  %sc_i = ptrtoint ptr %scope to i64\n\
+  %diff = sub i64 %sc_i, %base_i\n\
+  %sz_p = getelementptr %__zil_async_scope, ptr null, i32 1\n\
+  %sz = ptrtoint ptr %sz_p to i64\n\
+  %idx = udiv i64 %diff, %sz\n\
+  %ok = icmp ult i64 %idx, {s_slots}\n\
+  br i1 %ok, label %mark_closing, label %free_only\n\
+mark_closing:\n\
+  call void @__zil_noheap_lock()\n\
+  %up = getelementptr inbounds [{s_slots} x i32], ptr @__zil_noheap_scope_used, i64 0, i64 %idx\n\
+  store atomic i32 2, ptr %up release, align 4\n\
+  call void @__zil_noheap_unlock()\n\
+  call void @__zil_async_scope_free_slabs(ptr %scope)\n\
+  store atomic i32 0, ptr %up release, align 4\n\
+  br label %done\n\
+free_only:\n\
+  call void @__zil_async_scope_free_slabs(ptr %scope)\n\
+  br label %done\n\
+done:\n\
+  ret void\n\
 }}\n"
         );
     } else {
@@ -223,19 +493,8 @@ link:\n\
   %ns_next = select i1 %cap_hit, i64 65536, i64 %ns_dbl\n\
   store i64 %ns_next, ptr %ns_p\n\
   ret ptr %res\n\
-}}\n"
-        );
-    }
-    let sweep_go_ir = if no_heap.is_some() {
-        "  br i1 %s_has, label %sweep_chk, label %recycle_init\n"
-    } else {
-        "  %s_lim = icmp slt i32 %sstep, 8\n\
-  %s_go = and i1 %s_has, %s_lim\n\
-  br i1 %s_go, label %sweep_chk, label %recycle_init\n"
-    };
-    let _ = write!(
-        out,
-        "define {linkage}ptr @__zil_async_scope_alloc_task(ptr %scope, i64 %bytes) {{\n\
+}}\n\
+define {linkage}ptr @__zil_async_scope_alloc_task(ptr %scope, i64 %bytes) {{\n\
 entry:\n\
   %b0 = add i64 %bytes, 15\n\
   %aligned0 = and i64 %b0, -16\n\
@@ -256,7 +515,9 @@ sweep_loop:\n\
   %sprev = phi ptr [ null, %sweep_init ], [ %sprev_next, %sweep_next ]\n\
   %sstep = phi i32 [ 0, %sweep_init ], [ %sstep1, %sweep_next ]\n\
   %s_has = icmp ne ptr %scur, null\n\
-{sweep_go_ir}\
+  %s_lim = icmp slt i32 %sstep, 8\n\
+  %s_go = and i1 %s_has, %s_lim\n\
+  br i1 %s_go, label %sweep_chk, label %recycle_init\n\
 sweep_chk:\n\
   %snx_p = getelementptr inbounds %__zil_async_task, ptr %scur, i32 0, i32 13\n\
   %snxt = load ptr, ptr %snx_p\n\
@@ -346,88 +607,8 @@ rec_zero_body:\n\
 rec_done:\n\
   store i64 %rcap, ptr %rcap_p\n\
   ret ptr %rcur\n\
-alloc_fresh:\n"
-    );
-    if let Some(plan) = no_heap {
-        let s_slots = plan.scope_slots.max(1);
-        let t_slots = plan.task_slots.max(1);
-        let t_bytes = plan.task_slot_bytes.max(160);
-        let _ = write!(
-            out,
-            "  %fresh = call ptr @__zil_async_scope_alloc(ptr %scope, i64 %aligned)\n\
-  %got_fresh = icmp ne ptr %fresh, null\n\
-  br i1 %got_fresh, label %fresh_ok, label %noheap_oom\n\
-noheap_oom:\n\
-  call void @abort()\n\
-  unreachable\n\
-fresh_ok:\n\
-  %fcap_p = getelementptr inbounds %__zil_async_task, ptr %fresh, i32 0, i32 7\n\
-  store i64 {t_bytes}, ptr %fcap_p\n\
-  ret ptr %fresh\n\
-}}\n\
-define internal void @__zil_noheap_release_task_list(ptr %head) {{\n\
-entry:\n\
-  br label %loop\n\
-loop:\n\
-  %cur = phi ptr [ %head, %entry ], [ %nx, %step ], [ %nx, %rel ]\n\
-  %end = icmp eq ptr %cur, null\n\
-  br i1 %end, label %done, label %step\n\
-step:\n\
-  %nx_p = getelementptr inbounds %__zil_async_task, ptr %cur, i32 0, i32 13\n\
-  %nx = load ptr, ptr %nx_p\n\
-  %base_i = ptrtoint ptr @__zil_noheap_tasks to i64\n\
-  %cur_i = ptrtoint ptr %cur to i64\n\
-  %diff = sub i64 %cur_i, %base_i\n\
-  %idx = udiv i64 %diff, {t_bytes}\n\
-  %ok = icmp ult i64 %idx, {t_slots}\n\
-  br i1 %ok, label %rel, label %loop\n\
-rel:\n\
-  %up = getelementptr inbounds [{t_slots} x i32], ptr @__zil_noheap_task_used, i64 0, i64 %idx\n\
-  store atomic i32 0, ptr %up release, align 4\n\
-  br label %loop\n\
-done:\n\
-  ret void\n\
-}}\n\
-define internal void @__zil_async_scope_free_slabs(ptr %scope) {{\n\
-entry:\n\
-  %hd_p = getelementptr inbounds %__zil_async_scope, ptr %scope, i32 0, i32 0\n\
-  %tl_p = getelementptr inbounds %__zil_async_scope, ptr %scope, i32 0, i32 7\n\
-  %rh_p = getelementptr inbounds %__zil_async_scope, ptr %scope, i32 0, i32 8\n\
-  %hd0 = load ptr, ptr %hd_p\n\
-  %rh0 = load ptr, ptr %rh_p\n\
-  store ptr null, ptr %hd_p\n\
-  store ptr null, ptr %tl_p\n\
-  store ptr null, ptr %rh_p\n\
-  call void @__zil_noheap_release_task_list(ptr %hd0)\n\
-  call void @__zil_noheap_release_task_list(ptr %rh0)\n\
-  ret void\n\
-}}\n\
-define {linkage}void @__zil_async_scope_drop(ptr %scope) {{\n\
-entry:\n\
-  %is_null = icmp eq ptr %scope, null\n\
-  br i1 %is_null, label %done, label %do_free\n\
-do_free:\n\
-  call void @__zil_async_scope_free_slabs(ptr %scope)\n\
-  %base_i = ptrtoint ptr @__zil_noheap_scopes to i64\n\
-  %sc_i = ptrtoint ptr %scope to i64\n\
-  %diff = sub i64 %sc_i, %base_i\n\
-  %sz_p = getelementptr %__zil_async_scope, ptr null, i32 1\n\
-  %sz = ptrtoint ptr %sz_p to i64\n\
-  %idx = udiv i64 %diff, %sz\n\
-  %ok = icmp ult i64 %idx, {s_slots}\n\
-  br i1 %ok, label %rel, label %done\n\
-rel:\n\
-  %up = getelementptr inbounds [{s_slots} x i32], ptr @__zil_noheap_scope_used, i64 0, i64 %idx\n\
-  store atomic i32 0, ptr %up release, align 4\n\
-  br label %done\n\
-done:\n\
-  ret void\n\
-}}\n"
-        );
-    } else {
-        let _ = write!(
-            out,
-            "  %fresh = call ptr @__zil_async_scope_alloc(ptr %scope, i64 %aligned)\n\
+alloc_fresh:\n\
+  %fresh = call ptr @__zil_async_scope_alloc(ptr %scope, i64 %aligned)\n\
   %fcap_p = getelementptr inbounds %__zil_async_task, ptr %fresh, i32 0, i32 7\n\
   store i64 %aligned, ptr %fcap_p\n\
   ret ptr %fresh\n\
@@ -545,6 +726,26 @@ done:\n\
     } else {
         "  %t = call ptr @__zil_async_task_spawn_impl(ptr %scope, ptr %task_mem, i32 %pinned, ptr %frame, ptr %poll_fn, ptr %drop_fn, ptr %res_ptr, ptr %res_drop_fn)\n"
     };
+    let noheap_link_lock = if no_heap.is_some() {
+        "  call void @__zil_noheap_lock()\n"
+    } else {
+        ""
+    };
+    let noheap_link_unlock = if no_heap.is_some() {
+        "  call void @__zil_noheap_unlock()\n"
+    } else {
+        ""
+    };
+    let noheap_walk_enter = if no_heap.is_some() {
+        "  call void @__zil_noheap_scope_walk_enter(ptr %scope)\n"
+    } else {
+        ""
+    };
+    let noheap_walk_exit = if no_heap.is_some() {
+        "  call void @__zil_noheap_scope_walk_exit(ptr %scope)\n"
+    } else {
+        ""
+    };
     let _ = write!(
         out,
         "{spawn_sig} {{\n\
@@ -576,6 +777,7 @@ entry:\n\
   store ptr null, ptr %nx_p\n\
   %sc_p = getelementptr inbounds %__zil_async_task, ptr %task_mem, i32 0, i32 14\n\
   store ptr %scope, ptr %sc_p\n\
+{noheap_link_lock}\
   %hd_p = getelementptr inbounds %__zil_async_scope, ptr %scope, i32 0, i32 0\n\
   %tl_p = getelementptr inbounds %__zil_async_scope, ptr %scope, i32 0, i32 7\n\
   %old_tl = load ptr, ptr %tl_p\n\
@@ -591,6 +793,7 @@ link_tail:\n\
   store ptr %task_mem, ptr %tl_p\n\
   br label %after_link\n\
 after_link:\n\
+{noheap_link_unlock}\
   %is_pinned = icmp ne i32 %pinned, 0\n\
   br i1 %is_pinned, label %set_owner, label %enqueue_pool\n\
 set_owner:\n\
@@ -700,6 +903,7 @@ entry:\n\
   %is_null = icmp eq ptr %scope, null\n\
   br i1 %is_null, label %ret_false, label %start\n\
 start:\n\
+{noheap_walk_enter}\
   %hd_p = getelementptr inbounds %__zil_async_scope, ptr %scope, i32 0, i32 0\n\
   %hd = load ptr, ptr %hd_p\n\
   br label %loop\n\
@@ -732,6 +936,7 @@ advance:\n\
   %mp_next = phi i1 [ %more_pin, %visit ], [ %more_pin, %check_p ], [ %more_pin, %do_step ], [ %mp_upd, %chk_notified ]\n\
   br label %loop\n\
 done:\n\
+{noheap_walk_exit}\
   ret i1 %more_pin\n\
 ret_false:\n\
   ret i1 false\n\
@@ -948,6 +1153,11 @@ done:\n\
     );
 
     // 9. `@__zil_async_scope_cancel_all` & `@__zil_async_scope_poll_drain(ptr %scope, ptr %node)`
+    let noheap_drain_guard = if no_heap.is_some() {
+        "  call void @__zil_noheap_scope_mark_draining(ptr %scope)\n"
+    } else {
+        ""
+    };
     let _ = write!(
         out,
         "define {linkage}void @__zil_async_scope_cancel_all(ptr %scope) {{\n\
@@ -955,6 +1165,7 @@ entry:\n\
   %is_null = icmp eq ptr %scope, null\n\
   br i1 %is_null, label %done, label %pass1_start\n\
 pass1_start:\n\
+{noheap_drain_guard}\
   %hd_p = getelementptr inbounds %__zil_async_scope, ptr %scope, i32 0, i32 0\n\
   %hd = load ptr, ptr %hd_p\n\
   br label %pass1_loop\n\
@@ -986,6 +1197,7 @@ entry:\n\
   %is_null = icmp eq ptr %scope, null\n\
   br i1 %is_null, label %ret_true, label %start\n\
 start:\n\
+{noheap_drain_guard}\
   %hd_p = getelementptr inbounds %__zil_async_scope, ptr %scope, i32 0, i32 0\n\
   br label %retry\n\
 retry:\n\

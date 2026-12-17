@@ -20,7 +20,7 @@ use zil_ir::body::{BlockId, ClosureId, PlaceTypes, type_place};
 
 use super::*;
 
-const MAX_INLINE_FRAME_DEPTH: usize = 16;
+const MAX_INLINE_FRAME_DEPTH: usize = zil_base::MAX_INLINE_FRAME_DEPTH;
 
 pub(super) struct BackendPlaceCx<'a> {
     pub(super) body: &'a Body,

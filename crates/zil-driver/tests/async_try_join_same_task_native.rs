@@ -632,7 +632,7 @@ fn main() -> i32 {
             stop_after: Stage::Verify,
             async_policy: AsyncDeploymentPolicy {
                 no_heap: true,
-                ram_budget_bytes: Some(65_536),
+                ram_budget_bytes: Some(128 * 1024),
                 emit_capacity_report: true,
                 ..AsyncDeploymentPolicy::default()
             },
@@ -659,7 +659,7 @@ fn main() -> i32 {
             stop_after: Stage::Verify,
             async_policy: AsyncDeploymentPolicy {
                 no_heap: true,
-                ram_budget_bytes: Some(65_536),
+                ram_budget_bytes: Some(128 * 1024),
                 emit_capacity_report: true,
                 ..AsyncDeploymentPolicy::default()
             },
