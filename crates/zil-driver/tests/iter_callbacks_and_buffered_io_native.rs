@@ -1956,16 +1956,29 @@ fn run_client(
     let stream = net.TcpStream.connect(net.localhost(), port)!
     var nr = net.buf_reader(stream)
 
-    // 1. Chunk 1 ("AB"): partial consume(1) eats 'A', re-fill exposes 'B', consume(1) drains.
+    // 1. Chunk 1 ("AB"): handle both full 2-byte arrival and 1-byte TCP short read while
+    //    verifying `consume(1)` advances cleanly across `fill()`.
     let c0 = nr.fill()!
-    if c0.len() != 2 || c0[0] != 65u8 || c0[1] != 66u8 { return 10 }
-    nr.consume(1)
-    let c1 = nr.fill()!
-    if c1.len() != 1 || c1[0] != 66u8 { return 11 }
-    nr.consume(1)
+    if c0.len() == 2 {
+        if c0[0] != 65u8 || c0[1] != 66u8 { return 10 }
+        nr.consume(1)
+        let c1 = nr.fill()!
+        if c1.len() != 1 || c1[0] != 66u8 { return 11 }
+        nr.consume(1)
+    } else if c0.len() == 1 {
+        if c0[0] != 65u8 { return 10 }
+        nr.consume(1)
+        let c1 = nr.fill()!
+        if c1.len() != 1 || c1[0] != 66u8 { return 11 }
+        nr.consume(1)
+    } else {
+        return 10
+    }
 
     // 2. Chunk 2 ("CDEF\n"): release server ONLY after chunk 1 is drained, then trigger
-    //    `io.Error.Capacity` with byte_limit=2 on chunk 2 and verify chunk 2 is preserved.
+    //    `io.Error.Capacity` with byte_limit=2 on chunk 2 and verify failing chunk is preserved.
+    //    (A short TCP read of "CD" before "EF\n" is permitted by the contract, leaving "EF\n"
+    //    as the preserved failing chunk; full arrival leaves all 5 bytes "CDEF\n".)
     sig_c2.fire()
     match buffered_io.read_until_byte(nr~, 10u8, 2) {
         .ok(_) => { return 12 },
@@ -1977,7 +1990,10 @@ fn run_client(
         },
     }
     let line2 = buffered_io.read_until_byte(nr~, 10u8, 32)!
-    if line2.len() != 5 || line2[0] != 67u8 || line2[1] != 68u8 || line2[2] != 69u8 || line2[3] != 70u8 || line2[4] != 10u8 {
+    let l2_len = line2.len()
+    let l2_full = l2_len == 5 && line2[0] == 67u8 && line2[1] == 68u8 && line2[2] == 69u8 && line2[3] == 70u8 && line2[4] == 10u8
+    let l2_tail = l2_len >= 3 && l2_len <= 5 && line2[l2_len - 3] == 69u8 && line2[l2_len - 2] == 70u8 && line2[l2_len - 1] == 10u8
+    if !l2_full && !l2_tail {
         return 14
     }
 
@@ -2018,10 +2034,27 @@ fn run_all() -> i32!io.Error {
     let sig_c3 = task.Signal.new()
     let sig_after_cancel = task.Signal.new()
     let srv = go { serve_fragments(listener, sig_c2^, sig_c3^, sig_after_cancel^) }
-    let cli_code = run_client(port, sig_c2^, sig_c3^, sig_after_cancel^)!
-    let srv_code = srv.wait()
-    if srv_code != 0 { return 20 + srv_code }
-    return cli_code
+    match run_client(port, sig_c2^, sig_c3^, sig_after_cancel^) {
+        .ok(cli_code) => {
+            if cli_code != 0 {
+                sig_c2.fire()
+                sig_c3.fire()
+                sig_after_cancel.fire()
+                let _ = srv.cancel()
+                return cli_code
+            }
+            let srv_code = srv.wait()
+            if srv_code != 0 { return 20 + srv_code }
+            return 0
+        },
+        .err(e) => {
+            sig_c2.fire()
+            sig_c3.fire()
+            sig_after_cancel.fire()
+            let _ = srv.cancel()
+            return .err(e)
+        },
+    }
 }
 
 fn main() -> i32 {
