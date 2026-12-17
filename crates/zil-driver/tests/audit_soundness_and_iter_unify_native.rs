@@ -1420,3 +1420,601 @@ pub fn nested_generic_cb_sync() -> i64 {
         "generic callback wrapped in nested closure with sync arg must stay sync"
     );
 }
+
+/// Borrow safety for `Cell<T^>` must depend strictly on actual address storage
+/// and propagation, never changing verdict when an unrelated closure argument is added.
+#[test]
+fn cell_borrow_safety_decoupled_from_unrelated_closures() {
+    let dir = temp_dir("cell_closure_decoupled");
+
+    // 1a. External `Cell<i32^>^` + local `x^` without closure -> rejected.
+    expect_safe_reject(
+        &dir,
+        "cell_ext_no_closure",
+        r#"
+fn helper(c: Cell<i32^>^, x: i32^) -> i32 {
+    return c.get().* + x.*
+}
+
+fn bad(c: Cell<i32^>^) -> i32 {
+    let local_x: i32 = 42
+    return helper(c, local_x^)
+}
+
+fn main() -> i32 {
+    let z: i32 = 1
+    let c = Cell.new(z^)
+    return bad(c^)
+}
+"#,
+        &["escape", "borrow", "loan"],
+    );
+
+    // 1b. Exact same call WITH an unrelated closure argument `() => 0` -> MUST ALSO be rejected!
+    expect_safe_reject(
+        &dir,
+        "cell_ext_with_unrelated_closure",
+        r#"
+fn helper_cb<F: Fn() -> i32>(c: Cell<i32^>^, x: i32^, cb: F) -> i32 {
+    return c.get().* + x.* + cb()
+}
+
+fn bad(c: Cell<i32^>^) -> i32 {
+    let local_x: i32 = 42
+    return helper_cb(c, local_x^, () => 0)
+}
+
+fn main() -> i32 {
+    let z: i32 = 1
+    let c = Cell.new(z^)
+    return bad(c^)
+}
+"#,
+        &["escape", "borrow", "loan"],
+    );
+
+    // 2a. Local `Cell<i32^>` + local `x` mutated before `c.get().*` (no closure) -> rejected.
+    expect_safe_reject(
+        &dir,
+        "cell_local_no_closure",
+        r#"
+fn touch(c: Cell<i32^>^, x: i32^) -> i32 {
+    return c.get().* + x.*
+}
+
+fn main() -> i32 {
+    let z: i32 = 1
+    let c = Cell.new(z^)
+    var x: i32 = 10
+    let _ = touch(c^, x^)
+    x = 20
+    return c.get().*
+}
+"#,
+        &["loan", "conflict", "borrow"],
+    );
+
+    // 2b. Exact same local `Cell` call WITH unrelated closure -> MUST ALSO be rejected!
+    expect_safe_reject(
+        &dir,
+        "cell_local_with_unrelated_closure",
+        r#"
+fn touch_cb<F: Fn() -> i32>(c: Cell<i32^>^, x: i32^, cb: F) -> i32 {
+    return c.get().* + x.* + cb()
+}
+
+fn main() -> i32 {
+    let z: i32 = 1
+    let c = Cell.new(z^)
+    var x: i32 = 10
+    let _ = touch_cb(c^, x^, () => 0)
+    x = 20
+    return c.get().*
+}
+"#,
+        &["loan", "conflict", "borrow"],
+    );
+
+    // 3. Closure that actually stores a local reference into `Cell` -> rejected.
+    expect_safe_reject(
+        &dir,
+        "cell_storing_closure_rejected",
+        r#"
+fn pass_cell<F: Fn(Cell<i32^>^) -> void>(c: Cell<i32^>^, cb: F) {
+    cb(c)
+}
+
+fn bad(c: Cell<i32^>^) {
+    let local_x: i32 = 7
+    let r = local_x^
+    pass_cell(c, (cell: Cell<i32^>^) => {
+        cell.set(r)
+    })
+}
+
+fn main() -> i32 {
+    let z: i32 = 1
+    let c = Cell.new(z^)
+    bad(c^)
+    return c.get().*
+}
+"#,
+        &["escape", "borrow", "loan"],
+    );
+
+    // 4. Positive control: non-storing helper passing `Cell<i32^>^` alongside a closure
+    //    capturing only a local counter (`i64~`) passes and runs natively.
+    let pos_src = r#"
+fn read_and_count<F: FnMut() -> void>(c: Cell<i32^>^, cb: F~) -> i32 {
+    cb()
+    return c.get().*
+}
+
+fn run_ok(c: Cell<i32^>^) -> i32 {
+    var hits: i32 = 0
+    var cb = () => {
+        hits += 5
+    }
+    let v = read_and_count(c, cb~)
+    return v + hits
+}
+
+fn main() -> i32 {
+    let z: i32 = 37
+    let c = Cell.new(z^)
+    if run_ok(c^) != 42 { return 1 }
+    return 0
+}
+"#;
+    run_dual_native(&dir, "cell_non_storing_cb_ok", pos_src, 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `SyncOnly` guards (`MutexGuard`) hidden inside containers (`Vec`, `Option`, `Cell`,
+/// user structs), captured by closures across suspend points, or captured into
+/// `try_join` / `select` / `go` must ALL be rejected cleanly.
+#[test]
+fn sync_only_guard_container_closure_and_combinator_completeness() {
+    let dir = temp_dir("synconly_complete");
+
+    // 1. `Vec<MutexGuard>` held across `yield_now()`
+    expect_safe_reject(
+        &dir,
+        "synconly_in_vec",
+        r#"
+fn main() -> i32 {
+    match mutex_create(1i64) {
+        .ok(m) => {
+            var guards = Vec.new()
+            guards.push(mutex_lock(m^))
+            yield_now()
+            match guards.pop() {
+                Option.Some(g) => { mutex_unlock(g) },
+                Option.None() => {},
+            }
+            return 0
+        },
+        .err(_) => { return 1 },
+    }
+}
+"#,
+        &["synconly", "suspend"],
+    );
+
+    // 2. `Option<MutexGuard>` held across `yield_now()`
+    expect_safe_reject(
+        &dir,
+        "synconly_in_option",
+        r#"
+fn main() -> i32 {
+    match mutex_create(1i64) {
+        .ok(m) => {
+            let opt = Option.Some(mutex_lock(m^))
+            yield_now()
+            match opt {
+                Option.Some(g) => { mutex_unlock(g) },
+                Option.None() => {},
+            }
+            return 0
+        },
+        .err(_) => { return 1 },
+    }
+}
+"#,
+        &["synconly", "suspend"],
+    );
+
+    // 3. `Cell<Option<MutexGuard>>` held across `yield_now()`
+    expect_safe_reject(
+        &dir,
+        "synconly_in_cell",
+        r#"
+fn main() -> i32 {
+    match mutex_create(1i64) {
+        .ok(m) => {
+            let cell = Cell.new(Option.Some(mutex_lock(m^)))
+            yield_now()
+            match cell.replace(Option.None()) {
+                Option.Some(g) => { mutex_unlock(g) },
+                Option.None() => {},
+            }
+            return 0
+        },
+        .err(_) => { return 1 },
+    }
+}
+"#,
+        &["synconly", "suspend"],
+    );
+
+    // 4. User struct wrapping `MutexGuard` held across `yield_now()`
+    expect_safe_reject(
+        &dir,
+        "synconly_in_struct",
+        r#"
+struct WrapGuard<T> {
+    inner: T;
+}
+
+fn main() -> i32 {
+    match mutex_create(1i64) {
+        .ok(m) => {
+            let w = WrapGuard { inner: mutex_lock(m^) }
+            yield_now()
+            mutex_unlock(w.inner)
+            return 0
+        },
+        .err(_) => { return 1 },
+    }
+}
+"#,
+        &["synconly", "suspend"],
+    );
+
+    // 5. Closure capturing `MutexGuard` and suspending inside its own body
+    expect_safe_reject(
+        &dir,
+        "synconly_in_closure_capture_susp",
+        r#"
+fn call_once<F: FnOnce() -> void>(f: F) {
+    f()
+}
+
+fn main() -> i32 {
+    match mutex_create(1i64) {
+        .ok(m) => {
+            let g = mutex_lock(m^)
+            call_once(() => {
+                yield_now()
+                mutex_unlock(g)
+            })
+            return 0
+        },
+        .err(_) => { return 1 },
+    }
+}
+"#,
+        &["synconly", "suspend"],
+    );
+
+    // 6. `MutexGuard` captured into `task.try_join` arm
+    expect_safe_reject(
+        &dir,
+        "synconly_in_try_join_arm",
+        r#"
+import std.task
+
+fn main() -> i32 {
+    match mutex_create(1i64) {
+        .ok(m) => {
+            let g = mutex_lock(m^)
+            let _ = task.try_join(
+                () -> i64!i64 => {
+                    yield_now()
+                    mutex_unlock(g)
+                    return .ok(1)
+                },
+                () -> i64!i64 => {
+                    yield_now()
+                    return .ok(2)
+                },
+            )
+            return 0
+        },
+        .err(_) => { return 1 },
+    }
+}
+"#,
+        &["synconly", "suspend", "try_join", "send"],
+    );
+
+    // 7. `MutexGuard` captured into `select` arm
+    expect_safe_reject(
+        &dir,
+        "synconly_in_select_arm",
+        r#"
+import std.task
+
+fn main() -> i32 {
+    match mutex_create(1i64) {
+        .ok(m) => {
+            let g = mutex_lock(m^)
+            select {
+                _ = task.sleep_ms(1) => {
+                    mutex_unlock(g)
+                },
+                _ = task.sleep_ms(2) => {
+                    mutex_unlock(g)
+                },
+            }
+            return 0
+        },
+        .err(_) => { return 1 },
+    }
+}
+"#,
+        &["synconly", "suspend", "select", "send"],
+    );
+
+    // 8. `MutexGuard` captured into `go`
+    expect_safe_reject(
+        &dir,
+        "synconly_in_go",
+        r#"
+fn main() -> i32 {
+    match mutex_create(1i64) {
+        .ok(m) => {
+            let g = mutex_lock(m^)
+            let t = go {
+                mutex_unlock(g)
+                return 0
+            }
+            return t.wait()
+        },
+        .err(_) => { return 1 },
+    }
+}
+"#,
+        &["synconly", "send", "suspend"],
+    );
+
+    // 9. Positive control: `Vec<MutexGuard>` and `Option<MutexGuard>` with NO suspend pass cleanly.
+    let pos_rep = compile_source(
+        &dir,
+        "synconly_containers_sync_ok",
+        r#"
+fn main() -> i32 {
+    match mutex_create(7i64) {
+        .ok(m) => {
+            var guards = Vec.new()
+            guards.push(mutex_lock(m^))
+            match guards.pop() {
+                Option.Some(g) => {
+                    var opt = Option.Some(g)
+                    match opt {
+                        Option.Some(g2) => { mutex_unlock(g2) },
+                        Option.None() => {},
+                    }
+                },
+                Option.None() => {},
+            }
+            return 0
+        },
+        .err(_) => { return 1 },
+    }
+}
+"#,
+        &CompileOptions {
+            stop_after: Stage::Verify,
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(
+        pos_rep.status,
+        ResultCategory::Success,
+        "sync Vec/Option of MutexGuard without suspension must pass Verify: {:?}",
+        pos_rep.diagnostics
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Generic `for x in it` over `I: iter.Iterator` (without an explicit `I: Close` bound)
+/// must export conditional `TraitMethod { trait_name: "std.iter.Close", method: "close" }` in its
+/// effective signature, and parameter alias reassignment (`var f = a; if flag { f = b }; f()`)
+/// must export `CallableParam` for BOTH `a` and `b`, matching actual `sync` checking.
+#[test]
+fn generic_conditional_close_and_param_alias_reassignment_effects() {
+    use zil_typeck::{EffectiveSuspendCondition, ModuleInput, extract_effective_signature};
+
+    let dir = temp_dir("generic_cond_close_alias");
+
+    // 1. Check `EffectiveModuleSignature` directly.
+    let std_iter_src = r#"
+pub trait Iterator {
+    type Item;
+    fn next(self: Self~) -> Option<Self.Item>;
+}
+pub trait Close {
+    fn close(self: Self);
+}
+"#;
+    let mod_src = r#"
+import std.iter
+
+pub fn sum_all<I: iter.Iterator>(it: I) -> i64 {
+    var n: i64 = 0
+    for _ in it {
+        n += 1
+    }
+    return n
+}
+
+pub fn pick<F: Fn() -> i64>(flag: bool, a: F, b: F) -> i64 {
+    var f = a
+    if flag {
+        f = b
+    }
+    return f()
+}
+"#;
+    let iter_unit = SourceUnit::new(FileId(0), ModuleId(0), "std/iter.zil", std_iter_src);
+    let parsed_iter = zil_syntax::parse(&iter_unit)
+        .into_result()
+        .expect("parse std.iter");
+    let unit = SourceUnit::new(FileId(1), ModuleId(1), "lib.zil", mod_src);
+    let parsed = zil_syntax::parse(&unit)
+        .into_result()
+        .expect("parse lib.zil");
+    let inputs = [
+        ModuleInput {
+            path: "std.iter".to_string(),
+            ast: &parsed_iter,
+        },
+        ModuleInput {
+            path: "lib".to_string(),
+            ast: &parsed,
+        },
+    ];
+    let sig = extract_effective_signature(&inputs, 1, mod_src).expect("extract effective sig");
+
+    let sum_conds = &sig.functions["sum_all"].suspend_conditions;
+    assert!(
+        sum_conds.contains(&EffectiveSuspendCondition::TraitMethod {
+            type_param: 0,
+            trait_name: "std.iter.Iterator".to_string(),
+            method: "next".to_string(),
+        }),
+        "sum_all must export Iterator::next condition: {sum_conds:?}"
+    );
+    assert!(
+        sum_conds.contains(&EffectiveSuspendCondition::TraitMethod {
+            type_param: 0,
+            trait_name: "std.iter.Close".to_string(),
+            method: "close".to_string(),
+        }),
+        "sum_all must export conditional Close::close condition for owned for-loop on I: Iterator: {sum_conds:?}"
+    );
+
+    let pick_conds = &sig.functions["pick"].suspend_conditions;
+    assert!(
+        pick_conds.contains(&EffectiveSuspendCondition::CallableParam { param_index: 1 })
+            && pick_conds.contains(&EffectiveSuspendCondition::CallableParam { param_index: 2 }),
+        "pick must export CallableParam for BOTH params 1 and 2 after alias reassignment: {pick_conds:?}"
+    );
+
+    // 2. End-to-end compile/verify agreement:
+    //    2a. `sync { sum_all(SyncNoCloseIter) }` succeeds and runs natively.
+    let sync_ok_src = r#"
+import std.iter
+
+struct SyncIter { cur: i64; limit: i64 }
+impl iter.Iterator for SyncIter {
+    type Item = i64;
+    fn next(self: Self~) -> Option<i64> with sync {
+        if self.cur >= self.limit { return Option.None() }
+        let v = self.cur
+        self.cur += 1
+        return Option.Some(v)
+    }
+}
+
+fn sum_all<I: iter.Iterator>(it: I) -> i64 {
+    var s: i64 = 0
+    for _ in it {
+        s += 1
+    }
+    return s
+}
+
+fn pick<F: Fn() -> i64>(flag: bool, a: F, b: F) -> i64 {
+    var f = a
+    if flag {
+        f = b
+    }
+    return f()
+}
+
+fn main() -> i32 {
+    let n = sync {
+        let a = sum_all(SyncIter { cur: 0, limit: 4 })
+        let c = () => 38
+        let b = pick(true, c, c)
+        a + b
+    }
+    if n != 42 { return 1 }
+    return 0
+}
+"#;
+    run_dual_native(&dir, "cond_close_and_alias_sync_ok", sync_ok_src, 0);
+
+    //    2b. `sync { sum_all(SuspendingCloseIter) }` MUST be rejected because conditional `Close::close` suspends!
+    expect_safe_reject(
+        &dir,
+        "cond_close_suspending_in_sync_rejected",
+        r#"
+import std.iter
+
+struct SuspCloseIter { cur: i64 }
+impl iter.Iterator for SuspCloseIter {
+    type Item = i64;
+    fn next(self: Self~) -> Option<i64> with sync {
+        if self.cur > 0 { return Option.None() }
+        self.cur = 1
+        return Option.Some(1)
+    }
+}
+impl iter.Close for SuspCloseIter {
+    fn close(self: Self) {
+        yield_now()
+    }
+}
+
+fn sum_all<I: iter.Iterator>(it: I) -> i64 {
+    var s: i64 = 0
+    for _ in it {
+        s += 1
+    }
+    return s
+}
+
+fn main() -> i32 {
+    let n = sync {
+        sum_all(SuspCloseIter { cur: 0 })
+    }
+    return i32(n)
+}
+"#,
+        &["sync", "suspend"],
+    );
+
+    //    2c. `sync { pick(true, c, c) }` with suspending closure MUST be rejected after alias reassignment!
+    expect_safe_reject(
+        &dir,
+        "alias_reassigned_suspending_in_sync_rejected",
+        r#"
+fn pick<F: Fn() -> i64>(flag: bool, a: F, b: F) -> i64 {
+    var f = a
+    if flag {
+        f = b
+    }
+    return f()
+}
+
+fn main() -> i32 {
+    let c = () => {
+        yield_now()
+        return 2
+    }
+    let n = sync {
+        pick(true, c, c)
+    }
+    return i32(n)
+}
+"#,
+        &["sync", "suspend"],
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

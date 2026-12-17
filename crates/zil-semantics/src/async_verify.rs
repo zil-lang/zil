@@ -233,9 +233,26 @@ fn ty_contains_sync_only_inner(module: &Module, ty: TyId, seen: &mut Vec<TyId>) 
     seen.push(ty);
     let tys = &module.tys;
     let res = match tys.get(ty) {
-        Some(TyKind::Opaque(
-            OpaqueTy::MutexGuard { .. } | OpaqueTy::AsyncTaskReservation { .. },
-        )) => true,
+        Some(TyKind::Opaque(op)) => match op {
+            OpaqueTy::MutexGuard { .. } | OpaqueTy::AsyncTaskReservation { .. } => true,
+            OpaqueTy::Vec { element: inner }
+            | OpaqueTy::VecIntoIter { element: inner }
+            | OpaqueTy::Pool { element: inner }
+            | OpaqueTy::Cell { inner }
+            | OpaqueTy::Mutex { payload: inner }
+            | OpaqueTy::AsyncTask { result: inner, .. } => {
+                ty_contains_sync_only_inner(module, *inner, seen)
+            }
+            OpaqueTy::ForeignHandle
+            | OpaqueTy::CWideString
+            | OpaqueTy::CVoid
+            | OpaqueTy::ForeignCallback { .. }
+            | OpaqueTy::SyncCell(_)
+            | OpaqueTy::ScopeArena { .. }
+            | OpaqueTy::PoolKey { .. }
+            | OpaqueTy::AsyncTaskScope { .. }
+            | OpaqueTy::AsyncTaskGroup => false,
+        },
         Some(TyKind::Tuple(elems)) => elems
             .iter()
             .any(|&e| ty_contains_sync_only_inner(module, e, seen)),
@@ -276,8 +293,7 @@ fn ty_contains_sync_only_inner(module: &Module, ty: TyId, seen: &mut Vec<TyId>) 
             | TyKind::Float(_)
             | TyKind::RawPtr { .. }
             | TyKind::FnPtr { .. }
-            | TyKind::Param(_)
-            | TyKind::Opaque(_),
+            | TyKind::Param(_),
         )
         | None => false,
     };
@@ -691,16 +707,48 @@ pub fn verify_stackless_async_contracts(
             .iter()
             .map(|decl| ty_contains_sync_only(module, decl.ty))
             .collect();
-        if !sync_only_locals.iter().any(|&b| b) {
+        let sync_only_captures: Vec<bool> = body
+            .captures
+            .iter()
+            .map(|&cty| ty_contains_sync_only(module, cty))
+            .collect();
+        if !sync_only_locals.iter().any(|&b| b) && !sync_only_captures.iter().any(|&b| b) {
             continue;
         }
 
         let num_locals = body.locals.len();
+        let num_captures = body.captures.len();
+        let num_slots = num_locals + num_captures;
+        let slot_for_root = |root: PlaceRoot| -> Option<(usize, TyId)> {
+            match root {
+                PlaceRoot::Local(l) => {
+                    let idx = l.index();
+                    if idx < num_locals && sync_only_locals[idx] {
+                        Some((idx, body.locals[idx].ty))
+                    } else {
+                        None
+                    }
+                }
+                PlaceRoot::Capture(c) => {
+                    let ci = c as usize;
+                    if ci < num_captures && sync_only_captures[ci] {
+                        Some((num_locals + ci, body.captures[ci]))
+                    } else {
+                        None
+                    }
+                }
+            }
+        };
         let mut in_state: Vec<Option<Vec<bool>>> = vec![None; body.blocks.len()];
-        let mut init0 = vec![false; num_locals];
+        let mut init0 = vec![false; num_slots];
         for l in 0..(body.param_count as usize).min(num_locals) {
             if sync_only_locals[l] {
                 init0[l] = true;
+            }
+        }
+        for ci in 0..num_captures {
+            if sync_only_captures[ci] {
+                init0[num_locals + ci] = true;
             }
         }
         in_state[0] = Some(init0);
@@ -709,28 +757,25 @@ pub fn verify_stackless_async_contracts(
         while let Some(bi) = worklist.pop() {
             let mut may_init = in_state[bi]
                 .clone()
-                .unwrap_or_else(|| vec![false; num_locals]);
+                .unwrap_or_else(|| vec![false; num_slots]);
             let block = &body.blocks[bi];
 
             for inst in &block.instructions {
                 // First process source moves/drops in evaluation order.
                 for acc in inst.kind.accesses() {
-                    if let PlaceRoot::Local(l) = acc.place.root
-                        && l.index() < num_locals
-                        && sync_only_locals[l.index()]
-                    {
+                    if let Some((slot, slot_ty)) = slot_for_root(acc.place.root) {
                         match acc.access {
                             PlaceAccess::Move | PlaceAccess::Drop => {
                                 if place_move_clears_all_sync_only(
                                     module,
-                                    body.locals[l.index()].ty,
+                                    slot_ty,
                                     &acc.place.projections,
                                 ) {
-                                    may_init[l.index()] = false;
+                                    may_init[slot] = false;
                                 }
                             }
                             PlaceAccess::Init => {
-                                may_init[l.index()] = true;
+                                may_init[slot] = true;
                             }
                             PlaceAccess::Copy
                             | PlaceAccess::Borrow(_)
@@ -749,23 +794,15 @@ pub fn verify_stackless_async_contracts(
                         }
                     }
                     InstructionKind::Assign { dest, .. } => {
-                        if let PlaceRoot::Local(l) = dest.root
-                            && l.index() < num_locals
-                            && sync_only_locals[l.index()]
-                        {
-                            may_init[l.index()] = true;
+                        if let Some((slot, _)) = slot_for_root(dest.root) {
+                            may_init[slot] = true;
                         }
                     }
                     InstructionKind::Drop { place } | InstructionKind::Abandon { place } => {
-                        if let PlaceRoot::Local(l) = place.root
-                            && l.index() < num_locals
-                            && place_move_clears_all_sync_only(
-                                module,
-                                body.locals[l.index()].ty,
-                                &place.projections,
-                            )
+                        if let Some((slot, slot_ty)) = slot_for_root(place.root)
+                            && place_move_clears_all_sync_only(module, slot_ty, &place.projections)
                         {
-                            may_init[l.index()] = false;
+                            may_init[slot] = false;
                         }
                     }
                     InstructionKind::Replace { .. }
@@ -783,17 +820,11 @@ pub fn verify_stackless_async_contracts(
 
             // Process terminator argument accesses BEFORE checking suspension.
             for acc in block.terminator.accesses() {
-                if let PlaceRoot::Local(l) = acc.place.root
-                    && l.index() < num_locals
-                    && sync_only_locals[l.index()]
+                if let Some((slot, slot_ty)) = slot_for_root(acc.place.root)
                     && matches!(acc.access, PlaceAccess::Move | PlaceAccess::Drop)
-                    && place_move_clears_all_sync_only(
-                        module,
-                        body.locals[l.index()].ty,
-                        &acc.place.projections,
-                    )
+                    && place_move_clears_all_sync_only(module, slot_ty, &acc.place.projections)
                 {
-                    may_init[l.index()] = false;
+                    may_init[slot] = false;
                 }
             }
 
@@ -965,25 +996,44 @@ pub fn verify_stackless_async_contracts(
         for block in &body.blocks {
             if let Terminator::Call {
                 callee:
-                    Callee::Intrinsic(op @ (IntrinsicOp::GoSpawn | IntrinsicOp::TaskReserveStart)),
+                    Callee::Intrinsic(
+                        op @ (IntrinsicOp::GoSpawn
+                        | IntrinsicOp::TaskReserveStart
+                        | IntrinsicOp::TryJoin
+                        | IntrinsicOp::SelectRace),
+                    ),
                 args,
                 ..
             } = &block.terminator
             {
-                has_task_scope_ops = true;
-                let closure_idx = if *op == IntrinsicOp::TaskReserveStart {
-                    2
+                if matches!(op, IntrinsicOp::GoSpawn | IntrinsicOp::TaskReserveStart) {
+                    has_task_scope_ops = true;
+                    let closure_idx = if *op == IntrinsicOp::TaskReserveStart {
+                        2
+                    } else {
+                        1
+                    };
+                    if let Some(Operand::Copy(p) | Operand::Move(p)) = args.get(closure_idx)
+                        && let Ok(pt) = type_place(p, &cx)
+                        && ty_contains_sync_only(module, pt.ty())
+                    {
+                        return Err((
+                            fid,
+                            "cannot capture or transfer `SyncOnly` value into a spawned task",
+                        ));
+                    }
                 } else {
-                    1
-                };
-                if let Some(Operand::Copy(p) | Operand::Move(p)) = args.get(closure_idx)
-                    && let Ok(pt) = type_place(p, &cx)
-                    && ty_contains_sync_only(module, pt.ty())
-                {
-                    return Err((
-                        fid,
-                        "cannot capture or transfer `SyncOnly` value into a spawned task",
-                    ));
+                    for arg in args {
+                        if let Operand::Copy(p) | Operand::Move(p) = arg
+                            && let Ok(pt) = type_place(p, &cx)
+                            && ty_contains_sync_only(module, pt.ty())
+                        {
+                            return Err((
+                                fid,
+                                "cannot capture or transfer `SyncOnly` value into a concurrent `try_join` or `select` arm",
+                            ));
+                        }
+                    }
                 }
             }
         }

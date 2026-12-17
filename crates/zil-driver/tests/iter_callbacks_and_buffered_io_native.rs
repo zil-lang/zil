@@ -2161,3 +2161,299 @@ fn main() -> i32 {
     run_dual_native(&dir, "tcp_cancel_zero_fd_leak", src, 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Deterministic `MockChunkSource` verifying exact multi-chunk splits, deterministic
+/// `io.Error.Allocation` on a chosen chunk with lossless failing-chunk preservation,
+/// plus constructing a lazy `iter.map`/`iter.filter` (with a suspending callback)
+/// inside `sync { ... }` and driving it outside `sync` (while rejecting driving it
+/// inside `sync`).
+#[test]
+fn deterministic_mock_chunk_source_allocation_error_and_lazy_chain_in_sync() {
+    let dir = temp_dir("det_chunk_and_lazy_sync");
+
+    let src = r#"
+import std.io
+import std.buffered_io
+import std.iter
+
+// Deterministic 5-chunk BufSource:
+// chunk 0: "AB"
+// chunk 1: "CD"  (fails once with io.Error.Allocation before succeeding)
+// chunk 2: "EF\n"
+// chunk 3: "GH"
+// chunk 4: "IJ\n"
+struct MockChunkSource {
+    buf: [u8; 10];
+    starts: [i64; 6];
+    chunk_idx: i64;
+    pos: i64;
+    filled_end: i64;
+    fail_once_on: i64;
+    did_fail: bool;
+}
+
+impl MockChunkSource {
+    fn new(fail_once_on: i64) -> MockChunkSource {
+        return MockChunkSource {
+            buf: [65u8, 66u8, 67u8, 68u8, 69u8, 70u8, 10u8, 71u8, 72u8, 10u8],
+            starts: [0, 2, 4, 7, 9, 10],
+            chunk_idx: 0,
+            pos: 0,
+            filled_end: 0,
+            fail_once_on: fail_once_on,
+            did_fail: false,
+        }
+    }
+}
+
+impl buffered_io.BufSource for MockChunkSource {
+    fn fill<@a>(self: Self~a) -> [u8]^a!io.Error {
+        if self.pos < self.filled_end {
+            return self.buf[self.pos..self.filled_end]^
+        }
+        if self.chunk_idx >= 5 {
+            return self.buf[10..10]^
+        }
+        if self.chunk_idx == self.fail_once_on && !self.did_fail {
+            self.did_fail = true
+            return .err(io.Error.Allocation())
+        }
+        let s = self.starts[self.chunk_idx]
+        let e = self.starts[self.chunk_idx + 1]
+        self.pos = s
+        self.filled_end = e
+        self.chunk_idx += 1
+        return self.buf[s..e]^
+    }
+
+    fn consume(self: Self~, n: i64) with sync {
+        var step = n
+        if step < 0 { step = 0 }
+        let avail = self.filled_end - self.pos
+        if step > avail { step = avail }
+        self.pos += step
+    }
+}
+
+fn check_mock_chunks() -> i32!io.Error {
+    var src = MockChunkSource.new(1)
+
+    // 1. Chunk 0 ("AB"): partial consume(1) then over-consume(99) clamped strictly to window.
+    let c0 = src.fill()!
+    if c0.len() != 2 || c0[0] != 65u8 || c0[1] != 66u8 { return 1 }
+    src.consume(1)
+    let c0b = src.fill()!
+    if c0b.len() != 1 || c0b[0] != 66u8 { return 2 }
+    src.consume(99)
+
+    // 2. Chunk 1 ("CD") fails deterministically with `io.Error.Allocation` on first attempt;
+    //    `read_until_byte` must propagate `Allocation` without dropping chunk 1 ("CD").
+    match buffered_io.read_until_byte(src~, 10u8, 32) {
+        .ok(_) => { return 3 },
+        .err(e) => {
+            match e {
+                io.Error.Allocation() => {},
+                _ => { return 4 },
+            }
+        },
+    }
+
+    // 3. Retry reads chunk 1 ("CD") + chunk 2 ("EF\n") intact = "CDEF\n".
+    let line1 = buffered_io.read_until_byte(src~, 10u8, 32)!
+    if line1.len() != 5 || line1[0] != 67u8 || line1[1] != 68u8 || line1[2] != 69u8 || line1[3] != 70u8 || line1[4] != 10u8 {
+        return 5
+    }
+
+    // 4. Chunk 3 ("GH") + chunk 4 ("\n"): first trigger Capacity with limit=2 on "GH\n",
+    //    preserving the failing chunk ("\n") intact for retry.
+    match buffered_io.read_until_byte(src~, 10u8, 2) {
+        .ok(_) => { return 6 },
+        .err(e) => {
+            match e {
+                io.Error.Capacity() => {},
+                _ => { return 7 },
+            }
+        },
+    }
+    let tail = buffered_io.read_until_byte(src~, 10u8, 8)!
+    if tail.len() != 1 || tail[0] != 10u8 { return 8 }
+
+    // 5. EOF returns empty slice cleanly.
+    let eof = src.fill()!
+    if eof.len() != 0 { return 9 }
+    return 0
+}
+
+fn main() -> i32 {
+    match check_mock_chunks() {
+        .ok(rc) => { if rc != 0 { return rc } },
+        .err(_) => { return 20 },
+    }
+
+    // 6. Constructing a lazy `iter.filter` + `iter.map` pipeline with a suspending
+    //    callback INSIDE `sync { ... }` is valid because construction does not invoke
+    //    the callback; driving the returned pipeline outside `sync` executes cleanly.
+    let nums: [i64; 4] = [1, 2, 3, 4]
+    let pipe = sync {
+        let filtered = iter.filter(iter.slice_iter(nums[..]^), (x: i64^) => {
+            yield_now()
+            return x.* % 2 == 0
+        })
+        iter.map(filtered, (x: i64) => {
+            yield_now()
+            return x * 10
+        })
+    }
+    var total: i64 = 0
+    for v in pipe {
+        total += v
+    }
+    if total != 60 { return 30 }
+    return 0
+}
+"#;
+    run_dual_native(&dir, "det_mock_and_lazy_sync", src, 0);
+
+    // Negative pair: driving that exact lazy pipeline INSIDE `sync { ... }` MUST be rejected!
+    expect_safe_reject(
+        &dir,
+        "lazy_chain_driven_in_sync_rejected",
+        r#"
+import std.iter
+
+fn main() -> i32 {
+    let nums: [i64; 2] = [2, 4]
+    let total = sync {
+        let filtered = iter.filter(iter.slice_iter(nums[..]^), (x: i64^) => {
+            yield_now()
+            return x.* > 0
+        })
+        let pipe = iter.map(filtered, (x: i64) => x + 1)
+        var s: i64 = 0
+        for v in pipe {
+            s += v
+        }
+        s
+    }
+    return i32(total)
+}
+"#,
+        &["sync", "suspend"],
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Exercises `std.iter`, `std.buffered_io`, `std.string`, and `std.task` together
+/// and runs structured LLVM IR verification (`zil_llvm_api::verify_module_preflight`
+/// when `llvm-api` is enabled, plus Clang IR object compilation check).
+#[test]
+fn stdlib_structured_ir_preflight_validation() {
+    let dir = temp_dir("stdlib_ir_preflight");
+    let src = r#"
+import std.iter
+import std.buffered_io
+import std.string
+import std.task
+
+fn run_stdlib() -> i32!string.Error {
+    let s = string.from_utf8("alpha,beta,gamma", 64)!
+    let sep = string.str_from_utf8(",")!
+    var parts: i64 = 0
+    var sp = string.str_split(string.as_str(s^), sep)
+    while true {
+        match sp.next() {
+            Option.Some(_) => { parts += 1 },
+            Option.None() => { break },
+        }
+    }
+    let data: [u8; 4] = [10u8, 20u8, 30u8, 40u8]
+    var mr = buffered_io.memory_reader_chunked(data[..]^, 2)
+    var bsum: i64 = 0
+    var cb = (chunk: [u8]^) => {
+        var i: i64 = 0
+        while i < chunk.len() {
+            bsum += i64(chunk[i])
+            i += 1
+        }
+        return true
+    }
+    let _ = buffered_io.for_each_chunk(mr~, cb~)
+
+    var v: Vec<i64> = Vec.new()
+    v.push(parts)
+    v.push(bsum)
+    let pipe = iter.map(iter.into_iter(v), (x: i64) => x * 2)
+    let t = go {
+        var acc: i64 = 0
+        for x in pipe {
+            acc += x
+        }
+        return acc
+    }
+    if t.wait() != (3 + 100) * 2 { return 1 }
+    return 0
+}
+
+fn main() -> i32 {
+    match run_stdlib() {
+        .ok(rc) => { return rc },
+        .err(_) => { return 2 },
+    }
+}
+"#;
+    let entry = dir.join("stdlib_preflight.zil");
+    std::fs::write(&entry, src).expect("write stdlib preflight source");
+    let out_bin = dir.join("stdlib_preflight_clang");
+    let mut session = CompilationSession::new();
+    let rep = session.compile_path(
+        &entry,
+        &CompileOptions {
+            stop_after: Stage::Build,
+            optimization: Optimization::O2,
+            backend: NativeBackend::Clang,
+            output: Some(out_bin.clone()),
+            codegen: CodegenOptions { units: 1, jobs: 1 },
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(
+        rep.status,
+        ResultCategory::Success,
+        "stdlib preflight Clang build failed: {:?}",
+        rep.diagnostics
+    );
+    let ll_path = rep.artifacts.get("llvm").expect("emitted llvm ir path");
+    let ir = std::fs::read_to_string(ll_path).expect("read emitted llvm ir");
+    assert!(!ir.is_empty(), "emitted stdlib LLVM IR must be non-empty");
+
+    // 1. Full structured IR preflight (`zil_backend_llvm::preflight_structured_ir`).
+    let host_triple = if cfg!(target_os = "windows") {
+        "x86_64-pc-windows-msvc"
+    } else {
+        "x86_64-unknown-linux-gnu"
+    };
+    zil_backend_llvm::preflight_structured_ir(&ir, host_triple, "stdlib-ir-preflight")
+        .expect("stdlib emitted LLVM IR must pass structured IR preflight");
+
+    // 2. Clang IR syntax/verification check on the emitted `.ll`.
+    let obj_out = dir.join("stdlib_preflight_check.o");
+    let clang_check = Command::new("clang")
+        .args(["-x", "ir", "-c", "-O2", "-Wno-override-module"])
+        .arg(ll_path)
+        .args(["-o"])
+        .arg(&obj_out)
+        .output()
+        .expect("invoke clang IR check");
+    assert!(
+        clang_check.status.success(),
+        "clang IR verification failed:\n{}",
+        String::from_utf8_lossy(&clang_check.stderr)
+    );
+
+    // 3. Execute the native binary to confirm semantic correctness.
+    let run = Command::new(&out_bin).output().expect("run stdlib binary");
+    assert_eq!(run.status.code(), Some(0));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

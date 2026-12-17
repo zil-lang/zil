@@ -1117,6 +1117,7 @@ fn extract_suspend_conditions(
         let Some(g) = fdecl.generics.get(tp) else {
             continue;
         };
+        let mut emitted = false;
         for bound in &g.traits {
             let tr = items.trait_decl(bound.trait_ref);
             if let Some(m) = tr.methods.iter().find(|m| m.name == *method)
@@ -1127,7 +1128,30 @@ fn extract_suspend_conditions(
                     trait_name: tr.name.clone(),
                     method: method.clone(),
                 });
+                emitted = true;
             }
+        }
+        // Owned `for x in it` conditionally invokes `std.iter.Close::close(self)`
+        // whenever the concrete monomorphized `I: Iterator` implements `Close`
+        // (`spec/async.md §8`), even when `I` does not list an explicit `I: Close` bound.
+        if !emitted
+            && method == "close"
+            && g.traits.iter().any(|b| {
+                let name = items.trait_decl(b.trait_ref).name.as_str();
+                matches!(
+                    name,
+                    "std.iter.Iterator"
+                        | "Iterator"
+                        | "std.iter.LendingIterator"
+                        | "LendingIterator"
+                )
+            })
+        {
+            out.push(EffectiveSuspendCondition::TraitMethod {
+                type_param: tp,
+                trait_name: "std.iter.Close".to_string(),
+                method: "close".to_string(),
+            });
         }
     }
     out.sort();

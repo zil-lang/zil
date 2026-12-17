@@ -468,7 +468,7 @@ fn collect_ast_fn_calls<'a>(
     let mut var_types: HashMap<&'a str, TypeOrigin<'a>> = HashMap::new();
     let mut borrowed_vars: HashSet<&'a str> = HashSet::new();
     let var_closures: HashMap<&'a str, Vec<usize>> = HashMap::new();
-    let mut param_indices: HashMap<&'a str, (usize, usize)> = HashMap::new();
+    let mut param_indices: HashMap<&'a str, Vec<(usize, usize)>> = HashMap::new();
     let mut generic_trait_bounds: HashMap<&'a str, Vec<TypeOrigin<'a>>> = HashMap::new();
     let mut generic_has_close_bound: HashSet<&'a str> = HashSet::new();
 
@@ -506,7 +506,7 @@ fn collect_ast_fn_calls<'a>(
         var_types.insert("self", o);
     }
     for (pidx, p) in f.params.iter().enumerate() {
-        param_indices.insert(p.name.as_str(), (fn_node_idx, pidx));
+        param_indices.insert(p.name.as_str(), vec![(fn_node_idx, pidx)]);
         if ty_is_ref(&p.ty) {
             borrowed_vars.insert(p.name.as_str());
         }
@@ -551,7 +551,7 @@ enum EnvUndo<'a> {
     VarType(&'a str, Option<TypeOrigin<'a>>),
     Borrowed(&'a str, bool),
     VarClosure(&'a str, Option<Vec<usize>>),
-    ParamIdx(&'a str, Option<(usize, usize)>),
+    ParamIndices(&'a str, Option<Vec<(usize, usize)>>),
 }
 
 struct CallWalker<'a, 'b> {
@@ -562,7 +562,7 @@ struct CallWalker<'a, 'b> {
     var_types: HashMap<&'a str, TypeOrigin<'a>>,
     borrowed_vars: HashSet<&'a str>,
     var_closures: HashMap<&'a str, Vec<usize>>,
-    param_indices: HashMap<&'a str, (usize, usize)>,
+    param_indices: HashMap<&'a str, Vec<(usize, usize)>>,
     undo: Vec<EnvUndo<'a>>,
     generic_trait_bounds: &'b HashMap<&'a str, Vec<TypeOrigin<'a>>>,
     generic_has_close_bound: &'b HashSet<&'a str>,
@@ -617,12 +617,31 @@ impl<'a> CallWalker<'a, '_> {
         }
     }
 
-    fn set_param_idx(&mut self, name: &'a str, val: Option<(usize, usize)>) {
-        let prev = match val {
-            Some(v) => self.param_indices.insert(name, v),
-            None => self.param_indices.remove(name),
+    fn set_param_indices(&mut self, name: &'a str, val: Vec<(usize, usize)>) {
+        let prev = if val.is_empty() {
+            self.param_indices.remove(name)
+        } else {
+            self.param_indices.insert(name, val)
         };
-        self.undo.push(EnvUndo::ParamIdx(name, prev));
+        self.undo.push(EnvUndo::ParamIndices(name, prev));
+    }
+
+    fn push_param_indices(&mut self, name: &'a str, vals: Vec<(usize, usize)>) {
+        if vals.is_empty() {
+            return;
+        }
+        let prev = self.param_indices.get(name).cloned();
+        let entry = self.param_indices.entry(name).or_default();
+        let mut changed = false;
+        for v in vals {
+            if !entry.contains(&v) {
+                entry.push(v);
+                changed = true;
+            }
+        }
+        if changed {
+            self.undo.push(EnvUndo::ParamIndices(name, prev));
+        }
     }
 
     fn rollback(&mut self, mark: usize) {
@@ -646,10 +665,10 @@ impl<'a> CallWalker<'a, '_> {
                 EnvUndo::VarClosure(k, None) => {
                     self.var_closures.remove(k);
                 }
-                EnvUndo::ParamIdx(k, Some(v)) => {
+                EnvUndo::ParamIndices(k, Some(v)) => {
                     self.param_indices.insert(k, v);
                 }
-                EnvUndo::ParamIdx(k, None) => {
+                EnvUndo::ParamIndices(k, None) => {
                     self.param_indices.remove(k);
                 }
             }
@@ -679,7 +698,7 @@ impl<'a> CallWalker<'a, '_> {
         let mark = self.undo.len();
         for (pidx, p) in params.iter().enumerate() {
             let pname = p.name.as_str();
-            self.set_param_idx(pname, Some((cl_id, pidx)));
+            self.set_param_indices(pname, vec![(cl_id, pidx)]);
             self.set_var_closures(pname, Vec::new());
             if let Some(tref) = &p.ty {
                 self.set_borrowed(pname, ty_is_ref(tref));
@@ -707,12 +726,29 @@ impl<'a> CallWalker<'a, '_> {
         cl_id
     }
 
-    fn base_param_index(&self, e: &'a ast::Expr) -> Option<(usize, usize)> {
+    fn base_param_indices(&self, e: &'a ast::Expr) -> Vec<(usize, usize)> {
         match &e.kind {
-            ast::ExprKind::Name(n) => self.param_indices.get(n.as_str()).copied(),
+            ast::ExprKind::Name(n) => self
+                .param_indices
+                .get(n.as_str())
+                .cloned()
+                .unwrap_or_default(),
             ast::ExprKind::Group(x)
             | ast::ExprKind::Borrow { expr: x, .. }
-            | ast::ExprKind::Deref { expr: x } => self.base_param_index(x),
+            | ast::ExprKind::Deref { expr: x } => self.base_param_indices(x),
+            ast::ExprKind::If {
+                then_value,
+                else_value,
+                ..
+            } => {
+                let mut out = self.base_param_indices(then_value);
+                for p in self.base_param_indices(else_value) {
+                    if !out.contains(&p) {
+                        out.push(p);
+                    }
+                }
+                out
+            }
             ast::ExprKind::Ascribed { .. }
             | ast::ExprKind::Literal(_)
             | ast::ExprKind::ReceiverMember(_)
@@ -731,7 +767,6 @@ impl<'a> CallWalker<'a, '_> {
             | ast::ExprKind::TypeApply { .. }
             | ast::ExprKind::Member { .. }
             | ast::ExprKind::OptionalChain { .. }
-            | ast::ExprKind::If { .. }
             | ast::ExprKind::Select { .. }
             | ast::ExprKind::Go { .. }
             | ast::ExprKind::Closure { .. }
@@ -748,7 +783,7 @@ impl<'a> CallWalker<'a, '_> {
             | ast::ExprKind::MetaSplice(_)
             | ast::ExprKind::MetaBlock(_)
             | ast::ExprKind::Quote { .. }
-            | ast::ExprKind::SyntaxExt { .. } => None,
+            | ast::ExprKind::SyntaxExt { .. } => Vec::new(),
         }
     }
 
@@ -1106,7 +1141,7 @@ impl<'a> CallWalker<'a, '_> {
 
         // 3. Instance method call `receiver.method(args...)` (arg_offset = 1 for `self`).
         let mut meta = self.collect_arg_meta(arguments, 1);
-        if let Some(owner_param) = self.base_param_index(obj) {
+        for owner_param in self.base_param_indices(obj) {
             self.info.direct_param_methods.push((owner_param, method));
             meta.forwarded.push((0, owner_param));
         }
@@ -1126,7 +1161,7 @@ impl<'a> CallWalker<'a, '_> {
 
     fn record_for_method_call(&mut self, iterable: &'a ast::Expr, method: &'a str) {
         let mut forwarded = Vec::new();
-        if let Some(owner_param) = self.base_param_index(iterable) {
+        for owner_param in self.base_param_indices(iterable) {
             self.info.direct_param_methods.push((owner_param, method));
             forwarded.push((0, owner_param));
         }
@@ -1148,7 +1183,7 @@ impl<'a> CallWalker<'a, '_> {
     /// loop (`spec/async.md §8`). Inherent `fn close(self)` methods without
     /// `impl std.iter.Close` are never automatically invoked and must NOT be recorded.
     fn record_for_close_call(&mut self, iterable: &'a ast::Expr) {
-        if let Some(owner_param) = self.base_param_index(iterable) {
+        for owner_param in self.base_param_indices(iterable) {
             self.info.direct_param_methods.push((owner_param, "close"));
         }
         if let Some(orig) = self.expr_origin(iterable) {
@@ -1320,7 +1355,7 @@ impl<'a> CallWalker<'a, '_> {
         let mut forwarded = Vec::new();
         let mut closures = Vec::new();
         for (i, a) in arguments.iter().enumerate() {
-            if let Some(owner_param) = self.base_param_index(&a.value) {
+            for owner_param in self.base_param_indices(&a.value) {
                 forwarded.push((i + arg_offset, owner_param));
             }
             for cl in self.resolve_closure_nodes(&a.value) {
@@ -1369,8 +1404,8 @@ impl<'a> CallWalker<'a, '_> {
                     self.set_var_type(n.as_str(), orig);
                     let is_ref = ty.as_ref().is_some_and(ty_is_ref) || self.expr_is_borrowed(value);
                     self.set_borrowed(n.as_str(), is_ref);
-                    let owner_param = self.base_param_index(value);
-                    self.set_param_idx(n.as_str(), owner_param);
+                    let owner_params = self.base_param_indices(value);
+                    self.set_param_indices(n.as_str(), owner_params);
                     let cls = self.resolve_closure_nodes(value);
                     self.set_var_closures(n.as_str(), cls);
                 }
@@ -1428,6 +1463,8 @@ impl<'a> CallWalker<'a, '_> {
                 self.walk_expr(target);
                 self.walk_expr(value);
                 if let ast::ExprKind::Name(n) = &target.kind {
+                    let owners = self.base_param_indices(value);
+                    self.push_param_indices(n.as_str(), owners);
                     let cls = self.resolve_closure_nodes(value);
                     self.push_var_closures(n.as_str(), cls);
                 }
@@ -1471,9 +1508,14 @@ impl<'a> CallWalker<'a, '_> {
                     callee.as_ref()
                 };
                 if let ast::ExprKind::Name(n) = &unwrapped.kind {
-                    if let Some(&owner_param) = self.param_indices.get(n.as_str()) {
-                        self.info.direct_invoked_params.push(owner_param);
-                    } else if let Some(cls) = self.var_closures.get(n.as_str()).cloned() {
+                    let mut handled_local = false;
+                    if let Some(owner_params) = self.param_indices.get(n.as_str()).cloned() {
+                        for owner_param in owner_params {
+                            self.info.direct_invoked_params.push(owner_param);
+                        }
+                        handled_local = true;
+                    }
+                    if let Some(cls) = self.var_closures.get(n.as_str()).cloned() {
                         let meta = self.collect_arg_meta(arguments, 0);
                         for cl_id in cls {
                             self.push_call(
@@ -1482,7 +1524,9 @@ impl<'a> CallWalker<'a, '_> {
                                 meta.closures.clone(),
                             );
                         }
-                    } else if !self.var_types.contains_key(n.as_str()) {
+                        handled_local = true;
+                    }
+                    if !handled_local && !self.var_types.contains_key(n.as_str()) {
                         if is_direct_suspend_intrinsic(n.as_str())
                             && !self.index.defined_free_fns[self.mod_idx].contains(n.as_str())
                         {
@@ -2436,6 +2480,72 @@ pub fn borrowed_param_for_trait_close_skips_close(it: TraitCloseIter~) -> i64 {
         assert!(
             summary.invoked_param_methods(find("lazy_src")).is_empty(),
             "uninvoked nested closure in lazy_src must NOT record parameter method call"
+        );
+    }
+
+    #[test]
+    fn parameter_alias_reassignment_and_conditional_for_close_tracked_accurately() {
+        let src = r#"
+import std.iter
+
+pub fn pick_cb<F: Fn() -> i64>(flag: bool, a: F, b: F) -> i64 {
+    var f = a
+    if flag {
+        f = b
+    }
+    return f()
+}
+
+pub fn branch_cb<F: Fn() -> i64>(flag: bool, a: F, b: F) -> i64 {
+    let f = if flag { a } else { b }
+    return f()
+}
+
+pub fn pick_iter<I: iter.Iterator>(flag: bool, a: I, b: I) -> i64 {
+    var cur = a
+    if flag {
+        cur = b
+    }
+    var sum: i64 = 0
+    for _ in cur {
+        sum += 1
+    }
+    return sum
+}
+"#;
+        let m = parse_mod(src);
+        let summary = compute_module_suspend_summary(&m, src);
+        let find = |name: &str| -> &ast::Function {
+            m.items
+                .iter()
+                .find_map(|it| {
+                    if let ast::ItemKind::Function(f) = &it.kind
+                        && f.name == name
+                    {
+                        Some(f)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap()
+        };
+        assert_eq!(
+            summary.invoked_params(find("pick_cb")),
+            &[1, 2],
+            "reassigned alias `var f = a; f = b; f()` must record BOTH params 1 and 2"
+        );
+        assert_eq!(
+            summary.invoked_params(find("branch_cb")),
+            &[1, 2],
+            "conditional alias `if flag {{ a }} else {{ b }}` must record BOTH params 1 and 2"
+        );
+        let iter_methods = summary.invoked_param_methods(find("pick_iter"));
+        assert!(
+            iter_methods.contains(&(1, "next".to_string()))
+                && iter_methods.contains(&(2, "next".to_string()))
+                && iter_methods.contains(&(1, "close".to_string()))
+                && iter_methods.contains(&(2, "close".to_string())),
+            "reassigned iterator alias must record both `next` and conditional `close` for params 1 and 2, got {iter_methods:?}"
         );
     }
 }

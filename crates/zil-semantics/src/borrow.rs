@@ -34,14 +34,20 @@ pub(crate) enum Flow {
 /// Loans carried by the operands of a terminator.
 pub(crate) struct TermFlows {
     loans: BitSet,
+    /// Loans carried strictly by non-closure operands (independent of any closure
+    /// argument passed to the same call).
+    non_closure_loans: BitSet,
     /// Loans that flow into the destination of a `Call` according to its region
     /// contract (equals `loans` when the callee has no region parameters).
     pub(crate) ret_loans: BitSet,
     /// Optional per-field loan breakdown for a closure returned by a `Call`.
     ret_field_loans: Option<Vec<BitSet>>,
-    /// Some operand grants a callee write access to external storage that
-    /// can hold addresses.
+    /// Some verified-storing (or opaque) operand grants a callee write access
+    /// to external storage that can hold addresses.
     external_store: bool,
+    /// Some operand grants signature-level write access to external storage
+    /// (checked against `non_closure_loans` regardless of unrelated closures).
+    external_store_uncond: bool,
 }
 
 fn deref_count(place: &Place) -> usize {
@@ -169,27 +175,21 @@ impl Kernel<'_> {
             .map_or(true, |t| self.tys.may_store_address(t.ty()))
     }
 
-    /// Returns true if `term` passes a closure argument (by value or reference),
-    /// unifying the gating used by both `external_store` and local `writable`
-    /// `addr_store_params` precision checks.
-    fn call_has_closure_arg(&self, term: &Terminator) -> bool {
-        let cx = self.body.cx(self.tys);
-        term.accesses().iter().any(|a| {
-            matches!(a.role, OperandRole::Arg(_))
-                && type_place(&a.place, &cx).ok().is_some_and(|t| {
-                    let inner = if let Some(zil_ir::body::TyKind::Ref { pointee, .. }) =
-                        self.tys.get(t.ty())
-                    {
+    fn place_is_closure_arg(&self, place: &Place) -> bool {
+        type_place(place, &self.body.cx(self.tys))
+            .ok()
+            .is_some_and(|t| {
+                let inner =
+                    if let Some(zil_ir::body::TyKind::Ref { pointee, .. }) = self.tys.get(t.ty()) {
                         *pointee
                     } else {
                         t.ty()
                     };
-                    matches!(
-                        self.tys.get(inner),
-                        Some(zil_ir::body::TyKind::Closure { .. })
-                    )
-                })
-        })
+                matches!(
+                    self.tys.get(inner),
+                    Some(zil_ir::body::TyKind::Closure { .. })
+                )
+            })
     }
 
     /// Loans directly held by storage rooted at `root`.
@@ -1405,7 +1405,14 @@ impl Kernel<'_> {
             | Terminator::Unreachable
             | Terminator::Trap(_) => (loans.clone(), None),
         };
-        let external_store = match term {
+        let non_closure_loans = self.operand_loans(
+            state,
+            accesses
+                .iter()
+                .filter(|a| !self.place_is_closure_arg(&a.place))
+                .map(|a| (a.role, a.access, a.place.as_ref())),
+        );
+        let (external_store, external_store_uncond) = match term {
             Terminator::Call {
                 callee:
                     zil_ir::body::Callee::Intrinsic(
@@ -1452,7 +1459,7 @@ impl Kernel<'_> {
                         | zil_ir::body::IntrinsicOp::TaskReserveStart,
                     ),
                 ..
-            } => false,
+            } => (false, false),
             Terminator::Call {
                 callee: zil_ir::body::Callee::DynSlot { .. },
                 ..
@@ -1462,7 +1469,7 @@ impl Kernel<'_> {
                     && self.place_holds_address(&a.place)
             }) =>
             {
-                false
+                (false, false)
             }
             Terminator::Call { callee, .. } => {
                 let cx = self.body.cx(self.tys);
@@ -1478,58 +1485,68 @@ impl Kernel<'_> {
                     | zil_ir::body::Callee::Foreign(_)
                     | zil_ir::body::Callee::Intrinsic(_) => None,
                 };
-                // Only apply direct-body `addr_store_params` precision when a
-                // closure argument is passed alongside writable external storage
-                // (e.g. `for_each_chunk(source: MemoryBufReader<@m>~, cb~)`),
-                // preserving signature-level `EscapingLocalBorrow` checks for
-                // plain `&T` / `&mut T` arguments.
-                let has_closure_arg = self.call_has_closure_arg(term);
-                accesses.iter().any(|a| {
+                // Decouple non-closure signature-level external-store checking from
+                // closure arguments:
+                // - `any_uncond`: any writable external-reaching argument (checked
+                //   against `non_closure_loans`, completely unaffected by unrelated
+                //   closures).
+                // - `any_verified`: any argument that may actually store an address
+                //   per `addr_store_params` (or opaque callee), checked against all
+                //   loans including closure captures.
+                let mut any_verified = false;
+                let mut any_uncond = false;
+                for a in &accesses {
                     if !flows_value(a.role, a.access) || !self.place_may_store_address(&a.place) {
-                        return false;
+                        continue;
                     }
-                    if has_closure_arg
-                        && let (Some(mask), OperandRole::Arg(idx)) =
-                            (direct_addr_store_mask, a.role)
-                        && idx < 64
-                        && (mask & (1u64 << idx)) == 0
-                    {
-                        return false;
+                    let reaches_external = self.storage_targets(state, a.place.root, true).1 || {
+                        let nested_stores = type_place(&a.place, &cx).map_or(true, |t| {
+                            let ty = t.ty();
+                            match self.tys.get(ty) {
+                                Some(zil_ir::body::TyKind::Ref {
+                                    mutability: zil_ir::body::Mutability::Exclusive,
+                                    pointee,
+                                    ..
+                                }) => self.tys.may_store_address(*pointee),
+                                _ => self.tys.may_store_address(ty),
+                            }
+                        });
+                        nested_stores
+                            && self
+                                .reach(state, a.place.root)
+                                .iter()
+                                .any(|id| id == EXTERNAL || self.loans.loan_region(id).is_some())
+                    };
+                    if !reaches_external {
+                        continue;
                     }
-                    let direct_external = self.storage_targets(state, a.place.root, true).1;
-                    if direct_external {
-                        return true;
-                    }
-                    let nested_stores = type_place(&a.place, &cx).map_or(true, |t| {
-                        let ty = t.ty();
-                        match self.tys.get(ty) {
-                            Some(zil_ir::body::TyKind::Ref {
-                                mutability: zil_ir::body::Mutability::Exclusive,
-                                pointee,
-                                ..
-                            }) => self.tys.may_store_address(*pointee),
-                            _ => self.tys.may_store_address(ty),
+                    any_uncond = true;
+                    let verified_stores = match (direct_addr_store_mask, a.role) {
+                        (Some(mask), OperandRole::Arg(idx)) if idx < 64 => {
+                            (mask & (1u64 << idx)) != 0
                         }
-                    });
-                    nested_stores
-                        && self
-                            .reach(state, a.place.root)
-                            .iter()
-                            .any(|id| id == EXTERNAL || self.loans.loan_region(id).is_some())
-                })
+                        _ => true,
+                    };
+                    if verified_stores {
+                        any_verified = true;
+                    }
+                }
+                (any_verified, any_uncond)
             }
             Terminator::Goto { .. }
             | Terminator::Switch { .. }
             | Terminator::Return { .. }
             | Terminator::Assert { .. }
             | Terminator::Unreachable
-            | Terminator::Trap(_) => false,
+            | Terminator::Trap(_) => (false, false),
         };
         TermFlows {
             loans,
+            non_closure_loans,
             ret_loans,
             ret_field_loans,
             external_store,
+            external_store_uncond,
         }
     }
 
@@ -1724,8 +1741,8 @@ impl Kernel<'_> {
                         | zil_ir::body::Callee::Intrinsic(_) => None,
                     };
                     let cx = self.body.cx(self.tys);
-                    let has_closure_arg = self.call_has_closure_arg(term);
-                    let mut writable = Vec::new();
+                    let mut writable_all = Vec::new();
+                    let mut writable_non_closure = Vec::new();
                     for id in flows.loans.iter() {
                         let Some(loan) = self.loans.get(id) else {
                             continue;
@@ -1734,6 +1751,9 @@ impl Kernel<'_> {
                             || type_place(&loan.place, &cx)
                                 .map_or(true, |t| self.tys.may_store_address(t.ty()));
                         if loan_can_store_addr && loan.anchored {
+                            let is_verified_target = direct_writable_loans
+                                .as_ref()
+                                .is_none_or(|dw| dw.contains(id));
                             let is_non_storing_closure =
                                 type_place(&loan.place, &cx).ok().is_some_and(|t| {
                                     matches!(
@@ -1741,17 +1761,25 @@ impl Kernel<'_> {
                                         Some(zil_ir::body::TyKind::Closure { .. })
                                     ) && !self.tys.may_store_address(t.ty())
                                 });
-                            if (is_non_storing_closure || has_closure_arg)
-                                && let Some(dw) = &direct_writable_loans
-                                && !dw.contains(id)
-                            {
+                            if !is_verified_target && is_non_storing_closure {
                                 continue;
                             }
+                            let source_loans = if is_verified_target {
+                                &flows.loans
+                            } else {
+                                &flows.non_closure_loans
+                            };
                             match loan.place.root {
-                                PlaceRoot::Local(y) => writable.push(y),
+                                PlaceRoot::Local(y) => {
+                                    if is_verified_target {
+                                        writable_all.push(y);
+                                    } else {
+                                        writable_non_closure.push(y);
+                                    }
+                                }
                                 PlaceRoot::Capture(c) => {
                                     let mut filtered = self.empty_loans();
-                                    for fid in flows.loans.iter() {
+                                    for fid in source_loans.iter() {
                                         if self
                                             .loans
                                             .get(fid)
@@ -1766,9 +1794,15 @@ impl Kernel<'_> {
                             }
                         }
                     }
-                    for y in writable {
+                    for (y, source_loans) in
+                        writable_all.into_iter().map(|y| (y, &flows.loans)).chain(
+                            writable_non_closure
+                                .into_iter()
+                                .map(|y| (y, &flows.non_closure_loans)),
+                        )
+                    {
                         let mut filtered = self.empty_loans();
-                        for id in flows.loans.iter() {
+                        for id in source_loans.iter() {
                             if self.loans.get(id).is_some_and(|l| {
                                 l.place.root == PlaceRoot::Local(y)
                                     || (matches!(
@@ -1789,6 +1823,8 @@ impl Kernel<'_> {
                 }
                 if flows.external_store {
                     self.no_escape(state, &flows.loans)?;
+                } else if flows.external_store_uncond {
+                    self.no_escape(state, &flows.non_closure_loans)?;
                 }
                 Ok(())
             }
