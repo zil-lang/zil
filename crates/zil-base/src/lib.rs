@@ -627,11 +627,17 @@ pub struct NoHeapAsyncStoragePlan {
     pub task_slot_bytes: u64,
 }
 
+/// Maximum suspending call-chain depth inlined into parent frames (`spec/async.md §10.4`).
+/// Shared between `zil-semantics`/`zil-check` deployment verification and `zil-backend-llvm`
+/// frame lowering so `--no-heap` never compiles a reachable call to `@__zil_async_frame_alloc`.
+pub const MAX_INLINE_FRAME_DEPTH: usize = 16;
+
 /// Static capacity and RAM upper-bound verification report (`spec/async.md §10.4`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AsyncCapacityReport {
     pub entries: Vec<AsyncEntryLayout>,
     pub static_groups_bytes: u64,
+    pub static_runtime_tables_bytes: u64,
     pub sync_stack_reserve_bytes: u64,
     pub total_ram_upper_bound: u64,
     pub ram_budget_bytes: Option<u64>,
@@ -674,8 +680,9 @@ impl AsyncCapacityReport {
         };
         let _ = write!(
             out,
-            "],\"static_groups_bytes\":{},\"sync_stack_reserve_bytes\":{},\"total_ram_upper_bound\":{},\"ram_budget_bytes\":{},\"unverified_chains\":[",
+            "],\"static_groups_bytes\":{},\"static_runtime_tables_bytes\":{},\"sync_stack_reserve_bytes\":{},\"total_ram_upper_bound\":{},\"ram_budget_bytes\":{},\"unverified_chains\":[",
             self.static_groups_bytes,
+            self.static_runtime_tables_bytes,
             self.sync_stack_reserve_bytes,
             self.total_ram_upper_bound,
             budget,

@@ -30,7 +30,11 @@ pub fn prepare_verified_body_units_with_no_heap<'a>(
     let module = verified.module();
     let is_windows = target_triple.contains("windows");
     let fn_count = module.functions.len();
-    let actual_units = requested_units.max(1);
+    let actual_units = if no_heap.is_some() {
+        1
+    } else {
+        requested_units.max(1)
+    };
 
     // Precompute header (target triple, runtime decls, named types, private statics).
     let mut header = String::with_capacity(2048);

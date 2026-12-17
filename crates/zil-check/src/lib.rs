@@ -17,10 +17,15 @@ pub use certificate::{CheckBudget, CheckError, CheckErrorKind, check_function};
 pub use fidelity::{FidelityError, check_fidelity, check_fidelity_with_modules};
 pub use scc::{CallScc, SccContractError, call_graph_sccs, validate_scc_contracts};
 pub use zil_semantics::{
-    ASYNC_GROUP_BYTES, ASYNC_SCOPE_BYTES, ASYNC_TASK_HEADER_BOUNDED_ALIGNED_BYTES,
-    ASYNC_TASK_HEADER_BOUNDED_BYTES, ASYNC_TASK_HEADER_NORMAL_ALIGNED_BYTES,
-    ASYNC_TASK_HEADER_NORMAL_BYTES, ASYNC_WAKER_BYTES, AsyncDeploymentViolation,
-    NO_HEAP_TIMER_POOL_BYTES, Violation, ViolationKind,
+    ASYNC_GROUP_BYTES, ASYNC_IO_REACTOR_TABLES_BYTES, ASYNC_PARK_BUCKET_BYTES,
+    ASYNC_PARK_BUCKETS_COUNT, ASYNC_RUNTIME_GLOBAL_TABLES_BYTES, ASYNC_RUNTIME_MISC_GLOBALS_BYTES,
+    ASYNC_SCOPE_BYTES, ASYNC_TASK_HEADER_BOUNDED_ALIGNED_BYTES, ASYNC_TASK_HEADER_BOUNDED_BYTES,
+    ASYNC_TASK_HEADER_NORMAL_ALIGNED_BYTES, ASYNC_TASK_HEADER_NORMAL_BYTES,
+    ASYNC_TIMER_SHARD_BYTES, ASYNC_TIMER_SHARDS_COUNT, ASYNC_WAIT_NODE_BYTES, ASYNC_WAKER_BYTES,
+    ASYNC_WORKER_Q_BYTES, ASYNC_WORKER_QS_COUNT, AsyncDeploymentViolation,
+    HOST_SCOPE_SLAB_HEADER_BYTES, HOST_SCOPE_SLAB_MAX_BYTES, HOST_SCOPE_SLAB_MIN_BYTES,
+    NO_HEAP_TIMER_POOL_BYTES, Violation, ViolationKind, host_multi_scope_slabs_upper_bound,
+    host_single_scope_slabs_bytes,
 };
 
 use zil_base::{AsyncCapacityReport, AsyncDeploymentPolicy};

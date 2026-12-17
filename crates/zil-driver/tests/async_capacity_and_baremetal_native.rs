@@ -906,7 +906,11 @@ fn main() -> i32 {
     let extract_type_defs = |ir: &str| -> String {
         ir.lines()
             .filter(|l| {
-                l.starts_with("%__zil_waker = type ")
+                l.starts_with("%__zil_wait_node = type ")
+                    || l.starts_with("%__zil_waker = type ")
+                    || l.starts_with("%__zil_timer_shard = type ")
+                    || l.starts_with("%__zil_park_bucket = type ")
+                    || l.starts_with("%__zil_worker_q = type ")
                     || l.starts_with("%__zil_async_scope = type ")
                     || l.starts_with("%__zil_async_group = type ")
                     || l.starts_with("%__zil_async_task = type ")
@@ -953,7 +957,19 @@ fn main() -> i32 {
   call i32 (ptr, ...) @printf(ptr @.fmt, i64 %s1)\n\
   %p2 = getelementptr %__zil_async_task, ptr null, i32 1\n\
   %s2 = ptrtoint ptr %p2 to i64\n\
-  call i32 (ptr, ...) @printf(ptr @.fmt, i64 %s2)\n",
+  call i32 (ptr, ...) @printf(ptr @.fmt, i64 %s2)\n\
+  %p3 = getelementptr %__zil_wait_node, ptr null, i32 1\n\
+  %s3 = ptrtoint ptr %p3 to i64\n\
+  call i32 (ptr, ...) @printf(ptr @.fmt, i64 %s3)\n\
+  %p4 = getelementptr %__zil_timer_shard, ptr null, i32 1\n\
+  %s4 = ptrtoint ptr %p4 to i64\n\
+  call i32 (ptr, ...) @printf(ptr @.fmt, i64 %s4)\n\
+  %p5 = getelementptr %__zil_park_bucket, ptr null, i32 1\n\
+  %s5 = ptrtoint ptr %p5 to i64\n\
+  call i32 (ptr, ...) @printf(ptr @.fmt, i64 %s5)\n\
+  %p6 = getelementptr %__zil_worker_q, ptr null, i32 1\n\
+  %s6 = ptrtoint ptr %p6 to i64\n\
+  call i32 (ptr, ...) @printf(ptr @.fmt, i64 %s6)\n",
     );
     assert_eq!(normal_sizes[0], zil_check::ASYNC_WAKER_BYTES);
     assert_eq!(normal_sizes[1], zil_check::ASYNC_SCOPE_BYTES);
@@ -961,6 +977,17 @@ fn main() -> i32 {
     assert_eq!(
         (normal_sizes[2] + 15) & !15,
         zil_check::ASYNC_TASK_HEADER_NORMAL_ALIGNED_BYTES
+    );
+    assert_eq!(normal_sizes[3], zil_check::ASYNC_WAIT_NODE_BYTES);
+    assert_eq!(normal_sizes[4], zil_check::ASYNC_TIMER_SHARD_BYTES);
+    assert_eq!(normal_sizes[5], zil_check::ASYNC_PARK_BUCKET_BYTES);
+    assert_eq!(normal_sizes[6], zil_check::ASYNC_WORKER_Q_BYTES);
+    let measured_tables = normal_sizes[4] * zil_check::ASYNC_TIMER_SHARDS_COUNT
+        + normal_sizes[5] * zil_check::ASYNC_PARK_BUCKETS_COUNT
+        + normal_sizes[6] * zil_check::ASYNC_WORKER_QS_COUNT;
+    assert_eq!(
+        measured_tables,
+        zil_check::ASYNC_RUNTIME_GLOBAL_TABLES_BYTES
     );
 
     let bounded_defs = extract_type_defs(&emit_ir("rt_bounded.zil", bounded_src));
@@ -1217,6 +1244,363 @@ fn main() -> i32 {
         arena_src,
         base_policy,
         &["E-ASYNC-NO-HEAP"],
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Regression for `--no-heap` static task-slot reuse across heterogeneous block sizes
+/// (large ~1,024 B task followed by small ~256 B task without 2x recycle abort), cross-scope
+/// reclamation while the outer scope remains open, `--codegen-units 4` forcing single-unit
+/// inlining (zero `@__zil_async_frame_alloc` calls), Linux `--wrap=calloc/malloc/realloc`
+/// zero-heap proof, and ELF `.bss` section size coverage by `total_ram_upper_bound`.
+#[test]
+fn no_heap_slot_reuse_heterogeneous_sizes_cross_scope_and_elf_bss_budget() {
+    let dir = temp_dir("noheap_slot_reuse_and_bss");
+    let src = r#"
+struct SmallRow { a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64, a7: i64 }
+struct MidSlab { p0: SmallRow, p1: SmallRow, p2: SmallRow, p3: SmallRow }
+struct KiloBlock { b0: MidSlab, b1: MidSlab, b2: MidSlab, b3: MidSlab }
+
+fn make_1k(seed: i64) -> KiloBlock {
+    let p = SmallRow { a0: seed, a1: seed, a2: seed, a3: seed, a4: seed, a5: seed, a6: seed, a7: seed }
+    let b = MidSlab { p0: p, p1: p, p2: p, p3: p }
+    return KiloBlock { b0: b, b1: b, b2: b, b3: b }
+}
+
+fn large_task(seed: i64) -> i32 {
+    let buf = make_1k(seed)
+    yield_now()
+    if buf.b0.p0.a0 == seed && buf.b3.p3.a7 == seed {
+        return 10
+    }
+    return 0
+}
+
+fn small_task(v: i32) -> i32 {
+    yield_now()
+    return v + 3
+}
+
+fn inner_scope_helper(x: i32) -> i32 {
+    let t = go { small_task(x) }
+    return t.wait()
+}
+
+fn main() -> i32 {
+    // 1. Allocate the single 1-slot static task slot for a large (>1,024 B) task and drop its handle.
+    let big = go { large_task(5) }
+    let r1 = big.wait()
+    // 2. Reuse that SAME 1-slot static pool in the SAME scope for a much smaller (< 0.5x) task.
+    let tiny = go { small_task(7) }
+    let r2 = tiny.wait()
+    // 3. While main's outer scope is still alive, allocate from a DIFFERENT inner scope.
+    let r3 = inner_scope_helper(10)
+    // 4. Reuse once more in the outer scope after inner scope drops.
+    let final_t = go { small_task(r2 + r3) }
+    let r4 = final_t.wait()
+    // Expected: r1=10, r2=10, r3=13, r4=26 -> r1 + r4 = 36.
+    return r1 + r4
+}
+"#;
+    let src_path = dir.join("reuse.zil");
+    std::fs::write(&src_path, src).expect("write reuse.zil");
+    let policy = AsyncDeploymentPolicy {
+        bare_metal: true,
+        no_heap: true,
+        fallible_capacity: false,
+        default_group_capacity: Some(1),
+        ram_budget_bytes: Some(128 * 1024),
+        emit_capacity_report: true,
+        ..AsyncDeploymentPolicy::default()
+    };
+
+    let out_bin = dir.join("reuse_cgu4.bin");
+    let report = zil_driver::compile_path(
+        &src_path,
+        &CompileOptions {
+            stop_after: Stage::Build,
+            optimization: Optimization::O2,
+            backend: NativeBackend::Clang,
+            codegen: zil_backend_llvm::CodegenOptions { units: 4, jobs: 2 },
+            output: Some(out_bin.clone()),
+            emit_dir: Some(dir.clone()),
+            async_policy: policy,
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(
+        report.status,
+        ResultCategory::Success,
+        "--no-heap --codegen-units 4 build failed: {:?}",
+        report.diagnostics
+    );
+    let cap = report
+        .async_capacity_report
+        .as_ref()
+        .expect("capacity report");
+    assert_eq!(
+        cap.no_heap_storage.expect("no_heap_storage").task_slots,
+        1,
+        "must prove reuse with literally 1 static task slot"
+    );
+    assert!(
+        cap.static_runtime_tables_bytes >= zil_check::ASYNC_RUNTIME_GLOBAL_TABLES_BYTES,
+        "static_runtime_tables_bytes ({}) must cover 45,056 B global runtime tables",
+        cap.static_runtime_tables_bytes
+    );
+
+    let ll_path = report.artifacts.get("llvm").expect("llvm IR artifact");
+    let ir_text = std::fs::read_to_string(ll_path).expect("read IR");
+    assert!(
+        !ir_text.contains("call ptr @__zil_frame_new_"),
+        "--no-heap with --codegen-units 4 must inline all child frames and never call @__zil_frame_new_*"
+    );
+    for forbidden in [
+        "call ptr @calloc(",
+        "call ptr @malloc(",
+        "call ptr @realloc(",
+    ] {
+        assert!(
+            !ir_text.contains(forbidden),
+            "--no-heap IR must not contain `{forbidden}`"
+        );
+    }
+
+    let run_out = std::process::Command::new(&out_bin)
+        .output()
+        .expect("run reuse_cgu4.bin");
+    assert_eq!(
+        run_out.status.code(),
+        Some(36),
+        "heterogeneous + cross-scope 1-slot reuse failed: status={:?} stderr={}",
+        run_out.status,
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+
+    #[cfg(target_os = "linux")]
+    {
+        // Verify linked ELF `.bss` size is honestly covered by `total_ram_upper_bound`.
+        if let Ok(size_out) = std::process::Command::new("size")
+            .arg("-B")
+            .arg(&out_bin)
+            .output()
+            && size_out.status.success()
+        {
+            let stdout = String::from_utf8_lossy(&size_out.stdout);
+            if let Some(data_line) = stdout.lines().nth(1) {
+                let cols: Vec<&str> = data_line.split_whitespace().collect();
+                if let Some(bss_str) = cols.get(2)
+                    && let Ok(bss_bytes) = bss_str.parse::<u64>()
+                {
+                    assert!(
+                        cap.total_ram_upper_bound >= bss_bytes,
+                        "total_ram_upper_bound ({}) must cover linked ELF .bss ({bss_bytes} B); static_runtime_tables={}, static_groups={}",
+                        cap.total_ram_upper_bound,
+                        cap.static_runtime_tables_bytes,
+                        cap.static_groups_bytes
+                    );
+                }
+            }
+        }
+
+        // Re-link with --wrap=calloc,--wrap=malloc,--wrap=realloc to prove 0 runtime heap calls.
+        let clang = zil_backend_llvm::default_clang_path();
+        let wrap_c = dir.join("wrap.c");
+        std::fs::write(
+            &wrap_c,
+            r#"
+#include <stddef.h>
+#include <unistd.h>
+void *__wrap_calloc(size_t n, size_t sz) { (void)n; (void)sz; _exit(97); }
+void *__wrap_malloc(size_t sz) { (void)sz; _exit(98); }
+void *__wrap_realloc(void *p, size_t sz) { (void)p; (void)sz; _exit(99); }
+"#,
+        )
+        .expect("write wrap.c");
+        let wrapped_bin = dir.join("reuse_wrapped.bin");
+        let link_ok = std::process::Command::new(clang)
+            .arg("-O2")
+            .arg("-x")
+            .arg("ir")
+            .arg(ll_path)
+            .arg("-x")
+            .arg("c")
+            .arg(&wrap_c)
+            .arg("-pthread")
+            .arg("-Wl,--wrap=calloc,--wrap=malloc,--wrap=realloc")
+            .arg("-o")
+            .arg(&wrapped_bin)
+            .status()
+            .expect("link wrapped");
+        assert!(link_ok.success(), "wrapped link failed");
+        let wrapped_out = std::process::Command::new(&wrapped_bin)
+            .output()
+            .expect("run wrapped");
+        assert_eq!(wrapped_out.status.code(), Some(36));
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Verifies `--no-heap` statically enforces the shared `MAX_INLINE_FRAME_DEPTH` (16):
+/// a 12-deep suspending chain (depth 11 <= 16) builds with `--codegen-units 4` and runs
+/// with zero `@__zil_frame_new_*` calls, while an 18-deep chain (depth 17 > 16) is
+/// statically rejected with `E-ASYNC-NO-HEAP` instead of compiling to a runtime `abort()`.
+#[test]
+fn no_heap_rejects_deep_inline_chain_exceeding_limit_and_accepts_within_limit() {
+    let dir = temp_dir("noheap_inline_depth");
+    let make_chain = |count: usize| -> String {
+        let mut s = String::new();
+        s.push_str("fn leaf(x: i32) -> i32 {\n    yield_now()\n    return x + 1\n}\n");
+        for i in 1..count {
+            let prev = if i == 1 {
+                "leaf".to_string()
+            } else {
+                format!("step_{}", i - 1)
+            };
+            s.push_str(&format!(
+                "fn step_{i}(x: i32) -> i32 {{\n    let y = {prev}(x)\n    return y + 1\n}}\n"
+            ));
+        }
+        s.push_str(&format!(
+            "fn main() -> i32 {{\n    return step_{}(10)\n}}\n",
+            count - 1
+        ));
+        s
+    };
+
+    let policy = AsyncDeploymentPolicy {
+        bare_metal: true,
+        no_heap: true,
+        default_group_capacity: Some(1),
+        ..AsyncDeploymentPolicy::default()
+    };
+
+    // 12 functions -> main depth = 11 <= 16 -> accepted & executes cleanly.
+    let ok_src = make_chain(12);
+    let ok_path = dir.join("depth12.zil");
+    std::fs::write(&ok_path, &ok_src).expect("write depth12.zil");
+    let ok_bin = dir.join("depth12.bin");
+    let ok_rep = zil_driver::compile_path(
+        &ok_path,
+        &CompileOptions {
+            stop_after: Stage::Build,
+            optimization: Optimization::O2,
+            backend: NativeBackend::Clang,
+            codegen: zil_backend_llvm::CodegenOptions { units: 4, jobs: 2 },
+            output: Some(ok_bin.clone()),
+            emit_dir: Some(dir.clone()),
+            async_policy: policy.clone(),
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(
+        ok_rep.status,
+        ResultCategory::Success,
+        "12-deep chain must succeed under --no-heap: {:?}",
+        ok_rep.diagnostics
+    );
+    let ll_path = ok_rep.artifacts.get("llvm").expect("llvm IR");
+    let ir = std::fs::read_to_string(ll_path).expect("read IR");
+    assert!(
+        !ir.contains("call ptr @__zil_frame_new_"),
+        "12-deep chain under --no-heap must inline every frame and never call @__zil_frame_new_*"
+    );
+    let out = std::process::Command::new(&ok_bin)
+        .output()
+        .expect("run depth12");
+    assert_eq!(out.status.code(), Some(22));
+
+    // 18 functions -> main depth = 17 > 16 -> statically rejected with E-ASYNC-NO-HEAP.
+    let deep_src = make_chain(18);
+    assert_rejected_with_policy(
+        &dir,
+        "depth18_reject",
+        &deep_src,
+        policy,
+        &["E-ASYNC-NO-HEAP", "inline frame depth"],
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Verifies host-mode `--ram-budget` honestly accounts for exact doubling bump-slab
+/// allocations (e.g., 2 x >=2048 B tasks in one scope => >= 12,288 B slabs) AND the
+/// 45,056 B static stackless runtime BSS tables.
+#[test]
+fn host_ram_budget_accounts_for_doubling_slabs_and_static_runtime_tables() {
+    let dir = temp_dir("host_doubling_slab_budget");
+    let src = r#"
+struct SmallRow { a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64, a7: i64 }
+struct MidSlab { p0: SmallRow, p1: SmallRow, p2: SmallRow, p3: SmallRow }
+struct KiloBlock { b0: MidSlab, b1: MidSlab, b2: MidSlab, b3: MidSlab }
+struct TwoKiloBlock { k0: KiloBlock, k1: KiloBlock }
+
+fn make_2k(seed: i64) -> TwoKiloBlock {
+    let p = SmallRow { a0: seed, a1: seed, a2: seed, a3: seed, a4: seed, a5: seed, a6: seed, a7: seed }
+    let b = MidSlab { p0: p, p1: p, p2: p, p3: p }
+    let k = KiloBlock { b0: b, b1: b, b2: b, b3: b }
+    return TwoKiloBlock { k0: k, k1: k }
+}
+
+fn big_worker(seed: i64) -> i32 {
+    let arr = make_2k(seed)
+    yield_now()
+    if arr.k0.b0.p0.a0 == seed && arr.k1.b3.p3.a7 == seed {
+        return 7
+    }
+    return 0
+}
+
+fn main() -> i32 {
+    let a = go { big_worker(3) }
+    let b = go { big_worker(4) }
+    return a.wait() + b.wait()
+}
+"#;
+    let src_path = dir.join("host_slabs.zil");
+    std::fs::write(&src_path, src).expect("write host_slabs.zil");
+    let policy = AsyncDeploymentPolicy {
+        default_group_capacity: Some(2),
+        ram_budget_bytes: Some(256 * 1024),
+        emit_capacity_report: true,
+        ..AsyncDeploymentPolicy::default()
+    };
+    let rep = zil_driver::compile_path(
+        &src_path,
+        &CompileOptions {
+            stop_after: Stage::Verify,
+            async_policy: policy.clone(),
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(
+        rep.status,
+        ResultCategory::Success,
+        "host budget verification failed: {:?}",
+        rep.diagnostics
+    );
+    let cap = rep.async_capacity_report.as_ref().expect("capacity report");
+    assert!(
+        cap.static_runtime_tables_bytes >= zil_check::ASYNC_RUNTIME_GLOBAL_TABLES_BYTES,
+        "host budget must include 45,056 B static runtime tables, got {}",
+        cap.static_runtime_tables_bytes
+    );
+    assert!(
+        cap.static_groups_bytes >= 12_288 + zil_check::ASYNC_SCOPE_BYTES,
+        "2 x >=2048 B tasks in host scope must budget >= 12,288 B doubling slabs + 72 B scope, got {}",
+        cap.static_groups_bytes
+    );
+    assert_rejected_with_policy(
+        &dir,
+        "host_slabs_tight_reject",
+        src,
+        AsyncDeploymentPolicy {
+            ram_budget_bytes: Some(cap.total_ram_upper_bound - 1),
+            ..policy
+        },
+        &["E-ASYNC-RAM-BUDGET"],
     );
 
     let _ = std::fs::remove_dir_all(&dir);
