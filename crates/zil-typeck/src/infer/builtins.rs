@@ -1383,6 +1383,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | IntrinsicOp::VecTruncate
             | IntrinsicOp::VecBorrow { .. }
             | IntrinsicOp::VecSlice { .. }
+            | IntrinsicOp::VecIntoIter
+            | IntrinsicOp::VecIntoIterNext
+            | IntrinsicOp::VecIntoIterLen
             | IntrinsicOp::TaskScopeNew
             | IntrinsicOp::TaskScopeWait
             | IntrinsicOp::TaskScopeCancelWait

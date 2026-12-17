@@ -1604,6 +1604,11 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
                     zil_ir::body::OpaqueTy::Vec { element } => zil_ir::body::OpaqueTy::Vec {
                         element: self.remap_ty(*element)?,
                     },
+                    zil_ir::body::OpaqueTy::VecIntoIter { element } => {
+                        zil_ir::body::OpaqueTy::VecIntoIter {
+                            element: self.remap_ty(*element)?,
+                        }
+                    }
                     zil_ir::body::OpaqueTy::Cell { inner } => zil_ir::body::OpaqueTy::Cell {
                         inner: self.remap_ty(*inner)?,
                     },

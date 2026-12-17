@@ -1297,6 +1297,7 @@ impl Kernel<'_> {
                         | zil_ir::body::IntrinsicOp::VecReserve
                         | zil_ir::body::IntrinsicOp::VecPush
                         | zil_ir::body::IntrinsicOp::VecTruncate
+                        | zil_ir::body::IntrinsicOp::VecIntoIterLen
                         | zil_ir::body::IntrinsicOp::TaskScopeNew
                         | zil_ir::body::IntrinsicOp::TaskScopeWait
                         | zil_ir::body::IntrinsicOp::TaskScopeCancelWait
@@ -1321,7 +1322,10 @@ impl Kernel<'_> {
                 (out, None)
             }
             Terminator::Call {
-                callee: zil_ir::body::Callee::Intrinsic(zil_ir::body::IntrinsicOp::CellNew),
+                callee:
+                    zil_ir::body::Callee::Intrinsic(
+                        zil_ir::body::IntrinsicOp::CellNew | zil_ir::body::IntrinsicOp::VecIntoIter,
+                    ),
                 ..
             } => {
                 let val_accesses = accesses.iter().filter(|a| a.role == OperandRole::Arg(0));
@@ -1336,6 +1340,7 @@ impl Kernel<'_> {
                     zil_ir::body::Callee::Intrinsic(
                         zil_ir::body::IntrinsicOp::PoolRemove
                         | zil_ir::body::IntrinsicOp::VecPop
+                        | zil_ir::body::IntrinsicOp::VecIntoIterNext
                         | zil_ir::body::IntrinsicOp::CellGet
                         | zil_ir::body::IntrinsicOp::CellReplace,
                     ),
@@ -1403,6 +1408,9 @@ impl Kernel<'_> {
                         | zil_ir::body::IntrinsicOp::VecTruncate
                         | zil_ir::body::IntrinsicOp::VecBorrow { .. }
                         | zil_ir::body::IntrinsicOp::VecSlice { .. }
+                        | zil_ir::body::IntrinsicOp::VecIntoIter
+                        | zil_ir::body::IntrinsicOp::VecIntoIterNext
+                        | zil_ir::body::IntrinsicOp::VecIntoIterLen
                         | zil_ir::body::IntrinsicOp::TaskScopeNew
                         | zil_ir::body::IntrinsicOp::TaskScopeWait
                         | zil_ir::body::IntrinsicOp::TaskScopeCancelWait

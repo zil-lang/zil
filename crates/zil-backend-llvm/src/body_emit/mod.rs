@@ -711,7 +711,9 @@ fn llvm_ty(tys: &TyTable, id: TyId) -> Result<String, BodyEmitError> {
         TyKind::Dyn { .. } | TyKind::BoxDyn { .. } => "{ ptr, ptr }".into(),
         TyKind::Opaque(OpaqueTy::SyncCell(_) | OpaqueTy::PoolKey { .. }) => "i64".into(),
         TyKind::Opaque(OpaqueTy::Cell { inner }) => llvm_storage_ty(tys, *inner)?,
-        TyKind::Opaque(OpaqueTy::Vec { .. }) => "{ ptr, i64, i64 }".into(),
+        TyKind::Opaque(OpaqueTy::Vec { .. } | OpaqueTy::VecIntoIter { .. }) => {
+            "{ ptr, i64, i64 }".into()
+        }
         TyKind::FnPtr { .. } | TyKind::Opaque(_) => "ptr".into(),
         TyKind::Slice(_) => "{ ptr, i64 }".into(),
         TyKind::Array { element, length } => {
@@ -1680,6 +1682,9 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                             | IntrinsicOp::VecTruncate
                             | IntrinsicOp::VecBorrow { .. }
                             | IntrinsicOp::VecSlice { .. }
+                            | IntrinsicOp::VecIntoIter
+                            | IntrinsicOp::VecIntoIterNext
+                            | IntrinsicOp::VecIntoIterLen
                             | IntrinsicOp::MutexCreate
                             | IntrinsicOp::MutexLock
                             | IntrinsicOp::MutexValue
@@ -1822,6 +1827,7 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                         enqueue_ty(*elem, &mut visited_tys, &mut ty_queue);
                     }
                     OpaqueTy::Vec { element: elem }
+                    | OpaqueTy::VecIntoIter { element: elem }
                     | OpaqueTy::Cell { inner: elem }
                     | OpaqueTy::Mutex { payload: elem }
                     | OpaqueTy::MutexGuard { payload: elem, .. } => {

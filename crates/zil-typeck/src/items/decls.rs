@@ -429,9 +429,12 @@ pub(super) fn collect_adt_methods<'a>(
 /// shared borrows observe a stable address.
 pub(crate) fn is_stable_addr(ty: Ty, types: &Types, adts: &[AdtDecl]) -> bool {
     match types.data(ty) {
-        TyData::Opaque(OpaqueKind::ScopeArena(_) | OpaqueKind::Pool(_) | OpaqueKind::Vec(_)) => {
-            true
-        }
+        TyData::Opaque(
+            OpaqueKind::ScopeArena(_)
+            | OpaqueKind::Pool(_)
+            | OpaqueKind::Vec(_)
+            | OpaqueKind::VecIntoIter(_),
+        ) => true,
         TyData::BoxDyn { .. } => true,
         TyData::Adt { adt, .. } => {
             if let Some(decl) = adts.get(adt.0 as usize) {

@@ -361,6 +361,12 @@ pub enum IntrinsicOp {
     VecSlice {
         mutability: Mutability,
     },
+    /// Convert owned `Vec<T>` into an O(1) owning forward cursor `VecIntoIter<T>` without allocating or moving elements.
+    VecIntoIter,
+    /// Advance `&mut VecIntoIter<T>` by one element (`it.next() -> Option<T>`).
+    VecIntoIterNext,
+    /// Remaining unconsumed element count of `&VecIntoIter<T>` (`it.len() -> i64`).
+    VecIntoIterLen,
     /// Create a structured-concurrency task scope handle for lexical scope `@s` (`zil_async.md §4.1, §5.1`).
     TaskScopeNew,
     /// Normal-exit wait on a task scope: wait for all child tasks (forwarding parent cancel) before value drops (`zil_async.md §5.1`).

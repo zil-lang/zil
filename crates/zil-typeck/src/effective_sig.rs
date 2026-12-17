@@ -1573,6 +1573,7 @@ fn accumulate_variances(
         TyData::Opaque(
             OpaqueKind::Pool(inner)
             | OpaqueKind::Vec(inner)
+            | OpaqueKind::VecIntoIter(inner)
             | OpaqueKind::AsyncTask { result: inner, .. },
         ) => {
             accumulate_variances(*inner, pos, types, ty_vars, reg_vars);
@@ -1675,7 +1676,12 @@ fn ty_is_copy_simple(ty: Ty, items: &Items<'_>, types: &Types) -> bool {
 
 fn ty_is_stable_addr(ty: Ty, items: &Items<'_>, types: &Types) -> bool {
     match types.data(ty) {
-        TyData::Opaque(OpaqueKind::Pool(_) | OpaqueKind::Vec(_) | OpaqueKind::ScopeArena(_))
+        TyData::Opaque(
+            OpaqueKind::Pool(_)
+            | OpaqueKind::Vec(_)
+            | OpaqueKind::VecIntoIter(_)
+            | OpaqueKind::ScopeArena(_),
+        )
         | TyData::BoxDyn { .. }
         | TyData::ScopePtr { .. } => true,
         TyData::Adt { adt, .. } => items.adt(*adt).scope_addr.is_some(),
@@ -1714,6 +1720,7 @@ fn ty_needs_drop(ty: Ty, items: &Items<'_>, types: &Types, seen: &mut Vec<AdtRef
         | TyData::Opaque(
             OpaqueKind::Pool(_)
             | OpaqueKind::Vec(_)
+            | OpaqueKind::VecIntoIter(_)
             | OpaqueKind::ScopeArena(_)
             | OpaqueKind::Mutex(_)
             | OpaqueKind::MutexGuard(_)

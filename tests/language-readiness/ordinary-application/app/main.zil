@@ -22,7 +22,7 @@ fn run()->i32!void {
     let query=records.Key{id:read()}
     match owning_hash_map.get::<records.Key,records.Packet>(map^,query^){Option.Some(found)=>{if records.amount(found)!=21u32{return 3}},Option.None()=>{return 4}}
     let entries=owning_hash_map.into_entries(map)
-    let input=iter.into_iter(entries)!
+    let input=iter.into_iter(entries)
     let minimum=21u32
     let selected=iter.filter(input,move(value:owning_entries.Entry<records.Key,records.Packet>^)=>value.key.id>=minimum)
     let output=iter.collect(iter.map(selected,(value:owning_entries.Entry<records.Key,records.Packet>)=>value.value))!

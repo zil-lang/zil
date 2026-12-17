@@ -8,9 +8,9 @@
 
 - 跨平台 / Linux POSIX 标准库模块：**28** 个（`lib/std/*.zil`）
 - Windows 平台适配模块：**7** 个（`lib/std/windows/*.zil`）
-- 公开类型（`struct` / `package` / `resource` / `enum`）：**87** 个
+- 公开类型（`struct` / `package` / `resource` / `enum`）：**88** 个
 - 公开 Trait：**5** 个
-- 公开函数与方法：**390** 个
+- 公开函数与方法：**391** 个
 
 ## 模块索引
 
@@ -34,7 +34,7 @@
 | 集合、存储与图 | [`std.owning_hash_map`](#std-owning_hash_map) | 2 | 1 | 11 | 拥有型键值哈希表（支持 OOM 返还所有权） |
 | 集合、存储与图 | [`std.owning_hash_set`](#std-owning_hash_set) | 1 | 0 | 10 | 拥有型哈希集合 |
 | 集合、存储与图 | [`std.graph`](#std-graph) | 7 | 0 | 19 | 运行时尺寸拥有资源图（逻辑删除、回收与 ticket 复用） |
-| 迭代与算法 | [`std.iter`](#std-iter) | 5 | 2 | 19 | Copy 迭代、`LendingIterator` 与拥有型 `Iterator`/`Map`/`Filter`/`Drain` |
+| 迭代与算法 | [`std.iter`](#std-iter) | 6 | 2 | 20 | Copy 迭代、`LendingIterator` 与拥有型 `Iterator`/`Map`/`Filter`/`Drain` |
 | I/O、文件系统、网络与环境 | [`std.io`](#std-io) | 3 | 0 | 17 | 基础文件句柄与标准 I/O 错误类型 |
 | I/O、文件系统、网络与环境 | [`std.buffered_io`](#std-buffered_io) | 4 | 1 | 17 | 固定容量缓冲读写器（`BufReader` / `BufWriter`） |
 | I/O、文件系统、网络与环境 | [`std.fs`](#std-fs) | 2 | 0 | 13 | 文件读写、目录遍历、元数据与重命名 |
@@ -472,9 +472,10 @@ Copy 迭代、`LendingIterator` 与拥有型 `Iterator`/`Map`/`Filter`/`Drain`�
 
 - [`L102`](../../lib/std/iter.zil#L102) `pub struct SliceIter<@a, T: Copy> { values: [T]^a; index: i64; }`
 - [`L124`](../../lib/std/iter.zil#L124) `pub struct Drain<T> { items: Vec<T> }`
-- [`L156`](../../lib/std/iter.zil#L156) `pub struct Map<I: Iterator, O, F: FnMut(I.Item) -> O> { input: I; callback: F }`
-- [`L175`](../../lib/std/iter.zil#L175) `pub struct Filter<I: Iterator, F: FnMut(I.Item^) -> bool> { input: I; predicate: F }`
-- [`L200`](../../lib/std/iter.zil#L200) `pub struct Collected<T> { items: Vec<T> }`
+- [`L141`](../../lib/std/iter.zil#L141) `pub struct IntoIter<T> { inner: VecIntoIter<T> }`
+- [`L162`](../../lib/std/iter.zil#L162) `pub struct Map<I: Iterator, O, F: FnMut(I.Item) -> O> { input: I; callback: F }`
+- [`L181`](../../lib/std/iter.zil#L181) `pub struct Filter<I: Iterator, F: FnMut(I.Item^) -> bool> { input: I; predicate: F }`
+- [`L206`](../../lib/std/iter.zil#L206) `pub struct Collected<T> { items: Vec<T> }`
 
 **公开 Trait**
 
@@ -497,22 +498,24 @@ Copy 迭代、`LendingIterator` 与拥有型 `Iterator`/`Map`/`Filter`/`Drain`�
 - [`L85`](../../lib/std/iter.zil#L85) `pub fn next_copy<I: LendingIterator>(cursor: I~) -> Option<I.Item> where I.Item: Copy`
 - [`L107`](../../lib/std/iter.zil#L107) `pub fn slice_iter<@a, T: Copy>(values: [T]^a) -> SliceIter<@a, T>`
 - [`L126`](../../lib/std/iter.zil#L126) `pub fn drain<T>(items: Vec<T>) -> Drain<T>`
-- [`L139`](../../lib/std/iter.zil#L139) `pub fn into_iter<T>(items: Vec<T>) -> Drain<T>!void`
-- [`L158`](../../lib/std/iter.zil#L158) `pub fn map<I: Iterator, O, F: FnMut(I.Item) -> O>(input: I, callback: F) -> Map<I, O, F>`
-- [`L177`](../../lib/std/iter.zil#L177) `pub fn filter<I: Iterator, F: FnMut(I.Item^) -> bool>(input: I, predicate: F) -> Filter<I, F>`
-- [`L198`](../../lib/std/iter.zil#L198) `pub fn next<I: Iterator>(cursor: I~) -> Option<I.Item>`
-- [`L204`](../../lib/std/iter.zil#L204) `pub fn collect<I: Iterator>(input: I) -> Collected<I.Item>!void`
-- [`L223`](../../lib/std/iter.zil#L223) `pub fn for_each_owned<I: Iterator, F: FnMut(I.Item) -> void>(cursor: I~, callback: F~)`
-- [`L229`](../../lib/std/iter.zil#L229) `pub fn for_each_lent<I: LendingIterator, F: for<@a> FnMut(I.Item^a) -> void>(cursor: I~, callback: F~)`
-- [`L239`](../../lib/std/iter.zil#L239) `pub fn into_vec<T>(values: Collected<T>) -> Vec<T>`
-- [`L243`](../../lib/std/iter.zil#L243) `pub fn fold_owned<I: Iterator, A, F: FnMut(A, I.Item) -> A>(input: I, initial: A, callback: F~) -> A`
+- [`L143`](../../lib/std/iter.zil#L143) `pub fn into_iter<T>(items: Vec<T>) -> IntoIter<T>`
+- [`L147`](../../lib/std/iter.zil#L147) `pub fn into_iter_len<T>(cursor: IntoIter<T>^) -> i64`
+- [`L164`](../../lib/std/iter.zil#L164) `pub fn map<I: Iterator, O, F: FnMut(I.Item) -> O>(input: I, callback: F) -> Map<I, O, F>`
+- [`L183`](../../lib/std/iter.zil#L183) `pub fn filter<I: Iterator, F: FnMut(I.Item^) -> bool>(input: I, predicate: F) -> Filter<I, F>`
+- [`L204`](../../lib/std/iter.zil#L204) `pub fn next<I: Iterator>(cursor: I~) -> Option<I.Item>`
+- [`L210`](../../lib/std/iter.zil#L210) `pub fn collect<I: Iterator>(input: I) -> Collected<I.Item>!void`
+- [`L229`](../../lib/std/iter.zil#L229) `pub fn for_each_owned<I: Iterator, F: FnMut(I.Item) -> void>(cursor: I~, callback: F~)`
+- [`L235`](../../lib/std/iter.zil#L235) `pub fn for_each_lent<I: LendingIterator, F: for<@a> FnMut(I.Item^a) -> void>(cursor: I~, callback: F~)`
+- [`L245`](../../lib/std/iter.zil#L245) `pub fn into_vec<T>(values: Collected<T>) -> Vec<T>`
+- [`L249`](../../lib/std/iter.zil#L249) `pub fn fold_owned<I: Iterator, A, F: FnMut(A, I.Item) -> A>(input: I, initial: A, callback: F~) -> A`
 
 **Trait 实现**
 
 - [`L111`](../../lib/std/iter.zil#L111) `impl<@a, T: Copy> Iterator for SliceIter<@a, T>`
 - [`L130`](../../lib/std/iter.zil#L130) `impl<T> Iterator for Drain<T>`
-- [`L162`](../../lib/std/iter.zil#L162) `impl<I: Iterator, O, F: FnMut(I.Item) -> O> Iterator for Map<I, O, F>`
-- [`L181`](../../lib/std/iter.zil#L181) `impl<I: Iterator, F: FnMut(I.Item^) -> bool> Iterator for Filter<I, F>`
+- [`L151`](../../lib/std/iter.zil#L151) `impl<T> Iterator for IntoIter<T>`
+- [`L168`](../../lib/std/iter.zil#L168) `impl<I: Iterator, O, F: FnMut(I.Item) -> O> Iterator for Map<I, O, F>`
+- [`L187`](../../lib/std/iter.zil#L187) `impl<I: Iterator, F: FnMut(I.Item^) -> bool> Iterator for Filter<I, F>`
 
 ## I/O、文件系统、网络与环境（I/O, Filesystem, Network & System）
 

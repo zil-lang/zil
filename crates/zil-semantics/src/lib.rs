@@ -52,6 +52,7 @@ pub(crate) fn is_structural_mutation(op: zil_ir::body::IntrinsicOp) -> bool {
             | I::VecTryPush
             | I::VecPop
             | I::VecTruncate
+            | I::VecIntoIterNext
             | I::PoolPut
             | I::PoolRemove
             | I::ScopeArenaReset
@@ -134,7 +135,10 @@ pub(crate) fn ty_holds_mut_container_ref(
                 matches!(
                     tys.get(*pointee),
                     Some(TyKind::Opaque(
-                        OpaqueTy::Vec { .. } | OpaqueTy::Pool { .. } | OpaqueTy::ScopeArena { .. }
+                        OpaqueTy::Vec { .. }
+                            | OpaqueTy::VecIntoIter { .. }
+                            | OpaqueTy::Pool { .. }
+                            | OpaqueTy::ScopeArena { .. }
                     ))
                 ) || walk(tys, *pointee, seen)
             }

@@ -2445,6 +2445,9 @@ fn intrinsic_rule(op: zil_ir::body::IntrinsicOp) -> Result<(), &'static str> {
         | I::VecTruncate
         | I::VecBorrow { .. }
         | I::VecSlice { .. }
+        | I::VecIntoIter
+        | I::VecIntoIterNext
+        | I::VecIntoIterLen
         | I::ScopedCallback
         | I::YieldNow
         | I::TaskScopeNew

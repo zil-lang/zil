@@ -134,19 +134,25 @@ impl<T> Iterator for Drain<T> {
     }
 }
 
-// Prepare the reverse stack once, so its subsequent owning traversal retains
-// the source insertion order. Preparation failure drops all acquired owners.
-pub fn into_iter<T>(items: Vec<T>) -> Drain<T>!void {
-    var src = items
-    var reversed: Vec<T> = Vec.new()
-    if !reversed.reserve(src.len()) { return () }
-    while src.len() > 0 {
-        match src.pop() {
-            Option.Some(value) => { reversed.push(value) },
-            Option.None() => { return () }
-        }
+// O(1) owning forward cursor over a Vec<T>'s existing storage.
+// Creation takes ownership of the backing buffer with zero extra allocation and
+// zero element moves; dropping an unconsumed cursor drops the remaining suffix
+// [head..len) exactly once before freeing the buffer.
+pub struct IntoIter<T> { inner: VecIntoIter<T> }
+
+pub fn into_iter<T>(items: Vec<T>) -> IntoIter<T> {
+    return IntoIter::<T> { inner: items.into_iter() }
+}
+
+pub fn into_iter_len<T>(cursor: IntoIter<T>^) -> i64 {
+    return cursor.inner.len()
+}
+
+impl<T> Iterator for IntoIter<T> {
+    type Item = T;
+    fn next(self: Self~) -> Option<T> {
+        return self.inner.next()
     }
-    return Drain::<T> { items: reversed }
 }
 
 // Adapters are lazy, own their complete source and closure callback, and can

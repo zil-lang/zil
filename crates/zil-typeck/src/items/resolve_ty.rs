@@ -455,6 +455,19 @@ pub(super) fn resolve_type_full(
                     let elem = rec!(elem)?;
                     return Ok(types.intern(TyData::Opaque(OpaqueKind::Vec(elem))));
                 }
+                if name == "VecIntoIter"
+                    && lookup_item_in(modules, mod_by_path, from, path).is_none()
+                {
+                    let [ast::GenericArg::Type(elem)] = args.as_slice() else {
+                        return Err(diag::error(
+                            diag::TYPE_ARGUMENT,
+                            t.span,
+                            "`VecIntoIter<T>` takes one type argument",
+                        ));
+                    };
+                    let elem = rec!(elem)?;
+                    return Ok(types.intern(TyData::Opaque(OpaqueKind::VecIntoIter(elem))));
+                }
                 let is_builtin_box =
                     name == "Box" && lookup_item_in(modules, mod_by_path, from, path).is_none();
                 if is_builtin_box {
@@ -1126,6 +1139,7 @@ pub(super) fn collect_scope_ptr_regions_only(ty: Ty, types: &Types, out: &mut Ha
             | OpaqueKind::MutexGuard(e)
             | OpaqueKind::Pool(e)
             | OpaqueKind::Vec(e)
+            | OpaqueKind::VecIntoIter(e)
             | OpaqueKind::Cell(e)
             | OpaqueKind::AsyncTask { result: e, .. }
             | OpaqueKind::AsyncTaskReservation { result: e, .. },
