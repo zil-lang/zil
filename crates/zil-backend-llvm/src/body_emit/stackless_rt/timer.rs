@@ -11,12 +11,27 @@
 
 use std::fmt::Write as _;
 
-pub(super) fn emit_defs(out: &mut String, linkage: &str) {
+pub(super) fn emit_defs(out: &mut String, linkage: &str, no_heap: bool) {
+    let noheap_global = if no_heap {
+        "@__zil_noheap_timer_slots = internal global [16 x [64 x ptr]] zeroinitializer, align 8\n"
+    } else {
+        ""
+    };
+    let noheap_init = if no_heap {
+        "  %dp = getelementptr inbounds [16 x %__zil_timer_shard], ptr @__zil_timer_shards, i64 0, i64 %i, i32 1\n\
+  %cp = getelementptr inbounds [16 x %__zil_timer_shard], ptr @__zil_timer_shards, i64 0, i64 %i, i32 3\n\
+  %bs = getelementptr inbounds [16 x [64 x ptr]], ptr @__zil_noheap_timer_slots, i64 0, i64 %i, i64 0\n\
+  store ptr %bs, ptr %dp\n\
+  store i64 64, ptr %cp\n"
+    } else {
+        ""
+    };
     let _ = write!(
         out,
         "\n@__zil_timer_init_state = internal global i32 0\n\
 @__zil_timer_active = internal global i32 0\n\
 @__zil_timer_shards = internal global [16 x %__zil_timer_shard] zeroinitializer\n\
+{noheap_global}\
 define internal void @__zil_timer_ensure() {{\n\
 entry:\n\
   %s0 = load atomic i32, ptr @__zil_timer_init_state acquire, align 4\n\
@@ -33,6 +48,7 @@ loop:\n\
   %more = icmp slt i64 %i, 16\n\
   br i1 %more, label %body, label %init_done\n\
 body:\n\
+{noheap_init}\
   %ep = getelementptr inbounds [16 x %__zil_timer_shard], ptr @__zil_timer_shards, i64 0, i64 %i, i32 4\n\
   store atomic i64 9223372036854775807, ptr %ep release, align 8\n\
   %inext = add i64 %i, 1\n\
@@ -345,8 +361,13 @@ arm:\n\
   %cap = load i64, ptr %cp\n\
   %need_grow = icmp eq i64 %len, %cap\n\
   br i1 %need_grow, label %grow, label %insert\n\
-grow:\n\
-  %is0 = icmp eq i64 %cap, 0\n\
+grow:\n"
+    );
+    if no_heap {
+        out.push_str("  call void @abort()\n  unreachable\n");
+    } else {
+        out.push_str(
+            "  %is0 = icmp eq i64 %cap, 0\n\
   %c2 = shl i64 %cap, 1\n\
   %ncap = select i1 %is0, i64 32, i64 %c2\n\
   %bytes = shl i64 %ncap, 3\n\
@@ -360,8 +381,12 @@ fail_oom:\n\
 save_cap:\n\
   store ptr %new_d, ptr %dp\n\
   store i64 %ncap, ptr %cp\n\
-  br label %insert\n\
-insert:\n\
+  br label %insert\n",
+        );
+    }
+    let _ = write!(
+        out,
+        "insert:\n\
   %data = load ptr, ptr %dp\n\
   %w = call ptr @__zil_async_cur_waker()\n\
   %hi_p = getelementptr inbounds %__zil_wait_node, ptr %node, i32 0, i32 1\n\

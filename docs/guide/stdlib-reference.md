@@ -610,7 +610,7 @@ Copy 迭代、`LendingIterator` 与拥有型 `Iterator`/`Map`/`Filter`/`Drain`�
 - [`L5`](../../lib/std/buffered_io.zil#L5) `pub struct Reader { file: io.File; block: [u8; 64]; begin: i64; end: i64; eof: bool }`
 - [`L6`](../../lib/std/buffered_io.zil#L6) `pub struct Writer { file: io.File; block: [u8; 64]; used: i64 }`
 - [`L66`](../../lib/std/buffered_io.zil#L66) `pub struct Finished { file: io.File }`
-- [`L115`](../../lib/std/buffered_io.zil#L115) `pub struct MemoryBufReader<@m> { data: [u8]^m; pos: i64; max_chunk: i64 }`
+- [`L115`](../../lib/std/buffered_io.zil#L115) `pub struct MemoryBufReader<@m> { data: [u8]^m; pos: i64; filled_end: i64; max_chunk: i64 }`
 
 **公开 Trait**
 
@@ -631,17 +631,17 @@ Copy 迭代、`LendingIterator` 与拥有型 `Iterator`/`Map`/`Filter`/`Drain`�
 - [`L55`](../../lib/std/buffered_io.zil#L55) `pub fn write(value: Writer~, source: [u8]^) -> i64!io.Error`
 - [`L67`](../../lib/std/buffered_io.zil#L67) `pub fn into_file(value: Finished) -> io.File`
 - [`L68`](../../lib/std/buffered_io.zil#L68) `pub fn finish(value: Writer) -> Finished!Writer`
-- [`L121`](../../lib/std/buffered_io.zil#L121) `pub fn memory_reader<@m>(data: [u8]^m) -> MemoryBufReader<@m> with sync`
-- [`L125`](../../lib/std/buffered_io.zil#L125) `pub fn memory_reader_chunked<@m>(data: [u8]^m, max_chunk: i64) -> MemoryBufReader<@m> with sync`
-- [`L129`](../../lib/std/buffered_io.zil#L129) `pub fn memory_remaining<@m>(value: MemoryBufReader<@m>^) -> i64 with sync`
-- [`L162`](../../lib/std/buffered_io.zil#L162) `pub fn for_each_chunk<S: BufSource, F: for<@a> FnMut([u8]^a) -> bool>( source: S~, callback: F~, ) -> i64!io.Error`
-- [`L186`](../../lib/std/buffered_io.zil#L186) `pub fn read_until_byte<S: BufSource>( source: S~, delim: u8, byte_limit: i64, ) -> Vec<u8>!io.Error`
-- [`L257`](../../lib/std/buffered_io.zil#L257) `pub fn read_all<S: BufSource>(source: S~, byte_limit: i64) -> Vec<u8>!io.Error`
+- [`L122`](../../lib/std/buffered_io.zil#L122) `pub fn memory_reader<@m>(data: [u8]^m) -> MemoryBufReader<@m> with sync`
+- [`L126`](../../lib/std/buffered_io.zil#L126) `pub fn memory_reader_chunked<@m>(data: [u8]^m, max_chunk: i64) -> MemoryBufReader<@m> with sync`
+- [`L130`](../../lib/std/buffered_io.zil#L130) `pub fn memory_remaining<@m>(value: MemoryBufReader<@m>^) -> i64 with sync`
+- [`L170`](../../lib/std/buffered_io.zil#L170) `pub fn for_each_chunk<S: BufSource, F: for<@a> FnMut([u8]^a) -> bool>( source: S~, callback: F~, ) -> i64!io.Error`
+- [`L194`](../../lib/std/buffered_io.zil#L194) `pub fn read_until_byte<S: BufSource>( source: S~, delim: u8, byte_limit: i64, ) -> Vec<u8>!io.Error`
+- [`L265`](../../lib/std/buffered_io.zil#L265) `pub fn read_all<S: BufSource>(source: S~, byte_limit: i64) -> Vec<u8>!io.Error`
 
 **Trait 实现**
 
 - [`L82`](../../lib/std/buffered_io.zil#L82) `impl BufSource for Reader`
-- [`L133`](../../lib/std/buffered_io.zil#L133) `impl<@m> BufSource for MemoryBufReader<@m>`
+- [`L134`](../../lib/std/buffered_io.zil#L134) `impl<@m> BufSource for MemoryBufReader<@m>`
 
 <a id="std-fs"></a>
 ### `std.fs`

@@ -1414,11 +1414,12 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             // never auto-closed.
             let iter_is_owned = !matches!(self.types.data(iter_ty), TyData::Ref { .. });
             let loop_expr = if iter_is_owned {
-                if let Some((close_fn, type_args)) =
-                    self.items
-                        .resolve_std_iter_close(iter_ty, &self.decl.generics, self.types)
-                {
-                    Expr {
+                match self.items.resolve_std_iter_close_checked(
+                    iter_ty,
+                    &self.decl.generics,
+                    self.types,
+                ) {
+                    crate::items::TraitMatchOutcome::Matched((close_fn, type_args)) => Expr {
                         kind: ExprKind::ForClose {
                             iter_local: it_local,
                             iter_ty,
@@ -1429,9 +1430,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         },
                         ty: unit,
                         span,
-                    }
-                } else {
-                    Expr {
+                    },
+                    crate::items::TraitMatchOutcome::NotMatched => Expr {
                         kind: ExprKind::ForClose {
                             iter_local: it_local,
                             iter_ty,
@@ -1442,6 +1442,13 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         },
                         ty: unit,
                         span,
+                    },
+                    crate::items::TraitMatchOutcome::DepthExceeded => {
+                        self.diags.push(diag::limit(
+                            "trait resolution depth limit exceeded while resolving `std.iter.Close` for `for` loop iterator",
+                            span,
+                        ));
+                        loop_expr
                     }
                 }
             } else {

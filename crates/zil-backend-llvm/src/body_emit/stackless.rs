@@ -1667,12 +1667,20 @@ impl<'a> FnEmitter<'a> {
                 "  call void @__zil_async_task_release_group(ptr {t})"
             );
         }
+        let _ = writeln!(
+            self.out,
+            "  call void @__zil_async_task_drop_handle(ptr {t})"
+        );
         let _ = writeln!(self.out, "  br label %bb{}", target.0);
 
         let _ = writeln!(self.out, "__zil_tw_ca_{state_id}:");
         let _ = writeln!(
             self.out,
             "  call void @__zil_async_task_drop_result(ptr {t})"
+        );
+        let _ = writeln!(
+            self.out,
+            "  call void @__zil_async_task_drop_handle(ptr {t})"
         );
         self.emit_stackless_cancel_jump(cancel);
         Ok(())
@@ -1775,6 +1783,10 @@ impl<'a> FnEmitter<'a> {
                     "  call void @__zil_async_task_release_group(ptr {t})"
                 );
             }
+            let _ = writeln!(
+                self.out,
+                "  call void @__zil_async_task_drop_handle(ptr {t})"
+            );
             let _ = writeln!(self.out, "  br label %bb{}", target.0);
 
             let _ = writeln!(self.out, "__zil_tc_none_{state_id}:");
@@ -1785,6 +1797,10 @@ impl<'a> FnEmitter<'a> {
                     "  call void @__zil_async_task_release_group(ptr {t})"
                 );
             }
+            let _ = writeln!(
+                self.out,
+                "  call void @__zil_async_task_drop_handle(ptr {t})"
+            );
             let _ = writeln!(self.out, "  br label %bb{}", target.0);
         } else {
             let d_llvm = llvm_storage_ty(self.tys(), d_ty)?;
@@ -1825,6 +1841,10 @@ impl<'a> FnEmitter<'a> {
                     "  call void @__zil_async_task_release_group(ptr {t})"
                 );
             }
+            let _ = writeln!(
+                self.out,
+                "  call void @__zil_async_task_drop_handle(ptr {t})"
+            );
             let _ = writeln!(self.out, "  br label %bb{}", target.0);
 
             let _ = writeln!(self.out, "__zil_tc_none_{state_id}:");
@@ -1840,6 +1860,10 @@ impl<'a> FnEmitter<'a> {
                     "  call void @__zil_async_task_release_group(ptr {t})"
                 );
             }
+            let _ = writeln!(
+                self.out,
+                "  call void @__zil_async_task_drop_handle(ptr {t})"
+            );
             let _ = writeln!(self.out, "  br label %bb{}", target.0);
         }
         Ok(())

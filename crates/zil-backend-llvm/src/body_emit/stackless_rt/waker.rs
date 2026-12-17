@@ -9,10 +9,30 @@
 
 use std::fmt::Write as _;
 
-pub(super) fn emit_defs(out: &mut String, linkage: &str) {
-    let _ = write!(
-        out,
-        "\n@__zil_tls_cur_waker = internal thread_local global ptr null\n\
+pub(super) fn emit_defs(out: &mut String, linkage: &str, no_heap: bool) {
+    if no_heap {
+        let _ = write!(
+            out,
+            "\n@__zil_tls_cur_waker = internal thread_local global ptr null\n\
+define {linkage}ptr @__zil_async_frame_alloc(i64 %sz) {{\n\
+entry:\n\
+  call void @abort()\n\
+  unreachable\n\
+}}\n\
+define {linkage}void @__zil_async_frame_free(ptr %p, i64 %sz) {{\n\
+entry:\n\
+  ret void\n\
+}}\n\
+define internal ptr @__zil_async_cur_waker() {{\n\
+entry:\n\
+  %w = load ptr, ptr @__zil_tls_cur_waker\n\
+  ret ptr %w\n\
+}}\n"
+        );
+    } else {
+        let _ = write!(
+            out,
+            "\n@__zil_tls_cur_waker = internal thread_local global ptr null\n\
 @__zil_tls_fc_ptrs = internal thread_local global [32 x ptr] zeroinitializer\n\
 @__zil_tls_fc_caps = internal thread_local global [32 x i64] zeroinitializer\n\
 @__zil_tls_fc_len = internal thread_local global i32 0\n\
@@ -113,8 +133,12 @@ define internal ptr @__zil_async_cur_waker() {{\n\
 entry:\n\
   %w = load ptr, ptr @__zil_tls_cur_waker\n\
   ret ptr %w\n\
-}}\n\
-define internal void @__zil_async_waker_wake(ptr %w) {{\n\
+}}\n"
+        );
+    }
+    let _ = write!(
+        out,
+        "define internal void @__zil_async_waker_wake(ptr %w) {{\n\
 entry:\n\
   %is_null = icmp eq ptr %w, null\n\
   br i1 %is_null, label %done, label %cas_loop\n\

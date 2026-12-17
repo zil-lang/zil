@@ -315,6 +315,7 @@ pub fn build_body_source_native(
             object_cache: None,
             object_cache_max_bytes: None,
             emit_ir_file: true,
+            no_heap_async_storage: None,
         },
     )
     .map(|o| o.ir)

@@ -9,6 +9,24 @@ pub fn prepare_verified_body_units<'a>(
     entry_name: Option<&str>,
     target_triple: &str,
 ) -> Result<PreparedBodyUnits<'a>, BodyEmitError> {
+    prepare_verified_body_units_with_no_heap(
+        verified,
+        emit_c_main,
+        requested_units,
+        entry_name,
+        target_triple,
+        None,
+    )
+}
+
+pub fn prepare_verified_body_units_with_no_heap<'a>(
+    verified: &'a VerifiedModule,
+    emit_c_main: bool,
+    requested_units: usize,
+    entry_name: Option<&str>,
+    target_triple: &str,
+    no_heap: Option<zil_base::NoHeapAsyncStoragePlan>,
+) -> Result<PreparedBodyUnits<'a>, BodyEmitError> {
     let module = verified.module();
     let is_windows = target_triple.contains("windows");
     let fn_count = module.functions.len();
@@ -968,6 +986,7 @@ done:\n\
             is_windows,
             reach.uses_bounded_async,
             reach.uses_async_io,
+            no_heap,
         );
     }
     let _ = runtime_linkage;

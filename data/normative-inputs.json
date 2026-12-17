@@ -3,12 +3,12 @@
   "manifest": "spec/authority-manifest.json",
   "algorithm": "sha256 of sorted path + NUL + sha256 + LF entries",
   "tier_hashes": {
-    "language_spec": "5c0604f3b55df0a4ee867a382ac3139549bc2b6cf14696942fcce4d4a61a15c7",
+    "language_spec": "e2982deddef20a5829afb46e17b54adecf0b0175f357c46de50a02b4af7be49d",
     "compiler_contracts": "ea20bca9053d2e64e2bb4942cb3fd9b7da496c1d1ce37e1da41f51891bd20716",
     "validation_contracts": "854f3e77804d0dc997ab166dc6e904d55e9ba1a79320a93267c3492955e713d2"
   },
   "files": {
-    "_zil_design.md": "bacf82af86e8a072f5846d34980fb6b13042b7f1166aba8bfb77b71c3f527789",
+    "_zil_design.md": "9c8a03b32a7e613683ee47436f3d2a80e326c566ab7c76ada688e96a6d0a2adb",
     "docs/architecture/compiler.md": "dfa5785e17f2683841a60d95c669efc0995c330affef787f582997c1e4fe13de",
     "policy/dependencies.json": "6efd6b0e7a3480950b195fafc14794ef9286885acfeae756afde07d184962dc4",
     "spec/README.md": "a1606f379ff86e4b0c504029fdd1138da620cc62dc5d09d1f559b00da9d429b7",
@@ -26,7 +26,7 @@
     "spec/owned-dyn-storage.md": "e43fd0b703e4e38c61d92d887147f4c660b6c0150b621cf18af2a00ea5c0b379",
     "spec/reserved-module-trait-names.md": "0cb0533edf9d5a51473a1b4858e7b3545982c47506354d845e20e01b15923c05",
     "spec/returned-capture-provenance.md": "da77675193da4cf46f336bc12b20085f8be4cee91887604bb9cfbbeb723b8188",
-    "spec/scope.md": "a96a166595f5ba8a4ffd9e6d47b1955f591e9994de769ad7a9346b59bcb6a666",
+    "spec/scope.md": "d8e0815df1a348e150d609b44becd2cff03c7c9808841c5a3e0efcb4fe6d4d61",
     "spec/semantic-kernel.md": "9b38dc1fd22b8e7f19a43866df7eda0ca9604e570075b129ad371337477984af",
     "spec/semantic-scopes.md": "4e2ae7d2031ae5270f5ff69677d8a74cf84ddf1a008cff47486690fdfbd56448",
     "spec/shared-dyn-dispatch.md": "e4e20c9c33dd3382cf124196722c9bf123fab4be33ac256991aafcad00bb3ebd",
@@ -35,5 +35,5 @@
     "spec/trait-method-lending.md": "f77cbd22c95a6abc3d22b93aa9b94214941afda8cffbdd3a8dded7aba9e68e55",
     "validation/product-gates.json": "e9829d6efca138bfdb17152b252047929b72c64fa2e26186217dea1f00d33311"
   },
-  "normative_hash": "9c24e250e14d153c16040031cc20f8acfd48de28306d13ea4e82210ffa5d99ac"
+  "normative_hash": "b9e6ff657dc0596a71d617ef7de0723ba7e8c83fcb9d0cdcd6079717a55943f5"
 }

@@ -335,6 +335,22 @@ pub struct Items<'a> {
     pub consts: Vec<ConstDeclInfo<'a>>,
 }
 
+/// Tri-state outcome for trait impl matching so callers fail closed when
+/// recursive blanket/conditional impl evaluation exceeds the depth limit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TraitMatchOutcome<T> {
+    Matched(T),
+    NotMatched,
+    DepthExceeded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoundCheckOutcome {
+    Satisfied,
+    NotSatisfied,
+    DepthExceeded,
+}
+
 impl<'a> Items<'a> {
     pub fn adt(&self, adt: AdtRef) -> &AdtDecl {
         &self.adts[adt.0 as usize]
@@ -804,7 +820,10 @@ impl<'a> Items<'a> {
         self_ty: Ty,
         types: &mut Types,
     ) -> Option<Vec<Ty>> {
-        self.match_impl_depth(imp, self_ty, &[], types, 0)
+        match self.match_impl_depth(imp, self_ty, &[], types, 0) {
+            TraitMatchOutcome::Matched(v) => Some(v),
+            TraitMatchOutcome::NotMatched | TraitMatchOutcome::DepthExceeded => None,
+        }
     }
 
     /// Matches an inherent `impl<...> Target` block against a concrete `self_ty`.
@@ -816,7 +835,10 @@ impl<'a> Items<'a> {
         env_generics: &[GenericInfo],
         types: &mut Types,
     ) -> Option<Vec<Ty>> {
-        self.match_impl_depth(imp, self_ty, env_generics, types, 0)
+        match self.match_impl_depth(imp, self_ty, env_generics, types, 0) {
+            TraitMatchOutcome::Matched(v) => Some(v),
+            TraitMatchOutcome::NotMatched | TraitMatchOutcome::DepthExceeded => None,
+        }
     }
 
     /// Returns true iff `trait_ref` is the canonical `std.iter.Close` trait.
@@ -827,22 +849,22 @@ impl<'a> Items<'a> {
         tr.name == "std.iter.Close" && self.mod_by_path.get("std.iter").copied() == Some(tr.module)
     }
 
-    /// Resolves the canonical `std.iter.Close::close(self)` implementation for `self_ty`.
-    /// `for` auto-close uses ONLY `std.iter.Close` (never inherent `close(self)` methods or
-    /// unrelated traits) so direct `for`, generic `for`, and adapters (`Map`/`Filter`) obey one
-    /// uniform contract.
-    pub fn resolve_std_iter_close(
+    /// Resolves the canonical `std.iter.Close::close(self)` implementation for `self_ty`,
+    /// distinguishing `NotMatched` from `DepthExceeded` so callers fail closed on trait-solver
+    /// recursion overflow rather than silently omitting `close(self)`.
+    pub fn resolve_std_iter_close_checked(
         &self,
         self_ty: Ty,
         env_generics: &[GenericInfo],
         types: &mut Types,
-    ) -> Option<(FnRef, Vec<Ty>)> {
+    ) -> TraitMatchOutcome<(FnRef, Vec<Ty>)> {
         let norm = self.normalize_ty_in_env(self_ty, env_generics, types);
         let shallow = types.shallow(norm);
         if matches!(types.data(shallow), TyData::Ref { .. }) {
-            return None;
+            return TraitMatchOutcome::NotMatched;
         }
         let trait_impls = self.trait_impls.clone();
+        let mut saw_depth_exceeded = false;
         for imp in &trait_impls {
             if !self.is_std_iter_close_trait(imp.trait_ref) {
                 continue;
@@ -850,8 +872,13 @@ impl<'a> Items<'a> {
             let Some((_, fn_ref)) = imp.methods.iter().find(|(n, _)| n == "close") else {
                 continue;
             };
-            let Some(impl_args) = self.match_impl_in_env(imp, shallow, env_generics, types) else {
-                continue;
+            let impl_args = match self.match_impl_depth(imp, shallow, env_generics, types, 0) {
+                TraitMatchOutcome::Matched(args) => args,
+                TraitMatchOutcome::NotMatched => continue,
+                TraitMatchOutcome::DepthExceeded => {
+                    saw_depth_exceeded = true;
+                    continue;
+                }
             };
             let decl = self.func(*fn_ref);
             if decl.params.len() == 1
@@ -862,10 +889,14 @@ impl<'a> Items<'a> {
                 )
                 && matches!(types.data(types.shallow(decl.result)), TyData::Unit)
             {
-                return Some((*fn_ref, impl_args));
+                return TraitMatchOutcome::Matched((*fn_ref, impl_args));
             }
         }
-        None
+        if saw_depth_exceeded {
+            TraitMatchOutcome::DepthExceeded
+        } else {
+            TraitMatchOutcome::NotMatched
+        }
     }
 
     fn match_impl_depth(
@@ -875,15 +906,17 @@ impl<'a> Items<'a> {
         env_generics: &[GenericInfo],
         types: &mut Types,
         depth: u32,
-    ) -> Option<Vec<Ty>> {
+    ) -> TraitMatchOutcome<Vec<Ty>> {
         if depth > 64 {
-            return None;
+            return TraitMatchOutcome::DepthExceeded;
         }
         let mut bindings: Vec<Option<Ty>> = vec![None; imp.generics.len()];
         if !match_template(imp.target, self_ty, types, &mut bindings) {
-            return None;
+            return TraitMatchOutcome::NotMatched;
         }
-        let impl_args: Vec<Ty> = bindings.into_iter().collect::<Option<Vec<Ty>>>()?;
+        let Some(impl_args) = bindings.into_iter().collect::<Option<Vec<Ty>>>() else {
+            return TraitMatchOutcome::NotMatched;
+        };
         // Verify all generic parameter bounds on the impl block.
         for (g, &arg) in imp.generics.iter().zip(impl_args.iter()) {
             let arg_shallow = types.shallow(arg);
@@ -891,7 +924,7 @@ impl<'a> Items<'a> {
                 continue;
             }
             if g.copy && !self.is_copy_in_env(arg_shallow, env_generics, types) {
-                return None;
+                return TraitMatchOutcome::NotMatched;
             }
             for bound in &g.traits {
                 let inst_bound = TraitBound {
@@ -907,14 +940,16 @@ impl<'a> Items<'a> {
                         .map(|(n, t)| (n.clone(), types.subst(*t, &impl_args)))
                         .collect(),
                 };
-                if !self.satisfies_trait_bound_depth(
+                match self.satisfies_trait_bound_depth(
                     arg_shallow,
                     &inst_bound,
                     env_generics,
                     types,
                     depth + 1,
                 ) {
-                    return None;
+                    BoundCheckOutcome::Satisfied => {}
+                    BoundCheckOutcome::NotSatisfied => return TraitMatchOutcome::NotMatched,
+                    BoundCheckOutcome::DepthExceeded => return TraitMatchOutcome::DepthExceeded,
                 }
             }
         }
@@ -934,17 +969,19 @@ impl<'a> Items<'a> {
                     .map(|(n, t)| (n.clone(), types.subst(*t, &impl_args)))
                     .collect(),
             };
-            if !self.satisfies_trait_bound_depth(
+            match self.satisfies_trait_bound_depth(
                 inst_subj,
                 &inst_bound,
                 env_generics,
                 types,
                 depth + 1,
             ) {
-                return None;
+                BoundCheckOutcome::Satisfied => {}
+                BoundCheckOutcome::NotSatisfied => return TraitMatchOutcome::NotMatched,
+                BoundCheckOutcome::DepthExceeded => return TraitMatchOutcome::DepthExceeded,
             }
         }
-        Some(impl_args)
+        TraitMatchOutcome::Matched(impl_args)
     }
 
     /// Checks whether `self_ty` satisfies `bound` (including supertrait entailment,
@@ -956,7 +993,10 @@ impl<'a> Items<'a> {
         env_generics: &[GenericInfo],
         types: &mut Types,
     ) -> bool {
-        self.satisfies_trait_bound_depth(self_ty, bound, env_generics, types, 0)
+        matches!(
+            self.satisfies_trait_bound_depth(self_ty, bound, env_generics, types, 0),
+            BoundCheckOutcome::Satisfied
+        )
     }
 
     fn satisfies_trait_bound_depth(
@@ -966,14 +1006,14 @@ impl<'a> Items<'a> {
         env_generics: &[GenericInfo],
         types: &mut Types,
         depth: u32,
-    ) -> bool {
+    ) -> BoundCheckOutcome {
         if depth > 64 {
-            return false;
+            return BoundCheckOutcome::DepthExceeded;
         }
         let self_ty = self.normalize_ty_in_env(self_ty, env_generics, types);
         let self_ty = types.shallow(self_ty);
         if matches!(types.data(self_ty), TyData::Error) {
-            return true;
+            return BoundCheckOutcome::Satisfied;
         }
         let req_args: Vec<Ty> = bound
             .trait_args
@@ -1020,22 +1060,27 @@ impl<'a> Items<'a> {
                         }
                     });
                     if assoc_ok {
-                        return true;
+                        return BoundCheckOutcome::Satisfied;
                     }
                 }
             }
         }
 
         // 2. Check declared trait impls (concrete and blanket impls).
+        let mut saw_depth_exceeded = false;
         for imp in &self.trait_impls {
             if imp.trait_ref != bound.trait_ref {
                 continue;
             }
-            let Some(impl_args) =
-                self.match_impl_depth(imp, self_ty, env_generics, types, depth + 1)
-            else {
-                continue;
-            };
+            let impl_args =
+                match self.match_impl_depth(imp, self_ty, env_generics, types, depth + 1) {
+                    TraitMatchOutcome::Matched(args) => args,
+                    TraitMatchOutcome::NotMatched => continue,
+                    TraitMatchOutcome::DepthExceeded => {
+                        saw_depth_exceeded = true;
+                        continue;
+                    }
+                };
             let imp_targs: Vec<Ty> = imp
                 .trait_args
                 .iter()
@@ -1063,11 +1108,15 @@ impl<'a> Items<'a> {
                 }
             });
             if assoc_ok {
-                return true;
+                return BoundCheckOutcome::Satisfied;
             }
         }
 
-        false
+        if saw_depth_exceeded {
+            BoundCheckOutcome::DepthExceeded
+        } else {
+            BoundCheckOutcome::NotSatisfied
+        }
     }
 
     /// Validates that `dyn Trait<trait_args, assoc_bindings>` is object-safe:
@@ -1255,7 +1304,7 @@ impl<'a> Items<'a> {
                         continue;
                     }
                     if let Some((_, rhs)) = imp.assoc_types.iter().find(|(n, _)| *n == name)
-                        && let Some(impl_args) =
+                        && let TraitMatchOutcome::Matched(impl_args) =
                             self.match_impl_depth(imp, base, env_generics, types, 0)
                     {
                         let subst = types.subst(*rhs, &impl_args);

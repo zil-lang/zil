@@ -1,8 +1,8 @@
 //! Native build driver for `zil_check::VerifiedModule` using LLVM 23 clang at O0/O2.
 
 #[cfg(feature = "llvm-api")]
-use crate::body_emit::prepare_verified_body_units;
-use crate::body_emit::{BodyEmitError, emit_verified_body_units_with_entry_for_target};
+use crate::body_emit::prepare_verified_body_units_with_no_heap;
+use crate::body_emit::{BodyEmitError, emit_verified_body_units_with_no_heap_for_target};
 use crate::{NativeBackend, Optimization, WindowsLinkOptions};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -33,6 +33,9 @@ pub struct BodyBuildOptions {
     /// Whether `NativeBackend::LlvmApi` should write the diagnostic `<output>.ll`
     /// text dump to disk. Disabling it avoids multi-MB IR text I/O on cached builds.
     pub emit_ir_file: bool,
+    /// When `Some`, emits static BSS pools for the stackless async runtime so
+    /// `--no-heap` binaries perform zero runtime `calloc`/`realloc`/`free` calls.
+    pub no_heap_async_storage: Option<zil_base::NoHeapAsyncStoragePlan>,
 }
 
 #[derive(Clone, Debug)]
@@ -308,7 +311,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// sidecars. Bump whenever `body_emit`, `body_structured`, `zil-llvm-api` builder
 /// lowering, or machine object emission changes in a way that can alter output bytes.
 #[cfg_attr(not(feature = "llvm-api"), allow(dead_code))]
-pub const OBJECT_CACHE_CODEGEN_ABI: u32 = 23;
+pub const OBJECT_CACHE_CODEGEN_ABI: u32 = 24;
 
 #[cfg(feature = "llvm-api")]
 fn body_unit_cache_key(
@@ -316,6 +319,7 @@ fn body_unit_cache_key(
     obj_ext: &str,
     pipeline: &str,
     body_fp: zil_base::Fingerprint,
+    no_heap: Option<zil_base::NoHeapAsyncStoragePlan>,
 ) -> String {
     let mut h = zil_base::FingerprintBuilder::new();
     h.update(b"zil-obj-cache-v5-body\0");
@@ -331,6 +335,15 @@ fn body_unit_cache_key(
     h.update(b"\0");
     h.update(pipeline.as_bytes());
     h.update(b"\0cpu=generic|features=|reloc=pic|cm=default|verify=true\0");
+    if let Some(plan) = no_heap {
+        h.update(b"no_heap=1\0");
+        h.update(&plan.scope_slots.to_le_bytes());
+        h.update(&plan.task_slots.to_le_bytes());
+        h.update(&plan.task_slot_bytes.to_le_bytes());
+        h.update(&plan.group_slots.to_le_bytes());
+    } else {
+        h.update(b"no_heap=0\0");
+    }
     h.update(&body_fp.0);
     h.digest().to_hex()
 }
@@ -668,12 +681,13 @@ pub fn build_verified_body(
             {
                 let requested = options.codegen_units.max(1);
                 let emit_started = std::time::Instant::now();
-                let plan = prepare_verified_body_units(
+                let plan = prepare_verified_body_units_with_no_heap(
                     verified,
                     options.emit_c_main,
                     requested,
                     entry,
                     triple,
+                    options.no_heap_async_storage,
                 )?;
                 let actual_units = plan.actual_units();
                 let pre_emitted_irs: Option<Vec<String>> = if options.emit_ir_file {
@@ -756,7 +770,13 @@ pub fn build_verified_body(
                 let probe_unit = |idx: usize| -> ProbeResult {
                     let cache_info = cache_dir.map(|dir| {
                         let body_fp = plan.unit_body_fingerprint(idx);
-                        let key = body_unit_cache_key(triple, obj_ext, pipeline_id, body_fp);
+                        let key = body_unit_cache_key(
+                            triple,
+                            obj_ext,
+                            pipeline_id,
+                            body_fp,
+                            options.no_heap_async_storage,
+                        );
                         let cp = dir.join(format!("{key}.{obj_ext}"));
                         let mp = cache_meta_path(&cp);
                         (key, cp, mp)
@@ -1188,12 +1208,13 @@ pub fn build_verified_body(
         }
         NativeBackend::Clang => {
             let emit_started = std::time::Instant::now();
-            let ir = emit_verified_body_units_with_entry_for_target(
+            let ir = emit_verified_body_units_with_no_heap_for_target(
                 verified,
                 options.emit_c_main,
                 1,
                 entry,
                 triple,
+                options.no_heap_async_storage,
             )?
             .pop()
             .unwrap_or_default();

@@ -169,6 +169,29 @@ impl Kernel<'_> {
             .map_or(true, |t| self.tys.may_store_address(t.ty()))
     }
 
+    /// Returns true if `term` passes a closure argument (by value or reference),
+    /// unifying the gating used by both `external_store` and local `writable`
+    /// `addr_store_params` precision checks.
+    fn call_has_closure_arg(&self, term: &Terminator) -> bool {
+        let cx = self.body.cx(self.tys);
+        term.accesses().iter().any(|a| {
+            matches!(a.role, OperandRole::Arg(_))
+                && type_place(&a.place, &cx).ok().is_some_and(|t| {
+                    let inner = if let Some(zil_ir::body::TyKind::Ref { pointee, .. }) =
+                        self.tys.get(t.ty())
+                    {
+                        *pointee
+                    } else {
+                        t.ty()
+                    };
+                    matches!(
+                        self.tys.get(inner),
+                        Some(zil_ir::body::TyKind::Closure { .. })
+                    )
+                })
+        })
+    }
+
     /// Loans directly held by storage rooted at `root`.
     fn direct(&self, state: &State, root: PlaceRoot) -> BitSet {
         match root {
@@ -1460,22 +1483,7 @@ impl Kernel<'_> {
                 // (e.g. `for_each_chunk(source: MemoryBufReader<@m>~, cb~)`),
                 // preserving signature-level `EscapingLocalBorrow` checks for
                 // plain `&T` / `&mut T` arguments.
-                let has_closure_arg = accesses.iter().any(|a| {
-                    matches!(a.role, OperandRole::Arg(_))
-                        && type_place(&a.place, &cx).ok().is_some_and(|t| {
-                            let inner = if let Some(zil_ir::body::TyKind::Ref { pointee, .. }) =
-                                self.tys.get(t.ty())
-                            {
-                                *pointee
-                            } else {
-                                t.ty()
-                            };
-                            matches!(
-                                self.tys.get(inner),
-                                Some(zil_ir::body::TyKind::Closure { .. })
-                            )
-                        })
-                });
+                let has_closure_arg = self.call_has_closure_arg(term);
                 accesses.iter().any(|a| {
                     if !flows_value(a.role, a.access) || !self.place_may_store_address(&a.place) {
                         return false;
@@ -1716,30 +1724,16 @@ impl Kernel<'_> {
                         | zil_ir::body::Callee::Intrinsic(_) => None,
                     };
                     let cx = self.body.cx(self.tys);
-                    let accesses = term.accesses();
-                    let has_closure_arg = accesses.iter().any(|a| {
-                        matches!(a.role, OperandRole::Arg(_))
-                            && type_place(&a.place, &cx).ok().is_some_and(|t| {
-                                let inner =
-                                    if let Some(zil_ir::body::TyKind::Ref { pointee, .. }) =
-                                        self.tys.get(t.ty())
-                                    {
-                                        *pointee
-                                    } else {
-                                        t.ty()
-                                    };
-                                matches!(
-                                    self.tys.get(inner),
-                                    Some(zil_ir::body::TyKind::Closure { .. })
-                                )
-                            })
-                    });
+                    let has_closure_arg = self.call_has_closure_arg(term);
                     let mut writable = Vec::new();
                     for id in flows.loans.iter() {
                         let Some(loan) = self.loans.get(id) else {
                             continue;
                         };
-                        if loan.kind.writes() && loan.stores_addresses && loan.anchored {
+                        let loan_can_store_addr = (loan.kind.writes() && loan.stores_addresses)
+                            || type_place(&loan.place, &cx)
+                                .map_or(true, |t| self.tys.may_store_address(t.ty()));
+                        if loan_can_store_addr && loan.anchored {
                             let is_non_storing_closure =
                                 type_place(&loan.place, &cx).ok().is_some_and(|t| {
                                     matches!(

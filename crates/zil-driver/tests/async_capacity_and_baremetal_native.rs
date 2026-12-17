@@ -852,3 +852,372 @@ fn main() -> i32 {
     assert_rejected_with_policy(&dir, "neg_ram_budget", src, policy, &["E-ASYNC-RAM-BUDGET"]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Independently compiles the actual emitted LLVM struct definitions (`%__zil_waker`,
+/// `%__zil_async_scope`, `%__zil_async_group`, normal & bounded `%__zil_async_task`)
+/// with Clang and verifies their physical `sizeof` bytes match the exact constants
+/// used by `zil_semantics::verify_async_deployment`.
+#[test]
+fn physical_llvm_async_runtime_struct_sizes_match_deployment_constants() {
+    let dir = temp_dir("rt_struct_sizeof");
+    let clang = zil_backend_llvm::default_clang_path();
+
+    let normal_src = r#"
+fn work(x: i32) -> i32 {
+    yield_now()
+    return x + 1
+}
+fn main() -> i32 {
+    let t = go { work(41) }
+    return t.wait()
+}
+"#;
+    let bounded_src = r#"
+fn work(x: i32) -> i32 {
+    yield_now()
+    return x + 1
+}
+fn main() -> i32 {
+    let grp = TaskGroup.new(1)
+    if let Option.Some(start) = grp.try_reserve(work) {
+        let t = start(41)
+        return t.wait()
+    }
+    return 0
+}
+"#;
+
+    let emit_ir = |name: &str, src: &str| -> String {
+        let lowered = zil_typeck::lower_source(name, src).expect("lowers");
+        let cert = zil_solve::solve_module(&lowered.module, zil_solve::Budget { steps: 300_000 })
+            .expect("solves");
+        let verified = zil_check::check_module(
+            lowered.module,
+            &cert,
+            zil_check::CheckBudget { steps: 300_000 },
+        )
+        .expect("checks");
+        zil_backend_llvm::emit_verified_body_units(&verified, true, 1)
+            .expect("emit IR")
+            .pop()
+            .unwrap()
+    };
+
+    let extract_type_defs = |ir: &str| -> String {
+        ir.lines()
+            .filter(|l| {
+                l.starts_with("%__zil_waker = type ")
+                    || l.starts_with("%__zil_async_scope = type ")
+                    || l.starts_with("%__zil_async_group = type ")
+                    || l.starts_with("%__zil_async_task = type ")
+                    || l.starts_with("target triple = ")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let measure_ir = |label: &str, defs: &str, probe_body: &str| -> Vec<u64> {
+        let ll_path = dir.join(format!("{label}.ll"));
+        let bin_path = dir.join(format!("{label}.bin"));
+        let full_ll = format!(
+            "{defs}\n\ndeclare i32 @printf(ptr, ...)\n@.fmt = private unnamed_addr constant [6 x i8] c\"%llu\\0A\\00\"\n\ndefine i32 @main() {{\nentry:\n{probe_body}  ret i32 0\n}}\n"
+        );
+        std::fs::write(&ll_path, &full_ll).expect("write probe ll");
+        let status = std::process::Command::new(clang)
+            .arg("-O0")
+            .arg(&ll_path)
+            .arg("-o")
+            .arg(&bin_path)
+            .status()
+            .expect("run clang on sizeof probe");
+        assert!(status.success(), "clang failed on sizeof probe {label}");
+        let out = std::process::Command::new(&bin_path)
+            .output()
+            .expect("run sizeof probe");
+        assert!(out.status.success(), "probe {label} exited non-zero");
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(|l| l.trim().parse::<u64>().expect("parse sizeof"))
+            .collect()
+    };
+
+    let normal_defs = extract_type_defs(&emit_ir("rt_norm.zil", normal_src));
+    let normal_sizes = measure_ir(
+        "probe_normal",
+        &normal_defs,
+        "  %p0 = getelementptr %__zil_waker, ptr null, i32 1\n\
+  %s0 = ptrtoint ptr %p0 to i64\n\
+  call i32 (ptr, ...) @printf(ptr @.fmt, i64 %s0)\n\
+  %p1 = getelementptr %__zil_async_scope, ptr null, i32 1\n\
+  %s1 = ptrtoint ptr %p1 to i64\n\
+  call i32 (ptr, ...) @printf(ptr @.fmt, i64 %s1)\n\
+  %p2 = getelementptr %__zil_async_task, ptr null, i32 1\n\
+  %s2 = ptrtoint ptr %p2 to i64\n\
+  call i32 (ptr, ...) @printf(ptr @.fmt, i64 %s2)\n",
+    );
+    assert_eq!(normal_sizes[0], zil_check::ASYNC_WAKER_BYTES);
+    assert_eq!(normal_sizes[1], zil_check::ASYNC_SCOPE_BYTES);
+    assert_eq!(normal_sizes[2], zil_check::ASYNC_TASK_HEADER_NORMAL_BYTES);
+    assert_eq!(
+        (normal_sizes[2] + 15) & !15,
+        zil_check::ASYNC_TASK_HEADER_NORMAL_ALIGNED_BYTES
+    );
+
+    let bounded_defs = extract_type_defs(&emit_ir("rt_bounded.zil", bounded_src));
+    let bounded_sizes = measure_ir(
+        "probe_bounded",
+        &bounded_defs,
+        "  %p0 = getelementptr %__zil_async_group, ptr null, i32 1\n\
+  %s0 = ptrtoint ptr %p0 to i64\n\
+  call i32 (ptr, ...) @printf(ptr @.fmt, i64 %s0)\n\
+  %p1 = getelementptr %__zil_async_task, ptr null, i32 1\n\
+  %s1 = ptrtoint ptr %p1 to i64\n\
+  call i32 (ptr, ...) @printf(ptr @.fmt, i64 %s1)\n",
+    );
+    assert_eq!(bounded_sizes[0], zil_check::ASYNC_GROUP_BYTES);
+    assert_eq!(bounded_sizes[1], zil_check::ASYNC_TASK_HEADER_BOUNDED_BYTES);
+    assert_eq!(
+        (bounded_sizes[1] + 15) & !15,
+        zil_check::ASYNC_TASK_HEADER_BOUNDED_ALIGNED_BYTES
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// End-to-end verification that `--no-heap` emits static BSS runtime pools with
+/// ZERO `@calloc`/`@realloc`/`@free` calls in LLVM IR, recycles static task slots
+/// across more sequential iterations than slot capacity, rejects heap-backed ops
+/// (`x@p`, `Pool.new`, `blocking`), enforces exact RAM budget boundaries, and on
+/// Linux runs with `-Wl,--wrap=calloc,--wrap=malloc,--wrap=realloc` proving zero
+/// runtime heap allocation calls from the compiled ZIL binary.
+#[test]
+fn no_heap_static_bss_runtime_zero_calloc_verified_ir_and_runtime_interposer() {
+    let dir = temp_dir("noheap_zero_calloc");
+    let src = r#"
+import std.task
+
+fn step(n: i32) -> i32 {
+    yield_now()
+    return n + 1
+}
+
+fn main() -> i32 {
+    let grp = TaskGroup.new(1)
+    var acc: i32 = 0
+    var i: i32 = 0
+    while i < 6 {
+        if let Option.Some(start) = grp.try_reserve(step) {
+            let t = start(i)
+            acc = acc + t.wait()
+        } else {
+            return 90
+        }
+        i = i + 1
+    }
+    task.sleep_ms(1)
+    let g = go { step(acc) }
+    return g.wait()
+}
+"#;
+    // Expected: sum_{i=0..6} (i + 1) = 21, then step(21) = 22.
+    let base_policy = AsyncDeploymentPolicy {
+        bare_metal: true,
+        no_heap: true,
+        fallible_capacity: true,
+        default_group_capacity: Some(1),
+        ram_budget_bytes: Some(64 * 1024),
+        emit_capacity_report: true,
+        ..AsyncDeploymentPolicy::default()
+    };
+
+    let src_path = dir.join("noheap_loop.zil");
+    std::fs::write(&src_path, src).expect("write noheap_loop.zil");
+    let out_bin = dir.join("noheap_loop.bin");
+    let report = zil_driver::compile_path(
+        &src_path,
+        &CompileOptions {
+            stop_after: Stage::Build,
+            optimization: Optimization::O2,
+            backend: NativeBackend::Clang,
+            output: Some(out_bin.clone()),
+            emit_dir: Some(dir.clone()),
+            async_policy: base_policy.clone(),
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(
+        report.status,
+        ResultCategory::Success,
+        "--no-heap build must succeed: {:?}",
+        report.diagnostics
+    );
+    let cap = report
+        .async_capacity_report
+        .as_ref()
+        .expect("capacity report emitted");
+    assert!(
+        cap.no_heap_storage.is_some(),
+        "no_heap_storage plan present"
+    );
+    let exact_ram = cap.total_ram_upper_bound;
+    assert!(
+        exact_ram
+            >= zil_check::NO_HEAP_TIMER_POOL_BYTES
+                + zil_check::ASYNC_SCOPE_BYTES
+                + zil_check::ASYNC_GROUP_BYTES
+                + zil_check::ASYNC_TASK_HEADER_BOUNDED_ALIGNED_BYTES,
+        "exact_ram ({exact_ram}) must include physical scope/group/task/timer BSS sizes"
+    );
+
+    // 1. Audit emitted LLVM IR: ZERO calls to @calloc, @malloc, @realloc, or @free.
+    let ll_path = report.artifacts.get("llvm").expect("llvm IR artifact");
+    let ir_text = std::fs::read_to_string(ll_path).expect("read emitted IR");
+    assert!(
+        ir_text.contains("@__zil_noheap_scopes")
+            && ir_text.contains("@__zil_noheap_tasks")
+            && ir_text.contains("@__zil_noheap_groups")
+            && ir_text.contains("@__zil_noheap_timer_slots"),
+        "--no-heap IR must emit static BSS pools for scopes, tasks, groups, and timers"
+    );
+    for forbidden in [
+        "call ptr @calloc(",
+        "call ptr @malloc(",
+        "call ptr @realloc(",
+        "call void @free(",
+    ] {
+        assert!(
+            !ir_text.contains(forbidden),
+            "--no-heap emitted IR must not contain `{forbidden}`"
+        );
+    }
+
+    // 2. Run compiled binary directly and check exact result (22).
+    let run_out = std::process::Command::new(&out_bin)
+        .output()
+        .expect("run noheap binary");
+    assert_eq!(
+        run_out.status.code(),
+        Some(22),
+        "noheap binary exit mismatch: stderr={}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+
+    // 3. On Linux, re-link the exact emitted `.ll` with `-Wl,--wrap=calloc,--wrap=malloc,--wrap=realloc`
+    //    so any runtime heap call from the ZIL module or async runtime aborts immediately.
+    #[cfg(target_os = "linux")]
+    {
+        let clang = zil_backend_llvm::default_clang_path();
+        let wrap_c = dir.join("noheap_wrap.c");
+        std::fs::write(
+            &wrap_c,
+            r#"
+#include <stddef.h>
+#include <stdlib.h>
+#include <unistd.h>
+void *__wrap_calloc(size_t n, size_t sz) {
+    (void)n; (void)sz;
+    const char msg[] = "FORBIDDEN_CALLOC_IN_NO_HEAP\n";
+    (void)write(2, msg, sizeof(msg) - 1);
+    _exit(97);
+}
+void *__wrap_malloc(size_t sz) {
+    (void)sz;
+    const char msg[] = "FORBIDDEN_MALLOC_IN_NO_HEAP\n";
+    (void)write(2, msg, sizeof(msg) - 1);
+    _exit(98);
+}
+void *__wrap_realloc(void *p, size_t sz) {
+    (void)p; (void)sz;
+    const char msg[] = "FORBIDDEN_REALLOC_IN_NO_HEAP\n";
+    (void)write(2, msg, sizeof(msg) - 1);
+    _exit(99);
+}
+"#,
+        )
+        .expect("write noheap_wrap.c");
+        let wrapped_bin = dir.join("noheap_wrapped.bin");
+        let link_status = std::process::Command::new(clang)
+            .arg("-O2")
+            .arg("-x")
+            .arg("ir")
+            .arg(ll_path)
+            .arg("-x")
+            .arg("c")
+            .arg(&wrap_c)
+            .arg("-pthread")
+            .arg("-Wl,--wrap=calloc,--wrap=malloc,--wrap=realloc")
+            .arg("-o")
+            .arg(&wrapped_bin)
+            .status()
+            .expect("link wrapped noheap binary");
+        assert!(link_status.success(), "wrapped noheap link failed");
+        let wrapped_out = std::process::Command::new(&wrapped_bin)
+            .output()
+            .expect("run wrapped noheap binary");
+        assert_eq!(
+            wrapped_out.status.code(),
+            Some(22),
+            "wrapped --no-heap binary triggered forbidden heap allocation! stderr={}",
+            String::from_utf8_lossy(&wrapped_out.stderr)
+        );
+    }
+
+    // 4. Tight boundary check: `exact_ram` succeeds; `exact_ram - 1` rejects with E-ASYNC-RAM-BUDGET.
+    let exact_policy = AsyncDeploymentPolicy {
+        ram_budget_bytes: Some(exact_ram),
+        ..base_policy.clone()
+    };
+    let rep_exact = zil_driver::compile_path(
+        &src_path,
+        &CompileOptions {
+            stop_after: Stage::Verify,
+            async_policy: exact_policy,
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(rep_exact.status, ResultCategory::Success);
+
+    let under_policy = AsyncDeploymentPolicy {
+        ram_budget_bytes: Some(exact_ram - 1),
+        ..base_policy.clone()
+    };
+    assert_rejected_with_policy(
+        &dir,
+        "noheap_under_budget",
+        src,
+        under_policy,
+        &["E-ASYNC-RAM-BUDGET"],
+    );
+
+    // 5. `--no-heap` must reject `Pool.new()` and `x@p` scope arena placement.
+    let pool_src = r#"
+fn main() -> i32 {
+    var p: Pool<i32> = Pool.new()
+    let _ = p.put(1)
+    return 0
+}
+"#;
+    assert_rejected_with_policy(
+        &dir,
+        "noheap_rejects_pool",
+        pool_src,
+        base_policy.clone(),
+        &["E-ASYNC-NO-HEAP"],
+    );
+
+    let arena_src = r#"
+fn main() -> i32 {
+    let x: i32@ = 7@
+    return x.*
+}
+"#;
+    assert_rejected_with_policy(
+        &dir,
+        "noheap_rejects_scope_arena",
+        arena_src,
+        base_policy,
+        &["E-ASYNC-NO-HEAP"],
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

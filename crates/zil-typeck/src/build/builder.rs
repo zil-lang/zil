@@ -315,20 +315,31 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
         self.push(InstructionKind::StorageDead(lane_local), span);
     }
 
-    pub(super) fn resolve_for_close_plan(&mut self, ty: Ty) -> Option<ForClosePlan> {
+    pub(super) fn resolve_for_close_plan(&mut self, ty: Ty, span: Span) -> Option<ForClosePlan> {
         let closed_ty = self.closed(ty);
         // `spec/async.md §8`: `for` auto-closes an owned iterator if and only if its
         // concrete type implements canonical `std.iter.Close` (including conditional
         // adapter impls such as `impl<...> Close for Map<I, O, F> where I: Close`).
-        let (close_fn, args) =
-            self.mono
-                .items
-                .resolve_std_iter_close(closed_ty, &[], self.mono.types)?;
-        Some(ForClosePlan {
-            close_fn,
-            args,
-            scope_addrs: Vec::new(),
-        })
+        match self
+            .mono
+            .items
+            .resolve_std_iter_close_checked(closed_ty, &[], self.mono.types)
+        {
+            crate::items::TraitMatchOutcome::Matched((close_fn, args)) => Some(ForClosePlan {
+                close_fn,
+                args,
+                scope_addrs: Vec::new(),
+            }),
+            crate::items::TraitMatchOutcome::NotMatched => None,
+            crate::items::TraitMatchOutcome::DepthExceeded => {
+                self.mono.diags.push(diag::limit(
+                    "trait resolution depth limit exceeded while resolving `std.iter.Close` for monomorphized `for` loop iterator",
+                    span,
+                ));
+                self.failed = true;
+                None
+            }
+        }
     }
 
     pub(super) fn emit_for_close(

@@ -831,6 +831,7 @@ void free(void *p) {
                     object_cache: None,
                     object_cache_max_bytes: None,
                     emit_ir_file: true,
+                    no_heap_async_storage: None,
                 },
             )
             .unwrap_or_else(|e| panic!("Win64 OOM build ({label}) failed: {}", e.message));

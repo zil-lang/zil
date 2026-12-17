@@ -22,10 +22,76 @@ pub(super) fn emit_decls(out: &mut String) {
     out.push_str("declare void @__zil_async_task_release_group(ptr)\n");
 }
 
-pub(super) fn emit_defs(out: &mut String, linkage: &str) {
-    let _ = write!(
-        out,
-        "\ndefine {linkage}ptr @__zil_async_group_new(i64 %cap) {{\n\
+pub(super) fn emit_defs(
+    out: &mut String,
+    linkage: &str,
+    no_heap: Option<zil_base::NoHeapAsyncStoragePlan>,
+) {
+    if let Some(plan) = no_heap {
+        let g_slots = plan.group_slots.max(1);
+        let _ = write!(
+            out,
+            "\n@__zil_noheap_groups = internal global [{g_slots} x %__zil_async_group] zeroinitializer, align 8\n\
+@__zil_noheap_group_used = internal global [{g_slots} x i32] zeroinitializer, align 4\n\
+define {linkage}ptr @__zil_async_group_new(i64 %cap) {{\n\
+entry:\n\
+  %is_pos = icmp sgt i64 %cap, 0\n\
+  %eff = select i1 %is_pos, i64 %cap, i64 0\n\
+  br label %scan\n\
+scan:\n\
+  %idx = phi i64 [ 0, %entry ], [ %idx1, %next ]\n\
+  %more = icmp ult i64 %idx, {g_slots}\n\
+  br i1 %more, label %try_slot, label %fail\n\
+try_slot:\n\
+  %up = getelementptr inbounds [{g_slots} x i32], ptr @__zil_noheap_group_used, i64 0, i64 %idx\n\
+  %cas = cmpxchg ptr %up, i32 0, i32 1 acq_rel acquire\n\
+  %won = extractvalue {{ i32, i1 }} %cas, 1\n\
+  br i1 %won, label %ok, label %next\n\
+next:\n\
+  %idx1 = add i64 %idx, 1\n\
+  br label %scan\n\
+fail:\n\
+  call void @abort()\n\
+  unreachable\n\
+ok:\n\
+  %g = getelementptr inbounds [{g_slots} x %__zil_async_group], ptr @__zil_noheap_groups, i64 0, i64 %idx\n\
+  %cap_p = getelementptr inbounds %__zil_async_group, ptr %g, i32 0, i32 0\n\
+  %av_p = getelementptr inbounds %__zil_async_group, ptr %g, i32 0, i32 1\n\
+  %rs_p = getelementptr inbounds %__zil_async_group, ptr %g, i32 0, i32 2\n\
+  %ac_p = getelementptr inbounds %__zil_async_group, ptr %g, i32 0, i32 3\n\
+  %pd_p = getelementptr inbounds %__zil_async_group, ptr %g, i32 0, i32 4\n\
+  store i64 %eff, ptr %cap_p\n\
+  store atomic i64 %eff, ptr %av_p release, align 8\n\
+  store i64 0, ptr %rs_p\n\
+  store i64 0, ptr %ac_p\n\
+  store i64 0, ptr %pd_p\n\
+  ret ptr %g\n\
+}}\n\
+define {linkage}void @__zil_async_group_drop(ptr %g) {{\n\
+entry:\n\
+  %is_null = icmp eq ptr %g, null\n\
+  br i1 %is_null, label %done, label %do_free\n\
+do_free:\n\
+  %base_i = ptrtoint ptr @__zil_noheap_groups to i64\n\
+  %g_i = ptrtoint ptr %g to i64\n\
+  %diff = sub i64 %g_i, %base_i\n\
+  %sz_p = getelementptr %__zil_async_group, ptr null, i32 1\n\
+  %sz = ptrtoint ptr %sz_p to i64\n\
+  %idx = udiv i64 %diff, %sz\n\
+  %ok = icmp ult i64 %idx, {g_slots}\n\
+  br i1 %ok, label %rel, label %done\n\
+rel:\n\
+  %up = getelementptr inbounds [{g_slots} x i32], ptr @__zil_noheap_group_used, i64 0, i64 %idx\n\
+  store atomic i32 0, ptr %up release, align 4\n\
+  br label %done\n\
+done:\n\
+  ret void\n\
+}}\n"
+        );
+    } else {
+        let _ = write!(
+            out,
+            "\ndefine {linkage}ptr @__zil_async_group_new(i64 %cap) {{\n\
 entry:\n\
   %is_pos = icmp sgt i64 %cap, 0\n\
   %eff = select i1 %is_pos, i64 %cap, i64 0\n\
@@ -53,8 +119,12 @@ do_free:\n\
   br label %done\n\
 done:\n\
   ret void\n\
-}}\n\
-define {linkage}i64 @__zil_async_group_capacity(ptr %g) {{\n\
+}}\n"
+        );
+    }
+    let _ = write!(
+        out,
+        "define {linkage}i64 @__zil_async_group_capacity(ptr %g) {{\n\
 entry:\n\
   %is_null = icmp eq ptr %g, null\n\
   br i1 %is_null, label %zero, label %load_cap\n\

@@ -69,23 +69,27 @@ pub(super) fn emit_stackless_async_runtime_decls(
     }
 }
 
-/// Emits all LLVM 23 IR definitions for the wake-driven M:N host executor.
+/// Emits all LLVM 23 IR definitions for the wake-driven M:N host executor
+/// (or static BSS pools when `no_heap` is `Some(...)`).
 pub(super) fn emit_stackless_async_runtime_defs(
     out: &mut String,
     linkage: &str,
     is_windows: bool,
     uses_bounded_async: bool,
     uses_async_io: bool,
+    no_heap: Option<zil_base::NoHeapAsyncStoragePlan>,
 ) {
     os::emit_defs(out, is_windows);
-    waker::emit_defs(out, linkage);
+    waker::emit_defs(out, linkage, no_heap.is_some());
     park::emit_defs(out, linkage, uses_async_io);
-    timer::emit_defs(out, linkage);
+    timer::emit_defs(out, linkage, no_heap.is_some());
     pool::emit_defs(out, is_windows, uses_async_io);
-    task::emit_defs(out, linkage, uses_bounded_async);
-    blocking::emit_defs(out, linkage, is_windows);
+    task::emit_defs(out, linkage, uses_bounded_async, no_heap);
+    if no_heap.is_none() {
+        blocking::emit_defs(out, linkage, is_windows);
+    }
     if uses_bounded_async {
-        group::emit_defs(out, linkage);
+        group::emit_defs(out, linkage, no_heap);
     }
     if uses_async_io {
         io_reactor::emit_defs(out, linkage, is_windows);
