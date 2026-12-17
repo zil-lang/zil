@@ -1537,3 +1537,96 @@ pub fn pull_one<S: Source>(s: S~) -> i64 {
         "expected GainedSuspendCondition for only_commit, got: {breaks:?}"
     );
 }
+
+/// Verifies that `MemoryBufReader.consume(n)` strictly clamps to the active
+/// `fill()` window (never advancing before `fill()` and never skipping past the
+/// exposed chunk boundary), matching `Reader` and `NetBufReader`; and verifies
+/// that `addr_store_params` catches short borrows stored via `Cell.set` inside
+/// a helper taking a closure argument.
+#[test]
+fn memory_buf_reader_consume_clamps_to_active_fill_window_and_cell_addr_store_rejects_escape() {
+    let dir = temp_dir("buf_window_and_cell_store");
+
+    let pos_src = r#"
+import std.io
+import std.buffered_io
+
+fn check_window() -> i32!io.Error {
+    let data: [u8; 10] = [10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8, 18u8, 19u8]
+    var r = buffered_io.memory_reader_chunked(data[..]^, 4)
+
+    // 1. `consume(99)` BEFORE any `fill()` must be a no-op (active window is empty).
+    r.consume(99)
+    if buffered_io.memory_remaining(r^) != 10 { return 1 }
+
+    // 2. First `fill()` exposes [0..4]; `consume(99)` must advance by at most 4 (not 10!).
+    let c1 = r.fill()!
+    if c1.len() != 4 || c1[0] != 10u8 || c1[3] != 13u8 { return 2 }
+    r.consume(99)
+    if buffered_io.memory_remaining(r^) != 6 { return 3 }
+
+    // 3. Second `fill()` exposes [4..8]; partial `consume(2)` leaves [6..8] in the active window.
+    let c2 = r.fill()!
+    if c2.len() != 4 || c2[0] != 14u8 || c2[3] != 17u8 { return 4 }
+    r.consume(2)
+    if buffered_io.memory_remaining(r^) != 4 { return 5 }
+
+    // 4. Calling `fill()` again before draining the active window returns the remaining 2 bytes [6..8].
+    let c2_rem = r.fill()!
+    if c2_rem.len() != 2 || c2_rem[0] != 16u8 || c2_rem[1] != 17u8 { return 6 }
+    r.consume(99)
+    if buffered_io.memory_remaining(r^) != 2 { return 7 }
+
+    // 5. Final `fill()` exposes [8..10]; `consume(2)` reaches EOF.
+    let c3 = r.fill()!
+    if c3.len() != 2 || c3[0] != 18u8 || c3[1] != 19u8 { return 8 }
+    r.consume(2)
+    if buffered_io.memory_remaining(r^) != 0 { return 9 }
+    let eof = r.fill()!
+    if eof.len() != 0 { return 10 }
+    return 0
+}
+
+fn main() -> i32 {
+    match check_window() {
+        .ok(code) => { return code },
+        .err(_) => { return 99 },
+    }
+}
+"#;
+    run_dual_native(&dir, "mem_buf_window", pos_src, 0);
+
+    // Negative: helper taking a `Cell<i64^a>^` AND a closure argument stores a short
+    // local borrow via `Cell.set` inside a `go`/`select` or directly; borrow checker
+    // must still detect `addr_store_params` on the cell argument and reject escape!
+    let neg_cell_store = r#"
+fn stash_with_cb<@a, F: Fn() -> i64>(slot: Cell<i64^a>^, val: i64^a, cb: F~) -> i64 {
+    let r = cb()
+    slot.set(val)
+    return r
+}
+
+fn bad() -> i64 {
+    let base: i64 = 1
+    let cell: Cell<i64^> = Cell.new(base^)
+    if true {
+        let short_lived: i64 = 99
+        var cb = () => 7
+        let _ = stash_with_cb(cell^, short_lived^, cb~)
+    }
+    return cell.get().*
+}
+
+fn main() -> i32 {
+    return i32(bad())
+}
+"#;
+    expect_safe_reject(
+        &dir,
+        "cell_set_addr_store_with_closure_arg_rejected",
+        neg_cell_store,
+        &["escape", "borrow", "loan", "conflict", "E-SAFETY"],
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

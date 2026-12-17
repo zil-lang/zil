@@ -17,7 +17,13 @@ pub mod protocol;
 mod state;
 mod transfer;
 
-pub use async_deployment::{AsyncDeploymentViolation, verify_async_deployment};
+pub use async_deployment::{
+    ASYNC_GROUP_BYTES, ASYNC_SCOPE_BYTES, ASYNC_TASK_HEADER_BOUNDED_ALIGNED_BYTES,
+    ASYNC_TASK_HEADER_BOUNDED_BYTES, ASYNC_TASK_HEADER_NORMAL_ALIGNED_BYTES,
+    ASYNC_TASK_HEADER_NORMAL_BYTES, ASYNC_WAKER_BYTES, AsyncDeploymentViolation,
+    HOST_SCOPE_SLAB_HEADER_BYTES, HOST_SCOPE_SLAB_MIN_BYTES, NO_HEAP_TIMER_POOL_BYTES,
+    verify_async_deployment,
+};
 pub use async_verify::{
     compute_stackless_suspend_summary, dyn_slot_suspends, is_stackless_suspend_intrinsic,
     resolve_dyn_id, ty_contains_sync_only, verify_stackless_async_contracts,
@@ -1108,6 +1114,57 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
                                     PlaceRoot::Local(_) => {}
                                 }
                             }
+                            let mark_closure_addr_store = |closure: &zil_ir::body::Place,
+                                                           addr_store_param: &mut u64,
+                                                           addr_store_cap: &mut u64|
+                             -> u64 {
+                                let cx = body.cx(&module.tys);
+                                let closure_def =
+                                    zil_ir::body::type_place(closure, &cx).ok().and_then(|t| {
+                                        let ty = t.ty();
+                                        if let zil_ir::body::TyKind::Closure { def, .. } =
+                                            module.tys.kind(ty)
+                                        {
+                                            Some(*def)
+                                        } else if let zil_ir::body::TyKind::Ref {
+                                            pointee: inner,
+                                            ..
+                                        } = module.tys.kind(ty)
+                                        {
+                                            if let zil_ir::body::TyKind::Closure { def, .. } =
+                                                module.tys.kind(*inner)
+                                            {
+                                                Some(*def)
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    });
+                                let csum = closure_def.and_then(|def| {
+                                    module
+                                        .functions
+                                        .iter()
+                                        .position(|f| f.body.closure == Some(def))
+                                        .and_then(|idx| summaries.get(idx))
+                                });
+                                let cas = csum.map_or(u64::MAX, |s| s.addr_store_captures);
+                                if cas != 0 {
+                                    match closure.root {
+                                        PlaceRoot::Local(rl) if rl.index() < deps.len() => {
+                                            *addr_store_param |= deps[rl.index()];
+                                            *addr_store_cap |= cap_deps[rl.index()];
+                                        }
+                                        PlaceRoot::Capture(ci) => {
+                                            *addr_store_cap |=
+                                                if ci < 64 { 1u64 << ci } else { u64::MAX };
+                                        }
+                                        PlaceRoot::Local(_) => {}
+                                    }
+                                }
+                                csum.map_or(u64::MAX, |s| s.addr_store_params)
+                            };
                             match callee {
                                 Callee::Direct(g) => {
                                     let gas = summaries
@@ -1124,53 +1181,11 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
                                     }
                                 }
                                 Callee::Closure { closure, .. } => {
-                                    let cx = body.cx(&module.tys);
-                                    let closure_def =
-                                        zil_ir::body::type_place(closure, &cx).ok().and_then(|t| {
-                                            let ty = t.ty();
-                                            if let zil_ir::body::TyKind::Closure { def, .. } =
-                                                module.tys.kind(ty)
-                                            {
-                                                Some(*def)
-                                            } else if let zil_ir::body::TyKind::Ref {
-                                                pointee: inner,
-                                                ..
-                                            } = module.tys.kind(ty)
-                                            {
-                                                if let zil_ir::body::TyKind::Closure {
-                                                    def, ..
-                                                } = module.tys.kind(*inner)
-                                                {
-                                                    Some(*def)
-                                                } else {
-                                                    None
-                                                }
-                                            } else {
-                                                None
-                                            }
-                                        });
-                                    let csum = closure_def.and_then(|def| {
-                                        module
-                                            .functions
-                                            .iter()
-                                            .position(|f| f.body.closure == Some(def))
-                                            .and_then(|idx| summaries.get(idx))
-                                    });
-                                    let cas = csum.map_or(u64::MAX, |s| s.addr_store_captures);
-                                    if cas != 0 {
-                                        match closure.root {
-                                            PlaceRoot::Local(rl) if rl.index() < deps.len() => {
-                                                addr_store_param |= deps[rl.index()];
-                                                addr_store_cap |= cap_deps[rl.index()];
-                                            }
-                                            PlaceRoot::Capture(ci) => {
-                                                addr_store_cap |=
-                                                    if ci < 64 { 1u64 << ci } else { u64::MAX };
-                                            }
-                                            PlaceRoot::Local(_) => {}
-                                        }
-                                    }
-                                    let pas = csum.map_or(u64::MAX, |s| s.addr_store_params);
+                                    let pas = mark_closure_addr_store(
+                                        closure,
+                                        &mut addr_store_param,
+                                        &mut addr_store_cap,
+                                    );
                                     for (ai, arg) in args.iter().enumerate() {
                                         if ai >= 64 || (pas & (1u64 << ai)) != 0 {
                                             mark_op(
@@ -1181,10 +1196,55 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
                                         }
                                     }
                                 }
+                                Callee::Intrinsic(IntrinsicOp::GoSpawn) => {
+                                    if let Some(Operand::Copy(p) | Operand::Move(p)) = args.get(1) {
+                                        let _ = mark_closure_addr_store(
+                                            p,
+                                            &mut addr_store_param,
+                                            &mut addr_store_cap,
+                                        );
+                                    }
+                                }
+                                Callee::Intrinsic(IntrinsicOp::TaskReserveStart) => {
+                                    if let Some(Operand::Copy(p) | Operand::Move(p)) = args.get(2) {
+                                        let _ = mark_closure_addr_store(
+                                            p,
+                                            &mut addr_store_param,
+                                            &mut addr_store_cap,
+                                        );
+                                    }
+                                }
+                                Callee::Intrinsic(IntrinsicOp::AsyncBlocking) => {
+                                    if let Some(Operand::Copy(p) | Operand::Move(p)) = args.first()
+                                    {
+                                        let _ = mark_closure_addr_store(
+                                            p,
+                                            &mut addr_store_param,
+                                            &mut addr_store_cap,
+                                        );
+                                    }
+                                }
+                                Callee::Intrinsic(
+                                    IntrinsicOp::SelectRace | IntrinsicOp::TryJoin,
+                                ) => {
+                                    for a in args {
+                                        if let Operand::Copy(p) | Operand::Move(p) = a {
+                                            let _ = mark_closure_addr_store(
+                                                p,
+                                                &mut addr_store_param,
+                                                &mut addr_store_cap,
+                                            );
+                                        }
+                                    }
+                                }
                                 Callee::Intrinsic(
                                     IntrinsicOp::VecPush
                                     | IntrinsicOp::VecTryPush
-                                    | IntrinsicOp::PoolPut,
+                                    | IntrinsicOp::PoolPut
+                                    | IntrinsicOp::CellSet
+                                    | IntrinsicOp::CellReplace
+                                    | IntrinsicOp::ScopePlace { .. }
+                                    | IntrinsicOp::ScopeTryPlace { .. },
                                 ) => {
                                     let elem_holds_addr = match args.get(1) {
                                         Some(Operand::Copy(p) | Operand::Move(p)) => {

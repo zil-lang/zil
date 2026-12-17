@@ -383,12 +383,13 @@ fn apply_async_deployment_check(
     verified: &VerifiedModule,
     options: &CompileOptions,
     report: &mut CompileReport,
-) -> bool {
+) -> Result<Option<zil_base::NoHeapAsyncStoragePlan>, ()> {
     if !options.async_policy.is_active() {
-        return true;
+        return Ok(None);
     }
     match check_async_deployment(verified.module(), &options.async_policy) {
         Ok(cap_report) => {
+            let no_heap_storage = cap_report.no_heap_storage;
             if options.async_policy.emit_capacity_report {
                 if let Some(dir) = options.emit_dir.as_deref()
                     && fs::create_dir_all(dir).is_ok()
@@ -402,7 +403,7 @@ fn apply_async_deployment_check(
                 }
                 report.async_capacity_report = Some(cap_report);
             }
-            true
+            Ok(no_heap_storage)
         }
         Err(violation) => {
             report.phase = Phase::Verify;
@@ -413,7 +414,7 @@ fn apply_async_deployment_check(
                 None,
                 violation.message,
             ));
-            false
+            Err(())
         }
     }
 }
@@ -1685,10 +1686,12 @@ impl CompilationSession {
         observer(&verify_ev);
         report.query_events.push(verify_ev);
 
-        if !apply_async_deployment_check(&verified, options, &mut report) {
+        let Ok(no_heap_async_storage) =
+            apply_async_deployment_check(&verified, options, &mut report)
+        else {
             report.seconds = start.elapsed().as_secs_f64();
             return report;
-        }
+        };
 
         if options.stop_after <= Stage::Lower {
             report.phase = Phase::Verify;
@@ -1733,6 +1736,7 @@ impl CompilationSession {
                 object_cache: options.object_cache.clone(),
                 object_cache_max_bytes: options.object_cache_max_bytes,
                 emit_ir_file: options.emit_dir.is_some() || options.object_cache.is_none(),
+                no_heap_async_storage,
             },
         ) {
             Ok(built) => {
@@ -2077,10 +2081,12 @@ pub fn compile_project(project: &ProjectSources, options: &CompileOptions) -> Co
         Ok(verified) => {
             report.verification_runs = 1;
             report.phase = Phase::Verify;
-            if !apply_async_deployment_check(&verified, options, &mut report) {
+            let Ok(no_heap_async_storage) =
+                apply_async_deployment_check(&verified, options, &mut report)
+            else {
                 report.seconds = start.elapsed().as_secs_f64();
                 return report;
-            }
+            };
             if options.stop_after >= Stage::Build {
                 let out_path = options.output.clone().unwrap_or_else(|| {
                     PathBuf::from(if options.target.triple.contains("windows") {
@@ -2106,6 +2112,7 @@ pub fn compile_project(project: &ProjectSources, options: &CompileOptions) -> Co
                         object_cache: options.object_cache.clone(),
                         object_cache_max_bytes: options.object_cache_max_bytes,
                         emit_ir_file: options.emit_dir.is_some() || options.object_cache.is_none(),
+                        no_heap_async_storage,
                     },
                 ) {
                     Ok(built) => {

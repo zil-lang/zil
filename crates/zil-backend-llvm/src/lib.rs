@@ -15,7 +15,9 @@ pub use body_build::{
 };
 pub use body_emit::{
     BodyEmitError, PreparedBodyUnits, emit_verified_body, emit_verified_body_for_target,
-    emit_verified_body_units, emit_verified_body_units_for_target, prepare_verified_body_units,
+    emit_verified_body_units, emit_verified_body_units_for_target,
+    emit_verified_body_units_with_no_heap_for_target, prepare_verified_body_units,
+    prepare_verified_body_units_with_no_heap,
 };
 pub use body_structured::{StructuredBuildError, build_structured_module, preflight_structured_ir};
 pub use zil_llvm_api::FunctionMerging;

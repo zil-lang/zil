@@ -25,7 +25,7 @@ mod stackless_rt;
 mod stackless_try_join;
 mod tbaa;
 
-pub use runtime::prepare_verified_body_units;
+pub use runtime::{prepare_verified_body_units, prepare_verified_body_units_with_no_heap};
 use stackless::*;
 use tbaa::*;
 
@@ -152,12 +152,31 @@ pub fn emit_verified_body_units_with_entry_for_target(
     entry_name: Option<&str>,
     target_triple: &str,
 ) -> Result<Vec<String>, BodyEmitError> {
-    let plan = prepare_verified_body_units(
+    emit_verified_body_units_with_no_heap_for_target(
         verified,
         emit_c_main,
         requested_units,
         entry_name,
         target_triple,
+        None,
+    )
+}
+
+pub fn emit_verified_body_units_with_no_heap_for_target(
+    verified: &VerifiedModule,
+    emit_c_main: bool,
+    requested_units: usize,
+    entry_name: Option<&str>,
+    target_triple: &str,
+    no_heap: Option<zil_base::NoHeapAsyncStoragePlan>,
+) -> Result<Vec<String>, BodyEmitError> {
+    let plan = runtime::prepare_verified_body_units_with_no_heap(
+        verified,
+        emit_c_main,
+        requested_units,
+        entry_name,
+        target_triple,
+        no_heap,
     )?;
     plan.emit_all_units_ir()
 }

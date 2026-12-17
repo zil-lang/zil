@@ -1156,6 +1156,11 @@ impl TyTable {
             TyKind::BoxDyn { context, .. } => {
                 context.is_some_and(|c| self.may_store_address_in(c, visiting))
             }
+            TyKind::Opaque(
+                OpaqueTy::Cell { inner: t }
+                | OpaqueTy::Mutex { payload: t }
+                | OpaqueTy::MutexGuard { payload: t, .. },
+            ) => self.holds_address(*t) || self.may_store_address_in(*t, visiting),
             TyKind::Opaque(o) => match opaque_contents(o) {
                 Some(parts) => parts
                     .iter()

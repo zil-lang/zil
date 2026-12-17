@@ -45,7 +45,7 @@ const BASELINE_MAX_RECORDS: usize = 16_384;
 /// Explicit typeck/lowering semantic cache ABI version. Bump whenever typeck,
 /// lowering, or semantic-candidate representation changes even if `WIRE_VERSION`
 /// stays unchanged.
-pub const SEMANTIC_CACHE_ABI_VERSION: u32 = 10;
+pub const SEMANTIC_CACHE_ABI_VERSION: u32 = 11;
 
 /// Canonical fingerprint of the complete source module graph, compiler/ABI
 /// identity, target, and limits.
@@ -469,5 +469,126 @@ mod tests {
             decode_incremental_baseline(&tampered).is_none(),
             "tampered baseline must fail SHA-256 verification"
         );
+    }
+
+    #[test]
+    fn on_disk_cross_abi_semantic_cache_and_baseline_invalidate_and_rebuild() {
+        use crate::{CompilationSession, CompileOptions, QueryDisposition, Stage};
+        use zil_base::{Phase, ResultCategory};
+
+        let dir = std::env::temp_dir().join(format!(
+            "zil-sem-cross-abi-{}-{}",
+            std::process::id(),
+            SEM_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let cache_dir = dir.join("sem-cache");
+        fs::create_dir_all(&cache_dir).expect("create cache dir");
+        let src_path = dir.join("main.zil");
+        let src = "fn main() -> i32 {\n    return 7\n}\n";
+        fs::write(&src_path, src).expect("write main.zil");
+
+        let opts = CompileOptions {
+            stop_after: Stage::Verify,
+            semantic_cache: Some(cache_dir.clone()),
+            ..CompileOptions::default()
+        };
+
+        // 1. Cold build under current ABI populates `.zsem` and `.zbase` on disk.
+        let mut s1 = CompilationSession::new();
+        let r1 = s1.compile_path(&src_path, &opts);
+        assert_eq!(r1.status, ResultCategory::Success);
+        assert!(
+            !r1.query_events
+                .iter()
+                .any(|e| e.phase == Phase::Types && e.disposition == QueryDisposition::Reused),
+            "cold build must execute Typeck"
+        );
+
+        let zsem_files: Vec<PathBuf> = fs::read_dir(&cache_dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("zsem"))
+            .collect();
+        let zbase_files: Vec<PathBuf> = fs::read_dir(&cache_dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("zbase"))
+            .collect();
+        assert_eq!(zsem_files.len(), 1, "expected 1 .zsem file on disk");
+        assert_eq!(zbase_files.len(), 1, "expected 1 .zbase file on disk");
+
+        // 2. Warm build from a fresh session hits current-ABI `.zsem` on disk.
+        let mut s2 = CompilationSession::new();
+        let r2 = s2.compile_path(&src_path, &opts);
+        assert_eq!(r2.status, ResultCategory::Success);
+        assert!(
+            r2.query_events
+                .iter()
+                .any(|e| e.phase == Phase::Types && e.disposition == QueryDisposition::Reused),
+            "fresh session with matching ABI must reuse on-disk .zsem"
+        );
+
+        // 3. Simulate an old-ABI cache directory on disk:
+        //    - Move the valid `.zsem` payload under the `SEMANTIC_CACHE_ABI_VERSION - 1` key.
+        //    - Rewrite the `.zbase` header ABI field (bytes 4..8) to `SEMANTIC_CACHE_ABI_VERSION - 1`.
+        let old_abi = SEMANTIC_CACHE_ABI_VERSION - 1;
+        let zsem_bytes = fs::read(&zsem_files[0]).expect("read current .zsem");
+        let mut zbase_bytes = fs::read(&zbase_files[0]).expect("read current .zbase");
+        assert_eq!(&zbase_bytes[0..4], BASELINE_MAGIC);
+        zbase_bytes[4..8].copy_from_slice(&old_abi.to_le_bytes());
+        assert!(
+            decode_incremental_baseline(&zbase_bytes).is_none(),
+            "old-ABI .zbase header must be rejected by decoder"
+        );
+
+        // Replace on-disk files with old-ABI `.zsem` (keyed by old ABI) and old-ABI `.zbase`.
+        fs::remove_file(&zsem_files[0]).expect("remove current .zsem");
+        let old_zsem_key = program_semantic_key_with_abi(
+            &[("main", Fingerprint::of(src.as_bytes()))],
+            &opts.target,
+            &opts.limits,
+            old_abi,
+            env!("CARGO_PKG_VERSION"),
+            WIRE_VERSION,
+        );
+        fs::write(sem_snapshot_path(&cache_dir, old_zsem_key), &zsem_bytes)
+            .expect("write old-ABI .zsem");
+        fs::write(&zbase_files[0], &zbase_bytes).expect("write old-ABI .zbase");
+
+        // 4. Fresh session MUST ignore both old-ABI `.zsem` and old-ABI `.zbase`, execute
+        //    Typeck freshly (no `Types::Reused` event), and rebuild valid current-ABI cache entries.
+        let mut s3 = CompilationSession::new();
+        let r3 = s3.compile_path(&src_path, &opts);
+        assert_eq!(r3.status, ResultCategory::Success);
+        assert!(
+            !r3.query_events
+                .iter()
+                .any(|e| e.phase == Phase::Types && e.disposition == QueryDisposition::Reused),
+            "old-ABI on-disk cache must NOT be reused: {:?}",
+            r3.query_events
+        );
+        assert!(
+            zsem_files[0].exists(),
+            "fresh build must recreate current-ABI .zsem on disk"
+        );
+        let rebuilt_zbase = fs::read(&zbase_files[0]).expect("read rebuilt .zbase");
+        assert!(
+            decode_incremental_baseline(&rebuilt_zbase).is_some(),
+            "fresh build must overwrite stale old-ABI .zbase with valid current-ABI baseline"
+        );
+
+        // 5. Subsequent fresh session hits the freshly rebuilt current-ABI `.zsem`.
+        let mut s4 = CompilationSession::new();
+        let r4 = s4.compile_path(&src_path, &opts);
+        assert_eq!(r4.status, ResultCategory::Success);
+        assert!(
+            r4.query_events
+                .iter()
+                .any(|e| e.phase == Phase::Types && e.disposition == QueryDisposition::Reused),
+            "rebuilt current-ABI cache must be reused by subsequent session"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

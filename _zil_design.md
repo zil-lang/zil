@@ -427,7 +427,7 @@ ZIL 的全部源语言类型统一归属以下四类形式（完整定义与安�
   - **无栈非染色异步**：函数不写 `async`/`.await`，编译器按函数体与跨包有效签名自动推导“可能挂起”属性；普通不挂起函数使用直接 ABI（零异步开销），可能挂起函数使用可恢复双 ABI 与编译期定长稳定帧，自动固定且不在宿主路径产生隐式堆装箱。
   - **禁止挂起边界**：`sync { ... }` 与 `with sync` 显式禁止挂起；`Drop`、`Linear.abandon`、`defer`、`blocking(...)` 回调与 `extern "C"` 外部函数及回调均不得挂起；`SyncOnly` 值不得跨挂起点存活。
   - **结构化任务与等待**：`go expr` 与 `go@s expr` 启动归属于词法任务域的任务 `Task<@s, T>`（支持 `t.wait()`、`t.cancel() -> T?`、`t.is_ready()`）；退出任务域前自动取消并等待所有未完成子任务静止。`select { ... }` 对多路就绪事件竞速并取消未中标分支。
-  - **协作取消、`for` 自动 `close` 与标准库原语**：取消是协作式的，只在取消点（`yield_now()`、等待/阻塞点）生效；清理与返回值交付期间屏蔽取消。`for` 循环离开任何控制流路径时对定义了 `close(self)` 的迭代器自动调用 `close`（异步源可据此挂起并完成静止）。标准库 [`lib/std/task.zil`](lib/std/task.zil) 提供零隐式堆的 `Signal`、`Limit`/`Permit<@l>`、`Chan<T>`、`TaskSet<@s, T>`、`task.Mutex<T>`、`sleep*`/`timeout*`、`try_join` 等原语。
+  - **协作取消、`for` 自动 `close` 与标准库原语**：取消是协作式的，只在取消点（`yield_now()`、等待/阻塞点）生效；清理与返回值交付期间屏蔽取消。`for` 循环离开任何控制流路径时对实现了 `std.iter.Close` 的消费迭代器自动调用 `close(self)`（异步源可据此挂起并完成静止）。标准库 [`lib/std/task.zil`](lib/std/task.zil) 提供零隐式堆的 `Signal`、`Limit`/`Permit<@l>`、`Chan<T>`、`TaskSet<@s, T>`、`task.Mutex<T>`、`sleep*`/`timeout*`、`try_join` 等原语。
 - **设备与 C FFI**：CPU release/acquire 不替代 DMA 映射与设备屏障。`extern "C"` 调用、裸指针解引用/偏移与回调绑定必须位于 `unsafe` 块内（裸指针规则见 [`spec/syntax.md`](spec/syntax.md) 与 [`spec/scope.md`](spec/scope.md) §10），不得跨界 unwind、`longjmp` 或挂起。`T^&`、`T~&`、`c_void^&`、`c_void~&`、`T^&?`（空指针 niche）、`c_handle`（`c_null()`）、`c_wstr`（静态 UTF-16 NUL 终结只读指针）、`extern "C" fn(...) -> T` 与标量类型按目标 C ABI 传递。`unsafe c_with_callback(register, close, f~, body)` 在稳定栈槽上运行同步外部回调循环，关闭确保 no-future 后释放独占借用，无隐式堆分配。
 
 ---

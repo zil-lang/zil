@@ -115,15 +115,16 @@ impl BufSource for Reader {
 pub struct MemoryBufReader<@m> {
     data: [u8]^m;
     pos: i64;
+    filled_end: i64;
     max_chunk: i64
 }
 
 pub fn memory_reader<@m>(data: [u8]^m) -> MemoryBufReader<@m> with sync {
-    return MemoryBufReader::<@m> { data: data, pos: 0, max_chunk: 0 }
+    return MemoryBufReader::<@m> { data: data, pos: 0, filled_end: 0, max_chunk: 0 }
 }
 
 pub fn memory_reader_chunked<@m>(data: [u8]^m, max_chunk: i64) -> MemoryBufReader<@m> with sync {
-    return MemoryBufReader::<@m> { data: data, pos: 0, max_chunk: max_chunk }
+    return MemoryBufReader::<@m> { data: data, pos: 0, filled_end: 0, max_chunk: max_chunk }
 }
 
 pub fn memory_remaining<@m>(value: MemoryBufReader<@m>^) -> i64 with sync {
@@ -134,13 +135,17 @@ impl<@m> BufSource for MemoryBufReader<@m> {
     fn fill<@a>(self: Self~a) -> [u8]^a!io.Error {
         let total = self.data.len()
         if self.pos >= total {
+            self.filled_end = total
             return self.data[total..total]^
         }
-        var end = total
-        if self.max_chunk > 0 && self.max_chunk < end - self.pos {
-            end = self.pos + self.max_chunk
+        if self.pos == self.filled_end {
+            var end = total
+            if self.max_chunk > 0 && self.max_chunk < end - self.pos {
+                end = self.pos + self.max_chunk
+            }
+            self.filled_end = end
         }
-        return self.data[self.pos..end]^
+        return self.data[self.pos..self.filled_end]^
     }
 
     fn consume(self: Self~, n: i64) with sync {
@@ -148,7 +153,10 @@ impl<@m> BufSource for MemoryBufReader<@m> {
         if step < 0 {
             step = 0
         }
-        let avail = self.data.len() - self.pos
+        var avail = self.filled_end - self.pos
+        if avail < 0 {
+            avail = 0
+        }
         if step > avail {
             step = avail
         }

@@ -8,7 +8,9 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use zil_base::{AsyncCapacityReport, AsyncDeploymentPolicy, AsyncEntryLayout};
+use zil_base::{
+    AsyncCapacityReport, AsyncDeploymentPolicy, AsyncEntryLayout, NoHeapAsyncStoragePlan,
+};
 use zil_ir::body::{
     AdtKind, Callee, ClosureId, ConstValue, FnId, InstructionKind, IntrinsicOp, Local, Module,
     OpaqueTy, Operand, Rvalue, ScopeAddr, Terminator, TyId, TyKind, TyTable,
@@ -24,7 +26,26 @@ pub struct AsyncDeploymentViolation {
     pub message: String,
 }
 
-const TASK_HEADER_BYTES: u64 = 128;
+/// Physical `sizeof(%__zil_async_task)` without bounded-group fields (`runtime.rs`).
+pub const ASYNC_TASK_HEADER_NORMAL_BYTES: u64 = 136;
+/// 16-byte aligned `%__zil_async_task` prefix offset (`intrinsics_async.rs`).
+pub const ASYNC_TASK_HEADER_NORMAL_ALIGNED_BYTES: u64 = 144;
+/// Physical `sizeof(%__zil_async_task)` with bounded-group fields (`runtime.rs`).
+pub const ASYNC_TASK_HEADER_BOUNDED_BYTES: u64 = 152;
+/// 16-byte aligned bounded `%__zil_async_task` prefix offset (`intrinsics_async.rs`).
+pub const ASYNC_TASK_HEADER_BOUNDED_ALIGNED_BYTES: u64 = 160;
+/// Physical `sizeof(%__zil_async_scope)` (`runtime.rs`).
+pub const ASYNC_SCOPE_BYTES: u64 = 72;
+/// Physical `sizeof(%__zil_async_group)` (`runtime.rs`).
+pub const ASYNC_GROUP_BYTES: u64 = 40;
+/// Physical `sizeof(%__zil_waker)` allocated on stack by `@__zil_async_block_on`.
+pub const ASYNC_WAKER_BYTES: u64 = 40;
+/// Host-mode `@__zil_async_scope_alloc` initial bump-slab minimum (`task.rs`).
+pub const HOST_SCOPE_SLAB_MIN_BYTES: u64 = 4096;
+/// Host-mode bump-slab chunk header (`{ ptr next, i64 _pad }`, `task.rs`).
+pub const HOST_SCOPE_SLAB_HEADER_BYTES: u64 = 16;
+/// Static BSS timer pool backing under `--no-heap` (`16 shards * 64 ptr slots`).
+pub const NO_HEAP_TIMER_POOL_BYTES: u64 = 16 * 64 * 8;
 const DIRECT_FRAME_OVERHEAD_BYTES: u64 = 16;
 const BASE_SYNC_STACK_RESERVE_BYTES: u64 = 1024;
 const LOOP_WIDEN_LIMIT: u32 = 32;
@@ -291,6 +312,13 @@ fn is_general_heap_op(op: IntrinsicOp) -> bool {
             | IntrinsicOp::VecTryPush
             | IntrinsicOp::BoxDynCreate
             | IntrinsicOp::MutexCreate
+            | IntrinsicOp::ScopeArenaNew { .. }
+            | IntrinsicOp::ScopePlace { .. }
+            | IntrinsicOp::ScopeTryPlace { .. }
+            | IntrinsicOp::PoolNew
+            | IntrinsicOp::PoolPut
+            | IntrinsicOp::AsyncIoWait
+            | IntrinsicOp::AsyncIoClose
     )
 }
 
@@ -727,17 +755,38 @@ pub fn verify_async_deployment(
     let (roots, reachable, edges) = compute_reachable(module, &closure_to_fn);
     let n = module.functions.len();
 
-    // 1. Check bare_metal & no_heap violations across all reachable functions (`§10.3`).
+    // 1. Check bare_metal & no_heap violations across all reachable functions (`§10.3`)
+    //    and collect exact runtime storage metadata (`uses_bounded_async`, `uses_timer`,
+    //    scope/group counts, and every reachable spawn site's `(cl_ty, res_ty, c_fn_id)`).
     let mut unverified_chains: Vec<String> = Vec::new();
     let mut static_group_slots_total: u64 = 0;
+    let mut uses_bounded_async = false;
+    let mut uses_timer = false;
+    let mut has_any_go_spawn = false;
+    let mut own_scope_new = vec![0u64; n];
+    let mut own_group_new = vec![0u64; n];
+    let mut spawn_sites: Vec<(TyId, TyId, FnId)> = Vec::new();
 
     for (fi, func) in module.functions.iter().enumerate() {
         if !reachable[fi] {
             continue;
         }
         let fid = FnId::from_index(fi);
+        for decl in &func.body.locals {
+            if matches!(
+                module.tys.get(decl.ty),
+                Some(TyKind::Opaque(
+                    OpaqueTy::AsyncTaskGroup | OpaqueTy::AsyncTaskReservation { .. }
+                ))
+            ) {
+                uses_bounded_async = true;
+            }
+        }
         for block in &func.body.blocks {
-            if let Terminator::Call { callee, args, .. } = &block.terminator {
+            if let Terminator::Call {
+                callee, args, dest, ..
+            } = &block.terminator
+            {
                 match callee {
                     Callee::Intrinsic(IntrinsicOp::AsyncBlocking) => {
                         if policy.bare_metal && !policy.has_blocking_pool {
@@ -746,6 +795,16 @@ pub fn verify_async_deployment(
                                 code: "E-ASYNC-BARE-METAL-BLOCKING",
                                 message: format!(
                                     "`blocking(...)` in `{}` requires a blocking thread pool unavailable on bare-metal target (`spec/async.md §10.3`)",
+                                    func.name
+                                ),
+                            });
+                        }
+                        if policy.no_heap {
+                            return Err(AsyncDeploymentViolation {
+                                function: fid,
+                                code: "E-ASYNC-NO-HEAP",
+                                message: format!(
+                                    "`blocking(...)` in `{}` requires heap allocation for offloaded closure/result storage and is forbidden under `--no-heap` (`spec/async.md §10.3`)",
                                     func.name
                                 ),
                             });
@@ -763,7 +822,14 @@ pub fn verify_async_deployment(
                             });
                         }
                     }
+                    Callee::Intrinsic(IntrinsicOp::TaskScopeNew) => {
+                        own_scope_new[fi] = own_scope_new[fi].saturating_add(1);
+                    }
+                    Callee::Intrinsic(IntrinsicOp::AsyncSleepUntil) => {
+                        uses_timer = true;
+                    }
                     Callee::Intrinsic(IntrinsicOp::GoSpawn) => {
+                        has_any_go_spawn = true;
                         if policy.no_heap && policy.default_group_capacity.is_none() {
                             return Err(AsyncDeploymentViolation {
                                 function: fid,
@@ -784,8 +850,47 @@ pub fn verify_async_deployment(
                                 ),
                             });
                         }
+                        let cx = func.body.cx(&module.tys);
+                        if let Some(Operand::Copy(cl_p) | Operand::Move(cl_p)) = args.get(1)
+                            && let Ok(cl_pt) = zil_ir::body::type_place(cl_p, &cx)
+                            && let Ok(d_pt) = zil_ir::body::type_place(dest, &cx)
+                            && let Some(c_fn) =
+                                resolve_closure_place_fn(module, &func.body, cl_p, &closure_to_fn)
+                        {
+                            let res_ty = match module.tys.get(d_pt.ty()) {
+                                Some(TyKind::Opaque(OpaqueTy::AsyncTask { result, .. })) => *result,
+                                _ => d_pt.ty(),
+                            };
+                            spawn_sites.push((cl_pt.ty(), res_ty, c_fn));
+                        }
+                    }
+                    Callee::Intrinsic(IntrinsicOp::TaskReserveStart) => {
+                        has_any_go_spawn = true;
+                        uses_bounded_async = true;
+                        let cx = func.body.cx(&module.tys);
+                        if let Some(Operand::Copy(cl_p) | Operand::Move(cl_p)) = args.get(2)
+                            && let Ok(cl_pt) = zil_ir::body::type_place(cl_p, &cx)
+                            && let Ok(d_pt) = zil_ir::body::type_place(dest, &cx)
+                            && let Some(c_fn) =
+                                resolve_closure_place_fn(module, &func.body, cl_p, &closure_to_fn)
+                        {
+                            let res_ty = match module.tys.get(d_pt.ty()) {
+                                Some(TyKind::Opaque(OpaqueTy::AsyncTask { result, .. })) => *result,
+                                _ => d_pt.ty(),
+                            };
+                            spawn_sites.push((cl_pt.ty(), res_ty, c_fn));
+                        }
+                    }
+                    Callee::Intrinsic(
+                        IntrinsicOp::TaskGroupCapacity
+                        | IntrinsicOp::TaskGroupAvailable
+                        | IntrinsicOp::TaskTryReserve,
+                    ) => {
+                        uses_bounded_async = true;
                     }
                     Callee::Intrinsic(IntrinsicOp::TaskGroupNew) => {
+                        uses_bounded_async = true;
+                        own_group_new[fi] = own_group_new[fi].saturating_add(1);
                         if let Some(a0) = args.first()
                             && let Some(cap) = resolve_const_i64(&func.body, a0)
                         {
@@ -866,6 +971,16 @@ pub fn verify_async_deployment(
     }
     for (fi, &cyc) in in_cycle.iter().enumerate() {
         if cyc {
+            if policy.no_heap {
+                return Err(AsyncDeploymentViolation {
+                    function: FnId::from_index(fi),
+                    code: "E-ASYNC-NO-HEAP",
+                    message: format!(
+                        "recursive suspending call chain involving `{}` requires heap frame allocation and is forbidden under `--no-heap` (`spec/async.md §10.4`)",
+                        module.functions[fi].name
+                    ),
+                });
+            }
             unverified_chains.push(format!(
                 "{}: recursive suspending call chain",
                 module.functions[fi].name
@@ -1283,10 +1398,23 @@ pub fn verify_async_deployment(
     }
 
     // 6. Assemble report and enforce `--ram-budget` (`§10.4`).
-    //    Each suspending task slot/root requires runtime `%__zil_async_task` metadata
-    //    (`TASK_HEADER_BYTES`) plus its physical `%__zil_frame` size (`total_frame_bytes[fi]`).
+    //    - Root entrypoints run on the C stack (`alloca %__zil_frame_<root>` + 40 B `%__zil_waker`
+    //      inside `@__zil_async_block_on`).
+    //    - Every spawned task allocates one contiguous 16-byte-aligned block matching
+    //      `intrinsics_async.rs`: `align16(sizeof(%__zil_async_task)) + align16(env) + align16(res) + align16(frame)`
+    //      where `sizeof(%__zil_async_task)` is 136 B (aligned 144 B) normally or 152 B (aligned 160 B)
+    //      when bounded groups are used.
+    //    - Under `--no-heap`, scopes (72 B), groups (40 B), task blocks, and optional timer shards
+    //      live in statically-sized BSS pools emitted by `zil-backend-llvm` (0 `calloc`/`realloc`).
+    //    - Under host mode (`--ram-budget` without `--no-heap`), live scopes (72 B), groups (40 B),
+    //      and initial 4096 B scope slabs are accounted for honestly.
+    let task_hdr_aligned = if uses_bounded_async {
+        ASYNC_TASK_HEADER_BOUNDED_ALIGNED_BYTES
+    } else {
+        ASYNC_TASK_HEADER_NORMAL_ALIGNED_BYTES
+    };
+
     let mut entries = Vec::new();
-    let mut max_task_frame = TASK_HEADER_BYTES;
     let mut root_frames_sum = 0u64;
     let mut sync_stack_max = 0u64;
     let root_set: HashSet<usize> = roots.iter().copied().collect();
@@ -1295,27 +1423,24 @@ pub fn verify_async_deployment(
         if !reachable[fi] {
             continue;
         }
-        let task_alloc_bytes = if suspends[fi] {
-            TASK_HEADER_BYTES
-                .checked_add(total_frame_bytes[fi])
-                .and_then(|v| align_up(v, total_frame_align[fi]))
-                .ok_or(AsyncDeploymentViolation {
-                    function: FnId::from_index(fi),
-                    code: "E-ASYNC-RAM-BUDGET",
-                    message: format!("task allocation size overflow in `{}`", func.name),
-                })?
-        } else {
-            total_frame_bytes[fi]
-        };
-        if suspends[fi] {
-            max_task_frame = max_task_frame.max(task_alloc_bytes);
-        } else {
+        if !suspends[fi] {
             sync_stack_max = sync_stack_max.max(total_frame_bytes[fi]);
         }
         if root_set.contains(&fi) {
+            let root_bytes = if suspends[fi] {
+                total_frame_bytes[fi].checked_add(ASYNC_WAKER_BYTES).ok_or(
+                    AsyncDeploymentViolation {
+                        function: FnId::from_index(fi),
+                        code: "E-ASYNC-RAM-BUDGET",
+                        message: "root task frame sum overflow".into(),
+                    },
+                )?
+            } else {
+                total_frame_bytes[fi]
+            };
             root_frames_sum =
                 root_frames_sum
-                    .checked_add(task_alloc_bytes)
+                    .checked_add(root_bytes)
                     .ok_or(AsyncDeploymentViolation {
                         function: FnId::from_index(fi),
                         code: "E-ASYNC-RAM-BUDGET",
@@ -1333,8 +1458,141 @@ pub fn verify_async_deployment(
         });
     }
 
+    // Exact maximum contiguous task block size across all reachable spawn sites.
+    let mut max_task_block_bytes = 0u64;
+    for &(cl_ty, res_ty, c_fn) in &spawn_sites {
+        let mut seen = Vec::new();
+        let (cl_sz, _) = storage_size_align(&module.tys, cl_ty, &mut seen).map_err(|msg| {
+            AsyncDeploymentViolation {
+                function: c_fn,
+                code: "E-ASYNC-RAM-BUDGET",
+                message: format!("spawn closure env layout error: {msg}"),
+            }
+        })?;
+        let cl_al = align_up(cl_sz, 16).ok_or(AsyncDeploymentViolation {
+            function: c_fn,
+            code: "E-ASYNC-RAM-BUDGET",
+            message: "spawn closure env size overflow".into(),
+        })?;
+        let res_al = match module.tys.get(res_ty) {
+            None | Some(TyKind::Unit | TyKind::Never) => 0u64,
+            _ => {
+                seen.clear();
+                let (rsz, _) =
+                    storage_size_align(&module.tys, res_ty, &mut seen).map_err(|msg| {
+                        AsyncDeploymentViolation {
+                            function: c_fn,
+                            code: "E-ASYNC-RAM-BUDGET",
+                            message: format!("spawn result layout error: {msg}"),
+                        }
+                    })?;
+                align_up(rsz, 16).ok_or(AsyncDeploymentViolation {
+                    function: c_fn,
+                    code: "E-ASYNC-RAM-BUDGET",
+                    message: "spawn result size overflow".into(),
+                })?
+            }
+        };
+        let frame_al = if c_fn.index() < n && suspends[c_fn.index()] {
+            align_up(total_frame_bytes[c_fn.index()], 16).ok_or(AsyncDeploymentViolation {
+                function: c_fn,
+                code: "E-ASYNC-RAM-BUDGET",
+                message: "spawn frame size overflow".into(),
+            })?
+        } else {
+            0u64
+        };
+        let block_sz = task_hdr_aligned
+            .checked_add(cl_al)
+            .and_then(|v| v.checked_add(res_al))
+            .and_then(|v| v.checked_add(frame_al))
+            .ok_or(AsyncDeploymentViolation {
+                function: c_fn,
+                code: "E-ASYNC-RAM-BUDGET",
+                message: "contiguous task block size overflow".into(),
+            })?;
+        max_task_block_bytes = max_task_block_bytes.max(block_sz);
+    }
+
+    // Bottom-up upper bound on concurrently live `AsyncTaskScope` and `TaskGroup` allocations
+    // along any call tree (bounded by total static `TaskScopeNew`/`TaskGroupNew` sites).
+    let mut tree_scopes = own_scope_new.clone();
+    let mut tree_groups = own_group_new.clone();
+    for _ in 0..=n {
+        let mut changed = false;
+        for (fi, func) in module.functions.iter().enumerate() {
+            if !reachable[fi] || in_cycle[fi] {
+                continue;
+            }
+            let mut max_child_scopes = 0u64;
+            let mut max_child_groups = 0u64;
+            for block in &func.body.blocks {
+                if let Terminator::Call { callee, args, .. } = &block.terminator {
+                    match callee {
+                        Callee::Direct(target) if target.index() < n && target.index() != fi => {
+                            let ti = target.index();
+                            max_child_scopes = max_child_scopes.max(tree_scopes[ti]);
+                            max_child_groups = max_child_groups.max(tree_groups[ti]);
+                        }
+                        Callee::Closure { closure, .. } => {
+                            if let Some(cfn) = resolve_closure_place_fn(
+                                module,
+                                &func.body,
+                                closure,
+                                &closure_to_fn,
+                            ) && cfn.index() < n
+                                && cfn.index() != fi
+                            {
+                                let ci = cfn.index();
+                                max_child_scopes = max_child_scopes.max(tree_scopes[ci]);
+                                max_child_groups = max_child_groups.max(tree_groups[ci]);
+                            }
+                        }
+                        Callee::Intrinsic(IntrinsicOp::SelectRace | IntrinsicOp::TryJoin) => {
+                            let mut arm_s = 0u64;
+                            let mut arm_g = 0u64;
+                            for arg in args {
+                                if let Some(cfn) = resolve_closure_operand_fn(
+                                    module,
+                                    &func.body,
+                                    arg,
+                                    &closure_to_fn,
+                                ) && cfn.index() < n
+                                    && cfn.index() != fi
+                                {
+                                    arm_s = arm_s.saturating_add(tree_scopes[cfn.index()]);
+                                    arm_g = arm_g.saturating_add(tree_groups[cfn.index()]);
+                                }
+                            }
+                            max_child_scopes = max_child_scopes.max(arm_s);
+                            max_child_groups = max_child_groups.max(arm_g);
+                        }
+                        Callee::Direct(_)
+                        | Callee::Indirect(_)
+                        | Callee::DynSlot { .. }
+                        | Callee::Foreign(_)
+                        | Callee::Intrinsic(_) => {}
+                    }
+                }
+            }
+            let ns = own_scope_new[fi].saturating_add(max_child_scopes);
+            let ng = own_group_new[fi].saturating_add(max_child_groups);
+            if ns > tree_scopes[fi] {
+                tree_scopes[fi] = ns;
+                changed = true;
+            }
+            if ng > tree_groups[fi] {
+                tree_groups[fi] = ng;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
     let default_slots = u64::from(policy.default_group_capacity.unwrap_or(0));
-    let total_group_slots =
+    let configured_group_slots =
         default_slots
             .checked_add(static_group_slots_total)
             .ok_or(AsyncDeploymentViolation {
@@ -1342,14 +1600,135 @@ pub fn verify_async_deployment(
                 code: "E-ASYNC-RAM-BUDGET",
                 message: "total bounded group slots overflow".into(),
             })?;
-    let static_groups_bytes =
-        total_group_slots
-            .checked_mul(max_task_frame)
+    let mut root_peak_spawns: Option<u64> = Some(0);
+    for &r in &roots {
+        root_peak_spawns = match (root_peak_spawns, total_peaks[r]) {
+            (Some(acc), Some(p)) => acc.checked_add(u64::from(p)),
+            _ => None,
+        };
+    }
+    let effective_task_slots = if configured_group_slots > 0 {
+        configured_group_slots
+    } else if has_any_go_spawn {
+        match root_peak_spawns {
+            Some(p) => p.max(1),
+            None => {
+                unverified_chains
+                    .push("unbounded `go` spawns without bounded group capacity".to_string());
+                0
+            }
+        }
+    } else {
+        0
+    };
+    if effective_task_slots > 0 && max_task_block_bytes == 0 {
+        max_task_block_bytes = task_hdr_aligned;
+    }
+
+    let max_spawned_scopes = spawn_sites
+        .iter()
+        .filter_map(|&(_, _, c_fn)| tree_scopes.get(c_fn.index()).copied())
+        .max()
+        .unwrap_or(0);
+    let max_spawned_groups = spawn_sites
+        .iter()
+        .filter_map(|&(_, _, c_fn)| tree_groups.get(c_fn.index()).copied())
+        .max()
+        .unwrap_or(0);
+    let root_scopes_sum: u64 = roots
+        .iter()
+        .map(|&r| tree_scopes[r])
+        .fold(0u64, u64::saturating_add);
+    let root_groups_sum: u64 = roots
+        .iter()
+        .map(|&r| tree_groups[r])
+        .fold(0u64, u64::saturating_add);
+    let live_scopes_bound =
+        root_scopes_sum.saturating_add(effective_task_slots.saturating_mul(max_spawned_scopes));
+    let live_groups_bound =
+        root_groups_sum.saturating_add(effective_task_slots.saturating_mul(max_spawned_groups));
+
+    let scope_structs_bytes =
+        live_scopes_bound
+            .checked_mul(ASYNC_SCOPE_BYTES)
             .ok_or(AsyncDeploymentViolation {
                 function: FnId::from_index(*roots.first().unwrap_or(&0)),
                 code: "E-ASYNC-RAM-BUDGET",
-                message: "static group RAM upper bound overflow".into(),
+                message: "async scope storage size overflow".into(),
             })?;
+    let group_structs_bytes =
+        live_groups_bound
+            .checked_mul(ASYNC_GROUP_BYTES)
+            .ok_or(AsyncDeploymentViolation {
+                function: FnId::from_index(*roots.first().unwrap_or(&0)),
+                code: "E-ASYNC-RAM-BUDGET",
+                message: "async group storage size overflow".into(),
+            })?;
+    let task_blocks_bytes = effective_task_slots
+        .checked_mul(max_task_block_bytes)
+        .ok_or(AsyncDeploymentViolation {
+            function: FnId::from_index(*roots.first().unwrap_or(&0)),
+            code: "E-ASYNC-RAM-BUDGET",
+            message: "static group RAM upper bound overflow".into(),
+        })?;
+
+    let (static_groups_bytes, no_heap_storage) = if policy.no_heap {
+        let timer_bytes = if uses_timer {
+            NO_HEAP_TIMER_POOL_BYTES
+        } else {
+            0
+        };
+        let total = task_blocks_bytes
+            .checked_add(scope_structs_bytes)
+            .and_then(|v| v.checked_add(group_structs_bytes))
+            .and_then(|v| v.checked_add(timer_bytes))
+            .ok_or(AsyncDeploymentViolation {
+                function: FnId::from_index(*roots.first().unwrap_or(&0)),
+                code: "E-ASYNC-RAM-BUDGET",
+                message: "no-heap static async storage overflow".into(),
+            })?;
+        (
+            total,
+            Some(NoHeapAsyncStoragePlan {
+                scope_slots: live_scopes_bound,
+                group_slots: live_groups_bound,
+                task_slots: effective_task_slots,
+                task_slot_bytes: max_task_block_bytes,
+            }),
+        )
+    } else {
+        let slab_bytes = if has_any_go_spawn || effective_task_slots > 0 {
+            let active_scopes = live_scopes_bound.max(1);
+            let min_slabs = active_scopes.checked_mul(HOST_SCOPE_SLAB_MIN_BYTES).ok_or(
+                AsyncDeploymentViolation {
+                    function: FnId::from_index(*roots.first().unwrap_or(&0)),
+                    code: "E-ASYNC-RAM-BUDGET",
+                    message: "host scope slab RAM overflow".into(),
+                },
+            )?;
+            let packed_slabs = active_scopes
+                .checked_mul(HOST_SCOPE_SLAB_HEADER_BYTES)
+                .and_then(|v| v.checked_add(task_blocks_bytes))
+                .ok_or(AsyncDeploymentViolation {
+                    function: FnId::from_index(*roots.first().unwrap_or(&0)),
+                    code: "E-ASYNC-RAM-BUDGET",
+                    message: "host scope slab RAM overflow".into(),
+                })?;
+            min_slabs.max(packed_slabs)
+        } else {
+            0
+        };
+        let total = slab_bytes
+            .checked_add(scope_structs_bytes)
+            .and_then(|v| v.checked_add(group_structs_bytes))
+            .ok_or(AsyncDeploymentViolation {
+                function: FnId::from_index(*roots.first().unwrap_or(&0)),
+                code: "E-ASYNC-RAM-BUDGET",
+                message: "host async runtime RAM overflow".into(),
+            })?;
+        (total, None)
+    };
+
     let sync_stack_reserve_bytes = BASE_SYNC_STACK_RESERVE_BYTES
         .checked_add(sync_stack_max)
         .ok_or(AsyncDeploymentViolation {
@@ -1397,6 +1776,7 @@ pub fn verify_async_deployment(
         total_ram_upper_bound,
         ram_budget_bytes: policy.ram_budget_bytes,
         unverified_chains,
+        no_heap_storage,
     })
 }
 

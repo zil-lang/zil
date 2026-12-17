@@ -360,7 +360,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                         scope_addrs: scope_addrs.clone(),
                     })
                 } else {
-                    self.resolve_for_close_plan(*iter_ty)
+                    self.resolve_for_close_plan(*iter_ty, span)
                 };
                 self.enter_frame();
                 if let Some(plan) = plan

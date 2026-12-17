@@ -616,6 +616,17 @@ pub struct AsyncEntryLayout {
     pub bounded_group_capacity: Option<u32>,
 }
 
+/// Static BSS pool dimensions emitted by `zil-backend-llvm` when `--no-heap` is active
+/// (`spec/async.md §10.3–§10.4`), eliminating runtime `calloc`/`realloc`/`free` for async
+/// scopes, bounded task groups, task blocks, and timer shards.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct NoHeapAsyncStoragePlan {
+    pub scope_slots: u64,
+    pub group_slots: u64,
+    pub task_slots: u64,
+    pub task_slot_bytes: u64,
+}
+
 /// Static capacity and RAM upper-bound verification report (`spec/async.md §10.4`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AsyncCapacityReport {
@@ -625,6 +636,7 @@ pub struct AsyncCapacityReport {
     pub total_ram_upper_bound: u64,
     pub ram_budget_bytes: Option<u64>,
     pub unverified_chains: Vec<String>,
+    pub no_heap_storage: Option<NoHeapAsyncStoragePlan>,
 }
 
 impl AsyncCapacityReport {

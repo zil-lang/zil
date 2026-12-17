@@ -1172,3 +1172,251 @@ fn main() -> i32 {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Trait-solver recursion depth overflow (`depth > 64`) during `std.iter.Close`
+/// resolution in `for`-loop lowering MUST fail closed (`ResultCategory::ResourceLimit`)
+/// instead of silently returning `NoMatch` and dropping `close(self)`.
+#[test]
+fn close_trait_solver_depth_overflow_fails_closed_with_resource_limit() {
+    use std::fmt::Write as _;
+    let dir = temp_dir("close_depth_limit");
+
+    let build_nested_src = |depth: usize| -> String {
+        let mut s = String::new();
+        s.push_str(
+            r#"
+import std.iter
+
+struct BaseIter {
+    done: bool;
+}
+
+impl iter.Iterator for BaseIter {
+    type Item = i64;
+    fn next(self: Self~) -> Option<i64> {
+        if self.done { return Option.None() }
+        self.done = true
+        return Option.Some(1)
+    }
+}
+
+impl iter.Close for BaseIter {
+    fn close(self: Self) {}
+}
+
+struct Wrap<I> {
+    inner: I;
+}
+
+impl<I> Wrap<I> {
+    fn next(self: Self~) -> Option<i64> {
+        return Option.None()
+    }
+}
+
+impl<I: iter.Close> iter.Close for Wrap<I> {
+    fn close(self: Self) {
+        self.inner.close()
+    }
+}
+
+fn main() -> i32 {
+    let w0 = BaseIter { done: false }
+"#,
+        );
+        for i in 1..=depth {
+            let prev = i - 1;
+            let _ = writeln!(s, "    let w{i} = Wrap {{ inner: w{prev} }}");
+        }
+        let _ = writeln!(s, "    var total: i64 = 0");
+        let _ = writeln!(s, "    for x in w{depth} {{ total += x }}");
+        let _ = writeln!(s, "    return i32(total)");
+        let _ = writeln!(s, "}}");
+        s
+    };
+
+    // Control: depth 6 (< 64) succeeds cleanly and compiles/verifies.
+    let shallow = build_nested_src(6);
+    let rep_ok = compile_source(
+        &dir,
+        "close_depth_ok",
+        &shallow,
+        &CompileOptions {
+            stop_after: Stage::Verify,
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(
+        rep_ok.status,
+        ResultCategory::Success,
+        "shallow 6-layer Close wrapper must succeed: {:?}",
+        rep_ok.diagnostics
+    );
+
+    // Overflow: depth 70 (> 64) must fail closed with ResourceLimit (never silently skip close).
+    let deep = build_nested_src(70);
+    let rep_limit = compile_source(
+        &dir,
+        "close_depth_overflow",
+        &deep,
+        &CompileOptions {
+            stop_after: Stage::Verify,
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(
+        rep_limit.status,
+        ResultCategory::ResourceLimit,
+        "70-layer Close wrapper exceeding trait-solver depth must fail closed with ResourceLimit, got {:?}: {:?}",
+        rep_limit.status,
+        rep_limit.diagnostics
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Exported effective signatures (`extract_effective_signature`) must agree with
+/// execution semantics: inherent-only `fn close(self)` is NOT auto-called by `for`
+/// (stays sync), `impl iter.Close` IS auto-called by owned `for` (suspends) and
+/// skipped by borrowed `for x in it~` (stays sync), and nested closures / nested
+/// generic callback forwarding propagate suspension accurately.
+#[test]
+fn effective_sig_for_close_and_nested_closures_match_execution_semantics() {
+    use zil_base::{FileId, ModuleId, SourceUnit};
+    use zil_typeck::{ModuleInput, extract_effective_signature};
+
+    let std_iter_src = "pub trait Close {\n    fn close(self: Self);\n}\n";
+    let src = r#"
+import std.iter
+
+fn helper<F: Fn() -> i64>(f: F) -> i64 {
+    return f()
+}
+
+fn wrap_nested<F: Fn() -> i64>(cb: F) -> i64 {
+    let g = () => {
+        return cb()
+    }
+    return helper(g)
+}
+
+pub struct InherentCloseOnly {
+    cur: i64;
+}
+
+impl InherentCloseOnly {
+    pub fn next(self: Self~) -> Option<i64> {
+        return Option.None()
+    }
+    pub fn close(self: Self) {
+        yield_now()
+    }
+}
+
+pub struct TraitCloseImpl {
+    cur: i64;
+}
+
+impl TraitCloseImpl {
+    pub fn next(self: Self~) -> Option<i64> {
+        return Option.None()
+    }
+}
+
+impl iter.Close for TraitCloseImpl {
+    pub fn close(self: Self) {
+        yield_now()
+    }
+}
+
+pub fn owned_inherent_only_for() -> i64 {
+    let it = InherentCloseOnly { cur: 0 }
+    for x in it {
+        return x
+    }
+    return 0
+}
+
+pub fn owned_trait_close_for() -> i64 {
+    let it = TraitCloseImpl { cur: 0 }
+    for x in it {
+        return x
+    }
+    return 0
+}
+
+pub fn borrowed_trait_close_for() -> i64 {
+    var it = TraitCloseImpl { cur: 0 }
+    for x in it~ {
+        return x
+    }
+    return 0
+}
+
+pub fn nested_closure_susp() -> i64 {
+    let inner = () => {
+        yield_now()
+        return 1
+    }
+    let outer = () => {
+        return inner()
+    }
+    return helper(outer)
+}
+
+pub fn nested_generic_cb_susp() -> i64 {
+    return wrap_nested(() => {
+        yield_now()
+        return 1
+    })
+}
+
+pub fn nested_generic_cb_sync() -> i64 {
+    return wrap_nested(() => 1)
+}
+"#;
+    let iter_unit = SourceUnit::new(FileId(0), ModuleId(0), "std/iter.zil", std_iter_src);
+    let parsed_iter = zil_syntax::parse(&iter_unit)
+        .into_result()
+        .expect("parse std.iter");
+    let unit = SourceUnit::new(FileId(1), ModuleId(1), "pkg.zil", src);
+    let parsed = zil_syntax::parse(&unit)
+        .into_result()
+        .expect("parse test module");
+    let inputs = [
+        ModuleInput {
+            path: "std.iter".to_string(),
+            ast: &parsed_iter,
+        },
+        ModuleInput {
+            path: "pkg".to_string(),
+            ast: &parsed,
+        },
+    ];
+    let sig = extract_effective_signature(&inputs, 1, src).expect("extract effective sig");
+
+    assert!(
+        !sig.functions["owned_inherent_only_for"].may_suspend,
+        "owned `for` on inherent-only close must NOT claim may_suspend"
+    );
+    assert!(
+        sig.functions["owned_trait_close_for"].may_suspend,
+        "owned `for` on `impl iter.Close` with suspending close MUST claim may_suspend"
+    );
+    assert!(
+        !sig.functions["borrowed_trait_close_for"].may_suspend,
+        "borrowed `for x in it~` skips close and must NOT claim may_suspend"
+    );
+    assert!(
+        sig.functions["nested_closure_susp"].may_suspend,
+        "nested suspending closure invoked via helper must propagate may_suspend"
+    );
+    assert!(
+        sig.functions["nested_generic_cb_susp"].may_suspend,
+        "generic callback wrapped in nested closure with suspending arg must propagate may_suspend"
+    );
+    assert!(
+        !sig.functions["nested_generic_cb_sync"].may_suspend,
+        "generic callback wrapped in nested closure with sync arg must stay sync"
+    );
+}

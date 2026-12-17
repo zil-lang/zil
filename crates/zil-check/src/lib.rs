@@ -16,7 +16,12 @@ mod structural;
 pub use certificate::{CheckBudget, CheckError, CheckErrorKind, check_function};
 pub use fidelity::{FidelityError, check_fidelity, check_fidelity_with_modules};
 pub use scc::{CallScc, SccContractError, call_graph_sccs, validate_scc_contracts};
-pub use zil_semantics::{AsyncDeploymentViolation, Violation, ViolationKind};
+pub use zil_semantics::{
+    ASYNC_GROUP_BYTES, ASYNC_SCOPE_BYTES, ASYNC_TASK_HEADER_BOUNDED_ALIGNED_BYTES,
+    ASYNC_TASK_HEADER_BOUNDED_BYTES, ASYNC_TASK_HEADER_NORMAL_ALIGNED_BYTES,
+    ASYNC_TASK_HEADER_NORMAL_BYTES, ASYNC_WAKER_BYTES, AsyncDeploymentViolation,
+    NO_HEAP_TIMER_POOL_BYTES, Violation, ViolationKind,
+};
 
 use zil_base::{AsyncCapacityReport, AsyncDeploymentPolicy};
 use zil_ir::body::{Certificate, FnId, Module, Sigs};
