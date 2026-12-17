@@ -508,6 +508,142 @@ fn count_bytes_via_callback<S: buffered_io.BufSource, F: for<@a> FnMut([u8]^a) -
     return buffered_io.for_each_chunk(source, cb)
 }
 
+fn run_early_stop_case(payload: [u8]^) -> i32!io.Error {
+    var mr_stop = buffered_io.memory_reader_chunked(payload, 4)
+    var stop_first_len: i64 = 0
+    var stop_tot: i64 = 0
+    if true {
+        var cb_stop = (chunk: [u8]^) => {
+            stop_first_len = chunk.len()
+            return false
+        }
+        stop_tot = count_bytes_via_callback(mr_stop~, cb_stop~)!
+    }
+    if stop_tot != 4 || stop_first_len != 4 || buffered_io.memory_remaining(mr_stop^) != 6 {
+        return 13
+    }
+    let trailing = buffered_io.read_all(mr_stop~, 64)!
+    if trailing.len() != 6 || trailing[0] != payload[4] || trailing[5] != payload[9] {
+        return 14
+    }
+    return 0
+}
+
+fn run_net_callback_case(payload: [u8]^) -> i32!io.Error {
+    var listener3 = net.TcpListener.bind(net.localhost(), 0)!
+    let port3 = listener3.local_port()!
+    let server3 = go {
+        match listener3.accept() {
+            .ok(c) => {
+                var conn = c
+                let _ = conn.write_all(payload[0..4]^)
+                task.sleep_ms(6)
+                let _ = conn.write_all(payload[4..10]^)
+                let _ = conn.shutdown_write()
+            },
+            .err(_) => {},
+        }
+    }
+    let client3 = net.TcpStream.connect(net.localhost(), port3)!
+    var nr3 = net.buf_reader(client3)
+    var net_cb_seen: i64 = 0
+    var net_cb_sum: i64 = 0
+    var cb_net_susp = (chunk: [u8]^) => {
+        let n = chunk.len()
+        let first_b = i64(chunk[0])
+        // Suspend while still holding the borrowed `chunk: [u8]^a` slice!
+        task.sleep_ms(4)
+        var j: i64 = 0
+        while j < n {
+            net_cb_sum += i64(chunk[j])
+            j += 1
+        }
+        // Verify chunk[0] was preserved across suspension.
+        if i64(chunk[0]) != first_b {
+            return false
+        }
+        net_cb_seen += n
+        return true
+    }
+    let net_cb_tot = count_bytes_via_callback(nr3~, cb_net_susp~)!
+    server3.wait()
+    var expected_sum: i64 = 0
+    var k: i64 = 0
+    while k < payload.len() {
+        expected_sum += i64(payload[k])
+        k += 1
+    }
+    if net_cb_tot != 10 || net_cb_seen != 10 || net_cb_sum != expected_sum {
+        return 19
+    }
+    return 0
+}
+
+fn run_cancel_callback_case(payload: [u8]^) -> i32!io.Error {
+    var listener4 = net.TcpListener.bind(net.localhost(), 0)!
+    let port4 = listener4.local_port()!
+    let chunk1_committed = task.Signal.new()
+    let on_chunk2_parked = task.Signal.new()
+    let never_fires = task.Signal.new()
+    let server4 = go {
+        match listener4.accept() {
+            .ok(c) => {
+                var conn = c
+                let _ = conn.write_all(payload[0..4]^)
+                chunk1_committed.wait()
+                let _ = conn.write_all(payload[4..10]^)
+                let _ = conn.shutdown_write()
+            },
+            .err(_) => {},
+        }
+    }
+    let client4 = net.TcpStream.connect(net.localhost(), port4)!
+    var nr4 = net.buf_reader(client4)
+    var cancel_chunks: i64 = 0
+    var chunk2_first_byte: u8 = 0u8
+    var cancelled_mid_cb = false
+    if true {
+        var cb_cancel = (chunk: [u8]^) => {
+            cancel_chunks += 1
+            if cancel_chunks == 1 {
+                chunk1_committed.fire()
+                return true
+            }
+            chunk2_first_byte = chunk[0]
+            on_chunk2_parked.fire()
+            never_fires.wait()
+            return true
+        }
+        select {
+            _ = count_bytes_via_callback(nr4~, cb_cancel~) => {
+                cancelled_mid_cb = false
+            }
+            _ = on_chunk2_parked.wait() => {
+                cancelled_mid_cb = true
+            }
+        }
+    }
+    server4.wait()
+    if !cancelled_mid_cb || cancel_chunks != 2 || chunk2_first_byte != payload[4] {
+        return 20
+    }
+    if nr4.buffered() == 0 {
+        return 21
+    }
+    let recovered = buffered_io.read_all(nr4~, 64)!
+    if recovered.len() != 6 {
+        return 22
+    }
+    var r: i64 = 0
+    while r < 6 {
+        if recovered[r] != payload[4 + r] {
+            return 23
+        }
+        r += 1
+    }
+    return 0
+}
+
 fn run_net_and_file(payload: [u8]^, mem_hash: i64) -> i32!io.Error {
     // 2. Real suspending loopback TCP `NetBufReader` through the EXACT SAME consumer.
     var listener = net.TcpListener.bind(net.localhost(), 0)!
@@ -575,7 +711,7 @@ fn run_net_and_file(payload: [u8]^, mem_hash: i64) -> i32!io.Error {
     release_peer.fire()
     server2.wait()
 
-    // 4. Same callback consumer `count_bytes_via_callback` on memory (sync) & network (suspending).
+    // 4a. Same callback consumer `count_bytes_via_callback` on memory (sync).
     var mem_seen: i64 = 0
     var mr_cb = buffered_io.memory_reader_chunked(payload, 4)
     var cb1 = (chunk: [u8]^) => {
@@ -584,6 +720,61 @@ fn run_net_and_file(payload: [u8]^, mem_hash: i64) -> i32!io.Error {
     }
     let mem_tot = count_bytes_via_callback(mr_cb~, cb1~)!
     if mem_tot != 10 || mem_seen != 10 { return 12 }
+
+    // 4b. `for_each_chunk` returning `false` commits the seen chunk and leaves trailing bytes unread.
+    let stop_rc = run_early_stop_case(payload)!
+    if stop_rc != 0 {
+        return stop_rc
+    }
+
+    // 4c. Same `count_bytes_via_callback` on real loopback TCP `NetBufReader` with a
+    //     SUSPENDING callback that holds `chunk: [u8]^a` across a real suspension!
+    let net_cb_rc = run_net_callback_case(payload)!
+    if net_cb_rc != 0 {
+        return net_cb_rc
+    }
+
+    // 4d. Cancelling `for_each_chunk` while the suspending callback is parked on chunk 2:
+    //     chunk 1 (4 bytes) is already committed, chunk 2 (6 bytes) is NOT consumed because
+    //     `source.consume(n)` runs only after the callback returns, so chunk 2 remains
+    //     buffered in `NetBufReader` and is recovered intact by a follow-up `read_all`.
+    let cancel_rc = run_cancel_callback_case(payload)!
+    if cancel_rc != 0 {
+        return cancel_rc
+    }
+
+    // 4e. `read_until_byte` and `read_all` preserve the failing chunk unconsumed on `Capacity`.
+    var mr_cap = buffered_io.memory_reader_chunked(payload, 5)
+    var cap_until_ok = false
+    match buffered_io.read_until_byte(mr_cap~, 33u8, 2) {
+        .ok(_) => {},
+        .err(e) => {
+            match e {
+                io.Error.Capacity() => { cap_until_ok = true },
+                _ => {},
+            }
+        }
+    }
+    if !cap_until_ok || buffered_io.memory_remaining(mr_cap^) != 10 {
+        return 24
+    }
+    var cap_all_ok = false
+    match buffered_io.read_all(mr_cap~, 4) {
+        .ok(_) => {},
+        .err(e) => {
+            match e {
+                io.Error.Capacity() => { cap_all_ok = true },
+                _ => {},
+            }
+        }
+    }
+    if !cap_all_ok || buffered_io.memory_remaining(mr_cap^) != 10 {
+        return 25
+    }
+    let intact = buffered_io.read_all(mr_cap~, 64)!
+    if intact.len() != 10 || intact[0] != payload[0] || intact[9] != payload[9] {
+        return 26
+    }
 
     // 5. Real file `buffered_io.Reader` through the EXACT SAME `parse_two_lines_and_checksum`.
     let tmp_path = "/tmp/zil_p0a_buf_source_test.bin"
@@ -645,6 +836,7 @@ fn main() -> i32 {
 fn for_auto_close_labeled_cross_loop_and_full_matrix_native() {
     let dir = temp_dir("for_close_matrix");
     let src = r#"
+import std.iter
 import std.task
 
 struct Tracker {
@@ -669,7 +861,9 @@ impl<@t> TrackedIter<@t> {
         self.cur += 1
         return Option::<i32>.Some(v)
     }
+}
 
+impl<@t> iter.Close for TrackedIter<@t> {
     fn close(self: Self) {
         let _ = atomic_fetch_add_ordered(self.tracker.entered_close^, 1, MemoryOrder.SeqCst)
         if self.slow_close {

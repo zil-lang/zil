@@ -1408,100 +1408,41 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             } else {
                 loop_expr
             };
-            // `zil_scope.md §5.1` / `spec/async.md §8`: if the owned iterator defines
-            // `fn close(self)` (directly, via inherent impl, or via a trait impl such as
-            // `std.iter.Close`), `for` invokes it on every control-flow exit. Borrowed
-            // iterators (`TyData::Ref`) are never auto-closed.
+            // `zil_scope.md §5.1` / `spec/async.md §8`: if the owned iterator implements
+            // `std.iter.Close`, `for` invokes `Close::close(self)` on every control-flow exit.
+            // Borrowed iterators (`TyData::Ref`) and types without `impl std.iter.Close` are
+            // never auto-closed.
             let iter_is_owned = !matches!(self.types.data(iter_ty), TyData::Ref { .. });
-            let has_close_candidate = if let TyData::Adt { adt, .. } = self.types.data(iter_ty) {
-                self.items.adt(*adt).method_named("close").is_some()
-                    || self
-                        .items
-                        .inherent_impls
-                        .iter()
-                        .any(|imp| imp.methods.iter().any(|m| m.name == "close"))
-                    || self
-                        .items
-                        .trait_impls
-                        .iter()
-                        .any(|imp| imp.methods.iter().any(|(n, _)| n == "close"))
-            } else {
-                false
-            };
-            let loop_expr = if has_close_candidate {
-                let close_diags_before = self.diags.len();
-                let close_callee = ast::Expr {
-                    kind: ast::ExprKind::Member {
-                        object: Box::new(ast::Expr {
-                            kind: ast::ExprKind::Name("__for_it".to_string()),
-                            span: iterable.span,
-                            semantic: ast::SemanticContextMarker::default(),
-                        }),
-                        member: ast::MemberName::Name("close".to_string()),
-                    },
-                    span: iterable.span,
-                    semantic: ast::SemanticContextMarker::default(),
-                };
-                let close_call = self.call(&close_callee, &[], iterable.span);
-                let close_ok = self.diags.len() == close_diags_before
-                    && matches!(
-                        self.types.data(self.types.shallow(close_call.ty)),
-                        TyData::Unit
-                    );
-                if close_ok
-                    && let ExprKind::Call {
-                        callee,
-                        type_args,
-                        scope_addrs,
-                        args: call_args,
-                        ..
-                    } = close_call.kind
-                    && call_args.len() == 1
-                    && matches!(call_args[0].kind, ExprKind::Local(l) if l == it_local)
+            let loop_expr = if iter_is_owned {
+                if let Some((close_fn, type_args)) =
+                    self.items
+                        .resolve_std_iter_close(iter_ty, &self.decl.generics, self.types)
                 {
                     Expr {
                         kind: ExprKind::ForClose {
                             iter_local: it_local,
                             iter_ty,
-                            close_fn: Some(callee),
+                            close_fn: Some(close_fn),
                             args: type_args,
-                            scope_addrs,
+                            scope_addrs: Vec::new(),
                             body: Box::new(loop_expr),
                         },
                         ty: unit,
                         span,
                     }
                 } else {
-                    self.diags.truncate(close_diags_before);
-                    if iter_is_owned {
-                        Expr {
-                            kind: ExprKind::ForClose {
-                                iter_local: it_local,
-                                iter_ty,
-                                close_fn: None,
-                                args: Vec::new(),
-                                scope_addrs: Vec::new(),
-                                body: Box::new(loop_expr),
-                            },
-                            ty: unit,
-                            span,
-                        }
-                    } else {
-                        loop_expr
+                    Expr {
+                        kind: ExprKind::ForClose {
+                            iter_local: it_local,
+                            iter_ty,
+                            close_fn: None,
+                            args: Vec::new(),
+                            scope_addrs: Vec::new(),
+                            body: Box::new(loop_expr),
+                        },
+                        ty: unit,
+                        span,
                     }
-                }
-            } else if iter_is_owned {
-                Expr {
-                    kind: ExprKind::ForClose {
-                        iter_local: it_local,
-                        iter_ty,
-                        close_fn: None,
-                        args: Vec::new(),
-                        scope_addrs: Vec::new(),
-                        body: Box::new(loop_expr),
-                    },
-                    ty: unit,
-                    span,
                 }
             } else {
                 loop_expr

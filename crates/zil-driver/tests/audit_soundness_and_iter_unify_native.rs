@@ -342,6 +342,30 @@ impl<@a> iter.Iterator for IterWithLogger<@a> {
     }
 }
 
+struct InherentOnlyClose<@a> {
+    cur: i64;
+    end: i64;
+    closes: AtomicI32^a;
+}
+
+impl<@a> iter.Iterator for InherentOnlyClose<@a> {
+    type Item = i64;
+    fn next(self: Self~) -> Option<i64> {
+        if self.cur >= self.end {
+            return Option.None()
+        }
+        let v = self.cur
+        self.cur += 1
+        return Option.Some(v)
+    }
+}
+
+impl<@a> InherentOnlyClose<@a> {
+    fn close(self) {
+        let _ = atomic_fetch_add_ordered(self.closes, 1, MemoryOrder.SeqCst)
+    }
+}
+
 struct DropMark<@a> {
     drops: AtomicI32^a;
     bias: i64;
@@ -495,6 +519,19 @@ fn main() -> i32 {
     }
     // (1 + 18) + (2 + 18) = 19 + 20 = 39; closes == 8
     if sum9 != 39 || atomic_load_ordered(closes^, MemoryOrder.SeqCst) != 8 { return 14 }
+
+    // 10. Uniform contract: an iterator with ONLY an inherent `fn close(self)` (without
+    //     `impl iter.Close`) is NOT auto-closed in EITHER direct `for` OR wrapped `iter.map`.
+    let inh_closes = AtomicI32.new(0)
+    var sum10: i64 = 0
+    let inh_it = InherentOnlyClose { cur: 1, end: 4, closes: inh_closes^ }
+    for x in inh_it {
+        sum10 += x
+    }
+    for x in iter.map(InherentOnlyClose { cur: 1, end: 4, closes: inh_closes^ }, (v: i64) => v * 2) {
+        sum10 += x
+    }
+    if sum10 != 18 || atomic_load_ordered(inh_closes^, MemoryOrder.SeqCst) != 0 { return 15 }
 
     return 0
 }

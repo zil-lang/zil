@@ -33,8 +33,9 @@ fn run_dual_native(dir: &Path, label: &str, src: &str, expected_exit: i32) {
     let entry = dir.join(format!("{label}.zil"));
     std::fs::write(&entry, src).expect("write source");
 
-    // Verify `body_structured::build_structured_module` parses emitted LLVM IR cleanly.
-    {
+    // Verify `body_structured::build_structured_module` parses emitted LLVM IR cleanly
+    // for standalone single-file programs that do not import stdlib modules.
+    if !src.contains("import std.") {
         let lowered = zil_typeck::lower_source(&format!("{label}.zil"), src)
             .unwrap_or_else(|d| panic!("lower_source failed for {label}: {d:?}"));
         let cert = zil_solve::solve_module(&lowered.module, zil_solve::Budget { steps: 300_000 })
@@ -418,6 +419,8 @@ fn main() -> i32 {
 fn for_loop_close_runs_on_natural_break_and_propagate() {
     let dir = temp_dir("for-close");
     let src = r#"
+import std.iter
+
 struct CounterIter {
     cur: i32,
     max: i32,
@@ -433,8 +436,10 @@ impl CounterIter {
         }
         return Option.None
     }
+}
 
-    fn close(self) {
+impl iter.Close for CounterIter {
+    fn close(self: Self) {
         self.closed.set(self.closed.get() + 10)
     }
 }

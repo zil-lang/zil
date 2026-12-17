@@ -317,70 +317,18 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
 
     pub(super) fn resolve_for_close_plan(&mut self, ty: Ty) -> Option<ForClosePlan> {
         let closed_ty = self.closed(ty);
-        let norm = self.mono.items.normalize_ty(closed_ty, self.mono.types);
-        let TyData::Adt { adt, args, .. } = self.mono.types.data(norm).clone() else {
-            return None;
-        };
-
-        let is_consuming_close =
-            |items: &Items<'_>, types: &Types, fn_ref: FnRef, gen_len: usize| {
-                let decl = items.func(fn_ref);
-                decl.params.len() == 1
-                    && decl.generics.len() == gen_len
-                    && !matches!(
-                        types.data(types.shallow(decl.params[0].ty)),
-                        TyData::Ref { .. }
-                    )
-                    && matches!(types.data(types.shallow(decl.result)), TyData::Unit)
-            };
-
-        // 1. Direct inline `fn close(self)` on the ADT.
-        if let Some(m) = self.mono.items.adt(adt).method_named("close")
-            && is_consuming_close(self.mono.items, self.mono.types, m.fn_ref, args.len())
-        {
-            return Some(ForClosePlan {
-                close_fn: m.fn_ref,
-                args,
-                scope_addrs: Vec::new(),
-            });
-        }
-
-        // 2. Direct inherent `impl<...> Target { fn close(self) }`.
-        let inherent_impls = self.mono.items.inherent_impls.clone();
-        for imp in &inherent_impls {
-            if let Some(m) = imp.methods.iter().find(|m| m.name == "close")
-                && let Some(impl_args) =
-                    self.mono
-                        .items
-                        .match_inherent_impl(imp, norm, self.mono.types)
-                && is_consuming_close(self.mono.items, self.mono.types, m.fn_ref, impl_args.len())
-            {
-                return Some(ForClosePlan {
-                    close_fn: m.fn_ref,
-                    args: impl_args,
-                    scope_addrs: Vec::new(),
-                });
-            }
-        }
-
-        // 3. Direct trait `impl<...> Trait for Target { fn close(self) }` (e.g. `std.iter.Close`,
-        // including conditional adapter impls like `impl<...> Close for Map<I, O, F> where I: Close`).
-        // The compiler NEVER scans arbitrary struct fields to guess closing responsibility.
-        let trait_impls = self.mono.items.trait_impls.clone();
-        for imp in &trait_impls {
-            if let Some((_, fn_ref)) = imp.methods.iter().find(|(n, _)| n == "close")
-                && let Some(impl_args) = self.mono.items.match_impl(imp, norm, self.mono.types)
-                && is_consuming_close(self.mono.items, self.mono.types, *fn_ref, impl_args.len())
-            {
-                return Some(ForClosePlan {
-                    close_fn: *fn_ref,
-                    args: impl_args,
-                    scope_addrs: Vec::new(),
-                });
-            }
-        }
-
-        None
+        // `spec/async.md §8`: `for` auto-closes an owned iterator if and only if its
+        // concrete type implements canonical `std.iter.Close` (including conditional
+        // adapter impls such as `impl<...> Close for Map<I, O, F> where I: Close`).
+        let (close_fn, args) =
+            self.mono
+                .items
+                .resolve_std_iter_close(closed_ty, &[], self.mono.types)?;
+        Some(ForClosePlan {
+            close_fn,
+            args,
+            scope_addrs: Vec::new(),
+        })
     }
 
     pub(super) fn emit_for_close(

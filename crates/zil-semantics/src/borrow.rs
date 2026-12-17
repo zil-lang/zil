@@ -1716,6 +1716,24 @@ impl Kernel<'_> {
                         | zil_ir::body::Callee::Intrinsic(_) => None,
                     };
                     let cx = self.body.cx(self.tys);
+                    let accesses = term.accesses();
+                    let has_closure_arg = accesses.iter().any(|a| {
+                        matches!(a.role, OperandRole::Arg(_))
+                            && type_place(&a.place, &cx).ok().is_some_and(|t| {
+                                let inner =
+                                    if let Some(zil_ir::body::TyKind::Ref { pointee, .. }) =
+                                        self.tys.get(t.ty())
+                                    {
+                                        *pointee
+                                    } else {
+                                        t.ty()
+                                    };
+                                matches!(
+                                    self.tys.get(inner),
+                                    Some(zil_ir::body::TyKind::Closure { .. })
+                                )
+                            })
+                    });
                     let mut writable = Vec::new();
                     for id in flows.loans.iter() {
                         let Some(loan) = self.loans.get(id) else {
@@ -1729,7 +1747,7 @@ impl Kernel<'_> {
                                         Some(zil_ir::body::TyKind::Closure { .. })
                                     ) && !self.tys.may_store_address(t.ty())
                                 });
-                            if is_non_storing_closure
+                            if (is_non_storing_closure || has_closure_arg)
                                 && let Some(dw) = &direct_writable_loans
                                 && !dw.contains(id)
                             {

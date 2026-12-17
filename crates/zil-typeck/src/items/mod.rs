@@ -819,6 +819,55 @@ impl<'a> Items<'a> {
         self.match_impl_depth(imp, self_ty, env_generics, types, 0)
     }
 
+    /// Returns true iff `trait_ref` is the canonical `std.iter.Close` trait.
+    pub fn is_std_iter_close_trait(&self, trait_ref: TraitRef) -> bool {
+        let Some(tr) = self.traits.get(trait_ref.0 as usize) else {
+            return false;
+        };
+        tr.name == "std.iter.Close" && self.mod_by_path.get("std.iter").copied() == Some(tr.module)
+    }
+
+    /// Resolves the canonical `std.iter.Close::close(self)` implementation for `self_ty`.
+    /// `for` auto-close uses ONLY `std.iter.Close` (never inherent `close(self)` methods or
+    /// unrelated traits) so direct `for`, generic `for`, and adapters (`Map`/`Filter`) obey one
+    /// uniform contract.
+    pub fn resolve_std_iter_close(
+        &self,
+        self_ty: Ty,
+        env_generics: &[GenericInfo],
+        types: &mut Types,
+    ) -> Option<(FnRef, Vec<Ty>)> {
+        let norm = self.normalize_ty_in_env(self_ty, env_generics, types);
+        let shallow = types.shallow(norm);
+        if matches!(types.data(shallow), TyData::Ref { .. }) {
+            return None;
+        }
+        let trait_impls = self.trait_impls.clone();
+        for imp in &trait_impls {
+            if !self.is_std_iter_close_trait(imp.trait_ref) {
+                continue;
+            }
+            let Some((_, fn_ref)) = imp.methods.iter().find(|(n, _)| n == "close") else {
+                continue;
+            };
+            let Some(impl_args) = self.match_impl_in_env(imp, shallow, env_generics, types) else {
+                continue;
+            };
+            let decl = self.func(*fn_ref);
+            if decl.params.len() == 1
+                && decl.generics.len() == impl_args.len()
+                && !matches!(
+                    types.data(types.shallow(decl.params[0].ty)),
+                    TyData::Ref { .. }
+                )
+                && matches!(types.data(types.shallow(decl.result)), TyData::Unit)
+            {
+                return Some((*fn_ref, impl_args));
+            }
+        }
+        None
+    }
+
     fn match_impl_depth(
         &self,
         imp: &TraitImplDecl,

@@ -359,6 +359,29 @@ impl<'a> ProgramIndex<'a> {
     }
 }
 
+fn ty_is_ref(ty: &ast::TypeRef) -> bool {
+    match &ty.kind {
+        ast::TypeKind::Ref { .. } => true,
+        ast::TypeKind::Group(inner) | ast::TypeKind::Relaxed(inner) => ty_is_ref(inner),
+        ast::TypeKind::Named { .. }
+        | ast::TypeKind::Dyn { .. }
+        | ast::TypeKind::ScopePtr { .. }
+        | ast::TypeKind::RawPtr { .. }
+        | ast::TypeKind::Optional { .. }
+        | ast::TypeKind::ErrorUnion { .. }
+        | ast::TypeKind::Array { .. }
+        | ast::TypeKind::Tuple(_)
+        | ast::TypeKind::Function { .. }
+        | ast::TypeKind::ForeignFunction { .. }
+        | ast::TypeKind::Union(_)
+        | ast::TypeKind::ForScope { .. }
+        | ast::TypeKind::Impl(_)
+        | ast::TypeKind::MetaEval(_)
+        | ast::TypeKind::MetaSplice(_)
+        | ast::TypeKind::MetaBlock(_) => false,
+    }
+}
+
 fn collect_ast_fn_calls<'a>(
     mod_idx: usize,
     f: &'a ast::Function,
@@ -366,6 +389,8 @@ fn collect_ast_fn_calls<'a>(
     index: &ProgramIndex<'a>,
 ) -> FnCallInfo<'a> {
     let mut var_types: HashMap<&'a str, TypeOrigin<'a>> = HashMap::new();
+    let mut borrowed_vars: HashSet<&'a str> = HashSet::new();
+    let mut var_closures: HashMap<&'a str, Vec<&'a ast::Expr>> = HashMap::new();
     let mut param_indices: HashMap<&'a str, usize> = HashMap::new();
     let mut generic_trait_bounds: HashMap<&'a str, Vec<TypeOrigin<'a>>> = HashMap::new();
 
@@ -398,6 +423,9 @@ fn collect_ast_fn_calls<'a>(
     }
     for (pidx, p) in f.params.iter().enumerate() {
         param_indices.insert(p.name.as_str(), pidx);
+        if ty_is_ref(&p.ty) {
+            borrowed_vars.insert(p.name.as_str());
+        }
         if let Some(orig) = index.resolve_type_ref(mod_idx, &p.ty, owner) {
             var_types.insert(p.name.as_str(), orig);
         }
@@ -412,6 +440,8 @@ fn collect_ast_fn_calls<'a>(
         mod_idx,
         index,
         var_types,
+        borrowed_vars,
+        var_closures: &mut var_closures,
         param_indices,
         generic_trait_bounds: &generic_trait_bounds,
         owner,
@@ -441,17 +471,24 @@ fn collect_closure_info<'a>(
         return info;
     };
     let mut var_types: HashMap<&'a str, TypeOrigin<'a>> = HashMap::new();
+    let mut borrowed_vars: HashSet<&'a str> = HashSet::new();
+    let mut var_closures: HashMap<&'a str, Vec<&'a ast::Expr>> = HashMap::new();
     for p in params {
-        if let Some(tref) = &p.ty
-            && let Some(orig) = index.resolve_type_ref(mod_idx, tref, owner)
-        {
-            var_types.insert(p.name.as_str(), orig);
+        if let Some(tref) = &p.ty {
+            if ty_is_ref(tref) {
+                borrowed_vars.insert(p.name.as_str());
+            }
+            if let Some(orig) = index.resolve_type_ref(mod_idx, tref, owner) {
+                var_types.insert(p.name.as_str(), orig);
+            }
         }
     }
     let mut w = CallWalker {
         mod_idx,
         index,
         var_types,
+        borrowed_vars,
+        var_closures: &mut var_closures,
         param_indices: HashMap::new(),
         generic_trait_bounds,
         owner,
@@ -465,6 +502,8 @@ struct CallWalker<'a, 'b> {
     mod_idx: usize,
     index: &'b ProgramIndex<'a>,
     var_types: HashMap<&'a str, TypeOrigin<'a>>,
+    borrowed_vars: HashSet<&'a str>,
+    var_closures: &'b mut HashMap<&'a str, Vec<&'a ast::Expr>>,
     param_indices: HashMap<&'a str, usize>,
     generic_trait_bounds: &'b HashMap<&'a str, Vec<TypeOrigin<'a>>>,
     owner: Option<TypeOrigin<'a>>,
@@ -900,6 +939,113 @@ impl<'a> CallWalker<'a, '_> {
         }
     }
 
+    fn expr_is_borrowed(&self, e: &'a ast::Expr) -> bool {
+        match &e.kind {
+            ast::ExprKind::Borrow { .. } => true,
+            ast::ExprKind::Name(n) => self.borrowed_vars.contains(n.as_str()),
+            ast::ExprKind::Group(x) | ast::ExprKind::Ascribed { value: x, .. } => {
+                self.expr_is_borrowed(x)
+            }
+            ast::ExprKind::Literal(_)
+            | ast::ExprKind::ReceiverMember(_)
+            | ast::ExprKind::Not { .. }
+            | ast::ExprKind::Neg { .. }
+            | ast::ExprKind::Deref { .. }
+            | ast::ExprKind::Place { .. }
+            | ast::ExprKind::AddrOf { .. }
+            | ast::ExprKind::Propagate { .. }
+            | ast::ExprKind::Binary { .. }
+            | ast::ExprKind::Xor { .. }
+            | ast::ExprKind::Coalesce { .. }
+            | ast::ExprKind::Pipeline { .. }
+            | ast::ExprKind::Index { .. }
+            | ast::ExprKind::Slice { .. }
+            | ast::ExprKind::Call { .. }
+            | ast::ExprKind::TypeApply { .. }
+            | ast::ExprKind::Member { .. }
+            | ast::ExprKind::OptionalChain { .. }
+            | ast::ExprKind::If { .. }
+            | ast::ExprKind::Select { .. }
+            | ast::ExprKind::Go { .. }
+            | ast::ExprKind::Closure { .. }
+            | ast::ExprKind::Tuple(_)
+            | ast::ExprKind::Array(_)
+            | ast::ExprKind::Record { .. }
+            | ast::ExprKind::Merge { .. }
+            | ast::ExprKind::SyncBlock { .. }
+            | ast::ExprKind::Block { .. }
+            | ast::ExprKind::Return(_)
+            | ast::ExprKind::Break(_)
+            | ast::ExprKind::Continue(_)
+            | ast::ExprKind::MetaEval(_)
+            | ast::ExprKind::MetaSplice(_)
+            | ast::ExprKind::MetaBlock(_)
+            | ast::ExprKind::Quote { .. }
+            | ast::ExprKind::SyntaxExt { .. } => false,
+        }
+    }
+
+    fn resolve_closure_exprs(&self, e: &'a ast::Expr) -> Vec<&'a ast::Expr> {
+        match &e.kind {
+            ast::ExprKind::Closure { .. } => vec![e],
+            ast::ExprKind::Name(n) => self
+                .var_closures
+                .get(n.as_str())
+                .cloned()
+                .unwrap_or_default(),
+            ast::ExprKind::Group(x)
+            | ast::ExprKind::Borrow { expr: x, .. }
+            | ast::ExprKind::Deref { expr: x }
+            | ast::ExprKind::Ascribed { value: x, .. } => self.resolve_closure_exprs(x),
+            ast::ExprKind::If {
+                then_value,
+                else_value,
+                ..
+            } => {
+                let mut out = self.resolve_closure_exprs(then_value);
+                for c in self.resolve_closure_exprs(else_value) {
+                    if !out.iter().any(|&p| std::ptr::eq(p, c)) {
+                        out.push(c);
+                    }
+                }
+                out
+            }
+            ast::ExprKind::Literal(_)
+            | ast::ExprKind::ReceiverMember(_)
+            | ast::ExprKind::Not { .. }
+            | ast::ExprKind::Neg { .. }
+            | ast::ExprKind::Place { .. }
+            | ast::ExprKind::AddrOf { .. }
+            | ast::ExprKind::Propagate { .. }
+            | ast::ExprKind::Binary { .. }
+            | ast::ExprKind::Xor { .. }
+            | ast::ExprKind::Coalesce { .. }
+            | ast::ExprKind::Pipeline { .. }
+            | ast::ExprKind::Index { .. }
+            | ast::ExprKind::Slice { .. }
+            | ast::ExprKind::Call { .. }
+            | ast::ExprKind::TypeApply { .. }
+            | ast::ExprKind::Member { .. }
+            | ast::ExprKind::OptionalChain { .. }
+            | ast::ExprKind::Select { .. }
+            | ast::ExprKind::Go { .. }
+            | ast::ExprKind::Tuple(_)
+            | ast::ExprKind::Array(_)
+            | ast::ExprKind::Record { .. }
+            | ast::ExprKind::Merge { .. }
+            | ast::ExprKind::SyncBlock { .. }
+            | ast::ExprKind::Block { .. }
+            | ast::ExprKind::Return(_)
+            | ast::ExprKind::Break(_)
+            | ast::ExprKind::Continue(_)
+            | ast::ExprKind::MetaEval(_)
+            | ast::ExprKind::MetaSplice(_)
+            | ast::ExprKind::MetaBlock(_)
+            | ast::ExprKind::Quote { .. }
+            | ast::ExprKind::SyntaxExt { .. } => Vec::new(),
+        }
+    }
+
     fn collect_arg_meta(&self, arguments: &'a [ast::Argument], arg_offset: usize) -> ArgMeta<'a> {
         let mut forwarded = Vec::new();
         let mut closures = Vec::new();
@@ -907,13 +1053,8 @@ impl<'a> CallWalker<'a, '_> {
             if let Some(pidx) = self.base_param_index(&a.value) {
                 forwarded.push((i + arg_offset, pidx));
             }
-            let inner = if let ast::ExprKind::Borrow { expr, .. } = &a.value.kind {
-                expr.as_ref()
-            } else {
-                &a.value
-            };
-            if matches!(inner.kind, ast::ExprKind::Closure { .. }) {
-                closures.push((i + arg_offset, inner));
+            for cl in self.resolve_closure_exprs(&a.value) {
+                closures.push((i + arg_offset, cl));
             }
         }
         ArgMeta {
@@ -957,8 +1098,19 @@ impl<'a> CallWalker<'a, '_> {
                     } else if let Some(orig) = self.expr_origin(value) {
                         self.var_types.insert(n.as_str(), orig);
                     }
+                    if ty.as_ref().is_some_and(ty_is_ref) || self.expr_is_borrowed(value) {
+                        self.borrowed_vars.insert(n.as_str());
+                    } else {
+                        self.borrowed_vars.remove(n.as_str());
+                    }
                     if let Some(pidx) = self.base_param_index(value) {
                         self.param_indices.insert(n.as_str(), pidx);
+                    }
+                    let cls = self.resolve_closure_exprs(value);
+                    if !cls.is_empty() {
+                        self.var_closures.insert(n.as_str(), cls);
+                    } else {
+                        self.var_closures.remove(n.as_str());
                     }
                 }
             }
@@ -995,7 +1147,11 @@ impl<'a> CallWalker<'a, '_> {
             ast::StmtKind::For { iterable, body, .. } => {
                 self.walk_expr(iterable);
                 self.record_for_method_call(iterable, "next");
-                self.record_for_method_call(iterable, "close");
+                // Borrowed iteration (`for x in it~` or `for x in cursor` where `cursor: I~`)
+                // never auto-invokes `close(self)` (`spec/async.md §8`).
+                if !self.expr_is_borrowed(iterable) {
+                    self.record_for_method_call(iterable, "close");
+                }
                 self.walk_block(body);
             }
             ast::StmtKind::Match { value, arms } => {
@@ -1007,8 +1163,22 @@ impl<'a> CallWalker<'a, '_> {
                     self.walk_arrow(&a.body);
                 }
             }
-            ast::StmtKind::Assign { target, value, .. }
-            | ast::StmtKind::CoalesceAssign { target, value }
+            ast::StmtKind::Assign { target, value, .. } => {
+                self.walk_expr(target);
+                self.walk_expr(value);
+                if let ast::ExprKind::Name(n) = &target.kind {
+                    let cls = self.resolve_closure_exprs(value);
+                    if !cls.is_empty() {
+                        let entry = self.var_closures.entry(n.as_str()).or_default();
+                        for c in cls {
+                            if !entry.iter().any(|&p| std::ptr::eq(p, c)) {
+                                entry.push(c);
+                            }
+                        }
+                    }
+                }
+            }
+            ast::StmtKind::CoalesceAssign { target, value }
             | ast::StmtKind::XorAssign { target, value } => {
                 self.walk_expr(target);
                 self.walk_expr(value);
@@ -1041,6 +1211,21 @@ impl<'a> CallWalker<'a, '_> {
                 if let ast::ExprKind::Name(n) = &unwrapped.kind {
                     if let Some(&pidx) = self.param_indices.get(n.as_str()) {
                         self.info.direct_invoked_params.push(pidx);
+                    } else if let Some(cls) = self.var_closures.get(n.as_str()).cloned() {
+                        // Direct invocation of a local variable bound to a closure literal (`cb()`).
+                        for cl in cls {
+                            let cl_info = collect_closure_info(
+                                self.mod_idx,
+                                cl,
+                                self.owner,
+                                self.generic_trait_bounds,
+                                self.index,
+                            );
+                            if cl_info.direct_suspend {
+                                self.info.direct_suspend = true;
+                            }
+                            self.info.calls.extend(cl_info.calls);
+                        }
                     } else if !self.var_types.contains_key(n.as_str()) {
                         if is_direct_suspend_intrinsic(n.as_str())
                             && !self.index.defined_free_fns[self.mod_idx].contains(n.as_str())
@@ -1332,6 +1517,9 @@ pub(crate) fn compute_program_suspend_summaries(
     let mut callers_of: Vec<Vec<usize>> = vec![Vec::new(); count];
     let mut fn_infos: Vec<FnCallInfo<'_>> = Vec::with_capacity(count);
     let mut invokes_param: Vec<HashSet<usize>> = vec![HashSet::new(); count];
+    let mut param_worklist: Vec<(usize, usize)> = Vec::new();
+    // Reverse adjacency for parameter forwarding: `(callee_idx, arg_pos) -> [(caller_idx, caller_pidx)]`.
+    let mut forward_param_callers: HashMap<(usize, usize), Vec<(usize, usize)>> = HashMap::new();
 
     for (caller_idx, &(mi, owner, f)) in fns.iter().enumerate() {
         if matches!(f.body, ast::FunctionBody::Declaration) {
@@ -1352,7 +1540,9 @@ pub(crate) fn compute_program_suspend_summaries(
             worklist.push(caller_idx);
         }
         for &pidx in &info.direct_invoked_params {
-            invokes_param[caller_idx].insert(pidx);
+            if invokes_param[caller_idx].insert(pidx) {
+                param_worklist.push((caller_idx, pidx));
+            }
         }
         for call in &info.calls {
             if matches!(call.target, AstCallTarget::ExternalUnloaded) {
@@ -1372,120 +1562,92 @@ pub(crate) fn compute_program_suspend_summaries(
                     if callee_idx != caller_idx {
                         callers_of[callee_idx].push(caller_idx);
                     }
+                    for &(arg_pos, caller_pidx) in &call.forwarded_params {
+                        forward_param_callers
+                            .entry((callee_idx, arg_pos))
+                            .or_default()
+                            .push((caller_idx, caller_pidx));
+                    }
                 }
             }
         }
         fn_infos.push(info);
     }
 
-    // Propagate callable parameter invocation across forwarding chains.
-    loop {
-        let mut changed = false;
-        for (caller_idx, info) in fn_infos.iter().enumerate() {
-            for call in &info.calls {
-                if call.forwarded_params.is_empty() {
+    // 1. Strict O(V + E) reverse-adjacency worklist propagation for callable parameter invocation.
+    //    Each `(fn_idx, param_idx)` enters `param_worklist` at most once; each forwarding edge is
+    //    traversed at most once.
+    while let Some((callee_idx, arg_pos)) = param_worklist.pop() {
+        if let Some(waiters) = forward_param_callers.get(&(callee_idx, arg_pos)) {
+            for &(caller_idx, caller_pidx) in waiters {
+                if invokes_param[caller_idx].insert(caller_pidx) {
+                    param_worklist.push((caller_idx, caller_pidx));
+                }
+            }
+        }
+    }
+
+    // 2. Single linear pass folding invoked closure arguments into the call graph (`callers_of`)
+    //    and seeding direct-suspending closures into `worklist`.
+    let empty_bounds = HashMap::new();
+    for (caller_idx, info) in fn_infos.iter().enumerate() {
+        let (mi, owner, f) = fns[caller_idx];
+        for call in &info.calls {
+            if call.closure_args.is_empty() {
+                continue;
+            }
+            let Some(list) = resolve_callees(
+                &call.target,
+                &top_by_mod_name,
+                &method_by_mod_owner,
+                &method_by_mod_name,
+            ) else {
+                continue;
+            };
+            for &(arg_pos, cl_expr) in &call.closure_args {
+                let callee_invokes = list
+                    .iter()
+                    .any(|&callee_idx| invokes_param[callee_idx].contains(&arg_pos));
+                if !callee_invokes {
                     continue;
                 }
-                if let Some(list) = resolve_callees(
-                    &call.target,
-                    &top_by_mod_name,
-                    &method_by_mod_owner,
-                    &method_by_mod_name,
-                ) {
-                    for &callee_idx in list {
-                        for &(arg_pos, caller_pidx) in &call.forwarded_params {
-                            if invokes_param[callee_idx].contains(&arg_pos)
-                                && invokes_param[caller_idx].insert(caller_pidx)
-                            {
-                                changed = true;
+                let cl_info = collect_closure_info(mi, cl_expr, owner, &empty_bounds, &index);
+                if cl_info.direct_suspend && !may_suspend[caller_idx] {
+                    may_suspend[caller_idx] = true;
+                    worklist.push(caller_idx);
+                }
+                for c in &cl_info.calls {
+                    if matches!(c.target, AstCallTarget::ExternalUnloaded) {
+                        if !fn_has_with_sync(f) && !may_suspend[caller_idx] {
+                            may_suspend[caller_idx] = true;
+                            worklist.push(caller_idx);
+                        }
+                        continue;
+                    }
+                    if let Some(targets) = resolve_callees(
+                        &c.target,
+                        &top_by_mod_name,
+                        &method_by_mod_owner,
+                        &method_by_mod_name,
+                    ) {
+                        for &ti in targets {
+                            if ti != caller_idx {
+                                callers_of[ti].push(caller_idx);
                             }
                         }
                     }
                 }
             }
         }
-        if !changed {
-            break;
-        }
     }
 
-    // First fixpoint pass on direct + cross-module calls.
+    // 3. Single O(V + E) reverse-adjacency worklist propagation over the unified call graph
+    //    (direct calls + cross-module calls + invoked closure calls).
     while let Some(callee_idx) = worklist.pop() {
         for &caller_idx in &callers_of[callee_idx] {
             if !may_suspend[caller_idx] {
                 may_suspend[caller_idx] = true;
                 worklist.push(caller_idx);
-            }
-        }
-    }
-
-    // Check closures passed into parameters that the callee invokes.
-    let empty_bounds = HashMap::new();
-    let mut closure_seeded = true;
-    while closure_seeded {
-        closure_seeded = false;
-        for (caller_idx, info) in fn_infos.iter().enumerate() {
-            if may_suspend[caller_idx] {
-                continue;
-            }
-            let (mi, owner, f) = fns[caller_idx];
-            'call_loop: for call in &info.calls {
-                if call.closure_args.is_empty() {
-                    continue;
-                }
-                let Some(list) = resolve_callees(
-                    &call.target,
-                    &top_by_mod_name,
-                    &method_by_mod_owner,
-                    &method_by_mod_name,
-                ) else {
-                    continue;
-                };
-                for &(arg_pos, cl_expr) in &call.closure_args {
-                    let callee_invokes = list
-                        .iter()
-                        .any(|&callee_idx| invokes_param[callee_idx].contains(&arg_pos));
-                    if !callee_invokes {
-                        continue;
-                    }
-                    let cl_info = collect_closure_info(mi, cl_expr, owner, &empty_bounds, &index);
-                    let mut cl_suspends = cl_info.direct_suspend;
-                    if !cl_suspends {
-                        for c in &cl_info.calls {
-                            if matches!(c.target, AstCallTarget::ExternalUnloaded) {
-                                if !fn_has_with_sync(f) {
-                                    cl_suspends = true;
-                                    break;
-                                }
-                                continue;
-                            }
-                            if let Some(targets) = resolve_callees(
-                                &c.target,
-                                &top_by_mod_name,
-                                &method_by_mod_owner,
-                                &method_by_mod_name,
-                            ) && targets.iter().any(|&ti| may_suspend[ti])
-                            {
-                                cl_suspends = true;
-                                break;
-                            }
-                        }
-                    }
-                    if cl_suspends {
-                        may_suspend[caller_idx] = true;
-                        worklist.push(caller_idx);
-                        closure_seeded = true;
-                        break 'call_loop;
-                    }
-                }
-            }
-        }
-        while let Some(callee_idx) = worklist.pop() {
-            for &caller_idx in &callers_of[callee_idx] {
-                if !may_suspend[caller_idx] {
-                    may_suspend[caller_idx] = true;
-                    worklist.push(caller_idx);
-                }
             }
         }
     }
@@ -1515,4 +1677,189 @@ pub(crate) fn compute_module_suspend_summary(
         .into_iter()
         .next()
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fmt::Write as _;
+    use zil_base::{FileId, ModuleId, SourceUnit};
+
+    fn parse_mod(src: &str) -> ast::Module {
+        let unit = SourceUnit::new(FileId(0), ModuleId(0), "test.zil", src);
+        zil_syntax::parse(&unit)
+            .into_result()
+            .expect("parse test module")
+    }
+
+    fn fn_may_suspend(ast_mod: &ast::Module, summary: &ModuleSuspendSummary, name: &str) -> bool {
+        for item in &ast_mod.items {
+            if let ast::ItemKind::Function(f) = &item.kind
+                && f.name == name
+            {
+                return summary.may_suspend(f);
+            }
+        }
+        panic!("function `{name}` not found");
+    }
+
+    #[test]
+    fn local_bound_closures_and_borrowed_for_loops_are_accurate() {
+        let src = r#"
+fn helper_cb<F: Fn() -> i64>(f: F) -> i64 {
+    return f()
+}
+
+pub fn inline_susp_cb() -> i64 {
+    return helper_cb(() => {
+        yield_now()
+        return 3
+    })
+}
+
+pub fn local_bound_susp_cb() -> i64 {
+    let cb = () => {
+        yield_now()
+        return 3
+    }
+    return helper_cb(cb)
+}
+
+pub fn local_rebound_susp_cb() -> i64 {
+    let cb1 = () => {
+        yield_now()
+        return 3
+    }
+    let cb2 = cb1
+    return helper_cb(cb2)
+}
+
+pub fn local_direct_call_susp_cb() -> i64 {
+    let cb = () => {
+        yield_now()
+        return 3
+    }
+    return cb()
+}
+
+pub fn local_bound_sync_cb() -> i64 {
+    let cb = () => 4
+    return helper_cb(cb)
+}
+
+pub struct SuspCloseIter {
+    cur: i64;
+}
+
+impl SuspCloseIter {
+    pub fn next(self: Self~) -> Option<i64> {
+        return Option.None()
+    }
+    pub fn close(self: Self) {
+        yield_now()
+    }
+}
+
+pub fn owned_for_susp_close() -> i64 {
+    let it = SuspCloseIter { cur: 0 }
+    for x in it {
+        return x
+    }
+    return 0
+}
+
+pub fn borrowed_for_skips_close() -> i64 {
+    var it = SuspCloseIter { cur: 0 }
+    for x in it~ {
+        return x
+    }
+    return 0
+}
+
+pub fn borrowed_param_for_skips_close(it: SuspCloseIter~) -> i64 {
+    for x in it {
+        return x
+    }
+    return 0
+}
+"#;
+        let m = parse_mod(src);
+        let summary = compute_module_suspend_summary(&m, src);
+        assert!(fn_may_suspend(&m, &summary, "inline_susp_cb"));
+        assert!(
+            fn_may_suspend(&m, &summary, "local_bound_susp_cb"),
+            "let cb = () => {{ yield_now() }}; helper_cb(cb) must propagate suspension"
+        );
+        assert!(
+            fn_may_suspend(&m, &summary, "local_rebound_susp_cb"),
+            "rebound local closure must propagate suspension"
+        );
+        assert!(
+            fn_may_suspend(&m, &summary, "local_direct_call_susp_cb"),
+            "direct local closure call cb() must propagate suspension"
+        );
+        assert!(
+            !fn_may_suspend(&m, &summary, "local_bound_sync_cb"),
+            "pure sync local closure must remain sync"
+        );
+        assert!(
+            fn_may_suspend(&m, &summary, "owned_for_susp_close"),
+            "owned for-loop over suspending-close iterator must propagate suspension"
+        );
+        assert!(
+            !fn_may_suspend(&m, &summary, "borrowed_for_skips_close"),
+            "borrowed `for x in it~` does NOT invoke close and must remain sync"
+        );
+        assert!(
+            !fn_may_suspend(&m, &summary, "borrowed_param_for_skips_close"),
+            "borrowed `it: SuspCloseIter~` parameter in `for x in it` does NOT invoke close"
+        );
+    }
+
+    #[test]
+    fn deep_forwarding_chain_propagates_linearly() {
+        // 1,024-step callback forwarding chain: O(V + E) worklist finishes in milliseconds
+        // (whereas quadratic fixed-point iteration would perform >1,000,000 edge scans).
+        let n = 1024usize;
+        let mut src = String::with_capacity(n * 80);
+        let _ = writeln!(src, "fn leaf<F: Fn() -> i64>(f: F) -> i64 {{ return f() }}");
+        for i in 0..n {
+            let next = if i == 0 {
+                "leaf".to_string()
+            } else {
+                format!("fwd_{}", i - 1)
+            };
+            let _ = writeln!(
+                src,
+                "fn fwd_{i}<F: Fn() -> i64>(f: F) -> i64 {{ return {next}(f) }}"
+            );
+        }
+        let top = format!("fwd_{}", n - 1);
+        let _ = writeln!(
+            src,
+            "pub fn entry_susp() -> i64 {{ let cb = () => {{ yield_now()\n return 1 }}\n return {top}(cb) }}"
+        );
+        let _ = writeln!(
+            src,
+            "pub fn entry_sync() -> i64 {{ let cb = () => 1\n return {top}(cb) }}"
+        );
+
+        let m = parse_mod(&src);
+        let start = std::time::Instant::now();
+        let summary = compute_module_suspend_summary(&m, &src);
+        let elapsed = start.elapsed();
+
+        assert!(
+            fn_may_suspend(&m, &summary, "entry_susp"),
+            "1024-deep callback forwarding chain must propagate suspension"
+        );
+        assert!(
+            !fn_may_suspend(&m, &summary, "entry_sync"),
+            "1024-deep sync callback forwarding chain must remain sync"
+        );
+        assert!(
+            elapsed.as_secs() < 5,
+            "1024-deep chain took unexpectedly long ({elapsed:?}), violating O(V + E)"
+        );
+    }
 }

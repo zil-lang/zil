@@ -236,16 +236,12 @@ fn layout_seq(
     Ok((total, max_align))
 }
 
-fn resolve_closure_operand_fn(
+fn resolve_closure_place_fn(
     module: &Module,
     body: &zil_ir::body::Body,
-    op: &Operand,
+    p: &zil_ir::body::Place,
     closure_to_fn: &HashMap<ClosureId, FnId>,
 ) -> Option<FnId> {
-    let p = match op {
-        Operand::Copy(p) | Operand::Move(p) => p,
-        Operand::Const(_) | Operand::Pooled(_) => return None,
-    };
     let cx = body.cx(&module.tys);
     let mut ty = zil_ir::body::type_place(p, &cx).ok()?.ty();
     for _ in 0..4 {
@@ -272,6 +268,19 @@ fn resolve_closure_operand_fn(
         }
     }
     None
+}
+
+fn resolve_closure_operand_fn(
+    module: &Module,
+    body: &zil_ir::body::Body,
+    op: &Operand,
+    closure_to_fn: &HashMap<ClosureId, FnId>,
+) -> Option<FnId> {
+    let p = match op {
+        Operand::Copy(p) | Operand::Move(p) => p,
+        Operand::Const(_) | Operand::Pooled(_) => return None,
+    };
+    resolve_closure_place_fn(module, body, p, closure_to_fn)
 }
 
 fn is_general_heap_op(op: IntrinsicOp) -> bool {
@@ -865,6 +874,33 @@ pub fn verify_async_deployment(
     }
 
     // 3. Compute local self-frame size & alignment for each reachable function (`§10.4.1`).
+    // 3. Compute per-function self frame storage layouts matching `stackless.rs`:
+    //    - Suspending functions emit `%__zil_frame_<u> = type { i32, ptr, ptr, <wait_node|i8>, <locals...>, <child_frames...>, <select_states...>, <dyn_slot?> }`
+    //    - Non-suspending functions run on the direct stack (`DIRECT_FRAME_OVERHEAD_BYTES + locals`).
+    let fn_uses_wait_node = |func: &zil_ir::body::Function| -> bool {
+        func.body.blocks.iter().any(|b| {
+            matches!(
+                &b.terminator,
+                Terminator::Call {
+                    callee: Callee::Intrinsic(
+                        IntrinsicOp::TaskScopeWait
+                            | IntrinsicOp::TaskScopeCancelWait
+                            | IntrinsicOp::TaskWait
+                            | IntrinsicOp::TaskCancel
+                            | IntrinsicOp::AsyncBlocking
+                            | IntrinsicOp::AsyncSleepUntil
+                            | IntrinsicOp::AsyncWaitI32
+                            | IntrinsicOp::AsyncWaitI64
+                            | IntrinsicOp::AsyncWaitTaskScope
+                            | IntrinsicOp::AsyncIoWait
+                    ),
+                    ..
+                }
+            )
+        })
+    };
+
+    let mut self_base_fields: Vec<Vec<(u64, u64)>> = vec![Vec::new(); n];
     let mut self_frame_bytes = vec![0u64; n];
     let mut self_frame_align = vec![8u64; n];
     for (fi, func) in module.functions.iter().enumerate() {
@@ -873,41 +909,73 @@ pub fn verify_async_deployment(
         }
         let fid = FnId::from_index(fi);
         let mut seen = Vec::new();
-        let (locals_bytes, locals_align) = layout_seq(
-            &module.tys,
-            func.body.locals.iter().map(|l| l.ty),
-            &mut seen,
-        )
-        .map_err(|reason| AsyncDeploymentViolation {
-            function: fid,
-            code: "E-ASYNC-RAM-BUDGET",
-            message: format!("frame layout overflow in `{}`: {reason}", func.name),
-        })?;
-        let base = if suspends[fi] {
-            TASK_HEADER_BYTES
-        } else {
-            DIRECT_FRAME_OVERHEAD_BYTES
-        };
-        let align = locals_align.max(8);
-        let off = align_up(base, align).ok_or(AsyncDeploymentViolation {
-            function: fid,
-            code: "E-ASYNC-RAM-BUDGET",
-            message: format!("frame header alignment overflow in `{}`", func.name),
-        })?;
-        let total = off
-            .checked_add(locals_bytes)
-            .and_then(|v| align_up(v, align))
-            .ok_or(AsyncDeploymentViolation {
+        if suspends[fi] {
+            let mut fields = Vec::with_capacity(4 + func.body.locals.len());
+            fields.push((4, 4)); // state: i32
+            fields.push((8, 8)); // resume: ptr
+            fields.push((8, 8)); // cancel: ptr
+            // `%__zil_wait_node` = `{ i32, i32, i32, i32, ptr, ptr, ptr, ptr, ptr, i64 }` = (64, 8), else `i8` (1, 1).
+            fields.push(if fn_uses_wait_node(func) {
+                (64, 8)
+            } else {
+                (1, 1)
+            });
+            for local in &func.body.locals {
+                let lay =
+                    storage_size_align(&module.tys, local.ty, &mut seen).map_err(|reason| {
+                        AsyncDeploymentViolation {
+                            function: fid,
+                            code: "E-ASYNC-RAM-BUDGET",
+                            message: format!("frame layout overflow in `{}`: {reason}", func.name),
+                        }
+                    })?;
+                fields.push(lay);
+            }
+            let (sz, al) = layout_pairs(&fields).map_err(|reason| AsyncDeploymentViolation {
                 function: fid,
                 code: "E-ASYNC-RAM-BUDGET",
-                message: format!("frame size overflow in `{}`", func.name),
+                message: format!("frame layout overflow in `{}`: {reason}", func.name),
             })?;
-        self_frame_bytes[fi] = total;
-        self_frame_align[fi] = align;
+            self_base_fields[fi] = fields;
+            self_frame_bytes[fi] = sz;
+            self_frame_align[fi] = al.max(8);
+        } else {
+            let (locals_bytes, locals_align) = layout_seq(
+                &module.tys,
+                func.body.locals.iter().map(|l| l.ty),
+                &mut seen,
+            )
+            .map_err(|reason| AsyncDeploymentViolation {
+                function: fid,
+                code: "E-ASYNC-RAM-BUDGET",
+                message: format!("frame layout overflow in `{}`: {reason}", func.name),
+            })?;
+            let align = locals_align.max(8);
+            let off =
+                align_up(DIRECT_FRAME_OVERHEAD_BYTES, align).ok_or(AsyncDeploymentViolation {
+                    function: fid,
+                    code: "E-ASYNC-RAM-BUDGET",
+                    message: format!("frame header alignment overflow in `{}`", func.name),
+                })?;
+            let total = off
+                .checked_add(locals_bytes)
+                .and_then(|v| align_up(v, align))
+                .ok_or(AsyncDeploymentViolation {
+                    function: fid,
+                    code: "E-ASYNC-RAM-BUDGET",
+                    message: format!("frame size overflow in `{}`", func.name),
+                })?;
+            self_frame_bytes[fi] = total;
+            self_frame_align[fi] = align;
+        }
     }
 
-    // 4. Compute transitive frame sizes (sequential calls take max; `SelectRace` sums arms)
-    //    and local + transitive infallible spawn peaks.
+    // 4. Compute exact transitive physical frame sizes matching `stackless.rs`:
+    //    - Suspending functions physically embed ONE field per distinct inlineable suspending
+    //      direct/closure callee (`callee_to_field`), PLUS ONE state field per `SelectRace`/
+    //      `TryJoin` site (containing arm headers, result/closure storage, and inline arm frames),
+    //      PLUS an optional `{ ptr, ptr }` slot for resumable `DynSlot` calls.
+    //    - Synchronous functions take `self + max(sync child)` on the call stack.
     let mut local_peaks: Vec<Option<u32>> = vec![Some(0); n];
     for (fi, func) in module.functions.iter().enumerate() {
         if reachable[fi] {
@@ -927,83 +995,231 @@ pub fn verify_async_deployment(
                 continue;
             }
             let fid = FnId::from_index(fi);
-            let mut max_child_frame = 0u64;
-            let mut max_child_align = self_frame_align[fi];
             let mut max_child_peak: Option<u32> = Some(0);
+            let mut seen_inline_callees: HashSet<usize> = HashSet::new();
+            let mut has_dyn_slot = false;
+            let mut frame_fields = if suspends[fi] {
+                self_base_fields[fi].clone()
+            } else {
+                Vec::new()
+            };
+            let mut max_sync_child = 0u64;
+            let mut max_sync_align = self_frame_align[fi];
+            let cx = func.body.cx(&module.tys);
+            let mut seen_tys = Vec::new();
 
             for block in &func.body.blocks {
-                if let Terminator::Call { callee, args, .. } = &block.terminator {
-                    match callee {
-                        Callee::Direct(target) if target.index() < n && target.index() != fi => {
-                            let ti = target.index();
-                            if suspends[ti] {
-                                max_child_frame = max_child_frame.max(total_frame_bytes[ti]);
-                                max_child_align = max_child_align.max(total_frame_align[ti]);
+                let Terminator::Call {
+                    callee, args, dest, ..
+                } = &block.terminator
+                else {
+                    continue;
+                };
+                match callee {
+                    Callee::Direct(target) if target.index() < n && target.index() != fi => {
+                        let ti = target.index();
+                        if suspends[fi] && suspends[ti] {
+                            if seen_inline_callees.insert(ti) {
+                                frame_fields.push((total_frame_bytes[ti], total_frame_align[ti]));
                             }
-                            max_child_peak = match (max_child_peak, total_peaks[ti]) {
+                        } else if !suspends[fi] && !suspends[ti] {
+                            max_sync_child = max_sync_child.max(total_frame_bytes[ti]);
+                            max_sync_align = max_sync_align.max(total_frame_align[ti]);
+                        }
+                        max_child_peak = match (max_child_peak, total_peaks[ti]) {
+                            (Some(a), Some(b)) => Some(a.max(b)),
+                            _ => None,
+                        };
+                    }
+                    Callee::Closure { closure, .. } => {
+                        if let Some(cfn) =
+                            resolve_closure_place_fn(module, &func.body, closure, &closure_to_fn)
+                            && cfn.index() < n
+                            && cfn.index() != fi
+                        {
+                            let ci = cfn.index();
+                            if suspends[fi] && suspends[ci] {
+                                if seen_inline_callees.insert(ci) {
+                                    frame_fields
+                                        .push((total_frame_bytes[ci], total_frame_align[ci]));
+                                }
+                            } else if !suspends[fi] && !suspends[ci] {
+                                max_sync_child = max_sync_child.max(total_frame_bytes[ci]);
+                                max_sync_align = max_sync_align.max(total_frame_align[ci]);
+                            }
+                            max_child_peak = match (max_child_peak, total_peaks[ci]) {
                                 (Some(a), Some(b)) => Some(a.max(b)),
                                 _ => None,
                             };
                         }
-                        Callee::Intrinsic(IntrinsicOp::SelectRace | IntrinsicOp::TryJoin) => {
-                            // `SelectRace`/`TryJoin` run arms concurrently in the same task: sum arm frames (`§10.1`).
-                            let mut arm_sum = 0u64;
-                            let mut arm_peak: Option<u32> = Some(0);
-                            for arg in args {
-                                if let Some(cfn) = resolve_closure_operand_fn(
-                                    module,
-                                    &func.body,
-                                    arg,
-                                    &closure_to_fn,
-                                ) {
-                                    let ci = cfn.index();
-                                    arm_sum = arm_sum.checked_add(total_frame_bytes[ci]).ok_or(
-                                        AsyncDeploymentViolation {
+                    }
+                    Callee::Intrinsic(op @ (IntrinsicOp::SelectRace | IntrinsicOp::TryJoin)) => {
+                        // Exact mirror of `stackless.rs::build_select_race_state_ty`:
+                        // `{ i32, i32, { i32, i32, ptr, <res>, <cl>, [child_frame] }, ... }`.
+                        let mut st_fields: Vec<(u64, u64)> = Vec::with_capacity(2 + args.len());
+                        st_fields.push((4, 4));
+                        st_fields.push((4, 4));
+                        let mut arm_peak: Option<u32> = Some(0);
+                        let dest_ty_opt = zil_ir::body::type_place(dest, &cx).ok().map(|p| p.ty());
+                        for (arm_idx, arg) in args.iter().enumerate() {
+                            let cl_ty_opt = match arg {
+                                Operand::Copy(p) | Operand::Move(p) => {
+                                    zil_ir::body::type_place(p, &cx).ok().map(|pt| pt.ty())
+                                }
+                                Operand::Const(_) | Operand::Pooled(_) => None,
+                            };
+                            let cl_lay = match cl_ty_opt {
+                                Some(ct) => {
+                                    storage_size_align(&module.tys, ct, &mut seen_tys).map_err(
+                                        |reason| AsyncDeploymentViolation {
                                             function: fid,
                                             code: "E-ASYNC-RAM-BUDGET",
                                             message: format!(
-                                                "select frame sum overflow in `{}`",
+                                                "select/try_join closure layout overflow in `{}`: {reason}",
                                                 func.name
                                             ),
                                         },
-                                    )?;
-                                    max_child_align = max_child_align.max(total_frame_align[ci]);
-                                    arm_peak = match (arm_peak, total_peaks[ci]) {
-                                        (Some(a), Some(b)) => a.checked_add(b),
-                                        _ => None,
-                                    };
+                                    )?
                                 }
-                            }
-                            max_child_frame = max_child_frame.max(arm_sum);
-                            max_child_peak = match (max_child_peak, arm_peak) {
-                                (Some(a), Some(b)) => Some(a.max(b)),
-                                _ => None,
+                                None => (8, 8),
                             };
+                            let res_ty_opt = if *op == IntrinsicOp::SelectRace {
+                                dest_ty_opt.and_then(|dt| {
+                                    if let Some(TyKind::Adt {
+                                        adt: out_adt,
+                                        args: out_args,
+                                    }) = module.tys.get(dt)
+                                    {
+                                        module
+                                            .tys
+                                            .get_adt(*out_adt)
+                                            .and_then(|d| d.variants.get(arm_idx))
+                                            .and_then(|v| v.fields.first())
+                                            .map(|f| {
+                                                module
+                                                    .tys
+                                                    .subst_lookup(f.ty, *out_args)
+                                                    .unwrap_or(f.ty)
+                                            })
+                                    } else {
+                                        None
+                                    }
+                                })
+                            } else {
+                                cl_ty_opt.and_then(|ct| {
+                                    if let Some(TyKind::Closure { def, args: cargs }) =
+                                        module.tys.get(ct)
+                                    {
+                                        module.tys.closure(*def).map(|cd| {
+                                            module
+                                                .tys
+                                                .subst_lookup(cd.result, *cargs)
+                                                .unwrap_or(cd.result)
+                                        })
+                                    } else {
+                                        None
+                                    }
+                                })
+                            };
+                            let res_lay = match res_ty_opt {
+                                Some(rt) => {
+                                    storage_size_align(&module.tys, rt, &mut seen_tys).map_err(
+                                        |reason| AsyncDeploymentViolation {
+                                            function: fid,
+                                            code: "E-ASYNC-RAM-BUDGET",
+                                            message: format!(
+                                                "select/try_join result layout overflow in `{}`: {reason}",
+                                                func.name
+                                            ),
+                                        },
+                                    )?
+                                }
+                                None => (8, 8),
+                            };
+                            let mut arm_fields = vec![(4, 4), (4, 4), (8, 8), res_lay, cl_lay];
+                            if let Some(cfn) =
+                                resolve_closure_operand_fn(module, &func.body, arg, &closure_to_fn)
+                            {
+                                let ci = cfn.index();
+                                if suspends[ci] {
+                                    arm_fields.push((total_frame_bytes[ci], total_frame_align[ci]));
+                                }
+                                arm_peak = match (arm_peak, total_peaks[ci]) {
+                                    (Some(a), Some(b)) => a.checked_add(b),
+                                    _ => None,
+                                };
+                            }
+                            let arm_lay = layout_pairs(&arm_fields).map_err(|reason| {
+                                AsyncDeploymentViolation {
+                                    function: fid,
+                                    code: "E-ASYNC-RAM-BUDGET",
+                                    message: format!(
+                                        "select/try_join arm frame overflow in `{}`: {reason}",
+                                        func.name
+                                    ),
+                                }
+                            })?;
+                            st_fields.push(arm_lay);
                         }
-                        Callee::Direct(_)
-                        | Callee::Indirect(_)
-                        | Callee::Closure { .. }
-                        | Callee::DynSlot { .. }
-                        | Callee::Foreign(_)
-                        | Callee::Intrinsic(_) => {}
+                        if suspends[fi] {
+                            let st_lay = layout_pairs(&st_fields).map_err(|reason| {
+                                AsyncDeploymentViolation {
+                                    function: fid,
+                                    code: "E-ASYNC-RAM-BUDGET",
+                                    message: format!(
+                                        "select/try_join state overflow in `{}`: {reason}",
+                                        func.name
+                                    ),
+                                }
+                            })?;
+                            frame_fields.push(st_lay);
+                        }
+                        max_child_peak = match (max_child_peak, arm_peak) {
+                            (Some(a), Some(b)) => Some(a.max(b)),
+                            _ => None,
+                        };
                     }
+                    Callee::DynSlot { .. } => {
+                        if suspends[fi] && !has_dyn_slot {
+                            has_dyn_slot = true;
+                            frame_fields.push((16, 8));
+                        }
+                    }
+                    Callee::Direct(_)
+                    | Callee::Indirect(_)
+                    | Callee::Foreign(_)
+                    | Callee::Intrinsic(_) => {}
                 }
             }
 
-            let combined_frame = self_frame_bytes[fi]
-                .checked_add(max_child_frame)
-                .and_then(|v| align_up(v, max_child_align))
-                .ok_or(AsyncDeploymentViolation {
-                    function: fid,
-                    code: "E-ASYNC-RAM-BUDGET",
-                    message: format!("transitive frame size overflow in `{}`", func.name),
-                })?;
+            let (combined_frame, combined_align) = if suspends[fi] {
+                let (sz, al) =
+                    layout_pairs(&frame_fields).map_err(|reason| AsyncDeploymentViolation {
+                        function: fid,
+                        code: "E-ASYNC-RAM-BUDGET",
+                        message: format!(
+                            "transitive frame size overflow in `{}`: {reason}",
+                            func.name
+                        ),
+                    })?;
+                (sz, al.max(8))
+            } else {
+                let sz = self_frame_bytes[fi]
+                    .checked_add(max_sync_child)
+                    .and_then(|v| align_up(v, max_sync_align))
+                    .ok_or(AsyncDeploymentViolation {
+                        function: fid,
+                        code: "E-ASYNC-RAM-BUDGET",
+                        message: format!("sync stack size overflow in `{}`", func.name),
+                    })?;
+                (sz, max_sync_align)
+            };
             if combined_frame > total_frame_bytes[fi] {
                 total_frame_bytes[fi] = combined_frame;
                 changed = true;
             }
-            if max_child_align > total_frame_align[fi] {
-                total_frame_align[fi] = max_child_align;
+            if combined_align > total_frame_align[fi] {
+                total_frame_align[fi] = combined_align;
                 changed = true;
             }
             let combined_peak = match (local_peaks[fi], max_child_peak) {
@@ -1067,6 +1283,8 @@ pub fn verify_async_deployment(
     }
 
     // 6. Assemble report and enforce `--ram-budget` (`§10.4`).
+    //    Each suspending task slot/root requires runtime `%__zil_async_task` metadata
+    //    (`TASK_HEADER_BYTES`) plus its physical `%__zil_frame` size (`total_frame_bytes[fi]`).
     let mut entries = Vec::new();
     let mut max_task_frame = TASK_HEADER_BYTES;
     let mut root_frames_sum = 0u64;
@@ -1077,19 +1295,32 @@ pub fn verify_async_deployment(
         if !reachable[fi] {
             continue;
         }
+        let task_alloc_bytes = if suspends[fi] {
+            TASK_HEADER_BYTES
+                .checked_add(total_frame_bytes[fi])
+                .and_then(|v| align_up(v, total_frame_align[fi]))
+                .ok_or(AsyncDeploymentViolation {
+                    function: FnId::from_index(fi),
+                    code: "E-ASYNC-RAM-BUDGET",
+                    message: format!("task allocation size overflow in `{}`", func.name),
+                })?
+        } else {
+            total_frame_bytes[fi]
+        };
         if suspends[fi] {
-            max_task_frame = max_task_frame.max(total_frame_bytes[fi]);
+            max_task_frame = max_task_frame.max(task_alloc_bytes);
         } else {
             sync_stack_max = sync_stack_max.max(total_frame_bytes[fi]);
         }
         if root_set.contains(&fi) {
-            root_frames_sum = root_frames_sum.checked_add(total_frame_bytes[fi]).ok_or(
-                AsyncDeploymentViolation {
-                    function: FnId::from_index(fi),
-                    code: "E-ASYNC-RAM-BUDGET",
-                    message: "root task frame sum overflow".into(),
-                },
-            )?;
+            root_frames_sum =
+                root_frames_sum
+                    .checked_add(task_alloc_bytes)
+                    .ok_or(AsyncDeploymentViolation {
+                        function: FnId::from_index(fi),
+                        code: "E-ASYNC-RAM-BUDGET",
+                        message: "root task frame sum overflow".into(),
+                    })?;
         }
         entries.push(AsyncEntryLayout {
             fn_index: fi as u32,
