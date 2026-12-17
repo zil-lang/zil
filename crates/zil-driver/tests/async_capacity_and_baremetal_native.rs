@@ -1381,38 +1381,54 @@ fn main() -> i32 {
 
     #[cfg(target_os = "linux")]
     {
-        // Verify linked ELF `.bss` size is honestly covered by `total_ram_upper_bound`.
+        // Verify linked ELF `.bss` + `.tbss` size is honestly covered by `total_ram_upper_bound`.
+        // Use SysV `size -A` so we measure actual `.bss` + `.tbss` sections rather than Berkeley
+        // `size -B`'s aggregate `NOBITS` total, which under `ld.lld` includes `.relro_padding`
+        // (up to 4,095 B of virtual page gap for `PT_GNU_RELRO` protection, not static BSS data).
         if let Ok(size_out) = std::process::Command::new("size")
-            .arg("-B")
+            .arg("-A")
             .arg(&out_bin)
             .output()
             && size_out.status.success()
         {
             let stdout = String::from_utf8_lossy(&size_out.stdout);
-            if let Some(data_line) = stdout.lines().nth(1) {
-                let cols: Vec<&str> = data_line.split_whitespace().collect();
-                if let Some(bss_str) = cols.get(2)
-                    && let Ok(bss_bytes) = bss_str.parse::<u64>()
-                    && cap.total_ram_upper_bound < bss_bytes
+            let mut bss_bytes = 0u64;
+            let mut saw_bss = false;
+            for line in stdout.lines() {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if let (Some(&sec), Some(&sz_str)) = (cols.first(), cols.get(1))
+                    && (sec == ".bss" || sec == ".tbss")
+                    && let Ok(sz) = sz_str.parse::<u64>()
                 {
-                    let nm_out = std::process::Command::new("nm")
-                        .args(["-S", "--size-sort"])
-                        .arg(&out_bin)
-                        .output()
-                        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-                        .unwrap_or_default();
-                    let bss_syms: String = nm_out
-                        .lines()
-                        .filter(|l| l.contains(" b ") || l.contains(" B "))
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    panic!(
-                        "total_ram_upper_bound ({}) must cover linked ELF .bss ({bss_bytes} B); static_runtime_tables={}, static_groups={}\n.bss symbols:\n{bss_syms}",
-                        cap.total_ram_upper_bound,
-                        cap.static_runtime_tables_bytes,
-                        cap.static_groups_bytes
-                    );
+                    if sec == ".bss" {
+                        saw_bss = true;
+                    }
+                    bss_bytes += sz;
                 }
+            }
+            assert!(
+                saw_bss && bss_bytes >= zil_check::ASYNC_RUNTIME_GLOBAL_TABLES_BYTES,
+                "expected `.bss` >= {} B in `size -A` output:\n{stdout}",
+                zil_check::ASYNC_RUNTIME_GLOBAL_TABLES_BYTES
+            );
+            if cap.total_ram_upper_bound < bss_bytes {
+                let nm_out = std::process::Command::new("nm")
+                    .args(["-S", "--size-sort"])
+                    .arg(&out_bin)
+                    .output()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                    .unwrap_or_default();
+                let bss_syms: String = nm_out
+                    .lines()
+                    .filter(|l| l.contains(" b ") || l.contains(" B "))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                panic!(
+                    "total_ram_upper_bound ({}) must cover linked ELF .bss+.tbss ({bss_bytes} B); static_runtime_tables={}, static_groups={}\nsize -A:\n{stdout}\n.bss symbols:\n{bss_syms}",
+                    cap.total_ram_upper_bound,
+                    cap.static_runtime_tables_bytes,
+                    cap.static_groups_bytes
+                );
             }
         }
 
