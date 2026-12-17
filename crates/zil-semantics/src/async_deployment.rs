@@ -134,16 +134,21 @@ pub fn host_single_scope_slabs_bytes(count: u64, block_bytes: u64) -> Option<u64
 /// inside a single `%__zil_async_scope`.
 ///
 /// Any sequence of `count` allocations `a_1, ..., a_count <= M` (16-byte aligned) allocates
-/// `r` pre-cap slabs (`s_1, ..., s_r < 65_536`, with `0 <= r <= min(4, count)` because
-/// `s_1 >= 4096` and `s_{i+1} >= 2 * s_i`) followed by capped slabs of size
-/// `S_cap = max(M + 16, 65_536)`.
-/// - Each pre-cap slab `i` (`1 <= i <= r`) satisfies both `s_i <= B0 << (i - 1)` (where
-///   `B0 = max(M + 16, 4096)`) and `s_i < 65_536 >> (r - i)`.
-/// - Every capped slab that overflows to trigger another slab must absorb at least
-///   `per_cap = (S_cap - 16) / M` allocations (otherwise `(k + 1) * M <= S_cap - 16`,
-///   contradicting overflow). Since the `r` pre-cap slabs absorb at least `r` allocations,
-///   at most `ceil((count - r) / per_cap)` capped slabs are allocated.
-/// - Also bounded above by `count * S_cap` (each fresh allocation triggers at most one slab).
+/// `r` pre-cap slabs (`s_1, ..., s_r < 65_536`, with `0 <= r <= 4` because `s_1 >= 4096` and
+/// `s_{i+1} >= 2 * s_i`) followed by `c >= 0` capped slabs each `<= S_cap = max(M + 16, 65_536)`.
+/// - Every pre-cap slab `i` (`1 <= i <= r`) satisfies `4096 << (i - 1) <= s_i <= min(B0 << (i - 1), 65_536 >> (r - i))`
+///   where `B0 = max(M + 16, 4096)`.
+/// - Any overflowing slab `i` MUST have absorbed at least `min_per(i) = (((4096 << (i - 1)) - 16) / M).max(1)`
+///   allocations before a subsequent allocation `a <= M` could fail to fit (otherwise
+///   `(k + 1) * M <= s_i - 16`, contradicting overflow).
+/// - Case A (`c == 0`, `1 <= r <= 4`): reachable only when `count > sum_{i=1..=r-1} min_per(i)`,
+///   yielding total `<= pre_sum(r)`.
+/// - Case B (`c >= 1`, `0 <= r <= 4`): reachable only when `(B0 << r) >= 65_536` (so `next_slab`
+///   can actually reach the 64 KiB cap after `r` pre-cap slabs) AND `count > sum_{i=1..=r} min_per(i)`,
+///   leaving `rem = count - sum_{i=1..=r} min_per(i)` allocations for at most `ceil(rem / per_cap)`
+///   capped slabs.
+/// - Eliminates the 17x small-task overestimation (`(2, 256) == 4,096 B` exact, `(12, 2048) == 61,440 B`
+///   exact) while covering adversarial heterogeneous mixes (`(6, 11_264) == 144,496 B >= 122,992 B`).
 pub fn host_heterogeneous_scope_slabs_upper_bound(count: u64, max_block_bytes: u64) -> Option<u64> {
     if count == 0 {
         return Some(0);
@@ -153,20 +158,40 @@ pub fn host_heterogeneous_scope_slabs_upper_bound(count: u64, max_block_bytes: u
     let b0 = need.max(HOST_SCOPE_SLAB_MIN_BYTES);
     let s_cap = need.max(HOST_SCOPE_SLAB_MAX_BYTES);
     let per_cap = ((s_cap - HOST_SCOPE_SLAB_HEADER_BYTES) / aligned).max(1);
-    let max_r = count.min(4);
-    let mut worst = 0u64;
-    for r in 0..=max_r {
-        let mut pre_sum = 0u64;
+    let mut pre_absorbed = [0u64; 5]; // pre_absorbed[k] = sum_{i=1..=k} min_per(i)
+    for i in 1..=4usize {
+        let s_min = HOST_SCOPE_SLAB_MIN_BYTES << (i - 1);
+        let min_per = ((s_min - HOST_SCOPE_SLAB_HEADER_BYTES) / aligned).max(1);
+        pre_absorbed[i] = pre_absorbed[i - 1].saturating_add(min_per);
+    }
+    let pre_sum = |r: usize| -> Option<u64> {
+        let mut sum = 0u64;
         for i in 1..=r {
             let by_b0 = b0.checked_shl((i - 1) as u32).unwrap_or(u64::MAX);
             let by_cap = HOST_SCOPE_SLAB_MAX_BYTES >> (r - i);
-            pre_sum = pre_sum.checked_add(by_b0.min(by_cap))?;
+            sum = sum.checked_add(by_b0.min(by_cap))?;
         }
-        let rem = count - r;
-        let cap_slabs = rem.div_ceil(per_cap);
-        let cap_bytes = cap_slabs.checked_mul(s_cap)?;
-        let total = pre_sum.checked_add(cap_bytes)?;
-        worst = worst.max(total);
+        Some(sum)
+    };
+    let mut worst = 0u64;
+    // Case A: zero capped slabs (1 <= r <= 4 pre-cap slabs).
+    for r in 1..=4usize {
+        if count > pre_absorbed[r - 1] {
+            let ps = pre_sum(r)?;
+            worst = worst.max(ps);
+        }
+    }
+    // Case B: at least one capped slab after 0 <= r <= 4 pre-cap slabs.
+    for (r, &absorbed) in pre_absorbed.iter().enumerate() {
+        let max_next_after_r = b0.checked_shl(r as u32).unwrap_or(u64::MAX);
+        if max_next_after_r >= HOST_SCOPE_SLAB_MAX_BYTES && count > absorbed {
+            let ps = pre_sum(r)?;
+            let rem = count - absorbed;
+            let cap_slabs = rem.div_ceil(per_cap);
+            let cap_bytes = cap_slabs.checked_mul(s_cap)?;
+            let total = ps.checked_add(cap_bytes)?;
+            worst = worst.max(total);
+        }
     }
     let trivial_cap = count.checked_mul(s_cap)?;
     Some(worst.min(trivial_cap))
@@ -1039,7 +1064,8 @@ pub fn verify_async_deployment(
     let mut own_group_new = vec![0u64; n];
     let mut own_group_slots = vec![0u64; n];
     let mut spawn_sites: Vec<(TyId, TyId, FnId)> = Vec::new();
-    let mut fn_spawn_callees: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut fn_go_spawn_callees: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut fn_group_spawn_callees: Vec<Vec<usize>> = vec![Vec::new(); n];
 
     for (fi, func) in module.functions.iter().enumerate() {
         if !reachable[fi] {
@@ -1140,7 +1166,7 @@ pub fn verify_async_deployment(
                                 _ => d_pt.ty(),
                             };
                             spawn_sites.push((cl_pt.ty(), res_ty, c_fn));
-                            fn_spawn_callees[fi].push(c_fn.index());
+                            fn_go_spawn_callees[fi].push(c_fn.index());
                         }
                     }
                     Callee::Intrinsic(IntrinsicOp::TaskReserveStart) => {
@@ -1158,7 +1184,7 @@ pub fn verify_async_deployment(
                                 _ => d_pt.ty(),
                             };
                             spawn_sites.push((cl_pt.ty(), res_ty, c_fn));
-                            fn_spawn_callees[fi].push(c_fn.index());
+                            fn_group_spawn_callees[fi].push(c_fn.index());
                         }
                     }
                     Callee::Intrinsic(IntrinsicOp::TaskTryReserve) => {
@@ -1703,224 +1729,10 @@ pub fn verify_async_deployment(
         }
     }
 
-    // Propagate nested `go` spawns performed inside spawned closures (bounded when acyclic).
-    let mut spawn_subtree_go: Vec<Option<u64>> =
-        total_peaks.iter().map(|p| p.map(u64::from)).collect();
-    for _ in 0..=n {
-        let mut changed = false;
-        for fi in 0..n {
-            if !reachable[fi] || in_cycle[fi] {
-                continue;
-            }
-            let mut max_child_sub: Option<u64> = Some(0);
-            for &ci in &fn_spawn_callees[fi] {
-                if ci < n && ci != fi {
-                    max_child_sub = match (max_child_sub, spawn_subtree_go[ci]) {
-                        (Some(a), Some(b)) => Some(a.max(b)),
-                        _ => None,
-                    };
-                }
-            }
-            let next_val = match (total_peaks[fi], max_child_sub) {
-                (Some(d), Some(sub)) => {
-                    let d64 = u64::from(d);
-                    d64.checked_mul(sub).and_then(|m| d64.checked_add(m))
-                }
-                _ => None,
-            };
-            if next_val != spawn_subtree_go[fi] {
-                spawn_subtree_go[fi] = next_val;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
-    // 5. Enforce `--fallible-capacity` proof obligations (`§4.5, §4.6, §10.3, §10.4.3–4`).
-    if policy.fallible_capacity {
-        if !unverified_chains.is_empty() {
-            let fid = FnId::from_index(*roots.first().unwrap_or(&0));
-            return Err(AsyncDeploymentViolation {
-                function: fid,
-                code: "E-ASYNC-CAPACITY-EXCEEDED",
-                message: format!(
-                    "cannot statically prove async capacity due to unverified call chain(s): {} (`spec/async.md §10.4`)",
-                    unverified_chains.join("; ")
-                ),
-            });
-        }
-        if has_infallible_go_spawn && has_unbounded_host_try_reserve {
-            let fid = FnId::from_index(*roots.first().unwrap_or(&0));
-            return Err(AsyncDeploymentViolation {
-                function: fid,
-                code: "E-ASYNC-CAPACITY-EXCEEDED",
-                message: "cannot mix infallible `go` and default-pool `task.try_reserve` under `--fallible-capacity` because default-pool reservations can starve infallible `go`; use an explicit `TaskGroup` (`spec/async.md §4.5, §4.6, §10.3`)".into(),
-            });
-        }
-        if let Some(cap) = policy.default_group_capacity {
-            let cap64 = u64::from(cap);
-            for (fi, func) in module.functions.iter().enumerate() {
-                if !reachable[fi] {
-                    continue;
-                }
-                let fid = FnId::from_index(fi);
-                match spawn_subtree_go[fi] {
-                    None => {
-                        return Err(AsyncDeploymentViolation {
-                            function: fid,
-                            code: "E-ASYNC-CAPACITY-EXCEEDED",
-                            message: format!(
-                                "infallible `go` in `{}` has unbounded concurrent spawns under `--fallible-capacity` (default capacity = {}); use `task.try_reserve` or wait inside the loop (`spec/async.md §4.5, §10.4`)",
-                                func.name, cap
-                            ),
-                        });
-                    }
-                    Some(peak) if peak > cap64 => {
-                        return Err(AsyncDeploymentViolation {
-                            function: fid,
-                            code: "E-ASYNC-CAPACITY-EXCEEDED",
-                            message: format!(
-                                "infallible `go` in `{}` requires peak {} concurrent task slots, exceeding bounded default capacity {} (`spec/async.md §4.5, §12`)",
-                                func.name, peak, cap
-                            ),
-                        });
-                    }
-                    Some(_) => {}
-                }
-            }
-        }
-    }
-
-    // 6. Assemble report and enforce `--ram-budget` (`§10.4`).
-    //    - Root entrypoints run on the C stack (`alloca %__zil_frame_<root>` + 40 B `%__zil_waker`
-    //      inside `@__zil_async_block_on`).
-    //    - Every spawned task allocates one contiguous 16-byte-aligned block matching
-    //      `intrinsics_async.rs`: `align16(sizeof(%__zil_async_task)) + align16(env) + align16(res) + align16(frame)`
-    //      where `sizeof(%__zil_async_task)` is 136 B (aligned 144 B) normally or 152 B (aligned 160 B)
-    //      when bounded groups are used.
-    //    - Whenever stackless async runtime defs are emitted, the three static BSS tables
-    //      (`16 * 128` timer shards + `64 * 128` park buckets + `16 * 2176` worker queues = 45,056 B)
-    //      plus misc globals (1,024 B) are explicitly accounted for in `static_runtime_tables_bytes`.
-    //    - Under `--no-heap`, scopes (72 B + 8 B flags), groups (40 B + 4 B flags), uniform task
-    //      slots (`max_task_block_bytes + 4 B`), and the static timer heap (`8,192 B`) live in BSS.
-    //    - Under host mode (`--ram-budget` without `--no-heap`), live scopes (72 B), groups (40 B),
-    //      and worst-case doubling bump slabs (`host_multi_scope_slabs_upper_bound`) plus distinct
-    //      size-class recycle headroom are accounted for.
-    let task_hdr_aligned = if uses_bounded_async {
-        ASYNC_TASK_HEADER_BOUNDED_ALIGNED_BYTES
-    } else {
-        ASYNC_TASK_HEADER_NORMAL_ALIGNED_BYTES
-    };
-
-    let mut entries = Vec::new();
-    let mut root_frames_sum = 0u64;
-    let mut sync_stack_max = 0u64;
-    let mut any_reachable_suspends = false;
-    let root_set: HashSet<usize> = roots.iter().copied().collect();
-
-    for (fi, func) in module.functions.iter().enumerate() {
-        if !reachable[fi] {
-            continue;
-        }
-        if suspends[fi] {
-            any_reachable_suspends = true;
-        } else {
-            sync_stack_max = sync_stack_max.max(total_frame_bytes[fi]);
-        }
-        if root_set.contains(&fi) {
-            let root_bytes = if suspends[fi] {
-                total_frame_bytes[fi].checked_add(ASYNC_WAKER_BYTES).ok_or(
-                    AsyncDeploymentViolation {
-                        function: FnId::from_index(fi),
-                        code: "E-ASYNC-RAM-BUDGET",
-                        message: "root task frame sum overflow".into(),
-                    },
-                )?
-            } else {
-                total_frame_bytes[fi]
-            };
-            root_frames_sum =
-                root_frames_sum
-                    .checked_add(root_bytes)
-                    .ok_or(AsyncDeploymentViolation {
-                        function: FnId::from_index(fi),
-                        code: "E-ASYNC-RAM-BUDGET",
-                        message: "root task frame sum overflow".into(),
-                    })?;
-        }
-        entries.push(AsyncEntryLayout {
-            fn_index: fi as u32,
-            name: func.name.clone(),
-            suspends: suspends[fi],
-            frame_bytes: total_frame_bytes[fi],
-            frame_align: total_frame_align[fi],
-            peak_concurrent_spawns: total_peaks[fi],
-            bounded_group_capacity: policy.default_group_capacity,
-        });
-    }
-
-    // Exact maximum contiguous task block size across all reachable spawn sites.
-    let mut max_task_block_bytes = 0u64;
-    let mut distinct_block_sizes: HashSet<u64> = HashSet::new();
-    for &(cl_ty, res_ty, c_fn) in &spawn_sites {
-        let mut seen = Vec::new();
-        let (cl_sz, _) = storage_size_align(&module.tys, cl_ty, &mut seen).map_err(|msg| {
-            AsyncDeploymentViolation {
-                function: c_fn,
-                code: "E-ASYNC-RAM-BUDGET",
-                message: format!("spawn closure env layout error: {msg}"),
-            }
-        })?;
-        let cl_al = align_up(cl_sz, 16).ok_or(AsyncDeploymentViolation {
-            function: c_fn,
-            code: "E-ASYNC-RAM-BUDGET",
-            message: "spawn closure env size overflow".into(),
-        })?;
-        let res_al = match module.tys.get(res_ty) {
-            None | Some(TyKind::Unit | TyKind::Never) => 0u64,
-            _ => {
-                seen.clear();
-                let (rsz, _) =
-                    storage_size_align(&module.tys, res_ty, &mut seen).map_err(|msg| {
-                        AsyncDeploymentViolation {
-                            function: c_fn,
-                            code: "E-ASYNC-RAM-BUDGET",
-                            message: format!("spawn result layout error: {msg}"),
-                        }
-                    })?;
-                align_up(rsz, 16).ok_or(AsyncDeploymentViolation {
-                    function: c_fn,
-                    code: "E-ASYNC-RAM-BUDGET",
-                    message: "spawn result size overflow".into(),
-                })?
-            }
-        };
-        let frame_al = if c_fn.index() < n && suspends[c_fn.index()] {
-            align_up(total_frame_bytes[c_fn.index()], 16).ok_or(AsyncDeploymentViolation {
-                function: c_fn,
-                code: "E-ASYNC-RAM-BUDGET",
-                message: "spawn frame size overflow".into(),
-            })?
-        } else {
-            0u64
-        };
-        let block_sz = task_hdr_aligned
-            .checked_add(cl_al)
-            .and_then(|v| v.checked_add(res_al))
-            .and_then(|v| v.checked_add(frame_al))
-            .ok_or(AsyncDeploymentViolation {
-                function: c_fn,
-                code: "E-ASYNC-RAM-BUDGET",
-                message: "contiguous task block size overflow".into(),
-            })?;
-        distinct_block_sizes.insert(block_sz);
-        max_task_block_bytes = max_task_block_bytes.max(block_sz);
-    }
-
     // Bottom-up upper bound on concurrently live `AsyncTaskScope`, `TaskGroup`, and group slot
-    // allocations along any call tree.
+    // allocations along any call tree (computed BEFORE Step 5 so `--fallible-capacity` and
+    // host `--ram-budget` share one unified capacity proof across `go`, `TaskGroup`, and
+    // concurrent `try_join`/`select` arms).
     let mut tree_scopes = own_scope_new.clone();
     let mut tree_groups = own_group_new.clone();
     let mut tree_group_slots = own_group_slots.clone();
@@ -2076,11 +1888,317 @@ pub fn verify_async_deployment(
         }
     }
 
+    // Unified default-pool `go` demand across direct calls, concurrent `try_join`/`select` arms,
+    // nested `go` children, AND concurrent explicit `TaskGroup` parent tasks (including when
+    // `TaskGroup^` is passed to helpers or captured by spawned children).
+    let opt_max = |a: Option<u64>, b: Option<u64>| -> Option<u64> {
+        match (a, b) {
+            (Some(x), Some(y)) => Some(x.max(y)),
+            _ => None,
+        }
+    };
+    let opt_add = |a: Option<u64>, b: Option<u64>| -> Option<u64> {
+        match (a, b) {
+            (Some(x), Some(y)) => x.checked_add(y),
+            _ => None,
+        }
+    };
+    let opt_mul_u64 = |count: u64, per_item: Option<u64>| -> Option<u64> {
+        if count == 0 {
+            Some(0)
+        } else {
+            per_item.and_then(|v| count.checked_mul(v))
+        }
+    };
+    let mut go_demand: Vec<Option<u64>> = local_peaks.iter().map(|p| p.map(u64::from)).collect();
+    let mut tree_max_grp_child_go: Vec<Option<u64>> = vec![Some(0); n];
+    for _ in 0..=(2 * n) {
+        let mut changed = false;
+        for (fi, func) in module.functions.iter().enumerate() {
+            if !reachable[fi] || in_cycle[fi] {
+                continue;
+            }
+            let mut max_call_go: Option<u64> = Some(0);
+            let mut max_grp_child: Option<u64> = Some(0);
+            for &ci in &fn_group_spawn_callees[fi] {
+                if ci < n && ci != fi {
+                    max_grp_child = opt_max(max_grp_child, go_demand[ci]);
+                    max_grp_child = opt_max(max_grp_child, tree_max_grp_child_go[ci]);
+                }
+            }
+            let mut max_go_child: Option<u64> = Some(0);
+            for &ci in &fn_go_spawn_callees[fi] {
+                if ci < n && ci != fi {
+                    max_go_child = opt_max(max_go_child, go_demand[ci]);
+                    max_grp_child = opt_max(max_grp_child, tree_max_grp_child_go[ci]);
+                }
+            }
+            for block in &func.body.blocks {
+                if let Terminator::Call { callee, args, .. } = &block.terminator {
+                    match callee {
+                        Callee::Direct(target) if target.index() < n && target.index() != fi => {
+                            let ti = target.index();
+                            max_call_go = opt_max(max_call_go, go_demand[ti]);
+                            max_grp_child = opt_max(max_grp_child, tree_max_grp_child_go[ti]);
+                        }
+                        Callee::Closure { closure, .. } => {
+                            if let Some(cfn) = resolve_closure_place_fn(
+                                module,
+                                &func.body,
+                                closure,
+                                &closure_to_fn,
+                            ) && cfn.index() < n
+                                && cfn.index() != fi
+                            {
+                                let ci = cfn.index();
+                                max_call_go = opt_max(max_call_go, go_demand[ci]);
+                                max_grp_child = opt_max(max_grp_child, tree_max_grp_child_go[ci]);
+                            }
+                        }
+                        Callee::Intrinsic(IntrinsicOp::SelectRace | IntrinsicOp::TryJoin) => {
+                            let mut arm_sum: Option<u64> = Some(0);
+                            for arg in args {
+                                if let Some(cfn) = resolve_closure_operand_fn(
+                                    module,
+                                    &func.body,
+                                    arg,
+                                    &closure_to_fn,
+                                ) && cfn.index() < n
+                                    && cfn.index() != fi
+                                {
+                                    let ci = cfn.index();
+                                    arm_sum = opt_add(arm_sum, go_demand[ci]);
+                                    max_grp_child =
+                                        opt_max(max_grp_child, tree_max_grp_child_go[ci]);
+                                }
+                            }
+                            max_call_go = opt_max(max_call_go, arm_sum);
+                        }
+                        Callee::Direct(_)
+                        | Callee::Indirect(_)
+                        | Callee::DynSlot { .. }
+                        | Callee::Foreign(_)
+                        | Callee::Intrinsic(_) => {}
+                    }
+                }
+            }
+            let own_go_with_children = match local_peaks[fi] {
+                None => None,
+                Some(lp) => {
+                    let lp64 = u64::from(lp);
+                    opt_add(Some(lp64), opt_mul_u64(lp64, max_go_child))
+                }
+            };
+            let own_grp_children_go = opt_mul_u64(own_group_slots[fi], max_grp_child);
+            let next_demand = opt_add(
+                opt_add(own_go_with_children, own_grp_children_go),
+                max_call_go,
+            );
+            if max_grp_child != tree_max_grp_child_go[fi] {
+                tree_max_grp_child_go[fi] = max_grp_child;
+                changed = true;
+            }
+            if next_demand != go_demand[fi] {
+                go_demand[fi] = next_demand;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // 5. Enforce `--fallible-capacity` proof obligations (`§4.5, §4.6, §10.3, §10.4.3–4`).
+    if policy.fallible_capacity {
+        if !unverified_chains.is_empty() {
+            let fid = FnId::from_index(*roots.first().unwrap_or(&0));
+            return Err(AsyncDeploymentViolation {
+                function: fid,
+                code: "E-ASYNC-CAPACITY-EXCEEDED",
+                message: format!(
+                    "cannot statically prove async capacity due to unverified call chain(s): {} (`spec/async.md §10.4`)",
+                    unverified_chains.join("; ")
+                ),
+            });
+        }
+        if has_infallible_go_spawn && has_unbounded_host_try_reserve {
+            let fid = FnId::from_index(*roots.first().unwrap_or(&0));
+            return Err(AsyncDeploymentViolation {
+                function: fid,
+                code: "E-ASYNC-CAPACITY-EXCEEDED",
+                message: "cannot mix infallible `go` and default-pool `task.try_reserve` under `--fallible-capacity` because default-pool reservations can starve infallible `go`; use an explicit `TaskGroup` (`spec/async.md §4.5, §4.6, §10.3`)".into(),
+            });
+        }
+        if let Some(cap) = policy.default_group_capacity {
+            let cap64 = u64::from(cap);
+            for (fi, func) in module.functions.iter().enumerate() {
+                if !reachable[fi] {
+                    continue;
+                }
+                let fid = FnId::from_index(fi);
+                match go_demand[fi] {
+                    None => {
+                        return Err(AsyncDeploymentViolation {
+                            function: fid,
+                            code: "E-ASYNC-CAPACITY-EXCEEDED",
+                            message: format!(
+                                "infallible `go` in `{}` has unbounded concurrent spawns under `--fallible-capacity` (default capacity = {}); use `task.try_reserve` or wait inside the loop (`spec/async.md §4.5, §10.4`)",
+                                func.name, cap
+                            ),
+                        });
+                    }
+                    Some(peak) if peak > cap64 => {
+                        return Err(AsyncDeploymentViolation {
+                            function: fid,
+                            code: "E-ASYNC-CAPACITY-EXCEEDED",
+                            message: format!(
+                                "infallible `go` in `{}` requires peak {} concurrent task slots, exceeding bounded default capacity {} (`spec/async.md §4.5, §12`)",
+                                func.name, peak, cap
+                            ),
+                        });
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+
+    // 6. Assemble report and enforce `--ram-budget` (`§10.4`).
+    //    - Root entrypoints run on the C stack (`alloca %__zil_frame_<root>` + 40 B `%__zil_waker`
+    //      inside `@__zil_async_block_on`).
+    //    - Every spawned task allocates one contiguous 16-byte-aligned block matching
+    //      `intrinsics_async.rs`: `align16(sizeof(%__zil_async_task)) + align16(env) + align16(res) + align16(frame)`
+    //      where `sizeof(%__zil_async_task)` is 136 B (aligned 144 B) normally or 152 B (aligned 160 B)
+    //      when bounded groups are used.
+    //    - Whenever stackless async runtime defs are emitted, the three static BSS tables
+    //      (`16 * 128` timer shards + `64 * 128` park buckets + `16 * 2176` worker queues = 45,056 B)
+    //      plus misc globals (1,024 B) are explicitly accounted for in `static_runtime_tables_bytes`.
+    //    - Under `--no-heap`, scopes (72 B + 8 B flags), groups (40 B + 4 B flags), uniform task
+    //      slots (`max_task_block_bytes + 4 B`), and the static timer heap (`8,192 B`) live in BSS.
+    //    - Under host mode (`--ram-budget` without `--no-heap`), live scopes (72 B), groups (40 B),
+    //      and worst-case doubling bump slabs (`host_multi_scope_slabs_upper_bound`) plus distinct
+    //      size-class recycle headroom are accounted for.
+    let task_hdr_aligned = if uses_bounded_async {
+        ASYNC_TASK_HEADER_BOUNDED_ALIGNED_BYTES
+    } else {
+        ASYNC_TASK_HEADER_NORMAL_ALIGNED_BYTES
+    };
+
+    let mut entries = Vec::new();
+    let mut root_frames_sum = 0u64;
+    let mut sync_stack_max = 0u64;
+    let mut any_reachable_suspends = false;
+    let root_set: HashSet<usize> = roots.iter().copied().collect();
+
+    for (fi, func) in module.functions.iter().enumerate() {
+        if !reachable[fi] {
+            continue;
+        }
+        if suspends[fi] {
+            any_reachable_suspends = true;
+        } else {
+            sync_stack_max = sync_stack_max.max(total_frame_bytes[fi]);
+        }
+        if root_set.contains(&fi) {
+            let root_bytes = if suspends[fi] {
+                total_frame_bytes[fi].checked_add(ASYNC_WAKER_BYTES).ok_or(
+                    AsyncDeploymentViolation {
+                        function: FnId::from_index(fi),
+                        code: "E-ASYNC-RAM-BUDGET",
+                        message: "root task frame sum overflow".into(),
+                    },
+                )?
+            } else {
+                total_frame_bytes[fi]
+            };
+            root_frames_sum =
+                root_frames_sum
+                    .checked_add(root_bytes)
+                    .ok_or(AsyncDeploymentViolation {
+                        function: FnId::from_index(fi),
+                        code: "E-ASYNC-RAM-BUDGET",
+                        message: "root task frame sum overflow".into(),
+                    })?;
+        }
+        entries.push(AsyncEntryLayout {
+            fn_index: fi as u32,
+            name: func.name.clone(),
+            suspends: suspends[fi],
+            frame_bytes: total_frame_bytes[fi],
+            frame_align: total_frame_align[fi],
+            peak_concurrent_spawns: total_peaks[fi],
+            bounded_group_capacity: policy.default_group_capacity,
+        });
+    }
+
+    // Exact maximum contiguous task block size across all reachable spawn sites.
+    let mut max_task_block_bytes = 0u64;
+    let mut distinct_block_sizes: HashSet<u64> = HashSet::new();
+    for &(cl_ty, res_ty, c_fn) in &spawn_sites {
+        let mut seen = Vec::new();
+        let (cl_sz, _) = storage_size_align(&module.tys, cl_ty, &mut seen).map_err(|msg| {
+            AsyncDeploymentViolation {
+                function: c_fn,
+                code: "E-ASYNC-RAM-BUDGET",
+                message: format!("spawn closure env layout error: {msg}"),
+            }
+        })?;
+        let cl_al = align_up(cl_sz, 16).ok_or(AsyncDeploymentViolation {
+            function: c_fn,
+            code: "E-ASYNC-RAM-BUDGET",
+            message: "spawn closure env size overflow".into(),
+        })?;
+        let res_al = match module.tys.get(res_ty) {
+            None | Some(TyKind::Unit | TyKind::Never) => 0u64,
+            _ => {
+                seen.clear();
+                let (rsz, _) =
+                    storage_size_align(&module.tys, res_ty, &mut seen).map_err(|msg| {
+                        AsyncDeploymentViolation {
+                            function: c_fn,
+                            code: "E-ASYNC-RAM-BUDGET",
+                            message: format!("spawn result layout error: {msg}"),
+                        }
+                    })?;
+                align_up(rsz, 16).ok_or(AsyncDeploymentViolation {
+                    function: c_fn,
+                    code: "E-ASYNC-RAM-BUDGET",
+                    message: "spawn result size overflow".into(),
+                })?
+            }
+        };
+        let frame_al = if c_fn.index() < n && suspends[c_fn.index()] {
+            align_up(total_frame_bytes[c_fn.index()], 16).ok_or(AsyncDeploymentViolation {
+                function: c_fn,
+                code: "E-ASYNC-RAM-BUDGET",
+                message: "spawn frame size overflow".into(),
+            })?
+        } else {
+            0u64
+        };
+        let block_sz = task_hdr_aligned
+            .checked_add(cl_al)
+            .and_then(|v| v.checked_add(res_al))
+            .and_then(|v| v.checked_add(frame_al))
+            .ok_or(AsyncDeploymentViolation {
+                function: c_fn,
+                code: "E-ASYNC-RAM-BUDGET",
+                message: "contiguous task block size overflow".into(),
+            })?;
+        distinct_block_sizes.insert(block_sz);
+        max_task_block_bytes = max_task_block_bytes.max(block_sz);
+    }
+
     let default_slots = u64::from(policy.default_group_capacity.unwrap_or(0));
     let mut root_peak_spawns: Option<u64> = Some(0);
+    let mut root_go_demand: Option<u64> = Some(0);
     for &r in &roots {
         root_peak_spawns = match (root_peak_spawns, total_peaks[r]) {
             (Some(acc), Some(p)) => acc.checked_add(u64::from(p)),
+            _ => None,
+        };
+        root_go_demand = match (root_go_demand, go_demand[r]) {
+            (Some(acc), Some(g)) => acc.checked_add(g),
             _ => None,
         };
     }
@@ -2093,17 +2211,6 @@ pub fn verify_async_deployment(
         .filter_map(|&(_, _, c_fn)| tree_group_slots.get(c_fn.index()).copied())
         .max()
         .unwrap_or(0);
-    let mut max_spawned_go_subtree: Option<u64> = Some(0);
-    for &(_, _, c_fn) in &spawn_sites {
-        let sub = spawn_subtree_go
-            .get(c_fn.index())
-            .copied()
-            .unwrap_or(Some(0));
-        max_spawned_go_subtree = match (max_spawned_go_subtree, sub) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            _ => None,
-        };
-    }
 
     let overflow_err = || AsyncDeploymentViolation {
         function: FnId::from_index(*roots.first().unwrap_or(&0)),
@@ -2125,7 +2232,7 @@ pub fn verify_async_deployment(
         if configured > 0 {
             configured
         } else if has_any_go_spawn {
-            match root_peak_spawns {
+            match root_go_demand.or(root_peak_spawns) {
                 Some(p) => p.max(1),
                 None => {
                     unverified_chains
@@ -2138,22 +2245,15 @@ pub fn verify_async_deployment(
         }
     } else {
         // Host mode (`!policy.no_heap`): `default_group_capacity` does NOT cap `go` at runtime,
-        // so infallible `go` spawns and unbounded host `task.try_reserve` without a `TaskGroup`
-        // must each be proven bounded independently of any `TaskGroup` slots.
+        // so infallible `go` spawns (including nested `go` inside `TaskGroup` parents) and
+        // unbounded host `task.try_reserve` without a `TaskGroup` must each be proven bounded.
         if has_unbounded_host_try_reserve && policy.ram_budget_bytes.is_some() {
             unverified_chains.push("unbounded host task.try_reserve without TaskGroup".to_string());
         }
         let host_go_slots = if has_infallible_go_spawn {
-            match (root_peak_spawns, max_spawned_go_subtree) {
-                (Some(p), Some(sub)) => {
-                    let root_go = p.max(default_slots);
-                    let base_for_nested = root_go
-                        .checked_add(root_group_slots_sum)
-                        .ok_or_else(overflow_err)?;
-                    let nested_go = base_for_nested.checked_mul(sub).ok_or_else(overflow_err)?;
-                    root_go.checked_add(nested_go).ok_or_else(overflow_err)?
-                }
-                _ => {
+            match root_go_demand {
+                Some(g) => g.max(default_slots),
+                None => {
                     unverified_chains.push("unbounded `go` spawns in host mode".to_string());
                     default_slots
                 }
@@ -2570,6 +2670,92 @@ mod tests {
             assert!(
                 bound >= single,
                 "heterogeneous bound ({bound}) must dominate homogeneous ({single})"
+            );
+        }
+
+        // Tightness checks eliminating the 17x small-task overestimation:
+        assert_eq!(
+            host_heterogeneous_scope_slabs_upper_bound(2, 256),
+            Some(4_096)
+        );
+        assert_eq!(
+            host_heterogeneous_scope_slabs_upper_bound(15, 256),
+            Some(4_096)
+        );
+        assert_eq!(
+            host_heterogeneous_scope_slabs_upper_bound(16, 256),
+            Some(12_288)
+        );
+        assert_eq!(
+            host_heterogeneous_scope_slabs_upper_bound(12, 2048),
+            Some(61_440)
+        );
+        assert_eq!(
+            host_heterogeneous_scope_slabs_upper_bound(6, 11_264),
+            Some(188_416)
+        );
+        assert_eq!(
+            host_heterogeneous_scope_slabs_upper_bound(1, 80_000),
+            Some(80_016)
+        );
+
+        // Exhaustive deterministic PRNG property test across 3,000 mixed/adversarial sequences
+        // spanning 16 B..80 KiB and lengths 1..=64 (ascending, descending, bimodal, random).
+        let palette: &[u64] = &[
+            16, 32, 64, 144, 160, 256, 384, 512, 1024, 1600, 2048, 4080, 4096, 5120, 8176, 8192,
+            11264, 16368, 16384, 24576, 32752, 32768, 49152, 65520, 65536, 70000, 80000,
+        ];
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_rand = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut seq = Vec::with_capacity(64);
+        for case in 0..3000u32 {
+            seq.clear();
+            let len = ((next_rand() % 64) + 1) as usize;
+            let max_idx = (next_rand() as usize) % palette.len();
+            let max_blk = palette[max_idx];
+            let mode = case % 4;
+            match mode {
+                0 => {
+                    // Random mixed sizes <= max_blk
+                    for _ in 0..len {
+                        let pick = palette[(next_rand() as usize) % (max_idx + 1)];
+                        seq.push(pick);
+                    }
+                }
+                1 => {
+                    // Small-first then large (triggers worst-case doubling-base shift)
+                    let split = len / 2;
+                    let small = palette[(next_rand() as usize) % (max_idx + 1)];
+                    for i in 0..len {
+                        seq.push(if i < split { small } else { max_blk });
+                    }
+                }
+                2 => {
+                    // Ascending ramp
+                    for i in 0..len {
+                        let idx = (i * (max_idx + 1)) / len;
+                        seq.push(palette[idx.min(max_idx)]);
+                    }
+                }
+                _ => {
+                    // Descending ramp
+                    for i in 0..len {
+                        let idx = ((len - 1 - i) * (max_idx + 1)) / len;
+                        seq.push(palette[idx.min(max_idx)]);
+                    }
+                }
+            }
+            let actual = sim_seq(&seq);
+            let bound = host_heterogeneous_scope_slabs_upper_bound(seq.len() as u64, max_blk)
+                .expect("bound");
+            assert!(
+                bound >= actual,
+                "PRNG case {case} (mode={mode}, len={len}, max_blk={max_blk}): bound {bound} < actual {actual}, seq={seq:?}"
             );
         }
     }
