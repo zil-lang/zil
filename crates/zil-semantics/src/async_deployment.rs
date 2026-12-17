@@ -69,8 +69,8 @@ pub const HOST_SCOPE_SLAB_MIN_BYTES: u64 = 4096;
 pub const HOST_SCOPE_SLAB_MAX_BYTES: u64 = 65_536;
 /// Host-mode bump-slab chunk header (`{ ptr next, i64 _pad }`, `task.rs`).
 pub const HOST_SCOPE_SLAB_HEADER_BYTES: u64 = 16;
-/// Static BSS timer pool backing under `--no-heap` (`16 shards * 64 ptr slots`).
-pub const NO_HEAP_TIMER_POOL_BYTES: u64 = 16 * 64 * 8;
+/// Under `--no-heap`, timer shards link `%__zil_wait_node` intrusively (zero extra BSS, no per-shard cap).
+pub const NO_HEAP_TIMER_POOL_BYTES: u64 = 0;
 const DIRECT_FRAME_OVERHEAD_BYTES: u64 = 16;
 const BASE_SYNC_STACK_RESERVE_BYTES: u64 = 1024;
 const LOOP_WIDEN_LIMIT: u32 = 32;
@@ -1848,6 +1848,7 @@ pub fn verify_async_deployment(
             if uses_stackless_async {
                 let s_slots = live_scopes_bound.max(1);
                 let t_slots = effective_task_slots.max(1);
+                let d_slots = default_slots.min(t_slots);
                 let t_bytes = max_task_block_bytes.max(160);
                 let g_slots = if uses_bounded_async {
                     live_groups_bound.max(1)
@@ -1856,7 +1857,7 @@ pub fn verify_async_deployment(
                 };
                 // Matches `task.rs` + `group.rs` + `timer.rs` BSS allocations verbatim:
                 // scopes (`72 + 4 used + 4 busy`), tasks (`t_bytes + 4 used`),
-                // groups (`40 + 4 used`), and timer heap slots (`8,192 B`).
+                // groups (`40 + 4 used`), and intrusive timers (`0 B` extra).
                 let scope_pool_bytes = s_slots.checked_mul(ASYNC_SCOPE_BYTES + 8);
                 let task_pool_bytes = t_bytes
                     .checked_add(4)
@@ -1876,6 +1877,7 @@ pub fn verify_async_deployment(
                     Some(NoHeapAsyncStoragePlan {
                         scope_slots: s_slots,
                         group_slots: g_slots,
+                        default_task_slots: d_slots,
                         task_slots: t_slots,
                         task_slot_bytes: t_bytes,
                     }),

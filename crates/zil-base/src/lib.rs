@@ -623,6 +623,7 @@ pub struct AsyncEntryLayout {
 pub struct NoHeapAsyncStoragePlan {
     pub scope_slots: u64,
     pub group_slots: u64,
+    pub default_task_slots: u64,
     pub task_slots: u64,
     pub task_slot_bytes: u64,
 }

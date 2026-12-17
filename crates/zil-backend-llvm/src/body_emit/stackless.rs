@@ -1639,7 +1639,10 @@ impl<'a> FnEmitter<'a> {
             self.out,
             "  {rc_p} = getelementptr inbounds %__zil_async_task, ptr {t}, i32 0, i32 5"
         );
-        let _ = writeln!(self.out, "  store i32 1, ptr {rc_p}");
+        let _ = writeln!(
+            self.out,
+            "  store atomic i32 1, ptr {rc_p} release, align 4"
+        );
         let cx = BackendPlaceCx {
             body: self.body,
             tys: self.tys(),
@@ -1743,6 +1746,10 @@ impl<'a> FnEmitter<'a> {
                 self.out,
                 "  call void @__zil_async_task_drop_result(ptr {t})"
             );
+            let _ = writeln!(
+                self.out,
+                "  call void @__zil_async_task_drop_handle(ptr {t})"
+            );
             let _ = writeln!(self.out, "  br label %bb{}", cbb.0);
             let _ = writeln!(self.out, "__zil_tc_mk_{state_id}:");
         }
@@ -1769,7 +1776,10 @@ impl<'a> FnEmitter<'a> {
                 self.out,
                 "  {rc_p} = getelementptr inbounds %__zil_async_task, ptr {t}, i32 0, i32 5"
             );
-            let _ = writeln!(self.out, "  store i32 1, ptr {rc_p}");
+            let _ = writeln!(
+                self.out,
+                "  store atomic i32 1, ptr {rc_p} release, align 4"
+            );
             let _ = writeln!(
                 self.out,
                 "  {rp_p} = getelementptr inbounds %__zil_async_task, ptr {t}, i32 0, i32 11"
@@ -1812,7 +1822,10 @@ impl<'a> FnEmitter<'a> {
                 self.out,
                 "  {rc_p} = getelementptr inbounds %__zil_async_task, ptr {t}, i32 0, i32 5"
             );
-            let _ = writeln!(self.out, "  store i32 1, ptr {rc_p}");
+            let _ = writeln!(
+                self.out,
+                "  store atomic i32 1, ptr {rc_p} release, align 4"
+            );
             let _ = writeln!(
                 self.out,
                 "  {tag1} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 0"

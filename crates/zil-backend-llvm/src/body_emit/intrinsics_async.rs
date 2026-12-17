@@ -468,10 +468,17 @@ reject:\n\
                 };
 
                 let task_mem = self.fresh();
-                let _ = writeln!(
-                    self.out,
-                    "  {task_mem} = call ptr @__zil_async_scope_alloc_task(ptr {scope_ptr}, i64 {total_sz})"
-                );
+                if let Some(res_arg) = res_ptr_arg.as_deref() {
+                    let _ = writeln!(
+                        self.out,
+                        "  {task_mem} = call ptr @__zil_async_scope_alloc_task_reserved(ptr {scope_ptr}, ptr {res_arg}, i64 {total_sz})"
+                    );
+                } else {
+                    let _ = writeln!(
+                        self.out,
+                        "  {task_mem} = call ptr @__zil_async_scope_alloc_task(ptr {scope_ptr}, i64 {total_sz})"
+                    );
+                }
                 let env_ptr = self.fresh();
                 let _ = writeln!(
                     self.out,

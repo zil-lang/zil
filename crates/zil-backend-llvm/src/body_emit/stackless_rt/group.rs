@@ -16,6 +16,7 @@ pub(super) fn emit_decls(out: &mut String) {
     out.push_str("declare i64 @__zil_async_group_available(ptr)\n");
     out.push_str("declare ptr @__zil_async_group_try_reserve(ptr)\n");
     out.push_str("declare void @__zil_async_reservation_drop(ptr)\n");
+    out.push_str("declare ptr @__zil_async_scope_alloc_task_reserved(ptr, ptr, i64)\n");
     out.push_str(
         "declare ptr @__zil_async_task_spawn_reserved(ptr, ptr, ptr, i32, ptr, ptr, ptr, ptr, ptr)\n",
     );
@@ -122,6 +123,40 @@ done:\n\
 }}\n"
         );
     }
+    let try_reserve_null_ir = if no_heap.is_some() {
+        "  %slot = call ptr @__zil_noheap_try_reserve_slot()\n\
+  ret ptr %slot\n"
+    } else {
+        "  %sent = inttoptr i64 1 to ptr\n\
+  ret ptr %sent\n"
+    };
+    let res_drop_entry_ir = if no_heap.is_some() {
+        "  %is_slot = call i1 @__zil_noheap_is_task_slot(ptr %res)\n\
+  br i1 %is_slot, label %release_noheap_slot, label %chk_grp\n\
+release_noheap_slot:\n\
+  call void @__zil_noheap_unreserve_slot(ptr %res)\n\
+  ret void\n\
+chk_grp:\n\
+  %ri = ptrtoint ptr %res to i64\n\
+  %skip = icmp ule i64 %ri, 1\n\
+  br i1 %skip, label %done, label %release_slot\n"
+    } else {
+        "  %ri = ptrtoint ptr %res to i64\n\
+  %skip = icmp ule i64 %ri, 1\n\
+  br i1 %skip, label %done, label %release_slot\n"
+    };
+    let spawn_res_entry_ir = if no_heap.is_some() {
+        "  %is_slot = call i1 @__zil_noheap_is_task_slot(ptr %res)\n\
+  br i1 %is_slot, label %unbounded, label %chk_grp\n\
+chk_grp:\n\
+  %ri = ptrtoint ptr %res to i64\n\
+  %is_grp = icmp ugt i64 %ri, 1\n\
+  br i1 %is_grp, label %bounded, label %unbounded\n"
+    } else {
+        "  %ri = ptrtoint ptr %res to i64\n\
+  %is_grp = icmp ugt i64 %ri, 1\n\
+  br i1 %is_grp, label %bounded, label %unbounded\n"
+    };
     let _ = write!(
         out,
         "define {linkage}i64 @__zil_async_group_capacity(ptr %g) {{\n\
@@ -151,8 +186,7 @@ entry:\n\
   %is_null = icmp eq ptr %g, null\n\
   br i1 %is_null, label %host_unbounded, label %try_loop\n\
 host_unbounded:\n\
-  %sent = inttoptr i64 1 to ptr\n\
-  ret ptr %sent\n\
+{try_reserve_null_ir}\
 try_loop:\n\
   %av_p = getelementptr inbounds %__zil_async_group, ptr %g, i32 0, i32 1\n\
   %cur = load atomic i64, ptr %av_p acquire, align 8\n\
@@ -172,9 +206,7 @@ full:\n\
 }}\n\
 define {linkage}void @__zil_async_reservation_drop(ptr %res) {{\n\
 entry:\n\
-  %ri = ptrtoint ptr %res to i64\n\
-  %skip = icmp ule i64 %ri, 1\n\
-  br i1 %skip, label %done, label %release_slot\n\
+{res_drop_entry_ir}\
 release_slot:\n\
   %rs_p = getelementptr inbounds %__zil_async_group, ptr %res, i32 0, i32 2\n\
   %av_p = getelementptr inbounds %__zil_async_group, ptr %res, i32 0, i32 1\n\
@@ -224,9 +256,7 @@ done:\n\
 }}\n\
 define {linkage}ptr @__zil_async_task_spawn_reserved(ptr %scope, ptr %res, ptr %task_mem, i32 %pinned, ptr %frame, ptr %poll_fn, ptr %drop_fn, ptr %res_ptr, ptr %res_drop_fn) {{\n\
 entry:\n\
-  %ri = ptrtoint ptr %res to i64\n\
-  %is_grp = icmp ugt i64 %ri, 1\n\
-  br i1 %is_grp, label %bounded, label %unbounded\n\
+{spawn_res_entry_ir}\
 bounded:\n\
   %rs_p = getelementptr inbounds %__zil_async_group, ptr %res, i32 0, i32 2\n\
   %ac_p = getelementptr inbounds %__zil_async_group, ptr %res, i32 0, i32 3\n\

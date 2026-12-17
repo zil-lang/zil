@@ -1103,8 +1103,9 @@ fn main() -> i32 {
         ir_text.contains("@__zil_noheap_scopes")
             && ir_text.contains("@__zil_noheap_tasks")
             && ir_text.contains("@__zil_noheap_groups")
-            && ir_text.contains("@__zil_noheap_timer_slots"),
-        "--no-heap IR must emit static BSS pools for scopes, tasks, groups, and timers"
+            && ir_text.contains("@__zil_timer_unlink_node_locked")
+            && !ir_text.contains("@__zil_noheap_timer_slots"),
+        "--no-heap IR must emit static BSS pools for scopes, tasks, groups, and intrusive timers"
     );
     for forbidden in [
         "call ptr @calloc(",
@@ -1601,6 +1602,506 @@ fn main() -> i32 {
             ..policy
         },
         &["E-ASYNC-RAM-BUDGET"],
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// End-to-end ZIL `--no-heap` regression:
+/// 1. Default static pool (`default_group_capacity = Some(1)`) exhaustion makes
+///    `task.try_reserve(...)` return `Option.None` instead of succeeding and aborting on `start()`.
+/// 2. Default pool (`[0..D)`) and explicit `TaskGroup` (`[D..D+G)`) are isolated (`§10.4.3`), so
+///    exhausting the default pool never starves `grp.try_reserve(...)` and vice versa.
+/// 3. Dropping an explicit `TaskGroup` task handle BEFORE the task finishes keeps capacity held
+///    while running (`grp.available() == 0`) and immediately returns capacity upon completion
+///    INSIDE the same scope (without waiting for scope exit).
+/// 4. A pinned `!Send` result with custom `Drop` is dropped exactly once under `--no-heap`.
+#[test]
+fn no_heap_try_reserve_exhaustion_group_isolation_detached_release_and_pinned_drop() {
+    let dir = temp_dir("noheap_reserve_isolation_e2e");
+    let src = r#"
+import std.task
+
+struct PinnedBox<@a> {
+    val: i32;
+    drops: AtomicI32^a;
+}
+
+impl<@a> !Send for PinnedBox<@a> {}
+
+impl<@a> Drop for PinnedBox<@a> {
+    fn drop(self: Self~) {
+        let _ = atomic_fetch_add_ordered(self.drops, 1, MemoryOrder.SeqCst)
+    }
+}
+
+fn consume_task<@s>(t: Task<@s, i32>) {
+    let _ = t
+}
+
+fn plain_work(x: i32) -> i32 {
+    yield_now()
+    return x + 1
+}
+
+fn wait_sig_work(sig: task.Signal^, done_flag: AtomicI32^) -> i32 {
+    sig.wait()
+    let _ = atomic_store_ordered(done_flag, 1, MemoryOrder.SeqCst)
+    return 77
+}
+
+fn main() -> i32 {
+    let grp = TaskGroup.new(1)
+    let sig = task.Signal.new()
+    let done_flag = AtomicI32.new(0)
+    let pin_drops = AtomicI32.new(0)
+
+    // 1. Default static pool capacity = 1: first `task.try_reserve` succeeds,
+    //    second returns None (never aborts), while `grp.try_reserve` STILL succeeds (isolated!).
+    if let Option.Some(r1) = task.try_reserve(plain_work) {
+        if let Option.Some(_r2) = task.try_reserve(plain_work) {
+            return 10
+        }
+        if let Option.Some(g1) = grp.try_reserve(wait_sig_work) {
+            if let Option.Some(_g2) = grp.try_reserve(wait_sig_work) {
+                return 11
+            }
+            // Start both default task and detached bounded group task BEFORE suspending
+            // (a reservation is SyncOnly and cannot be held across `t1.wait()`).
+            let t1 = r1(40)
+            consume_task(g1(sig^, done_flag^))
+            if t1.wait() != 41 {
+                return 12
+            }
+            // While still running, capacity MUST remain held (`available() == 0`).
+            if grp.available() != 0 {
+                return 13
+            }
+            // Unblock the detached task so it completes inside this same scope.
+            sig.fire()
+            var spins: i32 = 0
+            while grp.available() == 0 && spins < 500 {
+                task.sleep_ms(1)
+                spins += 1
+            }
+            // Capacity MUST be returned immediately on completion, before scope exit!
+            if grp.available() != 1 {
+                return 14
+            }
+            if atomic_load_ordered(done_flag^, MemoryOrder.SeqCst) != 1 {
+                return 15
+            }
+            // Immediately reuse the group slot inside the SAME scope.
+            if let Option.Some(g3) = grp.try_reserve(plain_work) {
+                let t3 = g3(9)
+                if t3.wait() != 10 {
+                    return 16
+                }
+            } else {
+                return 17
+            }
+        } else {
+            return 18
+        }
+    } else {
+        return 19
+    }
+
+    // 2. Verify unconsumed default reservation releases its static slot cleanly on drop.
+    if let Option.Some(_unused) = task.try_reserve(plain_work) {
+    } else {
+        return 20
+    }
+    if let Option.Some(r_again) = task.try_reserve(plain_work) {
+        let t_again = r_again(2)
+        if t_again.wait() != 3 {
+            return 21
+        }
+    } else {
+        return 22
+    }
+
+    // 3. Pinned `!Send` result dropped after completion + handle drop, then slot reused.
+    if true {
+        let pt = go {
+            yield_now()
+            return PinnedBox { val: 5, drops: pin_drops^ }
+        }
+        // Step pinned task to completion, then drop handle without claiming result.
+        while !pt.is_ready() {
+            yield_now()
+        }
+    }
+    if atomic_load_ordered(pin_drops^, MemoryOrder.SeqCst) != 1 {
+        return 23
+    }
+    // Slot must now be reusable immediately.
+    let t_final = go { plain_work(6) }
+    if t_final.wait() != 7 {
+        return 24
+    }
+    return 0
+}
+"#;
+    let src_path = dir.join("noheap_reserve_isolation_e2e.zil");
+    std::fs::write(&src_path, src).expect("write noheap_reserve_isolation_e2e.zil");
+    let policy = AsyncDeploymentPolicy {
+        bare_metal: true,
+        has_blocking_pool: false,
+        no_heap: true,
+        fallible_capacity: false,
+        default_group_capacity: Some(1),
+        ram_budget_bytes: Some(128 * 1024),
+        emit_capacity_report: true,
+    };
+    for (opt_tag, opt) in [("o0", Optimization::O0), ("o2", Optimization::O2)] {
+        let out_bin = dir.join(format!("noheap_reserve_isolation_{opt_tag}.bin"));
+        let rep = zil_driver::compile_path(
+            &src_path,
+            &CompileOptions {
+                stop_after: Stage::Build,
+                optimization: opt,
+                backend: NativeBackend::Clang,
+                output: Some(out_bin.clone()),
+                emit_dir: Some(dir.clone()),
+                async_policy: policy.clone(),
+                ..CompileOptions::default()
+            },
+        );
+        assert_eq!(
+            rep.status,
+            ResultCategory::Success,
+            "noheap_reserve_isolation ({opt_tag}) compile failed: {:?}",
+            rep.diagnostics
+        );
+        assert!(
+            rep.async_capacity_report.is_some(),
+            "expected capacity report"
+        );
+        let ll_path = rep.artifacts.get("llvm").expect("llvm IR");
+        let ir = std::fs::read_to_string(ll_path).expect("read IR");
+        assert!(
+            ir.contains("@__zil_noheap_try_reserve_slot")
+                && ir.contains("@__zil_async_scope_alloc_task_reserved")
+                && !ir.contains("call ptr @calloc("),
+            "no-heap IR must use partitioned static reservation without heap fallback"
+        );
+        let run = std::process::Command::new(&out_bin)
+            .output()
+            .expect("run noheap_reserve_isolation");
+        assert_eq!(
+            run.status.code(),
+            Some(0),
+            "noheap_reserve_isolation ({opt_tag}) exited {:?}\nstdout: {}\nstderr: {}",
+            run.status,
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Direct runtime C-harness verification against emitted `--no-heap` LLVM IR:
+/// 1. Cross-thread slot reclamation of a pinned (`pinned = 1`) task NEVER executes
+///    `res_drop_fn` on the reclaiming thread — both finish-then-drop and drop-then-finish
+///    execute `res_drop_fn` exactly once on the owner thread (Thread A), not Thread B.
+/// 2. Default static pool exhaustion causes `@__zil_async_group_try_reserve(NULL)` to
+///    return `NULL`, and once reclaimed returns the exact pre-reserved slot.
+/// 3. Arming 128 simultaneous timers spaced 65536 bytes apart (all hashing to the EXACT
+///    SAME timer shard!) under `--no-heap` succeeds with zero `abort()`, accurate
+///    `earliest_ns`, clean disarm, and full expiry draining.
+#[cfg(target_os = "linux")]
+#[test]
+fn no_heap_runtime_pinned_owner_thread_drop_and_many_same_shard_timers() {
+    let dir = temp_dir("noheap_pinned_drop_and_timers_rt");
+    let zil_src = r#"
+import std.task
+
+fn leaf(x: i32) -> i32 {
+    task.sleep_ms(1)
+    return x + 1
+}
+
+fn nested(x: i32) -> i32 {
+    let t = go { leaf(x) }
+    return t.wait()
+}
+
+fn main() -> i32 {
+    let grp = TaskGroup.new(1)
+    if let Option.Some(s) = grp.try_reserve(nested) {
+        let t = s(1)
+        return t.wait()
+    }
+    return 0
+}
+"#;
+    let zil_path = dir.join("rt_seed.zil");
+    std::fs::write(&zil_path, zil_src).expect("write rt_seed.zil");
+    let policy = AsyncDeploymentPolicy {
+        bare_metal: true,
+        no_heap: true,
+        default_group_capacity: Some(1),
+        ram_budget_bytes: Some(128 * 1024),
+        emit_capacity_report: true,
+        ..AsyncDeploymentPolicy::default()
+    };
+    let bin_path = dir.join("rt_seed.bin");
+    let rep = zil_driver::compile_path(
+        &zil_path,
+        &CompileOptions {
+            stop_after: Stage::Build,
+            optimization: Optimization::O0,
+            backend: NativeBackend::Clang,
+            output: Some(bin_path),
+            emit_dir: Some(dir.clone()),
+            async_policy: policy,
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(
+        rep.status,
+        ResultCategory::Success,
+        "compile rt_seed failed: {:?}",
+        rep.diagnostics
+    );
+    let plan = rep
+        .async_capacity_report
+        .as_ref()
+        .and_then(|r| r.no_heap_storage)
+        .expect("no_heap_storage");
+    assert!(
+        plan.scope_slots >= 2 && plan.default_task_slots == 1,
+        "seed plan must have >=2 scope slots and 1 default slot, got {plan:?}"
+    );
+    let ll_path = rep.artifacts.get("llvm").expect("llvm IR");
+    let ir_raw = std::fs::read_to_string(ll_path).expect("read IR");
+    // Export runtime helpers and rename ZIL's C `main` so our C harness supplies `main`.
+    let ir_exported = ir_raw
+        .replace(
+            "define i32 @main(",
+            "define internal i32 @__zil_unused_main(",
+        )
+        .replace(
+            "define internal ptr @__zil_async_scope_new(",
+            "define ptr @__zil_async_scope_new(",
+        )
+        .replace(
+            "define internal void @__zil_async_scope_drop(",
+            "define void @__zil_async_scope_drop(",
+        )
+        .replace(
+            "define internal ptr @__zil_async_scope_alloc_task(",
+            "define ptr @__zil_async_scope_alloc_task(",
+        )
+        .replace(
+            "define internal ptr @__zil_async_scope_alloc_task_reserved(",
+            "define ptr @__zil_async_scope_alloc_task_reserved(",
+        )
+        .replace(
+            "define internal ptr @__zil_async_task_spawn(",
+            "define ptr @__zil_async_task_spawn(",
+        )
+        .replace(
+            "define internal i32 @__zil_async_task_step_single(",
+            "define i32 @__zil_async_task_step_single(",
+        )
+        .replace(
+            "define internal void @__zil_async_task_drop_handle(",
+            "define void @__zil_async_task_drop_handle(",
+        )
+        .replace(
+            "define internal ptr @__zil_async_group_try_reserve(",
+            "define ptr @__zil_async_group_try_reserve(",
+        )
+        .replace(
+            "define internal void @__zil_async_reservation_drop(",
+            "define void @__zil_async_reservation_drop(",
+        )
+        .replace(
+            "define internal i32 @__zil_async_sleep_arm(",
+            "define i32 @__zil_async_sleep_arm(",
+        )
+        .replace(
+            "define internal void @__zil_async_node_disarm(",
+            "define void @__zil_async_node_disarm(",
+        )
+        .replace(
+            "define internal i64 @__zil_async_timer_earliest_ns(",
+            "define i64 @__zil_async_timer_earliest_ns(",
+        )
+        .replace(
+            "define internal i32 @__zil_async_timer_pop_expired(",
+            "define i32 @__zil_async_timer_pop_expired(",
+        )
+        .replace(
+            "define internal i64 @__zil_os_now_ns(",
+            "define i64 @__zil_os_now_ns(",
+        );
+    let rt_ll = dir.join("rt_exported.ll");
+    std::fs::write(&rt_ll, ir_exported).expect("write rt_exported.ll");
+
+    let harness_c = r#"
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+extern void* __zil_async_scope_new(void);
+extern void __zil_async_scope_drop(void* scope);
+extern void* __zil_async_scope_alloc_task(void* scope, int64_t bytes);
+extern void* __zil_async_scope_alloc_task_reserved(void* scope, void* res, int64_t bytes);
+extern void* __zil_async_task_spawn(void* scope, void* task_mem, int32_t pinned, void* frame,
+                                    void* poll_fn, void* drop_fn, void* res_ptr, void* res_drop_fn);
+extern int32_t __zil_async_task_step_single(void* task);
+extern void __zil_async_task_drop_handle(void* task);
+extern void* __zil_async_group_try_reserve(void* grp);
+extern void __zil_async_reservation_drop(void* res);
+extern int32_t __zil_async_sleep_arm(void* node, int64_t deadline_ns, void* cancel_ptr);
+extern void __zil_async_node_disarm(void* node);
+extern int64_t __zil_async_timer_earliest_ns(void);
+extern int32_t __zil_async_timer_pop_expired(void** out_buf, int32_t max_n);
+extern int64_t __zil_os_now_ns(void);
+
+static _Atomic uint64_t g_drop_tid = 0;
+static _Atomic int g_drop_count = 0;
+static void* g_scope_a = NULL;
+static uint64_t g_tid_a = 0;
+static uint64_t g_tid_b = 0;
+
+static int32_t immediate_poll(void* frame, void* res_ptr, void* cancel_ptr) {
+    (void)frame; (void)cancel_ptr;
+    if (res_ptr) *(int64_t*)res_ptr = 42;
+    return 0; // Ready
+}
+
+static void pinned_res_dtor(void* res_ptr) {
+    (void)res_ptr;
+    atomic_store(&g_drop_tid, (uint64_t)pthread_self());
+    atomic_fetch_add(&g_drop_count, 1);
+}
+
+static void* thread_b_reclaim(void* arg) {
+    (void)arg;
+    g_tid_b = (uint64_t)pthread_self();
+    void* scope_b = __zil_async_scope_new();
+    void* slot = __zil_async_scope_alloc_task(scope_b, 256);
+    if (!slot) return (void*)1;
+    void* t = __zil_async_task_spawn(scope_b, slot, 1, NULL, (void*)immediate_poll, NULL, NULL, NULL);
+    __zil_async_task_step_single(t);
+    __zil_async_task_drop_handle(t);
+    __zil_async_scope_drop(scope_b);
+    return NULL;
+}
+
+int main(void) {
+    g_tid_a = (uint64_t)pthread_self();
+
+    // Test 1a: Finish pinned task on Thread A, then drop handle on Thread A, then reclaim on Thread B.
+    atomic_store(&g_drop_tid, 0);
+    atomic_store(&g_drop_count, 0);
+    g_scope_a = __zil_async_scope_new();
+    int64_t dummy_res = 0;
+    void* m1 = __zil_async_scope_alloc_task(g_scope_a, 256);
+    void* t1 = __zil_async_task_spawn(g_scope_a, m1, 1, NULL, (void*)immediate_poll, NULL,
+                                      &dummy_res, (void*)pinned_res_dtor);
+    if (__zil_async_task_step_single(t1) != 1) return 10;
+    // Before dropping handle, try_reserve(NULL) MUST return NULL because default pool (cap=1) is full.
+    if (__zil_async_group_try_reserve(NULL) != NULL) return 11;
+    __zil_async_task_drop_handle(t1);
+    if (atomic_load(&g_drop_count) != 1 || atomic_load(&g_drop_tid) != g_tid_a) return 12;
+
+    pthread_t tb;
+    void* rv = NULL;
+    if (pthread_create(&tb, NULL, thread_b_reclaim, NULL) != 0) return 13;
+    pthread_join(tb, &rv);
+    if (rv != NULL) return 14;
+    if (atomic_load(&g_drop_count) != 1 || atomic_load(&g_drop_tid) != g_tid_a || atomic_load(&g_drop_tid) == g_tid_b) {
+        return 15;
+    }
+
+    // Test 1b: Drop handle FIRST on Thread A, THEN finish pinned task on Thread A, THEN reclaim on Thread B.
+    atomic_store(&g_drop_tid, 0);
+    atomic_store(&g_drop_count, 0);
+    void* r_def = __zil_async_group_try_reserve(NULL);
+    if (!r_def) return 16;
+    if (__zil_async_group_try_reserve(NULL) != NULL) return 17;
+    void* m2 = __zil_async_scope_alloc_task_reserved(g_scope_a, r_def, 256);
+    if (m2 != r_def) return 18;
+    void* t2 = __zil_async_task_spawn(g_scope_a, m2, 1, NULL, (void*)immediate_poll, NULL,
+                                      &dummy_res, (void*)pinned_res_dtor);
+    __zil_async_task_drop_handle(t2);
+    // Not yet finished -> dtor must NOT have run yet!
+    if (atomic_load(&g_drop_count) != 0) return 19;
+    if (__zil_async_task_step_single(t2) != 1) return 20;
+    // Finished on Thread A with handle already dropped -> dtor MUST have run on Thread A!
+    if (atomic_load(&g_drop_count) != 1 || atomic_load(&g_drop_tid) != g_tid_a) return 21;
+
+    if (pthread_create(&tb, NULL, thread_b_reclaim, NULL) != 0) return 22;
+    pthread_join(tb, &rv);
+    if (rv != NULL) return 23;
+    if (atomic_load(&g_drop_count) != 1 || atomic_load(&g_drop_tid) != g_tid_a) return 24;
+    __zil_async_scope_drop(g_scope_a);
+
+    // Test 2: 128 simultaneous timers spaced 65536 bytes apart (ALL hash to the EXACT SAME shard!).
+    size_t stride = 65536;
+    char* arena = (char*)aligned_alloc(65536, 128 * stride);
+    if (!arena) return 30;
+    memset(arena, 0, 128 * stride);
+    int64_t now = __zil_os_now_ns();
+    int64_t base_dl = now + 5000000000LL; // +5s
+    for (int i = 0; i < 128; i++) {
+        void* node = arena + (size_t)i * stride;
+        ((int32_t*)node)[1] = -1;
+        int64_t dl = base_dl + (int64_t)(127 - i) * 1000000LL;
+        int32_t rc = __zil_async_sleep_arm(node, dl, NULL);
+        if (rc != 1) return 31;
+    }
+    int64_t earliest = __zil_async_timer_earliest_ns();
+    if (earliest != base_dl) return 32;
+    for (int i = 1; i < 128; i += 2) {
+        __zil_async_node_disarm(arena + (size_t)i * stride);
+    }
+    if (__zil_async_timer_earliest_ns() != base_dl + 1000000LL) return 33;
+    for (int i = 0; i < 128; i += 2) {
+        __zil_async_node_disarm(arena + (size_t)i * stride);
+    }
+    if (__zil_async_timer_earliest_ns() != 9223372036854775807LL) return 34;
+    free(arena);
+    return 0;
+}
+"#;
+    let c_path = dir.join("harness.c");
+    let exe_path = dir.join("harness.bin");
+    std::fs::write(&c_path, harness_c).expect("write harness.c");
+    let clang_status = std::process::Command::new("clang")
+        .args([
+            "-O1",
+            "-pthread",
+            rt_ll.to_str().unwrap(),
+            c_path.to_str().unwrap(),
+            "-o",
+            exe_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run clang for harness");
+    assert!(
+        clang_status.status.success(),
+        "clang harness build failed:\n{}",
+        String::from_utf8_lossy(&clang_status.stderr)
+    );
+    let run = std::process::Command::new(&exe_path)
+        .output()
+        .expect("run harness");
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "no-heap runtime harness failed with status {:?}\nstdout: {}\nstderr: {}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
     );
 
     let _ = std::fs::remove_dir_all(&dir);
