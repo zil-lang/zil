@@ -549,22 +549,35 @@ struct WordsBlock {
     p0: WordsEight; p1: WordsEight; p2: WordsEight; p3: WordsEight;
 }
 
-fn make_block(v: i64) -> WordsBlock {
+struct BigBlock {
+    b0: WordsBlock; b1: WordsBlock; b2: WordsBlock; b3: WordsBlock;
+    b4: WordsBlock; b5: WordsBlock; b6: WordsBlock; b7: WordsBlock;
+    b8: WordsBlock; b9: WordsBlock; b10: WordsBlock; b11: WordsBlock;
+    b12: WordsBlock; b13: WordsBlock; b14: WordsBlock; b15: WordsBlock;
+}
+
+fn make_big(v: i64) -> BigBlock {
     let p = WordsEight { a0: v, a1: v, a2: v, a3: v, a4: v, a5: v, a6: v, a7: v }
-    return WordsBlock { p0: p, p1: p, p2: p, p3: p }
+    let w = WordsBlock { p0: p, p1: p, p2: p, p3: p }
+    return BigBlock {
+        b0: w, b1: w, b2: w, b3: w,
+        b4: w, b5: w, b6: w, b7: w,
+        b8: w, b9: w, b10: w, b11: w,
+        b12: w, b13: w, b14: w, b15: w,
+    }
 }
 
 fn main() -> i32 {
     let r = task.try_join(
         () -> i64!i64 => {
-            let a = make_block(1i64)
+            let a = make_big(1i64)
             yield_now()
-            return .ok(a.p0.a0)
+            return .ok(a.b0.p0.a0)
         },
         () -> i64!i64 => {
-            let b = make_block(2i64)
+            let b = make_big(2i64)
             yield_now()
-            return .ok(b.p0.a0)
+            return .ok(b.b0.p0.a0)
         },
     )
     match r {
@@ -576,6 +589,68 @@ fn main() -> i32 {
     }
 }
 "#;
+    let one_arm_src = r#"
+struct WordsEight {
+    a0: i64; a1: i64; a2: i64; a3: i64;
+    a4: i64; a5: i64; a6: i64; a7: i64;
+}
+
+struct WordsBlock {
+    p0: WordsEight; p1: WordsEight; p2: WordsEight; p3: WordsEight;
+}
+
+struct BigBlock {
+    b0: WordsBlock; b1: WordsBlock; b2: WordsBlock; b3: WordsBlock;
+    b4: WordsBlock; b5: WordsBlock; b6: WordsBlock; b7: WordsBlock;
+    b8: WordsBlock; b9: WordsBlock; b10: WordsBlock; b11: WordsBlock;
+    b12: WordsBlock; b13: WordsBlock; b14: WordsBlock; b15: WordsBlock;
+}
+
+fn make_big(v: i64) -> BigBlock {
+    let p = WordsEight { a0: v, a1: v, a2: v, a3: v, a4: v, a5: v, a6: v, a7: v }
+    let w = WordsBlock { p0: p, p1: p, p2: p, p3: p }
+    return BigBlock {
+        b0: w, b1: w, b2: w, b3: w,
+        b4: w, b5: w, b6: w, b7: w,
+        b8: w, b9: w, b10: w, b11: w,
+        b12: w, b13: w, b14: w, b15: w,
+    }
+}
+
+fn main() -> i32 {
+    let a = make_big(1i64)
+    yield_now()
+    if a.b0.p0.a0 == 1 { return 0 }
+    return 1
+}
+"#;
+    let rep_one = compile_source(
+        &dir,
+        "try_join_one_arm_baseline",
+        one_arm_src,
+        &CompileOptions {
+            stop_after: Stage::Verify,
+            async_policy: AsyncDeploymentPolicy {
+                no_heap: true,
+                ram_budget_bytes: Some(65_536),
+                emit_capacity_report: true,
+                ..AsyncDeploymentPolicy::default()
+            },
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(
+        rep_one.status,
+        ResultCategory::Success,
+        "single-arm baseline must pass --no-heap: {:?}",
+        rep_one.diagnostics
+    );
+    let one_arm_ram = rep_one
+        .async_capacity_report
+        .as_ref()
+        .expect("capacity report for single-arm baseline")
+        .total_ram_upper_bound;
+
     let rep_ok = compile_source(
         &dir,
         "try_join_no_heap_ok",
@@ -585,6 +660,7 @@ fn main() -> i32 {
             async_policy: AsyncDeploymentPolicy {
                 no_heap: true,
                 ram_budget_bytes: Some(65_536),
+                emit_capacity_report: true,
                 ..AsyncDeploymentPolicy::default()
             },
             ..CompileOptions::default()
@@ -596,16 +672,55 @@ fn main() -> i32 {
         "same-task try_join must pass --no-heap with sufficient --ram-budget: {:?}",
         rep_ok.diagnostics
     );
+    let two_arm_ram = rep_ok
+        .async_capacity_report
+        .as_ref()
+        .expect("capacity report for try_join")
+        .total_ram_upper_bound;
 
-    let rep_too_small = compile_source(
+    // Each arm holds a 4096-byte `[i64; 512]` live across `yield_now()`.
+    // Summing BOTH concurrent arms must exceed the single-arm baseline by at least 4096 bytes
+    // AND exceed `8192 + 1024` bytes (strictly proving neither arm was dropped or max'd).
+    assert!(
+        two_arm_ram >= one_arm_ram + 4096,
+        "try_join RAM upper bound ({two_arm_ram}) must sum both 4KiB arms vs single-arm ({one_arm_ram})"
+    );
+    assert!(
+        two_arm_ram >= 8192 + 1024,
+        "try_join RAM upper bound ({two_arm_ram}) must include both 4KiB arms plus sync stack reserve"
+    );
+
+    // Exact boundary: budget == two_arm_ram MUST pass, budget == two_arm_ram - 1 MUST fail!
+    let rep_exact = compile_source(
         &dir,
-        "try_join_ram_budget_small",
+        "try_join_ram_budget_exact",
         src,
         &CompileOptions {
             stop_after: Stage::Verify,
             async_policy: AsyncDeploymentPolicy {
                 no_heap: true,
-                ram_budget_bytes: Some(400),
+                ram_budget_bytes: Some(two_arm_ram),
+                ..AsyncDeploymentPolicy::default()
+            },
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(
+        rep_exact.status,
+        ResultCategory::Success,
+        "exact budget ({two_arm_ram}) must succeed: {:?}",
+        rep_exact.diagnostics
+    );
+
+    let rep_too_small = compile_source(
+        &dir,
+        "try_join_ram_budget_tight_reject",
+        src,
+        &CompileOptions {
+            stop_after: Stage::Verify,
+            async_policy: AsyncDeploymentPolicy {
+                no_heap: true,
+                ram_budget_bytes: Some(two_arm_ram - 1),
                 ..AsyncDeploymentPolicy::default()
             },
             ..CompileOptions::default()
@@ -614,7 +729,8 @@ fn main() -> i32 {
     assert_eq!(
         rep_too_small.status,
         ResultCategory::SafeReject,
-        "try_join exceeding summed arm RAM budget must be rejected: {:?}",
+        "try_join exceeding tight summed arm RAM budget ({}) must be rejected: {:?}",
+        two_arm_ram - 1,
         rep_too_small.diagnostics
     );
     assert!(
@@ -624,6 +740,29 @@ fn main() -> i32 {
             .any(|d| d.code == "E-ASYNC-RAM-BUDGET"),
         "expected E-ASYNC-RAM-BUDGET, got: {:?}",
         rep_too_small.diagnostics
+    );
+
+    // Also verify tight rejection strictly between one-arm and two-arm budgets (above 1024B reserve!):
+    let between_budget = one_arm_ram + 2048;
+    assert!(between_budget < two_arm_ram);
+    let rep_between = compile_source(
+        &dir,
+        "try_join_ram_budget_between_one_and_two_arms",
+        src,
+        &CompileOptions {
+            stop_after: Stage::Verify,
+            async_policy: AsyncDeploymentPolicy {
+                no_heap: true,
+                ram_budget_bytes: Some(between_budget),
+                ..AsyncDeploymentPolicy::default()
+            },
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(
+        rep_between.status,
+        ResultCategory::SafeReject,
+        "budget ({between_budget}) fitting 1 arm ({one_arm_ram}) but not 2 summed arms ({two_arm_ram}) must reject"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -724,30 +863,62 @@ fn main() -> i32 {
         &["defer", "suspend"],
     );
 
-    // 5. Holding a `SyncOnly` guard across `try_join` rejected.
+    // 5. Holding a real `SyncOnly` guard (`MutexGuard`) across `try_join` rejected.
     expect_safe_reject(
         &dir,
         "neg_sync_only_across_try_join",
         r#"
 import std.task
 
-struct Guard {
-    v: i64;
-}
-
-impl SyncOnly for Guard {}
-
 fn main() -> i32 {
-    let g = Guard { v: 1 }
-    let _ = task.try_join(
-        () -> i64!i64 => { yield_now(); return .ok(1i64) },
-        () -> i64!i64 => { return .ok(2i64) },
-    )
-    if g.v == 1 { return 0 }
-    return 1
+    match mutex_create(1i64) {
+        .ok(m) => {
+            var g = mutex_lock(m^)
+            let _ = task.try_join(
+                () -> i64!i64 => { yield_now(); return .ok(1i64) },
+                () -> i64!i64 => { return .ok(2i64) },
+            )
+            let v = mutex_value(g~).*
+            mutex_unlock(g)
+            if v == 1 { return 0 }
+            return 1
+        },
+        .err(_) => { return 2 },
+    }
 }
 "#,
-        &["synconly", "suspend"],
+        &["cannot be held live across a suspend point"],
+    );
+    // 5b. Positive control: identical `MutexGuard` usage WITHOUT suspending `try_join` passes Verify.
+    let pos_sync_only = compile_source(
+        &dir,
+        "pos_sync_only_without_try_join",
+        r#"
+import std.task
+
+fn main() -> i32 {
+    match mutex_create(1i64) {
+        .ok(m) => {
+            var g = mutex_lock(m^)
+            let v = mutex_value(g~).*
+            mutex_unlock(g)
+            if v == 1 { return 0 }
+            return 1
+        },
+        .err(_) => { return 2 },
+    }
+}
+"#,
+        &CompileOptions {
+            stop_after: Stage::Verify,
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(
+        pos_sync_only.status,
+        ResultCategory::Success,
+        "positive control for MutexGuard without try_join must pass Verify: {:?}",
+        pos_sync_only.diagnostics
     );
 
     // 6. Returning a local borrow escaped through `try_join` rejected.

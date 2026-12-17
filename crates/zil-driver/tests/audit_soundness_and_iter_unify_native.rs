@@ -214,30 +214,45 @@ fn main() -> i32 {
                     region: zil_ir::body::Region::Param(1),
                     addr,
                 });
+                // Mutate ONLY the return type (keeping param `x: Node@a` intact) so the
+                // function body returns `Node@a` as `Node@b` — testing ScopePtr invariance,
+                // NOT a parameter-signature mismatch!
                 f.sig.result = forged_ret;
-                f.body.locals[0].ty = forged_ret;
+                f.body.result = forged_ret;
                 patched = true;
             }
         }
     }
     assert!(patched, "expected to find id_scope_ptr returning ScopePtr");
+    let wire_bytes = zil_ir::body::encode_module(&tampered);
+    let wire_tampered =
+        zil_ir::body::decode_module(&wire_bytes).expect("decode tampered wire module");
+    let solve_err = zil_solve::solve_module(&wire_tampered, zil_solve::Budget { steps: 1_000_000 })
+        .expect_err("solver must reject tampered ScopePtr region shortening");
     assert!(
-        zil_solve::solve_module(&tampered, zil_solve::Budget { steps: 1_000_000 }).is_err(),
-        "solver must reject tampered ScopePtr region shortening"
+        format!("{solve_err:?}").contains("RegionEscape"),
+        "expected RegionEscape from solver on ScopePtr region shortening, got: {solve_err:?}"
     );
+    let check_err = zil_check::check_module(
+        wire_tampered,
+        &cert,
+        zil_check::CheckBudget { steps: 1_000_000 },
+    )
+    .expect_err("independent zil-check must reject tampered ScopePtr region shortening");
     assert!(
-        zil_check::check_module(tampered, &cert, zil_check::CheckBudget { steps: 1_000_000 },)
-            .is_err(),
-        "independent zil-check must reject tampered ScopePtr region shortening"
+        format!("{check_err:?}").contains("RegionEscape"),
+        "expected RegionEscape from independent zil-check on ScopePtr region shortening, got: {check_err:?}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Generic `for` consumers (`collect`, `fold_owned`, custom generics with `break`/`return`)
-/// and lazy adapter chains (`iter.map`, `iter.filter`, nested `Map<Filter<...>>`) must auto-invoke
-/// upstream `fn close(self)` exactly once (including suspending `close`), drop captured closure
-/// state exactly once, and reject suspending wrapped `close` inside `sync { ... }`.
+/// and lazy adapter chains (`iter.map`, `iter.filter`, nested `Map<Filter<...>>`, and >16-deep
+/// chains) auto-invoke explicit `std.iter.Close::close(self)` exactly once (including suspending
+/// `close`), drop captured closure state exactly once, NEVER guess/close unrelated struct fields
+/// (such as a logger or `input` field on an iterator that did not declare `close`/`Close`), and
+/// reject suspending wrapped `close` inside `sync { ... }`.
 #[test]
 fn generic_iter_and_adapter_chains_auto_close_sync_and_suspending_native() {
     let dir = temp_dir("generic_for_close");
@@ -263,8 +278,8 @@ impl<@a> iter.Iterator for ClosableRange<@a> {
     }
 }
 
-impl<@a> ClosableRange<@a> {
-    fn close(self) {
+impl<@a> iter.Close for ClosableRange<@a> {
+    fn close(self: Self) {
         let _ = atomic_fetch_add_ordered(self.closes, 1, MemoryOrder.SeqCst)
     }
 }
@@ -288,10 +303,42 @@ impl<@a> iter.Iterator for SuspClosable<@a> {
     }
 }
 
-impl<@a> SuspClosable<@a> {
-    fn close(self) {
+impl<@a> iter.Close for SuspClosable<@a> {
+    fn close(self: Self) {
         self.sig.wait()
         let _ = atomic_fetch_add_ordered(self.closes, 1, MemoryOrder.SeqCst)
+    }
+}
+
+// Unrelated closeable helper stored inside an iterator that does NOT declare `close(self)` or
+// `impl iter.Close`. Even if the field is named `input` or `logger`, `for` MUST NOT guess and
+// invoke `close()` on it!
+struct CloseableLogger<@a> {
+    closes: AtomicI32^a;
+}
+
+impl<@a> CloseableLogger<@a> {
+    fn close(self) {
+        let _ = atomic_fetch_add_ordered(self.closes, 1, MemoryOrder.SeqCst)
+    }
+}
+
+struct IterWithLogger<@a> {
+    input: CloseableLogger<@a>;
+    logger: CloseableLogger<@a>;
+    cur: i64;
+    end: i64;
+}
+
+impl<@a> iter.Iterator for IterWithLogger<@a> {
+    type Item = i64;
+    fn next(self: Self~) -> Option<i64> {
+        if self.cur >= self.end {
+            return Option.None()
+        }
+        let v = self.cur
+        self.cur += 1
+        return Option.Some(v)
     }
 }
 
@@ -326,6 +373,7 @@ fn break_after_two<I: iter.Iterator>(it: I) -> i64 {
 
 fn main() -> i32 {
     let closes = AtomicI32.new(0)
+    let logger_closes = AtomicI32.new(0)
     let drops = AtomicI32.new(0)
 
     // 1. Generic `iter.collect` on closable iterator.
@@ -406,13 +454,55 @@ fn main() -> i32 {
     // [1, 2, 3] * 3 = [3, 6, 9] -> 18; suspending close ran once -> closes == 7
     if s7 != 18 || atomic_load_ordered(closes^, MemoryOrder.SeqCst) != 7 { return 10 }
 
+    // 8. Iterator with closeable `input`/`logger` fields that does NOT implement `close`/`Close`:
+    //    `for` MUST NOT guess and close those unrelated fields!
+    var sum8: i64 = 0
+    let logger_it = IterWithLogger {
+        input: CloseableLogger { closes: logger_closes^ },
+        logger: CloseableLogger { closes: logger_closes^ },
+        cur: 1,
+        end: 4,
+    }
+    for x in logger_it {
+        sum8 += x
+    }
+    if sum8 != 6 || atomic_load_ordered(logger_closes^, MemoryOrder.SeqCst) != 0 { return 13 }
+
+    // 9. Deeply nested adapter chain (18 layers > old 16-depth heuristic): explicit `Close`
+    //    forwarding still closes the upstream `ClosableRange` exactly once!
+    let d0 = ClosableRange { cur: 1, end: 3, closes: closes^ }
+    let d1 = iter.map(d0, (v: i64) => v + 1)
+    let d2 = iter.map(d1, (v: i64) => v + 1)
+    let d3 = iter.map(d2, (v: i64) => v + 1)
+    let d4 = iter.map(d3, (v: i64) => v + 1)
+    let d5 = iter.map(d4, (v: i64) => v + 1)
+    let d6 = iter.map(d5, (v: i64) => v + 1)
+    let d7 = iter.map(d6, (v: i64) => v + 1)
+    let d8 = iter.map(d7, (v: i64) => v + 1)
+    let d9 = iter.map(d8, (v: i64) => v + 1)
+    let d10 = iter.map(d9, (v: i64) => v + 1)
+    let d11 = iter.map(d10, (v: i64) => v + 1)
+    let d12 = iter.map(d11, (v: i64) => v + 1)
+    let d13 = iter.map(d12, (v: i64) => v + 1)
+    let d14 = iter.map(d13, (v: i64) => v + 1)
+    let d15 = iter.map(d14, (v: i64) => v + 1)
+    let d16 = iter.map(d15, (v: i64) => v + 1)
+    let d17 = iter.map(d16, (v: i64) => v + 1)
+    let d18 = iter.map(d17, (v: i64) => v + 1)
+    var sum9: i64 = 0
+    for x in d18 {
+        sum9 += x
+    }
+    // (1 + 18) + (2 + 18) = 19 + 20 = 39; closes == 8
+    if sum9 != 39 || atomic_load_ordered(closes^, MemoryOrder.SeqCst) != 8 { return 14 }
+
     return 0
 }
 "#;
     run_dual_native(&dir, "generic_for_close", src, 0);
 
     // Negative: suspending upstream `close(self)` wrapped inside `iter.map` MUST be rejected
-    // inside `sync { ... }` (proving `resolve_for_close_plan` + `async_verify` close the loop).
+    // inside `sync { ... }` (proving explicit `Close` forwarding + `async_verify` close the loop).
     let neg_sync_src = r#"
 import std.iter
 import std.task
@@ -431,8 +521,8 @@ impl<@a> iter.Iterator for SuspClosable<@a> {
     }
 }
 
-impl<@a> SuspClosable<@a> {
-    fn close(self) {
+impl<@a> iter.Close for SuspClosable<@a> {
+    fn close(self: Self) {
         self.sig.wait()
     }
 }
@@ -726,6 +816,93 @@ pub fn call_cb_with_susp_closure() -> i64 {
 pub fn call_cb_with_sync_closure() -> i64 {
     return helper_cb(() => 4)
 }
+
+// User-defined synchronous methods named `wait`, `cancel`, `sleep`, `sleep_ms`, `suspend`
+// MUST NEVER be misclassified as suspending by name heuristics!
+pub struct Counter {
+    n: i64;
+}
+
+impl Counter {
+    pub fn wait(self: Self~) -> i64 {
+        self.n += 1
+        return self.n
+    }
+
+    pub fn cancel(self: Self~) -> i64 {
+        self.n = 0
+        return self.n
+    }
+
+    pub fn sleep(self: Self~) -> i64 {
+        return self.n
+    }
+
+    pub fn sleep_ms(self: Self~, ms: i64) -> i64 {
+        return self.n + ms
+    }
+
+    pub fn suspend(self: Self~) -> i64 {
+        return self.n
+    }
+}
+
+pub struct CounterHolder {
+    counter: Counter;
+}
+
+impl CounterHolder {
+    pub fn tick(self: Self~) -> i64 {
+        return self.counter.wait() + self.counter.sleep()
+    }
+}
+
+fn make_counter() -> Counter {
+    return Counter { n: 1 }
+}
+
+pub fn call_counter_methods(c: Counter~) -> i64 {
+    var local = make_counter()
+    return c.wait() + c.cancel() + c.sleep() + c.sleep_ms(5) + c.suspend() + local.wait()
+}
+
+pub fn call_holder_tick(h: CounterHolder~) -> i64 {
+    return h.tick()
+}
+
+pub fn call_task_wait<@s>(t: Task<@s, i64>) -> i64 {
+    return t.wait()
+}
+
+pub fn call_task_cancel<@s>(t: Task<@s, i64>) {
+    t.cancel()
+}
+
+pub fn call_task_is_ready<@s>(t: Task<@s, i64>^) -> bool {
+    return t.is_ready()
+}
+"#;
+
+    let helper_src = r#"
+pub fn sync_wait(x: i64) -> i64 {
+    return x + 1
+}
+
+pub fn async_wait(x: i64) -> i64 {
+    yield_now()
+    return x + 1
+}
+"#;
+    let cross_src = r#"
+import helper
+
+pub fn via_sync_helper(x: i64) -> i64 {
+    return helper.sync_wait(x)
+}
+
+pub fn via_async_helper(x: i64) -> i64 {
+    return helper.async_wait(x)
+}
 "#;
 
     let su = SourceUnit {
@@ -784,6 +961,63 @@ pub fn call_cb_with_sync_closure() -> i64 {
     assert!(
         !sig.functions["call_cb_with_sync_closure"].may_suspend,
         "passing pure sync closure to invoked callback helper must remain sync"
+    );
+    assert!(
+        !sig.functions["call_counter_methods"].may_suspend,
+        "synchronous Counter wait/cancel/sleep/sleep_ms/suspend must NOT be misclassified as suspending"
+    );
+    assert!(
+        !sig.functions["call_holder_tick"].may_suspend,
+        "field-projected self.counter.wait()/sleep() on synchronous Counter must remain sync"
+    );
+    assert!(
+        sig.functions["call_task_wait"].may_suspend,
+        "built-in Task<i64>.wait() must be marked may_suspend"
+    );
+    assert!(
+        sig.functions["call_task_cancel"].may_suspend,
+        "built-in Task<i64>.cancel() must be marked may_suspend"
+    );
+    assert!(
+        !sig.functions["call_task_is_ready"].may_suspend,
+        "built-in Task<i64>.is_ready() must remain sync"
+    );
+
+    // Cross-module resolved callee suspend propagation (`helper.sync_wait` vs `helper.async_wait`).
+    let su_h = SourceUnit {
+        file_id: FileId(1),
+        module_id: ModuleId(1),
+        path: "helper".to_string(),
+        text: helper_src.to_string(),
+    };
+    let su_c = SourceUnit {
+        file_id: FileId(2),
+        module_id: ModuleId(2),
+        path: "cross".to_string(),
+        text: cross_src.to_string(),
+    };
+    let ph = zil_syntax::parse(&su_h);
+    let pc = zil_syntax::parse(&su_c);
+    assert!(ph.diagnostics.is_empty() && pc.diagnostics.is_empty());
+    let cross_inputs = [
+        ModuleInput {
+            path: "helper".to_string(),
+            ast: &ph.module,
+        },
+        ModuleInput {
+            path: "cross".to_string(),
+            ast: &pc.module,
+        },
+    ];
+    let cross_sig =
+        extract_effective_signature(&cross_inputs, 1, cross_src).expect("extract cross sig");
+    assert!(
+        !cross_sig.functions["via_sync_helper"].may_suspend,
+        "calling cross-module synchronous helper.sync_wait must remain sync"
+    );
+    assert!(
+        cross_sig.functions["via_async_helper"].may_suspend,
+        "calling cross-module suspending helper.async_wait must propagate may_suspend"
     );
 }
 

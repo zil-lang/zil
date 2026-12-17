@@ -320,7 +320,7 @@ fn case_linear_append_push_scalar_and_large_scan() -> i32!string.Error {
     // 20000 / 26 = 769 remainder 6 -> i = 25 + 26*k < 20000 => 769 hits
     if line_count != 20000 || z_hits != 769 { return 55 }
 
-    // Verify utf8.locate_trusted stops early and matches exact boundaries.
+    // Verify prefix-bounded scalar substring lookup stops early and matches exact boundaries.
     let sub = string.substring(buf^, 100, 103, 64)!
     if !string.str_eq(string.as_str(sub^), target) { return 56 }
     string.truncate(buf~, 4)!

@@ -20,7 +20,9 @@
 use crate::ModuleInput;
 use crate::build::Mono;
 use crate::items::FnRoleSpec;
-use crate::suspend_summary::{ModuleSuspendSummary, compute_module_suspend_summary};
+use crate::suspend_summary::{
+    ModuleSuspendSummary, compute_module_suspend_summary, compute_program_suspend_summaries,
+};
 use crate::thir::FnRef;
 use std::collections::{HashMap, HashSet};
 use zil_base::{Fingerprint, FingerprintBuilder, Span};
@@ -66,17 +68,18 @@ pub fn compute_module_dep_records(
     import_edges: &[Vec<usize>],
 ) -> Vec<ModuleDepRecord> {
     let n = modules.len();
-    let mut suspend_summaries = Vec::with_capacity(n);
+    let suspend_summaries = compute_program_suspend_summaries(modules);
     let mut export_fps = Vec::with_capacity(n);
     let mut has_comptimes = Vec::with_capacity(n);
 
     for (i, m) in modules.iter().enumerate() {
         let src = source_texts.get(i).copied().unwrap_or("");
-        let susp = compute_module_suspend_summary(m.ast, src);
         export_fps.push(module_export_signature_fp_with_suspend(
-            &m.path, m.ast, src, &susp,
+            &m.path,
+            m.ast,
+            src,
+            &suspend_summaries[i],
         ));
-        suspend_summaries.push(susp);
         has_comptimes.push(module_has_comptime(m.ast));
     }
 

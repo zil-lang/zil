@@ -10,8 +10,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use zil_base::{AsyncCapacityReport, AsyncDeploymentPolicy, AsyncEntryLayout};
 use zil_ir::body::{
-    Callee, ClosureId, ConstValue, FnId, InstructionKind, IntrinsicOp, Local, Module, Operand,
-    Rvalue, ScopeAddr, Terminator, TyId, TyKind, TyTable,
+    AdtKind, Callee, ClosureId, ConstValue, FnId, InstructionKind, IntrinsicOp, Local, Module,
+    OpaqueTy, Operand, Rvalue, ScopeAddr, Terminator, TyId, TyKind, TyTable,
 };
 
 use crate::async_verify::compute_stackless_suspend_summary;
@@ -39,7 +39,34 @@ fn align_up(offset: u64, align: u64) -> Option<u64> {
     }
 }
 
-/// Checked-widening `(size, align)` calculation for Body IR types (`spec/async.md §10.4.1`).
+/// Storage layout `(size, align)` matching `zil-backend-llvm`'s `llvm_storage_ty`:
+/// `void` (`Unit` / `Never` / empty tuple) lowers to `i8` `(1, 1)` when stored in composites.
+fn storage_size_align(
+    tys: &TyTable,
+    ty: TyId,
+    seen: &mut Vec<TyId>,
+) -> Result<(u64, u64), &'static str> {
+    let (sz, al) = ty_size_align(tys, ty, seen)?;
+    if sz == 0 { Ok((1, 1)) } else { Ok((sz, al)) }
+}
+
+/// Sequential C/LLVM struct layout for pre-computed `(size, align)` field descriptors.
+fn layout_pairs(pairs: &[(u64, u64)]) -> Result<(u64, u64), &'static str> {
+    let mut offset = 0u64;
+    let mut max_align = 1u64;
+    for &(sz, al) in pairs {
+        let a = al.max(1);
+        max_align = max_align.max(a);
+        offset = align_up(offset, a).ok_or("struct field offset overflow")?;
+        offset = offset.checked_add(sz).ok_or("struct size overflow")?;
+    }
+    let total = align_up(offset, max_align).ok_or("struct tail padding overflow")?;
+    Ok((total, max_align))
+}
+
+/// Checked-widening `(size, align)` calculation for Body IR types (`spec/async.md §10.4.1`),
+/// matching `zil-backend-llvm`'s concrete LLVM struct layouts so static RAM budgets never
+/// underestimate emitted frame storage.
 fn ty_size_align(
     tys: &TyTable,
     ty: TyId,
@@ -83,65 +110,109 @@ fn ty_size_align(
             ScopeAddr::U32 => Ok((4, 4)),
             ScopeAddr::U16 => Ok((2, 2)),
         },
-        Some(
-            TyKind::RawPtr { .. } | TyKind::FnPtr { .. } | TyKind::Param(_) | TyKind::Opaque(_),
-        ) => Ok((8, 8)),
+        Some(TyKind::RawPtr { .. } | TyKind::FnPtr { .. } | TyKind::Param(_)) => Ok((8, 8)),
+        Some(TyKind::Opaque(op)) => match op {
+            // `{ ptr, i64, i64 }` in `body_emit::llvm_ty`
+            OpaqueTy::Vec { .. } | OpaqueTy::VecIntoIter { .. } => Ok((24, 8)),
+            // `llvm_storage_ty(inner)` in `body_emit::llvm_ty`
+            OpaqueTy::Cell { inner } => storage_size_align(tys, *inner, seen),
+            // `i64` in `body_emit::llvm_ty`
+            OpaqueTy::SyncCell(_) | OpaqueTy::PoolKey { .. } => Ok((8, 8)),
+            // Opaque handle pointers (`ptr`) in `body_emit::llvm_ty`
+            OpaqueTy::Mutex { .. }
+            | OpaqueTy::MutexGuard { .. }
+            | OpaqueTy::ForeignHandle
+            | OpaqueTy::CWideString
+            | OpaqueTy::CVoid
+            | OpaqueTy::ForeignCallback { .. }
+            | OpaqueTy::ScopeArena { .. }
+            | OpaqueTy::Pool { .. }
+            | OpaqueTy::AsyncTaskScope { .. }
+            | OpaqueTy::AsyncTask { .. }
+            | OpaqueTy::AsyncTaskGroup
+            | OpaqueTy::AsyncTaskReservation { .. } => Ok((8, 8)),
+        },
         Some(TyKind::Slice(_) | TyKind::Dyn { .. } | TyKind::BoxDyn { .. }) => Ok((16, 8)),
         Some(TyKind::Array { element, length }) => {
-            let (es, ea) = ty_size_align(tys, *element, seen)?;
+            let (es, ea) = storage_size_align(tys, *element, seen)?;
             let stride = align_up(es, ea).ok_or("array stride overflow")?;
             let total = stride
                 .checked_mul(*length as u64)
                 .ok_or("array size overflow")?;
             Ok((total, ea))
         }
-        Some(TyKind::Tuple(elems)) => layout_seq(tys, elems.iter().copied(), seen),
+        Some(TyKind::Tuple(elems)) => {
+            if elems.is_empty() {
+                Ok((0, 1))
+            } else {
+                layout_seq(tys, elems.iter().copied(), seen)
+            }
+        }
         Some(TyKind::ErrorUnion { ok, err }) => {
-            let (os, oa) = ty_size_align(tys, *ok, seen)?;
-            let (es, ea) = ty_size_align(tys, *err, seen)?;
-            let payload_align = oa.max(ea).max(1);
-            let payload_size = os.max(es);
-            let off = align_up(1, payload_align).ok_or("error union offset overflow")?;
-            let end = off
-                .checked_add(payload_size)
-                .ok_or("error union size overflow")?;
-            let total = align_up(end, payload_align).ok_or("error union align overflow")?;
-            Ok((total, payload_align))
+            // Matches `body_emit::llvm_ty`: `{ i1, <ok_storage>, <err_storage> }`.
+            let ok_lay = storage_size_align(tys, *ok, seen)?;
+            let err_lay = storage_size_align(tys, *err, seen)?;
+            layout_pairs(&[(1, 1), ok_lay, err_lay])
         }
         Some(TyKind::Adt { adt, args }) => {
             let Some(def) = tys.get_adt(*adt) else {
                 return Ok((8, 8));
             };
-            let mut max_size = 0u64;
-            let mut max_align = 1u64;
-            for variant in &def.variants {
-                let mut field_tys = Vec::with_capacity(variant.fields.len());
-                for f in &variant.fields {
-                    field_tys.push(tys.subst_lookup(f.ty, *args).unwrap_or(f.ty));
+            match def.kind {
+                AdtKind::Record => {
+                    let fields = def
+                        .variants
+                        .first()
+                        .map(|v| v.fields.as_slice())
+                        .unwrap_or(&[]);
+                    if fields.is_empty() {
+                        // Matches `body_emit::llvm_ty`: `{ i8 }`.
+                        Ok((1, 1))
+                    } else {
+                        let field_tys: Vec<TyId> = fields
+                            .iter()
+                            .map(|f| tys.subst_lookup(f.ty, *args).unwrap_or(f.ty))
+                            .collect();
+                        layout_seq(tys, field_tys.into_iter(), seen)
+                    }
                 }
-                let (vs, va) = layout_seq(tys, field_tys.into_iter(), seen)?;
-                max_size = max_size.max(vs);
-                max_align = max_align.max(va);
-            }
-            if def.variants.len() > 1 {
-                let off = align_up(1, max_align).ok_or("enum offset overflow")?;
-                let end = off.checked_add(max_size).ok_or("enum size overflow")?;
-                let total = align_up(end, max_align).ok_or("enum align overflow")?;
-                Ok((total, max_align))
-            } else {
-                Ok((max_size, max_align))
+                AdtKind::Enum => {
+                    // Matches `body_emit::llvm_ty`: `{ i32, <v0>, <v1>, ... }` where each empty
+                    // variant is `i8` and each non-empty variant is `{ <f0>, <f1>, ... }`.
+                    // (Niche-optimized `Option` is strictly smaller, so this is a sound upper bound.)
+                    let mut parts: Vec<(u64, u64)> = Vec::with_capacity(def.variants.len() + 1);
+                    parts.push((4, 4));
+                    for variant in &def.variants {
+                        if variant.fields.is_empty() {
+                            parts.push((1, 1));
+                        } else {
+                            let field_tys: Vec<TyId> = variant
+                                .fields
+                                .iter()
+                                .map(|f| tys.subst_lookup(f.ty, *args).unwrap_or(f.ty))
+                                .collect();
+                            parts.push(layout_seq(tys, field_tys.into_iter(), seen)?);
+                        }
+                    }
+                    layout_pairs(&parts)
+                }
             }
         }
         Some(TyKind::Closure { def, args }) => {
             let Some(cdef) = tys.closure(*def) else {
                 return Ok((8, 8));
             };
-            let cap_tys: Vec<TyId> = cdef
-                .captures
-                .iter()
-                .map(|c| tys.subst_lookup(*c, *args).unwrap_or(*c))
-                .collect();
-            layout_seq(tys, cap_tys.into_iter(), seen)
+            if cdef.captures.is_empty() {
+                // Matches `body_emit::llvm_ty`: `{ i8 }`.
+                Ok((1, 1))
+            } else {
+                let cap_tys: Vec<TyId> = cdef
+                    .captures
+                    .iter()
+                    .map(|c| tys.subst_lookup(*c, *args).unwrap_or(*c))
+                    .collect();
+                layout_seq(tys, cap_tys.into_iter(), seen)
+            }
         }
     };
     seen.pop();
@@ -156,7 +227,7 @@ fn layout_seq(
     let mut offset = 0u64;
     let mut max_align = 1u64;
     for ty in items {
-        let (sz, al) = ty_size_align(tys, ty, seen)?;
+        let (sz, al) = storage_size_align(tys, ty, seen)?;
         max_align = max_align.max(al);
         offset = align_up(offset, al).ok_or("struct field offset overflow")?;
         offset = offset.checked_add(sz).ok_or("struct size overflow")?;
@@ -1096,4 +1167,97 @@ pub fn verify_async_deployment(
         ram_budget_bytes: policy.ram_budget_bytes,
         unverified_chains,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zil_ir::body::{AdtDef, FieldDef, IntTy, VariantDef};
+
+    #[test]
+    fn ty_size_align_matches_llvm_layouts() {
+        let mut tys = TyTable::new();
+        let i64_ty = tys.intern(TyKind::Int(IntTy::I64));
+        let vec_ty = tys.intern(TyKind::Opaque(OpaqueTy::Vec { element: i64_ty }));
+        let iter_ty = tys.intern(TyKind::Opaque(OpaqueTy::VecIntoIter { element: i64_ty }));
+        let arr_iter_ty = tys.intern(TyKind::Array {
+            element: iter_ty,
+            length: 128,
+        });
+        let arr_4096_ty = tys.intern(TyKind::Array {
+            element: i64_ty,
+            length: 512,
+        });
+        let arr4_ty = tys.intern(TyKind::Array {
+            element: i64_ty,
+            length: 4,
+        });
+        let cell_arr_ty = tys.intern(TyKind::Opaque(OpaqueTy::Cell { inner: arr4_ty }));
+        let err_i64_ty = tys.intern(TyKind::ErrorUnion {
+            ok: i64_ty,
+            err: i64_ty,
+        });
+        let err_big_ty = tys.intern(TyKind::ErrorUnion {
+            ok: arr_4096_ty,
+            err: arr_4096_ty,
+        });
+        let enum_id = tys.add_adt(AdtDef {
+            name: "E".into(),
+            kind: AdtKind::Enum,
+            variants: vec![
+                VariantDef {
+                    name: "Empty".into(),
+                    fields: vec![],
+                },
+                VariantDef {
+                    name: "One".into(),
+                    fields: vec![FieldDef {
+                        name: "x".into(),
+                        ty: i64_ty,
+                    }],
+                },
+                VariantDef {
+                    name: "Four".into(),
+                    fields: vec![FieldDef {
+                        name: "a".into(),
+                        ty: arr4_ty,
+                    }],
+                },
+            ],
+            type_params: 0,
+            region_params: 0,
+            scope_addr: None,
+            is_linear: false,
+            not_send: false,
+            not_share: false,
+            user_drop: false,
+        });
+        let empty_args = tys.intern_args(zil_ir::body::GenericArgs {
+            tys: Vec::new(),
+            regions: Vec::new(),
+        });
+        let enum_ty = tys.intern(TyKind::Adt {
+            adt: enum_id,
+            args: empty_args,
+        });
+
+        let mut seen = Vec::new();
+        assert_eq!(ty_size_align(&tys, vec_ty, &mut seen).unwrap(), (24, 8));
+        assert_eq!(ty_size_align(&tys, iter_ty, &mut seen).unwrap(), (24, 8));
+        assert_eq!(
+            ty_size_align(&tys, arr_iter_ty, &mut seen).unwrap(),
+            (3072, 8)
+        );
+        assert_eq!(
+            ty_size_align(&tys, cell_arr_ty, &mut seen).unwrap(),
+            (32, 8)
+        );
+        assert_eq!(ty_size_align(&tys, err_i64_ty, &mut seen).unwrap(), (24, 8));
+        assert_eq!(
+            ty_size_align(&tys, err_big_ty, &mut seen).unwrap(),
+            (8200, 8)
+        );
+        // `{ i32 (0..4), i8 (4..5), pad(5..8), { i64 } (8..16), { [4 x i64] } (16..48) }` = (48, 8)
+        assert_eq!(ty_size_align(&tys, enum_ty, &mut seen).unwrap(), (48, 8));
+    }
 }

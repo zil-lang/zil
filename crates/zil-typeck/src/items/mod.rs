@@ -827,7 +827,7 @@ impl<'a> Items<'a> {
         types: &mut Types,
         depth: u32,
     ) -> Option<Vec<Ty>> {
-        if depth > 16 {
+        if depth > 64 {
             return None;
         }
         let mut bindings: Vec<Option<Ty>> = vec![None; imp.generics.len()];
@@ -918,7 +918,7 @@ impl<'a> Items<'a> {
         types: &mut Types,
         depth: u32,
     ) -> bool {
-        if depth > 16 {
+        if depth > 64 {
             return false;
         }
         let self_ty = self.normalize_ty_in_env(self_ty, env_generics, types);

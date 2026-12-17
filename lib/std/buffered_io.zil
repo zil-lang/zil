@@ -137,7 +137,7 @@ impl<@m> BufSource for MemoryBufReader<@m> {
             return self.data[total..total]^
         }
         var end = total
-        if self.max_chunk > 0 && self.pos + self.max_chunk < end {
+        if self.max_chunk > 0 && self.max_chunk < end - self.pos {
             end = self.pos + self.max_chunk
         }
         return self.data[self.pos..end]^
@@ -208,9 +208,12 @@ pub fn read_until_byte<S: BufSource>(
                 break
             }
             if length >= out.capacity() {
-                var next = out.capacity() * 2
-                if next < 64 {
-                    next = 64
+                let cap = out.capacity()
+                var next: i64 = 64
+                if cap > byte_limit / 2 {
+                    next = byte_limit
+                } else if cap * 2 > 64 {
+                    next = cap * 2
                 }
                 if next > byte_limit {
                     next = byte_limit
