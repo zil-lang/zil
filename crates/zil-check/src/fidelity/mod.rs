@@ -201,10 +201,9 @@ pub fn check_fidelity_with_modules(
                         ));
                     }
                     // 2. Cross-check source expression field name against IR field name.
-                    // Enum variant payload fields (matched via pattern destructuring),
-                    // compiler-inserted partial-move Drop instructions, and compiler-inserted
-                    // `for` auto-`close(self)` calls unwrapping adapter fields (anchored at
-                    // scope/loop exit spans) do not correspond to `base.field` syntax.
+                    // Enum variant payload fields (matched via pattern destructuring) and
+                    // compiler-inserted partial-move Drop instructions do not correspond to
+                    // `base.field` syntax.
                     let is_drop = at
                         .instruction
                         .and_then(|i| body.block(at.block)?.instructions.get(i as usize))
@@ -214,30 +213,8 @@ pub fn check_fidelity_with_modules(
                                 InstructionKind::Drop { .. } | InstructionKind::Abandon { .. }
                             )
                         });
-                    let is_for_close_call = at.instruction.is_none()
-                        && body.block(at.block).is_some_and(|blk| {
-                            if let Terminator::Call {
-                                callee: zil_ir::body::Callee::Direct(fid),
-                                args,
-                                ..
-                            } = &blk.terminator
-                                && args.len() == 1
-                                && let Some(callee_fn) = module.functions.get(fid.index())
-                            {
-                                let base = callee_fn
-                                    .name
-                                    .split("::<")
-                                    .next()
-                                    .unwrap_or(&callee_fn.name);
-                                let tail = base.rsplit(['.', ':']).next().unwrap_or(base);
-                                tail == "close"
-                            } else {
-                                false
-                            }
-                        });
                     if adt.kind != zil_ir::body::AdtKind::Enum
                         && !is_drop
-                        && !is_for_close_call
                         && fdef.name != "__scope_arena"
                         && let Some(sp) = span_by_loc.get(at)
                         && let Some(file_selects) = ast_selects.get(&sp.file)

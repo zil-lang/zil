@@ -110,6 +110,8 @@ fn expect_safe_reject(dir: &Path, label: &str, src: &str, needle: &str) {
 fn for_auto_close_normal_break_return_err_borrowed_and_cancel_native() {
     let dir = temp_dir("for_close");
     let src = r#"
+import std.iter
+
 struct Counter {
     closed: AtomicI32;
     dropped: AtomicI32;
@@ -152,8 +154,10 @@ impl<@c> AsyncCursor<@c> {
         self.cur += 1;
         return Option.Some(v);
     }
+}
 
-    fn close(self) {
+impl<@c> iter.Close for AsyncCursor<@c> {
+    fn close(self: Self) {
         let _ = atomic_fetch_add_ordered(self.ctr.entered_close^, 1, MemoryOrder.SeqCst);
         if self.close_yields < 0 {
             loop {
@@ -666,6 +670,8 @@ fn negative_for_close_and_blocking_safety_rejections() {
         &dir,
         "neg_for_close_in_sync_block",
         r#"
+import std.iter
+
 struct SIter { n: i32; }
 impl SIter {
     fn next(self~) -> Option<i32> {
@@ -673,7 +679,9 @@ impl SIter {
         self.n -= 1;
         return Option.Some(self.n);
     }
-    fn close(self) {
+}
+impl iter.Close for SIter {
+    fn close(self: Self) {
         yield_now();
     }
 }
@@ -695,10 +703,14 @@ fn main() -> i32 {
         &dir,
         "neg_for_close_in_with_sync",
         r#"
+import std.iter
+
 struct SIter { n: i32; }
 impl SIter {
     fn next(self~) -> Option<i32> { return Option.None(); }
-    fn close(self) { yield_now(); }
+}
+impl iter.Close for SIter {
+    fn close(self: Self) { yield_now(); }
 }
 fn bad() -> i32 with sync {
     let it = SIter { n: 1 };
@@ -715,10 +727,14 @@ fn main() -> i32 { return bad(); }
         &dir,
         "neg_for_close_in_defer",
         r#"
+import std.iter
+
 struct SIter { n: i32; }
 impl SIter {
     fn next(self~) -> Option<i32> { return Option.None(); }
-    fn close(self) { yield_now(); }
+}
+impl iter.Close for SIter {
+    fn close(self: Self) { yield_now(); }
 }
 fn main() -> i32 {
     defer {

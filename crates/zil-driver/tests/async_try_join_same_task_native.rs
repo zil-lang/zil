@@ -768,6 +768,219 @@ fn main() -> i32 {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Physical LLVM parent frame alignment check:
+/// `stackless.rs` embeds a distinct inline frame slot per distinct suspending callee and
+/// suspending closure in `%__zil_frame_main`. `async_deployment.rs` MUST sum all distinct
+/// embedded child frames (never taking `max`) so `frame_bytes` is >= the true LLVM
+/// `sizeof(%__zil_frame_main)` measured directly via Clang.
+#[test]
+fn sequential_suspending_children_ram_budget_matches_llvm_physical_frame() {
+    let dir = temp_dir("seq_children_ram_budget");
+    let seq_src = r#"
+struct WordsEight {
+    a0: i64; a1: i64; a2: i64; a3: i64;
+    a4: i64; a5: i64; a6: i64; a7: i64;
+}
+
+struct WordsBlock {
+    p0: WordsEight; p1: WordsEight; p2: WordsEight; p3: WordsEight;
+}
+
+struct BigBlock {
+    b0: WordsBlock; b1: WordsBlock; b2: WordsBlock; b3: WordsBlock;
+    b4: WordsBlock; b5: WordsBlock; b6: WordsBlock; b7: WordsBlock;
+    b8: WordsBlock; b9: WordsBlock; b10: WordsBlock; b11: WordsBlock;
+    b12: WordsBlock; b13: WordsBlock; b14: WordsBlock; b15: WordsBlock;
+}
+
+fn make_big(v: i64) -> BigBlock {
+    let p = WordsEight { a0: v, a1: v, a2: v, a3: v, a4: v, a5: v, a6: v, a7: v }
+    let w = WordsBlock { p0: p, p1: p, p2: p, p3: p }
+    return BigBlock {
+        b0: w, b1: w, b2: w, b3: w,
+        b4: w, b5: w, b6: w, b7: w,
+        b8: w, b9: w, b10: w, b11: w,
+        b12: w, b13: w, b14: w, b15: w,
+    }
+}
+
+fn child_a(v: i64) -> i64 {
+    let a = make_big(v)
+    yield_now()
+    return a.b0.p0.a0 + a.b15.p3.a7
+}
+
+fn child_b(v: i64) -> i64 {
+    let b = make_big(v)
+    yield_now()
+    return b.b0.p0.a0 + b.b15.p3.a7
+}
+
+fn main() -> i32 {
+    let x = child_a(1i64)
+    let y = child_b(2i64)
+    let cb = () -> i64 => {
+        let c = make_big(3i64)
+        yield_now()
+        return c.b0.p0.a0
+    }
+    let z = cb()
+    if x + y + z == 9 { return 0 }
+    return 1
+}
+"#;
+    let rep_ok = compile_source(
+        &dir,
+        "seq_children_ok",
+        seq_src,
+        &CompileOptions {
+            stop_after: Stage::Verify,
+            async_policy: AsyncDeploymentPolicy {
+                no_heap: true,
+                ram_budget_bytes: Some(131_072),
+                emit_capacity_report: true,
+                ..AsyncDeploymentPolicy::default()
+            },
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(
+        rep_ok.status,
+        ResultCategory::Success,
+        "sequential children + closure program must pass --no-heap: {:?}",
+        rep_ok.diagnostics
+    );
+    let cap = rep_ok
+        .async_capacity_report
+        .as_ref()
+        .expect("capacity report");
+    let main_entry = cap
+        .entries
+        .iter()
+        .find(|e| e.name == "main" || e.name.ends_with(".main") || e.name.ends_with("::main"))
+        .expect("main entry in capacity report");
+    // 3 distinct 4096B suspending frames (child_a, child_b, closure) embedded in main's physical frame!
+    assert!(
+        main_entry.frame_bytes >= 3 * 4096,
+        "main frame_bytes ({}) must sum all 3 distinct 4KiB inline child/closure frames (>= 12288)",
+        main_entry.frame_bytes
+    );
+
+    // Budget == total_ram_upper_bound - 1 MUST reject; budget == 8192 (fitting 1 child + reserve) MUST reject.
+    for too_small in [cap.total_ram_upper_bound - 1, 8192u64] {
+        let rep_rej = compile_source(
+            &dir,
+            &format!("seq_children_rej_{too_small}"),
+            seq_src,
+            &CompileOptions {
+                stop_after: Stage::Verify,
+                async_policy: AsyncDeploymentPolicy {
+                    no_heap: true,
+                    ram_budget_bytes: Some(too_small),
+                    ..AsyncDeploymentPolicy::default()
+                },
+                ..CompileOptions::default()
+            },
+        );
+        assert_eq!(
+            rep_rej.status,
+            ResultCategory::SafeReject,
+            "budget {too_small} below total_ram_upper_bound ({}) must reject",
+            cap.total_ram_upper_bound
+        );
+        assert!(
+            rep_rej
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "E-ASYNC-RAM-BUDGET"),
+            "expected E-ASYNC-RAM-BUDGET, got: {:?}",
+            rep_rej.diagnostics
+        );
+    }
+
+    // Measure the REAL LLVM physical `sizeof(%__zil_frame_<main>)` from emitted LLVM IR via Clang
+    // and prove `main_entry.frame_bytes >= actual_llvm_sizeof` with zero underestimation!
+    let ir_rep = compile_source(
+        &dir,
+        "seq_children_ir",
+        seq_src,
+        &CompileOptions {
+            stop_after: Stage::Build,
+            optimization: Optimization::O0,
+            backend: NativeBackend::Clang,
+            output: Some(dir.join("seq_children_ir_bin")),
+            codegen: CodegenOptions { units: 1, jobs: 1 },
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(
+        ir_rep.status,
+        ResultCategory::Success,
+        "LLVM build failed: {:?}",
+        ir_rep.diagnostics
+    );
+    let ll_path = ir_rep.artifacts.get("llvm").expect("llvm artifact path");
+    let ir = std::fs::read_to_string(ll_path).expect("read emitted LLVM IR");
+    let mut type_defs = String::new();
+    let mut main_frame_ty: Option<String> = None;
+    for line in ir.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('%') && trimmed.contains(" = type ") {
+            type_defs.push_str(trimmed);
+            type_defs.push('\n');
+            if let Some(lhs) = trimmed.split(" = type ").next()
+                && lhs.starts_with("%__zil_frame_")
+                && lhs.ends_with("main")
+            {
+                main_frame_ty = Some(lhs.to_string());
+            }
+        }
+    }
+    let main_frame_ty = main_frame_ty.expect("expected %__zil_frame_*main type definition in IR");
+
+    #[cfg(unix)]
+    {
+        let probe_ll = format!(
+            "{type_defs}\n@.fmt = private unnamed_addr constant [6 x i8] c\"%lld\\0A\\00\"\ndeclare i32 @printf(ptr, ...)\ndefine i32 @main() {{\n  %p = getelementptr {main_frame_ty}, ptr null, i32 1\n  %sz = ptrtoint ptr %p to i64\n  call i32 (ptr, ...) @printf(ptr @.fmt, i64 %sz)\n  ret i32 0\n}}\n"
+        );
+        let probe_ll_path = dir.join("probe_frame_size.ll");
+        let probe_bin = dir.join("probe_frame_size");
+        std::fs::write(&probe_ll_path, &probe_ll).expect("write probe .ll");
+        let cc = Command::new("clang")
+            .args([
+                "-Wno-override-module",
+                probe_ll_path.to_str().unwrap(),
+                "-o",
+                probe_bin.to_str().unwrap(),
+            ])
+            .output()
+            .expect("invoke clang for sizeof probe");
+        assert!(
+            cc.status.success(),
+            "clang probe failed: {}",
+            String::from_utf8_lossy(&cc.stderr)
+        );
+        let run = Command::new(&probe_bin).output().expect("run sizeof probe");
+        assert!(run.status.success());
+        let actual_llvm_bytes: u64 = String::from_utf8_lossy(&run.stdout)
+            .trim()
+            .parse()
+            .expect("parse LLVM sizeof");
+        assert!(
+            main_entry.frame_bytes >= actual_llvm_bytes,
+            "RAM budget UNDERESTIMATED actual LLVM frame size: reported={} < actual_llvm={actual_llvm_bytes}",
+            main_entry.frame_bytes
+        );
+        assert!(
+            main_entry.frame_bytes <= actual_llvm_bytes + 64,
+            "RAM budget drifted from actual LLVM frame size: reported={} vs actual_llvm={actual_llvm_bytes}",
+            main_entry.frame_bytes
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Safety negatives: overlapping mutable borrows across arms, `sync {}`, `with sync`,
 /// `defer {}`, and holding a `SyncOnly` guard across `try_join` must all be rejected.
 #[test]

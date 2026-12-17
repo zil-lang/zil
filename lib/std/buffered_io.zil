@@ -181,7 +181,8 @@ pub fn for_each_chunk<S: BufSource, F: for<@a> FnMut([u8]^a) -> bool>(
 }
 
 // Reads bytes up to and including `delim` (or EOF) from any `BufSource`,
-// committing only the consumed prefix so trailing buffered bytes remain unread.
+// committing only completed chunks and the matched prefix; if `Capacity` or
+// `Allocation` fails on the current chunk, that chunk remains unread.
 pub fn read_until_byte<S: BufSource>(
     source: S~,
     delim: u8,
@@ -236,13 +237,13 @@ pub fn read_until_byte<S: BufSource>(
                 break
             }
         }
-        source.consume(take)
         if err_kind == 1 {
             return io.Error.Capacity
         }
         if err_kind == 2 {
             return io.Error.Allocation
         }
+        source.consume(take)
         if found {
             break
         }
@@ -251,7 +252,8 @@ pub fn read_until_byte<S: BufSource>(
 }
 
 // Drains all remaining bytes from any `BufSource` up to `byte_limit`,
-// committing copied bytes before returning any error.
+// committing only completed chunks; if `Capacity` or `Allocation` fails on
+// the current chunk, that chunk remains unread.
 pub fn read_all<S: BufSource>(source: S~, byte_limit: i64) -> Vec<u8>!io.Error {
     if byte_limit < 0 {
         return io.Error.Capacity
@@ -299,10 +301,10 @@ pub fn read_all<S: BufSource>(source: S~, byte_limit: i64) -> Vec<u8>!io.Error {
             }
             at += 1
         }
-        source.consume(at)
         if alloc_failed {
             return io.Error.Allocation
         }
+        source.consume(at)
     }
     return out
 }

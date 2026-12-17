@@ -635,8 +635,8 @@ Copy 迭代、`LendingIterator` 与拥有型 `Iterator`/`Map`/`Filter`/`Drain`�
 - [`L125`](../../lib/std/buffered_io.zil#L125) `pub fn memory_reader_chunked<@m>(data: [u8]^m, max_chunk: i64) -> MemoryBufReader<@m> with sync`
 - [`L129`](../../lib/std/buffered_io.zil#L129) `pub fn memory_remaining<@m>(value: MemoryBufReader<@m>^) -> i64 with sync`
 - [`L162`](../../lib/std/buffered_io.zil#L162) `pub fn for_each_chunk<S: BufSource, F: for<@a> FnMut([u8]^a) -> bool>( source: S~, callback: F~, ) -> i64!io.Error`
-- [`L185`](../../lib/std/buffered_io.zil#L185) `pub fn read_until_byte<S: BufSource>( source: S~, delim: u8, byte_limit: i64, ) -> Vec<u8>!io.Error`
-- [`L255`](../../lib/std/buffered_io.zil#L255) `pub fn read_all<S: BufSource>(source: S~, byte_limit: i64) -> Vec<u8>!io.Error`
+- [`L186`](../../lib/std/buffered_io.zil#L186) `pub fn read_until_byte<S: BufSource>( source: S~, delim: u8, byte_limit: i64, ) -> Vec<u8>!io.Error`
+- [`L257`](../../lib/std/buffered_io.zil#L257) `pub fn read_all<S: BufSource>(source: S~, byte_limit: i64) -> Vec<u8>!io.Error`
 
 **Trait 实现**
 
