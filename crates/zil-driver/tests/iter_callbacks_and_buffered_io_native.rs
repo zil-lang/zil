@@ -1433,6 +1433,41 @@ pub fn only_commit<S: Source>(s: S~, n: i64) {
 pub fn pull_one<S: Source>(s: S~) -> i64 {
     return s.pull()
 }
+
+fn invoke_zero<F: FnMut() -> i64>(f: F~) -> i64 {
+    return f()
+}
+
+fn ignore_zero<F: FnMut() -> i64>(_f: F~) -> i64 {
+    return 0
+}
+
+// Nested closure capturing generic callback `cb` and passed to invoking helper -> records `CallableParam(0)`.
+pub fn wrap_nested_cb<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+    var g = () => cb(x)
+    return invoke_zero(g~)
+}
+
+// Nested closure capturing generic trait receiver `s` and calling `s.pull()` -> records `TraitMethod pull`.
+pub fn wrap_nested_pull<S: Source>(s: S~) -> i64 {
+    var g = () => s.pull()
+    return invoke_zero(g~)
+}
+
+// Nested closure calling only `with sync` `s.commit(n)` -> NO suspend condition.
+pub fn wrap_nested_sync_commit<S: Source>(s: S~, n: i64) -> i64 {
+    var g = () => {
+        s.commit(n)
+        return 0
+    }
+    return invoke_zero(g~)
+}
+
+// Uninvoked nested closure capturing `s.pull()` -> NO suspend condition.
+pub fn lazy_nested_pull<S: Source>(s: S~) -> i64 {
+    var g = () => s.pull()
+    return ignore_zero(g~)
+}
 "#;
 
     let v2_src = r#"
@@ -1461,6 +1496,39 @@ pub fn only_commit<S: Source>(s: S~, n: i64) {
 
 pub fn pull_one<S: Source>(s: S~) -> i64 {
     return s.pull()
+}
+
+fn invoke_zero<F: FnMut() -> i64>(f: F~) -> i64 {
+    return f()
+}
+
+fn ignore_zero<F: FnMut() -> i64>(_f: F~) -> i64 {
+    return 0
+}
+
+pub fn wrap_nested_cb<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+    var g = () => cb(x)
+    return invoke_zero(g~)
+}
+
+pub fn wrap_nested_pull<S: Source>(s: S~) -> i64 {
+    var g = () => s.pull()
+    return invoke_zero(g~)
+}
+
+// Breaking change inside a nested closure: `wrap_nested_sync_commit` now invokes `s.pull()`!
+pub fn wrap_nested_sync_commit<S: Source>(s: S~, n: i64) -> i64 {
+    var g = () => {
+        let v = s.pull()
+        s.commit(n)
+        return v
+    }
+    return invoke_zero(g~)
+}
+
+pub fn lazy_nested_pull<S: Source>(s: S~) -> i64 {
+    var g = () => s.pull()
+    return ignore_zero(g~)
 }
 "#;
 
@@ -1527,6 +1595,38 @@ pub fn pull_one<S: Source>(s: S~) -> i64 {
             )),
         "pull_one must record TraitMethod pull condition"
     );
+    assert!(
+        find_fn(&sig1, "wrap_nested_cb")
+            .suspend_conditions
+            .contains(&EffectiveSuspendCondition::CallableParam { param_index: 0 }),
+        "wrap_nested_cb forwarding callback through nested closure must record CallableParam(0)"
+    );
+    assert!(
+        find_fn(&sig1, "wrap_nested_pull")
+            .suspend_conditions
+            .iter()
+            .any(|c| matches!(
+                c,
+                EffectiveSuspendCondition::TraitMethod {
+                    type_param: 0,
+                    method,
+                    ..
+                } if method == "pull"
+            )),
+        "wrap_nested_pull invoking s.pull() inside invoked nested closure must record TraitMethod pull"
+    );
+    assert!(
+        find_fn(&sig1, "wrap_nested_sync_commit")
+            .suspend_conditions
+            .is_empty(),
+        "wrap_nested_sync_commit calling only `with sync` method in nested closure must have no conditions"
+    );
+    assert!(
+        find_fn(&sig1, "lazy_nested_pull")
+            .suspend_conditions
+            .is_empty(),
+        "lazy_nested_pull with uninvoked nested closure must have no suspend conditions"
+    );
 
     let breaks = check_effective_sig_compat(&sig1, &sig2);
     assert!(
@@ -1535,6 +1635,13 @@ pub fn pull_one<S: Source>(s: S~) -> i64 {
             EffectiveSigBreak::GainedSuspendCondition { item, .. } if item == "only_commit"
         )),
         "expected GainedSuspendCondition for only_commit, got: {breaks:?}"
+    );
+    assert!(
+        breaks.iter().any(|b| matches!(
+            b,
+            EffectiveSigBreak::GainedSuspendCondition { item, .. } if item == "wrap_nested_sync_commit"
+        )),
+        "expected GainedSuspendCondition for wrap_nested_sync_commit when nested closure starts calling pull(), got: {breaks:?}"
     );
 }
 
@@ -1597,8 +1704,8 @@ fn main() -> i32 {
     run_dual_native(&dir, "mem_buf_window", pos_src, 0);
 
     // Negative: helper taking a `Cell<i64^a>^` AND a closure argument stores a short
-    // local borrow via `Cell.set` inside a `go`/`select` or directly; borrow checker
-    // must still detect `addr_store_params` on the cell argument and reject escape!
+    // local borrow via `Cell.set` directly; borrow checker must detect `addr_store_params`
+    // on the cell argument and reject escape.
     let neg_cell_store = r#"
 fn stash_with_cb<@a, F: Fn() -> i64>(slot: Cell<i64^a>^, val: i64^a, cb: F~) -> i64 {
     let r = cb()
@@ -1628,5 +1735,278 @@ fn main() -> i32 {
         &["escape", "borrow", "loan", "conflict", "E-SAFETY"],
     );
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Comprehensive `Cell<T^>` interior-mutability borrow matrix:
+/// - Positive: non-address `Cell<i64>` passed with closure
+/// - Positive: read-only helper taking `Cell<i64^a>^` + closure (no `Cell.set`)
+/// - Negative: struct-nested `Cell<i64^a>` storing short local borrow through helper + closure
+/// - Negative: `Cell.set` inside `try_join` arm escaping short local borrow
+/// - Negative: external parameter `Cell<i64^a>^` storing local borrow through helper + closure
+/// - Negative: `Cell<i64^>` holding a borrow into a `Vec<i64>` while mutating the `Vec`
+#[test]
+fn cell_interior_mutability_borrow_matrix() {
+    let dir = temp_dir("cell_borrow_matrix");
+
+    // 1. Positive: `Cell<i64>` (no address) + read-only `Cell<i64^a>^` helper with closure.
+    let pos_src = r#"
+fn inc_scalar_cell<F: Fn() -> i64>(slot: Cell<i64>^, cb: F~) -> i64 {
+    let v = cb()
+    slot.set(slot.get() + v)
+    return slot.get()
+}
+
+fn read_ref_cell<@a, F: Fn() -> i64>(slot: Cell<i64^a>^, cb: F~) -> i64 {
+    let cur = slot.get().*
+    return cur + cb()
+}
+
+fn main() -> i32 {
+    let sc: Cell<i64> = Cell.new(10)
+    var cb1 = () => 5
+    let r1 = inc_scalar_cell(sc^, cb1~)
+
+    let base: i64 = 20
+    let rc: Cell<i64^> = Cell.new(base^)
+    var acc: i64 = 0
+    if true {
+        let short_lived: i64 = 7
+        var cb2 = () => short_lived
+        acc = read_ref_cell(rc^, cb2~)
+    }
+    // Expected: r1 = 15, acc = 27, rc.get().* = 20 -> 15 + 27 - 20 = 22.
+    return i32(r1 + acc - rc.get().*)
+}
+"#;
+    run_dual_native(&dir, "cell_borrow_pos", pos_src, 22);
+
+    // 2. Negative: struct-nested `Cell<i64^a>` storing short local borrow via helper + closure.
+    expect_safe_reject(
+        &dir,
+        "cell_nested_struct_escape_rejected",
+        r#"
+struct Holder<@a> {
+    c: Cell<i64^a>;
+}
+
+fn stash_wrapped<@a, F: Fn() -> i64>(h: Holder<@a>^, val: i64^a, cb: F~) -> i64 {
+    let r = cb()
+    h.c.set(val)
+    return r
+}
+
+fn bad() -> i64 {
+    let base: i64 = 1
+    let h = Holder { c: Cell.new(base^) }
+    if true {
+        let short_lived: i64 = 99
+        var cb = () => 7
+        let _ = stash_wrapped(h^, short_lived^, cb~)
+    }
+    return h.c.get().*
+}
+
+fn main() -> i32 { return i32(bad()) }
+"#,
+        &["escape", "borrow", "loan", "conflict", "E-SAFETY"],
+    );
+
+    // 3. Negative: `Cell.set` inside `task.try_join` arm escaping short local borrow.
+    expect_safe_reject(
+        &dir,
+        "cell_set_inside_try_join_escape_rejected",
+        r#"
+import std.task
+
+fn bad() -> i64 {
+    let base: i64 = 1
+    let cell: Cell<i64^> = Cell.new(base^)
+    if true {
+        let short_lived: i64 = 77
+        let _ = task.try_join(
+            () -> i64!i32 => {
+                yield_now()
+                cell.set(short_lived^)
+                return .ok(1i64)
+            },
+            () -> i64!i32 => {
+                yield_now()
+                return .ok(2i64)
+            },
+        )
+    }
+    return cell.get().*
+}
+
+fn main() -> i32 { return i32(bad()) }
+"#,
+        &["escape", "borrow", "loan", "conflict", "E-SAFETY"],
+    );
+
+    // 4. Negative: external `Cell<i64^a>^` parameter storing local borrow through helper + closure.
+    expect_safe_reject(
+        &dir,
+        "cell_external_param_escape_rejected",
+        r#"
+fn stash_with_cb<@a, F: Fn() -> i64>(slot: Cell<i64^a>^, val: i64^a, cb: F~) -> i64 {
+    let r = cb()
+    slot.set(val)
+    return r
+}
+
+fn leak_into_ext<@a>(ext: Cell<i64^a>^) -> i64 {
+    let local_val: i64 = 42
+    var cb = () => 1
+    return stash_with_cb(ext, local_val^, cb~)
+}
+
+fn main() -> i32 {
+    let base: i64 = 1
+    let cell: Cell<i64^> = Cell.new(base^)
+    let _ = leak_into_ext(cell^)
+    return i32(cell.get().*)
+}
+"#,
+        &["escape", "borrow", "loan", "conflict", "E-SAFETY"],
+    );
+
+    // 5. Negative: `Cell<i64^>` holding a reference into `Vec<i64>` while structurally mutating `Vec`.
+    expect_safe_reject(
+        &dir,
+        "cell_holding_vec_ref_across_vec_push_rejected",
+        r#"
+fn main() -> i32 {
+    var xs: Vec<i64> = Vec.new()
+    xs.push(10)
+    let first: i64^ = xs.as_slice()[0]^
+    let slot: Cell<i64^> = Cell.new(first)
+    xs.push(20)
+    return i32(slot.get().*)
+}
+"#,
+        &["loan", "borrow", "conflict", "E-SAFETY"],
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Real loopback TCP fragmented-packet regression for `NetBufReader` + `BufSource`:
+/// - Server streams 4 delayed small fragments (`"AB"`, `"CD"`, `"EF\n"`, `"GH\n"`) forcing
+///   real non-blocking `EAGAIN` reactor suspensions in `NetBufReader.fill()`.
+/// - Client exercises `fill()` -> partial `consume(1)` -> re-`fill()` seeing the remaining
+///   uncommitted byte -> `read_until_byte(..., byte_limit=2)` failing with `io.Error.Capacity`
+///   WITHOUT swallowing the unread chunk -> retrying with `byte_limit=32` recovers the complete
+///   intact payload and subsequent line with zero dropped bytes.
+#[test]
+fn tcp_fragmented_net_buf_reader_suspend_partial_consume_and_capacity_preserves_chunk_native() {
+    let dir = temp_dir("tcp_frag_bufsource_capacity");
+    let src = r#"
+import std.io
+import std.buffered_io
+import std.net
+import std.task
+
+fn serve_fragments(listener: net.TcpListener) -> i32 {
+    var l = listener
+    match l.accept() {
+        .ok(c) => {
+            var conn = c
+            let f1: [u8; 2] = [65u8, 66u8]
+            let f2: [u8; 2] = [67u8, 68u8]
+            let f3: [u8; 3] = [69u8, 70u8, 10u8]
+            let f4: [u8; 3] = [71u8, 72u8, 10u8]
+            let _ = conn.write_all(f1[..]^ )
+            task.sleep_ms(15)
+            let _ = conn.write_all(f2[..]^ )
+            task.sleep_ms(15)
+            let _ = conn.write_all(f3[..]^ )
+            task.sleep_ms(15)
+            let _ = conn.write_all(f4[..]^ )
+            let _ = conn.shutdown_write()
+            return 0
+        },
+        .err(_) => { return 1 },
+    }
+}
+
+fn run_client(port: i32) -> i32!io.Error {
+    let stream = net.TcpStream.connect(net.localhost(), port)!
+    var nr = net.buf_reader(stream)
+
+    // 1. First fragment ("AB") arrives -> partial consume(1) eats 'A', leaving 'B' buffered.
+    let c0 = nr.fill()!
+    if c0.len() < 1 || c0[0] != 65u8 { return 10 }
+    nr.consume(1)
+
+    // 2. Re-fill() MUST expose remaining buffered byte 'B' (or 'B' + subsequent arrived bytes)
+    //    without discarding uncommitted data.
+    let c1 = nr.fill()!
+    if c1.len() < 1 || c1[0] != 66u8 { return 11 }
+    nr.consume(1)
+
+    // 3. `read_until_byte` with byte_limit=2 MUST fail with `io.Error.Capacity` on the next
+    //    chunk ("CDEF\n") WITHOUT consuming the failing chunk.
+    let mem_data: [u8; 7] = [67u8, 68u8, 69u8, 70u8, 10u8, 71u8, 72u8]
+    var mr = buffered_io.memory_reader_chunked(mem_data[..]^, 5)
+    match buffered_io.read_until_byte(mr~, 10u8, 2) {
+        .ok(_) => { return 12 },
+        .err(e) => {
+            match e {
+                io.Error.Capacity() => {},
+                _ => { return 13 },
+            }
+        },
+    }
+    // Failing chunk [0..5] ("CDEF\n") must remain intact and unread in `mr`.
+    let recovered_mem = buffered_io.read_until_byte(mr~, 10u8, 32)!
+    if recovered_mem.len() != 5 || recovered_mem[0] != 67u8 || recovered_mem[4] != 10u8 {
+        return 14
+    }
+
+    // 4. On live TCP `NetBufReader`: trigger `Capacity` with limit=1 on first incoming chunk,
+    //    then retry with limit=32 to read the entire intact line "CDEF\n" across multiple
+    //    reactor suspensions, followed by "GH\n".
+    match buffered_io.read_until_byte(nr~, 10u8, 1) {
+        .ok(_) => { return 15 },
+        .err(e) => {
+            match e {
+                io.Error.Capacity() => {},
+                _ => { return 16 },
+            }
+        },
+    }
+    let line1 = buffered_io.read_until_byte(nr~, 10u8, 32)!
+    if line1.len() != 5 || line1[0] != 67u8 || line1[1] != 68u8 || line1[2] != 69u8 || line1[3] != 70u8 || line1[4] != 10u8 {
+        return 17
+    }
+    let line2 = buffered_io.read_until_byte(nr~, 10u8, 32)!
+    if line2.len() != 3 || line2[0] != 71u8 || line2[1] != 72u8 || line2[2] != 10u8 {
+        return 18
+    }
+    // Clean EOF after server shutdown.
+    let eof = nr.fill()!
+    if eof.len() != 0 { return 19 }
+    return 0
+}
+
+fn run_all() -> i32!io.Error {
+    var listener = net.TcpListener.bind(net.localhost(), 0)!
+    let port = listener.local_port()!
+    let srv = go { serve_fragments(listener) }
+    let cli_code = run_client(port)!
+    let srv_code = srv.wait()
+    if srv_code != 0 { return 20 + srv_code }
+    return cli_code
+}
+
+fn main() -> i32 {
+    match run_all() {
+        .ok(code) => { return code },
+        .err(_) => { return 40 },
+    }
+}
+"#;
+    run_dual_native(&dir, "tcp_frag_capacity", src, 0);
     let _ = std::fs::remove_dir_all(&dir);
 }

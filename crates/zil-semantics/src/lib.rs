@@ -75,7 +75,7 @@ pub(crate) fn ty_holds_reference(tys: &zil_ir::body::TyTable, ty: zil_ir::body::
         ty: zil_ir::body::TyId,
         seen: &mut Vec<zil_ir::body::TyId>,
     ) -> bool {
-        use zil_ir::body::TyKind;
+        use zil_ir::body::{OpaqueTy, TyKind};
         if seen.contains(&ty) {
             return false;
         }
@@ -93,8 +93,27 @@ pub(crate) fn ty_holds_reference(tys: &zil_ir::body::TyTable, ty: zil_ir::body::
             | TyKind::ScopePtr { .. }
             | TyKind::RawPtr { .. }
             | TyKind::Param(_)
-            | TyKind::FnPtr { .. }
-            | TyKind::Opaque(_) => false,
+            | TyKind::FnPtr { .. } => false,
+            TyKind::Opaque(op) => match op {
+                OpaqueTy::Cell { inner } => walk(tys, *inner, seen),
+                OpaqueTy::Vec { element }
+                | OpaqueTy::VecIntoIter { element }
+                | OpaqueTy::Pool { element } => walk(tys, *element, seen),
+                OpaqueTy::Mutex { payload } | OpaqueTy::MutexGuard { payload, .. } => {
+                    walk(tys, *payload, seen)
+                }
+                OpaqueTy::AsyncTask { result, .. }
+                | OpaqueTy::AsyncTaskReservation { result, .. } => walk(tys, *result, seen),
+                OpaqueTy::SyncCell(_)
+                | OpaqueTy::PoolKey { .. }
+                | OpaqueTy::ForeignHandle
+                | OpaqueTy::CWideString
+                | OpaqueTy::CVoid
+                | OpaqueTy::ForeignCallback { .. }
+                | OpaqueTy::ScopeArena { .. }
+                | OpaqueTy::AsyncTaskScope { .. }
+                | OpaqueTy::AsyncTaskGroup => false,
+            },
             TyKind::Slice(inner) | TyKind::Array { element: inner, .. } => walk(tys, *inner, seen),
             TyKind::Tuple(elems) => elems.iter().any(|e| walk(tys, *e, seen)),
             TyKind::ErrorUnion { ok, err } => walk(tys, *ok, seen) || walk(tys, *err, seen),

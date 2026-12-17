@@ -570,7 +570,7 @@ pub fn extract_effective_signature(
         let callback_bounds = extract_callback_bounds(ast_fn, &fdecl.region_params);
         let may_suspend = susp.may_suspend(ast_fn);
         let suspend_conditions =
-            extract_suspend_conditions(ast_fn, fdecl, &collected, &types, modules, target_idx);
+            extract_suspend_conditions(ast_fn, fdecl, &collected, &types, &susp);
 
         functions.insert(
             short_name.clone(),
@@ -1080,13 +1080,10 @@ fn extract_suspend_conditions(
     fdecl: &items::FnDecl<'_>,
     items: &Items<'_>,
     types: &Types,
-    modules: &[ModuleInput<'_>],
-    target_idx: usize,
+    susp: &crate::suspend_summary::ModuleSuspendSummary,
 ) -> Vec<EffectiveSuspendCondition> {
-    use std::collections::{HashMap, HashSet};
-
-    let mut callable_names: HashMap<String, usize> = HashMap::new();
-    let mut trait_var_params: HashMap<String, usize> = HashMap::new();
+    let mut callable_params: BTreeSet<usize> = BTreeSet::new();
+    let mut trait_param_map: BTreeMap<usize, usize> = BTreeMap::new();
     for (pidx, p) in fdecl.params.iter().enumerate() {
         let mut t = types.shallow(p.ty);
         while let TyData::Ref { pointee, .. } = *types.data(t) {
@@ -1096,394 +1093,46 @@ fn extract_suspend_conditions(
             && let Some(g) = fdecl.generics.get(tp as usize)
         {
             if g.callable.is_some() {
-                callable_names.insert(p.name.clone(), pidx);
+                callable_params.insert(pidx);
             }
             if !g.traits.is_empty() {
-                trait_var_params.insert(p.name.clone(), tp as usize);
+                trait_param_map.insert(pidx, tp as usize);
             }
         }
     }
-    if callable_names.is_empty() && trait_var_params.is_empty() {
+    if callable_params.is_empty() && trait_param_map.is_empty() {
         return Vec::new();
     }
 
-    struct Walker<'a> {
-        fdecl: &'a items::FnDecl<'a>,
-        items: &'a Items<'a>,
-        modules: &'a [ModuleInput<'a>],
-        cur_mod_idx: usize,
-        callable_names: HashMap<String, usize>,
-        trait_var_params: HashMap<String, usize>,
-        visited: HashSet<usize>,
-        out: Vec<EffectiveSuspendCondition>,
+    let mut out = Vec::new();
+    for &pidx in susp.invoked_params(ast_fn) {
+        if callable_params.contains(&pidx) {
+            out.push(EffectiveSuspendCondition::CallableParam { param_index: pidx });
+        }
     }
-
-    impl<'a> Walker<'a> {
-        fn find_free_fn(&self, mod_idx: usize, name: &str) -> Option<&'a ast::Function> {
-            let m = self.modules.get(mod_idx)?;
-            for item in &m.ast.items {
-                if let ast::ItemKind::Function(f) = &item.kind
-                    && f.name == name
-                {
-                    return Some(f);
-                }
-            }
-            None
-        }
-
-        fn find_imported_fn(&self, alias: &str, name: &str) -> Option<(usize, &'a ast::Function)> {
-            for (midx, m) in self.modules.iter().enumerate() {
-                let tail = m.path.rsplit('.').next().unwrap_or(m.path.as_str());
-                if (tail == alias || m.path == alias)
-                    && let Some(f) = self.find_free_fn(midx, name)
-                {
-                    return Some((midx, f));
-                }
-            }
-            None
-        }
-
-        fn forward_into_callee(
-            &mut self,
-            callee_mod_idx: usize,
-            callee_fn: &'a ast::Function,
-            arguments: &[ast::Argument],
-        ) {
-            let ptr = (callee_fn as *const ast::Function) as usize;
-            if !self.visited.insert(ptr) {
-                return;
-            }
-            let mut sub_callable = HashMap::new();
-            let mut sub_trait = HashMap::new();
-            for (arg, param) in arguments.iter().zip(callee_fn.params.iter()) {
-                if let Some(src) = Self::base_ident(&arg.value) {
-                    if let Some(&pidx) = self.callable_names.get(src) {
-                        sub_callable.insert(param.name.clone(), pidx);
-                    }
-                    if let Some(&tp) = self.trait_var_params.get(src) {
-                        sub_trait.insert(param.name.clone(), tp);
-                    }
-                }
-            }
-            if !sub_callable.is_empty() || !sub_trait.is_empty() {
-                let saved_mod = self.cur_mod_idx;
-                let saved_callable = std::mem::replace(&mut self.callable_names, sub_callable);
-                let saved_trait = std::mem::replace(&mut self.trait_var_params, sub_trait);
-                self.cur_mod_idx = callee_mod_idx;
-                match &callee_fn.body {
-                    ast::FunctionBody::Block(b) => self.walk_block(b),
-                    ast::FunctionBody::Expression(e) => self.walk_expr(e),
-                    ast::FunctionBody::Declaration => {}
-                }
-                self.cur_mod_idx = saved_mod;
-                self.callable_names = saved_callable;
-                self.trait_var_params = saved_trait;
-            }
-            self.visited.remove(&ptr);
-        }
-
-        fn record_trait_method(&mut self, var_name: &str, method: &str) {
-            let Some(&tp) = self.trait_var_params.get(var_name) else {
-                return;
-            };
-            let Some(g) = self.fdecl.generics.get(tp) else {
-                return;
-            };
-            for bound in &g.traits {
-                let tr = self.items.trait_decl(bound.trait_ref);
-                if let Some(m) = tr.methods.iter().find(|m| m.name == method)
-                    && !m.sync_only
-                {
-                    self.out.push(EffectiveSuspendCondition::TraitMethod {
-                        type_param: tp,
-                        trait_name: tr.name.clone(),
-                        method: method.to_string(),
-                    });
-                }
-            }
-        }
-
-        fn base_ident(e: &ast::Expr) -> Option<&str> {
-            if let ast::ExprKind::Name(n) = &e.kind {
-                Some(n.as_str())
-            } else if let ast::ExprKind::Group(inner)
-            | ast::ExprKind::Borrow { expr: inner, .. }
-            | ast::ExprKind::Deref { expr: inner } = &e.kind
+    for (pidx, method) in susp.invoked_param_methods(ast_fn) {
+        let Some(&tp) = trait_param_map.get(pidx) else {
+            continue;
+        };
+        let Some(g) = fdecl.generics.get(tp) else {
+            continue;
+        };
+        for bound in &g.traits {
+            let tr = items.trait_decl(bound.trait_ref);
+            if let Some(m) = tr.methods.iter().find(|m| m.name == *method)
+                && !m.sync_only
             {
-                Self::base_ident(inner)
-            } else {
-                None
-            }
-        }
-
-        fn walk_block(&mut self, b: &ast::Block) {
-            for s in &b.statements {
-                self.walk_stmt(s);
-            }
-        }
-
-        fn walk_cond(&mut self, c: &ast::Condition) {
-            match c {
-                ast::Condition::Expression(e) => self.walk_expr(e),
-                ast::Condition::Let { value, .. } => self.walk_expr(value),
-            }
-        }
-
-        fn walk_arrow(&mut self, a: &ast::ArrowBody) {
-            match a {
-                ast::ArrowBody::Expression(e) => self.walk_expr(e),
-                ast::ArrowBody::Block(b) => self.walk_block(b),
-            }
-        }
-
-        fn walk_stmt(&mut self, s: &ast::Stmt) {
-            match &s.kind {
-                ast::StmtKind::Binding { pattern, value, .. } => {
-                    self.walk_expr(value);
-                    if let ast::PatternKind::Name(dst) = &pattern.kind
-                        && let Some(src) = Self::base_ident(value)
-                    {
-                        if let Some(&pidx) = self.callable_names.get(src) {
-                            self.callable_names.insert(dst.clone(), pidx);
-                        }
-                        if let Some(&tp) = self.trait_var_params.get(src) {
-                            self.trait_var_params.insert(dst.clone(), tp);
-                        }
-                    }
-                }
-                ast::StmtKind::Yield(e) | ast::StmtKind::Expression(e) => self.walk_expr(e),
-                ast::StmtKind::Return(opt) => {
-                    if let Some(e) = opt {
-                        self.walk_expr(e);
-                    }
-                }
-                ast::StmtKind::Break(_) | ast::StmtKind::Continue(_) | ast::StmtKind::Meta(_) => {}
-                ast::StmtKind::Defer(b)
-                | ast::StmtKind::Unsafe(b)
-                | ast::StmtKind::Loop { body: b, .. } => self.walk_block(b),
-                ast::StmtKind::If {
-                    condition,
-                    then_body,
-                    else_body,
-                } => {
-                    self.walk_cond(condition);
-                    self.walk_block(then_body);
-                    if let Some(eb) = else_body {
-                        match eb {
-                            ast::ElseBranch::Block(b) => self.walk_block(b),
-                            ast::ElseBranch::If(st) => self.walk_stmt(st),
-                        }
-                    }
-                }
-                ast::StmtKind::While {
-                    condition, body, ..
-                } => {
-                    self.walk_cond(condition);
-                    self.walk_block(body);
-                }
-                ast::StmtKind::For { iterable, body, .. } => {
-                    if let Some(src) = Self::base_ident(iterable) {
-                        self.record_trait_method(src, "next");
-                    }
-                    self.walk_expr(iterable);
-                    self.walk_block(body);
-                }
-                ast::StmtKind::Match { value, arms } => {
-                    self.walk_expr(value);
-                    for a in arms {
-                        if let Some(g) = &a.guard {
-                            self.walk_expr(g);
-                        }
-                        self.walk_arrow(&a.body);
-                    }
-                }
-                ast::StmtKind::Assign { target, value, .. }
-                | ast::StmtKind::CoalesceAssign { target, value }
-                | ast::StmtKind::XorAssign { target, value } => {
-                    self.walk_expr(target);
-                    self.walk_expr(value);
-                }
-            }
-        }
-
-        fn walk_expr(&mut self, e: &ast::Expr) {
-            match &e.kind {
-                // Lazy closure creation does not invoke parameters during enclosing call.
-                ast::ExprKind::Closure { .. } => {}
-                ast::ExprKind::Call { callee, arguments } => {
-                    let unwrapped =
-                        if let ast::ExprKind::TypeApply { callee: inner, .. } = &callee.kind {
-                            inner.as_ref()
-                        } else {
-                            callee.as_ref()
-                        };
-                    if let ast::ExprKind::Name(n) = &unwrapped.kind {
-                        if let Some(&pidx) = self.callable_names.get(n) {
-                            self.out.push(EffectiveSuspendCondition::CallableParam {
-                                param_index: pidx,
-                            });
-                        } else if let Some(callee_fn) = self.find_free_fn(self.cur_mod_idx, n) {
-                            self.forward_into_callee(self.cur_mod_idx, callee_fn, arguments);
-                        }
-                    } else if let ast::ExprKind::Member {
-                        object,
-                        member: ast::MemberName::Name(m),
-                    } = &unwrapped.kind
-                        && let Some(src) = Self::base_ident(object)
-                    {
-                        self.record_trait_method(src, m);
-                        if let Some((midx, callee_fn)) = self.find_imported_fn(src, m) {
-                            self.forward_into_callee(midx, callee_fn, arguments);
-                        }
-                    }
-                    self.walk_expr(callee);
-                    for a in arguments {
-                        self.walk_expr(&a.value);
-                    }
-                }
-                ast::ExprKind::Group(x)
-                | ast::ExprKind::Ascribed { value: x, .. }
-                | ast::ExprKind::Not { expr: x }
-                | ast::ExprKind::Neg { expr: x }
-                | ast::ExprKind::Borrow { expr: x, .. }
-                | ast::ExprKind::Deref { expr: x }
-                | ast::ExprKind::Place { expr: x, .. }
-                | ast::ExprKind::AddrOf { expr: x, .. }
-                | ast::ExprKind::Propagate { expr: x }
-                | ast::ExprKind::TypeApply { callee: x, .. }
-                | ast::ExprKind::Member { object: x, .. }
-                | ast::ExprKind::MetaEval(x)
-                | ast::ExprKind::MetaSplice(x) => self.walk_expr(x),
-                ast::ExprKind::Binary { left, right, .. }
-                | ast::ExprKind::Xor { left, right }
-                | ast::ExprKind::Coalesce {
-                    expr: left,
-                    else_expr: right,
-                }
-                | ast::ExprKind::Pipeline {
-                    input: left,
-                    target: right,
-                }
-                | ast::ExprKind::Index {
-                    object: left,
-                    index: right,
-                } => {
-                    self.walk_expr(left);
-                    self.walk_expr(right);
-                }
-                ast::ExprKind::Slice { object, start, end } => {
-                    self.walk_expr(object);
-                    if let Some(s) = start {
-                        self.walk_expr(s);
-                    }
-                    if let Some(en) = end {
-                        self.walk_expr(en);
-                    }
-                }
-                ast::ExprKind::OptionalChain { expr, postfix } => {
-                    self.walk_expr(expr);
-                    for st in postfix {
-                        match st {
-                            ast::ChainStep::Call { arguments, .. } => {
-                                for a in arguments {
-                                    self.walk_expr(&a.value);
-                                }
-                            }
-                            ast::ChainStep::Index { index, .. } => self.walk_expr(index),
-                            ast::ChainStep::Slice { start, end, .. } => {
-                                if let Some(s) = start {
-                                    self.walk_expr(s);
-                                }
-                                if let Some(en) = end {
-                                    self.walk_expr(en);
-                                }
-                            }
-                            ast::ChainStep::Member { .. }
-                            | ast::ChainStep::TypeApply { .. }
-                            | ast::ChainStep::Propagate { .. }
-                            | ast::ChainStep::Deref { .. }
-                            | ast::ChainStep::Borrow { .. }
-                            | ast::ChainStep::AddrOf { .. }
-                            | ast::ChainStep::Place { .. } => {}
-                        }
-                    }
-                }
-                ast::ExprKind::If {
-                    condition,
-                    then_value,
-                    else_value,
-                } => {
-                    self.walk_expr(condition);
-                    self.walk_expr(then_value);
-                    self.walk_expr(else_value);
-                }
-                ast::ExprKind::Select { arms } => {
-                    for a in arms {
-                        self.walk_expr(&a.candidate);
-                        self.walk_arrow(&a.handler);
-                    }
-                }
-                ast::ExprKind::Go { .. } => {}
-                ast::ExprKind::Tuple(xs) | ast::ExprKind::Array(xs) => {
-                    for x in xs {
-                        self.walk_expr(x);
-                    }
-                }
-                ast::ExprKind::Record {
-                    ty, base, fields, ..
-                } => {
-                    if let Some(t) = ty {
-                        self.walk_expr(t);
-                    }
-                    if let Some(b) = base {
-                        self.walk_expr(b);
-                    }
-                    for f in fields {
-                        if let Some(v) = &f.value {
-                            self.walk_expr(v);
-                        }
-                    }
-                }
-                ast::ExprKind::Merge { body: block, .. }
-                | ast::ExprKind::SyncBlock { block }
-                | ast::ExprKind::Block { block, .. }
-                | ast::ExprKind::MetaBlock(block) => self.walk_block(block),
-                ast::ExprKind::Return(opt) => {
-                    if let Some(x) = opt {
-                        self.walk_expr(x);
-                    }
-                }
-                ast::ExprKind::Literal(_)
-                | ast::ExprKind::Name(_)
-                | ast::ExprKind::ReceiverMember(_)
-                | ast::ExprKind::Break(_)
-                | ast::ExprKind::Continue(_)
-                | ast::ExprKind::Quote { .. }
-                | ast::ExprKind::SyntaxExt { .. } => {}
+                out.push(EffectiveSuspendCondition::TraitMethod {
+                    type_param: tp,
+                    trait_name: tr.name.clone(),
+                    method: method.clone(),
+                });
             }
         }
     }
-
-    let mut visited = HashSet::new();
-    visited.insert((ast_fn as *const ast::Function) as usize);
-    let mut w = Walker {
-        fdecl,
-        items,
-        modules,
-        cur_mod_idx: target_idx,
-        callable_names,
-        trait_var_params,
-        visited,
-        out: Vec::new(),
-    };
-    match &ast_fn.body {
-        ast::FunctionBody::Block(b) => w.walk_block(b),
-        ast::FunctionBody::Expression(e) => w.walk_expr(e),
-        ast::FunctionBody::Declaration => {}
-    }
-    w.out.sort();
-    w.out.dedup();
-    w.out
+    out.sort();
+    out.dedup();
+    out
 }
 
 fn find_fn_type_with_contract(ty: &ast::TypeRef) -> Option<&ast::Contract> {
