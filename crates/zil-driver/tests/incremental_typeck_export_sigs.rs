@@ -719,3 +719,247 @@ pub fn run_a(x: i64) -> i64 {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn private_helper_generic_suspend_conditions_invalidate_sync_caller() {
+    // 1. Generic CallableParam forwarding (`main -> mid -> lib`):
+    //    Editing ONLY `lib`'s private helper so it starts calling `cb(x)` (leaving `pub fn run`
+    //    and `may_suspend` untouched!) MUST invalidate `mid` and `main` in both resident sessions
+    //    and fresh `--semantic-cache` CLI builds, rejecting `sync { mid.wrap(susp_cb~, 1) }`.
+    let dir = temp_dir("priv-generic-callable-susp");
+    let sem_cache = dir.join("sem-cache");
+
+    fs::write(
+        dir.join("lib.zil"),
+        r#"
+fn priv_helper<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+    return x
+}
+pub fn run<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+    return priv_helper(cb, x)
+}
+pub fn keep_pure(x: i64) -> i64 {
+    return x + 10
+}
+"#,
+    )
+    .expect("write lib.zil v1");
+    fs::write(
+        dir.join("mid.zil"),
+        r#"
+import lib
+pub fn wrap<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+    return lib.run(cb, x)
+}
+pub fn peer_pure(x: i64) -> i64 {
+    return lib.keep_pure(x)
+}
+"#,
+    )
+    .expect("write mid.zil");
+    let main_path = dir.join("main.zil");
+    fs::write(
+        &main_path,
+        r#"
+import mid
+fn main() -> i32 {
+    var cb = (v: i64) => {
+        yield_now()
+        return v + 1
+    }
+    let out = sync {
+        mid.wrap(cb~, 5)
+    }
+    return i32(out + mid.peer_pure(1))
+}
+"#,
+    )
+    .expect("write main.zil");
+
+    let opts = CompileOptions {
+        stop_after: Stage::Verify,
+        semantic_cache: Some(sem_cache.clone()),
+        ..Default::default()
+    };
+    let mut session = CompilationSession::with_capacity(64);
+    let rep_v1 = session.compile_path(&main_path, &opts);
+    assert_eq!(
+        rep_v1.status,
+        ResultCategory::Success,
+        "v1 where priv_helper does not call cb must pass inside sync: {:?}",
+        rep_v1.diagnostics
+    );
+    assert_eq!(rep_v1.verification_runs, 1);
+
+    // Pure control edit in priv_helper (`return x` -> `return x + 2`): preserves export_sig_fp
+    // and keeps `mid.peer_pure` reusable while still compiling cleanly.
+    fs::write(
+        dir.join("lib.zil"),
+        r#"
+fn priv_helper<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+    return x + 2
+}
+pub fn run<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+    return priv_helper(cb, x)
+}
+pub fn keep_pure(x: i64) -> i64 {
+    return x + 10
+}
+"#,
+    )
+    .expect("write lib.zil v1b");
+    let rep_v1b = session.compile_path(&main_path, &opts);
+    assert_eq!(
+        rep_v1b.status,
+        ResultCategory::Success,
+        "pure private edit must still pass: {:?}",
+        rep_v1b.diagnostics
+    );
+    assert!(
+        rep_v1b.reused_typeck_fns >= 1,
+        "pure private edit must keep unchanged non-generic peer functions reusable, got {}",
+        rep_v1b.reused_typeck_fns
+    );
+
+    // v2: edit ONLY `priv_helper` to invoke `cb(x)` (`pub fn run` untouched, `may_suspend` still false!).
+    fs::write(
+        dir.join("lib.zil"),
+        r#"
+fn priv_helper<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+    return cb(x)
+}
+pub fn run<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+    return priv_helper(cb, x)
+}
+pub fn keep_pure(x: i64) -> i64 {
+    return x + 10
+}
+"#,
+    )
+    .expect("write lib.zil v2");
+
+    let rep_res = session.compile_path(&main_path, &opts);
+    assert_eq!(
+        rep_res.status,
+        ResultCategory::SafeReject,
+        "resident session must reject sync calling generic wrapper after private helper invokes cb"
+    );
+    let rep_cli = zil_driver::compile_path(&main_path, &opts);
+    assert_eq!(
+        rep_cli.status,
+        ResultCategory::SafeReject,
+        "fresh CLI with --semantic-cache must reject sync calling generic wrapper after private helper invokes cb"
+    );
+    let _ = fs::remove_dir_all(&dir);
+
+    // 2. Generic TraitMethod forwarding (`main -> mid -> lib`):
+    //    Editing ONLY `lib.priv_drive` from `s.peek()` (`with sync`) to `s.pull()` (may suspend)
+    //    MUST invalidate `mid` and `main` and reject `sync { mid.forward_drive(src~) }`.
+    let dir2 = temp_dir("priv-generic-trait-susp");
+    let sem_cache2 = dir2.join("sem-cache");
+
+    fs::write(
+        dir2.join("lib.zil"),
+        r#"
+pub trait Puller {
+    fn pull(self~) -> i64;
+    fn peek(self~) -> i64 with sync;
+}
+fn priv_drive<S: Puller>(s: S~) -> i64 {
+    return s.peek()
+}
+pub fn drive<S: Puller>(s: S~) -> i64 {
+    return priv_drive(s)
+}
+"#,
+    )
+    .expect("write trait lib.zil v1");
+    fs::write(
+        dir2.join("mid.zil"),
+        r#"
+import lib
+pub fn forward_drive<S: lib.Puller>(s: S~) -> i64 {
+    return lib.drive(s)
+}
+"#,
+    )
+    .expect("write trait mid.zil");
+    let main2_path = dir2.join("main.zil");
+    fs::write(
+        &main2_path,
+        r#"
+import lib
+import mid
+
+struct AsyncSrc {
+    val: i64,
+}
+
+impl lib.Puller for AsyncSrc {
+    fn pull(self~) -> i64 {
+        yield_now()
+        return self.val + 1
+    }
+    fn peek(self~) -> i64 with sync {
+        return self.val
+    }
+}
+
+fn main() -> i32 {
+    var src = AsyncSrc { val: 7 }
+    let r = sync {
+        mid.forward_drive(src~)
+    }
+    return i32(r)
+}
+"#,
+    )
+    .expect("write trait main.zil");
+
+    let opts2 = CompileOptions {
+        stop_after: Stage::Verify,
+        semantic_cache: Some(sem_cache2.clone()),
+        ..Default::default()
+    };
+    let mut session2 = CompilationSession::with_capacity(64);
+    let tr_v1 = session2.compile_path(&main2_path, &opts2);
+    assert_eq!(
+        tr_v1.status,
+        ResultCategory::Success,
+        "trait v1 using sync peek() must pass inside sync: {:?}",
+        tr_v1.diagnostics
+    );
+
+    // v2: edit ONLY `priv_drive` to call `s.pull()` instead of `s.peek()`.
+    fs::write(
+        dir2.join("lib.zil"),
+        r#"
+pub trait Puller {
+    fn pull(self~) -> i64;
+    fn peek(self~) -> i64 with sync;
+}
+fn priv_drive<S: Puller>(s: S~) -> i64 {
+    return s.pull()
+}
+pub fn drive<S: Puller>(s: S~) -> i64 {
+    return priv_drive(s)
+}
+"#,
+    )
+    .expect("write trait lib.zil v2");
+
+    let tr_res = session2.compile_path(&main2_path, &opts2);
+    assert_eq!(
+        tr_res.status,
+        ResultCategory::SafeReject,
+        "resident session must reject sync calling generic trait wrapper after private helper switches to pull()"
+    );
+    let tr_cli = zil_driver::compile_path(&main2_path, &opts2);
+    assert_eq!(
+        tr_cli.status,
+        ResultCategory::SafeReject,
+        "fresh CLI with --semantic-cache must reject sync calling generic trait wrapper after private helper switches to pull()"
+    );
+
+    let _ = fs::remove_dir_all(&dir2);
+}
