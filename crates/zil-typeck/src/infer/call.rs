@@ -1522,6 +1522,163 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     }
                 }
             }
+            if explicit.is_none() && mname == "into_iter" {
+                let derefed = self.auto_deref(receiver.clone());
+                let bt = self.types.shallow(derefed.ty);
+                if let TyData::Opaque(OpaqueKind::Vec(elem_ty)) = *self.types.data(bt) {
+                    if !arguments.is_empty() {
+                        self.error(diag::CALL_ARITY, span, "`Vec.into_iter` takes 0 arguments");
+                        return self.err_expr(span);
+                    }
+                    if matches!(self.types.data(rec_ty), TyData::Ref { .. }) {
+                        self.error(
+                            diag::TYPE_MISMATCH,
+                            span,
+                            "`Vec.into_iter` consumes `Vec<T>` by value and cannot be called on a reference",
+                        );
+                        return self.err_expr(span);
+                    }
+                    let iter_ty = self
+                        .types
+                        .intern(TyData::Opaque(OpaqueKind::VecIntoIter(elem_ty)));
+                    return Expr {
+                        kind: ExprKind::Intrinsic {
+                            op: IntrinsicOp::VecIntoIter,
+                            args: vec![receiver],
+                        },
+                        ty: iter_ty,
+                        span,
+                    };
+                }
+            }
+            if explicit.is_none() && matches!(mname.as_str(), "next" | "len" | "is_empty") {
+                let derefed = self.auto_deref(receiver.clone());
+                let bt = self.types.shallow(derefed.ty);
+                if let TyData::Opaque(OpaqueKind::VecIntoIter(elem_ty)) = *self.types.data(bt) {
+                    let needs_mut = mname == "next";
+                    let iter_ref = if let TyData::Ref {
+                        mutable: rec_mut, ..
+                    } = *self.types.data(rec_ty)
+                    {
+                        if needs_mut && !rec_mut {
+                            self.error(
+                                diag::ASSIGN_IMMUTABLE,
+                                span,
+                                format!(
+                                    "`VecIntoIter.{mname}` requires an exclusive reference `~`"
+                                ),
+                            );
+                        }
+                        if rec_mut {
+                            let ref_ty = self.types.intern(TyData::Ref {
+                                region: None,
+                                mutable: needs_mut,
+                                pointee: bt,
+                            });
+                            Expr {
+                                kind: ExprKind::Borrow {
+                                    mutable: needs_mut,
+                                    place: Box::new(derefed),
+                                },
+                                ty: ref_ty,
+                                span: object.span,
+                            }
+                        } else {
+                            receiver.clone()
+                        }
+                    } else {
+                        if needs_mut {
+                            self.check_mutable_place(&receiver, "mutated");
+                        }
+                        let ref_ty = self.types.intern(TyData::Ref {
+                            region: None,
+                            mutable: needs_mut,
+                            pointee: bt,
+                        });
+                        Expr {
+                            kind: ExprKind::Borrow {
+                                mutable: needs_mut,
+                                place: Box::new(receiver.clone()),
+                            },
+                            ty: ref_ty,
+                            span: object.span,
+                        }
+                    };
+                    let i64_ty = self.types.int(IntTy::I64);
+                    match mname.as_str() {
+                        "next" => {
+                            if !arguments.is_empty() {
+                                self.error(
+                                    diag::CALL_ARITY,
+                                    span,
+                                    "`VecIntoIter.next` takes 0 arguments",
+                                );
+                                return self.err_expr(span);
+                            }
+                            let opt_ty = self.adt_ty(AdtRef(0), &[elem_ty]);
+                            return Expr {
+                                kind: ExprKind::Intrinsic {
+                                    op: IntrinsicOp::VecIntoIterNext,
+                                    args: vec![iter_ref],
+                                },
+                                ty: opt_ty,
+                                span,
+                            };
+                        }
+                        "len" => {
+                            if !arguments.is_empty() {
+                                self.error(
+                                    diag::CALL_ARITY,
+                                    span,
+                                    "`VecIntoIter.len` takes 0 arguments",
+                                );
+                                return self.err_expr(span);
+                            }
+                            return Expr {
+                                kind: ExprKind::Intrinsic {
+                                    op: IntrinsicOp::VecIntoIterLen,
+                                    args: vec![iter_ref],
+                                },
+                                ty: i64_ty,
+                                span,
+                            };
+                        }
+                        "is_empty" => {
+                            if !arguments.is_empty() {
+                                self.error(
+                                    diag::CALL_ARITY,
+                                    span,
+                                    "`VecIntoIter.is_empty` takes 0 arguments",
+                                );
+                                return self.err_expr(span);
+                            }
+                            let len_expr = Expr {
+                                kind: ExprKind::Intrinsic {
+                                    op: IntrinsicOp::VecIntoIterLen,
+                                    args: vec![iter_ref],
+                                },
+                                ty: i64_ty,
+                                span,
+                            };
+                            let zero = Expr {
+                                kind: ExprKind::Lit(Lit::Int(0)),
+                                ty: i64_ty,
+                                span,
+                            };
+                            return Expr {
+                                kind: ExprKind::Binary {
+                                    op: BinOp::Eq,
+                                    lhs: Box::new(len_expr),
+                                    rhs: Box::new(zero),
+                                },
+                                ty: self.types.bool(),
+                                span,
+                            };
+                        }
+                        _ => {}
+                    }
+                }
+            }
             if explicit.is_none() && matches!(mname.as_str(), "wait" | "cancel" | "is_ready") {
                 if mname == "is_ready" {
                     let derefed = self.auto_deref(receiver.clone());

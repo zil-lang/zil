@@ -755,6 +755,9 @@ run:\n\
             | IntrinsicOp::VecTruncate
             | IntrinsicOp::VecBorrow { .. }
             | IntrinsicOp::VecSlice { .. }
+            | IntrinsicOp::VecIntoIter
+            | IntrinsicOp::VecIntoIterNext
+            | IntrinsicOp::VecIntoIterLen
             | IntrinsicOp::MutexCreate
             | IntrinsicOp::MutexLock
             | IntrinsicOp::MutexValue

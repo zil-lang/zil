@@ -90,6 +90,8 @@ pub enum OpaqueKind {
     Cell(Ty),
     /// First-class owned growable array `Vec<T>` (value-owned, no legacy Desc wrapper).
     Vec(Ty),
+    /// O(1) owning forward consumption cursor over a `Vec<T>`'s storage.
+    VecIntoIter(Ty),
     /// Structured-concurrency task scope (`zil_async.md §4.1, §5.1`).
     AsyncTaskScope(Option<u32>),
     /// Structured-concurrency task handle `Task<@s, T>` (`zil_async.md §4.3`).
@@ -325,6 +327,7 @@ fn opaque_rank(o: &OpaqueKind) -> u8 {
         OpaqueKind::AsyncTask { .. } => 17,
         OpaqueKind::AsyncTaskGroup => 18,
         OpaqueKind::AsyncTaskReservation { .. } => 19,
+        OpaqueKind::VecIntoIter(_) => 20,
     }
 }
 
@@ -623,6 +626,7 @@ impl Types {
                     | (OpaqueKind::MutexGuard(e1), OpaqueKind::MutexGuard(e2))
                     | (OpaqueKind::Pool(e1), OpaqueKind::Pool(e2))
                     | (OpaqueKind::Vec(e1), OpaqueKind::Vec(e2))
+                    | (OpaqueKind::VecIntoIter(e1), OpaqueKind::VecIntoIter(e2))
                     | (OpaqueKind::Cell(e1), OpaqueKind::Cell(e2)) => {
                         self.cmp_ty_depth(*e1, *e2, depth + 1)
                     }
@@ -891,6 +895,7 @@ impl Types {
                 | OpaqueKind::MutexGuard(elem)
                 | OpaqueKind::Pool(elem)
                 | OpaqueKind::Vec(elem)
+                | OpaqueKind::VecIntoIter(elem)
                 | OpaqueKind::Cell(elem)
                 | OpaqueKind::AsyncTask { result: elem, .. },
             ) => self.occurs(v, *elem),
@@ -1139,6 +1144,10 @@ impl Types {
             )
             | (TyData::Opaque(OpaqueKind::Pool(x)), TyData::Opaque(OpaqueKind::Pool(y)))
             | (TyData::Opaque(OpaqueKind::Vec(x)), TyData::Opaque(OpaqueKind::Vec(y)))
+            | (
+                TyData::Opaque(OpaqueKind::VecIntoIter(x)),
+                TyData::Opaque(OpaqueKind::VecIntoIter(y)),
+            )
             | (TyData::Opaque(OpaqueKind::Cell(x)), TyData::Opaque(OpaqueKind::Cell(y))) => {
                 self.unify(x, y)
             }
@@ -1431,6 +1440,10 @@ impl Types {
                 let elem = self.zonk(elem)?;
                 self.intern(TyData::Opaque(OpaqueKind::Vec(elem)))
             }
+            TyData::Opaque(OpaqueKind::VecIntoIter(elem)) => {
+                let elem = self.zonk(elem)?;
+                self.intern(TyData::Opaque(OpaqueKind::VecIntoIter(elem)))
+            }
             TyData::Opaque(OpaqueKind::Cell(elem)) => {
                 let elem = self.zonk(elem)?;
                 self.intern(TyData::Opaque(OpaqueKind::Cell(elem)))
@@ -1721,6 +1734,10 @@ impl Types {
                 let elem = self.subst_with_self(elem, args, self_ty);
                 self.intern(TyData::Opaque(OpaqueKind::Vec(elem)))
             }
+            TyData::Opaque(OpaqueKind::VecIntoIter(elem)) => {
+                let elem = self.subst_with_self(elem, args, self_ty);
+                self.intern(TyData::Opaque(OpaqueKind::VecIntoIter(elem)))
+            }
             TyData::Opaque(OpaqueKind::Cell(elem)) => {
                 let elem = self.subst_with_self(elem, args, self_ty);
                 self.intern(TyData::Opaque(OpaqueKind::Cell(elem)))
@@ -1993,6 +2010,10 @@ impl Types {
                 let elem = self.subst(elem, args);
                 self.intern(TyData::Opaque(OpaqueKind::Vec(elem)))
             }
+            TyData::Opaque(OpaqueKind::VecIntoIter(elem)) => {
+                let elem = self.subst(elem, args);
+                self.intern(TyData::Opaque(OpaqueKind::VecIntoIter(elem)))
+            }
             TyData::Opaque(OpaqueKind::Cell(elem)) => {
                 let elem = self.subst(elem, args);
                 self.intern(TyData::Opaque(OpaqueKind::Cell(elem)))
@@ -2253,6 +2274,9 @@ impl Types {
                     }
                     OpaqueKind::Pool(e) => OpaqueKind::Pool(self.subst_regions(e, region_map)),
                     OpaqueKind::Vec(e) => OpaqueKind::Vec(self.subst_regions(e, region_map)),
+                    OpaqueKind::VecIntoIter(e) => {
+                        OpaqueKind::VecIntoIter(self.subst_regions(e, region_map))
+                    }
                     OpaqueKind::Cell(e) => OpaqueKind::Cell(self.subst_regions(e, region_map)),
                     OpaqueKind::PoolKey(r) => OpaqueKind::PoolKey(map_reg(r)),
                     OpaqueKind::AsyncTaskScope(r) => OpaqueKind::AsyncTaskScope(map_reg(r)),
@@ -2521,6 +2545,9 @@ impl Types {
                     }
                     OpaqueKind::Pool(e) => OpaqueKind::Pool(self.subst_scope_addrs(e, addr_map)),
                     OpaqueKind::Vec(e) => OpaqueKind::Vec(self.subst_scope_addrs(e, addr_map)),
+                    OpaqueKind::VecIntoIter(e) => {
+                        OpaqueKind::VecIntoIter(self.subst_scope_addrs(e, addr_map))
+                    }
                     OpaqueKind::Cell(e) => OpaqueKind::Cell(self.subst_scope_addrs(e, addr_map)),
                     OpaqueKind::ScopeArena(a) => {
                         OpaqueKind::ScopeArena(self.subst_scope_addr(a, addr_map))
@@ -2872,6 +2899,10 @@ impl Types {
             )
             | (TyData::Opaque(OpaqueKind::Pool(e1)), TyData::Opaque(OpaqueKind::Pool(e2)))
             | (TyData::Opaque(OpaqueKind::Vec(e1)), TyData::Opaque(OpaqueKind::Vec(e2)))
+            | (
+                TyData::Opaque(OpaqueKind::VecIntoIter(e1)),
+                TyData::Opaque(OpaqueKind::VecIntoIter(e2)),
+            )
             | (TyData::Opaque(OpaqueKind::Cell(e1)), TyData::Opaque(OpaqueKind::Cell(e2))) => {
                 self.collect_region_bindings(*e1, *e2, bindings);
             }
@@ -2923,6 +2954,7 @@ impl Types {
                 | OpaqueKind::MutexGuard(t)
                 | OpaqueKind::Pool(t)
                 | OpaqueKind::Vec(t)
+                | OpaqueKind::VecIntoIter(t)
                 | OpaqueKind::Cell(t)
                 | OpaqueKind::AsyncTask { result: t, .. } => self.contains_self_param(*t),
                 OpaqueKind::AsyncTaskReservation {

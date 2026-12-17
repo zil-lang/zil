@@ -573,6 +573,10 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
                         self.tag(b"VC");
                         self.hash_ty(*element);
                     }
+                    OpaqueTy::VecIntoIter { element } => {
+                        self.tag(b"VI");
+                        self.hash_ty(*element);
+                    }
                     OpaqueTy::AsyncTaskScope { region } => {
                         self.tag(b"ATS");
                         self.hash_region(*region);
@@ -1134,6 +1138,9 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
                 self.tag(&[77]);
                 self.hash_mutability(mutability);
             }
+            IntrinsicOp::VecIntoIter => self.tag(&[103]),
+            IntrinsicOp::VecIntoIterNext => self.tag(&[104]),
+            IntrinsicOp::VecIntoIterLen => self.tag(&[105]),
             IntrinsicOp::TaskScopeNew => self.tag(&[78]),
             IntrinsicOp::TaskScopeWait => self.tag(&[79]),
             IntrinsicOp::TaskScopeCancelWait => self.tag(&[80]),

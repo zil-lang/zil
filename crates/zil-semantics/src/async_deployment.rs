@@ -519,6 +519,9 @@ fn compute_local_infallible_spawn_peak(body: &zil_ir::body::Body) -> Option<u32>
                 | IntrinsicOp::VecTruncate
                 | IntrinsicOp::VecBorrow { .. }
                 | IntrinsicOp::VecSlice { .. }
+                | IntrinsicOp::VecIntoIter
+                | IntrinsicOp::VecIntoIterNext
+                | IntrinsicOp::VecIntoIterLen
                 | IntrinsicOp::YieldNow
                 | IntrinsicOp::TaskScopeNew
                 | IntrinsicOp::SelectRace

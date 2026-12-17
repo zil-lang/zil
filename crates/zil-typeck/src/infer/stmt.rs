@@ -1491,6 +1491,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     OpaqueKind::ForeignHandle => single == Some("ForeignHandle"),
                     OpaqueKind::Pool(_) => single == Some("Pool"),
                     OpaqueKind::Vec(_) => single == Some("Vec"),
+                    OpaqueKind::VecIntoIter(_) => single == Some("VecIntoIter"),
                     OpaqueKind::PoolKey(_) => single == Some("Key"),
                     OpaqueKind::Cell(_) => single == Some("Cell"),
                     OpaqueKind::ScopeArena(_)

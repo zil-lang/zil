@@ -482,6 +482,7 @@ impl<'a> Items<'a> {
                 | OpaqueKind::ScopeArena(_)
                 | OpaqueKind::Pool(_)
                 | OpaqueKind::Vec(_)
+                | OpaqueKind::VecIntoIter(_)
                 | OpaqueKind::Cell(_)
                 | OpaqueKind::AsyncTaskScope(_)
                 | OpaqueKind::AsyncTask { .. }
@@ -563,6 +564,7 @@ impl<'a> Items<'a> {
             TyData::Opaque(
                 OpaqueKind::Pool(e)
                 | OpaqueKind::Vec(e)
+                | OpaqueKind::VecIntoIter(e)
                 | OpaqueKind::Cell(e)
                 | OpaqueKind::Mutex(e)
                 | OpaqueKind::MutexGuard(e),
@@ -662,6 +664,7 @@ impl<'a> Items<'a> {
             TyData::Opaque(
                 OpaqueKind::Pool(e)
                 | OpaqueKind::Vec(e)
+                | OpaqueKind::VecIntoIter(e)
                 | OpaqueKind::Cell(e)
                 | OpaqueKind::Mutex(e)
                 | OpaqueKind::AsyncTask { result: e, .. },
@@ -722,9 +725,9 @@ impl<'a> Items<'a> {
             TyData::Opaque(OpaqueKind::Mutex(e)) => {
                 self.is_send_depth(e, env_generics, types, depth + 1)
             }
-            TyData::Opaque(OpaqueKind::Pool(e) | OpaqueKind::Vec(e)) => {
-                self.is_share_depth(e, env_generics, types, depth + 1)
-            }
+            TyData::Opaque(
+                OpaqueKind::Pool(e) | OpaqueKind::Vec(e) | OpaqueKind::VecIntoIter(e),
+            ) => self.is_share_depth(e, env_generics, types, depth + 1),
             TyData::Opaque(
                 OpaqueKind::MutexGuard(_)
                 | OpaqueKind::AsyncTaskScope(_)
@@ -1292,6 +1295,10 @@ impl<'a> Items<'a> {
                 let elem = self.normalize_ty_depth(elem, env_generics, types, depth + 1);
                 types.intern(TyData::Opaque(OpaqueKind::Vec(elem)))
             }
+            TyData::Opaque(OpaqueKind::VecIntoIter(elem)) => {
+                let elem = self.normalize_ty_depth(elem, env_generics, types, depth + 1);
+                types.intern(TyData::Opaque(OpaqueKind::VecIntoIter(elem)))
+            }
             TyData::Opaque(OpaqueKind::Cell(elem)) => {
                 let elem = self.normalize_ty_depth(elem, env_generics, types, depth + 1);
                 types.intern(TyData::Opaque(OpaqueKind::Cell(elem)))
@@ -1492,6 +1499,10 @@ fn match_template(template: Ty, concrete: Ty, types: &Types, bindings: &mut [Opt
         (TyData::Opaque(OpaqueKind::Vec(e1)), TyData::Opaque(OpaqueKind::Vec(e2))) => {
             match_template(*e1, *e2, types, bindings)
         }
+        (
+            TyData::Opaque(OpaqueKind::VecIntoIter(e1)),
+            TyData::Opaque(OpaqueKind::VecIntoIter(e2)),
+        ) => match_template(*e1, *e2, types, bindings),
         (TyData::Opaque(OpaqueKind::Cell(e1)), TyData::Opaque(OpaqueKind::Cell(e2))) => {
             match_template(*e1, *e2, types, bindings)
         }

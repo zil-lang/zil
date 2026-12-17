@@ -77,6 +77,7 @@ impl Finalizer<'_, '_> {
             TyData::Opaque(
                 OpaqueKind::Pool(e)
                 | OpaqueKind::Vec(e)
+                | OpaqueKind::VecIntoIter(e)
                 | OpaqueKind::Cell(e)
                 | OpaqueKind::Mutex(e)
                 | OpaqueKind::MutexGuard(e),

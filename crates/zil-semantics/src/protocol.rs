@@ -248,7 +248,7 @@ pub fn vec_element_proto_info(tys: &TyTable, mut ty: TyId) -> Option<ProtoHandle
     for _ in 0..4 {
         match tys.get(ty) {
             Some(TyKind::Ref { pointee, .. }) => ty = *pointee,
-            Some(TyKind::Opaque(OpaqueTy::Vec { element })) => {
+            Some(TyKind::Opaque(OpaqueTy::Vec { element } | OpaqueTy::VecIntoIter { element })) => {
                 return proto_handle_info(tys, *element);
             }
             Some(_) | None => return None,

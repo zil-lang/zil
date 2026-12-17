@@ -714,6 +714,11 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         }
                         TyData::Opaque(OpaqueKind::Vec(_)) => match mname.as_str() {
                             "len" | "is_empty" | "capacity" | "get" | "as_slice" | "at" => {}
+                            "into_iter" => method_moves = true,
+                            _ => method_mutates = true,
+                        },
+                        TyData::Opaque(OpaqueKind::VecIntoIter(_)) => match mname.as_str() {
+                            "len" | "is_empty" => {}
                             _ => method_mutates = true,
                         },
                         TyData::Opaque(OpaqueKind::AsyncTask { .. })

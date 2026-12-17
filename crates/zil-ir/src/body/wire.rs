@@ -456,6 +456,10 @@ fn encode_opaque(w: &mut Writer, o: &OpaqueTy) {
             encode_region(w, region);
             w.u32(result.0);
         }
+        OpaqueTy::VecIntoIter { element } => {
+            w.u8(21);
+            w.u32(element.0);
+        }
     }
 }
 fn decode_opaque(r: &mut Reader<'_>) -> Result<OpaqueTy, WireError> {
@@ -503,6 +507,9 @@ fn decode_opaque(r: &mut Reader<'_>) -> Result<OpaqueTy, WireError> {
         20 => Ok(OpaqueTy::AsyncTaskReservation {
             region: decode_region(r)?,
             result: TyId(r.u32()?),
+        }),
+        21 => Ok(OpaqueTy::VecIntoIter {
+            element: TyId(r.u32()?),
         }),
         t => Err(WireError::InvalidTag("OpaqueTy", t)),
     }
@@ -1425,6 +1432,9 @@ fn encode_intrinsic(w: &mut Writer, op: IntrinsicOp) {
         IntrinsicOp::AsyncIoWait => w.u8(100),
         IntrinsicOp::AsyncIoClose => w.u8(101),
         IntrinsicOp::TryJoin => w.u8(102),
+        IntrinsicOp::VecIntoIter => w.u8(103),
+        IntrinsicOp::VecIntoIterNext => w.u8(104),
+        IntrinsicOp::VecIntoIterLen => w.u8(105),
     }
 }
 fn encode_memory_order(w: &mut Writer, o: super::inst::MemoryOrder) {
@@ -1544,6 +1554,9 @@ fn decode_intrinsic(r: &mut Reader<'_>) -> Result<IntrinsicOp, WireError> {
         100 => Ok(IntrinsicOp::AsyncIoWait),
         101 => Ok(IntrinsicOp::AsyncIoClose),
         102 => Ok(IntrinsicOp::TryJoin),
+        103 => Ok(IntrinsicOp::VecIntoIter),
+        104 => Ok(IntrinsicOp::VecIntoIterNext),
+        105 => Ok(IntrinsicOp::VecIntoIterLen),
         t => Err(WireError::InvalidTag("IntrinsicOp", t)),
     }
 }

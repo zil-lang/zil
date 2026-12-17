@@ -997,6 +997,150 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "{l_done}:");
                 Ok(())
             }
+            IntrinsicOp::VecIntoIter => {
+                let (v, _, _) = self.emit_operand(&args[0])?;
+                let data = self.fresh();
+                let len = self.fresh();
+                let s0 = self.fresh();
+                let s1 = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {data} = extractvalue {{ ptr, i64, i64 }} {v}, 0"
+                );
+                let _ = writeln!(
+                    self.out,
+                    "  {len} = extractvalue {{ ptr, i64, i64 }} {v}, 1"
+                );
+                let _ = writeln!(
+                    self.out,
+                    "  {s0} = insertvalue {{ ptr, i64, i64 }} zeroinitializer, ptr {data}, 0"
+                );
+                let _ = writeln!(
+                    self.out,
+                    "  {s1} = insertvalue {{ ptr, i64, i64 }} {s0}, i64 {len}, 2"
+                );
+                let _ = writeln!(self.out, "  store {{ ptr, i64, i64 }} {s1}, ptr {d_ptr}");
+                Ok(())
+            }
+            IntrinsicOp::VecIntoIterNext => {
+                let (h, _, h_ty) = self.emit_operand(&args[0])?;
+                let elem = self.store_elem_ty(h_ty)?;
+                let elem_llvm = llvm_storage_ty(self.tys(), elem)?;
+                let data_slot = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {data_slot} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {h}, i32 0, i32 0"
+                );
+                let head_slot = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {head_slot} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {h}, i32 0, i32 1"
+                );
+                let len_slot = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {len_slot} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {h}, i32 0, i32 2"
+                );
+                let head = self.fresh();
+                let _ = writeln!(self.out, "  {head} = load i64, ptr {head_slot}");
+                let len = self.fresh();
+                let _ = writeln!(self.out, "  {len} = load i64, ptr {len_slot}");
+                let has = self.fresh();
+                let _ = writeln!(self.out, "  {has} = icmp slt i64 {head}, {len}");
+                let tid = self.tmp;
+                self.tmp += 1;
+                let l_some = format!("vi_some_{tid}");
+                let l_none = format!("vi_none_{tid}");
+                let l_done = format!("vi_done_{tid}");
+                let _ = writeln!(self.out, "  br i1 {has}, label %{l_some}, label %{l_none}");
+                let niche = if let Some(TyKind::Adt { adt, args: d_args }) = self.tys().get(d_ty) {
+                    niche_zero_option(self.tys(), *adt, *d_args)
+                } else {
+                    None
+                };
+                if let Some((_, lt, zero)) = niche {
+                    let _ = writeln!(self.out, "{l_some}:");
+                    let next_head = self.fresh();
+                    let _ = writeln!(self.out, "  {next_head} = add i64 {head}, 1");
+                    let _ = writeln!(self.out, "  store i64 {next_head}, ptr {head_slot}");
+                    let data = self.fresh();
+                    let _ = writeln!(self.out, "  {data} = load ptr, ptr {data_slot}");
+                    let src = self.fresh();
+                    let _ = writeln!(
+                        self.out,
+                        "  {src} = getelementptr inbounds {elem_llvm}, ptr {data}, i64 {head}"
+                    );
+                    let v = self.fresh();
+                    let _ = writeln!(self.out, "  {v} = load {lt}, ptr {src}");
+                    let _ = writeln!(self.out, "  store {lt} {v}, ptr {d_ptr}");
+                    let _ = writeln!(self.out, "  br label %{l_done}");
+                    let _ = writeln!(self.out, "{l_none}:");
+                    let _ = writeln!(self.out, "  store {lt} {zero}, ptr {d_ptr}");
+                    let _ = writeln!(self.out, "  br label %{l_done}");
+                } else {
+                    let d_llvm = llvm_storage_ty(self.tys(), d_ty)?;
+                    let elem_lt = llvm_ty(self.tys(), elem)?;
+                    let _ = writeln!(self.out, "{l_some}:");
+                    let next_head = self.fresh();
+                    let _ = writeln!(self.out, "  {next_head} = add i64 {head}, 1");
+                    let _ = writeln!(self.out, "  store i64 {next_head}, ptr {head_slot}");
+                    let tag1 = self.fresh();
+                    let _ = writeln!(
+                        self.out,
+                        "  {tag1} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 0"
+                    );
+                    let _ = writeln!(self.out, "  store i32 1, ptr {tag1}");
+                    if elem_lt != "void" {
+                        let data = self.fresh();
+                        let _ = writeln!(self.out, "  {data} = load ptr, ptr {data_slot}");
+                        let src = self.fresh();
+                        let _ = writeln!(
+                            self.out,
+                            "  {src} = getelementptr inbounds {elem_llvm}, ptr {data}, i64 {head}"
+                        );
+                        let v = self.fresh();
+                        let _ = writeln!(self.out, "  {v} = load {elem_lt}, ptr {src}");
+                        let pay1 = self.fresh();
+                        let _ = writeln!(
+                            self.out,
+                            "  {pay1} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 2, i32 0"
+                        );
+                        let _ = writeln!(self.out, "  store {elem_lt} {v}, ptr {pay1}");
+                    }
+                    let _ = writeln!(self.out, "  br label %{l_done}");
+                    let _ = writeln!(self.out, "{l_none}:");
+                    let tag0 = self.fresh();
+                    let _ = writeln!(
+                        self.out,
+                        "  {tag0} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 0"
+                    );
+                    let _ = writeln!(self.out, "  store i32 0, ptr {tag0}");
+                    let _ = writeln!(self.out, "  br label %{l_done}");
+                }
+                let _ = writeln!(self.out, "{l_done}:");
+                Ok(())
+            }
+            IntrinsicOp::VecIntoIterLen => {
+                let (h, _, _) = self.emit_operand(&args[0])?;
+                let head_slot = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {head_slot} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {h}, i32 0, i32 1"
+                );
+                let len_slot = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {len_slot} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {h}, i32 0, i32 2"
+                );
+                let head = self.fresh();
+                let _ = writeln!(self.out, "  {head} = load i64, ptr {head_slot}");
+                let len = self.fresh();
+                let _ = writeln!(self.out, "  {len} = load i64, ptr {len_slot}");
+                let rem = self.fresh();
+                let _ = writeln!(self.out, "  {rem} = sub i64 {len}, {head}");
+                let _ = writeln!(self.out, "  store i64 {rem}, ptr {d_ptr}");
+                Ok(())
+            }
             IntrinsicOp::VecTruncate => {
                 let (h, _, h_ty) = self.emit_operand(&args[0])?;
                 let (new_len, _, _) = self.emit_operand(&args[1])?;
@@ -1390,12 +1534,15 @@ impl<'a> FnEmitter<'a> {
         let ty = handle_ty.ok_or_else(|| BodyEmitError::new("Vec handle missing type"))?;
         match self.tys().get(ty) {
             Some(TyKind::Ref { pointee, .. }) => {
-                if let Some(TyKind::Opaque(OpaqueTy::Vec { element: elem })) =
-                    self.tys().get(*pointee)
+                if let Some(TyKind::Opaque(
+                    OpaqueTy::Vec { element: elem } | OpaqueTy::VecIntoIter { element: elem },
+                )) = self.tys().get(*pointee)
                 {
                     Ok(*elem)
                 } else {
-                    Err(BodyEmitError::new("Vec handle pointee is not Vec<T>"))
+                    Err(BodyEmitError::new(
+                        "Vec handle pointee is not Vec<T> or VecIntoIter<T>",
+                    ))
                 }
             }
             _ => Err(BodyEmitError::new("Vec handle is not Ref")),

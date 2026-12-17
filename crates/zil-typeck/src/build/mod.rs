@@ -168,14 +168,27 @@ fn max_region_param_count(tys: &zil_ir::body::TyTable, params: &[TyId], result: 
                     walk_ty(tys, *c, visited, out);
                 }
             }
-            TyKind::Opaque(OpaqueTy::Pool { element }) => {
+            TyKind::Opaque(
+                OpaqueTy::Pool { element }
+                | OpaqueTy::Vec { element }
+                | OpaqueTy::VecIntoIter { element }
+                | OpaqueTy::Cell { inner: element }
+                | OpaqueTy::Mutex { payload: element },
+            ) => {
                 walk_ty(tys, *element, visited, out);
             }
             TyKind::Opaque(OpaqueTy::PoolKey { region })
             | TyKind::Opaque(OpaqueTy::AsyncTaskScope { region }) => {
                 walk_region(*region, out);
             }
-            TyKind::Opaque(OpaqueTy::AsyncTask { region, result }) => {
+            TyKind::Opaque(
+                OpaqueTy::AsyncTask { region, result }
+                | OpaqueTy::AsyncTaskReservation { region, result }
+                | OpaqueTy::MutexGuard {
+                    region,
+                    payload: result,
+                },
+            ) => {
                 walk_region(*region, out);
                 walk_ty(tys, *result, visited, out);
             }
@@ -1566,6 +1579,11 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             TyData::Opaque(OpaqueKind::Vec(elem)) => TyKind::Opaque(OpaqueTy::Vec {
                 element: self.lower_ty(elem, span)?,
             }),
+            TyData::Opaque(OpaqueKind::VecIntoIter(elem)) => {
+                TyKind::Opaque(OpaqueTy::VecIntoIter {
+                    element: self.lower_ty(elem, span)?,
+                })
+            }
             TyData::Opaque(OpaqueKind::Cell(elem)) => TyKind::Opaque(OpaqueTy::Cell {
                 inner: self.lower_ty(elem, span)?,
             }),

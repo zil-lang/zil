@@ -2372,6 +2372,66 @@ fn intrinsic_sig(
             }
             Ok((vec![*vref], dest_ty))
         }
+        IntrinsicOp::VecIntoIter => {
+            let [vec_ty] = found else {
+                return Err(bad("vec.into_iter takes (Vec<T>)"));
+            };
+            let Some(TyKind::Opaque(OpaqueTy::Vec { element })) = tys.get(*vec_ty) else {
+                return Err(bad("vec.into_iter requires owned Vec<T>"));
+            };
+            let dest_ok = matches!(
+                tys.get(dest_ty),
+                Some(TyKind::Opaque(OpaqueTy::VecIntoIter { element: de }))
+                    if tys.same_erased_region(*de, *element)
+            );
+            if !dest_ok {
+                return Err(bad("vec.into_iter destination must be VecIntoIter<T>"));
+            }
+            Ok((vec![*vec_ty], dest_ty))
+        }
+        IntrinsicOp::VecIntoIterNext => {
+            let [iref] = found else {
+                return Err(bad("vec.into_iter_next takes (&mut VecIntoIter<T>)"));
+            };
+            let element = match tys.get(*iref) {
+                Some(TyKind::Ref {
+                    mutability: Mutability::Exclusive,
+                    pointee,
+                    ..
+                }) => match tys.get(*pointee) {
+                    Some(TyKind::Opaque(OpaqueTy::VecIntoIter { element })) => *element,
+                    _ => return Err(bad("vec.into_iter_next requires &mut VecIntoIter<T>")),
+                },
+                _ => return Err(bad("vec.into_iter_next requires &mut VecIntoIter<T>")),
+            };
+            let dest_ok = matches!(
+                tys.get(dest_ty),
+                Some(TyKind::Adt { adt, args })
+                    if tys.is_option_adt(*adt)
+                        && tys
+                            .get_args(*args)
+                            .and_then(|g| g.tys.first().copied())
+                            .is_some_and(|inner| tys.same_erased_region(inner, element))
+            );
+            if !dest_ok {
+                return Err(bad("vec.into_iter_next destination must be Option<T>"));
+            }
+            Ok((vec![*iref], dest_ty))
+        }
+        IntrinsicOp::VecIntoIterLen => {
+            let [iref] = found else {
+                return Err(bad("vec.into_iter_len takes (&VecIntoIter<T>)"));
+            };
+            match tys.get(*iref) {
+                Some(TyKind::Ref { pointee, .. })
+                    if matches!(
+                        tys.get(*pointee),
+                        Some(TyKind::Opaque(OpaqueTy::VecIntoIter { .. }))
+                    ) => {}
+                _ => return Err(bad("vec.into_iter_len requires &VecIntoIter<T>")),
+            }
+            Ok((vec![*iref], cx.lookup(TyKind::Int(IntTy::I64))?))
+        }
         IntrinsicOp::VecBorrow { mutability } => {
             let [vref, idx_ty] = found else {
                 return Err(bad("vec.at takes (&Vec<T>, i64)"));
@@ -3127,6 +3187,9 @@ pub const fn intrinsic_name(op: IntrinsicOp) -> &'static str {
         IntrinsicOp::VecSlice {
             mutability: Mutability::Exclusive,
         } => "vec.as_mut_slice",
+        IntrinsicOp::VecIntoIter => "vec.into_iter",
+        IntrinsicOp::VecIntoIterNext => "vec.into_iter_next",
+        IntrinsicOp::VecIntoIterLen => "vec.into_iter_len",
         IntrinsicOp::TaskScopeNew => "async.task_scope_new",
         IntrinsicOp::TaskScopeWait => "async.task_scope_wait",
         IntrinsicOp::TaskScopeCancelWait => "async.task_scope_cancel_wait",

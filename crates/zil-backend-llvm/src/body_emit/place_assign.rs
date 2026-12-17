@@ -937,6 +937,59 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  call void @free(ptr {data})");
                 Ok(())
             }
+            TyKind::Opaque(OpaqueTy::VecIntoIter { element }) => {
+                let data_slot = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {data_slot} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {ptr}, i32 0, i32 0"
+                );
+                let data = self.fresh();
+                let _ = writeln!(self.out, "  {data} = load ptr, ptr {data_slot}");
+                if self.tys().needs_cleanup(element, &ParamEnv::default()) {
+                    let head_slot = self.fresh();
+                    let _ = writeln!(
+                        self.out,
+                        "  {head_slot} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {ptr}, i32 0, i32 1"
+                    );
+                    let len_slot = self.fresh();
+                    let _ = writeln!(
+                        self.out,
+                        "  {len_slot} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {ptr}, i32 0, i32 2"
+                    );
+                    let head_val = self.fresh();
+                    let _ = writeln!(self.out, "  {head_val} = load i64, ptr {head_slot}");
+                    let len = self.fresh();
+                    let _ = writeln!(self.out, "  {len} = load i64, ptr {len_slot}");
+                    let elem_llvm = llvm_storage_ty(self.tys(), element)?;
+                    let idx_slot = self.alloc_entry("i64");
+                    let _ = writeln!(self.out, "  store i64 {head_val}, ptr {idx_slot}");
+                    let head_bb = self.fresh();
+                    let body_bb = self.fresh();
+                    let done = self.fresh();
+                    let (hl, bl, dl) = (&head_bb[1..], &body_bb[1..], &done[1..]);
+                    let _ = writeln!(self.out, "  br label %{hl}");
+                    let _ = writeln!(self.out, "{hl}:");
+                    let cur = self.fresh();
+                    let _ = writeln!(self.out, "  {cur} = load i64, ptr {idx_slot}");
+                    let cond = self.fresh();
+                    let _ = writeln!(self.out, "  {cond} = icmp slt i64 {cur}, {len}");
+                    let _ = writeln!(self.out, "  br i1 {cond}, label %{bl}, label %{dl}");
+                    let _ = writeln!(self.out, "{bl}:");
+                    let elem_ptr = self.fresh();
+                    let _ = writeln!(
+                        self.out,
+                        "  {elem_ptr} = getelementptr inbounds {elem_llvm}, ptr {data}, i64 {cur}"
+                    );
+                    self.emit_cleanup_ptr(&elem_ptr, element, abandon_mode)?;
+                    let next = self.fresh();
+                    let _ = writeln!(self.out, "  {next} = add i64 {cur}, 1");
+                    let _ = writeln!(self.out, "  store i64 {next}, ptr {idx_slot}");
+                    let _ = writeln!(self.out, "  br label %{hl}");
+                    let _ = writeln!(self.out, "{dl}:");
+                }
+                let _ = writeln!(self.out, "  call void @free(ptr {data})");
+                Ok(())
+            }
             TyKind::Opaque(OpaqueTy::Cell { inner }) => {
                 self.emit_cleanup_ptr(ptr, inner, abandon_mode)
             }
