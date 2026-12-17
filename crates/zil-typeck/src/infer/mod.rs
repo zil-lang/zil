@@ -1408,10 +1408,10 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             } else {
                 loop_expr
             };
-            // `zil_scope.md §5.1` / `spec/async.md §8`: if the owned iterator (or an upstream
-            // iterator wrapped by a generic parameter or adapter such as `Map`/`Filter`) defines
-            // `fn close(self)`, `for` invokes it on every control-flow exit. Borrowed iterators
-            // (`TyData::Ref`) are never auto-closed.
+            // `zil_scope.md §5.1` / `spec/async.md §8`: if the owned iterator defines
+            // `fn close(self)` (directly, via inherent impl, or via a trait impl such as
+            // `std.iter.Close`), `for` invokes it on every control-flow exit. Borrowed
+            // iterators (`TyData::Ref`) are never auto-closed.
             let iter_is_owned = !matches!(self.types.data(iter_ty), TyData::Ref { .. });
             let has_close_candidate = if let TyData::Adt { adt, .. } = self.types.data(iter_ty) {
                 self.items.adt(*adt).method_named("close").is_some()
@@ -1420,6 +1420,11 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         .inherent_impls
                         .iter()
                         .any(|imp| imp.methods.iter().any(|m| m.name == "close"))
+                    || self
+                        .items
+                        .trait_impls
+                        .iter()
+                        .any(|imp| imp.methods.iter().any(|(n, _)| n == "close"))
             } else {
                 false
             };

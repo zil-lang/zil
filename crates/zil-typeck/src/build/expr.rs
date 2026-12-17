@@ -354,13 +354,13 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             } => {
                 let it = self.local(*iter_local);
                 let plan = if let Some(cf) = *close_fn {
-                    Some(ForClosePlan::Direct {
+                    Some(ForClosePlan {
                         close_fn: cf,
                         args: args.clone(),
                         scope_addrs: scope_addrs.clone(),
                     })
                 } else {
-                    self.resolve_for_close_plan(*iter_ty, 0)
+                    self.resolve_for_close_plan(*iter_ty)
                 };
                 self.enter_frame();
                 if let Some(plan) = plan

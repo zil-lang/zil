@@ -198,7 +198,36 @@ fn case_zst_and_niche_option<@a>(a: i64^a, b: i64^a) -> i32 {
     return 0
 }
 
+struct OrderedDrop<@a> {
+    id: i32;
+    seq: Cell<i32>^a;
+}
+
+impl<@a> Drop for OrderedDrop<@a> {
+    fn drop(self: Self~) {
+        self.seq.set(self.seq.get() * 10 + self.id)
+    }
+}
+
+fn check_reverse_drop_order<@s>(seq: Cell<i32>^s) -> i32 {
+    var ord: Vec<OrderedDrop<@s>> = Vec.new()
+    ord.push(OrderedDrop { id: 1, seq: seq })
+    ord.push(OrderedDrop { id: 2, seq: seq })
+    ord.push(OrderedDrop { id: 3, seq: seq })
+    ord.push(OrderedDrop { id: 4, seq: seq })
+    for item in iter.into_iter(ord) {
+        if item.id == 1 { break }
+    }
+    return 0
+}
+
 fn case_early_break_drops_suffix_once<@a>(drops: AtomicI32^a, checksum: AtomicI32^a) -> i32 {
+    // Explicit LIFO drop-order check: [1, 2, 3, 4], consume 1 and break -> remaining suffix
+    // drops in exact reverse order 4, 3, 2 (full sequence: 1 then 4, 3, 2 => 1432).
+    let seq = Cell.new(0)
+    let _ = check_reverse_drop_order(seq^)
+    if seq.get() != 1432 { return 88 }
+
     var v: Vec<Tracked<@a>> = Vec.new()
     var i: i64 = 1
     while i <= 10 {

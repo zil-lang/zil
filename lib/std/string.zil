@@ -11,6 +11,65 @@ pub struct Str<@a> { bytes: [u8]^a }
 
 pub fn empty() -> String { return String { data: Vec.new() } }
 
+// Private trusted-UTF-8 helpers used strictly on `String.data` and `Str<@a>.bytes`
+// whose UTF-8 validity is maintained privately by this module.
+fn count_scalars_trusted(bytes: [u8]^) -> i64 {
+    var count: i64 = 0
+    var at: i64 = 0
+    while at < bytes.len() {
+        if (bytes[at] & 192u8) != 128u8 { count += 1 }
+        at += 1
+    }
+    return count
+}
+
+fn is_char_boundary_trusted(bytes: [u8]^, offset: i64) -> bool {
+    if offset < 0 || offset > bytes.len() { return false }
+    if offset == bytes.len() { return true }
+    return (bytes[offset] & 192u8) != 128u8
+}
+
+fn next_trusted(bytes: [u8]^, at: i64) -> i64 {
+    let first = bytes[at]
+    if first < 128u8 { return at + 1 }
+    if first < 224u8 { return at + 2 }
+    if first < 240u8 { return at + 3 }
+    return at + 4
+}
+
+fn byte_offset_of_scalar_trusted(bytes: [u8]^, target: i64) -> i64 {
+    if target < 0 { return -1 }
+    if target == 0 { return 0 }
+    var count: i64 = 0
+    var at: i64 = 0
+    while at < bytes.len() {
+        at = next_trusted(bytes, at)
+        count += 1
+        if count == target { return at }
+    }
+    return -1
+}
+
+fn locate_trusted(bytes: [u8]^, begin: i64, end: i64) -> utf8.Bounds {
+    if begin < 0 || end < begin { return utf8.Bounds { first: -1, last: -1, count: 0, error: -1 } }
+    var first: i64 = -1
+    var last: i64 = -1
+    var count: i64 = 0
+    var at: i64 = 0
+    if begin == 0 { first = 0 }
+    if end == 0 { return utf8.Bounds { first: first, last: 0, count: 0, error: -1 } }
+    while at < bytes.len() {
+        at = next_trusted(bytes, at)
+        count += 1
+        if count == begin { first = at }
+        if count == end {
+            last = at
+            return utf8.Bounds { first: first, last: last, count: count, error: -1 }
+        }
+    }
+    return utf8.Bounds { first: first, last: last, count: count, error: -1 }
+}
+
 fn from_trusted_utf8(source: [u8]^, byte_limit: i64) -> String!Error {
     if byte_limit < 0 || source.len() > byte_limit { return Error.Capacity }
     var data: Vec<u8> = Vec.new()
@@ -34,7 +93,7 @@ pub fn from_utf8(source: [u8]^, byte_limit: i64) -> String!Error {
 }
 
 pub fn byte_len(value: String^) -> i64 { return value.data.len() }
-pub fn scalar_len(value: String^) -> i64 { return utf8.count_scalars_trusted(value.data.as_slice()) }
+pub fn scalar_len(value: String^) -> i64 { return count_scalars_trusted(value.data.as_slice()) }
 pub fn capacity(value: String^) -> i64 { return value.data.capacity() }
 pub fn as_bytes(value: String^) -> [u8]^ { return value.data.as_slice() }
 pub fn as_str<@a>(value: String^a) -> Str<@a> { return Str::<@a> { bytes: value.data.as_slice() } }
@@ -50,7 +109,7 @@ pub fn str_from_utf8<@a>(source: [u8]^a) -> Str<@a>!Error {
 pub fn str_as_bytes<@a>(view: Str<@a>) -> [u8]^a { return view.bytes }
 pub fn str_byte_len<@a>(view: Str<@a>) -> i64 { return view.bytes.len() }
 pub fn str_is_empty<@a>(view: Str<@a>) -> bool { return view.bytes.len() == 0 }
-pub fn str_scalar_len<@a>(view: Str<@a>) -> i64 { return utf8.count_scalars_trusted(view.bytes) }
+pub fn str_scalar_len<@a>(view: Str<@a>) -> i64 { return count_scalars_trusted(view.bytes) }
 pub fn str_to_string<@a>(view: Str<@a>, byte_limit: i64) -> String!Error {
     return from_trusted_utf8(view.bytes, byte_limit)
 }
@@ -59,7 +118,7 @@ pub fn str_to_string<@a>(view: Str<@a>, byte_limit: i64) -> String!Error {
 pub fn replace(value: String~, begin: i64, end: i64, insertion: [u8]^, byte_limit: i64) -> void!Error {
     if !utf8.is_valid(insertion) { return Error.InvalidUtf8 }
     let old_length = value.data.len()
-    let bounds = utf8.locate_trusted(value.data.as_slice(), begin, end)
+    let bounds = locate_trusted(value.data.as_slice(), begin, end)
     if begin < 0 || end < begin || bounds.first < 0 || bounds.last < 0 { return Error.Range }
     let kept = old_length - (bounds.last - bounds.first)
     if insertion.len() > 9223372036854775807 - kept { return Error.Capacity }
@@ -98,7 +157,7 @@ pub fn scalar_at(value: String^, byte_offset: i64) -> utf8.Scalar { return utf8.
 pub fn scalar_at_index(value: String^, index: i64) -> i32!Error {
     if index < 0 || index == 9223372036854775807 { return Error.Range }
     let view = value.data.as_slice()
-    let offset = utf8.byte_offset_of_scalar_trusted(view, index)
+    let offset = byte_offset_of_scalar_trusted(view, index)
     if offset < 0 || offset >= view.len() { return Error.Range }
     let decoded = utf8.decode(view, offset)
     if decoded.status != 1 { return Error.Internal }
@@ -177,12 +236,12 @@ fn find_bytes_from(haystack: [u8]^, start_byte: i64, needle: [u8]^) -> i64 {
 pub fn find_from(value: String^, needle: [u8]^, start: i64) -> i64!Error {
     if !utf8.is_valid(needle) { return Error.InvalidUtf8 }
     let haystack = value.data.as_slice()
-    let start_byte = utf8.byte_offset_of_scalar_trusted(haystack, start)
+    let start_byte = byte_offset_of_scalar_trusted(haystack, start)
     if start < 0 || start_byte < 0 { return Error.Range }
     let match_byte = find_bytes_from(haystack, start_byte, needle)
     if match_byte < 0 { return i64(-1) }
     if match_byte == start_byte { return start }
-    return start + utf8.count_scalars_trusted(haystack[start_byte..match_byte]^)
+    return start + count_scalars_trusted(haystack[start_byte..match_byte]^)
 }
 
 pub fn find(value: String^, needle: [u8]^) -> i64!Error {
@@ -205,7 +264,7 @@ pub fn push_scalar(value: String~, scalar: i32, byte_limit: i64) -> void!Error {
 }
 
 pub fn truncate(value: String~, scalar_count: i64) -> void!Error {
-    let offset = utf8.byte_offset_of_scalar_trusted(value.data.as_slice(), scalar_count)
+    let offset = byte_offset_of_scalar_trusted(value.data.as_slice(), scalar_count)
     if scalar_count < 0 || offset < 0 { return Error.Range }
     if !value.data.truncate(offset) { return Error.Internal }
     return ()
@@ -213,7 +272,7 @@ pub fn truncate(value: String~, scalar_count: i64) -> void!Error {
 
 pub fn substring(value: String^, begin: i64, end: i64, byte_limit: i64) -> String!Error {
     let view = value.data.as_slice()
-    let bounds = utf8.locate_trusted(view, begin, end)
+    let bounds = locate_trusted(view, begin, end)
     if begin < 0 || end < begin || bounds.first < 0 || bounds.last < 0 { return Error.Range }
     return from_trusted_utf8(view[bounds.first..bounds.last]^, byte_limit)
 }
@@ -304,7 +363,7 @@ pub fn str_find<@a, @b>(view: Str<@a>, needle: Str<@b>) -> i64 {
     let match_byte = find_bytes_from(view.bytes, 0, needle.bytes)
     if match_byte < 0 { return -1 }
     if match_byte == 0 { return 0 }
-    return utf8.count_scalars_trusted(view.bytes[0..match_byte]^)
+    return count_scalars_trusted(view.bytes[0..match_byte]^)
 }
 
 pub fn str_trim_start<@a>(view: Str<@a>) -> Str<@a> {
@@ -357,14 +416,14 @@ pub fn str_split_once<@a, @b>(view: Str<@a>, sep: Str<@b>) -> Option<(Str<@a>, S
 
 pub fn str_slice_bytes<@a>(view: Str<@a>, begin: i64, end: i64) -> Str<@a>!Error {
     if begin < 0 || end < begin || end > view.bytes.len() { return Error.Range }
-    if !utf8.is_char_boundary(view.bytes, begin) || !utf8.is_char_boundary(view.bytes, end) {
+    if !is_char_boundary_trusted(view.bytes, begin) || !is_char_boundary_trusted(view.bytes, end) {
         return Error.Range
     }
     return Str::<@a> { bytes: view.bytes[begin..end]^ }
 }
 
 pub fn str_substring<@a>(view: Str<@a>, begin: i64, end: i64) -> Str<@a>!Error {
-    let bounds = utf8.locate_trusted(view.bytes, begin, end)
+    let bounds = locate_trusted(view.bytes, begin, end)
     if begin < 0 || end < begin || bounds.first < 0 || bounds.last < 0 { return Error.Range }
     return Str::<@a> { bytes: view.bytes[bounds.first..bounds.last]^ }
 }
@@ -437,7 +496,7 @@ impl<@a, @p> iter.Iterator for Split<@a, @p> {
             }
             if self.pos < self.bytes.len() {
                 let start = self.pos
-                let next_pos = utf8.next_trusted(self.bytes, start)
+                let next_pos = next_trusted(self.bytes, start)
                 self.pos = next_pos
                 return Option::<Str<@a>>.Some(Str::<@a> { bytes: self.bytes[start..next_pos]^ })
             }
@@ -513,7 +572,7 @@ pub fn split(value: String^, sep: [u8]^, byte_limit: i64) -> Vec<String>!Error {
         push_part(out~, empty())!
         var at: i64 = 0
         while at < view.len() {
-            let next_pos = utf8.next_trusted(view, at)
+            let next_pos = next_trusted(view, at)
             let part = from_trusted_utf8(view[at..next_pos]^, remaining)!
             remaining -= next_pos - at
             push_part(out~, part)!
@@ -565,7 +624,7 @@ pub fn replace_all(value: String^, from: [u8]^, to: [u8]^, byte_limit: i64) -> S
         append_bytes_bounded(out~, to, byte_limit)!
         var at: i64 = 0
         while at < view.len() {
-            let next_pos = utf8.next_trusted(view, at)
+            let next_pos = next_trusted(view, at)
             append_bytes_bounded(out~, view[at..next_pos]^, byte_limit)!
             append_bytes_bounded(out~, to, byte_limit)!
             at = next_pos

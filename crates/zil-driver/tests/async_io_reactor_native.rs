@@ -577,16 +577,19 @@ fn main() -> i32 { return bad(0i64); }
         (
             "synconly_held_across_async_io_wait_rejected",
             r#"
-struct Guard {
-    id: i32;
-}
-impl SyncOnly for Guard {}
 fn bad(fd: i64) -> i32 {
-    let g = Guard { id: 1 };
-    let ev = async_io_wait(fd, 1);
-    return ev + g.id;
+    match mutex_create(1i64) {
+        .ok(m) => {
+            var g = mutex_lock(m^)
+            let ev = async_io_wait(fd, 1)
+            let v = mutex_value(g~).*
+            mutex_unlock(g)
+            return ev + i32(v)
+        },
+        .err(_) => { return 0 },
+    }
 }
-fn main() -> i32 { return bad(0i64); }
+fn main() -> i32 { return bad(0i64) }
 "#,
         ),
     ];
@@ -607,7 +610,48 @@ fn main() -> i32 { return bad(0i64); }
             report.status,
             report.diagnostics
         );
+        if name == "synconly_held_across_async_io_wait_rejected" {
+            let joined = format!("{:?}", report.diagnostics);
+            assert!(
+                joined.contains("cannot be held live across a suspend point"),
+                "expected SyncOnly-across-suspend diagnostic, got: {joined}"
+            );
+        }
     }
+
+    // Positive control: identical `MutexGuard` usage WITHOUT `async_io_wait` passes Verify.
+    let pos_unit = SourceUnit::new(
+        FileId(0),
+        ModuleId(0),
+        "pos_synconly_without_async_io_wait.zil",
+        r#"
+fn good() -> i32 {
+    match mutex_create(1i64) {
+        .ok(m) => {
+            var g = mutex_lock(m^)
+            let v = mutex_value(g~).*
+            mutex_unlock(g)
+            return i32(v)
+        },
+        .err(_) => { return 0 },
+    }
+}
+fn main() -> i32 { return good() }
+"#,
+    );
+    let pos_report = compile_source(
+        &pos_unit,
+        &CompileOptions {
+            stop_after: Stage::Verify,
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(
+        pos_report.status,
+        ResultCategory::Success,
+        "positive control for MutexGuard without async_io_wait must pass Verify: {:?}",
+        pos_report.diagnostics
+    );
 }
 
 #[test]

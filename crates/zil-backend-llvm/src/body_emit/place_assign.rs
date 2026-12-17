@@ -962,7 +962,7 @@ impl<'a> FnEmitter<'a> {
                     let _ = writeln!(self.out, "  {len} = load i64, ptr {len_slot}");
                     let elem_llvm = llvm_storage_ty(self.tys(), element)?;
                     let idx_slot = self.alloc_entry("i64");
-                    let _ = writeln!(self.out, "  store i64 {head_val}, ptr {idx_slot}");
+                    let _ = writeln!(self.out, "  store i64 {len}, ptr {idx_slot}");
                     let head_bb = self.fresh();
                     let body_bb = self.fresh();
                     let done = self.fresh();
@@ -972,18 +972,18 @@ impl<'a> FnEmitter<'a> {
                     let cur = self.fresh();
                     let _ = writeln!(self.out, "  {cur} = load i64, ptr {idx_slot}");
                     let cond = self.fresh();
-                    let _ = writeln!(self.out, "  {cond} = icmp slt i64 {cur}, {len}");
+                    let _ = writeln!(self.out, "  {cond} = icmp sgt i64 {cur}, {head_val}");
                     let _ = writeln!(self.out, "  br i1 {cond}, label %{bl}, label %{dl}");
                     let _ = writeln!(self.out, "{bl}:");
+                    let prev = self.fresh();
+                    let _ = writeln!(self.out, "  {prev} = sub i64 {cur}, 1");
+                    let _ = writeln!(self.out, "  store i64 {prev}, ptr {idx_slot}");
                     let elem_ptr = self.fresh();
                     let _ = writeln!(
                         self.out,
-                        "  {elem_ptr} = getelementptr inbounds {elem_llvm}, ptr {data}, i64 {cur}"
+                        "  {elem_ptr} = getelementptr inbounds {elem_llvm}, ptr {data}, i64 {prev}"
                     );
                     self.emit_cleanup_ptr(&elem_ptr, element, abandon_mode)?;
-                    let next = self.fresh();
-                    let _ = writeln!(self.out, "  {next} = add i64 {cur}, 1");
-                    let _ = writeln!(self.out, "  store i64 {next}, ptr {idx_slot}");
                     let _ = writeln!(self.out, "  br label %{hl}");
                     let _ = writeln!(self.out, "{dl}:");
                 }

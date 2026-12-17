@@ -907,16 +907,13 @@ fn main() -> i32 { return bad() }
         &["loan", "borrow", "conflict", "send", "solve"],
     );
 
-    // 5. `SyncOnly` guard held across suspending iterator/callback.
+    // 5. Real `SyncOnly` guard (`MutexGuard`) held across suspending iterator/callback.
     expect_safe_reject(
         &dir,
         "sync_only_held_across_suspending_iter",
         r#"
 import std.iter
 import std.task
-
-struct Guard { x: i32 }
-impl SyncOnly for Guard {}
 
 struct SuspIter { ch: task.Chan<i64> }
 impl iter.Iterator for SuspIter {
@@ -928,15 +925,61 @@ impl iter.Iterator for SuspIter {
 
 fn main() -> i32 {
     let ch = task.Chan::<i64>.new(1)
-    let g = Guard { x: 1 }
-    var it = SuspIter { ch: ch }
-    for _ in it {
-        let _ = g.x
+    match mutex_create(1i64) {
+        .ok(m) => {
+            var g = mutex_lock(m^)
+            var it = SuspIter { ch: ch }
+            for _ in it {
+                let _ = mutex_value(g~).*
+            }
+            let v = mutex_value(g~).*
+            mutex_unlock(g)
+            return i32(v)
+        },
+        .err(_) => { return 2 },
     }
-    return g.x
 }
 "#,
-        &["synconly", "suspend"],
+        &["cannot be held live across a suspend point"],
+    );
+    // 5b. Positive control: holding `MutexGuard` across a purely synchronous iterator passes Verify.
+    let pos_entry = dir.join("pos_sync_only_across_sync_iter.zil");
+    std::fs::write(
+        &pos_entry,
+        r#"
+import std.iter
+
+fn main() -> i32 {
+    let nums: [i64; 2] = [1, 2]
+    match mutex_create(1i64) {
+        .ok(m) => {
+            var g = mutex_lock(m^)
+            var sum: i64 = 0
+            for x in iter.slice_iter(nums[..]^ ) {
+                sum += x + mutex_value(g~).*
+            }
+            mutex_unlock(g)
+            return i32(sum)
+        },
+        .err(_) => { return 2 },
+    }
+}
+"#,
+    )
+    .expect("write positive control source");
+    let mut pos_session = CompilationSession::new();
+    let pos_sync_iter = pos_session.compile_path(
+        &pos_entry,
+        &CompileOptions {
+            stop_after: Stage::Verify,
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(
+        pos_sync_iter.status,
+        ResultCategory::Success,
+        "positive control for MutexGuard across sync iterator must pass Verify: {:?}",
+        pos_sync_iter.diagnostics
     );
 
     // 6. Calling suspending `map` instance inside `sync { ... }` MUST be rejected.

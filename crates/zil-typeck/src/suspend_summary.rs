@@ -1,19 +1,22 @@
-//! Intra-module AST-aware conservative suspend reachability summary.
+//! Program-wide AST-aware suspend reachability summary using resolved callee
+//! and receiver identities.
 //!
 //! Used by `incremental.rs` (export signature fingerprinting) and
 //! `effective_sig.rs` (cross-package `may_suspend` extraction). Unlike raw
-//! identifier scanning, this walker tracks local/parameter/receiver types,
-//! `Box<dyn Trait>`, generic trait bounds, and intra-module callable parameter
-//! invocation so unrelated same-named methods do not false-positive and generic
-//! or closure forwarding is preserved.
+//! identifier scanning or bare method-name heuristics, this analysis resolves
+//! module imports, struct field types, function return types, built-in `Task`
+//! handles, `Box<dyn Trait>`, generic trait bounds, and intra-/cross-module
+//! callable parameter forwarding in linear `O(V + E)` time.
 
 use std::collections::{HashMap, HashSet};
 use zil_syntax::ast;
 
-/// Intra-module conservative transitive suspend reachability summary.
+use crate::ModuleInput;
+
+/// Per-module transitive suspend reachability summary.
 ///
 /// Keyed by AST function node pointer (`*const ast::Function as usize`) valid
-/// for the lifetime of `&ast::Module`.
+/// for the lifetime of the input `&ast::Module`s.
 #[derive(Default)]
 pub(crate) struct ModuleSuspendSummary {
     suspending_fns: HashSet<usize>,
@@ -24,6 +27,74 @@ impl ModuleSuspendSummary {
         self.suspending_fns
             .contains(&(f as *const ast::Function as usize))
     }
+}
+
+/// Built-in free-function language intrinsics that directly suspend the current
+/// task. Member calls (`x.wait()`, `x.cancel()`, `x.sleep()`, etc.) are NEVER
+/// matched by bare name here — they are resolved via receiver/callee identity.
+fn is_direct_suspend_intrinsic(name: &str) -> bool {
+    matches!(
+        name,
+        "yield_now"
+            | "blocking"
+            | "async_io_wait"
+            | "async_try_join"
+            | "async_sleep_until"
+            | "async_wait_i32"
+            | "async_wait_i64"
+            | "async_wait_task_scope"
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum TypeOrigin<'a> {
+    /// Built-in `Task<...>` handle (produced by `go { ... }` or typed `Task<T>`
+    /// when not shadowed by a user type named `Task` in the same module).
+    BuiltinTask,
+    /// Type defined in loaded module `mod_idx`.
+    Local { mod_idx: usize, name: &'a str },
+    /// Type imported from an external module that is not present in `modules`
+    /// (occurs only in single-module `compute_module_suspend_summary` calls).
+    ExternalModule,
+}
+
+#[derive(Clone, Debug)]
+enum AstCallTarget<'a> {
+    Free {
+        mod_idx: usize,
+        name: &'a str,
+    },
+    Qualified {
+        mod_idx: usize,
+        owner: &'a str,
+        method: &'a str,
+    },
+    UnresolvedMethod {
+        mod_idx: usize,
+        method: &'a str,
+    },
+    /// Call targeting an imported module not present in the loaded `modules` slice.
+    ExternalUnloaded,
+}
+
+#[derive(Clone)]
+struct RecordedCall<'a> {
+    target: AstCallTarget<'a>,
+    /// `(arg_index, param_index_of_caller)` when caller forwards a parameter.
+    forwarded_params: Vec<(usize, usize)>,
+    /// `(arg_index, closure_expr)` when caller passes a closure literal as arg.
+    closure_args: Vec<(usize, &'a ast::Expr)>,
+}
+
+struct ArgMeta<'a> {
+    forwarded: Vec<(usize, usize)>,
+    closures: Vec<(usize, &'a ast::Expr)>,
+}
+
+struct FnCallInfo<'a> {
+    direct_suspend: bool,
+    calls: Vec<RecordedCall<'a>>,
+    direct_invoked_params: Vec<usize>,
 }
 
 pub(crate) fn extract_type_tail(ty: &ast::TypeRef) -> Option<&str> {
@@ -58,47 +129,256 @@ pub(crate) fn extract_type_tail(ty: &ast::TypeRef) -> Option<&str> {
     }
 }
 
-#[derive(Clone, Debug)]
-enum AstCallTarget<'a> {
-    Free(&'a str),
-    Qualified { owner: &'a str, method: &'a str },
-    UnresolvedMethod(&'a str),
+fn extract_type_path(ty: &ast::TypeRef) -> Option<&[String]> {
+    match &ty.kind {
+        ast::TypeKind::Named { path, args } => {
+            let last = path.last()?.as_str();
+            if last == "Box"
+                && let Some(ast::GenericArg::Type(inner)) = args.first()
+            {
+                return extract_type_path(inner);
+            }
+            Some(path.as_slice())
+        }
+        ast::TypeKind::Dyn { path, .. } => Some(path.as_slice()),
+        ast::TypeKind::Ref { ty: target, .. }
+        | ast::TypeKind::ScopePtr { ty: target, .. }
+        | ast::TypeKind::RawPtr { ty: target, .. }
+        | ast::TypeKind::Group(target)
+        | ast::TypeKind::Optional { ty: target }
+        | ast::TypeKind::Relaxed(target) => extract_type_path(target),
+        ast::TypeKind::ErrorUnion { ok, .. } => extract_type_path(ok),
+        ast::TypeKind::Array { .. }
+        | ast::TypeKind::Tuple(_)
+        | ast::TypeKind::Function { .. }
+        | ast::TypeKind::ForeignFunction { .. }
+        | ast::TypeKind::Union(_)
+        | ast::TypeKind::ForScope { .. }
+        | ast::TypeKind::Impl(_)
+        | ast::TypeKind::MetaEval(_)
+        | ast::TypeKind::MetaSplice(_)
+        | ast::TypeKind::MetaBlock(_) => None,
+    }
 }
 
-#[derive(Clone)]
-struct RecordedCall<'a> {
-    target: AstCallTarget<'a>,
-    /// `(arg_index, param_index_of_caller)` when caller forwards a parameter.
-    forwarded_params: Vec<(usize, usize)>,
-    /// `(arg_index, closure_expr)` when caller passes a closure literal as arg.
-    closure_args: Vec<(usize, &'a ast::Expr)>,
+struct ProgramIndex<'a> {
+    /// Per module: `alias -> Some(target_mod_idx)` if target is loaded, `None` if external.
+    import_aliases: Vec<HashMap<&'a str, Option<usize>>>,
+    /// Per module: names of types (struct/enum/trait/alias) declared in that module.
+    defined_types: Vec<HashSet<&'a str>>,
+    /// Per module: names of top-level functions declared in that module.
+    defined_free_fns: Vec<HashSet<&'a str>>,
+    /// `(mod_idx, struct_name, field_name) -> resolved field type origin`.
+    field_types: HashMap<(usize, &'a str, &'a str), TypeOrigin<'a>>,
+    /// `(mod_idx, owner_opt, fn_name) -> resolved return type origin`.
+    fn_return_types: HashMap<(usize, Option<&'a str>, &'a str), TypeOrigin<'a>>,
 }
 
-struct ArgMeta<'a> {
-    forwarded: Vec<(usize, usize)>,
-    closures: Vec<(usize, &'a ast::Expr)>,
+impl<'a> ProgramIndex<'a> {
+    fn resolve_path(
+        &self,
+        mod_idx: usize,
+        path: &'a [String],
+        owner: Option<TypeOrigin<'a>>,
+    ) -> Option<TypeOrigin<'a>> {
+        if path.is_empty() {
+            return None;
+        }
+        if path.len() == 1 {
+            let name = path[0].as_str();
+            if name == "Self" {
+                return owner;
+            }
+            if name == "Task" && !self.defined_types[mod_idx].contains("Task") {
+                return Some(TypeOrigin::BuiltinTask);
+            }
+            return Some(TypeOrigin::Local { mod_idx, name });
+        }
+        let head = path[0].as_str();
+        let tail = path.last()?.as_str();
+        if let Some(&target) = self.import_aliases[mod_idx].get(head) {
+            return match target {
+                Some(target_m) => Some(TypeOrigin::Local {
+                    mod_idx: target_m,
+                    name: tail,
+                }),
+                None => Some(TypeOrigin::ExternalModule),
+            };
+        }
+        Some(TypeOrigin::Local {
+            mod_idx,
+            name: tail,
+        })
+    }
+
+    fn resolve_type_ref(
+        &self,
+        mod_idx: usize,
+        ty: &'a ast::TypeRef,
+        owner: Option<TypeOrigin<'a>>,
+    ) -> Option<TypeOrigin<'a>> {
+        let path = extract_type_path(ty)?;
+        self.resolve_path(mod_idx, path, owner)
+    }
+
+    fn build(modules: &[ModuleInput<'a>]) -> Self {
+        let n = modules.len();
+        let mut path_to_mod: HashMap<&str, usize> = HashMap::with_capacity(n);
+        for (i, m) in modules.iter().enumerate() {
+            path_to_mod.insert(m.path.as_str(), i);
+        }
+
+        let mut import_aliases = vec![HashMap::new(); n];
+        let mut defined_types = vec![HashSet::new(); n];
+        let mut defined_free_fns = vec![HashSet::new(); n];
+
+        for (i, m) in modules.iter().enumerate() {
+            for item in &m.ast.items {
+                match &item.kind {
+                    ast::ItemKind::Import(imp) => {
+                        let alias = imp
+                            .alias
+                            .as_deref()
+                            .or_else(|| imp.path.last().map(String::as_str));
+                        if let Some(a) = alias {
+                            let full = imp.path.join(".");
+                            let target = path_to_mod.get(full.as_str()).copied();
+                            import_aliases[i].insert(a, target);
+                        }
+                    }
+                    ast::ItemKind::Aggregate(agg) => {
+                        defined_types[i].insert(agg.name.as_str());
+                    }
+                    ast::ItemKind::Enum(en) => {
+                        defined_types[i].insert(en.name.as_str());
+                    }
+                    ast::ItemKind::Trait(tr) => {
+                        defined_types[i].insert(tr.name.as_str());
+                    }
+                    ast::ItemKind::TypeAlias(ta) => {
+                        defined_types[i].insert(ta.name.as_str());
+                    }
+                    ast::ItemKind::Function(f) => {
+                        defined_free_fns[i].insert(f.name.as_str());
+                    }
+                    ast::ItemKind::Impl(_)
+                    | ast::ItemKind::Const(_)
+                    | ast::ItemKind::Extern { .. }
+                    | ast::ItemKind::Meta(_) => {}
+                }
+            }
+        }
+
+        let mut index = ProgramIndex {
+            import_aliases,
+            defined_types,
+            defined_free_fns,
+            field_types: HashMap::new(),
+            fn_return_types: HashMap::new(),
+        };
+
+        for (i, m) in modules.iter().enumerate() {
+            for item in &m.ast.items {
+                match &item.kind {
+                    ast::ItemKind::Function(f) => {
+                        if let Some(rt) = &f.return_type
+                            && let Some(orig) = index.resolve_type_ref(i, rt, None)
+                        {
+                            index
+                                .fn_return_types
+                                .insert((i, None, f.name.as_str()), orig);
+                        }
+                    }
+                    ast::ItemKind::Aggregate(agg) => {
+                        let self_orig = TypeOrigin::Local {
+                            mod_idx: i,
+                            name: agg.name.as_str(),
+                        };
+                        for fld in &agg.fields {
+                            if let Some(orig) = index.resolve_type_ref(i, &fld.ty, Some(self_orig))
+                            {
+                                index
+                                    .field_types
+                                    .insert((i, agg.name.as_str(), fld.name.as_str()), orig);
+                            }
+                        }
+                        for mem in &agg.methods {
+                            if let ast::ItemKind::Function(f) = &mem.kind
+                                && let Some(rt) = &f.return_type
+                                && let Some(orig) = index.resolve_type_ref(i, rt, Some(self_orig))
+                            {
+                                index
+                                    .fn_return_types
+                                    .insert((i, Some(agg.name.as_str()), f.name.as_str()), orig);
+                            }
+                        }
+                    }
+                    ast::ItemKind::Impl(imp) => {
+                        let owner_orig = index.resolve_type_ref(i, &imp.target, None);
+                        let owner_name = extract_type_tail(&imp.target);
+                        if let Some(oname) = owner_name {
+                            for mem in &imp.members {
+                                if let ast::ItemKind::Function(f) = &mem.kind
+                                    && let Some(rt) = &f.return_type
+                                    && let Some(orig) = index.resolve_type_ref(i, rt, owner_orig)
+                                {
+                                    index
+                                        .fn_return_types
+                                        .insert((i, Some(oname), f.name.as_str()), orig);
+                                }
+                            }
+                        }
+                    }
+                    ast::ItemKind::Trait(tr) => {
+                        let self_orig = TypeOrigin::Local {
+                            mod_idx: i,
+                            name: tr.name.as_str(),
+                        };
+                        for mem in &tr.members {
+                            if let ast::ItemKind::Function(f) = &mem.kind
+                                && let Some(rt) = &f.return_type
+                                && let Some(orig) = index.resolve_type_ref(i, rt, Some(self_orig))
+                            {
+                                index
+                                    .fn_return_types
+                                    .insert((i, Some(tr.name.as_str()), f.name.as_str()), orig);
+                            }
+                        }
+                    }
+                    ast::ItemKind::Import(_)
+                    | ast::ItemKind::Enum(_)
+                    | ast::ItemKind::TypeAlias(_)
+                    | ast::ItemKind::Const(_)
+                    | ast::ItemKind::Extern { .. }
+                    | ast::ItemKind::Meta(_) => {}
+                }
+            }
+        }
+
+        index
+    }
 }
 
-struct FnCallInfo<'a> {
-    calls: Vec<RecordedCall<'a>>,
-    direct_invoked_params: Vec<usize>,
-}
-
-fn collect_ast_fn_calls<'a>(f: &'a ast::Function, owner: Option<&'a str>) -> FnCallInfo<'a> {
-    let mut var_types: HashMap<&'a str, &'a str> = HashMap::new();
+fn collect_ast_fn_calls<'a>(
+    mod_idx: usize,
+    f: &'a ast::Function,
+    owner: Option<TypeOrigin<'a>>,
+    index: &ProgramIndex<'a>,
+) -> FnCallInfo<'a> {
+    let mut var_types: HashMap<&'a str, TypeOrigin<'a>> = HashMap::new();
     let mut param_indices: HashMap<&'a str, usize> = HashMap::new();
-    let mut generic_trait_bounds: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
+    let mut generic_trait_bounds: HashMap<&'a str, Vec<TypeOrigin<'a>>> = HashMap::new();
 
     for gp in &f.generics {
         if let ast::GenericParamKind::Type(bounds) = &gp.kind {
-            let mut bnames = Vec::new();
+            let mut borigins = Vec::new();
             for b in bounds {
-                if let Some(t) = extract_type_tail(b) {
-                    bnames.push(t);
+                if let Some(orig) = index.resolve_type_ref(mod_idx, b, owner) {
+                    borigins.push(orig);
                 }
             }
-            if !bnames.is_empty() {
-                generic_trait_bounds.insert(gp.name.as_str(), bnames);
+            if !borigins.is_empty() {
+                generic_trait_bounds.insert(gp.name.as_str(), borigins);
             }
         }
     }
@@ -107,8 +387,8 @@ fn collect_ast_fn_calls<'a>(f: &'a ast::Function, owner: Option<&'a str>) -> FnC
             && let Some(tname) = extract_type_tail(tref)
         {
             for b in &clause.bounds {
-                if let Some(bname) = extract_type_tail(b) {
-                    generic_trait_bounds.entry(tname).or_default().push(bname);
+                if let Some(borig) = index.resolve_type_ref(mod_idx, b, owner) {
+                    generic_trait_bounds.entry(tname).or_default().push(borig);
                 }
             }
         }
@@ -118,17 +398,19 @@ fn collect_ast_fn_calls<'a>(f: &'a ast::Function, owner: Option<&'a str>) -> FnC
     }
     for (pidx, p) in f.params.iter().enumerate() {
         param_indices.insert(p.name.as_str(), pidx);
-        if let Some(t) = extract_type_tail(&p.ty) {
-            let resolved = if t == "Self" { owner.unwrap_or(t) } else { t };
-            var_types.insert(p.name.as_str(), resolved);
+        if let Some(orig) = index.resolve_type_ref(mod_idx, &p.ty, owner) {
+            var_types.insert(p.name.as_str(), orig);
         }
     }
 
     let mut info = FnCallInfo {
+        direct_suspend: false,
         calls: Vec::new(),
         direct_invoked_params: Vec::new(),
     };
     let mut w = CallWalker {
+        mod_idx,
+        index,
         var_types,
         param_indices,
         generic_trait_bounds: &generic_trait_bounds,
@@ -143,27 +425,32 @@ fn collect_ast_fn_calls<'a>(f: &'a ast::Function, owner: Option<&'a str>) -> FnC
     info
 }
 
-fn collect_closure_calls<'a>(
+fn collect_closure_info<'a>(
+    mod_idx: usize,
     closure: &'a ast::Expr,
-    owner: Option<&'a str>,
-    generic_trait_bounds: &HashMap<&'a str, Vec<&'a str>>,
-) -> Vec<AstCallTarget<'a>> {
-    let ast::ExprKind::Closure { params, body, .. } = &closure.kind else {
-        return Vec::new();
-    };
-    let mut var_types: HashMap<&'a str, &'a str> = HashMap::new();
-    for p in params {
-        if let Some(tref) = &p.ty
-            && let Some(t) = extract_type_tail(tref)
-        {
-            var_types.insert(p.name.as_str(), t);
-        }
-    }
+    owner: Option<TypeOrigin<'a>>,
+    generic_trait_bounds: &HashMap<&'a str, Vec<TypeOrigin<'a>>>,
+    index: &ProgramIndex<'a>,
+) -> FnCallInfo<'a> {
     let mut info = FnCallInfo {
+        direct_suspend: false,
         calls: Vec::new(),
         direct_invoked_params: Vec::new(),
     };
+    let ast::ExprKind::Closure { params, body, .. } = &closure.kind else {
+        return info;
+    };
+    let mut var_types: HashMap<&'a str, TypeOrigin<'a>> = HashMap::new();
+    for p in params {
+        if let Some(tref) = &p.ty
+            && let Some(orig) = index.resolve_type_ref(mod_idx, tref, owner)
+        {
+            var_types.insert(p.name.as_str(), orig);
+        }
+    }
     let mut w = CallWalker {
+        mod_idx,
+        index,
         var_types,
         param_indices: HashMap::new(),
         generic_trait_bounds,
@@ -171,14 +458,16 @@ fn collect_closure_calls<'a>(
         info: &mut info,
     };
     w.walk_arrow(body);
-    info.calls.into_iter().map(|c| c.target).collect()
+    info
 }
 
 struct CallWalker<'a, 'b> {
-    var_types: HashMap<&'a str, &'a str>,
+    mod_idx: usize,
+    index: &'b ProgramIndex<'a>,
+    var_types: HashMap<&'a str, TypeOrigin<'a>>,
     param_indices: HashMap<&'a str, usize>,
-    generic_trait_bounds: &'b HashMap<&'a str, Vec<&'a str>>,
-    owner: Option<&'a str>,
+    generic_trait_bounds: &'b HashMap<&'a str, Vec<TypeOrigin<'a>>>,
+    owner: Option<TypeOrigin<'a>>,
     info: &'b mut FnCallInfo<'a>,
 }
 
@@ -228,31 +517,58 @@ impl<'a> CallWalker<'a, '_> {
         }
     }
 
-    fn expr_owner(&self, e: &'a ast::Expr) -> Option<&'a str> {
-        match &e.kind {
-            ast::ExprKind::Name(n) => self.var_types.get(n.as_str()).copied(),
-            ast::ExprKind::Group(x)
-            | ast::ExprKind::Borrow { expr: x, .. }
-            | ast::ExprKind::Deref { expr: x }
-            | ast::ExprKind::Place { expr: x, .. }
-            | ast::ExprKind::Propagate { expr: x } => self.expr_owner(x),
-            ast::ExprKind::Record { ty: Some(t), .. } => {
-                if let ast::ExprKind::Name(n) = &t.kind {
-                    Some(n.as_str())
-                } else if let ast::ExprKind::TypeApply { callee, .. } = &t.kind
-                    && let ast::ExprKind::Name(n) = &callee.kind
-                {
-                    Some(n.as_str())
-                } else {
-                    None
+    fn resolve_static_type_expr(&self, e: &'a ast::Expr) -> Option<TypeOrigin<'a>> {
+        let unwrapped = if let ast::ExprKind::TypeApply { callee, .. } = &e.kind {
+            callee.as_ref()
+        } else {
+            e
+        };
+        match &unwrapped.kind {
+            ast::ExprKind::Name(n) => {
+                if self.var_types.contains_key(n.as_str()) {
+                    return None;
                 }
+                if n == "Task" && !self.index.defined_types[self.mod_idx].contains("Task") {
+                    return Some(TypeOrigin::BuiltinTask);
+                }
+                if self.index.defined_types[self.mod_idx].contains(n.as_str()) {
+                    return Some(TypeOrigin::Local {
+                        mod_idx: self.mod_idx,
+                        name: n.as_str(),
+                    });
+                }
+                None
+            }
+            ast::ExprKind::Member {
+                object,
+                member: ast::MemberName::Name(tname),
+            } => {
+                if let ast::ExprKind::Name(alias) = &object.kind
+                    && !self.var_types.contains_key(alias.as_str())
+                    && let Some(&target) =
+                        self.index.import_aliases[self.mod_idx].get(alias.as_str())
+                {
+                    return match target {
+                        Some(target_m) => Some(TypeOrigin::Local {
+                            mod_idx: target_m,
+                            name: tname.as_str(),
+                        }),
+                        None => Some(TypeOrigin::ExternalModule),
+                    };
+                }
+                None
             }
             ast::ExprKind::Ascribed { .. }
             | ast::ExprKind::Literal(_)
             | ast::ExprKind::ReceiverMember(_)
+            | ast::ExprKind::Group(_)
             | ast::ExprKind::Not { .. }
             | ast::ExprKind::Neg { .. }
+            | ast::ExprKind::Borrow { .. }
+            | ast::ExprKind::Deref { .. }
+            | ast::ExprKind::Place { .. }
             | ast::ExprKind::AddrOf { .. }
+            | ast::ExprKind::Propagate { .. }
             | ast::ExprKind::Binary { .. }
             | ast::ExprKind::Xor { .. }
             | ast::ExprKind::Coalesce { .. }
@@ -266,6 +582,155 @@ impl<'a> CallWalker<'a, '_> {
             | ast::ExprKind::If { .. }
             | ast::ExprKind::Select { .. }
             | ast::ExprKind::Go { .. }
+            | ast::ExprKind::Closure { .. }
+            | ast::ExprKind::Tuple(_)
+            | ast::ExprKind::Array(_)
+            | ast::ExprKind::Record { .. }
+            | ast::ExprKind::Merge { .. }
+            | ast::ExprKind::SyncBlock { .. }
+            | ast::ExprKind::Block { .. }
+            | ast::ExprKind::Return(_)
+            | ast::ExprKind::Break(_)
+            | ast::ExprKind::Continue(_)
+            | ast::ExprKind::MetaEval(_)
+            | ast::ExprKind::MetaSplice(_)
+            | ast::ExprKind::MetaBlock(_)
+            | ast::ExprKind::Quote { .. }
+            | ast::ExprKind::SyntaxExt { .. } => None,
+        }
+    }
+
+    fn expr_origin(&self, e: &'a ast::Expr) -> Option<TypeOrigin<'a>> {
+        match &e.kind {
+            ast::ExprKind::Go { .. } => Some(TypeOrigin::BuiltinTask),
+            ast::ExprKind::Name(n) => self.var_types.get(n.as_str()).copied(),
+            ast::ExprKind::Group(x)
+            | ast::ExprKind::Borrow { expr: x, .. }
+            | ast::ExprKind::Deref { expr: x }
+            | ast::ExprKind::Place { expr: x, .. }
+            | ast::ExprKind::Propagate { expr: x } => self.expr_origin(x),
+            ast::ExprKind::Ascribed { ty, .. } => {
+                self.index.resolve_type_ref(self.mod_idx, ty, self.owner)
+            }
+            ast::ExprKind::Record { ty: Some(t), .. } => self.resolve_static_type_expr(t),
+            ast::ExprKind::Member {
+                object,
+                member: ast::MemberName::Name(field),
+            } => {
+                let base = self.expr_origin(object)?;
+                match base {
+                    TypeOrigin::Local { mod_idx, name } => self
+                        .index
+                        .field_types
+                        .get(&(mod_idx, name, field.as_str()))
+                        .copied(),
+                    TypeOrigin::BuiltinTask | TypeOrigin::ExternalModule => None,
+                }
+            }
+            ast::ExprKind::Call { callee, .. } => {
+                let unwrapped = if let ast::ExprKind::TypeApply { callee: inner, .. } = &callee.kind
+                {
+                    inner.as_ref()
+                } else {
+                    callee.as_ref()
+                };
+                match &unwrapped.kind {
+                    ast::ExprKind::Name(n) => self
+                        .index
+                        .fn_return_types
+                        .get(&(self.mod_idx, None, n.as_str()))
+                        .copied(),
+                    ast::ExprKind::Member {
+                        object,
+                        member: ast::MemberName::Name(m),
+                    } => {
+                        if let ast::ExprKind::Name(alias) = &object.kind
+                            && !self.var_types.contains_key(alias.as_str())
+                            && let Some(&target) =
+                                self.index.import_aliases[self.mod_idx].get(alias.as_str())
+                        {
+                            return match target {
+                                Some(tm) => self
+                                    .index
+                                    .fn_return_types
+                                    .get(&(tm, None, m.as_str()))
+                                    .copied(),
+                                None => Some(TypeOrigin::ExternalModule),
+                            };
+                        }
+                        if let Some(orig) = self
+                            .expr_origin(object)
+                            .or_else(|| self.resolve_static_type_expr(object))
+                        {
+                            return match orig {
+                                TypeOrigin::Local { mod_idx, name } => self
+                                    .index
+                                    .fn_return_types
+                                    .get(&(mod_idx, Some(name), m.as_str()))
+                                    .copied(),
+                                TypeOrigin::ExternalModule => Some(TypeOrigin::ExternalModule),
+                                TypeOrigin::BuiltinTask => None,
+                            };
+                        }
+                        None
+                    }
+                    ast::ExprKind::Ascribed { .. }
+                    | ast::ExprKind::Literal(_)
+                    | ast::ExprKind::ReceiverMember(_)
+                    | ast::ExprKind::Group(_)
+                    | ast::ExprKind::Not { .. }
+                    | ast::ExprKind::Neg { .. }
+                    | ast::ExprKind::Borrow { .. }
+                    | ast::ExprKind::Deref { .. }
+                    | ast::ExprKind::Place { .. }
+                    | ast::ExprKind::AddrOf { .. }
+                    | ast::ExprKind::Propagate { .. }
+                    | ast::ExprKind::Binary { .. }
+                    | ast::ExprKind::Xor { .. }
+                    | ast::ExprKind::Coalesce { .. }
+                    | ast::ExprKind::Pipeline { .. }
+                    | ast::ExprKind::Index { .. }
+                    | ast::ExprKind::Slice { .. }
+                    | ast::ExprKind::Call { .. }
+                    | ast::ExprKind::TypeApply { .. }
+                    | ast::ExprKind::Member { .. }
+                    | ast::ExprKind::OptionalChain { .. }
+                    | ast::ExprKind::If { .. }
+                    | ast::ExprKind::Select { .. }
+                    | ast::ExprKind::Go { .. }
+                    | ast::ExprKind::Closure { .. }
+                    | ast::ExprKind::Tuple(_)
+                    | ast::ExprKind::Array(_)
+                    | ast::ExprKind::Record { .. }
+                    | ast::ExprKind::Merge { .. }
+                    | ast::ExprKind::SyncBlock { .. }
+                    | ast::ExprKind::Block { .. }
+                    | ast::ExprKind::Return(_)
+                    | ast::ExprKind::Break(_)
+                    | ast::ExprKind::Continue(_)
+                    | ast::ExprKind::MetaEval(_)
+                    | ast::ExprKind::MetaSplice(_)
+                    | ast::ExprKind::MetaBlock(_)
+                    | ast::ExprKind::Quote { .. }
+                    | ast::ExprKind::SyntaxExt { .. } => None,
+                }
+            }
+            ast::ExprKind::Literal(_)
+            | ast::ExprKind::ReceiverMember(_)
+            | ast::ExprKind::Not { .. }
+            | ast::ExprKind::Neg { .. }
+            | ast::ExprKind::AddrOf { .. }
+            | ast::ExprKind::Binary { .. }
+            | ast::ExprKind::Xor { .. }
+            | ast::ExprKind::Coalesce { .. }
+            | ast::ExprKind::Pipeline { .. }
+            | ast::ExprKind::Index { .. }
+            | ast::ExprKind::Slice { .. }
+            | ast::ExprKind::TypeApply { .. }
+            | ast::ExprKind::Member { .. }
+            | ast::ExprKind::OptionalChain { .. }
+            | ast::ExprKind::If { .. }
+            | ast::ExprKind::Select { .. }
             | ast::ExprKind::Closure { .. }
             | ast::ExprKind::Tuple(_)
             | ast::ExprKind::Array(_)
@@ -297,54 +762,140 @@ impl<'a> CallWalker<'a, '_> {
         });
     }
 
-    fn record_method_call(
+    fn record_origin_method_call(
         &mut self,
-        obj: &'a ast::Expr,
+        origin: TypeOrigin<'a>,
         method: &'a str,
         forwarded_params: Vec<(usize, usize)>,
         closure_args: Vec<(usize, &'a ast::Expr)>,
     ) {
-        if let Some(o) = self.expr_owner(obj) {
-            if let Some(bounds) = self.generic_trait_bounds.get(o) {
-                for &tr in bounds {
-                    self.push_call(
-                        AstCallTarget::Qualified { owner: tr, method },
-                        forwarded_params.clone(),
-                        closure_args.clone(),
-                    );
+        match origin {
+            TypeOrigin::BuiltinTask => {
+                // Built-in `Task<T>` handle: `.wait()` and `.cancel()` suspend; `.is_ready()` does not.
+                if matches!(method, "wait" | "cancel") {
+                    self.info.direct_suspend = true;
                 }
-            } else {
+            }
+            TypeOrigin::ExternalModule => {
                 self.push_call(
-                    AstCallTarget::Qualified { owner: o, method },
+                    AstCallTarget::ExternalUnloaded,
                     forwarded_params,
                     closure_args,
                 );
             }
-        } else if let ast::ExprKind::Name(static_owner) = &obj.kind {
-            self.push_call(
-                AstCallTarget::Qualified {
-                    owner: static_owner.as_str(),
-                    method,
-                },
-                forwarded_params,
-                closure_args,
-            );
-        } else if let ast::ExprKind::TypeApply { callee, .. } = &obj.kind
-            && let ast::ExprKind::Name(static_owner) = &callee.kind
+            TypeOrigin::Local { mod_idx, name } => {
+                if mod_idx == self.mod_idx
+                    && let Some(bounds) = self.generic_trait_bounds.get(name)
+                {
+                    for &tr in bounds {
+                        match tr {
+                            TypeOrigin::Local {
+                                mod_idx: tr_m,
+                                name: tr_name,
+                            } => {
+                                self.push_call(
+                                    AstCallTarget::Qualified {
+                                        mod_idx: tr_m,
+                                        owner: tr_name,
+                                        method,
+                                    },
+                                    forwarded_params.clone(),
+                                    closure_args.clone(),
+                                );
+                            }
+                            TypeOrigin::ExternalModule => {
+                                self.push_call(
+                                    AstCallTarget::ExternalUnloaded,
+                                    forwarded_params.clone(),
+                                    closure_args.clone(),
+                                );
+                            }
+                            TypeOrigin::BuiltinTask => {}
+                        }
+                    }
+                } else {
+                    self.push_call(
+                        AstCallTarget::Qualified {
+                            mod_idx,
+                            owner: name,
+                            method,
+                        },
+                        forwarded_params,
+                        closure_args,
+                    );
+                }
+            }
+        }
+    }
+
+    fn record_member_call(
+        &mut self,
+        obj: &'a ast::Expr,
+        method: &'a str,
+        arguments: &'a [ast::Argument],
+    ) {
+        // 1. Module-qualified free function call `mod_alias.func(args...)` (arg_offset = 0).
+        if let ast::ExprKind::Name(alias) = &obj.kind
+            && !self.var_types.contains_key(alias.as_str())
+            && let Some(&target) = self.index.import_aliases[self.mod_idx].get(alias.as_str())
         {
-            self.push_call(
-                AstCallTarget::Qualified {
-                    owner: static_owner.as_str(),
-                    method,
-                },
-                forwarded_params,
-                closure_args,
-            );
+            let meta = self.collect_arg_meta(arguments, 0);
+            match target {
+                Some(target_m) => {
+                    self.push_call(
+                        AstCallTarget::Free {
+                            mod_idx: target_m,
+                            name: method,
+                        },
+                        meta.forwarded,
+                        meta.closures,
+                    );
+                }
+                None => {
+                    self.push_call(
+                        AstCallTarget::ExternalUnloaded,
+                        meta.forwarded,
+                        meta.closures,
+                    );
+                }
+            }
+            return;
+        }
+
+        // 2. Associated function call `Type.method(args...)` or `mod_alias.Type.method(args...)`.
+        if let Some(static_orig) = self.resolve_static_type_expr(obj) {
+            let meta = self.collect_arg_meta(arguments, 0);
+            self.record_origin_method_call(static_orig, method, meta.forwarded, meta.closures);
+            return;
+        }
+
+        // 3. Instance method call `receiver.method(args...)` (arg_offset = 1 for `self`).
+        let meta = self.collect_arg_meta(arguments, 1);
+        if let Some(orig) = self.expr_origin(obj) {
+            self.record_origin_method_call(orig, method, meta.forwarded, meta.closures);
         } else {
             self.push_call(
-                AstCallTarget::UnresolvedMethod(method),
-                forwarded_params,
-                closure_args,
+                AstCallTarget::UnresolvedMethod {
+                    mod_idx: self.mod_idx,
+                    method,
+                },
+                meta.forwarded,
+                meta.closures,
+            );
+        }
+    }
+
+    fn record_for_method_call(&mut self, iterable: &'a ast::Expr, method: &'a str) {
+        if let Some(orig) = self.expr_origin(iterable) {
+            self.record_origin_method_call(orig, method, Vec::new(), Vec::new());
+        } else {
+            self.push_call(
+                AstCallTarget::UnresolvedMethod {
+                    mod_idx: self.mod_idx,
+                    method,
+                },
+                Vec::new(),
+                Vec::new(),
             );
         }
     }
@@ -399,16 +950,12 @@ impl<'a> CallWalker<'a, '_> {
                 self.walk_expr(value);
                 if let ast::PatternKind::Name(n) = &pattern.kind {
                     if let Some(tref) = ty
-                        && let Some(t) = extract_type_tail(tref)
+                        && let Some(orig) =
+                            self.index.resolve_type_ref(self.mod_idx, tref, self.owner)
                     {
-                        let resolved = if t == "Self" {
-                            self.owner.unwrap_or(t)
-                        } else {
-                            t
-                        };
-                        self.var_types.insert(n.as_str(), resolved);
-                    } else if let Some(o) = self.expr_owner(value) {
-                        self.var_types.insert(n.as_str(), o);
+                        self.var_types.insert(n.as_str(), orig);
+                    } else if let Some(orig) = self.expr_origin(value) {
+                        self.var_types.insert(n.as_str(), orig);
                     }
                     if let Some(pidx) = self.base_param_index(value) {
                         self.param_indices.insert(n.as_str(), pidx);
@@ -447,8 +994,8 @@ impl<'a> CallWalker<'a, '_> {
             }
             ast::StmtKind::For { iterable, body, .. } => {
                 self.walk_expr(iterable);
-                self.record_method_call(iterable, "next", Vec::new(), Vec::new());
-                self.record_method_call(iterable, "close", Vec::new(), Vec::new());
+                self.record_for_method_call(iterable, "next");
+                self.record_for_method_call(iterable, "close");
                 self.walk_block(body);
             }
             ast::StmtKind::Match { value, arms } => {
@@ -471,8 +1018,14 @@ impl<'a> CallWalker<'a, '_> {
 
     fn walk_expr(&mut self, e: &'a ast::Expr) {
         match &e.kind {
-            ast::ExprKind::Closure { .. } | ast::ExprKind::Go { .. } => {}
+            // Closures do not suspend the enclosing function merely by being constructed.
+            ast::ExprKind::Closure { .. } => {}
+            // `go` introduces an implicit task-scope wait at scope exit, which suspends.
+            ast::ExprKind::Go { .. } => {
+                self.info.direct_suspend = true;
+            }
             ast::ExprKind::Select { arms } => {
+                self.info.direct_suspend = true;
                 for a in arms {
                     self.walk_expr(&a.candidate);
                     self.walk_arrow(&a.handler);
@@ -489,20 +1042,28 @@ impl<'a> CallWalker<'a, '_> {
                     if let Some(&pidx) = self.param_indices.get(n.as_str()) {
                         self.info.direct_invoked_params.push(pidx);
                     } else if !self.var_types.contains_key(n.as_str()) {
-                        let meta = self.collect_arg_meta(arguments, 0);
-                        self.push_call(
-                            AstCallTarget::Free(n.as_str()),
-                            meta.forwarded,
-                            meta.closures,
-                        );
+                        if is_direct_suspend_intrinsic(n.as_str())
+                            && !self.index.defined_free_fns[self.mod_idx].contains(n.as_str())
+                        {
+                            self.info.direct_suspend = true;
+                        } else {
+                            let meta = self.collect_arg_meta(arguments, 0);
+                            self.push_call(
+                                AstCallTarget::Free {
+                                    mod_idx: self.mod_idx,
+                                    name: n.as_str(),
+                                },
+                                meta.forwarded,
+                                meta.closures,
+                            );
+                        }
                     }
                 } else if let ast::ExprKind::Member {
                     object,
                     member: ast::MemberName::Name(m),
                 } = &unwrapped.kind
                 {
-                    let meta = self.collect_arg_meta(arguments, 1);
-                    self.record_method_call(object, m.as_str(), meta.forwarded, meta.closures);
+                    self.record_member_call(object, m.as_str(), arguments);
                     self.walk_expr(object);
                 } else {
                     self.walk_expr(callee);
@@ -563,12 +1124,15 @@ impl<'a> CallWalker<'a, '_> {
                         }
                         ast::ChainStep::Call { arguments, .. } => {
                             if let Some(m) = pending_member.take() {
-                                let meta = self.collect_arg_meta(arguments, 1);
                                 if si == 1 {
-                                    self.record_method_call(expr, m, meta.forwarded, meta.closures);
+                                    self.record_member_call(expr, m, arguments);
                                 } else {
+                                    let meta = self.collect_arg_meta(arguments, 1);
                                     self.push_call(
-                                        AstCallTarget::UnresolvedMethod(m),
+                                        AstCallTarget::UnresolvedMethod {
+                                            mod_idx: self.mod_idx,
+                                            method: m,
+                                        },
                                         meta.forwarded,
                                         meta.closures,
                                     );
@@ -654,284 +1218,112 @@ impl<'a> CallWalker<'a, '_> {
     }
 }
 
-fn arrow_directly_suspends(a: &ast::ArrowBody) -> bool {
-    match a {
-        ast::ArrowBody::Expression(e) => expr_directly_suspends(e),
-        ast::ArrowBody::Block(b) => block_directly_suspends(b),
-    }
+fn fn_has_with_sync(f: &ast::Function) -> bool {
+    f.with_contract.as_ref().is_some_and(|c| {
+        c.items
+            .iter()
+            .any(|it| matches!(it, ast::ContractItem::Sync(_)))
+    })
 }
 
-fn block_directly_suspends(b: &ast::Block) -> bool {
-    b.statements.iter().any(stmt_directly_suspends)
-}
+/// Computes transitive suspend summaries across all loaded modules in `modules`.
+pub(crate) fn compute_program_suspend_summaries(
+    modules: &[ModuleInput<'_>],
+) -> Vec<ModuleSuspendSummary> {
+    let mod_count = modules.len();
+    let index = ProgramIndex::build(modules);
 
-fn cond_directly_suspends(c: &ast::Condition) -> bool {
-    match c {
-        ast::Condition::Expression(e) => expr_directly_suspends(e),
-        ast::Condition::Let { value, .. } => expr_directly_suspends(value),
-    }
-}
-
-fn stmt_directly_suspends(s: &ast::Stmt) -> bool {
-    match &s.kind {
-        ast::StmtKind::Binding { value, .. }
-        | ast::StmtKind::Yield(value)
-        | ast::StmtKind::Expression(value) => expr_directly_suspends(value),
-        ast::StmtKind::Return(opt) => opt.as_ref().is_some_and(expr_directly_suspends),
-        ast::StmtKind::Break(_) | ast::StmtKind::Continue(_) | ast::StmtKind::Meta(_) => false,
-        ast::StmtKind::Defer(b)
-        | ast::StmtKind::Unsafe(b)
-        | ast::StmtKind::Loop { body: b, .. } => block_directly_suspends(b),
-        ast::StmtKind::If {
-            condition,
-            then_body,
-            else_body,
-        } => {
-            cond_directly_suspends(condition)
-                || block_directly_suspends(then_body)
-                || else_body.as_ref().is_some_and(|eb| match eb {
-                    ast::ElseBranch::Block(b) => block_directly_suspends(b),
-                    ast::ElseBranch::If(st) => stmt_directly_suspends(st),
-                })
-        }
-        ast::StmtKind::While {
-            condition, body, ..
-        } => cond_directly_suspends(condition) || block_directly_suspends(body),
-        ast::StmtKind::For { iterable, body, .. } => {
-            expr_directly_suspends(iterable) || block_directly_suspends(body)
-        }
-        ast::StmtKind::Match { value, arms } => {
-            expr_directly_suspends(value)
-                || arms.iter().any(|a| {
-                    a.guard.as_ref().is_some_and(expr_directly_suspends)
-                        || arrow_directly_suspends(&a.body)
-                })
-        }
-        ast::StmtKind::Assign { target, value, .. }
-        | ast::StmtKind::CoalesceAssign { target, value }
-        | ast::StmtKind::XorAssign { target, value } => {
-            expr_directly_suspends(target) || expr_directly_suspends(value)
-        }
-    }
-}
-
-fn expr_directly_suspends(e: &ast::Expr) -> bool {
-    match &e.kind {
-        // `select` and `go` (implicit task-scope wait at scope exit) suspend.
-        ast::ExprKind::Select { .. } | ast::ExprKind::Go { .. } => true,
-        // Closures do not suspend the enclosing function merely by being constructed.
-        ast::ExprKind::Closure { .. } => false,
-        ast::ExprKind::Call { callee, arguments } => {
-            let direct_name = if let ast::ExprKind::Name(n) = &callee.kind {
-                Some(n.as_str())
-            } else if let ast::ExprKind::TypeApply { callee: inner, .. } = &callee.kind {
-                if let ast::ExprKind::Name(n) = &inner.kind {
-                    Some(n.as_str())
-                } else if let ast::ExprKind::Member {
-                    member: ast::MemberName::Name(n),
-                    ..
-                } = &inner.kind
-                {
-                    Some(n.as_str())
-                } else {
-                    None
-                }
-            } else if let ast::ExprKind::Member {
-                member: ast::MemberName::Name(n),
-                ..
-            } = &callee.kind
-            {
-                Some(n.as_str())
-            } else {
-                None
-            };
-            if matches!(
-                direct_name,
-                Some(
-                    "yield_now"
-                        | "blocking"
-                        | "suspend"
-                        | "async_io_wait"
-                        | "async_try_join"
-                        | "async_sleep_until"
-                        | "async_wait_i32"
-                        | "async_wait_i64"
-                        | "async_wait_task_scope"
-                        | "sleep_until_ns"
-                        | "sleep_ns"
-                        | "sleep_ms"
-                        | "sleep"
-                        | "sleep_until"
-                        | "wait"
-                        | "cancel"
-                )
-            ) {
-                return true;
-            }
-            expr_directly_suspends(callee)
-                || arguments.iter().any(|a| expr_directly_suspends(&a.value))
-        }
-        ast::ExprKind::Group(x)
-        | ast::ExprKind::Ascribed { value: x, .. }
-        | ast::ExprKind::Not { expr: x }
-        | ast::ExprKind::Neg { expr: x }
-        | ast::ExprKind::Borrow { expr: x, .. }
-        | ast::ExprKind::Deref { expr: x }
-        | ast::ExprKind::Place { expr: x, .. }
-        | ast::ExprKind::AddrOf { expr: x, .. }
-        | ast::ExprKind::Propagate { expr: x }
-        | ast::ExprKind::TypeApply { callee: x, .. }
-        | ast::ExprKind::Member { object: x, .. }
-        | ast::ExprKind::MetaEval(x)
-        | ast::ExprKind::MetaSplice(x) => expr_directly_suspends(x),
-        ast::ExprKind::Binary { left, right, .. }
-        | ast::ExprKind::Xor { left, right }
-        | ast::ExprKind::Coalesce {
-            expr: left,
-            else_expr: right,
-        }
-        | ast::ExprKind::Pipeline {
-            input: left,
-            target: right,
-        }
-        | ast::ExprKind::Index {
-            object: left,
-            index: right,
-        } => expr_directly_suspends(left) || expr_directly_suspends(right),
-        ast::ExprKind::Slice { object, start, end } => {
-            expr_directly_suspends(object)
-                || start.as_deref().is_some_and(expr_directly_suspends)
-                || end.as_deref().is_some_and(expr_directly_suspends)
-        }
-        ast::ExprKind::OptionalChain { expr, postfix } => {
-            expr_directly_suspends(expr)
-                || postfix.iter().any(|st| match st {
-                    ast::ChainStep::Call { arguments, .. } => {
-                        arguments.iter().any(|a| expr_directly_suspends(&a.value))
-                    }
-                    ast::ChainStep::Index { index, .. } => expr_directly_suspends(index),
-                    ast::ChainStep::Slice { start, end, .. } => {
-                        start.as_deref().is_some_and(expr_directly_suspends)
-                            || end.as_deref().is_some_and(expr_directly_suspends)
-                    }
-                    ast::ChainStep::Member { .. }
-                    | ast::ChainStep::TypeApply { .. }
-                    | ast::ChainStep::Propagate { .. }
-                    | ast::ChainStep::Deref { .. }
-                    | ast::ChainStep::Borrow { .. }
-                    | ast::ChainStep::AddrOf { .. }
-                    | ast::ChainStep::Place { .. } => false,
-                })
-        }
-        ast::ExprKind::If {
-            condition,
-            then_value,
-            else_value,
-        } => {
-            expr_directly_suspends(condition)
-                || expr_directly_suspends(then_value)
-                || expr_directly_suspends(else_value)
-        }
-        ast::ExprKind::Tuple(xs) | ast::ExprKind::Array(xs) => {
-            xs.iter().any(expr_directly_suspends)
-        }
-        ast::ExprKind::Record {
-            ty, base, fields, ..
-        } => {
-            ty.as_deref().is_some_and(expr_directly_suspends)
-                || base.as_deref().is_some_and(expr_directly_suspends)
-                || fields
-                    .iter()
-                    .any(|f| f.value.as_ref().is_some_and(expr_directly_suspends))
-        }
-        ast::ExprKind::Merge { body: block, .. }
-        | ast::ExprKind::SyncBlock { block }
-        | ast::ExprKind::Block { block, .. }
-        | ast::ExprKind::MetaBlock(block) => block_directly_suspends(block),
-        ast::ExprKind::Return(opt) => opt.as_deref().is_some_and(expr_directly_suspends),
-        ast::ExprKind::Literal(_)
-        | ast::ExprKind::Name(_)
-        | ast::ExprKind::ReceiverMember(_)
-        | ast::ExprKind::Break(_)
-        | ast::ExprKind::Continue(_)
-        | ast::ExprKind::Quote { .. }
-        | ast::ExprKind::SyntaxExt { .. } => false,
-    }
-}
-
-fn fn_directly_suspends(f: &ast::Function) -> bool {
-    match &f.body {
-        ast::FunctionBody::Block(b) => block_directly_suspends(b),
-        ast::FunctionBody::Expression(e) => expr_directly_suspends(e),
-        ast::FunctionBody::Declaration => false,
-    }
-}
-
-pub(crate) fn compute_module_suspend_summary(
-    ast_mod: &ast::Module,
-    _src: &str,
-) -> ModuleSuspendSummary {
-    let mut fns: Vec<(Option<&str>, &ast::Function)> = Vec::new();
-    for item in &ast_mod.items {
-        match &item.kind {
-            ast::ItemKind::Function(f) => fns.push((None, f)),
-            ast::ItemKind::Aggregate(agg) => {
-                for m in &agg.methods {
-                    if let ast::ItemKind::Function(f) = &m.kind {
-                        fns.push((Some(agg.name.as_str()), f));
+    // `(mod_idx, owner_origin_opt, fn_ast)`
+    let mut fns: Vec<(usize, Option<TypeOrigin<'_>>, &ast::Function)> = Vec::new();
+    for (mi, m) in modules.iter().enumerate() {
+        for item in &m.ast.items {
+            match &item.kind {
+                ast::ItemKind::Function(f) => fns.push((mi, None, f)),
+                ast::ItemKind::Aggregate(agg) => {
+                    let o = Some(TypeOrigin::Local {
+                        mod_idx: mi,
+                        name: agg.name.as_str(),
+                    });
+                    for mem in &agg.methods {
+                        if let ast::ItemKind::Function(f) = &mem.kind {
+                            fns.push((mi, o, f));
+                        }
                     }
                 }
-            }
-            ast::ItemKind::Impl(imp) => {
-                let owner = extract_type_tail(&imp.target);
-                for m in &imp.members {
-                    if let ast::ItemKind::Function(f) = &m.kind {
-                        fns.push((owner, f));
+                ast::ItemKind::Impl(imp) => {
+                    let o = index.resolve_type_ref(mi, &imp.target, None);
+                    for mem in &imp.members {
+                        if let ast::ItemKind::Function(f) = &mem.kind {
+                            fns.push((mi, o, f));
+                        }
                     }
                 }
-            }
-            ast::ItemKind::Trait(tr) => {
-                for m in &tr.members {
-                    if let ast::ItemKind::Function(f) = &m.kind {
-                        fns.push((Some(tr.name.as_str()), f));
+                ast::ItemKind::Trait(tr) => {
+                    let o = Some(TypeOrigin::Local {
+                        mod_idx: mi,
+                        name: tr.name.as_str(),
+                    });
+                    for mem in &tr.members {
+                        if let ast::ItemKind::Function(f) = &mem.kind {
+                            fns.push((mi, o, f));
+                        }
                     }
                 }
+                ast::ItemKind::Import(_)
+                | ast::ItemKind::Enum(_)
+                | ast::ItemKind::TypeAlias(_)
+                | ast::ItemKind::Const(_)
+                | ast::ItemKind::Extern { .. }
+                | ast::ItemKind::Meta(_) => {}
             }
-            ast::ItemKind::Import(_)
-            | ast::ItemKind::Enum(_)
-            | ast::ItemKind::TypeAlias(_)
-            | ast::ItemKind::Const(_)
-            | ast::ItemKind::Extern { .. }
-            | ast::ItemKind::Meta(_) => {}
         }
     }
 
     let count = fns.len();
-    let mut top_by_name: HashMap<&str, Vec<usize>> = HashMap::with_capacity(count);
-    let mut method_by_owner: HashMap<(&str, &str), Vec<usize>> = HashMap::with_capacity(count);
-    let mut method_by_name: HashMap<&str, Vec<usize>> = HashMap::with_capacity(count);
-    for (idx, &(owner, f)) in fns.iter().enumerate() {
-        if let Some(o) = owner {
-            method_by_owner
-                .entry((o, f.name.as_str()))
+    let mut top_by_mod_name: HashMap<(usize, &str), Vec<usize>> = HashMap::with_capacity(count);
+    let mut method_by_mod_owner: HashMap<(usize, &str, &str), Vec<usize>> =
+        HashMap::with_capacity(count);
+    let mut method_by_mod_name: HashMap<(usize, &str), Vec<usize>> = HashMap::with_capacity(count);
+
+    for (idx, &(mi, owner, f)) in fns.iter().enumerate() {
+        if let Some(TypeOrigin::Local {
+            mod_idx: om,
+            name: oname,
+        }) = owner
+        {
+            method_by_mod_owner
+                .entry((om, oname, f.name.as_str()))
                 .or_default()
                 .push(idx);
-            method_by_name.entry(f.name.as_str()).or_default().push(idx);
+            method_by_mod_name
+                .entry((mi, f.name.as_str()))
+                .or_default()
+                .push(idx);
         } else {
-            top_by_name.entry(f.name.as_str()).or_default().push(idx);
+            top_by_mod_name
+                .entry((mi, f.name.as_str()))
+                .or_default()
+                .push(idx);
         }
     }
 
     fn resolve_callees<'m, 's>(
         target: &AstCallTarget<'s>,
-        top_by_name: &'m HashMap<&'s str, Vec<usize>>,
-        method_by_owner: &'m HashMap<(&'s str, &'s str), Vec<usize>>,
-        method_by_name: &'m HashMap<&'s str, Vec<usize>>,
+        top_by_mod_name: &'m HashMap<(usize, &'s str), Vec<usize>>,
+        method_by_mod_owner: &'m HashMap<(usize, &'s str, &'s str), Vec<usize>>,
+        method_by_mod_name: &'m HashMap<(usize, &'s str), Vec<usize>>,
     ) -> Option<&'m Vec<usize>> {
         match *target {
-            AstCallTarget::Free(name) => top_by_name.get(name),
-            AstCallTarget::Qualified { owner, method } => method_by_owner.get(&(owner, method)),
-            AstCallTarget::UnresolvedMethod(m) => method_by_name.get(m),
+            AstCallTarget::Free { mod_idx, name } => top_by_mod_name.get(&(mod_idx, name)),
+            AstCallTarget::Qualified {
+                mod_idx,
+                owner,
+                method,
+            } => method_by_mod_owner.get(&(mod_idx, owner, method)),
+            AstCallTarget::UnresolvedMethod { mod_idx, method } => {
+                method_by_mod_name.get(&(mod_idx, method))
+            }
+            AstCallTarget::ExternalUnloaded => None,
         }
     }
 
@@ -941,37 +1333,40 @@ pub(crate) fn compute_module_suspend_summary(
     let mut fn_infos: Vec<FnCallInfo<'_>> = Vec::with_capacity(count);
     let mut invokes_param: Vec<HashSet<usize>> = vec![HashSet::new(); count];
 
-    for (caller_idx, &(owner, f)) in fns.iter().enumerate() {
+    for (caller_idx, &(mi, owner, f)) in fns.iter().enumerate() {
         if matches!(f.body, ast::FunctionBody::Declaration) {
-            let is_sync = f.with_contract.as_ref().is_some_and(|c| {
-                c.items
-                    .iter()
-                    .any(|it| matches!(it, ast::ContractItem::Sync(_)))
-            });
-            if !is_sync {
+            if !fn_has_with_sync(f) {
                 may_suspend[caller_idx] = true;
                 worklist.push(caller_idx);
             }
             fn_infos.push(FnCallInfo {
+                direct_suspend: false,
                 calls: Vec::new(),
                 direct_invoked_params: Vec::new(),
             });
             continue;
         }
-        if fn_directly_suspends(f) {
+        let info = collect_ast_fn_calls(mi, f, owner, &index);
+        if info.direct_suspend {
             may_suspend[caller_idx] = true;
             worklist.push(caller_idx);
         }
-        let info = collect_ast_fn_calls(f, owner);
         for &pidx in &info.direct_invoked_params {
             invokes_param[caller_idx].insert(pidx);
         }
         for call in &info.calls {
+            if matches!(call.target, AstCallTarget::ExternalUnloaded) {
+                if !fn_has_with_sync(f) && !may_suspend[caller_idx] {
+                    may_suspend[caller_idx] = true;
+                    worklist.push(caller_idx);
+                }
+                continue;
+            }
             if let Some(list) = resolve_callees(
                 &call.target,
-                &top_by_name,
-                &method_by_owner,
-                &method_by_name,
+                &top_by_mod_name,
+                &method_by_mod_owner,
+                &method_by_mod_name,
             ) {
                 for &callee_idx in list {
                     if callee_idx != caller_idx {
@@ -983,7 +1378,7 @@ pub(crate) fn compute_module_suspend_summary(
         fn_infos.push(info);
     }
 
-    // Propagate intra-module callable parameter invocation across forwarding chains.
+    // Propagate callable parameter invocation across forwarding chains.
     loop {
         let mut changed = false;
         for (caller_idx, info) in fn_infos.iter().enumerate() {
@@ -993,9 +1388,9 @@ pub(crate) fn compute_module_suspend_summary(
                 }
                 if let Some(list) = resolve_callees(
                     &call.target,
-                    &top_by_name,
-                    &method_by_owner,
-                    &method_by_name,
+                    &top_by_mod_name,
+                    &method_by_mod_owner,
+                    &method_by_mod_name,
                 ) {
                     for &callee_idx in list {
                         for &(arg_pos, caller_pidx) in &call.forwarded_params {
@@ -1014,7 +1409,7 @@ pub(crate) fn compute_module_suspend_summary(
         }
     }
 
-    // First fixpoint pass on direct + intra-module calls.
+    // First fixpoint pass on direct + cross-module calls.
     while let Some(callee_idx) = worklist.pop() {
         for &caller_idx in &callers_of[callee_idx] {
             if !may_suspend[caller_idx] {
@@ -1033,16 +1428,16 @@ pub(crate) fn compute_module_suspend_summary(
             if may_suspend[caller_idx] {
                 continue;
             }
-            let owner = fns[caller_idx].0;
+            let (mi, owner, f) = fns[caller_idx];
             'call_loop: for call in &info.calls {
                 if call.closure_args.is_empty() {
                     continue;
                 }
                 let Some(list) = resolve_callees(
                     &call.target,
-                    &top_by_name,
-                    &method_by_owner,
-                    &method_by_name,
+                    &top_by_mod_name,
+                    &method_by_mod_owner,
+                    &method_by_mod_name,
                 ) else {
                     continue;
                 };
@@ -1053,16 +1448,23 @@ pub(crate) fn compute_module_suspend_summary(
                     if !callee_invokes {
                         continue;
                     }
-                    let ast::ExprKind::Closure { body, .. } = &cl_expr.kind else {
-                        continue;
-                    };
-                    let mut cl_suspends = arrow_directly_suspends(body);
+                    let cl_info = collect_closure_info(mi, cl_expr, owner, &empty_bounds, &index);
+                    let mut cl_suspends = cl_info.direct_suspend;
                     if !cl_suspends {
-                        let cl_calls = collect_closure_calls(cl_expr, owner, &empty_bounds);
-                        for t in &cl_calls {
-                            if let Some(targets) =
-                                resolve_callees(t, &top_by_name, &method_by_owner, &method_by_name)
-                                && targets.iter().any(|&ti| may_suspend[ti])
+                        for c in &cl_info.calls {
+                            if matches!(c.target, AstCallTarget::ExternalUnloaded) {
+                                if !fn_has_with_sync(f) {
+                                    cl_suspends = true;
+                                    break;
+                                }
+                                continue;
+                            }
+                            if let Some(targets) = resolve_callees(
+                                &c.target,
+                                &top_by_mod_name,
+                                &method_by_mod_owner,
+                                &method_by_mod_name,
+                            ) && targets.iter().any(|&ti| may_suspend[ti])
                             {
                                 cl_suspends = true;
                                 break;
@@ -1088,11 +1490,29 @@ pub(crate) fn compute_module_suspend_summary(
         }
     }
 
-    let mut suspending_fns = HashSet::new();
-    for (idx, &(_, f)) in fns.iter().enumerate() {
+    let mut summaries = (0..mod_count)
+        .map(|_| ModuleSuspendSummary::default())
+        .collect::<Vec<_>>();
+    for (idx, &(mi, _, f)) in fns.iter().enumerate() {
         if may_suspend[idx] {
-            suspending_fns.insert((f as *const ast::Function) as usize);
+            summaries[mi]
+                .suspending_fns
+                .insert((f as *const ast::Function) as usize);
         }
     }
-    ModuleSuspendSummary { suspending_fns }
+    summaries
+}
+
+pub(crate) fn compute_module_suspend_summary(
+    ast_mod: &ast::Module,
+    _src: &str,
+) -> ModuleSuspendSummary {
+    let single = [ModuleInput {
+        path: String::new(),
+        ast: ast_mod,
+    }];
+    compute_program_suspend_summaries(&single)
+        .into_iter()
+        .next()
+        .unwrap_or_default()
 }

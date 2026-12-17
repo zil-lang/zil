@@ -20,7 +20,7 @@ use zil_syntax::ast;
 
 use crate::ModuleInput;
 use crate::items::{self, FnRoleSpec, Items, ModIdx};
-use crate::suspend_summary::compute_module_suspend_summary;
+use crate::suspend_summary::compute_program_suspend_summaries;
 use crate::ty::{AdtRef, OpaqueKind, Ty, TyData, Types};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -321,7 +321,7 @@ impl EffectiveModuleSignature {
 pub fn extract_effective_signature(
     modules: &[ModuleInput<'_>],
     target_idx: usize,
-    target_src: &str,
+    _target_src: &str,
 ) -> Result<EffectiveModuleSignature, Vec<Diagnostic>> {
     let mut types = Types::default();
     let mut diags = Vec::new();
@@ -331,7 +331,8 @@ pub fn extract_effective_signature(
     }
     let target = &modules[target_idx];
     let target_mid = ModIdx(target_idx as u32);
-    let susp = compute_module_suspend_summary(target.ast, target_src);
+    let mut summaries = compute_program_suspend_summaries(modules);
+    let susp = summaries.swap_remove(target_idx);
 
     // Collect public ADT names and public-field sets from the AST so we can scan
     // private fields for sibling borrows of public fields (`§12 L528–L529`).

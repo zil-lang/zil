@@ -1760,16 +1760,10 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
 // ---- function builder -------------------------------------------------------
 
 #[derive(Clone)]
-pub(super) enum ForClosePlan {
-    Direct {
-        close_fn: FnRef,
-        args: Vec<Ty>,
-        scope_addrs: Vec<ScopeAddrSpec>,
-    },
-    WrapField {
-        field_idx: usize,
-        inner: Box<ForClosePlan>,
-    },
+pub(super) struct ForClosePlan {
+    pub(super) close_fn: FnRef,
+    pub(super) args: Vec<Ty>,
+    pub(super) scope_addrs: Vec<ScopeAddrSpec>,
 }
 
 #[derive(Clone)]

@@ -89,6 +89,13 @@ pub fn next_copy<I: LendingIterator>(cursor: I~) -> Option<I.Item> where I.Item:
     }
 }
 
+// Explicit closing contract for owning iterators and adapters (`spec/async.md §8`).
+// Adapters forward `close(self)` strictly when their upstream implements `Close`,
+// never by guessing struct fields.
+pub trait Close {
+    fn close(self: Self);
+}
+
 // Owning and sequential iteration (`spec/async.md §8`).
 // `Option.None` means exhaustion; `Option.Some(item)` transfers the yielded item.
 // Fallible streams yield `Option<T!E>` so exhaustion stays distinct from errors.
@@ -137,7 +144,7 @@ impl<T> Iterator for Drain<T> {
 // O(1) owning forward cursor over a Vec<T>'s existing storage.
 // Creation takes ownership of the backing buffer with zero extra allocation and
 // zero element moves; dropping an unconsumed cursor drops the remaining suffix
-// [head..len) exactly once before freeing the buffer.
+// [head..len) in reverse (LIFO) order exactly once before freeing the buffer.
 pub struct IntoIter<T> { inner: VecIntoIter<T> }
 
 pub fn into_iter<T>(items: Vec<T>) -> IntoIter<T> {
@@ -178,6 +185,12 @@ impl<I: Iterator, O, F: FnMut(I.Item) -> O> Iterator for Map<I, O, F> {
     }
 }
 
+impl<I: Iterator, O, F: FnMut(I.Item) -> O> Close for Map<I, O, F> where I: Close {
+    fn close(self: Self) {
+        self.input.close()
+    }
+}
+
 pub struct Filter<I: Iterator, F: FnMut(I.Item^) -> bool> { input: I; predicate: F }
 
 pub fn filter<I: Iterator, F: FnMut(I.Item^) -> bool>(input: I, predicate: F) -> Filter<I, F> {
@@ -198,6 +211,12 @@ impl<I: Iterator, F: FnMut(I.Item^) -> bool> Iterator for Filter<I, F> {
                 Option.None() => { return Option::<I.Item>.None() }
             }
         }
+    }
+}
+
+impl<I: Iterator, F: FnMut(I.Item^) -> bool> Close for Filter<I, F> where I: Close {
+    fn close(self: Self) {
+        self.input.close()
     }
 }
 
