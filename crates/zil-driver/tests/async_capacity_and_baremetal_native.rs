@@ -1382,54 +1382,56 @@ fn main() -> i32 {
     #[cfg(target_os = "linux")]
     {
         // Verify linked ELF `.bss` + `.tbss` size is honestly covered by `total_ram_upper_bound`.
-        // Use SysV `size -A` so we measure actual `.bss` + `.tbss` sections rather than Berkeley
-        // `size -B`'s aggregate `NOBITS` total, which under `ld.lld` includes `.relro_padding`
-        // (up to 4,095 B of virtual page gap for `PT_GNU_RELRO` protection, not static BSS data).
-        if let Ok(size_out) = std::process::Command::new("size")
+        // Use SysV `size -A` (fail-closed) so we measure actual `.bss` + `.tbss` sections rather
+        // than Berkeley `size -B`'s aggregate `NOBITS` total, which under `ld.lld` includes
+        // `.relro_padding` (up to 4,095 B of virtual page gap for `PT_GNU_RELRO` protection).
+        let size_out = std::process::Command::new("size")
             .arg("-A")
             .arg(&out_bin)
             .output()
-            && size_out.status.success()
-        {
-            let stdout = String::from_utf8_lossy(&size_out.stdout);
-            let mut bss_bytes = 0u64;
-            let mut saw_bss = false;
-            for line in stdout.lines() {
-                let cols: Vec<&str> = line.split_whitespace().collect();
-                if let (Some(&sec), Some(&sz_str)) = (cols.first(), cols.get(1))
-                    && (sec == ".bss" || sec == ".tbss")
-                    && let Ok(sz) = sz_str.parse::<u64>()
-                {
-                    if sec == ".bss" {
-                        saw_bss = true;
-                    }
-                    bss_bytes += sz;
+            .expect("`size -A` must be available on Linux for fail-closed ELF .bss verification");
+        assert!(
+            size_out.status.success(),
+            "`size -A` failed with status {:?}\nstderr: {}",
+            size_out.status,
+            String::from_utf8_lossy(&size_out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&size_out.stdout);
+        let mut bss_bytes = 0u64;
+        let mut saw_bss = false;
+        for line in stdout.lines() {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if let (Some(&sec), Some(&sz_str)) = (cols.first(), cols.get(1))
+                && (sec == ".bss" || sec == ".tbss")
+                && let Ok(sz) = sz_str.parse::<u64>()
+            {
+                if sec == ".bss" {
+                    saw_bss = true;
                 }
+                bss_bytes += sz;
             }
-            assert!(
-                saw_bss && bss_bytes >= zil_check::ASYNC_RUNTIME_GLOBAL_TABLES_BYTES,
-                "expected `.bss` >= {} B in `size -A` output:\n{stdout}",
-                zil_check::ASYNC_RUNTIME_GLOBAL_TABLES_BYTES
+        }
+        assert!(
+            saw_bss && bss_bytes >= zil_check::ASYNC_RUNTIME_GLOBAL_TABLES_BYTES,
+            "expected `.bss` >= {} B in `size -A` output:\n{stdout}",
+            zil_check::ASYNC_RUNTIME_GLOBAL_TABLES_BYTES
+        );
+        if cap.total_ram_upper_bound < bss_bytes {
+            let nm_out = std::process::Command::new("nm")
+                .args(["-S", "--size-sort"])
+                .arg(&out_bin)
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default();
+            let bss_syms: String = nm_out
+                .lines()
+                .filter(|l| l.contains(" b ") || l.contains(" B "))
+                .collect::<Vec<_>>()
+                .join("\n");
+            panic!(
+                "total_ram_upper_bound ({}) must cover linked ELF .bss+.tbss ({bss_bytes} B); static_runtime_tables={}, static_groups={}\nsize -A:\n{stdout}\n.bss symbols:\n{bss_syms}",
+                cap.total_ram_upper_bound, cap.static_runtime_tables_bytes, cap.static_groups_bytes
             );
-            if cap.total_ram_upper_bound < bss_bytes {
-                let nm_out = std::process::Command::new("nm")
-                    .args(["-S", "--size-sort"])
-                    .arg(&out_bin)
-                    .output()
-                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-                    .unwrap_or_default();
-                let bss_syms: String = nm_out
-                    .lines()
-                    .filter(|l| l.contains(" b ") || l.contains(" B "))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                panic!(
-                    "total_ram_upper_bound ({}) must cover linked ELF .bss+.tbss ({bss_bytes} B); static_runtime_tables={}, static_groups={}\nsize -A:\n{stdout}\n.bss symbols:\n{bss_syms}",
-                    cap.total_ram_upper_bound,
-                    cap.static_runtime_tables_bytes,
-                    cap.static_groups_bytes
-                );
-            }
         }
 
         // Re-link with --wrap=calloc,--wrap=malloc,--wrap=realloc to prove 0 runtime heap calls.
@@ -3719,6 +3721,235 @@ fn main() -> i32 {
             ..AsyncDeploymentPolicy::default()
         },
         &["E-ASYNC-CAPACITY-EXCEEDED", "starve infallible `go`"],
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Unified static capacity & deployment boundary regressions:
+/// 1. Multiple concurrent explicit-`TaskGroup` parent tasks (`Group.new(3)`) each spawning
+///    an ordinary child `go` require 3 default-pool slots: rejected at cap 1 & 2, accepted
+///    and executed natively at cap 3 (both direct and via helper borrowing `TaskGroup^`).
+/// 2. `--no-heap` with requested multi-CGU (`units: 4, jobs: 2`) compiles and executes
+///    natively on both Clang and (when enabled) LLVM-API without falling back to heap abort.
+/// 3. Exact `MAX_INLINE_FRAME_DEPTH` (16) boundary under `--no-heap`: depth 16 chain is
+///    accepted and runs natively; depth 17 chain is rejected with `E-ASYNC-NO-HEAP`.
+#[test]
+fn multi_parent_explicit_group_spawning_ordinary_go_and_noheap_multicgu_depth_boundary() {
+    let dir = temp_dir("multi_parent_grp_and_boundaries");
+
+    // 1a. Direct `TaskGroup.new(3)` parents spawning ordinary `go`.
+    let grp_parents_direct_src = r#"
+fn child_work() -> i64 {
+    yield_now()
+    return 7i64
+}
+
+fn parent_work() -> i64 {
+    let c = go { return child_work() }
+    return c.wait()
+}
+
+fn main() -> i32 {
+    let g = TaskGroup.new(3i64)
+    var sum: i64 = 0i64
+    if let Option.Some(s1) = g.try_reserve(parent_work) {
+        let t1 = s1()
+        if let Option.Some(s2) = g.try_reserve(parent_work) {
+            let t2 = s2()
+            if let Option.Some(s3) = g.try_reserve(parent_work) {
+                let t3 = s3()
+                sum = t1.wait() + t2.wait() + t3.wait()
+            } else {
+                sum = t1.wait() + t2.wait()
+            }
+        } else {
+            sum = t1.wait()
+        }
+    }
+    if sum == 21i64 { return 0 }
+    return 1
+}
+"#;
+
+    // 1b. Helper borrowing `TaskGroup^` launches the 3 concurrent parent tasks.
+    let grp_parents_helper_src = r#"
+fn child_work() -> i64 {
+    yield_now()
+    return 11i64
+}
+
+fn parent_work() -> i64 {
+    let c = go { return child_work() }
+    return c.wait()
+}
+
+fn launch_three<@a>(g: TaskGroup^a) -> i64 {
+    var sum: i64 = 0i64
+    if let Option.Some(s1) = g.try_reserve(parent_work) {
+        let t1 = s1()
+        if let Option.Some(s2) = g.try_reserve(parent_work) {
+            let t2 = s2()
+            if let Option.Some(s3) = g.try_reserve(parent_work) {
+                let t3 = s3()
+                sum = t1.wait() + t2.wait() + t3.wait()
+            } else {
+                sum = t1.wait() + t2.wait()
+            }
+        } else {
+            sum = t1.wait()
+        }
+    }
+    return sum
+}
+
+fn main() -> i32 {
+    let g = TaskGroup.new(3i64)
+    if launch_three(g^) == 33i64 { return 0 }
+    return 1
+}
+"#;
+
+    for (name, src) in [
+        ("grp_parents_direct", grp_parents_direct_src),
+        ("grp_parents_helper", grp_parents_helper_src),
+    ] {
+        for too_small_cap in [1u32, 2u32] {
+            assert_rejected_with_policy(
+                &dir,
+                &format!("{name}_cap{too_small_cap}"),
+                src,
+                AsyncDeploymentPolicy {
+                    bare_metal: true,
+                    no_heap: true,
+                    fallible_capacity: true,
+                    default_group_capacity: Some(too_small_cap),
+                    ram_budget_bytes: Some(256 * 1024),
+                    ..AsyncDeploymentPolicy::default()
+                },
+                &["E-ASYNC-CAPACITY-EXCEEDED", "peak 3 concurrent task slots"],
+            );
+        }
+
+        // Exact cap 3 MUST pass and execute natively (and also under requested multi-CGU `units: 4`!).
+        let src_path = dir.join(format!("{name}_cap3.zil"));
+        std::fs::write(&src_path, src).expect("write cap3 source");
+        let cap3_policy = AsyncDeploymentPolicy {
+            bare_metal: true,
+            no_heap: true,
+            fallible_capacity: true,
+            default_group_capacity: Some(3),
+            ram_budget_bytes: Some(256 * 1024),
+            emit_capacity_report: true,
+            ..AsyncDeploymentPolicy::default()
+        };
+        #[allow(unused_mut)]
+        let mut backends = vec![("clang", NativeBackend::Clang)];
+        #[cfg(feature = "llvm-api")]
+        backends.push(("llvm_api", NativeBackend::LlvmApi));
+        for (bname, backend) in backends {
+            let out_bin = dir.join(format!(
+                "{name}_cap3_{bname}_4cu{}",
+                std::env::consts::EXE_SUFFIX
+            ));
+            let rep = zil_driver::compile_path(
+                &src_path,
+                &CompileOptions {
+                    stop_after: Stage::Build,
+                    optimization: Optimization::O2,
+                    backend,
+                    output: Some(out_bin.clone()),
+                    emit_dir: Some(dir.clone()),
+                    codegen: zil_driver::CodegenOptions { units: 4, jobs: 2 },
+                    async_policy: cap3_policy.clone(),
+                    ..CompileOptions::default()
+                },
+            );
+            assert_eq!(
+                rep.status,
+                ResultCategory::Success,
+                "{name} cap3 ({bname}, 4cu) build failed: {:?}",
+                rep.diagnostics
+            );
+            let run = std::process::Command::new(&out_bin)
+                .output()
+                .expect("run multi-parent cap3 binary");
+            assert_eq!(
+                run.status.code(),
+                Some(0),
+                "{name} cap3 ({bname}, 4cu) exited {:?}",
+                run.status
+            );
+        }
+    }
+
+    // 3. Exact `MAX_INLINE_FRAME_DEPTH` (16) boundary under `--no-heap`:
+    //    depth 16 (`main -> d1 -> ... -> d16`, 16 nested suspending frames) accepted & runs;
+    //    depth 17 (`main -> d1 -> ... -> d17`, 17 nested suspending frames) rejected.
+    let gen_chain = |depth: usize| -> String {
+        let mut s = String::from("fn d_leaf() -> i32 { yield_now(); return 0 }\n");
+        for i in (1..depth).rev() {
+            let next = if i + 1 == depth {
+                "d_leaf".to_string()
+            } else {
+                format!("d_{}", i + 1)
+            };
+            s.push_str(&format!("fn d_{i}() -> i32 {{ return {next}() }}\n"));
+        }
+        let first = if depth == 1 {
+            "d_leaf".to_string()
+        } else {
+            "d_1".to_string()
+        };
+        s.push_str(&format!("fn main() -> i32 {{ return {first}() }}\n"));
+        s
+    };
+
+    let depth16 = zil_base::MAX_INLINE_FRAME_DEPTH;
+    let src_ok = gen_chain(depth16);
+    let p_ok = dir.join("depth_exact_max.zil");
+    std::fs::write(&p_ok, &src_ok).expect("write depth16");
+    let bin_ok = dir.join(format!("depth_exact_max{}", std::env::consts::EXE_SUFFIX));
+    let rep_ok = zil_driver::compile_path(
+        &p_ok,
+        &CompileOptions {
+            stop_after: Stage::Build,
+            optimization: Optimization::O0,
+            backend: NativeBackend::Clang,
+            output: Some(bin_ok.clone()),
+            emit_dir: Some(dir.clone()),
+            async_policy: AsyncDeploymentPolicy {
+                bare_metal: true,
+                no_heap: true,
+                ram_budget_bytes: Some(256 * 1024),
+                ..AsyncDeploymentPolicy::default()
+            },
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(
+        rep_ok.status,
+        ResultCategory::Success,
+        "exact MAX_INLINE_FRAME_DEPTH ({depth16}) must succeed under --no-heap: {:?}",
+        rep_ok.diagnostics
+    );
+    let run_ok = std::process::Command::new(&bin_ok)
+        .output()
+        .expect("run depth16");
+    assert_eq!(run_ok.status.code(), Some(0));
+
+    let src_too_deep = gen_chain(depth16 + 1);
+    assert_rejected_with_policy(
+        &dir,
+        "depth_max_plus_1",
+        &src_too_deep,
+        AsyncDeploymentPolicy {
+            bare_metal: true,
+            no_heap: true,
+            ram_budget_bytes: Some(256 * 1024),
+            ..AsyncDeploymentPolicy::default()
+        },
+        &["E-ASYNC-NO-HEAP", "exceeding maximum inline depth"],
     );
 
     let _ = std::fs::remove_dir_all(&dir);
