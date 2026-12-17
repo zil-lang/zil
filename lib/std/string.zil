@@ -1,50 +1,94 @@
 import std.utf8
-import std.text_edit
+import std.iter
 
 pub enum Error { InvalidUtf8, Range, Capacity, Allocation, Internal, InvalidScalar }
 // The private buffer is always initialized, owned, and valid UTF-8.
 pub struct String { data: Vec<u8> }
 
+// Zero-copy borrowed view of valid UTF-8 text tied to source region `@a`.
+// The private byte slice is guaranteed to be valid UTF-8 at all times.
+pub struct Str<@a> { bytes: [u8]^a }
+
 pub fn empty() -> String { return String { data: Vec.new() } }
 
-pub fn from_utf8(source: [u8]^, byte_limit: i64) -> String!Error {
-    let valid = utf8.locate(source, 0, 0)
-    if valid.error >= 0 { return Error.InvalidUtf8 }
+fn from_trusted_utf8(source: [u8]^, byte_limit: i64) -> String!Error {
     if byte_limit < 0 || source.len() > byte_limit { return Error.Capacity }
     var data: Vec<u8> = Vec.new()
-    if !data.reserve(source.len()) { return Error.Allocation }
-    var at: i64 = 0
-    while at < source.len() {
-        match data.try_push(source[at]) {
-            .ok(_) => {},
-            .err(_) => { return Error.Internal }
+    if source.len() > 0 {
+        if !data.reserve(source.len()) { return Error.Allocation }
+        var at: i64 = 0
+        while at < source.len() {
+            match data.try_push(source[at]) {
+                .ok(_) => {},
+                .err(_) => { return Error.Internal }
+            }
+            at += 1
         }
-        at += 1
     }
     return String { data: data }
 }
 
+pub fn from_utf8(source: [u8]^, byte_limit: i64) -> String!Error {
+    if !utf8.is_valid(source) { return Error.InvalidUtf8 }
+    return from_trusted_utf8(source, byte_limit)
+}
+
 pub fn byte_len(value: String^) -> i64 { return value.data.len() }
-pub fn scalar_len(value: String^) -> i64 { return utf8.locate(value.data.as_slice(), 0, 0).count }
+pub fn scalar_len(value: String^) -> i64 { return utf8.count_scalars_trusted(value.data.as_slice()) }
 pub fn capacity(value: String^) -> i64 { return value.data.capacity() }
 pub fn as_bytes(value: String^) -> [u8]^ { return value.data.as_slice() }
+pub fn as_str<@a>(value: String^a) -> Str<@a> { return Str::<@a> { bytes: value.data.as_slice() } }
 pub fn into_bytes(value: String) -> Vec<u8> { return value.data }
-pub fn clone(value: String^, byte_limit: i64) -> String!Error { return from_utf8(value.data.as_slice(), byte_limit) }
+pub fn clone(value: String^, byte_limit: i64) -> String!Error { return from_trusted_utf8(value.data.as_slice(), byte_limit) }
+
+// Validate UTF-8 once and return a zero-copy borrowed text view.
+pub fn str_from_utf8<@a>(source: [u8]^a) -> Str<@a>!Error {
+    if !utf8.is_valid(source) { return Error.InvalidUtf8 }
+    return Str::<@a> { bytes: source }
+}
+
+pub fn str_as_bytes<@a>(view: Str<@a>) -> [u8]^a { return view.bytes }
+pub fn str_byte_len<@a>(view: Str<@a>) -> i64 { return view.bytes.len() }
+pub fn str_is_empty<@a>(view: Str<@a>) -> bool { return view.bytes.len() == 0 }
+pub fn str_scalar_len<@a>(view: Str<@a>) -> i64 { return utf8.count_scalars_trusted(view.bytes) }
+pub fn str_to_string<@a>(view: Str<@a>, byte_limit: i64) -> String!Error {
+    return from_trusted_utf8(view.bytes, byte_limit)
+}
 
 // begin/end count Unicode scalars, not bytes or grapheme clusters.
 pub fn replace(value: String~, begin: i64, end: i64, insertion: [u8]^, byte_limit: i64) -> void!Error {
-    let result = text_edit.replace_in_place(value.data~, begin, end, insertion, byte_limit)
-    if result.code == 0 { return () }
-    if result.code == 1 || result.code == 2 { return Error.InvalidUtf8 }
-    if result.code == 3 { return Error.Range }
-    if result.code == 4 { return Error.Capacity }
-    if result.code == 5 { return Error.Allocation }
-    return Error.Internal
+    if !utf8.is_valid(insertion) { return Error.InvalidUtf8 }
+    let old_length = value.data.len()
+    let bounds = utf8.locate_trusted(value.data.as_slice(), begin, end)
+    if begin < 0 || end < begin || bounds.first < 0 || bounds.last < 0 { return Error.Range }
+    let kept = old_length - (bounds.last - bounds.first)
+    if insertion.len() > 9223372036854775807 - kept { return Error.Capacity }
+    let length = kept + insertion.len()
+    if byte_limit < 0 || length > byte_limit { return Error.Capacity }
+    if length > old_length {
+        if !value.data.reserve(length) { return Error.Allocation }
+        var at = old_length
+        while at < length { value.data.push(0u8); at += 1 }
+    }
+    let slice = value.data.as_mut_slice()
+    let delta = insertion.len() - (bounds.last - bounds.first)
+    if delta > 0 {
+        var at = old_length
+        while at > bounds.last { at -= 1; slice[at + delta] = slice[at] }
+    } else if delta < 0 {
+        var at = bounds.last
+        while at < old_length { slice[at + delta] = slice[at]; at += 1 }
+    }
+    var pos: i64 = 0
+    while pos < insertion.len() { slice[bounds.first + pos] = insertion[pos]; pos += 1 }
+    if length < old_length { value.data.truncate(length) }
+    return ()
 }
 
 pub fn append(value: String~, insertion: [u8]^, byte_limit: i64) -> void!Error {
-    let end = scalar_len(value)
-    return replace(value, end, end, insertion, byte_limit)
+    if !utf8.is_valid(insertion) { return Error.InvalidUtf8 }
+    if byte_limit < 0 || value.data.len() > byte_limit { return Error.Capacity }
+    return append_bytes_bounded(value.data~, insertion, byte_limit)
 }
 
 pub fn clear(value: String~) { value.data.truncate(0) }
@@ -54,21 +98,16 @@ pub fn scalar_at(value: String^, byte_offset: i64) -> utf8.Scalar { return utf8.
 pub fn scalar_at_index(value: String^, index: i64) -> i32!Error {
     if index < 0 || index == 9223372036854775807 { return Error.Range }
     let view = value.data.as_slice()
-    let bounds = utf8.locate(view, index, index + 1)
-    if bounds.error >= 0 { return Error.Internal }
-    if bounds.first < 0 || bounds.last < 0 { return Error.Range }
-    let decoded = utf8.decode(view, bounds.first)
+    let offset = utf8.byte_offset_of_scalar_trusted(view, index)
+    if offset < 0 || offset >= view.len() { return Error.Range }
+    let decoded = utf8.decode(view, offset)
     if decoded.status != 1 { return Error.Internal }
     return decoded.value
 }
 
 pub fn is_empty(value: String^) -> bool { return byte_len(value) == 0 }
 
-// UTF-8 preserves Unicode scalar order in lexicographic byte order.
-// Return -1, 0, or 1; no normalization or locale collation is performed.
-pub fn compare(left: String^, right: String^) -> i32 {
-    let a = left.data.as_slice()
-    let b = right.data.as_slice()
+fn compare_bytes(a: [u8]^, b: [u8]^) -> i32 {
     var at: i64 = 0
     while at < a.len() && at < b.len() {
         if a[at] < b[at] { return -1 }
@@ -80,30 +119,70 @@ pub fn compare(left: String^, right: String^) -> i32 {
     return 0
 }
 
+// UTF-8 preserves Unicode scalar order in lexicographic byte order.
+// Return -1, 0, or 1; no normalization or locale collation is performed.
+pub fn compare(left: String^, right: String^) -> i32 {
+    return compare_bytes(left.data.as_slice(), right.data.as_slice())
+}
+
+pub fn str_compare<@a, @b>(left: Str<@a>, right: Str<@b>) -> i32 {
+    return compare_bytes(left.bytes, right.bytes)
+}
+
+pub fn str_eq<@a, @b>(left: Str<@a>, right: Str<@b>) -> bool {
+    if left.bytes.len() != right.bytes.len() { return false }
+    var at: i64 = 0
+    while at < left.bytes.len() {
+        if left.bytes[at] != right.bytes[at] { return false }
+        at += 1
+    }
+    return true
+}
+
+fn is_ascii_whitespace(byte: u8) -> bool {
+    return byte == 32u8 || byte == 9u8 || byte == 13u8 || byte == 10u8
+}
+
+fn bytes_match_at(haystack: [u8]^, offset: i64, needle: [u8]^) -> bool {
+    if needle.len() > haystack.len() - offset { return false }
+    var at: i64 = 0
+    while at < needle.len() {
+        if haystack[offset + at] != needle[at] { return false }
+        at += 1
+    }
+    return true
+}
+
+fn find_bytes_from(haystack: [u8]^, start_byte: i64, needle: [u8]^) -> i64 {
+    let nlen = needle.len()
+    if nlen == 0 { return start_byte }
+    if start_byte > haystack.len() || nlen > haystack.len() - start_byte { return -1 }
+    let limit = haystack.len() - nlen
+    let first = needle[0]
+    var at = start_byte
+    while at <= limit {
+        if haystack[at] == first {
+            var part: i64 = 1
+            while part < nlen && haystack[at + part] == needle[part] { part += 1 }
+            if part == nlen { return at }
+        }
+        at += 1
+    }
+    return -1
+}
+
 // Return the scalar index of the first match at or after start, or -1.
 // The needle is fully validated even when the haystack is empty or start is
 // beyond its last possible match. Empty needles match at start, including end.
 pub fn find_from(value: String^, needle: [u8]^, start: i64) -> i64!Error {
-    let checked = utf8.locate(needle, 0, 0)
-    if checked.error >= 0 { return Error.InvalidUtf8 }
+    if !utf8.is_valid(needle) { return Error.InvalidUtf8 }
     let haystack = value.data.as_slice()
-    let bounds = utf8.locate(haystack, start, start)
-    if start < 0 || bounds.first < 0 { return Error.Range }
-    var at = bounds.first
-    var scalar = start
-    while at <= haystack.len() {
-        if needle.len() <= haystack.len() - at {
-            var part: i64 = 0
-            while part < needle.len() && haystack[at + part] == needle[part] { part += 1 }
-            if part == needle.len() { return scalar }
-        }
-        if at == haystack.len() { break }
-        let decoded = utf8.decode(haystack, at)
-        if decoded.status != 1 { return Error.Internal }
-        at = decoded.next
-        scalar += 1
-    }
-    return i64(-1)
+    let start_byte = utf8.byte_offset_of_scalar_trusted(haystack, start)
+    if start < 0 || start_byte < 0 { return Error.Range }
+    let match_byte = find_bytes_from(haystack, start_byte, needle)
+    if match_byte < 0 { return i64(-1) }
+    if match_byte == start_byte { return start }
+    return start + utf8.count_scalars_trusted(haystack[start_byte..match_byte]^)
 }
 
 pub fn find(value: String^, needle: [u8]^) -> i64!Error {
@@ -119,37 +198,24 @@ pub fn reserve(value: String~, capacity: i64, byte_limit: i64) -> void!Error {
 pub fn push_scalar(value: String~, scalar: i32, byte_limit: i64) -> void!Error {
     let width = utf8.encoded_len(scalar)
     if width == 0 { return Error.InvalidScalar }
+    if byte_limit < 0 || value.data.len() > byte_limit { return Error.Capacity }
     var encoded = [0u8, 0u8, 0u8, 0u8]
     if utf8.encode(scalar, encoded[..]~) != width { return Error.Internal }
-    return append(value, encoded[..width]^, byte_limit)
+    return append_bytes_bounded(value.data~, encoded[..width]^, byte_limit)
 }
 
 pub fn truncate(value: String~, scalar_count: i64) -> void!Error {
-    let bounds = utf8.locate(value.data.as_slice(), 0, scalar_count)
-    if scalar_count < 0 || bounds.last < 0 { return Error.Range }
-    if !value.data.truncate(bounds.last) { return Error.Internal }
+    let offset = utf8.byte_offset_of_scalar_trusted(value.data.as_slice(), scalar_count)
+    if scalar_count < 0 || offset < 0 { return Error.Range }
+    if !value.data.truncate(offset) { return Error.Internal }
     return ()
 }
 
 pub fn substring(value: String^, begin: i64, end: i64, byte_limit: i64) -> String!Error {
-    let bounds = utf8.locate(value.data.as_slice(), begin, end)
-    if begin < 0 || end < begin || bounds.first < 0 || bounds.last < 0 { return Error.Range }
     let view = value.data.as_slice()
-    return from_utf8(view[bounds.first..bounds.last]^, byte_limit)
-}
-
-fn is_ascii_whitespace(byte: u8) -> bool {
-    return byte == 32u8 || byte == 9u8 || byte == 13u8 || byte == 10u8
-}
-
-fn bytes_match_at(haystack: [u8]^, offset: i64, needle: [u8]^) -> bool {
-    if needle.len() > haystack.len() - offset { return false }
-    var at: i64 = 0
-    while at < needle.len() {
-        if haystack[offset + at] != needle[at] { return false }
-        at += 1
-    }
-    return true
+    let bounds = utf8.locate_trusted(view, begin, end)
+    if begin < 0 || end < begin || bounds.first < 0 || bounds.last < 0 { return Error.Range }
+    return from_trusted_utf8(view[bounds.first..bounds.last]^, byte_limit)
 }
 
 fn push_part(items: Vec<String>~, item: String) -> void!Error {
@@ -199,52 +265,246 @@ fn append_bytes_bounded(out: Vec<u8>~, slice: [u8]^, byte_limit: i64) -> void!Er
 // Prefix/suffix/substring predicates validate the pattern as UTF-8 even when
 // value is empty or shorter than the pattern.
 pub fn starts_with(value: String^, prefix: [u8]^) -> bool!Error {
-    if utf8.locate(prefix, 0, 0).error >= 0 { return Error.InvalidUtf8 }
+    if !utf8.is_valid(prefix) { return Error.InvalidUtf8 }
     let view = value.data.as_slice()
     return bytes_match_at(view, 0, prefix)
 }
 
 pub fn ends_with(value: String^, suffix: [u8]^) -> bool!Error {
-    if utf8.locate(suffix, 0, 0).error >= 0 { return Error.InvalidUtf8 }
+    if !utf8.is_valid(suffix) { return Error.InvalidUtf8 }
     let view = value.data.as_slice()
     if suffix.len() > view.len() { return false }
     return bytes_match_at(view, view.len() - suffix.len(), suffix)
 }
 
 pub fn contains(value: String^, needle: [u8]^) -> bool!Error {
-    let idx = find(value, needle)!
-    return idx >= 0
+    if !utf8.is_valid(needle) { return Error.InvalidUtf8 }
+    return find_bytes_from(value.data.as_slice(), 0, needle) >= 0
+}
+
+// Borrowed-view predicates and zero-copy slicing / trimming / splitting.
+pub fn str_starts_with<@a, @b>(view: Str<@a>, prefix: Str<@b>) -> bool {
+    return bytes_match_at(view.bytes, 0, prefix.bytes)
+}
+
+pub fn str_ends_with<@a, @b>(view: Str<@a>, suffix: Str<@b>) -> bool {
+    if suffix.bytes.len() > view.bytes.len() { return false }
+    return bytes_match_at(view.bytes, view.bytes.len() - suffix.bytes.len(), suffix.bytes)
+}
+
+pub fn str_find_byte<@a, @b>(view: Str<@a>, needle: Str<@b>) -> i64 {
+    return find_bytes_from(view.bytes, 0, needle.bytes)
+}
+
+pub fn str_contains<@a, @b>(view: Str<@a>, needle: Str<@b>) -> bool {
+    return find_bytes_from(view.bytes, 0, needle.bytes) >= 0
+}
+
+pub fn str_find<@a, @b>(view: Str<@a>, needle: Str<@b>) -> i64 {
+    let match_byte = find_bytes_from(view.bytes, 0, needle.bytes)
+    if match_byte < 0 { return -1 }
+    if match_byte == 0 { return 0 }
+    return utf8.count_scalars_trusted(view.bytes[0..match_byte]^)
+}
+
+pub fn str_trim_start<@a>(view: Str<@a>) -> Str<@a> {
+    var begin: i64 = 0
+    while begin < view.bytes.len() && is_ascii_whitespace(view.bytes[begin]) { begin += 1 }
+    return Str::<@a> { bytes: view.bytes[begin..view.bytes.len()]^ }
+}
+
+pub fn str_trim_end<@a>(view: Str<@a>) -> Str<@a> {
+    var end = view.bytes.len()
+    while end > 0 && is_ascii_whitespace(view.bytes[end - 1]) { end -= 1 }
+    return Str::<@a> { bytes: view.bytes[0..end]^ }
+}
+
+pub fn str_trim<@a>(view: Str<@a>) -> Str<@a> {
+    var begin: i64 = 0
+    while begin < view.bytes.len() && is_ascii_whitespace(view.bytes[begin]) { begin += 1 }
+    var end = view.bytes.len()
+    while end > begin && is_ascii_whitespace(view.bytes[end - 1]) { end -= 1 }
+    return Str::<@a> { bytes: view.bytes[begin..end]^ }
+}
+
+pub fn str_strip_prefix<@a, @b>(view: Str<@a>, prefix: Str<@b>) -> Option<Str<@a>> {
+    if !bytes_match_at(view.bytes, 0, prefix.bytes) {
+        return Option::<Str<@a>>.None()
+    }
+    return Option::<Str<@a>>.Some(Str::<@a> { bytes: view.bytes[prefix.bytes.len()..view.bytes.len()]^ })
+}
+
+pub fn str_strip_suffix<@a, @b>(view: Str<@a>, suffix: Str<@b>) -> Option<Str<@a>> {
+    if suffix.bytes.len() > view.bytes.len() {
+        return Option::<Str<@a>>.None()
+    }
+    let split = view.bytes.len() - suffix.bytes.len()
+    if !bytes_match_at(view.bytes, split, suffix.bytes) {
+        return Option::<Str<@a>>.None()
+    }
+    return Option::<Str<@a>>.Some(Str::<@a> { bytes: view.bytes[0..split]^ })
+}
+
+pub fn str_split_once<@a, @b>(view: Str<@a>, sep: Str<@b>) -> Option<(Str<@a>, Str<@a>)> {
+    let at = find_bytes_from(view.bytes, 0, sep.bytes)
+    if at < 0 {
+        return Option::<(Str<@a>, Str<@a>)>.None()
+    }
+    let left = Str::<@a> { bytes: view.bytes[0..at]^ }
+    let right = Str::<@a> { bytes: view.bytes[at + sep.bytes.len()..view.bytes.len()]^ }
+    return Option::<(Str<@a>, Str<@a>)>.Some((left, right))
+}
+
+pub fn str_slice_bytes<@a>(view: Str<@a>, begin: i64, end: i64) -> Str<@a>!Error {
+    if begin < 0 || end < begin || end > view.bytes.len() { return Error.Range }
+    if !utf8.is_char_boundary(view.bytes, begin) || !utf8.is_char_boundary(view.bytes, end) {
+        return Error.Range
+    }
+    return Str::<@a> { bytes: view.bytes[begin..end]^ }
+}
+
+pub fn str_substring<@a>(view: Str<@a>, begin: i64, end: i64) -> Str<@a>!Error {
+    let bounds = utf8.locate_trusted(view.bytes, begin, end)
+    if begin < 0 || end < begin || bounds.first < 0 || bounds.last < 0 { return Error.Range }
+    return Str::<@a> { bytes: view.bytes[bounds.first..bounds.last]^ }
+}
+
+// Zero-allocation lazy line iterator yielding borrowed `Str<@a>` views.
+pub struct Lines<@a> { bytes: [u8]^a; pos: i64 }
+
+pub fn str_lines<@a>(view: Str<@a>) -> Lines<@a> {
+    return Lines::<@a> { bytes: view.bytes, pos: 0 }
+}
+
+pub fn lines_iter<@a>(value: String^a) -> Lines<@a> {
+    return Lines::<@a> { bytes: value.data.as_slice(), pos: 0 }
+}
+
+impl<@a> iter.Iterator for Lines<@a> {
+    type Item = Str<@a>;
+    fn next(self: Self~) -> Option<Str<@a>> {
+        if self.pos >= self.bytes.len() {
+            return Option::<Str<@a>>.None()
+        }
+        let start = self.pos
+        var at = start
+        while at < self.bytes.len() && self.bytes[at] != 10u8 { at += 1 }
+        var line_end = at
+        if at < self.bytes.len() && line_end > start && self.bytes[line_end - 1] == 13u8 {
+            line_end -= 1
+        }
+        if at < self.bytes.len() {
+            self.pos = at + 1
+        } else {
+            self.pos = self.bytes.len()
+        }
+        return Option::<Str<@a>>.Some(Str::<@a> { bytes: self.bytes[start..line_end]^ })
+    }
+}
+
+// Zero-allocation lazy split iterator yielding borrowed `Str<@a>` views.
+pub struct Split<@a, @p> {
+    bytes: [u8]^a;
+    sep: [u8]^p;
+    pos: i64;
+    done: bool;
+    empty_stage: i32;
+}
+
+pub fn str_split<@a, @p>(view: Str<@a>, sep: Str<@p>) -> Split<@a, @p> {
+    return Split::<@a, @p> { bytes: view.bytes, sep: sep.bytes, pos: 0, done: false, empty_stage: 0 }
+}
+
+pub fn str_split_bytes<@a, @p>(view: Str<@a>, sep: [u8]^p) -> Split<@a, @p>!Error {
+    if !utf8.is_valid(sep) { return Error.InvalidUtf8 }
+    return Split::<@a, @p> { bytes: view.bytes, sep: sep, pos: 0, done: false, empty_stage: 0 }
+}
+
+pub fn split_iter<@a, @p>(value: String^a, sep: Str<@p>) -> Split<@a, @p> {
+    return Split::<@a, @p> { bytes: value.data.as_slice(), sep: sep.bytes, pos: 0, done: false, empty_stage: 0 }
+}
+
+impl<@a, @p> iter.Iterator for Split<@a, @p> {
+    type Item = Str<@a>;
+    fn next(self: Self~) -> Option<Str<@a>> {
+        if self.done {
+            return Option::<Str<@a>>.None()
+        }
+        if self.sep.len() == 0 {
+            if self.empty_stage == 0 {
+                self.empty_stage = 1
+                return Option::<Str<@a>>.Some(Str::<@a> { bytes: self.bytes[0..0]^ })
+            }
+            if self.pos < self.bytes.len() {
+                let start = self.pos
+                let next_pos = utf8.next_trusted(self.bytes, start)
+                self.pos = next_pos
+                return Option::<Str<@a>>.Some(Str::<@a> { bytes: self.bytes[start..next_pos]^ })
+            }
+            self.done = true
+            return Option::<Str<@a>>.Some(Str::<@a> { bytes: self.bytes[self.pos..self.pos]^ })
+        }
+        let found = find_bytes_from(self.bytes, self.pos, self.sep)
+        if found >= 0 {
+            let start = self.pos
+            self.pos = found + self.sep.len()
+            return Option::<Str<@a>>.Some(Str::<@a> { bytes: self.bytes[start..found]^ })
+        }
+        let start = self.pos
+        self.pos = self.bytes.len()
+        self.done = true
+        return Option::<Str<@a>>.Some(Str::<@a> { bytes: self.bytes[start..self.bytes.len()]^ })
+    }
+}
+
+// Zero-allocation Unicode scalar iterator over borrowed UTF-8 text.
+pub struct Scalars<@a> { bytes: [u8]^a; pos: i64 }
+
+pub fn str_scalars<@a>(view: Str<@a>) -> Scalars<@a> {
+    return Scalars::<@a> { bytes: view.bytes, pos: 0 }
+}
+
+pub fn scalars<@a>(value: String^a) -> Scalars<@a> {
+    return Scalars::<@a> { bytes: value.data.as_slice(), pos: 0 }
+}
+
+impl<@a> iter.Iterator for Scalars<@a> {
+    type Item = i32;
+    fn next(self: Self~) -> Option<i32> {
+        if self.pos >= self.bytes.len() {
+            return Option::<i32>.None()
+        }
+        let decoded = utf8.decode(self.bytes, self.pos)
+        if decoded.status != 1 {
+            self.pos = self.bytes.len()
+            return Option::<i32>.None()
+        }
+        self.pos = decoded.next
+        return Option::<i32>.Some(decoded.value)
+    }
 }
 
 // Trims leading/trailing ASCII whitespace (' ', '\t', '\r', '\n').
 pub fn trim_start(value: String^, byte_limit: i64) -> String!Error {
-    let view = value.data.as_slice()
-    var begin: i64 = 0
-    while begin < view.len() && is_ascii_whitespace(view[begin]) { begin += 1 }
-    return from_utf8(view[begin..view.len()]^, byte_limit)
+    let trimmed = str_trim_start(as_str(value))
+    return from_trusted_utf8(trimmed.bytes, byte_limit)
 }
 
 pub fn trim_end(value: String^, byte_limit: i64) -> String!Error {
-    let view = value.data.as_slice()
-    var end = view.len()
-    while end > 0 && is_ascii_whitespace(view[end - 1]) { end -= 1 }
-    return from_utf8(view[0..end]^, byte_limit)
+    let trimmed = str_trim_end(as_str(value))
+    return from_trusted_utf8(trimmed.bytes, byte_limit)
 }
 
 pub fn trim(value: String^, byte_limit: i64) -> String!Error {
-    let view = value.data.as_slice()
-    var begin: i64 = 0
-    while begin < view.len() && is_ascii_whitespace(view[begin]) { begin += 1 }
-    var end = view.len()
-    while end > begin && is_ascii_whitespace(view[end - 1]) { end -= 1 }
-    return from_utf8(view[begin..end]^, byte_limit)
+    let trimmed = str_trim(as_str(value))
+    return from_trusted_utf8(trimmed.bytes, byte_limit)
 }
 
 // Splits value on non-overlapping occurrences of UTF-8 separator sep.
 // An empty separator splits around every Unicode scalar (including leading and
 // trailing empty parts). byte_limit bounds the total emitted payload bytes.
 pub fn split(value: String^, sep: [u8]^, byte_limit: i64) -> Vec<String>!Error {
-    if utf8.locate(sep, 0, 0).error >= 0 { return Error.InvalidUtf8 }
+    if !utf8.is_valid(sep) { return Error.InvalidUtf8 }
     if byte_limit < 0 { return Error.Capacity }
     var out: Vec<String> = Vec.new()
     let view = value.data.as_slice()
@@ -253,30 +513,28 @@ pub fn split(value: String^, sep: [u8]^, byte_limit: i64) -> Vec<String>!Error {
         push_part(out~, empty())!
         var at: i64 = 0
         while at < view.len() {
-            let decoded = utf8.decode(view, at)
-            if decoded.status != 1 { return Error.Internal }
-            let part = from_utf8(view[at..decoded.next]^, remaining)!
-            remaining -= decoded.next - at
+            let next_pos = utf8.next_trusted(view, at)
+            let part = from_trusted_utf8(view[at..next_pos]^, remaining)!
+            remaining -= next_pos - at
             push_part(out~, part)!
-            at = decoded.next
+            at = next_pos
         }
         push_part(out~, empty())!
         return out
     }
     var seg_start: i64 = 0
-    var at: i64 = 0
-    while at <= view.len() - sep.len() {
-        if bytes_match_at(view, at, sep) {
-            let part = from_utf8(view[seg_start..at]^, remaining)!
-            remaining -= at - seg_start
+    while true {
+        let found = find_bytes_from(view, seg_start, sep)
+        if found >= 0 {
+            let part = from_trusted_utf8(view[seg_start..found]^, remaining)!
+            remaining -= found - seg_start
             push_part(out~, part)!
-            at += sep.len()
-            seg_start = at
+            seg_start = found + sep.len()
         } else {
-            at += 1
+            break
         }
     }
-    let tail = from_utf8(view[seg_start..view.len()]^, remaining)!
+    let tail = from_trusted_utf8(view[seg_start..view.len()]^, remaining)!
     push_part(out~, tail)!
     return out
 }
@@ -286,24 +544,11 @@ pub fn split(value: String^, sep: [u8]^, byte_limit: i64) -> Vec<String>!Error {
 pub fn lines(value: String^, byte_limit: i64) -> Vec<String>!Error {
     if byte_limit < 0 { return Error.Capacity }
     var out: Vec<String> = Vec.new()
-    let view = value.data.as_slice()
     var remaining = byte_limit
-    var start: i64 = 0
-    while start < view.len() {
-        var at = start
-        while at < view.len() && view[at] != 10u8 { at += 1 }
-        var line_end = at
-        if at < view.len() && line_end > start && view[line_end - 1] == 13u8 {
-            line_end -= 1
-        }
-        let part = from_utf8(view[start..line_end]^, remaining)!
-        remaining -= line_end - start
+    for line in lines_iter(value) {
+        let part = from_trusted_utf8(line.bytes, remaining)!
+        remaining -= line.bytes.len()
         push_part(out~, part)!
-        if at < view.len() {
-            start = at + 1
-        } else {
-            start = view.len()
-        }
     }
     return out
 }
@@ -311,8 +556,8 @@ pub fn lines(value: String^, byte_limit: i64) -> Vec<String>!Error {
 // Replaces all non-overlapping occurrences of UTF-8 pattern `from` with `to`.
 // An empty `from` inserts `to` before each Unicode scalar and at the end.
 pub fn replace_all(value: String^, from: [u8]^, to: [u8]^, byte_limit: i64) -> String!Error {
-    if utf8.locate(from, 0, 0).error >= 0 { return Error.InvalidUtf8 }
-    if utf8.locate(to, 0, 0).error >= 0 { return Error.InvalidUtf8 }
+    if !utf8.is_valid(from) { return Error.InvalidUtf8 }
+    if !utf8.is_valid(to) { return Error.InvalidUtf8 }
     if byte_limit < 0 { return Error.Capacity }
     let view = value.data.as_slice()
     var out: Vec<u8> = Vec.new()
@@ -320,26 +565,24 @@ pub fn replace_all(value: String^, from: [u8]^, to: [u8]^, byte_limit: i64) -> S
         append_bytes_bounded(out~, to, byte_limit)!
         var at: i64 = 0
         while at < view.len() {
-            let decoded = utf8.decode(view, at)
-            if decoded.status != 1 { return Error.Internal }
-            append_bytes_bounded(out~, view[at..decoded.next]^, byte_limit)!
+            let next_pos = utf8.next_trusted(view, at)
+            append_bytes_bounded(out~, view[at..next_pos]^, byte_limit)!
             append_bytes_bounded(out~, to, byte_limit)!
-            at = decoded.next
+            at = next_pos
         }
         return String { data: out }
     }
     var seg_start: i64 = 0
-    var at: i64 = 0
-    while at <= view.len() - from.len() {
-        if bytes_match_at(view, at, from) {
-            if at > seg_start {
-                append_bytes_bounded(out~, view[seg_start..at]^, byte_limit)!
+    while true {
+        let found = find_bytes_from(view, seg_start, from)
+        if found >= 0 {
+            if found > seg_start {
+                append_bytes_bounded(out~, view[seg_start..found]^, byte_limit)!
             }
             append_bytes_bounded(out~, to, byte_limit)!
-            at += from.len()
-            seg_start = at
+            seg_start = found + from.len()
         } else {
-            at += 1
+            break
         }
     }
     if seg_start < view.len() {

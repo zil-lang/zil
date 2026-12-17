@@ -8,9 +8,9 @@
 
 - 跨平台 / Linux POSIX 标准库模块：**28** 个（`lib/std/*.zil`）
 - Windows 平台适配模块：**7** 个（`lib/std/windows/*.zil`）
-- 公开类型（`struct` / `package` / `resource` / `enum`）：**88** 个
+- 公开类型（`struct` / `package` / `resource` / `enum`）：**92** 个
 - 公开 Trait：**5** 个
-- 公开函数与方法：**391** 个
+- 公开函数与方法：**428** 个
 
 ## 模块索引
 
@@ -18,8 +18,8 @@
 
 | 分类 | 模块 | 类型 | Trait | 函数/方法 | 职责说明 |
 | --- | --- | ---: | ---: | ---: | --- |
-| 文本与数值 | [`std.utf8`](#std-utf8) | 2 | 0 | 4 | UTF-8 验证、标量定位与编码工具 |
-| 文本与数值 | [`std.string`](#std-string) | 2 | 0 | 30 | UTF-8 拥有字符串（`String`）、查找、分割与替换 |
+| 文本与数值 | [`std.utf8`](#std-utf8) | 2 | 0 | 10 | UTF-8 验证、标量定位与编码工具 |
+| 文本与数值 | [`std.string`](#std-string) | 6 | 0 | 59 | UTF-8 拥有字符串（`String`）、查找、分割与替换 |
 | 文本与数值 | [`std.int`](#std-int) | 2 | 0 | 20 | 十种整数的十进制解析与格式化 |
 | 文本与数值 | [`std.float`](#std-float) | 2 | 0 | 4 | IEEE 754 `f32`/`f64` 文本解析与格式化 |
 | 文本与数值 | [`std.text_edit`](#std-text_edit) | 2 | 0 | 3 | 纯文本缓冲与编辑操作原语 |
@@ -28,7 +28,7 @@
 | 集合、存储与图 | [`std.pod_hash_set`](#std-pod_hash_set) | 1 | 0 | 10 | 可增长 POD 哈希集合 |
 | 集合、存储与图 | [`std.i64_hash_map`](#std-i64_hash_map) | 3 | 0 | 6 | `i64` 键专用哈希表 |
 | 集合、存储与图 | [`std.i64_hash_set`](#std-i64_hash_set) | 1 | 0 | 6 | `i64` 键专用哈希集合 |
-| 集合、存储与图 | [`std.string_map`](#std-string_map) | 4 | 0 | 7 | 字符串键哈希映射 |
+| 集合、存储与图 | [`std.string_map`](#std-string_map) | 4 | 0 | 9 | 字符串键哈希映射 |
 | 集合、存储与图 | [`std.owning_entries`](#std-owning_entries) | 2 | 0 | 6 | 拥有型容器的条目抽象与转移载体 |
 | 集合、存储与图 | [`std.owning_map`](#std-owning_map) | 1 | 1 | 9 | 拥有型有序/基础映射 |
 | 集合、存储与图 | [`std.owning_hash_map`](#std-owning_hash_map) | 2 | 1 | 11 | 拥有型键值哈希表（支持 OOM 返还所有权） |
@@ -77,6 +77,12 @@ UTF-8 验证、标量定位与编码工具。源码：[`lib/std/utf8.zil`](../..
 - [`L48`](../../lib/std/utf8.zil#L48) `pub fn decode(bytes:[u8]^, at:i64)->Scalar`
 - [`L64`](../../lib/std/utf8.zil#L64) `pub fn encoded_len(value:i32)->i64`
 - [`L74`](../../lib/std/utf8.zil#L74) `pub fn encode(value:i32, output:[u8]~)->i64`
+- [`L96`](../../lib/std/utf8.zil#L96) `pub fn is_valid(bytes:[u8]^)->bool`
+- [`L108`](../../lib/std/utf8.zil#L108) `pub fn count_scalars_trusted(bytes:[u8]^)->i64`
+- [`L119`](../../lib/std/utf8.zil#L119) `pub fn is_char_boundary(bytes:[u8]^, offset:i64)->bool`
+- [`L126`](../../lib/std/utf8.zil#L126) `pub fn next_trusted(bytes:[u8]^, at:i64)->i64`
+- [`L137`](../../lib/std/utf8.zil#L137) `pub fn byte_offset_of_scalar_trusted(bytes:[u8]^, target:i64)->i64`
+- [`L152`](../../lib/std/utf8.zil#L152) `pub fn locate_trusted(bytes:[u8]^, begin:i64, end:i64)->Bounds`
 
 <a id="std-string"></a>
 ### `std.string`
@@ -87,39 +93,78 @@ UTF-8 拥有字符串（`String`）、查找、分割与替换。源码：[`lib/
 
 - [`L4`](../../lib/std/string.zil#L4) `pub enum Error { InvalidUtf8, Range, Capacity, Allocation, Internal, InvalidScalar }`
 - [`L6`](../../lib/std/string.zil#L6) `pub struct String { data: Vec<u8> }`
+- [`L10`](../../lib/std/string.zil#L10) `pub struct Str<@a> { bytes: [u8]^a }`
+- [`L373`](../../lib/std/string.zil#L373) `pub struct Lines<@a> { bytes: [u8]^a; pos: i64 }`
+- [`L406`](../../lib/std/string.zil#L406) `pub struct Split<@a, @p> { bytes: [u8]^a; sep: [u8]^p; pos: i64; done: bool; empty_stage: i32; }`
+- [`L461`](../../lib/std/string.zil#L461) `pub struct Scalars<@a> { bytes: [u8]^a; pos: i64 }`
 
 **公开函数**
 
-- [`L8`](../../lib/std/string.zil#L8) `pub fn empty() -> String`
-- [`L10`](../../lib/std/string.zil#L10) `pub fn from_utf8(source: [u8]^, byte_limit: i64) -> String!Error`
-- [`L27`](../../lib/std/string.zil#L27) `pub fn byte_len(value: String^) -> i64`
-- [`L28`](../../lib/std/string.zil#L28) `pub fn scalar_len(value: String^) -> i64`
-- [`L29`](../../lib/std/string.zil#L29) `pub fn capacity(value: String^) -> i64`
-- [`L30`](../../lib/std/string.zil#L30) `pub fn as_bytes(value: String^) -> [u8]^`
-- [`L31`](../../lib/std/string.zil#L31) `pub fn into_bytes(value: String) -> Vec<u8>`
-- [`L32`](../../lib/std/string.zil#L32) `pub fn clone(value: String^, byte_limit: i64) -> String!Error`
-- [`L35`](../../lib/std/string.zil#L35) `pub fn replace(value: String~, begin: i64, end: i64, insertion: [u8]^, byte_limit: i64) -> void!Error`
-- [`L45`](../../lib/std/string.zil#L45) `pub fn append(value: String~, insertion: [u8]^, byte_limit: i64) -> void!Error`
-- [`L50`](../../lib/std/string.zil#L50) `pub fn clear(value: String~)`
-- [`L51`](../../lib/std/string.zil#L51) `pub fn scalar_at(value: String^, byte_offset: i64) -> utf8.Scalar`
-- [`L54`](../../lib/std/string.zil#L54) `pub fn scalar_at_index(value: String^, index: i64) -> i32!Error`
-- [`L65`](../../lib/std/string.zil#L65) `pub fn is_empty(value: String^) -> bool`
-- [`L69`](../../lib/std/string.zil#L69) `pub fn compare(left: String^, right: String^) -> i32`
-- [`L86`](../../lib/std/string.zil#L86) `pub fn find_from(value: String^, needle: [u8]^, start: i64) -> i64!Error`
-- [`L109`](../../lib/std/string.zil#L109) `pub fn find(value: String^, needle: [u8]^) -> i64!Error`
-- [`L113`](../../lib/std/string.zil#L113) `pub fn reserve(value: String~, capacity: i64, byte_limit: i64) -> void!Error`
-- [`L119`](../../lib/std/string.zil#L119) `pub fn push_scalar(value: String~, scalar: i32, byte_limit: i64) -> void!Error`
-- [`L127`](../../lib/std/string.zil#L127) `pub fn truncate(value: String~, scalar_count: i64) -> void!Error`
-- [`L134`](../../lib/std/string.zil#L134) `pub fn substring(value: String^, begin: i64, end: i64, byte_limit: i64) -> String!Error`
-- [`L201`](../../lib/std/string.zil#L201) `pub fn starts_with(value: String^, prefix: [u8]^) -> bool!Error`
-- [`L207`](../../lib/std/string.zil#L207) `pub fn ends_with(value: String^, suffix: [u8]^) -> bool!Error`
-- [`L214`](../../lib/std/string.zil#L214) `pub fn contains(value: String^, needle: [u8]^) -> bool!Error`
-- [`L220`](../../lib/std/string.zil#L220) `pub fn trim_start(value: String^, byte_limit: i64) -> String!Error`
-- [`L227`](../../lib/std/string.zil#L227) `pub fn trim_end(value: String^, byte_limit: i64) -> String!Error`
-- [`L234`](../../lib/std/string.zil#L234) `pub fn trim(value: String^, byte_limit: i64) -> String!Error`
-- [`L246`](../../lib/std/string.zil#L246) `pub fn split(value: String^, sep: [u8]^, byte_limit: i64) -> Vec<String>!Error`
-- [`L286`](../../lib/std/string.zil#L286) `pub fn lines(value: String^, byte_limit: i64) -> Vec<String>!Error`
-- [`L313`](../../lib/std/string.zil#L313) `pub fn replace_all(value: String^, from: [u8]^, to: [u8]^, byte_limit: i64) -> String!Error`
+- [`L12`](../../lib/std/string.zil#L12) `pub fn empty() -> String`
+- [`L31`](../../lib/std/string.zil#L31) `pub fn from_utf8(source: [u8]^, byte_limit: i64) -> String!Error`
+- [`L36`](../../lib/std/string.zil#L36) `pub fn byte_len(value: String^) -> i64`
+- [`L37`](../../lib/std/string.zil#L37) `pub fn scalar_len(value: String^) -> i64`
+- [`L38`](../../lib/std/string.zil#L38) `pub fn capacity(value: String^) -> i64`
+- [`L39`](../../lib/std/string.zil#L39) `pub fn as_bytes(value: String^) -> [u8]^`
+- [`L40`](../../lib/std/string.zil#L40) `pub fn as_str<@a>(value: String^a) -> Str<@a>`
+- [`L41`](../../lib/std/string.zil#L41) `pub fn into_bytes(value: String) -> Vec<u8>`
+- [`L42`](../../lib/std/string.zil#L42) `pub fn clone(value: String^, byte_limit: i64) -> String!Error`
+- [`L45`](../../lib/std/string.zil#L45) `pub fn str_from_utf8<@a>(source: [u8]^a) -> Str<@a>!Error`
+- [`L50`](../../lib/std/string.zil#L50) `pub fn str_as_bytes<@a>(view: Str<@a>) -> [u8]^a`
+- [`L51`](../../lib/std/string.zil#L51) `pub fn str_byte_len<@a>(view: Str<@a>) -> i64`
+- [`L52`](../../lib/std/string.zil#L52) `pub fn str_is_empty<@a>(view: Str<@a>) -> bool`
+- [`L53`](../../lib/std/string.zil#L53) `pub fn str_scalar_len<@a>(view: Str<@a>) -> i64`
+- [`L54`](../../lib/std/string.zil#L54) `pub fn str_to_string<@a>(view: Str<@a>, byte_limit: i64) -> String!Error`
+- [`L59`](../../lib/std/string.zil#L59) `pub fn replace(value: String~, begin: i64, end: i64, insertion: [u8]^, byte_limit: i64) -> void!Error`
+- [`L88`](../../lib/std/string.zil#L88) `pub fn append(value: String~, insertion: [u8]^, byte_limit: i64) -> void!Error`
+- [`L94`](../../lib/std/string.zil#L94) `pub fn clear(value: String~)`
+- [`L95`](../../lib/std/string.zil#L95) `pub fn scalar_at(value: String^, byte_offset: i64) -> utf8.Scalar`
+- [`L98`](../../lib/std/string.zil#L98) `pub fn scalar_at_index(value: String^, index: i64) -> i32!Error`
+- [`L108`](../../lib/std/string.zil#L108) `pub fn is_empty(value: String^) -> bool`
+- [`L124`](../../lib/std/string.zil#L124) `pub fn compare(left: String^, right: String^) -> i32`
+- [`L128`](../../lib/std/string.zil#L128) `pub fn str_compare<@a, @b>(left: Str<@a>, right: Str<@b>) -> i32`
+- [`L132`](../../lib/std/string.zil#L132) `pub fn str_eq<@a, @b>(left: Str<@a>, right: Str<@b>) -> bool`
+- [`L177`](../../lib/std/string.zil#L177) `pub fn find_from(value: String^, needle: [u8]^, start: i64) -> i64!Error`
+- [`L188`](../../lib/std/string.zil#L188) `pub fn find(value: String^, needle: [u8]^) -> i64!Error`
+- [`L192`](../../lib/std/string.zil#L192) `pub fn reserve(value: String~, capacity: i64, byte_limit: i64) -> void!Error`
+- [`L198`](../../lib/std/string.zil#L198) `pub fn push_scalar(value: String~, scalar: i32, byte_limit: i64) -> void!Error`
+- [`L207`](../../lib/std/string.zil#L207) `pub fn truncate(value: String~, scalar_count: i64) -> void!Error`
+- [`L214`](../../lib/std/string.zil#L214) `pub fn substring(value: String^, begin: i64, end: i64, byte_limit: i64) -> String!Error`
+- [`L267`](../../lib/std/string.zil#L267) `pub fn starts_with(value: String^, prefix: [u8]^) -> bool!Error`
+- [`L273`](../../lib/std/string.zil#L273) `pub fn ends_with(value: String^, suffix: [u8]^) -> bool!Error`
+- [`L280`](../../lib/std/string.zil#L280) `pub fn contains(value: String^, needle: [u8]^) -> bool!Error`
+- [`L286`](../../lib/std/string.zil#L286) `pub fn str_starts_with<@a, @b>(view: Str<@a>, prefix: Str<@b>) -> bool`
+- [`L290`](../../lib/std/string.zil#L290) `pub fn str_ends_with<@a, @b>(view: Str<@a>, suffix: Str<@b>) -> bool`
+- [`L295`](../../lib/std/string.zil#L295) `pub fn str_find_byte<@a, @b>(view: Str<@a>, needle: Str<@b>) -> i64`
+- [`L299`](../../lib/std/string.zil#L299) `pub fn str_contains<@a, @b>(view: Str<@a>, needle: Str<@b>) -> bool`
+- [`L303`](../../lib/std/string.zil#L303) `pub fn str_find<@a, @b>(view: Str<@a>, needle: Str<@b>) -> i64`
+- [`L310`](../../lib/std/string.zil#L310) `pub fn str_trim_start<@a>(view: Str<@a>) -> Str<@a>`
+- [`L316`](../../lib/std/string.zil#L316) `pub fn str_trim_end<@a>(view: Str<@a>) -> Str<@a>`
+- [`L322`](../../lib/std/string.zil#L322) `pub fn str_trim<@a>(view: Str<@a>) -> Str<@a>`
+- [`L330`](../../lib/std/string.zil#L330) `pub fn str_strip_prefix<@a, @b>(view: Str<@a>, prefix: Str<@b>) -> Option<Str<@a>>`
+- [`L337`](../../lib/std/string.zil#L337) `pub fn str_strip_suffix<@a, @b>(view: Str<@a>, suffix: Str<@b>) -> Option<Str<@a>>`
+- [`L348`](../../lib/std/string.zil#L348) `pub fn str_split_once<@a, @b>(view: Str<@a>, sep: Str<@b>) -> Option<(Str<@a>, Str<@a>)>`
+- [`L358`](../../lib/std/string.zil#L358) `pub fn str_slice_bytes<@a>(view: Str<@a>, begin: i64, end: i64) -> Str<@a>!Error`
+- [`L366`](../../lib/std/string.zil#L366) `pub fn str_substring<@a>(view: Str<@a>, begin: i64, end: i64) -> Str<@a>!Error`
+- [`L375`](../../lib/std/string.zil#L375) `pub fn str_lines<@a>(view: Str<@a>) -> Lines<@a>`
+- [`L379`](../../lib/std/string.zil#L379) `pub fn lines_iter<@a>(value: String^a) -> Lines<@a>`
+- [`L414`](../../lib/std/string.zil#L414) `pub fn str_split<@a, @p>(view: Str<@a>, sep: Str<@p>) -> Split<@a, @p>`
+- [`L418`](../../lib/std/string.zil#L418) `pub fn str_split_bytes<@a, @p>(view: Str<@a>, sep: [u8]^p) -> Split<@a, @p>!Error`
+- [`L423`](../../lib/std/string.zil#L423) `pub fn split_iter<@a, @p>(value: String^a, sep: Str<@p>) -> Split<@a, @p>`
+- [`L463`](../../lib/std/string.zil#L463) `pub fn str_scalars<@a>(view: Str<@a>) -> Scalars<@a>`
+- [`L467`](../../lib/std/string.zil#L467) `pub fn scalars<@a>(value: String^a) -> Scalars<@a>`
+- [`L488`](../../lib/std/string.zil#L488) `pub fn trim_start(value: String^, byte_limit: i64) -> String!Error`
+- [`L493`](../../lib/std/string.zil#L493) `pub fn trim_end(value: String^, byte_limit: i64) -> String!Error`
+- [`L498`](../../lib/std/string.zil#L498) `pub fn trim(value: String^, byte_limit: i64) -> String!Error`
+- [`L506`](../../lib/std/string.zil#L506) `pub fn split(value: String^, sep: [u8]^, byte_limit: i64) -> Vec<String>!Error`
+- [`L544`](../../lib/std/string.zil#L544) `pub fn lines(value: String^, byte_limit: i64) -> Vec<String>!Error`
+- [`L558`](../../lib/std/string.zil#L558) `pub fn replace_all(value: String^, from: [u8]^, to: [u8]^, byte_limit: i64) -> String!Error`
+
+**Trait 实现**
+
+- [`L383`](../../lib/std/string.zil#L383) `impl<@a> iter.Iterator for Lines<@a>`
+- [`L427`](../../lib/std/string.zil#L427) `impl<@a, @p> iter.Iterator for Split<@a, @p>`
+- [`L471`](../../lib/std/string.zil#L471) `impl<@a> iter.Iterator for Scalars<@a>`
 
 <a id="std-int"></a>
 ### `std.int`
@@ -320,13 +365,15 @@ IEEE 754 `f32`/`f64` 文本解析与格式化。源码：[`lib/std/float.zil`](.
 
 **公开函数**
 
-- [`L54`](../../lib/std/string_map.zil#L54) `pub fn new() -> StringMap`
-- [`L55`](../../lib/std/string_map.zil#L55) `pub fn len(map: StringMap^) -> i64`
-- [`L57`](../../lib/std/string_map.zil#L57) `pub fn get(map: StringMap^, key: string.String^) -> Option<i64>`
-- [`L66`](../../lib/std/string_map.zil#L66) `pub fn key_clone_at(map: StringMap^, index: i64, byte_limit: i64) -> string.String!string.Error`
-- [`L72`](../../lib/std/string_map.zil#L72) `pub fn value_at(map: StringMap^, index: i64) -> Option<i64>`
-- [`L79`](../../lib/std/string_map.zil#L79) `pub fn insert(map: StringMap~, key: string.String, value: i64) -> Put!InsertError`
-- [`L112`](../../lib/std/string_map.zil#L112) `pub fn remove(map: StringMap~, key: string.String^) -> Option<i64>!Failure`
+- [`L57`](../../lib/std/string_map.zil#L57) `pub fn new() -> StringMap`
+- [`L58`](../../lib/std/string_map.zil#L58) `pub fn len(map: StringMap^) -> i64`
+- [`L60`](../../lib/std/string_map.zil#L60) `pub fn get(map: StringMap^, key: string.String^) -> Option<i64>`
+- [`L66`](../../lib/std/string_map.zil#L66) `pub fn get_str<@a>(map: StringMap^, key: string.Str<@a>) -> Option<i64>`
+- [`L72`](../../lib/std/string_map.zil#L72) `pub fn key_at<@a>(map: StringMap^a, index: i64) -> Option<string.Str<@a>>`
+- [`L81`](../../lib/std/string_map.zil#L81) `pub fn key_clone_at(map: StringMap^, index: i64, byte_limit: i64) -> string.String!string.Error`
+- [`L87`](../../lib/std/string_map.zil#L87) `pub fn value_at(map: StringMap^, index: i64) -> Option<i64>`
+- [`L94`](../../lib/std/string_map.zil#L94) `pub fn insert(map: StringMap~, key: string.String, value: i64) -> Put!InsertError`
+- [`L127`](../../lib/std/string_map.zil#L127) `pub fn remove(map: StringMap~, key: string.String^) -> Option<i64>!Failure`
 
 <a id="std-owning_entries"></a>
 ### `std.owning_entries`
