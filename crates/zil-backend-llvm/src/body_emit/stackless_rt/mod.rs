@@ -27,6 +27,9 @@ mod task;
 mod timer;
 mod waker;
 
+#[cfg(test)]
+mod lifecycle_model;
+
 /// Emits cross-CGU `declare` prototypes for the stackless async runtime helpers.
 pub(super) fn emit_stackless_async_runtime_decls(
     out: &mut String,

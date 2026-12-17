@@ -151,10 +151,7 @@ bind_gslot:\n\
     let res_drop_ir = if no_heap.is_some() {
         "entry:\n\
   %is_null = icmp eq ptr %res, null\n\
-  br i1 %is_null, label %done, label %chk_slot\n\
-chk_slot:\n\
-  %is_slot = call i1 @__zil_noheap_is_task_slot(ptr %res)\n\
-  br i1 %is_slot, label %release_noheap_slot, label %chk_grp\n\
+  br i1 %is_null, label %done, label %release_noheap_slot\n\
 release_noheap_slot:\n\
   %sgrp_p = getelementptr inbounds %__zil_async_task, ptr %res, i32 0, i32 16\n\
   %sg = load ptr, ptr %sgrp_p\n\
@@ -162,14 +159,9 @@ release_noheap_slot:\n\
   call void @__zil_noheap_unreserve_slot(ptr %res)\n\
   %has_sg = icmp ne ptr %sg, null\n\
   br i1 %has_sg, label %release_slot, label %done\n\
-chk_grp:\n\
-  %ri = ptrtoint ptr %res to i64\n\
-  %skip = icmp ule i64 %ri, 1\n\
-  br i1 %skip, label %done, label %release_slot\n\
 release_slot:\n\
-  %grp_rel = phi ptr [ %sg, %release_noheap_slot ], [ %res, %chk_grp ]\n\
-  %rs_p = getelementptr inbounds %__zil_async_group, ptr %grp_rel, i32 0, i32 2\n\
-  %av_p = getelementptr inbounds %__zil_async_group, ptr %grp_rel, i32 0, i32 1\n\
+  %rs_p = getelementptr inbounds %__zil_async_group, ptr %sg, i32 0, i32 2\n\
+  %av_p = getelementptr inbounds %__zil_async_group, ptr %sg, i32 0, i32 1\n\
   %__r1 = atomicrmw sub ptr %rs_p, i64 1 acq_rel, align 8\n\
   %__r2 = atomicrmw add ptr %av_p, i64 1 release, align 8\n\
   br label %done\n\
@@ -191,24 +183,16 @@ done:\n\
     };
     let spawn_res_ir = if no_heap.is_some() {
         "entry:\n\
-  %is_slot = call i1 @__zil_noheap_is_task_slot(ptr %res)\n\
-  br i1 %is_slot, label %slot_check, label %chk_grp\n\
-slot_check:\n\
   %sgrp_p = getelementptr inbounds %__zil_async_task, ptr %task_mem, i32 0, i32 16\n\
   %sg = load ptr, ptr %sgrp_p\n\
   %has_sg = icmp ne ptr %sg, null\n\
   br i1 %has_sg, label %bounded, label %unbounded\n\
-chk_grp:\n\
-  %ri = ptrtoint ptr %res to i64\n\
-  %is_grp = icmp ugt i64 %ri, 1\n\
-  br i1 %is_grp, label %bounded, label %unbounded\n\
 bounded:\n\
-  %grp_use = phi ptr [ %sg, %slot_check ], [ %res, %chk_grp ]\n\
-  %rs_p = getelementptr inbounds %__zil_async_group, ptr %grp_use, i32 0, i32 2\n\
-  %ac_p = getelementptr inbounds %__zil_async_group, ptr %grp_use, i32 0, i32 3\n\
+  %rs_p = getelementptr inbounds %__zil_async_group, ptr %sg, i32 0, i32 2\n\
+  %ac_p = getelementptr inbounds %__zil_async_group, ptr %sg, i32 0, i32 3\n\
   %__r = atomicrmw sub ptr %rs_p, i64 1 acq_rel, align 8\n\
   %__a = atomicrmw add ptr %ac_p, i64 1 release, align 8\n\
-  %tb = call ptr @__zil_async_task_spawn_impl(ptr %scope, ptr %grp_use, ptr %task_mem, i32 %pinned, ptr %frame, ptr %poll_fn, ptr %drop_fn, ptr %res_ptr, ptr %res_drop_fn)\n\
+  %tb = call ptr @__zil_async_task_spawn_impl(ptr %scope, ptr %sg, ptr %task_mem, i32 %pinned, ptr %frame, ptr %poll_fn, ptr %drop_fn, ptr %res_ptr, ptr %res_drop_fn)\n\
   ret ptr %tb\n\
 unbounded:\n\
   %tu = call ptr @__zil_async_task_spawn_impl(ptr %scope, ptr null, ptr %task_mem, i32 %pinned, ptr %frame, ptr %poll_fn, ptr %drop_fn, ptr %res_ptr, ptr %res_drop_fn)\n\
@@ -228,6 +212,12 @@ bounded:\n\
 unbounded:\n\
   %tu = call ptr @__zil_async_task_spawn_impl(ptr %scope, ptr null, ptr %task_mem, i32 %pinned, ptr %frame, ptr %poll_fn, ptr %drop_fn, ptr %res_ptr, ptr %res_drop_fn)\n\
   ret ptr %tu\n"
+    };
+    let try_reserve_empty_ir = if no_heap.is_some() {
+        "  %freed_g = call i1 @__zil_noheap_reclaim_group_slots()\n\
+  br i1 %freed_g, label %try_loop, label %full\n"
+    } else {
+        "  br label %full\n"
     };
     let _ = write!(
         out,
@@ -263,7 +253,9 @@ try_loop:\n\
   %av_p = getelementptr inbounds %__zil_async_group, ptr %g, i32 0, i32 1\n\
   %cur = load atomic i64, ptr %av_p acquire, align 8\n\
   %empty = icmp sle i64 %cur, 0\n\
-  br i1 %empty, label %full, label %cas\n\
+  br i1 %empty, label %try_recl, label %cas\n\
+try_recl:\n\
+{try_reserve_empty_ir}\
 cas:\n\
   %next = sub i64 %cur, 1\n\
   %res = cmpxchg ptr %av_p, i64 %cur, i64 %next acq_rel acquire\n\

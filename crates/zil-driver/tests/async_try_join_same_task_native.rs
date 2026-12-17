@@ -1440,3 +1440,160 @@ fn linux_asan_lsan_and_tsan_same_task_try_join() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Parent cancellation arriving WHILE `try_join` is already in `phase == 1`
+/// (draining the sibling arm after the first arm returned `.err(...)`) MUST:
+/// 1. Transition `phase 1 -> 2` and finish draining the sibling arm to quiescence;
+/// 2. Drop the winning `.err` payload exactly ONCE (no leak, no double-drop);
+/// 3. Exit the parent task via its cancellation edge (`Task.cancel()` returns `Option.None()`).
+#[test]
+fn same_task_try_join_parent_cancel_during_err_drain_native() {
+    let dir = temp_dir("parent_cancel_phase1");
+    let src = r#"
+import std.task
+
+struct ErrToken<@a> {
+    flag: AtomicI32^a;
+    tag: i64;
+}
+
+impl<@a> Drop for ErrToken<@a> {
+    fn drop(self~) {
+        let _ = atomic_fetch_add_ordered(self.flag, 1, MemoryOrder.SeqCst)
+    }
+}
+
+fn run_case<@a>(
+    sub_started: AtomicI32^a,
+    err_sent: AtomicI32^a,
+    gate_open: AtomicI32^a,
+    err_drops: AtomicI32^a,
+    arm1_cleaned: AtomicI32^a,
+) -> i32 {
+    let tj_task = go {
+        let r = task.try_join(
+            () -> i64!ErrToken<@a> => {
+                while atomic_load_ordered(sub_started, MemoryOrder.SeqCst) == 0 {
+                    yield_now()
+                }
+                let _ = atomic_fetch_add_ordered(err_sent, 1, MemoryOrder.SeqCst)
+                return .err(ErrToken::<@a> { flag: err_drops, tag: 77i64 })
+            },
+            () -> i64!ErrToken<@a> => {
+                defer {
+                    let _ = atomic_fetch_add_ordered(arm1_cleaned, 1, MemoryOrder.SeqCst)
+                }
+                let sub = go {
+                    let _ = atomic_fetch_add_ordered(sub_started, 1, MemoryOrder.SeqCst)
+                    while atomic_load_ordered(gate_open, MemoryOrder.SeqCst) == 0 {}
+                    yield_now()
+                }
+                sub.wait()
+                return .ok(99i64)
+            },
+        )
+        match r {
+            .ok(_) => { return 10i64 },
+            .err(_) => { return 20i64 },
+        }
+    }
+
+    // Wait until arm1's sub-task is running (holding arm1 open during drain) AND arm0 returned .err!
+    while atomic_load_ordered(sub_started, MemoryOrder.SeqCst) == 0 || atomic_load_ordered(err_sent, MemoryOrder.SeqCst) == 0 {
+        yield_now()
+    }
+    // Give `tj_task` a moment to suspend inside `try_join` phase == 1 (draining arm1).
+    task.sleep_ms(10)
+
+    // Release `gate_open` shortly AFTER `tj_task.cancel()` sets parent cancel during phase == 1.
+    let opener = go {
+        task.sleep_ms(15)
+        let _ = atomic_fetch_add_ordered(gate_open, 1, MemoryOrder.SeqCst)
+    }
+
+    let outcome = tj_task.cancel()
+    opener.wait()
+
+    match outcome {
+        Option.Some(_) => { return 1 },
+        Option.None() => {},
+    }
+    if atomic_load_ordered(err_drops, MemoryOrder.SeqCst) != 1 { return 2 }
+    if atomic_load_ordered(arm1_cleaned, MemoryOrder.SeqCst) != 1 { return 3 }
+    return 0
+}
+
+fn main() -> i32 {
+    let sub_started = AtomicI32.new(0)
+    let err_sent = AtomicI32.new(0)
+    let gate_open = AtomicI32.new(0)
+    let err_drops = AtomicI32.new(0)
+    let arm1_cleaned = AtomicI32.new(0)
+    return run_case(sub_started^, err_sent^, gate_open^, err_drops^, arm1_cleaned^)
+}
+"#;
+    // Dual backend × O0/O2
+    run_dual_native(&dir, "phase1_parent_cancel", src, 0);
+
+    // Linux Clang ASAN/LSAN leak & UAF verification (non-zero assertion)
+    #[cfg(target_os = "linux")]
+    {
+        let rep = compile_source(
+            &dir,
+            "phase1_parent_cancel_san",
+            src,
+            &CompileOptions {
+                stop_after: Stage::Build,
+                optimization: Optimization::O0,
+                backend: NativeBackend::Clang,
+                output: Some(dir.join("phase1_parent_cancel_san_bin")),
+                codegen: CodegenOptions { units: 1, jobs: 1 },
+                ..CompileOptions::default()
+            },
+        );
+        assert_eq!(rep.status, ResultCategory::Success, "{:?}", rep.diagnostics);
+        let ll_path = rep.artifacts.get("llvm").expect("llvm artifact path");
+        let ir = std::fs::read_to_string(ll_path).expect("read llvm ir");
+        let patched = annotate_llvm_ir_for_sanitizer(&ir, "sanitize_address");
+        let san_ll = dir.join("phase1_asan.ll");
+        let san_bin = dir.join("phase1_asan");
+        std::fs::write(&san_ll, patched).expect("write san ll");
+        let cc = Command::new("clang")
+            .args([
+                "-O1",
+                "-g",
+                "-fsanitize=address",
+                "-Wno-override-module",
+                san_ll.to_str().unwrap(),
+                "-lpthread",
+                "-lm",
+                "-o",
+                san_bin.to_str().unwrap(),
+            ])
+            .output()
+            .expect("invoke clang asan");
+        assert!(
+            cc.status.success(),
+            "clang -fsanitize=address failed:\n{}",
+            String::from_utf8_lossy(&cc.stderr)
+        );
+        let run = Command::new(&san_bin)
+            .env("ASAN_OPTIONS", "detect_leaks=1:halt_on_error=1")
+            .output()
+            .expect("run asan binary");
+        assert_eq!(
+            run.status.code(),
+            Some(0),
+            "phase1_parent_cancel (asan) failed with {:?}\nstderr: {}",
+            run.status.code(),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert!(
+            run.stderr.is_empty(),
+            "phase1_parent_cancel (asan) reported warnings:\n{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -3048,16 +3048,17 @@ static int run_busy_during_finish_test(void) {
     __zil_noheap_scope_walk_enter(sc);
     __zil_async_task_drop_handle(t1);
     if (__zil_async_task_step_single(t1) != 1) return 31;
-    // Scope is actively being walked -> slot cannot be unlinked yet -> try_reserve MUST return NULL cleanly!
+    // Scope is actively being walked -> slot cannot be unlinked yet -> available() stays 0 and try_reserve MUST return NULL cleanly!
     if (__zil_async_group_try_reserve(grp) != NULL) return 32;
-    if (__zil_async_group_available(grp) != 1) return 33;
+    if (__zil_async_group_available(grp) != 0) return 33;
     __zil_noheap_scope_walk_exit(sc);
 
-    // Immediately after walk exits, try_reserve MUST reclaim `m1` and succeed!
+    // Immediately after walk exits, walk_exit flushes RECLAIMABLE task -> available() == 1 and try_reserve reclaims `m1`!
+    if (__zil_async_group_available(grp) != 1) return 34;
     void* r2 = __zil_async_group_try_reserve(grp);
-    if (r2 != m1) return 34;
+    if (r2 != m1) return 35;
     __zil_async_reservation_drop(r2);
-    if (__zil_async_group_available(grp) != 1) return 35;
+    if (__zil_async_group_available(grp) != 1) return 36;
 
     uint64_t drain_node[8];
     memset(drain_node, 0, sizeof(drain_node));
@@ -3135,6 +3136,132 @@ static int run_finish_quiesce_window_test(void) {
     return 0;
 }
 
+// Test 3 (`stale_handle_aba`): prove that a paused `task_drop_handle` holding the HANDLE
+// token prevents premature slot/capacity release and NEVER steals capacity from a reused slot,
+// followed by a 1,000-iteration concurrent `task_finish` vs `task_drop_handle` race hammer.
+static pthread_mutex_t g_aba_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_aba_cv = PTHREAD_COND_INITIALIZER;
+static bool g_aba_pause_drop = false;
+static bool g_aba_in_drop = false;
+static bool g_aba_release_drop = false;
+static int g_aba_drops = 0;
+
+static void aba_res_drop(void* res_ptr) {
+    (void)res_ptr;
+    pthread_mutex_lock(&g_aba_mu);
+    g_aba_drops += 1;
+    if (g_aba_pause_drop) {
+        g_aba_in_drop = true;
+        pthread_cond_broadcast(&g_aba_cv);
+        while (!g_aba_release_drop) {
+            pthread_cond_wait(&g_aba_cv, &g_aba_mu);
+        }
+        g_aba_pause_drop = false;
+    }
+    pthread_mutex_unlock(&g_aba_mu);
+}
+
+static void* drop_handle_worker(void* arg) {
+    __zil_async_task_drop_handle(arg);
+    return NULL;
+}
+
+static int run_stale_handle_aba_test(void) {
+    void* sc = __zil_async_scope_new();
+    void* grp = __zil_async_group_new(1);
+
+    // Part A: deterministic barrier inside `task_drop_handle` while `task_finish` completes `mark_q`.
+    void* r1 = __zil_async_group_try_reserve(grp);
+    if (!r1) return 60;
+    void* m1 = __zil_async_scope_alloc_task_reserved(sc, r1, 256);
+    if (!m1) return 61;
+    void* t1 = __zil_async_task_spawn_reserved(sc, r1, m1, 1, NULL,
+                                               (void*)immediate_poll, NULL, (void*)0x1234, (void*)aba_res_drop);
+    (void)__zil_async_task_scope_epoch(t1);
+    pthread_mutex_lock(&g_win_mu);
+    g_arm_pause = true;
+    g_in_wake = false;
+    g_release_wake = false;
+    pthread_mutex_unlock(&g_win_mu);
+
+    pthread_t th_fin;
+    if (pthread_create(&th_fin, NULL, finish_worker, t1) != 0) return 62;
+    pthread_mutex_lock(&g_win_mu);
+    while (!g_in_wake) pthread_cond_wait(&g_win_cv, &g_win_mu);
+    pthread_mutex_unlock(&g_win_mu);
+
+    pthread_mutex_lock(&g_aba_mu);
+    g_aba_drops = 0;
+    g_aba_pause_drop = true;
+    g_aba_in_drop = false;
+    g_aba_release_drop = false;
+    pthread_mutex_unlock(&g_aba_mu);
+
+    pthread_t th_dh;
+    if (pthread_create(&th_dh, NULL, drop_handle_worker, t1) != 0) return 63;
+    pthread_mutex_lock(&g_aba_mu);
+    while (!g_aba_in_drop) pthread_cond_wait(&g_aba_cv, &g_aba_mu);
+    pthread_mutex_unlock(&g_aba_mu);
+
+    // Release `task_finish` so `mark_q` sets QUIESCED (1) while `drop_handle` still holds HANDLE token!
+    pthread_mutex_lock(&g_win_mu);
+    g_release_wake = true;
+    pthread_cond_broadcast(&g_win_cv);
+    pthread_mutex_unlock(&g_win_mu);
+    pthread_join(th_fin, NULL);
+
+    // HANDLE_RELEASED (4) is NOT set -> slot & group capacity MUST NOT be released yet!
+    if (__zil_async_group_available(grp) != 0) return 64;
+    if (__zil_async_group_try_reserve(grp) != NULL) return 65;
+
+    // Release `drop_handle` -> becomes unique last-out and atomically releases slot + group capacity.
+    pthread_mutex_lock(&g_aba_mu);
+    g_aba_release_drop = true;
+    pthread_cond_broadcast(&g_aba_cv);
+    pthread_mutex_unlock(&g_aba_mu);
+    pthread_join(th_dh, NULL);
+
+    if (g_aba_drops != 1) return 66;
+    if (__zil_async_group_available(grp) != 1) return 67;
+
+    // Immediately reuse `m1` for generation 2 and verify intact capacity.
+    void* r2 = __zil_async_group_try_reserve(grp);
+    if (r2 != m1) return 68;
+    void* m2 = __zil_async_scope_alloc_task_reserved(sc, r2, 256);
+    if (m2 != m1) return 69;
+    void* t2 = __zil_async_task_spawn_reserved(sc, r2, m2, 1, NULL,
+                                               (void*)immediate_poll, NULL, (void*)0x5678, (void*)aba_res_drop);
+    if (__zil_async_group_available(grp) != 0) return 70;
+    if (__zil_async_task_step_single(t2) != 1) return 71;
+    __zil_async_task_drop_handle(t2);
+    if (g_aba_drops != 2) return 72;
+    if (__zil_async_group_available(grp) != 1) return 73;
+
+    // Part B: 1,000-iteration concurrent `task_finish` vs `task_drop_handle` race hammer.
+    for (int iter = 0; iter < 1000; iter++) {
+        void* ri = __zil_async_group_try_reserve(grp);
+        if (ri != m1) return 80;
+        void* mi = __zil_async_scope_alloc_task_reserved(sc, ri, 256);
+        if (mi != m1) return 81;
+        void* ti = __zil_async_task_spawn_reserved(sc, ri, mi, 1, NULL,
+                                                   (void*)immediate_poll, NULL, (void*)0x9999, (void*)aba_res_drop);
+        pthread_t tf;
+        if (pthread_create(&tf, NULL, finish_worker, ti) != 0) return 82;
+        __zil_async_task_drop_handle(ti);
+        pthread_join(tf, NULL);
+        if (__zil_async_group_available(grp) != 1) return 83;
+    }
+    if (g_aba_drops != 1002) return 84;
+
+    uint64_t drain_node[8];
+    memset(drain_node, 0, sizeof(drain_node));
+    ((int32_t*)drain_node)[1] = -1;
+    if (!__zil_async_scope_poll_drain(sc, drain_node)) return 85;
+    __zil_async_scope_drop(sc);
+    __zil_async_group_drop(grp);
+    return 0;
+}
+
 int main(void) {
     for (int mode = 0; mode < 3; mode++) {
         int rc = run_groupwalk_mode(mode);
@@ -3152,6 +3279,11 @@ int main(void) {
     if (rc_win != 0) {
         fprintf(stderr, "finish_quiesce_window failed with %d\n", rc_win);
         return rc_win;
+    }
+    int rc_aba = run_stale_handle_aba_test();
+    if (rc_aba != 0) {
+        fprintf(stderr, "stale_handle_aba failed with %d\n", rc_aba);
+        return rc_aba;
     }
     return 0;
 }
