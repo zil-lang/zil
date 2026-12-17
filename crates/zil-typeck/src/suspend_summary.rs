@@ -20,12 +20,32 @@ use crate::ModuleInput;
 #[derive(Default)]
 pub(crate) struct ModuleSuspendSummary {
     suspending_fns: HashSet<usize>,
+    /// Callable parameter indices transitively invoked by each function (including
+    /// through nested closures and intra-/cross-module forwarding).
+    invoked_params: HashMap<usize, Vec<usize>>,
+    /// `(param_index, method_name)` pairs transitively invoked on each function's
+    /// parameters (including through `for`-loop `next`/`close`, nested closures, and forwarding).
+    invoked_param_methods: HashMap<usize, Vec<(usize, String)>>,
 }
 
 impl ModuleSuspendSummary {
     pub(crate) fn may_suspend(&self, f: &ast::Function) -> bool {
         self.suspending_fns
             .contains(&(f as *const ast::Function as usize))
+    }
+
+    pub(crate) fn invoked_params(&self, f: &ast::Function) -> &[usize] {
+        self.invoked_params
+            .get(&(f as *const ast::Function as usize))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub(crate) fn invoked_param_methods(&self, f: &ast::Function) -> &[(usize, String)] {
+        self.invoked_param_methods
+            .get(&(f as *const ast::Function as usize))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 }
 
@@ -92,7 +112,7 @@ enum AstCallTarget<'a> {
 #[derive(Clone)]
 struct RecordedCall<'a> {
     target: AstCallTarget<'a>,
-    /// `(callee_arg_index, (owner_node, owner_param_index))` when forwarding a callable parameter.
+    /// `(callee_arg_index, (owner_node, owner_param_index))` when forwarding a parameter.
     forwarded_params: Vec<(usize, (usize, usize))>,
     /// `(callee_arg_index, closure_node_id)` when passing a closure value as an argument.
     closure_args: Vec<(usize, usize)>,
@@ -107,8 +127,10 @@ struct NodeCallInfo<'a> {
     enclosing_fn_with_sync: bool,
     direct_suspend: bool,
     calls: Vec<RecordedCall<'a>>,
-    /// `(owner_node, param_index)` pairs directly invoked inside this node.
+    /// `(owner_node, param_index)` pairs directly invoked as callables inside this node.
     direct_invoked_params: Vec<(usize, usize)>,
+    /// `((owner_node, param_index), method_name)` pairs directly called on a parameter inside this node.
+    direct_param_methods: Vec<((usize, usize), &'a str)>,
 }
 
 pub(crate) fn extract_type_tail(ty: &ast::TypeRef) -> Option<&str> {
@@ -494,11 +516,12 @@ fn collect_ast_fn_calls<'a>(
     }
 
     let enclosing_fn_with_sync = fn_has_with_sync(f);
-    let mut info = NodeCallInfo {
+    let info = NodeCallInfo {
         enclosing_fn_with_sync,
         direct_suspend: false,
         calls: Vec::new(),
         direct_invoked_params: Vec::new(),
+        direct_param_methods: Vec::new(),
     };
     let mut w = CallWalker {
         mod_idx,
@@ -509,17 +532,26 @@ fn collect_ast_fn_calls<'a>(
         borrowed_vars,
         var_closures,
         param_indices,
+        undo: Vec::new(),
         generic_trait_bounds: &generic_trait_bounds,
         generic_has_close_bound: &generic_has_close_bound,
         owner,
-        info: &mut info,
+        info,
     };
     match &f.body {
         ast::FunctionBody::Block(b) => w.walk_block(b),
         ast::FunctionBody::Expression(e) => w.walk_expr(e),
         ast::FunctionBody::Declaration => {}
     }
-    reg.nodes[fn_node_idx] = info;
+    let finished = w.info;
+    reg.nodes[fn_node_idx] = finished;
+}
+
+enum EnvUndo<'a> {
+    VarType(&'a str, Option<TypeOrigin<'a>>),
+    Borrowed(&'a str, bool),
+    VarClosure(&'a str, Option<Vec<usize>>),
+    ParamIdx(&'a str, Option<(usize, usize)>),
 }
 
 struct CallWalker<'a, 'b> {
@@ -531,13 +563,99 @@ struct CallWalker<'a, 'b> {
     borrowed_vars: HashSet<&'a str>,
     var_closures: HashMap<&'a str, Vec<usize>>,
     param_indices: HashMap<&'a str, (usize, usize)>,
+    undo: Vec<EnvUndo<'a>>,
     generic_trait_bounds: &'b HashMap<&'a str, Vec<TypeOrigin<'a>>>,
     generic_has_close_bound: &'b HashSet<&'a str>,
     owner: Option<TypeOrigin<'a>>,
-    info: &'b mut NodeCallInfo<'a>,
+    info: NodeCallInfo<'a>,
 }
 
 impl<'a> CallWalker<'a, '_> {
+    fn set_var_type(&mut self, name: &'a str, val: Option<TypeOrigin<'a>>) {
+        let prev = match val {
+            Some(v) => self.var_types.insert(name, v),
+            None => self.var_types.remove(name),
+        };
+        self.undo.push(EnvUndo::VarType(name, prev));
+    }
+
+    fn set_borrowed(&mut self, name: &'a str, borrowed: bool) {
+        let prev = if borrowed {
+            !self.borrowed_vars.insert(name)
+        } else {
+            self.borrowed_vars.remove(name)
+        };
+        if prev != borrowed {
+            self.undo.push(EnvUndo::Borrowed(name, prev));
+        }
+    }
+
+    fn set_var_closures(&mut self, name: &'a str, cls: Vec<usize>) {
+        let prev = if cls.is_empty() {
+            self.var_closures.remove(name)
+        } else {
+            self.var_closures.insert(name, cls)
+        };
+        self.undo.push(EnvUndo::VarClosure(name, prev));
+    }
+
+    fn push_var_closures(&mut self, name: &'a str, cls: Vec<usize>) {
+        if cls.is_empty() {
+            return;
+        }
+        let prev = self.var_closures.get(name).cloned();
+        let entry = self.var_closures.entry(name).or_default();
+        let mut changed = false;
+        for c in cls {
+            if !entry.contains(&c) {
+                entry.push(c);
+                changed = true;
+            }
+        }
+        if changed {
+            self.undo.push(EnvUndo::VarClosure(name, prev));
+        }
+    }
+
+    fn set_param_idx(&mut self, name: &'a str, val: Option<(usize, usize)>) {
+        let prev = match val {
+            Some(v) => self.param_indices.insert(name, v),
+            None => self.param_indices.remove(name),
+        };
+        self.undo.push(EnvUndo::ParamIdx(name, prev));
+    }
+
+    fn rollback(&mut self, mark: usize) {
+        while self.undo.len() > mark {
+            match self.undo.pop().unwrap() {
+                EnvUndo::VarType(k, Some(v)) => {
+                    self.var_types.insert(k, v);
+                }
+                EnvUndo::VarType(k, None) => {
+                    self.var_types.remove(k);
+                }
+                EnvUndo::Borrowed(k, true) => {
+                    self.borrowed_vars.insert(k);
+                }
+                EnvUndo::Borrowed(k, false) => {
+                    self.borrowed_vars.remove(k);
+                }
+                EnvUndo::VarClosure(k, Some(v)) => {
+                    self.var_closures.insert(k, v);
+                }
+                EnvUndo::VarClosure(k, None) => {
+                    self.var_closures.remove(k);
+                }
+                EnvUndo::ParamIdx(k, Some(v)) => {
+                    self.param_indices.insert(k, v);
+                }
+                EnvUndo::ParamIdx(k, None) => {
+                    self.param_indices.remove(k);
+                }
+            }
+        }
+    }
+
     fn register_closure(&mut self, expr: &'a ast::Expr) -> usize {
         let key = expr as *const ast::Expr as usize;
         if let Some(&existing) = self.reg.closure_expr_to_node.get(&key) {
@@ -549,59 +667,42 @@ impl<'a> CallWalker<'a, '_> {
             direct_suspend: false,
             calls: Vec::new(),
             direct_invoked_params: Vec::new(),
+            direct_param_methods: Vec::new(),
         });
         self.reg.closure_expr_to_node.insert(key, cl_id);
 
         let ast::ExprKind::Closure { params, body, .. } = &expr.kind else {
             return cl_id;
         };
-        let mut var_types = self.var_types.clone();
-        let mut borrowed_vars = self.borrowed_vars.clone();
-        let mut var_closures = self.var_closures.clone();
-        let mut param_indices = self.param_indices.clone();
+        // Save/restore lexical environment via O(local_mutations) undo-log stack
+        // instead of cloning all 4 environment maps per closure (strict O(AST)).
+        let mark = self.undo.len();
         for (pidx, p) in params.iter().enumerate() {
             let pname = p.name.as_str();
-            param_indices.insert(pname, (cl_id, pidx));
-            var_closures.remove(pname);
+            self.set_param_idx(pname, Some((cl_id, pidx)));
+            self.set_var_closures(pname, Vec::new());
             if let Some(tref) = &p.ty {
-                if ty_is_ref(tref) {
-                    borrowed_vars.insert(pname);
-                } else {
-                    borrowed_vars.remove(pname);
-                }
-                if let Some(orig) = self.index.resolve_type_ref(self.mod_idx, tref, self.owner) {
-                    var_types.insert(pname, orig);
-                } else {
-                    var_types.remove(pname);
-                }
+                self.set_borrowed(pname, ty_is_ref(tref));
+                let orig = self.index.resolve_type_ref(self.mod_idx, tref, self.owner);
+                self.set_var_type(pname, orig);
             } else {
-                borrowed_vars.remove(pname);
-                var_types.remove(pname);
+                self.set_borrowed(pname, false);
+                self.set_var_type(pname, None);
             }
         }
-        let mut cl_info = NodeCallInfo {
-            enclosing_fn_with_sync: self.enclosing_fn_with_sync,
-            direct_suspend: false,
-            calls: Vec::new(),
-            direct_invoked_params: Vec::new(),
-        };
-        {
-            let mut inner = CallWalker {
-                mod_idx: self.mod_idx,
+        let saved_info = std::mem::replace(
+            &mut self.info,
+            NodeCallInfo {
                 enclosing_fn_with_sync: self.enclosing_fn_with_sync,
-                index: self.index,
-                reg: self.reg,
-                var_types,
-                borrowed_vars,
-                var_closures,
-                param_indices,
-                generic_trait_bounds: self.generic_trait_bounds,
-                generic_has_close_bound: self.generic_has_close_bound,
-                owner: self.owner,
-                info: &mut cl_info,
-            };
-            inner.walk_arrow(body);
-        }
+                direct_suspend: false,
+                calls: Vec::new(),
+                direct_invoked_params: Vec::new(),
+                direct_param_methods: Vec::new(),
+            },
+        );
+        self.walk_arrow(body);
+        let cl_info = std::mem::replace(&mut self.info, saved_info);
+        self.rollback(mark);
         self.reg.nodes[cl_id] = cl_info;
         cl_id
     }
@@ -1004,7 +1105,11 @@ impl<'a> CallWalker<'a, '_> {
         }
 
         // 3. Instance method call `receiver.method(args...)` (arg_offset = 1 for `self`).
-        let meta = self.collect_arg_meta(arguments, 1);
+        let mut meta = self.collect_arg_meta(arguments, 1);
+        if let Some(owner_param) = self.base_param_index(obj) {
+            self.info.direct_param_methods.push((owner_param, method));
+            meta.forwarded.push((0, owner_param));
+        }
         if let Some(orig) = self.expr_origin(obj) {
             self.record_origin_method_call(orig, method, meta.forwarded, meta.closures);
         } else {
@@ -1020,15 +1125,20 @@ impl<'a> CallWalker<'a, '_> {
     }
 
     fn record_for_method_call(&mut self, iterable: &'a ast::Expr, method: &'a str) {
+        let mut forwarded = Vec::new();
+        if let Some(owner_param) = self.base_param_index(iterable) {
+            self.info.direct_param_methods.push((owner_param, method));
+            forwarded.push((0, owner_param));
+        }
         if let Some(orig) = self.expr_origin(iterable) {
-            self.record_origin_method_call(orig, method, Vec::new(), Vec::new());
+            self.record_origin_method_call(orig, method, forwarded, Vec::new());
         } else {
             self.push_call(
                 AstCallTarget::UnresolvedMethod {
                     mod_idx: self.mod_idx,
                     method,
                 },
-                Vec::new(),
+                forwarded,
                 Vec::new(),
             );
         }
@@ -1038,6 +1148,9 @@ impl<'a> CallWalker<'a, '_> {
     /// loop (`spec/async.md §8`). Inherent `fn close(self)` methods without
     /// `impl std.iter.Close` are never automatically invoked and must NOT be recorded.
     fn record_for_close_call(&mut self, iterable: &'a ast::Expr) {
+        if let Some(owner_param) = self.base_param_index(iterable) {
+            self.info.direct_param_methods.push((owner_param, "close"));
+        }
         if let Some(orig) = self.expr_origin(iterable) {
             match orig {
                 TypeOrigin::BuiltinTask => {}
@@ -1247,32 +1360,19 @@ impl<'a> CallWalker<'a, '_> {
             } => {
                 self.walk_expr(value);
                 if let ast::PatternKind::Name(n) = &pattern.kind {
-                    if let Some(tref) = ty
-                        && let Some(orig) =
+                    let orig = ty
+                        .as_ref()
+                        .and_then(|tref| {
                             self.index.resolve_type_ref(self.mod_idx, tref, self.owner)
-                    {
-                        self.var_types.insert(n.as_str(), orig);
-                    } else if let Some(orig) = self.expr_origin(value) {
-                        self.var_types.insert(n.as_str(), orig);
-                    } else {
-                        self.var_types.remove(n.as_str());
-                    }
-                    if ty.as_ref().is_some_and(ty_is_ref) || self.expr_is_borrowed(value) {
-                        self.borrowed_vars.insert(n.as_str());
-                    } else {
-                        self.borrowed_vars.remove(n.as_str());
-                    }
-                    if let Some(owner_param) = self.base_param_index(value) {
-                        self.param_indices.insert(n.as_str(), owner_param);
-                    } else {
-                        self.param_indices.remove(n.as_str());
-                    }
+                        })
+                        .or_else(|| self.expr_origin(value));
+                    self.set_var_type(n.as_str(), orig);
+                    let is_ref = ty.as_ref().is_some_and(ty_is_ref) || self.expr_is_borrowed(value);
+                    self.set_borrowed(n.as_str(), is_ref);
+                    let owner_param = self.base_param_index(value);
+                    self.set_param_idx(n.as_str(), owner_param);
                     let cls = self.resolve_closure_nodes(value);
-                    if !cls.is_empty() {
-                        self.var_closures.insert(n.as_str(), cls);
-                    } else {
-                        self.var_closures.remove(n.as_str());
-                    }
+                    self.set_var_closures(n.as_str(), cls);
                 }
             }
             ast::StmtKind::Yield(v) | ast::StmtKind::Expression(v) => self.walk_expr(v),
@@ -1329,14 +1429,7 @@ impl<'a> CallWalker<'a, '_> {
                 self.walk_expr(value);
                 if let ast::ExprKind::Name(n) = &target.kind {
                     let cls = self.resolve_closure_nodes(value);
-                    if !cls.is_empty() {
-                        let entry = self.var_closures.entry(n.as_str()).or_default();
-                        for c in cls {
-                            if !entry.contains(&c) {
-                                entry.push(c);
-                            }
-                        }
-                    }
+                    self.push_var_closures(n.as_str(), cls);
                 }
             }
             ast::StmtKind::CoalesceAssign { target, value }
@@ -1690,6 +1783,7 @@ pub(crate) fn compute_program_suspend_summaries(
                 direct_suspend: false,
                 calls: Vec::new(),
                 direct_invoked_params: Vec::new(),
+                direct_param_methods: Vec::new(),
             })
             .collect(),
     };
@@ -1702,6 +1796,7 @@ pub(crate) fn compute_program_suspend_summaries(
                 direct_suspend: !with_sync,
                 calls: Vec::new(),
                 direct_invoked_params: Vec::new(),
+                direct_param_methods: Vec::new(),
             };
             continue;
         }
@@ -1750,20 +1845,23 @@ pub(crate) fn compute_program_suspend_summaries(
         }
     }
 
-    // Phase 1: Unified O(V + E) worklist activating reachable closure nodes and
-    // propagating callable parameter invocation across functions and nested closures.
-    // Every node activates at most once; every `(node, param_idx)` enters
-    // `param_worklist` at most once; every waiter/watcher entry is drained once.
+    // Phase 1: Unified worklist activating reachable closure nodes and propagating both
+    // callable parameter invocations (`invokes_param`) and parameter method calls
+    // (`invokes_param_method`) across functions, nested closures, and forwarding chains.
+    // Every node activates at most once; every `(node, param_idx)` and
+    // `(node, param_idx, method)` enters its worklist at most once.
     let mut activated = vec![false; total_nodes];
     let mut may_suspend = vec![false; total_nodes];
     let mut callers_of: Vec<Vec<usize>> = vec![Vec::new(); total_nodes];
     let mut invokes_param: Vec<HashSet<usize>> = vec![HashSet::new(); total_nodes];
+    let mut invokes_param_method: Vec<HashSet<(usize, &str)>> = vec![HashSet::new(); total_nodes];
     let mut activate_queue: Vec<usize> = (0..fn_count).collect();
     let mut param_worklist: Vec<(usize, usize)> = Vec::new();
-    let mut forward_param_callers: HashMap<(usize, usize), Vec<(usize, usize)>> = HashMap::new();
+    let mut method_worklist: Vec<(usize, usize, &str)> = Vec::new();
+    let mut forward_param_edges: HashMap<(usize, usize), Vec<(usize, usize)>> = HashMap::new();
     let mut closure_watchers: HashMap<(usize, usize), Vec<(usize, usize)>> = HashMap::new();
 
-    while !activate_queue.is_empty() || !param_worklist.is_empty() {
+    while !activate_queue.is_empty() || !param_worklist.is_empty() || !method_worklist.is_empty() {
         while let Some(node_idx) = activate_queue.pop() {
             if activated[node_idx] {
                 continue;
@@ -1776,6 +1874,11 @@ pub(crate) fn compute_program_suspend_summaries(
             for &(owner_node, pidx) in &info.direct_invoked_params {
                 if invokes_param[owner_node].insert(pidx) {
                     param_worklist.push((owner_node, pidx));
+                }
+            }
+            for &((owner_node, pidx), method) in &info.direct_param_methods {
+                if invokes_param_method[owner_node].insert((pidx, method)) {
+                    method_worklist.push((owner_node, pidx, method));
                 }
             }
             for call in &info.calls {
@@ -1810,15 +1913,23 @@ pub(crate) fn compute_program_suspend_summaries(
                         activate_queue.push(callee_idx);
                     }
                     for &(arg_pos, (owner_node, owner_pidx)) in &call.forwarded_params {
-                        if invokes_param[callee_idx].contains(&arg_pos) {
-                            if invokes_param[owner_node].insert(owner_pidx) {
-                                param_worklist.push((owner_node, owner_pidx));
+                        forward_param_edges
+                            .entry((callee_idx, arg_pos))
+                            .or_default()
+                            .push((owner_node, owner_pidx));
+                        if invokes_param[callee_idx].contains(&arg_pos)
+                            && invokes_param[owner_node].insert(owner_pidx)
+                        {
+                            param_worklist.push((owner_node, owner_pidx));
+                        }
+                        let existing_methods: Vec<&str> = invokes_param_method[callee_idx]
+                            .iter()
+                            .filter_map(|&(cp, m)| (cp == arg_pos).then_some(m))
+                            .collect();
+                        for m in existing_methods {
+                            if invokes_param_method[owner_node].insert((owner_pidx, m)) {
+                                method_worklist.push((owner_node, owner_pidx, m));
                             }
-                        } else {
-                            forward_param_callers
-                                .entry((callee_idx, arg_pos))
-                                .or_default()
-                                .push((owner_node, owner_pidx));
                         }
                     }
                     for &(arg_pos, cl_node_id) in &call.closure_args {
@@ -1841,8 +1952,8 @@ pub(crate) fn compute_program_suspend_summaries(
         }
 
         while let Some((callee_idx, arg_pos)) = param_worklist.pop() {
-            if let Some(waiters) = forward_param_callers.remove(&(callee_idx, arg_pos)) {
-                for (owner_node, owner_pidx) in waiters {
+            if let Some(waiters) = forward_param_edges.get(&(callee_idx, arg_pos)) {
+                for &(owner_node, owner_pidx) in waiters {
                     if invokes_param[owner_node].insert(owner_pidx) {
                         param_worklist.push((owner_node, owner_pidx));
                     }
@@ -1855,6 +1966,16 @@ pub(crate) fn compute_program_suspend_summaries(
                     }
                     if !activated[cl_node_id] {
                         activate_queue.push(cl_node_id);
+                    }
+                }
+            }
+        }
+
+        while let Some((callee_idx, arg_pos, method)) = method_worklist.pop() {
+            if let Some(waiters) = forward_param_edges.get(&(callee_idx, arg_pos)) {
+                for &(owner_node, owner_pidx) in waiters {
+                    if invokes_param_method[owner_node].insert((owner_pidx, method)) {
+                        method_worklist.push((owner_node, owner_pidx, method));
                     }
                 }
             }
@@ -1877,10 +1998,22 @@ pub(crate) fn compute_program_suspend_summaries(
         .map(|_| ModuleSuspendSummary::default())
         .collect::<Vec<_>>();
     for (idx, &(mi, _, _, f)) in fns.iter().enumerate() {
+        let key = (f as *const ast::Function) as usize;
         if may_suspend[idx] {
-            summaries[mi]
-                .suspending_fns
-                .insert((f as *const ast::Function) as usize);
+            summaries[mi].suspending_fns.insert(key);
+        }
+        if !invokes_param[idx].is_empty() {
+            let mut params: Vec<usize> = invokes_param[idx].iter().copied().collect();
+            params.sort_unstable();
+            summaries[mi].invoked_params.insert(key, params);
+        }
+        if !invokes_param_method[idx].is_empty() {
+            let mut methods: Vec<(usize, String)> = invokes_param_method[idx]
+                .iter()
+                .map(|&(p, m)| (p, m.to_string()))
+                .collect();
+            methods.sort();
+            summaries[mi].invoked_param_methods.insert(key, methods);
         }
     }
     summaries
@@ -2226,6 +2359,83 @@ pub fn borrowed_param_for_trait_close_skips_close(it: TraitCloseIter~) -> i64 {
         assert!(
             elapsed.as_secs() < 5,
             "linear chains took unexpectedly long ({elapsed:?}), violating O(AST + V + E)"
+        );
+    }
+
+    #[test]
+    fn two_thousand_sequential_closures_and_nested_param_methods_run_linearly() {
+        // 2,000 sequential closures in a single function: with undo-log environment
+        // save/restore (no per-closure 4-map clones), this stays strictly linear O(AST + V + E).
+        let n = 2000usize;
+        let mut src = String::with_capacity(n * 48);
+        let _ = writeln!(
+            src,
+            "fn invoke<F: Fn() -> i64>(f: F) -> i64 {{ return f() }}"
+        );
+        let _ = writeln!(
+            src,
+            "fn ignore<F: Fn() -> i64>(_f: F) -> i64 {{ return 0 }}"
+        );
+        let _ = writeln!(src, "trait Src {{ fn pull(self: Self~) -> i64; }}");
+        let _ = writeln!(
+            src,
+            "pub fn wrap_cb<F: Fn() -> i64>(cb: F) -> i64 {{ let g = () => cb()\n return invoke(g) }}"
+        );
+        let _ = writeln!(
+            src,
+            "pub fn wrap_src<S: Src>(s: S~) -> i64 {{ let g = () => s.pull()\n return invoke(g) }}"
+        );
+        let _ = writeln!(
+            src,
+            "pub fn lazy_src<S: Src>(s: S~) -> i64 {{ let g = () => s.pull()\n return ignore(g) }}"
+        );
+        let _ = writeln!(src, "pub fn many_seq_closures() -> i64 {{");
+        let _ = writeln!(src, "    let c0 = () => {{ yield_now()\n return 1 }}");
+        for i in 1..n {
+            let prev = i - 1;
+            let _ = writeln!(src, "    let c{i} = () => c{prev}()");
+        }
+        let _ = writeln!(src, "    return c{}()", n - 1);
+        let _ = writeln!(src, "}}");
+
+        let m = parse_mod(&src);
+        let start = std::time::Instant::now();
+        let summary = compute_module_suspend_summary(&m, &src);
+        let elapsed = start.elapsed();
+
+        assert!(
+            fn_may_suspend(&m, &summary, "many_seq_closures"),
+            "2000-closure chain must propagate suspension"
+        );
+        assert!(
+            elapsed.as_secs() < 3,
+            "2000 sequential closures took too long ({elapsed:?}); undo-log should be linear"
+        );
+
+        let find = |name: &str| -> &ast::Function {
+            m.items
+                .iter()
+                .find_map(|it| {
+                    if let ast::ItemKind::Function(f) = &it.kind
+                        && f.name == name
+                    {
+                        Some(f)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap()
+        };
+        assert_eq!(summary.invoked_params(find("wrap_cb")), &[0]);
+        assert!(
+            summary
+                .invoked_param_methods(find("wrap_src"))
+                .contains(&(0, "pull".to_string())),
+            "wrap_src nested closure invoking s.pull() must record (0, \"pull\")"
+        );
+        assert!(
+            summary.invoked_param_methods(find("lazy_src")).is_empty(),
+            "uninvoked nested closure in lazy_src must NOT record parameter method call"
         );
     }
 }
