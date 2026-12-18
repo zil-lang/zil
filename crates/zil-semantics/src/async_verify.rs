@@ -1000,12 +1000,52 @@ pub fn verify_stackless_async_contracts(
                         op @ (IntrinsicOp::GoSpawn
                         | IntrinsicOp::TaskReserveStart
                         | IntrinsicOp::TryJoin
-                        | IntrinsicOp::SelectRace),
+                        | IntrinsicOp::SelectRace
+                        | IntrinsicOp::AsyncBlocking),
                     ),
                 args,
+                dest,
                 ..
             } = &block.terminator
             {
+                const PENDING_RESULT_MSG: &str = "`SyncOnly` value cannot be stored in a pending combinator or task result (`spec/async.md §3.3`)";
+                let check_closure_arg = |arg: &Operand,
+                                         capture_msg: &'static str|
+                 -> Result<(), (FnId, &'static str)> {
+                    if let Operand::Copy(p) | Operand::Move(p) = arg {
+                        if let Ok(pt) = type_place(p, &cx) {
+                            if ty_contains_sync_only(module, pt.ty()) {
+                                return Err((fid, capture_msg));
+                            }
+                            if let Some(TyKind::Closure { def, args: cargs }) =
+                                module.tys.get(pt.ty())
+                                && let Some(cd) = module.tys.closure(*def)
+                            {
+                                let rty = module
+                                    .tys
+                                    .subst_lookup(cd.result, *cargs)
+                                    .unwrap_or(cd.result);
+                                if ty_contains_sync_only(module, rty) {
+                                    return Err((fid, PENDING_RESULT_MSG));
+                                }
+                            }
+                        }
+                        if let Some(cfn) = resolve_closure_fn(module, body, p, &closure_to_fn)
+                            && ty_contains_sync_only(
+                                module,
+                                module.functions[cfn.index()].sig.result,
+                            )
+                        {
+                            return Err((fid, PENDING_RESULT_MSG));
+                        }
+                    }
+                    Ok(())
+                };
+                if let Ok(dt) = type_place(dest, &cx)
+                    && ty_contains_sync_only(module, dt.ty())
+                {
+                    return Err((fid, PENDING_RESULT_MSG));
+                }
                 if matches!(op, IntrinsicOp::GoSpawn | IntrinsicOp::TaskReserveStart) {
                     has_task_scope_ops = true;
                     let closure_idx = if *op == IntrinsicOp::TaskReserveStart {
@@ -1013,26 +1053,25 @@ pub fn verify_stackless_async_contracts(
                     } else {
                         1
                     };
-                    if let Some(Operand::Copy(p) | Operand::Move(p)) = args.get(closure_idx)
-                        && let Ok(pt) = type_place(p, &cx)
-                        && ty_contains_sync_only(module, pt.ty())
-                    {
-                        return Err((
-                            fid,
+                    if let Some(arg) = args.get(closure_idx) {
+                        check_closure_arg(
+                            arg,
                             "cannot capture or transfer `SyncOnly` value into a spawned task",
-                        ));
+                        )?;
+                    }
+                } else if *op == IntrinsicOp::AsyncBlocking {
+                    if let Some(arg) = args.first() {
+                        check_closure_arg(
+                            arg,
+                            "cannot capture or transfer `SyncOnly` value into `blocking(...)`",
+                        )?;
                     }
                 } else {
                     for arg in args {
-                        if let Operand::Copy(p) | Operand::Move(p) = arg
-                            && let Ok(pt) = type_place(p, &cx)
-                            && ty_contains_sync_only(module, pt.ty())
-                        {
-                            return Err((
-                                fid,
-                                "cannot capture or transfer `SyncOnly` value into a concurrent `try_join` or `select` arm",
-                            ));
-                        }
+                        check_closure_arg(
+                            arg,
+                            "cannot capture or transfer `SyncOnly` value into a concurrent `try_join` or `select` arm",
+                        )?;
                     }
                 }
             }

@@ -898,6 +898,478 @@ fn compute_local_infallible_spawn_peak(body: &zil_ir::body::Body) -> Option<u32>
     peak
 }
 
+fn ty_contains_task_group_or_reservation(tys: &zil_ir::body::TyTable, ty: TyId) -> bool {
+    fn inner(tys: &zil_ir::body::TyTable, ty: TyId, seen: &mut Vec<TyId>) -> bool {
+        if seen.contains(&ty) {
+            return false;
+        }
+        seen.push(ty);
+        let res = match tys.get(ty) {
+            Some(TyKind::Opaque(
+                OpaqueTy::AsyncTaskGroup | OpaqueTy::AsyncTaskReservation { .. },
+            )) => true,
+            Some(TyKind::Opaque(
+                OpaqueTy::Vec { element: t }
+                | OpaqueTy::VecIntoIter { element: t }
+                | OpaqueTy::Pool { element: t }
+                | OpaqueTy::Cell { inner: t }
+                | OpaqueTy::Mutex { payload: t }
+                | OpaqueTy::MutexGuard { payload: t, .. }
+                | OpaqueTy::AsyncTask { result: t, .. },
+            )) => inner(tys, *t, seen),
+            Some(TyKind::Opaque(
+                OpaqueTy::ForeignHandle
+                | OpaqueTy::CWideString
+                | OpaqueTy::CVoid
+                | OpaqueTy::ForeignCallback { .. }
+                | OpaqueTy::SyncCell(_)
+                | OpaqueTy::ScopeArena { .. }
+                | OpaqueTy::PoolKey { .. }
+                | OpaqueTy::AsyncTaskScope { .. },
+            )) => false,
+            Some(
+                TyKind::Ref { pointee: t, .. }
+                | TyKind::ScopePtr { pointee: t, .. }
+                | TyKind::Array { element: t, .. }
+                | TyKind::Slice(t),
+            ) => inner(tys, *t, seen),
+            Some(TyKind::Tuple(elems)) => elems.iter().any(|&e| inner(tys, e, seen)),
+            Some(TyKind::ErrorUnion { ok, err }) => inner(tys, *ok, seen) || inner(tys, *err, seen),
+            Some(TyKind::Adt { adt, args }) => tys.get_adt(*adt).is_some_and(|def| {
+                def.variants.iter().any(|v| {
+                    v.fields.iter().any(|f| {
+                        let fty = tys.subst_lookup(f.ty, *args).unwrap_or(f.ty);
+                        inner(tys, fty, seen)
+                    })
+                })
+            }),
+            Some(TyKind::Closure { def, args }) => tys.closure(*def).is_some_and(|cd| {
+                cd.captures.iter().any(|&c| {
+                    let cty = tys.subst_lookup(c, *args).unwrap_or(c);
+                    inner(tys, cty, seen)
+                })
+            }),
+            Some(
+                TyKind::Unit
+                | TyKind::Bool
+                | TyKind::Never
+                | TyKind::Int(_)
+                | TyKind::Float(_)
+                | TyKind::RawPtr { .. }
+                | TyKind::FnPtr { .. }
+                | TyKind::Dyn { .. }
+                | TyKind::BoxDyn { .. }
+                | TyKind::Param(_),
+            )
+            | None => false,
+        };
+        seen.pop();
+        res
+    }
+    let mut seen = Vec::new();
+    inner(tys, ty, &mut seen)
+}
+
+/// Computes a provable upper bound on concurrently live explicit-`TaskGroup` parent tasks
+/// (`TaskReserveStart`) inside `body` when no `TaskGroup` or `TaskReservation` escapes `body`.
+/// Returns `None` whenever a group/reservation escapes (e.g. passed to a helper `TaskGroup^`,
+/// captured by a closure, stored in an aggregate, or returned) or when a loop spawns without
+/// waiting inside the loop, so callers conservatively fall back to the declared capacity `C`.
+fn compute_local_group_parent_peak(module: &Module, body: &zil_ir::body::Body) -> Option<u32> {
+    if body.blocks.is_empty() {
+        return Some(0);
+    }
+    let cx = body.cx(&module.tys);
+    let op_has_group = |op: &Operand| -> bool {
+        match op {
+            Operand::Copy(p) | Operand::Move(p) => zil_ir::body::type_place(p, &cx)
+                .ok()
+                .is_some_and(|pt| ty_contains_task_group_or_reservation(&module.tys, pt.ty())),
+            Operand::Const(_) | Operand::Pooled(_) => false,
+        }
+    };
+
+    // 1. Escape check: if any `TaskGroup` or `TaskReservation` leaves direct local
+    //    intrinsic control in `body`, fall back conservatively to declared capacity `C`.
+    for block in &body.blocks {
+        for inst in &block.instructions {
+            if let InstructionKind::Assign { dest, value } = &inst.kind {
+                if !dest.projections.is_empty()
+                    && zil_ir::body::type_place(dest, &cx).ok().is_some_and(|pt| {
+                        ty_contains_task_group_or_reservation(&module.tys, pt.ty())
+                    })
+                {
+                    return None;
+                }
+                match value {
+                    Rvalue::Aggregate { operands, .. } => {
+                        if operands.iter().any(&op_has_group) {
+                            return None;
+                        }
+                    }
+                    Rvalue::ErrorUnion { value: inner, .. } => {
+                        if op_has_group(inner) {
+                            return None;
+                        }
+                    }
+                    Rvalue::AddrOf { place, .. } => {
+                        if zil_ir::body::type_place(place, &cx).ok().is_some_and(|pt| {
+                            ty_contains_task_group_or_reservation(&module.tys, pt.ty())
+                        }) {
+                            return None;
+                        }
+                    }
+                    Rvalue::Use(_)
+                    | Rvalue::Ref { .. }
+                    | Rvalue::SliceRef { .. }
+                    | Rvalue::PtrCast { .. }
+                    | Rvalue::PtrAdd { .. }
+                    | Rvalue::Unary { .. }
+                    | Rvalue::Binary { .. }
+                    | Rvalue::Convert { .. }
+                    | Rvalue::Discriminant(_)
+                    | Rvalue::ErrorArm(_)
+                    | Rvalue::Len(_)
+                    | Rvalue::FnRef(_)
+                    | Rvalue::ForeignFnRef(_)
+                    | Rvalue::StaticUtf(_) => {}
+                }
+            }
+        }
+        match &block.terminator {
+            Terminator::Return { value } => {
+                if op_has_group(value) {
+                    return None;
+                }
+            }
+            Terminator::Call { callee, args, .. } => {
+                let allowed_group_intrinsic = matches!(
+                    callee,
+                    Callee::Intrinsic(
+                        IntrinsicOp::TaskGroupNew
+                            | IntrinsicOp::TaskGroupCapacity
+                            | IntrinsicOp::TaskGroupAvailable
+                            | IntrinsicOp::TaskTryReserve
+                            | IntrinsicOp::TaskReserveStart
+                    )
+                );
+                if !allowed_group_intrinsic && args.iter().any(&op_has_group) {
+                    return None;
+                }
+            }
+            Terminator::Goto { .. }
+            | Terminator::Switch { .. }
+            | Terminator::Assert { .. }
+            | Terminator::Unreachable
+            | Terminator::Trap(_) => {}
+        }
+    }
+
+    // 2. Map `&mut AsyncTaskScope` ref locals back to their underlying scope local
+    //    so nested `TaskScopeWait` only drains tasks belonging to that exact scope.
+    let num_locals = body.locals.len();
+    let mut is_scope_local = vec![false; num_locals];
+    for (li, decl) in body.locals.iter().enumerate() {
+        if matches!(
+            module.tys.get(decl.ty),
+            Some(TyKind::Opaque(OpaqueTy::AsyncTaskScope { .. }))
+        ) {
+            is_scope_local[li] = true;
+        }
+    }
+    let mut ref_to_scope: HashMap<Local, Local> = HashMap::new();
+    for block in &body.blocks {
+        for inst in &block.instructions {
+            if let InstructionKind::Assign {
+                dest,
+                value: Rvalue::Ref { place, .. },
+            } = &inst.kind
+                && let Some(dl) = dest.as_local()
+                && let PlaceRoot::Local(src_l) = place.root
+                && is_scope_local.get(src_l.index()).copied().unwrap_or(false)
+            {
+                ref_to_scope.insert(dl, src_l);
+            }
+        }
+    }
+    let resolve_scope_arg = |arg: &Operand| -> Option<Local> {
+        let p = match arg {
+            Operand::Copy(p) | Operand::Move(p) => p,
+            Operand::Const(_) | Operand::Pooled(_) => return None,
+        };
+        let l = p.as_local()?;
+        if let Some(&target) = ref_to_scope.get(&l) {
+            return Some(target);
+        }
+        is_scope_local
+            .get(l.index())
+            .copied()
+            .unwrap_or(false)
+            .then_some(l)
+    };
+
+    #[derive(Clone, PartialEq, Eq)]
+    struct GroupSpawnFlow {
+        /// Per-scope live `TaskReserveStart` count (`None` = unbounded).
+        scope_live: Vec<Option<u32>>,
+        /// Live `TaskReserveStart` tasks whose scope could not be resolved locally.
+        unknown_live: Option<u32>,
+        /// Locals known to hold an unwaited `TaskReserveStart` handle (`Some(scope_opt)`).
+        active_locals: Vec<Option<Option<Local>>>,
+    }
+    impl GroupSpawnFlow {
+        fn total_live(&self) -> Option<u32> {
+            let mut sum = self.unknown_live?;
+            for &c in &self.scope_live {
+                sum = sum.checked_add(c?)?;
+                if sum > LOOP_WIDEN_LIMIT {
+                    return None;
+                }
+            }
+            Some(sum)
+        }
+    }
+
+    let mut in_state: Vec<Option<GroupSpawnFlow>> = vec![None; body.blocks.len()];
+    in_state[0] = Some(GroupSpawnFlow {
+        scope_live: vec![Some(0); num_locals],
+        unknown_live: Some(0),
+        active_locals: vec![None; num_locals],
+    });
+    let mut worklist = vec![0usize];
+    let mut peak: Option<u32> = Some(0);
+
+    while let Some(bi) = worklist.pop() {
+        let mut st = in_state[bi].clone().unwrap();
+        let block = &body.blocks[bi];
+
+        for inst in &block.instructions {
+            match &inst.kind {
+                InstructionKind::Assign { dest, value } => {
+                    if let Some(dl) = dest.as_local()
+                        && dl.index() < num_locals
+                    {
+                        let moved_active = if let Rvalue::Use(Operand::Move(p)) = value {
+                            p.as_local().and_then(|sl| {
+                                if sl.index() < num_locals {
+                                    st.active_locals[sl.index()].take()
+                                } else {
+                                    None
+                                }
+                            })
+                        } else {
+                            None
+                        };
+                        st.active_locals[dl.index()] = moved_active;
+                    }
+                }
+                InstructionKind::Drop { place } => {
+                    // Dropping a Task handle does NOT release its live parent slot until scope drain (`§4.6`).
+                    if let Some(l) = place.as_local()
+                        && l.index() < num_locals
+                    {
+                        st.active_locals[l.index()] = None;
+                    }
+                }
+                InstructionKind::Abandon { .. }
+                | InstructionKind::Replace { .. }
+                | InstructionKind::Swap { .. }
+                | InstructionKind::StorageLive(_)
+                | InstructionKind::StorageDead(_)
+                | InstructionKind::ScopeEnter(_)
+                | InstructionKind::ScopeExit { .. }
+                | InstructionKind::UnsafeEnter
+                | InstructionKind::UnsafeExit
+                | InstructionKind::SyncEnter
+                | InstructionKind::SyncExit
+                | InstructionKind::RegisterDefer { .. } => {}
+            }
+        }
+
+        if let Terminator::Call {
+            callee: Callee::Intrinsic(op),
+            args,
+            dest,
+            ..
+        } = &block.terminator
+        {
+            match op {
+                IntrinsicOp::TaskReserveStart => {
+                    let sc = args.first().and_then(resolve_scope_arg);
+                    if let Some(sl) = sc {
+                        st.scope_live[sl.index()] = st.scope_live[sl.index()].and_then(|c| {
+                            let next = c.saturating_add(1);
+                            (next <= LOOP_WIDEN_LIMIT).then_some(next)
+                        });
+                    } else {
+                        st.unknown_live = st.unknown_live.and_then(|c| {
+                            let next = c.saturating_add(1);
+                            (next <= LOOP_WIDEN_LIMIT).then_some(next)
+                        });
+                    }
+                    let tot = st.total_live();
+                    peak = match (peak, tot) {
+                        (Some(p), Some(c)) => Some(p.max(c)),
+                        _ => None,
+                    };
+                    if let Some(dl) = dest.as_local()
+                        && dl.index() < num_locals
+                    {
+                        st.active_locals[dl.index()] = Some(sc);
+                    }
+                }
+                IntrinsicOp::TaskWait | IntrinsicOp::TaskCancel => {
+                    if let Some(Operand::Move(p) | Operand::Copy(p)) = args.first()
+                        && let Some(tl) = p.as_local()
+                        && tl.index() < num_locals
+                        && let Some(sc) = st.active_locals[tl.index()]
+                    {
+                        st.active_locals[tl.index()] = None;
+                        if let Some(sl) = sc {
+                            if let Some(c) = st.scope_live[sl.index()] {
+                                st.scope_live[sl.index()] = Some(c.saturating_sub(1));
+                            }
+                        } else if let Some(c) = st.unknown_live {
+                            st.unknown_live = Some(c.saturating_sub(1));
+                        }
+                    }
+                }
+                IntrinsicOp::TaskScopeWait | IntrinsicOp::TaskScopeCancelWait => {
+                    if let Some(sl) = args.first().and_then(resolve_scope_arg) {
+                        st.scope_live[sl.index()] = Some(0);
+                        for slot in &mut st.active_locals {
+                            if *slot == Some(Some(sl)) {
+                                *slot = None;
+                            }
+                        }
+                    }
+                }
+                IntrinsicOp::BoxDynCreate
+                | IntrinsicOp::MutexCreate
+                | IntrinsicOp::MutexLock
+                | IntrinsicOp::MutexValue
+                | IntrinsicOp::MutexUnlock
+                | IntrinsicOp::SyncInit
+                | IntrinsicOp::SyncLoad
+                | IntrinsicOp::SyncStore
+                | IntrinsicOp::SyncFetchAdd
+                | IntrinsicOp::SyncCompareExchange
+                | IntrinsicOp::SyncLoadOrdered(_)
+                | IntrinsicOp::SyncStoreOrdered(_)
+                | IntrinsicOp::SyncFetchAddOrdered(_)
+                | IntrinsicOp::SyncExchangeOrdered(_)
+                | IntrinsicOp::SyncCompareExchangeOrdered { .. }
+                | IntrinsicOp::CNull
+                | IntrinsicOp::CCallback
+                | IntrinsicOp::ScopedCallback
+                | IntrinsicOp::ScopeArenaNew { .. }
+                | IntrinsicOp::ScopeArenaReset
+                | IntrinsicOp::ScopePlace { .. }
+                | IntrinsicOp::ScopeTryPlace { .. }
+                | IntrinsicOp::ScopeMergeBegin { .. }
+                | IntrinsicOp::ScopeMergeCommit { .. }
+                | IntrinsicOp::ScopeMergeRollback { .. }
+                | IntrinsicOp::PoolNew
+                | IntrinsicOp::PoolPut
+                | IntrinsicOp::PoolGet { .. }
+                | IntrinsicOp::PoolRemove
+                | IntrinsicOp::PoolLen
+                | IntrinsicOp::CellNew
+                | IntrinsicOp::CellGet
+                | IntrinsicOp::CellSet
+                | IntrinsicOp::CellReplace
+                | IntrinsicOp::VecNew
+                | IntrinsicOp::VecLen
+                | IntrinsicOp::VecCapacity
+                | IntrinsicOp::VecReserve
+                | IntrinsicOp::VecPush
+                | IntrinsicOp::VecTryPush
+                | IntrinsicOp::VecPop
+                | IntrinsicOp::VecTruncate
+                | IntrinsicOp::VecBorrow { .. }
+                | IntrinsicOp::VecSlice { .. }
+                | IntrinsicOp::VecIntoIter
+                | IntrinsicOp::VecIntoIterNext
+                | IntrinsicOp::VecIntoIterLen
+                | IntrinsicOp::YieldNow
+                | IntrinsicOp::TaskScopeNew
+                | IntrinsicOp::GoSpawn
+                | IntrinsicOp::SelectRace
+                | IntrinsicOp::TryJoin
+                | IntrinsicOp::AsyncIsCancelled
+                | IntrinsicOp::TaskIsReady
+                | IntrinsicOp::AsyncBlocking
+                | IntrinsicOp::TaskGroupNew
+                | IntrinsicOp::TaskGroupCapacity
+                | IntrinsicOp::TaskGroupAvailable
+                | IntrinsicOp::TaskTryReserve
+                | IntrinsicOp::AsyncSleepUntil
+                | IntrinsicOp::AsyncWaitI32
+                | IntrinsicOp::AsyncWakeI32
+                | IntrinsicOp::AsyncWaitI64
+                | IntrinsicOp::AsyncWakeI64
+                | IntrinsicOp::AsyncTaskScopeEpoch
+                | IntrinsicOp::AsyncWaitTaskScope
+                | IntrinsicOp::AsyncIoWait
+                | IntrinsicOp::AsyncIoClose => {}
+            }
+        }
+
+        for (_, target) in block.terminator.edges() {
+            let ti = target.index();
+            if ti >= body.blocks.len() {
+                continue;
+            }
+            match &mut in_state[ti] {
+                None => {
+                    in_state[ti] = Some(st.clone());
+                    worklist.push(ti);
+                }
+                Some(existing) => {
+                    let mut changed = false;
+                    let is_loop_hdr = ti <= bi || block_in_loop(body, ti);
+                    let merge_count = |old: &mut Option<u32>, new: Option<u32>| -> bool {
+                        match (*old, new) {
+                            (None, _) => false,
+                            (Some(_), None) => {
+                                *old = None;
+                                true
+                            }
+                            (Some(o), Some(n)) if n > o => {
+                                *old = if is_loop_hdr { None } else { Some(n) };
+                                true
+                            }
+                            (Some(_), Some(_)) => false,
+                        }
+                    };
+                    if merge_count(&mut existing.unknown_live, st.unknown_live) {
+                        changed = true;
+                    }
+                    for (eo, &sn) in existing.scope_live.iter_mut().zip(&st.scope_live) {
+                        if merge_count(eo, sn) {
+                            changed = true;
+                        }
+                    }
+                    if existing.total_live().is_none() {
+                        peak = None;
+                    }
+                    for (e, &n_val) in existing.active_locals.iter_mut().zip(&st.active_locals) {
+                        if *e != n_val && e.is_some() {
+                            *e = None;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        worklist.push(ti);
+                    }
+                }
+            }
+        }
+    }
+
+    peak
+}
+
 /// Returns `true` iff `start_bi` lies on a non-empty directed CFG cycle inside `body`.
 fn block_in_loop(body: &zil_ir::body::Body, start_bi: usize) -> bool {
     let n = body.blocks.len();
@@ -1910,6 +2382,18 @@ pub fn verify_async_deployment(
             per_item.and_then(|v| count.checked_mul(v))
         }
     };
+    let local_group_peaks: Vec<Option<u32>> = module
+        .functions
+        .iter()
+        .enumerate()
+        .map(|(fi, func)| {
+            if reachable[fi] && own_group_slots[fi] > 0 {
+                compute_local_group_parent_peak(module, &func.body)
+            } else {
+                Some(0)
+            }
+        })
+        .collect();
     let mut go_demand: Vec<Option<u64>> = local_peaks.iter().map(|p| p.map(u64::from)).collect();
     let mut tree_max_grp_child_go: Vec<Option<u64>> = vec![Some(0); n];
     for _ in 0..=(2 * n) {
@@ -1989,7 +2473,11 @@ pub fn verify_async_deployment(
                     opt_add(Some(lp64), opt_mul_u64(lp64, max_go_child))
                 }
             };
-            let own_grp_children_go = opt_mul_u64(own_group_slots[fi], max_grp_child);
+            let effective_own_group_parents = match local_group_peaks[fi] {
+                Some(lp) => own_group_slots[fi].min(u64::from(lp)),
+                None => own_group_slots[fi],
+            };
+            let own_grp_children_go = opt_mul_u64(effective_own_group_parents, max_grp_child);
             let next_demand = opt_add(
                 opt_add(own_go_with_children, own_grp_children_go),
                 max_call_go,
