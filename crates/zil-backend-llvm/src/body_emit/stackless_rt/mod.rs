@@ -58,6 +58,7 @@ pub(super) fn emit_stackless_async_runtime_decls(
     out.push_str("declare i32 @__zil_async_task_wait_scope(ptr, i32, ptr, ptr)\n");
     out.push_str("declare void @__zil_async_task_cancel_req(ptr)\n");
     out.push_str("declare void @__zil_async_task_drop_handle(ptr)\n");
+    out.push_str("declare void @__zil_async_task_finish_wait(ptr)\n");
     out.push_str("declare void @__zil_async_task_drop_result(ptr)\n");
     out.push_str("declare void @__zil_async_scope_cancel_all(ptr)\n");
     out.push_str("declare i1 @__zil_async_scope_poll_drain(ptr, ptr)\n");

@@ -13,6 +13,7 @@
 //! - `7: ptr tail` (tail of intrusive FIFO active task list; newest at tail)
 //! - `8: ptr recycle_head` (free-list of finished detached contiguous task blocks)
 //! - `9: i32 has_detached` (atomic sticky flag: 1 iff any handle in scope was dropped)
+//! - `10: i32 has_pinned` (owner-thread sticky flag: 1 iff any pinned task was spawned in scope; occupies trailing 4-byte padding, keeping `sizeof == 72`)
 //!
 //! Layout of `%__zil_async_task`:
 //! - `0: i32 state_word` (atomic bitfield: `bits 0..1` = `0` Running / `1` Ready / `2` Cancelled; `bit 2 (4)` = `HAS_WAITER`)
@@ -806,6 +807,10 @@ entry:\n\
   %is0 = icmp eq i64 %aligned0, 0\n\
   %aligned = select i1 %is0, i64 16, i64 %aligned0\n\
   %rh_p = getelementptr inbounds %__zil_async_scope, ptr %scope, i32 0, i32 8\n\
+  %rh0 = load ptr, ptr %rh_p\n\
+  %has_rh = icmp ne ptr %rh0, null\n\
+  br i1 %has_rh, label %try_rec, label %chk_hint\n\
+try_rec:\n\
   %fast_rec = call ptr @__zil_host_try_pop_recycled(ptr %rh_p, i64 %aligned)\n\
   %got_fast = icmp ne ptr %fast_rec, null\n\
   br i1 %got_fast, label %ret_fast, label %chk_hint\n\
@@ -813,6 +818,10 @@ ret_fast:\n\
   ret ptr %fast_rec\n\
 chk_hint:\n\
   %det_p = getelementptr inbounds %__zil_async_scope, ptr %scope, i32 0, i32 9\n\
+  %det0 = load atomic i32, ptr %det_p acquire, align 4\n\
+  %has_det0 = icmp ne i32 %det0, 0\n\
+  br i1 %has_det0, label %claim_hint, label %alloc_fresh\n\
+claim_hint:\n\
   %det_old = atomicrmw xchg ptr %det_p, i32 0 seq_cst, align 4\n\
   %has_det = icmp ne i32 %det_old, 0\n\
   br i1 %has_det, label %sweep_init, label %alloc_fresh\n\
@@ -936,7 +945,8 @@ done:\n\
     // completely when no waiter is parked (zero cross-core contention on scope).
     // Two-token `q_p` lifecycle handoff with `@__zil_async_task_drop_handle`:
     // - `task_finish` releases the `EXEC` token (`QUIESCED = 1` under noheap lock;
-    //   `EXEC_CLOSING = 16` then `QUIESCED = 1` / `9` in host mode).
+    //   `EXEC_CLOSING = 16` then `QUIESCED = 1` / `9` in bounded host mode; single
+    //   `QUIESCED = 1` atomic in unbounded host mode).
     // - `task_drop_handle` releases the `HANDLE` token (`HANDLE_RELEASED = 4`).
     // - Only the unique LAST-OUT token holder tears down group capacity & marks
     //   `RECLAIMABLE = 8` (or unlinks & frees the physical slot immediately in
@@ -977,20 +987,14 @@ mq_unlock:\n\
   %need_w_q = icmp ne i32 %qw, 0\n\
   br i1 %need_w_q, label %wake_q, label %done\n"
         )
-    } else {
-        let host_rel_grp_ir = if uses_bounded_async {
-            "  call void @__zil_async_task_release_group(ptr %task)\n"
-        } else {
-            ""
-        };
-        format!(
-            "mark_q:\n\
+    } else if uses_bounded_async {
+        "mark_q:\n\
   %prev_ec = atomicrmw or ptr %q_p, i32 16 seq_cst, align 4\n\
   %h_rel = and i32 %prev_ec, 4\n\
   %both_done = icmp ne i32 %h_rel, 0\n\
   br i1 %both_done, label %mq_rel_both, label %mq_pub_only\n\
 mq_rel_both:\n\
-{host_rel_grp_ir}\
+  call void @__zil_async_task_release_group(ptr %task)\n\
   %prev_q_b = atomicrmw or ptr %q_p, i32 9 seq_cst, align 4\n\
   br label %mq_chk_wake\n\
 mq_pub_only:\n\
@@ -1001,7 +1005,21 @@ mq_chk_wake:\n\
   %qw = and i32 %prev_q, 2\n\
   %need_w_q = icmp ne i32 %qw, 0\n\
   br i1 %need_w_q, label %wake_q, label %done\n"
-        )
+            .to_string()
+    } else {
+        "mark_q:\n\
+  %prev_q = atomicrmw or ptr %q_p, i32 1 seq_cst, align 4\n\
+  %h_rel = and i32 %prev_q, 4\n\
+  %both_done = icmp ne i32 %h_rel, 0\n\
+  br i1 %both_done, label %mq_set_recl, label %mq_chk_wake\n\
+mq_set_recl:\n\
+  %__mq_r = atomicrmw or ptr %q_p, i32 8 seq_cst, align 4\n\
+  br label %mq_chk_wake\n\
+mq_chk_wake:\n\
+  %qw = and i32 %prev_q, 2\n\
+  %need_w_q = icmp ne i32 %qw, 0\n\
+  br i1 %need_w_q, label %wake_q, label %done\n"
+            .to_string()
     };
     let _ = write!(
         out,
@@ -1152,6 +1170,8 @@ after_link:\n\
   %is_pinned = icmp ne i32 %pinned, 0\n\
   br i1 %is_pinned, label %set_owner, label %enqueue_pool\n\
 set_owner:\n\
+  %hp_p = getelementptr inbounds %__zil_async_scope, ptr %scope, i32 0, i32 10\n\
+  store i32 1, ptr %hp_p\n\
   %cur_w = call ptr @__zil_async_cur_waker()\n\
   store ptr %cur_w, ptr %wo_p\n\
   ret ptr %task_mem\n\
@@ -1256,7 +1276,12 @@ ret_false:\n\
         "define internal i1 @__zil_async_scope_step_pinned(ptr %scope, ptr %skip) {{\n\
 entry:\n\
   %is_null = icmp eq ptr %scope, null\n\
-  br i1 %is_null, label %ret_false, label %start\n\
+  br i1 %is_null, label %ret_false, label %chk_has_pin\n\
+chk_has_pin:\n\
+  %hp_p = getelementptr inbounds %__zil_async_scope, ptr %scope, i32 0, i32 10\n\
+  %hp = load i32, ptr %hp_p\n\
+  %no_pin = icmp eq i32 %hp, 0\n\
+  br i1 %no_pin, label %ret_false, label %start\n\
 start:\n\
 {noheap_walk_enter}\
   %hd_p = getelementptr inbounds %__zil_async_scope, ptr %scope, i32 0, i32 0\n\
@@ -1489,21 +1514,15 @@ dh_unlock:\n\
   call void @__zil_noheap_unlock()\n\
   br label %done\n"
         )
-    } else {
-        let host_dh_rel_grp_ir = if uses_bounded_async {
-            "  call void @__zil_async_task_release_group(ptr %task)\n"
-        } else {
-            ""
-        };
-        format!(
-            "after_det:\n\
+    } else if uses_bounded_async {
+        "after_det:\n\
   %q_dh_p = getelementptr inbounds %__zil_async_task, ptr %task, i32 0, i32 3\n\
   %prev_dh = atomicrmw or ptr %q_dh_p, i32 4 seq_cst, align 4\n\
   %q_dh_ec = and i32 %prev_dh, 16\n\
   %dh_is_last = icmp ne i32 %q_dh_ec, 0\n\
   br i1 %dh_is_last, label %dh_rel_both, label %done\n\
 dh_rel_both:\n\
-{host_dh_rel_grp_ir}\
+  call void @__zil_async_task_release_group(ptr %task)\n\
   br label %dh_wait_q\n\
 dh_wait_q:\n\
   %q_spin = load atomic i32, ptr %q_dh_p acquire, align 4\n\
@@ -1513,6 +1532,58 @@ dh_wait_q:\n\
 dh_mark_recl:\n\
   %__dh_r = atomicrmw or ptr %q_dh_p, i32 8 seq_cst, align 4\n\
   br label %done\n"
+            .to_string()
+    } else {
+        "after_det:\n\
+  %q_dh_p = getelementptr inbounds %__zil_async_task, ptr %task, i32 0, i32 3\n\
+  %prev_dh = atomicrmw or ptr %q_dh_p, i32 4 seq_cst, align 4\n\
+  %q_dh_q = and i32 %prev_dh, 1\n\
+  %dh_is_last = icmp ne i32 %q_dh_q, 0\n\
+  br i1 %dh_is_last, label %dh_mark_recl, label %done\n\
+dh_mark_recl:\n\
+  %__dh_r = atomicrmw or ptr %q_dh_p, i32 8 seq_cst, align 4\n\
+  br label %done\n"
+            .to_string()
+    };
+    let finish_wait_ir = if no_heap.is_some() {
+        format!(
+            "define {linkage}void @__zil_async_task_finish_wait(ptr %task) {{\n\
+entry:\n\
+  call void @__zil_async_task_drop_handle(ptr %task)\n\
+  ret void\n\
+}}\n"
+        )
+    } else {
+        let host_fw_rel_grp = if uses_bounded_async {
+            "  call void @__zil_async_task_release_group(ptr %task)\n"
+        } else {
+            ""
+        };
+        let fw_q_val = if uses_bounded_async { 29 } else { 13 };
+        format!(
+            "define {linkage}void @__zil_async_task_finish_wait(ptr %task) {{\n\
+entry:\n\
+  %is_null = icmp eq ptr %task, null\n\
+  br i1 %is_null, label %done, label %rel\n\
+rel:\n\
+{host_fw_rel_grp}\
+  %q_p = getelementptr inbounds %__zil_async_task, ptr %task, i32 0, i32 3\n\
+  store atomic i32 {fw_q_val}, ptr %q_p release, align 4\n\
+  %sc_p = getelementptr inbounds %__zil_async_task, ptr %task, i32 0, i32 14\n\
+  %sc = load ptr, ptr %sc_p\n\
+  %has_sc = icmp ne ptr %sc, null\n\
+  br i1 %has_sc, label %chk_det, label %done\n\
+chk_det:\n\
+  %det_p = getelementptr inbounds %__zil_async_scope, ptr %sc, i32 0, i32 9\n\
+  %d0 = load atomic i32, ptr %det_p monotonic, align 4\n\
+  %need_d = icmp eq i32 %d0, 0\n\
+  br i1 %need_d, label %set_det, label %done\n\
+set_det:\n\
+  store atomic i32 1, ptr %det_p release, align 4\n\
+  br label %done\n\
+done:\n\
+  ret void\n\
+}}\n"
         )
     };
     let _ = write!(
@@ -1535,17 +1606,17 @@ drop_now:\n\
 mark_det:\n\
   %sc_p = getelementptr inbounds %__zil_async_task, ptr %task, i32 0, i32 14\n\
   %sc = load ptr, ptr %sc_p\n\
-  store atomic i32 2, ptr %hd_p seq_cst, align 4\n\
   %has_sc = icmp ne ptr %sc, null\n\
   br i1 %has_sc, label %set_det, label %after_det\n\
 set_det:\n\
   %det_p = getelementptr inbounds %__zil_async_scope, ptr %sc, i32 0, i32 9\n\
-  store atomic i32 1, ptr %det_p seq_cst, align 4\n\
+  store atomic i32 1, ptr %det_p release, align 4\n\
   br label %after_det\n\
 {drop_handle_post_ir}\
 done:\n\
   ret void\n\
 }}\n\
+{finish_wait_ir}\
 define {linkage}void @__zil_async_task_drop_result(ptr %task) {{\n\
 entry:\n\
   %st_p = getelementptr inbounds %__zil_async_task, ptr %task, i32 0, i32 0\n\
@@ -1724,8 +1795,10 @@ clear_head:\n\
   store ptr null, ptr %hd_p\n\
   %tl_clr = getelementptr inbounds %__zil_async_scope, ptr %scope, i32 0, i32 7\n\
   %rh_clr = getelementptr inbounds %__zil_async_scope, ptr %scope, i32 0, i32 8\n\
+  %hp_clr = getelementptr inbounds %__zil_async_scope, ptr %scope, i32 0, i32 10\n\
   store ptr null, ptr %tl_clr\n\
   store ptr null, ptr %rh_clr\n\
+  store i32 0, ptr %hp_clr\n\
   br label %ret_true\n\
 ret_false:\n\
   ret i1 false\n\

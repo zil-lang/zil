@@ -114,7 +114,7 @@ pub fn prepare_verified_body_units_with_no_heap<'a>(
     header.push_str("%__zil_timer_shard = type { [8 x i64], ptr, i64, i64, i64, [4 x i64] }\n");
     header.push_str("%__zil_worker_q = type { i64, [7 x i64], i64, [7 x i64], [256 x ptr] }\n");
     header.push_str(
-        "%__zil_async_scope = type { ptr, i32, i32, ptr, ptr, ptr, i64, ptr, ptr, i32 }\n",
+        "%__zil_async_scope = type { ptr, i32, i32, ptr, ptr, ptr, i64, ptr, ptr, i32, i32 }\n",
     );
     if reach.uses_bounded_async {
         header.push_str("%__zil_async_group = type { i64, i64, i64, i64, i64 }\n");

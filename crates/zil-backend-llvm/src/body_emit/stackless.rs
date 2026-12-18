@@ -1665,7 +1665,7 @@ impl<'a> FnEmitter<'a> {
         }
         let _ = writeln!(
             self.out,
-            "  call void @__zil_async_task_drop_handle(ptr {t})"
+            "  call void @__zil_async_task_finish_wait(ptr {t})"
         );
         let _ = writeln!(self.out, "  br label %bb{}", target.0);
 
@@ -1676,7 +1676,7 @@ impl<'a> FnEmitter<'a> {
         );
         let _ = writeln!(
             self.out,
-            "  call void @__zil_async_task_drop_handle(ptr {t})"
+            "  call void @__zil_async_task_finish_wait(ptr {t})"
         );
         self.emit_stackless_cancel_jump(cancel);
         Ok(())
@@ -1741,7 +1741,7 @@ impl<'a> FnEmitter<'a> {
             );
             let _ = writeln!(
                 self.out,
-                "  call void @__zil_async_task_drop_handle(ptr {t})"
+                "  call void @__zil_async_task_finish_wait(ptr {t})"
             );
             let _ = writeln!(self.out, "  br label %bb{}", cbb.0);
             let _ = writeln!(self.out, "__zil_tc_mk_{state_id}:");
@@ -1782,7 +1782,7 @@ impl<'a> FnEmitter<'a> {
             let _ = writeln!(self.out, "  store {lt} {v}, ptr {d_ptr}");
             let _ = writeln!(
                 self.out,
-                "  call void @__zil_async_task_drop_handle(ptr {t})"
+                "  call void @__zil_async_task_finish_wait(ptr {t})"
             );
             let _ = writeln!(self.out, "  br label %bb{}", target.0);
 
@@ -1790,7 +1790,7 @@ impl<'a> FnEmitter<'a> {
             let _ = writeln!(self.out, "  store {lt} {zero}, ptr {d_ptr}");
             let _ = writeln!(
                 self.out,
-                "  call void @__zil_async_task_drop_handle(ptr {t})"
+                "  call void @__zil_async_task_finish_wait(ptr {t})"
             );
             let _ = writeln!(self.out, "  br label %bb{}", target.0);
         } else {
@@ -1831,7 +1831,7 @@ impl<'a> FnEmitter<'a> {
             }
             let _ = writeln!(
                 self.out,
-                "  call void @__zil_async_task_drop_handle(ptr {t})"
+                "  call void @__zil_async_task_finish_wait(ptr {t})"
             );
             let _ = writeln!(self.out, "  br label %bb{}", target.0);
 
@@ -1844,7 +1844,7 @@ impl<'a> FnEmitter<'a> {
             let _ = writeln!(self.out, "  store i32 0, ptr {tag0}");
             let _ = writeln!(
                 self.out,
-                "  call void @__zil_async_task_drop_handle(ptr {t})"
+                "  call void @__zil_async_task_finish_wait(ptr {t})"
             );
             let _ = writeln!(self.out, "  br label %bb{}", target.0);
         }
