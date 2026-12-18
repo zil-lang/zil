@@ -648,6 +648,75 @@ fn hash_bound_clauses(h: &mut FingerprintBuilder, clauses: &[ast::BoundClause], 
     }
 }
 
+fn collect_type_param_names<'a>(gs: &'a [ast::GenericParam], out: &mut Vec<&'a str>) {
+    for g in gs {
+        if matches!(g.kind, ast::GenericParamKind::Type(_)) {
+            out.push(g.name.as_str());
+        }
+    }
+}
+
+fn generic_arg_can_have_polymorphic_suspend(
+    a: &ast::GenericArg,
+    generic_type_params: &[&str],
+) -> bool {
+    match a {
+        ast::GenericArg::Type(t) => type_ref_can_have_polymorphic_suspend(t, generic_type_params),
+        ast::GenericArg::AssociatedBinding(b) => match &b.kind {
+            ast::DynBindingKind::Type { value, .. } => {
+                type_ref_can_have_polymorphic_suspend(value, generic_type_params)
+            }
+            ast::DynBindingKind::Constant { ty, .. } => {
+                type_ref_can_have_polymorphic_suspend(ty, generic_type_params)
+            }
+            ast::DynBindingKind::Method { arguments, .. } => arguments
+                .iter()
+                .any(|arg| generic_arg_can_have_polymorphic_suspend(arg, generic_type_params)),
+        },
+        ast::GenericArg::Scope(_) | ast::GenericArg::Const(_) => false,
+    }
+}
+
+fn type_ref_can_have_polymorphic_suspend(ty: &ast::TypeRef, generic_type_params: &[&str]) -> bool {
+    match &ty.kind {
+        ast::TypeKind::Named { path, args } => {
+            if path
+                .first()
+                .is_some_and(|head| generic_type_params.contains(&head.as_str()))
+            {
+                return true;
+            }
+            args.iter()
+                .any(|a| generic_arg_can_have_polymorphic_suspend(a, generic_type_params))
+        }
+        ast::TypeKind::Ref { ty: inner, .. }
+        | ast::TypeKind::ScopePtr { ty: inner, .. }
+        | ast::TypeKind::RawPtr { ty: inner, .. }
+        | ast::TypeKind::Group(inner)
+        | ast::TypeKind::Relaxed(inner)
+        | ast::TypeKind::Optional { ty: inner }
+        | ast::TypeKind::Array { element: inner, .. } => {
+            type_ref_can_have_polymorphic_suspend(inner, generic_type_params)
+        }
+        ast::TypeKind::ErrorUnion { ok, err } => {
+            type_ref_can_have_polymorphic_suspend(ok, generic_type_params)
+                || type_ref_can_have_polymorphic_suspend(err, generic_type_params)
+        }
+        ast::TypeKind::Tuple(ts) | ast::TypeKind::Union(ts) => ts
+            .iter()
+            .any(|t| type_ref_can_have_polymorphic_suspend(t, generic_type_params)),
+        ast::TypeKind::Dyn { .. }
+        | ast::TypeKind::Impl(_)
+        | ast::TypeKind::Function { .. }
+        | ast::TypeKind::ForScope { .. }
+        | ast::TypeKind::MetaEval(_)
+        | ast::TypeKind::MetaSplice(_)
+        | ast::TypeKind::MetaBlock(_) => true,
+        ast::TypeKind::ForeignFunction { .. } => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn hash_fn_signature(
     h: &mut FingerprintBuilder,
     f: &ast::Function,
@@ -655,6 +724,7 @@ fn hash_fn_signature(
     attrs: &[ast::Attribute],
     src: &str,
     include_body: bool,
+    enclosing_type_params: &[&str],
     susp: &ModuleSuspendSummary,
 ) {
     h.update(b"FN");
@@ -681,19 +751,39 @@ fn hash_fn_signature(
         h.update(b"W0");
     }
     hash_bound_clauses(h, &f.where_clause, src);
-    // Conservative transitive suspend bit and generic parameter suspend conditions
-    // (covers private intra- and cross-module helpers too).
+    // Conservative transitive suspend bit and generic/polymorphic parameter suspend
+    // conditions (covers private intra- and cross-module helpers too).
+    // Concrete non-generic parameter method calls already fold directly into `may_suspend`
+    // and cannot create caller-dependent suspend conditions, so excluding them avoids
+    // widening incremental invalidation when editing pure-sync methods.
     let body_has_suspend = susp.may_suspend(f);
     h.update(&[u8::from(body_has_suspend)]);
-    let inv_params = susp.invoked_params(f);
+    let mut all_type_params: Vec<&str> = enclosing_type_params.to_vec();
+    collect_type_param_names(&f.generics, &mut all_type_params);
+    let param_is_poly = |pi: usize| -> bool {
+        f.params
+            .get(pi)
+            .is_some_and(|p| type_ref_can_have_polymorphic_suspend(&p.ty, &all_type_params))
+    };
+    let inv_params: Vec<usize> = susp
+        .invoked_params(f)
+        .iter()
+        .copied()
+        .filter(|&pi| param_is_poly(pi))
+        .collect();
     h.update(&(inv_params.len() as u64).to_le_bytes());
-    for &pi in inv_params {
+    for pi in inv_params {
         h.update(&(pi as u64).to_le_bytes());
     }
-    let inv_methods = susp.invoked_param_methods(f);
+    let inv_methods: Vec<(usize, &str)> = susp
+        .invoked_param_methods(f)
+        .iter()
+        .filter(|(pi, _)| param_is_poly(*pi))
+        .map(|(pi, mname)| (*pi, mname.as_str()))
+        .collect();
     h.update(&(inv_methods.len() as u64).to_le_bytes());
     for (pi, mname) in inv_methods {
-        h.update(&(*pi as u64).to_le_bytes());
+        h.update(&(pi as u64).to_le_bytes());
         hash_str(h, mname);
     }
     if include_body {
@@ -746,12 +836,17 @@ fn hash_aggregate(
     for f in &agg.fields {
         hash_field(h, f, src);
     }
+    let mut encl = Vec::new();
+    collect_type_param_names(&agg.generics, &mut encl);
+    if !encl.is_empty() {
+        encl.push("Self");
+    }
     h.update(&(agg.methods.len() as u64).to_le_bytes());
     for m in &agg.methods {
         if let ast::ItemKind::Function(f) = &m.kind {
             let inc_body =
                 !agg.generics.is_empty() || !f.generics.is_empty() || fn_is_ct_type_ast(f);
-            hash_fn_signature(h, f, m.public, &m.attributes, src, inc_body, susp);
+            hash_fn_signature(h, f, m.public, &m.attributes, src, inc_body, &encl, susp);
         }
     }
 }
@@ -809,12 +904,14 @@ fn hash_trait(
     for b in &tr.bounds {
         hash_type_ref(h, b, src);
     }
+    let mut encl = vec!["Self"];
+    collect_type_param_names(&tr.generics, &mut encl);
     h.update(&(tr.members.len() as u64).to_le_bytes());
     for m in &tr.members {
         match &m.kind {
             ast::ItemKind::Function(f) => {
                 // Default method bodies affect callers/implementors, so include body.
-                hash_fn_signature(h, f, m.public, &m.attributes, src, true, susp);
+                hash_fn_signature(h, f, m.public, &m.attributes, src, true, &encl, susp);
             }
             ast::ItemKind::TypeAlias(ta) => {
                 h.update(b"TA");
@@ -879,13 +976,18 @@ fn hash_impl(
         h.update(b"0");
     }
     hash_bound_clauses(h, &imp.where_clause, src);
+    let mut encl = Vec::new();
+    collect_type_param_names(&imp.generics, &mut encl);
+    if !encl.is_empty() {
+        encl.push("Self");
+    }
     h.update(&(imp.members.len() as u64).to_le_bytes());
     for m in &imp.members {
         match &m.kind {
             ast::ItemKind::Function(f) => {
                 let inc_body =
                     !imp.generics.is_empty() || !f.generics.is_empty() || fn_is_ct_type_ast(f);
-                hash_fn_signature(h, f, m.public, &m.attributes, src, inc_body, susp);
+                hash_fn_signature(h, f, m.public, &m.attributes, src, inc_body, &encl, susp);
             }
             ast::ItemKind::TypeAlias(ta) => {
                 h.update(b"ITA");
@@ -965,6 +1067,7 @@ fn module_export_signature_fp_with_suspend(
                     &item.attributes,
                     src,
                     inc_body,
+                    &[],
                     susp,
                 );
             }
@@ -1027,6 +1130,7 @@ fn module_export_signature_fp_with_suspend(
                     &item.attributes,
                     src,
                     false,
+                    &[],
                     susp,
                 );
             }
@@ -1071,6 +1175,7 @@ fn global_coherence_fp(
                         &item.attributes,
                         src,
                         false,
+                        &[],
                         susp,
                     );
                 }
@@ -2443,6 +2548,130 @@ pub fn forward_drive<S: lib.Puller>(s: S~) -> i64 {
         assert_eq!(
             rec_a[100].dep_iface_fp, rec_c[100].dep_iface_fp,
             "downstream module must stay invariant when upstream root changes"
+        );
+    }
+
+    #[test]
+    fn concrete_sync_method_call_edit_preserves_export_and_global_coherence_fp() {
+        let lib_v1 = r#"
+pub struct Counter {
+    n: i64;
+}
+impl Counter {
+    fn step_a(self~) -> i64 {
+        self.n += 1
+        return self.n
+    }
+    fn step_b(self~) -> i64 {
+        self.n += 2
+        return self.n
+    }
+    pub fn tick(self~) -> i64 {
+        return self.step_a()
+    }
+}
+pub fn run_counter(c: Counter~) -> i64 {
+    return c.step_a()
+}
+"#;
+        let lib_v1_other_sync_method = r#"
+pub struct Counter {
+    n: i64;
+}
+impl Counter {
+    fn step_a(self~) -> i64 {
+        self.n += 1
+        return self.n
+    }
+    fn step_b(self~) -> i64 {
+        self.n += 2
+        return self.n
+    }
+    pub fn tick(self~) -> i64 {
+        return self.step_b()
+    }
+}
+pub fn run_counter(c: Counter~) -> i64 {
+    return c.step_b()
+}
+"#;
+        let lib_v2_suspends = r#"
+pub struct Counter {
+    n: i64;
+}
+impl Counter {
+    fn step_a(self~) -> i64 {
+        self.n += 1
+        return self.n
+    }
+    fn step_b(self~) -> i64 {
+        yield_now()
+        self.n += 2
+        return self.n
+    }
+    pub fn tick(self~) -> i64 {
+        return self.step_b()
+    }
+}
+pub fn run_counter(c: Counter~) -> i64 {
+    return c.step_b()
+}
+"#;
+        let app_src = "import lib\nfn main() -> i32 { return 0 }\n";
+        let peer_src = "pub fn unrelated(x: i64) -> i64 { return x + 1 }\n";
+        let ast_app = parse_mod(app_src);
+        let ast_peer = parse_mod(peer_src);
+        let file_ids = [0u32, 1, 2];
+        let import_edges = vec![vec![2usize], vec![], vec![]];
+
+        let run = |lib_src: &str| {
+            let ast_lib = parse_mod(lib_src);
+            let inputs = vec![
+                ModuleInput {
+                    path: "app".into(),
+                    ast: &ast_app,
+                },
+                ModuleInput {
+                    path: "peer".into(),
+                    ast: &ast_peer,
+                },
+                ModuleInput {
+                    path: "lib".into(),
+                    ast: &ast_lib,
+                },
+            ];
+            let text_fps = vec![
+                Fingerprint::of(app_src.as_bytes()),
+                Fingerprint::of(peer_src.as_bytes()),
+                Fingerprint::of(lib_src.as_bytes()),
+            ];
+            let texts = [app_src, peer_src, lib_src];
+            compute_module_dep_records(&inputs, &file_ids, &text_fps, &texts, &import_edges)
+        };
+
+        let r1 = run(lib_v1);
+        let r1_sync_edit = run(lib_v1_other_sync_method);
+        let r2_susp = run(lib_v2_suspends);
+
+        assert_eq!(
+            r1[2].export_sig_fp, r1_sync_edit[2].export_sig_fp,
+            "switching between concrete sync method calls must preserve lib export_sig_fp"
+        );
+        assert_eq!(
+            r1[0].dep_iface_fp, r1_sync_edit[0].dep_iface_fp,
+            "switching between concrete sync method calls must preserve downstream app dep_iface_fp"
+        );
+        assert_eq!(
+            r1[1].dep_iface_fp, r1_sync_edit[1].dep_iface_fp,
+            "switching between concrete sync impl methods must preserve unrelated peer dep_iface_fp (global_coherence_fp)"
+        );
+        assert_ne!(
+            r1[2].export_sig_fp, r2_susp[2].export_sig_fp,
+            "sync-to-suspend concrete method edit must invalidate lib export_sig_fp"
+        );
+        assert_ne!(
+            r1[0].dep_iface_fp, r2_susp[0].dep_iface_fp,
+            "sync-to-suspend concrete method edit must invalidate downstream app dep_iface_fp"
         );
     }
 }

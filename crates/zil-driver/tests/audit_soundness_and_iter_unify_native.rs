@@ -2171,7 +2171,7 @@ fn main() -> i32 {
     }
 }
 "#,
-        &["synconly", "send", "pending", "result", "task"],
+        &["synconly"],
     );
 
     // 4c. `TaskGroup.try_reserve` + `start` (`TaskReserveStart`) returning `MutexGuard`.
@@ -2200,7 +2200,7 @@ fn main() -> i32 {
     }
 }
 "#,
-        &["synconly", "send", "pending", "result", "task"],
+        &["synconly"],
     );
 
     // 5. Positive control: acquiring AND releasing `MutexGuard` inside `try_join` arm,

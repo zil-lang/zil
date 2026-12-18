@@ -3,9 +3,9 @@ on:
   workflow_dispatch:
     inputs:
       release_name:
-        description: Release bundle identifier (default v0.9.0)
+        description: Release bundle identifier (default v0.9.1)
         required: false
-        default: v0.9.0
+        default: v0.9.1
   push:
     tags:
       - 'v*'
@@ -92,7 +92,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          $releaseName = "${{ github.event.inputs.release_name || 'v0.9.0' }}"
+          $releaseName = "${{ github.event.inputs.release_name || 'v0.9.1' }}"
           if ("${{ github.ref }}".StartsWith("refs/tags/")) {
             $releaseName = "${{ github.ref_name }}"
           }
