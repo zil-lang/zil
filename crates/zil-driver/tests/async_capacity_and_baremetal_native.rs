@@ -4118,27 +4118,32 @@ fn main() -> i32 {{
         }
         let p = dir.join(format!("{label}_cap3.zil"));
         std::fs::write(&p, src).expect("write cap3 src");
-        let exe = dir.join(format!("{label}_cap3{}", std::env::consts::EXE_SUFFIX));
-        let rep = zil_driver::compile_path(
-            &p,
-            &CompileOptions {
-                stop_after: Stage::Build,
-                optimization: Optimization::O0,
-                backend: NativeBackend::Clang,
-                output: Some(exe.clone()),
-                emit_dir: Some(dir.clone()),
-                async_policy: policy_for(3),
-                ..CompileOptions::default()
-            },
-        );
-        assert_eq!(
-            rep.status,
-            ResultCategory::Success,
-            "{label} must succeed at cap 3: {:?}",
-            rep.diagnostics
-        );
-        let run = std::process::Command::new(&exe).output().expect("run cap3");
-        assert_eq!(run.status.code(), Some(0), "{label} cap 3 failed");
+        for (bname, backend, opt) in backend_configs() {
+            let exe = dir.join(format!(
+                "{label}_cap3_{bname}{}",
+                std::env::consts::EXE_SUFFIX
+            ));
+            let rep = zil_driver::compile_path(
+                &p,
+                &CompileOptions {
+                    stop_after: Stage::Build,
+                    optimization: opt,
+                    backend,
+                    output: Some(exe.clone()),
+                    emit_dir: Some(dir.clone()),
+                    async_policy: policy_for(3),
+                    ..CompileOptions::default()
+                },
+            );
+            assert_eq!(
+                rep.status,
+                ResultCategory::Success,
+                "{label} ({bname}) must succeed at cap 3: {:?}",
+                rep.diagnostics
+            );
+            let run = std::process::Command::new(&exe).output().expect("run cap3");
+            assert_eq!(run.status.code(), Some(0), "{label} ({bname}) cap 3 failed");
+        }
     }
 
     let _ = std::fs::remove_dir_all(&dir);

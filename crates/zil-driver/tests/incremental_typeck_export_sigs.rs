@@ -1142,3 +1142,133 @@ fn main() -> i32 {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Editing a concrete non-generic `impl` method to call a different pure-sync
+/// method on `self` (or a concrete parameter) must NOT perturb `export_sig_fp`
+/// or `global_coherence_fp`: both downstream callers and unrelated sibling
+/// modules must be reused via incremental typeck, whereas switching that target
+/// method to suspend (`yield_now()`) must still invalidate and reject `sync`.
+#[test]
+fn concrete_sync_impl_method_edit_reuses_downstream_and_unrelated_modules() {
+    let dir = temp_dir("concrete-sync-method-reuse");
+    let sem_cache = dir.join("sem-cache");
+
+    let lib_v1 = r#"
+pub struct Counter {
+    pub n: i64,
+}
+impl Counter {
+    fn step_a(self~) -> i64 {
+        self.n += 1
+        return self.n
+    }
+    fn step_b(self~) -> i64 {
+        self.n += 2
+        return self.n
+    }
+    pub fn tick(self~) -> i64 {
+        return self.step_a()
+    }
+}
+"#;
+    let lib_v1_other_sync = r#"
+pub struct Counter {
+    pub n: i64,
+}
+impl Counter {
+    fn step_a(self~) -> i64 {
+        self.n += 1
+        return self.n
+    }
+    fn step_b(self~) -> i64 {
+        self.n += 2
+        return self.n
+    }
+    pub fn tick(self~) -> i64 {
+        return self.step_b()
+    }
+}
+"#;
+    let lib_v2_susp = r#"
+pub struct Counter {
+    pub n: i64,
+}
+impl Counter {
+    fn step_a(self~) -> i64 {
+        self.n += 1
+        return self.n
+    }
+    fn step_b(self~) -> i64 {
+        yield_now()
+        self.n += 2
+        return self.n
+    }
+    pub fn tick(self~) -> i64 {
+        return self.step_b()
+    }
+}
+"#;
+    fs::write(dir.join("lib.zil"), lib_v1).expect("write lib v1");
+    fs::write(
+        dir.join("peer.zil"),
+        "pub fn p1(x: i64) -> i64 { return x + 1 }\npub fn p2(x: i64) -> i64 { return p1(x) * 2 }\n",
+    )
+    .expect("write peer");
+    let main_path = dir.join("main.zil");
+    fs::write(
+        &main_path,
+        r#"
+import lib
+import peer
+
+fn run_sync(c: lib.Counter~) -> i64 {
+    return sync { c.tick() }
+}
+
+fn main() -> i32 {
+    var c = lib.Counter { n: 10 }
+    return i32(run_sync(c~) + peer.p2(3))
+}
+"#,
+    )
+    .expect("write main");
+
+    let opts = CompileOptions {
+        stop_after: Stage::Verify,
+        semantic_cache: Some(sem_cache),
+        ..Default::default()
+    };
+    let mut session = CompilationSession::with_capacity(64);
+    let r1 = session.compile_path(&main_path, &opts);
+    assert_eq!(r1.status, ResultCategory::Success, "{:?}", r1.diagnostics);
+
+    // Edit `Counter.tick` to call `self.step_b()` (still pure sync).
+    // Both `peer` (2 fns) and `main` (2 fns) MUST be reused (4 reused fns)!
+    fs::write(dir.join("lib.zil"), lib_v1_other_sync).expect("write lib sync edit");
+    let r1_edit = session.compile_path(&main_path, &opts);
+    assert_eq!(
+        r1_edit.status,
+        ResultCategory::Success,
+        "{:?}",
+        r1_edit.diagnostics
+    );
+    assert!(
+        r1_edit.reused_typeck_fns >= 4,
+        "concrete sync impl method edit must reuse unchanged main + peer fns (got {}/{})",
+        r1_edit.reused_typeck_fns,
+        r1_edit.total_typeck_fns
+    );
+    assert_eq!(r1_edit.verification_runs, 1);
+
+    // Edit `Counter.step_b` to call `yield_now()` -> `Counter.tick` now suspends,
+    // so `sync { c.tick() }` in `main` MUST be invalidated and rejected.
+    fs::write(dir.join("lib.zil"), lib_v2_susp).expect("write lib susp edit");
+    let r2_susp = session.compile_path(&main_path, &opts);
+    assert_eq!(
+        r2_susp.status,
+        ResultCategory::SafeReject,
+        "sync-to-suspend concrete impl method edit must invalidate and reject sync caller"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
