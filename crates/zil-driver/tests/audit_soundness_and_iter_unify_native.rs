@@ -2018,3 +2018,255 @@ fn main() -> i32 {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `spec/async.md §3.3`: `SyncOnly` values (such as `MutexGuard`) must NOT be buffered
+/// as pending-delivery results in `try_join` (`.ok` or `.err` payloads), `select` winning
+/// candidate payloads (held while losing candidates drain to quiescence), or spawned
+/// `Task<T>` results (including auto-pinned `!Send` tasks). Acquiring AND releasing a
+/// `MutexGuard` wholly inside a branch and returning a plain value remains valid.
+#[test]
+fn sync_only_pending_delivery_results_in_combinators_and_tasks() {
+    let dir = temp_dir("synconly_pending_results");
+
+    // 1. `try_join` arm A acquires `MutexGuard` internally and returns `.ok(g)` while arm B yields.
+    expect_safe_reject(
+        &dir,
+        "try_join_ok_synconly_payload",
+        r#"
+import std.task
+
+fn main() -> i32 {
+    match mutex_create(10i64) {
+        .ok(m) => {
+            match task.try_join(
+                () -> MutexGuard<i64>!i64 => {
+                    let g = mutex_lock(m^)
+                    return .ok(g)
+                },
+                () -> i64!i64 => {
+                    yield_now()
+                    return .ok(2)
+                },
+            ) {
+                .ok(pair) => {
+                    mutex_unlock(pair.0)
+                    return i32(pair.1)
+                },
+                .err(_) => { return 1 },
+            }
+        },
+        .err(_) => { return 2 },
+    }
+}
+"#,
+        &["synconly"],
+    );
+
+    // 2. `try_join` arm A acquires `MutexGuard` internally and returns `.err(g)` while arm B yields/drains.
+    expect_safe_reject(
+        &dir,
+        "try_join_err_synconly_payload",
+        r#"
+import std.task
+
+fn main() -> i32 {
+    match mutex_create(10i64) {
+        .ok(m) => {
+            match task.try_join(
+                () -> i64!MutexGuard<i64> => {
+                    let g = mutex_lock(m^)
+                    return .err(g)
+                },
+                () -> i64!MutexGuard<i64> => {
+                    yield_now()
+                    return .ok(2)
+                },
+            ) {
+                .ok(_) => { return 0 },
+                .err(g) => {
+                    mutex_unlock(g)
+                    return 1
+                },
+            }
+        },
+        .err(_) => { return 2 },
+    }
+}
+"#,
+        &["synconly"],
+    );
+
+    // 3. `select` winning candidate returns `MutexGuard` while loser candidate drains to quiescence.
+    expect_safe_reject(
+        &dir,
+        "select_winner_synconly_payload",
+        r#"
+import std.task
+
+fn take_lock<@a>(m: Mutex<i64>^a) -> MutexGuard<i64> {
+    return mutex_lock(m)
+}
+
+fn main() -> i32 {
+    match mutex_create(10i64) {
+        .ok(m) => {
+            select {
+                g = take_lock(m^) => {
+                    mutex_unlock(g)
+                },
+                _ = task.sleep_ms(5) => {},
+            }
+            return 0
+        },
+        .err(_) => { return 1 },
+    }
+}
+"#,
+        &["synconly"],
+    );
+
+    // 4a. Pinned `!Send` `go` task (capturing `Cell<i64>^`, bypassing `Send`) returning `MutexGuard`
+    //     as a pending `Task<MutexGuard>` result.
+    expect_safe_reject(
+        &dir,
+        "pinned_go_task_pending_synconly_result",
+        r#"
+fn main() -> i32 {
+    let c = Cell.new(1i64)
+    match mutex_create(10i64) {
+        .ok(m) => {
+            let t = go {
+                let _ = c.get()
+                return mutex_lock(m^)
+            }
+            let g = t.wait()
+            mutex_unlock(g)
+            return 0
+        },
+        .err(_) => { return 1 },
+    }
+}
+"#,
+        &["synconly"],
+    );
+
+    // 4b. Movable `go` returning `Option<MutexGuard>` pending result.
+    expect_safe_reject(
+        &dir,
+        "movable_go_task_pending_opt_synconly_result",
+        r#"
+fn main() -> i32 {
+    match mutex_create(10i64) {
+        .ok(m) => {
+            let t = go {
+                return Option.Some(mutex_lock(m^))
+            }
+            match t.wait() {
+                Option.Some(g) => { mutex_unlock(g) },
+                Option.None() => {},
+            }
+            return 0
+        },
+        .err(_) => { return 1 },
+    }
+}
+"#,
+        &["synconly", "send", "pending", "result", "task"],
+    );
+
+    // 4c. `TaskGroup.try_reserve` + `start` (`TaskReserveStart`) returning `MutexGuard`.
+    expect_safe_reject(
+        &dir,
+        "group_reserve_start_pending_synconly_result",
+        r#"
+import std.task
+
+fn lock_fn(m: Mutex<i64>^) -> MutexGuard<i64> {
+    return mutex_lock(m)
+}
+
+fn main() -> i32 {
+    let grp = TaskGroup.new(1)
+    match mutex_create(10i64) {
+        .ok(m) => {
+            if let Option.Some(s) = grp.try_reserve(lock_fn) {
+                let t = s(m^)
+                let g = t.wait()
+                mutex_unlock(g)
+            }
+            return 0
+        },
+        .err(_) => { return 1 },
+    }
+}
+"#,
+        &["synconly", "send", "pending", "result", "task"],
+    );
+
+    // 5. Positive control: acquiring AND releasing `MutexGuard` inside `try_join` arm,
+    //    `select` candidate, and pinned `go` task (returning plain `i64`) MUST pass and execute.
+    let pos_src = r#"
+import std.task
+
+fn lock_read_unlock(m: Mutex<i64>^) -> i64 {
+    var g = mutex_lock(m)
+    let v = mutex_value(g~).*
+    mutex_unlock(g)
+    return v
+}
+
+fn main() -> i32 {
+    let cell = Cell.new(5i64)
+    match mutex_create(10i64) {
+        .ok(m) => {
+            // a) try_join: arm A locks+unlocks returning .ok(10), arm B yields returning .ok(12)
+            var tj_sum: i64 = 0
+            match task.try_join(
+                () -> i64!i64 => {
+                    let v = lock_read_unlock(m^)
+                    return .ok(v)
+                },
+                () -> i64!i64 => {
+                    yield_now()
+                    return .ok(12)
+                },
+            ) {
+                .ok(pair) => { tj_sum = pair.0 + pair.1 },
+                .err(_) => { tj_sum = 0 },
+            }
+            if tj_sum != 22 { return 1 }
+
+            // b) select: candidate A locks+unlocks returning i64, candidate B sleeps
+            var sel_val: i64 = 0
+            select {
+                v = lock_read_unlock(m^) => {
+                    sel_val = v
+                },
+                _ = task.sleep_ms(20) => {
+                    sel_val = -1
+                },
+            }
+            if sel_val != 10 { return 2 }
+
+            // c) pinned `!Send` go task locks+unlocks returning i64
+            let t = go {
+                let c = cell.get()
+                return c + lock_read_unlock(m^)
+            }
+            if t.wait() != 15 { return 3 }
+
+            return 0
+        },
+        .err(_) => { return 9 },
+    }
+}
+"#;
+    run_dual_native(
+        &dir,
+        "synconly_acquire_and_release_in_branch_ok",
+        pos_src,
+        0,
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

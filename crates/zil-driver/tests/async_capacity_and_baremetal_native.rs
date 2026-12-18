@@ -3954,3 +3954,536 @@ fn main() -> i32 {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Verifies that explicit `TaskGroup` default-pool child demand distinguishes declared
+/// group capacity (`C = 3`) from provable concurrent live parent peak inside a function:
+/// - 3 parents started concurrently -> demand 3 (rejected at cap 1 & 2, accepted & run at cap 3);
+/// - 3 parents started sequentially (each waited before the next) -> demand 1 (accepted & run at cap 1);
+/// - Only 1 parent ever started -> demand 1 (accepted & run at cap 1);
+/// - Unprovable escaping `TaskGroup^` (passed to helper) -> conservatively falls back to `C = 3`.
+#[test]
+fn explicit_group_live_parent_peak_matrix_serial_single_concurrent_and_escaping() {
+    let dir = temp_dir("group_live_parent_peak_matrix");
+
+    let common = r#"
+import std.task
+
+fn child_leaf(v: i32) -> i32 {
+    yield_now()
+    return v + 1
+}
+
+fn parent_spawn_one(v: i32) -> i32 {
+    let c = go { child_leaf(v) }
+    return c.wait()
+}
+"#;
+
+    // 1. Sequential 3 parents on `TaskGroup.new(3)` (each waited before the next): demand == 1.
+    let serial_src = format!(
+        r#"{common}
+fn main() -> i32 {{
+    let grp = TaskGroup.new(3)
+    var total: i32 = 0
+    if let Option.Some(s1) = grp.try_reserve(parent_spawn_one) {{
+        let t1 = s1(10)
+        total += t1.wait()
+    }}
+    if let Option.Some(s2) = grp.try_reserve(parent_spawn_one) {{
+        let t2 = s2(20)
+        total += t2.wait()
+    }}
+    if let Option.Some(s3) = grp.try_reserve(parent_spawn_one) {{
+        let t3 = s3(30)
+        total += t3.wait()
+    }}
+    if total != 63 {{ return 1 }}
+    return 0
+}}
+"#
+    );
+
+    // 2. Single parent on `TaskGroup.new(3)`: demand == 1.
+    let single_src = format!(
+        r#"{common}
+fn main() -> i32 {{
+    let grp = TaskGroup.new(3)
+    var total: i32 = 0
+    if let Option.Some(s1) = grp.try_reserve(parent_spawn_one) {{
+        let t1 = s1(41)
+        total = t1.wait()
+    }}
+    if total != 42 {{ return 1 }}
+    return 0
+}}
+"#
+    );
+
+    // 3. 3 concurrent parents on `TaskGroup.new(3)`: demand == 3.
+    let concurrent_src = format!(
+        r#"{common}
+fn main() -> i32 {{
+    let grp = TaskGroup.new(3)
+    if let Option.Some(s1) = grp.try_reserve(parent_spawn_one) {{
+        let t1 = s1(10)
+        if let Option.Some(s2) = grp.try_reserve(parent_spawn_one) {{
+            let t2 = s2(20)
+            if let Option.Some(s3) = grp.try_reserve(parent_spawn_one) {{
+                let t3 = s3(30)
+                if t1.wait() + t2.wait() + t3.wait() != 63 {{ return 1 }}
+                return 0
+            }}
+            let _ = t2.wait()
+        }}
+        let _ = t1.wait()
+    }}
+    return 2
+}}
+"#
+    );
+
+    // 4. Escaping `TaskGroup.new(3)` passed to helper: unprovable -> conservative fallback to C = 3.
+    let escaping_src = format!(
+        r#"{common}
+fn helper_one(grp: TaskGroup^) -> i32 {{
+    if let Option.Some(s) = grp.try_reserve(parent_spawn_one) {{
+        let t = s(41)
+        return t.wait()
+    }}
+    return 0
+}}
+
+fn main() -> i32 {{
+    let grp = TaskGroup.new(3)
+    if helper_one(grp^) != 42 {{ return 1 }}
+    return 0
+}}
+"#
+    );
+
+    let policy_for = |cap: u32| AsyncDeploymentPolicy {
+        bare_metal: true,
+        no_heap: true,
+        fallible_capacity: true,
+        default_group_capacity: Some(cap),
+        ram_budget_bytes: Some(256 * 1024),
+        ..AsyncDeploymentPolicy::default()
+    };
+
+    // Serial & single BOTH pass and run natively on dual backends at cap == 1!
+    for (label, src) in [
+        ("group3_serial_cap1", serial_src.as_str()),
+        ("group3_single_cap1", single_src.as_str()),
+    ] {
+        let p = dir.join(format!("{label}.zil"));
+        std::fs::write(&p, src).expect("write src");
+        for (bname, backend, opt) in backend_configs() {
+            let exe = dir.join(format!("{label}_{bname}{}", std::env::consts::EXE_SUFFIX));
+            let rep = zil_driver::compile_path(
+                &p,
+                &CompileOptions {
+                    stop_after: Stage::Build,
+                    optimization: opt,
+                    backend,
+                    output: Some(exe.clone()),
+                    emit_dir: Some(dir.clone()),
+                    async_policy: policy_for(1),
+                    ..CompileOptions::default()
+                },
+            );
+            assert_eq!(
+                rep.status,
+                ResultCategory::Success,
+                "{label} ({bname}) must succeed at default cap 1: {:?}",
+                rep.diagnostics
+            );
+            let run = std::process::Command::new(&exe).output().expect("run");
+            assert_eq!(run.status.code(), Some(0), "{label} ({bname}) failed");
+        }
+    }
+
+    // Concurrent 3 parents & escaping helper MUST reject at cap 1 & 2, accept at cap 3.
+    for (label, src) in [
+        ("group3_concurrent", concurrent_src.as_str()),
+        ("group3_escaping", escaping_src.as_str()),
+    ] {
+        for cap in [1u32, 2u32] {
+            assert_rejected_with_policy(
+                &dir,
+                &format!("{label}_cap{cap}"),
+                src,
+                policy_for(cap),
+                &["E-ASYNC-CAPACITY-EXCEEDED"],
+            );
+        }
+        let p = dir.join(format!("{label}_cap3.zil"));
+        std::fs::write(&p, src).expect("write cap3 src");
+        let exe = dir.join(format!("{label}_cap3{}", std::env::consts::EXE_SUFFIX));
+        let rep = zil_driver::compile_path(
+            &p,
+            &CompileOptions {
+                stop_after: Stage::Build,
+                optimization: Optimization::O0,
+                backend: NativeBackend::Clang,
+                output: Some(exe.clone()),
+                emit_dir: Some(dir.clone()),
+                async_policy: policy_for(3),
+                ..CompileOptions::default()
+            },
+        );
+        assert_eq!(
+            rep.status,
+            ResultCategory::Success,
+            "{label} must succeed at cap 3: {:?}",
+            rep.diagnostics
+        );
+        let run = std::process::Command::new(&exe).output().expect("run cap3");
+        assert_eq!(run.status.code(), Some(0), "{label} cap 3 failed");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Formal two-scope, two-group stale-handle interleaving regression on the real
+/// `--no-heap` runtime LLVM IR (executed under Clang O1, ASAN+LSAN, and TSAN):
+/// verifies that pausing a stale `drop_handle` on `(sc1, grp1)` while `(sc2, grp2)`
+/// contends for and reuses physical slots never prematurely frees capacity, never
+/// steals capacity from the new task on `grp2` when the old handle resumes, and
+/// sustains 200 concurrent two-scope two-group finish/drop race iterations cleanly.
+#[cfg(target_os = "linux")]
+#[test]
+fn no_heap_two_scope_two_group_stale_handle_interleaving_safety() {
+    let dir = temp_dir("noheap_two_scope_two_group_aba");
+    let zil_src = r#"
+import std.task
+
+fn leaf(x: i32) -> i32 {
+    yield_now()
+    return x + 1
+}
+
+fn work(x: i32) -> i32 {
+    let inner = go { leaf(x) }
+    return inner.wait()
+}
+
+fn main() -> i32 {
+    let g1 = TaskGroup.new(1)
+    let g2 = TaskGroup.new(1)
+    if let Option.Some(s1) = g1.try_reserve(work) {
+        let t1 = s1(1)
+        if let Option.Some(s2) = g2.try_reserve(work) {
+            let t2 = s2(2)
+            let _ = t1.wait() + t2.wait()
+            return 0
+        }
+        let _ = t1.wait()
+    }
+    return 0
+}
+"#;
+    let zil_path = dir.join("seed_two.zil");
+    std::fs::write(&zil_path, zil_src).expect("write seed_two.zil");
+    let policy = AsyncDeploymentPolicy {
+        bare_metal: true,
+        no_heap: true,
+        default_group_capacity: Some(1),
+        ram_budget_bytes: Some(128 * 1024),
+        ..AsyncDeploymentPolicy::default()
+    };
+    let rep = zil_driver::compile_path(
+        &zil_path,
+        &CompileOptions {
+            stop_after: Stage::Build,
+            optimization: Optimization::O0,
+            backend: NativeBackend::Clang,
+            output: Some(dir.join("seed_two.bin")),
+            emit_dir: Some(dir.clone()),
+            async_policy: policy,
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(rep.status, ResultCategory::Success, "{:?}", rep.diagnostics);
+    let ll_path = rep.artifacts.get("llvm").expect("llvm IR");
+    let raw_ir = std::fs::read_to_string(ll_path).expect("read seed_two.ll");
+    let mut rt_ir = raw_ir
+        .replace(
+            "define i32 @main(",
+            "define internal i32 @__zil_unused_seed_main(",
+        )
+        .replace("define internal ", "define ")
+        .replace(
+            "define void @__zil_async_wake_addr(",
+            "define void @__zil_async_wake_addr_real(",
+        )
+        .replace(
+            "call void @__zil_async_wake_addr(",
+            "call void @__zil_test_wake_hook(",
+        );
+    rt_ir.push_str("\ndeclare void @__zil_test_wake_hook(ptr, i1)\n");
+    let rt_ll = dir.join("rt_two.ll");
+    std::fs::write(&rt_ll, &rt_ir).expect("write rt_two.ll");
+
+    let harness_c = r#"
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+extern void __zil_async_wake_addr_real(void* addr, bool all);
+extern void* __zil_async_scope_new(void);
+extern void __zil_async_scope_drop(void* sc);
+extern bool __zil_async_scope_poll_drain(void* sc, void* wait_node);
+extern void* __zil_async_group_new(int64_t cap);
+extern void __zil_async_group_drop(void* grp);
+extern int64_t __zil_async_group_available(void* grp);
+extern void* __zil_async_group_try_reserve(void* grp);
+extern void* __zil_async_scope_alloc_task_reserved(void* sc, void* res, int64_t bytes);
+extern void* __zil_async_task_spawn_reserved(void* sc, void* res, void* mem, int32_t pinned,
+    void* env, void* poll_fn, void* frame_deinit, void* res_ptr, void* res_drop);
+extern int32_t __zil_async_task_step_single(void* task);
+extern void __zil_async_task_drop_handle(void* task);
+extern void __zil_async_task_finish(void* task, int32_t pst);
+extern int32_t __zil_async_task_scope_epoch(void* task);
+
+static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
+static bool g_pause_wake = false;
+static bool g_in_wake = false;
+static bool g_rel_wake = false;
+static bool g_pause_drop = false;
+static bool g_in_drop = false;
+static bool g_rel_drop = false;
+static int g_drops = 0;
+
+void __zil_test_wake_hook(void* addr, bool all) {
+    pthread_mutex_lock(&g_mu);
+    if (g_pause_wake) {
+        g_pause_wake = false;
+        g_in_wake = true;
+        pthread_cond_broadcast(&g_cv);
+        while (!g_rel_wake) pthread_cond_wait(&g_cv, &g_mu);
+    }
+    pthread_mutex_unlock(&g_mu);
+    __zil_async_wake_addr_real(addr, all);
+}
+
+static int32_t immediate_poll(void* frame, void* res, void* cancel) {
+    (void)frame; (void)res; (void)cancel;
+    return 0;
+}
+
+static void drop_hook(void* res_ptr) {
+    (void)res_ptr;
+    pthread_mutex_lock(&g_mu);
+    g_drops += 1;
+    if (g_pause_drop) {
+        g_pause_drop = false;
+        g_in_drop = true;
+        pthread_cond_broadcast(&g_cv);
+        while (!g_rel_drop) pthread_cond_wait(&g_cv, &g_mu);
+    }
+    pthread_mutex_unlock(&g_mu);
+}
+
+static void* finish_thr(void* arg) {
+    __zil_async_task_finish(arg, 0);
+    return NULL;
+}
+
+static void* drop_thr(void* arg) {
+    __zil_async_task_drop_handle(arg);
+    return NULL;
+}
+
+static void drain_and_drop_scope(void* sc) {
+    uint64_t node[8];
+    memset(node, 0, sizeof(node));
+    ((int32_t*)node)[1] = -1;
+    __zil_async_scope_poll_drain(sc, node);
+    __zil_async_scope_drop(sc);
+}
+
+int main(void) {
+    void* sc1 = __zil_async_scope_new();
+    void* sc2 = __zil_async_scope_new();
+    void* g1 = __zil_async_group_new(1);
+    void* g2 = __zil_async_group_new(1);
+    if (!sc1 || !sc2 || !g1 || !g2) return 1;
+
+    // 1. Occupy both physical explicit slots across (sc1, g1) and (sc2, g2).
+    void* r1 = __zil_async_group_try_reserve(g1);
+    void* r2 = __zil_async_group_try_reserve(g2);
+    if (!r1 || !r2 || r1 == r2) return 2;
+    void* m1 = __zil_async_scope_alloc_task_reserved(sc1, r1, 256);
+    void* m2 = __zil_async_scope_alloc_task_reserved(sc2, r2, 256);
+    if (m1 != r1 || m2 != r2) return 3;
+    void* t1 = __zil_async_task_spawn_reserved(sc1, r1, m1, 1, NULL,
+        (void*)immediate_poll, NULL, (void*)0x1111, (void*)drop_hook);
+    void* t2 = __zil_async_task_spawn_reserved(sc2, r2, m2, 1, NULL,
+        (void*)immediate_poll, NULL, (void*)0x2222, (void*)drop_hook);
+    (void)__zil_async_task_scope_epoch(t1);
+
+    // Pause t1's task_finish in wake hook and t1's drop_handle in drop_hook.
+    pthread_mutex_lock(&g_mu);
+    g_pause_wake = true; g_in_wake = false; g_rel_wake = false;
+    g_pause_drop = true; g_in_drop = false; g_rel_drop = false;
+    pthread_mutex_unlock(&g_mu);
+
+    pthread_t th_f1, th_d1;
+    if (pthread_create(&th_f1, NULL, finish_thr, t1) != 0) return 4;
+    pthread_mutex_lock(&g_mu);
+    while (!g_in_wake) pthread_cond_wait(&g_cv, &g_mu);
+    pthread_mutex_unlock(&g_mu);
+
+    if (pthread_create(&th_d1, NULL, drop_thr, t1) != 0) return 5;
+    pthread_mutex_lock(&g_mu);
+    while (!g_in_drop) pthread_cond_wait(&g_cv, &g_mu);
+    pthread_mutex_unlock(&g_mu);
+
+    // Let t1's task_finish reach mark_q while t1's drop_handle still holds HANDLE token.
+    pthread_mutex_lock(&g_mu);
+    g_rel_wake = true;
+    pthread_cond_broadcast(&g_cv);
+    pthread_mutex_unlock(&g_mu);
+    pthread_join(th_f1, NULL);
+
+    // Neither g1 nor g2 may have available capacity while t1 holds HANDLE and t2 is active.
+    if (__zil_async_group_available(g1) != 0) return 6;
+    if (__zil_async_group_available(g2) != 0) return 7;
+    if (__zil_async_group_try_reserve(g1) != NULL) return 8;
+    if (__zil_async_group_try_reserve(g2) != NULL) return 9;
+
+    // Finish & drop t2 on (sc2, g2) while t1's stale handle is STILL paused!
+    if (__zil_async_task_step_single(t2) != 1) return 10;
+    __zil_async_task_drop_handle(t2);
+    if (__zil_async_group_available(g2) != 1) return 11;
+    if (__zil_async_group_available(g1) != 0) return 12;
+
+    // g2 immediately re-reserves its freed slot m2 and spawns t2b; t1's stale handle then resumes!
+    void* r2b = __zil_async_group_try_reserve(g2);
+    if (r2b != m2) return 13;
+    void* m2b = __zil_async_scope_alloc_task_reserved(sc2, r2b, 256);
+    if (m2b != m2) return 14;
+    void* t2b = __zil_async_task_spawn_reserved(sc2, r2b, m2b, 1, NULL,
+        (void*)immediate_poll, NULL, (void*)0x3333, (void*)drop_hook);
+
+    // Resume t1's stale handle -> MUST release ONLY g1/m1, leaving g2 at available == 0!
+    pthread_mutex_lock(&g_mu);
+    g_rel_drop = true;
+    pthread_cond_broadcast(&g_cv);
+    pthread_mutex_unlock(&g_mu);
+    pthread_join(th_d1, NULL);
+
+    if (__zil_async_group_available(g1) != 1) return 15;
+    if (__zil_async_group_available(g2) != 0) return 16;
+    if (__zil_async_group_try_reserve(g2) != NULL) return 17;
+
+    // Complete t2b, then swap physical slots across scopes & groups (sc1/g1 vs sc2/g2) for 200 race rounds.
+    if (__zil_async_task_step_single(t2b) != 1) return 18;
+    __zil_async_task_drop_handle(t2b);
+    if (__zil_async_group_available(g1) != 1 || __zil_async_group_available(g2) != 1) return 19;
+
+    for (int i = 0; i < 200; i++) {
+        void* first_g = (i & 1) ? g2 : g1;
+        void* second_g = (i & 1) ? g1 : g2;
+        void* ra = __zil_async_group_try_reserve(first_g);
+        void* rb = __zil_async_group_try_reserve(second_g);
+        if (!ra || !rb || ra == rb) return 20;
+        void* ma = __zil_async_scope_alloc_task_reserved((i & 1) ? sc2 : sc1, ra, 256);
+        void* mb = __zil_async_scope_alloc_task_reserved((i & 1) ? sc1 : sc2, rb, 256);
+        if (ma != ra || mb != rb) return 21;
+        void* ta = __zil_async_task_spawn_reserved((i & 1) ? sc2 : sc1, ra, ma, 1, NULL,
+            (void*)immediate_poll, NULL, (void*)0xA, (void*)drop_hook);
+        void* tb = __zil_async_task_spawn_reserved((i & 1) ? sc1 : sc2, rb, mb, 1, NULL,
+            (void*)immediate_poll, NULL, (void*)0xB, (void*)drop_hook);
+        pthread_t fa, fb;
+        if (pthread_create(&fa, NULL, finish_thr, ta) != 0) return 22;
+        if (pthread_create(&fb, NULL, finish_thr, tb) != 0) return 23;
+        __zil_async_task_drop_handle(ta);
+        __zil_async_task_drop_handle(tb);
+        pthread_join(fa, NULL);
+        pthread_join(fb, NULL);
+        if (__zil_async_group_available(g1) != 1 || __zil_async_group_available(g2) != 1) return 24;
+    }
+
+    if (g_drops != 3 + 400) return 25;
+    drain_and_drop_scope(sc1);
+    drain_and_drop_scope(sc2);
+    __zil_async_group_drop(g1);
+    __zil_async_group_drop(g2);
+    return 0;
+}
+"#;
+    let c_path = dir.join("two_scope_aba.c");
+    std::fs::write(&c_path, harness_c).expect("write two_scope_aba.c");
+
+    let annotate_ir = |ir: &str, attr: &str| -> String {
+        ir.lines()
+            .map(|line| {
+                if line.starts_with("define ") && line.ends_with(" {") {
+                    format!("{} {attr} {{", &line[..line.len() - 2])
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    // Run plain O1 + ASAN/LSAN + TSAN (with LLVM IR sanitizer instrumentation).
+    for (label, extra_flags, ir_attr, env_pair) in [
+        ("o1", vec!["-O1"], None, None),
+        (
+            "asan",
+            vec!["-O1", "-g", "-fsanitize=address"],
+            Some("sanitize_address"),
+            Some(("ASAN_OPTIONS", "detect_leaks=1:halt_on_error=1")),
+        ),
+        (
+            "tsan",
+            vec!["-O1", "-g", "-fsanitize=thread"],
+            Some("sanitize_thread"),
+            Some(("TSAN_OPTIONS", "halt_on_error=1")),
+        ),
+    ] {
+        let ll_for_build = match ir_attr {
+            Some(attr) => {
+                let p = dir.join(format!("rt_two_{label}.ll"));
+                std::fs::write(&p, annotate_ir(&rt_ir, attr)).expect("write instrumented rt_two");
+                p
+            }
+            None => rt_ll.clone(),
+        };
+        let exe = dir.join(format!("two_scope_aba_{label}"));
+        let mut cmd = std::process::Command::new("clang");
+        cmd.args(&extra_flags)
+            .args(["-pthread", "-Wno-override-module"])
+            .arg(&ll_for_build)
+            .arg(&c_path)
+            .args(["-o"])
+            .arg(&exe);
+        let cc = cmd.output().expect("invoke clang");
+        assert!(
+            cc.status.success(),
+            "two-scope ABA build ({label}) failed:\n{}",
+            String::from_utf8_lossy(&cc.stderr)
+        );
+        let mut run_cmd = std::process::Command::new(&exe);
+        if let Some((k, v)) = env_pair {
+            run_cmd.env(k, v);
+        }
+        let run = run_cmd.output().expect("run two-scope ABA harness");
+        assert_eq!(
+            run.status.code(),
+            Some(0),
+            "two-scope two-group ABA harness ({label}) failed: {:?}\nstdout: {}\nstderr: {}",
+            run.status,
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
