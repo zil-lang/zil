@@ -1,6 +1,6 @@
 # ZIL 编译器架构与实现合同
 
-> 适用规范版本：**`ZIL-0.9`** · 语言语义总权威：[`_zil_design.md`](../../_zil_design.md) · 中段内核合同：[`spec/semantic-kernel.md`](../../spec/semantic-kernel.md) · 降低合同：[`spec/source-lowering.md`](../../spec/source-lowering.md) · 依赖边约束：[`policy/dependencies.json`](../../policy/dependencies.json)
+> 适用规范版本：**`ZIL-0.10`** · 语言语义总权威：[`_zil_design.md`](../../_zil_design.md) · 中段内核合同：[`spec/semantic-kernel.md`](../../spec/semantic-kernel.md) · 降低合同：[`spec/source-lowering.md`](../../spec/source-lowering.md) · 依赖边约束：[`policy/dependencies.json`](../../policy/dependencies.json)
 
 本文规定 ZIL 主编译器的内部架构、阶段职责、分析/核验算法、增量编译与缓存架构、以及 LLVM/目标后端降低合同。
 
@@ -125,6 +125,6 @@ Syntax → CoreAST → TypedCFG / Body IR → 候选证书（Solve） → Verifi
 
 以下事项属于**当前实现策略或 profile 限额**，而非永久语言语义限制（当前 Alpha 支持边界以 [`docs/guide/supported-language.md`](../guide/supported-language.md) 为准）：
 
-- **Trait 与多态策略**：保留名义 trait 与固定 impl 选择；需要多套算法策略时优先采用显式策略参数/包装类型，不引入作用域隐式搜索。泛型主路径保持单态化；任何按布局去重或存在化实验均不得合并不同 `Drop`、名义身份、错误或调用合同。
+- **Trait 与多态策略**：保留名义 trait、固定 impl 选择与 `ZIL-0.10` 受限跨包 Implied Bounds（预展开记忆化入 `EffectiveAdtSig`/`EffectiveFnSig`，见 [`spec/traits.md`](../../spec/traits.md) §4 与 [`spec/semantic-kernel.md`](../../spec/semantic-kernel.md) §10.6）；需要多套算法策略时优先采用显式策略参数/包装类型，不引入作用域隐式搜索。泛型主路径保持单态化；后续针对布局与合同等价实例（含域擦除）的机器码共享或预算化特化实验，不得合并不同 `Drop`、名义身份、错误、挂起或调用合同；增量失效演进目标为将 `global_coherence_fp` 拆分为按 trait/类型粒度的依赖指纹并隔离导出内联体与普通实现体。
 - **控制效果与代数效应**：当前 `effects(...)` 仅表示访问/失效/阻塞/挂起等静态效果合同，不包含可捕获/多次恢复的用户代数效应；若未来引入，须与 `ZIL-ASYNC` 的帧、取消、清理与重入规则联合证明。
 - **当前 Profile 数值限额（非永久语言上限）**：例如 Alpha 档位下 64 态用户协议域、4 层嵌套字段投影路径、512 槽固定共享地址数组与默认编译工作配额（`validation/language-alpha-resource-profile.json`），均属于当前验证器/实现配置边界，可在不改变语言语义的前提下随实现演进放宽。

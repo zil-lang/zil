@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "rule_version": "ZIL-0.9",
+  "rule_version": "ZIL-0.10",
   "purpose": "Single machine-readable authority manifest separating language specification, compiler contracts, and validation contracts; tools/update-indexes.py and tools/check-plan.py derive normative_hash from this manifest.",
   "tiers": {
     "language_spec": [
@@ -10,19 +10,9 @@
       "spec/grammar.ebnf",
       "spec/attributes.json",
       "spec/diagnostics.json",
-      "spec/affine-mutex.md",
-      "spec/async.md",
-      "spec/closure-receiver-borrows.md",
-      "spec/dyn-implementation-witnesses.md",
-      "spec/error-union-construction.md",
-      "spec/owned-dyn-storage.md",
-      "spec/reserved-module-trait-names.md",
-      "spec/returned-capture-provenance.md",
+      "spec/traits.md",
       "spec/scope.md",
-      "spec/semantic-scopes.md",
-      "spec/shared-dyn-dispatch.md",
-      "spec/syntax.md",
-      "spec/trait-method-lending.md"
+      "spec/async.md"
     ],
     "compiler_contracts": [
       "docs/architecture/compiler.md",

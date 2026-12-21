@@ -1,13 +1,13 @@
 # ZIL 语言规范与参考（ZIL Language Specification）
 
-> 规范版本：**`ZIL-0.9`** · 本文是 ZIL 源语言语义与形式安全模型的唯一文字权威源。本规范定义终态语言要求，当前实际可用范围与 profile 限额见 [`docs/guide/supported-language.md`](docs/guide/supported-language.md)。
+> 规范版本：**`ZIL-0.10`** · 本文是 ZIL 源语言语义与形式安全模型的唯一文字权威源。本规范定义终态语言要求，当前实际可用范围与待落地 `0.10` 项状态见 [`docs/guide/supported-language.md`](docs/guide/supported-language.md)。
 
 ## 0. 规范权威、附件边界与写作约定
 
 1. **四层文档分工**：
    - **语言规范与参考（本文件）**：定义 ZIL 源语言语法、类型系统、表达式与控制流、所有权/借用/协议合同、清理、编译期计算、并发/异步/FFI 及附录 A 形式语义模型。任何符合本规范的编译器实现（含未来自举重写实现）都必须遵守本文件。
-   - **规范附件（[`spec/README.md`](spec/README.md)）**：[`spec/grammar.ebnf`](spec/grammar.ebnf)（文法产生式）、[`spec/attributes.json`](spec/attributes.json)（属性注册表）、[`spec/diagnostics.json`](spec/diagnostics.json)（稳定诊断码）以及正文具名引用的语言细则附件。若细则与本文件冲突，以本文件为准并同步修订附件。
-   - **编译器架构与内部合同**：[`docs/architecture/compiler.md`](docs/architecture/compiler.md)（`ZIL-ARCH` / `ZIL-LOWERING`）、[`spec/semantic-kernel.md`](spec/semantic-kernel.md)、[`spec/source-lowering.md`](spec/source-lowering.md)、[`spec/interfaces.json`](spec/interfaces.json) 与 [`policy/dependencies.json`](policy/dependencies.json)，规定主编译器的内部表示、可替换分析算法、缓存与 LLVM 后端合同。
+   - **规范附件（[`spec/README.md`](spec/README.md)）**：机器可读附件（[`spec/grammar.ebnf`](spec/grammar.ebnf)、[`spec/attributes.json`](spec/attributes.json)、[`spec/diagnostics.json`](spec/diagnostics.json)、[`spec/authority-manifest.json`](spec/authority-manifest.json)）与三份专题语言规范（[`spec/traits.md`](spec/traits.md)、[`spec/scope.md`](spec/scope.md)、[`spec/async.md`](spec/async.md)），全部共享统一版本 `ZIL-0.10`。若专题规范与本文件冲突，以本文件为准并同步修订附件。
+   - **编译器架构与内部合同**：[`docs/architecture/compiler.md`](docs/architecture/compiler.md)（`ZIL-ARCH` / `ZIL-LOWERING`）、[`spec/semantic-kernel.md`](spec/semantic-kernel.md)、[`spec/source-lowering.md`](spec/source-lowering.md)、[`spec/analysis-inventory-sharing.md`](spec/analysis-inventory-sharing.md)、[`spec/interfaces.json`](spec/interfaces.json) 与 [`policy/dependencies.json`](policy/dependencies.json)，规定主编译器的内部表示、可替换分析算法、缓存与 LLVM 后端合同。
    - **设计决定、指南与验证**：设计动机与竞品基线见 [`docs/decisions/design-goals.md`](docs/decisions/design-goals.md)；使用导览见 [`docs/guide/`](docs/guide/quickstart.md)；产品门与符合性资产见 [`validation/README.md`](validation/README.md) 与 [`conformance/index.json`](conformance/index.json)；任务协调位于独立 `goal` 分支。
 2. **规范用语**：
 
@@ -74,29 +74,30 @@ fn demo() -> i32 {
 上例与 ZIL 所有权模型的四条核心原则：
 - **所有权与隐式移动**：`struct` 声明拥有值；满足 `Copy` 的值按位复制，其余非 `Copy` 值（如 `Vec<T>`、`Box<dyn Tr>`、实现 `Drop` 或 `Linear` 的类型）在按值传递、返回或赋值时隐式移动，源位置移空，离开作用域时确定性清理（`Drop` 按逆序运行；`Linear` 值在正常路径不得隐式丢弃，仅能在失败路径经 `abandon` 清理）。
 - **借用与安全律**：共享借用 `x^: T^` 允许并存读，独占借用 `x~: T~` 独占读写权限；同一位置在任意时刻要么允许多份共享借用，要么至多一份独占借用（无冲突写）。借用仅在最后一次使用前保活，域参数 `<@a>` 将返回借用或域指针的来源与输入绑定。
-- **域即作用域（`T@p` 与 `struct @S`）**：需要共享拓扑、图结构或成组析构的对象通过 `expr@p` 安置到词法域或具名域 `struct @S` 中，获得可自由复制的域指针 `T@p`；退出域时整组统一销毁，单对象不可悬垂，跨函数读写权限由 `with @p^` / `with @p~` / `with self{...}` 静态约束。
+- **域即作用域（`T@p` 与 `struct @S`）**：需要共享拓扑、图结构或成组析构的对象通过 `expr@p` 安置到词法域或具名域 `struct @S` 中，获得可自由复制的域指针 `T@p`（含一等动态域指针 `dyn Trait@p`）；退出域时整组统一销毁，单对象不可悬垂，跨函数读写权限由 `with @p^` / `with @p~` / `with self{...}` 或词法串行执行器 `serial @w { ... }` 静态约束。
 - **零默认托管开销**：不引入 GC、隐式 RC 或隐式装箱；需要跨函数或堆动态多态时显式使用 `Vec<T>`、`Pool<T>`、`Box<dyn Tr>`，需要底层 C ABI 互操作时显式使用 `unsafe` 与裸指针 `T^&` / `T~&`。
 
 ---
 
 <a id="ZIL-SYNTAX"></a>
 
-## 2. 词法结构与源面语法
+## 2. 词法结构、具名语义节点与源面语法
 
-完整文法产生式由 [`spec/grammar.ebnf`](spec/grammar.ebnf) 固定；具名语义节点、表面符号终态、链式处理（`!`、`?.`、`?[`、`??`、`??=`）、裸指针（`T^&`、`T~&`、`c_void`）与 `#name { ... }` 语法扩展由 [`spec/syntax.md`](spec/syntax.md) 规范。本节概括词法规则、语句终止、优先级与模式绑定。
+完整文法产生式由 [`spec/grammar.ebnf`](spec/grammar.ebnf) 固定。符号只是解析器表层的缩写：解析器仅产出具名语义节点，`zil-syntax` 维护唯一的「写法 ↔ 节点」对照表（`SYNTAX_TABLE`），同时驱动解析、规范打印、诊断渲染与 `zil fix` 迁移；下游阶段（`zil-typeck`、`zil-solve`、`zil-check`、`zil-ir`、`zil-backend-llvm`、`zil-interp`、`zil-ide`）仅识别具名节点，禁止直接匹配词法记号或运算符字面量（由 `tools/check-architecture.mjs` 强制检查）。全部有效 `.zil` 语料满足 `parse -> print -> parse` 节点结构等价（忽略源码区间）。
 
 ### 2.1 词法、注释、标识符与换行
 
-- **编码与注释**：源码为 UTF-8。支持单行注释 `//` 与可嵌套块注释 `/* ... */`。`#` 是编译期指令与语法扩展前缀，不是注释符。
+- **编码与注释**：源码为 UTF-8。支持单行注释 `//` 与可嵌套块注释 `/* ... */`。`#` 是编译期指令、匿名静态泛型（`#Trait`）与语法扩展前缀，不是注释符。
 - **标识符与域参数**：`IDENT` 遵循 Unicode `XID_Start` / `XID_Continue` 加 `_`；域/来源参数统一写作 `<@a>`、`for<@a>`，类型后缀写作 `T^a`、`T~a`、`T@p`。
-- **最长匹配与语句终止**：`!=`、`??`、`??=`、`?.`、`?[`、`.*`、`.^&`、`.~&`、`|^`、`|^=` 按最长匹配切分为独立记号。分号 `;` 与逻辑换行 `NEWLINE` 均可终止语句。行末出现二元运算符、`,`、`.`、`=`、`->`、`=>` 或 `|>` 时自动续行；行首 `(`、`[`、`.` 不向上一行反向拼接。`return` 与其操作数必须在同一逻辑行开始；普通具名函数没有隐式尾表达式返回。
+- **最长匹配与语句终止**：`!=`、`??`、`??=`、`?.`、`?[`、`.*`、`.^&`、`.~&`、`|^`、`|^=`、`Fn^`、`Fn~` 按最长匹配切分。`&` 仅作按位与，`*` 仅作乘法，`^` 与 `~` 仅作借用/指针与闭包权限后缀。分号 `;` 与逻辑换行 `NEWLINE` 均可终止语句；行末出现二元运算符、`,`、`.`、`=`、`->`、`=>` 或 `|>` 时自动续行；行首 `(`、`[`、`.` 不向上一行反向拼接。`return` 与其操作数必须在同一逻辑行开始；普通具名函数没有隐式尾表达式返回。
+- **类型后缀组合**：原则为**前缀表示值运算（及编译期 `#`），后缀表示指针、投影或控制**，类型与表达式保持一致（若 `x: T`，则 `x^: T^`、`x~: T~`、`x@p: T@p`、`x.^&: T^&`、`x.~&: T~&`）。类型后缀从左到右组合：`T@?` 为可选域指针，`T?@` 为装有可选值的槽，`T??`（词法 `??` 在类型位置拆分为两层 `Optional`）为嵌套可选；`!` 在类型中结合最松，成功类型在前、错误类型在后（`T!E`、`T?!E`、`T!(E1 | E2)`）。
 - **泛型实参**：类型位置写 `T<A, B>`、`S<@a, T>`；值与表达式位置统一写 `make::<u8, 32>(...)` 与 `Buffer::<u8>.new(...)`，消除 `<` 与比较运算的歧义。
 
 ### 2.2 字面量与运算符优先级
 
 - **整数与浮点字面量**：十进制/进制整数字面量无上下文约束时默认 `i32`，可带显式后缀（`u8`..`usize`、`i8`..`isize`）表达完整值域（含最小负值）。浮点字面量无上下文约束时默认 `f64`，十进制字面量按 IEEE-754 nearest ties-to-even 舍入一次，有限字面量溢出至无穷诊断为错误。
 - **字符串字面量**：运行期普通字符串字面量具有程序静态存储期，类型为不可变字节切片 `[u8]^`（静态来源）；允许内嵌 NUL，不追加终止符，不隐式堆分配。拥有可变字符串通过标准库 `std.string` 显式构造。
-- **运算符优先级（高 → 低）**（完整对照见 [`spec/syntax.md`](spec/syntax.md)）：
+- **运算符优先级（高 → 低）**：
   1. 后缀：`.`、`.*`、`.^&`、`.~&`、`?.`、`?[`、`::<>`、`()`、`[]`、`^`、`~`、`@`、`!`
   2. 前缀：`!`（布尔逻辑非 / 整数按位取反）、`-`
   3. 乘除余：`*`、`/`、`%`、`*%`
@@ -107,14 +108,54 @@ fn demo() -> i32 {
   8. 空替代：`??`（右结合，惰性求值右侧）
   9. 比较与相等：`==`、`!=`、`<`、`<=`、`>`、`>=`
   10. 逻辑：`&&` → `||`
-  11. 管道：`|>`（左结合）
+  11. 管道与后置匹配：`|>`、`match { ... }`（同级左结合）
   12. 闭包箭头体：`=>`
+
+- **显式不引入 `:>` 数值转换符**：数值转换统一采用后缀字面量（`123i32`）、显式检查转换构造（`i32(x)` / `x |> i32`）与语义化具名方法（`truncate` / `saturate` / `try_from`），不新增 `:>` 运算符。
 
 ### 2.3 绑定、赋值与模式
 
-- **绑定**：`let` 声明不可重绑定局部变量；允许重绑定、写入字段、形成 `x~` / `x.~&` 或执行整值替换的变量必须声明为 `var`。绑定性与所指目标的外部访问权限分开判定。
+- **绑定与形参 `var`**：`let` 声明不可重绑定局部变量；允许重绑定、写入字段、形成 `x~` / `x.~&` 或执行整值替换的变量必须声明为 `var`。函数按值形参支持局部 `var`（如 `fn run(var cb: #Fn~() -> void)`），仅影响被调方局部绑定可变性，不进入 ABI、Trait 匹配或跨包有效签名。绑定性与所指目标的外部访问权限分开判定。
 - **赋值语句**：`=`、复合赋值（`+=`..`|^=`）、空写回 `a ??= v` 与可选链写入 `a?.f = rhs` 均为语句，不产生值。执行顺序固定：先各求值一次左值接收者与索引，再求值右值表达式（`??=` 与 `a?.f = rhs` 仅在非短路分支求值右值），准备全部成功后写入目标并结算旧值。
 - **模式**：支持标识符、字面量、通配 `_`、元组 `(a, b)`、具名记录 `S { field: pat }`、记录式/元组式枚举 `E.V { ... }` / `E.V(...)`、`Option`、错误联合 `.ok(pat)` / `.err(pat)`、后缀借用/解引用模式 `p^` / `p~` 以及非空绑定 `p?`（可组合为 `p^?`、`p~?`）。`p^` / `p~` 直接取得真实活动位置地址，不复制载荷到临时值。
+
+### 2.4 具名语义节点对照与退场语法
+
+| 写法 | 具名节点 |
+| --- | --- |
+| `T^`、`T^p` / `T~`、`T~p` | `Ref { ty, unique: false/true, source: Option<p> }` |
+| `T@`、`T@p` | `ScopePtr { ty, scope: Option<p> }` |
+| `T?` / `T!E` | `Optional { ty }` / `ErrorUnion { ok: T, err: E }` |
+| `T^&` / `T~&` | `RawPtr { ty, write: false/true }` |
+| `#Trait`、`(#A + B)^` | `AnonymousBound { bounds }` |
+| `Fn^(A) -> R` / `Fn~(A) -> R` / `Fn(A) -> R` | `CallableType { mode: Shared/Exclusive/Once, params, ret }` |
+| `dyn Trait^` / `dyn Trait~` / `dyn Trait@p` | `DynType { target }` + 后缀 `Ref`/`ScopePtr` |
+| `x^` / `x~` / `x.*` | `Borrow { expr, unique: false/true }` / `Deref { expr }` |
+| `x@`、`x@p` | `Place { expr, scope: Option<p> }` |
+| `x.^&` / `x.~&` | `AddrOf { expr, write: false/true }` |
+| `x!` | `Propagate { expr }` |
+| `x?.f`、`x?.m(a)`、`x?[i]` | `OptionalChain { expr, postfix }` |
+| `x ?? d` / `a ??= v` | `Coalesce { expr, else_expr }` / `CoalesceAssign { target, value }` |
+| `expr match { ... }` | `MatchExpr { scrutinee, arms }` |
+| `!x` / `-x` / `a \|^ b` / `a \|^= b` | `Not` / `Neg` / `Xor` / `XorAssign` |
+| `struct @S` / `struct @S: u32` / `: u16` | `ScopeStruct { name, addr: Native/U32/U16 }` |
+| `<@s>` / `for<@s>` | `ScopeParam { name }` / `ForScope` |
+| `@p^`、`@p~`、`@p{...}` / `@g { ... }` / `with ...` | `Access` / `Merge` / `Contract` |
+| `go`、`select`、`sync`、`serial @w { ... }`、`with sync` | `Go` / `Select` / `SyncBlock` / `SerialBlock` / `Contract` |
+| `#name { ... }` | `SyntaxExt { name, body }` |
+
+- **退场旧写法**：`&T`、`&mut T`、`&x`、`&mut x`、`*x`、`x?`（传播）、`~x`、`a ^ b`、`a ^= b`、`ref p`、`ref mut p`、`<life a>`、`'a`、`error_ok`、`error_err`、`with x = expr { ... }`、`name! { ... }`、`Transfer`、`Sync`、以及 `ZIL-0.10` 退场的 `FnMut`、`FnOnce`、类型位置 `impl Trait` 与前置 `match expr { ... }` 一律静态拒绝并输出指向新写法的迁移诊断（配合 `zil fix` 自动迁移）。
+
+### 2.5 空值/错误链式处理与裸指针边界
+
+- **可失败值链式处理（作用于最外一层 `T?` / `T!E`）**：
+  - **传播 `x!`**：只做早退，从不 panic。`T!E` 要求所在函数或闭包返回 `U!F` 且 `E` 与 `F` 相同或为 `F` 匿名联合的成员/子联合；`T?` 要求返回 `U?` 或 `U?!F`（返回 `.ok(Option.None)`）；在返回 `U!E` 的函数中传播 `T?` 静态报错并提示 `x.ok_or(e)!`。
+  - **可选链 `x?.f`、`x?.m(a)`、`x?[i]`**：遇到空值或错误即短路跳过其后整条后缀链；链中 `!`、调用、成员与下标仅在未短路时求值。结果展平但不剥离泛型形参 `T`（保持参数多态性）：仅有空值得 `R?`，仅有错误得 `R!(E1 | E2 ...)`，两者皆有得 `R?!(E1 | E2 ...)`。链式赋值 `a?.f = rhs` 只求值一次 `a`，为空时跳过右侧与写入。
+  - **空替代 `x ?? d` 与写回 `a ??= v`**：`??` 右结合、右侧惰性求值，作用于 `T?` 与 `T!E`（后者丢弃错误值），右侧可为 `T`、另一可失败值或发散表达式；`a ??= v` 仅作用于可变 `T?` 位置，左侧只求值一次。强制取值统一用 `.unwrap()` / `.expect(msg)`。
+- **裸指针与 `unsafe` 边界**：
+  - 类型为 `T^&`（只读）、`T~&`（可读写）与不透明目标 `c_void`（仅允许出现在裸指针之后，禁止按值构造、传递或解引用）；`T^&?` / `T~&?` 在 ABI 与代码生成中采用零值空指针优化（单一机器指针，空为 `null`）。
+  - 取裸地址 `x.^&`（任意具址位置）与 `x.~&`（须可变）本身安全，**不建立借用、不延长存活期、不产生 loan**。`T~& -> T^&`、`T^ -> T^&`、`T~ -> T~&`、`T~ -> T^&`、转 `c_void^&`/`c_void~&` 以及 `.cast_const()`、`.addr()`、`==`、`!=` 均安全。
+  - 解引用 `p.*`、偏移 `p.add(n)`、可写升级 `.cast_mut()` 与跨类型重解释 `.cast::<U>()` 必须在 `unsafe { ... }` 块内执行；经 `T^&` 写入恒为编译错误（即使在 `unsafe` 内）。`zil-check` 沿 CFG 独立跟踪 `unsafe` 嵌套深度，拒绝任何深度 0 的不安全裸指针操作或出口/汇合深度失衡。裸指针默认不满足 `Send`/`Share`。
 
 ---
 
@@ -148,13 +189,13 @@ fn demo() -> i32 {
 
 ### 4.1 拥有值、借用、域指针与裸指针
 
-ZIL 的全部源语言类型统一归属以下四类形式（完整定义与安全律见 [`spec/scope.md`](spec/scope.md) 与 [`spec/syntax.md`](spec/syntax.md)）：
+ZIL 的全部源语言类型统一归属以下四类形式（完整定义与安全律见 [`spec/scope.md`](spec/scope.md) 与 §2.5）：
 
 | 形式 | 源语言写法 | 赋值与表示语义 |
 | --- | --- | --- |
 | 拥有值 | 标量、普通 `struct`、`enum`、元组、`[T; N]`、`Vec<T>`、`Pool<T>`、`Box<dyn Tr>` | 满足 `Copy` 时按位复制，否则按值隐式移动消费；内联布局，离开作用域确定性清理 |
 | 借用 | `T^`、`T^a`、`T~`、`T~a`、`[T]^`、`[T]~`、`dyn Tr^`、`dyn Tr~` | 指向存活位置的只读共享或独占可变窗口；遵守无冲突读写与来源界限 |
-| 域指针 | `T@`、`T@p`、`struct @S` 内句柄 | 指向词法域或具名域 `struct @S` 中对象的可复制句柄；退出域时整组统一销毁，访问受 `with @p` 约束 |
+| 域指针 | `T@`、`T@p`、`dyn Tr@p`、`struct @S` 内句柄 | 指向词法域或具名域 `struct @S` 中对象的可复制句柄（含标量安置与动态域指针）；退出域时整组统一销毁，访问受 `with @p` 或 `serial @w {}` 约束 |
 | 裸指针 | `T^&`、`T~&`、`c_void^&`、`c_void~&` | 底层 C ABI 与不安全操作地址；取址不建立借用，解引用与指针算术必须在 `unsafe` 内完成 |
 
 - 普通 `struct` 即可携带任意拥有字段、`impl Drop` 或 `impl Linear`；需要成组析构与共享图拓扑时声明 `struct @S { ... }`（紧凑域可带 `: u32` / `: u16` 索引宽度）。
@@ -186,7 +227,7 @@ ZIL 的全部源语言类型统一归属以下四类形式（完整定义与安�
 
 - **元组、数组与切片**：`(A, B)` 为位置聚合；`[T; N]` 为定长内联数组。`[T]^` / `[T]~` 为 `{ptr, i64 len}` 借入切片窗口，通过 `a[lo..hi]^` / `a[lo..hi]~` 创建，先检查 `0 <= lo <= hi <= len`；裸 `[T]` 不可按值传递。
 - **`Option<T>`（`T?`）**：`T?` 等价于内建 `Option<T>`（`Option.None()` / `Option.Some(v)`），支持可选链 `x?.f` / `x?[i]`、空替代 `x ?? d` 与为空写回 `a ??= v`，无隐式装箱或隐式 `Some` 包装。
-- **`ErrorUnion`（`T!E`）**：成功类型在前、错误类型在后，保持独立 tag（即使载荷类型相同）。期望类型确定时支持隐式注入，显式构造使用 `.ok(v)` / `.err(e)`，模式使用 `.ok(pat)` / `.err(pat)`。后缀 `!` 剥去最外一层错误联合或可选值，成功则取出载荷，失败则沿返回出口传播并在退出前清理已建拥有值。细则见 [`spec/syntax.md`](spec/syntax.md) 与 [`spec/error-union-construction.md`](spec/error-union-construction.md)。
+- **`ErrorUnion`（`T!E`）**：成功类型在前、错误类型在后，即使完整载荷类型相同也保持独立 tag。显式构造使用 `.ok(v)` / `.err(e)`（须在期望 `T!E` 上下文中校验对应载荷，降为 `MakeErrorUnion` 且不授予额外权限）；期望类型唯一确定时支持隐式注入（含向 `T!(E1 | E2)` 的唯一错误成员注入），两臂同型时裸值报歧义。泛型定义期按符号类型确定的分支选择在代入后保持不变（即使具体实例化使两臂同型也不重猜 tag），未使用定义须证明声明类型义务。仅构造、转交并清理被选中的活动分支；`.ok(pat)` / `.err(pat)` 与核验器在读取或消费载荷前均独立证明当前活动 tag（不凭载荷同型推断 tag）。后缀 `!` 剥去最外一层错误联合或可选值，成功取出载荷，失败沿返回出口传播并先清理已建拥有值（见 §2.5）。
 - **匿名 Sum（`A | B`）**：安全带 tag 结构化联合，展平并按完整类型身份规范排序，拒绝重复成员（非 C raw union）。含任一拥有变体的 `enum` 或 Sum 整体非 `Copy`。
 
 ### 4.4 `Vec<T>`、`Vec<u8>` 与 `Pool<T>` 显式拥有存储
@@ -227,16 +268,18 @@ ZIL 的全部源语言类型统一归属以下四类形式（完整定义与安�
 
 <a id="ZIL-PIPE"></a>
 
-### 5.4 管道与元组展开
+### 5.4 管道、后置 `match` 与元组展开
 
-- **管道（`|>`）**：`left |> target` 左结合，先求值 `left` 一次，再求值 `target` 一次，将前者作为唯一实参调用后者（不自动柯里化、不自动展开元组、不隐式插入 `!` 或挂起；匿名函数作为右操作数时需加括号）。
+- **管道（`|>`）与后置 `match`**：`Pipeline = Or, { ("|>", Or) | ("match", MatchBody) }`，两者同级左结合，可自然串联（如 `x |> parse match { .ok(v) => v, .err(e) => fallback(e) } |> format`）。
+  - `left |> target` 先求值 `left` 一次，再求值 `target` 一次，将 `left` 作为唯一实参调用 `target`（不自动柯里化、不自动向右侧已有调用表达式插参、不自动展开元组、不隐式插入 `!` 或挂起；匿名函数作为右操作数时需加括号）。
+  - `value match { pat [if guard] => arm, ... }` 作为正式表达式（亦可在语句位置直接求值丢弃 `void` 结果）；分支块 `{ ... tail }` 支持不带分号的尾表达式产出分支值（不按闭包规则改写为 `Return`）；对结果做后缀调用需显式括号 `(x match { ... }).len()`。
 - **元组展开**：调用实参支持 `...tuple` 显式展开，按元组索引顺序生成确定个数实参，并逐元素核验传递模式与所有权。
 
 <a id="ZIL-CFG"></a>
 
 ### 5.5 控制流、模式匹配与递归
 
-- **控制流语句**：支持 `if` / `if let`、`while` / `while let`、`for pat in expr`、`loop`、`match`、`@g { ... }`（域并入块）、`sync { ... }`、`break`、`continue`、`return`、`defer` 与 `unsafe { ... }`。
+- **控制流**：支持 `if` / `if let`、`while` / `while let`、`for pat in expr`、`loop`、后置 `expr match { ... }`、`@g { ... }`（域并入块）、`sync { ... }`、`serial @w { ... }`（词法串行执行器）、`break`、`continue`、`return`、`defer` 与 `unsafe { ... }`。
 - **穷尽与安全匹配**：`match` 必须覆盖所有合法变体；所有判别观察与守卫在字段绑定或移动前完成，匹配失败的分支不得提前消费 scrutinee。
 - **分支与循环语义**：不可达源码仍须通过类型检查；实际安全效果仅沿可达路径传播。循环中每轮新建立的拥有值在跨回边前必须清理、移动至目标槽或由 `Option`/容器显式承接；`break`、`!` 与错误出口仅按已实际初始化部分清理（`Linear` 值在失败出口经 `abandon` 清理）。
 - **递归与配额**：递归调用按已声明签名与有效合同作部分正确性归纳（语言不要求证明运行期终止），但有限执行前缀必须满足全部借用、域与清理前提。编译期类型/常量/特化展开受逻辑配额约束，超限报 `ResourceLimit`（不得生成可执行产物，且结果不随墙钟或缓存冷热变化）。
@@ -244,6 +287,8 @@ ZIL 的全部源语言类型统一归属以下四类形式（完整定义与安�
 ---
 
 ## 6. 函数、闭包、泛型与 Trait
+
+> 完整规范与判例见专题规范 [`spec/traits.md`](spec/traits.md)。
 
 ### 6.1 函数声明与 `with` 合同头
 
@@ -258,7 +303,7 @@ ZIL 的全部源语言类型统一归属以下四类形式（完整定义与安�
 
 <a id="ZIL-CAPTURE"></a>
 
-### 6.2 闭包、捕获规则与调用能力
+### 6.2 闭包、捕获规则与统一调用协议（`Fn^` / `Fn~` / `Fn`）
 
 闭包写为 `x => expr`、`(x: T) => expr`、`() => { ... }`，可在参数前加 `move`、参数后加 `-> R`。闭包块体末尾不带分号的表达式（含末尾 `if`/`else`）作为返回值。先解析名字与类型，再按正文用途确定捕获；返回、存储或异步目标仅检查所得环境，不反向修改捕获方式：
 
@@ -272,29 +317,30 @@ ZIL 的全部源语言类型统一归属以下四类形式（完整定义与安�
 
 精确路径规则：普通内联字段可精确捕获并合并同源前缀；借用 `T^`/`T~` 在首次解引用处截断。捕获字段按首次出现源码序排列并按逆序清理；环境构造失败仅清理已移入字段。
 
-闭包调用能力由内建名义协议 `Fn(A...) -> R`（共享环境）、`FnMut(A...) -> R`（独占环境）与 `FnOnce(A...) -> R`（消费环境）表示，支持 `Fn → FnMut → FnOnce` 单向适配（不削弱借用、域与挂起约束）。普通调用按 `Fn → FnMut → FnOnce` 静态确定一次模式，检查失败不回退。`FnOnce` 表示至多调用一次，未调用环境仍须准确清理；`Fn` 不隐含纯函数、无重入或线程安全。细则见 [`spec/closure-receiver-borrows.md`](spec/closure-receiver-borrows.md) 与 [`spec/returned-capture-provenance.md`](spec/returned-capture-provenance.md)。
+闭包调用能力统一到普通方法的三种接收者权限，废除 `FnMut` / `FnOnce`：内建名义协议 `Fn^(A...) -> R`（共享环境 `self^`）、`Fn~(A...) -> R`（独占环境 `self~`）与 `Fn(A...) -> R`（消费环境 `self`），支持 `Fn^ → Fn~ → Fn` 单向适配（不削弱借用、域与挂起约束）。支持借用转发（`F^: Fn^`、`F~: Fn~`）、按值局部 `var` 形参以及输出投影 `-> _` / `F.Output`。`Fn` 表示允许消费调用（至多一次，未调用环境仍须准确清理）；`Fn^` 仅约束闭包自身环境，不隐含纯函数、无重入或线程安全（仍可经域指针修改共享域状态）。细则见 [`spec/traits.md`](spec/traits.md) §2–§3。
 
-### 6.3 函数指针、Opaque 返回与动态抽象
+### 6.3 函数指针、匿名静态泛型（`#Trait`）与动态抽象（`dyn`）
 
-- **薄函数指针**：`fn(A, B) -> R` 无环境，仅接受无捕获且 ABI 兼容的函数或闭包，不隐式堆装箱。
-- **Opaque 返回（`-> impl Trait`）**：在每个定义及泛型实例下对应唯一具体类型，所有可达 `return` 必须同型；导出合同完整保留借用来源、域摘要、清理、同步/挂起与错误边界。
-- **借入动态派发（`dyn Trait^` / `dyn Trait~`）**：表示为 `{receiver ptr, immutable vtable ptr}`，保留实际接收者来源、父 loan 与方法合同；`dyn Trait^` 不可调用可变槽。细则见 [`spec/shared-dyn-dispatch.md`](spec/shared-dyn-dispatch.md) 与 [`spec/dyn-implementation-witnesses.md`](spec/dyn-implementation-witnesses.md)。
-- **显式拥有动态存储（`Box<dyn Trait>`）**：非 `Copy` 拥有载体，由 `box_new::<dyn Trait>(val)` 显式可失败堆分配（返回 `Box<dyn Trait>!DynCreateError`，失败时同步清理已消费值恰一次）；表示为 `{payload ptr, immutable vtable ptr}`，析构时按真实具体类型清理 payload 再释放堆块。细则见 [`spec/owned-dyn-storage.md`](spec/owned-dyn-storage.md)。
+- **薄函数指针**：`fn(A, B) -> R` 无环境，仅接受无捕获且 ABI 兼容的函数或闭包，满足 `Fn^`，不隐式堆装箱。
+- **匿名静态泛型与不透明返回（`#Trait`）**：`#Trait` 统一表示“一个确定的、匿名的、实现 `Trait` 的编译期具体类型”，由提供值的一方选定（参数位 `#Widget^` / `(#A + B)^` 由调用方决定；返回位 `-> #Iterator<Item = i32>` 由被调方决定，同一实例下所有可达 `return` 必须同型，且有效签名完整保留借用、域摘要、同步/挂起、线程属性与 `Close` 合同）；类型位置旧 `impl Trait` 退场。需在多处绑定同一具体身份时使用具名泛型 `<T: Trait>`。
+- **三层方法级 `dyn` 兼容（无 `?Sized`）**：按 Trait 层 → 方法层（自动分类，默认方法可经单态化 thunk 入虚表，无需 `where Self: Sized`）→ 接收者层判定动态接口；不自动打开 `dyn Trait^ → #Trait^`。
+- **一等域动态指针（`dyn Trait@p`）**：可复制双字句柄 `{data_ptr/offset, vtable_ptr}`；析构归属域析构表（复制句柄绝不重复析构），虚表仅承载动态派发并保留域权限/借用/挂起合同，禁止经可复制 `@p` 直接消费 `self`（`Fn`）。
+- **借入动态派发（`dyn Trait^` / `dyn Trait~`）与显式拥有动态存储（`Box<dyn Trait>`）**：借入动态对保留真实接收者来源、父 loan 与方法合同；`Box<dyn Trait>` 为非 `Copy` 拥有双指针载体，经 `box_new::<dyn Trait>(val)` 显式可失败堆分配并在析构时按真实具体类型同步清理 payload 再释放堆块。完整细则见 [`spec/traits.md`](spec/traits.md) §5–§7。
 
 <a id="ZIL-TRAIT"></a>
 
-### 6.4 泛型、Trait、域参数与可替换表面语法
+### 6.4 泛型、Trait、Implied Bounds、域参数与可替换表面语法
 
-- **名义 Trait 与一致性**：支持方法、默认方法体、Supertrait、关联类型/常量与关联合同。`impl` 遵循孤儿规则（trait 或 `Self` 最外层名义定义属于当前包），已发布实现不得重叠；不支持回溯选择、负约束试探或 impl specialization。未实例化泛型定义与默认方法须在定义期按声明约束独立检查。保留 trait（`Copy`、`Send`、`Share`、`Drop`、`Linear`、`StableAddr`、`SyncOnly`、`Fn*`）排他规则见 [`spec/reserved-module-trait-names.md`](spec/reserved-module-trait-names.md)。
-- **关联约束**：关联等式不得循环自证；内联约束与 `where` 约束语义等价。
-- **域参数与 Lending**：`<@a>` 与 `T^a` / `T~a` / `T@a` 区分环境固定依赖（`Fixed`）与逐调用新鲜依赖（`Invocation`）；可变字段与容器参数保持不变型，禁止缩短表面借期将短命引用写入长命容器。支持函数与 trait 方法 lending、高阶借用函数指针 `for<@a> fn(T^a) -> T^a` 与可变存储持有者。细则见 [`spec/trait-method-lending.md`](spec/trait-method-lending.md)、[`spec/scope.md`](spec/scope.md) 与 [`spec/semantic-scopes.md`](spec/semantic-scopes.md)。
+- **名义 Trait 与一致性**：支持方法、默认方法体、Supertrait、关联类型/常量与关联合同。`impl` 遵循孤儿规则（trait 或 `Self` 最外层名义定义属于当前包），已发布实现不得重叠；不支持回溯选择、负约束试探或 impl specialization。未实例化泛型定义与默认方法须在定义期按声明约束独立检查。内建保留能力 Trait（`Copy`、`Send`、`Share`、`Drop`、`Linear`、`StableAddr`、`SyncOnly`、`Fn*`）禁止用户声明或借助模块重写前缀伪装（见 [`spec/traits.md`](spec/traits.md) §8.2 与 [`spec/semantic-kernel.md`](spec/semantic-kernel.md) §10.5）；标准库基础值协议提供 `Eq`、`Hash`、`Ord`。
+- **受限跨包 Implied Bounds 与关联约束**：公开函数签名参数/返回值、`impl` 目标类型中的名义类型声明头约束及 Supertrait 自动进入有效签名并预展开记忆化（禁止函数体推导、私有字段推导与循环自证，见 [`spec/traits.md`](spec/traits.md) §4）。关联等式不得循环自证；内联约束与 `where` 约束语义等价。
+- **域参数与 Lending**：`<@a>` 与 `T^a` / `T~a` / `T@a` 区分环境固定依赖（`Fixed`）与逐调用新鲜依赖（`Invocation`）；可变字段与容器参数保持不变型，禁止缩短表面借期将短命引用写入长命容器。支持函数与 trait 方法逐调用 lending、高阶借用函数指针 `for<@a> fn(T^a) -> T^a` 与可变存储持有者。细则见 [`spec/traits.md`](spec/traits.md) §8 与 [`spec/scope.md`](spec/scope.md) §13。
 - **可替换表面语法（`syntax use`）**：`syntax use path as alias` 绑定锁定清单中的已核语法提供者，通过 `#alias { ... }` 调用，无全局 token 抢占或导入顺序依赖。扩展仅能产生未核 AST/CoreAST 并附卫生作用域与源映射，产物须完整经过后续类型、分析与独立安全核验，不得绕过安全核。
 
 ---
 
 ## 7. 所有权、借用、域与访问安全
 
-> 所有权、借用、域指针（`T@p`、`struct @S` 与紧凑域）、并入块（`@g { ... }`）、线性类型（`Linear` / `?Linear` / `abandon`）、方法与跨包有效签名（`with self{...}` / `with @p`）、`Drop` 全清理合同以及结构路径 TBAA / `noalias` 别名规则由规范附件 [`spec/scope.md`](spec/scope.md) 统一规范；示例与对照见 [`docs/guide/scope-ownership-guide.md`](docs/guide/scope-ownership-guide.md)。
+> 所有权、借用、域指针（`T@p`、`struct @S`、紧凑域与标量域安置）、并入块（`@g { ... }`）、线性类型（`Linear` / `?Linear` / `abandon`）、方法与跨包有效签名（`with self{...}` / `with @p`）、`Drop` 全清理合同、结构路径 TBAA / `noalias` 别名规则及跨阶段语义组合不变量由规范附件 [`spec/scope.md`](spec/scope.md) 统一规范；示例与对照见 [`docs/guide/scope-ownership-guide.md`](docs/guide/scope-ownership-guide.md)。
 
 ### 7.1 所有权转移与构造位置
 
@@ -315,7 +361,7 @@ ZIL 的全部源语言类型统一归属以下四类形式（完整定义与安�
 - **借用窗口（`T^` / `T~`）与域指针（`T@p`）**：
   - `T^` 允许并存读，窗口存续期间禁止任何相交写、移空或重分配（即使物理地址未变）。
   - `T~` 独占目标足迹并暂停父侧冲突资格；重借形成父子窗口层次，禁止把同一 `T~` 复制成两份独立可变权限。
-  - `T@p` 可自由复制句柄，但通过 `T@p` 读取或写入受域 `@p` 的当前访问权限与别名规则约束（`with @p^` / `with @p~`）。
+  - `T@p` 可自由复制句柄，但通过 `T@p` 读取或写入受域 `@p` 的当前访问权限与别名规则约束（`with @p^` / `with @p~` 或 `serial @w {}`）。
   - 仅真实不同字段、不交区间、独立分配或受检分区可构成不交证明；不同变量名、不同泛型参数名或不同未知索引不构成不交证明。一次重分配后新窗口成立，旧切片/地址窗口保持失效（撤销历史 `H` 不可被后续重建抵消）。
 - **`Vec<T>` 共享与独占元素窗口**：
   - `v.at(index: i64)` 与 `v.at_mut(index: i64)` 先按从左到右求值接收者与索引，在运行期核验 `0 <= index < len`（越界进入 checked trap，禁止按 capacity 读未初始化尾部），再形成同步不逃逸的共享/独占元素地址窗口。
@@ -373,10 +419,11 @@ ZIL 的全部源语言类型统一归属以下四类形式（完整定义与安�
 
 ### 9.1 `#` 编译期指令族
 
-`#` 为显式编译期指令族的统一前缀（不提供可变全局编译器状态，也不额外放宽安全规则），分发形式由紧随其后的定界符或关键字决定（必须在同一逻辑行）：
+`#` 为显式编译期语义与静态多态的统一前缀（不提供可变全局编译器状态，也不额外放宽安全规则），分发形式由紧随其后的定界符、Trait 名或关键字决定（必须在同一逻辑行）：
 
 | 形式 | 位置与语义 |
 | --- | --- |
+| `#Trait` / `#Fn...` / `(#A + B)^` | 类型位置的匿名静态泛型输入或不透明静态返回（见 [`spec/traits.md`](spec/traits.md) §1） |
 | `#(expr)` | 表达式或类型位置的编译期求值；`Syntax` 结果仅作数据，不自动插入 |
 | `#{ stmts; yield value }` | 编译期块表达式；`yield` 仅结束本块，不得 `return` 外层运行函数 |
 | `#[name(args)]` | 附着于下一项/字段/变体/形参的属性（见 §9.2） |
@@ -385,6 +432,7 @@ ZIL 的全部源语言类型统一归属以下四类形式（完整定义与安�
 | `#for (x in values) { ... }` | 声明或语句位置有限迭代生成；按迭代序物化，私有声明获卫生身份，公开重名报错 |
 | `#emit expr` | 显式插入带卫生与类别信息的声明或语句列表；产物完整重检 |
 | `#splice(expr)` | 显式物化表达式或类型 `Syntax` |
+| `#name { ... }` | 显式导入的具名语法扩展调用（见 §6.4 / §9.2） |
 
 拒绝裸 `#call()`、`#[1, 2]`（编译期数组写 `#([1, 2])`）、空 `#[]` 与内属性 `#![...]`。
 
@@ -415,20 +463,23 @@ ZIL 的全部源语言类型统一归属以下四类形式（完整定义与安�
 ### 10.1 并发与内存访问规则
 
 - **执行资格与数据竞争自由**：读资格可分份，任何非原子写要求无任何相交读/写持有者。任意两个未同步相交访问若有一方为写，即要求同一份不可复制的执行资格同时存在于两处，静态规则禁止该状态。同步交接必须经真实 happens-before 建立。
-- **跨线程资格**：`Send`（跨线程安全迁移）与 `Share`（跨线程安全共享）由数据、闭包环境、Cleanup 与外部边界联合推导（与 `Linear`、`StableAddr`、`SyncOnly` 同属编译器保留能力 trait，见 [`spec/syntax.md`](spec/syntax.md) 与 [`spec/scope.md`](spec/scope.md) §9）；支持 `impl !Send` / `impl !Share` 显式收窄。仅在当前线程或当前同步域内有效的对象（如 `Cell<T>`、`MutexGuard`、`SyncOnly`、裸指针与 `c_handle`）不得跨线程发送或跨挂起点保留。
+- **跨线程资格**：`Send`（跨线程安全迁移）与 `Share`（跨线程安全共享）由数据、闭包环境、Cleanup 与外部边界联合推导（与 `Linear`、`StableAddr`、`SyncOnly` 同属编译器保留能力 trait，见 [`spec/traits.md`](spec/traits.md) §8.2 与 [`spec/scope.md`](spec/scope.md) §9）；支持 `impl !Send` / `impl !Share` 显式收窄。仅在当前线程或当前同步域内有效的对象（如 `Cell<T>`、`MutexGuard`、`SyncOnly`、裸指针与 `c_handle`）不得跨线程发送或跨挂起点保留。
 - **阻塞与多线程执行**：在异步或多线程上下文中执行可能阻塞 OS 线程的同步工作，统一通过 `blocking(f)` 转交阻塞线程池（要求 `f` 为 `with sync` 且捕获与结果均满足 `Send`），并可通过 `go blocking(...)` 与常规任务并行组合；详见 [`spec/async.md`](spec/async.md) §9。
-- **互斥锁与原子原语**：`Mutex<T>` 基于真实 OS 锁保护临界区，`MutexGuard` 遵循仿射借用、`!Send` 与 `SyncOnly`（不可跨越挂起点持有），锁/解锁失败固定 `abort`。`AtomicI32`/`AtomicI64`/`AtomicU64`/`AtomicUsize`（及 `atomic_scope`）提供真实硬件原子 load/store/fetch_add 与强 `compare_exchange`，显式核验 `Relaxed`/`Acquire`/`Release`/`AcqRel`/`SeqCst` 内存序矩阵。细则见 [`spec/affine-mutex.md`](spec/affine-mutex.md)。
+- **仿射互斥锁（`Mutex<T>` / `MutexGuard`）与原子原语**：
+  - `Mutex<T>` 拥有一份已初始化 `T` 的稳定存储与原生同步对象（构造可失败，失败时同步结算输入清理责任恰一次；不使 `T` 变为 `Copy`）。加锁借入真实 `Mutex` 头并产出仿射守卫 `MutexGuard`（`!Send` 与 `SyncOnly`，不可跨越挂起点持有），其载荷投影是以该守卫为父的独占子借用；显式解锁或隐式清理守卫须在全部子借用结束后消费唯一解锁义务、恢复锁不变量并执行 release 同步（加锁提供 acquire 同步；锁/解锁失败固定 `abort`）。移动守卫同步转移其义务并维持对应 `Mutex` 存活；销毁 `Mutex` 要求无活跃守卫、子借用或可访问它的工作线程，先销毁同步对象再清理载荷与释放存储。跨线程共享 `Mutex<T>^` 要求载荷满足完整 `Send`（含分配器与清理依赖），仅 `T: Share` 不足。内部表示与 Wire46 合同见 [`spec/semantic-kernel.md`](spec/semantic-kernel.md) §10.4。
+  - `AtomicI32`/`AtomicI64`/`AtomicU64`/`AtomicUsize`（及 `atomic_scope`）提供真实硬件原子 load/store/fetch_add 与强 `compare_exchange`，显式核验 `Relaxed`/`Acquire`/`Release`/`AcqRel`/`SeqCst` 内存序矩阵。
 
 <a id="ZIL-ASYNC"></a>
 
-### 10.2 非染色无栈异步、取消与 FFI
+### 10.2 非染色无栈异步、串行执行器、取消与 FFI
 
-- **完整规范见 [`spec/async.md`](spec/async.md)（§1–§12）**（示例与 Rust/Go 对照见 [`docs/guide/async-guide.md`](docs/guide/async-guide.md)）：
+- **完整规范见 [`spec/async.md`](spec/async.md)（§1–§13）**（示例与 Rust/Go 对照见 [`docs/guide/async-guide.md`](docs/guide/async-guide.md)）：
   - **无栈非染色异步**：函数不写 `async`/`.await`，编译器按函数体与跨包有效签名自动推导“可能挂起”属性；普通不挂起函数使用直接 ABI（零异步开销），可能挂起函数使用可恢复双 ABI 与编译期定长稳定帧，自动固定且不在宿主路径产生隐式堆装箱。
-  - **禁止挂起边界**：`sync { ... }` 与 `with sync` 显式禁止挂起；`Drop`、`Linear.abandon`、`defer`、`blocking(...)` 回调与 `extern "C"` 外部函数及回调均不得挂起；`SyncOnly` 值不得跨挂起点存活。
+  - **禁止挂起边界**：`sync { ... }` 与 `with sync` 显式禁止挂起（`sync {}` 仅保证不挂起，不阻止同步回调重入亦非事务块）；`Drop`、`Linear.abandon`、`defer`、`blocking(...)` 回调与 `extern "C"` 外部函数及回调均不得挂起；`SyncOnly` 值不得跨挂起点存活。
   - **结构化任务与等待**：`go expr` 与 `go@s expr` 启动归属于词法任务域的任务 `Task<@s, T>`（支持 `t.wait()`、`t.cancel() -> T?`、`t.is_ready()`）；退出任务域前自动取消并等待所有未完成子任务静止。`select { ... }` 对多路就绪事件竞速并取消未中标分支。
-  - **协作取消、`for` 自动 `close` 与标准库原语**：取消是协作式的，只在取消点（`yield_now()`、等待/阻塞点）生效；清理与返回值交付期间屏蔽取消。`for` 循环离开任何控制流路径时对实现了 `std.iter.Close` 的消费迭代器自动调用 `close(self)`（异步源可据此挂起并完成静止）。标准库 [`lib/std/task.zil`](lib/std/task.zil) 提供零隐式堆的 `Signal`、`Limit`/`Permit<@l>`、`Chan<T>`、`TaskSet<@s, T>`、`task.Mutex<T>`、`sleep*`/`timeout*`、`try_join` 等原语。
-- **设备与 C FFI**：CPU release/acquire 不替代 DMA 映射与设备屏障。`extern "C"` 调用、裸指针解引用/偏移与回调绑定必须位于 `unsafe` 块内（裸指针规则见 [`spec/syntax.md`](spec/syntax.md) 与 [`spec/scope.md`](spec/scope.md) §10），不得跨界 unwind、`longjmp` 或挂起。`T^&`、`T~&`、`c_void^&`、`c_void~&`、`T^&?`（空指针 niche）、`c_handle`（`c_null()`）、`c_wstr`（静态 UTF-16 NUL 终结只读指针）、`extern "C" fn(...) -> T` 与标量类型按目标 C ABI 传递。`unsafe c_with_callback(register, close, f~, body)` 在稳定栈槽上运行同步外部回调循环，关闭确保 no-future 后释放独占借用，无隐式堆分配。
+  - **词法串行执行器（`serial @w { ... }`）**：为具名实例域或词法域按执行片段交接可变访问权，使同域多异步回调无需 `Rc`/`RefCell`/`Mutex` 即可共享修改同域状态；在所有交权边界（挂起、任务完成交付、取消清理、执行器退出）强制核验全交权点借用不变量（含泛型/闭包/容器/不透明/`dyn` 条件域依赖），详见 [`spec/async.md`](spec/async.md) §13。
+  - **协作取消、`for` 自动 `close` 与不透明返回合同**：取消是协作式的，只在取消点（`yield_now()`、等待/阻塞点）生效；清理与返回值交付期间屏蔽取消。`for` 循环离开任何控制流路径时对实现了 `std.iter.Close` 的消费迭代器自动调用 `close(self)`（不透明返回 `-> #Iterator<...>` 在有效签名中自动导出 `Close` 与惰性异步效果合同）。标准库 [`lib/std/task.zil`](lib/std/task.zil) 提供零隐式堆的 `Signal`、`Limit`/`Permit<@l>`、`Chan<T>`、`TaskSet<@s, T>`、`task.Mutex<T>`、`sleep*`/`timeout*`、`try_join` 及事件并发策略组合子。
+- **设备与 C FFI**：CPU release/acquire 不替代 DMA 映射与设备屏障。`extern "C"` 调用、裸指针解引用/偏移与回调绑定必须位于 `unsafe` 块内（裸指针规则见 §2.5 与 [`spec/scope.md`](spec/scope.md) §10），不得跨界 unwind、`longjmp` 或挂起。`T^&`、`T~&`、`c_void^&`、`c_void~&`、`T^&?`（空指针 niche）、`c_handle`（`c_null()`）、`c_wstr`（静态 UTF-16 NUL 终结只读指针）、`extern "C" fn(...) -> T` 与标量类型按目标 C ABI 传递。`unsafe c_with_callback(register, close, f~, body)` 在稳定栈槽上运行同步外部回调循环，关闭确保 no-future 后释放独占借用，无隐式堆分配。
 
 ---
 

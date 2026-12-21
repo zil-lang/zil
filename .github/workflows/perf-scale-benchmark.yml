@@ -147,14 +147,14 @@ jobs:
               --json-out "$OUT/p11_extended_o2.json"
 
             if [ "${{ inputs.run_throughput_suites }}" = "true" ]; then
-              echo "=== Group B: Async Throughput Suite (ZIL 0.9 vs Rust/Tokio & Go) ==="
+              echo "=== Group B: Async Throughput Suite (ZIL 0.10 vs Rust/Tokio & Go) ==="
               python3 benches/async-throughput/run_bench.py \
                 --zil "$ZIL_BIN" \
                 --samples "${{ inputs.samples }}" \
                 --with-tokio \
                 --json-out "$OUT/group_b_async_throughput.json"
 
-              echo "=== Group C: Scope Model & Rust-Parity Suite (ZIL 0.9 vs Rust O2) ==="
+              echo "=== Group C: Scope Model & Rust-Parity Suite (ZIL 0.10 vs Rust O2) ==="
               python3 benches/scope-throughput/run_bench.py \
                 --zil "$ZIL_BIN" \
                 --samples "${{ inputs.samples }}" \

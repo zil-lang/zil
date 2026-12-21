@@ -109,3 +109,58 @@ IR 安全与 Source→IR 保真是两个独立合同：
 - 新管线由 `zil-typeck`、`zil-solve`、`zil-check` 和 body IR 构成。旧 `zil-types`、`zil-analyze`、`zil-verify` 冻结为参考，并作为基线收据的来源，不再修改。
 - 新管线在冻结基线上不回退之后，整体删除旧 crate。两者之间不建桥接层，也不做零分歧差分。
 - 同一语义族只由一套生产实现承担。规范、policy、接口声明随代码在同一交付中更新。
+
+---
+
+## 10. 内部 Wire、运输表示与动态/语义作用域核验合同
+
+本节收编编译器中段关于原始语义作用域、动态派发实现见证、拥有动态存储、仿射互斥锁、保留 Trait 前缀及 `ZIL-0.10` 有效签名的内部运输与独立核验合同。所有运输记录一律视为**不可信操作数**，字段存在或往返编码成功绝不授予来源、能力或安全权限。
+
+### 10.1 原始语义作用域、Core→Typed 完整求值与 Wire50 / CT10 边界
+
+- **原始构造发生与联合推导**：省略混排实参的普通名义构造保留 `RecordConstructor` 真实声明 ID、原 Construct site 与完整有序字段，从全部字段联合推导 Type/Const/Life 并证明全部要求（拒绝欠定 phantom 或矛盾）。构造生命周期发生使用独立保留路径 `Construct.occurrence_path + [u32::MAX - 1, 0, mixed_ordinal]`（`mixed_ordinal` 为原声明混排中 Life 形参序号）；仅当全部相关字段的原 outer $\sigma$ 同为同一原 rigid Input 时保留该 Input，否则建立本次构造的独立 region 并证明有向来源关系。
+- **原始定义、实例与刚性代表（Rigid）**：
+  - `FunctionWithBody` 保留完整原义务体（`CoreBlock<SemanticTypeRecipe>`）与全部原分支/未使用定义；`External` 对应真实外部声明，`Declaration` 仅对应抽象 Trait 成员。`site_nodes` 将原 SiteId 唯一绑定至原体节点；`names` 仅记录真实声明绑定与遮蔽关系。
+  - 原 Call 混排实参保留显式 recipe 或 `Infer`，在 caller 原定义域求解并验证目标全部要求（不得用目标待证 `where` 自证或以单个具体实例猜解）；Typed 发布前所有 `CoreInferred` 必须完全物化。
+  - 每个 Type/Const 特化保留真实 rigid 代表程序；原始生命周期在代表中保持独立（显式 `LifeEqual` 方可证明相等，`Outlives` 或调用方偶然同图像不构成定义前提）。精确类相等与 callable 角色适配是不同判断。
+  - `SemanticEnvironmentFormal.source` 与 `kind` 在真实词法 parent/creator 定义域解释；`SemanticEnvironmentInstance.actuals` 在创建站点求值并封闭为 child 幽灵实参。仅经内层闭包转发的自由名使用 `SemanticImplicitLifetime.occurrence_path = [42, nested_constructor_node, environment_formal]`。
+  - `StorageBase::Receiver` 仅属于已独立核验的非消费直接 `Fn^`/`Fn~` 闭包环境头（空路径 + Invocation binder；规范顺序：parameters、captures、Receiver、result；不带语义类行）。普通 Trait `Self` 仍为 `Parameter(0)`。
+- **Core→Typed 求值与 `BorrowedStorage` 规范形式**：`SemanticTypeValue::Core` 与 `SemanticActual::CoreRecipe` 保存未求值完整 recipe；Typed 实际 SSA、local、签名、捕获与容器元素必须保留规范完整 Type。含非零持久域（含 phantom 类）的聚合以 `BorrowedStorage<T>` 表示；根借用 `T^`/`T~` 与域指针 `T@p` 保留原指针节点并以外部域描述外层发生，不得无故剥除已有 nominal `BorrowedStorage`（即使 N0）或对根指针加双层包装。逻辑类域与物理借入叶分别核验。
+- **Wire50 / CT10 与冻结上下文（`ZILCTP2`）**：
+  - Runtime schema/Wire 与 Typed 身份域为 50，CT artifact 与依赖身份域为 10；不支持的可执行消费者明确拒绝，旧版本与未知版本拒绝。`FunctionWithBody.protocol_contracts` 与 foreign 原声明头均从变换前源声明独立产生并进入内容身份，不从实际 Typed 表反补。
+  - 选定 CT 程序分离完整冻结背景 `S` 与可执行图 `E`（独立 `ZILCTP2` 标记）：`CtProgram.frozen_context` 仅运输未信任绑定请求，验证必须另外接收不可变 `CoreProgram` 视图 `S` 与预期绑定。`E` 仅允许携带与 `S` 结构全等的只读副本且不得遮蔽 `S`；VM 仅以 `E` 分发表解析函数。所有不可信输入在分配、克隆、哈希与缓存前须预付完整节点、字节、深度与工作额度。
+
+### 10.2 动态宣言与实现见证保真
+
+- **完整类型值 `(ty, life, classes)` 与外层 alpha 双射**：`life` 为独立重建的 `StorageLifeShape`（含外层借用/域指针叶、嵌套保留域、有序名义发生与 phantom 类）；`classes` 将每个局部类唯一映射至当前 Context Fixed 域（方法实参可用 Invocation 域；根接收者、Trait 应用与持久见证不可用 Invocation 类）。比较根借用或域指针的完整外层域允许建立覆盖全部物理槽、保留路径与名义参数序号的双向 alpha 双射，但不得重命名内层 Type、内在类或合并不同内在来源。
+- **Bound 深度、Supertrait 环与实现见证**：Bound depth 仅计非零量词 frame（`ForAll.lifetimes` / `Signature.bound_lifetimes > 0`），不跳过空 frame 串入外部 Invocation。`SelfType` 禁止出现在 impl 自身 Self 模式中。实现见证以 `(complete receiver type value, complete trait application)` 为键，精确代入 impl Self 与 Trait 模式并清偿全部 Trait 参数约束、impl `where`、直接 Super 义务与关联约束；拒绝声明级 Super 环（含增长环 `A<T>: A<List<T>>`）、活动投影查询环、缺失/冲突/多余不可达见证节点。
+- **关联定义、显式等式与特化目标链接**：关联类型保留完整类型值；关联常量保留精确载体与原始未定型字面量文本直至代入后求值。显式关联绑定（`T: A<Item = i32>`）同时核验 Trait 义务与完整类型/常量值等式（即使方法体未提及该关联成员）。每个 impl/default 定义保存精确特化目标列表；Core 函数引用经签名表重定位，Typed 引用指向精确 `FunctionId`，禁止改标同 ABI 函数伪造链接。
+- **最小 Raw/Wire 篡改核验集**：独立核验测试须固定真实头部/SSA 与原声明并逐项破坏声明见证（省略外层借用域、互换同型参数发生、篡改 phantom/retained 形状、漏/重类映射、错用根 Self 或跨模块 Trait 解析投影、以 impl 实参代 Trait 默认体、篡改未使用常量载体/位、删/重/增不可达见证节点、择一冲突菱形路径、提前合并不同 Base 应用、构造增长 Super 环或投影环、改槽 ABI 而不改原签名、改标同 ABI 函数），全部必须 `SafeReject`。
+
+### 10.3 `Box<dyn Trait>` 与返回闭包环境的 Wire48 合同
+
+- **`Box<dyn Trait>`（Wire48）**：
+  - `Type::BoxDyn { interface }`（Type tag 40，双指针 `{payload, table}`，仿射非 `Copy`）；
+  - `InstructionKind::MakeDynOwned { interface, vtable, source, route: Heap }`（Typed opcode 148，返回 `Box<dyn Trait>!DynCreateError`）；
+  - `InstructionKind::BorrowDynOwned { local, mutable }`（Typed opcode 149，产出 `dyn Trait^`/`~` 并保留完整父 loan）；
+  - `InstructionKind::DropDynOwned { local }`（Typed opcode 150，清存活标志 → 调表尾 `void(ptr)` 具体清理胶水 → 同 `Heap` 路由释放）；
+  - `DynVtable.owned_storage`（`None=0`、`Some(Heap)=1`，附于 Wire48/fingerprint48 `cleanup` 之后）；
+  - `DynInterface.owning_cleanup: Option<DynCleanupContract>` 为独立整拥有者同步清理上界（`None` 为 Unknown 拒绝），外部保留访问经 `Result.RetainedPort(i)` 映射至实际 `Self` 叶。
+- **返回闭包捕获来源（Wire48）**：`CallableReturnContract.capture_sources: Option<Vec<StorageSourceBinding>>`（`None` 为 Unknown 拒绝，`Some([])` 须独立重建证明无外部借用叶）。每个 `StorageSourceBinding` 将捕获中精确 `StoragePosition` 映射至规范非空形参来源集；`ContractProjection::Capture(u32)` 仅作嵌套环境合同代入元数据，非物理地址、GEP 或权限。
+
+### 10.4 仿射 `Mutex<T>` / `MutexGuard` 内部表示（Wire46）
+
+- `Type::Mutex { payload }`（Type tag 38）与 `Type::MutexGuard { payload, retained_life }`（Type tag 39）；
+- Typed 指令 opcode 141–145：`MutexCreate`（141）、`MutexLock`（142）、`MutexValue`（143）、`MutexUnlock`（144）、`DropMutexGuard`（145）；
+- `zil-solve` 与 `zil-check` 独立重建实际输入清理、锁不变量、单次解锁义务、子借用 loan、头存留依赖、acquire/release 同步与跨线程 `Send` 资格；未知来源关系拒绝，不降级为空集。
+
+### 10.5 模块重写后的保留 Trait 名称核验
+
+- 模块名称重写生成真实 `$module<decimal>_` 前缀时，名义声明与约束检查（含内联约束、`where` 子句、伪造前缀与未使用定义）仅识别该真实前缀还原原始名称以执行内建保留 Trait（`Copy`、`Drop`、`Send`、`Share`、`Linear`、`StableAddr`、`SyncOnly`、`Fn*`）排他检查，绝不缩短名义等价身份、接受别名或误拒普通相近名（如 `User_Send`）。每次扫描计入当前请求预算。
+
+### 10.6 `ZIL-0.10` 有效签名与串行域核验扩展
+
+- **预展开 Implied Bounds（`EffectiveAdtSig` / `EffectiveFnSig`）**：公开名义类型的声明级泛型约束在构建 `EffectiveAdtSig` 时按有界无环展开并记忆化；公开函数与 `impl` 生成 `EffectiveFnSig` 时直接吸收签名中名义类型头与 Supertrait 约束并纳入导出指纹，增量编译按指纹变化精确触发上游/下游失效。
+- **串行域全交权点借用核验与条件域固定**：`EffectiveFnSig` 除显式域参数在挂起/交权时的固定位图外，须携带泛型形参、闭包捕获、容器、不透明返回与 `dyn` 槽的条件域借用依赖；`zil-solve` 与 `zil-check` 在所有域交权边界 $p$（挂起、任务完成交付、取消清理、执行器退出）独立核验 $\forall b \in \mathrm{LiveLoans}(p),\ \mathrm{Dependencies}(b) \cap \mathrm{ReleasedDomains}(p) = \varnothing$。
+- **不透明返回 `Close` 与 `dyn Trait@p` 合同**：不透明迭代器返回在有效签名中导出 `close: None | Sync | MaySuspend` 及对应域/借用/消费条件；`dyn Trait@p` 虚表须保留方法域权限、借用来源与挂起合同，析构表与虚表职责严格分离。
+

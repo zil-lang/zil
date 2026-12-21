@@ -3,8 +3,8 @@
 ZIL 文档按四层清晰分离，避免语言规则、编译器内部实现与验收记录混写：
 
 1. **语言规范与参考（权威）**
-   - [`_zil_design.md`](../_zil_design.md)：当前现行语言规范（`ZIL-0.9`，含具名语义、域所有权模型与非染色无栈异步附件）。
-   - [`spec/README.md`](../spec/README.md)：文法（`grammar.ebnf`）、属性注册表、诊断码及语言细则索引。
+   - [`_zil_design.md`](../_zil_design.md)：当前现行语言规范（`ZIL-0.10`，含具名语义、Trait/闭包、域所有权模型与非染色无栈异步）。
+   - [`spec/README.md`](../spec/README.md)：文法（`grammar.ebnf`）、属性/诊断注册表与三份专题语言规范（`traits.md` / `scope.md` / `async.md`）索引。
 2. **编译器架构与设计决定**
    - [`architecture/compiler.md`](architecture/compiler.md)：编译器架构、中段语义核、增量缓存与 LLVM 后端合同。
    - [`architecture/notes/`](architecture/notes/compiler-cost-contract.md)：专项实现笔记（编译优化边界、常驻缓存、增量类型、资源清理代码共享与分区策略）。

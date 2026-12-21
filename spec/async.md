@@ -1,6 +1,6 @@
 # ZIL 非染色异步与任务规范（`spec/async.md`）
 
-> 权威对应：[`_zil_design.md`](../_zil_design.md)（`ZIL-ASYNC` / `ZIL-CONCURRENCY`）、[`spec/syntax.md`](syntax.md) 与 [`spec/scope.md`](scope.md)。本附件承载 ZIL 无栈非染色异步、挂起推导、双 ABI、稳定帧、任务域、`go`/`select`/`sync`/`with sync`、`for` 自动 `close`、标准库异步原语、运行时与裸机合同及规范判例（§1–§12）；示例与对照见 [`docs/guide/async-guide.md`](../docs/guide/async-guide.md)。
+> 规范版本：**`ZIL-0.10`** · 权威对应：[`_zil_design.md`](../_zil_design.md)（`ZIL-ASYNC` / `ZIL-CONCURRENCY`）、[`spec/scope.md`](scope.md) 与 [`spec/traits.md`](traits.md)。本附件承载 ZIL 无栈非染色异步、挂起推导、双 ABI、稳定帧、任务域、`go`/`select`/`sync`/`with sync`、`for` 自动 `close`、标准库异步原语、运行时与裸机合同、规范判例以及词法串行执行器 `serial @w {}`（§1–§13）；示例与对照见 [`docs/guide/async-guide.md`](../docs/guide/async-guide.md)。
 
 ---
 
@@ -19,7 +19,8 @@
 | `go f(a)`、`go { … }` | `Go{scope: 默认, body}` | 启动任务，得到 `Task<@s, T>` |
 | `go@s f(a)`、`go@s { … }` | `Go{scope: s, body}` | 指定任务域 |
 | `select { p = e => h, … }` | `Select{arms}` | 取先完成的表达式，清理其余分支，再执行处理部分 |
-| `sync { … }` | `SyncBlock{block}` | 块内不得挂起 |
+| `sync { … }` | `SyncBlock{block}` | 块内不得挂起（不阻止同步回调重入，亦非事务块） |
+| `serial @w { … }` | `SerialBlock{scope: w, body}` | 词法串行执行器：为域 `@w` 按执行片段交接可变访问权（§13） |
 | `with sync` | `Contract{sync}` | 函数或函数类型承诺不挂起 |
 
 `go` 后紧跟的 `@name` 总指定任务域。要在子任务内构造分段，写 `go { @g { … } }`。
@@ -396,3 +397,80 @@ RAM 上界 = 全局与常驻数据 + 各存储组实际预留空间
 | 一槽组内先 `wait` 再开始下一轮，且无其他使用者 | 可以复用 | 已归还该份容量 |
 | 裸机任务需要未提供的阻塞池 | 目标构建拒绝 | 目标能力不足 |
 | 连续派发两个任务，无法证明有两个位置 | 要求容量耗尽可处理时拒绝第二次普通启动 | 不能隐藏等待或挤占保证容量 |
+
+---
+
+## 13. 词法串行执行器（`serial @w { ... }`）与不透明返回合同（`ZIL-0.10`）
+
+### 13.1 定位与语法
+
+`serial @w { ... }` 为具名域 `@w`（支持具名实例域如 `var window = Window {}` 或 `struct @Window` 方法内 `serial @self {}`，以及命名词法域 `w: { ... serial @w { ... } }`）建立词法级串行执行器，使同一域内的多个异步回调或子任务在无需 `Rc`、`RefCell`、`Mutex` 或显式 `Action` 拆分的前提下安全共享和修改同域状态：
+
+```zil
+var window = Window {}
+serial @window {
+    let state = State { count: 0, loading: false }@window
+    go {
+        state.loading = true
+        database.save(state.count)
+        state.loading = false
+    }
+    go {
+        state.count += 1
+    }
+}
+```
+
+### 13.2 执行片段独占与 `sync {}` 边界
+
+`serial @w {}` 将“域存活期”、“任务存活期”与“可变访问权占用期”彻底解耦，遵守三条核心规则：
+
+1. **单执行者片段独占**：一个串行域在任意时刻至多有一个执行片段持有其可变访问权；普通域字段读写与域指针复制保持零逐次运行时锁/检查开销。
+2. **交权点分段**：任务按连续执行片段推进；遇到挂起点、任务完成交付、取消清理或执行器退出时结束当前片段并归还域执行权，恢复时重新取得该域执行权（恢复可由单线程事件循环或串行队列调度，跨线程恢复需真实同步）。
+3. **保留 `sync {}` 原义**：`sync { ... }` 仅承诺块内**不发生异步挂起**（执行器亦禁止递归驱动自身事件循环），**不阻止同步回调重入**，亦**不构成事务或失败回滚块**。
+
+### 13.3 全交权点借用不变量与泛型条件域追踪
+
+为防止交还域执行权期间其他执行片段修改域内数据（如清空 `Vec`、改写枚举变体）造成悬垂引用，所有可能交还域执行权的边界 $p$（包括实际挂起点、任务完成并交付结果、取消及清理交接、执行器退出、及其他重新授予域权限的边界）必须满足**全交权点借用不变量**：
+
+$$\forall b \in \mathrm{LiveLoans}(p),\quad \mathrm{Dependencies}(b) \cap \mathrm{ReleasedDomains}(p) = \varnothing$$
+
+| 跨交权点保留的值 | 是否允许 | 原因 |
+| --- | --- | --- |
+| 按值复制的标量 / 任务私有拥有值（如 `state.count` 副本、局部 `Vec`） | ✅ 允许 | 不依赖交权域访问权 |
+| 域指针 `T@w`（含 `dyn Trait@w`） | ✅ 允许 | 仅保留对象身份与域存活依赖，恢复后重新借权 |
+| 其他未交权域或任务私有数据的普通借用 | ✅ 允许 | 满足原有借用与挂起约束 |
+| 依赖交权域 `@w` 的普通借用 `T^` / `T~`（含切片 `[T]^`/`~`） | ❌ 拒绝 | 交权期间域可被其他片段修改导致失效 |
+| 持有上述借用的迭代器、结构体字段、闭包捕获或已提交外部 I/O | ❌ 拒绝 | 传递依赖交权域访问权 |
+
+- **泛型与多态条件域固定**：跨函数有效签名（`EffectiveFnSig`）不得仅记录显式域参数位图，必须同时记录泛型形参（如 `fn process<T>(value: T)` 传入来自 `@w` 的借用）、闭包捕获、容器内部、不透明返回、返回值/错误载荷以及 `dyn` 槽对交权域的条件借用依赖，在调用点代入真实实参来源独立核验（核验合同见 [`spec/semantic-kernel.md`](semantic-kernel.md) §10.6）。
+
+### 13.4 v1 防护栏与并发继承规则
+
+1. **禁止串行任务返回依赖交权域的普通借用**：v1 禁止串行任务在完成交付结果中保留依赖 `@w` 的 `T^`/`T~` 借用（允许返回 `T@w` 与独立拥有值），防止任务完成后另一片段立即改写 `@w` 导致待领结果悬垂。
+2. **`go` 的继承与显式并行脱离**：`serial @w { ... }` 内的 `go` 默认继承串行执行器（保证行为稳定、无隐藏竞态）；无需访问 `@w` 的多核重计算通过 `blocking(...)` 或显式并行标准库入口（如 `task.parallel(...)`）脱离串行队列。
+3. **禁止独立串行域嵌套等待环**：v1 禁止同一执行片段在持有串行域 `@a` 执行权的同时等待另一个独立串行域 `@b` 的执行权（禁止嵌套 `serial @a { serial @b {} }` 产生锁序死锁）；跨域协作通过消息通道、拥有值转移或异步请求完成。
+4. **可重入异步回调要求 `Fn^`**：在 `serial @w {}` 中允许多个在途触发并发挂起与交错恢复的事件回调（如多次点击同一异步按钮）必须为 `Fn^`（共享环境），需在多次触发间共享的可变状态安置在域 `@w` 中（含标量安置 `let count = 0@w`）。
+
+### 13.5 不透明返回 `Close` 合同与惰性异步效果传导
+
+- **不透明迭代器导出合同**：返回不透明静态迭代器（`-> #Iterator<Item = T>`）的函数在有效签名中隐式导出编译期内部合同 `{ item: Type, next: Effect, close: None | Sync | MaySuspend }` 及 `close` 所需域权限、借用与消费条件，确保调用方 `for` 循环在自然结束、`break`、`return` 与 `!` 传播退出时仍精确调用 `std.iter.Close` 且不引入运行期虚表。不强制需要 `Close` 的迭代器实现 `Linear`（避免 `?Linear` 传染整个泛型生态）。
+- **惰性组合子效果传导**：`map`、`filter` 等惰性适配器在构造时不挂起，其回调的“可能挂起”条件沿有效签名传导至实际消费点（`next`、`for`、`collect`），消费点自动推导同步直接 ABI 或可恢复异步 ABI。
+
+### 13.6 标准库并发策略与动态组件 `Pool<T>` 静止
+
+- **事件并发策略**：按钮防抖、取消前序请求、排队串行、忙时丢弃或允许并发执行（`latest` / `queue` / `drop_if_busy` / `concurrent`）均以标准库或上层框架组合子实现，不新增语言关键字。
+- **动态组件销毁**：需在运行期独立创建与销毁的组件及在途回调（如列表项、弹窗）托管于 `Pool<T>`（[`spec/scope.md`](scope.md) §13.1），销毁前经代际键失效与关联子任务取消/静止完成安全回收。
+
+### 13.7 串行域与不透明返回判例
+
+| 程序 | 结果 | 依据 |
+| --- | --- | --- |
+| `serial @w` 内两异步 `go` 各自读写 `state.count` 且跨 `sleep` 仅保留 `state: State@w` 与 `i32` 副本 | 接受 | §13.2 / §13.3 |
+| `serial @w` 内跨挂起点保留 `let r = state.items[0]~` 并在恢复后写入 `r.*` | 拒绝 | §13.3 存活借用与交权域相交 |
+| `serial @w` 内将 `state.items[0]^` 传入泛型 `fn process<T>(x: T)` 并在内部挂起 | 拒绝 | §13.3 泛型条件域固定 |
+| `serial @w` 内 `let t = go { return state.items[0]^ }`，随后另一任务 `state.items.clear()` | 拒绝 | §13.4 禁返依赖交权域的普通借用 |
+| `serial @w` 内 `sync { let old = state.count; sync_notify(); state.count = old + 1 }` | `sync` 仅证不挂起，不防同步重入 | §13.2 保留 `sync` 原义 |
+| `serial @a { serial @b { ... } }`（持有 `@a` 执行片段同时等待独立 `@b`） | 拒绝 | §13.4 v1 禁嵌套等待环 |
+| 返回 `-> #Iterator<Item = String>` 包装含 `Close` 的数据库游标并在 `for` 中 `break` | 接受，自动调用 `close` | §13.5 不透明返回 `Close` 合同 |
+

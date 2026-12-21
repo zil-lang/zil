@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 pub const CONTRACT: &str = "zil-task-result-native/1";
 pub const PROPERTY: &str = "task.retained-result-and-cleanup";
 pub const MAX_PROGRAMS: usize = 32;
-pub const RULE_REFERENCE: &str = "spec/semantic-scopes.md#跨阶段语义不变量与按操作组合的判定规则";
+pub const RULE_REFERENCE: &str = "spec/scope.md#跨阶段语义不变量与按操作组合的判定规则";
 pub const SHAPES: [&str; 4] = ["compact", "compact-relay", "complete", "complete-relay"];
 pub const EXITS: [&str; 4] = [
     "ready",
