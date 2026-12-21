@@ -35,5 +35,5 @@
 
 - 生产源码与测试冻结后，按精确提交 SHA 完成源码复核与远端 CI 验证再合入；合入后立即删除已合并的远端任务分支与本地临时 worktree。
 - 涉及 `_zil_design.md` 或 `spec/` 的变更须同步运行 `tools/update-indexes.py` 与 `tools/check-conformance.py`，确保规范锚点、索引与源码实现一致。
-- **看板轻量化硬规则**：[`goal.md`](goal.md) 是唯一的实时任务看板（`Doing` / `TODO` / 滚动 `Recently Done`），须控制在 **≤ 150 行 / 10 KB** 以内。`Recently Done` 仅滚动保留最近 8–10 条，每条限一行（任务简述 + PR 链接 + 提交短 SHA）；**禁止**向 `goal.md` 粘贴 CI Run URL、耗时、单测明细、字节布局或 ABI 版本号流水账（这些信息由 Git 提交与 CI 自身保存）。每次小版本里程碑切换时，将旧版本历史收敛为顶部单一 Git SHA 归档指针并清理过时 `records/`。
+- **看板轻量化硬规则**：[`goal.md`](goal.md) 承载 `G1–G10` 精简语言全景表与实时看板（`Doing` / `TODO` / 滚动 `Recently Done`），须控制在 **≤ 150 行 / 15 KB** 以内。`G1–G10` 全景表仅原地刷新各域状态；`Recently Done` 仅滚动保留最近 8–10 条，每条限一行（任务简述 + 关联域 + PR 链接 + 提交短 SHA）；**禁止**向 `goal.md` 粘贴 CI Run URL、耗时、单测明细、字节布局或 ABI 版本号流水账（这些信息由 Git 提交与 CI 自身保存）。每次小版本里程碑切换时，将旧版本历史收敛为顶部单一 Git SHA 归档指针并清理过时 `records/`。
 - 更新 `goal` 前先 `git fetch origin goal` 核对远端 SHA，仅原地更新相关行，推送后确认远端 SHA。退役含未合并独有提交的历史分支前须确认已保全于 [`archive/source-history`](https://github.com/zil-lang/zil/tree/archive/source-history)。
