@@ -1,7 +1,7 @@
-# 精简协调记录
+# 历史过程记录归档入口
 
-仅记录对任务集成必要的候选/审查 SHA、范围、命令、计数、原始证据位置及未测边界。原始日志和重复运行产物放唯一 `out/runs/`，不复制进 goal。main 的语言验收收据绑定源码提交；本目录的协调记录不提升语言状态。
+本目录仅保留必要协调索引，不再在活跃 `goal` 树中堆积逐轮 PR 收据、过程审计或阶段 JSON。
 
-[2026-11-10 分支核对与回归补齐](branch-reconciliation-20261110.json)：PR65/69/71真实合入、旧分支保全/退役、仍需接续与被拦截的清理。
-
-[普通集合语言接续](ordinary-collections-continuation.json)：单一施工入口、Store PR73接受、Map原输入与默认预算接续、旧混合ref具体承接与退役状态；编译专项由原对话继续。
+- **`0.9`（`v0.9.0`/`v0.9.1`）、`ZIL 2.0` 重构与 `G1–G10` 历史记录（65 份文件）**：固定只读归档于 [`goal@fa9008f99f7f29b0b54c8222badce94d59b7d7f3`](https://github.com/zil-lang/zil/tree/fa9008f99f7f29b0b54c8222badce94d59b7d7f3/records)。
+- **更早主线施工与研究快照**：见 [`main@28b3e37bb4d8a1fe8b146c72cf891fc99de32440`](https://github.com/zil-lang/zil/tree/28b3e37bb4d8a1fe8b146c72cf891fc99de32440)。
+- **退役源码分支与 WIP 镜像**：见 [`archive/source-history`](https://github.com/zil-lang/zil/tree/archive/source-history)。
