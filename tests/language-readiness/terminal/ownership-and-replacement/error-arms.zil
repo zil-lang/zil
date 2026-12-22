@@ -9,7 +9,7 @@ fn make(ok:bool)->Good!Failure {
 }
 fn work(ok:bool)->i32 {
     var n=0;
-    match make(ok) {
+    make(ok) match {
         .ok(p)=>{ let inside=p.n; n=inside },
         .err(p)=>{ let inside=p.n; n=inside }
     }

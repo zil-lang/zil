@@ -1,4 +1,4 @@
-fn make<@a>(input:[u8]^a,constant:bool)->impl Fn()->u8{
+fn make<@a>(input:[u8]^a,constant:bool)->#Fn^()->u8{
  let text=if constant {"abc"}else{input}
  return move()=>text[0]
 }

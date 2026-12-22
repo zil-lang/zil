@@ -8,11 +8,11 @@ fn assemble(spare:R,n:i32)->P{return P{owner:R{code:n},n:42}}
 fn work()->i32!F{
     let items:Vec<P>=Vec.new();
     if !items.reserve(1){return 1}
-    match items.push(P{owner:R{code:65},n:0}){
+    items.push(P{owner:R{code:65},n:0}) match {
         .ok(_)=>{},.err(_)=>{return 2}
     }
     let target=items.at_mut(0);
     target.*=assemble(R{code:66},fail()!);
     return 3;
 }
-fn main()->i32{match work(){.ok(_)=>{return 1},.err(_)=>{unsafe{putchar(52);putchar(50);putchar(10)}return 0}}}
+fn main()->i32{work() match {.ok(_)=>{return 1},.err(_)=>{unsafe{putchar(52);putchar(50);putchar(10)}return 0}}}

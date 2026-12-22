@@ -23,18 +23,18 @@ fn print_node_list(g: graph.DepGraph^, ids: Vec<i64>^, sep: [u8]^) -> void!io.Er
 }
 
 fn run_spec(raw: [u8]^, has_from: bool, from_name: [u8]^, has_to: bool, to_name: [u8]^) -> i32 {
-    match graph.parse_spec(raw) {
+    graph.parse_spec(raw) match {
         .err(_) => {
-            match io.eprintln("error: invalid graph specification") {
+            io.eprintln("error: invalid graph specification") match {
                 .ok(_) => {},
                 .err(_) => {}
             }
             return 3
         },
         .ok(g) => {
-            match analysis.analyze(g^) {
+            analysis.analyze(g^) match {
                 .err(_) => {
-                    match io.eprintln("error: graph analysis failed") {
+                    io.eprintln("error: graph analysis failed") match {
                         .ok(_) => {},
                         .err(_) => {}
                     }
@@ -42,108 +42,108 @@ fn run_spec(raw: [u8]^, has_from: bool, from_name: [u8]^, has_to: bool, to_name:
                 },
                 .ok(report) => {
                     if report.is_cyclic {
-                        match io.println("STATUS CYCLIC") { .ok(_) => {}, .err(_) => { return 5 } }
-                        match io.print("CYCLE ") { .ok(_) => {}, .err(_) => { return 5 } }
+                        io.println("STATUS CYCLIC") match { .ok(_) => {}, .err(_) => { return 5 } }
+                        io.print("CYCLE ") match { .ok(_) => {}, .err(_) => { return 5 } }
                         var ci: i64 = 0
                         while ci < analysis.report_cycle_len(report^) {
                             if ci > 0 {
-                                match io.print(" -> ") { .ok(_) => {}, .err(_) => { return 5 } }
+                                io.print(" -> ") match { .ok(_) => {}, .err(_) => { return 5 } }
                             }
                             let cid = analysis.report_cycle_at(report^, ci)
-                            match io.print(graph.node_name(g^, cid)) { .ok(_) => {}, .err(_) => { return 5 } }
+                            io.print(graph.node_name(g^, cid)) match { .ok(_) => {}, .err(_) => { return 5 } }
                             ci += 1
                         }
-                        match io.println("") { .ok(_) => {}, .err(_) => { return 5 } }
+                        io.println("") match { .ok(_) => {}, .err(_) => { return 5 } }
                         return 1
                     }
 
-                    match io.println("STATUS ACYCLIC") { .ok(_) => {}, .err(_) => { return 5 } }
-                    match io.print("NODES ") { .ok(_) => {}, .err(_) => { return 5 } }
-                    match io.print_i64(graph.node_count(g^)) { .ok(_) => {}, .err(_) => { return 5 } }
-                    match io.print(" EDGES ") { .ok(_) => {}, .err(_) => { return 5 } }
-                    match io.println_i64(graph.edge_count(g^)) { .ok(_) => {}, .err(_) => { return 5 } }
+                    io.println("STATUS ACYCLIC") match { .ok(_) => {}, .err(_) => { return 5 } }
+                    io.print("NODES ") match { .ok(_) => {}, .err(_) => { return 5 } }
+                    io.print_i64(graph.node_count(g^)) match { .ok(_) => {}, .err(_) => { return 5 } }
+                    io.print(" EDGES ") match { .ok(_) => {}, .err(_) => { return 5 } }
+                    io.println_i64(graph.edge_count(g^)) match { .ok(_) => {}, .err(_) => { return 5 } }
 
-                    match io.print("ORDER ") { .ok(_) => {}, .err(_) => { return 5 } }
+                    io.print("ORDER ") match { .ok(_) => {}, .err(_) => { return 5 } }
                     var oi: i64 = 0
                     while oi < analysis.report_order_len(report^) {
                         if oi > 0 {
-                            match io.print(",") { .ok(_) => {}, .err(_) => { return 5 } }
+                            io.print(",") match { .ok(_) => {}, .err(_) => { return 5 } }
                         }
                         let oid = analysis.report_order_at(report^, oi)
-                        match io.print(graph.node_name(g^, oid)) { .ok(_) => {}, .err(_) => { return 5 } }
+                        io.print(graph.node_name(g^, oid)) match { .ok(_) => {}, .err(_) => { return 5 } }
                         oi += 1
                     }
-                    match io.println("") { .ok(_) => {}, .err(_) => { return 5 } }
+                    io.println("") match { .ok(_) => {}, .err(_) => { return 5 } }
 
-                    match io.print("LEVELS ") { .ok(_) => {}, .err(_) => { return 5 } }
+                    io.print("LEVELS ") match { .ok(_) => {}, .err(_) => { return 5 } }
                     var i: i64 = 0
                     while i < analysis.report_order_len(report^) {
                         if i > 0 {
-                            match io.print(",") { .ok(_) => {}, .err(_) => { return 5 } }
+                            io.print(",") match { .ok(_) => {}, .err(_) => { return 5 } }
                         }
                         let id = analysis.report_order_at(report^, i)
                         let lvl = analysis.report_level_at(report^, id)
-                        match io.print(graph.node_name(g^, id)) { .ok(_) => {}, .err(_) => { return 5 } }
-                        match io.print("=") { .ok(_) => {}, .err(_) => { return 5 } }
-                        match io.print_i64(lvl) { .ok(_) => {}, .err(_) => { return 5 } }
+                        io.print(graph.node_name(g^, id)) match { .ok(_) => {}, .err(_) => { return 5 } }
+                        io.print("=") match { .ok(_) => {}, .err(_) => { return 5 } }
+                        io.print_i64(lvl) match { .ok(_) => {}, .err(_) => { return 5 } }
                         i += 1
                     }
-                    match io.println("") { .ok(_) => {}, .err(_) => { return 5 } }
+                    io.println("") match { .ok(_) => {}, .err(_) => { return 5 } }
 
                     if has_from {
-                        match graph.find_node(g^, from_name) {
+                        graph.find_node(g^, from_name) match {
                             Option.None() => {
-                                match io.eprintln("error: unknown query node") {
+                                io.eprintln("error: unknown query node") match {
                                     .ok(_) => {},
                                     .err(_) => {}
                                 }
                                 return 4
                             },
                             Option.Some(from_id) => {
-                                match analysis.transitive_deps(g^, from_id) {
+                                analysis.transitive_deps(g^, from_id) match {
                                     .err(_) => { return 5 },
                                     .ok(closure) => {
-                                        match io.print("CLOSURE ") { .ok(_) => {}, .err(_) => { return 5 } }
-                                        match io.print(from_name) { .ok(_) => {}, .err(_) => { return 5 } }
-                                        match io.print(" ") { .ok(_) => {}, .err(_) => { return 5 } }
+                                        io.print("CLOSURE ") match { .ok(_) => {}, .err(_) => { return 5 } }
+                                        io.print(from_name) match { .ok(_) => {}, .err(_) => { return 5 } }
+                                        io.print(" ") match { .ok(_) => {}, .err(_) => { return 5 } }
                                         if closure.len() == 0 {
-                                            match io.println("NONE") { .ok(_) => {}, .err(_) => { return 5 } }
+                                            io.println("NONE") match { .ok(_) => {}, .err(_) => { return 5 } }
                                         } else {
-                                            match print_node_list(g^, closure^, ",") {
+                                            print_node_list(g^, closure^, ",") match {
                                                 .ok(_) => {},
                                                 .err(_) => { return 5 }
                                             }
-                                            match io.println("") { .ok(_) => {}, .err(_) => { return 5 } }
+                                            io.println("") match { .ok(_) => {}, .err(_) => { return 5 } }
                                         }
                                     }
                                 }
 
                                 if has_to {
-                                    match graph.find_node(g^, to_name) {
+                                    graph.find_node(g^, to_name) match {
                                         Option.None() => {
-                                            match io.eprintln("error: unknown target node") {
+                                            io.eprintln("error: unknown target node") match {
                                                 .ok(_) => {},
                                                 .err(_) => {}
                                             }
                                             return 4
                                         },
                                         Option.Some(to_id) => {
-                                            match analysis.shortest_path(g^, from_id, to_id) {
+                                            analysis.shortest_path(g^, from_id, to_id) match {
                                                 .err(_) => { return 5 },
                                                 .ok(spath) => {
-                                                    match io.print("PATH ") { .ok(_) => {}, .err(_) => { return 5 } }
-                                                    match io.print(from_name) { .ok(_) => {}, .err(_) => { return 5 } }
-                                                    match io.print(" -> ") { .ok(_) => {}, .err(_) => { return 5 } }
-                                                    match io.print(to_name) { .ok(_) => {}, .err(_) => { return 5 } }
-                                                    match io.print(" ") { .ok(_) => {}, .err(_) => { return 5 } }
+                                                    io.print("PATH ") match { .ok(_) => {}, .err(_) => { return 5 } }
+                                                    io.print(from_name) match { .ok(_) => {}, .err(_) => { return 5 } }
+                                                    io.print(" -> ") match { .ok(_) => {}, .err(_) => { return 5 } }
+                                                    io.print(to_name) match { .ok(_) => {}, .err(_) => { return 5 } }
+                                                    io.print(" ") match { .ok(_) => {}, .err(_) => { return 5 } }
                                                     if spath.len() == 0 {
-                                                        match io.println("NONE") { .ok(_) => {}, .err(_) => { return 5 } }
+                                                        io.println("NONE") match { .ok(_) => {}, .err(_) => { return 5 } }
                                                     } else {
-                                                        match print_node_list(g^, spath^, " -> ") {
+                                                        print_node_list(g^, spath^, " -> ") match {
                                                             .ok(_) => {},
                                                             .err(_) => { return 5 }
                                                         }
-                                                        match io.println("") { .ok(_) => {}, .err(_) => { return 5 } }
+                                                        io.println("") match { .ok(_) => {}, .err(_) => { return 5 } }
                                                     }
                                                 }
                                             }
@@ -168,12 +168,12 @@ fn main() -> i32 {
         return run_spec(builtin, true, "app", true, "core")
     }
 
-    match env.arg(1) {
+    env.arg(1) match {
         Option.None() => { return 2 },
         Option.Some(spec_path) => {
-            match fs.read_to_bytes(spec_path.as_slice()) {
+            fs.read_to_bytes(spec_path.as_slice()) match {
                 .err(_) => {
-                    match io.eprintln("error: cannot read graph spec file") {
+                    io.eprintln("error: cannot read graph spec file") match {
                         .ok(_) => {},
                         .err(_) => {}
                     }
@@ -183,13 +183,13 @@ fn main() -> i32 {
                     if argc == 2 {
                         return run_spec(raw.as_slice(), false, "", false, "")
                     }
-                    match env.arg(2) {
+                    env.arg(2) match {
                         Option.None() => { return run_spec(raw.as_slice(), false, "", false, "") },
                         Option.Some(from_arg) => {
                             if argc == 3 {
                                 return run_spec(raw.as_slice(), true, from_arg.as_slice(), false, "")
                             }
-                            match env.arg(3) {
+                            env.arg(3) match {
                                 Option.None() => {
                                     return run_spec(raw.as_slice(), true, from_arg.as_slice(), false, "")
                                 },

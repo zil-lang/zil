@@ -12,7 +12,7 @@ fn read_one()->i32!DynCreateError{
 }
 fn main()->i32{
     let made=read_one();
-    match made{
+    made match {
         .ok(value)=>{return value},
         .err(_)=>{return 77}
     }

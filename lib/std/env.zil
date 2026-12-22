@@ -21,13 +21,13 @@ fn c_name(name: [u8]^) -> Vec<u8>!io.Error {
     if !encoded.reserve(name.len() + 1) { return io.Error.Allocation }
     at = 0
     while at < name.len() {
-        match encoded.try_push(name[at]) {
+        encoded.try_push(name[at]) match {
             .ok(_) => {},
             .err(_) => { return io.Error.InvalidResult }
         }
         at += 1
     }
-    match encoded.try_push(0u8) {
+    encoded.try_push(0u8) match {
         .ok(_) => {},
         .err(_) => { return io.Error.InvalidResult }
     }
@@ -52,7 +52,7 @@ fn copy_c_str(ptr: c_handle) -> Vec<u8>!io.Error {
     if !out.reserve(length) { return io.Error.Allocation }
     var at: i64 = 0
     while at < length {
-        match out.try_push(0u8) {
+        out.try_push(0u8) match {
             .ok(_) => {},
             .err(_) => { return io.Error.InvalidResult }
         }
@@ -77,14 +77,14 @@ fn getcwd_into(dst: Vec<u8>~, size: usize) -> bool {
 // Looks up an environment variable by name, returning an owned Vec<u8> copy
 // if present, or Option.None() if unset, empty name, or containing embedded NUL.
 pub fn get(name: [u8]^) -> Option<Vec<u8>> {
-    match c_name(name) {
+    c_name(name) match {
         .err(_) => { return Option::<Vec<u8>>.None() },
         .ok(encoded) => {
             let view = encoded.as_slice()
             var ptr = c_null()
             unsafe { ptr = getenv(view[0]^) }
             if ptr == c_null() { return Option::<Vec<u8>>.None() }
-            match copy_c_str(ptr) {
+            copy_c_str(ptr) match {
                 .err(_) => { return Option::<Vec<u8>>.None() },
                 .ok(out) => { return Option::<Vec<u8>>.Some(out) }
             }
@@ -106,7 +106,7 @@ pub fn arg(index: i64) -> Option<Vec<u8>> {
     var ptr = c_null()
     unsafe { ptr = zil_process_arg_ptr(index) }
     if ptr == c_null() { return Option::<Vec<u8>>.None() }
-    match copy_c_str(ptr) {
+    copy_c_str(ptr) match {
         .err(_) => { return Option::<Vec<u8>>.None() },
         .ok(out) => { return Option::<Vec<u8>>.Some(out) }
     }
@@ -125,7 +125,7 @@ pub fn args() -> Vec<Vec<u8>>!io.Error {
         unsafe { ptr = zil_process_arg_ptr(idx) }
         if ptr == c_null() { return io.Error.InvalidResult }
         let buf = copy_c_str(ptr)!
-        match items.try_push(buf) {
+        items.try_push(buf) match {
             .ok(_) => {},
             .err(_) => { return io.Error.Allocation }
         }
@@ -149,7 +149,7 @@ pub fn current_dir() -> Vec<u8>!io.Error {
         if !buf.reserve(size) { return io.Error.Allocation }
         var at: i64 = 0
         while at < size {
-            match buf.try_push(0u8) {
+            buf.try_push(0u8) match {
                 .ok(_) => {},
                 .err(_) => { return io.Error.InvalidResult }
             }

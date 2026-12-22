@@ -71,7 +71,7 @@ pub fn map_insert(value: I64Map~, key: i64, item: i64) -> Put!Error {
         if old >= 8 { next = old * 2 }
         if !value.entries.reserve(next) { return Error.Allocation }
     }
-    match value.entries.try_push(Entry { key: key, value: item }) {
+    value.entries.try_push(Entry { key: key, value: item }) match {
         .ok(()) => { return Put { replaced: false, previous: 0 } },
         .err(_) => { return Error.Internal }
     }
@@ -82,7 +82,7 @@ pub fn map_remove(value: I64Map~, key: i64) -> Removal!Error {
     let length = value.entries.len()
     if at < 0 { return Removal { found: false, value: 0 } }
     let previous = map_value(value.entries^, at)
-    match value.entries.pop() {
+    value.entries.pop() match {
         Option.None() => { return Error.Internal },
         Option.Some(last) => {
             if at < length - 1 {
@@ -111,7 +111,7 @@ pub fn set_insert(value: I64Set~, key: i64) -> bool!Error {
         if old >= 8 { next = old * 2 }
         if !value.entries.reserve(next) { return Error.Allocation }
     }
-    match value.entries.try_push(key) {
+    value.entries.try_push(key) match {
         .ok(()) => { return true },
         .err(_) => { return Error.Internal }
     }
@@ -121,7 +121,7 @@ pub fn set_remove(value: I64Set~, key: i64) -> bool!Error {
     let at = set_index(value.entries^, key)
     let length = value.entries.len()
     if at < 0 { return false }
-    match value.entries.pop() {
+    value.entries.pop() match {
         Option.None() => { return Error.Internal },
         Option.Some(last) => {
             if at < length - 1 {

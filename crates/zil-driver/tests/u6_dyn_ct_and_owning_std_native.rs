@@ -278,7 +278,7 @@ fn run_all() -> i32!DynCreateError {
 }
 
 fn main() -> i32 {
-    match run_all() {
+    run_all() match {
         .ok(code) => { return code }
         .err(_) => { return 99 }
     }
@@ -607,7 +607,7 @@ impl owning_map.KeyEq for Key {
 }
 
 fn inspect<@s>(found: Option<Value^s>) -> i64 {
-    match found {
+    found match {
         Option.Some(value) => { return value.number }
         Option.None() => { return -1 }
     }
@@ -619,7 +619,7 @@ fn main() -> i32 {
         key: Key { ticket: Ticket { code: 65 }, id: 7 },
         value: Value { ticket: Ticket { code: 66 }, number: 42 },
     }
-    match owning_map.insert_or_replace::<Key, Value>(map~, first) {
+    owning_map.insert_or_replace::<Key, Value>(map~, first) match {
         .ok(_) => {}
         .err(_) => { return 11 }
     }
@@ -631,7 +631,7 @@ fn main() -> i32 {
         key: Key { ticket: Ticket { code: 68 }, id: 8 },
         value: Value { ticket: Ticket { code: 69 }, number: 9 },
     }
-    match owning_map.insert_or_replace::<Key, Value>(map~, second) {
+    owning_map.insert_or_replace::<Key, Value>(map~, second) match {
         .ok(_) => {}
         .err(_) => { return 13 }
     }
@@ -701,11 +701,11 @@ fn test_owning_map() -> i32 {
         key: OwnKey { tag: DropTag { id: 3 }, id: 20 },
         value: OwnVal { tag: DropTag { id: 4 }, score: 200 },
     }
-    match owning_map.insert_or_replace::<OwnKey, OwnVal>(m~, e1) {
+    owning_map.insert_or_replace::<OwnKey, OwnVal>(m~, e1) match {
         .ok(replaced) => { if replaced { return 1 } },
         .err(_) => { return 2 },
     }
-    match owning_map.insert_or_replace::<OwnKey, OwnVal>(m~, e2) {
+    owning_map.insert_or_replace::<OwnKey, OwnVal>(m~, e2) match {
         .ok(replaced) => { if replaced { return 3 } },
         .err(_) => { return 4 },
     }
@@ -714,7 +714,7 @@ fn test_owning_map() -> i32 {
     let q10 = OwnKey { tag: DropTag { id: 5 }, id: 10 }
     if !owning_map.contains::<OwnKey, OwnVal>(m^, q10^) { return 6 }
     var got10: i64 = -1
-    match owning_map.get::<OwnKey, OwnVal>(m^, q10^) {
+    owning_map.get::<OwnKey, OwnVal>(m^, q10^) match {
         Option.Some(v) => { got10 = v.score }
         Option.None() => {}
     }
@@ -731,7 +731,7 @@ fn test_owning_map() -> i32 {
 
     // Take key 20
     let q20 = OwnKey { tag: DropTag { id: 8 }, id: 20 }
-    match owning_map.take::<OwnKey, OwnVal>(m~, q20^) {
+    owning_map.take::<OwnKey, OwnVal>(m~, q20^) match {
         .ok(taken) => { if taken.value.score != 200 { return 9 } }
         .err(_) => { return 10 }
     }
@@ -741,7 +741,7 @@ fn test_owning_map() -> i32 {
 
 fn test_owning_hash_map() -> i32 {
     var hm = owning_hash_map.new::<OwnKey, OwnVal>()
-    match owning_hash_map.reserve::<OwnKey, OwnVal>(hm~, 8) {
+    owning_hash_map.reserve::<OwnKey, OwnVal>(hm~, 8) match {
         .ok(_) => {}
         .err(_) => { return 20 }
     }
@@ -753,7 +753,7 @@ fn test_owning_hash_map() -> i32 {
             key: OwnKey { tag: DropTag { id: i }, id: i * 10 },
             value: OwnVal { tag: DropTag { id: i + 100 }, score: i * 11 },
         }
-        match owning_hash_map.insert::<OwnKey, OwnVal>(hm~, e) {
+        owning_hash_map.insert::<OwnKey, OwnVal>(hm~, e) match {
             .ok(replaced) => { if replaced { return 22 } }
             .err(_) => { return 23 }
         }
@@ -763,13 +763,13 @@ fn test_owning_hash_map() -> i32 {
 
     let q30 = OwnKey { tag: DropTag { id: 99 }, id: 30 }
     var s30: i64 = -1
-    match owning_hash_map.get::<OwnKey, OwnVal>(hm^, q30^) {
+    owning_hash_map.get::<OwnKey, OwnVal>(hm^, q30^) match {
         Option.Some(v) => { s30 = v.score }
         Option.None() => {}
     }
     if s30 != 33 { return 25 }
 
-    match owning_hash_map.take::<OwnKey, OwnVal>(hm~, q30^) {
+    owning_hash_map.take::<OwnKey, OwnVal>(hm~, q30^) match {
         .ok(taken) => { if taken.value.score != 33 { return 26 } }
         .err(_) => { return 27 }
     }
@@ -781,20 +781,20 @@ fn test_owning_hash_map() -> i32 {
 
 fn test_owning_hash_set() -> i32 {
     var hs = owning_hash_set.new::<OwnKey>()
-    match owning_hash_set.reserve::<OwnKey>(hs~, 4) {
+    owning_hash_set.reserve::<OwnKey>(hs~, 4) match {
         .ok(_) => {}
         .err(_) => { return 40 }
     }
-    match owning_hash_set.insert::<OwnKey>(hs~, OwnKey { tag: DropTag { id: 1 }, id: 7 }) {
+    owning_hash_set.insert::<OwnKey>(hs~, OwnKey { tag: DropTag { id: 1 }, id: 7 }) match {
         .ok(inserted) => { if !inserted { return 41 } }
         .err(_) => { return 42 }
     }
     // Duplicate key returns false (replaced)
-    match owning_hash_set.insert::<OwnKey>(hs~, OwnKey { tag: DropTag { id: 2 }, id: 7 }) {
+    owning_hash_set.insert::<OwnKey>(hs~, OwnKey { tag: DropTag { id: 2 }, id: 7 }) match {
         .ok(inserted) => { if inserted { return 43 } }
         .err(_) => { return 44 }
     }
-    match owning_hash_set.insert::<OwnKey>(hs~, OwnKey { tag: DropTag { id: 3 }, id: 9 }) {
+    owning_hash_set.insert::<OwnKey>(hs~, OwnKey { tag: DropTag { id: 3 }, id: 9 }) match {
         .ok(inserted) => { if !inserted { return 45 } }
         .err(_) => { return 46 }
     }
@@ -802,7 +802,7 @@ fn test_owning_hash_set() -> i32 {
 
     let q7 = OwnKey { tag: DropTag { id: 4 }, id: 7 }
     if !owning_hash_set.contains::<OwnKey>(hs^, q7^) { return 48 }
-    match owning_hash_set.take::<OwnKey>(hs~, q7^) {
+    owning_hash_set.take::<OwnKey>(hs~, q7^) match {
         .ok(k) => { if k.id != 7 { return 49 } }
         .err(_) => { return 50 }
     }
@@ -817,7 +817,7 @@ fn test_graph_inner() -> i32!graph.Error {
     p1.push(u8(42))
     p1.push(u8(99))
     var k1 = graph.NodeKey { ticket: -1 }
-    match graph.add_with_payload(g~, 100, p1) {
+    graph.add_with_payload(g~, 100, p1) match {
         .ok(k) => { k1 = k }
         .err(_) => { return 61 }
     }
@@ -825,7 +825,7 @@ fn test_graph_inner() -> i32!graph.Error {
     if graph.node_count(g^) != 2 { return 63 }
     if !graph.contains(g^, k1) { return 64 }
     var b0: i64 = -1
-    match graph.payload_byte(g^, k1, 0) {
+    graph.payload_byte(g^, k1, 0) match {
         Option.Some(b) => { b0 = i64(b) }
         Option.None() => {}
     }
@@ -838,7 +838,7 @@ fn test_graph_inner() -> i32!graph.Error {
     let remaining = graph.collect(g~)!
     if remaining != 1 { return 70 }
     var snap: i64 = -1
-    match graph.get(g^, k2) {
+    graph.get(g^, k2) match {
         Option.Some(s) => { snap = s.value }
         Option.None() => {}
     }
@@ -847,7 +847,7 @@ fn test_graph_inner() -> i32!graph.Error {
 }
 
 fn test_graph() -> i32 {
-    match test_graph_inner() {
+    test_graph_inner() match {
         .ok(code) => { return code }
         .err(_) => { return 79 }
     }
@@ -892,7 +892,7 @@ fn roundtrip() -> i32!io.Error {{
     if wrote != 5 {{ return 3 }}
     buffered_io.write_byte(w~, u8(33))!
     if buffered_io.pending(w^) != 6 {{ return 5 }}
-    match buffered_io.finish(w) {{
+    buffered_io.finish(w) match {{
         .ok(f) => {{
             let _closed = buffered_io.into_file(f)
         }}
@@ -906,7 +906,7 @@ fn roundtrip() -> i32!io.Error {{
     if nread != 6 {{ return 9 }}
     if out[0] != u8(72) || out[4] != u8(111) || out[5] != u8(33) {{ return 10 }}
     let eof_opt = buffered_io.read_byte(r~)!
-    match eof_opt {{
+    eof_opt match {{
         Option.None() => {{}}
         Option.Some(_) => {{ return 11 }}
     }}
@@ -914,7 +914,7 @@ fn roundtrip() -> i32!io.Error {{
 }}
 
 fn main() -> i32 {{
-    match roundtrip() {{
+    roundtrip() match {{
         .ok(code) => {{ return code }}
         .err(_) => {{ return 99 }}
     }}
@@ -1002,7 +1002,7 @@ fn run_all() -> i32!DynCreateError {
 }
 
 fn main() -> i32 {
-    match run_all() {
+    run_all() match {
         .ok(code) => { return code }
         .err(_) => { return 99 }
     }
@@ -1235,7 +1235,7 @@ fn bad() -> i64!DynCreateError {
     return a + b
 }
 fn main() -> i32 {
-    match bad() {
+    bad() match {
         .ok(v) => { return i32(v) }
         .err(_) => { return 1 }
     }

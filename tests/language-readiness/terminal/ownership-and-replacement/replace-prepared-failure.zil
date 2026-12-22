@@ -11,7 +11,7 @@ fn replace(target:P~)->i32!F{
 }
 fn result()->i32{
     var packet=P{owner:R{code:65},n:0};
-    match replace(packet~){
+    replace(packet~) match {
         .ok(_)=>{return 0},
         .err(_)=>{return packet.owner.code-23}
     }

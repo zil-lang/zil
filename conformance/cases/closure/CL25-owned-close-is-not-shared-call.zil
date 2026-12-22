@@ -1,5 +1,5 @@
 import conformance.support.closure_runtime as fx
-fn invoke_shared<F: Fn() -> void>(callback: F) {
+fn invoke_shared<F: Fn^() -> void>(callback: F) {
     callback()
 }
 fn check() {

@@ -1,8 +1,8 @@
-pub fn append<F: FnMut(i32~) -> i32>(callback: F~, value: i32~) -> i32 {
+pub fn append<F: Fn~(i32~) -> i32>(callback: F~, value: i32~) -> i32 {
     return callback(value)
 }
 
-pub fn repeat<F: FnMut(i32~) -> i32>(callback: F~, value: i32~, observed: Vec<u8>, count: i64) -> i32 {
+pub fn repeat<F: Fn~(i32~) -> i32>(callback: F~, value: i32~, observed: Vec<u8>, count: i64) -> i32 {
     var index: i64 = 0
     while index < count {
         let length = append(callback, value)

@@ -11,7 +11,7 @@ impl Drop for Model {
     fn drop(self~) { io.emit(82); }
 }
 
-pub fn make(seed: i64) -> impl FnMut(i64) -> i64 {
+pub fn make(seed: i64) -> #Fn~(i64) -> i64 {
     let owner = Initializer { code: 73 };
     let init = move (n: i64) => {
         let observed = owner.code;

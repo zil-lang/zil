@@ -7,5 +7,5 @@ fn fail()->i32!F{return F.Bad()}
 fn replace(target:P~)->i32!F{target.owner=R{code:fail()!};return 0}
 fn result()->i32{
     var packet=P{owner:R{code:65},n:0};
-    match replace(packet~){.ok(_)=>{return 0},.err(_)=>{return packet.owner.code-23}}
+    replace(packet~) match {.ok(_)=>{return 0},.err(_)=>{return packet.owner.code-23}}
 }

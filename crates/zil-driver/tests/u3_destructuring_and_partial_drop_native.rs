@@ -142,7 +142,7 @@ fn sum_tuple_ref(r: (i32, i32)^) -> i32 {
 }
 
 fn bump_entry_mut(r: Entry~) -> i32 {
-    match r {
+    r match {
         Entry.Val(x~)~ => {
             x.* += 7
             return x.*
@@ -159,12 +159,12 @@ fn bump_entry_mut(r: Entry~) -> i32 {
 }
 
 fn inspect_error_union_ref(r: (BufWrap!Fault)^) -> i32 {
-    match r {
+    r match {
         .ok(wrap^)^ => {
             return i32(wrap.buf.len()) + wrap.tag
         },
         .err(e^)^ => {
-            match e {
+            e match {
                 Fault.Missing(code)^ => {
                     return code
                 }
@@ -179,7 +179,7 @@ fn double_ref_read(r: (i32^)^) -> i32 {
 }
 
 fn read_wrap_ref(r: BufWrap^) -> i32 {
-    match r {
+    r match {
         BufWrap { buf: b^, tag: t }^ => {
             return i32(b.len()) + t
         }
@@ -191,7 +191,7 @@ fn main() -> i32 {
     let p = Point { x: 4, y: 5 }
     let s1 = sum_point_ref(p^)
     var s2: i32 = 0
-    match p^ {
+    p^ match {
         Point { x: rx^, y: 5 }^ => { s2 = rx.* },
         Point { x: _, y: _ }^ => { s2 = 0 }
     }
@@ -490,7 +490,7 @@ fn make_pair_res(is_ok: bool) -> Pair!ErrOwner {
 //    and `ErrOwner` live on `.err`.
 fn partial_ok_destructure(is_ok: bool) {
     let r: Pair!ErrOwner = make_pair_res(is_ok)
-    match r {
+    r match {
         .ok(Pair { a: taken_a, b: _ }) => {
             // `taken_a` ('A') drops at end of arm; `r.ok.b` ('B') drops at function exit.
         },
@@ -515,7 +515,7 @@ fn make_probe_res(is_ok: bool) -> OkOwner!ErrOwner {
 // 2. Move `.ok(v)` only, leave `.err(_)` to be dropped by `ErrorUnionPartialDrop`.
 fn move_ok_only(is_ok: bool) {
     let r: OkOwner!ErrOwner = make_probe_res(is_ok)
-    match r {
+    r match {
         .ok(p) => {
             // `p` ('O') drops at end of arm.
         },
@@ -529,7 +529,7 @@ fn move_ok_only(is_ok: bool) {
 // 3. Move both `.ok(v)` and `.err(e)` owning payloads.
 fn move_both_arms(is_ok: bool) {
     let r: OkOwner!ErrOwner = make_probe_res(is_ok)
-    match r {
+    r match {
         .ok(p) => {
             // `p` ('O') drops at end of arm.
         },
@@ -626,7 +626,7 @@ enum Entry {
 }
 
 fn bad(r: Entry^) -> i32 {
-    match r {
+    r match {
         Entry.Val(x~)^ => {
             x.* = 99
             return x.*

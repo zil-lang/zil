@@ -77,7 +77,7 @@ fn from_trusted_utf8(source: [u8]^, byte_limit: i64) -> String!Error {
         if !data.reserve(source.len()) { return Error.Allocation }
         var at: i64 = 0
         while at < source.len() {
-            match data.try_push(source[at]) {
+            data.try_push(source[at]) match {
                 .ok(_) => {},
                 .err(_) => { return Error.Internal }
             }
@@ -289,7 +289,7 @@ fn push_part(items: Vec<String>~, item: String) -> void!Error {
         }
         if !items.reserve(next) { return Error.Allocation }
     }
-    match items.try_push(item) {
+    items.try_push(item) match {
         .ok(_) => { return () },
         .err(_) => { return Error.Internal }
     }
@@ -312,7 +312,7 @@ fn append_bytes_bounded(out: Vec<u8>~, slice: [u8]^, byte_limit: i64) -> void!Er
     }
     var at: i64 = 0
     while at < slice.len() {
-        match out.try_push(slice[at]) {
+        out.try_push(slice[at]) match {
             .ok(_) => {},
             .err(_) => { return Error.Internal }
         }

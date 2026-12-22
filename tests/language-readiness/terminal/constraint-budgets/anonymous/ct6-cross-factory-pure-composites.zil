@@ -15,7 +15,7 @@ fn result<@s>(p:i32^s)->u64{
     if value.record.left!=39{return 0u64}
     if value.record.right!=18446744073709551557u64{return 0u64}
     let choice:Choice=value.variant;
-    match choice{
+    choice match {
         Choice.Pair(x,y)=>{if x!=40{return 0u64};return y},
         Choice.Empty()=>{return 0u64}
     }

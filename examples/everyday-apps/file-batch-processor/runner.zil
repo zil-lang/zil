@@ -43,7 +43,7 @@ fn push_byte_vec(buf: Vec<u8>~, b: u8) -> void!BatchError {
         if cur >= 16 { next = cur * 2 }
         if !buf.reserve(next) { return BatchError.Allocation }
     }
-    match buf.try_push(b) {
+    buf.try_push(b) match {
         .ok(()) => { return () },
         .err(_) => { return BatchError.Allocation }
     }
@@ -56,7 +56,7 @@ fn push_bytes_vec(items: Vec<Vec<u8>>~, item: Vec<u8>) -> void!BatchError {
         if cur >= 8 { next = cur * 2 }
         if !items.reserve(next) { return BatchError.Allocation }
     }
-    match items.try_push(item) {
+    items.try_push(item) match {
         .ok(()) => { return () },
         .err(_) => { return BatchError.Allocation }
     }
@@ -69,7 +69,7 @@ fn push_report_vec(items: Vec<FileReport>~, item: FileReport) -> void!BatchError
         if cur >= 8 { next = cur * 2 }
         if !items.reserve(next) { return BatchError.Allocation }
     }
-    match items.try_push(item) {
+    items.try_push(item) match {
         .ok(()) => { return () },
         .err(_) => { return BatchError.Allocation }
     }
@@ -82,7 +82,7 @@ fn push_i64_vec(items: Vec<i64>~, item: i64) -> void!BatchError {
         if cur >= 8 { next = cur * 2 }
         if !items.reserve(next) { return BatchError.Allocation }
     }
-    match items.try_push(item) {
+    items.try_push(item) match {
         .ok(()) => { return () },
         .err(_) => { return BatchError.Allocation }
     }
@@ -125,34 +125,34 @@ fn process_single_file(
     file_name: [u8]^
 ) -> transform.FileStats!BatchError {
     var in_path: Vec<u8> = Vec.new()
-    match path.join(input_dir, file_name) {
+    path.join(input_dir, file_name) match {
         .err(_) => { return BatchError.ProcessFailed },
         .ok(p) => { in_path = p }
     }
     var out_path: Vec<u8> = Vec.new()
-    match path.join(output_dir, file_name) {
+    path.join(output_dir, file_name) match {
         .err(_) => { return BatchError.WriteFailed },
         .ok(p) => { out_path = p }
     }
     let tmp_name = make_temp_name(file_name)!
     var tmp_path: Vec<u8> = Vec.new()
-    match path.join(output_dir, tmp_name.as_slice()) {
+    path.join(output_dir, tmp_name.as_slice()) match {
         .err(_) => { return BatchError.WriteFailed },
         .ok(p) => { tmp_path = p }
     }
 
     var raw: Vec<u8> = Vec.new()
-    match fs.read_to_bytes(in_path.as_slice()) {
+    fs.read_to_bytes(in_path.as_slice()) match {
         .err(_) => { return BatchError.ProcessFailed },
         .ok(b) => { raw = b }
     }
 
-    match transform.process_text(raw.as_slice()) {
+    transform.process_text(raw.as_slice()) match {
         .err(_) => { return BatchError.ProcessFailed },
         .ok(transformed) => {
-            match fs.write_bytes(tmp_path.as_slice(), transform.content_bytes(transformed^)) {
+            fs.write_bytes(tmp_path.as_slice(), transform.content_bytes(transformed^)) match {
                 .err(_) => {
-                    match fs.remove_file(tmp_path.as_slice()) {
+                    fs.remove_file(tmp_path.as_slice()) match {
                         .ok(_) => {},
                         .err(_) => {}
                     }
@@ -160,9 +160,9 @@ fn process_single_file(
                 },
                 .ok(_) => {}
             }
-            match fs.rename(tmp_path.as_slice(), out_path.as_slice()) {
+            fs.rename(tmp_path.as_slice(), out_path.as_slice()) match {
                 .err(_) => {
-                    match fs.remove_file(tmp_path.as_slice()) {
+                    fs.remove_file(tmp_path.as_slice()) match {
                         .ok(_) => {},
                         .err(_) => {}
                     }
@@ -192,7 +192,7 @@ fn take_next_work(cell: Mutex<SharedBatch>^) -> WorkItem {
         }
         let idx = state.next_index
         state.next_index = idx + 1
-        match copy_bytes(state.input_dir.as_slice()) {
+        copy_bytes(state.input_dir.as_slice()) match {
             .err(_) => {
                 state.failed_code = 3
                 return WorkItem {
@@ -203,7 +203,7 @@ fn take_next_work(cell: Mutex<SharedBatch>^) -> WorkItem {
                 }
             },
             .ok(in_copy) => {
-                match copy_bytes(state.output_dir.as_slice()) {
+                copy_bytes(state.output_dir.as_slice()) match {
                     .err(_) => {
                         state.failed_code = 3
                         return WorkItem {
@@ -214,7 +214,7 @@ fn take_next_work(cell: Mutex<SharedBatch>^) -> WorkItem {
                         }
                     },
                     .ok(out_copy) => {
-                        match copy_file_name_at(state.files^, idx) {
+                        copy_file_name_at(state.files^, idx) match {
                             .err(_) => {
                                 state.failed_code = 3
                                 return WorkItem {
@@ -241,7 +241,7 @@ fn take_next_work(cell: Mutex<SharedBatch>^) -> WorkItem {
 }
 
 fn push_report_locked(state: SharedBatch~, report: FileReport) -> i32 {
-    match push_report_vec(state.reports~, report) {
+    push_report_vec(state.reports~, report) match {
         .err(_) => {
             state.failed_code = 3
             return 3
@@ -264,14 +264,14 @@ fn worker(cell: Mutex<SharedBatch>^) -> i32 {
         if !item.has_work {
             break
         }
-        match process_single_file(
+        process_single_file(
             item.input_dir.as_slice(),
             item.output_dir.as_slice(),
             item.file_name.as_slice()
-        ) {
+        ) match {
             .err(err_kind) => {
                 var code: i32 = 1
-                match err_kind {
+                err_kind match {
                     BatchError.WriteFailed() => { code = 2 },
                     _ => { code = 1 }
                 }
@@ -285,7 +285,7 @@ fn worker(cell: Mutex<SharedBatch>^) -> i32 {
                 return code
             },
             .ok(stats) => {
-                match copy_bytes(item.file_name.as_slice()) {
+                copy_bytes(item.file_name.as_slice()) match {
                     .err(_) => { return 3 },
                     .ok(name_copy) => {
                         let report = FileReport {
@@ -353,32 +353,32 @@ fn print_sorted_reports(reports: Vec<FileReport>^) -> void!BatchError {
         total_redacted += rep.stats.redacted
         total_bytes += rep.stats.output_bytes
 
-        match io.print("FILE ") { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
-        match io.print(rep.name.as_slice()) { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
-        match io.print(" lines=") { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
-        match io.print_i64(rep.stats.lines) { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
-        match io.print(" words=") { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
-        match io.print_i64(rep.stats.words) { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
-        match io.print(" redacted=") { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
-        match io.print_i64(rep.stats.redacted) { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
-        match io.print(" bytes=") { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
-        match io.print_i64(rep.stats.output_bytes) { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
-        match io.print(" checksum=") { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
-        match print_u64(rep.stats.checksum) { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
-        match io.println("") { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
+        io.print("FILE ") match { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
+        io.print(rep.name.as_slice()) match { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
+        io.print(" lines=") match { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
+        io.print_i64(rep.stats.lines) match { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
+        io.print(" words=") match { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
+        io.print_i64(rep.stats.words) match { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
+        io.print(" redacted=") match { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
+        io.print_i64(rep.stats.redacted) match { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
+        io.print(" bytes=") match { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
+        io.print_i64(rep.stats.output_bytes) match { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
+        io.print(" checksum=") match { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
+        print_u64(rep.stats.checksum) match { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
+        io.println("") match { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
         pos += 1
     }
 
-    match io.print("TOTAL files=") { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
-    match io.print_i64(count) { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
-    match io.print(" lines=") { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
-    match io.print_i64(total_lines) { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
-    match io.print(" words=") { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
-    match io.print_i64(total_words) { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
-    match io.print(" redacted=") { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
-    match io.print_i64(total_redacted) { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
-    match io.print(" bytes=") { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
-    match io.println_i64(total_bytes) { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
+    io.print("TOTAL files=") match { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
+    io.print_i64(count) match { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
+    io.print(" lines=") match { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
+    io.print_i64(total_lines) match { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
+    io.print(" words=") match { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
+    io.print_i64(total_words) match { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
+    io.print(" redacted=") match { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
+    io.print_i64(total_redacted) match { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
+    io.print(" bytes=") match { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
+    io.println_i64(total_bytes) match { .ok(_) => {}, .err(_) => { return BatchError.WriteFailed } }
     return ()
 }
 
@@ -386,7 +386,7 @@ fn is_target_in_dir(input_dir: [u8]^, name: [u8]^) -> bool!BatchError {
     if !transform.is_target_file(name) {
         return false
     }
-    match path.join(input_dir, name) {
+    path.join(input_dir, name) match {
         .err(_) => { return BatchError.ReadDirFailed },
         .ok(full_path) => { return fs.is_file(full_path.as_slice()) }
     }
@@ -396,13 +396,13 @@ pub fn run_batch(input_dir: [u8]^, output_dir: [u8]^) -> void!BatchError {
     if !fs.is_dir(input_dir) {
         return BatchError.MissingInputDir
     }
-    match fs.mkdir_all(output_dir) {
+    fs.mkdir_all(output_dir) match {
         .err(_) => { return BatchError.InvalidOutputDir },
         .ok(_) => {}
     }
 
     var targets: Vec<Vec<u8>> = Vec.new()
-    match fs.read_dir(input_dir) {
+    fs.read_dir(input_dir) match {
         .err(_) => { return BatchError.ReadDirFailed },
         .ok(raw_entries) => {
             var idx: i64 = 0
@@ -421,14 +421,14 @@ pub fn run_batch(input_dir: [u8]^, output_dir: [u8]^) -> void!BatchError {
     let in_copy = copy_bytes(input_dir)!
     let out_copy = copy_bytes(output_dir)!
     let reports: Vec<FileReport> = Vec.new()
-    match mutex_create(SharedBatch {
+    mutex_create(SharedBatch {
         input_dir: in_copy,
         output_dir: out_copy,
         files: targets,
         next_index: 0,
         reports: reports,
         failed_code: 0
-    }) {
+    }) match {
         .err(_) => { return BatchError.Allocation },
         .ok(cell) => {
             let child = go worker(cell^)

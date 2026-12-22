@@ -4,42 +4,42 @@ import std.string
 import storage
 
 fn decode_title(raw: [u8]^, byte_limit: i64) -> string.String!storage.TodoError {
-    match string.from_utf8(raw, byte_limit) {
+    string.from_utf8(raw, byte_limit) match {
         .ok(s) => { return s },
         .err(_) => { return storage.TodoError.InvalidUtf8 }
     }
 }
 
 fn trim_title(src: string.String^, byte_limit: i64) -> string.String!storage.TodoError {
-    match string.trim(src, byte_limit) {
+    string.trim(src, byte_limit) match {
         .ok(s) => { return s },
         .err(_) => { return storage.TodoError.Allocation }
     }
 }
 
 fn out_print(s: [u8]^) -> void!storage.TodoError {
-    match io.print(s) {
+    io.print(s) match {
         .ok(_) => { return () },
         .err(_) => { return storage.TodoError.Io }
     }
 }
 
 fn out_println(s: [u8]^) -> void!storage.TodoError {
-    match io.println(s) {
+    io.println(s) match {
         .ok(_) => { return () },
         .err(_) => { return storage.TodoError.Io }
     }
 }
 
 fn out_print_i64(n: i64) -> void!storage.TodoError {
-    match io.print_i64(n) {
+    io.print_i64(n) match {
         .ok(_) => { return () },
         .err(_) => { return storage.TodoError.Io }
     }
 }
 
 fn out_println_i64(n: i64) -> void!storage.TodoError {
-    match io.println_i64(n) {
+    io.println_i64(n) match {
         .ok(_) => { return () },
         .err(_) => { return storage.TodoError.Io }
     }

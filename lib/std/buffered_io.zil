@@ -26,7 +26,7 @@ pub fn read_byte(value: Reader~) -> Option<u8>!io.Error {
 pub fn read(value: Reader~, output: [u8]~) -> i64!io.Error {
     var at: i64 = 0
     while at < output.len() {
-        match read_byte(value)! {
+        read_byte(value)! match {
             Option.None() => { break },
             Option.Some(byte) => { output[at] = byte; at += 1 }
         }
@@ -67,7 +67,7 @@ pub struct Finished { file: io.File }
 pub fn into_file(value: Finished) -> io.File { return value.file }
 pub fn finish(value: Writer) -> Finished!Writer {
     var owned = value
-    match flush(owned~) { .err(_) => { return owned }, .ok(_) => { return Finished { file: owned.file } } }
+    flush(owned~) match { .err(_) => { return owned }, .ok(_) => { return Finished { file: owned.file } } }
 }
 
 // Unified buffered reading protocol shared across memory, file, and colorless
@@ -167,7 +167,7 @@ impl<@m> BufSource for MemoryBufReader<@m> {
 // Streams chunks from any `BufSource` into a borrowing callback. Progress is
 // committed only after each callback step returns; returning `false` stops
 // immediately after committing that chunk.
-pub fn for_each_chunk<S: BufSource, F: for<@a> FnMut([u8]^a) -> bool>(
+pub fn for_each_chunk<S: BufSource, F: for<@a> Fn~([u8]^a) -> bool>(
     source: S~,
     callback: F~,
 ) -> i64!io.Error {
@@ -232,7 +232,7 @@ pub fn read_until_byte<S: BufSource>(
                     break
                 }
             }
-            match out.try_push(b) {
+            out.try_push(b) match {
                 .ok(_) => {},
                 .err(_) => {
                     err_kind = 2
@@ -300,7 +300,7 @@ pub fn read_all<S: BufSource>(source: S~, byte_limit: i64) -> Vec<u8>!io.Error {
         var at: i64 = 0
         var alloc_failed = false
         while at < n {
-            match out.try_push(chunk[at]) {
+            out.try_push(chunk[at]) match {
                 .ok(_) => {},
                 .err(_) => {
                     alloc_failed = true

@@ -18,10 +18,10 @@ fn result()->u64 {
     if mark!=7 { return 1u64 }
     var sum=Choice.First(first)
     sum=Choice.Second(make(18446744073709551613u64))
-    match sum {
+    sum match {
         Choice.First(item)=>{return item.data.at(0).n},
         Choice.Second(item)=>{
-            match fallible(item,false) {
+            fallible(item,false) match {
                 .ok(ready)=>{return ready.data.at(0).n},
                 .err(_)=>{return 2u64}
             }

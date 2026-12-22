@@ -11,7 +11,7 @@ fn choose<@a>(left:Pair^a,right:Pair^a,first:bool)->i32^a{
  if first{return left.left^}
  return right.right^
 }
-pub fn make<@a>(owner:Owner,left:Pair^a,right:Pair^a,first:bool)->impl Fn()->i32{
+pub fn make<@a>(owner:Owner,left:Pair^a,right:Pair^a,first:bool)->#Fn^()->i32{
  let target=choose(left,right,first)
  return move()=>owner.bias+target.*
 }

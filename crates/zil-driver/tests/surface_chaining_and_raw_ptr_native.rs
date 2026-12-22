@@ -218,19 +218,19 @@ fn make_same_type_union(want_ok: bool) -> i32!i32 {
 fn main() -> i32 {
     // 1. Auto-inject propagation (§12 case 6)
     var r1: i32 = 0
-    match propagate_sub_error(false, false) {
+    propagate_sub_error(false, false) match {
         .ok(v) => { r1 = v },
         .err(_) => { return 1 },
     }
     if r1 != 19 { return 2 }
 
     var r1_err: i32 = 0
-    match propagate_sub_error(true, false) {
+    propagate_sub_error(true, false) match {
         .ok(_) => { return 3 },
         .err(e) => {
-            match e {
+            e match {
                 ErrA(a) => {
-                    match a {
+                    a match {
                         ErrA.FailA(code) => { r1_err = code }
                     }
                 },
@@ -242,7 +242,7 @@ fn main() -> i32 {
 
     // 2. a?.b()!.c short-circuits when a == None without invoking b() (§12 case 7)
     let none_node: Node? = Option::<Node>.None()
-    match chain_skip_call_when_none(none_node, true) {
+    chain_skip_call_when_none(none_node, true) match {
         .ok(opt_v) => {
             if opt_v.is_some() { return 6 }
         },
@@ -252,7 +252,7 @@ fn main() -> i32 {
         leaf: Option::<Leaf>.Some(Leaf { val: 33 }),
         items: [4, 5, 6],
     })
-    match chain_skip_call_when_none(some_node, false) {
+    chain_skip_call_when_none(some_node, false) match {
         .ok(opt_v) => {
             if opt_v.expect("expected leaf val") != 19 { return 8 }
         },
@@ -316,12 +316,12 @@ fn main() -> i32 {
 
     // 9. Patterns `t?`, `t^?`, `t~?`
     var num_opt: i32? = Option::<i32>.Some(10)
-    match num_opt {
+    num_opt match {
         v~? => { v.* += 5 },
         _ => { return 20 },
     }
     var seen: i32 = 0
-    match num_opt {
+    num_opt match {
         v^? => { seen = v.* },
         _ => { return 21 },
     }
@@ -330,11 +330,11 @@ fn main() -> i32 {
     // 10. Explicit .ok / .err on identical payload types (i32!i32)
     var ok_v: i32 = 0
     var err_v: i32 = 0
-    match make_same_type_union(true) {
+    make_same_type_union(true) match {
         .ok(v) => { ok_v = v },
         .err(_) => { return 23 },
     }
-    match make_same_type_union(false) {
+    make_same_type_union(false) match {
         .ok(_) => { return 24 },
         .err(e) => { err_v = e },
     }

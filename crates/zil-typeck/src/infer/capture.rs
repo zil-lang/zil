@@ -64,6 +64,7 @@ pub(super) fn ty_is_non_copy(items: &Items, types: &mut crate::ty::Types, ty: Ty
                 | OpaqueKind::PoolKey(_),
             )
             | TyData::Param(_)
+            | TyData::OpaqueReturn { .. }
             | TyData::SelfParam
             | TyData::Assoc { .. }
             | TyData::ArrayConst { .. }
@@ -1097,6 +1098,7 @@ pub(super) fn scan_closure_usage(
             | ast::ExprKind::Record { .. }
             | ast::ExprKind::Closure { .. }
             | ast::ExprKind::If { .. }
+            | ast::ExprKind::Match { .. }
             | ast::ExprKind::Merge { .. }
             | ast::ExprKind::Go { .. }
             | ast::ExprKind::Select { .. }
@@ -1166,6 +1168,7 @@ pub(super) fn scan_closure_usage(
             | ast::ExprKind::Record { .. }
             | ast::ExprKind::Closure { .. }
             | ast::ExprKind::If { .. }
+            | ast::ExprKind::Match { .. }
             | ast::ExprKind::Merge { .. }
             | ast::ExprKind::Go { .. }
             | ast::ExprKind::Select { .. }
@@ -1214,6 +1217,7 @@ pub(super) fn scan_closure_usage(
                 | ast::ExprKind::Record { .. }
                 | ast::ExprKind::Closure { .. }
                 | ast::ExprKind::If { .. }
+                | ast::ExprKind::Match { .. }
                 | ast::ExprKind::Merge { .. }
                 | ast::ExprKind::Go { .. }
                 | ast::ExprKind::Select { .. }
@@ -1228,6 +1232,125 @@ pub(super) fn scan_closure_usage(
                 | ast::ExprKind::MetaBlock(_)
                 | ast::ExprKind::SyntaxExt { .. } => return expr,
             }
+        }
+    }
+
+    fn scan_call_invocation(
+        callee: &ast::Expr,
+        arguments: &[&ast::Expr],
+        force_move: bool,
+        bound: &mut Vec<Vec<String>>,
+        out: &mut ClosureUsage,
+    ) {
+        let mut skip_first_arg = false;
+        match &unwrap_callee(callee).kind {
+            ast::ExprKind::Member { object, member } => {
+                if let Some((n, has_proj)) = root_place_name(object)
+                    && !is_bound(bound, n)
+                {
+                    if force_move {
+                        out.moved.insert(n.to_string());
+                    } else if !has_proj {
+                        match member {
+                            ast::MemberName::Name(mname)
+                            | ast::MemberName::Constrained { name: mname, .. } => {
+                                out.direct_methods.push((n.to_string(), mname.clone()));
+                            }
+                            ast::MemberName::TupleIndex(_) => {
+                                out.mutated.insert(n.to_string());
+                            }
+                        }
+                    } else {
+                        out.mutated.insert(n.to_string());
+                    }
+                }
+                scan_place(object, force_move, bound, out);
+            }
+            ast::ExprKind::Name(n) => {
+                let is_shared_intrinsic = matches!(
+                    n.as_str(),
+                    "mutex_lock" | "atomic_load" | "atomic_load_ordered"
+                );
+                let is_mut_intrinsic = matches!(
+                    n.as_str(),
+                    "mutex_value"
+                        | "atomic_store"
+                        | "atomic_fetch_add"
+                        | "atomic_compare_exchange"
+                        | "atomic_store_ordered"
+                        | "atomic_fetch_add_ordered"
+                        | "atomic_exchange_ordered"
+                        | "atomic_compare_exchange_ordered"
+                );
+                if (is_shared_intrinsic || is_mut_intrinsic) && !arguments.is_empty() {
+                    skip_first_arg = true;
+                    let first = arguments[0];
+                    if is_mut_intrinsic
+                        && let Some((root, _)) = root_place_name(first)
+                        && !is_bound(bound, root)
+                    {
+                        if force_move {
+                            out.moved.insert(root.to_string());
+                        } else {
+                            out.mutated.insert(root.to_string());
+                        }
+                    }
+                    scan_place(first, force_move, bound, out);
+                } else if !is_bound(bound, n) {
+                    if force_move {
+                        out.moved.insert(n.clone());
+                    } else {
+                        out.called.insert(n.clone());
+                    }
+                }
+            }
+            ast::ExprKind::Literal(_)
+            | ast::ExprKind::ReceiverMember(_)
+            | ast::ExprKind::Group(_)
+            | ast::ExprKind::Ascribed { .. }
+            | ast::ExprKind::Tuple(_)
+            | ast::ExprKind::Array(_)
+            | ast::ExprKind::Not { .. }
+            | ast::ExprKind::Neg { .. }
+            | ast::ExprKind::Borrow { .. }
+            | ast::ExprKind::Deref { .. }
+            | ast::ExprKind::Place { .. }
+            | ast::ExprKind::AddrOf { .. }
+            | ast::ExprKind::Propagate { .. }
+            | ast::ExprKind::OptionalChain { .. }
+            | ast::ExprKind::Coalesce { .. }
+            | ast::ExprKind::Xor { .. }
+            | ast::ExprKind::Binary { .. }
+            | ast::ExprKind::Pipeline { .. }
+            | ast::ExprKind::TypeApply { .. }
+            | ast::ExprKind::Call { .. }
+            | ast::ExprKind::Index { .. }
+            | ast::ExprKind::Slice { .. }
+            | ast::ExprKind::Record { .. }
+            | ast::ExprKind::Closure { .. }
+            | ast::ExprKind::If { .. }
+            | ast::ExprKind::Match { .. }
+            | ast::ExprKind::Merge { .. }
+            | ast::ExprKind::Go { .. }
+            | ast::ExprKind::Select { .. }
+            | ast::ExprKind::SyncBlock { .. }
+            | ast::ExprKind::Block { .. }
+            | ast::ExprKind::Return(_)
+            | ast::ExprKind::Break(_)
+            | ast::ExprKind::Continue(_)
+            | ast::ExprKind::MetaEval(_)
+            | ast::ExprKind::MetaSplice(_)
+            | ast::ExprKind::Quote { .. }
+            | ast::ExprKind::MetaBlock(_)
+            | ast::ExprKind::SyntaxExt { .. } => {
+                scan_expr(callee, false, force_move, bound, out);
+            }
+        }
+        for (idx, arg) in arguments.iter().enumerate() {
+            if skip_first_arg && idx == 0 {
+                continue;
+            }
+            scan_expr(arg, true, force_move, bound, out);
         }
     }
 
@@ -1326,8 +1449,10 @@ pub(super) fn scan_closure_usage(
                 }
             }
             ast::ExprKind::Pipeline { input, target } => {
-                scan_expr(input, true, force_move, bound, out);
-                scan_expr(target, false, force_move, bound, out);
+                // `x |> target` invokes `target` with `x` — unify callee capture analysis
+                // with `Call { callee: target, arguments: [input] }` so `(x) => x |> cb`
+                // derives the exact same `Fn^`/`Fn~`/`Fn` capture mode as `(x) => cb(x)`.
+                scan_call_invocation(target, &[input.as_ref()], force_move, bound, out);
             }
             ast::ExprKind::Member { object, member } => {
                 if in_value_pos {
@@ -1382,6 +1507,7 @@ pub(super) fn scan_closure_usage(
                             | ast::ExprKind::Record { .. }
                             | ast::ExprKind::Closure { .. }
                             | ast::ExprKind::If { .. }
+                            | ast::ExprKind::Match { .. }
                             | ast::ExprKind::Merge { .. }
                             | ast::ExprKind::Go { .. }
                             | ast::ExprKind::Select { .. }
@@ -1422,114 +1548,8 @@ pub(super) fn scan_closure_usage(
                 }
             }
             ast::ExprKind::Call { callee, arguments } => {
-                let mut skip_first_arg = false;
-                match &unwrap_callee(callee).kind {
-                    ast::ExprKind::Member { object, member } => {
-                        if let Some((n, has_proj)) = root_place_name(object)
-                            && !is_bound(bound, n)
-                        {
-                            if force_move {
-                                out.moved.insert(n.to_string());
-                            } else if !has_proj {
-                                match member {
-                                    ast::MemberName::Name(mname)
-                                    | ast::MemberName::Constrained { name: mname, .. } => {
-                                        out.direct_methods.push((n.to_string(), mname.clone()));
-                                    }
-                                    ast::MemberName::TupleIndex(_) => {
-                                        out.mutated.insert(n.to_string());
-                                    }
-                                }
-                            } else {
-                                out.mutated.insert(n.to_string());
-                            }
-                        }
-                        scan_place(object, force_move, bound, out);
-                    }
-                    ast::ExprKind::Name(n) => {
-                        let is_shared_intrinsic =
-                            matches!(n.as_str(), |"mutex_lock"| "atomic_load"
-                                | "atomic_load_ordered");
-                        let is_mut_intrinsic = matches!(
-                            n.as_str(),
-                            "mutex_value"
-                                | "atomic_store"
-                                | "atomic_fetch_add"
-                                | "atomic_compare_exchange"
-                                | "atomic_store_ordered"
-                                | "atomic_fetch_add_ordered"
-                                | "atomic_exchange_ordered"
-                                | "atomic_compare_exchange_ordered"
-                        );
-                        if (is_shared_intrinsic || is_mut_intrinsic) && !arguments.is_empty() {
-                            skip_first_arg = true;
-                            let first = &arguments[0].value;
-                            if is_mut_intrinsic
-                                && let Some((root, _)) = root_place_name(first)
-                                && !is_bound(bound, root)
-                            {
-                                if force_move {
-                                    out.moved.insert(root.to_string());
-                                } else {
-                                    out.mutated.insert(root.to_string());
-                                }
-                            }
-                            scan_place(first, force_move, bound, out);
-                        } else if !is_bound(bound, n) {
-                            if force_move {
-                                out.moved.insert(n.clone());
-                            } else {
-                                out.called.insert(n.clone());
-                            }
-                        }
-                    }
-                    ast::ExprKind::Literal(_)
-                    | ast::ExprKind::ReceiverMember(_)
-                    | ast::ExprKind::Group(_)
-                    | ast::ExprKind::Ascribed { .. }
-                    | ast::ExprKind::Tuple(_)
-                    | ast::ExprKind::Array(_)
-                    | ast::ExprKind::Not { .. }
-                    | ast::ExprKind::Neg { .. }
-                    | ast::ExprKind::Borrow { .. }
-                    | ast::ExprKind::Deref { .. }
-                    | ast::ExprKind::Place { .. }
-                    | ast::ExprKind::AddrOf { .. }
-                    | ast::ExprKind::Propagate { .. }
-                    | ast::ExprKind::OptionalChain { .. }
-                    | ast::ExprKind::Coalesce { .. }
-                    | ast::ExprKind::Xor { .. }
-                    | ast::ExprKind::Binary { .. }
-                    | ast::ExprKind::Pipeline { .. }
-                    | ast::ExprKind::TypeApply { .. }
-                    | ast::ExprKind::Call { .. }
-                    | ast::ExprKind::Index { .. }
-                    | ast::ExprKind::Slice { .. }
-                    | ast::ExprKind::Record { .. }
-                    | ast::ExprKind::Closure { .. }
-                    | ast::ExprKind::If { .. }
-                    | ast::ExprKind::Merge { .. }
-                    | ast::ExprKind::Go { .. }
-                    | ast::ExprKind::Select { .. }
-                    | ast::ExprKind::SyncBlock { .. }
-                    | ast::ExprKind::Block { .. }
-                    | ast::ExprKind::Return(_)
-                    | ast::ExprKind::Break(_)
-                    | ast::ExprKind::Continue(_)
-                    | ast::ExprKind::MetaEval(_)
-                    | ast::ExprKind::MetaSplice(_)
-                    | ast::ExprKind::Quote { .. }
-                    | ast::ExprKind::MetaBlock(_)
-                    | ast::ExprKind::SyntaxExt { .. } => {
-                        scan_expr(callee, false, force_move, bound, out);
-                    }
-                }
-                for (idx, arg) in arguments.iter().enumerate() {
-                    if skip_first_arg && idx == 0 {
-                        continue;
-                    }
-                    scan_expr(&arg.value, true, force_move, bound, out);
-                }
+                let arg_refs: Vec<&ast::Expr> = arguments.iter().map(|a| &a.value).collect();
+                scan_call_invocation(callee, &arg_refs, force_move, bound, out);
             }
             ast::ExprKind::TypeApply { callee, .. } => {
                 scan_expr(callee, false, force_move, bound, out);
@@ -1588,6 +1608,20 @@ pub(super) fn scan_closure_usage(
                 ast::GoBody::Expr(ex) => scan_expr(ex, true, force_move, bound, out),
                 ast::GoBody::Block(b) => scan_block(b, force_move, bound, out),
             },
+            ast::ExprKind::Match { value, arms } => {
+                scan_place(value, force_move, bound, out);
+                for arm in arms {
+                    bound.push(Vec::new());
+                    if let Some(scope) = bound.last_mut() {
+                        bind_pattern(&arm.pattern, scope);
+                    }
+                    if let Some(g) = &arm.guard {
+                        scan_expr(g, false, force_move, bound, out);
+                    }
+                    scan_arrow_body(&arm.body, force_move, bound, out);
+                    bound.pop();
+                }
+            }
             ast::ExprKind::Select { arms } => {
                 for arm in arms {
                     scan_expr(&arm.candidate, true, force_move, bound, out);
@@ -1708,20 +1742,6 @@ pub(super) fn scan_closure_usage(
                 scan_block(body, force_move, bound, out);
                 bound.pop();
             }
-            ast::StmtKind::Match { value, arms } => {
-                scan_place(value, force_move, bound, out);
-                for arm in arms {
-                    bound.push(Vec::new());
-                    if let Some(scope) = bound.last_mut() {
-                        bind_pattern(&arm.pattern, scope);
-                    }
-                    if let Some(g) = &arm.guard {
-                        scan_expr(g, false, force_move, bound, out);
-                    }
-                    scan_arrow_body(&arm.body, force_move, bound, out);
-                    bound.pop();
-                }
-            }
             ast::StmtKind::Expression(e) => {
                 scan_expr(e, false, force_move, bound, out);
             }
@@ -1750,6 +1770,14 @@ pub(super) fn scan_closure_usage(
         match body {
             ast::ArrowBody::Block(b) => scan_block(b, force_move, bound, out),
             ast::ArrowBody::Expression(e) => scan_expr(e, true, force_move, bound, out),
+            ast::ArrowBody::ValueBlock { block, tail, .. } => {
+                bound.push(Vec::new());
+                for s in &block.statements {
+                    scan_stmt(s, force_move, bound, out);
+                }
+                scan_expr(tail, true, force_move, bound, out);
+                bound.pop();
+            }
         }
     }
 

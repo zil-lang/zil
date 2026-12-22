@@ -242,7 +242,7 @@ fn match_guards_fallthrough_dual_backend_and_exhaustiveness_rejection() {
     let dir = temp_dir("match-guards");
     let ok_src = r#"
 fn classify(opt: Option<i64>) -> i64 {
-    match opt {
+    opt match {
         Option.Some(v) if v < 0 => { return 1 }
         Option.Some(v) if v == 0 => { return 2 }
         Option.Some(v) if v > 10 => { return 3 }
@@ -252,7 +252,7 @@ fn classify(opt: Option<i64>) -> i64 {
 }
 
 fn classify_int(n: i64) -> i64 {
-    match n {
+    n match {
         x if x % 2 == 0 && x > 0 => { return 10 }
         x if x > 0 => { return 20 }
         _ => { return 30 }
@@ -285,7 +285,7 @@ fn main() -> i32 {
     // Negative exhaustiveness test: guarded catch-all alone is NOT exhaustive.
     let non_exhaustive_src = r#"
 fn bad(n: i64) -> i64 {
-    match n {
+    n match {
         x if x > 0 => { return x }
     }
 }
@@ -333,7 +333,7 @@ fn sum_xy(p: Point) -> i64 {
 }
 
 fn match_point(p: Point) -> i64 {
-    match p {
+    p match {
         Point { x, y, z } if x == y => { return x + z }
         Point { x, .. } => { return x * 10 }
     }
@@ -571,7 +571,7 @@ struct Token {
 }
 
 fn inspect(opt_tok: Option<Token>) -> i64 {
-    match opt_tok {
+    opt_tok match {
         Option.Some(t) if t.code == 99 => {
             unsafe { putchar(49) }
             return t.code
@@ -637,7 +637,7 @@ fn consume(t: Token) -> bool {
 }
 
 fn bad(opt_tok: Option<Token>) -> i64 {
-    match opt_tok {
+    opt_tok match {
         Option.Some(t) if consume(t) => { return 1 }
         Option.Some(t) => { return t.code }
         Option.None() => { return 0 }

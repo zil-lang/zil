@@ -12,9 +12,9 @@ fn main()->i32 {
     if !iter.any(values[..]^,twenty~) || calls!=2{return 3}
     calls=0
     let found=iter.find(values[..]^,twenty~)
-    match found {Option.Some(value)=>{if value!=20 || calls!=2{return 4}},Option.None()=>{return 5}}
+    found match {Option.Some(value)=>{if value!=20 || calls!=2{return 4}},Option.None()=>{return 5}}
     let position=iter.position(values[..]^,twenty~)
-    match position {Option.Some(index)=>{if index!=1{return 6}},Option.None()=>{return 7}}
+    position match {Option.Some(index)=>{if index!=1{return 6}},Option.None()=>{return 7}}
     var positive=(value:i32)=>value>0
     if !iter.all(values[..]^,positive~){return 8}
     let empty:[i32;0]=[]
@@ -22,6 +22,6 @@ fn main()->i32 {
     if iter.any(empty[..]^,twenty~) || calls!=0{return 9}
     if !iter.all(empty[..]^,twenty~) || calls!=0{return 10}
     if iter.fold(empty[..]^,42,add~)!=42{return 11}
-    match iter.find(empty[..]^,twenty~){Option.Some(_)=>{return 12},Option.None()=>{}}
+    iter.find(empty[..]^,twenty~) match {Option.Some(_)=>{return 12},Option.None()=>{}}
     return 0
 }

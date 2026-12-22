@@ -153,7 +153,7 @@ impl<@c> iter.Iterator for ChanIter<@c> {
 
 // Single generic consumer function body instantiated across all 4 combinations:
 // (Memory / Suspending source) x (Sync / Suspending callback).
-fn sum_with_transform<I: iter.Iterator, F: FnMut(I.Item) -> i64>(
+fn sum_with_transform<I: iter.Iterator, F: Fn~(I.Item) -> i64>(
     input: I,
     transform: F~,
 ) -> i64 {
@@ -166,7 +166,7 @@ fn sum_with_transform<I: iter.Iterator, F: FnMut(I.Item) -> i64>(
 
 // Generic borrowing consumer holding a `&[i64]` slice borrow across a forced
 // real suspension inside the callback.
-fn borrow_across_suspend<F: FnMut(i64) -> i64>(
+fn borrow_across_suspend<F: Fn~(i64) -> i64>(
     buf: [i64]^,
     cb: F~,
 ) -> i64 {
@@ -323,7 +323,7 @@ fn main() -> i32 {
     var err_sum: i32 = 0
     var fs = FallibleStream { step: 0 }
     for item in fs {
-        match item {
+        item match {
             .ok(v) => { ok_sum += v },
             .err(e) => { err_sum += e },
         }
@@ -335,7 +335,7 @@ fn main() -> i32 {
     var inner_nones: i32 = 0
     var ns = NullableStream { step: 0 }
     for item in ns {
-        match item {
+        item match {
             Option.Some(v) => { present_sum += v },
             Option.None() => { inner_nones += 1 },
         }
@@ -429,7 +429,7 @@ fn main() -> i32 {
     let data: [u8; 6] = [97u8, 98u8, 97u8, 99u8, 97u8, 100u8]
     var mr = buffered_io.memory_reader_chunked(data[..]^, 2)
     var hits: i64 = -1
-    match count_matching_bytes(mr~, 97u8) {
+    count_matching_bytes(mr~, 97u8) match {
         .ok(n) => { hits = n },
         .err(_) => { hits = -1 },
     }
@@ -501,7 +501,7 @@ fn parse_two_lines_and_checksum<S: buffered_io.BufSource>(source: S~) -> i64!io.
 }
 
 // Same generic chunk-callback consumer across memory (sync) and network (suspending).
-fn count_bytes_via_callback<S: buffered_io.BufSource, F: for<@a> FnMut([u8]^a) -> bool>(
+fn count_bytes_via_callback<S: buffered_io.BufSource, F: for<@a> Fn~([u8]^a) -> bool>(
     source: S~,
     cb: F~,
 ) -> i64!io.Error {
@@ -533,7 +533,7 @@ fn run_net_callback_case(payload: [u8]^) -> i32!io.Error {
     var listener3 = net.TcpListener.bind(net.localhost(), 0)!
     let port3 = listener3.local_port()!
     let server3 = go {
-        match listener3.accept() {
+        listener3.accept() match {
             .ok(c) => {
                 var conn = c
                 let _ = conn.write_all(payload[0..4]^)
@@ -586,7 +586,7 @@ fn run_cancel_callback_case(payload: [u8]^) -> i32!io.Error {
     let on_chunk2_parked = task.Signal.new()
     let never_fires = task.Signal.new()
     let server4 = go {
-        match listener4.accept() {
+        listener4.accept() match {
             .ok(c) => {
                 var conn = c
                 let _ = conn.write_all(payload[0..4]^)
@@ -649,7 +649,7 @@ fn run_net_and_file(payload: [u8]^, mem_hash: i64) -> i32!io.Error {
     var listener = net.TcpListener.bind(net.localhost(), 0)!
     let port = listener.local_port()!
     let server = go {
-        match listener.accept() {
+        listener.accept() match {
             .ok(c) => {
                 var conn = c
                 // Send in 3 delayed short chunks to force genuine epoll suspensions.
@@ -675,7 +675,7 @@ fn run_net_and_file(payload: [u8]^, mem_hash: i64) -> i32!io.Error {
     let port2 = listener2.local_port()!
     let release_peer = task.Signal.new()
     let server2 = go {
-        match listener2.accept() {
+        listener2.accept() match {
             .ok(c) => {
                 var conn = c
                 // Send only first line "hi\n" then hold socket open until released.
@@ -746,10 +746,10 @@ fn run_net_and_file(payload: [u8]^, mem_hash: i64) -> i32!io.Error {
     // 4e. `read_until_byte` and `read_all` preserve the failing chunk unconsumed on `Capacity`.
     var mr_cap = buffered_io.memory_reader_chunked(payload, 5)
     var cap_until_ok = false
-    match buffered_io.read_until_byte(mr_cap~, 33u8, 2) {
+    buffered_io.read_until_byte(mr_cap~, 33u8, 2) match {
         .ok(_) => {},
         .err(e) => {
-            match e {
+            e match {
                 io.Error.Capacity() => { cap_until_ok = true },
                 _ => {},
             }
@@ -759,10 +759,10 @@ fn run_net_and_file(payload: [u8]^, mem_hash: i64) -> i32!io.Error {
         return 24
     }
     var cap_all_ok = false
-    match buffered_io.read_all(mr_cap~, 4) {
+    buffered_io.read_all(mr_cap~, 4) match {
         .ok(_) => {},
         .err(e) => {
-            match e {
+            e match {
                 io.Error.Capacity() => { cap_all_ok = true },
                 _ => {},
             }
@@ -781,7 +781,7 @@ fn run_net_and_file(payload: [u8]^, mem_hash: i64) -> i32!io.Error {
     let wf = io.create_write(tmp_path, 420)!
     var bw = buffered_io.writer(wf)
     let _ = buffered_io.write(bw~, payload)!
-    match buffered_io.finish(bw) {
+    buffered_io.finish(bw) match {
         .ok(fin) => { let _ = buffered_io.into_file(fin) },
         .err(_) => { return 15 },
     }
@@ -801,7 +801,7 @@ fn main() -> i32 {
     var mem_hash: i64 = 0
     sync {
         var mr = buffered_io.memory_reader_chunked(payload[..]^, 3)
-        match parse_two_lines_and_checksum(mr~) {
+        parse_two_lines_and_checksum(mr~) match {
             .ok(h) => { mem_hash = h },
             .err(_) => { mem_hash = -1 },
         }
@@ -812,7 +812,7 @@ fn main() -> i32 {
     if mem_hash <= 0 { return 1 }
 
     var rc: i32 = 99
-    match run_net_and_file(payload[..]^, mem_hash) {
+    run_net_and_file(payload[..]^, mem_hash) match {
         .ok(code) => { rc = code },
         .err(_) => { rc = 98 },
     }
@@ -1119,7 +1119,7 @@ impl iter.Iterator for SuspIter {
 
 fn main() -> i32 {
     let ch = task.Chan::<i64>.new(1)
-    match mutex_create(1i64) {
+    mutex_create(1i64) match {
         .ok(m) => {
             var g = mutex_lock(m^)
             var it = SuspIter { ch: ch }
@@ -1145,7 +1145,7 @@ import std.iter
 
 fn main() -> i32 {
     let nums: [i64; 2] = [1, 2]
-    match mutex_create(1i64) {
+    mutex_create(1i64) match {
         .ok(m) => {
             var g = mutex_lock(m^)
             var sum: i64 = 0
@@ -1263,7 +1263,7 @@ fn main() -> i32 {
         r#"
 import std.task
 
-fn drive<F: FnMut() -> i64>(cb: F~, observe: i64^) -> i64 {
+fn drive<F: Fn~() -> i64>(cb: F~, observe: i64^) -> i64 {
     let a = cb()
     return a + observe.*
 }
@@ -1351,7 +1351,7 @@ fn read_header<S: buffered_io.BufSource>(s: S~) -> Vec<u8>!io.Error {
 }
 
 fn main() -> i32 {
-    match net.TcpStream.connect(net.localhost(), 8080) {
+    net.TcpStream.connect(net.localhost(), 8080) match {
         .ok(stream) => {
             var nr = net.buf_reader(stream)
             let _ = read_header(nr~)
@@ -1410,17 +1410,17 @@ pub trait Source {
     fn commit(self: Self~, n: i64) with sync;
 }
 
-pub struct Lazy<F: FnMut(i64) -> i64> {
+pub struct Lazy<F: Fn~(i64) -> i64> {
     cb: F;
 }
 
 // Lazy constructor: stores callback without invoking it -> NO suspend condition.
-pub fn make_lazy<F: FnMut(i64) -> i64>(cb: F) -> Lazy<F> {
+pub fn make_lazy<F: Fn~(i64) -> i64>(cb: F) -> Lazy<F> {
     return Lazy::<F> { cb: cb }
 }
 
 // Actually invokes `cb` -> records `CallableParam(0)`.
-pub fn run_cb<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+pub fn run_cb<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
     return cb(x)
 }
 
@@ -1434,16 +1434,16 @@ pub fn pull_one<S: Source>(s: S~) -> i64 {
     return s.pull()
 }
 
-fn invoke_zero<F: FnMut() -> i64>(f: F~) -> i64 {
+fn invoke_zero<F: Fn~() -> i64>(f: F~) -> i64 {
     return f()
 }
 
-fn ignore_zero<F: FnMut() -> i64>(_f: F~) -> i64 {
+fn ignore_zero<F: Fn~() -> i64>(_f: F~) -> i64 {
     return 0
 }
 
 // Nested closure capturing generic callback `cb` and passed to invoking helper -> records `CallableParam(0)`.
-pub fn wrap_nested_cb<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+pub fn wrap_nested_cb<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
     var g = () => cb(x)
     return invoke_zero(g~)
 }
@@ -1476,15 +1476,15 @@ pub trait Source {
     fn commit(self: Self~, n: i64) with sync;
 }
 
-pub struct Lazy<F: FnMut(i64) -> i64> {
+pub struct Lazy<F: Fn~(i64) -> i64> {
     cb: F;
 }
 
-pub fn make_lazy<F: FnMut(i64) -> i64>(cb: F) -> Lazy<F> {
+pub fn make_lazy<F: Fn~(i64) -> i64>(cb: F) -> Lazy<F> {
     return Lazy::<F> { cb: cb }
 }
 
-pub fn run_cb<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+pub fn run_cb<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
     return cb(x)
 }
 
@@ -1498,15 +1498,15 @@ pub fn pull_one<S: Source>(s: S~) -> i64 {
     return s.pull()
 }
 
-fn invoke_zero<F: FnMut() -> i64>(f: F~) -> i64 {
+fn invoke_zero<F: Fn~() -> i64>(f: F~) -> i64 {
     return f()
 }
 
-fn ignore_zero<F: FnMut() -> i64>(_f: F~) -> i64 {
+fn ignore_zero<F: Fn~() -> i64>(_f: F~) -> i64 {
     return 0
 }
 
-pub fn wrap_nested_cb<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+pub fn wrap_nested_cb<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
     var g = () => cb(x)
     return invoke_zero(g~)
 }
@@ -1695,7 +1695,7 @@ fn check_window() -> i32!io.Error {
 }
 
 fn main() -> i32 {
-    match check_window() {
+    check_window() match {
         .ok(code) => { return code },
         .err(_) => { return 99 },
     }
@@ -1707,7 +1707,7 @@ fn main() -> i32 {
     // local borrow via `Cell.set` directly; borrow checker must detect `addr_store_params`
     // on the cell argument and reject escape.
     let neg_cell_store = r#"
-fn stash_with_cb<@a, F: Fn() -> i64>(slot: Cell<i64^a>^, val: i64^a, cb: F~) -> i64 {
+fn stash_with_cb<@a, F: Fn^() -> i64>(slot: Cell<i64^a>^, val: i64^a, cb: F~) -> i64 {
     let r = cb()
     slot.set(val)
     return r
@@ -1751,13 +1751,13 @@ fn cell_interior_mutability_borrow_matrix() {
 
     // 1. Positive: `Cell<i64>` (no address) + read-only `Cell<i64^a>^` helper with closure.
     let pos_src = r#"
-fn inc_scalar_cell<F: Fn() -> i64>(slot: Cell<i64>^, cb: F~) -> i64 {
+fn inc_scalar_cell<F: Fn^() -> i64>(slot: Cell<i64>^, cb: F~) -> i64 {
     let v = cb()
     slot.set(slot.get() + v)
     return slot.get()
 }
 
-fn read_ref_cell<@a, F: Fn() -> i64>(slot: Cell<i64^a>^, cb: F~) -> i64 {
+fn read_ref_cell<@a, F: Fn^() -> i64>(slot: Cell<i64^a>^, cb: F~) -> i64 {
     let cur = slot.get().*
     return cur + cb()
 }
@@ -1790,7 +1790,7 @@ struct Holder<@a> {
     c: Cell<i64^a>;
 }
 
-fn stash_wrapped<@a, F: Fn() -> i64>(h: Holder<@a>^, val: i64^a, cb: F~) -> i64 {
+fn stash_wrapped<@a, F: Fn^() -> i64>(h: Holder<@a>^, val: i64^a, cb: F~) -> i64 {
     let r = cb()
     h.c.set(val)
     return r
@@ -1849,7 +1849,7 @@ fn main() -> i32 { return i32(bad()) }
         &dir,
         "cell_external_param_escape_rejected",
         r#"
-fn stash_with_cb<@a, F: Fn() -> i64>(slot: Cell<i64^a>^, val: i64^a, cb: F~) -> i64 {
+fn stash_with_cb<@a, F: Fn^() -> i64>(slot: Cell<i64^a>^, val: i64^a, cb: F~) -> i64 {
     let r = cb()
     slot.set(val)
     return r
@@ -1918,7 +1918,7 @@ fn serve_fragments(
     sig_after_cancel: task.Signal^,
 ) -> i32 {
     var l = listener
-    match l.accept() {
+    l.accept() match {
         .ok(c) => {
             var conn = c
             let f1: [u8; 2] = [65u8, 66u8]
@@ -1980,10 +1980,10 @@ fn run_client(
     //    (A short TCP read of "CD" before "EF\n" is permitted by the contract, leaving "EF\n"
     //    as the preserved failing chunk; full arrival leaves all 5 bytes "CDEF\n".)
     sig_c2.fire()
-    match buffered_io.read_until_byte(nr~, 10u8, 2) {
+    buffered_io.read_until_byte(nr~, 10u8, 2) match {
         .ok(_) => { return 12 },
         .err(e) => {
-            match e {
+            e match {
                 io.Error.Capacity() => {},
                 _ => { return 13 },
             }
@@ -2034,7 +2034,7 @@ fn run_all() -> i32!io.Error {
     let sig_c3 = task.Signal.new()
     let sig_after_cancel = task.Signal.new()
     let srv = go { serve_fragments(listener, sig_c2^, sig_c3^, sig_after_cancel^) }
-    match run_client(port, sig_c2^, sig_c3^, sig_after_cancel^) {
+    run_client(port, sig_c2^, sig_c3^, sig_after_cancel^) match {
         .ok(cli_code) => {
             if cli_code != 0 {
                 sig_c2.fire()
@@ -2058,7 +2058,7 @@ fn run_all() -> i32!io.Error {
 }
 
 fn main() -> i32 {
-    match run_all() {
+    run_all() match {
         .ok(code) => { return code },
         .err(_) => { return 40 },
     }
@@ -2093,7 +2093,7 @@ fn one_cancel_round() -> i32!io.Error {
     let sig_done = task.Signal.new()
     let srv = go {
         var l = listener
-        match l.accept() {
+        l.accept() match {
             .ok(c) => {
                 var conn = c
                 let head: [u8; 3] = [79u8, 75u8, 10u8]
@@ -2152,7 +2152,7 @@ fn run_all() -> i32!io.Error {
 }
 
 fn main() -> i32 {
-    match run_all() {
+    run_all() match {
         .ok(code) => { return code },
         .err(_) => { return 40 },
     }
@@ -2248,10 +2248,10 @@ fn check_mock_chunks() -> i32!io.Error {
 
     // 2. Chunk 1 ("CD") fails deterministically with `io.Error.Allocation` on first attempt;
     //    `read_until_byte` must propagate `Allocation` without dropping chunk 1 ("CD").
-    match buffered_io.read_until_byte(src~, 10u8, 32) {
+    buffered_io.read_until_byte(src~, 10u8, 32) match {
         .ok(_) => { return 3 },
         .err(e) => {
-            match e {
+            e match {
                 io.Error.Allocation() => {},
                 _ => { return 4 },
             }
@@ -2266,10 +2266,10 @@ fn check_mock_chunks() -> i32!io.Error {
 
     // 4. Chunk 3 ("GH") + chunk 4 ("\n"): first trigger Capacity with limit=2 on "GH\n",
     //    preserving the failing chunk ("\n") intact for retry.
-    match buffered_io.read_until_byte(src~, 10u8, 2) {
+    buffered_io.read_until_byte(src~, 10u8, 2) match {
         .ok(_) => { return 6 },
         .err(e) => {
-            match e {
+            e match {
                 io.Error.Capacity() => {},
                 _ => { return 7 },
             }
@@ -2285,7 +2285,7 @@ fn check_mock_chunks() -> i32!io.Error {
 }
 
 fn main() -> i32 {
-    match check_mock_chunks() {
+    check_mock_chunks() match {
         .ok(rc) => { if rc != 0 { return rc } },
         .err(_) => { return 20 },
     }
@@ -2362,7 +2362,7 @@ fn run_stdlib() -> i32!string.Error {
     var parts: i64 = 0
     var sp = string.str_split(string.as_str(s^), sep)
     while true {
-        match sp.next() {
+        sp.next() match {
             Option.Some(_) => { parts += 1 },
             Option.None() => { break },
         }
@@ -2396,7 +2396,7 @@ fn run_stdlib() -> i32!string.Error {
 }
 
 fn main() -> i32 {
-    match run_stdlib() {
+    run_stdlib() match {
         .ok(rc) => { return rc },
         .err(_) => { return 2 },
     }

@@ -7,7 +7,7 @@ fn main() -> i32 {
     bytes.push(66u8)
     outer.push(bytes)
     if !outer.reserve(2) { return 3 }
-    match outer.pop() {
+    outer.pop() match {
         Option.Some(moved) => {
             let view = moved.as_slice()
             return i32(view[0]) + i32(view[1]) - 131

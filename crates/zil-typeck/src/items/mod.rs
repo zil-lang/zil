@@ -164,6 +164,7 @@ pub struct InherentImplDecl {
 
 #[derive(Clone, Debug)]
 pub struct ParamInfo {
+    pub mutable: bool,
     pub name: String,
     pub ty: Ty,
     pub span: Span,
@@ -175,21 +176,26 @@ pub struct FnDecl<'a> {
     /// Canonical qualified name (or bare name for an unnamed root module).
     pub name: String,
     pub generics: Vec<GenericInfo>,
+    /// Number of explicitly written `<T, ...>` generic params (prefix of `generics`,
+    /// before anonymous `#Trait` parameter generics appended at the tail).
+    pub explicit_generic_count: usize,
     pub region_params: Vec<String>,
     pub params: Vec<ParamInfo>,
     pub result: Ty,
+    /// Declared bounds for a non-callable return-position `#Trait` (`TyData::OpaqueReturn`).
+    pub opaque_return_bounds: Option<GenericInfo>,
     pub self_ty: Option<Ty>,
     pub role: FnRoleSpec,
     pub resume_mode: zil_ir::body::ResumeMode,
     pub state_contracts: Vec<zil_ir::body::StateContractClause>,
     /// Unique result-only scope parameter (`fn ring() -> Node@`, `fn chain<@r>(n: i32) -> Node@r?`),
-    /// which becomes the default placement scope for the function body (`zil_scope.md §6.2`).
+    /// which becomes the default placement scope for the function body (`spec/scope.md §6.2`).
     pub result_scope_param: Option<u32>,
     /// Scope parameter indices that require a hidden `&mut ScopeArena` argument because
     /// the function (or a callee it invokes) places slots into them.
     pub placing_scope_params: Vec<u32>,
     /// Scope parameter indices that require a hidden `&mut AsyncTaskScope` argument because
-    /// the function (or a callee it invokes) spawns structured tasks into them (`zil_async.md §4.2`).
+    /// the function (or a callee it invokes) spawns structured tasks into them (`spec/async.md §4.2`).
     pub task_scope_params: Vec<u32>,
     pub ast: &'a ast::Function,
 }
@@ -485,6 +491,11 @@ impl<'a> Items<'a> {
             | TyData::ImplCallable { .. }
             | TyData::Dyn { .. }
             | TyData::BoxDyn { .. } => false,
+            TyData::OpaqueReturn { owner, .. } => self
+                .fns
+                .get(owner.0 as usize)
+                .and_then(|f| f.opaque_return_bounds.as_ref())
+                .is_some_and(|b| b.copy),
             TyData::Opaque(
                 OpaqueKind::ForeignHandle
                 | OpaqueKind::ForeignCallback { .. }
@@ -600,6 +611,7 @@ impl<'a> Items<'a> {
             | TyData::FnPtr { .. }
             | TyData::Closure { .. }
             | TyData::ImplCallable { .. }
+            | TyData::OpaqueReturn { .. }
             | TyData::Dyn { .. }
             | TyData::BoxDyn { .. }
             | TyData::Assoc { .. }
@@ -692,6 +704,11 @@ impl<'a> Items<'a> {
                 | OpaqueKind::ForeignHandle,
             ) => false,
             TyData::Param(i) => env_generics.get(i as usize).is_some_and(|g| g.send),
+            TyData::OpaqueReturn { owner, .. } => self
+                .fns
+                .get(owner.0 as usize)
+                .and_then(|f| f.opaque_return_bounds.as_ref())
+                .is_some_and(|b| b.send),
             TyData::Unit
             | TyData::Type
             | TyData::ConstParam(_)
@@ -783,6 +800,11 @@ impl<'a> Items<'a> {
                     && self.is_share_depth(err, env_generics, types, depth + 1)
             }
             TyData::Param(i) => env_generics.get(i as usize).is_some_and(|g| g.share),
+            TyData::OpaqueReturn { owner, .. } => self
+                .fns
+                .get(owner.0 as usize)
+                .and_then(|f| f.opaque_return_bounds.as_ref())
+                .is_some_and(|b| b.share),
             TyData::Unit
             | TyData::Type
             | TyData::ConstParam(_)
@@ -984,6 +1006,33 @@ impl<'a> Items<'a> {
         TraitMatchOutcome::Matched(impl_args)
     }
 
+    /// Returns instantiated bounds for a non-callable `-> #Trait` opaque return.
+    pub fn opaque_return_bounds(
+        &self,
+        owner: FnRef,
+        owner_args: &[Ty],
+        types: &mut Types,
+    ) -> Option<GenericInfo> {
+        let mut info = self
+            .fns
+            .get(owner.0 as usize)?
+            .opaque_return_bounds
+            .clone()?;
+        for b in &mut info.traits {
+            b.trait_args = b
+                .trait_args
+                .iter()
+                .map(|t| types.subst(*t, owner_args))
+                .collect();
+            b.assoc_bindings = b
+                .assoc_bindings
+                .iter()
+                .map(|(n, t)| (n.clone(), types.subst(*t, owner_args)))
+                .collect();
+        }
+        Some(info)
+    }
+
     /// Checks whether `self_ty` satisfies `bound` (including supertrait entailment,
     /// associated type equality bindings, and blanket impl bounds) under `env_generics`.
     pub fn satisfies_trait_bound(
@@ -1026,11 +1075,43 @@ impl<'a> Items<'a> {
             .map(|(n, t)| (n.clone(), self.normalize_ty_in_env(*t, env_generics, types)))
             .collect();
 
-        // 1. Check generic parameter bounds and their transitive supertrait closure.
-        if let TyData::Param(idx) = *types.data(self_ty)
-            && let Some(g) = env_generics.get(idx as usize)
-        {
-            for g_bound in &g.traits {
+        // 1. Check generic parameter bounds or opaque return bounds and their transitive supertrait closure.
+        let param_or_opaque_bounds: Option<Vec<TraitBound>> = match types.data(self_ty).clone() {
+            TyData::Param(idx) => env_generics.get(idx as usize).map(|g| g.traits.clone()),
+            TyData::OpaqueReturn { owner, owner_args } => self
+                .opaque_return_bounds(owner, &owner_args, types)
+                .map(|g| g.traits),
+            TyData::Unit
+            | TyData::Bool
+            | TyData::Never
+            | TyData::Int(_)
+            | TyData::Float(_)
+            | TyData::Adt { .. }
+            | TyData::Tuple(_)
+            | TyData::Union(_)
+            | TyData::Array { .. }
+            | TyData::Slice(_)
+            | TyData::Ref { .. }
+            | TyData::ScopePtr { .. }
+            | TyData::RawPtr { .. }
+            | TyData::Opaque(_)
+            | TyData::ErrorUnion { .. }
+            | TyData::FnPtr { .. }
+            | TyData::Closure { .. }
+            | TyData::ImplCallable { .. }
+            | TyData::Dyn { .. }
+            | TyData::BoxDyn { .. }
+            | TyData::SelfParam
+            | TyData::Assoc { .. }
+            | TyData::ArrayConst { .. }
+            | TyData::ConstParam(_)
+            | TyData::ConstU32(_)
+            | TyData::Type
+            | TyData::Var(_)
+            | TyData::Error => None,
+        };
+        if let Some(declared_bounds) = param_or_opaque_bounds {
+            for g_bound in &declared_bounds {
                 for entailed in self.supertrait_closure(g_bound, Some(self_ty), types) {
                     if entailed.trait_ref != bound.trait_ref {
                         continue;
@@ -1190,6 +1271,7 @@ impl<'a> Items<'a> {
                 | TyData::FnPtr { .. }
                 | TyData::Closure { .. }
                 | TyData::ImplCallable { .. }
+                | TyData::OpaqueReturn { .. }
                 | TyData::Dyn { .. }
                 | TyData::BoxDyn { .. }
                 | TyData::Param(_)
@@ -1276,11 +1358,46 @@ impl<'a> Items<'a> {
                 name,
             } => {
                 let base = self.normalize_ty_depth(base, env_generics, types, depth + 1);
-                // 1. Check generic parameter associated type equality bindings in scope.
-                if let TyData::Param(idx) = *types.data(types.shallow(base))
-                    && let Some(g) = env_generics.get(idx as usize)
+                // 1. Check generic parameter or opaque return associated type equality bindings in scope.
+                let assoc_source_bounds: Option<Vec<TraitBound>> = match types
+                    .data(types.shallow(base))
+                    .clone()
                 {
-                    for g_bound in &g.traits {
+                    TyData::Param(idx) => env_generics.get(idx as usize).map(|g| g.traits.clone()),
+                    TyData::OpaqueReturn { owner, owner_args } => self
+                        .opaque_return_bounds(owner, &owner_args, types)
+                        .map(|g| g.traits),
+                    TyData::Unit
+                    | TyData::Bool
+                    | TyData::Never
+                    | TyData::Int(_)
+                    | TyData::Float(_)
+                    | TyData::Adt { .. }
+                    | TyData::Tuple(_)
+                    | TyData::Union(_)
+                    | TyData::Array { .. }
+                    | TyData::Slice(_)
+                    | TyData::Ref { .. }
+                    | TyData::ScopePtr { .. }
+                    | TyData::RawPtr { .. }
+                    | TyData::Opaque(_)
+                    | TyData::ErrorUnion { .. }
+                    | TyData::FnPtr { .. }
+                    | TyData::Closure { .. }
+                    | TyData::ImplCallable { .. }
+                    | TyData::Dyn { .. }
+                    | TyData::BoxDyn { .. }
+                    | TyData::SelfParam
+                    | TyData::Assoc { .. }
+                    | TyData::ArrayConst { .. }
+                    | TyData::ConstParam(_)
+                    | TyData::ConstU32(_)
+                    | TyData::Type
+                    | TyData::Var(_)
+                    | TyData::Error => None,
+                };
+                if let Some(declared_bounds) = assoc_source_bounds {
+                    for g_bound in &declared_bounds {
                         for entailed in self.supertrait_closure(g_bound, Some(base), types) {
                             if trait_ref.is_some_and(|tr| tr != entailed.trait_ref) {
                                 continue;
@@ -1518,6 +1635,13 @@ impl<'a> Items<'a> {
                     params,
                     result,
                 })
+            }
+            TyData::OpaqueReturn { owner, owner_args } => {
+                let owner_args = owner_args
+                    .into_iter()
+                    .map(|a| self.normalize_ty_depth(a, env_generics, types, depth + 1))
+                    .collect();
+                types.intern(TyData::OpaqueReturn { owner, owner_args })
             }
             TyData::ArrayConst { element, length } => {
                 let element = self.normalize_ty_depth(element, env_generics, types, depth + 1);

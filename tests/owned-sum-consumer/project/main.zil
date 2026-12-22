@@ -26,7 +26,7 @@ fn main()->i32!model.Fault{
     if mode==4{app=state.relay(app)}
     if mode==6{portable.emit(78);return 0}
     let phase=app.phase
-    match phase{
+    phase match {
         state.Phase.Empty()=>{portable.emit(69)}
         state.Phase.Ready(session)=>{portable.emit(82)}
         state.Phase.Loaded(result)=>{let session=result!;portable.emit(82)}

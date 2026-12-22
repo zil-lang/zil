@@ -2,7 +2,7 @@ enum Event { Key(i32), Empty }
 type Alias = Event
 
 fn decode(value: Alias) -> i32 {
-    match value {
+    value match {
         Alias.Key(code) => { return code },
         Alias.Empty() => { return 0 }
     }

@@ -5,7 +5,7 @@ fn select<@a>(first:i32^a,second:i32^a)->Poll<i32^a>{return ready(first)}
 fn relay<@a>(value:Poll<i32^a>)->Poll<i32^a>{return value}
 fn read<@a>(value:Poll<i32^a>)->i32{
  let local=relay(value)
- match local{
+ local match {
   Poll.Pending()=>{return 3},
   Poll.Ready(pointer)=>{return pointer.*}
  }

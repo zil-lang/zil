@@ -63,7 +63,7 @@ fn append_bytes(buf: Vec<u8>~, data: [u8]^) -> void!ProtocolError {
     }
     var i: i64 = 0
     while i < data.len() {
-        match buf.try_push(data[i]) {
+        buf.try_push(data[i]) match {
             .ok(()) => {},
             .err(_) => { return ProtocolError.Allocation }
         }
@@ -135,7 +135,7 @@ fn parse_content_length_header(headers_block: [u8]^) -> Option<i64>!ProtocolErro
             let val = trim_ows(line[colon + 1..line.len()]^)
             if bytes_eq_ascii_icase(name, "content-length") {
                 if found { return ProtocolError.MalformedRequest }
-                match int.parse_i64(val) {
+                int.parse_i64(val) match {
                     .err(_) => { return ProtocolError.MalformedRequest },
                     .ok(n) => {
                         if n < 0 { return ProtocolError.MalformedRequest }
@@ -223,7 +223,7 @@ pub fn parse_request(raw: [u8]^) -> HttpRequest!ProtocolError {
     let body_slice = raw[body_start..raw.len()]^
     if first_crlf + 2 <= header_end {
         let headers_slice = raw[first_crlf + 2..header_end]^
-        match parse_content_length_header(headers_slice)! {
+        parse_content_length_header(headers_slice)! match {
             Option.None() => {
                 if body_slice.len() > 0 {
                     return ProtocolError.MalformedRequest
@@ -312,7 +312,7 @@ pub fn parse_response(raw: [u8]^) -> HttpResponse!ProtocolError {
     let code_slice = status_line[sp_one + 1..sp_two]^
     let reason_slice = status_line[sp_two + 1..status_line.len()]^
     var status: i32 = 0
-    match int.parse_i32(code_slice) {
+    int.parse_i32(code_slice) match {
         .err(_) => { return ProtocolError.MalformedResponse },
         .ok(code) => { status = code }
     }
@@ -323,10 +323,10 @@ pub fn parse_response(raw: [u8]^) -> HttpResponse!ProtocolError {
         return ProtocolError.MalformedResponse
     }
     let headers_slice = raw[first_crlf + 2..header_end]^
-    match parse_content_length_header(headers_slice) {
+    parse_content_length_header(headers_slice) match {
         .err(_) => { return ProtocolError.MalformedResponse },
         .ok(maybe_len) => {
-            match maybe_len {
+            maybe_len match {
                 Option.None() => { return ProtocolError.MalformedResponse },
                 Option.Some(expected_len) => {
                     if body_slice.len() != expected_len {

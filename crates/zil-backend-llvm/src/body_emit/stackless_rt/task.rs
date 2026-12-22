@@ -945,13 +945,15 @@ done:\n\
     // completely when no waiter is parked (zero cross-core contention on scope).
     // Two-token `q_p` lifecycle handoff with `@__zil_async_task_drop_handle`:
     // - `task_finish` releases the `EXEC` token (`QUIESCED = 1` under noheap lock;
-    //   `EXEC_CLOSING = 16` then `QUIESCED = 1` / `9` in bounded host mode; single
-    //   `QUIESCED = 1` atomic in unbounded host mode).
+    //   `EXEC_CLOSING = 16` then a single final `QUIESCED = 1` or
+    //   `QUIESCED | RECLAIMABLE = 9` atomic in host mode — ensuring the worker
+    //   never accesses `%task` again once `QUIESCED` becomes visible to `scope_drain`).
     // - `task_drop_handle` releases the `HANDLE` token (`HANDLE_RELEASED = 4`).
     // - Only the unique LAST-OUT token holder tears down group capacity & marks
     //   `RECLAIMABLE = 8` (or unlinks & frees the physical slot immediately in
     //   no-heap mode). Neither thread ever touches `%task` after releasing its
-    //   token unless it won the teardown race, making stale-handle ABA impossible.
+    //   token unless it won the teardown race, making stale-handle ABA and
+    //   post-quiesce use-after-free impossible.
     let mark_q_ir = if no_heap.is_some() {
         let claim_ir = if uses_bounded_async {
             "  %grp_fin = call ptr @__zil_async_task_claim_group(ptr %task)\n"
@@ -987,14 +989,20 @@ mq_unlock:\n\
   %need_w_q = icmp ne i32 %qw, 0\n\
   br i1 %need_w_q, label %wake_q, label %done\n"
         )
-    } else if uses_bounded_async {
-        "mark_q:\n\
+    } else {
+        let host_rel_grp = if uses_bounded_async {
+            "  call void @__zil_async_task_release_group(ptr %task)\n"
+        } else {
+            ""
+        };
+        format!(
+            "mark_q:\n\
   %prev_ec = atomicrmw or ptr %q_p, i32 16 seq_cst, align 4\n\
   %h_rel = and i32 %prev_ec, 4\n\
   %both_done = icmp ne i32 %h_rel, 0\n\
   br i1 %both_done, label %mq_rel_both, label %mq_pub_only\n\
 mq_rel_both:\n\
-  call void @__zil_async_task_release_group(ptr %task)\n\
+{host_rel_grp}\
   %prev_q_b = atomicrmw or ptr %q_p, i32 9 seq_cst, align 4\n\
   br label %mq_chk_wake\n\
 mq_pub_only:\n\
@@ -1005,21 +1013,7 @@ mq_chk_wake:\n\
   %qw = and i32 %prev_q, 2\n\
   %need_w_q = icmp ne i32 %qw, 0\n\
   br i1 %need_w_q, label %wake_q, label %done\n"
-            .to_string()
-    } else {
-        "mark_q:\n\
-  %prev_q = atomicrmw or ptr %q_p, i32 1 seq_cst, align 4\n\
-  %h_rel = and i32 %prev_q, 4\n\
-  %both_done = icmp ne i32 %h_rel, 0\n\
-  br i1 %both_done, label %mq_set_recl, label %mq_chk_wake\n\
-mq_set_recl:\n\
-  %__mq_r = atomicrmw or ptr %q_p, i32 8 seq_cst, align 4\n\
-  br label %mq_chk_wake\n\
-mq_chk_wake:\n\
-  %qw = and i32 %prev_q, 2\n\
-  %need_w_q = icmp ne i32 %qw, 0\n\
-  br i1 %need_w_q, label %wake_q, label %done\n"
-            .to_string()
+        )
     };
     let _ = write!(
         out,
@@ -1514,15 +1508,21 @@ dh_unlock:\n\
   call void @__zil_noheap_unlock()\n\
   br label %done\n"
         )
-    } else if uses_bounded_async {
-        "after_det:\n\
+    } else {
+        let host_dh_rel_grp = if uses_bounded_async {
+            "  call void @__zil_async_task_release_group(ptr %task)\n"
+        } else {
+            ""
+        };
+        format!(
+            "after_det:\n\
   %q_dh_p = getelementptr inbounds %__zil_async_task, ptr %task, i32 0, i32 3\n\
   %prev_dh = atomicrmw or ptr %q_dh_p, i32 4 seq_cst, align 4\n\
   %q_dh_ec = and i32 %prev_dh, 16\n\
   %dh_is_last = icmp ne i32 %q_dh_ec, 0\n\
   br i1 %dh_is_last, label %dh_rel_both, label %done\n\
 dh_rel_both:\n\
-  call void @__zil_async_task_release_group(ptr %task)\n\
+{host_dh_rel_grp}\
   br label %dh_wait_q\n\
 dh_wait_q:\n\
   %q_spin = load atomic i32, ptr %q_dh_p acquire, align 4\n\
@@ -1532,18 +1532,7 @@ dh_wait_q:\n\
 dh_mark_recl:\n\
   %__dh_r = atomicrmw or ptr %q_dh_p, i32 8 seq_cst, align 4\n\
   br label %done\n"
-            .to_string()
-    } else {
-        "after_det:\n\
-  %q_dh_p = getelementptr inbounds %__zil_async_task, ptr %task, i32 0, i32 3\n\
-  %prev_dh = atomicrmw or ptr %q_dh_p, i32 4 seq_cst, align 4\n\
-  %q_dh_q = and i32 %prev_dh, 1\n\
-  %dh_is_last = icmp ne i32 %q_dh_q, 0\n\
-  br i1 %dh_is_last, label %dh_mark_recl, label %done\n\
-dh_mark_recl:\n\
-  %__dh_r = atomicrmw or ptr %q_dh_p, i32 8 seq_cst, align 4\n\
-  br label %done\n"
-            .to_string()
+        )
     };
     let finish_wait_ir = if no_heap.is_some() {
         format!(
@@ -1559,7 +1548,7 @@ entry:\n\
         } else {
             ""
         };
-        let fw_q_val = if uses_bounded_async { 29 } else { 13 };
+        let fw_q_val = 29;
         format!(
             "define {linkage}void @__zil_async_task_finish_wait(ptr %task) {{\n\
 entry:\n\

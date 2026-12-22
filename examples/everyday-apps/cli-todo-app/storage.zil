@@ -54,7 +54,7 @@ fn push_byte(buf: Vec<u8>~, byte: u8) -> void!TodoError {
             return TodoError.Allocation
         }
     }
-    match buf.try_push(byte) {
+    buf.try_push(byte) match {
         .ok(()) => { return () },
         .err(_) => { return TodoError.Allocation }
     }
@@ -83,7 +83,7 @@ pub fn push_item(items: Vec<TodoItem>~, item: TodoItem) -> void!TodoError {
             return TodoError.Allocation
         }
     }
-    match items.try_push(item) {
+    items.try_push(item) match {
         .ok(()) => { return () },
         .err(_) => { return TodoError.Allocation }
     }
@@ -151,9 +151,9 @@ pub fn remove_item_by_id(list: TodoList~, target_id: i64) -> void!TodoError {
     }
     var move_idx: i64 = 0
     while move_idx < tail_len {
-        match list.items.pop() {
+        list.items.pop() match {
             Option.Some(moved) => {
-                match tail.try_push(moved) {
+                tail.try_push(moved) match {
                     .ok(()) => {},
                     .err(_) => { return TodoError.Allocation }
                 }
@@ -164,9 +164,9 @@ pub fn remove_item_by_id(list: TodoList~, target_id: i64) -> void!TodoError {
     }
     let _removed = list.items.pop()
     while tail.len() > 0 {
-        match tail.pop() {
+        tail.pop() match {
             Option.Some(restored) => {
-                match list.items.try_push(restored) {
+                list.items.try_push(restored) match {
                     .ok(()) => {},
                     .err(_) => { return TodoError.Allocation }
                 }
@@ -178,28 +178,28 @@ pub fn remove_item_by_id(list: TodoList~, target_id: i64) -> void!TodoError {
 }
 
 fn parse_store_i64(raw: [u8]^) -> i64!TodoError {
-    match int.parse_i64(raw) {
+    int.parse_i64(raw) match {
         .ok(n) => { return n },
         .err(_) => { return TodoError.CorruptStore }
     }
 }
 
 fn read_store_bytes(store_path: [u8]^) -> Vec<u8>!TodoError {
-    match fs.read_to_bytes(store_path) {
+    fs.read_to_bytes(store_path) match {
         .ok(b) => { return b },
         .err(_) => { return TodoError.Io }
     }
 }
 
 fn decode_store_utf8(raw: [u8]^, byte_limit: i64) -> string.String!TodoError {
-    match string.from_utf8(raw, byte_limit) {
+    string.from_utf8(raw, byte_limit) match {
         .ok(s) => { return s },
         .err(_) => { return TodoError.CorruptStore }
     }
 }
 
 fn split_store_lines(text: string.String^, byte_limit: i64) -> Vec<string.String>!TodoError {
-    match string.lines(text, byte_limit) {
+    string.lines(text, byte_limit) match {
         .ok(ls) => { return ls },
         .err(_) => { return TodoError.Allocation }
     }
@@ -252,7 +252,7 @@ fn unescape_title(raw: [u8]^, byte_limit: i64) -> string.String!TodoError {
             at += 1
         }
     }
-    match string.from_utf8(out.as_slice(), byte_limit) {
+    string.from_utf8(out.as_slice(), byte_limit) match {
         .ok(s) => { return s },
         .err(_) => { return TodoError.InvalidUtf8 }
     }
@@ -375,21 +375,21 @@ fn make_temp_path(store_path: [u8]^) -> Vec<u8>!TodoError {
 pub fn save_atomic(store_path: [u8]^, list: TodoList^) -> void!TodoError {
     let parent_dir = path.parent(store_path)
     if parent_dir.len() > 0 {
-        match fs.mkdir_all(parent_dir) {
+        fs.mkdir_all(parent_dir) match {
             .ok(_) => {},
             .err(_) => { return TodoError.Io }
         }
     }
     let payload = serialize_list(list)!
     let tmp_path = make_temp_path(store_path)!
-    match fs.write_bytes(tmp_path.as_slice(), payload.as_slice()) {
+    fs.write_bytes(tmp_path.as_slice(), payload.as_slice()) match {
         .ok(_) => {},
         .err(_) => {
             let _ = fs.remove_file(tmp_path.as_slice())
             return TodoError.Io
         }
     }
-    match fs.rename(tmp_path.as_slice(), store_path) {
+    fs.rename(tmp_path.as_slice(), store_path) match {
         .ok(_) => { return () },
         .err(_) => {
             let _ = fs.remove_file(tmp_path.as_slice())

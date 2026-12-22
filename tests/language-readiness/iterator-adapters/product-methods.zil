@@ -17,7 +17,7 @@ fn main()->i32{
     values.push(Item{mark:Mark{code:65},value:10})
     values.push(Item{mark:Mark{code:66},value:32})
     var cursor=drain::<Item>(values)
-    match advance(cursor~){
+    advance(cursor~) match {
         .ok(value)=>{if value.value!=32{return 2};consume(value)},
         .err(exhausted)=>{return 3}
     }

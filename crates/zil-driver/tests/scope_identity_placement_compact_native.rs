@@ -154,9 +154,9 @@ fn main() -> i32 {
   let h = g.head
   let g2 = g
   var out: i64 = 0
-  match h {
+  h match {
     Option.Some(a) => {
-      match a.next {
+      a.next match {
         Option.Some(b) => { out = a.val + b.val }
         Option.None() => {}
       }
@@ -193,7 +193,7 @@ struct @Graph16: u16 {
 
 fn sum_two<@s>(first: Node@s) -> i64 {
   var rest: i64 = 0
-  match first.next {
+  first.next match {
     Option.Some(n) => { rest = n.val }
     Option.None() => {}
   }
@@ -249,7 +249,7 @@ fn sum_list<@s>(start: Node@s?) -> i64 {
   var cur = start
   var total: i64 = 0
   while true {
-    match cur {
+    cur match {
       Option.Some(n) => {
         total = total + n.val
         cur = n.next
@@ -296,9 +296,9 @@ fn main() -> i32 {
   l.push_if(false, 99)
   l.push_if(true, 30)
   var out: i64 = 0
-  match l.head {
+  l.head match {
     Option.Some(a) => {
-      match a.next {
+      a.next match {
         Option.Some(b) => { out = a.val + b.val }
         Option.None() => {}
       }
@@ -413,7 +413,7 @@ fn main() -> i32 {
   var i: i64 = 1
   while i <= 20 {
     let res = try_place(t, make_chunk(i))
-    match res {
+    res match {
       .ok(h) => {
         t.last = Option.Some(h)
         placed = placed + 1
@@ -530,27 +530,27 @@ fn main() -> i32 {
     if pool.len() != 2 {
       return 1
     }
-    match pool.get_mut(k1) {
+    pool.get_mut(k1) match {
       Option.Some(r) => { r.v = 11 }
       Option.None() => { return 2 }
     }
     // Remove k1 once: succeeds and returns Entry(11).
-    match pool.remove(k1) {
+    pool.remove(k1) match {
       Option.Some(e) => { out = out + e.v }
       Option.None() => { return 3 }
     }
     // Remove k1 a second time: stale key must return None (§12 L539).
-    match pool.remove(k1) {
+    pool.remove(k1) match {
       Option.Some(_) => { return 4 }
       Option.None() => {}
     }
     // Reuse freed slot for k3; stale k1 must still return None.
     let k3 = pool.put(Entry { v: 30, c: cp })
-    match pool.get(k1) {
+    pool.get(k1) match {
       Option.Some(_) => { return 5 }
       Option.None() => {}
     }
-    match pool.get(k3) {
+    pool.get(k3) match {
       Option.Some(r) => { out = out + r.v }
       Option.None() => { return 6 }
     }
@@ -583,7 +583,7 @@ fn main() -> i32 {
     let n = Node { val: 7 }@blk
     escaped = Option.Some(n)
   }
-  match escaped {
+  escaped match {
     Option.Some(h) => { return i32(h.val) }
     Option.None() => { return 0 }
   }
@@ -679,7 +679,7 @@ fn main() -> i32 {
   var g = make_graph(10)
   let old = g.root
   g = make_graph(20)
-  match old {
+  old match {
     Option.Some(h) => { return i32(h.val) }
     Option.None() => { return 0 }
   }
@@ -791,7 +791,7 @@ fn main() -> i32 {
   var p1 = Pool::<i64>.new()
   var p2 = Pool::<i64>.new()
   let k1 = p1.put(10)
-  match p2.get(k1) {
+  p2.get(k1) match {
     Option.Some(v) => { return i32(v.*) }
     Option.None() => { return 0 }
   }
@@ -869,7 +869,7 @@ fn main() -> i32 {
     var r: i64 = 0
     while r < 4096 {
       let k = keys.at(r).*
-      match pool.remove(k) {
+      pool.remove(k) match {
         Option.Some(item) => {
           if item.v != r + 1 {
             return 2
@@ -879,7 +879,7 @@ fn main() -> i32 {
         Option.None() => { return 3 }
       }
       // Double-remove of the same key must fail immediately.
-      match pool.remove(k) {
+      pool.remove(k) match {
         Option.Some(_) => { return 4 }
         Option.None() => {}
       }
@@ -893,7 +893,7 @@ fn main() -> i32 {
     while j < 2560 {
       let v = 10000 + j
       let k = pool.put(Item { v: v, c: cp })
-      match pool.get(k) {
+      pool.get(k) match {
         Option.Some(it) => {
           if it.v != v {
             return 6
@@ -910,7 +910,7 @@ fn main() -> i32 {
     // Every stale key from the deleted slots must still fail lookup after slot reuse.
     var s: i64 = 0
     while s < stale.len() {
-      match pool.get(stale.at(s).*) {
+      pool.get(stale.at(s).*) match {
         Option.Some(_) => { return 9 }
         Option.None() => {}
       }
@@ -919,7 +919,7 @@ fn main() -> i32 {
     // Surviving odd keys from the initial batch must still resolve to their original values.
     var o: i64 = 1
     while o < 4096 {
-      match pool.get(keys.at(o).*) {
+      pool.get(keys.at(o).*) match {
         Option.Some(it) => {
           if it.v != o + 1 {
             return 10

@@ -12,7 +12,7 @@ fn read(data:Vec<u8>,index:i64)->u8 {return records.at(data,1,index)[0]}
 // Commands: 0..255 post; -1 receive; -2 close; -3 pending count; -4 retained capacity.
 // Results: post => count, receive => byte; -1 closed, -2 full,
 // -3 initialization failed, -4 empty, -5 invalid command.
-pub fn make(capacity:i64)->impl FnMut(i32)->i64 {
+pub fn make(capacity:i64)->#Fn~(i32)->i64 {
     let data=Vec.new()
     let ready=capacity>0 && data.reserve(capacity)
     if ready {

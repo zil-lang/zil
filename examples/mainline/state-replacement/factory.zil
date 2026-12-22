@@ -5,7 +5,7 @@ impl Drop for Ticket { fn drop(self~) { portable.emit(self.code) } }
 struct Item { ticket: Ticket; value: i32 }
 struct Bag { items: Vec<Item>; side: Ticket; counter: i32 }
 
-pub fn active(label: i32) -> impl FnMut(i32) -> i32 {
+pub fn active(label: i32) -> #Fn~(i32) -> i32 {
     portable.emit(78)
     portable.emit(label)
     let items: Vec<Item> = Vec.new()

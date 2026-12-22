@@ -23,7 +23,7 @@ pub fn replace(source: [u8]^, begin: i64, end: i64, insertion: [u8]^, byte_limit
     if !value.reserve(length) { return failure(5, -1, -1) }
     var at: i64 = 0
     while at < bounds.first {
-        match value.try_push(source[at]) {
+        value.try_push(source[at]) match {
             .ok(_) => {},
             .err(_) => { return failure(6, -1, -1) }
         }
@@ -31,7 +31,7 @@ pub fn replace(source: [u8]^, begin: i64, end: i64, insertion: [u8]^, byte_limit
     }
     at = 0
     while at < insertion.len() {
-        match value.try_push(insertion[at]) {
+        value.try_push(insertion[at]) match {
             .ok(_) => {},
             .err(_) => { return failure(6, -1, -1) }
         }
@@ -39,7 +39,7 @@ pub fn replace(source: [u8]^, begin: i64, end: i64, insertion: [u8]^, byte_limit
     }
     at = bounds.last
     while at < source.len() {
-        match value.try_push(source[at]) {
+        value.try_push(source[at]) match {
             .ok(_) => {},
             .err(_) => { return failure(6, -1, -1) }
         }

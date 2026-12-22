@@ -14,6 +14,6 @@ fn main()->i32{
  if true {let row=outer.at(0);let item=row.inner.at(0);total=item.value}
  if true {let row=outer.at_mut(0);if !row.inner.reserve(2){return 3}}
  if !outer.reserve(2){return 4}
- match outer.pop(){Option.Some(row)=>{let item=row.inner.at(0);if item.value!=42{return 5}},Option.None()=>{return 6}}
+ outer.pop() match {Option.Some(row)=>{let item=row.inner.at(0);if item.value!=42{return 5}},Option.None()=>{return 6}}
  return total-42
 }

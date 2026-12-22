@@ -534,7 +534,8 @@ fn collect_ast_impl_methods<'a>(sources: &[&'a ast::Module]) -> Vec<AstImplMetho
                     | ast::TypeKind::Union(_)
                     | ast::TypeKind::Dyn { .. }
                     | ast::TypeKind::ForScope { .. }
-                    | ast::TypeKind::Impl(_)
+                    | ast::TypeKind::Callable { .. }
+                    | ast::TypeKind::AnonymousBound(_)
                     | ast::TypeKind::MetaEval(_)
                     | ast::TypeKind::MetaSplice(_)
                     | ast::TypeKind::MetaBlock(_) => None,
@@ -696,20 +697,18 @@ fn collect_block_selects<'a>(b: &'a ast::Block, map: &mut FileFieldSelects<'a>) 
             | ast::StmtKind::Defer(body) => {
                 collect_block_selects(body, map);
             }
-            ast::StmtKind::Match { value, arms } => {
-                collect_expr_selects(value, map);
-                for arm in arms {
-                    collect_pattern_selects(&arm.pattern, map);
-                    if let Some(g) = &arm.guard {
-                        collect_expr_selects(g, map);
-                    }
-                    match &arm.body {
-                        ast::ArrowBody::Expression(e) => collect_expr_selects(e, map),
-                        ast::ArrowBody::Block(b) => collect_block_selects(b, map),
-                    }
-                }
-            }
             _ => {}
+        }
+    }
+}
+
+fn collect_arrow_selects<'a>(body: &'a ast::ArrowBody, map: &mut FileFieldSelects<'a>) {
+    match body {
+        ast::ArrowBody::Expression(e) => collect_expr_selects(e, map),
+        ast::ArrowBody::Block(b) => collect_block_selects(b, map),
+        ast::ArrowBody::ValueBlock { block, tail, .. } => {
+            collect_block_selects(block, map);
+            collect_expr_selects(tail, map);
         }
     }
 }
@@ -791,6 +790,16 @@ fn collect_expr_selects<'a>(e: &'a ast::Expr, map: &mut FileFieldSelects<'a>) {
             collect_expr_selects(left, map);
             collect_expr_selects(right, map);
         }
+        ast::ExprKind::Match { value, arms } => {
+            collect_expr_selects(value, map);
+            for arm in arms {
+                collect_pattern_selects(&arm.pattern, map);
+                if let Some(g) = &arm.guard {
+                    collect_expr_selects(g, map);
+                }
+                collect_arrow_selects(&arm.body, map);
+            }
+        }
         ast::ExprKind::Not { expr: operand }
         | ast::ExprKind::Neg { expr: operand }
         | ast::ExprKind::Borrow { expr: operand, .. }
@@ -859,10 +868,7 @@ fn collect_expr_selects<'a>(e: &'a ast::Expr, map: &mut FileFieldSelects<'a>) {
             collect_expr_selects(then_value, map);
             collect_expr_selects(else_value, map);
         }
-        ast::ExprKind::Closure { body, .. } => match body {
-            ast::ArrowBody::Expression(ex) => collect_expr_selects(ex, map),
-            ast::ArrowBody::Block(b) => collect_block_selects(b, map),
-        },
+        ast::ExprKind::Closure { body, .. } => collect_arrow_selects(body, map),
         ast::ExprKind::Merge { body, .. }
         | ast::ExprKind::SyncBlock { block: body }
         | ast::ExprKind::Block { block: body, .. } => collect_block_selects(body, map),
@@ -873,10 +879,7 @@ fn collect_expr_selects<'a>(e: &'a ast::Expr, map: &mut FileFieldSelects<'a>) {
         ast::ExprKind::Select { arms } => {
             for arm in arms {
                 collect_expr_selects(&arm.candidate, map);
-                match &arm.handler {
-                    ast::ArrowBody::Expression(ex) => collect_expr_selects(ex, map),
-                    ast::ArrowBody::Block(b) => collect_block_selects(b, map),
-                }
+                collect_arrow_selects(&arm.handler, map);
             }
         }
         ast::ExprKind::Return(Some(ex)) => collect_expr_selects(ex, map),

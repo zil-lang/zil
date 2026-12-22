@@ -38,7 +38,7 @@ fn grow(data:Vec<u8>,head:i64,next:i64)->bool {
     while at<next {data.push(0u8);at+=1}
     return true
 }
-pub fn make(initial:i64,maximum:i64)->impl FnMut(i32)->i64 {
+pub fn make(initial:i64,maximum:i64)->#Fn~(i32)->i64 {
     let data=Vec.new()
     let valid=initial>=0 && maximum>0 && initial<=maximum
     let ready=valid && data.reserve(initial)

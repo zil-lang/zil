@@ -3,7 +3,7 @@ type Payload = Packet
 struct Packet { bytes: [i32; 2] }
 type Choice = Event
 fn score(event: Choice) -> i32 {
-    match event {
+    event match {
         Choice.Idle() => { return 1 },
         Choice.Data(packet) => { return packet.bytes[0] + packet.bytes[1] },
         Choice.Pair(value, true) => { return value },

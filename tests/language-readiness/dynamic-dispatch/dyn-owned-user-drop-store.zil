@@ -23,5 +23,5 @@ fn consume(owner: Box<dyn Read>) -> i32 { return owner.read() }
 fn run() -> i32!DynCreateError { return first()! + second()! }
 fn main() -> i32 {
     let result = run();
-    match result { .ok(value) => { return value }, .err(_) => { return 99 } }
+    result match { .ok(value) => { return value }, .err(_) => { return 99 } }
 }

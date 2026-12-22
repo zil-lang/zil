@@ -1,5 +1,5 @@
-fn keep<F:FnOnce(i32)->i32>(f:F)->F{return f}
-fn outer<F:FnOnce(i32)->i32>(f:F)->i32{
+fn keep<F:Fn(i32)->i32>(f:F)->F{return f}
+fn outer<F:Fn(i32)->i32>(f:F)->i32{
     let current=keep(f)
     return current(1)+current(2)
 }

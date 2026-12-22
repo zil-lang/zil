@@ -13,42 +13,42 @@ pub fn len<K: Copy>(set: PodHashSet<K>^) -> i64 { return pod_hash_map.len::<K, b
 pub fn capacity<K: Copy>(set: PodHashSet<K>^) -> i64 { return pod_hash_map.capacity::<K, bool>(set.state^) }
 
 pub fn key_at<K: Copy>(set: PodHashSet<K>^, index: i64) -> Option<K> {
-    match pod_hash_map.at::<K, bool>(set.state^, index) {
+    pod_hash_map.at::<K, bool>(set.state^, index) match {
         Option.None() => { return Option::<K>.None() },
         Option.Some(pair) => { return Option::<K>.Some(pair.key) }
     }
 }
 
-pub fn contains<K: Copy, E: Fn(K, K) -> bool, H: Fn(K) -> i64>(set: PodHashSet<K>^, key: K, equals: E^, hash: H^) -> bool {
-    match pod_hash_map.get(set.state^, key, equals, hash) {
+pub fn contains<K: Copy, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(set: PodHashSet<K>^, key: K, equals: E^, hash: H^) -> bool {
+    pod_hash_map.get(set.state^, key, equals, hash) match {
         Option.None() => { return false },
         Option.Some(_) => { return true }
     }
 }
 
-pub fn insert<K: Copy, E: Fn(K, K) -> bool, H: Fn(K) -> i64>(set: PodHashSet<K>~, key: K, equals: E^, hash: H^) -> bool!pod_hash_map.Error {
+pub fn insert<K: Copy, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(set: PodHashSet<K>~, key: K, equals: E^, hash: H^) -> bool!pod_hash_map.Error {
     let old = pod_hash_map.insert(set.state~, key, true, equals, hash)!
-    match old {
+    old match {
         Option.None() => { return true },
         Option.Some(_) => { return false }
     }
 }
 
-pub fn insert_growing<K: Copy, E: Fn(K, K) -> bool, H: Fn(K) -> i64>(set: PodHashSet<K>~, key: K, equals: E^, hash: H^) -> bool!pod_hash_map.Error {
+pub fn insert_growing<K: Copy, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(set: PodHashSet<K>~, key: K, equals: E^, hash: H^) -> bool!pod_hash_map.Error {
     let old = pod_hash_map.insert_growing(set.state~, key, true, equals, hash)!
-    match old {
+    old match {
         Option.None() => { return true },
         Option.Some(_) => { return false }
     }
 }
 
-pub fn reserve<K: Copy, E: Fn(K, K) -> bool, H: Fn(K) -> i64>(set: PodHashSet<K>~, capacity: i64, equals: E^, hash: H^) -> void!pod_hash_map.Error {
+pub fn reserve<K: Copy, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(set: PodHashSet<K>~, capacity: i64, equals: E^, hash: H^) -> void!pod_hash_map.Error {
     return pod_hash_map.reserve(set.state~, capacity, equals, hash)
 }
 
-pub fn remove<K: Copy, E: Fn(K, K) -> bool, H: Fn(K) -> i64>(set: PodHashSet<K>~, key: K, equals: E^, hash: H^) -> bool!pod_hash_map.Error {
+pub fn remove<K: Copy, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(set: PodHashSet<K>~, key: K, equals: E^, hash: H^) -> bool!pod_hash_map.Error {
     let old = pod_hash_map.remove(set.state~, key, equals, hash)!
-    match old {
+    old match {
         Option.None() => { return false },
         Option.Some(_) => { return true }
     }

@@ -91,6 +91,7 @@ impl Finalizer<'_, '_> {
             | TyData::FnPtr { .. }
             | TyData::Closure { .. }
             | TyData::ImplCallable { .. }
+            | TyData::OpaqueReturn { .. }
             | TyData::Dyn { .. }
             | TyData::BoxDyn { .. }
             | TyData::Param(_)
@@ -125,6 +126,9 @@ impl Finalizer<'_, '_> {
     }
 
     pub(super) fn function(&mut self, f: &mut ThirFn) {
+        if let Some(ot) = f.opaque_return_ty {
+            f.opaque_return_ty = Some(self.zonk(ot, f.body.span));
+        }
         for l in &mut f.locals {
             let span = l.span;
             l.ty = self.zonk(l.ty, span);
@@ -242,6 +246,7 @@ impl Finalizer<'_, '_> {
             | TyData::FnPtr { .. }
             | TyData::Closure { .. }
             | TyData::ImplCallable { .. }
+            | TyData::OpaqueReturn { .. }
             | TyData::Dyn { .. }
             | TyData::BoxDyn { .. }
             | TyData::Opaque(_)
@@ -262,7 +267,7 @@ impl Finalizer<'_, '_> {
                     true
                 }
             }
-            TyData::ImplCallable { .. } => true,
+            TyData::ImplCallable { .. } | TyData::OpaqueReturn { .. } => true,
             TyData::Tuple(_)
             | TyData::Array { .. }
             | TyData::ArrayConst { .. }
@@ -536,6 +541,7 @@ impl Finalizer<'_, '_> {
             | TyData::Slice(_)
             | TyData::Closure { .. }
             | TyData::ImplCallable { .. }
+            | TyData::OpaqueReturn { .. }
             | TyData::Param(_)
             | TyData::SelfParam
             | TyData::Assoc { .. }
@@ -2224,6 +2230,7 @@ pub(crate) fn resolve_closure_for_suspend(types: &Types, mut ty: Ty) -> Option<(
             | TyData::Union(_)
             | TyData::FnPtr { .. }
             | TyData::ImplCallable { .. }
+            | TyData::OpaqueReturn { .. }
             | TyData::Dyn { .. }
             | TyData::BoxDyn { .. }
             | TyData::Param(_)

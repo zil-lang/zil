@@ -740,16 +740,16 @@ fn main() -> i32 {
     let r1: i32?? = peek(some_none)
     let r2: i32?? = peek(outer_none)
     var score: i32 = 0
-    match r1 {
+    r1 match {
         Option.Some(inner) => {
-            match inner {
+            inner match {
                 Option.None() => { score = score + 20 }
                 Option.Some(_) => { score = score + 1 }
             }
         }
         Option.None() => { score = score + 2 }
     }
-    match r2 {
+    r2 match {
         Option.None() => { score = score + 22 }
         Option.Some(_) => { score = score + 3 }
     }
@@ -877,7 +877,7 @@ fn main() -> i32 {
         let n = Node { val: 7 }@blk
         escaped = Option.Some(n)
     }
-    match escaped {
+    escaped match {
         Option.Some(h) => { return i32(h.*.val) }
         Option.None() => { return 0 }
     }

@@ -35,7 +35,7 @@ fn push_i64(items: Vec<i64>~, val: i64) -> void!graph.GraphError {
         if cur >= 8 { next = cur * 2 }
         if !items.reserve(next) { return graph.GraphError.Allocation }
     }
-    match items.try_push(val) {
+    items.try_push(val) match {
         .ok(()) => { return () },
         .err(_) => { return graph.GraphError.Allocation }
     }
@@ -46,7 +46,7 @@ fn fill_i64(n: i64, init_val: i64) -> Vec<i64>!graph.GraphError {
     if !out.reserve(n) { return graph.GraphError.Allocation }
     var i: i64 = 0
     while i < n {
-        match out.try_push(init_val) {
+        out.try_push(init_val) match {
             .err(_) => { return graph.GraphError.Allocation },
             .ok(()) => {}
         }
@@ -127,7 +127,7 @@ fn extract_cycle_from_dfs(g: graph.DepGraph^) -> Vec<i64>!graph.GraphError {
                             }
                             push_i64(rev~, v)!
                             while rev.len() > 0 {
-                                match rev.pop() {
+                                rev.pop() match {
                                     Option.None() => { return graph.GraphError.Allocation },
                                     Option.Some(node_id) => {
                                         push_i64(cycle~, node_id)!
@@ -151,7 +151,7 @@ fn extract_cycle_from_dfs(g: graph.DepGraph^) -> Vec<i64>!graph.GraphError {
                     ne_done.* = m
                     let done_slot = state.at_mut(u)
                     done_slot.* = 2
-                    match stack.pop() {
+                    stack.pop() match {
                         Option.Some(_) => {},
                         Option.None() => { return graph.GraphError.Allocation }
                     }
@@ -245,14 +245,14 @@ pub fn transitive_deps(g: graph.DepGraph^, start: i64) -> Vec<i64>!graph.GraphEr
     v_start.* = 1
 
     var q = graph.queue_new::<i64>()
-    match graph.queue_push::<i64>(q~, start) {
+    graph.queue_push::<i64>(q~, start) match {
         .err(_) => { return graph.GraphError.Allocation },
         .ok(_) => {}
     }
 
     var deps: Vec<i64> = Vec.new()
     while !graph.queue_is_empty::<i64>(q^) {
-        match graph.queue_pop::<i64>(q~) {
+        graph.queue_pop::<i64>(q~) match {
             Option.None() => { break },
             Option.Some(u) => {
                 var ei: i64 = 0
@@ -264,7 +264,7 @@ pub fn transitive_deps(g: graph.DepGraph^, start: i64) -> Vec<i64>!graph.GraphEr
                             let v_slot = visited.at_mut(v)
                             v_slot.* = 1
                             push_i64(deps~, v)!
-                            match graph.queue_push::<i64>(q~, v) {
+                            graph.queue_push::<i64>(q~, v) match {
                                 .err(_) => { return graph.GraphError.Allocation },
                                 .ok(_) => {}
                             }
@@ -300,14 +300,14 @@ pub fn shortest_path(g: graph.DepGraph^, from: i64, to: i64) -> Vec<i64>!graph.G
     v_from.* = 1
 
     var q = graph.queue_new::<i64>()
-    match graph.queue_push::<i64>(q~, from) {
+    graph.queue_push::<i64>(q~, from) match {
         .err(_) => { return graph.GraphError.Allocation },
         .ok(_) => {}
     }
 
     var found = false
     while !graph.queue_is_empty::<i64>(q^) && !found {
-        match graph.queue_pop::<i64>(q~) {
+        graph.queue_pop::<i64>(q~) match {
             Option.None() => { break },
             Option.Some(u) => {
                 // Collect outgoing neighbors in lexicographic name order for deterministic BFS paths.
@@ -333,7 +333,7 @@ pub fn shortest_path(g: graph.DepGraph^, from: i64, to: i64) -> Vec<i64>!graph.G
                             found = true
                             break
                         }
-                        match graph.queue_push::<i64>(q~, v) {
+                        graph.queue_push::<i64>(q~, v) match {
                             .err(_) => { return graph.GraphError.Allocation },
                             .ok(_) => {}
                         }
@@ -355,7 +355,7 @@ pub fn shortest_path(g: graph.DepGraph^, from: i64, to: i64) -> Vec<i64>!graph.G
         cur = prev.at(cur).*
     }
     while rev.len() > 0 {
-        match rev.pop() {
+        rev.pop() match {
             Option.None() => { return graph.GraphError.Allocation },
             Option.Some(node_id) => {
                 push_i64(path~, node_id)!

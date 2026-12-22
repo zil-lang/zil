@@ -11,11 +11,11 @@ fn map_checks()->i32!collections.Error {
     if collections.map_len(map^)!=19 {return 2}
     let replaced=collections.map_insert(map~,0,42)!
     if !replaced.replaced || replaced.previous!=0 || collections.map_len(map^)!=19 {return 3}
-    match collections.map_get(map^,0) {
+    collections.map_get(map^,0) match {
         Option.None()=>{return 4},
         Option.Some(value)=>{if value!=42 {return 5}}
     }
-    match collections.map_get(map^,99) {
+    collections.map_get(map^,99) match {
         Option.None()=>{},
         Option.Some(_)=>{return 6}
     }
@@ -23,7 +23,7 @@ fn map_checks()->i32!collections.Error {
     if !removed.found || removed.value!=-27 || collections.map_len(map^)!=18 {return 7}
     let missing=collections.map_remove(map~,-9)!
     if missing.found || collections.map_len(map^)!=18 {return 8}
-    match collections.map_get(map^,9) {
+    collections.map_get(map^,9) match {
         Option.None()=>{return 9},
         Option.Some(value)=>{if value!=27 {return 10}}
     }

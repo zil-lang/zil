@@ -125,9 +125,9 @@ fn sum_two_positive(a: i64, b: i64) -> i64!ParseError {
 }
 
 fn area_proxy(shape: Shape) -> i64 {
-    match shape {
-        Shape.Circle(r) => { return r * r * 3 },
-        Shape.Rect(w, h) => { return w * h },
+    return shape match {
+        Shape.Circle(r) => r * r * 3,
+        Shape.Rect(w, h) => w * h,
     }
 }
 
@@ -142,28 +142,23 @@ fn find_first_even(xs: [i64]^) -> Option<i64> {
 
 fn main() -> i32 {
     let span = Range { lo: 2, hi: 8 }
-    var ok_sum: i64 = -1
-    match sum_two_positive(span.lo, span.hi) {
-        .ok(v) => { ok_sum = v },
-        .err(_) => { ok_sum = -1 },
+    let ok_sum: i64 = sum_two_positive(span.lo, span.hi) match {
+        .ok(v) => v,
+        .err(_) => -1,
     }
 
-    var bad_err: i64 = 0
-    match sum_two_positive(4, -1) {
-        .ok(_) => { bad_err = 0 },
-        .err(e) => {
-            match e {
-                ParseError.Empty() => { bad_err = 1 },
-                ParseError.Negative() => { bad_err = 2 },
-            }
+    let bad_err: i64 = sum_two_positive(4, -1) match {
+        .ok(_) => 0,
+        .err(e) => e match {
+            ParseError.Empty() => 1,
+            ParseError.Negative() => 2,
         },
     }
 
     let arr: [i64; 4] = [3, 5, 12, 7]
-    var found: i64 = -1
-    match find_first_even(arr[..]^) {
-        Option.Some(v) => { found = v },
-        Option.None() => { found = -1 },
+    let found: i64 = find_first_even(arr[..]^) match {
+        Option.Some(v) => v,
+        Option.None() => -1,
     }
     let rect_area = area_proxy(Shape.Rect(4, 5))
 
@@ -265,7 +260,7 @@ fn main() -> i32 {
 ZIL 同时支持零开销静态分发闭包与显式 `dyn Trait` 动态派发：
 
 - **闭包写法**：`(x: i64) -> i64 => expr` 或带块体 `() -> i64 => { ... }`；加 `move` 按值捕获外部状态（如 `move (v: i64) -> i64 => v + base`）。
-- **高阶函数约束**：通过 `Fn` / `FnMut` / `FnOnce` 区分只读可重入、可变可重入与一次性消费闭包。
+- **高阶函数约束**：统一协议 `Fn^`（共享调用）/ `Fn~`（独占可变调用）/ `Fn`（消费调用），配合前缀 `#Trait` 匿名静态泛型、局部 `var` 形参与借用转发。
 - **动态派发（`Box<dyn Trait>`）**：ZIL 不做隐式堆装箱；需要运行时多态对象时，显式调用 `box_new::<dyn Trait>(value)`（若实现包含借入上下文则显式标注 `Context<@a>`），返回可失败的 `Box<dyn Trait>!DynCreateError`，并在离开作用域时自动执行具体类型的析构与堆释放。
 
 ```zil
@@ -293,7 +288,7 @@ impl Metric for Doubled {
     }
 }
 
-fn apply_twice<F: FnMut(i64) -> i64>(x: i64, f: F~) -> i64 {
+fn apply_twice(x: i64, var f: #Fn~(i64) -> i64) -> i64 {
     return f(f(x))
 }
 
@@ -321,14 +316,12 @@ fn main() -> i32 {
     }
     let cl_res = apply_twice(1, adder~) // (1+4)+5 = 10
 
-    var r1: i64 = 0
-    match eval_dyn(false, 7) {
-        .ok(v) => { r1 = v },
+    let r1: i64 = eval_dyn(false, 7) match {
+        .ok(v) => v,
         .err(_) => { return 2 },
     }
-    var r2: i64 = 0
-    match eval_dyn(true, 9) {
-        .ok(v) => { r2 = v },
+    let r2: i64 = eval_dyn(true, 9) match {
+        .ok(v) => v,
         .err(_) => { return 3 },
     }
 
@@ -498,9 +491,9 @@ fn run_concurrent() -> i32!MutexCreateError {
 }
 
 fn main() -> i32 {
-    match run_concurrent() {
-        .ok(code) => { return code },
-        .err(_) => { return 4 },
+    return run_concurrent() match {
+        .ok(code) => code,
+        .err(_) => 4,
     }
 }
 ```
@@ -526,9 +519,9 @@ fn demo() -> i64!string.Error {
     if !items.reserve(4) {
         return -2
     }
-    match items.try_push(10) { .ok(()) => {}, .err(_) => { return -3 } }
-    match items.try_push(20) { .ok(()) => {}, .err(_) => { return -3 } }
-    match items.try_push(30) { .ok(()) => {}, .err(_) => { return -3 } }
+    items.try_push(10) match { .ok(()) => {}, .err(_) => { return -3 } }
+    items.try_push(20) match { .ok(()) => {}, .err(_) => { return -3 } }
+    items.try_push(30) match { .ok(()) => {}, .err(_) => { return -3 } }
 
     let slice_buf: [i64; 3] = [
         items.at(0).*,
@@ -541,13 +534,13 @@ fn demo() -> i64!string.Error {
 }
 
 fn main() -> i32 {
-    match demo() {
+    return demo() match {
         .ok(v) => {
             // sum(10+20+30)=60, len("alpha,beta,gamma")=16 => 76
             if v == 76 { return 0 }
-            return 1
+            1
         },
-        .err(_) => { return 2 },
+        .err(_) => 2,
     }
 }
 ```

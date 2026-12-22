@@ -5,7 +5,7 @@ struct P{owner:R;n:i32}
 fn work()->i32{
     let items:Vec<P>=Vec.new();
     if !items.reserve(1){return 1}
-    match items.push(P{owner:R{code:65},n:0}){
+    items.push(P{owner:R{code:65},n:0}) match {
         .ok(_)=>{},.err(_)=>{return 2}
     }
     let target=items.at_mut(0);

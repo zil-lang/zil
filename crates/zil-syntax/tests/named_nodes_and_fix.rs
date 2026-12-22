@@ -131,14 +131,26 @@ fn legacy_15_spellings_are_rejected_with_migration_diagnostics() {
         ("fn f(a: i32) { a ^= 1; }", "E-PARSE-LEGACY-XOR-ASSIGN"),
         ("fn f(x: i32?) -> i32? { return x?; }", "E-PARSE-LEGACY-TRY"),
         (
-            "fn f(x: i32) { match x { ref a => {} } }",
+            "fn f(x: i32) { x match { ref a => {} } }",
             "E-PARSE-LEGACY-REF-PAT",
         ),
         (
-            "fn f(x: i32) { match x { &a => {} } }",
+            "fn f(x: i32) { x match { &a => {} } }",
             "E-PARSE-LEGACY-DEREF-PAT",
         ),
         ("fn f() { my_ext! { a + b } }", "E-PARSE-LEGACY-SYNTAX-EXT"),
+        (
+            "fn f(x: i32) { match x { _ => {} } }",
+            "E-PARSE-LEGACY-MATCH",
+        ),
+        (
+            "fn f<F: FnMut(i32) -> i32>(f: F) {}",
+            "E-PARSE-LEGACY-CALLABLE",
+        ),
+        (
+            "fn f() -> impl Display { return 1 }",
+            "E-PARSE-LEGACY-IMPL-TYPE",
+        ),
     ];
     for (src_text, expected_code) in cases {
         let parsed = parse(&source_unit(src_text));
@@ -203,7 +215,7 @@ fn demo<@a, @b, T: Send + Share>(
         let j = 2;
     };
     let ext = #my_ext { a + b };
-    match opt {
+    opt match {
         t^? => {},
         u~ => {},
         .ok(val) => {},

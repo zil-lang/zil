@@ -10,42 +10,42 @@ pub enum SearchError {
 }
 
 fn map_print(s: [u8]^) -> void!SearchError {
-    match io.print(s) {
+    io.print(s) match {
         .ok(_) => { return () },
         .err(_) => { return SearchError.Io }
     }
 }
 
 fn map_println(s: [u8]^) -> void!SearchError {
-    match io.println(s) {
+    io.println(s) match {
         .ok(_) => { return () },
         .err(_) => { return SearchError.Io }
     }
 }
 
 fn map_print_i64(n: i64) -> void!SearchError {
-    match io.print_i64(n) {
+    io.print_i64(n) match {
         .ok(_) => { return () },
         .err(_) => { return SearchError.Io }
     }
 }
 
 fn split_lines(content: string.String^, byte_limit: i64) -> Vec<string.String>!SearchError {
-    match string.lines(content, byte_limit) {
+    string.lines(content, byte_limit) match {
         .ok(v) => { return v },
         .err(_) => { return SearchError.Capacity }
     }
 }
 
 fn line_contains(line: string.String^, query: [u8]^) -> bool!SearchError {
-    match string.contains(line, query) {
+    string.contains(line, query) match {
         .ok(v) => { return v },
         .err(_) => { return SearchError.InvalidUtf8 }
     }
 }
 
 fn line_trim(line: string.String^, byte_limit: i64) -> string.String!SearchError {
-    match string.trim(line, byte_limit) {
+    string.trim(line, byte_limit) match {
         .ok(v) => { return v },
         .err(_) => { return SearchError.Capacity }
     }

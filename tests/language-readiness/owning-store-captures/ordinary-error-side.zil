@@ -5,7 +5,7 @@ fn fail()->i32!Vec<u64> {
     return values
 }
 fn result()->u64 {
-    match fail() {
+    fail() match {
         .ok(_)=>{return 1u64},
         .err(values)=>{return values.at(0).*}
     }

@@ -3,7 +3,7 @@ import portable
 struct Ticket { code: i32 }
 impl Drop for Ticket { fn drop(self~) { portable.emit(self.code) } }
 
-pub fn active(label: i32) -> impl FnMut([u8]~) -> i32 {
+pub fn active(label: i32) -> #Fn~([u8]~) -> i32 {
     let ticket = Ticket { code: label + 32 }
     let log = Vec.new()
     return move (values: [u8]~) => {
@@ -20,7 +20,7 @@ pub fn active(label: i32) -> impl FnMut([u8]~) -> i32 {
     }
 }
 
-pub fn once(label: i32) -> impl Fn() -> i32 {
+pub fn once(label: i32) -> #Fn^() -> i32 {
     let ticket = Ticket { code: label + 32 }
     return move () => {
         portable.emit(ticket.code - 32)

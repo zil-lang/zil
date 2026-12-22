@@ -70,13 +70,13 @@ fn terminated(source: [u8]^) -> Vec<u8>!Error {
     if !bytes.reserve(source.len() + 1) { return Error.Allocation }
     var at: i64 = 0
     while at < source.len() {
-        match bytes.try_push(source[at]) {
+        bytes.try_push(source[at]) match {
             .ok(_) => {},
             .err(_) => { return Error.Allocation }
         }
         at += 1
     }
-    match bytes.try_push(0u8) {
+    bytes.try_push(0u8) match {
         .ok(_) => {},
         .err(_) => { return Error.Allocation }
     }

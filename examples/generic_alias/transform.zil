@@ -6,7 +6,7 @@ pub fn wrapped(value: i64) -> f.IntOptional {
 }
 
 pub fn score(value: f.IntOptional) -> i64 {
-    match value {
+    value match {
         f.IntOptional.None() => { return 0 },
         f.IntOptional.Some(item) => { return item.value * item.weight }
     }

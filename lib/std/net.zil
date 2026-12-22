@@ -311,7 +311,7 @@ impl TcpStream {
             }
             var at: i64 = 0
             while at < count {
-                match data.try_push(chunk[at]) {
+                data.try_push(chunk[at]) match {
                     .ok(_) => {},
                     .err(_) => { return io.Error.InvalidResult }
                 }

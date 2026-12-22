@@ -191,15 +191,6 @@ fn collect_stmt_islands(s: &Stmt, out: &mut Vec<Span>) {
             collect_expr_islands(iterable, out);
             collect_block_islands(body, out);
         }
-        StmtKind::Match { value, arms } => {
-            collect_expr_islands(value, out);
-            for arm in arms {
-                if let Some(g) = &arm.guard {
-                    collect_expr_islands(g, out);
-                }
-                collect_arrow_islands(&arm.body, out);
-            }
-        }
         StmtKind::Assign { target, value, .. }
         | StmtKind::CoalesceAssign { target, value }
         | StmtKind::XorAssign { target, value } => {
@@ -237,6 +228,10 @@ fn collect_arrow_islands(body: &ArrowBody, out: &mut Vec<Span>) {
     match body {
         ArrowBody::Expression(e) => collect_expr_islands(e, out),
         ArrowBody::Block(b) => collect_block_islands(b, out),
+        ArrowBody::ValueBlock { block, tail, .. } => {
+            collect_block_islands(block, out);
+            collect_expr_islands(tail, out);
+        }
     }
 }
 
@@ -300,6 +295,15 @@ fn collect_expr_islands(e: &Expr, out: &mut Vec<Span>) {
         } => {
             collect_expr_islands(left, out);
             collect_expr_islands(right, out);
+        }
+        ExprKind::Match { value, arms } => {
+            collect_expr_islands(value, out);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_expr_islands(g, out);
+                }
+                collect_arrow_islands(&arm.body, out);
+            }
         }
         ExprKind::Call { callee, arguments } => {
             collect_expr_islands(callee, out);

@@ -98,6 +98,14 @@ struct CaptureEnv {
     captures: Vec<CaptureEntry>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CallableSource {
+    Direct,
+    FnPtr,
+    RefShared,
+    RefMut,
+}
+
 pub struct FnCx<'c, 'a, 'e> {
     items: &'c Items<'a>,
     types: &'c mut Types,
@@ -110,6 +118,7 @@ pub struct FnCx<'c, 'a, 'e> {
     current_module: ModIdx,
     const_eval_stack: Vec<ConstRef>,
     opaque_return: Option<ClosureRef>,
+    opaque_return_ty: Option<Ty>,
     generic_names: Vec<String>,
     ret_ty: Ty,
     locals: Vec<LocalInfo>,
@@ -132,6 +141,9 @@ pub struct FnCx<'c, 'a, 'e> {
     task_scope_frames: Vec<TaskScopeFrame>,
     /// `true` while inferring a `select` candidate expression (forbids `return`/`!`; `zil_async.md §7.2`).
     in_select_candidate: bool,
+    /// Compiler-internal hidden pipeline LHS locals keyed by unparseable NUL-prefixed tokens
+    /// so pipeline lowering never enters `self.scopes` or shadows user identifiers.
+    hidden_pipe_locals: HashMap<String, LocalId>,
 }
 
 struct MetaYieldState {
@@ -164,6 +176,7 @@ pub fn infer_fn<'a>(
         current_module: decl.module,
         const_eval_stack: Vec::new(),
         opaque_return: None,
+        opaque_return_ty: None,
         generic_names: decl.generics.iter().map(|g| g.name.clone()).collect(),
         ret_ty: decl.result,
         locals: Vec::new(),
@@ -180,10 +193,11 @@ pub fn infer_fn<'a>(
         override_target_scope: None,
         task_scope_frames: Vec::new(),
         in_select_candidate: false,
+        hidden_pipe_locals: HashMap::new(),
     };
     let mut params = Vec::new();
     for p in &decl.params {
-        let lid = cx.declare(&p.name, p.ty, false, p.span);
+        let lid = cx.declare(&p.name, p.ty, p.mutable, p.span);
         params.push(lid);
         // Record `ScopePtr` parameter scope targets so `x@h` and compact `h.f` work.
         if let Some(rs) = cx.scope_from_param_ty(p.ty) {
@@ -274,12 +288,26 @@ pub fn infer_fn<'a>(
             format!("`{}` can finish without returning a value", decl.name),
         ));
     }
+    if matches!(cx.types.data(decl.result), TyData::OpaqueReturn { .. })
+        && cx.opaque_return_ty.is_none()
+        && cx.diags.len() == errors_before
+    {
+        cx.diags.push(diag::error(
+            diag::TYPE_INFERENCE,
+            decl.ast.span,
+            format!(
+                "opaque return type `#Trait` on `{}` requires at least one concrete return value",
+                decl.name
+            ),
+        ));
+    }
     let mut thir = ThirFn {
         locals: cx.locals,
         params,
         body,
         closures: cx.closures,
         opaque_return: cx.opaque_return,
+        opaque_return_ty: cx.opaque_return_ty,
     };
     if diags.len() > errors_before {
         return None;
@@ -1100,6 +1128,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | TyData::FnPtr { .. }
             | TyData::Closure { .. }
             | TyData::ImplCallable { .. }
+            | TyData::OpaqueReturn { .. }
             | TyData::Dyn { .. }
             | TyData::BoxDyn { .. }
             | TyData::Param(_)
@@ -1547,6 +1576,88 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         }
     }
 
+    /// Extracts the effective callable signature and calling capability of `ty`,
+    /// implementing closure borrow forwarding (`F^: Fn^`, `F~: Fn^ | Fn~`, never
+    /// forwarding `Fn` once) and plain `FnPtr` satisfying `Fn^` (`spec/traits.md §2.1, §2.4`).
+    pub(super) fn callable_view(
+        &self,
+        ty: Ty,
+    ) -> Option<(ClosureKind, Vec<Ty>, Ty, CallableSource)> {
+        let t = self.types.shallow(ty);
+        match self.types.data(t).clone() {
+            TyData::Closure {
+                kind,
+                params,
+                result,
+                ..
+            }
+            | TyData::ImplCallable {
+                kind,
+                params,
+                result,
+                ..
+            } => Some((kind, params, result, CallableSource::Direct)),
+            TyData::FnPtr { params, result } => {
+                Some((ClosureKind::Fn, params, result, CallableSource::FnPtr))
+            }
+            TyData::Param(idx) => self
+                .decl
+                .generics
+                .get(idx as usize)
+                .and_then(|g| g.callable.clone())
+                .map(|(k, ps, r)| (k, ps, r, CallableSource::Direct)),
+            TyData::Ref {
+                mutable, pointee, ..
+            } => {
+                let (inner_k, params, result, _) = self.callable_view(pointee)?;
+                if !mutable {
+                    // Shared borrow `F^` forwards `Fn^` only; never `Fn~` or consuming `Fn`.
+                    if inner_k == ClosureKind::Fn {
+                        Some((ClosureKind::Fn, params, result, CallableSource::RefShared))
+                    } else {
+                        None
+                    }
+                } else {
+                    // Exclusive borrow `F~` forwards `Fn^` and `Fn~`; never consuming `Fn`.
+                    match inner_k {
+                        ClosureKind::Fn => {
+                            Some((ClosureKind::Fn, params, result, CallableSource::RefMut))
+                        }
+                        ClosureKind::FnMut => {
+                            Some((ClosureKind::FnMut, params, result, CallableSource::RefMut))
+                        }
+                        ClosureKind::FnOnce => None,
+                    }
+                }
+            }
+            TyData::Unit
+            | TyData::Bool
+            | TyData::Never
+            | TyData::Int(_)
+            | TyData::Float(_)
+            | TyData::Adt { .. }
+            | TyData::Tuple(_)
+            | TyData::Union(_)
+            | TyData::Array { .. }
+            | TyData::Slice(_)
+            | TyData::ScopePtr { .. }
+            | TyData::RawPtr { .. }
+            | TyData::Opaque(_)
+            | TyData::ErrorUnion { .. }
+            | TyData::OpaqueReturn { .. }
+            | TyData::Dyn { .. }
+            | TyData::BoxDyn { .. }
+            | TyData::SelfParam
+            | TyData::Assoc { .. }
+            | TyData::ArrayConst { .. }
+            | TyData::ConstParam(_)
+            | TyData::ConstU32(_)
+            | TyData::Type
+            | TyData::Var(_)
+            | TyData::Error => None,
+        }
+    }
+
     /// Coerces an argument at a call site. An exclusive address held in a
     /// place is reborrowed (`&mut *p`) instead of moved, and an exclusive
     /// address converts to a shared one (`&*p`); both are new loans the
@@ -1567,7 +1678,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         let ed = self.types.data(et).clone();
         let vd = self.types.data(vt).clone();
 
-        // 0. Return-position `impl Fn/FnMut/FnOnce` coercion.
+        // 0. Return-position `#Fn^/#Fn~/#Fn` coercion.
         if let (
             TyData::ImplCallable {
                 owner,
@@ -1596,7 +1707,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 self.error(
                     diag::TYPE_MISMATCH,
                     span,
-                    "closure does not satisfy the declared `impl` callable return type",
+                    "closure does not satisfy the declared `#Fn` callable return type",
                 );
                 return value;
             }
@@ -1604,7 +1715,88 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 self.unify(*g, *w, span);
             }
             self.unify(*gr, *wr, span);
-            self.opaque_return = Some(*id);
+            if let Some(prev) = self.opaque_return
+                && prev != *id
+            {
+                self.error(
+                    diag::TYPE_MISMATCH,
+                    span,
+                    "opaque return type `#Fn` requires a single concrete closure across all return paths",
+                );
+            } else {
+                self.opaque_return = Some(*id);
+            }
+            return value;
+        }
+
+        // 0a. Return-position non-callable `#Trait` opaque return coercion.
+        if let TyData::OpaqueReturn { owner, owner_args } = &ed
+            && *owner == self.fn_ref
+        {
+            if let Some(bounds_info) = self
+                .items
+                .opaque_return_bounds(*owner, owner_args, self.types)
+            {
+                if bounds_info.copy
+                    && !self
+                        .items
+                        .is_copy_in_env(vt, &self.decl.generics, self.types)
+                {
+                    self.error(
+                        diag::GENERIC_BOUND,
+                        span,
+                        "returned value does not satisfy `Copy` bound on `#Trait` return type",
+                    );
+                }
+                if bounds_info.send && !self.items.is_send(vt, &self.decl.generics, self.types) {
+                    self.error(
+                        diag::GENERIC_BOUND,
+                        span,
+                        "returned value does not satisfy `Send` bound on `#Trait` return type",
+                    );
+                }
+                if bounds_info.share && !self.items.is_share(vt, &self.decl.generics, self.types) {
+                    self.error(
+                        diag::GENERIC_BOUND,
+                        span,
+                        "returned value does not satisfy `Share` bound on `#Trait` return type",
+                    );
+                }
+                for b in &bounds_info.traits {
+                    if !self
+                        .items
+                        .satisfies_trait_bound(vt, b, &self.decl.generics, self.types)
+                    {
+                        let tname = &self.items.trait_decl(b.trait_ref).name;
+                        self.error(
+                            diag::GENERIC_BOUND,
+                            span,
+                            format!(
+                                "returned value does not satisfy `{tname}` bound on `#Trait` return type"
+                            ),
+                        );
+                    }
+                }
+            }
+            if vt != et {
+                if matches!(vd, TyData::OpaqueReturn { owner: o, .. } if o == self.fn_ref) {
+                    self.error(
+                        diag::TYPE_INFERENCE,
+                        span,
+                        "polymorphic self-recursive `#Trait` return type cannot determine a concrete type",
+                    );
+                } else if let Some(prev) = self.opaque_return_ty {
+                    if self.types.unify(prev, vt).is_err() {
+                        self.error(
+                            diag::TYPE_MISMATCH,
+                            span,
+                            "opaque return type `#Trait` requires a single concrete type across all return paths",
+                        );
+                    }
+                } else {
+                    self.opaque_return_ty = Some(vt);
+                }
+            }
             return value;
         }
 
@@ -2203,6 +2395,217 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | PatKind::Deref(_)
             | PatKind::ErrorArm { ok: false, .. }
             | PatKind::UnionArm { .. } => {}
+        }
+    }
+}
+
+/// Detects cycles among non-callable `#Trait` opaque return types (for example,
+/// mutually recursive `fn f() -> #Score { return g() }` and `fn g() -> #Score { return f() }`
+/// or indirect wrapper cycles) before monomorphization, rejecting them cleanly with
+/// `E-TYPE-INFERENCE` rather than hitting a lowering recursion cap.
+pub(crate) fn check_opaque_return_cycles(
+    items: &Items<'_>,
+    types: &Types,
+    thir: &[Option<ThirFn>],
+    diags: &mut Vec<Diagnostic>,
+) {
+    fn collect_opaque_deps(
+        ty: Ty,
+        types: &Types,
+        visited: &mut std::collections::HashSet<Ty>,
+        out: &mut Vec<FnRef>,
+    ) {
+        let ty = types.shallow(ty);
+        if !visited.insert(ty) {
+            return;
+        }
+        match types.data(ty) {
+            TyData::OpaqueReturn { owner, owner_args } => {
+                if !out.contains(owner) {
+                    out.push(*owner);
+                }
+                for &a in owner_args {
+                    collect_opaque_deps(a, types, visited, out);
+                }
+            }
+            TyData::Ref { pointee, .. }
+            | TyData::ScopePtr { pointee, .. }
+            | TyData::RawPtr { pointee, .. }
+            | TyData::Slice(pointee)
+            | TyData::Array {
+                element: pointee, ..
+            }
+            | TyData::ArrayConst {
+                element: pointee, ..
+            } => collect_opaque_deps(*pointee, types, visited, out),
+            TyData::Tuple(ts) | TyData::Union(ts) => {
+                for &t in ts {
+                    collect_opaque_deps(t, types, visited, out);
+                }
+            }
+            TyData::ErrorUnion { ok, err } => {
+                collect_opaque_deps(*ok, types, visited, out);
+                collect_opaque_deps(*err, types, visited, out);
+            }
+            TyData::Adt { args, .. } => {
+                for &a in args {
+                    collect_opaque_deps(a, types, visited, out);
+                }
+            }
+            TyData::FnPtr { params, result } => {
+                for &p in params {
+                    collect_opaque_deps(p, types, visited, out);
+                }
+                collect_opaque_deps(*result, types, visited, out);
+            }
+            TyData::Closure {
+                owner_args,
+                params,
+                result,
+                ..
+            }
+            | TyData::ImplCallable {
+                owner_args,
+                params,
+                result,
+                ..
+            } => {
+                for &a in owner_args {
+                    collect_opaque_deps(a, types, visited, out);
+                }
+                for &p in params {
+                    collect_opaque_deps(p, types, visited, out);
+                }
+                collect_opaque_deps(*result, types, visited, out);
+            }
+            TyData::Opaque(
+                OpaqueKind::Pool(inner)
+                | OpaqueKind::Vec(inner)
+                | OpaqueKind::VecIntoIter(inner)
+                | OpaqueKind::Cell(inner)
+                | OpaqueKind::Mutex(inner)
+                | OpaqueKind::MutexGuard(inner)
+                | OpaqueKind::AsyncTask { result: inner, .. },
+            ) => collect_opaque_deps(*inner, types, visited, out),
+            TyData::Opaque(OpaqueKind::AsyncTaskReservation {
+                type_args,
+                params,
+                result,
+                ..
+            }) => {
+                for &a in type_args {
+                    collect_opaque_deps(a, types, visited, out);
+                }
+                for &p in params {
+                    collect_opaque_deps(p, types, visited, out);
+                }
+                collect_opaque_deps(*result, types, visited, out);
+            }
+            TyData::Opaque(OpaqueKind::ForeignCallback { params, result }) => {
+                for &p in params {
+                    collect_opaque_deps(p, types, visited, out);
+                }
+                collect_opaque_deps(*result, types, visited, out);
+            }
+            TyData::Dyn {
+                trait_args,
+                assoc_bindings,
+                ..
+            }
+            | TyData::BoxDyn {
+                trait_args,
+                assoc_bindings,
+                ..
+            } => {
+                for &a in trait_args {
+                    collect_opaque_deps(a, types, visited, out);
+                }
+                for (_, v) in assoc_bindings {
+                    collect_opaque_deps(*v, types, visited, out);
+                }
+            }
+            TyData::Assoc { base, .. } => collect_opaque_deps(*base, types, visited, out),
+            TyData::Opaque(
+                OpaqueKind::ForeignHandle
+                | OpaqueKind::CVoid
+                | OpaqueKind::SyncCell(_)
+                | OpaqueKind::PoolKey(_)
+                | OpaqueKind::ScopeArena(_)
+                | OpaqueKind::AsyncTaskScope(_)
+                | OpaqueKind::AsyncTaskGroup,
+            )
+            | TyData::Unit
+            | TyData::Bool
+            | TyData::Never
+            | TyData::Int(_)
+            | TyData::Float(_)
+            | TyData::Param(_)
+            | TyData::SelfParam
+            | TyData::ConstParam(_)
+            | TyData::ConstU32(_)
+            | TyData::Type
+            | TyData::Var(_)
+            | TyData::Error => {}
+        }
+    }
+
+    let n = thir.len();
+    // 0 = unvisited, 1 = visiting (on active DFS stack), 2 = done
+    let mut state = vec![0u8; n];
+    let mut reported = vec![false; n];
+
+    fn dfs(
+        u: usize,
+        items: &Items<'_>,
+        types: &Types,
+        thir: &[Option<ThirFn>],
+        state: &mut [u8],
+        reported: &mut [bool],
+        diags: &mut Vec<Diagnostic>,
+    ) {
+        state[u] = 1;
+        if let Some(ot) = thir
+            .get(u)
+            .and_then(Option::as_ref)
+            .and_then(|t| t.opaque_return_ty)
+        {
+            let mut deps = Vec::new();
+            let mut seen_tys = std::collections::HashSet::new();
+            collect_opaque_deps(ot, types, &mut seen_tys, &mut deps);
+            for dep in deps {
+                let v = dep.0 as usize;
+                if v >= thir.len() {
+                    continue;
+                }
+                if state[v] == 1 {
+                    if !reported[u] {
+                        reported[u] = true;
+                        let decl = items.func(FnRef(u as u32));
+                        let target_name = &items.func(dep).name;
+                        diags.push(diag::error(
+                            diag::TYPE_INFERENCE,
+                            decl.ast.span,
+                            format!(
+                                "cyclic opaque return type `#Trait` between `{}` and `{}` cannot determine a concrete type",
+                                decl.name, target_name
+                            ),
+                        ));
+                    }
+                } else if state[v] == 0 {
+                    dfs(v, items, types, thir, state, reported, diags);
+                }
+            }
+        }
+        state[u] = 2;
+    }
+
+    for i in 0..n {
+        if state[i] == 0
+            && thir[i]
+                .as_ref()
+                .is_some_and(|t| t.opaque_return_ty.is_some())
+        {
+            dfs(i, items, types, thir, &mut state, &mut reported, diags);
         }
     }
 }

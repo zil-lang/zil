@@ -103,6 +103,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 .collect();
             t = self.mono.types.subst_scope_addrs(t, &specs);
         }
+        let t = self.mono.resolve_opaque_ty(t);
         self.mono.items.normalize_ty(t, self.mono.types)
     }
 

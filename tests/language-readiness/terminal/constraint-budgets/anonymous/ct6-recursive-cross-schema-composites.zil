@@ -20,7 +20,7 @@ fn result<@s>(p:i32^s)->u64{
     if value.record.n!=40{return 0u64}
     if value.record.wide!=18446744073709551557u64{return 0u64}
     let choice:Choice<@s>=value.variant;
-    match choice{
+    choice match {
         Choice.Value(leaf)=>{if leaf.n!=41{return 0u64};return leaf.wide},
         Choice.Empty()=>{return 0u64}
     }

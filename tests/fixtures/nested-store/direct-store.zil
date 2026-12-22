@@ -11,7 +11,7 @@ fn main() -> i32 {
     if !outer.reserve(1) { return 2 }
     outer.push(inner)
     if !outer.reserve(2) { return 3 }
-    match outer.pop() {
+    outer.pop() match {
         Option.Some(moved) => {
             let item = moved.at(0)
             return item.value - 42

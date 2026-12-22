@@ -276,11 +276,11 @@ fn main() -> i32 {
     let r1 = t1.cancel()
     let r2 = t2.cancel()
     var score: i64 = 0
-    match r1 {
+    r1 match {
         Option.None() => { score = score + 10 }
         Option.Some(_) => { score = score + 100 }
     }
-    match r2 {
+    r2 match {
         Option.Some(v) => { score = score + v }
         Option.None() => { score = score + 200 }
     }
@@ -343,7 +343,7 @@ fn main() -> i32 {
         return 1
     }
     // 2. Failure exit must log `3 -> 31 -> 312` (bg_guard drops BEFORE outer_guard!).
-    match run_failure_path(lp) {
+    run_failure_path(lp) match {
         .ok(_) => return 2,
         .err(_) => {
             if lp.get() == 312 {
@@ -449,7 +449,7 @@ fn start_one<@s>(x: i64) -> Task<@s, i64> {
 }
 
 fn cancel_or_zero<@s>(t: Task<@s, i64>) -> i64 {
-    match t.cancel() {
+    t.cancel() match {
         Option.Some(v) => return v,
         Option.None() => return 0,
     }
@@ -603,7 +603,7 @@ fn main() -> i32 {
 
     let guard_into_go = r#"
 fn main() -> i32 {
-    match mutex_create(1) {
+    mutex_create(1) match {
         .ok(m) => {
             let g = mutex_lock(m^)
             let t = go {
@@ -620,7 +620,7 @@ fn main() -> i32 {
 
     let guard_across_wait = r#"
 fn main() -> i32 {
-    match mutex_create(1) {
+    mutex_create(1) match {
         .ok(m) => {
             let t = go {
                 yield_now()
@@ -639,7 +639,7 @@ fn main() -> i32 {
 
     let guard_across_scope_exit = r#"
 fn main() -> i32 {
-    match mutex_create(1) {
+    mutex_create(1) match {
         .ok(m) => {
             let _u = s: {
                 let g = mutex_lock(m^)
@@ -746,7 +746,7 @@ fn run() -> i32!i32 {
 }
 
 fn main() -> i32 {
-    match run() {
+    run() match {
         .ok(v) => return v,
         .err(_) => return 1,
     }

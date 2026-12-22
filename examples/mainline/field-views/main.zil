@@ -13,7 +13,7 @@ struct State<F> {
     bytes: Vec<u8>
 }
 fn batch() -> Batch => Batch { items: collection.empty(), bytes: Vec.new() }
-fn pack<F: FnMut() -> i32>(callback: F) -> State<F> {
+fn pack<F: Fn~() -> i32>(callback: F) -> State<F> {
     let prepared = batch()
     return State::<F> { items: prepared.items, callback: callback, hits: 0, bytes: prepared.bytes }
 }

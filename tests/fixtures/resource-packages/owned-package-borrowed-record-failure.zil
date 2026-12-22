@@ -16,7 +16,7 @@ fn stop<@a>(pointer:i32^a)->i32!Fault{
 }
 fn main()->i32{
     var value=7
-    match stop(value^){.ok(_)=>{return 1},.err(_)=>{}}
+    stop(value^) match {.ok(_)=>{return 1},.err(_)=>{}}
     value=9
     if value==9{return 0}
     return 2

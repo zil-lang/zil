@@ -258,7 +258,7 @@ fn main() -> i32 {
         ),
         (
             "neg_destructure.zil",
-            "import secret\nfn main() -> i32 { let b = secret.make(1, 2); match b { secret.Boxed { visible: v, hidden: h } => { return v + h } } }\n",
+            "import secret\nfn main() -> i32 { let b = secret.make(1, 2); b match { secret.Boxed { visible: v, hidden: h } => { return v + h } } }\n",
         ),
     ];
 

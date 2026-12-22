@@ -3,7 +3,7 @@ import helpers
 struct Ticket { code: i32 }
 impl Drop for Ticket { fn drop(self~) { helpers.emit(self.code) } }
 
-pub fn make() -> impl FnMut(i32~) -> i32 {
+pub fn make() -> #Fn~(i32~) -> i32 {
     let ticket = Ticket { code: 72 }
     let bytes = Vec.new()
     return move (value: i32~) => {

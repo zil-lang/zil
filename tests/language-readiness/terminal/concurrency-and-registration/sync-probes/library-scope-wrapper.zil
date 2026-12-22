@@ -1,4 +1,4 @@
-fn with_counter<F:FnOnce(AtomicI32^)->i32>(initial:i32,body:F)->(bool,i32) {
+fn with_counter<F:Fn(AtomicI32^)->i32>(initial:i32,body:F)->(bool,i32) {
     return atomic_scope(initial,body)
 }
 fn main()->i32 {

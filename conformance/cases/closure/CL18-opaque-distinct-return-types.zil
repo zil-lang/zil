@@ -1,4 +1,4 @@
-fn make(first: bool) -> impl Fn() -> i64 {
+fn make(first: bool) -> #Fn^() -> i64 {
     if first {
         let left: i64 = 1
         return move () => left

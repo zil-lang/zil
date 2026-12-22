@@ -15,10 +15,10 @@ fn result()->i64{
     let second=cursor.next();
     let third=cursor.next();
     let last=cursor.next();
-    match first{
-        Option.Some(a)=>{match second{
-            Option.Some(b)=>{match third{
-                Option.Some(c)=>{match last{
+    first match {
+        Option.Some(a)=>{second match {
+            Option.Some(b)=>{third match {
+                Option.Some(c)=>{last match {
                     Option.None()=>{return a.*+b.*+c.*},
                     Option.Some(_)=>{return 0}
                 }},

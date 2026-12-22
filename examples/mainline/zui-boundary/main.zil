@@ -1,7 +1,7 @@
 // Four frames through an owned queue, imported methods and replaceable payload.
 import state
 import queue
-fn render()->impl FnMut(i32)->i64 {
+fn render()->#Fn~(i32)->i64 {
     var data=Vec.new()
     var cursor=state.make()
     return move(event:i32)->i64=>{

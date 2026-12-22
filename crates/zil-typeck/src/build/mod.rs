@@ -766,6 +766,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                     body: c.body.clone(),
                     closures: Vec::new(),
                     opaque_return: None,
+                    opaque_return_ty: None,
                 };
                 let mut cb = Builder::new(self, owner, &cthir, args, Vec::new(), csig.clone());
                 cb.captures = def.captures;
@@ -801,6 +802,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                     body: c.body.clone(),
                     closures: Vec::new(),
                     opaque_return: None,
+                    opaque_return_ty: None,
                 };
                 let mut cb = Builder::new(self, owner, &cthir, args, Vec::new(), sig);
                 cb.function(&cthir);
@@ -1476,6 +1478,167 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
         });
     }
 
+    /// Recursively resolves `TyData::OpaqueReturn` (and nested occurrences)
+    /// into their concrete monomorphized types for lowering, trait dispatch,
+    /// and `for`-loop `Close` resolution.
+    pub(super) fn resolve_opaque_ty(&mut self, ty: Ty) -> Ty {
+        self.resolve_opaque_ty_depth(ty, 0)
+    }
+
+    fn resolve_opaque_ty_depth(&mut self, ty: Ty, depth: u32) -> Ty {
+        if depth > 16 {
+            return ty;
+        }
+        let ty = self.types.shallow(ty);
+        match self.types.data(ty).clone() {
+            TyData::OpaqueReturn { owner, owner_args } => {
+                let resolved_args: Vec<Ty> = owner_args
+                    .iter()
+                    .map(|a| self.resolve_opaque_ty_depth(*a, depth + 1))
+                    .collect();
+                if let Some(concrete) = self
+                    .thir
+                    .get(owner.0 as usize)
+                    .and_then(Option::as_ref)
+                    .and_then(|t| t.opaque_return_ty)
+                {
+                    let sub = self.types.subst(concrete, &resolved_args);
+                    self.resolve_opaque_ty_depth(sub, depth + 1)
+                } else {
+                    ty
+                }
+            }
+            TyData::Ref {
+                region,
+                mutable,
+                pointee,
+            } => {
+                let p = self.resolve_opaque_ty_depth(pointee, depth + 1);
+                if p == pointee {
+                    ty
+                } else {
+                    self.types.intern(TyData::Ref {
+                        region,
+                        mutable,
+                        pointee: p,
+                    })
+                }
+            }
+            TyData::ScopePtr {
+                scope,
+                addr,
+                pointee,
+            } => {
+                let p = self.resolve_opaque_ty_depth(pointee, depth + 1);
+                if p == pointee {
+                    ty
+                } else {
+                    self.types.intern(TyData::ScopePtr {
+                        scope,
+                        addr,
+                        pointee: p,
+                    })
+                }
+            }
+            TyData::RawPtr { write, pointee } => {
+                let p = self.resolve_opaque_ty_depth(pointee, depth + 1);
+                if p == pointee {
+                    ty
+                } else {
+                    self.types.intern(TyData::RawPtr { write, pointee: p })
+                }
+            }
+            TyData::Tuple(elems) => {
+                let next: Vec<Ty> = elems
+                    .iter()
+                    .map(|e| self.resolve_opaque_ty_depth(*e, depth + 1))
+                    .collect();
+                if next == elems {
+                    ty
+                } else {
+                    self.types.intern(TyData::Tuple(next))
+                }
+            }
+            TyData::Union(elems) => {
+                let next: Vec<Ty> = elems
+                    .iter()
+                    .map(|e| self.resolve_opaque_ty_depth(*e, depth + 1))
+                    .collect();
+                if next == elems {
+                    ty
+                } else {
+                    self.types.intern(TyData::Union(next))
+                }
+            }
+            TyData::Array { element, length } => {
+                let e = self.resolve_opaque_ty_depth(element, depth + 1);
+                if e == element {
+                    ty
+                } else {
+                    self.types.intern(TyData::Array { element: e, length })
+                }
+            }
+            TyData::Slice(element) => {
+                let e = self.resolve_opaque_ty_depth(element, depth + 1);
+                if e == element {
+                    ty
+                } else {
+                    self.types.intern(TyData::Slice(e))
+                }
+            }
+            TyData::ErrorUnion { ok, err } => {
+                let o = self.resolve_opaque_ty_depth(ok, depth + 1);
+                let e = self.resolve_opaque_ty_depth(err, depth + 1);
+                if o == ok && e == err {
+                    ty
+                } else {
+                    self.types.intern(TyData::ErrorUnion { ok: o, err: e })
+                }
+            }
+            TyData::Adt {
+                adt,
+                args,
+                regions,
+                scope_addrs,
+            } => {
+                let next: Vec<Ty> = args
+                    .iter()
+                    .map(|a| self.resolve_opaque_ty_depth(*a, depth + 1))
+                    .collect();
+                if next == args {
+                    ty
+                } else {
+                    self.types.intern(TyData::Adt {
+                        adt,
+                        args: next,
+                        regions,
+                        scope_addrs,
+                    })
+                }
+            }
+            TyData::Unit
+            | TyData::Bool
+            | TyData::Never
+            | TyData::Int(_)
+            | TyData::Float(_)
+            | TyData::Opaque(_)
+            | TyData::FnPtr { .. }
+            | TyData::Closure { .. }
+            | TyData::ImplCallable { .. }
+            | TyData::Dyn { .. }
+            | TyData::BoxDyn { .. }
+            | TyData::Param(_)
+            | TyData::SelfParam
+            | TyData::Assoc { .. }
+            | TyData::ArrayConst { .. }
+            | TyData::ConstParam(_)
+            | TyData::ConstU32(_)
+            | TyData::Type
+            | TyData::Var(_)
+            | TyData::Error => ty,
+        }
+    }
+
     /// Interns a typeck type. Declaration parameters map to `TyKind::Param`;
     /// instance bodies only ever pass closed types.
     pub fn lower_ty(&mut self, ty: Ty, span: Span) -> Option<TyId> {
@@ -1648,6 +1811,16 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 let def = self.ensure_closure(owner, owner_args, cid, span)?;
                 let args = self.args_id(&[], span)?;
                 TyKind::Closure { def, args }
+            }
+            TyData::OpaqueReturn { owner, owner_args } => {
+                let concrete = self
+                    .thir
+                    .get(owner.0 as usize)
+                    .and_then(Option::as_ref)
+                    .and_then(|t| t.opaque_return_ty)?;
+                let resolved = self.types.subst(concrete, &owner_args);
+                let resolved = self.resolve_opaque_ty(resolved);
+                return self.lower_ty(resolved, span);
             }
             TyData::Dyn {
                 trait_ref,

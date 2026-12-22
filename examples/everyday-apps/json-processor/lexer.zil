@@ -67,7 +67,7 @@ pub fn push_byte(buf: Vec<u8>~, byte: u8) -> void!JsonError {
             return JsonError.Allocation
         }
     }
-    match buf.try_push(byte) {
+    buf.try_push(byte) match {
         .ok(()) => { return () },
         .err(_) => { return JsonError.Allocation }
     }
@@ -141,7 +141,7 @@ fn push_token(tokens: Vec<Token>~, tok: Token) -> void!JsonError {
             return JsonError.Allocation
         }
     }
-    match tokens.try_push(tok) {
+    tokens.try_push(tok) match {
         .ok(()) => { return () },
         .err(_) => { return JsonError.Allocation }
     }
@@ -380,7 +380,7 @@ pub fn unescape_string(src: [u8]^, start: i64, end: i64, byte_limit: i64) -> str
             at += 1
         }
     }
-    match string.from_utf8(out.as_slice(), byte_limit) {
+    string.from_utf8(out.as_slice(), byte_limit) match {
         .ok(s) => { return s },
         .err(_) => { return JsonError.InvalidUtf8 }
     }

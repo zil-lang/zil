@@ -125,7 +125,7 @@ impl Limit {
             }
         }
         loop {
-            match self.try_take() {
+            self.try_take() match {
                 Option.Some(p) => {
                     acquired = true;
                     return p;
@@ -411,7 +411,7 @@ impl<T> Chan<T> {
                         if sw > 0i64 && (sw & 4294967296i64) == 0i64 {
                             self.wake_send_one();
                         }
-                        match out {
+                        out match {
                             Option.Some(v) => { return RecvStep.Item(v); }
                             Option.None() => { return RecvStep.Closed(); }
                         }
@@ -449,9 +449,9 @@ impl<T> Chan<T> {
             waiting = true;
             var cur: Option<T> = Option.None();
             swap(pending, cur);
-            match cur {
+            cur match {
                 Option.Some(v) => {
-                    match self.try_send_fast(v) {
+                    self.try_send_fast(v) match {
                         SendStep.Sent() => {
                             let rem = self.unreg_send_waiter();
                             waiting = false;
@@ -507,7 +507,7 @@ impl<T> Chan<T> {
             let ep = atomic_load_ordered(self.recv_epoch^, MemoryOrder.Acquire);
             self.arm_recv_waiter(waiting);
             waiting = true;
-            match self.try_recv_fast() {
+            self.try_recv_fast() match {
                 RecvStep.Item(v) => {
                     let rem = self.unreg_recv_waiter();
                     waiting = false;
@@ -545,7 +545,7 @@ impl<T> Chan<T> {
     // Attempts to enqueue `val` without suspending.
     // Returns `Option.None` on success, or `Option.Some(val)` if full or closed.
     pub fn try_send(self^, val: T) -> Option<T> {
-        match self.try_send_fast(val) {
+        self.try_send_fast(val) match {
             SendStep.Sent() => { return Option.None(); }
             SendStep.Full(v) => { return Option.Some(v); }
             SendStep.Closed(v) => { return Option.Some(v); }
@@ -555,7 +555,7 @@ impl<T> Chan<T> {
     // Sends `val`, parking while the buffer is full.
     // Returns `true` if delivered, `false` if the channel is closed.
     pub fn send(self^, val: T) -> bool {
-        match self.try_send_fast(val) {
+        self.try_send_fast(val) match {
             SendStep.Sent() => { return true; }
             SendStep.Closed(_) => { return false; }
             SendStep.Full(back) => { return self.send_slow(back); }
@@ -564,7 +564,7 @@ impl<T> Chan<T> {
 
     // Attempts to dequeue an item without suspending.
     pub fn try_recv(self^) -> Option<T> {
-        match self.try_recv_fast() {
+        self.try_recv_fast() match {
             RecvStep.Item(v) => { return Option.Some(v); }
             RecvStep.Empty() => { return Option.None(); }
             RecvStep.Closed() => { return Option.None(); }
@@ -574,7 +574,7 @@ impl<T> Chan<T> {
     // Receives the next item, parking while empty and open.
     // Returns `Option.None` when the channel is closed and empty.
     pub fn recv(self^) -> Option<T> {
-        match self.try_recv_fast() {
+        self.try_recv_fast() match {
             RecvStep.Item(v) => { return Option.Some(v); }
             RecvStep.Closed() => { return Option.None(); }
             RecvStep.Empty() => { return self.recv_slow(); }
@@ -665,12 +665,12 @@ impl<@s, T> TaskSet<@s, T> {
                 if ready {
                     let last = n - 1i64;
                     if i == last {
-                        match self.tasks.pop() {
+                        self.tasks.pop() match {
                             Option.Some(t) => { return Option.Some(t.wait()); }
                             Option.None() => { return Option.None(); }
                         }
                     } else {
-                        match self.tasks.pop() {
+                        self.tasks.pop() match {
                             Option.Some(tail) => {
                                 let slot = self.tasks.at_mut(i);
                                 let ready_task = replace(slot.*, tail);
@@ -689,7 +689,7 @@ impl<@s, T> TaskSet<@s, T> {
     // Requests cancellation on all remaining tasks and waits for each to quiesce.
     pub fn cancel_all(self~) {
         loop {
-            match self.tasks.pop() {
+            self.tasks.pop() match {
                 Option.Some(t) => {
                     let _ = t.cancel();
                 }
@@ -702,7 +702,7 @@ impl<@s, T> TaskSet<@s, T> {
 // Races `f()` against a relative deadline in nanoseconds (`spec/async.md §9`).
 // The timer arm is listed first so expiration wins deterministically; returns `None`
 // on timeout after cancelling and draining `f()`.
-pub fn timeout_ns<T, F: FnOnce() -> T>(ns: u64, f: F) -> Option<T> {
+pub fn timeout_ns<T, F: Fn() -> T>(ns: u64, f: F) -> Option<T> {
     let deadline = time.monotonic_ns() + ns;
     return select {
         _ = sleep_until_ns(deadline) => Option.None(),
@@ -711,12 +711,12 @@ pub fn timeout_ns<T, F: FnOnce() -> T>(ns: u64, f: F) -> Option<T> {
 }
 
 // Races `f()` against a relative deadline in milliseconds (`spec/async.md §9`).
-pub fn timeout_ms<T, F: FnOnce() -> T>(ms: u64, f: F) -> Option<T> {
+pub fn timeout_ms<T, F: Fn() -> T>(ms: u64, f: F) -> Option<T> {
     return timeout_ns(ms * 1000000u64, f);
 }
 
 // Alias for `timeout_ms`.
-pub fn timeout<T, F: FnOnce() -> T>(ms: u64, f: F) -> Option<T> {
+pub fn timeout<T, F: Fn() -> T>(ms: u64, f: F) -> Option<T> {
     return timeout_ms(ms, f);
 }
 
@@ -724,7 +724,7 @@ pub fn timeout<T, F: FnOnce() -> T>(ms: u64, f: F) -> Option<T> {
 // Keeps an earlier success alive until the sibling finishes; on the first observed
 // error, cancels the sibling and waits for its cleanup before returning the error.
 // Spawns no child tasks (`go`) and imposes no `Send` bound on captures.
-pub fn try_join<A, B, E, FA: FnOnce() -> A!E, FB: FnOnce() -> B!E>(fa: FA, fb: FB) -> (A, B)!E {
+pub fn try_join<A, B, E, FA: Fn() -> A!E, FB: Fn() -> B!E>(fa: FA, fb: FB) -> (A, B)!E {
     return async_try_join(fa, fb);
 }
 
@@ -800,7 +800,7 @@ impl<T> Mutex<T> {
             }
         }
         loop {
-            match self.try_lock() {
+            self.try_lock() match {
                 Option.Some(g) => {
                     locked = true;
                     return g;

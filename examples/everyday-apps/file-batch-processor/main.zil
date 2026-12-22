@@ -6,38 +6,38 @@ import std.io
 
 fn main() -> i32 {
     if env.arg_count() < 3 {
-        match io.eprintln("usage: file-batch-processor <input_dir> <output_dir>") {
+        io.eprintln("usage: file-batch-processor <input_dir> <output_dir>") match {
             .ok(_) => {},
             .err(_) => {}
         }
         return 2
     }
-    match env.arg(1) {
+    env.arg(1) match {
         Option.None() => { return 2 },
         Option.Some(in_dir) => {
-            match env.arg(2) {
+            env.arg(2) match {
                 Option.None() => { return 2 },
                 Option.Some(out_dir) => {
-                    match runner.run_batch(in_dir.as_slice(), out_dir.as_slice()) {
+                    runner.run_batch(in_dir.as_slice(), out_dir.as_slice()) match {
                         .ok(_) => { return 0 },
                         .err(err) => {
-                            match err {
+                            err match {
                                 runner.BatchError.MissingInputDir() => {
-                                    match io.eprintln("error: missing or invalid input directory") {
+                                    io.eprintln("error: missing or invalid input directory") match {
                                         .ok(_) => {},
                                         .err(_) => {}
                                     }
                                     return 3
                                 },
                                 runner.BatchError.InvalidOutputDir() => {
-                                    match io.eprintln("error: cannot prepare output directory") {
+                                    io.eprintln("error: cannot prepare output directory") match {
                                         .ok(_) => {},
                                         .err(_) => {}
                                     }
                                     return 4
                                 },
                                 _ => {
-                                    match io.eprintln("error: batch processing failed") {
+                                    io.eprintln("error: batch processing failed") match {
                                         .ok(_) => {},
                                         .err(_) => {}
                                     }

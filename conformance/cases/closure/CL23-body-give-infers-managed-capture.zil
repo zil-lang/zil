@@ -1,5 +1,5 @@
 import conformance.support.closure_runtime as fx
-fn make_consumer() -> impl FnOnce() -> i64 {
+fn make_consumer() -> #Fn() -> i64 {
     let file = fx.make(17)
     return () => fx.take(file)
 }

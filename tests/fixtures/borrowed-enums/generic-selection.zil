@@ -7,7 +7,7 @@ fn choose<@a,@b>(left:i32^a,right:i32^b,tag:i32)->Selection<i32^a,i32^b>{
 fn relay<@a,@b>(value:Selection<i32^a,i32^b>)->Selection<i32^a,i32^b>{return value}
 fn read<@a,@b>(value:Selection<i32^a,i32^b>)->i32{
  let local=relay(value)
- match local{
+ local match {
   Selection.Empty()=>{return 3},
   Selection.Left(pointer)=>{return pointer.*},
   Selection.Right(pointer)=>{return pointer.*}

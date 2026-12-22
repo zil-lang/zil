@@ -79,7 +79,7 @@ fn thread_count_helper_zil() -> &'static str {
 import std.fs;
 
 fn current_os_threads() -> i64 {
-    match fs.read_to_bytes("/proc/self/status") {
+    fs.read_to_bytes("/proc/self/status") match {
         .ok(bytes) => {
             let n = bytes.len();
             var i: i64 = 0i64;
@@ -146,7 +146,7 @@ fn worker_send(ch: task.Chan<i64>^, done: AtomicI64^, id: i64) -> i64 {{
 
 fn worker_recv(ch: task.Chan<i64>^, done: AtomicI64^, id: i64) -> i64 {{
     var v: i64 = -1000000i64;
-    match ch.recv() {{
+    ch.recv() match {{
         Option.Some(n) => {{ v = n; }}
         Option.None() => {{ v = -1000000i64; }}
     }}
@@ -219,7 +219,7 @@ fn main() -> i32 {{
         sig.fire();
 
         loop {{
-            match tasks.pop() {{
+            tasks.pop() match {{
                 Option.Some(t) => {{
                     total += t.wait();
                 }}
@@ -257,7 +257,7 @@ fn zero_busy_wait_ir_and_stdlib_audit() {
 import std.task;
 
 fn unwrap_or(x: Option<i32>, fallback: i32) -> i32 {
-    match x {
+    x match {
         Option.Some(n) => { return n; }
         Option.None() => { return fallback; }
     }
@@ -387,7 +387,7 @@ fn send_one(ch: task.Chan<i64>^, val: i64) {
 }
 
 fn recv_into_sum(ch: task.Chan<i64>^, sum: AtomicI64^) {
-    match ch.recv() {
+    ch.recv() match {
         Option.Some(v) => {
             let _ = atomic_fetch_add_ordered(sum, v, MemoryOrder.AcqRel);
         }
@@ -492,7 +492,7 @@ import std.task;
 fn release_val<T>(_v: T) {}
 
 fn unwrap_or(x: Option<i32>, fallback: i32) -> i32 {
-    match x {
+    x match {
         Option.Some(n) => { return n; }
         Option.None() => { return fallback; }
     }
@@ -608,7 +608,7 @@ fn main() -> i32 {
     let pinned = go {
         sig.wait();
         var got: i32 = 0;
-        match ch.recv() {
+        ch.recv() match {
             Option.Some(v) => { got = v; }
             Option.None() => { got = -1; }
         }
@@ -755,7 +755,7 @@ fn main() -> i32 {
     // Advance head to 25 before forcing ring growth past 64.
     var expected: i64 = 0i64;
     while expected < 25i64 {
-        match ch.recv() {
+        ch.recv() match {
             Option.Some(v) => {
                 if v != expected { return 2; }
             }
@@ -770,7 +770,7 @@ fn main() -> i32 {
     if ch.len() != 512i64 { return 5; }
     // Verify strict FIFO order across wrapped growth.
     while expected < 537i64 {
-        match ch.recv() {
+        ch.recv() match {
             Option.Some(v) => {
                 if v != expected { return 6; }
             }
@@ -794,7 +794,7 @@ fn main() -> i32 {
                 defer { let _ = atomic_fetch_add_ordered(cleaned_r^, 1i64, MemoryOrder.AcqRel); }
                 let _ = atomic_fetch_add_ordered(ready_r^, 1i64, MemoryOrder.AcqRel);
                 var got: i64 = 0i64;
-                match ch2.recv() {
+                ch2.recv() match {
                     Option.Some(v) => { got = v; }
                     Option.None() => { got = 0i64; }
                 }
@@ -803,7 +803,7 @@ fn main() -> i32 {
             live_tasks.push(go@baton {
                 let _ = atomic_fetch_add_ordered(ready_r^, 1i64, MemoryOrder.AcqRel);
                 var got: i64 = -1i64;
-                match ch2.recv() {
+                ch2.recv() match {
                     Option.Some(v) => {
                         let _ = atomic_fetch_add_ordered(live_sum^, v, MemoryOrder.AcqRel);
                         got = v;
@@ -820,7 +820,7 @@ fn main() -> i32 {
         task.sleep_ms(2u64);
         // Cancel all 16 cancel-waiters while sending 16 messages for the 16 live receivers.
         loop {
-            match canc_tasks.pop() {
+            canc_tasks.pop() match {
                 Option.Some(t) => { let _ = t.cancel(); }
                 Option.None() => { break; }
             }
@@ -831,7 +831,7 @@ fn main() -> i32 {
             m += 1i64;
         }
         loop {
-            match live_tasks.pop() {
+            live_tasks.pop() match {
                 Option.Some(t) => {
                     if t.wait() <= 0i64 { return 10; }
                 }
@@ -847,7 +847,7 @@ fn main() -> i32 {
     let ready_s = AtomicI64.new(0i64);
     let cleaned_s = AtomicI64.new(0i64);
     let r = batch_cancel_scope(never^, ready_s^, cleaned_s^);
-    match r {
+    r match {
         .ok(_) => { return 13; }
         .err(code) => {
             if code != 77 { return 14; }
@@ -936,7 +936,7 @@ fn spawn_nested_wave<@c>(counter: AtomicI64^c, count: i64) -> i64 {
             d += 1i64;
         }
         loop {
-            match handles.pop() {
+            handles.pop() match {
                 Option.Some(t) => { acc += t.wait(); }
                 Option.None() => { break; }
             }
@@ -957,7 +957,7 @@ fn main() -> i32 {
             w += 1i64;
         }
         loop {
-            match waves.pop() {
+            waves.pop() match {
                 Option.Some(t) => { total += t.wait(); }
                 Option.None() => { break; }
             }
@@ -1036,7 +1036,7 @@ fn prod(ch: task.Chan<i64>^, start: i64, count: i64) -> i64 {
 fn cons(ch: task.Chan<i64>^) -> i64 {
     var sum: i64 = 0i64;
     loop {
-        match ch.recv() {
+        ch.recv() match {
             Option.Some(v) => { sum += v; }
             Option.None() => { break; }
         }
@@ -1063,7 +1063,7 @@ fn run_mpmc_case(cap: i64, per_prod: i64) -> bool {
                 p += 1i64;
             }
             loop {
-                match producers.pop() {
+                producers.pop() match {
                     Option.Some(t) => {
                         let s = t.wait();
                         if s < 0i64 { return false; }
@@ -1075,7 +1075,7 @@ fn run_mpmc_case(cap: i64, per_prod: i64) -> bool {
         }
         ch.close();
         loop {
-            match consumers.pop() {
+            consumers.pop() match {
                 Option.Some(t) => { recv_total += t.wait(); }
                 Option.None() => { break; }
             }
@@ -1102,7 +1102,7 @@ fn close_race_prod(ch: task.Chan<i64>^, sent_sum: AtomicI64^, rejected: AtomicI6
 
 fn close_race_cons(ch: task.Chan<i64>^, recv_sum: AtomicI64^) {
     loop {
-        match ch.recv() {
+        ch.recv() match {
             Option.Some(v) => {
                 let _ = atomic_fetch_add_ordered(recv_sum, v, MemoryOrder.AcqRel);
             }
@@ -1123,7 +1123,7 @@ fn run_drop_case<@c>(drops: AtomicI64^c) -> i32 {
     // Receive 2 items (dropped at end of match arms), leave 3 unread in ring buffer.
     var r: i64 = 0i64;
     while r < 2i64 {
-        match ch_drop.recv() {
+        ch_drop.recv() match {
             Option.Some(item) => {
                 if item.id != r { return 7; }
             }

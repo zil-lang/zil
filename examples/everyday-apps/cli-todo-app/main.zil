@@ -12,28 +12,28 @@ import storage
 import commands
 
 fn require_arg(index: i64) -> Vec<u8>!storage.TodoError {
-    match env.arg(index) {
+    env.arg(index) match {
         Option.Some(v) => { return v },
         Option.None() => { return storage.TodoError.BadArgs }
     }
 }
 
 fn out_print(s: [u8]^) -> void!storage.TodoError {
-    match io.print(s) {
+    io.print(s) match {
         .ok(_) => { return () },
         .err(_) => { return storage.TodoError.Io }
     }
 }
 
 fn out_println_i64(n: i64) -> void!storage.TodoError {
-    match io.println_i64(n) {
+    io.println_i64(n) match {
         .ok(_) => { return () },
         .err(_) => { return storage.TodoError.Io }
     }
 }
 
 fn parse_positive_id(raw: [u8]^) -> i64!storage.TodoError {
-    match int.parse_i64(raw) {
+    int.parse_i64(raw) match {
         .ok(n) => {
             if n <= 0 {
                 return storage.TodoError.InvalidId
@@ -116,10 +116,10 @@ fn run_cli() -> void!storage.TodoError {
 }
 
 fn main() -> i32 {
-    match run_cli() {
+    run_cli() match {
         .ok(_) => { return 0 },
         .err(e) => {
-            match e {
+            e match {
                 storage.TodoError.BadArgs() => {
                     let _ = io.eprintln("usage: cli-todo-app <store_file> <add|list|done|remove|stats> [arg]")
                     return 2

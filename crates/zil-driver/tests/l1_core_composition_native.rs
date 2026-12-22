@@ -208,7 +208,7 @@ fn inspect_and_consume(flag: bool) -> i32 {
         buf.push(31)
         h = Holder.Owned(buf)
     }
-    match h {
+    h match {
         Holder.Owned(b) => {
             if b.len() == 2 {
                 return 42
@@ -234,7 +234,7 @@ fn partial_move_pair() -> i32 {
     b.push(2)
     b.push(3)
     let h: Holder = Holder.Pair(a, b)
-    match h {
+    h match {
         Holder.Pair(first, _) => {
             if first.len() == 1 {
                 return 10
@@ -296,7 +296,7 @@ fn main() -> i32 {
     let buf: Vec<u8> = Vec.new()
     let h: Holder = Holder.Owned(buf)
     let _moved: Holder = h
-    match h {
+    h match {
         Holder.Owned(_) => { return 1 },
         Holder.Empty() => { return 0 }
     }
@@ -321,7 +321,7 @@ enum BufBox {
 }
 
 fn mutate_entry(e: Entry~) -> i32 {
-    match e.* {
+    e.* match {
         Entry.Val(x~) => {
             x.* += 15
             return x.*
@@ -333,7 +333,7 @@ fn mutate_entry(e: Entry~) -> i32 {
 }
 
 fn read_buf_len(b: BufBox^) -> i32 {
-    match b.* {
+    b.* match {
         BufBox.Has(buf^) => {
             if buf.len() == 3 {
                 return 3
@@ -351,7 +351,7 @@ fn main() -> i32 {
     var e: Entry = Entry.Val(10)
     let _ = mutate_entry(e~)
     var after_mut: i32 = 0
-    match e {
+    e match {
         Entry.Val(x^) => { after_mut = x.* },
         Entry.Empty() => { after_mut = 0 }
     }
@@ -390,7 +390,7 @@ enum Entry {
 }
 
 fn bad(e: Entry^) -> i32 {
-    match e.* {
+    e.* match {
         Entry.Val(x~) => {
             x.* = 20
             return x.*
@@ -420,7 +420,7 @@ enum Entry {
 
 fn main() -> i32 {
     var e: Entry = Entry.Val(10)
-    match e {
+    e match {
         Entry.Val(x^) => {
             e = Entry.Empty
             return x.*
@@ -446,7 +446,7 @@ enum Entry {
 
 fn bad<@a>() -> i32^a {
     let e: Entry = Entry.Val(5)
-    match e {
+    e match {
         Entry.Val(x^) => { return x },
         Entry.Empty() => {
             let z: i32 = 0

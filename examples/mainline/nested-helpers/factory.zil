@@ -3,7 +3,7 @@ import helpers
 struct Ticket { code: i32 }
 impl Drop for Ticket { fn drop(self~) { helpers.emit(self.code) } }
 
-pub fn snapshot(value: u8) -> impl Fn() -> [u8]^ {
+pub fn snapshot(value: u8) -> #Fn^() -> [u8]^ {
     let ticket = Ticket { code: 90 }
     let bytes = Vec.new()
     bytes.reserve(1)
@@ -11,7 +11,7 @@ pub fn snapshot(value: u8) -> impl Fn() -> [u8]^ {
     return move () => { ticket.code; return bytes.as_slice() }
 }
 
-pub fn grow() -> impl FnMut(u8) -> [u8]^ {
+pub fn grow() -> #Fn~(u8) -> [u8]^ {
     let ticket = Ticket { code: 72 }
     let bytes = Vec.new()
     return move (value) => {

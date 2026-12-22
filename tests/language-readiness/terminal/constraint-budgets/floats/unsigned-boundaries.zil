@@ -25,7 +25,7 @@ fn result()->i32{
     let high:f64=#(f64(18446744073709551615u64));
     if high!=18446744073709551616.0{return 13}
     let carrier=Carrier.Value(Mixed{word:integer,amount:last},pointer);
-    match carrier{
+    carrier match {
         Carrier.Value(pair,size)=>{if pair.word==integer && pair.amount==last && u64(size)==integer{return 344}return 14},
         Carrier.Empty()=>{return 15}
     }

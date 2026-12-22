@@ -12,7 +12,7 @@ fn get<@s>(map: Map^s, index: i64) -> Option<Item^s> {
 fn field<@s>(item: Item^s) -> i64^s { return item.value^ }
 
 fn inspect<@s>(found: Option<Item^s>) -> i64 {
-    match found {
+    found match {
         Option.Some(value) => { let number = field(value); return number.* }
         Option.None() => { return -1 }
     }

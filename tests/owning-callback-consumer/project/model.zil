@@ -47,7 +47,7 @@ pub fn render(reply:Reply,want:i32)->i32{
     return reply.code-want
 }
 pub fn packet(packet:Packet)->i32{
-    match packet{
+    packet match {
         Packet.Empty()=>{emit(69);return 0}
         Packet.Data(event)=>{return render(reply(event,1),42)}
     }

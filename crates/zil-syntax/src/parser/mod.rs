@@ -16,7 +16,7 @@ pub(crate) fn module(
     raw: &[Token],
     limits: &Limits,
 ) -> (Module, Vec<Diagnostic>, usize, bool) {
-    let mut parser = make_parser(source, raw, limits);
+    let mut parser = make_parser(source, raw, limits, false);
     let items = parser.item_list(false);
     (
         Module {
@@ -30,7 +30,33 @@ pub(crate) fn module(
     )
 }
 
-fn make_parser<'a>(source: &'a SourceUnit, raw: &'a [Token], limits: &'a Limits) -> Parser<'a> {
+/// Parse with 0.9 legacy forms (`match expr {}`, `FnMut`/`FnOnce`, `-> impl`)
+/// accepted solely for AST-driven `zil fix` migration (`crate::fix`).
+pub(crate) fn module_for_09_migrate(
+    source: &SourceUnit,
+    raw: &[Token],
+    limits: &Limits,
+) -> (Module, Vec<Diagnostic>, usize, bool) {
+    let mut parser = make_parser(source, raw, limits, true);
+    let items = parser.item_list(false);
+    (
+        Module {
+            id: source.module_id,
+            items,
+            span: source.span(),
+        },
+        parser.diagnostics,
+        parser.nodes,
+        parser.type_meta_candidate,
+    )
+}
+
+fn make_parser<'a>(
+    source: &'a SourceUnit,
+    raw: &'a [Token],
+    limits: &'a Limits,
+    legacy_09_compat: bool,
+) -> Parser<'a> {
     let mut tokens = Vec::new();
     for token in raw {
         match token.kind {
@@ -68,6 +94,7 @@ fn make_parser<'a>(source: &'a SourceUnit, raw: &'a [Token], limits: &'a Limits)
         quote_frames: Vec::new(),
         type_meta_candidate: false,
         type_const_expression: false,
+        legacy_09_compat,
     }
 }
 
@@ -87,6 +114,8 @@ struct Parser<'a> {
     /// The outermost typed associated-constant RHS stops at a type closer.
     /// Parenthesized/subexpression parsing restores ordinary value operators.
     type_const_expression: bool,
+    /// Internal-only flag for `zil fix` AST migration from 0.9 surface syntax.
+    legacy_09_compat: bool,
 }
 
 impl Parser<'_> {
@@ -661,7 +690,7 @@ pub(crate) fn generated(
     category: SyntaxCategory,
     limits: &Limits,
 ) -> (Option<crate::GeneratedSyntax>, Vec<Diagnostic>, usize, bool) {
-    let mut p = make_parser(source, raw, limits);
+    let mut p = make_parser(source, raw, limits, false);
     p.newlines();
     let syntax = match category {
         SyntaxCategory::Expr => p.expr(true).map(crate::GeneratedSyntax::Expr),

@@ -1,6 +1,6 @@
 struct Tag<@s>{p:i64^s}
 struct Mark{code:i32}
-fn dispatch<@s,F:FnOnce(Tag<@s>^)->i32,G:FnOnce(Tag<@s>^)->i32>(f:F,g:G,x:Tag<@s>^,invoke:bool)->i32{
+fn dispatch<@s,F:Fn(Tag<@s>^)->i32,G:Fn(Tag<@s>^)->i32>(f:F,g:G,x:Tag<@s>^,invoke:bool)->i32{
     if invoke{return f(x)+g(x)}
     return 7;
 }

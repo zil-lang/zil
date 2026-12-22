@@ -1,7 +1,7 @@
 struct Holder<T> { items:Vec<T> }
 fn replace<T>(holder:Holder<T>~,next:Vec<T>) { holder.items=next }
-fn invoke<F:FnMut()->void>(action:F~) { action() }
-fn forward<F:FnMut()->void>(action:F~) { invoke(action) }
+fn invoke<F:Fn~()->void>(action:F~) { action() }
+fn forward<F:Fn~()->void>(action:F~) { invoke(action) }
 fn main()->i32 {
     let original:Vec<i64>=Vec.new()
     if !original.reserve(1) {return 1}

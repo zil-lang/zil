@@ -21,7 +21,7 @@ fn result() -> i64 {
     var other = Map { items: others }
     other.items.push(Item { data: Vec.new(), value: 12 })
     var observed: i64 = 0
-    match found {
+    found match {
         Option.Some(value) => { observed = value.value }
         Option.None() => {}
     }

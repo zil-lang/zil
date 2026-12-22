@@ -16,7 +16,7 @@ fn value()->i64{
  if !p.c.push(40u8){return -3}
  let seed=#(model.pack(40));
  let callback=(n:api.Number,s:api.Switch)=>{
-  match s{
+  s match {
    model.Flag.N(on)=>{if on{return model.pack(model.unpack(n)+2)}return n},
    model.Flag.Off()=>{return n}
   }

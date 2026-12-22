@@ -91,7 +91,7 @@ fn main() -> i32 {
     let command = io.read()
     if command >= 48 && command <= 51 {
         let result = transaction(command - 48)
-        match result {
+        result match {
             Outcome.Ok(value) => { return value }
             Outcome.Failed(error) => { return error }
         }

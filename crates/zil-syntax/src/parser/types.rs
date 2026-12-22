@@ -78,6 +78,23 @@ impl Parser<'_> {
         let mut value = self.type_primary()?;
         loop {
             let start = value.span;
+            if matches!(&value.kind, TypeKind::AnonymousBound(bs) if bs.len() > 1)
+                && matches!(
+                    self.peek().kind,
+                    TokenKind::Symbol(
+                        Symbol::Caret
+                            | Symbol::Tilde
+                            | Symbol::At
+                            | Symbol::Question
+                            | Symbol::QuestionQuestion
+                    )
+                )
+            {
+                return self.fail(
+                    "E-PARSE-ANON-BOUND-PARENS",
+                    "parenthesize a multi-bound anonymous trait before a postfix modifier, e.g. `(#A + B)^`",
+                );
+            }
             if self.eat(Symbol::Caret) {
                 let sigil_end = self.last.end;
                 if self.peek().kind == TokenKind::Symbol(Symbol::Amp)
@@ -273,7 +290,33 @@ impl Parser<'_> {
             })?
         } else if self.eat_word("dyn") {
             let path = self.qualified_kind(QuoteNameNamespace::Type)?;
-            let args = self.nominal_type_args(&path)?;
+            let name_end = self.last.end;
+            let args = if let Some(TypeKind::Callable {
+                mode,
+                params,
+                result,
+            }) = self.parse_callable_if_fn(&path, name_end)?
+            {
+                let mode_name = match mode {
+                    CallableMode::Shared => "Fn^",
+                    CallableMode::Exclusive => "Fn~",
+                    CallableMode::Once => "Fn",
+                };
+                let tuple = TypeRef {
+                    kind: TypeKind::Tuple(params),
+                    span: self.span_from(start),
+                };
+                return Ok(TypeRef {
+                    kind: TypeKind::Dyn {
+                        path: vec![mode_name.to_owned()],
+                        args: vec![GenericArg::Type(tuple), GenericArg::Type(*result)],
+                        bindings: Vec::new(),
+                    },
+                    span: self.span_from(start),
+                });
+            } else {
+                self.nominal_type_args(&path)?
+            };
             TypeKind::Dyn {
                 path,
                 args,
@@ -295,7 +338,7 @@ impl Parser<'_> {
             let ty = Box::new(self.ty()?);
             TypeKind::ForScope { scope, ty }
         } else if self.eat(Symbol::Hash) {
-            let kind = if self.splice_ahead() {
+            if self.splice_ahead() {
                 self.bump();
                 self.expect(Symbol::LParen)?;
                 let value = self.scoped(true, |p| {
@@ -303,6 +346,7 @@ impl Parser<'_> {
                     p.expect(Symbol::RParen)?;
                     Ok(value)
                 })?;
+                self.type_meta_candidate = true;
                 TypeKind::MetaSplice(Box::new(value))
             } else if self.eat(Symbol::LParen) {
                 let value = self.scoped(true, |p| {
@@ -310,19 +354,157 @@ impl Parser<'_> {
                     p.expect(Symbol::RParen)?;
                     Ok(value)
                 })?;
+                self.type_meta_candidate = true;
                 TypeKind::MetaEval(Box::new(value))
             } else if self.at(Symbol::LBrace) {
+                self.type_meta_candidate = true;
                 TypeKind::MetaBlock(self.block(false)?)
+            } else if self.peek().kind == TokenKind::Identifier || self.at(Symbol::Question) {
+                let bounds = self.anonymous_bounds()?;
+                TypeKind::AnonymousBound(bounds)
             } else {
                 return self.fail(
                     "E-PARSE-HASH-DISPATCH",
-                    "type `#` must be immediately followed by `(` or `{`",
+                    "type `#` must be followed by a trait bound (`#Trait`), `(`, or `{`",
                 );
-            };
-            self.type_meta_candidate = true;
-            kind
+            }
         } else {
             let path = self.qualified_kind(QuoteNameNamespace::Type)?;
+            let name_end = self.last.end;
+            if let Some(callable_kind) = self.parse_callable_if_fn(&path, name_end)? {
+                callable_kind
+            } else {
+                let args = self.nominal_type_args(&path)?;
+                TypeKind::Named { path, args }
+            }
+        };
+        Ok(TypeRef {
+            kind,
+            span: self.span_from(start),
+        })
+    }
+
+    /// Parses unified callable protocol `Fn^(A) -> R`, `Fn~(A) -> R`, or `Fn(A) -> R`
+    /// (and rejects retired `FnMut` / `FnOnce` outside `legacy_09_compat` mode).
+    fn parse_callable_if_fn(&mut self, path: &[String], name_end: usize) -> P<Option<TypeKind>> {
+        if path.len() != 1 {
+            return Ok(None);
+        }
+        match path[0].as_str() {
+            "FnMut" | "FnOnce" => {
+                if !self.legacy_09_compat {
+                    return self.fail(
+                        "E-PARSE-LEGACY-CALLABLE",
+                        "`FnMut` and `FnOnce` have been replaced by `Fn^` (shared), `Fn~` (exclusive), and `Fn` (once) (run `zil fix` to migrate)",
+                    );
+                }
+                if self.at(Symbol::Lt) {
+                    return self.fail(
+                        "E-PARSE-CALLABLE-SYNTAX",
+                        "use `Fn^(A) -> R`, `Fn~(A) -> R`, or `Fn(A) -> R`; `Args` tuples are internal",
+                    );
+                }
+                let mode = if path[0] == "FnMut" {
+                    CallableMode::Exclusive
+                } else {
+                    CallableMode::Once
+                };
+                let (params, result) = self.parse_callable_sig()?;
+                Ok(Some(TypeKind::Callable {
+                    mode,
+                    params,
+                    result,
+                }))
+            }
+            "Fn" => {
+                if self.at(Symbol::Lt) {
+                    return self.fail(
+                        "E-PARSE-CALLABLE-SYNTAX",
+                        "use `Fn^(A) -> R`, `Fn~(A) -> R`, or `Fn(A) -> R`; `Args` tuples are internal",
+                    );
+                }
+                let tok = self.peek();
+                let adjacent_sigil = tok.span.start == name_end;
+                let mode = if adjacent_sigil && tok.kind == TokenKind::Symbol(Symbol::Caret) {
+                    self.bump();
+                    CallableMode::Shared
+                } else if adjacent_sigil && tok.kind == TokenKind::Symbol(Symbol::Tilde) {
+                    self.bump();
+                    CallableMode::Exclusive
+                } else if self.at(Symbol::LParen) {
+                    if self.legacy_09_compat {
+                        CallableMode::Shared
+                    } else {
+                        CallableMode::Once
+                    }
+                } else {
+                    return self.fail(
+                        "E-PARSE-CALLABLE-SYNTAX",
+                        "use `Fn^(A) -> R`, `Fn~(A) -> R`, or `Fn(A) -> R`",
+                    );
+                };
+                let (params, result) = self.parse_callable_sig()?;
+                Ok(Some(TypeKind::Callable {
+                    mode,
+                    params,
+                    result,
+                }))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn parse_callable_sig(&mut self) -> P<(Vec<TypeRef>, Box<TypeRef>)> {
+        if !self.at(Symbol::LParen) {
+            return self.fail(
+                "E-PARSE-CALLABLE-SYNTAX",
+                "callable protocol requires parameter list and return type: `Fn^(A) -> R`, `Fn~(A) -> R`, or `Fn(A) -> R`",
+            );
+        }
+        self.bump();
+        let params = self.type_list(Symbol::RParen)?;
+        self.expect(Symbol::Arrow)?;
+        self.newlines();
+        let result = Box::new(self.ty()?);
+        Ok((params, result))
+    }
+
+    /// Parses one bound atom inside `#Trait` without consuming trailing postfix
+    /// borrow/scope/optional modifiers (`^`, `~`, `@`, `?`) so `#Trait^` attaches
+    /// `^` outside `#Trait`.
+    fn anonymous_bound_atom(&mut self) -> P<TypeRef> {
+        let start = self.peek().span;
+        if self.eat(Symbol::Question) {
+            let inner = self.anonymous_bound_atom()?;
+            return Ok(TypeRef {
+                kind: TypeKind::Relaxed(Box::new(inner)),
+                span: self.span_from(start),
+            });
+        }
+        if self.eat_word("for") {
+            self.expect(Symbol::Lt)?;
+            let scope = self.scoped(true, |p| {
+                if p.eat_word("life") {
+                    let hint = migration_hint(NodeForm::ForScope)
+                        .unwrap_or("use `for<@a>` instead of `for<life a>`");
+                    return p.fail("E-PARSE-LEGACY-LIFE", hint);
+                }
+                p.expect(Symbol::At)?;
+                let scope = p.ident_kind(QuoteNameNamespace::Label, QuoteNameRole::Binding)?;
+                p.close_angle()?;
+                Ok(scope)
+            })?;
+            let inner = Box::new(self.anonymous_bound_atom()?);
+            return Ok(TypeRef {
+                kind: TypeKind::ForScope { scope, ty: inner },
+                span: self.span_from(start),
+            });
+        }
+        let path = self.qualified_kind(QuoteNameNamespace::Type)?;
+        let name_end = self.last.end;
+        let kind = if let Some(callable_kind) = self.parse_callable_if_fn(&path, name_end)? {
+            callable_kind
+        } else {
             let args = self.nominal_type_args(&path)?;
             TypeKind::Named { path, args }
         };
@@ -331,39 +513,36 @@ impl Parser<'_> {
             span: self.span_from(start),
         })
     }
-    /// The public callable spelling has a parameter list. Its existing nominal
-    /// AST representation still carries Args as a tuple plus the result type.
-    fn nominal_type_args(&mut self, path: &[String]) -> P<Vec<GenericArg>> {
-        let callable = path.len() == 1 && matches!(path[0].as_str(), "Fn" | "FnMut" | "FnOnce");
-        if callable {
-            if self.at(Symbol::Lt) {
-                return self.fail(
-                    "E-PARSE-CALLABLE-SYNTAX",
-                    "use `Fn(A) -> R`, `FnMut(A) -> R` or `FnOnce(A) -> R`; Args tuples are internal",
-                );
-            }
-            let start = self.expect(Symbol::LParen)?.span;
-            let params = self.type_list(Symbol::RParen)?;
-            let tuple = TypeRef {
-                kind: TypeKind::Tuple(params),
-                span: self.span_from(start),
-            };
-            self.expect(Symbol::Arrow)?;
+
+    fn anonymous_bounds(&mut self) -> P<Vec<TypeRef>> {
+        let mut bounds = vec![self.anonymous_bound_atom()?];
+        while self.eat(Symbol::Plus) {
             self.newlines();
-            let result = self.ty()?;
-            Ok(vec![GenericArg::Type(tuple), GenericArg::Type(result)])
-        } else if self.at(Symbol::Lt) {
+            bounds.push(self.anonymous_bound_atom()?);
+        }
+        Ok(bounds)
+    }
+
+    fn nominal_type_args(&mut self, _path: &[String]) -> P<Vec<GenericArg>> {
+        if self.at(Symbol::Lt) {
             self.type_args()
         } else {
             Ok(Vec::new())
         }
     }
+
     pub(super) fn return_type(&mut self) -> P<TypeRef> {
         let start = self.peek().span;
         if self.eat_word("impl") {
+            if !self.legacy_09_compat {
+                return self.fail(
+                    "E-PARSE-LEGACY-IMPL-TYPE",
+                    "`-> impl Trait` has been replaced by `-> #Trait` (run `zil fix` to migrate)",
+                );
+            }
             let bounds = self.bounds()?;
             Ok(TypeRef {
-                kind: TypeKind::Impl(bounds),
+                kind: TypeKind::AnonymousBound(bounds),
                 span: self.span_from(start),
             })
         } else {

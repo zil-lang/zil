@@ -183,7 +183,7 @@ fn test_concurrent_pipe_reads() -> bool {
             i += 1;
         }
         loop {
-            match tasks.pop() {
+            tasks.pop() match {
                 Option.Some(t) => {
                     let v = t.wait();
                     if v < 0 {
@@ -303,7 +303,7 @@ fn test_explicit_cancel_quiescence() -> bool {
     cs: {
         let t = go@cs cancel_reader_task(rfd, cleaned^);
         task.sleep_ms(8u64);
-        match t.cancel() {
+        t.cancel() match {
             Option.None() => { cancelled_none = true; }
             Option.Some(_) => { cancelled_none = false; }
         }
@@ -578,7 +578,7 @@ fn main() -> i32 { return bad(0i64); }
             "synconly_held_across_async_io_wait_rejected",
             r#"
 fn bad(fd: i64) -> i32 {
-    match mutex_create(1i64) {
+    mutex_create(1i64) match {
         .ok(m) => {
             var g = mutex_lock(m^)
             let ev = async_io_wait(fd, 1)
@@ -626,7 +626,7 @@ fn main() -> i32 { return bad(0i64) }
         "pos_synconly_without_async_io_wait.zil",
         r#"
 fn good() -> i32 {
-    match mutex_create(1i64) {
+    mutex_create(1i64) match {
         .ok(m) => {
             var g = mutex_lock(m^)
             let v = mutex_value(g~).*

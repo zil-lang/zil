@@ -7,14 +7,14 @@ fn make_ok()->P!Failure{return P{owner:R{code:65},n:21}}
 fn make_err()->P!Failure{return Failure{owner:R{code:67},n:21}}
 fn work_ok()->i32{
     var value=make_ok();
-    match value{
+    value match {
         .ok(p~)=>{p.owner=R{code:66};return p.n},
         .err(_)=>{return 0}
     }
 }
 fn work_err()->i32{
     var value=make_err();
-    match value{
+    value match {
         .ok(_)=>{return 0},
         .err(p~)=>{p.owner=R{code:68};return p.n}
     }

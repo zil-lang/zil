@@ -7,8 +7,8 @@ fn check64(text:[u8]^,index:i32,mode:i32,seed:i32,range:bool)->i32 {
     var ok:i32=0
     unsafe{ok=probe_float_begin(mode,seed)}
     if ok!=1 {return 1}
-    match float.parse_f64(text) {
-        .err(error)=>{if !range {return 2};match error{float.Error.Range()=>{},_=>{return 3}}},
+    float.parse_f64(text) match {
+        .err(error)=>{if !range {return 2};error match {float.Error.Range()=>{},_=>{return 3}}},
         .ok(value)=>{if range {return 4};unsafe{ok=probe_float64(value,index)};if ok!=1 {return 5}}
     }
     unsafe{ok=probe_float_end()}
@@ -19,8 +19,8 @@ fn check32(text:[u8]^,index:i32,mode:i32,seed:i32,range:bool)->i32 {
     var ok:i32=0
     unsafe{ok=probe_float_begin(mode,seed)}
     if ok!=1 {return 1}
-    match float.parse_f32(text) {
-        .err(error)=>{if !range {return 2};match error{float.Error.Range()=>{},_=>{return 3}}},
+    float.parse_f32(text) match {
+        .err(error)=>{if !range {return 2};error match {float.Error.Range()=>{},_=>{return 3}}},
         .ok(value)=>{if range {return 4};unsafe{ok=probe_float32(value,index)};if ok!=1 {return 5}}
     }
     unsafe{ok=probe_float_end()}
@@ -59,8 +59,8 @@ fn main()->i32 {
             var ok:i32=0
             unsafe{ok=probe_float_begin(mode,seed)}
             if ok!=1 {return 81}
-            match float.format_f64(1.25) {.err(_)=>{return 82},.ok(text)=>{if text.len==0{return 83}}}
-            match float.format_f32(1.25f32) {.err(_)=>{return 84},.ok(text)=>{if text.len==0{return 85}}}
+            float.format_f64(1.25) match {.err(_)=>{return 82},.ok(text)=>{if text.len==0{return 83}}}
+            float.format_f32(1.25f32) match {.err(_)=>{return 84},.ok(text)=>{if text.len==0{return 85}}}
             unsafe{ok=probe_float_end()}
             if ok!=1 {return 86}
             seed+=1

@@ -26,19 +26,19 @@ fn searching()->i32!string.Error {
 fn failures()->i32!string.Error {
     var text=string.from_utf8("A🙂中\0🙂B",64)!
     let continuation=[159u8,153u8,130u8]
-    match string.find(text^,continuation[..]^) {
+    string.find(text^,continuation[..]^) match {
         .ok(_)=>{return 11},
         .err(_)=>{}
     }
-    match string.find_from(text^,"B",7) {
+    string.find_from(text^,"B",7) match {
         .ok(_)=>{return 12},
         .err(_)=>{}
     }
-    match string.find_from(text^,"B",-1) {
+    string.find_from(text^,"B",-1) match {
         .ok(_)=>{return 13},
         .err(_)=>{}
     }
-    match string.append(text~,"!",0) {
+    string.append(text~,"!",0) match {
         .ok(())=>{return 14},
         .err(_)=>{}
     }

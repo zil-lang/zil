@@ -445,10 +445,100 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 mode,
                 args,
             } => {
-                let place = self.place(closure);
                 let operands: Vec<Operand> = args.iter().map(|a| self.operand(a)).collect();
-                let target = self.new_block(span);
                 let cl_ty = self.closed(closure.ty);
+                let mut inner_ty = cl_ty;
+                let mut deref_count = 0usize;
+                let mut all_mut = true;
+                while let TyData::Ref {
+                    mutable, pointee, ..
+                } = *self.mono.types.data(inner_ty)
+                {
+                    deref_count += 1;
+                    all_mut &= mutable;
+                    inner_ty = self.mono.types.shallow(pointee);
+                }
+                if matches!(self.mono.types.data(inner_ty), TyData::FnPtr { .. }) {
+                    let target_fn = if deref_count == 0 {
+                        self.operand(closure)
+                    } else {
+                        let mut place = self.place(closure);
+                        for _ in 0..deref_count {
+                            place.projections.push(Projection::Deref);
+                        }
+                        Operand::Copy(place)
+                    };
+                    let target = self.new_block(span);
+                    self.terminate(
+                        Terminator::Call {
+                            callee: Callee::Indirect(target_fn),
+                            args: operands,
+                            dest,
+                            target,
+                            cancel: None,
+                        },
+                        span,
+                    );
+                    self.cur = target;
+                    return;
+                }
+                let mut place = self.place(closure);
+                for _ in 0..deref_count {
+                    place.projections.push(Projection::Deref);
+                }
+                let effective_mode = if deref_count > 0 {
+                    // Never emit `ClosureCallMode::Once` through a reference; clamp to
+                    // `Shared` or `Mut` matching the underlying closure capability and borrow mutability.
+                    let inner_kind = match self.mono.types.data(inner_ty) {
+                        TyData::Closure { kind, .. } | TyData::ImplCallable { kind, .. } => {
+                            Some(*kind)
+                        }
+                        TyData::Unit
+                        | TyData::Bool
+                        | TyData::Never
+                        | TyData::Int(_)
+                        | TyData::Float(_)
+                        | TyData::Adt { .. }
+                        | TyData::Tuple(_)
+                        | TyData::Union(_)
+                        | TyData::Array { .. }
+                        | TyData::Slice(_)
+                        | TyData::Ref { .. }
+                        | TyData::ScopePtr { .. }
+                        | TyData::RawPtr { .. }
+                        | TyData::Opaque(_)
+                        | TyData::ErrorUnion { .. }
+                        | TyData::FnPtr { .. }
+                        | TyData::OpaqueReturn { .. }
+                        | TyData::Dyn { .. }
+                        | TyData::BoxDyn { .. }
+                        | TyData::Param(_)
+                        | TyData::SelfParam
+                        | TyData::Assoc { .. }
+                        | TyData::ArrayConst { .. }
+                        | TyData::ConstParam(_)
+                        | TyData::ConstU32(_)
+                        | TyData::Type
+                        | TyData::Var(_)
+                        | TyData::Error => None,
+                    };
+                    if !all_mut || inner_kind == Some(zil_ir::body::ClosureKind::Fn) {
+                        zil_ir::body::ClosureCallMode::Shared
+                    } else {
+                        match *mode {
+                            zil_ir::body::ClosureCallMode::Shared => {
+                                zil_ir::body::ClosureCallMode::Shared
+                            }
+                            zil_ir::body::ClosureCallMode::Mut
+                            | zil_ir::body::ClosureCallMode::Once => {
+                                zil_ir::body::ClosureCallMode::Mut
+                            }
+                        }
+                    }
+                } else {
+                    *mode
+                };
+                let target = self.new_block(span);
                 let closure_suspends = resolve_closure_for_suspend(self.mono.types, cl_ty)
                     .is_some_and(|(o, i)| {
                         self.mono
@@ -467,7 +557,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     Terminator::Call {
                         callee: Callee::Closure {
                             closure: place,
-                            mode: *mode,
+                            mode: effective_mode,
                         },
                         args: operands,
                         dest,
@@ -1441,6 +1531,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | TyData::Union(_)
             | TyData::Closure { .. }
             | TyData::ImplCallable { .. }
+            | TyData::OpaqueReturn { .. }
             | TyData::Dyn { .. }
             | TyData::BoxDyn { .. }
             | TyData::Param(_)
@@ -1513,6 +1604,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             body: body_expr,
             closures: Vec::new(),
             opaque_return: None,
+            opaque_return_ty: None,
         };
         let mut b = Builder::new(
             &mut ct_mono,

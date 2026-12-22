@@ -271,5 +271,24 @@ pub fn parse_with_attribute_context(
     }
 }
 
+pub(crate) fn parse_for_09_migrate(source: &SourceUnit, limits: &Limits) -> ParseResult {
+    let lexed = lexer::lex_with_limits(source, limits);
+    let (module, mut diagnostics, parser_nodes, type_meta_candidate) =
+        parser::module_for_09_migrate(source, &lexed.tokens, limits);
+    let mut all = lexed.diagnostics;
+    all.append(&mut diagnostics);
+    ParseResult {
+        module,
+        tokens: lexed.tokens,
+        diagnostics: all,
+        deferred_attributes: Vec::new(),
+        cfg_removed: Vec::new(),
+        usage: ParseUsage {
+            nodes_required: parser_nodes,
+        },
+        type_meta_candidate,
+    }
+}
+
 #[cfg(test)]
 mod generated_tests;

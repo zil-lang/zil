@@ -8,7 +8,7 @@ fn assemble(first:R,n:i32)->P{return P{first:first,second:R{code:68},n:n}}
 fn reset(target:P~)->i32!F{target.*=assemble(R{code:67},fail()!);return 0}
 fn work()->i32{
     var packet=P{first:R{code:65},second:R{code:66},n:0};
-    match reset(packet~){.ok(_)=>{},.err(_)=>{}}
+    reset(packet~) match {.ok(_)=>{},.err(_)=>{}}
     return packet.first.code-23;
 }
 fn main()->i32{let n=work();unsafe{putchar(48+n/10);putchar(48+n%10);putchar(10)}return 0}

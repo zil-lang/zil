@@ -6,14 +6,14 @@ enum E{Data((P,i32),i32),Other((P,i32),i32),None}
 fn touch(value:E~){}
 fn inspect(value:E~)->i32{
   touch(value);
-  match value.*{
+  value.* match {
     E.Data((p^,n~),m~)=>{n.*+=p.n;m.*+=n.*;return m.*},
     E.Other(_,_)=>{return 0},
     E.None()=>{return 0}
   }
 }
 fn peek(value:E^)->i32{
-  match value.*{
+  value.* match {
     E.Data((p^,n),m)=>{return p.n+n+m},
     E.Other(_,_)=>{return 0},
     E.None()=>{return 0}

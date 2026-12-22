@@ -82,8 +82,10 @@ pub struct ThirFn {
     pub params: Vec<LocalId>,
     pub body: Expr,
     pub closures: Vec<ThirClosure>,
-    /// If this function returns `impl Fn/FnMut/FnOnce`, the concrete closure it returns.
+    /// If this function returns `#Fn^/#Fn~/#Fn`, the concrete closure it returns.
     pub opaque_return: Option<ClosureRef>,
+    /// If this function returns a non-callable `#Trait`, the concrete type it returns.
+    pub opaque_return_ty: Option<Ty>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

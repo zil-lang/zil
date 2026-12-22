@@ -1,14 +1,14 @@
 import model
 
-pub fn make(code: i32) -> impl FnMut() -> i32 {
+pub fn make(code: i32) -> #Fn~() -> i32 {
     let tag = model.ticket(code)
     var count = code
     return move () -> i32 => { count += 1; return count + tag.code - code }
 }
 
-pub fn forward(code: i32) -> impl FnMut() -> i32 { return make(code) }
+pub fn forward(code: i32) -> #Fn~() -> i32 { return make(code) }
 
-pub fn wrap(code: i32) -> impl FnMut() -> i32 {
+pub fn wrap(code: i32) -> #Fn~() -> i32 {
     var inner = forward(code)
     return move () -> i32 => inner()
 }

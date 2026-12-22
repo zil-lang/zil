@@ -5,6 +5,12 @@ on:
     branches: [main]
     paths:
       - 'crates/zil-base/**'
+      - 'crates/zil-syntax/**'
+      - 'crates/zil-typeck/**'
+      - 'crates/zil-ir/**'
+      - 'crates/zil-semantics/**'
+      - 'crates/zil-solve/**'
+      - 'crates/zil-check/**'
       - 'crates/zil-backend-llvm/**'
       - 'crates/zil-driver/**'
       - 'crates/zil-cli/**'
@@ -20,6 +26,12 @@ on:
     branches: [main]
     paths:
       - 'crates/zil-base/**'
+      - 'crates/zil-syntax/**'
+      - 'crates/zil-typeck/**'
+      - 'crates/zil-ir/**'
+      - 'crates/zil-semantics/**'
+      - 'crates/zil-solve/**'
+      - 'crates/zil-check/**'
       - 'crates/zil-backend-llvm/**'
       - 'crates/zil-driver/**'
       - 'crates/zil-cli/**'
@@ -134,7 +146,8 @@ jobs:
           cargo test --locked -p zil-driver --features llvm-api --test everyday_apps_core_native
           cargo test --locked -p zil-driver --features llvm-api --test everyday_apps_systems_native
           cargo test --locked -p zil-driver --features llvm-api --test everyday_app_async_scheduler_native
-          cargo test --locked -p zil-cli --test backend_default --test single_pipeline_cli
+          cargo test --locked -p zil-driver --features llvm-api --test postfix_match_closures_and_anon_traits_native
+          cargo test --locked -p zil-cli --test backend_default --test single_pipeline_cli --test fix_command
       - name: End-to-end native zil.exe check/build/run/lock/test smoke (LLVM-API default + Clang reference)
         shell: pwsh
         run: |

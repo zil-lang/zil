@@ -50,7 +50,7 @@ pub fn mark_job_cancelled(j: JobHandle~) {
 }
 
 pub fn job_is_active(j: JobHandle^) -> bool {
-    match j.state {
+    j.state match {
         JobPhase.Running() => { return true },
         JobPhase.Queued() => { return false },
         JobPhase.Completed() => { return false },
@@ -108,7 +108,7 @@ fn push_byte_bool(dst: Vec<u8>~, b: u8) -> bool {
         if cur >= 16 { next = cur * 2 }
         if !dst.reserve(next) { return false }
     }
-    match dst.try_push(b) {
+    dst.try_push(b) match {
         .ok(()) => { return true },
         .err(_) => { return false }
     }
@@ -170,10 +170,10 @@ pub fn build_default_sinks() -> Vec<Box<dyn EventSink>>!SchedulerError {
     if !sinks.reserve(2) {
         return SchedulerError.Allocation
     }
-    match box_new::<dyn EventSink>(CounterSink { completed: 0, cancelled: 0, checksum: 0 }) {
+    box_new::<dyn EventSink>(CounterSink { completed: 0, cancelled: 0, checksum: 0 }) match {
         .err(_) => { return SchedulerError.Allocation },
         .ok(counter) => {
-            match sinks.try_push(counter) {
+            sinks.try_push(counter) match {
                 .err(_) => { return SchedulerError.Allocation },
                 .ok(()) => {}
             }
@@ -183,10 +183,10 @@ pub fn build_default_sinks() -> Vec<Box<dyn EventSink>>!SchedulerError {
     if !buf.reserve(128) {
         return SchedulerError.Allocation
     }
-    match box_new::<dyn EventSink>(AuditLogSink { log: buf, events: 0 }) {
+    box_new::<dyn EventSink>(AuditLogSink { log: buf, events: 0 }) match {
         .err(_) => { return SchedulerError.Allocation },
         .ok(audit) => {
-            match sinks.try_push(audit) {
+            sinks.try_push(audit) match {
                 .err(_) => { return SchedulerError.Allocation },
                 .ok(()) => {}
             }
@@ -249,14 +249,14 @@ pub fn parse_manifest_line(line: [u8]^, default_id: i32) -> Option<JobSpec>!Sche
         while i < trimmed.len() && trimmed[i] != 32u8 && trimmed[i] != 9u8 {
             i += 1
         }
-        match int.parse_i32(trimmed[start..i]) {
+        int.parse_i32(trimmed[start..i]) match {
             .err(_) => { return SchedulerError.InvalidManifest },
             .ok(val) => {
                 let next = fields.len() + 1
                 if !fields.reserve(next) {
                     return SchedulerError.Allocation
                 }
-                match fields.try_push(val) {
+                fields.try_push(val) match {
                     .err(_) => { return SchedulerError.Allocation },
                     .ok(()) => {}
                 }

@@ -211,29 +211,29 @@ fn cli_separate_process_cross_package_semantic_cache_hit_edit_and_restore() {
     .unwrap();
 
     let dep_v1 = r#"
-fn priv_run<F: FnMut(i64) -> i64>(_cb: F~, x: i64) -> i64 {
+fn priv_run<F: Fn~(i64) -> i64>(_cb: F~, x: i64) -> i64 {
     return x + 1
 }
 
-pub fn run<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+pub fn run<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
     return priv_run(cb, x)
 }
 "#;
     let dep_v1_arith = r#"
-fn priv_run<F: FnMut(i64) -> i64>(_cb: F~, x: i64) -> i64 {
+fn priv_run<F: Fn~(i64) -> i64>(_cb: F~, x: i64) -> i64 {
     return x + 2
 }
 
-pub fn run<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+pub fn run<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
     return priv_run(cb, x)
 }
 "#;
     let dep_v2_susp = r#"
-fn priv_run<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+fn priv_run<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
     return cb(x)
 }
 
-pub fn run<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+pub fn run<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
     return priv_run(cb, x)
 }
 "#;

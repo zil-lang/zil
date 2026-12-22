@@ -16,49 +16,49 @@ enum CliError {
 }
 
 fn require_arg(index: i64) -> Vec<u8>!CliError {
-    match env.arg(index) {
+    env.arg(index) match {
         Option.Some(v) => { return v },
         Option.None() => { return CliError.BadArgs }
     }
 }
 
 fn read_input_bytes(path: [u8]^) -> Vec<u8>!parser.CsvError {
-    match fs.read_to_bytes(path) {
+    fs.read_to_bytes(path) match {
         .ok(b) => { return b },
         .err(_) => { return parser.CsvError.Io }
     }
 }
 
 fn write_output_bytes(path: [u8]^, data: [u8]^) -> void!parser.CsvError {
-    match fs.write_bytes(path, data) {
+    fs.write_bytes(path, data) match {
         .ok(_) => { return () },
         .err(_) => { return parser.CsvError.Io }
     }
 }
 
 fn out_print(s: [u8]^) -> void!parser.CsvError {
-    match io.print(s) {
+    io.print(s) match {
         .ok(_) => { return () },
         .err(_) => { return parser.CsvError.Io }
     }
 }
 
 fn out_print_i64(n: i64) -> void!parser.CsvError {
-    match io.print_i64(n) {
+    io.print_i64(n) match {
         .ok(_) => { return () },
         .err(_) => { return parser.CsvError.Io }
     }
 }
 
 fn out_println_i64(n: i64) -> void!parser.CsvError {
-    match io.println_i64(n) {
+    io.println_i64(n) match {
         .ok(_) => { return () },
         .err(_) => { return parser.CsvError.Io }
     }
 }
 
 fn decode_utf8(raw: [u8]^, byte_limit: i64) -> string.String!parser.CsvError {
-    match string.from_utf8(raw, byte_limit) {
+    string.from_utf8(raw, byte_limit) match {
         .ok(s) => { return s },
         .err(_) => { return parser.CsvError.InvalidUtf8 }
     }
@@ -140,7 +140,7 @@ fn run_cli() -> void!CliError {
             return CliError.BadArgs
         }
         let out_arg = require_arg(3)!
-        match run_normalize(in_path, out_arg.as_slice(), byte_limit) {
+        run_normalize(in_path, out_arg.as_slice(), byte_limit) match {
             .ok(_) => { return () },
             .err(e) => { return CliError.Csv(e) }
         }
@@ -151,7 +151,7 @@ fn run_cli() -> void!CliError {
             return CliError.BadArgs
         }
         let col_arg = require_arg(3)!
-        match run_agg(in_path, col_arg.as_slice(), byte_limit) {
+        run_agg(in_path, col_arg.as_slice(), byte_limit) match {
             .ok(_) => { return () },
             .err(e) => { return CliError.Csv(e) }
         }
@@ -166,7 +166,7 @@ fn run_cli() -> void!CliError {
         let agg_col_arg = require_arg(5)!
         if argc == 7 {
             let out_arg = require_arg(6)!
-            match run_filter_agg(
+            run_filter_agg(
                 in_path,
                 filter_col_arg.as_slice(),
                 filter_val_arg.as_slice(),
@@ -174,12 +174,12 @@ fn run_cli() -> void!CliError {
                 true,
                 out_arg.as_slice(),
                 byte_limit,
-            ) {
+            ) match {
                 .ok(_) => { return () },
                 .err(e) => { return CliError.Csv(e) }
             }
         }
-        match run_filter_agg(
+        run_filter_agg(
             in_path,
             filter_col_arg.as_slice(),
             filter_val_arg.as_slice(),
@@ -187,7 +187,7 @@ fn run_cli() -> void!CliError {
             false,
             "",
             byte_limit,
-        ) {
+        ) match {
             .ok(_) => { return () },
             .err(e) => { return CliError.Csv(e) }
         }
@@ -197,16 +197,16 @@ fn run_cli() -> void!CliError {
 }
 
 fn main() -> i32 {
-    match run_cli() {
+    run_cli() match {
         .ok(_) => { return 0 },
         .err(err) => {
-            match err {
+            err match {
                 CliError.BadArgs() => {
                     let _ = io.eprintln("usage: csv-processor <normalize|agg|filter-agg> ...")
                     return 2
                 },
                 CliError.Csv(e) => {
-                    match e {
+                    e match {
                         parser.CsvError.EmptyInput() => { let _ = io.eprintln("error: empty CSV input") },
                         parser.CsvError.UnterminatedQuote() => { let _ = io.eprintln("error: unterminated quoted CSV field") },
                         parser.CsvError.InvalidQuoteEscape() => { let _ = io.eprintln("error: invalid CSV quoting") },

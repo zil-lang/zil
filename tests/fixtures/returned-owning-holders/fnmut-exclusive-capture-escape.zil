@@ -1,6 +1,6 @@
 struct Holder<@a>{pointer:i32~a}
 fn hold<@a>(pointer:i32~a)->Holder<@a>{return Holder::<@a>{pointer:pointer}}
-fn make<@a>(holder:Holder<@a>~,other:i32~a)->impl FnMut()->i32{
+fn make<@a>(holder:Holder<@a>~,other:i32~a)->#Fn~()->i32{
  return move()=>{holder.pointer=other;return 0}
 }
 fn main()->i32{

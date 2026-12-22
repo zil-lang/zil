@@ -49,28 +49,28 @@ fn bytes_less(a: [u8]^, b: [u8]^) -> bool {
 }
 
 fn out_print(s: [u8]^) -> void!AppError {
-    match io.print(s) {
+    io.print(s) match {
         .ok(_) => { return () },
         .err(_) => { return AppError.Io }
     }
 }
 
 fn out_print_i64(n: i64) -> void!AppError {
-    match io.print_i64(n) {
+    io.print_i64(n) match {
         .ok(_) => { return () },
         .err(_) => { return AppError.Io }
     }
 }
 
 fn out_println_i64(n: i64) -> void!AppError {
-    match io.println_i64(n) {
+    io.println_i64(n) match {
         .ok(_) => { return () },
         .err(_) => { return AppError.Io }
     }
 }
 
 fn require_arg(index: i64) -> Vec<u8>!AppError {
-    match env.arg(index) {
+    env.arg(index) match {
         Option.Some(v) => { return v },
         Option.None() => { return AppError.BadArgs }
     }
@@ -100,15 +100,15 @@ fn sort_names(input: Vec<Vec<u8>>) -> Vec<Vec<u8>>!AppError {
         var rest: Vec<Vec<u8>> = Vec.new()
         var pops = remaining - 1 - best
         while pops > 0 {
-            match names.pop() {
+            names.pop() match {
                 Option.Some(v) => { rest.push(v) },
                 Option.None() => { return AppError.Allocation }
             }
             pops -= 1
         }
-        match names.pop() {
+        names.pop() match {
             Option.Some(chosen) => {
-                match sorted.try_push(chosen) {
+                sorted.try_push(chosen) match {
                     .ok(_) => {},
                     .err(_) => { return AppError.Allocation }
                 }
@@ -116,7 +116,7 @@ fn sort_names(input: Vec<Vec<u8>>) -> Vec<Vec<u8>>!AppError {
             Option.None() => { return AppError.Allocation }
         }
         while rest.len() > 0 {
-            match rest.pop() {
+            rest.pop() match {
                 Option.Some(v) => { names.push(v) },
                 Option.None() => { return AppError.Allocation }
             }
@@ -126,35 +126,35 @@ fn sort_names(input: Vec<Vec<u8>>) -> Vec<Vec<u8>>!AppError {
 }
 
 fn read_file_bytes(full_path: [u8]^) -> Vec<u8>!AppError {
-    match fs.read_to_bytes(full_path) {
+    fs.read_to_bytes(full_path) match {
         .ok(b) => { return b },
         .err(_) => { return AppError.Io }
     }
 }
 
 fn read_dir_entries(full_path: [u8]^) -> Vec<Vec<u8>>!AppError {
-    match fs.read_dir(full_path) {
+    fs.read_dir(full_path) match {
         .ok(items) => { return items },
         .err(_) => { return AppError.Io }
     }
 }
 
 fn join_paths(base: [u8]^, child: [u8]^) -> Vec<u8>!AppError {
-    match path.join(base, child) {
+    path.join(base, child) match {
         .ok(p) => { return p },
         .err(_) => { return AppError.Allocation }
     }
 }
 
 fn decode_utf8(raw: [u8]^, byte_limit: i64) -> string.String!AppError {
-    match string.from_utf8(raw, byte_limit) {
+    string.from_utf8(raw, byte_limit) match {
         .ok(s) => { return s },
         .err(_) => { return AppError.InvalidUtf8 }
     }
 }
 
 fn compute_stats(content: string.String^, byte_limit: i64) -> stats.FileStats!AppError {
-    match stats.count_text(content, byte_limit) {
+    stats.count_text(content, byte_limit) match {
         .ok(s) => { return s },
         .err(_) => { return AppError.InvalidUtf8 }
     }
@@ -166,10 +166,10 @@ fn run_search(
     query: [u8]^,
     byte_limit: i64,
 ) -> i64!AppError {
-    match search.search_content(display_path, content, query, byte_limit) {
+    search.search_content(display_path, content, query, byte_limit) match {
         .ok(n) => { return n },
         .err(e) => {
-            match e {
+            e match {
                 search.SearchError.InvalidQuery() => { return AppError.EmptyQuery },
                 search.SearchError.InvalidUtf8() => { return AppError.InvalidUtf8 },
                 search.SearchError.Capacity() => { return AppError.Allocation },
@@ -346,10 +346,10 @@ fn run_cli() -> void!AppError {
 }
 
 fn main() -> i32 {
-    match run_cli() {
+    run_cli() match {
         .ok(_) => { return 0 },
         .err(e) => {
-            match e {
+            e match {
                 AppError.BadArgs() => {
                     let _ = io.eprintln("usage: text-stats-and-file-search <stats|search|summary> <path> [query]")
                     return 2

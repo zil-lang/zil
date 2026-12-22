@@ -6,7 +6,7 @@ fn incoming(input:R)->R{
     var value=E.Left(R{code:65},1);
     let target=value~;
     target.*=E.Right(42,input);
-    match value{
+    value match {
         E.Left(r,n)=>{return r;},
         E.Right(n,r)=>{return r;},
         E.Empty()=>{return R{code:90};}

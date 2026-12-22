@@ -9,7 +9,7 @@ fn main() -> i32 {
     outer.push(first)
     outer.push(Ticket { code: 66 })
     if !outer.reserve(4) { return 2 }
-    match outer.pop() {
+    outer.pop() match {
         Option.Some(moved) => { let item = moved }
         Option.None() => { return 3 }
     }

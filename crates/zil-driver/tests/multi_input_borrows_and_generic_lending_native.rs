@@ -335,19 +335,19 @@ fn main() -> i32 {
     let neg: i32 = -5
     let pos: i32 = 17
     var score: i32 = 0
-    match find_positive(neg^, pos^) {
+    find_positive(neg^, pos^) match {
         Option.Some(v) => { score += v.* },
         Option.None() => { return 1 },
     }
-    match lookup_pair("abc", "defg", 2) {
+    lookup_pair("abc", "defg", 2) match {
         Lookup.Hit(s) => { score += i32(s.len()) },
         Lookup.Miss() => { return 2 },
     }
-    match pick_nonempty("", "hello") {
+    pick_nonempty("", "hello") match {
         .ok(s) => { score += i32(s.len()) },
         .err(_) => { return 3 },
     }
-    match pick_nonempty("", "") {
+    pick_nonempty("", "") match {
         .ok(_) => { return 4 },
         .err(_) => { score += 10 },
     }
@@ -374,7 +374,7 @@ fn main() -> i32 {
     var b: i32 = 10
     let found = find_positive(a^, b^)
     b = 99
-    match found {
+    found match {
         Option.Some(v) => { return v.* },
         Option.None() => { return 0 },
     }

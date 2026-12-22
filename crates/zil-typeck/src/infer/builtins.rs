@@ -191,6 +191,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | TyData::FnPtr { .. }
             | TyData::Closure { .. }
             | TyData::ImplCallable { .. }
+            | TyData::OpaqueReturn { .. }
             | TyData::Dyn { .. }
             | TyData::BoxDyn { .. }
             | TyData::Param(_)
@@ -521,49 +522,23 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             let init_expr = self.infer(&init_arg.value);
             let body_expr = self.infer(&body_arg.value);
             let body_ty = self.types.shallow(body_expr.ty);
-            let callable = if let TyData::Closure {
-                kind,
-                params,
-                result,
-                ..
-            }
-            | TyData::ImplCallable {
-                kind,
-                params,
-                result,
-                ..
-            } = self.types.data(body_ty).clone()
-            {
-                Some((
-                    Some(match kind {
-                        ClosureKind::Fn => ClosureCallMode::Shared,
-                        ClosureKind::FnMut => ClosureCallMode::Mut,
-                        ClosureKind::FnOnce => ClosureCallMode::Once,
-                    }),
-                    params,
-                    result,
-                ))
-            } else if let TyData::Param(idx) = self.types.data(body_ty) {
-                self.decl
-                    .generics
-                    .get(*idx as usize)
-                    .and_then(|g| g.callable.clone())
-                    .map(|(kind, params, result)| {
-                        (
-                            Some(match kind {
+            let callable = self
+                .callable_view(body_ty)
+                .map(|(kind, params, result, src)| {
+                    let mode = if src == CallableSource::FnPtr {
+                        None
+                    } else {
+                        Some((
+                            match kind {
                                 ClosureKind::Fn => ClosureCallMode::Shared,
                                 ClosureKind::FnMut => ClosureCallMode::Mut,
                                 ClosureKind::FnOnce => ClosureCallMode::Once,
-                            }),
-                            params,
-                            result,
-                        )
-                    })
-            } else if let TyData::FnPtr { params, result } = self.types.data(body_ty).clone() {
-                Some((None, params, result))
-            } else {
-                None
-            };
+                            },
+                            src,
+                        ))
+                    };
+                    (mode, params, result)
+                });
             let Some((call_mode, params, ret_ty)) = callable else {
                 self.error(
                     diag::TYPE_MISMATCH,
@@ -649,8 +624,11 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 span,
             };
             let call_expr = match call_mode {
-                Some(mode) => {
-                    if mode == ClosureCallMode::Mut && is_place(&body_expr.kind) {
+                Some((mode, src)) => {
+                    if mode == ClosureCallMode::Mut
+                        && src == CallableSource::Direct
+                        && is_place(&body_expr.kind)
+                    {
                         self.check_mutable_place(&body_expr, "called as a mutable closure");
                     }
                     Expr {
@@ -757,49 +735,23 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 pointee: elem,
             });
             let body_ty = self.types.shallow(body_expr.ty);
-            let callable = if let TyData::Closure {
-                kind,
-                params,
-                result,
-                ..
-            }
-            | TyData::ImplCallable {
-                kind,
-                params,
-                result,
-                ..
-            } = self.types.data(body_ty).clone()
-            {
-                Some((
-                    Some(match kind {
-                        ClosureKind::Fn => ClosureCallMode::Shared,
-                        ClosureKind::FnMut => ClosureCallMode::Mut,
-                        ClosureKind::FnOnce => ClosureCallMode::Once,
-                    }),
-                    params,
-                    result,
-                ))
-            } else if let TyData::Param(idx) = self.types.data(body_ty) {
-                self.decl
-                    .generics
-                    .get(*idx as usize)
-                    .and_then(|g| g.callable.clone())
-                    .map(|(kind, params, result)| {
-                        (
-                            Some(match kind {
+            let callable = self
+                .callable_view(body_ty)
+                .map(|(kind, params, result, src)| {
+                    let mode = if src == CallableSource::FnPtr {
+                        None
+                    } else {
+                        Some((
+                            match kind {
                                 ClosureKind::Fn => ClosureCallMode::Shared,
                                 ClosureKind::FnMut => ClosureCallMode::Mut,
                                 ClosureKind::FnOnce => ClosureCallMode::Once,
-                            }),
-                            params,
-                            result,
-                        )
-                    })
-            } else if let TyData::FnPtr { params, result } = self.types.data(body_ty).clone() {
-                Some((None, params, result))
-            } else {
-                None
-            };
+                            },
+                            src,
+                        ))
+                    };
+                    (mode, params, result)
+                });
             let Some((call_mode, params, ret_ty)) = callable else {
                 self.error(
                     diag::TYPE_MISMATCH,
@@ -828,8 +780,11 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 span,
             };
             let call_expr = match call_mode {
-                Some(mode) => {
-                    if mode == ClosureCallMode::Mut && is_place(&body_expr.kind) {
+                Some((mode, src)) => {
+                    if mode == ClosureCallMode::Mut
+                        && src == CallableSource::Direct
+                        && is_place(&body_expr.kind)
+                    {
                         self.check_mutable_place(&body_expr, "called as a mutable closure");
                     }
                     Expr {
@@ -1240,6 +1195,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     | TyData::FnPtr { .. }
                     | TyData::Closure { .. }
                     | TyData::ImplCallable { .. }
+                    | TyData::OpaqueReturn { .. }
                     | TyData::Dyn { .. }
                     | TyData::BoxDyn { .. }
                     | TyData::Param(_)
@@ -1254,7 +1210,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         self.error(
                             diag::TYPE_MISMATCH,
                             f_arg.span,
-                            "`blocking` expects a zero-argument callable `FnOnce() -> T`",
+                            "`blocking` expects a zero-argument callable `Fn() -> T`",
                         );
                         return Some(self.err_expr(span));
                     }
@@ -1727,13 +1683,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     let f_ty = self.types.shallow(pointee);
                     let mut f_ok = false;
                     let mut f_is_once = false;
-                    if let TyData::Closure {
-                        kind,
-                        params,
-                        result,
-                        ..
-                    } = self.types.data(f_ty).clone()
-                    {
+                    if let Some((kind, params, result, _)) = self.callable_view(f_ty) {
                         if kind == ClosureKind::FnOnce {
                             f_is_once = true;
                         } else if params.len() == 1 {
@@ -1741,47 +1691,12 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             self.unify(result, i32_ty, f_arg.span);
                             f_ok = true;
                         }
-                    } else if let TyData::ImplCallable {
-                        kind,
-                        params,
-                        result,
-                        ..
-                    } = self.types.data(f_ty).clone()
-                    {
-                        if kind == ClosureKind::FnOnce {
-                            f_is_once = true;
-                        } else if params.len() == 1 {
-                            self.unify(params[0], i32_ty, f_arg.span);
-                            self.unify(result, i32_ty, f_arg.span);
-                            f_ok = true;
-                        }
-                    } else if let TyData::Param(idx) = self.types.data(f_ty) {
-                        if let Some((kind, params, result)) = self
-                            .decl
-                            .generics
-                            .get(*idx as usize)
-                            .and_then(|g| g.callable.clone())
-                        {
-                            if kind == ClosureKind::FnOnce {
-                                f_is_once = true;
-                            } else if params.len() == 1 {
-                                self.unify(params[0], i32_ty, f_arg.span);
-                                self.unify(result, i32_ty, f_arg.span);
-                                f_ok = true;
-                            }
-                        }
-                    } else if let TyData::FnPtr { params, result } = self.types.data(f_ty).clone()
-                        && params.len() == 1
-                    {
-                        self.unify(params[0], i32_ty, f_arg.span);
-                        self.unify(result, i32_ty, f_arg.span);
-                        f_ok = true;
                     }
                     if f_is_once {
                         self.error(
                             diag::TYPE_MISMATCH,
                             f_arg.span,
-                            "`c_with_callback` callback must be `Fn` or `FnMut`, not `FnOnce`",
+                            "`c_with_callback` callback must be `Fn^` or `Fn~`, not consuming `Fn`",
                         );
                     } else if !f_ok {
                         self.error(
@@ -1800,20 +1715,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
 
                 let body_ty = self.types.shallow(body_expr.ty);
                 let mut body_ok = false;
-                if let TyData::Closure { params, result, .. }
-                | TyData::ImplCallable { params, result, .. }
-                | TyData::FnPtr { params, result } = self.types.data(body_ty).clone()
-                {
-                    if params.is_empty() {
-                        self.unify(result, i32_ty, body_arg.span);
-                        body_ok = true;
-                    }
-                } else if let TyData::Param(idx) = self.types.data(body_ty)
-                    && let Some((_, params, result)) = self
-                        .decl
-                        .generics
-                        .get(*idx as usize)
-                        .and_then(|g| g.callable.clone())
+                if let Some((_, params, result, _)) = self.callable_view(body_ty)
                     && params.is_empty()
                 {
                     self.unify(result, i32_ty, body_arg.span);
@@ -2005,14 +1907,11 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         for (g, a) in generics.iter().zip(type_args.iter()) {
             if let Some((want_k, wp, wr)) = &g.callable {
                 let resolved = self.normalize(*a);
-                let td = self.types.data(resolved).clone();
-                if let TyData::Closure {
-                    kind: got_k,
-                    params: gp,
-                    result: gr,
-                    ..
-                } = td
-                {
+                let resolved = self.types.shallow(resolved);
+                if matches!(self.types.data(resolved), TyData::Error | TyData::Var(_)) {
+                    continue;
+                }
+                if let Some((got_k, gp, gr, _)) = self.callable_view(resolved) {
                     let kind_ok = matches!(
                         (got_k, want_k),
                         (ClosureKind::Fn, _)
@@ -2040,6 +1939,15 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         let wr_sub = self.normalize(wr_sub);
                         self.unify(gr, wr_sub, span);
                     }
+                } else {
+                    self.error(
+                        diag::GENERIC_BOUND,
+                        span,
+                        format!(
+                            "type argument for `{}` does not satisfy callable bound",
+                            g.name
+                        ),
+                    );
                 }
             }
         }

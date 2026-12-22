@@ -18,18 +18,18 @@ fn main()->i32!string.Error {
     bad(session~,continued~);capacity(session~,document~,continued~)
     if continued || input.cursor(session^)!=1 || input.preedit(session^).len()!=4 || string.byte_len(document^)!=6{return 2}
     let committed=[67u8]
-    match input.commit(session~,document~,8u64,committed[..]^,64)! {
+    input.commit(session~,document~,8u64,committed[..]^,64)! match {
         input.Status.Stale()=>{},_=>{return 3}
     }
     if !input.active(session^) || input.preedit(session^).len()!=4 || string.byte_len(document^)!=6{return 4}
-    match input.commit(session~,document~,7u64,committed[..]^,64)! {
+    input.commit(session~,document~,7u64,committed[..]^,64)! match {
         input.Status.Done()=>{},_=>{return 5}
     }
     if input.active(session^) || input.preedit(session^).len()!=0 || string.byte_len(document^)!=3 || string.as_bytes(document^)[1]!=67u8{return 6}
     input.begin(session~,document^,0,0,8u64)!
     input.update(session~,preedit[..]^,2,64)!
-    match input.cancel(session~){input.Status.Done()=>{},_=>{return 7}}
+    input.cancel(session~) match {input.Status.Done()=>{},_=>{return 7}}
     if input.active(session^) || input.preedit(session^).len()!=0 || string.byte_len(document^)!=3{return 8}
-    match input.cancel(session~){input.Status.Inactive()=>{},_=>{return 9}}
+    input.cancel(session~) match {input.Status.Inactive()=>{},_=>{return 9}}
     return 0
 }

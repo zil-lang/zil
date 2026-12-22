@@ -9,5 +9,5 @@ fn create<@a>(value:Frame^a)->Box<dyn Read,Context<@a>>!DynCreateError{
 }
 fn main()->i32{
     let value=Frame{first:Pair{left:42,right:43},second:Pair{left:91,right:92}};
-    match create(value^){.err(_)=>{return 99},.ok(owner)=>{return owner.read()-42}}
+    create(value^) match {.err(_)=>{return 99},.ok(owner)=>{return owner.read()-42}}
 }

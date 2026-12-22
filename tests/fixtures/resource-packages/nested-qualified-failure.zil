@@ -16,7 +16,7 @@ fn stop_after_make<@a>(pointer:i32~a)->i32!Fault{
 }
 fn main()->i32{
     var value=1
-    match stop_after_make(value~){
+    stop_after_make(value~) match {
         .ok(_)=>{return 1},
         .err(_)=>{}
     }

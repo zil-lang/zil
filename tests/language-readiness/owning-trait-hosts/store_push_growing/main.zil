@@ -22,11 +22,11 @@ fn push_owned(items:Vec<Item>,expected:i32,created:i32~)->i32 {
     let length=store.len(items)
     let capacity=store.capacity(items)
     let count=created.*
-    match store.push_growing(items,item(expected,created)) {
+    store.push_growing(items,item(expected,created)) match {
         .err(returned)=>{
             if returned.id!=expected || created.*!=count+1 {return 11}
             if store.capacity(items)!=capacity || !prefix(items,length) {return 12}
-            match store.push_growing(items,returned) {
+            store.push_growing(items,returned) match {
                 .err(_)=>{return 13},
                 .ok(_)=>{}
             }
@@ -40,11 +40,11 @@ fn push_owned(items:Vec<Item>,expected:i32,created:i32~)->i32 {
 fn push_copy(items:Vec<i64>,expected:i64)->i32 {
     let length=store.len(items)
     let capacity=store.capacity(items)
-    match store.push_growing(items,expected) {
+    store.push_growing(items,expected) match {
         .err(returned)=>{
             if returned!=expected || store.len(items)!=length || store.capacity(items)!=capacity {return 21}
             if length>0 && items.at(0).*!=10 {return 22}
-            match store.push_growing(items,returned) {
+            store.push_growing(items,returned) match {
                 .err(_)=>{return 23},
                 .ok(_)=>{}
             }
@@ -77,7 +77,7 @@ fn main()->i32 {
     if store.len(values)!=2 || store.capacity(values)!=2 {return 32}
     var expected:i32=68
     while store.len(items)>0 {
-        match store.pop(items) {
+        store.pop(items) match {
             .err(_)=>{return 33},
             .ok(value)=>{
                 if value.id!=expected {return 34}

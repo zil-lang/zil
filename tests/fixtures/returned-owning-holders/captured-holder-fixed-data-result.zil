@@ -1,6 +1,6 @@
 struct Holder<@a>{pointer:i32^a}
 fn hold<@a>(pointer:i32^a)->Holder<@a>{return Holder::<@a>{pointer:pointer}}
-fn make<@a>(holder:Holder<@a>~)->impl Fn()->i32^{return move()=>holder.pointer}
+fn make<@a>(holder:Holder<@a>~)->#Fn^()->i32^{return move()=>holder.pointer}
 fn main()->i32{
  var a=20
  var b=22

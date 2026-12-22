@@ -19,7 +19,7 @@ fn main()->i32 {
     let replacement:Vec<i64>=Vec.new()
     if !replacement.reserve(1) {return 2}
     replacement.push(22)
-    match refill(holder~,replacement) {
+    refill(holder~,replacement) match {
         .ok(_)=>{return 3},
         .err(_)=>{
             if holder.items.len()!=1 {return 4}

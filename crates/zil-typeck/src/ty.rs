@@ -172,13 +172,19 @@ pub enum TyData {
         params: Vec<Ty>,
         result: Ty,
     },
-    /// Return-position `impl Fn/FnMut/FnOnce` of `owner`.
+    /// Return-position `#Fn^/#Fn~/#Fn` of `owner`.
     ImplCallable {
         owner: FnRef,
         owner_args: Vec<Ty>,
         kind: ClosureKind,
         params: Vec<Ty>,
         result: Ty,
+    },
+    /// Return-position non-callable `#Trait` of `owner`.
+    /// Declared bounds live on `FnDecl::opaque_return_bounds`.
+    OpaqueReturn {
+        owner: FnRef,
+        owner_args: Vec<Ty>,
     },
     /// `dyn Trait<Args, Assoc = T>` unsized pointee.
     Dyn {
@@ -296,6 +302,7 @@ fn ty_data_rank(d: &TyData) -> u8 {
         TyData::FnPtr { .. } => 15,
         TyData::Closure { .. } => 16,
         TyData::ImplCallable { .. } => 17,
+        TyData::OpaqueReturn { .. } => 31,
         TyData::Dyn { .. } => 18,
         TyData::BoxDyn { .. } => 19,
         TyData::Param(_) => 20,
@@ -731,6 +738,19 @@ impl Types {
                     .then_with(|| self.cmp_ty_depth(*r1, *r2, depth + 1))
             }
             (
+                TyData::OpaqueReturn {
+                    owner: o1,
+                    owner_args: oa1,
+                },
+                TyData::OpaqueReturn {
+                    owner: o2,
+                    owner_args: oa2,
+                },
+            ) => {
+                o1.0.cmp(&o2.0)
+                    .then_with(|| self.cmp_ty_slice(oa1, oa2, depth))
+            }
+            (
                 TyData::Dyn {
                     trait_ref: t1,
                     trait_args: a1,
@@ -940,6 +960,9 @@ impl Types {
                 owner_args.iter().any(|t| self.occurs(v, *t))
                     || params.iter().any(|t| self.occurs(v, *t))
                     || self.occurs(v, *result)
+            }
+            TyData::OpaqueReturn { owner_args, .. } => {
+                owner_args.iter().any(|t| self.occurs(v, *t))
             }
             TyData::Assoc { base, .. } => self.occurs(v, *base),
             TyData::Unit
@@ -1182,6 +1205,16 @@ impl Types {
             {
                 self.unify(res1, res2)
             }
+            (
+                TyData::OpaqueReturn {
+                    owner: o1,
+                    owner_args: a1,
+                },
+                TyData::OpaqueReturn {
+                    owner: o2,
+                    owner_args: a2,
+                },
+            ) if o1 == o2 => self.unify_all(&a1, &a2),
             (
                 TyData::Dyn {
                     trait_ref: t1,
@@ -1562,6 +1595,13 @@ impl Types {
                     result,
                 })
             }
+            TyData::OpaqueReturn { owner, owner_args } => {
+                let owner_args = owner_args
+                    .iter()
+                    .map(|t| self.zonk(*t))
+                    .collect::<Option<Vec<_>>>()?;
+                self.intern(TyData::OpaqueReturn { owner, owner_args })
+            }
             TyData::Assoc {
                 base,
                 trait_ref,
@@ -1853,6 +1893,13 @@ impl Types {
                     result,
                 })
             }
+            TyData::OpaqueReturn { owner, owner_args } => {
+                let owner_args = owner_args
+                    .iter()
+                    .map(|t| self.subst_with_self(*t, args, self_ty))
+                    .collect();
+                self.intern(TyData::OpaqueReturn { owner, owner_args })
+            }
             TyData::Assoc {
                 base,
                 trait_ref,
@@ -2104,6 +2151,10 @@ impl Types {
                     params,
                     result,
                 })
+            }
+            TyData::OpaqueReturn { owner, owner_args } => {
+                let owner_args = owner_args.iter().map(|t| self.subst(*t, args)).collect();
+                self.intern(TyData::OpaqueReturn { owner, owner_args })
             }
             TyData::Assoc {
                 base,
@@ -2381,6 +2432,13 @@ impl Types {
                     result,
                 })
             }
+            TyData::OpaqueReturn { owner, owner_args } => {
+                let owner_args = owner_args
+                    .iter()
+                    .map(|t| self.subst_regions(*t, region_map))
+                    .collect();
+                self.intern(TyData::OpaqueReturn { owner, owner_args })
+            }
             TyData::Assoc {
                 base,
                 trait_ref,
@@ -2653,6 +2711,13 @@ impl Types {
                     params,
                     result,
                 })
+            }
+            TyData::OpaqueReturn { owner, owner_args } => {
+                let owner_args = owner_args
+                    .iter()
+                    .map(|t| self.subst_scope_addrs(*t, addr_map))
+                    .collect();
+                self.intern(TyData::OpaqueReturn { owner, owner_args })
             }
             TyData::Assoc {
                 base,
@@ -2976,7 +3041,7 @@ impl Types {
                 params.iter().any(|p| self.contains_self_param(*p))
                     || self.contains_self_param(*result)
             }
-            TyData::Closure { owner_args, .. } => {
+            TyData::Closure { owner_args, .. } | TyData::OpaqueReturn { owner_args, .. } => {
                 owner_args.iter().any(|a| self.contains_self_param(*a))
             }
             TyData::ImplCallable {
@@ -3199,6 +3264,7 @@ impl Types {
             TyData::Opaque(_)
             | TyData::Closure { .. }
             | TyData::ImplCallable { .. }
+            | TyData::OpaqueReturn { .. }
             | TyData::Unit
             | TyData::Type
             | TyData::ConstU32(_)

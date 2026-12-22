@@ -2,16 +2,16 @@ pub struct A { pub n: i32 }
 pub struct B { pub n: i32 }
 pub struct Tag { pub sequence: i64; pub valid: bool }
 
-pub fn map<T: Copy, F: Fn(T) -> T>(callback: F^, value: T) -> T {
+pub fn map<T: Copy, F: Fn^(T) -> T>(callback: F^, value: T) -> T {
     return callback(value)
 }
 
-pub fn keep<T: Copy, F: Fn() -> i32>(callback: F^, value: T) -> T {
+pub fn keep<T: Copy, F: Fn^() -> i32>(callback: F^, value: T) -> T {
     callback()
     return value
 }
 
-pub fn stamp<T: Copy, F: FnMut([u8]~) -> i32>(
+pub fn stamp<T: Copy, F: Fn~([u8]~) -> i32>(
     callback: F~, value: T, bytes: [u8]~
 ) -> (i32, T) {
     let count = callback(bytes)

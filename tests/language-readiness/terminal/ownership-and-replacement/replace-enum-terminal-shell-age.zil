@@ -7,7 +7,7 @@ fn work(left:bool)->i32{
     let neighbor=R{code:67};
     let target=value~;
     target.*=if left{E.Right(2,R{code:66})}else{E.Left(R{code:66},1)};
-    match value{
+    value match {
         E.Left(r^,n)=>{return n*100+r.code;},
         E.Right(n,r^)=>{return n*100+r.code;},
         E.Empty()=>{return 99;}

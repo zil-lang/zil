@@ -43,22 +43,22 @@ import std.task
 
 fn echo_conn_task(conn: net.TcpStream, served: AtomicI64^) -> i32 {
     var stream = conn
-    match stream.read_to_end(524288i64) {
+    stream.read_to_end(524288i64) match {
         .err(_) => { return 11 },
         .ok(data) => {
-            match stream.write_all(data.as_slice()) {
+            stream.write_all(data.as_slice()) match {
                 .err(_) => { return 12 },
                 .ok(_) => {}
             }
-            match stream.flush() {
+            stream.flush() match {
                 .err(_) => { return 13 },
                 .ok(_) => {}
             }
-            match stream.shutdown_write() {
+            stream.shutdown_write() match {
                 .err(_) => { return 14 },
                 .ok(_) => {}
             }
-            match stream.close() {
+            stream.close() match {
                 .err(_) => { return 15 },
                 .ok(_) => {}
             }
@@ -80,7 +80,7 @@ fn serve_echo_listener(
         while running {
             select {
                 res = listener.accept() => {
-                    match res {
+                    res match {
                         .err(_) => {
                             err_rc = 22
                             running = false
@@ -96,7 +96,7 @@ fn serve_echo_listener(
             }
         }
         loop {
-            match tasks.pop() {
+            tasks.pop() match {
                 Option.Some(t) => {
                     let rc = t.wait()
                     if rc != 0 && err_rc == 0 { err_rc = rc }
@@ -114,7 +114,7 @@ fn tcp_server_task(
     stop_sig: task.Signal^,
     served: AtomicI64^
 ) -> i32 {
-    match net.TcpListener.bind(net.localhost(), 0) {
+    net.TcpListener.bind(net.localhost(), 0) match {
         .err(_) => {
             atomic_store_ordered(port_cell, -1, MemoryOrder.Release)
             ready_sig.fire()
@@ -123,7 +123,7 @@ fn tcp_server_task(
         .ok(bound) => {
             var listener = bound
             var port: i32 = 0
-            match listener.local_port() {
+            listener.local_port() match {
                 .err(_) => {
                     atomic_store_ordered(port_cell, -2, MemoryOrder.Release)
                     ready_sig.fire()
@@ -135,7 +135,7 @@ fn tcp_server_task(
             ready_sig.fire()
 
             let err_rc = serve_echo_listener(listener^, stop_sig, served)
-            match listener.close() {
+            listener.close() match {
                 .err(_) => { return 23 },
                 .ok(_) => {}
             }
@@ -151,22 +151,22 @@ fn small_client_task(port: i32, id: i32) -> i32 {
         payload.push(u8((id + k) % 251))
         k += 1
     }
-    match net.TcpStream.connect(net.localhost(), port) {
+    net.TcpStream.connect(net.localhost(), port) match {
         .err(_) => { return 30 },
         .ok(conn) => {
             var stream = conn
-            match stream.write_all(payload.as_slice()) {
+            stream.write_all(payload.as_slice()) match {
                 .err(_) => { return 31 },
                 .ok(_) => {}
             }
-            match stream.shutdown_write() {
+            stream.shutdown_write() match {
                 .err(_) => { return 32 },
                 .ok(_) => {}
             }
-            match stream.read_to_end(65536i64) {
+            stream.read_to_end(65536i64) match {
                 .err(_) => { return 33 },
                 .ok(got) => {
-                    match stream.close() {
+                    stream.close() match {
                         .err(_) => { return 34 },
                         .ok(_) => {}
                     }
@@ -193,7 +193,7 @@ fn run_client_wave(port: i32) -> i32 {
             i += 1
         }
         loop {
-            match clients.pop() {
+            clients.pop() match {
                 Option.Some(t) => {
                     let rc = t.wait()
                     if rc != 0 && cli_rc == 0 { cli_rc = rc }
@@ -233,22 +233,22 @@ fn test_tcp_concurrent_and_backpressure() -> i32 {
                     big.push(u8(k % 251i64))
                     k += 1i64
                 }
-                match net.TcpStream.connect(net.localhost(), port) {
+                net.TcpStream.connect(net.localhost(), port) match {
                     .err(_) => { cli_rc = 41 },
                     .ok(conn) => {
                         var stream = conn
-                        match stream.write_all(big.as_slice()) {
+                        stream.write_all(big.as_slice()) match {
                             .err(_) => { cli_rc = 42 },
                             .ok(_) => {}
                         }
                         if cli_rc == 0 {
-                            match stream.shutdown_write() {
+                            stream.shutdown_write() match {
                                 .err(_) => { cli_rc = 43 },
                                 .ok(_) => {}
                             }
                         }
                         if cli_rc == 0 {
-                            match stream.read_to_end(524288i64) {
+                            stream.read_to_end(524288i64) match {
                                 .err(_) => { cli_rc = 44 },
                                 .ok(got) => {
                                     if got.len() != big.len() {
@@ -288,14 +288,14 @@ fn idle_read_worker(conn: net.TcpStream) -> i32 {
         0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
         0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
     ]
-    match stream.read(buf[0..16]~) {
+    stream.read(buf[0..16]~) match {
         .ok(n) => { return i32(n) },
         .err(_) => { return -1 }
     }
 }
 
 fn accept_once_and_hold(listener: net.TcpListener^, done: task.Signal^) -> i32 {
-    match listener.accept() {
+    listener.accept() match {
         .err(_) => { return 51 },
         .ok(s) => {
             var stream = s
@@ -313,10 +313,10 @@ fn run_timeout_cancel_probe(listener: net.TcpListener^, port: i32) -> i32 {
     var read_timed_out = false
     tgrp: {
         let peer = go@tgrp accept_once_and_hold(listener, done^)
-        match net.TcpStream.connect(net.localhost(), port) {
+        net.TcpStream.connect(net.localhost(), port) match {
             .err(_) => { return 53 },
             .ok(conn) => {
-                match task.timeout_ms(15u64, () => idle_read_worker(conn)) {
+                task.timeout_ms(15u64, () => idle_read_worker(conn)) match {
                     Option.None() => { read_timed_out = true },
                     Option.Some(_) => { read_timed_out = false }
                 }
@@ -331,12 +331,12 @@ fn run_timeout_cancel_probe(listener: net.TcpListener^, port: i32) -> i32 {
 }
 
 fn test_select_accept_timeout_and_task_timeout() -> i32 {
-    match net.TcpListener.bind(net.localhost(), 0) {
+    net.TcpListener.bind(net.localhost(), 0) match {
         .err(_) => { return 50 },
         .ok(bound) => {
             var listener = bound
             var port: i32 = 0
-            match listener.local_port() {
+            listener.local_port() match {
                 .err(_) => { return 51 },
                 .ok(p) => { port = p }
             }
@@ -344,7 +344,7 @@ fn test_select_accept_timeout_and_task_timeout() -> i32 {
             var timed_out = false
             select {
                 res = listener.accept() => {
-                    match res {
+                    res match {
                         .ok(s) => { var st = s; let _ = st.close() },
                         .err(_) => {}
                     }
@@ -370,10 +370,10 @@ fn udp_echo_server(sock: net.UdpSocket^, count: i32) -> i32 {
     ]
     var i: i32 = 0
     while i < count {
-        match sock.recv_from(buf[0..64]~) {
+        sock.recv_from(buf[0..64]~) match {
             .err(_) => { return 61 },
             .ok(dg) => {
-                match sock.send_to(buf[0..dg.len]^, dg.ip, dg.port) {
+                sock.send_to(buf[0..dg.len]^, dg.ip, dg.port) match {
                     .err(_) => { return 62 },
                     .ok(sent) => {
                         if sent != dg.len { return 63 }
@@ -399,11 +399,11 @@ fn run_udp_roundtrip(srv: net.UdpSocket^, cli: net.UdpSocket^, srv_port: i32) ->
         ]
         while i < 16 {
             let msg: [u8; 4] = [u8(65 + i), 90u8, 73u8, 76u8]
-            match cli.send_to(msg[0..4]^, net.localhost(), srv_port) {
+            cli.send_to(msg[0..4]^, net.localhost(), srv_port) match {
                 .err(_) => { return 64 },
                 .ok(n) => { if n != 4i64 { return 65 } }
             }
-            match cli.recv_from(rbuf[0..64]~) {
+            cli.recv_from(rbuf[0..64]~) match {
                 .err(_) => { return 66 },
                 .ok(dg) => {
                     if dg.len != 4i64 || dg.port != srv_port || rbuf[0] != u8(65 + i) {
@@ -419,16 +419,16 @@ fn run_udp_roundtrip(srv: net.UdpSocket^, cli: net.UdpSocket^, srv_port: i32) ->
 }
 
 fn test_udp_async_echo_and_timeout() -> i32 {
-    match net.UdpSocket.bind(net.localhost(), 0) {
+    net.UdpSocket.bind(net.localhost(), 0) match {
         .err(_) => { return 60 },
         .ok(srv_bound) => {
             var srv = srv_bound
             var srv_port: i32 = 0
-            match srv.local_port() {
+            srv.local_port() match {
                 .err(_) => { return 61 },
                 .ok(p) => { srv_port = p }
             }
-            match net.UdpSocket.bind(net.localhost(), 0) {
+            net.UdpSocket.bind(net.localhost(), 0) match {
                 .err(_) => { return 62 },
                 .ok(cli_bound) => {
                     var cli = cli_bound
@@ -534,7 +534,7 @@ fn run_one_roundtrip(l: net.TcpListener^, port: i32) -> bool {
     var ok = true
     s: {
         let acc = go@s fn_accept(l)
-        match net.TcpStream.connect(net.localhost(), port) {
+        net.TcpStream.connect(net.localhost(), port) match {
             .err(_) => { ok = false },
             .ok(c) => {
                 var cs = c
@@ -550,12 +550,12 @@ fn run_one_roundtrip(l: net.TcpListener^, port: i32) -> bool {
 }
 
 fn one_roundtrip() -> bool {
-    match net.TcpListener.bind(net.localhost(), 0) {
+    net.TcpListener.bind(net.localhost(), 0) match {
         .err(_) => { return false },
         .ok(b) => {
             var l = b
             var port: i32 = 0
-            match l.local_port() { .ok(p) => { port = p }, .err(_) => { return false } }
+            l.local_port() match { .ok(p) => { port = p }, .err(_) => { return false } }
             let ok = run_one_roundtrip(l^, port)
             let _ = l.close()
             return ok
@@ -564,7 +564,7 @@ fn one_roundtrip() -> bool {
 }
 
 fn fn_accept(l: net.TcpListener^) -> bool {
-    match l.accept() {
+    l.accept() match {
         .err(_) => { return false },
         .ok(s) => {
             var st = s
@@ -590,13 +590,13 @@ fn main() -> i32 {
     }
 
     // Also run cancelled select accept + UDP roundtrip.
-    match net.TcpListener.bind(net.localhost(), 0) {
+    net.TcpListener.bind(net.localhost(), 0) match {
         .err(_) => { return 4 },
         .ok(b) => {
             var l = b
             select {
                 res = l.accept() => {
-                    match res {
+                    res match {
                         .ok(s) => { var st = s; let _ = st.close() },
                         .err(_) => {}
                     }
@@ -606,7 +606,7 @@ fn main() -> i32 {
             let _ = l.close()
         }
     }
-    match net.UdpSocket.bind(net.localhost(), 0) {
+    net.UdpSocket.bind(net.localhost(), 0) match {
         .err(_) => { return 5 },
         .ok(u) => {
             var uu = u
@@ -772,7 +772,7 @@ fn stdlib_net_rejected_in_with_sync_and_sync_block() {
             r#"
 import std.net
 fn bad(l: net.TcpListener^) -> i32 with sync {
-    match l.accept() { .ok(_) => { return 0 }, .err(_) => { return 1 } }
+    l.accept() match { .ok(_) => { return 0 }, .err(_) => { return 1 } }
 }
 fn main() -> i32 { return 0 }
 "#,
@@ -783,7 +783,7 @@ fn main() -> i32 { return 0 }
 import std.net
 fn main() -> i32 {
     return sync {
-        match net.TcpStream.connect(net.localhost(), 80) {
+        net.TcpStream.connect(net.localhost(), 80) match {
             .ok(_) => { 0 },
             .err(_) => { 1 }
         }
@@ -797,7 +797,7 @@ fn main() -> i32 {
 import std.net
 fn bad(s: net.TcpStream~) -> i32 with sync {
     var b: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
-    match s.read(b[0..4]~) { .ok(n) => { return i32(n) }, .err(_) => { return -1 } }
+    s.read(b[0..4]~) match { .ok(n) => { return i32(n) }, .err(_) => { return -1 } }
 }
 fn main() -> i32 { return 0 }
 "#,
@@ -809,7 +809,7 @@ import std.net
 fn bad(u: net.UdpSocket^) -> i32 {
     var b: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
     return sync {
-        match u.recv_from(b[0..4]~) { .ok(r) => { i32(r.len) }, .err(_) => { -1 } }
+        u.recv_from(b[0..4]~) match { .ok(r) => { i32(r.len) }, .err(_) => { -1 } }
     }
 }
 fn main() -> i32 { return 0 }

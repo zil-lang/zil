@@ -4,7 +4,7 @@ impl Drop for Ticket { fn drop(self~) { unsafe { putchar(self.code) } } }
 struct Item { ticket: Ticket; value: i32 }
 struct Catalog { rows: Vec<Item> }
 
-fn make(value: i32^) -> impl Fn() -> i32 { return move () => value.* }
+fn make(value: i32^) -> #Fn^() -> i32 { return move () => value.* }
 fn grow(rows: Vec<Item>~) -> bool { return rows.reserve(2) }
 fn peek<@a>(catalog: Catalog^a) -> Option<Item^a> {
     if catalog.rows.len() == 0 { return Option.None() }
@@ -19,7 +19,7 @@ fn main() -> i32 {
     rows.push(Item { ticket: Ticket { code: 65 }, value: 42 })
     let catalog = Catalog { rows: rows }
     let saved = peek(catalog^)
-    match saved {
+    saved match {
         Option.Some(item) => { return item.value - read() }
         Option.None() => { return 2 }
     }

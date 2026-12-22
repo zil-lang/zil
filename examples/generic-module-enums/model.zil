@@ -11,7 +11,7 @@ pub fn some<T>(value: T) -> LegacyOption<T> { return LegacyOption.Some(value) }
 pub fn empty<T>() -> LegacyOption<T> { return LegacyOption.None }
 pub fn ok<E, T>(value: T) -> Result<E, T> { return Result.Ok(value) }
 pub fn unwrap<T>(value: LegacyOption<T>, fallback: T) -> T {
-    match value {
+    value match {
         LegacyOption.Some(v) => { return v }
         LegacyOption.None() => { return fallback }
     }

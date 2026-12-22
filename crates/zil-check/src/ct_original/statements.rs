@@ -63,8 +63,14 @@ impl Checker<'_, '_, '_> {
                 Ok(true)
             }
             s::StmtKind::Expression(expr) => {
-                self.expression(env, expr, None, depth + 1)?;
-                Ok(false)
+                if let s::ExprKind::Match { value, arms } = &expr.kind {
+                    let (_, terminal) =
+                        self.match_expr(env, value, arms, None, expr.span, depth + 1)?;
+                    Ok(terminal)
+                } else {
+                    self.expression(env, expr, None, depth + 1)?;
+                    Ok(false)
+                }
             }
             s::StmtKind::Assign { target, op, value } => {
                 let expected = self.mutable_place(env, target, depth + 1)?;
@@ -174,73 +180,6 @@ impl Checker<'_, '_, '_> {
                     return Err(bad(span, "original CT break/continue has no lexical loop"));
                 }
                 Ok(false)
-            }
-            s::StmtKind::Match { value, arms } => {
-                let value = self.expression(env, value, None, depth + 1)?;
-                let mut all = !arms.is_empty();
-                let mut catch_all = false;
-                let mut variants = BTreeSet::new();
-                let mut booleans = BTreeSet::new();
-                let mut covered_types = vec![];
-                for arm in arms {
-                    let mut branch = self.environment_copy(env, span)?;
-                    self.pattern(&mut branch, &arm.pattern, &value, false, depth + 1)?;
-                    match &arm.pattern.kind {
-                        s::PatternKind::Name(_) | s::PatternKind::Wildcard => catch_all = true,
-                        s::PatternKind::Constructor { path, .. } => {
-                            if matches!(value.ty, Ty::Sum(_)) {
-                                let ty = self.named_type(
-                                    &mut branch,
-                                    path,
-                                    &[],
-                                    false,
-                                    arm.span,
-                                    depth + 1,
-                                )?;
-                                self.append(&mut covered_types, ty, arm.span)?;
-                            }
-                            if let Some(name) = path.last() {
-                                variants.insert(name.as_str());
-                            }
-                        }
-                        s::PatternKind::Literal(s::Literal::Bool(value)) => {
-                            booleans.insert(*value);
-                        }
-                        _ => {}
-                    }
-                    let terminal = match &arm.body {
-                        s::ArrowBody::Block(block) => self.block(&mut branch, block, depth + 1)?,
-                        s::ArrowBody::Expression(expr) => {
-                            self.expression(&mut branch, expr, None, depth + 1)?;
-                            false
-                        }
-                    };
-                    all &= terminal;
-                    self.merge_yield(env, &branch, arm.span)?;
-                }
-                let exhaustive = catch_all
-                    || match &value.ty {
-                        Ty::Scalar(Scalar::Bool) => booleans.len() == 2,
-                        Ty::Nominal(id, _) => match &self.declarations[*id].item.kind {
-                            s::ItemKind::Enum(enumeration) => enumeration
-                                .variants
-                                .iter()
-                                .all(|v| variants.contains(v.name.as_str())),
-                            _ => false,
-                        },
-                        Ty::Sum(members) => {
-                            members.iter().all(|member| covered_types.contains(member))
-                        }
-                        _ => false,
-                    };
-                if !exhaustive {
-                    return Err(bad(
-                        span,
-                        "original CT match does not cover its complete value domain",
-                    ));
-                }
-                self.invalidate_values(env);
-                Ok(all)
             }
             s::StmtKind::Meta(meta) => match meta {
                 s::MetaStatement::If {
@@ -624,6 +563,117 @@ impl Checker<'_, '_, '_> {
         }
     }
     fn has_break(block: &s::Block) -> bool {
-        block.statements.iter().any(|statement|match &statement.kind{s::StmtKind::Break(_)=>true,s::StmtKind::If{then_body,else_body,..}=>Self::has_break(then_body)||matches!(else_body,Some(s::ElseBranch::Block(body))if Self::has_break(body)),s::StmtKind::Match{arms,..}=>arms.iter().any(|arm|matches!(&arm.body,s::ArrowBody::Block(body)if Self::has_break(body))),_=>false})
+        block.statements.iter().any(|statement| match &statement.kind {
+            s::StmtKind::Break(_) => true,
+            s::StmtKind::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                Self::has_break(then_body)
+                    || matches!(else_body, Some(s::ElseBranch::Block(body)) if Self::has_break(body))
+            }
+            s::StmtKind::Expression(s::Expr {
+                kind: s::ExprKind::Match { arms, .. },
+                ..
+            }) => arms.iter().any(|arm| match &arm.body {
+                s::ArrowBody::Block(body) | s::ArrowBody::ValueBlock { block: body, .. } => {
+                    Self::has_break(body)
+                }
+                s::ArrowBody::Expression(_) => false,
+            }),
+            _ => false,
+        })
+    }
+
+    pub(super) fn match_expr(
+        &mut self,
+        env: &mut Env,
+        value: &s::Expr,
+        arms: &[s::MatchArm],
+        expected: Option<&Ty>,
+        span: Span,
+        depth: usize,
+    ) -> R<(Value, bool)> {
+        let value = self.expression(env, value, None, depth + 1)?;
+        let mut all = !arms.is_empty();
+        let mut catch_all = false;
+        let mut variants = BTreeSet::new();
+        let mut booleans = BTreeSet::new();
+        let mut covered_types = vec![];
+        let mut result_ty: Option<Ty> = expected
+            .map(|ty| self.duplicate_type(ty, span))
+            .transpose()?;
+        for arm in arms {
+            let mut branch = self.environment_copy(env, span)?;
+            self.pattern(&mut branch, &arm.pattern, &value, false, depth + 1)?;
+            match &arm.pattern.kind {
+                s::PatternKind::Name(_) | s::PatternKind::Wildcard => catch_all = true,
+                s::PatternKind::Constructor { path, .. } => {
+                    if matches!(value.ty, Ty::Sum(_)) {
+                        let ty =
+                            self.named_type(&mut branch, path, &[], false, arm.span, depth + 1)?;
+                        self.append(&mut covered_types, ty, arm.span)?;
+                    }
+                    if let Some(name) = path.last() {
+                        variants.insert(name.as_str());
+                    }
+                }
+                s::PatternKind::Literal(s::Literal::Bool(b)) => {
+                    booleans.insert(*b);
+                }
+                _ => {}
+            }
+            let (terminal, arm_ty) = match &arm.body {
+                s::ArrowBody::Block(block) => {
+                    let term = self.block(&mut branch, block, depth + 1)?;
+                    (term, unit())
+                }
+                s::ArrowBody::ValueBlock { block, tail, .. } => {
+                    let term = self.block(&mut branch, block, depth + 1)?;
+                    if term {
+                        (true, unit())
+                    } else {
+                        let v =
+                            self.expression(&mut branch, tail, result_ty.as_ref(), depth + 1)?;
+                        (false, v.ty)
+                    }
+                }
+                s::ArrowBody::Expression(expr) => {
+                    let v = self.expression(&mut branch, expr, result_ty.as_ref(), depth + 1)?;
+                    (false, v.ty)
+                }
+            };
+            if !terminal {
+                if let Some(ref exp) = result_ty {
+                    self.same(&arm_ty, exp, arm.span)?;
+                } else {
+                    result_ty = Some(arm_ty);
+                }
+            }
+            all &= terminal;
+            self.merge_yield(env, &branch, arm.span)?;
+        }
+        let exhaustive = catch_all
+            || match &value.ty {
+                Ty::Scalar(Scalar::Bool) => booleans.len() == 2,
+                Ty::Nominal(id, _) => match &self.declarations[*id].item.kind {
+                    s::ItemKind::Enum(enumeration) => enumeration
+                        .variants
+                        .iter()
+                        .all(|v| variants.contains(v.name.as_str())),
+                    _ => false,
+                },
+                Ty::Sum(members) => members.iter().all(|member| covered_types.contains(member)),
+                _ => false,
+            };
+        if !exhaustive {
+            return Err(bad(
+                span,
+                "original CT match does not cover its complete value domain",
+            ));
+        }
+        self.invalidate_values(env);
+        Ok((Value::typed(result_ty.unwrap_or_else(unit)), all))
     }
 }

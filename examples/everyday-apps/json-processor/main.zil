@@ -15,28 +15,28 @@ enum CliError {
 }
 
 fn require_arg(index: i64) -> Vec<u8>!CliError {
-    match env.arg(index) {
+    env.arg(index) match {
         Option.Some(v) => { return v },
         Option.None() => { return CliError.BadArgs }
     }
 }
 
 fn read_json_bytes(path: [u8]^) -> Vec<u8>!lexer.JsonError {
-    match fs.read_to_bytes(path) {
+    fs.read_to_bytes(path) match {
         .ok(b) => { return b },
         .err(_) => { return lexer.JsonError.Io }
     }
 }
 
 fn write_json_bytes(path: [u8]^, data: [u8]^) -> void!lexer.JsonError {
-    match fs.write_bytes(path, data) {
+    fs.write_bytes(path, data) match {
         .ok(_) => { return () },
         .err(_) => { return lexer.JsonError.Io }
     }
 }
 
 fn out_println(s: [u8]^) -> void!lexer.JsonError {
-    match io.println(s) {
+    io.println(s) match {
         .ok(_) => { return () },
         .err(_) => { return lexer.JsonError.Io }
     }
@@ -91,7 +91,7 @@ fn run_cli() -> void!CliError {
         if argc != 3 {
             return CliError.BadArgs
         }
-        match run_validate(file_path, byte_limit) {
+        run_validate(file_path, byte_limit) match {
             .ok(_) => { return () },
             .err(e) => { return CliError.Json(e) }
         }
@@ -103,12 +103,12 @@ fn run_cli() -> void!CliError {
         }
         if argc == 4 {
             let out_arg = require_arg(3)!
-            match run_format(file_path, true, out_arg.as_slice(), byte_limit) {
+            run_format(file_path, true, out_arg.as_slice(), byte_limit) match {
                 .ok(_) => { return () },
                 .err(e) => { return CliError.Json(e) }
             }
         }
-        match run_format(file_path, false, "", byte_limit) {
+        run_format(file_path, false, "", byte_limit) match {
             .ok(_) => { return () },
             .err(e) => { return CliError.Json(e) }
         }
@@ -119,7 +119,7 @@ fn run_cli() -> void!CliError {
             return CliError.BadArgs
         }
         let query_arg = require_arg(3)!
-        match run_query(file_path, query_arg.as_slice(), byte_limit) {
+        run_query(file_path, query_arg.as_slice(), byte_limit) match {
             .ok(_) => { return () },
             .err(e) => { return CliError.Json(e) }
         }
@@ -129,16 +129,16 @@ fn run_cli() -> void!CliError {
 }
 
 fn main() -> i32 {
-    match run_cli() {
+    run_cli() match {
         .ok(_) => { return 0 },
         .err(err) => {
-            match err {
+            err match {
                 CliError.BadArgs() => {
                     let _ = io.eprintln("usage: json-processor <validate|format|query> <file.json> [arg]")
                     return 2
                 },
                 CliError.Json(e) => {
-                    match e {
+                    e match {
                         lexer.JsonError.UnexpectedChar() => { let _ = io.eprintln("error: unexpected character in JSON") },
                         lexer.JsonError.UnterminatedString() => { let _ = io.eprintln("error: unterminated JSON string") },
                         lexer.JsonError.InvalidEscape() => { let _ = io.eprintln("error: invalid escape in JSON string") },

@@ -9,7 +9,7 @@ fn make(n: i32) -> Packet {
     return Packet.Pair(5000000000, true)
 }
 fn score(packet: Packet) -> i64 {
-    match packet {
+    packet match {
         Packet.Empty() => { return 7 },
         Packet.Count(0) => { return 100 },
         Packet.Count(n) => { return 40 },

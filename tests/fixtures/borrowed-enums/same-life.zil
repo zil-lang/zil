@@ -8,7 +8,7 @@ fn main()->i32{
  var right=2
  let local=relay(select(left^,right^))
  right=25
- match local{
+ local match {
   Choice.Empty()=>{return 1},
   Choice.Left(pointer)=>{return pointer.*+right-42},
   Choice.Right(pointer)=>{return pointer.*-42}

@@ -21,6 +21,10 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 None => self.err_expr(span),
             },
             ast::ExprKind::Name(n) => {
+                if let Some(&l) = self.hidden_pipe_locals.get(n.as_str()) {
+                    let ty = self.locals[l.0 as usize].ty;
+                    return mk(ExprKind::Local(l), ty);
+                }
                 if let Some(l) = self.lookup_local(n) {
                     let ty = self.locals[l.0 as usize].ty;
                     return mk(ExprKind::Local(l), ty);
@@ -153,6 +157,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     | TyData::FnPtr { .. }
                     | TyData::Closure { .. }
                     | TyData::ImplCallable { .. }
+                    | TyData::OpaqueReturn { .. }
                     | TyData::Dyn { .. }
                     | TyData::BoxDyn { .. }
                     | TyData::Param(_)
@@ -236,25 +241,69 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 self.err_expr(span)
             }
             ast::ExprKind::Pipeline { input, target } => {
-                let first_arg = ast::Argument {
-                    spread: false,
-                    value: (**input).clone(),
+                // `spec/_zil_design.md §5.4` & `conformance/pipe.json` (`PP02`/`PP03`/`PP04`):
+                // Evaluate `input` strictly once BEFORE evaluating `target` (regardless of
+                // whether `target` lowers to a direct call, indirect `FnPtr` call, or closure),
+                // and never auto-insert `input` into a RHS call's argument list.
+                // Use `declare_hidden` + `hidden_pipe_locals` (keyed by an unparseable NUL-prefixed
+                // token) so the temporary NEVER enters `self.scopes` and cannot shadow user locals.
+                let input_expr = self.infer(input);
+                let inferred_scope = self.infer_expr_scope(&input_expr);
+                let pipe_local = self.declare_hidden("__pipe_in", input_expr.ty, false, input.span);
+                let pattern = Pat {
+                    kind: PatKind::Binding(pipe_local),
+                    ty: input_expr.ty,
                     span: input.span,
                 };
-                if let ast::ExprKind::Call { callee, arguments } = &target.kind {
-                    let mut new_args = Vec::with_capacity(arguments.len() + 1);
-                    new_args.push(first_arg);
-                    new_args.extend(arguments.iter().cloned());
-                    self.call(callee, &new_args, span)
+                if let Some(rs) = inferred_scope {
+                    self.record_pat_scope(&pattern, rs);
+                }
+                let synth_key = format!("\0pipe_in_{}", pipe_local.0);
+                let prev_hidden = self
+                    .hidden_pipe_locals
+                    .insert(synth_key.clone(), pipe_local);
+                let synth_arg = ast::Argument {
+                    spread: false,
+                    value: ast::Expr {
+                        kind: ast::ExprKind::Name(synth_key.clone()),
+                        span: input.span,
+                        semantic: input.semantic,
+                    },
+                    span: input.span,
+                };
+                let diag_start = self.diags.len();
+                let call_expr = self.call(target, &[synth_arg], span);
+                if let Some(old) = prev_hidden {
+                    self.hidden_pipe_locals.insert(synth_key, old);
                 } else {
-                    self.call(target, &[first_arg], span)
+                    self.hidden_pipe_locals.remove(&synth_key);
+                }
+                for d in &mut self.diags[diag_start..] {
+                    if d.code == diag::CALL_ARITY && d.span == Some(span) {
+                        d.code = diag::PIPE_NOT_UNARY.to_string();
+                    }
+                }
+                let ty = call_expr.ty;
+                Expr {
+                    kind: ExprKind::Block(vec![
+                        Stmt::Let {
+                            pattern,
+                            init: input_expr,
+                        },
+                        Stmt::Expr(call_expr),
+                    ]),
+                    ty,
+                    span,
                 }
             }
+            ast::ExprKind::Match { value, arms } => self.infer_match(value, arms, None, span),
             ast::ExprKind::TypeApply { callee, arguments } => {
                 if let Some(path) = Self::expr_path(callee).filter(|p| !self.path_is_value(p))
                     && let Some(ItemRef::Fn(f)) = self.items.lookup_item(self.decl.module, &path)
                 {
-                    let n = self.items.func(f).generics.len();
+                    let decl = self.items.func(f);
+                    let n = decl.generics.len();
+                    let explicit_n = decl.explicit_generic_count;
                     let mut explicit_tys = Vec::new();
                     for g in arguments {
                         match g {
@@ -273,6 +322,12 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         (0..n).map(|_| self.types.fresh(VarKind::General)).collect()
                     } else if explicit_tys.len() == n {
                         explicit_tys
+                    } else if explicit_tys.len() == explicit_n {
+                        let mut full = explicit_tys;
+                        for _ in explicit_n..n {
+                            full.push(self.types.fresh(VarKind::General));
+                        }
+                        full
                     } else {
                         self.error(diag::TYPE_ARGUMENT, span, "wrong number of type arguments");
                         return self.err_expr(span);
@@ -748,6 +803,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         | TyData::FnPtr { .. }
                         | TyData::Closure { .. }
                         | TyData::ImplCallable { .. }
+                        | TyData::OpaqueReturn { .. }
                         | TyData::Dyn { .. }
                         | TyData::BoxDyn { .. }
                         | TyData::Opaque(_)
@@ -819,6 +875,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             | TyData::FnPtr { .. }
                             | TyData::Closure { .. }
                             | TyData::ImplCallable { .. }
+                            | TyData::OpaqueReturn { .. }
                             | TyData::Dyn { .. }
                             | TyData::BoxDyn { .. }
                             | TyData::Param(_)
@@ -977,6 +1034,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     exp.as_ref().map(|(p, r)| (p.as_slice(), *r)),
                 )
             }
+            ast::ExprKind::Match { value, arms } => {
+                self.infer_match(value, arms, Some(expected), expr.span)
+            }
             ast::ExprKind::If {
                 condition,
                 then_value,
@@ -985,10 +1045,31 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 let cond = self.infer(condition);
                 let b = self.types.bool();
                 self.coerce(&cond, b, condition.span);
-                let then_v = self.infer_expected(then_value, expected);
-                let then_v = self.coerce_value(then_v, expected, then_value.span);
-                let else_v = self.infer_expected(else_value, expected);
-                let else_v = self.coerce_value(else_v, expected, else_value.span);
+                let is_own_opaque = matches!(
+                    &ed,
+                    TyData::OpaqueReturn { owner, .. } | TyData::ImplCallable { owner, .. }
+                        if *owner == self.fn_ref
+                );
+                let (then_v, else_v) = if is_own_opaque {
+                    let is_callable = matches!(&ed, TyData::ImplCallable { .. });
+                    let tv = if is_callable {
+                        self.infer_expected(then_value, expected)
+                    } else {
+                        self.infer(then_value)
+                    };
+                    let ev = if is_callable {
+                        self.infer_expected(else_value, expected)
+                    } else {
+                        self.infer(else_value)
+                    };
+                    (tv, ev)
+                } else {
+                    let tv = self.infer_expected(then_value, expected);
+                    let tv = self.coerce_value(tv, expected, then_value.span);
+                    let ev = self.infer_expected(else_value, expected);
+                    let ev = self.coerce_value(ev, expected, else_value.span);
+                    (tv, ev)
+                };
                 let ty = self.join(then_v.ty, else_v.ty, expr.span);
                 Expr {
                     kind: ExprKind::If {
@@ -1049,7 +1130,18 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             ast::ExprKind::Coalesce {
                 expr: lhs,
                 else_expr,
-            } => self.infer_coalesce(lhs, else_expr, Some(expected), expr.span),
+            } => {
+                let coal_expected = if matches!(
+                    &ed,
+                    TyData::OpaqueReturn { owner, .. } | TyData::ImplCallable { owner, .. }
+                        if *owner == self.fn_ref
+                ) {
+                    None
+                } else {
+                    Some(expected)
+                };
+                self.infer_coalesce(lhs, else_expr, coal_expected, expr.span)
+            }
             ast::ExprKind::Call { callee, arguments }
                 if matches!(ed, TyData::ErrorUnion { .. })
                     && matches!(
@@ -1286,6 +1378,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         }
         let saved_locals = std::mem::take(&mut self.locals);
         let saved_scopes = std::mem::take(&mut self.scopes);
+        let saved_hidden_pipe = std::mem::take(&mut self.hidden_pipe_locals);
         let saved_scope_frames = std::mem::take(&mut self.scope_frames);
         let saved_named_blocks = std::mem::take(&mut self.named_block_scopes);
         let saved_ptr_scopes = std::mem::take(&mut self.local_ptr_scopes);
@@ -1344,6 +1437,16 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
 
         let mut body_expr = match body {
             ast::ArrowBody::Block(b) => self.block(b),
+            ast::ArrowBody::ValueBlock { block, tail, span } => {
+                let val = self.value_block(block, tail, Some(result_ty), *span);
+                let val = self.coerce_value(val, result_ty, tail.span);
+                let ty = self.types.never();
+                Expr {
+                    kind: ExprKind::Return(Some(Box::new(val))),
+                    ty,
+                    span: *span,
+                }
+            }
             ast::ArrowBody::Expression(e) => {
                 let val = self.infer_expected(e, result_ty);
                 let val = self.coerce_value(val, result_ty, e.span);
@@ -1380,6 +1483,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
 
         let closure_locals = std::mem::replace(&mut self.locals, saved_locals);
         self.scopes = saved_scopes;
+        self.hidden_pipe_locals = saved_hidden_pipe;
         self.scope_frames = saved_scope_frames;
         self.named_block_scopes = saved_named_blocks;
         self.local_ptr_scopes = saved_ptr_scopes;
@@ -1591,6 +1695,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | TyData::FnPtr { .. }
             | TyData::Closure { .. }
             | TyData::ImplCallable { .. }
+            | TyData::OpaqueReturn { .. }
             | TyData::Dyn { .. }
             | TyData::BoxDyn { .. }
             | TyData::Param(_)
@@ -1685,6 +1790,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | TyData::FnPtr { .. }
             | TyData::Closure { .. }
             | TyData::ImplCallable { .. }
+            | TyData::OpaqueReturn { .. }
             | TyData::Dyn { .. }
             | TyData::BoxDyn { .. }
             | TyData::Param(_)
@@ -1697,6 +1803,201 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 );
                 self.err_expr(span)
             }
+        }
+    }
+
+    pub(super) fn value_block(
+        &mut self,
+        b: &ast::Block,
+        tail: &ast::Expr,
+        expected: Option<Ty>,
+        span: Span,
+    ) -> Expr {
+        self.scopes.push(Vec::new());
+        let mut stmts = Vec::new();
+        let mut diverges = false;
+        for s in &b.statements {
+            let stmt = self.stmt(s);
+            let ty = match &stmt {
+                Some(Stmt::Expr(e)) => Some(e.ty),
+                Some(Stmt::Let { init, .. }) => Some(init.ty),
+                Some(Stmt::Defer(_)) | None => None,
+            };
+            if ty.is_some_and(|t| self.types.is_never(t)) {
+                diverges = true;
+            }
+            if let Some(stmt) = stmt {
+                stmts.push(stmt);
+            }
+        }
+        let tail_expr = if let Some(exp) = expected {
+            let v = self.infer_expected(tail, exp);
+            self.coerce_value(v, exp, tail.span)
+        } else {
+            self.infer(tail)
+        };
+        let block_ty = if diverges || self.types.is_never(tail_expr.ty) {
+            self.types.never()
+        } else {
+            tail_expr.ty
+        };
+        stmts.push(Stmt::Expr(tail_expr));
+        self.scopes.pop();
+        Expr {
+            kind: ExprKind::Block(stmts),
+            ty: block_ty,
+            span,
+        }
+    }
+
+    pub(super) fn infer_match(
+        &mut self,
+        value: &ast::Expr,
+        arms: &[ast::MatchArm],
+        expected: Option<Ty>,
+        span: Span,
+    ) -> Expr {
+        let never = self.types.never();
+        let unit = self.types.unit();
+        let scrutinee = self.infer(value);
+        let scrut_scope = self.infer_expr_scope(&scrutinee);
+        let mut out = Vec::new();
+        let mut all_never = !arms.is_empty();
+        let (is_own_opaque, is_own_impl_callable) = match expected {
+            Some(exp) => {
+                let et = self.normalize(exp);
+                match self.types.data(et) {
+                    TyData::OpaqueReturn { owner, .. } if *owner == self.fn_ref => (true, false),
+                    TyData::ImplCallable { owner, .. } if *owner == self.fn_ref => (true, true),
+                    TyData::Unit
+                    | TyData::Bool
+                    | TyData::Never
+                    | TyData::Int(_)
+                    | TyData::Float(_)
+                    | TyData::Adt { .. }
+                    | TyData::Tuple(_)
+                    | TyData::Union(_)
+                    | TyData::Array { .. }
+                    | TyData::Slice(_)
+                    | TyData::Ref { .. }
+                    | TyData::ScopePtr { .. }
+                    | TyData::RawPtr { .. }
+                    | TyData::Opaque(_)
+                    | TyData::ErrorUnion { .. }
+                    | TyData::FnPtr { .. }
+                    | TyData::Closure { .. }
+                    | TyData::ImplCallable { .. }
+                    | TyData::OpaqueReturn { .. }
+                    | TyData::Dyn { .. }
+                    | TyData::BoxDyn { .. }
+                    | TyData::Param(_)
+                    | TyData::SelfParam
+                    | TyData::Assoc { .. }
+                    | TyData::ArrayConst { .. }
+                    | TyData::ConstParam(_)
+                    | TyData::ConstU32(_)
+                    | TyData::Type
+                    | TyData::Var(_)
+                    | TyData::Error => (false, false),
+                }
+            }
+            None => (false, false),
+        };
+        let mut result_ty: Option<Ty> = if is_own_opaque { None } else { expected };
+        for arm in arms {
+            self.scopes.push(Vec::new());
+            let pattern = self.pattern(&arm.pattern, scrutinee.ty, false);
+            if let Some(rs) = scrut_scope {
+                self.record_pat_scope(&pattern, rs);
+            }
+            let mut guard_refs = Vec::new();
+            let guard = arm.guard.as_ref().map(|g| {
+                let mut ref_mut_locals = std::collections::HashSet::new();
+                collect_ref_mut_bindings(&pattern, &mut ref_mut_locals);
+                let arm_entries = self.scopes.last().cloned().unwrap_or_default();
+                self.scopes.push(Vec::new());
+                for (name, arm_local) in arm_entries {
+                    let info = self.locals[arm_local.0 as usize].clone();
+                    let ty = self.types.shallow(info.ty);
+                    if ref_mut_locals.contains(&arm_local) {
+                        if let TyData::Ref { pointee, .. } = *self.types.data(ty) {
+                            let guard_ref_ty = self.types.intern(TyData::Ref {
+                                region: None,
+                                mutable: false,
+                                pointee,
+                            });
+                            let guard_local = self.declare(&name, guard_ref_ty, false, info.span);
+                            guard_refs.push((arm_local, guard_local));
+                        }
+                    } else if !self
+                        .items
+                        .is_copy_in_env(ty, &self.decl.generics, self.types)
+                    {
+                        let guard_ref_ty = self.types.intern(TyData::Ref {
+                            region: None,
+                            mutable: false,
+                            pointee: ty,
+                        });
+                        let guard_local = self.declare(&name, guard_ref_ty, false, info.span);
+                        guard_refs.push((arm_local, guard_local));
+                    }
+                }
+                let bool_ty = self.types.bool();
+                let ge = self.infer_expected(g, bool_ty);
+                let ge = self.coerce_value(ge, bool_ty, g.span);
+                self.scopes.pop();
+                Box::new(ge)
+            });
+            let mut body = match &arm.body {
+                ast::ArrowBody::Block(b) => self.block(b),
+                ast::ArrowBody::ValueBlock {
+                    block,
+                    tail,
+                    span: bspan,
+                } => self.value_block(block, tail, result_ty, *bspan),
+                ast::ArrowBody::Expression(x) => {
+                    if let Some(exp) = result_ty {
+                        let v = self.infer_expected(x, exp);
+                        self.coerce_value(v, exp, x.span)
+                    } else if is_own_impl_callable && let Some(hint) = expected {
+                        // Provide callable parameter-type hint without forcing premature coercion
+                        // into the opaque `ImplCallable` placeholder before arm unification.
+                        self.infer_expected(x, hint)
+                    } else {
+                        self.infer(x)
+                    }
+                }
+            };
+            self.scopes.pop();
+            if !self.types.is_never(body.ty) {
+                all_never = false;
+                if let Some(rt) = result_ty {
+                    body = self.coerce_value(body, rt, arm.span);
+                    self.unify(body.ty, rt, arm.span);
+                } else {
+                    result_ty = Some(body.ty);
+                }
+            }
+            out.push(Arm {
+                pattern,
+                guard,
+                guard_refs,
+                body,
+                span: arm.span,
+            });
+        }
+        let ty = if all_never {
+            never
+        } else {
+            result_ty.unwrap_or(unit)
+        };
+        Expr {
+            kind: ExprKind::Match {
+                scrutinee: Box::new(scrutinee),
+                arms: out,
+            },
+            ty,
+            span,
         }
     }
 

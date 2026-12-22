@@ -7,6 +7,6 @@ fn create<@a>(value:Pair~a)->Box<dyn Read,Context<@a>>!DynCreateError{
     return box_new::<dyn Read,Context<@a>>(Provider::<@a>{pointer:value.left^})
 }
 fn run<@a>(value:Pair~a)->i32{
-    match create(value){.err(_)=>{return 99},.ok(owner)=>{return owner.read()}}
+    create(value) match {.err(_)=>{return 99},.ok(owner)=>{return owner.read()}}
 }
 fn main()->i32{var value=Pair{left:42,right:99};return run(value~)-42}

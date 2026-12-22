@@ -21,7 +21,7 @@ use zil_syntax::ast;
 use crate::ModuleInput;
 use crate::items::{self, FnRoleSpec, Items, ModIdx};
 use crate::suspend_summary::compute_program_suspend_summaries;
-use crate::ty::{AdtRef, OpaqueKind, Ty, TyData, Types};
+use crate::ty::{AdtRef, OpaqueKind, TraitRef, Ty, TyData, Types};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Variance {
@@ -114,6 +114,35 @@ pub enum EffectiveSuspendCondition {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EffectiveCallableKind {
+    /// Consuming `Fn(...)` — least restrictive on callers, least capable on returns.
+    Once,
+    /// Exclusive `Fn~(...)` — intermediate capability.
+    Mut,
+    /// Shared `Fn^(...)` — most restrictive on callers, most capable on returns.
+    Shared,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EffectiveCallableBound {
+    pub kind: EffectiveCallableKind,
+    pub params: Vec<String>,
+    pub result: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EffectiveGenericBound {
+    pub copy: bool,
+    pub maybe_linear: bool,
+    pub send: bool,
+    pub share: bool,
+    pub const_ty: Option<String>,
+    pub callable: Option<EffectiveCallableBound>,
+    /// Canonical trait bounds (sorted and deduplicated, module-qualified).
+    pub traits: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EffectiveFnSig {
     pub name: String,
@@ -121,6 +150,10 @@ pub struct EffectiveFnSig {
     pub region_params: usize,
     pub param_types: Vec<String>,
     pub result_type: String,
+    /// Positional generic parameter bounds (covering both named `<T: ...>` and anonymous `#Trait`).
+    pub generic_bounds: Vec<EffectiveGenericBound>,
+    /// Declared capability bounds for opaque `#Trait` / `#Fn...` return types.
+    pub opaque_return_bounds: Option<EffectiveGenericBound>,
     pub receiver_contract: EffectiveReceiverContract,
     pub scope_contracts: Vec<EffectiveScopePerm>,
     pub callback_bounds: Vec<EffectiveCallbackBound>,
@@ -255,6 +288,53 @@ impl EffectiveModuleSignature {
                 hash_str(&mut h, p);
             }
             hash_str(&mut h, &func.result_type);
+            let hash_generic_bound = |h: &mut FingerprintBuilder, gb: &EffectiveGenericBound| {
+                h.update(&[
+                    u8::from(gb.copy),
+                    u8::from(gb.maybe_linear),
+                    u8::from(gb.send),
+                    u8::from(gb.share),
+                ]);
+                match &gb.const_ty {
+                    None => h.update(&[0]),
+                    Some(ct) => {
+                        h.update(&[1]);
+                        hash_str(h, ct);
+                    }
+                }
+                match &gb.callable {
+                    None => h.update(&[0]),
+                    Some(cb) => {
+                        h.update(&[1]);
+                        let kind_tag = match cb.kind {
+                            EffectiveCallableKind::Once => 0u8,
+                            EffectiveCallableKind::Mut => 1u8,
+                            EffectiveCallableKind::Shared => 2u8,
+                        };
+                        h.update(&[kind_tag]);
+                        h.update(&(cb.params.len() as u64).to_le_bytes());
+                        for cp in &cb.params {
+                            hash_str(h, cp);
+                        }
+                        hash_str(h, &cb.result);
+                    }
+                }
+                h.update(&(gb.traits.len() as u64).to_le_bytes());
+                for tr in &gb.traits {
+                    hash_str(h, tr);
+                }
+            };
+            h.update(&(func.generic_bounds.len() as u64).to_le_bytes());
+            for gb in &func.generic_bounds {
+                hash_generic_bound(&mut h, gb);
+            }
+            match &func.opaque_return_bounds {
+                None => h.update(&[0]),
+                Some(gb) => {
+                    h.update(&[1]);
+                    hash_generic_bound(&mut h, gb);
+                }
+            }
             match &func.receiver_contract {
                 EffectiveReceiverContract::None => h.update(&[0]),
                 EffectiveReceiverContract::Whole => h.update(&[1]),
@@ -546,6 +626,65 @@ pub fn extract_effective_signature(
             .map(|p| format_ty_canonical(p.ty, &collected, &types))
             .collect();
         let result_type = format_ty_canonical(fdecl.result, &collected, &types);
+        let generic_bounds: Vec<EffectiveGenericBound> = fdecl
+            .generics
+            .iter()
+            .map(|g| extract_generic_bound(g, &collected, &types))
+            .collect();
+        let opaque_return_bounds = match types.data(fdecl.result).clone() {
+            TyData::OpaqueReturn { owner, owner_args } => collected
+                .opaque_return_bounds(owner, &owner_args, &mut types)
+                .map(|g| extract_generic_bound(&g, &collected, &types)),
+            TyData::ImplCallable {
+                kind,
+                params,
+                result,
+                ..
+            } => Some(EffectiveGenericBound {
+                copy: false,
+                maybe_linear: false,
+                send: false,
+                share: false,
+                const_ty: None,
+                callable: Some(EffectiveCallableBound {
+                    kind: callable_kind_rank(kind),
+                    params: params
+                        .iter()
+                        .map(|p| format_ty_canonical(*p, &collected, &types))
+                        .collect(),
+                    result: format_ty_canonical(result, &collected, &types),
+                }),
+                traits: Vec::new(),
+            }),
+            TyData::Unit
+            | TyData::Bool
+            | TyData::Never
+            | TyData::Int(_)
+            | TyData::Float(_)
+            | TyData::Adt { .. }
+            | TyData::Tuple(_)
+            | TyData::Union(_)
+            | TyData::Array { .. }
+            | TyData::Slice(_)
+            | TyData::Ref { .. }
+            | TyData::ScopePtr { .. }
+            | TyData::RawPtr { .. }
+            | TyData::Opaque(_)
+            | TyData::ErrorUnion { .. }
+            | TyData::FnPtr { .. }
+            | TyData::Closure { .. }
+            | TyData::Dyn { .. }
+            | TyData::BoxDyn { .. }
+            | TyData::Param(_)
+            | TyData::SelfParam
+            | TyData::Assoc { .. }
+            | TyData::ArrayConst { .. }
+            | TyData::ConstParam(_)
+            | TyData::ConstU32(_)
+            | TyData::Type
+            | TyData::Var(_)
+            | TyData::Error => None,
+        };
 
         let receiver_contract = extract_receiver_contract(ast_fn, fdecl, &types);
 
@@ -580,6 +719,8 @@ pub fn extract_effective_signature(
                 region_params: fdecl.region_params.len(),
                 param_types,
                 result_type,
+                generic_bounds,
+                opaque_return_bounds,
                 receiver_contract,
                 scope_contracts,
                 callback_bounds,
@@ -738,11 +879,113 @@ pub fn check_effective_sig_compat(
             breaks.push(EffectiveSigBreak::RemovedItem { item: name.clone() });
             continue;
         };
-        if old_fn.param_types != new_fn.param_types || old_fn.result_type != new_fn.result_type {
+        if old_fn.type_params != new_fn.type_params
+            || old_fn.param_types != new_fn.param_types
+            || old_fn.result_type != new_fn.result_type
+        {
             breaks.push(EffectiveSigBreak::SignatureMismatch {
                 item: name.clone(),
                 detail: "parameter or return types changed".to_string(),
             });
+        }
+        // Contravariant generic parameter bounds (covers named `<T: ...>` and anonymous `#Trait`):
+        // upgrading must NOT require stricter bounds or replace required traits on callers.
+        for (pi, (ob, nb)) in old_fn
+            .generic_bounds
+            .iter()
+            .zip(new_fn.generic_bounds.iter())
+            .enumerate()
+        {
+            if (!ob.copy && nb.copy)
+                || (!ob.send && nb.send)
+                || (!ob.share && nb.share)
+                || (ob.maybe_linear && !nb.maybe_linear)
+                || ob.const_ty != nb.const_ty
+            {
+                breaks.push(EffectiveSigBreak::SignatureMismatch {
+                    item: name.clone(),
+                    detail: format!("generic parameter T{pi} tightened capability or const bound"),
+                });
+            }
+            for tr in &nb.traits {
+                if !ob.traits.contains(tr) {
+                    breaks.push(EffectiveSigBreak::SignatureMismatch {
+                        item: name.clone(),
+                        detail: format!(
+                            "generic parameter T{pi} added or changed trait bound `{tr}`"
+                        ),
+                    });
+                }
+            }
+            match (&ob.callable, &nb.callable) {
+                (None, None) => {}
+                (Some(_), None) => {}
+                (None, Some(_)) => {
+                    breaks.push(EffectiveSigBreak::SignatureMismatch {
+                        item: name.clone(),
+                        detail: format!("generic parameter T{pi} added callable bound"),
+                    });
+                }
+                (Some(oc), Some(nc)) => {
+                    if oc.params != nc.params || oc.result != nc.result || nc.kind > oc.kind {
+                        breaks.push(EffectiveSigBreak::SignatureMismatch {
+                            item: name.clone(),
+                            detail: format!(
+                                "generic parameter T{pi} changed or tightened callable bound"
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+        // Covariant opaque return bounds (`-> #Trait` / `-> #Fn...`):
+        // upgrading must NOT drop promised capabilities or weaken returned callable kind.
+        match (&old_fn.opaque_return_bounds, &new_fn.opaque_return_bounds) {
+            (None, None) => {}
+            (Some(ob), Some(nb)) => {
+                if (ob.copy && !nb.copy)
+                    || (ob.send && !nb.send)
+                    || (ob.share && !nb.share)
+                    || (!ob.maybe_linear && nb.maybe_linear)
+                {
+                    breaks.push(EffectiveSigBreak::SignatureMismatch {
+                        item: name.clone(),
+                        detail: "opaque return type dropped capability bound".to_string(),
+                    });
+                }
+                for tr in &ob.traits {
+                    if !nb.traits.contains(tr) {
+                        breaks.push(EffectiveSigBreak::SignatureMismatch {
+                            item: name.clone(),
+                            detail: format!("opaque return type dropped trait bound `{tr}`"),
+                        });
+                    }
+                }
+                match (&ob.callable, &nb.callable) {
+                    (None, None) => {}
+                    (Some(oc), Some(nc)) => {
+                        if oc.params != nc.params || oc.result != nc.result || nc.kind < oc.kind {
+                            breaks.push(EffectiveSigBreak::SignatureMismatch {
+                                item: name.clone(),
+                                detail: "opaque return callable signature changed or weakened"
+                                    .to_string(),
+                            });
+                        }
+                    }
+                    _ => {
+                        breaks.push(EffectiveSigBreak::SignatureMismatch {
+                            item: name.clone(),
+                            detail: "opaque return callable shape changed".to_string(),
+                        });
+                    }
+                }
+            }
+            _ => {
+                breaks.push(EffectiveSigBreak::SignatureMismatch {
+                    item: name.clone(),
+                    detail: "opaque return contract changed".to_string(),
+                });
+            }
         }
         if !old_fn.may_suspend && new_fn.may_suspend {
             breaks.push(EffectiveSigBreak::GainedMaySuspend { item: name.clone() });
@@ -951,7 +1194,8 @@ fn collect_sibling_borrows_in_type(
             collect_sibling_borrows_in_type(err, pub_fields, out);
         }
         ast::TypeKind::Function { params, result, .. }
-        | ast::TypeKind::ForeignFunction { params, result, .. } => {
+        | ast::TypeKind::ForeignFunction { params, result, .. }
+        | ast::TypeKind::Callable { params, result, .. } => {
             for p in params {
                 collect_sibling_borrows_in_type(p, pub_fields, out);
             }
@@ -959,7 +1203,7 @@ fn collect_sibling_borrows_in_type(
         }
         ast::TypeKind::Dyn { .. }
         | ast::TypeKind::ForScope { .. }
-        | ast::TypeKind::Impl(_)
+        | ast::TypeKind::AnonymousBound(_)
         | ast::TypeKind::MetaEval(_)
         | ast::TypeKind::MetaSplice(_)
         | ast::TypeKind::MetaBlock(_) => {}
@@ -1182,7 +1426,8 @@ fn find_fn_type_with_contract(ty: &ast::TypeRef) -> Option<&ast::Contract> {
         | ast::TypeKind::Union(_)
         | ast::TypeKind::ForScope { .. }
         | ast::TypeKind::Relaxed(_)
-        | ast::TypeKind::Impl(_)
+        | ast::TypeKind::AnonymousBound(_)
+        | ast::TypeKind::Callable { .. }
         | ast::TypeKind::MetaEval(_)
         | ast::TypeKind::MetaSplice(_)
         | ast::TypeKind::MetaBlock(_) => None,
@@ -1292,6 +1537,7 @@ fn accumulate_variances(
         | TyData::Opaque(_)
         | TyData::Closure { .. }
         | TyData::ImplCallable { .. }
+        | TyData::OpaqueReturn { .. }
         | TyData::Dyn { .. }
         | TyData::BoxDyn { .. }
         | TyData::SelfParam
@@ -1334,6 +1580,7 @@ fn ty_is_copy_simple(ty: Ty, items: &Items<'_>, types: &Types) -> bool {
         | TyData::Union(_)
         | TyData::Closure { .. }
         | TyData::ImplCallable { .. }
+        | TyData::OpaqueReturn { .. }
         | TyData::Dyn { .. }
         | TyData::BoxDyn { .. }
         | TyData::Param(_)
@@ -1376,6 +1623,7 @@ fn ty_is_stable_addr(ty: Ty, items: &Items<'_>, types: &Types) -> bool {
         | TyData::FnPtr { .. }
         | TyData::Closure { .. }
         | TyData::ImplCallable { .. }
+        | TyData::OpaqueReturn { .. }
         | TyData::Dyn { .. }
         | TyData::Param(_)
         | TyData::SelfParam
@@ -1444,6 +1692,7 @@ fn ty_needs_drop(ty: Ty, items: &Items<'_>, types: &Types, seen: &mut Vec<AdtRef
         | TyData::FnPtr { .. }
         | TyData::Closure { .. }
         | TyData::ImplCallable { .. }
+        | TyData::OpaqueReturn { .. }
         | TyData::Dyn { .. }
         | TyData::Param(_)
         | TyData::SelfParam
@@ -1528,19 +1777,170 @@ fn format_ty_canonical(ty: Ty, items: &Items<'_>, types: &Types) -> String {
                 format_ty_canonical(*result, items, types)
             )
         }
-        other @ (TyData::Union(_)
-        | TyData::Array { .. }
-        | TyData::Slice(_)
-        | TyData::Closure { .. }
-        | TyData::ImplCallable { .. }
-        | TyData::Dyn { .. }
-        | TyData::BoxDyn { .. }
-        | TyData::Assoc { .. }
+        TyData::OpaqueReturn { .. } => "#opaque".to_string(),
+        TyData::ImplCallable { .. } => "#opaque_callable".to_string(),
+        TyData::Array { element, length } => {
+            format!("[{};{length}]", format_ty_canonical(*element, items, types))
+        }
+        TyData::Slice(element) => format!("[{}]", format_ty_canonical(*element, items, types)),
+        TyData::Union(ts) => {
+            let parts: Vec<String> = ts
+                .iter()
+                .map(|t| format_ty_canonical(*t, items, types))
+                .collect();
+            format!("({})", parts.join("|"))
+        }
+        TyData::Dyn {
+            trait_ref,
+            trait_args,
+            trait_regions,
+            assoc_bindings,
+        } => format!(
+            "dyn {}",
+            format_trait_ref_canonical(
+                *trait_ref,
+                trait_args,
+                trait_regions,
+                assoc_bindings,
+                items,
+                types
+            )
+        ),
+        TyData::BoxDyn {
+            trait_ref,
+            trait_args,
+            trait_regions,
+            assoc_bindings,
+            context,
+        } => {
+            let ctx = context
+                .map(|c| format!(",{}", format_ty_canonical(c, items, types)))
+                .unwrap_or_default();
+            format!(
+                "Box<dyn {}{ctx}>",
+                format_trait_ref_canonical(
+                    *trait_ref,
+                    trait_args,
+                    trait_regions,
+                    assoc_bindings,
+                    items,
+                    types
+                )
+            )
+        }
+        TyData::Assoc {
+            base,
+            trait_ref,
+            name,
+        } => {
+            if let Some(tr) = trait_ref {
+                format!(
+                    "<{base} as {tr_name}>.{name}",
+                    base = format_ty_canonical(*base, items, types),
+                    tr_name = qualified_trait_name(*tr, items)
+                )
+            } else {
+                format!("{}.{name}", format_ty_canonical(*base, items, types))
+            }
+        }
+        other @ (TyData::Closure { .. }
         | TyData::ArrayConst { .. }
         | TyData::ConstParam(_)
         | TyData::ConstU32(_)
         | TyData::Type
         | TyData::Var(_)
         | TyData::Error) => format!("{other:?}"),
+    }
+}
+
+fn callable_kind_rank(kind: zil_ir::body::ClosureKind) -> EffectiveCallableKind {
+    match kind {
+        zil_ir::body::ClosureKind::FnOnce => EffectiveCallableKind::Once,
+        zil_ir::body::ClosureKind::FnMut => EffectiveCallableKind::Mut,
+        zil_ir::body::ClosureKind::Fn => EffectiveCallableKind::Shared,
+    }
+}
+
+fn qualified_trait_name(tr: TraitRef, items: &Items<'_>) -> String {
+    let decl = items.trait_decl(tr);
+    let mod_path = &items.modules[decl.module.0 as usize].path;
+    if mod_path.is_empty() || decl.name.contains('.') {
+        decl.name.clone()
+    } else {
+        format!("{mod_path}.{}", decl.name)
+    }
+}
+
+fn format_trait_ref_canonical(
+    tr: TraitRef,
+    trait_args: &[Ty],
+    trait_regions: &[Option<u32>],
+    assoc_bindings: &[(String, Ty)],
+    items: &Items<'_>,
+    types: &Types,
+) -> String {
+    let qname = qualified_trait_name(tr, items);
+    let mut parts: Vec<String> = trait_regions
+        .iter()
+        .map(|r| r.map(|i| format!("@r{i}")).unwrap_or_else(|| "@_".into()))
+        .collect();
+    parts.extend(
+        trait_args
+            .iter()
+            .map(|a| format_ty_canonical(*a, items, types)),
+    );
+    let mut assoc: Vec<String> = assoc_bindings
+        .iter()
+        .map(|(n, t)| format!("{n}={}", format_ty_canonical(*t, items, types)))
+        .collect();
+    assoc.sort();
+    parts.extend(assoc);
+    if parts.is_empty() {
+        qname
+    } else {
+        format!("{qname}<{}>", parts.join(","))
+    }
+}
+
+fn extract_generic_bound(
+    g: &items::GenericInfo,
+    items: &Items<'_>,
+    types: &Types,
+) -> EffectiveGenericBound {
+    let mut traits: Vec<String> = g
+        .traits
+        .iter()
+        .map(|tb| {
+            format_trait_ref_canonical(
+                tb.trait_ref,
+                &tb.trait_args,
+                &[],
+                &tb.assoc_bindings,
+                items,
+                types,
+            )
+        })
+        .collect();
+    traits.sort();
+    traits.dedup();
+    let callable = g
+        .callable
+        .as_ref()
+        .map(|(kind, params, result)| EffectiveCallableBound {
+            kind: callable_kind_rank(*kind),
+            params: params
+                .iter()
+                .map(|p| format_ty_canonical(*p, items, types))
+                .collect(),
+            result: format_ty_canonical(*result, items, types),
+        });
+    EffectiveGenericBound {
+        copy: g.copy,
+        maybe_linear: g.maybe_linear,
+        send: g.send,
+        share: g.share,
+        const_ty: g.const_ty.map(|t| format_ty_canonical(t, items, types)),
+        callable,
+        traits,
     }
 }

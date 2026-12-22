@@ -202,6 +202,7 @@ pub fn eval_ct_type_expr<'a>(
         },
         closures: Vec::new(),
         opaque_return: None,
+        opaque_return_ty: None,
     };
     let mut b = Builder::new(
         &mut ct_mono,
@@ -601,6 +602,16 @@ pub(super) fn hash_canonical_ty(
                 hash_canonical_ty(types, items, *a, h, next);
             }
         }
+        TyData::OpaqueReturn { owner, owner_args } => {
+            h.update(&[30]);
+            let name = &items.func(*owner).name;
+            h.update(&(name.len() as u32).to_le_bytes());
+            h.update(name.as_bytes());
+            h.update(&(owner_args.len() as u32).to_le_bytes());
+            for a in owner_args {
+                hash_canonical_ty(types, items, *a, h, next);
+            }
+        }
         TyData::Dyn {
             trait_ref,
             trait_args,
@@ -903,6 +914,14 @@ pub(super) fn format_mono_ty(
             ..
         } => {
             out.push_str(&format!("impl_fn({}#{:?}", items.func(*owner).name, kind));
+            for a in owner_args {
+                out.push(',');
+                format_mono_ty(types, items, *a, out, depth + 1, max_depth);
+            }
+            out.push(')');
+        }
+        TyData::OpaqueReturn { owner, owner_args } => {
+            out.push_str(&format!("opaque_ret({}", items.func(*owner).name));
             for a in owner_args {
                 out.push(',');
                 format_mono_ty(types, items, *a, out, depth + 1, max_depth);

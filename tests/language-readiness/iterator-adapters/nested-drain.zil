@@ -18,5 +18,5 @@ fn run()->i32!void {
     return total
 }
 fn main()->i32 {
-    match run(){.err(_)=>{return 1},.ok(total)=>{return total-42}}
+    run() match {.err(_)=>{return 1},.ok(total)=>{return total-42}}
 }

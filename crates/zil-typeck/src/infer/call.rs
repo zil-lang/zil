@@ -645,6 +645,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             | TyData::FnPtr { .. }
                             | TyData::Closure { .. }
                             | TyData::ImplCallable { .. }
+                            | TyData::OpaqueReturn { .. }
                             | TyData::Dyn { .. }
                             | TyData::BoxDyn { .. }
                             | TyData::Param(_)
@@ -743,6 +744,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                 | TyData::FnPtr { .. }
                                 | TyData::Closure { .. }
                                 | TyData::ImplCallable { .. }
+                                | TyData::OpaqueReturn { .. }
                                 | TyData::Dyn { .. }
                                 | TyData::BoxDyn { .. }
                                 | TyData::Param(_)
@@ -2867,13 +2869,50 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 }
             }
             let resolved_self_ty = self_ty;
-            let found_trait = if let TyData::Param(param_idx) = *self.types.data(self_ty) {
-                let bounds = self
-                    .decl
-                    .generics
-                    .get(param_idx as usize)
-                    .map(|g| g.traits.clone())
-                    .unwrap_or_default();
+            let bounded_traits = match self.types.data(self_ty).clone() {
+                TyData::Param(param_idx) => Some(
+                    self.decl
+                        .generics
+                        .get(param_idx as usize)
+                        .map(|g| g.traits.clone())
+                        .unwrap_or_default(),
+                ),
+                TyData::OpaqueReturn { owner, owner_args } => Some(
+                    self.items
+                        .opaque_return_bounds(owner, &owner_args, self.types)
+                        .map(|g| g.traits)
+                        .unwrap_or_default(),
+                ),
+                TyData::Unit
+                | TyData::Bool
+                | TyData::Never
+                | TyData::Int(_)
+                | TyData::Float(_)
+                | TyData::Adt { .. }
+                | TyData::Tuple(_)
+                | TyData::Union(_)
+                | TyData::Array { .. }
+                | TyData::Slice(_)
+                | TyData::Ref { .. }
+                | TyData::ScopePtr { .. }
+                | TyData::RawPtr { .. }
+                | TyData::Opaque(_)
+                | TyData::ErrorUnion { .. }
+                | TyData::FnPtr { .. }
+                | TyData::Closure { .. }
+                | TyData::ImplCallable { .. }
+                | TyData::Dyn { .. }
+                | TyData::BoxDyn { .. }
+                | TyData::SelfParam
+                | TyData::Assoc { .. }
+                | TyData::ArrayConst { .. }
+                | TyData::ConstParam(_)
+                | TyData::ConstU32(_)
+                | TyData::Type
+                | TyData::Var(_)
+                | TyData::Error => None,
+            };
+            let found_trait = if let Some(bounds) = bounded_traits {
                 let mut found = None;
                 'search_bounds: for bound in &bounds {
                     let closure = self
@@ -2898,7 +2937,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     }
                 }
                 if found.is_none() {
-                    // Also allow blanket impls whose bounds are satisfied by `Param(param_idx)`.
+                    // Also allow blanket impls whose bounds are satisfied by `Param` or `OpaqueReturn`.
                     let env_generics = &self.decl.generics;
                     found = self.items.trait_impls.iter().find_map(|imp| {
                         let impl_args =
@@ -3118,36 +3157,16 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 span,
             )
         } else {
-            let callable_sig: Option<(ClosureKind, Vec<Ty>, Ty)> = if let TyData::Closure {
-                kind,
-                params,
-                result,
-                ..
-            }
-            | TyData::ImplCallable {
-                kind,
-                params,
-                result,
-                ..
-            } =
-                self.types.data(ct).clone()
-            {
-                Some((kind, params, result))
-            } else if let TyData::Param(idx) = self.types.data(ct) {
-                self.decl
-                    .generics
-                    .get(*idx as usize)
-                    .and_then(|g| g.callable.clone())
-            } else {
-                None
-            };
-            if let Some((kind, params, result)) = callable_sig {
+            if let Some((kind, params, result, src)) = self.callable_view(ct) {
                 let mode = match kind {
                     ClosureKind::Fn => ClosureCallMode::Shared,
                     ClosureKind::FnMut => ClosureCallMode::Mut,
                     ClosureKind::FnOnce => ClosureCallMode::Once,
                 };
-                if mode == ClosureCallMode::Mut && is_place(&callee_expr.kind) {
+                if mode == ClosureCallMode::Mut
+                    && src == CallableSource::Direct
+                    && is_place(&callee_expr.kind)
+                {
                     self.check_mutable_place(&callee_expr, "called as a mutable closure");
                 }
                 if arguments.len() != params.len() {
@@ -3164,7 +3183,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 }
                 let mut args = Vec::new();
                 for (a, p) in arguments.iter().zip(&params) {
-                    let v = self.infer(&a.value);
+                    let v = self.infer_expected(&a.value, *p);
                     args.push(self.coerce_arg(v, *p, a.span));
                 }
                 Expr {

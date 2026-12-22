@@ -4,9 +4,9 @@ trait Counter{fn step(self:Self~)->i32;}
 impl<@a> Counter for Provider<@a>{
     fn step(self:Self~)->i32{self.count+=1;return self.count+self.pointer.*}
 }
-fn keep<F:FnMut()->i32>(input:F)->F{return input}
+fn keep<F:Fn~()->i32>(input:F)->F{return input}
 fn run<@a>(data:i32^a)->i32{
-    match box_new::<dyn Counter,Context<@a>>(Provider::<@a>{pointer:data,count:0}){
+    box_new::<dyn Counter,Context<@a>>(Provider::<@a>{pointer:data,count:0}) match {
         .err(_)=>{return 99},
         .ok(owner)=>{
             var current=owner;

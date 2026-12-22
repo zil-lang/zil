@@ -22,9 +22,10 @@ mod ty;
 
 pub use build::Limits;
 pub use effective_sig::{
-    EffectiveAdtSig, EffectiveCallbackBound, EffectiveFnSig, EffectiveModuleSignature,
-    EffectiveReceiverContract, EffectiveScopePerm, EffectiveSigBreak, EffectiveSuspendCondition,
-    EffectiveTraitSig, Variance, check_effective_sig_compat, extract_effective_signature,
+    EffectiveAdtSig, EffectiveCallableBound, EffectiveCallableKind, EffectiveCallbackBound,
+    EffectiveFnSig, EffectiveGenericBound, EffectiveModuleSignature, EffectiveReceiverContract,
+    EffectiveScopePerm, EffectiveSigBreak, EffectiveSuspendCondition, EffectiveTraitSig, Variance,
+    check_effective_sig_compat, extract_effective_signature,
 };
 pub use incremental::{
     IncrementalBaseline, ModuleDepRecord, compute_module_dep_records, compute_reusable_modules,
@@ -197,6 +198,10 @@ pub fn lower_program_incremental(
     if !diags.is_empty() {
         return Err(diags);
     }
+    infer::check_opaque_return_cycles(&items, &types, &thir, &mut diags);
+    if !diags.is_empty() {
+        return Err(diags);
+    }
     infer::check_defer_suspend_effects(&items, &types, &thir, &mut diags);
     if !diags.is_empty() {
         return Err(diags);
@@ -358,6 +363,10 @@ fn lower_program_with_baseline(
             thir::FnRef(i as u32),
         );
     }
+    if !diags.is_empty() {
+        return Err(diags);
+    }
+    infer::check_opaque_return_cycles(&items, &types, &thir, &mut diags);
     if !diags.is_empty() {
         return Err(diags);
     }

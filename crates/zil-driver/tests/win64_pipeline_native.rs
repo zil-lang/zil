@@ -56,7 +56,7 @@ fn maybe_compute(fail: bool) -> i32!ErrKind {
 
 fn main() -> i32 {
     var s: i32 = 0
-    match box_new::<dyn Scorer>(Counter { base: 7 }) {
+    box_new::<dyn Scorer>(Counter { base: 7 }) match {
         .ok(obj) => { s = eval_dyn(obj^) }
         .err(_) => { s = 0 }
     }
@@ -78,12 +78,12 @@ fn main() -> i32 {
 
     let add_one = (n: i32) -> i32 => { return n + 1 }
     var ok_val: i32 = 0
-    match maybe_compute(false) {
+    maybe_compute(false) match {
         .ok(v) => { ok_val = v }
         .err(_) => { ok_val = 0 }
     }
     var err_val: i32 = 0
-    match maybe_compute(true) {
+    maybe_compute(true) match {
         .ok(v) => { err_val = v }
         .err(_) => { err_val = 2 }
     }
@@ -145,7 +145,7 @@ fn scoped_cleanup(should_fail: bool) -> i32!Fail {
 
 fn main() -> i32 {
     var d: i32 = 0
-    match box_new::<dyn Value>(Boxed { n: 10 }) {
+    box_new::<dyn Value>(Boxed { n: 10 }) match {
         .ok(obj) => { d = read_dyn(obj^) }
         .err(_) => { d = 0 }
     }
@@ -164,12 +164,12 @@ fn main() -> i32 {
     st.pop()
 
     var r1: i32 = 0
-    match scoped_cleanup(true) {
+    scoped_cleanup(true) match {
         .ok(v) => { r1 = v }
         .err(_) => { r1 = 1 }
     }
     var r2: i32 = 0
-    match scoped_cleanup(false) {
+    scoped_cleanup(false) match {
         .ok(v) => { r2 = v }
         .err(_) => { r2 = 0 }
     }
@@ -249,7 +249,7 @@ fn task_body(x: i32) -> i32 {
 
 fn main() -> i32 {
     var acc: i32 = 0
-    match mutex_create(4) {
+    mutex_create(4) match {
         .ok(m) => {
             let r1 = blocking(() => worker(m))
             acc = r1 + 5

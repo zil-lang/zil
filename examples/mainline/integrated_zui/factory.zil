@@ -7,7 +7,7 @@ impl Drop for Model {
     fn drop(self~) { io.emit(82); }
 }
 
-pub fn make(seed: i64) -> impl FnMut(api.Event) -> i64 {
+pub fn make(seed: i64) -> #Fn~(api.Event) -> i64 {
     let init = (event: api.Event) =>
         model.unpack(event) + #(i64(2) << i64(1));
     let prepared = api.initialize(init^, model.pack(seed));

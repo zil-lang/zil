@@ -30,7 +30,7 @@ pub fn checked(items:Items)->Items{
     }
     return items
 }
-pub fn marker(label:i32)->impl Fn(i32)->i32{
+pub fn marker(label:i32)->#Fn^(i32)->i32{
     let mark=Mark{code:label}
     return move(value:i32)->i32=>{emit(mark.code+32);return value+mark.code}
 }

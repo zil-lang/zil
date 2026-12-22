@@ -1,4 +1,4 @@
-fn make<@a>(value:i32~a)->impl FnOnce()->i32~{
+fn make<@a>(value:i32~a)->#Fn()->i32~{
  return move()=>value
 }
 fn main()->i32{

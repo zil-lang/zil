@@ -1,4 +1,4 @@
-fn make()->impl FnMut([u8]^)->u8{
+fn make()->#Fn~([u8]^)->u8{
  var text="abc"
  return move(ignored:[u8]^)=>{let size=ignored.len();let old=text[0];text="def";return old}
 }

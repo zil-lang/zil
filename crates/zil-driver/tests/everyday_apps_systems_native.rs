@@ -442,14 +442,14 @@ struct ServerState {
 impl !Send for ServerState {}
 
 fn server_worker(st: ServerState) -> i32 {
-    match st.listener.local_port() {
+    st.listener.local_port() match {
         .ok(_) => { return 0 },
         .err(_) => { return 1 }
     }
 }
 
 fn main() -> i32 {
-    match net.TcpListener.bind(net.localhost(), 0) {
+    net.TcpListener.bind(net.localhost(), 0) match {
         .err(_) => { return 1 },
         .ok(listener) => {
             let st = ServerState { listener: listener }
@@ -500,20 +500,20 @@ import std.string
 fn main() -> i32 {
     var names: Vec<string.String> = Vec.new()
     names.reserve(4)
-    match string.from_utf8("core", 64) {
+    string.from_utf8("core", 64) match {
         .err(_) => { return 1 },
         .ok(first) => {
-            match names.try_push(first) {
+            names.try_push(first) match {
                 .err(_) => { return 2 },
                 .ok(_) => {}
             }
         }
     }
     let borrowed = names.at(0)
-    match string.from_utf8("net", 64) {
+    string.from_utf8("net", 64) match {
         .err(_) => { return 3 },
         .ok(second) => {
-            match names.try_push(second) {
+            names.try_push(second) match {
                 .err(_) => { return 4 },
                 .ok(_) => {}
             }

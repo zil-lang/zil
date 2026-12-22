@@ -1,6 +1,6 @@
 struct Tag<@s>{p:i64^s}
 struct Mark{n:i32}
-fn dispatch<@s,F:FnOnce(Tag<@s>^)->i32,G:FnMut(Tag<@s>^)->i32>(f:F,g:G~,x:Tag<@s>^)->i32{
+fn dispatch<@s,F:Fn(Tag<@s>^)->i32,G:Fn~(Tag<@s>^)->i32>(f:F,g:G~,x:Tag<@s>^)->i32{
     var n=0;
     var total=0;
     while n<3{total=total+g(x);n=n+1}

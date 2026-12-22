@@ -12,7 +12,7 @@ pub fn other(code: i32) -> Other!void {
     if !bytes.push(u8(code)) { return () }
     return Other { ticket: Ticket { code: code }, bytes: bytes, value: i64(code) }
 }
-pub fn callback() -> impl FnMut() -> i32 {
+pub fn callback() -> #Fn~() -> i32 {
     let ticket = Ticket { code: 72 }
     var count = 0
     return move () -> i32 => { count += 1; return count + ticket.code - 72 }

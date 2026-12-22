@@ -226,7 +226,7 @@ fn main() -> i32 {
     if atomic_load_ordered(ctr.closed^, MemoryOrder.SeqCst) != 3 { return 6; }
 
     // 4. Error propagation `!` calls close() once.
-    match iter_err_helper(ctr^) {
+    iter_err_helper(ctr^) match {
         .ok(_) => return 7,
         .err(e) => {
             if e != 9 { return 8; }
@@ -329,7 +329,7 @@ fn main() -> i32 {
         yield_now();
         yield_now();
         let res = waiter.cancel();
-        match res {
+        res match {
             Option.Some(_) => { return 4; }
             Option.None() => {}
         }
@@ -352,7 +352,7 @@ fn main() -> i32 {
     var acc: i32 = 0;
     var count: i32 = 0;
     loop {
-        match ch.recv() {
+        ch.recv() match {
             Option.Some(v) => {
                 count += 1;
                 if v != count * 10 { return 6; }
@@ -372,7 +372,7 @@ fn main() -> i32 {
         a = ready_val(100) => a,
         b = ch2.recv() => {
             var out: i32 = -1;
-            match b {
+            b match {
                 Option.Some(v) => { out = v; }
                 Option.None() => { out = -1; }
             }
@@ -381,7 +381,7 @@ fn main() -> i32 {
     };
     if winner != 100 { return 9; }
     // The buffered item 42 must still be intact in ch2!
-    match ch2.try_recv() {
+    ch2.try_recv() match {
         Option.Some(v) => {
             if v != 42 { return 10; }
         }
@@ -395,7 +395,7 @@ fn main() -> i32 {
         a = yield_val(77) => a,
         b = ch3.recv() => {
             var out: i32 = -1;
-            match b {
+            b match {
                 Option.Some(v) => { out = v; }
                 Option.None() => { out = -1; }
             }
@@ -404,7 +404,7 @@ fn main() -> i32 {
     };
     if win2 != 77 { return 12; }
     let _ = ch3.try_send(88);
-    match ch3.try_recv() {
+    ch3.try_recv() match {
         Option.Some(v) => {
             if v != 88 { return 13; }
         }
@@ -432,7 +432,7 @@ fn main() -> i32 {
         set.add(go@s { yield_now(); return 30; });
         var total: i32 = 0;
         loop {
-            match set.next() {
+            set.next() match {
                 Option.Some(v) => { total += v; }
                 Option.None() => { break; }
             }
@@ -456,7 +456,7 @@ fn main() -> i32 {
         });
         var tot: i32 = 0;
         loop {
-            match set.next() {
+            set.next() match {
                 Option.Some(v) => { tot += v; }
                 Option.None() => { break; }
             }
@@ -470,7 +470,7 @@ fn main() -> i32 {
         () -> i32!i32 => { yield_now(); return .ok(12); },
         () -> i32!i32 => { return .ok(30); },
     );
-    match joined {
+    joined match {
         .ok((a, b)) => {
             if a + b != 42 { return 3; }
         }
@@ -492,7 +492,7 @@ fn main() -> i32 {
             return .err(55);
         },
     );
-    match failed {
+    failed match {
         .ok(_) => return 5,
         .err(e) => {
             if e != 55 { return 6; }
@@ -501,18 +501,18 @@ fn main() -> i32 {
     if atomic_load_ordered(sibling_cleaned^, MemoryOrder.SeqCst) != 1 { return 7; }
 
     // 5. timeout_ms: fast work succeeds; slow work times out and cleans up.
-    match task.timeout_ms(500u64, () -> i32 => { yield_now(); return 123; }) {
+    task.timeout_ms(500u64, () -> i32 => { yield_now(); return 123; }) match {
         Option.Some(v) => {
             if v != 123 { return 8; }
         }
         Option.None() => return 9,
     }
     let slow_cleaned = AtomicI32.new(0);
-    match task.timeout_ms(10u64, () -> i32 => {
+    task.timeout_ms(10u64, () -> i32 => {
         defer { atomic_store_ordered(slow_cleaned^, 1, MemoryOrder.SeqCst); }
         task.sleep_ms(5000u64);
         return 1;
-    }) {
+    }) match {
         Option.Some(_) => return 10,
         Option.None() => {}
     }
@@ -598,7 +598,7 @@ fn main() -> i32 {
         yield_now();
     }
     let res = blk_task.cancel();
-    match res {
+    res match {
         Option.Some(_) => return 2,
         Option.None() => {}
     }
@@ -625,7 +625,7 @@ fn main() -> i32 {
     let consumer = go {
         var sum: i32 = 0;
         loop {
-            match stress_ch.recv() {
+            stress_ch.recv() match {
                 Option.Some(v) => {
                     sum += v;
                     let _ = atomic_fetch_add_ordered(completed^, 1, MemoryOrder.SeqCst);
@@ -810,7 +810,7 @@ fn main() -> i32 { return bad(); }
         "neg_blocking_across_mutex_guard",
         r#"
 fn main() -> i32 {
-    match mutex_create(1i32) {
+    mutex_create(1i32) match {
         .ok(m) => {
             let g = mutex_lock(m^);
             let v = blocking(() -> i32 => 2);
@@ -889,7 +889,7 @@ fn main() -> i32 {
     };
     sig.wait();
     var v: i32 = 0;
-    match ch.recv() {
+    ch.recv() match {
         Option.Some(n) => { v = n; }
         Option.None() => { v = 0; }
     }

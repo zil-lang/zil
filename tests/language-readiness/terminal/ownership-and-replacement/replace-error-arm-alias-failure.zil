@@ -12,11 +12,11 @@ fn prepare(prepared:R,n:i32)->R{return R{code:n}}
 fn work(ok:bool)->i32!F{
     var value=make(ok);
     let input=value~;
-    match input.*{
+    input.* match {
         .ok(p~)=>{p.owner=prepare(R{code:66},fail()!);return p.n},
         .err(_)=>{return 0}
     }
 }
 fn result()->i32{
-    match work(true){.ok(_)=>{return 0},.err(_)=>{return 42}}
+    work(true) match {.ok(_)=>{return 0},.err(_)=>{return 42}}
 }

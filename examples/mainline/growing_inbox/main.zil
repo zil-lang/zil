@@ -15,7 +15,7 @@ impl Layout for Cursor {
     }
     fn position()->i64 {return .row*80+.column}
 }
-fn layout()->impl FnMut(i32)->i64 {
+fn layout()->#Fn~(i32)->i64 {
     var cursor=Cursor{column:0,row:0,events:0}
     return move(event:i32)->i64=>{
         if event == -1 {return cursor.events}

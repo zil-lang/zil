@@ -3,12 +3,12 @@ import std.int as number
 import std.iter
 import std.owning_entries
 import std.owning_hash_map
-fn make(value:u32^)->impl Fn()->u32 {return move()=>value.*}
-fn relay<F:Fn()->u32>(value:F)->F {return value}
+fn make(value:u32^)->#Fn^()->u32 {return move()=>value.*}
+fn relay<F:Fn^()->u32>(value:F)->F {return value}
 fn run()->i32!void {
     let text=[52u8,50u8]
     var expected=0u32
-    match number.parse_u32(text[..]^){.ok(value)=>{expected=value},.err(_)=>{return 1}}
+    number.parse_u32(text[..]^) match {.ok(value)=>{expected=value},.err(_)=>{return 1}}
     let offset=records.echo(21u32)
     let read=relay(make(offset^))
     var map=owning_hash_map.new::<records.Key,records.Packet>()
@@ -16,11 +16,11 @@ fn run()->i32!void {
     while next<23u32 {
         let value=records.packet(next)!
         let entry=owning_entries.Entry::<records.Key,records.Packet>{key:records.Key{id:next},value:value}
-        match owning_hash_map.insert::<records.Key,records.Packet>(map~,entry){.ok(_)=>{},.err(_)=>{return 2}}
+        owning_hash_map.insert::<records.Key,records.Packet>(map~,entry) match {.ok(_)=>{},.err(_)=>{return 2}}
         next+=1u32
     }
     let query=records.Key{id:read()}
-    match owning_hash_map.get::<records.Key,records.Packet>(map^,query^){Option.Some(found)=>{if records.amount(found)!=21u32{return 3}},Option.None()=>{return 4}}
+    owning_hash_map.get::<records.Key,records.Packet>(map^,query^) match {Option.Some(found)=>{if records.amount(found)!=21u32{return 3}},Option.None()=>{return 4}}
     let entries=owning_hash_map.into_entries(map)
     let input=iter.into_iter(entries)
     let minimum=21u32
@@ -34,7 +34,7 @@ fn run()->i32!void {
     return 0
 }
 fn main()->i32 {
-    match run(){.ok(code)=>{return code},.err(_)=>{return 7}}
+    run() match {.ok(code)=>{return code},.err(_)=>{return 7}}
 }
 #[test]
 fn inventory_pipeline()->bool {return main()==0}

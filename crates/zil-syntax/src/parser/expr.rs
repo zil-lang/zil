@@ -139,6 +139,98 @@ impl Parser<'_> {
             Ok(ArrowBody::Expression(Box::new(self.expr(true)?)))
         }
     }
+    pub(super) fn match_arm_body(&mut self) -> P<ArrowBody> {
+        if self.at(Symbol::LBrace) {
+            let mut body = self.block(true)?;
+            let block_end = body.span.end;
+            if let Some(Stmt {
+                kind: StmtKind::Expression(tail),
+                ..
+            }) = body.statements.pop_if(|last| {
+                if let StmtKind::Expression(expr) = &last.kind {
+                    let first = self
+                        .tokens
+                        .partition_point(|t| t.span.start < expr.span.end);
+                    !self.tokens[first..]
+                        .iter()
+                        .take_while(|t| t.span.start < block_end)
+                        .any(|t| t.kind == TokenKind::Symbol(Symbol::Semicolon))
+                } else {
+                    false
+                }
+            }) {
+                let span = body.span;
+                return Ok(ArrowBody::ValueBlock {
+                    block: body,
+                    tail: Box::new(tail),
+                    span,
+                });
+            }
+            Ok(ArrowBody::Block(body))
+        } else {
+            Ok(ArrowBody::Expression(Box::new(self.expr(true)?)))
+        }
+    }
+    pub(super) fn match_body(&mut self) -> P<Vec<MatchArm>> {
+        self.expect(Symbol::LBrace)?;
+        self.scoped(false, |p| {
+            let mut arms = Vec::new();
+            p.separators();
+            while !p.at(Symbol::RBrace) {
+                let start = p.peek().span;
+                let pattern = p.pattern()?;
+                let guard = if p.eat_word("if") {
+                    Some(p.expr(false)?)
+                } else {
+                    None
+                };
+                p.expect(Symbol::FatArrow)?;
+                p.newlines();
+                let body = p.match_arm_body()?;
+                p.field_end()?;
+                arms.push(MatchArm {
+                    pattern,
+                    guard,
+                    body,
+                    span: p.span_from(start),
+                });
+                p.separators();
+            }
+            p.expect(Symbol::RBrace)?;
+            Ok(arms)
+        })
+    }
+    fn postfix_match_across_newline(&self) -> Option<usize> {
+        let mut i = self.pos;
+        while self
+            .tokens
+            .get(i)
+            .is_some_and(|t| t.kind == TokenKind::Newline)
+        {
+            i += 1;
+        }
+        let match_tok = self.tokens.get(i)?;
+        if match_tok.kind != TokenKind::Identifier || self.text(match_tok) != "match" {
+            return None;
+        }
+        let mut j = i + 1;
+        while self
+            .tokens
+            .get(j)
+            .is_some_and(|t| t.kind == TokenKind::Newline)
+        {
+            j += 1;
+        }
+        if self
+            .tokens
+            .get(j)
+            .is_some_and(|t| t.kind == TokenKind::Symbol(Symbol::LBrace))
+        {
+            Some(i)
+        } else {
+            None
+        }
+    }
     fn pratt(&mut self, min: u8, record: bool) -> P<Expr> {
         self.nested(|p| p.pratt_inner(min, record))
     }
@@ -148,9 +240,44 @@ impl Parser<'_> {
     }
     fn pratt_tail(&mut self, mut left: Expr, min: u8, record: bool) -> P<Expr> {
         let mut chain_depth = 0usize;
+        let pipe_prec = entry(NodeForm::Pipeline).precedence;
         let cmp_prec = entry(NodeForm::Equal).precedence;
         let range_prec = entry(NodeForm::Range).precedence;
         loop {
+            if min <= pipe_prec {
+                let matched_pos = if self.at_word("match") {
+                    Some(self.pos)
+                } else if self.peek().kind == TokenKind::Newline {
+                    self.postfix_match_across_newline()
+                } else {
+                    None
+                };
+                if let Some(mpos) = matched_pos {
+                    chain_depth += 1;
+                    if chain_depth >= self.limits.max_call_depth {
+                        self.diagnostics.push(Diagnostic::limit(
+                            Phase::Parse,
+                            "expression chain nesting limit exceeded",
+                            Some(self.tokens[mpos].span),
+                        ));
+                        return Err(());
+                    }
+                    self.pos = mpos;
+                    self.bump();
+                    self.newlines();
+                    let arms = self.match_body()?;
+                    let span = left.span.join(self.last);
+                    left = Expr {
+                        semantic: Default::default(),
+                        kind: ExprKind::Match {
+                            value: Box::new(left),
+                            arms,
+                        },
+                        span,
+                    };
+                    continue;
+                }
+            }
             let token = self.peek();
             if self.type_const_expression
                 && matches!(
@@ -540,6 +667,21 @@ impl Parser<'_> {
                     "E-PARSE-HASH-DISPATCH",
                     "expression `#` must be followed by `(`, `{`, or an extension name `#name { ... }`",
                 );
+            }
+        } else if self.at_word("match") {
+            if !self.legacy_09_compat {
+                return self.fail(
+                    "E-PARSE-LEGACY-MATCH",
+                    "prefix `match value { ... }` has been replaced by postfix `value match { ... }` (run `zil fix` to migrate)",
+                );
+            }
+            self.bump();
+            let value = self.expr(false)?;
+            self.newlines();
+            let arms = self.match_body()?;
+            ExprKind::Match {
+                value: Box::new(value),
+                arms,
             }
         } else if self.peek().kind == TokenKind::Identifier {
             ExprKind::Name(self.ident()?)

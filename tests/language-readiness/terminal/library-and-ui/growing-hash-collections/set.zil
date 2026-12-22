@@ -8,7 +8,7 @@ fn records()->i32!pod_hash_map.Error {
     var set:pod_hash_set.PodHashSet<Key>=created
     if !pod_hash_set.insert(set~,Key{id:0,domain:1},equal^,hash^)! {return 1}
     if pod_hash_set.insert_growing(set~,Key{id:0,domain:1},equal^,hash^)! || pod_hash_set.capacity(set^)!=1 {return 2}
-    match pod_hash_set.insert(set~,Key{id:1,domain:1},equal^,hash^) {.ok(_)=>{return 3},.err(error)=>{match error {pod_hash_map.Error.Capacity()=>{},_=>{return 4}}}}
+    pod_hash_set.insert(set~,Key{id:1,domain:1},equal^,hash^) match {.ok(_)=>{return 3},.err(error)=>{error match {pod_hash_map.Error.Capacity()=>{},_=>{return 4}}}}
     var at:i64=1
     while at<24 {
         let key=Key{id:at,domain:at%4}
@@ -22,7 +22,7 @@ fn records()->i32!pod_hash_map.Error {
         var domain=at%4
         if at==0 {domain=1}
         if !pod_hash_set.contains(set^,Key{id:at,domain:domain},equal^,hash^) {return 7}
-        match pod_hash_set.key_at(set^,at) {Option.None()=>{return 8},Option.Some(key)=>{if key.id!=at{return 9}}}
+        pod_hash_set.key_at(set^,at) match {Option.None()=>{return 8},Option.Some(key)=>{if key.id!=at{return 9}}}
         at+=1
     }
     if !pod_hash_set.remove(set~,Key{id:7,domain:3},equal^,hash^)! {return 10}
@@ -51,11 +51,11 @@ fn scalars()->i32!pod_hash_map.Error {
         key+=1
     }
     let limit=pod_hash_set.capacity(set^)
-    match pod_hash_set.reserve(set~,4611686018427387904,equal^,hash^) {.ok(_)=>{return 24},.err(error)=>{match error {pod_hash_map.Error.Capacity()=>{},_=>{return 25}}}}
+    pod_hash_set.reserve(set~,4611686018427387904,equal^,hash^) match {.ok(_)=>{return 24},.err(error)=>{error match {pod_hash_map.Error.Capacity()=>{},_=>{return 25}}}}
     if pod_hash_set.capacity(set^)!=limit || pod_hash_set.len(set^)!=24 {return 26}
     return 0
 }
 fn main()->i32 {
-    match records() {.err(_)=>{return 31},.ok(code)=>{if code!=0{return code}}}
-    match scalars() {.err(_)=>{return 32},.ok(code)=>{return code}}
+    records() match {.err(_)=>{return 31},.ok(code)=>{if code!=0{return code}}}
+    scalars() match {.err(_)=>{return 32},.ok(code)=>{return code}}
 }

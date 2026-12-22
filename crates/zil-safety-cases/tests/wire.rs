@@ -271,7 +271,7 @@ fn run() -> i32!DynCreateError {
 }
 
 fn main() -> i32 {
-    match run() {
+    run() match {
         .ok(v) => { return v },
         .err(_) => { return 99 }
     }
