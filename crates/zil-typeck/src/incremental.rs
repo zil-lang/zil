@@ -1977,6 +1977,10 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
                 ptr: self.remap_operand(ptr)?,
                 count: self.remap_operand(count)?,
             },
+            Rvalue::UnsizeDyn { operand, to } => Rvalue::UnsizeDyn {
+                operand: self.remap_operand(operand)?,
+                to: self.remap_ty(*to)?,
+            },
             Rvalue::SliceRef {
                 region,
                 mutability,

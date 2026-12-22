@@ -193,6 +193,12 @@ pub enum TyData {
         trait_regions: Vec<Option<u32>>,
         assoc_bindings: Vec<(String, Ty)>,
     },
+    /// Built-in callable trait object unsized pointee (`dyn Fn^(A) -> R`, `dyn Fn~(A) -> R`, `dyn Fn(A) -> R`).
+    DynCallable {
+        kind: ClosureKind,
+        params: Vec<Ty>,
+        result: Ty,
+    },
     /// `Box<dyn Trait<Args, Assoc = T>>` or `Box<dyn Trait<Args, Assoc = T>, Context<@a>>` owned trait object.
     BoxDyn {
         trait_ref: TraitRef,
@@ -304,6 +310,7 @@ fn ty_data_rank(d: &TyData) -> u8 {
         TyData::ImplCallable { .. } => 17,
         TyData::OpaqueReturn { .. } => 31,
         TyData::Dyn { .. } => 18,
+        TyData::DynCallable { .. } => 32,
         TyData::BoxDyn { .. } => 19,
         TyData::Param(_) => 20,
         TyData::SelfParam => 21,
@@ -769,6 +776,21 @@ impl Types {
                 .then_with(|| r1.cmp(r2))
                 .then_with(|| self.cmp_assoc_bindings(b1, b2, depth)),
             (
+                TyData::DynCallable {
+                    kind: k1,
+                    params: p1,
+                    result: r1,
+                },
+                TyData::DynCallable {
+                    kind: k2,
+                    params: p2,
+                    result: r2,
+                },
+            ) => closure_kind_rank(*k1)
+                .cmp(&closure_kind_rank(*k2))
+                .then_with(|| self.cmp_ty_slice(p1, p2, depth))
+                .then_with(|| self.cmp_ty_depth(*r1, *r2, depth + 1)),
+            (
                 TyData::BoxDyn {
                     trait_ref: t1,
                     trait_args: a1,
@@ -983,6 +1005,9 @@ impl Types {
             } => {
                 trait_args.iter().any(|t| self.occurs(v, *t))
                     || assoc_bindings.iter().any(|(_, t)| self.occurs(v, *t))
+            }
+            TyData::DynCallable { params, result, .. } => {
+                params.iter().any(|t| self.occurs(v, *t)) || self.occurs(v, *result)
             }
             TyData::BoxDyn {
                 trait_args,
@@ -1249,6 +1274,24 @@ impl Types {
                     self.unify(x, y)?;
                 }
                 Ok(())
+            }
+            (
+                TyData::DynCallable {
+                    kind: k1,
+                    params: p1,
+                    result: r1,
+                },
+                TyData::DynCallable {
+                    kind: k2,
+                    params: p2,
+                    result: r2,
+                },
+            ) => {
+                if k1 != k2 || p1.len() != p2.len() {
+                    return Err(Mismatch);
+                }
+                self.unify_all(&p1, &p2)?;
+                self.unify(r1, r2)
             }
             (
                 TyData::BoxDyn {
@@ -1646,6 +1689,22 @@ impl Types {
                     assoc_bindings,
                 })
             }
+            TyData::DynCallable {
+                kind,
+                params,
+                result,
+            } => {
+                let params = params
+                    .into_iter()
+                    .map(|t| self.zonk(t))
+                    .collect::<Option<Vec<_>>>()?;
+                let result = self.zonk(result)?;
+                self.intern(TyData::DynCallable {
+                    kind,
+                    params,
+                    result,
+                })
+            }
             TyData::BoxDyn {
                 trait_ref,
                 trait_args,
@@ -1942,6 +2001,22 @@ impl Types {
                     assoc_bindings,
                 })
             }
+            TyData::DynCallable {
+                kind,
+                params,
+                result,
+            } => {
+                let params = params
+                    .into_iter()
+                    .map(|t| self.subst_with_self(t, args, self_ty))
+                    .collect();
+                let result = self.subst_with_self(result, args, self_ty);
+                self.intern(TyData::DynCallable {
+                    kind,
+                    params,
+                    result,
+                })
+            }
             TyData::BoxDyn {
                 trait_ref,
                 trait_args,
@@ -2197,6 +2272,19 @@ impl Types {
                     trait_args,
                     trait_regions,
                     assoc_bindings,
+                })
+            }
+            TyData::DynCallable {
+                kind,
+                params,
+                result,
+            } => {
+                let params = params.into_iter().map(|t| self.subst(t, args)).collect();
+                let result = self.subst(result, args);
+                self.intern(TyData::DynCallable {
+                    kind,
+                    params,
+                    result,
                 })
             }
             TyData::BoxDyn {
@@ -2485,6 +2573,22 @@ impl Types {
                     assoc_bindings,
                 })
             }
+            TyData::DynCallable {
+                kind,
+                params,
+                result,
+            } => {
+                let params = params
+                    .into_iter()
+                    .map(|t| self.subst_regions(t, region_map))
+                    .collect();
+                let result = self.subst_regions(result, region_map);
+                self.intern(TyData::DynCallable {
+                    kind,
+                    params,
+                    result,
+                })
+            }
             TyData::BoxDyn {
                 trait_ref,
                 trait_args,
@@ -2752,6 +2856,22 @@ impl Types {
                     assoc_bindings,
                 })
             }
+            TyData::DynCallable {
+                kind,
+                params,
+                result,
+            } => {
+                let params = params
+                    .into_iter()
+                    .map(|t| self.subst_scope_addrs(t, addr_map))
+                    .collect();
+                let result = self.subst_scope_addrs(result, addr_map);
+                self.intern(TyData::DynCallable {
+                    kind,
+                    params,
+                    result,
+                })
+            }
             TyData::BoxDyn {
                 trait_ref,
                 trait_args,
@@ -2914,6 +3034,23 @@ impl Types {
                 }
             }
             (
+                TyData::DynCallable {
+                    kind: k1,
+                    params: p1,
+                    result: r1,
+                },
+                TyData::DynCallable {
+                    kind: k2,
+                    params: p2,
+                    result: r2,
+                },
+            ) if k1 == k2 => {
+                for (x, y) in p1.iter().zip(p2.iter()) {
+                    self.collect_region_bindings(*x, *y, bindings);
+                }
+                self.collect_region_bindings(*r1, *r2, bindings);
+            }
+            (
                 TyData::BoxDyn {
                     trait_ref: t1,
                     trait_args: a1,
@@ -3064,6 +3201,10 @@ impl Types {
                     || assoc_bindings
                         .iter()
                         .any(|(_, t)| self.contains_self_param(*t))
+            }
+            TyData::DynCallable { params, result, .. } => {
+                params.iter().any(|p| self.contains_self_param(*p))
+                    || self.contains_self_param(*result)
             }
             TyData::BoxDyn {
                 trait_args,
@@ -3230,6 +3371,22 @@ impl Types {
                     trait_args,
                     trait_regions,
                     assoc_bindings: inner_assoc,
+                })
+            }
+            TyData::DynCallable {
+                kind,
+                params,
+                result,
+            } => {
+                let params = params
+                    .into_iter()
+                    .map(|t| self.subst_self_assoc(t, target_self, trait_ref, assoc_bindings))
+                    .collect();
+                let result = self.subst_self_assoc(result, target_self, trait_ref, assoc_bindings);
+                self.intern(TyData::DynCallable {
+                    kind,
+                    params,
+                    result,
                 })
             }
             TyData::BoxDyn {

@@ -299,6 +299,13 @@ pub struct ClosureDef {
     pub result: TyId,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DynScopeContract {
+    pub scope_region: u32,
+    pub write: bool,
+    pub place: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DynSlotSig {
     pub name: String,
@@ -309,6 +316,9 @@ pub struct DynSlotSig {
     /// direct ABI). `false` by default for bodyless ZIL trait methods (`spec/async.md §3.2`),
     /// which use the resumable vtable slot ABI `(start, poll, drop)`.
     pub sync_only: bool,
+    /// Declared `with @p^` / `with @p~` / placement contracts on this trait slot
+    /// (`spec/traits.md §6`), independently verified on every `DynImpl`.
+    pub scope_contracts: Vec<DynScopeContract>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -1187,6 +1187,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | ExprKind::ScopeArenaReset { .. }
             | ExprKind::ScopePlace { .. }
             | ExprKind::ScopeTryPlace { .. }
+            | ExprKind::UnsizeDyn { .. }
             | ExprKind::ScopeMerge { .. }
             | ExprKind::ForClose { .. }
             | ExprKind::PoolNew
@@ -1576,6 +1577,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | ExprKind::ScopeArenaReset { .. }
             | ExprKind::ScopePlace { .. }
             | ExprKind::ScopeTryPlace { .. }
+            | ExprKind::UnsizeDyn { .. }
             | ExprKind::ScopeMerge { .. }
             | ExprKind::ForClose { .. }
             | ExprKind::PoolNew

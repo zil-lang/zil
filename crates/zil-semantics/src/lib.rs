@@ -320,6 +320,7 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
                         | Rvalue::AddrOf { .. }
                         | Rvalue::PtrCast { .. }
                         | Rvalue::PtrAdd { .. }
+                        | Rvalue::UnsizeDyn { .. }
                         | Rvalue::Aggregate { .. }
                         | Rvalue::ErrorUnion { .. }
                         | Rvalue::Unary { .. }
@@ -609,6 +610,7 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
                                             | Rvalue::AddrOf { .. }
                                             | Rvalue::PtrCast { .. }
                                             | Rvalue::PtrAdd { .. }
+                                            | Rvalue::UnsizeDyn { .. }
                                             | Rvalue::Unary { .. }
                                             | Rvalue::Binary { .. }
                                             | Rvalue::Convert { .. }
@@ -1553,6 +1555,7 @@ fn compute_receiver_field_summaries(
                         | Rvalue::AddrOf { .. }
                         | Rvalue::PtrCast { .. }
                         | Rvalue::PtrAdd { .. }
+                        | Rvalue::UnsizeDyn { .. }
                         | Rvalue::Aggregate { .. }
                         | Rvalue::ErrorUnion { .. }
                         | Rvalue::Unary { .. }
@@ -1782,7 +1785,12 @@ pub fn verify_scope_access_contracts(
             .state_contracts
             .iter()
             .any(|c| matches!(c, StateContractClause::ScopeAccess { .. }))
-    });
+    }) || module
+        .tys
+        .raw_parts()
+        .dyns
+        .iter()
+        .any(|d| d.slots.iter().any(|s| !s.scope_contracts.is_empty()));
     if !has_any_scope_contract {
         return Ok(());
     }
@@ -1942,6 +1950,83 @@ pub fn verify_scope_access_contracts(
 
     for (fi, func) in module.functions.iter().enumerate() {
         let cx = func.body.cx(&module.tys);
+        // Track scope region params borrowed into local `dyn Trait^`/`~` refs
+        // so `Callee::DynSlot` calls propagate concrete `DynImpl` writes/places
+        // back to the caller's scope region.
+        let mut local_scope_regions: Vec<BTreeSet<u32>> =
+            vec![BTreeSet::new(); func.body.locals.len()];
+        for (li, decl) in func.body.locals.iter().enumerate() {
+            if let Some(TyKind::ScopePtr {
+                region: Region::Param(r),
+                ..
+            }) = module.tys.get(decl.ty)
+            {
+                local_scope_regions[li].insert(*r);
+            }
+        }
+        let mut lsr_changed = true;
+        while lsr_changed {
+            lsr_changed = false;
+            for block in &func.body.blocks {
+                for inst in &block.instructions {
+                    if let InstructionKind::Assign { dest, value } = &inst.kind
+                        && let Some(dl) = dest.as_local()
+                    {
+                        let mut add = Vec::new();
+                        match value {
+                            zil_ir::body::Rvalue::Ref { place, .. } => {
+                                if let Some(slot) =
+                                    crate::loans::extract_scope_slot(place, &cx, &module.tys)
+                                {
+                                    if let Some(r) = slot.static_region {
+                                        add.push(r);
+                                    }
+                                    if let Some(pl) = slot.ptr_local {
+                                        add.extend(local_scope_regions[pl.index()].iter().copied());
+                                    }
+                                } else if let PlaceRoot::Local(rl) = place.root {
+                                    add.extend(local_scope_regions[rl.index()].iter().copied());
+                                }
+                            }
+                            zil_ir::body::Rvalue::Use(Operand::Copy(p) | Operand::Move(p))
+                            | zil_ir::body::Rvalue::UnsizeDyn {
+                                operand: Operand::Copy(p) | Operand::Move(p),
+                                ..
+                            } => {
+                                if let PlaceRoot::Local(rl) = p.root {
+                                    add.extend(local_scope_regions[rl.index()].iter().copied());
+                                }
+                            }
+                            zil_ir::body::Rvalue::Use(Operand::Const(_) | Operand::Pooled(_))
+                            | zil_ir::body::Rvalue::UnsizeDyn {
+                                operand: Operand::Const(_) | Operand::Pooled(_),
+                                ..
+                            }
+                            | zil_ir::body::Rvalue::SliceRef { .. }
+                            | zil_ir::body::Rvalue::AddrOf { .. }
+                            | zil_ir::body::Rvalue::PtrCast { .. }
+                            | zil_ir::body::Rvalue::PtrAdd { .. }
+                            | zil_ir::body::Rvalue::Aggregate { .. }
+                            | zil_ir::body::Rvalue::ErrorUnion { .. }
+                            | zil_ir::body::Rvalue::Unary { .. }
+                            | zil_ir::body::Rvalue::Binary { .. }
+                            | zil_ir::body::Rvalue::Convert { .. }
+                            | zil_ir::body::Rvalue::Discriminant(_)
+                            | zil_ir::body::Rvalue::ErrorArm(_)
+                            | zil_ir::body::Rvalue::Len(_)
+                            | zil_ir::body::Rvalue::FnRef(_)
+                            | zil_ir::body::Rvalue::ForeignFnRef(_)
+                            | zil_ir::body::Rvalue::StaticUtf(_) => {}
+                        }
+                        for r in add {
+                            if local_scope_regions[dl.index()].insert(r) {
+                                lsr_changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // For `Drop(adt)`, full cleanup includes dropping every field of `adt` (`§7.3, §12 L530`).
         if let FnRole::Drop(adt) = func.sig.role
             && let Some(def) = module.tys.get_adt(adt)
@@ -2048,10 +2133,90 @@ pub fn verify_scope_access_contracts(
                             call_edges[fi].push((callee_fid.index(), rmap));
                         }
                     }
+                    Callee::DynSlot { object, slot } => {
+                        if let Operand::Copy(obj_p) | Operand::Move(obj_p) = object
+                            && let Ok(ot) = zil_ir::body::type_place(obj_p, &cx)
+                        {
+                            let mut caller_scope_rs = BTreeSet::new();
+                            if let PlaceRoot::Local(ol) = obj_p.root {
+                                caller_scope_rs
+                                    .extend(local_scope_regions[ol.index()].iter().copied());
+                            }
+                            let dyn_info = match module.tys.get(ot.ty()) {
+                                Some(TyKind::Ref { pointee, .. }) => match module.tys.get(*pointee)
+                                {
+                                    Some(
+                                        TyKind::Dyn { def, regions }
+                                        | TyKind::BoxDyn { def, regions, .. },
+                                    ) => Some((*def, regions.clone())),
+                                    _ => None,
+                                },
+                                Some(TyKind::BoxDyn { def, regions, .. }) => {
+                                    Some((*def, regions.clone()))
+                                }
+                                _ => None,
+                            };
+                            if let Some((dyn_id, dyn_regions)) = dyn_info {
+                                for r in &dyn_regions {
+                                    if let Region::Param(cr) = *r {
+                                        caller_scope_rs.insert(cr);
+                                    }
+                                }
+                                for dimpl in &module.dyn_impls {
+                                    if dimpl.dyn_id != dyn_id {
+                                        continue;
+                                    }
+                                    let Some(&impl_fid) = dimpl.methods.get(*slot as usize) else {
+                                        continue;
+                                    };
+                                    let Some(impl_fn) = module.functions.get(impl_fid.index())
+                                    else {
+                                        continue;
+                                    };
+                                    let mut rmap: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+                                    // Map region params embedded in concrete_ty / receiver to caller scope regions.
+                                    for ir_idx in module.tys.regions_in(dimpl.concrete_ty) {
+                                        for &cr in &caller_scope_rs {
+                                            rmap.entry(ir_idx).or_default().insert(cr);
+                                        }
+                                    }
+                                    for (idx, r) in dyn_regions.iter().enumerate() {
+                                        if let Region::Param(cr) = *r {
+                                            rmap.entry(idx as u32).or_default().insert(cr);
+                                        }
+                                    }
+                                    for (arg, &pty) in
+                                        args.iter().zip(impl_fn.sig.params.iter().skip(1))
+                                    {
+                                        if let Operand::Copy(p) | Operand::Move(p) = arg
+                                            && let Ok(at) = zil_ir::body::type_place(p, &cx)
+                                        {
+                                            collect_region_map(
+                                                &module.tys,
+                                                pty,
+                                                at.ty(),
+                                                &mut rmap,
+                                                0,
+                                            );
+                                        }
+                                    }
+                                    if let Ok(dt) = zil_ir::body::type_place(dest, &cx) {
+                                        collect_region_map(
+                                            &module.tys,
+                                            impl_fn.sig.result,
+                                            dt.ty(),
+                                            &mut rmap,
+                                            0,
+                                        );
+                                    }
+                                    call_edges[fi].push((impl_fid.index(), rmap));
+                                }
+                            }
+                        }
+                    }
                     Callee::Intrinsic(_)
                     | Callee::Indirect(_)
                     | Callee::Closure { .. }
-                    | Callee::DynSlot { .. }
                     | Callee::Foreign(_) => {}
                 }
             }
@@ -2111,6 +2276,57 @@ pub fn verify_scope_access_contracts(
                 let did_place = places[fi].contains(&scope_region);
                 if (did_write && !write) || (did_place && !place) {
                     return Err((FnId(fi as u32), scope_region, did_write, did_place));
+                }
+            }
+        }
+    }
+    // Check every `DynSlotSig.scope_contracts` against every bound `DynImpl` method.
+    for dimpl in &module.dyn_impls {
+        let Some(def) = module.tys.get_dyn(dimpl.dyn_id) else {
+            continue;
+        };
+        for (slot_sig, &fn_id) in def.slots.iter().zip(&dimpl.methods) {
+            let fi = fn_id.index();
+            if fi >= n || slot_sig.scope_contracts.is_empty() {
+                continue;
+            }
+            let impl_fn = &module.functions[fi];
+            let mut slot_to_impl_regions: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+            for (&slot_pty, &impl_pty) in slot_sig
+                .params
+                .iter()
+                .zip(impl_fn.sig.params.iter().skip(1))
+            {
+                collect_region_map(
+                    &module.tys,
+                    slot_pty,
+                    impl_pty,
+                    &mut slot_to_impl_regions,
+                    0,
+                );
+            }
+            collect_region_map(
+                &module.tys,
+                slot_sig.result,
+                impl_fn.sig.result,
+                &mut slot_to_impl_regions,
+                0,
+            );
+            for sc in &slot_sig.scope_contracts {
+                if let Some(mapped) = slot_to_impl_regions.get(&sc.scope_region) {
+                    for &impl_r in mapped {
+                        let did_write = writes[fi].contains(&impl_r);
+                        let did_place = places[fi].contains(&impl_r);
+                        if (did_write && !sc.write) || (did_place && !sc.place) {
+                            return Err((fn_id, impl_r, did_write, did_place));
+                        }
+                    }
+                } else {
+                    let did_write = writes[fi].contains(&sc.scope_region);
+                    let did_place = places[fi].contains(&sc.scope_region);
+                    if (did_write && !sc.write) || (did_place && !sc.place) {
+                        return Err((fn_id, sc.scope_region, did_write, did_place));
+                    }
                 }
             }
         }

@@ -514,6 +514,7 @@ pub(crate) fn is_stable_addr(ty: Ty, types: &Types, adts: &[AdtDecl]) -> bool {
         | TyData::ImplCallable { .. }
         | TyData::OpaqueReturn { .. }
         | TyData::Dyn { .. }
+        | TyData::DynCallable { .. }
         | TyData::Param(_)
         | TyData::SelfParam
         | TyData::Assoc { .. }

@@ -213,9 +213,16 @@ impl<'a> FnEmitter<'a> {
             match *step {
                 Projection::Deref => {
                     let is_transparent = match self.tys().get(ty) {
-                        Some(TyKind::Ref { pointee, .. }) => {
-                            matches!(self.tys().get(*pointee), Some(TyKind::Slice(_)))
-                        }
+                        Some(TyKind::Ref { pointee, .. }) => matches!(
+                            self.tys().get(*pointee),
+                            Some(TyKind::Slice(_) | TyKind::Dyn { .. })
+                        ),
+                        Some(TyKind::ScopePtr {
+                            addr: ScopeAddr::Native,
+                            pointee,
+                            ..
+                        }) => matches!(self.tys().get(*pointee), Some(TyKind::Dyn { .. })),
+                        Some(TyKind::BoxDyn { .. }) => true,
                         _ => false,
                     };
                     if is_transparent {
@@ -1104,13 +1111,75 @@ impl<'a> FnEmitter<'a> {
                 Ok(())
             }
             Rvalue::Ref { place, .. } => {
+                // Compact `dyn Trait@p` (`{ i32/i16, ptr }`) borrowed as `dyn Trait^`/`~` (`{ ptr, ptr }`):
+                // resolve field 0 (offset) against the compact arena base and preserve field 1 (vtable).
+                if let Some((&Projection::CompactDeref(arena_local), prefix_projs)) =
+                    place.projections.split_last()
+                {
+                    let prefix = Place {
+                        root: place.root,
+                        projections: prefix_projs.to_vec(),
+                    };
+                    let (base_ptr, base_ty) = self.emit_place_ptr(&prefix)?;
+                    if let Some(TyKind::ScopePtr { addr, pointee, .. }) = self.tys().get(base_ty)
+                        && matches!(self.tys().get(*pointee), Some(TyKind::Dyn { .. }))
+                    {
+                        let off_lt = match addr {
+                            ScopeAddr::U32 => "i32",
+                            ScopeAddr::U16 => "i16",
+                            ScopeAddr::Native => {
+                                return Err(BodyEmitError::new(
+                                    "compact deref on native dyn scope ptr",
+                                ));
+                            }
+                        };
+                        let fat_off_lt = format!("{{ {off_lt}, ptr }}");
+                        let fat_off = self.fresh();
+                        let _ =
+                            writeln!(self.out, "  {fat_off} = load {fat_off_lt}, ptr {base_ptr}");
+                        let off = self.fresh();
+                        let vt = self.fresh();
+                        let _ =
+                            writeln!(self.out, "  {off} = extractvalue {fat_off_lt} {fat_off}, 0");
+                        let _ =
+                            writeln!(self.out, "  {vt} = extractvalue {fat_off_lt} {fat_off}, 1");
+                        let arena_base = self.emit_compact_arena_base(arena_local)?;
+                        let off64 = self.fresh();
+                        let _ = writeln!(self.out, "  {off64} = zext {off_lt} {off} to i64");
+                        let data_ptr = self.fresh();
+                        let _ = writeln!(
+                            self.out,
+                            "  {data_ptr} = getelementptr inbounds i8, ptr {arena_base}, i64 {off64}"
+                        );
+                        let p0 = self.fresh();
+                        let p1 = self.fresh();
+                        let _ = writeln!(
+                            self.out,
+                            "  {p0} = insertvalue {{ ptr, ptr }} undef, ptr {data_ptr}, 0"
+                        );
+                        let _ = writeln!(
+                            self.out,
+                            "  {p1} = insertvalue {{ ptr, ptr }} {p0}, ptr {vt}, 1"
+                        );
+                        let _ = writeln!(self.out, "  store {{ ptr, ptr }} {p1}, ptr {d_ptr}");
+                        return Ok(());
+                    }
+                }
                 let (p_ptr, p_ty) = self.emit_place_ptr(place)?;
-                if matches!(self.tys().get(p_ty), Some(TyKind::Slice(_))) {
-                    let fat = self.fresh();
-                    let _ = writeln!(self.out, "  {fat} = load {{ ptr, i64 }}, ptr {p_ptr}");
-                    let _ = writeln!(self.out, "  store {{ ptr, i64 }} {fat}, ptr {d_ptr}");
-                } else {
-                    let _ = writeln!(self.out, "  store ptr {p_ptr}, ptr {d_ptr}");
+                match self.tys().get(p_ty) {
+                    Some(TyKind::Slice(_)) => {
+                        let fat = self.fresh();
+                        let _ = writeln!(self.out, "  {fat} = load {{ ptr, i64 }}, ptr {p_ptr}");
+                        let _ = writeln!(self.out, "  store {{ ptr, i64 }} {fat}, ptr {d_ptr}");
+                    }
+                    Some(TyKind::Dyn { .. }) => {
+                        let fat = self.fresh();
+                        let _ = writeln!(self.out, "  {fat} = load {{ ptr, ptr }}, ptr {p_ptr}");
+                        let _ = writeln!(self.out, "  store {{ ptr, ptr }} {fat}, ptr {d_ptr}");
+                    }
+                    _ => {
+                        let _ = writeln!(self.out, "  store ptr {p_ptr}, ptr {d_ptr}");
+                    }
                 }
                 Ok(())
             }
@@ -1224,6 +1293,41 @@ impl<'a> FnEmitter<'a> {
                     "  {res} = getelementptr {elem_llvm}, ptr {p_val}, i64 {c_val}"
                 );
                 let _ = writeln!(self.out, "  store ptr {res}, ptr {d_ptr}");
+                Ok(())
+            }
+            Rvalue::UnsizeDyn { operand, to } => {
+                let (val, val_lt, from_ty) = self.emit_operand(operand)?;
+                let from_ty = from_ty
+                    .ok_or_else(|| BodyEmitError::new("UnsizeDyn operand missing concrete type"))?;
+                let (dyn_id, concrete_ty) =
+                    zil_ir::body::unsize_dyn_target(self.tys(), from_ty, *to).ok_or_else(|| {
+                        BodyEmitError::new("UnsizeDyn has invalid concrete/dyn target pair")
+                    })?;
+                let vt_idx = self
+                    .module
+                    .dyn_impls
+                    .iter()
+                    .position(|d| {
+                        d.dyn_id == dyn_id
+                            && self.tys().same_erased_region(d.concrete_ty, concrete_ty)
+                    })
+                    .ok_or_else(|| {
+                        BodyEmitError::new(format!(
+                            "UnsizeDyn missing DynImpl for ({dyn_id:?}, {concrete_ty:?})"
+                        ))
+                    })?;
+                self.refs.dyns.push(vt_idx);
+                let p0 = self.fresh();
+                let p1 = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {p0} = insertvalue {d_llvm} undef, {val_lt} {val}, 0"
+                );
+                let _ = writeln!(
+                    self.out,
+                    "  {p1} = insertvalue {d_llvm} {p0}, ptr @__zil_vtable_{vt_idx}, 1"
+                );
+                let _ = writeln!(self.out, "  store {d_llvm} {p1}, ptr {d_ptr}");
                 Ok(())
             }
             Rvalue::Aggregate { kind, operands } => {
@@ -1367,6 +1471,29 @@ impl<'a> FnEmitter<'a> {
             Rvalue::Binary { op, lhs, rhs } => {
                 let (lv, lt, l_ty) = self.emit_operand(lhs)?;
                 let (rv, _, _) = self.emit_operand(rhs)?;
+                if matches!(op, BinOp::Eq | BinOp::Ne)
+                    && let Some(TyKind::ScopePtr { addr, pointee, .. }) =
+                        l_ty.and_then(|t| self.tys().get(t))
+                    && matches!(self.tys().get(*pointee), Some(TyKind::Dyn { .. }))
+                {
+                    let data_lt = match addr {
+                        ScopeAddr::Native => "ptr",
+                        ScopeAddr::U32 => "i32",
+                        ScopeAddr::U16 => "i16",
+                    };
+                    let l_data = self.fresh();
+                    let r_data = self.fresh();
+                    let res = self.fresh();
+                    let pred = if *op == BinOp::Eq { "eq" } else { "ne" };
+                    let _ = writeln!(self.out, "  {l_data} = extractvalue {lt} {lv}, 0");
+                    let _ = writeln!(self.out, "  {r_data} = extractvalue {lt} {rv}, 0");
+                    let _ = writeln!(
+                        self.out,
+                        "  {res} = icmp {pred} {data_lt} {l_data}, {r_data}"
+                    );
+                    let _ = writeln!(self.out, "  store {d_llvm} {res}, ptr {d_ptr}");
+                    return Ok(());
+                }
                 let signed = match lhs {
                     Operand::Const(ConstValue::Int { ty, .. }) => ty.signed(),
                     Operand::Copy(_)

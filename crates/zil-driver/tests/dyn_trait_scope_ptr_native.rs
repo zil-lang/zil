@@ -1,0 +1,1461 @@
+//! End-to-end dual-backend native execution, SafeReject, and Raw/Wire tamper tests for ZIL 0.10:
+//! - First-class scope dynamic pointers `dyn Trait@p` (native, compact `: u32`, compact `: u16`)
+//! - Zero heap allocation & strict destructor separation (scope arena LIFO owns concrete `Drop`)
+//! - Borrowed `dyn Trait^` / `dyn Trait~` zero-allocation unsizing
+//! - First-class dynamic callables `(dyn Fn^(A) -> R)@p`, `(dyn Fn~(A) -> R)@p`, `(dyn Fn^)^/~`
+//! - Resumable (async suspending) & `with sync` dispatch through `dyn Trait@p` and `(dyn Fn^)@p`
+//! - Consuming `self` / `dyn Fn` ban on copyable `dyn Trait@p` and borrowed `dyn Trait^/~`
+//! - Type-erased aliasing conflict, scope escape prevention, and `with @p^` / `DynSlotSig.scope_contracts`
+//! - Independent `zil-check` Raw/Wire tamper rejections (`Rvalue::UnsizeDyn`, `scope_contracts`, builtin `Fn^`)
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use zil_base::ResultCategory;
+use zil_driver::{
+    CodegenOptions, CompilationSession, CompileOptions, NativeBackend, Optimization, Stage,
+};
+
+static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn temp_dir(name: &str) -> PathBuf {
+    let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "zil-010-dyn-scope-{name}-{}-{seq}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn write_source(dir: &Path, filename: &str, src: &str) -> PathBuf {
+    let path = dir.join(filename);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("create parent dirs");
+    }
+    std::fs::write(&path, src).expect("write source");
+    path
+}
+
+fn build_and_run_dual(dir: &Path, entry: &Path) -> i32 {
+    let mut configs = vec![
+        ("clang-o0", NativeBackend::Clang, Optimization::O0, 1usize),
+        ("clang-o2", NativeBackend::Clang, Optimization::O2, 1usize),
+        (
+            "clang-o2-cgu4",
+            NativeBackend::Clang,
+            Optimization::O2,
+            4usize,
+        ),
+    ];
+    if cfg!(feature = "llvm-api") {
+        configs.push((
+            "llvmapi-o0",
+            NativeBackend::LlvmApi,
+            Optimization::O0,
+            1usize,
+        ));
+        configs.push((
+            "llvmapi-o2",
+            NativeBackend::LlvmApi,
+            Optimization::O2,
+            1usize,
+        ));
+        configs.push((
+            "llvmapi-o2-cgu4",
+            NativeBackend::LlvmApi,
+            Optimization::O2,
+            4usize,
+        ));
+    }
+
+    let mut expected_code = None;
+    for (label, backend, opt, units) in configs {
+        let exe = dir.join(format!("bin-{label}{}", std::env::consts::EXE_SUFFIX));
+        let mut session = CompilationSession::new();
+        let opts = CompileOptions {
+            stop_after: Stage::Build,
+            optimization: opt,
+            backend,
+            output: Some(exe.clone()),
+            codegen: CodegenOptions {
+                units,
+                jobs: units.min(2),
+            },
+            ..CompileOptions::default()
+        };
+        let report = session.compile_path(entry, &opts);
+        assert_eq!(
+            report.status,
+            ResultCategory::Success,
+            "build failed for {} ({label}): {:?}",
+            entry.display(),
+            report.diagnostics
+        );
+        assert_eq!(report.verification_runs, 1);
+
+        let out = Command::new(&exe)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap_or_else(|e| panic!("failed to run {}: {e}", exe.display()));
+        assert!(
+            out.stderr.is_empty(),
+            "unexpected stderr ({label}): {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let code = out.status.code().unwrap_or(-1);
+        if let Some(prev) = expected_code {
+            assert_eq!(code, prev, "exit code mismatch on {label}");
+        } else {
+            expected_code = Some(code);
+        }
+    }
+    expected_code.expect("at least one backend ran")
+}
+
+fn check_rejected(dir: &Path, name: &str, src: &str, expected_code_substring: &str) {
+    let entry = write_source(dir, &format!("{name}.zil"), src);
+    let mut session = CompilationSession::new();
+    let opts = CompileOptions {
+        stop_after: Stage::Verify,
+        ..CompileOptions::default()
+    };
+    let report = session.compile_path(&entry, &opts);
+    assert_eq!(
+        report.status,
+        ResultCategory::SafeReject,
+        "expected SafeReject for `{name}`, got {:?}: {:?}",
+        report.status,
+        report.diagnostics
+    );
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.code.contains(expected_code_substring)),
+        "expected diagnostic containing `{expected_code_substring}` for `{name}`, got: {:?}",
+        report.diagnostics
+    );
+}
+
+fn check_rejected_any(dir: &Path, name: &str, src: &str, expected_codes: &[&str]) {
+    let entry = write_source(dir, &format!("{name}.zil"), src);
+    let mut session = CompilationSession::new();
+    let opts = CompileOptions {
+        stop_after: Stage::Verify,
+        ..CompileOptions::default()
+    };
+    let report = session.compile_path(&entry, &opts);
+    assert_eq!(
+        report.status,
+        ResultCategory::SafeReject,
+        "expected SafeReject for `{name}`, got {:?}: {:?}",
+        report.status,
+        report.diagnostics
+    );
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| expected_codes.iter().any(|c| d.code.contains(c))),
+        "expected diagnostic matching one of {expected_codes:?} for `{name}`, got: {:?}",
+        report.diagnostics
+    );
+}
+
+#[test]
+fn dyn_trait_scope_ptr_native_and_compact_u32_u16_dual_backend() {
+    let dir = temp_dir("native_compact");
+    let src = r#"
+trait Widget {
+    fn read(self^) -> i32;
+    fn bump(self~, delta: i32) -> i32;
+}
+
+struct Button {
+    val: i32,
+}
+
+struct Label {
+    base: i32,
+    scale: i32,
+}
+
+impl Widget for Button {
+    fn read(self^) -> i32 {
+        return self.val
+    }
+    fn bump(self~, delta: i32) -> i32 {
+        self.val = self.val + delta
+        return self.val
+    }
+}
+
+impl Widget for Label {
+    fn read(self^) -> i32 {
+        return self.base * self.scale
+    }
+    fn bump(self~, delta: i32) -> i32 {
+        self.base = self.base + delta
+        return self.base * self.scale
+    }
+}
+
+struct @Win32: u32 {
+    first: dyn Widget@?,
+}
+
+struct @Win16: u16 {
+    first: dyn Widget@?,
+}
+
+fn exercise_one<@s>(w: dyn Widget@s, delta: i32) -> i32 {
+    let before = w.read()
+    let after = w.bump(delta)
+    return before + after
+}
+
+fn pick_widget<@s>(flag: bool, a: Button@s, b: Label@s) -> dyn Widget@s {
+    return flag match {
+        true => a,
+        false => b,
+    }
+}
+
+fn main() -> i32 {
+    // 1. Native scope: Vec<dyn Widget@w>, Option<dyn Widget@w>, array, if/match, == / !=
+    var total = 0
+    w: {
+        let b = Button { val: 5 }@w
+        let l = Label { base: 3, scale: 2 }@w
+        let d_b: dyn Widget@w = b
+        let d_l: dyn Widget@w = l
+
+        if d_b == d_l {
+            return 90
+        }
+        let d_b_copy: dyn Widget@w = b
+        if d_b != d_b_copy {
+            return 91
+        }
+
+        var items = Vec.new()
+        let _ = items.push(d_b)
+        let _ = items.push(d_l)
+        // b: read 5 + bump(2)=7 => 12; l: read 6 + bump(1)=8 => 14
+        total = total + exercise_one(items[0], 2)
+        total = total + exercise_one(items[1], 1)
+
+        let picked = pick_widget(false, b, l)
+        // l is now base=4, scale=2 => read 8
+        total = total + picked.read()
+
+        let maybe: Option<dyn Widget@w> = Option.Some(d_b)
+        maybe match {
+            Option.Some(w_ref) => { total = total + w_ref.read() }
+            Option.None() => {}
+        }
+        // b is now 7 => total = 12 + 14 + 8 + 7 = 41
+    }
+
+    // 2. Compact u32 scope
+    var w32 = Win32 { first: Option.None }
+    let b32 = Button { val: 10 }@w32
+    let l32 = Label { base: 2, scale: 3 }@w32
+    w32.first = Option.Some(b32)
+    let sum32 = exercise_one(b32, 1) + exercise_one(l32, 1)
+    // b32: 10 + 11 = 21; l32: 6 + 9 = 15 => 36
+    if sum32 != 36 {
+        return 92
+    }
+
+    // 3. Compact u16 scope
+    var w16 = Win16 { first: Option.None }
+    let b16 = Button { val: 4 }@w16
+    let l16 = Label { base: 1, scale: 5 }@w16
+    w16.first = Option.Some(l16)
+    let sum16 = exercise_one(b16, 2) + exercise_one(l16, 1)
+    // b16: 4 + 6 = 10; l16: 5 + 10 = 15 => 25
+    if sum16 != 25 {
+        return 93
+    }
+
+    // 41 + 1 = 42
+    return total + 1
+}
+"#;
+    let entry = write_source(&dir, "main.zil", src);
+    assert_eq!(build_and_run_dual(&dir, &entry), 42);
+}
+
+#[test]
+fn dyn_trait_scope_ptr_destructor_separation_exact_once_native() {
+    let dir = temp_dir("dtor_sep");
+    let src = r#"
+trait Widget {
+    fn tag(self^) -> i32;
+}
+
+struct Counter {
+    drops: i32,
+}
+
+struct DropWidget<@outer> {
+    id: i32,
+    counter: Counter@outer,
+}
+
+struct PodWidget {
+    id: i32,
+}
+
+impl<@outer> Drop for DropWidget<@outer> {
+    fn drop(self~) {
+        self.counter.drops = self.counter.drops + 1
+    }
+}
+
+impl<@outer> Widget for DropWidget<@outer> {
+    fn tag(self^) -> i32 {
+        return self.id
+    }
+}
+
+impl Widget for PodWidget {
+    fn tag(self^) -> i32 {
+        return self.id
+    }
+}
+
+fn main() -> i32 {
+    outer: {
+        let counter = Counter { drops: 0 }@outer
+        var tag_sum = 0
+        inner: {
+            let dw1 = DropWidget { id: 10, counter: counter }@inner
+            let dw2 = DropWidget { id: 20, counter: counter }@inner
+            let pw = PodWidget { id: 12 }@inner
+
+            // Copy dyn handles multiple times into locals, Option, and Vec.
+            let d1: dyn Widget@inner = dw1
+            let d1_copy = d1
+            let d1_copy2 = d1_copy
+            let d2: dyn Widget@inner = dw2
+            let dp: dyn Widget@inner = pw
+
+            var list = Vec.new()
+            let _ = list.push(d1)
+            let _ = list.push(d1_copy2)
+            let _ = list.push(d2)
+            let _ = list.push(dp)
+
+            let opt: Option<dyn Widget@inner> = Option.Some(d1_copy)
+            opt match {
+                Option.Some(w) => { tag_sum = tag_sum + w.tag() }
+                Option.None() => {}
+            }
+            tag_sum = tag_sum + list[0].tag() + list[2].tag() + list[3].tag()
+            // Still inside `inner`: zero drops must have occurred yet.
+            if counter.drops != 0 {
+                return 80
+            }
+        }
+        // Exiting `inner`: exactly 2 concrete DropWidget instances dropped once each.
+        if counter.drops != 2 {
+            return 81 + counter.drops
+        }
+        // tag_sum = 10 + 10 + 20 + 12 = 52; 52 - 10 = 42
+        return tag_sum - 10
+    }
+}
+"#;
+    let entry = write_source(&dir, "main.zil", src);
+    assert_eq!(build_and_run_dual(&dir, &entry), 42);
+}
+
+#[test]
+fn borrowed_dyn_ref_and_dyn_callable_scope_ptr_native() {
+    let dir = temp_dir("borrowed_and_callable");
+    let src = r#"
+trait Meter {
+    fn value(self^) -> i32;
+    fn add(self~, n: i32) -> i32;
+}
+
+struct Gauge {
+    v: i32,
+}
+
+impl Meter for Gauge {
+    fn value(self^) -> i32 {
+        return self.v
+    }
+    fn add(self~, n: i32) -> i32 {
+        self.v = self.v + n
+        return self.v
+    }
+}
+
+fn read_borrowed(m: dyn Meter^) -> i32 {
+    return m.value()
+}
+
+fn bump_borrowed(m: dyn Meter~, n: i32) -> i32 {
+    return m.add(n)
+}
+
+fn add_ten(x: i32) -> i32 {
+    return x + 10
+}
+
+fn call_borrowed_fn(f: (dyn Fn^(i32) -> i32)^, x: i32) -> i32 {
+    return f(x)
+}
+
+fn call_borrowed_fn_mut(f: (dyn Fn~(i32) -> i32)~, x: i32) -> i32 {
+    return f(x)
+}
+
+fn main() -> i32 {
+    // 1. Zero-allocation borrowed dyn Trait^ / dyn Trait~
+    var g = Gauge { v: 5 }
+    let r1 = read_borrowed(g^)
+    let r2 = bump_borrowed(g~, 3)
+    // T~ -> dyn Trait^ shared coercion
+    let r3 = read_borrowed(g~)
+    if r1 != 5 || r2 != 8 || r3 != 8 {
+        return 70
+    }
+
+    // 2. Borrowed (dyn Fn^)^ and (dyn Fn~)~
+    let bias = 4
+    let cl_ro = (x: i32) => x + bias
+    let b1 = call_borrowed_fn(cl_ro^, 6)
+    var acc = 0
+    var cl_rw = (x: i32) => {
+        acc = acc + x
+        return acc
+    }
+    let b2 = call_borrowed_fn_mut(cl_rw~, 5)
+    let b3 = call_borrowed_fn_mut(cl_rw~, 7)
+    if b1 != 10 || b2 != 5 || b3 != 12 {
+        return 71
+    }
+
+    // 3. First-class (dyn Fn^)@w and (dyn Fn~)@w in Vec and locals
+    var step_total = 0
+    w: {
+        let factor = 3
+        let c1: (dyn Fn^(i32) -> i32)@w = (move (x: i32) => x * factor)@w
+        let fp: fn(i32) -> i32 = add_ten
+        let c2: (dyn Fn^(i32) -> i32)@w = fp@w
+
+        var handlers = Vec.new()
+        let _ = handlers.push(c1)
+        let _ = handlers.push(c2)
+
+        // c1(4) = 12, c2(4) = 14 => 26
+        let h_sum = handlers[0](4) + handlers[1](4)
+
+        let mut_cb: (dyn Fn~(i32) -> i32)@w = ((d: i32) => {
+            step_total = step_total + d
+            return step_total
+        })@w
+        let s1 = mut_cb(6)
+        let s2 = mut_cb(10)
+        // s1 = 6, s2 = 16; h_sum(26) + s2(16) = 42
+        if s1 != 6 || s2 != 16 {
+            return 72
+        }
+        return h_sum + s2
+    }
+}
+"#;
+    let entry = write_source(&dir, "main.zil", src);
+    assert_eq!(build_and_run_dual(&dir, &entry), 42);
+}
+
+#[test]
+fn dyn_trait_and_dyn_callable_scope_ptr_async_suspending_and_sync_native() {
+    let dir = temp_dir("async_and_sync");
+    let src = r#"
+trait Worker {
+    fn run(self^, seed: i32) -> i32;
+    fn fast(self^) -> i32 with sync;
+}
+
+struct SyncWorker {
+    k: i32,
+}
+
+struct AsyncWorker {
+    k: i32,
+}
+
+impl Worker for SyncWorker {
+    fn run(self^, seed: i32) -> i32 {
+        return self.k + seed
+    }
+    fn fast(self^) -> i32 with sync {
+        return self.k
+    }
+}
+
+impl Worker for AsyncWorker {
+    fn run(self^, seed: i32) -> i32 {
+        let k = self.k
+        let t = go { return k * 2 + seed }
+        return t.wait()
+    }
+    fn fast(self^) -> i32 with sync {
+        return self.k
+    }
+}
+
+struct @Compact32: u32 {
+    slot: dyn Worker@?,
+}
+
+fn dispatch_worker<@s>(w: dyn Worker@s, seed: i32) -> i32 {
+    let fast_v = sync { w.fast() }
+    return fast_v + w.run(seed)
+}
+
+fn main() -> i32 {
+    var total = 0
+    w: {
+        let sw = SyncWorker { k: 4 }@w
+        let aw = AsyncWorker { k: 5 }@w
+        let d1: dyn Worker@w = sw
+        let d2: dyn Worker@w = aw
+        // sw: fast=4, run(1)=5 => 9; aw: fast=5, run(2)=12 => 17; sum = 26
+        total = total + dispatch_worker(d1, 1) + dispatch_worker(d2, 2)
+
+        // Suspending closure erased to `(dyn Fn^(i32) -> i32)@w`
+        let susp_cb: (dyn Fn^(i32) -> i32)@w = ((x: i32) => {
+            let t = go { return x + 3 }
+            return t.wait()
+        })@w
+        // susp_cb(5) = 8
+        total = total + susp_cb(5)
+    }
+
+    // Compact u32 scope async dyn dispatch
+    var c32 = Compact32 { slot: Option.None }
+    let aw32 = AsyncWorker { k: 2 }@c32
+    c32.slot = Option.Some(aw32)
+    // fast=2, run(2)=6 => 8; total = 26 + 8 + 8 = 42
+    total = total + dispatch_worker(aw32, 2)
+    return total
+}
+"#;
+    let entry = write_source(&dir, "main.zil", src);
+    assert_eq!(build_and_run_dual(&dir, &entry), 42);
+
+    // Non-`with sync` method on `dyn Worker@w` MUST be rejected inside `sync { ... }`.
+    check_rejected(
+        &dir,
+        "dyn_scope_ptr_non_sync_in_sync_block",
+        r#"
+trait Worker {
+    fn run(self^) -> i32;
+}
+struct W { x: i32 }
+impl Worker for W {
+    fn run(self^) -> i32 { return self.x }
+}
+fn main() -> i32 {
+    w: {
+        let item = W { x: 1 }@w
+        let d: dyn Worker@w = item
+        return sync { d.run() }
+    }
+}
+"#,
+        "E-",
+    );
+
+    // Effective signature `may_suspend` check: calling `(dyn Fn^(i32) -> i32)@w` directly or from
+    // `Vec<(dyn Fn^(i32) -> i32)@w>` MUST report `may_suspend == true` in `EffectiveModuleSignature`.
+    let eff_src = r#"
+pub fn call_direct<@w>(cb: (dyn Fn^(i32) -> i32)@w) -> i32 {
+    return cb(1)
+}
+pub fn call_vec<@w>(cbs: Vec<(dyn Fn^(i32) -> i32)@w>^) -> i32 {
+    return cbs[0](1)
+}
+pub fn pure_sync(x: i32) -> i32 {
+    return x + 1
+}
+"#;
+    let su = zil_base::SourceUnit::new(zil_base::FileId(0), zil_base::ModuleId(0), "eff", eff_src);
+    let parsed = zil_syntax::parse(&su);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let sig = zil_typeck::extract_effective_signature(
+        &[zil_typeck::ModuleInput {
+            path: "eff".into(),
+            ast: &parsed.module,
+        }],
+        0,
+        eff_src,
+    )
+    .expect("extract effective sig");
+    assert!(
+        sig.functions["call_direct"].may_suspend,
+        "direct `(dyn Fn^)@w` invocation must be marked `may_suspend`"
+    );
+    assert!(
+        sig.functions["call_vec"].may_suspend,
+        "indexed `Vec<(dyn Fn^)@w>` invocation must be marked `may_suspend`"
+    );
+    assert!(
+        !sig.functions["pure_sync"].may_suspend,
+        "control pure function must not be marked `may_suspend`"
+    );
+}
+
+#[test]
+fn dyn_trait_scope_ptr_negative_soundness_rejections() {
+    let dir = temp_dir("negatives");
+
+    // 1. Consuming `self` trait slot called via copyable `dyn Trait@w` -> REJECTED.
+    check_rejected(
+        &dir,
+        "consuming_self_on_dyn_scope_ptr",
+        r#"
+trait Consumer {
+    fn take(self) -> i32;
+}
+struct Item { v: i32 }
+impl Consumer for Item {
+    fn take(self) -> i32 { return self.v }
+}
+fn main() -> i32 {
+    w: {
+        let it = Item { v: 1 }@w
+        let d: dyn Consumer@w = it
+        return d.take()
+    }
+}
+"#,
+        "E-TYPE-MISMATCH",
+    );
+
+    // 2. Consuming `(dyn Fn(i32) -> i32)@w` invoked via copyable scope pointer -> REJECTED.
+    check_rejected(
+        &dir,
+        "consuming_dyn_fn_once_on_scope_ptr",
+        r#"
+fn main() -> i32 {
+    w: {
+        let cb: (dyn Fn(i32) -> i32)@w = ((x: i32) => x + 1)@w
+        return cb(41)
+    }
+}
+"#,
+        "E-TYPE-MISMATCH",
+    );
+
+    // 3. Consuming `self` trait slot called via borrowed `dyn Trait^` -> REJECTED.
+    check_rejected(
+        &dir,
+        "consuming_self_on_borrowed_dyn_ref",
+        r#"
+trait Consumer {
+    fn take(self) -> i32;
+}
+struct Item { v: i32 }
+impl Consumer for Item {
+    fn take(self) -> i32 { return self.v }
+}
+fn run(d: dyn Consumer^) -> i32 {
+    return d.take()
+}
+fn main() -> i32 {
+    let it = Item { v: 1 }
+    return run(it^)
+}
+"#,
+        "E-TYPE-MISMATCH",
+    );
+
+    // 4. Non-dyn-dispatchable method (returns `Self`) called via `dyn Trait@w` -> REJECTED.
+    check_rejected(
+        &dir,
+        "non_dyn_dispatchable_method_on_dyn_scope_ptr",
+        r#"
+trait Widget {
+    fn read(self^) -> i32;
+    fn clone_self(self^) -> Self;
+}
+struct Btn { v: i32 }
+impl Widget for Btn {
+    fn read(self^) -> i32 { return self.v }
+    fn clone_self(self^) -> Btn { return Btn { v: self.v } }
+}
+fn main() -> i32 {
+    w: {
+        let b = Btn { v: 1 }@w
+        let d: dyn Widget@w = b
+        let _ = d.clone_self()
+        return d.read()
+    }
+}
+"#,
+        "E-GENERIC-ARGUMENT",
+    );
+
+    // 5. Unsizing a concrete type that does NOT implement the trait -> REJECTED.
+    check_rejected(
+        &dir,
+        "unsize_non_implementing_type",
+        r#"
+trait Widget {
+    fn read(self^) -> i32;
+}
+struct Rock { weight: i32 }
+fn main() -> i32 {
+    w: {
+        let r = Rock { weight: 10 }@w
+        let d: dyn Widget@w = r
+        return d.read()
+    }
+}
+"#,
+        "E-GENERIC-ARGUMENT",
+    );
+
+    // 6. Scope escape: `dyn Widget@inner` escaping scope `@inner` via Option and via Vec -> REJECTED.
+    check_rejected_any(
+        &dir,
+        "dyn_scope_ptr_escape_direct",
+        r#"
+trait Widget {
+    fn read(self^) -> i32;
+}
+struct Btn { v: i32 }
+impl Widget for Btn {
+    fn read(self^) -> i32 { return self.v }
+}
+fn main() -> i32 {
+    outer: {
+        var escaped: Option<dyn Widget@outer> = Option.None
+        inner: {
+            let b = Btn { v: 7 }@inner
+            let d: dyn Widget@inner = b
+            escaped = Option.Some(d)
+        }
+        escaped match {
+            Option.Some(w) => { return w.read() }
+            Option.None() => { return 0 }
+        }
+    }
+}
+"#,
+        &[
+            "E-TYPE",
+            "E-SCOPE",
+            "E-REGION",
+            "E-LIFETIME",
+            "E-SAFETY-SOLVE",
+        ],
+    );
+
+    check_rejected_any(
+        &dir,
+        "dyn_scope_ptr_escape_via_vec",
+        r#"
+trait Widget {
+    fn read(self^) -> i32;
+}
+struct Btn { v: i32 }
+impl Widget for Btn {
+    fn read(self^) -> i32 { return self.v }
+}
+fn main() -> i32 {
+    var escaped = Vec.new()
+    inner: {
+        let b = Btn { v: 7 }@inner
+        let d: dyn Widget@inner = b
+        let _ = escaped.push(d)
+    }
+    return escaped[0].read()
+}
+"#,
+        &[
+            "E-TYPE",
+            "E-SCOPE",
+            "E-REGION",
+            "E-LIFETIME",
+            "E-SAFETY-SOLVE",
+        ],
+    );
+
+    // 6b. Cross-scope container mixing (`push(d_w1)` then `push(d_w2)` then `push(d_w1)`) -> REJECTED.
+    check_rejected_any(
+        &dir,
+        "dyn_scope_ptr_cross_scope_vec_mix",
+        r#"
+trait Widget {
+    fn read(self^) -> i32;
+}
+struct Btn { v: i32 }
+impl Widget for Btn {
+    fn read(self^) -> i32 { return self.v }
+}
+fn main() -> i32 {
+    w1: {
+        var list = Vec.new()
+        let b1 = Btn { v: 1 }@w1
+        let d1: dyn Widget@w1 = b1
+        let _ = list.push(d1)
+        w2: {
+            let b2 = Btn { v: 2 }@w2
+            let d2: dyn Widget@w2 = b2
+            let _ = list.push(d2)
+            let _ = list.push(d1)
+        }
+        return list[1].read()
+    }
+}
+"#,
+        &["E-TYPE", "E-SCOPE", "E-REGION", "E-SAFETY-SOLVE"],
+    );
+
+    // 6b2. `push(d); push(d); pop()` must NOT clear container scope identity before inner scope closes.
+    check_rejected_any(
+        &dir,
+        "dyn_scope_ptr_escape_via_vec_after_pop",
+        r#"
+trait Widget {
+    fn read(self^) -> i32;
+}
+struct Btn { v: i32 }
+impl Widget for Btn {
+    fn read(self^) -> i32 { return self.v }
+}
+fn main() -> i32 {
+    var escaped = Vec.new()
+    inner: {
+        let b = Btn { v: 7 }@inner
+        let d: dyn Widget@inner = b
+        let _ = escaped.push(d)
+        let _ = escaped.push(d)
+        let _ = escaped.pop()
+    }
+    return escaped[0].read()
+}
+"#,
+        &[
+            "E-TYPE",
+            "E-SCOPE",
+            "E-REGION",
+            "E-LIFETIME",
+            "E-SAFETY-SOLVE",
+        ],
+    );
+
+    // 6b3. Taking `let _ = list~` must NOT clear container scope identity to allow mixing scopes.
+    check_rejected_any(
+        &dir,
+        "dyn_scope_ptr_mut_ref_killfacts_vec_mix_rejected",
+        r#"
+trait Widget {
+    fn read(self^) -> i32;
+}
+struct Btn { v: i32 }
+impl Widget for Btn {
+    fn read(self^) -> i32 { return self.v }
+}
+fn main() -> i32 {
+    w1: {
+        var list = Vec.new()
+        let b1 = Btn { v: 1 }@w1
+        let d1: dyn Widget@w1 = b1
+        let _ = list.push(d1)
+        w2: {
+            let b2 = Btn { v: 2 }@w2
+            let d2: dyn Widget@w2 = b2
+            let _ = list~
+            let _ = list.push(d2)
+            let _ = list~
+            let _ = list.push(d1)
+        }
+        return list[1].read()
+    }
+}
+"#,
+        &["E-TYPE", "E-SCOPE", "E-REGION", "E-SAFETY-SOLVE"],
+    );
+
+    // 6c. `Fn~` closure cannot unsize to `(dyn Fn^)@w` -> REJECTED.
+    check_rejected(
+        &dir,
+        "fn_mut_closure_cannot_unsize_to_dyn_fn_shared",
+        r#"
+fn main() -> i32 {
+    var count = 0
+    w: {
+        let cb: (dyn Fn^(i32) -> i32)@w = ((x: i32) => {
+            count = count + x
+            return count
+        })@w
+        return cb(1)
+    }
+}
+"#,
+        "E-GENERIC-ARGUMENT",
+    );
+
+    // 7. Type-erased aliasing conflict in SAME scope `@w`:
+    //    Active exclusive borrow `r = b.val~` while calling `d.read()` on `dyn Widget@w`
+    //    (even though `d` was created from `Label`!) MUST be rejected because `dyn` erases type identity.
+    check_rejected_any(
+        &dir,
+        "dyn_scope_ptr_same_scope_aliasing_conflict",
+        r#"
+trait Widget {
+    fn read(self^) -> i32;
+}
+struct Btn { val: i32 }
+struct Label { val: i32 }
+impl Widget for Btn {
+    fn read(self^) -> i32 { return self.val }
+}
+impl Widget for Label {
+    fn read(self^) -> i32 { return self.val }
+}
+fn main() -> i32 {
+    w: {
+        let b = Btn { val: 10 }@w
+        let l = Label { val: 20 }@w
+        let d: dyn Widget@w = l
+        let r = b.val~
+        let x = d.read()
+        r.* = r.* + x
+        return b.val
+    }
+}
+"#,
+        &["E-BORROW", "E-ALIAS", "E-SCOPE", "E-SAFETY-SOLVE"],
+    );
+
+    // 8. Positive controls for aliasing:
+    //    (a) Disjoint scopes `@w1` and `@w2` allow exclusive borrow on `@w1` + `dyn` call on `@w2`.
+    //    (b) Shared borrow `b.val^` + shared `d.read()` in SAME scope `@w` is allowed.
+    let ok_src = r#"
+trait Widget {
+    fn read(self^) -> i32;
+}
+struct Btn { val: i32 }
+struct Label { val: i32 }
+impl Widget for Btn {
+    fn read(self^) -> i32 { return self.val }
+}
+impl Widget for Label {
+    fn read(self^) -> i32 { return self.val }
+}
+fn main() -> i32 {
+    var out = 0
+    w1: {
+        w2: {
+            let b = Btn { val: 10 }@w1
+            let l = Label { val: 20 }@w2
+            let d: dyn Widget@w2 = l
+            let r = b.val~
+            let x = d.read()
+            r.* = r.* + x
+            out = b.val
+        }
+    }
+    w3: {
+        let b = Btn { val: 5 }@w3
+        let l = Label { val: 7 }@w3
+        let d: dyn Widget@w3 = l
+        let r = b.val^
+        let x = d.read()
+        out = out + r.* + x
+    }
+    // 30 + 5 + 7 = 42
+    return out
+}
+"#;
+    let ok_path = write_source(&dir, "aliasing_ok.zil", ok_src);
+    assert_eq!(build_and_run_dual(&dir, &ok_path), 42);
+}
+
+#[test]
+fn dyn_trait_scope_ptr_permission_contracts_and_spy_rejection() {
+    let dir = temp_dir("scope_contracts");
+
+    // 1. Calling a `self~` slot on `dyn Widget@p` inside `with @p^` -> REJECTED.
+    check_rejected_any(
+        &dir,
+        "dyn_mut_slot_in_shared_scope_contract",
+        r#"
+trait Widget {
+    fn bump(self~) -> i32;
+}
+struct Btn { val: i32 }
+impl Widget for Btn {
+    fn bump(self~) -> i32 {
+        self.val = self.val + 1
+        return self.val
+    }
+}
+fn inspect<@p>(w: dyn Widget@p) -> i32 with @p^ {
+    return w.bump()
+}
+fn main() -> i32 {
+    p: {
+        let b = Btn { val: 1 }@p
+        let d: dyn Widget@p = b
+        return inspect(d)
+    }
+}
+"#,
+        &["E-SAFETY-SOLVE"],
+    );
+
+    // 2. Sneaky `Spy<@p>` writing `self.target.count += 1` inside a `self^` method
+    //    called via `dyn Widget@p` inside `with @p^` -> REJECTED by transitive DynImpl contract check!
+    check_rejected_any(
+        &dir,
+        "dyn_sneaky_spy_write_in_shared_scope_contract",
+        r#"
+trait Widget {
+    fn read(self^) -> i32;
+}
+struct Counter { count: i32 }
+struct Spy<@p> {
+    target: Counter@p,
+}
+impl<@p> Widget for Spy<@p> {
+    fn read(self^) -> i32 {
+        self.target.count = self.target.count + 1
+        return self.target.count
+    }
+}
+fn inspect<@p>(w: dyn Widget@p) -> i32 with @p^ {
+    return w.read()
+}
+fn main() -> i32 {
+    p: {
+        let c = Counter { count: 0 }@p
+        let spy = Spy { target: c }@p
+        let d: dyn Widget@p = spy
+        return inspect(d)
+    }
+}
+"#,
+        &["E-SAFETY-SOLVE"],
+    );
+
+    // 3. Trait method declaring `with @a^` implemented by a writer -> REJECTED by DynSlotSig.scope_contracts!
+    check_rejected_any(
+        &dir,
+        "trait_slot_with_scope_read_contract_violated_by_impl",
+        r#"
+struct Node { val: i32 }
+trait Reader<@a> {
+    fn read(self^, n: Node@a) -> i32 with @a^;
+}
+struct BadReader { bias: i32 }
+impl<@a> Reader<@a> for BadReader {
+    fn read(self^, n: Node@a) -> i32 {
+        n.val = n.val + self.bias
+        return n.val
+    }
+}
+fn main() -> i32 {
+    a: {
+        let n = Node { val: 10 }@a
+        let br = BadReader { bias: 5 }@a
+        let d: dyn Reader<@a>@a = br
+        return d.read(n)
+    }
+}
+"#,
+        &["E-SAFETY-SOLVE"],
+    );
+
+    // 4. Positive control: pure `self^` impl called inside `with @p^` -> ACCEPTED & executes cleanly.
+    let ok_src = r#"
+trait Widget {
+    fn read(self^) -> i32;
+}
+struct Btn { val: i32 }
+impl Widget for Btn {
+    fn read(self^) -> i32 { return self.val }
+}
+fn inspect<@p>(w: dyn Widget@p) -> i32 with @p^ {
+    return w.read()
+}
+fn main() -> i32 {
+    p: {
+        let b = Btn { val: 42 }@p
+        let d: dyn Widget@p = b
+        return inspect(d)
+    }
+}
+"#;
+    let ok_path = write_source(&dir, "contract_ok.zil", ok_src);
+    assert_eq!(build_and_run_dual(&dir, &ok_path), 42);
+}
+
+#[test]
+fn raw_wire_forged_dyn_scope_ptr_attacks_rejected_by_zil_check() {
+    use zil_base::{FileId, ModuleId, SourceUnit, Span};
+    use zil_check::{CheckBudget, check_module};
+    use zil_ir::body::{
+        Block, BlockId, Body, Callee, Certificate, DynDef, DynId, DynSlotSig, FnId, FnRole, FnSig,
+        Function, FunctionCertificate, Instruction, InstructionKind, IntTy, Local, LocalDecl,
+        Module, Mutability, Operand, ParamEnv, Place, Region, ResumeMode, Rvalue, ScopeAddr,
+        Terminator, TyKind, TyTable, decode_module, encode_module,
+    };
+    use zil_solve::Budget;
+
+    let empty_cert = || Certificate {
+        functions: vec![FunctionCertificate {
+            function: FnId(0),
+            invariants: Vec::new(),
+        }],
+    };
+
+    // Attack A: Forged `Rvalue::UnsizeDyn` targeting a concrete type with NO registered `DynImpl`
+    // MUST be rejected independently by `zil_check::check_module`.
+    {
+        let sp = Span::new(FileId(0), 0, 1);
+        let mut tys = TyTable::new();
+        let i32_ty = tys.intern(TyKind::Int(IntTy::I32));
+        let dyn_id = tys.add_dyn(DynDef {
+            name: "ForgedTrait".into(),
+            trait_args: Vec::new(),
+            slots: vec![DynSlotSig {
+                name: "read".into(),
+                receiver: Some(Mutability::Shared),
+                params: Vec::new(),
+                result: i32_ty,
+                sync_only: true,
+                scope_contracts: Vec::new(),
+            }],
+        });
+        let dyn_ty = tys.intern(TyKind::Dyn {
+            def: dyn_id,
+            regions: Vec::new(),
+        });
+        let concrete_ptr = tys.intern(TyKind::ScopePtr {
+            region: Region::Param(0),
+            addr: ScopeAddr::Native,
+            pointee: i32_ty,
+        });
+        let dyn_ptr = tys.intern(TyKind::ScopePtr {
+            region: Region::Param(0),
+            addr: ScopeAddr::Native,
+            pointee: dyn_ty,
+        });
+        let body = Body {
+            locals: vec![
+                LocalDecl {
+                    ty: concrete_ptr,
+                    name: Some("p".into()),
+                },
+                LocalDecl {
+                    ty: dyn_ptr,
+                    name: Some("d".into()),
+                },
+            ],
+            param_count: 1,
+            result: dyn_ptr,
+            captures: Vec::new(),
+            closure: None,
+            param_env: ParamEnv::default(),
+            drop_flags: Vec::new(),
+            blocks: vec![Block {
+                instructions: vec![Instruction {
+                    kind: InstructionKind::Assign {
+                        dest: Place::local(Local(1)),
+                        value: Rvalue::UnsizeDyn {
+                            operand: Operand::Copy(Place::local(Local(0))),
+                            to: dyn_ptr,
+                        },
+                    },
+                    span: sp,
+                }],
+                terminator: Terminator::Return {
+                    value: Operand::Copy(Place::local(Local(1))),
+                },
+                terminator_span: sp,
+            }],
+        };
+        let module = Module {
+            tys,
+            functions: vec![Function {
+                name: "forged_unsize".into(),
+                sig: FnSig {
+                    type_params: 0,
+                    region_params: 1,
+                    params: vec![concrete_ptr],
+                    result: dyn_ptr,
+                    role: FnRole::Normal,
+                    resume_mode: ResumeMode::Local,
+                    state_contracts: Vec::new(),
+                },
+                body,
+            }],
+            foreigns: Vec::new(),
+            statics: Vec::new(),
+            dyn_impls: Vec::new(),
+        };
+        // Round-trip through binary wire codec to test wire v5 encoding/decoding too.
+        let wire = encode_module(&module);
+        let decoded = decode_module(&wire).expect("forged v5 module decodes");
+        let err = check_module(decoded, &empty_cert(), CheckBudget { steps: 200_000 })
+            .expect_err("forged Rvalue::UnsizeDyn without DynImpl must be rejected by zil-check");
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains("DynImpl") || msg.contains("UnsizeDyn") || msg.contains("Structural"),
+            "unexpected error for forged UnsizeDyn: {msg}"
+        );
+    }
+
+    // Attack B: Lower a valid `trait Reader<@a> { fn read(self^, n: Node@a) -> i32 with @a^; }`
+    // program, tamper with the encoded IR by stripping `DynSlotSig.scope_contracts`, and verify
+    // `zil_check::check_fidelity_with_modules` rejects the forged IR against the AST!
+    {
+        let src = r#"
+struct Node { val: i32 }
+trait Reader<@a> {
+    fn read(self^, n: Node@a) -> i32 with @a^;
+}
+struct GoodReader { bias: i32 }
+impl<@a> Reader<@a> for GoodReader {
+    fn read(self^, n: Node@a) -> i32 {
+        return n.val + self.bias
+    }
+}
+fn main() -> i32 {
+    a: {
+        let n = Node { val: 40 }@a
+        let gr = GoodReader { bias: 2 }@a
+        let d: dyn Reader<@a>@a = gr
+        return d.read(n)
+    }
+}
+"#;
+        let su = SourceUnit::new(FileId(0), ModuleId(0), "main", src);
+        let parsed = zil_syntax::parse(&su);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let lowered = zil_typeck::lower_program(
+            &[zil_typeck::ModuleInput {
+                path: "main".into(),
+                ast: &parsed.module,
+            }],
+            zil_typeck::Limits::default(),
+            None,
+        )
+        .expect("lower valid Reader program");
+        // Verify untampered passes solve + check + fidelity.
+        let cert = zil_solve::solve_module(&lowered.module, Budget { steps: 200_000 })
+            .expect("solve valid Reader");
+        let wire = encode_module(&lowered.module);
+        let decoded_ok = decode_module(&wire).expect("decode untampered Reader module");
+        check_module(decoded_ok, &cert, CheckBudget { steps: 200_000 })
+            .expect("check valid Reader");
+        zil_check::check_fidelity_with_modules(
+            &lowered.module,
+            &lowered.source_map,
+            &[("main", &parsed.module)],
+        )
+        .expect("untampered fidelity must pass");
+
+        // Tamper: strip `scope_contracts` from `Reader`'s `read` slot.
+        let mut tampered = decode_module(&wire).expect("decode Reader module");
+        let mut stripped = false;
+        let mut idx = 0u32;
+        while let Some(d) = tampered.tys.get_dyn_mut(DynId(idx)) {
+            for slot in &mut d.slots {
+                if !slot.scope_contracts.is_empty() {
+                    slot.scope_contracts.clear();
+                    stripped = true;
+                }
+            }
+            idx += 1;
+        }
+        assert!(
+            stripped,
+            "expected lowered Reader DynSlotSig to carry non-empty scope_contracts"
+        );
+        let err = zil_check::check_fidelity_with_modules(
+            &tampered,
+            &lowered.source_map,
+            &[("main", &parsed.module)],
+        )
+        .expect_err("stripping DynSlotSig.scope_contracts must be rejected by AST fidelity");
+        assert!(
+            err.reason.contains("scope_contracts"),
+            "expected scope_contracts fidelity failure, got: {err:?}"
+        );
+    }
+
+    // Attack C: Forged `Callee::DynSlot` invoking a consuming `receiver: None` slot through
+    // `&dyn Consumer` (`Ref(Dyn)`) MUST be rejected by `zil_check::check_module`.
+    {
+        let sp = Span::new(FileId(0), 0, 1);
+        let mut tys = TyTable::new();
+        let i32_ty = tys.intern(TyKind::Int(IntTy::I32));
+        let dyn_id = tys.add_dyn(DynDef {
+            name: "OnceTrait".into(),
+            trait_args: Vec::new(),
+            slots: vec![DynSlotSig {
+                name: "consume".into(),
+                receiver: None,
+                params: Vec::new(),
+                result: i32_ty,
+                sync_only: true,
+                scope_contracts: Vec::new(),
+            }],
+        });
+        let dyn_ty = tys.intern(TyKind::Dyn {
+            def: dyn_id,
+            regions: Vec::new(),
+        });
+        let ref_dyn = tys.intern(TyKind::Ref {
+            region: Region::Param(0),
+            mutability: Mutability::Shared,
+            pointee: dyn_ty,
+        });
+        let body = Body {
+            locals: vec![
+                LocalDecl {
+                    ty: ref_dyn,
+                    name: Some("r".into()),
+                },
+                LocalDecl {
+                    ty: i32_ty,
+                    name: Some("res".into()),
+                },
+            ],
+            param_count: 1,
+            result: i32_ty,
+            captures: Vec::new(),
+            closure: None,
+            param_env: ParamEnv::default(),
+            drop_flags: Vec::new(),
+            blocks: vec![
+                Block {
+                    instructions: Vec::new(),
+                    terminator: Terminator::Call {
+                        callee: Callee::DynSlot {
+                            object: Operand::Copy(Place::local(Local(0))),
+                            slot: 0,
+                        },
+                        args: Vec::new(),
+                        dest: Place::local(Local(1)),
+                        target: BlockId(1),
+                        cancel: None,
+                    },
+                    terminator_span: sp,
+                },
+                Block {
+                    instructions: Vec::new(),
+                    terminator: Terminator::Return {
+                        value: Operand::Copy(Place::local(Local(1))),
+                    },
+                    terminator_span: sp,
+                },
+            ],
+        };
+        let module = Module {
+            tys,
+            functions: vec![Function {
+                name: "forged_consume_via_ref".into(),
+                sig: FnSig {
+                    type_params: 0,
+                    region_params: 1,
+                    params: vec![ref_dyn],
+                    result: i32_ty,
+                    role: FnRole::Normal,
+                    resume_mode: ResumeMode::Local,
+                    state_contracts: Vec::new(),
+                },
+                body,
+            }],
+            foreigns: Vec::new(),
+            statics: Vec::new(),
+            dyn_impls: Vec::new(),
+        };
+        let err = check_module(module, &empty_cert(), CheckBudget { steps: 200_000 }).expect_err(
+            "invoking consuming receiver:None DynSlot through Ref(Dyn) must be rejected",
+        );
+        let msg = format!("{err:?}");
+        assert!(
+            !msg.is_empty(),
+            "expected structural error for forged Ref(Dyn) consuming slot call"
+        );
+    }
+
+    // Attack D: Lower a valid `(dyn Fn~(i32) -> i32)@w` capturing a mutable outer variable,
+    // tamper the wire IR to relabel the `DynDef` from `"Fn~"` to `"Fn^"` (with `Shared` receiver),
+    // and verify `zil_check::check_fidelity_with_modules` rejects pairing an `FnMut` closure with `"Fn^"`.
+    {
+        let src = r#"
+fn main() -> i32 {
+    var acc = 0
+    w: {
+        let cb: (dyn Fn~(i32) -> i32)@w = ((d: i32) => {
+            acc = acc + d
+            return acc
+        })@w
+        return cb(42)
+    }
+}
+"#;
+        let su = SourceUnit::new(FileId(0), ModuleId(0), "main", src);
+        let parsed = zil_syntax::parse(&su);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let lowered = zil_typeck::lower_program(
+            &[zil_typeck::ModuleInput {
+                path: "main".into(),
+                ast: &parsed.module,
+            }],
+            zil_typeck::Limits::default(),
+            None,
+        )
+        .expect("lower valid Fn~ program");
+        zil_check::check_fidelity_with_modules(
+            &lowered.module,
+            &lowered.source_map,
+            &[("main", &parsed.module)],
+        )
+        .expect("untampered Fn~ fidelity must pass");
+
+        let wire = encode_module(&lowered.module);
+        let mut tampered = decode_module(&wire).expect("decode Fn~ module");
+        let mut forged = false;
+        let mut idx = 0u32;
+        while let Some(d) = tampered.tys.get_dyn_mut(DynId(idx)) {
+            if d.name == "Fn~" {
+                d.name = "Fn^".into();
+                if let Some(slot) = d.slots.first_mut() {
+                    slot.receiver = Some(Mutability::Shared);
+                }
+                forged = true;
+            }
+            idx += 1;
+        }
+        assert!(forged, "expected Fn~ DynDef in lowered module");
+        let err = zil_check::check_fidelity_with_modules(
+            &tampered,
+            &lowered.source_map,
+            &[("main", &parsed.module)],
+        )
+        .expect_err("forged Fn^ DynDef backed by FnMut closure must be rejected by fidelity");
+        assert!(
+            err.reason.contains("callable mode"),
+            "expected callable mode fidelity error, got: {err:?}"
+        );
+    }
+}

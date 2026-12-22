@@ -365,9 +365,17 @@ impl Kernel<'_> {
                 if Self::scope_identities_apart(acc_scope, loan_scope) {
                     continue;
                 }
-                if !self
-                    .tys
-                    .same_erased_region(acc_slot.root_ty, loan_slot.root_ty)
+                let either_dyn = matches!(
+                    self.tys.get(acc_slot.root_ty),
+                    Some(zil_ir::body::TyKind::Dyn { .. })
+                ) || matches!(
+                    self.tys.get(loan_slot.root_ty),
+                    Some(zil_ir::body::TyKind::Dyn { .. })
+                );
+                if !either_dyn
+                    && !self
+                        .tys
+                        .same_erased_region(acc_slot.root_ty, loan_slot.root_ty)
                 {
                     continue;
                 }
@@ -375,12 +383,17 @@ impl Kernel<'_> {
                     root: PlaceRoot::Local(Local(0)),
                     projections: loan_slot.suffix.clone(),
                 };
-                if places_disjoint_in_state(state, &acc_suffix_place, &loan_suffix_place) {
+                if !either_dyn
+                    && places_disjoint_in_state(state, &acc_suffix_place, &loan_suffix_place)
+                {
                     continue;
                 }
                 // Built-in `a != b` disjointness on same-scope `T@p` (`zil_scope.md §4.3`),
-                // valid only when neither path traverses another deref after `a` / `b`.
-                if !acc_slot.has_inner_deref
+                // valid only when neither path traverses another deref after `a` / `b` and
+                // neither side is type-erased `dyn Trait@p` (whose erased methods may access
+                // inner scope pointers).
+                if !either_dyn
+                    && !acc_slot.has_inner_deref
                     && !loan_slot.has_inner_deref
                     && let (Some(la), Some(lb)) = (acc_slot.ptr_local, loan_slot.ptr_local)
                     && la != lb
@@ -527,6 +540,7 @@ impl Kernel<'_> {
                     | Rvalue::AddrOf { .. }
                     | Rvalue::PtrCast { .. }
                     | Rvalue::PtrAdd { .. }
+                    | Rvalue::UnsizeDyn { .. }
                     | Rvalue::Aggregate { .. }
                     | Rvalue::ErrorUnion { .. }
                     | Rvalue::Unary { .. }
@@ -602,6 +616,7 @@ impl Kernel<'_> {
                         | Rvalue::AddrOf { .. }
                         | Rvalue::PtrCast { .. }
                         | Rvalue::PtrAdd { .. }
+                        | Rvalue::UnsizeDyn { .. }
                         | Rvalue::Unary { .. }
                         | Rvalue::Binary { .. }
                         | Rvalue::Convert { .. }
@@ -708,7 +723,7 @@ impl Kernel<'_> {
                         state.carries.set_fields(d, fl);
                     }
                 }
-                Flow::KillFacts(place) => self.invalidate(state, &place),
+                Flow::KillFacts(place) => self.invalidate_for_ref_borrow(state, &place),
             }
         }
         Ok(())
@@ -765,7 +780,12 @@ impl Kernel<'_> {
     /// reach, and whether external storage may be reached. With a single
     /// `Deref` only the root's direct loans (and the pointees of reborrows
     /// among them) are targets; deeper paths use the full closure.
-    fn storage_targets(&self, state: &State, root: PlaceRoot, single: bool) -> (Vec<Local>, bool) {
+    pub(crate) fn storage_targets(
+        &self,
+        state: &State,
+        root: PlaceRoot,
+        single: bool,
+    ) -> (Vec<Local>, bool) {
         let mut targets = Vec::new();
         let mut external = false;
         let mut seen = self.empty_loans();

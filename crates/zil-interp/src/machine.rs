@@ -612,6 +612,9 @@ impl<'m> Machine<'m> {
             Rvalue::PtrAdd { .. } => {
                 return Err(self.unsupported("raw pointer offset in interpreter"));
             }
+            Rvalue::UnsizeDyn { .. } => {
+                return Err(self.unsupported("dyn unsizing in interpreter"));
+            }
             Rvalue::SliceRef { .. } => return Err(self.unsupported("slice reference")),
             Rvalue::Aggregate { kind, operands } => {
                 let variant = match kind {

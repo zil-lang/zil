@@ -71,17 +71,26 @@ pub(super) fn tbaa_scalar_kind(tys: &TyTable, id: TyId) -> Option<TbaaScalarKind
         TyKind::Float(FloatTy::F32) => Some(TbaaScalarKind::F32),
         TyKind::Float(FloatTy::F64) => Some(TbaaScalarKind::F64),
         TyKind::Ref { pointee, .. } => {
-            if matches!(tys.get(*pointee), Some(TyKind::Slice(_))) {
+            if matches!(
+                tys.get(*pointee),
+                Some(TyKind::Slice(_) | TyKind::Dyn { .. })
+            ) {
                 None
             } else {
                 Some(TbaaScalarKind::Ptr)
             }
         }
-        TyKind::ScopePtr { addr, .. } => Some(match addr {
-            ScopeAddr::Native => TbaaScalarKind::Ptr,
-            ScopeAddr::U32 => TbaaScalarKind::ScopePtrU32,
-            ScopeAddr::U16 => TbaaScalarKind::ScopePtrU16,
-        }),
+        TyKind::ScopePtr { addr, pointee, .. } => {
+            if matches!(tys.get(*pointee), Some(TyKind::Dyn { .. })) {
+                None
+            } else {
+                Some(match addr {
+                    ScopeAddr::Native => TbaaScalarKind::Ptr,
+                    ScopeAddr::U32 => TbaaScalarKind::ScopePtrU32,
+                    ScopeAddr::U16 => TbaaScalarKind::ScopePtrU16,
+                })
+            }
+        }
         TyKind::FnPtr { .. } => Some(TbaaScalarKind::Ptr),
         TyKind::Unit
         | TyKind::Never
@@ -344,6 +353,7 @@ pub(super) fn eligible_noalias_params(module: &Module, func: &Function) -> Vec<b
                     Rvalue::AddrOf { .. }
                     | Rvalue::PtrCast { .. }
                     | Rvalue::PtrAdd { .. }
+                    | Rvalue::UnsizeDyn { .. }
                     | Rvalue::FnRef(_)
                     | Rvalue::ForeignFnRef(_)
                     | Rvalue::StaticUtf(_) => return flags,

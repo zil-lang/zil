@@ -44,7 +44,7 @@ pub fn check_fidelity_with_modules(
     let ast_impl_methods = collect_ast_impl_methods(sources);
     let ast_impl_blocks = collect_ast_impl_blocks(sources);
     let ast_trait_defaults = collect_ast_trait_default_methods(sources);
-    let ast_trait_slot_sync = collect_ast_trait_slot_sync(sources);
+    let ast_trait_slot_contracts = collect_ast_trait_slot_contracts(sources);
     let has_module_paths = sources.iter().any(|(p, _)| !p.is_empty());
     let mut seen_fns = HashSet::with_capacity(source_map.functions.len());
     for fn_map in &source_map.functions {
@@ -78,6 +78,48 @@ pub fn check_fidelity_with_modules(
             let Some(slot_def) = dyn_def.slots.get(slot as usize) else {
                 return Err(fail("dyn slot impl references out-of-range slot"));
             };
+            // Built-in callable dyn vtables (`dyn Fn^`, `dyn Fn~`, `dyn Fn`):
+            // verify slot shape and concrete Closure/FnPtr compatibility directly.
+            if matches!(dyn_def.name.as_str(), "Fn^" | "Fn~" | "Fn") {
+                let expected_recv = match dyn_def.name.as_str() {
+                    "Fn^" => Some(zil_ir::body::Mutability::Shared),
+                    "Fn~" => Some(zil_ir::body::Mutability::Exclusive),
+                    "Fn" => None,
+                    _ => unreachable!(),
+                };
+                if slot != 0
+                    || dyn_def.slots.len() != 1
+                    || slot_def.name != "call"
+                    || slot_def.receiver != expected_recv
+                    || slot_def.sync_only
+                    || !slot_def.scope_contracts.is_empty()
+                {
+                    return Err(fail(
+                        "builtin callable dyn slot impl has malformed slot contract",
+                    ));
+                }
+                let concrete_ok = match module.tys.get(concrete_ty) {
+                    Some(zil_ir::body::TyKind::Closure { def, .. }) => {
+                        module.tys.closure(*def).is_some_and(|c| {
+                            use zil_ir::body::ClosureKind;
+                            matches!(
+                                (c.kind, dyn_def.name.as_str()),
+                                (ClosureKind::Fn, _)
+                                    | (ClosureKind::FnMut, "Fn~" | "Fn")
+                                    | (ClosureKind::FnOnce, "Fn")
+                            )
+                        })
+                    }
+                    Some(zil_ir::body::TyKind::FnPtr { .. }) => true,
+                    _ => false,
+                };
+                if !concrete_ok {
+                    return Err(fail(
+                        "builtin callable dyn slot impl concrete target does not satisfy callable mode",
+                    ));
+                }
+                return Ok(());
+            }
             let Some(_expected_concrete) = concrete_ty_name(&module.tys, concrete_ty) else {
                 return Err(fail(
                     "dyn slot impl concrete target type has no nominal AST identity",
@@ -184,34 +226,40 @@ pub fn check_fidelity_with_modules(
                     "dyn slot impl function does not originate from matching AST impl Trait for Concrete method",
                 ));
             };
-            // Verify DynSlotSig.sync_only matches the exact module-qualified AST trait declaration's
-            // `with sync` contract so neither cross-module same-named traits nor forged wire modules
-            // can flip a resumable trait slot into `sync_only: true`.
-            let exact_matches: Vec<bool> = ast_trait_slot_sync
-                .iter()
-                .filter(|(qual, _, m_name, _)| qual == &dyn_def.name && *m_name == expected_method)
-                .map(|(_, _, _, s)| *s)
-                .collect();
-            let resolved_ast_sync = if exact_matches.len() == 1 {
+            // Verify DynSlotSig.sync_only and DynSlotSig.scope_contracts match the exact
+            // module-qualified AST trait declaration's `with` contract so forged wire modules
+            // cannot flip a resumable trait slot into `sync_only: true` or strip `with @a^`.
+            let exact_matches: Vec<(bool, &[zil_ir::body::DynScopeContract])> =
+                ast_trait_slot_contracts
+                    .iter()
+                    .filter(|(qual, _, m_name, _, _)| {
+                        qual == &dyn_def.name && *m_name == expected_method
+                    })
+                    .map(|(_, _, _, s, sc)| (*s, sc.as_slice()))
+                    .collect();
+            let resolved_ast_contract = if exact_matches.len() == 1 {
                 Some(exact_matches[0])
             } else if exact_matches.len() > 1 {
-                if exact_matches.iter().all(|&s| s == exact_matches[0]) {
+                if exact_matches.iter().all(|&c| c == exact_matches[0]) {
                     Some(exact_matches[0])
                 } else {
                     return Err(fail(
-                        "ambiguous duplicate AST trait declarations with conflicting `with sync` contracts",
+                        "ambiguous duplicate AST trait declarations with conflicting `with` contracts",
                     ));
                 }
             } else if !has_module_paths {
                 let tail = dyn_def.name.rsplit('.').next().unwrap_or(&dyn_def.name);
-                let bare_matches: Vec<bool> = ast_trait_slot_sync
-                    .iter()
-                    .filter(|(_, bare, m_name, _)| *bare == tail && *m_name == expected_method)
-                    .map(|(_, _, _, s)| *s)
-                    .collect();
+                let bare_matches: Vec<(bool, &[zil_ir::body::DynScopeContract])> =
+                    ast_trait_slot_contracts
+                        .iter()
+                        .filter(|(_, bare, m_name, _, _)| {
+                            *bare == tail && *m_name == expected_method
+                        })
+                        .map(|(_, _, _, s, sc)| (*s, sc.as_slice()))
+                        .collect();
                 if bare_matches.is_empty() {
                     None
-                } else if bare_matches.iter().all(|&s| s == bare_matches[0]) {
+                } else if bare_matches.iter().all(|&c| c == bare_matches[0]) {
                     Some(bare_matches[0])
                 } else {
                     return Err(fail(
@@ -223,12 +271,17 @@ pub fn check_fidelity_with_modules(
                     "dyn slot trait has no matching module-qualified AST trait declaration",
                 ));
             };
-            if let Some(ast_sync) = resolved_ast_sync
-                && slot_def.sync_only != ast_sync
-            {
-                return Err(fail(
-                    "dyn slot `sync_only` flag disagrees with AST trait method `with sync` contract",
-                ));
+            if let Some((ast_sync, ast_scope_contracts)) = resolved_ast_contract {
+                if slot_def.sync_only != ast_sync {
+                    return Err(fail(
+                        "dyn slot `sync_only` flag disagrees with AST trait method `with sync` contract",
+                    ));
+                }
+                if slot_def.scope_contracts.as_slice() != ast_scope_contracts {
+                    return Err(fail(
+                        "dyn slot `scope_contracts` disagrees with AST trait method `with @...` contract",
+                    ));
+                }
             }
             // Prevent SourceMap.declaration spoofing: every non-empty instruction/terminator
             // span of the DynSlotImpl function must lie within the AST method's source range.
@@ -1274,9 +1327,17 @@ fn collect_ast_trait_default_methods<'a>(
     out
 }
 
-fn collect_ast_trait_slot_sync<'a>(
+type AstTraitSlotContract<'a> = (
+    String,
+    &'a str,
+    &'a str,
+    bool,
+    Vec<zil_ir::body::DynScopeContract>,
+);
+
+fn collect_ast_trait_slot_contracts<'a>(
     sources: &[(&str, &'a ast::Module)],
-) -> Vec<(String, &'a str, &'a str, bool)> {
+) -> Vec<AstTraitSlotContract<'a>> {
     let mut out = Vec::new();
     for &(mod_path, m) in sources {
         for item in &m.items {
@@ -1286,14 +1347,63 @@ fn collect_ast_trait_slot_sync<'a>(
                 } else {
                     format!("{mod_path}.{}", tr.name)
                 };
+                let tr_lifetimes: Vec<&str> = tr
+                    .generics
+                    .iter()
+                    .filter(|gp| matches!(gp.kind, ast::GenericParamKind::Scope))
+                    .map(|gp| gp.name.as_str())
+                    .collect();
                 for member in &tr.members {
                     if let ast::ItemKind::Function(f) = &member.kind {
+                        let mut full_lifetimes = tr_lifetimes.clone();
+                        for gp in &f.generics {
+                            if matches!(gp.kind, ast::GenericParamKind::Scope) {
+                                full_lifetimes.push(gp.name.as_str());
+                            }
+                        }
                         let sync_only = f.with_contract.as_ref().is_some_and(|c| {
                             c.items
                                 .iter()
                                 .any(|it| matches!(it, ast::ContractItem::Sync(_)))
                         });
-                        out.push((qual.clone(), tr.name.as_str(), f.name.as_str(), sync_only));
+                        let mut scope_contracts = Vec::new();
+                        if let Some(c) = &f.with_contract {
+                            for it in &c.items {
+                                if let ast::ContractItem::Access(access) = it
+                                    && let ast::AccessTarget::Scope(scope_ref) = &access.scope
+                                    && let Some(sname) = scope_ref.as_single_name()
+                                    && let Some(ridx) =
+                                        full_lifetimes.iter().rposition(|&r| r == sname)
+                                {
+                                    let (write, place) = match &access.mode {
+                                        ast::AccessMode::Read => (false, false),
+                                        ast::AccessMode::Write => (true, true),
+                                        ast::AccessMode::Fields(fas) => (
+                                            fas.iter().any(|fa| {
+                                                matches!(
+                                                    fa,
+                                                    ast::FieldAccess::Field { unique: true, .. }
+                                                )
+                                            }),
+                                            fas.iter()
+                                                .any(|fa| matches!(fa, ast::FieldAccess::Place(_))),
+                                        ),
+                                    };
+                                    scope_contracts.push(zil_ir::body::DynScopeContract {
+                                        scope_region: ridx as u32,
+                                        write,
+                                        place,
+                                    });
+                                }
+                            }
+                        }
+                        out.push((
+                            qual.clone(),
+                            tr.name.as_str(),
+                            f.name.as_str(),
+                            sync_only,
+                            scope_contracts,
+                        ));
                     }
                 }
             }

@@ -599,6 +599,7 @@ pub(super) fn inherent_target_adt(ty: Ty, types: &Types) -> Option<AdtRef> {
         | TyData::ImplCallable { .. }
         | TyData::OpaqueReturn { .. }
         | TyData::Dyn { .. }
+        | TyData::DynCallable { .. }
         | TyData::BoxDyn { .. }
         | TyData::Param(_)
         | TyData::SelfParam
@@ -637,6 +638,7 @@ pub(super) fn inherent_targets_overlap(a: Ty, b: Ty, types: &Types) -> bool {
         | TyData::ImplCallable { .. }
         | TyData::OpaqueReturn { .. }
         | TyData::Dyn { .. }
+        | TyData::DynCallable { .. }
         | TyData::BoxDyn { .. }
         | TyData::Param(_)
         | TyData::SelfParam
@@ -669,6 +671,7 @@ pub(super) fn inherent_targets_overlap(a: Ty, b: Ty, types: &Types) -> bool {
         | TyData::ImplCallable { .. }
         | TyData::OpaqueReturn { .. }
         | TyData::Dyn { .. }
+        | TyData::DynCallable { .. }
         | TyData::BoxDyn { .. }
         | TyData::Param(_)
         | TyData::SelfParam
@@ -728,6 +731,7 @@ pub(super) fn inherent_target_label(ty: Ty, items: &Items<'_>, types: &Types) ->
         | TyData::ImplCallable { .. }
         | TyData::OpaqueReturn { .. }
         | TyData::Dyn { .. }
+        | TyData::DynCallable { .. }
         | TyData::BoxDyn { .. }
         | TyData::Param(_)
         | TyData::SelfParam
@@ -913,6 +917,7 @@ pub(super) fn collect_inherent_impl<'a>(
         | TyData::ImplCallable { .. }
         | TyData::OpaqueReturn { .. }
         | TyData::Dyn { .. }
+        | TyData::DynCallable { .. }
         | TyData::BoxDyn { .. }
         | TyData::Param(_)
         | TyData::SelfParam

@@ -507,6 +507,7 @@ impl<'a> Kernel<'a> {
                 | Rvalue::AddrOf { .. }
                 | Rvalue::PtrCast { .. }
                 | Rvalue::PtrAdd { .. }
+                | Rvalue::UnsizeDyn { .. }
                 | Rvalue::Aggregate { .. }
                 | Rvalue::ErrorUnion { .. }
                 | Rvalue::Unary { .. }
@@ -626,6 +627,10 @@ impl<'a> Kernel<'a> {
                     });
                 match value {
                     Rvalue::Use(Operand::Move(vp) | Operand::Copy(vp))
+                    | Rvalue::UnsizeDyn {
+                        operand: Operand::Move(vp) | Operand::Copy(vp),
+                        ..
+                    }
                     | Rvalue::ErrorUnion {
                         value: Operand::Move(vp) | Operand::Copy(vp),
                         ..
@@ -650,6 +655,10 @@ impl<'a> Kernel<'a> {
                         }
                     }
                     Rvalue::Use(Operand::Const(_) | Operand::Pooled(_))
+                    | Rvalue::UnsizeDyn {
+                        operand: Operand::Const(_) | Operand::Pooled(_),
+                        ..
+                    }
                     | Rvalue::ErrorUnion {
                         value: Operand::Const(_) | Operand::Pooled(_),
                         ..
@@ -670,9 +679,11 @@ impl<'a> Kernel<'a> {
                     | Rvalue::StaticUtf(_) => {}
                 }
                 match value {
-                    Rvalue::Use(Operand::Copy(src) | Operand::Move(src)) => {
-                        self.resolve_ptr_scope(state, src)
-                    }
+                    Rvalue::Use(Operand::Copy(src) | Operand::Move(src))
+                    | Rvalue::UnsizeDyn {
+                        operand: Operand::Copy(src) | Operand::Move(src),
+                        ..
+                    } => self.resolve_ptr_scope(state, src),
                     Rvalue::Ref { place, .. } | Rvalue::SliceRef { place, .. } => {
                         let cx = self.body.cx(self.tys);
                         if let Some(slot) = crate::loans::extract_scope_slot(place, &cx, self.tys) {
@@ -708,6 +719,10 @@ impl<'a> Kernel<'a> {
                         ..
                     } => self.resolve_ptr_scope(state, p),
                     Rvalue::Use(Operand::Const(_) | Operand::Pooled(_))
+                    | Rvalue::UnsizeDyn {
+                        operand: Operand::Const(_) | Operand::Pooled(_),
+                        ..
+                    }
                     | Rvalue::ErrorUnion {
                         value: Operand::Const(_) | Operand::Pooled(_),
                         ..
@@ -972,6 +987,7 @@ impl<'a> Kernel<'a> {
                 | Rvalue::AddrOf { .. }
                 | Rvalue::PtrCast { .. }
                 | Rvalue::PtrAdd { .. }
+                | Rvalue::UnsizeDyn { .. }
                 | Rvalue::Aggregate { .. }
                 | Rvalue::Unary { .. }
                 | Rvalue::Binary { .. }
@@ -1107,6 +1123,42 @@ impl<'a> Kernel<'a> {
                 Vec::new()
             };
         let mut place_final_lexical_owner: Option<(Local, crate::state::BitSet)> = None;
+        let mut call_mut_container_scopes: Vec<(Local, zil_ir::body::ScopeIdentity)> = Vec::new();
+        if let Terminator::Call { args, .. } = term
+            && let Some(Operand::Copy(p0) | Operand::Move(p0)) = args.first()
+        {
+            let cx = self.body.cx(self.tys);
+            let is_mut_scope_container = type_place(p0, &cx).ok().is_some_and(|pt| {
+                matches!(
+                    self.tys.get(pt.ty()),
+                    Some(TyKind::Ref {
+                        mutability: zil_ir::body::Mutability::Exclusive,
+                        pointee,
+                        ..
+                    }) if self.ty_carries_scope_ptr_deep(*pointee, false)
+                )
+            });
+            if is_mut_scope_container {
+                let elem_scope = args.iter().skip(1).find_map(|a| match a {
+                    Operand::Copy(p) | Operand::Move(p) => self.resolve_ptr_scope(&state, p),
+                    Operand::Const(_) | Operand::Pooled(_) => None,
+                });
+                let (targets, _ext) = self.storage_targets(&state, p0.root, true);
+                for tl in targets {
+                    let prev = state.ptr_scopes.get(&tl).copied().or(call_arg0_scope);
+                    if let (Some(prev_id), Some(new_id)) = (prev, elem_scope)
+                        && prev_id != new_id
+                    {
+                        return Err(fail(ViolationKind::Constraint(ConstraintError::Operator {
+                            reason: "cannot mix scope pointers from different scopes in the same container",
+                        })));
+                    }
+                    if let Some(final_id) = elem_scope.or(prev) {
+                        call_mut_container_scopes.push((tl, final_id));
+                    }
+                }
+            }
+        }
         let call_direct_ret_scope: Option<zil_ir::body::ScopeIdentity> = if let Terminator::Call {
             callee: zil_ir::body::Callee::Direct(fn_id),
             args,
@@ -1411,6 +1463,9 @@ impl<'a> Kernel<'a> {
                         s.ptr_scopes.insert(dl, id);
                     }
                 }
+                for &(tl, id) in &call_mut_container_scopes {
+                    s.ptr_scopes.insert(tl, id);
+                }
                 for (ts_l, loans) in &call_abandoned_tasks {
                     s.carries.add(*ts_l, loans);
                 }
@@ -1671,6 +1726,14 @@ impl<'a> Kernel<'a> {
     /// a payload field does not change its container's tag. Facts keyed by a
     /// local (tags, flags) die with any write into that local.
     pub(crate) fn invalidate(&self, state: &mut State, written: &Place) {
+        self.invalidate_inner(state, written, false);
+    }
+
+    pub(crate) fn invalidate_for_ref_borrow(&self, state: &mut State, written: &Place) {
+        self.invalidate_inner(state, written, true);
+    }
+
+    fn invalidate_inner(&self, state: &mut State, written: &Place, preserve_vec_scopes: bool) {
         let deref_write = written.first_deref().is_some();
         let deref_targets: Vec<Place> = if deref_write {
             self.reach(state, written.root)
@@ -1753,7 +1816,18 @@ impl<'a> Kernel<'a> {
         state
             .neq_conds
             .retain(|k, (a, b, _)| !key_written(k) && !key_written(a) && !key_written(b));
-        state.ptr_scopes.retain(|l, _| !key_written(l));
+        state.ptr_scopes.retain(|l, _| {
+            if !key_written(l) {
+                return true;
+            }
+            preserve_vec_scopes
+                && self.body.locals.get(l.index()).is_some_and(|d| {
+                    matches!(
+                        self.tys.get(d.ty),
+                        Some(TyKind::Opaque(zil_ir::body::OpaqueTy::Vec { .. }))
+                    )
+                })
+        });
     }
 
     fn invalidate_root(&self, state: &mut State, root: PlaceRoot) {
@@ -2004,6 +2078,10 @@ impl<'a> Kernel<'a> {
                     | zil_ir::body::OpaqueTy::AsyncTask { .. }
                     | zil_ir::body::OpaqueTy::AsyncTaskReservation { .. },
                 )) => true,
+                Some(TyKind::Opaque(
+                    zil_ir::body::OpaqueTy::Vec { element }
+                    | zil_ir::body::OpaqueTy::VecIntoIter { element },
+                )) => go(tys, *element, include_refs, seen),
                 Some(TyKind::Ref { .. }) => include_refs,
                 Some(TyKind::Tuple(elems)) => elems.iter().any(|&e| go(tys, e, include_refs, seen)),
                 Some(TyKind::Array { element: elem, .. }) | Some(TyKind::Slice(elem)) => {
@@ -2045,6 +2123,7 @@ impl<'a> Kernel<'a> {
                 | zil_ir::body::OpaqueTy::AsyncTask { .. }
                 | zil_ir::body::OpaqueTy::AsyncTaskReservation { .. },
             )) => true,
+            Some(TyKind::Ref { pointee, .. }) => self.ty_carries_scope_ptr(*pointee),
             Some(TyKind::Adt { adt, args }) if self.tys.is_option_adt(*adt) => self
                 .tys
                 .get_args(*args)

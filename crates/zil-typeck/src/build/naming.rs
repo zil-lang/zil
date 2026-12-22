@@ -626,6 +626,24 @@ pub(super) fn hash_canonical_ty(
                 hash_canonical_ty(types, items, *a, h, next);
             }
         }
+        TyData::DynCallable {
+            kind,
+            params,
+            result,
+        } => {
+            h.update(&[28]);
+            let kb = match kind {
+                zil_ir::body::ClosureKind::Fn => 0u8,
+                zil_ir::body::ClosureKind::FnMut => 1u8,
+                zil_ir::body::ClosureKind::FnOnce => 2u8,
+            };
+            h.update(&[kb]);
+            h.update(&(params.len() as u32).to_le_bytes());
+            for p in params {
+                hash_canonical_ty(types, items, *p, h, next);
+            }
+            hash_canonical_ty(types, items, *result, h, next);
+        }
         TyData::BoxDyn {
             trait_ref,
             trait_args,
@@ -940,6 +958,27 @@ pub(super) fn format_mono_ty(
                 format_mono_ty(types, items, *a, out, depth + 1, max_depth);
             }
             out.push('>');
+        }
+        TyData::DynCallable {
+            kind,
+            params,
+            result,
+        } => {
+            let label = match kind {
+                zil_ir::body::ClosureKind::Fn => "dyn_Fn^",
+                zil_ir::body::ClosureKind::FnMut => "dyn_Fn~",
+                zil_ir::body::ClosureKind::FnOnce => "dyn_Fn",
+            };
+            out.push_str(label);
+            out.push('(');
+            for (i, p) in params.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                format_mono_ty(types, items, *p, out, depth + 1, max_depth);
+            }
+            out.push_str(")->");
+            format_mono_ty(types, items, *result, out, depth + 1, max_depth);
         }
         TyData::BoxDyn {
             trait_ref,

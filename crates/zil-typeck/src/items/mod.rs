@@ -118,6 +118,7 @@ pub struct TraitMethodDecl<'a> {
     pub params: Vec<Ty>,
     pub result: Ty,
     pub sync_only: bool,
+    pub scope_contracts: Vec<zil_ir::body::DynScopeContract>,
     pub default_ast: Option<&'a ast::Function>,
 }
 
@@ -506,6 +507,7 @@ impl<'a> Items<'a> {
             TyData::Closure { .. }
             | TyData::ImplCallable { .. }
             | TyData::Dyn { .. }
+            | TyData::DynCallable { .. }
             | TyData::BoxDyn { .. } => false,
             TyData::OpaqueReturn { owner, .. } => self
                 .fns
@@ -629,6 +631,7 @@ impl<'a> Items<'a> {
             | TyData::ImplCallable { .. }
             | TyData::OpaqueReturn { .. }
             | TyData::Dyn { .. }
+            | TyData::DynCallable { .. }
             | TyData::BoxDyn { .. }
             | TyData::Assoc { .. }
             | TyData::SelfParam
@@ -737,6 +740,7 @@ impl<'a> Items<'a> {
             | TyData::Closure { .. }
             | TyData::ImplCallable { .. }
             | TyData::Dyn { .. }
+            | TyData::DynCallable { .. }
             | TyData::BoxDyn { .. }
             | TyData::Assoc { .. }
             | TyData::SelfParam
@@ -833,6 +837,7 @@ impl<'a> Items<'a> {
             | TyData::Closure { .. }
             | TyData::ImplCallable { .. }
             | TyData::Dyn { .. }
+            | TyData::DynCallable { .. }
             | TyData::BoxDyn { .. }
             | TyData::Assoc { .. }
             | TyData::SelfParam
@@ -1177,6 +1182,7 @@ impl<'a> Items<'a> {
             | TyData::Closure { .. }
             | TyData::ImplCallable { .. }
             | TyData::Dyn { .. }
+            | TyData::DynCallable { .. }
             | TyData::BoxDyn { .. }
             | TyData::SelfParam
             | TyData::Assoc { .. }
@@ -1387,6 +1393,25 @@ impl<'a> Items<'a> {
                     depth + 1,
                 )
             }
+            TyData::DynCallable { params, result, .. } => {
+                params.iter().any(|t| {
+                    self.ty_contains_unbound_self(
+                        *t,
+                        tr,
+                        trait_args,
+                        assoc_bindings,
+                        types,
+                        depth + 1,
+                    )
+                }) || self.ty_contains_unbound_self(
+                    *result,
+                    tr,
+                    trait_args,
+                    assoc_bindings,
+                    types,
+                    depth + 1,
+                )
+            }
             TyData::Dyn {
                 trait_args: ta,
                 assoc_bindings: ab,
@@ -1557,6 +1582,7 @@ impl<'a> Items<'a> {
             | TyData::ImplCallable { .. }
             | TyData::OpaqueReturn { .. }
             | TyData::Dyn { .. }
+            | TyData::DynCallable { .. }
             | TyData::BoxDyn { .. }
             | TyData::Param(_)
             | TyData::ConstParam(_)
@@ -1777,6 +1803,7 @@ impl<'a> Items<'a> {
             | TyData::Opaque(_)
             | TyData::ErrorUnion { .. }
             | TyData::Dyn { .. }
+            | TyData::DynCallable { .. }
             | TyData::BoxDyn { .. }
             | TyData::SelfParam
             | TyData::Assoc { .. }
@@ -1907,6 +1934,7 @@ impl<'a> Items<'a> {
                 | TyData::Int(_)
                 | TyData::Float(_)
                 | TyData::Dyn { .. }
+                | TyData::DynCallable { .. }
                 | TyData::BoxDyn { .. }
                 | TyData::Param(_)
                 | TyData::SelfParam
@@ -1989,6 +2017,7 @@ impl<'a> Items<'a> {
                             | TyData::Closure { .. }
                             | TyData::ImplCallable { .. }
                             | TyData::Dyn { .. }
+                            | TyData::DynCallable { .. }
                             | TyData::BoxDyn { .. }
                             | TyData::SelfParam
                             | TyData::Assoc { .. }
@@ -2547,6 +2576,7 @@ impl<'a> Items<'a> {
             | TyData::Int(_)
             | TyData::Float(_)
             | TyData::Dyn { .. }
+            | TyData::DynCallable { .. }
             | TyData::BoxDyn { .. }
             | TyData::Param(_)
             | TyData::SelfParam

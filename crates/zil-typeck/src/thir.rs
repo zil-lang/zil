@@ -160,6 +160,12 @@ pub enum ExprKind {
         addr: ScopeAddrSpec,
         value: Box<Expr>,
     },
+    /// Infallible zero-allocation unsizing coercion from concrete pointer (`T@p`, `T^`, `T~`)
+    /// to dynamic fat pointer (`dyn Trait@p`, `dyn Trait^`, `dyn Trait~`, `(dyn Fn^/Fn~)@p`).
+    UnsizeDyn {
+        expr: Box<Expr>,
+        concrete_ty: Ty,
+    },
     /// `Pool.new()` -> `Pool<T>`.
     PoolNew,
     /// `pool.put(value)` -> `Key<@pool>`.
@@ -431,6 +437,7 @@ pub fn is_place(kind: &ExprKind) -> bool {
         | ExprKind::ScopeArenaReset { .. }
         | ExprKind::ScopePlace { .. }
         | ExprKind::ScopeTryPlace { .. }
+        | ExprKind::UnsizeDyn { .. }
         | ExprKind::ScopeMerge { .. }
         | ExprKind::ForClose { .. }
         | ExprKind::PoolNew

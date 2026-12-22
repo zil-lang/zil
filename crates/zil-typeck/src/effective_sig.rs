@@ -693,6 +693,7 @@ pub fn extract_effective_signature(
             | TyData::FnPtr { .. }
             | TyData::Closure { .. }
             | TyData::Dyn { .. }
+            | TyData::DynCallable { .. }
             | TyData::BoxDyn { .. }
             | TyData::Param(_)
             | TyData::SelfParam
@@ -1570,6 +1571,7 @@ fn accumulate_variances(
         | TyData::ImplCallable { .. }
         | TyData::OpaqueReturn { .. }
         | TyData::Dyn { .. }
+        | TyData::DynCallable { .. }
         | TyData::BoxDyn { .. }
         | TyData::SelfParam
         | TyData::Assoc { .. }
@@ -1613,6 +1615,7 @@ fn ty_is_copy_simple(ty: Ty, items: &Items<'_>, types: &Types) -> bool {
         | TyData::ImplCallable { .. }
         | TyData::OpaqueReturn { .. }
         | TyData::Dyn { .. }
+        | TyData::DynCallable { .. }
         | TyData::BoxDyn { .. }
         | TyData::Param(_)
         | TyData::SelfParam
@@ -1656,6 +1659,7 @@ fn ty_is_stable_addr(ty: Ty, items: &Items<'_>, types: &Types) -> bool {
         | TyData::ImplCallable { .. }
         | TyData::OpaqueReturn { .. }
         | TyData::Dyn { .. }
+        | TyData::DynCallable { .. }
         | TyData::Param(_)
         | TyData::SelfParam
         | TyData::Assoc { .. }
@@ -1725,6 +1729,7 @@ fn ty_needs_drop(ty: Ty, items: &Items<'_>, types: &Types, seen: &mut Vec<AdtRef
         | TyData::ImplCallable { .. }
         | TyData::OpaqueReturn { .. }
         | TyData::Dyn { .. }
+        | TyData::DynCallable { .. }
         | TyData::Param(_)
         | TyData::SelfParam
         | TyData::Assoc { .. }
@@ -1837,6 +1842,26 @@ fn format_ty_canonical(ty: Ty, items: &Items<'_>, types: &Types) -> String {
                 types
             )
         ),
+        TyData::DynCallable {
+            kind,
+            params,
+            result,
+        } => {
+            let label = match kind {
+                zil_ir::body::ClosureKind::Fn => "dyn Fn^",
+                zil_ir::body::ClosureKind::FnMut => "dyn Fn~",
+                zil_ir::body::ClosureKind::FnOnce => "dyn Fn",
+            };
+            let ps: Vec<String> = params
+                .iter()
+                .map(|p| format_ty_canonical(*p, items, types))
+                .collect();
+            format!(
+                "{label}({})->{}",
+                ps.join(","),
+                format_ty_canonical(*result, items, types)
+            )
+        }
         TyData::BoxDyn {
             trait_ref,
             trait_args,

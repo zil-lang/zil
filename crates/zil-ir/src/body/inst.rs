@@ -151,6 +151,13 @@ pub enum Rvalue {
         ptr: Operand,
         count: Operand,
     },
+    /// Infallible zero-allocation unsizing from a concrete pointer (`T@p`, `T^`, `T~`)
+    /// to a dynamic fat pointer (`dyn Trait@p`, `dyn Trait^`, `dyn Trait~`), pairing the
+    /// data pointer/offset with the immutable static vtable of `(dyn_id, concrete_ty)`.
+    UnsizeDyn {
+        operand: Operand,
+        to: TyId,
+    },
     Aggregate {
         kind: AggregateKind,
         operands: Vec<Operand>,

@@ -186,6 +186,7 @@ fn body_allows_exclusive_if_convert(body: &Body) -> bool {
                     Rvalue::AddrOf { .. }
                     | Rvalue::PtrCast { .. }
                     | Rvalue::PtrAdd { .. }
+                    | Rvalue::UnsizeDyn { .. }
                     | Rvalue::FnRef(_)
                     | Rvalue::ForeignFnRef(_) => return false,
                     Rvalue::Use(_)
@@ -340,7 +341,8 @@ fn rvalue_is_pure_non_trapping(rv: &Rvalue) -> bool {
         | Rvalue::StaticUtf(_)
         | Rvalue::AddrOf { .. }
         | Rvalue::PtrCast { .. }
-        | Rvalue::PtrAdd { .. } => false,
+        | Rvalue::PtrAdd { .. }
+        | Rvalue::UnsizeDyn { .. } => false,
     }
 }
 
@@ -503,7 +505,8 @@ fn rvalue_mentions_local(rv: &Rvalue, target: Local) -> bool {
         Rvalue::Use(op)
         | Rvalue::Unary { operand: op, .. }
         | Rvalue::Convert { operand: op, .. }
-        | Rvalue::PtrCast { operand: op, .. } => operand_mentions_local(op, target),
+        | Rvalue::PtrCast { operand: op, .. }
+        | Rvalue::UnsizeDyn { operand: op, .. } => operand_mentions_local(op, target),
         Rvalue::Binary { lhs, rhs, .. } => {
             operand_mentions_local(lhs, target) || operand_mentions_local(rhs, target)
         }

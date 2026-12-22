@@ -245,7 +245,9 @@ fn push_rvalue<'a>(out: &mut Vec<Access<'a>>, rvalue: &'a Rvalue) {
             PlaceAccess::AddrOf { write: *write },
             OperandRole::Target,
         ),
-        Rvalue::PtrCast { operand, .. } => push_operand(out, operand, OperandRole::Value),
+        Rvalue::PtrCast { operand, .. } | Rvalue::UnsizeDyn { operand, .. } => {
+            push_operand(out, operand, OperandRole::Value)
+        }
         Rvalue::PtrAdd { ptr, count } => {
             push_operand(out, ptr, OperandRole::Lhs);
             push_operand(out, count, OperandRole::Rhs);
@@ -364,6 +366,7 @@ fn rvalue_effects(rvalue: &Rvalue) -> EffectSet {
         | Rvalue::AddrOf { .. }
         | Rvalue::PtrCast { .. }
         | Rvalue::PtrAdd { .. }
+        | Rvalue::UnsizeDyn { .. }
         | Rvalue::Aggregate { .. }
         | Rvalue::ErrorUnion { .. }
         | Rvalue::Unary { .. }
@@ -694,6 +697,16 @@ pub fn rvalue_ty(rvalue: &Rvalue, cx: &ConstraintCx<'_>) -> Result<TyId, Constra
                 });
             }
             Ok(p_ty)
+        }
+        Rvalue::UnsizeDyn { operand, to } => {
+            let from = operand_ty(operand, cx)?;
+            if unsize_dyn_target(tys, from, *to).is_some() {
+                Ok(*to)
+            } else {
+                Err(ConstraintError::Operator {
+                    reason: "invalid dyn unsizing coercion",
+                })
+            }
         }
         Rvalue::Aggregate { kind, operands } => aggregate_ty(kind, operands, cx),
         Rvalue::ErrorUnion { ok, value, ty } => {
@@ -1078,6 +1091,68 @@ pub fn ptr_cast_requires_unsafe(tys: &super::ty::TyTable, from: TyId, to: TyId) 
             } else {
                 // Other raw pointer pointee casts (e.g. `T^&` -> `U^&`) are unsafe.
                 Some(true)
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Validates a concrete-to-`dyn` unsizing coercion (`T@p -> dyn Trait@p`,
+/// `T^ -> dyn Trait^`, `T~ -> dyn Trait~`, `T~ -> dyn Trait^`) and returns
+/// `Some((dyn_id, concrete_pointee))` when well-typed.
+pub fn unsize_dyn_target(
+    tys: &super::ty::TyTable,
+    from: TyId,
+    to: TyId,
+) -> Option<(super::ids::DynId, TyId)> {
+    let (Some(fk), Some(tk)) = (tys.get(from), tys.get(to)) else {
+        return None;
+    };
+    let is_concrete_sized = |p: TyId| {
+        !matches!(
+            tys.get(p),
+            None | Some(
+                TyKind::Dyn { .. } | TyKind::Slice(_) | TyKind::Opaque(super::ty::OpaqueTy::CVoid)
+            )
+        )
+    };
+    match (fk, tk) {
+        (
+            TyKind::ScopePtr {
+                region: fr,
+                addr: fa,
+                pointee: fp,
+            },
+            TyKind::ScopePtr {
+                region: tr,
+                addr: ta,
+                pointee: tp,
+            },
+        ) if fa == ta && fr == tr && is_concrete_sized(*fp) => {
+            if let Some(TyKind::Dyn { def, .. }) = tys.get(*tp) {
+                Some((*def, *fp))
+            } else {
+                None
+            }
+        }
+        (
+            TyKind::Ref {
+                mutability: fm,
+                pointee: fp,
+                ..
+            },
+            TyKind::Ref {
+                mutability: tm,
+                pointee: tp,
+                ..
+            },
+        ) if (*tm == Mutability::Shared || *fm == Mutability::Exclusive)
+            && is_concrete_sized(*fp) =>
+        {
+            if let Some(TyKind::Dyn { def, .. }) = tys.get(*tp) {
+                Some((*def, *fp))
+            } else {
+                None
             }
         }
         _ => None,

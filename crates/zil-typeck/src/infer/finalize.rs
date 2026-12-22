@@ -207,6 +207,12 @@ impl Finalizer<'_, '_> {
                 | OpaqueKind::Mutex(e)
                 | OpaqueKind::MutexGuard(e),
             ) => self.check_adt_linear_args(e, span, depth + 1),
+            TyData::DynCallable { params, result, .. } => {
+                for p in params {
+                    self.check_adt_linear_args(p, span, depth + 1);
+                }
+                self.check_adt_linear_args(result, span, depth + 1);
+            }
             TyData::Dyn {
                 trait_ref,
                 trait_args,
@@ -399,6 +405,7 @@ impl Finalizer<'_, '_> {
             | TyData::ImplCallable { .. }
             | TyData::OpaqueReturn { .. }
             | TyData::Dyn { .. }
+            | TyData::DynCallable { .. }
             | TyData::BoxDyn { .. }
             | TyData::Opaque(_)
             | TyData::SelfParam
@@ -441,6 +448,7 @@ impl Finalizer<'_, '_> {
             | TyData::ScopePtr { .. }
             | TyData::FnPtr { .. }
             | TyData::Dyn { .. }
+            | TyData::DynCallable { .. }
             | TyData::BoxDyn { .. }
             | TyData::Opaque(_)
             | TyData::SelfParam
@@ -688,15 +696,25 @@ impl Finalizer<'_, '_> {
             | TyData::RawPtr { .. }
             | TyData::FnPtr { .. }
             | TyData::Dyn { .. }
+            | TyData::DynCallable { .. }
             | TyData::BoxDyn { .. }
             | TyData::Opaque(_) => 8,
-            TyData::ScopePtr { addr, .. } => match self.types.zonk_scope_addr(addr) {
-                ScopeAddrSpec::Concrete(ScopeAddr::U16) => 2,
-                ScopeAddrSpec::Concrete(ScopeAddr::U32) => 4,
-                ScopeAddrSpec::Concrete(ScopeAddr::Native)
-                | ScopeAddrSpec::Param(_)
-                | ScopeAddrSpec::Var(_) => 8,
-            },
+            TyData::ScopePtr { addr, pointee, .. } => {
+                if matches!(
+                    self.types.data(self.types.shallow(pointee)),
+                    TyData::Dyn { .. } | TyData::DynCallable { .. }
+                ) {
+                    8
+                } else {
+                    match self.types.zonk_scope_addr(addr) {
+                        ScopeAddrSpec::Concrete(ScopeAddr::U16) => 2,
+                        ScopeAddrSpec::Concrete(ScopeAddr::U32) => 4,
+                        ScopeAddrSpec::Concrete(ScopeAddr::Native)
+                        | ScopeAddrSpec::Param(_)
+                        | ScopeAddrSpec::Var(_) => 8,
+                    }
+                }
+            }
             TyData::ErrorUnion { ok, err } => self
                 .type_min_align(ok, depth + 1)
                 .max(self.type_min_align(err, depth + 1)),
@@ -871,6 +889,10 @@ impl Finalizer<'_, '_> {
                 if let Some(en) = end {
                     self.expr(en);
                 }
+            }
+            ExprKind::UnsizeDyn { expr, concrete_ty } => {
+                self.expr(expr);
+                *concrete_ty = self.zonk(*concrete_ty, span);
             }
             ExprKind::Deref(inner)
             | ExprKind::Borrow { place: inner, .. }
@@ -1149,6 +1171,7 @@ pub(super) fn expr_contains_suspend(e: &Expr) -> bool {
         | ExprKind::Borrow { place: base, .. }
         | ExprKind::AddrOf { place: base, .. }
         | ExprKind::PtrCast { operand: base }
+        | ExprKind::UnsizeDyn { expr: base, .. }
         | ExprKind::UnsafeBlock(base)
         | ExprKind::SyncBlock(base)
         | ExprKind::Unary { operand: base, .. }
@@ -1291,6 +1314,7 @@ pub(super) fn unwrap_local_ref(e: &Expr) -> Option<LocalId> {
         | ExprKind::Borrow { .. }
         | ExprKind::AddrOf { .. }
         | ExprKind::PtrCast { .. }
+        | ExprKind::UnsizeDyn { .. }
         | ExprKind::PtrAdd { .. }
         | ExprKind::UnsafeBlock(_)
         | ExprKind::SyncBlock(_)
@@ -1374,6 +1398,7 @@ pub(super) fn unwrap_local_or_borrow_ref(e: &Expr) -> Option<LocalId> {
         | ExprKind::CellReplace { .. }
         | ExprKind::AddrOf { .. }
         | ExprKind::PtrCast { .. }
+        | ExprKind::UnsizeDyn { .. }
         | ExprKind::PtrAdd { .. }
         | ExprKind::UnsafeBlock(_)
         | ExprKind::SyncBlock(_)
@@ -1489,6 +1514,7 @@ pub(super) fn expr_any(e: &Expr, pred: &mut impl FnMut(&Expr) -> bool) -> bool {
         | ExprKind::Borrow { place: base, .. }
         | ExprKind::AddrOf { place: base, .. }
         | ExprKind::PtrCast { operand: base }
+        | ExprKind::UnsizeDyn { expr: base, .. }
         | ExprKind::UnsafeBlock(base)
         | ExprKind::SyncBlock(base)
         | ExprKind::TaskWait(base)
@@ -1736,6 +1762,7 @@ pub(super) fn propagate_tainted_locals(
             | ExprKind::Borrow { .. }
             | ExprKind::AddrOf { .. }
             | ExprKind::PtrCast { .. }
+            | ExprKind::UnsizeDyn { .. }
             | ExprKind::PtrAdd { .. }
             | ExprKind::SliceBorrow { .. }
             | ExprKind::Len(_)
@@ -1814,6 +1841,7 @@ pub(super) fn local_is_called(e: &Expr, target: LocalId) -> bool {
         | ExprKind::Borrow { .. }
         | ExprKind::AddrOf { .. }
         | ExprKind::PtrCast { .. }
+        | ExprKind::UnsizeDyn { .. }
         | ExprKind::PtrAdd { .. }
         | ExprKind::UnsafeBlock(_)
         | ExprKind::SyncBlock(_)
@@ -1889,6 +1917,7 @@ pub(super) fn unwrap_capture_ref(e: &Expr) -> Option<u32> {
         | ExprKind::Borrow { .. }
         | ExprKind::AddrOf { .. }
         | ExprKind::PtrCast { .. }
+        | ExprKind::UnsizeDyn { .. }
         | ExprKind::PtrAdd { .. }
         | ExprKind::UnsafeBlock(_)
         | ExprKind::SyncBlock(_)
@@ -2023,6 +2052,7 @@ pub(super) fn expr_declares_local(e: &Expr, target: LocalId) -> bool {
         | ExprKind::Unary { operand: inner, .. }
         | ExprKind::Convert { operand: inner }
         | ExprKind::PtrCast { operand: inner }
+        | ExprKind::UnsizeDyn { expr: inner, .. }
         | ExprKind::Field { base: inner, .. }
         | ExprKind::TupleField { base: inner, .. }
         | ExprKind::Return(Some(inner)) => expr_declares_local(inner, target),
@@ -2318,6 +2348,7 @@ pub(super) fn value_is_consumed(
             | ExprKind::Unary { operand: inner, .. }
             | ExprKind::Convert { operand: inner }
             | ExprKind::PtrCast { operand: inner }
+            | ExprKind::UnsizeDyn { expr: inner, .. }
             | ExprKind::Field { base: inner, .. }
             | ExprKind::TupleField { base: inner, .. } => {
                 walk(inner, aliases, root_local, root_cap)
@@ -2403,6 +2434,7 @@ pub(crate) fn resolve_closure_for_suspend(types: &Types, mut ty: Ty) -> Option<(
             | TyData::ImplCallable { .. }
             | TyData::OpaqueReturn { .. }
             | TyData::Dyn { .. }
+            | TyData::DynCallable { .. }
             | TyData::BoxDyn { .. }
             | TyData::Param(_)
             | TyData::SelfParam
@@ -2422,7 +2454,7 @@ fn dyn_call_is_sync_only(items: &Items<'_>, types: &Types, object_ty: Ty, slot: 
     let mut cur = types.shallow(object_ty);
     for _ in 0..4 {
         let data = types.data(cur);
-        if let TyData::Ref { pointee, .. } = data {
+        if let TyData::Ref { pointee, .. } | TyData::ScopePtr { pointee, .. } = data {
             cur = types.shallow(*pointee);
         } else if let TyData::Dyn {
             trait_ref,
@@ -2568,6 +2600,7 @@ pub(super) fn expr_suspends(
         | ExprKind::Borrow { place: x, .. }
         | ExprKind::AddrOf { place: x, .. }
         | ExprKind::PtrCast { operand: x }
+        | ExprKind::UnsizeDyn { expr: x, .. }
         | ExprKind::UnsafeBlock(x)
         | ExprKind::SyncBlock(x)
         | ExprKind::Len(x)
@@ -2818,6 +2851,7 @@ pub(crate) fn compute_may_suspend_for_cancel_with_seeds(
             | ExprKind::Borrow { place: x, .. }
             | ExprKind::AddrOf { place: x, .. }
             | ExprKind::PtrCast { operand: x }
+            | ExprKind::UnsizeDyn { expr: x, .. }
             | ExprKind::UnsafeBlock(x)
             | ExprKind::SyncBlock(x)
             | ExprKind::Len(x)
@@ -3154,6 +3188,7 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
             | ExprKind::Borrow { place: x, .. }
             | ExprKind::AddrOf { place: x, .. }
             | ExprKind::PtrCast { operand: x }
+            | ExprKind::UnsizeDyn { expr: x, .. }
             | ExprKind::UnsafeBlock(x)
             | ExprKind::SyncBlock(x)
             | ExprKind::Len(x)
@@ -3343,6 +3378,7 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
             | ExprKind::Borrow { .. }
             | ExprKind::AddrOf { .. }
             | ExprKind::PtrCast { .. }
+            | ExprKind::UnsizeDyn { .. }
             | ExprKind::PtrAdd { .. }
             | ExprKind::SliceBorrow { .. }
             | ExprKind::Len(_)

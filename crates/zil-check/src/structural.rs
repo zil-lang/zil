@@ -188,6 +188,7 @@ pub(crate) fn check_linear_abandon_paths(module: &Module) -> Result<(), CheckErr
                                         | Rvalue::AddrOf { .. }
                                         | Rvalue::PtrCast { .. }
                                         | Rvalue::PtrAdd { .. }
+                                        | Rvalue::UnsizeDyn { .. }
                                         | Rvalue::Aggregate { .. }
                                         | Rvalue::ErrorUnion { .. }
                                         | Rvalue::Unary { .. }
@@ -425,6 +426,44 @@ pub(crate) fn check_dyn_impls(module: &Module) -> Result<(), CheckError> {
             }
         }
     }
+    // Every Rvalue::UnsizeDyn in every body must reference a verified DynImpl.
+    for (fi, func) in module.functions.iter().enumerate() {
+        let fid = FnId::from_index(fi);
+        let cx = func.body.cx(tys);
+        for block in &func.body.blocks {
+            for inst in &block.instructions {
+                if let zil_ir::body::InstructionKind::Assign {
+                    value: zil_ir::body::Rvalue::UnsizeDyn { operand, to },
+                    ..
+                } = &inst.kind
+                {
+                    let from_ty = match operand {
+                        zil_ir::body::Operand::Copy(p) | zil_ir::body::Operand::Move(p) => {
+                            zil_ir::body::type_place(p, &cx).ok().map(|t| t.ty())
+                        }
+                        zil_ir::body::Operand::Const(_) | zil_ir::body::Operand::Pooled(_) => None,
+                    };
+                    let Some(from_ty) = from_ty else {
+                        return Err(fail(fid, "dyn unsizing operand has unknown type"));
+                    };
+                    let Some((dyn_id, concrete_ty)) =
+                        zil_ir::body::unsize_dyn_target(tys, from_ty, *to)
+                    else {
+                        return Err(fail(fid, "invalid dyn unsizing coercion target"));
+                    };
+                    if !seen
+                        .iter()
+                        .any(|&(d, c)| d == dyn_id && tys.same_erased_region(c, concrete_ty))
+                    {
+                        return Err(fail(
+                            fid,
+                            "dyn unsizing references concrete type without verified DynImpl",
+                        ));
+                    }
+                }
+            }
+        }
+    }
     zil_semantics::check_dyn_impl_region_contract(module)
         .map_err(|(fid, reason)| fail(fid, reason))?;
     Ok(())
@@ -521,6 +560,7 @@ pub(crate) fn check_unsafe_raw_pointer_ops(module: &Module) -> Result<(), CheckE
                         | Rvalue::AddrOf { .. }
                         | Rvalue::PtrCast { .. }
                         | Rvalue::PtrAdd { .. }
+                        | Rvalue::UnsizeDyn { .. }
                         | Rvalue::Aggregate { .. }
                         | Rvalue::ErrorUnion { .. }
                         | Rvalue::Unary { .. }

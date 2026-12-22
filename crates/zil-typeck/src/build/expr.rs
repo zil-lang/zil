@@ -201,6 +201,58 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 );
                 self.cur = next;
             }
+            ExprKind::UnsizeDyn { expr, concrete_ty } => {
+                let closed_to = self.closed(e.ty);
+                let closed_concrete = self.closed(*concrete_ty);
+                let target_pointee = if let TyData::ScopePtr { pointee, .. }
+                | TyData::Ref { pointee, .. } =
+                    self.mono.types.data(closed_to).clone()
+                {
+                    Some(self.closed(pointee))
+                } else {
+                    None
+                };
+                if let Some(pt) = target_pointee {
+                    if let TyData::Dyn {
+                        trait_ref: tr,
+                        trait_args,
+                        assoc_bindings,
+                        ..
+                    } = self.mono.types.data(pt).clone()
+                    {
+                        self.mono.ensure_dyn_impl(
+                            tr,
+                            &trait_args,
+                            &assoc_bindings,
+                            closed_concrete,
+                            span,
+                        );
+                    } else if let TyData::DynCallable {
+                        kind,
+                        params,
+                        result,
+                    } = self.mono.types.data(pt).clone()
+                    {
+                        self.mono.ensure_dyn_callable_impl(
+                            kind,
+                            &params,
+                            result,
+                            closed_concrete,
+                            span,
+                        );
+                    }
+                }
+                let op = self.operand(expr);
+                let to_ir = self.ty(e.ty, span);
+                self.assign(
+                    dest,
+                    Rvalue::UnsizeDyn {
+                        operand: op,
+                        to: to_ir,
+                    },
+                    span,
+                );
+            }
             ExprKind::PoolNew => {
                 let next = self.new_block(span);
                 self.terminate(
@@ -511,6 +563,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                         | TyData::FnPtr { .. }
                         | TyData::OpaqueReturn { .. }
                         | TyData::Dyn { .. }
+                        | TyData::DynCallable { .. }
                         | TyData::BoxDyn { .. }
                         | TyData::Param(_)
                         | TyData::SelfParam
@@ -1533,6 +1586,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | TyData::ImplCallable { .. }
             | TyData::OpaqueReturn { .. }
             | TyData::Dyn { .. }
+            | TyData::DynCallable { .. }
             | TyData::BoxDyn { .. }
             | TyData::Param(_)
             | TyData::ConstParam(_)
@@ -2045,6 +2099,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | ExprKind::Borrow { .. }
             | ExprKind::AddrOf { .. }
             | ExprKind::PtrCast { .. }
+            | ExprKind::UnsizeDyn { .. }
             | ExprKind::PtrAdd { .. }
             | ExprKind::SliceBorrow { .. }
             | ExprKind::Len(_)

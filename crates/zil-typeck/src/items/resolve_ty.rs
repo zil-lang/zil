@@ -231,6 +231,7 @@ pub(super) fn qualify_self_assoc(
         | TyData::ImplCallable { .. }
         | TyData::OpaqueReturn { .. }
         | TyData::Dyn { .. }
+        | TyData::DynCallable { .. }
         | TyData::BoxDyn { .. }
         | TyData::Param(_)
         | TyData::SelfParam
@@ -913,6 +914,35 @@ pub(super) fn resolve_type_full_ext(
             args,
             bindings,
         } => {
+            if path.len() == 1
+                && matches!(path[0].as_str(), "Fn^" | "Fn~" | "Fn")
+                && bindings.is_empty()
+                && let [
+                    ast::GenericArg::Type(params_ty),
+                    ast::GenericArg::Type(result_ty),
+                ] = args.as_slice()
+            {
+                let kind = match path[0].as_str() {
+                    "Fn^" => ClosureKind::Fn,
+                    "Fn~" => ClosureKind::FnMut,
+                    "Fn" => ClosureKind::FnOnce,
+                    _ => unreachable!(),
+                };
+                let mut params = Vec::new();
+                if let ast::TypeKind::Tuple(elems) = &params_ty.kind {
+                    for elem in elems {
+                        params.push(rec!(elem)?);
+                    }
+                } else {
+                    params.push(rec!(params_ty)?);
+                }
+                let result = rec!(result_ty)?;
+                return Ok(types.intern(TyData::DynCallable {
+                    kind,
+                    params,
+                    result,
+                }));
+            }
             if let Some(ItemRef::Trait(tr)) = lookup_item_in(modules, mod_by_path, from, path) {
                 let mut trait_args = Vec::new();
                 let mut trait_regions = Vec::new();
@@ -937,9 +967,8 @@ pub(super) fn resolve_type_full_ext(
                             }
                         },
                         ast::GenericArg::Scope(scope_ref) => {
-                            let r = scope_ref.as_single_name().and_then(|lt| {
-                                lifetimes.iter().rposition(|l| l == lt).map(|i| i as u32)
-                            });
+                            let (r, _addr) =
+                                resolve_scope_ref(scope_ref, lifetimes, bare_scope, local_scopes);
                             trait_regions.push(r);
                         }
                         ast::GenericArg::Const(_) => {
@@ -1258,6 +1287,7 @@ pub(super) fn collect_scope_ptr_regions_only(ty: Ty, types: &Types, out: &mut Ha
         | TyData::ImplCallable { .. }
         | TyData::OpaqueReturn { .. }
         | TyData::Dyn { .. }
+        | TyData::DynCallable { .. }
         | TyData::BoxDyn { .. }
         | TyData::Assoc { .. }
         | TyData::Unit

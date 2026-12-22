@@ -360,6 +360,34 @@ fn collect_implied_bounds_from_ty(
                 changed = true;
             }
         }
+        TyData::DynCallable { params, result, .. } => {
+            for t in params {
+                if collect_implied_bounds_from_ty(
+                    t,
+                    adts,
+                    generics,
+                    types,
+                    span,
+                    diags,
+                    reported_conflicts,
+                    depth + 1,
+                ) {
+                    changed = true;
+                }
+            }
+            if collect_implied_bounds_from_ty(
+                result,
+                adts,
+                generics,
+                types,
+                span,
+                diags,
+                reported_conflicts,
+                depth + 1,
+            ) {
+                changed = true;
+            }
+        }
         TyData::Dyn {
             trait_args,
             assoc_bindings,
@@ -1942,6 +1970,33 @@ pub(super) fn collect_trait<'a>(
                         .iter()
                         .any(|it| matches!(it, ast::ContractItem::Sync(_)))
                 });
+                let mut scope_contracts = Vec::new();
+                if let Some(c) = &f.with_contract {
+                    for it in &c.items {
+                        if let ast::ContractItem::Access(access) = it
+                            && let ast::AccessTarget::Scope(scope_ref) = &access.scope
+                            && let Some(sname) = scope_ref.as_single_name()
+                            && let Some(ridx) = full_lifetimes.iter().rposition(|r| r == sname)
+                        {
+                            let (write, place) = match &access.mode {
+                                ast::AccessMode::Read => (false, false),
+                                ast::AccessMode::Write => (true, true),
+                                ast::AccessMode::Fields(fas) => (
+                                    fas.iter().any(|fa| {
+                                        matches!(fa, ast::FieldAccess::Field { unique: true, .. })
+                                    }),
+                                    fas.iter()
+                                        .any(|fa| matches!(fa, ast::FieldAccess::Place(_))),
+                                ),
+                            };
+                            scope_contracts.push(zil_ir::body::DynScopeContract {
+                                scope_region: ridx as u32,
+                                write,
+                                place,
+                            });
+                        }
+                    }
+                }
                 methods.push(TraitMethodDecl {
                     name: f.name.clone(),
                     generics: m_generics,
@@ -1949,6 +2004,7 @@ pub(super) fn collect_trait<'a>(
                     params,
                     result,
                     sync_only,
+                    scope_contracts,
                     default_ast: if matches!(f.body, ast::FunctionBody::Declaration) {
                         None
                     } else {
