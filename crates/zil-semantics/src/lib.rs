@@ -1784,7 +1784,7 @@ pub fn verify_scope_access_contracts(
         f.sig
             .state_contracts
             .iter()
-            .any(|c| matches!(c, StateContractClause::ScopeAccess { .. }))
+            .any(|c| matches!(c, StateContractClause::ScopeAccess(_)))
     }) || module
         .tys
         .raw_parts()
@@ -1817,11 +1817,12 @@ pub fn verify_scope_access_contracts(
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
     enum ScopeEffectKey {
         Param(u32),
-        Erased,
+        ErasedCapture,
+        ErasedParam(u32),
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-    enum ScopeWriteTarget {
+    enum ScopeAccessTarget {
         Whole,
         Field {
             adt_name: String,
@@ -1829,37 +1830,44 @@ pub fn verify_scope_access_contracts(
         },
     }
 
-    fn write_target_allowed_by_fields(
-        target: &ScopeWriteTarget,
-        write_fields: &[Vec<String>],
-    ) -> bool {
-        let ScopeWriteTarget::Field { adt_name, fields } = target else {
+    fn access_target_allowed(target: &ScopeAccessTarget, allowed_fields: &[Vec<String>]) -> bool {
+        let ScopeAccessTarget::Field { adt_name, fields } = target else {
             return false;
         };
-        if fields.is_empty() || write_fields.is_empty() {
+        if fields.is_empty() || allowed_fields.is_empty() {
             return false;
         }
-        let adt_base = adt_name.split('<').next().unwrap_or(adt_name.as_str());
-        let adt_segs: Vec<&str> = adt_base.split('.').collect();
-        for allowed in write_fields {
+        // Strip monomorphization / address-mode suffixes from the canonical IR ADT name
+        // (e.g. `mod_a.Node<i32>`, `mod_a.Node$1`, `mod_a.Node@u32` -> `mod_a.Node`).
+        let adt_base = adt_name
+            .split(['<', '$', '@'])
+            .next()
+            .unwrap_or(adt_name.as_str());
+        for allowed in allowed_fields {
             if allowed.len() == 1 {
                 if fields[0] == allowed[0] {
                     return true;
                 }
             } else if allowed.len() >= 2 {
-                let max_k = adt_segs.len().min(allowed.len() - 1);
-                for k in 1..=max_k {
-                    let adt_suffix = &adt_segs[adt_segs.len() - k..];
-                    let pat_type = &allowed[..k];
-                    let pat_fields = &allowed[k..];
-                    if adt_suffix
+                // Canonicalized path from `lower_scope_access_contract`:
+                // `allowed[0]` is the exact module-qualified ADT name (e.g. `"mod_a.Node"`).
+                if allowed[0] == adt_base
+                    && fields.len() >= allowed.len() - 1
+                    && fields[..allowed.len() - 1]
                         .iter()
-                        .zip(pat_type.iter())
-                        .all(|(a, b)| *a == b.as_str())
-                        && fields.len() >= pat_fields.len()
-                        && fields[..pat_fields.len()]
+                        .zip(allowed[1..].iter())
+                        .all(|(a, b)| a == b)
+                {
+                    return true;
+                }
+                // Multi-segment uncanonicalized path only matches when its full type prefix
+                // equals `adt_base` (never a suffix that drops the module qualifier).
+                for k in 2..allowed.len() {
+                    if allowed[..k].join(".") == adt_base
+                        && fields.len() >= allowed.len() - k
+                        && fields[..allowed.len() - k]
                             .iter()
-                            .zip(pat_fields.iter())
+                            .zip(allowed[k..].iter())
                             .all(|(a, b)| a == b)
                     {
                         return true;
@@ -1934,7 +1942,7 @@ pub fn verify_scope_access_contracts(
         callee_ty: TyId,
         caller_ty: TyId,
         out: &mut BTreeMap<ScopeEffectKey, BTreeSet<ScopeEffectKey>>,
-        map_static_to_erased: bool,
+        caller_erased_keys: &[ScopeEffectKey],
         depth: usize,
     ) {
         if depth > 16 {
@@ -1959,14 +1967,15 @@ pub fn verify_scope_access_contracts(
                             .or_default()
                             .insert(ScopeEffectKey::Param(ai));
                     }
-                    Region::Static | Region::Var(_) if map_static_to_erased => {
-                        out.entry(ScopeEffectKey::Param(*cr))
-                            .or_default()
-                            .insert(ScopeEffectKey::Erased);
+                    Region::Static | Region::Var(_) => {
+                        for &ek in caller_erased_keys {
+                            out.entry(ScopeEffectKey::Param(*cr))
+                                .or_default()
+                                .insert(ek);
+                        }
                     }
-                    Region::Static | Region::Var(_) => {}
                 }
-                collect_region_map(tys, *cp, *ap, out, map_static_to_erased, depth + 1);
+                collect_region_map(tys, *cp, *ap, out, caller_erased_keys, depth + 1);
             }
             (
                 Some(TyKind::Ref {
@@ -1985,7 +1994,7 @@ pub fn verify_scope_access_contracts(
                         .or_default()
                         .insert(ScopeEffectKey::Param(ai));
                 }
-                collect_region_map(tys, *cp, *ap, out, map_static_to_erased, depth + 1);
+                collect_region_map(tys, *cp, *ap, out, caller_erased_keys, depth + 1);
             }
             (
                 Some(TyKind::Adt {
@@ -2005,18 +2014,16 @@ pub fn verify_scope_access_contracts(
                                     .or_default()
                                     .insert(ScopeEffectKey::Param(ai));
                             }
-                            (Region::Param(ci), Region::Static | Region::Var(_))
-                                if map_static_to_erased =>
-                            {
-                                out.entry(ScopeEffectKey::Param(ci))
-                                    .or_default()
-                                    .insert(ScopeEffectKey::Erased);
+                            (Region::Param(ci), Region::Static | Region::Var(_)) => {
+                                for &ek in caller_erased_keys {
+                                    out.entry(ScopeEffectKey::Param(ci)).or_default().insert(ek);
+                                }
                             }
                             _ => {}
                         }
                     }
                     for (&ct, &at) in cg.tys.iter().zip(ag.tys.iter()) {
-                        collect_region_map(tys, ct, at, out, map_static_to_erased, depth + 1);
+                        collect_region_map(tys, ct, at, out, caller_erased_keys, depth + 1);
                     }
                 }
             }
@@ -2060,15 +2067,15 @@ pub fn verify_scope_access_contracts(
             }
             (Some(TyKind::Tuple(cs)), Some(TyKind::Tuple(as_))) => {
                 for (&ct, &at) in cs.iter().zip(as_.iter()) {
-                    collect_region_map(tys, ct, at, out, map_static_to_erased, depth + 1);
+                    collect_region_map(tys, ct, at, out, caller_erased_keys, depth + 1);
                 }
             }
             (
                 Some(TyKind::ErrorUnion { ok: co, err: ce }),
                 Some(TyKind::ErrorUnion { ok: ao, err: ae }),
             ) => {
-                collect_region_map(tys, *co, *ao, out, map_static_to_erased, depth + 1);
-                collect_region_map(tys, *ce, *ae, out, map_static_to_erased, depth + 1);
+                collect_region_map(tys, *co, *ao, out, caller_erased_keys, depth + 1);
+                collect_region_map(tys, *ce, *ae, out, caller_erased_keys, depth + 1);
             }
             _ => {}
         }
@@ -2133,7 +2140,9 @@ pub fn verify_scope_access_contracts(
             closure_fn_by_def.insert(cid, fi);
         }
     }
-    let mut write_targets: Vec<BTreeMap<ScopeEffectKey, BTreeSet<ScopeWriteTarget>>> =
+    let mut read_targets: Vec<BTreeMap<ScopeEffectKey, BTreeSet<ScopeAccessTarget>>> =
+        vec![BTreeMap::new(); n];
+    let mut write_targets: Vec<BTreeMap<ScopeEffectKey, BTreeSet<ScopeAccessTarget>>> =
         vec![BTreeMap::new(); n];
     let mut places: Vec<BTreeSet<ScopeEffectKey>> = vec![BTreeSet::new(); n];
     let mut call_edges: Vec<Vec<ScopeCallEdge>> = vec![Vec::new(); n];
@@ -2141,7 +2150,7 @@ pub fn verify_scope_access_contracts(
     for (fi, func) in module.functions.iter().enumerate() {
         let cx = func.body.cx(&module.tys);
         // Track scope region params borrowed into local `dyn Trait^`/`~` refs
-        // so `Callee::DynSlot` calls propagate concrete `DynImpl` writes/places
+        // so `Callee::DynSlot` calls propagate concrete `DynImpl` accesses/places
         // back to the caller's scope region.
         let mut local_scope_regions: Vec<BTreeSet<u32>> =
             vec![BTreeSet::new(); func.body.locals.len()];
@@ -2154,10 +2163,10 @@ pub fn verify_scope_access_contracts(
                 local_scope_regions[li].insert(*r);
             }
         }
-        // Track captured outer erased-scope pointers (`Region::Static | Region::Var(_)`)
-        // in closure bodies so writes through a closure's captured local-scope pointer
-        // propagate through `Callee::Closure` / `$dyn_callable_thunk` / `Callee::DynSlot`
-        // without flagging fresh temporary scopes allocated locally inside a function.
+        // Track captured AND explicit-parameter erased-scope pointers
+        // (`Region::Static | Region::Var(_)`) in closures/thunks so reads/writes
+        // through them propagate across `Callee::Closure` / `$dyn_callable_thunk` /
+        // `Callee::DynSlot` without flagging fresh local temporary scopes.
         let capture_is_erased_scope: Vec<bool> = func
             .body
             .captures
@@ -2165,15 +2174,41 @@ pub fn verify_scope_access_contracts(
             .map(|&cty| ty_contains_erased_scope_ptr(&module.tys, cty, 0))
             .collect();
         let mut local_from_capture_erased: Vec<bool> = vec![false; func.body.locals.len()];
-
-        let place_is_captured_erased = |p: &zil_ir::body::Place, local_flags: &[bool]| -> bool {
-            match p.root {
-                PlaceRoot::Capture(ci) => capture_is_erased_scope
-                    .get(ci as usize)
-                    .copied()
-                    .unwrap_or(false),
-                PlaceRoot::Local(rl) => local_flags.get(rl.index()).copied().unwrap_or(false),
+        let mut local_from_param_erased: Vec<BTreeSet<u32>> =
+            vec![BTreeSet::new(); func.body.locals.len()];
+        for pi in 0..(func.body.param_count as usize).min(func.body.locals.len()) {
+            if ty_contains_erased_scope_ptr(&module.tys, func.body.locals[pi].ty, 0) {
+                local_from_param_erased[pi].insert(pi as u32);
             }
+        }
+
+        let place_erased_keys = |p: &zil_ir::body::Place,
+                                 cap_flags: &[bool],
+                                 param_sets: &[BTreeSet<u32>]|
+         -> Vec<ScopeEffectKey> {
+            let mut keys = Vec::new();
+            match p.root {
+                PlaceRoot::Capture(ci) => {
+                    if capture_is_erased_scope
+                        .get(ci as usize)
+                        .copied()
+                        .unwrap_or(false)
+                    {
+                        keys.push(ScopeEffectKey::ErasedCapture);
+                    }
+                }
+                PlaceRoot::Local(rl) => {
+                    if cap_flags.get(rl.index()).copied().unwrap_or(false) {
+                        keys.push(ScopeEffectKey::ErasedCapture);
+                    }
+                    if let Some(ps) = param_sets.get(rl.index()) {
+                        for &pi in ps {
+                            keys.push(ScopeEffectKey::ErasedParam(pi));
+                        }
+                    }
+                }
+            }
+            keys
         };
 
         let mut lsr_changed = true;
@@ -2185,12 +2220,24 @@ pub fn verify_scope_access_contracts(
                         && let Some(dl) = dest.as_local()
                     {
                         let mut add = Vec::new();
-                        let mut add_erased = false;
+                        let mut add_cap_erased = false;
+                        let mut add_param_erased = Vec::new();
+                        let mut record_src_erased = |p: &zil_ir::body::Place| {
+                            for ek in place_erased_keys(
+                                p,
+                                &local_from_capture_erased,
+                                &local_from_param_erased,
+                            ) {
+                                match ek {
+                                    ScopeEffectKey::ErasedCapture => add_cap_erased = true,
+                                    ScopeEffectKey::ErasedParam(pi) => add_param_erased.push(pi),
+                                    ScopeEffectKey::Param(_) => {}
+                                }
+                            }
+                        };
                         match value {
                             zil_ir::body::Rvalue::Ref { place, .. } => {
-                                if place_is_captured_erased(place, &local_from_capture_erased) {
-                                    add_erased = true;
-                                }
+                                record_src_erased(place);
                                 if let Some(slot) =
                                     crate::loans::extract_scope_slot(place, &cx, &module.tys)
                                 {
@@ -2209,19 +2256,15 @@ pub fn verify_scope_access_contracts(
                                 operand: Operand::Copy(p) | Operand::Move(p),
                                 ..
                             } => {
-                                if place_is_captured_erased(p, &local_from_capture_erased) {
-                                    add_erased = true;
-                                }
+                                record_src_erased(p);
                                 if let PlaceRoot::Local(rl) = p.root {
                                     add.extend(local_scope_regions[rl.index()].iter().copied());
                                 }
                             }
                             zil_ir::body::Rvalue::Aggregate { operands, .. } => {
                                 for op in operands {
-                                    if let Operand::Copy(p) | Operand::Move(p) = op
-                                        && place_is_captured_erased(p, &local_from_capture_erased)
-                                    {
-                                        add_erased = true;
+                                    if let Operand::Copy(p) | Operand::Move(p) = op {
+                                        record_src_erased(p);
                                     }
                                 }
                             }
@@ -2250,9 +2293,14 @@ pub fn verify_scope_access_contracts(
                                 lsr_changed = true;
                             }
                         }
-                        if add_erased && !local_from_capture_erased[dl.index()] {
+                        if add_cap_erased && !local_from_capture_erased[dl.index()] {
                             local_from_capture_erased[dl.index()] = true;
                             lsr_changed = true;
+                        }
+                        for pi in add_param_erased {
+                            if local_from_param_erased[dl.index()].insert(pi) {
+                                lsr_changed = true;
+                            }
                         }
                     }
                 }
@@ -2269,13 +2317,16 @@ pub fn verify_scope_access_contracts(
             }
         }
         let record_access =
-            |targets_map: &mut BTreeMap<ScopeEffectKey, BTreeSet<ScopeWriteTarget>>,
+            |reads_map: &mut BTreeMap<ScopeEffectKey, BTreeSet<ScopeAccessTarget>>,
+             writes_map: &mut BTreeMap<ScopeEffectKey, BTreeSet<ScopeAccessTarget>>,
              place: &zil_ir::body::Place,
              acc: PlaceAccess| {
-                if !access_writes(acc) || place.first_deref().is_none() {
+                if place.first_deref().is_none() {
                     return;
                 }
-                let is_cap_erased = place_is_captured_erased(place, &local_from_capture_erased);
+                let is_write = access_writes(acc);
+                let erased_keys =
+                    place_erased_keys(place, &local_from_capture_erased, &local_from_param_erased);
                 let mut cur_ty = match place.root {
                     PlaceRoot::Local(l) => cx.local_ty(l),
                     PlaceRoot::Capture(i) => cx.capture_ty(i),
@@ -2285,14 +2336,11 @@ pub fn verify_scope_access_contracts(
                     if matches!(step, Projection::Deref | Projection::CompactDeref(_))
                         && let Some(TyKind::ScopePtr { region, .. }) = module.tys.get(ct)
                     {
-                        let key = match *region {
-                            Region::Param(r) => Some(ScopeEffectKey::Param(r)),
-                            Region::Static | Region::Var(_) if is_cap_erased => {
-                                Some(ScopeEffectKey::Erased)
-                            }
-                            Region::Static | Region::Var(_) => None,
+                        let keys: Vec<ScopeEffectKey> = match *region {
+                            Region::Param(r) => vec![ScopeEffectKey::Param(r)],
+                            Region::Static | Region::Var(_) => erased_keys.clone(),
                         };
-                        if let Some(key) = key {
+                        if !keys.is_empty() {
                             let target = if let Some(Projection::Field(first_f)) =
                                 place.projections.get(idx + 1)
                                 && let Some(adt_def) = module.tys.get_adt(first_f.adt)
@@ -2311,14 +2359,21 @@ pub fn verify_scope_access_contracts(
                                         break;
                                     }
                                 }
-                                ScopeWriteTarget::Field {
+                                ScopeAccessTarget::Field {
                                     adt_name: adt_def.name.clone(),
                                     fields,
                                 }
                             } else {
-                                ScopeWriteTarget::Whole
+                                ScopeAccessTarget::Whole
                             };
-                            targets_map.entry(key).or_default().insert(target);
+                            let map = if is_write {
+                                &mut *writes_map
+                            } else {
+                                &mut *reads_map
+                            };
+                            for key in keys {
+                                map.entry(key).or_default().insert(target.clone());
+                            }
                         }
                     }
                     cur_ty = zil_ir::body::type_place(&place.prefix(idx + 1), &cx)
@@ -2327,10 +2382,45 @@ pub fn verify_scope_access_contracts(
                 }
             };
 
+        let map_arg_to_callee_param =
+            |rmap: &mut BTreeMap<ScopeEffectKey, BTreeSet<ScopeEffectKey>>,
+             callee_param_idx: u32,
+             callee_pty: TyId,
+             arg: &Operand| {
+                if let Operand::Copy(p) | Operand::Move(p) = arg
+                    && let Ok(at) = zil_ir::body::type_place(p, &cx)
+                {
+                    let arg_erased =
+                        place_erased_keys(p, &local_from_capture_erased, &local_from_param_erased);
+                    collect_region_map(&module.tys, callee_pty, at.ty(), rmap, &arg_erased, 0);
+                    if ty_contains_erased_scope_ptr(&module.tys, callee_pty, 0) {
+                        let entry = rmap
+                            .entry(ScopeEffectKey::ErasedParam(callee_param_idx))
+                            .or_default();
+                        for r in module.tys.regions_in(at.ty()) {
+                            entry.insert(ScopeEffectKey::Param(r));
+                        }
+                        if let PlaceRoot::Local(al) = p.root {
+                            for &r in &local_scope_regions[al.index()] {
+                                entry.insert(ScopeEffectKey::Param(r));
+                            }
+                        }
+                        for &ek in &arg_erased {
+                            entry.insert(ek);
+                        }
+                    }
+                }
+            };
+
         for block in &func.body.blocks {
             for inst in &block.instructions {
                 for acc in inst.kind.accesses() {
-                    record_access(&mut write_targets[fi], acc.place.as_ref(), acc.access);
+                    record_access(
+                        &mut read_targets[fi],
+                        &mut write_targets[fi],
+                        acc.place.as_ref(),
+                        acc.access,
+                    );
                 }
                 if let InstructionKind::Drop { place } | InstructionKind::Abandon { place } =
                     &inst.kind
@@ -2345,7 +2435,12 @@ pub fn verify_scope_access_contracts(
                 }
             }
             for acc in block.terminator.accesses() {
-                record_access(&mut write_targets[fi], acc.place.as_ref(), acc.access);
+                record_access(
+                    &mut read_targets[fi],
+                    &mut write_targets[fi],
+                    acc.place.as_ref(),
+                    acc.access,
+                );
             }
             if let Terminator::Call {
                 callee, args, dest, ..
@@ -2378,21 +2473,10 @@ pub fn verify_scope_access_contracts(
                     Callee::Direct(callee_fid) => {
                         if let Some(callee_fn) = module.functions.get(callee_fid.index()) {
                             let mut rmap = BTreeMap::new();
-                            for (arg, &pty) in args.iter().zip(callee_fn.sig.params.iter()) {
-                                if let Operand::Copy(p) | Operand::Move(p) = arg
-                                    && let Ok(at) = zil_ir::body::type_place(p, &cx)
-                                {
-                                    let is_cap_erased =
-                                        place_is_captured_erased(p, &local_from_capture_erased);
-                                    collect_region_map(
-                                        &module.tys,
-                                        pty,
-                                        at.ty(),
-                                        &mut rmap,
-                                        is_cap_erased,
-                                        0,
-                                    );
-                                }
+                            for (pi, (arg, &pty)) in
+                                args.iter().zip(callee_fn.sig.params.iter()).enumerate()
+                            {
+                                map_arg_to_callee_param(&mut rmap, pi as u32, pty, arg);
                             }
                             if let Ok(dt) = zil_ir::body::type_place(dest, &cx) {
                                 collect_region_map(
@@ -2400,7 +2484,7 @@ pub fn verify_scope_access_contracts(
                                     callee_fn.sig.result,
                                     dt.ty(),
                                     &mut rmap,
-                                    false,
+                                    &[],
                                     0,
                                 );
                             }
@@ -2423,9 +2507,20 @@ pub fn verify_scope_access_contracts(
                             {
                                 let mut rmap: BTreeMap<ScopeEffectKey, BTreeSet<ScopeEffectKey>> =
                                     BTreeMap::new();
-                                rmap.entry(ScopeEffectKey::Erased)
+                                let closure_erased = place_erased_keys(
+                                    closure,
+                                    &local_from_capture_erased,
+                                    &local_from_param_erased,
+                                );
+                                rmap.entry(ScopeEffectKey::ErasedCapture)
                                     .or_default()
-                                    .insert(ScopeEffectKey::Erased);
+                                    .insert(ScopeEffectKey::ErasedCapture);
+                                for &ek in &closure_erased {
+                                    rmap.entry(ScopeEffectKey::ErasedCapture)
+                                        .or_default()
+                                        .insert(ek);
+                                }
+                                let cap_fallback = [ScopeEffectKey::ErasedCapture];
                                 for &cap_ty in &callee_fn.body.captures {
                                     let caller_cap_ty =
                                         module.tys.subst_lookup(cap_ty, *cl_args).unwrap_or(cap_ty);
@@ -2434,7 +2529,7 @@ pub fn verify_scope_access_contracts(
                                         cap_ty,
                                         caller_cap_ty,
                                         &mut rmap,
-                                        true,
+                                        &cap_fallback,
                                         0,
                                     );
                                     for r in module.tys.regions_in(cap_ty) {
@@ -2443,21 +2538,10 @@ pub fn verify_scope_access_contracts(
                                             .insert(ScopeEffectKey::Param(r));
                                     }
                                 }
-                                for (arg, &pty) in args.iter().zip(callee_fn.sig.params.iter()) {
-                                    if let Operand::Copy(p) | Operand::Move(p) = arg
-                                        && let Ok(at) = zil_ir::body::type_place(p, &cx)
-                                    {
-                                        let is_cap_erased =
-                                            place_is_captured_erased(p, &local_from_capture_erased);
-                                        collect_region_map(
-                                            &module.tys,
-                                            pty,
-                                            at.ty(),
-                                            &mut rmap,
-                                            is_cap_erased,
-                                            0,
-                                        );
-                                    }
+                                for (pi, (arg, &pty)) in
+                                    args.iter().zip(callee_fn.sig.params.iter()).enumerate()
+                                {
+                                    map_arg_to_callee_param(&mut rmap, pi as u32, pty, arg);
                                 }
                                 if let Ok(dt) = zil_ir::body::type_place(dest, &cx) {
                                     collect_region_map(
@@ -2465,7 +2549,7 @@ pub fn verify_scope_access_contracts(
                                         callee_fn.sig.result,
                                         dt.ty(),
                                         &mut rmap,
-                                        false,
+                                        &[],
                                         0,
                                     );
                                 }
@@ -2482,8 +2566,11 @@ pub fn verify_scope_access_contracts(
                                 caller_scope_rs
                                     .extend(local_scope_regions[ol.index()].iter().copied());
                             }
-                            let obj_is_cap_erased =
-                                place_is_captured_erased(obj_p, &local_from_capture_erased);
+                            let obj_erased = place_erased_keys(
+                                obj_p,
+                                &local_from_capture_erased,
+                                &local_from_param_erased,
+                            );
                             let dyn_info = match module.tys.get(ot.ty()) {
                                 Some(
                                     TyKind::Ref { pointee, .. } | TyKind::ScopePtr { pointee, .. },
@@ -2549,21 +2636,21 @@ pub fn verify_scope_access_contracts(
                                                 .or_default()
                                                 .insert(ScopeEffectKey::Param(cr));
                                         }
-                                        if obj_is_cap_erased {
+                                        for &ek in &obj_erased {
                                             rmap.entry(ScopeEffectKey::Param(ir_idx))
                                                 .or_default()
-                                                .insert(ScopeEffectKey::Erased);
+                                                .insert(ek);
                                         }
                                     }
                                     for &cr in &caller_scope_rs {
-                                        rmap.entry(ScopeEffectKey::Erased)
+                                        rmap.entry(ScopeEffectKey::ErasedCapture)
                                             .or_default()
                                             .insert(ScopeEffectKey::Param(cr));
                                     }
-                                    if obj_is_cap_erased {
-                                        rmap.entry(ScopeEffectKey::Erased)
+                                    for &ek in &obj_erased {
+                                        rmap.entry(ScopeEffectKey::ErasedCapture)
                                             .or_default()
-                                            .insert(ScopeEffectKey::Erased);
+                                            .insert(ek);
                                     }
                                     for (idx, r) in dyn_regions.iter().enumerate() {
                                         if let Region::Param(cr) = *r {
@@ -2572,25 +2659,17 @@ pub fn verify_scope_access_contracts(
                                                 .insert(ScopeEffectKey::Param(cr));
                                         }
                                     }
-                                    for (arg, &pty) in
-                                        args.iter().zip(impl_fn.sig.params.iter().skip(1))
+                                    for (ai, (arg, &pty)) in args
+                                        .iter()
+                                        .zip(impl_fn.sig.params.iter().skip(1))
+                                        .enumerate()
                                     {
-                                        if let Operand::Copy(p) | Operand::Move(p) = arg
-                                            && let Ok(at) = zil_ir::body::type_place(p, &cx)
-                                        {
-                                            let is_cap_erased = place_is_captured_erased(
-                                                p,
-                                                &local_from_capture_erased,
-                                            );
-                                            collect_region_map(
-                                                &module.tys,
-                                                pty,
-                                                at.ty(),
-                                                &mut rmap,
-                                                is_cap_erased,
-                                                0,
-                                            );
-                                        }
+                                        map_arg_to_callee_param(
+                                            &mut rmap,
+                                            (ai + 1) as u32,
+                                            pty,
+                                            arg,
+                                        );
                                     }
                                     if let Ok(dt) = zil_ir::body::type_place(dest, &cx) {
                                         collect_region_map(
@@ -2598,7 +2677,7 @@ pub fn verify_scope_access_contracts(
                                             impl_fn.sig.result,
                                             dt.ty(),
                                             &mut rmap,
-                                            false,
+                                            &[],
                                             0,
                                         );
                                     }
@@ -2613,14 +2692,26 @@ pub fn verify_scope_access_contracts(
         }
     }
 
-    // Fixed-point propagation across call, Closure, DynSlot & Drop edges.
+    // Fixed-point propagation across Direct, Closure, DynSlot & Drop edges.
     let mut changed = true;
     while changed {
         changed = false;
         for fi in 0..n {
-            let mut add_wt: Vec<(ScopeEffectKey, ScopeWriteTarget)> = Vec::new();
+            let mut add_rt: Vec<(ScopeEffectKey, ScopeAccessTarget)> = Vec::new();
+            let mut add_wt: Vec<(ScopeEffectKey, ScopeAccessTarget)> = Vec::new();
             let mut add_p: Vec<ScopeEffectKey> = Vec::new();
             for (callee_idx, rmap) in &call_edges[fi] {
+                for (ck, ctargets) in &read_targets[*callee_idx] {
+                    if let Some(mapped_keys) = rmap.get(ck) {
+                        for &tk in mapped_keys {
+                            for tgt in ctargets {
+                                if !read_targets[fi].get(&tk).is_some_and(|s| s.contains(tgt)) {
+                                    add_rt.push((tk, tgt.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
                 for (ck, ctargets) in &write_targets[*callee_idx] {
                     if let Some(mapped_keys) = rmap.get(ck) {
                         for &tk in mapped_keys {
@@ -2642,6 +2733,11 @@ pub fn verify_scope_access_contracts(
                     }
                 }
             }
+            for (tk, tgt) in add_rt {
+                if read_targets[fi].entry(tk).or_default().insert(tgt) {
+                    changed = true;
+                }
+            }
             for (tk, tgt) in add_wt {
                 if write_targets[fi].entry(tk).or_default().insert(tgt) {
                     changed = true;
@@ -2655,26 +2751,54 @@ pub fn verify_scope_access_contracts(
         }
     }
 
-    // Check every declared `StateContractClause::ScopeAccess` against transitive effects.
+    // Unified contract checker shared by ordinary functions, trait methods,
+    // `Drop` impls, and `DynSlotSig` vtable slots (`spec/scope.md §7.3`).
+    let check_scope_contract = |fn_id: FnId,
+                                fi: usize,
+                                region_idx: u32,
+                                sc: &zil_ir::body::ScopeAccessContract|
+     -> Result<(), (FnId, u32, bool, bool)> {
+        let key = ScopeEffectKey::Param(region_idx);
+        let did_place = places[fi].contains(&key);
+        let did_unauthorized_write = if sc.write_all {
+            false
+        } else {
+            write_targets[fi].get(&key).is_some_and(|targets| {
+                targets
+                    .iter()
+                    .any(|t| !access_target_allowed(t, &sc.write_fields))
+            })
+        };
+        let did_unauthorized_read = if sc.read_all {
+            false
+        } else {
+            read_targets[fi].get(&key).is_some_and(|targets| {
+                targets.iter().any(|t| {
+                    !access_target_allowed(t, &sc.read_fields)
+                        && !access_target_allowed(t, &sc.write_fields)
+                })
+            })
+        };
+        if did_unauthorized_write || did_unauthorized_read || (did_place && !sc.place) {
+            return Err((
+                fn_id,
+                region_idx,
+                did_unauthorized_write || did_unauthorized_read,
+                did_place,
+            ));
+        }
+        Ok(())
+    };
+
+    // Check every declared `StateContractClause::ScopeAccess` on ordinary/Drop functions.
     for (fi, func) in module.functions.iter().enumerate() {
         for clause in &func.sig.state_contracts {
-            if let StateContractClause::ScopeAccess {
-                scope_region,
-                write,
-                place,
-            } = *clause
-            {
-                let key = ScopeEffectKey::Param(scope_region);
-                let did_write = write_targets[fi].get(&key).is_some_and(|s| !s.is_empty());
-                let did_place = places[fi].contains(&key);
-                if (did_write && !write) || (did_place && !place) {
-                    return Err((FnId(fi as u32), scope_region, did_write, did_place));
-                }
+            if let StateContractClause::ScopeAccess(sc) = clause {
+                check_scope_contract(FnId(fi as u32), fi, sc.scope_region, sc)?;
             }
         }
     }
-    // Check every `DynSlotSig.scope_contracts` (including field-level write permissions)
-    // against every bound `DynImpl` method.
+    // Check every `DynSlotSig.scope_contracts` against every bound `DynImpl` method.
     for dimpl in &module.dyn_impls {
         let Some(def) = module.tys.get_dyn(dimpl.dyn_id) else {
             continue;
@@ -2697,7 +2821,7 @@ pub fn verify_scope_access_contracts(
                     slot_pty,
                     impl_pty,
                     &mut slot_to_impl_regions,
-                    false,
+                    &[],
                     0,
                 );
             }
@@ -2706,37 +2830,20 @@ pub fn verify_scope_access_contracts(
                 slot_sig.result,
                 impl_fn.sig.result,
                 &mut slot_to_impl_regions,
-                false,
+                &[],
                 0,
             );
             for sc in &slot_sig.scope_contracts {
-                let check_impl_region = |impl_r: u32| -> Result<(), (FnId, u32, bool, bool)> {
-                    let key = ScopeEffectKey::Param(impl_r);
-                    let did_place = places[fi].contains(&key);
-                    let did_unauthorized_write = if sc.write {
-                        false
-                    } else {
-                        write_targets[fi].get(&key).is_some_and(|targets| {
-                            targets
-                                .iter()
-                                .any(|t| !write_target_allowed_by_fields(t, &sc.write_fields))
-                        })
-                    };
-                    if did_unauthorized_write || (did_place && !sc.place) {
-                        return Err((fn_id, impl_r, did_unauthorized_write, did_place));
-                    }
-                    Ok(())
-                };
                 if let Some(mapped) =
                     slot_to_impl_regions.get(&ScopeEffectKey::Param(sc.scope_region))
                 {
                     for &impl_key in mapped {
                         if let ScopeEffectKey::Param(impl_r) = impl_key {
-                            check_impl_region(impl_r)?;
+                            check_scope_contract(fn_id, fi, impl_r, sc)?;
                         }
                     }
                 } else {
-                    check_impl_region(sc.scope_region)?;
+                    check_scope_contract(fn_id, fi, sc.scope_region, sc)?;
                 }
             }
         }

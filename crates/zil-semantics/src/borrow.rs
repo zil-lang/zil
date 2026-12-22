@@ -1448,10 +1448,14 @@ impl Kernel<'_> {
                         | zil_ir::body::IntrinsicOp::PoolLen
                         | zil_ir::body::IntrinsicOp::CellNew
                         | zil_ir::body::IntrinsicOp::CellGet
+                        | zil_ir::body::IntrinsicOp::CellSet
+                        | zil_ir::body::IntrinsicOp::CellReplace
                         | zil_ir::body::IntrinsicOp::VecNew
                         | zil_ir::body::IntrinsicOp::VecLen
                         | zil_ir::body::IntrinsicOp::VecCapacity
                         | zil_ir::body::IntrinsicOp::VecReserve
+                        | zil_ir::body::IntrinsicOp::VecPush
+                        | zil_ir::body::IntrinsicOp::VecTryPush
                         | zil_ir::body::IntrinsicOp::VecPop
                         | zil_ir::body::IntrinsicOp::VecTruncate
                         | zil_ir::body::IntrinsicOp::VecBorrow { .. }
@@ -1837,6 +1841,31 @@ impl Kernel<'_> {
                             filtered.insert(id);
                         }
                         state.carries.add(y, &filtered);
+                    }
+                }
+                if matches!(
+                    callee,
+                    zil_ir::body::Callee::Intrinsic(
+                        zil_ir::body::IntrinsicOp::VecPush
+                            | zil_ir::body::IntrinsicOp::VecTryPush
+                            | zil_ir::body::IntrinsicOp::CellSet
+                            | zil_ir::body::IntrinsicOp::CellReplace,
+                    )
+                ) {
+                    let accesses = term.accesses();
+                    let dst_external = accesses.iter().any(|a| {
+                        a.role == OperandRole::Arg(0)
+                            && self.storage_targets(state, a.place.root, true).1
+                    });
+                    if dst_external {
+                        let val_loans = self.operand_loans(
+                            state,
+                            accesses
+                                .iter()
+                                .filter(|a| a.role == OperandRole::Arg(1))
+                                .map(|a| (a.role, a.access, a.place.as_ref())),
+                        );
+                        self.no_escape(state, &val_loans)?;
                     }
                 }
                 if flows.external_store {

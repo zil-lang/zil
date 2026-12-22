@@ -1785,6 +1785,7 @@ pub(super) fn collect_trait<'a>(
     modules: &[ModuleScope],
     mod_by_path: &HashMap<String, ModIdx>,
     adt_kinds: &[AdtKind],
+    adt_names: &[String],
     types: &mut Types,
     diags: &mut Vec<Diagnostic>,
 ) -> TraitDecl<'a> {
@@ -1972,58 +1973,37 @@ pub(super) fn collect_trait<'a>(
                 });
                 let mut scope_contracts = Vec::new();
                 if let Some(c) = &f.with_contract {
+                    let resolve_adt = |prefix: &[String]| -> Option<String> {
+                        match lookup_item_in(modules, mod_by_path, mid, prefix) {
+                            Some(ItemRef::Adt(r)) => adt_names.get(r.0 as usize).cloned(),
+                            Some(ItemRef::TypeAlias(tm, ti)) => {
+                                let (_, target) = modules[tm.0 as usize].type_aliases[ti as usize];
+                                if let TyData::Adt { adt, .. } = types.data(target) {
+                                    adt_names.get(adt.0 as usize).cloned()
+                                } else {
+                                    None
+                                }
+                            }
+                            Some(
+                                ItemRef::Fn(_)
+                                | ItemRef::Foreign(_)
+                                | ItemRef::Trait(_)
+                                | ItemRef::Const(_),
+                            )
+                            | None => None,
+                        }
+                    };
                     for it in &c.items {
                         if let ast::ContractItem::Access(access) = it
                             && let ast::AccessTarget::Scope(scope_ref) = &access.scope
                             && let Some(sname) = scope_ref.as_single_name()
                             && let Some(ridx) = full_lifetimes.iter().rposition(|r| r == sname)
                         {
-                            let (write, place, write_fields) = match &access.mode {
-                                ast::AccessMode::Read => (false, false, Vec::new()),
-                                ast::AccessMode::Write => (true, true, Vec::new()),
-                                ast::AccessMode::Fields(fas) => {
-                                    let wildcard_write = fas.iter().any(|fa| {
-                                        matches!(
-                                            fa,
-                                            ast::FieldAccess::Field {
-                                                wildcard: true,
-                                                unique: true,
-                                                ..
-                                            }
-                                        )
-                                    });
-                                    let mut wf: Vec<Vec<String>> = if wildcard_write {
-                                        Vec::new()
-                                    } else {
-                                        fas.iter()
-                                            .filter_map(|fa| match fa {
-                                                ast::FieldAccess::Field {
-                                                    path,
-                                                    wildcard: false,
-                                                    unique: true,
-                                                    ..
-                                                } if !path.is_empty() => Some(path.clone()),
-                                                ast::FieldAccess::Place(_)
-                                                | ast::FieldAccess::Field { .. } => None,
-                                            })
-                                            .collect()
-                                    };
-                                    wf.sort();
-                                    wf.dedup();
-                                    (
-                                        wildcard_write,
-                                        fas.iter()
-                                            .any(|fa| matches!(fa, ast::FieldAccess::Place(_))),
-                                        wf,
-                                    )
-                                }
-                            };
-                            scope_contracts.push(zil_ir::body::DynScopeContract {
-                                scope_region: ridx as u32,
-                                write,
-                                place,
-                                write_fields,
-                            });
+                            scope_contracts.push(decls::lower_scope_access_contract(
+                                ridx as u32,
+                                &access.mode,
+                                &resolve_adt,
+                            ));
                         }
                     }
                 }

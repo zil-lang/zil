@@ -71,11 +71,28 @@ pub enum EffectiveReceiverContract {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EffectiveScopePerm {
     pub region: u32,
-    pub write: bool,
+    pub read_all: bool,
+    pub write_all: bool,
     pub place: bool,
-    /// Sorted, deduplicated field paths granted exclusive write when `!write`
-    /// (e.g. `["Node", "left"]` from `with @a{Node.left~}`).
+    /// Sorted, deduplicated canonical field paths granted read access when `!read_all`
+    /// (e.g. `["main.Node", "right"]` from `with @a{Node.right^}`).
+    pub read_fields: Vec<Vec<String>>,
+    /// Sorted, deduplicated canonical field paths granted exclusive write when `!write_all`
+    /// (e.g. `["main.Node", "left"]` from `with @a{Node.left~}`).
     pub write_fields: Vec<Vec<String>>,
+}
+
+impl From<&zil_ir::body::ScopeAccessContract> for EffectiveScopePerm {
+    fn from(sc: &zil_ir::body::ScopeAccessContract) -> Self {
+        Self {
+            region: sc.scope_region,
+            read_all: sc.read_all,
+            write_all: sc.write_all,
+            place: sc.place,
+            read_fields: sc.read_fields.clone(),
+            write_fields: sc.write_fields.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -280,7 +297,18 @@ impl EffectiveModuleSignature {
         };
         let hash_scope_perm = |h: &mut FingerprintBuilder, c: &EffectiveScopePerm| {
             h.update(&c.region.to_le_bytes());
-            h.update(&[u8::from(c.write), u8::from(c.place)]);
+            h.update(&[
+                u8::from(c.read_all),
+                u8::from(c.write_all),
+                u8::from(c.place),
+            ]);
+            h.update(&(c.read_fields.len() as u64).to_le_bytes());
+            for path in &c.read_fields {
+                h.update(&(path.len() as u64).to_le_bytes());
+                for seg in path {
+                    hash_str(h, seg);
+                }
+            }
             h.update(&(c.write_fields.len() as u64).to_le_bytes());
             for path in &c.write_fields {
                 h.update(&(path.len() as u64).to_le_bytes());
@@ -595,18 +623,8 @@ pub fn extract_effective_signature(
         for fdecl in &collected.fns {
             if fdecl.role == FnRoleSpec::Drop(adt_ref) {
                 for clause in &fdecl.state_contracts {
-                    if let zil_ir::body::StateContractClause::ScopeAccess {
-                        scope_region,
-                        write,
-                        place,
-                    } = *clause
-                    {
-                        drop_contracts.push(EffectiveScopePerm {
-                            region: scope_region,
-                            write,
-                            place,
-                            write_fields: Vec::new(),
-                        });
+                    if let zil_ir::body::StateContractClause::ScopeAccess(sc) = clause {
+                        drop_contracts.push(EffectiveScopePerm::from(sc.as_ref()));
                     }
                 }
             }
@@ -642,8 +660,37 @@ pub fn extract_effective_signature(
         );
     }
 
+    // Best-effort THIR inference for type-guided dynamic-callable suspension
+    // detection (`var handlers = Vec.new(); handlers.push(cb); handlers[0](1)`
+    // and `handlers.pop() match { Option.Some(f) => f(1) }`) so `may_suspend`
+    // matches typed THIR regardless of optional local type annotations.
+    let mut thir_diags = Vec::new();
+    let thir_limits = crate::Limits::default();
+    let mut thir_fns: Vec<Option<crate::thir::ThirFn>> = vec![None; collected.fns.len()];
+    for (i, fdecl) in collected.fns.iter().enumerate() {
+        let uses_ct = fdecl
+            .params
+            .iter()
+            .any(|p| matches!(types.data(p.ty), TyData::Type))
+            || matches!(types.data(fdecl.result), TyData::Type);
+        if !uses_ct {
+            thir_fns[i] = crate::infer::infer_fn(
+                &collected,
+                &mut types,
+                &mut thir_diags,
+                &[],
+                None,
+                thir_limits,
+                crate::thir::FnRef(i as u32),
+            );
+        }
+    }
+    let thir_uncond_susp = crate::infer::finalize::compute_thir_unconditional_dyn_suspend(
+        &collected, &types, &thir_fns,
+    );
+
     let mut functions: BTreeMap<String, EffectiveFnSig> = BTreeMap::new();
-    for fdecl in &collected.fns {
+    for (fidx, fdecl) in collected.fns.iter().enumerate() {
         if fdecl.module != target_mid || fdecl.role != FnRoleSpec::Normal {
             continue;
         }
@@ -730,34 +777,24 @@ pub fn extract_effective_signature(
 
         let receiver_contract = extract_receiver_contract(ast_fn, fdecl, &types);
 
-        let mut scope_contracts = if let Some(c) = &ast_fn.with_contract {
-            let lifetimes: Vec<&str> = fdecl.region_params.iter().map(String::as_str).collect();
-            extract_scope_perms_from_contract(c, &lifetimes)
-        } else {
-            Vec::new()
-        };
-        if scope_contracts.is_empty() {
-            for clause in &fdecl.state_contracts {
-                if let zil_ir::body::StateContractClause::ScopeAccess {
-                    scope_region,
-                    write,
-                    place,
-                } = *clause
-                {
-                    scope_contracts.push(EffectiveScopePerm {
-                        region: scope_region,
-                        write,
-                        place,
-                        write_fields: Vec::new(),
-                    });
+        let mut scope_contracts: Vec<EffectiveScopePerm> = fdecl
+            .state_contracts
+            .iter()
+            .filter_map(|clause| {
+                if let zil_ir::body::StateContractClause::ScopeAccess(sc) = clause {
+                    Some(EffectiveScopePerm::from(sc.as_ref()))
+                } else {
+                    None
                 }
-            }
-            scope_contracts.sort();
-            scope_contracts.dedup();
-        }
+            })
+            .collect();
+        scope_contracts.sort();
+        scope_contracts.dedup();
 
-        let callback_bounds = extract_callback_bounds(ast_fn, &fdecl.region_params);
-        let may_suspend = susp.may_suspend(ast_fn);
+        let callback_bounds =
+            extract_callback_bounds(ast_fn, &fdecl.region_params, &collected, target_mid, &types);
+        let may_suspend =
+            susp.may_suspend(ast_fn) || thir_uncond_susp.get(fidx).copied().unwrap_or(false);
         let suspend_conditions =
             extract_suspend_conditions(ast_fn, fdecl, &collected, &types, &susp);
 
@@ -810,7 +847,15 @@ pub fn extract_effective_signature(
                     let perms = f
                         .with_contract
                         .as_ref()
-                        .map(|c| extract_scope_perms_from_contract(c, &full_lifetimes))
+                        .map(|c| {
+                            extract_scope_perms_from_contract(
+                                c,
+                                &full_lifetimes,
+                                &collected,
+                                target_mid,
+                                &types,
+                            )
+                        })
                         .unwrap_or_default();
                     method_scope_contracts.insert(f.name.clone(), perms);
                 }
@@ -1120,23 +1165,32 @@ pub fn check_effective_sig_compat(
             }
         }
         // Scope contract compatibility: new must not demand more scope permissions than old.
+        let scope_perm_covers = |allowed: &EffectiveScopePerm, demanded: &EffectiveScopePerm| {
+            allowed.region == demanded.region
+                && (!demanded.read_all || allowed.read_all)
+                && (!demanded.write_all || allowed.write_all)
+                && (!demanded.place || allowed.place)
+                && (allowed.write_all
+                    || demanded
+                        .write_fields
+                        .iter()
+                        .all(|f| allowed.write_fields.contains(f)))
+                && (allowed.read_all
+                    || demanded.read_fields.iter().all(|f| {
+                        allowed.read_fields.contains(f) || allowed.write_fields.contains(f)
+                    }))
+        };
         for nsp in &new_fn.scope_contracts {
-            let covered = old_fn.scope_contracts.iter().any(|osp| {
-                osp.region == nsp.region
-                    && (!nsp.write || osp.write)
-                    && (!nsp.place || osp.place)
-                    && (osp.write
-                        || nsp
-                            .write_fields
-                            .iter()
-                            .all(|f| osp.write_fields.contains(f)))
-            });
+            let covered = old_fn
+                .scope_contracts
+                .iter()
+                .any(|osp| scope_perm_covers(osp, nsp));
             if !covered && !old_fn.scope_contracts.is_empty() {
                 breaks.push(EffectiveSigBreak::ExpandedContract {
                     item: name.clone(),
                     detail: format!(
-                        "scope contract for region {} expanded (write={}, place={})",
-                        nsp.region, nsp.write, nsp.place
+                        "scope contract for region {} expanded (read_all={}, write_all={}, place={})",
+                        nsp.region, nsp.read_all, nsp.write_all, nsp.place
                     ),
                 });
             }
@@ -1159,23 +1213,17 @@ pub fn check_effective_sig_compat(
                 });
             }
             for osp in &old_cb.scope_perms {
-                let still_allowed = new_cb.scope_perms.iter().any(|nsp| {
-                    nsp.region == osp.region
-                        && (!osp.write || nsp.write)
-                        && (!osp.place || nsp.place)
-                        && (nsp.write
-                            || osp
-                                .write_fields
-                                .iter()
-                                .all(|f| nsp.write_fields.contains(f)))
-                });
+                let still_allowed = new_cb
+                    .scope_perms
+                    .iter()
+                    .any(|nsp| scope_perm_covers(nsp, osp));
                 if !still_allowed {
                     breaks.push(EffectiveSigBreak::NarrowedCallbackUpperBound {
                         item: name.clone(),
                         param_index: old_cb.param_index,
                         detail: format!(
-                            "callback upper bound narrowed for region {} (old write={}, place={})",
-                            osp.region, osp.write, osp.place
+                            "callback upper bound narrowed for region {} (old read_all={}, write_all={}, place={})",
+                            osp.region, osp.read_all, osp.write_all, osp.place
                         ),
                     });
                 }
@@ -1379,57 +1427,25 @@ fn extract_receiver_contract(
     }
 }
 
-fn extract_scope_perm_from_mode(region: u32, mode: &ast::AccessMode) -> EffectiveScopePerm {
-    let (write, place, write_fields) = match mode {
-        ast::AccessMode::Read => (false, false, Vec::new()),
-        ast::AccessMode::Write => (true, true, Vec::new()),
-        ast::AccessMode::Fields(fas) => {
-            let wildcard_write = fas.iter().any(|fa| {
-                matches!(
-                    fa,
-                    ast::FieldAccess::Field {
-                        wildcard: true,
-                        unique: true,
-                        ..
-                    }
-                )
-            });
-            let mut wf: Vec<Vec<String>> = if wildcard_write {
-                Vec::new()
-            } else {
-                fas.iter()
-                    .filter_map(|fa| match fa {
-                        ast::FieldAccess::Field {
-                            path,
-                            wildcard: false,
-                            unique: true,
-                            ..
-                        } if !path.is_empty() => Some(path.clone()),
-                        ast::FieldAccess::Place(_) | ast::FieldAccess::Field { .. } => None,
-                    })
-                    .collect()
-            };
-            wf.sort();
-            wf.dedup();
-            (
-                wildcard_write,
-                fas.iter()
-                    .any(|fa| matches!(fa, ast::FieldAccess::Place(_))),
-                wf,
-            )
-        }
-    };
-    EffectiveScopePerm {
-        region,
-        write,
-        place,
-        write_fields,
-    }
+fn extract_scope_perm_from_mode(
+    region: u32,
+    mode: &ast::AccessMode,
+    items: &items::Items<'_>,
+    mid: ModIdx,
+    types: &Types,
+) -> EffectiveScopePerm {
+    let sc = items::decls::lower_scope_access_contract(region, mode, &|prefix| {
+        items.resolve_adt_name_in(mid, prefix, types)
+    });
+    EffectiveScopePerm::from(&sc)
 }
 
 fn extract_scope_perms_from_contract(
     contract: &ast::Contract,
     lifetimes: &[&str],
+    items: &items::Items<'_>,
+    mid: ModIdx,
+    types: &Types,
 ) -> Vec<EffectiveScopePerm> {
     let mut perms = Vec::new();
     for item in &contract.items {
@@ -1438,7 +1454,13 @@ fn extract_scope_perms_from_contract(
             && let Some(sname) = sr.as_single_name()
             && let Some(ridx) = lifetimes.iter().rposition(|&r| r == sname)
         {
-            perms.push(extract_scope_perm_from_mode(ridx as u32, &access.mode));
+            perms.push(extract_scope_perm_from_mode(
+                ridx as u32,
+                &access.mode,
+                items,
+                mid,
+                types,
+            ));
         }
     }
     perms.sort();
@@ -1449,6 +1471,9 @@ fn extract_scope_perms_from_contract(
 fn extract_callback_bounds(
     ast_fn: &ast::Function,
     region_params: &[String],
+    items: &items::Items<'_>,
+    mid: ModIdx,
+    types: &Types,
 ) -> Vec<EffectiveCallbackBound> {
     let mut out = Vec::new();
     for (idx, p) in ast_fn.params.iter().enumerate() {
@@ -1464,7 +1489,13 @@ fn extract_callback_bounds(
                                 .as_single_name()
                                 .and_then(|n| region_params.iter().rposition(|r| r == n))
                                 .unwrap_or(0) as u32;
-                            scope_perms.push(extract_scope_perm_from_mode(ridx, &access.mode));
+                            scope_perms.push(extract_scope_perm_from_mode(
+                                ridx,
+                                &access.mode,
+                                items,
+                                mid,
+                                types,
+                            ));
                         }
                     }
                 }

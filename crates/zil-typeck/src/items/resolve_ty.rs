@@ -1319,13 +1319,10 @@ pub(super) fn compute_fn_placing_scopes(items: &mut Items<'_>, types: &Types) {
         }
         // 2. Explicit `with @r{..., @}` / `with @r~` contracts.
         for clause in &decl.state_contracts {
-            if let zil_ir::body::StateContractClause::ScopeAccess {
-                scope_region,
-                place: true,
-                ..
-            } = clause
+            if let zil_ir::body::StateContractClause::ScopeAccess(sc) = clause
+                && sc.place
             {
-                placing[fi].insert(*scope_region);
+                placing[fi].insert(sc.scope_region);
             }
         }
         // 3. Direct placement expressions `x@target` / `try_place(target, x)` in body AST.

@@ -29,7 +29,7 @@ mod call;
 mod capture;
 mod chain;
 mod expr;
-mod finalize;
+pub(crate) mod finalize;
 mod stmt;
 
 use async_go::TaskScopeFrame;

@@ -2489,6 +2489,17 @@ pub(super) fn expr_suspends(
     fn_susp: &[bool],
     cl_susp: &[Vec<bool>],
 ) -> bool {
+    expr_suspends_inner(e, items, types, fn_susp, cl_susp, true)
+}
+
+fn expr_suspends_inner(
+    e: &Expr,
+    items: &Items<'_>,
+    types: &Types,
+    fn_susp: &[bool],
+    cl_susp: &[Vec<bool>],
+    include_trait_impls: bool,
+) -> bool {
     match &e.kind {
         ExprKind::Intrinsic { op, args } => {
             matches!(
@@ -2501,9 +2512,9 @@ pub(super) fn expr_suspends(
                     | IntrinsicOp::AsyncWaitTaskScope
                     | IntrinsicOp::AsyncIoWait
                     | IntrinsicOp::TryJoin
-            ) || args
-                .iter()
-                .any(|a| expr_suspends(a, items, types, fn_susp, cl_susp))
+            ) || args.iter().any(|a| {
+                expr_suspends_inner(a, items, types, fn_susp, cl_susp, include_trait_impls)
+            })
         }
         ExprKind::TaskScopeNew
         | ExprKind::TaskWait(_)
@@ -2511,25 +2522,31 @@ pub(super) fn expr_suspends(
         | ExprKind::Select { .. } => true,
         ExprKind::Go { captures, .. } => captures
             .iter()
-            .any(|c| expr_suspends(c, items, types, fn_susp, cl_susp)),
-        ExprKind::TaskTryReserve { group, .. } => group
-            .as_deref()
-            .is_some_and(|g| expr_suspends(g, items, types, fn_susp, cl_susp)),
+            .any(|c| expr_suspends_inner(c, items, types, fn_susp, cl_susp, include_trait_impls)),
+        ExprKind::TaskTryReserve { group, .. } => group.as_deref().is_some_and(|g| {
+            expr_suspends_inner(g, items, types, fn_susp, cl_susp, include_trait_impls)
+        }),
         ExprKind::TaskReserveStart {
             reservation,
             captures,
             ..
         } => {
-            expr_suspends(reservation, items, types, fn_susp, cl_susp)
-                || captures
-                    .iter()
-                    .any(|c| expr_suspends(c, items, types, fn_susp, cl_susp))
+            expr_suspends_inner(
+                reservation,
+                items,
+                types,
+                fn_susp,
+                cl_susp,
+                include_trait_impls,
+            ) || captures.iter().any(|c| {
+                expr_suspends_inner(c, items, types, fn_susp, cl_susp, include_trait_impls)
+            })
         }
         ExprKind::Call { callee, args, .. } => {
             fn_susp.get(callee.0 as usize).copied().unwrap_or(false)
-                || args
-                    .iter()
-                    .any(|a| expr_suspends(a, items, types, fn_susp, cl_susp))
+                || args.iter().any(|a| {
+                    expr_suspends_inner(a, items, types, fn_susp, cl_susp, include_trait_impls)
+                })
         }
         ExprKind::TraitCall {
             trait_ref,
@@ -2537,16 +2554,18 @@ pub(super) fn expr_suspends(
             args,
             ..
         } => {
-            let trait_may_suspend = items.trait_impls.iter().any(|imp| {
-                imp.trait_ref == *trait_ref
-                    && imp.methods.iter().any(|(name, fn_ref)| {
-                        name == method && fn_susp.get(fn_ref.0 as usize).copied().unwrap_or(false)
-                    })
-            });
+            let trait_may_suspend = include_trait_impls
+                && items.trait_impls.iter().any(|imp| {
+                    imp.trait_ref == *trait_ref
+                        && imp.methods.iter().any(|(name, fn_ref)| {
+                            name == method
+                                && fn_susp.get(fn_ref.0 as usize).copied().unwrap_or(false)
+                        })
+                });
             trait_may_suspend
-                || args
-                    .iter()
-                    .any(|a| expr_suspends(a, items, types, fn_susp, cl_susp))
+                || args.iter().any(|a| {
+                    expr_suspends_inner(a, items, types, fn_susp, cl_susp, include_trait_impls)
+                })
         }
         ExprKind::ClosureCall { closure, args, .. } => {
             let target_susp = match resolve_closure_for_suspend(types, closure.ty) {
@@ -2558,23 +2577,23 @@ pub(super) fn expr_suspends(
                 None => false,
             };
             target_susp
-                || expr_suspends(closure, items, types, fn_susp, cl_susp)
-                || args
-                    .iter()
-                    .any(|a| expr_suspends(a, items, types, fn_susp, cl_susp))
+                || expr_suspends_inner(closure, items, types, fn_susp, cl_susp, include_trait_impls)
+                || args.iter().any(|a| {
+                    expr_suspends_inner(a, items, types, fn_susp, cl_susp, include_trait_impls)
+                })
         }
         ExprKind::IndirectCall { callee, args } => {
-            expr_suspends(callee, items, types, fn_susp, cl_susp)
-                || args
-                    .iter()
-                    .any(|a| expr_suspends(a, items, types, fn_susp, cl_susp))
+            expr_suspends_inner(callee, items, types, fn_susp, cl_susp, include_trait_impls)
+                || args.iter().any(|a| {
+                    expr_suspends_inner(a, items, types, fn_susp, cl_susp, include_trait_impls)
+                })
         }
         ExprKind::DynCall { object, slot, args } => {
             !dyn_call_is_sync_only(items, types, object.ty, *slot)
-                || expr_suspends(object, items, types, fn_susp, cl_susp)
-                || args
-                    .iter()
-                    .any(|a| expr_suspends(a, items, types, fn_susp, cl_susp))
+                || expr_suspends_inner(object, items, types, fn_susp, cl_susp, include_trait_impls)
+                || args.iter().any(|a| {
+                    expr_suspends_inner(a, items, types, fn_susp, cl_susp, include_trait_impls)
+                })
         }
         ExprKind::ForeignCall { args, .. }
         | ExprKind::Adt { fields: args, .. }
@@ -2582,10 +2601,10 @@ pub(super) fn expr_suspends(
         | ExprKind::Array(args)
         | ExprKind::Closure { captures: args, .. } => args
             .iter()
-            .any(|a| expr_suspends(a, items, types, fn_susp, cl_susp)),
+            .any(|a| expr_suspends_inner(a, items, types, fn_susp, cl_susp, include_trait_impls)),
         ExprKind::ForClose { close_fn, body, .. } => {
             close_fn.is_some_and(|cf| fn_susp.get(cf.0 as usize).copied().unwrap_or(false))
-                || expr_suspends(body, items, types, fn_susp, cl_susp)
+                || expr_suspends_inner(body, items, types, fn_susp, cl_susp, include_trait_impls)
         }
         ExprKind::Field { base: x, .. }
         | ExprKind::TupleField { base: x, .. }
@@ -2610,17 +2629,19 @@ pub(super) fn expr_suspends(
         | ExprKind::UnionInject { value: x }
         | ExprKind::Try(x)
         | ExprKind::CtEval(x)
-        | ExprKind::Loop(x) => expr_suspends(x, items, types, fn_susp, cl_susp),
+        | ExprKind::Loop(x) => {
+            expr_suspends_inner(x, items, types, fn_susp, cl_susp, include_trait_impls)
+        }
         ExprKind::SliceBorrow {
             place, start, end, ..
         } => {
-            expr_suspends(place, items, types, fn_susp, cl_susp)
-                || start
-                    .as_deref()
-                    .is_some_and(|s| expr_suspends(s, items, types, fn_susp, cl_susp))
-                || end
-                    .as_deref()
-                    .is_some_and(|s| expr_suspends(s, items, types, fn_susp, cl_susp))
+            expr_suspends_inner(place, items, types, fn_susp, cl_susp, include_trait_impls)
+                || start.as_deref().is_some_and(|s| {
+                    expr_suspends_inner(s, items, types, fn_susp, cl_susp, include_trait_impls)
+                })
+                || end.as_deref().is_some_and(|s| {
+                    expr_suspends_inner(s, items, types, fn_susp, cl_susp, include_trait_impls)
+                })
         }
         ExprKind::Index { base: a, index: b }
         | ExprKind::PtrAdd { ptr: a, count: b }
@@ -2639,36 +2660,52 @@ pub(super) fn expr_suspends(
         }
         | ExprKind::Swap { left: a, right: b }
         | ExprKind::Replace { place: a, value: b } => {
-            expr_suspends(a, items, types, fn_susp, cl_susp)
-                || expr_suspends(b, items, types, fn_susp, cl_susp)
+            expr_suspends_inner(a, items, types, fn_susp, cl_susp, include_trait_impls)
+                || expr_suspends_inner(b, items, types, fn_susp, cl_susp, include_trait_impls)
         }
         ExprKind::If {
             cond,
             then,
             otherwise,
         } => {
-            expr_suspends(cond, items, types, fn_susp, cl_susp)
-                || expr_suspends(then, items, types, fn_susp, cl_susp)
-                || otherwise
-                    .as_deref()
-                    .is_some_and(|o| expr_suspends(o, items, types, fn_susp, cl_susp))
-        }
-        ExprKind::Match { scrutinee, arms } => {
-            expr_suspends(scrutinee, items, types, fn_susp, cl_susp)
-                || arms.iter().any(|arm| {
-                    arm.guard
-                        .as_deref()
-                        .is_some_and(|g| expr_suspends(g, items, types, fn_susp, cl_susp))
-                        || expr_suspends(&arm.body, items, types, fn_susp, cl_susp)
+            expr_suspends_inner(cond, items, types, fn_susp, cl_susp, include_trait_impls)
+                || expr_suspends_inner(then, items, types, fn_susp, cl_susp, include_trait_impls)
+                || otherwise.as_deref().is_some_and(|o| {
+                    expr_suspends_inner(o, items, types, fn_susp, cl_susp, include_trait_impls)
                 })
         }
+        ExprKind::Match { scrutinee, arms } => {
+            expr_suspends_inner(
+                scrutinee,
+                items,
+                types,
+                fn_susp,
+                cl_susp,
+                include_trait_impls,
+            ) || arms.iter().any(|arm| {
+                arm.guard.as_deref().is_some_and(|g| {
+                    expr_suspends_inner(g, items, types, fn_susp, cl_susp, include_trait_impls)
+                }) || expr_suspends_inner(
+                    &arm.body,
+                    items,
+                    types,
+                    fn_susp,
+                    cl_susp,
+                    include_trait_impls,
+                )
+            })
+        }
         ExprKind::Block(stmts) => stmts.iter().any(|s| match s {
-            Stmt::Let { init, .. } => expr_suspends(init, items, types, fn_susp, cl_susp),
-            Stmt::Expr(x) | Stmt::Defer(x) => expr_suspends(x, items, types, fn_susp, cl_susp),
+            Stmt::Let { init, .. } => {
+                expr_suspends_inner(init, items, types, fn_susp, cl_susp, include_trait_impls)
+            }
+            Stmt::Expr(x) | Stmt::Defer(x) => {
+                expr_suspends_inner(x, items, types, fn_susp, cl_susp, include_trait_impls)
+            }
         }),
-        ExprKind::Return(opt) => opt
-            .as_deref()
-            .is_some_and(|x| expr_suspends(x, items, types, fn_susp, cl_susp)),
+        ExprKind::Return(opt) => opt.as_deref().is_some_and(|x| {
+            expr_suspends_inner(x, items, types, fn_susp, cl_susp, include_trait_impls)
+        }),
         ExprKind::Lit(_)
         | ExprKind::ConstGeneric(_)
         | ExprKind::StaticUtf(_)
@@ -2684,6 +2721,44 @@ pub(super) fn expr_suspends(
         | ExprKind::Continue(_)
         | ExprKind::Trap => false,
     }
+}
+
+/// Computes unconditional suspension flags directly from type-inferred THIR
+/// (covering inferred dynamic callable invocations like `handlers = Vec.new();
+/// handlers.push(cb); handlers[0](1)` and `handlers.pop() match { Option.Some(f) => f(1) }`),
+/// without treating generic `TraitCall` / generic `ClosureCall` as unconditionally suspending.
+pub(crate) fn compute_thir_unconditional_dyn_suspend(
+    items: &Items<'_>,
+    types: &Types,
+    thir: &[Option<ThirFn>],
+) -> Vec<bool> {
+    let mut fn_susp = vec![false; thir.len()];
+    let mut cl_susp: Vec<Vec<bool>> = thir
+        .iter()
+        .map(|f| vec![false; f.as_ref().map_or(0, |t| t.closures.len())])
+        .collect();
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (i, tf_opt) in thir.iter().enumerate() {
+            let Some(tf) = tf_opt else { continue };
+            for (ci, cl) in tf.closures.iter().enumerate() {
+                if !cl_susp[i][ci]
+                    && expr_suspends_inner(&cl.body, items, types, &fn_susp, &cl_susp, false)
+                {
+                    cl_susp[i][ci] = true;
+                    changed = true;
+                }
+            }
+            if !fn_susp[i] && expr_suspends_inner(&tf.body, items, types, &fn_susp, &cl_susp, false)
+            {
+                fn_susp[i] = true;
+                changed = true;
+            }
+        }
+    }
+    fn_susp
 }
 
 pub(crate) fn compute_suspend_flags_with_seeds(

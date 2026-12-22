@@ -799,7 +799,7 @@ impl ContractFieldPath {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum StateContractClause {
     /// `requires(state(param, states))`
     RequiresState {
@@ -848,13 +848,9 @@ pub enum StateContractClause {
     /// Marks a `pub` exported method without an explicit `with self{...}` contract:
     /// cross-package callers must treat unannotated `self~`/`self^` as whole-receiver (`zil_scope.md §7.3`).
     ExportedReceiverWhole,
-    /// `with @p^` / `with @p~` / `with @p{..., @}` scope access contract (`zil_scope.md §7.3`).
-    ScopeAccess {
-        scope_region: u32,
-        write: bool,
-        place: bool,
-    },
-    /// `with sync` non-suspending function contract (`zil_async.md §3.2`).
+    /// `with @p^` / `with @p~` / `with @p{..., @}` scope access contract (`spec/scope.md §7.3`).
+    ScopeAccess(Box<super::ty::ScopeAccessContract>),
+    /// `with sync` non-suspending function contract (`spec/async.md §3.2`).
     SyncOnly,
 }
 

@@ -386,7 +386,18 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
                 self.u64(slot.scope_contracts.len() as u64);
                 for sc in &slot.scope_contracts {
                     self.u32(sc.scope_region);
-                    self.tag(&[u8::from(sc.write), u8::from(sc.place)]);
+                    self.tag(&[
+                        u8::from(sc.read_all),
+                        u8::from(sc.write_all),
+                        u8::from(sc.place),
+                    ]);
+                    self.u64(sc.read_fields.len() as u64);
+                    for path in &sc.read_fields {
+                        self.u64(path.len() as u64);
+                        for seg in path {
+                            self.str(seg);
+                        }
+                    }
                     self.u64(sc.write_fields.len() as u64);
                     for path in &sc.write_fields {
                         self.u64(path.len() as u64);

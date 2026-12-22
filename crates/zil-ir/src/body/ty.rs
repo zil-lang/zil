@@ -300,16 +300,51 @@ pub struct ClosureDef {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct DynScopeContract {
+pub struct ScopeAccessContract {
     pub scope_region: u32,
-    /// `true` for whole-scope write (`with @a~` or wildcard `_~`).
-    pub write: bool,
+    /// `true` when reading any object/field in this scope is permitted
+    /// (`with @a^`, `with @a~`, or wildcard `_^` / `_~`).
+    pub read_all: bool,
+    /// `true` when writing any object/field in this scope is permitted
+    /// (`with @a~` or wildcard `_~`).
+    pub write_all: bool,
     /// `true` for scope placement (`with @a~` or `@`).
     pub place: bool,
-    /// Sorted, deduplicated field paths granted exclusive write when `!write`
-    /// (e.g. `["Node", "left"]` from `with @a{Node.left~}`).
+    /// Sorted, deduplicated canonical field paths granted read access when `!read_all`
+    /// (e.g. `["main.Node", "right"]` from `with @a{Node.right^}`).
+    /// Every path in `write_fields` also implicitly permits reading the same path.
+    pub read_fields: Vec<Vec<String>>,
+    /// Sorted, deduplicated canonical field paths granted exclusive write when `!write_all`
+    /// (e.g. `["main.Node", "left"]` from `with @a{Node.left~}`).
     pub write_fields: Vec<Vec<String>>,
 }
+
+impl ScopeAccessContract {
+    pub fn read_only(scope_region: u32) -> Self {
+        Self {
+            scope_region,
+            read_all: true,
+            write_all: false,
+            place: false,
+            read_fields: Vec::new(),
+            write_fields: Vec::new(),
+        }
+    }
+
+    pub fn full_write(scope_region: u32) -> Self {
+        Self {
+            scope_region,
+            read_all: true,
+            write_all: true,
+            place: true,
+            read_fields: Vec::new(),
+            write_fields: Vec::new(),
+        }
+    }
+}
+
+/// Backward-compatible alias for [`ScopeAccessContract`] on `DynSlotSig`.
+pub type DynScopeContract = ScopeAccessContract;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DynSlotSig {
@@ -321,9 +356,9 @@ pub struct DynSlotSig {
     /// direct ABI). `false` by default for bodyless ZIL trait methods (`spec/async.md §3.2`),
     /// which use the resumable vtable slot ABI `(start, poll, drop)`.
     pub sync_only: bool,
-    /// Declared `with @p^` / `with @p~` / placement contracts on this trait slot
+    /// Declared `with @p^` / `with @p~` / `with @p{...}` contracts on this trait slot
     /// (`spec/traits.md §6`), independently verified on every `DynImpl`.
-    pub scope_contracts: Vec<DynScopeContract>,
+    pub scope_contracts: Vec<ScopeAccessContract>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

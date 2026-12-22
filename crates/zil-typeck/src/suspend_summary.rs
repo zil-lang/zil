@@ -1222,6 +1222,18 @@ impl<'a> CallWalker<'a, '_> {
                     {
                         return shape;
                     }
+                    let obj_shape = self.expr_dyn_shape(object);
+                    if obj_shape != DynCallableShape::None {
+                        match m.as_str() {
+                            "pop" | "get" | "first" | "last" | "remove" | "next" => {
+                                return DynCallableShape::Container;
+                            }
+                            "unwrap" | "expect" => {
+                                return obj_shape.unwrap_container();
+                            }
+                            _ => {}
+                        }
+                    }
                     if arguments
                         .iter()
                         .any(|a| self.expr_dyn_shape(&a.value) != DynCallableShape::None)
@@ -2167,6 +2179,33 @@ impl<'a> CallWalker<'a, '_> {
         } = &unwrapped.kind
         {
             self.walk_expr(object);
+            if matches!(m.as_str(), "push" | "try_push" | "insert" | "set")
+                && arg_exprs
+                    .iter()
+                    .any(|a| self.expr_dyn_shape(a) != DynCallableShape::None)
+            {
+                let mut base = object.as_ref();
+                while let ast::ExprKind::Borrow { expr: inner, .. }
+                | ast::ExprKind::Deref { expr: inner }
+                | ast::ExprKind::Group(inner) = &base.kind
+                {
+                    base = inner.as_ref();
+                }
+                if let ast::ExprKind::Name(n) = &base.kind {
+                    self.join_dyn_shape(n.as_str(), DynCallableShape::Container);
+                    if let Some(decls) = self.block_decls.last()
+                        && !decls.contains(n.as_str())
+                        && let Some(assigns) = self.pending_outer_assigns.last_mut()
+                    {
+                        assigns.push((
+                            n.as_str(),
+                            Vec::new(),
+                            Vec::new(),
+                            DynCallableShape::Container,
+                        ));
+                    }
+                }
+            }
             self.record_member_call(object, m.as_str(), arg_exprs);
         } else {
             self.walk_expr(callee);
@@ -2332,6 +2371,30 @@ impl<'a> CallWalker<'a, '_> {
                         && let Some(assigns) = self.pending_outer_assigns.last_mut()
                     {
                         assigns.push((n.as_str(), owners, cls, dyn_shape));
+                    }
+                } else if let ast::ExprKind::Index { object, .. } = &target.kind
+                    && self.expr_dyn_shape(value) != DynCallableShape::None
+                {
+                    let mut base = object.as_ref();
+                    while let ast::ExprKind::Borrow { expr: inner, .. }
+                    | ast::ExprKind::Deref { expr: inner }
+                    | ast::ExprKind::Group(inner) = &base.kind
+                    {
+                        base = inner.as_ref();
+                    }
+                    if let ast::ExprKind::Name(n) = &base.kind {
+                        self.join_dyn_shape(n.as_str(), DynCallableShape::Container);
+                        if let Some(decls) = self.block_decls.last()
+                            && !decls.contains(n.as_str())
+                            && let Some(assigns) = self.pending_outer_assigns.last_mut()
+                        {
+                            assigns.push((
+                                n.as_str(),
+                                Vec::new(),
+                                Vec::new(),
+                                DynCallableShape::Container,
+                            ));
+                        }
                     }
                 }
             }

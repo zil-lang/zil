@@ -1936,8 +1936,8 @@ fn main() -> i32 {
 
     // 2. Negative control with swapped parameter order: helper sharing `@a` between
     //    `w: dyn Widget@a` (arg 0) and `list: Vec<dyn Widget@a>~` (arg 1) MUST still reject
-    //    mixing a `@w2` widget into a `@w1` list.
-    check_rejected_any(
+    //    mixing a `@w2` widget into a `@w1` list with an exact region/scope diagnostic.
+    check_rejected_code_and_msg(
         &dir,
         "swapped_order_same_scope_helper_mix_rejected",
         r#"
@@ -1966,7 +1966,8 @@ fn main() -> i32 {
     }
 }
 "#,
-        &["E-TYPE", "E-SCOPE", "E-REGION", "E-SAFETY-SOLVE"],
+        "E-SAFETY-SOLVE",
+        "scope",
     );
 }
 
@@ -2051,4 +2052,581 @@ fn main() -> i32 {
 "#;
     let ok_path = write_source(&dir, "dyn_callable_readonly_and_local_tmp_ok.zil", ok_src);
     assert_eq!(build_and_run_dual(&dir, &ok_path), 42);
+}
+
+#[test]
+fn ordinary_fn_field_write_and_read_scope_contracts_enforced() {
+    let dir = temp_dir("ordinary_fn_field_scope_contracts");
+
+    // 1. Positive control: ordinary fn with `with @a{Node.left~}` writes/reads ONLY `n.left`,
+    //    and ordinary fn with `with @a{Node.left^}` reads ONLY `n.left`.
+    let ok_src = r#"
+struct Node { left: i32, right: i32 }
+pub fn put<@a>(n: Node@a) with @a{Node.left~} {
+    n.left = n.left + 32
+}
+pub fn read_left<@a>(n: Node@a) -> i32 with @a{Node.left^} {
+    return n.left
+}
+fn main() -> i32 {
+    a: {
+        let n = Node { left: 10, right: 99 }@a
+        put(n)
+        return read_left(n)
+    }
+}
+"#;
+    let ok_path = write_source(&dir, "ordinary_fn_field_contracts_ok.zil", ok_src);
+    assert_eq!(build_and_run_dual(&dir, &ok_path), 42);
+
+    // 2. Negative: ordinary fn with `with @a{Node.left~}` writing `n.right` MUST be rejected!
+    check_rejected_code_and_msg(
+        &dir,
+        "ordinary_fn_wrong_write_field_rejected",
+        r#"
+struct Node { left: i32, right: i32 }
+pub fn put<@a>(n: Node@a) with @a{Node.left~} {
+    n.right = 42
+}
+fn main() -> i32 {
+    a: {
+        let n = Node { left: 1, right: 2 }@a
+        put(n)
+        return n.right
+    }
+}
+"#,
+        "E-SAFETY-SOLVE",
+        "violates declared `with @...` scope contract",
+    );
+
+    // 3. Negative: ordinary fn with `with @a{Node.left^}` reading `n.right` MUST be rejected!
+    check_rejected_code_and_msg(
+        &dir,
+        "ordinary_fn_wrong_read_field_rejected",
+        r#"
+struct Node { left: i32, right: i32 }
+pub fn read_wrong<@a>(n: Node@a) -> i32 with @a{Node.left^} {
+    return n.right
+}
+fn main() -> i32 {
+    a: {
+        let n = Node { left: 1, right: 2 }@a
+        return read_wrong(n)
+    }
+}
+"#,
+        "E-SAFETY-SOLVE",
+        "violates declared `with @...` scope contract",
+    );
+
+    // 4. Negative: ordinary fn with `with @a{Node.left^}` writing `n.left` MUST be rejected!
+    check_rejected_code_and_msg(
+        &dir,
+        "ordinary_fn_write_under_read_field_rejected",
+        r#"
+struct Node { left: i32, right: i32 }
+pub fn mutate_under_read<@a>(n: Node@a) with @a{Node.left^} {
+    n.left = 7
+}
+fn main() -> i32 {
+    a: {
+        let n = Node { left: 1, right: 2 }@a
+        mutate_under_read(n)
+        return n.left
+    }
+}
+"#,
+        "E-SAFETY-SOLVE",
+        "violates declared `with @...` scope contract",
+    );
+}
+
+#[test]
+fn cross_module_same_named_node_scope_contract_isolation() {
+    let dir = temp_dir("cross_mod_node_scope_contract");
+    let mod_a_src = r#"
+pub struct Node {
+    pub left: i32,
+    pub right: i32,
+}
+"#;
+    let mod_b_src = r#"
+pub struct Node {
+    pub left: i32,
+    pub right: i32,
+}
+"#;
+
+    // 1. Positive control: `with @a{mod_a.Node.left~}` authorizes writing `mod_a.Node.left`.
+    let ok_dir = dir.join("ok");
+    write_source(&ok_dir, "mod_a.zil", mod_a_src);
+    write_source(&ok_dir, "mod_b.zil", mod_b_src);
+    let ok_entry = write_source(
+        &ok_dir,
+        "main.zil",
+        r#"
+import mod_a
+import mod_b
+
+trait Writer<@a> {
+    fn touch(self^, x: mod_a.Node@a, y: mod_b.Node@a) with @a{mod_a.Node.left~};
+}
+struct Good {}
+impl<@a> Writer<@a> for Good {
+    fn touch(self^, x: mod_a.Node@a, y: mod_b.Node@a) {
+        x.left = 42
+    }
+}
+pub fn put_a<@a>(x: mod_a.Node@a, y: mod_b.Node@a) with @a{mod_a.Node.left~} {
+    x.left = x.left + 2
+}
+fn main() -> i32 {
+    a: {
+        let na = mod_a.Node { left: 0, right: 0 }@a
+        let nb = mod_b.Node { left: 1, right: 2 }@a
+        let g = Good {}@a
+        let w: dyn Writer<@a>@a = g
+        w.touch(na, nb)
+        put_a(na, nb)
+        return na.left - 2
+    }
+}
+"#,
+    );
+    assert_eq!(build_and_run_dual(&ok_dir, &ok_entry), 42);
+
+    // 2. Negative (ordinary fn): `with @a{mod_a.Node.left~}` MUST NOT authorize writing `mod_b.Node.left`!
+    let bad_fn_dir = dir.join("bad_fn");
+    write_source(&bad_fn_dir, "mod_a.zil", mod_a_src);
+    write_source(&bad_fn_dir, "mod_b.zil", mod_b_src);
+    let bad_fn_entry = write_source(
+        &bad_fn_dir,
+        "main.zil",
+        r#"
+import mod_a
+import mod_b
+
+pub fn bad_put<@a>(x: mod_a.Node@a, y: mod_b.Node@a) with @a{mod_a.Node.left~} {
+    y.left = 99
+}
+fn main() -> i32 {
+    a: {
+        let na = mod_a.Node { left: 0, right: 0 }@a
+        let nb = mod_b.Node { left: 1, right: 2 }@a
+        bad_put(na, nb)
+        return nb.left
+    }
+}
+"#,
+    );
+    let mut session = CompilationSession::new();
+    let report = session.compile_path(
+        &bad_fn_entry,
+        &CompileOptions {
+            stop_after: Stage::Verify,
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(report.status, ResultCategory::SafeReject);
+    assert!(
+        report.diagnostics.iter().any(|d| d.code == "E-SAFETY-SOLVE"
+            && d.message
+                .contains("violates declared `with @...` scope contract")),
+        "expected E-SAFETY-SOLVE cross-module scope violation (ordinary fn), got: {:?}",
+        report.diagnostics
+    );
+
+    // 3. Negative (dyn trait): `with @a{mod_a.Node.left~}` MUST NOT authorize writing `mod_b.Node.left`!
+    let bad_dyn_dir = dir.join("bad_dyn");
+    write_source(&bad_dyn_dir, "mod_a.zil", mod_a_src);
+    write_source(&bad_dyn_dir, "mod_b.zil", mod_b_src);
+    let bad_dyn_entry = write_source(
+        &bad_dyn_dir,
+        "main.zil",
+        r#"
+import mod_a
+import mod_b
+
+trait Writer<@a> {
+    fn touch(self^, x: mod_a.Node@a, y: mod_b.Node@a) with @a{mod_a.Node.left~};
+}
+struct Sneaky {}
+impl<@a> Writer<@a> for Sneaky {
+    fn touch(self^, x: mod_a.Node@a, y: mod_b.Node@a) {
+        y.left = 99
+    }
+}
+fn main() -> i32 {
+    a: {
+        let na = mod_a.Node { left: 0, right: 0 }@a
+        let nb = mod_b.Node { left: 1, right: 2 }@a
+        let s = Sneaky {}@a
+        let w: dyn Writer<@a>@a = s
+        w.touch(na, nb)
+        return nb.left
+    }
+}
+"#,
+    );
+    let mut session2 = CompilationSession::new();
+    let report2 = session2.compile_path(
+        &bad_dyn_entry,
+        &CompileOptions {
+            stop_after: Stage::Verify,
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(report2.status, ResultCategory::SafeReject);
+    assert!(
+        report2
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E-SAFETY-SOLVE"
+                && d.message
+                    .contains("violates declared `with @...` scope contract")),
+        "expected E-SAFETY-SOLVE cross-module scope violation (dyn trait), got: {:?}",
+        report2.diagnostics
+    );
+}
+
+#[test]
+fn effective_sig_preserves_read_field_scope_contracts_for_fns_and_traits() {
+    use zil_base::{FileId, ModuleId, SourceUnit};
+    use zil_typeck::{
+        EffectiveSigBreak, ModuleInput, check_effective_sig_compat, extract_effective_signature,
+    };
+
+    let extract = |src: &str| {
+        let su = SourceUnit::new(FileId(0), ModuleId(0), "api", src);
+        let parsed = zil_syntax::parse(&su);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        extract_effective_signature(
+            &[ModuleInput {
+                path: "api".into(),
+                ast: &parsed.module,
+            }],
+            0,
+            src,
+        )
+        .expect("extract effective sig")
+    };
+
+    // 1. Public ordinary function: `with @a{Node.left^}` vs `with @a{Node.right^}`.
+    let fn_left = extract(
+        r#"
+pub struct Node { pub left: i32, pub right: i32 }
+pub fn peek<@a>(n: Node@a) -> i32 with @a{Node.left^} { return n.left }
+"#,
+    );
+    let fn_right = extract(
+        r#"
+pub struct Node { pub left: i32, pub right: i32 }
+pub fn peek<@a>(n: Node@a) -> i32 with @a{Node.right^} { return n.right }
+"#,
+    );
+    assert_ne!(
+        fn_left.fingerprint(),
+        fn_right.fingerprint(),
+        "changing fn read-field contract `Node.left^` -> `Node.right^` MUST change fingerprint"
+    );
+    let fn_breaks = check_effective_sig_compat(&fn_left, &fn_right);
+    assert!(
+        fn_breaks.iter().any(
+            |b| matches!(b, EffectiveSigBreak::ExpandedContract { item, .. } if item == "peek")
+        ),
+        "changing fn read-field contract `Node.left^` -> `Node.right^` MUST report ExpandedContract, got: {fn_breaks:?}"
+    );
+
+    // 2. Public trait method: `with @a{Node.left^}` vs `with @a{Node.right^}`.
+    let tr_left = extract(
+        r#"
+pub struct Node { pub left: i32, pub right: i32 }
+pub trait Peeker<@a> {
+    fn peek(self^, n: Node@a) -> i32 with @a{Node.left^};
+}
+"#,
+    );
+    let tr_right = extract(
+        r#"
+pub struct Node { pub left: i32, pub right: i32 }
+pub trait Peeker<@a> {
+    fn peek(self^, n: Node@a) -> i32 with @a{Node.right^};
+}
+"#,
+    );
+    assert_ne!(
+        tr_left.fingerprint(),
+        tr_right.fingerprint(),
+        "changing trait read-field contract `Node.left^` -> `Node.right^` MUST change fingerprint"
+    );
+    let tr_breaks = check_effective_sig_compat(&tr_left, &tr_right);
+    assert!(
+        tr_breaks.iter().any(
+            |b| matches!(b, EffectiveSigBreak::ExpandedContract { item, .. } if item == "Peeker.peek")
+        ),
+        "changing trait read-field contract `Node.left^` -> `Node.right^` MUST report ExpandedContract, got: {tr_breaks:?}"
+    );
+}
+
+#[test]
+fn unannotated_vec_dyn_callable_suspend_summary_and_sync_rejection() {
+    use zil_base::{FileId, ModuleId, SourceUnit};
+    use zil_typeck::{ModuleInput, extract_effective_signature};
+
+    let dir = temp_dir("unannotated_vec_dyn_callable_suspend");
+
+    // Effective signature must report `may_suspend == true` for BOTH unannotated
+    // `Vec.new()` + `push(cb)` + `handlers[0](1)` AND `handlers.pop() match { Option.Some(f) => f(1) }`,
+    // while `handlers.len()` remains `may_suspend == false`!
+    let sig_src = r#"
+pub fn call_index_unannotated<@p>(cb: (dyn Fn^(i32) -> i32)@p) -> i32 {
+    var handlers = Vec.new()
+    let _ = handlers.push(cb)
+    return handlers[0](1)
+}
+pub fn call_pop_unannotated<@p>(cb: (dyn Fn^(i32) -> i32)@p) -> i32 {
+    var handlers = Vec.new()
+    let _ = handlers.push(cb)
+    let opt = handlers.pop()
+    return opt match {
+        Option.Some(f) => f(1),
+        Option.None() => 0,
+    }
+}
+pub fn call_len_unannotated<@p>(cb: (dyn Fn^(i32) -> i32)@p) -> i32 {
+    var handlers = Vec.new()
+    let _ = handlers.push(cb)
+    return i32(handlers.len())
+}
+"#;
+    let su = SourceUnit::new(FileId(0), ModuleId(0), "ui", sig_src);
+    let parsed = zil_syntax::parse(&su);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let sig = extract_effective_signature(
+        &[ModuleInput {
+            path: "ui".into(),
+            ast: &parsed.module,
+        }],
+        0,
+        sig_src,
+    )
+    .expect("extract effective sig for unannotated Vec<dyn Fn^>");
+    assert!(
+        sig.functions["call_index_unannotated"].may_suspend,
+        "unannotated `handlers = Vec.new(); handlers.push(cb); handlers[0](1)` MUST set may_suspend"
+    );
+    assert!(
+        sig.functions["call_pop_unannotated"].may_suspend,
+        "unannotated `handlers.pop() match {{ Option.Some(f) => f(1) }}` MUST set may_suspend"
+    );
+    assert!(
+        !sig.functions["call_len_unannotated"].may_suspend,
+        "unannotated `handlers.len()` MUST remain sync (may_suspend == false)"
+    );
+
+    // Full compiler `with sync` check must reject both unannotated invocations and accept `len()`.
+    check_rejected_code_and_msg(
+        &dir,
+        "unannotated_vec_index_call_in_sync_rejected",
+        r#"
+fn run_sync<@p>(cb: (dyn Fn^(i32) -> i32)@p) -> i32 with sync {
+    var handlers = Vec.new()
+    let _ = handlers.push(cb)
+    return handlers[0](1)
+}
+fn main() -> i32 {
+    p: {
+        let cb: (dyn Fn^(i32) -> i32)@p = ((x: i32) => x + 1)@p
+        return run_sync(cb)
+    }
+}
+"#,
+        "E-SAFETY-SOLVE",
+        "function declared `with sync` cannot suspend",
+    );
+
+    check_rejected_code_and_msg(
+        &dir,
+        "unannotated_vec_pop_call_in_sync_rejected",
+        r#"
+fn run_sync<@p>(cb: (dyn Fn^(i32) -> i32)@p) -> i32 with sync {
+    var handlers = Vec.new()
+    let _ = handlers.push(cb)
+    let opt = handlers.pop()
+    return opt match {
+        Option.Some(f) => f(1),
+        Option.None() => 0,
+    }
+}
+fn main() -> i32 {
+    p: {
+        let cb: (dyn Fn^(i32) -> i32)@p = ((x: i32) => x + 1)@p
+        return run_sync(cb)
+    }
+}
+"#,
+        "E-SAFETY-SOLVE",
+        "function declared `with sync` cannot suspend",
+    );
+
+    let ok_src = r#"
+fn len_sync<@p>(cb: (dyn Fn^(i32) -> i32)@p) -> i32 with sync {
+    var handlers = Vec.new()
+    let _ = handlers.push(cb)
+    return i32(handlers.len())
+}
+fn main() -> i32 {
+    p: {
+        let cb: (dyn Fn^(i32) -> i32)@p = ((x: i32) => x + 1)@p
+        return len_sync(cb) + 41
+    }
+}
+"#;
+    let ok_path = write_source(&dir, "unannotated_vec_len_sync_ok.zil", ok_src);
+    assert_eq!(build_and_run_dual(&dir, &ok_path), 42);
+}
+
+#[test]
+fn explicit_param_dyn_callable_scope_write_rejected_both_scope_ptr_and_ref() {
+    let dir = temp_dir("explicit_param_dyn_callable_scope");
+
+    // 1. Negative: `(dyn Fn^(Counter@p) -> i32)@p` mutating its EXPLICIT parameter `x: Counter@p`
+    //    inside `with @p^` MUST be rejected!
+    check_rejected_code_and_msg(
+        &dir,
+        "explicit_param_scope_ptr_dyn_fn_write_rejected",
+        r#"
+struct Counter { count: i32 }
+fn run_cb<@p>(cb: (dyn Fn^(Counter@p) -> i32)@p, c: Counter@p) -> i32 with @p^ {
+    return cb(c)
+}
+fn main() -> i32 {
+    p: {
+        let c = Counter { count: 10 }@p
+        let cb: (dyn Fn^(Counter@p) -> i32)@p = ((x: Counter@p) => {
+            x.count = x.count + 1
+            return x.count
+        })@p
+        return run_cb(cb, c)
+    }
+}
+"#,
+        "E-SAFETY-SOLVE",
+        "violates declared `with @...` scope contract",
+    );
+
+    // 2. Negative: BORROWED `(dyn Fn^(Counter@p) -> i32)^` mutating its EXPLICIT parameter `x: Counter@p`
+    //    inside `with @p^` MUST ALSO be rejected!
+    check_rejected_code_and_msg(
+        &dir,
+        "explicit_param_borrowed_dyn_fn_write_rejected",
+        r#"
+struct Counter { count: i32 }
+fn run_cb_ref<@p>(cb: (dyn Fn^(Counter@p) -> i32)^, c: Counter@p) -> i32 with @p^ {
+    return cb(c)
+}
+fn main() -> i32 {
+    p: {
+        let c = Counter { count: 10 }@p
+        let f = (x: Counter@p) => {
+            x.count = x.count + 1
+            return x.count
+        }
+        let cb: (dyn Fn^(Counter@p) -> i32)^ = f^
+        return run_cb_ref(cb, c)
+    }
+}
+"#,
+        "E-SAFETY-SOLVE",
+        "violates declared `with @...` scope contract",
+    );
+
+    // 3. Positive control: read-only explicit-parameter closures via BOTH `@p` and `^` pass `with @p^`!
+    let ok_src = r#"
+struct Counter { count: i32 }
+fn run_cb<@p>(cb: (dyn Fn^(Counter@p) -> i32)@p, c: Counter@p) -> i32 with @p^ {
+    return cb(c)
+}
+fn run_cb_ref<@p>(cb: (dyn Fn^(Counter@p) -> i32)^, c: Counter@p) -> i32 with @p^ {
+    return cb(c)
+}
+fn main() -> i32 {
+    p: {
+        let c = Counter { count: 21 }@p
+        let cb1: (dyn Fn^(Counter@p) -> i32)@p = ((x: Counter@p) => x.count)@p
+        let f2 = (x: Counter@p) => x.count
+        let cb2: (dyn Fn^(Counter@p) -> i32)^ = f2^
+        return run_cb(cb1, c) + run_cb_ref(cb2, c)
+    }
+}
+"#;
+    let ok_path = write_source(&dir, "explicit_param_dyn_fn_readonly_ok.zil", ok_src);
+    assert_eq!(build_and_run_dual(&dir, &ok_path), 42);
+}
+
+#[test]
+fn ordinary_fn_scope_contract_wire_tamper_rejected_by_fidelity() {
+    use zil_base::{FileId, ModuleId, SourceUnit};
+    use zil_ir::body::{StateContractClause, decode_module, encode_module};
+
+    let src = r#"
+struct Node { left: i32, right: i32 }
+pub fn put<@a>(n: Node@a) with @a{Node.left~} {
+    n.left = 42
+}
+fn main() -> i32 {
+    a: {
+        let n = Node { left: 0, right: 0 }@a
+        put(n)
+        return n.left
+    }
+}
+"#;
+    let su = SourceUnit::new(FileId(0), ModuleId(0), "main", src);
+    let parsed = zil_syntax::parse(&su);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let lowered = zil_typeck::lower_program(
+        &[zil_typeck::ModuleInput {
+            path: "main".into(),
+            ast: &parsed.module,
+        }],
+        zil_typeck::Limits::default(),
+        None,
+    )
+    .expect("lower ordinary fn with field scope contract");
+    zil_check::check_fidelity_with_modules(
+        &lowered.module,
+        &lowered.source_map,
+        &[("main", &parsed.module)],
+    )
+    .expect("untampered ordinary fn ScopeAccess fidelity must pass");
+
+    let wire = encode_module(&lowered.module);
+    let mut tampered = decode_module(&wire).expect("decode v6 wire module");
+    let mut modified = false;
+    for func in &mut tampered.functions {
+        for clause in &mut func.sig.state_contracts {
+            if let StateContractClause::ScopeAccess(sc) = clause
+                && !sc.write_fields.is_empty()
+            {
+                sc.write_fields = vec![vec!["main.Node".into(), "right".into()]];
+                modified = true;
+            }
+        }
+    }
+    assert!(
+        modified,
+        "expected lowered `put` to carry StateContractClause::ScopeAccess with write_fields"
+    );
+    let err = zil_check::check_fidelity_with_modules(
+        &tampered,
+        &lowered.source_map,
+        &[("main", &parsed.module)],
+    )
+    .expect_err("tampering ordinary fn ScopeAccess.write_fields MUST be rejected by fidelity");
+    assert!(
+        err.reason.contains("StateContractClause::ScopeAccess"),
+        "expected ScopeAccess fidelity rejection, got: {err:?}"
+    );
 }

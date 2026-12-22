@@ -1038,6 +1038,7 @@ mod mono_naming_tests {
             trait_impls: Vec::new(),
             inherent_impls: Vec::new(),
             adt_kinds: Vec::new(),
+            adt_names: Vec::new(),
             adt_implicit_scope: Vec::new(),
             adt_scope_addrs: Vec::new(),
             consts: Vec::new(),

@@ -293,6 +293,14 @@ impl<'a> Kernel<'a> {
                     })) => {
                         ptr_scopes.insert(p, zil_ir::body::ScopeIdentity::Param(*r));
                     }
+                    Some(TyKind::ScopePtr {
+                        region: zil_ir::body::Region::Static | zil_ir::body::Region::Var(_),
+                        ..
+                    }) => {
+                        let id = zil_ir::body::ScopeIdentity::Param(30_000 + p.0);
+                        live_scopes.insert(id, ());
+                        ptr_scopes.insert(p, id);
+                    }
                     Some(TyKind::Ref {
                         region, pointee, ..
                     }) if self.ty_owns_scope(*pointee) => {

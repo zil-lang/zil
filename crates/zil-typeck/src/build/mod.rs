@@ -1405,9 +1405,11 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
     ) -> Option<DynId> {
         let mut ir_params = Vec::with_capacity(params.len());
         for &p in params {
-            ir_params.push(self.lower_ty(p, span)?);
+            let erased_p = self.types.erase_regions(p);
+            ir_params.push(self.lower_ty(erased_p, span)?);
         }
-        let ir_result = self.lower_ty(result, span)?;
+        let erased_result = self.types.erase_regions(result);
+        let ir_result = self.lower_ty(erased_result, span)?;
         let key = (kind, ir_params.clone(), ir_result);
         if let Some(&id) = self.dyn_callables.get(&key) {
             return Some(id);
@@ -2097,10 +2099,26 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 result,
             } => {
                 let def = self.dyn_callable_id(kind, &params, result, span)?;
-                TyKind::Dyn {
-                    def,
-                    regions: Vec::new(),
+                let mut regions = Vec::new();
+                for &p in &params {
+                    if let Some(ir_p) = self.lower_ty(p, span) {
+                        for r in self.module.tys.regions_in(ir_p) {
+                            let rp = Region::Param(r);
+                            if !regions.contains(&rp) {
+                                regions.push(rp);
+                            }
+                        }
+                    }
                 }
+                if let Some(ir_r) = self.lower_ty(result, span) {
+                    for r in self.module.tys.regions_in(ir_r) {
+                        let rp = Region::Param(r);
+                        if !regions.contains(&rp) {
+                            regions.push(rp);
+                        }
+                    }
+                }
+                TyKind::Dyn { def, regions }
             }
             TyData::BoxDyn {
                 trait_ref,

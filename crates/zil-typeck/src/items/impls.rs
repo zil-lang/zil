@@ -351,6 +351,9 @@ pub(super) fn collect_impl<'a>(
     resolve_with_contract(
         f.with_contract.as_ref(),
         false,
+        mid,
+        &items.modules,
+        &items.mod_by_path,
         &drop_params,
         &impl_region_params,
         &items.adts,
@@ -1145,6 +1148,9 @@ pub(super) fn collect_inherent_impl<'a>(
                 resolve_with_contract(
                     f.with_contract.as_ref(),
                     m.public,
+                    mid,
+                    &items.modules,
+                    &items.mod_by_path,
                     &params,
                     &combined_lifetimes,
                     &items.adts,
@@ -1470,6 +1476,9 @@ pub(super) fn collect_trait_impl<'a>(
                 resolve_with_contract(
                     f.with_contract.as_ref(),
                     true,
+                    mid,
+                    &items.modules,
+                    &items.mod_by_path,
                     &params,
                     &fn_lifetimes,
                     &items.adts,
@@ -1572,6 +1581,9 @@ pub(super) fn collect_trait_impl<'a>(
         resolve_with_contract(
             default_f.with_contract.as_ref(),
             true,
+            trait_module,
+            &items.modules,
+            &items.mod_by_path,
             &params,
             &fn_regions,
             &items.adts,

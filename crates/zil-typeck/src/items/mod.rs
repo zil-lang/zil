@@ -49,7 +49,7 @@ pub fn ast_scope_addr_to_ir(addr: ast::ScopeAddr) -> ScopeAddr {
     }
 }
 
-mod decls;
+pub(crate) mod decls;
 mod generics;
 mod impls;
 mod resolve_ty;
@@ -340,6 +340,7 @@ pub struct Items<'a> {
     pub trait_impls: Vec<TraitImplDecl>,
     pub inherent_impls: Vec<InherentImplDecl>,
     pub adt_kinds: Vec<AdtKind>,
+    pub adt_names: Vec<String>,
     pub adt_scope_addrs: Vec<Option<ScopeAddr>>,
     pub adt_implicit_scope: Vec<bool>,
     pub consts: Vec<ConstDeclInfo<'a>>,
@@ -389,6 +390,26 @@ impl<'a> Items<'a> {
     }
     pub fn const_decl(&self, c: ConstRef) -> &ConstDeclInfo<'a> {
         &self.consts[c.0 as usize]
+    }
+    pub(crate) fn resolve_adt_name_in(
+        &self,
+        from: ModIdx,
+        prefix: &[String],
+        types: &Types,
+    ) -> Option<String> {
+        match lookup_item_in(&self.modules, &self.mod_by_path, from, prefix) {
+            Some(ItemRef::Adt(r)) => self.adt_names.get(r.0 as usize).cloned(),
+            Some(ItemRef::TypeAlias(tm, ti)) => {
+                let (_, target) = self.modules[tm.0 as usize].type_aliases[ti as usize];
+                if let TyData::Adt { adt, .. } = types.data(target) {
+                    self.adt_names.get(adt.0 as usize).cloned()
+                } else {
+                    None
+                }
+            }
+            Some(ItemRef::Fn(_) | ItemRef::Foreign(_) | ItemRef::Trait(_) | ItemRef::Const(_))
+            | None => None,
+        }
     }
 
     /// Resolves a bare or module-qualified item path from module `from`.
@@ -2759,6 +2780,7 @@ pub fn collect_program<'a>(
         trait_impls: Vec::new(),
         inherent_impls: Vec::new(),
         adt_kinds: Vec::new(),
+        adt_names: Vec::new(),
         adt_scope_addrs: Vec::new(),
         adt_implicit_scope: Vec::new(),
         consts: Vec::new(),
@@ -2967,6 +2989,7 @@ pub fn collect_program<'a>(
         min_align: None,
         span: Span::default(),
     });
+    items.adt_names = items.adts.iter().map(|a| a.name.clone()).collect();
     items.adt_scope_addrs.resize(items.adt_kinds.len(), None);
     items
         .adt_implicit_scope
@@ -3017,6 +3040,9 @@ pub fn collect_program<'a>(
                     };
                     items.adt_kinds.push(kind);
                     items
+                        .adt_names
+                        .push(qualify(&items.modules[m_i].path, &a.name));
+                    items
                         .adt_scope_addrs
                         .push(a.scope_addr.map(ast_scope_addr_to_ir));
                     items.adt_implicit_scope.push(false);
@@ -3028,6 +3054,9 @@ pub fn collect_program<'a>(
                 }
                 ast::ItemKind::Enum(e) => {
                     items.adt_kinds.push(AdtKind::Enum);
+                    items
+                        .adt_names
+                        .push(qualify(&items.modules[m_i].path, &e.name));
                     items.adt_scope_addrs.push(None);
                     items.adt_implicit_scope.push(false);
                     adt_asts.push((mid, AdtAst::Enum(e, &item.attributes, item.span)));
@@ -3297,6 +3326,7 @@ pub fn collect_program<'a>(
             &items.modules,
             &items.mod_by_path,
             &items.adt_kinds,
+            &items.adt_names,
             types,
             diags,
         );
