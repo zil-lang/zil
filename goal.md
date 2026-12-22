@@ -31,19 +31,19 @@
 
 | 编号 | 事项 | 分支 / PR | 当前状态 | 退出条件 |
 | --- | --- | --- | --- | --- |
-| **G5.5 / G6.4** | 一等域动态指针 `dyn Trait@p` | `feat/010-dyn-trait-scope-ptr` | 🔄 开发推进中 | 双字 `{data_ptr/offset, vtable_ptr}`、域析构表分离、vtable 保留域权限/借用/挂起合同、禁经 `@p` 直接消费 `Fn`，全链正反例与双平台 CI 通过 |
+| **G5.5 / G6.4** | 一等域动态指针 `dyn Trait@p` | `feat/010-dyn-trait-scope-ptr` · [#255](https://github.com/zil-lang/zil/pull/255) | 🟢 双平台 CI 全绿，待终审合入 | 统一 `ScopeAccessContract`、THIR 挂起摘要、Wire v6 / ABI v19，待合入 `main` |
+| **G3.6 / G6.5 / G8.7** | 词法串行执行器 `serial @w {}` | `feat/010-serial-scope-executor` · [#257](https://github.com/zil-lang/zil/pull/257) | 🟡 堆叠于 `#255`，本地全门+TSAN/ASAN 通过 | `#255` 合入后切基 `main` 跑双平台 CI 并验收 |
+| **G9.8** | ZUI 虚拟列表异步搜索应用 | `feat/010-zui-vlist` · [#256](https://github.com/zil-lang/zil/pull/256) | 🟡 堆叠于 `#255`，本地双后端通过 | `#255` 合入后切基 `main` 跑双平台 CI（含 Win32 宿主验证） |
 
 ---
 
 ## 三、待办队列（`0.10` 路线，沿用 `G1`–`G10` 编号）
 
-### 第二阶段 — 域动态派发、词法串行执行器与 `v0.10.0` 发版
+### 第二阶段 — 收尾与 `v0.10.0` 发版
 
 | 编号 | 事项 | 规划分支 | 核心范围 |
 | --- | --- | --- | --- |
-| **G5.5 / G6.4** | 一等域动态指针 `dyn Trait@p` | `feat/010-dyn-trait-scope-ptr` | 双字 `{data_ptr/offset, vtable_ptr}`；域析构表与虚表职责分离；vtable 保留域权限/借用/挂起合同；禁经 `@p` 直接消费 `Fn` |
-| **G3.6 / G6.5 / G8.7** | 词法串行执行器 `serial @w {}` | `feat/010-serial-scope-executor` | `serial @w {}`（实例域与词法域）；全交权点借用不变量与泛型/闭包/容器条件域追踪；v1 防护栏（禁返依赖域借用、禁嵌套等待环、`go` 默认继承、`Fn^` 重入）；不透明返回 `Close`/惰性异步效果；标量域安置与标准库并发策略/`Pool<T>` 静止 |
-| **G9.8 / G10.8** | ZUI 端到端验证与 `v0.10.0` 发版 | `feat/010-zui-e2e-and-release` | 真实 ZUI 事件循环示例 + 同语义 Rust 对照基准；双平台全门验收并签发 `v0.10.0` |
+| **G9.8 / G10.8** | ZUI 接入 `serial @w {}`、Rust 对照与 `v0.10.0` 发版 | `feat/010-zui-e2e-and-release` | 合并 `#255`→`#257`→`#256` 后用 `serial @w {}` 简化 ZUI 事件循环 + Rust 对照基准 + 签发 `v0.10.0` |
 
 ### 第三阶段 — 编译性能专项
 
