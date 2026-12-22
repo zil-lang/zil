@@ -1162,9 +1162,85 @@ pub fn choose_if_call_direct<F: Fn^(i32) -> i32>(flag: bool, a: F, b: F, x: i32)
     return (if flag { a } else { b })(x)
 }
 
+pub fn choose_match_block_same_name_ab_pipe<F: Fn^(i32) -> i32>(flag: bool, a: F, b: F, x: i32) -> i32 {
+    return x |> (flag match {
+        true => { let f = a; f },
+        false => { let f = b; f },
+    })
+}
+
+pub fn choose_match_block_same_name_ba_pipe<F: Fn^(i32) -> i32>(flag: bool, a: F, b: F, x: i32) -> i32 {
+    return x |> (flag match {
+        true => { let f = b; f },
+        false => { let f = a; f },
+    })
+}
+
+pub fn choose_match_block_same_name_ab_call<F: Fn^(i32) -> i32>(flag: bool, a: F, b: F, x: i32) -> i32 {
+    return (flag match {
+        true => { let f = a; f },
+        false => { let f = b; f },
+    })(x)
+}
+
+pub fn choose_match_block_same_name_ba_let<F: Fn^(i32) -> i32>(flag: bool, a: F, b: F, x: i32) -> i32 {
+    let cb = flag match {
+        true => { let f = b; f },
+        false => { let f = a; f },
+    }
+    return x |> cb
+}
+
+pub fn choose_match_block_diff_name_ab_pipe<F: Fn^(i32) -> i32>(flag: bool, a: F, b: F, x: i32) -> i32 {
+    return x |> (flag match {
+        true => { let f = a; f },
+        false => { let g = b; g },
+    })
+}
+
+pub fn choose_if_block_same_name<F: Fn^(i32) -> i32>(flag: bool, a: F, b: F, c: F, x: i32) -> i32 {
+    var cb = a
+    if flag {
+        let f = b
+        cb = f
+    } else {
+        let f = c
+        let _ = f
+    }
+    return x |> cb
+}
+
+pub fn choose_outer_assign_vs_shadow<F: Fn^(i32) -> i32>(flag: bool, a: F, b: F, c: F, x: i32) -> i32 {
+    var cb = a
+    flag match {
+        true => {
+            let cb = c
+            let _ = cb
+        },
+        false => {
+            cb = b
+        },
+    }
+    return x |> cb
+}
+
 fn async_inc(x: i32) -> i32 {
     let t = go { return x + 1 }
     return t.wait()
+}
+
+pub fn choose_local_closure_same_name_async_first(flag: bool, x: i32) -> i32 {
+    return x |> (flag match {
+        true => { let f = (n: i32) => async_inc(n); f },
+        false => { let f = (n: i32) => n + 1; f },
+    })
+}
+
+pub fn choose_local_closure_same_name_sync_first(flag: bool, x: i32) -> i32 {
+    return x |> (flag match {
+        true => { let f = (n: i32) => n + 1; f },
+        false => { let f = (n: i32) => async_inc(n); f },
+    })
 }
 
 pub fn call_async_via_pipe(x: i32) -> i32 {
@@ -1202,8 +1278,9 @@ pub fn call_async_via_pipe(x: i32) -> i32 {
         "x |> (cb) must produce the exact same suspend_conditions as cb(x)"
     );
 
-    // `match` / `if` selecting between callbacks — both via local binding AND direct invocation
-    // via `|>` or `(...)` — must preserve both conditional suspend params identically.
+    // `match` / `if` selecting between callbacks — via local binding, direct invocation,
+    // same-name branch locals in either arm order, or outer assignment vs local shadowing —
+    // must preserve the exact invariant conditional suspend params.
     let expected_both = vec![
         EffectiveSuspendCondition::CallableParam { param_index: 1 },
         EffectiveSuspendCondition::CallableParam { param_index: 2 },
@@ -1215,11 +1292,29 @@ pub fn call_async_via_pipe(x: i32) -> i32 {
         "choose_match_call_direct",
         "choose_if_pipe_direct",
         "choose_if_call_direct",
+        "choose_match_block_same_name_ab_pipe",
+        "choose_match_block_same_name_ba_pipe",
+        "choose_match_block_same_name_ab_call",
+        "choose_match_block_same_name_ba_let",
+        "choose_match_block_diff_name_ab_pipe",
+        "choose_if_block_same_name",
+        "choose_outer_assign_vs_shadow",
     ] {
         let f = sig.functions.get(fn_name).expect(fn_name);
         assert_eq!(
             f.suspend_conditions, expected_both,
             "`{fn_name}` must preserve both conditional suspend params"
+        );
+    }
+
+    for fn_name in [
+        "choose_local_closure_same_name_async_first",
+        "choose_local_closure_same_name_sync_first",
+    ] {
+        let f = sig.functions.get(fn_name).expect(fn_name);
+        assert!(
+            f.may_suspend,
+            "`{fn_name}` must propagate may_suspend regardless of arm order or same-name local `f`"
         );
     }
 

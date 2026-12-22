@@ -535,6 +535,10 @@ fn collect_ast_fn_calls<'a>(
         borrowed_vars,
         var_closures,
         param_indices,
+        expr_param_indices: HashMap::new(),
+        expr_closures: HashMap::new(),
+        block_decls: Vec::new(),
+        pending_outer_assigns: Vec::new(),
         undo: Vec::new(),
         generic_trait_bounds: &generic_trait_bounds,
         generic_has_close_bound: &generic_has_close_bound,
@@ -557,6 +561,8 @@ enum EnvUndo<'a> {
     ParamIndices(&'a str, Option<Vec<(usize, usize)>>),
 }
 
+type OuterAssignRecord<'a> = (&'a str, Vec<(usize, usize)>, Vec<usize>);
+
 struct CallWalker<'a, 'b> {
     mod_idx: usize,
     enclosing_fn_with_sync: bool,
@@ -566,6 +572,10 @@ struct CallWalker<'a, 'b> {
     borrowed_vars: HashSet<&'a str>,
     var_closures: HashMap<&'a str, Vec<usize>>,
     param_indices: HashMap<&'a str, Vec<(usize, usize)>>,
+    expr_param_indices: HashMap<usize, Vec<(usize, usize)>>,
+    expr_closures: HashMap<usize, Vec<usize>>,
+    block_decls: Vec<HashSet<&'a str>>,
+    pending_outer_assigns: Vec<Vec<OuterAssignRecord<'a>>>,
     undo: Vec<EnvUndo<'a>>,
     generic_trait_bounds: &'b HashMap<&'a str, Vec<TypeOrigin<'a>>>,
     generic_has_close_bound: &'b HashSet<&'a str>,
@@ -574,6 +584,124 @@ struct CallWalker<'a, 'b> {
 }
 
 impl<'a> CallWalker<'a, '_> {
+    fn merge_params(dst: &mut Vec<(usize, usize)>, src: Vec<(usize, usize)>) {
+        for p in src {
+            if !dst.contains(&p) {
+                dst.push(p);
+            }
+        }
+    }
+
+    fn merge_closures(dst: &mut Vec<usize>, src: Vec<usize>) {
+        for c in src {
+            if !dst.contains(&c) {
+                dst.push(c);
+            }
+        }
+    }
+
+    fn record_expr_sources(
+        &mut self,
+        e: &'a ast::Expr,
+        params: Vec<(usize, usize)>,
+        cls: Vec<usize>,
+    ) {
+        let key = e as *const ast::Expr as usize;
+        if params.is_empty() {
+            self.expr_param_indices.remove(&key);
+        } else {
+            self.expr_param_indices.insert(key, params);
+        }
+        if cls.is_empty() {
+            self.expr_closures.remove(&key);
+        } else {
+            self.expr_closures.insert(key, cls);
+        }
+    }
+
+    fn walk_scoped<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let mark = self.undo.len();
+        self.block_decls.push(HashSet::new());
+        self.pending_outer_assigns.push(Vec::new());
+        let res = f(self);
+        let _ = self.block_decls.pop();
+        let outer_assigns = self.pending_outer_assigns.pop().unwrap_or_default();
+        self.rollback(mark);
+        for (name, owners, cls) in outer_assigns {
+            self.push_param_indices(name, owners.clone());
+            self.push_var_closures(name, cls.clone());
+            if let Some(enclosing_decls) = self.block_decls.last()
+                && !enclosing_decls.contains(name)
+                && let Some(enclosing_assigns) = self.pending_outer_assigns.last_mut()
+            {
+                enclosing_assigns.push((name, owners, cls));
+            }
+        }
+        res
+    }
+
+    fn bind_local_name(
+        &mut self,
+        name: &'a str,
+        orig: Option<TypeOrigin<'a>>,
+        borrowed: bool,
+        params: Vec<(usize, usize)>,
+        cls: Vec<usize>,
+    ) {
+        if let Some(decls) = self.block_decls.last_mut() {
+            decls.insert(name);
+        }
+        self.set_var_type(name, orig);
+        self.set_borrowed(name, borrowed);
+        self.set_param_indices(name, params);
+        self.set_var_closures(name, cls);
+    }
+
+    fn bind_pattern(
+        &mut self,
+        pat: &'a ast::Pattern,
+        scrutinee_params: &[(usize, usize)],
+        scrutinee_cls: &[usize],
+    ) {
+        match &pat.kind {
+            ast::PatternKind::Name(n) => {
+                self.bind_local_name(
+                    n.as_str(),
+                    None,
+                    false,
+                    scrutinee_params.to_vec(),
+                    scrutinee_cls.to_vec(),
+                );
+            }
+            ast::PatternKind::Wildcard | ast::PatternKind::Literal(_) => {}
+            ast::PatternKind::BindRef { pattern, .. }
+            | ast::PatternKind::BindSome { pattern }
+            | ast::PatternKind::Deref { pattern, .. } => {
+                self.bind_pattern(pattern, scrutinee_params, scrutinee_cls);
+            }
+            ast::PatternKind::ErrorArm { is_error, pattern } => {
+                if *is_error {
+                    self.bind_pattern(pattern, &[], &[]);
+                } else {
+                    self.bind_pattern(pattern, scrutinee_params, scrutinee_cls);
+                }
+            }
+            ast::PatternKind::Tuple(items)
+            | ast::PatternKind::Constructor {
+                arguments: items, ..
+            } => {
+                for p in items {
+                    self.bind_pattern(p, &[], &[]);
+                }
+            }
+            ast::PatternKind::RecordConstructor { fields, .. } => {
+                for f in fields {
+                    self.bind_pattern(&f.pattern, &[], &[]);
+                }
+            }
+        }
+    }
+
     fn set_var_type(&mut self, name: &'a str, val: Option<TypeOrigin<'a>>) {
         let prev = match val {
             Some(v) => self.var_types.insert(name, v),
@@ -699,6 +827,8 @@ impl<'a> CallWalker<'a, '_> {
         // Save/restore lexical environment via O(local_mutations) undo-log stack
         // instead of cloning all 4 environment maps per closure (strict O(AST)).
         let mark = self.undo.len();
+        let saved_decls = std::mem::take(&mut self.block_decls);
+        let saved_assigns = std::mem::take(&mut self.pending_outer_assigns);
         for (pidx, p) in params.iter().enumerate() {
             let pname = p.name.as_str();
             self.set_param_indices(pname, vec![(cl_id, pidx)]);
@@ -724,12 +854,18 @@ impl<'a> CallWalker<'a, '_> {
         );
         self.walk_arrow(body);
         let cl_info = std::mem::replace(&mut self.info, saved_info);
+        self.block_decls = saved_decls;
+        self.pending_outer_assigns = saved_assigns;
         self.rollback(mark);
         self.reg.nodes[cl_id] = cl_info;
         cl_id
     }
 
     fn base_param_indices(&self, e: &'a ast::Expr) -> Vec<(usize, usize)> {
+        let key = e as *const ast::Expr as usize;
+        if let Some(cached) = self.expr_param_indices.get(&key) {
+            return cached.clone();
+        }
         match &e.kind {
             ast::ExprKind::Name(n) => self
                 .param_indices
@@ -738,7 +874,8 @@ impl<'a> CallWalker<'a, '_> {
                 .unwrap_or_default(),
             ast::ExprKind::Group(x)
             | ast::ExprKind::Borrow { expr: x, .. }
-            | ast::ExprKind::Deref { expr: x } => self.base_param_indices(x),
+            | ast::ExprKind::Deref { expr: x }
+            | ast::ExprKind::Ascribed { value: x, .. } => self.base_param_indices(x),
             ast::ExprKind::If {
                 then_value,
                 else_value,
@@ -749,11 +886,7 @@ impl<'a> CallWalker<'a, '_> {
                 else_expr: else_value,
             } => {
                 let mut out = self.base_param_indices(then_value);
-                for p in self.base_param_indices(else_value) {
-                    if !out.contains(&p) {
-                        out.push(p);
-                    }
-                }
+                Self::merge_params(&mut out, self.base_param_indices(else_value));
                 out
             }
             ast::ExprKind::Match { arms, .. } => {
@@ -765,17 +898,12 @@ impl<'a> CallWalker<'a, '_> {
                         ast::ArrowBody::Block(_) => None,
                     };
                     if let Some(ex) = tail {
-                        for p in self.base_param_indices(ex) {
-                            if !out.contains(&p) {
-                                out.push(p);
-                            }
-                        }
+                        Self::merge_params(&mut out, self.base_param_indices(ex));
                     }
                 }
                 out
             }
-            ast::ExprKind::Ascribed { .. }
-            | ast::ExprKind::Literal(_)
+            ast::ExprKind::Literal(_)
             | ast::ExprKind::ReceiverMember(_)
             | ast::ExprKind::Not { .. }
             | ast::ExprKind::Neg { .. }
@@ -1311,16 +1439,18 @@ impl<'a> CallWalker<'a, '_> {
     }
 
     fn resolve_closure_nodes(&self, e: &'a ast::Expr) -> Vec<usize> {
+        let key = e as *const ast::Expr as usize;
+        if let Some(cached) = self.expr_closures.get(&key) {
+            return cached.clone();
+        }
         match &e.kind {
-            ast::ExprKind::Closure { .. } => {
-                let key = e as *const ast::Expr as usize;
-                self.reg
-                    .closure_expr_to_node
-                    .get(&key)
-                    .copied()
-                    .into_iter()
-                    .collect()
-            }
+            ast::ExprKind::Closure { .. } => self
+                .reg
+                .closure_expr_to_node
+                .get(&key)
+                .copied()
+                .into_iter()
+                .collect(),
             ast::ExprKind::Name(n) => self
                 .var_closures
                 .get(n.as_str())
@@ -1334,13 +1464,13 @@ impl<'a> CallWalker<'a, '_> {
                 then_value,
                 else_value,
                 ..
+            }
+            | ast::ExprKind::Coalesce {
+                expr: then_value,
+                else_expr: else_value,
             } => {
                 let mut out = self.resolve_closure_nodes(then_value);
-                for c in self.resolve_closure_nodes(else_value) {
-                    if !out.contains(&c) {
-                        out.push(c);
-                    }
-                }
+                Self::merge_closures(&mut out, self.resolve_closure_nodes(else_value));
                 out
             }
             ast::ExprKind::Match { arms, .. } => {
@@ -1351,11 +1481,7 @@ impl<'a> CallWalker<'a, '_> {
                         ast::ArrowBody::ValueBlock { tail, .. } => self.resolve_closure_nodes(tail),
                         ast::ArrowBody::Block(_) => Vec::new(),
                     };
-                    for c in body_cls {
-                        if !out.contains(&c) {
-                            out.push(c);
-                        }
-                    }
+                    Self::merge_closures(&mut out, body_cls);
                 }
                 out
             }
@@ -1368,7 +1494,6 @@ impl<'a> CallWalker<'a, '_> {
             | ast::ExprKind::Propagate { .. }
             | ast::ExprKind::Binary { .. }
             | ast::ExprKind::Xor { .. }
-            | ast::ExprKind::Coalesce { .. }
             | ast::ExprKind::Pipeline { .. }
             | ast::ExprKind::Index { .. }
             | ast::ExprKind::Slice { .. }
@@ -1487,9 +1612,11 @@ impl<'a> CallWalker<'a, '_> {
     }
 
     fn walk_block(&mut self, b: &'a ast::Block) {
-        for s in &b.statements {
-            self.walk_stmt(s);
-        }
+        self.walk_scoped(|this| {
+            for s in &b.statements {
+                this.walk_stmt(s);
+            }
+        });
     }
 
     fn walk_cond(&mut self, c: &'a ast::Condition) {
@@ -1504,8 +1631,12 @@ impl<'a> CallWalker<'a, '_> {
             ast::ArrowBody::Expression(e) => self.walk_expr(e),
             ast::ArrowBody::Block(b) => self.walk_block(b),
             ast::ArrowBody::ValueBlock { block, tail, .. } => {
-                self.walk_block(block);
-                self.walk_expr(tail);
+                self.walk_scoped(|this| {
+                    for s in &block.statements {
+                        this.walk_stmt(s);
+                    }
+                    this.walk_expr(tail);
+                });
             }
         }
     }
@@ -1523,13 +1654,12 @@ impl<'a> CallWalker<'a, '_> {
                             self.index.resolve_type_ref(self.mod_idx, tref, self.owner)
                         })
                         .or_else(|| self.expr_origin(value));
-                    self.set_var_type(n.as_str(), orig);
                     let is_ref = ty.as_ref().is_some_and(ty_is_ref) || self.expr_is_borrowed(value);
-                    self.set_borrowed(n.as_str(), is_ref);
                     let owner_params = self.base_param_indices(value);
-                    self.set_param_indices(n.as_str(), owner_params);
                     let cls = self.resolve_closure_nodes(value);
-                    self.set_var_closures(n.as_str(), cls);
+                    self.bind_local_name(n.as_str(), orig, is_ref, owner_params, cls);
+                } else {
+                    self.bind_pattern(pattern, &[], &[]);
                 }
             }
             ast::StmtKind::Yield(v) | ast::StmtKind::Expression(v) => self.walk_expr(v),
@@ -1548,7 +1678,16 @@ impl<'a> CallWalker<'a, '_> {
                 else_body,
             } => {
                 self.walk_cond(condition);
-                self.walk_block(then_body);
+                self.walk_scoped(|this| {
+                    if let ast::Condition::Let { pattern, value } = condition {
+                        let vp = this.base_param_indices(value);
+                        let vc = this.resolve_closure_nodes(value);
+                        this.bind_pattern(pattern, &vp, &vc);
+                    }
+                    for st in &then_body.statements {
+                        this.walk_stmt(st);
+                    }
+                });
                 if let Some(eb) = else_body {
                     match eb {
                         ast::ElseBranch::Block(b) => self.walk_block(b),
@@ -1560,9 +1699,23 @@ impl<'a> CallWalker<'a, '_> {
                 condition, body, ..
             } => {
                 self.walk_cond(condition);
-                self.walk_block(body);
+                self.walk_scoped(|this| {
+                    if let ast::Condition::Let { pattern, value } = condition {
+                        let vp = this.base_param_indices(value);
+                        let vc = this.resolve_closure_nodes(value);
+                        this.bind_pattern(pattern, &vp, &vc);
+                    }
+                    for st in &body.statements {
+                        this.walk_stmt(st);
+                    }
+                });
             }
-            ast::StmtKind::For { iterable, body, .. } => {
+            ast::StmtKind::For {
+                pattern,
+                iterable,
+                body,
+                ..
+            } => {
                 self.walk_expr(iterable);
                 self.record_for_method_call(iterable, "next");
                 // Borrowed iteration (`for x in it~` or `for x in cursor` where `cursor: I~`)
@@ -1570,16 +1723,27 @@ impl<'a> CallWalker<'a, '_> {
                 if !self.expr_is_borrowed(iterable) {
                     self.record_for_close_call(iterable);
                 }
-                self.walk_block(body);
+                self.walk_scoped(|this| {
+                    this.bind_pattern(pattern, &[], &[]);
+                    for st in &body.statements {
+                        this.walk_stmt(st);
+                    }
+                });
             }
             ast::StmtKind::Assign { target, value, .. } => {
                 self.walk_expr(target);
                 self.walk_expr(value);
                 if let ast::ExprKind::Name(n) = &target.kind {
                     let owners = self.base_param_indices(value);
-                    self.push_param_indices(n.as_str(), owners);
                     let cls = self.resolve_closure_nodes(value);
-                    self.push_var_closures(n.as_str(), cls);
+                    self.push_param_indices(n.as_str(), owners.clone());
+                    self.push_var_closures(n.as_str(), cls.clone());
+                    if let Some(decls) = self.block_decls.last()
+                        && !decls.contains(n.as_str())
+                        && let Some(assigns) = self.pending_outer_assigns.last_mut()
+                    {
+                        assigns.push((n.as_str(), owners, cls));
+                    }
                 }
             }
             ast::StmtKind::CoalesceAssign { target, value }
@@ -1603,18 +1767,52 @@ impl<'a> CallWalker<'a, '_> {
             }
             ast::ExprKind::Match { value, arms } => {
                 self.walk_expr(value);
+                let scrut_params = self.base_param_indices(value);
+                let scrut_cls = self.resolve_closure_nodes(value);
+                let mut merged_params = Vec::new();
+                let mut merged_cls = Vec::new();
                 for a in arms {
-                    if let Some(g) = &a.guard {
-                        self.walk_expr(g);
-                    }
-                    self.walk_arrow(&a.body);
+                    let (arm_params, arm_cls) = self.walk_scoped(|this| {
+                        this.bind_pattern(&a.pattern, &scrut_params, &scrut_cls);
+                        if let Some(g) = &a.guard {
+                            this.walk_expr(g);
+                        }
+                        match &a.body {
+                            ast::ArrowBody::Expression(ex) => {
+                                this.walk_expr(ex);
+                                (this.base_param_indices(ex), this.resolve_closure_nodes(ex))
+                            }
+                            ast::ArrowBody::ValueBlock { block, tail, .. } => {
+                                for s in &block.statements {
+                                    this.walk_stmt(s);
+                                }
+                                this.walk_expr(tail);
+                                (
+                                    this.base_param_indices(tail),
+                                    this.resolve_closure_nodes(tail),
+                                )
+                            }
+                            ast::ArrowBody::Block(b) => {
+                                for s in &b.statements {
+                                    this.walk_stmt(s);
+                                }
+                                (Vec::new(), Vec::new())
+                            }
+                        }
+                    });
+                    Self::merge_params(&mut merged_params, arm_params);
+                    Self::merge_closures(&mut merged_cls, arm_cls);
                 }
+                self.record_expr_sources(e, merged_params, merged_cls);
             }
             ast::ExprKind::Select { arms } => {
                 self.info.direct_suspend = true;
                 for a in arms {
                     self.walk_expr(&a.candidate);
-                    self.walk_arrow(&a.handler);
+                    self.walk_scoped(|this| {
+                        this.bind_pattern(&a.pattern, &[], &[]);
+                        this.walk_arrow(&a.handler);
+                    });
                 }
             }
             ast::ExprKind::Call { callee, arguments } => {
@@ -1637,12 +1835,26 @@ impl<'a> CallWalker<'a, '_> {
             | ast::ExprKind::Member { object: x, .. }
             | ast::ExprKind::MetaEval(x)
             | ast::ExprKind::MetaSplice(x) => self.walk_expr(x),
-            ast::ExprKind::Binary { left, right, .. }
-            | ast::ExprKind::Xor { left, right }
-            | ast::ExprKind::Coalesce {
+            ast::ExprKind::Coalesce {
                 expr: left,
                 else_expr: right,
+            } => {
+                self.walk_expr(left);
+                let mut merged_params = self.base_param_indices(left);
+                let mut merged_cls = self.resolve_closure_nodes(left);
+                let (rp, rc) = self.walk_scoped(|this| {
+                    this.walk_expr(right);
+                    (
+                        this.base_param_indices(right),
+                        this.resolve_closure_nodes(right),
+                    )
+                });
+                Self::merge_params(&mut merged_params, rp);
+                Self::merge_closures(&mut merged_cls, rc);
+                self.record_expr_sources(e, merged_params, merged_cls);
             }
+            ast::ExprKind::Binary { left, right, .. }
+            | ast::ExprKind::Xor { left, right }
             | ast::ExprKind::Index {
                 object: left,
                 index: right,
@@ -1725,8 +1937,23 @@ impl<'a> CallWalker<'a, '_> {
                 else_value,
             } => {
                 self.walk_expr(condition);
-                self.walk_expr(then_value);
-                self.walk_expr(else_value);
+                let (mut merged_params, mut merged_cls) = self.walk_scoped(|this| {
+                    this.walk_expr(then_value);
+                    (
+                        this.base_param_indices(then_value),
+                        this.resolve_closure_nodes(then_value),
+                    )
+                });
+                let (ep, ec) = self.walk_scoped(|this| {
+                    this.walk_expr(else_value);
+                    (
+                        this.base_param_indices(else_value),
+                        this.resolve_closure_nodes(else_value),
+                    )
+                });
+                Self::merge_params(&mut merged_params, ep);
+                Self::merge_closures(&mut merged_cls, ec);
+                self.record_expr_sources(e, merged_params, merged_cls);
             }
             ast::ExprKind::Tuple(xs) | ast::ExprKind::Array(xs) => {
                 for x in xs {
@@ -1748,10 +1975,29 @@ impl<'a> CallWalker<'a, '_> {
                     }
                 }
             }
-            ast::ExprKind::Merge { body: block, .. }
-            | ast::ExprKind::SyncBlock { block }
-            | ast::ExprKind::Block { block, .. }
-            | ast::ExprKind::MetaBlock(block) => self.walk_block(block),
+            ast::ExprKind::SyncBlock { block } | ast::ExprKind::Block { block, .. } => {
+                let (params, cls) = self.walk_scoped(|this| {
+                    for s in &block.statements {
+                        this.walk_stmt(s);
+                    }
+                    if let Some(ast::Stmt {
+                        kind: ast::StmtKind::Expression(tail),
+                        ..
+                    }) = block.statements.last()
+                    {
+                        (
+                            this.base_param_indices(tail),
+                            this.resolve_closure_nodes(tail),
+                        )
+                    } else {
+                        (Vec::new(), Vec::new())
+                    }
+                });
+                self.record_expr_sources(e, params, cls);
+            }
+            ast::ExprKind::Merge { body: block, .. } | ast::ExprKind::MetaBlock(block) => {
+                self.walk_block(block);
+            }
             ast::ExprKind::Return(opt) => {
                 if let Some(x) = opt {
                     self.walk_expr(x);
