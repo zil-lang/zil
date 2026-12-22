@@ -316,6 +316,12 @@ reject:\n\
                 let _ = writeln!(self.out, "  store ptr {s}, ptr {d_ptr}");
                 Ok(())
             }
+            IntrinsicOp::SerialExecNew => {
+                let s = self.fresh();
+                let _ = writeln!(self.out, "  {s} = call ptr @__zil_serial_exec_new()");
+                let _ = writeln!(self.out, "  store ptr {s}, ptr {d_ptr}");
+                Ok(())
+            }
             IntrinsicOp::AsyncIsCancelled => {
                 if self.is_stackless_frame {
                     let c = self.fresh();

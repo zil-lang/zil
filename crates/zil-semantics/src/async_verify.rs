@@ -33,7 +33,7 @@ impl PlaceTypes for BodyPlaceCx<'_> {
     }
 }
 
-fn resolve_closure_fn(
+pub(crate) fn resolve_closure_fn(
     module: &Module,
     body: &zil_ir::body::Body,
     place: &Place,
@@ -118,6 +118,14 @@ fn compute_stackless_suspend_summary_inner(
             }
             let mut found = false;
             for block in &func.body.blocks {
+                if block
+                    .instructions
+                    .iter()
+                    .any(|inst| matches!(inst.kind, InstructionKind::SerialEnter { .. }))
+                {
+                    found = true;
+                    break;
+                }
                 if let Terminator::Call { callee, .. } = &block.terminator {
                     match callee {
                         Callee::Intrinsic(op) if is_stackless_suspend_intrinsic(*op) => {
@@ -251,7 +259,8 @@ fn ty_contains_sync_only_inner(module: &Module, ty: TyId, seen: &mut Vec<TyId>) 
             | OpaqueTy::ScopeArena { .. }
             | OpaqueTy::PoolKey { .. }
             | OpaqueTy::AsyncTaskScope { .. }
-            | OpaqueTy::AsyncTaskGroup => false,
+            | OpaqueTy::AsyncTaskGroup
+            | OpaqueTy::SerialExec => false,
         },
         Some(TyKind::Tuple(elems)) => elems
             .iter()
@@ -450,7 +459,7 @@ fn switch_otherwise_has_sync_only(
     }
 }
 
-fn callee_stackless_suspends(
+pub(crate) fn callee_stackless_suspends(
     callee: &Callee,
     module: &Module,
     body: &zil_ir::body::Body,
@@ -605,18 +614,20 @@ pub fn verify_stackless_async_contracts(
         }
     }
 
-    // 2. Check balanced `SyncEnter`/`SyncExit` nesting and forbid suspension while `sync_depth > 0`.
+    // 2. Check balanced `SyncEnter`/`SyncExit` and `SerialEnter`/`SerialExit` nesting,
+    //    forbid suspension or `SerialEnter` while `sync_depth > 0`, and forbid nested `serial`.
     for (fi, func) in module.functions.iter().enumerate() {
         let fid = FnId::from_index(fi);
         let body = &func.body;
         if body.blocks.is_empty() {
             continue;
         }
-        let mut entry_depth: Vec<Option<u32>> = vec![None; body.blocks.len()];
-        entry_depth[0] = Some(0);
+        type SyncSerialState = (u32, Option<(Local, Local)>);
+        let mut entry_state: Vec<Option<SyncSerialState>> = vec![None; body.blocks.len()];
+        entry_state[0] = Some((0, None));
         let mut worklist = vec![0usize];
         while let Some(bi) = worklist.pop() {
-            let mut depth = entry_depth[bi].unwrap_or(0);
+            let (mut depth, mut active_serial) = entry_state[bi].unwrap_or((0, None));
             let block = &body.blocks[bi];
             for inst in &block.instructions {
                 match &inst.kind {
@@ -630,6 +641,26 @@ pub fn verify_stackless_async_contracts(
                             .checked_sub(1)
                             .ok_or((fid, "unmatched SyncExit instruction"))?;
                     }
+                    InstructionKind::SerialEnter { exec, scope } => {
+                        if depth > 0 {
+                            return Err((fid, "cannot enter `serial` block inside a `sync` block"));
+                        }
+                        if active_serial.is_some() {
+                            return Err((
+                                fid,
+                                "nested `serial` blocks are not allowed (`spec/async.md §13.4`)",
+                            ));
+                        }
+                        active_serial = Some((*exec, *scope));
+                    }
+                    InstructionKind::SerialExit { exec } => match active_serial {
+                        Some((cur_exec, _)) if cur_exec == *exec => {
+                            active_serial = None;
+                        }
+                        _ => {
+                            return Err((fid, "unmatched SerialExit instruction"));
+                        }
+                    },
                     InstructionKind::Assign { .. }
                     | InstructionKind::Drop { .. }
                     | InstructionKind::Abandon { .. }
@@ -648,6 +679,9 @@ pub fn verify_stackless_async_contracts(
                 Terminator::Return { .. } => {
                     if depth != 0 {
                         return Err((fid, "unclosed sync block at function return"));
+                    }
+                    if active_serial.is_some() {
+                        return Err((fid, "unclosed `serial` block at function return"));
                     }
                 }
                 Terminator::Call { callee, .. } => {
@@ -675,15 +709,22 @@ pub fn verify_stackless_async_contracts(
                 if ti >= body.blocks.len() {
                     continue;
                 }
-                match entry_depth[ti] {
+                let next_st = (depth, active_serial);
+                match entry_state[ti] {
                     None => {
-                        entry_depth[ti] = Some(depth);
+                        entry_state[ti] = Some(next_st);
                         worklist.push(ti);
                     }
-                    Some(prev) if prev != depth => {
+                    Some(prev) if prev.0 != depth => {
                         return Err((
                             fid,
                             "inconsistent sync block nesting depth across control-flow join",
+                        ));
+                    }
+                    Some(prev) if prev.1 != active_serial => {
+                        return Err((
+                            fid,
+                            "inconsistent `serial` block state across control-flow join",
                         ));
                     }
                     Some(_) => {}
@@ -814,6 +855,8 @@ pub fn verify_stackless_async_contracts(
                     | InstructionKind::UnsafeExit
                     | InstructionKind::SyncEnter
                     | InstructionKind::SyncExit
+                    | InstructionKind::SerialEnter { .. }
+                    | InstructionKind::SerialExit { .. }
                     | InstructionKind::RegisterDefer { .. } => {}
                 }
             }
@@ -1207,6 +1250,8 @@ pub fn verify_stackless_async_contracts(
                     | InstructionKind::UnsafeExit
                     | InstructionKind::SyncEnter
                     | InstructionKind::SyncExit
+                    | InstructionKind::SerialEnter { .. }
+                    | InstructionKind::SerialExit { .. }
                     | InstructionKind::RegisterDefer { .. } => {}
                 }
             }
@@ -1307,6 +1352,13 @@ pub fn verify_stackless_async_contracts(
             }
         }
     }
+
+    // 5. Verify serial scope executor whole-domain borrow barrier and interprocedural nesting (`spec/async.md §13.3–§13.4`).
+    crate::serial_verify::verify_serial_scope_executors(
+        module,
+        &stackless_suspends,
+        &closure_to_fn,
+    )?;
 
     Ok(stackless_suspends)
 }

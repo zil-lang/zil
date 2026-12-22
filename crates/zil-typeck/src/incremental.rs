@@ -1495,6 +1495,7 @@ fn expr_has_comptime(e: &ast::Expr) -> bool {
         }
         ast::ExprKind::Merge { body: block, .. }
         | ast::ExprKind::SyncBlock { block }
+        | ast::ExprKind::SerialBlock { body: block, .. }
         | ast::ExprKind::Block { block, .. } => block_has_comptime(block),
         ast::ExprKind::Go { body, .. } => match body {
             ast::GoBody::Expr(ex) => expr_has_comptime(ex),
@@ -1840,7 +1841,8 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
                     | zil_ir::body::OpaqueTy::ScopeArena { .. }
                     | zil_ir::body::OpaqueTy::PoolKey { .. }
                     | zil_ir::body::OpaqueTy::AsyncTaskScope { .. }
-                    | zil_ir::body::OpaqueTy::AsyncTaskGroup => o.clone(),
+                    | zil_ir::body::OpaqueTy::AsyncTaskGroup
+                    | zil_ir::body::OpaqueTy::SerialExec => o.clone(),
                 };
                 TyKind::Opaque(remapped)
             }
@@ -2100,6 +2102,13 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
                     InstructionKind::UnsafeExit => InstructionKind::UnsafeExit,
                     InstructionKind::SyncEnter => InstructionKind::SyncEnter,
                     InstructionKind::SyncExit => InstructionKind::SyncExit,
+                    InstructionKind::SerialEnter { exec, scope } => InstructionKind::SerialEnter {
+                        exec: *exec,
+                        scope: *scope,
+                    },
+                    InstructionKind::SerialExit { exec } => {
+                        InstructionKind::SerialExit { exec: *exec }
+                    }
                     InstructionKind::RegisterDefer { scope, closure } => {
                         InstructionKind::RegisterDefer {
                             scope: *scope,

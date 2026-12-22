@@ -128,6 +128,8 @@ pub struct FnCx<'c, 'a, 'e> {
     loop_stack: Vec<Option<String>>,
     defer_depth: u32,
     in_unsafe: u32,
+    in_sync_depth: u32,
+    in_serial_depth: u32,
     meta_yield_stack: Vec<MetaYieldState>,
     /// Stack of active default scopes (`§6.2`): function scope, loop iterations, closures, `struct @S` literals.
     scope_frames: Vec<ScopeFrame>,
@@ -186,6 +188,8 @@ pub fn infer_fn<'a>(
         loop_stack: Vec::new(),
         defer_depth: 0,
         in_unsafe: 0,
+        in_sync_depth: 0,
+        in_serial_depth: 0,
         meta_yield_stack: Vec::new(),
         scope_frames: Vec::new(),
         named_block_scopes: Vec::new(),

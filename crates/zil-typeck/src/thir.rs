@@ -252,6 +252,11 @@ pub enum ExprKind {
     UnsafeBlock(Box<Expr>),
     /// `sync { ... }` non-suspending block emitted with balanced `SyncEnter`/`SyncExit` instructions (`zil_async.md §3.2`).
     SyncBlock(Box<Expr>),
+    /// `serial @w { ... }` lexical serial scope executor block (`spec/async.md §13`).
+    SerialBlock {
+        target: ScopeTarget,
+        body: Box<Expr>,
+    },
     /// Create a fresh `AsyncTaskScope` local for a lexical task scope (`zil_async.md §4.1`).
     TaskScopeNew,
     /// `go f(a)` / `go { ... }` / `go@s ...`: spawn a structured child task into `scope` (`zil_async.md §4.1`).
@@ -455,6 +460,7 @@ pub fn is_place(kind: &ExprKind) -> bool {
         | ExprKind::PtrAdd { .. }
         | ExprKind::UnsafeBlock(_)
         | ExprKind::SyncBlock(_)
+        | ExprKind::SerialBlock { .. }
         | ExprKind::TaskScopeNew
         | ExprKind::Go { .. }
         | ExprKind::TaskWait(_)

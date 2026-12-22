@@ -576,6 +576,42 @@ impl<'a> FnEmitter<'a> {
             | InstructionKind::SyncEnter
             | InstructionKind::SyncExit
             | InstructionKind::RegisterDefer { .. } => Ok(()),
+            InstructionKind::SerialEnter { exec, .. } => {
+                let exec_ptr = format!("%l{}", exec.index());
+                let exec_val = self.fresh();
+                let prev_val = self.fresh();
+                let _ = writeln!(self.out, "  {exec_val} = load ptr, ptr {exec_ptr}");
+                let _ = writeln!(
+                    self.out,
+                    "  {prev_val} = call ptr @__zil_serial_exec_enter(ptr {exec_val})"
+                );
+                if self.has_serial_exec {
+                    let _ = writeln!(self.out, "  store ptr {exec_val}, ptr %__se_ptr");
+                    let _ = writeln!(self.out, "  store ptr {prev_val}, ptr %__prev_se_ptr");
+                }
+                Ok(())
+            }
+            InstructionKind::SerialExit { exec } => {
+                let exec_ptr = format!("%l{}", exec.index());
+                let exec_val = self.fresh();
+                let _ = writeln!(self.out, "  {exec_val} = load ptr, ptr {exec_ptr}");
+                if self.has_serial_exec {
+                    let prev_val = self.fresh();
+                    let _ = writeln!(self.out, "  {prev_val} = load ptr, ptr %__prev_se_ptr");
+                    let _ = writeln!(self.out, "  store ptr null, ptr %__se_ptr");
+                    let _ = writeln!(self.out, "  store ptr null, ptr %__prev_se_ptr");
+                    let _ = writeln!(
+                        self.out,
+                        "  call void @__zil_serial_exec_exit(ptr {exec_val}, ptr {prev_val})"
+                    );
+                } else {
+                    let _ = writeln!(
+                        self.out,
+                        "  call void @__zil_serial_exec_exit(ptr {exec_val}, ptr null)"
+                    );
+                }
+                Ok(())
+            }
         }
     }
 
@@ -1006,6 +1042,15 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(
                     self.out,
                     "  call void @__zil_async_scope_drop(ptr {handle})"
+                );
+                Ok(())
+            }
+            TyKind::Opaque(OpaqueTy::SerialExec) => {
+                let handle = self.fresh();
+                let _ = writeln!(self.out, "  {handle} = load ptr, ptr {ptr}");
+                let _ = writeln!(
+                    self.out,
+                    "  call void @__zil_serial_exec_destroy(ptr {handle})"
                 );
                 Ok(())
             }

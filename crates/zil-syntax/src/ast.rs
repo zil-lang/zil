@@ -832,6 +832,11 @@ pub enum ExprKind {
     SyncBlock {
         block: Block,
     },
+    /// `SerialBlock{scope, body}` (`serial @w { ... }`, `spec/async.md §2, §13`).
+    SerialBlock {
+        scope: ScopeRef,
+        body: Block,
+    },
     /// Labeled or value block expression (`name: { ... }`).
     Block {
         label: Option<String>,

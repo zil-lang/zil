@@ -40,7 +40,7 @@ pub fn check_fidelity_with_modules(
 ) -> Result<(), FidelityError> {
     let ast_only: Vec<&ast::Module> = sources.iter().map(|(_, m)| *m).collect();
     let ast_fields = collect_ast_field_indices(&ast_only);
-    let ast_selects = collect_ast_field_selects(&ast_only);
+    let (ast_selects, ast_serial_spans) = collect_ast_field_selects(&ast_only);
     let ast_impl_methods = collect_ast_impl_methods(sources);
     let ast_impl_blocks = collect_ast_impl_blocks(sources);
     let ast_trait_defaults = collect_ast_trait_default_methods(sources);
@@ -460,35 +460,68 @@ pub fn check_fidelity_with_modules(
 
         // Completeness: every Drop and Intrinsic call in the IR must be accounted
         // for in SourceMap::ResourceOp so producers cannot silently omit them.
+        // Also verify that every IR serial scope executor op (`SerialEnter`,
+        // `SerialExit`, `IntrinsicOp::SerialExecNew`) falls within a genuine
+        // AST `serial @scope { ... }` expression span.
+        let span_in_ast_serial = |loc: OpLocation| -> bool {
+            let Some(sp) = span_by_loc.get(&loc) else {
+                return false;
+            };
+            let Some(ranges) = ast_serial_spans.get(&sp.file) else {
+                return false;
+            };
+            let (Ok(s), Ok(e)) = (u32::try_from(sp.start), u32::try_from(sp.end)) else {
+                return false;
+            };
+            ranges
+                .iter()
+                .any(|&(sb_start, sb_end)| s >= sb_start && e <= sb_end)
+        };
         for (bi, block) in body.blocks.iter().enumerate() {
             let block_id = BlockId::from_index(bi);
             for (ii, inst) in block.instructions.iter().enumerate() {
+                let loc = OpLocation {
+                    block: block_id,
+                    instruction: Some(ii as u32),
+                };
                 if matches!(
                     inst.kind,
                     InstructionKind::Drop { .. } | InstructionKind::Abandon { .. }
-                ) {
-                    let loc = OpLocation {
-                        block: block_id,
-                        instruction: Some(ii as u32),
-                    };
-                    if !claimed_resource_ops.contains(&loc) {
-                        return Err(fail("missing ResourceOp relation for IR Drop instruction"));
-                    }
+                ) && !claimed_resource_ops.contains(&loc)
+                {
+                    return Err(fail("missing ResourceOp relation for IR Drop instruction"));
+                }
+                if !sources.is_empty()
+                    && matches!(
+                        inst.kind,
+                        InstructionKind::SerialEnter { .. } | InstructionKind::SerialExit { .. }
+                    )
+                    && !span_in_ast_serial(loc)
+                {
+                    return Err(fail(
+                        "IR SerialEnter/SerialExit does not correspond to any AST `serial @scope { ... }` block",
+                    ));
                 }
             }
-            if matches!(
-                block.terminator,
-                Terminator::Call {
-                    callee: Callee::Intrinsic(_),
-                    ..
-                }
-            ) {
+            if let Terminator::Call {
+                callee: Callee::Intrinsic(op),
+                ..
+            } = block.terminator
+            {
                 let loc = OpLocation {
                     block: block_id,
                     instruction: None,
                 };
                 if !claimed_resource_ops.contains(&loc) {
                     return Err(fail("missing ResourceOp relation for IR Intrinsic call"));
+                }
+                if !sources.is_empty()
+                    && op == zil_ir::body::IntrinsicOp::SerialExecNew
+                    && !span_in_ast_serial(loc)
+                {
+                    return Err(fail(
+                        "IR SerialExecNew does not correspond to any AST `serial @scope { ... }` block",
+                    ));
                 }
             }
         }
@@ -853,6 +886,7 @@ fn ast_array_len_matches(
         | ast::ExprKind::Go { .. }
         | ast::ExprKind::Select { .. }
         | ast::ExprKind::SyncBlock { .. }
+        | ast::ExprKind::SerialBlock { .. }
         | ast::ExprKind::Block { .. }
         | ast::ExprKind::Return(_)
         | ast::ExprKind::Break(_)
@@ -1782,22 +1816,38 @@ fn collect_ast_fn_scope_contracts(
 /// Collects `(span.start, span.end, field_name)` per file for every
 /// `base.field` / `.field` expression in the original parsed AST.
 type FileFieldSelects<'a> = HashMap<zil_base::FileId, Vec<(u32, u32, &'a str)>>;
+type FileSerialSpans = HashMap<zil_base::FileId, Vec<(u32, u32)>>;
 
-fn collect_ast_field_selects<'a>(sources: &[&'a ast::Module]) -> FileFieldSelects<'a> {
-    let mut map = HashMap::new();
+struct AstExprCollect<'a> {
+    selects: FileFieldSelects<'a>,
+    serial_spans: FileSerialSpans,
+}
+
+fn collect_ast_field_selects<'a>(
+    sources: &[&'a ast::Module],
+) -> (FileFieldSelects<'a>, FileSerialSpans) {
+    let mut map = AstExprCollect {
+        selects: HashMap::new(),
+        serial_spans: HashMap::new(),
+    };
     for m in sources {
         for item in &m.items {
             collect_item_selects(item, &mut map);
         }
     }
-    map
+    (map.selects, map.serial_spans)
 }
 
-fn collect_item_selects<'a>(item: &'a ast::Item, map: &mut FileFieldSelects<'a>) {
+fn collect_item_selects<'a>(item: &'a ast::Item, map: &mut AstExprCollect<'a>) {
     match &item.kind {
         ast::ItemKind::Function(f) => collect_fn_selects(f, map),
         ast::ItemKind::Impl(imp) => {
             for member in &imp.members {
+                collect_item_selects(member, map);
+            }
+        }
+        ast::ItemKind::Trait(tr) => {
+            for member in &tr.members {
                 collect_item_selects(member, map);
             }
         }
@@ -1809,14 +1859,13 @@ fn collect_item_selects<'a>(item: &'a ast::Item, map: &mut FileFieldSelects<'a>)
         ast::ItemKind::Aggregate(_)
         | ast::ItemKind::Enum(_)
         | ast::ItemKind::Extern { .. }
-        | ast::ItemKind::Trait(_)
         | ast::ItemKind::TypeAlias(_)
         | ast::ItemKind::Import(_)
         | ast::ItemKind::Meta(_) => {}
     }
 }
 
-fn collect_fn_selects<'a>(f: &'a ast::Function, map: &mut FileFieldSelects<'a>) {
+fn collect_fn_selects<'a>(f: &'a ast::Function, map: &mut AstExprCollect<'a>) {
     match &f.body {
         ast::FunctionBody::Block(b) => collect_block_selects(b, map),
         ast::FunctionBody::Expression(e) => collect_expr_selects(e, map),
@@ -1825,7 +1874,7 @@ fn collect_fn_selects<'a>(f: &'a ast::Function, map: &mut FileFieldSelects<'a>) 
 }
 
 #[allow(clippy::wildcard_enum_match_arm)]
-fn collect_block_selects<'a>(b: &'a ast::Block, map: &mut FileFieldSelects<'a>) {
+fn collect_block_selects<'a>(b: &'a ast::Block, map: &mut AstExprCollect<'a>) {
     for stmt in &b.statements {
         match &stmt.kind {
             ast::StmtKind::Binding { pattern, value, .. } => {
@@ -1843,30 +1892,7 @@ fn collect_block_selects<'a>(b: &'a ast::Block, map: &mut FileFieldSelects<'a>) 
             }
             ast::StmtKind::Expression(e) => collect_expr_selects(e, map),
             ast::StmtKind::Return(Some(e)) => collect_expr_selects(e, map),
-            ast::StmtKind::If {
-                condition,
-                then_body,
-                else_body,
-            } => {
-                collect_cond_selects(condition, map);
-                collect_block_selects(then_body, map);
-                if let Some(eb) = else_body {
-                    match eb {
-                        ast::ElseBranch::Block(b) => collect_block_selects(b, map),
-                        ast::ElseBranch::If(s) => {
-                            if let ast::StmtKind::If {
-                                condition,
-                                then_body,
-                                ..
-                            } = &s.kind
-                            {
-                                collect_cond_selects(condition, map);
-                                collect_block_selects(then_body, map);
-                            }
-                        }
-                    }
-                }
-            }
+            ast::StmtKind::If { .. } => collect_if_stmt_selects(stmt, map),
             ast::StmtKind::While {
                 condition, body, ..
             } => {
@@ -1893,7 +1919,25 @@ fn collect_block_selects<'a>(b: &'a ast::Block, map: &mut FileFieldSelects<'a>) 
     }
 }
 
-fn collect_arrow_selects<'a>(body: &'a ast::ArrowBody, map: &mut FileFieldSelects<'a>) {
+fn collect_if_stmt_selects<'a>(stmt: &'a ast::Stmt, map: &mut AstExprCollect<'a>) {
+    if let ast::StmtKind::If {
+        condition,
+        then_body,
+        else_body,
+    } = &stmt.kind
+    {
+        collect_cond_selects(condition, map);
+        collect_block_selects(then_body, map);
+        if let Some(eb) = else_body {
+            match eb {
+                ast::ElseBranch::Block(b) => collect_block_selects(b, map),
+                ast::ElseBranch::If(s) => collect_if_stmt_selects(s, map),
+            }
+        }
+    }
+}
+
+fn collect_arrow_selects<'a>(body: &'a ast::ArrowBody, map: &mut AstExprCollect<'a>) {
     match body {
         ast::ArrowBody::Expression(e) => collect_expr_selects(e, map),
         ast::ArrowBody::Block(b) => collect_block_selects(b, map),
@@ -1904,7 +1948,7 @@ fn collect_arrow_selects<'a>(body: &'a ast::ArrowBody, map: &mut FileFieldSelect
     }
 }
 
-fn collect_pattern_selects<'a>(p: &'a ast::Pattern, map: &mut FileFieldSelects<'a>) {
+fn collect_pattern_selects<'a>(p: &'a ast::Pattern, map: &mut AstExprCollect<'a>) {
     match &p.kind {
         ast::PatternKind::Name(_) | ast::PatternKind::Wildcard | ast::PatternKind::Literal(_) => {}
         ast::PatternKind::BindRef { pattern, .. }
@@ -1923,7 +1967,8 @@ fn collect_pattern_selects<'a>(p: &'a ast::Pattern, map: &mut FileFieldSelects<'
                 if let (Ok(start), Ok(end)) =
                     (u32::try_from(f.span.start), u32::try_from(f.span.end))
                 {
-                    map.entry(f.span.file)
+                    map.selects
+                        .entry(f.span.file)
                         .or_default()
                         .push((start, end, f.name.as_str()));
                 }
@@ -1933,7 +1978,7 @@ fn collect_pattern_selects<'a>(p: &'a ast::Pattern, map: &mut FileFieldSelects<'
     }
 }
 
-fn collect_cond_selects<'a>(c: &'a ast::Condition, map: &mut FileFieldSelects<'a>) {
+fn collect_cond_selects<'a>(c: &'a ast::Condition, map: &mut AstExprCollect<'a>) {
     match c {
         ast::Condition::Expression(e) => collect_expr_selects(e, map),
         ast::Condition::Let { pattern, value } => {
@@ -1944,14 +1989,15 @@ fn collect_cond_selects<'a>(c: &'a ast::Condition, map: &mut FileFieldSelects<'a
 }
 
 #[allow(clippy::wildcard_enum_match_arm)]
-fn collect_expr_selects<'a>(e: &'a ast::Expr, map: &mut FileFieldSelects<'a>) {
+fn collect_expr_selects<'a>(e: &'a ast::Expr, map: &mut AstExprCollect<'a>) {
     match &e.kind {
         ast::ExprKind::Member { object, member } => {
             if let ast::MemberName::Name(name) = member
                 && let (Ok(start), Ok(end)) =
                     (u32::try_from(e.span.start), u32::try_from(e.span.end))
             {
-                map.entry(e.span.file)
+                map.selects
+                    .entry(e.span.file)
                     .or_default()
                     .push((start, end, name.as_str()));
             }
@@ -1959,7 +2005,8 @@ fn collect_expr_selects<'a>(e: &'a ast::Expr, map: &mut FileFieldSelects<'a>) {
         }
         ast::ExprKind::ReceiverMember(name) => {
             if let (Ok(start), Ok(end)) = (u32::try_from(e.span.start), u32::try_from(e.span.end)) {
-                map.entry(e.span.file)
+                map.selects
+                    .entry(e.span.file)
                     .or_default()
                     .push((start, end, name.as_str()));
             }
@@ -2012,9 +2059,11 @@ fn collect_expr_selects<'a>(e: &'a ast::Expr, map: &mut FileFieldSelects<'a>) {
                             && let (Ok(start), Ok(end)) =
                                 (u32::try_from(span.start), u32::try_from(span.end))
                         {
-                            map.entry(span.file)
-                                .or_default()
-                                .push((start, end, name.as_str()));
+                            map.selects.entry(span.file).or_default().push((
+                                start,
+                                end,
+                                name.as_str(),
+                            ));
                         }
                     }
                     ast::ChainStep::Index { index, .. } => collect_expr_selects(index, map),
@@ -2060,6 +2109,15 @@ fn collect_expr_selects<'a>(e: &'a ast::Expr, map: &mut FileFieldSelects<'a>) {
             collect_expr_selects(else_value, map);
         }
         ast::ExprKind::Closure { body, .. } => collect_arrow_selects(body, map),
+        ast::ExprKind::SerialBlock { body, .. } => {
+            if let (Ok(start), Ok(end)) = (u32::try_from(e.span.start), u32::try_from(e.span.end)) {
+                map.serial_spans
+                    .entry(e.span.file)
+                    .or_default()
+                    .push((start, end));
+            }
+            collect_block_selects(body, map);
+        }
         ast::ExprKind::Merge { body, .. }
         | ast::ExprKind::SyncBlock { block: body }
         | ast::ExprKind::Block { block: body, .. } => collect_block_selects(body, map),

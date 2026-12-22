@@ -1605,7 +1605,10 @@ fn collect_go_scope_targets_expr(e: &ast::Expr, out: &mut Vec<String>) {
         }
         ast::ExprKind::Block { block, .. }
         | ast::ExprKind::Merge { body: block, .. }
-        | ast::ExprKind::SyncBlock { block } => collect_go_scope_targets_block(block, out),
+        | ast::ExprKind::SyncBlock { block }
+        | ast::ExprKind::SerialBlock { body: block, .. } => {
+            collect_go_scope_targets_block(block, out)
+        }
         ast::ExprKind::Select { arms } => {
             for arm in arms {
                 collect_go_scope_targets_expr(&arm.candidate, out);
@@ -1861,6 +1864,12 @@ pub(super) fn collect_place_targets_expr(e: &ast::Expr, out: &mut Vec<Option<Str
         ast::ExprKind::Block { block, .. }
         | ast::ExprKind::Merge { body: block, .. }
         | ast::ExprKind::SyncBlock { block } => collect_place_targets_block(block, out),
+        ast::ExprKind::SerialBlock { scope, body } => {
+            if let Some(name) = scope.as_single_name() {
+                out.push(Some(name.to_string()));
+            }
+            collect_place_targets_block(body, out);
+        }
         ast::ExprKind::Group(inner)
         | ast::ExprKind::Ascribed { value: inner, .. }
         | ast::ExprKind::Not { expr: inner }
@@ -2053,7 +2062,8 @@ pub(super) fn collect_calls_expr(e: &ast::Expr, out: &mut Vec<(String, Vec<Strin
         }
         ast::ExprKind::Block { block, .. }
         | ast::ExprKind::Merge { body: block, .. }
-        | ast::ExprKind::SyncBlock { block } => collect_calls_block(block, out),
+        | ast::ExprKind::SyncBlock { block }
+        | ast::ExprKind::SerialBlock { body: block, .. } => collect_calls_block(block, out),
         ast::ExprKind::Group(inner)
         | ast::ExprKind::Place { expr: inner, .. }
         | ast::ExprKind::Propagate { expr: inner }

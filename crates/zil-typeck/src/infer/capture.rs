@@ -123,6 +123,7 @@ pub(super) fn capture_place_field(expr: &Expr) -> Option<(u32, Option<u32>)> {
             | ExprKind::PtrAdd { .. }
             | ExprKind::UnsafeBlock(_)
             | ExprKind::SyncBlock(_)
+            | ExprKind::SerialBlock { .. }
             | ExprKind::TaskScopeNew
             | ExprKind::Go { .. }
             | ExprKind::TaskWait(_)
@@ -211,6 +212,7 @@ pub(super) fn direct_capture_assign_target(expr: &Expr) -> Option<(u32, Option<u
             | ExprKind::PtrAdd { .. }
             | ExprKind::UnsafeBlock(_)
             | ExprKind::SyncBlock(_)
+            | ExprKind::SerialBlock { .. }
             | ExprKind::TaskScopeNew
             | ExprKind::Go { .. }
             | ExprKind::TaskWait(_)
@@ -288,6 +290,7 @@ pub(super) fn direct_capture_assign_target(expr: &Expr) -> Option<(u32, Option<u
             | ExprKind::PtrAdd { .. }
             | ExprKind::UnsafeBlock(_)
             | ExprKind::SyncBlock(_)
+            | ExprKind::SerialBlock { .. }
             | ExprKind::TaskScopeNew
             | ExprKind::Go { .. }
             | ExprKind::TaskWait(_)
@@ -361,6 +364,7 @@ pub(super) fn direct_capture_assign_target(expr: &Expr) -> Option<(u32, Option<u
         | ExprKind::PtrAdd { .. }
         | ExprKind::UnsafeBlock(_)
         | ExprKind::SyncBlock(_)
+        | ExprKind::SerialBlock { .. }
         | ExprKind::TaskScopeNew
         | ExprKind::Go { .. }
         | ExprKind::TaskWait(_)
@@ -546,6 +550,7 @@ pub(super) fn analyze_capture_moves(
             | ExprKind::PtrAdd { .. }
             | ExprKind::UnsafeBlock(_)
             | ExprKind::SyncBlock(_)
+            | ExprKind::SerialBlock { .. }
             | ExprKind::TaskScopeNew
             | ExprKind::Go { .. }
             | ExprKind::TaskWait(_)
@@ -675,7 +680,10 @@ pub(super) fn analyze_capture_moves(
             | ExprKind::PtrCast { operand: inner }
             | ExprKind::UnsizeDyn { expr: inner, .. }
             | ExprKind::UnsafeBlock(inner)
-            | ExprKind::SyncBlock(inner) => walk_expr(ctx, inner, state, res, break_uninit),
+            | ExprKind::SyncBlock(inner)
+            | ExprKind::SerialBlock { body: inner, .. } => {
+                walk_expr(ctx, inner, state, res, break_uninit)
+            }
             ExprKind::Binary { lhs, rhs, .. }
             | ExprKind::PtrAdd {
                 ptr: lhs,
@@ -1112,6 +1120,7 @@ pub(super) fn scan_closure_usage(
             | ast::ExprKind::Go { .. }
             | ast::ExprKind::Select { .. }
             | ast::ExprKind::SyncBlock { .. }
+            | ast::ExprKind::SerialBlock { .. }
             | ast::ExprKind::Block { .. }
             | ast::ExprKind::Return(_)
             | ast::ExprKind::Break(_)
@@ -1182,6 +1191,7 @@ pub(super) fn scan_closure_usage(
             | ast::ExprKind::Go { .. }
             | ast::ExprKind::Select { .. }
             | ast::ExprKind::SyncBlock { .. }
+            | ast::ExprKind::SerialBlock { .. }
             | ast::ExprKind::Block { .. }
             | ast::ExprKind::Return(_)
             | ast::ExprKind::Break(_)
@@ -1231,6 +1241,7 @@ pub(super) fn scan_closure_usage(
                 | ast::ExprKind::Go { .. }
                 | ast::ExprKind::Select { .. }
                 | ast::ExprKind::SyncBlock { .. }
+                | ast::ExprKind::SerialBlock { .. }
                 | ast::ExprKind::Block { .. }
                 | ast::ExprKind::Return(_)
                 | ast::ExprKind::Break(_)
@@ -1343,6 +1354,7 @@ pub(super) fn scan_closure_usage(
             | ast::ExprKind::Go { .. }
             | ast::ExprKind::Select { .. }
             | ast::ExprKind::SyncBlock { .. }
+            | ast::ExprKind::SerialBlock { .. }
             | ast::ExprKind::Block { .. }
             | ast::ExprKind::Return(_)
             | ast::ExprKind::Break(_)
@@ -1521,6 +1533,7 @@ pub(super) fn scan_closure_usage(
                             | ast::ExprKind::Go { .. }
                             | ast::ExprKind::Select { .. }
                             | ast::ExprKind::SyncBlock { .. }
+                            | ast::ExprKind::SerialBlock { .. }
                             | ast::ExprKind::Block { .. }
                             | ast::ExprKind::Return(_)
                             | ast::ExprKind::Break(_)
@@ -1610,6 +1623,7 @@ pub(super) fn scan_closure_usage(
             }
             ast::ExprKind::Merge { body: block, .. }
             | ast::ExprKind::SyncBlock { block }
+            | ast::ExprKind::SerialBlock { body: block, .. }
             | ast::ExprKind::Block { block, .. } => {
                 scan_block(block, force_move, bound, out);
             }

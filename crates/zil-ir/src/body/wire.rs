@@ -32,7 +32,7 @@ const MODULE_MAGIC: &[u8; 4] = b"ZIRB";
 const CERT_MAGIC: &[u8; 4] = b"ZIRC";
 const SEM_MAGIC: &[u8; 4] = b"ZSEM";
 const FN_CERT_MAGIC: &[u8; 4] = b"ZIFC";
-pub const WIRE_VERSION: u32 = 6;
+pub const WIRE_VERSION: u32 = 7;
 const MAX_INPUT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SEQ_LEN: usize = 65_536;
 const MAX_STRING_BYTES: usize = 1024 * 1024;
@@ -460,6 +460,7 @@ fn encode_opaque(w: &mut Writer, o: &OpaqueTy) {
             w.u8(21);
             w.u32(element.0);
         }
+        OpaqueTy::SerialExec => w.u8(22),
     }
 }
 fn decode_opaque(r: &mut Reader<'_>) -> Result<OpaqueTy, WireError> {
@@ -511,6 +512,7 @@ fn decode_opaque(r: &mut Reader<'_>) -> Result<OpaqueTy, WireError> {
         21 => Ok(OpaqueTy::VecIntoIter {
             element: TyId(r.u32()?),
         }),
+        22 => Ok(OpaqueTy::SerialExec),
         t => Err(WireError::InvalidTag("OpaqueTy", t)),
     }
 }
@@ -1301,6 +1303,15 @@ fn encode_inst(w: &mut Writer, i: &Instruction) {
         }
         InstructionKind::SyncEnter => w.u8(12),
         InstructionKind::SyncExit => w.u8(13),
+        InstructionKind::SerialEnter { exec, scope } => {
+            w.u8(14);
+            w.u32(exec.0);
+            w.u32(scope.0);
+        }
+        InstructionKind::SerialExit { exec } => {
+            w.u8(15);
+            w.u32(exec.0);
+        }
     }
     encode_span(w, i.span);
 }
@@ -1348,6 +1359,13 @@ fn decode_inst(r: &mut Reader<'_>) -> Result<Instruction, WireError> {
         },
         12 => InstructionKind::SyncEnter,
         13 => InstructionKind::SyncExit,
+        14 => InstructionKind::SerialEnter {
+            exec: Local(r.u32()?),
+            scope: Local(r.u32()?),
+        },
+        15 => InstructionKind::SerialExit {
+            exec: Local(r.u32()?),
+        },
         t => return Err(WireError::InvalidTag("InstructionKind", t)),
     };
     let span = decode_span(r)?;
@@ -1475,6 +1493,7 @@ fn encode_intrinsic(w: &mut Writer, op: IntrinsicOp) {
         IntrinsicOp::VecIntoIter => w.u8(103),
         IntrinsicOp::VecIntoIterNext => w.u8(104),
         IntrinsicOp::VecIntoIterLen => w.u8(105),
+        IntrinsicOp::SerialExecNew => w.u8(106),
     }
 }
 fn encode_memory_order(w: &mut Writer, o: super::inst::MemoryOrder) {
@@ -1597,6 +1616,7 @@ fn decode_intrinsic(r: &mut Reader<'_>) -> Result<IntrinsicOp, WireError> {
         103 => Ok(IntrinsicOp::VecIntoIter),
         104 => Ok(IntrinsicOp::VecIntoIterNext),
         105 => Ok(IntrinsicOp::VecIntoIterLen),
+        106 => Ok(IntrinsicOp::SerialExecNew),
         t => Err(WireError::InvalidTag("IntrinsicOp", t)),
     }
 }

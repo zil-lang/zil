@@ -1283,6 +1283,7 @@ impl<'a> CallWalker<'a, '_> {
             | ast::ExprKind::Closure { .. }
             | ast::ExprKind::Merge { .. }
             | ast::ExprKind::SyncBlock { .. }
+            | ast::ExprKind::SerialBlock { .. }
             | ast::ExprKind::Block { .. }
             | ast::ExprKind::Return(_)
             | ast::ExprKind::Break(_)
@@ -1509,6 +1510,7 @@ impl<'a> CallWalker<'a, '_> {
             | ast::ExprKind::Record { .. }
             | ast::ExprKind::Merge { .. }
             | ast::ExprKind::SyncBlock { .. }
+            | ast::ExprKind::SerialBlock { .. }
             | ast::ExprKind::Block { .. }
             | ast::ExprKind::Return(_)
             | ast::ExprKind::Break(_)
@@ -1593,6 +1595,7 @@ impl<'a> CallWalker<'a, '_> {
             | ast::ExprKind::Record { .. }
             | ast::ExprKind::Merge { .. }
             | ast::ExprKind::SyncBlock { .. }
+            | ast::ExprKind::SerialBlock { .. }
             | ast::ExprKind::Block { .. }
             | ast::ExprKind::Return(_)
             | ast::ExprKind::Break(_)
@@ -1710,6 +1713,7 @@ impl<'a> CallWalker<'a, '_> {
                     | ast::ExprKind::Record { .. }
                     | ast::ExprKind::Merge { .. }
                     | ast::ExprKind::SyncBlock { .. }
+                    | ast::ExprKind::SerialBlock { .. }
                     | ast::ExprKind::Block { .. }
                     | ast::ExprKind::Return(_)
                     | ast::ExprKind::Break(_)
@@ -1744,6 +1748,7 @@ impl<'a> CallWalker<'a, '_> {
             | ast::ExprKind::Record { ty: None, .. }
             | ast::ExprKind::Merge { .. }
             | ast::ExprKind::SyncBlock { .. }
+            | ast::ExprKind::SerialBlock { .. }
             | ast::ExprKind::Block { .. }
             | ast::ExprKind::Return(_)
             | ast::ExprKind::Break(_)
@@ -2008,6 +2013,7 @@ impl<'a> CallWalker<'a, '_> {
             | ast::ExprKind::Record { .. }
             | ast::ExprKind::Merge { .. }
             | ast::ExprKind::SyncBlock { .. }
+            | ast::ExprKind::SerialBlock { .. }
             | ast::ExprKind::Block { .. }
             | ast::ExprKind::Return(_)
             | ast::ExprKind::Break(_)
@@ -2090,6 +2096,7 @@ impl<'a> CallWalker<'a, '_> {
             | ast::ExprKind::Record { .. }
             | ast::ExprKind::Merge { .. }
             | ast::ExprKind::SyncBlock { .. }
+            | ast::ExprKind::SerialBlock { .. }
             | ast::ExprKind::Block { .. }
             | ast::ExprKind::Return(_)
             | ast::ExprKind::Break(_)
@@ -2668,6 +2675,10 @@ impl<'a> CallWalker<'a, '_> {
                 self.record_expr_sources(e, params, cls, dyn_shape);
             }
             ast::ExprKind::Merge { body: block, .. } | ast::ExprKind::MetaBlock(block) => {
+                self.walk_block(block);
+            }
+            ast::ExprKind::SerialBlock { body: block, .. } => {
+                self.info.direct_suspend = true;
                 self.walk_block(block);
             }
             ast::ExprKind::Return(opt) => {

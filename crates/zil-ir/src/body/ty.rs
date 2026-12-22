@@ -164,6 +164,8 @@ pub enum OpaqueTy {
         region: Region,
         result: TyId,
     },
+    /// Lexical serial scope executor handle (`serial @w { ... }`, `spec/async.md §13`).
+    SerialExec,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -764,7 +766,8 @@ impl TyTable {
                 | OpaqueTy::AsyncTaskScope { .. }
                 | OpaqueTy::AsyncTask { .. }
                 | OpaqueTy::AsyncTaskGroup
-                | OpaqueTy::AsyncTaskReservation { .. } => ValueClass::Affine,
+                | OpaqueTy::AsyncTaskReservation { .. }
+                | OpaqueTy::SerialExec => ValueClass::Affine,
                 OpaqueTy::Cell { inner } => self.class_depth(*inner, env, depth + 1),
                 OpaqueTy::CVoid => ValueClass::NotValue,
             },
@@ -855,7 +858,8 @@ impl TyTable {
                 | OpaqueTy::AsyncTaskScope { .. }
                 | OpaqueTy::AsyncTask { .. }
                 | OpaqueTy::AsyncTaskGroup
-                | OpaqueTy::AsyncTaskReservation { .. },
+                | OpaqueTy::AsyncTaskReservation { .. }
+                | OpaqueTy::SerialExec,
             ) => true,
             TyKind::Param(_) | TyKind::Opaque(_) => self.class(ty, env) != ValueClass::Copy,
         };
@@ -933,7 +937,8 @@ impl TyTable {
                 | OpaqueTy::AsyncTaskScope { .. }
                 | OpaqueTy::AsyncTask { .. }
                 | OpaqueTy::AsyncTaskGroup
-                | OpaqueTy::AsyncTaskReservation { .. } => false,
+                | OpaqueTy::AsyncTaskReservation { .. }
+                | OpaqueTy::SerialExec => false,
             },
         };
         visiting.pop();
@@ -1010,6 +1015,7 @@ impl TyTable {
                 OpaqueTy::MutexGuard { .. }
                 | OpaqueTy::AsyncTaskScope { .. }
                 | OpaqueTy::AsyncTaskReservation { .. }
+                | OpaqueTy::SerialExec
                 | OpaqueTy::ForeignHandle => false,
                 OpaqueTy::CWideString
                 | OpaqueTy::CVoid
@@ -1082,6 +1088,7 @@ impl TyTable {
                 | OpaqueTy::AsyncTaskScope { .. }
                 | OpaqueTy::AsyncTask { .. }
                 | OpaqueTy::AsyncTaskReservation { .. }
+                | OpaqueTy::SerialExec
                 | OpaqueTy::ForeignHandle => false,
                 OpaqueTy::Pool { element }
                 | OpaqueTy::Vec { element }
@@ -1768,7 +1775,8 @@ impl TyTable {
             (
                 TyKind::Opaque(OpaqueTy::AsyncTaskGroup),
                 TyKind::Opaque(OpaqueTy::AsyncTaskGroup),
-            ) => true,
+            )
+            | (TyKind::Opaque(OpaqueTy::SerialExec), TyKind::Opaque(OpaqueTy::SerialExec)) => true,
             (
                 TyKind::Opaque(OpaqueTy::AsyncTaskReservation { result: ra, .. }),
                 TyKind::Opaque(OpaqueTy::AsyncTaskReservation { result: rb, .. }),
@@ -2044,6 +2052,7 @@ pub fn map_kind(
                 result: ty(result),
             },
             OpaqueTy::AsyncTaskGroup => OpaqueTy::AsyncTaskGroup,
+            OpaqueTy::SerialExec => OpaqueTy::SerialExec,
             OpaqueTy::AsyncTaskReservation { region: r, result } => {
                 OpaqueTy::AsyncTaskReservation {
                     region: region(r),
@@ -2078,7 +2087,8 @@ fn opaque_contents(o: &OpaqueTy) -> Option<Vec<TyId>> {
         | OpaqueTy::ScopeArena { .. }
         | OpaqueTy::PoolKey { .. }
         | OpaqueTy::AsyncTaskScope { .. }
-        | OpaqueTy::AsyncTaskGroup => Some(Vec::new()),
+        | OpaqueTy::AsyncTaskGroup
+        | OpaqueTy::SerialExec => Some(Vec::new()),
         OpaqueTy::Pool { element }
         | OpaqueTy::Vec { element }
         | OpaqueTy::VecIntoIter { element } => Some(vec![*element]),

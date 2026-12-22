@@ -351,7 +351,8 @@ fn ty_size_align(
             | OpaqueTy::AsyncTaskScope { .. }
             | OpaqueTy::AsyncTask { .. }
             | OpaqueTy::AsyncTaskGroup
-            | OpaqueTy::AsyncTaskReservation { .. } => Ok((8, 8)),
+            | OpaqueTy::AsyncTaskReservation { .. }
+            | OpaqueTy::SerialExec => Ok((8, 8)),
         },
         Some(TyKind::Slice(_) | TyKind::Dyn { .. } | TyKind::BoxDyn { .. }) => Ok((16, 8)),
         Some(TyKind::Array { element, length }) => {
@@ -570,7 +571,9 @@ fn compute_reachable(
                     | InstructionKind::UnsafeEnter
                     | InstructionKind::UnsafeExit
                     | InstructionKind::SyncEnter
-                    | InstructionKind::SyncExit => {}
+                    | InstructionKind::SyncExit
+                    | InstructionKind::SerialEnter { .. }
+                    | InstructionKind::SerialExit { .. } => {}
                 }
             }
             if let Terminator::Call { callee, args, .. } = &block.terminator {
@@ -735,6 +738,8 @@ fn compute_local_infallible_spawn_peak(body: &zil_ir::body::Body) -> Option<u32>
                 | InstructionKind::UnsafeExit
                 | InstructionKind::SyncEnter
                 | InstructionKind::SyncExit
+                | InstructionKind::SerialEnter { .. }
+                | InstructionKind::SerialExit { .. }
                 | InstructionKind::RegisterDefer { .. } => {}
             }
         }
@@ -834,6 +839,7 @@ fn compute_local_infallible_spawn_peak(body: &zil_ir::body::Body) -> Option<u32>
                 | IntrinsicOp::TaskScopeNew
                 | IntrinsicOp::SelectRace
                 | IntrinsicOp::TryJoin
+                | IntrinsicOp::SerialExecNew
                 | IntrinsicOp::AsyncIsCancelled
                 | IntrinsicOp::TaskIsReady
                 | IntrinsicOp::AsyncBlocking
@@ -931,7 +937,8 @@ fn ty_contains_task_group_or_reservation(tys: &zil_ir::body::TyTable, ty: TyId) 
                 | OpaqueTy::SyncCell(_)
                 | OpaqueTy::ScopeArena { .. }
                 | OpaqueTy::PoolKey { .. }
-                | OpaqueTy::AsyncTaskScope { .. },
+                | OpaqueTy::AsyncTaskScope { .. }
+                | OpaqueTy::SerialExec,
             )) => false,
             Some(
                 TyKind::Ref { pointee: t, .. }
@@ -1189,6 +1196,8 @@ fn compute_local_group_parent_peak(module: &Module, body: &zil_ir::body::Body) -
                 | InstructionKind::UnsafeExit
                 | InstructionKind::SyncEnter
                 | InstructionKind::SyncExit
+                | InstructionKind::SerialEnter { .. }
+                | InstructionKind::SerialExit { .. }
                 | InstructionKind::RegisterDefer { .. } => {}
             }
         }
@@ -1303,6 +1312,7 @@ fn compute_local_group_parent_peak(module: &Module, body: &zil_ir::body::Body) -
                 | IntrinsicOp::GoSpawn
                 | IntrinsicOp::SelectRace
                 | IntrinsicOp::TryJoin
+                | IntrinsicOp::SerialExecNew
                 | IntrinsicOp::AsyncIsCancelled
                 | IntrinsicOp::TaskIsReady
                 | IntrinsicOp::AsyncBlocking
@@ -1492,6 +1502,8 @@ fn resolve_const_i64_inner(body: &zil_ir::body::Body, op: &Operand, depth: u8) -
                         | InstructionKind::UnsafeExit
                         | InstructionKind::SyncEnter
                         | InstructionKind::SyncExit
+                        | InstructionKind::SerialEnter { .. }
+                        | InstructionKind::SerialExit { .. }
                         | InstructionKind::RegisterDefer { .. } => {}
                     }
                 }

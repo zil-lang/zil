@@ -116,6 +116,7 @@ pub fn prepare_verified_body_units_with_no_heap<'a>(
     header.push_str(
         "%__zil_async_scope = type { ptr, i32, i32, ptr, ptr, ptr, i64, ptr, ptr, i32, i32 }\n",
     );
+    header.push_str("%__zil_serial_exec = type { [8 x i64], ptr, ptr, i32, i32, ptr, i32 }\n");
     if reach.uses_bounded_async {
         header.push_str("%__zil_async_group = type { i64, i64, i64, i64, i64 }\n");
         header.push_str("%__zil_async_task = type { i32, i32, i32, i32, i32, i32, i32, i64, ptr, ptr, ptr, ptr, ptr, ptr, ptr, %__zil_waker, ptr, i32 }\n");

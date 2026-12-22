@@ -807,6 +807,13 @@ run_waker:\n\
   %hd = phi ptr [ %pi_w, %periodic_inj ], [ %rn, %use_lifo ], [ %loc_w, %try_local ], [ %inj_w, %try_inj ], [ %rn_d, %use_deferred_rn ], [ %found_w, %search_won ], [ %found_w, %chk_notify_next ], [ %found_w, %notify_next ]{periodic_io_phi}\n\
   %wst_p = getelementptr inbounds %__zil_waker, ptr %hd, i32 0, i32 0\n\
   %__wprev = atomicrmw xchg ptr %wst_p, i32 1 seq_cst, align 4\n\
+  %wkp = getelementptr inbounds %__zil_waker, ptr %hd, i32 0, i32 1\n\
+  %wkind = load i32, ptr %wkp\n\
+  %is_serial = icmp eq i32 %wkind, 3\n\
+  %wop = getelementptr inbounds %__zil_waker, ptr %hd, i32 0, i32 3\n\
+  %wowner = load ptr, ptr %wop\n\
+  %se_for_tls = select i1 %is_serial, ptr %wowner, ptr null\n\
+  %prev_se = call ptr @__zil_serial_exec_set_tls(ptr %se_for_tls)\n\
   %tp = getelementptr inbounds %__zil_waker, ptr %hd, i32 0, i32 2\n\
   %task = load ptr, ptr %tp\n\
   %cf_p = getelementptr inbounds %__zil_async_task, ptr %task, i32 0, i32 1\n\
@@ -822,14 +829,29 @@ run_waker:\n\
   %is_pend = icmp eq i32 %pst, 1\n\
   br i1 %is_pend, label %after_pend, label %after_done\n\
 after_pend:\n\
+  %__r1 = call ptr @__zil_serial_exec_set_tls(ptr %prev_se)\n\
   %pcas = cmpxchg ptr %wst_p, i32 1, i32 0 acq_rel acquire\n\
   %parked = extractvalue {{ i32, i1 }} %pcas, 1\n\
-  br i1 %parked, label %next_work, label %requeue\n\
+  br i1 %parked, label %after_pend_parked, label %requeue\n\
+after_pend_parked:\n\
+  br i1 %is_serial, label %serial_park_rel, label %next_work\n\
+serial_park_rel:\n\
+  call void @__zil_serial_exec_release(ptr %wowner)\n\
+  br label %next_work\n\
 requeue:\n\
+  br i1 %is_serial, label %serial_requeue, label %pool_requeue\n\
+serial_requeue:\n\
+  call void @__zil_serial_exec_yield(ptr %wowner, ptr %hd)\n\
+  br label %next_work\n\
+pool_requeue:\n\
   call void @__zil_ws_push_local(i32 %wid, ptr %hd)\n\
   br label %next_work\n\
 after_done:\n\
   call void @__zil_async_task_finish(ptr %task, i32 %pst)\n\
+  %__r2 = call ptr @__zil_serial_exec_set_tls(ptr %prev_se)\n\
+  br i1 %is_serial, label %serial_done_rel, label %next_work\n\
+serial_done_rel:\n\
+  call void @__zil_serial_exec_release(ptr %wowner)\n\
   br label %next_work\n\
 }}\n"
     );

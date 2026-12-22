@@ -338,6 +338,7 @@ impl<'a> PreparedBodyUnits<'a> {
                         body: &empty_body,
                         is_windows: self.is_windows,
                         is_stackless_frame: false,
+                        has_serial_exec: false,
                         stackless_suspends: &self.stackless_suspends,
                         closure_to_fn: &self.closure_fn_by_def,
                         inline_frames: &inline_frames,
@@ -851,6 +852,7 @@ struct FnEmitter<'a> {
     body: &'a Body,
     is_windows: bool,
     is_stackless_frame: bool,
+    has_serial_exec: bool,
     stackless_suspends: &'a [bool],
     closure_to_fn: &'a std::collections::HashMap<zil_ir::body::ClosureId, usize>,
     inline_frames: &'a UnitInlineFramePlan,
@@ -863,6 +865,16 @@ struct FnEmitter<'a> {
     entry_allocas: Option<&'a mut String>,
     extra_defs: String,
     tmp: u32,
+}
+
+impl FnEmitter<'_> {
+    fn emit_stackless_ret_pending(&mut self) {
+        if self.has_serial_exec {
+            self.out.push_str("  br label %__zil_serial_pending_exit\n");
+        } else {
+            self.out.push_str("  ret i32 1\n");
+        }
+    }
 }
 
 fn emit_function_decl(
@@ -965,6 +977,7 @@ fn emit_function(
             body: &func.body,
             is_windows,
             is_stackless_frame: false,
+            has_serial_exec: false,
             stackless_suspends: cfg.stackless_suspends,
             closure_to_fn: cfg.closure_to_fn,
             inline_frames: cfg.inline_frames,
@@ -1124,6 +1137,7 @@ fn emit_dyn_vtables(
                 body: &empty_body,
                 is_windows: cfg.is_windows,
                 is_stackless_frame: false,
+                has_serial_exec: false,
                 stackless_suspends: cfg.stackless_suspends,
                 closure_to_fn: cfg.closure_to_fn,
                 inline_frames: cfg.inline_frames,
@@ -1314,6 +1328,7 @@ fn emit_slot_dtors(
                 body: &empty_body,
                 is_windows: cfg.is_windows,
                 is_stackless_frame: false,
+                has_serial_exec: false,
                 stackless_suspends: cfg.stackless_suspends,
                 closure_to_fn: cfg.closure_to_fn,
                 inline_frames: cfg.inline_frames,
@@ -1423,6 +1438,7 @@ impl CodegenReachability {
                     } else if matches!(
                         op,
                         IntrinsicOp::TaskScopeNew
+                            | IntrinsicOp::SerialExecNew
                             | IntrinsicOp::TaskScopeWait
                             | IntrinsicOp::TaskScopeCancelWait
                             | IntrinsicOp::GoSpawn
@@ -1468,7 +1484,9 @@ impl CodegenReachability {
                 } else if matches!(
                     module.tys.get(l.ty),
                     Some(TyKind::Opaque(
-                        OpaqueTy::AsyncTaskScope { .. } | OpaqueTy::AsyncTask { .. }
+                        OpaqueTy::AsyncTaskScope { .. }
+                            | OpaqueTy::AsyncTask { .. }
+                            | OpaqueTy::SerialExec
                     ))
                 ) {
                     uses_stackless_async = true;
@@ -1610,6 +1628,10 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                         | InstructionKind::SyncEnter
                         | InstructionKind::SyncExit
                         | InstructionKind::RegisterDefer { .. } => {}
+                        InstructionKind::SerialEnter { .. }
+                        | InstructionKind::SerialExit { .. } => {
+                            reach.uses_stackless_async = true;
+                        }
                     }
                 }
                 match &block.terminator {
@@ -1680,6 +1702,7 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                                 reach.uses_async_io = true;
                             }
                             IntrinsicOp::TaskScopeNew
+                            | IntrinsicOp::SerialExecNew
                             | IntrinsicOp::TaskScopeWait
                             | IntrinsicOp::TaskScopeCancelWait
                             | IntrinsicOp::GoSpawn
@@ -1835,7 +1858,7 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
                     enqueue_ty(*result, &mut visited_tys, &mut ty_queue);
                 }
                 TyKind::Opaque(op) => match op {
-                    OpaqueTy::AsyncTaskScope { .. } => {
+                    OpaqueTy::AsyncTaskScope { .. } | OpaqueTy::SerialExec => {
                         reach.uses_stackless_async = true;
                     }
                     OpaqueTy::AsyncTask { result, .. } => {

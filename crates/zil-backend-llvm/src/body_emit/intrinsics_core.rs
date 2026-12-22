@@ -1499,6 +1499,7 @@ impl<'a> FnEmitter<'a> {
             }
             op @ (IntrinsicOp::YieldNow
             | IntrinsicOp::TaskScopeNew
+            | IntrinsicOp::SerialExecNew
             | IntrinsicOp::TaskScopeWait
             | IntrinsicOp::TaskScopeCancelWait
             | IntrinsicOp::GoSpawn

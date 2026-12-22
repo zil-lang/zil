@@ -208,6 +208,8 @@ fn compute_task_ops_only_refs(body: &zil_ir::body::Body) -> Vec<bool> {
                 | InstructionKind::UnsafeExit
                 | InstructionKind::SyncEnter
                 | InstructionKind::SyncExit
+                | InstructionKind::SerialEnter { .. }
+                | InstructionKind::SerialExit { .. }
                 | InstructionKind::RegisterDefer { .. } => {}
             }
         }
@@ -399,6 +401,8 @@ fn step_provenance_inst(
         | InstructionKind::UnsafeExit
         | InstructionKind::SyncEnter
         | InstructionKind::SyncExit
+        | InstructionKind::SerialEnter { .. }
+        | InstructionKind::SerialExit { .. }
         | InstructionKind::RegisterDefer { .. } => {}
     }
 }

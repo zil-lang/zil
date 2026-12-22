@@ -14,6 +14,7 @@ mod borrow;
 mod loans;
 mod paths;
 pub mod protocol;
+mod serial_verify;
 mod state;
 mod transfer;
 
@@ -112,7 +113,8 @@ pub(crate) fn ty_holds_reference(tys: &zil_ir::body::TyTable, ty: zil_ir::body::
                 | OpaqueTy::ForeignCallback { .. }
                 | OpaqueTy::ScopeArena { .. }
                 | OpaqueTy::AsyncTaskScope { .. }
-                | OpaqueTy::AsyncTaskGroup => false,
+                | OpaqueTy::AsyncTaskGroup
+                | OpaqueTy::SerialExec => false,
             },
             TyKind::Slice(inner) | TyKind::Array { element: inner, .. } => walk(tys, *inner, seen),
             TyKind::Tuple(elems) => elems.iter().any(|e| walk(tys, *e, seen)),
@@ -347,6 +349,7 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
                         | IntrinsicOp::TaskReserveStart
                         | IntrinsicOp::SelectRace
                         | IntrinsicOp::TryJoin
+                        | IntrinsicOp::SerialExecNew
                         | IntrinsicOp::AsyncBlocking,
                     ) => has_closure_consumer = true,
                     Callee::Direct(_)
@@ -786,6 +789,8 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
                             | InstructionKind::UnsafeExit
                             | InstructionKind::SyncEnter
                             | InstructionKind::SyncExit
+                            | InstructionKind::SerialEnter { .. }
+                            | InstructionKind::SerialExit { .. }
                             | InstructionKind::RegisterDefer { .. } => {}
                         }
                     }
@@ -1513,6 +1518,8 @@ fn compute_receiver_field_summaries(
                     | InstructionKind::UnsafeExit
                     | InstructionKind::SyncEnter
                     | InstructionKind::SyncExit
+                    | InstructionKind::SerialEnter { .. }
+                    | InstructionKind::SerialExit { .. }
                     | InstructionKind::RegisterDefer { .. } => {}
                 }
             }

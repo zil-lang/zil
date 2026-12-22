@@ -1117,8 +1117,11 @@ done:\n\
         out,
         "{spawn_sig} {{\n\
 entry:\n\
+  %cur_se = call ptr @__zil_serial_exec_cur()\n\
+  %is_se = icmp ne ptr %cur_se, null\n\
+  %eff_pin = select i1 %is_se, i32 3, i32 %pinned\n\
   %pin_p = getelementptr inbounds %__zil_async_task, ptr %task_mem, i32 0, i32 2\n\
-  store i32 %pinned, ptr %pin_p\n\
+  store i32 %eff_pin, ptr %pin_p\n\
   %fr_p = getelementptr inbounds %__zil_async_task, ptr %task_mem, i32 0, i32 8\n\
   store ptr %frame, ptr %fr_p\n\
   %pf_p = getelementptr inbounds %__zil_async_task, ptr %task_mem, i32 0, i32 9\n\
@@ -1137,7 +1140,7 @@ entry:\n\
   %wo_p = getelementptr inbounds %__zil_waker, ptr %w_p, i32 0, i32 3\n\
   %wsc_p = getelementptr inbounds %__zil_waker, ptr %w_p, i32 0, i32 5\n\
   store atomic i32 2, ptr %wst_p release, align 4\n\
-  store i32 %pinned, ptr %wk_p\n\
+  store i32 %eff_pin, ptr %wk_p\n\
   store ptr %task_mem, ptr %wt_p\n\
   store ptr %scope, ptr %wsc_p\n\
   %nx_p = getelementptr inbounds %__zil_async_task, ptr %task_mem, i32 0, i32 13\n\
@@ -1161,6 +1164,12 @@ link_tail:\n\
   br label %after_link\n\
 after_link:\n\
 {noheap_link_unlock}\
+  br i1 %is_se, label %enqueue_serial, label %chk_pinned\n\
+enqueue_serial:\n\
+  store ptr %cur_se, ptr %wo_p\n\
+  call void @__zil_serial_exec_enqueue(ptr %cur_se, ptr %w_p)\n\
+  ret ptr %task_mem\n\
+chk_pinned:\n\
   %is_pinned = icmp ne i32 %pinned, 0\n\
   br i1 %is_pinned, label %set_owner, label %enqueue_pool\n\
 set_owner:\n\
@@ -1201,7 +1210,7 @@ ret_done:\n\
 check_pin:\n\
   %pin_p = getelementptr inbounds %__zil_async_task, ptr %task, i32 0, i32 2\n\
   %pin = load i32, ptr %pin_p\n\
-  %is_pinned = icmp ne i32 %pin, 0\n\
+  %is_pinned = icmp eq i32 %pin, 1\n\
   br i1 %is_pinned, label %check_reent, label %still_running\n\
 check_reent:\n\
   %is_p = getelementptr inbounds %__zil_async_task, ptr %task, i32 0, i32 6\n\
@@ -1251,7 +1260,7 @@ entry:\n\
 chk_pin:\n\
   %pin_p = getelementptr inbounds %__zil_async_task, ptr %task, i32 0, i32 2\n\
   %pin = load i32, ptr %pin_p\n\
-  %is_pin = icmp ne i32 %pin, 0\n\
+  %is_pin = icmp eq i32 %pin, 1\n\
   br i1 %is_pin, label %step_pin, label %ret_false\n\
 step_pin:\n\
   %pst = call i32 @__zil_async_task_step_single(ptr %task)\n\
@@ -1294,7 +1303,7 @@ visit:\n\
 check_p:\n\
   %pin_p = getelementptr inbounds %__zil_async_task, ptr %cur, i32 0, i32 2\n\
   %pin = load i32, ptr %pin_p\n\
-  %is_p = icmp ne i32 %pin, 0\n\
+  %is_p = icmp eq i32 %pin, 1\n\
   br i1 %is_p, label %do_step, label %advance\n\
 do_step:\n\
   %st = call i32 @__zil_async_task_step_single(ptr %cur)\n\
@@ -1340,7 +1349,7 @@ step_sibs:\n\
 chk_pin_self:\n\
   %pin_p = getelementptr inbounds %__zil_async_task, ptr %task, i32 0, i32 2\n\
   %pin = load i32, ptr %pin_p\n\
-  %is_pin = icmp ne i32 %pin, 0\n\
+  %is_pin = icmp eq i32 %pin, 1\n\
   br i1 %is_pin, label %chk_self_n, label %chk_sib_n\n\
 chk_self_n:\n\
   %wst_p = getelementptr inbounds %__zil_async_task, ptr %task, i32 0, i32 15, i32 0\n\
@@ -1720,7 +1729,7 @@ chk_run_kind:\n\
   %run_upd = select i1 %take_rt, ptr %cur, ptr %run_task\n\
   %pin_p = getelementptr inbounds %__zil_async_task, ptr %cur, i32 0, i32 2\n\
   %pin = load i32, ptr %pin_p\n\
-  %is_pin = icmp ne i32 %pin, 0\n\
+  %is_pin = icmp eq i32 %pin, 1\n\
   br i1 %is_pin, label %chk_pin_n, label %step_tail\n\
 chk_pin_n:\n\
   %wst_p = getelementptr inbounds %__zil_async_task, ptr %cur, i32 0, i32 15, i32 0\n\

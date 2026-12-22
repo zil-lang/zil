@@ -58,7 +58,9 @@ fn step_instruction(
         | InstructionKind::UnsafeEnter
         | InstructionKind::UnsafeExit
         | InstructionKind::SyncEnter
-        | InstructionKind::SyncExit => return,
+        | InstructionKind::SyncExit
+        | InstructionKind::SerialEnter { .. }
+        | InstructionKind::SerialExit { .. } => return,
         InstructionKind::Assign { .. }
         | InstructionKind::Drop { .. }
         | InstructionKind::Abandon { .. }
@@ -1640,7 +1642,9 @@ pub fn elaborate(body: &mut Body, tys: &mut TyTable, auto_drops: &HashSet<(Block
                 | InstructionKind::UnsafeEnter
                 | InstructionKind::UnsafeExit
                 | InstructionKind::SyncEnter
-                | InstructionKind::SyncExit => {}
+                | InstructionKind::SyncExit
+                | InstructionKind::SerialEnter { .. }
+                | InstructionKind::SerialExit { .. } => {}
                 InstructionKind::Assign { .. }
                 | InstructionKind::Drop { .. }
                 | InstructionKind::Abandon { .. }
@@ -1899,7 +1903,9 @@ fn rewrite_failure_linear_abandons(body: &mut Body, tys: &TyTable) {
                         | InstructionKind::UnsafeEnter
                         | InstructionKind::UnsafeExit
                         | InstructionKind::SyncEnter
-                        | InstructionKind::SyncExit => {}
+                        | InstructionKind::SyncExit
+                        | InstructionKind::SerialEnter { .. }
+                        | InstructionKind::SerialExit { .. } => {}
                     }
                 }
             }

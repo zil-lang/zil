@@ -86,6 +86,8 @@ impl<'a> FnEmitter<'a> {
                 | InstructionKind::UnsafeExit
                 | InstructionKind::SyncEnter
                 | InstructionKind::SyncExit
+                | InstructionKind::SerialEnter { .. }
+                | InstructionKind::SerialExit { .. }
                 | InstructionKind::RegisterDefer { .. } => return Ok(false),
             }
         }
@@ -211,7 +213,9 @@ fn body_allows_exclusive_if_convert(body: &Body) -> bool {
                 | InstructionKind::ScopeEnter(_)
                 | InstructionKind::ScopeExit { .. }
                 | InstructionKind::SyncEnter
-                | InstructionKind::SyncExit => {}
+                | InstructionKind::SyncExit
+                | InstructionKind::SerialEnter { .. }
+                | InstructionKind::SerialExit { .. } => {}
             }
         }
         match &block.terminator {
@@ -460,6 +464,8 @@ fn block_assigns_local(blk: &Block, target: Local, from_inst: usize) -> bool {
             | InstructionKind::UnsafeExit
             | InstructionKind::SyncEnter
             | InstructionKind::SyncExit
+            | InstructionKind::SerialEnter { .. }
+            | InstructionKind::SerialExit { .. }
             | InstructionKind::RegisterDefer { .. } => {}
         }
     }
@@ -575,6 +581,8 @@ fn local_used_outside_block(body: &Body, target: Local, skip_bb: usize) -> bool 
                 | InstructionKind::UnsafeExit
                 | InstructionKind::SyncEnter
                 | InstructionKind::SyncExit
+                | InstructionKind::SerialEnter { .. }
+                | InstructionKind::SerialExit { .. }
                 | InstructionKind::RegisterDefer { .. } => {}
             }
         }

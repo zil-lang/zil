@@ -621,6 +621,9 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
                         self.hash_region(*region);
                         self.hash_ty(*result);
                     }
+                    OpaqueTy::SerialExec => {
+                        self.tag(b"ASE");
+                    }
                 }
             }
         }
@@ -955,6 +958,15 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
                 InstructionKind::UnsafeExit => self.tag(b"UX"),
                 InstructionKind::SyncEnter => self.tag(b"YE"),
                 InstructionKind::SyncExit => self.tag(b"YX"),
+                InstructionKind::SerialEnter { exec, scope } => {
+                    self.tag(b"RE");
+                    self.u32(exec.0);
+                    self.u32(scope.0);
+                }
+                InstructionKind::SerialExit { exec } => {
+                    self.tag(b"RX");
+                    self.u32(exec.0);
+                }
                 InstructionKind::ScopeExit { scope, exit } => {
                     self.tag(b"SX");
                     self.u32(scope.0);
@@ -1206,6 +1218,7 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
             IntrinsicOp::AsyncIoWait => self.tag(&[100]),
             IntrinsicOp::AsyncIoClose => self.tag(&[101]),
             IntrinsicOp::TryJoin => self.tag(&[102]),
+            IntrinsicOp::SerialExecNew => self.tag(&[106]),
         }
     }
 

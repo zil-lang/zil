@@ -592,6 +592,22 @@ impl Parser<'_> {
             ExprKind::SyncBlock {
                 block: self.block(false)?,
             }
+        } else if record
+            && self.at_word("serial")
+            && self
+                .tokens
+                .get(self.pos + 1)
+                .is_some_and(|t| t.kind == TokenKind::Symbol(Symbol::At))
+        {
+            self.bump();
+            self.expect(Symbol::At)?;
+            let path = self.dotted_scope_path()?;
+            self.newlines();
+            let body = self.block(false)?;
+            ExprKind::SerialBlock {
+                scope: ScopeRef { path },
+                body,
+            }
         } else if self.eat_word("return") {
             let value = if self.control_expr_end_ahead() {
                 None

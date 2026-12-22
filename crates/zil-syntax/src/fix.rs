@@ -1112,6 +1112,7 @@ impl<'a> Migrator<'a> {
             }
             ExprKind::Merge { body, .. }
             | ExprKind::SyncBlock { block: body }
+            | ExprKind::SerialBlock { body, .. }
             | ExprKind::Block { block: body, .. }
             | ExprKind::MetaBlock(body) => self.collect_block(body, edits),
             ExprKind::Go { body, .. } => match body {

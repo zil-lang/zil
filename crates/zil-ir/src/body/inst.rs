@@ -251,6 +251,15 @@ pub enum InstructionKind {
     SyncEnter,
     /// Exit a `sync { ... }` non-suspending lexical block.
     SyncExit,
+    /// Enter a `serial @w { ... }` lexical serial scope executor (`spec/async.md §13`).
+    SerialEnter {
+        exec: Local,
+        scope: Local,
+    },
+    /// Exit a `serial @w { ... }` lexical serial scope executor (`spec/async.md §13`).
+    SerialExit {
+        exec: Local,
+    },
     /// Register a deferred closure on `scope`; the operand is moved.
     RegisterDefer {
         scope: ScopeId,
@@ -428,6 +437,8 @@ pub enum IntrinsicOp {
     /// on the current task (`spec/async.md §5.2, §9, §10.1`), keeping an earlier `.ok` alive
     /// until the sibling finishes and cancelling the sibling to quiescence on first `.err(e)`.
     TryJoin,
+    /// Allocate a lexical serial scope executor (`serial @w { ... }`, `spec/async.md §13`).
+    SerialExecNew,
 }
 
 /// Explicit atomic memory ordering (`MemoryOrder`).

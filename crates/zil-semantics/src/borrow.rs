@@ -698,6 +698,8 @@ impl Kernel<'_> {
             | InstructionKind::UnsafeExit
             | InstructionKind::SyncEnter
             | InstructionKind::SyncExit
+            | InstructionKind::SerialEnter { .. }
+            | InstructionKind::SerialExit { .. }
             | InstructionKind::RegisterDefer { .. } => {}
         }
         flows
@@ -1346,7 +1348,8 @@ impl Kernel<'_> {
                         | zil_ir::body::IntrinsicOp::TaskIsReady
                         | zil_ir::body::IntrinsicOp::TaskGroupNew
                         | zil_ir::body::IntrinsicOp::TaskGroupCapacity
-                        | zil_ir::body::IntrinsicOp::TaskGroupAvailable,
+                        | zil_ir::body::IntrinsicOp::TaskGroupAvailable
+                        | zil_ir::body::IntrinsicOp::SerialExecNew,
                     ),
                 ..
             } => (self.empty_loans(), None),
@@ -1478,7 +1481,8 @@ impl Kernel<'_> {
                         | zil_ir::body::IntrinsicOp::TaskGroupCapacity
                         | zil_ir::body::IntrinsicOp::TaskGroupAvailable
                         | zil_ir::body::IntrinsicOp::TaskTryReserve
-                        | zil_ir::body::IntrinsicOp::TaskReserveStart,
+                        | zil_ir::body::IntrinsicOp::TaskReserveStart
+                        | zil_ir::body::IntrinsicOp::SerialExecNew,
                     ),
                 ..
             } => (false, false),
