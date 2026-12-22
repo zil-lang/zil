@@ -32,7 +32,7 @@
 | 编号 | 事项 | 分支 / PR | 当前状态 | 退出条件 |
 | --- | --- | --- | --- | --- |
 | **G1–G10（0.10 规范）** | 版本号升至 `0.10.0` / `ZIL-0.10`、`spec/` 碎文件收编（`1 主 + 3 专题`）与文档同步 | `docs/zil-0.10-spec-consolidation` · [#251](https://github.com/zil-lang/zil/pull/251) | ✅ PR CI 全绿，待合入 `main` | 保持文档/索引/布局/跨平台 CI 全绿并合入 `main` |
-| **G1.5 / G2.5** | 表面语法、闭包权限与匿名泛型（后置 `match`、管道修复、`Fn^`/`Fn~`/`Fn`、借用转发 + `var`、`#Trait`） | `feat/010-syntax-closures-and-anonymous-traits` | 🔄 实施中 | 前端/类型/独立核验/双后端、`zil fix`、全仓迁移与正反例测试全链贯通并通过全门 CI |
+| **G1.5 / G2.5** | 表面语法、闭包权限与匿名泛型（后置 `match`、管道修复、`Fn^`/`Fn~`/`Fn`、借用转发 + `var`、`#Trait`） | `feat/010-syntax-closures-and-anonymous-traits` · [#252](https://github.com/zil-lang/zil/pull/252) | 🟡 PR 已开（基于 #251），本地全门通过，等待 CI | 前端/类型/独立核验/双后端、`zil fix --from-09`、全仓迁移与正反例测试全链贯通并通过全门 CI |
 
 ---
 
