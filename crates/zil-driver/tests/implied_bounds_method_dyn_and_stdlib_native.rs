@@ -85,7 +85,7 @@ fn build_and_run_dual(dir: &Path, entry: &Path) -> i32 {
     expected_code.expect("at least one backend ran")
 }
 
-fn check_rejected(dir: &Path, name: &str, src: &str, expected_code_prefix: &str) {
+fn check_rejected(dir: &Path, name: &str, src: &str, expected_code: &str) {
     let entry = write_source(dir, &format!("{name}.zil"), src);
     let mut session = CompilationSession::new();
     let opts = CompileOptions {
@@ -101,11 +101,8 @@ fn check_rejected(dir: &Path, name: &str, src: &str, expected_code_prefix: &str)
         report.diagnostics
     );
     assert!(
-        report
-            .diagnostics
-            .iter()
-            .any(|d| d.code.starts_with(expected_code_prefix)),
-        "expected `{name}` diagnostic starting with `{expected_code_prefix}`, got {:?}",
+        report.diagnostics.iter().any(|d| d.code == expected_code),
+        "expected `{name}` diagnostic `{expected_code}`, got {:?}",
         report.diagnostics
     );
 }
@@ -323,7 +320,7 @@ fn bad<T>(x: T^) -> i32 {
 }
 fn main() -> i32 { return 0 }
 "#,
-        "E-",
+        "E-UNKNOWN-FIELD",
     );
 
     // Negative 3: Private-field inference is strictly forbidden (`spec/traits.md §4`).
@@ -341,7 +338,7 @@ fn bad<T>(w: Wrapper<T>^) -> bool {
 }
 fn main() -> i32 { return 0 }
 "#,
-        "E-",
+        "E-UNKNOWN-FIELD",
     );
 }
 
@@ -698,7 +695,7 @@ impl Animal for Dog {
         &format!(
             "{shared_trait}\nfn bad(a: dyn Animal^) -> i32 {{ return a.feed(1) }}\nfn main() -> i32 {{ return 0 }}\n"
         ),
-        "E-",
+        "E-TYPE-MISMATCH",
     );
 
     // Negative 5: Compact slot `sync_only` check — `feed` (non-`with sync`) rejected inside `sync {}`.
@@ -708,7 +705,7 @@ impl Animal for Dog {
         &format!(
             "{shared_trait}\nfn bad(a: dyn Animal~) -> i32 {{ return sync {{ a.feed(1) }} }}\nfn main() -> i32 {{ return 0 }}\n"
         ),
-        "E-",
+        "E-SAFETY-SOLVE",
     );
 
     // Negative 6: No implicit opening `dyn Animal^` -> `#Animal^`.
@@ -718,7 +715,7 @@ impl Animal for Dog {
         &format!(
             "{shared_trait}\nfn render(x: #Animal^) -> i32 {{ return x.sound() }}\nfn bad(a: dyn Animal^) -> i32 {{ return render(a) }}\nfn main() -> i32 {{ return 0 }}\n"
         ),
-        "E-",
+        "E-GENERIC-ARGUMENT",
     );
 
     // Negative 7: Tier-1 pure-static trait (`Add`, 0 dyn-dispatchable slots) rejected as `dyn Add^`.
@@ -867,4 +864,505 @@ fn main() -> i32 {
 "#,
     );
     assert_eq!(build_and_run_dual(&dir, &entry), 0);
+}
+
+#[test]
+fn callable_bounds_adt_impl_conflict_and_supertrait_limit_regressions() {
+    use std::fmt::Write as _;
+
+    let dir = temp_dir("callable-bounds-closed-loop");
+
+    // 1. Direct ADT construction with non-callable argument MUST fail closed even if `t.f` is never called.
+    check_rejected(
+        &dir,
+        "adt_ctor_non_callable",
+        r#"
+struct Transform<F: Fn^(i32) -> _> {
+    f: F;
+}
+
+fn main() -> i32 {
+    let _t = Transform { f: 42i32 }
+    return 0
+}
+"#,
+        "E-GENERIC-ARGUMENT",
+    );
+
+    // 2. Conflicting implied callable bounds on the same type parameter MUST be rejected
+    //    symmetrically regardless of parameter order (`A<F>, B<F>` AND `B<F>, A<F>`).
+    let conflict_decls = r#"
+struct A<F: Fn^(i32) -> i32> { f: F; }
+struct B<F: Fn^(i32) -> i64> { f: F; }
+"#;
+    check_rejected(
+        &dir,
+        "implied_callable_conflict_ab",
+        &format!(
+            "{conflict_decls}\nfn test<F>(a: A<F>^, b: B<F>^) {{ let _ = a; let _ = b }}\nfn main() -> i32 {{ return 0 }}\n"
+        ),
+        "E-GENERIC-ARGUMENT",
+    );
+    check_rejected(
+        &dir,
+        "implied_callable_conflict_ba",
+        &format!(
+            "{conflict_decls}\nfn test<F>(b: B<F>^, a: A<F>^) {{ let _ = a; let _ = b }}\nfn main() -> i32 {{ return 0 }}\n"
+        ),
+        "E-GENERIC-ARGUMENT",
+    );
+
+    // 3. Trait impl callable bound enforcement (`impl<F: Fn^(i32) -> i32> Runner for Wrap<F>`):
+    //    non-callable and wrong-signature callables MUST NOT match the impl.
+    let impl_base = r#"
+trait Runner {
+    fn run_it(self: Self^) -> i32;
+}
+struct Wrap<F> {
+    f: F;
+}
+impl<F: Fn^(i32) -> i32> Runner for Wrap<F> {
+    fn run_it(self: Self^) -> i32 {
+        return (self.f)(10)
+    }
+}
+fn call_runner<R: Runner>(r: R^) -> i32 {
+    return r.run_it()
+}
+"#;
+    check_rejected(
+        &dir,
+        "trait_impl_non_callable",
+        &format!(
+            "{impl_base}\nfn main() -> i32 {{ let w = Wrap {{ f: 42i32 }}; return call_runner(w^) }}\n"
+        ),
+        "E-GENERIC-ARGUMENT",
+    );
+    check_rejected(
+        &dir,
+        "trait_impl_wrong_callable_ret",
+        &format!(
+            "{impl_base}\nfn main() -> i32 {{ let w = Wrap {{ f: (x: i32) -> i64 => i64(x) }}; return call_runner(w^) }}\n"
+        ),
+        "E-GENERIC-ARGUMENT",
+    );
+
+    // Positive control for trait impl callable bound.
+    let pos_impl = write_source(
+        &dir,
+        "trait_impl_callable_ok.zil",
+        &format!(
+            "{impl_base}\nfn main() -> i32 {{ let w = Wrap {{ f: (x: i32) -> i32 => x + 32 }}; if call_runner(w^) == 42 {{ return 0 }}; return 1 }}\n"
+        ),
+    );
+    assert_eq!(build_and_run_dual(&dir, &pos_impl), 0);
+
+    // 4. Supertrait expansion exceeding `MAX_IMPLIED_BOUNDS_PER_PARAM` (64) MUST fail closed
+    //    with `E-GENERIC-ARGUMENT` instead of silently truncating the exported signature.
+    let mut chain = String::from("pub trait T0 { fn ping0(self: Self^) -> i32; }\n");
+    for i in 1..=66 {
+        let prev = i - 1;
+        let _ = writeln!(
+            chain,
+            "pub trait T{i}: T{prev} {{ fn ping{i}(self: Self^) -> i32; }}"
+        );
+    }
+    chain.push_str(
+        r#"
+pub struct TooDeep<X: T66> {
+    pub tag: i32;
+}
+fn main() -> i32 { return 0 }
+"#,
+    );
+    check_rejected(
+        &dir,
+        "supertrait_limit_overflow",
+        &chain,
+        "E-GENERIC-ARGUMENT",
+    );
+}
+
+#[test]
+fn generic_host_method_f_output_projection_native() {
+    let dir = temp_dir("generic-host-f-output");
+    let entry = write_source(
+        &dir,
+        "main.zil",
+        r#"
+struct Host<T> {
+    value: T;
+}
+
+impl<T> Host<T> {
+    fn apply<F: Fn^(i32) -> _>(self: Self^, f: F) -> F.Output {
+        let _ = self
+        return f(21)
+    }
+
+    fn apply_val<F: Fn^(T) -> _>(self: Self^, f: F) -> F.Output where T: Copy {
+        return f(self.value)
+    }
+
+    fn apply_where<F>(self: Self^, f: F) -> F.Output where F: Fn^(i32) -> _ {
+        let _ = self
+        return f(10)
+    }
+}
+
+struct InlineHost<T> {
+    value: T;
+
+    fn map_it<F: Fn^(i32) -> _>(self: Self^, f: F) -> F.Output {
+        let _ = self
+        return f(15)
+    }
+
+    fn map_where<F>(self: Self^, f: F) -> F.Output where F: Fn^(i32) -> _ {
+        let _ = self
+        return f(8)
+    }
+}
+
+fn main() -> i32 {
+    // Host<i64> with F.Output = i32 and bool (distinct from host T = i64!).
+    let h = Host { value: 100i64 }
+    let r1: i32 = h.apply(x => x * 2) // 42
+    let r2: bool = h.apply(x => x > 10) // true
+    let r3: i32 = h.apply_val(v => i32(v - 58i64)) // 42
+    let r4: bool = h.apply_where(x => x == 10) // true
+
+    // Inline generic struct method on InlineHost<bool> returning i32 and i64.
+    let ih = InlineHost { value: true }
+    let r5: i32 = ih.map_it(x => x + 27) // 42
+    let r6: i64 = ih.map_where(x => i64(x) * 5i64) // 40i64
+
+    if r1 == 42 && r2 && r3 == 42 && r4 && r5 == 42 && r6 == 40i64 {
+        return 0
+    }
+    return 1
+}
+"#,
+    );
+    assert_eq!(build_and_run_dual(&dir, &entry), 0);
+}
+
+#[test]
+fn multi_module_dyn_default_method_fidelity_native() {
+    use zil_base::{FileId, ModuleId, SourceUnit};
+    use zil_ir::body::{FnId, FnRole};
+
+    let dir = temp_dir("multi-mod-dyn-default-fidelity");
+    let mod_a_src = r#"
+pub trait Op {
+    fn read(self: Self^) -> i32 {
+        return 100
+    }
+}
+
+pub struct Item {
+    pub v: i32;
+}
+
+impl Op for Item {
+    fn read(self: Self^) -> i32 {
+        return self.v + 1
+    }
+}
+"#;
+    let mod_b_src = r#"
+pub trait Op {
+    fn read(self: Self^) -> i32 {
+        return 100
+    }
+}
+
+pub struct Item {
+    pub v: i32;
+}
+
+impl Op for Item {}
+"#;
+    let main_src = r#"
+import mod_a
+import mod_b
+
+fn call_a(x: Box<dyn mod_a.Op>^) -> i32 {
+    return x.read()
+}
+
+fn call_b(x: Box<dyn mod_b.Op>^) -> i32 {
+    return x.read()
+}
+
+fn main() -> i32 {
+    let ba = box_new::<dyn mod_a.Op>(mod_a.Item { v: 41 }) match {
+        .ok(b) => b,
+        .err(_) => { return 10 },
+    }
+    let bb = box_new::<dyn mod_b.Op>(mod_b.Item { v: 7 }) match {
+        .ok(b) => b,
+        .err(_) => { return 11 },
+    }
+    if call_a(ba^) == 42 && call_b(bb^) == 100 {
+        return 0
+    }
+    return 1
+}
+"#;
+
+    write_source(&dir, "mod_a.zil", mod_a_src);
+    write_source(&dir, "mod_b.zil", mod_b_src);
+    let main_path = write_source(&dir, "main.zil", main_src);
+
+    // 1. Honest dual-backend native execution passes (mod_a overrides read => 42, mod_b inherits default => 100).
+    assert_eq!(build_and_run_dual(&dir, &main_path), 0);
+
+    // 2. Direct `zil_check::check_fidelity_with_modules` verification + raw-wire tamper attacks.
+    let su_a = SourceUnit::new(FileId(0), ModuleId(0), "mod_a", mod_a_src);
+    let su_b = SourceUnit::new(FileId(1), ModuleId(1), "mod_b", mod_b_src);
+    let su_m = SourceUnit::new(FileId(2), ModuleId(2), "main", main_src);
+    let pa = zil_syntax::parse(&su_a);
+    let pb = zil_syntax::parse(&su_b);
+    let pm = zil_syntax::parse(&su_m);
+    assert!(pa.diagnostics.is_empty() && pb.diagnostics.is_empty() && pm.diagnostics.is_empty());
+
+    let inputs = [
+        zil_typeck::ModuleInput {
+            path: "mod_a".to_string(),
+            ast: &pa.module,
+        },
+        zil_typeck::ModuleInput {
+            path: "mod_b".to_string(),
+            ast: &pb.module,
+        },
+        zil_typeck::ModuleInput {
+            path: "main".to_string(),
+            ast: &pm.module,
+        },
+    ];
+    let lowered = zil_typeck::lower_program(&inputs, zil_typeck::Limits::default(), None)
+        .expect("lower multi-module dyn default program");
+    let named_asts = [
+        ("mod_a", &pa.module),
+        ("mod_b", &pb.module),
+        ("main", &pm.module),
+    ];
+    zil_check::check_fidelity_with_modules(&lowered.module, &lowered.source_map, &named_asts)
+        .expect("honest module-qualified dyn default fidelity must pass");
+
+    // Locate `mod_a.Op` for `mod_a.Item`'s `DynSlotImpl` function and `mod_b.Op` for `mod_b.Item`'s.
+    let find_slot_fn = |trait_name: &str| -> FnId {
+        lowered
+            .module
+            .functions
+            .iter()
+            .enumerate()
+            .find_map(|(idx, f)| match f.sig.role {
+                FnRole::DynSlotImpl {
+                    dyn_id, slot: 0, ..
+                } if lowered.module.tys.dyn_def(dyn_id).name == trait_name => {
+                    Some(FnId(idx as u32))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected DynSlotImpl for {trait_name}"))
+    };
+    let fn_a = find_slot_fn("mod_a.Op");
+    let fn_b = find_slot_fn("mod_b.Op");
+
+    // Extract AST span of `mod_a.Op`'s default `fn read` method (overridden by `mod_a.Item`!).
+    let mod_a_default_span = pa
+        .module
+        .items
+        .iter()
+        .find_map(|it| match &it.kind {
+            zil_syntax::ast::ItemKind::Trait(t) if t.name == "Op" => {
+                t.members.iter().find_map(|mem| match &mem.kind {
+                    zil_syntax::ast::ItemKind::Function(m) if m.name == "read" => Some(mem.span),
+                    _ => None,
+                })
+            }
+            _ => None,
+        })
+        .expect("mod_a.Op default read span");
+
+    // Tamper A: Forge `mod_a.Item`'s `DynSlotImpl` SourceMap so it claims to originate from
+    // `mod_a.Op`'s default `fn read` body. Because `mod_a.Item` explicitly overrides `read`,
+    // `mod_b.Item`'s default-inheritance fact MUST NOT leak to `mod_a.Item`!
+    let mut sm_tamper_a = lowered.source_map.clone();
+    let fm_a = sm_tamper_a
+        .functions
+        .iter_mut()
+        .find(|f| f.function == fn_a)
+        .expect("fn_a source map");
+    fm_a.declaration.0 = mod_a_default_span.start as u32;
+    for (_, sp) in &mut fm_a.spans {
+        *sp = mod_a_default_span;
+    }
+    let err_a = zil_check::check_fidelity_with_modules(&lowered.module, &sm_tamper_a, &named_asts)
+        .expect_err("forging overridden mod_a.Item DynSlotImpl to mod_a.Op default body must fail");
+    assert_eq!(err_a.function, fn_a);
+
+    // Tamper B: Forge `mod_a.Item`'s `DynSlotImpl` SourceMap to copy `mod_b.Item`'s inherited
+    // default-method spans from `mod_b.Op`. Must be rejected by module-qualified identity check!
+    let mut sm_tamper_b = lowered.source_map.clone();
+    let (fm_b_decl, fm_b_span) = {
+        let fb = sm_tamper_b
+            .functions
+            .iter()
+            .find(|f| f.function == fn_b)
+            .expect("fn_b source map");
+        (fb.declaration, fb.spans[0].1)
+    };
+    let fm_a_b = sm_tamper_b
+        .functions
+        .iter_mut()
+        .find(|f| f.function == fn_a)
+        .expect("fn_a source map");
+    fm_a_b.declaration = fm_b_decl;
+    for (_, sp) in &mut fm_a_b.spans {
+        *sp = fm_b_span;
+    }
+    let err_b = zil_check::check_fidelity_with_modules(&lowered.module, &sm_tamper_b, &named_asts)
+        .expect_err("cross-module mod_b.Op default body masquerading as mod_a.Item must fail");
+    assert_eq!(err_b.function, fn_a);
+
+    // Tamper C: Legacy bare `check_fidelity` without module paths must fail closed on ambiguity.
+    let bare_asts = [&pa.module, &pb.module, &pm.module];
+    assert!(
+        zil_check::check_fidelity(&lowered.module, &lowered.source_map, &bare_asts).is_err(),
+        "bare check_fidelity must fail closed on ambiguous trait `Op`"
+    );
+}
+
+#[test]
+fn cross_package_implied_bounds_on_disk_semantic_cache_invalidation() {
+    use std::sync::Arc;
+    use zil_driver::ProjectManifest;
+
+    let dir = temp_dir("xpkg-implied-bounds-cache");
+    let dep_dir = dir.join("dep");
+    let app_dir = dir.join("app");
+    let sem_cache = dir.join("sem-cache");
+    std::fs::create_dir_all(&dep_dir).expect("create dep_dir");
+    std::fs::create_dir_all(&app_dir).expect("create app_dir");
+
+    write_source(&dep_dir, "Zil.toml", "[package]\nroot = \"lib.zil\"\n");
+    write_source(
+        &app_dir,
+        "Zil.toml",
+        "[package]\nroot = \"main.zil\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n",
+    );
+
+    let dep_v1 = r#"
+import std.cmp
+
+pub struct SortedBox<T: cmp.Ord> {
+    pub item: T;
+}
+"#;
+    let dep_v2_weakened = r#"
+pub struct SortedBox<T> {
+    pub item: T;
+}
+"#;
+    let app_src = r#"
+import std.cmp
+import dep
+
+fn is_smaller<T>(a: dep.SortedBox<T>^, b: dep.SortedBox<T>^) -> bool {
+    return cmp.is_less(a.item.cmp(b.item^)) && !a.item.eq(b.item^)
+}
+
+fn main() -> i32 {
+    let a = dep.SortedBox { item: 10i32 }
+    let b = dep.SortedBox { item: 20i32 }
+    if is_smaller(a^, b^) {
+        return 0
+    }
+    return 1
+}
+"#;
+
+    let dep_lib = write_source(&dep_dir, "lib.zil", dep_v1);
+    let main_path = write_source(&app_dir, "main.zil", app_src);
+
+    let open_manifest = || {
+        Arc::new(
+            ProjectManifest::open(&app_dir.join("Zil.toml"), &Default::default())
+                .expect("open app manifest"),
+        )
+    };
+    let make_opts = |with_cache: bool| CompileOptions {
+        stop_after: Stage::Verify,
+        semantic_cache: with_cache.then(|| sem_cache.clone()),
+        project: Some(open_manifest()),
+        ..CompileOptions::default()
+    };
+
+    // 1. Cold two-package build populates `.zsem` on disk and succeeds via cross-package implied bounds.
+    let cold_v1 = zil_driver::compile_path(&main_path, &make_opts(true));
+    assert_eq!(
+        cold_v1.status,
+        ResultCategory::Success,
+        "two-package v1 cold build must succeed: {:?}",
+        cold_v1.diagnostics
+    );
+    assert!(!cold_v1.cache_hit, "cold build must not report cache hit");
+    assert_eq!(cold_v1.verification_runs, 1);
+    let has_zsem = std::fs::read_dir(&sem_cache)
+        .expect("read sem_cache")
+        .flatten()
+        .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("zsem"));
+    assert!(has_zsem, "cold two-package build must write .zsem cache");
+
+    // 2. Warm fresh-process build hits on-disk semantic cache cleanly.
+    let warm_v1 = zil_driver::compile_path(&main_path, &make_opts(true));
+    assert_eq!(warm_v1.status, ResultCategory::Success);
+    assert!(
+        warm_v1.cache_hit
+            && warm_v1.reused_typeck_fns == warm_v1.total_typeck_fns
+            && warm_v1.reused_typeck_fns > 0,
+        "warm two-package rebuild must hit on-disk semantic cache (cache_hit={}, reused={}/{})",
+        warm_v1.cache_hit,
+        warm_v1.reused_typeck_fns,
+        warm_v1.total_typeck_fns
+    );
+
+    // 3. Upstream weakens `SortedBox<T: cmp.Ord>` -> `SortedBox<T>`:
+    //    downstream cached rebuild MUST invalidate `.zsem` and SafeReject identically to fresh cold build!
+    std::fs::write(&dep_lib, dep_v2_weakened).expect("write dep v2");
+    let v2_cached = zil_driver::compile_path(&main_path, &make_opts(true));
+    let v2_fresh = zil_driver::compile_path(&main_path, &make_opts(false));
+    assert_eq!(
+        v2_cached.status,
+        ResultCategory::SafeReject,
+        "cached downstream rebuild MUST reject after upstream ADT removes `T: cmp.Ord`: {:?}",
+        v2_cached.diagnostics
+    );
+    assert_eq!(v2_cached.status, v2_fresh.status);
+    assert!(
+        !v2_cached.cache_hit,
+        "invalidated rebuild must not hit stale cache"
+    );
+
+    // 4. Restore upstream `SortedBox<T: cmp.Ord>`: cached rebuild MUST succeed again and hit `.zsem`.
+    std::fs::write(&dep_lib, dep_v1).expect("restore dep v1");
+    let restore_cached = zil_driver::compile_path(&main_path, &make_opts(true));
+    let restore_fresh = zil_driver::compile_path(&main_path, &make_opts(false));
+    assert_eq!(
+        restore_cached.status,
+        ResultCategory::Success,
+        "restored two-package v1 must succeed: {:?}",
+        restore_cached.diagnostics
+    );
+    assert_eq!(restore_cached.status, restore_fresh.status);
+    assert!(
+        restore_cached.cache_hit && restore_cached.reused_typeck_fns > 0,
+        "restoring dep v1 should hit cached `.zsem` entry (cache_hit={}, reused={}/{})",
+        restore_cached.cache_hit,
+        restore_cached.reused_typeck_fns,
+        restore_cached.total_typeck_fns
+    );
 }

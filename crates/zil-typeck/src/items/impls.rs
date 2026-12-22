@@ -985,9 +985,11 @@ pub(super) fn collect_inherent_impl<'a>(
                     ));
                     continue;
                 }
-                let (method_generics, method_lifetimes) = type_generics(
+                let (method_generics, method_lifetimes) = type_generics_in_scope(
                     mid,
                     &f.generics,
+                    &scope,
+                    &impl_lifetimes,
                     &items.modules,
                     &items.mod_by_path,
                     &items.adt_kinds,
@@ -1020,6 +1022,20 @@ pub(super) fn collect_inherent_impl<'a>(
                 let explicit_generic_count = combined_generics.len();
                 let mut combined_scope: Vec<String> =
                     combined_generics.iter().map(|g| g.name.clone()).collect();
+                if !f.where_clause.is_empty() {
+                    let _ = apply_where_clause(
+                        &f.where_clause,
+                        &mut combined_generics,
+                        &combined_scope,
+                        &combined_lifetimes,
+                        mid,
+                        &items.modules,
+                        &items.mod_by_path,
+                        &items.adt_kinds,
+                        types,
+                        diags,
+                    );
+                }
                 let anon_map = desugar_param_anonymous_bounds(
                     &f.params,
                     &mut combined_generics,

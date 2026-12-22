@@ -193,7 +193,6 @@ pub(super) fn collect_adt(
         }
     };
     let maybe_linear_params: Vec<bool> = generic_info.iter().map(|g| g.maybe_linear).collect();
-    let _ = span;
     AdtDecl {
         module: mid,
         name: qualify(&modules[mid.0 as usize].path, name),
@@ -211,6 +210,7 @@ pub(super) fn collect_adt(
         scope_addr,
         implicit_scope_param,
         min_align,
+        span,
     }
 }
 
@@ -283,9 +283,13 @@ pub(super) fn collect_adt_methods<'a>(
                     ));
                     continue;
                 }
-                let (method_generics, method_lifetimes) = type_generics(
+                let host_scope: Vec<String> =
+                    host_generics.iter().map(|g| g.name.clone()).collect();
+                let (method_generics, method_lifetimes) = type_generics_in_scope(
                     mid,
                     &f.generics,
+                    &host_scope,
+                    &host_lifetimes,
                     &items.modules,
                     &items.mod_by_path,
                     &items.adt_kinds,
@@ -318,6 +322,20 @@ pub(super) fn collect_adt_methods<'a>(
                 let explicit_generic_count = combined_generics.len();
                 let mut combined_scope: Vec<String> =
                     combined_generics.iter().map(|g| g.name.clone()).collect();
+                if !f.where_clause.is_empty() {
+                    let _ = apply_where_clause(
+                        &f.where_clause,
+                        &mut combined_generics,
+                        &combined_scope,
+                        &combined_lifetimes,
+                        mid,
+                        &items.modules,
+                        &items.mod_by_path,
+                        &items.adt_kinds,
+                        types,
+                        diags,
+                    );
+                }
                 let anon_map = desugar_param_anonymous_bounds(
                     &f.params,
                     &mut combined_generics,

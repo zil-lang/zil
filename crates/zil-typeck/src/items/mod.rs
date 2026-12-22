@@ -269,6 +269,7 @@ pub struct AdtDecl {
     pub implicit_scope_param: bool,
     /// Explicit minimum alignment from `#[align(N)]` (validated power of two).
     pub min_align: Option<u32>,
+    pub span: Span,
 }
 
 impl AdtDecl {
@@ -357,6 +358,19 @@ enum BoundCheckOutcome {
     Satisfied,
     NotSatisfied,
     DepthExceeded,
+}
+
+type TraitSatKey = (Ty, TraitRef, Vec<Ty>, Vec<(String, Ty)>);
+
+/// Stack-local memoization cache for a single top-level trait/normalization query
+/// under fixed `env_generics`. Eliminates exponential re-checking across deeply
+/// nested generic adapters (e.g., 18-layer `Map<Map<...>>`) while never caching
+/// `DepthExceeded` results.
+#[derive(Default)]
+struct SolveMemo {
+    norm: HashMap<Ty, Ty>,
+    impl_match: HashMap<(usize, Ty), TraitMatchOutcome<Vec<Ty>>>,
+    trait_sat: HashMap<TraitSatKey, BoundCheckOutcome>,
 }
 
 impl<'a> Items<'a> {
@@ -844,7 +858,8 @@ impl<'a> Items<'a> {
         self_ty: Ty,
         types: &mut Types,
     ) -> Option<Vec<Ty>> {
-        match self.match_impl_depth(imp, self_ty, &[], types, 0) {
+        let mut memo = SolveMemo::default();
+        match self.match_impl_depth(imp, self_ty, &[], types, 0, &mut memo) {
             TraitMatchOutcome::Matched(v) => Some(v),
             TraitMatchOutcome::NotMatched | TraitMatchOutcome::DepthExceeded => None,
         }
@@ -859,7 +874,8 @@ impl<'a> Items<'a> {
         env_generics: &[GenericInfo],
         types: &mut Types,
     ) -> Option<Vec<Ty>> {
-        match self.match_impl_depth(imp, self_ty, env_generics, types, 0) {
+        let mut memo = SolveMemo::default();
+        match self.match_impl_depth(imp, self_ty, env_generics, types, 0, &mut memo) {
             TraitMatchOutcome::Matched(v) => Some(v),
             TraitMatchOutcome::NotMatched | TraitMatchOutcome::DepthExceeded => None,
         }
@@ -882,28 +898,29 @@ impl<'a> Items<'a> {
         env_generics: &[GenericInfo],
         types: &mut Types,
     ) -> TraitMatchOutcome<(FnRef, Vec<Ty>)> {
-        let norm = self.normalize_ty_in_env(self_ty, env_generics, types);
+        let mut memo = SolveMemo::default();
+        let norm = self.normalize_ty_depth(self_ty, env_generics, types, 0, 0, &mut memo);
         let shallow = types.shallow(norm);
         if matches!(types.data(shallow), TyData::Ref { .. }) {
             return TraitMatchOutcome::NotMatched;
         }
-        let trait_impls = self.trait_impls.clone();
         let mut saw_depth_exceeded = false;
-        for imp in &trait_impls {
+        for imp in &self.trait_impls {
             if !self.is_std_iter_close_trait(imp.trait_ref) {
                 continue;
             }
             let Some((_, fn_ref)) = imp.methods.iter().find(|(n, _)| n == "close") else {
                 continue;
             };
-            let impl_args = match self.match_impl_depth(imp, shallow, env_generics, types, 0) {
-                TraitMatchOutcome::Matched(args) => args,
-                TraitMatchOutcome::NotMatched => continue,
-                TraitMatchOutcome::DepthExceeded => {
-                    saw_depth_exceeded = true;
-                    continue;
-                }
-            };
+            let impl_args =
+                match self.match_impl_depth(imp, shallow, env_generics, types, 0, &mut memo) {
+                    TraitMatchOutcome::Matched(args) => args,
+                    TraitMatchOutcome::NotMatched => continue,
+                    TraitMatchOutcome::DepthExceeded => {
+                        saw_depth_exceeded = true;
+                        continue;
+                    }
+                };
             let decl = self.func(*fn_ref);
             if decl.params.len() == 1
                 && decl.generics.len() == impl_args.len()
@@ -930,15 +947,22 @@ impl<'a> Items<'a> {
         env_generics: &[GenericInfo],
         types: &mut Types,
         depth: u32,
+        memo: &mut SolveMemo,
     ) -> TraitMatchOutcome<Vec<Ty>> {
+        let key = (imp as *const TraitImplDecl as usize, self_ty);
+        if let Some(cached) = memo.impl_match.get(&key) {
+            return cached.clone();
+        }
         if depth > 64 {
             return TraitMatchOutcome::DepthExceeded;
         }
         let mut bindings: Vec<Option<Ty>> = vec![None; imp.generics.len()];
         if !match_template(imp.target, self_ty, types, &mut bindings) {
+            memo.impl_match.insert(key, TraitMatchOutcome::NotMatched);
             return TraitMatchOutcome::NotMatched;
         }
         let Some(impl_args) = bindings.into_iter().collect::<Option<Vec<Ty>>>() else {
+            memo.impl_match.insert(key, TraitMatchOutcome::NotMatched);
             return TraitMatchOutcome::NotMatched;
         };
         // Verify all generic parameter bounds on the impl block.
@@ -948,6 +972,31 @@ impl<'a> Items<'a> {
                 continue;
             }
             if g.copy && !self.is_copy_in_env(arg_shallow, env_generics, types) {
+                memo.impl_match.insert(key, TraitMatchOutcome::NotMatched);
+                return TraitMatchOutcome::NotMatched;
+            }
+            if g.send && !self.is_send(arg_shallow, env_generics, types) {
+                memo.impl_match.insert(key, TraitMatchOutcome::NotMatched);
+                return TraitMatchOutcome::NotMatched;
+            }
+            if g.share && !self.is_share(arg_shallow, env_generics, types) {
+                memo.impl_match.insert(key, TraitMatchOutcome::NotMatched);
+                return TraitMatchOutcome::NotMatched;
+            }
+            if let Some((want_k, wp, wr)) = &g.callable
+                && !self.satisfies_callable_bound_depth(
+                    arg_shallow,
+                    *want_k,
+                    wp,
+                    *wr,
+                    &impl_args,
+                    env_generics,
+                    types,
+                    depth,
+                    memo,
+                )
+            {
+                memo.impl_match.insert(key, TraitMatchOutcome::NotMatched);
                 return TraitMatchOutcome::NotMatched;
             }
             for bound in &g.traits {
@@ -970,9 +1019,13 @@ impl<'a> Items<'a> {
                     env_generics,
                     types,
                     depth + 1,
+                    memo,
                 ) {
                     BoundCheckOutcome::Satisfied => {}
-                    BoundCheckOutcome::NotSatisfied => return TraitMatchOutcome::NotMatched,
+                    BoundCheckOutcome::NotSatisfied => {
+                        memo.impl_match.insert(key, TraitMatchOutcome::NotMatched);
+                        return TraitMatchOutcome::NotMatched;
+                    }
                     BoundCheckOutcome::DepthExceeded => return TraitMatchOutcome::DepthExceeded,
                 }
             }
@@ -999,13 +1052,19 @@ impl<'a> Items<'a> {
                 env_generics,
                 types,
                 depth + 1,
+                memo,
             ) {
                 BoundCheckOutcome::Satisfied => {}
-                BoundCheckOutcome::NotSatisfied => return TraitMatchOutcome::NotMatched,
+                BoundCheckOutcome::NotSatisfied => {
+                    memo.impl_match.insert(key, TraitMatchOutcome::NotMatched);
+                    return TraitMatchOutcome::NotMatched;
+                }
                 BoundCheckOutcome::DepthExceeded => return TraitMatchOutcome::DepthExceeded,
             }
         }
-        TraitMatchOutcome::Matched(impl_args)
+        let outcome = TraitMatchOutcome::Matched(impl_args);
+        memo.impl_match.insert(key, outcome.clone());
+        outcome
     }
 
     /// Returns instantiated bounds for a non-callable `-> #Trait` opaque return.
@@ -1044,8 +1103,9 @@ impl<'a> Items<'a> {
         env_generics: &[GenericInfo],
         types: &mut Types,
     ) -> bool {
+        let mut memo = SolveMemo::default();
         matches!(
-            self.satisfies_trait_bound_depth(self_ty, bound, env_generics, types, 0),
+            self.satisfies_trait_bound_depth(self_ty, bound, env_generics, types, 0, &mut memo),
             BoundCheckOutcome::Satisfied
         )
     }
@@ -1057,11 +1117,12 @@ impl<'a> Items<'a> {
         env_generics: &[GenericInfo],
         types: &mut Types,
         depth: u32,
+        memo: &mut SolveMemo,
     ) -> BoundCheckOutcome {
         if depth > 64 {
             return BoundCheckOutcome::DepthExceeded;
         }
-        let self_ty = self.normalize_ty_in_env(self_ty, env_generics, types);
+        let self_ty = self.normalize_ty_depth(self_ty, env_generics, types, 0, depth, memo);
         let self_ty = types.shallow(self_ty);
         if matches!(types.data(self_ty), TyData::Error) {
             return BoundCheckOutcome::Satisfied;
@@ -1069,13 +1130,27 @@ impl<'a> Items<'a> {
         let req_args: Vec<Ty> = bound
             .trait_args
             .iter()
-            .map(|t| self.normalize_ty_in_env(*t, env_generics, types))
+            .map(|t| self.normalize_ty_depth(*t, env_generics, types, 0, depth, memo))
             .collect();
         let req_assoc: Vec<(String, Ty)> = bound
             .assoc_bindings
             .iter()
-            .map(|(n, t)| (n.clone(), self.normalize_ty_in_env(*t, env_generics, types)))
+            .map(|(n, t)| {
+                (
+                    n.clone(),
+                    self.normalize_ty_depth(*t, env_generics, types, 0, depth, memo),
+                )
+            })
             .collect();
+        let sat_key: TraitSatKey = (
+            self_ty,
+            bound.trait_ref,
+            req_args.clone(),
+            req_assoc.clone(),
+        );
+        if let Some(&cached) = memo.trait_sat.get(&sat_key) {
+            return cached;
+        }
 
         // 1. Check generic parameter bounds or opaque return bounds and their transitive supertrait closure.
         let param_or_opaque_bounds: Option<Vec<TraitBound>> = match types.data(self_ty).clone() {
@@ -1121,7 +1196,7 @@ impl<'a> Items<'a> {
                     let ent_args: Vec<Ty> = entailed
                         .trait_args
                         .iter()
-                        .map(|t| self.normalize_ty_in_env(*t, env_generics, types))
+                        .map(|t| self.normalize_ty_depth(*t, env_generics, types, 0, depth, memo))
                         .collect();
                     if ent_args != req_args {
                         continue;
@@ -1130,7 +1205,8 @@ impl<'a> Items<'a> {
                         if let Some((_, rhs)) =
                             entailed.assoc_bindings.iter().find(|(n, _)| n == aname)
                         {
-                            let norm_rhs = self.normalize_ty_in_env(*rhs, env_generics, types);
+                            let norm_rhs =
+                                self.normalize_ty_depth(*rhs, env_generics, types, 0, depth, memo);
                             norm_rhs == *req_ty
                         } else {
                             let proj = types.intern(TyData::Assoc {
@@ -1138,11 +1214,13 @@ impl<'a> Items<'a> {
                                 trait_ref: Some(bound.trait_ref),
                                 name: aname.clone(),
                             });
-                            let norm_proj = self.normalize_ty_in_env(proj, env_generics, types);
+                            let norm_proj =
+                                self.normalize_ty_depth(proj, env_generics, types, 0, depth, memo);
                             norm_proj == *req_ty
                         }
                     });
                     if assoc_ok {
+                        memo.trait_sat.insert(sat_key, BoundCheckOutcome::Satisfied);
                         return BoundCheckOutcome::Satisfied;
                     }
                 }
@@ -1156,7 +1234,7 @@ impl<'a> Items<'a> {
                 continue;
             }
             let impl_args =
-                match self.match_impl_depth(imp, self_ty, env_generics, types, depth + 1) {
+                match self.match_impl_depth(imp, self_ty, env_generics, types, depth + 1, memo) {
                     TraitMatchOutcome::Matched(args) => args,
                     TraitMatchOutcome::NotMatched => continue,
                     TraitMatchOutcome::DepthExceeded => {
@@ -1169,7 +1247,7 @@ impl<'a> Items<'a> {
                 .iter()
                 .map(|t| {
                     let s = types.subst(*t, &impl_args);
-                    self.normalize_ty_in_env(s, env_generics, types)
+                    self.normalize_ty_depth(s, env_generics, types, 0, depth, memo)
                 })
                 .collect();
             if imp_targs != req_args {
@@ -1178,7 +1256,7 @@ impl<'a> Items<'a> {
             let assoc_ok = req_assoc.iter().all(|(aname, req_ty)| {
                 if let Some((_, rhs)) = imp.assoc_types.iter().find(|(n, _)| n == aname) {
                     let s = types.subst(*rhs, &impl_args);
-                    let norm = self.normalize_ty_in_env(s, env_generics, types);
+                    let norm = self.normalize_ty_depth(s, env_generics, types, 0, depth, memo);
                     norm == *req_ty
                 } else {
                     let proj = types.intern(TyData::Assoc {
@@ -1186,11 +1264,12 @@ impl<'a> Items<'a> {
                         trait_ref: None,
                         name: aname.clone(),
                     });
-                    let norm = self.normalize_ty_in_env(proj, env_generics, types);
+                    let norm = self.normalize_ty_depth(proj, env_generics, types, 0, depth, memo);
                     norm == *req_ty
                 }
             });
             if assoc_ok {
+                memo.trait_sat.insert(sat_key, BoundCheckOutcome::Satisfied);
                 return BoundCheckOutcome::Satisfied;
             }
         }
@@ -1198,6 +1277,8 @@ impl<'a> Items<'a> {
         if saw_depth_exceeded {
             BoundCheckOutcome::DepthExceeded
         } else {
+            memo.trait_sat
+                .insert(sat_key, BoundCheckOutcome::NotSatisfied);
             BoundCheckOutcome::NotSatisfied
         }
     }
@@ -1621,7 +1702,8 @@ impl<'a> Items<'a> {
     /// Normalizes associated type projections (`Drain<Item>.Item -> Item`, etc.)
     /// wherever the base type matches a declared trait impl.
     pub fn normalize_ty(&self, ty: Ty, types: &mut Types) -> Ty {
-        self.normalize_ty_depth(ty, &[], types, 0)
+        let mut memo = SolveMemo::default();
+        self.normalize_ty_depth(ty, &[], types, 0, 0, &mut memo)
     }
 
     /// Normalizes associated type projections under generic environment `env_generics`
@@ -1632,76 +1714,54 @@ impl<'a> Items<'a> {
         env_generics: &[GenericInfo],
         types: &mut Types,
     ) -> Ty {
-        self.normalize_ty_depth(ty, env_generics, types, 0)
+        let mut memo = SolveMemo::default();
+        self.normalize_ty_depth(ty, env_generics, types, 0, 0, &mut memo)
     }
 
-    fn callable_output_ty(
+    /// Resolves the callable signature `(kind, params, result)` of `ty` under `env_generics`,
+    /// implementing closure borrow forwarding (`F^: Fn^`, `F~: Fn^ | Fn~`, never forwarding `Fn` once)
+    /// and plain `FnPtr` satisfying `Fn^` (`spec/traits.md §2.1, §2.4`).
+    pub fn callable_sig_in_env(
         &self,
         base: Ty,
         env_generics: &[GenericInfo],
         types: &mut Types,
-    ) -> Option<Ty> {
+    ) -> Option<(ClosureKind, Vec<Ty>, Ty)> {
         let base = types.shallow(base);
         match types.data(base).clone() {
-            TyData::Closure { result, .. }
-            | TyData::FnPtr { result, .. }
-            | TyData::ImplCallable { result, .. } => Some(result),
+            TyData::Closure {
+                kind,
+                params,
+                result,
+                ..
+            }
+            | TyData::ImplCallable {
+                kind,
+                params,
+                result,
+                ..
+            } => Some((kind, params, result)),
+            TyData::FnPtr { params, result } => Some((ClosureKind::Fn, params, result)),
             TyData::Ref {
                 mutable, pointee, ..
             } => {
-                let inner_kind = match types.data(types.shallow(pointee)).clone() {
-                    TyData::Closure { kind, .. } | TyData::ImplCallable { kind, .. } => Some(kind),
-                    TyData::FnPtr { .. } => Some(ClosureKind::Fn),
-                    TyData::Param(idx) => env_generics
-                        .get(idx as usize)
-                        .and_then(|g| g.callable.as_ref())
-                        .map(|(k, _, _)| *k),
-                    TyData::OpaqueReturn { owner, owner_args } => self
-                        .opaque_return_bounds(owner, &owner_args, types)
-                        .and_then(|g| g.callable.map(|(k, _, _)| k)),
-                    TyData::Unit
-                    | TyData::Bool
-                    | TyData::Never
-                    | TyData::Int(_)
-                    | TyData::Float(_)
-                    | TyData::Adt { .. }
-                    | TyData::Tuple(_)
-                    | TyData::Union(_)
-                    | TyData::Array { .. }
-                    | TyData::Slice(_)
-                    | TyData::Ref { .. }
-                    | TyData::ScopePtr { .. }
-                    | TyData::RawPtr { .. }
-                    | TyData::Opaque(_)
-                    | TyData::ErrorUnion { .. }
-                    | TyData::Dyn { .. }
-                    | TyData::BoxDyn { .. }
-                    | TyData::SelfParam
-                    | TyData::Assoc { .. }
-                    | TyData::ArrayConst { .. }
-                    | TyData::ConstParam(_)
-                    | TyData::ConstU32(_)
-                    | TyData::Type
-                    | TyData::Var(_)
-                    | TyData::Error => None,
+                let (inner_kind, params, result) =
+                    self.callable_sig_in_env(pointee, env_generics, types)?;
+                let forwarded_kind = match (mutable, inner_kind) {
+                    (false, ClosureKind::Fn) => Some(ClosureKind::Fn),
+                    (true, ClosureKind::Fn) => Some(ClosureKind::Fn),
+                    (true, ClosureKind::FnMut) => Some(ClosureKind::FnMut),
+                    (false, ClosureKind::FnMut | ClosureKind::FnOnce)
+                    | (true, ClosureKind::FnOnce) => None,
                 }?;
-                let forwarded_ok = matches!(
-                    (mutable, inner_kind),
-                    (false, ClosureKind::Fn) | (true, ClosureKind::Fn | ClosureKind::FnMut)
-                );
-                if forwarded_ok {
-                    self.callable_output_ty(pointee, env_generics, types)
-                } else {
-                    None
-                }
+                Some((forwarded_kind, params, result))
             }
             TyData::Param(idx) => env_generics
                 .get(idx as usize)
-                .and_then(|g| g.callable.as_ref())
-                .map(|(_, _, res)| *res),
+                .and_then(|g| g.callable.clone()),
             TyData::OpaqueReturn { owner, owner_args } => self
                 .opaque_return_bounds(owner, &owner_args, types)
-                .and_then(|g| g.callable.map(|(_, _, res)| res)),
+                .and_then(|g| g.callable),
             TyData::Unit
             | TyData::Bool
             | TyData::Never
@@ -1729,105 +1789,280 @@ impl<'a> Items<'a> {
         }
     }
 
+    /// Single source of truth for checking whether `ty` satisfies a callable bound
+    /// `(want_k, want_params, want_result)` after substituting `subst_args` under `env_generics`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn satisfies_callable_bound(
+        &self,
+        ty: Ty,
+        want_k: ClosureKind,
+        want_params: &[Ty],
+        want_result: Ty,
+        subst_args: &[Ty],
+        env_generics: &[GenericInfo],
+        types: &mut Types,
+    ) -> bool {
+        let mut memo = SolveMemo::default();
+        self.satisfies_callable_bound_depth(
+            ty,
+            want_k,
+            want_params,
+            want_result,
+            subst_args,
+            env_generics,
+            types,
+            0,
+            &mut memo,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn satisfies_callable_bound_depth(
+        &self,
+        ty: Ty,
+        want_k: ClosureKind,
+        want_params: &[Ty],
+        want_result: Ty,
+        subst_args: &[Ty],
+        env_generics: &[GenericInfo],
+        types: &mut Types,
+        solve_depth: u32,
+        memo: &mut SolveMemo,
+    ) -> bool {
+        let resolved = self.normalize_ty_depth(ty, env_generics, types, 0, solve_depth, memo);
+        let resolved = types.shallow(resolved);
+        if matches!(types.data(resolved), TyData::Error | TyData::Var(_)) {
+            return true;
+        }
+        let Some((got_k, got_params, got_res)) =
+            self.callable_sig_in_env(resolved, env_generics, types)
+        else {
+            return false;
+        };
+        let kind_ok = matches!(
+            (got_k, want_k),
+            (ClosureKind::Fn, _)
+                | (ClosureKind::FnMut, ClosureKind::FnMut | ClosureKind::FnOnce)
+                | (ClosureKind::FnOnce, ClosureKind::FnOnce)
+        );
+        if !kind_ok || got_params.len() != want_params.len() {
+            return false;
+        }
+        for (&gp, &wp) in got_params.iter().zip(want_params.iter()) {
+            let gp_n = self.normalize_ty_depth(gp, env_generics, types, 0, solve_depth, memo);
+            let gp_n = types.erase_regions(gp_n);
+            let wp_s = types.subst(wp, subst_args);
+            let wp_n = self.normalize_ty_depth(wp_s, env_generics, types, 0, solve_depth, memo);
+            let wp_n = types.erase_regions(wp_n);
+            if matches!(types.data(gp_n), TyData::Error | TyData::Var(_))
+                || matches!(types.data(wp_n), TyData::Error | TyData::Var(_))
+            {
+                continue;
+            }
+            if gp_n != wp_n {
+                return false;
+            }
+        }
+        let gr_n = self.normalize_ty_depth(got_res, env_generics, types, 0, solve_depth, memo);
+        let gr_n = types.erase_regions(gr_n);
+        let wr_s = types.subst(want_result, subst_args);
+        let wr_n = self.normalize_ty_depth(wr_s, env_generics, types, 0, solve_depth, memo);
+        let wr_n = types.erase_regions(wr_n);
+        if matches!(types.data(gr_n), TyData::Error | TyData::Var(_))
+            || matches!(types.data(wr_n), TyData::Error | TyData::Var(_))
+        {
+            return true;
+        }
+        gr_n == wr_n
+    }
+
+    fn callable_output_ty(
+        &self,
+        base: Ty,
+        env_generics: &[GenericInfo],
+        types: &mut Types,
+    ) -> Option<Ty> {
+        self.callable_sig_in_env(base, env_generics, types)
+            .map(|(_, _, r)| r)
+    }
+
     fn normalize_ty_depth(
         &self,
         ty: Ty,
         env_generics: &[GenericInfo],
         types: &mut Types,
-        depth: u32,
+        norm_depth: u32,
+        solve_depth: u32,
+        memo: &mut SolveMemo,
     ) -> Ty {
-        if depth > 32 {
+        let ty = types.shallow(ty);
+        if matches!(
+            types.data(ty),
+            TyData::Unit
+                | TyData::Type
+                | TyData::ConstParam(_)
+                | TyData::ConstU32(_)
+                | TyData::Bool
+                | TyData::Never
+                | TyData::Int(_)
+                | TyData::Float(_)
+                | TyData::Dyn { .. }
+                | TyData::BoxDyn { .. }
+                | TyData::Param(_)
+                | TyData::SelfParam
+                | TyData::Var(_)
+                | TyData::Error
+                | TyData::Opaque(
+                    OpaqueKind::ForeignHandle
+                        | OpaqueKind::CVoid
+                        | OpaqueKind::SyncCell(_)
+                        | OpaqueKind::ScopeArena(_)
+                        | OpaqueKind::PoolKey(_)
+                        | OpaqueKind::AsyncTaskScope(_)
+                        | OpaqueKind::AsyncTaskGroup,
+                )
+        ) {
             return ty;
         }
-        let ty = types.shallow(ty);
-        match types.data(ty).clone() {
+        if let Some(&cached) = memo.norm.get(&ty) {
+            return cached;
+        }
+        if norm_depth > 64 || solve_depth > 64 {
+            return ty;
+        }
+        let mut cacheable = true;
+        let out = match types.data(ty).clone() {
             TyData::Assoc {
                 base,
                 trait_ref,
                 name,
             } => {
-                let base = self.normalize_ty_depth(base, env_generics, types, depth + 1);
+                let base = self.normalize_ty_depth(
+                    base,
+                    env_generics,
+                    types,
+                    norm_depth + 1,
+                    solve_depth,
+                    memo,
+                );
+                let mut resolved = None;
                 if trait_ref.is_none()
                     && name == "Output"
                     && let Some(out_ty) = self.callable_output_ty(base, env_generics, types)
                     && out_ty != ty
                 {
-                    return self.normalize_ty_depth(out_ty, env_generics, types, depth + 1);
+                    resolved = Some(self.normalize_ty_depth(
+                        out_ty,
+                        env_generics,
+                        types,
+                        norm_depth + 1,
+                        solve_depth,
+                        memo,
+                    ));
                 }
                 // 1. Check generic parameter or opaque return associated type equality bindings in scope.
-                let assoc_source_bounds: Option<Vec<TraitBound>> = match types
-                    .data(types.shallow(base))
-                    .clone()
-                {
-                    TyData::Param(idx) => env_generics.get(idx as usize).map(|g| g.traits.clone()),
-                    TyData::OpaqueReturn { owner, owner_args } => self
-                        .opaque_return_bounds(owner, &owner_args, types)
-                        .map(|g| g.traits),
-                    TyData::Unit
-                    | TyData::Bool
-                    | TyData::Never
-                    | TyData::Int(_)
-                    | TyData::Float(_)
-                    | TyData::Adt { .. }
-                    | TyData::Tuple(_)
-                    | TyData::Union(_)
-                    | TyData::Array { .. }
-                    | TyData::Slice(_)
-                    | TyData::Ref { .. }
-                    | TyData::ScopePtr { .. }
-                    | TyData::RawPtr { .. }
-                    | TyData::Opaque(_)
-                    | TyData::ErrorUnion { .. }
-                    | TyData::FnPtr { .. }
-                    | TyData::Closure { .. }
-                    | TyData::ImplCallable { .. }
-                    | TyData::Dyn { .. }
-                    | TyData::BoxDyn { .. }
-                    | TyData::SelfParam
-                    | TyData::Assoc { .. }
-                    | TyData::ArrayConst { .. }
-                    | TyData::ConstParam(_)
-                    | TyData::ConstU32(_)
-                    | TyData::Type
-                    | TyData::Var(_)
-                    | TyData::Error => None,
-                };
-                if let Some(declared_bounds) = assoc_source_bounds {
-                    for g_bound in &declared_bounds {
-                        for entailed in self.supertrait_closure(g_bound, Some(base), types) {
-                            if trait_ref.is_some_and(|tr| tr != entailed.trait_ref) {
-                                continue;
+                if resolved.is_none() {
+                    let assoc_source_bounds: Option<Vec<TraitBound>> =
+                        match types.data(types.shallow(base)).clone() {
+                            TyData::Param(idx) => {
+                                env_generics.get(idx as usize).map(|g| g.traits.clone())
                             }
-                            if let Some((_, rhs)) =
-                                entailed.assoc_bindings.iter().find(|(n, _)| *n == name)
-                            {
-                                return self.normalize_ty_depth(
-                                    *rhs,
-                                    env_generics,
-                                    types,
-                                    depth + 1,
-                                );
+                            TyData::OpaqueReturn { owner, owner_args } => self
+                                .opaque_return_bounds(owner, &owner_args, types)
+                                .map(|g| g.traits),
+                            TyData::Unit
+                            | TyData::Bool
+                            | TyData::Never
+                            | TyData::Int(_)
+                            | TyData::Float(_)
+                            | TyData::Adt { .. }
+                            | TyData::Tuple(_)
+                            | TyData::Union(_)
+                            | TyData::Array { .. }
+                            | TyData::Slice(_)
+                            | TyData::Ref { .. }
+                            | TyData::ScopePtr { .. }
+                            | TyData::RawPtr { .. }
+                            | TyData::Opaque(_)
+                            | TyData::ErrorUnion { .. }
+                            | TyData::FnPtr { .. }
+                            | TyData::Closure { .. }
+                            | TyData::ImplCallable { .. }
+                            | TyData::Dyn { .. }
+                            | TyData::BoxDyn { .. }
+                            | TyData::SelfParam
+                            | TyData::Assoc { .. }
+                            | TyData::ArrayConst { .. }
+                            | TyData::ConstParam(_)
+                            | TyData::ConstU32(_)
+                            | TyData::Type
+                            | TyData::Var(_)
+                            | TyData::Error => None,
+                        };
+                    if let Some(declared_bounds) = assoc_source_bounds {
+                        'outer: for g_bound in &declared_bounds {
+                            for entailed in self.supertrait_closure(g_bound, Some(base), types) {
+                                if trait_ref.is_some_and(|tr| tr != entailed.trait_ref) {
+                                    continue;
+                                }
+                                if let Some((_, rhs)) =
+                                    entailed.assoc_bindings.iter().find(|(n, _)| *n == name)
+                                {
+                                    resolved = Some(self.normalize_ty_depth(
+                                        *rhs,
+                                        env_generics,
+                                        types,
+                                        norm_depth + 1,
+                                        solve_depth,
+                                        memo,
+                                    ));
+                                    break 'outer;
+                                }
                             }
                         }
                     }
                 }
                 // 2. Check declared trait impls (respecting trait_ref when qualified).
-                for imp in &self.trait_impls {
-                    if trait_ref.is_some_and(|tr| tr != imp.trait_ref) {
-                        continue;
-                    }
-                    if let Some((_, rhs)) = imp.assoc_types.iter().find(|(n, _)| *n == name)
-                        && let TraitMatchOutcome::Matched(impl_args) =
-                            self.match_impl_depth(imp, base, env_generics, types, 0)
-                    {
-                        let subst = types.subst(*rhs, &impl_args);
-                        return self.normalize_ty_depth(subst, env_generics, types, depth + 1);
+                if resolved.is_none() {
+                    for imp in &self.trait_impls {
+                        if trait_ref.is_some_and(|tr| tr != imp.trait_ref) {
+                            continue;
+                        }
+                        if let Some((_, rhs)) = imp.assoc_types.iter().find(|(n, _)| *n == name) {
+                            match self.match_impl_depth(
+                                imp,
+                                base,
+                                env_generics,
+                                types,
+                                solve_depth + 1,
+                                memo,
+                            ) {
+                                TraitMatchOutcome::Matched(impl_args) => {
+                                    let subst = types.subst(*rhs, &impl_args);
+                                    resolved = Some(self.normalize_ty_depth(
+                                        subst,
+                                        env_generics,
+                                        types,
+                                        norm_depth + 1,
+                                        solve_depth + 1,
+                                        memo,
+                                    ));
+                                    break;
+                                }
+                                TraitMatchOutcome::NotMatched => {}
+                                TraitMatchOutcome::DepthExceeded => {
+                                    cacheable = false;
+                                }
+                            }
+                        }
                     }
                 }
-                types.intern(TyData::Assoc {
-                    base,
-                    trait_ref,
-                    name,
+                resolved.unwrap_or_else(|| {
+                    types.intern(TyData::Assoc {
+                        base,
+                        trait_ref,
+                        name,
+                    })
                 })
             }
             TyData::Adt {
@@ -1838,7 +2073,16 @@ impl<'a> Items<'a> {
             } => {
                 let args = args
                     .into_iter()
-                    .map(|a| self.normalize_ty_depth(a, env_generics, types, depth + 1))
+                    .map(|a| {
+                        self.normalize_ty_depth(
+                            a,
+                            env_generics,
+                            types,
+                            norm_depth + 1,
+                            solve_depth,
+                            memo,
+                        )
+                    })
                     .collect();
                 types.intern(TyData::Adt {
                     adt,
@@ -1850,16 +2094,39 @@ impl<'a> Items<'a> {
             TyData::Tuple(items) => {
                 let items = items
                     .into_iter()
-                    .map(|a| self.normalize_ty_depth(a, env_generics, types, depth + 1))
+                    .map(|a| {
+                        self.normalize_ty_depth(
+                            a,
+                            env_generics,
+                            types,
+                            norm_depth + 1,
+                            solve_depth,
+                            memo,
+                        )
+                    })
                     .collect();
                 types.intern(TyData::Tuple(items))
             }
             TyData::Array { element, length } => {
-                let element = self.normalize_ty_depth(element, env_generics, types, depth + 1);
+                let element = self.normalize_ty_depth(
+                    element,
+                    env_generics,
+                    types,
+                    norm_depth + 1,
+                    solve_depth,
+                    memo,
+                );
                 types.intern(TyData::Array { element, length })
             }
             TyData::Slice(element) => {
-                let element = self.normalize_ty_depth(element, env_generics, types, depth + 1);
+                let element = self.normalize_ty_depth(
+                    element,
+                    env_generics,
+                    types,
+                    norm_depth + 1,
+                    solve_depth,
+                    memo,
+                );
                 types.intern(TyData::Slice(element))
             }
             TyData::Ref {
@@ -1867,7 +2134,14 @@ impl<'a> Items<'a> {
                 mutable,
                 pointee,
             } => {
-                let pointee = self.normalize_ty_depth(pointee, env_generics, types, depth + 1);
+                let pointee = self.normalize_ty_depth(
+                    pointee,
+                    env_generics,
+                    types,
+                    norm_depth + 1,
+                    solve_depth,
+                    memo,
+                );
                 types.intern(TyData::Ref {
                     region,
                     mutable,
@@ -1879,7 +2153,14 @@ impl<'a> Items<'a> {
                 addr,
                 pointee,
             } => {
-                let pointee = self.normalize_ty_depth(pointee, env_generics, types, depth + 1);
+                let pointee = self.normalize_ty_depth(
+                    pointee,
+                    env_generics,
+                    types,
+                    norm_depth + 1,
+                    solve_depth,
+                    memo,
+                );
                 types.intern(TyData::ScopePtr {
                     scope,
                     addr,
@@ -1887,46 +2168,118 @@ impl<'a> Items<'a> {
                 })
             }
             TyData::RawPtr { write, pointee } => {
-                let pointee = self.normalize_ty_depth(pointee, env_generics, types, depth + 1);
+                let pointee = self.normalize_ty_depth(
+                    pointee,
+                    env_generics,
+                    types,
+                    norm_depth + 1,
+                    solve_depth,
+                    memo,
+                );
                 types.intern(TyData::RawPtr { write, pointee })
             }
             TyData::Opaque(OpaqueKind::Mutex(elem)) => {
-                let elem = self.normalize_ty_depth(elem, env_generics, types, depth + 1);
+                let elem = self.normalize_ty_depth(
+                    elem,
+                    env_generics,
+                    types,
+                    norm_depth + 1,
+                    solve_depth,
+                    memo,
+                );
                 types.intern(TyData::Opaque(OpaqueKind::Mutex(elem)))
             }
             TyData::Opaque(OpaqueKind::MutexGuard(elem)) => {
-                let elem = self.normalize_ty_depth(elem, env_generics, types, depth + 1);
+                let elem = self.normalize_ty_depth(
+                    elem,
+                    env_generics,
+                    types,
+                    norm_depth + 1,
+                    solve_depth,
+                    memo,
+                );
                 types.intern(TyData::Opaque(OpaqueKind::MutexGuard(elem)))
             }
             TyData::Opaque(OpaqueKind::Pool(elem)) => {
-                let elem = self.normalize_ty_depth(elem, env_generics, types, depth + 1);
+                let elem = self.normalize_ty_depth(
+                    elem,
+                    env_generics,
+                    types,
+                    norm_depth + 1,
+                    solve_depth,
+                    memo,
+                );
                 types.intern(TyData::Opaque(OpaqueKind::Pool(elem)))
             }
             TyData::Opaque(OpaqueKind::Vec(elem)) => {
-                let elem = self.normalize_ty_depth(elem, env_generics, types, depth + 1);
+                let elem = self.normalize_ty_depth(
+                    elem,
+                    env_generics,
+                    types,
+                    norm_depth + 1,
+                    solve_depth,
+                    memo,
+                );
                 types.intern(TyData::Opaque(OpaqueKind::Vec(elem)))
             }
             TyData::Opaque(OpaqueKind::VecIntoIter(elem)) => {
-                let elem = self.normalize_ty_depth(elem, env_generics, types, depth + 1);
+                let elem = self.normalize_ty_depth(
+                    elem,
+                    env_generics,
+                    types,
+                    norm_depth + 1,
+                    solve_depth,
+                    memo,
+                );
                 types.intern(TyData::Opaque(OpaqueKind::VecIntoIter(elem)))
             }
             TyData::Opaque(OpaqueKind::Cell(elem)) => {
-                let elem = self.normalize_ty_depth(elem, env_generics, types, depth + 1);
+                let elem = self.normalize_ty_depth(
+                    elem,
+                    env_generics,
+                    types,
+                    norm_depth + 1,
+                    solve_depth,
+                    memo,
+                );
                 types.intern(TyData::Opaque(OpaqueKind::Cell(elem)))
             }
             TyData::Opaque(OpaqueKind::ForeignCallback { params, result }) => {
                 let params = params
                     .into_iter()
-                    .map(|a| self.normalize_ty_depth(a, env_generics, types, depth + 1))
+                    .map(|a| {
+                        self.normalize_ty_depth(
+                            a,
+                            env_generics,
+                            types,
+                            norm_depth + 1,
+                            solve_depth,
+                            memo,
+                        )
+                    })
                     .collect();
-                let result = self.normalize_ty_depth(result, env_generics, types, depth + 1);
+                let result = self.normalize_ty_depth(
+                    result,
+                    env_generics,
+                    types,
+                    norm_depth + 1,
+                    solve_depth,
+                    memo,
+                );
                 types.intern(TyData::Opaque(OpaqueKind::ForeignCallback {
                     params,
                     result,
                 }))
             }
             TyData::Opaque(OpaqueKind::AsyncTask { region, result }) => {
-                let result = self.normalize_ty_depth(result, env_generics, types, depth + 1);
+                let result = self.normalize_ty_depth(
+                    result,
+                    env_generics,
+                    types,
+                    norm_depth + 1,
+                    solve_depth,
+                    memo,
+                );
                 types.intern(TyData::Opaque(OpaqueKind::AsyncTask { region, result }))
             }
             TyData::Opaque(OpaqueKind::AsyncTaskReservation {
@@ -1938,13 +2291,38 @@ impl<'a> Items<'a> {
             }) => {
                 let type_args = type_args
                     .into_iter()
-                    .map(|t| self.normalize_ty_depth(t, env_generics, types, depth + 1))
+                    .map(|t| {
+                        self.normalize_ty_depth(
+                            t,
+                            env_generics,
+                            types,
+                            norm_depth + 1,
+                            solve_depth,
+                            memo,
+                        )
+                    })
                     .collect();
                 let params = params
                     .into_iter()
-                    .map(|t| self.normalize_ty_depth(t, env_generics, types, depth + 1))
+                    .map(|t| {
+                        self.normalize_ty_depth(
+                            t,
+                            env_generics,
+                            types,
+                            norm_depth + 1,
+                            solve_depth,
+                            memo,
+                        )
+                    })
                     .collect();
-                let result = self.normalize_ty_depth(result, env_generics, types, depth + 1);
+                let result = self.normalize_ty_depth(
+                    result,
+                    env_generics,
+                    types,
+                    norm_depth + 1,
+                    solve_depth,
+                    memo,
+                );
                 types.intern(TyData::Opaque(OpaqueKind::AsyncTaskReservation {
                     region,
                     target_fn,
@@ -1965,21 +2343,60 @@ impl<'a> Items<'a> {
             TyData::Union(items) => {
                 let items = items
                     .into_iter()
-                    .map(|a| self.normalize_ty_depth(a, env_generics, types, depth + 1))
+                    .map(|a| {
+                        self.normalize_ty_depth(
+                            a,
+                            env_generics,
+                            types,
+                            norm_depth + 1,
+                            solve_depth,
+                            memo,
+                        )
+                    })
                     .collect();
                 types.canonicalize_union_raw(items)
             }
             TyData::ErrorUnion { ok, err } => {
-                let ok = self.normalize_ty_depth(ok, env_generics, types, depth + 1);
-                let err = self.normalize_ty_depth(err, env_generics, types, depth + 1);
+                let ok = self.normalize_ty_depth(
+                    ok,
+                    env_generics,
+                    types,
+                    norm_depth + 1,
+                    solve_depth,
+                    memo,
+                );
+                let err = self.normalize_ty_depth(
+                    err,
+                    env_generics,
+                    types,
+                    norm_depth + 1,
+                    solve_depth,
+                    memo,
+                );
                 types.intern(TyData::ErrorUnion { ok, err })
             }
             TyData::FnPtr { params, result } => {
                 let params = params
                     .into_iter()
-                    .map(|a| self.normalize_ty_depth(a, env_generics, types, depth + 1))
+                    .map(|a| {
+                        self.normalize_ty_depth(
+                            a,
+                            env_generics,
+                            types,
+                            norm_depth + 1,
+                            solve_depth,
+                            memo,
+                        )
+                    })
                     .collect();
-                let result = self.normalize_ty_depth(result, env_generics, types, depth + 1);
+                let result = self.normalize_ty_depth(
+                    result,
+                    env_generics,
+                    types,
+                    norm_depth + 1,
+                    solve_depth,
+                    memo,
+                );
                 types.intern(TyData::FnPtr { params, result })
             }
             TyData::Closure {
@@ -1992,13 +2409,38 @@ impl<'a> Items<'a> {
             } => {
                 let owner_args = owner_args
                     .into_iter()
-                    .map(|a| self.normalize_ty_depth(a, env_generics, types, depth + 1))
+                    .map(|a| {
+                        self.normalize_ty_depth(
+                            a,
+                            env_generics,
+                            types,
+                            norm_depth + 1,
+                            solve_depth,
+                            memo,
+                        )
+                    })
                     .collect();
                 let params = params
                     .into_iter()
-                    .map(|a| self.normalize_ty_depth(a, env_generics, types, depth + 1))
+                    .map(|a| {
+                        self.normalize_ty_depth(
+                            a,
+                            env_generics,
+                            types,
+                            norm_depth + 1,
+                            solve_depth,
+                            memo,
+                        )
+                    })
                     .collect();
-                let result = self.normalize_ty_depth(result, env_generics, types, depth + 1);
+                let result = self.normalize_ty_depth(
+                    result,
+                    env_generics,
+                    types,
+                    norm_depth + 1,
+                    solve_depth,
+                    memo,
+                );
                 types.intern(TyData::Closure {
                     owner,
                     id,
@@ -2017,13 +2459,38 @@ impl<'a> Items<'a> {
             } => {
                 let owner_args = owner_args
                     .into_iter()
-                    .map(|a| self.normalize_ty_depth(a, env_generics, types, depth + 1))
+                    .map(|a| {
+                        self.normalize_ty_depth(
+                            a,
+                            env_generics,
+                            types,
+                            norm_depth + 1,
+                            solve_depth,
+                            memo,
+                        )
+                    })
                     .collect();
                 let params = params
                     .into_iter()
-                    .map(|a| self.normalize_ty_depth(a, env_generics, types, depth + 1))
+                    .map(|a| {
+                        self.normalize_ty_depth(
+                            a,
+                            env_generics,
+                            types,
+                            norm_depth + 1,
+                            solve_depth,
+                            memo,
+                        )
+                    })
                     .collect();
-                let result = self.normalize_ty_depth(result, env_generics, types, depth + 1);
+                let result = self.normalize_ty_depth(
+                    result,
+                    env_generics,
+                    types,
+                    norm_depth + 1,
+                    solve_depth,
+                    memo,
+                );
                 types.intern(TyData::ImplCallable {
                     owner,
                     owner_args,
@@ -2035,13 +2502,36 @@ impl<'a> Items<'a> {
             TyData::OpaqueReturn { owner, owner_args } => {
                 let owner_args = owner_args
                     .into_iter()
-                    .map(|a| self.normalize_ty_depth(a, env_generics, types, depth + 1))
+                    .map(|a| {
+                        self.normalize_ty_depth(
+                            a,
+                            env_generics,
+                            types,
+                            norm_depth + 1,
+                            solve_depth,
+                            memo,
+                        )
+                    })
                     .collect();
                 types.intern(TyData::OpaqueReturn { owner, owner_args })
             }
             TyData::ArrayConst { element, length } => {
-                let element = self.normalize_ty_depth(element, env_generics, types, depth + 1);
-                let length = self.normalize_ty_depth(length, env_generics, types, depth + 1);
+                let element = self.normalize_ty_depth(
+                    element,
+                    env_generics,
+                    types,
+                    norm_depth + 1,
+                    solve_depth,
+                    memo,
+                );
+                let length = self.normalize_ty_depth(
+                    length,
+                    env_generics,
+                    types,
+                    norm_depth + 1,
+                    solve_depth,
+                    memo,
+                );
                 if let TyData::ConstU32(n) = *types.data(length) {
                     types.intern(TyData::Array { element, length: n })
                 } else {
@@ -2062,7 +2552,11 @@ impl<'a> Items<'a> {
             | TyData::SelfParam
             | TyData::Var(_)
             | TyData::Error => ty,
+        };
+        if cacheable {
+            memo.norm.insert(ty, out);
         }
+        out
     }
 }
 
@@ -2305,6 +2799,7 @@ pub fn collect_program<'a>(
         scope_addr: None,
         implicit_scope_param: false,
         min_align: None,
+        span: Span::default(),
     });
     let dyn_create_error_adt = AdtRef(1);
     items.adt_kinds.push(AdtKind::Enum);
@@ -2329,6 +2824,7 @@ pub fn collect_program<'a>(
         scope_addr: None,
         implicit_scope_param: false,
         min_align: None,
+        span: Span::default(),
     });
     let mutex_create_error_adt = MUTEX_CREATE_ERROR_ADT;
     items.adt_kinds.push(AdtKind::Enum);
@@ -2353,6 +2849,7 @@ pub fn collect_program<'a>(
         scope_addr: None,
         implicit_scope_param: false,
         min_align: None,
+        span: Span::default(),
     });
     let memory_order_adt = AdtRef(3);
     items.adt_kinds.push(AdtKind::Enum);
@@ -2399,6 +2896,7 @@ pub fn collect_program<'a>(
         scope_addr: None,
         implicit_scope_param: false,
         min_align: None,
+        span: Span::default(),
     });
     let alloc_error_adt = ALLOC_ERROR_ADT;
     items.adt_kinds.push(AdtKind::Record);
@@ -2437,6 +2935,7 @@ pub fn collect_program<'a>(
         scope_addr: None,
         implicit_scope_param: false,
         min_align: None,
+        span: Span::default(),
     });
     items.adt_scope_addrs.resize(items.adt_kinds.len(), None);
     items

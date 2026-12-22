@@ -44,7 +44,11 @@ impl Finalizer<'_, '_> {
                     if let Some(gb) = adt_bounds.get(i)
                         && !matches!(self.data(arg), TyData::Error | TyData::Var(_))
                     {
-                        let has_extra = gb.copy || gb.send || gb.share || !gb.traits.is_empty();
+                        let has_extra = gb.copy
+                            || gb.send
+                            || gb.share
+                            || !gb.traits.is_empty()
+                            || gb.callable.is_some();
                         if has_extra {
                             let before = self.diags.len();
                             if gb.copy
@@ -82,6 +86,28 @@ impl Finalizer<'_, '_> {
                                     span,
                                     format!(
                                         "type argument for `{adt_name}<{}>` must satisfy `Share`",
+                                        gb.name
+                                    ),
+                                ));
+                            }
+                            if self.diags.len() == before
+                                && let Some((want_k, wp, wr)) = &gb.callable
+                                && !self.items.satisfies_callable_bound(
+                                    arg,
+                                    *want_k,
+                                    wp,
+                                    *wr,
+                                    &args,
+                                    self.generics,
+                                    self.types,
+                                )
+                                && self.reported_linear_generic.insert(span)
+                            {
+                                self.diags.push(diag::error(
+                                    diag::GENERIC_BOUND,
+                                    span,
+                                    format!(
+                                        "type argument for `{adt_name}<{}>` does not satisfy callable bound",
                                         gb.name
                                     ),
                                 ));
@@ -468,6 +494,26 @@ impl Finalizer<'_, '_> {
                     diag::GENERIC_BOUND,
                     span,
                     format!("type argument for `{}` must satisfy `Share`", g.name),
+                ));
+            }
+            if let Some((want_k, wp, wr)) = &g.callable
+                && !self.items.satisfies_callable_bound(
+                    *a,
+                    *want_k,
+                    wp,
+                    *wr,
+                    subst_args,
+                    self.generics,
+                    self.types,
+                )
+            {
+                self.diags.push(diag::error(
+                    diag::GENERIC_BOUND,
+                    span,
+                    format!(
+                        "type argument for `{}` does not satisfy callable bound",
+                        g.name
+                    ),
                 ));
             }
             for bound in &g.traits {

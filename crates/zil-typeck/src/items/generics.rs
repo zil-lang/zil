@@ -112,6 +112,7 @@ fn is_wildcard_output_for(ty: Ty, param_idx: u32, types: &Types) -> bool {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn merge_generic_bound(
     target: &mut GenericInfo,
     target_param_idx: u32,
@@ -120,6 +121,7 @@ fn merge_generic_bound(
     types: &mut Types,
     span: Span,
     diags: &mut Vec<Diagnostic>,
+    reported_conflicts: &mut HashSet<(Span, u32)>,
 ) -> bool {
     let mut changed = false;
     if src.copy && !target.copy {
@@ -150,14 +152,16 @@ fn merge_generic_bound(
         };
         if !target.traits.contains(&sub_tb) {
             if target.traits.len() >= MAX_IMPLIED_BOUNDS_PER_PARAM {
-                diags.push(diag::error(
-                    diag::GENERIC_BOUND,
-                    span,
-                    format!(
-                        "implied trait bound expansion limit ({MAX_IMPLIED_BOUNDS_PER_PARAM}) exceeded for `{}`",
-                        target.name
-                    ),
-                ));
+                if reported_conflicts.insert((span, target_param_idx)) {
+                    diags.push(diag::error(
+                        diag::GENERIC_BOUND,
+                        span,
+                        format!(
+                            "implied trait bound expansion limit ({MAX_IMPLIED_BOUNDS_PER_PARAM}) exceeded for `{}`",
+                            target.name
+                        ),
+                    ));
+                }
                 break;
             }
             target.traits.push(sub_tb);
@@ -173,8 +177,8 @@ fn merge_generic_bound(
                 changed = true;
             }
             Some((ek, ep, er)) => {
-                if *ep == sub_params {
-                    let merged_res = if *er == sub_res {
+                let merged_res = if *ep == sub_params {
+                    if *er == sub_res {
                         Some(*er)
                     } else if is_wildcard_output_for(*er, target_param_idx, types) {
                         Some(sub_res)
@@ -182,19 +186,30 @@ fn merge_generic_bound(
                         Some(*er)
                     } else {
                         None
-                    };
-                    if let Some(res) = merged_res {
-                        let merged_k = if closure_kind_rank(*sk) > closure_kind_rank(*ek) {
-                            *sk
-                        } else {
-                            *ek
-                        };
-                        let next = (merged_k, ep.clone(), res);
-                        if target.callable.as_ref() != Some(&next) {
-                            target.callable = Some(next);
-                            changed = true;
-                        }
                     }
+                } else {
+                    None
+                };
+                if let Some(res) = merged_res {
+                    let merged_k = if closure_kind_rank(*sk) > closure_kind_rank(*ek) {
+                        *sk
+                    } else {
+                        *ek
+                    };
+                    let next = (merged_k, ep.clone(), res);
+                    if target.callable.as_ref() != Some(&next) {
+                        target.callable = Some(next);
+                        changed = true;
+                    }
+                } else if reported_conflicts.insert((span, target_param_idx)) {
+                    diags.push(diag::error(
+                        diag::GENERIC_BOUND,
+                        span,
+                        format!(
+                            "conflicting implied callable bounds on `{}` (`spec/traits.md §3–§4`)",
+                            target.name
+                        ),
+                    ));
                 }
             }
         }
@@ -210,6 +225,7 @@ fn collect_implied_bounds_from_ty(
     types: &mut Types,
     span: Span,
     diags: &mut Vec<Diagnostic>,
+    reported_conflicts: &mut HashSet<(Span, u32)>,
     depth: u32,
 ) -> bool {
     if depth > 32 {
@@ -224,7 +240,16 @@ fn collect_implied_bounds_from_ty(
                 if let TyData::Param(pidx) = *types.data(types.shallow(arg))
                     && let Some(src_bound) = adt_bounds.get(i)
                     && let Some(target_bound) = generics.get_mut(pidx as usize)
-                    && merge_generic_bound(target_bound, pidx, src_bound, &args, types, span, diags)
+                    && merge_generic_bound(
+                        target_bound,
+                        pidx,
+                        src_bound,
+                        &args,
+                        types,
+                        span,
+                        diags,
+                        reported_conflicts,
+                    )
                 {
                     changed = true;
                 }
@@ -235,6 +260,7 @@ fn collect_implied_bounds_from_ty(
                     types,
                     span,
                     diags,
+                    reported_conflicts,
                     depth + 1,
                 ) {
                     changed = true;
@@ -258,6 +284,7 @@ fn collect_implied_bounds_from_ty(
                 types,
                 span,
                 diags,
+                reported_conflicts,
                 depth + 1,
             ) {
                 changed = true;
@@ -265,29 +292,71 @@ fn collect_implied_bounds_from_ty(
         }
         TyData::Tuple(ts) | TyData::Union(ts) => {
             for t in ts {
-                if collect_implied_bounds_from_ty(t, adts, generics, types, span, diags, depth + 1)
-                {
+                if collect_implied_bounds_from_ty(
+                    t,
+                    adts,
+                    generics,
+                    types,
+                    span,
+                    diags,
+                    reported_conflicts,
+                    depth + 1,
+                ) {
                     changed = true;
                 }
             }
         }
         TyData::ErrorUnion { ok, err } => {
-            if collect_implied_bounds_from_ty(ok, adts, generics, types, span, diags, depth + 1) {
+            if collect_implied_bounds_from_ty(
+                ok,
+                adts,
+                generics,
+                types,
+                span,
+                diags,
+                reported_conflicts,
+                depth + 1,
+            ) {
                 changed = true;
             }
-            if collect_implied_bounds_from_ty(err, adts, generics, types, span, diags, depth + 1) {
+            if collect_implied_bounds_from_ty(
+                err,
+                adts,
+                generics,
+                types,
+                span,
+                diags,
+                reported_conflicts,
+                depth + 1,
+            ) {
                 changed = true;
             }
         }
         TyData::FnPtr { params, result } | TyData::ImplCallable { params, result, .. } => {
             for p in params {
-                if collect_implied_bounds_from_ty(p, adts, generics, types, span, diags, depth + 1)
-                {
+                if collect_implied_bounds_from_ty(
+                    p,
+                    adts,
+                    generics,
+                    types,
+                    span,
+                    diags,
+                    reported_conflicts,
+                    depth + 1,
+                ) {
                     changed = true;
                 }
             }
-            if collect_implied_bounds_from_ty(result, adts, generics, types, span, diags, depth + 1)
-            {
+            if collect_implied_bounds_from_ty(
+                result,
+                adts,
+                generics,
+                types,
+                span,
+                diags,
+                reported_conflicts,
+                depth + 1,
+            ) {
                 changed = true;
             }
         }
@@ -302,20 +371,45 @@ fn collect_implied_bounds_from_ty(
             ..
         } => {
             for t in trait_args {
-                if collect_implied_bounds_from_ty(t, adts, generics, types, span, diags, depth + 1)
-                {
+                if collect_implied_bounds_from_ty(
+                    t,
+                    adts,
+                    generics,
+                    types,
+                    span,
+                    diags,
+                    reported_conflicts,
+                    depth + 1,
+                ) {
                     changed = true;
                 }
             }
             for (_, t) in assoc_bindings {
-                if collect_implied_bounds_from_ty(t, adts, generics, types, span, diags, depth + 1)
-                {
+                if collect_implied_bounds_from_ty(
+                    t,
+                    adts,
+                    generics,
+                    types,
+                    span,
+                    diags,
+                    reported_conflicts,
+                    depth + 1,
+                ) {
                     changed = true;
                 }
             }
         }
         TyData::Assoc { base, .. } => {
-            if collect_implied_bounds_from_ty(base, adts, generics, types, span, diags, depth + 1) {
+            if collect_implied_bounds_from_ty(
+                base,
+                adts,
+                generics,
+                types,
+                span,
+                diags,
+                reported_conflicts,
+                depth + 1,
+            ) {
                 changed = true;
             }
         }
@@ -342,12 +436,15 @@ fn expand_supertraits_in_generics(
     traits: &[TraitDecl<'_>],
     generics: &mut [GenericInfo],
     types: &mut Types,
+    span: Span,
+    diags: &mut Vec<Diagnostic>,
+    reported_limits: &mut HashSet<(Span, u32)>,
 ) -> bool {
     let mut changed = false;
     for (pidx, g) in generics.iter_mut().enumerate() {
         let self_ty = types.intern(TyData::Param(pidx as u32));
         let mut cursor = 0;
-        while cursor < g.traits.len() && g.traits.len() < MAX_IMPLIED_BOUNDS_PER_PARAM {
+        while cursor < g.traits.len() {
             let tb = g.traits[cursor].clone();
             cursor += 1;
             let Some(tr_decl) = traits.get(tb.trait_ref.0 as usize) else {
@@ -372,7 +469,20 @@ fn expand_supertraits_in_generics(
                         })
                         .collect(),
                 };
-                if !g.traits.contains(&inst) && g.traits.len() < MAX_IMPLIED_BOUNDS_PER_PARAM {
+                if !g.traits.contains(&inst) {
+                    if g.traits.len() >= MAX_IMPLIED_BOUNDS_PER_PARAM {
+                        if reported_limits.insert((span, pidx as u32)) {
+                            diags.push(diag::error(
+                                diag::GENERIC_BOUND,
+                                span,
+                                format!(
+                                    "supertrait bound expansion limit ({MAX_IMPLIED_BOUNDS_PER_PARAM}) exceeded for `{}`",
+                                    g.name
+                                ),
+                            ));
+                        }
+                        break;
+                    }
                     g.traits.push(inst);
                     changed = true;
                 }
@@ -392,9 +502,19 @@ pub(super) fn propagate_implied_bounds(
     types: &mut Types,
     diags: &mut Vec<Diagnostic>,
 ) {
+    let mut reported_conflicts: HashSet<(Span, u32)> = HashSet::new();
+    let mut reported_limits: HashSet<(Span, u32)> = HashSet::new();
+
     // 1. Expand acyclic supertraits on ADT declaration-level generic bounds.
     for adt in &mut items.adts {
-        expand_supertraits_in_generics(&items.traits, &mut adt.generic_bounds, types);
+        expand_supertraits_in_generics(
+            &items.traits,
+            &mut adt.generic_bounds,
+            types,
+            adt.span,
+            diags,
+            &mut reported_limits,
+        );
     }
 
     // 2. Trait impls: inherit from `imp.target` and `imp.trait_args`, then sync into impl methods.
@@ -411,6 +531,7 @@ pub(super) fn propagate_implied_bounds(
                 types,
                 span,
                 diags,
+                &mut reported_conflicts,
                 0,
             );
             for ta in &trait_args {
@@ -421,12 +542,20 @@ pub(super) fn propagate_implied_bounds(
                     types,
                     span,
                     diags,
+                    &mut reported_conflicts,
                     0,
                 ) {
                     changed = true;
                 }
             }
-            if expand_supertraits_in_generics(&items.traits, &mut gens, types) {
+            if expand_supertraits_in_generics(
+                &items.traits,
+                &mut gens,
+                types,
+                span,
+                diags,
+                &mut reported_limits,
+            ) {
                 changed = true;
             }
             if !changed {
@@ -464,9 +593,17 @@ pub(super) fn propagate_implied_bounds(
                 types,
                 span,
                 diags,
+                &mut reported_conflicts,
                 0,
             );
-            if expand_supertraits_in_generics(&items.traits, &mut gens, types) {
+            if expand_supertraits_in_generics(
+                &items.traits,
+                &mut gens,
+                types,
+                span,
+                diags,
+                &mut reported_limits,
+            ) {
                 changed = true;
             }
             if !changed {
@@ -505,6 +642,7 @@ pub(super) fn propagate_implied_bounds(
                     types,
                     span,
                     diags,
+                    &mut reported_conflicts,
                     0,
                 ) {
                     changed = true;
@@ -517,11 +655,19 @@ pub(super) fn propagate_implied_bounds(
                 types,
                 span,
                 diags,
+                &mut reported_conflicts,
                 0,
             ) {
                 changed = true;
             }
-            if expand_supertraits_in_generics(&items.traits, &mut gens, types) {
+            if expand_supertraits_in_generics(
+                &items.traits,
+                &mut gens,
+                types,
+                span,
+                diags,
+                &mut reported_limits,
+            ) {
                 changed = true;
             }
             if !changed {
