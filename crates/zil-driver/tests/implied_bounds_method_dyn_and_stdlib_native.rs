@@ -1366,3 +1366,443 @@ fn main() -> i32 {
         restore_cached.total_typeck_fns
     );
 }
+
+#[test]
+fn method_where_bounds_on_host_generics_preserved_native() {
+    let dir = temp_dir("method-where-host-generics");
+
+    // Negative 1: inherent method `where T: Fn^(i32) -> i32` on host generic `T` MUST NOT be
+    // clobbered by impl-level bound propagation (calling `Host { value: 42i32 }.tag()` rejected).
+    check_rejected(
+        &dir,
+        "inherent_method_where_callable_rejected",
+        r#"
+struct Host<T> {
+    value: T;
+}
+
+impl<T> Host<T> {
+    fn tag(self: Self^) -> i32 where T: Fn^(i32) -> i32 {
+        let _ = self
+        return 0
+    }
+}
+
+fn main() -> i32 {
+    let h = Host { value: 42i32 }
+    return h.tag()
+}
+"#,
+        "E-GENERIC-ARGUMENT",
+    );
+
+    // Negative 2: host ADT implied bound (`T: Copy`) + method-level `where T: Marker` must merge
+    // so the method retains BOTH bounds and rejects a `Copy` type that lacks `Marker`.
+    check_rejected(
+        &dir,
+        "inherent_method_where_trait_merged_rejected",
+        r#"
+trait Marker {
+    fn mark(self: Self^) -> i32;
+}
+
+struct Boxed<T: Copy> {
+    value: T;
+}
+
+impl<T> Boxed<T> {
+    fn marked(self: Self^) -> i32 where T: Marker {
+        return self.value.mark()
+    }
+}
+
+fn main() -> i32 {
+    let b = Boxed { value: 1i32 }
+    return b.marked()
+}
+"#,
+        "E-GENERIC-ARGUMENT",
+    );
+
+    // Negative 3: trait impl method `where T: Fn^(i32) -> i32` on host generic `T` must also
+    // survive trait-impl implied-bound propagation.
+    check_rejected(
+        &dir,
+        "trait_impl_method_where_callable_rejected",
+        r#"
+trait Runner {
+    fn call_extra(self: Self^) -> i32;
+}
+
+struct Holder<T> {
+    value: T;
+}
+
+impl<T> Runner for Holder<T> {
+    fn call_extra(self: Self^) -> i32 where T: Fn^(i32) -> i32 {
+        return (self.value)(1)
+    }
+}
+
+fn main() -> i32 {
+    let h = Holder { value: 9i32 }
+    return h.call_extra()
+}
+"#,
+        "E-GENERIC-ARGUMENT",
+    );
+
+    // Positive control: callers satisfying BOTH host implied bounds and method-level `where` bounds
+    // compile and execute cleanly on both native backends (O0/O2).
+    let pos = write_source(
+        &dir,
+        "method_where_host_ok.zil",
+        r#"
+trait Marker {
+    fn mark(self: Self^) -> i32;
+}
+
+struct Good {
+    v: i32;
+}
+
+impl Marker for Good {
+    fn mark(self: Self^) -> i32 {
+        return self.v + 10
+    }
+}
+
+struct Host<T> {
+    value: T;
+}
+
+impl<T> Host<T> {
+    fn tag(self: Self^) -> i32 where T: Fn^(i32) -> i32 {
+        return (self.value)(41)
+    }
+}
+
+struct Boxed<T: Copy> {
+    value: T;
+}
+
+impl<T> Boxed<T> {
+    fn marked(self: Self^) -> i32 where T: Marker {
+        let copy_val = self.value
+        return copy_val.mark()
+    }
+}
+
+fn inc(x: i32) -> i32 => x + 1
+
+fn main() -> i32 {
+    let h = Host { value: inc }
+    let b = Boxed { value: Good { v: 32 } }
+    if h.tag() == 42 && b.marked() == 42 {
+        return 0
+    }
+    return 1
+}
+"#,
+    );
+    assert_eq!(build_and_run_dual(&dir, &pos), 0);
+}
+
+#[test]
+fn generic_instantiation_dyn_default_method_fidelity_native() {
+    use zil_base::{FileId, ModuleId, SourceUnit};
+    use zil_ir::body::{FnId, FnRole, TyKind};
+
+    let dir = temp_dir("generic-inst-dyn-default-fidelity");
+    let src = r#"
+pub trait Op {
+    fn read(self: Self^) -> i32 {
+        return 100
+    }
+}
+
+pub struct Item<T> {
+    pub value: T;
+}
+
+impl Op for Item<bool> {}
+
+impl Op for Item<i32> {
+    fn read(self: Self^) -> i32 {
+        return self.value + 1
+    }
+}
+
+impl Op for Item<i64> {
+    fn read(self: Self^) -> i32 {
+        return i32(self.value) + 200
+    }
+}
+
+fn call_op(x: Box<dyn Op>^) -> i32 {
+    return x.read()
+}
+
+fn main() -> i32 {
+    let b_bool = box_new::<dyn Op>(Item::<bool> { value: true }) match {
+        .ok(b) => b,
+        .err(_) => { return 10 },
+    }
+    let b_i32 = box_new::<dyn Op>(Item::<i32> { value: 41 }) match {
+        .ok(b) => b,
+        .err(_) => { return 11 },
+    }
+    let b_i64 = box_new::<dyn Op>(Item::<i64> { value: 7i64 }) match {
+        .ok(b) => b,
+        .err(_) => { return 12 },
+    }
+    if call_op(b_bool^) == 100 && call_op(b_i32^) == 42 && call_op(b_i64^) == 207 {
+        return 0
+    }
+    return 1
+}
+"#;
+    let main_path = write_source(&dir, "main.zil", src);
+
+    // 1. Honest dual-backend native execution passes: `Item<bool>` inherits default `read` (100)
+    //    even though `Item<i32>` and `Item<i64>` override `read` (42, 207).
+    assert_eq!(build_and_run_dual(&dir, &main_path), 0);
+
+    // 2. Direct `zil_check::check_fidelity_with_modules` verification + tamper attacks.
+    let su = SourceUnit::new(FileId(0), ModuleId(0), "main", src);
+    let parsed = zil_syntax::parse(&su);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let inputs = [zil_typeck::ModuleInput {
+        path: "main".to_string(),
+        ast: &parsed.module,
+    }];
+    let lowered = zil_typeck::lower_program(&inputs, zil_typeck::Limits::default(), None)
+        .expect("lower generic inst dyn default program");
+    let named_asts = [("main", &parsed.module)];
+    zil_check::check_fidelity_with_modules(&lowered.module, &lowered.source_map, &named_asts)
+        .expect("honest generic-instantiation dyn default fidelity must pass");
+
+    let find_slot_fn_by_arg = |want_kind: fn(&TyKind) -> bool| -> FnId {
+        lowered
+            .module
+            .functions
+            .iter()
+            .enumerate()
+            .find_map(|(idx, f)| match f.sig.role {
+                FnRole::DynSlotImpl {
+                    concrete_ty,
+                    slot: 0,
+                    ..
+                } => {
+                    let Some(TyKind::Adt { args, .. }) = lowered.module.tys.get(concrete_ty) else {
+                        return None;
+                    };
+                    let arg0 = *lowered.module.tys.args(*args).tys.first()?;
+                    let kind = lowered.module.tys.get(arg0)?;
+                    want_kind(kind).then_some(FnId(idx as u32))
+                }
+                _ => None,
+            })
+            .expect("expected matching DynSlotImpl")
+    };
+    let fn_bool = find_slot_fn_by_arg(|k| matches!(k, TyKind::Bool));
+    let fn_i32 = find_slot_fn_by_arg(|k| matches!(k, TyKind::Int(zil_ir::body::IntTy::I32)));
+    let fn_i64 = find_slot_fn_by_arg(|k| matches!(k, TyKind::Int(zil_ir::body::IntTy::I64)));
+
+    // Tamper A: Forge `Item<i32>`'s `DynSlotImpl` to point at `Item<bool>`'s inherited default
+    // `Op.read` body. MUST be rejected because `impl Op for Item<i32>` explicitly overrides `read`.
+    let mut sm_a = lowered.source_map.clone();
+    let (bool_decl, bool_span) = {
+        let fb = sm_a
+            .functions
+            .iter()
+            .find(|f| f.function == fn_bool)
+            .expect("fn_bool source map");
+        (fb.declaration, fb.spans[0].1)
+    };
+    let fi32_a = sm_a
+        .functions
+        .iter_mut()
+        .find(|f| f.function == fn_i32)
+        .expect("fn_i32 source map");
+    fi32_a.declaration = bool_decl;
+    for (_, sp) in &mut fi32_a.spans {
+        *sp = bool_span;
+    }
+    let err_a = zil_check::check_fidelity_with_modules(&lowered.module, &sm_a, &named_asts)
+        .expect_err("forging overridden Item<i32> to default Op.read body must fail");
+    assert_eq!(err_a.function, fn_i32);
+
+    // Tamper B: Forge `Item<i32>`'s `DynSlotImpl` to point at `Item<i64>`'s explicit override.
+    // MUST be rejected because generic type arguments do not match (`i64 != i32`).
+    let mut sm_b = lowered.source_map.clone();
+    let (i64_decl, i64_span) = {
+        let f64 = sm_b
+            .functions
+            .iter()
+            .find(|f| f.function == fn_i64)
+            .expect("fn_i64 source map");
+        (f64.declaration, f64.spans[0].1)
+    };
+    let fi32_b = sm_b
+        .functions
+        .iter_mut()
+        .find(|f| f.function == fn_i32)
+        .expect("fn_i32 source map");
+    fi32_b.declaration = i64_decl;
+    for (_, sp) in &mut fi32_b.spans {
+        *sp = i64_span;
+    }
+    let err_b = zil_check::check_fidelity_with_modules(&lowered.module, &sm_b, &named_asts)
+        .expect_err("forging Item<i32> to Item<i64>'s explicit method body must fail");
+    assert_eq!(err_b.function, fn_i32);
+}
+
+#[test]
+fn effective_sig_public_method_callable_bound_changes_fingerprint() {
+    use zil_syntax::parse;
+    use zil_typeck::{
+        EffectiveSigBreak, ModuleInput, check_effective_sig_compat, extract_effective_signature,
+    };
+
+    let extract = |src: &str| {
+        let unit =
+            zil_base::SourceUnit::new(zil_base::FileId(0), zil_base::ModuleId(0), "pkg.zil", src);
+        let parsed = parse(&unit);
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "parse errors: {:?}",
+            parsed.diagnostics
+        );
+        extract_effective_signature(
+            &[ModuleInput {
+                path: "pkg".to_string(),
+                ast: &parsed.module,
+            }],
+            0,
+            src,
+        )
+        .expect("extract effective signature")
+    };
+
+    let src_v1 = r#"
+pub struct Host<T> {
+    pub value: T;
+
+    pub fn inline_apply<F: Fn~(i32) -> i32>(self: Self^, var f: F) -> i32 {
+        let _ = self
+        return f(1)
+    }
+}
+
+impl<T> Host<T> {
+    pub fn apply<F: Fn~(i32) -> i32>(self: Self^, var f: F) -> i32 {
+        let _ = self
+        return f(2)
+    }
+}
+"#;
+    let src_v2_impl_bound_tightened = r#"
+pub struct Host<T> {
+    pub value: T;
+
+    pub fn inline_apply<F: Fn~(i32) -> i32>(self: Self^, var f: F) -> i32 {
+        let _ = self
+        return f(1)
+    }
+}
+
+impl<T> Host<T> {
+    pub fn apply<F: Fn^(i32) -> i32>(self: Self^, f: F) -> i32 {
+        let _ = self
+        return f(2)
+    }
+}
+"#;
+    let src_v3_inline_bound_tightened = r#"
+pub struct Host<T> {
+    pub value: T;
+
+    pub fn inline_apply<F: Fn^(i32) -> i32>(self: Self^, f: F) -> i32 {
+        let _ = self
+        return f(1)
+    }
+}
+
+impl<T> Host<T> {
+    pub fn apply<F: Fn~(i32) -> i32>(self: Self^, var f: F) -> i32 {
+        let _ = self
+        return f(2)
+    }
+}
+"#;
+    let src_v4_private_body_only = r#"
+pub struct Host<T> {
+    pub value: T;
+
+    pub fn inline_apply<F: Fn~(i32) -> i32>(self: Self^, var f: F) -> i32 {
+        let _ = self
+        return f(10) + 1
+    }
+}
+
+impl<T> Host<T> {
+    pub fn apply<F: Fn~(i32) -> i32>(self: Self^, var f: F) -> i32 {
+        let _ = self
+        return f(20) + 2
+    }
+}
+"#;
+
+    let sig1 = extract(src_v1);
+    let sig2 = extract(src_v2_impl_bound_tightened);
+    let sig3 = extract(src_v3_inline_bound_tightened);
+    let sig4 = extract(src_v4_private_body_only);
+
+    // Both public inherent impl methods and public inline struct methods MUST appear in `functions`.
+    assert!(
+        sig1.functions.contains_key("Host::apply"),
+        "expected public inherent method `Host::apply` in EffectiveModuleSignature.functions: {:?}",
+        sig1.functions.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        sig1.functions.contains_key("Host::inline_apply"),
+        "expected public inline method `Host::inline_apply` in EffectiveModuleSignature.functions: {:?}",
+        sig1.functions.keys().collect::<Vec<_>>()
+    );
+
+    // Tightening callable bound on `Host::apply` (`Fn~` -> `Fn^`) MUST change effective fingerprint
+    // and report `SignatureMismatch` on `Host::apply`.
+    assert_ne!(sig1.fingerprint(), sig2.fingerprint());
+    let breaks_12 = check_effective_sig_compat(&sig1, &sig2);
+    assert!(
+        breaks_12
+            .iter()
+            .any(|b| matches!(b, EffectiveSigBreak::SignatureMismatch { item, .. } if item == "Host::apply")),
+        "expected SignatureMismatch on Host::apply, got {breaks_12:?}"
+    );
+    // Reverse direction (`Fn^` -> `Fn~`, relaxing caller requirement) still changes fingerprint
+    // while remaining SemVer-compatible.
+    assert!(
+        check_effective_sig_compat(&sig2, &sig1).is_empty(),
+        "relaxing Host::apply from Fn^ to Fn~ should remain SemVer-compatible"
+    );
+
+    // Tightening callable bound on `Host::inline_apply` (`Fn~` -> `Fn^`) MUST change effective
+    // fingerprint and report `SignatureMismatch` on `Host::inline_apply`.
+    assert_ne!(sig1.fingerprint(), sig3.fingerprint());
+    let breaks_13 = check_effective_sig_compat(&sig1, &sig3);
+    assert!(
+        breaks_13
+            .iter()
+            .any(|b| matches!(b, EffectiveSigBreak::SignatureMismatch { item, .. } if item == "Host::inline_apply")),
+        "expected SignatureMismatch on Host::inline_apply, got {breaks_13:?}"
+    );
+
+    // Private body-only edits preserve the effective fingerprint with zero compat breaks.
+    assert_eq!(sig1.fingerprint(), sig4.fingerprint());
+    assert!(
+        check_effective_sig_compat(&sig1, &sig4).is_empty(),
+        "private method body edits must not produce compat breaks"
+    );
+}

@@ -78,15 +78,11 @@ pub fn check_fidelity_with_modules(
             let Some(slot_def) = dyn_def.slots.get(slot as usize) else {
                 return Err(fail("dyn slot impl references out-of-range slot"));
             };
-            let Some(expected_concrete) = concrete_ty_name(&module.tys, concrete_ty) else {
+            let Some(_expected_concrete) = concrete_ty_name(&module.tys, concrete_ty) else {
                 return Err(fail(
                     "dyn slot impl concrete target type has no nominal AST identity",
                 ));
             };
-            let expected_concrete_base = expected_concrete
-                .split(['$', '@'])
-                .next()
-                .unwrap_or(expected_concrete);
             let expected_method = slot_def.name.as_str();
             let decl_start = fn_map.declaration.0;
             let fn_file = fn_map.spans.first().map(|(_, sp)| sp.file);
@@ -97,32 +93,46 @@ pub fn check_fidelity_with_modules(
                     qualified == dyn_def.name || path_matches_qualified(raw_path, &dyn_def.name)
                 }
             };
-            let target_matches = |qualified: Option<&str>, raw_path: Option<&[String]>| -> bool {
-                if has_module_paths {
-                    qualified == Some(expected_concrete_base)
-                } else {
-                    qualified == Some(expected_concrete_base)
-                        || raw_path
-                            .is_some_and(|tp| path_matches_qualified(tp, expected_concrete_base))
-                }
+            let target_matches = |mod_path: &str,
+                                  imports: &HashMap<&str, String>,
+                                  impl_type_params: &[&str],
+                                  target_ast: &ast::TypeRef|
+             -> bool {
+                let mut bindings = HashMap::new();
+                ast_target_matches_ir_ty(
+                    target_ast,
+                    concrete_ty,
+                    &module.tys,
+                    mod_path,
+                    imports,
+                    impl_type_params,
+                    has_module_paths,
+                    &mut bindings,
+                    0,
+                )
             };
             let matched_span = if let Some(ast_m) = ast_impl_methods.iter().find(|m| {
                 m.start == decl_start
                     && fn_file.is_none_or(|f| f == m.file)
                     && trait_matches(&m.qualified_trait, m.trait_path)
-                    && target_matches(m.qualified_target.as_deref(), m.target_path)
+                    && target_matches(m.mod_path, &m.imports, &m.impl_type_params, m.target_ast)
                     && m.method_name == expected_method
             }) {
                 Some((ast_m.file, ast_m.start, ast_m.end))
             } else {
                 // Default trait method (`spec/traits.md §5`): valid iff an AST `impl Trait for Concrete`
-                // with exact module-qualified `(Trait, Concrete)` identity exists without overriding
+                // with exact module-qualified `(Trait, Concrete<Args>)` identity exists without overriding
                 // `expected_method` and `decl_start` matches the exact trait's default body.
                 let matching_blocks: Vec<&AstTraitImplBlock<'_>> = ast_impl_blocks
                     .iter()
                     .filter(|b| {
                         trait_matches(&b.qualified_trait, b.trait_path)
-                            && target_matches(b.qualified_target.as_deref(), b.target_path)
+                            && target_matches(
+                                b.mod_path,
+                                &b.imports,
+                                &b.impl_type_params,
+                                b.target_ast,
+                            )
                     })
                     .collect();
                 let has_inheriting_impl = !matching_blocks.is_empty()
@@ -504,10 +514,12 @@ struct AstImplMethod<'a> {
     file: zil_base::FileId,
     start: u32,
     end: u32,
+    mod_path: &'a str,
+    imports: HashMap<&'a str, String>,
+    impl_type_params: Vec<&'a str>,
     qualified_trait: String,
     trait_path: &'a [String],
-    qualified_target: Option<String>,
-    target_path: Option<&'a [String]>,
+    target_ast: &'a ast::TypeRef,
     method_name: &'a str,
 }
 
@@ -622,10 +634,280 @@ fn path_matches_qualified(ast_path: &[String], ir_qualified: &str) -> bool {
     }
 }
 
-/// Collects full module-qualified `(file, span_start, span_end, trait, target, method_name)`
+/// Recursively matches an AST `impl` target template (with its `impl_type_params`)
+/// against a concrete IR `TyId`, preserving module-qualified nominal identity and
+/// generic type arguments (e.g., distinguishing `Item<bool>` from `Item<i32>`).
+#[allow(clippy::too_many_arguments)]
+fn ast_target_matches_ir_ty(
+    ast_ty: &ast::TypeRef,
+    ir_ty: zil_ir::body::TyId,
+    tys: &zil_ir::body::TyTable,
+    mod_path: &str,
+    imports: &HashMap<&str, String>,
+    impl_type_params: &[&str],
+    has_module_paths: bool,
+    bindings: &mut HashMap<String, zil_ir::body::TyId>,
+    depth: u32,
+) -> bool {
+    use zil_ir::body::{Mutability, OpaqueTy, TyKind};
+    if depth > 32 {
+        return false;
+    }
+    match &ast_ty.kind {
+        ast::TypeKind::Group(inner) => ast_target_matches_ir_ty(
+            inner,
+            ir_ty,
+            tys,
+            mod_path,
+            imports,
+            impl_type_params,
+            has_module_paths,
+            bindings,
+            depth + 1,
+        ),
+        ast::TypeKind::Named { path, args } => {
+            if path.is_empty() {
+                return false;
+            }
+            if path.len() == 1 && args.is_empty() && impl_type_params.contains(&path[0].as_str()) {
+                return match bindings.get(&path[0]) {
+                    Some(&prev) => tys.same_erased_region(prev, ir_ty),
+                    None => {
+                        bindings.insert(path[0].clone(), ir_ty);
+                        true
+                    }
+                };
+            }
+            let ast_ty_args: Vec<&ast::TypeRef> = args
+                .iter()
+                .filter_map(|a| match a {
+                    ast::GenericArg::Type(t) => Some(t),
+                    ast::GenericArg::Scope(_)
+                    | ast::GenericArg::Const(_)
+                    | ast::GenericArg::AssociatedBinding(_) => None,
+                })
+                .collect();
+            let Some(ir_kind) = tys.get(ir_ty) else {
+                return false;
+            };
+            // Handle built-in opaque container types (`Vec<T>`, `Pool<T>`, `Cell<T>`, `Mutex<T>`, etc.).
+            if let TyKind::Opaque(op) = ir_kind {
+                let tail = path.last().map_or("", String::as_str);
+                let inner_ir = match (tail, op) {
+                    ("Vec", OpaqueTy::Vec { element }) => Some(*element),
+                    ("Pool", OpaqueTy::Pool { element }) => Some(*element),
+                    ("VecIntoIter", OpaqueTy::VecIntoIter { element }) => Some(*element),
+                    ("Cell", OpaqueTy::Cell { inner }) => Some(*inner),
+                    ("Mutex", OpaqueTy::Mutex { payload }) => Some(*payload),
+                    ("MutexGuard", OpaqueTy::MutexGuard { payload, .. }) => Some(*payload),
+                    ("Task", OpaqueTy::AsyncTask { result, .. }) => Some(*result),
+                    _ => None,
+                };
+                return inner_ir.is_some_and(|inner| {
+                    ast_ty_args.len() == 1
+                        && ast_target_matches_ir_ty(
+                            ast_ty_args[0],
+                            inner,
+                            tys,
+                            mod_path,
+                            imports,
+                            impl_type_params,
+                            has_module_paths,
+                            bindings,
+                            depth + 1,
+                        )
+                });
+            }
+            let Some(ir_name) = concrete_ty_name(tys, ir_ty) else {
+                return false;
+            };
+            let ir_base = ir_name.split(['$', '@']).next().unwrap_or(ir_name);
+            let qualified = resolve_ast_qualified(mod_path, imports, path);
+            let name_ok = if has_module_paths {
+                qualified == ir_base
+            } else {
+                qualified == ir_base || path_matches_qualified(path, ir_base)
+            };
+            if !name_ok {
+                return false;
+            }
+            match ir_kind {
+                TyKind::Adt {
+                    args: ir_args_id, ..
+                } => {
+                    let ir_ty_args = &tys.args(*ir_args_id).tys;
+                    ast_ty_args.len() == ir_ty_args.len()
+                        && ast_ty_args.iter().zip(ir_ty_args.iter()).all(|(a, &ir_a)| {
+                            ast_target_matches_ir_ty(
+                                a,
+                                ir_a,
+                                tys,
+                                mod_path,
+                                imports,
+                                impl_type_params,
+                                has_module_paths,
+                                bindings,
+                                depth + 1,
+                            )
+                        })
+                }
+                TyKind::Bool | TyKind::Int(_) | TyKind::Float(_) => ast_ty_args.is_empty(),
+                TyKind::Unit
+                | TyKind::Never
+                | TyKind::Tuple(_)
+                | TyKind::Array { .. }
+                | TyKind::Slice(_)
+                | TyKind::Ref { .. }
+                | TyKind::ScopePtr { .. }
+                | TyKind::RawPtr { .. }
+                | TyKind::ErrorUnion { .. }
+                | TyKind::FnPtr { .. }
+                | TyKind::Closure { .. }
+                | TyKind::Dyn { .. }
+                | TyKind::BoxDyn { .. }
+                | TyKind::Param(_)
+                | TyKind::Opaque(_) => false,
+            }
+        }
+        ast::TypeKind::Ref { ty, unique, .. } => {
+            matches!(
+                tys.get(ir_ty),
+                Some(TyKind::Ref {
+                    mutability,
+                    pointee,
+                    ..
+                }) if (*unique == matches!(mutability, Mutability::Exclusive))
+                    && ast_target_matches_ir_ty(
+                        ty,
+                        *pointee,
+                        tys,
+                        mod_path,
+                        imports,
+                        impl_type_params,
+                        has_module_paths,
+                        bindings,
+                        depth + 1,
+                    )
+            )
+        }
+        ast::TypeKind::ScopePtr { ty, .. } => {
+            matches!(
+                tys.get(ir_ty),
+                Some(TyKind::ScopePtr { pointee, .. })
+                    if ast_target_matches_ir_ty(
+                        ty,
+                        *pointee,
+                        tys,
+                        mod_path,
+                        imports,
+                        impl_type_params,
+                        has_module_paths,
+                        bindings,
+                        depth + 1,
+                    )
+            )
+        }
+        ast::TypeKind::RawPtr { ty, write } => {
+            matches!(
+                tys.get(ir_ty),
+                Some(TyKind::RawPtr {
+                    write: ir_write,
+                    pointee,
+                }) if *write == *ir_write
+                    && ast_target_matches_ir_ty(
+                        ty,
+                        *pointee,
+                        tys,
+                        mod_path,
+                        imports,
+                        impl_type_params,
+                        has_module_paths,
+                        bindings,
+                        depth + 1,
+                    )
+            )
+        }
+        ast::TypeKind::Tuple(elems) => match tys.get(ir_ty) {
+            Some(TyKind::Unit) => elems.is_empty(),
+            Some(TyKind::Tuple(ir_elems)) => {
+                elems.len() == ir_elems.len()
+                    && elems.iter().zip(ir_elems.iter()).all(|(a, &ir_a)| {
+                        ast_target_matches_ir_ty(
+                            a,
+                            ir_a,
+                            tys,
+                            mod_path,
+                            imports,
+                            impl_type_params,
+                            has_module_paths,
+                            bindings,
+                            depth + 1,
+                        )
+                    })
+            }
+            _ => false,
+        },
+        ast::TypeKind::Array { element, length } => match (length, tys.get(ir_ty)) {
+            (None, Some(TyKind::Slice(ir_elem))) => ast_target_matches_ir_ty(
+                element,
+                *ir_elem,
+                tys,
+                mod_path,
+                imports,
+                impl_type_params,
+                has_module_paths,
+                bindings,
+                depth + 1,
+            ),
+            (
+                Some(_),
+                Some(TyKind::Array {
+                    element: ir_elem, ..
+                }),
+            ) => ast_target_matches_ir_ty(
+                element,
+                *ir_elem,
+                tys,
+                mod_path,
+                imports,
+                impl_type_params,
+                has_module_paths,
+                bindings,
+                depth + 1,
+            ),
+            _ => false,
+        },
+        ast::TypeKind::Function { .. }
+        | ast::TypeKind::ForeignFunction { .. }
+        | ast::TypeKind::Optional { .. }
+        | ast::TypeKind::ErrorUnion { .. }
+        | ast::TypeKind::Union(_)
+        | ast::TypeKind::Dyn { .. }
+        | ast::TypeKind::ForScope { .. }
+        | ast::TypeKind::Relaxed(_)
+        | ast::TypeKind::Callable { .. }
+        | ast::TypeKind::AnonymousBound(_)
+        | ast::TypeKind::Wildcard
+        | ast::TypeKind::MetaEval(_)
+        | ast::TypeKind::MetaSplice(_)
+        | ast::TypeKind::MetaBlock(_) => false,
+    }
+}
+
+fn collect_impl_type_params(imp: &ast::ImplBlock) -> Vec<&str> {
+    imp.generics
+        .iter()
+        .filter_map(|gp| match gp.kind {
+            ast::GenericParamKind::Type(_) => Some(gp.name.as_str()),
+            ast::GenericParamKind::Scope | ast::GenericParamKind::Const(_) => None,
+        })
+        .collect()
+}
+
+/// Collects full module-qualified `(file, span_start, span_end, trait, target_ast, method_name)`
 /// for every method declared inside an `impl Trait for Target` block in the
 /// original parsed AST.
-fn collect_ast_impl_methods<'a>(sources: &[(&str, &'a ast::Module)]) -> Vec<AstImplMethod<'a>> {
+fn collect_ast_impl_methods<'a>(sources: &[(&'a str, &'a ast::Module)]) -> Vec<AstImplMethod<'a>> {
     let mut out = Vec::new();
     for &(mod_path, m) in sources {
         let imports = collect_module_imports(m);
@@ -639,15 +921,7 @@ fn collect_ast_impl_methods<'a>(sources: &[(&str, &'a ast::Module)]) -> Vec<AstI
                 && !trait_path.is_empty()
             {
                 let qualified_trait = resolve_ast_qualified(mod_path, &imports, trait_path);
-                let target_path = if let ast::TypeKind::Named { path, .. } = &imp.target.kind
-                    && !path.is_empty()
-                {
-                    Some(path.as_slice())
-                } else {
-                    None
-                };
-                let qualified_target =
-                    target_path.map(|tp| resolve_ast_qualified(mod_path, &imports, tp));
+                let impl_type_params = collect_impl_type_params(imp);
                 for member in &imp.members {
                     if let ast::ItemKind::Function(f) = &member.kind {
                         let start = u32::try_from(member.span.start).unwrap_or(u32::MAX);
@@ -656,10 +930,12 @@ fn collect_ast_impl_methods<'a>(sources: &[(&str, &'a ast::Module)]) -> Vec<AstI
                             file: member.span.file,
                             start,
                             end,
+                            mod_path,
+                            imports: imports.clone(),
+                            impl_type_params: impl_type_params.clone(),
                             qualified_trait: qualified_trait.clone(),
                             trait_path: trait_path.as_slice(),
-                            qualified_target: qualified_target.clone(),
-                            target_path,
+                            target_ast: &imp.target,
                             method_name: f.name.as_str(),
                         });
                     }
@@ -671,14 +947,18 @@ fn collect_ast_impl_methods<'a>(sources: &[(&str, &'a ast::Module)]) -> Vec<AstI
 }
 
 struct AstTraitImplBlock<'a> {
+    mod_path: &'a str,
+    imports: HashMap<&'a str, String>,
+    impl_type_params: Vec<&'a str>,
     qualified_trait: String,
     trait_path: &'a [String],
-    qualified_target: Option<String>,
-    target_path: Option<&'a [String]>,
+    target_ast: &'a ast::TypeRef,
     overridden_methods: Vec<&'a str>,
 }
 
-fn collect_ast_impl_blocks<'a>(sources: &[(&str, &'a ast::Module)]) -> Vec<AstTraitImplBlock<'a>> {
+fn collect_ast_impl_blocks<'a>(
+    sources: &[(&'a str, &'a ast::Module)],
+) -> Vec<AstTraitImplBlock<'a>> {
     let mut out = Vec::new();
     for &(mod_path, m) in sources {
         let imports = collect_module_imports(m);
@@ -692,15 +972,7 @@ fn collect_ast_impl_blocks<'a>(sources: &[(&str, &'a ast::Module)]) -> Vec<AstTr
                 && !trait_path.is_empty()
             {
                 let qualified_trait = resolve_ast_qualified(mod_path, &imports, trait_path);
-                let target_path = if let ast::TypeKind::Named { path, .. } = &imp.target.kind
-                    && !path.is_empty()
-                {
-                    Some(path.as_slice())
-                } else {
-                    None
-                };
-                let qualified_target =
-                    target_path.map(|tp| resolve_ast_qualified(mod_path, &imports, tp));
+                let impl_type_params = collect_impl_type_params(imp);
                 let overridden_methods = imp
                     .members
                     .iter()
@@ -713,10 +985,12 @@ fn collect_ast_impl_blocks<'a>(sources: &[(&str, &'a ast::Module)]) -> Vec<AstTr
                     })
                     .collect();
                 out.push(AstTraitImplBlock {
+                    mod_path,
+                    imports: imports.clone(),
+                    impl_type_params,
                     qualified_trait,
                     trait_path: trait_path.as_slice(),
-                    qualified_target,
-                    target_path,
+                    target_ast: &imp.target,
                     overridden_methods,
                 });
             }

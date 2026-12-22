@@ -569,14 +569,30 @@ pub(super) fn propagate_implied_bounds(
             .iter()
             .map(|(_, f)| *f)
             .collect();
+        let id_subst: Vec<Ty> = (0..imp_len)
+            .map(|i| types.intern(TyData::Param(i as u32)))
+            .collect();
         for fn_ref in method_refs {
             let fdecl = &mut items.fns[fn_ref.0 as usize];
+            let fspan = fdecl.ast.span;
             let n = imp_len.min(fdecl.generics.len());
-            fdecl.generics[..n].clone_from_slice(&gens[..n]);
+            for (i, src_g) in gens[..n].iter().enumerate() {
+                merge_generic_bound(
+                    &mut fdecl.generics[i],
+                    i as u32,
+                    src_g,
+                    &id_subst,
+                    types,
+                    fspan,
+                    diags,
+                    &mut reported_conflicts,
+                );
+            }
         }
     }
 
-    // 3. Inherent impls: inherit from `imp.target`, then sync into inherent methods.
+    // 3. Inherent impls: inherit from `imp.target`, then merge into inherent methods
+    //    without clobbering method-level `where` bounds on host generic parameters.
     for imp_idx in 0..items.inherent_impls.len() {
         let target = items.inherent_impls[imp_idx].target;
         let mut gens = items.inherent_impls[imp_idx].generics.clone();
@@ -616,10 +632,25 @@ pub(super) fn propagate_implied_bounds(
             .iter()
             .map(|m| (m.fn_ref, m.impl_generic_count))
             .collect();
+        let id_subst: Vec<Ty> = (0..gens.len())
+            .map(|i| types.intern(TyData::Param(i as u32)))
+            .collect();
         for (fn_ref, imp_len) in methods {
             let fdecl = &mut items.fns[fn_ref.0 as usize];
+            let fspan = fdecl.ast.span;
             let n = imp_len.min(fdecl.generics.len()).min(gens.len());
-            fdecl.generics[..n].clone_from_slice(&gens[..n]);
+            for (i, src_g) in gens[..n].iter().enumerate() {
+                merge_generic_bound(
+                    &mut fdecl.generics[i],
+                    i as u32,
+                    src_g,
+                    &id_subst,
+                    types,
+                    fspan,
+                    diags,
+                    &mut reported_conflicts,
+                );
+            }
         }
     }
 

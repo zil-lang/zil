@@ -998,7 +998,38 @@ impl Finalizer<'_, '_> {
                     *a = self.zonk(*a, span);
                 }
                 *self_ty = self.zonk(*self_ty, span);
-                if !method_args.is_empty()
+                let resolved_impl_call = self.items.trait_impls.iter().find_map(|imp| {
+                    if imp.trait_ref != *trait_ref {
+                        return None;
+                    }
+                    let impl_args =
+                        self.items
+                            .match_impl_in_env(imp, *self_ty, self.generics, self.types)?;
+                    let targs_match = imp.trait_args.len() == trait_args.len()
+                        && imp
+                            .trait_args
+                            .iter()
+                            .zip(trait_args.iter())
+                            .all(|(ia, ta)| {
+                                let s = self.types.subst(*ia, &impl_args);
+                                let sn =
+                                    self.items.normalize_ty_in_env(s, self.generics, self.types);
+                                let tn =
+                                    self.items
+                                        .normalize_ty_in_env(*ta, self.generics, self.types);
+                                self.types.erase_regions(sn) == self.types.erase_regions(tn)
+                            });
+                    if !targs_match {
+                        return None;
+                    }
+                    let (_, fn_ref) = imp.methods.iter().find(|(n, _)| n == method)?;
+                    Some((*fn_ref, impl_args))
+                });
+                if let Some((fn_ref, mut full_args)) = resolved_impl_call {
+                    full_args.extend(method_args.iter().copied());
+                    let f_generics = self.items.func(fn_ref).generics.clone();
+                    self.check_generic_bounds(&f_generics, &full_args, &full_args, span);
+                } else if !method_args.is_empty()
                     && let Some(tm_generics) = self
                         .items
                         .trait_decl(*trait_ref)

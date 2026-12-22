@@ -424,7 +424,8 @@ pub fn extract_effective_signature(
     // private fields for sibling borrows of public fields (`§12 L528–L529`).
     let mut pub_adts: BTreeSet<String> = BTreeSet::new();
     let mut ast_private_borrows: BTreeMap<String, BTreeMap<String, bool>> = BTreeMap::new();
-    let mut pub_fn_asts: BTreeMap<String, &ast::Function> = BTreeMap::new();
+    let mut pub_fn_asts: std::collections::HashMap<zil_base::Span, &ast::Function> =
+        std::collections::HashMap::new();
     for item in &target.ast.items {
         match &item.kind {
             ast::ItemKind::Aggregate(agg) if item.public => {
@@ -446,7 +447,7 @@ pub fn extract_effective_signature(
                     if m.public
                         && let ast::ItemKind::Function(f) = &m.kind
                     {
-                        pub_fn_asts.insert(format!("{}.{}", agg.name, f.name), f);
+                        pub_fn_asts.insert(f.span, f);
                     }
                 }
             }
@@ -454,24 +455,21 @@ pub fn extract_effective_signature(
                 pub_adts.insert(en.name.clone());
             }
             ast::ItemKind::Function(f) if item.public => {
-                pub_fn_asts.insert(f.name.clone(), f);
+                pub_fn_asts.insert(f.span, f);
             }
-            ast::ItemKind::Impl(imp) => {
-                if let ast::TypeKind::Named { path, .. } = &imp.target.kind
-                    && let Some(tname) = path.last()
-                {
-                    for member in &imp.members {
-                        if member.public
-                            && let ast::ItemKind::Function(f) = &member.kind
-                        {
-                            pub_fn_asts.insert(format!("{tname}.{}", f.name), f);
-                        }
+            ast::ItemKind::Impl(imp) if imp.trait_type.is_none() => {
+                for member in &imp.members {
+                    if member.public
+                        && let ast::ItemKind::Function(f) = &member.kind
+                    {
+                        pub_fn_asts.insert(f.span, f);
                     }
                 }
             }
             ast::ItemKind::Aggregate(_)
             | ast::ItemKind::Enum(_)
             | ast::ItemKind::Function(_)
+            | ast::ItemKind::Impl(_)
             | ast::ItemKind::Import(_)
             | ast::ItemKind::Trait(_)
             | ast::ItemKind::TypeAlias(_)
@@ -622,15 +620,23 @@ pub fn extract_effective_signature(
         );
     }
 
-    let mut functions = BTreeMap::new();
+    let mut functions: BTreeMap<String, EffectiveFnSig> = BTreeMap::new();
     for fdecl in &collected.fns {
         if fdecl.module != target_mid || fdecl.role != FnRoleSpec::Normal {
             continue;
         }
-        let short_name = strip_module_prefix(&fdecl.name, &target.path);
-        let Some(ast_fn) = pub_fn_asts.get(&short_name) else {
+        let Some(&ast_fn) = pub_fn_asts.get(&fdecl.ast.span) else {
             continue;
         };
+        let mut short_name = strip_module_prefix(&fdecl.name, &target.path);
+        if functions.contains_key(&short_name)
+            && let Some(self_ty) = fdecl.self_ty
+        {
+            short_name = format!(
+                "{short_name}#{}",
+                format_ty_canonical(self_ty, &collected, &types)
+            );
+        }
 
         let param_types: Vec<String> = fdecl
             .params
