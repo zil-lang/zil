@@ -940,3 +940,424 @@ fn main() -> i32 {
         r2.reused_typeck_fns
     );
 }
+
+#[test]
+fn conformance_pipe_corpus_executes_and_rejects_per_spec() {
+    let dir = temp_dir("conformance-pipe");
+    let pipe_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/cases/pipe");
+
+    // Executable `accept` cases in `conformance/pipe.json`:
+    let run_cases = [
+        ("PP01.zil", 4),
+        ("PP02.zil", 12), // LHS `source(log~)` MUST execute strictly before RHS `target(log~)`.
+        ("PP04.zil", 4),
+        ("PP06.zil", 5),
+        ("PP09.zil", 7),
+        ("PP11.zil", 6),
+    ];
+    for (file, expected_exit) in run_cases {
+        let src_path = pipe_dir.join(file);
+        assert!(src_path.is_file(), "missing {}", src_path.display());
+        let case_dir = dir.join(file.trim_end_matches(".zil"));
+        std::fs::create_dir_all(&case_dir).expect("create case dir");
+        let exit = build_and_run_dual(&case_dir, &src_path);
+        assert_eq!(exit, expected_exit, "conformance pipe case {file}");
+    }
+
+    // Analyze-only `accept` case `PP13`:
+    {
+        let pp13 = pipe_dir.join("PP13.zil");
+        let mut session = CompilationSession::new();
+        let report = session.compile_path(
+            &pp13,
+            &CompileOptions {
+                stop_after: Stage::Verify,
+                ..CompileOptions::default()
+            },
+        );
+        assert_eq!(
+            report.status,
+            ResultCategory::Success,
+            "PP13 failed: {:?}",
+            report.diagnostics
+        );
+    }
+
+    // `reject` cases in `conformance/pipe.json`:
+    let reject_cases = [
+        ("PP03.zil", "E-CALL-ARITY"),
+        ("PP05.zil", "E-"),
+        ("PP10.zil", "E-PARSE-PIPE-LAMBDA"),
+        ("PP12.zil", "E-"),
+        ("PP14.zil", "E-TRY-NOT-ERROR"),
+    ];
+    for (file, code_prefix) in reject_cases {
+        let src_path = pipe_dir.join(file);
+        let mut session = CompilationSession::new();
+        let report = session.compile_path(
+            &src_path,
+            &CompileOptions {
+                stop_after: Stage::Verify,
+                ..CompileOptions::default()
+            },
+        );
+        assert_eq!(
+            report.status,
+            ResultCategory::SafeReject,
+            "expected {file} to SafeReject, got {:?}: {:?}",
+            report.status,
+            report.diagnostics
+        );
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.code.starts_with(code_prefix)),
+            "expected {file} diagnostic starting with `{code_prefix}`, got {:?}",
+            report.diagnostics
+        );
+    }
+
+    // Closure-returning RHS must also preserve exact LHS-before-RHS evaluation order (12).
+    let closure_order_src = r#"
+fn source(log: i32~) -> i32 {
+    log.* = log.* * 10 + 1
+    return 7
+}
+fn target_closure(log: i32~) -> #Fn^(i32) -> i32 {
+    log.* = log.* * 10 + 2
+    return (x: i32) => x
+}
+fn main() -> i32 {
+    var log = 0
+    let _ = source(log~) |> target_closure(log~)
+    return log
+}
+"#;
+    let cl_entry = write_source(&dir, "pipe_closure_order.zil", closure_order_src);
+    assert_eq!(build_and_run_dual(&dir, &cl_entry), 12);
+}
+
+#[test]
+fn pipe_preserves_suspend_summary_and_sync_enforcement() {
+    use zil_base::{FileId, ModuleId, SourceUnit};
+    use zil_typeck::{EffectiveSuspendCondition, ModuleInput, extract_effective_signature};
+
+    let src = r#"
+pub fn call_direct(cb: #Fn^(i32) -> i32, x: i32) -> i32 {
+    return cb(x)
+}
+
+pub fn call_pipe(cb: #Fn^(i32) -> i32, x: i32) -> i32 {
+    return x |> cb
+}
+
+pub fn call_pipe_group(cb: #Fn^(i32) -> i32, x: i32) -> i32 {
+    return x |> (cb)
+}
+
+fn async_inc(x: i32) -> i32 {
+    let t = go { return x + 1 }
+    return t.wait()
+}
+
+pub fn call_async_via_pipe(x: i32) -> i32 {
+    return x |> async_inc
+}
+"#;
+    let su = SourceUnit {
+        file_id: FileId(0),
+        module_id: ModuleId(0),
+        path: "pipe_susp.zil".to_string(),
+        text: src.to_string(),
+    };
+    let parsed = zil_syntax::parse(&su);
+    assert!(parsed.is_ok(), "{:?}", parsed.diagnostics);
+    let mods = vec![ModuleInput {
+        path: "pipe_susp".to_string(),
+        ast: &parsed.module,
+    }];
+    let sig = extract_effective_signature(&mods, 0, src).expect("extract effective sig");
+
+    let direct = sig.functions.get("call_direct").expect("call_direct");
+    let pipe = sig.functions.get("call_pipe").expect("call_pipe");
+    let pipe_grp = sig
+        .functions
+        .get("call_pipe_group")
+        .expect("call_pipe_group");
+    let expected_cond = vec![EffectiveSuspendCondition::CallableParam { param_index: 0 }];
+    assert_eq!(direct.suspend_conditions, expected_cond);
+    assert_eq!(
+        pipe.suspend_conditions, direct.suspend_conditions,
+        "x |> cb must produce the exact same suspend_conditions as cb(x)"
+    );
+    assert_eq!(
+        pipe_grp.suspend_conditions, direct.suspend_conditions,
+        "x |> (cb) must produce the exact same suspend_conditions as cb(x)"
+    );
+    let via_pipe = sig
+        .functions
+        .get("call_async_via_pipe")
+        .expect("call_async_via_pipe");
+    assert!(
+        via_pipe.may_suspend,
+        "x |> async_inc must propagate may_suspend"
+    );
+
+    // Runtime & sync-block enforcement for suspending pipe targets:
+    let dir = temp_dir("pipe-async-sync");
+    let ok_src = r#"
+import std.task
+fn apply_pipe(cb: #Fn^(i32) -> i32, x: i32) -> i32 {
+    return x |> cb
+}
+fn main() -> i32 {
+    let v = apply_pipe((n: i32) => {
+        task.sleep_ms(1)
+        return n + 5
+    }, 7)
+    if v != 12 {
+        return 1
+    }
+    return 0
+}
+"#;
+    let ok_entry = write_source(&dir, "pipe_async_ok.zil", ok_src);
+    assert_eq!(build_and_run_dual(&dir, &ok_entry), 0);
+
+    // Calling a suspending function through `|>` inside `sync { ... }` must be rejected.
+    check_rejected(
+        &dir,
+        "pipe_async_in_sync_rejected",
+        r#"
+import std.task
+fn async_inc(x: i32) -> i32 {
+    task.sleep_ms(1)
+    return x + 1
+}
+fn main() -> i32 {
+    sync {
+        let _ = 1 |> async_inc
+    }
+    return 0
+}
+"#,
+        "E-",
+    );
+}
+
+#[test]
+fn match_and_if_with_opaque_return_and_mutual_recursion_cycles() {
+    let dir = temp_dir("match-opaque-return");
+    let src = r#"
+trait Score {
+    fn score(self^) -> i32;
+}
+
+struct A {
+    v: i32
+}
+
+impl Score for A {
+    fn score(self^) -> i32 => self.v
+}
+
+fn make_match(flag: bool) -> #Score {
+    return flag match {
+        true => A { v: 1 },
+        false => A { v: 2 },
+    }
+}
+
+fn make_match_block(flag: bool) -> #Score {
+    return flag match {
+        true => {
+            let t = A { v: 10 }
+            t
+        },
+        false => A { v: 20 },
+    }
+}
+
+fn make_match_early(flag: bool) -> #Score {
+    return flag match {
+        true => {
+            return A { v: 3 }
+        },
+        false => A { v: 4 },
+    }
+}
+
+fn make_if(flag: bool) -> #Score {
+    return if flag { A { v: 5 } } else { A { v: 6 } }
+}
+
+fn main() -> i32 {
+    if make_match(true).score() != 1 || make_match(false).score() != 2 {
+        return 1
+    }
+    if make_match_block(true).score() != 10 || make_match_block(false).score() != 20 {
+        return 2
+    }
+    if make_match_early(true).score() != 3 || make_match_early(false).score() != 4 {
+        return 3
+    }
+    if make_if(true).score() != 5 || make_if(false).score() != 6 {
+        return 4
+    }
+    return 0
+}
+"#;
+    let entry = write_source(&dir, "main.zil", src);
+    assert_eq!(build_and_run_dual(&dir, &entry), 0);
+
+    // Mismatched concrete types across match arms in `-> #Score` must still be rejected.
+    check_rejected(
+        &dir,
+        "match_opaque_return_mismatch",
+        r#"
+trait Score { fn score(self^) -> i32; }
+struct A { v: i32 }
+struct B { v: i32 }
+impl Score for A { fn score(self^) -> i32 => self.v }
+impl Score for B { fn score(self^) -> i32 => self.v }
+fn bad(flag: bool) -> #Score {
+    return flag match {
+        true => A { v: 1 },
+        false => B { v: 2 },
+    }
+}
+fn main() -> i32 => 0
+"#,
+        "E-TYPE-MISMATCH",
+    );
+
+    // Mutual recursion with no concrete base type must be deterministically rejected (`E-TYPE-INFERENCE`).
+    check_rejected(
+        &dir,
+        "opaque_return_mutual_recursion_2",
+        r#"
+trait Score { fn score(self^) -> i32; }
+fn f() -> #Score { return g() }
+fn g() -> #Score { return f() }
+fn main() -> i32 => 0
+"#,
+        "E-TYPE-INFERENCE",
+    );
+
+    // 3-function indirect cycle must also be deterministically rejected.
+    check_rejected(
+        &dir,
+        "opaque_return_mutual_recursion_3",
+        r#"
+trait Score { fn score(self^) -> i32; }
+fn f() -> #Score { return g() }
+fn g() -> #Score { return h() }
+fn h() -> #Score { return f() }
+fn main() -> i32 => 0
+"#,
+        "E-TYPE-INFERENCE",
+    );
+}
+
+#[test]
+fn effective_sig_tracks_anonymous_generic_and_opaque_return_bounds() {
+    use zil_base::{FileId, ModuleId, SourceUnit};
+    use zil_typeck::{
+        EffectiveModuleSignature, EffectiveSigBreak, ModuleInput, check_effective_sig_compat,
+        extract_effective_signature,
+    };
+
+    fn extract(src: &str) -> EffectiveModuleSignature {
+        let su = SourceUnit {
+            file_id: FileId(0),
+            module_id: ModuleId(0),
+            path: "pkg.zil".to_string(),
+            text: src.to_string(),
+        };
+        let parsed = zil_syntax::parse(&su);
+        assert!(parsed.is_ok(), "{:?}", parsed.diagnostics);
+        let mods = vec![ModuleInput {
+            path: "pkg".to_string(),
+            ast: &parsed.module,
+        }];
+        extract_effective_signature(&mods, 0, src).expect("extract effective sig")
+    }
+
+    let base = r#"
+pub trait A { fn a(self^) -> i32; }
+pub trait B { fn b(self^) -> i32; }
+pub struct ImplAB { pub v: i32 }
+impl A for ImplAB { fn a(self^) -> i32 => self.v }
+impl B for ImplAB { fn b(self^) -> i32 => self.v }
+
+pub fn process(x: #A^) -> i32 => x.a()
+pub fn run_cb(var cb: #Fn~(i32) -> i32) -> i32 => cb(1)
+pub fn make_ab() -> (#A + B) => ImplAB { v: 1 }
+"#;
+
+    // 1. Replacing `#A^` with `#B^` MUST break compatibility.
+    let changed_trait = r#"
+pub trait A { fn a(self^) -> i32; }
+pub trait B { fn b(self^) -> i32; }
+pub struct ImplAB { pub v: i32 }
+impl A for ImplAB { fn a(self^) -> i32 => self.v }
+impl B for ImplAB { fn b(self^) -> i32 => self.v }
+
+pub fn process(x: #B^) -> i32 => x.b()
+pub fn run_cb(var cb: #Fn~(i32) -> i32) -> i32 => cb(1)
+pub fn make_ab() -> (#A + B) => ImplAB { v: 1 }
+"#;
+    let s_base = extract(base);
+    let s_changed = extract(changed_trait);
+    let b1 = check_effective_sig_compat(&s_base, &s_changed);
+    assert!(
+        b1.iter().any(
+            |b| matches!(b, EffectiveSigBreak::SignatureMismatch { item, .. } if item == "process")
+        ),
+        "changing `process(x: #A^)` to `process(x: #B^)` must report SignatureMismatch, got: {b1:?}"
+    );
+
+    // 2. Tightening `#Fn~` -> `#Fn^` and dropping `B` from `-> (#A + B)` MUST both break compatibility.
+    let tightened_and_dropped = r#"
+pub trait A { fn a(self^) -> i32; }
+pub trait B { fn b(self^) -> i32; }
+pub struct ImplAB { pub v: i32 }
+impl A for ImplAB { fn a(self^) -> i32 => self.v }
+impl B for ImplAB { fn b(self^) -> i32 => self.v }
+
+pub fn process(x: (#A + B)^) -> i32 => x.a()
+pub fn run_cb(cb: #Fn^(i32) -> i32) -> i32 => cb(1)
+pub fn make_ab() -> #A => ImplAB { v: 1 }
+"#;
+    let s_bad = extract(tightened_and_dropped);
+    let b2 = check_effective_sig_compat(&s_base, &s_bad);
+    for fn_name in ["process", "run_cb", "make_ab"] {
+        assert!(
+            b2.iter()
+                .any(|b| matches!(b, EffectiveSigBreak::SignatureMismatch { item, .. } if item == fn_name)),
+            "expected SignatureMismatch for `{fn_name}`, got: {b2:?}"
+        );
+    }
+
+    // 3. Equivalent named generic `<T: A>(x: T^)` + adding a private helper before `make_ab`
+    //    (shifting FnRef indices) + relaxing `#Fn~` -> `#Fn` MUST stay compatible!
+    let compat_refactor = r#"
+pub trait A { fn a(self^) -> i32; }
+pub trait B { fn b(self^) -> i32; }
+pub struct ImplAB { pub v: i32 }
+impl A for ImplAB { fn a(self^) -> i32 => self.v }
+impl B for ImplAB { fn b(self^) -> i32 => self.v }
+
+fn brand_new_private_helper() -> i32 => 99
+pub fn process<T: A>(x: T^) -> i32 => x.a()
+pub fn run_cb(cb: #Fn(i32) -> i32) -> i32 => cb(1)
+pub fn make_ab() -> (#A + B) => ImplAB { v: brand_new_private_helper() }
+"#;
+    let s_compat = extract(compat_refactor);
+    let b3 = check_effective_sig_compat(&s_base, &s_compat);
+    assert!(
+        b3.is_empty(),
+        "compatible signature refactor should report 0 breaks, got: {b3:?}"
+    );
+}

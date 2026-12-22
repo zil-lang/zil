@@ -112,3 +112,57 @@ fn zil_fix_from_09_migrates_legacy_syntax_and_is_idempotent() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn zil_fix_from_09_preserves_comments_and_spaced_fn() {
+    let dir = std::env::temp_dir().join(format!("zil-fix-09-comments-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let file = dir.join("comments09.zil");
+    let original = concat!(
+        "fn run<F: Fn (i32) -> i32, G: Fn /* keep_fn_c */ (i32) -> i32>(f: F, g: G) -> impl /* keep_impl_c */ Fn (i32) -> i32 {\n",
+        "    let x = f(g(1));\n",
+        "    let y = match /* keep_before */ x /* keep_after */ {\n",
+        "        0 => 1,\n",
+        "        _ => 2,\n",
+        "    };\n",
+        "    match/* tight_c */y {\n",
+        "        1 => { return (n: i32) => n; }\n",
+        "        _ => { return (n: i32) => n + 1; }\n",
+        "    }\n",
+        "}\n",
+    );
+    fs::write(&file, original).expect("write comments09.zil");
+
+    let bin = env!("CARGO_BIN_EXE_zil");
+    let write_out = Command::new(bin)
+        .args(["fix", "--from-09", "--write"])
+        .arg(&file)
+        .output()
+        .expect("run zil fix --from-09 --write");
+    assert!(write_out.status.success(), "{write_out:?}");
+
+    let migrated = fs::read_to_string(&file).expect("read migrated");
+    assert!(migrated.contains("F: Fn^ (i32) -> i32"), "{migrated}");
+    assert!(
+        migrated.contains("G: Fn^ /* keep_fn_c */ (i32) -> i32"),
+        "{migrated}"
+    );
+    assert!(migrated.contains("/* keep_impl_c */"), "{migrated}");
+    assert!(migrated.contains("#Fn^ (i32) -> i32"), "{migrated}");
+    assert!(
+        migrated.contains("/* keep_before */ x match /* keep_after */ {"),
+        "{migrated}"
+    );
+    assert!(migrated.contains("/* tight_c */y match {"), "{migrated}");
+
+    // Must parse cleanly as valid ZIL 0.10 and be idempotent on `zil fix --check`.
+    let recheck = Command::new(bin)
+        .args(["fix", "--check", "--json"])
+        .arg(&file)
+        .output()
+        .expect("recheck migrated comments file");
+    assert!(recheck.status.success(), "{recheck:?}");
+
+    let _ = fs::remove_dir_all(&dir);
+}

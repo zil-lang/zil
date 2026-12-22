@@ -669,10 +669,20 @@ impl Parser<'_> {
                 );
             }
         } else if self.at_word("match") {
-            return self.fail(
-                "E-PARSE-LEGACY-MATCH",
-                "prefix `match value { ... }` has been replaced by postfix `value match { ... }` (run `zil fix` to migrate)",
-            );
+            if !self.legacy_09_compat {
+                return self.fail(
+                    "E-PARSE-LEGACY-MATCH",
+                    "prefix `match value { ... }` has been replaced by postfix `value match { ... }` (run `zil fix` to migrate)",
+                );
+            }
+            self.bump();
+            let value = self.expr(false)?;
+            self.newlines();
+            let arms = self.match_body()?;
+            ExprKind::Match {
+                value: Box::new(value),
+                arms,
+            }
         } else if self.peek().kind == TokenKind::Identifier {
             ExprKind::Name(self.ident()?)
         } else {

@@ -548,7 +548,11 @@ impl<'a> Migrator<'a> {
                     self.collect_ty(inner, edits);
                 }
             }
-            TypeKind::Callable { params, result, .. } => {
+            TypeKind::Callable {
+                mode,
+                params,
+                result,
+            } => {
                 if self.migrate_09 {
                     let raw = self.slice(ty.span);
                     if raw.starts_with("FnMut") {
@@ -563,7 +567,11 @@ impl<'a> Migrator<'a> {
                             end: ty.span.start + 6,
                             replacement: surface(NodeForm::CallableOnce).to_owned(),
                         });
-                    } else if raw.starts_with("Fn(") {
+                    } else if *mode == CallableMode::Shared
+                        && raw.starts_with("Fn")
+                        && !raw[2..].starts_with('^')
+                        && !raw[2..].starts_with('~')
+                    {
                         edits.push(Edit {
                             start: ty.span.start,
                             end: ty.span.start + 2,
@@ -580,11 +588,21 @@ impl<'a> Migrator<'a> {
                 let raw = self.slice(ty.span);
                 if raw.starts_with("impl")
                     && let Some(first) = bounds.first()
+                    && first.span.start >= ty.span.start + 4
                 {
+                    let between = &self.src[ty.span.start + 4..first.span.start];
+                    let leading_comments = if between.trim().is_empty() {
+                        ""
+                    } else {
+                        between.trim_start()
+                    };
                     edits.push(Edit {
                         start: ty.span.start,
                         end: first.span.start,
-                        replacement: surface(NodeForm::AnonymousBound).to_owned(),
+                        replacement: format!(
+                            "{leading_comments}{}",
+                            surface(NodeForm::AnonymousBound)
+                        ),
                     });
                 }
                 for b in bounds {
@@ -943,12 +961,19 @@ impl<'a> Migrator<'a> {
             }
             ExprKind::Match { value, arms } => {
                 let raw = self.slice(e.span);
-                if raw.starts_with("match")
+                let is_prefix_match = raw.starts_with("match")
+                    && value.span.start >= e.span.start + 5
                     && raw[5..]
                         .chars()
                         .next()
-                        .is_some_and(|c| c.is_whitespace() || c == '(')
-                {
+                        .is_some_and(|c| !c.is_alphanumeric() && c != '_');
+                if is_prefix_match {
+                    let between = &self.src[e.span.start + 5..value.span.start];
+                    let leading_comments = if between.trim().is_empty() {
+                        ""
+                    } else {
+                        between.trim_start()
+                    };
                     let val_txt = self.rewrite_span(value.span, |ed| self.collect_expr(value, ed));
                     let wrapped_val = if matches!(value.kind, ExprKind::Closure { .. }) {
                         format!("({val_txt})")
@@ -971,7 +996,9 @@ impl<'a> Migrator<'a> {
                     edits.push(Edit {
                         start: e.span.start,
                         end: e.span.end,
-                        replacement: format!("{wrapped_val} match {rest_trimmed}"),
+                        replacement: format!(
+                            "{leading_comments}{wrapped_val} match {rest_trimmed}"
+                        ),
                     });
                 } else {
                     self.collect_expr(value, edits);

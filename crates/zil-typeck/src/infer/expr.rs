@@ -237,15 +237,46 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 self.err_expr(span)
             }
             ast::ExprKind::Pipeline { input, target } => {
-                // `spec/_zil_design.md §5.4` & `conformance/pipe.json` (`PP03`/`PP04`):
-                // `x |> target` ALWAYS evaluates `target` as a unary callable expression
-                // and applies it to `x` — never auto-inserting `x` into a RHS call's arguments.
-                let first_arg = ast::Argument {
-                    spread: false,
-                    value: (**input).clone(),
+                // `spec/_zil_design.md §5.4` & `conformance/pipe.json` (`PP02`/`PP03`/`PP04`):
+                // Evaluate `input` strictly once BEFORE evaluating `target` (regardless of
+                // whether `target` lowers to a direct call, indirect `FnPtr` call, or closure),
+                // and never auto-insert `input` into a RHS call's argument list.
+                let input_expr = self.infer(input);
+                let inferred_scope = self.infer_expr_scope(&input_expr);
+                self.scopes.push(Vec::new());
+                let synth_name = format!("__pipe_in_{}", self.locals.len());
+                let pipe_local = self.declare(&synth_name, input_expr.ty, false, input.span);
+                let pattern = Pat {
+                    kind: PatKind::Binding(pipe_local),
+                    ty: input_expr.ty,
                     span: input.span,
                 };
-                self.call(target, &[first_arg], span)
+                if let Some(rs) = inferred_scope {
+                    self.record_pat_scope(&pattern, rs);
+                }
+                let synth_arg = ast::Argument {
+                    spread: false,
+                    value: ast::Expr {
+                        kind: ast::ExprKind::Name(synth_name),
+                        span: input.span,
+                        semantic: input.semantic,
+                    },
+                    span: input.span,
+                };
+                let call_expr = self.call(target, &[synth_arg], span);
+                self.scopes.pop();
+                let ty = call_expr.ty;
+                Expr {
+                    kind: ExprKind::Block(vec![
+                        Stmt::Let {
+                            pattern,
+                            init: input_expr,
+                        },
+                        Stmt::Expr(call_expr),
+                    ]),
+                    ty,
+                    span,
+                }
             }
             ast::ExprKind::Match { value, arms } => self.infer_match(value, arms, None, span),
             ast::ExprKind::TypeApply { callee, arguments } => {
@@ -996,10 +1027,31 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 let cond = self.infer(condition);
                 let b = self.types.bool();
                 self.coerce(&cond, b, condition.span);
-                let then_v = self.infer_expected(then_value, expected);
-                let then_v = self.coerce_value(then_v, expected, then_value.span);
-                let else_v = self.infer_expected(else_value, expected);
-                let else_v = self.coerce_value(else_v, expected, else_value.span);
+                let is_own_opaque = matches!(
+                    &ed,
+                    TyData::OpaqueReturn { owner, .. } | TyData::ImplCallable { owner, .. }
+                        if *owner == self.fn_ref
+                );
+                let (then_v, else_v) = if is_own_opaque {
+                    let is_callable = matches!(&ed, TyData::ImplCallable { .. });
+                    let tv = if is_callable {
+                        self.infer_expected(then_value, expected)
+                    } else {
+                        self.infer(then_value)
+                    };
+                    let ev = if is_callable {
+                        self.infer_expected(else_value, expected)
+                    } else {
+                        self.infer(else_value)
+                    };
+                    (tv, ev)
+                } else {
+                    let tv = self.infer_expected(then_value, expected);
+                    let tv = self.coerce_value(tv, expected, then_value.span);
+                    let ev = self.infer_expected(else_value, expected);
+                    let ev = self.coerce_value(ev, expected, else_value.span);
+                    (tv, ev)
+                };
                 let ty = self.join(then_v.ty, else_v.ty, expr.span);
                 Expr {
                     kind: ExprKind::If {
@@ -1060,7 +1112,18 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             ast::ExprKind::Coalesce {
                 expr: lhs,
                 else_expr,
-            } => self.infer_coalesce(lhs, else_expr, Some(expected), expr.span),
+            } => {
+                let coal_expected = if matches!(
+                    &ed,
+                    TyData::OpaqueReturn { owner, .. } | TyData::ImplCallable { owner, .. }
+                        if *owner == self.fn_ref
+                ) {
+                    None
+                } else {
+                    Some(expected)
+                };
+                self.infer_coalesce(lhs, else_expr, coal_expected, expr.span)
+            }
             ast::ExprKind::Call { callee, arguments }
                 if matches!(ed, TyData::ErrorUnion { .. })
                     && matches!(
@@ -1780,7 +1843,47 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         let scrut_scope = self.infer_expr_scope(&scrutinee);
         let mut out = Vec::new();
         let mut all_never = !arms.is_empty();
-        let mut result_ty: Option<Ty> = expected;
+        let (is_own_opaque, is_own_impl_callable) = match expected {
+            Some(exp) => {
+                let et = self.normalize(exp);
+                match self.types.data(et) {
+                    TyData::OpaqueReturn { owner, .. } if *owner == self.fn_ref => (true, false),
+                    TyData::ImplCallable { owner, .. } if *owner == self.fn_ref => (true, true),
+                    TyData::Unit
+                    | TyData::Bool
+                    | TyData::Never
+                    | TyData::Int(_)
+                    | TyData::Float(_)
+                    | TyData::Adt { .. }
+                    | TyData::Tuple(_)
+                    | TyData::Union(_)
+                    | TyData::Array { .. }
+                    | TyData::Slice(_)
+                    | TyData::Ref { .. }
+                    | TyData::ScopePtr { .. }
+                    | TyData::RawPtr { .. }
+                    | TyData::Opaque(_)
+                    | TyData::ErrorUnion { .. }
+                    | TyData::FnPtr { .. }
+                    | TyData::Closure { .. }
+                    | TyData::ImplCallable { .. }
+                    | TyData::OpaqueReturn { .. }
+                    | TyData::Dyn { .. }
+                    | TyData::BoxDyn { .. }
+                    | TyData::Param(_)
+                    | TyData::SelfParam
+                    | TyData::Assoc { .. }
+                    | TyData::ArrayConst { .. }
+                    | TyData::ConstParam(_)
+                    | TyData::ConstU32(_)
+                    | TyData::Type
+                    | TyData::Var(_)
+                    | TyData::Error => (false, false),
+                }
+            }
+            None => (false, false),
+        };
+        let mut result_ty: Option<Ty> = if is_own_opaque { None } else { expected };
         for arm in arms {
             self.scopes.push(Vec::new());
             let pattern = self.pattern(&arm.pattern, scrutinee.ty, false);
@@ -1836,6 +1939,10 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     if let Some(exp) = result_ty {
                         let v = self.infer_expected(x, exp);
                         self.coerce_value(v, exp, x.span)
+                    } else if is_own_impl_callable && let Some(hint) = expected {
+                        // Provide callable parameter-type hint without forcing premature coercion
+                        // into the opaque `ImplCallable` placeholder before arm unification.
+                        self.infer_expected(x, hint)
                     } else {
                         self.infer(x)
                     }

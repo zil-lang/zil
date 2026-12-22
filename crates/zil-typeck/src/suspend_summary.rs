@@ -1109,14 +1109,14 @@ impl<'a> CallWalker<'a, '_> {
         &mut self,
         obj: &'a ast::Expr,
         method: &'a str,
-        arguments: &'a [ast::Argument],
+        arguments: &[&'a ast::Expr],
     ) {
         // 1. Module-qualified free function call `mod_alias.func(args...)` (arg_offset = 0).
         if let ast::ExprKind::Name(alias) = &obj.kind
             && !self.var_types.contains_key(alias.as_str())
             && let Some(&target) = self.index.import_aliases[self.mod_idx].get(alias.as_str())
         {
-            let meta = self.collect_arg_meta(arguments, 0);
+            let meta = self.collect_arg_meta_exprs(arguments, 0);
             match target {
                 Some(target_m) => {
                     self.push_call(
@@ -1141,13 +1141,13 @@ impl<'a> CallWalker<'a, '_> {
 
         // 2. Associated function call `Type.method(args...)` or `mod_alias.Type.method(args...)`.
         if let Some(static_orig) = self.resolve_static_type_expr(obj) {
-            let meta = self.collect_arg_meta(arguments, 0);
+            let meta = self.collect_arg_meta_exprs(arguments, 0);
             self.record_origin_method_call(static_orig, method, meta.forwarded, meta.closures);
             return;
         }
 
         // 3. Instance method call `receiver.method(args...)` (arg_offset = 1 for `self`).
-        let mut meta = self.collect_arg_meta(arguments, 1);
+        let mut meta = self.collect_arg_meta_exprs(arguments, 1);
         for owner_param in self.base_param_indices(obj) {
             self.info.direct_param_methods.push((owner_param, method));
             meta.forwarded.push((0, owner_param));
@@ -1323,6 +1323,22 @@ impl<'a> CallWalker<'a, '_> {
                 }
                 out
             }
+            ast::ExprKind::Match { arms, .. } => {
+                let mut out = Vec::new();
+                for arm in arms {
+                    let body_cls = match &arm.body {
+                        ast::ArrowBody::Expression(ex) => self.resolve_closure_nodes(ex),
+                        ast::ArrowBody::ValueBlock { tail, .. } => self.resolve_closure_nodes(tail),
+                        ast::ArrowBody::Block(_) => Vec::new(),
+                    };
+                    for c in body_cls {
+                        if !out.contains(&c) {
+                            out.push(c);
+                        }
+                    }
+                }
+                out
+            }
             ast::ExprKind::Literal(_)
             | ast::ExprKind::ReceiverMember(_)
             | ast::ExprKind::Not { .. }
@@ -1340,7 +1356,6 @@ impl<'a> CallWalker<'a, '_> {
             | ast::ExprKind::TypeApply { .. }
             | ast::ExprKind::Member { .. }
             | ast::ExprKind::OptionalChain { .. }
-            | ast::ExprKind::Match { .. }
             | ast::ExprKind::Select { .. }
             | ast::ExprKind::Go { .. }
             | ast::ExprKind::Tuple(_)
@@ -1360,20 +1375,91 @@ impl<'a> CallWalker<'a, '_> {
         }
     }
 
-    fn collect_arg_meta(&self, arguments: &'a [ast::Argument], arg_offset: usize) -> ArgMeta {
+    fn collect_arg_meta_exprs(&self, arguments: &[&'a ast::Expr], arg_offset: usize) -> ArgMeta {
         let mut forwarded = Vec::new();
         let mut closures = Vec::new();
         for (i, a) in arguments.iter().enumerate() {
-            for owner_param in self.base_param_indices(&a.value) {
+            for owner_param in self.base_param_indices(a) {
                 forwarded.push((i + arg_offset, owner_param));
             }
-            for cl in self.resolve_closure_nodes(&a.value) {
+            for cl in self.resolve_closure_nodes(a) {
                 closures.push((i + arg_offset, cl));
             }
         }
         ArgMeta {
             forwarded,
             closures,
+        }
+    }
+
+    fn walk_call_invocation(&mut self, callee: &'a ast::Expr, arg_exprs: &[&'a ast::Expr]) {
+        // Walk arguments first so inline closure literals are registered before
+        // `collect_arg_meta_exprs` resolves their node IDs.
+        for a in arg_exprs {
+            self.walk_expr(a);
+        }
+        let mut unwrapped = callee;
+        while let ast::ExprKind::TypeApply { callee: inner, .. } | ast::ExprKind::Group(inner) =
+            &unwrapped.kind
+        {
+            unwrapped = inner.as_ref();
+        }
+        if let ast::ExprKind::Name(n) = &unwrapped.kind {
+            let mut handled_local = false;
+            if let Some(owner_params) = self.param_indices.get(n.as_str()).cloned() {
+                for owner_param in owner_params {
+                    self.info.direct_invoked_params.push(owner_param);
+                }
+                handled_local = true;
+            }
+            if let Some(cls) = self.var_closures.get(n.as_str()).cloned() {
+                let meta = self.collect_arg_meta_exprs(arg_exprs, 0);
+                for cl_id in cls {
+                    self.push_call(
+                        AstCallTarget::DirectNode(cl_id),
+                        meta.forwarded.clone(),
+                        meta.closures.clone(),
+                    );
+                }
+                handled_local = true;
+            }
+            if !handled_local && !self.var_types.contains_key(n.as_str()) {
+                if is_direct_suspend_intrinsic(n.as_str())
+                    && !self.index.defined_free_fns[self.mod_idx].contains(n.as_str())
+                {
+                    self.info.direct_suspend = true;
+                } else {
+                    let meta = self.collect_arg_meta_exprs(arg_exprs, 0);
+                    self.push_call(
+                        AstCallTarget::Free {
+                            mod_idx: self.mod_idx,
+                            name: n.as_str(),
+                        },
+                        meta.forwarded,
+                        meta.closures,
+                    );
+                }
+            }
+        } else if let ast::ExprKind::Member {
+            object,
+            member: ast::MemberName::Name(m),
+        } = &unwrapped.kind
+        {
+            self.walk_expr(object);
+            self.record_member_call(object, m.as_str(), arg_exprs);
+        } else {
+            self.walk_expr(callee);
+            let cls = self.resolve_closure_nodes(unwrapped);
+            if !cls.is_empty() {
+                let meta = self.collect_arg_meta_exprs(arg_exprs, 0);
+                for cl_id in cls {
+                    self.push_call(
+                        AstCallTarget::DirectNode(cl_id),
+                        meta.forwarded.clone(),
+                        meta.closures.clone(),
+                    );
+                }
+            }
         }
     }
 
@@ -1509,74 +1595,11 @@ impl<'a> CallWalker<'a, '_> {
                 }
             }
             ast::ExprKind::Call { callee, arguments } => {
-                // Walk arguments first so inline closure literals are registered before
-                // `collect_arg_meta` resolves their node IDs.
-                for a in arguments {
-                    self.walk_expr(&a.value);
-                }
-                let unwrapped = if let ast::ExprKind::TypeApply { callee: inner, .. } = &callee.kind
-                {
-                    inner.as_ref()
-                } else {
-                    callee.as_ref()
-                };
-                if let ast::ExprKind::Name(n) = &unwrapped.kind {
-                    let mut handled_local = false;
-                    if let Some(owner_params) = self.param_indices.get(n.as_str()).cloned() {
-                        for owner_param in owner_params {
-                            self.info.direct_invoked_params.push(owner_param);
-                        }
-                        handled_local = true;
-                    }
-                    if let Some(cls) = self.var_closures.get(n.as_str()).cloned() {
-                        let meta = self.collect_arg_meta(arguments, 0);
-                        for cl_id in cls {
-                            self.push_call(
-                                AstCallTarget::DirectNode(cl_id),
-                                meta.forwarded.clone(),
-                                meta.closures.clone(),
-                            );
-                        }
-                        handled_local = true;
-                    }
-                    if !handled_local && !self.var_types.contains_key(n.as_str()) {
-                        if is_direct_suspend_intrinsic(n.as_str())
-                            && !self.index.defined_free_fns[self.mod_idx].contains(n.as_str())
-                        {
-                            self.info.direct_suspend = true;
-                        } else {
-                            let meta = self.collect_arg_meta(arguments, 0);
-                            self.push_call(
-                                AstCallTarget::Free {
-                                    mod_idx: self.mod_idx,
-                                    name: n.as_str(),
-                                },
-                                meta.forwarded,
-                                meta.closures,
-                            );
-                        }
-                    }
-                } else if let ast::ExprKind::Member {
-                    object,
-                    member: ast::MemberName::Name(m),
-                } = &unwrapped.kind
-                {
-                    self.walk_expr(object);
-                    self.record_member_call(object, m.as_str(), arguments);
-                } else {
-                    self.walk_expr(callee);
-                    let cls = self.resolve_closure_nodes(unwrapped);
-                    if !cls.is_empty() {
-                        let meta = self.collect_arg_meta(arguments, 0);
-                        for cl_id in cls {
-                            self.push_call(
-                                AstCallTarget::DirectNode(cl_id),
-                                meta.forwarded.clone(),
-                                meta.closures.clone(),
-                            );
-                        }
-                    }
-                }
+                let arg_exprs: Vec<&'a ast::Expr> = arguments.iter().map(|a| &a.value).collect();
+                self.walk_call_invocation(callee, &arg_exprs);
+            }
+            ast::ExprKind::Pipeline { input, target } => {
+                self.walk_call_invocation(target, &[input.as_ref()]);
             }
             ast::ExprKind::Group(x)
             | ast::ExprKind::Ascribed { value: x, .. }
@@ -1596,10 +1619,6 @@ impl<'a> CallWalker<'a, '_> {
             | ast::ExprKind::Coalesce {
                 expr: left,
                 else_expr: right,
-            }
-            | ast::ExprKind::Pipeline {
-                input: left,
-                target: right,
             }
             | ast::ExprKind::Index {
                 object: left,
@@ -1633,10 +1652,12 @@ impl<'a> CallWalker<'a, '_> {
                                 self.walk_expr(&a.value);
                             }
                             if let Some(m) = pending_member.take() {
+                                let arg_exprs: Vec<&'a ast::Expr> =
+                                    arguments.iter().map(|a| &a.value).collect();
                                 if si == 1 {
-                                    self.record_member_call(expr, m, arguments);
+                                    self.record_member_call(expr, m, &arg_exprs);
                                 } else {
-                                    let meta = self.collect_arg_meta(arguments, 1);
+                                    let meta = self.collect_arg_meta_exprs(&arg_exprs, 1);
                                     self.push_call(
                                         AstCallTarget::UnresolvedMethod {
                                             mod_idx: self.mod_idx,

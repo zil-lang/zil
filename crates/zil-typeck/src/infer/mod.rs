@@ -2394,3 +2394,214 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         }
     }
 }
+
+/// Detects cycles among non-callable `#Trait` opaque return types (for example,
+/// mutually recursive `fn f() -> #Score { return g() }` and `fn g() -> #Score { return f() }`
+/// or indirect wrapper cycles) before monomorphization, rejecting them cleanly with
+/// `E-TYPE-INFERENCE` rather than hitting a lowering recursion cap.
+pub(crate) fn check_opaque_return_cycles(
+    items: &Items<'_>,
+    types: &Types,
+    thir: &[Option<ThirFn>],
+    diags: &mut Vec<Diagnostic>,
+) {
+    fn collect_opaque_deps(
+        ty: Ty,
+        types: &Types,
+        visited: &mut std::collections::HashSet<Ty>,
+        out: &mut Vec<FnRef>,
+    ) {
+        let ty = types.shallow(ty);
+        if !visited.insert(ty) {
+            return;
+        }
+        match types.data(ty) {
+            TyData::OpaqueReturn { owner, owner_args } => {
+                if !out.contains(owner) {
+                    out.push(*owner);
+                }
+                for &a in owner_args {
+                    collect_opaque_deps(a, types, visited, out);
+                }
+            }
+            TyData::Ref { pointee, .. }
+            | TyData::ScopePtr { pointee, .. }
+            | TyData::RawPtr { pointee, .. }
+            | TyData::Slice(pointee)
+            | TyData::Array {
+                element: pointee, ..
+            }
+            | TyData::ArrayConst {
+                element: pointee, ..
+            } => collect_opaque_deps(*pointee, types, visited, out),
+            TyData::Tuple(ts) | TyData::Union(ts) => {
+                for &t in ts {
+                    collect_opaque_deps(t, types, visited, out);
+                }
+            }
+            TyData::ErrorUnion { ok, err } => {
+                collect_opaque_deps(*ok, types, visited, out);
+                collect_opaque_deps(*err, types, visited, out);
+            }
+            TyData::Adt { args, .. } => {
+                for &a in args {
+                    collect_opaque_deps(a, types, visited, out);
+                }
+            }
+            TyData::FnPtr { params, result } => {
+                for &p in params {
+                    collect_opaque_deps(p, types, visited, out);
+                }
+                collect_opaque_deps(*result, types, visited, out);
+            }
+            TyData::Closure {
+                owner_args,
+                params,
+                result,
+                ..
+            }
+            | TyData::ImplCallable {
+                owner_args,
+                params,
+                result,
+                ..
+            } => {
+                for &a in owner_args {
+                    collect_opaque_deps(a, types, visited, out);
+                }
+                for &p in params {
+                    collect_opaque_deps(p, types, visited, out);
+                }
+                collect_opaque_deps(*result, types, visited, out);
+            }
+            TyData::Opaque(
+                OpaqueKind::Pool(inner)
+                | OpaqueKind::Vec(inner)
+                | OpaqueKind::VecIntoIter(inner)
+                | OpaqueKind::Cell(inner)
+                | OpaqueKind::Mutex(inner)
+                | OpaqueKind::MutexGuard(inner)
+                | OpaqueKind::AsyncTask { result: inner, .. },
+            ) => collect_opaque_deps(*inner, types, visited, out),
+            TyData::Opaque(OpaqueKind::AsyncTaskReservation {
+                type_args,
+                params,
+                result,
+                ..
+            }) => {
+                for &a in type_args {
+                    collect_opaque_deps(a, types, visited, out);
+                }
+                for &p in params {
+                    collect_opaque_deps(p, types, visited, out);
+                }
+                collect_opaque_deps(*result, types, visited, out);
+            }
+            TyData::Opaque(OpaqueKind::ForeignCallback { params, result }) => {
+                for &p in params {
+                    collect_opaque_deps(p, types, visited, out);
+                }
+                collect_opaque_deps(*result, types, visited, out);
+            }
+            TyData::Dyn {
+                trait_args,
+                assoc_bindings,
+                ..
+            }
+            | TyData::BoxDyn {
+                trait_args,
+                assoc_bindings,
+                ..
+            } => {
+                for &a in trait_args {
+                    collect_opaque_deps(a, types, visited, out);
+                }
+                for (_, v) in assoc_bindings {
+                    collect_opaque_deps(*v, types, visited, out);
+                }
+            }
+            TyData::Assoc { base, .. } => collect_opaque_deps(*base, types, visited, out),
+            TyData::Opaque(
+                OpaqueKind::ForeignHandle
+                | OpaqueKind::CVoid
+                | OpaqueKind::SyncCell(_)
+                | OpaqueKind::PoolKey(_)
+                | OpaqueKind::ScopeArena(_)
+                | OpaqueKind::AsyncTaskScope(_)
+                | OpaqueKind::AsyncTaskGroup,
+            )
+            | TyData::Unit
+            | TyData::Bool
+            | TyData::Never
+            | TyData::Int(_)
+            | TyData::Float(_)
+            | TyData::Param(_)
+            | TyData::SelfParam
+            | TyData::ConstParam(_)
+            | TyData::ConstU32(_)
+            | TyData::Type
+            | TyData::Var(_)
+            | TyData::Error => {}
+        }
+    }
+
+    let n = thir.len();
+    // 0 = unvisited, 1 = visiting (on active DFS stack), 2 = done
+    let mut state = vec![0u8; n];
+    let mut reported = vec![false; n];
+
+    fn dfs(
+        u: usize,
+        items: &Items<'_>,
+        types: &Types,
+        thir: &[Option<ThirFn>],
+        state: &mut [u8],
+        reported: &mut [bool],
+        diags: &mut Vec<Diagnostic>,
+    ) {
+        state[u] = 1;
+        if let Some(ot) = thir
+            .get(u)
+            .and_then(Option::as_ref)
+            .and_then(|t| t.opaque_return_ty)
+        {
+            let mut deps = Vec::new();
+            let mut seen_tys = std::collections::HashSet::new();
+            collect_opaque_deps(ot, types, &mut seen_tys, &mut deps);
+            for dep in deps {
+                let v = dep.0 as usize;
+                if v >= thir.len() {
+                    continue;
+                }
+                if state[v] == 1 {
+                    if !reported[u] {
+                        reported[u] = true;
+                        let decl = items.func(FnRef(u as u32));
+                        let target_name = &items.func(dep).name;
+                        diags.push(diag::error(
+                            diag::TYPE_INFERENCE,
+                            decl.ast.span,
+                            format!(
+                                "cyclic opaque return type `#Trait` between `{}` and `{}` cannot determine a concrete type",
+                                decl.name, target_name
+                            ),
+                        ));
+                    }
+                } else if state[v] == 0 {
+                    dfs(v, items, types, thir, state, reported, diags);
+                }
+            }
+        }
+        state[u] = 2;
+    }
+
+    for i in 0..n {
+        if state[i] == 0
+            && thir[i]
+                .as_ref()
+                .is_some_and(|t| t.opaque_return_ty.is_some())
+        {
+            dfs(i, items, types, thir, &mut state, &mut reported, diags);
+        }
+    }
+}
