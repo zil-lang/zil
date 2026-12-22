@@ -220,6 +220,9 @@ impl Printer {
 
     fn param(&mut self, p: &Param) {
         self.attributes(&p.attributes, true);
+        if p.mutable {
+            self.push("var ");
+        }
         self.push(&p.name);
         self.push(": ");
         self.ty(&p.ty);
@@ -579,10 +582,19 @@ impl Printer {
             | TypeKind::Function { .. }
             | TypeKind::ForeignFunction { .. }
             | TypeKind::ForScope { .. }
-            | TypeKind::Impl(_) => true,
+            | TypeKind::Callable { .. } => true,
+            TypeKind::AnonymousBound(bounds) => {
+                bounds.len() > 1
+                    || bounds.first().is_some_and(|b| {
+                        matches!(
+                            b.kind,
+                            TypeKind::Callable { .. } | TypeKind::ForScope { .. }
+                        )
+                    })
+            }
             TypeKind::Named { path, args } | TypeKind::Dyn { path, args, .. } => {
                 path.len() == 1
-                    && matches!(path[0].as_str(), "Fn" | "FnMut" | "FnOnce")
+                    && matches!(path[0].as_str(), "Fn" | "Fn^" | "Fn~" | "FnMut" | "FnOnce")
                     && args.len() == 2
             }
             _ => false,
@@ -843,8 +855,28 @@ impl Printer {
                 self.push("> ");
                 self.ty(inner);
             }
-            TypeKind::Impl(bounds) => {
-                self.push("impl ");
+            TypeKind::Callable {
+                mode,
+                params,
+                result,
+            } => {
+                self.push(match mode {
+                    CallableMode::Shared => surface(NodeForm::CallableShared),
+                    CallableMode::Exclusive => surface(NodeForm::CallableExclusive),
+                    CallableMode::Once => surface(NodeForm::CallableOnce),
+                });
+                self.push("(");
+                for (i, p) in params.iter().enumerate() {
+                    if i > 0 {
+                        self.push(", ");
+                    }
+                    self.ty(p);
+                }
+                self.push(") -> ");
+                self.ty(result);
+            }
+            TypeKind::AnonymousBound(bounds) => {
+                self.push(surface(NodeForm::AnonymousBound));
                 self.bounds(bounds);
             }
             TypeKind::MetaEval(e) => {
@@ -1003,26 +1035,6 @@ impl Printer {
                 self.push("loop ");
                 self.block(body);
             }
-            StmtKind::Match { value, arms } => {
-                self.push("match ");
-                self.expr(value);
-                self.push(" {\n");
-                self.indent += 1;
-                for arm in arms {
-                    self.push_indent();
-                    self.pattern(&arm.pattern);
-                    if let Some(g) = &arm.guard {
-                        self.push(" if ");
-                        self.expr(g);
-                    }
-                    self.push(" => ");
-                    self.arrow_body(&arm.body);
-                    self.push(",\n");
-                }
-                self.indent -= 1;
-                self.push_indent();
-                self.push("}");
-            }
             StmtKind::Unsafe(b) => {
                 self.push("unsafe ");
                 self.block(b);
@@ -1103,7 +1115,41 @@ impl Printer {
     fn arrow_body(&mut self, body: &ArrowBody) {
         match body {
             ArrowBody::Expression(e) => self.expr(e),
-            ArrowBody::Block(b) => self.block(b),
+            ArrowBody::Block(b) => {
+                if matches!(
+                    b.statements.last().map(|s| &s.kind),
+                    Some(StmtKind::Expression(_))
+                ) {
+                    self.push("{\n");
+                    self.indent += 1;
+                    for (i, s) in b.statements.iter().enumerate() {
+                        self.stmt(s);
+                        if i + 1 == b.statements.len() {
+                            self.push(";");
+                        }
+                        self.push("\n");
+                    }
+                    self.indent -= 1;
+                    self.push_indent();
+                    self.push("}");
+                } else {
+                    self.block(b);
+                }
+            }
+            ArrowBody::ValueBlock { block, tail, .. } => {
+                self.push("{\n");
+                self.indent += 1;
+                for stmt in &block.statements {
+                    self.stmt(stmt);
+                    self.push("\n");
+                }
+                self.push_indent();
+                self.expr(tail);
+                self.push("\n");
+                self.indent -= 1;
+                self.push_indent();
+                self.push("}");
+            }
         }
     }
 
@@ -1380,6 +1426,27 @@ impl Printer {
                 self.push(surface(NodeForm::Pipeline));
                 self.push(" ");
                 self.expr(target);
+            }
+            ExprKind::Match { value, arms } => {
+                self.expr(value);
+                self.push(" ");
+                self.push(surface(NodeForm::PostfixMatch));
+                self.push(" {\n");
+                self.indent += 1;
+                for arm in arms {
+                    self.push_indent();
+                    self.pattern(&arm.pattern);
+                    if let Some(g) = &arm.guard {
+                        self.push(" if ");
+                        self.expr(g);
+                    }
+                    self.push(" => ");
+                    self.arrow_body(&arm.body);
+                    self.push(",\n");
+                }
+                self.indent -= 1;
+                self.push_indent();
+                self.push("}");
             }
             ExprKind::Member { object, member } => {
                 self.expr_with_postfix_base(object);
@@ -1925,10 +1992,16 @@ fn strip_ty(t: &mut TypeRef, z: Span) {
             strip_ty(ok, z);
             strip_ty(err, z);
         }
-        TypeKind::Tuple(ts) | TypeKind::Union(ts) | TypeKind::Impl(ts) => {
+        TypeKind::Tuple(ts) | TypeKind::Union(ts) | TypeKind::AnonymousBound(ts) => {
             for x in ts {
                 strip_ty(x, z);
             }
+        }
+        TypeKind::Callable { params, result, .. } => {
+            for p in params {
+                strip_ty(p, z);
+            }
+            strip_ty(result, z);
         }
         TypeKind::Array { element, length } => {
             strip_ty(element, z);
@@ -2027,17 +2100,6 @@ fn strip_stmt(s: &mut Stmt, z: Span) {
             strip_expr(iterable, z);
             strip_block(body, z);
         }
-        StmtKind::Match { value, arms } => {
-            strip_expr(value, z);
-            for arm in arms {
-                arm.span = z;
-                strip_pat(&mut arm.pattern, z);
-                if let Some(g) = &mut arm.guard {
-                    strip_expr(g, z);
-                }
-                strip_arrow(&mut arm.body, z);
-            }
-        }
         StmtKind::Assign { target, value, .. }
         | StmtKind::CoalesceAssign { target, value }
         | StmtKind::XorAssign { target, value } => {
@@ -2079,6 +2141,11 @@ fn strip_arrow(a: &mut ArrowBody, z: Span) {
     match a {
         ArrowBody::Expression(e) => strip_expr(e, z),
         ArrowBody::Block(b) => strip_block(b, z),
+        ArrowBody::ValueBlock { block, tail, span } => {
+            *span = z;
+            strip_block(block, z);
+            strip_expr(tail, z);
+        }
     }
 }
 
@@ -2191,6 +2258,17 @@ fn strip_expr(e: &mut Expr, z: Span) {
         ExprKind::Pipeline { input, target } => {
             strip_expr(input, z);
             strip_expr(target, z);
+        }
+        ExprKind::Match { value, arms } => {
+            strip_expr(value, z);
+            for arm in arms {
+                arm.span = z;
+                strip_pat(&mut arm.pattern, z);
+                if let Some(g) = &mut arm.guard {
+                    strip_expr(g, z);
+                }
+                strip_arrow(&mut arm.body, z);
+            }
         }
         ExprKind::Member { object, member } => {
             strip_expr(object, z);

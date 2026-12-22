@@ -11,7 +11,7 @@ fn closed(fd: i32) -> bool {
     if probe >= 0 { unsafe { close(probe) }; return false }
     return true
 }
-fn keeper(pair: Pair) -> impl FnMut(i32) -> i32 {
+fn keeper(pair: Pair) -> #Fn~(i32) -> i32 {
     var owned = pair
     return move (replacement) => {
         if replacement >= 0 { owned.first = Handle { fd: replacement } }

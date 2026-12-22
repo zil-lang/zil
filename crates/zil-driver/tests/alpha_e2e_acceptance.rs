@@ -398,7 +398,7 @@ fn worker() -> i32 {
 
 fn main() -> i32 {
     let t = go worker()
-    match t.cancel() {
+    t.cancel() match {
         Option.Some(r) => { if r == 131 { return 0 } return 1 }
         Option.None() => { return 0 }
     }
@@ -605,7 +605,7 @@ fn entry() -> i32!MutexCreateError {
 }
 
 fn main() -> i32 {
-    match entry() {
+    entry() match {
         .ok(v) => { return v },
         .err(_) => { return 10 }
     }
@@ -792,7 +792,7 @@ fn borrowed_enums_positive_native_and_negative_safety_checks() {
         r#"
 enum Mix<@a, @b> { First(i32^a), Other(i32^b) }
 fn bad<@a, @b>(m: Mix<@a, @b>) -> i32^a {
-    match m {
+    m match {
         Mix.First(p) => { return p },
         Mix.Other(q) => { return q }
     }
@@ -838,7 +838,7 @@ fn select_right<@a, @b>(left: i32^a, right: i32^b) -> Choice<@a, @b> {
     return Choice::<@a, @b>.Right(right)
 }
 fn read<@a, @b>(c: Choice<@a, @b>) -> i32 {
-    match c {
+    c match {
         Choice.Left(p) => { return p.* },
         Choice.Right(p) => { return p.* }
     }
@@ -889,7 +889,7 @@ extern "C" fn putchar(value: i32) -> i32;
 struct Token { tag: i32 }
 impl Drop for Token { fn drop(self~) { unsafe { putchar(self.tag) } } }
 
-fn make_box<T>(value: T) -> impl FnOnce() -> T {
+fn make_box<T>(value: T) -> #Fn() -> T {
     return move () -> T => value
 }
 
@@ -1282,7 +1282,7 @@ fn f() -> i32!i32 {
     return .ok(0)
 }
 fn main() -> i32 {
-    match f() { .ok(v) => { return v }, .err(e) => { return e } }
+    f() match { .ok(v) => { return v }, .err(e) => { return e } }
 }
 "#,
             "cannot propagate errors out of a `defer` block",
@@ -1438,7 +1438,7 @@ fn run() -> i32!DynCreateError {
 }
 
 fn main() -> i32 {
-    match run() {
+    run() match {
         .ok(v) => { return v },
         .err(_) => { return 99 }
     }

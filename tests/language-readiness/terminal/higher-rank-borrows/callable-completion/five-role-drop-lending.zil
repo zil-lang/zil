@@ -2,8 +2,8 @@ extern "C" fn putchar(code:i32)->i32;
 struct Tag<@s>{p:i64^s}
 struct Mark{code:i32}
 impl Drop for Mark{fn drop(self~) {unsafe{putchar(self.code)}}}
-fn peek<@s,@env,F:Fn(Tag<@s>^)->i32^>(f:F^env,x:Tag<@s>^)->i32^env{return f(x)}
-fn dispatch<@s,F:FnOnce(Tag<@s>^)->i32,G:FnMut(Tag<@s>^)->i32,H:Fn(Tag<@s>^)->i32,K:FnOnce(Tag<@s>^)->i32,L:FnOnce(Tag<@s>^)->i32>(f:F,g:G~,h:H^,k:K,last:L,x:Tag<@s>^,invoke:bool)->i32{
+fn peek<@s,@env,F:Fn^(Tag<@s>^)->i32^>(f:F^env,x:Tag<@s>^)->i32^env{return f(x)}
+fn dispatch<@s,F:Fn(Tag<@s>^)->i32,G:Fn~(Tag<@s>^)->i32,H:Fn^(Tag<@s>^)->i32,K:Fn(Tag<@s>^)->i32,L:Fn(Tag<@s>^)->i32>(f:F,g:G~,h:H^,k:K,last:L,x:Tag<@s>^,invoke:bool)->i32{
     let pending=f;
     var n=0;
     var total=0;

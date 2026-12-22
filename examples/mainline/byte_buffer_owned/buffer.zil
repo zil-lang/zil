@@ -18,7 +18,7 @@ pub fn append(value: Vec<u8>~, byte: u8) -> bool {
         }
         if !value.reserve(next) { return false }
     }
-    match value.try_push(byte) {
+    value.try_push(byte) match {
         .ok(_) => { return true },
         .err(_) => { return false }
     }

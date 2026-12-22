@@ -401,7 +401,7 @@ fn main() -> i32 {
     let drops = AtomicI32.new(0)
 
     // 1. Generic `iter.collect` on closable iterator.
-    match iter.collect(ClosableRange { cur: 1, end: 5, closes: closes^ }) {
+    iter.collect(ClosableRange { cur: 1, end: 5, closes: closes^ }) match {
         .ok(c1) => {
             let v1 = iter.into_vec(c1)
             if v1.len() != 4 || atomic_load_ordered(closes^, MemoryOrder.SeqCst) != 1 { return 1 }
@@ -415,7 +415,7 @@ fn main() -> i32 {
     if s2 != 10 || atomic_load_ordered(closes^, MemoryOrder.SeqCst) != 2 { return 2 }
 
     // 3. Custom generic early `return` inside `for`.
-    match take_first(ClosableRange { cur: 10, end: 20, closes: closes^ }) {
+    take_first(ClosableRange { cur: 10, end: 20, closes: closes^ }) match {
         Option.Some(v) => {
             if v != 10 { return 3 }
         },
@@ -451,7 +451,7 @@ fn main() -> i32 {
         ),
         move(v: i64) => v * mm.bias,
     )
-    match iter.collect(nested) {
+    iter.collect(nested) match {
         .ok(c6) => {
             let v6 = iter.into_vec(c6)
             // Evens in 1..7 are [2, 4, 6] -> [20, 40, 60]
@@ -639,7 +639,7 @@ fn main() -> i32 {
     let b = box_new::<dyn mod_b.Op>(mod_b.AsyncB { v: 23 })
     var ra: i64 = 0
     var rb: i64 = 0
-    match a {
+    a match {
         .ok(ba) => {
             sync {
                 ra = call_a(ba^)
@@ -647,7 +647,7 @@ fn main() -> i32 {
         },
         .err(_) => { return 2 },
     }
-    match b {
+    b match {
         .ok(bb) => {
             rb = call_b(bb^)
         },
@@ -835,11 +835,11 @@ pub fn fwd_peek<T: Work>(x: T^) -> i64 {
     return helper_peek(x)
 }
 
-fn helper_cb<F: Fn() -> i64>(f: F) -> i64 {
+fn helper_cb<F: Fn^() -> i64>(f: F) -> i64 {
     return f()
 }
 
-pub fn fwd_cb<F: Fn() -> i64>(f: F) -> i64 {
+pub fn fwd_cb<F: Fn^() -> i64>(f: F) -> i64 {
     return helper_cb(f)
 }
 
@@ -1090,7 +1090,7 @@ fn dispatch(w: Box<dyn Worker>^) -> i64 {
 }
 
 fn main() -> i32 {
-    match box_new::<dyn Worker>(W { v: 1 }) {
+    box_new::<dyn Worker>(W { v: 1 }) match {
         .ok(bw) => {
             if dispatch(bw^) == 1 { return 0 }
             return 1
@@ -1144,7 +1144,7 @@ fn dispatch(w: Box<dyn SyncWorker>^) -> i64 with sync {
 }
 
 fn main() -> i32 {
-    match box_new::<dyn SyncWorker>(SW { v: 1 }) {
+    box_new::<dyn SyncWorker>(SW { v: 1 }) match {
         .ok(bw) => {
             if dispatch(bw^) == 1 { return 0 }
             return 1
@@ -1289,11 +1289,11 @@ fn effective_sig_for_close_and_nested_closures_match_execution_semantics() {
     let src = r#"
 import std.iter
 
-fn helper<F: Fn() -> i64>(f: F) -> i64 {
+fn helper<F: Fn^() -> i64>(f: F) -> i64 {
     return f()
 }
 
-fn wrap_nested<F: Fn() -> i64>(cb: F) -> i64 {
+fn wrap_nested<F: Fn^() -> i64>(cb: F) -> i64 {
     let g = () => {
         return cb()
     }
@@ -1455,7 +1455,7 @@ fn main() -> i32 {
         &dir,
         "cell_ext_with_unrelated_closure",
         r#"
-fn helper_cb<F: Fn() -> i32>(c: Cell<i32^>^, x: i32^, cb: F) -> i32 {
+fn helper_cb<F: Fn^() -> i32>(c: Cell<i32^>^, x: i32^, cb: F) -> i32 {
     return c.get().* + x.* + cb()
 }
 
@@ -1499,7 +1499,7 @@ fn main() -> i32 {
         &dir,
         "cell_local_with_unrelated_closure",
         r#"
-fn touch_cb<F: Fn() -> i32>(c: Cell<i32^>^, x: i32^, cb: F) -> i32 {
+fn touch_cb<F: Fn^() -> i32>(c: Cell<i32^>^, x: i32^, cb: F) -> i32 {
     return c.get().* + x.* + cb()
 }
 
@@ -1520,7 +1520,7 @@ fn main() -> i32 {
         &dir,
         "cell_storing_closure_rejected",
         r#"
-fn pass_cell<F: Fn(Cell<i32^>^) -> void>(c: Cell<i32^>^, cb: F) {
+fn pass_cell<F: Fn^(Cell<i32^>^) -> void>(c: Cell<i32^>^, cb: F) {
     cb(c)
 }
 
@@ -1545,7 +1545,7 @@ fn main() -> i32 {
     // 4. Positive control: non-storing helper passing `Cell<i32^>^` alongside a closure
     //    capturing only a local counter (`i64~`) passes and runs natively.
     let pos_src = r#"
-fn read_and_count<F: FnMut() -> void>(c: Cell<i32^>^, cb: F~) -> i32 {
+fn read_and_count<F: Fn~() -> void>(c: Cell<i32^>^, cb: F~) -> i32 {
     cb()
     return c.get().*
 }
@@ -1584,12 +1584,12 @@ fn sync_only_guard_container_closure_and_combinator_completeness() {
         "synconly_in_vec",
         r#"
 fn main() -> i32 {
-    match mutex_create(1i64) {
+    mutex_create(1i64) match {
         .ok(m) => {
             var guards = Vec.new()
             guards.push(mutex_lock(m^))
             yield_now()
-            match guards.pop() {
+            guards.pop() match {
                 Option.Some(g) => { mutex_unlock(g) },
                 Option.None() => {},
             }
@@ -1608,11 +1608,11 @@ fn main() -> i32 {
         "synconly_in_option",
         r#"
 fn main() -> i32 {
-    match mutex_create(1i64) {
+    mutex_create(1i64) match {
         .ok(m) => {
             let opt = Option.Some(mutex_lock(m^))
             yield_now()
-            match opt {
+            opt match {
                 Option.Some(g) => { mutex_unlock(g) },
                 Option.None() => {},
             }
@@ -1631,11 +1631,11 @@ fn main() -> i32 {
         "synconly_in_cell",
         r#"
 fn main() -> i32 {
-    match mutex_create(1i64) {
+    mutex_create(1i64) match {
         .ok(m) => {
             let cell = Cell.new(Option.Some(mutex_lock(m^)))
             yield_now()
-            match cell.replace(Option.None()) {
+            cell.replace(Option.None()) match {
                 Option.Some(g) => { mutex_unlock(g) },
                 Option.None() => {},
             }
@@ -1658,7 +1658,7 @@ struct WrapGuard<T> {
 }
 
 fn main() -> i32 {
-    match mutex_create(1i64) {
+    mutex_create(1i64) match {
         .ok(m) => {
             let w = WrapGuard { inner: mutex_lock(m^) }
             yield_now()
@@ -1677,12 +1677,12 @@ fn main() -> i32 {
         &dir,
         "synconly_in_closure_capture_susp",
         r#"
-fn call_once<F: FnOnce() -> void>(f: F) {
+fn call_once<F: Fn() -> void>(f: F) {
     f()
 }
 
 fn main() -> i32 {
-    match mutex_create(1i64) {
+    mutex_create(1i64) match {
         .ok(m) => {
             let g = mutex_lock(m^)
             call_once(() => {
@@ -1706,7 +1706,7 @@ fn main() -> i32 {
 import std.task
 
 fn main() -> i32 {
-    match mutex_create(1i64) {
+    mutex_create(1i64) match {
         .ok(m) => {
             let g = mutex_lock(m^)
             let _ = task.try_join(
@@ -1737,7 +1737,7 @@ fn main() -> i32 {
 import std.task
 
 fn main() -> i32 {
-    match mutex_create(1i64) {
+    mutex_create(1i64) match {
         .ok(m) => {
             let g = mutex_lock(m^)
             select {
@@ -1763,7 +1763,7 @@ fn main() -> i32 {
         "synconly_in_go",
         r#"
 fn main() -> i32 {
-    match mutex_create(1i64) {
+    mutex_create(1i64) match {
         .ok(m) => {
             let g = mutex_lock(m^)
             let t = go {
@@ -1785,14 +1785,14 @@ fn main() -> i32 {
         "synconly_containers_sync_ok",
         r#"
 fn main() -> i32 {
-    match mutex_create(7i64) {
+    mutex_create(7i64) match {
         .ok(m) => {
             var guards = Vec.new()
             guards.push(mutex_lock(m^))
-            match guards.pop() {
+            guards.pop() match {
                 Option.Some(g) => {
                     var opt = Option.Some(g)
-                    match opt {
+                    opt match {
                         Option.Some(g2) => { mutex_unlock(g2) },
                         Option.None() => {},
                     }
@@ -1851,7 +1851,7 @@ pub fn sum_all<I: iter.Iterator>(it: I) -> i64 {
     return n
 }
 
-pub fn pick<F: Fn() -> i64>(flag: bool, a: F, b: F) -> i64 {
+pub fn pick<F: Fn^() -> i64>(flag: bool, a: F, b: F) -> i64 {
     var f = a
     if flag {
         f = b
@@ -1928,7 +1928,7 @@ fn sum_all<I: iter.Iterator>(it: I) -> i64 {
     return s
 }
 
-fn pick<F: Fn() -> i64>(flag: bool, a: F, b: F) -> i64 {
+fn pick<F: Fn^() -> i64>(flag: bool, a: F, b: F) -> i64 {
     var f = a
     if flag {
         f = b
@@ -1994,7 +1994,7 @@ fn main() -> i32 {
         &dir,
         "alias_reassigned_suspending_in_sync_rejected",
         r#"
-fn pick<F: Fn() -> i64>(flag: bool, a: F, b: F) -> i64 {
+fn pick<F: Fn^() -> i64>(flag: bool, a: F, b: F) -> i64 {
     var f = a
     if flag {
         f = b
@@ -2036,9 +2036,9 @@ fn sync_only_pending_delivery_results_in_combinators_and_tasks() {
 import std.task
 
 fn main() -> i32 {
-    match mutex_create(10i64) {
+    mutex_create(10i64) match {
         .ok(m) => {
-            match task.try_join(
+            task.try_join(
                 () -> MutexGuard<i64>!i64 => {
                     let g = mutex_lock(m^)
                     return .ok(g)
@@ -2047,7 +2047,7 @@ fn main() -> i32 {
                     yield_now()
                     return .ok(2)
                 },
-            ) {
+            ) match {
                 .ok(pair) => {
                     mutex_unlock(pair.0)
                     return i32(pair.1)
@@ -2070,9 +2070,9 @@ fn main() -> i32 {
 import std.task
 
 fn main() -> i32 {
-    match mutex_create(10i64) {
+    mutex_create(10i64) match {
         .ok(m) => {
-            match task.try_join(
+            task.try_join(
                 () -> i64!MutexGuard<i64> => {
                     let g = mutex_lock(m^)
                     return .err(g)
@@ -2081,7 +2081,7 @@ fn main() -> i32 {
                     yield_now()
                     return .ok(2)
                 },
-            ) {
+            ) match {
                 .ok(_) => { return 0 },
                 .err(g) => {
                     mutex_unlock(g)
@@ -2108,7 +2108,7 @@ fn take_lock<@a>(m: Mutex<i64>^a) -> MutexGuard<i64> {
 }
 
 fn main() -> i32 {
-    match mutex_create(10i64) {
+    mutex_create(10i64) match {
         .ok(m) => {
             select {
                 g = take_lock(m^) => {
@@ -2133,7 +2133,7 @@ fn main() -> i32 {
         r#"
 fn main() -> i32 {
     let c = Cell.new(1i64)
-    match mutex_create(10i64) {
+    mutex_create(10i64) match {
         .ok(m) => {
             let t = go {
                 let _ = c.get()
@@ -2156,12 +2156,12 @@ fn main() -> i32 {
         "movable_go_task_pending_opt_synconly_result",
         r#"
 fn main() -> i32 {
-    match mutex_create(10i64) {
+    mutex_create(10i64) match {
         .ok(m) => {
             let t = go {
                 return Option.Some(mutex_lock(m^))
             }
-            match t.wait() {
+            t.wait() match {
                 Option.Some(g) => { mutex_unlock(g) },
                 Option.None() => {},
             }
@@ -2187,7 +2187,7 @@ fn lock_fn(m: Mutex<i64>^) -> MutexGuard<i64> {
 
 fn main() -> i32 {
     let grp = TaskGroup.new(1)
-    match mutex_create(10i64) {
+    mutex_create(10i64) match {
         .ok(m) => {
             if let Option.Some(s) = grp.try_reserve(lock_fn) {
                 let t = s(m^)
@@ -2217,11 +2217,11 @@ fn lock_read_unlock(m: Mutex<i64>^) -> i64 {
 
 fn main() -> i32 {
     let cell = Cell.new(5i64)
-    match mutex_create(10i64) {
+    mutex_create(10i64) match {
         .ok(m) => {
             // a) try_join: arm A locks+unlocks returning .ok(10), arm B yields returning .ok(12)
             var tj_sum: i64 = 0
-            match task.try_join(
+            task.try_join(
                 () -> i64!i64 => {
                     let v = lock_read_unlock(m^)
                     return .ok(v)
@@ -2230,7 +2230,7 @@ fn main() -> i32 {
                     yield_now()
                     return .ok(12)
                 },
-            ) {
+            ) match {
                 .ok(pair) => { tj_sum = pair.0 + pair.1 },
                 .err(_) => { tj_sum = 0 },
             }

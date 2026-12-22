@@ -32,11 +32,11 @@ pub fn stdout() -> File!Error { return duplicate(1) }
 pub fn stderr() -> File!Error { return duplicate(2) }
 
 fn push_u16_le(buf: Vec<u8>~, unit: i32) -> void!Error {
-    match buf.try_push(u8(unit % 256)) {
+    buf.try_push(u8(unit % 256)) match {
         .ok(_) => {},
         .err(_) => { return Error.InvalidResult }
     }
-    match buf.try_push(u8(unit / 256)) {
+    buf.try_push(u8(unit / 256)) match {
         .ok(_) => {},
         .err(_) => { return Error.InvalidResult }
     }
@@ -147,7 +147,7 @@ pub fn read_to_end(file: File^, byte_limit: i64) -> Vec<u8>!Error {
         }
         var at: i64 = 0
         while at < result.count {
-            match data.try_push(block[at]) {
+            data.try_push(block[at]) match {
                 .ok(_) => {},
                 .err(_) => { return Error.InvalidResult }
             }

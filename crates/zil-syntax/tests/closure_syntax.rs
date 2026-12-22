@@ -101,9 +101,10 @@ fn function_pointer_arrow_takes_complete_return_type() {
 }
 
 #[test]
-fn impl_trait_is_only_a_function_return_production() {
-    let module = parsed("fn make(n: i64) -> impl Fn() -> i64 => move () => n");
-    let TypeKind::Impl(bounds) = &function(&module).return_type.as_ref().unwrap().kind else {
+fn anonymous_bound_return_and_legacy_impl_rejection() {
+    let module = parsed("fn make(n: i64) -> #Fn^() -> i64 => move () => n");
+    let TypeKind::AnonymousBound(bounds) = &function(&module).return_type.as_ref().unwrap().kind
+    else {
         panic!();
     };
     assert_eq!(bounds.len(), 1);
@@ -118,7 +119,8 @@ fn impl_trait_is_only_a_function_return_production() {
         })
     ));
     for invalid in [
-        "fn bad(f: impl Fn() -> i64) {}",
+        "fn make(n: i64) -> impl Fn^() -> i64 => move () => n",
+        "fn bad(f: impl Fn^() -> i64) {}",
         "type Bad = impl Trait",
         "type Bad = fn() -> impl Trait",
     ] {
@@ -132,7 +134,7 @@ fn impl_trait_is_only_a_function_return_production() {
             result
                 .diagnostics
                 .iter()
-                .any(|d| d.code == "E-PARSE-IDENTIFIER"),
+                .any(|d| d.code == "E-PARSE-LEGACY-IMPL-TYPE" || d.code == "E-PARSE-IDENTIFIER"),
             "{invalid}: {:?}",
             result.diagnostics
         );
@@ -142,23 +144,23 @@ fn impl_trait_is_only_a_function_return_production() {
 #[test]
 fn explicit_match_return_paths_do_not_gain_a_dead_unit_return() {
     for (body, terminates) in [
-        ("match flag {true=>{return 1},false=>{return 2}}", true),
+        ("flag match {true=>{return 1},false=>{return 2}};", true),
         (
-            "match flag {true=>{if flag {return 1} else if flag {return 2} else {return 3}},false=>{return 4}}",
+            "flag match {true=>{if flag {return 1} else if flag {return 2} else {return 3}},false=>{return 4}};",
             true,
         ),
         (
-            "match flag {true=>{match flag {_=>{return 1}}},false=>{return 2}};",
+            "flag match {true=>{flag match {_=>{return 1}}},false=>{return 2}};",
             true,
         ),
-        ("match flag {true=>{return 1}}", true),
-        ("match flag {}", false),
-        ("match flag {true=>{return 1},false=>{2}}", false),
+        ("flag match {true=>{return 1}};", true),
+        ("flag match {};", false),
+        ("flag match {true=>{return 1},false=>{2}};", false),
         (
-            "match flag {true=>{if flag {return 1}},false=>{return 2}}",
+            "flag match {true=>{if flag {return 1}},false=>{return 2}};",
             false,
         ),
-        ("match flag {true=>1,false=>2}", false),
+        ("flag match {true=>1,false=>2};", false),
     ] {
         let module = parsed(&format!("fn f() {{let f=(flag:bool)=>{{{body}}}}}"));
         let FunctionBody::Block(outer) = &function(&module).body else {

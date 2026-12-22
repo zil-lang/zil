@@ -46,10 +46,10 @@ pub fn queue_push<T>(q: Queue<T>~, item: T) -> void!T {
 pub fn queue_pop<T>(q: Queue<T>~) -> Option<T> {
     if q.outbox.len() == 0 {
         while q.inbox.len() > 0 {
-            match q.inbox.pop() {
+            q.inbox.pop() match {
                 Option.None() => { break },
                 Option.Some(moved) => {
-                    match push_vec_growing::<T>(q.outbox~, moved) {
+                    push_vec_growing::<T>(q.outbox~, moved) match {
                         .ok(_) => {},
                         .err(_) => { return Option::<T>.None() }
                     }
@@ -119,7 +119,7 @@ pub fn edge_at(g: DepGraph^, index: i64) -> DepEdge {
 }
 
 pub fn find_node(g: DepGraph^, name: [u8]^) -> Option<i64> {
-    match string.from_utf8(name, 4096) {
+    string.from_utf8(name, 4096) match {
         .err(_) => { return Option::<i64>.None() },
         .ok(key) => { return string_map.get(g.name_to_id^, key^) }
     }
@@ -135,23 +135,23 @@ fn ensure_node(g: DepGraph~, name: [u8]^) -> i64!GraphError {
         }
         i += 1
     }
-    match string.from_utf8(name, 4096) {
+    string.from_utf8(name, 4096) match {
         .err(_) => { return GraphError.ParseError },
         .ok(key) => {
-            match string_map.get(g.name_to_id^, key^) {
+            string_map.get(g.name_to_id^, key^) match {
                 Option.Some(existing_id) => { return existing_id },
                 Option.None() => {
                     let next_id = g.names.len()
-                    match string.clone(key^, 4096) {
+                    string.clone(key^, 4096) match {
                         .err(_) => { return GraphError.Allocation },
                         .ok(key_copy) => {
-                            match string_map.insert(g.name_to_id~, key_copy, next_id) {
+                            string_map.insert(g.name_to_id~, key_copy, next_id) match {
                                 .err(_) => { return GraphError.Allocation },
                                 .ok(_) => {}
                             }
                         }
                     }
-                    match push_vec_growing::<string.String>(g.names~, key) {
+                    push_vec_growing::<string.String>(g.names~, key) match {
                         .err(_) => { return GraphError.Allocation },
                         .ok(_) => { return next_id }
                     }
@@ -177,10 +177,10 @@ fn add_edge(g: DepGraph~, dependent: i64, prerequisite: i64) -> void!GraphError 
     if has_edge(g, dependent, prerequisite) {
         return ()
     }
-    match push_vec_growing::<DepEdge>(g.edges~, DepEdge {
+    push_vec_growing::<DepEdge>(g.edges~, DepEdge {
         dependent: dependent,
         prerequisite: prerequisite
-    }) {
+    }) match {
         .err(_) => { return GraphError.Allocation },
         .ok(_) => { return () }
     }
@@ -226,13 +226,13 @@ fn starts_with_bytes(s: [u8]^, prefix: [u8]^) -> bool {
 pub fn parse_spec(raw: [u8]^) -> DepGraph!GraphError {
     let limit: i64 = 1048576
     var doc = string.empty()
-    match string.from_utf8(raw, limit) {
+    string.from_utf8(raw, limit) match {
         .err(_) => { return GraphError.ParseError },
         .ok(s) => { doc = s }
     }
 
     var g = new_graph()
-    match string.lines(doc^, limit) {
+    string.lines(doc^, limit) match {
         .err(_) => { return GraphError.ParseError },
         .ok(line_store) => {
             var i: i64 = 0

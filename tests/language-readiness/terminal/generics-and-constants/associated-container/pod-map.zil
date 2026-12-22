@@ -7,12 +7,12 @@ struct Map<K:Copy,V:Copy>{entries:Vec<Entry<K,V>>;buckets:Vec<i64>}
 fn collect<K:Copy,V:Copy>(key:K,value:V)->i64{
     let items:Vec<Entry<K,V>>=Vec.new()
     items.reserve(1)
-    match items.push(Entry::<K, V>{key:key,value:value}){
+    items.push(Entry::<K, V>{key:key,value:value}) match {
         .ok(_)=>{},.err(_)=>{return 99}
     }
     return items.len()
 }
-fn equal_with<K:Copy+Hash,V:Copy,F:Fn(K,K)->bool>(left:K,right:K,value:V,equals:F^)->bool{
+fn equal_with<K:Copy+Hash,V:Copy,F:Fn^(K,K)->bool>(left:K,right:K,value:V,equals:F^)->bool{
     value;
     left.hash();
     return equals(left,right)

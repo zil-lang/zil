@@ -13,22 +13,22 @@ import std.task
 
 fn handle_one_connection(conn: net.TcpStream, served: AtomicI32^, first_err: AtomicI32^) -> i32 {
     var stream = conn
-    match stream.read_to_end(65536) {
+    stream.read_to_end(65536) match {
         .err(_) => {
             let _ = atomic_compare_exchange(first_err, 0, 31)
             return 31
         },
         .ok(raw_req) => {
             var wire_resp: Vec<u8> = Vec.new()
-            match protocol.parse_request(raw_req.as_slice()) {
+            protocol.parse_request(raw_req.as_slice()) match {
                 .err(_) => {
-                    match protocol.make_response(400, "Bad Request", "bad request") {
+                    protocol.make_response(400, "Bad Request", "bad request") match {
                         .err(_) => {
                             let _ = atomic_compare_exchange(first_err, 0, 32)
                             return 32
                         },
                         .ok(bad_resp) => {
-                            match protocol.format_response(bad_resp^) {
+                            protocol.format_response(bad_resp^) match {
                                 .err(_) => {
                                     let _ = atomic_compare_exchange(first_err, 0, 33)
                                     return 33
@@ -39,13 +39,13 @@ fn handle_one_connection(conn: net.TcpStream, served: AtomicI32^, first_err: Ato
                     }
                 },
                 .ok(req) => {
-                    match router.dispatch(req^) {
+                    router.dispatch(req^) match {
                         .err(_) => {
                             let _ = atomic_compare_exchange(first_err, 0, 34)
                             return 34
                         },
                         .ok(resp) => {
-                            match protocol.format_response(resp^) {
+                            protocol.format_response(resp^) match {
                                 .err(_) => {
                                     let _ = atomic_compare_exchange(first_err, 0, 35)
                                     return 35
@@ -56,28 +56,28 @@ fn handle_one_connection(conn: net.TcpStream, served: AtomicI32^, first_err: Ato
                     }
                 }
             }
-            match stream.write_all(wire_resp.as_slice()) {
+            stream.write_all(wire_resp.as_slice()) match {
                 .err(_) => {
                     let _ = atomic_compare_exchange(first_err, 0, 36)
                     return 36
                 },
                 .ok(_) => {}
             }
-            match stream.flush() {
+            stream.flush() match {
                 .err(_) => {
                     let _ = atomic_compare_exchange(first_err, 0, 36)
                     return 36
                 },
                 .ok(_) => {}
             }
-            match stream.shutdown_write() {
+            stream.shutdown_write() match {
                 .err(_) => {
                     let _ = atomic_compare_exchange(first_err, 0, 37)
                     return 37
                 },
                 .ok(_) => {}
             }
-            match stream.close() {
+            stream.close() match {
                 .err(_) => {
                     let _ = atomic_compare_exchange(first_err, 0, 38)
                     return 38
@@ -103,7 +103,7 @@ fn serve_listener(
         while running {
             select {
                 res = listener.accept() => {
-                    match res {
+                    res match {
                         .err(_) => {
                             accept_err = 30
                             running = false
@@ -120,7 +120,7 @@ fn serve_listener(
             }
         }
         loop {
-            match handlers.pop() {
+            handlers.pop() match {
                 Option.Some(h) => {
                     let rc = h.wait()
                     if rc != 0 && accept_err == 0 {
@@ -141,7 +141,7 @@ fn server_worker(
     stop_sig: task.Signal^,
     served: AtomicI32^
 ) -> i32 {
-    match net.TcpListener.bind(net.localhost(), 0) {
+    net.TcpListener.bind(net.localhost(), 0) match {
         .err(_) => {
             atomic_store_ordered(port_cell, -1, MemoryOrder.Release)
             ready_sig.fire()
@@ -150,7 +150,7 @@ fn server_worker(
         .ok(bound) => {
             var listener = bound
             var port: i32 = 0
-            match listener.local_port() {
+            listener.local_port() match {
                 .err(_) => {
                     atomic_store_ordered(port_cell, -2, MemoryOrder.Release)
                     ready_sig.fire()
@@ -168,7 +168,7 @@ fn server_worker(
             ready_sig.fire()
 
             let rc = serve_listener(listener^, stop_sig, served)
-            match listener.close() {
+            listener.close() match {
                 .err(_) => { return 39 },
                 .ok(_) => {}
             }
@@ -185,26 +185,26 @@ fn send_raw_and_verify(
     want_reason: [u8]^,
     want_body: [u8]^
 ) -> i32 {
-    match net.TcpStream.connect(net.localhost(), port) {
+    net.TcpStream.connect(net.localhost(), port) match {
         .err(_) => { return 40 },
         .ok(conn) => {
             var stream = conn
-            match stream.write_all(raw_request) {
+            stream.write_all(raw_request) match {
                 .err(_) => { return 41 },
                 .ok(_) => {}
             }
-            match stream.shutdown_write() {
+            stream.shutdown_write() match {
                 .err(_) => { return 42 },
                 .ok(_) => {}
             }
-            match stream.read_to_end(65536) {
+            stream.read_to_end(65536) match {
                 .err(_) => { return 43 },
                 .ok(raw_resp) => {
-                    match stream.close() {
+                    stream.close() match {
                         .err(_) => { return 44 },
                         .ok(_) => {}
                     }
-                    match protocol.parse_response(raw_resp.as_slice()) {
+                    protocol.parse_response(raw_resp.as_slice()) match {
                         .err(_) => { return 45 },
                         .ok(resp) => {
                             if resp.status != want_status { return 46 }
@@ -214,11 +214,11 @@ fn send_raw_and_verify(
                             if !protocol.bytes_eq(protocol.response_body(resp^), want_body) {
                                 return 48
                             }
-                            match io.print(label) { .ok(_) => {}, .err(_) => { return 49 } }
-                            match io.print(" -> ") { .ok(_) => {}, .err(_) => { return 49 } }
-                            match io.print_i64(i64(resp.status)) { .ok(_) => {}, .err(_) => { return 49 } }
-                            match io.print(" ") { .ok(_) => {}, .err(_) => { return 49 } }
-                            match io.println(protocol.response_body(resp^)) { .ok(_) => {}, .err(_) => { return 49 } }
+                            io.print(label) match { .ok(_) => {}, .err(_) => { return 49 } }
+                            io.print(" -> ") match { .ok(_) => {}, .err(_) => { return 49 } }
+                            io.print_i64(i64(resp.status)) match { .ok(_) => {}, .err(_) => { return 49 } }
+                            io.print(" ") match { .ok(_) => {}, .err(_) => { return 49 } }
+                            io.println(protocol.response_body(resp^)) match { .ok(_) => {}, .err(_) => { return 49 } }
                             return 0
                         }
                     }
@@ -238,7 +238,7 @@ fn send_http_and_verify(
     want_reason: [u8]^,
     want_body: [u8]^
 ) -> i32 {
-    match protocol.format_request(method, target, body) {
+    protocol.format_request(method, target, body) match {
         .err(_) => { return 39 },
         .ok(req_bytes) => {
             return send_raw_and_verify(
@@ -266,29 +266,29 @@ fn concurrent_health_client(port: i32, idx: i32) -> i32 {
     let method = if (idx % 2) == 0 { "GET" } else { "POST" }
     let target = if (idx % 2) == 0 { "/health" } else { "/upper" }
     let body = if (idx % 2) == 0 { "" } else { "async burst" }
-    match protocol.format_request(method, target, body) {
+    protocol.format_request(method, target, body) match {
         .err(_) => { return 60 },
         .ok(req_bytes) => {
-            match net.TcpStream.connect(net.localhost(), port) {
+            net.TcpStream.connect(net.localhost(), port) match {
                 .err(_) => { return 61 },
                 .ok(conn) => {
                     var stream = conn
-                    match stream.write_all(req_bytes.as_slice()) {
+                    stream.write_all(req_bytes.as_slice()) match {
                         .err(_) => { return 62 },
                         .ok(_) => {}
                     }
-                    match stream.shutdown_write() {
+                    stream.shutdown_write() match {
                         .err(_) => { return 63 },
                         .ok(_) => {}
                     }
-                    match stream.read_to_end(65536) {
+                    stream.read_to_end(65536) match {
                         .err(_) => { return 64 },
                         .ok(raw_resp) => {
-                            match stream.close() {
+                            stream.close() match {
                                 .err(_) => { return 65 },
                                 .ok(_) => {}
                             }
-                            match protocol.parse_response(raw_resp.as_slice()) {
+                            protocol.parse_response(raw_resp.as_slice()) match {
                                 .err(_) => { return 66 },
                                 .ok(resp) => {
                                     if resp.status != 200 { return 67 }
@@ -316,7 +316,7 @@ fn run_concurrent_burst(port: i32, count: i32) -> i32 {
             i += 1
         }
         loop {
-            match clients.pop() {
+            clients.pop() match {
                 Option.Some(t) => {
                     let rc = t.wait()
                     if rc != 0 && err_code == 0 {
@@ -486,12 +486,12 @@ fn main() -> i32 {
     // Verify deterministic teardown: listener is already closed by server_worker.
     let closed_port = atomic_load_ordered(port_cell^, MemoryOrder.Acquire)
     if closed_port <= 0 { return 6 }
-    match net.TcpStream.connect(net.localhost(), closed_port) {
+    net.TcpStream.connect(net.localhost(), closed_port) match {
         .ok(_) => { return 7 },
         .err(_) => {}
     }
 
-    match io.print("SERVED ") { .ok(_) => {}, .err(_) => { return 8 } }
-    match io.println_i64(11) { .ok(_) => {}, .err(_) => { return 8 } }
+    io.print("SERVED ") match { .ok(_) => {}, .err(_) => { return 8 } }
+    io.println_i64(11) match { .ok(_) => {}, .err(_) => { return 8 } }
     return 0
 }

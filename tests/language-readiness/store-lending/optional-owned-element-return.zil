@@ -16,7 +16,7 @@ fn result() -> i64 {
     var map = Map { items: items }
     let found = get(map^, 0)
     var observed: i64 = 0
-    match found {
+    found match {
         Option.Some(value) => { observed = value.value }
         Option.None() => {}
     }

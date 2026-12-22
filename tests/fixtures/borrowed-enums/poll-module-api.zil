@@ -6,7 +6,7 @@ pub fn failed<@a>(pointer:i32^a)->Poll<i32^a>!PollErr{return PollErr.Invalid()}
 pub fn relay<@a>(value:Poll<i32^a>!PollErr)->Poll<i32^a>!PollErr{return value}
 pub fn read<@a>(value:Poll<i32^a>!PollErr)->i32!PollErr{
  let local=relay(value)!
- match local{
+ local match {
   Poll.Pending()=>{return 3},
   Poll.Ready(pointer)=>{return pointer.*}
  }

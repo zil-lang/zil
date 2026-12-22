@@ -4,7 +4,7 @@ struct State { data: Vec<u8>; sum: i64 }
 
 // The factory transfers the whole state into an inline owning environment.
 // A zero event replaces its allocated field and starts a new batch.
-pub fn make() -> impl FnMut(u8) -> i64 {
+pub fn make() -> #Fn~(u8) -> i64 {
     var state = State { data: buffer.create(), sum: i64(0) }
     return move(byte) => {
         if byte == 0u8 {

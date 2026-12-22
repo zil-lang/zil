@@ -10,10 +10,10 @@ fn pick(flag:bool)->Choice {
     return Right{value:22}
 }
 fn unpack(value:Choice)->i32 {
-    match value {L(left)=>{return left.value},R(right)=>{return right.value}}
+    value match {L(left)=>{return left.value},R(right)=>{return right.value}}
 }
 fn tuple(value:Pair|bool)->i32 {
-    match value { Pair(pair)=>{return pair.0}, bool(flag)=>{if flag{return 1}return 2} }
+    value match { Pair(pair)=>{return pair.0}, bool(flag)=>{if flag{return 1}return 2} }
 }
 fn result()->i32 {
     let pair:Pair|bool=(0,false);

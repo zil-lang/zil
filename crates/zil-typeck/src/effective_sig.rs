@@ -951,7 +951,8 @@ fn collect_sibling_borrows_in_type(
             collect_sibling_borrows_in_type(err, pub_fields, out);
         }
         ast::TypeKind::Function { params, result, .. }
-        | ast::TypeKind::ForeignFunction { params, result, .. } => {
+        | ast::TypeKind::ForeignFunction { params, result, .. }
+        | ast::TypeKind::Callable { params, result, .. } => {
             for p in params {
                 collect_sibling_borrows_in_type(p, pub_fields, out);
             }
@@ -959,7 +960,7 @@ fn collect_sibling_borrows_in_type(
         }
         ast::TypeKind::Dyn { .. }
         | ast::TypeKind::ForScope { .. }
-        | ast::TypeKind::Impl(_)
+        | ast::TypeKind::AnonymousBound(_)
         | ast::TypeKind::MetaEval(_)
         | ast::TypeKind::MetaSplice(_)
         | ast::TypeKind::MetaBlock(_) => {}
@@ -1182,7 +1183,8 @@ fn find_fn_type_with_contract(ty: &ast::TypeRef) -> Option<&ast::Contract> {
         | ast::TypeKind::Union(_)
         | ast::TypeKind::ForScope { .. }
         | ast::TypeKind::Relaxed(_)
-        | ast::TypeKind::Impl(_)
+        | ast::TypeKind::AnonymousBound(_)
+        | ast::TypeKind::Callable { .. }
         | ast::TypeKind::MetaEval(_)
         | ast::TypeKind::MetaSplice(_)
         | ast::TypeKind::MetaBlock(_) => None,
@@ -1292,6 +1294,7 @@ fn accumulate_variances(
         | TyData::Opaque(_)
         | TyData::Closure { .. }
         | TyData::ImplCallable { .. }
+        | TyData::OpaqueReturn { .. }
         | TyData::Dyn { .. }
         | TyData::BoxDyn { .. }
         | TyData::SelfParam
@@ -1334,6 +1337,7 @@ fn ty_is_copy_simple(ty: Ty, items: &Items<'_>, types: &Types) -> bool {
         | TyData::Union(_)
         | TyData::Closure { .. }
         | TyData::ImplCallable { .. }
+        | TyData::OpaqueReturn { .. }
         | TyData::Dyn { .. }
         | TyData::BoxDyn { .. }
         | TyData::Param(_)
@@ -1376,6 +1380,7 @@ fn ty_is_stable_addr(ty: Ty, items: &Items<'_>, types: &Types) -> bool {
         | TyData::FnPtr { .. }
         | TyData::Closure { .. }
         | TyData::ImplCallable { .. }
+        | TyData::OpaqueReturn { .. }
         | TyData::Dyn { .. }
         | TyData::Param(_)
         | TyData::SelfParam
@@ -1444,6 +1449,7 @@ fn ty_needs_drop(ty: Ty, items: &Items<'_>, types: &Types, seen: &mut Vec<AdtRef
         | TyData::FnPtr { .. }
         | TyData::Closure { .. }
         | TyData::ImplCallable { .. }
+        | TyData::OpaqueReturn { .. }
         | TyData::Dyn { .. }
         | TyData::Param(_)
         | TyData::SelfParam
@@ -1533,6 +1539,7 @@ fn format_ty_canonical(ty: Ty, items: &Items<'_>, types: &Types) -> String {
         | TyData::Slice(_)
         | TyData::Closure { .. }
         | TyData::ImplCallable { .. }
+        | TyData::OpaqueReturn { .. }
         | TyData::Dyn { .. }
         | TyData::BoxDyn { .. }
         | TyData::Assoc { .. }

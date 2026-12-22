@@ -12,5 +12,5 @@ fn result()->i32{
     var step=()=>{state=state+0.5f32;return state};
     let a=step();let b=step();
     let wrapped=same(pack);
-    match choice{Choice.Number(n)=>{if raw==1.0f32 && mixed==3.0f32 && n==3.0f32 && pointer(n)==4.0f32 && a==1.5f32 && b==2.0f32 && wrapped.value==3.5 && wrapped.items[1]==2.0f32{return 344}return 0},Choice.Empty()=>{return 0}}
+    choice match {Choice.Number(n)=>{if raw==1.0f32 && mixed==3.0f32 && n==3.0f32 && pointer(n)==4.0f32 && a==1.5f32 && b==2.0f32 && wrapped.value==3.5 && wrapped.items[1]==2.0f32{return 344}return 0},Choice.Empty()=>{return 0}}
 }

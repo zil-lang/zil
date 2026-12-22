@@ -1,35 +1,35 @@
 // Synchronous Copy-element iteration; callbacks retain their actual caller effects.
-pub fn for_each<T: Copy, F: FnMut(T) -> void>(values: [T]^, callback: F~) {
+pub fn for_each<T: Copy, F: Fn~(T) -> void>(values: [T]^, callback: F~) {
     var index: i64 = 0
     while index < values.len() { callback(values[index]); index += 1 }
 }
 
-pub fn fold<T: Copy, F: FnMut(T, T) -> T>(values: [T]^, initial: T, callback: F~) -> T {
+pub fn fold<T: Copy, F: Fn~(T, T) -> T>(values: [T]^, initial: T, callback: F~) -> T {
     var result = initial
     var index: i64 = 0
     while index < values.len() { result = callback(result, values[index]); index += 1 }
     return result
 }
 
-pub fn any<T: Copy, F: FnMut(T) -> bool>(values: [T]^, predicate: F~) -> bool {
+pub fn any<T: Copy, F: Fn~(T) -> bool>(values: [T]^, predicate: F~) -> bool {
     var index: i64 = 0
     while index < values.len() { if predicate(values[index]) { return true }; index += 1 }
     return false
 }
 
-pub fn all<T: Copy, F: FnMut(T) -> bool>(values: [T]^, predicate: F~) -> bool {
+pub fn all<T: Copy, F: Fn~(T) -> bool>(values: [T]^, predicate: F~) -> bool {
     var index: i64 = 0
     while index < values.len() { if !predicate(values[index]) { return false }; index += 1 }
     return true
 }
 
-pub fn position<T: Copy, F: FnMut(T) -> bool>(values: [T]^, predicate: F~) -> i64? {
+pub fn position<T: Copy, F: Fn~(T) -> bool>(values: [T]^, predicate: F~) -> i64? {
     var index: i64 = 0
     while index < values.len() { if predicate(values[index]) { return Option.Some(index) }; index += 1 }
     return Option.None
 }
 
-pub fn find<T: Copy, F: FnMut(T) -> bool>(values: [T]^, predicate: F~) -> T? {
+pub fn find<T: Copy, F: Fn~(T) -> bool>(values: [T]^, predicate: F~) -> T? {
     var index: i64 = 0
     while index < values.len() { let value = values[index]; if predicate(value) { return Option.Some(value) }; index += 1 }
     return Option.None
@@ -37,7 +37,7 @@ pub fn find<T: Copy, F: FnMut(T) -> bool>(values: [T]^, predicate: F~) -> T? {
 
 // In-place heapsort for Copy slices. Equal elements may change order.
 // The caller's comparison must define a consistent strict order.
-pub fn sort_unstable_by<T: Copy, F: FnMut(T, T) -> bool>(values: [T]~, less: F~) {
+pub fn sort_unstable_by<T: Copy, F: Fn~(T, T) -> bool>(values: [T]~, less: F~) {
     let length = values.len()
     if length < 2 { return }
     var start = length / 2
@@ -83,7 +83,7 @@ pub trait LendingIterator {
 
 // Copy the yielded item before releasing the receiver loan.
 pub fn next_copy<I: LendingIterator>(cursor: I~) -> Option<I.Item> where I.Item: Copy {
-    match cursor.next() {
+    cursor.next() match {
         Option.Some(value) => { return Option::<I.Item>.Some(value.*) },
         Option.None() => { return Option::<I.Item>.None() }
     }
@@ -166,16 +166,16 @@ impl<T> Iterator for IntoIter<T> {
 // themselves be used as the source of another adapter without an intermediate
 // collection. Constructing an adapter never invokes the source or callback;
 // actual calls occur on `next()` and propagate suspension per instantiation.
-pub struct Map<I: Iterator, O, F: FnMut(I.Item) -> O> { input: I; callback: F }
+pub struct Map<I: Iterator, O, F: Fn~(I.Item) -> O> { input: I; callback: F }
 
-pub fn map<I: Iterator, O, F: FnMut(I.Item) -> O>(input: I, callback: F) -> Map<I, O, F> {
+pub fn map<I: Iterator, O, F: Fn~(I.Item) -> O>(input: I, callback: F) -> Map<I, O, F> {
     return Map::<I, O, F> { input: input, callback: callback }
 }
 
-impl<I: Iterator, O, F: FnMut(I.Item) -> O> Iterator for Map<I, O, F> {
+impl<I: Iterator, O, F: Fn~(I.Item) -> O> Iterator for Map<I, O, F> {
     type Item = O;
     fn next(self: Self~) -> Option<O> {
-        match self.input.next() {
+        self.input.next() match {
             Option.Some(value) => {
                 let cb = self.callback~
                 return Option::<O>.Some(cb(value))
@@ -185,23 +185,23 @@ impl<I: Iterator, O, F: FnMut(I.Item) -> O> Iterator for Map<I, O, F> {
     }
 }
 
-impl<I: Iterator, O, F: FnMut(I.Item) -> O> Close for Map<I, O, F> where I: Close {
+impl<I: Iterator, O, F: Fn~(I.Item) -> O> Close for Map<I, O, F> where I: Close {
     fn close(self: Self) {
         self.input.close()
     }
 }
 
-pub struct Filter<I: Iterator, F: FnMut(I.Item^) -> bool> { input: I; predicate: F }
+pub struct Filter<I: Iterator, F: Fn~(I.Item^) -> bool> { input: I; predicate: F }
 
-pub fn filter<I: Iterator, F: FnMut(I.Item^) -> bool>(input: I, predicate: F) -> Filter<I, F> {
+pub fn filter<I: Iterator, F: Fn~(I.Item^) -> bool>(input: I, predicate: F) -> Filter<I, F> {
     return Filter::<I, F> { input: input, predicate: predicate }
 }
 
-impl<I: Iterator, F: FnMut(I.Item^) -> bool> Iterator for Filter<I, F> {
+impl<I: Iterator, F: Fn~(I.Item^) -> bool> Iterator for Filter<I, F> {
     type Item = I.Item;
     fn next(self: Self~) -> Option<I.Item> {
         while true {
-            match self.input.next() {
+            self.input.next() match {
                 Option.Some(value) => {
                     let pred = self.predicate~
                     if pred(value^) {
@@ -214,7 +214,7 @@ impl<I: Iterator, F: FnMut(I.Item^) -> bool> Iterator for Filter<I, F> {
     }
 }
 
-impl<I: Iterator, F: FnMut(I.Item^) -> bool> Close for Filter<I, F> where I: Close {
+impl<I: Iterator, F: Fn~(I.Item^) -> bool> Close for Filter<I, F> where I: Close {
     fn close(self: Self) {
         self.input.close()
     }
@@ -237,7 +237,7 @@ pub fn collect<I: Iterator>(input: I) -> Collected<I.Item>!void {
             else if length > 0 { next_cap = length * 2 }
             if !items.reserve(next_cap) { return () }
         }
-        match items.try_push(value) {
+        items.try_push(value) match {
             .ok(_) => {},
             .err(_) => { return () }
         }
@@ -245,15 +245,15 @@ pub fn collect<I: Iterator>(input: I) -> Collected<I.Item>!void {
     return Collected::<I.Item> { items: items }
 }
 
-pub fn for_each_owned<I: Iterator, F: FnMut(I.Item) -> void>(cursor: I~, callback: F~) {
+pub fn for_each_owned<I: Iterator, F: Fn~(I.Item) -> void>(cursor: I~, callback: F~) {
     for value in cursor {
         callback(value)
     }
 }
 
-pub fn for_each_lent<I: LendingIterator, F: for<@a> FnMut(I.Item^a) -> void>(cursor: I~, callback: F~) {
+pub fn for_each_lent<I: LendingIterator, F: for<@a> Fn~(I.Item^a) -> void>(cursor: I~, callback: F~) {
     while true {
-        match cursor.next() {
+        cursor.next() match {
             Option.Some(value) => { callback(value) },
             Option.None() => { return }
         }
@@ -265,7 +265,7 @@ pub fn into_vec<T>(values: Collected<T>) -> Vec<T> { return values.items }
 
 // The accumulator may itself own storage. Each callback consumes its previous
 // accumulator and the yielded element, then returns the next complete owner.
-pub fn fold_owned<I: Iterator, A, F: FnMut(A, I.Item) -> A>(input: I, initial: A, callback: F~) -> A {
+pub fn fold_owned<I: Iterator, A, F: Fn~(A, I.Item) -> A>(input: I, initial: A, callback: F~) -> A {
     var result = initial
     for value in input {
         result = callback(result, value)

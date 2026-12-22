@@ -4,7 +4,7 @@ fn main()->i32{
  var number=1
  let slot=empty(number^)
  number=9
- match slot{
+ slot match {
   Maybe.Value(pointer)=>{return pointer.*},
   Maybe.Vacant()=>{return number-9}
  }

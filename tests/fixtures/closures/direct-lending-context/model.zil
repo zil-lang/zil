@@ -26,8 +26,8 @@ pub fn run()->i32 {
  items.push(Item{data:second,value:22})
  var cursor=Cursor{items:items,index:0}
  var total:i64=0
- match library.next(cursor~) {Option.Some(value)=>{total+=value.value;if byte(value)!=65u8{return 7}},Option.None()=>{return 2}}
- match library.next(cursor~) {Option.Some(value)=>{total+=value.value;if byte(value)!=66u8{return 8}},Option.None()=>{return 3}}
- match library.next(cursor~) {Option.Some(value)=>{return 4},Option.None()=>{}}
+ library.next(cursor~) match {Option.Some(value)=>{total+=value.value;if byte(value)!=65u8{return 7}},Option.None()=>{return 2}}
+ library.next(cursor~) match {Option.Some(value)=>{total+=value.value;if byte(value)!=66u8{return 8}},Option.None()=>{return 3}}
+ library.next(cursor~) match {Option.Some(value)=>{return 4},Option.None()=>{}}
  return i32(total-42)
 }

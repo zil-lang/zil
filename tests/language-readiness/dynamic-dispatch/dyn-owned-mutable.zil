@@ -22,7 +22,7 @@ fn main()->i32{
     let left=run(true,7);
     let right=run(false,9);
     var total:i32=0;
-    match left{.ok(v)=>{total+=v},.err(_)=>{return 100}}
-    match right{.ok(v)=>{total+=v},.err(_)=>{return 100}}
+    left match {.ok(v)=>{total+=v},.err(_)=>{return 100}}
+    right match {.ok(v)=>{total+=v},.err(_)=>{return 100}}
     return total
 }

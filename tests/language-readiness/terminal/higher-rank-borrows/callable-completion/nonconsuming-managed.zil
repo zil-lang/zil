@@ -2,9 +2,9 @@ extern "C" fn putchar(code:i32)->i32;
 struct Tag<@s>{p:i64^s}
 struct Mark{code:i32,n:i32}
 impl Drop for Mark{fn drop(self~) {unsafe{putchar(self.code)}}}
-fn twice<@s,F:Fn(Tag<@s>^)->i32>(f:F^,x:Tag<@s>^)->i32{return f(x)+f(x)}
-fn twice_mut<@s,F:FnMut(Tag<@s>^)->i32>(f:F~,x:Tag<@s>^)->i32{return f(x)+f(x)}
-fn peek_mut<@s,@env,F:FnMut(Tag<@s>^)->i32^>(f:F~env,x:Tag<@s>^)->i32^env{return f(x)}
+fn twice<@s,F:Fn^(Tag<@s>^)->i32>(f:F^,x:Tag<@s>^)->i32{return f(x)+f(x)}
+fn twice_mut<@s,F:Fn~(Tag<@s>^)->i32>(f:F~,x:Tag<@s>^)->i32{return f(x)+f(x)}
+fn peek_mut<@s,@env,F:Fn~(Tag<@s>^)->i32^>(f:F~env,x:Tag<@s>^)->i32^env{return f(x)}
 fn shared<@s>(left:Tag<@s>^)->i32{
     let mark=Mark{code:65,n:7};
     let f=move(p:Tag<@s>^)->i32=>{let observed=p.p.*+left.p.*;observed;return mark.n};

@@ -34,7 +34,7 @@ fn push_spec(specs: Vec<jobs.JobSpec>~, id: i32, steps: i32, weight: i32) -> boo
     if !specs.reserve(next) {
         return false
     }
-    match specs.try_push(jobs.JobSpec { id: id, steps: steps, weight: weight }) {
+    specs.try_push(jobs.JobSpec { id: id, steps: steps, weight: weight }) match {
         .err(_) => { return false },
         .ok(()) => { return true }
     }
@@ -54,7 +54,7 @@ fn run_demo() -> i32 {
     if !push_spec(specs~, 4, 3, 4) { return 10 }
     if !push_spec(specs~, 5, 0, 7) { return 10 }
 
-    match scheduler.run_schedule(specs^, 4, 32, true) {
+    scheduler.run_schedule(specs^, 4, 32, true) match {
         .err(_) => {
             let _ = io.print("ERROR scheduler failure\n")
             return 1
@@ -67,7 +67,7 @@ fn run_demo() -> i32 {
 }
 
 fn load_manifest_specs(path: [u8]^) -> Vec<jobs.JobSpec>!jobs.SchedulerError {
-    match fs.read_to_bytes(path) {
+    fs.read_to_bytes(path) match {
         .err(_) => { return jobs.SchedulerError.Io },
         .ok(content) => {
             let data = content.as_slice()
@@ -79,7 +79,7 @@ fn load_manifest_specs(path: [u8]^) -> Vec<jobs.JobSpec>!jobs.SchedulerError {
                 let at_end = i == data.len()
                 if at_end || data[i] == 10u8 {
                     let line = data[start..i]
-                    match jobs.parse_manifest_line(line, next_id)! {
+                    jobs.parse_manifest_line(line, next_id)! match {
                         Option.None() => {},
                         Option.Some(spec) => {
                             if !push_spec(specs~, spec.id, spec.steps, spec.weight) {
@@ -98,9 +98,9 @@ fn load_manifest_specs(path: [u8]^) -> Vec<jobs.JobSpec>!jobs.SchedulerError {
 }
 
 fn run_batch(path: [u8]^, per_job_budget: i32) -> i32 {
-    match load_manifest_specs(path) {
+    load_manifest_specs(path) match {
         .err(e) => {
-            match e {
+            e match {
                 jobs.SchedulerError.Io() => {
                     let _ = io.print("ERROR cannot read manifest\n")
                     return 2
@@ -120,7 +120,7 @@ fn run_batch(path: [u8]^, per_job_budget: i32) -> i32 {
             }
         },
         .ok(specs) => {
-            match scheduler.run_schedule(specs^, per_job_budget, 256, true) {
+            scheduler.run_schedule(specs^, per_job_budget, 256, true) match {
                 .err(_) => {
                     let _ = io.print("ERROR scheduler failure\n")
                     return 1
@@ -153,7 +153,7 @@ fn main() -> i32 {
     if argc <= 1 {
         return run_demo()
     }
-    match env.arg(1) {
+    env.arg(1) match {
         Option.None() => { return run_demo() },
         Option.Some(cmd_buf) => {
             let cmd = cmd_buf.as_slice()
@@ -163,10 +163,10 @@ fn main() -> i32 {
             if bytes_eq(cmd, "cancel-stress") {
                 var rounds = 32
                 if argc >= 3 {
-                    match env.arg(2) {
+                    env.arg(2) match {
                         Option.None() => {},
                         Option.Some(r_str) => {
-                            match int.parse_i32(r_str.as_slice()) {
+                            int.parse_i32(r_str.as_slice()) match {
                                 .err(_) => {
                                     let _ = io.print("ERROR invalid rounds\n")
                                     return 4
@@ -182,7 +182,7 @@ fn main() -> i32 {
                         }
                     }
                 }
-                match scheduler.run_cancel_stress(rounds) {
+                scheduler.run_cancel_stress(rounds) match {
                     .err(_) => {
                         let _ = io.print("ERROR stress failure\n")
                         return 1
@@ -200,7 +200,7 @@ fn main() -> i32 {
                     let _ = io.print("ERROR missing manifest path\n")
                     return 2
                 }
-                match env.arg(2) {
+                env.arg(2) match {
                     Option.None() => {
                         let _ = io.print("ERROR missing manifest path\n")
                         return 2
@@ -208,10 +208,10 @@ fn main() -> i32 {
                     Option.Some(path_str) => {
                         var budget = 0
                         if argc >= 4 {
-                            match env.arg(3) {
+                            env.arg(3) match {
                                 Option.None() => {},
                                 Option.Some(b_str) => {
-                                    match int.parse_i32(b_str.as_slice()) {
+                                    int.parse_i32(b_str.as_slice()) match {
                                         .err(_) => {
                                             let _ = io.print("ERROR invalid budget\n")
                                             return 4

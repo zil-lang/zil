@@ -11,7 +11,7 @@ fn main() -> i32 {
     // The actual view's last use precedes all three operations on its root.
     if !left.reserve(4) { return 3 }
     left.push(Cell { value: 42, stamp: 9u64 })
-    match left.pop() {
+    left.pop() match {
         Option.Some(value) => { if value.value != 42 || value.stamp != 9u64 { return 4 } }
         Option.None() => { return 5 }
     }
@@ -19,7 +19,7 @@ fn main() -> i32 {
     // Keep this window live while all three operations target another root.
     if !right.reserve(3) { return 6 }
     right.push(Cell { value: 43, stamp: 10u64 })
-    match right.pop() {
+    right.pop() match {
         Option.Some(value) => { if value.value != 43 || value.stamp != 10u64 { return 7 } }
         Option.None() => { return 8 }
     }

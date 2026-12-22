@@ -15,12 +15,12 @@ fn result() -> i64 {
     let b = items.at(1).value
     if first.tail != 17 || items.at(1).tail != 29 { return -106 }
     var observed: i64 = 0
-    match items.pop() {
+    items.pop() match {
         Option.Some(value) => { observed = value.value }
         Option.None() => { return -107 }
     }
     if observed != b || items.len() != 1 { return -108 }
-    match items.pop() {
+    items.pop() match {
         Option.Some(value) => { observed += value.value }
         Option.None() => { return -109 }
     }

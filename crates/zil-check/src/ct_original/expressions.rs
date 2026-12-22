@@ -460,6 +460,10 @@ impl Checker<'_, '_, '_> {
                     s::SyntaxCategory::ItemList => Category::ItemList,
                 })))
             }
+            s::ExprKind::Match { value, arms } => {
+                self.match_expr(env, value, arms, expected, span, depth + 1)?
+                    .0
+            }
             s::ExprKind::MetaBlock(block) => self.meta_block(env, block, expected, depth + 1)?,
             // Raw token islands are invocation syntax, never an executable CT
             // value. They remain checked at the Source expansion boundary.

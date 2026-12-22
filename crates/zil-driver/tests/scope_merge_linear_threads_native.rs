@@ -160,9 +160,9 @@ fn main() -> i32 {
     let b = pair.1
     a.next = Option.Some(b)
     g.root = Option.Some(a)
-    match g.root {
+    g.root match {
         Option.Some(r) => {
-            match r.next {
+            r.next match {
                 Option.Some(n) => { return r.val + n.val }
                 Option.None() => { return 1 }
             }
@@ -225,14 +225,14 @@ fn main() -> i32 {
     p.head = Option.Some(committed)
     let r = try_stage(p~, log_ptr)
     var err_ok: i32 = 0
-    match r {
+    r match {
         .ok(_) => { err_ok = 0 }
         .err(e) => { err_ok = e }
     }
     // Rollback must have run LIFO dtors for b(2) then a(1) => log == 21, while c(3) stays alive!
     let after_rb = log
     var cid: i32 = 0
-    match p.head {
+    p.head match {
         Option.Some(h) => { cid = h.id }
         Option.None() => { cid = 0 }
     }
@@ -295,7 +295,7 @@ fn main() -> i32 {
     var a = Arena { dummy: 0 }
     let res = run_nested(a~, log_ptr)
     var ok_err: i32 = 0
-    match res {
+    res match {
         .ok(_) => { ok_err = 0 }
         .err(e) => { ok_err = e }
     }
@@ -392,13 +392,13 @@ fn main() -> i32 {
     let log = Cell.new(0)
     let r1 = linear_propagate(log^)
     var r1_err: i32 = 0
-    match r1 {
+    r1 match {
         .ok(_) => { r1_err = 0 }
         .err(e) => { r1_err = e }
     }
     let r2 = linear_none_return(log^)
     var r2_none: i32 = 0
-    match r2 {
+    r2 match {
         Option.Some(_) => { r2_none = 0 }
         Option.None() => { r2_none = 1 }
     }
@@ -483,7 +483,7 @@ fn main() -> i32 {
     // 3. `!` propagation -> close runs (+10), NOT abandon (+1000)!
     let r = test_propagate(closed^)
     var err_ok: i32 = 0
-    match r {
+    r match {
         .ok(_) => { err_ok = 0 }
         .err(e) => { err_ok = e }
     }

@@ -13,16 +13,16 @@ fn vec_remove_at<T>(items: Vec<T>~, index: i64) -> T!void {
     var suffix: Vec<T> = Vec.new()
     if !suffix.reserve(length - index - 1) { return () }
     while items.len() > index + 1 {
-        match items.pop() {
+        items.pop() match {
             Option.None() => { return () },
             Option.Some(value) => { suffix.push(value) }
         }
     }
-    match items.pop() {
+    items.pop() match {
         Option.None() => { return () },
         Option.Some(removed) => {
             while suffix.len() > 0 {
-                match suffix.pop() {
+                suffix.pop() match {
                     Option.None() => { return () },
                     Option.Some(value) => { items.push(value) }
                 }
@@ -111,11 +111,11 @@ pub fn insert(map: StringMap~, key: string.String, value: i64) -> Put!InsertErro
     }
     // Push the Copy value first. If the owning key push fails, its error
     // returns the original key and the value slot can be rolled back.
-    match map.values.try_push(value) {
+    map.values.try_push(value) match {
         .err(_) => { return InsertError { key: key, reason: Failure.Internal } },
         .ok(_) => {}
     }
-    match map.keys.try_push(key) {
+    map.keys.try_push(key) match {
         .ok(_) => { return Put { replaced: false, previous: 0 } },
         .err(original) => {
             map.values.pop()
@@ -127,7 +127,7 @@ pub fn insert(map: StringMap~, key: string.String, value: i64) -> Put!InsertErro
 pub fn remove(map: StringMap~, key: string.String^) -> Option<i64>!Failure {
     let at = index(map.keys^, key)
     if at < 0 { return Option.None }
-    match vec_remove_at::<string.String>(map.keys~, at) {
+    vec_remove_at::<string.String>(map.keys~, at) match {
         .err(_) => { return Failure.Allocation },
         .ok(_) => {}
     }
@@ -138,7 +138,7 @@ pub fn remove(map: StringMap~, key: string.String^) -> Option<i64>!Failure {
         set_value(map.values~, pos, next)
         pos += 1
     }
-    match map.values.pop() {
+    map.values.pop() match {
         Option.Some(_) => { return Option.Some(old) },
         Option.None() => { return Failure.Internal }
     }

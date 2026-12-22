@@ -27,7 +27,7 @@ pub fn render(reply:Reply,want:i32)->i32{
     if view[0]!=85u8{return 3}
     return reply.code-want
 }
-pub fn marker(label:i32)->impl Fn(i32)->i32{
+pub fn marker(label:i32)->#Fn^(i32)->i32{
     let mark=Mark{code:label}
     return move(value:i32)->i32=>{emit(mark.code+32);return value+mark.code}
 }

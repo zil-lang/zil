@@ -173,7 +173,7 @@ impl Status {
     }
 
     pub fn weight(self: Self^) -> i64 {
-        match self.* {
+        self.* match {
             Status.Idle() => { return 1 }
             Status.Active(n) => { return n }
         }
@@ -472,7 +472,7 @@ fn push_and_len(pkt: OwnedBuf, v: u8) -> i32 {
 }
 
 fn classify_char(c: u32) -> i32 {
-    match c {
+    c match {
         'a' => { return 10 }
         '\n' => { return 20 }
         '\u{0041}' => { return 30 }
@@ -481,10 +481,10 @@ fn classify_char(c: u32) -> i32 {
 }
 
 fn main() -> i32 {
-    // Pipelines: ((3 |> inc) |> add_mul(2, 3)) |> ((v) => v - 1) = ((4 + 2) * 3) - 1 = 17
-    let p_val = 3 |> inc |> add_mul(2, 3) |> ((v: i32) => v - 1)
+    // Pipelines: ((3 |> inc) |> ((v) => add_mul(v, 2, 3))) |> ((v) => v - 1) = ((4 + 2) * 3) - 1 = 17
+    let p_val = 3 |> inc |> ((v: i32) => add_mul(v, 2, 3)) |> ((v: i32) => v - 1)
     // Owning value through pipeline: len = 3
-    let owned_pipe = make_owned() |> push_and_len(9u8)
+    let owned_pipe = make_owned() |> ((pkt: OwnedBuf) => push_and_len(pkt, 9u8))
 
     // Record update (Copy struct)
     let p1 = Point { x: 1, y: 2, z: 3 }

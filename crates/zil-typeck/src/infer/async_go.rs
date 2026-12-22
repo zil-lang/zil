@@ -965,6 +965,10 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     let h = self.block_value(b, Some(out_ty));
                     self.coerce_value(h, out_ty, b.span)
                 }
+                ast::ArrowBody::ValueBlock { block, tail, span } => {
+                    let h = self.value_block(block, tail, Some(out_ty), *span);
+                    self.coerce_value(h, out_ty, *span)
+                }
             };
             self.scopes.pop();
             if !self.types.is_never(handler.ty) {

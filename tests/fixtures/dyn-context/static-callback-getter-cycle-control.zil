@@ -3,7 +3,7 @@ struct Provider<@a>{text:[u8]^a}
 trait Text<@a>{fn text(self:Self^)->[u8]^a;}
 impl<@a> Text<@a> for Provider<@a>{fn text(self:Self^)->[u8]^a{return self.text}}
 fn feedback<@a>(seed:[u8]^a,flag:bool)->[u8]^a{
-    match create(seed,flag){
+    create(seed,flag) match {
         .err(_)=>{return feedback(seed,flag)},
         .ok(owner)=>{return owner.text()}
     }

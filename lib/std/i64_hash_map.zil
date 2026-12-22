@@ -45,7 +45,7 @@ pub fn with_capacity(limit: i64) -> I64HashMap!Error {
     if !buckets.reserve(slots) { return Error.Allocation }
     var at: i64 = 0
     while at < slots {
-        match buckets.try_push(0) {
+        buckets.try_push(0) match {
             .err(_) => { return Error.Internal },
             .ok(_) => {}
         }
@@ -79,7 +79,7 @@ pub fn insert(map: I64HashMap~, key: i64, value: i64) -> Option<i64>!Error {
     }
     if map.entries.len() >= map.limit || found.bucket < 0 { return Error.Capacity }
     let at = map.entries.len()
-    match map.entries.try_push(Entry { key: key, value: value }) {
+    map.entries.try_push(Entry { key: key, value: value }) match {
         .err(_) => { return Error.Internal },
         .ok(_) => {}
     }
@@ -92,7 +92,7 @@ pub fn remove(map: I64HashMap~, key: i64) -> Option<i64>!Error {
     if !found.found { return Option::<i64>.None() }
     let length = map.entries.len()
     let old = value_at(map, found.entry)
-    match map.entries.pop() {
+    map.entries.pop() match {
         Option.None() => { return Error.Internal },
         Option.Some(last) => {
             set_bucket(map, found.bucket, -1)

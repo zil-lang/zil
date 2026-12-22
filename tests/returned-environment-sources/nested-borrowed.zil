@@ -1,5 +1,5 @@
 
-fn make<@a>(pointer:i32^a)->impl Fn()->i32{
+fn make<@a>(pointer:i32^a)->#Fn^()->i32{
  let inner=move()=>pointer.*
  return move()=>inner()
 }

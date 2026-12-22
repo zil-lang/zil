@@ -10,7 +10,7 @@ fn make(ok:bool)->P!F{
 fn work(ok:bool)->i32{
     var value=make(ok);
     let input=value~;
-    match input.*{
+    input.* match {
         .ok(p~)=>{p.owner=R{code:66};return p.n+p.owner.code-66},
         .err(_)=>{return 0}
     }

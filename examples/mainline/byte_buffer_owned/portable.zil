@@ -1,6 +1,6 @@
 import state
 
-fn direct() -> impl FnMut(u8) -> i64 {
+fn direct() -> #Fn~(u8) -> i64 {
     let data = Vec.new()
     data.reserve(8)
     return move(value) => {

@@ -14,11 +14,11 @@ extern "C" fn memcpy(dst: u8~&, src: c_handle, n: usize) -> c_handle;
 extern "C" fn _exit(code: i32);
 
 fn push_u16_le(buf: Vec<u8>~, unit: i32) -> void!io.Error {
-    match buf.try_push(u8(unit % 256)) {
+    buf.try_push(u8(unit % 256)) match {
         .ok(_) => {},
         .err(_) => { return io.Error.InvalidResult }
     }
-    match buf.try_push(u8(unit / 256)) {
+    buf.try_push(u8(unit / 256)) match {
         .ok(_) => {},
         .err(_) => { return io.Error.InvalidResult }
     }
@@ -34,7 +34,7 @@ fn push_byte_growing(buf: Vec<u8>~, b: u8) -> void!io.Error {
         if cap >= 16 { next = cap * 2 }
         if !buf.reserve(next) { return io.Error.Allocation }
     }
-    match buf.try_push(b) {
+    buf.try_push(b) match {
         .ok(_) => { return () },
         .err(_) => { return io.Error.Allocation }
     }
@@ -49,7 +49,7 @@ fn push_arg_growing(items: Vec<Vec<u8>>~, item: Vec<u8>) -> void!io.Error {
         if cap >= 8 { next = cap * 2 }
         if !items.reserve(next) { return io.Error.Allocation }
     }
-    match items.try_push(item) {
+    items.try_push(item) match {
         .ok(_) => { return () },
         .err(_) => { return io.Error.Allocation }
     }
@@ -107,7 +107,7 @@ fn utf16le_to_utf8(wbytes: [u8]^, units: i64) -> Vec<u8>!io.Error {
         if width <= 0 { return io.Error.InvalidResult }
         var k: i64 = 0
         while k < width {
-            match out.try_push(enc[k]) {
+            out.try_push(enc[k]) match {
                 .ok(_) => {},
                 .err(_) => { return io.Error.InvalidResult }
             }
@@ -123,7 +123,7 @@ fn alloc_zero_bytes(n: i64) -> Vec<u8>!io.Error {
         if !buf.reserve(n) { return io.Error.Allocation }
         var i: i64 = 0
         while i < n {
-            match buf.try_push(0u8) {
+            buf.try_push(0u8) match {
                 .ok(_) => {},
                 .err(_) => { return io.Error.InvalidResult }
             }
@@ -189,7 +189,7 @@ fn get_env_utf8(name: [u8]^) -> Option<Vec<u8>>!io.Error {
 // returning an owned UTF-8 Vec<u8> copy if present, or Option.None() if unset,
 // empty name, containing embedded NUL, or invalid UTF-8.
 pub fn get(name: [u8]^) -> Option<Vec<u8>> {
-    match get_env_utf8(name) {
+    get_env_utf8(name) match {
         .err(_) => { return Option::<Vec<u8>>.None() },
         .ok(opt) => { return opt }
     }
@@ -336,7 +336,7 @@ pub fn args() -> Vec<Vec<u8>>!io.Error {
 
 // Returns the number of process command-line arguments (argc, including argv[0]).
 pub fn arg_count() -> i64 {
-    match args() {
+    args() match {
         .err(_) => { return 0 },
         .ok(items) => { return items.len() }
     }
@@ -345,7 +345,7 @@ pub fn arg_count() -> i64 {
 // Returns an owned UTF-8 Vec<u8> copy of argv[index], or Option.None() if out of range.
 pub fn arg(index: i64) -> Option<Vec<u8>> {
     if index < 0 { return Option::<Vec<u8>>.None() }
-    match args() {
+    args() match {
         .err(_) => { return Option::<Vec<u8>>.None() },
         .ok(items) => {
             if index >= items.len() { return Option::<Vec<u8>>.None() }
@@ -355,7 +355,7 @@ pub fn arg(index: i64) -> Option<Vec<u8>> {
                 if !out.reserve(src.len()) { return Option::<Vec<u8>>.None() }
                 var i: i64 = 0
                 while i < src.len() {
-                    match out.try_push(src[i]) {
+                    out.try_push(src[i]) match {
                         .ok(_) => {},
                         .err(_) => { return Option::<Vec<u8>>.None() }
                     }

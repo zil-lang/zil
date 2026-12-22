@@ -220,7 +220,7 @@ fn main() -> i32 {
     let j1 = Job { val: 20 }
     let j2 = Job { val: 30 }
     let r1 = grp.try_reserve(process)
-    match r1 {
+    r1 match {
         Option.Some(start1) => {
             if grp.available() != 0 {
                 return 11
@@ -250,7 +250,7 @@ fn main() -> i32 {
                 return 16
             }
             // Now j2 can be reserved and executed!
-            match grp.try_reserve(process) {
+            grp.try_reserve(process) match {
                 Option.Some(start2) => {
                     let t2 = start2(j2)
                     let out2 = t2.wait()
@@ -310,7 +310,7 @@ fn main() -> i32 {
         return 12
     }
     // 2. Reserve, fail while evaluating argument (`fail_arg()!`), verify slot returned.
-    match try_launch(grp^) {
+    try_launch(grp^) match {
         .ok(_) => return 13,
         .err(code) => {
             if code != 9 {
@@ -2617,7 +2617,7 @@ fn run_pair(base: i32) -> i32!i32 {
 }
 
 fn main() -> i32 {
-    match task.try_join(() => run_pair(10), () => run_pair(20)) {
+    task.try_join(() => run_pair(10), () => run_pair(20)) match {
         .ok((a, b)) => return a + b,
         .err(_) => return 99,
     }
@@ -3371,7 +3371,7 @@ fn main() -> i32 {
     let grp = TaskGroup.new(1)
 
     // 1. Early `!` return during argument evaluation releases physical slot + group count.
-    match try_launch_fail(grp^) {
+    try_launch_fail(grp^) match {
         .ok(_) => return 10,
         .err(e) => {
             if e != 7 || grp.available() != 1 {

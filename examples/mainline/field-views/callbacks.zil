@@ -1,6 +1,6 @@
 import model
 
-pub fn make(code: i32) -> impl FnMut() -> i32 {
+pub fn make(code: i32) -> #Fn~() -> i32 {
     let guard = model.Ticket { code: code }
     var calls = 0
     return move () -> i32 => {

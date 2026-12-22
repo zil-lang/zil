@@ -105,7 +105,7 @@ fn prod_i64(ch: task.Chan<i64>^, start: i64, count: i64) -> i64 {
 fn cons_i64(ch: task.Chan<i64>^) -> i64 {
     var sum: i64 = 0i64;
     loop {
-        match ch.recv() {
+        ch.recv() match {
             Option.Some(v) => { sum += v; }
             Option.None() => { break; }
         }
@@ -132,7 +132,7 @@ fn run_mpmc(np: i64, nc: i64, cap: i64, per_p: i64) -> bool {
                 p += 1i64;
             }
             loop {
-                match producers.pop() {
+                producers.pop() match {
                     Option.Some(t) => {
                         let s = t.wait();
                         if s < 0i64 { return false; }
@@ -144,7 +144,7 @@ fn run_mpmc(np: i64, nc: i64, cap: i64, per_p: i64) -> bool {
         }
         ch.close();
         loop {
-            match consumers.pop() {
+            consumers.pop() match {
                 Option.Some(t) => { recvd += t.wait(); }
                 Option.None() => { break; }
             }
@@ -170,7 +170,7 @@ fn close_prod(ch: task.Chan<i64>^, sent_sum: AtomicI64^, base: i64) {
 
 fn close_cons(ch: task.Chan<i64>^, recv_sum: AtomicI64^) {
     loop {
-        match ch.recv() {
+        ch.recv() match {
             Option.Some(v) => {
                 let _ = atomic_fetch_add_ordered(recv_sum, v, MemoryOrder.AcqRel);
             }
@@ -186,7 +186,7 @@ fn run_drop_chan<@c>(drops: AtomicI64^c) -> bool {
         if !ch.send(DropItem { drops: drops, val: i }) { return false; }
         i += 1i64;
     }
-    match ch.recv() {
+    ch.recv() match {
         Option.Some(it) => { if it.val != 0i64 { return false; } }
         Option.None() => { return false; }
     }
@@ -212,7 +212,7 @@ fn pinned_sender(cell: Cell<i64>^, ch: task.Chan<i64>^, n: i64) -> i64 {
 fn pinned_receiver(cell: Cell<i64>^, ch: task.Chan<i64>^) -> i64 {
     var sum: i64 = 0i64;
     loop {
-        match ch.recv() {
+        ch.recv() match {
             Option.Some(v) => {
                 sum += v;
                 let cur = cell.get();
@@ -411,7 +411,7 @@ fn main() -> i32 {
         task.sleep_ms(1u64);
         r_sig.fire();
         loop {
-            match handles.pop() {
+            handles.pop() match {
                 Option.Some(t) => { let _ = t.cancel(); }
                 Option.None() => { break; }
             }

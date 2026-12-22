@@ -3,7 +3,7 @@
   "manifest": "spec/authority-manifest.json",
   "algorithm": "sha256 of sorted path + NUL + sha256 + LF entries",
   "tier_hashes": {
-    "language_spec": "6f4ae3dae17a65b3fd689aec0dfa849febe7ad14be20e7019e0e8ce332273ec1",
+    "language_spec": "07c14d3191be6897342768d511b4cdca5f8becaf19cc5368061e6f7f347f70ae",
     "compiler_contracts": "8276ca69bb8e103a600fed73b6f80ce172ee783e5f6383efc8f158899324217b",
     "validation_contracts": "854f3e77804d0dc997ab166dc6e904d55e9ba1a79320a93267c3492955e713d2"
   },
@@ -16,7 +16,7 @@
     "spec/async.md": "b4bd0be11cab88bb91bb56b5350bc6db35100e2653700d0f28b15abdac83be2f",
     "spec/attributes.json": "cdbde3c23552772eb031a9f8613cd4d7328bf881816d609aca610dc74328ff1e",
     "spec/authority-manifest.json": "79e46ce858a3c525f3654a48f9a38731c271cc69979136419895230e2da9576f",
-    "spec/diagnostics.json": "661bc5a117dbe98d434edfc4a6b3a0c6b9924b066dbc26e2ebce2c5ffe8f859a",
+    "spec/diagnostics.json": "9a1d920e7e46b6934f7f57f1c3b4984192ecd9e80fde30ae754052304fc2ef55",
     "spec/grammar.ebnf": "1be098eecefe80c0d9ccca5bc1ce11f962457bf4302d26597f31ceaee2876ede",
     "spec/interfaces.json": "c65a6a7561e8e80d1a259903f90ca9716e872e96ab5b1a07743b0e4532fca833",
     "spec/scope.md": "bf78ceb9866afe363d52f288b398f5e06cb4c904726230754a68398d843c6e8d",
@@ -25,5 +25,5 @@
     "spec/traits.md": "fc6382c06d6cd13d840674799ec95e7e1f4aa0e1e3f71b7b49fe5d1b59063f49",
     "validation/product-gates.json": "e9829d6efca138bfdb17152b252047929b72c64fa2e26186217dea1f00d33311"
   },
-  "normative_hash": "f08b7aada1c8dfe5a98ffc0d260830e85d44fd6ea86c24dc7b5f825b1b36b4ce"
+  "normative_hash": "782a20b391fad019238e805c2f248542feb7c133fd43863a08bd0e2a0d709ae6"
 }

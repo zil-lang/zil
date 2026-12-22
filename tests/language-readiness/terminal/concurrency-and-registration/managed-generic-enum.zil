@@ -5,7 +5,7 @@ enum Envelope<T>{Value(T),Empty}
 fn main()->i32{
     let token=Token{code:65};
     let value:Envelope<Token>=Envelope.Value(token);
-    match value {
+    value match {
         Envelope.Value(owner)=>{return 0;},
         Envelope.Empty()=>{return 1;}
     }

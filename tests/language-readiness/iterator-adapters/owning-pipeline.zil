@@ -23,5 +23,5 @@ fn run()->i32!void {
     return 0
 }
 fn main()->i32 {
-    match run(){.ok(code)=>{return code},.err(exhausted)=>{return 4}}
+    run() match {.ok(code)=>{return code},.err(exhausted)=>{return 4}}
 }

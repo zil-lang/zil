@@ -40,7 +40,7 @@ fn make_reply(item:Item^,count:i64)->Reply!protocol.Error {
     data.push(byte(item))
     return Reply{data:data,tag:item.tag+count}
 }
-fn dispatch<F:FnMut(Item^)->Reply!protocol.Error>(handler:F~,item:Item^)->Reply!protocol.Error {
+fn dispatch<F:Fn~(Item^)->Reply!protocol.Error>(handler:F~,item:Item^)->Reply!protocol.Error {
     return handler(item)
 }
 fn consume_reply(reply:Reply)->i64 {return reply.tag}
@@ -60,7 +60,7 @@ pub fn run()->i32 {
         count+=1
         return make_reply(item,count)
     }
-    match library.next_tagged(cursor~,7) {
+    library.next_tagged(cursor~,7) match {
         Option.None()=>{return 4},
         Option.Some(original)=>{
             let copy:Item=original.duplicate()
@@ -68,15 +68,15 @@ pub fn run()->i32 {
             if copy.tag!=21 || byte(copy^)!=65u8 {return 11}
             if consume(copy)!=21 {return 12}
             let requested:Item!protocol.Error=original.try_duplicate(true)
-            match requested {
+            requested match {
                 .ok(unexpected)=>{return 13},
-                .err(error)=>{match error {
+                .err(error)=>{error match {
                     protocol.Error.Requested()=>{},
                     protocol.Error.Allocation()=>{return 14}
                 }}
             }
             let completed:Item!protocol.Error=original.try_duplicate(false)
-            match completed {
+            completed match {
                 .err(_)=>{return 15},
                 .ok(fresh)=>{
                     if fresh.data.len()!=1 {return 16}
@@ -84,7 +84,7 @@ pub fn run()->i32 {
                     if consume(fresh)!=22 {return 18}
                 }
             }
-            match dispatch(handler~,original) {
+            dispatch(handler~,original) match {
                 .err(_)=>{return 30},
                 .ok(reply)=>{
                     if reply.data.len()!=1 {return 31}
@@ -95,7 +95,7 @@ pub fn run()->i32 {
             if original.tag!=20 || byte(original)!=65u8 {return 19}
         }
     }
-    match library.next_tagged(cursor~,true) {
+    library.next_tagged(cursor~,true) match {
         Option.None()=>{return 5},
         Option.Some(original)=>{
             let copy:Item=original.duplicate()
@@ -103,15 +103,15 @@ pub fn run()->i32 {
             if copy.tag!=23 || byte(copy^)!=66u8 {return 21}
             if consume(copy)!=23 {return 22}
             let requested:Item!protocol.Error=original.try_duplicate(true)
-            match requested {
+            requested match {
                 .ok(unexpected)=>{return 23},
-                .err(error)=>{match error {
+                .err(error)=>{error match {
                     protocol.Error.Requested()=>{},
                     protocol.Error.Allocation()=>{return 24}
                 }}
             }
             let completed:Item!protocol.Error=original.try_duplicate(false)
-            match completed {
+            completed match {
                 .err(_)=>{return 25},
                 .ok(fresh)=>{
                     if fresh.data.len()!=1 {return 26}
@@ -119,7 +119,7 @@ pub fn run()->i32 {
                     if consume(fresh)!=24 {return 28}
                 }
             }
-            match dispatch(handler~,original) {
+            dispatch(handler~,original) match {
                 .err(_)=>{return 40},
                 .ok(reply)=>{
                     if reply.data.len()!=1 {return 41}
@@ -130,7 +130,7 @@ pub fn run()->i32 {
             if original.tag!=22 || byte(original)!=66u8 {return 29}
         }
     }
-    match library.next_tagged(cursor~,0usize) {
+    library.next_tagged(cursor~,0usize) match {
         Option.Some(unexpected)=>{return 6},
         Option.None()=>{}
     }

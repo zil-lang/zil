@@ -1,6 +1,6 @@
-fn make()->impl Fn(i32)->i32{return (x:i32)->i32=>x+3}
-fn dispatch<H:FnOnce(i32)->i32>(handler:H)->i32{return handler(2)}
-fn run<F:FnMut(i32)->i32>(f:F~)->i32{
+fn make()->#Fn^(i32)->i32{return (x:i32)->i32=>x+3}
+fn dispatch<H:Fn(i32)->i32>(handler:H)->i32{return handler(2)}
+fn run<F:Fn~(i32)->i32>(f:F~)->i32{
     let handler=make()
     let first=f(1)
     return dispatch(handler)+first

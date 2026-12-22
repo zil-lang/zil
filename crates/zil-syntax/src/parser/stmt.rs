@@ -74,23 +74,34 @@ impl Parser<'_> {
                             ElseBranch::If(statement) => p.closure_path_ends(statement)?,
                         }
                 }
-                StmtKind::Match { arms, .. } => {
-                    if arms.is_empty() {
-                        return Ok(false);
-                    }
-                    for arm in arms {
-                        let ArrowBody::Block(body) = &arm.body else {
-                            return Ok(false);
-                        };
-                        if !p.closure_block_ends(body)? {
-                            return Ok(false);
-                        }
-                    }
-                    // Exhaustiveness is established by the ordinary type pass.
-                    true
-                }
+                StmtKind::Expression(expr) => p.closure_expr_ends(expr)?,
                 _ => false,
             })
+        })
+    }
+
+    fn closure_expr_ends(&mut self, expr: &Expr) -> P<bool> {
+        self.nested(|p| match &expr.kind {
+            ExprKind::Return(_) | ExprKind::Break(_) | ExprKind::Continue(_) => Ok(true),
+            ExprKind::Group(inner) => p.closure_expr_ends(inner),
+            ExprKind::Match { arms, .. } => {
+                if arms.is_empty() {
+                    return Ok(false);
+                }
+                for arm in arms {
+                    let ends = match &arm.body {
+                        ArrowBody::Block(body) => p.closure_block_ends(body)?,
+                        ArrowBody::ValueBlock { tail, .. } | ArrowBody::Expression(tail) => {
+                            p.closure_expr_ends(tail)?
+                        }
+                    };
+                    if !ends {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
         })
     }
 
@@ -349,37 +360,26 @@ impl Parser<'_> {
                 label: None,
                 body: self.block(false)?,
             }
-        } else if self.eat_word("match") {
+        } else if self.at_word("match") {
+            if !self.legacy_09_compat {
+                return self.fail(
+                    "E-PARSE-LEGACY-MATCH",
+                    "prefix `match value { ... }` has been replaced by postfix `value match { ... }` (run `zil fix` to migrate)",
+                );
+            }
+            self.bump();
             let value = self.expr(false)?;
             self.newlines();
-            self.expect(Symbol::LBrace)?;
-            let arms = self.scoped(false, |p| {
-                let mut arms = Vec::new();
-                p.separators();
-                while !p.at(Symbol::RBrace) {
-                    let start = p.peek().span;
-                    let pattern = p.pattern()?;
-                    let guard = if p.eat_word("if") {
-                        Some(p.expr(false)?)
-                    } else {
-                        None
-                    };
-                    p.expect(Symbol::FatArrow)?;
-                    p.newlines();
-                    let body = p.arrow_body()?;
-                    p.field_end()?;
-                    arms.push(MatchArm {
-                        pattern,
-                        guard,
-                        body,
-                        span: p.span_from(start),
-                    });
-                    p.separators();
-                }
-                p.expect(Symbol::RBrace)?;
-                Ok(arms)
-            })?;
-            StmtKind::Match { value, arms }
+            let arms = self.match_body()?;
+            let expr_span = self.span_from(start);
+            StmtKind::Expression(Expr {
+                kind: ExprKind::Match {
+                    value: Box::new(value),
+                    arms,
+                },
+                span: expr_span,
+                semantic: Default::default(),
+            })
         } else if self.at_word("with") {
             return self.fail(
                 "E-PARSE-WITH-REMOVED",

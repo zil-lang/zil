@@ -13,7 +13,7 @@ fn consume(event:Event)->i32{
     unsafe{preparation_body(value)}
     return value
 }
-fn run<F:FnMut(i32)->i32>(f:F~)->i32!Fault{
+fn run<F:Fn~(i32)->i32>(f:F~)->i32!Fault{
     let mark=Mark{n:3}
     let bytes=Vec.new()
     if !bytes.reserve(1){return no_memory()}

@@ -4,7 +4,7 @@ fn replace<T>(holder:Holder<T>~,next:Vec<T>) {
     holder.items=next
     holder.marker=Marker{n:99}
 }
-fn refill<T:Copy,E:Fn()->i64>(holder:Holder<T>~,value:T,observe:E^)->bool {
+fn refill<T:Copy,E:Fn^()->i64>(holder:Holder<T>~,value:T,observe:E^)->bool {
     observe()
     let next:Vec<T>=Vec.new()
     if !next.reserve(1) {return false}
@@ -13,7 +13,7 @@ fn refill<T:Copy,E:Fn()->i64>(holder:Holder<T>~,value:T,observe:E^)->bool {
     observe()
     return true
 }
-fn forward<T:Copy,E:Fn()->i64>(holder:Holder<T>~,value:T,observe:E^)->bool {
+fn forward<T:Copy,E:Fn^()->i64>(holder:Holder<T>~,value:T,observe:E^)->bool {
     return refill(holder,value,observe)
 }
 fn main()->i32 {

@@ -314,12 +314,26 @@ pub(super) fn collect_adt_methods<'a>(
                     });
                     implicit_result_scope = Some(r_idx);
                 }
-                let combined_scope: Vec<String> =
+                let explicit_generic_count = combined_generics.len();
+                let mut combined_scope: Vec<String> =
                     combined_generics.iter().map(|g| g.name.clone()).collect();
+                let anon_map = desugar_param_anonymous_bounds(
+                    &f.params,
+                    &mut combined_generics,
+                    &mut combined_scope,
+                    &combined_lifetimes,
+                    mid,
+                    &items.modules,
+                    &items.mod_by_path,
+                    &items.adt_kinds,
+                    Some(self_ty),
+                    types,
+                    diags,
+                );
                 let fn_ref = FnRef(items.fns.len() as u32);
                 let mut params = Vec::with_capacity(f.params.len());
                 for p in &f.params {
-                    let ty = resolve_type_full(
+                    let ty = resolve_type_full_ext(
                         &p.ty,
                         mid,
                         &combined_scope,
@@ -329,9 +343,11 @@ pub(super) fn collect_adt_methods<'a>(
                         &items.adt_kinds,
                         &items.adt_implicit_scope,
                         Some(self_ty),
-                        Some(fn_ref),
+                        None,
                         bare_scope,
                         &[],
+                        &anon_map,
+                        None,
                         types,
                     )
                     .unwrap_or_else(|d| {
@@ -339,13 +355,15 @@ pub(super) fn collect_adt_methods<'a>(
                         types.error()
                     });
                     params.push(ParamInfo {
+                        mutable: p.mutable,
                         name: p.name.clone(),
                         ty,
                         span: p.span,
                     });
                 }
+                let mut opaque_return_bounds = None;
                 let result = match &f.return_type {
-                    Some(t) => resolve_type_full(
+                    Some(t) => resolve_type_full_ext(
                         t,
                         mid,
                         &combined_scope,
@@ -358,6 +376,8 @@ pub(super) fn collect_adt_methods<'a>(
                         Some(fn_ref),
                         bare_scope,
                         &[],
+                        &HashMap::new(),
+                        Some(&mut opaque_return_bounds),
                         types,
                     )
                     .unwrap_or_else(|d| {
@@ -384,9 +404,11 @@ pub(super) fn collect_adt_methods<'a>(
                     module: mid,
                     name: format!("{adt_name}::{}", f.name),
                     generics: combined_generics,
+                    explicit_generic_count,
                     region_params: combined_lifetimes,
                     params,
                     result,
+                    opaque_return_bounds,
                     self_ty: Some(self_ty),
                     role: FnRoleSpec::Normal,
                     resume_mode: zil_ir::body::ResumeMode::Local,
@@ -471,6 +493,7 @@ pub(crate) fn is_stable_addr(ty: Ty, types: &Types, adts: &[AdtDecl]) -> bool {
         | TyData::FnPtr { .. }
         | TyData::Closure { .. }
         | TyData::ImplCallable { .. }
+        | TyData::OpaqueReturn { .. }
         | TyData::Dyn { .. }
         | TyData::Param(_)
         | TyData::SelfParam
@@ -522,7 +545,9 @@ pub(super) fn collect_ref_sources_in_type<'a>(t: &'a ast::TypeRef, out: &mut Vec
         | ast::TypeKind::Relaxed(ty)
         | ast::TypeKind::ForScope { ty, .. }
         | ast::TypeKind::Array { element: ty, .. } => collect_ref_sources_in_type(ty, out),
-        ast::TypeKind::Tuple(tys) | ast::TypeKind::Union(tys) | ast::TypeKind::Impl(tys) => {
+        ast::TypeKind::Tuple(tys)
+        | ast::TypeKind::Union(tys)
+        | ast::TypeKind::AnonymousBound(tys) => {
             for ty in tys {
                 collect_ref_sources_in_type(ty, out);
             }
@@ -532,7 +557,8 @@ pub(super) fn collect_ref_sources_in_type<'a>(t: &'a ast::TypeRef, out: &mut Vec
             collect_ref_sources_in_type(err, out);
         }
         ast::TypeKind::Function { params, result, .. }
-        | ast::TypeKind::ForeignFunction { params, result, .. } => {
+        | ast::TypeKind::ForeignFunction { params, result, .. }
+        | ast::TypeKind::Callable { params, result, .. } => {
             for p in params {
                 collect_ref_sources_in_type(p, out);
             }
@@ -816,7 +842,8 @@ pub(super) fn collect_fn<'a>(
         });
         implicit_result_scope = Some(r_idx);
     }
-    let scope: Vec<String> = generics.iter().map(|g| g.name.clone()).collect();
+    let explicit_generic_count = generics.len();
+    let mut scope: Vec<String> = generics.iter().map(|g| g.name.clone()).collect();
     if !f.where_clause.is_empty() {
         let _ = apply_where_clause(
             &f.where_clause,
@@ -831,9 +858,22 @@ pub(super) fn collect_fn<'a>(
             diags,
         );
     }
+    let anon_map = desugar_param_anonymous_bounds(
+        &f.params,
+        &mut generics,
+        &mut scope,
+        &region_params,
+        mid,
+        modules,
+        mod_by_path,
+        adt_kinds,
+        None,
+        types,
+        diags,
+    );
     let mut params = Vec::new();
     for p in &f.params {
-        let raw_ty = resolve_type_full(
+        let raw_ty = resolve_type_full_ext(
             &p.ty,
             mid,
             &scope,
@@ -846,6 +886,8 @@ pub(super) fn collect_fn<'a>(
             None,
             bare_scope,
             &[],
+            &anon_map,
+            None,
             types,
         )
         .unwrap_or_else(|d| {
@@ -854,6 +896,7 @@ pub(super) fn collect_fn<'a>(
         });
         let ty = raw_ty;
         params.push(ParamInfo {
+            mutable: p.mutable,
             name: p.name.clone(),
             ty,
             span: p.span,
@@ -872,8 +915,9 @@ pub(super) fn collect_fn<'a>(
         &mut state_contracts,
         diags,
     );
+    let mut opaque_return_bounds = None;
     let raw_result = match &f.return_type {
-        Some(t) => resolve_type_full(
+        Some(t) => resolve_type_full_ext(
             t,
             mid,
             &scope,
@@ -886,6 +930,8 @@ pub(super) fn collect_fn<'a>(
             Some(fn_ref),
             bare_scope,
             &[],
+            &HashMap::new(),
+            Some(&mut opaque_return_bounds),
             types,
         )
         .unwrap_or_else(|d| {
@@ -901,9 +947,11 @@ pub(super) fn collect_fn<'a>(
         module: mid,
         name: qualify(&modules[mid.0 as usize].path, &f.name),
         generics,
+        explicit_generic_count,
         region_params,
         params,
         result,
+        opaque_return_bounds,
         self_ty: None,
         role: FnRoleSpec::Normal,
         resume_mode,

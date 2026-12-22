@@ -165,7 +165,7 @@ fn case_both_ok_a_first<@a>(p_drops: AtomicI32^a) -> i32 {
         },
     )
     w.wait()
-    match res {
+    res match {
         .ok((a, b)) => {
             if a.val + b.val != 42 { return 1 }
             return 0
@@ -190,7 +190,7 @@ fn case_both_ok_b_first<@a>(p_drops: AtomicI32^a) -> i32 {
         },
     )
     w.wait()
-    match res {
+    res match {
         .ok((a, b)) => {
             if a.val + b.val != 42 { return 4 }
             return 0
@@ -211,7 +211,7 @@ fn case_a_ok_then_b_err<@a>(p_drops: AtomicI32^a, e_drops: AtomicI32^a) -> i32 {
     )
     // Earlier `.ok(Payload)` from A MUST already have been dropped inside try_join!
     if atomic_load_ordered(p_drops, MemoryOrder.SeqCst) != 5 { return 7 }
-    match res {
+    res match {
         .ok(_) => { return 8 },
         .err(ev) => {
             if ev.code != 77 { return 9 }
@@ -238,7 +238,7 @@ fn case_b_err_cancels_a_to_quiescence<@a>(p_drops: AtomicI32^a, defer_hits: Atom
     )
     if atomic_load_ordered(defer_hits, MemoryOrder.SeqCst) != 1 { return 11 }
     if atomic_load_ordered(p_drops, MemoryOrder.SeqCst) != 6 { return 12 }
-    match res {
+    res match {
         .ok(_) => { return 13 },
         .err(c) => {
             if c != 88 { return 14 }
@@ -260,7 +260,7 @@ fn case_a_direct_err_drops_unstarted_b_closure<@a>(p_drops: AtomicI32^a) -> i32 
     )
     if atomic_load_ordered(b_ran^, MemoryOrder.SeqCst) != 0 { return 15 }
     if atomic_load_ordered(p_drops, MemoryOrder.SeqCst) != 7 { return 16 }
-    match res {
+    res match {
         .ok(_) => { return 17 },
         .err(c) => {
             if c != 9 { return 18 }
@@ -294,7 +294,7 @@ fn case_parent_cancel_drops_ready_ok_and_drains_sibling<@a>(
     }
     a_ready.wait()
     task.sleep_ms(3)
-    match parent.cancel() {
+    parent.cancel() match {
         Option.None() => {},
         Option.Some(_) => { return 19 },
     }
@@ -322,7 +322,7 @@ fn case_non_send_local_borrows_and_cell() -> i32 {
             return .ok(out_b)
         },
     )
-    match res {
+    res match {
         .ok((va, vb)) => {
             if va != out_a || vb != out_b || vb != 107 || cell.get() != 15 || va != 115 {
                 return 22
@@ -338,7 +338,7 @@ fn case_void_payloads_and_churn() -> i32 {
         () -> void!i64 => { yield_now(); return .ok(()) },
         () -> void!i64 => { return .ok(()) },
     )
-    match r_void_ok {
+    r_void_ok match {
         .ok((_, _)) => {},
         .err(_) => { return 24 },
     }
@@ -346,7 +346,7 @@ fn case_void_payloads_and_churn() -> i32 {
         () -> i64!void => { return .err(()) },
         () -> i64!void => { return .ok(2i64) },
     )
-    match r_void_err {
+    r_void_err match {
         .ok(_) => { return 25 },
         .err(_) => {},
     }
@@ -366,7 +366,7 @@ fn case_void_payloads_and_churn() -> i32 {
                 return .ok(cur * 2)
             },
         )
-        match r {
+        r match {
             .ok((a, b)) => {
                 if cur % 4 == 0 || cur % 4 == 1 || a != cur || b != cur * 2 {
                     return 26
@@ -454,7 +454,7 @@ fn join_two() -> (i64, i64)!i64 {
 }
 
 fn main() -> i32 {
-    match join_two() {
+    join_two() match {
         .ok((a, b)) => {
             if a + b == 42 { return 0 }
             return 1
@@ -580,7 +580,7 @@ fn main() -> i32 {
             return .ok(b.b0.p0.a0)
         },
     )
-    match r {
+    r match {
         .ok((x, y)) => {
             if x + y == 3 { return 0 }
             return 1
@@ -1084,7 +1084,7 @@ fn main() -> i32 {
 import std.task
 
 fn main() -> i32 {
-    match mutex_create(1i64) {
+    mutex_create(1i64) match {
         .ok(m) => {
             var g = mutex_lock(m^)
             let _ = task.try_join(
@@ -1110,7 +1110,7 @@ fn main() -> i32 {
 import std.task
 
 fn main() -> i32 {
-    match mutex_create(1i64) {
+    mutex_create(1i64) match {
         .ok(m) => {
             var g = mutex_lock(m^)
             let v = mutex_value(g~).*
@@ -1147,7 +1147,7 @@ fn bad<@a>(p: i64^a) -> i64^a {
         () -> i64^a!i64 => { return .ok(local^) },
         () -> i64^a!i64 => { return .ok(p) },
     )
-    match r {
+    r match {
         .ok((a, _)) => { return a },
         .err(_) => { return p },
     }
@@ -1175,7 +1175,7 @@ fn bad<@a>(pa: i64^a, pu: i64^) -> i64^a {
         () -> i64^a!i64 => { return .ok(pu) },
         () -> i64^a!i64 => { return .ok(pa) },
     )
-    match r {
+    r match {
         .ok((a, _)) => { return a },
         .err(_) => { return pa },
     }
@@ -1205,7 +1205,7 @@ fn main() -> i32 {
         () -> i64!i64 => { yield_now(); return .ok(1i64) },
         () -> i64!i64 => { return .ok(2i64) },
     )
-    match r {
+    r match {
         .ok((a, b)) => {
             if a + b == 3 { return 0 }
             return 1
@@ -1281,7 +1281,7 @@ fn main() -> i32 {
         () -> i64!i64 => { yield_now(); return .ok(20i64) },
         () -> i64!i64 => { yield_now(); return .ok(22i64) },
     )
-    match r {
+    r match {
         .ok((a, b)) => {
             if a + b == 42 { return 0 }
             return 1
@@ -1495,7 +1495,7 @@ fn run_case<@a>(
                 return .ok(99i64)
             },
         )
-        match r {
+        r match {
             .ok(_) => { return 10i64 },
             .err(_) => { return 20i64 },
         }
@@ -1517,7 +1517,7 @@ fn run_case<@a>(
     let outcome = tj_task.cancel()
     opener.wait()
 
-    match outcome {
+    outcome match {
         Option.Some(_) => { return 1 },
         Option.None() => {},
     }

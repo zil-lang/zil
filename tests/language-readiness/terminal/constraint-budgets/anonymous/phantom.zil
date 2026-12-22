@@ -11,7 +11,7 @@ fn pick(flag:bool)->Integer|Boolean {
     return Phantom::<bool>{value:22}
 }
 fn score(value:Boolean|Integer)->i32 {
-    match value{Integer(x)=>{return x.value},Boolean(x)=>{return x.value}}
+    value match {Integer(x)=>{return x.value},Boolean(x)=>{return x.value}}
 }
 fn result()->i32 {
     let first:#(select(i32))=Phantom::<i32>{value:20};

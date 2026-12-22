@@ -267,81 +267,6 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 };
                 Some(Stmt::Expr(final_expr))
             }
-            ast::StmtKind::Match { value, arms } => {
-                let scrutinee = self.infer(value);
-                let scrut_scope = self.infer_expr_scope(&scrutinee);
-                let mut out = Vec::new();
-                let mut all_never = !arms.is_empty();
-                for arm in arms {
-                    self.scopes.push(Vec::new());
-                    let pattern = self.pattern(&arm.pattern, scrutinee.ty, false);
-                    if let Some(rs) = scrut_scope {
-                        self.record_pat_scope(&pattern, rs);
-                    }
-                    let mut guard_refs = Vec::new();
-                    let guard = arm.guard.as_ref().map(|g| {
-                        let mut ref_mut_locals = std::collections::HashSet::new();
-                        collect_ref_mut_bindings(&pattern, &mut ref_mut_locals);
-                        let arm_entries = self.scopes.last().cloned().unwrap_or_default();
-                        self.scopes.push(Vec::new());
-                        for (name, arm_local) in arm_entries {
-                            let info = self.locals[arm_local.0 as usize].clone();
-                            let ty = self.types.shallow(info.ty);
-                            if ref_mut_locals.contains(&arm_local) {
-                                if let TyData::Ref { pointee, .. } = *self.types.data(ty) {
-                                    let guard_ref_ty = self.types.intern(TyData::Ref {
-                                        region: None,
-                                        mutable: false,
-                                        pointee,
-                                    });
-                                    let guard_local =
-                                        self.declare(&name, guard_ref_ty, false, info.span);
-                                    guard_refs.push((arm_local, guard_local));
-                                }
-                            } else if !self.items.is_copy_in_env(
-                                ty,
-                                &self.decl.generics,
-                                self.types,
-                            ) {
-                                let guard_ref_ty = self.types.intern(TyData::Ref {
-                                    region: None,
-                                    mutable: false,
-                                    pointee: ty,
-                                });
-                                let guard_local =
-                                    self.declare(&name, guard_ref_ty, false, info.span);
-                                guard_refs.push((arm_local, guard_local));
-                            }
-                        }
-                        let bool_ty = self.types.bool();
-                        let ge = self.infer_expected(g, bool_ty);
-                        let ge = self.coerce_value(ge, bool_ty, g.span);
-                        self.scopes.pop();
-                        Box::new(ge)
-                    });
-                    let body = match &arm.body {
-                        ast::ArrowBody::Block(b) => self.block(b),
-                        ast::ArrowBody::Expression(x) => self.infer(x),
-                    };
-                    self.scopes.pop();
-                    all_never &= self.types.is_never(body.ty);
-                    out.push(Arm {
-                        pattern,
-                        guard,
-                        guard_refs,
-                        body,
-                        span: arm.span,
-                    });
-                }
-                let ty = if all_never { never } else { unit };
-                e(
-                    ExprKind::Match {
-                        scrutinee: Box::new(scrutinee),
-                        arms: out,
-                    },
-                    ty,
-                )
-            }
             ast::StmtKind::Assign { target, op, value } => {
                 let bin = match op {
                     ast::AssignOp::Set => None,
@@ -1514,6 +1439,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 | TyData::FnPtr { .. }
                 | TyData::Closure { .. }
                 | TyData::ImplCallable { .. }
+                | TyData::OpaqueReturn { .. }
                 | TyData::Dyn { .. }
                 | TyData::BoxDyn { .. }
                 | TyData::Param(_)

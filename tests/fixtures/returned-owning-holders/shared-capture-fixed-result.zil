@@ -1,4 +1,4 @@
-fn make<@a>(value:i32^a)->impl Fn()->i32^{return move()=>value}
+fn make<@a>(value:i32^a)->#Fn^()->i32^{return move()=>value}
 fn main()->i32{
  var value=42
  var pointer=value^;

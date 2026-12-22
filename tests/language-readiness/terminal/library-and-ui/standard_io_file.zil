@@ -1,16 +1,16 @@
 import std.io
 
 fn main()->i32!io.Error {
-    match io.open_read("") {
+    io.open_read("") match {
         .ok(_)=>{return 1},
-        .err(error)=>{match error {
+        .err(error)=>{error match {
             io.Error.InvalidPath()=>{},
             _=>{return 1}
         }}
     }
-    match io.open_read("FILEPATH-missing") {
+    io.open_read("FILEPATH-missing") match {
         .ok(_)=>{return 2},
-        .err(error)=>{match error {
+        .err(error)=>{error match {
             io.Error.Open()=>{},
             _=>{return 2}
         }}

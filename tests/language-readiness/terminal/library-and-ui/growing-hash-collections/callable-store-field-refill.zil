@@ -1,5 +1,5 @@
 struct Holder<T> { items:Vec<T> }
-fn refill<T:Copy,E:Fn()->i64>(holder:Holder<T>~,value:T,observe:E^)->bool {
+fn refill<T:Copy,E:Fn^()->i64>(holder:Holder<T>~,value:T,observe:E^)->bool {
     observe()
     var next:Vec<T>=Vec.new()
     if !next.reserve(1) {return false}

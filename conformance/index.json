@@ -304,7 +304,7 @@
         "hold_address_window": false
       },
       "status": "NotRun",
-      "source_sha256": "bb4746090dbaf5e84a925baa432ff74e59a15b09976a32df292fe6cd37c5a45e"
+      "source_sha256": "e95b0d87da9d2556c4febb1b6b82265afa6234da9722c3830dc0e6627e46f843"
     },
     {
       "id": "CL13",
@@ -383,7 +383,7 @@
         ]
       },
       "status": "NotRun",
-      "source_sha256": "554294396c60f1c758df3999cc90470a8b3202cb9e0501ee441e9da321a15156"
+      "source_sha256": "38000baf08c6fc60952abfb60bc4e787d7dfbdf804a461f1e9ec0a664e68a172"
     },
     {
       "id": "CL16",
@@ -406,7 +406,7 @@
         "reason": "返回环境借用 make 的局部 value；opaque 不擦除 Hold。"
       },
       "status": "NotRun",
-      "source_sha256": "cc00c57f9d4e9ee13fc1e00e14a72f8072a3100875ac14a74ecaf763b167d4de"
+      "source_sha256": "9151fd01da0d8a4b80d5de0748cc91b739ab995afd855b905eec13a88601c06f"
     },
     {
       "id": "CL17",
@@ -430,7 +430,7 @@
         "reason": "地址仍借自 make 的局部 counter。"
       },
       "status": "NotRun",
-      "source_sha256": "9358517441dd196a52a081c14bbffc9109913e1c0173cc20425918258549ebdf"
+      "source_sha256": "1333382c3162bbf151526d4db70cad4c64bb9fab78edcbe8c73d0c034159da1a"
     },
     {
       "id": "CL18",
@@ -453,7 +453,7 @@
         "reason": "两个 return 对应两个捕获闭包具体类型；禁止隐式 sum/dyn/Box。"
       },
       "status": "NotRun",
-      "source_sha256": "054c772a816994ad93d772da8af908c301626acc2b77ebda8967994a59f49a39"
+      "source_sha256": "035cfc555471e1d1f97ca18ca5fee84b3918bae0233b963b13a65b8fa1be9aa0"
     },
     {
       "id": "CL19",
@@ -565,7 +565,7 @@
         "reason": "file 的责任未随返回值转交，alias 不可在 file 清理后调用。"
       },
       "status": "NotRun",
-      "source_sha256": "76d52e5cf12cc9a3274df5e6d7520fafde5af2c1d84534476f1a15c6258c266d"
+      "source_sha256": "acf2b2b2aac4c5920717cbff33aa0294230af9b5fc1ffb396bbd9597e0978d14"
     },
     {
       "id": "CL23",
@@ -601,7 +601,7 @@
         "responsibility_balance": 0
       },
       "status": "NotRun",
-      "source_sha256": "9691bd72ccb7ca33ba7083fa83ec56bb5a97679e51684b609edc2a52035af4a9"
+      "source_sha256": "ae1ef710c1be15b9d8e3fe28eb6460c70f4dd12873eafbf6e71c502a7e7092f9"
     },
     {
       "id": "CL24",
@@ -653,7 +653,7 @@
         "reason": "关闭 env.file 将履行其直接持有的清理责任并更新环境记录。"
       },
       "status": "NotRun",
-      "source_sha256": "be7a1a409be42c8e0bbd1c4148a3bd51eebc0f1074f003eb89d6d9ccf6195cce"
+      "source_sha256": "e3c93667e919a2e9786acf8339fc0b5f6da03c27b12922fbb239023123af71a5"
     },
     {
       "id": "CL26",

@@ -15,11 +15,11 @@ fn main()->i32 {
     var find_calls=0
     var twenty_find=(value:i32)=>{find_calls+=1;return value==20}
     let found=iter.find(values[..]^,twenty_find~)
-    match found {Option.Some(value)=>{if value!=20{return 5}},Option.None()=>{return 6}}
+    found match {Option.Some(value)=>{if value!=20{return 5}},Option.None()=>{return 6}}
     if find_calls!=2{return 7}
     var twenty=(value:i32)=>value==20
     let position=iter.position(values[..]^,twenty~)
-    match position {Option.Some(index)=>{if index!=1{return 8}},Option.None()=>{return 9}}
+    position match {Option.Some(index)=>{if index!=1{return 8}},Option.None()=>{return 9}}
     var positive=(value:i32)=>value>0
     if !iter.all(values[..]^,positive~){return 10}
     let empty:[i32;0]=[]
@@ -28,11 +28,11 @@ fn main()->i32 {
     if iter.any(empty[..]^,empty_callback~){return 11}
     if !iter.all(empty[..]^,empty_callback~){return 12}
     if iter.fold(empty[..]^,42,add~)!=42{return 13}
-    match iter.find(empty[..]^,empty_callback~){Option.Some(_)=>{return 14},Option.None()=>{}}
+    iter.find(empty[..]^,empty_callback~) match {Option.Some(_)=>{return 14},Option.None()=>{}}
     if empty_calls!=0{return 15}
     let packets=[Packet{value:0u64,tag:1},Packet{value:18446744073709551615u64,tag:2}]
     var wide=(packet:Packet)=>packet.value>9223372036854775808u64
-    match iter.find(packets[..]^,wide~){Option.Some(packet)=>{if packet.tag!=2{return 16}},Option.None()=>{return 17}}
+    iter.find(packets[..]^,wide~) match {Option.Some(packet)=>{if packet.tag!=2{return 16}},Option.None()=>{return 17}}
     var shuffled=[7,1,5,3,5,2,9,0,8,4,6]
     var comparisons=0
     var ascending=(a:i32,b:i32)=>{comparisons+=1;return a<b}

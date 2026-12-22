@@ -40,14 +40,14 @@ pub struct NumericSummary {
 }
 
 fn trim_str(src: string.String^, byte_limit: i64) -> string.String!parser.CsvError {
-    match string.trim(src, byte_limit) {
+    string.trim(src, byte_limit) match {
         .ok(s) => { return s },
         .err(_) => { return parser.CsvError.Capacity }
     }
 }
 
 fn parse_cell_i64(raw: [u8]^) -> i64!parser.CsvError {
-    match int.parse_i64(raw) {
+    int.parse_i64(raw) match {
         .ok(n) => { return n },
         .err(_) => { return parser.CsvError.InvalidNumber }
     }

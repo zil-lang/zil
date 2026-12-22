@@ -8,7 +8,7 @@ fn reset(target:E~,left:bool){
 fn work(left:bool)->i32{
     var value=E.Left(R{code:65},R{code:70},0);
     reset(value~,left);
-    match value{
+    value match {
         E.Left(r,s,n)=>{return n+r.code+s.code-133},
         E.Right(n,r,s)=>{return n+r.code+s.code-137},
         E.Empty()=>{return 0}

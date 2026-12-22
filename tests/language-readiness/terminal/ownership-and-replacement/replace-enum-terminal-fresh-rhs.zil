@@ -6,7 +6,7 @@ fn fresh(input:E)->R{
     var value=input;
     let target=value~;
     target.*=E.Right(42,R{code:66});
-    match value{
+    value match {
         E.Left(r,n)=>{return r;},
         E.Right(n,r)=>{return r;},
         E.Empty()=>{return R{code:90};}

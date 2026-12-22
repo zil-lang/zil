@@ -5,7 +5,7 @@ import helpers
 struct Token { code: i32; count: i32 }
 impl Drop for Token { fn drop(self~) { io.emit(self.code) } }
 fn consume(item: Token) -> i32 { return item.count }
-fn accept<F: FnOnce() -> i32>(f: F, item: Token, code: i32) -> i32 {
+fn accept<F: Fn() -> i32>(f: F, item: Token, code: i32) -> i32 {
     io.emit(72)
     return f() + item.count + code
 }

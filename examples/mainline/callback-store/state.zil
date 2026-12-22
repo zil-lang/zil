@@ -16,7 +16,7 @@ struct Item<T,F> {
     tag: T
 }
 
-pub fn pack<T: Copy, F: FnMut([u8]~) -> i32>(
+pub fn pack<T: Copy, F: Fn~([u8]~) -> i32>(
     first: F, second: F, tag: T
 ) -> Pair<T,F> {
     return Pair::<T,F> {
@@ -24,7 +24,7 @@ pub fn pack<T: Copy, F: FnMut([u8]~) -> i32>(
     }
 }
 
-fn invoke<F: FnMut([u8]~) -> i32>(
+fn invoke<F: Fn~([u8]~) -> i32>(
     callback: F~, values: [u8]~, expected: i32
 ) -> i32 {
     let result = callback(values)
@@ -33,7 +33,7 @@ fn invoke<F: FnMut([u8]~) -> i32>(
     return 0
 }
 
-pub fn drive<T: Copy, G: FnMut([u8]~) -> i32>(
+pub fn drive<T: Copy, G: Fn~([u8]~) -> i32>(
     pair: Pair<T,G>, values: [u8]~, count: i32
 ) -> (i32, T)!void {
     let tag = pair.tag

@@ -1,6 +1,6 @@
 extern "C" fn putchar(code:i32)->i32;
 struct Tag<@s>{p:i64^s}
-fn dispatch<@s,F:FnMut(Tag<@s>^)->i32,G:FnMut(Tag<@s>^)->i32>(f:F~,g:G~,x:Tag<@s>^,count:i32)->i32{
+fn dispatch<@s,F:Fn~(Tag<@s>^)->i32,G:Fn~(Tag<@s>^)->i32>(f:F~,g:G~,x:Tag<@s>^,count:i32)->i32{
     var sum=0;
     var index=0;
     while index<count{

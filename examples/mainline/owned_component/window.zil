@@ -23,7 +23,7 @@ fn create() -> Window {
 fn refresh(old: Surface) -> Surface {
     return Surface { width: old.width + 1 }
 }
-pub fn handler() -> impl FnMut(i32) -> i32!events.Fault {
+pub fn handler() -> #Fn~(i32) -> i32!events.Fault {
     var app = create()
     return move (code) => {
         if code == 35 { return app.model.frames }

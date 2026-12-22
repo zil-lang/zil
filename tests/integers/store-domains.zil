@@ -4,7 +4,7 @@ fn exchange<T:Copy>(value:T)->T!void {
     if !items.reserve(1){return ()}
     items.push(value)
     if items.len()!=1{return ()}
-    match items.pop() {
+    items.pop() match {
         Option.Some(v)=>{return v},
         Option.None()=>{return ()}
     }
@@ -26,4 +26,4 @@ fn verify()->i32!void {
     if tuple.0!=4294967295u32 || tuple.1!=-128i8 || tuple.2[1]!=32767i16 || tuple.3!=-9223372036854775808isize{return 12}
     return 0
 }
-fn main()->i32 {match verify(){.err(_)=>{return 99},.ok(code)=>{return code}}}
+fn main()->i32 {verify() match {.err(_)=>{return 99},.ok(code)=>{return code}}}

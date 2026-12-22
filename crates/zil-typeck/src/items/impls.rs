@@ -343,6 +343,7 @@ pub(super) fn collect_impl<'a>(
     }
     let mut state_contracts = Vec::new();
     let drop_params = vec![ParamInfo {
+        mutable: p.mutable,
         name: p.name.clone(),
         ty: expected_self,
         span: p.span,
@@ -363,9 +364,11 @@ pub(super) fn collect_impl<'a>(
         module: mid,
         name: drop_name,
         generics: Vec::new(),
+        explicit_generic_count: 0,
         region_params: impl_region_params,
         params: drop_params,
         result: types.unit(),
+        opaque_return_bounds: None,
         self_ty: Some(self_subst_ty),
         role: FnRoleSpec::Drop(target_adt),
         resume_mode: zil_ir::body::ResumeMode::Local,
@@ -549,13 +552,16 @@ pub(super) fn collect_linear_impl<'a>(
         module: mid,
         name: abandon_name,
         generics: Vec::new(),
+        explicit_generic_count: 0,
         region_params: Vec::new(),
         params: vec![ParamInfo {
+            mutable: p.mutable,
             name: p.name.clone(),
             ty: expected_self,
             span: p.span,
         }],
         result: types.unit(),
+        opaque_return_bounds: None,
         self_ty: Some(expected_self),
         role: FnRoleSpec::Abandon(target_adt),
         resume_mode: zil_ir::body::ResumeMode::Local,
@@ -591,6 +597,7 @@ pub(super) fn inherent_target_adt(ty: Ty, types: &Types) -> Option<AdtRef> {
         | TyData::FnPtr { .. }
         | TyData::Closure { .. }
         | TyData::ImplCallable { .. }
+        | TyData::OpaqueReturn { .. }
         | TyData::Dyn { .. }
         | TyData::BoxDyn { .. }
         | TyData::Param(_)
@@ -628,6 +635,7 @@ pub(super) fn inherent_targets_overlap(a: Ty, b: Ty, types: &Types) -> bool {
         | TyData::FnPtr { .. }
         | TyData::Closure { .. }
         | TyData::ImplCallable { .. }
+        | TyData::OpaqueReturn { .. }
         | TyData::Dyn { .. }
         | TyData::BoxDyn { .. }
         | TyData::Param(_)
@@ -659,6 +667,7 @@ pub(super) fn inherent_targets_overlap(a: Ty, b: Ty, types: &Types) -> bool {
         | TyData::FnPtr { .. }
         | TyData::Closure { .. }
         | TyData::ImplCallable { .. }
+        | TyData::OpaqueReturn { .. }
         | TyData::Dyn { .. }
         | TyData::BoxDyn { .. }
         | TyData::Param(_)
@@ -717,6 +726,7 @@ pub(super) fn inherent_target_label(ty: Ty, items: &Items<'_>, types: &Types) ->
         | TyData::FnPtr { .. }
         | TyData::Closure { .. }
         | TyData::ImplCallable { .. }
+        | TyData::OpaqueReturn { .. }
         | TyData::Dyn { .. }
         | TyData::BoxDyn { .. }
         | TyData::Param(_)
@@ -758,9 +768,11 @@ pub(super) fn collect_inherent_impl<'a>(
                             b,
                             mid,
                             &scope,
+                            &impl_lifetimes,
                             &items.modules,
                             &items.mod_by_path,
                             &items.adt_kinds,
+                            None,
                             types,
                             diags,
                         ) {
@@ -885,6 +897,7 @@ pub(super) fn collect_inherent_impl<'a>(
         | TyData::FnPtr { .. }
         | TyData::Closure { .. }
         | TyData::ImplCallable { .. }
+        | TyData::OpaqueReturn { .. }
         | TyData::Dyn { .. }
         | TyData::BoxDyn { .. }
         | TyData::Param(_)
@@ -990,8 +1003,22 @@ pub(super) fn collect_inherent_impl<'a>(
                     });
                     implicit_result_scope = Some(r_idx);
                 }
-                let combined_scope: Vec<String> =
+                let explicit_generic_count = combined_generics.len();
+                let mut combined_scope: Vec<String> =
                     combined_generics.iter().map(|g| g.name.clone()).collect();
+                let anon_map = desugar_param_anonymous_bounds(
+                    &f.params,
+                    &mut combined_generics,
+                    &mut combined_scope,
+                    &combined_lifetimes,
+                    mid,
+                    &items.modules,
+                    &items.mod_by_path,
+                    &items.adt_kinds,
+                    Some(target),
+                    types,
+                    diags,
+                );
                 let fn_ref = FnRef(items.fns.len() as u32);
                 let mut params = Vec::with_capacity(f.params.len() + 1);
                 if f.params.first().map(|p| p.name.as_str()) != Some("self")
@@ -1007,7 +1034,7 @@ pub(super) fn collect_inherent_impl<'a>(
                         &items.adt_kinds,
                         &items.adt_implicit_scope,
                         Some(target),
-                        Some(fn_ref),
+                        None,
                         bare_scope,
                         &[],
                         types,
@@ -1017,13 +1044,14 @@ pub(super) fn collect_inherent_impl<'a>(
                         types.error()
                     });
                     params.push(ParamInfo {
+                        mutable: recv_p.mutable,
                         name: "self".into(),
                         ty: recv_ty,
                         span: recv_p.span,
                     });
                 }
                 for p in &f.params {
-                    let ty = resolve_type_full(
+                    let ty = resolve_type_full_ext(
                         &p.ty,
                         mid,
                         &combined_scope,
@@ -1033,9 +1061,11 @@ pub(super) fn collect_inherent_impl<'a>(
                         &items.adt_kinds,
                         &items.adt_implicit_scope,
                         Some(target),
-                        Some(fn_ref),
+                        None,
                         bare_scope,
                         &[],
+                        &anon_map,
+                        None,
                         types,
                     )
                     .unwrap_or_else(|d| {
@@ -1043,13 +1073,15 @@ pub(super) fn collect_inherent_impl<'a>(
                         types.error()
                     });
                     params.push(ParamInfo {
+                        mutable: p.mutable,
                         name: p.name.clone(),
                         ty,
                         span: p.span,
                     });
                 }
+                let mut opaque_return_bounds = None;
                 let raw_result = match &f.return_type {
-                    Some(t) => resolve_type_full(
+                    Some(t) => resolve_type_full_ext(
                         t,
                         mid,
                         &combined_scope,
@@ -1062,6 +1094,8 @@ pub(super) fn collect_inherent_impl<'a>(
                         Some(fn_ref),
                         bare_scope,
                         &[],
+                        &HashMap::new(),
+                        Some(&mut opaque_return_bounds),
                         types,
                     )
                     .unwrap_or_else(|d| {
@@ -1089,9 +1123,11 @@ pub(super) fn collect_inherent_impl<'a>(
                     module: mid,
                     name: format!("{target_label}::{}", f.name),
                     generics: combined_generics,
+                    explicit_generic_count,
                     region_params: combined_lifetimes,
                     params,
                     result,
+                    opaque_return_bounds,
                     self_ty: Some(target),
                     role: FnRoleSpec::Normal,
                     resume_mode: zil_ir::body::ResumeMode::Local,
@@ -1301,6 +1337,21 @@ pub(super) fn collect_trait_impl<'a>(
                         diags,
                     );
                 }
+                let explicit_generic_count = fn_generics.len();
+                let anon_map = desugar_param_anonymous_bounds(
+                    &f.params,
+                    &mut fn_generics,
+                    &mut fn_scope,
+                    &fn_lifetimes,
+                    mid,
+                    &items.modules,
+                    &items.mod_by_path,
+                    &items.adt_kinds,
+                    Some(target),
+                    types,
+                    diags,
+                );
+                let fn_ref = FnRef(items.fns.len() as u32);
                 let mut params = Vec::new();
                 if f.params.first().map(|p| p.name.as_str()) != Some("self")
                     && let Some(tm) = items
@@ -1316,13 +1367,14 @@ pub(super) fn collect_trait_impl<'a>(
                     }
                     let self_param_ty = types.subst_with_self(tm.params[0], &subst_vec, target);
                     params.push(ParamInfo {
+                        mutable: false,
                         name: "self".into(),
                         ty: self_param_ty,
                         span: f.span,
                     });
                 }
                 for p in &f.params {
-                    let ty = resolve_type_with_lifetimes(
+                    let ty = resolve_type_full_ext(
                         &p.ty,
                         mid,
                         &fn_scope,
@@ -1330,7 +1382,12 @@ pub(super) fn collect_trait_impl<'a>(
                         &items.modules,
                         &items.mod_by_path,
                         &items.adt_kinds,
+                        &[],
                         Some(target),
+                        None,
+                        None,
+                        &[],
+                        &anon_map,
                         None,
                         types,
                     )
@@ -1340,14 +1397,16 @@ pub(super) fn collect_trait_impl<'a>(
                     });
                     let ty = qualify_self_assoc(ty, target, trait_ref, &trait_assoc_names, types);
                     params.push(ParamInfo {
+                        mutable: p.mutable,
                         name: p.name.clone(),
                         ty,
                         span: p.span,
                     });
                 }
+                let mut opaque_return_bounds = None;
                 let result = match &f.return_type {
                     Some(t) => {
-                        let ty = resolve_type_with_lifetimes(
+                        let ty = resolve_type_full_ext(
                             t,
                             mid,
                             &fn_scope,
@@ -1355,8 +1414,13 @@ pub(super) fn collect_trait_impl<'a>(
                             &items.modules,
                             &items.mod_by_path,
                             &items.adt_kinds,
+                            &[],
                             Some(target),
+                            Some(fn_ref),
                             None,
+                            &[],
+                            &HashMap::new(),
+                            Some(&mut opaque_return_bounds),
                             types,
                         )
                         .unwrap_or_else(|d| {
@@ -1367,7 +1431,6 @@ pub(super) fn collect_trait_impl<'a>(
                     }
                     None => types.unit(),
                 };
-                let fn_ref = FnRef(items.fns.len() as u32);
                 let mut state_contracts = Vec::new();
                 resolve_with_contract(
                     f.with_contract.as_ref(),
@@ -1393,9 +1456,11 @@ pub(super) fn collect_trait_impl<'a>(
                     module: mid,
                     name: format!("{impl_target_label}::{trait_name}::{}", f.name),
                     generics: fn_generics,
+                    explicit_generic_count,
                     region_params: fn_lifetimes,
                     params,
                     result,
+                    opaque_return_bounds,
                     self_ty: Some(target),
                     role: FnRoleSpec::Normal,
                     resume_mode: zil_ir::body::ResumeMode::Local,
@@ -1464,12 +1529,13 @@ pub(super) fn collect_trait_impl<'a>(
         let mut params = Vec::with_capacity(tm_params.len());
         for (idx, &pty) in tm_params.iter().enumerate() {
             let subst_ty = types.subst_with_self(pty, &subst_vec, target);
-            let (pname, pspan) = default_f
+            let (pmutable, pname, pspan) = default_f
                 .params
                 .get(idx)
-                .map(|p| (p.name.clone(), p.span))
-                .unwrap_or_else(|| ("self".into(), default_f.span));
+                .map(|p| (p.mutable, p.name.clone(), p.span))
+                .unwrap_or_else(|| (false, "self".into(), default_f.span));
             params.push(ParamInfo {
+                mutable: pmutable,
                 name: pname,
                 ty: subst_ty,
                 span: pspan,
@@ -1491,13 +1557,16 @@ pub(super) fn collect_trait_impl<'a>(
         if tm_sync_only && !state_contracts.contains(&zil_ir::body::StateContractClause::SyncOnly) {
             state_contracts.push(zil_ir::body::StateContractClause::SyncOnly);
         }
+        let explicit_generic_count = fn_generics.len();
         items.fns.push(FnDecl {
             module: trait_module,
             name: format!("{impl_target_label}::{trait_name}::{mname}"),
             generics: fn_generics,
+            explicit_generic_count,
             region_params: fn_regions,
             params,
             result,
+            opaque_return_bounds: None,
             self_ty: Some(target),
             role: FnRoleSpec::Normal,
             resume_mode: zil_ir::body::ResumeMode::Local,

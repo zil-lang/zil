@@ -88,7 +88,7 @@ fn touch_large_stack_frame(seed: i64) -> i64 {
     return s0 + s1
 }
 
-fn call_twice<F: FnMut(i64) -> i64>(f: F~, x: i64) -> i64 {
+fn call_twice<F: Fn~(i64) -> i64>(f: F~, x: i64) -> i64 {
     let r1 = f(x)
     let r2 = f(x + 1)
     return r1 + r2
@@ -256,7 +256,7 @@ fn run_workload() -> i64 {
 
     var dyn_val: i64 = 0
     let third = Item { weight: 7 }
-    match box_new::<dyn Worker>(DynItem { item: third }) {
+    box_new::<dyn Worker>(DynItem { item: third }) match {
         .ok(obj) => { dyn_val = obj.work() }
         .err(_) => { return 0 }
     }

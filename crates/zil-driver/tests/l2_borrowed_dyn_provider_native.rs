@@ -190,7 +190,7 @@ impl<@a> Change for Provider<@a> {
 }
 
 fn run<@a>(value: i32~a) -> i32 {
-    match box_new::<dyn Change, Context<@a>>(Provider::<@a> { pointer: value, token: Token { code: 68 } }) {
+    box_new::<dyn Change, Context<@a>>(Provider::<@a> { pointer: value, token: Token { code: 68 } }) match {
         .err(_) => { return 99 },
         .ok(owner) => {
             var handle = owner
@@ -268,7 +268,7 @@ fn escape<@a>(_unused: i32~a) -> Box<dyn Change, Context<@a>>!DynCreateError {
 }
 fn main() -> i32 {
     var x = 1
-    match escape(x~) { .err(_) => { return 0 }, .ok(_) => { return 1 } }
+    escape(x~) match { .err(_) => { return 0 }, .ok(_) => { return 1 } }
 }
 "#,
         "E-SAFETY-SOLVE",
@@ -287,7 +287,7 @@ impl<@a> Change for Provider<@a> {
 }
 fn main() -> i32 {
     var x = 10
-    match box_new::<dyn Change, Context<@a>>(Provider { pointer: x~ }) {
+    box_new::<dyn Change, Context<@a>>(Provider { pointer: x~ }) match {
         .err(_) => { return 1 }
         .ok(owner) => {
             var h = owner
@@ -322,7 +322,7 @@ fn update<@a>(owner: Box<dyn Set<@a>, Context<@a>>~, next: i32^a) {
     owner.set(next)
 }
 fn bad<@a, @b>(initial: i32^a, shorter: i32^b) -> i32 {
-    match create(initial) {
+    create(initial) match {
         .err(_) => { return 0 }
         .ok(owner) => {
             var h = owner
@@ -355,7 +355,7 @@ fn bad<@a>(value: i32~a) -> Box<dyn Change>!DynCreateError {
 }
 fn main() -> i32 {
     var x = 1
-    match bad(x~) { .err(_) => { return 0 }, .ok(_) => { return 1 } }
+    bad(x~) match { .err(_) => { return 0 }, .ok(_) => { return 1 } }
 }
 "#,
         "E-SAFETY-SOLVE",
@@ -378,7 +378,7 @@ fn bad<@a, @b>(x: i32^a, y: i32^b) -> Box<dyn Read, Context<@a>>!DynCreateError 
 fn main() -> i32 {
     let a = 1
     let b = 2
-    match bad(a^, b^) { .err(_) => { return 0 }, .ok(_) => { return 1 } }
+    bad(a^, b^) match { .err(_) => { return 0 }, .ok(_) => { return 1 } }
 }
 "#,
         "E-SAFETY-SOLVE",
@@ -400,7 +400,7 @@ fn take<@a>(h: Box<dyn Change, Context<@a>>) -> i32 {
     return owned.step()
 }
 fn run<@a>(value: i32~a) -> i32 {
-    match box_new::<dyn Change, Context<@a>>(Provider::<@a> { pointer: value }) {
+    box_new::<dyn Change, Context<@a>>(Provider::<@a> { pointer: value }) match {
         .err(_) => { return 0 }
         .ok(owner) => {
             let a = take(owner)
@@ -428,7 +428,7 @@ fn bad<@a>(_unused: i32^a) -> Box<dyn Read, Context<@a>>!DynCreateError {
 }
 fn main() -> i32 {
     let x = 1
-    match bad(x^) { .err(_) => { return 0 }, .ok(_) => { return 1 } }
+    bad(x^) match { .err(_) => { return 0 }, .ok(_) => { return 1 } }
 }
 "#,
         "E-TYPE-MISMATCH",
@@ -702,22 +702,22 @@ impl<@a> Read for Provider<@a> {
 fn run<@a>(x: i32^a, y: i32^a) -> i32 {
     var items: Vec<Box<dyn Read, Context<@a>>> = Vec.new();
     if !items.reserve(2) { return 90 }
-    match box_new::<dyn Read, Context<@a>>(Provider::<@a> {
+    box_new::<dyn Read, Context<@a>>(Provider::<@a> {
         tag: DropTag { code: 65 },
         pointer: x,
-    }) {
+    }) match {
         .err(_) => { return 91 }
         .ok(o1) => {
             items.push(o1)
             let first = items.at(0).read();
             // Pop o1: releases Vec borrow so we can push o2, while o1 still borrows x.
-            match items.pop() {
+            items.pop() match {
                 Option.None() => { return 93 }
                 Option.Some(popped) => {
-                    match box_new::<dyn Read, Context<@a>>(Provider::<@a> {
+                    box_new::<dyn Read, Context<@a>>(Provider::<@a> {
                         tag: DropTag { code: 66 },
                         pointer: y,
-                    }) {
+                    }) match {
                         .err(_) => { return 94 }
                         .ok(o2) => {
                             items.push(o2)
@@ -763,7 +763,7 @@ fn main() -> i32 {
     var data: i32 = 42;
     var items: Vec<Box<dyn Read, Context<@_>>> = Vec.new();
     if !items.reserve(1) { return 1 }
-    match box_new::<dyn Read, Context<@_>>(Provider::<@_> { pointer: data^ }) {
+    box_new::<dyn Read, Context<@_>>(Provider::<@_> { pointer: data^ }) match {
         .err(_) => { return 2 }
         .ok(owner) => {
             items.push(owner)
@@ -792,11 +792,11 @@ fn main() -> i32 {
     var data: i32 = 42;
     var items: Vec<Box<dyn Read, Context<@_>>> = Vec.new();
     if !items.reserve(1) { return 1 }
-    match box_new::<dyn Read, Context<@_>>(Provider::<@_> { pointer: data^ }) {
+    box_new::<dyn Read, Context<@_>>(Provider::<@_> { pointer: data^ }) match {
         .err(_) => { return 2 }
         .ok(owner) => {
             items.push(owner)
-            match items.pop() {
+            items.pop() match {
                 Option.None() => { return 4 }
                 Option.Some(popped) => {
                     data = 99;
@@ -826,7 +826,7 @@ impl<@a> Bump for MutProvider<@a> {
     }
 }
 fn bad<@a>(x: i32~a) -> i32 {
-    match box_new::<dyn Bump, SharedCtx<@a>>(MutProvider::<@a> { pointer: x }) {
+    box_new::<dyn Bump, SharedCtx<@a>>(MutProvider::<@a> { pointer: x }) match {
         .ok(owner) => {
             var current = owner;
             return current.bump()
@@ -1141,14 +1141,14 @@ fn make_provider<@a>(
 }
 
 fn extract_after_drop<@a>(pick_left: bool, left: [u8]^a, right: [u8]^a) -> [u8]^a {
-    match make_provider(pick_left, left, right) {
+    make_provider(pick_left, left, right) match {
         .err(_) => { return left },
         .ok(owner) => { return owner.text() }
     }
 }
 
 fn pick_second_region<@x, @y>(_first: [u8]^x, second: [u8]^y) -> [u8]^y {
-    match make_provider(false, second, second) {
+    make_provider(false, second, second) match {
         .err(_) => { return second },
         .ok(owner) => { return owner.text() }
     }
@@ -1167,7 +1167,7 @@ fn main() -> i32 {
     let b = extract_after_drop(false, "alpha", "omega");
     let c = pick_second_region("ignored", "zeta");
     var d_byte: i32 = 0;
-    match make_provider(true, "beta", "gamma") {
+    make_provider(true, "beta", "gamma") match {
         .err(_) => { return 99 },
         .ok(owner) => {
             let s = forward_owner_ref(owner^);
@@ -1211,7 +1211,7 @@ impl LocalView for Provider {
     fn view(self: Self^) -> i32^ { return self.local^ }
 }
 fn bad<@a>(seed: [u8]^a) -> i32^a {
-    match box_new::<dyn LocalView, Context<@a>>(Provider { local: 42 }) {
+    box_new::<dyn LocalView, Context<@a>>(Provider { local: 42 }) match {
         .err(_) => { return bad(seed) },
         .ok(owner) => {
             let p: i32^a = owner.view();
@@ -1236,7 +1236,7 @@ impl<@a> Bad<@a> for Provider<@a> {
     fn get_local(self: Self^) -> i32^a { return self.local^ }
 }
 fn bad<@a>(seed: [u8]^a) -> i32^a {
-    match box_new::<dyn Bad<@a>, Context<@a>>(Provider::<@a> { text: seed, local: 42 }) {
+    box_new::<dyn Bad<@a>, Context<@a>>(Provider::<@a> { text: seed, local: 42 }) match {
         .err(_) => { return bad(seed) },
         .ok(owner) => { return owner.get_local() }
     }
@@ -1259,7 +1259,7 @@ impl<@a> Text<@a> for Provider<@a> {
     fn text(self: Self^) -> [u8]^a { return self.text }
 }
 fn bad<@a, @b>(first: [u8]^a, second: [u8]^b) -> [u8]^a {
-    match box_new::<dyn Text<@b>, Context<@b>>(Provider::<@b> { text: second }) {
+    box_new::<dyn Text<@b>, Context<@b>>(Provider::<@b> { text: second }) match {
         .err(_) => { return first },
         .ok(owner) => { return owner.text() }
     }
@@ -1299,7 +1299,7 @@ fn create<@a>(v: i32^a) -> Box<dyn View<@a>, Context<@a>>!DynCreateError {
     return box_new::<dyn View<@a>, Context<@a>>(Provider::<@a> { val: v })
 }
 fn extract<@a>(v: i32^a) -> i32^a {
-    match create(v) {
+    create(v) match {
         .err(_) => { return v },
         .ok(owner) => { return owner.view() }
     }
@@ -1330,7 +1330,7 @@ fn create<@a>(v: i32^a) -> Box<dyn View<@a>, Context<@a>>!DynCreateError {
 }
 fn escape() -> i32^ {
     let local: i32 = 42;
-    match create(local^) {
+    create(local^) match {
         .err(_) => { return escape() },
         .ok(owner) => { return owner.view() }
     }

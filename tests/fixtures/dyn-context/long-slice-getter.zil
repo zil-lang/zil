@@ -10,7 +10,7 @@ fn inspect<@a>(owner:Box<dyn Text<@a>,Context<@a>>^)->i32{
     return i32(text[0])-97;
 }
 fn main()->i32{
-    match create("abc"){
+    create("abc") match {
         .err(_)=>{return 99},
         .ok(owner)=>{return inspect(owner^)}
     }

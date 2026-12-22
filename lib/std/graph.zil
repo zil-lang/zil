@@ -24,16 +24,16 @@ fn vec_remove_at<T>(items: Vec<T>~, index: i64) -> T!void {
     var suffix: Vec<T> = Vec.new()
     if !suffix.reserve(length - index - 1) { return () }
     while items.len() > index + 1 {
-        match items.pop() {
+        items.pop() match {
             Option.None() => { return () },
             Option.Some(value) => { suffix.push(value) }
         }
     }
-    match items.pop() {
+    items.pop() match {
         Option.None() => { return () },
         Option.Some(removed) => {
             while suffix.len() > 0 {
-                match suffix.pop() {
+                suffix.pop() match {
                     Option.None() => { return () },
                     Option.Some(value) => { items.push(value) }
                 }
@@ -53,7 +53,7 @@ pub fn with_capacity(node_capacity: i64, edge_capacity: i64, ticket_capacity: i6
     if !locations.reserve(ticket_capacity) { return Error.Allocation }
     var at: i64 = 0
     while at < ticket_capacity {
-        match locations.try_push(-1) { .err(_) => { return Error.Invalid }, .ok(_) => {} }
+        locations.try_push(-1) match { .err(_) => { return Error.Invalid }, .ok(_) => {} }
         at += 1
     }
     return Graph { nodes: nodes, edges: edges, locations: locations, next_ticket: 0, issued: 0 }
@@ -113,7 +113,7 @@ pub fn add_with_payload(graph: Graph~, value: i64, payload: Vec<u8>) -> NodeKey!
     if seen == count { return AddError { payload: payload, reason: AddFailure.Capacity } }
     let position = graph.nodes.len()
     let node = Node { ticket: ticket, value: value, alive: true, payload: payload }
-    match graph.nodes.try_push(node) {
+    graph.nodes.try_push(node) match {
         .err(original) => {
             return AddError { payload: original.payload, reason: AddFailure.Allocation }
         },
@@ -127,9 +127,9 @@ pub fn add_with_payload(graph: Graph~, value: i64, payload: Vec<u8>) -> NodeKey!
 
 pub fn add(graph: Graph~, value: i64) -> NodeKey!Error {
     let payload: Vec<u8> = Vec.new()
-    match add_with_payload(graph, value, payload) {
+    add_with_payload(graph, value, payload) match {
         .err(failed) => {
-            match failed.reason {
+            failed.reason match {
                 AddFailure.Capacity() => { return Error.Capacity },
                 AddFailure.Allocation() => { return Error.Allocation }
             }
@@ -177,11 +177,11 @@ pub fn collect(graph: Graph~) -> i64!Error {
     if !scratch.reserve(length) { return Error.Allocation }
     var removed: i64 = 0
     while graph.nodes.len() > 0 {
-        match graph.nodes.pop() {
+        graph.nodes.pop() match {
             Option.None() => { return Error.Invalid },
             Option.Some(node) => {
                 if node.alive {
-                    match scratch.try_push(node) {
+                    scratch.try_push(node) match {
                         .err(_) => { return Error.Invalid },
                         .ok(_) => {}
                     }
@@ -190,10 +190,10 @@ pub fn collect(graph: Graph~) -> i64!Error {
         }
     }
     while scratch.len() > 0 {
-        match scratch.pop() {
+        scratch.pop() match {
             Option.None() => { return Error.Invalid },
             Option.Some(node) => {
-                match graph.nodes.try_push(node) {
+                graph.nodes.try_push(node) match {
                     .err(_) => { return Error.Invalid },
                     .ok(_) => {}
                 }
@@ -215,7 +215,7 @@ pub fn collect(graph: Graph~) -> i64!Error {
         let to = NodeKey { ticket: raw.to }
         if contains(graph, from) && contains(graph, to) { edge_at += 1 }
         else {
-            match graph.edges.pop() {
+            graph.edges.pop() match {
                 Option.None() => { return Error.Invalid },
                 Option.Some(last) => { if edge_at < graph.edges.len() { let place = graph.edges.at_mut(edge_at); place.* = last } }
             }
@@ -236,7 +236,7 @@ pub fn link(graph: Graph~, from: NodeKey, to: NodeKey) -> i64!Error {
     if !contains(graph, from) || !contains(graph, to) { return Error.Invalid }
     if graph.edges.len() >= graph.edges.capacity() { return Error.Capacity }
     let index = graph.edges.len()
-    match graph.edges.try_push(Edge { from: from.ticket, to: to.ticket }) {
+    graph.edges.try_push(Edge { from: from.ticket, to: to.ticket }) match {
         .err(_) => { return Error.Allocation },
         .ok(_) => {}
     }
@@ -256,7 +256,7 @@ pub fn edge_count(graph: Graph^) -> i64 {
     var count: i64 = 0
     var at: i64 = 0
     while at < graph.edges.len() {
-        match edge(graph, at) {
+        edge(graph, at) match {
             Option.None() => {},
             Option.Some(_) => { count += 1 }
         }
@@ -270,7 +270,7 @@ pub fn edge_count(graph: Graph^) -> i64 {
 pub fn take_payload(graph: Graph~, key: NodeKey) -> Vec<u8>!Error {
     let position = slot(graph, key)
     if position < 0 { return Error.Invalid }
-    match vec_remove_at::<Node>(graph.nodes~, position) {
+    vec_remove_at::<Node>(graph.nodes~, position) match {
         .err(_) => { return Error.Allocation },
         .ok(node) => {
             set_location(graph, key.ticket, -1)

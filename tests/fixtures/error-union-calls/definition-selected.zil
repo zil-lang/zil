@@ -1,9 +1,9 @@
 // The symbolic definition chooses each arm before U becomes i32.
 fn value_first<T:Copy>(value:i32!T,witness:T)->i32 {
-    match value{.ok(number)=>{return number},.err(_)=>{return 19}}
+    value match {.ok(number)=>{return number},.err(_)=>{return 19}}
 }
 fn witness_first<T:Copy>(witness:T,value:i32!T)->i32 {
-    match value{.ok(number)=>{return number},.err(_)=>{return 19}}
+    value match {.ok(number)=>{return number},.err(_)=>{return 19}}
 }
 fn first_success<U:Copy>(witness:U)->i32{return value_first(7,witness)}
 fn second_success<U:Copy>(witness:U)->i32{return witness_first(witness,7)}

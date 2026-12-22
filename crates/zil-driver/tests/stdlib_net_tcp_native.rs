@@ -136,14 +136,14 @@ fn test_http_conn(listener: net.TcpListener^, addr: net.Ipv4Addr, port: i32) -> 
     if !bytes_eq(req_buf.as_slice(), req_bytes) {
         return 3
     }
-    match string.from_utf8(req_buf.as_slice(), 4096) {
+    string.from_utf8(req_buf.as_slice(), 4096) match {
         .err(_) => { return 4 },
         .ok(req_str) => {
-            match string.starts_with(req_str^, "GET /health HTTP/1.0") {
+            string.starts_with(req_str^, "GET /health HTTP/1.0") match {
                 .ok(ok) => { if !ok { return 5 } },
                 .err(_) => { return 5 }
             }
-            match string.contains(req_str^, "Host: localhost") {
+            string.contains(req_str^, "Host: localhost") match {
                 .ok(ok) => { if !ok { return 6 } },
                 .err(_) => { return 6 }
             }
@@ -260,7 +260,7 @@ fn send_via_mut_ref(stream: net.TcpStream~, payload: [u8]^) -> void!io.Error {
 }
 
 fn client_worker(port: i32) -> i32 {
-    match net.TcpStream.connect(net.localhost(), port) {
+    net.TcpStream.connect(net.localhost(), port) match {
         .err(_) => { return 10 },
         .ok(s) => {
             var stream = s
@@ -272,11 +272,11 @@ fn client_worker(port: i32) -> i32 {
                 payload.push(u8(65 + (i % 26)))
                 i += 1
             }
-            match send_via_mut_ref(stream~, payload.as_slice()) {
+            send_via_mut_ref(stream~, payload.as_slice()) match {
                 .err(_) => { return 11 },
                 .ok(_) => {}
             }
-            match stream.read_to_end(8192) {
+            stream.read_to_end(8192) match {
                 .err(_) => { return 13 },
                 .ok(reply) => {
                     if !bytes_eq(reply.as_slice(), payload.as_slice()) {
@@ -295,20 +295,20 @@ fn main() -> i32!io.Error {
 
     let client_task = go client_worker(port)
     var parent_rc: i32 = 0
-    match listener.accept() {
+    listener.accept() match {
         .err(_) => { parent_rc = 20 },
         .ok(s) => {
             var srv = s
-            match srv.read_to_end(8192) {
+            srv.read_to_end(8192) match {
                 .err(_) => { parent_rc = 21 },
                 .ok(req) => {
                     if req.len() != 4096 {
                         parent_rc = 22
                     } else {
-                        match srv.write_all(req.as_slice()) {
+                        srv.write_all(req.as_slice()) match {
                             .err(_) => { parent_rc = 23 },
                             .ok(_) => {
-                                match srv.shutdown_write() {
+                                srv.shutdown_write() match {
                                     .err(_) => { parent_rc = 24 },
                                     .ok(_) => {}
                                 }
@@ -348,19 +348,19 @@ fn check_read_limit(listener: net.TcpListener^, lo: net.Ipv4Addr, port: i32) -> 
     var s = listener.accept()!
     c.write_all("0123456789")!
     c.shutdown_write()!
-    match s.read_to_end(-1) {
+    s.read_to_end(-1) match {
         .ok(_) => { return 8 },
         .err(e) => {
-            match e {
+            e match {
                 io.Error.Capacity() => {},
                 _ => { return 9 }
             }
         }
     }
-    match s.read_to_end(5) {
+    s.read_to_end(5) match {
         .ok(_) => { return 10 },
         .err(e) => {
-            match e {
+            e match {
                 io.Error.Capacity() => {},
                 _ => { return 11 }
             }
@@ -380,15 +380,15 @@ fn check_exact_limit_and_post_close(listener: net.TcpListener^, lo: net.Ipv4Addr
     c.close()!
     c.close()!
     var tmp = [0u8, 0u8]
-    match c.read(tmp[0..2]~) {
+    c.read(tmp[0..2]~) match {
         .ok(_) => { return 13 },
         .err(_) => {}
     }
-    match c.write("x") {
+    c.write("x") match {
         .ok(_) => { return 14 },
         .err(_) => {}
     }
-    match c.shutdown_write() {
+    c.shutdown_write() match {
         .ok(_) => { return 15 },
         .err(_) => {}
     }
@@ -405,7 +405,7 @@ fn check_sigpipe_safety(listener: net.TcpListener^, lo: net.Ipv4Addr, port: i32)
     var saw_err = false
     var attempts: i32 = 0
     while attempts < 64 {
-        match c.write_all("after-peer-close-payload-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx") {
+        c.write_all("after-peer-close-payload-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx") match {
             .ok(_) => { attempts += 1 },
             .err(_) => { saw_err = true; break }
         }
@@ -418,19 +418,19 @@ fn main() -> i32!io.Error {
     let lo = net.localhost()
 
     // 1. Invalid port validation on bind and connect.
-    match net.TcpListener.bind(lo, -1) {
+    net.TcpListener.bind(lo, -1) match {
         .ok(_) => { return 1 },
         .err(_) => {}
     }
-    match net.TcpListener.bind(lo, 65536) {
+    net.TcpListener.bind(lo, 65536) match {
         .ok(_) => { return 2 },
         .err(_) => {}
     }
-    match net.TcpStream.connect(lo, -5) {
+    net.TcpStream.connect(lo, -5) match {
         .ok(_) => { return 3 },
         .err(_) => {}
     }
-    match net.TcpStream.connect(lo, 70000) {
+    net.TcpStream.connect(lo, 70000) match {
         .ok(_) => { return 4 },
         .err(_) => {}
     }
@@ -441,15 +441,15 @@ fn main() -> i32!io.Error {
     let closed_port = temp_listener.local_port()!
     temp_listener.close()!
     temp_listener.close()!
-    match temp_listener.local_port() {
+    temp_listener.local_port() match {
         .ok(_) => { return 5 },
         .err(_) => {}
     }
-    match temp_listener.accept() {
+    temp_listener.accept() match {
         .ok(_) => { return 6 },
         .err(_) => {}
     }
-    match net.TcpStream.connect(lo, closed_port) {
+    net.TcpStream.connect(lo, closed_port) match {
         .ok(_) => { return 7 },
         .err(_) => {}
     }
@@ -605,18 +605,18 @@ fn run_failure_paths() -> i32!io.Error {
 
     var i: i32 = 0
     while i < 5 {
-        match net.TcpStream.connect(lo, closed_port) {
+        net.TcpStream.connect(lo, closed_port) match {
             .ok(_) => { return 31 },
             .err(_) => {}
         }
         i += 1
     }
 
-    match net.TcpListener.bind(lo, -1) {
+    net.TcpListener.bind(lo, -1) match {
         .ok(_) => { return 32 },
         .err(_) => {}
     }
-    match net.TcpStream.connect(lo, 70000) {
+    net.TcpStream.connect(lo, 70000) match {
         .ok(_) => { return 33 },
         .err(_) => {}
     }

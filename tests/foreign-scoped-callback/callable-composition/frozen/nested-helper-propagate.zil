@@ -12,12 +12,12 @@ fn prepare()->Event!Fault{
     bytes.push(86u8)
     return Event{mark:mark,bytes:bytes}
 }
-fn run<F:FnMut(i32)->i32>(f:F~)->i32!Fault{
+fn run<F:Fn~(i32)->i32>(f:F~)->i32!Fault{
     let event=prepare()!
     let body=move ()->i32=>consume(event)
     unsafe{let result=c_with_callback(reg,close,f,body);if !result.0{return no_memory()};return result.1}
 }
-fn outer<F:FnMut(i32)->i32>(f:F~)->i32!Fault{
+fn outer<F:Fn~(i32)->i32>(f:F~)->i32!Fault{
     let value=run(f)!
     return value
 }

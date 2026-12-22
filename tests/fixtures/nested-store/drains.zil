@@ -17,16 +17,16 @@ fn main() -> i32 {
     var total: i32 = 0
     if true {
         let current = outer.at_mut(0)
-        match current.next() {
+        current.next() match {
             Option.Some(item) => { total += item.value }
             Option.None() => { return 3 }
         }
     }
     if !outer.reserve(4) { return 4 }
-    match outer.pop() {
+    outer.pop() match {
         Option.Some(current) => {
             var moved = current
-            match moved.next() {
+            moved.next() match {
                 Option.Some(item) => { total += item.value }
                 Option.None() => { return 5 }
             }

@@ -12,10 +12,10 @@ fn root(base:i32)->Root{
         child:Leaf{first:Marker{code:base+1},second:Marker{code:base+2},n:base},
         tail:Marker{code:base+3},tag:base},tag:base}
 }
-fn make(input:Root)->impl Fn()->i32{
+fn make(input:Root)->#Fn^()->i32{
     return move()=>input.tag
 }
-fn pack<F:Fn()->i32>(callback:F)->State<F>{
+fn pack<F:Fn^()->i32>(callback:F)->State<F>{
     return State::<F>{bytes:Vec.new(),callback:callback}
 }
 fn seed<T>(first:T,second:T)->Vec<T>{

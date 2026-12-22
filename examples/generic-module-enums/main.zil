@@ -8,7 +8,7 @@ pub fn result() -> i64 {
     let unused: model.LegacyOption<i64> = model.empty()
     let opaque = #(model.secret(0))
     let extra = model.unwrap(unused, opaque.visible) + model.read(opaque)
-    match score {
+    score match {
         model.Score.Ok(n) => { return n + extra }
         model.Score.Err(_) => { return 0 }
     }

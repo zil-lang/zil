@@ -319,7 +319,7 @@ fn sync_only_mutex_guard_unlocked_before_yield_now_accepted_native() {
     let dir = temp_dir("mutex_ok");
     let src = r#"
 fn main() -> i32 {
-    match mutex_create(10) {
+    mutex_create(10) match {
         .ok(m) => {
             var g = mutex_lock(m^)
             let v = mutex_value(g~).*
@@ -481,7 +481,7 @@ fn main() -> i32 {
 fn sync_only_mutex_guard_held_across_yield_now_rejected() {
     let direct = r#"
 fn main() -> i32 {
-    match mutex_create(10) {
+    mutex_create(10) match {
         .ok(m) => {
             var g = mutex_lock(m^)
             yield_now()
@@ -501,7 +501,7 @@ fn helper() {
 }
 
 fn main() -> i32 {
-    match mutex_create(10) {
+    mutex_create(10) match {
         .ok(m) => {
             var g = mutex_lock(m^)
             helper()

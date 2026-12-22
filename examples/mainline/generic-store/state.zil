@@ -3,11 +3,11 @@ import collection
 
 pub struct State<F> { items: Vec<model.Item>; callback: F }
 
-pub fn make<F: FnMut() -> i32>(callback: F) -> State<F> {
+pub fn make<F: Fn~() -> i32>(callback: F) -> State<F> {
     return State::<F> { items: collection.empty(), callback: callback }
 }
 
-pub fn run<F: FnMut() -> i32>(state: State<F>, count: i64) -> i32!void {
+pub fn run<F: Fn~() -> i32>(state: State<F>, count: i64) -> i32!void {
     var current = state
     if !collection.reserve(current.items, count) { return () }
     var index: i64 = 0

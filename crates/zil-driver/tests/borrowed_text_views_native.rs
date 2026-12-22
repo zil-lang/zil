@@ -125,10 +125,10 @@ fn case_str_views_and_slicing() -> i32!string.Error {
 
     // Reject invalid UTF-8 in str_from_utf8.
     let bad = [255u8, 128u8]
-    match string.str_from_utf8(bad[..]^) {
+    string.str_from_utf8(bad[..]^) match {
         .ok(_) => { return 2 },
         .err(e) => {
-            match e {
+            e match {
                 string.Error.InvalidUtf8() => {},
                 _ => { return 3 },
             }
@@ -155,9 +155,9 @@ fn case_str_views_and_slicing() -> i32!string.Error {
     if string.str_find_byte(trimmed, emoji) != 13 { return 13 }
     if string.str_find(trimmed, emoji) != 9 { return 14 }
 
-    match string.str_strip_prefix(trimmed, pfx) {
+    string.str_strip_prefix(trimmed, pfx) match {
         Option.Some(rest) => {
-            match string.str_strip_suffix(rest, sfx) {
+            string.str_strip_suffix(rest, sfx) match {
                 Option.Some(core) => {
                     let expect_core = string.str_from_utf8("世界🙂")!
                     if !string.str_eq(core, expect_core) { return 15 }
@@ -165,10 +165,10 @@ fn case_str_views_and_slicing() -> i32!string.Error {
                     let cjk = string.str_slice_bytes(core, 0, 6)!
                     if !string.str_eq(cjk, world) { return 16 }
                     // Invalid mid-scalar byte slice (byte 1 inside 3-byte '世') MUST return Error.Range.
-                    match string.str_slice_bytes(core, 1, 6) {
+                    string.str_slice_bytes(core, 1, 6) match {
                         .ok(_) => { return 17 },
                         .err(e) => {
-                            match e {
+                            e match {
                                 string.Error.Range() => {},
                                 _ => { return 18 },
                             }
@@ -191,7 +191,7 @@ fn case_str_views_and_slicing() -> i32!string.Error {
     // str_split_once
     let kv = string.str_from_utf8("host=example.org=extra")!
     let eq = string.str_from_utf8("=")!
-    match string.str_split_once(kv, eq) {
+    string.str_split_once(kv, eq) match {
         Option.Some((k, val)) => {
             if !string.str_eq(k, string.str_from_utf8("host")!) { return 23 }
             if !string.str_eq(val, string.str_from_utf8("example.org=extra")!) { return 24 }
@@ -210,7 +210,7 @@ fn case_lazy_lines_split_and_scalars() -> i32!string.Error {
         let t = string.str_trim(line)
         if !string.str_is_empty(t) {
             non_empty_lines += 1
-            match string.str_split_once(t, eq) {
+            string.str_split_once(t, eq) match {
                 Option.Some((k, _)) => { total_key_bytes += string.str_byte_len(k) },
                 Option.None() => { return 30 },
             }
@@ -254,10 +254,10 @@ fn case_lazy_lines_split_and_scalars() -> i32!string.Error {
 
     // Invalid separator rejected by str_split_bytes.
     let bad_sep = [128u8]
-    match string.str_split_bytes(ae, bad_sep[..]^) {
+    string.str_split_bytes(ae, bad_sep[..]^) match {
         .ok(_) => { return 35 },
         .err(e) => {
-            match e {
+            e match {
                 string.Error.InvalidUtf8() => {},
                 _ => { return 36 },
             }
@@ -270,22 +270,22 @@ fn case_string_map_borrowed_views() -> i32!string.Error {
     var map = string_map.new()
     let k1 = string.from_utf8("alpha", 32)!
     let k2 = string.from_utf8("beta", 32)!
-    match string_map.insert(map~, k1, 100i64) { .ok(_) => {}, .err(_) => { return 40 } }
-    match string_map.insert(map~, k2, 200i64) { .ok(_) => {}, .err(_) => { return 41 } }
+    string_map.insert(map~, k1, 100i64) match { .ok(_) => {}, .err(_) => { return 40 } }
+    string_map.insert(map~, k2, 200i64) match { .ok(_) => {}, .err(_) => { return 41 } }
 
     let q = string.str_from_utf8("  beta  ")!
     let qt = string.str_trim(q)
-    match string_map.get_str(map^, qt) {
+    string_map.get_str(map^, qt) match {
         Option.Some(v) => { if v != 200 { return 42 } },
         Option.None() => { return 43 },
     }
-    match string_map.key_at(map^, 0) {
+    string_map.key_at(map^, 0) match {
         Option.Some(kv) => {
             if !string.str_eq(kv, string.str_from_utf8("alpha")!) { return 44 }
         },
         Option.None() => { return 45 },
     }
-    match string_map.key_at(map^, 9) {
+    string_map.key_at(map^, 9) match {
         Option.None() => {},
         Option.Some(_) => { return 46 },
     }
@@ -341,7 +341,7 @@ fn run() -> i32!string.Error {
 }
 
 fn main() -> i32 {
-    match run() {
+    run() match {
         .ok(code) => { return code },
         .err(_) => { return 99 },
     }
@@ -369,7 +369,7 @@ pub fn count_kv_payload_bytes(raw: [u8]^) -> i64!string.Error {
     for line in string.str_lines(doc) {
         let t = string.str_trim(line)
         if string.str_is_empty(t) || string.str_starts_with(t, hash) { continue }
-        match string.str_split_once(t, eq) {
+        string.str_split_once(t, eq) match {
             Option.Some((k, v)) => {
                 total += string.str_byte_len(string.str_trim(k))
                 total += string.str_scalar_len(string.str_trim(v))
@@ -381,7 +381,7 @@ pub fn count_kv_payload_bytes(raw: [u8]^) -> i64!string.Error {
 }
 
 fn main() -> i32 {
-    match count_kv_payload_bytes("# comment\n  a = 12 \r\n b = 世 \n") {
+    count_kv_payload_bytes("# comment\n  a = 12 \r\n b = 世 \n") match {
         .ok(n) => {
             // "a"(1) + "12"(2) + "b"(1) + "世"(1) = 5
             if n == 5 { return 0 }
@@ -536,7 +536,7 @@ fn main() -> i32 {
     let view = string_map.key_at(m^, 0)
     let k2 = string.empty()
     let _ = string_map.insert(m~, k2, 2i64)
-    match view {
+    view match {
         Option.Some(v) => { if string.str_byte_len(v) == 0 { return 0 } },
         Option.None() => {},
     }

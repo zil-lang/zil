@@ -7,7 +7,7 @@ fn make()->Vec<u64> {
     return values
 }
 
-fn reader()->impl FnOnce()->u64 {
+fn reader()->#Fn()->u64 {
     let packet=(make(),Marker{n:3u64},[5u64,7u64])
     return move()=>{
         let (values,marker,bytes)=packet

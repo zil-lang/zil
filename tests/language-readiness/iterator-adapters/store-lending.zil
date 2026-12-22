@@ -23,5 +23,5 @@ fn main()->i32 {
     let map=Map::<Item,Item>{entries:entries}
     let wrapper=Wrapper::<Item,Item>{map:map}
     let key=Item{mark:Mark{code:81},value:7}
-    match forwarded(wrapper^,key^){Option.Some(value)=>{return value.value-42},Option.None()=>{return 2}}
+    forwarded(wrapper^,key^) match {Option.Some(value)=>{return value.value-42},Option.None()=>{return 2}}
 }

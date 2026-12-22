@@ -10,11 +10,11 @@ pub struct State<T,F> {
     pub tag: T
 }
 
-pub fn pack<T: Copy, F: FnMut(i32) -> i32>(a: F, b: F, tag: T) -> State<T,F> {
+pub fn pack<T: Copy, F: Fn~(i32) -> i32>(a: F, b: F, tag: T) -> State<T,F> {
     return State::<T,F> { marker: Mark { code: 83 }, a: a, b: b, tag: tag }
 }
 
-pub fn replace<T: Copy, F: FnMut(i32) -> i32>(
+pub fn replace<T: Copy, F: Fn~(i32) -> i32>(
     state: State<T,F>, replacement: F, cancel: bool
 ) -> State<T,F> {
     var next = state
@@ -25,14 +25,14 @@ pub fn replace<T: Copy, F: FnMut(i32) -> i32>(
     return next
 }
 
-pub fn replace_first<T: Copy, F: FnMut(i32) -> i32>(
+pub fn replace_first<T: Copy, F: Fn~(i32) -> i32>(
     replacement: F, stamp: i64, state: State<T,F>, cancel: bool
 ) -> State<T,F> {
     if stamp != i64(42) { return state }
     return replace(state, replacement, cancel)
 }
 
-pub fn consume_replace<T: Copy, F: FnOnce(i32) -> i32>(
+pub fn consume_replace<T: Copy, F: Fn(i32) -> i32>(
     state: State<T,F>, replacement: F
 ) -> State<T,F> {
     var next = state
@@ -45,7 +45,7 @@ pub fn consume_replace<T: Copy, F: FnOnce(i32) -> i32>(
     return next
 }
 
-pub fn invoke<F: FnMut(i32) -> i32>(callback: F~, expected: i32) -> i32 {
+pub fn invoke<F: Fn~(i32) -> i32>(callback: F~, expected: i32) -> i32 {
     let result = callback(0)
     if result < 0 { return 1 }
     if result != expected { return 8 }

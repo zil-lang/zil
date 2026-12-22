@@ -97,27 +97,23 @@ fn short_closures_do_not_consume_group_tuple_or_pipeline_boundaries() {
 }
 
 #[test]
-fn callable_bound_source_parameters_become_internal_args_tuple() {
+fn callable_bound_source_parameters_parse_into_callable_modes() {
     let module = parsed(
-        "fn apply<F: Fn(i32) -> i64, G: FnMut() -> void, H: FnOnce((i32, i64)) -> bool>(f: F, g: G, h: H) {}\nfn make() -> impl Fn(i32, i64) -> bool => move (a, b) => a < b\ntype Dynamic = dyn FnMut(i32) -> bool",
+        "fn apply<F: Fn^(i32) -> i64, G: Fn~() -> void, H: Fn((i32, i64)) -> bool>(f: F, g: G, h: H) {}\nfn make() -> #Fn^(i32, i64) -> bool => move (a, b) => a < b\ntype Dynamic = dyn Fn~(i32) -> bool",
     );
     let apply = function(&module, 0);
-    for (index, name, arity) in [(0, "Fn", 1), (1, "FnMut", 0), (2, "FnOnce", 1)] {
+    for (index, expected_mode, arity) in [
+        (0, CallableMode::Shared, 1),
+        (1, CallableMode::Exclusive, 0),
+        (2, CallableMode::Once, 1),
+    ] {
         let GenericParamKind::Type(bounds) = &apply.generics[index].kind else {
             panic!("bounds")
         };
-        let TypeKind::Named { path, args } = &bounds[0].kind else {
-            panic!("nominal callable")
+        let TypeKind::Callable { mode, params, .. } = &bounds[0].kind else {
+            panic!("callable bound")
         };
-        assert_eq!(path, &[name]);
-        assert_eq!(args.len(), 2);
-        let GenericArg::Type(TypeRef {
-            kind: TypeKind::Tuple(params),
-            ..
-        }) = &args[0]
-        else {
-            panic!("Args tuple")
-        };
+        assert_eq!(*mode, expected_mode);
         assert_eq!(params.len(), arity);
         if index == 2 {
             assert!(matches!(params[0].kind, TypeKind::Tuple(_)));
@@ -125,7 +121,7 @@ fn callable_bound_source_parameters_become_internal_args_tuple() {
     }
     assert!(matches!(
         function(&module, 1).return_type.as_ref().unwrap().kind,
-        TypeKind::Impl(_)
+        TypeKind::AnonymousBound(_)
     ));
     let TypeKind::Dyn {
         path,
@@ -135,17 +131,16 @@ fn callable_bound_source_parameters_become_internal_args_tuple() {
     else {
         panic!("dyn callable")
     };
-    assert_eq!(path, &["FnMut"]);
+    assert_eq!(path, &["Fn~"]);
     assert!(bindings.is_empty());
     assert_eq!(args.len(), 2);
 }
 
 #[test]
-fn legacy_callable_tuple_spelling_has_a_specific_migration_error() {
+fn legacy_callable_spellings_have_specific_migration_errors() {
     for text in [
         "fn f<F: Fn<(i32,), i32>>(f: F) {}",
-        "fn make() -> impl FnOnce<(), i64> {}",
-        "type Old = dyn FnMut<(), void>",
+        "fn make() -> #Fn^<(), i64> {}",
     ] {
         let result = zil_syntax::parse(&source(text));
         assert!(
@@ -153,6 +148,21 @@ fn legacy_callable_tuple_spelling_has_a_specific_migration_error() {
                 .diagnostics
                 .iter()
                 .any(|d| d.code == "E-PARSE-CALLABLE-SYNTAX"),
+            "{text}: {:?}",
+            result.diagnostics
+        );
+    }
+    for text in [
+        "fn f<F: FnMut(i32) -> i32>(f: F) {}",
+        "fn f<F: FnOnce() -> i64>(f: F) {}",
+        "type Old = dyn FnMut(i32) -> void",
+    ] {
+        let result = zil_syntax::parse(&source(text));
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "E-PARSE-LEGACY-CALLABLE"),
             "{text}: {:?}",
             result.diagnostics
         );

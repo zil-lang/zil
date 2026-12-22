@@ -55,7 +55,7 @@ pub fn row_field_clone(row: CsvRow^, index: i64, byte_limit: i64) -> string.Stri
         return CsvError.MissingColumn
     }
     let cell = row.fields.at(index)
-    match string.clone(cell, byte_limit) {
+    string.clone(cell, byte_limit) match {
         .ok(copy) => { return copy },
         .err(_) => { return CsvError.Capacity }
     }
@@ -70,7 +70,7 @@ pub fn header_clone(table: CsvTable^, index: i64, byte_limit: i64) -> string.Str
         return CsvError.MissingColumn
     }
     let hdr = table.headers.at(index)
-    match string.clone(hdr, byte_limit) {
+    string.clone(hdr, byte_limit) match {
         .ok(copy) => { return copy },
         .err(_) => { return CsvError.Capacity }
     }
@@ -109,7 +109,7 @@ pub fn push_byte(buf: Vec<u8>~, byte: u8) -> void!CsvError {
             return CsvError.Allocation
         }
     }
-    match buf.try_push(byte) {
+    buf.try_push(byte) match {
         .ok(()) => { return () },
         .err(_) => { return CsvError.Allocation }
     }
@@ -129,7 +129,7 @@ pub fn push_string(items: Vec<string.String>~, value: string.String) -> void!Csv
             return CsvError.Allocation
         }
     }
-    match items.try_push(value) {
+    items.try_push(value) match {
         .ok(()) => { return () },
         .err(_) => { return CsvError.Allocation }
     }
@@ -149,14 +149,14 @@ pub fn push_row(items: Vec<CsvRow>~, row: CsvRow) -> void!CsvError {
             return CsvError.Allocation
         }
     }
-    match items.try_push(row) {
+    items.try_push(row) match {
         .ok(()) => { return () },
         .err(_) => { return CsvError.Allocation }
     }
 }
 
 fn decode_cell(raw: [u8]^, byte_limit: i64) -> string.String!CsvError {
-    match string.from_utf8(raw, byte_limit) {
+    string.from_utf8(raw, byte_limit) match {
         .ok(s) => { return s },
         .err(_) => { return CsvError.InvalidUtf8 }
     }

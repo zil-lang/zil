@@ -10,7 +10,7 @@ fn result()->u64 {
     let stamp=carrier.stamp
     let outcome=carrier.outcome
     if stamp!=7 { return 1u64 }
-    match outcome {
+    outcome match {
         .ok(_)=>{return 2u64},
         .err(values)=>{return values.at(0).*}
     }

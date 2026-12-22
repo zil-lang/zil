@@ -9,7 +9,7 @@ fn relay<@a>(value:Choice<@a>!Problem)->Choice<@a>!Problem{return value}
 fn empty_error<@a>(pointer:i32^a)->Choice<@a>!Problem{return Problem.Missing()}
 fn read<@a>(pointer:i32^a,tag:i32)->i32!Problem{
  let local=relay(make(pointer,tag))!
- match local{
+ local match {
   Choice.Empty()=>{return 3},
   Choice.Value(value)=>{return value.*}
  }

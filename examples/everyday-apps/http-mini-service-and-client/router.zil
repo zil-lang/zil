@@ -13,7 +13,7 @@ fn push_byte_err(buf: Vec<u8>~, b: u8) -> void!protocol.ProtocolError {
         if cur >= 16 { next = cur * 2 }
         if !buf.reserve(next) { return protocol.ProtocolError.Allocation }
     }
-    match buf.try_push(b) {
+    buf.try_push(b) match {
         .ok(()) => { return () },
         .err(_) => { return protocol.ProtocolError.Allocation }
     }
@@ -48,7 +48,7 @@ pub struct EchoHandler {
 
 impl Handler for EchoHandler {
     fn handle(self: Self^, req: protocol.HttpRequest^) -> protocol.HttpResponse!protocol.ProtocolError {
-        match protocol.query_param(protocol.request_query(req), "msg")! {
+        protocol.query_param(protocol.request_query(req), "msg")! match {
             Option.None() => {
                 return protocol.make_response(400, "Bad Request", "missing msg")
             },
@@ -119,25 +119,25 @@ fn make_echo_prefix() -> Vec<u8>!protocol.ProtocolError {
 
 fn select_handler(method: [u8]^, path: [u8]^) -> Box<dyn Handler>!protocol.ProtocolError {
     if protocol.bytes_eq(method, "GET") && protocol.bytes_eq(path, "/health") {
-        match box_new::<dyn Handler>(HealthHandler { version: 1 }) {
+        box_new::<dyn Handler>(HealthHandler { version: 1 }) match {
             .ok(h) => { return h },
             .err(_) => { return protocol.ProtocolError.Allocation }
         }
     }
     if protocol.bytes_eq(method, "GET") && protocol.bytes_eq(path, "/echo") {
         let prefix = make_echo_prefix()!
-        match box_new::<dyn Handler>(EchoHandler { prefix: prefix }) {
+        box_new::<dyn Handler>(EchoHandler { prefix: prefix }) match {
             .ok(h) => { return h },
             .err(_) => { return protocol.ProtocolError.Allocation }
         }
     }
     if protocol.bytes_eq(method, "POST") && protocol.bytes_eq(path, "/upper") {
-        match box_new::<dyn Handler>(UpperHandler {}) {
+        box_new::<dyn Handler>(UpperHandler {}) match {
             .ok(h) => { return h },
             .err(_) => { return protocol.ProtocolError.Allocation }
         }
     }
-    match box_new::<dyn Handler>(NotFoundHandler {}) {
+    box_new::<dyn Handler>(NotFoundHandler {}) match {
         .ok(h) => { return h },
         .err(_) => { return protocol.ProtocolError.Allocation }
     }

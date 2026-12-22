@@ -340,11 +340,12 @@ fn type_ref_mentions_ct_type(ty: &ast::TypeRef) -> bool {
         | ast::TypeKind::Array { element: inner, .. }
         | ast::TypeKind::Optional { ty: inner }
         | ast::TypeKind::ForScope { ty: inner, .. } => type_ref_mentions_ct_type(inner),
-        ast::TypeKind::Tuple(ts) | ast::TypeKind::Union(ts) | ast::TypeKind::Impl(ts) => {
+        ast::TypeKind::Tuple(ts) | ast::TypeKind::Union(ts) | ast::TypeKind::AnonymousBound(ts) => {
             ts.iter().any(type_ref_mentions_ct_type)
         }
         ast::TypeKind::Function { params, result, .. }
-        | ast::TypeKind::ForeignFunction { params, result, .. } => {
+        | ast::TypeKind::ForeignFunction { params, result, .. }
+        | ast::TypeKind::Callable { params, result, .. } => {
             params.iter().any(type_ref_mentions_ct_type) || type_ref_mentions_ct_type(result)
         }
         ast::TypeKind::ErrorUnion { ok, err } => {
@@ -362,6 +363,47 @@ fn fn_is_ct_type_ast(f: &ast::Function) -> bool {
         .as_ref()
         .is_some_and(type_ref_mentions_ct_type)
         || f.params.iter().any(|p| type_ref_mentions_ct_type(&p.ty))
+}
+
+fn type_ref_has_anon_bound(ty: &ast::TypeRef) -> bool {
+    match &ty.kind {
+        ast::TypeKind::AnonymousBound(_) => true,
+        ast::TypeKind::Named { args, .. } | ast::TypeKind::Dyn { args, .. } => {
+            args.iter().any(|a| match a {
+                ast::GenericArg::Type(t) => type_ref_has_anon_bound(t),
+                ast::GenericArg::Scope(_)
+                | ast::GenericArg::Const(_)
+                | ast::GenericArg::AssociatedBinding(_) => false,
+            })
+        }
+        ast::TypeKind::Ref { ty: inner, .. }
+        | ast::TypeKind::ScopePtr { ty: inner, .. }
+        | ast::TypeKind::RawPtr { ty: inner, .. }
+        | ast::TypeKind::Group(inner)
+        | ast::TypeKind::Relaxed(inner)
+        | ast::TypeKind::Array { element: inner, .. }
+        | ast::TypeKind::Optional { ty: inner }
+        | ast::TypeKind::ForScope { ty: inner, .. } => type_ref_has_anon_bound(inner),
+        ast::TypeKind::Tuple(ts) | ast::TypeKind::Union(ts) => {
+            ts.iter().any(type_ref_has_anon_bound)
+        }
+        ast::TypeKind::Function { params, result, .. }
+        | ast::TypeKind::ForeignFunction { params, result, .. }
+        | ast::TypeKind::Callable { params, result, .. } => {
+            params.iter().any(type_ref_has_anon_bound) || type_ref_has_anon_bound(result)
+        }
+        ast::TypeKind::ErrorUnion { ok, err } => {
+            type_ref_has_anon_bound(ok) || type_ref_has_anon_bound(err)
+        }
+        ast::TypeKind::MetaEval(_) | ast::TypeKind::MetaSplice(_) | ast::TypeKind::MetaBlock(_) => {
+            false
+        }
+    }
+}
+
+fn fn_has_anon_bound(f: &ast::Function) -> bool {
+    f.return_type.as_ref().is_some_and(type_ref_has_anon_bound)
+        || f.params.iter().any(|p| type_ref_has_anon_bound(&p.ty))
 }
 
 fn hash_attrs(h: &mut FingerprintBuilder, attrs: &[ast::Attribute], src: &str) {
@@ -579,12 +621,30 @@ fn hash_type_ref(h: &mut FingerprintBuilder, ty: &ast::TypeRef, src: &str) {
             hash_str(h, scope);
             hash_type_ref(h, inner, src);
         }
-        ast::TypeKind::Impl(ts) => {
-            h.update(b"TI");
+        ast::TypeKind::AnonymousBound(ts) => {
+            h.update(b"TAB");
             h.update(&(ts.len() as u64).to_le_bytes());
             for t in ts {
                 hash_type_ref(h, t, src);
             }
+        }
+        ast::TypeKind::Callable {
+            mode,
+            params,
+            result,
+        } => {
+            h.update(b"TC");
+            let tag = match mode {
+                ast::CallableMode::Shared => b'S',
+                ast::CallableMode::Exclusive => b'E',
+                ast::CallableMode::Once => b'O',
+            };
+            h.update(&[tag]);
+            h.update(&(params.len() as u64).to_le_bytes());
+            for p in params {
+                hash_type_ref(h, p, src);
+            }
+            hash_type_ref(h, result, src);
         }
         ast::TypeKind::MetaEval(e) => {
             h.update(b"TME");
@@ -706,7 +766,8 @@ fn type_ref_can_have_polymorphic_suspend(ty: &ast::TypeRef, generic_type_params:
             .iter()
             .any(|t| type_ref_can_have_polymorphic_suspend(t, generic_type_params)),
         ast::TypeKind::Dyn { .. }
-        | ast::TypeKind::Impl(_)
+        | ast::TypeKind::AnonymousBound(_)
+        | ast::TypeKind::Callable { .. }
         | ast::TypeKind::Function { .. }
         | ast::TypeKind::ForScope { .. }
         | ast::TypeKind::MetaEval(_)
@@ -844,8 +905,10 @@ fn hash_aggregate(
     h.update(&(agg.methods.len() as u64).to_le_bytes());
     for m in &agg.methods {
         if let ast::ItemKind::Function(f) = &m.kind {
-            let inc_body =
-                !agg.generics.is_empty() || !f.generics.is_empty() || fn_is_ct_type_ast(f);
+            let inc_body = !agg.generics.is_empty()
+                || !f.generics.is_empty()
+                || fn_is_ct_type_ast(f)
+                || fn_has_anon_bound(f);
             hash_fn_signature(h, f, m.public, &m.attributes, src, inc_body, &encl, susp);
         }
     }
@@ -985,8 +1048,10 @@ fn hash_impl(
     for m in &imp.members {
         match &m.kind {
             ast::ItemKind::Function(f) => {
-                let inc_body =
-                    !imp.generics.is_empty() || !f.generics.is_empty() || fn_is_ct_type_ast(f);
+                let inc_body = !imp.generics.is_empty()
+                    || !f.generics.is_empty()
+                    || fn_is_ct_type_ast(f)
+                    || fn_has_anon_bound(f);
                 hash_fn_signature(h, f, m.public, &m.attributes, src, inc_body, &encl, susp);
             }
             ast::ItemKind::TypeAlias(ta) => {
@@ -1059,7 +1124,8 @@ fn module_export_signature_fp_with_suspend(
                     // exported callers via `susp`.
                     continue;
                 }
-                let inc_body = !f.generics.is_empty() || fn_is_ct_type_ast(f);
+                let inc_body =
+                    !f.generics.is_empty() || fn_is_ct_type_ast(f) || fn_has_anon_bound(f);
                 hash_fn_signature(
                     &mut h,
                     f,
@@ -1289,16 +1355,6 @@ fn stmt_has_comptime(stmt: &ast::Stmt) -> bool {
         ast::StmtKind::For { iterable, body, .. } => {
             expr_has_comptime(iterable) || block_has_comptime(body)
         }
-        ast::StmtKind::Match { value, arms } => {
-            expr_has_comptime(value)
-                || arms.iter().any(|a| {
-                    a.guard.as_ref().is_some_and(expr_has_comptime)
-                        || match &a.body {
-                            ast::ArrowBody::Expression(ex) => expr_has_comptime(ex),
-                            ast::ArrowBody::Block(b) => block_has_comptime(b),
-                        }
-                })
-        }
         ast::StmtKind::Assign { target, value, .. }
         | ast::StmtKind::XorAssign { target, value }
         | ast::StmtKind::CoalesceAssign { target, value } => {
@@ -1313,6 +1369,16 @@ fn cond_has_comptime(c: &ast::Condition) -> bool {
     match c {
         ast::Condition::Expression(e) => expr_has_comptime(e),
         ast::Condition::Let { value, .. } => expr_has_comptime(value),
+    }
+}
+
+fn arrow_body_has_comptime(body: &ast::ArrowBody) -> bool {
+    match body {
+        ast::ArrowBody::Expression(ex) => expr_has_comptime(ex),
+        ast::ArrowBody::Block(b) => block_has_comptime(b),
+        ast::ArrowBody::ValueBlock { block, tail, .. } => {
+            block_has_comptime(block) || expr_has_comptime(tail)
+        }
     }
 }
 
@@ -1406,10 +1472,7 @@ fn expr_has_comptime(e: &ast::Expr) -> bool {
                     .iter()
                     .any(|f| f.value.as_ref().is_some_and(expr_has_comptime))
         }
-        ast::ExprKind::Closure { body, .. } => match body {
-            ast::ArrowBody::Expression(ex) => expr_has_comptime(ex),
-            ast::ArrowBody::Block(b) => block_has_comptime(b),
-        },
+        ast::ExprKind::Closure { body, .. } => arrow_body_has_comptime(body),
         ast::ExprKind::If {
             condition,
             then_value,
@@ -1419,6 +1482,13 @@ fn expr_has_comptime(e: &ast::Expr) -> bool {
                 || expr_has_comptime(then_value)
                 || expr_has_comptime(else_value)
         }
+        ast::ExprKind::Match { value, arms } => {
+            expr_has_comptime(value)
+                || arms.iter().any(|a| {
+                    a.guard.as_ref().is_some_and(expr_has_comptime)
+                        || arrow_body_has_comptime(&a.body)
+                })
+        }
         ast::ExprKind::Merge { body: block, .. }
         | ast::ExprKind::SyncBlock { block }
         | ast::ExprKind::Block { block, .. } => block_has_comptime(block),
@@ -1426,13 +1496,9 @@ fn expr_has_comptime(e: &ast::Expr) -> bool {
             ast::GoBody::Expr(ex) => expr_has_comptime(ex),
             ast::GoBody::Block(b) => block_has_comptime(b),
         },
-        ast::ExprKind::Select { arms } => arms.iter().any(|arm| {
-            expr_has_comptime(&arm.candidate)
-                || match &arm.handler {
-                    ast::ArrowBody::Expression(ex) => expr_has_comptime(ex),
-                    ast::ArrowBody::Block(b) => block_has_comptime(b),
-                }
-        }),
+        ast::ExprKind::Select { arms } => arms
+            .iter()
+            .any(|arm| expr_has_comptime(&arm.candidate) || arrow_body_has_comptime(&arm.handler)),
     }
 }
 
@@ -2323,32 +2389,32 @@ mod tests {
     fn private_helper_changing_generic_suspend_conditions_changes_export_and_dep_fp() {
         // 1. Generic CallableParam forwarding through a private helper (`app -> mid -> lib`):
         let lib_v1 = r#"
-fn priv_helper<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+fn priv_helper<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
     return x
 }
-pub fn run<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+pub fn run<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
     return priv_helper(cb, x)
 }
 "#;
         let lib_v1_pure = r#"
-fn priv_helper<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+fn priv_helper<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
     return x + 1
 }
-pub fn run<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+pub fn run<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
     return priv_helper(cb, x)
 }
 "#;
         let lib_v2_invokes_cb = r#"
-fn priv_helper<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+fn priv_helper<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
     return cb(x)
 }
-pub fn run<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+pub fn run<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
     return priv_helper(cb, x)
 }
 "#;
         let mid_src = r#"
 import lib
-pub fn wrap<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+pub fn wrap<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
     return lib.run(cb, x)
 }
 "#;

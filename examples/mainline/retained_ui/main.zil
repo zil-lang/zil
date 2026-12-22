@@ -5,8 +5,8 @@ import helpers
 
 struct Guard { code: i32; value: i32 }
 impl Drop for Guard { fn drop(self~) { io.emit(self.code) } }
-fn retain(guard: Guard) -> impl Fn() -> i32 { return move () => guard.value }
-fn accept<F: FnOnce() -> i32>(f: F, guard: Guard, code: i32) -> i32 {
+fn retain(guard: Guard) -> #Fn^() -> i32 { return move () => guard.value }
+fn accept<F: Fn() -> i32>(f: F, guard: Guard, code: i32) -> i32 {
     io.emit(72)
     return f() + guard.value + code
 }

@@ -189,43 +189,43 @@ fn main() -> i32!io.Error {{
     let read_back = fs.read_to_bytes(path)!
     if !bytes_eq(read_back.as_slice(), payload) {{ return 4 }}
 
-    match fs.remove_file(path) {{
+    fs.remove_file(path) match {{
         .ok(_) => {{}},
         .err(_) => {{ return 5 }}
     }}
     if fs.exists(path) {{ return 6 }}
 
-    match fs.remove_file(missing) {{
+    fs.remove_file(missing) match {{
         .ok(_) => {{ return 7 }},
         .err(e) => {{
-            match e {{
+            e match {{
                 fs.RemoveError.Remove() => {{}},
                 _ => {{ return 8 }}
             }}
         }}
     }}
 
-    match fs.remove_file("bad\0path") {{
+    fs.remove_file("bad\0path") match {{
         .ok(_) => {{ return 9 }},
         .err(e) => {{
-            match e {{
+            e match {{
                 fs.RemoveError.InvalidPath() => {{}},
                 _ => {{ return 10 }}
             }}
         }}
     }}
 
-    match fs.remove_file("") {{
+    fs.remove_file("") match {{
         .ok(_) => {{ return 11 }},
         .err(e) => {{
-            match e {{
+            e match {{
                 fs.RemoveError.InvalidPath() => {{}},
                 _ => {{ return 12 }}
             }}
         }}
     }}
 
-    match fs.read_to_bytes(missing) {{
+    fs.read_to_bytes(missing) match {{
         .ok(_) => {{ return 13 }},
         .err(_) => {{}}
     }}
@@ -263,21 +263,21 @@ fn bytes_eq(a: [u8]^, b: [u8]^) -> bool {
 }
 
 fn main() -> i32!io.Error {
-    match env.get("ZIL_TEST_ENV_KEY") {
+    env.get("ZIL_TEST_ENV_KEY") match {
         Option.None() => { return 1 },
         Option.Some(val) => {
             if !bytes_eq(val.as_slice(), "hello_zil") { return 2 }
         }
     }
-    match env.get("ZIL_TEST_ENV_DEFINITELY_UNSET_99999") {
+    env.get("ZIL_TEST_ENV_DEFINITELY_UNSET_99999") match {
         Option.None() => {},
         Option.Some(_) => { return 3 }
     }
-    match env.get("BAD\0NAME") {
+    env.get("BAD\0NAME") match {
         Option.None() => {},
         Option.Some(_) => { return 4 }
     }
-    match env.get("") {
+    env.get("") match {
         Option.None() => {},
         Option.Some(_) => { return 6 }
     }
@@ -472,10 +472,10 @@ fn write_phase(path: [u8]^) -> i32!io.Error {{
 
     // Non-EINTR error (EIO) must return Error.Write instead of retrying.
     unsafe {{ eintr_arm_write_eio() }}
-    match io.write_chunk(wf^, tail^, 1) {{
+    io.write_chunk(wf^, tail^, 1) match {{
         .ok(_) => {{ return 2 }},
         .err(e) => {{
-            match e {{
+            e match {{
                 io.Error.Write() => {{}},
                 _ => {{ return 3 }}
             }}
@@ -500,10 +500,10 @@ fn read_phase(path: [u8]^) -> i32!io.Error {{
 
     // Non-EINTR error (EIO) must return Error.Read instead of retrying.
     unsafe {{ eintr_arm_read_eio() }}
-    match io.read_chunk(rf^, rbuf~) {{
+    io.read_chunk(rf^, rbuf~) match {{
         .ok(_) => {{ return 7 }},
         .err(e) => {{
-            match e {{
+            e match {{
                 io.Error.Read() => {{}},
                 _ => {{ return 8 }}
             }}
@@ -594,7 +594,7 @@ fn bytes_eq(a: [u8]^, b: [u8]^) -> bool {
 }
 
 fn check_arg(index: i64, expected: [u8]^) -> bool {
-    match env.arg(index) {
+    env.arg(index) match {
         Option.None() => { return false },
         Option.Some(val) => { return bytes_eq(val.as_slice(), expected) }
     }
@@ -605,7 +605,7 @@ fn main() -> i32!io.Error {
     if count < 1 { return 1 }
 
     // argv[0] is always present and non-empty.
-    match env.arg(0) {
+    env.arg(0) match {
         Option.None() => { return 2 },
         Option.Some(prog) => {
             if prog.len() <= 0 { return 3 }
@@ -613,19 +613,19 @@ fn main() -> i32!io.Error {
     }
 
     // Out-of-bounds indices must return Option.None().
-    match env.arg(-1) {
+    env.arg(-1) match {
         Option.None() => {},
         Option.Some(_) => { return 4 }
     }
-    match env.arg(count) {
+    env.arg(count) match {
         Option.None() => {},
         Option.Some(_) => { return 5 }
     }
-    match env.arg(99) {
+    env.arg(99) match {
         Option.None() => {},
         Option.Some(_) => { return 6 }
     }
-    match env.arg(-9223372036854775807) {
+    env.arg(-9223372036854775807) match {
         Option.None() => {},
         Option.Some(_) => { return 7 }
     }
@@ -698,14 +698,14 @@ fn str_eq(s: string.String^, expected: [u8]^) -> bool {
 }
 
 fn is_invalid_utf8(e: string.Error) -> bool {
-    match e {
+    e match {
         string.Error.InvalidUtf8() => { return true },
         _ => { return false }
     }
 }
 
 fn is_capacity(e: string.Error) -> bool {
-    match e {
+    e match {
         string.Error.Capacity() => { return true },
         _ => { return false }
     }
@@ -738,15 +738,15 @@ fn test_predicates() -> i32!string.Error {
     if string.contains(empty_s^, "a")! { return 18 }
 
     // Invalid UTF-8 patterns must be rejected even on empty haystacks.
-    match string.starts_with(empty_s^, bad[..]^) {
+    string.starts_with(empty_s^, bad[..]^) match {
         .ok(_) => { return 19 },
         .err(e) => { if !is_invalid_utf8(e) { return 20 } }
     }
-    match string.ends_with(empty_s^, bad[..]^) {
+    string.ends_with(empty_s^, bad[..]^) match {
         .ok(_) => { return 21 },
         .err(e) => { if !is_invalid_utf8(e) { return 22 } }
     }
-    match string.contains(empty_s^, bad[..]^) {
+    string.contains(empty_s^, bad[..]^) match {
         .ok(_) => { return 23 },
         .err(e) => { if !is_invalid_utf8(e) { return 24 } }
     }
@@ -775,11 +775,11 @@ fn test_trim() -> i32!string.Error {
     let tight = string.from_utf8("  hello  ", 64)!
     let ok_tight = string.trim(tight^, 5)!
     if !str_eq(ok_tight^, "hello") { return 35 }
-    match string.trim(tight^, 4) {
+    string.trim(tight^, 4) match {
         .ok(_) => { return 36 },
         .err(e) => { if !is_capacity(e) { return 37 } }
     }
-    match string.trim_start(tight^, -1) {
+    string.trim_start(tight^, -1) match {
         .ok(_) => { return 38 },
         .err(e) => { if !is_capacity(e) { return 39 } }
     }
@@ -832,12 +832,12 @@ fn test_split() -> i32!string.Error {
     }
 
     let bad = [192u8, 175u8]
-    match string.split(csv^, bad[..]^, 64) {
+    string.split(csv^, bad[..]^, 64) match {
         .ok(_) => { return 60 },
         .err(e) => { if !is_invalid_utf8(e) { return 61 } }
     }
     let two = string.from_utf8("abc,def", 64)!
-    match string.split(two^, ",", 5) {
+    string.split(two^, ",", 5) match {
         .ok(_) => { return 62 },
         .err(e) => { if !is_capacity(e) { return 63 } }
     }
@@ -881,7 +881,7 @@ fn test_lines() -> i32!string.Error {
     if l6.len() != 2 { return 80 }
     if !str_eq(l6.at(0), "a\rb\r") || !str_eq(l6.at(1), "c") { return 81 }
 
-    match string.lines(mixed^, 8) {
+    string.lines(mixed^, 8) match {
         .ok(_) => { return 82 },
         .err(e) => { if !is_capacity(e) { return 83 } }
     }
@@ -914,15 +914,15 @@ fn test_replace_all() -> i32!string.Error {
     if !str_eq(r6^, "-") { return 95 }
 
     let bad = [255u8]
-    match string.replace_all(s^, bad[..]^, "x", 64) {
+    string.replace_all(s^, bad[..]^, "x", 64) match {
         .ok(_) => { return 96 },
         .err(e) => { if !is_invalid_utf8(e) { return 97 } }
     }
-    match string.replace_all(s^, "foo", bad[..]^, 64) {
+    string.replace_all(s^, "foo", bad[..]^, 64) match {
         .ok(_) => { return 98 },
         .err(e) => { if !is_invalid_utf8(e) { return 99 } }
     }
-    match string.replace_all(s^, "foo", "longreplacement", 10) {
+    string.replace_all(s^, "foo", "longreplacement", 10) match {
         .ok(_) => { return 100 },
         .err(e) => { if !is_capacity(e) { return 101 } }
     }

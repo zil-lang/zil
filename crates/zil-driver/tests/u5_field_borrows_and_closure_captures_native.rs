@@ -292,17 +292,17 @@ fn consume_dc(d: DropCounter) -> i32 {
     return d.delta
 }
 
-fn call_fn<F: Fn() -> i32>(f: F^) -> i32 {
+fn call_fn<F: Fn^() -> i32>(f: F^) -> i32 {
     return f() + f()
 }
 
-fn call_fn_mut<F: FnMut() -> i32>(f: F~) -> i32 {
+fn call_fn_mut<F: Fn~() -> i32>(f: F~) -> i32 {
     let a = f()
     let b = f()
     return a + b
 }
 
-fn call_fn_once<F: FnOnce() -> i32>(f: F) -> i32 {
+fn call_fn_once<F: Fn() -> i32>(f: F) -> i32 {
     return f()
 }
 
@@ -839,7 +839,7 @@ impl Drop for Token {
 }
 struct Holder { item: Token }
 
-fn call_twice<F: FnMut() -> i64>(f: F~) -> i64 {
+fn call_twice<F: Fn~() -> i64>(f: F~) -> i64 {
     return f() + f()
 }
 
@@ -869,7 +869,7 @@ impl Drop for Token {
 }
 struct Holder { item: Token }
 
-fn call_twice<F: FnMut(bool) -> i64>(f: F~) -> i64 {
+fn call_twice<F: Fn~(bool) -> i64>(f: F~) -> i64 {
     return f(true) + f(false)
 }
 
@@ -903,7 +903,7 @@ impl Drop for Token {
 }
 struct Holder { item: Token }
 
-fn call_twice<F: FnMut(bool) -> i64>(f: F~) -> i64 {
+fn call_twice<F: Fn~(bool) -> i64>(f: F~) -> i64 {
     return f(true) + f(false)
 }
 
@@ -946,7 +946,7 @@ fn maybe_fail(flag: bool) -> i64!Fail {
     return 5
 }
 
-fn call_twice<F: FnMut(bool) -> i64!Fail>(f: F~) -> i64 {
+fn call_twice<F: Fn~(bool) -> i64!Fail>(f: F~) -> i64 {
     let _ = f(true)
     let _ = f(false)
     return 0
@@ -985,7 +985,7 @@ struct Holder {
     item: Token,
 }
 
-fn run_twice<F: FnMut(bool) -> i64>(f: F~) -> i64 {
+fn run_twice<F: Fn~(bool) -> i64>(f: F~) -> i64 {
     let a = f(true)
     let b = f(false)
     return a + b
@@ -1250,14 +1250,14 @@ enum Slot {
 }
 struct Holder { slot: Slot }
 
-fn call_mut<F: FnMut() -> i64>(f: F~) -> i64 {
+fn call_mut<F: Fn~() -> i64>(f: F~) -> i64 {
     return f() + f()
 }
 
 fn main() -> i32 {
     var h = Holder { slot: Slot.Some(Token { id: 7 }) }
     var f = move () -> i64 => {
-        match h.slot {
+        h.slot match {
             Slot.Some(tok) => { return tok.id }
             Slot.None() => { return 0 }
         }
@@ -1282,14 +1282,14 @@ enum Slot {
 }
 struct Holder { slot: Slot }
 
-fn call_fn<F: Fn() -> i64>(f: F^) -> i64 {
+fn call_fn<F: Fn^() -> i64>(f: F^) -> i64 {
     return f() + f()
 }
 
 fn main() -> i32 {
     var h = Holder { slot: Slot.Some(Token { id: 7 }) }
     let f = move () -> i64 => {
-        match h.slot {
+        h.slot match {
             Slot.Some(tok) => { return tok.id }
             Slot.None() => { return 0 }
         }
@@ -1317,14 +1317,14 @@ enum Slot {
 }
 struct Holder { slot: Slot }
 
-fn call_once<F: FnOnce() -> i64>(f: F) -> i64 {
+fn call_once<F: Fn() -> i64>(f: F) -> i64 {
     return f()
 }
 
 fn main() -> i32 {
     var h = Holder { slot: Slot.Some(Token { id: 7 }) }
     let f = move () -> i64 => {
-        match h.slot {
+        h.slot match {
             Slot.Some(tok) => { return tok.id }
             Slot.None() => { return 0 }
         }
@@ -1465,14 +1465,14 @@ enum Slot {
 }
 struct Holder { slot: Slot }
 
-fn call_mut<F: FnMut(bool) -> i64>(f: F~) -> i64 {
+fn call_mut<F: Fn~(bool) -> i64>(f: F~) -> i64 {
     return f(true) + f(false)
 }
 
 fn main() -> i32 {
     var h = Holder { slot: Slot.Some(Token { id: 7 }) }
     var f = move (refill: bool) -> i64 => {
-        match h.slot {
+        h.slot match {
             Slot.Some(tok) => {
                 let v = tok.id
                 if refill {
@@ -1510,7 +1510,7 @@ struct Holder {
     item: Token,
 }
 
-fn call_twice<F: FnMut(bool) -> i64>(f: F~) -> i64 {
+fn call_twice<F: Fn~(bool) -> i64>(f: F~) -> i64 {
     let a = f(true)
     let b = f(false)
     return a + b
@@ -1519,7 +1519,7 @@ fn call_twice<F: FnMut(bool) -> i64>(f: F~) -> i64 {
 fn main() -> i32 {
     var h = Holder { item: Token { tag: 65, val: 10 } }
     var f = move (first: bool) -> i64 => {
-        match h {
+        h match {
             Holder { item: tok } => {
                 let v = tok.val
                 if first {
@@ -1565,14 +1565,14 @@ struct Holder {
     slot: Slot,
 }
 
-fn call_fn_twice<F: Fn() -> i64>(f: F^) -> i64 {
+fn call_fn_twice<F: Fn^() -> i64>(f: F^) -> i64 {
     return f() + f()
 }
 
 fn main() -> i32 {
     let h = Holder { slot: Slot.Some(Token { tag: 65, val: 21 }) }
     let f = move () -> i64 => {
-        match h.slot {
+        h.slot match {
             Slot.Some(tok^) => { return tok.val }
             Slot.None() => { return 0 }
         }
@@ -1613,7 +1613,7 @@ struct Holder {
     item: Token,
 }
 
-fn run_twice<F: FnMut(i32) -> i64>(f: F~) -> i64 {
+fn run_twice<F: Fn~(i32) -> i64>(f: F~) -> i64 {
     let a = f(66)
     let b = f(67)
     return a + b
@@ -1656,7 +1656,7 @@ impl Drop for Token {
 }
 struct Holder { item: Token }
 
-fn run_twice<F: FnMut() -> i64>(f: F~) -> i64 {
+fn run_twice<F: Fn~() -> i64>(f: F~) -> i64 {
     return f() + f()
 }
 
@@ -1695,7 +1695,7 @@ impl Drop for Token {
 }
 struct Holder { item: Token }
 
-fn run_twice<F: FnMut() -> i64>(f: F~) -> i64 {
+fn run_twice<F: Fn~() -> i64>(f: F~) -> i64 {
     return f() + f()
 }
 
@@ -1726,7 +1726,7 @@ struct PairHolder {
     second: Token,
 }
 
-fn run_twice<F: FnMut() -> i64>(f: F~) -> i64 {
+fn run_twice<F: Fn~() -> i64>(f: F~) -> i64 {
     return f() + f()
 }
 
@@ -1762,7 +1762,7 @@ struct Holder {
     item: Token,
 }
 
-fn run_twice<F: FnMut(i32) -> i64>(f: F~) -> i64 {
+fn run_twice<F: Fn~(i32) -> i64>(f: F~) -> i64 {
     let a = f(66)
     let b = f(67)
     return a + b

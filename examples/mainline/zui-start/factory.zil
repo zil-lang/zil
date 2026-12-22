@@ -1,7 +1,7 @@
 import state
 struct Leaf{marker:state.Mark;bytes:Vec<u8>;sum:i32}
 struct Root{child:Leaf;id:i32}
-pub fn active(id:i32)->impl FnMut(i32)->i32{
+pub fn active(id:i32)->#Fn~(i32)->i32{
     var root=Root{child:Leaf{marker:state.Mark{code:96+id},bytes:Vec.new(),sum:id*10},id:id}
     return (event:i32)=>{
         var child=root.child
@@ -13,7 +13,7 @@ pub fn active(id:i32)->impl FnMut(i32)->i32{
         return answer
     }
 }
-pub fn once(id:i32)->impl FnOnce()->i32{
+pub fn once(id:i32)->#Fn()->i32{
     let marker=state.Mark{code:48+id}
     let bytes=Vec.new()
     return move()=>{

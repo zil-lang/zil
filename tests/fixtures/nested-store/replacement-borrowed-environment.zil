@@ -2,7 +2,7 @@ extern "C" fn putchar(n: i32) -> i32;
 struct Token { code: i32 }
 impl Drop for Token { fn drop(self~) { unsafe { putchar(self.code) } } }
 
-fn make(value: i32^) -> impl Fn() -> i32 { return move () => value.* }
+fn make(value: i32^) -> #Fn^() -> i32 { return move () => value.* }
 struct Packet { owner: Token; n: i32 }
 fn replace(packet: Packet~, next: Token) { packet.owner = next }
 

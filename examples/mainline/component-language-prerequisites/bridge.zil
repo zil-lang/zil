@@ -14,6 +14,6 @@ pub fn dropped(code:i32) { unsafe { component_drop(code) } }
 pub fn mode()->i32 { unsafe { return component_mode() } }
 pub fn after() { unsafe { component_after() } }
 pub fn pump(value:i32)->i32 { unsafe { return component_pump(value) } }
-pub fn run<F:FnMut(i32)->i32,B:FnOnce()->i32>(callback:F~,body:B)->(bool,i32) {
+pub fn run<F:Fn~(i32)->i32,B:Fn()->i32>(callback:F~,body:B)->(bool,i32) {
     unsafe { return c_with_callback(component_register,component_close,callback,body) }
 }

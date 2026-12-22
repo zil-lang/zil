@@ -5,7 +5,7 @@ impl Drop for Ticket { fn drop(self~) { helpers.emit(self.code) } }
 
 // Only the owned log and ticket survive a call. The explicit slice never
 // becomes a capture, a retained field, or the result.
-pub fn make() -> impl FnMut([u8]~) -> i32 {
+pub fn make() -> #Fn~([u8]~) -> i32 {
     let ticket = Ticket { code: 72 }
     let log = Vec.new()
     return move (values: [u8]~) => {

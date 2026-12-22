@@ -8,9 +8,9 @@ fn assemble(spare:R,n:i32)->E{return E.Right(n,R{code:68},R{code:69})}
 fn reset(target:E~)->i32!F{target.*=assemble(R{code:67},fail()!);return 1}
 fn work()->i32{
     var value=E.Left(R{code:65},R{code:66},42);
-    match reset(value~){
+    reset(value~) match {
         .ok(_)=>{return 0},
-        .err(_)=>{match value{
+        .err(_)=>{value match {
             E.Left(a,b,n)=>{return n+a.code+b.code-131},
             E.Right(n,a,b)=>{return 0},
             E.Empty()=>{return 0}

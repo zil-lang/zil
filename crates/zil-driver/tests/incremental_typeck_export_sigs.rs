@@ -732,10 +732,10 @@ fn private_helper_generic_suspend_conditions_invalidate_sync_caller() {
     fs::write(
         dir.join("lib.zil"),
         r#"
-fn priv_helper<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+fn priv_helper<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
     return x
 }
-pub fn run<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+pub fn run<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
     return priv_helper(cb, x)
 }
 pub fn keep_pure(x: i64) -> i64 {
@@ -748,7 +748,7 @@ pub fn keep_pure(x: i64) -> i64 {
         dir.join("mid.zil"),
         r#"
 import lib
-pub fn wrap<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+pub fn wrap<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
     return lib.run(cb, x)
 }
 pub fn peer_pure(x: i64) -> i64 {
@@ -796,10 +796,10 @@ fn main() -> i32 {
     fs::write(
         dir.join("lib.zil"),
         r#"
-fn priv_helper<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+fn priv_helper<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
     return x + 2
 }
-pub fn run<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+pub fn run<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
     return priv_helper(cb, x)
 }
 pub fn keep_pure(x: i64) -> i64 {
@@ -825,10 +825,10 @@ pub fn keep_pure(x: i64) -> i64 {
     fs::write(
         dir.join("lib.zil"),
         r#"
-fn priv_helper<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+fn priv_helper<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
     return cb(x)
 }
-pub fn run<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+pub fn run<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
     return priv_helper(cb, x)
 }
 pub fn keep_pure(x: i64) -> i64 {
@@ -988,29 +988,29 @@ fn cross_package_on_disk_semantic_cache_hit_edit_and_restore() {
     .expect("write app toml");
 
     let dep_v1 = r#"
-fn priv_run<F: FnMut(i64) -> i64>(_cb: F~, x: i64) -> i64 {
+fn priv_run<F: Fn~(i64) -> i64>(_cb: F~, x: i64) -> i64 {
     return x + 1
 }
 
-pub fn run<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+pub fn run<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
     return priv_run(cb, x)
 }
 "#;
     let dep_v1_arith = r#"
-fn priv_run<F: FnMut(i64) -> i64>(_cb: F~, x: i64) -> i64 {
+fn priv_run<F: Fn~(i64) -> i64>(_cb: F~, x: i64) -> i64 {
     return x + 2
 }
 
-pub fn run<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+pub fn run<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
     return priv_run(cb, x)
 }
 "#;
     let dep_v2_susp = r#"
-fn priv_run<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+fn priv_run<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
     return cb(x)
 }
 
-pub fn run<F: FnMut(i64) -> i64>(cb: F~, x: i64) -> i64 {
+pub fn run<F: Fn~(i64) -> i64>(cb: F~, x: i64) -> i64 {
     return priv_run(cb, x)
 }
 "#;

@@ -5,7 +5,7 @@ struct Event{mark:Mark;bytes:Vec<u8>}
 enum Fault{NoMemory}
 fn no_memory()->i32!Fault{return Fault.NoMemory}
 fn consume(event:Event)->i32{return event.mark.n+i32(event.bytes.len())}
-fn run<F:FnMut(i32)->i32>(f:F~)->i32!Fault{
+fn run<F:Fn~(i32)->i32>(f:F~)->i32!Fault{
     let mark=Mark{n:3}
     let bytes=Vec.new()
     if !bytes.reserve(1){return no_memory()}

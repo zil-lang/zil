@@ -212,7 +212,7 @@ fn many_args(
     return isum
 }
 
-fn call_twice<F: FnMut(i64) -> i64>(f: F~, x: i64) -> i64 {
+fn call_twice<F: Fn~(i64) -> i64>(f: F~, x: i64) -> i64 {
     let r1 = f(x)
     let r2 = f(x + 1)
     return r1 + r2

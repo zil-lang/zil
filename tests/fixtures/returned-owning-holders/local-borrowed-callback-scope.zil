@@ -1,6 +1,6 @@
 struct R{code:i32}
 struct Item{token:R;value:i32}
-fn apply<F:FnMut(Item^)->i32>(callback:F~,item:Item^)->i32{return callback(item)}
+fn apply<F:Fn~(Item^)->i32>(callback:F~,item:Item^)->i32{return callback(item)}
 fn main()->i32{
  let item=Item{token:R{code:1},value:22}
  var total=0

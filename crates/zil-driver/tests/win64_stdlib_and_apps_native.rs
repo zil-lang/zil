@@ -80,29 +80,29 @@ fn check_windows_paths() -> i32!io.Error {
 }
 
 fn check_float() -> i32 {
-    match float.parse_f64("3.5") {
+    float.parse_f64("3.5") match {
         .err(_) => { return 30 }
         .ok(v) => { if v != 3.5 { return 31 } }
     }
-    match float.parse_f64("-12.25e1") {
+    float.parse_f64("-12.25e1") match {
         .err(_) => { return 32 }
         .ok(v) => { if v != -122.5 { return 33 } }
     }
-    match float.parse_f64("bad") {
+    float.parse_f64("bad") match {
         .ok(_) => { return 34 }
         .err(_) => {}
     }
-    match float.parse_f32("1.25") {
+    float.parse_f32("1.25") match {
         .err(_) => { return 35 }
         .ok(v) => { if v != 1.25f32 { return 36 } }
     }
-    match float.format_f64(12.5) {
+    float.format_f64(12.5) match {
         .err(_) => { return 37 }
         .ok(dec) => {
             if !bytes_eq(dec.bytes[0..dec.len]^, "12.5") { return 38 }
         }
     }
-    match float.format_f32(2.5f32) {
+    float.format_f32(2.5f32) match {
         .err(_) => { return 39 }
         .ok(dec) => {
             if !bytes_eq(dec.bytes[0..dec.len]^, "2.5") { return 40 }
@@ -127,7 +127,7 @@ fn main() -> i32!io.Error {
     if env.arg_count() < 2 { return 51 }
     let cwd = env.current_dir()!
     if cwd.len() == 0 { return 52 }
-    match env.get("ZIL_WIN64_ENV_CHECK") {
+    env.get("ZIL_WIN64_ENV_CHECK") match {
         Option.None() => { return 53 }
         Option.Some(val) => {
             if !bytes_eq(val.as_slice(), "ok_win64") { return 54 }
@@ -135,14 +135,14 @@ fn main() -> i32!io.Error {
     }
 
     // Binary file fidelity: LF, CRLF, NUL (0x00), Ctrl-Z (0x1A), high bytes (0xFF).
-    match env.arg(1) {
+    env.arg(1) match {
         Option.None() => { return 55 }
         Option.Some(bin_path) => {
             let raw = [65u8, 10u8, 13u8, 10u8, 0u8, 26u8, 255u8, 90u8]
             fs.write_bytes(bin_path.as_slice(), raw[0..8]^)!
             let back = fs.read_to_bytes(bin_path.as_slice())!
             if !bytes_eq(back.as_slice(), raw[0..8]^) { return 56 }
-            match fs.remove_file(bin_path.as_slice()) {
+            fs.remove_file(bin_path.as_slice()) match {
                 .ok(_) => {}
                 .err(_) => { return 57 }
             }
@@ -485,30 +485,30 @@ fn run_unicode_checks() -> i32!io.Error {
     if !bytes_eq(all_args.at(5).as_slice(), "") { return 15 }
     if !bytes_eq(all_args.at(6).as_slice(), "café") { return 16 }
 
-    match env.arg(2) {
+    env.arg(2) match {
         Option.None() => { return 17 },
         Option.Some(v) => {
             if !bytes_eq(v.as_slice(), "中文参数") { return 18 }
         }
     }
-    match env.arg(99) {
+    env.arg(99) match {
         Option.Some(_) => { return 19 },
         Option.None() => {}
     }
 
     // 2. Unicode environment variables via Win32 GetEnvironmentVariableW().
-    match env.get("ZIL_UNICODE_VAR") {
+    env.get("ZIL_UNICODE_VAR") match {
         Option.None() => { return 20 },
         Option.Some(v) => {
             if !bytes_eq(v.as_slice(), "你好世界🚀") { return 21 }
         }
     }
-    match env.get("ZIL_UNICODE_UNSET_KEY") {
+    env.get("ZIL_UNICODE_UNSET_KEY") match {
         Option.Some(_) => { return 22 },
         Option.None() => {}
     }
     let bad_utf8: [u8; 2] = [255u8, 254u8]
-    match env.get(bad_utf8[0..2]^) {
+    env.get(bad_utf8[0..2]^) match {
         Option.Some(_) => { return 23 },
         Option.None() => {}
     }
@@ -541,7 +541,7 @@ fn run_unicode_checks() -> i32!io.Error {
     var seen_jp: i32 = 0
     var seen_cafe: i32 = 0
     while entries.len() > 0 {
-        match entries.pop() {
+        entries.pop() match {
             Option.None() => { return 36 },
             Option.Some(item) => {
                 let name = item.as_slice()
@@ -562,20 +562,20 @@ fn run_unicode_checks() -> i32!io.Error {
 
     // 5. Invalid UTF-8 paths must be rejected cleanly without UB.
     if fs.exists(bad_utf8[0..2]^) { return 41 }
-    match io.open_read(bad_utf8[0..2]^) {
+    io.open_read(bad_utf8[0..2]^) match {
         .ok(_) => { return 42 },
         .err(e) => {
-            match e {
+            e match {
                 io.Error.InvalidPath() => {},
                 _ => { return 43 }
             }
         }
     }
     let overlong: [u8; 2] = [192u8, 175u8]
-    match fs.metadata(overlong[0..2]^) {
+    fs.metadata(overlong[0..2]^) match {
         .ok(_) => { return 44 },
         .err(e) => {
-            match e {
+            e match {
                 io.Error.InvalidPath() => {},
                 _ => { return 45 }
             }
@@ -583,11 +583,11 @@ fn run_unicode_checks() -> i32!io.Error {
     }
 
     // Cleanup via DeleteFileW + RemoveDirectoryW.
-    match fs.remove_file(renamed.as_slice()) {
+    fs.remove_file(renamed.as_slice()) match {
         .ok(_) => {},
         .err(_) => { return 46 }
     }
-    match fs.remove_file(file2.as_slice()) {
+    fs.remove_file(file2.as_slice()) match {
         .ok(_) => {},
         .err(_) => { return 47 }
     }
@@ -601,7 +601,7 @@ fn run_unicode_checks() -> i32!io.Error {
 }
 
 fn main() -> i32 {
-    match run_unicode_checks() {
+    run_unicode_checks() match {
         .ok(code) => { return code },
         .err(_) => { return 99 }
     }
@@ -724,7 +724,7 @@ fn dump_args() -> i32!io.Error {
     let n = env.arg_count()
     var i: i64 = 1
     while i < n {
-        match env.arg(i) {
+        env.arg(i) match {
             Option.None() => { return 21 },
             Option.Some(arg) => {
                 let v = arg.as_slice()
@@ -740,7 +740,7 @@ fn dump_args() -> i32!io.Error {
 }
 
 fn main() -> i32 {
-    match dump_args() {
+    dump_args() match {
         .ok(code) => { return code },
         .err(_) => { return 98 }
     }

@@ -10,7 +10,7 @@ fn select(t:Type,flag:bool)->Choice {
     return Phantom::<i32,bool>{value:0}
 }
 fn score(value:Integer|Boolean)->i32 {
-    match value{Integer(left)=>{return left.value},Boolean(right)=>{return right.value}}
+    value match {Integer(left)=>{return left.value},Boolean(right)=>{return right.value}}
 }
 fn result()->i32 {
     let left=#(select(i32,true));

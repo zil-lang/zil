@@ -13,16 +13,16 @@ fn vec_remove_at<T>(items: Vec<T>~, index: i64) -> T!void {
     var suffix: Vec<T> = Vec.new()
     if !suffix.reserve(length - index - 1) { return () }
     while items.len() > index + 1 {
-        match items.pop() {
+        items.pop() match {
             Option.None() => { return () },
             Option.Some(value) => { suffix.push(value) }
         }
     }
-    match items.pop() {
+    items.pop() match {
         Option.None() => { return () },
         Option.Some(removed) => {
             while suffix.len() > 0 {
-                match suffix.pop() {
+                suffix.pop() match {
                     Option.None() => { return () },
                     Option.Some(value) => { items.push(value) }
                 }
@@ -80,14 +80,14 @@ pub fn get<@s, K: KeyEq, V>(map: OwningMap<K, V>^s, key: K^) -> Option<V^s> {
 pub fn insert_or_replace<K: KeyEq, V>(map: OwningMap<K, V>~, entry: owning_entries.Entry<K, V>) -> bool!owning_entries.Entry<K, V> {
     let at = find::<K, V>(map, entry.key^)
     if at >= 0 {
-        match vec_remove_at::<owning_entries.Entry<K, V>>(map.items~, at) {
+        vec_remove_at::<owning_entries.Entry<K, V>>(map.items~, at) match {
             .err(_) => { return entry },
             .ok(old) => { map.items.try_push(entry)!; return true }
         }
     }
     let length = map.items.len()
     if length >= 4611686018427387903 || !map.items.reserve(length + 1) { return entry }
-    match map.items.try_push(entry) {
+    map.items.try_push(entry) match {
         .err(original) => { return original },
         .ok(_) => { return false }
     }
@@ -101,10 +101,10 @@ pub fn replace_existing<K: KeyEq, V>(map: OwningMap<K, V>~, entry: owning_entrie
     replaced.* = false
     let at = find::<K, V>(map, entry.key^)
     if at < 0 { return entry }
-    match vec_remove_at::<owning_entries.Entry<K, V>>(map.items~, at) {
+    vec_remove_at::<owning_entries.Entry<K, V>>(map.items~, at) match {
         .err(_) => { return entry },
         .ok(old) => {
-            match map.items.try_push(entry) {
+            map.items.try_push(entry) match {
                 .err(original) => { map.items.try_push(old); return original },
                 .ok(_) => { replaced.* = true; return old }
             }

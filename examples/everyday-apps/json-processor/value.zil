@@ -45,7 +45,7 @@ fn push_node(nodes: Vec<JsonValue>~, val: JsonValue) -> i64!lexer.JsonError {
             return lexer.JsonError.Allocation
         }
     }
-    match nodes.try_push(val) {
+    nodes.try_push(val) match {
         .ok(()) => { return idx },
         .err(_) => { return lexer.JsonError.Allocation }
     }
@@ -65,7 +65,7 @@ fn push_i64(items: Vec<i64>~, val: i64) -> void!lexer.JsonError {
             return lexer.JsonError.Allocation
         }
     }
-    match items.try_push(val) {
+    items.try_push(val) match {
         .ok(()) => { return () },
         .err(_) => { return lexer.JsonError.Allocation }
     }
@@ -85,26 +85,26 @@ fn push_field(fields: Vec<JsonField>~, field: JsonField) -> void!lexer.JsonError
             return lexer.JsonError.Allocation
         }
     }
-    match fields.try_push(field) {
+    fields.try_push(field) match {
         .ok(()) => { return () },
         .err(_) => { return lexer.JsonError.Allocation }
     }
 }
 
 fn is_token(tok: lexer.Token, kind: lexer.TokenKind) -> bool {
-    match tok.kind {
-        lexer.TokenKind.LBrace() => { match kind { lexer.TokenKind.LBrace() => { return true }, _ => { return false } } },
-        lexer.TokenKind.RBrace() => { match kind { lexer.TokenKind.RBrace() => { return true }, _ => { return false } } },
-        lexer.TokenKind.LBracket() => { match kind { lexer.TokenKind.LBracket() => { return true }, _ => { return false } } },
-        lexer.TokenKind.RBracket() => { match kind { lexer.TokenKind.RBracket() => { return true }, _ => { return false } } },
-        lexer.TokenKind.Colon() => { match kind { lexer.TokenKind.Colon() => { return true }, _ => { return false } } },
-        lexer.TokenKind.Comma() => { match kind { lexer.TokenKind.Comma() => { return true }, _ => { return false } } },
-        lexer.TokenKind.True() => { match kind { lexer.TokenKind.True() => { return true }, _ => { return false } } },
-        lexer.TokenKind.False() => { match kind { lexer.TokenKind.False() => { return true }, _ => { return false } } },
-        lexer.TokenKind.Null() => { match kind { lexer.TokenKind.Null() => { return true }, _ => { return false } } },
-        lexer.TokenKind.String() => { match kind { lexer.TokenKind.String() => { return true }, _ => { return false } } },
-        lexer.TokenKind.Number() => { match kind { lexer.TokenKind.Number() => { return true }, _ => { return false } } },
-        lexer.TokenKind.Eof() => { match kind { lexer.TokenKind.Eof() => { return true }, _ => { return false } } },
+    tok.kind match {
+        lexer.TokenKind.LBrace() => { kind match { lexer.TokenKind.LBrace() => { return true }, _ => { return false } } },
+        lexer.TokenKind.RBrace() => { kind match { lexer.TokenKind.RBrace() => { return true }, _ => { return false } } },
+        lexer.TokenKind.LBracket() => { kind match { lexer.TokenKind.LBracket() => { return true }, _ => { return false } } },
+        lexer.TokenKind.RBracket() => { kind match { lexer.TokenKind.RBracket() => { return true }, _ => { return false } } },
+        lexer.TokenKind.Colon() => { kind match { lexer.TokenKind.Colon() => { return true }, _ => { return false } } },
+        lexer.TokenKind.Comma() => { kind match { lexer.TokenKind.Comma() => { return true }, _ => { return false } } },
+        lexer.TokenKind.True() => { kind match { lexer.TokenKind.True() => { return true }, _ => { return false } } },
+        lexer.TokenKind.False() => { kind match { lexer.TokenKind.False() => { return true }, _ => { return false } } },
+        lexer.TokenKind.Null() => { kind match { lexer.TokenKind.Null() => { return true }, _ => { return false } } },
+        lexer.TokenKind.String() => { kind match { lexer.TokenKind.String() => { return true }, _ => { return false } } },
+        lexer.TokenKind.Number() => { kind match { lexer.TokenKind.Number() => { return true }, _ => { return false } } },
+        lexer.TokenKind.Eof() => { kind match { lexer.TokenKind.Eof() => { return true }, _ => { return false } } },
     }
 }
 
@@ -121,14 +121,14 @@ fn has_decimal_or_exp(slice: [u8]^) -> bool {
 }
 
 fn decode_decimal(raw: [u8]^, byte_limit: i64) -> string.String!lexer.JsonError {
-    match string.from_utf8(raw, byte_limit) {
+    string.from_utf8(raw, byte_limit) match {
         .ok(s) => { return s },
         .err(_) => { return lexer.JsonError.InvalidUtf8 }
     }
 }
 
 fn parse_index(segment: [u8]^) -> i64!lexer.JsonError {
-    match int.parse_i64(segment) {
+    int.parse_i64(segment) match {
         .ok(n) => { return n },
         .err(_) => { return lexer.JsonError.InvalidQuery }
     }
@@ -150,7 +150,7 @@ fn parse_value(
         return lexer.JsonError.UnexpectedToken
     }
     let tok = tokens.at(idx).*
-    match tok.kind {
+    tok.kind match {
         lexer.TokenKind.Null() => {
             pos.* = idx + 1
             return push_node(nodes, JsonValue.Null)
@@ -172,7 +172,7 @@ fn parse_value(
             pos.* = idx + 1
             let raw = src[tok.start..tok.end]^
             if !has_decimal_or_exp(raw) {
-                match int.parse_i64(raw) {
+                int.parse_i64(raw) match {
                     .ok(n) => { return push_node(nodes, JsonValue.Int(n)) },
                     .err(_) => {}
                 }
@@ -263,7 +263,7 @@ fn step_query(doc: JsonDocument^, cur: i64, segment: [u8]^) -> i64!lexer.JsonErr
         return lexer.JsonError.InvalidQuery
     }
     let node = doc.nodes.at(cur)
-    match node.* {
+    node.* match {
         JsonValue.Object(obj^) => {
             var idx: i64 = 0
             let count = obj.fields.len()
@@ -358,7 +358,7 @@ fn write_node(doc: JsonDocument^, node_idx: i64, out: Vec<u8>~, depth: i64) -> v
         return lexer.JsonError.DepthLimit
     }
     let node = doc.nodes.at(node_idx)
-    match node.* {
+    node.* match {
         JsonValue.Null() => {
             lexer.push_slice(out, "null")!
         },

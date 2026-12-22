@@ -13,7 +13,7 @@ fn make(ok:bool)->Vec<Cell>!Vec<u64> {
 }
 fn result()->u64 {
     var observed:u64=0u64
-    match make(true) {
+    make(true) match {
         .ok(records)=>{
             let cell=records.at(0)
             if cell.tag!=7 { return 1u64 }
@@ -22,7 +22,7 @@ fn result()->u64 {
         .err(_)=>{return 2u64}
     }
     if observed!=18446744073709551610u64 { return 3u64 }
-    match make(false) {
+    make(false) match {
         .ok(_)=>{return 4u64},
         .err(numbers)=>{return numbers.at(0).*}
     }

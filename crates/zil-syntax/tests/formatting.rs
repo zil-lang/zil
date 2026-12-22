@@ -315,6 +315,9 @@ fn expr_shape(expr: &Expr) -> String {
             match body {
                 ArrowBody::Expression(e) => expr_shape(e),
                 ArrowBody::Block(b) => block_shape(b),
+                ArrowBody::ValueBlock { block, tail, .. } => {
+                    format!("vblock:{}:{}", block_shape(block), expr_shape(tail))
+                }
             }
         ),
         ExprKind::SyntaxExt { path, tree } => format!("island:{path:?}:{}", tree_shape(tree)),

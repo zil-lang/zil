@@ -77,10 +77,12 @@ fn main() -> ExitCode {
         let mut target: Option<PathBuf> = None;
         let mut write = false;
         let mut check = false;
+        let mut from_09 = false;
         for arg in &args[1..] {
             match arg.as_str() {
                 "--write" => write = true,
                 "--check" => check = true,
+                "--from-09" => from_09 = true,
                 "--json" => {}
                 other if other.starts_with('-') => {
                     return usage(&format!("unknown option for zil fix: {other}"), json);
@@ -101,7 +103,12 @@ fn main() -> ExitCode {
         }
         let mut limits = CompileOptions::default().limits;
         WorkProfile::default().apply(&mut limits);
-        return match fix_path(&target, write, &limits) {
+        let fix_result = if from_09 {
+            zil_driver::fix_path_09(&target, write, &limits)
+        } else {
+            fix_path(&target, write, &limits)
+        };
+        return match fix_result {
             Ok(outcomes) => {
                 let changed_count = outcomes.iter().filter(|o| o.changed).count();
                 if json {

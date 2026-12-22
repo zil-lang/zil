@@ -153,6 +153,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     | TyData::FnPtr { .. }
                     | TyData::Closure { .. }
                     | TyData::ImplCallable { .. }
+                    | TyData::OpaqueReturn { .. }
                     | TyData::Dyn { .. }
                     | TyData::BoxDyn { .. }
                     | TyData::Param(_)
@@ -236,25 +237,24 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 self.err_expr(span)
             }
             ast::ExprKind::Pipeline { input, target } => {
+                // `spec/_zil_design.md §5.4` & `conformance/pipe.json` (`PP03`/`PP04`):
+                // `x |> target` ALWAYS evaluates `target` as a unary callable expression
+                // and applies it to `x` — never auto-inserting `x` into a RHS call's arguments.
                 let first_arg = ast::Argument {
                     spread: false,
                     value: (**input).clone(),
                     span: input.span,
                 };
-                if let ast::ExprKind::Call { callee, arguments } = &target.kind {
-                    let mut new_args = Vec::with_capacity(arguments.len() + 1);
-                    new_args.push(first_arg);
-                    new_args.extend(arguments.iter().cloned());
-                    self.call(callee, &new_args, span)
-                } else {
-                    self.call(target, &[first_arg], span)
-                }
+                self.call(target, &[first_arg], span)
             }
+            ast::ExprKind::Match { value, arms } => self.infer_match(value, arms, None, span),
             ast::ExprKind::TypeApply { callee, arguments } => {
                 if let Some(path) = Self::expr_path(callee).filter(|p| !self.path_is_value(p))
                     && let Some(ItemRef::Fn(f)) = self.items.lookup_item(self.decl.module, &path)
                 {
-                    let n = self.items.func(f).generics.len();
+                    let decl = self.items.func(f);
+                    let n = decl.generics.len();
+                    let explicit_n = decl.explicit_generic_count;
                     let mut explicit_tys = Vec::new();
                     for g in arguments {
                         match g {
@@ -273,6 +273,12 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         (0..n).map(|_| self.types.fresh(VarKind::General)).collect()
                     } else if explicit_tys.len() == n {
                         explicit_tys
+                    } else if explicit_tys.len() == explicit_n {
+                        let mut full = explicit_tys;
+                        for _ in explicit_n..n {
+                            full.push(self.types.fresh(VarKind::General));
+                        }
+                        full
                     } else {
                         self.error(diag::TYPE_ARGUMENT, span, "wrong number of type arguments");
                         return self.err_expr(span);
@@ -748,6 +754,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         | TyData::FnPtr { .. }
                         | TyData::Closure { .. }
                         | TyData::ImplCallable { .. }
+                        | TyData::OpaqueReturn { .. }
                         | TyData::Dyn { .. }
                         | TyData::BoxDyn { .. }
                         | TyData::Opaque(_)
@@ -819,6 +826,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             | TyData::FnPtr { .. }
                             | TyData::Closure { .. }
                             | TyData::ImplCallable { .. }
+                            | TyData::OpaqueReturn { .. }
                             | TyData::Dyn { .. }
                             | TyData::BoxDyn { .. }
                             | TyData::Param(_)
@@ -976,6 +984,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     expr.span,
                     exp.as_ref().map(|(p, r)| (p.as_slice(), *r)),
                 )
+            }
+            ast::ExprKind::Match { value, arms } => {
+                self.infer_match(value, arms, Some(expected), expr.span)
             }
             ast::ExprKind::If {
                 condition,
@@ -1344,6 +1355,16 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
 
         let mut body_expr = match body {
             ast::ArrowBody::Block(b) => self.block(b),
+            ast::ArrowBody::ValueBlock { block, tail, span } => {
+                let val = self.value_block(block, tail, Some(result_ty), *span);
+                let val = self.coerce_value(val, result_ty, tail.span);
+                let ty = self.types.never();
+                Expr {
+                    kind: ExprKind::Return(Some(Box::new(val))),
+                    ty,
+                    span: *span,
+                }
+            }
             ast::ArrowBody::Expression(e) => {
                 let val = self.infer_expected(e, result_ty);
                 let val = self.coerce_value(val, result_ty, e.span);
@@ -1591,6 +1612,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | TyData::FnPtr { .. }
             | TyData::Closure { .. }
             | TyData::ImplCallable { .. }
+            | TyData::OpaqueReturn { .. }
             | TyData::Dyn { .. }
             | TyData::BoxDyn { .. }
             | TyData::Param(_)
@@ -1685,6 +1707,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | TyData::FnPtr { .. }
             | TyData::Closure { .. }
             | TyData::ImplCallable { .. }
+            | TyData::OpaqueReturn { .. }
             | TyData::Dyn { .. }
             | TyData::BoxDyn { .. }
             | TyData::Param(_)
@@ -1697,6 +1720,157 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 );
                 self.err_expr(span)
             }
+        }
+    }
+
+    pub(super) fn value_block(
+        &mut self,
+        b: &ast::Block,
+        tail: &ast::Expr,
+        expected: Option<Ty>,
+        span: Span,
+    ) -> Expr {
+        self.scopes.push(Vec::new());
+        let mut stmts = Vec::new();
+        let mut diverges = false;
+        for s in &b.statements {
+            let stmt = self.stmt(s);
+            let ty = match &stmt {
+                Some(Stmt::Expr(e)) => Some(e.ty),
+                Some(Stmt::Let { init, .. }) => Some(init.ty),
+                Some(Stmt::Defer(_)) | None => None,
+            };
+            if ty.is_some_and(|t| self.types.is_never(t)) {
+                diverges = true;
+            }
+            if let Some(stmt) = stmt {
+                stmts.push(stmt);
+            }
+        }
+        let tail_expr = if let Some(exp) = expected {
+            let v = self.infer_expected(tail, exp);
+            self.coerce_value(v, exp, tail.span)
+        } else {
+            self.infer(tail)
+        };
+        let block_ty = if diverges || self.types.is_never(tail_expr.ty) {
+            self.types.never()
+        } else {
+            tail_expr.ty
+        };
+        stmts.push(Stmt::Expr(tail_expr));
+        self.scopes.pop();
+        Expr {
+            kind: ExprKind::Block(stmts),
+            ty: block_ty,
+            span,
+        }
+    }
+
+    pub(super) fn infer_match(
+        &mut self,
+        value: &ast::Expr,
+        arms: &[ast::MatchArm],
+        expected: Option<Ty>,
+        span: Span,
+    ) -> Expr {
+        let never = self.types.never();
+        let unit = self.types.unit();
+        let scrutinee = self.infer(value);
+        let scrut_scope = self.infer_expr_scope(&scrutinee);
+        let mut out = Vec::new();
+        let mut all_never = !arms.is_empty();
+        let mut result_ty: Option<Ty> = expected;
+        for arm in arms {
+            self.scopes.push(Vec::new());
+            let pattern = self.pattern(&arm.pattern, scrutinee.ty, false);
+            if let Some(rs) = scrut_scope {
+                self.record_pat_scope(&pattern, rs);
+            }
+            let mut guard_refs = Vec::new();
+            let guard = arm.guard.as_ref().map(|g| {
+                let mut ref_mut_locals = std::collections::HashSet::new();
+                collect_ref_mut_bindings(&pattern, &mut ref_mut_locals);
+                let arm_entries = self.scopes.last().cloned().unwrap_or_default();
+                self.scopes.push(Vec::new());
+                for (name, arm_local) in arm_entries {
+                    let info = self.locals[arm_local.0 as usize].clone();
+                    let ty = self.types.shallow(info.ty);
+                    if ref_mut_locals.contains(&arm_local) {
+                        if let TyData::Ref { pointee, .. } = *self.types.data(ty) {
+                            let guard_ref_ty = self.types.intern(TyData::Ref {
+                                region: None,
+                                mutable: false,
+                                pointee,
+                            });
+                            let guard_local = self.declare(&name, guard_ref_ty, false, info.span);
+                            guard_refs.push((arm_local, guard_local));
+                        }
+                    } else if !self
+                        .items
+                        .is_copy_in_env(ty, &self.decl.generics, self.types)
+                    {
+                        let guard_ref_ty = self.types.intern(TyData::Ref {
+                            region: None,
+                            mutable: false,
+                            pointee: ty,
+                        });
+                        let guard_local = self.declare(&name, guard_ref_ty, false, info.span);
+                        guard_refs.push((arm_local, guard_local));
+                    }
+                }
+                let bool_ty = self.types.bool();
+                let ge = self.infer_expected(g, bool_ty);
+                let ge = self.coerce_value(ge, bool_ty, g.span);
+                self.scopes.pop();
+                Box::new(ge)
+            });
+            let mut body = match &arm.body {
+                ast::ArrowBody::Block(b) => self.block(b),
+                ast::ArrowBody::ValueBlock {
+                    block,
+                    tail,
+                    span: bspan,
+                } => self.value_block(block, tail, result_ty, *bspan),
+                ast::ArrowBody::Expression(x) => {
+                    if let Some(exp) = result_ty {
+                        let v = self.infer_expected(x, exp);
+                        self.coerce_value(v, exp, x.span)
+                    } else {
+                        self.infer(x)
+                    }
+                }
+            };
+            self.scopes.pop();
+            if !self.types.is_never(body.ty) {
+                all_never = false;
+                if let Some(rt) = result_ty {
+                    body = self.coerce_value(body, rt, arm.span);
+                    self.unify(body.ty, rt, arm.span);
+                } else {
+                    result_ty = Some(body.ty);
+                }
+            }
+            out.push(Arm {
+                pattern,
+                guard,
+                guard_refs,
+                body,
+                span: arm.span,
+            });
+        }
+        let ty = if all_never {
+            never
+        } else {
+            result_ty.unwrap_or(unit)
+        };
+        Expr {
+            kind: ExprKind::Match {
+                scrutinee: Box::new(scrutinee),
+                arms: out,
+            },
+            ty,
+            span,
         }
     }
 

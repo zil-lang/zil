@@ -155,7 +155,7 @@ fn make_ib(flag: bool) -> i32 | bool {
 }
 
 fn consume_bi(v: bool | i32) -> i32 {
-    match v {
+    v match {
         i32(n) => { return n }
         bool(b) => {
             if b { return 7 }
@@ -166,7 +166,7 @@ fn consume_bi(v: bool | i32) -> i32 {
 
 fn flatten_test(v: (i32 | bool) | i64) -> i64 {
     let w: i64 | (bool | i32) = v
-    match w {
+    w match {
         i32(n) => { return i64(n) + 100 }
         bool(b) => {
             if b { return 200 }
@@ -178,13 +178,13 @@ fn flatten_test(v: (i32 | bool) | i64) -> i64 {
 
 fn match_nested_and_ref(v: geom.Point | i32) -> i32 {
     var local: i32 | geom.Point = v
-    match local {
+    local match {
         geom.Point(p~) => {
             p.x = p.x + 1
         }
         _ => {}
     }
-    match local {
+    local match {
         geom.Point(geom.Point { x: px, y: py }) => { return px * 10 + py }
         i32(n) => { return n }
     }
@@ -281,7 +281,7 @@ fn make_buf_or_store(pick_buf: bool) -> BytesOwner | IntsOwner {
 }
 
 fn inspect_buf_or_store(u: BytesOwner | IntsOwner) -> i64 {
-    match u {
+    u match {
         BytesOwner(b) => { return b.buf.len() }
         IntsOwner(s) => { return s.items.len() * 10 }
     }
@@ -302,7 +302,7 @@ fn scope_reassign() {
 
 fn scope_match_move() {
     let u: ResA | ResB = make_res(true, 69)
-    match u {
+    u match {
         ResA(a) => {
             emit(109)
         }
@@ -356,7 +356,7 @@ fn main() -> i32 { return 0 }
         "neg_nonexhaustive",
         r#"
 fn f(x: i32 | bool) -> i32 {
-    match x {
+    x match {
         i32(n) => { return n }
     }
 }
@@ -374,7 +374,7 @@ struct ResB { code: i32 }
 impl Drop for ResB { fn drop(self~) {} }
 
 fn eat(u: ResA | ResB) {
-    match u {
+    u match {
         ResA(a) => {}
         ResB(b) => {}
     }

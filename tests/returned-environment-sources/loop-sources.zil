@@ -1,5 +1,5 @@
 
-fn make(a:i32^,b:i32^,n:i32)->impl Fn()->i32{
+fn make(a:i32^,b:i32^,n:i32)->#Fn^()->i32{
  var pointer=a;var i=0
  while i<n{pointer=b;i+=1}
  return move()=>pointer.*

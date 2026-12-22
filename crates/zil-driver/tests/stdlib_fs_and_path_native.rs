@@ -150,7 +150,7 @@ fn main() -> i32!io.Error {{
     if !root_meta.is_dir || root_meta.is_file {{ return 7 }}
 
     // Duplicate mkdir must fail.
-    match fs.mkdir(root) {{
+    fs.mkdir(root) match {{
         .ok(_) => {{ return 8 }},
         .err(_) => {{}}
     }}
@@ -184,7 +184,7 @@ fn main() -> i32!io.Error {{
     if fs.file_size(f_data.as_slice())! != payload.len() {{ return 16 }}
 
     // mkdir_all on an existing regular file must fail.
-    match fs.mkdir_all(f_data.as_slice()) {{
+    fs.mkdir_all(f_data.as_slice()) match {{
         .ok(_) => {{ return 17 }},
         .err(_) => {{}}
     }}
@@ -207,7 +207,7 @@ fn main() -> i32!io.Error {{
     var seen_long: i32 = 0
     var seen_sub: i32 = 0
     while entries.len() > 0 {{
-        match entries.pop() {{
+        entries.pop() match {{
             Option.None() => {{ return 19 }},
             Option.Some(item) => {{
                 let name = item.as_slice()
@@ -251,24 +251,24 @@ fn main() -> i32!io.Error {{
     if fs.file_size(f_moved.as_slice())! != payload.len() {{ return 37 }}
 
     // 7. remove_dir fails while non-empty, succeeds after cleanup.
-    match fs.remove_dir(nested_clean.as_slice()) {{
+    fs.remove_dir(nested_clean.as_slice()) match {{
         .ok(_) => {{ return 29 }},
         .err(_) => {{}}
     }}
 
-    match fs.remove_file(f_empty.as_slice()) {{
+    fs.remove_file(f_empty.as_slice()) match {{
         .ok(_) => {{}},
         .err(_) => {{ return 30 }}
     }}
-    match fs.remove_file(f_moved.as_slice()) {{
+    fs.remove_file(f_moved.as_slice()) match {{
         .ok(_) => {{}},
         .err(_) => {{ return 31 }}
     }}
-    match fs.remove_file(f_dot.as_slice()) {{
+    fs.remove_file(f_dot.as_slice()) match {{
         .ok(_) => {{}},
         .err(_) => {{ return 32 }}
     }}
-    match fs.remove_file(f_long.as_slice()) {{
+    fs.remove_file(f_long.as_slice()) match {{
         .ok(_) => {{}},
         .err(_) => {{ return 38 }}
     }}
@@ -318,28 +318,28 @@ fn main() -> i32!io.Error {{
     if fs.is_dir("") {{ return 3 }}
     if fs.is_file("bad\0path") {{ return 4 }}
 
-    match fs.metadata(missing) {{
+    fs.metadata(missing) match {{
         .ok(_) => {{ return 5 }},
         .err(e) => {{
-            match e {{
+            e match {{
                 io.Error.Read() => {{}},
                 _ => {{ return 6 }}
             }}
         }}
     }}
-    match fs.metadata("bad\0path") {{
+    fs.metadata("bad\0path") match {{
         .ok(_) => {{ return 7 }},
         .err(e) => {{
-            match e {{
+            e match {{
                 io.Error.InvalidPath() => {{}},
                 _ => {{ return 8 }}
             }}
         }}
     }}
-    match fs.file_size("") {{
+    fs.file_size("") match {{
         .ok(_) => {{ return 9 }},
         .err(e) => {{
-            match e {{
+            e match {{
                 io.Error.InvalidPath() => {{}},
                 _ => {{ return 10 }}
             }}
@@ -347,37 +347,37 @@ fn main() -> i32!io.Error {{
     }}
 
     // read_dir errors: missing dir, regular file, empty path, embedded NUL.
-    match fs.read_dir(missing) {{
+    fs.read_dir(missing) match {{
         .ok(_) => {{ return 11 }},
         .err(e) => {{
-            match e {{
+            e match {{
                 io.Error.Open() => {{}},
                 _ => {{ return 12 }}
             }}
         }}
     }}
-    match fs.read_dir(regular) {{
+    fs.read_dir(regular) match {{
         .ok(_) => {{ return 13 }},
         .err(e) => {{
-            match e {{
+            e match {{
                 io.Error.Open() => {{}},
                 _ => {{ return 14 }}
             }}
         }}
     }}
-    match fs.read_dir("") {{
+    fs.read_dir("") match {{
         .ok(_) => {{ return 15 }},
         .err(e) => {{
-            match e {{
+            e match {{
                 io.Error.InvalidPath() => {{}},
                 _ => {{ return 16 }}
             }}
         }}
     }}
-    match fs.read_dir("bad\0dir") {{
+    fs.read_dir("bad\0dir") match {{
         .ok(_) => {{ return 17 }},
         .err(e) => {{
-            match e {{
+            e match {{
                 io.Error.InvalidPath() => {{}},
                 _ => {{ return 18 }}
             }}
@@ -385,80 +385,80 @@ fn main() -> i32!io.Error {{
     }}
 
     // mkdir / mkdir_all / remove_dir / rename error paths.
-    match fs.mkdir("bad\0dir") {{
+    fs.mkdir("bad\0dir") match {{
         .ok(_) => {{ return 19 }},
         .err(e) => {{
-            match e {{
+            e match {{
                 io.Error.InvalidPath() => {{}},
                 _ => {{ return 20 }}
             }}
         }}
     }}
-    match fs.mkdir_all("") {{
+    fs.mkdir_all("") match {{
         .ok(_) => {{ return 21 }},
         .err(e) => {{
-            match e {{
+            e match {{
                 io.Error.InvalidPath() => {{}},
                 _ => {{ return 22 }}
             }}
         }}
     }}
-    match fs.mkdir_all("bad\0nested/dir") {{
+    fs.mkdir_all("bad\0nested/dir") match {{
         .ok(_) => {{ return 23 }},
         .err(e) => {{
-            match e {{
+            e match {{
                 io.Error.InvalidPath() => {{}},
                 _ => {{ return 24 }}
             }}
         }}
     }}
-    match fs.remove_dir(missing) {{
+    fs.remove_dir(missing) match {{
         .ok(_) => {{ return 25 }},
         .err(e) => {{
-            match e {{
+            e match {{
                 io.Error.Write() => {{}},
                 _ => {{ return 26 }}
             }}
         }}
     }}
-    match fs.remove_dir("bad\0dir") {{
+    fs.remove_dir("bad\0dir") match {{
         .ok(_) => {{ return 27 }},
         .err(e) => {{
-            match e {{
+            e match {{
                 io.Error.InvalidPath() => {{}},
                 _ => {{ return 28 }}
             }}
         }}
     }}
-    match fs.rename(missing, regular) {{
+    fs.rename(missing, regular) match {{
         .ok(_) => {{ return 29 }},
         .err(e) => {{
-            match e {{
+            e match {{
                 io.Error.Write() => {{}},
                 _ => {{ return 30 }}
             }}
         }}
     }}
-    match fs.rename(regular, "bad\0dst") {{
+    fs.rename(regular, "bad\0dst") match {{
         .ok(_) => {{ return 31 }},
         .err(e) => {{
-            match e {{
+            e match {{
                 io.Error.InvalidPath() => {{}},
                 _ => {{ return 32 }}
             }}
         }}
     }}
-    match fs.rename("", regular) {{
+    fs.rename("", regular) match {{
         .ok(_) => {{ return 33 }},
         .err(e) => {{
-            match e {{
+            e match {{
                 io.Error.InvalidPath() => {{}},
                 _ => {{ return 34 }}
             }}
         }}
     }}
 
-    match fs.remove_file(regular) {{
+    fs.remove_file(regular) match {{
         .ok(_) => {{}},
         .err(_) => {{ return 35 }}
     }}

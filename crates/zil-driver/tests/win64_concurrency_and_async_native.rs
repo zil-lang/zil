@@ -49,7 +49,7 @@ fn worker(m: Mutex<SharedBox>^) -> i32 {
 
 fn main() -> i32 {
     var local_val: i32 = 0
-    match mutex_create(Vault { val: 11 }) {
+    mutex_create(Vault { val: 11 }) match {
         .ok(mv) => {
             var gv = mutex_lock(mv^)
             let pv = mutex_value(gv~)
@@ -62,7 +62,7 @@ fn main() -> i32 {
 
     var sum: i32 = 0
     let buf: Vec<u8> = Vec.new()
-    match mutex_create(SharedBox { bytes: buf, count: 7 }) {
+    mutex_create(SharedBox { bytes: buf, count: 7 }) match {
         .ok(m) => {
             let r1 = blocking(() => worker(m^))
             sum = r1 + 5
@@ -93,7 +93,7 @@ fn hammer(cell: Mutex<i32>^) -> i32 {
 }
 
 fn main() -> i32 {
-    match mutex_create(0) {
+    mutex_create(0) match {
         .ok(cell) => {
             let t = go blocking(() => hammer(cell^))
             let r2 = hammer(cell^)
@@ -143,7 +143,7 @@ fn main() -> i32 {
     let c = t2.cancel()
     let v1 = t1.wait()
     var cancelled_ok: bool = false
-    match c {
+    c match {
         Option.Some(v) => { cancelled_ok = v == 7 }
         Option.None() => { cancelled_ok = true }
     }

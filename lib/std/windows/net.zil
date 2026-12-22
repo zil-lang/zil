@@ -385,7 +385,7 @@ impl TcpStream {
             }
             var at: i64 = 0
             while at < count {
-                match data.try_push(chunk[at]) {
+                data.try_push(chunk[at]) match {
                     .ok(_) => {},
                     .err(_) => { return io.Error.InvalidResult }
                 }
@@ -552,7 +552,7 @@ impl TcpListener {
         }
         // Acquire an independent WSAStartup reference for the returned TcpStream so
         // closing the listener before the stream never drops the last Winsock ref.
-        match acquire_winsock() {
+        acquire_winsock() match {
             .ok(_) => {},
             .err(_) => {
                 unsafe { closesocket(client_sock) }

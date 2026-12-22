@@ -3,7 +3,7 @@ fn other<@a,@b>(first:i32^a,second:i32^b)->Mix<i32^a, @b>{
  return Mix::<i32^a, @b>.Other(second)
 }
 fn get<@a,@b>(value:Mix<i32^a, @b>,fallback:i32^a)->i32^a{
- match value{
+ value match {
   Mix.FromT(pointer)=>{return pointer},
   Mix.Other(pointer)=>{return fallback}
  }

@@ -252,7 +252,7 @@ fn l3_b3_all_14_negative_controls_rejected() {
             "fn_once_callback.zil",
             Phase::Types,
             "E-TYPE-MISMATCH",
-            "not `FnOnce`",
+            "not consuming `Fn`",
         ),
         (
             "borrowed_callback_environment.zil",

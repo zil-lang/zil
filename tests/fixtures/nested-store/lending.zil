@@ -24,7 +24,7 @@ fn main() -> i32 {
     rows.push(Row { inner: inner, mark: Ticket { code: 82 } })
     let catalog = Catalog { rows: rows }
     let saved = forward(catalog^, 0)
-    match saved {
+    saved match {
         Option.Some(item) => { return item.value - 42 }
         Option.None() => { return 3 }
     }

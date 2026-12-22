@@ -179,12 +179,10 @@ impl Kernel<'_> {
         type_place(place, &self.body.cx(self.tys))
             .ok()
             .is_some_and(|t| {
-                let inner =
-                    if let Some(zil_ir::body::TyKind::Ref { pointee, .. }) = self.tys.get(t.ty()) {
-                        *pointee
-                    } else {
-                        t.ty()
-                    };
+                let mut inner = t.ty();
+                while let Some(zil_ir::body::TyKind::Ref { pointee, .. }) = self.tys.get(inner) {
+                    inner = *pointee;
+                }
                 matches!(
                     self.tys.get(inner),
                     Some(zil_ir::body::TyKind::Closure { .. })
@@ -1951,15 +1949,12 @@ impl Kernel<'_> {
     ) -> Option<(zil_ir::body::ClosureId, zil_ir::body::ArgsId)> {
         let cx = self.body.cx(self.tys);
         type_place(place, &cx).ok().and_then(|t| {
-            let ty = t.ty();
+            let mut ty = t.ty();
+            while let zil_ir::body::TyKind::Ref { pointee: inner, .. } = self.tys.kind(ty) {
+                ty = *inner;
+            }
             if let zil_ir::body::TyKind::Closure { def, args } = self.tys.kind(ty) {
                 Some((*def, *args))
-            } else if let zil_ir::body::TyKind::Ref { pointee: inner, .. } = self.tys.kind(ty) {
-                if let zil_ir::body::TyKind::Closure { def, args } = self.tys.kind(*inner) {
-                    Some((*def, *args))
-                } else {
-                    None
-                }
             } else {
                 None
             }
@@ -2020,7 +2015,10 @@ impl Kernel<'_> {
         if !crate::ty_holds_reference(self.tys, ty) {
             return Ok(());
         }
-        if place.projections.is_empty()
+        if place
+            .projections
+            .iter()
+            .all(|p| matches!(p, Projection::Deref))
             && let Some((def, subst)) = self.closure_def_of_place(place)
             && let Some(cdef) = self.tys.closure(def)
         {
@@ -2035,7 +2033,8 @@ impl Kernel<'_> {
             if !has_unskipped_ref_cap {
                 return Ok(());
             }
-            if let PlaceRoot::Local(l) = place.root
+            if place.projections.is_empty()
+                && let PlaceRoot::Local(l) = place.root
                 && let Some(rfields) = state.carries.fields_of(l)
                 && cdef.captures.len() == rfields.len()
             {
@@ -2082,7 +2081,8 @@ impl Kernel<'_> {
         else {
             return Ok(());
         };
-        let mut mutated = self.empty_loans();
+        let mut base_mutated = self.empty_loans();
+        let mut arg_mutated: Vec<(usize, BitSet)> = Vec::new();
         let mut thread_parent_mut_caps = 0u64;
         let mut closure_mut_caps = 0u64;
         let mut mutated_arg_mask = 0u64;
@@ -2090,7 +2090,10 @@ impl Kernel<'_> {
             Callee::Intrinsic(op) if crate::is_structural_mutation(*op) => {
                 mutated_arg_mask = 1u64;
                 if let Some(Operand::Copy(p) | Operand::Move(p)) = args.first() {
-                    mutated.union_with(&self.reach(state, p.root));
+                    let loans = self.reach(state, p.root);
+                    if !loans.is_empty() {
+                        arg_mutated.push((0, loans));
+                    }
                 }
             }
             Callee::Intrinsic(op @ (IntrinsicOp::GoSpawn | IntrinsicOp::TaskReserveStart)) => {
@@ -2108,13 +2111,13 @@ impl Kernel<'_> {
                                 .and_then(|ms| ms.iter().find(|s| s.closure == Some(def)))
                         })
                         .map_or(0, |s| s.mutating_captures);
-                    let _ = self.add_closure_mutated_loans(state, p, &mut mutated);
+                    let _ = self.add_closure_mutated_loans(state, p, &mut base_mutated);
                 }
             }
             Callee::Intrinsic(IntrinsicOp::SelectRace | IntrinsicOp::TryJoin) => {
                 for arg in args {
                     if let Operand::Copy(p) | Operand::Move(p) = arg {
-                        let _ = self.add_closure_mutated_loans(state, p, &mut mutated);
+                        let _ = self.add_closure_mutated_loans(state, p, &mut base_mutated);
                     }
                 }
             }
@@ -2129,7 +2132,10 @@ impl Kernel<'_> {
                     if (ai >= 64 || (gmut & (1u64 << ai)) != 0)
                         && let Operand::Copy(p) | Operand::Move(p) = arg
                     {
-                        mutated.union_with(&self.reach(state, p.root));
+                        let loans = self.reach(state, p.root);
+                        if !loans.is_empty() {
+                            arg_mutated.push((ai, loans));
+                        }
                     }
                 }
             }
@@ -2142,13 +2148,16 @@ impl Kernel<'_> {
                             .and_then(|ms| ms.iter().find(|s| s.closure == Some(def)))
                     })
                     .map_or(0, |s| s.mutating_captures);
-                let pmut = self.add_closure_mutated_loans(state, closure, &mut mutated);
+                let pmut = self.add_closure_mutated_loans(state, closure, &mut base_mutated);
                 mutated_arg_mask = pmut;
                 for (ai, arg) in args.iter().enumerate() {
                     if (ai >= 64 || (pmut & (1u64 << ai)) != 0)
                         && let Operand::Copy(p) | Operand::Move(p) = arg
                     {
-                        mutated.union_with(&self.reach(state, p.root));
+                        let loans = self.reach(state, p.root);
+                        if !loans.is_empty() {
+                            arg_mutated.push((ai, loans));
+                        }
                     }
                 }
             }
@@ -2163,13 +2172,20 @@ impl Kernel<'_> {
                         if ai < 64 {
                             mutated_arg_mask |= 1u64 << ai;
                         }
-                        mutated.union_with(&self.reach(state, p.root));
+                        let loans = self.reach(state, p.root);
+                        if !loans.is_empty() {
+                            arg_mutated.push((ai, loans));
+                        }
                     }
                 }
             }
             Callee::Intrinsic(_) => {}
         }
 
+        let mut mutated = base_mutated.clone();
+        for (_, am) in &arg_mutated {
+            mutated.union_with(am);
+        }
         if mutated.is_empty() {
             return Ok(());
         }
@@ -2195,8 +2211,16 @@ impl Kernel<'_> {
                     _ => None,
                 }
             }
-            Callee::Closure { closure, .. } if closure.projections.is_empty() => {
-                closure.as_local().map(|l| (l, closure_mut_caps))
+            Callee::Closure { closure, .. }
+                if closure
+                    .projections
+                    .iter()
+                    .all(|p| matches!(p, Projection::Deref)) =>
+            {
+                match closure.root {
+                    PlaceRoot::Local(l) => Some((l, closure_mut_caps)),
+                    _ => None,
+                }
             }
             Callee::Direct(_)
             | Callee::Indirect(_)
@@ -2206,6 +2230,11 @@ impl Kernel<'_> {
             | Callee::Intrinsic(_) => None,
         };
         let mut mutated_arg_locals: Vec<Local> = Vec::new();
+        // Locals uniquely borrowed exclusively by mutated argument `ai` (for example,
+        // `mut_cb` when passing `mut_cb~` into a borrow-forwarded `#Fn~` parameter).
+        // They are exempt from conflicting with `ai`'s own mutation, while remaining
+        // checked against `base_mutated` and every other mutated argument `aj != ai`.
+        let mut exclusive_borrow_ancestors: Vec<(Local, usize)> = Vec::new();
         for (ai, arg) in args.iter().enumerate() {
             if (ai >= 64 || (mutated_arg_mask & (1u64 << ai)) != 0)
                 && let Operand::Copy(p) | Operand::Move(p) = arg
@@ -2213,6 +2242,53 @@ impl Kernel<'_> {
                 && let Some(l) = p.as_local()
             {
                 mutated_arg_locals.push(l);
+                let mut cur = l;
+                let mut seen: Vec<Local> = vec![l];
+                loop {
+                    let carried = state.carries.of(cur);
+                    if carried.is_empty() {
+                        break;
+                    }
+                    let mut single_parent: Option<Local> = None;
+                    let mut ok = true;
+                    for lid in carried.iter() {
+                        let Some(loan) = self.loans.get(lid) else {
+                            ok = false;
+                            break;
+                        };
+                        if loan.kind != LoanKind::Exclusive
+                            || !loan
+                                .place
+                                .projections
+                                .iter()
+                                .all(|pr| matches!(pr, Projection::Deref))
+                        {
+                            ok = false;
+                            break;
+                        }
+                        let PlaceRoot::Local(parent) = loan.place.root else {
+                            ok = false;
+                            break;
+                        };
+                        match single_parent {
+                            None => single_parent = Some(parent),
+                            Some(prev) if prev == parent => {}
+                            Some(_) => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    let Some(parent) = single_parent.filter(|_| ok) else {
+                        break;
+                    };
+                    if seen.contains(&parent) {
+                        break;
+                    }
+                    seen.push(parent);
+                    exclusive_borrow_ancestors.push((parent, ai));
+                    cur = parent;
+                }
             }
         }
         for l_idx in live_after.iter() {
@@ -2224,6 +2300,21 @@ impl Kernel<'_> {
                 Some((cl, mask)) if cl == l => mask,
                 _ => 0,
             };
+            if let Some(&(_, owner_ai)) = exclusive_borrow_ancestors
+                .iter()
+                .find(|&&(anc, _)| anc == l)
+            {
+                let mut other_mutated = base_mutated.clone();
+                for (aj, am) in &arg_mutated {
+                    if *aj != owner_ai {
+                        other_mutated.union_with(am);
+                    }
+                }
+                if !other_mutated.is_empty() {
+                    self.check_place_ref_conflict(state, &Place::local(l), &other_mutated, skip)?;
+                }
+                continue;
+            }
             self.check_place_ref_conflict(state, &Place::local(l), &mutated, skip)?;
         }
 

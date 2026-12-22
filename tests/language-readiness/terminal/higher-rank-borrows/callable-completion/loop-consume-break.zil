@@ -2,7 +2,7 @@ extern "C" fn putchar(code:i32)->i32;
 struct Tag<@s>{p:i64^s}
 struct Mark{code:i32}
 impl Drop for Mark{fn drop(self~) {unsafe{putchar(self.code)}}}
-fn helper<@s,F:FnOnce(Tag<@s>^)->i32>(f:F,x:Tag<@s>^,count:i32)->i32{
+fn helper<@s,F:Fn(Tag<@s>^)->i32>(f:F,x:Tag<@s>^,count:i32)->i32{
     var n=0;
     var result=0;
     while n<count{

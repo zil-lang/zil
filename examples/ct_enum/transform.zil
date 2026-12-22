@@ -1,7 +1,7 @@
 import model
 
 fn apply(token: model.Token, byte: u8) -> u8 {
-    match token {
+    token match {
         model.Token.Empty() => { return byte },
         model.Token.Byte(extra) => { return u8((i64(byte) + i64(extra)) % 256) },
         model.Token.Pair(left, right) => {
@@ -11,7 +11,7 @@ fn apply(token: model.Token, byte: u8) -> u8 {
 }
 
 pub fn run(plan: model.Plan, byte: u8) -> u8 {
-    match plan {
+    plan match {
         model.Plan.None() => { return u8(0) },
         model.Plan.Ready(rule) => {
             let first = apply(rule.fallback, byte)

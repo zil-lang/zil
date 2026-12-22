@@ -51,7 +51,7 @@ fn push_handle(dst: Vec<jobs.JobHandle>~, h: jobs.JobHandle) -> void!jobs.Schedu
     if !dst.reserve(next) {
         return jobs.SchedulerError.Allocation
     }
-    match dst.try_push(h) {
+    dst.try_push(h) match {
         .err(_) => { return jobs.SchedulerError.Allocation },
         .ok(()) => { return () }
     }
@@ -69,14 +69,14 @@ fn step_slot<@w>(
     handle: jobs.JobHandle~,
     per_job_budget: i32,
 ) -> (Option<Task<@w, i32>>, SlotOutcome) {
-    match slot {
+    slot match {
         Option.None() => { return (Option.None(), SlotOutcome.Cancelled()) },
         Option.Some(task) => {
             handle.ticks_used += 1
             let done = chk: { task.is_ready() }
             if done {
                 let val = task.wait()
-                match handle.state {
+                handle.state match {
                     jobs.JobPhase.Running() => { jobs.mark_job_completed(handle, val) },
                     jobs.JobPhase.Queued() => {},
                     jobs.JobPhase.Completed() => {},
@@ -86,7 +86,7 @@ fn step_slot<@w>(
             }
             if per_job_budget > 0 && handle.ticks_used >= per_job_budget {
                 let _ = task.cancel()
-                match handle.state {
+                handle.state match {
                     jobs.JobPhase.Running() => { jobs.mark_job_cancelled(handle) },
                     jobs.JobPhase.Queued() => { jobs.mark_job_cancelled(handle) },
                     jobs.JobPhase.Completed() => {},
@@ -106,7 +106,7 @@ fn apply_outcome(
     completed: i32~,
     cancelled: i32~,
 ) -> bool {
-    match out {
+    out match {
         SlotOutcome.Pending() => { return true },
         SlotOutcome.Completed(val) => {
             completed.* += 1
@@ -127,11 +127,11 @@ fn cancel_slot_if_alive<@w>(
     sinks: Vec<Box<dyn jobs.EventSink>>~,
     cancelled: i32~,
 ) {
-    match slot {
+    slot match {
         Option.None() => {},
         Option.Some(task) => {
             let _ = task.cancel()
-            match handle.state {
+            handle.state match {
                 jobs.JobPhase.Running() => {
                     jobs.mark_job_cancelled(handle)
                     cancelled.* += 1
@@ -386,7 +386,7 @@ fn write_i32(v: i32) {
 fn print_job_summary(h: jobs.JobHandle^) {
     let _ = io.print("JOB ")
     write_i32(h.id)
-    match h.state {
+    h.state match {
         jobs.JobPhase.Completed() => {
             let _ = io.print(" COMPLETED value=")
             write_i32(h.result)

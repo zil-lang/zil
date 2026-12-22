@@ -32,5 +32,5 @@ fn entry()->i32!MutexCreateError{
     return run(cell^)
 }
 fn main()->i32{
-    match entry(){.ok(value)=>{return value},.err(_)=>{return 91}}
+    entry() match {.ok(value)=>{return value},.err(_)=>{return 91}}
 }

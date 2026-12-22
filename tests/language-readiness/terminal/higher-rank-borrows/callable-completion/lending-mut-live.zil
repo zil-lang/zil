@@ -1,5 +1,5 @@
 struct Tag<@s>{p:i64^s}
-fn peek<@s,@env,F:FnMut(Tag<@s>^)->i32^>(f:F~env,x:Tag<@s>^)->i32^env{return f(x)}
+fn peek<@s,@env,F:Fn~(Tag<@s>^)->i32^>(f:F~env,x:Tag<@s>^)->i32^env{return f(x)}
 fn counter<@s>(left:Tag<@s>^)->i32{
     var value=3;
     var f=move(p:Tag<@s>^)=>{let observed=p.p.*+left.p.*;observed;value+=1;return value^};

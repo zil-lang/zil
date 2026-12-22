@@ -1,7 +1,7 @@
 import helpers
 struct Ticket { code: i32 }
 impl Drop for Ticket { fn drop(self~) { helpers.emit(self.code) } }
-pub fn make() -> impl FnMut([u8]~, i32~) -> i32 {
+pub fn make() -> #Fn~([u8]~, i32~) -> i32 {
     let ticket = Ticket { code: 72 }
     let history = Vec.new()
     return move (window: [u8]~, counter: i32~) => {

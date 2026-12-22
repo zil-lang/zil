@@ -80,7 +80,7 @@ fn count_occurrences(text: string.String^, needle: [u8]^) -> i64 {
     var pos: i64 = 0
     let total_scalars = string.scalar_len(text)
     while pos <= total_scalars {
-        match string.find_from(text, needle, pos) {
+        string.find_from(text, needle, pos) match {
             .err(_) => { break },
             .ok(found) => {
                 if found < 0 { break }
@@ -105,7 +105,7 @@ fn append_bytes(buf: Vec<u8>~, data: [u8]^) -> void!TransformError {
     }
     var i: i64 = 0
     while i < data.len() {
-        match buf.try_push(data[i]) {
+        buf.try_push(data[i]) match {
             .ok(()) => {},
             .err(_) => { return TransformError.Allocation }
         }
@@ -123,7 +123,7 @@ fn uppercase_ascii(src: [u8]^) -> Vec<u8>!TransformError {
         if b >= 97u8 && b <= 122u8 {
             b = b - 32u8
         }
-        match out.try_push(b) {
+        out.try_push(b) match {
             .ok(()) => {},
             .err(_) => { return TransformError.Allocation }
         }
@@ -145,9 +145,9 @@ fn compute_checksum(data: [u8]^) -> u64 {
 pub fn process_text(raw: [u8]^) -> TransformedFile!TransformError {
     let byte_limit: i64 = 1048576
     var doc = string.empty()
-    match string.from_utf8(raw, byte_limit) {
+    string.from_utf8(raw, byte_limit) match {
         .err(e) => {
-            match e {
+            e match {
                 string.Error.InvalidUtf8() => { return TransformError.InvalidUtf8 },
                 string.Error.Allocation() => { return TransformError.Allocation },
                 _ => { return TransformError.Capacity }
@@ -156,7 +156,7 @@ pub fn process_text(raw: [u8]^) -> TransformedFile!TransformError {
         .ok(s) => { doc = s }
     }
 
-    match string.lines(doc^, byte_limit) {
+    string.lines(doc^, byte_limit) match {
         .err(_) => { return TransformError.Capacity },
         .ok(line_store) => {
             var out: Vec<u8> = Vec.new()
@@ -166,17 +166,17 @@ pub fn process_text(raw: [u8]^) -> TransformedFile!TransformError {
             var idx: i64 = 0
             while idx < line_store.len() {
                 let raw_line = line_store.at(idx)
-                match string.trim(raw_line, byte_limit) {
+                string.trim(raw_line, byte_limit) match {
                     .err(_) => { return TransformError.Capacity },
                     .ok(trimmed) => {
                         if !string.is_empty(trimmed^) {
                             let upper_buf = uppercase_ascii(string.as_bytes(trimmed^))!
-                            match string.from_utf8(upper_buf.as_slice(), byte_limit) {
+                            string.from_utf8(upper_buf.as_slice(), byte_limit) match {
                                 .err(_) => { return TransformError.InvalidUtf8 },
                                 .ok(upper_str) => {
                                     let secret_hits = count_occurrences(upper_str^, "SECRET")
                                     total_redacted += secret_hits
-                                    match string.replace_all(upper_str^, "SECRET", "[REDACTED]", byte_limit) {
+                                    string.replace_all(upper_str^, "SECRET", "[REDACTED]", byte_limit) match {
                                         .err(_) => { return TransformError.Capacity },
                                         .ok(redacted_str) => {
                                             let line_bytes = string.as_bytes(redacted_str^)

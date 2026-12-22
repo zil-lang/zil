@@ -29,16 +29,16 @@ fn emit_count(value:i64)->void!io.Error {
 }
 
 fn main()->i32 {
-    match read_input() {
+    read_input() match {
         .err(_)=>{return 3},
         .ok(raw)=>{
-            match string.from_utf8(raw.as_slice(),4096) {
+            string.from_utf8(raw.as_slice(),4096) match {
                 .err(_)=>{return 2},
                 .ok(text)=>{
-                    match occurrences(text^) {
+                    occurrences(text^) match {
                         .err(_)=>{return 5},
                         .ok(count)=>{
-                            match emit_count(count) {
+                            emit_count(count) match {
                                 .err(_)=>{return 6},
                                 .ok(())=>{return 0}
                             }

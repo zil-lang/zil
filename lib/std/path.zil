@@ -8,7 +8,7 @@ fn copy_bytes(src: [u8]^) -> Vec<u8>!io.Error {
     if !out.reserve(src.len()) { return io.Error.Allocation }
     var at: i64 = 0
     while at < src.len() {
-        match out.try_push(src[at]) {
+        out.try_push(src[at]) match {
             .ok(_) => {},
             .err(_) => { return io.Error.InvalidResult }
         }
@@ -26,7 +26,7 @@ fn push_seg_growing(stack: Vec<Segment>~, seg: Segment) -> void!io.Error {
         if cap >= 8 { next = cap * 2 }
         if !stack.reserve(next) { return io.Error.Allocation }
     }
-    match stack.try_push(seg) {
+    stack.try_push(seg) match {
         .ok(_) => { return () },
         .err(_) => { return io.Error.Allocation }
     }
@@ -53,21 +53,21 @@ pub fn join(base: [u8]^, child: [u8]^) -> Vec<u8>!io.Error {
     if !out.reserve(total) { return io.Error.Allocation }
     var at: i64 = 0
     while at < base.len() {
-        match out.try_push(base[at]) {
+        out.try_push(base[at]) match {
             .ok(_) => {},
             .err(_) => { return io.Error.InvalidResult }
         }
         at += 1
     }
     if need_sep {
-        match out.try_push(47u8) {
+        out.try_push(47u8) match {
             .ok(_) => {},
             .err(_) => { return io.Error.InvalidResult }
         }
     }
     at = 0
     while at < child.len() {
-        match out.try_push(child[at]) {
+        out.try_push(child[at]) match {
             .ok(_) => {},
             .err(_) => { return io.Error.InvalidResult }
         }
@@ -156,7 +156,7 @@ pub fn normalize(path: [u8]^) -> Vec<u8>!io.Error {
         if !out.reserve(1) { return io.Error.Allocation }
         var ch: u8 = 46u8
         if is_abs { ch = 47u8 }
-        match out.try_push(ch) {
+        out.try_push(ch) match {
             .ok(_) => {},
             .err(_) => { return io.Error.InvalidResult }
         }
@@ -179,7 +179,7 @@ pub fn normalize(path: [u8]^) -> Vec<u8>!io.Error {
     var out: Vec<u8> = Vec.new()
     if !out.reserve(total) { return io.Error.Allocation }
     if is_abs {
-        match out.try_push(47u8) {
+        out.try_push(47u8) match {
             .ok(_) => {},
             .err(_) => { return io.Error.InvalidResult }
         }
@@ -187,7 +187,7 @@ pub fn normalize(path: [u8]^) -> Vec<u8>!io.Error {
     idx = 0
     while idx < count {
         if idx > 0 {
-            match out.try_push(47u8) {
+            out.try_push(47u8) match {
                 .ok(_) => {},
                 .err(_) => { return io.Error.InvalidResult }
             }
@@ -195,7 +195,7 @@ pub fn normalize(path: [u8]^) -> Vec<u8>!io.Error {
         let seg = stack.at(idx).*
         var pos = seg.start
         while pos < seg.end {
-            match out.try_push(path[pos]) {
+            out.try_push(path[pos]) match {
                 .ok(_) => {},
                 .err(_) => { return io.Error.InvalidResult }
             }

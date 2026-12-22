@@ -5,13 +5,13 @@ impl Drop for Ticket { fn drop(self~) { portable.emit(self.code) } }
 struct Item { ticket: Ticket; value: i32 }
 struct Bag { items: Vec<Item>; side: Ticket }
 
-pub fn observer() -> impl Fn() -> i32 {
+pub fn observer() -> #Fn^() -> i32 {
     let items: Vec<Item> = Vec.new()
     let child = move () => { return i32(items.len()) }
     return move () => { return child() }
 }
 
-pub fn active(label: i32) -> impl FnMut([u8]~) -> i32 {
+pub fn active(label: i32) -> #Fn~([u8]~) -> i32 {
     let items: Vec<Item> = Vec.new()
     let bag = Bag { items: items, side: Ticket { code: label + 32 } }
     return move (values: [u8]~) => {
@@ -30,7 +30,7 @@ pub fn active(label: i32) -> impl FnMut([u8]~) -> i32 {
     }
 }
 
-pub fn once(label: i32) -> impl FnOnce() -> i32 {
+pub fn once(label: i32) -> #Fn() -> i32 {
     let ticket = Ticket { code: label + 32 }
     let items: Vec<Item> = Vec.new()
     return move () => {

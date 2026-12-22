@@ -11,4 +11,4 @@ fn work()->i32!F{
     target.*=assemble(R{code:66},fail()!);
     return packet.n
 }
-fn main()->i32{match work(){.ok(_)=>{return 0},.err(_)=>{return 42}}}
+fn main()->i32{work() match {.ok(_)=>{return 0},.err(_)=>{return 42}}}

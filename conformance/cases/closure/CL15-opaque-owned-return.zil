@@ -1,4 +1,4 @@
-fn make(value: i64) -> impl Fn() -> i64 {
+fn make(value: i64) -> #Fn^() -> i64 {
     return move () => value
 }
 fn check() -> i64 {

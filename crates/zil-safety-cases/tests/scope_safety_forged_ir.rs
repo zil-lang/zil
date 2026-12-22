@@ -624,7 +624,7 @@ fn bad_after_join(flag: bool) -> i32 {
     } else {
         k = 2
     }
-    match escaped {
+    escaped match {
         Option.Some(h) => { return h.val + k }
         Option.None() => { return k }
     }
@@ -1571,7 +1571,7 @@ fn forged_go_spawn_capturing_sync_only_is_rejected_by_checker() {
     // must reject any `GoSpawn` whose closure captures a `SyncOnly` type (`MutexGuard`).
     let src = r#"
 fn main() -> i32 {
-    match mutex_create(1) {
+    mutex_create(1) match {
         .ok(m) => {
             let g = mutex_lock(m^)
             mutex_unlock(g)

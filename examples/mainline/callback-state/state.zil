@@ -6,7 +6,7 @@ pub struct State<T,F> {
     ready: bool
 }
 
-pub fn pack<T: Copy, F: FnMut([u8]~) -> i32>(
+pub fn pack<T: Copy, F: Fn~([u8]~) -> i32>(
     first: F, second: F, tag: T
 ) -> State<T,F> {
     let storage = Vec.new()
@@ -16,11 +16,11 @@ pub fn pack<T: Copy, F: FnMut([u8]~) -> i32>(
     }
 }
 
-fn relay<T: Copy, G: FnMut([u8]~) -> i32>(state: State<T,G>) -> State<T,G> {
+fn relay<T: Copy, G: Fn~([u8]~) -> i32>(state: State<T,G>) -> State<T,G> {
     return state
 }
 
-fn both<F: FnMut([u8]~) -> i32>(
+fn both<F: Fn~([u8]~) -> i32>(
     first: F~, second: F~, values: [u8]~, expected: i32
 ) -> i32 {
     let a = first(values)
@@ -32,7 +32,7 @@ fn both<F: FnMut([u8]~) -> i32>(
     return 0
 }
 
-pub fn drive<T: Copy, G: FnMut([u8]~) -> i32>(
+pub fn drive<T: Copy, G: Fn~([u8]~) -> i32>(
     state: State<T,G>, values: [u8]~, count: i32
 ) -> (i32, T) {
     var current = relay(state)

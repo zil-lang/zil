@@ -33,7 +33,7 @@ fn pop(items: Vec<Sample>~) -> Option<Sample> { return items.pop() }
 fn main() -> i32 {
     var items: Vec<Sample> = Vec.new()
     if items.len() != 0 || items.capacity() != 0 { return 1 }
-    match items.pop() { Option.Some(_) => { return 2 }, Option.None() => {} }
+    items.pop() match { Option.Some(_) => { return 2 }, Option.None() => {} }
     if !items.reserve(2) { return 3 }
     var first = sample(41)
     let first_copy = copy(first)
@@ -47,10 +47,10 @@ fn main() -> i32 {
     if !intact(items.at(0).*, 41) || !intact(items.at(1).*, 42) { return 13 }
     let popped = pop(items~)
     let popped_copy = copy(popped)
-    match popped { Option.Some(value) => { if !intact(value, 42) { return 14 } }, Option.None() => { return 15 } }
-    match popped_copy { Option.Some(value) => { if !intact(value, 42) { return 16 } }, Option.None() => { return 17 } }
-    match items.pop() { Option.Some(value) => { if !intact(value, 41) { return 18 } }, Option.None() => { return 19 } }
-    match items.pop() { Option.Some(_) => { return 20 }, Option.None() => {} }
+    popped match { Option.Some(value) => { if !intact(value, 42) { return 14 } }, Option.None() => { return 15 } }
+    popped_copy match { Option.Some(value) => { if !intact(value, 42) { return 16 } }, Option.None() => { return 17 } }
+    items.pop() match { Option.Some(value) => { if !intact(value, 41) { return 18 } }, Option.None() => { return 19 } }
+    items.pop() match { Option.Some(_) => { return 20 }, Option.None() => {} }
     if items.len() != 0 || items.capacity() != 2 { return 21 }
     unsafe { putchar(80); putchar(79); putchar(68); putchar(10) }
     return 0

@@ -158,7 +158,8 @@ pub(crate) fn extract_type_tail(ty: &ast::TypeRef) -> Option<&str> {
         | ast::TypeKind::ForeignFunction { .. }
         | ast::TypeKind::Union(_)
         | ast::TypeKind::ForScope { .. }
-        | ast::TypeKind::Impl(_)
+        | ast::TypeKind::AnonymousBound(_)
+        | ast::TypeKind::Callable { .. }
         | ast::TypeKind::MetaEval(_)
         | ast::TypeKind::MetaSplice(_)
         | ast::TypeKind::MetaBlock(_) => None,
@@ -190,7 +191,8 @@ fn extract_type_path(ty: &ast::TypeRef) -> Option<&[String]> {
         | ast::TypeKind::ForeignFunction { .. }
         | ast::TypeKind::Union(_)
         | ast::TypeKind::ForScope { .. }
-        | ast::TypeKind::Impl(_)
+        | ast::TypeKind::AnonymousBound(_)
+        | ast::TypeKind::Callable { .. }
         | ast::TypeKind::MetaEval(_)
         | ast::TypeKind::MetaSplice(_)
         | ast::TypeKind::MetaBlock(_) => None,
@@ -445,7 +447,8 @@ fn ty_is_ref(ty: &ast::TypeRef) -> bool {
         | ast::TypeKind::ForeignFunction { .. }
         | ast::TypeKind::Union(_)
         | ast::TypeKind::ForScope { .. }
-        | ast::TypeKind::Impl(_)
+        | ast::TypeKind::AnonymousBound(_)
+        | ast::TypeKind::Callable { .. }
         | ast::TypeKind::MetaEval(_)
         | ast::TypeKind::MetaSplice(_)
         | ast::TypeKind::MetaBlock(_) => false,
@@ -767,6 +770,7 @@ impl<'a> CallWalker<'a, '_> {
             | ast::ExprKind::TypeApply { .. }
             | ast::ExprKind::Member { .. }
             | ast::ExprKind::OptionalChain { .. }
+            | ast::ExprKind::Match { .. }
             | ast::ExprKind::Select { .. }
             | ast::ExprKind::Go { .. }
             | ast::ExprKind::Closure { .. }
@@ -850,6 +854,7 @@ impl<'a> CallWalker<'a, '_> {
             | ast::ExprKind::Member { .. }
             | ast::ExprKind::OptionalChain { .. }
             | ast::ExprKind::If { .. }
+            | ast::ExprKind::Match { .. }
             | ast::ExprKind::Select { .. }
             | ast::ExprKind::Go { .. }
             | ast::ExprKind::Closure { .. }
@@ -966,6 +971,7 @@ impl<'a> CallWalker<'a, '_> {
                     | ast::ExprKind::Member { .. }
                     | ast::ExprKind::OptionalChain { .. }
                     | ast::ExprKind::If { .. }
+                    | ast::ExprKind::Match { .. }
                     | ast::ExprKind::Select { .. }
                     | ast::ExprKind::Go { .. }
                     | ast::ExprKind::Closure { .. }
@@ -1000,6 +1006,7 @@ impl<'a> CallWalker<'a, '_> {
             | ast::ExprKind::Member { .. }
             | ast::ExprKind::OptionalChain { .. }
             | ast::ExprKind::If { .. }
+            | ast::ExprKind::Match { .. }
             | ast::ExprKind::Select { .. }
             | ast::ExprKind::Closure { .. }
             | ast::ExprKind::Tuple(_)
@@ -1262,6 +1269,7 @@ impl<'a> CallWalker<'a, '_> {
             | ast::ExprKind::Member { .. }
             | ast::ExprKind::OptionalChain { .. }
             | ast::ExprKind::If { .. }
+            | ast::ExprKind::Match { .. }
             | ast::ExprKind::Select { .. }
             | ast::ExprKind::Go { .. }
             | ast::ExprKind::Closure { .. }
@@ -1332,6 +1340,7 @@ impl<'a> CallWalker<'a, '_> {
             | ast::ExprKind::TypeApply { .. }
             | ast::ExprKind::Member { .. }
             | ast::ExprKind::OptionalChain { .. }
+            | ast::ExprKind::Match { .. }
             | ast::ExprKind::Select { .. }
             | ast::ExprKind::Go { .. }
             | ast::ExprKind::Tuple(_)
@@ -1385,6 +1394,10 @@ impl<'a> CallWalker<'a, '_> {
         match a {
             ast::ArrowBody::Expression(e) => self.walk_expr(e),
             ast::ArrowBody::Block(b) => self.walk_block(b),
+            ast::ArrowBody::ValueBlock { block, tail, .. } => {
+                self.walk_block(block);
+                self.walk_expr(tail);
+            }
         }
     }
 
@@ -1450,15 +1463,6 @@ impl<'a> CallWalker<'a, '_> {
                 }
                 self.walk_block(body);
             }
-            ast::StmtKind::Match { value, arms } => {
-                self.walk_expr(value);
-                for a in arms {
-                    if let Some(g) = &a.guard {
-                        self.walk_expr(g);
-                    }
-                    self.walk_arrow(&a.body);
-                }
-            }
             ast::StmtKind::Assign { target, value, .. } => {
                 self.walk_expr(target);
                 self.walk_expr(value);
@@ -1487,6 +1491,15 @@ impl<'a> CallWalker<'a, '_> {
             // `go` introduces an implicit task-scope wait at scope exit, which suspends.
             ast::ExprKind::Go { .. } => {
                 self.info.direct_suspend = true;
+            }
+            ast::ExprKind::Match { value, arms } => {
+                self.walk_expr(value);
+                for a in arms {
+                    if let Some(g) = &a.guard {
+                        self.walk_expr(g);
+                    }
+                    self.walk_arrow(&a.body);
+                }
             }
             ast::ExprKind::Select { arms } => {
                 self.info.direct_suspend = true;

@@ -30,13 +30,13 @@ fn c_path(path: [u8]^) -> Vec<u8>!RemoveError {
     if !encoded.reserve(path.len() + 1) { return RemoveError.Allocation }
     at = 0
     while at < path.len() {
-        match encoded.try_push(path[at]) {
+        encoded.try_push(path[at]) match {
             .ok(_) => {},
             .err(_) => { return RemoveError.InvalidResult }
         }
         at += 1
     }
-    match encoded.try_push(0u8) {
+    encoded.try_push(0u8) match {
         .ok(_) => {},
         .err(_) => { return RemoveError.InvalidResult }
     }
@@ -54,13 +54,13 @@ fn io_c_path(path: [u8]^) -> Vec<u8>!io.Error {
     if !encoded.reserve(path.len() + 1) { return io.Error.Allocation }
     at = 0
     while at < path.len() {
-        match encoded.try_push(path[at]) {
+        encoded.try_push(path[at]) match {
             .ok(_) => {},
             .err(_) => { return io.Error.InvalidResult }
         }
         at += 1
     }
-    match encoded.try_push(0u8) {
+    encoded.try_push(0u8) match {
         .ok(_) => {},
         .err(_) => { return io.Error.InvalidResult }
     }
@@ -81,7 +81,7 @@ fn ensure_scratch_len(scratch: Vec<u8>~, target: i64) -> bool {
         if !scratch.reserve(target) { return false }
         var at = cur
         while at < target {
-            match scratch.try_push(0u8) {
+            scratch.try_push(0u8) match {
                 .ok(_) => {},
                 .err(_) => { return false }
             }
@@ -100,7 +100,7 @@ fn push_entry_growing(entries: Vec<Vec<u8>>~, item: Vec<u8>) -> void!io.Error {
         if cap >= 8 { next = cap * 2 }
         if !entries.reserve(next) { return io.Error.Allocation }
     }
-    match entries.try_push(item) {
+    entries.try_push(item) match {
         .ok(_) => { return () },
         .err(_) => { return io.Error.Allocation }
     }
@@ -120,7 +120,7 @@ fn extract_dirent(scratch: Vec<u8>^, reclen: i64) -> Option<Vec<u8>>!io.Error {
     if !item.reserve(name_len) { return io.Error.Allocation }
     var at: i64 = 0
     while at < name_len {
-        match item.try_push(view[19 + at]) {
+        item.try_push(view[19 + at]) match {
             .ok(_) => {},
             .err(_) => { return io.Error.InvalidResult }
         }
@@ -144,7 +144,7 @@ pub fn write_bytes(path: [u8]^, data: [u8]^) -> void!io.Error {
 
 // Returns true iff path exists (F_OK = 0); returns false on empty path or embedded NUL.
 pub fn exists(path: [u8]^) -> bool {
-    match c_path(path) {
+    c_path(path) match {
         .err(_) => { return false },
         .ok(name) => {
             let view = name.as_slice()
@@ -186,7 +186,7 @@ pub fn metadata(path: [u8]^) -> Metadata!io.Error {
 
 // Returns true iff path exists and refers to a directory.
 pub fn is_dir(path: [u8]^) -> bool {
-    match metadata(path) {
+    metadata(path) match {
         .err(_) => { return false },
         .ok(meta) => { return meta.is_dir }
     }
@@ -194,7 +194,7 @@ pub fn is_dir(path: [u8]^) -> bool {
 
 // Returns true iff path exists and refers to a regular file.
 pub fn is_file(path: [u8]^) -> bool {
-    match metadata(path) {
+    metadata(path) match {
         .err(_) => { return false },
         .ok(meta) => { return meta.is_file }
     }
@@ -307,7 +307,7 @@ pub fn read_dir(path: [u8]^) -> Vec<Vec<u8>>!io.Error {
         if reclen <= 19 { return io.Error.InvalidResult }
         if !ensure_scratch_len(scratch~, reclen) { return io.Error.Allocation }
         copy_from_c(scratch~, entry, usize(reclen))
-        match extract_dirent(scratch^, reclen)! {
+        extract_dirent(scratch^, reclen)! match {
             Option.None() => {},
             Option.Some(item) => {
                 push_entry_growing(entries~, item)!

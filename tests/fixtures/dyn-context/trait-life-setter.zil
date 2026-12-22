@@ -15,7 +15,7 @@ fn update<@a>(owner:Box<dyn Set<@a>,Context<@a>>~,next:i32^a){
     owner.set(next)
 }
 fn run<@a>(initial:i32^a,next:i32^a)->i32{
-    match create(initial){
+    create(initial) match {
         .err(_)=>{return 42},
         .ok(value)=>{
             var owner=value

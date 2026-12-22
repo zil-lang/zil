@@ -6,7 +6,7 @@ pub struct OwningEntries<K, V> { items: Vec<Entry<K, V>> }
 
 fn move_suffix<T>(source: Vec<T>~, destination: Vec<T>~, length: i64) -> i32!void {
     while source.len() > length {
-        match source.pop() {
+        source.pop() match {
             Option.None() => { return () },
             Option.Some(value) => { destination.push(value) }
         }
@@ -31,16 +31,16 @@ fn vec_remove_at<T>(items: Vec<T>~, index: i64) -> T!void {
     var suffix: Vec<T> = Vec.new()
     if !suffix.reserve(length - index - 1) { return () }
     while items.len() > index + 1 {
-        match items.pop() {
+        items.pop() match {
             Option.None() => { return () },
             Option.Some(value) => { suffix.push(value) }
         }
     }
-    match items.pop() {
+    items.pop() match {
         Option.None() => { return () },
         Option.Some(removed) => {
             while suffix.len() > 0 {
-                match suffix.pop() {
+                suffix.pop() match {
                     Option.None() => { return () },
                     Option.Some(value) => { items.push(value) }
                 }

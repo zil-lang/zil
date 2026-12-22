@@ -11,7 +11,7 @@ impl owning_map.KeyEq for Key { fn same(self: Self^, other: Self^) -> bool { ret
 struct Value { ticket: Ticket; number: i64 }
 
 fn inspect<@s>(found: Option<Value^s>) -> i64 {
-    match found {
+    found match {
         Option.Some(value) => { return value.number }
         Option.None() => { return -1 }
     }
@@ -21,7 +21,7 @@ fn result() -> i64 {
     var map = owning_map.new::<Key, Value>()
     let key = Key { ticket: Ticket { code: 65 }, id: 7 }
     let value = Value { ticket: Ticket { code: 66 }, number: 42 }
-    match owning_map.insert_or_replace::<Key, Value>(map~, owning_entries.Entry::<Key, Value> { key: key, value: value }) {
+    owning_map.insert_or_replace::<Key, Value>(map~, owning_entries.Entry::<Key, Value> { key: key, value: value }) match {
         .ok(_) => {}
         .err(_) => { return 1 }
     }

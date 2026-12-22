@@ -8,7 +8,7 @@ fn consume(event:Event)->i32{return event.mark.n+i32(event.bytes.len())}
 struct Reply{mark:Mark;bytes:Vec<u8>}
 fn reply(event:Event)->Reply{return Reply{mark:event.mark,bytes:event.bytes}}
 fn render(reply:Reply)->i32{return reply.mark.n+i32(reply.bytes.len())}
-fn dispatch<H:FnOnce(Event)->Reply>(handler:H,event:Event)->Reply{return handler(event)}
+fn dispatch<H:Fn(Event)->Reply>(handler:H,event:Event)->Reply{return handler(event)}
 fn prepare()->Event!Fault{
     let mark=Mark{n:3}
     let bytes=Vec.new()
@@ -16,7 +16,7 @@ fn prepare()->Event!Fault{
     bytes.push(86u8)
     return Event{mark:mark,bytes:bytes}
 }
-fn run<F:FnMut(i32)->i32>(f:F~)->i32!Fault{
+fn run<F:Fn~(i32)->i32>(f:F~)->i32!Fault{
     let event=prepare()!
     let body=move ()->i32=>{
         let handler=(event:Event)->Reply=>reply(event)

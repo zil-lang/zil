@@ -2,7 +2,7 @@ enum Inner { Pair(i32,i32), None }
 enum Outer { Nested(Inner), None }
 fn result()->i32 {
   var value=Outer.Nested(Inner.Pair(20,22));
-  match value {
+  value match {
     Outer.Nested(Inner.Pair(left~,right~))=>{
       left.*+=right.*;
       return left.*

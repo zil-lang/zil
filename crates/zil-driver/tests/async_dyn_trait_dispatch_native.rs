@@ -278,17 +278,17 @@ fn run() -> i64!DynCreateError {
     let r2 = dispatch_mut(ac~, 4i64)
     let r3 = dispatch_mut(ac~, -1i64)
     var mut_ok = -1i64
-    match r1 {
+    r1 match {
         .ok(v) => { mut_ok = v }
         .err(_) => {}
     }
     var mut_async_ok = -1i64
-    match r2 {
+    r2 match {
         .ok(v) => { mut_async_ok = v }
         .err(_) => {}
     }
     var mut_async_err = 0i64
-    match r3 {
+    r3 match {
         .ok(_) => {}
         .err(_) => { mut_async_err = 1i64 }
     }
@@ -328,7 +328,7 @@ fn run() -> i64!DynCreateError {
 }
 
 fn main() -> i32 {
-    match run() {
+    run() match {
         .ok(code) => { return i32(code) }
         .err(_) => { return 99 }
     }
@@ -433,7 +433,7 @@ impl Outer for NestOuter {
     }
 }
 
-fn invoke_with_cb<F: FnMut(i64) -> i64>(o: Box<dyn Outer>~, x: i64, cb: F~) -> i64 {
+fn invoke_with_cb<F: Fn~(i64) -> i64>(o: Box<dyn Outer>~, x: i64, cb: F~) -> i64 {
     let a = o.run_step(x)
     return cb(a)
 }
@@ -517,7 +517,7 @@ fn run() -> i64!DynCreateError {
     task.sleep_ms(6u64)
     let cancelled = t.cancel()
     var is_none = false
-    match cancelled {
+    cancelled match {
         Option.Some(_) => { is_none = false }
         Option.None() => { is_none = true }
     }
@@ -529,7 +529,7 @@ fn run() -> i64!DynCreateError {
 }
 
 fn main() -> i32 {
-    match run() {
+    run() match {
         .ok(code) => { return i32(code) }
         .err(_) => { return 99 }
     }
@@ -599,7 +599,7 @@ fn run_all() -> i64!DynCreateError {
 }
 
 fn main() -> i32 {
-    match run_all() {
+    run_all() match {
         .ok(code) => { return i32(code) }
         .err(_) => { return 99 }
     }
@@ -733,7 +733,7 @@ fn run() -> i64!DynCreateError {
 }
 
 fn main() -> i32 {
-    match run() {
+    run() match {
         .ok(c) => { return i32(c) }
         .err(_) => { return 99 }
     }
@@ -775,7 +775,7 @@ fn run() -> i64!DynCreateError {
     return .ok(run_w(a~, 3i64) + run_w(b~, 4i64) + run_t(a^) + run_t(b^))
 }
 fn main() -> i32 {
-    match run() {
+    run() match {
         .ok(v) => { return i32(v) }
         .err(_) => { return 99 }
     }
@@ -810,7 +810,7 @@ struct S {}
 impl Op for S { fn run(self: Self^) -> i64 { return 1i64 } }
 fn f(o: Box<dyn Op>^) -> i64 { return sync { o.run() } }
 fn main() -> i32 {
-    match box_new::<dyn Op>(S {}) {
+    box_new::<dyn Op>(S {}) match {
         .ok(b) => { return i32(f(b^)) }
         .err(_) => { return 1 }
     }
@@ -833,7 +833,7 @@ struct S {}
 impl Op for S { fn run(self: Self^) -> i64 { return 1i64 } }
 fn f(o: Box<dyn Op>^) -> i64 with sync { return o.run() }
 fn main() -> i32 {
-    match box_new::<dyn Op>(S {}) {
+    box_new::<dyn Op>(S {}) match {
         .ok(b) => { return i32(f(b^)) }
         .err(_) => { return 1 }
     }
@@ -859,7 +859,7 @@ fn f(o: Box<dyn Op>^) -> i64 {
     return 0i64
 }
 fn main() -> i32 {
-    match box_new::<dyn Op>(S {}) {
+    box_new::<dyn Op>(S {}) match {
         .ok(b) => { return i32(f(b^)) }
         .err(_) => { return 1 }
     }
@@ -885,7 +885,7 @@ impl Drop for Holder {
     fn drop(self~) { let _ = self.op.run() }
 }
 fn main() -> i32 {
-    match box_new::<dyn Op>(S {}) {
+    box_new::<dyn Op>(S {}) match {
         .ok(b) => { let _h = Holder { op: b }; return 0 }
         .err(_) => { return 1 }
     }
@@ -948,7 +948,7 @@ trait Op { fn run(self: Self^) -> i64; }
 struct S {}
 impl Op for S { fn run(self: Self^) -> i64 { return 1i64 } }
 fn f(o: Box<dyn Op>^) -> i64 {
-    match mutex_create(1i64) {
+    mutex_create(1i64) match {
         .ok(m) => {
             var g = mutex_lock(m^)
             let v = o.run()
@@ -960,7 +960,7 @@ fn f(o: Box<dyn Op>^) -> i64 {
     }
 }
 fn main() -> i32 {
-    match box_new::<dyn Op>(S {}) {
+    box_new::<dyn Op>(S {}) match {
         .ok(b) => { return i32(f(b^)) }
         .err(_) => { return 1 }
     }
@@ -982,7 +982,7 @@ trait SyncOp { fn run(self: Self^) -> i64 with sync; }
 struct S {}
 impl SyncOp for S { fn run(self: Self^) -> i64 with sync { return 41i64 } }
 fn f(o: Box<dyn SyncOp>^) -> i64 {
-    match mutex_create(1i64) {
+    mutex_create(1i64) match {
         .ok(m) => {
             var g = mutex_lock(m^)
             let v = o.run()
@@ -994,7 +994,7 @@ fn f(o: Box<dyn SyncOp>^) -> i64 {
     }
 }
 fn main() -> i32 {
-    match box_new::<dyn SyncOp>(S {}) {
+    box_new::<dyn SyncOp>(S {}) match {
         .ok(b) => {
             if f(b^) == 42i64 { return 0 }
             return 1
@@ -1060,7 +1060,7 @@ struct S {}
 impl Op for S { fn run(self: Self^) -> i64 { return 1i64 } }
 fn call_op(o: Box<dyn Op>^) -> i64 { return o.run() }
 fn main() -> i32 {
-    match box_new::<dyn Op>(S {}) {
+    box_new::<dyn Op>(S {}) match {
         .ok(b) => { return i32(call_op(b^)) }
         .err(_) => { return 1 }
     }
@@ -1137,7 +1137,7 @@ fn run() -> i64!DynCreateError {
 }
 
 fn main() -> i32 {
-    match run() {
+    run() match {
         .ok(v) => { return i32(v) }
         .err(_) => { return 99 }
     }
@@ -1176,7 +1176,7 @@ impl Op for SyncS {
 }
 fn call_op(o: Box<dyn Op>^) -> i64 { return o.run() }
 fn main() -> i32 {
-    match box_new::<dyn Op>(SyncS { v: 1i64 }) {
+    box_new::<dyn Op>(SyncS { v: 1i64 }) match {
         .ok(b) => { return i32(call_op(b^)) }
         .err(_) => { return 99 }
     }

@@ -62,7 +62,7 @@ pub fn main() -> i32 {
     if total_before != 868 { return 11 }
 
     // `pop()` returns `Option<T>`.
-    match xs.pop() {
+    xs.pop() match {
         Option.Some(v) => {
             if v != 57 { return 12 }
         }
@@ -76,7 +76,7 @@ pub fn main() -> i32 {
     if xs.truncate(99) { return 17 }
     if !xs.reserve(32) { return 18 }
     if xs.capacity() < 32 { return 19 }
-    match xs.try_push(500) {
+    xs.try_push(500) match {
         .ok(_) => {}
         .err(_) => { return 20 }
     }
@@ -85,14 +85,14 @@ pub fn main() -> i32 {
     // `clear()` resets len to 0 and subsequent `pop()` is `None`.
     xs.clear()
     if !xs.is_empty() { return 22 }
-    match xs.pop() {
+    xs.pop() match {
         Option.None() => {}
         Option.Some(_) => { return 23 }
     }
 
     // `try_push()` on zero-capacity Vec returns `.err(val)`.
     var empty: Vec<i64> = Vec.new()
-    match empty.try_push(42) {
+    empty.try_push(42) match {
         .ok(_) => { return 24 }
         .err(returned) => {
             if returned != 42 { return 25 }
@@ -135,7 +135,7 @@ pub fn main() -> i32 {
         v.push(Tracker { counter: ptr, weight: 1000 })
 
         // Pop removes ownership without running Drop inside Vec; dropping `popped` runs Drop once.
-        match v.pop() {
+        v.pop() match {
             Option.Some(popped) => {
                 if dropped != 0 { return 1 }
                 if popped.weight != 1000 { return 2 }

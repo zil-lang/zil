@@ -34,7 +34,7 @@ pub fn key_at<@s, K: owning_map.KeyEq + owning_hash_map.KeyHash>(set: OwningHash
 // exactly once and retains the new representative, matching map replacement.
 pub fn insert<K: owning_map.KeyEq + owning_hash_map.KeyHash>(set: OwningHashSet<K>~, key: K) -> bool!K {
     let entry = owning_entries.Entry::<K, bool> { key: key, value: true }
-    match owning_hash_map.insert::<K, bool>(set.state~, entry) {
+    owning_hash_map.insert::<K, bool>(set.state~, entry) match {
         .err(original) => { return original.key },
         .ok(replaced) => { return !replaced }
     }

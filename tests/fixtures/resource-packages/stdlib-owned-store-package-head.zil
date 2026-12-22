@@ -7,7 +7,7 @@ fn fail(map:StringMap~,key:string.String)->i32!TextEntry {
 fn main()->i32 {
     let key=string.empty()
     var map:StringMap=StringMap{entries:Vec.new()}
-    match fail(map~,key) {
+    fail(map~,key) match {
         .ok(_)=>{return 0},
         .err(_)=>{return 1}
     }

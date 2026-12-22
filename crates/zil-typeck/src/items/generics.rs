@@ -95,72 +95,51 @@ pub(super) fn resolve_callable_bound(
     b: &ast::TypeRef,
     mid: ModIdx,
     scope: &[String],
+    lifetimes: &[String],
     modules: &[ModuleScope],
     mod_by_path: &HashMap<String, ModIdx>,
     adt_kinds: &[AdtKind],
+    self_ty: Option<Ty>,
     types: &mut Types,
     diags: &mut Vec<Diagnostic>,
 ) -> Option<(ClosureKind, Vec<Ty>, Ty)> {
-    let b = if let ast::TypeKind::ForScope { ty: inner, .. } = &b.kind {
-        inner.as_ref()
+    let mut inner_lifetimes: Vec<String>;
+    let (b, effective_lifetimes) = if let ast::TypeKind::ForScope {
+        scope: s,
+        ty: inner,
+    } = &b.kind
+    {
+        inner_lifetimes = lifetimes.to_vec();
+        inner_lifetimes.push(s.clone());
+        (inner.as_ref(), inner_lifetimes.as_slice())
     } else {
-        b
+        (b, lifetimes)
     };
-    let ast::TypeKind::Named { path, args } = &b.kind else {
-        return None;
-    };
-    let [name] = path.as_slice() else {
-        return None;
-    };
-    let kind = match name.as_str() {
-        "Fn" => ClosureKind::Fn,
-        "FnMut" => ClosureKind::FnMut,
-        "FnOnce" => ClosureKind::FnOnce,
-        _ => return None,
-    };
-    let [
-        ast::GenericArg::Type(params_ty),
-        ast::GenericArg::Type(ret_ty),
-    ] = args.as_slice()
+    let ast::TypeKind::Callable {
+        mode,
+        params: ast_params,
+        result: ast_result,
+    } = &b.kind
     else {
-        diags.push(diag::error(
-            diag::TYPE_ARGUMENT,
-            b.span,
-            "callable bound requires parameter list and return type",
-        ));
-        return Some((kind, Vec::new(), types.error()));
+        return None;
     };
-    let mut params = Vec::new();
-    if let ast::TypeKind::Tuple(items) = &params_ty.kind {
-        for p in items {
-            params.push(
-                resolve_type_in(
-                    p,
-                    mid,
-                    scope,
-                    modules,
-                    mod_by_path,
-                    adt_kinds,
-                    None,
-                    None,
-                    types,
-                )
-                .unwrap_or_else(|d| {
-                    diags.push(d);
-                    types.error()
-                }),
-            );
-        }
-    } else {
+    let kind = match mode {
+        ast::CallableMode::Shared => ClosureKind::Fn,
+        ast::CallableMode::Exclusive => ClosureKind::FnMut,
+        ast::CallableMode::Once => ClosureKind::FnOnce,
+    };
+    let mut params = Vec::with_capacity(ast_params.len());
+    for p in ast_params {
         params.push(
-            resolve_type_in(
-                params_ty,
+            resolve_type_with_lifetimes(
+                p,
                 mid,
                 scope,
+                effective_lifetimes,
                 modules,
                 mod_by_path,
                 adt_kinds,
-                None,
+                self_ty,
                 None,
                 types,
             )
@@ -170,14 +149,15 @@ pub(super) fn resolve_callable_bound(
             }),
         );
     }
-    let result = resolve_type_in(
-        ret_ty,
+    let result = resolve_type_with_lifetimes(
+        ast_result,
         mid,
         scope,
+        effective_lifetimes,
         modules,
         mod_by_path,
         adt_kinds,
-        None,
+        self_ty,
         None,
         types,
     )
@@ -186,6 +166,293 @@ pub(super) fn resolve_callable_bound(
         types.error()
     });
     Some((kind, params, result))
+}
+
+/// Walks parameter type annotations, desugaring each `#Trait` occurrence into an
+/// appended anonymous generic parameter (`__anon_k`) and rejecting nested `#Trait`
+/// inside callable signatures (`Fn^`/`Fn~`/`Fn`/`fn`) in v1 (`spec/traits.md §1.4`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn desugar_param_anonymous_bounds(
+    params: &[ast::Param],
+    generics: &mut Vec<GenericInfo>,
+    scope: &mut Vec<String>,
+    lifetimes: &[String],
+    mid: ModIdx,
+    modules: &[ModuleScope],
+    mod_by_path: &HashMap<String, ModIdx>,
+    adt_kinds: &[AdtKind],
+    self_ty: Option<Ty>,
+    types: &mut Types,
+    diags: &mut Vec<Diagnostic>,
+) -> HashMap<Span, u32> {
+    let mut anon_map = HashMap::new();
+    for p in params {
+        collect_anon_bounds_in_type(
+            &p.ty,
+            false,
+            &mut anon_map,
+            generics,
+            scope,
+            lifetimes,
+            mid,
+            modules,
+            mod_by_path,
+            adt_kinds,
+            self_ty,
+            types,
+            diags,
+        );
+    }
+    anon_map
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_anon_bounds_in_type(
+    t: &ast::TypeRef,
+    in_callable: bool,
+    anon_map: &mut HashMap<Span, u32>,
+    generics: &mut Vec<GenericInfo>,
+    scope: &mut Vec<String>,
+    lifetimes: &[String],
+    mid: ModIdx,
+    modules: &[ModuleScope],
+    mod_by_path: &HashMap<String, ModIdx>,
+    adt_kinds: &[AdtKind],
+    self_ty: Option<Ty>,
+    types: &mut Types,
+    diags: &mut Vec<Diagnostic>,
+) {
+    match &t.kind {
+        ast::TypeKind::AnonymousBound(bounds) => {
+            if in_callable {
+                diags.push(diag::error(
+                    "E-ANON-BOUND-NESTED-FN",
+                    t.span,
+                    "anonymous `#Trait` inside a callable parameter or return type is not supported; use a named generic parameter",
+                ));
+                return;
+            }
+            for b in bounds {
+                check_no_nested_anon_in_bound(b, diags);
+            }
+            let idx = generics.len() as u32;
+            let name = format!("__anon_{idx}");
+            let mut info = GenericInfo {
+                name: name.clone(),
+                copy: false,
+                maybe_linear: false,
+                send: false,
+                share: false,
+                traits: Vec::new(),
+                callable: None,
+                const_ty: None,
+            };
+            for b in bounds {
+                apply_single_bound_with_self(
+                    b,
+                    &mut info,
+                    mid,
+                    scope,
+                    lifetimes,
+                    modules,
+                    mod_by_path,
+                    adt_kinds,
+                    self_ty,
+                    types,
+                    diags,
+                );
+            }
+            generics.push(info);
+            scope.push(name);
+            anon_map.insert(t.span, idx);
+        }
+        ast::TypeKind::Callable { params, result, .. }
+        | ast::TypeKind::Function { params, result, .. }
+        | ast::TypeKind::ForeignFunction { params, result, .. } => {
+            for p in params {
+                collect_anon_bounds_in_type(
+                    p,
+                    true,
+                    anon_map,
+                    generics,
+                    scope,
+                    lifetimes,
+                    mid,
+                    modules,
+                    mod_by_path,
+                    adt_kinds,
+                    self_ty,
+                    types,
+                    diags,
+                );
+            }
+            collect_anon_bounds_in_type(
+                result,
+                true,
+                anon_map,
+                generics,
+                scope,
+                lifetimes,
+                mid,
+                modules,
+                mod_by_path,
+                adt_kinds,
+                self_ty,
+                types,
+                diags,
+            );
+        }
+        ast::TypeKind::Ref { ty, .. }
+        | ast::TypeKind::ScopePtr { ty, .. }
+        | ast::TypeKind::RawPtr { ty, .. }
+        | ast::TypeKind::Group(ty)
+        | ast::TypeKind::Optional { ty }
+        | ast::TypeKind::Relaxed(ty)
+        | ast::TypeKind::ForScope { ty, .. }
+        | ast::TypeKind::Array { element: ty, .. } => {
+            collect_anon_bounds_in_type(
+                ty,
+                in_callable,
+                anon_map,
+                generics,
+                scope,
+                lifetimes,
+                mid,
+                modules,
+                mod_by_path,
+                adt_kinds,
+                self_ty,
+                types,
+                diags,
+            );
+        }
+        ast::TypeKind::ErrorUnion { ok, err } => {
+            collect_anon_bounds_in_type(
+                ok,
+                in_callable,
+                anon_map,
+                generics,
+                scope,
+                lifetimes,
+                mid,
+                modules,
+                mod_by_path,
+                adt_kinds,
+                self_ty,
+                types,
+                diags,
+            );
+            collect_anon_bounds_in_type(
+                err,
+                in_callable,
+                anon_map,
+                generics,
+                scope,
+                lifetimes,
+                mid,
+                modules,
+                mod_by_path,
+                adt_kinds,
+                self_ty,
+                types,
+                diags,
+            );
+        }
+        ast::TypeKind::Tuple(ts) | ast::TypeKind::Union(ts) => {
+            for inner in ts {
+                collect_anon_bounds_in_type(
+                    inner,
+                    in_callable,
+                    anon_map,
+                    generics,
+                    scope,
+                    lifetimes,
+                    mid,
+                    modules,
+                    mod_by_path,
+                    adt_kinds,
+                    self_ty,
+                    types,
+                    diags,
+                );
+            }
+        }
+        ast::TypeKind::Named { args, .. } | ast::TypeKind::Dyn { args, .. } => {
+            for a in args {
+                if let ast::GenericArg::Type(inner) = a {
+                    collect_anon_bounds_in_type(
+                        inner,
+                        in_callable,
+                        anon_map,
+                        generics,
+                        scope,
+                        lifetimes,
+                        mid,
+                        modules,
+                        mod_by_path,
+                        adt_kinds,
+                        self_ty,
+                        types,
+                        diags,
+                    );
+                }
+            }
+        }
+        ast::TypeKind::MetaEval(_) | ast::TypeKind::MetaSplice(_) | ast::TypeKind::MetaBlock(_) => {
+        }
+    }
+}
+
+fn check_no_nested_anon_in_bound(t: &ast::TypeRef, diags: &mut Vec<Diagnostic>) {
+    match &t.kind {
+        ast::TypeKind::AnonymousBound(_) => {
+            diags.push(diag::error(
+                "E-ANON-BOUND-NESTED-FN",
+                t.span,
+                "nested anonymous `#Trait` inside a trait or callable bound is not supported; use a named generic parameter",
+            ));
+        }
+        ast::TypeKind::Callable { params, result, .. }
+        | ast::TypeKind::Function { params, result, .. }
+        | ast::TypeKind::ForeignFunction { params, result, .. } => {
+            for p in params {
+                check_no_nested_anon_in_bound(p, diags);
+            }
+            check_no_nested_anon_in_bound(result, diags);
+        }
+        ast::TypeKind::Ref { ty, .. }
+        | ast::TypeKind::ScopePtr { ty, .. }
+        | ast::TypeKind::RawPtr { ty, .. }
+        | ast::TypeKind::Group(ty)
+        | ast::TypeKind::Optional { ty }
+        | ast::TypeKind::Relaxed(ty)
+        | ast::TypeKind::ForScope { ty, .. }
+        | ast::TypeKind::Array { element: ty, .. } => check_no_nested_anon_in_bound(ty, diags),
+        ast::TypeKind::ErrorUnion { ok, err } => {
+            check_no_nested_anon_in_bound(ok, diags);
+            check_no_nested_anon_in_bound(err, diags);
+        }
+        ast::TypeKind::Tuple(ts) | ast::TypeKind::Union(ts) => {
+            for inner in ts {
+                check_no_nested_anon_in_bound(inner, diags);
+            }
+        }
+        ast::TypeKind::Named { args, .. } | ast::TypeKind::Dyn { args, .. } => {
+            for a in args {
+                match a {
+                    ast::GenericArg::Type(inner) => check_no_nested_anon_in_bound(inner, diags),
+                    ast::GenericArg::AssociatedBinding(b) => {
+                        if let ast::DynBindingKind::Type { value, .. } = &b.kind {
+                            check_no_nested_anon_in_bound(value, diags);
+                        }
+                    }
+                    ast::GenericArg::Scope(_) | ast::GenericArg::Const(_) => {}
+                }
+            }
+        }
+        ast::TypeKind::MetaEval(_) | ast::TypeKind::MetaSplice(_) | ast::TypeKind::MetaBlock(_) => {
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -296,9 +563,47 @@ pub(super) fn apply_single_bound(
     types: &mut Types,
     diags: &mut Vec<Diagnostic>,
 ) {
-    if let Some(c) =
-        resolve_callable_bound(b, mid, scope, modules, mod_by_path, adt_kinds, types, diags)
-    {
+    apply_single_bound_with_self(
+        b,
+        info,
+        mid,
+        scope,
+        lifetimes,
+        modules,
+        mod_by_path,
+        adt_kinds,
+        None,
+        types,
+        diags,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply_single_bound_with_self(
+    b: &ast::TypeRef,
+    info: &mut GenericInfo,
+    mid: ModIdx,
+    scope: &[String],
+    lifetimes: &[String],
+    modules: &[ModuleScope],
+    mod_by_path: &HashMap<String, ModIdx>,
+    adt_kinds: &[AdtKind],
+    self_ty: Option<Ty>,
+    types: &mut Types,
+    diags: &mut Vec<Diagnostic>,
+) {
+    if let Some(c) = resolve_callable_bound(
+        b,
+        mid,
+        scope,
+        lifetimes,
+        modules,
+        mod_by_path,
+        adt_kinds,
+        self_ty,
+        types,
+        diags,
+    ) {
         info.callable = Some(c);
         return;
     }
@@ -344,7 +649,7 @@ pub(super) fn apply_single_bound(
                 modules,
                 mod_by_path,
                 adt_kinds,
-                None,
+                self_ty,
                 types,
                 diags,
             );
@@ -696,7 +1001,7 @@ pub(super) fn collect_trait<'a>(
         match &m.kind {
             ast::ItemKind::TypeAlias(_) => continue,
             ast::ItemKind::Function(f) => {
-                let (mut m_generics, m_lifetimes) = type_generics_in_scope(
+                let (m_generics, m_lifetimes) = type_generics_in_scope(
                     mid,
                     &f.generics,
                     &scope,
@@ -707,13 +1012,17 @@ pub(super) fn collect_trait<'a>(
                     types,
                     diags,
                 );
+                let mut combined_generics = generics.clone();
+                combined_generics.extend(m_generics);
                 let mut m_scope = scope.clone();
-                m_scope.extend(m_generics.iter().map(|g| g.name.clone()));
+                m_scope.extend(
+                    combined_generics[generics.len()..]
+                        .iter()
+                        .map(|g| g.name.clone()),
+                );
                 let mut full_lifetimes = tr_lifetimes.clone();
                 full_lifetimes.extend(m_lifetimes.iter().cloned());
                 if !f.where_clause.is_empty() {
-                    let mut combined_generics = generics.clone();
-                    combined_generics.extend(m_generics);
                     let _ = apply_where_clause(
                         &f.where_clause,
                         &mut combined_generics,
@@ -726,11 +1035,24 @@ pub(super) fn collect_trait<'a>(
                         types,
                         diags,
                     );
-                    m_generics = combined_generics.split_off(generics.len());
                 }
+                let anon_map = desugar_param_anonymous_bounds(
+                    &f.params,
+                    &mut combined_generics,
+                    &mut m_scope,
+                    &full_lifetimes,
+                    mid,
+                    modules,
+                    mod_by_path,
+                    adt_kinds,
+                    Some(self_param),
+                    types,
+                    diags,
+                );
+                let m_generics = combined_generics.split_off(generics.len());
                 let mut params = Vec::new();
                 for p in &f.params {
-                    let ty = resolve_type_with_lifetimes(
+                    let ty = resolve_type_full_ext(
                         &p.ty,
                         mid,
                         &m_scope,
@@ -738,7 +1060,12 @@ pub(super) fn collect_trait<'a>(
                         modules,
                         mod_by_path,
                         adt_kinds,
+                        &[],
                         Some(self_param),
+                        None,
+                        None,
+                        &[],
+                        &anon_map,
                         None,
                         types,
                     )

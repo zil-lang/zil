@@ -10,7 +10,7 @@ pub fn prepare(label:i32)->Event!Fault{
     bytes.push(86u8)
     return Event{mark:mark,bytes:bytes}
 }
-pub fn handler(event:Event)->impl FnMut(i32)->i32{
+pub fn handler(event:Event)->#Fn~(i32)->i32{
     bridge.factory(72)
     var count=0
     return move(value:i32)->i32=>{
@@ -21,7 +21,7 @@ pub fn handler(event:Event)->impl FnMut(i32)->i32{
         return value+count
     }
 }
-pub fn body(event:Event,base:i32,result:i32)->impl FnOnce()->i32{
+pub fn body(event:Event,base:i32,result:i32)->#Fn()->i32{
     bridge.factory(75)
     return move()->i32=>{
         let current=event
@@ -33,7 +33,7 @@ pub fn body(event:Event,base:i32,result:i32)->impl FnOnce()->i32{
         return result
     }
 }
-pub fn nested_body(event:Event)->impl Fn()->i32{
+pub fn nested_body(event:Event)->#Fn^()->i32{
     bridge.factory(75)
     return move()->i32=>{
         bridge.body()
@@ -72,7 +72,7 @@ pub fn nested_body(event:Event)->impl Fn()->i32{
     }
 }
 
-pub fn trapping_body(event:Event)->impl FnOnce()->i32{
+pub fn trapping_body(event:Event)->#Fn()->i32{
     return move()->i32=>{
         let current=event
         bridge.body()

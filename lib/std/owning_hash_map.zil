@@ -19,16 +19,16 @@ fn vec_remove_at<T>(items: Vec<T>~, index: i64) -> T!void {
     var suffix: Vec<T> = Vec.new()
     if !suffix.reserve(length - index - 1) { return () }
     while items.len() > index + 1 {
-        match items.pop() {
+        items.pop() match {
             Option.None() => { return () },
             Option.Some(value) => { suffix.push(value) }
         }
     }
-    match items.pop() {
+    items.pop() match {
         Option.None() => { return () },
         Option.Some(removed) => {
             while suffix.len() > 0 {
-                match suffix.pop() {
+                suffix.pop() match {
                     Option.None() => { return () },
                     Option.Some(value) => { items.push(value) }
                 }
@@ -99,7 +99,7 @@ pub fn reserve<K: owning_map.KeyEq + KeyHash, V>(map: OwningHashMap<K, V>~, capa
     if !buckets.reserve(count) { return Error.Allocation }
     var at: i64 = 0
     while at < count {
-        match buckets.try_push(0) { .err(_) => { return Error.Internal }, .ok(_) => {} }
+        buckets.try_push(0) match { .err(_) => { return Error.Internal }, .ok(_) => {} }
         at += 1
     }
     at = 0
@@ -144,12 +144,12 @@ pub fn take<K: owning_map.KeyEq + KeyHash, V>(map: OwningHashMap<K, V>~, key: K^
 pub fn insert<K: owning_map.KeyEq + KeyHash, V>(map: OwningHashMap<K, V>~, entry: owning_entries.Entry<K, V>) -> bool!owning_entries.Entry<K, V> {
     let found = locate::<K, V>(map, entry.key^)
     if found.entry >= 0 {
-        match vec_remove_at::<owning_entries.Entry<K, V>>(map.entries~, found.entry) {
+        vec_remove_at::<owning_entries.Entry<K, V>>(map.entries~, found.entry) match {
             .err(_) => { return entry },
             .ok(old) => {
                 reindex_removed::<K, V>(map, found.entry)
                 let index = map.entries.len()
-                match map.entries.try_push(entry) { .err(original) => { return original }, .ok(_) => {} }
+                map.entries.try_push(entry) match { .err(original) => { return original }, .ok(_) => {} }
                 let place = map.buckets.at_mut(found.bucket)
                 place.* = index + 1
                 return true
@@ -161,12 +161,12 @@ pub fn insert<K: owning_map.KeyEq + KeyHash, V>(map: OwningHashMap<K, V>~, entry
         var next: i64 = 1
         if map.limit > 2305843009213693951 { next = 4611686018427387903 }
         else { if map.limit > 0 { next = map.limit * 2 } }
-        match reserve::<K, V>(map, next) { .err(_) => { return entry }, .ok(_) => {} }
+        reserve::<K, V>(map, next) match { .err(_) => { return entry }, .ok(_) => {} }
     }
     let prepared = locate::<K, V>(map, entry.key^)
     if prepared.bucket < 0 { return entry }
     let index = map.entries.len()
-    match map.entries.try_push(entry) { .err(original) => { return original }, .ok(_) => {} }
+    map.entries.try_push(entry) match { .err(original) => { return original }, .ok(_) => {} }
     let place = map.buckets.at_mut(prepared.bucket)
     place.* = index + 1
     return false

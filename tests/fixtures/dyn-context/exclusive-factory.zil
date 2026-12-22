@@ -8,7 +8,7 @@ fn create<@a>(value:i32~a)->Box<dyn Change,Context<@a>>!DynCreateError{
     return box_new::<dyn Change,Context<@a>>(Provider::<@a>{pointer:value})
 }
 fn run<@a>(value:i32~a)->i32{
-    match create(value){
+    create(value) match {
         .err(_)=>{return 99},
         .ok(value)=>{var owner=value;let first=owner.step();return first+owner.step()}
     }

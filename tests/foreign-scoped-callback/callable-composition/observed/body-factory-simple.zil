@@ -20,7 +20,7 @@ fn prepare()->Event!Fault{
     bytes.push(86u8)
     return Event{mark:mark,bytes:bytes}
 }
-fn make_body(event:Event)->impl FnOnce()->i32{
+fn make_body(event:Event)->#Fn()->i32{
     let tail=Mark{n:7}
     return move ()->i32=>{
         let result=consume(event)
@@ -29,7 +29,7 @@ fn make_body(event:Event)->impl FnOnce()->i32{
         return result
     }
 }
-fn run<F:FnMut(i32)->i32>(f:F~)->i32!Fault{
+fn run<F:Fn~(i32)->i32>(f:F~)->i32!Fault{
     let event=prepare()!
     let body=make_body(event)
     unsafe{let result=c_with_callback(reg,close,f,body);if !result.0{return no_memory()};return result.1}

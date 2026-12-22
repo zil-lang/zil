@@ -2,7 +2,7 @@ import model
 struct Ticket { code: i32 }
 impl Drop for Ticket { fn drop(self~) { model.emit(self.code) } }
 
-pub fn make() -> impl FnMut(model.Counter~) -> i32 {
+pub fn make() -> #Fn~(model.Counter~) -> i32 {
     let ticket = Ticket { code: 90 }
     let log = Vec.new()
     return move (value: model.Counter~) => {

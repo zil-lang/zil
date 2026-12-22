@@ -8,6 +8,6 @@ fn create<@a>(holder:Holder<@a>~)->Box<dyn Read,Context<@a>>!DynCreateError{
 }
 fn run<@a>(data:i32^a,next:i32^a)->i32{
     var holder=Holder::<@a>{pointer:data};
-    match create(holder~){.err(_)=>{return 99},.ok(owner)=>{return owner.read()}}
+    create(holder~) match {.err(_)=>{return 99},.ok(owner)=>{return owner.read()}}
 }
 fn main()->i32{let first=42;let next=91;return run(first^,next^)-42}

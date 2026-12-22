@@ -67,6 +67,7 @@ pub enum FunctionBody {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Param {
+    pub mutable: bool,
     pub name: String,
     pub ty: TypeRef,
     pub attributes: Vec<Attribute>,
@@ -260,12 +261,30 @@ pub enum TypeKind {
         scope: String,
         ty: Box<TypeRef>,
     },
-    /// Relaxed trait bound (`?Linear`) allowed only in generic/where bound lists (`zil_scope.md §5.1`).
+    /// Relaxed trait bound (`?Linear`) allowed only in generic/where bound lists (`spec/scope.md §5.1`).
     Relaxed(Box<TypeRef>),
-    Impl(Vec<TypeRef>),
+    /// Unified callable protocol (`Fn^(A) -> R`, `Fn~(A) -> R`, `Fn(A) -> R`).
+    Callable {
+        mode: CallableMode,
+        params: Vec<TypeRef>,
+        result: Box<TypeRef>,
+    },
+    /// Prefix anonymous static trait bound (`#Trait`, `#A + B`, `#Fn~(A) -> R`).
+    AnonymousBound(Vec<TypeRef>),
     MetaEval(Box<Expr>),
     MetaSplice(Box<Expr>),
     MetaBlock(Block),
+}
+
+/// Calling capability of a unified `Fn` protocol (`spec/traits.md §2.1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CallableMode {
+    /// `Fn^(A) -> R`: shared repeatable call (corresponds to `self^`).
+    Shared,
+    /// `Fn~(A) -> R`: exclusive repeatable call (corresponds to `self~`).
+    Exclusive,
+    /// `Fn(A) -> R`: consuming call (corresponds to `self`).
+    Once,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -458,10 +477,6 @@ pub enum StmtKind {
     Loop {
         label: Option<String>,
         body: Block,
-    },
-    Match {
-        value: Expr,
-        arms: Vec<MatchArm>,
     },
     Unsafe(Block),
     Assign {
@@ -753,6 +768,11 @@ pub enum ExprKind {
         input: Box<Expr>,
         target: Box<Expr>,
     },
+    /// Postfix `value match { pat => body, ... }` expression (`Pipeline` precedence, left-associative).
+    Match {
+        value: Box<Expr>,
+        arms: Vec<MatchArm>,
+    },
     Member {
         object: Box<Expr>,
         member: MemberName,
@@ -986,6 +1006,12 @@ pub struct ClosureParam {
 pub enum ArrowBody {
     Expression(Box<Expr>),
     Block(Block),
+    /// Match arm `{ stmts; tail_expr }` whose final expression yields the arm value without returning from the enclosing function.
+    ValueBlock {
+        block: Block,
+        tail: Box<Expr>,
+        span: Span,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]

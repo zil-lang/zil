@@ -86,12 +86,7 @@ fn records_and_fields() {
 #[test]
 fn two_variant_match() {
     admit(
-        "enum E { A(i32), B(u32) }\n\
-         fn f(e:E)->i32 {\n\
-         var r:i32 = 0\n\
-         match e {E.A(x)=>{r=x},E.B(y)=>{r=1}}\n\
-         return r\n\
-         }",
+        "enum E { A(i32), B(u32) }\nfn f(e:E)->i32 {\nvar r:i32 = 0\ne match {E.A(x)=>{r=x},E.B(y)=>{r=1}}\nreturn r\n}",
     );
 }
 
@@ -100,36 +95,21 @@ fn three_variant_match_narrows_otherwise() {
     // The last arm is reached through `otherwise`; the kernel must narrow
     // the remaining tag to that one variant before its field is projected.
     admit(
-        "enum C { Small(i8), Wide(u32), Native(isize) }\n\
-         fn f(v:C)->u32 {\n\
-         var s:u32 = 0\n\
-         match v {C.Small(x)=>{s=u32(x)},C.Wide(x)=>{s=x},C.Native(x)=>{s=u32(x)}}\n\
-         return s\n\
-         }",
+        "enum C { Small(i8), Wide(u32), Native(isize) }\nfn f(v:C)->u32 {\nvar s:u32 = 0\nv match {C.Small(x)=>{s=u32(x)},C.Wide(x)=>{s=x},C.Native(x)=>{s=u32(x)}}\nreturn s\n}",
     );
 }
 
 #[test]
 fn nested_patterns_and_wildcards() {
     admit(
-        "enum O { Some(i32), None }\n\
-         fn f(p:(O, bool))->i32 {\n\
-         var r = 0\n\
-         match p {(O.Some(x), true)=>{r=x},(O.Some(_), false)=>{r=1},(O.None(), _)=>{r=2}}\n\
-         return r\n\
-         }",
+        "enum O { Some(i32), None }\nfn f(p:(O, bool))->i32 {\nvar r = 0\np match {(O.Some(x), true)=>{r=x},(O.Some(_), false)=>{r=1},(O.None(), _)=>{r=2}}\nreturn r\n}",
     );
 }
 
 #[test]
 fn literal_and_bool_match() {
     admit(
-        "fn f(x:i32, b:bool)->i32 {\n\
-         var r = 0\n\
-         match x {0=>{r=10},1=>{r=11},_=>{r=12}}\n\
-         match b {true=>{r=r+1},false=>{r=r+2}}\n\
-         return r\n\
-         }",
+        "fn f(x:i32, b:bool)->i32 {\nvar r = 0\nx match {0=>{r=10},1=>{r=11},_=>{r=12}}\nb match {true=>{r=r+1},false=>{r=r+2}}\nreturn r\n}",
     );
 }
 
@@ -187,12 +167,7 @@ fn minimum_signed_literals_fold() {
 #[test]
 fn nonexhaustive_match_is_rejected() {
     reject(
-        "enum E { A, B, C }\n\
-         fn f(e:E)->i32 {\n\
-         var r = 0\n\
-         match e {E.A()=>{r=1},E.B()=>{r=2}}\n\
-         return r\n\
-         }",
+        "enum E { A, B, C }\nfn f(e:E)->i32 {\nvar r = 0\ne match {E.A()=>{r=1},E.B()=>{r=2}}\nreturn r\n}",
         "E-MATCH-NONEXHAUSTIVE",
     );
 }
@@ -408,7 +383,7 @@ fn duplicate_impl_drop_is_rejected() {
 #[test]
 fn error_union_try_propagates_and_matches_arms() {
     admit(
-        "fn fail_or(ok: bool) -> i32!void {\nif ok { return 42 }\nreturn ()\n}\nfn caller(ok: bool) -> i32!void {\nlet v = fail_or(ok)!\nreturn v + 1\n}\nfn inspect(ok: bool) -> i32 {\nmatch caller(ok) {\n.ok(x) => { return x }\n.err(_) => { return -1 }\n}\n}",
+        "fn fail_or(ok: bool) -> i32!void {\nif ok { return 42 }\nreturn ()\n}\nfn caller(ok: bool) -> i32!void {\nlet v = fail_or(ok)!\nreturn v + 1\n}\nfn inspect(ok: bool) -> i32 {\ncaller(ok) match {\n.ok(x) => { return x }\n.err(_) => { return -1 }\n}\n}",
     );
 }
 

@@ -1,6 +1,6 @@
 struct Token{value:i32}
 fn consume(token:Token){}
-fn make(token:Token)->impl FnOnce([u8]^)->[u8]^{
+fn make(token:Token)->#Fn([u8]^)->[u8]^{
  let text="abc"
  return move(ignored:[u8]^)=>{let size=ignored.len();consume(token);return text}
 }

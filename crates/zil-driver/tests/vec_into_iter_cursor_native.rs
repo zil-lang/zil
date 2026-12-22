@@ -146,7 +146,7 @@ fn case_direct_method_and_forward_order() -> i32 {
     var empty: Vec<i64> = Vec.new()
     var empty_it = empty.into_iter()
     if !empty_it.is_empty() || empty_it.len() != 0 { return 1 }
-    match empty_it.next() {
+    empty_it.next() match {
         Option.None() => {},
         Option.Some(_) => { return 2 },
     }
@@ -160,7 +160,7 @@ fn case_direct_method_and_forward_order() -> i32 {
     if it.is_empty() || it.len() != 4 { return 3 }
     var expected: i64 = 10
     while true {
-        match it.next() {
+        it.next() match {
             Option.Some(v) => {
                 if v != expected { return 4 }
                 expected += 10
@@ -169,7 +169,7 @@ fn case_direct_method_and_forward_order() -> i32 {
         }
     }
     if expected != 50 || !it.is_empty() || it.len() != 0 { return 5 }
-    match it.next() {
+    it.next() match {
         Option.None() => {},
         Option.Some(_) => { return 6 },
     }
@@ -276,7 +276,7 @@ fn case_early_return_propagate_and_unconsumed<@a>(
     checksum: AtomicI32^a,
 ) -> i32 {
     let r1 = helper_early_return_and_propagate(drops, checksum, false)
-    match r1 {
+    r1 match {
         .ok(v) => { if v != 20 { return 13 } },
         .err(_) => { return 14 },
     }
@@ -284,7 +284,7 @@ fn case_early_return_propagate_and_unconsumed<@a>(
     if atomic_load_ordered(checksum, MemoryOrder.SeqCst) != 55 + 210 { return 16 }
 
     let r2 = helper_early_return_and_propagate(drops, checksum, true)
-    match r2 {
+    r2 match {
         .ok(_) => { return 17 },
         .err(code) => { if code != 99 { return 18 } },
     }
@@ -337,7 +337,7 @@ fn case_million_element_early_break() -> i32 {
     }
     var it = big.into_iter()
     if it.len() != 1000000 { return 25 }
-    match it.next() {
+    it.next() match {
         Option.Some(first) => {
             if first != 7 { return 26 }
         },
@@ -577,7 +577,7 @@ fn main() -> i32 {
         "neg_shared_ref_next",
         r#"
 fn bad(it: VecIntoIter<i64>^) -> i64 {
-    match it.next() {
+    it.next() match {
         Option.Some(v) => { return v },
         Option.None() => { return 0 },
     }
@@ -603,7 +603,7 @@ fn main() -> i32 {
     v.push(5i64)
     var it = v.into_iter()
     let rem = it.len()
-    match it.next() {
+    it.next() match {
         Option.Some(x) => {
             if rem == 1 && x == 5 { return 0 }
             return 1
@@ -772,7 +772,7 @@ fn main() -> i32 {
     v.push(Item { x: 20 })
     var it = v.into_iter()
     let n = it.len()
-    match it.next() {
+    it.next() match {
         Option.Some(first) => {
             if n == 2 && first.x == 10 { return 0 }
             return 1

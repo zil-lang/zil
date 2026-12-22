@@ -354,7 +354,14 @@ impl Parser<'_> {
                 "`give` has been removed; owned values move implicitly (`self` for consuming receivers)",
             );
         }
+        let mutable = self.eat_word("var");
         let name = self.ident_kind(QuoteNameNamespace::Value, QuoteNameRole::Binding)?;
+        if mutable && name == "self" {
+            return self.fail(
+                "E-PARSE-VAR-SELF",
+                "`var self` is not allowed; use `self~` for an exclusive receiver or `self` for a consuming receiver",
+            );
+        }
         let ty = if name == "self" && !self.at(Symbol::Colon) {
             let self_ty = TypeRef {
                 kind: TypeKind::Named {
@@ -415,6 +422,7 @@ impl Parser<'_> {
             self.ty()?
         };
         Ok(Param {
+            mutable,
             name,
             ty,
             attributes,

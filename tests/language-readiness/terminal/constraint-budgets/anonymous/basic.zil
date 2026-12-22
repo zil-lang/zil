@@ -3,7 +3,7 @@ fn choose(flag:bool)->i32|bool {
     return false
 }
 fn score(value:bool|i32)->i32 {
-    match value {
+    value match {
         i32(number) => { return number }
         bool(flag) => { if flag { return 1 } return 2 }
     }

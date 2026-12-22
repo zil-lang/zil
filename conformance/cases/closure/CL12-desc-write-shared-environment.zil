@@ -1,7 +1,7 @@
 struct Node {
     value: i64
 }
-fn twice<F: Fn() -> void>(callback: F) {
+fn twice<F: Fn^() -> void>(callback: F) {
     callback()
     callback()
 }

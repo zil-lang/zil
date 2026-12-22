@@ -12,6 +12,25 @@
       ]
     },
     {
+      "code": "E-ANON-BOUND-NESTED-FN",
+      "phases": [
+        "types"
+      ],
+      "requirements": [
+        "ZIL-CAPTURE",
+        "ZIL-SYNTAX"
+      ]
+    },
+    {
+      "code": "E-ANON-BOUND-POS",
+      "phases": [
+        "types"
+      ],
+      "requirements": [
+        "ZIL-SYNTAX"
+      ]
+    },
+    {
       "code": "E-ANONYMOUS-SUM",
       "phases": [
         "expand",
@@ -188,6 +207,16 @@
         "ZIL-CAPTURE",
         "ZIL-CONTRACT",
         "ZIL-ROUTE"
+      ]
+    },
+    {
+      "code": "E-CALLABLE-POS",
+      "phases": [
+        "types"
+      ],
+      "requirements": [
+        "ZIL-CAPTURE",
+        "ZIL-SYNTAX"
       ]
     },
     {
@@ -872,6 +901,15 @@
       ]
     },
     {
+      "code": "E-PARSE-ANON-BOUND-PARENS",
+      "phases": [
+        "parse"
+      ],
+      "requirements": [
+        "ZIL-SYNTAX"
+      ]
+    },
+    {
       "code": "E-PARSE-CALLABLE-SYNTAX",
       "phases": [
         "parse"
@@ -933,6 +971,16 @@
       ],
       "requirements": [
         "ZIL-RECEIVER"
+      ]
+    },
+    {
+      "code": "E-PARSE-VAR-SELF",
+      "phases": [
+        "parse"
+      ],
+      "requirements": [
+        "ZIL-RECEIVER",
+        "ZIL-SYNTAX"
       ]
     },
     {

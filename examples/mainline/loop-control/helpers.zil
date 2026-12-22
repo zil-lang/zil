@@ -4,11 +4,11 @@ pub fn emit(value: i32) { unsafe { putchar(value) } }
 struct Iteration { code: i32 }
 impl Drop for Iteration { fn drop(self~) { emit(self.code) } }
 
-pub fn append<F: FnMut(i32~) -> i32>(callback: F~, value: i32~) -> i32 {
+pub fn append<F: Fn~(i32~) -> i32>(callback: F~, value: i32~) -> i32 {
     return callback(value)
 }
 
-pub fn repeat<F: FnMut(i32~) -> i32>(callback: F~, value: i32~, observed: Vec<u8>, count: i64) -> i32 {
+pub fn repeat<F: Fn~(i32~) -> i32>(callback: F~, value: i32~, observed: Vec<u8>, count: i64) -> i32 {
     var complete: i64 = 0
     for index in 0..count {
         let guard = Iteration { code: 48 + i32(index) }

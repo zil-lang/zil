@@ -9,10 +9,10 @@ fn work()->i32!F{
     var value=E.Left(R{code:65},1);
     let target=value~;
     target.*=assemble(E.Right(42,R{code:66}),fail()!);
-    match value{
+    value match {
         E.Left(r,n)=>{return n+r.code;},
         E.Right(n,r)=>{return n+r.code;},
         E.Empty()=>{return 99;}
     }
 }
-fn main()->i32{match work(){.ok(_)=>{return 0;},.err(_)=>{return 42;}}}
+fn main()->i32{work() match {.ok(_)=>{return 0;},.err(_)=>{return 42;}}}

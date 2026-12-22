@@ -23,7 +23,7 @@ fn replace(target:Pair~)->u64!Fault {
 }
 fn result()->u64 {
     var pair=Pair{left:make_left(18446744073709551610u64),right:make_right(18446744073709551612u64)}
-    match replace(pair~) {
+    replace(pair~) match {
         .ok(_)=>{return 1u64},
         .err(_)=>{
             if pair.left.at(0).*!=18446744073709551610u64 { return 2u64 }

@@ -229,6 +229,7 @@ pub(super) fn qualify_self_assoc(
         | TyData::Opaque(_)
         | TyData::Closure { .. }
         | TyData::ImplCallable { .. }
+        | TyData::OpaqueReturn { .. }
         | TyData::Dyn { .. }
         | TyData::BoxDyn { .. }
         | TyData::Param(_)
@@ -284,9 +285,47 @@ pub(super) fn resolve_type_full(
     local_scopes: &[LocalScopeBinding],
     types: &mut Types,
 ) -> Result<Ty, Diagnostic> {
+    let empty_anon = HashMap::new();
+    resolve_type_full_ext(
+        t,
+        from,
+        generics,
+        lifetimes,
+        modules,
+        mod_by_path,
+        adt_kinds,
+        adt_implicit_scope,
+        self_ty,
+        owner_fn,
+        bare_scope,
+        local_scopes,
+        &empty_anon,
+        None,
+        types,
+    )
+}
+
+#[allow(clippy::result_large_err, clippy::too_many_arguments)]
+pub(super) fn resolve_type_full_ext(
+    t: &ast::TypeRef,
+    from: ModIdx,
+    generics: &[String],
+    lifetimes: &[String],
+    modules: &[ModuleScope],
+    mod_by_path: &HashMap<String, ModIdx>,
+    adt_kinds: &[AdtKind],
+    adt_implicit_scope: &[bool],
+    self_ty: Option<Ty>,
+    owner_fn: Option<FnRef>,
+    bare_scope: Option<BareScopeDefault>,
+    local_scopes: &[LocalScopeBinding],
+    anon_map: &HashMap<Span, u32>,
+    opaque_bounds_out: Option<&mut Option<GenericInfo>>,
+    types: &mut Types,
+) -> Result<Ty, Diagnostic> {
     macro_rules! rec {
         ($ty_ast:expr) => {
-            resolve_type_full(
+            resolve_type_full_ext(
                 $ty_ast,
                 from,
                 generics,
@@ -299,11 +338,13 @@ pub(super) fn resolve_type_full(
                 None,
                 bare_scope,
                 local_scopes,
+                anon_map,
+                None,
                 types,
             )
         };
         ($ty_ast:expr, $bs:expr) => {
-            resolve_type_full(
+            resolve_type_full_ext(
                 $ty_ast,
                 from,
                 generics,
@@ -316,6 +357,8 @@ pub(super) fn resolve_type_full(
                 None,
                 $bs,
                 local_scopes,
+                anon_map,
+                None,
                 types,
             )
         };
@@ -683,7 +726,23 @@ pub(super) fn resolve_type_full(
             }
             Ok(types.intern(TyData::Tuple(tys)))
         }
-        ast::TypeKind::Group(inner) => rec!(inner),
+        ast::TypeKind::Group(inner) => resolve_type_full_ext(
+            inner,
+            from,
+            generics,
+            lifetimes,
+            modules,
+            mod_by_path,
+            adt_kinds,
+            adt_implicit_scope,
+            self_ty,
+            owner_fn,
+            bare_scope,
+            local_scopes,
+            anon_map,
+            opaque_bounds_out,
+            types,
+        ),
         ast::TypeKind::Array { element, length } => {
             let element = rec!(element)?;
             let Some(length) = length else {
@@ -923,42 +982,74 @@ pub(super) fn resolve_type_full(
             }
         }
         ast::TypeKind::ForScope { .. } => Err(diag::unsupported("higher-ranked scopes", t.span)),
-        ast::TypeKind::Impl(bounds) => {
+        ast::TypeKind::Callable { .. } => Err(diag::error(
+            "E-CALLABLE-POS",
+            t.span,
+            "callable protocol `Fn^`/`Fn~`/`Fn` must be used as a generic bound or prefixed with `#` or `dyn`",
+        )),
+        ast::TypeKind::AnonymousBound(bounds) => {
+            if let Some(&idx) = anon_map.get(&t.span) {
+                return Ok(types.intern(TyData::Param(idx)));
+            }
             let Some(owner) = owner_fn else {
-                return Err(diag::unsupported(
-                    "impl types outside return position",
+                return Err(diag::error(
+                    "E-ANON-BOUND-POS",
                     t.span,
+                    "anonymous `#Trait` is only allowed in function/method parameters and return types",
                 ));
             };
-            let [bound] = bounds.as_slice() else {
-                return Err(diag::unsupported("multi-bound impl return types", t.span));
-            };
             let mut diags = Vec::new();
-            let Some((kind, params, result)) = resolve_callable_bound(
-                bound,
-                from,
-                generics,
-                modules,
-                mod_by_path,
-                adt_kinds,
-                types,
-                &mut diags,
-            ) else {
-                return Err(diag::unsupported("non-callable impl return types", t.span));
+            let mut info = GenericInfo {
+                name: "__opaque_return".to_owned(),
+                copy: false,
+                maybe_linear: false,
+                send: false,
+                share: false,
+                traits: Vec::new(),
+                callable: None,
+                const_ty: None,
             };
+            for b in bounds {
+                apply_single_bound_with_self(
+                    b,
+                    &mut info,
+                    from,
+                    generics,
+                    lifetimes,
+                    modules,
+                    mod_by_path,
+                    adt_kinds,
+                    self_ty,
+                    types,
+                    &mut diags,
+                );
+            }
             if let Some(d) = diags.into_iter().next() {
                 return Err(d);
             }
             let owner_args = (0..generics.len() as u32)
                 .map(|i| types.intern(TyData::Param(i)))
                 .collect();
-            Ok(types.intern(TyData::ImplCallable {
-                owner,
-                owner_args,
-                kind,
-                params,
-                result,
-            }))
+            if let Some((kind, params, result)) = info.callable {
+                if !info.traits.is_empty() {
+                    return Err(diag::unsupported(
+                        "combining callable and trait bounds in opaque return type",
+                        t.span,
+                    ));
+                }
+                Ok(types.intern(TyData::ImplCallable {
+                    owner,
+                    owner_args,
+                    kind,
+                    params,
+                    result,
+                }))
+            } else {
+                if let Some(slot) = opaque_bounds_out {
+                    *slot = Some(info);
+                }
+                Ok(types.intern(TyData::OpaqueReturn { owner, owner_args }))
+            }
         }
         ast::TypeKind::MetaEval(_) | ast::TypeKind::MetaSplice(_) | ast::TypeKind::MetaBlock(_) => {
             Err(diag::unsupported("compile-time types", t.span))
@@ -1032,11 +1123,11 @@ pub(super) fn type_ast_needs_implicit_scope(
         | ast::TypeKind::Array { element: ty, .. } => {
             type_ast_needs_implicit_scope(ty, from, modules, mod_by_path, adt_implicit_scope)
         }
-        ast::TypeKind::Tuple(tys) | ast::TypeKind::Union(tys) | ast::TypeKind::Impl(tys) => {
-            tys.iter().any(|sub| {
-                type_ast_needs_implicit_scope(sub, from, modules, mod_by_path, adt_implicit_scope)
-            })
-        }
+        ast::TypeKind::Tuple(tys)
+        | ast::TypeKind::Union(tys)
+        | ast::TypeKind::AnonymousBound(tys) => tys.iter().any(|sub| {
+            type_ast_needs_implicit_scope(sub, from, modules, mod_by_path, adt_implicit_scope)
+        }),
         ast::TypeKind::ErrorUnion { ok, err } => {
             type_ast_needs_implicit_scope(ok, from, modules, mod_by_path, adt_implicit_scope)
                 || type_ast_needs_implicit_scope(
@@ -1049,6 +1140,7 @@ pub(super) fn type_ast_needs_implicit_scope(
         }
         ast::TypeKind::Function { .. }
         | ast::TypeKind::ForeignFunction { .. }
+        | ast::TypeKind::Callable { .. }
         | ast::TypeKind::Dyn { .. }
         | ast::TypeKind::ForScope { .. }
         | ast::TypeKind::MetaEval(_)
@@ -1157,6 +1249,7 @@ pub(super) fn collect_scope_ptr_regions_only(ty: Ty, types: &Types, out: &mut Ha
         | TyData::FnPtr { .. }
         | TyData::Closure { .. }
         | TyData::ImplCallable { .. }
+        | TyData::OpaqueReturn { .. }
         | TyData::Dyn { .. }
         | TyData::BoxDyn { .. }
         | TyData::Assoc { .. }
@@ -1442,18 +1535,6 @@ fn collect_go_scope_targets_stmt(s: &ast::Stmt, out: &mut Vec<String>) {
             collect_go_scope_targets_block(body, out);
         }
         ast::StmtKind::Loop { body, .. } => collect_go_scope_targets_block(body, out),
-        ast::StmtKind::Match { value, arms } => {
-            collect_go_scope_targets_expr(value, out);
-            for a in arms {
-                if let Some(g) = &a.guard {
-                    collect_go_scope_targets_expr(g, out);
-                }
-                match &a.body {
-                    ast::ArrowBody::Expression(e) => collect_go_scope_targets_expr(e, out),
-                    ast::ArrowBody::Block(blk) => collect_go_scope_targets_block(blk, out),
-                }
-            }
-        }
         ast::StmtKind::Assign { target, value, .. }
         | ast::StmtKind::CoalesceAssign { target, value }
         | ast::StmtKind::XorAssign { target, value } => {
@@ -1461,6 +1542,17 @@ fn collect_go_scope_targets_stmt(s: &ast::Stmt, out: &mut Vec<String>) {
             collect_go_scope_targets_expr(value, out);
         }
         ast::StmtKind::Meta(_) => {}
+    }
+}
+
+fn collect_go_scope_targets_arrow(body: &ast::ArrowBody, out: &mut Vec<String>) {
+    match body {
+        ast::ArrowBody::Expression(e) => collect_go_scope_targets_expr(e, out),
+        ast::ArrowBody::Block(blk) => collect_go_scope_targets_block(blk, out),
+        ast::ArrowBody::ValueBlock { block, tail, .. } => {
+            collect_go_scope_targets_block(block, out);
+            collect_go_scope_targets_expr(tail, out);
+        }
     }
 }
 
@@ -1483,10 +1575,16 @@ fn collect_go_scope_targets_expr(e: &ast::Expr, out: &mut Vec<String>) {
         ast::ExprKind::Select { arms } => {
             for arm in arms {
                 collect_go_scope_targets_expr(&arm.candidate, out);
-                match &arm.handler {
-                    ast::ArrowBody::Block(b) => collect_go_scope_targets_block(b, out),
-                    ast::ArrowBody::Expression(x) => collect_go_scope_targets_expr(x, out),
+                collect_go_scope_targets_arrow(&arm.handler, out);
+            }
+        }
+        ast::ExprKind::Match { value, arms } => {
+            collect_go_scope_targets_expr(value, out);
+            for a in arms {
+                if let Some(g) = &a.guard {
+                    collect_go_scope_targets_expr(g, out);
                 }
+                collect_go_scope_targets_arrow(&a.body, out);
             }
         }
         ast::ExprKind::Call { callee, arguments } => {
@@ -1634,18 +1732,6 @@ pub(super) fn collect_place_targets_stmt(s: &ast::Stmt, out: &mut Vec<Option<Str
             collect_place_targets_block(body, out);
         }
         ast::StmtKind::Loop { body, .. } => collect_place_targets_block(body, out),
-        ast::StmtKind::Match { value, arms } => {
-            collect_place_targets_expr(value, out);
-            for a in arms {
-                if let Some(g) = &a.guard {
-                    collect_place_targets_expr(g, out);
-                }
-                match &a.body {
-                    ast::ArrowBody::Expression(e) => collect_place_targets_expr(e, out),
-                    ast::ArrowBody::Block(blk) => collect_place_targets_block(blk, out),
-                }
-            }
-        }
         ast::StmtKind::Assign { target, value, .. }
         | ast::StmtKind::CoalesceAssign { target, value }
         | ast::StmtKind::XorAssign { target, value } => {
@@ -1653,6 +1739,17 @@ pub(super) fn collect_place_targets_stmt(s: &ast::Stmt, out: &mut Vec<Option<Str
             collect_place_targets_expr(value, out);
         }
         ast::StmtKind::Meta(_) => {}
+    }
+}
+
+fn collect_place_targets_arrow(body: &ast::ArrowBody, out: &mut Vec<Option<String>>) {
+    match body {
+        ast::ArrowBody::Expression(e) => collect_place_targets_expr(e, out),
+        ast::ArrowBody::Block(blk) => collect_place_targets_block(blk, out),
+        ast::ArrowBody::ValueBlock { block, tail, .. } => {
+            collect_place_targets_block(block, out);
+            collect_place_targets_expr(tail, out);
+        }
     }
 }
 
@@ -1791,10 +1888,7 @@ pub(super) fn collect_place_targets_expr(e: &ast::Expr, out: &mut Vec<Option<Str
             collect_place_targets_expr(then_value, out);
             collect_place_targets_expr(else_value, out);
         }
-        ast::ExprKind::Closure { body, .. } => match body {
-            ast::ArrowBody::Expression(e) => collect_place_targets_expr(e, out),
-            ast::ArrowBody::Block(blk) => collect_place_targets_block(blk, out),
-        },
+        ast::ExprKind::Closure { body, .. } => collect_place_targets_arrow(body, out),
         ast::ExprKind::Go { body, .. } => match body {
             ast::GoBody::Expr(e) => collect_place_targets_expr(e, out),
             ast::GoBody::Block(blk) => collect_place_targets_block(blk, out),
@@ -1802,10 +1896,16 @@ pub(super) fn collect_place_targets_expr(e: &ast::Expr, out: &mut Vec<Option<Str
         ast::ExprKind::Select { arms } => {
             for a in arms {
                 collect_place_targets_expr(&a.candidate, out);
-                match &a.handler {
-                    ast::ArrowBody::Expression(e) => collect_place_targets_expr(e, out),
-                    ast::ArrowBody::Block(blk) => collect_place_targets_block(blk, out),
+                collect_place_targets_arrow(&a.handler, out);
+            }
+        }
+        ast::ExprKind::Match { value, arms } => {
+            collect_place_targets_expr(value, out);
+            for a in arms {
+                if let Some(g) = &a.guard {
+                    collect_place_targets_expr(g, out);
                 }
+                collect_place_targets_arrow(&a.body, out);
             }
         }
         ast::ExprKind::Literal(_)
@@ -1862,15 +1962,6 @@ pub(super) fn collect_calls_stmt(s: &ast::Stmt, out: &mut Vec<(String, Vec<Strin
         ast::StmtKind::For { iterable, body, .. } => {
             collect_calls_expr(iterable, out);
             collect_calls_block(body, out);
-        }
-        ast::StmtKind::Match { value, arms } => {
-            collect_calls_expr(value, out);
-            for a in arms {
-                match &a.body {
-                    ast::ArrowBody::Expression(e) => collect_calls_expr(e, out),
-                    ast::ArrowBody::Block(blk) => collect_calls_block(blk, out),
-                }
-            }
         }
         ast::StmtKind::Assign { target, value, .. }
         | ast::StmtKind::CoalesceAssign { target, value }
@@ -1964,6 +2055,22 @@ pub(super) fn collect_calls_expr(e: &ast::Expr, out: &mut Vec<(String, Vec<Strin
         ast::ExprKind::Tuple(xs) | ast::ExprKind::Array(xs) => {
             for x in xs {
                 collect_calls_expr(x, out);
+            }
+        }
+        ast::ExprKind::Match { value, arms } => {
+            collect_calls_expr(value, out);
+            for a in arms {
+                if let Some(g) = &a.guard {
+                    collect_calls_expr(g, out);
+                }
+                match &a.body {
+                    ast::ArrowBody::Expression(e) => collect_calls_expr(e, out),
+                    ast::ArrowBody::Block(blk) => collect_calls_block(blk, out),
+                    ast::ArrowBody::ValueBlock { block, tail, .. } => {
+                        collect_calls_block(block, out);
+                        collect_calls_expr(tail, out);
+                    }
+                }
             }
         }
         ast::ExprKind::Literal(_)

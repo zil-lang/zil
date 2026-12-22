@@ -8,19 +8,56 @@ use crate::ast::*;
 use crate::syntax_table::{NodeForm, surface};
 use zil_base::{CompileResult, Limits, SourceUnit, Span};
 
-/// Migrate a ZIL 1.5 source unit into ZIL 2.0 surface syntax using the parser AST
-/// and `crate::syntax_table`.
+/// Migrate a ZIL 1.5 / 0.9 source unit into ZIL 0.10 surface syntax using the
+/// parser AST and `crate::syntax_table`.
 pub fn migrate_15_to_20(source: &SourceUnit) -> CompileResult<String> {
     migrate_15_to_20_with_limits(source, &Limits::default())
 }
 
 pub fn migrate_15_to_20_with_limits(source: &SourceUnit, limits: &Limits) -> CompileResult<String> {
     let parsed = crate::parse_with_limits(source, limits);
+    if parsed.is_ok() {
+        let mut edits = Vec::new();
+        let migrator = Migrator {
+            src: &source.text,
+            migrate_09: false,
+        };
+        migrator.collect_module(&parsed.module, &mut edits);
+        return Ok(apply_edits(&source.text, 0, source.text.len(), &edits));
+    }
+    let has_09_legacy = parsed.diagnostics.iter().any(|d| {
+        matches!(
+            d.code.as_str(),
+            "E-PARSE-LEGACY-MATCH" | "E-PARSE-LEGACY-CALLABLE" | "E-PARSE-LEGACY-IMPL-TYPE"
+        )
+    });
+    if has_09_legacy {
+        migrate_from_zero_nine_with_limits(source, limits)
+    } else {
+        Err(parsed.diagnostics)
+    }
+}
+
+/// Migrate a ZIL 0.9 source unit into ZIL 0.10 surface syntax (`match expr {}`
+/// -> `expr match {}`, `Fn`/`FnMut`/`FnOnce` -> `Fn^`/`Fn~`/`Fn`, `-> impl T`
+/// -> `-> #T`) using the parser AST.
+pub fn migrate_from_zero_nine(source: &SourceUnit) -> CompileResult<String> {
+    migrate_from_zero_nine_with_limits(source, &Limits::default())
+}
+
+pub fn migrate_from_zero_nine_with_limits(
+    source: &SourceUnit,
+    limits: &Limits,
+) -> CompileResult<String> {
+    let parsed = crate::parse_for_09_migrate(source, limits);
     if !parsed.is_ok() {
         return Err(parsed.diagnostics);
     }
     let mut edits = Vec::new();
-    let migrator = Migrator { src: &source.text };
+    let migrator = Migrator {
+        src: &source.text,
+        migrate_09: true,
+    };
     migrator.collect_module(&parsed.module, &mut edits);
     Ok(apply_edits(&source.text, 0, source.text.len(), &edits))
 }
@@ -56,6 +93,7 @@ fn apply_edits(src: &str, base_start: usize, base_end: usize, edits: &[Edit]) ->
 
 struct Migrator<'a> {
     src: &'a str,
+    migrate_09: bool,
 }
 
 impl<'a> Migrator<'a> {
@@ -375,7 +413,8 @@ impl<'a> Migrator<'a> {
                 | TypeKind::Function { .. }
                 | TypeKind::ForeignFunction { .. }
                 | TypeKind::ForScope { .. }
-                | TypeKind::Impl(_)
+                | TypeKind::Callable { .. }
+                | TypeKind::AnonymousBound(_)
         )
     }
 
@@ -509,7 +548,45 @@ impl<'a> Migrator<'a> {
                     self.collect_ty(inner, edits);
                 }
             }
-            TypeKind::Impl(bounds) => {
+            TypeKind::Callable { params, result, .. } => {
+                if self.migrate_09 {
+                    let raw = self.slice(ty.span);
+                    if raw.starts_with("FnMut") {
+                        edits.push(Edit {
+                            start: ty.span.start,
+                            end: ty.span.start + 5,
+                            replacement: surface(NodeForm::CallableExclusive).to_owned(),
+                        });
+                    } else if raw.starts_with("FnOnce") {
+                        edits.push(Edit {
+                            start: ty.span.start,
+                            end: ty.span.start + 6,
+                            replacement: surface(NodeForm::CallableOnce).to_owned(),
+                        });
+                    } else if raw.starts_with("Fn(") {
+                        edits.push(Edit {
+                            start: ty.span.start,
+                            end: ty.span.start + 2,
+                            replacement: surface(NodeForm::CallableShared).to_owned(),
+                        });
+                    }
+                }
+                for p in params {
+                    self.collect_ty(p, edits);
+                }
+                self.collect_ty(result, edits);
+            }
+            TypeKind::AnonymousBound(bounds) => {
+                let raw = self.slice(ty.span);
+                if raw.starts_with("impl")
+                    && let Some(first) = bounds.first()
+                {
+                    edits.push(Edit {
+                        start: ty.span.start,
+                        end: first.span.start,
+                        replacement: surface(NodeForm::AnonymousBound).to_owned(),
+                    });
+                }
                 for b in bounds {
                     self.collect_bound_ty(b, edits);
                 }
@@ -595,16 +672,6 @@ impl<'a> Migrator<'a> {
                 self.collect_block(body, edits);
             }
             StmtKind::Loop { body, .. } | StmtKind::Unsafe(body) => self.collect_block(body, edits),
-            StmtKind::Match { value, arms } => {
-                self.collect_expr(value, edits);
-                for arm in arms {
-                    self.collect_pattern(&arm.pattern, edits);
-                    if let Some(g) = &arm.guard {
-                        self.collect_expr(g, edits);
-                    }
-                    self.collect_arrow(&arm.body, edits);
-                }
-            }
             StmtKind::Assign { target, value, .. } | StmtKind::CoalesceAssign { target, value } => {
                 self.collect_expr(target, edits);
                 self.collect_expr(value, edits);
@@ -659,6 +726,10 @@ impl<'a> Migrator<'a> {
         match a {
             ArrowBody::Expression(e) => self.collect_expr(e, edits),
             ArrowBody::Block(b) => self.collect_block(b, edits),
+            ArrowBody::ValueBlock { block, tail, .. } => {
+                self.collect_block(block, edits);
+                self.collect_expr(tail, edits);
+            }
         }
     }
 
@@ -869,6 +940,49 @@ impl<'a> Migrator<'a> {
             ExprKind::Pipeline { input, target } => {
                 self.collect_expr(input, edits);
                 self.collect_expr(target, edits);
+            }
+            ExprKind::Match { value, arms } => {
+                let raw = self.slice(e.span);
+                if raw.starts_with("match")
+                    && raw[5..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_whitespace() || c == '(')
+                {
+                    let val_txt = self.rewrite_span(value.span, |ed| self.collect_expr(value, ed));
+                    let wrapped_val = if matches!(value.kind, ExprKind::Closure { .. }) {
+                        format!("({val_txt})")
+                    } else {
+                        val_txt
+                    };
+                    let rest_txt = self.rewrite_span(
+                        Span::new(e.span.file, value.span.end, e.span.end),
+                        |ed| {
+                            for arm in arms {
+                                self.collect_pattern(&arm.pattern, ed);
+                                if let Some(g) = &arm.guard {
+                                    self.collect_expr(g, ed);
+                                }
+                                self.collect_arrow(&arm.body, ed);
+                            }
+                        },
+                    );
+                    let rest_trimmed = rest_txt.trim_start();
+                    edits.push(Edit {
+                        start: e.span.start,
+                        end: e.span.end,
+                        replacement: format!("{wrapped_val} match {rest_trimmed}"),
+                    });
+                } else {
+                    self.collect_expr(value, edits);
+                    for arm in arms {
+                        self.collect_pattern(&arm.pattern, edits);
+                        if let Some(g) = &arm.guard {
+                            self.collect_expr(g, edits);
+                        }
+                        self.collect_arrow(&arm.body, edits);
+                    }
+                }
             }
             ExprKind::Member { object, .. } => self.collect_expr(object, edits),
             ExprKind::TypeApply { callee, arguments } => {

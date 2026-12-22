@@ -38,13 +38,13 @@ fn c_path(path: [u8]^) -> Vec<u8>!Error {
     if !encoded.reserve(path.len() + 1) { return Error.Allocation }
     at = 0
     while at < path.len() {
-        match encoded.try_push(path[at]) {
+        encoded.try_push(path[at]) match {
             .ok(_) => {},
             .err(_) => { return Error.InvalidResult }
         }
         at += 1
     }
-    match encoded.try_push(0u8) {
+    encoded.try_push(0u8) match {
         .ok(_) => {},
         .err(_) => { return Error.InvalidResult }
     }
@@ -128,7 +128,7 @@ pub fn read_to_end(file: File^, byte_limit: i64) -> Vec<u8>!Error {
         }
         var at: i64 = 0
         while at < result.count {
-            match data.try_push(block[at]) {
+            data.try_push(block[at]) match {
                 .ok(_) => {},
                 .err(_) => { return Error.InvalidResult }
             }

@@ -2222,6 +2222,12 @@ pub fn fix_source(source: &SourceUnit, limits: &Limits) -> CompileResult<String>
     zil_syntax::fix::migrate_15_to_20_with_limits(source, limits)
 }
 
+/// Explicitly migrates a ZIL 0.9 source unit into ZIL 0.10 surface syntax,
+/// including rewriting 0.9 `Fn(...)` (shared) to 0.10 `Fn^(...)`.
+pub fn fix_source_09(source: &SourceUnit, limits: &Limits) -> CompileResult<String> {
+    zil_syntax::fix::migrate_from_zero_nine_with_limits(source, limits)
+}
+
 fn collect_zil_files(path: &Path, out: &mut Vec<PathBuf>) -> CompileResult<()> {
     if path.is_file() {
         out.push(path.to_path_buf());
@@ -2257,16 +2263,19 @@ fn collect_zil_files(path: &Path, out: &mut Vec<PathBuf>) -> CompileResult<()> {
     Ok(())
 }
 
-/// Runs parser-based `zil fix` across a file or directory of `.zil` files.
-/// When `write` is true, modified files are updated in place.
-pub fn fix_path(path: &Path, write: bool, limits: &Limits) -> CompileResult<Vec<FixFileOutcome>> {
+fn fix_path_with(
+    path: &Path,
+    write: bool,
+    limits: &Limits,
+    migrator: fn(&SourceUnit, &Limits) -> CompileResult<String>,
+) -> CompileResult<Vec<FixFileOutcome>> {
     let mut files = Vec::new();
     collect_zil_files(path, &mut files)?;
     let mut outcomes = Vec::with_capacity(files.len());
     for (idx, file) in files.into_iter().enumerate() {
         let source = read_source_unit(&file, FileId(idx as u32), ModuleId(idx as u32), limits)
             .map_err(|diag| vec![diag])?;
-        let migrated = fix_source(&source, limits)?;
+        let migrated = migrator(&source, limits)?;
         let changed = migrated != source.text;
         if write && changed {
             fs::write(&file, &migrated).map_err(|error| {
@@ -2285,4 +2294,19 @@ pub fn fix_path(path: &Path, write: bool, limits: &Limits) -> CompileResult<Vec<
         });
     }
     Ok(outcomes)
+}
+
+/// Runs parser-based `zil fix` across a file or directory of `.zil` files.
+/// When `write` is true, modified files are updated in place.
+pub fn fix_path(path: &Path, write: bool, limits: &Limits) -> CompileResult<Vec<FixFileOutcome>> {
+    fix_path_with(path, write, limits, fix_source)
+}
+
+/// Runs explicit ZIL 0.9 -> 0.10 migration across a file or directory of `.zil` files.
+pub fn fix_path_09(
+    path: &Path,
+    write: bool,
+    limits: &Limits,
+) -> CompileResult<Vec<FixFileOutcome>> {
+    fix_path_with(path, write, limits, fix_source_09)
 }

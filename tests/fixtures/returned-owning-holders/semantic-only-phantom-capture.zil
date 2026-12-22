@@ -1,5 +1,5 @@
 struct Marker<@a>{value:i32}
-fn make<@a>(input:i32^a)->impl Fn()->i32{
+fn make<@a>(input:i32^a)->#Fn^()->i32{
  let marker:Marker<@a>=Marker::<@a>{value:42}
  return move()=>marker.value
 }

@@ -380,12 +380,12 @@ fn main() -> i32 {
     let f = (x: i32) -> i32 => { return x + 7 }
     let base = f(5)
     var a: i32 = 0
-    match run_with_early_error(true) {
+    run_with_early_error(true) match {
         .ok(v) => { a = v }
         .err(_) => { a = 0 }
     }
     var b: i32 = 0
-    match run_with_early_error(false) {
+    run_with_early_error(false) match {
         .ok(v) => { b = v }
         .err(_) => { b = 0 }
     }
@@ -509,7 +509,7 @@ fn main() -> i32 {
     }
     let bsum = byte_buf_check();
     var msum = 0;
-    match mutex_create(6) {
+    mutex_create(6) match {
         .ok(m) => {
             let t = go worker(m^);
             let r2 = 2;
