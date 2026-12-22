@@ -141,6 +141,9 @@ pub struct FnCx<'c, 'a, 'e> {
     task_scope_frames: Vec<TaskScopeFrame>,
     /// `true` while inferring a `select` candidate expression (forbids `return`/`!`; `zil_async.md §7.2`).
     in_select_candidate: bool,
+    /// Compiler-internal hidden pipeline LHS locals keyed by unparseable NUL-prefixed tokens
+    /// so pipeline lowering never enters `self.scopes` or shadows user identifiers.
+    hidden_pipe_locals: HashMap<String, LocalId>,
 }
 
 struct MetaYieldState {
@@ -190,6 +193,7 @@ pub fn infer_fn<'a>(
         override_target_scope: None,
         task_scope_frames: Vec::new(),
         in_select_candidate: false,
+        hidden_pipe_locals: HashMap::new(),
     };
     let mut params = Vec::new();
     for p in &decl.params {

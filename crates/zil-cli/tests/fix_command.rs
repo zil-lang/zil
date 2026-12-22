@@ -166,3 +166,83 @@ fn zil_fix_from_09_preserves_comments_and_spaced_fn() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn zil_fix_from_09_preserves_match_expression_precedence() {
+    let dir = std::env::temp_dir().join(format!("zil-fix-09-prec-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let file = dir.join("prec09.zil");
+    let original = concat!(
+        "fn calc(x: i32, flag: bool) -> i32 {\n",
+        "    let a = 10 + match x { 0 => 1, _ => 2 };\n",
+        "    let b = match x { 0 => 3, _ => 4 } + 20;\n",
+        "    let c = (match x { 0 => 5, _ => 6 }) + 30;\n",
+        "    let d = !match flag { true => false, false => true };\n",
+        "    let e = match x { 0 => 7, _ => 8 };\n",
+        "    if d { return a + b + c + e; }\n",
+        "    return 0;\n",
+        "}\n",
+        "fn main() -> i32 {\n",
+        "    // a=11, b=23, c=35, d=true, e=7 => 76\n",
+        "    if calc(0, true) != 76 { return 1; }\n",
+        "    // a=12, b=24, c=36, d=false, e=8 => 0\n",
+        "    if calc(1, false) != 0 { return 2; }\n",
+        "    return 0;\n",
+        "}\n",
+    );
+    fs::write(&file, original).expect("write prec09.zil");
+
+    let bin = env!("CARGO_BIN_EXE_zil");
+    let write_out = Command::new(bin)
+        .args(["fix", "--from-09", "--write"])
+        .arg(&file)
+        .output()
+        .expect("run zil fix --from-09 --write");
+    assert!(write_out.status.success(), "{write_out:?}");
+
+    let migrated = fs::read_to_string(&file).expect("read migrated");
+    assert!(
+        migrated.contains("let a = 10 + (x match { 0 => 1, _ => 2 });"),
+        "{migrated}"
+    );
+    assert!(
+        migrated.contains("let b = (x match { 0 => 3, _ => 4 }) + 20;"),
+        "{migrated}"
+    );
+    assert!(
+        migrated.contains("let c = (x match { 0 => 5, _ => 6 }) + 30;"),
+        "{migrated}"
+    );
+    assert!(
+        migrated.contains("let d = !(flag match { true => false, false => true });"),
+        "{migrated}"
+    );
+    assert!(
+        migrated.contains("let e = x match { 0 => 7, _ => 8 };"),
+        "{migrated}"
+    );
+
+    // Must be idempotent and compile+check cleanly as ZIL 0.10.
+    let recheck = Command::new(bin)
+        .args(["fix", "--check", "--json"])
+        .arg(&file)
+        .output()
+        .expect("recheck migrated precedence file");
+    assert!(recheck.status.success(), "{recheck:?}");
+
+    let check_zil = Command::new(bin)
+        .args(["check"])
+        .arg(&file)
+        .output()
+        .expect("zil check migrated precedence file");
+    assert!(
+        check_zil.status.success(),
+        "zil check failed on migrated file:\n{}\nstdout: {}\nstderr: {}",
+        migrated,
+        String::from_utf8_lossy(&check_zil.stdout),
+        String::from_utf8_lossy(&check_zil.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -288,6 +288,53 @@ impl EffectiveModuleSignature {
                 hash_str(&mut h, p);
             }
             hash_str(&mut h, &func.result_type);
+            let hash_generic_bound = |h: &mut FingerprintBuilder, gb: &EffectiveGenericBound| {
+                h.update(&[
+                    u8::from(gb.copy),
+                    u8::from(gb.maybe_linear),
+                    u8::from(gb.send),
+                    u8::from(gb.share),
+                ]);
+                match &gb.const_ty {
+                    None => h.update(&[0]),
+                    Some(ct) => {
+                        h.update(&[1]);
+                        hash_str(h, ct);
+                    }
+                }
+                match &gb.callable {
+                    None => h.update(&[0]),
+                    Some(cb) => {
+                        h.update(&[1]);
+                        let kind_tag = match cb.kind {
+                            EffectiveCallableKind::Once => 0u8,
+                            EffectiveCallableKind::Mut => 1u8,
+                            EffectiveCallableKind::Shared => 2u8,
+                        };
+                        h.update(&[kind_tag]);
+                        h.update(&(cb.params.len() as u64).to_le_bytes());
+                        for cp in &cb.params {
+                            hash_str(h, cp);
+                        }
+                        hash_str(h, &cb.result);
+                    }
+                }
+                h.update(&(gb.traits.len() as u64).to_le_bytes());
+                for tr in &gb.traits {
+                    hash_str(h, tr);
+                }
+            };
+            h.update(&(func.generic_bounds.len() as u64).to_le_bytes());
+            for gb in &func.generic_bounds {
+                hash_generic_bound(&mut h, gb);
+            }
+            match &func.opaque_return_bounds {
+                None => h.update(&[0]),
+                Some(gb) => {
+                    h.update(&[1]);
+                    hash_generic_bound(&mut h, gb);
+                }
+            }
             match &func.receiver_contract {
                 EffectiveReceiverContract::None => h.update(&[0]),
                 EffectiveReceiverContract::Whole => h.update(&[1]),

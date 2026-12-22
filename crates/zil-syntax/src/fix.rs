@@ -686,7 +686,7 @@ impl<'a> Migrator<'a> {
                 ..
             } => {
                 self.collect_pattern(pattern, edits);
-                self.collect_expr(iterable, edits);
+                self.collect_expr_in(iterable, true, edits);
                 self.collect_block(body, edits);
             }
             StmtKind::Loop { body, .. } | StmtKind::Unsafe(body) => self.collect_block(body, edits),
@@ -715,14 +715,14 @@ impl<'a> Migrator<'a> {
                     then_body,
                     else_body,
                 } => {
-                    self.collect_expr(condition, edits);
+                    self.collect_expr_in(condition, true, edits);
                     self.collect_block(then_body, edits);
                     if let Some(eb) = else_body {
                         self.collect_block(eb, edits);
                     }
                 }
                 MetaStatement::For { iterable, body, .. } => {
-                    self.collect_expr(iterable, edits);
+                    self.collect_expr_in(iterable, true, edits);
                     self.collect_block(body, edits);
                 }
                 MetaStatement::Emit(e) => self.collect_expr(e, edits),
@@ -732,10 +732,10 @@ impl<'a> Migrator<'a> {
 
     fn collect_cond(&self, c: &Condition, edits: &mut Vec<Edit>) {
         match c {
-            Condition::Expression(e) => self.collect_expr(e, edits),
+            Condition::Expression(e) => self.collect_expr_in(e, true, edits),
             Condition::Let { pattern, value } => {
                 self.collect_pattern(pattern, edits);
-                self.collect_expr(value, edits);
+                self.collect_expr_in(value, true, edits);
             }
         }
     }
@@ -796,6 +796,7 @@ impl<'a> Migrator<'a> {
                 | ExprKind::Xor { .. }
                 | ExprKind::Coalesce { .. }
                 | ExprKind::Pipeline { .. }
+                | ExprKind::Match { .. }
                 | ExprKind::Not { .. }
                 | ExprKind::Neg { .. }
                 | ExprKind::Closure { .. }
@@ -814,18 +815,22 @@ impl<'a> Migrator<'a> {
     }
 
     fn collect_expr(&self, e: &Expr, edits: &mut Vec<Edit>) {
+        self.collect_expr_in(e, false, edits);
+    }
+
+    fn collect_expr_in(&self, e: &Expr, needs_match_parens: bool, edits: &mut Vec<Edit>) {
         match &e.kind {
             ExprKind::Literal(_)
             | ExprKind::Name(_)
             | ExprKind::ReceiverMember(_)
             | ExprKind::Break(_)
             | ExprKind::Continue(_) => {}
-            ExprKind::Group(inner)
-            | ExprKind::Neg { expr: inner }
+            ExprKind::Group(inner) => self.collect_expr_in(inner, false, edits),
+            ExprKind::Neg { expr: inner }
             | ExprKind::Place { expr: inner, .. }
             | ExprKind::AddrOf { expr: inner, .. }
             | ExprKind::MetaEval(inner)
-            | ExprKind::MetaSplice(inner) => self.collect_expr(inner, edits),
+            | ExprKind::MetaSplice(inner) => self.collect_expr_in(inner, true, edits),
             ExprKind::Return(opt) => {
                 if let Some(inner) = opt {
                     self.collect_expr(inner, edits);
@@ -833,7 +838,7 @@ impl<'a> Migrator<'a> {
             }
             ExprKind::Ascribed { ty, value } => {
                 self.collect_ty(ty, edits);
-                self.collect_expr(value, edits);
+                self.collect_expr_in(value, true, edits);
             }
             ExprKind::Tuple(xs) | ExprKind::Array(xs) => {
                 for x in xs {
@@ -849,7 +854,7 @@ impl<'a> Migrator<'a> {
                         replacement: surface(NodeForm::Not).to_owned(),
                     });
                 }
-                self.collect_expr(inner, edits);
+                self.collect_expr_in(inner, true, edits);
             }
             ExprKind::Borrow {
                 expr: inner,
@@ -869,7 +874,7 @@ impl<'a> Migrator<'a> {
                         replacement: format!("{base}{op}"),
                     });
                 } else {
-                    self.collect_expr(inner, edits);
+                    self.collect_expr_in(inner, true, edits);
                 }
             }
             ExprKind::Deref { expr: inner } => {
@@ -882,7 +887,7 @@ impl<'a> Migrator<'a> {
                         replacement: format!("{base}{}", surface(NodeForm::Deref)),
                     });
                 } else {
-                    self.collect_expr(inner, edits);
+                    self.collect_expr_in(inner, true, edits);
                 }
             }
             ExprKind::Propagate { expr: inner } => {
@@ -899,11 +904,11 @@ impl<'a> Migrator<'a> {
                         replacement: format!("{base}{op}{suffix}"),
                     });
                 } else {
-                    self.collect_expr(inner, edits);
+                    self.collect_expr_in(inner, true, edits);
                 }
             }
             ExprKind::OptionalChain { expr, postfix } => {
-                self.collect_expr(expr, edits);
+                self.collect_expr_in(expr, true, edits);
                 for step in postfix {
                     match step {
                         ChainStep::Index { index, .. } => self.collect_expr(index, edits),
@@ -933,8 +938,8 @@ impl<'a> Migrator<'a> {
                 }
             }
             ExprKind::Coalesce { expr, else_expr } => {
-                self.collect_expr(expr, edits);
-                self.collect_expr(else_expr, edits);
+                self.collect_expr_in(expr, true, edits);
+                self.collect_expr_in(else_expr, true, edits);
             }
             ExprKind::Xor { left, right } => {
                 let between = &self.src[left.span.end..right.span.start];
@@ -948,16 +953,16 @@ impl<'a> Migrator<'a> {
                         replacement: surface(NodeForm::Xor).to_owned(),
                     });
                 }
-                self.collect_expr(left, edits);
-                self.collect_expr(right, edits);
+                self.collect_expr_in(left, true, edits);
+                self.collect_expr_in(right, true, edits);
             }
             ExprKind::Binary { left, right, .. } => {
-                self.collect_expr(left, edits);
-                self.collect_expr(right, edits);
+                self.collect_expr_in(left, true, edits);
+                self.collect_expr_in(right, true, edits);
             }
             ExprKind::Pipeline { input, target } => {
-                self.collect_expr(input, edits);
-                self.collect_expr(target, edits);
+                self.collect_expr_in(input, false, edits);
+                self.collect_expr_in(target, true, edits);
             }
             ExprKind::Match { value, arms } => {
                 let raw = self.slice(e.span);
@@ -975,11 +980,12 @@ impl<'a> Migrator<'a> {
                         between.trim_start()
                     };
                     let val_txt = self.rewrite_span(value.span, |ed| self.collect_expr(value, ed));
-                    let wrapped_val = if matches!(value.kind, ExprKind::Closure { .. }) {
-                        format!("({val_txt})")
-                    } else {
-                        val_txt
-                    };
+                    let wrapped_val =
+                        if matches!(value.kind, ExprKind::Closure { .. } | ExprKind::If { .. }) {
+                            format!("({val_txt})")
+                        } else {
+                            val_txt
+                        };
                     let rest_txt = self.rewrite_span(
                         Span::new(e.span.file, value.span.end, e.span.end),
                         |ed| {
@@ -993,15 +999,19 @@ impl<'a> Migrator<'a> {
                         },
                     );
                     let rest_trimmed = rest_txt.trim_start();
+                    let body = format!("{wrapped_val} match {rest_trimmed}");
+                    let replacement = if needs_match_parens {
+                        format!("{leading_comments}({body})")
+                    } else {
+                        format!("{leading_comments}{body}")
+                    };
                     edits.push(Edit {
                         start: e.span.start,
                         end: e.span.end,
-                        replacement: format!(
-                            "{leading_comments}{wrapped_val} match {rest_trimmed}"
-                        ),
+                        replacement,
                     });
                 } else {
-                    self.collect_expr(value, edits);
+                    self.collect_expr_in(value, false, edits);
                     for arm in arms {
                         self.collect_pattern(&arm.pattern, edits);
                         if let Some(g) = &arm.guard {
@@ -1011,9 +1021,9 @@ impl<'a> Migrator<'a> {
                     }
                 }
             }
-            ExprKind::Member { object, .. } => self.collect_expr(object, edits),
+            ExprKind::Member { object, .. } => self.collect_expr_in(object, true, edits),
             ExprKind::TypeApply { callee, arguments } => {
-                self.collect_expr(callee, edits);
+                self.collect_expr_in(callee, true, edits);
                 if !arguments.is_empty() {
                     self.rewrite_generic_arg_list(e.span, arguments, edits);
                 }
@@ -1043,17 +1053,17 @@ impl<'a> Migrator<'a> {
                     });
                     return;
                 }
-                self.collect_expr(callee, edits);
+                self.collect_expr_in(callee, true, edits);
                 for a in arguments {
                     self.collect_expr(&a.value, edits);
                 }
             }
             ExprKind::Index { object, index } => {
-                self.collect_expr(object, edits);
+                self.collect_expr_in(object, true, edits);
                 self.collect_expr(index, edits);
             }
             ExprKind::Slice { object, start, end } => {
-                self.collect_expr(object, edits);
+                self.collect_expr_in(object, true, edits);
                 if let Some(s) = start {
                     self.collect_expr(s, edits);
                 }
@@ -1063,10 +1073,10 @@ impl<'a> Migrator<'a> {
             }
             ExprKind::Record { ty, base, fields } => {
                 if let Some(t) = ty {
-                    self.collect_expr(t, edits);
+                    self.collect_expr_in(t, true, edits);
                 }
                 if let Some(b) = base {
-                    self.collect_expr(b, edits);
+                    self.collect_expr_in(b, true, edits);
                 }
                 for f in fields {
                     if let Some(v) = &f.value {
@@ -1095,7 +1105,7 @@ impl<'a> Migrator<'a> {
                 then_value,
                 else_value,
             } => {
-                self.collect_expr(condition, edits);
+                self.collect_expr_in(condition, true, edits);
                 self.collect_expr(then_value, edits);
                 self.collect_expr(else_value, edits);
             }

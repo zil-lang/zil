@@ -743,11 +743,33 @@ impl<'a> CallWalker<'a, '_> {
                 then_value,
                 else_value,
                 ..
+            }
+            | ast::ExprKind::Coalesce {
+                expr: then_value,
+                else_expr: else_value,
             } => {
                 let mut out = self.base_param_indices(then_value);
                 for p in self.base_param_indices(else_value) {
                     if !out.contains(&p) {
                         out.push(p);
+                    }
+                }
+                out
+            }
+            ast::ExprKind::Match { arms, .. } => {
+                let mut out = Vec::new();
+                for arm in arms {
+                    let tail = match &arm.body {
+                        ast::ArrowBody::Expression(ex) => Some(ex.as_ref()),
+                        ast::ArrowBody::ValueBlock { tail, .. } => Some(tail.as_ref()),
+                        ast::ArrowBody::Block(_) => None,
+                    };
+                    if let Some(ex) = tail {
+                        for p in self.base_param_indices(ex) {
+                            if !out.contains(&p) {
+                                out.push(p);
+                            }
+                        }
                     }
                 }
                 out
@@ -762,7 +784,6 @@ impl<'a> CallWalker<'a, '_> {
             | ast::ExprKind::Propagate { .. }
             | ast::ExprKind::Binary { .. }
             | ast::ExprKind::Xor { .. }
-            | ast::ExprKind::Coalesce { .. }
             | ast::ExprKind::Pipeline { .. }
             | ast::ExprKind::Index { .. }
             | ast::ExprKind::Slice { .. }
@@ -770,7 +791,6 @@ impl<'a> CallWalker<'a, '_> {
             | ast::ExprKind::TypeApply { .. }
             | ast::ExprKind::Member { .. }
             | ast::ExprKind::OptionalChain { .. }
-            | ast::ExprKind::Match { .. }
             | ast::ExprKind::Select { .. }
             | ast::ExprKind::Go { .. }
             | ast::ExprKind::Closure { .. }

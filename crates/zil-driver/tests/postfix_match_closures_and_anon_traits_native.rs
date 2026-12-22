@@ -174,7 +174,7 @@ fn main() -> i32 {
     return (1, 2) |> add
 }
 "#,
-        "E-CALL-ARITY",
+        "E-PIPE-NOT-UNARY",
     );
 }
 
@@ -983,15 +983,16 @@ fn conformance_pipe_corpus_executes_and_rejects_per_spec() {
         );
     }
 
-    // `reject` cases in `conformance/pipe.json`:
+    // `reject` cases in `conformance/pipe.json` (exact diagnostic codes):
+    // Note: `zil-typeck` reports argument type mismatches as `E-TYPE-MISMATCH` (used for `PP12`).
     let reject_cases = [
         ("PP03.zil", "E-CALL-ARITY"),
-        ("PP05.zil", "E-"),
+        ("PP05.zil", "E-PIPE-NOT-UNARY"),
         ("PP10.zil", "E-PARSE-PIPE-LAMBDA"),
-        ("PP12.zil", "E-"),
+        ("PP12.zil", "E-TYPE-MISMATCH"),
         ("PP14.zil", "E-TRY-NOT-ERROR"),
     ];
-    for (file, code_prefix) in reject_cases {
+    for (file, expected_code) in reject_cases {
         let src_path = pipe_dir.join(file);
         let mut session = CompilationSession::new();
         let report = session.compile_path(
@@ -1009,11 +1010,29 @@ fn conformance_pipe_corpus_executes_and_rejects_per_spec() {
             report.diagnostics
         );
         assert!(
-            report
-                .diagnostics
-                .iter()
-                .any(|d| d.code.starts_with(code_prefix)),
-            "expected {file} diagnostic starting with `{code_prefix}`, got {:?}",
+            report.diagnostics.iter().any(|d| d.code == expected_code),
+            "expected {file} exact diagnostic `{expected_code}`, got {:?}",
+            report.diagnostics
+        );
+    }
+
+    // Tuple spread cases (`PP07`/`PP08`) are explicitly tracked as `Unsupported` ("spread arguments")
+    // until spread arguments are scheduled, accounting for all 14/14 cases in `conformance/pipe.json`.
+    for file in ["PP07.zil", "PP08.zil"] {
+        let src_path = pipe_dir.join(file);
+        let mut session = CompilationSession::new();
+        let report = session.compile_path(
+            &src_path,
+            &CompileOptions {
+                stop_after: Stage::Verify,
+                ..CompileOptions::default()
+            },
+        );
+        assert_eq!(
+            report.status,
+            ResultCategory::Unsupported,
+            "expected {file} to report Unsupported (spread arguments), got {:?}: {:?}",
+            report.status,
             report.diagnostics
         );
     }
@@ -1036,6 +1055,27 @@ fn main() -> i32 {
 "#;
     let cl_entry = write_source(&dir, "pipe_closure_order.zil", closure_order_src);
     assert_eq!(build_and_run_dual(&dir, &cl_entry), 12);
+
+    // P0-3 regression: synthetic pipe temporaries must NEVER shadow user locals named `__pipe_in_*`.
+    let no_shadow_src = r#"
+fn add_n(k: i32) -> #Fn^(i32) -> i32 {
+    return move (x: i32) => x + k
+}
+fn apply(__pipe_in_1: i32, __pipe_in_0: i32) -> i32 {
+    let a = 2i32 |> add_n(__pipe_in_1)
+    let b = (1i32 |> add_n(__pipe_in_0)) |> add_n(__pipe_in_1)
+    return a + b
+}
+fn main() -> i32 {
+    // a = 2 + 40 = 42; b = (1 + 5) + 40 = 46; total = 88
+    if apply(40, 5) != 88 {
+        return 1
+    }
+    return 0
+}
+"#;
+    let no_shadow_entry = write_source(&dir, "pipe_no_shadow.zil", no_shadow_src);
+    assert_eq!(build_and_run_dual(&dir, &no_shadow_entry), 0);
 }
 
 #[test]
@@ -1054,6 +1094,19 @@ pub fn call_pipe(cb: #Fn^(i32) -> i32, x: i32) -> i32 {
 
 pub fn call_pipe_group(cb: #Fn^(i32) -> i32, x: i32) -> i32 {
     return x |> (cb)
+}
+
+pub fn choose_if<F: Fn^(i32) -> i32>(flag: bool, a: F, b: F, x: i32) -> i32 {
+    let f = if flag { a } else { b }
+    return x |> f
+}
+
+pub fn choose_match<F: Fn^(i32) -> i32>(flag: bool, a: F, b: F, x: i32) -> i32 {
+    let f = flag match {
+        true => a,
+        false => b,
+    }
+    return x |> f
 }
 
 fn async_inc(x: i32) -> i32 {
@@ -1095,6 +1148,21 @@ pub fn call_async_via_pipe(x: i32) -> i32 {
         pipe_grp.suspend_conditions, direct.suspend_conditions,
         "x |> (cb) must produce the exact same suspend_conditions as cb(x)"
     );
+
+    // P0-2 regression: `match` selecting between callbacks must merge both `param_index`
+    // dependencies identically to `if`.
+    let choose_if = sig.functions.get("choose_if").expect("choose_if");
+    let choose_match = sig.functions.get("choose_match").expect("choose_match");
+    let expected_both = vec![
+        EffectiveSuspendCondition::CallableParam { param_index: 1 },
+        EffectiveSuspendCondition::CallableParam { param_index: 2 },
+    ];
+    assert_eq!(choose_if.suspend_conditions, expected_both);
+    assert_eq!(
+        choose_match.suspend_conditions, choose_if.suspend_conditions,
+        "match-selected callback invoked via `|>` must preserve both conditional suspend params"
+    );
+
     let via_pipe = sig
         .functions
         .get("call_async_via_pipe")
@@ -1140,6 +1208,77 @@ fn main() -> i32 {
         let _ = 1 |> async_inc
     }
     return 0
+}
+"#,
+        "E-",
+    );
+
+    // P1-2 regression: `(x: i32) => x |> cb` must derive identical capture modes (`Fn~`/`Fn`)
+    // as `(x: i32) => cb(x)`.
+    let pipe_capture_ok = r#"
+struct Token { v: i32 }
+impl Drop for Token { fn drop(self~) {} }
+fn run_mut(var f: #Fn~(i32) -> i32) -> i32 => f(3) + f(4)
+fn run_once(f: #Fn(i32) -> i32) -> i32 => f(5)
+fn main() -> i32 {
+    var acc = 10
+    var cb = (n: i32) => {
+        acc += n
+        return acc
+    }
+    var wrapped_mut = (x: i32) => x |> cb
+    let r1 = run_mut(wrapped_mut~) // 13 + 17 = 30
+    let tok = Token { v: 7 }
+    let once_cb = (n: i32) => {
+        let t = tok
+        return t.v + n
+    }
+    let wrapped_once = (x: i32) => x |> once_cb
+    let r2 = run_once(wrapped_once) // 7 + 5 = 12
+    if r1 != 30 || r2 != 12 {
+        return 1
+    }
+    return 0
+}
+"#;
+    let cap_entry = write_source(&dir, "pipe_capture_ok.zil", pipe_capture_ok);
+    assert_eq!(build_and_run_dual(&dir, &cap_entry), 0);
+
+    // A closure invoking an `Fn~` capture through `|>` must NOT satisfy `#Fn^`.
+    check_rejected(
+        &dir,
+        "pipe_capture_fn_mut_not_fn_shared",
+        r#"
+fn need_shared(cb: #Fn^(i32) -> i32) -> i32 => cb(1)
+fn main() -> i32 {
+    var acc = 0
+    var cb = (n: i32) => {
+        acc += n
+        return acc
+    }
+    let wrapped = (x: i32) => x |> cb
+    return need_shared(wrapped)
+}
+"#,
+        "E-",
+    );
+
+    // A closure invoking a consuming `Fn` capture through `|>` must NOT satisfy `#Fn~`.
+    check_rejected(
+        &dir,
+        "pipe_capture_fn_once_not_fn_mut",
+        r#"
+struct Token { v: i32 }
+impl Drop for Token { fn drop(self~) {} }
+fn need_mut(var cb: #Fn~(i32) -> i32) -> i32 => cb(1)
+fn main() -> i32 {
+    let tok = Token { v: 1 }
+    let once_cb = (n: i32) => {
+        let t = tok
+        return t.v + n
+    }
+    var wrapped = (x: i32) => x |> once_cb
+    return need_mut(wrapped)
 }
 "#,
         "E-",
@@ -1310,6 +1449,11 @@ pub fn make_ab() -> (#A + B) => ImplAB { v: 1 }
 "#;
     let s_base = extract(base);
     let s_changed = extract(changed_trait);
+    assert_ne!(
+        s_base.fingerprint(),
+        s_changed.fingerprint(),
+        "changing `process(x: #A^)` to `process(x: #B^)` must change module effective signature fingerprint"
+    );
     let b1 = check_effective_sig_compat(&s_base, &s_changed);
     assert!(
         b1.iter().any(
@@ -1318,7 +1462,8 @@ pub fn make_ab() -> (#A + B) => ImplAB { v: 1 }
         "changing `process(x: #A^)` to `process(x: #B^)` must report SignatureMismatch, got: {b1:?}"
     );
 
-    // 2. Tightening `#Fn~` -> `#Fn^` and dropping `B` from `-> (#A + B)` MUST both break compatibility.
+    // 2. Tightening `#Fn~` -> `#Fn^` and dropping `B` from `-> (#A + B)` MUST both break compatibility
+    //    and change the effective signature fingerprint.
     let tightened_and_dropped = r#"
 pub trait A { fn a(self^) -> i32; }
 pub trait B { fn b(self^) -> i32; }
@@ -1331,6 +1476,28 @@ pub fn run_cb(cb: #Fn^(i32) -> i32) -> i32 => cb(1)
 pub fn make_ab() -> #A => ImplAB { v: 1 }
 "#;
     let s_bad = extract(tightened_and_dropped);
+    assert_ne!(
+        s_base.fingerprint(),
+        s_bad.fingerprint(),
+        "changing generic/opaque bounds must change module effective signature fingerprint"
+    );
+    let opaque_only_changed = r#"
+pub trait A { fn a(self^) -> i32; }
+pub trait B { fn b(self^) -> i32; }
+pub struct ImplAB { pub v: i32 }
+impl A for ImplAB { fn a(self^) -> i32 => self.v }
+impl B for ImplAB { fn b(self^) -> i32 => self.v }
+
+pub fn process(x: #A^) -> i32 => x.a()
+pub fn run_cb(var cb: #Fn~(i32) -> i32) -> i32 => cb(1)
+pub fn make_ab() -> #B => ImplAB { v: 1 }
+"#;
+    let s_opaque_only = extract(opaque_only_changed);
+    assert_ne!(
+        s_base.fingerprint(),
+        s_opaque_only.fingerprint(),
+        "changing ONLY `-> (#A + B)` to `-> #B` must change module effective signature fingerprint"
+    );
     let b2 = check_effective_sig_compat(&s_base, &s_bad);
     for fn_name in ["process", "run_cb", "make_ab"] {
         assert!(

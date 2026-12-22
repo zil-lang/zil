@@ -531,9 +531,10 @@ fn run_sanitizer_suite_on_src(dir: &Path, label: &str, src: &str) {
         ),
     ];
 
-    let mut ran_count = 0usize;
+    let mut skipped = Vec::new();
     for (san_name, ir_attr, flag, env_key, env_val) in sanitizers {
         if !clang_supports_sanitizer(dir, flag) {
+            skipped.push(san_name);
             continue;
         }
         let patched = annotate_llvm_ir_for_sanitizer(&ir, ir_attr);
@@ -573,11 +574,10 @@ fn run_sanitizer_suite_on_src(dir: &Path, label: &str, src: &str) {
             "{label} ({san_name}) reported warnings:\n{}",
             String::from_utf8_lossy(&run.stderr)
         );
-        ran_count += 1;
     }
     assert!(
-        ran_count > 0,
-        "expected clang with ASAN or TSAN runtime on Linux test host for {label}"
+        skipped.is_empty(),
+        "expected clang to support and run BOTH ASAN and TSAN on Linux test host for {label}, skipped: {skipped:?}"
     );
 }
 

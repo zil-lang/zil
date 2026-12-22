@@ -21,6 +21,10 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 None => self.err_expr(span),
             },
             ast::ExprKind::Name(n) => {
+                if let Some(&l) = self.hidden_pipe_locals.get(n.as_str()) {
+                    let ty = self.locals[l.0 as usize].ty;
+                    return mk(ExprKind::Local(l), ty);
+                }
                 if let Some(l) = self.lookup_local(n) {
                     let ty = self.locals[l.0 as usize].ty;
                     return mk(ExprKind::Local(l), ty);
@@ -241,11 +245,11 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 // Evaluate `input` strictly once BEFORE evaluating `target` (regardless of
                 // whether `target` lowers to a direct call, indirect `FnPtr` call, or closure),
                 // and never auto-insert `input` into a RHS call's argument list.
+                // Use `declare_hidden` + `hidden_pipe_locals` (keyed by an unparseable NUL-prefixed
+                // token) so the temporary NEVER enters `self.scopes` and cannot shadow user locals.
                 let input_expr = self.infer(input);
                 let inferred_scope = self.infer_expr_scope(&input_expr);
-                self.scopes.push(Vec::new());
-                let synth_name = format!("__pipe_in_{}", self.locals.len());
-                let pipe_local = self.declare(&synth_name, input_expr.ty, false, input.span);
+                let pipe_local = self.declare_hidden("__pipe_in", input_expr.ty, false, input.span);
                 let pattern = Pat {
                     kind: PatKind::Binding(pipe_local),
                     ty: input_expr.ty,
@@ -254,17 +258,26 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 if let Some(rs) = inferred_scope {
                     self.record_pat_scope(&pattern, rs);
                 }
+                let synth_key = format!("\0pipe_in_{}", pipe_local.0);
+                self.hidden_pipe_locals
+                    .insert(synth_key.clone(), pipe_local);
                 let synth_arg = ast::Argument {
                     spread: false,
                     value: ast::Expr {
-                        kind: ast::ExprKind::Name(synth_name),
+                        kind: ast::ExprKind::Name(synth_key.clone()),
                         span: input.span,
                         semantic: input.semantic,
                     },
                     span: input.span,
                 };
+                let diag_start = self.diags.len();
                 let call_expr = self.call(target, &[synth_arg], span);
-                self.scopes.pop();
+                self.hidden_pipe_locals.remove(&synth_key);
+                for d in &mut self.diags[diag_start..] {
+                    if d.code == diag::CALL_ARITY && d.span == Some(span) {
+                        d.code = diag::PIPE_NOT_UNARY.to_string();
+                    }
+                }
                 let ty = call_expr.ty;
                 Expr {
                     kind: ExprKind::Block(vec![
