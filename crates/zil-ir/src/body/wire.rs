@@ -798,6 +798,9 @@ fn encode_dyn_def(w: &mut Writer, d: &DynDef) {
             w.u32(c.scope_region);
             w.bool(c.write);
             w.bool(c.place);
+            w.vec(&c.write_fields, |w, path| {
+                w.vec(path, |w, seg| w.str(seg));
+            });
         });
     });
 }
@@ -816,6 +819,7 @@ fn decode_dyn_def(r: &mut Reader<'_>) -> Result<DynDef, WireError> {
                     scope_region: r.u32()?,
                     write: r.bool()?,
                     place: r.bool()?,
+                    write_fields: r.vec(|r| r.vec(|r| r.string()))?,
                 })
             })?,
         })

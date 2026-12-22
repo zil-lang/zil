@@ -1375,24 +1375,52 @@ fn collect_ast_trait_slot_contracts<'a>(
                                     && let Some(ridx) =
                                         full_lifetimes.iter().rposition(|&r| r == sname)
                                 {
-                                    let (write, place) = match &access.mode {
-                                        ast::AccessMode::Read => (false, false),
-                                        ast::AccessMode::Write => (true, true),
-                                        ast::AccessMode::Fields(fas) => (
-                                            fas.iter().any(|fa| {
+                                    let (write, place, write_fields) = match &access.mode {
+                                        ast::AccessMode::Read => (false, false, Vec::new()),
+                                        ast::AccessMode::Write => (true, true, Vec::new()),
+                                        ast::AccessMode::Fields(fas) => {
+                                            let wildcard_write = fas.iter().any(|fa| {
                                                 matches!(
                                                     fa,
-                                                    ast::FieldAccess::Field { unique: true, .. }
+                                                    ast::FieldAccess::Field {
+                                                        wildcard: true,
+                                                        unique: true,
+                                                        ..
+                                                    }
                                                 )
-                                            }),
-                                            fas.iter()
-                                                .any(|fa| matches!(fa, ast::FieldAccess::Place(_))),
-                                        ),
+                                            });
+                                            let mut wf: Vec<Vec<String>> = if wildcard_write {
+                                                Vec::new()
+                                            } else {
+                                                fas.iter()
+                                                    .filter_map(|fa| match fa {
+                                                        ast::FieldAccess::Field {
+                                                            path,
+                                                            wildcard: false,
+                                                            unique: true,
+                                                            ..
+                                                        } if !path.is_empty() => Some(path.clone()),
+                                                        ast::FieldAccess::Place(_)
+                                                        | ast::FieldAccess::Field { .. } => None,
+                                                    })
+                                                    .collect()
+                                            };
+                                            wf.sort();
+                                            wf.dedup();
+                                            (
+                                                wildcard_write,
+                                                fas.iter().any(|fa| {
+                                                    matches!(fa, ast::FieldAccess::Place(_))
+                                                }),
+                                                wf,
+                                            )
+                                        }
                                     };
                                     scope_contracts.push(zil_ir::body::DynScopeContract {
                                         scope_region: ridx as u32,
                                         write,
                                         place,
+                                        write_fields,
                                     });
                                 }
                             }

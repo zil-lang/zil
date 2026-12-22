@@ -387,6 +387,13 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
                 for sc in &slot.scope_contracts {
                     self.u32(sc.scope_region);
                     self.tag(&[u8::from(sc.write), u8::from(sc.place)]);
+                    self.u64(sc.write_fields.len() as u64);
+                    for path in &sc.write_fields {
+                        self.u64(path.len() as u64);
+                        for seg in path {
+                            self.str(seg);
+                        }
+                    }
                 }
             }
         }

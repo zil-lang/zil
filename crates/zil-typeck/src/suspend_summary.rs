@@ -201,6 +201,35 @@ fn extract_type_path(ty: &ast::TypeRef) -> Option<&[String]> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DynCallableShape {
+    /// Does not denote or contain a dynamic callable.
+    None,
+    /// A container/wrapper (`Option`, `Vec`, `Array`, `Tuple`, `Struct`, etc.)
+    /// whose elements or payload may hold a dynamic callable.
+    Container,
+    /// Directly denotes a dynamic callable value (`dyn Fn^/Fn~/Fn`, `&dyn Fn...`,
+    /// `(dyn Fn...)@p`, `Box<dyn Fn...>`).
+    Direct,
+}
+
+impl DynCallableShape {
+    fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Direct, _) | (_, Self::Direct) => Self::Direct,
+            (Self::Container, _) | (_, Self::Container) => Self::Container,
+            (Self::None, Self::None) => Self::None,
+        }
+    }
+
+    fn unwrap_container(self) -> Self {
+        match self {
+            Self::None => Self::None,
+            Self::Container | Self::Direct => Self::Direct,
+        }
+    }
+}
+
 struct ProgramIndex<'a> {
     /// Module paths indexed by `mod_idx`.
     mod_paths: Vec<String>,
@@ -216,8 +245,12 @@ struct ProgramIndex<'a> {
     defined_free_fns: Vec<HashSet<&'a str>>,
     /// `(mod_idx, struct_name, field_name) -> resolved field type origin`.
     field_types: HashMap<(usize, &'a str, &'a str), TypeOrigin<'a>>,
+    /// `(mod_idx, struct_name, field_name) -> dynamic callable shape of the field type`.
+    field_dyn_callable: HashMap<(usize, &'a str, &'a str), DynCallableShape>,
     /// `(mod_idx, owner_opt, fn_name) -> resolved return type origin`.
     fn_return_types: HashMap<(usize, Option<&'a str>, &'a str), TypeOrigin<'a>>,
+    /// `(mod_idx, owner_opt, fn_name) -> dynamic callable shape of the return type`.
+    fn_return_dyn_shape: HashMap<(usize, Option<&'a str>, &'a str), DynCallableShape>,
     /// `(mod_idx, adt_name) -> per type-generic-param AST bounds` (`spec/traits.md §4`).
     adt_generic_bounds: HashMap<(usize, &'a str), Vec<Vec<&'a ast::TypeRef>>>,
 }
@@ -480,7 +513,9 @@ impl<'a> ProgramIndex<'a> {
             defined_types,
             defined_free_fns,
             field_types: HashMap::new(),
+            field_dyn_callable: HashMap::new(),
             fn_return_types: HashMap::new(),
+            fn_return_dyn_shape: HashMap::new(),
             adt_generic_bounds: HashMap::new(),
         };
 
@@ -488,12 +523,18 @@ impl<'a> ProgramIndex<'a> {
             for item in &m.ast.items {
                 match &item.kind {
                     ast::ItemKind::Function(f) => {
-                        if let Some(rt) = &f.return_type
-                            && let Some(orig) = index.resolve_type_ref(i, rt, None)
-                        {
-                            index
-                                .fn_return_types
-                                .insert((i, None, f.name.as_str()), orig);
+                        if let Some(rt) = &f.return_type {
+                            if let Some(orig) = index.resolve_type_ref(i, rt, None) {
+                                index
+                                    .fn_return_types
+                                    .insert((i, None, f.name.as_str()), orig);
+                            }
+                            let shape = ty_dyn_callable_shape(rt);
+                            if shape != DynCallableShape::None {
+                                index
+                                    .fn_return_dyn_shape
+                                    .insert((i, None, f.name.as_str()), shape);
+                            }
                         }
                     }
                     ast::ItemKind::Aggregate(agg) => {
@@ -520,15 +561,30 @@ impl<'a> ProgramIndex<'a> {
                                     .field_types
                                     .insert((i, agg.name.as_str(), fld.name.as_str()), orig);
                             }
+                            let shape = ty_dyn_callable_shape(&fld.ty);
+                            if shape != DynCallableShape::None {
+                                index
+                                    .field_dyn_callable
+                                    .insert((i, agg.name.as_str(), fld.name.as_str()), shape);
+                            }
                         }
                         for mem in &agg.methods {
                             if let ast::ItemKind::Function(f) = &mem.kind
                                 && let Some(rt) = &f.return_type
-                                && let Some(orig) = index.resolve_type_ref(i, rt, Some(self_orig))
                             {
-                                index
-                                    .fn_return_types
-                                    .insert((i, Some(agg.name.as_str()), f.name.as_str()), orig);
+                                if let Some(orig) = index.resolve_type_ref(i, rt, Some(self_orig)) {
+                                    index.fn_return_types.insert(
+                                        (i, Some(agg.name.as_str()), f.name.as_str()),
+                                        orig,
+                                    );
+                                }
+                                let shape = ty_dyn_callable_shape(rt);
+                                if shape != DynCallableShape::None {
+                                    index.fn_return_dyn_shape.insert(
+                                        (i, Some(agg.name.as_str()), f.name.as_str()),
+                                        shape,
+                                    );
+                                }
                             }
                         }
                     }
@@ -553,11 +609,18 @@ impl<'a> ProgramIndex<'a> {
                             for mem in &imp.members {
                                 if let ast::ItemKind::Function(f) = &mem.kind
                                     && let Some(rt) = &f.return_type
-                                    && let Some(orig) = index.resolve_type_ref(i, rt, owner_orig)
                                 {
-                                    index
-                                        .fn_return_types
-                                        .insert((i, Some(oname), f.name.as_str()), orig);
+                                    if let Some(orig) = index.resolve_type_ref(i, rt, owner_orig) {
+                                        index
+                                            .fn_return_types
+                                            .insert((i, Some(oname), f.name.as_str()), orig);
+                                    }
+                                    let shape = ty_dyn_callable_shape(rt);
+                                    if shape != DynCallableShape::None {
+                                        index
+                                            .fn_return_dyn_shape
+                                            .insert((i, Some(oname), f.name.as_str()), shape);
+                                    }
                                 }
                             }
                         }
@@ -570,11 +633,19 @@ impl<'a> ProgramIndex<'a> {
                         for mem in &tr.members {
                             if let ast::ItemKind::Function(f) = &mem.kind
                                 && let Some(rt) = &f.return_type
-                                && let Some(orig) = index.resolve_type_ref(i, rt, Some(self_orig))
                             {
-                                index
-                                    .fn_return_types
-                                    .insert((i, Some(tr.name.as_str()), f.name.as_str()), orig);
+                                if let Some(orig) = index.resolve_type_ref(i, rt, Some(self_orig)) {
+                                    index
+                                        .fn_return_types
+                                        .insert((i, Some(tr.name.as_str()), f.name.as_str()), orig);
+                                }
+                                let shape = ty_dyn_callable_shape(rt);
+                                if shape != DynCallableShape::None {
+                                    index.fn_return_dyn_shape.insert(
+                                        (i, Some(tr.name.as_str()), f.name.as_str()),
+                                        shape,
+                                    );
+                                }
                             }
                         }
                     }
@@ -616,42 +687,76 @@ fn ty_is_ref(ty: &ast::TypeRef) -> bool {
     }
 }
 
-fn ty_contains_dyn_callable(ty: &ast::TypeRef) -> bool {
+fn generic_args_contain_dyn_callable(args: &[ast::GenericArg]) -> bool {
+    args.iter().any(|a| match a {
+        ast::GenericArg::Type(t) => ty_dyn_callable_shape(t) != DynCallableShape::None,
+        ast::GenericArg::AssociatedBinding(b) => match &b.kind {
+            ast::DynBindingKind::Type { value, .. } => {
+                ty_dyn_callable_shape(value) != DynCallableShape::None
+            }
+            ast::DynBindingKind::Constant { ty, .. } => {
+                ty_dyn_callable_shape(ty) != DynCallableShape::None
+            }
+            ast::DynBindingKind::Method { .. } => false,
+        },
+        ast::GenericArg::Scope(_) | ast::GenericArg::Const(_) => false,
+    })
+}
+
+fn ty_dyn_callable_shape(ty: &ast::TypeRef) -> DynCallableShape {
     match &ty.kind {
         ast::TypeKind::Dyn { path, args, .. } => {
-            matches!(path.as_slice(), [s] if matches!(s.as_str(), "Fn^" | "Fn~" | "Fn"))
-                || args.iter().any(|a| match a {
-                    ast::GenericArg::Type(t) => ty_contains_dyn_callable(t),
-                    ast::GenericArg::AssociatedBinding(b) => match &b.kind {
-                        ast::DynBindingKind::Type { value, .. } => ty_contains_dyn_callable(value),
-                        ast::DynBindingKind::Constant { ty, .. } => ty_contains_dyn_callable(ty),
-                        ast::DynBindingKind::Method { .. } => false,
-                    },
-                    ast::GenericArg::Scope(_) | ast::GenericArg::Const(_) => false,
-                })
+            if matches!(path.as_slice(), [s] if matches!(s.as_str(), "Fn^" | "Fn~" | "Fn")) {
+                DynCallableShape::Direct
+            } else if generic_args_contain_dyn_callable(args) {
+                DynCallableShape::Container
+            } else {
+                DynCallableShape::None
+            }
         }
         ast::TypeKind::Ref { ty: inner, .. }
         | ast::TypeKind::ScopePtr { ty: inner, .. }
         | ast::TypeKind::RawPtr { ty: inner, .. }
         | ast::TypeKind::Group(inner)
-        | ast::TypeKind::Optional { ty: inner }
-        | ast::TypeKind::Relaxed(inner)
-        | ast::TypeKind::Array { element: inner, .. } => ty_contains_dyn_callable(inner),
+        | ast::TypeKind::Relaxed(inner) => ty_dyn_callable_shape(inner),
+        ast::TypeKind::Optional { ty: inner } | ast::TypeKind::Array { element: inner, .. } => {
+            if ty_dyn_callable_shape(inner) != DynCallableShape::None {
+                DynCallableShape::Container
+            } else {
+                DynCallableShape::None
+            }
+        }
         ast::TypeKind::ErrorUnion { ok, err } => {
-            ty_contains_dyn_callable(ok) || ty_contains_dyn_callable(err)
+            if ty_dyn_callable_shape(ok) != DynCallableShape::None
+                || ty_dyn_callable_shape(err) != DynCallableShape::None
+            {
+                DynCallableShape::Container
+            } else {
+                DynCallableShape::None
+            }
         }
         ast::TypeKind::Tuple(elems) | ast::TypeKind::Union(elems) => {
-            elems.iter().any(ty_contains_dyn_callable)
+            if elems
+                .iter()
+                .any(|e| ty_dyn_callable_shape(e) != DynCallableShape::None)
+            {
+                DynCallableShape::Container
+            } else {
+                DynCallableShape::None
+            }
         }
-        ast::TypeKind::Named { args, .. } => args.iter().any(|a| match a {
-            ast::GenericArg::Type(t) => ty_contains_dyn_callable(t),
-            ast::GenericArg::AssociatedBinding(b) => match &b.kind {
-                ast::DynBindingKind::Type { value, .. } => ty_contains_dyn_callable(value),
-                ast::DynBindingKind::Constant { ty, .. } => ty_contains_dyn_callable(ty),
-                ast::DynBindingKind::Method { .. } => false,
-            },
-            ast::GenericArg::Scope(_) | ast::GenericArg::Const(_) => false,
-        }),
+        ast::TypeKind::Named { path, args } => {
+            if path.last().map(String::as_str) == Some("Box")
+                && let Some(ast::GenericArg::Type(inner)) = args.first()
+            {
+                return ty_dyn_callable_shape(inner);
+            }
+            if generic_args_contain_dyn_callable(args) {
+                DynCallableShape::Container
+            } else {
+                DynCallableShape::None
+            }
+        }
         ast::TypeKind::Callable { .. }
         | ast::TypeKind::Function { .. }
         | ast::TypeKind::ForeignFunction { .. }
@@ -660,7 +765,7 @@ fn ty_contains_dyn_callable(ty: &ast::TypeRef) -> bool {
         | ast::TypeKind::Wildcard
         | ast::TypeKind::MetaEval(_)
         | ast::TypeKind::MetaSplice(_)
-        | ast::TypeKind::MetaBlock(_) => false,
+        | ast::TypeKind::MetaBlock(_) => DynCallableShape::None,
     }
 }
 
@@ -680,7 +785,7 @@ fn collect_ast_fn_calls<'a>(
 ) {
     let mut var_types: HashMap<&'a str, TypeOrigin<'a>> = HashMap::new();
     let mut borrowed_vars: HashSet<&'a str> = HashSet::new();
-    let mut dyn_callable_vars: HashSet<&'a str> = HashSet::new();
+    let mut var_dyn_shapes: HashMap<&'a str, DynCallableShape> = HashMap::new();
     let var_closures: HashMap<&'a str, Vec<usize>> = HashMap::new();
     let mut param_indices: HashMap<&'a str, Vec<(usize, usize)>> = HashMap::new();
     let mut generic_trait_bounds: HashMap<&'a str, Vec<TypeOrigin<'a>>> = HashMap::new();
@@ -755,8 +860,9 @@ fn collect_ast_fn_calls<'a>(
         if ty_is_ref(&p.ty) {
             borrowed_vars.insert(p.name.as_str());
         }
-        if ty_contains_dyn_callable(&p.ty) {
-            dyn_callable_vars.insert(p.name.as_str());
+        let shape = ty_dyn_callable_shape(&p.ty);
+        if shape != DynCallableShape::None {
+            var_dyn_shapes.insert(p.name.as_str(), shape);
         }
         if let Some(orig) = index.resolve_type_ref(mod_idx, &p.ty, owner) {
             var_types.insert(p.name.as_str(), orig);
@@ -778,11 +884,12 @@ fn collect_ast_fn_calls<'a>(
         reg,
         var_types,
         borrowed_vars,
-        dyn_callable_vars,
+        var_dyn_shapes,
         var_closures,
         param_indices,
         expr_param_indices: HashMap::new(),
         expr_closures: HashMap::new(),
+        expr_dyn_shapes: HashMap::new(),
         block_decls: Vec::new(),
         pending_outer_assigns: Vec::new(),
         undo: Vec::new(),
@@ -803,12 +910,12 @@ fn collect_ast_fn_calls<'a>(
 enum EnvUndo<'a> {
     VarType(&'a str, Option<TypeOrigin<'a>>),
     Borrowed(&'a str, bool),
-    DynCallable(&'a str, bool),
+    DynShape(&'a str, Option<DynCallableShape>),
     VarClosure(&'a str, Option<Vec<usize>>),
     ParamIndices(&'a str, Option<Vec<(usize, usize)>>),
 }
 
-type OuterAssignRecord<'a> = (&'a str, Vec<(usize, usize)>, Vec<usize>);
+type OuterAssignRecord<'a> = (&'a str, Vec<(usize, usize)>, Vec<usize>, DynCallableShape);
 
 struct CallWalker<'a, 'b> {
     mod_idx: usize,
@@ -817,11 +924,12 @@ struct CallWalker<'a, 'b> {
     reg: &'b mut ClosureRegistry<'a>,
     var_types: HashMap<&'a str, TypeOrigin<'a>>,
     borrowed_vars: HashSet<&'a str>,
-    dyn_callable_vars: HashSet<&'a str>,
+    var_dyn_shapes: HashMap<&'a str, DynCallableShape>,
     var_closures: HashMap<&'a str, Vec<usize>>,
     param_indices: HashMap<&'a str, Vec<(usize, usize)>>,
     expr_param_indices: HashMap<usize, Vec<(usize, usize)>>,
     expr_closures: HashMap<usize, Vec<usize>>,
+    expr_dyn_shapes: HashMap<usize, DynCallableShape>,
     block_decls: Vec<HashSet<&'a str>>,
     pending_outer_assigns: Vec<Vec<OuterAssignRecord<'a>>>,
     undo: Vec<EnvUndo<'a>>,
@@ -853,6 +961,7 @@ impl<'a> CallWalker<'a, '_> {
         e: &'a ast::Expr,
         params: Vec<(usize, usize)>,
         cls: Vec<usize>,
+        dyn_shape: DynCallableShape,
     ) {
         let key = e as *const ast::Expr as usize;
         if params.is_empty() {
@@ -865,6 +974,11 @@ impl<'a> CallWalker<'a, '_> {
         } else {
             self.expr_closures.insert(key, cls);
         }
+        if dyn_shape == DynCallableShape::None {
+            self.expr_dyn_shapes.remove(&key);
+        } else {
+            self.expr_dyn_shapes.insert(key, dyn_shape);
+        }
     }
 
     fn walk_scoped<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
@@ -875,14 +989,15 @@ impl<'a> CallWalker<'a, '_> {
         let _ = self.block_decls.pop();
         let outer_assigns = self.pending_outer_assigns.pop().unwrap_or_default();
         self.rollback(mark);
-        for (name, owners, cls) in outer_assigns {
+        for (name, owners, cls, dyn_shape) in outer_assigns {
             self.push_param_indices(name, owners.clone());
             self.push_var_closures(name, cls.clone());
+            self.join_dyn_shape(name, dyn_shape);
             if let Some(enclosing_decls) = self.block_decls.last()
                 && !enclosing_decls.contains(name)
                 && let Some(enclosing_assigns) = self.pending_outer_assigns.last_mut()
             {
-                enclosing_assigns.push((name, owners, cls));
+                enclosing_assigns.push((name, owners, cls, dyn_shape));
             }
         }
         res
@@ -895,13 +1010,14 @@ impl<'a> CallWalker<'a, '_> {
         borrowed: bool,
         params: Vec<(usize, usize)>,
         cls: Vec<usize>,
+        dyn_shape: DynCallableShape,
     ) {
         if let Some(decls) = self.block_decls.last_mut() {
             decls.insert(name);
         }
         self.set_var_type(name, orig);
         self.set_borrowed(name, borrowed);
-        self.set_dyn_callable(name, false);
+        self.set_dyn_shape(name, dyn_shape);
         self.set_param_indices(name, params);
         self.set_var_closures(name, cls);
     }
@@ -911,6 +1027,7 @@ impl<'a> CallWalker<'a, '_> {
         pat: &'a ast::Pattern,
         scrutinee_params: &[(usize, usize)],
         scrutinee_cls: &[usize],
+        scrutinee_dyn: DynCallableShape,
     ) {
         match &pat.kind {
             ast::PatternKind::Name(n) => {
@@ -920,32 +1037,55 @@ impl<'a> CallWalker<'a, '_> {
                     false,
                     scrutinee_params.to_vec(),
                     scrutinee_cls.to_vec(),
+                    scrutinee_dyn,
                 );
             }
             ast::PatternKind::Wildcard | ast::PatternKind::Literal(_) => {}
-            ast::PatternKind::BindRef { pattern, .. }
-            | ast::PatternKind::BindSome { pattern }
-            | ast::PatternKind::Deref { pattern, .. } => {
-                self.bind_pattern(pattern, scrutinee_params, scrutinee_cls);
+            ast::PatternKind::BindRef { pattern, .. } | ast::PatternKind::Deref { pattern, .. } => {
+                self.bind_pattern(pattern, scrutinee_params, scrutinee_cls, scrutinee_dyn);
+            }
+            ast::PatternKind::BindSome { pattern } => {
+                self.bind_pattern(
+                    pattern,
+                    scrutinee_params,
+                    scrutinee_cls,
+                    scrutinee_dyn.unwrap_container(),
+                );
             }
             ast::PatternKind::ErrorArm { is_error, pattern } => {
                 if *is_error {
-                    self.bind_pattern(pattern, &[], &[]);
+                    self.bind_pattern(pattern, &[], &[], DynCallableShape::None);
                 } else {
-                    self.bind_pattern(pattern, scrutinee_params, scrutinee_cls);
+                    self.bind_pattern(
+                        pattern,
+                        scrutinee_params,
+                        scrutinee_cls,
+                        scrutinee_dyn.unwrap_container(),
+                    );
                 }
             }
             ast::PatternKind::Tuple(items)
             | ast::PatternKind::Constructor {
                 arguments: items, ..
             } => {
+                let inner_dyn = scrutinee_dyn.unwrap_container();
                 for p in items {
-                    self.bind_pattern(p, &[], &[]);
+                    self.bind_pattern(p, &[], &[], inner_dyn);
                 }
             }
-            ast::PatternKind::RecordConstructor { fields, .. } => {
+            ast::PatternKind::RecordConstructor { path, fields, .. } => {
+                let resolved_struct = self.index.resolve_path(self.mod_idx, path, self.owner);
                 for f in fields {
-                    self.bind_pattern(&f.pattern, &[], &[]);
+                    let fshape = match resolved_struct {
+                        Some(TypeOrigin::Local { mod_idx, name }) => self
+                            .index
+                            .field_dyn_callable
+                            .get(&(mod_idx, name, f.name.as_str()))
+                            .copied()
+                            .unwrap_or_else(|| scrutinee_dyn.unwrap_container()),
+                        _ => scrutinee_dyn.unwrap_container(),
+                    };
+                    self.bind_pattern(&f.pattern, &[], &[], fshape);
                 }
             }
         }
@@ -970,62 +1110,165 @@ impl<'a> CallWalker<'a, '_> {
         }
     }
 
-    fn set_dyn_callable(&mut self, name: &'a str, is_dyn: bool) {
-        let prev = if is_dyn {
-            !self.dyn_callable_vars.insert(name)
+    fn set_dyn_shape(&mut self, name: &'a str, shape: DynCallableShape) {
+        let prev = if shape == DynCallableShape::None {
+            self.var_dyn_shapes.remove(name)
         } else {
-            self.dyn_callable_vars.remove(name)
+            self.var_dyn_shapes.insert(name, shape)
         };
-        if prev != is_dyn {
-            self.undo.push(EnvUndo::DynCallable(name, prev));
+        if prev != (shape != DynCallableShape::None).then_some(shape) {
+            self.undo.push(EnvUndo::DynShape(name, prev));
         }
     }
 
-    fn expr_is_dyn_callable(&self, expr: &'a ast::Expr) -> bool {
+    fn join_dyn_shape(&mut self, name: &'a str, shape: DynCallableShape) {
+        if shape == DynCallableShape::None {
+            return;
+        }
+        let cur = self
+            .var_dyn_shapes
+            .get(name)
+            .copied()
+            .unwrap_or(DynCallableShape::None);
+        let next = cur.join(shape);
+        if next != cur {
+            self.set_dyn_shape(name, next);
+        }
+    }
+
+    fn expr_dyn_shape(&self, expr: &'a ast::Expr) -> DynCallableShape {
+        let key = expr as *const ast::Expr as usize;
+        if let Some(&cached) = self.expr_dyn_shapes.get(&key) {
+            return cached;
+        }
         match &expr.kind {
-            ast::ExprKind::Name(n) => self.dyn_callable_vars.contains(n.as_str()),
+            ast::ExprKind::Name(n) => self
+                .var_dyn_shapes
+                .get(n.as_str())
+                .copied()
+                .unwrap_or(DynCallableShape::None),
             ast::ExprKind::Group(inner)
             | ast::ExprKind::Borrow { expr: inner, .. }
             | ast::ExprKind::Deref { expr: inner }
-            | ast::ExprKind::Propagate { expr: inner }
-            | ast::ExprKind::Index { object: inner, .. }
-            | ast::ExprKind::Member { object: inner, .. }
-            | ast::ExprKind::OptionalChain { expr: inner, .. } => self.expr_is_dyn_callable(inner),
+            | ast::ExprKind::Place { expr: inner, .. } => self.expr_dyn_shape(inner),
+            ast::ExprKind::Propagate { expr: inner }
+            | ast::ExprKind::Index { object: inner, .. } => {
+                self.expr_dyn_shape(inner).unwrap_container()
+            }
+            ast::ExprKind::Member { object, member } => match member {
+                ast::MemberName::Name(m) | ast::MemberName::Constrained { name: m, .. } => {
+                    if let Some(TypeOrigin::Local { mod_idx, name }) = self.expr_origin(object) {
+                        self.index
+                            .field_dyn_callable
+                            .get(&(mod_idx, name, m.as_str()))
+                            .copied()
+                            .unwrap_or(DynCallableShape::None)
+                    } else {
+                        DynCallableShape::None
+                    }
+                }
+                ast::MemberName::TupleIndex(_) => self.expr_dyn_shape(object).unwrap_container(),
+            },
             ast::ExprKind::Ascribed { value, ty } => {
-                ty_contains_dyn_callable(ty) || self.expr_is_dyn_callable(value)
+                ty_dyn_callable_shape(ty).join(self.expr_dyn_shape(value))
             }
             ast::ExprKind::If {
                 then_value,
                 else_value,
                 ..
+            } => self
+                .expr_dyn_shape(then_value)
+                .join(self.expr_dyn_shape(else_value)),
+            ast::ExprKind::Coalesce {
+                expr: left,
+                else_expr: right,
+            } => self
+                .expr_dyn_shape(left)
+                .unwrap_container()
+                .join(self.expr_dyn_shape(right)),
+            ast::ExprKind::Match { arms, .. } => {
+                arms.iter().fold(DynCallableShape::None, |acc, arm| {
+                    let s = match &arm.body {
+                        ast::ArrowBody::Expression(e) => self.expr_dyn_shape(e),
+                        ast::ArrowBody::ValueBlock { tail, .. } => self.expr_dyn_shape(tail),
+                        ast::ArrowBody::Block(_) => DynCallableShape::None,
+                    };
+                    acc.join(s)
+                })
             }
-            | ast::ExprKind::Coalesce {
-                expr: then_value,
-                else_expr: else_value,
-            } => self.expr_is_dyn_callable(then_value) || self.expr_is_dyn_callable(else_value),
-            ast::ExprKind::Match { arms, .. } => arms.iter().any(|arm| match &arm.body {
-                ast::ArrowBody::Expression(e) => self.expr_is_dyn_callable(e),
-                ast::ArrowBody::ValueBlock { tail, .. } => self.expr_is_dyn_callable(tail),
-                ast::ArrowBody::Block(_) => false,
-            }),
+            ast::ExprKind::Call { callee, arguments } => {
+                let mut unwrapped = callee.as_ref();
+                while let ast::ExprKind::TypeApply { callee: inner, .. }
+                | ast::ExprKind::Group(inner) = &unwrapped.kind
+                {
+                    unwrapped = inner.as_ref();
+                }
+                if let ast::ExprKind::Name(n) = &unwrapped.kind {
+                    self.index
+                        .fn_return_dyn_shape
+                        .get(&(self.mod_idx, None, n.as_str()))
+                        .copied()
+                        .unwrap_or(DynCallableShape::None)
+                } else if let ast::ExprKind::Member {
+                    object,
+                    member: ast::MemberName::Name(m),
+                } = &unwrapped.kind
+                {
+                    if let Some(TypeOrigin::Local { mod_idx, name }) = self.expr_origin(object)
+                        && let Some(&shape) =
+                            self.index
+                                .fn_return_dyn_shape
+                                .get(&(mod_idx, Some(name), m.as_str()))
+                    {
+                        return shape;
+                    }
+                    if arguments
+                        .iter()
+                        .any(|a| self.expr_dyn_shape(&a.value) != DynCallableShape::None)
+                    {
+                        DynCallableShape::Container
+                    } else {
+                        DynCallableShape::None
+                    }
+                } else {
+                    DynCallableShape::None
+                }
+            }
+            ast::ExprKind::Tuple(xs) | ast::ExprKind::Array(xs) => {
+                if xs
+                    .iter()
+                    .any(|x| self.expr_dyn_shape(x) != DynCallableShape::None)
+                {
+                    DynCallableShape::Container
+                } else {
+                    DynCallableShape::None
+                }
+            }
+            ast::ExprKind::Record { fields, .. } => {
+                if fields.iter().any(|f| {
+                    f.value
+                        .as_ref()
+                        .is_some_and(|v| self.expr_dyn_shape(v) != DynCallableShape::None)
+                }) {
+                    DynCallableShape::Container
+                } else {
+                    DynCallableShape::None
+                }
+            }
             ast::ExprKind::Literal(_)
             | ast::ExprKind::ReceiverMember(_)
             | ast::ExprKind::Not { .. }
             | ast::ExprKind::Neg { .. }
-            | ast::ExprKind::Place { .. }
             | ast::ExprKind::AddrOf { .. }
             | ast::ExprKind::Binary { .. }
             | ast::ExprKind::Xor { .. }
             | ast::ExprKind::Pipeline { .. }
             | ast::ExprKind::Slice { .. }
-            | ast::ExprKind::Call { .. }
             | ast::ExprKind::TypeApply { .. }
+            | ast::ExprKind::OptionalChain { .. }
             | ast::ExprKind::Select { .. }
             | ast::ExprKind::Go { .. }
             | ast::ExprKind::Closure { .. }
-            | ast::ExprKind::Tuple(_)
-            | ast::ExprKind::Array(_)
-            | ast::ExprKind::Record { .. }
             | ast::ExprKind::Merge { .. }
             | ast::ExprKind::SyncBlock { .. }
             | ast::ExprKind::Block { .. }
@@ -1036,7 +1279,7 @@ impl<'a> CallWalker<'a, '_> {
             | ast::ExprKind::MetaSplice(_)
             | ast::ExprKind::MetaBlock(_)
             | ast::ExprKind::Quote { .. }
-            | ast::ExprKind::SyntaxExt { .. } => false,
+            | ast::ExprKind::SyntaxExt { .. } => DynCallableShape::None,
         }
     }
 
@@ -1109,11 +1352,11 @@ impl<'a> CallWalker<'a, '_> {
                 EnvUndo::Borrowed(k, false) => {
                     self.borrowed_vars.remove(k);
                 }
-                EnvUndo::DynCallable(k, true) => {
-                    self.dyn_callable_vars.insert(k);
+                EnvUndo::DynShape(k, Some(v)) => {
+                    self.var_dyn_shapes.insert(k, v);
                 }
-                EnvUndo::DynCallable(k, false) => {
-                    self.dyn_callable_vars.remove(k);
+                EnvUndo::DynShape(k, None) => {
+                    self.var_dyn_shapes.remove(k);
                 }
                 EnvUndo::VarClosure(k, Some(v)) => {
                     self.var_closures.insert(k, v);
@@ -1160,12 +1403,12 @@ impl<'a> CallWalker<'a, '_> {
             self.set_var_closures(pname, Vec::new());
             if let Some(tref) = &p.ty {
                 self.set_borrowed(pname, ty_is_ref(tref));
-                self.set_dyn_callable(pname, ty_contains_dyn_callable(tref));
+                self.set_dyn_shape(pname, ty_dyn_callable_shape(tref));
                 let orig = self.index.resolve_type_ref(self.mod_idx, tref, self.owner);
                 self.set_var_type(pname, orig);
             } else {
                 self.set_borrowed(pname, false);
-                self.set_dyn_callable(pname, false);
+                self.set_dyn_shape(pname, DynCallableShape::None);
                 self.set_var_type(pname, None);
             }
         }
@@ -1876,7 +2119,7 @@ impl<'a> CallWalker<'a, '_> {
         {
             unwrapped = inner.as_ref();
         }
-        if self.expr_is_dyn_callable(unwrapped) {
+        if self.expr_dyn_shape(unwrapped) == DynCallableShape::Direct {
             self.info.direct_suspend = true;
         }
         if let ast::ExprKind::Name(n) = &unwrapped.kind {
@@ -1900,7 +2143,7 @@ impl<'a> CallWalker<'a, '_> {
             }
             if !handled_local
                 && !self.var_types.contains_key(n.as_str())
-                && !self.dyn_callable_vars.contains(n.as_str())
+                && !self.var_dyn_shapes.contains_key(n.as_str())
             {
                 if is_direct_suspend_intrinsic(n.as_str())
                     && !self.index.defined_free_fns[self.mod_idx].contains(n.as_str())
@@ -1927,6 +2170,9 @@ impl<'a> CallWalker<'a, '_> {
             self.record_member_call(object, m.as_str(), arg_exprs);
         } else {
             self.walk_expr(callee);
+            if self.expr_dyn_shape(unwrapped) == DynCallableShape::Direct {
+                self.info.direct_suspend = true;
+            }
             for owner_param in self.base_param_indices(unwrapped) {
                 self.info.direct_invoked_params.push(owner_param);
             }
@@ -1980,6 +2226,13 @@ impl<'a> CallWalker<'a, '_> {
                 pattern, ty, value, ..
             } => {
                 self.walk_expr(value);
+                let dyn_shape = ty
+                    .as_ref()
+                    .map(ty_dyn_callable_shape)
+                    .unwrap_or(DynCallableShape::None)
+                    .join(self.expr_dyn_shape(value));
+                let owner_params = self.base_param_indices(value);
+                let cls = self.resolve_closure_nodes(value);
                 if let ast::PatternKind::Name(n) = &pattern.kind {
                     let orig = ty
                         .as_ref()
@@ -1988,16 +2241,9 @@ impl<'a> CallWalker<'a, '_> {
                         })
                         .or_else(|| self.expr_origin(value));
                     let is_ref = ty.as_ref().is_some_and(ty_is_ref) || self.expr_is_borrowed(value);
-                    let is_dyn_cb = ty.as_ref().is_some_and(ty_contains_dyn_callable)
-                        || self.expr_is_dyn_callable(value);
-                    let owner_params = self.base_param_indices(value);
-                    let cls = self.resolve_closure_nodes(value);
-                    self.bind_local_name(n.as_str(), orig, is_ref, owner_params, cls);
-                    if is_dyn_cb {
-                        self.set_dyn_callable(n.as_str(), true);
-                    }
+                    self.bind_local_name(n.as_str(), orig, is_ref, owner_params, cls, dyn_shape);
                 } else {
-                    self.bind_pattern(pattern, &[], &[]);
+                    self.bind_pattern(pattern, &owner_params, &cls, dyn_shape);
                 }
             }
             ast::StmtKind::Yield(v) | ast::StmtKind::Expression(v) => self.walk_expr(v),
@@ -2020,7 +2266,8 @@ impl<'a> CallWalker<'a, '_> {
                     if let ast::Condition::Let { pattern, value } = condition {
                         let vp = this.base_param_indices(value);
                         let vc = this.resolve_closure_nodes(value);
-                        this.bind_pattern(pattern, &vp, &vc);
+                        let vd = this.expr_dyn_shape(value);
+                        this.bind_pattern(pattern, &vp, &vc, vd);
                     }
                     for st in &then_body.statements {
                         this.walk_stmt(st);
@@ -2041,7 +2288,8 @@ impl<'a> CallWalker<'a, '_> {
                     if let ast::Condition::Let { pattern, value } = condition {
                         let vp = this.base_param_indices(value);
                         let vc = this.resolve_closure_nodes(value);
-                        this.bind_pattern(pattern, &vp, &vc);
+                        let vd = this.expr_dyn_shape(value);
+                        this.bind_pattern(pattern, &vp, &vc, vd);
                     }
                     for st in &body.statements {
                         this.walk_stmt(st);
@@ -2061,12 +2309,9 @@ impl<'a> CallWalker<'a, '_> {
                 if !self.expr_is_borrowed(iterable) {
                     self.record_for_close_call(iterable);
                 }
-                let iter_has_dyn_cb = self.expr_is_dyn_callable(iterable);
+                let elem_dyn = self.expr_dyn_shape(iterable).unwrap_container();
                 self.walk_scoped(|this| {
-                    this.bind_pattern(pattern, &[], &[]);
-                    if iter_has_dyn_cb && let ast::PatternKind::Name(n) = &pattern.kind {
-                        this.set_dyn_callable(n.as_str(), true);
-                    }
+                    this.bind_pattern(pattern, &[], &[], elem_dyn);
                     for st in &body.statements {
                         this.walk_stmt(st);
                     }
@@ -2078,13 +2323,15 @@ impl<'a> CallWalker<'a, '_> {
                 if let ast::ExprKind::Name(n) = &target.kind {
                     let owners = self.base_param_indices(value);
                     let cls = self.resolve_closure_nodes(value);
+                    let dyn_shape = self.expr_dyn_shape(value);
                     self.push_param_indices(n.as_str(), owners.clone());
                     self.push_var_closures(n.as_str(), cls.clone());
+                    self.join_dyn_shape(n.as_str(), dyn_shape);
                     if let Some(decls) = self.block_decls.last()
                         && !decls.contains(n.as_str())
                         && let Some(assigns) = self.pending_outer_assigns.last_mut()
                     {
-                        assigns.push((n.as_str(), owners, cls));
+                        assigns.push((n.as_str(), owners, cls, dyn_shape));
                     }
                 }
             }
@@ -2111,18 +2358,24 @@ impl<'a> CallWalker<'a, '_> {
                 self.walk_expr(value);
                 let scrut_params = self.base_param_indices(value);
                 let scrut_cls = self.resolve_closure_nodes(value);
+                let scrut_dyn = self.expr_dyn_shape(value);
                 let mut merged_params = Vec::new();
                 let mut merged_cls = Vec::new();
+                let mut merged_dyn = DynCallableShape::None;
                 for a in arms {
-                    let (arm_params, arm_cls) = self.walk_scoped(|this| {
-                        this.bind_pattern(&a.pattern, &scrut_params, &scrut_cls);
+                    let (arm_params, arm_cls, arm_dyn) = self.walk_scoped(|this| {
+                        this.bind_pattern(&a.pattern, &scrut_params, &scrut_cls, scrut_dyn);
                         if let Some(g) = &a.guard {
                             this.walk_expr(g);
                         }
                         match &a.body {
                             ast::ArrowBody::Expression(ex) => {
                                 this.walk_expr(ex);
-                                (this.base_param_indices(ex), this.resolve_closure_nodes(ex))
+                                (
+                                    this.base_param_indices(ex),
+                                    this.resolve_closure_nodes(ex),
+                                    this.expr_dyn_shape(ex),
+                                )
                             }
                             ast::ArrowBody::ValueBlock { block, tail, .. } => {
                                 for s in &block.statements {
@@ -2132,27 +2385,29 @@ impl<'a> CallWalker<'a, '_> {
                                 (
                                     this.base_param_indices(tail),
                                     this.resolve_closure_nodes(tail),
+                                    this.expr_dyn_shape(tail),
                                 )
                             }
                             ast::ArrowBody::Block(b) => {
                                 for s in &b.statements {
                                     this.walk_stmt(s);
                                 }
-                                (Vec::new(), Vec::new())
+                                (Vec::new(), Vec::new(), DynCallableShape::None)
                             }
                         }
                     });
                     Self::merge_params(&mut merged_params, arm_params);
                     Self::merge_closures(&mut merged_cls, arm_cls);
+                    merged_dyn = merged_dyn.join(arm_dyn);
                 }
-                self.record_expr_sources(e, merged_params, merged_cls);
+                self.record_expr_sources(e, merged_params, merged_cls, merged_dyn);
             }
             ast::ExprKind::Select { arms } => {
                 self.info.direct_suspend = true;
                 for a in arms {
                     self.walk_expr(&a.candidate);
                     self.walk_scoped(|this| {
-                        this.bind_pattern(&a.pattern, &[], &[]);
+                        this.bind_pattern(&a.pattern, &[], &[], DynCallableShape::None);
                         this.walk_arrow(&a.handler);
                     });
                 }
@@ -2184,16 +2439,19 @@ impl<'a> CallWalker<'a, '_> {
                 self.walk_expr(left);
                 let mut merged_params = self.base_param_indices(left);
                 let mut merged_cls = self.resolve_closure_nodes(left);
-                let (rp, rc) = self.walk_scoped(|this| {
+                let mut merged_dyn = self.expr_dyn_shape(left).unwrap_container();
+                let (rp, rc, rd) = self.walk_scoped(|this| {
                     this.walk_expr(right);
                     (
                         this.base_param_indices(right),
                         this.resolve_closure_nodes(right),
+                        this.expr_dyn_shape(right),
                     )
                 });
                 Self::merge_params(&mut merged_params, rp);
                 Self::merge_closures(&mut merged_cls, rc);
-                self.record_expr_sources(e, merged_params, merged_cls);
+                merged_dyn = merged_dyn.join(rd);
+                self.record_expr_sources(e, merged_params, merged_cls, merged_dyn);
             }
             ast::ExprKind::Binary { left, right, .. }
             | ast::ExprKind::Xor { left, right }
@@ -2244,6 +2502,10 @@ impl<'a> CallWalker<'a, '_> {
                                         meta.closures,
                                     );
                                 }
+                            } else if self.expr_dyn_shape(expr).unwrap_container()
+                                == DynCallableShape::Direct
+                            {
+                                self.info.direct_suspend = true;
                             }
                         }
                         ast::ChainStep::Index { index, .. } => {
@@ -2279,23 +2541,27 @@ impl<'a> CallWalker<'a, '_> {
                 else_value,
             } => {
                 self.walk_expr(condition);
-                let (mut merged_params, mut merged_cls) = self.walk_scoped(|this| {
-                    this.walk_expr(then_value);
-                    (
-                        this.base_param_indices(then_value),
-                        this.resolve_closure_nodes(then_value),
-                    )
-                });
-                let (ep, ec) = self.walk_scoped(|this| {
+                let (mut merged_params, mut merged_cls, mut merged_dyn) =
+                    self.walk_scoped(|this| {
+                        this.walk_expr(then_value);
+                        (
+                            this.base_param_indices(then_value),
+                            this.resolve_closure_nodes(then_value),
+                            this.expr_dyn_shape(then_value),
+                        )
+                    });
+                let (ep, ec, ed) = self.walk_scoped(|this| {
                     this.walk_expr(else_value);
                     (
                         this.base_param_indices(else_value),
                         this.resolve_closure_nodes(else_value),
+                        this.expr_dyn_shape(else_value),
                     )
                 });
                 Self::merge_params(&mut merged_params, ep);
                 Self::merge_closures(&mut merged_cls, ec);
-                self.record_expr_sources(e, merged_params, merged_cls);
+                merged_dyn = merged_dyn.join(ed);
+                self.record_expr_sources(e, merged_params, merged_cls, merged_dyn);
             }
             ast::ExprKind::Tuple(xs) | ast::ExprKind::Array(xs) => {
                 for x in xs {
@@ -2318,7 +2584,7 @@ impl<'a> CallWalker<'a, '_> {
                 }
             }
             ast::ExprKind::SyncBlock { block } | ast::ExprKind::Block { block, .. } => {
-                let (params, cls) = self.walk_scoped(|this| {
+                let (params, cls, dyn_shape) = self.walk_scoped(|this| {
                     for s in &block.statements {
                         this.walk_stmt(s);
                     }
@@ -2330,12 +2596,13 @@ impl<'a> CallWalker<'a, '_> {
                         (
                             this.base_param_indices(tail),
                             this.resolve_closure_nodes(tail),
+                            this.expr_dyn_shape(tail),
                         )
                     } else {
-                        (Vec::new(), Vec::new())
+                        (Vec::new(), Vec::new(), DynCallableShape::None)
                     }
                 });
-                self.record_expr_sources(e, params, cls);
+                self.record_expr_sources(e, params, cls, dyn_shape);
             }
             ast::ExprKind::Merge { body: block, .. } | ast::ExprKind::MetaBlock(block) => {
                 self.walk_block(block);

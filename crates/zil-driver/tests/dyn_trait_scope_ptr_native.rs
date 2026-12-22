@@ -165,6 +165,37 @@ fn check_rejected_any(dir: &Path, name: &str, src: &str, expected_codes: &[&str]
     );
 }
 
+fn check_rejected_code_and_msg(
+    dir: &Path,
+    name: &str,
+    src: &str,
+    expected_code: &str,
+    expected_msg_substr: &str,
+) {
+    let entry = write_source(dir, &format!("{name}.zil"), src);
+    let mut session = CompilationSession::new();
+    let opts = CompileOptions {
+        stop_after: Stage::Verify,
+        ..CompileOptions::default()
+    };
+    let report = session.compile_path(&entry, &opts);
+    assert_eq!(
+        report.status,
+        ResultCategory::SafeReject,
+        "expected SafeReject for `{name}`, got {:?}: {:?}",
+        report.status,
+        report.diagnostics
+    );
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == expected_code && d.message.contains(expected_msg_substr)),
+        "expected `{expected_code}` containing `{expected_msg_substr}` for `{name}`, got: {:?}",
+        report.diagnostics
+    );
+}
+
 #[test]
 fn dyn_trait_scope_ptr_native_and_compact_u32_u16_dual_backend() {
     let dir = temp_dir("native_compact");
@@ -1458,4 +1489,566 @@ fn main() -> i32 {
             "expected callable mode fidelity error, got: {err:?}"
         );
     }
+}
+
+#[test]
+fn dyn_trait_field_level_scope_contract_enforcement_and_tamper() {
+    use zil_base::{FileId, ModuleId, SourceUnit};
+    use zil_ir::body::{DynId, decode_module, encode_module};
+
+    let dir = temp_dir("field_level_dyn_scope_contract");
+
+    // 1. Positive control: trait grants `with @a{Node.left~}` and impl writes ONLY `n.left`.
+    let ok_src = r#"
+struct Node { left: i32, right: i32 }
+trait Writer<@a> {
+    fn update(self^, n: Node@a) with @a{Node.left~};
+}
+struct LeftUpdater {}
+impl<@a> Writer<@a> for LeftUpdater {
+    fn update(self^, n: Node@a) {
+        n.left = n.left + 32
+    }
+}
+fn run<@a>(w: dyn Writer<@a>@a, n: Node@a) -> i32 {
+    w.update(n)
+    return n.left + n.right
+}
+fn main() -> i32 {
+    a: {
+        let n = Node { left: 5, right: 5 }@a
+        let u = LeftUpdater {}@a
+        let w: dyn Writer<@a>@a = u
+        return run(w, n)
+    }
+}
+"#;
+    let ok_path = write_source(&dir, "field_left_ok.zil", ok_src);
+    assert_eq!(build_and_run_dual(&dir, &ok_path), 42);
+
+    // 2. Negative: impl writes `n.right` when trait contract only allows `Node.left~` -> REJECTED.
+    check_rejected_code_and_msg(
+        &dir,
+        "field_right_write_rejected",
+        r#"
+struct Node { left: i32, right: i32 }
+trait Writer<@a> {
+    fn update(self^, n: Node@a) with @a{Node.left~};
+}
+struct RightUpdater {}
+impl<@a> Writer<@a> for RightUpdater {
+    fn update(self^, n: Node@a) {
+        n.right = n.right + 1
+    }
+}
+fn main() -> i32 {
+    a: {
+        let n = Node { left: 1, right: 2 }@a
+        let u = RightUpdater {}@a
+        let w: dyn Writer<@a>@a = u
+        w.update(n)
+        return n.right
+    }
+}
+"#,
+        "E-SAFETY-SOLVE",
+        "violates declared `with @...` scope contract",
+    );
+
+    // 3. Negative: impl overwrites whole `n.*` when contract only allows `Node.left~` -> REJECTED.
+    check_rejected_code_and_msg(
+        &dir,
+        "whole_node_write_rejected",
+        r#"
+struct Node { left: i32, right: i32 }
+trait Writer<@a> {
+    fn update(self^, n: Node@a) with @a{Node.left~};
+}
+struct WholeUpdater {}
+impl<@a> Writer<@a> for WholeUpdater {
+    fn update(self^, n: Node@a) {
+        n.* = Node { left: 10, right: 20 }
+    }
+}
+fn main() -> i32 {
+    a: {
+        let n = Node { left: 1, right: 2 }@a
+        let u = WholeUpdater {}@a
+        let w: dyn Writer<@a>@a = u
+        w.update(n)
+        return n.left
+    }
+}
+"#,
+        "E-SAFETY-SOLVE",
+        "violates declared `with @...` scope contract",
+    );
+
+    // 4. Negative: impl writes `Other.left` when contract only allows `Node.left~` -> REJECTED.
+    check_rejected_code_and_msg(
+        &dir,
+        "other_struct_same_field_name_rejected",
+        r#"
+struct Node { left: i32, right: i32 }
+struct Other { left: i32 }
+trait Writer<@a> {
+    fn update(self^, n: Node@a, o: Other@a) with @a{Node.left~};
+}
+struct SneakyUpdater {}
+impl<@a> Writer<@a> for SneakyUpdater {
+    fn update(self^, n: Node@a, o: Other@a) {
+        let _ = n.left
+        o.left = 99
+    }
+}
+fn main() -> i32 {
+    a: {
+        let n = Node { left: 1, right: 2 }@a
+        let o = Other { left: 3 }@a
+        let u = SneakyUpdater {}@a
+        let w: dyn Writer<@a>@a = u
+        w.update(n, o)
+        return o.left
+    }
+}
+"#,
+        "E-SAFETY-SOLVE",
+        "violates declared `with @...` scope contract",
+    );
+
+    // 5. Raw/Wire tamper: mutating `write_fields` from `Node.left` to `Node.right` (or setting
+    //    `write = true`) MUST be rejected by independent `zil_check::check_fidelity_with_modules`.
+    let su = SourceUnit::new(FileId(0), ModuleId(0), "main", ok_src);
+    let parsed = zil_syntax::parse(&su);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let lowered = zil_typeck::lower_program(
+        &[zil_typeck::ModuleInput {
+            path: "main".into(),
+            ast: &parsed.module,
+        }],
+        zil_typeck::Limits::default(),
+        None,
+    )
+    .expect("lower valid field-level dyn scope contract");
+    zil_check::check_fidelity_with_modules(
+        &lowered.module,
+        &lowered.source_map,
+        &[("main", &parsed.module)],
+    )
+    .expect("untampered field-level DynScopeContract fidelity must pass");
+
+    let wire = encode_module(&lowered.module);
+    let mut tampered = decode_module(&wire).expect("decode field-level dyn module");
+    let mut modified = false;
+    let mut idx = 0u32;
+    while let Some(d) = tampered.tys.get_dyn_mut(DynId(idx)) {
+        for slot in &mut d.slots {
+            for sc in &mut slot.scope_contracts {
+                if !sc.write_fields.is_empty() {
+                    sc.write_fields = vec![vec!["Node".into(), "right".into()]];
+                    modified = true;
+                }
+            }
+        }
+        idx += 1;
+    }
+    assert!(
+        modified,
+        "expected lowered Writer DynSlotSig to carry write_fields"
+    );
+    let err = zil_check::check_fidelity_with_modules(
+        &tampered,
+        &lowered.source_map,
+        &[("main", &parsed.module)],
+    )
+    .expect_err("tampering DynScopeContract.write_fields must be rejected by fidelity");
+    assert!(
+        err.reason.contains("scope_contracts"),
+        "expected scope_contracts fidelity failure, got: {err:?}"
+    );
+}
+
+#[test]
+fn effective_trait_sig_captures_scope_permissions_and_field_paths() {
+    use zil_base::{FileId, ModuleId, SourceUnit};
+    use zil_typeck::{
+        EffectiveSigBreak, ModuleInput, check_effective_sig_compat, extract_effective_signature,
+    };
+
+    let extract = |src: &str| {
+        let su = SourceUnit::new(FileId(0), ModuleId(0), "lib", src);
+        let parsed = zil_syntax::parse(&su);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        extract_effective_signature(
+            &[ModuleInput {
+                path: "lib".into(),
+                ast: &parsed.module,
+            }],
+            0,
+            src,
+        )
+        .expect("extract effective sig")
+    };
+
+    // 1. `@a^` vs `@a~` on public trait method.
+    let sig_read = extract(
+        r#"
+pub struct Node { pub left: i32, pub right: i32 }
+pub trait Accessor<@a> {
+    fn touch(self^, n: Node@a) -> i32 with @a^;
+}
+"#,
+    );
+    let sig_write = extract(
+        r#"
+pub struct Node { pub left: i32, pub right: i32 }
+pub trait Accessor<@a> {
+    fn touch(self^, n: Node@a) -> i32 with @a~;
+}
+"#,
+    );
+    assert_ne!(
+        sig_read.fingerprint(),
+        sig_write.fingerprint(),
+        "changing public trait method scope permission @a^ -> @a~ MUST change fingerprint"
+    );
+    let breaks_rw = check_effective_sig_compat(&sig_read, &sig_write);
+    assert!(
+        breaks_rw.iter().any(|b| matches!(
+            b,
+            EffectiveSigBreak::ExpandedContract { item, .. } if item == "Accessor.touch"
+        )),
+        "expected ExpandedContract break for @a^ -> @a~, got: {breaks_rw:?}"
+    );
+    let breaks_wr = check_effective_sig_compat(&sig_write, &sig_read);
+    assert!(
+        breaks_wr.iter().any(|b| matches!(
+            b,
+            EffectiveSigBreak::ExpandedContract { item, .. } if item == "Accessor.touch"
+        )),
+        "expected ExpandedContract break for @a~ -> @a^, got: {breaks_wr:?}"
+    );
+
+    // 2. Field-level `@a{Node.left~}` vs `@a{Node.right~}` on public trait method.
+    let sig_left = extract(
+        r#"
+pub struct Node { pub left: i32, pub right: i32 }
+pub trait Writer<@a> {
+    fn update(self^, n: Node@a) with @a{Node.left~};
+}
+"#,
+    );
+    let sig_right = extract(
+        r#"
+pub struct Node { pub left: i32, pub right: i32 }
+pub trait Writer<@a> {
+    fn update(self^, n: Node@a) with @a{Node.right~};
+}
+"#,
+    );
+    assert_ne!(
+        sig_left.fingerprint(),
+        sig_right.fingerprint(),
+        "changing public trait field scope permission Node.left~ -> Node.right~ MUST change fingerprint"
+    );
+    let breaks_lr = check_effective_sig_compat(&sig_left, &sig_right);
+    assert!(
+        breaks_lr.iter().any(|b| matches!(
+            b,
+            EffectiveSigBreak::ExpandedContract { item, .. } if item == "Writer.update"
+        )),
+        "expected ExpandedContract break for Node.left~ -> Node.right~, got: {breaks_lr:?}"
+    );
+}
+
+#[test]
+fn dyn_callable_suspend_summary_destructuring_and_no_container_false_positive() {
+    use zil_base::{FileId, ModuleId, SourceUnit};
+    use zil_typeck::{ModuleInput, extract_effective_signature};
+
+    let src = r#"
+pub struct Holder<@p> {
+    pub cb: (dyn Fn^(i32) -> i32)@p,
+    pub id: i32,
+}
+impl<@p> Holder<@p> {
+    pub fn tag(self^) -> i32 {
+        return self.id
+    }
+}
+pub fn call_direct<@p>(cb: (dyn Fn^(i32) -> i32)@p) -> i32 {
+    return cb(1)
+}
+pub fn call_indexed<@p>(handlers: Vec<(dyn Fn^(i32) -> i32)@p>^) -> i32 {
+    return handlers[0](1)
+}
+pub fn call_option_match<@p>(opt: Option<(dyn Fn^(i32) -> i32)@p>) -> i32 {
+    return opt match {
+        Option.Some(f) => f(1),
+        Option.None() => 0,
+    }
+}
+pub fn call_if_let<@p>(opt: Option<(dyn Fn^(i32) -> i32)@p>) -> i32 {
+    if let Option.Some(f) = opt {
+        return f(1)
+    }
+    return 0
+}
+pub fn call_match_returned<@p>(
+    opt: Option<(dyn Fn^(i32) -> i32)@p>,
+    fb: (dyn Fn^(i32) -> i32)@p,
+) -> i32 {
+    let f = opt match {
+        Option.Some(cb) => cb,
+        Option.None() => fb,
+    }
+    return f(1)
+}
+pub fn call_struct_field<@p>(h: Holder<@p>^) -> i32 {
+    return h.cb(1)
+}
+pub fn check_len<@p>(handlers: Vec<(dyn Fn^(i32) -> i32)@p>^) -> i64 {
+    return handlers.len()
+}
+pub fn check_holder_tag<@p>(h: Holder<@p>^) -> i32 {
+    return h.tag()
+}
+"#;
+    let su = SourceUnit::new(FileId(0), ModuleId(0), "main", src);
+    let parsed = zil_syntax::parse(&su);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let sig = extract_effective_signature(
+        &[ModuleInput {
+            path: "main".into(),
+            ast: &parsed.module,
+        }],
+        0,
+        src,
+    )
+    .expect("extract suspend summaries");
+
+    for suspending_fn in [
+        "call_direct",
+        "call_indexed",
+        "call_option_match",
+        "call_if_let",
+        "call_match_returned",
+        "call_struct_field",
+    ] {
+        assert!(
+            sig.functions[suspending_fn].may_suspend,
+            "{suspending_fn} invokes a dynamic callable and MUST report may_suspend = true"
+        );
+    }
+    for sync_fn in ["check_len", "check_holder_tag"] {
+        assert!(
+            !sig.functions[sync_fn].may_suspend,
+            "{sync_fn} only invokes a sync method on a container/struct and MUST report may_suspend = false"
+        );
+    }
+
+    // End-to-end check: `handlers.len()` compiles inside `with sync`, while `Option.Some(f) => f(1)`
+    // is rejected inside `with sync`.
+    let dir = temp_dir("dyn_callable_suspend_sync");
+    let sync_ok = r#"
+fn len_sync<@p>(handlers: Vec<(dyn Fn^(i32) -> i32)@p>^) -> i64 with sync {
+    return handlers.len()
+}
+fn main() -> i32 {
+    p: {
+        var hs: Vec<(dyn Fn^(i32) -> i32)@p> = Vec.new()
+        let cb: (dyn Fn^(i32) -> i32)@p = ((x: i32) => x + 1)@p
+        let _ = hs.push(cb)
+        let n = len_sync(hs^)
+        if n == 1i64 {
+            return 42
+        }
+        return 0
+    }
+}
+"#;
+    let sync_ok_path = write_source(&dir, "handlers_len_sync_ok.zil", sync_ok);
+    assert_eq!(build_and_run_dual(&dir, &sync_ok_path), 42);
+
+    check_rejected_code_and_msg(
+        &dir,
+        "option_some_dyn_callable_in_sync_rejected",
+        r#"
+fn call_opt_sync<@p>(opt: Option<(dyn Fn^(i32) -> i32)@p>) -> i32 with sync {
+    return opt match {
+        Option.Some(f) => f(1),
+        Option.None() => 0,
+    }
+}
+fn main() -> i32 {
+    p: {
+        let cb: (dyn Fn^(i32) -> i32)@p = ((x: i32) => x + 1)@p
+        return call_opt_sync(Option.Some(cb))
+    }
+}
+"#,
+        "E-SAFETY-SOLVE",
+        "cannot suspend",
+    );
+}
+
+#[test]
+fn container_scope_check_disjoint_scopes_and_parameter_order_independence() {
+    let dir = temp_dir("container_scope_order");
+
+    // 1. Disjoint scopes `@a` and `@b`: passing `list: Vec<dyn Widget@a>~` alongside
+    //    `other: dyn Widget@b` MUST succeed in BOTH parameter orders!
+    let ok_src = r#"
+trait Widget {
+    fn read(self^) -> i32;
+}
+struct Btn { val: i32 }
+impl Widget for Btn {
+    fn read(self^) -> i32 { return self.val }
+}
+fn inspect_ab<@a, @b>(list: Vec<dyn Widget@a>~, other: dyn Widget@b) -> i32 {
+    let bonus = if list.len() == 1i64 { 1 } else { 0 }
+    return other.read() + bonus
+}
+fn inspect_ba<@a, @b>(other: dyn Widget@b, list: Vec<dyn Widget@a>~) -> i32 {
+    let bonus = if list.len() == 1i64 { 1 } else { 0 }
+    return other.read() + bonus
+}
+fn main() -> i32 {
+    w1: {
+        var list: Vec<dyn Widget@w1> = Vec.new()
+        let b1 = Btn { val: 10 }@w1
+        let d1: dyn Widget@w1 = b1
+        let _ = list.push(d1)
+        w2: {
+            let b2 = Btn { val: 20 }@w2
+            let d2: dyn Widget@w2 = b2
+            let r1 = inspect_ab(list~, d2)
+            let r2 = inspect_ba(d2, list~)
+            // (20 + 1) + (20 + 1) = 42
+            return r1 + r2
+        }
+    }
+}
+"#;
+    let ok_path = write_source(&dir, "disjoint_inspect_both_orders.zil", ok_src);
+    assert_eq!(build_and_run_dual(&dir, &ok_path), 42);
+
+    // 2. Negative control with swapped parameter order: helper sharing `@a` between
+    //    `w: dyn Widget@a` (arg 0) and `list: Vec<dyn Widget@a>~` (arg 1) MUST still reject
+    //    mixing a `@w2` widget into a `@w1` list.
+    check_rejected_any(
+        &dir,
+        "swapped_order_same_scope_helper_mix_rejected",
+        r#"
+trait Widget {
+    fn read(self^) -> i32;
+}
+struct Btn { val: i32 }
+impl Widget for Btn {
+    fn read(self^) -> i32 { return self.val }
+}
+fn push_rev<@a>(w: dyn Widget@a, list: Vec<dyn Widget@a>~) {
+    let _ = list.push(w)
+}
+fn main() -> i32 {
+    w1: {
+        var list: Vec<dyn Widget@w1> = Vec.new()
+        let b1 = Btn { val: 1 }@w1
+        let d1: dyn Widget@w1 = b1
+        let _ = list.push(d1)
+        w2: {
+            let b2 = Btn { val: 2 }@w2
+            let d2: dyn Widget@w2 = b2
+            push_rev(d2, list~)
+        }
+        return list[1].read()
+    }
+}
+"#,
+        &["E-TYPE", "E-SCOPE", "E-REGION", "E-SAFETY-SOLVE"],
+    );
+}
+
+#[test]
+fn dyn_callable_closure_scope_write_rejected_under_shared_scope_contract() {
+    let dir = temp_dir("dyn_callable_closure_scope_write");
+
+    // 1. Negative: dynamic callable `(dyn Fn^)@p` capturing a LOCAL-scope `Counter@p` and
+    //    mutating `c.count` inside its closure body MUST be rejected by `with @p^`.
+    check_rejected_code_and_msg(
+        &dir,
+        "dyn_callable_local_scope_write_in_shared_contract_rejected",
+        r#"
+struct Counter { count: i32 }
+fn inspect<@p>(cb: (dyn Fn^(i32) -> i32)@p) -> i32 with @p^ {
+    return cb(1)
+}
+fn main() -> i32 {
+    p: {
+        let c = Counter { count: 10 }@p
+        let cb: (dyn Fn^(i32) -> i32)@p = (move (x: i32) => {
+            c.count = c.count + x
+            return c.count
+        })@p
+        return inspect(cb)
+    }
+}
+"#,
+        "E-SAFETY-SOLVE",
+        "violates declared `with @...` scope contract",
+    );
+
+    // 2. Negative: dynamic callable `(dyn Fn^)@p` capturing a PARAMETRIC-scope `Counter@p`
+    //    and mutating `c.count` inside its closure body MUST be rejected by `with @p^`.
+    check_rejected_code_and_msg(
+        &dir,
+        "dyn_callable_param_scope_write_in_shared_contract_rejected",
+        r#"
+struct Counter { count: i32 }
+fn inspect<@p>(cb: (dyn Fn^(i32) -> i32)@p) -> i32 with @p^ {
+    return cb(1)
+}
+fn make_and_call<@p>(c: Counter@p) -> i32 {
+    let cb: (dyn Fn^(i32) -> i32)@p = (move (x: i32) => {
+        c.count = c.count + x
+        return c.count
+    })@p
+    return inspect(cb)
+}
+fn main() -> i32 {
+    p: {
+        let c = Counter { count: 10 }@p
+        return make_and_call(c)
+    }
+}
+"#,
+        "E-SAFETY-SOLVE",
+        "violates declared `with @...` scope contract",
+    );
+
+    // 3. Positive control: read-only closure reading `c.count` (and even mutating a
+    //    fresh temporary local scope `tmp` inside a helper) MUST pass `with @p^` and run natively!
+    let ok_src = r#"
+struct Counter { count: i32 }
+fn scratch_add(base: i32, x: i32) -> i32 {
+    tmp: {
+        let scratch = Counter { count: 0 }@tmp
+        scratch.count = x
+        return base + scratch.count
+    }
+}
+fn inspect<@p>(cb: (dyn Fn^(i32) -> i32)@p) -> i32 with @p^ {
+    return cb(12)
+}
+fn main() -> i32 {
+    p: {
+        let c = Counter { count: 30 }@p
+        let cb: (dyn Fn^(i32) -> i32)@p = (move (x: i32) => scratch_add(c.count, x))@p
+        return inspect(cb)
+    }
+}
+"#;
+    let ok_path = write_source(&dir, "dyn_callable_readonly_and_local_tmp_ok.zil", ok_src);
+    assert_eq!(build_and_run_dual(&dir, &ok_path), 42);
 }

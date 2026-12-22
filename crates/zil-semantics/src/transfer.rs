@@ -316,6 +316,14 @@ impl<'a> Kernel<'a> {
                 }
             }
         }
+        for (ci, &cap_ty) in self.body.captures.iter().enumerate() {
+            for r in self.tys.regions_in(cap_ty) {
+                live_scopes.insert(zil_ir::body::ScopeIdentity::Param(r), ());
+            }
+            if self.ty_carries_scope_ptr_deep(cap_ty, true) {
+                live_scopes.insert(zil_ir::body::ScopeIdentity::Param(20_000 + ci as u32), ());
+            }
+        }
         let mut state = State {
             init,
             variants: MustFacts::default(),
@@ -1124,36 +1132,85 @@ impl<'a> Kernel<'a> {
             };
         let mut place_final_lexical_owner: Option<(Local, crate::state::BitSet)> = None;
         let mut call_mut_container_scopes: Vec<(Local, zil_ir::body::ScopeIdentity)> = Vec::new();
-        if let Terminator::Call { args, .. } = term
-            && let Some(Operand::Copy(p0) | Operand::Move(p0)) = args.first()
-        {
+        if let Terminator::Call { callee, args, .. } = term {
             let cx = self.body.cx(self.tys);
-            let is_mut_scope_container = type_place(p0, &cx).ok().is_some_and(|pt| {
-                matches!(
-                    self.tys.get(pt.ty()),
-                    Some(TyKind::Ref {
-                        mutability: zil_ir::body::Mutability::Exclusive,
-                        pointee,
-                        ..
-                    }) if self.ty_carries_scope_ptr_deep(*pointee, false)
-                )
-            });
-            if is_mut_scope_container {
-                let elem_scope = args.iter().skip(1).find_map(|a| match a {
-                    Operand::Copy(p) | Operand::Move(p) => self.resolve_ptr_scope(&state, p),
-                    Operand::Const(_) | Operand::Pooled(_) => None,
+            for (j, arg_j) in args.iter().enumerate() {
+                let (Operand::Copy(pj) | Operand::Move(pj)) = arg_j else {
+                    continue;
+                };
+                let is_mut_scope_container = type_place(pj, &cx).ok().is_some_and(|pt| {
+                    matches!(
+                        self.tys.get(pt.ty()),
+                        Some(TyKind::Ref {
+                            mutability: zil_ir::body::Mutability::Exclusive,
+                            pointee,
+                            ..
+                        }) if self.ty_carries_scope_ptr_deep(*pointee, false)
+                    )
                 });
-                let (targets, _ext) = self.storage_targets(&state, p0.root, true);
-                for tl in targets {
-                    let prev = state.ptr_scopes.get(&tl).copied().or(call_arg0_scope);
-                    if let (Some(prev_id), Some(new_id)) = (prev, elem_scope)
-                        && prev_id != new_id
-                    {
-                        return Err(fail(ViolationKind::Constraint(ConstraintError::Operator {
-                            reason: "cannot mix scope pointers from different scopes in the same container",
-                        })));
+                if !is_mut_scope_container {
+                    continue;
+                }
+                let mut elem_scopes: Vec<zil_ir::body::ScopeIdentity> = Vec::new();
+                match callee {
+                    zil_ir::body::Callee::Intrinsic(
+                        zil_ir::body::IntrinsicOp::VecPush | zil_ir::body::IntrinsicOp::VecTryPush,
+                    ) if j == 0 => {
+                        if let Some(Operand::Copy(p1) | Operand::Move(p1)) = args.get(1)
+                            && let Some(sid) = self.resolve_ptr_scope(&state, p1)
+                        {
+                            elem_scopes.push(sid);
+                        }
                     }
-                    if let Some(final_id) = elem_scope.or(prev) {
+                    zil_ir::body::Callee::Direct(fn_id) => {
+                        if let Some(sig) = self.sigs.functions.get(fn_id.index())
+                            && let Some(&pj_ty) = sig.params.get(j)
+                        {
+                            let pj_regions = self.tys.regions_in(pj_ty);
+                            if !pj_regions.is_empty() {
+                                for (i, arg_i) in args.iter().enumerate() {
+                                    if i == j {
+                                        continue;
+                                    }
+                                    let Some(&pi_ty) = sig.params.get(i) else {
+                                        continue;
+                                    };
+                                    let pi_regions = self.tys.regions_in(pi_ty);
+                                    if pi_regions.iter().any(|r| pj_regions.contains(r))
+                                        && let Operand::Copy(pi) | Operand::Move(pi) = arg_i
+                                        && let Some(sid) = self.resolve_ptr_scope(&state, pi)
+                                    {
+                                        elem_scopes.push(sid);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    zil_ir::body::Callee::Intrinsic(_)
+                    | zil_ir::body::Callee::DynSlot { .. }
+                    | zil_ir::body::Callee::Closure { .. }
+                    | zil_ir::body::Callee::Indirect(_)
+                    | zil_ir::body::Callee::Foreign(_) => {}
+                }
+                let arg_j_scope = self
+                    .resolve_ptr_scope(&state, pj)
+                    .or_else(|| self.resolve_scope_owner(&state, pj));
+                let (targets, _ext) = self.storage_targets(&state, pj.root, true);
+                for tl in targets {
+                    let mut cur = state.ptr_scopes.get(&tl).copied().or(arg_j_scope);
+                    for &new_id in &elem_scopes {
+                        if let Some(prev_id) = cur
+                            && prev_id != new_id
+                        {
+                            return Err(fail(ViolationKind::Constraint(
+                                ConstraintError::Operator {
+                                    reason: "cannot mix scope pointers from different scopes in the same container",
+                                },
+                            )));
+                        }
+                        cur = Some(new_id);
+                    }
+                    if let Some(final_id) = cur {
                         call_mut_container_scopes.push((tl, final_id));
                     }
                 }
@@ -2036,6 +2093,19 @@ impl<'a> Kernel<'a> {
             if inherits {
                 return Some(id);
             }
+        }
+        if let PlaceRoot::Capture(ci) = place.root
+            && let Some(ty) = place_ty
+            && self.ty_carries_scope_ptr_deep(ty, place.first_deref().is_none())
+        {
+            if let Some(TyKind::ScopePtr {
+                region: zil_ir::body::Region::Param(r),
+                ..
+            }) = self.tys.get(ty)
+            {
+                return Some(zil_ir::body::ScopeIdentity::Param(*r));
+            }
+            return Some(zil_ir::body::ScopeIdentity::Param(20_000 + ci));
         }
         if let Some(ty) = place_ty {
             match self.tys.get(ty) {

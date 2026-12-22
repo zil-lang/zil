@@ -299,11 +299,16 @@ pub struct ClosureDef {
     pub result: TyId,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DynScopeContract {
     pub scope_region: u32,
+    /// `true` for whole-scope write (`with @a~` or wildcard `_~`).
     pub write: bool,
+    /// `true` for scope placement (`with @a~` or `@`).
     pub place: bool,
+    /// Sorted, deduplicated field paths granted exclusive write when `!write`
+    /// (e.g. `["Node", "left"]` from `with @a{Node.left~}`).
+    pub write_fields: Vec<Vec<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
