@@ -1759,44 +1759,45 @@ impl<T> Host<T> {
     let sig3 = extract(src_v3_inline_bound_tightened);
     let sig4 = extract(src_v4_private_body_only);
 
-    // Both public inherent impl methods and public inline struct methods MUST appear in `functions`.
+    // Both public inherent impl methods and public inline struct methods MUST appear in `functions`
+    // under deterministic host-type keys (`Host<T0>::apply`, `Host<T0>::inline_apply`).
     assert!(
-        sig1.functions.contains_key("Host::apply"),
-        "expected public inherent method `Host::apply` in EffectiveModuleSignature.functions: {:?}",
+        sig1.functions.contains_key("Host<T0>::apply"),
+        "expected public inherent method `Host<T0>::apply` in EffectiveModuleSignature.functions: {:?}",
         sig1.functions.keys().collect::<Vec<_>>()
     );
     assert!(
-        sig1.functions.contains_key("Host::inline_apply"),
-        "expected public inline method `Host::inline_apply` in EffectiveModuleSignature.functions: {:?}",
+        sig1.functions.contains_key("Host<T0>::inline_apply"),
+        "expected public inline method `Host<T0>::inline_apply` in EffectiveModuleSignature.functions: {:?}",
         sig1.functions.keys().collect::<Vec<_>>()
     );
 
-    // Tightening callable bound on `Host::apply` (`Fn~` -> `Fn^`) MUST change effective fingerprint
-    // and report `SignatureMismatch` on `Host::apply`.
+    // Tightening callable bound on `Host<T0>::apply` (`Fn~` -> `Fn^`) MUST change effective
+    // fingerprint and report `SignatureMismatch` on `Host<T0>::apply`.
     assert_ne!(sig1.fingerprint(), sig2.fingerprint());
     let breaks_12 = check_effective_sig_compat(&sig1, &sig2);
     assert!(
         breaks_12
             .iter()
-            .any(|b| matches!(b, EffectiveSigBreak::SignatureMismatch { item, .. } if item == "Host::apply")),
-        "expected SignatureMismatch on Host::apply, got {breaks_12:?}"
+            .any(|b| matches!(b, EffectiveSigBreak::SignatureMismatch { item, .. } if item == "Host<T0>::apply")),
+        "expected SignatureMismatch on Host<T0>::apply, got {breaks_12:?}"
     );
     // Reverse direction (`Fn^` -> `Fn~`, relaxing caller requirement) still changes fingerprint
     // while remaining SemVer-compatible.
     assert!(
         check_effective_sig_compat(&sig2, &sig1).is_empty(),
-        "relaxing Host::apply from Fn^ to Fn~ should remain SemVer-compatible"
+        "relaxing Host<T0>::apply from Fn^ to Fn~ should remain SemVer-compatible"
     );
 
-    // Tightening callable bound on `Host::inline_apply` (`Fn~` -> `Fn^`) MUST change effective
-    // fingerprint and report `SignatureMismatch` on `Host::inline_apply`.
+    // Tightening callable bound on `Host<T0>::inline_apply` (`Fn~` -> `Fn^`) MUST change effective
+    // fingerprint and report `SignatureMismatch` on `Host<T0>::inline_apply`.
     assert_ne!(sig1.fingerprint(), sig3.fingerprint());
     let breaks_13 = check_effective_sig_compat(&sig1, &sig3);
     assert!(
         breaks_13
             .iter()
-            .any(|b| matches!(b, EffectiveSigBreak::SignatureMismatch { item, .. } if item == "Host::inline_apply")),
-        "expected SignatureMismatch on Host::inline_apply, got {breaks_13:?}"
+            .any(|b| matches!(b, EffectiveSigBreak::SignatureMismatch { item, .. } if item == "Host<T0>::inline_apply")),
+        "expected SignatureMismatch on Host<T0>::inline_apply, got {breaks_13:?}"
     );
 
     // Private body-only edits preserve the effective fingerprint with zero compat breaks.
@@ -1805,4 +1806,465 @@ impl<T> Host<T> {
         check_effective_sig_compat(&sig1, &sig4).is_empty(),
         "private method body edits must not produce compat breaks"
     );
+
+    // Declaration-order independence for specialized impls (`Host<i32>` vs `Host<bool>`):
+    // swapping declaration order must keep keys and fingerprint identical with zero compat breaks,
+    // and adding a new specialization must not rename or remove existing keys.
+    let spec_only_i32 = r#"
+pub struct Host<T> {
+    pub value: T;
+}
+impl Host<i32> {
+    pub fn get(self: Self^) -> i32 { return self.value }
+}
+"#;
+    let spec_order_a = r#"
+pub struct Host<T> {
+    pub value: T;
+}
+impl Host<i32> {
+    pub fn get(self: Self^) -> i32 { return self.value }
+}
+impl Host<bool> {
+    pub fn get(self: Self^) -> bool { return self.value }
+}
+"#;
+    let spec_order_b = r#"
+pub struct Host<T> {
+    pub value: T;
+}
+impl Host<bool> {
+    pub fn get(self: Self^) -> bool { return self.value }
+}
+impl Host<i32> {
+    pub fn get(self: Self^) -> i32 { return self.value }
+}
+"#;
+    let sig_only_i32 = extract(spec_only_i32);
+    let sig_a = extract(spec_order_a);
+    let sig_b = extract(spec_order_b);
+    assert!(
+        sig_a.functions.contains_key("Host<I32>::get"),
+        "expected Host<I32>::get in {:?}",
+        sig_a.functions.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        sig_a.functions.contains_key("Host<bool>::get"),
+        "expected Host<bool>::get in {:?}",
+        sig_a.functions.keys().collect::<Vec<_>>()
+    );
+    assert_eq!(sig_a.fingerprint(), sig_b.fingerprint());
+    assert!(
+        check_effective_sig_compat(&sig_a, &sig_b).is_empty(),
+        "reordering Host<i32>/Host<bool> impls must produce zero compat breaks"
+    );
+    assert!(
+        check_effective_sig_compat(&sig_only_i32, &sig_a).is_empty(),
+        "adding Host<bool>::get must not rename or remove Host<i32>::get"
+    );
+}
+
+#[test]
+fn trait_decl_and_impl_bound_contract_unified_native() {
+    let dir = temp_dir("trait-impl-bound-contract");
+
+    // 1. Trait declaration governs callers even when a concrete impl omits the bound on `F`:
+    //    `node.visit(42i32)` MUST be rejected by `Visitor::visit`'s `F: Fn^(i32) -> i32` contract.
+    check_rejected(
+        &dir,
+        "trait_decl_governs_omitted_impl_bound",
+        r#"
+trait Visitor {
+    fn visit<F: Fn^(i32) -> i32>(self: Self^, f: F) -> i32;
+}
+
+struct Node {
+    v: i32;
+}
+
+impl Visitor for Node {
+    fn visit<F>(self: Self^, f: F) -> i32 {
+        let _ = self
+        let _ = f
+        return 0
+    }
+}
+
+fn main() -> i32 {
+    let node = Node { v: 1 }
+    return node.visit(42i32)
+}
+"#,
+        "E-GENERIC-ARGUMENT",
+    );
+
+    // 2. Trait impl method MUST NOT add stricter `where` bound on impl type parameter `T` than
+    //    the impl header guarantees — rejected at impl definition across generic dispatch and `dyn`.
+    check_rejected(
+        &dir,
+        "trait_impl_stricter_where_on_generic_dispatch",
+        r#"
+trait Runner {
+    fn call_extra(self: Self^) -> i32;
+}
+
+struct Holder<T> {
+    value: T;
+}
+
+impl<T> Runner for Holder<T> {
+    fn call_extra(self: Self^) -> i32 where T: Fn^(i32) -> i32 {
+        return (self.value)(1)
+    }
+}
+
+fn run_generic<R: Runner>(r: R^) -> i32 {
+    return r.call_extra()
+}
+
+fn main() -> i32 {
+    let h = Holder { value: 9i32 }
+    return run_generic(h^)
+}
+"#,
+        "E-GENERIC-ARGUMENT",
+    );
+
+    check_rejected(
+        &dir,
+        "trait_impl_stricter_where_on_dyn_construction",
+        r#"
+trait Runner {
+    fn call_extra(self: Self^) -> i32;
+}
+
+struct Holder<T> {
+    value: T;
+}
+
+impl<T> Runner for Holder<T> {
+    fn call_extra(self: Self^) -> i32 where T: Fn^(i32) -> i32 {
+        return (self.value)(1)
+    }
+}
+
+fn main() -> i32 {
+    box_new::<dyn Runner>(Holder { value: 9i32 }) match {
+        .ok(b) => { return b.call_extra() },
+        .err(_) => { return 1 },
+    }
+}
+"#,
+        "E-GENERIC-ARGUMENT",
+    );
+
+    // 3. Trait impl method MUST NOT add stricter bound on a method-level type parameter than
+    //    the trait method declaration (`Fn~` in trait, tightened to `Fn^` in impl).
+    check_rejected(
+        &dir,
+        "trait_impl_stricter_method_param_bound",
+        r#"
+trait Mapper {
+    fn map_val<F: Fn~(i32) -> i32>(self: Self^, var f: F) -> i32;
+}
+
+struct S {
+    v: i32;
+}
+
+impl Mapper for S {
+    fn map_val<F: Fn^(i32) -> i32>(self: Self^, var f: F) -> i32 {
+        return f(self.v)
+    }
+}
+
+fn main() -> i32 { return 0 }
+"#,
+        "E-GENERIC-ARGUMENT",
+    );
+
+    // 4. Positive control: (a) impl omitting bound on `F` works when caller satisfies trait's `F: Fn^`,
+    //    and (b) placing `T: Fn^(i32) -> i32` on the `impl` header works uniformly for direct,
+    //    generic, and `Box<dyn Runner>` dispatch.
+    let pos = write_source(
+        &dir,
+        "trait_impl_contract_ok.zil",
+        r#"
+trait Visitor {
+    fn visit<F: Fn^(i32) -> i32>(self: Self^, f: F) -> i32;
+}
+
+struct Node {
+    v: i32;
+}
+
+impl Visitor for Node {
+    fn visit<F>(self: Self^, f: F) -> i32 {
+        let _ = f
+        return self.v
+    }
+}
+
+trait Runner {
+    fn call_extra(self: Self^) -> i32;
+}
+
+struct Holder<T> {
+    value: T;
+}
+
+impl<T: Fn^(i32) -> i32> Runner for Holder<T> {
+    fn call_extra(self: Self^) -> i32 {
+        return (self.value)(41)
+    }
+}
+
+fn run_generic<R: Runner>(r: R^) -> i32 {
+    return r.call_extra()
+}
+
+fn inc(x: i32) -> i32 => x + 1
+
+fn main() -> i32 {
+    let node = Node { v: 10 }
+    if node.visit(x => x + 1) != 10 { return 1 }
+
+    let h = Holder { value: inc }
+    if h.call_extra() != 42 { return 2 }
+    if run_generic(h^) != 42 { return 3 }
+
+    let bd = box_new::<dyn Runner>(Holder { value: inc }) match {
+        .ok(b) => b,
+        .err(_) => { return 4 },
+    }
+    if bd.call_extra() != 42 { return 5 }
+    return 0
+}
+"#,
+    );
+    assert_eq!(build_and_run_dual(&dir, &pos), 0);
+}
+
+#[test]
+fn dyn_fidelity_distinguishes_array_length_and_parameterized_trait_args_native() {
+    use zil_base::{FileId, ModuleId, SourceUnit};
+    use zil_ir::body::{FnId, FnRole, IntTy, TyKind};
+
+    let dir = temp_dir("dyn-fidelity-array-len-and-trait-args");
+
+    // Part A: `Item<[i32; 2]>` inherits default `read` (100), while `Item<[i32; 3]>` overrides `read`.
+    let arr_src = r#"
+pub trait Op {
+    fn read(self: Self^) -> i32 {
+        return 100
+    }
+}
+
+pub struct Item<T> {
+    pub value: T;
+}
+
+impl Op for Item<[i32; 2]> {}
+
+impl Op for Item<[i32; 3]> {
+    fn read(self: Self^) -> i32 {
+        return self.value[0] + self.value[1] + self.value[2]
+    }
+}
+
+fn call_op(x: Box<dyn Op>^) -> i32 {
+    return x.read()
+}
+
+fn main() -> i32 {
+    let b2 = box_new::<dyn Op>(Item::<[i32; 2]> { value: [1i32, 2i32] }) match {
+        .ok(b) => b,
+        .err(_) => { return 10 },
+    }
+    let b3 = box_new::<dyn Op>(Item::<[i32; 3]> { value: [10i32, 12i32, 20i32] }) match {
+        .ok(b) => b,
+        .err(_) => { return 11 },
+    }
+    if call_op(b2^) == 100 && call_op(b3^) == 42 {
+        return 0
+    }
+    return 1
+}
+"#;
+    let arr_path = write_source(&dir, "arr_main.zil", arr_src);
+    assert_eq!(build_and_run_dual(&dir, &arr_path), 0);
+
+    // Raw-wire tamper for Part A: forging `Item<[i32; 3]>` to point at `Item<[i32; 2]>`'s
+    // inherited default `Op.read` MUST be rejected.
+    let su_arr = SourceUnit::new(FileId(0), ModuleId(0), "arr_main", arr_src);
+    let p_arr = zil_syntax::parse(&su_arr);
+    assert!(p_arr.diagnostics.is_empty(), "{:?}", p_arr.diagnostics);
+    let l_arr = zil_typeck::lower_program(
+        &[zil_typeck::ModuleInput {
+            path: "arr_main".to_string(),
+            ast: &p_arr.module,
+        }],
+        zil_typeck::Limits::default(),
+        None,
+    )
+    .expect("lower array-len dyn program");
+    let named_arr = [("arr_main", &p_arr.module)];
+    zil_check::check_fidelity_with_modules(&l_arr.module, &l_arr.source_map, &named_arr)
+        .expect("honest array-length dyn fidelity must pass");
+
+    let find_arr_fn = |want_len: u32| -> FnId {
+        l_arr
+            .module
+            .functions
+            .iter()
+            .enumerate()
+            .find_map(|(idx, f)| match f.sig.role {
+                FnRole::DynSlotImpl {
+                    concrete_ty,
+                    slot: 0,
+                    ..
+                } => {
+                    let Some(TyKind::Adt { args, .. }) = l_arr.module.tys.get(concrete_ty) else {
+                        return None;
+                    };
+                    let arg0 = *l_arr.module.tys.args(*args).tys.first()?;
+                    matches!(
+                        l_arr.module.tys.get(arg0),
+                        Some(TyKind::Array { length, .. }) if *length == want_len
+                    )
+                    .then_some(FnId(idx as u32))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected DynSlotImpl for array length {want_len}"))
+    };
+    let fn_len2 = find_arr_fn(2);
+    let fn_len3 = find_arr_fn(3);
+    let mut sm_arr = l_arr.source_map.clone();
+    let (decl2, span2) = {
+        let f2 = sm_arr
+            .functions
+            .iter()
+            .find(|f| f.function == fn_len2)
+            .expect("fn_len2 map");
+        (f2.declaration, f2.spans[0].1)
+    };
+    let f3 = sm_arr
+        .functions
+        .iter_mut()
+        .find(|f| f.function == fn_len3)
+        .expect("fn_len3 map");
+    f3.declaration = decl2;
+    for (_, sp) in &mut f3.spans {
+        *sp = span2;
+    }
+    let err_arr = zil_check::check_fidelity_with_modules(&l_arr.module, &sm_arr, &named_arr)
+        .expect_err("forging Item<[i32; 3]> to Item<[i32; 2]> default body must fail");
+    assert_eq!(err_arr.function, fn_len3);
+
+    // Part B: `impl Op<bool> for Item {}` inherits default `read` (100), while `impl Op<i32> for Item`
+    // overrides `read` (42).
+    let tr_src = r#"
+pub trait Op<T> {
+    fn read(self: Self^) -> i32 {
+        return 100
+    }
+}
+
+pub struct Item {
+    pub v: i32;
+}
+
+impl Op<bool> for Item {}
+
+impl Op<i32> for Item {
+    fn read(self: Self^) -> i32 {
+        return self.v + 1
+    }
+}
+
+fn call_bool(x: Box<dyn Op<bool>>^) -> i32 {
+    return x.read()
+}
+
+fn call_i32(x: Box<dyn Op<i32>>^) -> i32 {
+    return x.read()
+}
+
+fn main() -> i32 {
+    let bb = box_new::<dyn Op<bool>>(Item { v: 7 }) match {
+        .ok(b) => b,
+        .err(_) => { return 10 },
+    }
+    let bi = box_new::<dyn Op<i32>>(Item { v: 41 }) match {
+        .ok(b) => b,
+        .err(_) => { return 11 },
+    }
+    if call_bool(bb^) == 100 && call_i32(bi^) == 42 {
+        return 0
+    }
+    return 1
+}
+"#;
+    let tr_path = write_source(&dir, "tr_main.zil", tr_src);
+    assert_eq!(build_and_run_dual(&dir, &tr_path), 0);
+
+    // Raw-wire tamper for Part B: forging `Op<i32> for Item` to point at `Op<bool> for Item`'s
+    // inherited default `Op.read` MUST be rejected.
+    let su_tr = SourceUnit::new(FileId(0), ModuleId(0), "tr_main", tr_src);
+    let p_tr = zil_syntax::parse(&su_tr);
+    assert!(p_tr.diagnostics.is_empty(), "{:?}", p_tr.diagnostics);
+    let l_tr = zil_typeck::lower_program(
+        &[zil_typeck::ModuleInput {
+            path: "tr_main".to_string(),
+            ast: &p_tr.module,
+        }],
+        zil_typeck::Limits::default(),
+        None,
+    )
+    .expect("lower parameterized-trait dyn program");
+    let named_tr = [("tr_main", &p_tr.module)];
+    zil_check::check_fidelity_with_modules(&l_tr.module, &l_tr.source_map, &named_tr)
+        .expect("honest parameterized-trait dyn fidelity must pass");
+
+    let find_tr_fn = |want_arg: fn(&TyKind) -> bool| -> FnId {
+        l_tr.module
+            .functions
+            .iter()
+            .enumerate()
+            .find_map(|(idx, f)| match f.sig.role {
+                FnRole::DynSlotImpl {
+                    dyn_id, slot: 0, ..
+                } => {
+                    let arg0 = *l_tr.module.tys.dyn_def(dyn_id).trait_args.first()?;
+                    let kind = l_tr.module.tys.get(arg0)?;
+                    want_arg(kind).then_some(FnId(idx as u32))
+                }
+                _ => None,
+            })
+            .expect("expected parameterized trait DynSlotImpl")
+    };
+    let fn_op_bool = find_tr_fn(|k| matches!(k, TyKind::Bool));
+    let fn_op_i32 = find_tr_fn(|k| matches!(k, TyKind::Int(IntTy::I32)));
+    let mut sm_tr = l_tr.source_map.clone();
+    let (decl_b, span_b) = {
+        let fb = sm_tr
+            .functions
+            .iter()
+            .find(|f| f.function == fn_op_bool)
+            .expect("fn_op_bool map");
+        (fb.declaration, fb.spans[0].1)
+    };
+    let fi = sm_tr
+        .functions
+        .iter_mut()
+        .find(|f| f.function == fn_op_i32)
+        .expect("fn_op_i32 map");
+    fi.declaration = decl_b;
+    for (_, sp) in &mut fi.spans {
+        *sp = span_b;
+    }
+    let err_tr = zil_check::check_fidelity_with_modules(&l_tr.module, &sm_tr, &named_tr)
+        .expect_err("forging Op<i32> for Item to Op<bool> default body must fail");
+    assert_eq!(err_tr.function, fn_op_i32);
 }

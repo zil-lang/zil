@@ -628,15 +628,16 @@ pub fn extract_effective_signature(
         let Some(&ast_fn) = pub_fn_asts.get(&fdecl.ast.span) else {
             continue;
         };
-        let mut short_name = strip_module_prefix(&fdecl.name, &target.path);
-        if functions.contains_key(&short_name)
-            && let Some(self_ty) = fdecl.self_ty
-        {
-            short_name = format!(
-                "{short_name}#{}",
-                format_ty_canonical(self_ty, &collected, &types)
+        let short_name = if let Some(self_ty) = fdecl.self_ty {
+            let method_name = fdecl.name.rsplit("::").next().unwrap_or(&fdecl.name);
+            let host_ty = strip_module_prefix(
+                &format_ty_canonical(self_ty, &collected, &types),
+                &target.path,
             );
-        }
+            format!("{host_ty}::{method_name}")
+        } else {
+            strip_module_prefix(&fdecl.name, &target.path)
+        };
 
         let param_types: Vec<String> = fdecl
             .params

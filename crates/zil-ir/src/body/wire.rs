@@ -787,6 +787,7 @@ fn decode_closure_def(r: &mut Reader<'_>) -> Result<ClosureDef, WireError> {
 
 fn encode_dyn_def(w: &mut Writer, d: &DynDef) {
     w.str(&d.name);
+    w.vec(&d.trait_args, |w, t| w.u32(t.0));
     w.vec(&d.slots, |w, s| {
         w.str(&s.name);
         w.opt(s.receiver.as_ref(), |w, m| encode_mutability(w, *m));
@@ -797,6 +798,7 @@ fn encode_dyn_def(w: &mut Writer, d: &DynDef) {
 }
 fn decode_dyn_def(r: &mut Reader<'_>) -> Result<DynDef, WireError> {
     let name = r.string()?;
+    let trait_args = r.vec(|r| Ok(TyId(r.u32()?)))?;
     let slots = r.vec(|r| {
         Ok(DynSlotSig {
             name: r.string()?,
@@ -806,7 +808,11 @@ fn decode_dyn_def(r: &mut Reader<'_>) -> Result<DynDef, WireError> {
             sync_only: r.bool()?,
         })
     })?;
-    Ok(DynDef { name, slots })
+    Ok(DynDef {
+        name,
+        trait_args,
+        slots,
+    })
 }
 
 // ---- places, instructions, bodies ------------------------------------------

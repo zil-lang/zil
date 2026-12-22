@@ -492,6 +492,99 @@ fn expand_supertraits_in_generics(
     changed
 }
 
+/// Verifies that an impl method's generic parameter `actual` does not require
+/// stricter bounds than `expected` (from the `impl` header for impl-level params,
+/// or from the `trait` method declaration for method-level params).
+fn check_trait_impl_param_not_stricter(
+    actual: &GenericInfo,
+    expected: &GenericInfo,
+    param_idx: u32,
+    span: Span,
+    types: &mut Types,
+    diags: &mut Vec<Diagnostic>,
+) {
+    if actual.copy && !expected.copy {
+        diags.push(diag::error(
+            diag::GENERIC_BOUND,
+            span,
+            format!(
+                "trait impl method cannot add stricter `Copy` bound on `{}` than the impl/trait contract",
+                actual.name
+            ),
+        ));
+    }
+    if actual.send && !expected.send {
+        diags.push(diag::error(
+            diag::GENERIC_BOUND,
+            span,
+            format!(
+                "trait impl method cannot add stricter `Send` bound on `{}` than the impl/trait contract",
+                actual.name
+            ),
+        ));
+    }
+    if actual.share && !expected.share {
+        diags.push(diag::error(
+            diag::GENERIC_BOUND,
+            span,
+            format!(
+                "trait impl method cannot add stricter `Share` bound on `{}` than the impl/trait contract",
+                actual.name
+            ),
+        ));
+    }
+    if !actual.maybe_linear && expected.maybe_linear {
+        diags.push(diag::error(
+            diag::GENERIC_BOUND,
+            span,
+            format!(
+                "trait impl method cannot drop `?Linear` relaxation on `{}` from the impl/trait contract",
+                actual.name
+            ),
+        ));
+    }
+    for tb in &actual.traits {
+        if !expected.traits.contains(tb) {
+            diags.push(diag::error(
+                diag::GENERIC_BOUND,
+                span,
+                format!(
+                    "trait impl method cannot add stricter trait bound on `{}` than the impl/trait contract",
+                    actual.name
+                ),
+            ));
+        }
+    }
+    if let Some((ak, ap, ar)) = &actual.callable {
+        let stricter = match &expected.callable {
+            None => true,
+            Some((ek, ep, er)) => {
+                if ap.len() != ep.len() || closure_kind_rank(*ak) > closure_kind_rank(*ek) {
+                    true
+                } else {
+                    let params_match = ap
+                        .iter()
+                        .zip(ep.iter())
+                        .all(|(a, e)| types.erase_regions(*a) == types.erase_regions(*e));
+                    let res_match = types.erase_regions(*ar) == types.erase_regions(*er)
+                        || is_wildcard_output_for(*ar, param_idx, types);
+                    !(params_match && res_match)
+                }
+            }
+        };
+        if stricter {
+            diags.push(diag::error(
+                diag::GENERIC_BOUND,
+                span,
+                format!(
+                    "trait impl method cannot add stricter callable bound on `{}` than the impl/trait contract",
+                    actual.name
+                ),
+            ));
+        }
+    }
+}
+
 /// Propagates restricted cross-package Implied Bounds (`spec/traits.md §4`) from
 /// nominal ADT headers appearing in function parameters, function return types, and
 /// `impl` target types (plus acyclic supertrait graphs).
@@ -563,19 +656,94 @@ pub(super) fn propagate_implied_bounds(
             }
         }
         let imp_len = gens.len();
+        let trait_ref = items.trait_impls[imp_idx].trait_ref;
         items.trait_impls[imp_idx].generics = gens.clone();
-        let method_refs: Vec<FnRef> = items.trait_impls[imp_idx]
-            .methods
-            .iter()
-            .map(|(_, f)| *f)
-            .collect();
+        let method_entries: Vec<(String, FnRef)> = items.trait_impls[imp_idx].methods.clone();
         let id_subst: Vec<Ty> = (0..imp_len)
             .map(|i| types.intern(TyData::Param(i as u32)))
             .collect();
-        for fn_ref in method_refs {
+        for (mname, fn_ref) in method_entries {
+            let fspan = items.fns[fn_ref.0 as usize].ast.span;
+            let f_generics_snapshot = items.fns[fn_ref.0 as usize].generics.clone();
+            let n = imp_len.min(f_generics_snapshot.len());
+            // Contract check (E0276): a trait impl method MUST NOT add stricter bounds on
+            // impl-level type parameters than the impl header itself guarantees (otherwise
+            // generic dispatch / `dyn` construction would observe weaker requirements than
+            // the method body assumes).
+            for i in 0..n {
+                check_trait_impl_param_not_stricter(
+                    &f_generics_snapshot[i],
+                    &gens[i],
+                    i as u32,
+                    fspan,
+                    types,
+                    diags,
+                );
+            }
+            // Also verify method-level type parameters on the impl method are not stricter
+            // than the trait method declaration (after substituting trait args and self).
+            if let Some(tm) = items
+                .traits
+                .get(trait_ref.0 as usize)
+                .and_then(|tr| tr.methods.iter().find(|m| m.name == mname))
+                .cloned()
+            {
+                let mut subst_vec = trait_args.clone();
+                for j in 0..tm.generics.len() {
+                    subst_vec.push(types.intern(TyData::Param((imp_len + j) as u32)));
+                }
+                let mut expected_tm_gens: Vec<GenericInfo> = tm
+                    .generics
+                    .iter()
+                    .map(|tg| {
+                        let mut g = tg.clone();
+                        for b in &mut g.traits {
+                            b.trait_args = b
+                                .trait_args
+                                .iter()
+                                .map(|t| types.subst_with_self(*t, &subst_vec, target))
+                                .collect();
+                            b.assoc_bindings = b
+                                .assoc_bindings
+                                .iter()
+                                .map(|(an, t)| {
+                                    (an.clone(), types.subst_with_self(*t, &subst_vec, target))
+                                })
+                                .collect();
+                        }
+                        if let Some((k, ps, r)) = g.callable.take() {
+                            let ps = ps
+                                .into_iter()
+                                .map(|t| types.subst_with_self(t, &subst_vec, target))
+                                .collect();
+                            let r = types.subst_with_self(r, &subst_vec, target);
+                            g.callable = Some((k, ps, r));
+                        }
+                        g
+                    })
+                    .collect();
+                expand_supertraits_in_generics(
+                    &items.traits,
+                    &mut expected_tm_gens,
+                    types,
+                    fspan,
+                    diags,
+                    &mut reported_limits,
+                );
+                for (j, exp_g) in expected_tm_gens.iter().enumerate() {
+                    if let Some(actual_g) = f_generics_snapshot.get(imp_len + j) {
+                        check_trait_impl_param_not_stricter(
+                            actual_g,
+                            exp_g,
+                            (imp_len + j) as u32,
+                            fspan,
+                            types,
+                            diags,
+                        );
+                    }
+                }
+            }
             let fdecl = &mut items.fns[fn_ref.0 as usize];
-            let fspan = fdecl.ast.span;
-            let n = imp_len.min(fdecl.generics.len());
             for (i, src_g) in gens[..n].iter().enumerate() {
                 merge_generic_bound(
                     &mut fdecl.generics[i],

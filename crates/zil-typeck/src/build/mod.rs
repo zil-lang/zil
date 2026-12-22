@@ -1379,7 +1379,15 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 sync_only: m.sync_only,
             });
         }
-        let id = self.module.tys.add_dyn(DynDef { name, slots });
+        let mut ir_trait_args = Vec::with_capacity(norm_args.len());
+        for &ta in &norm_args {
+            ir_trait_args.push(self.lower_ty(ta, span)?);
+        }
+        let id = self.module.tys.add_dyn(DynDef {
+            name,
+            trait_args: ir_trait_args,
+            slots,
+        });
         self.dyns.insert(key, id);
         Some(id)
     }

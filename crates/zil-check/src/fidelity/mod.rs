@@ -86,53 +86,77 @@ pub fn check_fidelity_with_modules(
             let expected_method = slot_def.name.as_str();
             let decl_start = fn_map.declaration.0;
             let fn_file = fn_map.spans.first().map(|(_, sp)| sp.file);
-            let trait_matches = |qualified: &str, raw_path: &[String]| -> bool {
-                if has_module_paths {
-                    qualified == dyn_def.name
-                } else {
-                    qualified == dyn_def.name || path_matches_qualified(raw_path, &dyn_def.name)
-                }
-            };
-            let target_matches = |mod_path: &str,
-                                  imports: &HashMap<&str, String>,
-                                  impl_type_params: &[&str],
-                                  target_ast: &ast::TypeRef|
+            let impl_matches = |mod_path: &str,
+                                imports: &HashMap<&str, String>,
+                                impl_type_params: &[&str],
+                                impl_const_params: &[&str],
+                                qualified_trait: &str,
+                                trait_path: &[String],
+                                trait_ast: &ast::TypeRef,
+                                target_ast: &ast::TypeRef|
              -> bool {
                 let mut bindings = HashMap::new();
-                ast_target_matches_ir_ty(
+                let mut const_bindings = HashMap::new();
+                ast_trait_matches_dyn_def(
+                    trait_ast,
+                    qualified_trait,
+                    trait_path,
+                    dyn_def,
+                    &module.tys,
+                    mod_path,
+                    imports,
+                    impl_type_params,
+                    impl_const_params,
+                    has_module_paths,
+                    &mut bindings,
+                    &mut const_bindings,
+                ) && ast_target_matches_ir_ty(
                     target_ast,
                     concrete_ty,
                     &module.tys,
                     mod_path,
                     imports,
                     impl_type_params,
+                    impl_const_params,
                     has_module_paths,
                     &mut bindings,
+                    &mut const_bindings,
                     0,
                 )
             };
             let matched_span = if let Some(ast_m) = ast_impl_methods.iter().find(|m| {
                 m.start == decl_start
                     && fn_file.is_none_or(|f| f == m.file)
-                    && trait_matches(&m.qualified_trait, m.trait_path)
-                    && target_matches(m.mod_path, &m.imports, &m.impl_type_params, m.target_ast)
                     && m.method_name == expected_method
+                    && impl_matches(
+                        m.mod_path,
+                        &m.imports,
+                        &m.impl_type_params,
+                        &m.impl_const_params,
+                        &m.qualified_trait,
+                        m.trait_path,
+                        m.trait_ast,
+                        m.target_ast,
+                    )
             }) {
                 Some((ast_m.file, ast_m.start, ast_m.end))
             } else {
-                // Default trait method (`spec/traits.md §5`): valid iff an AST `impl Trait for Concrete`
-                // with exact module-qualified `(Trait, Concrete<Args>)` identity exists without overriding
+                // Default trait method (`spec/traits.md §5`): valid iff an AST `impl Trait<TArgs> for Concrete<Args>`
+                // with exact module-qualified `(Trait<TArgs>, Concrete<Args>)` identity exists without overriding
                 // `expected_method` and `decl_start` matches the exact trait's default body.
                 let matching_blocks: Vec<&AstTraitImplBlock<'_>> = ast_impl_blocks
                     .iter()
                     .filter(|b| {
-                        trait_matches(&b.qualified_trait, b.trait_path)
-                            && target_matches(
-                                b.mod_path,
-                                &b.imports,
-                                &b.impl_type_params,
-                                b.target_ast,
-                            )
+                        impl_matches(
+                            b.mod_path,
+                            &b.imports,
+                            &b.impl_type_params,
+                            &b.impl_const_params,
+                            &b.qualified_trait,
+                            b.trait_path,
+                            b.trait_ast,
+                            b.target_ast,
+                        )
                     })
                     .collect();
                 let has_inheriting_impl = !matching_blocks.is_empty()
@@ -517,8 +541,10 @@ struct AstImplMethod<'a> {
     mod_path: &'a str,
     imports: HashMap<&'a str, String>,
     impl_type_params: Vec<&'a str>,
+    impl_const_params: Vec<&'a str>,
     qualified_trait: String,
     trait_path: &'a [String],
+    trait_ast: &'a ast::TypeRef,
     target_ast: &'a ast::TypeRef,
     method_name: &'a str,
 }
@@ -634,9 +660,173 @@ fn path_matches_qualified(ast_path: &[String], ir_qualified: &str) -> bool {
     }
 }
 
-/// Recursively matches an AST `impl` target template (with its `impl_type_params`)
-/// against a concrete IR `TyId`, preserving module-qualified nominal identity and
-/// generic type arguments (e.g., distinguishing `Item<bool>` from `Item<i32>`).
+fn parse_ast_u32_literal(raw: &str) -> Option<u32> {
+    let cleaned = raw.replace('_', "");
+    let stripped = cleaned
+        .strip_suffix("usize")
+        .or_else(|| cleaned.strip_suffix("isize"))
+        .or_else(|| cleaned.strip_suffix("u64"))
+        .or_else(|| cleaned.strip_suffix("u32"))
+        .or_else(|| cleaned.strip_suffix("u16"))
+        .or_else(|| cleaned.strip_suffix("u8"))
+        .or_else(|| cleaned.strip_suffix("i64"))
+        .or_else(|| cleaned.strip_suffix("i32"))
+        .or_else(|| cleaned.strip_suffix("i16"))
+        .or_else(|| cleaned.strip_suffix("i8"))
+        .unwrap_or(&cleaned);
+    if let Some(hex) = stripped
+        .strip_prefix("0x")
+        .or_else(|| stripped.strip_prefix("0X"))
+    {
+        u32::from_str_radix(hex, 16).ok()
+    } else if let Some(bin) = stripped
+        .strip_prefix("0b")
+        .or_else(|| stripped.strip_prefix("0B"))
+    {
+        u32::from_str_radix(bin, 2).ok()
+    } else if let Some(oct) = stripped
+        .strip_prefix("0o")
+        .or_else(|| stripped.strip_prefix("0O"))
+    {
+        u32::from_str_radix(oct, 8).ok()
+    } else {
+        stripped.parse::<u32>().ok()
+    }
+}
+
+fn ast_array_len_matches(
+    len_expr: &ast::Expr,
+    ir_len: u32,
+    impl_const_params: &[&str],
+    const_bindings: &mut HashMap<String, u32>,
+) -> bool {
+    match &len_expr.kind {
+        ast::ExprKind::Group(inner) => {
+            ast_array_len_matches(inner, ir_len, impl_const_params, const_bindings)
+        }
+        ast::ExprKind::Literal(ast::Literal::Integer(s)) => {
+            parse_ast_u32_literal(s) == Some(ir_len)
+        }
+        ast::ExprKind::Name(n) if impl_const_params.contains(&n.as_str()) => {
+            match const_bindings.get(n) {
+                Some(&prev) => prev == ir_len,
+                None => {
+                    const_bindings.insert(n.clone(), ir_len);
+                    true
+                }
+            }
+        }
+        ast::ExprKind::Literal(
+            ast::Literal::Float(_)
+            | ast::Literal::String(_)
+            | ast::Literal::Char(_)
+            | ast::Literal::Bool(_),
+        )
+        | ast::ExprKind::Name(_)
+        | ast::ExprKind::ReceiverMember(_)
+        | ast::ExprKind::Ascribed { .. }
+        | ast::ExprKind::Tuple(_)
+        | ast::ExprKind::Array(_)
+        | ast::ExprKind::Not { .. }
+        | ast::ExprKind::Neg { .. }
+        | ast::ExprKind::Borrow { .. }
+        | ast::ExprKind::Deref { .. }
+        | ast::ExprKind::Place { .. }
+        | ast::ExprKind::AddrOf { .. }
+        | ast::ExprKind::Propagate { .. }
+        | ast::ExprKind::OptionalChain { .. }
+        | ast::ExprKind::Coalesce { .. }
+        | ast::ExprKind::Xor { .. }
+        | ast::ExprKind::Binary { .. }
+        | ast::ExprKind::Pipeline { .. }
+        | ast::ExprKind::Match { .. }
+        | ast::ExprKind::Member { .. }
+        | ast::ExprKind::TypeApply { .. }
+        | ast::ExprKind::Call { .. }
+        | ast::ExprKind::Index { .. }
+        | ast::ExprKind::Slice { .. }
+        | ast::ExprKind::Record { .. }
+        | ast::ExprKind::Closure { .. }
+        | ast::ExprKind::If { .. }
+        | ast::ExprKind::Merge { .. }
+        | ast::ExprKind::Go { .. }
+        | ast::ExprKind::Select { .. }
+        | ast::ExprKind::SyncBlock { .. }
+        | ast::ExprKind::Block { .. }
+        | ast::ExprKind::Return(_)
+        | ast::ExprKind::Break(_)
+        | ast::ExprKind::Continue(_)
+        | ast::ExprKind::MetaEval(_)
+        | ast::ExprKind::MetaSplice(_)
+        | ast::ExprKind::Quote { .. }
+        | ast::ExprKind::MetaBlock(_)
+        | ast::ExprKind::SyntaxExt { .. } => false,
+    }
+}
+
+/// Matches an AST `impl` trait header (`Op<bool>`, `Op<T>`, etc.) against the IR `DynDef`
+/// name and its lowered `trait_args`, populating shared type/const bindings for the target check.
+#[allow(clippy::too_many_arguments)]
+fn ast_trait_matches_dyn_def(
+    trait_ast: &ast::TypeRef,
+    qualified_trait: &str,
+    trait_path: &[String],
+    dyn_def: &zil_ir::body::DynDef,
+    tys: &zil_ir::body::TyTable,
+    mod_path: &str,
+    imports: &HashMap<&str, String>,
+    impl_type_params: &[&str],
+    impl_const_params: &[&str],
+    has_module_paths: bool,
+    bindings: &mut HashMap<String, zil_ir::body::TyId>,
+    const_bindings: &mut HashMap<String, u32>,
+) -> bool {
+    let name_ok = if has_module_paths {
+        qualified_trait == dyn_def.name
+    } else {
+        qualified_trait == dyn_def.name || path_matches_qualified(trait_path, &dyn_def.name)
+    };
+    if !name_ok {
+        return false;
+    }
+    let ast::TypeKind::Named { args, .. } = &trait_ast.kind else {
+        return dyn_def.trait_args.is_empty();
+    };
+    let ast_ty_args: Vec<&ast::TypeRef> = args
+        .iter()
+        .filter_map(|a| match a {
+            ast::GenericArg::Type(t) => Some(t),
+            ast::GenericArg::Scope(_)
+            | ast::GenericArg::Const(_)
+            | ast::GenericArg::AssociatedBinding(_) => None,
+        })
+        .collect();
+    if ast_ty_args.len() != dyn_def.trait_args.len() {
+        return false;
+    }
+    ast_ty_args
+        .iter()
+        .zip(dyn_def.trait_args.iter())
+        .all(|(ast_a, &ir_a)| {
+            ast_target_matches_ir_ty(
+                ast_a,
+                ir_a,
+                tys,
+                mod_path,
+                imports,
+                impl_type_params,
+                impl_const_params,
+                has_module_paths,
+                bindings,
+                const_bindings,
+                0,
+            )
+        })
+}
+
+/// Recursively matches an AST `impl` target template (with its `impl_type_params` and
+/// `impl_const_params`) against a concrete IR `TyId`, preserving module-qualified nominal
+/// identity, generic type arguments, and exact array lengths.
 #[allow(clippy::too_many_arguments)]
 fn ast_target_matches_ir_ty(
     ast_ty: &ast::TypeRef,
@@ -645,8 +835,10 @@ fn ast_target_matches_ir_ty(
     mod_path: &str,
     imports: &HashMap<&str, String>,
     impl_type_params: &[&str],
+    impl_const_params: &[&str],
     has_module_paths: bool,
     bindings: &mut HashMap<String, zil_ir::body::TyId>,
+    const_bindings: &mut HashMap<String, u32>,
     depth: u32,
 ) -> bool {
     use zil_ir::body::{Mutability, OpaqueTy, TyKind};
@@ -661,8 +853,10 @@ fn ast_target_matches_ir_ty(
             mod_path,
             imports,
             impl_type_params,
+            impl_const_params,
             has_module_paths,
             bindings,
+            const_bindings,
             depth + 1,
         ),
         ast::TypeKind::Named { path, args } => {
@@ -712,8 +906,10 @@ fn ast_target_matches_ir_ty(
                             mod_path,
                             imports,
                             impl_type_params,
+                            impl_const_params,
                             has_module_paths,
                             bindings,
+                            const_bindings,
                             depth + 1,
                         )
                 });
@@ -745,8 +941,10 @@ fn ast_target_matches_ir_ty(
                                 mod_path,
                                 imports,
                                 impl_type_params,
+                                impl_const_params,
                                 has_module_paths,
                                 bindings,
+                                const_bindings,
                                 depth + 1,
                             )
                         })
@@ -784,8 +982,10 @@ fn ast_target_matches_ir_ty(
                         mod_path,
                         imports,
                         impl_type_params,
+                        impl_const_params,
                         has_module_paths,
                         bindings,
+                        const_bindings,
                         depth + 1,
                     )
             )
@@ -801,8 +1001,10 @@ fn ast_target_matches_ir_ty(
                         mod_path,
                         imports,
                         impl_type_params,
+                        impl_const_params,
                         has_module_paths,
                         bindings,
+                        const_bindings,
                         depth + 1,
                     )
             )
@@ -821,8 +1023,10 @@ fn ast_target_matches_ir_ty(
                         mod_path,
                         imports,
                         impl_type_params,
+                        impl_const_params,
                         has_module_paths,
                         bindings,
+                        const_bindings,
                         depth + 1,
                     )
             )
@@ -839,8 +1043,10 @@ fn ast_target_matches_ir_ty(
                             mod_path,
                             imports,
                             impl_type_params,
+                            impl_const_params,
                             has_module_paths,
                             bindings,
+                            const_bindings,
                             depth + 1,
                         )
                     })
@@ -855,26 +1061,34 @@ fn ast_target_matches_ir_ty(
                 mod_path,
                 imports,
                 impl_type_params,
+                impl_const_params,
                 has_module_paths,
                 bindings,
+                const_bindings,
                 depth + 1,
             ),
             (
-                Some(_),
+                Some(len_expr),
                 Some(TyKind::Array {
-                    element: ir_elem, ..
+                    element: ir_elem,
+                    length: ir_len,
                 }),
-            ) => ast_target_matches_ir_ty(
-                element,
-                *ir_elem,
-                tys,
-                mod_path,
-                imports,
-                impl_type_params,
-                has_module_paths,
-                bindings,
-                depth + 1,
-            ),
+            ) => {
+                ast_array_len_matches(len_expr, *ir_len, impl_const_params, const_bindings)
+                    && ast_target_matches_ir_ty(
+                        element,
+                        *ir_elem,
+                        tys,
+                        mod_path,
+                        imports,
+                        impl_type_params,
+                        impl_const_params,
+                        has_module_paths,
+                        bindings,
+                        const_bindings,
+                        depth + 1,
+                    )
+            }
             _ => false,
         },
         ast::TypeKind::Function { .. }
@@ -904,7 +1118,17 @@ fn collect_impl_type_params(imp: &ast::ImplBlock) -> Vec<&str> {
         .collect()
 }
 
-/// Collects full module-qualified `(file, span_start, span_end, trait, target_ast, method_name)`
+fn collect_impl_const_params(imp: &ast::ImplBlock) -> Vec<&str> {
+    imp.generics
+        .iter()
+        .filter_map(|gp| match gp.kind {
+            ast::GenericParamKind::Const(_) => Some(gp.name.as_str()),
+            ast::GenericParamKind::Type(_) | ast::GenericParamKind::Scope => None,
+        })
+        .collect()
+}
+
+/// Collects full module-qualified `(file, span_start, span_end, trait_ast, target_ast, method_name)`
 /// for every method declared inside an `impl Trait for Target` block in the
 /// original parsed AST.
 fn collect_ast_impl_methods<'a>(sources: &[(&'a str, &'a ast::Module)]) -> Vec<AstImplMethod<'a>> {
@@ -922,6 +1146,7 @@ fn collect_ast_impl_methods<'a>(sources: &[(&'a str, &'a ast::Module)]) -> Vec<A
             {
                 let qualified_trait = resolve_ast_qualified(mod_path, &imports, trait_path);
                 let impl_type_params = collect_impl_type_params(imp);
+                let impl_const_params = collect_impl_const_params(imp);
                 for member in &imp.members {
                     if let ast::ItemKind::Function(f) = &member.kind {
                         let start = u32::try_from(member.span.start).unwrap_or(u32::MAX);
@@ -933,8 +1158,10 @@ fn collect_ast_impl_methods<'a>(sources: &[(&'a str, &'a ast::Module)]) -> Vec<A
                             mod_path,
                             imports: imports.clone(),
                             impl_type_params: impl_type_params.clone(),
+                            impl_const_params: impl_const_params.clone(),
                             qualified_trait: qualified_trait.clone(),
                             trait_path: trait_path.as_slice(),
+                            trait_ast: trait_ref,
                             target_ast: &imp.target,
                             method_name: f.name.as_str(),
                         });
@@ -950,8 +1177,10 @@ struct AstTraitImplBlock<'a> {
     mod_path: &'a str,
     imports: HashMap<&'a str, String>,
     impl_type_params: Vec<&'a str>,
+    impl_const_params: Vec<&'a str>,
     qualified_trait: String,
     trait_path: &'a [String],
+    trait_ast: &'a ast::TypeRef,
     target_ast: &'a ast::TypeRef,
     overridden_methods: Vec<&'a str>,
 }
@@ -973,6 +1202,7 @@ fn collect_ast_impl_blocks<'a>(
             {
                 let qualified_trait = resolve_ast_qualified(mod_path, &imports, trait_path);
                 let impl_type_params = collect_impl_type_params(imp);
+                let impl_const_params = collect_impl_const_params(imp);
                 let overridden_methods = imp
                     .members
                     .iter()
@@ -988,8 +1218,10 @@ fn collect_ast_impl_blocks<'a>(
                     mod_path,
                     imports: imports.clone(),
                     impl_type_params,
+                    impl_const_params,
                     qualified_trait,
                     trait_path: trait_path.as_slice(),
+                    trait_ast: trait_ref,
                     target_ast: &imp.target,
                     overridden_methods,
                 });

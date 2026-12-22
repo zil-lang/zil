@@ -1262,6 +1262,7 @@ fn raw_wire_valid_cert_owned_dyn_double_byval_consume_rejected() {
     let i64_ty = tys.intern(TyKind::Int(IntTy::I64));
     let dyn_id = tys.add_dyn(DynDef {
         name: "Consumer".into(),
+        trait_args: Vec::new(),
         slots: vec![DynSlotSig {
             name: "consume".into(),
             receiver: None,

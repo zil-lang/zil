@@ -335,6 +335,11 @@ pub(crate) fn check_dyn_impls(module: &Module) -> Result<(), CheckError> {
         let def = tys
             .get_dyn(dimpl.dyn_id)
             .ok_or_else(|| fail(FnId(0), "dyn impl references unknown DynId"))?;
+        for &ta in &def.trait_args {
+            if tys.get(ta).is_none() {
+                return Err(fail(FnId(0), "dyn def references unknown trait type arg"));
+            }
+        }
         if tys.get(dimpl.concrete_ty).is_none() {
             return Err(fail(FnId(0), "dyn impl references unknown concrete type"));
         }
