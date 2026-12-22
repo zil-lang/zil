@@ -90,9 +90,452 @@ pub(super) fn check_trait_impl_supertraits(
     }
 }
 
+const MAX_IMPLIED_BOUNDS_PER_PARAM: usize = 64;
+
+fn closure_kind_rank(k: ClosureKind) -> u8 {
+    match k {
+        ClosureKind::FnOnce => 0,
+        ClosureKind::FnMut => 1,
+        ClosureKind::Fn => 2,
+    }
+}
+
+fn is_wildcard_output_for(ty: Ty, param_idx: u32, types: &Types) -> bool {
+    matches!(
+        types.data(types.shallow(ty)),
+        TyData::Assoc {
+            base,
+            trait_ref: None,
+            name,
+        } if name == "Output"
+            && matches!(*types.data(types.shallow(*base)), TyData::Param(i) if i == param_idx)
+    )
+}
+
+fn merge_generic_bound(
+    target: &mut GenericInfo,
+    target_param_idx: u32,
+    src: &GenericInfo,
+    subst_args: &[Ty],
+    types: &mut Types,
+    span: Span,
+    diags: &mut Vec<Diagnostic>,
+) -> bool {
+    let mut changed = false;
+    if src.copy && !target.copy {
+        target.copy = true;
+        changed = true;
+    }
+    if src.send && !target.send {
+        target.send = true;
+        changed = true;
+    }
+    if src.share && !target.share {
+        target.share = true;
+        changed = true;
+    }
+    for tb in &src.traits {
+        let sub_tb = TraitBound {
+            trait_ref: tb.trait_ref,
+            trait_args: tb
+                .trait_args
+                .iter()
+                .map(|t| types.subst(*t, subst_args))
+                .collect(),
+            assoc_bindings: tb
+                .assoc_bindings
+                .iter()
+                .map(|(n, t)| (n.clone(), types.subst(*t, subst_args)))
+                .collect(),
+        };
+        if !target.traits.contains(&sub_tb) {
+            if target.traits.len() >= MAX_IMPLIED_BOUNDS_PER_PARAM {
+                diags.push(diag::error(
+                    diag::GENERIC_BOUND,
+                    span,
+                    format!(
+                        "implied trait bound expansion limit ({MAX_IMPLIED_BOUNDS_PER_PARAM}) exceeded for `{}`",
+                        target.name
+                    ),
+                ));
+                break;
+            }
+            target.traits.push(sub_tb);
+            changed = true;
+        }
+    }
+    if let Some((sk, sp, sr)) = &src.callable {
+        let sub_params: Vec<Ty> = sp.iter().map(|t| types.subst(*t, subst_args)).collect();
+        let sub_res = types.subst(*sr, subst_args);
+        match &target.callable {
+            None => {
+                target.callable = Some((*sk, sub_params, sub_res));
+                changed = true;
+            }
+            Some((ek, ep, er)) => {
+                if *ep == sub_params {
+                    let merged_res = if *er == sub_res {
+                        Some(*er)
+                    } else if is_wildcard_output_for(*er, target_param_idx, types) {
+                        Some(sub_res)
+                    } else if is_wildcard_output_for(sub_res, target_param_idx, types) {
+                        Some(*er)
+                    } else {
+                        None
+                    };
+                    if let Some(res) = merged_res {
+                        let merged_k = if closure_kind_rank(*sk) > closure_kind_rank(*ek) {
+                            *sk
+                        } else {
+                            *ek
+                        };
+                        let next = (merged_k, ep.clone(), res);
+                        if target.callable.as_ref() != Some(&next) {
+                            target.callable = Some(next);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    changed
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_implied_bounds_from_ty(
+    ty: Ty,
+    adts: &[AdtDecl],
+    generics: &mut [GenericInfo],
+    types: &mut Types,
+    span: Span,
+    diags: &mut Vec<Diagnostic>,
+    depth: u32,
+) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    let ty = types.shallow(ty);
+    let mut changed = false;
+    match types.data(ty).clone() {
+        TyData::Adt { adt, args, .. } => {
+            let adt_bounds = &adts[adt.0 as usize].generic_bounds;
+            for (i, &arg) in args.iter().enumerate() {
+                if let TyData::Param(pidx) = *types.data(types.shallow(arg))
+                    && let Some(src_bound) = adt_bounds.get(i)
+                    && let Some(target_bound) = generics.get_mut(pidx as usize)
+                    && merge_generic_bound(target_bound, pidx, src_bound, &args, types, span, diags)
+                {
+                    changed = true;
+                }
+                if collect_implied_bounds_from_ty(
+                    arg,
+                    adts,
+                    generics,
+                    types,
+                    span,
+                    diags,
+                    depth + 1,
+                ) {
+                    changed = true;
+                }
+            }
+        }
+        TyData::Ref { pointee, .. }
+        | TyData::ScopePtr { pointee, .. }
+        | TyData::RawPtr { pointee, .. }
+        | TyData::Array {
+            element: pointee, ..
+        }
+        | TyData::ArrayConst {
+            element: pointee, ..
+        }
+        | TyData::Slice(pointee) => {
+            if collect_implied_bounds_from_ty(
+                pointee,
+                adts,
+                generics,
+                types,
+                span,
+                diags,
+                depth + 1,
+            ) {
+                changed = true;
+            }
+        }
+        TyData::Tuple(ts) | TyData::Union(ts) => {
+            for t in ts {
+                if collect_implied_bounds_from_ty(t, adts, generics, types, span, diags, depth + 1)
+                {
+                    changed = true;
+                }
+            }
+        }
+        TyData::ErrorUnion { ok, err } => {
+            if collect_implied_bounds_from_ty(ok, adts, generics, types, span, diags, depth + 1) {
+                changed = true;
+            }
+            if collect_implied_bounds_from_ty(err, adts, generics, types, span, diags, depth + 1) {
+                changed = true;
+            }
+        }
+        TyData::FnPtr { params, result } | TyData::ImplCallable { params, result, .. } => {
+            for p in params {
+                if collect_implied_bounds_from_ty(p, adts, generics, types, span, diags, depth + 1)
+                {
+                    changed = true;
+                }
+            }
+            if collect_implied_bounds_from_ty(result, adts, generics, types, span, diags, depth + 1)
+            {
+                changed = true;
+            }
+        }
+        TyData::Dyn {
+            trait_args,
+            assoc_bindings,
+            ..
+        }
+        | TyData::BoxDyn {
+            trait_args,
+            assoc_bindings,
+            ..
+        } => {
+            for t in trait_args {
+                if collect_implied_bounds_from_ty(t, adts, generics, types, span, diags, depth + 1)
+                {
+                    changed = true;
+                }
+            }
+            for (_, t) in assoc_bindings {
+                if collect_implied_bounds_from_ty(t, adts, generics, types, span, diags, depth + 1)
+                {
+                    changed = true;
+                }
+            }
+        }
+        TyData::Assoc { base, .. } => {
+            if collect_implied_bounds_from_ty(base, adts, generics, types, span, diags, depth + 1) {
+                changed = true;
+            }
+        }
+        TyData::Unit
+        | TyData::Type
+        | TyData::ConstU32(_)
+        | TyData::Bool
+        | TyData::Never
+        | TyData::Int(_)
+        | TyData::Float(_)
+        | TyData::Opaque(_)
+        | TyData::Closure { .. }
+        | TyData::OpaqueReturn { .. }
+        | TyData::Param(_)
+        | TyData::ConstParam(_)
+        | TyData::SelfParam
+        | TyData::Var(_)
+        | TyData::Error => {}
+    }
+    changed
+}
+
+fn expand_supertraits_in_generics(
+    traits: &[TraitDecl<'_>],
+    generics: &mut [GenericInfo],
+    types: &mut Types,
+) -> bool {
+    let mut changed = false;
+    for (pidx, g) in generics.iter_mut().enumerate() {
+        let self_ty = types.intern(TyData::Param(pidx as u32));
+        let mut cursor = 0;
+        while cursor < g.traits.len() && g.traits.len() < MAX_IMPLIED_BOUNDS_PER_PARAM {
+            let tb = g.traits[cursor].clone();
+            cursor += 1;
+            let Some(tr_decl) = traits.get(tb.trait_ref.0 as usize) else {
+                continue;
+            };
+            for st in &tr_decl.supertraits {
+                let inst = TraitBound {
+                    trait_ref: st.trait_ref,
+                    trait_args: st
+                        .trait_args
+                        .iter()
+                        .map(|t| types.subst_with_self(*t, &tb.trait_args, self_ty))
+                        .collect(),
+                    assoc_bindings: st
+                        .assoc_bindings
+                        .iter()
+                        .map(|(n, t)| {
+                            (
+                                n.clone(),
+                                types.subst_with_self(*t, &tb.trait_args, self_ty),
+                            )
+                        })
+                        .collect(),
+                };
+                if !g.traits.contains(&inst) && g.traits.len() < MAX_IMPLIED_BOUNDS_PER_PARAM {
+                    g.traits.push(inst);
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// Propagates restricted cross-package Implied Bounds (`spec/traits.md §4`) from
+/// nominal ADT headers appearing in function parameters, function return types, and
+/// `impl` target types (plus acyclic supertrait graphs).
+///
+/// Strictly forbids inferring bounds from function bodies or private ADT fields.
+pub(super) fn propagate_implied_bounds(
+    items: &mut Items<'_>,
+    types: &mut Types,
+    diags: &mut Vec<Diagnostic>,
+) {
+    // 1. Expand acyclic supertraits on ADT declaration-level generic bounds.
+    for adt in &mut items.adts {
+        expand_supertraits_in_generics(&items.traits, &mut adt.generic_bounds, types);
+    }
+
+    // 2. Trait impls: inherit from `imp.target` and `imp.trait_args`, then sync into impl methods.
+    for imp_idx in 0..items.trait_impls.len() {
+        let target = items.trait_impls[imp_idx].target;
+        let trait_args = items.trait_impls[imp_idx].trait_args.clone();
+        let span = items.trait_impls[imp_idx].span;
+        let mut gens = items.trait_impls[imp_idx].generics.clone();
+        for _ in 0..16 {
+            let mut changed = collect_implied_bounds_from_ty(
+                target,
+                &items.adts,
+                &mut gens,
+                types,
+                span,
+                diags,
+                0,
+            );
+            for ta in &trait_args {
+                if collect_implied_bounds_from_ty(
+                    *ta,
+                    &items.adts,
+                    &mut gens,
+                    types,
+                    span,
+                    diags,
+                    0,
+                ) {
+                    changed = true;
+                }
+            }
+            if expand_supertraits_in_generics(&items.traits, &mut gens, types) {
+                changed = true;
+            }
+            if !changed {
+                break;
+            }
+        }
+        let imp_len = gens.len();
+        items.trait_impls[imp_idx].generics = gens.clone();
+        let method_refs: Vec<FnRef> = items.trait_impls[imp_idx]
+            .methods
+            .iter()
+            .map(|(_, f)| *f)
+            .collect();
+        for fn_ref in method_refs {
+            let fdecl = &mut items.fns[fn_ref.0 as usize];
+            let n = imp_len.min(fdecl.generics.len());
+            fdecl.generics[..n].clone_from_slice(&gens[..n]);
+        }
+    }
+
+    // 3. Inherent impls: inherit from `imp.target`, then sync into inherent methods.
+    for imp_idx in 0..items.inherent_impls.len() {
+        let target = items.inherent_impls[imp_idx].target;
+        let mut gens = items.inherent_impls[imp_idx].generics.clone();
+        let span = items.inherent_impls[imp_idx]
+            .methods
+            .first()
+            .map(|m| items.fns[m.fn_ref.0 as usize].ast.span)
+            .unwrap_or_default();
+        for _ in 0..16 {
+            let mut changed = collect_implied_bounds_from_ty(
+                target,
+                &items.adts,
+                &mut gens,
+                types,
+                span,
+                diags,
+                0,
+            );
+            if expand_supertraits_in_generics(&items.traits, &mut gens, types) {
+                changed = true;
+            }
+            if !changed {
+                break;
+            }
+        }
+        items.inherent_impls[imp_idx].generics = gens.clone();
+        let methods: Vec<(FnRef, usize)> = items.inherent_impls[imp_idx]
+            .methods
+            .iter()
+            .map(|m| (m.fn_ref, m.impl_generic_count))
+            .collect();
+        for (fn_ref, imp_len) in methods {
+            let fdecl = &mut items.fns[fn_ref.0 as usize];
+            let n = imp_len.min(fdecl.generics.len()).min(gens.len());
+            fdecl.generics[..n].clone_from_slice(&gens[..n]);
+        }
+    }
+
+    // 4. Functions & methods: inherit from parameter types and return type.
+    for fn_idx in 0..items.fns.len() {
+        if items.fns[fn_idx].generics.is_empty() {
+            continue;
+        }
+        let param_tys: Vec<Ty> = items.fns[fn_idx].params.iter().map(|p| p.ty).collect();
+        let result_ty = items.fns[fn_idx].result;
+        let span = items.fns[fn_idx].ast.span;
+        let mut gens = items.fns[fn_idx].generics.clone();
+        for _ in 0..16 {
+            let mut changed = false;
+            for pt in &param_tys {
+                if collect_implied_bounds_from_ty(
+                    *pt,
+                    &items.adts,
+                    &mut gens,
+                    types,
+                    span,
+                    diags,
+                    0,
+                ) {
+                    changed = true;
+                }
+            }
+            if collect_implied_bounds_from_ty(
+                result_ty,
+                &items.adts,
+                &mut gens,
+                types,
+                span,
+                diags,
+                0,
+            ) {
+                changed = true;
+            }
+            if expand_supertraits_in_generics(&items.traits, &mut gens, types) {
+                changed = true;
+            }
+            if !changed {
+                break;
+            }
+        }
+        items.fns[fn_idx].generics = gens;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn resolve_callable_bound(
     b: &ast::TypeRef,
+    bound_param_idx: Option<u32>,
     mid: ModIdx,
     scope: &[String],
     lifetimes: &[String],
@@ -149,22 +592,40 @@ pub(super) fn resolve_callable_bound(
             }),
         );
     }
-    let result = resolve_type_with_lifetimes(
-        ast_result,
-        mid,
-        scope,
-        effective_lifetimes,
-        modules,
-        mod_by_path,
-        adt_kinds,
-        self_ty,
-        None,
-        types,
-    )
-    .unwrap_or_else(|d| {
-        diags.push(d);
-        types.error()
-    });
+    let result = if matches!(ast_result.kind, ast::TypeKind::Wildcard) {
+        if let Some(pidx) = bound_param_idx {
+            let base = types.intern(TyData::Param(pidx));
+            types.intern(TyData::Assoc {
+                base,
+                trait_ref: None,
+                name: "Output".to_string(),
+            })
+        } else {
+            diags.push(diag::error(
+                diag::GENERIC_BOUND,
+                ast_result.span,
+                "wildcard callable return `-> _` is only allowed in generic parameter bounds (`spec/traits.md §3`)",
+            ));
+            types.error()
+        }
+    } else {
+        resolve_type_with_lifetimes(
+            ast_result,
+            mid,
+            scope,
+            effective_lifetimes,
+            modules,
+            mod_by_path,
+            adt_kinds,
+            self_ty,
+            None,
+            types,
+        )
+        .unwrap_or_else(|d| {
+            diags.push(d);
+            types.error()
+        })
+    };
     Some((kind, params, result))
 }
 
@@ -251,6 +712,7 @@ fn collect_anon_bounds_in_type(
                 apply_single_bound_with_self(
                     b,
                     &mut info,
+                    Some(idx),
                     mid,
                     scope,
                     lifetimes,
@@ -398,8 +860,10 @@ fn collect_anon_bounds_in_type(
                 }
             }
         }
-        ast::TypeKind::MetaEval(_) | ast::TypeKind::MetaSplice(_) | ast::TypeKind::MetaBlock(_) => {
-        }
+        ast::TypeKind::Wildcard
+        | ast::TypeKind::MetaEval(_)
+        | ast::TypeKind::MetaSplice(_)
+        | ast::TypeKind::MetaBlock(_) => {}
     }
 }
 
@@ -450,8 +914,10 @@ fn check_no_nested_anon_in_bound(t: &ast::TypeRef, diags: &mut Vec<Diagnostic>) 
                 }
             }
         }
-        ast::TypeKind::MetaEval(_) | ast::TypeKind::MetaSplice(_) | ast::TypeKind::MetaBlock(_) => {
-        }
+        ast::TypeKind::Wildcard
+        | ast::TypeKind::MetaEval(_)
+        | ast::TypeKind::MetaSplice(_)
+        | ast::TypeKind::MetaBlock(_) => {}
     }
 }
 
@@ -554,6 +1020,7 @@ pub(super) fn is_builtin_marker_bound(name: &str) -> bool {
 pub(super) fn apply_single_bound(
     b: &ast::TypeRef,
     info: &mut GenericInfo,
+    bound_param_idx: Option<u32>,
     mid: ModIdx,
     scope: &[String],
     lifetimes: &[String],
@@ -566,6 +1033,7 @@ pub(super) fn apply_single_bound(
     apply_single_bound_with_self(
         b,
         info,
+        bound_param_idx,
         mid,
         scope,
         lifetimes,
@@ -582,6 +1050,7 @@ pub(super) fn apply_single_bound(
 pub(super) fn apply_single_bound_with_self(
     b: &ast::TypeRef,
     info: &mut GenericInfo,
+    bound_param_idx: Option<u32>,
     mid: ModIdx,
     scope: &[String],
     lifetimes: &[String],
@@ -594,6 +1063,7 @@ pub(super) fn apply_single_bound_with_self(
 ) {
     if let Some(c) = resolve_callable_bound(
         b,
+        bound_param_idx,
         mid,
         scope,
         lifetimes,
@@ -604,7 +1074,20 @@ pub(super) fn apply_single_bound_with_self(
         types,
         diags,
     ) {
-        info.callable = Some(c);
+        if let Some(existing) = &info.callable
+            && existing != &c
+        {
+            diags.push(diag::error(
+                diag::GENERIC_BOUND,
+                b.span,
+                format!(
+                    "conflicting multiple callable bounds on `{}` make `Output` ambiguous (`spec/traits.md §3`)",
+                    info.name
+                ),
+            ));
+        } else {
+            info.callable = Some(c);
+        }
         return;
     }
     if let ast::TypeKind::Relaxed(inner) = &b.kind {
@@ -721,6 +1204,7 @@ pub(super) fn type_generics_in_scope(
     for g in generics {
         match &g.kind {
             ast::GenericParamKind::Type(bounds) => {
+                let bound_param_idx = scope.iter().rposition(|n| n == &g.name).map(|i| i as u32);
                 let mut info = GenericInfo {
                     name: g.name.clone(),
                     copy: false,
@@ -735,6 +1219,7 @@ pub(super) fn type_generics_in_scope(
                     apply_single_bound(
                         b,
                         &mut info,
+                        bound_param_idx,
                         mid,
                         &scope,
                         &full_lifetimes,
@@ -819,6 +1304,7 @@ pub(super) fn apply_where_clause(
                         apply_single_bound(
                             b,
                             &mut generics[idx],
+                            Some(idx as u32),
                             mid,
                             scope,
                             lifetimes,

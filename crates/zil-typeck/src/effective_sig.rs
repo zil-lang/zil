@@ -100,6 +100,8 @@ pub struct EffectiveAdtSig {
     /// exclusive borrow (`§7.3, §12 L528–L529`).
     pub private_borrows_of_public: BTreeMap<String, bool>,
     pub drop_contracts: Vec<EffectiveScopePerm>,
+    /// Pre-expanded declaration-level generic parameter bounds (`spec/traits.md §4`).
+    pub generic_bounds: Vec<EffectiveGenericBound>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -235,6 +237,42 @@ impl EffectiveModuleSignature {
         let mut h = FingerprintBuilder::new();
         h.update(b"zil-effective-sig-v1\0");
         hash_str(&mut h, &self.module_path);
+        let hash_generic_bound = |h: &mut FingerprintBuilder, gb: &EffectiveGenericBound| {
+            h.update(&[
+                u8::from(gb.copy),
+                u8::from(gb.maybe_linear),
+                u8::from(gb.send),
+                u8::from(gb.share),
+            ]);
+            match &gb.const_ty {
+                None => h.update(&[0]),
+                Some(ct) => {
+                    h.update(&[1]);
+                    hash_str(h, ct);
+                }
+            }
+            match &gb.callable {
+                None => h.update(&[0]),
+                Some(cb) => {
+                    h.update(&[1]);
+                    let kind_tag = match cb.kind {
+                        EffectiveCallableKind::Once => 0u8,
+                        EffectiveCallableKind::Mut => 1u8,
+                        EffectiveCallableKind::Shared => 2u8,
+                    };
+                    h.update(&[kind_tag]);
+                    h.update(&(cb.params.len() as u64).to_le_bytes());
+                    for cp in &cb.params {
+                        hash_str(h, cp);
+                    }
+                    hash_str(h, &cb.result);
+                }
+            }
+            h.update(&(gb.traits.len() as u64).to_le_bytes());
+            for tr in &gb.traits {
+                hash_str(h, tr);
+            }
+        };
         h.update(&(self.adts.len() as u64).to_le_bytes());
         for adt in self.adts.values() {
             h.update(b"ADT");
@@ -276,6 +314,10 @@ impl EffectiveModuleSignature {
                 h.update(&c.region.to_le_bytes());
                 h.update(&[u8::from(c.write), u8::from(c.place)]);
             }
+            h.update(&(adt.generic_bounds.len() as u64).to_le_bytes());
+            for gb in &adt.generic_bounds {
+                hash_generic_bound(&mut h, gb);
+            }
         }
         h.update(&(self.functions.len() as u64).to_le_bytes());
         for func in self.functions.values() {
@@ -288,42 +330,6 @@ impl EffectiveModuleSignature {
                 hash_str(&mut h, p);
             }
             hash_str(&mut h, &func.result_type);
-            let hash_generic_bound = |h: &mut FingerprintBuilder, gb: &EffectiveGenericBound| {
-                h.update(&[
-                    u8::from(gb.copy),
-                    u8::from(gb.maybe_linear),
-                    u8::from(gb.send),
-                    u8::from(gb.share),
-                ]);
-                match &gb.const_ty {
-                    None => h.update(&[0]),
-                    Some(ct) => {
-                        h.update(&[1]);
-                        hash_str(h, ct);
-                    }
-                }
-                match &gb.callable {
-                    None => h.update(&[0]),
-                    Some(cb) => {
-                        h.update(&[1]);
-                        let kind_tag = match cb.kind {
-                            EffectiveCallableKind::Once => 0u8,
-                            EffectiveCallableKind::Mut => 1u8,
-                            EffectiveCallableKind::Shared => 2u8,
-                        };
-                        h.update(&[kind_tag]);
-                        h.update(&(cb.params.len() as u64).to_le_bytes());
-                        for cp in &cb.params {
-                            hash_str(h, cp);
-                        }
-                        hash_str(h, &cb.result);
-                    }
-                }
-                h.update(&(gb.traits.len() as u64).to_le_bytes());
-                for tr in &gb.traits {
-                    hash_str(h, tr);
-                }
-            };
             h.update(&(func.generic_bounds.len() as u64).to_le_bytes());
             for gb in &func.generic_bounds {
                 hash_generic_bound(&mut h, gb);
@@ -589,6 +595,11 @@ pub fn extract_effective_signature(
         drop_contracts.dedup();
 
         let private_borrows_of_public = ast_private_borrows.remove(&short_name).unwrap_or_default();
+        let generic_bounds: Vec<EffectiveGenericBound> = adt
+            .generic_bounds
+            .iter()
+            .map(|g| extract_generic_bound(g, &collected, &types))
+            .collect();
 
         adts.insert(
             short_name.clone(),
@@ -606,6 +617,7 @@ pub fn extract_effective_signature(
                 public_fields,
                 private_borrows_of_public,
                 drop_contracts,
+                generic_bounds,
             },
         );
     }
@@ -871,6 +883,16 @@ pub fn check_effective_sig_compat(
                     detail: format!("public field `{pf}: {pty}` removed or changed"),
                 });
             }
+        }
+        // Check declaration-level generic bounds (`spec/traits.md §4`):
+        // tightening breaks constructors and weakening breaks downstream implied-bound consumers.
+        if old_adt.generic_bounds != new_adt.generic_bounds {
+            breaks.push(EffectiveSigBreak::SignatureMismatch {
+                item: name.clone(),
+                detail:
+                    "ADT generic parameter bounds changed (affects constructors and implied bounds)"
+                        .to_string(),
+            });
         }
     }
 
@@ -1204,6 +1226,7 @@ fn collect_sibling_borrows_in_type(
         ast::TypeKind::Dyn { .. }
         | ast::TypeKind::ForScope { .. }
         | ast::TypeKind::AnonymousBound(_)
+        | ast::TypeKind::Wildcard
         | ast::TypeKind::MetaEval(_)
         | ast::TypeKind::MetaSplice(_)
         | ast::TypeKind::MetaBlock(_) => {}
@@ -1428,6 +1451,7 @@ fn find_fn_type_with_contract(ty: &ast::TypeRef) -> Option<&ast::Contract> {
         | ast::TypeKind::Relaxed(_)
         | ast::TypeKind::AnonymousBound(_)
         | ast::TypeKind::Callable { .. }
+        | ast::TypeKind::Wildcard
         | ast::TypeKind::MetaEval(_)
         | ast::TypeKind::MetaSplice(_)
         | ast::TypeKind::MetaBlock(_) => None,

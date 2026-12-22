@@ -199,6 +199,7 @@ pub(super) fn collect_adt(
         name: qualify(&modules[mid.0 as usize].path, name),
         kind,
         generics: scope,
+        generic_bounds: generic_info,
         maybe_linear_params,
         region_params: lifetimes.len() as u32,
         variants,
@@ -564,8 +565,10 @@ pub(super) fn collect_ref_sources_in_type<'a>(t: &'a ast::TypeRef, out: &mut Vec
             }
             collect_ref_sources_in_type(result, out);
         }
-        ast::TypeKind::MetaEval(_) | ast::TypeKind::MetaSplice(_) | ast::TypeKind::MetaBlock(_) => {
-        }
+        ast::TypeKind::Wildcard
+        | ast::TypeKind::MetaEval(_)
+        | ast::TypeKind::MetaSplice(_)
+        | ast::TypeKind::MetaBlock(_) => {}
     }
 }
 

@@ -2976,6 +2976,7 @@ impl Types {
     }
 
     /// Returns `true` if `TyData::SelfParam` appears anywhere inside `ty`.
+    #[allow(dead_code)]
     pub fn contains_self_param(&self, ty: Ty) -> bool {
         let ty = self.shallow(ty);
         match self.data(ty) {

@@ -42,6 +42,8 @@ pub fn check_fidelity_with_modules(
     let ast_fields = collect_ast_field_indices(&ast_only);
     let ast_selects = collect_ast_field_selects(&ast_only);
     let ast_impl_methods = collect_ast_impl_methods(&ast_only);
+    let ast_impl_blocks = collect_ast_impl_blocks(&ast_only);
+    let ast_trait_defaults = collect_ast_trait_default_methods(sources);
     let ast_trait_slot_sync = collect_ast_trait_slot_sync(sources);
     let has_module_paths = sources.iter().any(|(p, _)| !p.is_empty());
     let mut seen_fns = HashSet::with_capacity(source_map.functions.len());
@@ -84,15 +86,41 @@ pub fn check_fidelity_with_modules(
             let expected_method = slot_def.name.as_str();
             let decl_start = fn_map.declaration.0;
             let fn_file = fn_map.spans.first().map(|(_, sp)| sp.file);
-            let matched = ast_impl_methods.iter().find(|m| {
+            let matched_span = if let Some(ast_m) = ast_impl_methods.iter().find(|m| {
                 m.start == decl_start
                     && fn_file.is_none_or(|f| f == m.file)
                     && path_matches_qualified(m.trait_path, &dyn_def.name)
                     && m.target_path
                         .is_some_and(|tp| path_matches_qualified(tp, expected_concrete))
                     && m.method_name == expected_method
-            });
-            let Some(ast_m) = matched else {
+            }) {
+                Some((ast_m.file, ast_m.start, ast_m.end))
+            } else {
+                // Default trait method (`spec/traits.md §5`): valid iff an AST `impl Trait for Concrete`
+                // exists without overriding `expected_method` and `decl_start` matches the trait's default body.
+                let has_inheriting_impl = ast_impl_blocks.iter().any(|b| {
+                    path_matches_qualified(b.trait_path, &dyn_def.name)
+                        && b.target_path
+                            .is_some_and(|tp| path_matches_qualified(tp, expected_concrete))
+                        && !b.overridden_methods.contains(&expected_method)
+                });
+                let tail = dyn_def.name.rsplit('.').next().unwrap_or(&dyn_def.name);
+                if has_inheriting_impl {
+                    ast_trait_defaults
+                        .iter()
+                        .find(|d| {
+                            d.start == decl_start
+                                && fn_file.is_none_or(|f| f == d.file)
+                                && d.method_name == expected_method
+                                && (d.qualified_trait == dyn_def.name
+                                    || (!has_module_paths && d.bare_trait == tail))
+                        })
+                        .map(|d| (d.file, d.start, d.end))
+                } else {
+                    None
+                }
+            };
+            let Some((ast_file, ast_start, ast_end)) = matched_span else {
                 return Err(fail(
                     "dyn slot impl function does not originate from matching AST impl Trait for Concrete method",
                 ));
@@ -149,7 +177,7 @@ pub fn check_fidelity_with_modules(
                 if sp.end > sp.start {
                     let s = u32::try_from(sp.start).unwrap_or(u32::MAX);
                     let e = u32::try_from(sp.end).unwrap_or(u32::MAX);
-                    if sp.file != ast_m.file || s < ast_m.start || e > ast_m.end {
+                    if sp.file != ast_file || s < ast_start || e > ast_end {
                         return Err(fail(
                             "dyn slot impl spans lie outside the claimed AST trait impl method",
                         ));
@@ -536,6 +564,7 @@ fn collect_ast_impl_methods<'a>(sources: &[&'a ast::Module]) -> Vec<AstImplMetho
                     | ast::TypeKind::ForScope { .. }
                     | ast::TypeKind::Callable { .. }
                     | ast::TypeKind::AnonymousBound(_)
+                    | ast::TypeKind::Wildcard
                     | ast::TypeKind::MetaEval(_)
                     | ast::TypeKind::MetaSplice(_)
                     | ast::TypeKind::MetaBlock(_) => None,
@@ -550,6 +579,96 @@ fn collect_ast_impl_methods<'a>(sources: &[&'a ast::Module]) -> Vec<AstImplMetho
                             end,
                             trait_path: trait_path.as_slice(),
                             target_path,
+                            method_name: f.name.as_str(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+struct AstTraitImplBlock<'a> {
+    trait_path: &'a [String],
+    target_path: Option<&'a [String]>,
+    overridden_methods: Vec<&'a str>,
+}
+
+fn collect_ast_impl_blocks<'a>(sources: &[&'a ast::Module]) -> Vec<AstTraitImplBlock<'a>> {
+    let mut out = Vec::new();
+    for m in sources {
+        for item in &m.items {
+            if let ast::ItemKind::Impl(imp) = &item.kind
+                && !imp.negative
+                && let Some(trait_ref) = &imp.trait_type
+                && let ast::TypeKind::Named {
+                    path: trait_path, ..
+                } = &trait_ref.kind
+                && !trait_path.is_empty()
+            {
+                let target_path = if let ast::TypeKind::Named { path, .. } = &imp.target.kind
+                    && !path.is_empty()
+                {
+                    Some(path.as_slice())
+                } else {
+                    None
+                };
+                let overridden_methods = imp
+                    .members
+                    .iter()
+                    .filter_map(|member| {
+                        if let ast::ItemKind::Function(f) = &member.kind {
+                            Some(f.name.as_str())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                out.push(AstTraitImplBlock {
+                    trait_path: trait_path.as_slice(),
+                    target_path,
+                    overridden_methods,
+                });
+            }
+        }
+    }
+    out
+}
+
+struct AstTraitDefaultMethod<'a> {
+    file: zil_base::FileId,
+    start: u32,
+    end: u32,
+    qualified_trait: String,
+    bare_trait: &'a str,
+    method_name: &'a str,
+}
+
+fn collect_ast_trait_default_methods<'a>(
+    sources: &[(&str, &'a ast::Module)],
+) -> Vec<AstTraitDefaultMethod<'a>> {
+    let mut out = Vec::new();
+    for &(mod_path, m) in sources {
+        for item in &m.items {
+            if let ast::ItemKind::Trait(tr) = &item.kind {
+                let qual = if mod_path.is_empty() {
+                    tr.name.clone()
+                } else {
+                    format!("{mod_path}.{}", tr.name)
+                };
+                for member in &tr.members {
+                    if let ast::ItemKind::Function(f) = &member.kind
+                        && !matches!(f.body, ast::FunctionBody::Declaration)
+                    {
+                        let start = u32::try_from(member.span.start).unwrap_or(u32::MAX);
+                        let end = u32::try_from(member.span.end).unwrap_or(u32::MAX);
+                        out.push(AstTraitDefaultMethod {
+                            file: member.span.file,
+                            start,
+                            end,
+                            qualified_trait: qual.clone(),
+                            bare_trait: tr.name.as_str(),
                             method_name: f.name.as_str(),
                         });
                     }

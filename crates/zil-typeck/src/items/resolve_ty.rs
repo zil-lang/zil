@@ -987,6 +987,11 @@ pub(super) fn resolve_type_full_ext(
             t.span,
             "callable protocol `Fn^`/`Fn~`/`Fn` must be used as a generic bound or prefixed with `#` or `dyn`",
         )),
+        ast::TypeKind::Wildcard => Err(diag::error(
+            diag::GENERIC_BOUND,
+            t.span,
+            "wildcard type `_` is only allowed as a callable bound return type (`Fn~(A) -> _`)",
+        )),
         ast::TypeKind::AnonymousBound(bounds) => {
             if let Some(&idx) = anon_map.get(&t.span) {
                 return Ok(types.intern(TyData::Param(idx)));
@@ -1013,6 +1018,7 @@ pub(super) fn resolve_type_full_ext(
                 apply_single_bound_with_self(
                     b,
                     &mut info,
+                    None,
                     from,
                     generics,
                     lifetimes,
@@ -1143,6 +1149,7 @@ pub(super) fn type_ast_needs_implicit_scope(
         | ast::TypeKind::Callable { .. }
         | ast::TypeKind::Dyn { .. }
         | ast::TypeKind::ForScope { .. }
+        | ast::TypeKind::Wildcard
         | ast::TypeKind::MetaEval(_)
         | ast::TypeKind::MetaSplice(_)
         | ast::TypeKind::MetaBlock(_) => false,

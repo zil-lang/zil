@@ -16,9 +16,9 @@ OUT_PATH = ROOT / "docs" / "guide" / "stdlib-reference.md"
 
 MODULE_CATEGORIES: list[tuple[str, str, list[str]]] = [
     (
-        "文本与数值",
-        "Text & Numerics",
-        ["utf8", "string", "int", "float", "text_edit"],
+        "基础协议、文本与数值",
+        "Core Protocols, Text & Numerics",
+        ["cmp", "utf8", "string", "int", "float", "text_edit"],
     ),
     (
         "集合、存储与图",
@@ -55,6 +55,7 @@ MODULE_CATEGORIES: list[tuple[str, str, list[str]]] = [
 ]
 
 MODULE_DESCRIPTIONS: dict[str, str] = {
+    "cmp": "标准名义协议 `Eq`、`Ord`、`Ordering` 与 `Hash` 及基础类型实现",
     "utf8": "UTF-8 验证、标量定位与编码工具",
     "string": "UTF-8 拥有字符串（`String`）、查找、分割与替换",
     "int": "十种整数的十进制解析与格式化",

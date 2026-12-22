@@ -766,6 +766,7 @@ pub(super) fn collect_inherent_impl<'a>(
                     for b in &clause.bounds {
                         if let Some(c) = resolve_callable_bound(
                             b,
+                            Some(g_idx as u32),
                             mid,
                             &scope,
                             &impl_lifetimes,
@@ -776,7 +777,20 @@ pub(super) fn collect_inherent_impl<'a>(
                             types,
                             diags,
                         ) {
-                            impl_generics[g_idx].callable = Some(c);
+                            if let Some(existing) = &impl_generics[g_idx].callable
+                                && existing != &c
+                            {
+                                diags.push(diag::error(
+                                    diag::GENERIC_BOUND,
+                                    b.span,
+                                    format!(
+                                        "ambiguous multiple callable bounds on `{}`",
+                                        impl_generics[g_idx].name
+                                    ),
+                                ));
+                            } else {
+                                impl_generics[g_idx].callable = Some(c);
+                            }
                             continue;
                         }
                         if let ast::TypeKind::Named { path, args } = &b.kind {

@@ -465,7 +465,15 @@ impl Parser<'_> {
         let params = self.type_list(Symbol::RParen)?;
         self.expect(Symbol::Arrow)?;
         self.newlines();
-        let result = Box::new(self.ty()?);
+        let result = if self.at_word("_") {
+            let span = self.bump().span;
+            Box::new(TypeRef {
+                kind: TypeKind::Wildcard,
+                span,
+            })
+        } else {
+            Box::new(self.ty()?)
+        };
         Ok((params, result))
     }
 

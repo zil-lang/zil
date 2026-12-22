@@ -1805,6 +1805,7 @@ const EMBEDDED_STD_MODULES: &[(&str, &str)] = &[
         "buffered_io",
         include_str!("../../../lib/std/buffered_io.zil"),
     ),
+    ("cmp", include_str!("../../../lib/std/cmp.zil")),
     (
         "collections",
         include_str!("../../../lib/std/collections.zil"),

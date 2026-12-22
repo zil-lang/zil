@@ -249,6 +249,8 @@ pub struct AdtDecl {
     pub name: String,
     pub kind: AdtKind,
     pub generics: Vec<String>,
+    /// Declared generic parameter bounds (`spec/traits.md §4`), used for restricted Implied Bounds.
+    pub generic_bounds: Vec<GenericInfo>,
     /// Per type-generic-parameter flag recording whether `?Linear` was declared (`zil_scope.md §5.1`).
     pub maybe_linear_params: Vec<bool>,
     pub region_params: u32,
@@ -1200,18 +1202,363 @@ impl<'a> Items<'a> {
         }
     }
 
-    /// Validates that `dyn Trait<trait_args, assoc_bindings>` is object-safe:
-    /// - Trait generic argument arity matches the trait declaration.
-    /// - Every associated type binding names a declared associated type on the trait.
-    /// - Every method has a `self` receiver (`self`, `&self`, or `&mut self`), has no
-    ///   method-level generic type parameters, and does not mention `Self` in any
-    ///   non-receiver parameter or its return type after substituting `assoc_bindings`.
+    /// Read-only check for whether `ty` mentions `Self` (including unbound `Self.Assoc`)
+    /// after substituting `trait_args` and `assoc_bindings`.
+    fn ty_contains_unbound_self(
+        &self,
+        ty: Ty,
+        tr: TraitRef,
+        trait_args: &[Ty],
+        assoc_bindings: &[(String, Ty)],
+        types: &Types,
+        depth: u32,
+    ) -> bool {
+        if depth > 32 {
+            return true;
+        }
+        let ty = types.shallow(ty);
+        match types.data(ty) {
+            TyData::SelfParam => true,
+            TyData::Param(idx) => trait_args.get(*idx as usize).is_some_and(|t| {
+                self.ty_contains_unbound_self(*t, tr, &[], assoc_bindings, types, depth + 1)
+            }),
+            TyData::Assoc {
+                base,
+                trait_ref,
+                name,
+            } => {
+                if matches!(types.data(types.shallow(*base)), TyData::SelfParam)
+                    && (trait_ref.is_none() || *trait_ref == Some(tr))
+                {
+                    if let Some((_, bound)) = assoc_bindings.iter().find(|(n, _)| n == name) {
+                        self.ty_contains_unbound_self(
+                            *bound,
+                            tr,
+                            &[],
+                            assoc_bindings,
+                            types,
+                            depth + 1,
+                        )
+                    } else {
+                        true
+                    }
+                } else {
+                    self.ty_contains_unbound_self(
+                        *base,
+                        tr,
+                        trait_args,
+                        assoc_bindings,
+                        types,
+                        depth + 1,
+                    )
+                }
+            }
+            TyData::Ref { pointee, .. }
+            | TyData::ScopePtr { pointee, .. }
+            | TyData::RawPtr { pointee, .. }
+            | TyData::Array {
+                element: pointee, ..
+            }
+            | TyData::ArrayConst {
+                element: pointee, ..
+            }
+            | TyData::Slice(pointee) => self.ty_contains_unbound_self(
+                *pointee,
+                tr,
+                trait_args,
+                assoc_bindings,
+                types,
+                depth + 1,
+            ),
+            TyData::Tuple(ts) | TyData::Union(ts) => ts.iter().any(|t| {
+                self.ty_contains_unbound_self(*t, tr, trait_args, assoc_bindings, types, depth + 1)
+            }),
+            TyData::ErrorUnion { ok, err } => {
+                self.ty_contains_unbound_self(*ok, tr, trait_args, assoc_bindings, types, depth + 1)
+                    || self.ty_contains_unbound_self(
+                        *err,
+                        tr,
+                        trait_args,
+                        assoc_bindings,
+                        types,
+                        depth + 1,
+                    )
+            }
+            TyData::Adt { args, .. } => args.iter().any(|t| {
+                self.ty_contains_unbound_self(*t, tr, trait_args, assoc_bindings, types, depth + 1)
+            }),
+            TyData::FnPtr { params, result } | TyData::ImplCallable { params, result, .. } => {
+                params.iter().any(|p| {
+                    self.ty_contains_unbound_self(
+                        *p,
+                        tr,
+                        trait_args,
+                        assoc_bindings,
+                        types,
+                        depth + 1,
+                    )
+                }) || self.ty_contains_unbound_self(
+                    *result,
+                    tr,
+                    trait_args,
+                    assoc_bindings,
+                    types,
+                    depth + 1,
+                )
+            }
+            TyData::Dyn {
+                trait_args: ta,
+                assoc_bindings: ab,
+                ..
+            }
+            | TyData::BoxDyn {
+                trait_args: ta,
+                assoc_bindings: ab,
+                ..
+            } => {
+                ta.iter().any(|t| {
+                    self.ty_contains_unbound_self(
+                        *t,
+                        tr,
+                        trait_args,
+                        assoc_bindings,
+                        types,
+                        depth + 1,
+                    )
+                }) || ab.iter().any(|(_, t)| {
+                    self.ty_contains_unbound_self(
+                        *t,
+                        tr,
+                        trait_args,
+                        assoc_bindings,
+                        types,
+                        depth + 1,
+                    )
+                })
+            }
+            TyData::Opaque(kind) => match kind {
+                OpaqueKind::ForeignHandle
+                | OpaqueKind::CVoid
+                | OpaqueKind::SyncCell(_)
+                | OpaqueKind::ScopeArena(_)
+                | OpaqueKind::PoolKey(_)
+                | OpaqueKind::AsyncTaskScope(_)
+                | OpaqueKind::AsyncTaskGroup => false,
+                OpaqueKind::Mutex(t)
+                | OpaqueKind::MutexGuard(t)
+                | OpaqueKind::Pool(t)
+                | OpaqueKind::Vec(t)
+                | OpaqueKind::VecIntoIter(t)
+                | OpaqueKind::Cell(t)
+                | OpaqueKind::AsyncTask { result: t, .. } => self.ty_contains_unbound_self(
+                    *t,
+                    tr,
+                    trait_args,
+                    assoc_bindings,
+                    types,
+                    depth + 1,
+                ),
+                OpaqueKind::AsyncTaskReservation {
+                    type_args,
+                    params,
+                    result,
+                    ..
+                } => {
+                    type_args.iter().any(|t| {
+                        self.ty_contains_unbound_self(
+                            *t,
+                            tr,
+                            trait_args,
+                            assoc_bindings,
+                            types,
+                            depth + 1,
+                        )
+                    }) || params.iter().any(|t| {
+                        self.ty_contains_unbound_self(
+                            *t,
+                            tr,
+                            trait_args,
+                            assoc_bindings,
+                            types,
+                            depth + 1,
+                        )
+                    }) || self.ty_contains_unbound_self(
+                        *result,
+                        tr,
+                        trait_args,
+                        assoc_bindings,
+                        types,
+                        depth + 1,
+                    )
+                }
+                OpaqueKind::ForeignCallback { params, result } => {
+                    params.iter().any(|t| {
+                        self.ty_contains_unbound_self(
+                            *t,
+                            tr,
+                            trait_args,
+                            assoc_bindings,
+                            types,
+                            depth + 1,
+                        )
+                    }) || self.ty_contains_unbound_self(
+                        *result,
+                        tr,
+                        trait_args,
+                        assoc_bindings,
+                        types,
+                        depth + 1,
+                    )
+                }
+            },
+            TyData::Unit
+            | TyData::Type
+            | TyData::ConstU32(_)
+            | TyData::Bool
+            | TyData::Never
+            | TyData::Int(_)
+            | TyData::Float(_)
+            | TyData::Closure { .. }
+            | TyData::OpaqueReturn { .. }
+            | TyData::ConstParam(_)
+            | TyData::Var(_)
+            | TyData::Error => false,
+        }
+    }
+
+    /// Tier-2 method-level `dyn` dispatchability check (`spec/traits.md §5`):
+    /// determines whether trait method `m` can enter the vtable for `dyn Trait<...>`.
+    pub fn check_dyn_method_dispatchable(
+        &self,
+        tr: TraitRef,
+        m: &TraitMethodDecl<'_>,
+        trait_args: &[Ty],
+        assoc_bindings: &[(String, Ty)],
+        types: &Types,
+    ) -> Result<(), String> {
+        let decl_name = &self.trait_decl(tr).name;
+        if !m.generics.is_empty() {
+            return Err(format!(
+                "method `{}` on `dyn {decl_name}` is not dyn-dispatchable: it has generic type parameters (`spec/traits.md §5`)",
+                m.name
+            ));
+        }
+        let Some(&first) = m.params.first() else {
+            return Err(format!(
+                "method `{}` on `dyn {decl_name}` is not dyn-dispatchable: it has no `self` receiver (`spec/traits.md §5`)",
+                m.name
+            ));
+        };
+        let valid_receiver = match *types.data(types.shallow(first)) {
+            TyData::SelfParam => true,
+            TyData::Ref { pointee, .. } => {
+                matches!(*types.data(types.shallow(pointee)), TyData::SelfParam)
+            }
+            TyData::Unit
+            | TyData::Type
+            | TyData::ConstU32(_)
+            | TyData::Bool
+            | TyData::Never
+            | TyData::Int(_)
+            | TyData::Float(_)
+            | TyData::Tuple(_)
+            | TyData::Array { .. }
+            | TyData::ArrayConst { .. }
+            | TyData::Slice(_)
+            | TyData::Adt { .. }
+            | TyData::RawPtr { .. }
+            | TyData::ScopePtr { .. }
+            | TyData::Opaque(_)
+            | TyData::ErrorUnion { .. }
+            | TyData::Union(_)
+            | TyData::FnPtr { .. }
+            | TyData::Closure { .. }
+            | TyData::ImplCallable { .. }
+            | TyData::OpaqueReturn { .. }
+            | TyData::Dyn { .. }
+            | TyData::BoxDyn { .. }
+            | TyData::Param(_)
+            | TyData::ConstParam(_)
+            | TyData::Assoc { .. }
+            | TyData::Var(_)
+            | TyData::Error => false,
+        };
+        if !valid_receiver {
+            return Err(format!(
+                "method `{}` on `dyn {decl_name}` is not dyn-dispatchable: it has no `self` receiver (`spec/traits.md §5`)",
+                m.name
+            ));
+        }
+        for &p in m.params.iter().skip(1) {
+            if self.ty_contains_unbound_self(p, tr, trait_args, assoc_bindings, types, 0) {
+                return Err(format!(
+                    "method `{}` on `dyn {decl_name}` is not dyn-dispatchable: it references `Self` in a parameter type (`spec/traits.md §5`)",
+                    m.name
+                ));
+            }
+        }
+        if self.ty_contains_unbound_self(m.result, tr, trait_args, assoc_bindings, types, 0) {
+            return Err(format!(
+                "method `{}` on `dyn {decl_name}` is not dyn-dispatchable: it references `Self` in its return type (`spec/traits.md §5`)",
+                m.name
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns the ordered indices into `self.trait_decl(tr).methods` of all methods
+    /// eligible to enter the vtable for `dyn Trait<trait_args, assoc_bindings>` (`spec/traits.md §5`).
+    pub fn dyn_dispatchable_methods(
+        &self,
+        tr: TraitRef,
+        trait_args: &[Ty],
+        assoc_bindings: &[(String, Ty)],
+        types: &Types,
+    ) -> Vec<usize> {
+        self.trait_decl(tr)
+            .methods
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, m)| {
+                self.check_dyn_method_dispatchable(tr, m, trait_args, assoc_bindings, types)
+                    .ok()
+                    .map(|()| idx)
+            })
+            .collect()
+    }
+
+    fn trait_has_supertrait_cycle(&self, tr: TraitRef) -> bool {
+        fn dfs(cur: usize, traits: &[TraitDecl<'_>], state: &mut [u8]) -> bool {
+            state[cur] = 1;
+            for st in &traits[cur].supertraits {
+                let next = st.trait_ref.0 as usize;
+                if next >= traits.len() {
+                    continue;
+                }
+                if state[next] == 1 || (state[next] == 0 && dfs(next, traits, state)) {
+                    return true;
+                }
+            }
+            state[cur] = 2;
+            false
+        }
+        let mut state = vec![0u8; self.traits.len()];
+        let idx = tr.0 as usize;
+        idx < self.traits.len() && dfs(idx, &self.traits, &mut state)
+    }
+
+    /// Tier-1 Trait-level `dyn` validity check (`spec/traits.md §5`):
+    /// - Type argument arity matches the trait declaration.
+    /// - Every declared associated type is bound and every binding names a declared associated type.
+    /// - The trait has no cyclic supertrait hierarchy.
+    /// - At least one method satisfies Tier-2 dyn dispatchability (non-dispatchable methods
+    ///   are excluded from the vtable rather than disqualifying the entire trait).
     pub fn check_dyn_object_safe(
         &self,
         tr: TraitRef,
         trait_args: &[Ty],
         assoc_bindings: &[(String, Ty)],
-        types: &mut Types,
+        types: &Types,
     ) -> Result<(), String> {
         let decl = self.trait_decl(tr);
         if trait_args.len() != decl.generics.len() {
@@ -1230,80 +1577,28 @@ impl<'a> Items<'a> {
                 ));
             }
         }
-        let self_param = types.intern(TyData::SelfParam);
-        let decl_name = decl.name.clone();
-        let methods = decl.methods.clone();
-        for m in methods {
-            if !m.generics.is_empty() {
+        for assoc in &decl.assoc_types {
+            if !assoc_bindings.iter().any(|(n, _)| n == assoc) {
                 return Err(format!(
-                    "trait `{decl_name}` is not object-safe: method `{}` has generic type parameters",
-                    m.name
+                    "trait `{}` cannot form a `dyn` type: associated type `{assoc}` must be bound (`spec/traits.md §5`)",
+                    decl.name
                 ));
             }
-            let Some(&first) = m.params.first() else {
-                return Err(format!(
-                    "trait `{decl_name}` is not object-safe: method `{}` has no `self` receiver",
-                    m.name
-                ));
-            };
-            let valid_receiver = match *types.data(types.shallow(first)) {
-                TyData::SelfParam => true,
-                TyData::Ref { pointee, .. } => {
-                    matches!(*types.data(types.shallow(pointee)), TyData::SelfParam)
-                }
-                TyData::Unit
-                | TyData::Type
-                | TyData::ConstU32(_)
-                | TyData::Bool
-                | TyData::Never
-                | TyData::Int(_)
-                | TyData::Float(_)
-                | TyData::Tuple(_)
-                | TyData::Array { .. }
-                | TyData::ArrayConst { .. }
-                | TyData::Slice(_)
-                | TyData::Adt { .. }
-                | TyData::RawPtr { .. }
-                | TyData::ScopePtr { .. }
-                | TyData::Opaque(_)
-                | TyData::ErrorUnion { .. }
-                | TyData::Union(_)
-                | TyData::FnPtr { .. }
-                | TyData::Closure { .. }
-                | TyData::ImplCallable { .. }
-                | TyData::OpaqueReturn { .. }
-                | TyData::Dyn { .. }
-                | TyData::BoxDyn { .. }
-                | TyData::Param(_)
-                | TyData::ConstParam(_)
-                | TyData::Assoc { .. }
-                | TyData::Var(_)
-                | TyData::Error => false,
-            };
-            if !valid_receiver {
-                return Err(format!(
-                    "trait `{decl_name}` is not object-safe: method `{}` has no `self` receiver",
-                    m.name
-                ));
-            }
-            for &p in m.params.iter().skip(1) {
-                let t = types.subst(p, trait_args);
-                let t = types.subst_self_assoc(t, self_param, tr, assoc_bindings);
-                if types.contains_self_param(t) {
-                    return Err(format!(
-                        "trait `{decl_name}` is not object-safe: method `{}` references `Self` in a parameter type",
-                        m.name
-                    ));
-                }
-            }
-            let ret = types.subst(m.result, trait_args);
-            let ret = types.subst_self_assoc(ret, self_param, tr, assoc_bindings);
-            if types.contains_self_param(ret) {
-                return Err(format!(
-                    "trait `{decl_name}` is not object-safe: method `{}` references `Self` in its return type",
-                    m.name
-                ));
-            }
+        }
+        if self.trait_has_supertrait_cycle(tr) {
+            return Err(format!(
+                "trait `{}` cannot form a `dyn` type: cyclic supertrait hierarchy (`spec/traits.md §5`)",
+                decl.name
+            ));
+        }
+        if self
+            .dyn_dispatchable_methods(tr, trait_args, assoc_bindings, types)
+            .is_empty()
+        {
+            return Err(format!(
+                "trait `{}` is not object-safe: it has no dyn-dispatchable methods (`spec/traits.md §5`)",
+                decl.name
+            ));
         }
         Ok(())
     }
@@ -1340,6 +1635,100 @@ impl<'a> Items<'a> {
         self.normalize_ty_depth(ty, env_generics, types, 0)
     }
 
+    fn callable_output_ty(
+        &self,
+        base: Ty,
+        env_generics: &[GenericInfo],
+        types: &mut Types,
+    ) -> Option<Ty> {
+        let base = types.shallow(base);
+        match types.data(base).clone() {
+            TyData::Closure { result, .. }
+            | TyData::FnPtr { result, .. }
+            | TyData::ImplCallable { result, .. } => Some(result),
+            TyData::Ref {
+                mutable, pointee, ..
+            } => {
+                let inner_kind = match types.data(types.shallow(pointee)).clone() {
+                    TyData::Closure { kind, .. } | TyData::ImplCallable { kind, .. } => Some(kind),
+                    TyData::FnPtr { .. } => Some(ClosureKind::Fn),
+                    TyData::Param(idx) => env_generics
+                        .get(idx as usize)
+                        .and_then(|g| g.callable.as_ref())
+                        .map(|(k, _, _)| *k),
+                    TyData::OpaqueReturn { owner, owner_args } => self
+                        .opaque_return_bounds(owner, &owner_args, types)
+                        .and_then(|g| g.callable.map(|(k, _, _)| k)),
+                    TyData::Unit
+                    | TyData::Bool
+                    | TyData::Never
+                    | TyData::Int(_)
+                    | TyData::Float(_)
+                    | TyData::Adt { .. }
+                    | TyData::Tuple(_)
+                    | TyData::Union(_)
+                    | TyData::Array { .. }
+                    | TyData::Slice(_)
+                    | TyData::Ref { .. }
+                    | TyData::ScopePtr { .. }
+                    | TyData::RawPtr { .. }
+                    | TyData::Opaque(_)
+                    | TyData::ErrorUnion { .. }
+                    | TyData::Dyn { .. }
+                    | TyData::BoxDyn { .. }
+                    | TyData::SelfParam
+                    | TyData::Assoc { .. }
+                    | TyData::ArrayConst { .. }
+                    | TyData::ConstParam(_)
+                    | TyData::ConstU32(_)
+                    | TyData::Type
+                    | TyData::Var(_)
+                    | TyData::Error => None,
+                }?;
+                let forwarded_ok = matches!(
+                    (mutable, inner_kind),
+                    (false, ClosureKind::Fn) | (true, ClosureKind::Fn | ClosureKind::FnMut)
+                );
+                if forwarded_ok {
+                    self.callable_output_ty(pointee, env_generics, types)
+                } else {
+                    None
+                }
+            }
+            TyData::Param(idx) => env_generics
+                .get(idx as usize)
+                .and_then(|g| g.callable.as_ref())
+                .map(|(_, _, res)| *res),
+            TyData::OpaqueReturn { owner, owner_args } => self
+                .opaque_return_bounds(owner, &owner_args, types)
+                .and_then(|g| g.callable.map(|(_, _, res)| res)),
+            TyData::Unit
+            | TyData::Bool
+            | TyData::Never
+            | TyData::Int(_)
+            | TyData::Float(_)
+            | TyData::Adt { .. }
+            | TyData::Tuple(_)
+            | TyData::Union(_)
+            | TyData::Array { .. }
+            | TyData::Slice(_)
+            | TyData::ScopePtr { .. }
+            | TyData::RawPtr { .. }
+            | TyData::Opaque(_)
+            | TyData::ErrorUnion { .. }
+            | TyData::Dyn { .. }
+            | TyData::BoxDyn { .. }
+            | TyData::SelfParam
+            | TyData::Assoc { .. }
+            | TyData::ArrayConst { .. }
+            | TyData::ConstParam(_)
+            | TyData::ConstU32(_)
+            | TyData::Type
+            | TyData::Var(_)
+            | TyData::Error => None,
+        }
+    }
+
     fn normalize_ty_depth(
         &self,
         ty: Ty,
@@ -1358,6 +1747,13 @@ impl<'a> Items<'a> {
                 name,
             } => {
                 let base = self.normalize_ty_depth(base, env_generics, types, depth + 1);
+                if trait_ref.is_none()
+                    && name == "Output"
+                    && let Some(out_ty) = self.callable_output_ty(base, env_generics, types)
+                    && out_ty != ty
+                {
+                    return self.normalize_ty_depth(out_ty, env_generics, types, depth + 1);
+                }
                 // 1. Check generic parameter or opaque return associated type equality bindings in scope.
                 let assoc_source_bounds: Option<Vec<TraitBound>> = match types
                     .data(types.shallow(base))
@@ -1871,6 +2267,16 @@ pub fn collect_program<'a>(
         name: "Option".to_string(),
         kind: AdtKind::Enum,
         generics: vec!["T".to_string()],
+        generic_bounds: vec![GenericInfo {
+            name: "T".to_string(),
+            copy: false,
+            maybe_linear: true,
+            send: false,
+            share: false,
+            traits: Vec::new(),
+            callable: None,
+            const_ty: None,
+        }],
         maybe_linear_params: vec![true],
         region_params: 0,
         variants: vec![
@@ -1906,6 +2312,7 @@ pub fn collect_program<'a>(
         name: "DynCreateError".to_string(),
         kind: AdtKind::Enum,
         generics: Vec::new(),
+        generic_bounds: Vec::new(),
         maybe_linear_params: Vec::new(),
         region_params: 0,
         variants: vec![VariantDecl {
@@ -1929,6 +2336,7 @@ pub fn collect_program<'a>(
         name: "MutexCreateError".to_string(),
         kind: AdtKind::Enum,
         generics: Vec::new(),
+        generic_bounds: Vec::new(),
         maybe_linear_params: Vec::new(),
         region_params: 0,
         variants: vec![VariantDecl {
@@ -1952,6 +2360,7 @@ pub fn collect_program<'a>(
         name: "MemoryOrder".to_string(),
         kind: AdtKind::Enum,
         generics: Vec::new(),
+        generic_bounds: Vec::new(),
         maybe_linear_params: Vec::new(),
         region_params: 0,
         variants: vec![
@@ -1997,6 +2406,16 @@ pub fn collect_program<'a>(
         name: "AllocError".to_string(),
         kind: AdtKind::Record,
         generics: vec!["T".to_string()],
+        generic_bounds: vec![GenericInfo {
+            name: "T".to_string(),
+            copy: false,
+            maybe_linear: true,
+            send: false,
+            share: false,
+            traits: Vec::new(),
+            callable: None,
+            const_ty: None,
+        }],
         maybe_linear_params: vec![true],
         region_params: 0,
         variants: vec![VariantDecl {
@@ -2424,6 +2843,7 @@ pub fn collect_program<'a>(
     for (mid, imp, span) in impl_asts {
         collect_impl(mid, imp, span, &mut items, types, diags);
     }
+    propagate_implied_bounds(&mut items, types, diags);
     check_trait_impl_supertraits(&items, types, diags);
     compute_fn_placing_scopes(&mut items, types);
     compute_fn_task_scopes(&mut items, types);

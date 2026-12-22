@@ -879,6 +879,7 @@ impl Printer {
                 self.push(surface(NodeForm::AnonymousBound));
                 self.bounds(bounds);
             }
+            TypeKind::Wildcard => self.push("_"),
             TypeKind::MetaEval(e) => {
                 self.push("#(");
                 self.expr(e);
@@ -2003,6 +2004,7 @@ fn strip_ty(t: &mut TypeRef, z: Span) {
             }
             strip_ty(result, z);
         }
+        TypeKind::Wildcard => {}
         TypeKind::Array { element, length } => {
             strip_ty(element, z);
             if let Some(l) = length {

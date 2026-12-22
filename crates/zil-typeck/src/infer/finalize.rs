@@ -23,6 +23,7 @@ impl Finalizer<'_, '_> {
         match self.data(ty) {
             TyData::Adt { adt, args, .. } => {
                 let maybe_linear = self.items.adt(adt).maybe_linear_params.clone();
+                let adt_bounds = self.items.adt(adt).generic_bounds.clone();
                 let adt_name = self.items.adt(adt).name.clone();
                 let generic_names = self.items.adt(adt).generics.clone();
                 for (i, &arg) in args.iter().enumerate() {
@@ -39,6 +40,104 @@ impl Finalizer<'_, '_> {
                                 "linear type argument for `{adt_name}<{pname}>` requires `{pname}: ?Linear`"
                             ),
                         ));
+                    }
+                    if let Some(gb) = adt_bounds.get(i)
+                        && !matches!(self.data(arg), TyData::Error | TyData::Var(_))
+                    {
+                        let has_extra = gb.copy || gb.send || gb.share || !gb.traits.is_empty();
+                        if has_extra {
+                            let before = self.diags.len();
+                            if gb.copy
+                                && !self.is_copy(arg)
+                                && self.reported_linear_generic.insert(span)
+                            {
+                                self.diags.push(diag::error(
+                                    diag::GENERIC_BOUND,
+                                    span,
+                                    format!(
+                                        "type argument for `{adt_name}<{}>` must be Copy",
+                                        gb.name
+                                    ),
+                                ));
+                            }
+                            if gb.send
+                                && !self.items.is_send(arg, self.generics, self.types)
+                                && self.reported_linear_generic.insert(span)
+                            {
+                                self.diags.push(diag::error(
+                                    diag::GENERIC_BOUND,
+                                    span,
+                                    format!(
+                                        "type argument for `{adt_name}<{}>` must satisfy `Send`",
+                                        gb.name
+                                    ),
+                                ));
+                            }
+                            if gb.share
+                                && !self.items.is_share(arg, self.generics, self.types)
+                                && self.reported_linear_generic.insert(span)
+                            {
+                                self.diags.push(diag::error(
+                                    diag::GENERIC_BOUND,
+                                    span,
+                                    format!(
+                                        "type argument for `{adt_name}<{}>` must satisfy `Share`",
+                                        gb.name
+                                    ),
+                                ));
+                            }
+                            if self.diags.len() == before {
+                                for bound in &gb.traits {
+                                    let inst_bound = crate::items::TraitBound {
+                                        trait_ref: bound.trait_ref,
+                                        trait_args: bound
+                                            .trait_args
+                                            .iter()
+                                            .map(|t| {
+                                                let s = self.types.subst(*t, &args);
+                                                self.items.normalize_ty_in_env(
+                                                    s,
+                                                    self.generics,
+                                                    self.types,
+                                                )
+                                            })
+                                            .collect(),
+                                        assoc_bindings: bound
+                                            .assoc_bindings
+                                            .iter()
+                                            .map(|(n, t)| {
+                                                let s = self.types.subst(*t, &args);
+                                                (
+                                                    n.clone(),
+                                                    self.items.normalize_ty_in_env(
+                                                        s,
+                                                        self.generics,
+                                                        self.types,
+                                                    ),
+                                                )
+                                            })
+                                            .collect(),
+                                    };
+                                    if !self.items.satisfies_trait_bound(
+                                        arg,
+                                        &inst_bound,
+                                        self.generics,
+                                        self.types,
+                                    ) && self.reported_linear_generic.insert(span)
+                                    {
+                                        let tname = &self.items.trait_decl(bound.trait_ref).name;
+                                        self.diags.push(diag::error(
+                                            diag::GENERIC_BOUND,
+                                            span,
+                                            format!(
+                                                "type argument for `{adt_name}<{}>` does not satisfy `{tname}`",
+                                                gb.name
+                                            ),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
                     }
                     self.check_adt_linear_args(arg, span, depth + 1);
                 }
@@ -82,6 +181,34 @@ impl Finalizer<'_, '_> {
                 | OpaqueKind::Mutex(e)
                 | OpaqueKind::MutexGuard(e),
             ) => self.check_adt_linear_args(e, span, depth + 1),
+            TyData::Dyn {
+                trait_ref,
+                trait_args,
+                assoc_bindings,
+                ..
+            }
+            | TyData::BoxDyn {
+                trait_ref,
+                trait_args,
+                assoc_bindings,
+                ..
+            } => {
+                if let Err(msg) = self.items.check_dyn_object_safe(
+                    trait_ref,
+                    &trait_args,
+                    &assoc_bindings,
+                    self.types,
+                ) && self.reported_linear_generic.insert(span)
+                {
+                    self.diags.push(diag::error(diag::GENERIC_BOUND, span, msg));
+                }
+                for a in trait_args {
+                    self.check_adt_linear_args(a, span, depth + 1);
+                }
+                for (_, a) in assoc_bindings {
+                    self.check_adt_linear_args(a, span, depth + 1);
+                }
+            }
             TyData::Unit
             | TyData::Bool
             | TyData::Never
@@ -92,8 +219,6 @@ impl Finalizer<'_, '_> {
             | TyData::Closure { .. }
             | TyData::ImplCallable { .. }
             | TyData::OpaqueReturn { .. }
-            | TyData::Dyn { .. }
-            | TyData::BoxDyn { .. }
             | TyData::Param(_)
             | TyData::SelfParam
             | TyData::Assoc { .. }
@@ -2253,11 +2378,24 @@ fn dyn_call_is_sync_only(items: &Items<'_>, types: &Types, object_ty: Ty, slot: 
         let data = types.data(cur);
         if let TyData::Ref { pointee, .. } = data {
             cur = types.shallow(*pointee);
-        } else if let TyData::Dyn { trait_ref, .. } | TyData::BoxDyn { trait_ref, .. } = data {
-            return items
-                .trait_decl(*trait_ref)
-                .methods
+        } else if let TyData::Dyn {
+            trait_ref,
+            trait_args,
+            assoc_bindings,
+            ..
+        }
+        | TyData::BoxDyn {
+            trait_ref,
+            trait_args,
+            assoc_bindings,
+            ..
+        } = data
+        {
+            let dispatchable =
+                items.dyn_dispatchable_methods(*trait_ref, trait_args, assoc_bindings, types);
+            return dispatchable
                 .get(slot as usize)
+                .and_then(|&mi| items.trait_decl(*trait_ref).methods.get(mi))
                 .is_some_and(|m| m.sync_only);
         } else {
             return false;

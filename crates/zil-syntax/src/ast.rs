@@ -271,6 +271,8 @@ pub enum TypeKind {
     },
     /// Prefix anonymous static trait bound (`#Trait`, `#A + B`, `#Fn~(A) -> R`).
     AnonymousBound(Vec<TypeRef>),
+    /// Wildcard return type `_` in callable protocol bounds (`Fn~(A) -> _`, bound to `F.Output`).
+    Wildcard,
     MetaEval(Box<Expr>),
     MetaSplice(Box<Expr>),
     MetaBlock(Block),

@@ -1,3 +1,5 @@
+import std.cmp
+
 // Open-addressed map for Copy keys and values. insert keeps its
 // fixed-capacity contract; reserve and insert_growing prepare a complete rehash.
 // Equal keys must have equal hashes. Equality and hash stay stable for stored keys.
@@ -8,7 +10,7 @@ pub enum Error { Capacity, Allocation, Internal }
 pub struct Pair<K: Copy, V: Copy> { pub key: K; pub value: V }
 struct Slot { found: bool; bucket: i64; entry: i64 }
 
-fn locate<K: Copy, V: Copy, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(map: PodHashMap<K, V>^, key: K, equals: E^, hash: H^) -> Slot {
+fn locate<K, V, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(map: PodHashMap<K, V>^, key: K, equals: E^, hash: H^) -> Slot {
     let count = map.buckets.len()
     var at = hash(key) % count
     if at < 0 { at += count }
@@ -34,12 +36,12 @@ fn locate<K: Copy, V: Copy, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(map: PodHash
     return Slot { found: false, bucket: -1, entry: -1 }
 }
 
-fn bucket_at<K: Copy, V: Copy>(map: PodHashMap<K, V>^, index: i64) -> i64 { return map.buckets.at(index).* }
-fn set_entry<K: Copy, V: Copy>(map: PodHashMap<K, V>~, index: i64, value: Entry<K, V>) { let slot = map.entries.at_mut(index); slot.* = value }
-fn set_bucket<K: Copy, V: Copy>(map: PodHashMap<K, V>~, index: i64, marker: i64) { let slot = map.buckets.at_mut(index); slot.* = marker }
-fn value_at<K: Copy, V: Copy>(map: PodHashMap<K, V>^, index: i64) -> V { let entry = map.entries.at(index).*; return entry.value }
+fn bucket_at<K, V>(map: PodHashMap<K, V>^, index: i64) -> i64 { return map.buckets.at(index).* }
+fn set_entry<K, V>(map: PodHashMap<K, V>~, index: i64, value: Entry<K, V>) { let slot = map.entries.at_mut(index); slot.* = value }
+fn set_bucket<K, V>(map: PodHashMap<K, V>~, index: i64, marker: i64) { let slot = map.buckets.at_mut(index); slot.* = marker }
+fn value_at<K, V>(map: PodHashMap<K, V>^, index: i64) -> V { let entry = map.entries.at(index).*; return entry.value }
 
-pub fn with_capacity<K: Copy, V: Copy>(limit: i64) -> PodHashMap<K, V>!Error {
+pub fn with_capacity<K, V>(limit: i64) -> PodHashMap<K, V>!Error {
     if limit < 0 || limit > 4611686018427387903 { return Error.Capacity }
     var entries: Vec<Entry<K, V>> = Vec.new()
     var buckets: Vec<i64> = Vec.new()
@@ -57,24 +59,24 @@ pub fn with_capacity<K: Copy, V: Copy>(limit: i64) -> PodHashMap<K, V>!Error {
     return PodHashMap::<K, V> { entries: entries, buckets: buckets, limit: limit }
 }
 
-pub fn len<K: Copy, V: Copy>(map: PodHashMap<K, V>^) -> i64 { return map.entries.len() }
-pub fn capacity<K: Copy, V: Copy>(map: PodHashMap<K, V>^) -> i64 { return map.limit }
+pub fn len<K, V>(map: PodHashMap<K, V>^) -> i64 { return map.entries.len() }
+pub fn capacity<K, V>(map: PodHashMap<K, V>^) -> i64 { return map.limit }
 
 // Dense-slot snapshot. Removal may move the last pair into a gap.
-pub fn at<K: Copy, V: Copy>(map: PodHashMap<K, V>^, index: i64) -> Option<Pair<K, V>> {
+pub fn at<K, V>(map: PodHashMap<K, V>^, index: i64) -> Option<Pair<K, V>> {
     if index < 0 || index >= map.entries.len() { return Option::<Pair<K, V>>.None() }
     let entry = map.entries.at(index).*
     return Option::<Pair<K, V>>.Some(Pair::<K, V> { key: entry.key, value: entry.value })
 }
 
-pub fn get<K: Copy, V: Copy, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(map: PodHashMap<K, V>^, key: K, equals: E^, hash: H^) -> Option<V> {
+pub fn get<K, V, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(map: PodHashMap<K, V>^, key: K, equals: E^, hash: H^) -> Option<V> {
     let found = locate(map, key, equals, hash)
     if !found.found { return Option::<V>.None() }
     let entry = map.entries.at(found.entry).*
     return Option::<V>.Some(entry.value)
 }
 
-pub fn insert<K: Copy, V: Copy, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(map: PodHashMap<K, V>~, key: K, value: V, equals: E^, hash: H^) -> Option<V>!Error {
+pub fn insert<K, V, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(map: PodHashMap<K, V>~, key: K, value: V, equals: E^, hash: H^) -> Option<V>!Error {
     let found = locate(map, key, equals, hash)
     if found.found {
         let previous = value_at::<K, V>(map, found.entry)
@@ -91,7 +93,7 @@ pub fn insert<K: Copy, V: Copy, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(map: Pod
     return Option::<V>.None()
 }
 
-pub fn remove<K: Copy, V: Copy, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(map: PodHashMap<K, V>~, key: K, equals: E^, hash: H^) -> Option<V>!Error {
+pub fn remove<K, V, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(map: PodHashMap<K, V>~, key: K, equals: E^, hash: H^) -> Option<V>!Error {
     let found = locate(map, key, equals, hash)
     if !found.found { return Option::<V>.None() }
     let length = map.entries.len()
@@ -119,7 +121,7 @@ pub fn remove<K: Copy, V: Copy, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(map: Pod
 
 // capacity is an absolute entry count. Every allocation and rehash operation
 // finishes in a separate owner before the original fields are replaced.
-pub fn reserve<K: Copy, V: Copy, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(map: PodHashMap<K, V>~, capacity: i64, equals: E^, hash: H^) -> void!Error {
+pub fn reserve<K, V, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(map: PodHashMap<K, V>~, capacity: i64, equals: E^, hash: H^) -> void!Error {
     if capacity < 0 || capacity > 4611686018427387903 { return Error.Capacity }
     if capacity <= map.limit { return () }
     let created = with_capacity::<K, V>(capacity)!
@@ -141,7 +143,7 @@ pub fn reserve<K: Copy, V: Copy, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(map: Po
 
 // Replacing an existing key never grows. A new key grows geometrically, with
 // checked arithmetic; failed preparation keeps the map and caller's Copy value.
-pub fn insert_growing<K: Copy, V: Copy, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(map: PodHashMap<K, V>~, key: K, value: V, equals: E^, hash: H^) -> Option<V>!Error {
+pub fn insert_growing<K, V, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(map: PodHashMap<K, V>~, key: K, value: V, equals: E^, hash: H^) -> Option<V>!Error {
     if map.entries.len() >= map.limit {
         let found = locate(map, key, equals, hash)
         if found.found { return insert(map, key, value, equals, hash) }
@@ -157,8 +159,39 @@ pub fn insert_growing<K: Copy, V: Copy, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(
     return insert(map, key, value, equals, hash)
 }
 
+// Protocol-driven operations using `std.cmp.Eq` and `std.cmp.Hash` (no callback arguments).
+pub fn get_eq<K: cmp.Eq + cmp.Hash, V>(map: PodHashMap<K, V>^, key: K) -> Option<V> {
+    let equals = (a: K, b: K) => a.eq(b^)
+    let hash = (a: K) => a.hash()
+    return get(map, key, equals^, hash^)
+}
+
+pub fn insert_eq<K: cmp.Eq + cmp.Hash, V>(map: PodHashMap<K, V>~, key: K, value: V) -> Option<V>!Error {
+    let equals = (a: K, b: K) => a.eq(b^)
+    let hash = (a: K) => a.hash()
+    return insert(map, key, value, equals^, hash^)
+}
+
+pub fn remove_eq<K: cmp.Eq + cmp.Hash, V>(map: PodHashMap<K, V>~, key: K) -> Option<V>!Error {
+    let equals = (a: K, b: K) => a.eq(b^)
+    let hash = (a: K) => a.hash()
+    return remove(map, key, equals^, hash^)
+}
+
+pub fn reserve_eq<K: cmp.Eq + cmp.Hash, V>(map: PodHashMap<K, V>~, capacity: i64) -> void!Error {
+    let equals = (a: K, b: K) => a.eq(b^)
+    let hash = (a: K) => a.hash()
+    return reserve(map, capacity, equals^, hash^)
+}
+
+pub fn insert_growing_eq<K: cmp.Eq + cmp.Hash, V>(map: PodHashMap<K, V>~, key: K, value: V) -> Option<V>!Error {
+    let equals = (a: K, b: K) => a.eq(b^)
+    let hash = (a: K) => a.hash()
+    return insert_growing(map, key, value, equals^, hash^)
+}
+
 // Keep both allocations for reuse and reset tombstones as well as dense rows.
-pub fn clear<K: Copy, V: Copy>(map: PodHashMap<K, V>~) -> i64 {
+pub fn clear<K, V>(map: PodHashMap<K, V>~) -> i64 {
     let count = map.entries.len()
     map.entries.clear()
     var at: i64 = 0

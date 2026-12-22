@@ -584,6 +584,7 @@ impl<'a> Migrator<'a> {
                 }
                 self.collect_ty(result, edits);
             }
+            TypeKind::Wildcard => {}
             TypeKind::AnonymousBound(bounds) => {
                 let raw = self.slice(ty.span);
                 if raw.starts_with("impl")

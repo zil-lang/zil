@@ -1891,6 +1891,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             let rec_span = rec.span;
             args.push(self.coerce_arg(rec, expected, rec_span));
         }
+        let generics = self.items.func(f).generics.clone();
         for (p, a) in param_iter.zip(arguments) {
             let expected = self.types.subst(*p, &type_args);
             let expected = if scope_addrs.is_empty() {
@@ -1899,11 +1900,60 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 self.types.subst_scope_addrs(expected, &scope_addrs)
             };
             let expected = self.types.erase_regions(expected);
-            let value = self.infer_expected(&a.value, expected);
+            let infer_hint = if matches!(a.value.kind, ast::ExprKind::Closure { .. }) {
+                let bound_idx = if let TyData::Param(idx) = *self.types.data(self.types.shallow(*p))
+                {
+                    Some(idx)
+                } else if let TyData::Ref { pointee, .. } = *self.types.data(self.types.shallow(*p))
+                    && let TyData::Param(idx) = *self.types.data(self.types.shallow(pointee))
+                {
+                    Some(idx)
+                } else {
+                    None
+                };
+                if let Some(g_idx) = bound_idx
+                    && let Some((_, wp, wr)) = generics
+                        .get(g_idx as usize)
+                        .and_then(|g| g.callable.as_ref())
+                {
+                    let exp_params: Vec<Ty> = wp
+                        .iter()
+                        .map(|wt| {
+                            let s = self.types.subst(*wt, &type_args);
+                            let s = self.types.erase_regions(s);
+                            self.normalize(s)
+                        })
+                        .collect();
+                    let is_wildcard_output = matches!(
+                        self.types.data(self.types.shallow(*wr)),
+                        TyData::Assoc {
+                            base,
+                            trait_ref: None,
+                            name,
+                        } if name == "Output"
+                            && matches!(*self.types.data(self.types.shallow(*base)), TyData::Param(i) if i == g_idx)
+                    );
+                    let exp_ret = if is_wildcard_output {
+                        self.types.fresh(VarKind::General)
+                    } else {
+                        let s = self.types.subst(*wr, &type_args);
+                        let s = self.types.erase_regions(s);
+                        self.normalize(s)
+                    };
+                    self.types.intern(TyData::FnPtr {
+                        params: exp_params,
+                        result: exp_ret,
+                    })
+                } else {
+                    expected
+                }
+            } else {
+                expected
+            };
+            let value = self.infer_expected(&a.value, infer_hint);
             let value = self.coerce_arg(value, expected, a.span);
             args.push(value);
         }
-        let generics = self.items.func(f).generics.clone();
         for (g, a) in generics.iter().zip(type_args.iter()) {
             if let Some((want_k, wp, wr)) = &g.callable {
                 let resolved = self.normalize(*a);
