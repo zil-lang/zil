@@ -6,11 +6,11 @@
 
 ## 概览统计
 
-- 跨平台 / Linux POSIX 标准库模块：**28** 个（`lib/std/*.zil`）
+- 跨平台 / Linux POSIX 标准库模块：**29** 个（`lib/std/*.zil`）
 - Windows 平台适配模块：**7** 个（`lib/std/windows/*.zil`）
-- 公开类型（`struct` / `package` / `resource` / `enum`）：**92** 个
-- 公开 Trait：**6** 个
-- 公开函数与方法：**423** 个
+- 公开类型（`struct` / `package` / `resource` / `enum`）：**93** 个
+- 公开 Trait：**9** 个
+- 公开函数与方法：**437** 个
 
 ## 模块索引
 
@@ -18,14 +18,15 @@
 
 | 分类 | 模块 | 类型 | Trait | 函数/方法 | 职责说明 |
 | --- | --- | ---: | ---: | ---: | --- |
-| 文本与数值 | [`std.utf8`](#std-utf8) | 2 | 0 | 5 | UTF-8 验证、标量定位与编码工具 |
-| 文本与数值 | [`std.string`](#std-string) | 6 | 0 | 59 | UTF-8 拥有字符串（`String`）、查找、分割与替换 |
-| 文本与数值 | [`std.int`](#std-int) | 2 | 0 | 20 | 十种整数的十进制解析与格式化 |
-| 文本与数值 | [`std.float`](#std-float) | 2 | 0 | 4 | IEEE 754 `f32`/`f64` 文本解析与格式化 |
-| 文本与数值 | [`std.text_edit`](#std-text_edit) | 2 | 0 | 3 | 纯文本缓冲与编辑操作原语 |
+| 基础协议、文本与数值 | [`std.cmp`](#std-cmp) | 1 | 3 | 3 | 标准名义协议 `Eq`、`Ord`、`Ordering` 与 `Hash` 及基础类型实现 |
+| 基础协议、文本与数值 | [`std.utf8`](#std-utf8) | 2 | 0 | 5 | UTF-8 验证、标量定位与编码工具 |
+| 基础协议、文本与数值 | [`std.string`](#std-string) | 6 | 0 | 59 | UTF-8 拥有字符串（`String`）、查找、分割与替换 |
+| 基础协议、文本与数值 | [`std.int`](#std-int) | 2 | 0 | 20 | 十种整数的十进制解析与格式化 |
+| 基础协议、文本与数值 | [`std.float`](#std-float) | 2 | 0 | 4 | IEEE 754 `f32`/`f64` 文本解析与格式化 |
+| 基础协议、文本与数值 | [`std.text_edit`](#std-text_edit) | 2 | 0 | 3 | 纯文本缓冲与编辑操作原语 |
 | 集合、存储与图 | [`std.collections`](#std-collections) | 5 | 0 | 12 | 通用集合与排序辅助函数 |
-| 集合、存储与图 | [`std.pod_hash_map`](#std-pod_hash_map) | 3 | 0 | 10 | 可增长 POD 键值哈希表 |
-| 集合、存储与图 | [`std.pod_hash_set`](#std-pod_hash_set) | 1 | 0 | 10 | 可增长 POD 哈希集合 |
+| 集合、存储与图 | [`std.pod_hash_map`](#std-pod_hash_map) | 3 | 0 | 15 | 可增长 POD 键值哈希表 |
+| 集合、存储与图 | [`std.pod_hash_set`](#std-pod_hash_set) | 1 | 0 | 15 | 可增长 POD 哈希集合 |
 | 集合、存储与图 | [`std.i64_hash_map`](#std-i64_hash_map) | 3 | 0 | 6 | `i64` 键专用哈希表 |
 | 集合、存储与图 | [`std.i64_hash_set`](#std-i64_hash_set) | 1 | 0 | 6 | `i64` 键专用哈希集合 |
 | 集合、存储与图 | [`std.string_map`](#std-string_map) | 4 | 0 | 9 | 字符串键哈希映射 |
@@ -34,7 +35,7 @@
 | 集合、存储与图 | [`std.owning_hash_map`](#std-owning_hash_map) | 2 | 1 | 11 | 拥有型键值哈希表（支持 OOM 返还所有权） |
 | 集合、存储与图 | [`std.owning_hash_set`](#std-owning_hash_set) | 1 | 0 | 10 | 拥有型哈希集合 |
 | 集合、存储与图 | [`std.graph`](#std-graph) | 7 | 0 | 19 | 运行时尺寸拥有资源图（逻辑删除、回收与 ticket 复用） |
-| 迭代与算法 | [`std.iter`](#std-iter) | 6 | 3 | 20 | Copy 迭代、`LendingIterator` 与拥有型 `Iterator`/`Map`/`Filter`/`Drain` |
+| 迭代与算法 | [`std.iter`](#std-iter) | 6 | 3 | 21 | Copy 迭代、`LendingIterator` 与拥有型 `Iterator`/`Map`/`Filter`/`Drain` |
 | I/O、文件系统、网络与环境 | [`std.io`](#std-io) | 3 | 0 | 17 | 基础文件句柄与标准 I/O 错误类型 |
 | I/O、文件系统、网络与环境 | [`std.buffered_io`](#std-buffered_io) | 4 | 1 | 17 | 固定容量缓冲读写器（`BufReader` / `BufWriter`） |
 | I/O、文件系统、网络与环境 | [`std.fs`](#std-fs) | 2 | 0 | 13 | 文件读写、目录遍历、元数据与重命名 |
@@ -59,7 +60,67 @@
 | [`std.windows.path`](#std-windows-path) | 0 | 0 | 5 | Windows 路径分隔符与前缀处理 |
 | [`std.windows.time`](#std-windows-time) | 0 | 0 | 2 | Windows 高精度时钟适配 |
 
-## 文本与数值（Text & Numerics）
+## 基础协议、文本与数值（Core Protocols, Text & Numerics）
+
+<a id="std-cmp"></a>
+### `std.cmp`
+
+标准名义协议 `Eq`、`Ord`、`Ordering` 与 `Hash` 及基础类型实现。源码：[`lib/std/cmp.zil`](../../lib/std/cmp.zil)。
+
+**公开类型（Types / Resources / Packages / Enums）**
+
+- [`L2`](../../lib/std/cmp.zil#L2) `pub enum Ordering { Less, Equal, Greater }`
+
+**公开 Trait**
+
+- [`L25`](../../lib/std/cmp.zil#L25) `pub trait Eq`
+  - `fn eq(self: Self^, other: Self^) -> bool`
+- [`L29`](../../lib/std/cmp.zil#L29) `pub trait Ord: Eq`
+  - `fn cmp(self: Self^, other: Self^) -> Ordering`
+- [`L33`](../../lib/std/cmp.zil#L33) `pub trait Hash`
+  - `fn hash(self: Self^) -> i64`
+
+**公开函数**
+
+- [`L4`](../../lib/std/cmp.zil#L4) `pub fn is_less(order: Ordering) -> bool`
+- [`L11`](../../lib/std/cmp.zil#L11) `pub fn is_equal(order: Ordering) -> bool`
+- [`L18`](../../lib/std/cmp.zil#L18) `pub fn is_greater(order: Ordering) -> bool`
+
+**Trait 实现**
+
+- [`L44`](../../lib/std/cmp.zil#L44) `impl Eq for bool`
+- [`L47`](../../lib/std/cmp.zil#L47) `impl Ord for bool`
+- [`L54`](../../lib/std/cmp.zil#L54) `impl Hash for bool`
+- [`L61`](../../lib/std/cmp.zil#L61) `impl Eq for i8`
+- [`L64`](../../lib/std/cmp.zil#L64) `impl Ord for i8`
+- [`L71`](../../lib/std/cmp.zil#L71) `impl Hash for i8`
+- [`L75`](../../lib/std/cmp.zil#L75) `impl Eq for i16`
+- [`L78`](../../lib/std/cmp.zil#L78) `impl Ord for i16`
+- [`L85`](../../lib/std/cmp.zil#L85) `impl Hash for i16`
+- [`L89`](../../lib/std/cmp.zil#L89) `impl Eq for i32`
+- [`L92`](../../lib/std/cmp.zil#L92) `impl Ord for i32`
+- [`L99`](../../lib/std/cmp.zil#L99) `impl Hash for i32`
+- [`L103`](../../lib/std/cmp.zil#L103) `impl Eq for i64`
+- [`L106`](../../lib/std/cmp.zil#L106) `impl Ord for i64`
+- [`L113`](../../lib/std/cmp.zil#L113) `impl Hash for i64`
+- [`L117`](../../lib/std/cmp.zil#L117) `impl Eq for isize`
+- [`L120`](../../lib/std/cmp.zil#L120) `impl Ord for isize`
+- [`L127`](../../lib/std/cmp.zil#L127) `impl Hash for isize`
+- [`L131`](../../lib/std/cmp.zil#L131) `impl Eq for u8`
+- [`L134`](../../lib/std/cmp.zil#L134) `impl Ord for u8`
+- [`L141`](../../lib/std/cmp.zil#L141) `impl Hash for u8`
+- [`L145`](../../lib/std/cmp.zil#L145) `impl Eq for u16`
+- [`L148`](../../lib/std/cmp.zil#L148) `impl Ord for u16`
+- [`L155`](../../lib/std/cmp.zil#L155) `impl Hash for u16`
+- [`L159`](../../lib/std/cmp.zil#L159) `impl Eq for u32`
+- [`L162`](../../lib/std/cmp.zil#L162) `impl Ord for u32`
+- [`L169`](../../lib/std/cmp.zil#L169) `impl Hash for u32`
+- [`L173`](../../lib/std/cmp.zil#L173) `impl Eq for u64`
+- [`L176`](../../lib/std/cmp.zil#L176) `impl Ord for u64`
+- [`L183`](../../lib/std/cmp.zil#L183) `impl Hash for u64`
+- [`L187`](../../lib/std/cmp.zil#L187) `impl Eq for usize`
+- [`L190`](../../lib/std/cmp.zil#L190) `impl Ord for usize`
+- [`L197`](../../lib/std/cmp.zil#L197) `impl Hash for usize`
 
 <a id="std-utf8"></a>
 ### `std.utf8`
@@ -269,22 +330,27 @@ IEEE 754 `f32`/`f64` 文本解析与格式化。源码：[`lib/std/float.zil`](.
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L6`](../../lib/std/pod_hash_map.zil#L6) `pub struct PodHashMap<K: Copy, V: Copy> { entries: Vec<Entry<K, V>>; buckets: Vec<i64>; limit: i64 }`
-- [`L7`](../../lib/std/pod_hash_map.zil#L7) `pub enum Error { Capacity, Allocation, Internal }`
-- [`L8`](../../lib/std/pod_hash_map.zil#L8) `pub struct Pair<K: Copy, V: Copy> { pub key: K; pub value: V }`
+- [`L8`](../../lib/std/pod_hash_map.zil#L8) `pub struct PodHashMap<K: Copy, V: Copy> { entries: Vec<Entry<K, V>>; buckets: Vec<i64>; limit: i64 }`
+- [`L9`](../../lib/std/pod_hash_map.zil#L9) `pub enum Error { Capacity, Allocation, Internal }`
+- [`L10`](../../lib/std/pod_hash_map.zil#L10) `pub struct Pair<K: Copy, V: Copy> { pub key: K; pub value: V }`
 
 **公开函数**
 
-- [`L42`](../../lib/std/pod_hash_map.zil#L42) `pub fn with_capacity<K: Copy, V: Copy>(limit: i64) -> PodHashMap<K, V>!Error`
-- [`L60`](../../lib/std/pod_hash_map.zil#L60) `pub fn len<K: Copy, V: Copy>(map: PodHashMap<K, V>^) -> i64`
-- [`L61`](../../lib/std/pod_hash_map.zil#L61) `pub fn capacity<K: Copy, V: Copy>(map: PodHashMap<K, V>^) -> i64`
-- [`L64`](../../lib/std/pod_hash_map.zil#L64) `pub fn at<K: Copy, V: Copy>(map: PodHashMap<K, V>^, index: i64) -> Option<Pair<K, V>>`
-- [`L70`](../../lib/std/pod_hash_map.zil#L70) `pub fn get<K: Copy, V: Copy, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(map: PodHashMap<K, V>^, key: K, equals: E^, hash: H^) -> Option<V>`
-- [`L77`](../../lib/std/pod_hash_map.zil#L77) `pub fn insert<K: Copy, V: Copy, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(map: PodHashMap<K, V>~, key: K, value: V, equals: E^, hash: H^) -> Option<V>!Error`
-- [`L94`](../../lib/std/pod_hash_map.zil#L94) `pub fn remove<K: Copy, V: Copy, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(map: PodHashMap<K, V>~, key: K, equals: E^, hash: H^) -> Option<V>!Error`
-- [`L122`](../../lib/std/pod_hash_map.zil#L122) `pub fn reserve<K: Copy, V: Copy, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(map: PodHashMap<K, V>~, capacity: i64, equals: E^, hash: H^) -> void!Error`
-- [`L144`](../../lib/std/pod_hash_map.zil#L144) `pub fn insert_growing<K: Copy, V: Copy, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(map: PodHashMap<K, V>~, key: K, value: V, equals: E^, hash: H^) -> Option<V>!Error`
-- [`L161`](../../lib/std/pod_hash_map.zil#L161) `pub fn clear<K: Copy, V: Copy>(map: PodHashMap<K, V>~) -> i64`
+- [`L44`](../../lib/std/pod_hash_map.zil#L44) `pub fn with_capacity<K, V>(limit: i64) -> PodHashMap<K, V>!Error`
+- [`L62`](../../lib/std/pod_hash_map.zil#L62) `pub fn len<K, V>(map: PodHashMap<K, V>^) -> i64`
+- [`L63`](../../lib/std/pod_hash_map.zil#L63) `pub fn capacity<K, V>(map: PodHashMap<K, V>^) -> i64`
+- [`L66`](../../lib/std/pod_hash_map.zil#L66) `pub fn at<K, V>(map: PodHashMap<K, V>^, index: i64) -> Option<Pair<K, V>>`
+- [`L72`](../../lib/std/pod_hash_map.zil#L72) `pub fn get<K, V, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(map: PodHashMap<K, V>^, key: K, equals: E^, hash: H^) -> Option<V>`
+- [`L79`](../../lib/std/pod_hash_map.zil#L79) `pub fn insert<K, V, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(map: PodHashMap<K, V>~, key: K, value: V, equals: E^, hash: H^) -> Option<V>!Error`
+- [`L96`](../../lib/std/pod_hash_map.zil#L96) `pub fn remove<K, V, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(map: PodHashMap<K, V>~, key: K, equals: E^, hash: H^) -> Option<V>!Error`
+- [`L124`](../../lib/std/pod_hash_map.zil#L124) `pub fn reserve<K, V, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(map: PodHashMap<K, V>~, capacity: i64, equals: E^, hash: H^) -> void!Error`
+- [`L146`](../../lib/std/pod_hash_map.zil#L146) `pub fn insert_growing<K, V, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(map: PodHashMap<K, V>~, key: K, value: V, equals: E^, hash: H^) -> Option<V>!Error`
+- [`L163`](../../lib/std/pod_hash_map.zil#L163) `pub fn get_eq<K: cmp.Eq + cmp.Hash, V>(map: PodHashMap<K, V>^, key: K) -> Option<V>`
+- [`L169`](../../lib/std/pod_hash_map.zil#L169) `pub fn insert_eq<K: cmp.Eq + cmp.Hash, V>(map: PodHashMap<K, V>~, key: K, value: V) -> Option<V>!Error`
+- [`L175`](../../lib/std/pod_hash_map.zil#L175) `pub fn remove_eq<K: cmp.Eq + cmp.Hash, V>(map: PodHashMap<K, V>~, key: K) -> Option<V>!Error`
+- [`L181`](../../lib/std/pod_hash_map.zil#L181) `pub fn reserve_eq<K: cmp.Eq + cmp.Hash, V>(map: PodHashMap<K, V>~, capacity: i64) -> void!Error`
+- [`L187`](../../lib/std/pod_hash_map.zil#L187) `pub fn insert_growing_eq<K: cmp.Eq + cmp.Hash, V>(map: PodHashMap<K, V>~, key: K, value: V) -> Option<V>!Error`
+- [`L194`](../../lib/std/pod_hash_map.zil#L194) `pub fn clear<K, V>(map: PodHashMap<K, V>~) -> i64`
 
 <a id="std-pod_hash_set"></a>
 ### `std.pod_hash_set`
@@ -293,20 +359,25 @@ IEEE 754 `f32`/`f64` 文本解析与格式化。源码：[`lib/std/float.zil`](.
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L5`](../../lib/std/pod_hash_set.zil#L5) `pub struct PodHashSet<K: Copy> { state: pod_hash_map.PodHashMap<K, bool> }`
+- [`L6`](../../lib/std/pod_hash_set.zil#L6) `pub struct PodHashSet<K: Copy> { state: pod_hash_map.PodHashMap<K, bool> }`
 
 **公开函数**
 
-- [`L7`](../../lib/std/pod_hash_set.zil#L7) `pub fn with_capacity<K: Copy>(capacity: i64) -> PodHashSet<K>!pod_hash_map.Error`
-- [`L12`](../../lib/std/pod_hash_set.zil#L12) `pub fn len<K: Copy>(set: PodHashSet<K>^) -> i64`
-- [`L13`](../../lib/std/pod_hash_set.zil#L13) `pub fn capacity<K: Copy>(set: PodHashSet<K>^) -> i64`
-- [`L15`](../../lib/std/pod_hash_set.zil#L15) `pub fn key_at<K: Copy>(set: PodHashSet<K>^, index: i64) -> Option<K>`
-- [`L22`](../../lib/std/pod_hash_set.zil#L22) `pub fn contains<K: Copy, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(set: PodHashSet<K>^, key: K, equals: E^, hash: H^) -> bool`
-- [`L29`](../../lib/std/pod_hash_set.zil#L29) `pub fn insert<K: Copy, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(set: PodHashSet<K>~, key: K, equals: E^, hash: H^) -> bool!pod_hash_map.Error`
-- [`L37`](../../lib/std/pod_hash_set.zil#L37) `pub fn insert_growing<K: Copy, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(set: PodHashSet<K>~, key: K, equals: E^, hash: H^) -> bool!pod_hash_map.Error`
-- [`L45`](../../lib/std/pod_hash_set.zil#L45) `pub fn reserve<K: Copy, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(set: PodHashSet<K>~, capacity: i64, equals: E^, hash: H^) -> void!pod_hash_map.Error`
-- [`L49`](../../lib/std/pod_hash_set.zil#L49) `pub fn remove<K: Copy, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(set: PodHashSet<K>~, key: K, equals: E^, hash: H^) -> bool!pod_hash_map.Error`
-- [`L57`](../../lib/std/pod_hash_set.zil#L57) `pub fn clear<K: Copy>(set: PodHashSet<K>~) -> i64`
+- [`L8`](../../lib/std/pod_hash_set.zil#L8) `pub fn with_capacity<K>(capacity: i64) -> PodHashSet<K>!pod_hash_map.Error`
+- [`L13`](../../lib/std/pod_hash_set.zil#L13) `pub fn len<K>(set: PodHashSet<K>^) -> i64`
+- [`L14`](../../lib/std/pod_hash_set.zil#L14) `pub fn capacity<K>(set: PodHashSet<K>^) -> i64`
+- [`L16`](../../lib/std/pod_hash_set.zil#L16) `pub fn key_at<K>(set: PodHashSet<K>^, index: i64) -> Option<K>`
+- [`L23`](../../lib/std/pod_hash_set.zil#L23) `pub fn contains<K, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(set: PodHashSet<K>^, key: K, equals: E^, hash: H^) -> bool`
+- [`L30`](../../lib/std/pod_hash_set.zil#L30) `pub fn insert<K, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(set: PodHashSet<K>~, key: K, equals: E^, hash: H^) -> bool!pod_hash_map.Error`
+- [`L38`](../../lib/std/pod_hash_set.zil#L38) `pub fn insert_growing<K, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(set: PodHashSet<K>~, key: K, equals: E^, hash: H^) -> bool!pod_hash_map.Error`
+- [`L46`](../../lib/std/pod_hash_set.zil#L46) `pub fn reserve<K, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(set: PodHashSet<K>~, capacity: i64, equals: E^, hash: H^) -> void!pod_hash_map.Error`
+- [`L50`](../../lib/std/pod_hash_set.zil#L50) `pub fn remove<K, E: Fn^(K, K) -> bool, H: Fn^(K) -> i64>(set: PodHashSet<K>~, key: K, equals: E^, hash: H^) -> bool!pod_hash_map.Error`
+- [`L59`](../../lib/std/pod_hash_set.zil#L59) `pub fn contains_eq<K: cmp.Eq + cmp.Hash>(set: PodHashSet<K>^, key: K) -> bool`
+- [`L66`](../../lib/std/pod_hash_set.zil#L66) `pub fn insert_eq<K: cmp.Eq + cmp.Hash>(set: PodHashSet<K>~, key: K) -> bool!pod_hash_map.Error`
+- [`L74`](../../lib/std/pod_hash_set.zil#L74) `pub fn insert_growing_eq<K: cmp.Eq + cmp.Hash>(set: PodHashSet<K>~, key: K) -> bool!pod_hash_map.Error`
+- [`L82`](../../lib/std/pod_hash_set.zil#L82) `pub fn reserve_eq<K: cmp.Eq + cmp.Hash>(set: PodHashSet<K>~, capacity: i64) -> void!pod_hash_map.Error`
+- [`L86`](../../lib/std/pod_hash_set.zil#L86) `pub fn remove_eq<K: cmp.Eq + cmp.Hash>(set: PodHashSet<K>~, key: K) -> bool!pod_hash_map.Error`
+- [`L94`](../../lib/std/pod_hash_set.zil#L94) `pub fn clear<K>(set: PodHashSet<K>~) -> i64`
 
 <a id="std-i64_hash_map"></a>
 ### `std.i64_hash_map`
@@ -512,56 +583,57 @@ Copy 迭代、`LendingIterator` 与拥有型 `Iterator`/`Map`/`Filter`/`Drain`�
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L109`](../../lib/std/iter.zil#L109) `pub struct SliceIter<@a, T: Copy> { values: [T]^a; index: i64; }`
-- [`L131`](../../lib/std/iter.zil#L131) `pub struct Drain<T> { items: Vec<T> }`
-- [`L148`](../../lib/std/iter.zil#L148) `pub struct IntoIter<T> { inner: VecIntoIter<T> }`
-- [`L169`](../../lib/std/iter.zil#L169) `pub struct Map<I: Iterator, O, F: Fn~(I.Item) -> O> { input: I; callback: F }`
-- [`L194`](../../lib/std/iter.zil#L194) `pub struct Filter<I: Iterator, F: Fn~(I.Item^) -> bool> { input: I; predicate: F }`
-- [`L225`](../../lib/std/iter.zil#L225) `pub struct Collected<T> { items: Vec<T> }`
+- [`L117`](../../lib/std/iter.zil#L117) `pub struct SliceIter<@a, T: Copy> { values: [T]^a; index: i64; }`
+- [`L139`](../../lib/std/iter.zil#L139) `pub struct Drain<T> { items: Vec<T> }`
+- [`L156`](../../lib/std/iter.zil#L156) `pub struct IntoIter<T> { inner: VecIntoIter<T> }`
+- [`L177`](../../lib/std/iter.zil#L177) `pub struct Map<I: Iterator, F: Fn~(I.Item) -> _> { input: I; callback: F }`
+- [`L202`](../../lib/std/iter.zil#L202) `pub struct Filter<I: Iterator, F: Fn~(I.Item^) -> bool> { input: I; predicate: F }`
+- [`L233`](../../lib/std/iter.zil#L233) `pub struct Collected<T> { items: Vec<T> }`
 
 **公开 Trait**
 
-- [`L79`](../../lib/std/iter.zil#L79) `pub trait LendingIterator`
+- [`L87`](../../lib/std/iter.zil#L87) `pub trait LendingIterator`
   - `type Item`
   - `fn next<@a>(self: Self~a) -> Option<Self.Item^a>`
-- [`L95`](../../lib/std/iter.zil#L95) `pub trait Close`
+- [`L103`](../../lib/std/iter.zil#L103) `pub trait Close`
   - `fn close(self: Self)`
-- [`L103`](../../lib/std/iter.zil#L103) `pub trait Iterator`
+- [`L111`](../../lib/std/iter.zil#L111) `pub trait Iterator`
   - `type Item`
   - `fn next(self: Self~) -> Option<Self.Item>`
 
 **公开函数**
 
-- [`L2`](../../lib/std/iter.zil#L2) `pub fn for_each<T: Copy, F: Fn~(T) -> void>(values: [T]^, callback: F~)`
-- [`L7`](../../lib/std/iter.zil#L7) `pub fn fold<T: Copy, F: Fn~(T, T) -> T>(values: [T]^, initial: T, callback: F~) -> T`
-- [`L14`](../../lib/std/iter.zil#L14) `pub fn any<T: Copy, F: Fn~(T) -> bool>(values: [T]^, predicate: F~) -> bool`
-- [`L20`](../../lib/std/iter.zil#L20) `pub fn all<T: Copy, F: Fn~(T) -> bool>(values: [T]^, predicate: F~) -> bool`
-- [`L26`](../../lib/std/iter.zil#L26) `pub fn position<T: Copy, F: Fn~(T) -> bool>(values: [T]^, predicate: F~) -> i64?`
-- [`L32`](../../lib/std/iter.zil#L32) `pub fn find<T: Copy, F: Fn~(T) -> bool>(values: [T]^, predicate: F~) -> T?`
-- [`L40`](../../lib/std/iter.zil#L40) `pub fn sort_unstable_by<T: Copy, F: Fn~(T, T) -> bool>(values: [T]~, less: F~)`
-- [`L85`](../../lib/std/iter.zil#L85) `pub fn next_copy<I: LendingIterator>(cursor: I~) -> Option<I.Item> where I.Item: Copy`
-- [`L114`](../../lib/std/iter.zil#L114) `pub fn slice_iter<@a, T: Copy>(values: [T]^a) -> SliceIter<@a, T>`
-- [`L133`](../../lib/std/iter.zil#L133) `pub fn drain<T>(items: Vec<T>) -> Drain<T>`
-- [`L150`](../../lib/std/iter.zil#L150) `pub fn into_iter<T>(items: Vec<T>) -> IntoIter<T>`
-- [`L154`](../../lib/std/iter.zil#L154) `pub fn into_iter_len<T>(cursor: IntoIter<T>^) -> i64`
-- [`L171`](../../lib/std/iter.zil#L171) `pub fn map<I: Iterator, O, F: Fn~(I.Item) -> O>(input: I, callback: F) -> Map<I, O, F>`
-- [`L196`](../../lib/std/iter.zil#L196) `pub fn filter<I: Iterator, F: Fn~(I.Item^) -> bool>(input: I, predicate: F) -> Filter<I, F>`
-- [`L223`](../../lib/std/iter.zil#L223) `pub fn next<I: Iterator>(cursor: I~) -> Option<I.Item>`
-- [`L229`](../../lib/std/iter.zil#L229) `pub fn collect<I: Iterator>(input: I) -> Collected<I.Item>!void`
-- [`L248`](../../lib/std/iter.zil#L248) `pub fn for_each_owned<I: Iterator, F: Fn~(I.Item) -> void>(cursor: I~, callback: F~)`
-- [`L254`](../../lib/std/iter.zil#L254) `pub fn for_each_lent<I: LendingIterator, F: for<@a> Fn~(I.Item^a) -> void>(cursor: I~, callback: F~)`
-- [`L264`](../../lib/std/iter.zil#L264) `pub fn into_vec<T>(values: Collected<T>) -> Vec<T>`
-- [`L268`](../../lib/std/iter.zil#L268) `pub fn fold_owned<I: Iterator, A, F: Fn~(A, I.Item) -> A>(input: I, initial: A, callback: F~) -> A`
+- [`L4`](../../lib/std/iter.zil#L4) `pub fn for_each<T: Copy, F: Fn~(T) -> void>(values: [T]^, callback: F~)`
+- [`L9`](../../lib/std/iter.zil#L9) `pub fn fold<T: Copy, F: Fn~(T, T) -> T>(values: [T]^, initial: T, callback: F~) -> T`
+- [`L16`](../../lib/std/iter.zil#L16) `pub fn any<T: Copy, F: Fn~(T) -> bool>(values: [T]^, predicate: F~) -> bool`
+- [`L22`](../../lib/std/iter.zil#L22) `pub fn all<T: Copy, F: Fn~(T) -> bool>(values: [T]^, predicate: F~) -> bool`
+- [`L28`](../../lib/std/iter.zil#L28) `pub fn position<T: Copy, F: Fn~(T) -> bool>(values: [T]^, predicate: F~) -> i64?`
+- [`L34`](../../lib/std/iter.zil#L34) `pub fn find<T: Copy, F: Fn~(T) -> bool>(values: [T]^, predicate: F~) -> T?`
+- [`L42`](../../lib/std/iter.zil#L42) `pub fn sort_unstable_by<T: Copy, F: Fn~(T, T) -> bool>(values: [T]~, less: F~)`
+- [`L81`](../../lib/std/iter.zil#L81) `pub fn sort_unstable<T: Copy + cmp.Ord>(values: [T]~)`
+- [`L93`](../../lib/std/iter.zil#L93) `pub fn next_copy<I: LendingIterator>(cursor: I~) -> Option<I.Item> where I.Item: Copy`
+- [`L122`](../../lib/std/iter.zil#L122) `pub fn slice_iter<@a, T>(values: [T]^a) -> SliceIter<@a, T>`
+- [`L141`](../../lib/std/iter.zil#L141) `pub fn drain<T>(items: Vec<T>) -> Drain<T>`
+- [`L158`](../../lib/std/iter.zil#L158) `pub fn into_iter<T>(items: Vec<T>) -> IntoIter<T>`
+- [`L162`](../../lib/std/iter.zil#L162) `pub fn into_iter_len<T>(cursor: IntoIter<T>^) -> i64`
+- [`L179`](../../lib/std/iter.zil#L179) `pub fn map<I, F>(input: I, callback: F) -> Map<I, F>`
+- [`L204`](../../lib/std/iter.zil#L204) `pub fn filter<I, F>(input: I, predicate: F) -> Filter<I, F>`
+- [`L231`](../../lib/std/iter.zil#L231) `pub fn next<I: Iterator>(cursor: I~) -> Option<I.Item>`
+- [`L237`](../../lib/std/iter.zil#L237) `pub fn collect<I: Iterator>(input: I) -> Collected<I.Item>!void`
+- [`L256`](../../lib/std/iter.zil#L256) `pub fn for_each_owned<I: Iterator, F: Fn~(I.Item) -> void>(cursor: I~, callback: F~)`
+- [`L262`](../../lib/std/iter.zil#L262) `pub fn for_each_lent<I: LendingIterator, F: for<@a> Fn~(I.Item^a) -> void>(cursor: I~, callback: F~)`
+- [`L272`](../../lib/std/iter.zil#L272) `pub fn into_vec<T>(values: Collected<T>) -> Vec<T>`
+- [`L276`](../../lib/std/iter.zil#L276) `pub fn fold_owned<I: Iterator, A, F: Fn~(A, I.Item) -> A>(input: I, initial: A, callback: F~) -> A`
 
 **Trait 实现**
 
-- [`L118`](../../lib/std/iter.zil#L118) `impl<@a, T: Copy> Iterator for SliceIter<@a, T>`
-- [`L137`](../../lib/std/iter.zil#L137) `impl<T> Iterator for Drain<T>`
-- [`L158`](../../lib/std/iter.zil#L158) `impl<T> Iterator for IntoIter<T>`
-- [`L175`](../../lib/std/iter.zil#L175) `impl<I: Iterator, O, F: Fn~(I.Item) -> O> Iterator for Map<I, O, F>`
-- [`L188`](../../lib/std/iter.zil#L188) `impl<I: Iterator, O, F: Fn~(I.Item) -> O> Close for Map<I, O, F> where I: Close`
-- [`L200`](../../lib/std/iter.zil#L200) `impl<I: Iterator, F: Fn~(I.Item^) -> bool> Iterator for Filter<I, F>`
-- [`L217`](../../lib/std/iter.zil#L217) `impl<I: Iterator, F: Fn~(I.Item^) -> bool> Close for Filter<I, F> where I: Close`
+- [`L126`](../../lib/std/iter.zil#L126) `impl<@a, T> Iterator for SliceIter<@a, T>`
+- [`L145`](../../lib/std/iter.zil#L145) `impl<T> Iterator for Drain<T>`
+- [`L166`](../../lib/std/iter.zil#L166) `impl<T> Iterator for IntoIter<T>`
+- [`L183`](../../lib/std/iter.zil#L183) `impl<I, F> Iterator for Map<I, F>`
+- [`L196`](../../lib/std/iter.zil#L196) `impl<I, F> Close for Map<I, F> where I: Close`
+- [`L208`](../../lib/std/iter.zil#L208) `impl<I, F> Iterator for Filter<I, F>`
+- [`L225`](../../lib/std/iter.zil#L225) `impl<I, F> Close for Filter<I, F> where I: Close`
 
 ## I/O、文件系统、网络与环境（I/O, Filesystem, Network & System）
 

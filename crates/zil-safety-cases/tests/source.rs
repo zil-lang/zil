@@ -985,6 +985,7 @@ fn owning_hash_collections_replacement_recovery_is_admitted_end_to_end() {
 fn iterator_adapters_owning_pipeline_is_admitted_end_to_end() {
     let lowered = zil_typeck::lower_sources(
         &[
+            ("std.cmp", include_str!("../../../lib/std/cmp.zil")),
             ("std.iter", include_str!("../../../lib/std/iter.zil")),
             (
                 "main",

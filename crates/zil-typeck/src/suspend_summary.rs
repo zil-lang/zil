@@ -160,6 +160,7 @@ pub(crate) fn extract_type_tail(ty: &ast::TypeRef) -> Option<&str> {
         | ast::TypeKind::ForScope { .. }
         | ast::TypeKind::AnonymousBound(_)
         | ast::TypeKind::Callable { .. }
+        | ast::TypeKind::Wildcard
         | ast::TypeKind::MetaEval(_)
         | ast::TypeKind::MetaSplice(_)
         | ast::TypeKind::MetaBlock(_) => None,
@@ -193,6 +194,7 @@ fn extract_type_path(ty: &ast::TypeRef) -> Option<&[String]> {
         | ast::TypeKind::ForScope { .. }
         | ast::TypeKind::AnonymousBound(_)
         | ast::TypeKind::Callable { .. }
+        | ast::TypeKind::Wildcard
         | ast::TypeKind::MetaEval(_)
         | ast::TypeKind::MetaSplice(_)
         | ast::TypeKind::MetaBlock(_) => None,
@@ -216,9 +218,141 @@ struct ProgramIndex<'a> {
     field_types: HashMap<(usize, &'a str, &'a str), TypeOrigin<'a>>,
     /// `(mod_idx, owner_opt, fn_name) -> resolved return type origin`.
     fn_return_types: HashMap<(usize, Option<&'a str>, &'a str), TypeOrigin<'a>>,
+    /// `(mod_idx, adt_name) -> per type-generic-param AST bounds` (`spec/traits.md §4`).
+    adt_generic_bounds: HashMap<(usize, &'a str), Vec<Vec<&'a ast::TypeRef>>>,
 }
 
 impl<'a> ProgramIndex<'a> {
+    fn collect_implied_ast_bounds_from_ty(
+        &self,
+        mod_idx: usize,
+        ty: &'a ast::TypeRef,
+        owner: Option<TypeOrigin<'a>>,
+        generic_trait_bounds: &mut HashMap<&'a str, Vec<TypeOrigin<'a>>>,
+        generic_has_close_bound: &mut HashSet<&'a str>,
+        depth: u32,
+    ) {
+        if depth > 16 {
+            return;
+        }
+        match &ty.kind {
+            ast::TypeKind::Named { path, args } => {
+                if let Some(TypeOrigin::Local {
+                    mod_idx: target_mod,
+                    name: adt_name,
+                }) = self.resolve_path(mod_idx, path, owner)
+                    && let Some(adt_bounds) = self.adt_generic_bounds.get(&(target_mod, adt_name))
+                {
+                    let mut type_arg_idx = 0usize;
+                    for a in args {
+                        if let ast::GenericArg::Type(arg_ty) = a {
+                            if let ast::TypeKind::Named {
+                                path: apath,
+                                args: aargs,
+                            } = &arg_ty.kind
+                                && aargs.is_empty()
+                                && let [pname] = apath.as_slice()
+                                && let Some(param_bounds) = adt_bounds.get(type_arg_idx)
+                            {
+                                for b in param_bounds {
+                                    if self.is_std_iter_close_trait(target_mod, b) {
+                                        generic_has_close_bound.insert(pname.as_str());
+                                    }
+                                    if let Some(borig) = self.resolve_type_ref(target_mod, b, None)
+                                    {
+                                        let entry =
+                                            generic_trait_bounds.entry(pname.as_str()).or_default();
+                                        if !entry.contains(&borig) {
+                                            entry.push(borig);
+                                        }
+                                    }
+                                }
+                            }
+                            self.collect_implied_ast_bounds_from_ty(
+                                mod_idx,
+                                arg_ty,
+                                owner,
+                                generic_trait_bounds,
+                                generic_has_close_bound,
+                                depth + 1,
+                            );
+                            type_arg_idx += 1;
+                        }
+                    }
+                } else {
+                    for a in args {
+                        if let ast::GenericArg::Type(arg_ty) = a {
+                            self.collect_implied_ast_bounds_from_ty(
+                                mod_idx,
+                                arg_ty,
+                                owner,
+                                generic_trait_bounds,
+                                generic_has_close_bound,
+                                depth + 1,
+                            );
+                        }
+                    }
+                }
+            }
+            ast::TypeKind::Ref { ty: inner, .. }
+            | ast::TypeKind::ScopePtr { ty: inner, .. }
+            | ast::TypeKind::RawPtr { ty: inner, .. }
+            | ast::TypeKind::Group(inner)
+            | ast::TypeKind::Optional { ty: inner }
+            | ast::TypeKind::Relaxed(inner)
+            | ast::TypeKind::ForScope { ty: inner, .. }
+            | ast::TypeKind::Array { element: inner, .. } => {
+                self.collect_implied_ast_bounds_from_ty(
+                    mod_idx,
+                    inner,
+                    owner,
+                    generic_trait_bounds,
+                    generic_has_close_bound,
+                    depth + 1,
+                );
+            }
+            ast::TypeKind::ErrorUnion { ok, err } => {
+                self.collect_implied_ast_bounds_from_ty(
+                    mod_idx,
+                    ok,
+                    owner,
+                    generic_trait_bounds,
+                    generic_has_close_bound,
+                    depth + 1,
+                );
+                self.collect_implied_ast_bounds_from_ty(
+                    mod_idx,
+                    err,
+                    owner,
+                    generic_trait_bounds,
+                    generic_has_close_bound,
+                    depth + 1,
+                );
+            }
+            ast::TypeKind::Tuple(ts) | ast::TypeKind::Union(ts) => {
+                for t in ts {
+                    self.collect_implied_ast_bounds_from_ty(
+                        mod_idx,
+                        t,
+                        owner,
+                        generic_trait_bounds,
+                        generic_has_close_bound,
+                        depth + 1,
+                    );
+                }
+            }
+            ast::TypeKind::Dyn { .. }
+            | ast::TypeKind::Function { .. }
+            | ast::TypeKind::ForeignFunction { .. }
+            | ast::TypeKind::AnonymousBound(_)
+            | ast::TypeKind::Callable { .. }
+            | ast::TypeKind::Wildcard
+            | ast::TypeKind::MetaEval(_)
+            | ast::TypeKind::MetaSplice(_)
+            | ast::TypeKind::MetaBlock(_) => {}
+        }
+    }
+
     fn is_std_iter_close_trait(&self, mod_idx: usize, trait_type: &ast::TypeRef) -> bool {
         let Some(path) = extract_type_path(trait_type) else {
             return false;
@@ -347,6 +481,7 @@ impl<'a> ProgramIndex<'a> {
             defined_free_fns,
             field_types: HashMap::new(),
             fn_return_types: HashMap::new(),
+            adt_generic_bounds: HashMap::new(),
         };
 
         for (i, m) in modules.iter().enumerate() {
@@ -362,6 +497,18 @@ impl<'a> ProgramIndex<'a> {
                         }
                     }
                     ast::ItemKind::Aggregate(agg) => {
+                        let gb: Vec<Vec<&'a ast::TypeRef>> =
+                            agg.generics
+                                .iter()
+                                .filter_map(|gp| match &gp.kind {
+                                    ast::GenericParamKind::Type(bs) => Some(bs.iter().collect()),
+                                    ast::GenericParamKind::Scope
+                                    | ast::GenericParamKind::Const(_) => None,
+                                })
+                                .collect();
+                        if !gb.is_empty() {
+                            index.adt_generic_bounds.insert((i, agg.name.as_str()), gb);
+                        }
                         let self_orig = TypeOrigin::Local {
                             mod_idx: i,
                             name: agg.name.as_str(),
@@ -383,6 +530,20 @@ impl<'a> ProgramIndex<'a> {
                                     .fn_return_types
                                     .insert((i, Some(agg.name.as_str()), f.name.as_str()), orig);
                             }
+                        }
+                    }
+                    ast::ItemKind::Enum(en) => {
+                        let gb: Vec<Vec<&'a ast::TypeRef>> =
+                            en.generics
+                                .iter()
+                                .filter_map(|gp| match &gp.kind {
+                                    ast::GenericParamKind::Type(bs) => Some(bs.iter().collect()),
+                                    ast::GenericParamKind::Scope
+                                    | ast::GenericParamKind::Const(_) => None,
+                                })
+                                .collect();
+                        if !gb.is_empty() {
+                            index.adt_generic_bounds.insert((i, en.name.as_str()), gb);
                         }
                     }
                     ast::ItemKind::Impl(imp) => {
@@ -418,7 +579,6 @@ impl<'a> ProgramIndex<'a> {
                         }
                     }
                     ast::ItemKind::Import(_)
-                    | ast::ItemKind::Enum(_)
                     | ast::ItemKind::TypeAlias(_)
                     | ast::ItemKind::Const(_)
                     | ast::ItemKind::Extern { .. }
@@ -449,6 +609,7 @@ fn ty_is_ref(ty: &ast::TypeRef) -> bool {
         | ast::TypeKind::ForScope { .. }
         | ast::TypeKind::AnonymousBound(_)
         | ast::TypeKind::Callable { .. }
+        | ast::TypeKind::Wildcard
         | ast::TypeKind::MetaEval(_)
         | ast::TypeKind::MetaSplice(_)
         | ast::TypeKind::MetaBlock(_) => false,
@@ -465,6 +626,7 @@ fn collect_ast_fn_calls<'a>(
     mod_idx: usize,
     f: &'a ast::Function,
     owner: Option<TypeOrigin<'a>>,
+    impl_target: Option<&'a ast::TypeRef>,
     index: &ProgramIndex<'a>,
     reg: &mut ClosureRegistry<'a>,
 ) {
@@ -504,6 +666,37 @@ fn collect_ast_fn_calls<'a>(
                 }
             }
         }
+    }
+    // Implied bounds (`spec/traits.md §4`): nominal ADT headers in params, return, and impl target.
+    if let Some(target_ty) = impl_target {
+        index.collect_implied_ast_bounds_from_ty(
+            mod_idx,
+            target_ty,
+            owner,
+            &mut generic_trait_bounds,
+            &mut generic_has_close_bound,
+            0,
+        );
+    }
+    for p in &f.params {
+        index.collect_implied_ast_bounds_from_ty(
+            mod_idx,
+            &p.ty,
+            owner,
+            &mut generic_trait_bounds,
+            &mut generic_has_close_bound,
+            0,
+        );
+    }
+    if let Some(rt) = &f.return_type {
+        index.collect_implied_ast_bounds_from_ty(
+            mod_idx,
+            rt,
+            owner,
+            &mut generic_trait_bounds,
+            &mut generic_has_close_bound,
+            0,
+        );
     }
     if let Some(o) = owner {
         var_types.insert("self", o);
@@ -2031,12 +2224,19 @@ pub(crate) fn compute_program_suspend_summaries(
     let mod_count = modules.len();
     let index = ProgramIndex::build(modules);
 
-    // `(mod_idx, owner_origin_opt, is_std_iter_close_impl, fn_ast)`
-    let mut fns: Vec<(usize, Option<TypeOrigin<'_>>, bool, &ast::Function)> = Vec::new();
+    // `(mod_idx, owner_origin_opt, impl_target_opt, is_std_iter_close_impl, fn_ast)`
+    type FnWorkItem<'a> = (
+        usize,
+        Option<TypeOrigin<'a>>,
+        Option<&'a ast::TypeRef>,
+        bool,
+        &'a ast::Function,
+    );
+    let mut fns: Vec<FnWorkItem<'_>> = Vec::new();
     for (mi, m) in modules.iter().enumerate() {
         for item in &m.ast.items {
             match &item.kind {
-                ast::ItemKind::Function(f) => fns.push((mi, None, false, f)),
+                ast::ItemKind::Function(f) => fns.push((mi, None, None, false, f)),
                 ast::ItemKind::Aggregate(agg) => {
                     let o = Some(TypeOrigin::Local {
                         mod_idx: mi,
@@ -2044,7 +2244,7 @@ pub(crate) fn compute_program_suspend_summaries(
                     });
                     for mem in &agg.methods {
                         if let ast::ItemKind::Function(f) = &mem.kind {
-                            fns.push((mi, o, false, f));
+                            fns.push((mi, o, None, false, f));
                         }
                     }
                 }
@@ -2057,7 +2257,7 @@ pub(crate) fn compute_program_suspend_summaries(
                             .is_some_and(|tt| index.is_std_iter_close_trait(mi, tt));
                     for mem in &imp.members {
                         if let ast::ItemKind::Function(f) = &mem.kind {
-                            fns.push((mi, o, is_std_iter_close, f));
+                            fns.push((mi, o, Some(&imp.target), is_std_iter_close, f));
                         }
                     }
                 }
@@ -2068,7 +2268,7 @@ pub(crate) fn compute_program_suspend_summaries(
                     });
                     for mem in &tr.members {
                         if let ast::ItemKind::Function(f) = &mem.kind {
-                            fns.push((mi, o, false, f));
+                            fns.push((mi, o, None, false, f));
                         }
                     }
                 }
@@ -2091,7 +2291,7 @@ pub(crate) fn compute_program_suspend_summaries(
     let mut close_impl_by_mod_owner: HashMap<(usize, &str), Vec<usize>> = HashMap::new();
     let mut close_impl_by_mod: HashMap<usize, Vec<usize>> = HashMap::new();
 
-    for (idx, &(mi, owner, is_std_iter_close, f)) in fns.iter().enumerate() {
+    for (idx, &(mi, owner, _, is_std_iter_close, f)) in fns.iter().enumerate() {
         if let Some(TypeOrigin::Local {
             mod_idx: om,
             name: oname,
@@ -2135,7 +2335,7 @@ pub(crate) fn compute_program_suspend_summaries(
             .collect(),
     };
 
-    for (fn_idx, &(mi, owner, _, f)) in fns.iter().enumerate() {
+    for (fn_idx, &(mi, owner, impl_target, _, f)) in fns.iter().enumerate() {
         if matches!(f.body, ast::FunctionBody::Declaration) {
             let with_sync = fn_has_with_sync(f);
             reg.nodes[fn_idx] = NodeCallInfo {
@@ -2147,7 +2347,7 @@ pub(crate) fn compute_program_suspend_summaries(
             };
             continue;
         }
-        collect_ast_fn_calls(fn_idx, mi, f, owner, &index, &mut reg);
+        collect_ast_fn_calls(fn_idx, mi, f, owner, impl_target, &index, &mut reg);
     }
 
     let nodes = reg.nodes;
@@ -2344,7 +2544,7 @@ pub(crate) fn compute_program_suspend_summaries(
     let mut summaries = (0..mod_count)
         .map(|_| ModuleSuspendSummary::default())
         .collect::<Vec<_>>();
-    for (idx, &(mi, _, _, f)) in fns.iter().enumerate() {
+    for (idx, &(mi, _, _, _, f)) in fns.iter().enumerate() {
         let key = (f as *const ast::Function) as usize;
         if may_suspend[idx] {
             summaries[mi].suspending_fns.insert(key);

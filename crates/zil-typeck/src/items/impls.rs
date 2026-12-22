@@ -766,6 +766,7 @@ pub(super) fn collect_inherent_impl<'a>(
                     for b in &clause.bounds {
                         if let Some(c) = resolve_callable_bound(
                             b,
+                            Some(g_idx as u32),
                             mid,
                             &scope,
                             &impl_lifetimes,
@@ -776,7 +777,20 @@ pub(super) fn collect_inherent_impl<'a>(
                             types,
                             diags,
                         ) {
-                            impl_generics[g_idx].callable = Some(c);
+                            if let Some(existing) = &impl_generics[g_idx].callable
+                                && existing != &c
+                            {
+                                diags.push(diag::error(
+                                    diag::GENERIC_BOUND,
+                                    b.span,
+                                    format!(
+                                        "ambiguous multiple callable bounds on `{}`",
+                                        impl_generics[g_idx].name
+                                    ),
+                                ));
+                            } else {
+                                impl_generics[g_idx].callable = Some(c);
+                            }
                             continue;
                         }
                         if let ast::TypeKind::Named { path, args } = &b.kind {
@@ -971,9 +985,11 @@ pub(super) fn collect_inherent_impl<'a>(
                     ));
                     continue;
                 }
-                let (method_generics, method_lifetimes) = type_generics(
+                let (method_generics, method_lifetimes) = type_generics_in_scope(
                     mid,
                     &f.generics,
+                    &scope,
+                    &impl_lifetimes,
                     &items.modules,
                     &items.mod_by_path,
                     &items.adt_kinds,
@@ -1006,6 +1022,20 @@ pub(super) fn collect_inherent_impl<'a>(
                 let explicit_generic_count = combined_generics.len();
                 let mut combined_scope: Vec<String> =
                     combined_generics.iter().map(|g| g.name.clone()).collect();
+                if !f.where_clause.is_empty() {
+                    let _ = apply_where_clause(
+                        &f.where_clause,
+                        &mut combined_generics,
+                        &combined_scope,
+                        &combined_lifetimes,
+                        mid,
+                        &items.modules,
+                        &items.mod_by_path,
+                        &items.adt_kinds,
+                        types,
+                        diags,
+                    );
+                }
                 let anon_map = desugar_param_anonymous_bounds(
                     &f.params,
                     &mut combined_generics,
@@ -1509,20 +1539,10 @@ pub(super) fn collect_trait_impl<'a>(
             subst_vec.push(types.intern(TyData::Param((impl_generics.len() + j) as u32)));
         }
         let mut fn_generics = impl_generics.clone();
-        for mut mg in tm_generics {
-            for b in &mut mg.traits {
-                b.trait_args = b
-                    .trait_args
-                    .iter()
-                    .map(|t| types.subst_with_self(*t, &subst_vec, target))
-                    .collect();
-                b.assoc_bindings = b
-                    .assoc_bindings
-                    .iter()
-                    .map(|(n, t)| (n.clone(), types.subst_with_self(*t, &subst_vec, target)))
-                    .collect();
-            }
-            fn_generics.push(mg);
+        for mg in &tm_generics {
+            fn_generics.push(generics::subst_generic_info_with_self(
+                mg, &subst_vec, target, types,
+            ));
         }
         let mut fn_regions = impl_lifetimes.clone();
         fn_regions.extend(tm_regions);

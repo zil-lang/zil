@@ -1,3 +1,5 @@
+import std.cmp
+
 // Synchronous Copy-element iteration; callbacks retain their actual caller effects.
 pub fn for_each<T: Copy, F: Fn~(T) -> void>(values: [T]^, callback: F~) {
     var index: i64 = 0
@@ -75,6 +77,12 @@ pub fn sort_unstable_by<T: Copy, F: Fn~(T, T) -> bool>(values: [T]~, less: F~) {
     }
 }
 
+// In-place heapsort using the standard `std.cmp.Ord` protocol.
+pub fn sort_unstable<T: Copy + cmp.Ord>(values: [T]~) {
+    var less = (a: T, b: T) => cmp.is_less(a.cmp(b^))
+    sort_unstable_by(values, less~)
+}
+
 // Each next result borrows this invocation of the receiver until its last use.
 pub trait LendingIterator {
     type Item;
@@ -111,11 +119,11 @@ pub struct SliceIter<@a, T: Copy> {
     index: i64;
 }
 
-pub fn slice_iter<@a, T: Copy>(values: [T]^a) -> SliceIter<@a, T> {
+pub fn slice_iter<@a, T>(values: [T]^a) -> SliceIter<@a, T> {
     return SliceIter::<@a, T> { values: values, index: 0 }
 }
 
-impl<@a, T: Copy> Iterator for SliceIter<@a, T> {
+impl<@a, T> Iterator for SliceIter<@a, T> {
     type Item = T;
     fn next(self: Self~) -> Option<T> {
         if self.index >= self.values.len() {
@@ -166,26 +174,26 @@ impl<T> Iterator for IntoIter<T> {
 // themselves be used as the source of another adapter without an intermediate
 // collection. Constructing an adapter never invokes the source or callback;
 // actual calls occur on `next()` and propagate suspension per instantiation.
-pub struct Map<I: Iterator, O, F: Fn~(I.Item) -> O> { input: I; callback: F }
+pub struct Map<I: Iterator, F: Fn~(I.Item) -> _> { input: I; callback: F }
 
-pub fn map<I: Iterator, O, F: Fn~(I.Item) -> O>(input: I, callback: F) -> Map<I, O, F> {
-    return Map::<I, O, F> { input: input, callback: callback }
+pub fn map<I, F>(input: I, callback: F) -> Map<I, F> {
+    return Map::<I, F> { input: input, callback: callback }
 }
 
-impl<I: Iterator, O, F: Fn~(I.Item) -> O> Iterator for Map<I, O, F> {
-    type Item = O;
-    fn next(self: Self~) -> Option<O> {
+impl<I, F> Iterator for Map<I, F> {
+    type Item = F.Output;
+    fn next(self: Self~) -> Option<F.Output> {
         self.input.next() match {
             Option.Some(value) => {
                 let cb = self.callback~
-                return Option::<O>.Some(cb(value))
+                return Option::<F.Output>.Some(cb(value))
             },
-            Option.None() => { return Option::<O>.None() }
+            Option.None() => { return Option::<F.Output>.None() }
         }
     }
 }
 
-impl<I: Iterator, O, F: Fn~(I.Item) -> O> Close for Map<I, O, F> where I: Close {
+impl<I, F> Close for Map<I, F> where I: Close {
     fn close(self: Self) {
         self.input.close()
     }
@@ -193,11 +201,11 @@ impl<I: Iterator, O, F: Fn~(I.Item) -> O> Close for Map<I, O, F> where I: Close 
 
 pub struct Filter<I: Iterator, F: Fn~(I.Item^) -> bool> { input: I; predicate: F }
 
-pub fn filter<I: Iterator, F: Fn~(I.Item^) -> bool>(input: I, predicate: F) -> Filter<I, F> {
+pub fn filter<I, F>(input: I, predicate: F) -> Filter<I, F> {
     return Filter::<I, F> { input: input, predicate: predicate }
 }
 
-impl<I: Iterator, F: Fn~(I.Item^) -> bool> Iterator for Filter<I, F> {
+impl<I, F> Iterator for Filter<I, F> {
     type Item = I.Item;
     fn next(self: Self~) -> Option<I.Item> {
         while true {
@@ -214,7 +222,7 @@ impl<I: Iterator, F: Fn~(I.Item^) -> bool> Iterator for Filter<I, F> {
     }
 }
 
-impl<I: Iterator, F: Fn~(I.Item^) -> bool> Close for Filter<I, F> where I: Close {
+impl<I, F> Close for Filter<I, F> where I: Close {
     fn close(self: Self) {
         self.input.close()
     }

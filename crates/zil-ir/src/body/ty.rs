@@ -314,6 +314,7 @@ pub struct DynSlotSig {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DynDef {
     pub name: String,
+    pub trait_args: Vec<TyId>,
     pub slots: Vec<DynSlotSig>,
 }
 

@@ -2769,12 +2769,36 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 }
                 let tr_decl = self.items.trait_decl(tr);
                 let tr_region_count = tr_decl.region_params.len();
-                if let Some((slot, m)) = tr_decl
+                if let Some((raw_idx, m)) = tr_decl
                     .methods
                     .iter()
                     .enumerate()
-                    .find(|(_, m)| m.name == *mname && !m.params.is_empty())
+                    .find(|(_, m)| m.name == *mname)
                 {
+                    if let Err(msg) = self.items.check_dyn_method_dispatchable(
+                        tr,
+                        m,
+                        &trait_args,
+                        &assoc_bindings,
+                        self.types,
+                    ) {
+                        self.error(diag::GENERIC_BOUND, span, msg);
+                        return self.err_expr(span);
+                    }
+                    let dispatchable = self.items.dyn_dispatchable_methods(
+                        tr,
+                        &trait_args,
+                        &assoc_bindings,
+                        self.types,
+                    );
+                    let Some(slot) = dispatchable.iter().position(|&idx| idx == raw_idx) else {
+                        self.error(
+                            diag::GENERIC_BOUND,
+                            span,
+                            format!("method `{mname}` is not dyn-dispatchable"),
+                        );
+                        return self.err_expr(span);
+                    };
                     let m_params = m.params.clone();
                     let m_result = m.result;
                     if arguments.len() + 1 != m_params.len() {

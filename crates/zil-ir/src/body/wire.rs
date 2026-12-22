@@ -32,7 +32,7 @@ const MODULE_MAGIC: &[u8; 4] = b"ZIRB";
 const CERT_MAGIC: &[u8; 4] = b"ZIRC";
 const SEM_MAGIC: &[u8; 4] = b"ZSEM";
 const FN_CERT_MAGIC: &[u8; 4] = b"ZIFC";
-pub const WIRE_VERSION: u32 = 3;
+pub const WIRE_VERSION: u32 = 4;
 const MAX_INPUT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SEQ_LEN: usize = 65_536;
 const MAX_STRING_BYTES: usize = 1024 * 1024;
@@ -787,6 +787,7 @@ fn decode_closure_def(r: &mut Reader<'_>) -> Result<ClosureDef, WireError> {
 
 fn encode_dyn_def(w: &mut Writer, d: &DynDef) {
     w.str(&d.name);
+    w.vec(&d.trait_args, |w, t| w.u32(t.0));
     w.vec(&d.slots, |w, s| {
         w.str(&s.name);
         w.opt(s.receiver.as_ref(), |w, m| encode_mutability(w, *m));
@@ -797,6 +798,7 @@ fn encode_dyn_def(w: &mut Writer, d: &DynDef) {
 }
 fn decode_dyn_def(r: &mut Reader<'_>) -> Result<DynDef, WireError> {
     let name = r.string()?;
+    let trait_args = r.vec(|r| Ok(TyId(r.u32()?)))?;
     let slots = r.vec(|r| {
         Ok(DynSlotSig {
             name: r.string()?,
@@ -806,7 +808,11 @@ fn decode_dyn_def(r: &mut Reader<'_>) -> Result<DynDef, WireError> {
             sync_only: r.bool()?,
         })
     })?;
-    Ok(DynDef { name, slots })
+    Ok(DynDef {
+        name,
+        trait_args,
+        slots,
+    })
 }
 
 // ---- places, instructions, bodies ------------------------------------------

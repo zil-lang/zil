@@ -351,7 +351,7 @@ fn type_ref_mentions_ct_type(ty: &ast::TypeRef) -> bool {
         ast::TypeKind::ErrorUnion { ok, err } => {
             type_ref_mentions_ct_type(ok) || type_ref_mentions_ct_type(err)
         }
-        ast::TypeKind::Dyn { .. } => false,
+        ast::TypeKind::Dyn { .. } | ast::TypeKind::Wildcard => false,
         ast::TypeKind::MetaEval(_) | ast::TypeKind::MetaSplice(_) | ast::TypeKind::MetaBlock(_) => {
             true
         }
@@ -395,9 +395,10 @@ fn type_ref_has_anon_bound(ty: &ast::TypeRef) -> bool {
         ast::TypeKind::ErrorUnion { ok, err } => {
             type_ref_has_anon_bound(ok) || type_ref_has_anon_bound(err)
         }
-        ast::TypeKind::MetaEval(_) | ast::TypeKind::MetaSplice(_) | ast::TypeKind::MetaBlock(_) => {
-            false
-        }
+        ast::TypeKind::Wildcard
+        | ast::TypeKind::MetaEval(_)
+        | ast::TypeKind::MetaSplice(_)
+        | ast::TypeKind::MetaBlock(_) => false,
     }
 }
 
@@ -646,6 +647,9 @@ fn hash_type_ref(h: &mut FingerprintBuilder, ty: &ast::TypeRef, src: &str) {
             }
             hash_type_ref(h, result, src);
         }
+        ast::TypeKind::Wildcard => {
+            h.update(b"TW");
+        }
         ast::TypeKind::MetaEval(e) => {
             h.update(b"TME");
             hash_span_slice(h, src, e.span);
@@ -773,7 +777,7 @@ fn type_ref_can_have_polymorphic_suspend(ty: &ast::TypeRef, generic_type_params:
         | ast::TypeKind::MetaEval(_)
         | ast::TypeKind::MetaSplice(_)
         | ast::TypeKind::MetaBlock(_) => true,
-        ast::TypeKind::ForeignFunction { .. } => false,
+        ast::TypeKind::ForeignFunction { .. } | ast::TypeKind::Wildcard => false,
     }
 }
 

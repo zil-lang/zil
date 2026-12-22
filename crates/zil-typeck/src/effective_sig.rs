@@ -100,6 +100,8 @@ pub struct EffectiveAdtSig {
     /// exclusive borrow (`§7.3, §12 L528–L529`).
     pub private_borrows_of_public: BTreeMap<String, bool>,
     pub drop_contracts: Vec<EffectiveScopePerm>,
+    /// Pre-expanded declaration-level generic parameter bounds (`spec/traits.md §4`).
+    pub generic_bounds: Vec<EffectiveGenericBound>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -235,6 +237,42 @@ impl EffectiveModuleSignature {
         let mut h = FingerprintBuilder::new();
         h.update(b"zil-effective-sig-v1\0");
         hash_str(&mut h, &self.module_path);
+        let hash_generic_bound = |h: &mut FingerprintBuilder, gb: &EffectiveGenericBound| {
+            h.update(&[
+                u8::from(gb.copy),
+                u8::from(gb.maybe_linear),
+                u8::from(gb.send),
+                u8::from(gb.share),
+            ]);
+            match &gb.const_ty {
+                None => h.update(&[0]),
+                Some(ct) => {
+                    h.update(&[1]);
+                    hash_str(h, ct);
+                }
+            }
+            match &gb.callable {
+                None => h.update(&[0]),
+                Some(cb) => {
+                    h.update(&[1]);
+                    let kind_tag = match cb.kind {
+                        EffectiveCallableKind::Once => 0u8,
+                        EffectiveCallableKind::Mut => 1u8,
+                        EffectiveCallableKind::Shared => 2u8,
+                    };
+                    h.update(&[kind_tag]);
+                    h.update(&(cb.params.len() as u64).to_le_bytes());
+                    for cp in &cb.params {
+                        hash_str(h, cp);
+                    }
+                    hash_str(h, &cb.result);
+                }
+            }
+            h.update(&(gb.traits.len() as u64).to_le_bytes());
+            for tr in &gb.traits {
+                hash_str(h, tr);
+            }
+        };
         h.update(&(self.adts.len() as u64).to_le_bytes());
         for adt in self.adts.values() {
             h.update(b"ADT");
@@ -276,6 +314,10 @@ impl EffectiveModuleSignature {
                 h.update(&c.region.to_le_bytes());
                 h.update(&[u8::from(c.write), u8::from(c.place)]);
             }
+            h.update(&(adt.generic_bounds.len() as u64).to_le_bytes());
+            for gb in &adt.generic_bounds {
+                hash_generic_bound(&mut h, gb);
+            }
         }
         h.update(&(self.functions.len() as u64).to_le_bytes());
         for func in self.functions.values() {
@@ -288,42 +330,6 @@ impl EffectiveModuleSignature {
                 hash_str(&mut h, p);
             }
             hash_str(&mut h, &func.result_type);
-            let hash_generic_bound = |h: &mut FingerprintBuilder, gb: &EffectiveGenericBound| {
-                h.update(&[
-                    u8::from(gb.copy),
-                    u8::from(gb.maybe_linear),
-                    u8::from(gb.send),
-                    u8::from(gb.share),
-                ]);
-                match &gb.const_ty {
-                    None => h.update(&[0]),
-                    Some(ct) => {
-                        h.update(&[1]);
-                        hash_str(h, ct);
-                    }
-                }
-                match &gb.callable {
-                    None => h.update(&[0]),
-                    Some(cb) => {
-                        h.update(&[1]);
-                        let kind_tag = match cb.kind {
-                            EffectiveCallableKind::Once => 0u8,
-                            EffectiveCallableKind::Mut => 1u8,
-                            EffectiveCallableKind::Shared => 2u8,
-                        };
-                        h.update(&[kind_tag]);
-                        h.update(&(cb.params.len() as u64).to_le_bytes());
-                        for cp in &cb.params {
-                            hash_str(h, cp);
-                        }
-                        hash_str(h, &cb.result);
-                    }
-                }
-                h.update(&(gb.traits.len() as u64).to_le_bytes());
-                for tr in &gb.traits {
-                    hash_str(h, tr);
-                }
-            };
             h.update(&(func.generic_bounds.len() as u64).to_le_bytes());
             for gb in &func.generic_bounds {
                 hash_generic_bound(&mut h, gb);
@@ -418,7 +424,8 @@ pub fn extract_effective_signature(
     // private fields for sibling borrows of public fields (`§12 L528–L529`).
     let mut pub_adts: BTreeSet<String> = BTreeSet::new();
     let mut ast_private_borrows: BTreeMap<String, BTreeMap<String, bool>> = BTreeMap::new();
-    let mut pub_fn_asts: BTreeMap<String, &ast::Function> = BTreeMap::new();
+    let mut pub_fn_asts: std::collections::HashMap<zil_base::Span, &ast::Function> =
+        std::collections::HashMap::new();
     for item in &target.ast.items {
         match &item.kind {
             ast::ItemKind::Aggregate(agg) if item.public => {
@@ -440,7 +447,7 @@ pub fn extract_effective_signature(
                     if m.public
                         && let ast::ItemKind::Function(f) = &m.kind
                     {
-                        pub_fn_asts.insert(format!("{}.{}", agg.name, f.name), f);
+                        pub_fn_asts.insert(f.span, f);
                     }
                 }
             }
@@ -448,24 +455,21 @@ pub fn extract_effective_signature(
                 pub_adts.insert(en.name.clone());
             }
             ast::ItemKind::Function(f) if item.public => {
-                pub_fn_asts.insert(f.name.clone(), f);
+                pub_fn_asts.insert(f.span, f);
             }
-            ast::ItemKind::Impl(imp) => {
-                if let ast::TypeKind::Named { path, .. } = &imp.target.kind
-                    && let Some(tname) = path.last()
-                {
-                    for member in &imp.members {
-                        if member.public
-                            && let ast::ItemKind::Function(f) = &member.kind
-                        {
-                            pub_fn_asts.insert(format!("{tname}.{}", f.name), f);
-                        }
+            ast::ItemKind::Impl(imp) if imp.trait_type.is_none() => {
+                for member in &imp.members {
+                    if member.public
+                        && let ast::ItemKind::Function(f) = &member.kind
+                    {
+                        pub_fn_asts.insert(f.span, f);
                     }
                 }
             }
             ast::ItemKind::Aggregate(_)
             | ast::ItemKind::Enum(_)
             | ast::ItemKind::Function(_)
+            | ast::ItemKind::Impl(_)
             | ast::ItemKind::Import(_)
             | ast::ItemKind::Trait(_)
             | ast::ItemKind::TypeAlias(_)
@@ -589,6 +593,11 @@ pub fn extract_effective_signature(
         drop_contracts.dedup();
 
         let private_borrows_of_public = ast_private_borrows.remove(&short_name).unwrap_or_default();
+        let generic_bounds: Vec<EffectiveGenericBound> = adt
+            .generic_bounds
+            .iter()
+            .map(|g| extract_generic_bound(g, &collected, &types))
+            .collect();
 
         adts.insert(
             short_name.clone(),
@@ -606,18 +615,28 @@ pub fn extract_effective_signature(
                 public_fields,
                 private_borrows_of_public,
                 drop_contracts,
+                generic_bounds,
             },
         );
     }
 
-    let mut functions = BTreeMap::new();
+    let mut functions: BTreeMap<String, EffectiveFnSig> = BTreeMap::new();
     for fdecl in &collected.fns {
         if fdecl.module != target_mid || fdecl.role != FnRoleSpec::Normal {
             continue;
         }
-        let short_name = strip_module_prefix(&fdecl.name, &target.path);
-        let Some(ast_fn) = pub_fn_asts.get(&short_name) else {
+        let Some(&ast_fn) = pub_fn_asts.get(&fdecl.ast.span) else {
             continue;
+        };
+        let short_name = if let Some(self_ty) = fdecl.self_ty {
+            let method_name = fdecl.name.rsplit("::").next().unwrap_or(&fdecl.name);
+            let host_ty = strip_module_prefix(
+                &format_ty_canonical(self_ty, &collected, &types),
+                &target.path,
+            );
+            format!("{host_ty}::{method_name}")
+        } else {
+            strip_module_prefix(&fdecl.name, &target.path)
         };
 
         let param_types: Vec<String> = fdecl
@@ -871,6 +890,16 @@ pub fn check_effective_sig_compat(
                     detail: format!("public field `{pf}: {pty}` removed or changed"),
                 });
             }
+        }
+        // Check declaration-level generic bounds (`spec/traits.md §4`):
+        // tightening breaks constructors and weakening breaks downstream implied-bound consumers.
+        if old_adt.generic_bounds != new_adt.generic_bounds {
+            breaks.push(EffectiveSigBreak::SignatureMismatch {
+                item: name.clone(),
+                detail:
+                    "ADT generic parameter bounds changed (affects constructors and implied bounds)"
+                        .to_string(),
+            });
         }
     }
 
@@ -1204,6 +1233,7 @@ fn collect_sibling_borrows_in_type(
         ast::TypeKind::Dyn { .. }
         | ast::TypeKind::ForScope { .. }
         | ast::TypeKind::AnonymousBound(_)
+        | ast::TypeKind::Wildcard
         | ast::TypeKind::MetaEval(_)
         | ast::TypeKind::MetaSplice(_)
         | ast::TypeKind::MetaBlock(_) => {}
@@ -1428,6 +1458,7 @@ fn find_fn_type_with_contract(ty: &ast::TypeRef) -> Option<&ast::Contract> {
         | ast::TypeKind::Relaxed(_)
         | ast::TypeKind::AnonymousBound(_)
         | ast::TypeKind::Callable { .. }
+        | ast::TypeKind::Wildcard
         | ast::TypeKind::MetaEval(_)
         | ast::TypeKind::MetaSplice(_)
         | ast::TypeKind::MetaBlock(_) => None,
