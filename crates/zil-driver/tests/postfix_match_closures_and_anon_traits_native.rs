@@ -983,8 +983,7 @@ fn conformance_pipe_corpus_executes_and_rejects_per_spec() {
         );
     }
 
-    // `reject` cases in `conformance/pipe.json` (exact diagnostic codes):
-    // Note: `zil-typeck` reports argument type mismatches as `E-TYPE-MISMATCH` (used for `PP12`).
+    // `reject` cases in `conformance/pipe.json` (exact diagnostic codes aligned with spec):
     let reject_cases = [
         ("PP03.zil", "E-CALL-ARITY"),
         ("PP05.zil", "E-PIPE-NOT-UNARY"),
@@ -1076,6 +1075,38 @@ fn main() -> i32 {
 "#;
     let no_shadow_entry = write_source(&dir, "pipe_no_shadow.zil", no_shadow_src);
     assert_eq!(build_and_run_dual(&dir, &no_shadow_entry), 0);
+
+    // Nested-closure and `go`-block pipeline temporary isolation regression:
+    // inner closures restart `LocalId` numbering from 0/1 and MUST NOT clobber outer pipe temps.
+    let nested_closure_pipe_src = r#"
+fn inc(x: i32) -> i32 => x + 1
+fn apply_nested(x: i32) -> i32 {
+    return x |> ((y: i32) => y |> inc)
+}
+fn apply_double_nested(x: i32) -> i32 {
+    return x |> ((y: i32) => y |> ((z: i32) => z |> inc |> inc))
+}
+fn apply_go_nested(x: i32) -> i32 {
+    return x |> ((y: i32) => {
+        let t = go { return y |> inc }
+        return t.wait()
+    })
+}
+fn main() -> i32 {
+    if apply_nested(41) != 42 {
+        return 1
+    }
+    if apply_double_nested(40) != 42 {
+        return 2
+    }
+    if apply_go_nested(41) != 42 {
+        return 3
+    }
+    return 0
+}
+"#;
+    let nested_entry = write_source(&dir, "pipe_nested_closure.zil", nested_closure_pipe_src);
+    assert_eq!(build_and_run_dual(&dir, &nested_entry), 0);
 }
 
 #[test]
@@ -1107,6 +1138,28 @@ pub fn choose_match<F: Fn^(i32) -> i32>(flag: bool, a: F, b: F, x: i32) -> i32 {
         false => b,
     }
     return x |> f
+}
+
+pub fn choose_match_pipe_direct<F: Fn^(i32) -> i32>(flag: bool, a: F, b: F, x: i32) -> i32 {
+    return x |> (flag match {
+        true => a,
+        false => b,
+    })
+}
+
+pub fn choose_match_call_direct<F: Fn^(i32) -> i32>(flag: bool, a: F, b: F, x: i32) -> i32 {
+    return (flag match {
+        true => a,
+        false => b,
+    })(x)
+}
+
+pub fn choose_if_pipe_direct<F: Fn^(i32) -> i32>(flag: bool, a: F, b: F, x: i32) -> i32 {
+    return x |> (if flag { a } else { b })
+}
+
+pub fn choose_if_call_direct<F: Fn^(i32) -> i32>(flag: bool, a: F, b: F, x: i32) -> i32 {
+    return (if flag { a } else { b })(x)
 }
 
 fn async_inc(x: i32) -> i32 {
@@ -1149,19 +1202,26 @@ pub fn call_async_via_pipe(x: i32) -> i32 {
         "x |> (cb) must produce the exact same suspend_conditions as cb(x)"
     );
 
-    // P0-2 regression: `match` selecting between callbacks must merge both `param_index`
-    // dependencies identically to `if`.
-    let choose_if = sig.functions.get("choose_if").expect("choose_if");
-    let choose_match = sig.functions.get("choose_match").expect("choose_match");
+    // `match` / `if` selecting between callbacks — both via local binding AND direct invocation
+    // via `|>` or `(...)` — must preserve both conditional suspend params identically.
     let expected_both = vec![
         EffectiveSuspendCondition::CallableParam { param_index: 1 },
         EffectiveSuspendCondition::CallableParam { param_index: 2 },
     ];
-    assert_eq!(choose_if.suspend_conditions, expected_both);
-    assert_eq!(
-        choose_match.suspend_conditions, choose_if.suspend_conditions,
-        "match-selected callback invoked via `|>` must preserve both conditional suspend params"
-    );
+    for fn_name in [
+        "choose_if",
+        "choose_match",
+        "choose_match_pipe_direct",
+        "choose_match_call_direct",
+        "choose_if_pipe_direct",
+        "choose_if_call_direct",
+    ] {
+        let f = sig.functions.get(fn_name).expect(fn_name);
+        assert_eq!(
+            f.suspend_conditions, expected_both,
+            "`{fn_name}` must preserve both conditional suspend params"
+        );
+    }
 
     let via_pipe = sig
         .functions

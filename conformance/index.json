@@ -1992,7 +1992,7 @@
       "path": "conformance/cases/pipe/PP12.zil",
       "kind": "reject",
       "phase": "types",
-      "diagnostic": "E-TYPE-ARGUMENT",
+      "diagnostic": "E-TYPE-MISMATCH",
       "requirements": [
         "ZIL-PIPE"
       ],

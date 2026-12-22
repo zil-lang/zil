@@ -1214,7 +1214,7 @@
         "types"
       ],
       "requirements": [
-        "ZIL-PIPE"
+        "ZIL-CORE"
       ]
     },
     {
@@ -1232,7 +1232,8 @@
         "types"
       ],
       "requirements": [
-        "ZIL-CORE"
+        "ZIL-CORE",
+        "ZIL-PIPE"
       ]
     },
     {

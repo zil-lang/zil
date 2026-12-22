@@ -639,6 +639,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         }
         let saved_locals = std::mem::take(&mut self.locals);
         let saved_scopes = std::mem::take(&mut self.scopes);
+        let saved_hidden_pipe = std::mem::take(&mut self.hidden_pipe_locals);
         let saved_scope_frames = std::mem::take(&mut self.scope_frames);
         let saved_named_blocks = std::mem::take(&mut self.named_block_scopes);
         let saved_ptr_scopes = std::mem::take(&mut self.local_ptr_scopes);
@@ -702,6 +703,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
 
         let closure_locals = std::mem::replace(&mut self.locals, saved_locals);
         self.scopes = saved_scopes;
+        self.hidden_pipe_locals = saved_hidden_pipe;
         self.scope_frames = saved_scope_frames;
         self.named_block_scopes = saved_named_blocks;
         self.local_ptr_scopes = saved_ptr_scopes;
@@ -734,6 +736,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         }
         let saved_locals = std::mem::take(&mut self.locals);
         let saved_scopes = std::mem::take(&mut self.scopes);
+        let saved_hidden_pipe = std::mem::take(&mut self.hidden_pipe_locals);
         let saved_scope_frames = std::mem::take(&mut self.scope_frames);
         let saved_named_blocks = std::mem::take(&mut self.named_block_scopes);
         let saved_ptr_scopes = std::mem::take(&mut self.local_ptr_scopes);
@@ -788,6 +791,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
 
         let closure_locals = std::mem::replace(&mut self.locals, saved_locals);
         self.scopes = saved_scopes;
+        self.hidden_pipe_locals = saved_hidden_pipe;
         self.scope_frames = saved_scope_frames;
         self.named_block_scopes = saved_named_blocks;
         self.local_ptr_scopes = saved_ptr_scopes;

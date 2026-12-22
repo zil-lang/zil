@@ -1469,6 +1469,9 @@ impl<'a> CallWalker<'a, '_> {
             self.record_member_call(object, m.as_str(), arg_exprs);
         } else {
             self.walk_expr(callee);
+            for owner_param in self.base_param_indices(unwrapped) {
+                self.info.direct_invoked_params.push(owner_param);
+            }
             let cls = self.resolve_closure_nodes(unwrapped);
             if !cls.is_empty() {
                 let meta = self.collect_arg_meta_exprs(arg_exprs, 0);

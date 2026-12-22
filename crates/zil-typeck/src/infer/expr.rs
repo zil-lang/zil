@@ -259,7 +259,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     self.record_pat_scope(&pattern, rs);
                 }
                 let synth_key = format!("\0pipe_in_{}", pipe_local.0);
-                self.hidden_pipe_locals
+                let prev_hidden = self
+                    .hidden_pipe_locals
                     .insert(synth_key.clone(), pipe_local);
                 let synth_arg = ast::Argument {
                     spread: false,
@@ -272,7 +273,11 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 };
                 let diag_start = self.diags.len();
                 let call_expr = self.call(target, &[synth_arg], span);
-                self.hidden_pipe_locals.remove(&synth_key);
+                if let Some(old) = prev_hidden {
+                    self.hidden_pipe_locals.insert(synth_key, old);
+                } else {
+                    self.hidden_pipe_locals.remove(&synth_key);
+                }
                 for d in &mut self.diags[diag_start..] {
                     if d.code == diag::CALL_ARITY && d.span == Some(span) {
                         d.code = diag::PIPE_NOT_UNARY.to_string();
@@ -1373,6 +1378,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         }
         let saved_locals = std::mem::take(&mut self.locals);
         let saved_scopes = std::mem::take(&mut self.scopes);
+        let saved_hidden_pipe = std::mem::take(&mut self.hidden_pipe_locals);
         let saved_scope_frames = std::mem::take(&mut self.scope_frames);
         let saved_named_blocks = std::mem::take(&mut self.named_block_scopes);
         let saved_ptr_scopes = std::mem::take(&mut self.local_ptr_scopes);
@@ -1477,6 +1483,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
 
         let closure_locals = std::mem::replace(&mut self.locals, saved_locals);
         self.scopes = saved_scopes;
+        self.hidden_pipe_locals = saved_hidden_pipe;
         self.scope_frames = saved_scope_frames;
         self.named_block_scopes = saved_named_blocks;
         self.local_ptr_scopes = saved_ptr_scopes;
