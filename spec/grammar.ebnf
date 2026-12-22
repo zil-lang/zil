@@ -1,5 +1,5 @@
-(* ZIL normative surface (see spec/syntax.md). This EBNF fixes productions, not a soundness proof.
-   ZIL-SYNTAX and spec/syntax.md fix lexical NEWLINE, longest-match tokens, control-head braces and arrow-block priority.
+(* ZIL-0.10 normative surface (see _zil_design.md ZIL-SYNTAX). This EBNF fixes productions, not a soundness proof.
+   ZIL-SYNTAX fixes lexical NEWLINE, longest-match tokens, control-head braces and arrow-block priority.
    IDENT includes contextual words; self binding is checked by ZIL-RECEIVER.
    A bare identifier or balanced parameter-list followed by => or -> selects Closure, without a type query.
    TUPLEINDEX is an unsigned decimal integer token after a dot, not a float. *)
@@ -28,14 +28,15 @@ Function = "fn", IDENT, [Generics], "(", [Parameters], ")", ["->", ReturnType], 
 FunctionBody = Block | "=>", Block | "=>", Expr, End | ";" ;
 ExternDecl = "extern", STRING, Function ;
 Parameters = Parameter, {",", Parameter}, [","] ;
-Parameter = {Attribute}, (IDENT, ":", Type | "self", ["^" | "~" | "@", IDENT]) ;
+Parameter = {Attribute}, (["var"], IDENT, ":", Type | "self", ["^" | "~" | "@", IDENT]) ;
 Generics = "<", GenericParameter, {",", GenericParameter}, [","], ">" ;
 GenericParameter = IDENT, [":", Bounds] | "@", IDENT | "#", IDENT, ":", Type ;
 Where = "where", BoundClause, {",", BoundClause} ;
 BoundClause = Type, ":", Bounds | "@", IDENT, ":", "@", IDENT ;
-Bounds = ["?"], Type, {"+", ["?"], Type} ;
+Bounds = ["?"], BoundAtom, {"+", ["?"], BoundAtom} ;
+BoundAtom = CallableType | Qualified, [TypeArgs] ;
 TypeList = Type, {",", Type}, [","] ;
-ReturnType = "impl", Bounds | Type ;
+ReturnType = Type ;
 Type = ForeignFunctionType | FunctionType | ErrorType ;
 ForeignFunctionType = "extern", STRING, "fn", "(", [TypeList], ")", "->", Type ;
 FunctionType = "fn", "(", [TypeList], ")", "->", Type ;
@@ -44,25 +45,26 @@ UnionType = PostfixType, {"|", PostfixType} ;
 PostfixType = TypePrimary, { ("^&") | ("~&") | ("^", [SourceRef]) | ("~", [SourceRef]) | ("@", [ScopeRef]) | "?" } ;
 SourceRef = Qualified | "(", Qualified, {",", Qualified}, [","], ")" ;
 ScopeRef = Qualified ;
-CallableName = "Fn" | "FnMut" | "FnOnce" ;
-CallableType = CallableName, "(", [TypeList], ")", "->", Type ;
-(* Reserved callable-family names require CallableType, not Qualified TypeArgs. *)
-TypePrimary = CallableType | Qualified, [TypeArgs]
+CallableType = "Fn", ["^" | "~"], "(", [TypeList], ")", "->", (Type | "_") ;
+(* Reserved callable-family syntax uses Fn^ / Fn~ / Fn; FnMut and FnOnce are retired in ZIL-0.10. *)
+AnonymousBound = "#", BoundAtom, {"+", BoundAtom} ;
+(* Multi-bound borrowed anonymous types parenthesize as (#A + B)^ to remain disjoint from MetaEval #(...). *)
+TypePrimary = CallableType | AnonymousBound | Qualified, [TypeArgs]
             | "[", Type, [";", Expr], "]"
             | TupleType
-            | "dyn", (CallableType | Qualified, [TypeArgs])
+            | "dyn", BoundAtom
             | "for", "<", "@", IDENT, ">", TypePrimary
             | MetaEval | MetaBlock | MetaSplice ;
 TupleType = "(", ")" | "(", Type, ")" | "(", Type, ",", [TypeList], ")" ;
 TypeArgs = "<", GenericArg, {",", GenericArg}, [","], ">" ;
-GenericArg = ("@", (Qualified | "_")) | Type | ["-"], NUMBER | "true" | "false" ;
+GenericArg = ("@", (Qualified | "_")) | (IDENT, "=", Type) | Type | ["-"], NUMBER | "true" | "false" ;
 TypeAlias = "type", IDENT, [Generics], "=", Type, End ;
 ConstDecl = "const", IDENT, [":", Type], "=", Expr, End ;
 Contract = "with", WithContract ;
 WithContract = "sync" | AccessClause, {",", AccessClause} ;
 AccessClause = "@", IDENT, ("^" | "~" | "{", {IDENT, [","]}, "}") | "self", "{", {IDENT, [","]}, "}" ;
 Block = "{", {Statement | MetaStatement | Terminator}, "}" ;
-Statement = Binding | Return | Yield | Break | Continue | Defer | IfStmt | WhileStmt | ForStmt | LoopStmt | MatchStmt | UnsafeBlock | (Expr, [AssignOp, Expr], End) ;
+Statement = Binding | Return | Yield | Break | Continue | Defer | IfStmt | WhileStmt | ForStmt | LoopStmt | UnsafeBlock | (Expr, [AssignOp, Expr], End) ;
 Binding = ("let" | "var"), Pattern, [":", Type], "=", Expr, End ;
 Pattern = PatternAtom, {"^" | "~" | "?"} ;
 PatternAtom = IDENT | Literal | "_" | ".", ("ok" | "err"), "(", Pattern, ")" | "(", [PatternList], ")" | Qualified, "(", [PatternList], ")" | Qualified, "{", [RecordPatternFields], "}" ;
@@ -78,7 +80,9 @@ Condition = Expr | "let", Pattern, "=", Expr ;
 WhileStmt = "while", Condition, Block ;
 ForStmt = "for", Pattern, "in", Expr, Block ;
 LoopStmt = "loop", Block ;
-MatchStmt = "match", Expr, "{", {Pattern, ["if", Expr], "=>", (Block | Expr), FieldEnd}, "}" ;
+MatchBody = "{", {Pattern, ["if", Expr], "=>", (MatchArmBlock | Expr), FieldEnd}, "}" ;
+(* MatchArmBlock permits a semicolon-less tail expression as the arm value without rewriting it to Return. *)
+MatchArmBlock = "{", {Statement | MetaStatement | Terminator}, [Expr], "}" ;
 UnsafeBlock = "unsafe", Block ;
 AssignOp = "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "|^=" | "??=" ;
 Expr = Closure | Pipeline ;
@@ -86,7 +90,7 @@ Closure = ["move"], (IDENT | "(", [ClosureParams], ")"), ["->", Type], "=>", (Cl
 (* ZIL-CAPTURE normalizes closure tails and final if/else branches to Return; ordinary Block is unchanged. *)
 ClosureBlock = Block ;
 ClosureParams = IDENT, [":", Type], {",", IDENT, [":", Type]}, [","] ;
-Pipeline = Or, {"|>", Or} ;
+Pipeline = Or, { ("|>", Or) | ("match", MatchBody) } ;
 Or = And, {"||", And} ;
 And = Compare, {"&&", Compare} ;
 Compare = Coalesce, [("==" | "!=" | "<" | "<=" | ">" | ">="), Coalesce] ;
@@ -104,12 +108,13 @@ Member = IDENT | TUPLEINDEX ;
 SliceIndex = BitOr, [(".." | "..="), [BitOr]] | (".." | "..="), [BitOr] ;
 Arguments = Argument, {",", Argument}, [","] ;
 Argument = ["..."], Expr ;
-Primary = Literal | IDENT | GroupOrTuple | ArrayValue | Construct | ContextRecord | ReceiverMember | ErrorCtor | IfExpr | MergeBlock | GoExpr | SelectExpr | SyncBlock | MetaEval | MetaBlock | MetaSplice | Quote | SyntaxExt | ReturnExpr | BreakExpr | ContinueExpr ;
+Primary = Literal | IDENT | GroupOrTuple | ArrayValue | Construct | ContextRecord | ReceiverMember | ErrorCtor | IfExpr | MergeBlock | GoExpr | SelectExpr | SyncBlock | SerialBlock | MetaEval | MetaBlock | MetaSplice | Quote | SyntaxExt | ReturnExpr | BreakExpr | ContinueExpr ;
 ErrorCtor = ".", ("ok" | "err"), "(", Expr, ")" ;
 MergeBlock = [IDENT, ":"], "@", IDENT, Block ;
 GoExpr = "go", ["@", IDENT], Block ;
 SelectExpr = "select", Block ;
 SyncBlock = "sync", Block ;
+SerialBlock = "serial", "@", IDENT, Block ;
 ReturnExpr = "return", [Expr] ;
 BreakExpr = "break" ;
 ContinueExpr = "continue" ;
@@ -149,7 +154,7 @@ End = Terminator | BeforeClose ;
 Terminator = ";" | NEWLINE ;
 BeforeClose = (* zero-width boundary immediately before '}', after a complete statement *) ;
 
-(* Lexical terminals (normatively defined by ZIL-SYNTAX and spec/syntax.md):
+(* Lexical terminals (normatively defined by _zil_design.md ZIL-SYNTAX):
    IDENT             = Unicode XID_Start / "_" followed by XID_Continue characters ;
    NUMBER            = integer or floating-point literal with optional type suffix ;
    TUPLEINDEX        = unsigned decimal integer token immediately following "." ;

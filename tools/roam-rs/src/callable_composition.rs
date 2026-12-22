@@ -5,7 +5,7 @@ use std::path::Path;
 
 pub const CONTRACT: &str = "zil-callable-composition-native/1";
 pub const PROPERTY: &str = "callable.receiver-result-and-cleanup";
-const RULE_REFERENCE: &str = "spec/semantic-scopes.md#可调用值与失败出口的组合";
+const RULE_REFERENCE: &str = "spec/scope.md#可调用值与失败出口的组合";
 pub const MAX_PROGRAMS: usize = 32;
 const RELEASE_SHAPES: usize = 7;
 const SHAPES: [&str; 15] = [

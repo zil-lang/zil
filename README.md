@@ -1,6 +1,6 @@
 # ZIL
 
-ZIL 是开发中的系统语言与编译器（当前版本 `0.9.1`，规范 `ZIL-0.9`）。可用能力和限制见[支持范围](docs/guide/supported-language.md)，语言语义以 [_zil_design.md](_zil_design.md) 为准。
+ZIL 是开发中的系统语言与编译器（当前版本 `0.10.0`，规范 `ZIL-0.10`）。可用能力和限制见[支持范围](docs/guide/supported-language.md)，语言语义以 [_zil_design.md](_zil_design.md) 为准。
 
 ## 构建和尝试
 
