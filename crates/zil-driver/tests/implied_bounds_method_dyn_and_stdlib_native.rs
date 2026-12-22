@@ -2268,3 +2268,149 @@ fn main() -> i32 {
         .expect_err("forging Op<i32> for Item to Op<bool> default body must fail");
     assert_eq!(err_tr.function, fn_op_i32);
 }
+
+#[test]
+fn generic_trait_default_callable_method_and_version_isolation_native() {
+    use zil_ir::body::{WIRE_VERSION, WireError, decode_module, encode_module};
+
+    let dir = temp_dir("generic-trait-default-callable-and-versions");
+
+    // 1. Parameterized trait default method whose method generic has a callable bound mentioning
+    //    the trait type parameter (`Mapper<A>::apply<F: Fn^(A) -> i32>`): inheriting the default
+    //    body for `impl Mapper<i32> for Node {}` MUST substitute `mg.callable` (`A -> i32`) and
+    //    pass both contract checking and dual-backend native execution.
+    let ok_src = r#"
+trait Mapper<A> {
+    fn apply<F: Fn^(A) -> i32>(self: Self^, value: A, f: F) -> i32 {
+        let _ = self
+        return f(value)
+    }
+}
+
+struct Node {
+    bias: i32;
+}
+
+impl Mapper<i32> for Node {}
+
+fn main() -> i32 {
+    let n = Node { bias: 1 }
+    let r = n.apply(41i32, x => x + 1)
+    if r == 42 {
+        return 0
+    }
+    return 1
+}
+"#;
+    let ok_path = write_source(&dir, "mapper_default_ok.zil", ok_src);
+    assert_eq!(build_and_run_dual(&dir, &ok_path), 0);
+
+    // Negative control: calling `n.apply(41i32, 99i32)` on the inherited default method MUST still
+    // reject non-callable `F` with `E-GENERIC-ARGUMENT`.
+    check_rejected(
+        &dir,
+        "mapper_default_non_callable_rejected",
+        r#"
+trait Mapper<A> {
+    fn apply<F: Fn^(A) -> i32>(self: Self^, value: A, f: F) -> i32 {
+        let _ = self
+        return f(value)
+    }
+}
+
+struct Node {
+    bias: i32;
+}
+
+impl Mapper<i32> for Node {}
+
+fn main() -> i32 {
+    let n = Node { bias: 1 }
+    return n.apply(41i32, 99i32)
+}
+"#,
+        "E-GENERIC-ARGUMENT",
+    );
+
+    // 2. Wire version isolation: `WIRE_VERSION == 4` and stale v3 payloads are rejected cleanly.
+    assert_eq!(WIRE_VERSION, 4);
+    let su = zil_base::SourceUnit::new(zil_base::FileId(0), zil_base::ModuleId(0), "ok", ok_src);
+    let parsed = zil_syntax::parse(&su);
+    assert!(parsed.diagnostics.is_empty());
+    let lowered = zil_typeck::lower_program(
+        &[zil_typeck::ModuleInput {
+            path: "ok".to_string(),
+            ast: &parsed.module,
+        }],
+        zil_typeck::Limits::default(),
+        None,
+    )
+    .expect("lower mapper default program");
+    let mut bytes = encode_module(&lowered.module);
+    decode_module(&bytes).expect("v4 wire module must decode cleanly");
+    // Rewrite version word (bytes 4..8) to old WIRE_VERSION = 3.
+    bytes[4..8].copy_from_slice(&3u32.to_le_bytes());
+    assert_eq!(
+        decode_module(&bytes).err(),
+        Some(WireError::UnsupportedVersion(3)),
+        "v3 wire payload must be rejected by WIRE_VERSION=4 decoder"
+    );
+
+    // 3. Cross-version on-disk semantic cache isolation: verify on-disk `.zbase` records
+    //    `SEMANTIC_CACHE_ABI_VERSION == 17` and `WIRE_VERSION == 4`, and tampering a cached
+    //    `.zsem` payload's wire version back to v3 forces a clean miss+rebuild.
+    let sem_cache = dir.join("sem-cache");
+    let opts = CompileOptions {
+        stop_after: Stage::Verify,
+        semantic_cache: Some(sem_cache.clone()),
+        ..CompileOptions::default()
+    };
+    let cold = zil_driver::compile_path(&ok_path, &opts);
+    assert_eq!(cold.status, ResultCategory::Success);
+    assert!(!cold.cache_hit);
+
+    let warm = zil_driver::compile_path(&ok_path, &opts);
+    assert_eq!(warm.status, ResultCategory::Success);
+    assert!(warm.cache_hit);
+
+    // Verify `.zbase` header encodes ABI 17 + WIRE_VERSION 4, and rewrite every `.zsem` header
+    // wire version (bytes 4..8) to stale v3; next build MUST miss cache and rebuild cleanly.
+    let mut rewrote = 0usize;
+    let mut checked_zbase = 0usize;
+    for entry in std::fs::read_dir(&sem_cache)
+        .expect("read sem_cache")
+        .flatten()
+    {
+        let p = entry.path();
+        match p.extension().and_then(|s| s.to_str()) {
+            Some("zsem") => {
+                let mut raw = std::fs::read(&p).expect("read zsem");
+                assert!(raw.len() >= 8);
+                assert_eq!(&raw[4..8], &4u32.to_le_bytes());
+                raw[4..8].copy_from_slice(&3u32.to_le_bytes());
+                std::fs::write(&p, raw).expect("write stale v3 zsem");
+                rewrote += 1;
+            }
+            Some("zbase") => {
+                let raw = std::fs::read(&p).expect("read zbase");
+                assert!(raw.len() >= 12);
+                assert_eq!(&raw[0..4], b"ZBAS");
+                assert_eq!(&raw[4..8], &17u32.to_le_bytes());
+                assert_eq!(&raw[8..12], &4u32.to_le_bytes());
+                checked_zbase += 1;
+            }
+            _ => {}
+        }
+    }
+    assert!(rewrote > 0, "expected at least one .zsem snapshot on disk");
+    assert!(
+        checked_zbase > 0,
+        "expected at least one .zbase baseline on disk"
+    );
+    let after_stale = zil_driver::compile_path(&ok_path, &opts);
+    assert_eq!(after_stale.status, ResultCategory::Success);
+    assert!(
+        !after_stale.cache_hit,
+        "stale v3 `.zsem` snapshot must never produce a cache hit under WIRE_VERSION=4 / ABI=17"
+    );
+}

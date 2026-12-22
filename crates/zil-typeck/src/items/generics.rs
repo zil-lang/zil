@@ -492,6 +492,39 @@ fn expand_supertraits_in_generics(
     changed
 }
 
+/// Substitutes trait generic arguments and `Self` across BOTH `traits` and `callable`
+/// bounds of a `GenericInfo`, shared by default trait method materialization and
+/// trait-impl method bound contract verification.
+pub(super) fn subst_generic_info_with_self(
+    info: &GenericInfo,
+    subst_vec: &[Ty],
+    self_ty: Ty,
+    types: &mut Types,
+) -> GenericInfo {
+    let mut g = info.clone();
+    for b in &mut g.traits {
+        b.trait_args = b
+            .trait_args
+            .iter()
+            .map(|t| types.subst_with_self(*t, subst_vec, self_ty))
+            .collect();
+        b.assoc_bindings = b
+            .assoc_bindings
+            .iter()
+            .map(|(an, t)| (an.clone(), types.subst_with_self(*t, subst_vec, self_ty)))
+            .collect();
+    }
+    if let Some((k, ps, r)) = g.callable.take() {
+        let ps = ps
+            .into_iter()
+            .map(|t| types.subst_with_self(t, subst_vec, self_ty))
+            .collect();
+        let r = types.subst_with_self(r, subst_vec, self_ty);
+        g.callable = Some((k, ps, r));
+    }
+    g
+}
+
 /// Verifies that an impl method's generic parameter `actual` does not require
 /// stricter bounds than `expected` (from the `impl` header for impl-level params,
 /// or from the `trait` method declaration for method-level params).
@@ -695,32 +728,7 @@ pub(super) fn propagate_implied_bounds(
                 let mut expected_tm_gens: Vec<GenericInfo> = tm
                     .generics
                     .iter()
-                    .map(|tg| {
-                        let mut g = tg.clone();
-                        for b in &mut g.traits {
-                            b.trait_args = b
-                                .trait_args
-                                .iter()
-                                .map(|t| types.subst_with_self(*t, &subst_vec, target))
-                                .collect();
-                            b.assoc_bindings = b
-                                .assoc_bindings
-                                .iter()
-                                .map(|(an, t)| {
-                                    (an.clone(), types.subst_with_self(*t, &subst_vec, target))
-                                })
-                                .collect();
-                        }
-                        if let Some((k, ps, r)) = g.callable.take() {
-                            let ps = ps
-                                .into_iter()
-                                .map(|t| types.subst_with_self(t, &subst_vec, target))
-                                .collect();
-                            let r = types.subst_with_self(r, &subst_vec, target);
-                            g.callable = Some((k, ps, r));
-                        }
-                        g
-                    })
+                    .map(|tg| subst_generic_info_with_self(tg, &subst_vec, target, types))
                     .collect();
                 expand_supertraits_in_generics(
                     &items.traits,

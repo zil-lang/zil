@@ -1539,20 +1539,10 @@ pub(super) fn collect_trait_impl<'a>(
             subst_vec.push(types.intern(TyData::Param((impl_generics.len() + j) as u32)));
         }
         let mut fn_generics = impl_generics.clone();
-        for mut mg in tm_generics {
-            for b in &mut mg.traits {
-                b.trait_args = b
-                    .trait_args
-                    .iter()
-                    .map(|t| types.subst_with_self(*t, &subst_vec, target))
-                    .collect();
-                b.assoc_bindings = b
-                    .assoc_bindings
-                    .iter()
-                    .map(|(n, t)| (n.clone(), types.subst_with_self(*t, &subst_vec, target)))
-                    .collect();
-            }
-            fn_generics.push(mg);
+        for mg in &tm_generics {
+            fn_generics.push(generics::subst_generic_info_with_self(
+                mg, &subst_vec, target, types,
+            ));
         }
         let mut fn_regions = impl_lifetimes.clone();
         fn_regions.extend(tm_regions);
