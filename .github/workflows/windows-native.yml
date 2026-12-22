@@ -149,6 +149,7 @@ jobs:
           cargo test --locked -p zil-driver --features llvm-api --test postfix_match_closures_and_anon_traits_native
           cargo test --locked -p zil-driver --features llvm-api --test implied_bounds_method_dyn_and_stdlib_native
           cargo test --locked -p zil-driver --features llvm-api --test dyn_trait_scope_ptr_native
+          cargo test --locked -p zil-driver --features llvm-api --test serial_scope_executor_native
           cargo test --locked -p zil-cli --test backend_default --test single_pipeline_cli --test fix_command
       - name: End-to-end native zil.exe check/build/run/lock/test smoke (LLVM-API default + Clang reference)
         shell: pwsh
