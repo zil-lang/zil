@@ -6,11 +6,11 @@
 
 ## 概览统计
 
-- 跨平台 / Linux POSIX 标准库模块：**30** 个（`lib/std/*.zil`）
+- 跨平台 / Linux POSIX 标准库模块：**32** 个（`lib/std/*.zil`）
 - Windows 平台适配模块：**7** 个（`lib/std/windows/*.zil`）
-- 公开类型（`struct` / `package` / `resource` / `enum`）：**115** 个
+- 公开类型（`struct` / `package` / `resource` / `enum`）：**120** 个
 - 公开 Trait：**10** 个
-- 公开函数与方法：**555** 个
+- 公开函数与方法：**608** 个
 
 ## 模块索引
 
@@ -43,9 +43,11 @@
 | I/O、文件系统、网络与环境 | [`std.env`](#std-env) | 0 | 0 | 6 | 命令行参数与进程环境访问 |
 | I/O、文件系统、网络与环境 | [`std.time`](#std-time) | 0 | 0 | 2 | 单调时钟与墙上时间查询 |
 | I/O、文件系统、网络与环境 | [`std.net`](#std-net) | 6 | 0 | 23 | IPv4 TCP 监听与连接（`TcpListener` / `TcpStream`） |
+| 界面与图形基础 | [`std.ui_font`](#std-ui_font) | 0 | 0 | 10 | 5x7 可打印 ASCII 点阵字形图集、UTF-8 标量边界步进与零分配文本度量 |
 | 界面与图形基础 | [`std.ui_input`](#std-ui_input) | 7 | 0 | 26 | UI 输入事件、命中测试与焦点管理 |
 | 界面与图形基础 | [`std.ui_layout`](#std-ui_layout) | 8 | 0 | 30 | UI 布局几何、弹性布局与滚动视口计算 |
-| 界面与图形基础 | [`std.ui_raster`](#std-ui_raster) | 5 | 0 | 26 | UI 软件光栅化、裁剪栈与绘制命令缓冲 |
+| 界面与图形基础 | [`std.ui_raster`](#std-ui_raster) | 5 | 0 | 29 | UI 软件光栅化、字形绘制、裁剪栈、脏矩形增量光栅化与绘制命令缓冲 |
+| 界面与图形基础 | [`std.ui_scene`](#std-ui_scene) | 5 | 0 | 40 | 保留式 ZUI 架构原语：`DirtyTracker`、`ZOrderCache`、`Theme` 与 `Utf8TextBuffer` |
 | 界面与图形基础 | [`std.ui_widget`](#std-ui_widget) | 9 | 1 | 50 | 作用域分配 UI 控件协议、标准控件与 `WidgetHost<@w>` 生命周期管理 |
 | 其他 | [`std.task`](#std-task) | 7 | 0 | 37 | — |
 
@@ -844,6 +846,24 @@ IPv4 TCP 监听与连接（`TcpListener` / `TcpStream`）。源码：[`lib/std/n
 
 ## 界面与图形基础（UI Foundations）
 
+<a id="std-ui_font"></a>
+### `std.ui_font`
+
+5x7 可打印 ASCII 点阵字形图集、UTF-8 标量边界步进与零分配文本度量。源码：[`lib/std/ui_font.zil`](../../lib/std/ui_font.zil)。
+
+**公开函数**
+
+- [`L10`](../../lib/std/ui_font.zil#L10) `pub fn glyph_width() -> i64`
+- [`L14`](../../lib/std/ui_font.zil#L14) `pub fn glyph_height() -> i64`
+- [`L18`](../../lib/std/ui_font.zil#L18) `pub fn glyph_advance(scale: i64) -> i64`
+- [`L23`](../../lib/std/ui_font.zil#L23) `pub fn line_height(scale: i64) -> i64`
+- [`L129`](../../lib/std/ui_font.zil#L129) `pub fn glyph_row_bits(code: u8, row: i64) -> u8`
+- [`L137`](../../lib/std/ui_font.zil#L137) `pub fn glyph_pixel(code: u8, col: i64, row: i64) -> bool`
+- [`L147`](../../lib/std/ui_font.zil#L147) `pub fn next_utf8_codepoint_end(bytes: [u8]^, start: i64) -> i64`
+- [`L164`](../../lib/std/ui_font.zil#L164) `pub fn prev_utf8_codepoint_start(bytes: [u8]^, end: i64) -> i64`
+- [`L183`](../../lib/std/ui_font.zil#L183) `pub fn count_codepoints(text: [u8]^) -> i64`
+- [`L194`](../../lib/std/ui_font.zil#L194) `pub fn measure_text_width(text: [u8]^, scale: i64) -> i64`
+
 <a id="std-ui_input"></a>
 ### `std.ui_input`
 
@@ -961,53 +981,121 @@ UI 布局几何、弹性布局与滚动视口计算。源码：[`lib/std/ui_layo
 <a id="std-ui_raster"></a>
 ### `std.ui_raster`
 
-UI 软件光栅化、裁剪栈与绘制命令缓冲。源码：[`lib/std/ui_raster.zil`](../../lib/std/ui_raster.zil)。
+UI 软件光栅化、字形绘制、裁剪栈、脏矩形增量光栅化与绘制命令缓冲。源码：[`lib/std/ui_raster.zil`](../../lib/std/ui_raster.zil)。
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L4`](../../lib/std/ui_raster.zil#L4) `pub struct Color { pub r:u8; pub g:u8; pub b:u8; pub a:u8 }`
-- [`L5`](../../lib/std/ui_raster.zil#L5) `pub enum Error { Invalid, Buffer }`
-- [`L109`](../../lib/std/ui_raster.zil#L109) `pub struct Surface { pub width: i64; pub height: i64; pub stride: i64; pub pixels: Vec<u8>; }`
-- [`L176`](../../lib/std/ui_raster.zil#L176) `pub enum PaintCmd { FillRect(layout.Rect, Color, bool); StrokeRect(layout.Rect, Color, i64, bool); DrawText(layout.Rect, string.String, Color); PushClip(layout.Rect); PopClip; FocusRing(layout.Rect, Color, i64); }`
-- [`L185`](../../lib/std/ui_raster.zil#L185) `pub struct PaintList { commands: Vec<PaintCmd>; }`
+- [`L5`](../../lib/std/ui_raster.zil#L5) `pub struct Color { pub r:u8; pub g:u8; pub b:u8; pub a:u8 }`
+- [`L6`](../../lib/std/ui_raster.zil#L6) `pub enum Error { Invalid, Buffer }`
+- [`L110`](../../lib/std/ui_raster.zil#L110) `pub struct Surface { pub width: i64; pub height: i64; pub stride: i64; pub pixels: Vec<u8>; }`
+- [`L177`](../../lib/std/ui_raster.zil#L177) `pub enum PaintCmd { FillRect(layout.Rect, Color, bool); StrokeRect(layout.Rect, Color, i64, bool); DrawText(layout.Rect, string.String, Color); PushClip(layout.Rect); PopClip; FocusRing(layout.Rect, Color, i64); }`
+- [`L186`](../../lib/std/ui_raster.zil#L186) `pub struct PaintList { commands: Vec<PaintCmd>; }`
 
-**方法（`impl Color`，[`L64`](../../lib/std/ui_raster.zil#L64)）**
+**方法（`impl Color`，[`L65`](../../lib/std/ui_raster.zil#L65)）**
 
-- [`L65`](../../lib/std/ui_raster.zil#L65) `pub fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color`
-- [`L69`](../../lib/std/ui_raster.zil#L69) `pub fn rgb(r: u8, g: u8, b: u8) -> Color`
-- [`L73`](../../lib/std/ui_raster.zil#L73) `pub fn transparent() -> Color`
-- [`L77`](../../lib/std/ui_raster.zil#L77) `pub fn eq(self^, other: Color) -> bool`
+- [`L66`](../../lib/std/ui_raster.zil#L66) `pub fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color`
+- [`L70`](../../lib/std/ui_raster.zil#L70) `pub fn rgb(r: u8, g: u8, b: u8) -> Color`
+- [`L74`](../../lib/std/ui_raster.zil#L74) `pub fn transparent() -> Color`
+- [`L78`](../../lib/std/ui_raster.zil#L78) `pub fn eq(self^, other: Color) -> bool`
 
-**方法（`impl Surface`，[`L116`](../../lib/std/ui_raster.zil#L116)）**
+**方法（`impl Surface`，[`L117`](../../lib/std/ui_raster.zil#L117)）**
 
-- [`L117`](../../lib/std/ui_raster.zil#L117) `pub fn new(width: i64, height: i64) -> Surface!Error`
-- [`L145`](../../lib/std/ui_raster.zil#L145) `pub fn bounds(self^) -> layout.Rect`
-- [`L149`](../../lib/std/ui_raster.zil#L149) `pub fn clear(self~, color: Color) -> void!Error`
-- [`L154`](../../lib/std/ui_raster.zil#L154) `pub fn pixel(self^, x: i64, y: i64) -> Color!Error`
-- [`L168`](../../lib/std/ui_raster.zil#L168) `pub fn checksum(self^) -> u64`
+- [`L118`](../../lib/std/ui_raster.zil#L118) `pub fn new(width: i64, height: i64) -> Surface!Error`
+- [`L146`](../../lib/std/ui_raster.zil#L146) `pub fn bounds(self^) -> layout.Rect`
+- [`L150`](../../lib/std/ui_raster.zil#L150) `pub fn clear(self~, color: Color) -> void!Error`
+- [`L155`](../../lib/std/ui_raster.zil#L155) `pub fn pixel(self^, x: i64, y: i64) -> Color!Error`
+- [`L169`](../../lib/std/ui_raster.zil#L169) `pub fn checksum(self^) -> u64`
 
-**方法（`impl PaintList`，[`L189`](../../lib/std/ui_raster.zil#L189)）**
+**方法（`impl PaintList`，[`L190`](../../lib/std/ui_raster.zil#L190)）**
 
-- [`L190`](../../lib/std/ui_raster.zil#L190) `pub fn new() -> PaintList`
-- [`L194`](../../lib/std/ui_raster.zil#L194) `pub fn clear(self~)`
-- [`L198`](../../lib/std/ui_raster.zil#L198) `pub fn len(self^) -> i64`
-- [`L202`](../../lib/std/ui_raster.zil#L202) `pub fn is_empty(self^) -> bool`
-- [`L206`](../../lib/std/ui_raster.zil#L206) `pub fn commands(self^) -> [PaintCmd]^`
-- [`L210`](../../lib/std/ui_raster.zil#L210) `pub fn push_cmd(self~, cmd: PaintCmd)`
-- [`L214`](../../lib/std/ui_raster.zil#L214) `pub fn fill_rect(self~, rect: layout.Rect, color: Color, blend: bool)`
-- [`L218`](../../lib/std/ui_raster.zil#L218) `pub fn stroke_rect(self~, rect: layout.Rect, color: Color, thickness: i64, blend: bool)`
-- [`L222`](../../lib/std/ui_raster.zil#L222) `pub fn draw_text(self~, rect: layout.Rect, text: string.String, color: Color)`
-- [`L226`](../../lib/std/ui_raster.zil#L226) `pub fn draw_text_bytes(self~, rect: layout.Rect, bytes: [u8]^, color: Color)`
-- [`L233`](../../lib/std/ui_raster.zil#L233) `pub fn push_clip(self~, rect: layout.Rect)`
-- [`L237`](../../lib/std/ui_raster.zil#L237) `pub fn pop_clip(self~)`
-- [`L241`](../../lib/std/ui_raster.zil#L241) `pub fn focus_ring(self~, rect: layout.Rect, color: Color, thickness: i64)`
+- [`L191`](../../lib/std/ui_raster.zil#L191) `pub fn new() -> PaintList`
+- [`L195`](../../lib/std/ui_raster.zil#L195) `pub fn clear(self~)`
+- [`L199`](../../lib/std/ui_raster.zil#L199) `pub fn len(self^) -> i64`
+- [`L203`](../../lib/std/ui_raster.zil#L203) `pub fn is_empty(self^) -> bool`
+- [`L207`](../../lib/std/ui_raster.zil#L207) `pub fn commands(self^) -> [PaintCmd]^`
+- [`L211`](../../lib/std/ui_raster.zil#L211) `pub fn push_cmd(self~, cmd: PaintCmd)`
+- [`L215`](../../lib/std/ui_raster.zil#L215) `pub fn fill_rect(self~, rect: layout.Rect, color: Color, blend: bool)`
+- [`L219`](../../lib/std/ui_raster.zil#L219) `pub fn stroke_rect(self~, rect: layout.Rect, color: Color, thickness: i64, blend: bool)`
+- [`L223`](../../lib/std/ui_raster.zil#L223) `pub fn draw_text(self~, rect: layout.Rect, text: string.String, color: Color)`
+- [`L227`](../../lib/std/ui_raster.zil#L227) `pub fn draw_text_bytes(self~, rect: layout.Rect, bytes: [u8]^, color: Color)`
+- [`L234`](../../lib/std/ui_raster.zil#L234) `pub fn push_clip(self~, rect: layout.Rect)`
+- [`L238`](../../lib/std/ui_raster.zil#L238) `pub fn pop_clip(self~)`
+- [`L242`](../../lib/std/ui_raster.zil#L242) `pub fn focus_ring(self~, rect: layout.Rect, color: Color, thickness: i64)`
 
 **公开函数**
 
-- [`L22`](../../lib/std/ui_raster.zil#L22) `pub fn fill(data:[u8]~,width:i64,height:i64,stride:i64,rect:layout.Rect,color:Color,blend:bool)->void!Error`
-- [`L88`](../../lib/std/ui_raster.zil#L88) `pub fn buffer_checksum(data: [u8]^, width: i64, height: i64, stride: i64) -> u64!Error`
-- [`L360`](../../lib/std/ui_raster.zil#L360) `pub fn rasterize_paint_list_into( data: [u8]~, width: i64, height: i64, stride: i64, list: PaintList^, ) -> u64!Error`
-- [`L411`](../../lib/std/ui_raster.zil#L411) `pub fn rasterize_paint_list(surface: Surface~, list: PaintList^) -> u64!Error`
+- [`L23`](../../lib/std/ui_raster.zil#L23) `pub fn fill(data:[u8]~,width:i64,height:i64,stride:i64,rect:layout.Rect,color:Color,blend:bool)->void!Error`
+- [`L89`](../../lib/std/ui_raster.zil#L89) `pub fn buffer_checksum(data: [u8]^, width: i64, height: i64, stride: i64) -> u64!Error`
+- [`L428`](../../lib/std/ui_raster.zil#L428) `pub fn draw_text_scaled( surface: Surface~, x: i64, y: i64, text: [u8]^, color: Color, clip: layout.Rect, scale: i64, ) -> void!Error`
+- [`L451`](../../lib/std/ui_raster.zil#L451) `pub fn rasterize_paint_list_into( data: [u8]~, width: i64, height: i64, stride: i64, list: PaintList^, ) -> u64!Error`
+- [`L502`](../../lib/std/ui_raster.zil#L502) `pub fn rasterize_paint_list(surface: Surface~, list: PaintList^) -> u64!Error`
+- [`L512`](../../lib/std/ui_raster.zil#L512) `pub fn rasterize_dirty_into( data: [u8]~, width: i64, height: i64, stride: i64, cmds: [PaintCmd]^, dirty_rect: layout.Rect, ) -> i64!Error`
+- [`L583`](../../lib/std/ui_raster.zil#L583) `pub fn rasterize_dirty( surface: Surface~, cmds: [PaintCmd]^, dirty_rect: layout.Rect, ) -> i64!Error`
+
+<a id="std-ui_scene"></a>
+### `std.ui_scene`
+
+保留式 ZUI 架构原语：`DirtyTracker`、`ZOrderCache`、`Theme` 与 `Utf8TextBuffer`。源码：[`lib/std/ui_scene.zil`](../../lib/std/ui_scene.zil)。
+
+**公开类型（Types / Resources / Packages / Enums）**
+
+- [`L57`](../../lib/std/ui_scene.zil#L57) `pub struct DirtyTracker { empty: bool; min_x: i64; min_y: i64; max_x: i64; max_y: i64; generation: i64; }`
+- [`L186`](../../lib/std/ui_scene.zil#L186) `pub struct ZEntry { pub id: i64; pub mount_index: i64; pub z_order: i64; }`
+- [`L199`](../../lib/std/ui_scene.zil#L199) `pub struct ZOrderCache { entries: Vec<ZEntry>; sorted_order: Vec<i64>; dirty: bool; sort_count: i64; next_mount_index: i64; }`
+- [`L369`](../../lib/std/ui_scene.zil#L369) `pub struct Theme { pub bg: raster.Color; pub surface: raster.Color; pub surface_alt: raster.Color; pub border: raster.Color; pub border_focus: raster.Color; pub text: raster.Color; pub text_muted: raster.Color; pub accent: raster.Color; pub accent_hover: raster.Color; pub danger: raster.Color; pub padding: i64; pub gap: i64; pub radius: i64; pub font_scale: i64; }`
+- [`L462`](../../lib/std/ui_scene.zil#L462) `pub struct Utf8TextBuffer { bytes: Vec<u8>; cursor: i64; anchor: i64; }`
+
+**方法（`impl DirtyTracker`，[`L66`](../../lib/std/ui_scene.zil#L66)）**
+
+- [`L67`](../../lib/std/ui_scene.zil#L67) `pub fn new() -> DirtyTracker`
+- [`L78`](../../lib/std/ui_scene.zil#L78) `pub fn is_dirty(self^) -> bool`
+- [`L82`](../../lib/std/ui_scene.zil#L82) `pub fn dirty_rect(self^) -> layout.Rect`
+- [`L94`](../../lib/std/ui_scene.zil#L94) `pub fn generation(self^) -> i64`
+- [`L98`](../../lib/std/ui_scene.zil#L98) `pub fn clear(self~)`
+- [`L106`](../../lib/std/ui_scene.zil#L106) `pub fn mark_dirty(self~, r: layout.Rect)`
+- [`L131`](../../lib/std/ui_scene.zil#L131) `pub fn mark_full(self~, w: i64, h: i64)`
+- [`L143`](../../lib/std/ui_scene.zil#L143) `pub fn take_dirty(self~) -> Option<layout.Rect>`
+- [`L152`](../../lib/std/ui_scene.zil#L152) `pub fn take_clamped(self~, bounds: layout.Rect) -> Option<layout.Rect>`
+
+**方法（`impl ZOrderCache`，[`L207`](../../lib/std/ui_scene.zil#L207)）**
+
+- [`L208`](../../lib/std/ui_scene.zil#L208) `pub fn new() -> ZOrderCache`
+- [`L218`](../../lib/std/ui_scene.zil#L218) `pub fn len(self^) -> i64`
+- [`L222`](../../lib/std/ui_scene.zil#L222) `pub fn is_empty(self^) -> bool`
+- [`L226`](../../lib/std/ui_scene.zil#L226) `pub fn is_dirty(self^) -> bool`
+- [`L230`](../../lib/std/ui_scene.zil#L230) `pub fn sort_runs(self^) -> i64`
+- [`L246`](../../lib/std/ui_scene.zil#L246) `pub fn clear(self~)`
+- [`L254`](../../lib/std/ui_scene.zil#L254) `pub fn register(self~, id: i64, z_order: i64) -> bool`
+- [`L272`](../../lib/std/ui_scene.zil#L272) `pub fn unregister(self~, id: i64) -> bool`
+- [`L287`](../../lib/std/ui_scene.zil#L287) `pub fn set_z_order(self~, id: i64, z_order: i64) -> bool`
+- [`L305`](../../lib/std/ui_scene.zil#L305) `pub fn ensure_sorted(self~)`
+- [`L348`](../../lib/std/ui_scene.zil#L348) `pub fn draw_order(self~) -> [i64]^`
+- [`L355`](../../lib/std/ui_scene.zil#L355) `pub fn hit_order_at(self~, rank: i64) -> i64`
+
+**方法（`impl Theme`，[`L386`](../../lib/std/ui_scene.zil#L386)）**
+
+- [`L387`](../../lib/std/ui_scene.zil#L387) `pub fn dark() -> Theme`
+- [`L406`](../../lib/std/ui_scene.zil#L406) `pub fn light() -> Theme`
+
+**方法（`impl Utf8TextBuffer`，[`L468`](../../lib/std/ui_scene.zil#L468)）**
+
+- [`L469`](../../lib/std/ui_scene.zil#L469) `pub fn new() -> Utf8TextBuffer`
+- [`L477`](../../lib/std/ui_scene.zil#L477) `pub fn from_bytes(src: [u8]^) -> Utf8TextBuffer`
+- [`L487`](../../lib/std/ui_scene.zil#L487) `pub fn len_bytes(self^) -> i64`
+- [`L491`](../../lib/std/ui_scene.zil#L491) `pub fn len_chars(self^) -> i64`
+- [`L495`](../../lib/std/ui_scene.zil#L495) `pub fn cursor_byte(self^) -> i64`
+- [`L499`](../../lib/std/ui_scene.zil#L499) `pub fn anchor_byte(self^) -> i64`
+- [`L503`](../../lib/std/ui_scene.zil#L503) `pub fn has_selection(self^) -> bool`
+- [`L507`](../../lib/std/ui_scene.zil#L507) `pub fn as_bytes(self^) -> [u8]^`
+- [`L565`](../../lib/std/ui_scene.zil#L565) `pub fn insert_bytes(self~, s: [u8]^)`
+- [`L581`](../../lib/std/ui_scene.zil#L581) `pub fn backspace(self~) -> bool`
+- [`L596`](../../lib/std/ui_scene.zil#L596) `pub fn delete_forward(self~) -> bool`
+- [`L611`](../../lib/std/ui_scene.zil#L611) `pub fn move_left(self~, extend_selection: bool)`
+- [`L625`](../../lib/std/ui_scene.zil#L625) `pub fn move_right(self~, extend_selection: bool)`
+- [`L639`](../../lib/std/ui_scene.zil#L639) `pub fn move_home(self~, extend_selection: bool)`
+- [`L646`](../../lib/std/ui_scene.zil#L646) `pub fn move_end(self~, extend_selection: bool)`
+- [`L653`](../../lib/std/ui_scene.zil#L653) `pub fn select_all(self~)`
+- [`L658`](../../lib/std/ui_scene.zil#L658) `pub fn clear(self~)`
 
 <a id="std-ui_widget"></a>
 ### `std.ui_widget`

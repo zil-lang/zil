@@ -1859,9 +1859,11 @@ const EMBEDDED_STD_MODULES: &[(&str, &str)] = &[
     ("task", include_str!("../../../lib/std/task.zil")),
     ("text_edit", include_str!("../../../lib/std/text_edit.zil")),
     ("time", include_str!("../../../lib/std/time.zil")),
+    ("ui_font", include_str!("../../../lib/std/ui_font.zil")),
     ("ui_input", include_str!("../../../lib/std/ui_input.zil")),
     ("ui_layout", include_str!("../../../lib/std/ui_layout.zil")),
     ("ui_raster", include_str!("../../../lib/std/ui_raster.zil")),
+    ("ui_scene", include_str!("../../../lib/std/ui_scene.zil")),
     ("ui_widget", include_str!("../../../lib/std/ui_widget.zil")),
     ("utf8", include_str!("../../../lib/std/utf8.zil")),
 ];
