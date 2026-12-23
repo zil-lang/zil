@@ -2210,7 +2210,7 @@ fn main() -> i32!raster.Error {
 }
 
 #[test]
-fn zui_widget_host_direct_index_paint_order_220_widgets_dual_backend() {
+fn zui_widget_host_direct_index_paint_order_many_widgets_dual_backend() {
     let dir = temp_dir("direct-index-220");
     let src = r#"
 import std.ui_input as input
