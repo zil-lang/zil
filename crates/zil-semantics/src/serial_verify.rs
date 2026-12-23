@@ -31,13 +31,13 @@ enum DomainOrigin {
     External,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct SerialEntryCtx {
     fn_idx: usize,
     is_go_task: bool,
     active_on_entry: bool,
-    domain_params: u64,
-    domain_captures: u64,
+    domain_params: BTreeSet<usize>,
+    domain_captures: BTreeSet<usize>,
 }
 
 struct BodyPlaceCx<'a> {
@@ -402,10 +402,10 @@ pub(crate) fn verify_serial_scope_executors(
                 fn_idx: fi,
                 is_go_task: false,
                 active_on_entry: false,
-                domain_params: 0,
-                domain_captures: 0,
+                domain_params: BTreeSet::new(),
+                domain_captures: BTreeSet::new(),
             };
-            if visited.insert(ctx) {
+            if visited.insert(ctx.clone()) {
                 queue.push(ctx);
             }
         }
@@ -414,7 +414,7 @@ pub(crate) fn verify_serial_scope_executors(
     while let Some(ctx) = queue.pop() {
         verify_one_serial_context(
             module,
-            ctx,
+            &ctx,
             stackless_suspends,
             closure_to_fn,
             &fn_enters_serial,
@@ -462,7 +462,7 @@ fn place_has_deref(place: &Place) -> bool {
 
 fn verify_one_serial_context(
     module: &Module,
-    ctx: SerialEntryCtx,
+    ctx: &SerialEntryCtx,
     stackless_suspends: &[bool],
     closure_to_fn: &HashMap<ClosureId, FnId>,
     fn_enters_serial: &[bool],
@@ -561,13 +561,13 @@ fn verify_one_serial_context(
                     }
                 }
             }
-            if li < 64 && (ctx.domain_params & (1u64 << li)) != 0 {
+            if ctx.domain_params.contains(&li) {
                 init_ptr[li].insert(DomainOrigin::External);
             }
         }
     }
     for ci in 0..num_captures {
-        if ci < 64 && (ctx.domain_captures & (1u64 << ci)) != 0 {
+        if ctx.domain_captures.contains(&ci) {
             init_ptr[num_locals + ci].insert(DomainOrigin::External);
         }
     }
@@ -943,7 +943,7 @@ fn verify_one_serial_context(
         let mut call_dest_borrows = BTreeSet::new();
         let mut call_dest_refs = BTreeSet::new();
         let mut enqueue_ctx = |next: SerialEntryCtx| {
-            if visited.insert(next) {
+            if visited.insert(next.clone()) {
                 queue.push(next);
             }
         };
@@ -1084,25 +1084,25 @@ fn verify_one_serial_context(
                     }
 
                     // Propagate serialized domain provenance across calls, `go` spawns, and `dyn` dispatch.
-                    let mut arg_domain_mask = 0u64;
+                    let mut arg_domain_params = BTreeSet::new();
                     for (ai, arg) in args.iter().enumerate() {
-                        if ai < 64 && operand_container_ptrs(&st, arg).contains(&active) {
-                            arg_domain_mask |= 1u64 << ai;
+                        if operand_container_ptrs(&st, arg).contains(&active) {
+                            arg_domain_params.insert(ai);
                         }
                     }
-                    let closure_domain_caps = |p: &Place| -> u64 {
+                    let closure_domain_caps = |p: &Place| -> BTreeSet<usize> {
+                        let mut caps = BTreeSet::new();
                         let Some(cdef) = resolve_closure_def(module, body, p) else {
-                            return 0;
+                            return caps;
                         };
-                        let mut mask = 0u64;
                         if let Some(cap_origins) = closure_cap_origins.get(&cdef) {
                             for (ci, origins) in cap_origins.iter().enumerate() {
-                                if ci < 64 && origins.contains(&active) {
-                                    mask |= 1u64 << ci;
+                                if origins.contains(&active) {
+                                    caps.insert(ci);
                                 }
                             }
                         }
-                        mask
+                        caps
                     };
 
                     match callee {
@@ -1111,8 +1111,8 @@ fn verify_one_serial_context(
                                 fn_idx: g.index(),
                                 is_go_task: false,
                                 active_on_entry: true,
-                                domain_params: arg_domain_mask,
-                                domain_captures: 0,
+                                domain_params: arg_domain_params,
+                                domain_captures: BTreeSet::new(),
                             });
                         }
                         Callee::Closure { closure, .. } => {
@@ -1123,7 +1123,7 @@ fn verify_one_serial_context(
                                     fn_idx: cfn.index(),
                                     is_go_task: false,
                                     active_on_entry: true,
-                                    domain_params: arg_domain_mask,
+                                    domain_params: arg_domain_params,
                                     domain_captures: closure_domain_caps(closure),
                                 });
                             }
@@ -1151,7 +1151,7 @@ fn verify_one_serial_context(
                                         fn_idx: cfn.index(),
                                         is_go_task: true,
                                         active_on_entry: true,
-                                        domain_params: 0,
+                                        domain_params: BTreeSet::new(),
                                         domain_captures: closure_domain_caps(p),
                                     });
                                 }
@@ -1167,7 +1167,7 @@ fn verify_one_serial_context(
                                         fn_idx: cfn.index(),
                                         is_go_task: false,
                                         active_on_entry: true,
-                                        domain_params: 0,
+                                        domain_params: BTreeSet::new(),
                                         domain_captures: closure_domain_caps(p),
                                     });
                                 }
@@ -1177,12 +1177,13 @@ fn verify_one_serial_context(
                             if let Some(dyn_id) = resolve_dyn_id(module, body, object) {
                                 let obj_is_domain =
                                     operand_container_ptrs(&st, object).contains(&active);
-                                let mut dyn_param_mask = if obj_is_domain { 1u64 } else { 0u64 };
+                                let mut dyn_param_set = BTreeSet::new();
+                                if obj_is_domain {
+                                    dyn_param_set.insert(0);
+                                }
                                 for (ai, arg) in args.iter().enumerate() {
-                                    if ai + 1 < 64
-                                        && operand_container_ptrs(&st, arg).contains(&active)
-                                    {
-                                        dyn_param_mask |= 1u64 << (ai + 1);
+                                    if operand_container_ptrs(&st, arg).contains(&active) {
+                                        dyn_param_set.insert(ai + 1);
                                     }
                                 }
                                 for (di_fn_idx, f) in module.functions.iter().enumerate() {
@@ -1198,20 +1199,20 @@ fn verify_one_serial_context(
                                             fn_idx: di_fn_idx,
                                             is_go_task: false,
                                             active_on_entry: true,
-                                            domain_params: dyn_param_mask,
-                                            domain_captures: 0,
+                                            domain_params: dyn_param_set.clone(),
+                                            domain_captures: BTreeSet::new(),
                                         });
                                         if let Some(TyKind::Closure { def, .. }) =
                                             module.tys.get(concrete_ty)
                                             && let Some(&cfn) = closure_to_fn.get(def)
                                         {
-                                            let mut cmask = 0u64;
+                                            let mut cap_set = BTreeSet::new();
                                             if let Some(cap_origins) = closure_cap_origins.get(def)
                                             {
                                                 for (ci, origins) in cap_origins.iter().enumerate()
                                                 {
-                                                    if ci < 64 && origins.contains(&active) {
-                                                        cmask |= 1u64 << ci;
+                                                    if origins.contains(&active) {
+                                                        cap_set.insert(ci);
                                                     }
                                                 }
                                             }
@@ -1221,10 +1222,8 @@ fn verify_one_serial_context(
                                                 for (ci, &cap_ty) in
                                                     cdef.captures.iter().enumerate()
                                                 {
-                                                    if ci < 64
-                                                        && ty_may_carry_scope_ptr(module, cap_ty)
-                                                    {
-                                                        cmask |= 1u64 << ci;
+                                                    if ty_may_carry_scope_ptr(module, cap_ty) {
+                                                        cap_set.insert(ci);
                                                     }
                                                 }
                                             }
@@ -1232,8 +1231,8 @@ fn verify_one_serial_context(
                                                 fn_idx: cfn.index(),
                                                 is_go_task: false,
                                                 active_on_entry: true,
-                                                domain_params: arg_domain_mask,
-                                                domain_captures: cmask,
+                                                domain_params: arg_domain_params.clone(),
+                                                domain_captures: cap_set,
                                             });
                                         }
                                     }

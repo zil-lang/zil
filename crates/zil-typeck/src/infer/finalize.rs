@@ -2460,7 +2460,12 @@ pub(crate) fn resolve_closure_for_suspend(types: &Types, mut ty: Ty) -> Option<(
     None
 }
 
-fn dyn_call_is_sync_only(items: &Items<'_>, types: &Types, object_ty: Ty, slot: u32) -> bool {
+pub(crate) fn dyn_call_is_sync_only(
+    items: &Items<'_>,
+    types: &Types,
+    object_ty: Ty,
+    slot: u32,
+) -> bool {
     let mut cur = types.shallow(object_ty);
     for _ in 0..4 {
         let data = types.data(cur);

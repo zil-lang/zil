@@ -2030,3 +2030,495 @@ fn main() -> i64 {
         "expected SerialEnter domain fidelity rejection, got: {err:?}"
     );
 }
+
+/// Regression for THIR-backed `EffectiveFnSig::domain_borrow_deps`:
+/// 1. Pipe parity (`1i64 |> pause` vs `pause(1i64)`).
+/// 2. User functions named `get`/`set`/`new` that call `yield_now()` are NOT skipped.
+/// 3. Exact borrow liveness: borrow created strictly AFTER suspend, or last used strictly
+///    BEFORE suspend, does NOT falsely pin `@w`.
+/// 4. Loop liveness, direct argument borrows, interprocedural propagation, type+scope
+///    generics, conditional generic callbacks, and cross-package fingerprint compatibility.
+#[test]
+fn effective_fn_sig_thir_domain_borrow_deps_parity_and_liveness_precision() {
+    use zil_typeck::{
+        EffectiveDomainBorrowDep, EffectiveSigBreak, ModuleInput, check_effective_sig_compat,
+        extract_effective_signature,
+    };
+
+    let extract = |src: &str| {
+        let su = SourceUnit::new(FileId(0), ModuleId(0), "lib", src);
+        let parsed = zil_syntax::parse(&su);
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "parse failed: {:?}",
+            parsed.diagnostics
+        );
+        extract_effective_signature(
+            &[ModuleInput {
+                path: "lib".into(),
+                ast: &parsed.module,
+            }],
+            0,
+            src,
+        )
+        .expect("extract effective signature")
+    };
+
+    let src = r#"
+pub struct State {
+    pub count: i64,
+}
+
+fn pause(x: i64) -> i64 {
+    yield_now()
+    return x
+}
+
+fn get(x: i64) -> i64 {
+    yield_now()
+    return x
+}
+
+fn set(x: i64) -> i64 {
+    yield_now()
+    return x
+}
+
+fn pause_ref(r: i64^) -> i64 {
+    yield_now()
+    return r.*
+}
+
+fn helper_crossing<@w>(s: State@w) -> i64 with @w^ {
+    let r = s.count^
+    let _ = 1i64 |> pause
+    return r.*
+}
+
+fn helper_after<@w>(s: State@w) -> i64 with @w^ {
+    let _ = 1i64 |> pause
+    let r = s.count^
+    return r.*
+}
+
+pub fn touch_direct_call<@w>(s: State@w) -> i64 with @w^ {
+    let r = s.count^
+    let _ = pause(1i64)
+    return r.*
+}
+
+pub fn touch_pipe_call<@w>(s: State@w) -> i64 with @w^ {
+    let r = s.count^
+    let _ = 1i64 |> pause
+    return r.*
+}
+
+pub fn touch_user_get_direct<@w>(s: State@w) -> i64 with @w^ {
+    let r = s.count^
+    let _ = get(1i64)
+    return r.*
+}
+
+pub fn touch_user_get_pipe<@w>(s: State@w) -> i64 with @w^ {
+    let r = s.count^
+    let _ = 1i64 |> set
+    return r.*
+}
+
+pub fn touch_borrow_after_pause<@w>(s: State@w) -> i64 with @w^ {
+    let _ = pause(1i64)
+    let r = s.count^
+    return r.*
+}
+
+pub fn touch_borrow_dead_before_pause<@w>(s: State@w) -> i64 with @w^ {
+    let r = s.count^
+    let v = r.*
+    let _ = pause(1i64)
+    return v
+}
+
+pub fn touch_loop_safe<@w>(s: State@w) -> i64 with @w^ {
+    var sum: i64 = 0
+    var i: i64 = 0
+    while i < 3 {
+        let r = s.count^
+        sum = sum + r.*
+        let _ = 1i64 |> pause
+        i = i + 1
+    }
+    return sum
+}
+
+pub fn touch_loop_crossing_outer<@w>(s: State@w) -> i64 with @w^ {
+    let r = s.count^
+    var sum: i64 = 0
+    var i: i64 = 0
+    while i < 3 {
+        sum = sum + r.*
+        let _ = 1i64 |> pause
+        i = i + 1
+    }
+    return sum
+}
+
+pub fn touch_pass_borrow_to_suspending<@w>(s: State@w) -> i64 with @w^ {
+    let r = s.count^
+    return pause_ref(r)
+}
+
+pub fn touch_interproc_crossing<@w>(s: State@w) -> i64 with @w^ {
+    return helper_crossing(s)
+}
+
+pub fn touch_interproc_after<@w>(s: State@w) -> i64 with @w^ {
+    return helper_after(s)
+}
+
+pub fn touch_generic_pipe<@w, T>(s: State@w, x: T) -> i64 with @w^ {
+    let _ = x
+    let r = s.count^
+    let _ = 1i64 |> pause
+    return r.*
+}
+
+pub fn touch_generic_cb_pipe<@w, F: Fn(i64) -> i64>(s: State@w, cb: F) -> i64 with @w^ {
+    let r = s.count^
+    let _ = 1i64 |> cb
+    return r.*
+}
+
+pub fn touch_generic_cb_after<@w, F: Fn(i64) -> i64>(s: State@w, cb: F) -> i64 with @w^ {
+    let _ = 1i64 |> cb
+    let r = s.count^
+    return r.*
+}
+"#;
+    let sig = extract(src);
+    let dom0 = EffectiveDomainBorrowDep::DomainParam { region: 0 };
+
+    // 1. Direct call vs pipe call parity.
+    assert_eq!(
+        sig.functions["touch_direct_call"].domain_borrow_deps,
+        vec![dom0.clone()],
+        "direct call pause(1i64) must record DomainParam(0)"
+    );
+    assert_eq!(
+        sig.functions["touch_pipe_call"].domain_borrow_deps,
+        sig.functions["touch_direct_call"].domain_borrow_deps,
+        "1i64 |> pause MUST produce identical domain_borrow_deps to pause(1i64)"
+    );
+
+    // 2. User functions named `get`/`set` calling `yield_now()` are NOT excluded by name.
+    assert_eq!(
+        sig.functions["touch_user_get_direct"].domain_borrow_deps,
+        vec![dom0.clone()],
+        "user `fn get` calling yield_now() must NOT be skipped by name"
+    );
+    assert_eq!(
+        sig.functions["touch_user_get_pipe"].domain_borrow_deps,
+        vec![dom0.clone()],
+        "piped user `fn set` calling yield_now() must NOT be skipped by name"
+    );
+
+    // 3. No false positives when borrow is created AFTER suspend or dead BEFORE suspend.
+    assert!(
+        sig.functions["touch_borrow_after_pause"]
+            .domain_borrow_deps
+            .is_empty(),
+        "borrow created strictly AFTER pause must NOT pin @w: {:?}",
+        sig.functions["touch_borrow_after_pause"].domain_borrow_deps
+    );
+    assert!(
+        sig.functions["touch_borrow_dead_before_pause"]
+            .domain_borrow_deps
+            .is_empty(),
+        "borrow last used strictly BEFORE pause must NOT pin @w: {:?}",
+        sig.functions["touch_borrow_dead_before_pause"].domain_borrow_deps
+    );
+
+    // 4. Loop liveness precision.
+    assert!(
+        sig.functions["touch_loop_safe"]
+            .domain_borrow_deps
+            .is_empty(),
+        "per-iteration borrow dead before pause in loop must NOT pin @w: {:?}",
+        sig.functions["touch_loop_safe"].domain_borrow_deps
+    );
+    assert_eq!(
+        sig.functions["touch_loop_crossing_outer"].domain_borrow_deps,
+        vec![dom0.clone()],
+        "outer borrow used across loop backedge suspend MUST pin @w"
+    );
+
+    // 5. Passing borrow directly as argument to suspending call & interprocedural propagation.
+    assert_eq!(
+        sig.functions["touch_pass_borrow_to_suspending"].domain_borrow_deps,
+        vec![dom0.clone()],
+        "passing live borrow into suspending callee MUST pin @w"
+    );
+    assert_eq!(
+        sig.functions["touch_interproc_crossing"].domain_borrow_deps,
+        vec![dom0.clone()],
+        "interprocedural helper crossing pipe-suspend MUST propagate @w"
+    );
+    assert!(
+        sig.functions["touch_interproc_after"]
+            .domain_borrow_deps
+            .is_empty(),
+        "interprocedural helper borrowing only after suspend must NOT pin @w: {:?}",
+        sig.functions["touch_interproc_after"].domain_borrow_deps
+    );
+
+    // 6. Type-generic + scope-generic and conditional callback pipe precision.
+    assert_eq!(
+        sig.functions["touch_generic_pipe"].domain_borrow_deps,
+        vec![dom0.clone()],
+        "generic <@w, T> dropping x before pipe-suspend and holding r across pipe-suspend must pin only @w"
+    );
+    assert!(
+        sig.functions["touch_generic_cb_pipe"]
+            .domain_borrow_deps
+            .contains(&dom0),
+        "generic callback piped while r is live MUST pin @w: {:?}",
+        sig.functions["touch_generic_cb_pipe"].domain_borrow_deps
+    );
+    assert!(
+        !sig.functions["touch_generic_cb_after"]
+            .domain_borrow_deps
+            .contains(&dom0),
+        "borrow created after piped generic callback must NOT pin @w: {:?}",
+        sig.functions["touch_generic_cb_after"].domain_borrow_deps
+    );
+
+    // 7. Cross-package / incremental fingerprint compatibility when switching between
+    //    non-crossing borrow and pipe-crossing borrow!
+    let pkg_non_crossing = r#"
+pub struct State {
+    pub count: i64,
+}
+fn pause(x: i64) -> i64 {
+    yield_now()
+    return x
+}
+pub fn touch<@w>(s: State@w) -> i64 with @w^ {
+    let _ = 1i64 |> pause
+    let r = s.count^
+    return r.*
+}
+"#;
+    let pkg_pipe_crossing = r#"
+pub struct State {
+    pub count: i64,
+}
+fn pause(x: i64) -> i64 {
+    yield_now()
+    return x
+}
+pub fn touch<@w>(s: State@w) -> i64 with @w^ {
+    let r = s.count^
+    let _ = 1i64 |> pause
+    return r.*
+}
+"#;
+    let sig_v1 = extract(pkg_non_crossing);
+    let sig_v2 = extract(pkg_pipe_crossing);
+    assert!(sig_v1.functions["touch"].domain_borrow_deps.is_empty());
+    assert_eq!(
+        sig_v2.functions["touch"].domain_borrow_deps,
+        vec![dom0.clone()]
+    );
+    assert_ne!(
+        sig_v1.fingerprint(),
+        sig_v2.fingerprint(),
+        "switching from non-crossing borrow to pipe-crossing borrow MUST change fingerprint"
+    );
+    let breaks = check_effective_sig_compat(&sig_v1, &sig_v2);
+    assert!(
+        breaks.iter().any(|b| matches!(
+            b,
+            EffectiveSigBreak::GainedDomainBorrowDep {
+                item,
+                dep: EffectiveDomainBorrowDep::DomainParam { region: 0 }
+            } if item == "touch"
+        )),
+        "expected GainedDomainBorrowDep(DomainParam(0)) break on pipe-crossing upgrade, got: {breaks:?}"
+    );
+    assert!(
+        check_effective_sig_compat(&sig_v2, &sig_v1).is_empty(),
+        "downgrading from pipe-crossing borrow to post-suspend borrow must remain backwards-compatible"
+    );
+}
+
+/// Regression for unbounded parameter & capture domain provenance in `serial_verify.rs`:
+/// parameter index 64 (65th parameter) and capture index 64 (65th capture) MUST preserve
+/// exact serialized domain provenance in BOTH `zil-solve` AND `zil-check` (no `u64` truncation).
+#[test]
+fn serial_verify_unbounded_65_params_and_65_captures_solve_and_check() {
+    use std::fmt::Write as _;
+
+    let dir = temp_dir("param-cap-65");
+
+    let build_65_param_src = |cross_yield: bool| -> String {
+        let mut s = String::new();
+        let _ = writeln!(s, "struct State {{ count: i64, }}");
+        let _ = write!(s, "fn f65<@w>(");
+        for i in 0..64 {
+            let _ = write!(s, "p{i}: i64, ");
+        }
+        let _ = writeln!(s, "s: State@w) -> i64 with @w^ {{");
+        let _ = writeln!(s, "    var acc: i64 = 0");
+        for chunk in 0..8 {
+            let _ = write!(s, "    acc += ");
+            for j in 0..8 {
+                let i = chunk * 8 + j;
+                if j > 0 {
+                    let _ = write!(s, " + ");
+                }
+                let _ = write!(s, "p{i}");
+            }
+            let _ = writeln!(s);
+        }
+        if cross_yield {
+            let _ = writeln!(s, "    let r = s.count^");
+            let _ = writeln!(s, "    yield_now()");
+            let _ = writeln!(s, "    return acc + r.*");
+        } else {
+            let _ = writeln!(s, "    yield_now()");
+            let _ = writeln!(s, "    let r = s.count^");
+            let _ = writeln!(s, "    return acc + r.*");
+        }
+        let _ = writeln!(s, "}}");
+        let _ = writeln!(s, "fn main() -> i32 {{");
+        let _ = writeln!(s, "    w: {{");
+        let _ = writeln!(s, "        let st = State {{ count: 10 }}@w");
+        let _ = writeln!(s, "        var out: i64 = 0");
+        let _ = writeln!(s, "        serial @w {{");
+        let _ = write!(s, "            out = f65(");
+        for _ in 0..64 {
+            let _ = write!(s, "1i64, ");
+        }
+        let _ = writeln!(s, "st)");
+        let _ = writeln!(s, "        }}");
+        let _ = writeln!(s, "        if out == 74 {{ return 74 }}");
+        let _ = writeln!(s, "        return 1");
+        let _ = writeln!(s, "    }}");
+        let _ = writeln!(s, "}}");
+        s
+    };
+
+    // 1. Positive control: 65-param function borrowing only AFTER yield_now() passes
+    //    zil-solve + zil-check and runs natively on both backends returning 64 + 10 = 74.
+    let pos_65_src = build_65_param_src(false);
+    let pos_entry = write_source(&dir, "pos_65_params.zil", &pos_65_src);
+    assert_eq!(build_and_run_dual(&dir, &pos_entry), 74);
+
+    // 2. Negative control: 65th parameter (index 64) borrowed across yield_now() MUST be
+    //    rejected by BOTH zil-solve AND zil-check with the serial borrow barrier error.
+    let neg_65_src = build_65_param_src(true);
+    let verify_both_reject = |label: &str, src: &str| {
+        check_rejected(
+            &dir,
+            label,
+            src,
+            &["cannot hold borrow of serialized scope domain"],
+        );
+        let su = SourceUnit::new(FileId(0), ModuleId(0), "main", src);
+        let parsed = zil_syntax::parse(&su);
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "{label} parse failed: {:?}",
+            parsed.diagnostics
+        );
+        let lowered = zil_typeck::lower_program(
+            &[zil_typeck::ModuleInput {
+                path: "main".into(),
+                ast: &parsed.module,
+            }],
+            zil_typeck::Limits::default(),
+            None,
+        )
+        .unwrap_or_else(|d| panic!("{label} lowering unexpectedly failed: {d:?}"));
+        let wire = encode_module(&lowered.module);
+        let decoded = decode_module(&wire).expect("decode wire");
+        let solve_err = zil_solve::solve_module(&decoded, Budget { steps: 500_000 })
+            .expect_err(&format!("{label} MUST be rejected by zil-solve"));
+        let dummy_cert = zil_ir::body::Certificate {
+            functions: decoded
+                .functions
+                .iter()
+                .enumerate()
+                .map(|(i, _)| zil_ir::body::FunctionCertificate {
+                    function: zil_ir::body::FnId(i as u32),
+                    invariants: Vec::new(),
+                })
+                .collect(),
+        };
+        let check_err = check_module(decoded, &dummy_cert, CheckBudget { steps: 500_000 })
+            .expect_err(&format!("{label} MUST be rejected by zil-check"));
+        let msg_s = format!("{solve_err:?}");
+        let msg_c = format!("{check_err:?}");
+        assert!(
+            msg_s.contains("cannot hold borrow of serialized scope domain"),
+            "{label}: expected serial borrow barrier error from zil-solve, got: {solve_err:?}"
+        );
+        assert!(
+            msg_c.contains("cannot hold borrow of serialized scope domain"),
+            "{label}: expected serial borrow barrier error from zil-check, got: {check_err:?}"
+        );
+    };
+    verify_both_reject("neg_65_params", &neg_65_src);
+
+    // 3. 65-capture closure: capture index 64 (`st: State@w`) borrowed across `yield_now()`
+    //    inside a closure invoked in `serial @w {}` MUST be rejected by BOTH `zil-solve`
+    //    AND `zil-check` (and positive control borrowing AFTER `yield_now()` must pass!).
+    let build_65_cap_src = |cross_yield: bool| -> String {
+        let mut s = String::new();
+        let _ = writeln!(s, "struct State {{ count: i64, }}");
+        let _ = writeln!(s, "fn main() -> i32 {{");
+        for i in 0..64 {
+            let _ = writeln!(s, "    let c{i}: i64 = 1");
+        }
+        let _ = writeln!(s, "    w: {{");
+        let _ = writeln!(s, "        let st = State {{ count: 10 }}@w");
+        let _ = writeln!(s, "        let clo = () => {{");
+        let _ = writeln!(s, "            var acc: i64 = 0");
+        for chunk in 0..8 {
+            let _ = write!(s, "            acc += ");
+            for j in 0..8 {
+                let i = chunk * 8 + j;
+                if j > 0 {
+                    let _ = write!(s, " + ");
+                }
+                let _ = write!(s, "c{i}");
+            }
+            let _ = writeln!(s);
+        }
+        if cross_yield {
+            let _ = writeln!(s, "            let r = st.count^");
+            let _ = writeln!(s, "            yield_now()");
+            let _ = writeln!(s, "            return acc + r.*");
+        } else {
+            let _ = writeln!(s, "            yield_now()");
+            let _ = writeln!(s, "            let r = st.count^");
+            let _ = writeln!(s, "            return acc + r.*");
+        }
+        let _ = writeln!(s, "        }}");
+        let _ = writeln!(s, "        var out: i64 = 0");
+        let _ = writeln!(s, "        serial @w {{");
+        let _ = writeln!(s, "            out = clo()");
+        let _ = writeln!(s, "        }}");
+        let _ = writeln!(s, "        if out == 74 {{ return 74 }}");
+        let _ = writeln!(s, "        return 1");
+        let _ = writeln!(s, "    }}");
+        let _ = writeln!(s, "}}");
+        s
+    };
+
+    let pos_65_cap_src = build_65_cap_src(false);
+    let pos_cap_entry = write_source(&dir, "pos_65_caps.zil", &pos_65_cap_src);
+    assert_eq!(build_and_run_dual(&dir, &pos_cap_entry), 74);
+
+    let neg_65_cap_src = build_65_cap_src(true);
+    verify_both_reject("neg_65_caps", &neg_65_cap_src);
+}

@@ -10,6 +10,7 @@
 
 mod build;
 mod diag;
+mod domain_borrow_deps;
 mod drop_elab;
 mod effective_sig;
 mod incremental;

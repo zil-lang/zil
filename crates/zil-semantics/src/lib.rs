@@ -913,8 +913,9 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
                                         && let PlaceRoot::Local(rl) = closure.root
                                         && let Some(FieldFlow::Known(rf)) =
                                             local_fields.get(rl.index())
+                                        && rf.len() <= 64
                                     {
-                                        let max_bit = if rf.len() >= 64 {
+                                        let max_bit = if rf.len() == 64 {
                                             u64::MAX
                                         } else {
                                             (1u64 << rf.len()) - 1
@@ -1034,8 +1035,9 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
                                             local_cap_fields.get(rl.index()),
                                         )
                                         && rfp.len() == rfc.len()
+                                        && rfp.len() <= 64
                                     {
-                                        let max_bit = if rfp.len() >= 64 {
+                                        let max_bit = if rfp.len() == 64 {
                                             u64::MAX
                                         } else {
                                             (1u64 << rfp.len()) - 1
