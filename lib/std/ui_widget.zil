@@ -723,6 +723,8 @@ pub struct ListViewWidget<@w> {
     pub focused: bool;
     pub mounted: bool;
     pub scroll_events: i64;
+    pub bound_ids: Vec<i64>;
+    pub bound_labels: Vec<string.String>;
 }
 
 impl<@w> ListViewWidget<@w> {
@@ -741,7 +743,108 @@ impl<@w> ListViewWidget<@w> {
             focused: false,
             mounted: false,
             scroll_events: 0,
+            bound_ids: Vec.new(),
+            bound_labels: Vec.new(),
         }
+    }
+
+    pub fn bind_rows(self~, ids: Vec<i64>, labels: Vec<string.String>) {
+        var next_ids = ids
+        var next_labels = labels
+        let count = if next_ids.len() < next_labels.len() { next_ids.len() } else { next_labels.len() }
+        while next_ids.len() > count {
+            let _ = next_ids.pop()
+        }
+        while next_labels.len() > count {
+            let _ = next_labels.pop()
+        }
+        self.bound_ids = next_ids
+        self.bound_labels = next_labels
+        self.total_items = count
+        if self.selected >= count {
+            self.selected = -1
+        }
+        self.sync_window()
+    }
+
+    pub fn append_bound_rows(self~, ids: Vec<i64>, labels: Vec<string.String>) {
+        var rem_ids = ids
+        var rem_labels = labels
+        let count = if rem_ids.len() < rem_labels.len() { rem_ids.len() } else { rem_labels.len() }
+        if count <= 0 {
+            return
+        }
+        while rem_labels.len() > count {
+            let _ = rem_labels.pop()
+        }
+        var rev_labels: Vec<string.String> = Vec.new()
+        let _ = rev_labels.reserve(count)
+        while rem_labels.len() > 0 {
+            rem_labels.pop() match {
+                Option.Some(s) => { rev_labels.push(s) }
+                Option.None() => { break }
+            }
+        }
+        let next_id_cap = self.bound_ids.len() + count
+        let next_label_cap = self.bound_labels.len() + count
+        let _ = self.bound_ids.reserve(next_id_cap)
+        let _ = self.bound_labels.reserve(next_label_cap)
+        var i: i64 = 0
+        while i < count {
+            let item_id: i64 = rem_ids.at(i).*
+            self.bound_ids.push(item_id)
+            rev_labels.pop() match {
+                Option.Some(s) => { self.bound_labels.push(s) }
+                Option.None() => { break }
+            }
+            i += 1
+        }
+        let n_ids = self.bound_ids.len()
+        let n_labels = self.bound_labels.len()
+        self.total_items = if n_ids < n_labels { n_ids } else { n_labels }
+        self.sync_window()
+    }
+
+    pub fn clear_bound_rows(self~) {
+        self.bound_ids = Vec.new()
+        self.bound_labels = Vec.new()
+    }
+
+    pub fn bound_row_count(self^) -> i64 {
+        let n_ids = self.bound_ids.len()
+        let n_labels = self.bound_labels.len()
+        return if n_ids < n_labels { n_ids } else { n_labels }
+    }
+
+    pub fn row_item_id(self^, row_idx: i64) -> i64 {
+        if row_idx < 0 || row_idx >= self.total_items {
+            return -1
+        }
+        if row_idx < self.bound_ids.len() {
+            return self.bound_ids.at(row_idx).*
+        }
+        return row_idx
+    }
+
+    pub fn row_label_bytes<@a>(self^a, row_idx: i64) -> Option<[u8]^a> {
+        if row_idx >= 0 && row_idx < self.bound_labels.len() {
+            return Option::<[u8]^a>.Some(string.as_bytes(self.bound_labels.at(row_idx)))
+        }
+        return Option::<[u8]^a>.None()
+    }
+
+    pub fn row_label<@a>(self^a, row_idx: i64) -> Option<string.Str<@a>> {
+        if row_idx >= 0 && row_idx < self.bound_labels.len() {
+            return Option::<string.Str<@a>>.Some(string.as_str(self.bound_labels.at(row_idx)))
+        }
+        return Option::<string.Str<@a>>.None()
+    }
+
+    pub fn selected_item_id(self^) -> i64 {
+        if self.selected < 0 || self.selected >= self.total_items {
+            return -1
+        }
+        return self.row_item_id(self.selected)
     }
 
     pub fn visible_window(self^) -> (i64, i64) {
@@ -870,11 +973,16 @@ impl<@w> UiWidget<@w> for ListViewWidget<@w> {
                 row_bg = raster.Color.rgb(255u8, 255u8, 255u8)
             }
             list.fill_rect(row_rect, row_bg, false)
-            var label = make_string_or_empty("row_", 64)
-            let dec = int.format_i64(row)
-            let _ = string.append(label~, dec.bytes[0..dec.len]^, 64)
             let text_rect = inset_or_self(row_rect, layout.Insets.symmetric(6, 4))
-            list.draw_text(text_rect, label, raster.Color.rgb(24u8, 28u8, 36u8))
+            let text_color = raster.Color.rgb(24u8, 28u8, 36u8)
+            if self.bound_labels.len() > 0 && row >= 0 && row < self.bound_labels.len() {
+                list.draw_text_bytes(text_rect, string.as_bytes(self.bound_labels.at(row)), text_color)
+            } else {
+                var label = make_string_or_empty("row_", 64)
+                let dec = int.format_i64(row)
+                let _ = string.append(label~, dec.bytes[0..dec.len]^, 64)
+                list.draw_text(text_rect, label, text_color)
+            }
             row += 1
         }
         if bar_w > 0 {
