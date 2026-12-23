@@ -1,0 +1,922 @@
+//! Dual-backend (`clang-o0`, `clang-o2`, and `llvmapi-o0`/`llvmapi-o2` when
+//! `llvm-api` is enabled) native integration tests for ZUI core stdlib
+//! infrastructure:
+//! - `std.ui_layout` (`Insets`, `Align`, `FlexAxis`, `FlexItem`, `layout_flex`,
+//!   `Rect` methods, `ScrollViewport`, `compute_scrollbar_thumb`)
+//! - `std.ui_raster` (`Surface`, `PaintList`, `PaintCmd`, nested `PushClip`/`PopClip`,
+//!   exact pixel bounds, stride padding preservation, deterministic checksums)
+//! - `std.ui_input` (`KeyCode`, `Modifiers`, `InputEvent`, clip/z-order `hit_test`,
+//!   `FocusManager` Tab / Shift+Tab / pointer transfer / blur / unregister)
+//! - `std.ui_widget` (`UiWidget<@w>`, `dyn UiWidget<@w>@w`, `#UiWidget<@w>^`,
+//!   `(dyn Fn^() -> void)@w`, `ButtonWidget`, `CheckboxWidget`, `TextInputWidget`,
+//!   `ListViewWidget`, `WidgetHost<@w>` lifecycle `mounted == unmounted`, and
+//!   cooperative multi-task integration inside `serial @w { ... }`).
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use zil_base::ResultCategory;
+use zil_driver::{
+    CodegenOptions, CompilationSession, CompileOptions, NativeBackend, Optimization, Stage,
+};
+
+static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn temp_dir(name: &str) -> PathBuf {
+    let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "zil-zui-widgets-core-{name}-{}-{seq}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn write_source(dir: &Path, filename: &str, src: &str) -> PathBuf {
+    let path = dir.join(filename);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("create parent dirs");
+    }
+    std::fs::write(&path, src).expect("write source");
+    path
+}
+
+fn dual_configs() -> Vec<(&'static str, NativeBackend, Optimization)> {
+    let mut configs = vec![
+        ("clang-o0", NativeBackend::Clang, Optimization::O0),
+        ("clang-o2", NativeBackend::Clang, Optimization::O2),
+    ];
+    if cfg!(feature = "llvm-api") {
+        configs.push(("llvmapi-o0", NativeBackend::LlvmApi, Optimization::O0));
+        configs.push(("llvmapi-o2", NativeBackend::LlvmApi, Optimization::O2));
+    }
+    configs
+}
+
+fn build_and_run_dual(dir: &Path, entry: &Path) -> i32 {
+    let mut expected_code = None;
+    for (label, backend, opt) in dual_configs() {
+        let exe = dir.join(format!("bin-{label}{}", std::env::consts::EXE_SUFFIX));
+        let mut session = CompilationSession::new();
+        let opts = CompileOptions {
+            stop_after: Stage::Build,
+            optimization: opt,
+            backend,
+            output: Some(exe.clone()),
+            codegen: CodegenOptions { units: 1, jobs: 1 },
+            ..CompileOptions::default()
+        };
+        let report = session.compile_path(entry, &opts);
+        assert_eq!(
+            report.status,
+            ResultCategory::Success,
+            "build failed for {} ({label}): {:?}",
+            entry.display(),
+            report.diagnostics
+        );
+        assert_eq!(
+            report.verification_runs, 1,
+            "expected independent verify run ({label})"
+        );
+
+        let out = Command::new(&exe)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap_or_else(|e| panic!("failed to run {}: {e}", exe.display()));
+        assert!(
+            out.stderr.is_empty(),
+            "unexpected stderr ({label}): {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let code = out.status.code().unwrap_or(-1);
+        if let Some(prev) = expected_code {
+            assert_eq!(code, prev, "exit code mismatch on {label}");
+        } else {
+            expected_code = Some(code);
+        }
+    }
+    expected_code.expect("at least one backend ran")
+}
+
+#[test]
+fn zui_flex_layout_insets_align_scroll_viewport_and_clip_dual_backend() {
+    let dir = temp_dir("flex-layout");
+    let src = r#"
+import std.ui_layout as layout
+
+fn main() -> i32!layout.Error {
+    // 1. Rect methods: inset, intersect, contains, right, bottom, is_empty
+    let outer = layout.Rect.new(10, 20, 320, 140)
+    if !outer.is_valid() || outer.is_empty() || outer.right() != 330 || outer.bottom() != 160 {
+        return 1
+    }
+    let padded = outer.inset(layout.Insets.symmetric(10, 20))!
+    if padded.x != 20 || padded.y != 40 || padded.width != 300 || padded.height != 100 {
+        return 2
+    }
+    if !padded.contains(20, 40) || !padded.contains(319, 139) || padded.contains(320, 139) {
+        return 3
+    }
+    let clipped = padded.intersect(layout.Rect.new(300, 30, 50, 40))!
+    if clipped.x != 300 || clipped.y != 40 || clipped.width != 20 || clipped.height != 30 {
+        return 4
+    }
+    let clamped_empty = layout.Rect.new(5, 5, 10, 10).inset(layout.Insets.all(20))!
+    if !clamped_empty.is_empty() || clamped_empty.x != 15 || clamped_empty.y != 15 {
+        return 5
+    }
+
+    // 2. FlexAxis.Row with proportional grow (1:2), cap redistribution, gap, cross Align.Center
+    let row_items = [
+        layout.FlexItem.fixed_with_cross(40, 20),
+        layout.FlexItem.flexible(20, 60, 1, 20).with_cross(40),
+        layout.FlexItem.flexible(20, 300, 2, 20).with_cross(50),
+    ]
+    var row_out = [layout.Rect.empty(), layout.Rect.empty(), layout.Rect.empty()]
+    // padded.width = 300, 2 gaps of 10 => available = 280
+    // fixed=40, base1=20, base2=20 => spare=200; grow 1:2 -> item1 capped at 60 (+40), item2 gets +160 => 180
+    layout.layout_flex(
+        padded,
+        layout.FlexAxis.Row,
+        row_items[..]^,
+        10,
+        layout.Align.Start,
+        layout.Align.Center,
+        row_out[..]~,
+    )!
+    if row_out[0].x != 20 || row_out[0].width != 40 || row_out[0].y != 80 || row_out[0].height != 20 {
+        return 10
+    }
+    if row_out[1].x != 70 || row_out[1].width != 60 || row_out[1].y != 70 || row_out[1].height != 40 {
+        return 11
+    }
+    if row_out[2].x != 140 || row_out[2].width != 180 || row_out[2].y != 65 || row_out[2].height != 50 {
+        return 12
+    }
+
+    // 3. FlexAxis.Column with Align.End main alignment & Align.End cross alignment
+    let col_items = [
+        layout.FlexItem.fixed_with_cross(20, 50),
+        layout.FlexItem.fixed_with_cross(30, 80),
+    ]
+    var col_out = [layout.Rect.empty(), layout.Rect.empty()]
+    // padded.height = 100, gap = 10 => available = 90, used = 50, leftover = 40
+    layout.layout_flex(
+        padded,
+        layout.FlexAxis.Column,
+        col_items[..]^,
+        10,
+        layout.Align.End,
+        layout.Align.End,
+        col_out[..]~,
+    )!
+    if col_out[0].y != 80 || col_out[0].height != 20 || col_out[0].x != 270 || col_out[0].width != 50 {
+        return 13
+    }
+    if col_out[1].y != 110 || col_out[1].height != 30 || col_out[1].x != 240 || col_out[1].width != 80 {
+        return 14
+    }
+
+    // 4. Basis shrinkage when sum(basis) > available >= sum(min)
+    let shrink_items = [
+        layout.FlexItem.flexible(20, 100, 0, 80),
+        layout.FlexItem.flexible(20, 100, 0, 80),
+    ]
+    var shrink_out = [layout.Rect.empty(), layout.Rect.empty()]
+    layout.layout_flex(
+        layout.Rect.new(0, 0, 100, 30),
+        layout.FlexAxis.Row,
+        shrink_items[..]^,
+        0,
+        layout.Align.Start,
+        layout.Align.Stretch,
+        shrink_out[..]~,
+    )!
+    if shrink_out[0].width != 50 || shrink_out[1].width != 50 || shrink_out[1].x != 50 || shrink_out[0].height != 30 {
+        return 15
+    }
+
+    // 5. ScrollViewport & compute_scrollbar_thumb
+    var vp = layout.ScrollViewport.new(layout.Rect.new(0, 40, 200, 120), 2400, -50)!
+    if vp.scroll_y != 0 || vp.max_scroll_y != 2280 {
+        return 20
+    }
+    let (f0, l0) = vp.visible_range(24, 100)
+    if f0 != 0 || l0 != 5 {
+        return 21
+    }
+    let _ = vp.scroll_by(500)
+    if vp.scroll_y != 500 {
+        return 22
+    }
+    let (f1, l1) = vp.visible_range(24, 100)
+    if f1 != 20 || l1 != 26 {
+        return 23
+    }
+    let row21 = vp.item_rect(21, 24)
+    if row21.x != 0 || row21.y != 44 || row21.width != 200 || row21.height != 24 {
+        return 24
+    }
+
+    let track = layout.Rect.new(200, 40, 12, 120)
+    let thumb_top = layout.compute_scrollbar_thumb(track, 120, 2400, 0, 20)!
+    let thumb_bot = layout.compute_scrollbar_thumb(track, 120, 2400, 2280, 20)!
+    if thumb_top.height != 20 || thumb_top.y != 40 {
+        return 25
+    }
+    if thumb_bot.height != 20 || thumb_bot.y != 140 {
+        return 26
+    }
+
+    // 6. Error propagation checks (bad gap, bad output len)
+    var mut_bad_out = [layout.Rect.empty()]
+    var rejected_output = false
+    layout.layout_flex(
+        padded,
+        layout.FlexAxis.Row,
+        col_items[..]^,
+        0,
+        layout.Align.Start,
+        layout.Align.Stretch,
+        mut_bad_out[..]~,
+    ) match {
+        .ok(_) => {}
+        .err(e) => {
+            e match {
+                layout.Error.Output() => { rejected_output = true }
+                _ => {}
+            }
+        }
+    }
+    if !rejected_output {
+        return 27
+    }
+
+    return 0
+}
+"#;
+    let entry = write_source(&dir, "main.zil", src);
+    assert_eq!(build_and_run_dual(&dir, &entry), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn zui_paint_list_nested_clip_stack_rasterization_and_checksum_dual_backend() {
+    let dir = temp_dir("paint-clip");
+    let src = r#"
+import std.ui_layout as layout
+import std.ui_raster as raster
+
+fn build_scene(label: [u8]^) -> raster.PaintList {
+    var list = raster.PaintList.new()
+    // Base fill: dark gray
+    list.fill_rect(layout.Rect.new(0, 0, 64, 48), raster.Color.rgb(10u8, 20u8, 30u8), false)
+
+    // Outer clip: [8..48) x [6..38)
+    list.push_clip(layout.Rect.new(8, 6, 40, 32))
+    // Fill larger than outer clip -> must stay inside [8..48) x [6..38)
+    list.fill_rect(layout.Rect.new(0, 0, 64, 48), raster.Color.rgb(40u8, 60u8, 80u8), false)
+
+    // Nested inner clip: [16..36) x [12..30) (strict subset of outer)
+    list.push_clip(layout.Rect.new(16, 12, 20, 18))
+    // Fill larger than inner clip -> must stay inside [16..36) x [12..30)
+    list.fill_rect(layout.Rect.new(10, 8, 40, 30), raster.Color.rgb(180u8, 50u8, 60u8), false)
+    list.stroke_rect(layout.Rect.new(16, 12, 20, 18), raster.Color.rgb(255u8, 255u8, 255u8), 1, false)
+    list.draw_text_bytes(layout.Rect.new(18, 15, 24, 10), label, raster.Color.rgb(250u8, 240u8, 120u8))
+    list.focus_ring(layout.Rect.new(14, 10, 24, 22), raster.Color.rgb(255u8, 200u8, 0u8), 2)
+    list.pop_clip()
+
+    // After popping inner clip, outer clip [8..48) x [6..38) is active again.
+    // Draw near bottom-right of outer clip extending outside outer clip.
+    list.fill_rect(layout.Rect.new(44, 34, 10, 10), raster.Color.rgb(0u8, 200u8, 100u8), false)
+    list.pop_clip()
+    return list
+}
+
+fn main() -> i32!raster.Error {
+    var surf1 = raster.Surface.new(64, 48)!
+    var surf2 = raster.Surface.new(64, 48)!
+    var surf3 = raster.Surface.new(64, 48)!
+
+    let scene_a = build_scene("ZIL")
+    let scene_b = build_scene("ZUI")
+
+    let sum1 = raster.rasterize_paint_list(surf1~, scene_a^)!
+    let sum2 = raster.rasterize_paint_list(surf2~, scene_a^)!
+    let sum3 = raster.rasterize_paint_list(surf3~, scene_b^)!
+
+    // Deterministic checksum invariant: identical command streams produce identical hashes.
+    if sum1 == 0u64 || sum1 != sum2 || sum1 != surf1.checksum() {
+        return 1
+    }
+    // Text difference must change rendered pixels & checksum.
+    if sum1 == sum3 {
+        return 2
+    }
+
+    // Outside outer clip [8..48) x [6..38) must remain base color (10,20,30,255).
+    let base = raster.Color.rgb(10u8, 20u8, 30u8)
+    if !surf1.pixel(7, 6)!.eq(base) || !surf1.pixel(8, 5)!.eq(base) || !surf1.pixel(48, 37)!.eq(base) || !surf1.pixel(47, 38)!.eq(base) {
+        return 3
+    }
+
+    // Inside outer clip but outside inner clip [16..36) x [12..30) must be outer fill (40,60,80,255)
+    // and NEVER touched by the inner FillRect or FocusRing!
+    let outer_c = raster.Color.rgb(40u8, 60u8, 80u8)
+    if !surf1.pixel(8, 6)!.eq(outer_c) || !surf1.pixel(15, 12)!.eq(outer_c) || !surf1.pixel(16, 11)!.eq(outer_c) || !surf1.pixel(36, 15)!.eq(outer_c) {
+        return 4
+    }
+
+    // Inside inner clip border: StrokeRect drew white (255,255,255,255) at (16,12), then FocusRing clipped at (16,12)
+    // Wait: FocusRing on (14,10,24,22) has 2px edges at x=14..16,36..38 and y=10..12,30..32 -> outside [16..36)x[12..30),
+    // so inner border pixel (16,12) MUST be exact white (255,255,255,255) and interior (17,13) MUST be (180,50,60,255)!
+    if !surf1.pixel(16, 12)!.eq(raster.Color.rgb(255u8, 255u8, 255u8)) {
+        return 5
+    }
+    if !surf1.pixel(17, 13)!.eq(raster.Color.rgb(180u8, 50u8, 60u8)) {
+        return 6
+    }
+
+    // After popping inner clip, green fill at (44,34,10,10) must be clipped to [44..48) x [34..38).
+    let green = raster.Color.rgb(0u8, 200u8, 100u8)
+    if !surf1.pixel(44, 34)!.eq(green) || !surf1.pixel(47, 37)!.eq(green) || !surf1.pixel(48, 37)!.eq(base) || !surf1.pixel(47, 38)!.eq(base) {
+        return 7
+    }
+
+    // Unbalanced PopClip must fail with Error.Invalid.
+    var bad_pop = raster.PaintList.new()
+    bad_pop.pop_clip()
+    var pop_err = false
+    raster.rasterize_paint_list(surf1~, bad_pop^) match {
+        .ok(_) => {}
+        .err(e) => {
+            e match {
+                raster.Error.Invalid() => { pop_err = true }
+                _ => {}
+            }
+        }
+    }
+    if !pop_err {
+        return 8
+    }
+
+    // Unclosed PushClip must fail with Error.Invalid.
+    var bad_push = raster.PaintList.new()
+    bad_push.push_clip(layout.Rect.new(0, 0, 10, 10))
+    var push_err = false
+    raster.rasterize_paint_list(surf1~, bad_push^) match {
+        .ok(_) => {}
+        .err(e) => {
+            e match {
+                raster.Error.Invalid() => { push_err = true }
+                _ => {}
+            }
+        }
+    }
+    if !push_err {
+        return 9
+    }
+
+    // Raw framebuffer with padded stride must never clobber row padding bytes.
+    var raw: Vec<u8> = Vec.new()
+    var k: i64 = 0
+    // 4x2 pixels with stride=20 (4 bytes padding per row) => 40 bytes
+    while k < 40 {
+        raw.push(0u8)
+        k += 1
+    }
+    raw.at_mut(16).* = 77u8
+    raw.at_mut(17).* = 88u8
+    raw.at_mut(36).* = 99u8
+    var small = raster.PaintList.new()
+    small.fill_rect(layout.Rect.new(0, 0, 4, 2), raster.Color.rgb(12u8, 34u8, 56u8), false)
+    let raw_sum = raster.rasterize_paint_list_into(raw.as_mut_slice(), 4, 2, 20, small^)!
+    if raw_sum == 0u64 || raw.at(16).* != 77u8 || raw.at(17).* != 88u8 || raw.at(36).* != 99u8 {
+        return 10
+    }
+
+    return 0
+}
+"#;
+    let entry = write_source(&dir, "main.zil", src);
+    assert_eq!(build_and_run_dual(&dir, &entry), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn zui_focus_manager_and_clip_zorder_hit_test_dual_backend() {
+    let dir = temp_dir("focus-hit");
+    let src = r#"
+import std.ui_input as input
+import std.ui_layout as layout
+
+fn expect_some(opt: Option<i64>, expected: i64) -> bool {
+    return opt match {
+        Option.Some(v) => v == expected,
+        Option.None() => false,
+    }
+}
+
+fn expect_none(opt: Option<i64>) -> bool {
+    return opt match {
+        Option.Some(_) => false,
+        Option.None() => true,
+    }
+}
+
+fn main() -> i32 {
+    // 1. FocusManager registration, Tab / Shift+Tab, set_focus, blur, unregister, change counter
+    var fm = input.FocusManager.new()
+    if !fm.register(10) || !fm.register(20) || !fm.register(30) {
+        return 1
+    }
+    if fm.register(20) || fm.len() != 3 || fm.change_count() != 0 {
+        return 2
+    }
+    if !expect_none(fm.focused_id()) {
+        return 3
+    }
+
+    // Tab forward: None -> 10 -> 20 -> 30 -> 10
+    if !expect_some(fm.focus_next(), 10) || !fm.is_focused(10) || fm.change_count() != 1 {
+        return 4
+    }
+    if !fm.handle_key(input.KeyCode.Tab(), input.Modifiers.none()) || !fm.is_focused(20) || fm.change_count() != 2 {
+        return 5
+    }
+    if !expect_some(fm.focus_next(), 30) || fm.change_count() != 3 {
+        return 6
+    }
+    if !expect_some(fm.focus_next(), 10) || fm.change_count() != 4 {
+        return 7
+    }
+
+    // Shift+Tab backward: 10 -> 30 -> 20
+    if !fm.handle_key(input.KeyCode.Tab(), input.Modifiers.shift_only()) || !fm.is_focused(30) || fm.change_count() != 5 {
+        return 8
+    }
+    if !expect_some(fm.focus_prev(), 20) || fm.change_count() != 6 {
+        return 9
+    }
+
+    // Redundant set_focus does not increment change_count; unregistered returns false.
+    if fm.set_focus(20) || fm.set_focus(999) || fm.change_count() != 6 {
+        return 10
+    }
+    if !fm.set_focus(10) || fm.change_count() != 7 {
+        return 11
+    }
+    if !fm.blur() || !expect_none(fm.focused_id()) || fm.change_count() != 8 {
+        return 12
+    }
+    if fm.blur() || fm.change_count() != 8 {
+        return 13
+    }
+
+    // Unregister currently focused widget blurs and removes from tab order.
+    if !fm.set_focus(20) || fm.change_count() != 9 {
+        return 14
+    }
+    if !fm.unregister(20) || !expect_none(fm.focused_id()) || fm.change_count() != 10 || fm.len() != 2 {
+        return 15
+    }
+    if !expect_some(fm.focus_next(), 10) || !expect_some(fm.focus_next(), 30) {
+        return 16
+    }
+
+    // 2. Clip-aware, z-order-aware hit_test
+    let full_clip = layout.Rect.new(0, 0, 200, 200)
+    let small_clip = layout.Rect.new(0, 0, 50, 50)
+    let regions = [
+        // High z-order overlay (id=100), clipped to [0..50)x[0..50)
+        input.HitRegion.new(100, layout.Rect.new(10, 10, 100, 100), small_clip, 10),
+        // Base panel (id=101), lower z-order, full clip
+        input.HitRegion.new(101, layout.Rect.new(0, 0, 150, 150), full_clip, 1),
+        // Disabled top-most region (id=102) -> must be ignored
+        input.HitRegion {
+            widget_id: 102,
+            bounds: layout.Rect.new(0, 0, 200, 200),
+            clip: full_clip,
+            z_order: 99,
+            enabled: false,
+        },
+        // Sibling panel at same z-order=1 later in paint order (id=103)
+        input.HitRegion.new(103, layout.Rect.new(80, 80, 60, 60), full_clip, 1),
+    ]
+
+    // Inside both 100's bounds & clip: z=10 beats z=1
+    if !expect_some(input.hit_test(regions[..]^, 25, 25), 100) {
+        return 20
+    }
+    // Inside 100's bounds (60, 60) but OUTSIDE 100's clip [0..50): falls through to 101!
+    if !expect_some(input.hit_test(regions[..]^, 60, 60), 101) {
+        return 21
+    }
+    // Inside both 101 and 103 (same z=1): later-painted 103 wins!
+    if !expect_some(input.hit_test(regions[..]^, 90, 90), 103) {
+        return 22
+    }
+    // Outside all enabled regions
+    if !expect_none(input.hit_test(regions[..]^, 180, 180)) {
+        return 23
+    }
+
+    return 0
+}
+"#;
+    let entry = write_source(&dir, "main.zil", src);
+    assert_eq!(build_and_run_dual(&dir, &entry), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn zui_widget_host_lifecycle_standard_widgets_and_serial_scope_dual_backend() {
+    let dir = temp_dir("widget-host-serial");
+    let src = r#"
+import std.task
+import std.ui_input as input
+import std.ui_layout as layout
+import std.ui_raster as raster
+import std.ui_widget as widget
+
+fn bytes_eq(a: [u8]^, b: [u8]^) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    var i: i64 = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn rasterize_to_checksum<@w>(host: widget.WidgetHost<@w>^, width: i64, height: i64) -> u64!raster.Error {
+    var surf = raster.Surface.new(width, height)!
+    return raster.rasterize_paint_list(surf~, host.paint_list^)
+}
+
+fn run_host_end_to_end() -> i32 {
+    var mounted_total: i64 = 0
+    var unmounted_total: i64 = 0
+    var cb_clicks: i64 = 0
+    var cb_toggles: i64 = 0
+    var frame_checksum_1: u64 = 0u64
+    var frame_checksum_2: u64 = 0u64
+
+    w: {
+        let click_counter = Cell.new(0i64)@w
+        let toggle_counter = Cell.new(0i64)@w
+
+        let on_btn: (dyn Fn^() -> void)@w = (move () => {
+            click_counter.set(click_counter.get() + 1)
+        })@w
+        let on_chk: (dyn Fn^() -> void)@w = (move () => {
+            toggle_counter.set(toggle_counter.get() + 1)
+        })@w
+
+        let btn = widget.ButtonWidget::<@w>.with_callback(1, "Apply", on_btn)@w
+        let chk = widget.CheckboxWidget::<@w>.with_callback(2, "Enabled", false, on_chk)@w
+        let txt = widget.TextInputWidget::<@w>.new(3, "", 64)@w
+        let list = widget.ListViewWidget::<@w>.new(4, 10000, 24)@w
+
+        // Exercise static `#UiWidget<@w>^` helper on concrete widget reference.
+        let btn_pref = widget.measure_widget(btn.*^, widget.Size.new(300, 400))
+        if btn_pref.width < 80 || btn_pref.height != 32 {
+            return 1
+        }
+
+        var host = widget.WidgetHost::<@w>.new()
+        let _ = host.mount_widget(btn)
+        let _ = host.mount_widget(chk)
+        let _ = host.mount_widget(txt)
+        let _ = host.mount_widget(list)
+
+        if host.widget_count() != 4 || host.lifecycle.mounted != 4 || host.lifecycle.live() != 4 {
+            return 2
+        }
+
+        let window = layout.Rect.new(0, 0, 320, 360)
+        host.layout_stack(window, layout.FlexAxis.Column, 8, layout.Align.Stretch) match {
+            .ok(_) => {}
+            .err(_) => { return 3 }
+        }
+
+        // Verify ListViewWidget bounded virtual window on 10,000 items.
+        let (vis_first, vis_last) = list.visible_window()
+        if vis_first != 0 || vis_last <= 0 || vis_last > 12 {
+            return 4
+        }
+
+        // 1. Hover & click ButtonWidget via pointer events -> activates callback & focuses btn.
+        let btn_cx = btn.bounds.x + 10
+        let btn_cy = btn.bounds.y + 10
+        let _ = host.dispatch_event(input.InputEvent.PointerMove(btn_cx, btn_cy))
+        if !btn.hovered {
+            return 5
+        }
+        let _ = host.dispatch_event(input.InputEvent.PointerDown(btn_cx, btn_cy, 0))
+        if !btn.pressed || !btn.focused || !host.focus.is_focused(1) {
+            return 6
+        }
+        let _ = host.dispatch_event(input.InputEvent.PointerUp(btn_cx, btn_cy, 0))
+        if btn.pressed || btn.clicks != 1 || click_counter.get() != 1 {
+            return 7
+        }
+
+        // Keyboard Enter on focused ButtonWidget activates it a second time.
+        let _ = host.dispatch_event(input.InputEvent.KeyDown(input.KeyCode.Enter(), input.Modifiers.none()))
+        if btn.clicks != 2 || click_counter.get() != 2 {
+            return 8
+        }
+
+        // 2. Tab -> CheckboxWidget -> Space toggles checked state & invokes callback.
+        let _ = host.dispatch_event(input.InputEvent.KeyDown(input.KeyCode.Tab(), input.Modifiers.none()))
+        if !host.focus.is_focused(2) || !chk.focused || btn.focused {
+            return 9
+        }
+        let _ = host.dispatch_event(input.InputEvent.KeyDown(input.KeyCode.Space(), input.Modifiers.none()))
+        if !chk.checked || chk.toggles != 1 || toggle_counter.get() != 1 {
+            return 10
+        }
+
+        // Pointer click on CheckboxWidget toggles it back off.
+        let _ = host.dispatch_event(input.InputEvent.PointerDown(chk.bounds.x + 8, chk.bounds.y + 8, 0))
+        if chk.checked || chk.toggles != 2 || toggle_counter.get() != 2 {
+            return 11
+        }
+
+        // 3. Tab -> TextInputWidget -> type "ZIL!", Backspace -> "ZIL", ArrowLeft + '0' -> "ZI0L".
+        let _ = host.dispatch_event(input.InputEvent.KeyDown(input.KeyCode.Tab(), input.Modifiers.none()))
+        if !host.focus.is_focused(3) || !txt.focused {
+            return 12
+        }
+        let _ = host.dispatch_event(input.InputEvent.KeyDown(input.KeyCode.Char(90u8), input.Modifiers.none()))
+        let _ = host.dispatch_event(input.InputEvent.KeyDown(input.KeyCode.Char(73u8), input.Modifiers.none()))
+        let _ = host.dispatch_event(input.InputEvent.KeyDown(input.KeyCode.Char(76u8), input.Modifiers.none()))
+        let _ = host.dispatch_event(input.InputEvent.KeyDown(input.KeyCode.Char(33u8), input.Modifiers.none()))
+        let _ = host.dispatch_event(input.InputEvent.KeyDown(input.KeyCode.Backspace(), input.Modifiers.none()))
+        if !bytes_eq(txt.text_bytes(), "ZIL") || txt.cursor_pos() != 3 || txt.edits != 5 {
+            return 13
+        }
+        let _ = host.dispatch_event(input.InputEvent.KeyDown(input.KeyCode.ArrowLeft(), input.Modifiers.none()))
+        let _ = host.dispatch_event(input.InputEvent.KeyDown(input.KeyCode.Char(48u8), input.Modifiers.none()))
+        if !bytes_eq(txt.text_bytes(), "ZI0L") || txt.cursor_pos() != 3 {
+            return 14
+        }
+
+        // 4. Tab -> ListViewWidget -> ArrowDown x3, ArrowUp x1, Wheel scroll 2400px.
+        let _ = host.dispatch_event(input.InputEvent.KeyDown(input.KeyCode.Tab(), input.Modifiers.none()))
+        if !host.focus.is_focused(4) || !list.focused {
+            return 15
+        }
+        let _ = host.dispatch_event(input.InputEvent.KeyDown(input.KeyCode.ArrowDown(), input.Modifiers.none()))
+        let _ = host.dispatch_event(input.InputEvent.KeyDown(input.KeyCode.ArrowDown(), input.Modifiers.none()))
+        let _ = host.dispatch_event(input.InputEvent.KeyDown(input.KeyCode.ArrowDown(), input.Modifiers.none()))
+        let _ = host.dispatch_event(input.InputEvent.KeyDown(input.KeyCode.ArrowUp(), input.Modifiers.none()))
+        if list.selected_index() != 1 {
+            return 16
+        }
+        let _ = host.dispatch_event(input.InputEvent.Wheel(list.bounds.x + 10, list.bounds.y + 10, 2400))
+        let (sf, sl) = list.visible_window()
+        if list.scroll_offset() != 2400 || sf != 100 || (sl - sf) <= 0 || (sl - sf) > 12 {
+            return 17
+        }
+
+        // 5. Paint & software-rasterize deterministically.
+        host.paint(window)
+        if host.paint_list.len() < 12 {
+            return 18
+        }
+        rasterize_to_checksum(host^, 320, 360) match {
+            .ok(h) => { frame_checksum_1 = h }
+            .err(_) => { return 19 }
+        }
+        rasterize_to_checksum(host^, 320, 360) match {
+            .ok(h) => { frame_checksum_2 = h }
+            .err(_) => { return 20 }
+        }
+
+        cb_clicks = click_counter.get()
+        cb_toggles = toggle_counter.get()
+
+        // 6. Teardown: unmount_all proves mounted == unmounted and resets mounted flags.
+        let d_btn: dyn widget.UiWidget<@w>@w = btn
+        let d_chk: dyn widget.UiWidget<@w>@w = chk
+        let d_txt: dyn widget.UiWidget<@w>@w = txt
+        let d_list: dyn widget.UiWidget<@w>@w = list
+        host.unmount_all()
+        mounted_total = host.lifecycle.mounted
+        unmounted_total = host.lifecycle.unmounted
+        if d_btn.is_mounted() || d_chk.is_mounted() || d_txt.is_mounted() || d_list.is_mounted() {
+            return 21
+        }
+        if btn.mounted || chk.mounted || txt.mounted || list.mounted {
+            return 25
+        }
+    }
+
+    if mounted_total != 4 || unmounted_total != 4 || mounted_total != unmounted_total {
+        return 22
+    }
+    if cb_clicks != 2 || cb_toggles != 2 {
+        return 23
+    }
+    if frame_checksum_1 == 0u64 || frame_checksum_1 != frame_checksum_2 {
+        return 24
+    }
+    return 0
+}
+
+fn run_serial_scope_integration() -> i32 {
+    var final_clicks: i64 = 0
+    var final_checked: bool = false
+    var final_text_ok: bool = false
+    var final_list_scroll: i64 = 0
+    var final_balanced: bool = false
+    var final_sum: u64 = 0u64
+
+    w: {
+        let cb_hits = Cell.new(0i64)@w
+        let on_click: (dyn Fn^() -> void)@w = (move () => {
+            yield_now()
+            cb_hits.set(cb_hits.get() + 1)
+        })@w
+
+        let btn = widget.ButtonWidget::<@w>.with_callback(10, "Run", on_click)@w
+        let chk = widget.CheckboxWidget::<@w>.new(20, "Auto", false)@w
+        let txt = widget.TextInputWidget::<@w>.new(30, "", 32)@w
+        let list = widget.ListViewWidget::<@w>.new(40, 500, 20)@w
+        let host = widget.WidgetHost::<@w>.new()@w
+
+        let _ = host.mount_widget(btn)
+        let _ = host.mount_widget(chk)
+        let _ = host.mount_widget(txt)
+        let _ = host.mount_widget(list)
+
+        let bounds = layout.Rect.new(0, 0, 260, 360)
+        host.layout_stack(bounds, layout.FlexAxis.Column, 6, layout.Align.Stretch) match {
+            .ok(_) => {}
+            .err(_) => { return 50 }
+        }
+
+        // Cooperative multi-task UI interaction inside `serial @w {}` without Mutex.
+        // `dispatch_scoped` takes `host: WidgetHost<@w>@w` by scope pointer (no held borrow
+        // across suspension), so suspending `(dyn Fn^() -> void)@w` callbacks work seamlessly!
+        serial @w {
+            go {
+                let _ = widget.WidgetHost::<@w>.dispatch_scoped(host, input.InputEvent.PointerDown(btn.bounds.x + 5, btn.bounds.y + 5, 0))
+                yield_now()
+                let _ = widget.WidgetHost::<@w>.dispatch_scoped(host, input.InputEvent.PointerUp(btn.bounds.x + 5, btn.bounds.y + 5, 0))
+                let _ = widget.WidgetHost::<@w>.dispatch_scoped(host, input.InputEvent.KeyDown(input.KeyCode.Space(), input.Modifiers.none()))
+            }
+
+            go {
+                task.sleep_ms(6)
+                let _ = widget.WidgetHost::<@w>.dispatch_scoped(host, input.InputEvent.PointerDown(chk.bounds.x + 5, chk.bounds.y + 5, 0))
+                yield_now()
+                let _ = widget.WidgetHost::<@w>.dispatch_scoped(host, input.InputEvent.Wheel(list.bounds.x + 5, list.bounds.y + 5, 200))
+            }
+
+            go {
+                task.sleep_ms(14)
+                let _ = widget.WidgetHost::<@w>.dispatch_scoped(host, input.InputEvent.PointerDown(txt.bounds.x + 5, txt.bounds.y + 5, 0))
+                let _ = widget.WidgetHost::<@w>.dispatch_scoped(host, input.InputEvent.KeyDown(input.KeyCode.Char(79u8), input.Modifiers.none()))
+                let _ = widget.WidgetHost::<@w>.dispatch_scoped(host, input.InputEvent.KeyDown(input.KeyCode.Char(75u8), input.Modifiers.none()))
+            }
+        }
+
+        host.paint(bounds)
+        raster.Surface.new(260, 360) match {
+            .ok(s) => {
+                var surf = s
+                host.rasterize(surf~) match {
+                    .ok(h) => { final_sum = h }
+                    .err(_) => { return 51 }
+                }
+            }
+            .err(_) => { return 51 }
+        }
+
+        final_clicks = cb_hits.get()
+        final_checked = chk.checked
+        final_text_ok = bytes_eq(txt.text_bytes(), "OK")
+        final_list_scroll = list.scroll_offset()
+
+        host.unmount_all()
+        final_balanced = host.lifecycle.is_balanced() && host.lifecycle.mounted == 4
+    }
+
+    if final_clicks != 2 { return 52 }
+    if !final_checked { return 53 }
+    if !final_text_ok { return 54 }
+    if final_list_scroll != 200 { return 55 }
+    if !final_balanced { return 56 }
+    if final_sum == 0u64 { return 57 }
+    return 0
+}
+
+fn main() -> i32 {
+    let rc1 = run_host_end_to_end()
+    if rc1 != 0 {
+        return rc1
+    }
+    let rc2 = run_serial_scope_integration()
+    if rc2 != 0 {
+        return rc2
+    }
+    return 0
+}
+"#;
+    let entry = write_source(&dir, "main.zil", src);
+    assert_eq!(build_and_run_dual(&dir, &entry), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn zui_widget_host_flex_layout_shift_tab_and_partial_unmount_dual_backend() {
+    let dir = temp_dir("widget-host-flex-unmount");
+    let src = r#"
+import std.ui_input as input
+import std.ui_layout as layout
+import std.ui_widget as widget
+
+fn main() -> i32 {
+    var mounted_total: i64 = 0
+    var unmounted_total: i64 = 0
+
+    w: {
+        let b1 = widget.ButtonWidget::<@w>.new(101, "One")@w
+        let b2 = widget.ButtonWidget::<@w>.new(102, "Two")@w
+        let b3 = widget.ButtonWidget::<@w>.new(103, "Three")@w
+
+        var host = widget.WidgetHost::<@w>.new()
+        let _ = host.mount_widget(b1)
+        let _ = host.mount_widget(b2)
+        let _ = host.mount_widget(b3)
+
+        var items: Vec<layout.FlexItem> = Vec.new()
+        items.push(layout.FlexItem.fixed(60))
+        items.push(layout.FlexItem.flexible(40, 200, 1, 40))
+        items.push(layout.FlexItem.flexible(40, 200, 2, 40))
+        // Row width=300, 2 gaps of 15 => available=270; fixed=60, bases=40+40 -> spare=130 -> 1:2 = 43+86 (+1 rem => 44+86) => 84, 126
+        host.layout_flex_items(
+            layout.Rect.new(0, 0, 300, 40),
+            layout.FlexAxis.Row,
+            items,
+            15,
+            layout.Align.Start,
+            layout.Align.Stretch,
+        ) match {
+            .ok(_) => {}
+            .err(_) => { return 1 }
+        }
+        if b1.bounds.width != 60 || b2.bounds.width != 84 || b3.bounds.width != 126 {
+            return 2
+        }
+
+        // Shift+Tab from unfocused focuses last widget (103), then 102, then 101.
+        let _ = host.dispatch_event(input.InputEvent.KeyDown(input.KeyCode.Tab(), input.Modifiers.shift_only()))
+        if !host.focus.is_focused(103) || !b3.focused {
+            return 3
+        }
+        let _ = host.dispatch_event(input.InputEvent.KeyDown(input.KeyCode.Tab(), input.Modifiers.shift_only()))
+        if !host.focus.is_focused(102) || !b2.focused || b3.focused {
+            return 4
+        }
+
+        // Partial unmount of currently focused widget 102 blurs focus and updates lifecycle.
+        if !host.unmount_widget(102) {
+            return 5
+        }
+        if b2.mounted || host.widget_count() != 2 || host.lifecycle.mounted != 3 || host.lifecycle.unmounted != 1 || host.lifecycle.live() != 2 {
+            return 6
+        }
+        if host.focus.is_focused(102) {
+            return 7
+        }
+
+        // Unmount remaining widgets -> exact mounted == unmounted balance.
+        host.unmount_all()
+        mounted_total = host.lifecycle.mounted
+        unmounted_total = host.lifecycle.unmounted
+        if b1.mounted || b3.mounted || !host.lifecycle.is_balanced() {
+            return 8
+        }
+    }
+
+    if mounted_total != 3 || unmounted_total != 3 {
+        return 9
+    }
+    return 0
+}
+"#;
+    let entry = write_source(&dir, "main.zil", src);
+    assert_eq!(build_and_run_dual(&dir, &entry), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -6,11 +6,11 @@
 
 ## 概览统计
 
-- 跨平台 / Linux POSIX 标准库模块：**29** 个（`lib/std/*.zil`）
+- 跨平台 / Linux POSIX 标准库模块：**30** 个（`lib/std/*.zil`）
 - Windows 平台适配模块：**7** 个（`lib/std/windows/*.zil`）
-- 公开类型（`struct` / `package` / `resource` / `enum`）：**93** 个
-- 公开 Trait：**9** 个
-- 公开函数与方法：**437** 个
+- 公开类型（`struct` / `package` / `resource` / `enum`）：**114** 个
+- 公开 Trait：**10** 个
+- 公开函数与方法：**541** 个
 
 ## 模块索引
 
@@ -43,9 +43,10 @@
 | I/O、文件系统、网络与环境 | [`std.env`](#std-env) | 0 | 0 | 6 | 命令行参数与进程环境访问 |
 | I/O、文件系统、网络与环境 | [`std.time`](#std-time) | 0 | 0 | 2 | 单调时钟与墙上时间查询 |
 | I/O、文件系统、网络与环境 | [`std.net`](#std-net) | 6 | 0 | 23 | IPv4 TCP 监听与连接（`TcpListener` / `TcpStream`） |
-| 界面与图形基础 | [`std.ui_input`](#std-ui_input) | 2 | 0 | 8 | UI 输入事件基础数据结构 |
-| 界面与图形基础 | [`std.ui_layout`](#std-ui_layout) | 3 | 0 | 5 | UI 布局几何计算基础 |
-| 界面与图形基础 | [`std.ui_raster`](#std-ui_raster) | 2 | 0 | 1 | UI 软件光栅化基础原语 |
+| 界面与图形基础 | [`std.ui_input`](#std-ui_input) | 7 | 0 | 26 | UI 输入事件、命中测试与焦点管理 |
+| 界面与图形基础 | [`std.ui_layout`](#std-ui_layout) | 8 | 0 | 30 | UI 布局几何、弹性布局与滚动视口计算 |
+| 界面与图形基础 | [`std.ui_raster`](#std-ui_raster) | 5 | 0 | 26 | UI 软件光栅化、裁剪栈与绘制命令缓冲 |
+| 界面与图形基础 | [`std.ui_widget`](#std-ui_widget) | 8 | 1 | 36 | 作用域分配 UI 控件协议、标准控件与 `WidgetHost<@w>` 生命周期管理 |
 | 其他 | [`std.task`](#std-task) | 7 | 0 | 37 | — |
 
 ### Windows 平台模块（`lib/std/windows/*.zil`）
@@ -846,34 +847,106 @@ IPv4 TCP 监听与连接（`TcpListener` / `TcpStream`）。源码：[`lib/std/n
 <a id="std-ui_input"></a>
 ### `std.ui_input`
 
-UI 输入事件基础数据结构。源码：[`lib/std/ui_input.zil`](../../lib/std/ui_input.zil)。
+UI 输入事件、命中测试与焦点管理。源码：[`lib/std/ui_input.zil`](../../lib/std/ui_input.zil)。
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L6`](../../lib/std/ui_input.zil#L6) `pub enum Status { Done, Inactive, Stale }`
-- [`L7`](../../lib/std/ui_input.zil#L7) `pub struct Composition { text: string.String; active: bool; begin: i64; end: i64; cursor: i64; revision: u64 }`
+- [`L7`](../../lib/std/ui_input.zil#L7) `pub enum Status { Done, Inactive, Stale }`
+- [`L8`](../../lib/std/ui_input.zil#L8) `pub struct Composition { text: string.String; active: bool; begin: i64; end: i64; cursor: i64; revision: u64 }`
+- [`L59`](../../lib/std/ui_input.zil#L59) `pub struct Modifiers { pub shift: bool; pub ctrl: bool; pub alt: bool; }`
+- [`L79`](../../lib/std/ui_input.zil#L79) `pub enum KeyCode { Tab; Enter; Escape; Backspace; ArrowUp; ArrowDown; ArrowLeft; ArrowRight; Space; Char(u8); }`
+- [`L92`](../../lib/std/ui_input.zil#L92) `pub enum InputEvent { KeyDown(KeyCode, Modifiers); PointerMove(i64, i64); PointerDown(i64, i64, i32); PointerUp(i64, i64, i32); Wheel(i64, i64, i64); }`
+- [`L100`](../../lib/std/ui_input.zil#L100) `pub struct HitRegion { pub widget_id: i64; pub bounds: layout.Rect; pub clip: layout.Rect; pub z_order: i32; pub enabled: bool; }`
+- [`L149`](../../lib/std/ui_input.zil#L149) `pub struct FocusManager { order: Vec<i64>; focused: Option<i64>; changes: i64; }`
+
+**方法（`impl Modifiers`，[`L65`](../../lib/std/ui_input.zil#L65)）**
+
+- [`L66`](../../lib/std/ui_input.zil#L66) `pub fn none() -> Modifiers`
+- [`L70`](../../lib/std/ui_input.zil#L70) `pub fn shift_only() -> Modifiers`
+- [`L74`](../../lib/std/ui_input.zil#L74) `pub fn new(shift: bool, ctrl: bool, alt: bool) -> Modifiers`
+
+**方法（`impl HitRegion`，[`L108`](../../lib/std/ui_input.zil#L108)）**
+
+- [`L109`](../../lib/std/ui_input.zil#L109) `pub fn new(widget_id: i64, bounds: layout.Rect, clip: layout.Rect, z_order: i32) -> HitRegion`
+
+**方法（`impl FocusManager`，[`L155`](../../lib/std/ui_input.zil#L155)）**
+
+- [`L156`](../../lib/std/ui_input.zil#L156) `pub fn new() -> FocusManager`
+- [`L164`](../../lib/std/ui_input.zil#L164) `pub fn len(self^) -> i64`
+- [`L168`](../../lib/std/ui_input.zil#L168) `pub fn focused_id(self^) -> Option<i64>`
+- [`L172`](../../lib/std/ui_input.zil#L172) `pub fn change_count(self^) -> i64`
+- [`L176`](../../lib/std/ui_input.zil#L176) `pub fn is_focused(self^, widget_id: i64) -> bool`
+- [`L194`](../../lib/std/ui_input.zil#L194) `pub fn register(self~, widget_id: i64) -> bool`
+- [`L202`](../../lib/std/ui_input.zil#L202) `pub fn unregister(self~, widget_id: i64) -> bool`
+- [`L227`](../../lib/std/ui_input.zil#L227) `pub fn clear(self~)`
+- [`L239`](../../lib/std/ui_input.zil#L239) `pub fn set_focus(self~, widget_id: i64) -> bool`
+- [`L251`](../../lib/std/ui_input.zil#L251) `pub fn blur(self~) -> bool`
+- [`L265`](../../lib/std/ui_input.zil#L265) `pub fn focus_next(self~) -> Option<i64>`
+- [`L288`](../../lib/std/ui_input.zil#L288) `pub fn focus_prev(self~) -> Option<i64>`
+- [`L311`](../../lib/std/ui_input.zil#L311) `pub fn handle_key(self~, key: KeyCode, mods: Modifiers) -> bool`
 
 **公开函数**
 
-- [`L12`](../../lib/std/ui_input.zil#L12) `pub fn new() -> Composition`
-- [`L16`](../../lib/std/ui_input.zil#L16) `pub fn active(session: Composition^) -> bool`
-- [`L17`](../../lib/std/ui_input.zil#L17) `pub fn cursor(session: Composition^) -> i64`
-- [`L18`](../../lib/std/ui_input.zil#L18) `pub fn preedit(session: Composition^) -> [u8]^`
-- [`L21`](../../lib/std/ui_input.zil#L21) `pub fn begin(session: Composition~, document: string.String^, first: i64, last: i64, revision: u64) -> Status!string.Error`
-- [`L31`](../../lib/std/ui_input.zil#L31) `pub fn update(session: Composition~, text: [u8]^, cursor: i64, byte_limit: i64) -> Status!string.Error`
-- [`L42`](../../lib/std/ui_input.zil#L42) `pub fn cancel(session: Composition~) -> Status`
-- [`L50`](../../lib/std/ui_input.zil#L50) `pub fn commit(session: Composition~, document: string.String~, revision: u64, text: [u8]^, byte_limit: i64) -> Status!string.Error`
+- [`L13`](../../lib/std/ui_input.zil#L13) `pub fn new() -> Composition`
+- [`L17`](../../lib/std/ui_input.zil#L17) `pub fn active(session: Composition^) -> bool`
+- [`L18`](../../lib/std/ui_input.zil#L18) `pub fn cursor(session: Composition^) -> i64`
+- [`L19`](../../lib/std/ui_input.zil#L19) `pub fn preedit(session: Composition^) -> [u8]^`
+- [`L22`](../../lib/std/ui_input.zil#L22) `pub fn begin(session: Composition~, document: string.String^, first: i64, last: i64, revision: u64) -> Status!string.Error`
+- [`L32`](../../lib/std/ui_input.zil#L32) `pub fn update(session: Composition~, text: [u8]^, cursor: i64, byte_limit: i64) -> Status!string.Error`
+- [`L43`](../../lib/std/ui_input.zil#L43) `pub fn cancel(session: Composition~) -> Status`
+- [`L51`](../../lib/std/ui_input.zil#L51) `pub fn commit(session: Composition~, document: string.String~, revision: u64, text: [u8]^, byte_limit: i64) -> Status!string.Error`
+- [`L120`](../../lib/std/ui_input.zil#L120) `pub fn hit_test(regions: [HitRegion]^, x: i64, y: i64) -> Option<i64>`
 
 <a id="std-ui_layout"></a>
 ### `std.ui_layout`
 
-UI 布局几何计算基础。源码：[`lib/std/ui_layout.zil`](../../lib/std/ui_layout.zil)。
+UI 布局几何、弹性布局与滚动视口计算。源码：[`lib/std/ui_layout.zil`](../../lib/std/ui_layout.zil)。
 
 **公开类型（Types / Resources / Packages / Enums）**
 
 - [`L3`](../../lib/std/ui_layout.zil#L3) `pub struct Rect { pub x:i64; pub y:i64; pub width:i64; pub height:i64 }`
 - [`L4`](../../lib/std/ui_layout.zil#L4) `pub struct Track { pub min:i64; pub max:i64; pub flex:bool }`
 - [`L5`](../../lib/std/ui_layout.zil#L5) `pub enum Error { Invalid, Space, Output }`
+- [`L85`](../../lib/std/ui_layout.zil#L85) `pub struct Insets { pub top: i64; pub right: i64; pub bottom: i64; pub left: i64; }`
+- [`L114`](../../lib/std/ui_layout.zil#L114) `pub enum Align { Start, Center, End, Stretch }`
+- [`L115`](../../lib/std/ui_layout.zil#L115) `pub enum FlexAxis { Row, Column }`
+- [`L117`](../../lib/std/ui_layout.zil#L117) `pub struct FlexItem { pub min: i64; pub max: i64; pub grow: i64; pub basis: i64; pub cross_size: i64; }`
+- [`L407`](../../lib/std/ui_layout.zil#L407) `pub struct ScrollViewport { pub viewport: Rect; pub content_height: i64; pub scroll_y: i64; pub max_scroll_y: i64; }`
+
+**方法（`impl Insets`，[`L92`](../../lib/std/ui_layout.zil#L92)）**
+
+- [`L93`](../../lib/std/ui_layout.zil#L93) `pub fn zero() -> Insets`
+- [`L97`](../../lib/std/ui_layout.zil#L97) `pub fn all(value: i64) -> Insets`
+- [`L101`](../../lib/std/ui_layout.zil#L101) `pub fn symmetric(horizontal: i64, vertical: i64) -> Insets`
+- [`L105`](../../lib/std/ui_layout.zil#L105) `pub fn new(top: i64, right: i64, bottom: i64, left: i64) -> Insets`
+- [`L109`](../../lib/std/ui_layout.zil#L109) `pub fn is_valid(self^) -> bool`
+
+**方法（`impl FlexItem`，[`L125`](../../lib/std/ui_layout.zil#L125)）**
+
+- [`L126`](../../lib/std/ui_layout.zil#L126) `pub fn fixed(size: i64) -> FlexItem`
+- [`L130`](../../lib/std/ui_layout.zil#L130) `pub fn fixed_with_cross(size: i64, cross_size: i64) -> FlexItem`
+- [`L134`](../../lib/std/ui_layout.zil#L134) `pub fn flexible(min: i64, max: i64, grow: i64, basis: i64) -> FlexItem`
+- [`L138`](../../lib/std/ui_layout.zil#L138) `pub fn with_cross(self, cross_size: i64) -> FlexItem`
+
+**方法（`impl Rect`，[`L149`](../../lib/std/ui_layout.zil#L149)）**
+
+- [`L150`](../../lib/std/ui_layout.zil#L150) `pub fn empty() -> Rect`
+- [`L154`](../../lib/std/ui_layout.zil#L154) `pub fn new(x: i64, y: i64, width: i64, height: i64) -> Rect`
+- [`L158`](../../lib/std/ui_layout.zil#L158) `pub fn is_valid(self^) -> bool`
+- [`L162`](../../lib/std/ui_layout.zil#L162) `pub fn is_empty(self^) -> bool`
+- [`L166`](../../lib/std/ui_layout.zil#L166) `pub fn right(self^) -> i64`
+- [`L170`](../../lib/std/ui_layout.zil#L170) `pub fn bottom(self^) -> i64`
+- [`L174`](../../lib/std/ui_layout.zil#L174) `pub fn contains(self^, x: i64, y: i64) -> bool`
+- [`L178`](../../lib/std/ui_layout.zil#L178) `pub fn intersect(self^, other: Rect) -> Rect!Error`
+- [`L182`](../../lib/std/ui_layout.zil#L182) `pub fn inset(self^, insets: Insets) -> Rect!Error`
+
+**方法（`impl ScrollViewport`，[`L414`](../../lib/std/ui_layout.zil#L414)）**
+
+- [`L415`](../../lib/std/ui_layout.zil#L415) `pub fn new(viewport: Rect, content_height: i64, scroll_y: i64) -> ScrollViewport!Error`
+- [`L429`](../../lib/std/ui_layout.zil#L429) `pub fn scroll_to(self~, y: i64) -> i64`
+- [`L434`](../../lib/std/ui_layout.zil#L434) `pub fn scroll_by(self~, delta_y: i64) -> i64`
+- [`L439`](../../lib/std/ui_layout.zil#L439) `pub fn visible_range(self^, row_height: i64, total_items: i64) -> (i64, i64)`
+- [`L449`](../../lib/std/ui_layout.zil#L449) `pub fn item_rect(self^, index: i64, row_height: i64) -> Rect`
 
 **公开函数**
 
@@ -882,20 +955,160 @@ UI 布局几何计算基础。源码：[`lib/std/ui_layout.zil`](../../lib/std/u
 - [`L14`](../../lib/std/ui_layout.zil#L14) `pub fn intersect(a:Rect,b:Rect)->Rect!Error`
 - [`L76`](../../lib/std/ui_layout.zil#L76) `pub fn row(bounds:Rect,tracks:[Track]^,gap:i64,output:[Rect]~)->void!Error`
 - [`L77`](../../lib/std/ui_layout.zil#L77) `pub fn column(bounds:Rect,tracks:[Track]^,gap:i64,output:[Rect]~)->void!Error`
+- [`L196`](../../lib/std/ui_layout.zil#L196) `pub fn layout_flex( bounds: Rect, axis: FlexAxis, items: [FlexItem]^, gap: i64, main_align: Align, cross_align: Align, output: [Rect]~, ) -> void!Error`
+- [`L459`](../../lib/std/ui_layout.zil#L459) `pub fn compute_scrollbar_thumb( track: Rect, viewport_extent: i64, content_extent: i64, scroll_offset: i64, min_thumb: i64, ) -> Rect!Error`
 
 <a id="std-ui_raster"></a>
 ### `std.ui_raster`
 
-UI 软件光栅化基础原语。源码：[`lib/std/ui_raster.zil`](../../lib/std/ui_raster.zil)。
+UI 软件光栅化、裁剪栈与绘制命令缓冲。源码：[`lib/std/ui_raster.zil`](../../lib/std/ui_raster.zil)。
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L3`](../../lib/std/ui_raster.zil#L3) `pub struct Color { pub r:u8; pub g:u8; pub b:u8; pub a:u8 }`
-- [`L4`](../../lib/std/ui_raster.zil#L4) `pub enum Error { Invalid, Buffer }`
+- [`L4`](../../lib/std/ui_raster.zil#L4) `pub struct Color { pub r:u8; pub g:u8; pub b:u8; pub a:u8 }`
+- [`L5`](../../lib/std/ui_raster.zil#L5) `pub enum Error { Invalid, Buffer }`
+- [`L109`](../../lib/std/ui_raster.zil#L109) `pub struct Surface { pub width: i64; pub height: i64; pub stride: i64; pub pixels: Vec<u8>; }`
+- [`L176`](../../lib/std/ui_raster.zil#L176) `pub enum PaintCmd { FillRect(layout.Rect, Color, bool); StrokeRect(layout.Rect, Color, i64, bool); DrawText(layout.Rect, string.String, Color); PushClip(layout.Rect); PopClip; FocusRing(layout.Rect, Color, i64); }`
+- [`L185`](../../lib/std/ui_raster.zil#L185) `pub struct PaintList { commands: Vec<PaintCmd>; }`
+
+**方法（`impl Color`，[`L64`](../../lib/std/ui_raster.zil#L64)）**
+
+- [`L65`](../../lib/std/ui_raster.zil#L65) `pub fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color`
+- [`L69`](../../lib/std/ui_raster.zil#L69) `pub fn rgb(r: u8, g: u8, b: u8) -> Color`
+- [`L73`](../../lib/std/ui_raster.zil#L73) `pub fn transparent() -> Color`
+- [`L77`](../../lib/std/ui_raster.zil#L77) `pub fn eq(self^, other: Color) -> bool`
+
+**方法（`impl Surface`，[`L116`](../../lib/std/ui_raster.zil#L116)）**
+
+- [`L117`](../../lib/std/ui_raster.zil#L117) `pub fn new(width: i64, height: i64) -> Surface!Error`
+- [`L145`](../../lib/std/ui_raster.zil#L145) `pub fn bounds(self^) -> layout.Rect`
+- [`L149`](../../lib/std/ui_raster.zil#L149) `pub fn clear(self~, color: Color) -> void!Error`
+- [`L154`](../../lib/std/ui_raster.zil#L154) `pub fn pixel(self^, x: i64, y: i64) -> Color!Error`
+- [`L168`](../../lib/std/ui_raster.zil#L168) `pub fn checksum(self^) -> u64`
+
+**方法（`impl PaintList`，[`L189`](../../lib/std/ui_raster.zil#L189)）**
+
+- [`L190`](../../lib/std/ui_raster.zil#L190) `pub fn new() -> PaintList`
+- [`L194`](../../lib/std/ui_raster.zil#L194) `pub fn clear(self~)`
+- [`L198`](../../lib/std/ui_raster.zil#L198) `pub fn len(self^) -> i64`
+- [`L202`](../../lib/std/ui_raster.zil#L202) `pub fn is_empty(self^) -> bool`
+- [`L206`](../../lib/std/ui_raster.zil#L206) `pub fn commands(self^) -> [PaintCmd]^`
+- [`L210`](../../lib/std/ui_raster.zil#L210) `pub fn push_cmd(self~, cmd: PaintCmd)`
+- [`L214`](../../lib/std/ui_raster.zil#L214) `pub fn fill_rect(self~, rect: layout.Rect, color: Color, blend: bool)`
+- [`L218`](../../lib/std/ui_raster.zil#L218) `pub fn stroke_rect(self~, rect: layout.Rect, color: Color, thickness: i64, blend: bool)`
+- [`L222`](../../lib/std/ui_raster.zil#L222) `pub fn draw_text(self~, rect: layout.Rect, text: string.String, color: Color)`
+- [`L226`](../../lib/std/ui_raster.zil#L226) `pub fn draw_text_bytes(self~, rect: layout.Rect, bytes: [u8]^, color: Color)`
+- [`L233`](../../lib/std/ui_raster.zil#L233) `pub fn push_clip(self~, rect: layout.Rect)`
+- [`L237`](../../lib/std/ui_raster.zil#L237) `pub fn pop_clip(self~)`
+- [`L241`](../../lib/std/ui_raster.zil#L241) `pub fn focus_ring(self~, rect: layout.Rect, color: Color, thickness: i64)`
 
 **公开函数**
 
-- [`L21`](../../lib/std/ui_raster.zil#L21) `pub fn fill(data:[u8]~,width:i64,height:i64,stride:i64,rect:layout.Rect,color:Color,blend:bool)->void!Error`
+- [`L22`](../../lib/std/ui_raster.zil#L22) `pub fn fill(data:[u8]~,width:i64,height:i64,stride:i64,rect:layout.Rect,color:Color,blend:bool)->void!Error`
+- [`L88`](../../lib/std/ui_raster.zil#L88) `pub fn buffer_checksum(data: [u8]^, width: i64, height: i64, stride: i64) -> u64!Error`
+- [`L360`](../../lib/std/ui_raster.zil#L360) `pub fn rasterize_paint_list_into( data: [u8]~, width: i64, height: i64, stride: i64, list: PaintList^, ) -> u64!Error`
+- [`L411`](../../lib/std/ui_raster.zil#L411) `pub fn rasterize_paint_list(surface: Surface~, list: PaintList^) -> u64!Error`
+
+<a id="std-ui_widget"></a>
+### `std.ui_widget`
+
+作用域分配 UI 控件协议、标准控件与 `WidgetHost<@w>` 生命周期管理。源码：[`lib/std/ui_widget.zil`](../../lib/std/ui_widget.zil)。
+
+**公开类型（Types / Resources / Packages / Enums）**
+
+- [`L12`](../../lib/std/ui_widget.zil#L12) `pub struct Size { pub width: i64; pub height: i64; }`
+- [`L23`](../../lib/std/ui_widget.zil#L23) `pub struct WidgetLifecycle { pub mounted: i64; pub unmounted: i64; }`
+- [`L50`](../../lib/std/ui_widget.zil#L50) `pub struct EventOutcome<@w> { pub handled: bool; pub needs_repaint: bool; pub request_focus: bool; pub deferred_callback: Option<(dyn Fn^() -> void)@w>; }`
+- [`L144`](../../lib/std/ui_widget.zil#L144) `pub struct ButtonWidget<@w> { pub id: i64; pub label: string.String; pub bounds: layout.Rect; pub hovered: bool; pub pressed: bool; pub focused: bool; pub mounted: bool; pub clicks: i64; pub on_click: Option<(dyn Fn^() -> void)@w>; }`
+- [`L324`](../../lib/std/ui_widget.zil#L324) `pub struct CheckboxWidget<@w> { pub id: i64; pub label: string.String; pub bounds: layout.Rect; pub checked: bool; pub hovered: bool; pub focused: bool; pub mounted: bool; pub toggles: i64; pub on_toggle: Option<(dyn Fn^() -> void)@w>; }`
+- [`L506`](../../lib/std/ui_widget.zil#L506) `pub struct TextInputWidget<@w> { pub id: i64; pub text: string.String; pub cursor: i64; pub byte_limit: i64; pub bounds: layout.Rect; pub focused: bool; pub mounted: bool; pub edits: i64; }`
+- [`L714`](../../lib/std/ui_widget.zil#L714) `pub struct ListViewWidget<@w> { pub id: i64; pub total_items: i64; pub row_height: i64; pub scroll_y: i64; pub selected: i64; pub first_visible: i64; pub last_visible: i64; pub bounds: layout.Rect; pub focused: bool; pub mounted: bool; pub scroll_events: i64; }`
+- [`L966`](../../lib/std/ui_widget.zil#L966) `pub struct WidgetHost<@w> { pub widgets: Vec<dyn UiWidget<@w>@w>; pub focus: input.FocusManager; pub paint_list: raster.PaintList; pub hit_regions: Vec<input.HitRegion>; pub lifecycle: WidgetLifecycle; pub needs_repaint: bool; }`
+
+**公开 Trait**
+
+- [`L102`](../../lib/std/ui_widget.zil#L102) `pub trait UiWidget<@w>`
+  - `fn widget_id(self^) -> i64 with sync`
+  - `fn bounds(self^) -> layout.Rect with sync`
+  - `fn is_focusable(self^) -> bool with sync`
+  - `fn is_mounted(self^) -> bool with sync`
+  - `fn set_focused(self~, focused: bool) with sync`
+  - `fn mount(self~) -> bool with sync`
+  - `fn unmount(self~) -> bool with sync`
+  - `fn measure(self^, available: Size) -> Size with sync`
+  - `fn layout(self~, bounds: layout.Rect) with sync`
+  - `fn paint(self^, list: raster.PaintList~, focused: bool) with sync`
+  - `fn handle_event(self~, event: input.InputEvent, focused: bool) -> EventOutcome<@w> with sync`
+
+**方法（`impl Size`，[`L17`](../../lib/std/ui_widget.zil#L17)）**
+
+- [`L18`](../../lib/std/ui_widget.zil#L18) `pub fn new(width: i64, height: i64) -> Size`
+
+**方法（`impl WidgetLifecycle`，[`L28`](../../lib/std/ui_widget.zil#L28)）**
+
+- [`L29`](../../lib/std/ui_widget.zil#L29) `pub fn new() -> WidgetLifecycle`
+- [`L33`](../../lib/std/ui_widget.zil#L33) `pub fn record_mount(self~)`
+- [`L37`](../../lib/std/ui_widget.zil#L37) `pub fn record_unmount(self~)`
+- [`L41`](../../lib/std/ui_widget.zil#L41) `pub fn live(self^) -> i64`
+- [`L45`](../../lib/std/ui_widget.zil#L45) `pub fn is_balanced(self^) -> bool`
+
+**方法（`impl<@w> EventOutcome<@w>`，[`L57`](../../lib/std/ui_widget.zil#L57)）**
+
+- [`L58`](../../lib/std/ui_widget.zil#L58) `pub fn ignored() -> EventOutcome<@w>`
+- [`L67`](../../lib/std/ui_widget.zil#L67) `pub fn handled_only(needs_repaint: bool, request_focus: bool) -> EventOutcome<@w>`
+- [`L76`](../../lib/std/ui_widget.zil#L76) `pub fn with_callback( needs_repaint: bool, request_focus: bool, cb: Option<(dyn Fn^() -> void)@w>, ) -> EventOutcome<@w>`
+- [`L89`](../../lib/std/ui_widget.zil#L89) `pub fn run_callback(self) -> bool`
+
+**方法（`impl<@w> ButtonWidget<@w>`，[`L156`](../../lib/std/ui_widget.zil#L156)）**
+
+- [`L157`](../../lib/std/ui_widget.zil#L157) `pub fn new(id: i64, label: [u8]^) -> ButtonWidget<@w>`
+- [`L171`](../../lib/std/ui_widget.zil#L171) `pub fn with_callback( id: i64, label: [u8]^, on_click: (dyn Fn^() -> void)@w, ) -> ButtonWidget<@w>`
+
+**方法（`impl<@w> CheckboxWidget<@w>`，[`L336`](../../lib/std/ui_widget.zil#L336)）**
+
+- [`L337`](../../lib/std/ui_widget.zil#L337) `pub fn new(id: i64, label: [u8]^, checked: bool) -> CheckboxWidget<@w>`
+- [`L351`](../../lib/std/ui_widget.zil#L351) `pub fn with_callback( id: i64, label: [u8]^, checked: bool, on_toggle: (dyn Fn^() -> void)@w, ) -> CheckboxWidget<@w>`
+
+**方法（`impl<@w> TextInputWidget<@w>`，[`L517`](../../lib/std/ui_widget.zil#L517)）**
+
+- [`L518`](../../lib/std/ui_widget.zil#L518) `pub fn new(id: i64, initial: [u8]^, byte_limit: i64) -> TextInputWidget<@w>`
+- [`L534`](../../lib/std/ui_widget.zil#L534) `pub fn text_bytes(self^) -> [u8]^`
+- [`L538`](../../lib/std/ui_widget.zil#L538) `pub fn cursor_pos(self^) -> i64`
+- [`L542`](../../lib/std/ui_widget.zil#L542) `pub fn text_len(self^) -> i64`
+
+**方法（`impl<@w> ListViewWidget<@w>`，[`L728`](../../lib/std/ui_widget.zil#L728)）**
+
+- [`L729`](../../lib/std/ui_widget.zil#L729) `pub fn new(id: i64, total_items: i64, row_height: i64) -> ListViewWidget<@w>`
+- [`L747`](../../lib/std/ui_widget.zil#L747) `pub fn visible_window(self^) -> (i64, i64)`
+- [`L751`](../../lib/std/ui_widget.zil#L751) `pub fn visible_count(self^) -> i64`
+- [`L755`](../../lib/std/ui_widget.zil#L755) `pub fn selected_index(self^) -> i64`
+- [`L759`](../../lib/std/ui_widget.zil#L759) `pub fn scroll_offset(self^) -> i64`
+
+**方法（`impl<@w> WidgetHost<@w>`，[`L975`](../../lib/std/ui_widget.zil#L975)）**
+
+- [`L976`](../../lib/std/ui_widget.zil#L976) `pub fn new() -> WidgetHost<@w>`
+- [`L987`](../../lib/std/ui_widget.zil#L987) `pub fn widget_count(self^) -> i64`
+- [`L991`](../../lib/std/ui_widget.zil#L991) `pub fn mount_widget(self~, widget: dyn UiWidget<@w>@w) -> bool`
+- [`L1004`](../../lib/std/ui_widget.zil#L1004) `pub fn unmount_widget(self~, widget_id: i64) -> bool`
+- [`L1040`](../../lib/std/ui_widget.zil#L1040) `pub fn unmount_all(self~)`
+- [`L1091`](../../lib/std/ui_widget.zil#L1091) `pub fn layout_stack( self~, bounds: layout.Rect, axis: layout.FlexAxis, gap: i64, cross_align: layout.Align, ) -> void!layout.Error`
+- [`L1146`](../../lib/std/ui_widget.zil#L1146) `pub fn layout_flex_items( self~, bounds: layout.Rect, axis: layout.FlexAxis, items: Vec<layout.FlexItem>, gap: i64, main_align: layout.Align, cross_align: layout.Align, ) -> void!layout.Error`
+- [`L1193`](../../lib/std/ui_widget.zil#L1193) `pub fn dispatch_event(self~, event: input.InputEvent) -> bool`
+- [`L1333`](../../lib/std/ui_widget.zil#L1333) `pub fn route_scoped(host: WidgetHost<@w>@w, event: input.InputEvent) -> EventOutcome<@w> with sync`
+- [`L1496`](../../lib/std/ui_widget.zil#L1496) `pub fn dispatch_scoped(host: WidgetHost<@w>@w, event: input.InputEvent) -> bool`
+- [`L1502`](../../lib/std/ui_widget.zil#L1502) `pub fn paint(self~, clip_bounds: layout.Rect)`
+- [`L1516`](../../lib/std/ui_widget.zil#L1516) `pub fn rasterize(self^, surface: raster.Surface~) -> u64!raster.Error`
+
+**公开函数**
+
+- [`L116`](../../lib/std/ui_widget.zil#L116) `pub fn measure_widget<@w>(widget: #UiWidget<@w>^, available: Size) -> Size with sync`
+
+**Trait 实现**
+
+- [`L190`](../../lib/std/ui_widget.zil#L190) `impl<@w> UiWidget<@w> for ButtonWidget<@w>`
+- [`L371`](../../lib/std/ui_widget.zil#L371) `impl<@w> UiWidget<@w> for CheckboxWidget<@w>`
+- [`L581`](../../lib/std/ui_widget.zil#L581) `impl<@w> UiWidget<@w> for TextInputWidget<@w>`
+- [`L798`](../../lib/std/ui_widget.zil#L798) `impl<@w> UiWidget<@w> for ListViewWidget<@w>`
 
 ## 其他核心模块
 

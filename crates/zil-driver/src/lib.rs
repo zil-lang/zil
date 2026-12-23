@@ -1862,6 +1862,7 @@ const EMBEDDED_STD_MODULES: &[(&str, &str)] = &[
     ("ui_input", include_str!("../../../lib/std/ui_input.zil")),
     ("ui_layout", include_str!("../../../lib/std/ui_layout.zil")),
     ("ui_raster", include_str!("../../../lib/std/ui_raster.zil")),
+    ("ui_widget", include_str!("../../../lib/std/ui_widget.zil")),
     ("utf8", include_str!("../../../lib/std/utf8.zil")),
 ];
 

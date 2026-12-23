@@ -1,0 +1,1519 @@
+// Scope-allocated ZUI widget protocol, lifecycle management, standard reusable
+// widgets (`ButtonWidget`, `CheckboxWidget`, `TextInputWidget`, `ListViewWidget`),
+// and `WidgetHost<@w>` coordinating `Vec<dyn UiWidget<@w>@w>`, `FocusManager`,
+// and `PaintList` with zero heap allocation per widget or callback.
+
+import std.int
+import std.string
+import std.ui_input as input
+import std.ui_layout as layout
+import std.ui_raster as raster
+
+pub struct Size {
+    pub width: i64;
+    pub height: i64;
+}
+
+impl Size {
+    pub fn new(width: i64, height: i64) -> Size {
+        return Size { width: width, height: height }
+    }
+}
+
+pub struct WidgetLifecycle {
+    pub mounted: i64;
+    pub unmounted: i64;
+}
+
+impl WidgetLifecycle {
+    pub fn new() -> WidgetLifecycle {
+        return WidgetLifecycle { mounted: 0, unmounted: 0 }
+    }
+
+    pub fn record_mount(self~) {
+        self.mounted += 1
+    }
+
+    pub fn record_unmount(self~) {
+        self.unmounted += 1
+    }
+
+    pub fn live(self^) -> i64 {
+        return self.mounted - self.unmounted
+    }
+
+    pub fn is_balanced(self^) -> bool {
+        return self.mounted == self.unmounted
+    }
+}
+
+pub struct EventOutcome<@w> {
+    pub handled: bool;
+    pub needs_repaint: bool;
+    pub request_focus: bool;
+    pub deferred_callback: Option<(dyn Fn^() -> void)@w>;
+}
+
+impl<@w> EventOutcome<@w> {
+    pub fn ignored() -> EventOutcome<@w> {
+        return EventOutcome {
+            handled: false,
+            needs_repaint: false,
+            request_focus: false,
+            deferred_callback: Option.None(),
+        }
+    }
+
+    pub fn handled_only(needs_repaint: bool, request_focus: bool) -> EventOutcome<@w> {
+        return EventOutcome {
+            handled: true,
+            needs_repaint: needs_repaint,
+            request_focus: request_focus,
+            deferred_callback: Option.None(),
+        }
+    }
+
+    pub fn with_callback(
+        needs_repaint: bool,
+        request_focus: bool,
+        cb: Option<(dyn Fn^() -> void)@w>,
+    ) -> EventOutcome<@w> {
+        return EventOutcome {
+            handled: true,
+            needs_repaint: needs_repaint,
+            request_focus: request_focus,
+            deferred_callback: cb,
+        }
+    }
+
+    pub fn run_callback(self) -> bool {
+        self.deferred_callback match {
+            Option.Some(cb) => {
+                cb()
+                return true
+            }
+            Option.None() => {
+                return false
+            }
+        }
+    }
+}
+
+pub trait UiWidget<@w> {
+    fn widget_id(self^) -> i64 with sync;
+    fn bounds(self^) -> layout.Rect with sync;
+    fn is_focusable(self^) -> bool with sync;
+    fn is_mounted(self^) -> bool with sync;
+    fn set_focused(self~, focused: bool) with sync;
+    fn mount(self~) -> bool with sync;
+    fn unmount(self~) -> bool with sync;
+    fn measure(self^, available: Size) -> Size with sync;
+    fn layout(self~, bounds: layout.Rect) with sync;
+    fn paint(self^, list: raster.PaintList~, focused: bool) with sync;
+    fn handle_event(self~, event: input.InputEvent, focused: bool) -> EventOutcome<@w> with sync;
+}
+
+pub fn measure_widget<@w>(widget: #UiWidget<@w>^, available: Size) -> Size with sync {
+    return widget.measure(available)
+}
+
+fn clamp_i64(value: i64, lo: i64, hi: i64) -> i64 {
+    if value < lo { return lo }
+    if value > hi { return hi }
+    return value
+}
+
+fn make_string_or_empty(bytes: [u8]^, limit: i64) -> string.String {
+    string.from_utf8(bytes, limit) match {
+        .ok(s) => { return s }
+        .err(_) => { return string.empty() }
+    }
+}
+
+fn inset_or_self(rect: layout.Rect, insets: layout.Insets) -> layout.Rect {
+    rect.inset(insets) match {
+        .ok(r) => { return r }
+        .err(_) => { return rect }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ButtonWidget<@w>
+// ---------------------------------------------------------------------------
+
+pub struct ButtonWidget<@w> {
+    pub id: i64;
+    pub label: string.String;
+    pub bounds: layout.Rect;
+    pub hovered: bool;
+    pub pressed: bool;
+    pub focused: bool;
+    pub mounted: bool;
+    pub clicks: i64;
+    pub on_click: Option<(dyn Fn^() -> void)@w>;
+}
+
+impl<@w> ButtonWidget<@w> {
+    pub fn new(id: i64, label: [u8]^) -> ButtonWidget<@w> {
+        return ButtonWidget {
+            id: id,
+            label: make_string_or_empty(label, 512),
+            bounds: layout.Rect.empty(),
+            hovered: false,
+            pressed: false,
+            focused: false,
+            mounted: false,
+            clicks: 0,
+            on_click: Option.None(),
+        }
+    }
+
+    pub fn with_callback(
+        id: i64,
+        label: [u8]^,
+        on_click: (dyn Fn^() -> void)@w,
+    ) -> ButtonWidget<@w> {
+        return ButtonWidget {
+            id: id,
+            label: make_string_or_empty(label, 512),
+            bounds: layout.Rect.empty(),
+            hovered: false,
+            pressed: false,
+            focused: false,
+            mounted: false,
+            clicks: 0,
+            on_click: Option.Some(on_click),
+        }
+    }
+}
+
+impl<@w> UiWidget<@w> for ButtonWidget<@w> {
+    fn widget_id(self^) -> i64 with sync {
+        return self.id
+    }
+
+    fn bounds(self^) -> layout.Rect with sync {
+        return self.bounds
+    }
+
+    fn is_focusable(self^) -> bool with sync {
+        return true
+    }
+
+    fn is_mounted(self^) -> bool with sync {
+        return self.mounted
+    }
+
+    fn set_focused(self~, focused: bool) with sync {
+        self.focused = focused
+    }
+
+    fn mount(self~) -> bool with sync {
+        if self.mounted {
+            return false
+        }
+        self.mounted = true
+        return true
+    }
+
+    fn unmount(self~) -> bool with sync {
+        if !self.mounted {
+            return false
+        }
+        self.mounted = false
+        self.hovered = false
+        self.pressed = false
+        self.focused = false
+        return true
+    }
+
+    fn measure(self^, available: Size) -> Size with sync {
+        let text_w = string.byte_len(self.label^) * 6 + 24
+        let raw_w = if text_w > 80 { text_w } else { 80 }
+        let w = if available.width > 0 && raw_w > available.width { available.width } else { raw_w }
+        let h = if available.height > 0 && 32 > available.height { available.height } else { 32 }
+        return Size { width: w, height: h }
+    }
+
+    fn layout(self~, bounds: layout.Rect) with sync {
+        self.bounds = bounds
+    }
+
+    fn paint(self^, list: raster.PaintList~, focused: bool) with sync {
+        var bg = raster.Color.rgb(52u8, 84u8, 138u8)
+        if self.pressed {
+            bg = raster.Color.rgb(34u8, 58u8, 102u8)
+        } else if self.hovered {
+            bg = raster.Color.rgb(72u8, 108u8, 168u8)
+        }
+        let border = raster.Color.rgb(28u8, 44u8, 76u8)
+        let fg = raster.Color.rgb(245u8, 248u8, 255u8)
+        list.fill_rect(self.bounds, bg, false)
+        list.stroke_rect(self.bounds, border, 1, false)
+        let inner = inset_or_self(self.bounds, layout.Insets.symmetric(8, 6))
+        list.draw_text_bytes(inner, string.as_bytes(self.label^), fg)
+        if focused || self.focused {
+            list.focus_ring(self.bounds, raster.Color.rgb(255u8, 200u8, 40u8), 2)
+        }
+    }
+
+    fn handle_event(self~, event: input.InputEvent, focused: bool) -> EventOutcome<@w> with sync {
+        event match {
+            input.InputEvent.PointerMove(x, y) => {
+                let next_hover = self.bounds.contains(x, y)
+                let changed = next_hover != self.hovered
+                self.hovered = next_hover
+                if changed {
+                    return EventOutcome {
+                        handled: false,
+                        needs_repaint: true,
+                        request_focus: false,
+                        deferred_callback: Option.None(),
+                    }
+                }
+                return EventOutcome.ignored()
+            }
+            input.InputEvent.PointerDown(x, y, button) => {
+                if button == 0 && self.bounds.contains(x, y) {
+                    self.hovered = true
+                    self.pressed = true
+                    return EventOutcome.handled_only(true, true)
+                }
+                return EventOutcome.ignored()
+            }
+            input.InputEvent.PointerUp(x, y, button) => {
+                if button == 0 && self.pressed {
+                    self.pressed = false
+                    if self.bounds.contains(x, y) {
+                        self.clicks += 1
+                        return EventOutcome.with_callback(true, true, self.on_click)
+                    }
+                    return EventOutcome.handled_only(true, false)
+                }
+                return EventOutcome.ignored()
+            }
+            input.InputEvent.KeyDown(key, _) => {
+                if !focused {
+                    return EventOutcome.ignored()
+                }
+                key match {
+                    input.KeyCode.Enter() => {
+                        self.clicks += 1
+                        return EventOutcome.with_callback(true, false, self.on_click)
+                    }
+                    input.KeyCode.Space() => {
+                        self.clicks += 1
+                        return EventOutcome.with_callback(true, false, self.on_click)
+                    }
+                    _ => {
+                        return EventOutcome.ignored()
+                    }
+                }
+            }
+            _ => {
+                return EventOutcome.ignored()
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CheckboxWidget<@w>
+// ---------------------------------------------------------------------------
+
+pub struct CheckboxWidget<@w> {
+    pub id: i64;
+    pub label: string.String;
+    pub bounds: layout.Rect;
+    pub checked: bool;
+    pub hovered: bool;
+    pub focused: bool;
+    pub mounted: bool;
+    pub toggles: i64;
+    pub on_toggle: Option<(dyn Fn^() -> void)@w>;
+}
+
+impl<@w> CheckboxWidget<@w> {
+    pub fn new(id: i64, label: [u8]^, checked: bool) -> CheckboxWidget<@w> {
+        return CheckboxWidget {
+            id: id,
+            label: make_string_or_empty(label, 512),
+            bounds: layout.Rect.empty(),
+            checked: checked,
+            hovered: false,
+            focused: false,
+            mounted: false,
+            toggles: 0,
+            on_toggle: Option.None(),
+        }
+    }
+
+    pub fn with_callback(
+        id: i64,
+        label: [u8]^,
+        checked: bool,
+        on_toggle: (dyn Fn^() -> void)@w,
+    ) -> CheckboxWidget<@w> {
+        return CheckboxWidget {
+            id: id,
+            label: make_string_or_empty(label, 512),
+            bounds: layout.Rect.empty(),
+            checked: checked,
+            hovered: false,
+            focused: false,
+            mounted: false,
+            toggles: 0,
+            on_toggle: Option.Some(on_toggle),
+        }
+    }
+}
+
+impl<@w> UiWidget<@w> for CheckboxWidget<@w> {
+    fn widget_id(self^) -> i64 with sync {
+        return self.id
+    }
+
+    fn bounds(self^) -> layout.Rect with sync {
+        return self.bounds
+    }
+
+    fn is_focusable(self^) -> bool with sync {
+        return true
+    }
+
+    fn is_mounted(self^) -> bool with sync {
+        return self.mounted
+    }
+
+    fn set_focused(self~, focused: bool) with sync {
+        self.focused = focused
+    }
+
+    fn mount(self~) -> bool with sync {
+        if self.mounted {
+            return false
+        }
+        self.mounted = true
+        return true
+    }
+
+    fn unmount(self~) -> bool with sync {
+        if !self.mounted {
+            return false
+        }
+        self.mounted = false
+        self.hovered = false
+        self.focused = false
+        return true
+    }
+
+    fn measure(self^, available: Size) -> Size with sync {
+        let text_w = 24 + string.byte_len(self.label^) * 6 + 12
+        let raw_w = if text_w > 80 { text_w } else { 80 }
+        let w = if available.width > 0 && raw_w > available.width { available.width } else { raw_w }
+        let h = if available.height > 0 && 24 > available.height { available.height } else { 24 }
+        return Size { width: w, height: h }
+    }
+
+    fn layout(self~, bounds: layout.Rect) with sync {
+        self.bounds = bounds
+    }
+
+    fn paint(self^, list: raster.PaintList~, focused: bool) with sync {
+        let box_size = if self.bounds.height >= 16 { 16 } else { self.bounds.height }
+        let box_y = self.bounds.y + (self.bounds.height - box_size) / 2
+        let box_rect = layout.Rect {
+            x: self.bounds.x + 4,
+            y: box_y,
+            width: box_size,
+            height: box_size,
+        }
+        let bg = if self.hovered {
+            raster.Color.rgb(235u8, 240u8, 248u8)
+        } else {
+            raster.Color.rgb(250u8, 250u8, 252u8)
+        }
+        list.fill_rect(box_rect, bg, false)
+        list.stroke_rect(box_rect, raster.Color.rgb(60u8, 72u8, 92u8), 1, false)
+        if self.checked {
+            let check_rect = inset_or_self(box_rect, layout.Insets.all(3))
+            list.fill_rect(check_rect, raster.Color.rgb(42u8, 128u8, 76u8), false)
+        }
+        let label_x = box_rect.x + box_rect.width + 6
+        let label_w = if self.bounds.right() > label_x { self.bounds.right() - label_x } else { 0 }
+        let label_rect = layout.Rect {
+            x: label_x,
+            y: self.bounds.y + 4,
+            width: label_w,
+            height: if self.bounds.height > 8 { self.bounds.height - 8 } else { self.bounds.height },
+        }
+        list.draw_text_bytes(label_rect, string.as_bytes(self.label^), raster.Color.rgb(24u8, 28u8, 36u8))
+        if focused || self.focused {
+            list.focus_ring(self.bounds, raster.Color.rgb(255u8, 200u8, 40u8), 2)
+        }
+    }
+
+    fn handle_event(self~, event: input.InputEvent, focused: bool) -> EventOutcome<@w> with sync {
+        event match {
+            input.InputEvent.PointerMove(x, y) => {
+                let next_hover = self.bounds.contains(x, y)
+                let changed = next_hover != self.hovered
+                self.hovered = next_hover
+                if changed {
+                    return EventOutcome {
+                        handled: false,
+                        needs_repaint: true,
+                        request_focus: false,
+                        deferred_callback: Option.None(),
+                    }
+                }
+                return EventOutcome.ignored()
+            }
+            input.InputEvent.PointerDown(x, y, button) => {
+                if button == 0 && self.bounds.contains(x, y) {
+                    self.checked = !self.checked
+                    self.toggles += 1
+                    return EventOutcome.with_callback(true, true, self.on_toggle)
+                }
+                return EventOutcome.ignored()
+            }
+            input.InputEvent.KeyDown(key, _) => {
+                if !focused {
+                    return EventOutcome.ignored()
+                }
+                key match {
+                    input.KeyCode.Space() => {
+                        self.checked = !self.checked
+                        self.toggles += 1
+                        return EventOutcome.with_callback(true, false, self.on_toggle)
+                    }
+                    _ => {
+                        return EventOutcome.ignored()
+                    }
+                }
+            }
+            _ => {
+                return EventOutcome.ignored()
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TextInputWidget<@w>
+// ---------------------------------------------------------------------------
+
+pub struct TextInputWidget<@w> {
+    pub id: i64;
+    pub text: string.String;
+    pub cursor: i64;
+    pub byte_limit: i64;
+    pub bounds: layout.Rect;
+    pub focused: bool;
+    pub mounted: bool;
+    pub edits: i64;
+}
+
+impl<@w> TextInputWidget<@w> {
+    pub fn new(id: i64, initial: [u8]^, byte_limit: i64) -> TextInputWidget<@w> {
+        let limit = if byte_limit > 0 { byte_limit } else { 256 }
+        let s = make_string_or_empty(initial, limit)
+        let cur = string.scalar_len(s^)
+        return TextInputWidget {
+            id: id,
+            text: s,
+            cursor: cur,
+            byte_limit: limit,
+            bounds: layout.Rect.empty(),
+            focused: false,
+            mounted: false,
+            edits: 0,
+        }
+    }
+
+    pub fn text_bytes(self^) -> [u8]^ {
+        return string.as_bytes(self.text^)
+    }
+
+    pub fn cursor_pos(self^) -> i64 {
+        return self.cursor
+    }
+
+    pub fn text_len(self^) -> i64 {
+        return string.scalar_len(self.text^)
+    }
+
+    fn insert_ascii(self~, ch: u8) -> bool {
+        if ch < 32u8 || ch > 126u8 {
+            return false
+        }
+        let buf = [ch]
+        string.replace(self.text~, self.cursor, self.cursor, buf[0..1]^, self.byte_limit) match {
+            .ok(_) => {
+                self.cursor += 1
+                self.edits += 1
+                return true
+            }
+            .err(_) => {
+                return false
+            }
+        }
+    }
+
+    fn delete_before_cursor(self~) -> bool {
+        if self.cursor <= 0 {
+            return false
+        }
+        let empty = [0u8]
+        string.replace(self.text~, self.cursor - 1, self.cursor, empty[0..0]^, self.byte_limit) match {
+            .ok(_) => {
+                self.cursor -= 1
+                self.edits += 1
+                return true
+            }
+            .err(_) => {
+                return false
+            }
+        }
+    }
+}
+
+impl<@w> UiWidget<@w> for TextInputWidget<@w> {
+    fn widget_id(self^) -> i64 with sync {
+        return self.id
+    }
+
+    fn bounds(self^) -> layout.Rect with sync {
+        return self.bounds
+    }
+
+    fn is_focusable(self^) -> bool with sync {
+        return true
+    }
+
+    fn is_mounted(self^) -> bool with sync {
+        return self.mounted
+    }
+
+    fn set_focused(self~, focused: bool) with sync {
+        self.focused = focused
+    }
+
+    fn mount(self~) -> bool with sync {
+        if self.mounted {
+            return false
+        }
+        self.mounted = true
+        return true
+    }
+
+    fn unmount(self~) -> bool with sync {
+        if !self.mounted {
+            return false
+        }
+        self.mounted = false
+        self.focused = false
+        return true
+    }
+
+    fn measure(self^, available: Size) -> Size with sync {
+        let w = if available.width > 0 && 200 > available.width { available.width } else { 200 }
+        let h = if available.height > 0 && 30 > available.height { available.height } else { 30 }
+        return Size { width: w, height: h }
+    }
+
+    fn layout(self~, bounds: layout.Rect) with sync {
+        self.bounds = bounds
+    }
+
+    fn paint(self^, list: raster.PaintList~, focused: bool) with sync {
+        let is_foc = focused || self.focused
+        list.fill_rect(self.bounds, raster.Color.rgb(255u8, 255u8, 255u8), false)
+        let border = if is_foc {
+            raster.Color.rgb(44u8, 120u8, 224u8)
+        } else {
+            raster.Color.rgb(140u8, 150u8, 165u8)
+        }
+        list.stroke_rect(self.bounds, border, if is_foc { 2 } else { 1 }, false)
+        let inner = inset_or_self(self.bounds, layout.Insets.symmetric(6, 5))
+        list.push_clip(inner)
+        list.draw_text_bytes(inner, string.as_bytes(self.text^), raster.Color.rgb(20u8, 24u8, 32u8))
+        if is_foc && inner.height > 2 {
+            let caret_x = inner.x + self.cursor * 6
+            let caret = layout.Rect { x: caret_x, y: inner.y + 1, width: 1, height: inner.height - 2 }
+            list.fill_rect(caret, raster.Color.rgb(44u8, 120u8, 224u8), false)
+        }
+        list.pop_clip()
+        if is_foc {
+            list.focus_ring(self.bounds, raster.Color.rgb(255u8, 200u8, 40u8), 2)
+        }
+    }
+
+    fn handle_event(self~, event: input.InputEvent, focused: bool) -> EventOutcome<@w> with sync {
+        event match {
+            input.InputEvent.PointerDown(x, y, button) => {
+                if button == 0 && self.bounds.contains(x, y) {
+                    self.cursor = string.scalar_len(self.text^)
+                    return EventOutcome.handled_only(true, true)
+                }
+                return EventOutcome.ignored()
+            }
+            input.InputEvent.KeyDown(key, _) => {
+                if !focused {
+                    return EventOutcome.ignored()
+                }
+                key match {
+                    input.KeyCode.Char(ch) => {
+                        if self.insert_ascii(ch) {
+                            return EventOutcome.handled_only(true, false)
+                        }
+                        return EventOutcome.ignored()
+                    }
+                    input.KeyCode.Space() => {
+                        if self.insert_ascii(32u8) {
+                            return EventOutcome.handled_only(true, false)
+                        }
+                        return EventOutcome.ignored()
+                    }
+                    input.KeyCode.Backspace() => {
+                        if self.delete_before_cursor() {
+                            return EventOutcome.handled_only(true, false)
+                        }
+                        return EventOutcome.ignored()
+                    }
+                    input.KeyCode.ArrowLeft() => {
+                        if self.cursor > 0 {
+                            self.cursor -= 1
+                            return EventOutcome.handled_only(true, false)
+                        }
+                        return EventOutcome.ignored()
+                    }
+                    input.KeyCode.ArrowRight() => {
+                        if self.cursor < string.scalar_len(self.text^) {
+                            self.cursor += 1
+                            return EventOutcome.handled_only(true, false)
+                        }
+                        return EventOutcome.ignored()
+                    }
+                    _ => {
+                        return EventOutcome.ignored()
+                    }
+                }
+            }
+            _ => {
+                return EventOutcome.ignored()
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ListViewWidget<@w>
+// ---------------------------------------------------------------------------
+
+pub struct ListViewWidget<@w> {
+    pub id: i64;
+    pub total_items: i64;
+    pub row_height: i64;
+    pub scroll_y: i64;
+    pub selected: i64;
+    pub first_visible: i64;
+    pub last_visible: i64;
+    pub bounds: layout.Rect;
+    pub focused: bool;
+    pub mounted: bool;
+    pub scroll_events: i64;
+}
+
+impl<@w> ListViewWidget<@w> {
+    pub fn new(id: i64, total_items: i64, row_height: i64) -> ListViewWidget<@w> {
+        let safe_items = if total_items > 0 { total_items } else { 0 }
+        let safe_rh = if row_height > 0 { row_height } else { 24 }
+        return ListViewWidget {
+            id: id,
+            total_items: safe_items,
+            row_height: safe_rh,
+            scroll_y: 0,
+            selected: -1,
+            first_visible: 0,
+            last_visible: 0,
+            bounds: layout.Rect.empty(),
+            focused: false,
+            mounted: false,
+            scroll_events: 0,
+        }
+    }
+
+    pub fn visible_window(self^) -> (i64, i64) {
+        return (self.first_visible, self.last_visible)
+    }
+
+    pub fn visible_count(self^) -> i64 {
+        return self.last_visible - self.first_visible
+    }
+
+    pub fn selected_index(self^) -> i64 {
+        return self.selected
+    }
+
+    pub fn scroll_offset(self^) -> i64 {
+        return self.scroll_y
+    }
+
+    fn content_height(self^) -> i64 {
+        return self.total_items * self.row_height
+    }
+
+    fn sync_window(self~) {
+        layout.ScrollViewport.new(self.bounds, self.content_height(), self.scroll_y) match {
+            .ok(vp) => {
+                self.scroll_y = vp.scroll_y
+                let (first, last) = vp.visible_range(self.row_height, self.total_items)
+                self.first_visible = first
+                self.last_visible = last
+            }
+            .err(_) => {
+                self.scroll_y = 0
+                self.first_visible = 0
+                self.last_visible = 0
+            }
+        }
+    }
+
+    fn ensure_selected_visible(self~) {
+        if self.selected < 0 || self.bounds.height <= 0 {
+            return
+        }
+        let row_top = self.selected * self.row_height
+        let row_bottom = row_top + self.row_height
+        if row_top < self.scroll_y {
+            self.scroll_y = row_top
+        } else if row_bottom > self.scroll_y + self.bounds.height {
+            self.scroll_y = row_bottom - self.bounds.height
+        }
+        self.sync_window()
+    }
+}
+
+impl<@w> UiWidget<@w> for ListViewWidget<@w> {
+    fn widget_id(self^) -> i64 with sync {
+        return self.id
+    }
+
+    fn bounds(self^) -> layout.Rect with sync {
+        return self.bounds
+    }
+
+    fn is_focusable(self^) -> bool with sync {
+        return true
+    }
+
+    fn is_mounted(self^) -> bool with sync {
+        return self.mounted
+    }
+
+    fn set_focused(self~, focused: bool) with sync {
+        self.focused = focused
+    }
+
+    fn mount(self~) -> bool with sync {
+        if self.mounted {
+            return false
+        }
+        self.mounted = true
+        return true
+    }
+
+    fn unmount(self~) -> bool with sync {
+        if !self.mounted {
+            return false
+        }
+        self.mounted = false
+        self.focused = false
+        return true
+    }
+
+    fn measure(self^, available: Size) -> Size with sync {
+        let desired_h = clamp_i64(self.content_height(), self.row_height, 240)
+        let w = if available.width > 0 && 240 > available.width { available.width } else { 240 }
+        let h = if available.height > 0 && desired_h > available.height { available.height } else { desired_h }
+        return Size { width: w, height: h }
+    }
+
+    fn layout(self~, bounds: layout.Rect) with sync {
+        self.bounds = bounds
+        self.sync_window()
+    }
+
+    fn paint(self^, list: raster.PaintList~, focused: bool) with sync {
+        list.fill_rect(self.bounds, raster.Color.rgb(246u8, 248u8, 252u8), false)
+        list.stroke_rect(self.bounds, raster.Color.rgb(130u8, 140u8, 155u8), 1, false)
+        if self.bounds.width <= 0 || self.bounds.height <= 0 {
+            return
+        }
+        list.push_clip(self.bounds)
+        let bar_w = if self.bounds.width > 18 { 10 } else { 0 }
+        let content_w = self.bounds.width - bar_w
+        var row = self.first_visible
+        while row < self.last_visible {
+            let row_y = self.bounds.y + row * self.row_height - self.scroll_y
+            let row_rect = layout.Rect {
+                x: self.bounds.x,
+                y: row_y,
+                width: content_w,
+                height: self.row_height,
+            }
+            var row_bg = raster.Color.rgb(240u8, 244u8, 250u8)
+            if row == self.selected {
+                row_bg = raster.Color.rgb(208u8, 228u8, 255u8)
+            } else if row % 2 == 0 {
+                row_bg = raster.Color.rgb(255u8, 255u8, 255u8)
+            }
+            list.fill_rect(row_rect, row_bg, false)
+            var label = make_string_or_empty("row_", 64)
+            let dec = int.format_i64(row)
+            let _ = string.append(label~, dec.bytes[0..dec.len]^, 64)
+            let text_rect = inset_or_self(row_rect, layout.Insets.symmetric(6, 4))
+            list.draw_text(text_rect, label, raster.Color.rgb(24u8, 28u8, 36u8))
+            row += 1
+        }
+        if bar_w > 0 {
+            let track = layout.Rect {
+                x: self.bounds.x + content_w,
+                y: self.bounds.y,
+                width: bar_w,
+                height: self.bounds.height,
+            }
+            list.fill_rect(track, raster.Color.rgb(225u8, 230u8, 238u8), false)
+            layout.compute_scrollbar_thumb(track, self.bounds.height, self.content_height(), self.scroll_y, 16) match {
+                .ok(thumb) => {
+                    list.fill_rect(thumb, raster.Color.rgb(120u8, 134u8, 154u8), false)
+                }
+                .err(_) => {}
+            }
+        }
+        list.pop_clip()
+        if focused || self.focused {
+            list.focus_ring(self.bounds, raster.Color.rgb(255u8, 200u8, 40u8), 2)
+        }
+    }
+
+    fn handle_event(self~, event: input.InputEvent, focused: bool) -> EventOutcome<@w> with sync {
+        event match {
+            input.InputEvent.PointerDown(x, y, button) => {
+                if button == 0 && self.bounds.contains(x, y) {
+                    if self.total_items > 0 {
+                        let rel_y = (y - self.bounds.y) + self.scroll_y
+                        if rel_y >= 0 {
+                            let idx = rel_y / self.row_height
+                            if idx >= 0 && idx < self.total_items {
+                                self.selected = idx
+                            }
+                        }
+                    }
+                    return EventOutcome.handled_only(true, true)
+                }
+                return EventOutcome.ignored()
+            }
+            input.InputEvent.Wheel(x, y, delta_y) => {
+                if !self.bounds.contains(x, y) && !focused {
+                    return EventOutcome.ignored()
+                }
+                self.scroll_y += delta_y
+                self.scroll_events += 1
+                self.sync_window()
+                return EventOutcome.handled_only(true, false)
+            }
+            input.InputEvent.KeyDown(key, _) => {
+                if !focused || self.total_items <= 0 {
+                    return EventOutcome.ignored()
+                }
+                key match {
+                    input.KeyCode.ArrowDown() => {
+                        if self.selected < 0 {
+                            self.selected = 0
+                        } else if self.selected < self.total_items - 1 {
+                            self.selected += 1
+                        }
+                        self.ensure_selected_visible()
+                        return EventOutcome.handled_only(true, false)
+                    }
+                    input.KeyCode.ArrowUp() => {
+                        if self.selected < 0 {
+                            self.selected = 0
+                        } else if self.selected > 0 {
+                            self.selected -= 1
+                        }
+                        self.ensure_selected_visible()
+                        return EventOutcome.handled_only(true, false)
+                    }
+                    _ => {
+                        return EventOutcome.ignored()
+                    }
+                }
+            }
+            _ => {
+                return EventOutcome.ignored()
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WidgetHost<@w>
+// ---------------------------------------------------------------------------
+
+pub struct WidgetHost<@w> {
+    pub widgets: Vec<dyn UiWidget<@w>@w>;
+    pub focus: input.FocusManager;
+    pub paint_list: raster.PaintList;
+    pub hit_regions: Vec<input.HitRegion>;
+    pub lifecycle: WidgetLifecycle;
+    pub needs_repaint: bool;
+}
+
+impl<@w> WidgetHost<@w> {
+    pub fn new() -> WidgetHost<@w> {
+        return WidgetHost {
+            widgets: Vec.new(),
+            focus: input.FocusManager.new(),
+            paint_list: raster.PaintList.new(),
+            hit_regions: Vec.new(),
+            lifecycle: WidgetLifecycle.new(),
+            needs_repaint: true,
+        }
+    }
+
+    pub fn widget_count(self^) -> i64 {
+        return self.widgets.len()
+    }
+
+    pub fn mount_widget(self~, widget: dyn UiWidget<@w>@w) -> bool {
+        let did_mount = widget.mount()
+        if did_mount {
+            self.lifecycle.record_mount()
+        }
+        self.widgets.push(widget)
+        if widget.is_focusable() {
+            let _ = self.focus.register(widget.widget_id())
+        }
+        self.needs_repaint = true
+        return did_mount
+    }
+
+    pub fn unmount_widget(self~, widget_id: i64) -> bool {
+        var old = replace(self.widgets, Vec.new())
+        var rev: Vec<dyn UiWidget<@w>@w> = Vec.new()
+        while old.len() > 0 {
+            old.pop() match {
+                Option.Some(w) => { rev.push(w) }
+                Option.None() => { break }
+            }
+        }
+        var found = false
+        var next: Vec<dyn UiWidget<@w>@w> = Vec.new()
+        while rev.len() > 0 {
+            rev.pop() match {
+                Option.Some(w) => {
+                    if !found && w.widget_id() == widget_id {
+                        if w.unmount() {
+                            self.lifecycle.record_unmount()
+                        }
+                        let _ = self.focus.unregister(widget_id)
+                        found = true
+                    } else {
+                        next.push(w)
+                    }
+                }
+                Option.None() => { break }
+            }
+        }
+        self.widgets = next
+        if found {
+            self.rebuild_hit_regions_preserving_clip()
+            self.sync_focus_flags()
+            self.needs_repaint = true
+        }
+        return found
+    }
+
+    pub fn unmount_all(self~) {
+        while self.widgets.len() > 0 {
+            self.widgets.pop() match {
+                Option.Some(w) => {
+                    if w.unmount() {
+                        self.lifecycle.record_unmount()
+                    }
+                }
+                Option.None() => { break }
+            }
+        }
+        self.focus.clear()
+        self.hit_regions.truncate(0)
+        self.paint_list.clear()
+        self.needs_repaint = false
+    }
+
+    fn rebuild_hit_regions_preserving_clip(self~) {
+        var next: Vec<input.HitRegion> = Vec.new()
+        var i: i64 = 0
+        while i < self.widgets.len() {
+            let w = self.widgets.at(i).*
+            let b = w.bounds()
+            next.push(input.HitRegion.new(w.widget_id(), b, b, i32(i)))
+            i += 1
+        }
+        self.hit_regions = next
+    }
+
+    fn sync_focus_flags(self~) {
+        var i: i64 = 0
+        while i < self.widgets.len() {
+            let w = self.widgets.at(i).*
+            let wid = w.widget_id()
+            let foc = self.focus.is_focused(wid)
+            w.set_focused(foc)
+            i += 1
+        }
+    }
+
+    fn find_widget_index(self^, widget_id: i64) -> i64 {
+        var i: i64 = 0
+        while i < self.widgets.len() {
+            if self.widgets.at(i).*.widget_id() == widget_id {
+                return i
+            }
+            i += 1
+        }
+        return -1
+    }
+
+    pub fn layout_stack(
+        self~,
+        bounds: layout.Rect,
+        axis: layout.FlexAxis,
+        gap: i64,
+        cross_align: layout.Align,
+    ) -> void!layout.Error {
+        let count = self.widgets.len()
+        self.hit_regions.truncate(0)
+        if count == 0 {
+            return ()
+        }
+        let avail = Size { width: bounds.width, height: bounds.height }
+        var items: Vec<layout.FlexItem> = Vec.new()
+        var rects: Vec<layout.Rect> = Vec.new()
+        if !items.reserve(count) || !rects.reserve(count) {
+            return layout.Error.Space
+        }
+        let is_column = axis match {
+            layout.FlexAxis.Row() => false,
+            layout.FlexAxis.Column() => true,
+        }
+        var i: i64 = 0
+        while i < count {
+            let w = self.widgets.at(i).*
+            let sz = w.measure(avail)
+            if is_column {
+                items.push(layout.FlexItem.fixed_with_cross(sz.height, sz.width))
+            } else {
+                items.push(layout.FlexItem.fixed_with_cross(sz.width, sz.height))
+            }
+            rects.push(layout.Rect.empty())
+            i += 1
+        }
+        layout.layout_flex(
+            bounds,
+            axis,
+            items.as_slice(),
+            gap,
+            layout.Align.Start,
+            cross_align,
+            rects.as_mut_slice(),
+        )!
+        i = 0
+        while i < count {
+            let w = self.widgets.at(i).*
+            let r = rects.at(i).*
+            w.layout(r)
+            self.hit_regions.push(input.HitRegion.new(w.widget_id(), r, bounds, i32(i)))
+            i += 1
+        }
+        self.needs_repaint = true
+        return ()
+    }
+
+    pub fn layout_flex_items(
+        self~,
+        bounds: layout.Rect,
+        axis: layout.FlexAxis,
+        items: Vec<layout.FlexItem>,
+        gap: i64,
+        main_align: layout.Align,
+        cross_align: layout.Align,
+    ) -> void!layout.Error {
+        let count = self.widgets.len()
+        if items.len() != count {
+            return layout.Error.Output
+        }
+        self.hit_regions.truncate(0)
+        if count == 0 {
+            return ()
+        }
+        var rects: Vec<layout.Rect> = Vec.new()
+        if !rects.reserve(count) {
+            return layout.Error.Space
+        }
+        var i: i64 = 0
+        while i < count {
+            rects.push(layout.Rect.empty())
+            i += 1
+        }
+        layout.layout_flex(
+            bounds,
+            axis,
+            items.as_slice(),
+            gap,
+            main_align,
+            cross_align,
+            rects.as_mut_slice(),
+        )!
+        i = 0
+        while i < count {
+            let w = self.widgets.at(i).*
+            let r = rects.at(i).*
+            w.layout(r)
+            self.hit_regions.push(input.HitRegion.new(w.widget_id(), r, bounds, i32(i)))
+            i += 1
+        }
+        self.needs_repaint = true
+        return ()
+    }
+
+    pub fn dispatch_event(self~, event: input.InputEvent) -> bool {
+        var handled = false
+        var pending_cb: Option<(dyn Fn^() -> void)@w> = Option.None()
+
+        event match {
+            input.InputEvent.KeyDown(key, mods) => {
+                if self.focus.handle_key(key, mods) {
+                    self.sync_focus_flags()
+                    self.needs_repaint = true
+                    handled = true
+                } else {
+                    self.focus.focused_id() match {
+                        Option.Some(fid) => {
+                            let idx = self.find_widget_index(fid)
+                            if idx >= 0 {
+                                let w = self.widgets.at(idx).*
+                                let out = w.handle_event(input.InputEvent.KeyDown(key, mods), true)
+                                if out.handled {
+                                    handled = true
+                                }
+                                if out.needs_repaint {
+                                    self.needs_repaint = true
+                                }
+                                pending_cb = out.deferred_callback
+                            }
+                        }
+                        Option.None() => {}
+                    }
+                }
+            }
+            input.InputEvent.PointerDown(x, y, button) => {
+                input.hit_test(self.hit_regions.as_slice(), x, y) match {
+                    Option.Some(hit_id) => {
+                        let idx = self.find_widget_index(hit_id)
+                        if idx >= 0 {
+                            let w = self.widgets.at(idx).*
+                            if w.is_focusable() {
+                                let _ = self.focus.set_focus(hit_id)
+                                self.sync_focus_flags()
+                            }
+                            let is_foc = self.focus.is_focused(hit_id)
+                            let out = w.handle_event(input.InputEvent.PointerDown(x, y, button), is_foc)
+                            if out.request_focus && w.is_focusable() {
+                                let _ = self.focus.set_focus(hit_id)
+                                self.sync_focus_flags()
+                            }
+                            if out.handled {
+                                handled = true
+                            }
+                            if out.needs_repaint {
+                                self.needs_repaint = true
+                            }
+                            pending_cb = out.deferred_callback
+                        }
+                    }
+                    Option.None() => {
+                        if self.focus.blur() {
+                            self.sync_focus_flags()
+                            self.needs_repaint = true
+                        }
+                    }
+                }
+            }
+            input.InputEvent.PointerMove(x, y) => {
+                var i: i64 = 0
+                while i < self.widgets.len() {
+                    let w = self.widgets.at(i).*
+                    let is_foc = self.focus.is_focused(w.widget_id())
+                    let out = w.handle_event(input.InputEvent.PointerMove(x, y), is_foc)
+                    if out.handled {
+                        handled = true
+                    }
+                    if out.needs_repaint {
+                        self.needs_repaint = true
+                    }
+                    i += 1
+                }
+            }
+            input.InputEvent.PointerUp(x, y, button) => {
+                var i: i64 = 0
+                while i < self.widgets.len() {
+                    let w = self.widgets.at(i).*
+                    let is_foc = self.focus.is_focused(w.widget_id())
+                    let out = w.handle_event(input.InputEvent.PointerUp(x, y, button), is_foc)
+                    if out.handled {
+                        handled = true
+                    }
+                    if out.needs_repaint {
+                        self.needs_repaint = true
+                    }
+                    out.deferred_callback match {
+                        Option.Some(cb) => { pending_cb = Option.Some(cb) }
+                        Option.None() => {}
+                    }
+                    i += 1
+                }
+            }
+            input.InputEvent.Wheel(x, y, delta_y) => {
+                var target = input.hit_test(self.hit_regions.as_slice(), x, y)
+                target match {
+                    Option.None() => { target = self.focus.focused_id() }
+                    Option.Some(_) => {}
+                }
+                target match {
+                    Option.Some(tid) => {
+                        let idx = self.find_widget_index(tid)
+                        if idx >= 0 {
+                            let w = self.widgets.at(idx).*
+                            let is_foc = self.focus.is_focused(tid)
+                            let out = w.handle_event(input.InputEvent.Wheel(x, y, delta_y), is_foc)
+                            if out.handled {
+                                handled = true
+                            }
+                            if out.needs_repaint {
+                                self.needs_repaint = true
+                            }
+                            pending_cb = out.deferred_callback
+                        }
+                    }
+                    Option.None() => {}
+                }
+            }
+        }
+
+        pending_cb match {
+            Option.Some(cb) => {
+                cb()
+            }
+            Option.None() => {}
+        }
+        return handled
+    }
+
+    fn get_widget_scoped(host: WidgetHost<@w>@w, idx: i64) -> Option<dyn UiWidget<@w>@w> with sync {
+        if idx < 0 || idx >= host.widgets.len() {
+            return Option.None()
+        }
+        return Option.Some(host.widgets.at(idx).*)
+    }
+
+    pub fn route_scoped(host: WidgetHost<@w>@w, event: input.InputEvent) -> EventOutcome<@w> with sync {
+        var handled = false
+        var needs_repaint = false
+        var request_focus = false
+        var pending_cb: Option<(dyn Fn^() -> void)@w> = Option.None()
+
+        event match {
+            input.InputEvent.KeyDown(key, mods) => {
+                if host.focus.handle_key(key, mods) {
+                    host.sync_focus_flags()
+                    host.needs_repaint = true
+                    needs_repaint = true
+                    handled = true
+                } else {
+                    host.focus.focused_id() match {
+                        Option.Some(fid) => {
+                            let idx = host.find_widget_index(fid)
+                            WidgetHost::<@w>.get_widget_scoped(host, idx) match {
+                                Option.Some(w) => {
+                                    let out = w.handle_event(input.InputEvent.KeyDown(key, mods), true)
+                                    if out.handled {
+                                        handled = true
+                                    }
+                                    if out.needs_repaint {
+                                        host.needs_repaint = true
+                                        needs_repaint = true
+                                    }
+                                    if out.request_focus {
+                                        request_focus = true
+                                    }
+                                    pending_cb = out.deferred_callback
+                                }
+                                Option.None() => {}
+                            }
+                        }
+                        Option.None() => {}
+                    }
+                }
+            }
+            input.InputEvent.PointerDown(x, y, button) => {
+                input.hit_test(host.hit_regions.as_slice(), x, y) match {
+                    Option.Some(hit_id) => {
+                        let idx = host.find_widget_index(hit_id)
+                        WidgetHost::<@w>.get_widget_scoped(host, idx) match {
+                            Option.Some(w) => {
+                                if w.is_focusable() {
+                                    let _ = host.focus.set_focus(hit_id)
+                                    host.sync_focus_flags()
+                                }
+                                let is_foc = host.focus.is_focused(hit_id)
+                                let out = w.handle_event(input.InputEvent.PointerDown(x, y, button), is_foc)
+                                if out.request_focus && w.is_focusable() {
+                                    let _ = host.focus.set_focus(hit_id)
+                                    host.sync_focus_flags()
+                                    request_focus = true
+                                }
+                                if out.handled {
+                                    handled = true
+                                }
+                                if out.needs_repaint {
+                                    host.needs_repaint = true
+                                    needs_repaint = true
+                                }
+                                pending_cb = out.deferred_callback
+                            }
+                            Option.None() => {}
+                        }
+                    }
+                    Option.None() => {
+                        if host.focus.blur() {
+                            host.sync_focus_flags()
+                            host.needs_repaint = true
+                            needs_repaint = true
+                        }
+                    }
+                }
+            }
+            input.InputEvent.PointerMove(x, y) => {
+                var i: i64 = 0
+                let count = host.widgets.len()
+                while i < count {
+                    WidgetHost::<@w>.get_widget_scoped(host, i) match {
+                        Option.Some(w) => {
+                            let wid = w.widget_id()
+                            let is_foc = host.focus.is_focused(wid)
+                            let out = w.handle_event(input.InputEvent.PointerMove(x, y), is_foc)
+                            if out.handled {
+                                handled = true
+                            }
+                            if out.needs_repaint {
+                                host.needs_repaint = true
+                                needs_repaint = true
+                            }
+                        }
+                        Option.None() => {}
+                    }
+                    i += 1
+                }
+            }
+            input.InputEvent.PointerUp(x, y, button) => {
+                var i: i64 = 0
+                let count = host.widgets.len()
+                while i < count {
+                    WidgetHost::<@w>.get_widget_scoped(host, i) match {
+                        Option.Some(w) => {
+                            let wid = w.widget_id()
+                            let is_foc = host.focus.is_focused(wid)
+                            let out = w.handle_event(input.InputEvent.PointerUp(x, y, button), is_foc)
+                            if out.handled {
+                                handled = true
+                            }
+                            if out.needs_repaint {
+                                host.needs_repaint = true
+                                needs_repaint = true
+                            }
+                            out.deferred_callback match {
+                                Option.Some(cb) => { pending_cb = Option.Some(cb) }
+                                Option.None() => {}
+                            }
+                        }
+                        Option.None() => {}
+                    }
+                    i += 1
+                }
+            }
+            input.InputEvent.Wheel(x, y, delta_y) => {
+                var target = input.hit_test(host.hit_regions.as_slice(), x, y)
+                target match {
+                    Option.None() => { target = host.focus.focused_id() }
+                    Option.Some(_) => {}
+                }
+                target match {
+                    Option.Some(tid) => {
+                        let idx = host.find_widget_index(tid)
+                        WidgetHost::<@w>.get_widget_scoped(host, idx) match {
+                            Option.Some(w) => {
+                                let is_foc = host.focus.is_focused(tid)
+                                let out = w.handle_event(input.InputEvent.Wheel(x, y, delta_y), is_foc)
+                                if out.handled {
+                                    handled = true
+                                }
+                                if out.needs_repaint {
+                                    host.needs_repaint = true
+                                    needs_repaint = true
+                                }
+                                pending_cb = out.deferred_callback
+                            }
+                            Option.None() => {}
+                        }
+                    }
+                    Option.None() => {}
+                }
+            }
+        }
+
+        return EventOutcome {
+            handled: handled,
+            needs_repaint: needs_repaint,
+            request_focus: request_focus,
+            deferred_callback: pending_cb,
+        }
+    }
+
+    pub fn dispatch_scoped(host: WidgetHost<@w>@w, event: input.InputEvent) -> bool {
+        let out = WidgetHost::<@w>.route_scoped(host, event)
+        let _ = out.run_callback()
+        return out.handled
+    }
+
+    pub fn paint(self~, clip_bounds: layout.Rect) {
+        self.paint_list.clear()
+        self.paint_list.push_clip(clip_bounds)
+        var i: i64 = 0
+        while i < self.widgets.len() {
+            let w = self.widgets.at(i).*
+            let is_foc = self.focus.is_focused(w.widget_id())
+            w.paint(self.paint_list~, is_foc)
+            i += 1
+        }
+        self.paint_list.pop_clip()
+        self.needs_repaint = false
+    }
+
+    pub fn rasterize(self^, surface: raster.Surface~) -> u64!raster.Error {
+        return raster.rasterize_paint_list(surface, self.paint_list^)
+    }
+}
