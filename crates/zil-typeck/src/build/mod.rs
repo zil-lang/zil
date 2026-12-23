@@ -2429,27 +2429,45 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 owner,
                 id,
                 owner_args,
+                owner_scope_addrs,
+                owner_scope_eq,
                 ..
             } => {
-                let (sa, seq) = match &self.active_scope_ctx {
-                    Some((act_owner, sa, seq)) if *act_owner == owner => (sa.clone(), seq.clone()),
-                    _ => (Vec::new(), Vec::new()),
+                let (sa, seq) = if !owner_scope_addrs.is_empty() || !owner_scope_eq.is_empty() {
+                    (owner_scope_addrs, owner_scope_eq)
+                } else {
+                    match &self.active_scope_ctx {
+                        Some((act_owner, sa, seq)) if *act_owner == owner => {
+                            (sa.clone(), seq.clone())
+                        }
+                        _ => (Vec::new(), Vec::new()),
+                    }
                 };
                 let def = self.ensure_closure_scoped(owner, owner_args, &sa, &seq, id, span)?;
                 let args = self.args_id(&[], span)?;
                 TyKind::Closure { def, args }
             }
             TyData::ImplCallable {
-                owner, owner_args, ..
+                owner,
+                owner_args,
+                owner_scope_addrs,
+                owner_scope_eq,
+                ..
             } => {
                 let cid = self
                     .thir
                     .get(owner.0 as usize)
                     .and_then(Option::as_ref)
                     .and_then(|t| t.opaque_return)?;
-                let (sa, seq) = match &self.active_scope_ctx {
-                    Some((act_owner, sa, seq)) if *act_owner == owner => (sa.clone(), seq.clone()),
-                    _ => (Vec::new(), Vec::new()),
+                let (sa, seq) = if !owner_scope_addrs.is_empty() || !owner_scope_eq.is_empty() {
+                    (owner_scope_addrs, owner_scope_eq)
+                } else {
+                    match &self.active_scope_ctx {
+                        Some((act_owner, sa, seq)) if *act_owner == owner => {
+                            (sa.clone(), seq.clone())
+                        }
+                        _ => (Vec::new(), Vec::new()),
+                    }
                 };
                 let def = self.ensure_closure_scoped(owner, owner_args, &sa, &seq, cid, span)?;
                 let args = self.args_id(&[], span)?;
@@ -2662,7 +2680,6 @@ struct Builder<'m, 'c, 'a, 'e> {
     scope_eq: Vec<u32>,
     param_scope_arenas: HashMap<u32, Local>,
     param_task_scopes: HashMap<u32, Local>,
-    thir_unpinned_mut_locals: Vec<bool>,
     locals: Vec<LocalDecl>,
     blocks: Vec<Block>,
     cur: BlockId,

@@ -571,6 +571,8 @@ pub(super) fn hash_canonical_ty(
             owner,
             id,
             owner_args,
+            owner_scope_addrs,
+            owner_scope_eq,
             kind,
             ..
         } => {
@@ -585,10 +587,25 @@ pub(super) fn hash_canonical_ty(
             for a in owner_args {
                 hash_canonical_ty(types, items, *a, h, next);
             }
+            h.update(&(owner_scope_addrs.len() as u32).to_le_bytes());
+            for sa in owner_scope_addrs {
+                let tag: u8 = match sa {
+                    ScopeAddr::Native => 0,
+                    ScopeAddr::U32 => 1,
+                    ScopeAddr::U16 => 2,
+                };
+                h.update(&[tag]);
+            }
+            h.update(&(owner_scope_eq.len() as u32).to_le_bytes());
+            for &eq in owner_scope_eq {
+                h.update(&eq.to_le_bytes());
+            }
         }
         TyData::ImplCallable {
             owner,
             owner_args,
+            owner_scope_addrs,
+            owner_scope_eq,
             kind,
             ..
         } => {
@@ -601,6 +618,19 @@ pub(super) fn hash_canonical_ty(
             h.update(&(owner_args.len() as u32).to_le_bytes());
             for a in owner_args {
                 hash_canonical_ty(types, items, *a, h, next);
+            }
+            h.update(&(owner_scope_addrs.len() as u32).to_le_bytes());
+            for sa in owner_scope_addrs {
+                let tag: u8 = match sa {
+                    ScopeAddr::Native => 0,
+                    ScopeAddr::U32 => 1,
+                    ScopeAddr::U16 => 2,
+                };
+                h.update(&[tag]);
+            }
+            h.update(&(owner_scope_eq.len() as u32).to_le_bytes());
+            for &eq in owner_scope_eq {
+                h.update(&eq.to_le_bytes());
             }
         }
         TyData::OpaqueReturn { owner, owner_args } => {
@@ -911,6 +941,8 @@ pub(super) fn format_mono_ty(
             owner,
             id,
             owner_args,
+            owner_scope_addrs,
+            owner_scope_eq,
             kind,
             ..
         } => {
@@ -924,11 +956,19 @@ pub(super) fn format_mono_ty(
                 out.push(',');
                 format_mono_ty(types, items, *a, out, depth + 1, max_depth);
             }
+            if !owner_scope_addrs.is_empty() {
+                out.push_str(&format_scope_addr_tag(owner_scope_addrs));
+            }
+            if !owner_scope_eq.is_empty() {
+                out.push_str(&format_scope_eq_tag(owner_scope_eq));
+            }
             out.push(')');
         }
         TyData::ImplCallable {
             owner,
             owner_args,
+            owner_scope_addrs,
+            owner_scope_eq,
             kind,
             ..
         } => {
@@ -936,6 +976,12 @@ pub(super) fn format_mono_ty(
             for a in owner_args {
                 out.push(',');
                 format_mono_ty(types, items, *a, out, depth + 1, max_depth);
+            }
+            if !owner_scope_addrs.is_empty() {
+                out.push_str(&format_scope_addr_tag(owner_scope_addrs));
+            }
+            if !owner_scope_eq.is_empty() {
+                out.push_str(&format_scope_eq_tag(owner_scope_eq));
             }
             out.push(')');
         }

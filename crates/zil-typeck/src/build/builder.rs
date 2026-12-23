@@ -10,27 +10,6 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
         scope_eq: Vec<u32>,
         sig: FnSig,
     ) -> Self {
-        let thir_unpinned_mut_locals: Vec<bool> = thir
-            .locals
-            .iter()
-            .map(|l| {
-                if !l.mutable {
-                    return false;
-                }
-                let ty = mono.types.shallow(l.ty);
-                let is_scope_struct = if let TyData::Adt { adt, .. } = mono.types.data(ty) {
-                    mono.items.adt(*adt).scope_addr.is_some()
-                } else if let TyData::Ref { pointee, .. } = mono.types.data(ty) {
-                    matches!(
-                        mono.types.data(mono.types.shallow(*pointee)),
-                        TyData::Adt { adt, .. } if mono.items.adt(*adt).scope_addr.is_some()
-                    )
-                } else {
-                    false
-                };
-                !is_scope_struct
-            })
-            .collect();
         let mut b = Builder {
             mono,
             owner_fn,
@@ -39,7 +18,6 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             scope_eq,
             param_scope_arenas: HashMap::new(),
             param_task_scopes: HashMap::new(),
-            thir_unpinned_mut_locals,
             locals: Vec::new(),
             blocks: Vec::new(),
             cur: BlockId(0),
@@ -122,6 +100,14 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
         if !specs.is_empty() {
             t = self.mono.types.subst_scope_addrs(t, &specs);
         }
+        if !self.scope_addrs.is_empty() || !self.scope_eq.is_empty() {
+            t = self.mono.types.bind_closure_owner_scope_ctx(
+                t,
+                self.owner_fn,
+                &self.scope_addrs,
+                &self.scope_eq,
+            );
+        }
         match self.mono.lower_ty(t, span) {
             Some(t) => t,
             None => {
@@ -137,84 +123,16 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
         if !specs.is_empty() {
             t = self.mono.types.subst_scope_addrs(t, &specs);
         }
+        if !self.scope_addrs.is_empty() || !self.scope_eq.is_empty() {
+            t = self.mono.types.bind_closure_owner_scope_ctx(
+                t,
+                self.owner_fn,
+                &self.scope_addrs,
+                &self.scope_eq,
+            );
+        }
         let t = self.mono.resolve_opaque_ty(t);
         self.mono.items.normalize_ty(t, self.mono.types)
-    }
-
-    pub(super) fn expr_uses_unpinned_mut_local(&self, e: &Expr) -> bool {
-        if let ExprKind::Local(lid) = &e.kind {
-            return self
-                .thir_unpinned_mut_locals
-                .get(lid.0 as usize)
-                .copied()
-                .unwrap_or(false);
-        }
-        if let ExprKind::Field { base, .. }
-        | ExprKind::TupleField { base, .. }
-        | ExprKind::Deref(base)
-        | ExprKind::Borrow { place: base, .. }
-        | ExprKind::Try(base)
-        | ExprKind::ScopeDeref { ptr: base, .. }
-        | ExprKind::UnsizeDyn { expr: base, .. } = &e.kind
-        {
-            return self.expr_uses_unpinned_mut_local(base);
-        }
-        if let ExprKind::Adt { fields, .. } | ExprKind::Tuple(fields) = &e.kind {
-            return fields.iter().any(|f| self.expr_uses_unpinned_mut_local(f));
-        }
-        if let ExprKind::Block(stmts) = &e.kind {
-            return stmts.last().is_some_and(|s| {
-                if let Stmt::Expr(inner) = s {
-                    self.expr_uses_unpinned_mut_local(inner)
-                } else {
-                    false
-                }
-            });
-        }
-        false
-    }
-
-    pub(super) fn mark_ty_regions(&self, ty: Ty, marks: &mut [bool]) {
-        let t = self.mono.types.shallow(ty);
-        if let TyData::ScopePtr { scope, pointee, .. } = self.mono.types.data(t) {
-            if let Some(r) = scope
-                && let Some(slot) = marks.get_mut(*r as usize)
-            {
-                *slot = true;
-            }
-            self.mark_ty_regions(*pointee, marks);
-        } else if let TyData::Ref {
-            region, pointee, ..
-        } = self.mono.types.data(t)
-        {
-            if let Some(r) = region
-                && let Some(slot) = marks.get_mut(*r as usize)
-            {
-                *slot = true;
-            }
-            self.mark_ty_regions(*pointee, marks);
-        } else if let TyData::Adt { args, regions, .. } = self.mono.types.data(t) {
-            for r in regions.iter().flatten() {
-                if let Some(slot) = marks.get_mut(*r as usize) {
-                    *slot = true;
-                }
-            }
-            for &a in args {
-                self.mark_ty_regions(a, marks);
-            }
-        } else if let TyData::Tuple(elems) = self.mono.types.data(t) {
-            for &e in elems {
-                self.mark_ty_regions(e, marks);
-            }
-        } else if let TyData::Array { element, .. }
-        | TyData::ArrayConst { element, .. }
-        | TyData::Slice(element)
-        | TyData::RawPtr {
-            pointee: element, ..
-        } = self.mono.types.data(t)
-        {
-            self.mark_ty_regions(*element, marks);
-        }
     }
 
     pub(super) fn append_compact_closure_arena_captures(

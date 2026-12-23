@@ -124,15 +124,6 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                             .types
                             .collect_region_bindings(p_sub, a_ty, &mut region_bindings);
                     }
-                    let mut arg_has_unpinned_mut = vec![false; callee_regions as usize];
-                    if callee_regions >= 2 {
-                        for (&p_ty, arg_expr) in callee_param_tys.iter().zip(args.iter()) {
-                            if self.expr_uses_unpinned_mut_local(arg_expr) {
-                                let p_sub = self.mono.types.subst(p_ty, &closed);
-                                self.mark_ty_regions(p_sub, &mut arg_has_unpinned_mut);
-                            }
-                        }
-                    }
                     let mut origins: Vec<CallScopeOrigin> =
                         Vec::with_capacity(callee_regions as usize);
                     let mut origin_addrs: Vec<ScopeAddr> =
@@ -142,27 +133,13 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                             .get(r_idx as usize)
                             .copied()
                             .unwrap_or(ScopeAddr::Native);
-                        let unpinned_mut = arg_has_unpinned_mut
-                            .get(r_idx as usize)
-                            .copied()
-                            .unwrap_or(false);
                         let origin = if let Some(&(_, target, _)) =
                             scope_args.iter().find(|(r, _, _)| *r == r_idx)
                         {
                             match target {
-                                ScopeTarget::LocalArena(lid) => {
-                                    if unpinned_mut {
-                                        CallScopeOrigin::Unknown
-                                    } else {
-                                        CallScopeOrigin::LocalArena(lid)
-                                    }
-                                }
+                                ScopeTarget::LocalArena(lid) => CallScopeOrigin::LocalArena(lid),
                                 ScopeTarget::StructLocal { local, .. } => {
-                                    if unpinned_mut {
-                                        CallScopeOrigin::Unknown
-                                    } else {
-                                        CallScopeOrigin::StructLocal(local)
-                                    }
+                                    CallScopeOrigin::StructLocal(local)
                                 }
                                 ScopeTarget::ParamArena(caller_r) => {
                                     let rep = self

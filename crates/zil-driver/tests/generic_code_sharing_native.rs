@@ -1165,3 +1165,316 @@ fn benchmark_32_scope_generic_sharing_ir_compile_and_binary_size() {
         "expected shared O2 stripped binary ({shared_o2_bytes} B) <= simulated_no_sharing ({sim_o2_bytes} B)"
     );
 }
+
+// ============================================================================
+// 9. Regression test: Root scope provenance across reassignment, immutable
+//    copies, field-mutated wrappers, mutable borrows, loop-carried writes,
+//    and same-arena compact (: u32 / : u16) reassignments + copies
+// ============================================================================
+
+#[test]
+fn provenance_reassignment_copy_borrow_loop_and_compact_dual_native() {
+    let dir = temp_dir("provenance_root_fix");
+    let src = r#"
+struct Node {
+    val: i64,
+}
+
+struct Wrapper<@w> {
+    node: Node@w,
+}
+
+struct @S1 { m: i64 }
+struct @S2 { m: i64 }
+struct @C32: u32 { m: i64 }
+struct @C16: u16 { m: i64 }
+
+fn pair_reassigned_copy<@a, @b>(p1: Node@a, p2: Node@b, delta: i64) -> i64 {
+    let before: i64 = p1.val
+    p2.val = before + delta
+    return p1.val
+}
+
+fn pair_field_mut_wrapper_copy<@a, @b>(w1: Wrapper<@a>, w2: Wrapper<@b>, delta: i64) -> i64 {
+    let before: i64 = w1.node.val
+    w2.node.val = before + delta
+    return w1.node.val
+}
+
+fn pair_mut_borrowed_copy<@a, @b>(p1: Node@a, p2: Node@b, delta: i64) -> i64 {
+    let before: i64 = p1.val
+    p2.val = before + delta
+    return p1.val
+}
+
+fn pair_loop_carried_copy<@a, @b>(p1: Node@a, p2: Node@b, delta: i64) -> i64 {
+    let before: i64 = p1.val
+    p2.val = before + delta
+    return p1.val
+}
+
+fn overwrite_ptr<T>(slot: T~, val: T) {
+    slot.* = val
+}
+
+fn read_compact_node<@w>(n: Node@w) -> i64 {
+    return n.val
+}
+
+fn pair_compact_same_arena<@a, @b>(p1: Node@a, p2: Node@b, delta: i64) -> i64 {
+    let before: i64 = p1.val
+    p2.val = before + delta
+    return p1.val
+}
+
+fn main() -> i32 {
+    var s1 = S1 { m: 1 }
+    var s2 = S2 { m: 2 }
+    let n1 = Node { val: 10 }@s1
+    let n2 = Node { val: 25 }@s2
+
+    // 1. Exact counterexample: reassigned `var` copied into immutable `let q`!
+    var mp1 = n1
+    mp1 = n2
+    let q = mp1
+    let r1 = pair_reassigned_copy(q, n2, -19) // n2.val = 25 - 19 = 6, returns 6
+
+    // 2. Field-mutated wrapper copied into immutable `let qw`!
+    var w = Wrapper { node: n1 }
+    w.node = n2
+    let qw = w
+    let r2 = pair_field_mut_wrapper_copy(qw, Wrapper { node: n2 }, 2) // n2.val = 8, returns 8
+
+    // 3. Mutably borrowed local (`mb~`) copied into immutable `let qm`!
+    var mb = n1
+    overwrite_ptr(mb~, n2)
+    let qm = mb
+    let r3 = pair_mut_borrowed_copy(qm, n2, 3) // n2.val = 11, returns 11
+
+    // 4. Loop-carried reassignment where immutable copy `let ql = lp` appears
+    //    BEFORE `lp = n2` in source order!
+    var lp = n1
+    var i: i64 = 0
+    var r4: i64 = 0
+    while i < 2 {
+        let ql = lp
+        // iter 0: ql=n1(10), n2.val becomes 11, returns n1.val=10
+        // iter 1: ql=n2(11), n2.val becomes 12, returns n2.val=12 (MUST see alias!)
+        r4 = r4 + pair_loop_carried_copy(ql, n2, 1)
+        lp = n2
+        i = i + 1
+    }
+
+    // 5. Same-arena compact (: u32 and : u16) reassignment + immutable copy:
+    //    MUST preserve exact hidden arena base AND detect same-arena aliasing (`$seq_0_0`)!
+    var c32 = C32 { m: 0 }
+    let c32_a = Node { val: 3 }@c32
+    let c32_b = Node { val: 4 }@c32
+    var cp32 = c32_a
+    cp32 = c32_b
+    let cq32 = cp32
+    let rc32 = read_compact_node(cq32) + pair_compact_same_arena(cq32, c32_b, 2) // 4 + 6 = 10
+
+    var c16 = C16 { m: 0 }
+    let c16_a = Node { val: 1 }@c16
+    let c16_b = Node { val: 2 }@c16
+    var cp16 = c16_a
+    cp16 = c16_b
+    let cq16 = cp16
+    let rc16 = read_compact_node(cq16) + pair_compact_same_arena(cq16, c16_b, 3) // 2 + 5 = 7
+
+    // r1(6) + r2(8) + r3(11) + r4(22) + rc32(10) + rc16(7) - 22 = 42
+    return i32(r1 + r2 + r3 + r4 + rc32 + rc16 - 22)
+}
+"#;
+
+    let (_lowered, ir) =
+        lower_verify_and_emit_ir("provenance_root_fix", src, zil_typeck::Limits::default());
+
+    // Every single unknown/poisoned immutable-copy call site MUST emit ONLY `$seq_0_0`
+    // (ZERO distinct-scope specialization!).
+    for stem in [
+        "pair_reassigned_copy",
+        "pair_field_mut_wrapper_copy",
+        "pair_mut_borrowed_copy",
+        "pair_loop_carried_copy",
+    ] {
+        let defs: Vec<&str> = ir
+            .lines()
+            .filter(|l| l.starts_with("define ") && l.contains(stem))
+            .collect();
+        assert_eq!(
+            defs.len(),
+            1,
+            "expected ONLY 1 conservative seq_0_0 def for `{stem}`, got:\n{}",
+            defs.join("\n")
+        );
+        assert!(
+            defs[0].contains("seq_0_0"),
+            "`{stem}` MUST select seq_0_0 (never distinct), got: {}",
+            defs[0]
+        );
+    }
+
+    // Compact same-arena reassignment + copy MUST emit `sa_u32_u32` + `seq_0_0` and
+    // `sa_u16_u16` + `seq_0_0` (2 defs total, both aliased, distinct compact reprs!).
+    let compact_pair_defs: Vec<&str> = ir
+        .lines()
+        .filter(|l| l.starts_with("define ") && l.contains("pair_compact_same_arena"))
+        .collect();
+    assert_eq!(
+        compact_pair_defs.len(),
+        2,
+        "expected 2 aliased compact defs (u32 + u16) for pair_compact_same_arena, got:\n{}",
+        compact_pair_defs.join("\n")
+    );
+    assert!(
+        compact_pair_defs
+            .iter()
+            .any(|l| l.contains("sa_u32_u32") && l.contains("seq_0_0")),
+        "expected sa_u32_u32$seq_0_0 for compact u32 same-arena copy, got:\n{}",
+        compact_pair_defs.join("\n")
+    );
+    assert!(
+        compact_pair_defs
+            .iter()
+            .any(|l| l.contains("sa_u16_u16") && l.contains("seq_0_0")),
+        "expected sa_u16_u16$seq_0_0 for compact u16 same-arena copy, got:\n{}",
+        compact_pair_defs.join("\n")
+    );
+
+    run_dual_native(&dir, "provenance_root_fix", src, 42);
+}
+
+// ============================================================================
+// 10. Regression test: Closures passed through generic functions (`id_generic`)
+//     preserve owner `scope_addrs` (Native / : u32 / : u16) and `scope_eq`
+//     (distinct vs `$seq_0_0` aliased) end-to-end
+// ============================================================================
+
+#[test]
+fn closure_passed_through_generic_compact_and_aliased_dual_native() {
+    let dir = temp_dir("closure_through_generic");
+    let src = r#"
+struct Node {
+    val: i64,
+}
+
+struct @Nat0 { m: i64 }
+struct @Nat1 { m: i64 }
+struct @U32A: u32 { m: i64 }
+struct @U32B: u32 { m: i64 }
+struct @U16A: u16 { m: i64 }
+struct @U16B: u16 { m: i64 }
+
+fn id_generic<T>(x: T) -> T {
+    return x
+}
+
+fn read_via_closure<@w>(p: Node@w, bias: i64) -> i64 {
+    let h = (b: i64) => p.val + b
+    let g = id_generic(h)
+    return g(bias)
+}
+
+fn mutate_pair_inner<@a, @b>(p1: Node@a, p2: Node@b, delta: i64) -> i64 {
+    let before: i64 = p1.val
+    p2.val = before + delta
+    return p1.val
+}
+
+fn read_pair_via_closure<@a, @b>(p1: Node@a, p2: Node@b, delta: i64) -> i64 {
+    let h = (d: i64) => mutate_pair_inner(p1, p2, d)
+    let g = id_generic(h)
+    return g(delta)
+}
+
+fn main() -> i32 {
+    var nat0 = Nat0 { m: 0 }
+    var nat1 = Nat1 { m: 0 }
+    let pn0 = Node { val: 4 }@nat0
+    let pn1 = Node { val: 5 }@nat1
+
+    var c32a = U32A { m: 0 }
+    var c32b = U32B { m: 0 }
+    let p32a = Node { val: 6 }@c32a
+    let p32b = Node { val: 7 }@c32b
+
+    var c16a = U16A { m: 0 }
+    var c16b = U16B { m: 0 }
+    let p16a = Node { val: 2 }@c16a
+    let p16b = Node { val: 3 }@c16b
+
+    // Passing closure through `id_generic<T>` across Native, : u32, and : u16 scopes!
+    let r_nat = read_via_closure(pn0, 1) + read_via_closure(pn1, 1)   // 5 + 6 = 11
+    let r_u32 = read_via_closure(p32a, 1) + read_via_closure(p32b, 1) // 7 + 8 = 15
+    let r_u16 = read_via_closure(p16a, 0) + read_via_closure(p16b, 0) // 2 + 3 = 5
+
+    // Passing 2-scope closure through `id_generic<T>` for distinct AND aliased scopes!
+    let p_dist = read_pair_via_closure(pn0, pn1, 2)  // pn1.val = 6, returns pn0.val = 4
+    let p_alias = read_pair_via_closure(pn0, pn0, 3) // pn0.val = 7, returns 7
+
+    // r_nat(11) + r_u32(15) + r_u16(5) + p_dist(4) + p_alias(7) = 42
+    return i32(r_nat + r_u32 + r_u16 + p_dist + p_alias)
+}
+"#;
+
+    let (_lowered, ir) = lower_verify_and_emit_ir(
+        "closure_through_generic",
+        src,
+        zil_typeck::Limits::default(),
+    );
+
+    // `read_via_closure` closure MUST have 3 distinct defs: Native, sa_u32, sa_u16.
+    let read_closures: Vec<&str> = ir
+        .lines()
+        .filter(|l| {
+            l.starts_with("define ") && l.contains("read_via_closure") && l.contains("___closure_")
+        })
+        .collect();
+    assert_eq!(
+        read_closures.len(),
+        3,
+        "expected 3 read_via_closure closure defs (native + u32 + u16), got:\n{}",
+        read_closures.join("\n")
+    );
+
+    // `id_generic` MUST specialize distinctly for all 5 closure instantiations:
+    // 3 from `read_via_closure` (Native, sa_u32, sa_u16) + 2 from `read_pair_via_closure` (distinct + seq_0_0)!
+    let id_defs: Vec<&str> = ir
+        .lines()
+        .filter(|l| l.starts_with("define ") && l.contains("id_generic"))
+        .collect();
+    assert_eq!(
+        id_defs.len(),
+        5,
+        "expected 5 id_generic defs (read_via_closure nat/u32/u16 + read_pair_via_closure distinct/seq_0_0), got:\n{}",
+        id_defs.join("\n")
+    );
+    assert!(
+        id_defs.iter().any(|l| l.contains("sa_u32"))
+            && id_defs.iter().any(|l| l.contains("sa_u16"))
+            && id_defs.iter().any(|l| l.contains("seq_0_0")),
+        "id_generic MUST preserve sa_u32, sa_u16, and seq_0_0 closure layouts, got:\n{}",
+        id_defs.join("\n")
+    );
+
+    // `mutate_pair_inner` invoked inside the `id_generic`-returned closure MUST have 2 defs (distinct + seq_0_0).
+    let mutate_defs: Vec<&str> = ir
+        .lines()
+        .filter(|l| l.starts_with("define ") && l.contains("mutate_pair_inner"))
+        .collect();
+    assert_eq!(
+        mutate_defs.len(),
+        2,
+        "expected 2 mutate_pair_inner defs (distinct + seq_0_0), got:\n{}",
+        mutate_defs.join("\n")
+    );
+    assert!(
+        mutate_defs.iter().any(|l| l.contains("seq_0_0")),
+        "expected seq_0_0 def for mutate_pair_inner via id_generic closure, got:\n{}",
+        mutate_defs.join("\n")
+    );
+
+    run_dual_native(&dir, "closure_through_generic", src, 42);
+}

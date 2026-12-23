@@ -255,6 +255,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             self.check_mutable_place(&left, "swapped");
             self.check_mutable_place(&right, "swapped");
             self.unify(left.ty, right.ty, span);
+            self.update_assign_place_scope(&left, &right);
+            self.update_assign_place_scope(&right, &left);
             return Some(Expr {
                 kind: ExprKind::Swap {
                     left: Box::new(left),
@@ -288,6 +290,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             self.check_mutable_place(&place, "replaced");
             let val = self.infer_expected(&v_arg.value, place.ty);
             let val = self.coerce_value(val, place.ty, v_arg.span);
+            self.update_assign_place_scope(&place, &val);
             let ty = self.types.shallow(place.ty);
             return Some(Expr {
                 kind: ExprKind::Replace {
@@ -329,6 +332,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 );
                 return Some(self.err_expr(span));
             };
+            self.update_assign_place_scope(&place, &default_val);
             return Some(Expr {
                 kind: ExprKind::Replace {
                     place: Box::new(place),

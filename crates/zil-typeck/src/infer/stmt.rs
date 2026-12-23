@@ -64,20 +64,15 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         (init, ty)
                     }
                 };
-                let is_mut_wrapper_adt = *mutable
-                    && matches!(
-                        self.types.data(self.types.shallow(declared)),
-                        TyData::Adt { adt, .. }
-                            if *adt != AdtRef(0) && self.items.adt(*adt).scope_addr.is_none()
-                    );
-                let inferred_scope = if is_mut_wrapper_adt {
-                    None
-                } else {
-                    scope_override.or_else(|| self.infer_expr_scope(&init))
-                };
+                let inferred_scope = scope_override.or_else(|| self.infer_expr_scope(&init));
                 let pattern = self.pattern(pattern, declared, *mutable);
+                if let Some(ov) = scope_override {
+                    self.record_pat_scope_override(&pattern, ov);
+                }
                 if let Some(rs) = inferred_scope {
                     self.record_pat_scope(&pattern, rs);
+                } else if self.ty_may_carry_scope(declared) {
+                    self.record_pat_scope_unknown(&pattern);
                 }
                 if !self.irrefutable(&pattern) {
                     self.error(
@@ -303,6 +298,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     self.coerce(&v, place.ty, value.span);
                     v
                 };
+                self.update_assign_place_scope(&place, &rhs);
                 e(
                     ExprKind::Assign {
                         place: Box::new(place),
