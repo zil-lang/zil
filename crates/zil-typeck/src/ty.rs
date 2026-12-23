@@ -168,6 +168,8 @@ pub enum TyData {
         owner: FnRef,
         id: ClosureRef,
         owner_args: Vec<Ty>,
+        owner_scope_addrs: Vec<ScopeAddr>,
+        owner_scope_eq: Vec<u32>,
         kind: ClosureKind,
         params: Vec<Ty>,
         result: Ty,
@@ -176,6 +178,8 @@ pub enum TyData {
     ImplCallable {
         owner: FnRef,
         owner_args: Vec<Ty>,
+        owner_scope_addrs: Vec<ScopeAddr>,
+        owner_scope_eq: Vec<u32>,
         kind: ClosureKind,
         params: Vec<Ty>,
         result: Ty,
@@ -702,6 +706,8 @@ impl Types {
                     owner: o1,
                     id: id1,
                     owner_args: oa1,
+                    owner_scope_addrs: sa1,
+                    owner_scope_eq: seq1,
                     kind: k1,
                     params: p1,
                     result: r1,
@@ -710,6 +716,8 @@ impl Types {
                     owner: o2,
                     id: id2,
                     owner_args: oa2,
+                    owner_scope_addrs: sa2,
+                    owner_scope_eq: seq2,
                     kind: k2,
                     params: p2,
                     result: r2,
@@ -718,6 +726,8 @@ impl Types {
                 o1.0.cmp(&o2.0)
                     .then_with(|| id1.cmp(id2))
                     .then_with(|| closure_kind_rank(*k1).cmp(&closure_kind_rank(*k2)))
+                    .then_with(|| sa1.cmp(sa2))
+                    .then_with(|| seq1.cmp(seq2))
                     .then_with(|| self.cmp_ty_slice(oa1, oa2, depth))
                     .then_with(|| self.cmp_ty_slice(p1, p2, depth))
                     .then_with(|| self.cmp_ty_depth(*r1, *r2, depth + 1))
@@ -726,6 +736,8 @@ impl Types {
                 TyData::ImplCallable {
                     owner: o1,
                     owner_args: oa1,
+                    owner_scope_addrs: sa1,
+                    owner_scope_eq: seq1,
                     kind: k1,
                     params: p1,
                     result: r1,
@@ -733,6 +745,8 @@ impl Types {
                 TyData::ImplCallable {
                     owner: o2,
                     owner_args: oa2,
+                    owner_scope_addrs: sa2,
+                    owner_scope_eq: seq2,
                     kind: k2,
                     params: p2,
                     result: r2,
@@ -740,6 +754,8 @@ impl Types {
             ) => {
                 o1.0.cmp(&o2.0)
                     .then_with(|| closure_kind_rank(*k1).cmp(&closure_kind_rank(*k2)))
+                    .then_with(|| sa1.cmp(sa2))
+                    .then_with(|| seq1.cmp(seq2))
                     .then_with(|| self.cmp_ty_slice(oa1, oa2, depth))
                     .then_with(|| self.cmp_ty_slice(p1, p2, depth))
                     .then_with(|| self.cmp_ty_depth(*r1, *r2, depth + 1))
@@ -1592,6 +1608,8 @@ impl Types {
                 owner,
                 id,
                 owner_args,
+                owner_scope_addrs,
+                owner_scope_eq,
                 kind,
                 params,
                 result,
@@ -1609,6 +1627,8 @@ impl Types {
                     owner,
                     id,
                     owner_args,
+                    owner_scope_addrs,
+                    owner_scope_eq,
                     kind,
                     params,
                     result,
@@ -1617,6 +1637,8 @@ impl Types {
             TyData::ImplCallable {
                 owner,
                 owner_args,
+                owner_scope_addrs,
+                owner_scope_eq,
                 kind,
                 params,
                 result,
@@ -1633,6 +1655,8 @@ impl Types {
                 self.intern(TyData::ImplCallable {
                     owner,
                     owner_args,
+                    owner_scope_addrs,
+                    owner_scope_eq,
                     kind,
                     params,
                     result,
@@ -1906,6 +1930,8 @@ impl Types {
                 owner,
                 id,
                 owner_args,
+                owner_scope_addrs,
+                owner_scope_eq,
                 kind,
                 params,
                 result,
@@ -1923,6 +1949,8 @@ impl Types {
                     owner,
                     id,
                     owner_args,
+                    owner_scope_addrs,
+                    owner_scope_eq,
                     kind,
                     params,
                     result,
@@ -1931,6 +1959,8 @@ impl Types {
             TyData::ImplCallable {
                 owner,
                 owner_args,
+                owner_scope_addrs,
+                owner_scope_eq,
                 kind,
                 params,
                 result,
@@ -1947,6 +1977,8 @@ impl Types {
                 self.intern(TyData::ImplCallable {
                     owner,
                     owner_args,
+                    owner_scope_addrs,
+                    owner_scope_eq,
                     kind,
                     params,
                     result,
@@ -2193,6 +2225,8 @@ impl Types {
                 owner,
                 id,
                 owner_args,
+                owner_scope_addrs,
+                owner_scope_eq,
                 kind,
                 params,
                 result,
@@ -2204,6 +2238,8 @@ impl Types {
                     owner,
                     id,
                     owner_args,
+                    owner_scope_addrs,
+                    owner_scope_eq,
                     kind,
                     params,
                     result,
@@ -2212,6 +2248,8 @@ impl Types {
             TyData::ImplCallable {
                 owner,
                 owner_args,
+                owner_scope_addrs,
+                owner_scope_eq,
                 kind,
                 params,
                 result,
@@ -2222,6 +2260,8 @@ impl Types {
                 self.intern(TyData::ImplCallable {
                     owner,
                     owner_args,
+                    owner_scope_addrs,
+                    owner_scope_eq,
                     kind,
                     params,
                     result,
@@ -2474,6 +2514,8 @@ impl Types {
                 owner,
                 id,
                 owner_args,
+                owner_scope_addrs,
+                owner_scope_eq,
                 kind,
                 params,
                 result,
@@ -2491,6 +2533,8 @@ impl Types {
                     owner,
                     id,
                     owner_args,
+                    owner_scope_addrs,
+                    owner_scope_eq,
                     kind,
                     params,
                     result,
@@ -2499,6 +2543,8 @@ impl Types {
             TyData::ImplCallable {
                 owner,
                 owner_args,
+                owner_scope_addrs,
+                owner_scope_eq,
                 kind,
                 params,
                 result,
@@ -2515,6 +2561,8 @@ impl Types {
                 self.intern(TyData::ImplCallable {
                     owner,
                     owner_args,
+                    owner_scope_addrs,
+                    owner_scope_eq,
                     kind,
                     params,
                     result,
@@ -2606,6 +2654,643 @@ impl Types {
                     .map(|(n, t)| (n, self.subst_regions(t, region_map)))
                     .collect();
                 let context = context.map(|c| self.subst_regions(c, region_map));
+                self.intern(TyData::BoxDyn {
+                    trait_ref,
+                    trait_args,
+                    trait_regions,
+                    assoc_bindings,
+                    context,
+                })
+            }
+        }
+    }
+
+    /// Alpha-canonicalizes region/scope parameter indices (`Some(r)`) across a
+    /// slice of closed type arguments for domain-erased generic code sharing.
+    ///
+    /// Preserves:
+    /// - all nominal types, const arguments, and `ScopeAddrSpec` addressing modes
+    ///   (`Native` vs `U32` vs `U16`),
+    /// - exact region equality/aliasing partitions (collapsing caller regions
+    ///   through `caller_scope_eq` and preserving aliasing with callee scope params
+    ///   via `seeded_region_map`),
+    /// - `None` (local/erased/static) annotations unchanged.
+    ///
+    /// Also normalizes all-`Concrete(Native)` `Adt.scope_addrs` vectors to empty
+    /// so identical native-scope ADTs hash canonically.
+    pub fn canonicalize_regions_for_sharing(
+        &mut self,
+        tys: &[Ty],
+        base_region: u32,
+        caller_scope_eq: &[u32],
+        seeded_region_map: &[(u32, u32)],
+    ) -> Vec<Ty> {
+        let mut remap: Vec<(u32, u32)> = seeded_region_map.to_vec();
+        let mut next_region = base_region;
+        for &(_, dst) in &remap {
+            next_region = next_region.max(dst.saturating_add(1));
+        }
+        tys.iter()
+            .map(|&t| {
+                self.canonicalize_ty_regions_for_sharing(
+                    t,
+                    caller_scope_eq,
+                    &mut remap,
+                    &mut next_region,
+                )
+            })
+            .collect()
+    }
+
+    fn canonicalize_ty_regions_for_sharing(
+        &mut self,
+        ty: Ty,
+        caller_scope_eq: &[u32],
+        remap: &mut Vec<(u32, u32)>,
+        next_region: &mut u32,
+    ) -> Ty {
+        fn map_reg(
+            r: Option<u32>,
+            caller_scope_eq: &[u32],
+            remap: &mut Vec<(u32, u32)>,
+            next_region: &mut u32,
+        ) -> Option<u32> {
+            let i = r?;
+            let rep = caller_scope_eq.get(i as usize).copied().unwrap_or(i);
+            if let Some(&(_, dst)) = remap.iter().find(|&&(src, _)| src == rep) {
+                return Some(dst);
+            }
+            let dst = *next_region;
+            *next_region = next_region.saturating_add(1);
+            remap.push((rep, dst));
+            Some(dst)
+        }
+        let ty = self.shallow(ty);
+        let data = self.data(ty).clone();
+        match data {
+            TyData::Adt {
+                adt,
+                args,
+                regions,
+                scope_addrs,
+            } => {
+                let args = args
+                    .iter()
+                    .map(|t| {
+                        self.canonicalize_ty_regions_for_sharing(
+                            *t,
+                            caller_scope_eq,
+                            remap,
+                            next_region,
+                        )
+                    })
+                    .collect();
+                let regions = regions
+                    .into_iter()
+                    .map(|r| map_reg(r, caller_scope_eq, remap, next_region))
+                    .collect();
+                let norm_addrs: Vec<ScopeAddrSpec> = scope_addrs
+                    .into_iter()
+                    .map(|s| match s {
+                        ScopeAddrSpec::Concrete(a) => ScopeAddrSpec::Concrete(a),
+                        ScopeAddrSpec::Param(_) | ScopeAddrSpec::Var(_) => ScopeAddrSpec::NATIVE,
+                    })
+                    .collect();
+                let scope_addrs = if norm_addrs.iter().all(|s| s.is_native_concrete()) {
+                    Vec::new()
+                } else {
+                    norm_addrs
+                };
+                self.intern(TyData::Adt {
+                    adt,
+                    args,
+                    regions,
+                    scope_addrs,
+                })
+            }
+            TyData::Tuple(items) => {
+                let items = items
+                    .iter()
+                    .map(|t| {
+                        self.canonicalize_ty_regions_for_sharing(
+                            *t,
+                            caller_scope_eq,
+                            remap,
+                            next_region,
+                        )
+                    })
+                    .collect();
+                self.intern(TyData::Tuple(items))
+            }
+            TyData::Union(items) => {
+                let items = items
+                    .iter()
+                    .map(|t| {
+                        self.canonicalize_ty_regions_for_sharing(
+                            *t,
+                            caller_scope_eq,
+                            remap,
+                            next_region,
+                        )
+                    })
+                    .collect();
+                self.canonicalize_union_raw(items)
+            }
+            TyData::Array { element, length } => {
+                let element = self.canonicalize_ty_regions_for_sharing(
+                    element,
+                    caller_scope_eq,
+                    remap,
+                    next_region,
+                );
+                self.intern(TyData::Array { element, length })
+            }
+            TyData::ArrayConst { element, length } => {
+                let element = self.canonicalize_ty_regions_for_sharing(
+                    element,
+                    caller_scope_eq,
+                    remap,
+                    next_region,
+                );
+                let length = self.canonicalize_ty_regions_for_sharing(
+                    length,
+                    caller_scope_eq,
+                    remap,
+                    next_region,
+                );
+                self.intern(TyData::ArrayConst { element, length })
+            }
+            TyData::Slice(element) => {
+                let element = self.canonicalize_ty_regions_for_sharing(
+                    element,
+                    caller_scope_eq,
+                    remap,
+                    next_region,
+                );
+                self.intern(TyData::Slice(element))
+            }
+            TyData::Ref {
+                region,
+                mutable,
+                pointee,
+            } => {
+                let region = map_reg(region, caller_scope_eq, remap, next_region);
+                let pointee = self.canonicalize_ty_regions_for_sharing(
+                    pointee,
+                    caller_scope_eq,
+                    remap,
+                    next_region,
+                );
+                self.intern(TyData::Ref {
+                    region,
+                    mutable,
+                    pointee,
+                })
+            }
+            TyData::ScopePtr {
+                scope,
+                addr,
+                pointee,
+            } => {
+                let scope = map_reg(scope, caller_scope_eq, remap, next_region);
+                let addr = match addr {
+                    ScopeAddrSpec::Concrete(a) => ScopeAddrSpec::Concrete(a),
+                    ScopeAddrSpec::Param(_) | ScopeAddrSpec::Var(_) => ScopeAddrSpec::NATIVE,
+                };
+                let pointee = self.canonicalize_ty_regions_for_sharing(
+                    pointee,
+                    caller_scope_eq,
+                    remap,
+                    next_region,
+                );
+                self.intern(TyData::ScopePtr {
+                    scope,
+                    addr,
+                    pointee,
+                })
+            }
+            TyData::RawPtr { write, pointee } => {
+                let pointee = self.canonicalize_ty_regions_for_sharing(
+                    pointee,
+                    caller_scope_eq,
+                    remap,
+                    next_region,
+                );
+                self.intern(TyData::RawPtr { write, pointee })
+            }
+            TyData::Opaque(o) => {
+                let o = match o {
+                    OpaqueKind::Mutex(e) => {
+                        OpaqueKind::Mutex(self.canonicalize_ty_regions_for_sharing(
+                            e,
+                            caller_scope_eq,
+                            remap,
+                            next_region,
+                        ))
+                    }
+                    OpaqueKind::MutexGuard(e) => {
+                        OpaqueKind::MutexGuard(self.canonicalize_ty_regions_for_sharing(
+                            e,
+                            caller_scope_eq,
+                            remap,
+                            next_region,
+                        ))
+                    }
+                    OpaqueKind::Pool(e) => {
+                        OpaqueKind::Pool(self.canonicalize_ty_regions_for_sharing(
+                            e,
+                            caller_scope_eq,
+                            remap,
+                            next_region,
+                        ))
+                    }
+                    OpaqueKind::Vec(e) => {
+                        OpaqueKind::Vec(self.canonicalize_ty_regions_for_sharing(
+                            e,
+                            caller_scope_eq,
+                            remap,
+                            next_region,
+                        ))
+                    }
+                    OpaqueKind::VecIntoIter(e) => {
+                        OpaqueKind::VecIntoIter(self.canonicalize_ty_regions_for_sharing(
+                            e,
+                            caller_scope_eq,
+                            remap,
+                            next_region,
+                        ))
+                    }
+                    OpaqueKind::Cell(e) => {
+                        OpaqueKind::Cell(self.canonicalize_ty_regions_for_sharing(
+                            e,
+                            caller_scope_eq,
+                            remap,
+                            next_region,
+                        ))
+                    }
+                    OpaqueKind::PoolKey(r) => {
+                        OpaqueKind::PoolKey(map_reg(r, caller_scope_eq, remap, next_region))
+                    }
+                    OpaqueKind::AsyncTaskScope(r) => {
+                        OpaqueKind::AsyncTaskScope(map_reg(r, caller_scope_eq, remap, next_region))
+                    }
+                    OpaqueKind::AsyncTask { region, result } => OpaqueKind::AsyncTask {
+                        region: map_reg(region, caller_scope_eq, remap, next_region),
+                        result: self.canonicalize_ty_regions_for_sharing(
+                            result,
+                            caller_scope_eq,
+                            remap,
+                            next_region,
+                        ),
+                    },
+                    OpaqueKind::AsyncTaskReservation {
+                        region,
+                        target_fn,
+                        type_args,
+                        params,
+                        result,
+                    } => OpaqueKind::AsyncTaskReservation {
+                        region: map_reg(region, caller_scope_eq, remap, next_region),
+                        target_fn,
+                        type_args: type_args
+                            .iter()
+                            .map(|t| {
+                                self.canonicalize_ty_regions_for_sharing(
+                                    *t,
+                                    caller_scope_eq,
+                                    remap,
+                                    next_region,
+                                )
+                            })
+                            .collect(),
+                        params: params
+                            .iter()
+                            .map(|t| {
+                                self.canonicalize_ty_regions_for_sharing(
+                                    *t,
+                                    caller_scope_eq,
+                                    remap,
+                                    next_region,
+                                )
+                            })
+                            .collect(),
+                        result: self.canonicalize_ty_regions_for_sharing(
+                            result,
+                            caller_scope_eq,
+                            remap,
+                            next_region,
+                        ),
+                    },
+                    OpaqueKind::ForeignCallback { params, result } => OpaqueKind::ForeignCallback {
+                        params: params
+                            .iter()
+                            .map(|t| {
+                                self.canonicalize_ty_regions_for_sharing(
+                                    *t,
+                                    caller_scope_eq,
+                                    remap,
+                                    next_region,
+                                )
+                            })
+                            .collect(),
+                        result: self.canonicalize_ty_regions_for_sharing(
+                            result,
+                            caller_scope_eq,
+                            remap,
+                            next_region,
+                        ),
+                    },
+                    OpaqueKind::ForeignHandle
+                    | OpaqueKind::CVoid
+                    | OpaqueKind::SyncCell(_)
+                    | OpaqueKind::ScopeArena(_)
+                    | OpaqueKind::AsyncTaskGroup => o,
+                };
+                self.intern(TyData::Opaque(o))
+            }
+            TyData::ErrorUnion { ok, err } => {
+                let ok = self.canonicalize_ty_regions_for_sharing(
+                    ok,
+                    caller_scope_eq,
+                    remap,
+                    next_region,
+                );
+                let err = self.canonicalize_ty_regions_for_sharing(
+                    err,
+                    caller_scope_eq,
+                    remap,
+                    next_region,
+                );
+                self.intern(TyData::ErrorUnion { ok, err })
+            }
+            TyData::FnPtr { params, result } => {
+                let params = params
+                    .iter()
+                    .map(|t| {
+                        self.canonicalize_ty_regions_for_sharing(
+                            *t,
+                            caller_scope_eq,
+                            remap,
+                            next_region,
+                        )
+                    })
+                    .collect();
+                let result = self.canonicalize_ty_regions_for_sharing(
+                    result,
+                    caller_scope_eq,
+                    remap,
+                    next_region,
+                );
+                self.intern(TyData::FnPtr { params, result })
+            }
+            TyData::Closure {
+                owner,
+                id,
+                owner_args,
+                owner_scope_addrs,
+                owner_scope_eq,
+                kind,
+                params,
+                result,
+            } => {
+                let owner_args = owner_args
+                    .iter()
+                    .map(|t| {
+                        self.canonicalize_ty_regions_for_sharing(
+                            *t,
+                            caller_scope_eq,
+                            remap,
+                            next_region,
+                        )
+                    })
+                    .collect();
+                let params = params
+                    .iter()
+                    .map(|t| {
+                        self.canonicalize_ty_regions_for_sharing(
+                            *t,
+                            caller_scope_eq,
+                            remap,
+                            next_region,
+                        )
+                    })
+                    .collect();
+                let result = self.canonicalize_ty_regions_for_sharing(
+                    result,
+                    caller_scope_eq,
+                    remap,
+                    next_region,
+                );
+                self.intern(TyData::Closure {
+                    owner,
+                    id,
+                    owner_args,
+                    owner_scope_addrs,
+                    owner_scope_eq,
+                    kind,
+                    params,
+                    result,
+                })
+            }
+            TyData::ImplCallable {
+                owner,
+                owner_args,
+                owner_scope_addrs,
+                owner_scope_eq,
+                kind,
+                params,
+                result,
+            } => {
+                let owner_args = owner_args
+                    .iter()
+                    .map(|t| {
+                        self.canonicalize_ty_regions_for_sharing(
+                            *t,
+                            caller_scope_eq,
+                            remap,
+                            next_region,
+                        )
+                    })
+                    .collect();
+                let params = params
+                    .iter()
+                    .map(|t| {
+                        self.canonicalize_ty_regions_for_sharing(
+                            *t,
+                            caller_scope_eq,
+                            remap,
+                            next_region,
+                        )
+                    })
+                    .collect();
+                let result = self.canonicalize_ty_regions_for_sharing(
+                    result,
+                    caller_scope_eq,
+                    remap,
+                    next_region,
+                );
+                self.intern(TyData::ImplCallable {
+                    owner,
+                    owner_args,
+                    owner_scope_addrs,
+                    owner_scope_eq,
+                    kind,
+                    params,
+                    result,
+                })
+            }
+            TyData::OpaqueReturn { owner, owner_args } => {
+                let owner_args = owner_args
+                    .iter()
+                    .map(|t| {
+                        self.canonicalize_ty_regions_for_sharing(
+                            *t,
+                            caller_scope_eq,
+                            remap,
+                            next_region,
+                        )
+                    })
+                    .collect();
+                self.intern(TyData::OpaqueReturn { owner, owner_args })
+            }
+            TyData::Assoc {
+                base,
+                trait_ref,
+                name,
+            } => {
+                let base = self.canonicalize_ty_regions_for_sharing(
+                    base,
+                    caller_scope_eq,
+                    remap,
+                    next_region,
+                );
+                self.intern(TyData::Assoc {
+                    base,
+                    trait_ref,
+                    name,
+                })
+            }
+            TyData::Unit
+            | TyData::Type
+            | TyData::ConstU32(_)
+            | TyData::Bool
+            | TyData::Never
+            | TyData::Int(_)
+            | TyData::Float(_)
+            | TyData::Param(_)
+            | TyData::ConstParam(_)
+            | TyData::SelfParam
+            | TyData::Var(_)
+            | TyData::Error => ty,
+            TyData::Dyn {
+                trait_ref,
+                trait_args,
+                trait_regions,
+                assoc_bindings,
+            } => {
+                let trait_args = trait_args
+                    .into_iter()
+                    .map(|t| {
+                        self.canonicalize_ty_regions_for_sharing(
+                            t,
+                            caller_scope_eq,
+                            remap,
+                            next_region,
+                        )
+                    })
+                    .collect();
+                let trait_regions = trait_regions
+                    .into_iter()
+                    .map(|r| map_reg(r, caller_scope_eq, remap, next_region))
+                    .collect();
+                let assoc_bindings = assoc_bindings
+                    .into_iter()
+                    .map(|(n, t)| {
+                        (
+                            n,
+                            self.canonicalize_ty_regions_for_sharing(
+                                t,
+                                caller_scope_eq,
+                                remap,
+                                next_region,
+                            ),
+                        )
+                    })
+                    .collect();
+                self.intern(TyData::Dyn {
+                    trait_ref,
+                    trait_args,
+                    trait_regions,
+                    assoc_bindings,
+                })
+            }
+            TyData::DynCallable {
+                kind,
+                params,
+                result,
+            } => {
+                let params = params
+                    .into_iter()
+                    .map(|t| {
+                        self.canonicalize_ty_regions_for_sharing(
+                            t,
+                            caller_scope_eq,
+                            remap,
+                            next_region,
+                        )
+                    })
+                    .collect();
+                let result = self.canonicalize_ty_regions_for_sharing(
+                    result,
+                    caller_scope_eq,
+                    remap,
+                    next_region,
+                );
+                self.intern(TyData::DynCallable {
+                    kind,
+                    params,
+                    result,
+                })
+            }
+            TyData::BoxDyn {
+                trait_ref,
+                trait_args,
+                trait_regions,
+                assoc_bindings,
+                context,
+            } => {
+                let trait_args = trait_args
+                    .into_iter()
+                    .map(|t| {
+                        self.canonicalize_ty_regions_for_sharing(
+                            t,
+                            caller_scope_eq,
+                            remap,
+                            next_region,
+                        )
+                    })
+                    .collect();
+                let trait_regions = trait_regions
+                    .into_iter()
+                    .map(|r| map_reg(r, caller_scope_eq, remap, next_region))
+                    .collect();
+                let assoc_bindings = assoc_bindings
+                    .into_iter()
+                    .map(|(n, t)| {
+                        (
+                            n,
+                            self.canonicalize_ty_regions_for_sharing(
+                                t,
+                                caller_scope_eq,
+                                remap,
+                                next_region,
+                            ),
+                        )
+                    })
+                    .collect();
+                let context = context.map(|c| {
+                    self.canonicalize_ty_regions_for_sharing(c, caller_scope_eq, remap, next_region)
+                });
                 self.intern(TyData::BoxDyn {
                     trait_ref,
                     trait_args,
@@ -2770,6 +3455,8 @@ impl Types {
                 owner,
                 id,
                 owner_args,
+                owner_scope_addrs,
+                owner_scope_eq,
                 kind,
                 params,
                 result,
@@ -2787,6 +3474,8 @@ impl Types {
                     owner,
                     id,
                     owner_args,
+                    owner_scope_addrs,
+                    owner_scope_eq,
                     kind,
                     params,
                     result,
@@ -2795,6 +3484,8 @@ impl Types {
             TyData::ImplCallable {
                 owner,
                 owner_args,
+                owner_scope_addrs,
+                owner_scope_eq,
                 kind,
                 params,
                 result,
@@ -2811,6 +3502,8 @@ impl Types {
                 self.intern(TyData::ImplCallable {
                     owner,
                     owner_args,
+                    owner_scope_addrs,
+                    owner_scope_eq,
                     kind,
                     params,
                     result,
@@ -3423,6 +4116,388 @@ impl Types {
             | TyData::Closure { .. }
             | TyData::ImplCallable { .. }
             | TyData::OpaqueReturn { .. }
+            | TyData::Unit
+            | TyData::Type
+            | TyData::ConstU32(_)
+            | TyData::Bool
+            | TyData::Never
+            | TyData::Int(_)
+            | TyData::Float(_)
+            | TyData::Param(_)
+            | TyData::ConstParam(_)
+            | TyData::SelfParam
+            | TyData::Var(_)
+            | TyData::Error => ty,
+        }
+    }
+
+    /// Stamps the enclosing owner's canonical `scope_addrs` and `scope_eq` onto
+    /// any `TyData::Closure` / `TyData::ImplCallable` owned by `owner_fn` whose
+    /// scope context has not yet been bound, so the closure lowers identically
+    /// even when passed through generic functions (`id_generic<T>(h)`).
+    pub(crate) fn bind_closure_owner_scope_ctx(
+        &mut self,
+        ty: Ty,
+        owner_fn: FnRef,
+        scope_addrs: &[ScopeAddr],
+        scope_eq: &[u32],
+    ) -> Ty {
+        let canon_addrs: Vec<ScopeAddr> = if scope_addrs.iter().all(|a| *a == ScopeAddr::Native) {
+            Vec::new()
+        } else {
+            scope_addrs.to_vec()
+        };
+        let canon_eq: Vec<u32> = if scope_eq.iter().enumerate().all(|(i, &c)| c == i as u32) {
+            Vec::new()
+        } else {
+            scope_eq.to_vec()
+        };
+        if canon_addrs.is_empty() && canon_eq.is_empty() {
+            return ty;
+        }
+        self.bind_closure_owner_scope_ctx_inner(ty, owner_fn, &canon_addrs, &canon_eq)
+    }
+
+    fn bind_closure_owner_scope_ctx_inner(
+        &mut self,
+        ty: Ty,
+        owner_fn: FnRef,
+        canon_addrs: &[ScopeAddr],
+        canon_eq: &[u32],
+    ) -> Ty {
+        let ty = self.shallow(ty);
+        let data = self.data(ty).clone();
+        match data {
+            TyData::Closure {
+                owner,
+                id,
+                owner_args,
+                mut owner_scope_addrs,
+                mut owner_scope_eq,
+                kind,
+                params,
+                result,
+            } => {
+                if owner == owner_fn && owner_scope_addrs.is_empty() && owner_scope_eq.is_empty() {
+                    owner_scope_addrs = canon_addrs.to_vec();
+                    owner_scope_eq = canon_eq.to_vec();
+                }
+                let owner_args = owner_args
+                    .into_iter()
+                    .map(|t| {
+                        self.bind_closure_owner_scope_ctx_inner(t, owner_fn, canon_addrs, canon_eq)
+                    })
+                    .collect();
+                let params = params
+                    .into_iter()
+                    .map(|t| {
+                        self.bind_closure_owner_scope_ctx_inner(t, owner_fn, canon_addrs, canon_eq)
+                    })
+                    .collect();
+                let result = self.bind_closure_owner_scope_ctx_inner(
+                    result,
+                    owner_fn,
+                    canon_addrs,
+                    canon_eq,
+                );
+                self.intern(TyData::Closure {
+                    owner,
+                    id,
+                    owner_args,
+                    owner_scope_addrs,
+                    owner_scope_eq,
+                    kind,
+                    params,
+                    result,
+                })
+            }
+            TyData::ImplCallable {
+                owner,
+                owner_args,
+                mut owner_scope_addrs,
+                mut owner_scope_eq,
+                kind,
+                params,
+                result,
+            } => {
+                if owner == owner_fn && owner_scope_addrs.is_empty() && owner_scope_eq.is_empty() {
+                    owner_scope_addrs = canon_addrs.to_vec();
+                    owner_scope_eq = canon_eq.to_vec();
+                }
+                let owner_args = owner_args
+                    .into_iter()
+                    .map(|t| {
+                        self.bind_closure_owner_scope_ctx_inner(t, owner_fn, canon_addrs, canon_eq)
+                    })
+                    .collect();
+                let params = params
+                    .into_iter()
+                    .map(|t| {
+                        self.bind_closure_owner_scope_ctx_inner(t, owner_fn, canon_addrs, canon_eq)
+                    })
+                    .collect();
+                let result = self.bind_closure_owner_scope_ctx_inner(
+                    result,
+                    owner_fn,
+                    canon_addrs,
+                    canon_eq,
+                );
+                self.intern(TyData::ImplCallable {
+                    owner,
+                    owner_args,
+                    owner_scope_addrs,
+                    owner_scope_eq,
+                    kind,
+                    params,
+                    result,
+                })
+            }
+            TyData::Adt {
+                adt,
+                args,
+                regions,
+                scope_addrs,
+            } => {
+                let args = args
+                    .into_iter()
+                    .map(|t| {
+                        self.bind_closure_owner_scope_ctx_inner(t, owner_fn, canon_addrs, canon_eq)
+                    })
+                    .collect();
+                self.intern(TyData::Adt {
+                    adt,
+                    args,
+                    regions,
+                    scope_addrs,
+                })
+            }
+            TyData::Tuple(elems) => {
+                let elems = elems
+                    .into_iter()
+                    .map(|t| {
+                        self.bind_closure_owner_scope_ctx_inner(t, owner_fn, canon_addrs, canon_eq)
+                    })
+                    .collect();
+                self.intern(TyData::Tuple(elems))
+            }
+            TyData::Array { element, length } => {
+                let element = self.bind_closure_owner_scope_ctx_inner(
+                    element,
+                    owner_fn,
+                    canon_addrs,
+                    canon_eq,
+                );
+                self.intern(TyData::Array { element, length })
+            }
+            TyData::ArrayConst { element, length } => {
+                let element = self.bind_closure_owner_scope_ctx_inner(
+                    element,
+                    owner_fn,
+                    canon_addrs,
+                    canon_eq,
+                );
+                self.intern(TyData::ArrayConst { element, length })
+            }
+            TyData::Slice(element) => {
+                let element = self.bind_closure_owner_scope_ctx_inner(
+                    element,
+                    owner_fn,
+                    canon_addrs,
+                    canon_eq,
+                );
+                self.intern(TyData::Slice(element))
+            }
+            TyData::Ref {
+                region,
+                mutable,
+                pointee,
+            } => {
+                let pointee = self.bind_closure_owner_scope_ctx_inner(
+                    pointee,
+                    owner_fn,
+                    canon_addrs,
+                    canon_eq,
+                );
+                self.intern(TyData::Ref {
+                    region,
+                    mutable,
+                    pointee,
+                })
+            }
+            TyData::ScopePtr {
+                scope,
+                addr,
+                pointee,
+            } => {
+                let pointee = self.bind_closure_owner_scope_ctx_inner(
+                    pointee,
+                    owner_fn,
+                    canon_addrs,
+                    canon_eq,
+                );
+                self.intern(TyData::ScopePtr {
+                    scope,
+                    addr,
+                    pointee,
+                })
+            }
+            TyData::RawPtr { write, pointee } => {
+                let pointee = self.bind_closure_owner_scope_ctx_inner(
+                    pointee,
+                    owner_fn,
+                    canon_addrs,
+                    canon_eq,
+                );
+                self.intern(TyData::RawPtr { write, pointee })
+            }
+            TyData::ErrorUnion { ok, err } => {
+                let ok =
+                    self.bind_closure_owner_scope_ctx_inner(ok, owner_fn, canon_addrs, canon_eq);
+                let err =
+                    self.bind_closure_owner_scope_ctx_inner(err, owner_fn, canon_addrs, canon_eq);
+                self.intern(TyData::ErrorUnion { ok, err })
+            }
+            TyData::Union(members) => {
+                let members = members
+                    .into_iter()
+                    .map(|t| {
+                        self.bind_closure_owner_scope_ctx_inner(t, owner_fn, canon_addrs, canon_eq)
+                    })
+                    .collect();
+                self.intern(TyData::Union(members))
+            }
+            TyData::FnPtr { params, result } => {
+                let params = params
+                    .into_iter()
+                    .map(|t| {
+                        self.bind_closure_owner_scope_ctx_inner(t, owner_fn, canon_addrs, canon_eq)
+                    })
+                    .collect();
+                let result = self.bind_closure_owner_scope_ctx_inner(
+                    result,
+                    owner_fn,
+                    canon_addrs,
+                    canon_eq,
+                );
+                self.intern(TyData::FnPtr { params, result })
+            }
+            TyData::OpaqueReturn { owner, owner_args } => {
+                let owner_args = owner_args
+                    .into_iter()
+                    .map(|t| {
+                        self.bind_closure_owner_scope_ctx_inner(t, owner_fn, canon_addrs, canon_eq)
+                    })
+                    .collect();
+                self.intern(TyData::OpaqueReturn { owner, owner_args })
+            }
+            TyData::Dyn {
+                trait_ref,
+                trait_args,
+                trait_regions,
+                assoc_bindings,
+            } => {
+                let trait_args = trait_args
+                    .into_iter()
+                    .map(|t| {
+                        self.bind_closure_owner_scope_ctx_inner(t, owner_fn, canon_addrs, canon_eq)
+                    })
+                    .collect();
+                let assoc_bindings = assoc_bindings
+                    .into_iter()
+                    .map(|(n, t)| {
+                        (
+                            n,
+                            self.bind_closure_owner_scope_ctx_inner(
+                                t,
+                                owner_fn,
+                                canon_addrs,
+                                canon_eq,
+                            ),
+                        )
+                    })
+                    .collect();
+                self.intern(TyData::Dyn {
+                    trait_ref,
+                    trait_args,
+                    trait_regions,
+                    assoc_bindings,
+                })
+            }
+            TyData::DynCallable {
+                kind,
+                params,
+                result,
+            } => {
+                let params = params
+                    .into_iter()
+                    .map(|t| {
+                        self.bind_closure_owner_scope_ctx_inner(t, owner_fn, canon_addrs, canon_eq)
+                    })
+                    .collect();
+                let result = self.bind_closure_owner_scope_ctx_inner(
+                    result,
+                    owner_fn,
+                    canon_addrs,
+                    canon_eq,
+                );
+                self.intern(TyData::DynCallable {
+                    kind,
+                    params,
+                    result,
+                })
+            }
+            TyData::BoxDyn {
+                trait_ref,
+                trait_args,
+                trait_regions,
+                assoc_bindings,
+                context,
+            } => {
+                let trait_args = trait_args
+                    .into_iter()
+                    .map(|t| {
+                        self.bind_closure_owner_scope_ctx_inner(t, owner_fn, canon_addrs, canon_eq)
+                    })
+                    .collect();
+                let assoc_bindings = assoc_bindings
+                    .into_iter()
+                    .map(|(n, t)| {
+                        (
+                            n,
+                            self.bind_closure_owner_scope_ctx_inner(
+                                t,
+                                owner_fn,
+                                canon_addrs,
+                                canon_eq,
+                            ),
+                        )
+                    })
+                    .collect();
+                let context = context.map(|c| {
+                    self.bind_closure_owner_scope_ctx_inner(c, owner_fn, canon_addrs, canon_eq)
+                });
+                self.intern(TyData::BoxDyn {
+                    trait_ref,
+                    trait_args,
+                    trait_regions,
+                    assoc_bindings,
+                    context,
+                })
+            }
+            TyData::Assoc {
+                base,
+                trait_ref,
+                name,
+            } => {
+                let base =
+                    self.bind_closure_owner_scope_ctx_inner(base, owner_fn, canon_addrs, canon_eq);
+                self.intern(TyData::Assoc {
+                    base,
+                    trait_ref,
+                    name,
+                })
+            }
+            TyData::Opaque(_)
             | TyData::Unit
             | TyData::Type
             | TyData::ConstU32(_)

@@ -1075,6 +1075,8 @@ pub(super) fn resolve_type_full_ext(
                 Ok(types.intern(TyData::ImplCallable {
                     owner,
                     owner_args,
+                    owner_scope_addrs: Vec::new(),
+                    owner_scope_eq: Vec::new(),
                     kind,
                     params,
                     result,

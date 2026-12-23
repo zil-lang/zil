@@ -48,6 +48,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 type_args,
                 scope_addrs,
                 scope_args,
+                scope_alias_unknown,
                 task_scope_args,
                 args,
             } => {
@@ -61,6 +62,11 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 let callee_regions = decl.region_params.len() as u32;
                 let callee_placing = decl.placing_scope_params.clone();
                 let callee_task_scopes = decl.task_scope_params.clone();
+                let callee_param_tys: Vec<Ty> = if callee_regions > 0 {
+                    decl.params.iter().map(|p| p.ty).collect()
+                } else {
+                    Vec::new()
+                };
                 for r_idx in 0..callee_regions {
                     let addr = closed_scope_addrs
                         .get(r_idx as usize)
@@ -88,10 +94,180 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                         return;
                     }
                 }
-                let Some(f) = self
-                    .mono
-                    .instance_scoped(*callee, closed, closed_scope_addrs, span)
-                else {
+                #[derive(Clone, Copy, PartialEq, Eq)]
+                enum CallScopeOrigin {
+                    LocalArena(LocalId),
+                    StructLocal(LocalId),
+                    ParamClass(u32),
+                    /// Scope provenance could not be statically proven to be a specific
+                    /// concrete arena or caller scope parameter; conservatively treated
+                    /// as potentially aliasing every other scope parameter of the same
+                    /// addressing representation.
+                    Unknown,
+                }
+                let mut callee_scope_eq = Vec::new();
+                let mut seeded_region_map: Vec<(u32, u32)> = Vec::new();
+                let mut unshared_tag: Option<u64> = None;
+                if callee_regions > 0 {
+                    let mut region_bindings: Vec<Option<Option<u32>>> =
+                        vec![None; callee_regions as usize];
+                    let closed_arg_tys: Vec<Ty> = args.iter().map(|a| self.closed(a.ty)).collect();
+                    let addr_specs: Vec<ScopeAddrSpec> = closed_scope_addrs
+                        .iter()
+                        .map(|&a| ScopeAddrSpec::Concrete(a))
+                        .collect();
+                    for (&p_ty, &a_ty) in callee_param_tys.iter().zip(&closed_arg_tys) {
+                        let mut p_sub = self.mono.types.subst(p_ty, &closed);
+                        if !addr_specs.is_empty() {
+                            p_sub = self.mono.types.subst_scope_addrs(p_sub, &addr_specs);
+                        }
+                        self.mono
+                            .types
+                            .collect_region_bindings(p_sub, a_ty, &mut region_bindings);
+                    }
+                    let mut origins: Vec<CallScopeOrigin> =
+                        Vec::with_capacity(callee_regions as usize);
+                    let mut origin_addrs: Vec<ScopeAddr> =
+                        Vec::with_capacity(callee_regions as usize);
+                    for r_idx in 0..callee_regions {
+                        let addr = closed_scope_addrs
+                            .get(r_idx as usize)
+                            .copied()
+                            .unwrap_or(ScopeAddr::Native);
+                        let origin = if scope_alias_unknown.contains(&r_idx) {
+                            // Whole-function conservative alias analysis marked this scope
+                            // parameter uncertain: force conservative `$seq_...` aliasing
+                            // without disturbing the flow-sensitive compact arena base above.
+                            CallScopeOrigin::Unknown
+                        } else if let Some(&(_, target, _)) =
+                            scope_args.iter().find(|(r, _, _)| *r == r_idx)
+                        {
+                            match target {
+                                ScopeTarget::LocalArena(lid) => CallScopeOrigin::LocalArena(lid),
+                                ScopeTarget::StructLocal { local, .. } => {
+                                    CallScopeOrigin::StructLocal(local)
+                                }
+                                ScopeTarget::ParamArena(caller_r) => {
+                                    let rep = self
+                                        .scope_eq
+                                        .get(caller_r as usize)
+                                        .copied()
+                                        .unwrap_or(caller_r);
+                                    CallScopeOrigin::ParamClass(rep)
+                                }
+                            }
+                        } else if let Some(caller_r) = region_bindings
+                            .get(r_idx as usize)
+                            .copied()
+                            .flatten()
+                            .flatten()
+                        {
+                            let rep = self
+                                .scope_eq
+                                .get(caller_r as usize)
+                                .copied()
+                                .unwrap_or(caller_r);
+                            CallScopeOrigin::ParamClass(rep)
+                        } else {
+                            // Never compare local variable IDs or guess `Distinct`:
+                            // unknown scope provenance must conservatively assume aliasing.
+                            CallScopeOrigin::Unknown
+                        };
+                        if let CallScopeOrigin::ParamClass(caller_rep) = origin
+                            && !seeded_region_map.iter().any(|&(src, _)| src == caller_rep)
+                        {
+                            seeded_region_map.push((caller_rep, r_idx));
+                        }
+                        origins.push(origin);
+                        origin_addrs.push(addr);
+                    }
+                    if callee_regions >= 2 {
+                        #[derive(Clone, Copy, PartialEq, Eq)]
+                        enum EffectiveOrigin {
+                            Known(CallScopeOrigin, ScopeAddr),
+                            ConservativeAliased(ScopeAddr),
+                        }
+                        let mut unknown_native = false;
+                        let mut unknown_u32 = false;
+                        let mut unknown_u16 = false;
+                        for (&orig, &addr) in origins.iter().zip(&origin_addrs) {
+                            if orig == CallScopeOrigin::Unknown {
+                                match addr {
+                                    ScopeAddr::Native => unknown_native = true,
+                                    ScopeAddr::U32 => unknown_u32 = true,
+                                    ScopeAddr::U16 => unknown_u16 = true,
+                                }
+                            }
+                        }
+                        let effective: Vec<EffectiveOrigin> = origins
+                            .iter()
+                            .zip(&origin_addrs)
+                            .map(|(&orig, &addr)| {
+                                let has_unknown = match addr {
+                                    ScopeAddr::Native => unknown_native,
+                                    ScopeAddr::U32 => unknown_u32,
+                                    ScopeAddr::U16 => unknown_u16,
+                                };
+                                if has_unknown {
+                                    EffectiveOrigin::ConservativeAliased(addr)
+                                } else {
+                                    EffectiveOrigin::Known(orig, addr)
+                                }
+                            })
+                            .collect();
+                        callee_scope_eq = effective
+                            .iter()
+                            .map(|o| {
+                                effective
+                                    .iter()
+                                    .position(|x| x == o)
+                                    .expect("effective origin present")
+                                    as u32
+                            })
+                            .collect();
+                    }
+                    if !self.mono.limits.share_generics {
+                        // Deterministic FNV-1a 64-bit tag of caller + concrete scope origins
+                        // to simulate per-scope unshared monomorphization in unit checks.
+                        let mut h: u64 = 0xcbf29ce484222325;
+                        let mut mix = |v: u64| {
+                            h ^= v;
+                            h = h.wrapping_mul(0x100000001b3);
+                        };
+                        mix(u64::from(self.owner_fn.0));
+                        for (idx, &o) in origins.iter().enumerate() {
+                            match o {
+                                CallScopeOrigin::LocalArena(lid) => {
+                                    mix(1);
+                                    mix(u64::from(lid.0));
+                                }
+                                CallScopeOrigin::StructLocal(lid) => {
+                                    mix(2);
+                                    mix(u64::from(lid.0));
+                                }
+                                CallScopeOrigin::ParamClass(c) => {
+                                    mix(3);
+                                    mix(u64::from(c));
+                                }
+                                CallScopeOrigin::Unknown => {
+                                    mix(4);
+                                    mix(idx as u64);
+                                }
+                            }
+                        }
+                        unshared_tag = Some(h);
+                    }
+                }
+                let Some(f) = self.mono.instance_scoped_with_sharing(
+                    *callee,
+                    closed,
+                    closed_scope_addrs,
+                    &callee_scope_eq,
+                    &self.scope_eq,
+                    &seeded_region_map,
+                    unshared_tag,
+                    span,
+                ) else {
                     self.failed = true;
                     return;
                 };
@@ -668,7 +844,16 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 };
                 full_args.extend(closed_method_args);
                 let operands: Vec<Operand> = args.iter().map(|a| self.operand(a)).collect();
-                let Some(f) = self.mono.instance(fn_ref, full_args, span) else {
+                let Some(f) = self.mono.instance_scoped_with_sharing(
+                    fn_ref,
+                    full_args,
+                    Vec::new(),
+                    &[],
+                    &self.scope_eq,
+                    &[],
+                    None,
+                    span,
+                ) else {
                     self.failed = true;
                     return;
                 };
@@ -1192,11 +1377,16 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 closure,
                 captures,
             } => {
-                let cap_ops: Vec<Operand> = captures.iter().map(|c| self.operand(c)).collect();
-                let Some(def) =
-                    self.mono
-                        .ensure_closure(self.owner_fn, self.subst.clone(), *closure, span)
-                else {
+                let mut cap_ops: Vec<Operand> = captures.iter().map(|c| self.operand(c)).collect();
+                self.append_compact_closure_arena_captures(&mut cap_ops, span);
+                let Some(def) = self.mono.ensure_closure_scoped(
+                    self.owner_fn,
+                    self.subst.clone(),
+                    &self.scope_addrs,
+                    &self.scope_eq,
+                    *closure,
+                    span,
+                ) else {
                     self.failed = true;
                     return;
                 };
@@ -1296,12 +1486,17 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 // Evaluate task arguments BEFORE moving the reservation (`spec/async.md §4.5.5`):
                 // if argument evaluation returns early or propagates `!`, `drop_elab` drops
                 // the unconsumed reservation synchronously and returns the reserved slot.
-                let cap_ops: Vec<Operand> = captures.iter().map(|c| self.operand(c)).collect();
+                let mut cap_ops: Vec<Operand> = captures.iter().map(|c| self.operand(c)).collect();
+                self.append_compact_closure_arena_captures(&mut cap_ops, span);
                 let res_op = self.operand(reservation);
-                let Some(def) =
-                    self.mono
-                        .ensure_closure(self.owner_fn, self.subst.clone(), *closure, span)
-                else {
+                let Some(def) = self.mono.ensure_closure_scoped(
+                    self.owner_fn,
+                    self.subst.clone(),
+                    &self.scope_addrs,
+                    &self.scope_eq,
+                    *closure,
+                    span,
+                ) else {
                     self.failed = true;
                     return;
                 };
@@ -1337,11 +1532,14 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 let mut cand_ops = Vec::with_capacity(arms.len());
                 let mut arm_ret_tys = Vec::with_capacity(arms.len());
                 for arm in arms {
-                    let cap_ops: Vec<Operand> =
+                    let mut cap_ops: Vec<Operand> =
                         arm.captures.iter().map(|c| self.operand(c)).collect();
-                    let Some(def) = self.mono.ensure_closure(
+                    self.append_compact_closure_arena_captures(&mut cap_ops, arm.span);
+                    let Some(def) = self.mono.ensure_closure_scoped(
                         self.owner_fn,
                         self.subst.clone(),
+                        &self.scope_addrs,
+                        &self.scope_eq,
                         arm.closure,
                         arm.span,
                     ) else {
@@ -1669,6 +1867,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             &synthetic_thir,
             subst,
             self.scope_addrs.clone(),
+            self.scope_eq.clone(),
             sig.clone(),
         );
         b.function(&synthetic_thir);

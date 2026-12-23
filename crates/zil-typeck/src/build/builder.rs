@@ -7,6 +7,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
         thir: &ThirFn,
         subst: Vec<Ty>,
         scope_addrs: Vec<ScopeAddr>,
+        scope_eq: Vec<u32>,
         sig: FnSig,
     ) -> Self {
         let mut b = Builder {
@@ -14,6 +15,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             owner_fn,
             subst,
             scope_addrs,
+            scope_eq,
             param_scope_arenas: HashMap::new(),
             param_task_scopes: HashMap::new(),
             locals: Vec::new(),
@@ -74,15 +76,37 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
         &self.mono.module.tys
     }
 
+    fn owner_scope_addr_specs(&self) -> Vec<ScopeAddrSpec> {
+        let n = self.mono.items.func(self.owner_fn).region_params.len();
+        let len = n.max(self.scope_addrs.len());
+        if len == 0 {
+            return Vec::new();
+        }
+        (0..len)
+            .map(|i| {
+                ScopeAddrSpec::Concrete(
+                    self.scope_addrs
+                        .get(i)
+                        .copied()
+                        .unwrap_or(ScopeAddr::Native),
+                )
+            })
+            .collect()
+    }
+
     pub(super) fn ty(&mut self, ty: Ty, span: Span) -> TyId {
         let mut t = self.mono.types.subst(ty, &self.subst);
-        if !self.scope_addrs.is_empty() {
-            let specs: Vec<ScopeAddrSpec> = self
-                .scope_addrs
-                .iter()
-                .map(|&a| ScopeAddrSpec::Concrete(a))
-                .collect();
+        let specs = self.owner_scope_addr_specs();
+        if !specs.is_empty() {
             t = self.mono.types.subst_scope_addrs(t, &specs);
+        }
+        if !self.scope_addrs.is_empty() || !self.scope_eq.is_empty() {
+            t = self.mono.types.bind_closure_owner_scope_ctx(
+                t,
+                self.owner_fn,
+                &self.scope_addrs,
+                &self.scope_eq,
+            );
         }
         match self.mono.lower_ty(t, span) {
             Some(t) => t,
@@ -95,16 +119,32 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
 
     pub(super) fn closed(&mut self, ty: Ty) -> Ty {
         let mut t = self.mono.types.subst(ty, &self.subst);
-        if !self.scope_addrs.is_empty() {
-            let specs: Vec<ScopeAddrSpec> = self
-                .scope_addrs
-                .iter()
-                .map(|&a| ScopeAddrSpec::Concrete(a))
-                .collect();
+        let specs = self.owner_scope_addr_specs();
+        if !specs.is_empty() {
             t = self.mono.types.subst_scope_addrs(t, &specs);
+        }
+        if !self.scope_addrs.is_empty() || !self.scope_eq.is_empty() {
+            t = self.mono.types.bind_closure_owner_scope_ctx(
+                t,
+                self.owner_fn,
+                &self.scope_addrs,
+                &self.scope_eq,
+            );
         }
         let t = self.mono.resolve_opaque_ty(t);
         self.mono.items.normalize_ty(t, self.mono.types)
+    }
+
+    pub(super) fn append_compact_closure_arena_captures(
+        &mut self,
+        operands: &mut Vec<Operand>,
+        span: Span,
+    ) {
+        let owner_region_count = self.mono.items.func(self.owner_fn).region_params.len() as u32;
+        for (r_idx, _addr) in compact_closure_arena_regions(owner_region_count, &self.scope_addrs) {
+            let op = self.scope_target_ref_operand(ScopeTarget::ParamArena(r_idx), false, span);
+            operands.push(op);
+        }
     }
 
     pub(super) fn new_block(&mut self, span: Span) -> BlockId {
@@ -356,10 +396,16 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             .iter()
             .map(|a| self.resolve_scope_addr(*a))
             .collect();
-        let Some(f) = self
-            .mono
-            .instance_scoped(plan.close_fn, closed, closed_scope_addrs, span)
-        else {
+        let Some(f) = self.mono.instance_scoped_with_sharing(
+            plan.close_fn,
+            closed,
+            closed_scope_addrs,
+            &[],
+            &self.scope_eq,
+            &[],
+            None,
+            span,
+        ) else {
             self.failed = true;
             return;
         };
@@ -736,6 +782,25 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 name: None,
             });
             self.ret = Some(r);
+        }
+        if self.closure_id.is_some() {
+            let owner_region_count = self.mono.items.func(self.owner_fn).region_params.len() as u32;
+            let compact_regions =
+                compact_closure_arena_regions(owner_region_count, &self.scope_addrs);
+            if !compact_regions.is_empty() && self.captures.len() >= compact_regions.len() {
+                let base = self.captures.len() - compact_regions.len();
+                for (k, (r_idx, _addr)) in compact_regions.iter().enumerate() {
+                    let cap_idx = (base + k) as u32;
+                    let ty = self.captures[cap_idx as usize];
+                    let local = self.temp(ty);
+                    self.assign(
+                        Place::local(local),
+                        Rvalue::Use(Operand::Copy(Place::capture(cap_idx))),
+                        thir.body.span,
+                    );
+                    self.param_scope_arenas.insert(*r_idx, local);
+                }
+            }
         }
         self.locals_info = thir.locals.clone();
         self.effect(&thir.body);
@@ -1491,11 +1556,16 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 }
             }
             ExprKind::Closure { id, captures } => {
-                let operands = captures.iter().map(|c| self.operand(c)).collect();
-                let Some(def) =
-                    self.mono
-                        .ensure_closure(self.owner_fn, self.subst.clone(), *id, e.span)
-                else {
+                let mut operands: Vec<Operand> = captures.iter().map(|c| self.operand(c)).collect();
+                self.append_compact_closure_arena_captures(&mut operands, e.span);
+                let Some(def) = self.mono.ensure_closure_scoped(
+                    self.owner_fn,
+                    self.subst.clone(),
+                    &self.scope_addrs,
+                    &self.scope_eq,
+                    *id,
+                    e.span,
+                ) else {
                     self.failed = true;
                     return Rvalue::Use(Operand::Const(ConstValue::Unit));
                 };
@@ -1509,10 +1579,14 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 }
             }
             ExprKind::ClosureFnRef(id) => {
-                match self
-                    .mono
-                    .ensure_closure_fn(self.owner_fn, self.subst.clone(), *id, e.span)
-                {
+                match self.mono.ensure_closure_fn_scoped(
+                    self.owner_fn,
+                    self.subst.clone(),
+                    &self.scope_addrs,
+                    &self.scope_eq,
+                    *id,
+                    e.span,
+                ) {
                     Some(fn_id) => Rvalue::FnRef(fn_id),
                     None => {
                         self.failed = true;
@@ -1522,7 +1596,16 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             }
             ExprKind::FnRef { func, type_args } => {
                 let closed: Vec<Ty> = type_args.iter().map(|a| self.closed(*a)).collect();
-                match self.mono.instance(*func, closed, e.span) {
+                match self.mono.instance_scoped_with_sharing(
+                    *func,
+                    closed,
+                    Vec::new(),
+                    &[],
+                    &self.scope_eq,
+                    &[],
+                    None,
+                    e.span,
+                ) {
                     Some(id) => Rvalue::FnRef(id),
                     None => {
                         self.failed = true;

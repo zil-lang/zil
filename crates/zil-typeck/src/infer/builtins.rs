@@ -255,6 +255,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             self.check_mutable_place(&left, "swapped");
             self.check_mutable_place(&right, "swapped");
             self.unify(left.ty, right.ty, span);
+            self.update_assign_place_scope(&left, &right);
+            self.update_assign_place_scope(&right, &left);
             return Some(Expr {
                 kind: ExprKind::Swap {
                     left: Box::new(left),
@@ -288,6 +290,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             self.check_mutable_place(&place, "replaced");
             let val = self.infer_expected(&v_arg.value, place.ty);
             let val = self.coerce_value(val, place.ty, v_arg.span);
+            self.update_assign_place_scope(&place, &val);
             let ty = self.types.shallow(place.ty);
             return Some(Expr {
                 kind: ExprKind::Replace {
@@ -329,6 +332,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 );
                 return Some(self.err_expr(span));
             };
+            self.update_assign_place_scope(&place, &default_val);
             return Some(Expr {
                 kind: ExprKind::Replace {
                     place: Box::new(place),
@@ -1818,6 +1822,12 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         if let TyData::ScopePtr { scope: Some(r), .. } = self.types.data(t) {
             return Some(*r);
         }
+        if let TyData::Ref {
+            region, pointee, ..
+        } = self.types.data(t)
+        {
+            return region.or_else(|| self.param_scope_region(*pointee));
+        }
         if let TyData::Adt {
             adt: AdtRef(0),
             args,
@@ -1826,6 +1836,13 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             && args.len() == 1
         {
             return self.param_scope_region(args[0]);
+        }
+        if let TyData::Adt { adt, regions, .. } = self.types.data(t)
+            && *adt != AdtRef(0)
+            && regions.len() == 1
+            && let Some(r) = regions[0]
+        {
+            return Some(r);
         }
         None
     }
@@ -2077,6 +2094,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 type_args,
                 scope_addrs,
                 scope_args,
+                scope_alias_unknown: Vec::new(),
                 task_scope_args,
                 args,
             },

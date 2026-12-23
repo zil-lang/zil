@@ -328,6 +328,20 @@ impl<'a> Kernel<'a> {
             for r in self.tys.regions_in(cap_ty) {
                 live_scopes.insert(zil_ir::body::ScopeIdentity::Param(r), ());
             }
+            if let Some(TyKind::Ref {
+                region, pointee, ..
+            }) = self.tys.get(cap_ty)
+                && self.ty_owns_scope(*pointee)
+            {
+                let id = match region {
+                    zil_ir::body::Region::Param(r) => zil_ir::body::ScopeIdentity::Param(*r),
+                    zil_ir::body::Region::Static | zil_ir::body::Region::Var(_) => {
+                        zil_ir::body::ScopeIdentity::Param(20_000 + ci as u32)
+                    }
+                };
+                live_scopes.insert(id, ());
+                scope_owners.insert(Place::capture(ci as u32), id);
+            }
             if self.ty_carries_scope_ptr_deep(cap_ty, true) {
                 live_scopes.insert(zil_ir::body::ScopeIdentity::Param(20_000 + ci as u32), ());
             }
@@ -763,7 +777,7 @@ impl<'a> Kernel<'a> {
             };
         let pre_assign_ref_owner: Option<zil_ir::body::ScopeIdentity> =
             if let InstructionKind::Assign {
-                value: Rvalue::Ref { place, .. },
+                value: Rvalue::Ref { place, .. } | Rvalue::Use(Operand::Copy(place)),
                 ..
             } = kind
             {

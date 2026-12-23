@@ -87,6 +87,11 @@ pub struct Lowered {
     /// Pre-remapped untrusted candidate [`FunctionCertificate`]s indexed by `FnId.index()`
     /// for functions reused from an incremental baseline.
     pub reused_certs: Vec<Option<FunctionCertificate>>,
+    /// Number of generic or scope-parameterized instantiation requests that reused
+    /// an already-compiled shared canonical instance.
+    pub mono_shared_hits: usize,
+    /// Number of distinct generic or scope-parameterized function instances emitted.
+    pub mono_distinct_instances: usize,
 }
 
 /// One parsed source module in a multi-module program.
@@ -226,6 +231,8 @@ pub fn lower_program_incremental(
     mono.run();
     let module = std::mem::take(&mut mono.module);
     let source_map = std::mem::take(&mut mono.source_map);
+    let mono_shared_hits = mono.mono_shared_hits;
+    let mono_distinct_instances = mono.mono_distinct_instances;
     drop(mono);
     if !diags.is_empty() {
         return Err(diags);
@@ -237,6 +244,8 @@ pub fn lower_program_incremental(
         reused_fns: 0,
         total_root_fns,
         reused_certs: Vec::new(),
+        mono_shared_hits,
+        mono_distinct_instances,
     })
 }
 
@@ -405,6 +414,8 @@ fn lower_program_with_baseline(
     mono.run();
     let module = std::mem::take(&mut mono.module);
     let source_map = std::mem::take(&mut mono.source_map);
+    let mono_shared_hits = mono.mono_shared_hits;
+    let mono_distinct_instances = mono.mono_distinct_instances;
     drop(mono);
     if !diags.is_empty() {
         return Err(diags);
@@ -417,6 +428,8 @@ fn lower_program_with_baseline(
         reused_fns,
         total_root_fns,
         reused_certs,
+        mono_shared_hits,
+        mono_distinct_instances,
     })
 }
 

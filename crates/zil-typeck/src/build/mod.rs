@@ -66,15 +66,89 @@ fn format_scope_addr_tag(addrs: &[ScopeAddr]) -> String {
     format!("$sa_{}", parts.join("_"))
 }
 
+/// Canonicalizes a scope-parameter aliasing partition in deterministic
+/// first-occurrence order (`[0, 1, 2, ...]`).
+///
+/// Returns an empty vector when all scope parameters are pairwise distinct
+/// (the common identity partition `[0, 1, ..., n-1]`), and a non-empty
+/// canonical partition (e.g. `[0, 0]`, `[0, 1, 0]`) whenever two or more
+/// scope parameters alias the same runtime scope.
+pub(super) fn canonicalize_scope_eq(eq: &[u32]) -> Vec<u32> {
+    if eq.len() <= 1 {
+        return Vec::new();
+    }
+    let mut seen: Vec<u32> = Vec::with_capacity(eq.len());
+    let mut out: Vec<u32> = Vec::with_capacity(eq.len());
+    for &c in eq {
+        if let Some(pos) = seen.iter().position(|&x| x == c) {
+            out.push(pos as u32);
+        } else {
+            let id = seen.len() as u32;
+            seen.push(c);
+            out.push(id);
+        }
+    }
+    if out.iter().enumerate().all(|(i, &c)| c == i as u32) {
+        Vec::new()
+    } else {
+        out
+    }
+}
+
+fn format_scope_eq_tag(eq: &[u32]) -> String {
+    if eq.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<String> = eq.iter().map(|c| c.to_string()).collect();
+    format!("$seq_{}", parts.join("_"))
+}
+
+/// Canonical monomorphization sharing equivalence key for a function instance.
+///
+/// Two instantiations share one compiled body if and only if they have the same:
+/// - declaration (`fn_ref`),
+/// - region-alpha-canonicalized type/const arguments (`args`),
+/// - scope addressing modes (`scope_addrs`: `Native` vs `U32` vs `U16`),
+/// - scope aliasing equivalence partition (`scope_eq`: e.g. `(@s1, @s2)` vs `(@s1, @s1)`).
+///
+/// `unshared_tag` is always `None` when `Limits::share_generics` is enabled (default).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct MonoFnKey {
+    pub(crate) fn_ref: FnRef,
+    pub(crate) args: Vec<Ty>,
+    pub(crate) scope_addrs: Vec<ScopeAddr>,
+    pub(crate) scope_eq: Vec<u32>,
+    pub(crate) unshared_tag: Option<u64>,
+}
+
+/// Canonical monomorphization key for a closure instance, preserving its enclosing
+/// owner's scope addressing modes (`scope_addrs`) and scope aliasing partition
+/// (`scope_eq`) so closures never conflate `Native`/`U32`/`U16` captures or
+/// aliased vs distinct scope partitions.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct MonoClosureKey {
+    owner: FnRef,
+    args: Vec<Ty>,
+    scope_addrs: Vec<ScopeAddr>,
+    scope_eq: Vec<u32>,
+    cid: ClosureRef,
+}
+
 /// Work limits of one lowering request.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     pub instances: usize,
+    /// Enable safe domain-erased generic code sharing across layout-equivalent scopes
+    /// (default `true`; disabling is intended only for A/B compile/size benchmarking).
+    pub share_generics: bool,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { instances: 4096 }
+        Limits {
+            instances: 4096,
+            share_generics: true,
+        }
     }
 }
 
@@ -220,20 +294,29 @@ pub struct Mono<'c, 'a, 'e> {
     is_ct_eval: bool,
     pub module: Module,
     pub source_map: SourceMap,
-    instances: HashMap<(FnRef, Vec<Ty>, Vec<ScopeAddr>), FnId>,
-    queue: VecDeque<(FnRef, Vec<Ty>, Vec<ScopeAddr>, FnId)>,
+    instances: HashMap<MonoFnKey, FnId>,
+    queue: VecDeque<(MonoFnKey, FnId)>,
     adts: HashMap<(AdtRef, Vec<u32>, Vec<ScopeAddr>), AdtId>,
     unions: HashMap<Vec<TyId>, AdtId>,
     select_outcomes: HashMap<Vec<TyId>, AdtId>,
     dyns: HashMap<DynKey, DynId>,
     dyn_callables: HashMap<(zil_ir::body::ClosureKind, Vec<TyId>, TyId), DynId>,
-    closures: HashMap<(FnRef, Vec<Ty>, ClosureRef), ClosureId>,
-    closure_queue: VecDeque<(FnRef, Vec<Ty>, ClosureRef, ClosureId)>,
-    closure_fns: HashMap<(FnRef, Vec<Ty>, ClosureRef), FnId>,
-    closure_fn_queue: VecDeque<(FnRef, Vec<Ty>, ClosureRef, FnId)>,
+    closures: HashMap<MonoClosureKey, ClosureId>,
+    closure_queue: VecDeque<(MonoClosureKey, ClosureId)>,
+    closure_fns: HashMap<MonoClosureKey, FnId>,
+    closure_fn_queue: VecDeque<(MonoClosureKey, FnId)>,
     ensured: HashSet<TyId>,
     fn_susp: Vec<bool>,
     cl_susp: Vec<Vec<bool>>,
+    /// Active owner scope context `(owner_fn, scope_addrs, scope_eq)` while lowering
+    /// a function/closure signature or body so nested `lower_ty(TyData::Closure)`
+    /// inherits the enclosing owner's scope addressing and aliasing partition.
+    active_scope_ctx: Option<(FnRef, Vec<ScopeAddr>, Vec<u32>)>,
+    /// Number of generic or scope-parameterized instantiation requests that hit
+    /// an already-compiled shared canonical instance.
+    pub mono_shared_hits: usize,
+    /// Number of distinct generic or scope-parameterized function instances emitted.
+    pub mono_distinct_instances: usize,
 }
 
 /// Owned pre-registered state extracted from `Mono` before running `infer_fn` on
@@ -241,9 +324,11 @@ pub struct Mono<'c, 'a, 'e> {
 pub(crate) struct MonoPreParts {
     pub(crate) module: Module,
     pub(crate) source_map: SourceMap,
-    pub(crate) instances: HashMap<(FnRef, Vec<Ty>, Vec<ScopeAddr>), FnId>,
+    pub(crate) instances: HashMap<MonoFnKey, FnId>,
     pub(crate) adts: HashMap<(AdtRef, Vec<u32>, Vec<ScopeAddr>), AdtId>,
     pub(crate) ensured: HashSet<TyId>,
+    pub(crate) mono_shared_hits: usize,
+    pub(crate) mono_distinct_instances: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -291,6 +376,9 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             ensured: HashSet::new(),
             fn_susp,
             cl_susp,
+            active_scope_ctx: None,
+            mono_shared_hits: 0,
+            mono_distinct_instances: 0,
         }
     }
 
@@ -301,6 +389,8 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             instances: self.instances,
             adts: self.adts,
             ensured: self.ensured,
+            mono_shared_hits: self.mono_shared_hits,
+            mono_distinct_instances: self.mono_distinct_instances,
         }
     }
 
@@ -349,6 +439,9 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             ensured: parts.ensured,
             fn_susp,
             cl_susp,
+            active_scope_ctx: None,
+            mono_shared_hits: parts.mono_shared_hits,
+            mono_distinct_instances: parts.mono_distinct_instances,
         }
     }
 
@@ -365,10 +458,12 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
     /// dirty functions are later enqueued via [`Self::enqueue_registered_root`]).
     pub(crate) fn register_root_without_queue(&mut self, f: FnRef, span: Span) -> Option<FnId> {
         let id = self.instance(f, Vec::new(), span)?;
-        if let Some((qf, qargs, qsa, qid)) = self.queue.back()
-            && *qf == f
-            && qargs.is_empty()
-            && qsa.is_empty()
+        if let Some((qkey, qid)) = self.queue.back()
+            && qkey.fn_ref == f
+            && qkey.args.is_empty()
+            && qkey.scope_addrs.is_empty()
+            && qkey.scope_eq.is_empty()
+            && qkey.unshared_tag.is_none()
             && *qid == id
         {
             self.queue.pop_back();
@@ -377,7 +472,16 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
     }
 
     pub(crate) fn enqueue_registered_root(&mut self, f: FnRef, id: FnId) {
-        self.queue.push_back((f, Vec::new(), Vec::new(), id));
+        self.queue.push_back((
+            MonoFnKey {
+                fn_ref: f,
+                args: Vec::new(),
+                scope_addrs: Vec::new(),
+                scope_eq: Vec::new(),
+                unshared_tag: None,
+            },
+            id,
+        ));
     }
 
     #[allow(dead_code)]
@@ -423,8 +527,54 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
         scope_addrs: Vec<ScopeAddr>,
         span: Span,
     ) -> Option<FnId> {
+        self.instance_scoped_with_sharing(f, args, scope_addrs, &[], &[], &[], None, span)
+    }
+
+    /// Requests the canonical shared instance of `f` at closed `args`, concrete
+    /// `scope_addrs`, scope aliasing equivalence partition `scope_eq`, caller
+    /// scope partition `caller_scope_eq`, and caller-to-callee seeded region map.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn instance_scoped_with_sharing(
+        &mut self,
+        f: FnRef,
+        args: Vec<Ty>,
+        scope_addrs: Vec<ScopeAddr>,
+        scope_eq: &[u32],
+        caller_scope_eq: &[u32],
+        seeded_region_map: &[(u32, u32)],
+        unshared_tag: Option<u64>,
+        span: Span,
+    ) -> Option<FnId> {
+        let decl_region_count = self.items.func(f).region_params.len() as u32;
+        let is_generic_or_scoped = !self.items.func(f).generics.is_empty() || decl_region_count > 0;
+        let canon_args = if self.limits.share_generics && !args.is_empty() {
+            self.types.canonicalize_regions_for_sharing(
+                &args,
+                decl_region_count,
+                caller_scope_eq,
+                seeded_region_map,
+            )
+        } else {
+            args
+        };
         let canon_addrs = canonicalize_scope_addrs(&scope_addrs);
-        if let Some(id) = self.instances.get(&(f, args.clone(), canon_addrs.clone())) {
+        let canon_eq = canonicalize_scope_eq(scope_eq);
+        let effective_unshared = if self.limits.share_generics {
+            None
+        } else {
+            unshared_tag
+        };
+        let key = MonoFnKey {
+            fn_ref: f,
+            args: canon_args,
+            scope_addrs: canon_addrs,
+            scope_eq: canon_eq,
+            unshared_tag: effective_unshared,
+        };
+        if let Some(id) = self.instances.get(&key) {
+            if is_generic_or_scoped {
+                self.mono_shared_hits += 1;
+            }
             return Some(*id);
         }
         if self.module.functions.len() >= self.limits.instances {
@@ -433,29 +583,47 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             return None;
         }
         let decl = self.items.func(f);
-        let addr_specs: Vec<ScopeAddrSpec> = canon_addrs
-            .iter()
-            .map(|&a| ScopeAddrSpec::Concrete(a))
+        let addr_len = (decl_region_count as usize).max(key.scope_addrs.len());
+        let addr_specs: Vec<ScopeAddrSpec> = (0..addr_len)
+            .map(|i| {
+                ScopeAddrSpec::Concrete(
+                    key.scope_addrs.get(i).copied().unwrap_or(ScopeAddr::Native),
+                )
+            })
             .collect();
+        let prev_scope_ctx =
+            self.active_scope_ctx
+                .replace((f, key.scope_addrs.clone(), key.scope_eq.clone()));
         let mut params = Vec::new();
         for p in &decl.params {
-            let mut t = self.types.subst(p.ty, &args);
+            let mut t = self.types.subst(p.ty, &key.args);
             if !addr_specs.is_empty() {
                 t = self.types.subst_scope_addrs(t, &addr_specs);
             }
-            params.push(self.lower_ty(t, span)?);
+            let Some(lowered_p) = self.lower_ty(t, span) else {
+                self.active_scope_ctx = prev_scope_ctx;
+                return None;
+            };
+            params.push(lowered_p);
         }
-        let mut r = self.types.subst(decl.result, &args);
+        let mut r = self.types.subst(decl.result, &key.args);
         if !addr_specs.is_empty() {
             r = self.types.subst_scope_addrs(r, &addr_specs);
         }
-        let result = self.lower_ty(r, span)?;
+        let result = match self.lower_ty(r, span) {
+            Some(rt) => rt,
+            None => {
+                self.active_scope_ctx = prev_scope_ctx;
+                return None;
+            }
+        };
+        self.active_scope_ctx = prev_scope_ctx;
         // Append hidden arena references for placing scope parameters (`&mut ScopeArena`)
         // and non-native compact scope parameters (`&ScopeArena`).
-        let decl_region_count = decl.region_params.len() as u32;
         let placing_params = decl.placing_scope_params.clone();
         for r_idx in 0..decl_region_count {
-            let addr = canon_addrs
+            let addr = key
+                .scope_addrs
                 .get(r_idx as usize)
                 .copied()
                 .unwrap_or(ScopeAddr::Native);
@@ -512,11 +680,17 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
         let state_contracts = decl.state_contracts.clone();
         let id = FnId::from_index(self.module.functions.len());
         let mut name = decl.name.clone();
-        if !args.is_empty() {
-            name.push_str(&format_mono_args_tag(self.types, self.items, &args));
+        if !key.args.is_empty() {
+            name.push_str(&format_mono_args_tag(self.types, self.items, &key.args));
         }
-        if !canon_addrs.is_empty() {
-            name.push_str(&format_scope_addr_tag(&canon_addrs));
+        if !key.scope_addrs.is_empty() {
+            name.push_str(&format_scope_addr_tag(&key.scope_addrs));
+        }
+        if !key.scope_eq.is_empty() {
+            name.push_str(&format_scope_eq_tag(&key.scope_eq));
+        }
+        if let Some(tag) = key.unshared_tag {
+            name.push_str(&format!("$ns_{tag:016x}"));
         }
         let region_params =
             decl_region_count.max(max_region_param_count(&self.module.tys, &params, result));
@@ -542,9 +716,11 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 blocks: Vec::new(),
             },
         });
-        self.instances
-            .insert((f, args.clone(), canon_addrs.clone()), id);
-        self.queue.push_back((f, args, canon_addrs, id));
+        if is_generic_or_scoped {
+            self.mono_distinct_instances += 1;
+        }
+        self.instances.insert(key.clone(), id);
+        self.queue.push_back((key, id));
         Some(id)
     }
 
@@ -566,6 +742,13 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             return None;
         }
         let decl = self.items.func(f);
+        let decl_region_count = decl.region_params.len() as u32;
+        let args = if self.limits.share_generics && !args.is_empty() {
+            self.types
+                .canonicalize_regions_for_sharing(&args, decl_region_count, &[], &[])
+        } else {
+            args
+        };
         let mut params = Vec::new();
         for p in &decl.params {
             let t = self.types.subst(p.ty, &args);
@@ -617,36 +800,114 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 blocks: Vec::new(),
             },
         });
-        self.queue.push_back((f, args, Vec::new(), id));
+        self.queue.push_back((
+            MonoFnKey {
+                fn_ref: f,
+                args,
+                scope_addrs: Vec::new(),
+                scope_eq: Vec::new(),
+                unshared_tag: None,
+            },
+            id,
+        ));
         Some(id)
     }
 
-    /// Registers a closure `(owner, args, cid)` on demand and queues its body.
-    fn ensure_closure(
+    /// Registers a closure `(owner, args, scope_addrs, scope_eq, cid)` on demand
+    /// and queues its body, preserving the enclosing owner's scope addressing modes
+    /// and scope aliasing partition.
+    fn ensure_closure_scoped(
         &mut self,
         owner: FnRef,
         args: Vec<Ty>,
+        scope_addrs: &[ScopeAddr],
+        scope_eq: &[u32],
         cid: ClosureRef,
         span: Span,
     ) -> Option<ClosureId> {
-        let key = (owner, args.clone(), cid);
+        let owner_region_count = self.items.func(owner).region_params.len() as u32;
+        let canon_addrs = canonicalize_scope_addrs(scope_addrs);
+        let canon_eq = canonicalize_scope_eq(scope_eq);
+        let canon_args = if self.limits.share_generics && !args.is_empty() {
+            self.types
+                .canonicalize_regions_for_sharing(&args, owner_region_count, &canon_eq, &[])
+        } else {
+            args
+        };
+        let key = MonoClosureKey {
+            owner,
+            args: canon_args,
+            scope_addrs: canon_addrs,
+            scope_eq: canon_eq,
+            cid,
+        };
         if let Some(&id) = self.closures.get(&key) {
+            if !key.args.is_empty() || owner_region_count > 0 {
+                self.mono_shared_hits += 1;
+            }
             return Some(id);
         }
         let thir = self.thir.get(owner.0 as usize).and_then(Option::as_ref)?;
         let c = thir.closures.get(cid.0 as usize)?;
+        let addr_len = (owner_region_count as usize).max(key.scope_addrs.len());
+        let addr_specs: Vec<ScopeAddrSpec> = (0..addr_len)
+            .map(|i| {
+                ScopeAddrSpec::Concrete(
+                    key.scope_addrs.get(i).copied().unwrap_or(ScopeAddr::Native),
+                )
+            })
+            .collect();
+        let prev_scope_ctx =
+            self.active_scope_ctx
+                .replace((owner, key.scope_addrs.clone(), key.scope_eq.clone()));
         let mut capture_tys = Vec::with_capacity(c.capture_tys.len());
         for t in &c.capture_tys {
-            let t = self.types.subst(*t, &args);
-            capture_tys.push(self.lower_ty(t, span)?);
+            let mut t = self.types.subst(*t, &key.args);
+            if !addr_specs.is_empty() {
+                t = self.types.subst_scope_addrs(t, &addr_specs);
+            }
+            let Some(lt) = self.lower_ty(t, span) else {
+                self.active_scope_ctx = prev_scope_ctx;
+                return None;
+            };
+            capture_tys.push(lt);
+        }
+        for (r_idx, addr) in compact_closure_arena_regions(owner_region_count, &key.scope_addrs) {
+            let arena_ty = self
+                .module
+                .tys
+                .intern(TyKind::Opaque(OpaqueTy::ScopeArena { addr }));
+            let ref_ty = self.module.tys.intern(TyKind::Ref {
+                region: Region::Param(r_idx),
+                mutability: Mutability::Shared,
+                pointee: arena_ty,
+            });
+            capture_tys.push(ref_ty);
         }
         let mut param_tys = Vec::with_capacity(c.param_tys.len());
         for t in &c.param_tys {
-            let t = self.types.subst(*t, &args);
-            param_tys.push(self.lower_ty(t, span)?);
+            let mut t = self.types.subst(*t, &key.args);
+            if !addr_specs.is_empty() {
+                t = self.types.subst_scope_addrs(t, &addr_specs);
+            }
+            let Some(lt) = self.lower_ty(t, span) else {
+                self.active_scope_ctx = prev_scope_ctx;
+                return None;
+            };
+            param_tys.push(lt);
         }
-        let r = self.types.subst(c.result, &args);
-        let result = self.lower_ty(r, span)?;
+        let mut r = self.types.subst(c.result, &key.args);
+        if !addr_specs.is_empty() {
+            r = self.types.subst_scope_addrs(r, &addr_specs);
+        }
+        let result = match self.lower_ty(r, span) {
+            Some(rt) => rt,
+            None => {
+                self.active_scope_ctx = prev_scope_ctx;
+                return None;
+            }
+        };
+        self.active_scope_ctx = prev_scope_ctx;
         let def_id = self.module.tys.add_closure(ClosureDef {
             kind: c.kind,
             type_params: 0,
@@ -654,20 +915,40 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             params: param_tys,
             result,
         });
-        self.closures.insert(key, def_id);
-        self.closure_queue.push_back((owner, args, cid, def_id));
+        self.closures.insert(key.clone(), def_id);
+        self.closure_queue.push_back((key, def_id));
         Some(def_id)
     }
 
-    fn ensure_closure_fn(
+    fn ensure_closure_fn_scoped(
         &mut self,
         owner: FnRef,
         args: Vec<Ty>,
+        scope_addrs: &[ScopeAddr],
+        scope_eq: &[u32],
         cid: ClosureRef,
         span: Span,
     ) -> Option<FnId> {
-        let key = (owner, args.clone(), cid);
+        let owner_region_count = self.items.func(owner).region_params.len() as u32;
+        let canon_addrs = canonicalize_scope_addrs(scope_addrs);
+        let canon_eq = canonicalize_scope_eq(scope_eq);
+        let canon_args = if self.limits.share_generics && !args.is_empty() {
+            self.types
+                .canonicalize_regions_for_sharing(&args, owner_region_count, &canon_eq, &[])
+        } else {
+            args
+        };
+        let key = MonoClosureKey {
+            owner,
+            args: canon_args,
+            scope_addrs: canon_addrs,
+            scope_eq: canon_eq,
+            cid,
+        };
         if let Some(&id) = self.closure_fns.get(&key) {
+            if !key.args.is_empty() || owner_region_count > 0 {
+                self.mono_shared_hits += 1;
+            }
             return Some(id);
         }
         if self.module.functions.len() >= self.limits.instances {
@@ -677,15 +958,43 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
         }
         let thir = self.thir.get(owner.0 as usize).and_then(Option::as_ref)?;
         let c = thir.closures.get(cid.0 as usize)?;
+        let addr_len = (owner_region_count as usize).max(key.scope_addrs.len());
+        let addr_specs: Vec<ScopeAddrSpec> = (0..addr_len)
+            .map(|i| {
+                ScopeAddrSpec::Concrete(
+                    key.scope_addrs.get(i).copied().unwrap_or(ScopeAddr::Native),
+                )
+            })
+            .collect();
+        let prev_scope_ctx =
+            self.active_scope_ctx
+                .replace((owner, key.scope_addrs.clone(), key.scope_eq.clone()));
         let mut param_tys = Vec::with_capacity(c.param_tys.len());
         for t in &c.param_tys {
-            let t = self.types.subst(*t, &args);
-            param_tys.push(self.lower_ty(t, span)?);
+            let mut t = self.types.subst(*t, &key.args);
+            if !addr_specs.is_empty() {
+                t = self.types.subst_scope_addrs(t, &addr_specs);
+            }
+            let Some(lt) = self.lower_ty(t, span) else {
+                self.active_scope_ctx = prev_scope_ctx;
+                return None;
+            };
+            param_tys.push(lt);
         }
-        let r = self.types.subst(c.result, &args);
-        let result = self.lower_ty(r, span)?;
-        let region_params = (self.items.func(owner).region_params.len() as u32)
-            .max(max_region_param_count(&self.module.tys, &param_tys, result));
+        let mut r = self.types.subst(c.result, &key.args);
+        if !addr_specs.is_empty() {
+            r = self.types.subst_scope_addrs(r, &addr_specs);
+        }
+        let result = match self.lower_ty(r, span) {
+            Some(rt) => rt,
+            None => {
+                self.active_scope_ctx = prev_scope_ctx;
+                return None;
+            }
+        };
+        self.active_scope_ctx = prev_scope_ctx;
+        let region_params =
+            owner_region_count.max(max_region_param_count(&self.module.tys, &param_tys, result));
         let sig = FnSig {
             params: param_tys,
             result,
@@ -696,9 +1005,19 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             state_contracts: Vec::new(),
         };
         let owner_name = self.items.func(owner).name.clone();
+        let mut name = format!("{owner_name}::$fn_closure#{}", cid.0);
+        if !key.args.is_empty() {
+            name.push_str(&format_mono_args_tag(self.types, self.items, &key.args));
+        }
+        if !key.scope_addrs.is_empty() {
+            name.push_str(&format_scope_addr_tag(&key.scope_addrs));
+        }
+        if !key.scope_eq.is_empty() {
+            name.push_str(&format_scope_eq_tag(&key.scope_eq));
+        }
         let id = FnId::from_index(self.module.functions.len());
         self.module.functions.push(Function {
-            name: format!("{owner_name}::$fn_closure#{}", cid.0),
+            name,
             sig,
             body: Body {
                 param_count: 0,
@@ -711,8 +1030,8 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 blocks: Vec::new(),
             },
         });
-        self.closure_fns.insert(key, id);
-        self.closure_fn_queue.push_back((owner, args, cid, id));
+        self.closure_fns.insert(key.clone(), id);
+        self.closure_fn_queue.push_back((key, id));
         Some(id)
     }
 
@@ -722,21 +1041,31 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             || !self.closure_queue.is_empty()
             || !self.closure_fn_queue.is_empty()
         {
-            while let Some((f, args, scope_addrs, id)) = self.queue.pop_front() {
+            while let Some((key, id)) = self.queue.pop_front() {
+                let f = key.fn_ref;
                 let Some(thir) = self.thir.get(f.0 as usize).and_then(Option::as_ref) else {
                     continue;
                 };
                 let sig = self.module.functions[id.index()].sig.clone();
-                let mut b = Builder::new(self, f, thir, args, scope_addrs, sig);
+                let prev_scope_ctx = self.active_scope_ctx.replace((
+                    f,
+                    key.scope_addrs.clone(),
+                    key.scope_eq.clone(),
+                ));
+                let mut b =
+                    Builder::new(self, f, thir, key.args, key.scope_addrs, key.scope_eq, sig);
                 b.function(thir);
                 let (body, eval_rels) = b.finish();
+                self.active_scope_ctx = prev_scope_ctx;
                 let decl_span = self.items.func(f).ast.span;
                 self.source_map
                     .functions
                     .push(build_fn_source_map(id, decl_span, &body, eval_rels));
                 self.module.functions[id.index()].body = body;
             }
-            while let Some((owner, args, cid, def_id)) = self.closure_queue.pop_front() {
+            while let Some((key, def_id)) = self.closure_queue.pop_front() {
+                let owner = key.owner;
+                let cid = key.cid;
                 let Some(thir) = self.thir.get(owner.0 as usize).and_then(Option::as_ref) else {
                     continue;
                 };
@@ -771,13 +1100,39 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                     opaque_return: None,
                     opaque_return_ty: None,
                 };
-                let mut cb = Builder::new(self, owner, &cthir, args, Vec::new(), csig.clone());
+                let prev_scope_ctx = self.active_scope_ctx.replace((
+                    owner,
+                    key.scope_addrs.clone(),
+                    key.scope_eq.clone(),
+                ));
+                let name_args = key.args.clone();
+                let name_addrs = key.scope_addrs.clone();
+                let name_eq = key.scope_eq.clone();
+                let mut cb = Builder::new(
+                    self,
+                    owner,
+                    &cthir,
+                    key.args,
+                    key.scope_addrs,
+                    key.scope_eq,
+                    csig.clone(),
+                );
                 cb.captures = def.captures;
                 cb.closure_id = Some(def_id);
                 cb.function(&cthir);
                 let (cbody, ceval_rels) = cb.finish();
+                self.active_scope_ctx = prev_scope_ctx;
                 let owner_decl = self.items.func(owner);
-                let owner_name = owner_decl.name.clone();
+                let mut cname = format!("{}::$closure#{}", owner_decl.name, cid.0);
+                if !name_args.is_empty() {
+                    cname.push_str(&format_mono_args_tag(self.types, self.items, &name_args));
+                }
+                if !name_addrs.is_empty() {
+                    cname.push_str(&format_scope_addr_tag(&name_addrs));
+                }
+                if !name_eq.is_empty() {
+                    cname.push_str(&format_scope_eq_tag(&name_eq));
+                }
                 let closure_fn_id = FnId::from_index(self.module.functions.len());
                 self.source_map.functions.push(build_fn_source_map(
                     closure_fn_id,
@@ -786,12 +1141,14 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                     ceval_rels,
                 ));
                 self.module.functions.push(Function {
-                    name: format!("{owner_name}::$closure#{}", cid.0),
+                    name: cname,
                     sig: csig,
                     body: cbody,
                 });
             }
-            while let Some((owner, args, cid, fn_id)) = self.closure_fn_queue.pop_front() {
+            while let Some((key, fn_id)) = self.closure_fn_queue.pop_front() {
+                let owner = key.owner;
+                let cid = key.cid;
                 let Some(thir) = self.thir.get(owner.0 as usize).and_then(Option::as_ref) else {
                     continue;
                 };
@@ -807,9 +1164,23 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                     opaque_return: None,
                     opaque_return_ty: None,
                 };
-                let mut cb = Builder::new(self, owner, &cthir, args, Vec::new(), sig);
+                let prev_scope_ctx = self.active_scope_ctx.replace((
+                    owner,
+                    key.scope_addrs.clone(),
+                    key.scope_eq.clone(),
+                ));
+                let mut cb = Builder::new(
+                    self,
+                    owner,
+                    &cthir,
+                    key.args,
+                    key.scope_addrs,
+                    key.scope_eq,
+                    sig,
+                );
                 cb.function(&cthir);
                 let (cbody, ceval_rels) = cb.finish();
+                self.active_scope_ctx = prev_scope_ctx;
                 let decl_span = self.items.func(owner).ast.span;
                 self.source_map
                     .functions
@@ -1450,12 +1821,15 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
         let Some(concrete_ty) = self.lower_ty(concrete, span) else {
             return;
         };
-        if self
-            .module
-            .dyn_impls
-            .iter()
-            .any(|d| d.dyn_id == dyn_id && d.concrete_ty == concrete_ty)
-        {
+        if self.module.dyn_impls.iter().any(|d| {
+            d.dyn_id == dyn_id
+                && (d.concrete_ty == concrete_ty
+                    || (self.limits.share_generics
+                        && self
+                            .module
+                            .tys
+                            .same_erased_region(d.concrete_ty, concrete_ty)))
+        }) {
             return;
         }
         let slot_sig = self.module.tys.dyn_def(dyn_id).slots[0].clone();
@@ -1658,12 +2032,15 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
         let Some(concrete_ty) = self.lower_ty(concrete, span) else {
             return;
         };
-        if self
-            .module
-            .dyn_impls
-            .iter()
-            .any(|d| d.dyn_id == dyn_id && d.concrete_ty == concrete_ty)
-        {
+        if self.module.dyn_impls.iter().any(|d| {
+            d.dyn_id == dyn_id
+                && (d.concrete_ty == concrete_ty
+                    || (self.limits.share_generics
+                        && self
+                            .module
+                            .tys
+                            .same_erased_region(d.concrete_ty, concrete_ty)))
+        }) {
             return;
         }
         let slot_names: Vec<String> = self
@@ -2052,21 +2429,47 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 owner,
                 id,
                 owner_args,
+                owner_scope_addrs,
+                owner_scope_eq,
                 ..
             } => {
-                let def = self.ensure_closure(owner, owner_args, id, span)?;
+                let (sa, seq) = if !owner_scope_addrs.is_empty() || !owner_scope_eq.is_empty() {
+                    (owner_scope_addrs, owner_scope_eq)
+                } else {
+                    match &self.active_scope_ctx {
+                        Some((act_owner, sa, seq)) if *act_owner == owner => {
+                            (sa.clone(), seq.clone())
+                        }
+                        _ => (Vec::new(), Vec::new()),
+                    }
+                };
+                let def = self.ensure_closure_scoped(owner, owner_args, &sa, &seq, id, span)?;
                 let args = self.args_id(&[], span)?;
                 TyKind::Closure { def, args }
             }
             TyData::ImplCallable {
-                owner, owner_args, ..
+                owner,
+                owner_args,
+                owner_scope_addrs,
+                owner_scope_eq,
+                ..
             } => {
                 let cid = self
                     .thir
                     .get(owner.0 as usize)
                     .and_then(Option::as_ref)
                     .and_then(|t| t.opaque_return)?;
-                let def = self.ensure_closure(owner, owner_args, cid, span)?;
+                let (sa, seq) = if !owner_scope_addrs.is_empty() || !owner_scope_eq.is_empty() {
+                    (owner_scope_addrs, owner_scope_eq)
+                } else {
+                    match &self.active_scope_ctx {
+                        Some((act_owner, sa, seq)) if *act_owner == owner => {
+                            (sa.clone(), seq.clone())
+                        }
+                        _ => (Vec::new(), Vec::new()),
+                    }
+                };
+                let def = self.ensure_closure_scoped(owner, owner_args, &sa, &seq, cid, span)?;
                 let args = self.args_id(&[], span)?;
                 TyKind::Closure { def, args }
             }
@@ -2274,6 +2677,7 @@ struct Builder<'m, 'c, 'a, 'e> {
     owner_fn: FnRef,
     subst: Vec<Ty>,
     scope_addrs: Vec<ScopeAddr>,
+    scope_eq: Vec<u32>,
     param_scope_arenas: HashMap<u32, Local>,
     param_task_scopes: HashMap<u32, Local>,
     locals: Vec<LocalDecl>,
@@ -2293,4 +2697,21 @@ struct Builder<'m, 'c, 'a, 'e> {
     failed: bool,
     reported_exhaustive: bool,
     in_defer_unwind: bool,
+}
+
+fn compact_closure_arena_regions(
+    owner_region_count: u32,
+    scope_addrs: &[ScopeAddr],
+) -> Vec<(u32, ScopeAddr)> {
+    let mut out = Vec::new();
+    for r_idx in 0..owner_region_count {
+        let addr = scope_addrs
+            .get(r_idx as usize)
+            .copied()
+            .unwrap_or(ScopeAddr::Native);
+        if addr != ScopeAddr::Native {
+            out.push((r_idx, addr));
+        }
+    }
+    out
 }

@@ -30,6 +30,7 @@ mod capture;
 mod chain;
 mod expr;
 pub(crate) mod finalize;
+mod scope_prov;
 mod stmt;
 
 use async_go::TaskScopeFrame;
@@ -48,6 +49,14 @@ struct ResolvedScope {
     target: ScopeTarget,
     region: Option<u32>,
     addr: ScopeAddrSpec,
+}
+
+/// Flow-maintained provenance for a local variable carrying a scope pointer or wrapper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LocalScopeProv {
+    Known(ResolvedScope),
+    /// Poisoned by conflicting reassignment, unknown source, or mutable borrow (`~`/`~&`).
+    Unknown,
 }
 
 /// Active default-scope or named-block scope frame (`zil_scope.md §6.2`).
@@ -135,8 +144,12 @@ pub struct FnCx<'c, 'a, 'e> {
     scope_frames: Vec<ScopeFrame>,
     /// Stack of active labeled block scopes (`blk: { ... }`), which do not override the default scope.
     named_block_scopes: Vec<ScopeFrame>,
-    /// Maps a local holding a `ScopePtr` (or `Option<ScopePtr>`) to its backing scope target.
-    local_ptr_scopes: HashMap<LocalId, ResolvedScope>,
+    /// Maps a local holding a `ScopePtr` (or `Option<ScopePtr>` / single-region wrapper) to
+    /// its statically known or conservatively poisoned (`Unknown`) scope provenance.
+    local_ptr_scopes: HashMap<LocalId, LocalScopeProv>,
+    /// Explicit type-annotation scope overrides (e.g. `let x: Node@c0? = Option.None`)
+    /// seeded into the post-finalization scope provenance fixpoint.
+    explicit_scope_overrides: HashMap<LocalId, ResolvedScope>,
     /// One-shot target scope override for `let a: Node@p = ring()` / `return ring()`.
     override_target_scope: Option<ResolvedScope>,
     /// Stack of active lexical task-scope frames (`zil_async.md §4.1`).
@@ -194,6 +207,7 @@ pub fn infer_fn<'a>(
         scope_frames: Vec::new(),
         named_block_scopes: Vec::new(),
         local_ptr_scopes: HashMap::new(),
+        explicit_scope_overrides: HashMap::new(),
         override_target_scope: None,
         task_scope_frames: Vec::new(),
         in_select_candidate: false,
@@ -205,7 +219,7 @@ pub fn infer_fn<'a>(
         params.push(lid);
         // Record `ScopePtr` parameter scope targets so `x@h` and compact `h.f` work.
         if let Some(rs) = cx.scope_from_param_ty(p.ty) {
-            cx.local_ptr_scopes.insert(lid, rs);
+            cx.local_ptr_scopes.insert(lid, LocalScopeProv::Known(rs));
         }
     }
     // Initialize root default scope frame (`zil_scope.md §6.2`):
@@ -305,6 +319,7 @@ pub fn infer_fn<'a>(
             ),
         ));
     }
+    let explicit_scope_overrides = cx.explicit_scope_overrides;
     let mut thir = ThirFn {
         locals: cx.locals,
         params,
@@ -331,7 +346,17 @@ pub fn infer_fn<'a>(
         reported_linear_generic: std::collections::HashSet::new(),
     }
     .function(&mut thir);
-    (diags.len() == errors_before).then_some(thir)
+    if diags.len() == errors_before {
+        scope_prov::reconcile_thir_scope_provenance(
+            items,
+            types,
+            &mut thir,
+            &explicit_scope_overrides,
+        );
+        Some(thir)
+    } else {
+        None
+    }
 }
 
 impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
@@ -397,6 +422,26 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             && args.len() == 1
         {
             return self.scope_from_param_ty(args[0]);
+        }
+        if let TyData::Adt {
+            adt,
+            regions,
+            scope_addrs,
+            ..
+        } = self.types.data(t)
+            && *adt != AdtRef(0)
+            && regions.len() == 1
+            && let Some(r) = regions[0]
+        {
+            let addr = scope_addrs
+                .first()
+                .copied()
+                .unwrap_or(ScopeAddrSpec::Param(r));
+            return Some(ResolvedScope {
+                target: ScopeTarget::ParamArena(r),
+                region: Some(r),
+                addr,
+            });
         }
         None
     }
@@ -660,7 +705,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     });
                 }
             } else if let TyData::ScopePtr { scope, addr, .. } = td {
-                if let Some(&rs) = self.local_ptr_scopes.get(&lid) {
+                if let Some(&LocalScopeProv::Known(rs)) = self.local_ptr_scopes.get(&lid) {
                     return Some(rs);
                 }
                 if let Some(r_idx) = scope {
@@ -756,8 +801,11 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             });
         }
         if let ExprKind::Local(lid) = &e.kind {
-            if let Some(&rs) = self.local_ptr_scopes.get(lid) {
-                return Some(rs);
+            if let Some(&prov) = self.local_ptr_scopes.get(lid) {
+                return match prov {
+                    LocalScopeProv::Known(rs) => Some(rs),
+                    LocalScopeProv::Unknown => None,
+                };
             }
             let ty = self.types.shallow(self.locals[lid.0 as usize].ty);
             if let TyData::Adt { adt, .. } = self.types.data(ty)
@@ -870,6 +918,26 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         {
             return fields.first().and_then(|f| self.infer_expr_scope(f));
         }
+        if let ExprKind::Adt { adt, fields, .. } = &e.kind
+            && *adt != AdtRef(0)
+            && self.items.adt(*adt).region_params == 1
+        {
+            let mut agreed: Option<ResolvedScope> = None;
+            for f in fields {
+                if let Some(rs) = self.infer_expr_scope(f) {
+                    match agreed {
+                        None => agreed = Some(rs),
+                        Some(prev) if prev.target == rs.target && prev.addr == rs.addr => {}
+                        Some(_) => return None,
+                    }
+                } else if self.ty_may_carry_scope(f.ty) {
+                    return None;
+                }
+            }
+            if agreed.is_some() {
+                return agreed;
+            }
+        }
         if let ExprKind::Block(stmts) = &e.kind {
             return stmts.last().and_then(|s| {
                 if let Stmt::Expr(inner) = s {
@@ -879,13 +947,154 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 }
             });
         }
-        if let ExprKind::Match { scrutinee, arms } = &e.kind {
-            return arms
-                .iter()
-                .find_map(|a| self.infer_expr_scope(&a.body))
-                .or_else(|| self.infer_expr_scope(scrutinee));
+        if let ExprKind::If {
+            then, otherwise, ..
+        } = &e.kind
+        {
+            let mut agreed: Option<ResolvedScope> = None;
+            let branches: [Option<&Expr>; 2] = [Some(then.as_ref()), otherwise.as_deref()];
+            for b in branches.into_iter().flatten() {
+                if self.types.is_never(b.ty) {
+                    continue;
+                }
+                if matches!(
+                    b.kind,
+                    ExprKind::Adt {
+                        adt: AdtRef(0),
+                        variant: 0,
+                        ..
+                    }
+                ) {
+                    continue;
+                }
+                if let Some(rs) = self.infer_expr_scope(b) {
+                    match agreed {
+                        None => agreed = Some(rs),
+                        Some(prev) if prev.target == rs.target && prev.addr == rs.addr => {}
+                        Some(_) => return None,
+                    }
+                } else if self.ty_may_carry_scope(b.ty) {
+                    return None;
+                }
+            }
+            return agreed;
+        }
+        if let ExprKind::Match { arms, .. } = &e.kind {
+            let mut agreed: Option<ResolvedScope> = None;
+            for a in arms {
+                if self.types.is_never(a.body.ty) {
+                    continue;
+                }
+                if matches!(
+                    a.body.kind,
+                    ExprKind::Adt {
+                        adt: AdtRef(0),
+                        variant: 0,
+                        ..
+                    }
+                ) {
+                    continue;
+                }
+                if let Some(rs) = self.infer_expr_scope(&a.body) {
+                    match agreed {
+                        None => agreed = Some(rs),
+                        Some(prev) if prev.target == rs.target && prev.addr == rs.addr => {}
+                        Some(_) => return None,
+                    }
+                } else if self.ty_may_carry_scope(a.body.ty) {
+                    return None;
+                }
+            }
+            return agreed;
         }
         None
+    }
+
+    fn root_direct_local_for_prov(e: &Expr) -> Option<LocalId> {
+        if let ExprKind::Local(lid) = &e.kind {
+            Some(*lid)
+        } else if let ExprKind::Field { base, .. }
+        | ExprKind::TupleField { base, .. }
+        | ExprKind::Index { base, .. } = &e.kind
+        {
+            Self::root_direct_local_for_prov(base)
+        } else {
+            None
+        }
+    }
+
+    fn local_has_fixed_scope(&self, lid: LocalId) -> bool {
+        let Some(info) = self.locals.get(lid.0 as usize) else {
+            return false;
+        };
+        let ty = self.types.shallow(info.ty);
+        if let TyData::Adt { adt, .. } = self.types.data(ty)
+            && self.items.adt(*adt).scope_addr.is_some()
+        {
+            return true;
+        }
+        if let TyData::Ref { pointee, .. } = self.types.data(ty)
+            && let TyData::Adt { adt, .. } = self.types.data(self.types.shallow(*pointee))
+            && self.items.adt(*adt).scope_addr.is_some()
+        {
+            return true;
+        }
+        matches!(
+            self.scope_from_param_ty(ty),
+            Some(ResolvedScope {
+                target: ScopeTarget::ParamArena(_),
+                ..
+            })
+        )
+    }
+
+    pub(super) fn poison_place_scope(&mut self, place: &Expr) {
+        if let Some(lid) = Self::root_direct_local_for_prov(place)
+            && !self.local_has_fixed_scope(lid)
+        {
+            self.local_ptr_scopes.insert(lid, LocalScopeProv::Unknown);
+        }
+    }
+
+    pub(super) fn update_assign_place_scope(&mut self, place: &Expr, rhs: &Expr) {
+        let Some(lid) = Self::root_direct_local_for_prov(place) else {
+            return;
+        };
+        if self.local_has_fixed_scope(lid) {
+            return;
+        }
+        if matches!(
+            rhs.kind,
+            ExprKind::Adt {
+                adt: AdtRef(0),
+                variant: 0,
+                ..
+            }
+        ) {
+            return;
+        }
+        let rhs_scope = self.infer_expr_scope(rhs);
+        let next = match (self.local_ptr_scopes.get(&lid).copied(), rhs_scope) {
+            (Some(LocalScopeProv::Known(prev)), Some(rs))
+                if prev.target == rs.target && prev.addr == rs.addr =>
+            {
+                LocalScopeProv::Known(prev)
+            }
+            (None, Some(rs)) => LocalScopeProv::Known(rs),
+            _ => LocalScopeProv::Unknown,
+        };
+        self.local_ptr_scopes.insert(lid, next);
+    }
+
+    fn ty_may_carry_scope(&self, ty: Ty) -> bool {
+        let fty = self.types.shallow(ty);
+        matches!(
+            self.types.data(fty),
+            TyData::ScopePtr { .. } | TyData::Adt { .. } | TyData::Ref { .. } | TyData::Tuple(_)
+        ) && !matches!(
+            self.types.data(fty),
+            TyData::Adt { regions, args, .. } if regions.is_empty() && args.is_empty()
+        )
     }
 
     fn resolve_scope_deref_arena(
@@ -2596,7 +2805,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
     fn record_pat_scope(&mut self, pat: &Pat, rs: ResolvedScope) {
         match &pat.kind {
             PatKind::Binding(lid) => {
-                self.local_ptr_scopes.insert(*lid, rs);
+                self.local_ptr_scopes
+                    .insert(*lid, LocalScopeProv::Known(rs));
             }
             PatKind::Adt {
                 adt: AdtRef(0),
@@ -2625,6 +2835,20 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | PatKind::Deref(_)
             | PatKind::ErrorArm { ok: false, .. }
             | PatKind::UnionArm { .. } => {}
+        }
+    }
+
+    fn record_pat_scope_override(&mut self, pat: &Pat, rs: ResolvedScope) {
+        if let PatKind::Binding(lid) = &pat.kind {
+            self.explicit_scope_overrides.insert(*lid, rs);
+        }
+    }
+
+    fn record_pat_scope_unknown(&mut self, pat: &Pat) {
+        if let PatKind::Binding(lid) = &pat.kind
+            && !self.local_has_fixed_scope(*lid)
+        {
+            self.local_ptr_scopes.insert(*lid, LocalScopeProv::Unknown);
         }
     }
 }

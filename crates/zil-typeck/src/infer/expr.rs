@@ -479,6 +479,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 }
                 if *write {
                     self.check_mutable_place(&place, "taken as a writable raw pointer");
+                    self.poison_place_scope(&place);
                 }
                 let ty = self.types.intern(TyData::RawPtr {
                     write: *write,
@@ -1704,6 +1705,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             owner: self.fn_ref,
             id,
             owner_args,
+            owner_scope_addrs: Vec::new(),
+            owner_scope_eq: Vec::new(),
             kind,
             params: param_tys,
             result: result_ty,
@@ -2108,6 +2111,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 mutable,
                 pointee: slice_ty,
             });
+            if mutable {
+                self.poison_place_scope(&base);
+            }
             return mk(
                 ExprKind::SliceBorrow {
                     mutable,
@@ -2121,6 +2127,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         let x = self.infer(operand);
         if mutable && is_place(&x.kind) {
             self.check_mutable_place(&x, "borrowed exclusively");
+            self.poison_place_scope(&x);
         }
         let ty = self.types.intern(TyData::Ref {
             region: None,
