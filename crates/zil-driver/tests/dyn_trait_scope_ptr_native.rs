@@ -2630,3 +2630,186 @@ fn main() -> i32 {
         "expected ScopeAccess fidelity rejection, got: {err:?}"
     );
 }
+
+#[test]
+fn bodyless_trait_omitted_scope_permission_means_no_access_spec_7_3() {
+    use zil_base::{FileId, ModuleId, SourceUnit};
+    use zil_typeck::{
+        EffectiveSigBreak, ModuleInput, check_effective_sig_compat, extract_effective_signature,
+    };
+
+    let dir = temp_dir("bodyless_trait_omitted_scope_perm");
+
+    // 1. Negative (dyn): bodyless `trait Reader<@a> { fn read(self^, n: Node@a) -> i32; }`
+    //    omits `with @a...` -> zero permission (`spec/scope.md §7.3 L366`); mutating `n.value` MUST be rejected!
+    check_rejected_code_and_msg(
+        &dir,
+        "omitted_trait_scope_perm_dyn_write_rejected",
+        r#"
+struct Node { value: i32 }
+trait Reader<@a> {
+    fn read(self^, n: Node@a) -> i32;
+}
+struct Mutator {}
+impl<@a> Reader<@a> for Mutator {
+    fn read(self^, n: Node@a) -> i32 {
+        n.value = 99
+        return 0
+    }
+}
+fn main() -> i32 {
+    a: {
+        let n = Node { value: 1 }@a
+        let m = Mutator {}@a
+        let r: dyn Reader<@a>@a = m
+        return r.read(n)
+    }
+}
+"#,
+        "E-SAFETY-SOLVE",
+        "violates declared `with @...` scope contract",
+    );
+
+    // 2. Negative (static generic dispatch): same omitted permission MUST also be rejected
+    //    when called statically via `<@a, T: Reader<@a>>` without `dyn`!
+    check_rejected_code_and_msg(
+        &dir,
+        "omitted_trait_scope_perm_static_write_rejected",
+        r#"
+struct Node { value: i32 }
+trait Reader<@a> {
+    fn read(self^, n: Node@a) -> i32;
+}
+struct Mutator {}
+impl<@a> Reader<@a> for Mutator {
+    fn read(self^, n: Node@a) -> i32 {
+        n.value = 99
+        return 0
+    }
+}
+fn invoke_static<@a, T: Reader<@a>>(r: T^, n: Node@a) -> i32 {
+    return r.read(n)
+}
+fn main() -> i32 {
+    a: {
+        let n = Node { value: 1 }@a
+        let m = Mutator {}
+        return invoke_static(m^, n)
+    }
+}
+"#,
+        "E-SAFETY-SOLVE",
+        "violates declared `with @...` scope contract",
+    );
+
+    // 3. Negative (read): omitting `with @a^` also forbids dereferencing/reading `n.value`!
+    check_rejected_code_and_msg(
+        &dir,
+        "omitted_trait_scope_perm_read_rejected",
+        r#"
+struct Node { value: i32 }
+trait Reader<@a> {
+    fn read(self^, n: Node@a) -> i32;
+}
+struct Snooper {}
+impl<@a> Reader<@a> for Snooper {
+    fn read(self^, n: Node@a) -> i32 {
+        return n.value
+    }
+}
+fn main() -> i32 {
+    a: {
+        let n = Node { value: 42 }@a
+        let s = Snooper {}@a
+        let r: dyn Reader<@a>@a = s
+        return r.read(n)
+    }
+}
+"#,
+        "E-SAFETY-SOLVE",
+        "violates declared `with @...` scope contract",
+    );
+
+    // 4. Positive control: passing handle without dereferencing (omitted perm) AND
+    //    explicit `with @a^` reading `n.value` BOTH succeed and run natively!
+    let ok_src = r#"
+struct Node { value: i32 }
+trait Keeper<@a> {
+    fn keep(self^, n: Node@a) -> Node@a;
+}
+trait Reader<@a> {
+    fn read(self^, n: Node@a) -> i32 with @a^;
+}
+struct Identity {}
+impl<@a> Keeper<@a> for Identity {
+    fn keep(self^, n: Node@a) -> Node@a {
+        return n
+    }
+}
+impl<@a> Reader<@a> for Identity {
+    fn read(self^, n: Node@a) -> i32 {
+        return n.value
+    }
+}
+fn main() -> i32 {
+    a: {
+        let n = Node { value: 42 }@a
+        let id = Identity {}@a
+        let k: dyn Keeper<@a>@a = id
+        let r: dyn Reader<@a>@a = id
+        let n2 = k.keep(n)
+        return r.read(n2)
+    }
+}
+"#;
+    let ok_path = write_source(
+        &dir,
+        "omitted_perm_passthrough_and_explicit_read_ok.zil",
+        ok_src,
+    );
+    assert_eq!(build_and_run_dual(&dir, &ok_path), 42);
+
+    // 5. Effective signature sensitivity: omitted perm (`none`) vs explicit `with @a^`.
+    let extract = |src: &str| {
+        let su = SourceUnit::new(FileId(0), ModuleId(0), "api", src);
+        let parsed = zil_syntax::parse(&su);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        extract_effective_signature(
+            &[ModuleInput {
+                path: "api".into(),
+                ast: &parsed.module,
+            }],
+            0,
+            src,
+        )
+        .expect("extract effective sig")
+    };
+    let tr_none = extract(
+        r#"
+pub struct Node { pub value: i32 }
+pub trait Reader<@a> {
+    fn read(self^, n: Node@a) -> i32;
+}
+"#,
+    );
+    let tr_read = extract(
+        r#"
+pub struct Node { pub value: i32 }
+pub trait Reader<@a> {
+    fn read(self^, n: Node@a) -> i32 with @a^;
+}
+"#,
+    );
+    assert_ne!(
+        tr_none.fingerprint(),
+        tr_read.fingerprint(),
+        "upgrading omitted trait perm to `with @a^` MUST change effective signature fingerprint"
+    );
+    let breaks = check_effective_sig_compat(&tr_none, &tr_read);
+    assert!(
+        breaks.iter().any(
+            |b| matches!(b, EffectiveSigBreak::ExpandedContract { item, .. } if item == "Reader.read")
+        ),
+        "upgrading omitted trait perm to `with @a^` MUST report ExpandedContract, got: {breaks:?}"
+    );
+}
