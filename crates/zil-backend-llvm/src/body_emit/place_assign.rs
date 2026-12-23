@@ -1254,7 +1254,11 @@ impl<'a> FnEmitter<'a> {
                             "  {len_slot} = getelementptr inbounds {{ ptr, i64 }}, ptr {p_ptr}, i32 0, i32 1"
                         );
                         let len = self.fresh();
-                        let _ = writeln!(self.out, "  {len} = load i64, ptr {len_slot}");
+                        let len_range = self.refs.tbaa.nonneg_len_range_id();
+                        let _ = writeln!(
+                            self.out,
+                            "  {len} = load i64, ptr {len_slot}, !range !{len_range}"
+                        );
                         (dp, len, *element)
                     }
                     _ => return Err(BodyEmitError::new("SliceRef on non-array/slice")),

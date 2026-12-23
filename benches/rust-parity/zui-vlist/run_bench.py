@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Reproducible 3-way ZUI Virtual List + Async Search parity benchmark runner.
+"""Reproducible 4-way ZUI Virtual List + Async Search parity benchmark runner.
 
-Compiles and compares three implementations of the exact same workload:
+Compiles and compares four implementations of the exact same workload:
 1. Legacy ZIL (`zil_zui_vlist_bench.zil`, `Chan + Atomic + Cell`, `zil build --opt O2`)
 2. Serial ZIL (`zil_zui_vlist_serial_bench.zil`, `serial @w {}` + `(dyn Fn^)@w`, `zil build --opt O2`)
-3. Rust (`rust_zui_vlist.rs`, zero-dependency pure `std`, `rustc -O`)
+3. Rust (`rust_zui_vlist.rs --worker-mode spawn`, zero-dependency pure `std`, per-search `thread::spawn`, `rustc -O`)
+4. Rust Persistent (`rust_zui_vlist.rs --worker-mode persistent`, zero-dependency pure `std`, single persistent worker thread + `mpsc` request queue, `rustc -O`)
 
 Verifies 100% assertion parity in `--smoke` mode, validates EVERY individual
-sample across all runs and all 3 implementations in `--bench <rounds>` mode
+sample across all runs and all 4 implementations in `--bench <rounds>` mode
 (checksum, row lifecycle, task lifecycle, op counts, and event-dispatch to
 logical-render P50/P95 latencies), and optionally writes the full raw results to
 `--json-out PATH`.
@@ -386,10 +387,23 @@ def run_self_tests() -> int:
         "zil_legacy": [make_sample(checksum=293973952) for _ in range(5)],
         "zil_serial": [make_sample(checksum=293973952) for _ in range(5)],
         "rust": [make_sample(checksum=c) for c in [293973952, 0, 0, 0, 0]],
+        "rust_persistent": [make_sample(checksum=293973952) for _ in range(5)],
     }
     expect_fail(
         "poisoned checksum [293973952, 0, 0, 0, 0] in Rust",
         lambda: validate_cross_parity(poisoned_checksum, expected_rounds=50, expected_runs=5, expected_ops=1000),
+    )
+
+    # 1b. Poisoned checksum on rust_persistent sample 4 -> MUST fail!
+    poisoned_persistent = {
+        "zil_legacy": [make_sample(checksum=293973952) for _ in range(5)],
+        "zil_serial": [make_sample(checksum=293973952) for _ in range(5)],
+        "rust": [make_sample(checksum=293973952) for _ in range(5)],
+        "rust_persistent": [make_sample(checksum=c) for c in [293973952, 293973952, 293973952, 293973952, 12345]],
+    }
+    expect_fail(
+        "poisoned checksum on sample 4 in rust_persistent",
+        lambda: validate_cross_parity(poisoned_persistent, expected_rounds=50, expected_runs=5, expected_ops=1000),
     )
 
     # 2. Mismatched rows_created != rows_destroyed on sample 3 -> MUST fail!
@@ -447,7 +461,7 @@ def run_self_tests() -> int:
     expect_fail(
         "mismatched tasks_started != tasks_finished on sample 1",
         lambda: validate_samples(
-            "zil_serial",
+            "rust_persistent",
             bad_tasks,
             expected_checksum=293973952,
             expected_rounds=50,
@@ -472,17 +486,18 @@ def run_self_tests() -> int:
         ),
     )
 
-    # 7. Clean 5/5 matching samples across all 3 implementations -> MUST pass!
-    clean_three_way = {
-        "zil_legacy": [make_sample(p50_ns=1540, p95_ns=1950) for _ in range(5)],
-        "zil_serial": [make_sample(p50_ns=1450, p95_ns=1800) for _ in range(5)],
-        "rust": [make_sample(p50_ns=1040, p95_ns=1330) for _ in range(5)],
+    # 7. Clean 5/5 matching samples across all 4 implementations -> MUST pass!
+    clean_four_way = {
+        "zil_legacy": [make_sample(p50_ns=1120, p95_ns=1400) for _ in range(5)],
+        "zil_serial": [make_sample(p50_ns=1010, p95_ns=1210) for _ in range(5)],
+        "rust": [make_sample(p50_ns=1100, p95_ns=1360) for _ in range(5)],
+        "rust_persistent": [make_sample(p50_ns=1090, p95_ns=1350) for _ in range(5)],
     }
     chk, ops, rows = validate_cross_parity(
-        clean_three_way, expected_rounds=50, expected_runs=5, expected_ops=1000
+        clean_four_way, expected_rounds=50, expected_runs=5, expected_ops=1000
     )
     assert chk == 293973952 and ops == 1000 and rows == 6016
-    print("PASS [accepted as expected] clean 5/5 matching samples across all 3 implementations")
+    print("PASS [accepted as expected] clean 5/5 matching samples across all 4 implementations")
     print("ALL SELF-TESTS PASSED")
     return 0
 
@@ -509,10 +524,13 @@ def compile_binary(cmd: list[str], out_bin: Path, env: dict[str, str]) -> dict[s
     }
 
 
-def run_smoke(binary: Path, label: str, env: dict[str, str]) -> dict[str, Any]:
-    code, stdout, stderr, wall_ms, ru_maxrss_kb = run_with_rusage(
-        [str(binary), "--smoke"], env, REPO_ROOT
-    )
+def run_smoke(
+    binary: Path, label: str, env: dict[str, str], extra_args: list[str] | None = None
+) -> dict[str, Any]:
+    cmd = [str(binary), "--smoke"]
+    if extra_args:
+        cmd.extend(extra_args)
+    code, stdout, stderr, wall_ms, ru_maxrss_kb = run_with_rusage(cmd, env, REPO_ROOT)
     if code != 0:
         raise RuntimeError(
             f"{label} --smoke failed (exit {code})\nstdout:\n{stdout}\nstderr:\n{stderr}"
@@ -534,13 +552,19 @@ def run_smoke(binary: Path, label: str, env: dict[str, str]) -> dict[str, Any]:
 
 
 def run_bench_series(
-    binary: Path, label: str, rounds: int, runs: int, env: dict[str, str]
+    binary: Path,
+    label: str,
+    rounds: int,
+    runs: int,
+    env: dict[str, str],
+    extra_args: list[str] | None = None,
 ) -> dict[str, Any]:
     samples: list[dict[str, Any]] = []
     for idx in range(runs):
-        code, stdout, stderr, wall_ms, ru_maxrss_kb = run_with_rusage(
-            [str(binary), "--bench", str(rounds)], env, REPO_ROOT
-        )
+        cmd = [str(binary), "--bench", str(rounds)]
+        if extra_args:
+            cmd.extend(extra_args)
+        code, stdout, stderr, wall_ms, ru_maxrss_kb = run_with_rusage(cmd, env, REPO_ROOT)
         if code != 0:
             raise RuntimeError(
                 f"{label} --bench {rounds} run {idx + 1} failed (exit {code})\nstdout:\n{stdout}\nstderr:\n{stderr}"
@@ -595,35 +619,36 @@ def format_markdown(summary: dict[str, Any]) -> str:
     zl = summary["zil_legacy"]
     zs = summary["zil_serial"]
     r = summary["rust"]
+    rp = summary["rust_persistent"]
 
-    zlb, zsb, rb = zl["bench"], zs["bench"], r["bench"]
-    zlc, zsc, rc = zl["compile"], zs["compile"], r["compile"]
+    zlb, zsb, rb, rpb = zl["bench"], zs["bench"], r["bench"], rp["bench"]
+    zlc, zsc, rc, rpc = zl["compile"], zs["compile"], r["compile"], rp["compile"]
     zls, zss, rs = zl["source"], zs["source"], r["source"]
 
     lines = [
-        f"## 3-Way ZUI Virtual List + Async Search Parity ({env_info['rounds']} rounds, median of {env_info['runs']} runs)",
+        f"## 4-Way ZUI Virtual List + Async Search Parity ({env_info['rounds']} rounds, median of {env_info['runs']} runs)",
         "",
         "### Runtime & Build Metrics",
         "",
-        "| Metric | Legacy ZIL (`Chan + Atomic`, `-O2`) | Serial ZIL (`serial @w {}`, `-O2`) | Rust (`rustc -O`, pure `std`) | Serial ZIL / Rust |",
-        "| --- | ---: | ---: | ---: | ---: |",
-        f"| Smoke scenario (`--smoke`) | PASS (`{zl['smoke']['rows_created']}/{zl['smoke']['rows_destroyed']}` rows, `{zl['smoke']['tasks_cancelled']}` cancelled) | PASS (`{zs['smoke']['rows_created']}/{zs['smoke']['rows_destroyed']}` rows, `{zs['smoke']['tasks_cancelled']}` cancelled) | PASS (`{r['smoke']['rows_created']}/{r['smoke']['rows_destroyed']}` rows, `{r['smoke']['tasks_cancelled']}` cancelled) | 100% parity |",
-        f"| Bench checksum (`--bench {env_info['rounds']}`, all {env_info['runs']}/{env_info['runs']} runs) | `{zlb['checksum']}` | `{zsb['checksum']}` | `{rb['checksum']}` | exact 3-way match |",
-        f"| Bench row lifecycle (all {env_info['runs']}/{env_info['runs']} runs) | `{zlb['rows_created']}/{zlb['rows_destroyed']}` | `{zsb['rows_created']}/{zsb['rows_destroyed']}` | `{rb['rows_created']}/{rb['rows_destroyed']}` | exact 3-way match |",
-        f"| Cold compile time (`{env_info['zil_build_profile']}` `zil` vs `rustc`) | {zlc['compile_ms']:,.1f} ms | {zsc['compile_ms']:,.1f} ms | {rc['compile_ms']:,.1f} ms | {fmt_ratio(zsc['compile_ms'], rc['compile_ms'])} |",
-        f"| Binary size (unstripped) | {zlc['unstripped_bytes']:,} B ({zlc['unstripped_bytes']/1024:,.1f} KiB) | {zsc['unstripped_bytes']:,} B ({zsc['unstripped_bytes']/1024:,.1f} KiB) | {rc['unstripped_bytes']:,} B ({rc['unstripped_bytes']/1024:,.1f} KiB) | {fmt_ratio(zsc['unstripped_bytes'], rc['unstripped_bytes'])} |",
-        f"| Binary size (stripped) | {zlc['stripped_bytes']:,} B ({zlc['stripped_bytes']/1024:,.1f} KiB) | {zsc['stripped_bytes']:,} B ({zsc['stripped_bytes']/1024:,.1f} KiB) | {rc['stripped_bytes']:,} B ({rc['stripped_bytes']/1024:,.1f} KiB) | {fmt_ratio(zsc['stripped_bytes'], rc['stripped_bytes'])} |",
-        f"| Bench total elapsed (internal) | {zlb['median_elapsed_us']:,} us ({zlb['median_elapsed_us']/1000:.2f} ms) | {zsb['median_elapsed_us']:,} us ({zsb['median_elapsed_us']/1000:.2f} ms) | {rb['median_elapsed_us']:,} us ({rb['median_elapsed_us']/1000:.2f} ms) | {fmt_ratio(zsb['median_elapsed_us'], rb['median_elapsed_us'])} |",
-        f"| Bench wall-clock (process) | {zlb['median_wall_us']:,} us ({zlb['median_wall_us']/1000:.2f} ms) | {zsb['median_wall_us']:,} us ({zsb['median_wall_us']/1000:.2f} ms) | {rb['median_wall_us']:,} us ({rb['median_wall_us']/1000:.2f} ms) | {fmt_ratio(zsb['median_wall_us'], rb['median_wall_us'])} |",
-        f"| Scroll / resize / hit-test sync (mean) | {zlb['median_scroll_sync_ns_per_op']:,} ns/op | {zsb['median_scroll_sync_ns_per_op']:,} ns/op | {rb['median_scroll_sync_ns_per_op']:,} ns/op | {fmt_ratio(zsb['median_scroll_sync_ns_per_op'], rb['median_scroll_sync_ns_per_op'])} |",
-        f"| Event-dispatch to logical-render latency P50 | {zlb['median_input_to_paint_p50_ns']:,} ns ({zlb['median_input_to_paint_p50_us']:.3f} us) | {zsb['median_input_to_paint_p50_ns']:,} ns ({zsb['median_input_to_paint_p50_us']:.3f} us) | {rb['median_input_to_paint_p50_ns']:,} ns ({rb['median_input_to_paint_p50_us']:.3f} us) | {fmt_ratio(zsb['median_input_to_paint_p50_ns'], rb['median_input_to_paint_p50_ns'])} |",
-        f"| Event-dispatch to logical-render latency P95 | {zlb['median_input_to_paint_p95_ns']:,} ns ({zlb['median_input_to_paint_p95_us']:.3f} us) | {zsb['median_input_to_paint_p95_ns']:,} ns ({zsb['median_input_to_paint_p95_us']:.3f} us) | {rb['median_input_to_paint_p95_ns']:,} ns ({rb['median_input_to_paint_p95_us']:.3f} us) | {fmt_ratio(zsb['median_input_to_paint_p95_ns'], rb['median_input_to_paint_p95_ns'])} |",
-        f"| 10k chunked async search | {zlb['median_search_10k_us']:,} us/search | {zsb['median_search_10k_us']:,} us/search | {rb['median_search_10k_us']:,} us/search | {fmt_ratio(zsb['median_search_10k_us'], rb['median_search_10k_us'])} |",
-        f"| Peak RSS (`/proc/self/status` VmHWM) | {zlb['median_vmhwm_kb']:,} KiB | {zsb['median_vmhwm_kb']:,} KiB | {rb['median_vmhwm_kb']:,} KiB | {fmt_ratio(zsb['median_vmhwm_kb'], rb['median_vmhwm_kb'])} |",
+        "| Metric | Legacy ZIL (`Chan + Atomic`, `-O2`) | Serial ZIL (`serial @w {}`, `-O2`) | Rust (`spawn`, `rustc -O`) | Rust (`persistent`, `rustc -O`) | Serial ZIL / Rust-persistent |",
+        "| --- | ---: | ---: | ---: | ---: | ---: |",
+        f"| Smoke scenario (`--smoke`) | PASS (`{zl['smoke']['rows_created']}/{zl['smoke']['rows_destroyed']}` rows, `{zl['smoke']['tasks_cancelled']}` cancelled) | PASS (`{zs['smoke']['rows_created']}/{zs['smoke']['rows_destroyed']}` rows, `{zs['smoke']['tasks_cancelled']}` cancelled) | PASS (`{r['smoke']['rows_created']}/{r['smoke']['rows_destroyed']}` rows, `{r['smoke']['tasks_cancelled']}` cancelled) | PASS (`{rp['smoke']['rows_created']}/{rp['smoke']['rows_destroyed']}` rows, `{rp['smoke']['tasks_cancelled']}` cancelled) | 100% parity |",
+        f"| Bench checksum (`--bench {env_info['rounds']}`, all {env_info['runs']}/{env_info['runs']} runs) | `{zlb['checksum']}` | `{zsb['checksum']}` | `{rb['checksum']}` | `{rpb['checksum']}` | exact 4-way match |",
+        f"| Bench row lifecycle (all {env_info['runs']}/{env_info['runs']} runs) | `{zlb['rows_created']}/{zlb['rows_destroyed']}` | `{zsb['rows_created']}/{zsb['rows_destroyed']}` | `{rb['rows_created']}/{rb['rows_destroyed']}` | `{rpb['rows_created']}/{rpb['rows_destroyed']}` | exact 4-way match |",
+        f"| Cold compile time (`{env_info['zil_build_profile']}` `zil` vs `rustc`) | {zlc['compile_ms']:,.1f} ms | {zsc['compile_ms']:,.1f} ms | {rc['compile_ms']:,.1f} ms | {rpc['compile_ms']:,.1f} ms (same bin) | {fmt_ratio(zsc['compile_ms'], rpc['compile_ms'])} |",
+        f"| Binary size (unstripped) | {zlc['unstripped_bytes']:,} B ({zlc['unstripped_bytes']/1024:,.1f} KiB) | {zsc['unstripped_bytes']:,} B ({zsc['unstripped_bytes']/1024:,.1f} KiB) | {rc['unstripped_bytes']:,} B ({rc['unstripped_bytes']/1024:,.1f} KiB) | {rpc['unstripped_bytes']:,} B ({rpc['unstripped_bytes']/1024:,.1f} KiB) | {fmt_ratio(zsc['unstripped_bytes'], rpc['unstripped_bytes'])} |",
+        f"| Binary size (stripped) | {zlc['stripped_bytes']:,} B ({zlc['stripped_bytes']/1024:,.1f} KiB) | {zsc['stripped_bytes']:,} B ({zsc['stripped_bytes']/1024:,.1f} KiB) | {rc['stripped_bytes']:,} B ({rc['stripped_bytes']/1024:,.1f} KiB) | {rpc['stripped_bytes']:,} B ({rpc['stripped_bytes']/1024:,.1f} KiB) | {fmt_ratio(zsc['stripped_bytes'], rpc['stripped_bytes'])} |",
+        f"| Bench total elapsed (internal) | {zlb['median_elapsed_us']:,} us ({zlb['median_elapsed_us']/1000:.2f} ms) | {zsb['median_elapsed_us']:,} us ({zsb['median_elapsed_us']/1000:.2f} ms) | {rb['median_elapsed_us']:,} us ({rb['median_elapsed_us']/1000:.2f} ms) | {rpb['median_elapsed_us']:,} us ({rpb['median_elapsed_us']/1000:.2f} ms) | {fmt_ratio(zsb['median_elapsed_us'], rpb['median_elapsed_us'])} |",
+        f"| Bench wall-clock (process) | {zlb['median_wall_us']:,} us ({zlb['median_wall_us']/1000:.2f} ms) | {zsb['median_wall_us']:,} us ({zsb['median_wall_us']/1000:.2f} ms) | {rb['median_wall_us']:,} us ({rb['median_wall_us']/1000:.2f} ms) | {rpb['median_wall_us']:,} us ({rpb['median_wall_us']/1000:.2f} ms) | {fmt_ratio(zsb['median_wall_us'], rpb['median_wall_us'])} |",
+        f"| Scroll / resize / hit-test sync (mean) | {zlb['median_scroll_sync_ns_per_op']:,} ns/op | {zsb['median_scroll_sync_ns_per_op']:,} ns/op | {rb['median_scroll_sync_ns_per_op']:,} ns/op | {rpb['median_scroll_sync_ns_per_op']:,} ns/op | {fmt_ratio(zsb['median_scroll_sync_ns_per_op'], rpb['median_scroll_sync_ns_per_op'])} |",
+        f"| Event-dispatch to logical-render latency P50 | {zlb['median_input_to_paint_p50_ns']:,} ns ({zlb['median_input_to_paint_p50_us']:.3f} us) | {zsb['median_input_to_paint_p50_ns']:,} ns ({zsb['median_input_to_paint_p50_us']:.3f} us) | {rb['median_input_to_paint_p50_ns']:,} ns ({rb['median_input_to_paint_p50_us']:.3f} us) | {rpb['median_input_to_paint_p50_ns']:,} ns ({rpb['median_input_to_paint_p50_us']:.3f} us) | {fmt_ratio(zsb['median_input_to_paint_p50_ns'], rpb['median_input_to_paint_p50_ns'])} |",
+        f"| Event-dispatch to logical-render latency P95 | {zlb['median_input_to_paint_p95_ns']:,} ns ({zlb['median_input_to_paint_p95_us']:.3f} us) | {zsb['median_input_to_paint_p95_ns']:,} ns ({zsb['median_input_to_paint_p95_us']:.3f} us) | {rb['median_input_to_paint_p95_ns']:,} ns ({rb['median_input_to_paint_p95_us']:.3f} us) | {rpb['median_input_to_paint_p95_ns']:,} ns ({rpb['median_input_to_paint_p95_us']:.3f} us) | {fmt_ratio(zsb['median_input_to_paint_p95_ns'], rpb['median_input_to_paint_p95_ns'])} |",
+        f"| 10k chunked async search | {zlb['median_search_10k_us']:,} us/search | {zsb['median_search_10k_us']:,} us/search | {rb['median_search_10k_us']:,} us/search | {rpb['median_search_10k_us']:,} us/search | {fmt_ratio(zsb['median_search_10k_us'], rpb['median_search_10k_us'])} |",
+        f"| Peak RSS (`/proc/self/status` VmHWM) | {zlb['median_vmhwm_kb']:,} KiB | {zsb['median_vmhwm_kb']:,} KiB | {rb['median_vmhwm_kb']:,} KiB | {rpb['median_vmhwm_kb']:,} KiB | {fmt_ratio(zsb['median_vmhwm_kb'], rpb['median_vmhwm_kb'])} |",
         "",
         "### Source Code Complexity Metrics (NOT runtime overhead)",
         "",
-        "| Static Metric | Legacy ZIL (`Chan + Atomic`) | Serial ZIL (`serial @w {}`) | Rust (pure `std`) | Serial ZIL / Rust |",
+        "| Static Metric | Legacy ZIL (`Chan + Atomic`) | Serial ZIL (`serial @w {}`) | Rust (pure `std`, both modes) | Serial ZIL / Rust |",
         "| --- | ---: | ---: | ---: | ---: |",
         f"| Source LOC (code / total) | {zls['code_loc']:,} / {zls['total_lines']:,} | {zss['code_loc']:,} / {zss['total_lines']:,} | {rs['code_loc']:,} / {rs['total_lines']:,} | {fmt_ratio(zss['code_loc'], rs['code_loc'])} |",
         f"| Concurrency/sync primitive mentions | {zls['sync_primitive_mentions']} (`go@`={zls['primitives']['go_scope']}, `Chan`={zls['primitives']['Chan']}, `select`={zls['primitives']['select']}, `Atomic`={zls['primitives']['Atomic']}) | {zss['sync_primitive_mentions']} (`serial @w`={zss['primitives']['serial_blocks']}, `go@`={zss['primitives']['go_scope']}, `Chan`=0, `select`=0, `Atomic`=0) | {rs['sync_primitive_mentions']} (`Arc`={rs['primitives']['Arc']}, `mpsc`={rs['primitives']['mpsc']}, `Atomic`={rs['primitives']['Atomic']}, `spawn`={rs['primitives']['thread_spawn']}, `JoinHandle`={rs['primitives']['JoinHandle']}) | {fmt_ratio(zss['sync_primitive_mentions'], rs['sync_primitive_mentions'])} |",
@@ -642,7 +667,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--self-test",
         action="store_true",
-        help="Run built-in validation self-tests (poisoned checksum, leaked rows, bad ops, clean parity)",
+        help="Run built-in validation self-tests (poisoned checksum, leaked rows, bad ops, clean 4-way parity)",
     )
     args = parser.parse_args(argv)
 
@@ -691,28 +716,44 @@ def main(argv: list[str] | None = None) -> int:
 
         zil_legacy_smoke = run_smoke(zil_legacy_exe, "Legacy ZIL", env)
         zil_serial_smoke = run_smoke(zil_serial_exe, "Serial ZIL", env)
-        rust_smoke = run_smoke(rust_exe, "Rust", env)
+        rust_smoke = run_smoke(rust_exe, "Rust (spawn)", env, ["--worker-mode", "spawn"])
+        rust_persistent_smoke = run_smoke(
+            rust_exe, "Rust (persistent)", env, ["--worker-mode", "persistent"]
+        )
         if not (
             zil_legacy_smoke["rows_created"]
             == zil_serial_smoke["rows_created"]
             == rust_smoke["rows_created"]
+            == rust_persistent_smoke["rows_created"]
         ):
             raise RuntimeError(
                 "Smoke row creation mismatch: "
                 f"Legacy ZIL={zil_legacy_smoke['rows_created']}, "
                 f"Serial ZIL={zil_serial_smoke['rows_created']}, "
-                f"Rust={rust_smoke['rows_created']}"
+                f"Rust (spawn)={rust_smoke['rows_created']}, "
+                f"Rust (persistent)={rust_persistent_smoke['rows_created']}"
             )
 
         zil_legacy_bench = run_bench_series(zil_legacy_exe, "Legacy ZIL", args.rounds, args.runs, env)
         zil_serial_bench = run_bench_series(zil_serial_exe, "Serial ZIL", args.rounds, args.runs, env)
-        rust_bench = run_bench_series(rust_exe, "Rust", args.rounds, args.runs, env)
+        rust_bench = run_bench_series(
+            rust_exe, "Rust (spawn)", args.rounds, args.runs, env, ["--worker-mode", "spawn"]
+        )
+        rust_persistent_bench = run_bench_series(
+            rust_exe,
+            "Rust (persistent)",
+            args.rounds,
+            args.runs,
+            env,
+            ["--worker-mode", "persistent"],
+        )
 
         validate_cross_parity(
             {
                 "zil_legacy": zil_legacy_bench["samples"],
                 "zil_serial": zil_serial_bench["samples"],
                 "rust": rust_bench["samples"],
+                "rust_persistent": rust_persistent_bench["samples"],
             },
             expected_rounds=args.rounds,
             expected_runs=args.runs,
@@ -749,6 +790,12 @@ def main(argv: list[str] | None = None) -> int:
             "compile": rust_compile,
             "smoke": rust_smoke,
             "bench": rust_bench,
+        },
+        "rust_persistent": {
+            "source": rust_src,
+            "compile": rust_compile,
+            "smoke": rust_persistent_smoke,
+            "bench": rust_persistent_bench,
         },
     }
 

@@ -5,11 +5,14 @@
 // - Deterministic flex/track layout (`FrameLayout`) with proportional scrollbar & hit testing
 // - Virtualized bounded `SlotPool<RowWidget<'c>>` viewport with generational invalidation & Drop counters
 // - Dynamic `Vec<Box<dyn Widget>>` chrome widgets (`SearchBarWidget`, `StatusBarWidget`)
-// - Chunked async search (500 items/chunk, `std::thread::spawn`, `Arc<AtomicU64>` generation,
+// - Chunked async search (500 items/chunk, `Arc<AtomicU64>` generation,
 //   `Arc<AtomicBool>` shutdown/cancel, `mpsc::channel`, cooperative cancellation)
+//   with two selectable pure-`std` worker strategies:
+//     --worker-mode spawn       Spawn a new OS thread per search (default)
+//     --worker-mode persistent  Reuse one persistent background worker thread + request queue
 // - Modes:
-//     --smoke      Full scripted interactive verification scenario (default)
-//     --bench [N]  Repeatable micro-latency & 10k async search benchmark (default N=50)
+//     --smoke                   Full scripted interactive verification scenario (default)
+//     --bench [N]               Repeatable micro-latency & 10k async search benchmark (default N=50)
 
 use std::cell::Cell;
 use std::env;
@@ -912,11 +915,12 @@ struct TaskGuard<'a> {
     metrics: &'a SearchMetrics,
     cancel_flag: &'a AtomicBool,
     aborted: bool,
+    completed: bool,
 }
 
 impl<'a> Drop for TaskGuard<'a> {
     fn drop(&mut self) {
-        if self.aborted || self.cancel_flag.load(Ordering::Acquire) {
+        if !self.completed && (self.aborted || self.cancel_flag.load(Ordering::Acquire)) {
             self.metrics.tasks_cancelled.fetch_add(1, Ordering::AcqRel);
         }
         self.metrics.tasks_finished.fetch_add(1, Ordering::AcqRel);
@@ -955,6 +959,7 @@ where
         metrics: &metrics,
         cancel_flag: &cancel_flag,
         aborted: false,
+        completed: false,
     };
 
     let total = items.len();
@@ -1002,6 +1007,7 @@ where
         }
     }
 
+    guard.completed = true;
     true
 }
 
@@ -1422,7 +1428,20 @@ struct ScenarioReport {
     chrome_hit_test_ok: bool,
 }
 
-fn run_scripted_scenario() -> ScenarioReport {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkerMode {
+    Spawn,
+    Persistent,
+}
+
+struct PersistentSearchReq {
+    gen: u64,
+    query: String,
+    delay_ms: u64,
+    cancel_flag: Arc<AtomicBool>,
+}
+
+fn run_scripted_scenario(worker_mode: WorkerMode) -> ScenarioReport {
     let items = Arc::new(build_catalog(DATASET_SIZE));
     let metrics = Arc::new(SearchMetrics::new());
     let mut report = ScenarioReport {
@@ -1484,6 +1503,35 @@ fn run_scripted_scenario() -> ScenarioReport {
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let stage_ready = Arc::new(AtomicI32::new(0));
 
+        let persistent_worker = if worker_mode == WorkerMode::Persistent {
+            let (req_tx, req_rx) = mpsc::channel::<PersistentSearchReq>();
+            let w_items = Arc::clone(&items);
+            let w_active_gen = Arc::clone(&active_gen);
+            let w_shutdown = Arc::clone(&shutdown_flag);
+            let w_metrics = Arc::clone(&metrics);
+            let w_tx = loop_tx.clone();
+            let handle = thread::spawn(move || {
+                while let Ok(req) = req_rx.recv() {
+                    let tx = w_tx.clone();
+                    let _ = run_chunked_search(
+                        req.gen,
+                        req.query,
+                        Arc::clone(&w_items),
+                        Arc::clone(&w_active_gen),
+                        Arc::clone(&w_shutdown),
+                        req.cancel_flag,
+                        Arc::clone(&w_metrics),
+                        SEARCH_CHUNK_SIZE,
+                        req.delay_ms,
+                        move |u| tx.send(LoopMsg::Search(u)).is_ok(),
+                    );
+                }
+            });
+            Some((req_tx, handle))
+        } else {
+            None
+        };
+
         let driver_tx = loop_tx.clone();
         let driver_stage = Arc::clone(&stage_ready);
         let driver_handle = thread::spawn(move || {
@@ -1531,6 +1579,7 @@ fn run_scripted_scenario() -> ScenarioReport {
         });
 
         let mut spawned_searches: Vec<ActiveSearchHandle> = Vec::new();
+        let mut persistent_cancels: Vec<Arc<AtomicBool>> = Vec::new();
         let mut scroll_step: i32 = 0;
         let mut seen_gen1_chunk = false;
         let mut seen_gen5_chunk = false;
@@ -1588,37 +1637,51 @@ fn run_scripted_scenario() -> ScenarioReport {
 
                     if outcome.start_search {
                         active_gen.store(outcome.search_gen, Ordering::Release);
-                        if let Some(prev) = spawned_searches.last() {
-                            prev.cancel_flag.store(true, Ordering::Release);
-                        }
                         let cancel_flag = Arc::new(AtomicBool::new(false));
                         let spawn_gen = outcome.search_gen;
                         let spawn_q = ctrl.query.clone();
                         let spawn_delay = outcome.search_delay_ms;
-                        let s_items = Arc::clone(&items);
-                        let s_active_gen = Arc::clone(&active_gen);
-                        let s_shutdown = Arc::clone(&shutdown_flag);
-                        let s_cancel = Arc::clone(&cancel_flag);
-                        let s_metrics = Arc::clone(&metrics);
-                        let s_tx = loop_tx.clone();
-                        let handle = thread::spawn(move || {
-                            run_chunked_search(
-                                spawn_gen,
-                                spawn_q,
-                                s_items,
-                                s_active_gen,
-                                s_shutdown,
-                                s_cancel,
-                                s_metrics,
-                                SEARCH_CHUNK_SIZE,
-                                spawn_delay,
-                                move |u| s_tx.send(LoopMsg::Search(u)).is_ok(),
-                            )
-                        });
-                        spawned_searches.push(ActiveSearchHandle {
-                            cancel_flag,
-                            handle,
-                        });
+
+                        if let Some((ref req_tx, _)) = persistent_worker {
+                            if let Some(prev) = persistent_cancels.last() {
+                                prev.store(true, Ordering::Release);
+                            }
+                            persistent_cancels.push(Arc::clone(&cancel_flag));
+                            let _ = req_tx.send(PersistentSearchReq {
+                                gen: spawn_gen,
+                                query: spawn_q,
+                                delay_ms: spawn_delay,
+                                cancel_flag,
+                            });
+                        } else {
+                            if let Some(prev) = spawned_searches.last() {
+                                prev.cancel_flag.store(true, Ordering::Release);
+                            }
+                            let s_items = Arc::clone(&items);
+                            let s_active_gen = Arc::clone(&active_gen);
+                            let s_shutdown = Arc::clone(&shutdown_flag);
+                            let s_cancel = Arc::clone(&cancel_flag);
+                            let s_metrics = Arc::clone(&metrics);
+                            let s_tx = loop_tx.clone();
+                            let handle = thread::spawn(move || {
+                                run_chunked_search(
+                                    spawn_gen,
+                                    spawn_q,
+                                    s_items,
+                                    s_active_gen,
+                                    s_shutdown,
+                                    s_cancel,
+                                    s_metrics,
+                                    SEARCH_CHUNK_SIZE,
+                                    spawn_delay,
+                                    move |u| s_tx.send(LoopMsg::Search(u)).is_ok(),
+                                )
+                            });
+                            spawned_searches.push(ActiveSearchHandle {
+                                cancel_flag,
+                                handle,
+                            });
+                        }
                     }
 
                     if outcome.event_kind == 1 {
@@ -1653,12 +1716,19 @@ fn run_scripted_scenario() -> ScenarioReport {
                 for h in &spawned_searches {
                     h.cancel_flag.store(true, Ordering::Release);
                 }
+                for flag in &persistent_cancels {
+                    flag.store(true, Ordering::Release);
+                }
                 break;
             }
         }
 
         drop(loop_rx);
         drop(loop_tx);
+        if let Some((req_tx, handle)) = persistent_worker {
+            drop(req_tx);
+            let _ = handle.join();
+        }
         for task in spawned_searches {
             let _ = task.handle.join();
         }
@@ -1807,7 +1877,7 @@ fn percentile_u64(sorted: &[u64], pct: usize) -> u64 {
     sorted[idx]
 }
 
-fn run_benchmark(rounds: usize) -> i32 {
+fn run_benchmark(rounds: usize, worker_mode: WorkerMode) -> i32 {
     let total_start = Instant::now();
     let items = Arc::new(build_catalog(DATASET_SIZE));
     let metrics = Arc::new(SearchMetrics::new());
@@ -1902,58 +1972,123 @@ fn run_benchmark(rounds: usize) -> i32 {
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let queries = [("42", 111i64), ("4", 1111i64), ("[io]", 2500i64), ("77", 111i64)];
 
-        let t_search_start = Instant::now();
-        for r in 0..rounds {
-            let (q, expected_matches) = queries[r % queries.len()];
-            let outcome = ctrl.dispatch(UiEvent::QuerySet(q.to_string(), 0), &counters, 0);
-            active_gen.store(outcome.search_gen, Ordering::Release);
-
-            let (tx, rx) = mpsc::channel::<SearchUpdate>();
-            let cancel_flag = Arc::new(AtomicBool::new(false));
-            let s_items = Arc::clone(&items);
-            let s_active_gen = Arc::clone(&active_gen);
-            let s_shutdown = Arc::clone(&shutdown_flag);
-            let s_cancel = Arc::clone(&cancel_flag);
-            let s_metrics = Arc::clone(&metrics);
-            let spawn_gen = outcome.search_gen;
-            let spawn_q = ctrl.query.clone();
-
-            let handle = thread::spawn(move || {
-                run_chunked_search(
-                    spawn_gen,
-                    spawn_q,
-                    s_items,
-                    s_active_gen,
-                    s_shutdown,
-                    s_cancel,
-                    s_metrics,
-                    SEARCH_CHUNK_SIZE,
-                    0,
-                    move |u| tx.send(u).is_ok(),
-                )
+        if worker_mode == WorkerMode::Persistent {
+            let (req_tx, req_rx) = mpsc::channel::<PersistentSearchReq>();
+            let (reply_tx, reply_rx) = mpsc::channel::<SearchUpdate>();
+            let w_items = Arc::clone(&items);
+            let w_active_gen = Arc::clone(&active_gen);
+            let w_shutdown = Arc::clone(&shutdown_flag);
+            let w_metrics = Arc::clone(&metrics);
+            let worker_handle = thread::spawn(move || {
+                while let Ok(req) = req_rx.recv() {
+                    let tx = reply_tx.clone();
+                    let _ = run_chunked_search(
+                        req.gen,
+                        req.query,
+                        Arc::clone(&w_items),
+                        Arc::clone(&w_active_gen),
+                        Arc::clone(&w_shutdown),
+                        req.cancel_flag,
+                        Arc::clone(&w_metrics),
+                        SEARCH_CHUNK_SIZE,
+                        req.delay_ms,
+                        move |u| tx.send(u).is_ok(),
+                    );
+                }
             });
 
-            while let Ok(upd) = rx.recv() {
-                let done = upd.done;
-                let _ = ctrl.apply_search_update(upd, &counters);
-                if done {
-                    break;
-                }
-            }
-            let _ = handle.join();
+            let t_search_start = Instant::now();
+            for r in 0..rounds {
+                let (q, expected_matches) = queries[r % queries.len()];
+                let outcome = ctrl.dispatch(UiEvent::QuerySet(q.to_string(), 0), &counters, 0);
+                active_gen.store(outcome.search_gen, Ordering::Release);
 
-            if ctrl.match_count() != expected_matches {
-                eprintln!(
-                    "search mismatch on query={q}: got {}, expected {expected_matches}",
-                    ctrl.match_count()
+                let cancel_flag = Arc::new(AtomicBool::new(false));
+                let _ = req_tx.send(PersistentSearchReq {
+                    gen: outcome.search_gen,
+                    query: ctrl.query.clone(),
+                    delay_ms: 0,
+                    cancel_flag,
+                });
+
+                while let Ok(upd) = reply_rx.recv() {
+                    let done = upd.done;
+                    let _ = ctrl.apply_search_update(upd, &counters);
+                    if done {
+                        break;
+                    }
+                }
+
+                if ctrl.match_count() != expected_matches {
+                    eprintln!(
+                        "search mismatch on query={q}: got {}, expected {expected_matches}",
+                        ctrl.match_count()
+                    );
+                    drop(req_tx);
+                    let _ = worker_handle.join();
+                    return 71;
+                }
+                checksum = checksum.wrapping_add(
+                    sync_chrome(&ctrl.chrome_summary(), &mut chrome) + ctrl.render_rows_pass(),
                 );
-                return 71;
             }
-            checksum = checksum.wrapping_add(
-                sync_chrome(&ctrl.chrome_summary(), &mut chrome) + ctrl.render_rows_pass(),
-            );
+            search_ns = t_search_start.elapsed().as_nanos() as u64;
+            drop(req_tx);
+            let _ = worker_handle.join();
+        } else {
+            let t_search_start = Instant::now();
+            for r in 0..rounds {
+                let (q, expected_matches) = queries[r % queries.len()];
+                let outcome = ctrl.dispatch(UiEvent::QuerySet(q.to_string(), 0), &counters, 0);
+                active_gen.store(outcome.search_gen, Ordering::Release);
+
+                let (tx, rx) = mpsc::channel::<SearchUpdate>();
+                let cancel_flag = Arc::new(AtomicBool::new(false));
+                let s_items = Arc::clone(&items);
+                let s_active_gen = Arc::clone(&active_gen);
+                let s_shutdown = Arc::clone(&shutdown_flag);
+                let s_cancel = Arc::clone(&cancel_flag);
+                let s_metrics = Arc::clone(&metrics);
+                let spawn_gen = outcome.search_gen;
+                let spawn_q = ctrl.query.clone();
+
+                let handle = thread::spawn(move || {
+                    run_chunked_search(
+                        spawn_gen,
+                        spawn_q,
+                        s_items,
+                        s_active_gen,
+                        s_shutdown,
+                        s_cancel,
+                        s_metrics,
+                        SEARCH_CHUNK_SIZE,
+                        0,
+                        move |u| tx.send(u).is_ok(),
+                    )
+                });
+
+                while let Ok(upd) = rx.recv() {
+                    let done = upd.done;
+                    let _ = ctrl.apply_search_update(upd, &counters);
+                    if done {
+                        break;
+                    }
+                }
+                let _ = handle.join();
+
+                if ctrl.match_count() != expected_matches {
+                    eprintln!(
+                        "search mismatch on query={q}: got {}, expected {expected_matches}",
+                        ctrl.match_count()
+                    );
+                    return 71;
+                }
+                checksum = checksum.wrapping_add(
+                    sync_chrome(&ctrl.chrome_summary(), &mut chrome) + ctrl.render_rows_pass(),
+                );
+            }
+            search_ns = t_search_start.elapsed().as_nanos() as u64;
         }
-        search_ns = t_search_start.elapsed().as_nanos() as u64;
         stale_ok = ctrl.stale_ok;
     }
 
@@ -1986,7 +2121,13 @@ fn run_benchmark(rounds: usize) -> i32 {
         0
     };
 
+    let worker_mode_str = match worker_mode {
+        WorkerMode::Spawn => "spawn",
+        WorkerMode::Persistent => "persistent",
+    };
+
     println!("mode=bench");
+    println!("worker_mode={worker_mode_str}");
     println!("status=ok");
     println!("rounds={rounds}");
     println!("ops={scroll_ops}");
@@ -2008,13 +2149,50 @@ fn run_benchmark(rounds: usize) -> i32 {
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    if args.len() >= 2 && args[1] == "--bench" {
-        let rounds = if args.len() >= 3 {
-            args[2].parse::<usize>().unwrap_or(50)
-        } else {
-            50
-        };
-        let code = run_benchmark(rounds.max(1));
+    let mut is_bench = false;
+    let mut rounds: usize = 50;
+    let mut worker_mode = WorkerMode::Spawn;
+
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--bench" => {
+                is_bench = true;
+                if i + 1 < args.len() && !args[i + 1].starts_with("--") {
+                    if let Ok(parsed) = args[i + 1].parse::<usize>() {
+                        rounds = parsed;
+                        i += 1;
+                    }
+                }
+            }
+            "--smoke" => {
+                is_bench = false;
+            }
+            "--worker-mode" => {
+                if i + 1 >= args.len() {
+                    eprintln!("--worker-mode requires 'spawn' or 'persistent'");
+                    process::exit(2);
+                }
+                i += 1;
+                worker_mode = match args[i].as_str() {
+                    "spawn" => WorkerMode::Spawn,
+                    "persistent" => WorkerMode::Persistent,
+                    other => {
+                        eprintln!("unknown --worker-mode '{other}' (expected 'spawn' or 'persistent')");
+                        process::exit(2);
+                    }
+                };
+            }
+            other => {
+                eprintln!("unknown argument '{other}'");
+                process::exit(2);
+            }
+        }
+        i += 1;
+    }
+
+    if is_bench {
+        let code = run_benchmark(rounds.max(1), worker_mode);
         if code != 0 {
             process::exit(code);
         }
@@ -2022,7 +2200,7 @@ fn main() {
     }
 
     let start = Instant::now();
-    let report = run_scripted_scenario();
+    let report = run_scripted_scenario(worker_mode);
     let elapsed_us = start.elapsed().as_micros() as u64;
     let code = verify_smoke_report(&report);
     if code != 0 {
@@ -2030,7 +2208,12 @@ fn main() {
         process::exit(code);
     }
     let peak_rss_kb = read_peak_rss_kb();
+    let worker_mode_str = match worker_mode {
+        WorkerMode::Spawn => "spawn",
+        WorkerMode::Persistent => "persistent",
+    };
     println!("mode=smoke");
+    println!("worker_mode={worker_mode_str}");
     println!("status=ok");
     println!("elapsed_us={elapsed_us}");
     println!("peak_rss_kb={peak_rss_kb}");

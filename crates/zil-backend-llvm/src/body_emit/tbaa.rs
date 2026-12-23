@@ -202,9 +202,10 @@ impl TbaaTable {
         if let Some(id) = self.nonneg_len_range {
             return id;
         }
-        // Any valid Vec/Slice length or capacity on 64-bit targets is strictly
-        // non-negative and bounded well below i64::MAX (< 2^62).
-        let id = self.push_node("!{i64 0, i64 4611686018427387904}".to_string());
+        // Any valid Vec/Slice length or capacity satisfies `0 <= x <= i64::MAX`
+        // (`_zil_design.md §4.4`), which in LLVM half-open `!range` notation is
+        // `[0, i64::MIN)` modulo 2^64 (`[0, 2^63)`).
+        let id = self.push_node("!{i64 0, i64 -9223372036854775808}".to_string());
         self.nonneg_len_range = Some(id);
         id
     }

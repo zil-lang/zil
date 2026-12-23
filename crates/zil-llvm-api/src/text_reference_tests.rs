@@ -98,7 +98,7 @@ fn original(module: &Module) -> String {
                     match op {
                         TbaaOperand::Str(name) => write!(s, "!\"{name}\"").unwrap(),
                         TbaaOperand::Node(id) => write!(s, "!{id}").unwrap(),
-                        TbaaOperand::I64(val) => write!(s, "i64 {val}").unwrap(),
+                        TbaaOperand::I64(val) => write!(s, "i64 {}", *val as i64).unwrap(),
                     }
                 }
                 s.push_str("}\n");

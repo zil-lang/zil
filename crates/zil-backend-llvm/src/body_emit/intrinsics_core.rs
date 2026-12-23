@@ -724,20 +724,26 @@ impl<'a> FnEmitter<'a> {
                     self.out,
                     "  {cur_cap} = load i64, ptr {cap_slot}, !range !{len_range}"
                 );
-                let need_grow = self.fresh();
-                let _ = writeln!(self.out, "  {need_grow} = icmp sgt i64 {need}, {cur_cap}");
+                let is_neg = self.fresh();
+                let _ = writeln!(self.out, "  {is_neg} = icmp slt i64 {need}, 0");
+                let check_bb = self.fresh();
                 let grow_bb = self.fresh();
                 let commit_bb = self.fresh();
                 let fail_bb = self.fresh();
                 let ok_bb = self.fresh();
                 let done_bb = self.fresh();
-                let (gl, cl, fl, ol, dl) = (
+                let (ckl, gl, cl, fl, ol, dl) = (
+                    &check_bb[1..],
                     &grow_bb[1..],
                     &commit_bb[1..],
                     &fail_bb[1..],
                     &ok_bb[1..],
                     &done_bb[1..],
                 );
+                let _ = writeln!(self.out, "  br i1 {is_neg}, label %{fl}, label %{ckl}");
+                let _ = writeln!(self.out, "{ckl}:");
+                let need_grow = self.fresh();
+                let _ = writeln!(self.out, "  {need_grow} = icmp sgt i64 {need}, {cur_cap}");
                 let _ = writeln!(self.out, "  br i1 {need_grow}, label %{gl}, label %{ol}");
                 let _ = writeln!(self.out, "{gl}:");
                 let sz_ptr = self.fresh();
@@ -888,10 +894,25 @@ impl<'a> FnEmitter<'a> {
                 let full = self.fresh();
                 let _ = writeln!(self.out, "  {full} = icmp eq i64 {len}, {cap}");
                 let grow_bb = self.fresh();
+                let cap_ov_bb = self.fresh();
+                let calc_cap_bb = self.fresh();
                 let write_bb = self.fresh();
-                let (gl, wl) = (&grow_bb[1..], &write_bb[1..]);
+                let (gl, ovl, calcl, wl) = (
+                    &grow_bb[1..],
+                    &cap_ov_bb[1..],
+                    &calc_cap_bb[1..],
+                    &write_bb[1..],
+                );
                 let _ = writeln!(self.out, "  br i1 {full}, label %{gl}, label %{wl}");
                 let _ = writeln!(self.out, "{gl}:");
+                let at_max = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {at_max} = icmp eq i64 {cap}, 9223372036854775807"
+                );
+                let _ = writeln!(self.out, "  br i1 {at_max}, label %{ovl}, label %{calcl}");
+                let _ = writeln!(self.out, "{ovl}:\n  call void @abort()\n  unreachable");
+                let _ = writeln!(self.out, "{calcl}:");
                 let sz_ptr = self.fresh();
                 let _ = writeln!(
                     self.out,
@@ -901,12 +922,30 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  {elem_sz} = ptrtoint ptr {sz_ptr} to i64");
                 let is_zero = self.fresh();
                 let _ = writeln!(self.out, "  {is_zero} = icmp eq i64 {cap}, 0");
+                let dbl_pair = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {dbl_pair} = call {{ i64, i1 }} @llvm.sadd.with.overflow.i64(i64 {cap}, i64 {cap})"
+                );
                 let doubled = self.fresh();
-                let _ = writeln!(self.out, "  {doubled} = shl i64 {cap}, 1");
+                let _ = writeln!(
+                    self.out,
+                    "  {doubled} = extractvalue {{ i64, i1 }} {dbl_pair}, 0"
+                );
+                let dbl_ov = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {dbl_ov} = extractvalue {{ i64, i1 }} {dbl_pair}, 1"
+                );
+                let grown = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {grown} = select i1 {dbl_ov}, i64 9223372036854775807, i64 {doubled}"
+                );
                 let new_cap = self.fresh();
                 let _ = writeln!(
                     self.out,
-                    "  {new_cap} = select i1 {is_zero}, i64 8, i64 {doubled}"
+                    "  {new_cap} = select i1 {is_zero}, i64 8, i64 {grown}"
                 );
                 let old_data = self.fresh();
                 let _ = writeln!(self.out, "  {old_data} = load ptr, ptr {data_slot}");
