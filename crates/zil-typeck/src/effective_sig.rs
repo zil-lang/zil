@@ -935,7 +935,7 @@ pub fn extract_effective_signature(
                             full_lifetimes.push(gp.name.as_str());
                         }
                     }
-                    let perms = f
+                    let mut perms = f
                         .with_contract
                         .as_ref()
                         .map(|c| {
@@ -948,6 +948,18 @@ pub fn extract_effective_signature(
                             )
                         })
                         .unwrap_or_default();
+                    if matches!(f.body, ast::FunctionBody::Declaration) {
+                        for ridx in 0..full_lifetimes.len() {
+                            let r = ridx as u32;
+                            if !perms.iter().any(|p| p.region == r) {
+                                perms.push(EffectiveScopePerm::from(
+                                    &zil_ir::body::ScopeAccessContract::none(r),
+                                ));
+                            }
+                        }
+                        perms.sort();
+                        perms.dedup();
+                    }
                     method_scope_contracts.insert(f.name.clone(), perms);
                 }
             }

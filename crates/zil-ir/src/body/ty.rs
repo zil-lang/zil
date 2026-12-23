@@ -322,6 +322,20 @@ pub struct ScopeAccessContract {
 }
 
 impl ScopeAccessContract {
+    /// Zero permissions (`read_all = false`, `write_all = false`, `place = false`,
+    /// no field paths) — the default for omitted scope permissions on bodyless
+    /// interfaces (`spec/scope.md §7.3`).
+    pub fn none(scope_region: u32) -> Self {
+        Self {
+            scope_region,
+            read_all: false,
+            write_all: false,
+            place: false,
+            read_fields: Vec::new(),
+            write_fields: Vec::new(),
+        }
+    }
+
     pub fn read_only(scope_region: u32) -> Self {
         Self {
             scope_region,
