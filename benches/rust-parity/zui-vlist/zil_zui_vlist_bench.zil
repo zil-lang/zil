@@ -1699,6 +1699,63 @@ fn read_peak_rss_kb() -> i64 {
     }
 }
 
+fn sift_down_u64(xs: [u64]~, start: i64, end: i64) {
+    var root = start
+    loop {
+        let left = root * 2 + 1
+        if left >= end {
+            break
+        }
+        var swap_idx = root
+        if xs[swap_idx] < xs[left] {
+            swap_idx = left
+        }
+        let right = left + 1
+        if right < end && xs[swap_idx] < xs[right] {
+            swap_idx = right
+        }
+        if swap_idx == root {
+            break
+        }
+        let tmp = xs[root]
+        xs[root] = xs[swap_idx]
+        xs[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+fn sort_u64_slice(xs: [u64]~) {
+    let n = xs.len()
+    if n <= 1 {
+        return
+    }
+    var start = (n - 2) / 2
+    loop {
+        sift_down_u64(xs, start, n)
+        if start == 0 {
+            break
+        }
+        start -= 1
+    }
+    var end = n - 1
+    while end > 0 {
+        let tmp = xs[end]
+        xs[end] = xs[0]
+        xs[0] = tmp
+        sift_down_u64(xs, 0, end)
+        end -= 1
+    }
+}
+
+fn percentile_u64(sorted: [u64]^, pct: i64) -> u64 {
+    let n = sorted.len()
+    if n <= 0 {
+        return 0u64
+    }
+    let idx = ((n - 1) * pct) / 100
+    return sorted[idx]
+}
+
 fn run_benchmark(rounds: i64) -> i32 {
     let total_start = time.monotonic_ns()
     let items = build_catalog(dataset_size())
@@ -1708,6 +1765,8 @@ fn run_benchmark(rounds: i64) -> i32 {
     var scroll_ops: i64 = 0
     var scroll_ns: u64 = 0u64
     var search_ns: u64 = 0u64
+    var input_to_paint_p50_ns: u64 = 0u64
+    var input_to_paint_p95_ns: u64 = 0u64
     var stale_ok: bool = true
     var rows_created: i64 = 0
     var rows_destroyed: i64 = 0
@@ -1751,34 +1810,49 @@ fn run_benchmark(rounds: i64) -> i32 {
             let resize_hs = [620, 400, 720, 560]
             let click_ys = [93, 123, 153, 183, 213, 243, 273, 303]
 
+            var event_latencies_ns: Vec<u64> = Vec.new()
+            let _ = event_latencies_ns.reserve(rounds * 20)
+
             let t_scroll_start = time.monotonic_ns()
             var r: i64 = 0
             while r < rounds {
                 var si: i64 = 0
                 while si < 8 {
+                    let ev_t0 = time.monotonic_ns()
                     let _ = ctrl.dispatch(UiEvent.ScrollBy(scroll_deltas[si]), counters, 0u64)
                     checksum += sync_chrome(ctrl.chrome_summary(), search_bar_w, status_bar_w, chrome^) + ctrl.render_rows_pass()
+                    let ev_dt = time.monotonic_ns() - ev_t0
+                    event_latencies_ns.push(ev_dt)
                     scroll_ops += 1
                     si += 1
                 }
                 var ri: i64 = 0
                 while ri < 4 {
+                    let ev_t0 = time.monotonic_ns()
                     let _ = ctrl.dispatch(UiEvent.Resize(resize_ws[ri], resize_hs[ri]), counters, 0u64)
                     checksum += sync_chrome(ctrl.chrome_summary(), search_bar_w, status_bar_w, chrome^) + ctrl.render_rows_pass()
+                    let ev_dt = time.monotonic_ns() - ev_t0
+                    event_latencies_ns.push(ev_dt)
                     scroll_ops += 1
                     ri += 1
                 }
                 var ci: i64 = 0
                 while ci < 8 {
+                    let ev_t0 = time.monotonic_ns()
                     let outcome = ctrl.dispatch(UiEvent.ClickAt(120, click_ys[ci]), counters, 0u64)
                     checksum += notify_selection_if_hit(outcome, on_row_select)
                     checksum += sync_chrome(ctrl.chrome_summary(), search_bar_w, status_bar_w, chrome^) + ctrl.render_rows_pass()
+                    let ev_dt = time.monotonic_ns() - ev_t0
+                    event_latencies_ns.push(ev_dt)
                     scroll_ops += 1
                     ci += 1
                 }
                 r += 1
             }
             scroll_ns = time.monotonic_ns() - t_scroll_start
+            sort_u64_slice(event_latencies_ns.as_mut_slice())
+            input_to_paint_p50_ns = percentile_u64(event_latencies_ns.as_slice(), 50)
+            input_to_paint_p95_ns = percentile_u64(event_latencies_ns.as_slice(), 95)
 
             // Phase B: Full 10,000-item chunked async search (no artificial sleep)
             let active_gen = AtomicI64.new(0i64)
@@ -1865,9 +1939,12 @@ fn run_benchmark(rounds: i64) -> i32 {
     let _ = io.println("mode=bench")
     let _ = io.println("status=ok")
     print_kv_i64("rounds", rounds)
+    print_kv_i64("ops", scroll_ops)
     print_kv_i64("scroll_ops", scroll_ops)
     print_kv_u64("elapsed_us", elapsed_us)
     print_kv_u64("scroll_sync_ns_per_op", scroll_sync_ns_per_op)
+    print_kv_u64("input_to_paint_p50_ns", input_to_paint_p50_ns)
+    print_kv_u64("input_to_paint_p95_ns", input_to_paint_p95_ns)
     print_kv_u64("search_10k_us", search_10k_us)
     print_kv_i64("peak_rss_kb", peak_rss_kb)
     print_kv_i64("rows_created", rows_created)

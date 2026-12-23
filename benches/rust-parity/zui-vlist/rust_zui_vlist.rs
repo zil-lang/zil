@@ -1798,6 +1798,15 @@ fn read_peak_rss_kb() -> i64 {
     0
 }
 
+fn percentile_u64(sorted: &[u64], pct: usize) -> u64 {
+    let n = sorted.len();
+    if n == 0 {
+        return 0;
+    }
+    let idx = ((n - 1) * pct) / 100;
+    sorted[idx]
+}
+
 fn run_benchmark(rounds: usize) -> i32 {
     let total_start = Instant::now();
     let items = Arc::new(build_catalog(DATASET_SIZE));
@@ -1808,6 +1817,8 @@ fn run_benchmark(rounds: usize) -> i32 {
     let mut scroll_ops: i64 = 0;
     let scroll_ns: u64;
     let search_ns: u64;
+    let input_to_paint_p50_ns: u64;
+    let input_to_paint_p95_ns: u64;
     let stale_ok: bool;
 
     {
@@ -1845,23 +1856,30 @@ fn run_benchmark(rounds: usize) -> i32 {
         let resizes = [(960, 620), (640, 400), (1280, 720), (800, 560)];
         let click_ys = [93, 123, 153, 183, 213, 243, 273, 303];
 
+        let mut event_latencies_ns: Vec<u64> = Vec::with_capacity(rounds * 20);
+
         let t_scroll_start = Instant::now();
         for _ in 0..rounds {
             for &delta in &scroll_deltas {
+                let ev_t0 = Instant::now();
                 let _ = ctrl.dispatch(UiEvent::ScrollBy(delta), &counters, 0);
                 checksum = checksum.wrapping_add(
                     sync_chrome(&ctrl.chrome_summary(), &mut chrome) + ctrl.render_rows_pass(),
                 );
+                event_latencies_ns.push(ev_t0.elapsed().as_nanos() as u64);
                 scroll_ops += 1;
             }
             for &(w, h) in &resizes {
+                let ev_t0 = Instant::now();
                 let _ = ctrl.dispatch(UiEvent::Resize(w, h), &counters, 0);
                 checksum = checksum.wrapping_add(
                     sync_chrome(&ctrl.chrome_summary(), &mut chrome) + ctrl.render_rows_pass(),
                 );
+                event_latencies_ns.push(ev_t0.elapsed().as_nanos() as u64);
                 scroll_ops += 1;
             }
             for &cy in &click_ys {
+                let ev_t0 = Instant::now();
                 let outcome = ctrl.dispatch(UiEvent::ClickAt(120, cy), &counters, 0);
                 if outcome.hit_match_pos >= 0 {
                     checksum = checksum
@@ -1870,10 +1888,14 @@ fn run_benchmark(rounds: usize) -> i32 {
                 checksum = checksum.wrapping_add(
                     sync_chrome(&ctrl.chrome_summary(), &mut chrome) + ctrl.render_rows_pass(),
                 );
+                event_latencies_ns.push(ev_t0.elapsed().as_nanos() as u64);
                 scroll_ops += 1;
             }
         }
         scroll_ns = t_scroll_start.elapsed().as_nanos() as u64;
+        event_latencies_ns.sort_unstable();
+        input_to_paint_p50_ns = percentile_u64(&event_latencies_ns, 50);
+        input_to_paint_p95_ns = percentile_u64(&event_latencies_ns, 95);
 
         // Phase B: Full 10,000-item chunked async search (no artificial sleep)
         let active_gen = Arc::new(AtomicU64::new(0));
@@ -1967,9 +1989,12 @@ fn run_benchmark(rounds: usize) -> i32 {
     println!("mode=bench");
     println!("status=ok");
     println!("rounds={rounds}");
+    println!("ops={scroll_ops}");
     println!("scroll_ops={scroll_ops}");
     println!("elapsed_us={elapsed_us}");
     println!("scroll_sync_ns_per_op={scroll_sync_ns_per_op}");
+    println!("input_to_paint_p50_ns={input_to_paint_p50_ns}");
+    println!("input_to_paint_p95_ns={input_to_paint_p95_ns}");
     println!("search_10k_us={search_10k_us}");
     println!("peak_rss_kb={peak_rss_kb}");
     println!("rows_created={rows_created}");

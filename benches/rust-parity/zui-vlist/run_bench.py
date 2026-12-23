@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""Reproducible ZIL (-O2) vs Rust (-O) ZUI Virtual List + Async Search benchmark runner.
+"""Reproducible 3-way ZUI Virtual List + Async Search parity benchmark runner.
 
-Compiles both `zil_zui_vlist_bench.zil` and `rust_zui_vlist.rs` into a temporary
-directory, verifies 100% assertion parity in `--smoke` mode, measures cold compile
-time, binary sizes (unstripped & stripped), source LOC / concurrency primitive counts,
-and runs `--bench <rounds>` across multiple runs (reporting the median).
+Compiles and compares three implementations of the exact same workload:
+1. Legacy ZIL (`zil_zui_vlist_bench.zil`, `Chan + Atomic + Cell`, `zil build --opt O2`)
+2. Serial ZIL (`zil_zui_vlist_serial_bench.zil`, `serial @w {}` + `(dyn Fn^)@w`, `zil build --opt O2`)
+3. Rust (`rust_zui_vlist.rs`, zero-dependency pure `std`, `rustc -O`)
+
+Verifies 100% assertion parity in `--smoke` mode, validates EVERY individual
+sample across all runs and all 3 implementations in `--bench <rounds>` mode
+(checksum, row lifecycle, task lifecycle, op counts, and input-to-paint P50/P95
+latencies), and optionally writes the full raw results to `--json-out PATH`.
 """
 
 from __future__ import annotations
@@ -12,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import platform
 import re
 import shutil
 import statistics
@@ -24,7 +30,8 @@ from typing import Any
 
 BENCH_DIR = Path(__file__).resolve().parent
 REPO_ROOT = BENCH_DIR.parents[2]
-ZIL_SOURCE = BENCH_DIR / "zil_zui_vlist_bench.zil"
+ZIL_LEGACY_SOURCE = BENCH_DIR / "zil_zui_vlist_bench.zil"
+ZIL_SERIAL_SOURCE = BENCH_DIR / "zil_zui_vlist_serial_bench.zil"
 RUST_SOURCE = BENCH_DIR / "rust_zui_vlist.rs"
 
 
@@ -46,6 +53,15 @@ def build_env() -> dict[str, str]:
     return env
 
 
+def detect_zil_build_profile(zil_bin: Path) -> str:
+    parts = [p.lower() for p in zil_bin.parts]
+    if "release" in parts:
+        return "release"
+    if "debug" in parts:
+        return "debug"
+    return "unknown"
+
+
 def resolve_zil_bin(explicit: str | None, env: dict[str, str]) -> Path:
     if explicit:
         candidate = Path(explicit).expanduser().resolve()
@@ -65,18 +81,38 @@ def resolve_zil_bin(explicit: str | None, env: dict[str, str]) -> Path:
         if cand.is_file() and os.access(cand, os.X_OK):
             return cand
 
-    # Build zil-cli if no prebuilt binary was found.
+    # Build release zil-cli if no prebuilt binary was found so cold compile timing is fair.
     subprocess.run(
-        ["cargo", "build", "--locked", "-p", "zil-cli", "--features", "llvm-api"],
+        ["cargo", "build", "--release", "--locked", "-p", "zil-cli", "--features", "llvm-api"],
         cwd=REPO_ROOT,
         env=env,
         check=True,
     )
     target_dir = Path(env["CARGO_TARGET_DIR"]) if env.get("CARGO_TARGET_DIR") else REPO_ROOT / "target"
-    built = target_dir / "debug" / "zil"
+    built = target_dir / "release" / "zil"
     if not built.is_file():
         raise FileNotFoundError(f"built zil binary not found at {built}")
     return built
+
+
+def read_cpu_model() -> str:
+    cpuinfo = Path("/proc/cpuinfo")
+    if cpuinfo.is_file():
+        for line in cpuinfo.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.lower().startswith("model name"):
+                _, _, val = line.partition(":")
+                if val.strip():
+                    return val.strip()
+    return platform.processor() or "unknown"
+
+
+def read_git_head() -> str:
+    try:
+        return subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True
+        ).strip()
+    except subprocess.SubprocessError:
+        return "unknown"
 
 
 def strip_comments_and_strings(text: str) -> str:
@@ -118,16 +154,21 @@ def count_source_metrics(path: Path, lang: str) -> dict[str, Any]:
         )
     else:
         primitives = {
-            "scope_blocks": len(re.findall(r"\b(?:app|w|search_loop|bench_search|upd|rem|chk|rd|ht|snap)\s*:", cleaned)),
+            "scope_blocks": len(
+                re.findall(r"\b(?:app|w|search_loop|bench_search|upd|rem|chk|rd|ht|snap)\s*:", cleaned)
+            ),
+            "serial_blocks": len(re.findall(r"\bserial\s+@[A-Za-z_][A-Za-z0-9_]*", cleaned)),
             "go_scope": len(re.findall(r"\bgo@[A-Za-z_][A-Za-z0-9_]*", cleaned)),
             "Chan": len(re.findall(r"\bChan\b", cleaned)),
             "select": len(re.findall(r"\bselect\s*\{", cleaned)),
             "Atomic": len(re.findall(r"\bAtomic(?:I32|I64|U64|Bool)\b", cleaned)),
+            "atomic_ops": len(re.findall(r"\batomic_[A-Za-z0-9_]+\b", cleaned)),
             "dyn_scope": len(re.findall(r"\bdyn\s+(?:Widget|Fn\^)", cleaned)),
             "Cell": len(re.findall(r"\bCell\b", cleaned)),
         }
         sync_total = (
-            primitives["go_scope"]
+            primitives["serial_blocks"]
+            + primitives["go_scope"]
             + primitives["Chan"]
             + primitives["select"]
             + primitives["Atomic"]
@@ -189,6 +230,262 @@ def parse_kv(output: str) -> dict[str, Any]:
     return parsed
 
 
+def validate_samples(
+    impl_name: str,
+    samples: list[dict[str, Any]],
+    expected_checksum: int,
+    expected_rounds: int,
+    expected_ops: int,
+    expected_runs: int | None = None,
+    expected_rows_created: int | None = None,
+) -> None:
+    """Validates EVERY sample of an implementation against strict invariants."""
+    if not samples:
+        raise ValueError(f"{impl_name}: samples list must be non-empty")
+    if expected_runs is not None and len(samples) != expected_runs:
+        raise ValueError(
+            f"{impl_name}: expected {expected_runs} samples, got {len(samples)}"
+        )
+
+    for idx, sample in enumerate(samples):
+        tag = f"{impl_name}[sample {idx}]"
+        if "status" in sample and sample["status"] != "ok":
+            raise ValueError(f"{tag}: status must be 'ok', got {sample['status']!r}")
+
+        if "checksum" not in sample or sample["checksum"] != expected_checksum:
+            raise ValueError(
+                f"{tag}: checksum mismatch (got {sample.get('checksum')!r}, expected {expected_checksum!r})"
+            )
+
+        rows_created = sample.get("rows_created")
+        rows_destroyed = sample.get("rows_destroyed")
+        if not isinstance(rows_created, int) or not isinstance(rows_destroyed, int):
+            raise ValueError(f"{tag}: missing integer rows_created/rows_destroyed")
+        if rows_created <= 0:
+            raise ValueError(f"{tag}: rows_created must be > 0, got {rows_created}")
+        if rows_created != rows_destroyed:
+            raise ValueError(
+                f"{tag}: leaked rows (rows_created={rows_created}, rows_destroyed={rows_destroyed})"
+            )
+        if expected_rows_created is not None and rows_created != expected_rows_created:
+            raise ValueError(
+                f"{tag}: rows_created mismatch (got {rows_created}, expected {expected_rows_created})"
+            )
+
+        tasks_started = sample.get("tasks_started")
+        tasks_finished = sample.get("tasks_finished")
+        if not isinstance(tasks_started, int) or not isinstance(tasks_finished, int):
+            raise ValueError(f"{tag}: missing integer tasks_started/tasks_finished")
+        if tasks_started != tasks_finished or tasks_started != expected_rounds:
+            raise ValueError(
+                f"{tag}: task lifecycle mismatch (started={tasks_started}, finished={tasks_finished}, expected={expected_rounds})"
+            )
+
+        ops = sample.get("ops")
+        if ops != expected_ops:
+            raise ValueError(f"{tag}: ops mismatch (got {ops!r}, expected {expected_ops!r})")
+
+        p50_us = sample.get("input_to_paint_p50_us")
+        p95_us = sample.get("input_to_paint_p95_us")
+        if not isinstance(p50_us, (int, float)) or not isinstance(p95_us, (int, float)):
+            raise ValueError(f"{tag}: missing numeric input_to_paint_p50_us/p95_us")
+        if p50_us < 0:
+            raise ValueError(f"{tag}: input_to_paint_p50_us must be >= 0, got {p50_us}")
+        if p95_us < p50_us:
+            raise ValueError(
+                f"{tag}: input_to_paint_p95_us ({p95_us}) < input_to_paint_p50_us ({p50_us})"
+            )
+
+        if "input_to_paint_p50_ns" in sample or "input_to_paint_p95_ns" in sample:
+            p50_ns = sample.get("input_to_paint_p50_ns")
+            p95_ns = sample.get("input_to_paint_p95_ns")
+            if not isinstance(p50_ns, int) or not isinstance(p95_ns, int):
+                raise ValueError(f"{tag}: input_to_paint_*_ns must be integers")
+            if p50_ns < 0 or p95_ns < p50_ns:
+                raise ValueError(
+                    f"{tag}: invalid nanosecond percentiles (p50={p50_ns}, p95={p95_ns})"
+                )
+
+
+def validate_cross_parity(
+    impl_samples: dict[str, list[dict[str, Any]]],
+    expected_rounds: int,
+    expected_runs: int,
+    expected_ops: int | None = None,
+) -> tuple[int, int, int]:
+    """Validates every sample of every implementation and asserts exact cross-impl parity."""
+    if len(impl_samples) < 2:
+        raise ValueError("validate_cross_parity requires at least 2 implementations")
+
+    first_name = next(iter(impl_samples))
+    first_list = impl_samples[first_name]
+    if not first_list:
+        raise ValueError(f"{first_name}: samples list must be non-empty")
+
+    ref_sample = first_list[0]
+    if "checksum" not in ref_sample or "rows_created" not in ref_sample or "ops" not in ref_sample:
+        raise ValueError(f"{first_name}[sample 0]: missing reference checksum/rows_created/ops")
+
+    ref_checksum = int(ref_sample["checksum"])
+    ref_rows_created = int(ref_sample["rows_created"])
+    ref_ops = int(expected_ops) if expected_ops is not None else int(ref_sample["ops"])
+
+    for impl_name, samples in impl_samples.items():
+        validate_samples(
+            impl_name=impl_name,
+            samples=samples,
+            expected_checksum=ref_checksum,
+            expected_rounds=expected_rounds,
+            expected_ops=ref_ops,
+            expected_runs=expected_runs,
+            expected_rows_created=ref_rows_created,
+        )
+
+    return ref_checksum, ref_ops, ref_rows_created
+
+
+def run_self_tests() -> int:
+    """Runs deterministic unit tests for per-sample and cross-implementation validation."""
+    def make_sample(
+        checksum: int = 293973952,
+        rows_created: int = 6016,
+        rows_destroyed: int = 6016,
+        tasks_started: int = 50,
+        tasks_finished: int = 50,
+        ops: int = 1000,
+        p50_ns: int = 1450,
+        p95_ns: int = 1850,
+    ) -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "rounds": 50,
+            "checksum": checksum,
+            "rows_created": rows_created,
+            "rows_destroyed": rows_destroyed,
+            "tasks_started": tasks_started,
+            "tasks_finished": tasks_finished,
+            "ops": ops,
+            "scroll_ops": ops,
+            "input_to_paint_p50_ns": p50_ns,
+            "input_to_paint_p95_ns": p95_ns,
+            "input_to_paint_p50_us": round(p50_ns / 1000.0, 3),
+            "input_to_paint_p95_us": round(p95_ns / 1000.0, 3),
+        }
+
+    def expect_fail(case_name: str, fn: Any) -> None:
+        try:
+            fn()
+        except (AssertionError, ValueError) as exc:
+            print(f"PASS [rejected as expected] {case_name}: {exc}")
+            return
+        raise AssertionError(f"FAIL [should have failed] {case_name}")
+
+    # 1. Poisoned checksum on samples 1..4 (only sample 0 matches) -> MUST fail!
+    poisoned_checksum = {
+        "zil_legacy": [make_sample(checksum=293973952) for _ in range(5)],
+        "zil_serial": [make_sample(checksum=293973952) for _ in range(5)],
+        "rust": [make_sample(checksum=c) for c in [293973952, 0, 0, 0, 0]],
+    }
+    expect_fail(
+        "poisoned checksum [293973952, 0, 0, 0, 0] in Rust",
+        lambda: validate_cross_parity(poisoned_checksum, expected_rounds=50, expected_runs=5, expected_ops=1000),
+    )
+
+    # 2. Mismatched rows_created != rows_destroyed on sample 3 -> MUST fail!
+    leaked_rows = [make_sample() for _ in range(5)]
+    leaked_rows[3]["rows_destroyed"] = 6015
+    expect_fail(
+        "mismatched rows_created != rows_destroyed on sample 3",
+        lambda: validate_samples(
+            "zil_serial",
+            leaked_rows,
+            expected_checksum=293973952,
+            expected_rounds=50,
+            expected_ops=1000,
+            expected_runs=5,
+            expected_rows_created=6016,
+        ),
+    )
+
+    # 3. Mismatched ops on sample 4 -> MUST fail!
+    bad_ops = [make_sample() for _ in range(5)]
+    bad_ops[4]["ops"] = 999
+    expect_fail(
+        "mismatched ops on sample 4",
+        lambda: validate_samples(
+            "zil_legacy",
+            bad_ops,
+            expected_checksum=293973952,
+            expected_rounds=50,
+            expected_ops=1000,
+            expected_runs=5,
+            expected_rows_created=6016,
+        ),
+    )
+
+    # 4. Inverted latency percentiles (p95 < p50) on sample 2 -> MUST fail!
+    bad_latency = [make_sample() for _ in range(5)]
+    bad_latency[2]["input_to_paint_p50_us"] = 2.5
+    bad_latency[2]["input_to_paint_p95_us"] = 1.9
+    expect_fail(
+        "inverted p95 < p50 on sample 2",
+        lambda: validate_samples(
+            "rust",
+            bad_latency,
+            expected_checksum=293973952,
+            expected_rounds=50,
+            expected_ops=1000,
+            expected_runs=5,
+            expected_rows_created=6016,
+        ),
+    )
+
+    # 5. Mismatched task count on sample 1 -> MUST fail!
+    bad_tasks = [make_sample() for _ in range(5)]
+    bad_tasks[1]["tasks_finished"] = 49
+    expect_fail(
+        "mismatched tasks_started != tasks_finished on sample 1",
+        lambda: validate_samples(
+            "zil_serial",
+            bad_tasks,
+            expected_checksum=293973952,
+            expected_rounds=50,
+            expected_ops=1000,
+            expected_runs=5,
+            expected_rows_created=6016,
+        ),
+    )
+
+    # 6. Wrong sample count -> MUST fail!
+    short_samples = [make_sample() for _ in range(4)]
+    expect_fail(
+        "wrong sample count (4 != 5)",
+        lambda: validate_samples(
+            "zil_legacy",
+            short_samples,
+            expected_checksum=293973952,
+            expected_rounds=50,
+            expected_ops=1000,
+            expected_runs=5,
+            expected_rows_created=6016,
+        ),
+    )
+
+    # 7. Clean 5/5 matching samples across all 3 implementations -> MUST pass!
+    clean_three_way = {
+        "zil_legacy": [make_sample(p50_ns=1540, p95_ns=1950) for _ in range(5)],
+        "zil_serial": [make_sample(p50_ns=1450, p95_ns=1800) for _ in range(5)],
+        "rust": [make_sample(p50_ns=1040, p95_ns=1330) for _ in range(5)],
+    }
+    chk, ops, rows = validate_cross_parity(
+        clean_three_way, expected_rounds=50, expected_runs=5, expected_ops=1000
+    )
+    assert chk == 293973952 and ops == 1000 and rows == 6016
+    print("PASS [accepted as expected] clean 5/5 matching samples across all 3 implementations")
+    print("ALL SELF-TESTS PASSED")
+    return 0
+
+
 def compile_binary(cmd: list[str], out_bin: Path, env: dict[str, str]) -> dict[str, Any]:
     code, stdout, stderr, compile_ms, _ = run_with_rusage(cmd, env, REPO_ROOT)
     if code != 0:
@@ -222,8 +519,8 @@ def run_smoke(binary: Path, label: str, env: dict[str, str]) -> dict[str, Any]:
     kv = parse_kv(stdout)
     if kv.get("status") != "ok":
         raise RuntimeError(f"{label} --smoke missing status=ok: {stdout}")
-    if kv.get("rows_created") != kv.get("rows_destroyed"):
-        raise RuntimeError(f"{label} --smoke leaked rows: {kv}")
+    if kv.get("rows_created") != kv.get("rows_destroyed") or int(kv.get("rows_created", 0)) <= 0:
+        raise RuntimeError(f"{label} --smoke leaked or zero rows: {kv}")
     if kv.get("tasks_started") != 5 or kv.get("tasks_finished") != 5:
         raise RuntimeError(f"{label} --smoke task count mismatch: {kv}")
     if int(kv.get("tasks_cancelled", 0)) < 2:
@@ -248,12 +545,12 @@ def run_bench_series(
                 f"{label} --bench {rounds} run {idx + 1} failed (exit {code})\nstdout:\n{stdout}\nstderr:\n{stderr}"
             )
         kv = parse_kv(stdout)
-        if kv.get("status") != "ok":
-            raise RuntimeError(f"{label} --bench missing status=ok: {stdout}")
-        if kv.get("rows_created") != kv.get("rows_destroyed"):
-            raise RuntimeError(f"{label} --bench leaked rows: {kv}")
-        if kv.get("tasks_started") != rounds or kv.get("tasks_finished") != rounds:
-            raise RuntimeError(f"{label} --bench task count mismatch: {kv}")
+        if "ops" not in kv and "scroll_ops" in kv:
+            kv["ops"] = kv["scroll_ops"]
+        if "input_to_paint_p50_ns" not in kv or "input_to_paint_p95_ns" not in kv:
+            raise RuntimeError(f"{label} --bench missing input_to_paint_p50_ns/p95_ns: {stdout}")
+        kv["input_to_paint_p50_us"] = round(kv["input_to_paint_p50_ns"] / 1000.0, 3)
+        kv["input_to_paint_p95_us"] = round(kv["input_to_paint_p95_ns"] / 1000.0, 3)
         kv["wall_us"] = int(round(wall_ms * 1000.0))
         kv["wait4_rss_kb"] = ru_maxrss_kb
         samples.append(kv)
@@ -264,6 +561,7 @@ def run_bench_series(
     return {
         "runs": runs,
         "rounds": rounds,
+        "ops": samples[0]["ops"],
         "scroll_ops": samples[0]["scroll_ops"],
         "rows_created": samples[0]["rows_created"],
         "rows_destroyed": samples[0]["rows_destroyed"],
@@ -274,6 +572,10 @@ def run_bench_series(
         "median_elapsed_us": int(round(med("elapsed_us"))),
         "median_wall_us": int(round(med("wall_us"))),
         "median_scroll_sync_ns_per_op": int(round(med("scroll_sync_ns_per_op"))),
+        "median_input_to_paint_p50_ns": int(round(med("input_to_paint_p50_ns"))),
+        "median_input_to_paint_p95_ns": int(round(med("input_to_paint_p95_ns"))),
+        "median_input_to_paint_p50_us": round(med("input_to_paint_p50_us"), 3),
+        "median_input_to_paint_p95_us": round(med("input_to_paint_p95_us"), 3),
         "median_search_10k_us": int(round(med("search_10k_us"))),
         "median_wait4_rss_kb": int(round(med("wait4_rss_kb"))),
         "median_vmhwm_kb": int(round(med("peak_rss_kb"))),
@@ -281,39 +583,50 @@ def run_bench_series(
     }
 
 
-def fmt_ratio(zil_val: float, rust_val: float) -> str:
-    if rust_val == 0:
+def fmt_ratio(num: float, den: float) -> str:
+    if den == 0:
         return "n/a"
-    return f"{zil_val / rust_val:.2f}x"
+    return f"{num / den:.2f}x"
 
 
 def format_markdown(summary: dict[str, Any]) -> str:
-    z = summary["zil"]
+    env_info = summary["environment"]
+    zl = summary["zil_legacy"]
+    zs = summary["zil_serial"]
     r = summary["rust"]
-    zb = z["bench"]
-    rb = r["bench"]
-    zs = z["source"]
-    rs = r["source"]
-    zc = z["compile"]
-    rc = r["compile"]
+
+    zlb, zsb, rb = zl["bench"], zs["bench"], r["bench"]
+    zlc, zsc, rc = zl["compile"], zs["compile"], r["compile"]
+    zls, zss, rs = zl["source"], zs["source"], r["source"]
 
     lines = [
-        f"## ZIL (`--opt O2`) vs Rust (`rustc -O`) — ZUI Virtual List + Async Search Parity ({zb['rounds']} rounds, median of {zb['runs']} runs)",
+        f"## 3-Way ZUI Virtual List + Async Search Parity ({env_info['rounds']} rounds, median of {env_info['runs']} runs)",
         "",
-        "| Metric | ZIL (`--opt O2`) | Rust (`rustc -O`) | ZIL / Rust |",
-        "| --- | ---: | ---: | ---: |",
-        f"| Smoke scenario (`--smoke`) | PASS (`{z['smoke']['rows_created']}/{z['smoke']['rows_destroyed']}` rows, `{z['smoke']['tasks_cancelled']}` cancelled) | PASS (`{r['smoke']['rows_created']}/{r['smoke']['rows_destroyed']}` rows, `{r['smoke']['tasks_cancelled']}` cancelled) | 100% parity |",
-        f"| Bench checksum (`--bench {zb['rounds']}`) | `{zb['checksum']}` | `{rb['checksum']}` | exact match |",
-        f"| Cold compile time (ms) | {zc['compile_ms']:.1f} ms | {rc['compile_ms']:.1f} ms | {fmt_ratio(zc['compile_ms'], rc['compile_ms'])} |",
-        f"| Binary size (unstripped) | {zc['unstripped_bytes']:,} B ({zc['unstripped_bytes']/1024:.1f} KiB) | {rc['unstripped_bytes']:,} B ({rc['unstripped_bytes']/1024:.1f} KiB) | {fmt_ratio(zc['unstripped_bytes'], rc['unstripped_bytes'])} |",
-        f"| Binary size (stripped) | {zc['stripped_bytes']:,} B ({zc['stripped_bytes']/1024:.1f} KiB) | {rc['stripped_bytes']:,} B ({rc['stripped_bytes']/1024:.1f} KiB) | {fmt_ratio(zc['stripped_bytes'], rc['stripped_bytes'])} |",
-        f"| Bench total elapsed (internal) | {zb['median_elapsed_us']:,} us ({zb['median_elapsed_us']/1000:.2f} ms) | {rb['median_elapsed_us']:,} us ({rb['median_elapsed_us']/1000:.2f} ms) | {fmt_ratio(zb['median_elapsed_us'], rb['median_elapsed_us'])} |",
-        f"| Bench wall-clock (process) | {zb['median_wall_us']:,} us ({zb['median_wall_us']/1000:.2f} ms) | {rb['median_wall_us']:,} us ({rb['median_wall_us']/1000:.2f} ms) | {fmt_ratio(zb['median_wall_us'], rb['median_wall_us'])} |",
-        f"| Scroll / resize / hit-test sync | {zb['median_scroll_sync_ns_per_op']:,} ns/op | {rb['median_scroll_sync_ns_per_op']:,} ns/op | {fmt_ratio(zb['median_scroll_sync_ns_per_op'], rb['median_scroll_sync_ns_per_op'])} |",
-        f"| 10k chunked async search | {zb['median_search_10k_us']:,} us/search | {rb['median_search_10k_us']:,} us/search | {fmt_ratio(zb['median_search_10k_us'], rb['median_search_10k_us'])} |",
-        f"| Peak RSS (`/proc/self/status` VmHWM) | {zb['median_vmhwm_kb']:,} KiB | {rb['median_vmhwm_kb']:,} KiB | {fmt_ratio(zb['median_vmhwm_kb'], rb['median_vmhwm_kb'])} |",
-        f"| Source LOC (code / total) | {zs['code_loc']} / {zs['total_lines']} | {rs['code_loc']} / {rs['total_lines']} | {fmt_ratio(zs['code_loc'], rs['code_loc'])} |",
-        f"| Concurrency/sync primitive mentions | {zs['sync_primitive_mentions']} (`go@`={zs['primitives']['go_scope']}, `Chan`={zs['primitives']['Chan']}, `select`={zs['primitives']['select']}, `Atomic`={zs['primitives']['Atomic']}) | {rs['sync_primitive_mentions']} (`Arc`={rs['primitives']['Arc']}, `mpsc`={rs['primitives']['mpsc']}, `Atomic`={rs['primitives']['Atomic']}, `spawn`={rs['primitives']['thread_spawn']}, `JoinHandle`={rs['primitives']['JoinHandle']}) | {fmt_ratio(zs['sync_primitive_mentions'], rs['sync_primitive_mentions'])} |",
+        "### Runtime & Build Metrics",
+        "",
+        "| Metric | Legacy ZIL (`Chan + Atomic`, `-O2`) | Serial ZIL (`serial @w {}`, `-O2`) | Rust (`rustc -O`, pure `std`) | Serial ZIL / Rust |",
+        "| --- | ---: | ---: | ---: | ---: |",
+        f"| Smoke scenario (`--smoke`) | PASS (`{zl['smoke']['rows_created']}/{zl['smoke']['rows_destroyed']}` rows, `{zl['smoke']['tasks_cancelled']}` cancelled) | PASS (`{zs['smoke']['rows_created']}/{zs['smoke']['rows_destroyed']}` rows, `{zs['smoke']['tasks_cancelled']}` cancelled) | PASS (`{r['smoke']['rows_created']}/{r['smoke']['rows_destroyed']}` rows, `{r['smoke']['tasks_cancelled']}` cancelled) | 100% parity |",
+        f"| Bench checksum (`--bench {env_info['rounds']}`, all {env_info['runs']}/{env_info['runs']} runs) | `{zlb['checksum']}` | `{zsb['checksum']}` | `{rb['checksum']}` | exact 3-way match |",
+        f"| Bench row lifecycle (all {env_info['runs']}/{env_info['runs']} runs) | `{zlb['rows_created']}/{zlb['rows_destroyed']}` | `{zsb['rows_created']}/{zsb['rows_destroyed']}` | `{rb['rows_created']}/{rb['rows_destroyed']}` | exact 3-way match |",
+        f"| Cold compile time (`{env_info['zil_build_profile']}` `zil` vs `rustc`) | {zlc['compile_ms']:,.1f} ms | {zsc['compile_ms']:,.1f} ms | {rc['compile_ms']:,.1f} ms | {fmt_ratio(zsc['compile_ms'], rc['compile_ms'])} |",
+        f"| Binary size (unstripped) | {zlc['unstripped_bytes']:,} B ({zlc['unstripped_bytes']/1024:,.1f} KiB) | {zsc['unstripped_bytes']:,} B ({zsc['unstripped_bytes']/1024:,.1f} KiB) | {rc['unstripped_bytes']:,} B ({rc['unstripped_bytes']/1024:,.1f} KiB) | {fmt_ratio(zsc['unstripped_bytes'], rc['unstripped_bytes'])} |",
+        f"| Binary size (stripped) | {zlc['stripped_bytes']:,} B ({zlc['stripped_bytes']/1024:,.1f} KiB) | {zsc['stripped_bytes']:,} B ({zsc['stripped_bytes']/1024:,.1f} KiB) | {rc['stripped_bytes']:,} B ({rc['stripped_bytes']/1024:,.1f} KiB) | {fmt_ratio(zsc['stripped_bytes'], rc['stripped_bytes'])} |",
+        f"| Bench total elapsed (internal) | {zlb['median_elapsed_us']:,} us ({zlb['median_elapsed_us']/1000:.2f} ms) | {zsb['median_elapsed_us']:,} us ({zsb['median_elapsed_us']/1000:.2f} ms) | {rb['median_elapsed_us']:,} us ({rb['median_elapsed_us']/1000:.2f} ms) | {fmt_ratio(zsb['median_elapsed_us'], rb['median_elapsed_us'])} |",
+        f"| Bench wall-clock (process) | {zlb['median_wall_us']:,} us ({zlb['median_wall_us']/1000:.2f} ms) | {zsb['median_wall_us']:,} us ({zsb['median_wall_us']/1000:.2f} ms) | {rb['median_wall_us']:,} us ({rb['median_wall_us']/1000:.2f} ms) | {fmt_ratio(zsb['median_wall_us'], rb['median_wall_us'])} |",
+        f"| Scroll / resize / hit-test sync (mean) | {zlb['median_scroll_sync_ns_per_op']:,} ns/op | {zsb['median_scroll_sync_ns_per_op']:,} ns/op | {rb['median_scroll_sync_ns_per_op']:,} ns/op | {fmt_ratio(zsb['median_scroll_sync_ns_per_op'], rb['median_scroll_sync_ns_per_op'])} |",
+        f"| Input-to-paint latency P50 | {zlb['median_input_to_paint_p50_ns']:,} ns ({zlb['median_input_to_paint_p50_us']:.3f} us) | {zsb['median_input_to_paint_p50_ns']:,} ns ({zsb['median_input_to_paint_p50_us']:.3f} us) | {rb['median_input_to_paint_p50_ns']:,} ns ({rb['median_input_to_paint_p50_us']:.3f} us) | {fmt_ratio(zsb['median_input_to_paint_p50_ns'], rb['median_input_to_paint_p50_ns'])} |",
+        f"| Input-to-paint latency P95 | {zlb['median_input_to_paint_p95_ns']:,} ns ({zlb['median_input_to_paint_p95_us']:.3f} us) | {zsb['median_input_to_paint_p95_ns']:,} ns ({zsb['median_input_to_paint_p95_us']:.3f} us) | {rb['median_input_to_paint_p95_ns']:,} ns ({rb['median_input_to_paint_p95_us']:.3f} us) | {fmt_ratio(zsb['median_input_to_paint_p95_ns'], rb['median_input_to_paint_p95_ns'])} |",
+        f"| 10k chunked async search | {zlb['median_search_10k_us']:,} us/search | {zsb['median_search_10k_us']:,} us/search | {rb['median_search_10k_us']:,} us/search | {fmt_ratio(zsb['median_search_10k_us'], rb['median_search_10k_us'])} |",
+        f"| Peak RSS (`/proc/self/status` VmHWM) | {zlb['median_vmhwm_kb']:,} KiB | {zsb['median_vmhwm_kb']:,} KiB | {rb['median_vmhwm_kb']:,} KiB | {fmt_ratio(zsb['median_vmhwm_kb'], rb['median_vmhwm_kb'])} |",
+        "",
+        "### Source Code Complexity Metrics (NOT runtime overhead)",
+        "",
+        "| Static Metric | Legacy ZIL (`Chan + Atomic`) | Serial ZIL (`serial @w {}`) | Rust (pure `std`) | Serial ZIL / Rust |",
+        "| --- | ---: | ---: | ---: | ---: |",
+        f"| Source LOC (code / total) | {zls['code_loc']:,} / {zls['total_lines']:,} | {zss['code_loc']:,} / {zss['total_lines']:,} | {rs['code_loc']:,} / {rs['total_lines']:,} | {fmt_ratio(zss['code_loc'], rs['code_loc'])} |",
+        f"| Concurrency/sync primitive mentions | {zls['sync_primitive_mentions']} (`go@`={zls['primitives']['go_scope']}, `Chan`={zls['primitives']['Chan']}, `select`={zls['primitives']['select']}, `Atomic`={zls['primitives']['Atomic']}) | {zss['sync_primitive_mentions']} (`serial @w`={zss['primitives']['serial_blocks']}, `go@`={zss['primitives']['go_scope']}, `Chan`=0, `select`=0, `Atomic`=0) | {rs['sync_primitive_mentions']} (`Arc`={rs['primitives']['Arc']}, `mpsc`={rs['primitives']['mpsc']}, `Atomic`={rs['primitives']['Atomic']}, `spawn`={rs['primitives']['thread_spawn']}, `JoinHandle`={rs['primitives']['JoinHandle']}) | {fmt_ratio(zss['sync_primitive_mentions'], rs['sync_primitive_mentions'])} |",
+        f"| Interior mutability (`Cell`) mentions | {zls['primitives']['Cell']} | {zss['primitives']['Cell']} | {rs['primitives']['Cell']} | {fmt_ratio(zss['primitives']['Cell'], rs['primitives']['Cell'])} |",
     ]
     return "\n".join(lines)
 
@@ -324,22 +637,49 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--rounds", type=int, default=50, help="Benchmark rounds per run (default: 50)")
     parser.add_argument("--runs", type=int, default=5, help="Number of timed runs for median (default: 5)")
     parser.add_argument("--json-only", action="store_true", help="Print only JSON summary to stdout")
+    parser.add_argument("--json-out", help="Write full JSON summary (including all samples) to PATH")
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run built-in validation self-tests (poisoned checksum, leaked rows, bad ops, clean parity)",
+    )
     args = parser.parse_args(argv)
+
+    if args.self_test:
+        return run_self_tests()
 
     env = build_env()
     zil_bin = resolve_zil_bin(args.zil_bin, env)
+    zil_profile = detect_zil_build_profile(zil_bin)
 
     rustc_ver = subprocess.check_output(["rustc", "--version"], env=env, text=True).strip()
     zil_ver = subprocess.check_output([str(zil_bin), "version"], env=env, text=True).strip()
 
+    zil_legacy_src = count_source_metrics(ZIL_LEGACY_SOURCE, "zil")
+    zil_serial_src = count_source_metrics(ZIL_SERIAL_SOURCE, "zil")
+    rust_src = count_source_metrics(RUST_SOURCE, "rust")
+
+    # Enforce serial ZIL architectural contract: zero Chan, select, Atomic*, atomic_*, Cell.
+    sp = zil_serial_src["primitives"]
+    if sp["Chan"] != 0 or sp["select"] != 0 or sp["Atomic"] != 0 or sp["atomic_ops"] != 0 or sp["Cell"] != 0:
+        raise RuntimeError(f"zil_zui_vlist_serial_bench.zil violates zero-atomic/chan/cell contract: {sp}")
+    if sp["serial_blocks"] < 2:
+        raise RuntimeError(f"zil_zui_vlist_serial_bench.zil expected >= 2 serial @w blocks, got {sp}")
+
     with tempfile.TemporaryDirectory(prefix="zui_vlist_bench_") as tmpdir:
         tmp = Path(tmpdir)
-        zil_exe = tmp / "zil_zui_vlist_bench"
+        zil_legacy_exe = tmp / "zil_zui_vlist_bench"
+        zil_serial_exe = tmp / "zil_zui_vlist_serial_bench"
         rust_exe = tmp / "rust_zui_vlist"
 
-        zil_compile = compile_binary(
-            [str(zil_bin), "build", "--opt", "O2", str(ZIL_SOURCE), "-o", str(zil_exe)],
-            zil_exe,
+        zil_legacy_compile = compile_binary(
+            [str(zil_bin), "build", "--opt", "O2", str(ZIL_LEGACY_SOURCE), "-o", str(zil_legacy_exe)],
+            zil_legacy_exe,
+            env,
+        )
+        zil_serial_compile = compile_binary(
+            [str(zil_bin), "build", "--opt", "O2", str(ZIL_SERIAL_SOURCE), "-o", str(zil_serial_exe)],
+            zil_serial_exe,
             env,
         )
         rust_compile = compile_binary(
@@ -348,44 +688,73 @@ def main(argv: list[str] | None = None) -> int:
             env,
         )
 
-        zil_smoke = run_smoke(zil_exe, "ZIL", env)
+        zil_legacy_smoke = run_smoke(zil_legacy_exe, "Legacy ZIL", env)
+        zil_serial_smoke = run_smoke(zil_serial_exe, "Serial ZIL", env)
         rust_smoke = run_smoke(rust_exe, "Rust", env)
-        if zil_smoke["rows_created"] != rust_smoke["rows_created"]:
+        if not (
+            zil_legacy_smoke["rows_created"]
+            == zil_serial_smoke["rows_created"]
+            == rust_smoke["rows_created"]
+        ):
             raise RuntimeError(
-                f"Smoke row creation mismatch: ZIL={zil_smoke['rows_created']} vs Rust={rust_smoke['rows_created']}"
+                "Smoke row creation mismatch: "
+                f"Legacy ZIL={zil_legacy_smoke['rows_created']}, "
+                f"Serial ZIL={zil_serial_smoke['rows_created']}, "
+                f"Rust={rust_smoke['rows_created']}"
             )
 
-        zil_bench = run_bench_series(zil_exe, "ZIL", args.rounds, args.runs, env)
+        zil_legacy_bench = run_bench_series(zil_legacy_exe, "Legacy ZIL", args.rounds, args.runs, env)
+        zil_serial_bench = run_bench_series(zil_serial_exe, "Serial ZIL", args.rounds, args.runs, env)
         rust_bench = run_bench_series(rust_exe, "Rust", args.rounds, args.runs, env)
 
-        if zil_bench["checksum"] != rust_bench["checksum"]:
-            raise RuntimeError(
-                f"Bench checksum mismatch: ZIL={zil_bench['checksum']} vs Rust={rust_bench['checksum']}"
-            )
-        if zil_bench["rows_created"] != rust_bench["rows_created"]:
-            raise RuntimeError(
-                f"Bench rows_created mismatch: ZIL={zil_bench['rows_created']} vs Rust={rust_bench['rows_created']}"
-            )
+        validate_cross_parity(
+            {
+                "zil_legacy": zil_legacy_bench["samples"],
+                "zil_serial": zil_serial_bench["samples"],
+                "rust": rust_bench["samples"],
+            },
+            expected_rounds=args.rounds,
+            expected_runs=args.runs,
+            expected_ops=args.rounds * 20,
+        )
 
     summary = {
-        "toolchain": {
+        "environment": {
+            "git_head": read_git_head(),
             "zil_version": zil_ver,
             "zil_bin": str(zil_bin),
+            "zil_build_profile": zil_profile,
             "rustc_version": rustc_ver,
+            "cpu_model": read_cpu_model(),
+            "cpu_count": os.cpu_count() or 0,
+            "os": platform.platform(),
+            "rounds": args.rounds,
+            "runs": args.runs,
         },
-        "zil": {
-            "source": count_source_metrics(ZIL_SOURCE, "zil"),
-            "compile": zil_compile,
-            "smoke": zil_smoke,
-            "bench": zil_bench,
+        "zil_legacy": {
+            "source": zil_legacy_src,
+            "compile": zil_legacy_compile,
+            "smoke": zil_legacy_smoke,
+            "bench": zil_legacy_bench,
+        },
+        "zil_serial": {
+            "source": zil_serial_src,
+            "compile": zil_serial_compile,
+            "smoke": zil_serial_smoke,
+            "bench": zil_serial_bench,
         },
         "rust": {
-            "source": count_source_metrics(RUST_SOURCE, "rust"),
+            "source": rust_src,
             "compile": rust_compile,
             "smoke": rust_smoke,
             "bench": rust_bench,
         },
     }
+
+    if args.json_out:
+        out_path = Path(args.json_out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
 
     if args.json_only:
         print(json.dumps(summary, indent=2))
