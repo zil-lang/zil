@@ -50,7 +50,7 @@ MODULE_CATEGORIES: list[tuple[str, str, list[str]]] = [
     (
         "界面与图形基础",
         "UI Foundations",
-        ["ui_input", "ui_layout", "ui_raster"],
+        ["ui_input", "ui_layout", "ui_raster", "ui_widget"],
     ),
 ]
 
@@ -81,9 +81,10 @@ MODULE_DESCRIPTIONS: dict[str, str] = {
     "env": "命令行参数与进程环境访问",
     "time": "单调时钟与墙上时间查询",
     "net": "IPv4 TCP 监听与连接（`TcpListener` / `TcpStream`）",
-    "ui_input": "UI 输入事件基础数据结构",
-    "ui_layout": "UI 布局几何计算基础",
-    "ui_raster": "UI 软件光栅化基础原语",
+    "ui_input": "UI 输入事件、命中测试与焦点管理",
+    "ui_layout": "UI 布局几何、弹性布局与滚动视口计算",
+    "ui_raster": "UI 软件光栅化、裁剪栈与绘制命令缓冲",
+    "ui_widget": "作用域分配 UI 控件协议、标准控件与 `WidgetHost<@w>` 生命周期管理",
     "windows.env": "Windows 平台命令行与环境适配",
     "windows.float": "Windows 平台浮点文本解析与格式化适配",
     "windows.fs": "Windows Win32 Unicode (`*W`) 文件系统适配",
