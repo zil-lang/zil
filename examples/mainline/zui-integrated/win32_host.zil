@@ -248,7 +248,7 @@ fn publish_win32_frame<@a, @w>(
         width: ctrl.width,
         height: ctrl.height,
         bgra_pixels: app.export_bgra_pixels(ctrl),
-        checksum: ctrl.last_checksum,
+        checksum: app.surface_checksum(ctrl),
         title_text: title,
         query: q,
         only_io: ctrl.only_io(),

@@ -1822,3 +1822,541 @@ fn main() -> i32!raster.Error {
     assert_eq!(build_and_run_dual(&dir, &entry), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn zui_retained_widget_host_zorder_cache_dirty_paint_and_utf8_text_input_dual_backend() {
+    let dir = temp_dir("retained-host-utf8");
+    let src = r#"
+import std.ui_input as input
+import std.ui_layout as layout
+import std.ui_raster as raster
+import std.ui_scene as scene
+import std.ui_widget as widget
+
+fn bytes_eq(a: [u8]^, b: [u8]^) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    var i: i64 = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn full_repaint_checksum<@w>(
+    host: widget.WidgetHost<@w>@w,
+    viewport: layout.Rect,
+    bg: raster.Color,
+) -> u64!raster.Error {
+    var surf = raster.Surface.new(viewport.width, viewport.height)!
+    surf.clear(bg)!
+    host.paint(viewport)
+    return raster.rasterize_paint_list(surf~, host.paint_list^)
+}
+
+fn main() -> i32!raster.Error {
+    let theme = scene.Theme.dark()
+    let bg = theme.bg
+    let viewport = layout.Rect.new(0, 0, 360, 220)
+    var retained = raster.Surface.new(360, 220)!
+    retained.clear(bg)!
+
+    w: {
+        let btn = widget.ButtonWidget::<@w>.new(1, "Apply")@w
+        let chk = widget.CheckboxWidget::<@w>.new(2, "Dark", false)@w
+        let txt = widget.TextInputWidget::<@w>.new(3, "", 64)@w
+        let list = widget.ListViewWidget::<@w>.new(4, 200, 24)@w
+
+        let host = widget.WidgetHost::<@w>.new()@w
+        if !host.mount_widget(btn) || !host.mount_widget(chk) || !host.mount_widget(txt) || !host.mount_widget(list) {
+            return 1
+        }
+        let _ = host.set_widget_bounds(1, layout.Rect.new(10, 10, 90, 32))
+        let _ = host.set_widget_bounds(2, layout.Rect.new(110, 10, 100, 32))
+        let _ = host.set_widget_bounds(3, layout.Rect.new(220, 10, 130, 32))
+        let _ = host.set_widget_bounds(4, layout.Rect.new(10, 52, 340, 158))
+
+        // 1. ZOrderCache: paint 10 consecutive frames without Z-order changes -> exactly 1 sort!
+        var frame: i64 = 0
+        while frame < 10 {
+            host.paint(viewport)
+            frame += 1
+        }
+        if host.paint_sort_runs() != 1 {
+            return 2
+        }
+
+        // Changing Z-order via set_widget_z_index triggers exactly 1 additional sort (== 2).
+        if !host.set_widget_z_index(1, 50) {
+            return 3
+        }
+        host.paint(viewport)
+        host.paint(viewport)
+        if host.paint_sort_runs() != 2 {
+            return 4
+        }
+
+        // Direct external hit_regions z_order mutation is detected and triggers 1 additional sort (== 3).
+        var ext_reg = host.hit_regions.at(1).*
+        ext_reg.z_order = 80
+        host.hit_regions.at_mut(1).* = ext_reg
+        host.paint(viewport)
+        if host.paint_sort_runs() != 3 {
+            return 5
+        }
+        // Reset back to distinct non-overlapping layout for dirty-rect equivalence test.
+        let _ = host.set_widget_z_index(1, 0)
+        let _ = host.set_widget_z_index(2, 1)
+
+        // 2. Full initial paint on retained surface, then localized dirty updates via paint_dirty.
+        host.paint(viewport)
+        var init_sum: u64 = 0u64
+        let r_init = host.rasterize(retained~)
+        r_init match {
+            .ok(s) => { init_sum = s }
+            .err(_) => { return 6 }
+        }
+        let full_cmds = host.paint_list.len()
+        if init_sum == 0u64 || host.has_dirty() {
+            return 6
+        }
+        // Calling paint_dirty when clean must be a no-op returning 0.
+        let clean_cmds = host.paint_dirty(retained~, bg)
+        if clean_cmds != 0 {
+            return 7
+        }
+
+        // Hover over ButtonWidget (10,10,90,32) -> ONLY button region dirty, strictly fewer draw cmds!
+        let _ = host.dispatch_event(input.InputEvent.PointerMove(40, 24))
+        if !host.has_dirty() {
+            return 8
+        }
+        let hover_cmds = host.paint_dirty(retained~, bg)
+        if hover_cmds <= 0 || hover_cmds >= full_cmds || host.has_dirty() {
+            return 9
+        }
+        let ref_hover = full_repaint_checksum(host, viewport, bg)!
+        if retained.checksum() != ref_hover {
+            return 10
+        }
+
+        // Click CheckboxWidget (110,10,100,32) -> toggles checkbox + updates focus -> dirty matches full pixel-for-pixel!
+        let _ = host.dispatch_event(input.InputEvent.PointerDown(130, 24, 0))
+        let _ = host.dispatch_event(input.InputEvent.PointerUp(130, 24, 0))
+        let chk_cmds = host.paint_dirty(retained~, bg)
+        if chk_cmds <= 0 || chk_cmds >= full_cmds {
+            return 11
+        }
+        let ref_chk = full_repaint_checksum(host, viewport, bg)!
+        if retained.checksum() != ref_chk {
+            return 12
+        }
+
+        // Move ButtonWidget bounds -> old bounds erased + new bounds painted -> matches full pixel-for-pixel!
+        let _ = host.set_widget_bounds(1, layout.Rect.new(16, 14, 80, 28))
+        let move_cmds = host.paint_dirty(retained~, bg)
+        if move_cmds <= 0 {
+            return 13
+        }
+        let ref_move = full_repaint_checksum(host, viewport, bg)!
+        if retained.checksum() != ref_move {
+            return 14
+        }
+
+        // 3. TextInputWidget multi-byte UTF-8 editing, selection, and boundary safety
+        let ins1 = txt.insert_text("ab世c界")
+        if !ins1 {
+            return 15
+        }
+        if txt.len_chars() != 5 || txt.text_len() != 5 || txt.cursor_pos() != 5 || txt.cursor_byte() != 9 || !bytes_eq(txt.text_bytes(), "ab世c界") {
+            return 16
+        }
+        // move_left(false) steps over 3-byte '界' cleanly (cursor_byte 9 -> 6, scalar 5 -> 4)
+        let moved_left = txt.move_left(false)
+        if !moved_left || txt.cursor_byte() != 6 || txt.cursor_pos() != 4 {
+            return 17
+        }
+        // Backspace deletes 'c' (1 byte -> "ab世界"), second backspace deletes '世' (3 bytes -> "ab界")
+        let bs1 = txt.backspace()
+        if !bs1 || !bytes_eq(txt.text_bytes(), "ab世界") || txt.cursor_byte() != 5 {
+            return 18
+        }
+        let bs2 = txt.backspace()
+        if !bs2 || !bytes_eq(txt.text_bytes(), "ab界") || txt.cursor_byte() != 2 || txt.len_chars() != 3 {
+            return 19
+        }
+        // delete_forward deletes 3-byte '界' cleanly -> "ab"
+        let del1 = txt.delete_forward()
+        if !del1 || !bytes_eq(txt.text_bytes(), "ab") || txt.len_chars() != 2 {
+            return 20
+        }
+        // select_all + insert_text replaces cleanly
+        txt.select_all()
+        if !txt.has_selection() {
+            return 21
+        }
+        let ins2 = txt.insert_text("ZIL")
+        if !ins2 {
+            return 21
+        }
+        if txt.has_selection() || !bytes_eq(txt.text_bytes(), "ZIL") || txt.len_chars() != 3 {
+            return 22
+        }
+        // Shift+ArrowLeft selection via host event dispatch + typing replaces selected char
+        let _ = host.dispatch_event(input.InputEvent.PointerDown(240, 24, 0))
+        let _ = host.dispatch_event(input.InputEvent.KeyDown(input.KeyCode.ArrowLeft(), input.Modifiers.shift_only()))
+        if !txt.has_selection() {
+            return 23
+        }
+        let _ = host.dispatch_event(input.InputEvent.KeyDown(input.KeyCode.Char(85u8), input.Modifiers.none()))
+        if !bytes_eq(txt.text_bytes(), "ZIU") || txt.has_selection() {
+            return 24
+        }
+
+        // Paint dirty after UTF-8 text edits -> still matches full repaint pixel-for-pixel!
+        let _ = host.paint_dirty(retained~, bg)
+        let ref_txt = full_repaint_checksum(host, viewport, bg)!
+        if retained.checksum() != ref_txt {
+            return 25
+        }
+
+        host.unmount_all()
+    }
+    return 0
+}
+"#;
+    let entry = write_source(&dir, "main.zil", src);
+    assert_eq!(build_and_run_dual(&dir, &entry), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn zui_widget_host_unmount_stable_zorder_external_z_swap_and_unmount_all_dirty_dual_backend() {
+    let dir = temp_dir("unmount-zorder-dirty");
+    let src = r#"
+import std.ui_input as input
+import std.ui_layout as layout
+import std.ui_raster as raster
+import std.ui_widget as widget
+
+struct ColorBox<@w> {
+    pub id: i64;
+    pub bounds: layout.Rect;
+    pub color: raster.Color;
+    pub mounted: bool;
+    pub clicks: i64;
+}
+
+impl<@w> widget.UiWidget<@w> for ColorBox<@w> {
+    fn widget_id(self^) -> i64 with sync { return self.id }
+    fn bounds(self^) -> layout.Rect with sync { return self.bounds }
+    fn is_focusable(self^) -> bool with sync { return false }
+    fn is_mounted(self^) -> bool with sync { return self.mounted }
+    fn set_focused(self~, _focused: bool) with sync {}
+    fn mount(self~) -> bool with sync {
+        if self.mounted { return false }
+        self.mounted = true
+        return true
+    }
+    fn unmount(self~) -> bool with sync {
+        if !self.mounted { return false }
+        self.mounted = false
+        return true
+    }
+    fn measure(self^, _available: widget.Size) -> widget.Size with sync {
+        return widget.Size.new(self.bounds.width, self.bounds.height)
+    }
+    fn layout(self~, bounds: layout.Rect) with sync { self.bounds = bounds }
+    fn paint(self^, list: raster.PaintList~, _focused: bool) with sync {
+        list.fill_rect(self.bounds, self.color, false)
+    }
+    fn handle_event(self~, event: input.InputEvent, _focused: bool) -> widget.EventOutcome<@w> with sync {
+        event match {
+            input.InputEvent.PointerDown(x, y, button) => {
+                if button == 0 && self.bounds.contains(x, y) {
+                    self.clicks += 1
+                    return widget.EventOutcome.handled_only(false, false)
+                }
+                return widget.EventOutcome.ignored()
+            }
+            _ => { return widget.EventOutcome.ignored() }
+        }
+    }
+}
+
+fn full_checksum<@w>(host: widget.WidgetHost<@w>@w, vp: layout.Rect, bg: raster.Color) -> u64!raster.Error {
+    var surf = raster.Surface.new(vp.width, vp.height)!
+    surf.clear(bg)!
+    host.paint(vp)
+    return raster.rasterize_paint_list(surf~, host.paint_list^)
+}
+
+fn main() -> i32!raster.Error {
+    let vp = layout.Rect.new(0, 0, 120, 60)
+    let bg = raster.Color.rgb(18u8, 20u8, 26u8)
+    let green = raster.Color.rgb(40u8, 190u8, 80u8)
+    let blue = raster.Color.rgb(40u8, 110u8, 240u8)
+    let red = raster.Color.rgb(220u8, 50u8, 60u8)
+
+    var surf = raster.Surface.new(120, 60)!
+    surf.clear(bg)!
+    var empty_ref = raster.Surface.new(120, 60)!
+    empty_ref.clear(bg)!
+
+    w: {
+        // 1. Exact 3-widget counterexample:
+        //    A (left, default Z=0), B (right, default Z=1, blue), C (right overlapping, custom Z=0, red).
+        let box_a = ColorBox::<@w> { id: 1, bounds: layout.Rect.new(10, 10, 30, 30), color: green, mounted: false, clicks: 0 }@w
+        let box_b = ColorBox::<@w> { id: 2, bounds: layout.Rect.new(60, 10, 40, 40), color: blue, mounted: false, clicks: 0 }@w
+        let box_c = ColorBox::<@w> { id: 3, bounds: layout.Rect.new(60, 10, 40, 40), color: red, mounted: false, clicks: 0 }@w
+        let host = widget.WidgetHost::<@w>.new()@w
+
+        if !host.mount_widget(box_a) || !host.mount_widget(box_b) || !host.mount_widget(box_c) {
+            return 1
+        }
+        if !host.set_widget_z_index(3, 0) {
+            return 2
+        }
+
+        // Initial full paint: B (Z=1) is visually & hit-test on top of C (Z=0).
+        host.paint(vp)
+        let r0 = host.rasterize(surf~)
+        r0 match {
+            .ok(_) => {}
+            .err(_) => { return 3 }
+        }
+        if !surf.pixel(20, 20)!.eq(green) || !surf.pixel(75, 25)!.eq(blue) {
+            return 4
+        }
+        let _ = host.dispatch_event(input.InputEvent.PointerDown(75, 25, 0))
+        if box_b.clicks != 1 || box_c.clicks != 0 {
+            return 5
+        }
+
+        // Unmount A (left): B's default Z MUST remain 1 (NOT shift to 0!).
+        // paint_dirty erases A on the left, keeps B blue on the right, matches full repaint,
+        // and clicking right STILL hits B!
+        if !host.unmount_widget(1) {
+            return 6
+        }
+        let cmds_after_unmount = host.paint_dirty(surf~, bg)
+        if cmds_after_unmount <= 0 {
+            return 7
+        }
+        if !surf.pixel(20, 20)!.eq(bg) || !surf.pixel(75, 25)!.eq(blue) {
+            return 8
+        }
+        let ref_after_unmount = full_checksum(host, vp, bg)!
+        if surf.checksum() != ref_after_unmount {
+            return 9
+        }
+        let _ = host.dispatch_event(input.InputEvent.PointerDown(75, 25, 0))
+        if box_b.clicks != 2 || box_c.clicks != 0 {
+            return 10
+        }
+
+        // 2. External hit_regions Z-order mutation (swap C above B):
+        //    paint_dirty MUST detect the external Z change, dirty C's overlapped region,
+        //    repaint C (red) on top of B, and agree with hit_test!
+        var reg_c = host.hit_regions.at(1).*
+        if reg_c.widget_id != 3 {
+            return 11
+        }
+        reg_c.z_order = 50
+        host.hit_regions.at_mut(1).* = reg_c
+        let cmds_after_swap = host.paint_dirty(surf~, bg)
+        if cmds_after_swap <= 0 {
+            return 12
+        }
+        if !surf.pixel(75, 25)!.eq(red) {
+            return 13
+        }
+        let ref_after_swap = full_checksum(host, vp, bg)!
+        if surf.checksum() != ref_after_swap {
+            return 14
+        }
+        let _ = host.dispatch_event(input.InputEvent.PointerDown(75, 25, 0))
+        if box_b.clicks != 2 || box_c.clicks != 1 {
+            return 15
+        }
+
+        // 3. unmount_all() MUST preserve dirty regions for all previously mounted widgets
+        //    so paint_dirty erases every stale pixel back to bg!
+        host.unmount_all()
+        if !host.has_dirty() {
+            return 16
+        }
+        let cmds_after_clear = host.paint_dirty(surf~, bg)
+        if cmds_after_clear <= 0 {
+            return 17
+        }
+        if surf.checksum() != empty_ref.checksum() {
+            return 18
+        }
+        if host.has_dirty() || host.paint_dirty(surf~, bg) != 0 {
+            return 19
+        }
+    }
+    return 0
+}
+"#;
+    let entry = write_source(&dir, "main.zil", src);
+    assert_eq!(build_and_run_dual(&dir, &entry), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn zui_widget_host_direct_index_paint_order_many_widgets_dual_backend() {
+    let dir = temp_dir("direct-index-220");
+    let src = r#"
+import std.ui_input as input
+import std.ui_layout as layout
+import std.ui_raster as raster
+import std.ui_widget as widget
+
+struct TileWidget<@w> {
+    pub id: i64;
+    pub bounds: layout.Rect;
+    pub active: bool;
+    pub mounted: bool;
+}
+
+impl<@w> widget.UiWidget<@w> for TileWidget<@w> {
+    fn widget_id(self^) -> i64 with sync { return self.id }
+    fn bounds(self^) -> layout.Rect with sync { return self.bounds }
+    fn is_focusable(self^) -> bool with sync { return false }
+    fn is_mounted(self^) -> bool with sync { return self.mounted }
+    fn set_focused(self~, _focused: bool) with sync {}
+    fn mount(self~) -> bool with sync {
+        if self.mounted { return false }
+        self.mounted = true
+        return true
+    }
+    fn unmount(self~) -> bool with sync {
+        if !self.mounted { return false }
+        self.mounted = false
+        return true
+    }
+    fn measure(self^, _available: widget.Size) -> widget.Size with sync {
+        return widget.Size.new(self.bounds.width, self.bounds.height)
+    }
+    fn layout(self~, bounds: layout.Rect) with sync { self.bounds = bounds }
+    fn paint(self^, list: raster.PaintList~, _focused: bool) with sync {
+        let c = if self.active {
+            raster.Color.rgb(240u8, 190u8, 40u8)
+        } else {
+            raster.Color.rgb(u8(40 + (self.id % 160)), u8(60 + (self.id % 120)), 140u8)
+        }
+        list.fill_rect(self.bounds, c, false)
+    }
+    fn handle_event(self~, event: input.InputEvent, _focused: bool) -> widget.EventOutcome<@w> with sync {
+        event match {
+            input.InputEvent.PointerDown(x, y, button) => {
+                if button == 0 && self.bounds.contains(x, y) {
+                    self.active = !self.active
+                    return widget.EventOutcome.handled_only(true, false)
+                }
+                return widget.EventOutcome.ignored()
+            }
+            _ => { return widget.EventOutcome.ignored() }
+        }
+    }
+}
+
+fn full_checksum<@w>(host: widget.WidgetHost<@w>@w, vp: layout.Rect, bg: raster.Color) -> u64!raster.Error {
+    var surf = raster.Surface.new(vp.width, vp.height)!
+    surf.clear(bg)!
+    host.paint(vp)
+    return raster.rasterize_paint_list(surf~, host.paint_list^)
+}
+
+fn main() -> i32!raster.Error {
+    let vp = layout.Rect.new(0, 0, 240, 240)
+    let bg = raster.Color.rgb(16u8, 18u8, 22u8)
+    var surf = raster.Surface.new(240, 240)!
+    surf.clear(bg)!
+
+    w: {
+        let host = widget.WidgetHost::<@w>.new()@w
+        // Mount 220 tiled widgets (20 cols x 11 rows) with varied custom Z-orders.
+        var i: i64 = 0
+        while i < 220 {
+            let col = i % 20
+            let row = i / 20
+            let tile = TileWidget::<@w> {
+                id: i + 1,
+                bounds: layout.Rect.new(col * 12, row * 20, 10, 18),
+                active: false,
+                mounted: false,
+            }@w
+            if !host.mount_widget(tile) {
+                return 1
+            }
+            // Assign non-monotonic Z-order so sorting is genuinely exercised.
+            if !host.set_widget_z_index(i + 1, i32((220 - i) % 17)) {
+                return 2
+            }
+            i += 1
+        }
+        if host.widget_count() != 220 {
+            return 3
+        }
+
+        // Initial full paint triggers exactly 1 sort across all 220 widgets.
+        host.paint(vp)
+        let r_init = host.rasterize(surf~)
+        r_init match {
+            .ok(_) => {}
+            .err(_) => { return 4 }
+        }
+        if host.paint_sort_runs() != 1 {
+            return 5
+        }
+
+        // Click 10 individual tiles across the 220-widget grid -> each paint_dirty
+        // runs in O(N) direct-index order, performs ZERO additional sorts (paint_sort_runs == 1),
+        // executes only 2 draw cmds (dirty bg fill + 1 tile), and matches full paint pixel-for-pixel!
+        var step: i64 = 0
+        while step < 10 {
+            let target_idx = step * 21
+            let col = target_idx % 20
+            let row = target_idx / 20
+            let px = col * 12 + 4
+            let py = row * 20 + 8
+            if !host.dispatch_event(input.InputEvent.PointerDown(px, py, 0)) {
+                return 6
+            }
+            let executed = host.paint_dirty(surf~, bg)
+            if executed <= 0 || executed > 4 {
+                return 7
+            }
+            if host.paint_sort_runs() != 1 {
+                return 8
+            }
+            step += 1
+        }
+
+        let ref_sum = full_checksum(host, vp, bg)!
+        if surf.checksum() != ref_sum {
+            return 9
+        }
+        if host.paint_sort_runs() != 1 {
+            return 10
+        }
+
+        host.unmount_all()
+        if !host.lifecycle.is_balanced() || host.lifecycle.mounted != 220 {
+            return 11
+        }
+    }
+    return 0
+}
+"#;
+    let entry = write_source(&dir, "main.zil", src);
+    assert_eq!(build_and_run_dual(&dir, &entry), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}

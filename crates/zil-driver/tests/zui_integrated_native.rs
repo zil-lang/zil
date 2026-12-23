@@ -166,9 +166,31 @@ fn zui_integrated_headless_widgets_serial_search_raster_and_latency_dual_backend
         let samples = parse_metric(&stdout, "headless_600x360_raster_samples");
         let p50 = parse_metric(&stdout, "headless_600x360_raster_p50_us");
         let p95 = parse_metric(&stdout, "headless_600x360_raster_p95_us");
+        let full_p50 = parse_metric(&stdout, "full_600x360_raster_p50_us");
+        let full_p95 = parse_metric(&stdout, "full_600x360_raster_p95_us");
+        let dirty_p50 = parse_metric(&stdout, "dirty_600x360_raster_p50_us");
+        let dirty_p95 = parse_metric(&stdout, "dirty_600x360_raster_p95_us");
         assert!(
             samples > 0 && p50 >= 0 && p95 >= p50,
             "invalid Tier-2 headless 600x360 raster latency percentiles ({label}): samples={samples} p50={p50} p95={p95} stdout={stdout:?}"
+        );
+        assert!(
+            full_p50 >= 0 && full_p95 >= full_p50 && dirty_p50 >= 0 && dirty_p95 >= dirty_p50,
+            "invalid full-vs-dirty 600x360 latency percentiles ({label}): stdout={stdout:?}"
+        );
+        assert_eq!(
+            parse_metric(&stdout, "dirty_pixel_match_ok"),
+            1,
+            "expected retained dirty-rect surface to match full repaint pixel-for-pixel ({label}): {stdout:?}"
+        );
+        assert!(
+            parse_metric(&stdout, "dirty_frames") >= 10,
+            "expected >= 10 dirty-rect incremental frames ({label}): {stdout:?}"
+        );
+        assert_eq!(
+            parse_metric(&stdout, "paint_sort_runs"),
+            1,
+            "expected ZOrderCache to sort exactly once across all frames ({label}): {stdout:?}"
         );
         let mounted = parse_metric(&stdout, "mounted");
         let unmounted = parse_metric(&stdout, "unmounted");

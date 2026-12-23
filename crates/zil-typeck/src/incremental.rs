@@ -3,11 +3,16 @@
 //! ## Soundness & Invariants
 //! 1. `export_sig_fp(M)` hashes every externally visible declaration of `M`
 //!    without depending on byte offsets (`Span`s), so adding/removing lines inside
-//!    a private function or non-generic `pub fn` body does NOT perturb `export_sig_fp(M)`.
-//! 2. `global_coherence_fp` hashes all `trait`, `impl`, and `extern` declarations
-//!    across the entire program so cross-module method/trait resolution changes
-//!    always invalidate conservatively.
-//! 3. `dep_iface_fp(M)` hashes `(global_coherence_fp, transitive_imports(M) -> export_sig_fp)`.
+//!    a private function or non-generic, non-scoped, non-suspending `pub fn` body
+//!    does NOT perturb `export_sig_fp(M)`, while derived body effects (`may_suspend`,
+//!    polymorphic suspend conditions, `enters_serial`) are always included, and
+//!    scoped or borrow-pinning/borrow-returning exported functions conservatively
+//!    hash their own body plus same-module reachable callees (strictly linear `O(AST)`).
+//! 2. `CoherenceIndex` partitions all `impl` blocks across the program into fine-grained
+//!    per-trait, per-type, and blanket-member coherence buckets so adding/editing an
+//!    unrelated trait or inherent `impl` does NOT invalidate modules that do not reach
+//!    that trait, type, or member name.
+//! 3. `dep_iface_fp(M)` hashes `(module_coherence_fp(M), transitive_imports(M) -> decl_export_fp)`.
 //!    If `M` contains compile-time `#(...)` expressions or `Meta` items, `M` is
 //!    marked `has_comptime = true` and always freshly typechecked/evaluated.
 //! 4. A reused function's Body IR & `FunctionSourceMap` are remapped into the
@@ -19,6 +24,7 @@
 
 use crate::ModuleInput;
 use crate::build::Mono;
+use crate::incremental_coherence::{CoherenceIndex, is_primitive_scalar_name};
 use crate::items::FnRoleSpec;
 use crate::suspend_summary::{
     ModuleSuspendSummary, compute_module_suspend_summary, compute_program_suspend_summaries,
@@ -55,7 +61,8 @@ pub struct IncrementalBaseline<'b> {
 }
 
 /// Computes per-module export-signature and transitive dependency fingerprints
-/// in strictly linear `O(V + E)` time via iterative Tarjan SCC condensation.
+/// in strictly linear `O(V + E)` time via iterative Tarjan SCC condensation,
+/// combined with fine-grained per-trait / per-type coherence buckets.
 ///
 /// `source_texts[i]` is the raw UTF-8 text for `modules[i]` (used to slice exact
 /// span-offset-invariant bytes for exported generic/CT/const expressions).
@@ -69,21 +76,40 @@ pub fn compute_module_dep_records(
 ) -> Vec<ModuleDepRecord> {
     let n = modules.len();
     let suspend_summaries = compute_program_suspend_summaries(modules);
+    let priv_callees: Vec<ModulePrivateCallees> = modules
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let src = source_texts.get(i).copied().unwrap_or("");
+            ModulePrivateCallees::build(m.ast, src)
+        })
+        .collect();
     let mut export_fps = Vec::with_capacity(n);
+    let mut decl_export_fps = Vec::with_capacity(n);
     let mut has_comptimes = Vec::with_capacity(n);
 
     for (i, m) in modules.iter().enumerate() {
         let src = source_texts.get(i).copied().unwrap_or("");
-        export_fps.push(module_export_signature_fp_with_suspend(
+        export_fps.push(module_export_signature_fp_inner(
             &m.path,
             m.ast,
             src,
             &suspend_summaries[i],
+            &priv_callees[i],
+            true,
+        ));
+        decl_export_fps.push(module_export_signature_fp_inner(
+            &m.path,
+            m.ast,
+            src,
+            &suspend_summaries[i],
+            &priv_callees[i],
+            false,
         ));
         has_comptimes.push(module_has_comptime(m.ast));
     }
 
-    let global_coherence = global_coherence_fp(modules, source_texts, &suspend_summaries);
+    let coherence = CoherenceIndex::build(modules, source_texts, &suspend_summaries, &priv_callees);
 
     // 1. Iterative Tarjan's SCC algorithm: stack-safe on 10k+ deep chains, O(V + E).
     //    Tarjan emits SCCs in reverse topological order (sink SCCs first).
@@ -157,6 +183,8 @@ pub fn compute_module_dep_records(
 
     // 2. Bottom-up condensed DAG memoization: every outgoing child SCC has a
     //    strictly smaller SCC id and is already hashed.
+    //    Uses `decl_export_fps` (non-`impl` declarations) so unrelated `impl` blocks
+    //    inside an imported module are isolated into fine-grained coherence buckets.
     let num_sccs = sccs.len();
     let mut scc_min_path: Vec<&str> = vec![""; num_sccs];
     let mut scc_export_fp: Vec<Fingerprint> = vec![Fingerprint::ZERO; num_sccs];
@@ -186,11 +214,11 @@ pub fn compute_module_dep_records(
         child_sccs.dedup();
 
         let mut he = FingerprintBuilder::new();
-        he.update(b"zil-scc-export-v2\0");
+        he.update(b"zil-scc-export-v3\0");
         he.update(&(sccs[scc_id].len() as u64).to_le_bytes());
         for &u in &sccs[scc_id] {
             hash_str(&mut he, &modules[u].path);
-            he.update(&export_fps[u].0);
+            he.update(&decl_export_fps[u].0);
         }
         he.update(&(child_sccs.len() as u64).to_le_bytes());
         for &c in &child_sccs {
@@ -199,7 +227,7 @@ pub fn compute_module_dep_records(
         scc_export_fp[scc_id] = he.digest();
 
         let mut ht = FingerprintBuilder::new();
-        ht.update(b"zil-scc-text-v2\0");
+        ht.update(b"zil-scc-text-v3\0");
         ht.update(&(sccs[scc_id].len() as u64).to_le_bytes());
         for &u in &sccs[scc_id] {
             hash_str(&mut ht, &modules[u].path);
@@ -212,9 +240,9 @@ pub fn compute_module_dep_records(
         scc_text_fp[scc_id] = ht.digest();
     }
 
-    // 3. Per-module dep_iface_fp combines global coherence, sorted direct imports
-    //    (each carrying its entire transitive SCC export digest), and if the module
-    //    belongs to a cycle (SCC size > 1), its own SCC export digest.
+    // 3. Per-module dep_iface_fp combines fine-grained per-trait / per-type coherence,
+    //    sorted direct imports (each carrying its entire transitive SCC non-impl export
+    //    digest), and if the module belongs to a cycle (SCC size > 1), its own SCC digest.
     let mut records = Vec::with_capacity(n);
     let mut direct_imports: Vec<usize> = Vec::new();
     for i in 0..n {
@@ -229,9 +257,11 @@ pub fn compute_module_dep_records(
         direct_imports.sort_by(|&a, &b| modules[a].path.cmp(&modules[b].path));
         direct_imports.dedup();
 
+        let mod_coherence = coherence.module_coherence_fp(i);
+
         let mut h = FingerprintBuilder::new();
-        h.update(b"zil-mod-dep-v2\0");
-        h.update(&global_coherence.0);
+        h.update(b"zil-mod-dep-v3\0");
+        h.update(&mod_coherence.0);
         let my_scc = scc_of[i];
         if sccs[my_scc].len() > 1 {
             h.update(b"CYC");
@@ -245,7 +275,7 @@ pub fn compute_module_dep_records(
         h.update(&(direct_imports.len() as u64).to_le_bytes());
         for &d in &direct_imports {
             hash_str(&mut h, &modules[d].path);
-            h.update(&export_fps[d].0);
+            h.update(&decl_export_fps[d].0);
             let dscc = scc_of[d];
             h.update(&scc_export_fp[dscc].0);
             if has_comptimes[i] {
@@ -296,7 +326,7 @@ pub fn compute_reusable_modules(
 // Span-independent export-signature hashing
 // ---------------------------------------------------------------------------
 
-fn hash_str(h: &mut FingerprintBuilder, s: &str) {
+pub(crate) fn hash_str(h: &mut FingerprintBuilder, s: &str) {
     h.update(&(s.len() as u64).to_le_bytes());
     h.update(s.as_bytes());
 }
@@ -781,6 +811,603 @@ fn type_ref_can_have_polymorphic_suspend(ty: &ast::TypeRef, generic_type_params:
     }
 }
 
+fn has_type_or_const_generics(gs: &[ast::GenericParam]) -> bool {
+    gs.iter()
+        .any(|g| !matches!(g.kind, ast::GenericParamKind::Scope))
+}
+
+fn has_scope_generics(gs: &[ast::GenericParam]) -> bool {
+    gs.iter()
+        .any(|g| matches!(g.kind, ast::GenericParamKind::Scope))
+}
+
+fn attrs_has_inline(attrs: &[ast::Attribute]) -> bool {
+    attrs
+        .iter()
+        .any(|a| a.path.last().map(String::as_str) == Some("inline"))
+}
+
+fn contract_has_scope_clause(c: &ast::Contract) -> bool {
+    c.items.iter().any(|item| match item {
+        ast::ContractItem::Sync(_) => false,
+        ast::ContractItem::Access(acc) => match acc.scope {
+            ast::AccessTarget::Scope(_) => true,
+            ast::AccessTarget::SelfReceiver => false,
+        },
+    })
+}
+
+fn generic_arg_mentions_scope(arg: &ast::GenericArg) -> bool {
+    match arg {
+        ast::GenericArg::Scope(_) => true,
+        ast::GenericArg::Type(t) => type_ref_mentions_scope(t),
+        ast::GenericArg::Const(_) => false,
+        ast::GenericArg::AssociatedBinding(b) => match &b.kind {
+            ast::DynBindingKind::Type { value, .. } => type_ref_mentions_scope(value),
+            ast::DynBindingKind::Constant { ty, .. } => type_ref_mentions_scope(ty),
+            ast::DynBindingKind::Method { arguments, .. } => {
+                arguments.iter().any(generic_arg_mentions_scope)
+            }
+        },
+    }
+}
+
+fn type_ref_mentions_scope(ty: &ast::TypeRef) -> bool {
+    match &ty.kind {
+        ast::TypeKind::ScopePtr { .. } | ast::TypeKind::ForScope { .. } => true,
+        ast::TypeKind::Named { args, .. } | ast::TypeKind::Dyn { args, .. } => {
+            args.iter().any(generic_arg_mentions_scope)
+        }
+        ast::TypeKind::Ref {
+            ty: inner, source, ..
+        } => source.is_some() || type_ref_mentions_scope(inner),
+        ast::TypeKind::RawPtr { ty: inner, .. }
+        | ast::TypeKind::Group(inner)
+        | ast::TypeKind::Relaxed(inner)
+        | ast::TypeKind::Array { element: inner, .. }
+        | ast::TypeKind::Optional { ty: inner } => type_ref_mentions_scope(inner),
+        ast::TypeKind::Tuple(ts) | ast::TypeKind::Union(ts) | ast::TypeKind::AnonymousBound(ts) => {
+            ts.iter().any(type_ref_mentions_scope)
+        }
+        ast::TypeKind::Function {
+            params,
+            result,
+            contract,
+        } => {
+            params.iter().any(type_ref_mentions_scope)
+                || type_ref_mentions_scope(result)
+                || contract.as_ref().is_some_and(contract_has_scope_clause)
+        }
+        ast::TypeKind::ForeignFunction { params, result, .. }
+        | ast::TypeKind::Callable { params, result, .. } => {
+            params.iter().any(type_ref_mentions_scope) || type_ref_mentions_scope(result)
+        }
+        ast::TypeKind::ErrorUnion { ok, err } => {
+            type_ref_mentions_scope(ok) || type_ref_mentions_scope(err)
+        }
+        ast::TypeKind::Wildcard => false,
+        ast::TypeKind::MetaEval(_) | ast::TypeKind::MetaSplice(_) | ast::TypeKind::MetaBlock(_) => {
+            true
+        }
+    }
+}
+
+fn type_ref_is_primitive_scalar(ty: &ast::TypeRef) -> bool {
+    match &ty.kind {
+        ast::TypeKind::Named { path, args } => {
+            args.is_empty() && path.len() == 1 && is_primitive_scalar_name(path[0].as_str())
+        }
+        ast::TypeKind::Group(inner) | ast::TypeKind::Relaxed(inner) => {
+            type_ref_is_primitive_scalar(inner)
+        }
+        ast::TypeKind::Tuple(ts) => ts.is_empty(),
+        // Thin function pointers are non-capturing code addresses and cannot carry borrows or
+        // domain handles in their runtime value (any scope in their signature is already caught by
+        // `type_ref_mentions_scope`).
+        ast::TypeKind::Function { .. } | ast::TypeKind::ForeignFunction { .. } => true,
+        ast::TypeKind::Ref { .. }
+        | ast::TypeKind::ScopePtr { .. }
+        | ast::TypeKind::RawPtr { .. }
+        | ast::TypeKind::Array { .. }
+        | ast::TypeKind::Optional { .. }
+        | ast::TypeKind::ErrorUnion { .. }
+        | ast::TypeKind::Union(_)
+        | ast::TypeKind::Dyn { .. }
+        | ast::TypeKind::ForScope { .. }
+        | ast::TypeKind::AnonymousBound(_)
+        | ast::TypeKind::Callable { .. }
+        | ast::TypeKind::Wildcard
+        | ast::TypeKind::MetaEval(_)
+        | ast::TypeKind::MetaSplice(_)
+        | ast::TypeKind::MetaBlock(_) => false,
+    }
+}
+
+fn generic_arg_may_carry_borrow(arg: &ast::GenericArg) -> bool {
+    match arg {
+        ast::GenericArg::Scope(_) => true,
+        ast::GenericArg::Type(t) => type_ref_may_carry_borrow(t),
+        ast::GenericArg::Const(_) => false,
+        ast::GenericArg::AssociatedBinding(b) => match &b.kind {
+            ast::DynBindingKind::Type { value, .. } => type_ref_may_carry_borrow(value),
+            ast::DynBindingKind::Constant { ty, .. } => type_ref_may_carry_borrow(ty),
+            ast::DynBindingKind::Method { arguments, .. } => {
+                arguments.iter().any(generic_arg_may_carry_borrow)
+            }
+        },
+    }
+}
+
+fn type_ref_may_carry_borrow(ty: &ast::TypeRef) -> bool {
+    match &ty.kind {
+        ast::TypeKind::Ref { .. }
+        | ast::TypeKind::ScopePtr { .. }
+        | ast::TypeKind::Dyn { .. }
+        | ast::TypeKind::Callable { .. }
+        | ast::TypeKind::ForScope { .. }
+        | ast::TypeKind::AnonymousBound(_)
+        | ast::TypeKind::MetaEval(_)
+        | ast::TypeKind::MetaSplice(_)
+        | ast::TypeKind::MetaBlock(_) => true,
+        ast::TypeKind::Named { args, .. } => args.iter().any(generic_arg_may_carry_borrow),
+        ast::TypeKind::RawPtr { ty: inner, .. }
+        | ast::TypeKind::Group(inner)
+        | ast::TypeKind::Relaxed(inner)
+        | ast::TypeKind::Array { element: inner, .. }
+        | ast::TypeKind::Optional { ty: inner } => type_ref_may_carry_borrow(inner),
+        ast::TypeKind::Tuple(ts) | ast::TypeKind::Union(ts) => {
+            ts.iter().any(type_ref_may_carry_borrow)
+        }
+        ast::TypeKind::ErrorUnion { ok, err } => {
+            type_ref_may_carry_borrow(ok) || type_ref_may_carry_borrow(err)
+        }
+        ast::TypeKind::Function { .. }
+        | ast::TypeKind::ForeignFunction { .. }
+        | ast::TypeKind::Wildcard => false,
+    }
+}
+
+/// Strictly linear `O(AST + V + E)` intra-module call graph digest index.
+///
+/// Each function's span-independent text is hashed ONCE into a 32-byte digest,
+/// cycles are condensed via iterative Tarjan SCC, and each SCC's transitive
+/// callee digest is memoized bottom-up in reverse topological order. Lookups
+/// from `hash_fn_signature` are `O(1)` (writing one 32-byte digest).
+#[derive(Default)]
+pub(crate) struct ModulePrivateCallees {
+    ptr_to_idx: HashMap<usize, usize>,
+    scc_of: Vec<usize>,
+    scc_digest: Vec<Fingerprint>,
+}
+
+impl ModulePrivateCallees {
+    pub(crate) fn build<'a>(ast_mod: &'a ast::Module, src: &str) -> Self {
+        let mut fns: Vec<&'a ast::Function> = Vec::new();
+        let mut ptr_to_idx: HashMap<usize, usize> = HashMap::new();
+        let mut name_to_idxs: HashMap<&'a str, Vec<usize>> = HashMap::new();
+
+        let mut push_fn = |f: &'a ast::Function| {
+            let idx = fns.len();
+            fns.push(f);
+            ptr_to_idx.insert((f as *const ast::Function) as usize, idx);
+            name_to_idxs.entry(f.name.as_str()).or_default().push(idx);
+        };
+
+        for item in &ast_mod.items {
+            match &item.kind {
+                ast::ItemKind::Function(f) => push_fn(f),
+                ast::ItemKind::Aggregate(agg) => {
+                    for m in &agg.methods {
+                        if let ast::ItemKind::Function(f) = &m.kind {
+                            push_fn(f);
+                        }
+                    }
+                }
+                ast::ItemKind::Impl(imp) => {
+                    for m in &imp.members {
+                        if let ast::ItemKind::Function(f) = &m.kind {
+                            push_fn(f);
+                        }
+                    }
+                }
+                ast::ItemKind::Trait(tr) => {
+                    for m in &tr.members {
+                        if let ast::ItemKind::Function(f) = &m.kind {
+                            push_fn(f);
+                        }
+                    }
+                }
+                ast::ItemKind::Import(_)
+                | ast::ItemKind::Enum(_)
+                | ast::ItemKind::TypeAlias(_)
+                | ast::ItemKind::Const(_)
+                | ast::ItemKind::Extern { .. }
+                | ast::ItemKind::Meta(_) => {}
+            }
+        }
+
+        let n = fns.len();
+        let mut own_fn_digest = Vec::with_capacity(n);
+        let mut direct_callees = Vec::with_capacity(n);
+        let mut names_buf: Vec<&str> = Vec::new();
+        for f in &fns {
+            let mut hf = FingerprintBuilder::new();
+            hf.update(b"zil-mod-fn-v1\0");
+            hash_span_slice(&mut hf, src, f.span);
+            own_fn_digest.push(hf.digest());
+
+            names_buf.clear();
+            collect_fn_referenced_names(&f.body, &mut names_buf);
+            let mut edges: Vec<usize> = Vec::new();
+            for name in &names_buf {
+                if let Some(targets) = name_to_idxs.get(name) {
+                    edges.extend_from_slice(targets);
+                }
+            }
+            edges.sort_unstable();
+            edges.dedup();
+            direct_callees.push(edges);
+        }
+
+        // Iterative Tarjan SCC in O(V + E), emitting SCCs in reverse topological order
+        // (sink SCCs first so every outgoing child SCC has a smaller id).
+        struct TarjanFrame {
+            v: usize,
+            edge_idx: usize,
+        }
+        let mut index_counter = 0usize;
+        let mut indices = vec![usize::MAX; n];
+        let mut lowlink = vec![0usize; n];
+        let mut on_stack = vec![false; n];
+        let mut tarjan_stack = Vec::with_capacity(n);
+        let mut call_stack: Vec<TarjanFrame> = Vec::new();
+        let mut sccs: Vec<Vec<usize>> = Vec::new();
+        let mut scc_of = vec![0usize; n];
+
+        for start in 0..n {
+            if indices[start] != usize::MAX {
+                continue;
+            }
+            indices[start] = index_counter;
+            lowlink[start] = index_counter;
+            index_counter += 1;
+            tarjan_stack.push(start);
+            on_stack[start] = true;
+            call_stack.push(TarjanFrame {
+                v: start,
+                edge_idx: 0,
+            });
+
+            while let Some(frame) = call_stack.last_mut() {
+                let v = frame.v;
+                let edges = direct_callees[v].as_slice();
+                if frame.edge_idx < edges.len() {
+                    let w = edges[frame.edge_idx];
+                    frame.edge_idx += 1;
+                    if indices[w] == usize::MAX {
+                        indices[w] = index_counter;
+                        lowlink[w] = index_counter;
+                        index_counter += 1;
+                        tarjan_stack.push(w);
+                        on_stack[w] = true;
+                        call_stack.push(TarjanFrame { v: w, edge_idx: 0 });
+                    } else if on_stack[w] {
+                        lowlink[v] = lowlink[v].min(indices[w]);
+                    }
+                } else {
+                    call_stack.pop();
+                    if let Some(parent) = call_stack.last() {
+                        lowlink[parent.v] = lowlink[parent.v].min(lowlink[v]);
+                    }
+                    if lowlink[v] == indices[v] {
+                        let scc_id = sccs.len();
+                        let mut members = Vec::new();
+                        while let Some(w) = tarjan_stack.pop() {
+                            on_stack[w] = false;
+                            scc_of[w] = scc_id;
+                            members.push(w);
+                            if w == v {
+                                break;
+                            }
+                        }
+                        sccs.push(members);
+                    }
+                }
+            }
+        }
+
+        // Bottom-up 32-byte memoized SCC digest computation in O(V + E).
+        let num_sccs = sccs.len();
+        let mut scc_min_node = vec![usize::MAX; num_sccs];
+        let mut scc_digest = vec![Fingerprint::ZERO; num_sccs];
+        let mut child_sccs: Vec<usize> = Vec::new();
+
+        for scc_id in 0..num_sccs {
+            sccs[scc_id].sort_unstable();
+            if let Some(&first) = sccs[scc_id].first() {
+                scc_min_node[scc_id] = first;
+            }
+            child_sccs.clear();
+            for &u in &sccs[scc_id] {
+                for &w in &direct_callees[u] {
+                    let child = scc_of[w];
+                    if child != scc_id {
+                        child_sccs.push(child);
+                    }
+                }
+            }
+            child_sccs.sort_unstable_by_key(|&c| scc_min_node[c]);
+            child_sccs.dedup();
+
+            let mut hs = FingerprintBuilder::new();
+            hs.update(b"zil-callee-scc-v1\0");
+            hs.update(&(sccs[scc_id].len() as u64).to_le_bytes());
+            for &u in &sccs[scc_id] {
+                hs.update(&own_fn_digest[u].0);
+            }
+            hs.update(&(child_sccs.len() as u64).to_le_bytes());
+            for &c in &child_sccs {
+                hs.update(&scc_digest[c].0);
+            }
+            scc_digest[scc_id] = hs.digest();
+        }
+
+        Self {
+            ptr_to_idx,
+            scc_of,
+            scc_digest,
+        }
+    }
+
+    fn hash_reachable_callees(&self, root: &ast::Function, h: &mut FingerprintBuilder) {
+        let Some(&root_idx) = self
+            .ptr_to_idx
+            .get(&((root as *const ast::Function) as usize))
+        else {
+            h.update(b"RC0");
+            return;
+        };
+        h.update(b"RC2");
+        h.update(&self.scc_digest[self.scc_of[root_idx]].0);
+    }
+}
+
+fn collect_fn_referenced_names<'a>(body: &'a ast::FunctionBody, out: &mut Vec<&'a str>) {
+    match body {
+        ast::FunctionBody::Block(b) => collect_block_referenced_names(b, out),
+        ast::FunctionBody::Expression(e) => collect_expr_referenced_names(e, out),
+        ast::FunctionBody::Declaration => {}
+    }
+}
+
+fn collect_block_referenced_names<'a>(block: &'a ast::Block, out: &mut Vec<&'a str>) {
+    for stmt in &block.statements {
+        collect_stmt_referenced_names(stmt, out);
+    }
+}
+
+fn collect_stmt_referenced_names<'a>(stmt: &'a ast::Stmt, out: &mut Vec<&'a str>) {
+    match &stmt.kind {
+        ast::StmtKind::Binding { value, .. }
+        | ast::StmtKind::Yield(value)
+        | ast::StmtKind::Expression(value) => collect_expr_referenced_names(value, out),
+        ast::StmtKind::Return(opt) => {
+            if let Some(e) = opt {
+                collect_expr_referenced_names(e, out);
+            }
+        }
+        ast::StmtKind::Defer(b)
+        | ast::StmtKind::Loop { body: b, .. }
+        | ast::StmtKind::Unsafe(b) => collect_block_referenced_names(b, out),
+        ast::StmtKind::If {
+            condition,
+            then_body,
+            else_body,
+        } => {
+            collect_cond_referenced_names(condition, out);
+            collect_block_referenced_names(then_body, out);
+            if let Some(eb) = else_body {
+                match eb {
+                    ast::ElseBranch::Block(b) => collect_block_referenced_names(b, out),
+                    ast::ElseBranch::If(s) => collect_stmt_referenced_names(s, out),
+                }
+            }
+        }
+        ast::StmtKind::While {
+            condition, body, ..
+        } => {
+            collect_cond_referenced_names(condition, out);
+            collect_block_referenced_names(body, out);
+        }
+        ast::StmtKind::For { iterable, body, .. } => {
+            collect_expr_referenced_names(iterable, out);
+            collect_block_referenced_names(body, out);
+        }
+        ast::StmtKind::Assign { target, value, .. }
+        | ast::StmtKind::XorAssign { target, value }
+        | ast::StmtKind::CoalesceAssign { target, value } => {
+            collect_expr_referenced_names(target, out);
+            collect_expr_referenced_names(value, out);
+        }
+        ast::StmtKind::Break(_) | ast::StmtKind::Continue(_) | ast::StmtKind::Meta(_) => {}
+    }
+}
+
+fn collect_cond_referenced_names<'a>(cond: &'a ast::Condition, out: &mut Vec<&'a str>) {
+    match cond {
+        ast::Condition::Expression(e) | ast::Condition::Let { value: e, .. } => {
+            collect_expr_referenced_names(e, out);
+        }
+    }
+}
+
+fn collect_arrow_referenced_names<'a>(body: &'a ast::ArrowBody, out: &mut Vec<&'a str>) {
+    match body {
+        ast::ArrowBody::Expression(e) => collect_expr_referenced_names(e, out),
+        ast::ArrowBody::Block(b) => collect_block_referenced_names(b, out),
+        ast::ArrowBody::ValueBlock { block, tail, .. } => {
+            collect_block_referenced_names(block, out);
+            collect_expr_referenced_names(tail, out);
+        }
+    }
+}
+
+fn collect_expr_referenced_names<'a>(e: &'a ast::Expr, out: &mut Vec<&'a str>) {
+    match &e.kind {
+        ast::ExprKind::Name(n) | ast::ExprKind::ReceiverMember(n) => out.push(n.as_str()),
+        ast::ExprKind::Member { object, member } => {
+            match member {
+                ast::MemberName::Name(s) | ast::MemberName::Constrained { name: s, .. } => {
+                    out.push(s.as_str());
+                }
+                ast::MemberName::TupleIndex(_) => {}
+            }
+            collect_expr_referenced_names(object, out);
+        }
+        ast::ExprKind::OptionalChain { expr, postfix } => {
+            collect_expr_referenced_names(expr, out);
+            for step in postfix {
+                match step {
+                    ast::ChainStep::Member { member, .. } => match member {
+                        ast::MemberName::Name(s) | ast::MemberName::Constrained { name: s, .. } => {
+                            out.push(s.as_str());
+                        }
+                        ast::MemberName::TupleIndex(_) => {}
+                    },
+                    ast::ChainStep::Index { index, .. } => {
+                        collect_expr_referenced_names(index, out);
+                    }
+                    ast::ChainStep::Slice { start, end, .. } => {
+                        if let Some(s) = start {
+                            collect_expr_referenced_names(s, out);
+                        }
+                        if let Some(en) = end {
+                            collect_expr_referenced_names(en, out);
+                        }
+                    }
+                    ast::ChainStep::Call { arguments, .. } => {
+                        for a in arguments {
+                            collect_expr_referenced_names(&a.value, out);
+                        }
+                    }
+                    ast::ChainStep::TypeApply { .. }
+                    | ast::ChainStep::Propagate { .. }
+                    | ast::ChainStep::Deref { .. }
+                    | ast::ChainStep::Borrow { .. }
+                    | ast::ChainStep::AddrOf { .. }
+                    | ast::ChainStep::Place { .. } => {}
+                }
+            }
+        }
+        ast::ExprKind::Group(x)
+        | ast::ExprKind::Not { expr: x }
+        | ast::ExprKind::Neg { expr: x }
+        | ast::ExprKind::Borrow { expr: x, .. }
+        | ast::ExprKind::Deref { expr: x }
+        | ast::ExprKind::Place { expr: x, .. }
+        | ast::ExprKind::AddrOf { expr: x, .. }
+        | ast::ExprKind::Propagate { expr: x }
+        | ast::ExprKind::Ascribed { value: x, .. }
+        | ast::ExprKind::TypeApply { callee: x, .. } => collect_expr_referenced_names(x, out),
+        ast::ExprKind::Binary { left, right, .. }
+        | ast::ExprKind::Xor { left, right }
+        | ast::ExprKind::Coalesce {
+            expr: left,
+            else_expr: right,
+        }
+        | ast::ExprKind::Pipeline {
+            input: left,
+            target: right,
+        }
+        | ast::ExprKind::Index {
+            object: left,
+            index: right,
+        } => {
+            collect_expr_referenced_names(left, out);
+            collect_expr_referenced_names(right, out);
+        }
+        ast::ExprKind::Slice { object, start, end } => {
+            collect_expr_referenced_names(object, out);
+            if let Some(s) = start {
+                collect_expr_referenced_names(s, out);
+            }
+            if let Some(en) = end {
+                collect_expr_referenced_names(en, out);
+            }
+        }
+        ast::ExprKind::Call { callee, arguments } => {
+            collect_expr_referenced_names(callee, out);
+            for a in arguments {
+                collect_expr_referenced_names(&a.value, out);
+            }
+        }
+        ast::ExprKind::Tuple(es) | ast::ExprKind::Array(es) => {
+            for x in es {
+                collect_expr_referenced_names(x, out);
+            }
+        }
+        ast::ExprKind::Record { ty, base, fields } => {
+            if let Some(t) = ty {
+                collect_expr_referenced_names(t, out);
+            }
+            if let Some(b) = base {
+                collect_expr_referenced_names(b, out);
+            }
+            for f in fields {
+                if let Some(v) = &f.value {
+                    collect_expr_referenced_names(v, out);
+                }
+            }
+        }
+        ast::ExprKind::Closure { body, .. } => collect_arrow_referenced_names(body, out),
+        ast::ExprKind::If {
+            condition,
+            then_value,
+            else_value,
+        } => {
+            collect_expr_referenced_names(condition, out);
+            collect_expr_referenced_names(then_value, out);
+            collect_expr_referenced_names(else_value, out);
+        }
+        ast::ExprKind::Match { value, arms } => {
+            collect_expr_referenced_names(value, out);
+            for a in arms {
+                if let Some(g) = &a.guard {
+                    collect_expr_referenced_names(g, out);
+                }
+                collect_arrow_referenced_names(&a.body, out);
+            }
+        }
+        ast::ExprKind::Merge { body, .. }
+        | ast::ExprKind::SyncBlock { block: body }
+        | ast::ExprKind::SerialBlock { body, .. }
+        | ast::ExprKind::Block { block: body, .. }
+        | ast::ExprKind::MetaBlock(body) => collect_block_referenced_names(body, out),
+        ast::ExprKind::Go { body, .. } => match body {
+            ast::GoBody::Expr(ex) => collect_expr_referenced_names(ex, out),
+            ast::GoBody::Block(b) => collect_block_referenced_names(b, out),
+        },
+        ast::ExprKind::Select { arms } => {
+            for a in arms {
+                collect_expr_referenced_names(&a.candidate, out);
+                collect_arrow_referenced_names(&a.handler, out);
+            }
+        }
+        ast::ExprKind::Return(opt) => {
+            if let Some(x) = opt {
+                collect_expr_referenced_names(x, out);
+            }
+        }
+        ast::ExprKind::Literal(_)
+        | ast::ExprKind::Break(_)
+        | ast::ExprKind::Continue(_)
+        | ast::ExprKind::MetaEval(_)
+        | ast::ExprKind::MetaSplice(_)
+        | ast::ExprKind::Quote { .. }
+        | ast::ExprKind::SyntaxExt { .. } => {}
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn hash_fn_signature(
     h: &mut FingerprintBuilder,
@@ -790,7 +1417,9 @@ fn hash_fn_signature(
     src: &str,
     include_body: bool,
     enclosing_type_params: &[&str],
+    encl_has_scope_generic: bool,
     susp: &ModuleSuspendSummary,
+    priv_callees: &ModulePrivateCallees,
 ) {
     h.update(b"FN");
     h.update(&[u8::from(public)]);
@@ -816,13 +1445,14 @@ fn hash_fn_signature(
         h.update(b"W0");
     }
     hash_bound_clauses(h, &f.where_clause, src);
-    // Conservative transitive suspend bit and generic/polymorphic parameter suspend
-    // conditions (covers private intra- and cross-module helpers too).
+    // Conservative transitive suspend bit, `enters_serial` bit, and generic/polymorphic
+    // parameter suspend conditions (covers private intra- and cross-module helpers too).
     // Concrete non-generic parameter method calls already fold directly into `may_suspend`
     // and cannot create caller-dependent suspend conditions, so excluding them avoids
     // widening incremental invalidation when editing pure-sync methods.
     let body_has_suspend = susp.may_suspend(f);
-    h.update(&[u8::from(body_has_suspend)]);
+    let body_enters_serial = susp.enters_serial(f);
+    h.update(&[u8::from(body_has_suspend), u8::from(body_enters_serial)]);
     let mut all_type_params: Vec<&str> = enclosing_type_params.to_vec();
     collect_type_param_names(&f.generics, &mut all_type_params);
     let param_is_poly = |pi: usize| -> bool {
@@ -836,6 +1466,7 @@ fn hash_fn_signature(
         .copied()
         .filter(|&pi| param_is_poly(pi))
         .collect();
+    let has_inv_params = !inv_params.is_empty();
     h.update(&(inv_params.len() as u64).to_le_bytes());
     for pi in inv_params {
         h.update(&(pi as u64).to_le_bytes());
@@ -846,12 +1477,40 @@ fn hash_fn_signature(
         .filter(|(pi, _)| param_is_poly(*pi))
         .map(|(pi, mname)| (*pi, mname.as_str()))
         .collect();
+    let has_inv_methods = !inv_methods.is_empty();
     h.update(&(inv_methods.len() as u64).to_le_bytes());
     for (pi, mname) in inv_methods {
         h.update(&(pi as u64).to_le_bytes());
         hash_str(h, mname);
     }
-    if include_body {
+    // Fail-closed soundness for `domain_borrow_deps`, `placing_scope_params`, and
+    // `task_scope_params` WITHOUT duplicating THIR `domain_borrow_deps.rs`:
+    // if an exported function touches scopes, suspends with non-scalar params, or can
+    // return a borrowed payload from its params, conservatively hash its own body AND
+    // the O(1) SCC digest of all same-module reachable callees so downstream callers
+    // always re-run the authoritative THIR + `zil-semantics` + `zil-check` verification.
+    let has_scope_effects = encl_has_scope_generic
+        || has_scope_generics(&f.generics)
+        || f.params.iter().any(|p| type_ref_mentions_scope(&p.ty))
+        || f.return_type.as_ref().is_some_and(type_ref_mentions_scope)
+        || f.with_contract
+            .as_ref()
+            .is_some_and(contract_has_scope_clause);
+    let has_non_scalar_param = f
+        .params
+        .iter()
+        .any(|p| !type_ref_is_primitive_scalar(&p.ty));
+    let may_pin_across_suspend =
+        (body_has_suspend || has_inv_params || has_inv_methods) && has_non_scalar_param;
+    let may_return_borrowed_payload = f.return_type.as_ref().is_some_and(|rt| {
+        !type_ref_is_primitive_scalar(rt)
+            && (type_ref_may_carry_borrow(rt)
+                || f.params.iter().any(|p| type_ref_may_carry_borrow(&p.ty)))
+    });
+    let needs_body_for_effects =
+        has_scope_effects || may_pin_across_suspend || may_return_borrowed_payload;
+    h.update(&[u8::from(needs_body_for_effects)]);
+    if include_body || needs_body_for_effects {
         match &f.body {
             ast::FunctionBody::Block(b) => {
                 h.update(b"BB");
@@ -864,6 +1523,25 @@ fn hash_fn_signature(
             ast::FunctionBody::Declaration => h.update(b"BD"),
         }
     }
+    if needs_body_for_effects {
+        priv_callees.hash_reachable_callees(f, h);
+    }
+}
+
+fn fn_has_self_param(f: &ast::Function) -> bool {
+    f.params.first().is_some_and(|p| p.name == "self")
+}
+
+/// Hashes ONLY the candidate-selection header (name, visibility, and `has_self`) of a
+/// private inherent/inline method. Because `infer/call.rs` resolves inherent methods
+/// before checking visibility (`E-VISIBILITY`), adding, removing, renaming, or changing
+/// visibility / receiver-ness of a private inherent method can shadow a trait method in
+/// external callers — while editing ONLY its body preserves external resolution (any
+/// transitive suspend/scope effects fold into public callers via `susp`/`priv_callees`).
+fn hash_private_method_shadow_header(h: &mut FingerprintBuilder, f: &ast::Function, public: bool) {
+    h.update(b"PRIVM");
+    hash_str(h, &f.name);
+    h.update(&[u8::from(public), u8::from(fn_has_self_param(f))]);
 }
 
 fn hash_field(h: &mut FingerprintBuilder, f: &ast::Field, src: &str) {
@@ -886,6 +1564,7 @@ fn hash_aggregate(
     attrs: &[ast::Attribute],
     src: &str,
     susp: &ModuleSuspendSummary,
+    priv_callees: &ModulePrivateCallees,
 ) {
     h.update(b"AGG");
     h.update(&[
@@ -906,14 +1585,34 @@ fn hash_aggregate(
     if !encl.is_empty() {
         encl.push("Self");
     }
+    let encl_generic = has_type_or_const_generics(&agg.generics);
+    let encl_scope = has_scope_generics(&agg.generics);
+    // Include candidate-selection headers for private inline methods (shadowing affects
+    // external method lookup -> `E-VISIBILITY`) while keeping their bodies isolated.
     h.update(&(agg.methods.len() as u64).to_le_bytes());
     for m in &agg.methods {
         if let ast::ItemKind::Function(f) = &m.kind {
-            let inc_body = !agg.generics.is_empty()
-                || !f.generics.is_empty()
+            if !m.public {
+                hash_private_method_shadow_header(h, f, m.public);
+                continue;
+            }
+            let inc_body = encl_generic
+                || has_type_or_const_generics(&f.generics)
                 || fn_is_ct_type_ast(f)
-                || fn_has_anon_bound(f);
-            hash_fn_signature(h, f, m.public, &m.attributes, src, inc_body, &encl, susp);
+                || fn_has_anon_bound(f)
+                || attrs_has_inline(&m.attributes);
+            hash_fn_signature(
+                h,
+                f,
+                m.public,
+                &m.attributes,
+                src,
+                inc_body,
+                &encl,
+                encl_scope,
+                susp,
+                priv_callees,
+            );
         }
     }
 }
@@ -961,6 +1660,7 @@ fn hash_trait(
     attrs: &[ast::Attribute],
     src: &str,
     susp: &ModuleSuspendSummary,
+    priv_callees: &ModulePrivateCallees,
 ) {
     h.update(b"TR");
     h.update(&[u8::from(public)]);
@@ -973,12 +1673,24 @@ fn hash_trait(
     }
     let mut encl = vec!["Self"];
     collect_type_param_names(&tr.generics, &mut encl);
+    let encl_scope = has_scope_generics(&tr.generics);
     h.update(&(tr.members.len() as u64).to_le_bytes());
     for m in &tr.members {
         match &m.kind {
             ast::ItemKind::Function(f) => {
                 // Default method bodies affect callers/implementors, so include body.
-                hash_fn_signature(h, f, m.public, &m.attributes, src, true, &encl, susp);
+                hash_fn_signature(
+                    h,
+                    f,
+                    m.public,
+                    &m.attributes,
+                    src,
+                    true,
+                    &encl,
+                    encl_scope,
+                    susp,
+                    priv_callees,
+                );
             }
             ast::ItemKind::TypeAlias(ta) => {
                 h.update(b"TA");
@@ -1017,12 +1729,13 @@ fn hash_trait(
     }
 }
 
-fn hash_impl(
+pub(crate) fn hash_impl_entry(
     h: &mut FingerprintBuilder,
     imp: &ast::ImplBlock,
     attrs: &[ast::Attribute],
     src: &str,
     susp: &ModuleSuspendSummary,
+    priv_callees: &ModulePrivateCallees,
 ) {
     h.update(b"IMP");
     h.update(&[u8::from(imp.negative)]);
@@ -1048,15 +1761,39 @@ fn hash_impl(
     if !encl.is_empty() {
         encl.push("Self");
     }
+    let encl_generic = has_type_or_const_generics(&imp.generics);
+    let encl_scope = has_scope_generics(&imp.generics)
+        || type_ref_mentions_scope(&imp.target)
+        || imp.trait_type.as_ref().is_some_and(type_ref_mentions_scope);
+    let is_trait_impl = imp.trait_type.is_some();
+    // For inherent `impl` blocks, hash candidate-selection headers of private methods
+    // (inherent methods shadow trait methods before visibility checks -> `E-VISIBILITY`)
+    // while keeping their bodies isolated. For trait `impl` blocks, include all members.
     h.update(&(imp.members.len() as u64).to_le_bytes());
     for m in &imp.members {
         match &m.kind {
             ast::ItemKind::Function(f) => {
-                let inc_body = !imp.generics.is_empty()
-                    || !f.generics.is_empty()
+                if !is_trait_impl && !m.public {
+                    hash_private_method_shadow_header(h, f, m.public);
+                    continue;
+                }
+                let inc_body = encl_generic
+                    || has_type_or_const_generics(&f.generics)
                     || fn_is_ct_type_ast(f)
-                    || fn_has_anon_bound(f);
-                hash_fn_signature(h, f, m.public, &m.attributes, src, inc_body, &encl, susp);
+                    || fn_has_anon_bound(f)
+                    || attrs_has_inline(&m.attributes);
+                hash_fn_signature(
+                    h,
+                    f,
+                    m.public,
+                    &m.attributes,
+                    src,
+                    inc_body,
+                    &encl,
+                    encl_scope,
+                    susp,
+                    priv_callees,
+                );
             }
             ast::ItemKind::TypeAlias(ta) => {
                 h.update(b"ITA");
@@ -1095,17 +1832,24 @@ pub fn module_export_signature_fp(
     src: &str,
 ) -> Fingerprint {
     let susp = compute_module_suspend_summary(ast_mod, src);
-    module_export_signature_fp_with_suspend(logical_path, ast_mod, src, &susp)
+    let priv_callees = ModulePrivateCallees::build(ast_mod, src);
+    module_export_signature_fp_inner(logical_path, ast_mod, src, &susp, &priv_callees, true)
 }
 
-fn module_export_signature_fp_with_suspend(
+fn module_export_signature_fp_inner(
     logical_path: &str,
     ast_mod: &ast::Module,
     src: &str,
     susp: &ModuleSuspendSummary,
+    priv_callees: &ModulePrivateCallees,
+    include_impls: bool,
 ) -> Fingerprint {
     let mut h = FingerprintBuilder::new();
-    h.update(b"zil-mod-export-v2\0");
+    if include_impls {
+        h.update(b"zil-mod-export-v5\0");
+    } else {
+        h.update(b"zil-mod-decl-export-v5\0");
+    }
     hash_str(&mut h, logical_path);
 
     for item in &ast_mod.items {
@@ -1124,12 +1868,14 @@ fn module_export_signature_fp_with_suspend(
             ast::ItemKind::Function(f) => {
                 if !item.public {
                     // Private non-exported function: its body does NOT affect other modules'
-                    // exports directly; any transitive suspend effect is already reflected in
-                    // exported callers via `susp`.
+                    // exports directly; any transitive suspend / scope-effect dependencies
+                    // are folded into exported callers via `susp` and `priv_callees`.
                     continue;
                 }
-                let inc_body =
-                    !f.generics.is_empty() || fn_is_ct_type_ast(f) || fn_has_anon_bound(f);
+                let inc_body = has_type_or_const_generics(&f.generics)
+                    || fn_is_ct_type_ast(f)
+                    || fn_has_anon_bound(f)
+                    || attrs_has_inline(&item.attributes);
                 hash_fn_signature(
                     &mut h,
                     f,
@@ -1138,21 +1884,41 @@ fn module_export_signature_fp_with_suspend(
                     src,
                     inc_body,
                     &[],
+                    false,
                     susp,
+                    priv_callees,
                 );
             }
             ast::ItemKind::Aggregate(agg) => {
                 // Hash all aggregates (even private ones may appear in public type aliases or impls).
-                hash_aggregate(&mut h, agg, item.public, &item.attributes, src, susp);
+                hash_aggregate(
+                    &mut h,
+                    agg,
+                    item.public,
+                    &item.attributes,
+                    src,
+                    susp,
+                    priv_callees,
+                );
             }
             ast::ItemKind::Enum(en) => {
                 hash_enum(&mut h, en, item.public, &item.attributes, src);
             }
             ast::ItemKind::Trait(tr) => {
-                hash_trait(&mut h, tr, item.public, &item.attributes, src, susp);
+                hash_trait(
+                    &mut h,
+                    tr,
+                    item.public,
+                    &item.attributes,
+                    src,
+                    susp,
+                    priv_callees,
+                );
             }
             ast::ItemKind::Impl(imp) => {
-                hash_impl(&mut h, imp, &item.attributes, src, susp);
+                if include_impls {
+                    hash_impl_entry(&mut h, imp, &item.attributes, src, susp, priv_callees);
+                }
             }
             ast::ItemKind::TypeAlias(ta) => {
                 h.update(b"TYA");
@@ -1201,61 +1967,14 @@ fn module_export_signature_fp_with_suspend(
                     src,
                     false,
                     &[],
+                    false,
                     susp,
+                    priv_callees,
                 );
             }
             ast::ItemKind::Meta(_) => {
                 h.update(b"META");
                 hash_span_slice(&mut h, src, item.span);
-            }
-        }
-    }
-    h.digest()
-}
-
-fn global_coherence_fp(
-    modules: &[ModuleInput<'_>],
-    source_texts: &[&str],
-    suspend_summaries: &[ModuleSuspendSummary],
-) -> Fingerprint {
-    let mut h = FingerprintBuilder::new();
-    h.update(b"zil-global-coherence-v2\0");
-    let empty_susp = ModuleSuspendSummary::default();
-    for (i, m) in modules.iter().enumerate() {
-        let src = source_texts.get(i).copied().unwrap_or("");
-        let susp = suspend_summaries.get(i).unwrap_or(&empty_susp);
-        for item in &m.ast.items {
-            match &item.kind {
-                ast::ItemKind::Trait(tr) => {
-                    hash_str(&mut h, &m.path);
-                    hash_trait(&mut h, tr, item.public, &item.attributes, src, susp);
-                }
-                ast::ItemKind::Impl(imp) => {
-                    hash_str(&mut h, &m.path);
-                    hash_impl(&mut h, imp, &item.attributes, src, susp);
-                }
-                ast::ItemKind::Extern { abi, function } => {
-                    hash_str(&mut h, &m.path);
-                    h.update(b"EXT");
-                    hash_str(&mut h, abi);
-                    hash_fn_signature(
-                        &mut h,
-                        function,
-                        item.public,
-                        &item.attributes,
-                        src,
-                        false,
-                        &[],
-                        susp,
-                    );
-                }
-                ast::ItemKind::Import(_)
-                | ast::ItemKind::Function(_)
-                | ast::ItemKind::Aggregate(_)
-                | ast::ItemKind::Enum(_)
-                | ast::ItemKind::TypeAlias(_)
-                | ast::ItemKind::Const(_)
-                | ast::ItemKind::Meta(_) => {}
             }
         }
     }
@@ -1950,7 +2669,18 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
         match op {
             Operand::Copy(p) => Some(Operand::Copy(self.remap_place(p)?)),
             Operand::Move(p) => Some(Operand::Move(self.remap_place(p)?)),
-            Operand::Const(c) => Some(Operand::Const(*c)),
+            Operand::Const(c) => {
+                // Ensure the constant's primitive type is interned in the new module's
+                // TyTable so `zil-check`'s `opspec::operand_ty` lookup always succeeds.
+                let ty_kind = match *c {
+                    zil_ir::body::ConstValue::Unit => TyKind::Unit,
+                    zil_ir::body::ConstValue::Bool(_) => TyKind::Bool,
+                    zil_ir::body::ConstValue::Int { ty, .. } => TyKind::Int(ty),
+                    zil_ir::body::ConstValue::Float { ty, .. } => TyKind::Float(ty),
+                };
+                self.mono.module.tys.intern(ty_kind);
+                Some(Operand::Const(*c))
+            }
             Operand::Pooled(_) => None,
         }
     }
@@ -2047,7 +2777,15 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
             Rvalue::Len(p) => Rvalue::Len(self.remap_place(p)?),
             Rvalue::FnRef(fid) => Rvalue::FnRef(self.remap_fn_id(*fid)?),
             Rvalue::ForeignFnRef(fid) => Rvalue::ForeignFnRef(self.remap_foreign_id(*fid)?),
-            Rvalue::StaticUtf(sid) => Rvalue::StaticUtf(self.remap_static_id(*sid)?),
+            Rvalue::StaticUtf(sid) => {
+                let u8_ty = self
+                    .mono
+                    .module
+                    .tys
+                    .intern(TyKind::Int(zil_ir::body::IntTy::U8));
+                self.mono.module.tys.intern(TyKind::Slice(u8_ty));
+                Rvalue::StaticUtf(self.remap_static_id(*sid)?)
+            }
         })
     }
 
@@ -2154,7 +2892,23 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
                             slot: *slot,
                         },
                         Callee::Foreign(fid) => Callee::Foreign(self.remap_foreign_id(*fid)?),
-                        Callee::Intrinsic(op) => Callee::Intrinsic(*op),
+                        Callee::Intrinsic(op) => {
+                            self.mono.module.tys.intern(TyKind::Unit);
+                            self.mono.module.tys.intern(TyKind::Bool);
+                            self.mono
+                                .module
+                                .tys
+                                .intern(TyKind::Int(zil_ir::body::IntTy::Usize));
+                            self.mono
+                                .module
+                                .tys
+                                .intern(TyKind::Int(zil_ir::body::IntTy::I32));
+                            self.mono
+                                .module
+                                .tys
+                                .intern(TyKind::Int(zil_ir::body::IntTy::I64));
+                            Callee::Intrinsic(*op)
+                        }
                     };
                     let mut rargs = Vec::with_capacity(args.len());
                     for a in args {
@@ -2755,6 +3509,814 @@ pub fn run_counter(c: Counter~) -> i64 {
         assert_ne!(
             r1[0].dep_iface_fp, r2_susp[0].dep_iface_fp,
             "sync-to-suspend concrete method edit must invalidate downstream app dep_iface_fp"
+        );
+    }
+
+    #[test]
+    fn per_trait_and_per_type_coherence_isolates_unrelated_impls_and_invalidates_used_ones() {
+        let core_base = r#"
+pub trait UsedTrait {
+    fn used_val(self^) -> i64 with sync;
+}
+pub trait UnrelatedTrait {
+    fn other_val(self^) -> i64 with sync;
+}
+pub struct Target {
+    pub x: i64,
+}
+pub struct UnrelatedType {
+    pub y: i64,
+}
+impl UsedTrait for Target {
+    fn used_val(self^) -> i64 with sync {
+        return self.x + 1
+    }
+}
+pub fn make_target(x: i64) -> Target {
+    return Target { x: x }
+}
+"#;
+        let core_add_unrelated_impl = format!(
+            "{core_base}\n\
+impl UnrelatedTrait for UnrelatedType {{\n\
+    fn other_val(self^) -> i64 with sync {{ return self.y * 3 }}\n\
+}}\n\
+impl UnrelatedType {{\n\
+    pub fn bonus(self^) -> i64 {{ return self.y + 7 }}\n\
+}}\n"
+        );
+        let core_add_unrelated_blanket = format!(
+            "{core_base}\n\
+impl<U> UnrelatedTrait for U {{\n\
+    fn other_val(self^) -> i64 with sync {{ return 99 }}\n\
+}}\n"
+        );
+        let core_remove_used_impl = r#"
+pub trait UsedTrait {
+    fn used_val(self^) -> i64 with sync;
+}
+pub trait UnrelatedTrait {
+    fn other_val(self^) -> i64 with sync;
+}
+pub struct Target {
+    pub x: i64,
+}
+pub struct UnrelatedType {
+    pub y: i64,
+}
+pub fn make_target(x: i64) -> Target {
+    return Target { x: x }
+}
+"#;
+        let core_add_used_blanket = format!(
+            "{core_remove_used_impl}\n\
+impl<U> UsedTrait for U {{\n\
+    fn used_val(self^) -> i64 with sync {{ return 42 }}\n\
+}}\n"
+        );
+        // Consumer B imports `core` and calls `make_target` + `.used_val()` (never naming `Target` or `UsedTrait`!).
+        let consumer_src = r#"
+import core
+pub fn compute(x: i64) -> i64 {
+    let t = core.make_target(x)
+    return t.used_val()
+}
+"#;
+        // Peer C does not even import `core`.
+        let peer_src = "pub fn pure_peer(x: i64) -> i64 { return x + 10 }\n";
+        let ast_consumer = parse_mod(consumer_src);
+        let ast_peer = parse_mod(peer_src);
+        let file_ids = [0u32, 1, 2];
+        let import_edges = vec![vec![2usize], vec![], vec![]];
+
+        let run = |core_src: &str| {
+            let ast_core = parse_mod(core_src);
+            let inputs = vec![
+                ModuleInput {
+                    path: "consumer".into(),
+                    ast: &ast_consumer,
+                },
+                ModuleInput {
+                    path: "peer".into(),
+                    ast: &ast_peer,
+                },
+                ModuleInput {
+                    path: "core".into(),
+                    ast: &ast_core,
+                },
+            ];
+            let text_fps = vec![
+                Fingerprint::of(consumer_src.as_bytes()),
+                Fingerprint::of(peer_src.as_bytes()),
+                Fingerprint::of(core_src.as_bytes()),
+            ];
+            let texts = [consumer_src, peer_src, core_src];
+            compute_module_dep_records(&inputs, &file_ids, &text_fps, &texts, &import_edges)
+        };
+
+        let r_base = run(core_base);
+        let r_unrel = run(&core_add_unrelated_impl);
+        let r_unrel_blanket = run(&core_add_unrelated_blanket);
+        let r_rm_used = run(core_remove_used_impl);
+        let r_used_blanket = run(&core_add_used_blanket);
+
+        assert_eq!(
+            r_base[0].dep_iface_fp, r_unrel[0].dep_iface_fp,
+            "adding unrelated trait/inherent impl in imported core must preserve consumer dep_iface_fp"
+        );
+        assert_eq!(
+            r_base[1].dep_iface_fp, r_unrel[1].dep_iface_fp,
+            "adding unrelated trait/inherent impl must preserve unrelated peer dep_iface_fp"
+        );
+        assert_eq!(
+            r_base[0].dep_iface_fp, r_unrel_blanket[0].dep_iface_fp,
+            "adding unrelated blanket impl (distinct trait & method name) must preserve consumer dep_iface_fp"
+        );
+        assert_ne!(
+            r_base[0].dep_iface_fp, r_rm_used[0].dep_iface_fp,
+            "removing UsedTrait impl for Target must invalidate consumer dep_iface_fp"
+        );
+        assert_eq!(
+            r_base[1].dep_iface_fp, r_rm_used[1].dep_iface_fp,
+            "removing UsedTrait impl for Target must NOT invalidate unrelated peer"
+        );
+        assert_ne!(
+            r_rm_used[0].dep_iface_fp, r_used_blanket[0].dep_iface_fp,
+            "adding blanket impl for UsedTrait must invalidate consumer dep_iface_fp"
+        );
+    }
+
+    #[test]
+    fn domain_borrow_deps_and_enters_serial_invalidate_without_signature_change() {
+        let lib_safe_v1 = r#"
+pub struct State {
+    pub count: i64,
+}
+fn unrelated_priv(x: i64) -> i64 {
+    return x + 1
+}
+pub fn pure_api(x: i64) -> i64 {
+    return unrelated_priv(x)
+}
+fn pause() -> i64 {
+    yield_now()
+    return 10
+}
+fn priv_touch<@w>(s: State@w) -> i64 with @w^ {
+    let v = s.count
+    return pause() + v
+}
+pub fn touch<@w>(s: State@w) -> i64 with @w^ {
+    return priv_touch(s)
+}
+"#;
+        // Editing an unrelated private helper reachable only from pure non-scoped `pure_api`
+        // must STILL preserve `export_sig_fp` and downstream `dep_iface_fp`!
+        let lib_unrelated_priv_edit = r#"
+pub struct State {
+    pub count: i64,
+}
+fn unrelated_priv(x: i64) -> i64 {
+    return x * 3 + 7
+}
+pub fn pure_api(x: i64) -> i64 {
+    return unrelated_priv(x)
+}
+fn pause() -> i64 {
+    yield_now()
+    return 10
+}
+fn priv_touch<@w>(s: State@w) -> i64 with @w^ {
+    let v = s.count
+    return pause() + v
+}
+pub fn touch<@w>(s: State@w) -> i64 with @w^ {
+    return priv_touch(s)
+}
+"#;
+        // GPT-6 counterexample: `let r = s.count^; return pause() + r.*` inside a private helper
+        // (left operand `pause()` suspends while `r` is live across the call for the right operand).
+        let lib_unsafe_expr_borrow_across_call = r#"
+pub struct State {
+    pub count: i64,
+}
+fn unrelated_priv(x: i64) -> i64 {
+    return x + 1
+}
+pub fn pure_api(x: i64) -> i64 {
+    return unrelated_priv(x)
+}
+fn pause() -> i64 {
+    yield_now()
+    return 10
+}
+fn priv_touch<@w>(s: State@w) -> i64 with @w^ {
+    let r = s.count^
+    return pause() + r.*
+}
+pub fn touch<@w>(s: State@w) -> i64 with @w^ {
+    return priv_touch(s)
+}
+"#;
+        let lib_unsafe_borrow_across_yield = r#"
+pub struct State {
+    pub count: i64,
+}
+fn unrelated_priv(x: i64) -> i64 {
+    return x + 1
+}
+pub fn pure_api(x: i64) -> i64 {
+    return unrelated_priv(x)
+}
+fn pause() -> i64 {
+    yield_now()
+    return 10
+}
+fn priv_touch<@w>(s: State@w) -> i64 with @w^ {
+    let r = s.count^
+    yield_now()
+    return r.*
+}
+pub fn touch<@w>(s: State@w) -> i64 with @w^ {
+    return priv_touch(s)
+}
+"#;
+        let lib_enters_serial = r#"
+pub struct State {
+    pub count: i64,
+}
+fn unrelated_priv(x: i64) -> i64 {
+    return x + 1
+}
+pub fn pure_api(x: i64) -> i64 {
+    return unrelated_priv(x)
+}
+fn pause() -> i64 {
+    yield_now()
+    return 10
+}
+fn priv_touch<@w>(s: State@w) -> i64 with @w^ {
+    let v = s.count + 1
+    serial @w {
+        yield_now()
+    }
+    return v
+}
+pub fn touch<@w>(s: State@w) -> i64 with @w^ {
+    return priv_touch(s)
+}
+"#;
+        let caller_src = r#"
+import lib
+pub fn run<@w>(s: lib.State@w) -> i64 with @w^ {
+    return lib.touch(s)
+}
+"#;
+        let ast_caller = parse_mod(caller_src);
+        let file_ids = [0u32, 1];
+        let import_edges = vec![vec![1usize], vec![]];
+
+        let run = |lib_src: &str| {
+            let ast_lib = parse_mod(lib_src);
+            let inputs = vec![
+                ModuleInput {
+                    path: "caller".into(),
+                    ast: &ast_caller,
+                },
+                ModuleInput {
+                    path: "lib".into(),
+                    ast: &ast_lib,
+                },
+            ];
+            let text_fps = vec![
+                Fingerprint::of(caller_src.as_bytes()),
+                Fingerprint::of(lib_src.as_bytes()),
+            ];
+            let texts = [caller_src, lib_src];
+            compute_module_dep_records(&inputs, &file_ids, &text_fps, &texts, &import_edges)
+        };
+
+        let r_v1 = run(lib_safe_v1);
+        let r_unrel = run(lib_unrelated_priv_edit);
+        let r_expr_borrow = run(lib_unsafe_expr_borrow_across_call);
+        let r_borrow = run(lib_unsafe_borrow_across_yield);
+        let r_serial = run(lib_enters_serial);
+
+        assert_eq!(
+            r_v1[1].export_sig_fp, r_unrel[1].export_sig_fp,
+            "editing unrelated private helper must preserve export_sig_fp"
+        );
+        assert_eq!(
+            r_v1[0].dep_iface_fp, r_unrel[0].dep_iface_fp,
+            "editing unrelated private helper must preserve caller dep_iface_fp"
+        );
+        assert_ne!(
+            r_v1[1].export_sig_fp, r_expr_borrow[1].export_sig_fp,
+            "holding domain borrow across `return pause() + r.*` via private helper must invalidate export_sig_fp"
+        );
+        assert_ne!(
+            r_v1[0].dep_iface_fp, r_expr_borrow[0].dep_iface_fp,
+            "holding domain borrow across `return pause() + r.*` via private helper must invalidate downstream caller dep_iface_fp"
+        );
+        assert_ne!(
+            r_v1[1].export_sig_fp, r_borrow[1].export_sig_fp,
+            "holding domain borrow across yield_now must invalidate export_sig_fp even when may_suspend was already true"
+        );
+        assert_ne!(
+            r_v1[0].dep_iface_fp, r_borrow[0].dep_iface_fp,
+            "holding domain borrow across yield_now must invalidate downstream caller dep_iface_fp"
+        );
+        assert_ne!(
+            r_v1[1].export_sig_fp, r_serial[1].export_sig_fp,
+            "entering serial @w inside body must invalidate export_sig_fp"
+        );
+        assert_ne!(
+            r_v1[0].dep_iface_fp, r_serial[0].dep_iface_fp,
+            "entering serial @w inside body must invalidate downstream caller dep_iface_fp"
+        );
+    }
+
+    #[test]
+    fn deeply_nested_20_loops_suspending_fn_hashes_linearly() {
+        // Regression test: 20-deep nested `while` / `loop` blocks inside a suspending
+        // function MUST be fingerprinted in strictly linear O(AST) time (never 2^20).
+        let mut src = String::from(
+            "pub struct State { pub count: i64 }\n\
+             pub fn deep<@w>(s: State@w, n: i64) -> i64 with @w^ {\n\
+                 var acc: i64 = s.count\n",
+        );
+        for d in 0..20 {
+            if d % 2 == 0 {
+                src.push_str(&format!("while n > {d} {{\n"));
+            } else {
+                src.push_str("loop {\n");
+            }
+        }
+        src.push_str("yield_now()\nacc += 1\nbreak\n");
+        for _ in 0..20 {
+            src.push_str("break\n}\n");
+        }
+        src.push_str("return acc\n}\n");
+
+        let ast_mod = parse_mod(&src);
+        let inputs = [ModuleInput {
+            path: "deep".into(),
+            ast: &ast_mod,
+        }];
+        let file_ids = [0u32];
+        let text_fps = [Fingerprint::of(src.as_bytes())];
+        let texts = [src.as_str()];
+        let import_edges = [Vec::new()];
+
+        let t0 = std::time::Instant::now();
+        let recs = compute_module_dep_records(&inputs, &file_ids, &text_fps, &texts, &import_edges);
+        let elapsed = t0.elapsed();
+        assert_eq!(recs.len(), 1);
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "20-deep nested loop suspending fn must hash linearly (< 1s), took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn builtin_type_self_referential_impl_terminates_and_tracks_coherence() {
+        // Regression test: `impl` on builtin types (`str`, `i64`, `Vec<T>`) whose method
+        // signatures reference the same or mutually-recursive builtin types must terminate
+        // immediately in `CoherenceIndex` BFS while still invalidating consumers of that
+        // builtin trait/method and isolating unrelated consumers.
+        let std_like_v1 = r#"
+pub trait StrExt {
+    fn tag_str(self, other: str) -> str with sync;
+}
+impl StrExt for str {
+    fn tag_str(self, other: str) -> str with sync {
+        return self
+    }
+}
+impl i64 {
+    pub fn pair_sum(self, other: i64) -> i64 {
+        return self + other
+    }
+}
+"#;
+        let std_like_v2 = r#"
+pub trait StrExt {
+    fn tag_str(self, other: str) -> str with sync;
+}
+impl i64 {
+    pub fn pair_sum(self, other: i64) -> i64 {
+        return self + other
+    }
+}
+"#;
+        let str_caller = r#"
+import ext
+pub fn use_str(s: str) -> str {
+    return s.tag_str("hi")
+}
+"#;
+        let bool_peer = r#"
+pub fn flip(b: bool) -> bool {
+    return !b
+}
+"#;
+        let ast_caller = parse_mod(str_caller);
+        let ast_peer = parse_mod(bool_peer);
+        let file_ids = [0u32, 1, 2];
+        let import_edges = vec![vec![2usize], vec![], vec![]];
+
+        let run = |ext_src: &str| {
+            let ast_ext = parse_mod(ext_src);
+            let inputs = vec![
+                ModuleInput {
+                    path: "caller".into(),
+                    ast: &ast_caller,
+                },
+                ModuleInput {
+                    path: "peer".into(),
+                    ast: &ast_peer,
+                },
+                ModuleInput {
+                    path: "ext".into(),
+                    ast: &ast_ext,
+                },
+            ];
+            let text_fps = vec![
+                Fingerprint::of(str_caller.as_bytes()),
+                Fingerprint::of(bool_peer.as_bytes()),
+                Fingerprint::of(ext_src.as_bytes()),
+            ];
+            let texts = [str_caller, bool_peer, ext_src];
+            compute_module_dep_records(&inputs, &file_ids, &text_fps, &texts, &import_edges)
+        };
+
+        let r1 = run(std_like_v1);
+        let r2 = run(std_like_v2);
+        assert_ne!(
+            r1[0].dep_iface_fp, r2[0].dep_iface_fp,
+            "removing impl StrExt for str must invalidate str_caller"
+        );
+        assert_eq!(
+            r1[1].dep_iface_fp, r2[1].dep_iface_fp,
+            "removing impl StrExt for str must NOT invalidate unrelated bool_peer"
+        );
+    }
+
+    #[test]
+    fn private_method_shadowing_invalidates_while_private_method_body_edit_reuses() {
+        let core_base = r#"
+pub trait Show {
+    fn tag(self^) -> i64 with sync;
+}
+pub struct Target {
+    pub x: i64,
+    fn existing_priv(self^) -> i64 {
+        return self.x + 1
+    }
+}
+impl Target {
+    fn existing_impl_priv(self^) -> i64 {
+        return self.x + 2
+    }
+}
+impl Show for Target {
+    fn tag(self^) -> i64 with sync {
+        return self.x
+    }
+}
+pub fn make_target(v: i64) -> Target {
+    return Target { x: v }
+}
+"#;
+        // Positive control: editing ONLY the body of existing non-shadowing private inline &
+        // private inherent impl methods must preserve downstream `dep_iface_fp`.
+        let core_priv_body_edit = r#"
+pub trait Show {
+    fn tag(self^) -> i64 with sync;
+}
+pub struct Target {
+    pub x: i64,
+    fn existing_priv(self^) -> i64 {
+        return self.x * 10 + 3
+    }
+}
+impl Target {
+    fn existing_impl_priv(self^) -> i64 {
+        return self.x * 20 + 4
+    }
+}
+impl Show for Target {
+    fn tag(self^) -> i64 with sync {
+        return self.x
+    }
+}
+pub fn make_target(v: i64) -> Target {
+    return Target { x: v }
+}
+"#;
+        // Shadowing via inline private method `fn tag(self^)` inside `struct Target`
+        let core_add_inline_shadow = r#"
+pub trait Show {
+    fn tag(self^) -> i64 with sync;
+}
+pub struct Target {
+    pub x: i64,
+    fn existing_priv(self^) -> i64 {
+        return self.x + 1
+    }
+    fn tag(self^) -> i64 {
+        return 99
+    }
+}
+impl Target {
+    fn existing_impl_priv(self^) -> i64 {
+        return self.x + 2
+    }
+}
+impl Show for Target {
+    fn tag(self^) -> i64 with sync {
+        return self.x
+    }
+}
+pub fn make_target(v: i64) -> Target {
+    return Target { x: v }
+}
+"#;
+        // Shadowing via separate inherent `impl Target` private method `fn tag(self^)`
+        let core_add_impl_shadow = r#"
+pub trait Show {
+    fn tag(self^) -> i64 with sync;
+}
+pub struct Target {
+    pub x: i64,
+    fn existing_priv(self^) -> i64 {
+        return self.x + 1
+    }
+}
+impl Target {
+    fn existing_impl_priv(self^) -> i64 {
+        return self.x + 2
+    }
+    fn tag(self^) -> i64 {
+        return 99
+    }
+}
+impl Show for Target {
+    fn tag(self^) -> i64 with sync {
+        return self.x
+    }
+}
+pub fn make_target(v: i64) -> Target {
+    return Target { x: v }
+}
+"#;
+        let consumer_src = r#"
+import core
+pub fn read(v: i64) -> i64 {
+    let t = core.make_target(v)
+    return t.tag()
+}
+"#;
+        let ast_consumer = parse_mod(consumer_src);
+        let file_ids = [0u32, 1];
+        let import_edges = vec![vec![1usize], vec![]];
+
+        let run = |core_src: &str| {
+            let ast_core = parse_mod(core_src);
+            let inputs = vec![
+                ModuleInput {
+                    path: "consumer".into(),
+                    ast: &ast_consumer,
+                },
+                ModuleInput {
+                    path: "core".into(),
+                    ast: &ast_core,
+                },
+            ];
+            let text_fps = vec![
+                Fingerprint::of(consumer_src.as_bytes()),
+                Fingerprint::of(core_src.as_bytes()),
+            ];
+            let texts = [consumer_src, core_src];
+            compute_module_dep_records(&inputs, &file_ids, &text_fps, &texts, &import_edges)
+        };
+
+        let r_base = run(core_base);
+        let r_body = run(core_priv_body_edit);
+        let r_inline = run(core_add_inline_shadow);
+        let r_impl = run(core_add_impl_shadow);
+
+        assert_eq!(
+            r_base[0].dep_iface_fp, r_body[0].dep_iface_fp,
+            "editing bodies of existing non-shadowing private methods must preserve consumer dep_iface_fp"
+        );
+        assert_ne!(
+            r_base[0].dep_iface_fp, r_inline[0].dep_iface_fp,
+            "adding private inline method `tag` on Target must invalidate consumer dep_iface_fp"
+        );
+        assert_ne!(
+            r_base[0].dep_iface_fp, r_impl[0].dep_iface_fp,
+            "adding private inherent impl method `tag` on Target must invalidate consumer dep_iface_fp"
+        );
+    }
+
+    #[test]
+    fn explicit_numeric_literal_suffix_u8_tracks_builtin_coherence() {
+        let core_v1 = r#"
+pub trait Show {
+    fn tag(self^) -> i64 with sync;
+}
+impl Show for u8 {
+    fn tag(self^) -> i64 with sync {
+        return 11
+    }
+}
+"#;
+        let core_add_unrelated_u16 = r#"
+pub trait Show {
+    fn tag(self^) -> i64 with sync;
+}
+impl Show for u8 {
+    fn tag(self^) -> i64 with sync {
+        return 11
+    }
+}
+impl Show for u16 {
+    fn tag(self^) -> i64 with sync {
+        return 22
+    }
+}
+"#;
+        let core_remove_u8 = r#"
+pub trait Show {
+    fn tag(self^) -> i64 with sync;
+}
+"#;
+        // Consumer never names `u8` or `Show` — ONLY uses the suffixed literal `7u8` and `.tag()`.
+        let consumer_src = r#"
+import core
+pub fn read_u8() -> i64 {
+    let x = 7u8
+    return x.tag()
+}
+"#;
+        let ast_consumer = parse_mod(consumer_src);
+        let file_ids = [0u32, 1];
+        let import_edges = vec![vec![1usize], vec![]];
+
+        let run = |core_src: &str| {
+            let ast_core = parse_mod(core_src);
+            let inputs = vec![
+                ModuleInput {
+                    path: "consumer".into(),
+                    ast: &ast_consumer,
+                },
+                ModuleInput {
+                    path: "core".into(),
+                    ast: &ast_core,
+                },
+            ];
+            let text_fps = vec![
+                Fingerprint::of(consumer_src.as_bytes()),
+                Fingerprint::of(core_src.as_bytes()),
+            ];
+            let texts = [consumer_src, core_src];
+            compute_module_dep_records(&inputs, &file_ids, &text_fps, &texts, &import_edges)
+        };
+
+        let r_v1 = run(core_v1);
+        let r_u16 = run(core_add_unrelated_u16);
+        let r_rm = run(core_remove_u8);
+
+        assert_ne!(
+            r_v1[0].dep_iface_fp, r_rm[0].dep_iface_fp,
+            "removing `impl Show for u8` must invalidate consumer that only wrote `7u8`"
+        );
+        // Note: `consumer` references `Show` via `u8 -> Show::tag`, so `impl Show for u16`
+        // lands in `trait_buckets[Show]` (sound!). Check an unrelated trait on `u16` hits cache:
+        let core_add_unrelated_trait_u16 = r#"
+pub trait Show {
+    fn tag(self^) -> i64 with sync;
+}
+pub trait Other {
+    fn other(self^) -> i64 with sync;
+}
+impl Show for u8 {
+    fn tag(self^) -> i64 with sync {
+        return 11
+    }
+}
+impl Other for u16 {
+    fn other(self^) -> i64 with sync {
+        return 33
+    }
+}
+"#;
+        let core_base_with_other = r#"
+pub trait Show {
+    fn tag(self^) -> i64 with sync;
+}
+pub trait Other {
+    fn other(self^) -> i64 with sync;
+}
+impl Show for u8 {
+    fn tag(self^) -> i64 with sync {
+        return 11
+    }
+}
+"#;
+        let r_other_base = run(core_base_with_other);
+        let r_other_u16 = run(core_add_unrelated_trait_u16);
+        assert_eq!(
+            r_other_base[0].dep_iface_fp, r_other_u16[0].dep_iface_fp,
+            "adding `impl Other for u16` must NOT invalidate consumer that only wrote `7u8`"
+        );
+        let _ = r_u16;
+    }
+
+    #[test]
+    fn five_hundred_chained_scope_generic_fns_hash_linearly_and_track_tail_edits() {
+        // Regression test for P2: 500 chained scope-generic public functions `f_0 -> f_1 -> ... -> f_499`
+        // must be fingerprinted in strictly O(AST + V + E) time (via Tarjan SCC + 32-byte memoized
+        // digests, never O(N^2) body re-hashing) AND editing `f_499` must invalidate `f_0`.
+        let make_chain = |tail_delta: i64, unrelated_delta: i64| -> String {
+            let mut src = format!(
+                "pub struct State {{ pub count: i64 }}\n\
+                 fn unrelated_priv(x: i64) -> i64 {{ return x + {unrelated_delta} }}\n\
+                 pub fn unrelated_api(x: i64) -> i64 {{ return unrelated_priv(x) }}\n"
+            );
+            for i in 0..499 {
+                src.push_str(&format!(
+                    "pub fn f_{i}<@w>(s: State@w) -> i64 with @w^ {{ return f_{}(s) }}\n",
+                    i + 1
+                ));
+            }
+            src.push_str(&format!(
+                "pub fn f_499<@w>(s: State@w) -> i64 with @w^ {{ return s.count + {tail_delta} }}\n"
+            ));
+            src
+        };
+
+        let src_v1 = make_chain(1, 10);
+        let src_v1_unrel = make_chain(1, 20);
+        let src_v2_tail = make_chain(2, 10);
+
+        let ast_v1 = parse_mod(&src_v1);
+        let ast_v1_unrel = parse_mod(&src_v1_unrel);
+        let ast_v2_tail = parse_mod(&src_v2_tail);
+
+        let hash_one = |ast_mod: &ast::Module, src: &str| {
+            let inputs = [ModuleInput {
+                path: "chain".into(),
+                ast: ast_mod,
+            }];
+            let file_ids = [0u32];
+            let text_fps = [Fingerprint::of(src.as_bytes())];
+            let texts = [src];
+            let import_edges = [Vec::new()];
+            compute_module_dep_records(&inputs, &file_ids, &text_fps, &texts, &import_edges)
+        };
+
+        let t0 = std::time::Instant::now();
+        let r_v1 = hash_one(&ast_v1, &src_v1);
+        let elapsed = t0.elapsed();
+        let r_unrel = hash_one(&ast_v1_unrel, &src_v1_unrel);
+        let r_tail = hash_one(&ast_v2_tail, &src_v2_tail);
+
+        eprintln!(
+            "[G10.9 P2] 500-fn scope-generic chain compute_module_dep_records: {:.2} ms",
+            elapsed.as_secs_f64() * 1000.0
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "500-fn scope-generic chain must hash linearly (< 500ms), took {elapsed:?}"
+        );
+        assert_eq!(
+            r_v1[0].export_sig_fp, r_unrel[0].export_sig_fp,
+            "editing unrelated private fn must preserve chain export_sig_fp"
+        );
+        assert_ne!(
+            r_v1[0].export_sig_fp, r_tail[0].export_sig_fp,
+            "editing tail `f_499` body must invalidate chain export_sig_fp"
+        );
+
+        // Also directly check that `f_0`'s own SCC digest in `ModulePrivateCallees` changed when `f_499` changed!
+        let ast::ItemKind::Function(f0_v1) = &ast_v1.items[3].kind else {
+            panic!("expected f_0 function item");
+        };
+        let ast::ItemKind::Function(f0_v2) = &ast_v2_tail.items[3].kind else {
+            panic!("expected f_0 function item");
+        };
+        let pc_v1 = ModulePrivateCallees::build(&ast_v1, &src_v1);
+        let pc_v2 = ModulePrivateCallees::build(&ast_v2_tail, &src_v2_tail);
+        let mut h1 = FingerprintBuilder::new();
+        let mut h2 = FingerprintBuilder::new();
+        pc_v1.hash_reachable_callees(f0_v1, &mut h1);
+        pc_v2.hash_reachable_callees(f0_v2, &mut h2);
+        assert_ne!(
+            h1.digest(),
+            h2.digest(),
+            "editing `f_499` body must transitively change `f_0`'s memoized SCC callee digest"
         );
     }
 }
