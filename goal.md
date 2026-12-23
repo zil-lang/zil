@@ -18,11 +18,11 @@
 | **G2** | 泛型、Trait 与闭包协议 | ✅ 已就绪 | 名义 trait/supertrait、关联项、默认/泛型方法、定义期检查、lending、高阶 `for<@a>`、`#Trait` 匿名泛型/一般不透明返回、`Fn^`/`Fn~`/`Fn` + 借用转发 + `var` 形参、`F.Output` 投影与受限跨包 Implied Bounds（**G2.5 / G2.6 已合入**） | 保持稳定 | 一般关联投影与任意 `Self` 常量求值 |
 | **G3** | 所有权、借用与域模型 | 🔄 0.10 升级 | 隐式移动、`Drop`、`Linear`/`?Linear`、`T@p` + `struct @S`（原生/`: u32`/`: u16`）、并入块 `@g {}`、跨包 `with` 有效签名、`Cell<T>`、TBAA | 标量域安置（`0@w`）与 `Pool<T>` 异步静止配合（**G3.6**） | 更深嵌套投影与放宽 Alpha profile 静态上限 |
 | **G4** | 编译期计算与元编程 | 🟠 部分实现 | `#(expr)`、`#{ yield }`、常量泛型 `#N: Type`、`#name { ... }` 语法扩展、冻结上下文与独立 CT 核验 | 保持稳定（`#` 前缀与 `#Trait` 无歧义共存） | `#if`/`#for`/`#emit`/`#splice` 完整展开、`#[cfg]`、高级 CT 反射 |
-| **G5** | 动态抽象与异构派发 | 🔄 0.10 升级 | 借入 `dyn Trait^`/`~`、`Box<dyn Trait>`（`box_new`）、非染色可挂起 `dyn` 派发与实现见证核验、三层方法级 `dyn` 兼容（无 `?Sized`，**G5.4 已合入**） | 一等域动态指针 `dyn Trait@p`（**G5.5**） | `dyn` 常量泛型实参、可挂起薄函数指针 |
-| **G6** | 语义内核与独立安全核验 | ✅ 已就绪 | `zil-semantics` 单一规则源 + `zil-check` 独立证书/保真/CT 原定义核验；状态协议、`Replace`/`Store`/`Task`/`Cancel` 联合语义闭环 | 补齐 `dyn Trait@p`（**G6.4**）与 `serial @w {}` 全交权点借用/泛型条件域固定核验（**G6.5**） | 放宽 Alpha profile 上限（64 态/4 层路径等） |
+| **G5** | 动态抽象与异构派发 | ✅ 已就绪 | 借入 `dyn Trait^`/`~`、`Box<dyn Trait>`（`box_new`）、非染色可挂起 `dyn` 派发与实现见证核验、三层方法级 `dyn` 兼容（无 `?Sized`，**G5.4 已合入**）、一等域动态指针 `dyn Trait@p` 与统一 `ScopeAccessContract`（**G5.5 已合入**） | 保持稳定 | `dyn` 常量泛型实参、可挂起薄函数指针 |
+| **G6** | 语义内核与独立安全核验 | ✅ 已就绪 | `zil-semantics` 单一规则源 + `zil-check` 独立证书/保真/CT 原定义核验；状态协议、`Replace`/`Store`/`Task`/`Cancel` 与 `dyn Trait@p` 域权限合同闭环（**G6.4 已合入**） | 补齐 `serial @w {}` 全交权点借用与跨包条件域借用核验（**G6.5**） | 放宽 Alpha profile 上限（64 态/4 层路径等） |
 | **G7** | 外部接口、C ABI 与裸指针 | ✅ 已就绪 | `T^&`/`T~&`/`c_void`（含空指针 niche）、`unsafe` 深度核验、Linux SysV & Win64 MSVC C ABI、`c_with_callback`、`AsyncRegistration` | 保持零退化 | 跨线程借入捕获回调、非 x86_64 目标 ABI |
-| **G8** | 非染色无栈异步与并发 | 🔄 0.10 升级 | 自动挂起推导（含分支作用域与直接表达式回调）、双 ABI 稳定帧、无锁 Vyukov M:N 调度与统一 Dekker 回收、`Chan`、`go`/`select`/`sync`/`for` `close`、零堆/裸机/RAM 上界、仿射 `Mutex`/原子 | 词法串行执行器 `serial @w {}`、不透明返回 `Close` 与惰性异步效果（**G8.7**） | 更复杂跨模块无栈组合与泛型并发派生细节 |
-| **G9** | 标准库与 ZUI | 🟠 部分实现 | `Vec`/`Pool`/`Cell`/UTF-8 & `Str<@a>`/`iter`（`Map<I, F>`/`Filter<I, F>`）/`cmp`（`Eq`/`Hash`/`Ord`）/`HashMap`/`HashSet`/`graph`/`buffered_io`/`fs`/`path`/`env`/`time`/异步 `net` TCP+UDP；软件 UI 核（**G9.7 已合入**） | 事件并发策略、ZUI 端到端示例与 Rust 对照（**G9.8**） | `G9.4–G9.6` ZUI（OS 窗口/GPU/字体/IME/应用层）、TLS/Unicode 排版 |
+| **G8** | 非染色无栈异步与并发 | 🔄 0.10 升级 | 自动挂起推导（含分支作用域、直接表达式回调与 THIR 动态回调）、双 ABI 稳定帧、无锁 Vyukov M:N 调度与统一 Dekker 回收、`Chan`、`go`/`select`/`sync`/`for` `close`、零堆/裸机/RAM 上界、仿射 `Mutex`/原子 | 词法串行执行器 `serial @w {}`、不透明返回 `Close` 与惰性异步效果（**G8.7**） | 更复杂跨模块无栈组合与泛型并发派生细节 |
+| **G9** | 标准库与 ZUI | 🟠 部分实现 | `Vec`/`Pool`/`Cell`/UTF-8 & `Str<@a>`/`iter`（`Map<I, F>`/`Filter<I, F>`）/`cmp`（`Eq`/`Hash`/`Ord`）/`HashMap`/`HashSet`/`graph`/`buffered_io`/`fs`/`path`/`env`/`time`/异步 `net` TCP+UDP；软件 UI 核（**G9.7 已合入**） | ZUI 虚拟列表异步搜索（无头 + Win32 宿主）与 Rust 对照（**G9.8**） | `G9.4–G9.6` ZUI（OS 窗口/GPU/字体/IME/应用层）、TLS/Unicode 排版 |
 | **G10** | 工具链、性能与产品交付 | 🔄 0.10 性能 | Linux x86_64 & Win64 双后端（LLVM 23 + Clang）、8 类日常应用、常驻/语义/对象缓存、双平台 `v0.9.1` 发布、异步与编译吞吐基线 | `v0.10.0` 发版（**G10.8**）、细粒度增量失效拆分（**G10.9**）、布局/合同等价泛型共享与预算特化（**G10.10**） | LSP/格式化器/包生态、macOS/ARM64、`G10.6` 终态产品门（`1.0.0`） |
 
 ---
@@ -31,9 +31,8 @@
 
 | 编号 | 事项 | 分支 / PR | 当前状态 | 退出条件 |
 | --- | --- | --- | --- | --- |
-| **G5.5 / G6.4** | 一等域动态指针 `dyn Trait@p` | `feat/010-dyn-trait-scope-ptr` · [#255](https://github.com/zil-lang/zil/pull/255) | 🟢 双平台 CI 全绿，待终审合入 | 统一 `ScopeAccessContract`、THIR 挂起摘要、Wire v6 / ABI v19，待合入 `main` |
-| **G3.6 / G6.5 / G8.7** | 词法串行执行器 `serial @w {}` | `feat/010-serial-scope-executor` · [#257](https://github.com/zil-lang/zil/pull/257) | 🟡 堆叠于 `#255`，本地全门+TSAN/ASAN 通过 | `#255` 合入后切基 `main` 跑双平台 CI 并验收 |
-| **G9.8** | ZUI 虚拟列表异步搜索应用 | `feat/010-zui-vlist` · [#256](https://github.com/zil-lang/zil/pull/256) | 🟡 堆叠于 `#255`，本地双后端通过 | `#255` 合入后切基 `main` 跑双平台 CI（含 Win32 宿主验证） |
+| **G3.6 / G6.5 / G8.7** | 词法串行执行器 `serial @w {}` | `feat/010-serial-scope-executor` · [#259](https://github.com/zil-lang/zil/pull/259)（承接 `#257`） | 🟢 基于 `main`，双平台 CI 全绿，待终审合入 | THIR `domain_borrow_deps` + 无界 65+ 域来源核验 + ASAN/TSAN 通过，待合入 `main` |
+| **G9.8** | ZUI 虚拟列表异步搜索应用 | `feat/010-zui-vlist` · [#258](https://github.com/zil-lang/zil/pull/258)（承接 `#256`） | 🟢 基于 `main`，双平台 CI 全绿，待终审合入 | 无头 + Win32 真实窗口飞行中取消验证通过，待合入 `main` |
 
 ---
 
@@ -43,7 +42,7 @@
 
 | 编号 | 事项 | 规划分支 | 核心范围 |
 | --- | --- | --- | --- |
-| **G9.8 / G10.8** | ZUI 接入 `serial @w {}`、Rust 对照与 `v0.10.0` 发版 | `feat/010-zui-e2e-and-release` | 合并 `#255`→`#257`→`#256` 后用 `serial @w {}` 简化 ZUI 事件循环 + Rust 对照基准 + 签发 `v0.10.0` |
+| **G9.8 / G10.8** | ZUI 接入 `serial @w {}`、Rust 对照与 `v0.10.0` 发版 | `feat/010-zui-e2e-and-release` | 合并 `#258`、`#259` 后用 `serial @w {}` 简化 ZUI 事件循环 + Rust 对照基准 + 签发 `v0.10.0` |
 
 ### 第三阶段 — 编译性能专项
 
@@ -58,6 +57,7 @@
 
 | 完成项 | 关联域 | PR | 提交 |
 | --- | --- | --- | --- |
+| 一等域动态指针 `dyn Trait@p`、动态可调用对象与统一 `ScopeAccessContract`（`G5.5`/`G6.4`） | G5 / G6 / G8 | [#255](https://github.com/zil-lang/zil/pull/255) | `688e055` |
 | `F.Output` 投影、受限跨包 Implied Bounds、三层方法级 `dyn` 兼容与 `std.cmp` 容器刷新（`G2.6`/`G5.4`/`G9.7`） | G2 / G5 / G9 | [#254](https://github.com/zil-lang/zil/pull/254) | `dc411da` |
 | 严格一元管道、后置 `match` 表达式、`Fn^`/`Fn~`/`Fn` + `var` + 借用转发、`#Trait` 与异步回收/分支挂起摘要加固（`G1.5`/`G2.5`） | G1 / G2 / G8 | [#253](https://github.com/zil-lang/zil/pull/253) | `1b63e36` |
 | `0.10.0` / `ZIL-0.10` 升版与 `spec/` 碎文件收编（`1 主 + 3 专题`） | G1–G10 | [#251](https://github.com/zil-lang/zil/pull/251) | `b5505f0` |
@@ -65,7 +65,6 @@
 | 同步方法增量失效粒度优化、测试收紧与双平台 `v0.9.1` 签发（`V3-A`/`V3-B`） | G10 | [#249](https://github.com/zil-lang/zil/pull/249) | `e454eb9` |
 | `SyncOnly` 待交付结果拒绝与 `TaskGroup` 并发父任务峰值收紧（`P0-N`） | G6 / G8 | [#248](https://github.com/zil-lang/zil/pull/248) | `438aa76` |
 | `Cell` 借用解耦、`SyncOnly`/效果追踪补齐与回归加固（`P0-M2`） | G3 / G8 | [#247](https://github.com/zil-lang/zil/pull/247) | `2d71033` |
-| 静态异步容量证明统一与异尺寸宿主 slab 上界收紧（`P0-M1`） | G8 | [#246](https://github.com/zil-lang/zil/pull/246) | `05f6c58` |
 
 ---
 
