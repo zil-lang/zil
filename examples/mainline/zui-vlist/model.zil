@@ -30,6 +30,42 @@ pub fn clone_string(src: string.String^) -> string.String {
     }
 }
 
+pub fn append_query_char(q: string.String~, ch: u8) -> bool {
+    if ch < 32u8 || ch > 126u8 {
+        return false
+    }
+    string.push_scalar(q, i32(ch), string_byte_limit()) match {
+        .ok(_) => { return true }
+        .err(_) => { return false }
+    }
+}
+
+pub fn pop_query_char(q: string.String~) -> bool {
+    let len = string.scalar_len(q)
+    if len <= 0 {
+        return false
+    }
+    string.truncate(q, len - 1) match {
+        .ok(_) => { return true }
+        .err(_) => { return false }
+    }
+}
+
+pub fn string_eq_bytes(value: string.String^, expected: [u8]^) -> bool {
+    let actual = string.as_bytes(value)
+    if actual.len() != expected.len() {
+        return false
+    }
+    var i: i64 = 0
+    while i < actual.len() {
+        if actual[i] != expected[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
 pub fn build_catalog(count: i64) -> Vec<CatalogItem> {
     var items: Vec<CatalogItem> = Vec.new()
     let _ = items.reserve(count)
@@ -404,6 +440,50 @@ impl<@c> Viewport<@c> {
         }
         return (-1, -1)
     }
+
+    // Materializes display rows directly from live `RowWidget`s in `self.pool`.
+    pub fn snapshot_visible_rows(
+        self^,
+        items: Vec<CatalogItem>^,
+        frame: layout.FrameLayout,
+    ) -> Vec<VisibleRowDisplay> {
+        var out: Vec<VisibleRowDisplay> = Vec.new()
+        let _ = out.reserve(self.visible.len())
+        var i: i64 = 0
+        while i < self.visible.len() {
+            let slot = self.visible.at(i).*
+            snap: {
+                self.pool.get(slot.key) match {
+                    Option.Some(rw) => {
+                        let bounds = layout.row_rect(frame^, rw.match_pos)
+                        let label = if rw.item_index >= 0 && rw.item_index < items.len() {
+                            clone_string(items.at(rw.item_index).label^)
+                        } else {
+                            make_string("<invalid>")
+                        }
+                        out.push(VisibleRowDisplay {
+                            match_pos: rw.match_pos,
+                            item_index: rw.item_index,
+                            selected: rw.selected,
+                            bounds: bounds,
+                            label: label,
+                        })
+                    }
+                    Option.None() => {}
+                }
+            }
+            i += 1
+        }
+        return out
+    }
+}
+
+pub struct VisibleRowDisplay {
+    pub match_pos: i64;
+    pub item_index: i64;
+    pub selected: bool;
+    pub bounds: ui_layout.Rect;
+    pub label: string.String;
 }
 
 // Renders scope-allocated window chrome widgets (`Vec<dyn Widget@w>`) with zero heap allocation.

@@ -3,14 +3,17 @@
 //! ZUI Virtual List with Async Search application (`examples/mainline/zui-vlist/`).
 //!
 //! Exercises:
+//! - Unified `event_loop.AppController<@c>` shared by both `main.zil` and `win32_host.zil`
 //! - 10,000-item deterministic catalog virtualized through `Pool<RowWidget<@c>>`
-//!   and `Vec<VisibleSlot<@pool>>` (only ~16-20 visible rows materialized at once)
-//! - Scope-allocated chrome widgets (`Vec<dyn Widget@w>`) and `(dyn Fn~)@w` / `(dyn Fn^)@w`
-//!   callbacks (zero heap per widget/callback)
-//! - `std.ui_layout` deterministic frame & scrollbar geometry
-//! - `std.task` chunked async search with monotonic `query_gen` superseding and `select`
+//!   and `Vec<VisibleSlot<@self.pool>>` (only ~16-20 visible rows materialized at once)
+//! - Scope-allocated chrome widgets (`Vec<dyn Widget@w>`) and `(dyn Fn^)@w`
+//!   selection callbacks (zero heap per widget/callback)
+//! - `std.ui_layout` deterministic frame & scrollbar geometry + `layout.hit_test_row`
+//! - Multi-character query editing (`'4'` -> 1,111 matches, `'2'` -> `"42"` -> 111 matches,
+//!   `Backspace` -> `"4"` -> 1,111 matches) with `std.task` chunked async search & `query_gen` superseding
 //! - Mid-search `CloseWindow` cancellation, quiescence, and exact `rows_created == rows_destroyed`
-//! - Win32 GDI interactive host (`win32_host.zil`) full semantic + independent `zil-check` verification
+//! - Win32 GDI host (`win32_host.zil`) full semantic + independent `zil-check` verification
+//!   on host & `win64` profiles, plus native Windows `Stage::Build` + `ZIL_ZUI_WIN32_SMOKE=1` run
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -126,4 +129,63 @@ fn zui_vlist_win32_host_verifies_cleanly() {
             "expected independent verify run ({label}) for win32_host.zil"
         );
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn zui_vlist_win32_host_builds_links_and_runs_smoke_dual_backend() {
+    let dir = temp_dir("win32-host");
+    let entry = repo_root().join("examples/mainline/zui-vlist/win32_host.zil");
+
+    for (label, backend, opt) in dual_configs() {
+        let exe = dir.join(format!("zui-vlist-win32-{label}.exe"));
+        let mut session = CompilationSession::new();
+        let opts = CompileOptions {
+            stop_after: Stage::Build,
+            optimization: opt,
+            backend,
+            output: Some(exe.clone()),
+            codegen: CodegenOptions { units: 1, jobs: 1 },
+            ..CompileOptions::default()
+        };
+        let report = session.compile_path(&entry, &opts);
+        assert_eq!(
+            report.status,
+            ResultCategory::Success,
+            "Win32 Stage::Build failed for {} ({label}): {:?}",
+            entry.display(),
+            report.diagnostics
+        );
+        assert_eq!(
+            report.verification_runs, 1,
+            "expected independent verify run ({label}) for win32_host.zil"
+        );
+        assert!(
+            exe.is_file(),
+            "expected linked Windows executable at {} ({label})",
+            exe.display()
+        );
+
+        let out = Command::new(&exe)
+            .env("ZIL_ZUI_WIN32_SMOKE", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap_or_else(|e| panic!("failed to run {}: {e}", exe.display()));
+        assert!(
+            out.stderr.is_empty(),
+            "unexpected stderr from win32_host smoke ({label}): {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "win32_host automated smoke failed ({label}): exit={:?} stdout={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

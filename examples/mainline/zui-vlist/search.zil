@@ -41,9 +41,45 @@ impl SearchMetrics {
     }
 }
 
+fn is_all_ascii_digits(bytes: [u8]^) -> bool {
+    if bytes.len() == 0 {
+        return false
+    }
+    var i: i64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn has_item_prefix_digits(label_bytes: [u8]^, digits: [u8]^) -> bool {
+    if label_bytes.len() < 5 + digits.len() {
+        return false
+    }
+    if label_bytes[0] != 105u8 || label_bytes[1] != 116u8 || label_bytes[2] != 101u8 || label_bytes[3] != 109u8 || label_bytes[4] != 95u8 {
+        return false
+    }
+    var i: i64 = 0
+    while i < digits.len() {
+        if label_bytes[5 + i] != digits[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
 pub fn matches_query(item: model.CatalogItem^, query: string.String^) -> bool {
     if string.is_empty(query) {
         return true
+    }
+    let q_bytes = string.as_bytes(query)
+    if is_all_ascii_digits(q_bytes) {
+        return has_item_prefix_digits(string.as_bytes(item.label^), q_bytes)
     }
     let hay = string.as_str(item.label^)
     let needle = string.as_str(query)
