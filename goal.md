@@ -22,7 +22,7 @@
 | **G6** | 语义内核与独立安全核验 | ✅ 已就绪 | `zil-semantics` 单一规则源 + `zil-check` 独立证书/保真/CT 原定义核验；状态协议、`Replace`/`Store`/`Task`/`Cancel` 与 `dyn Trait@p` 域权限合同闭环（**G6.4 已合入**） | 补齐 `serial @w {}` 全交权点借用与跨包条件域借用核验（**G6.5**） | 放宽 Alpha profile 上限（64 态/4 层路径等） |
 | **G7** | 外部接口、C ABI 与裸指针 | ✅ 已就绪 | `T^&`/`T~&`/`c_void`（含空指针 niche）、`unsafe` 深度核验、Linux SysV & Win64 MSVC C ABI、`c_with_callback`、`AsyncRegistration` | 保持零退化 | 跨线程借入捕获回调、非 x86_64 目标 ABI |
 | **G8** | 非染色无栈异步与并发 | 🔄 0.10 升级 | 自动挂起推导（含分支作用域、直接表达式回调与 THIR 动态回调）、双 ABI 稳定帧、无锁 Vyukov M:N 调度与统一 Dekker 回收、`Chan`、`go`/`select`/`sync`/`for` `close`、零堆/裸机/RAM 上界、仿射 `Mutex`/原子 | 词法串行执行器 `serial @w {}`、不透明返回 `Close` 与惰性异步效果（**G8.7**） | 更复杂跨模块无栈组合与泛型并发派生细节 |
-| **G9** | 标准库与 ZUI | 🟠 部分实现 | `Vec`/`Pool`/`Cell`/UTF-8 & `Str<@a>`/`iter`（`Map<I, F>`/`Filter<I, F>`）/`cmp`（`Eq`/`Hash`/`Ord`）/`HashMap`/`HashSet`/`graph`/`buffered_io`/`fs`/`path`/`env`/`time`/异步 `net` TCP+UDP；软件 UI 核（**G9.7 已合入**） | ZUI 虚拟列表异步搜索（无头 + Win32 宿主）与 Rust 对照（**G9.8**） | `G9.4–G9.6` ZUI（OS 窗口/GPU/字体/IME/应用层）、TLS/Unicode 排版 |
+| **G9** | 标准库与 ZUI | 🟠 部分实现 | `Vec`/`Pool`/`Cell`/UTF-8 & `Str<@a>`/`iter`（`Map<I, F>`/`Filter<I, F>`）/`cmp`（`Eq`/`Hash`/`Ord`）/`HashMap`/`HashSet`/`graph`/`buffered_io`/`fs`/`path`/`env`/`time`/异步 `net` TCP+UDP；软件 UI 核（**G9.7**）与 ZUI 虚拟列表异步搜索（无头 + Win32 宿主，**G9.8 基础已合入**） | ZUI 接入 `serial @w {}`、扩大组件/布局/绘制与 Rust 对照（**G9.8**） | `G9.4–G9.6` ZUI（OS 窗口/GPU/字体/IME/应用层）、TLS/Unicode 排版 |
 | **G10** | 工具链、性能与产品交付 | 🔄 0.10 性能 | Linux x86_64 & Win64 双后端（LLVM 23 + Clang）、8 类日常应用、常驻/语义/对象缓存、双平台 `v0.9.1` 发布、异步与编译吞吐基线 | `v0.10.0` 发版（**G10.8**）、细粒度增量失效拆分（**G10.9**）、布局/合同等价泛型共享与预算特化（**G10.10**） | LSP/格式化器/包生态、macOS/ARM64、`G10.6` 终态产品门（`1.0.0`） |
 
 ---
@@ -31,24 +31,23 @@
 
 | 编号 | 事项 | 分支 / PR | 当前状态 | 退出条件 |
 | --- | --- | --- | --- | --- |
-| **G3.6 / G6.5 / G8.7** | 词法串行执行器 `serial @w {}` | `feat/010-serial-scope-executor` · [#259](https://github.com/zil-lang/zil/pull/259)（承接 `#257`） | 🟢 基于 `main`，双平台 CI 全绿，待终审合入 | THIR `domain_borrow_deps` + 无界 65+ 域来源核验 + ASAN/TSAN 通过，待合入 `main` |
-| **G9.8** | ZUI 虚拟列表异步搜索应用 | `feat/010-zui-vlist` · [#258](https://github.com/zil-lang/zil/pull/258)（承接 `#256`） | 🟢 基于 `main`，双平台 CI 全绿，待终审合入 | 无头 + Win32 真实窗口飞行中取消验证通过，待合入 `main` |
+| **G3.6 / G6.5 / G8.7** | 词法串行执行器 `serial @w {}` | `feat/010-serial-scope-executor` · [#259](https://github.com/zil-lang/zil/pull/259)（承接 `#257`） | 🟢 基于最新 `main`（`57a5e6f`），双平台 CI 全绿，待终审合入 | THIR `domain_borrow_deps` 含 `break`/`continue`/`return`/`!`/`TaskScope` 清理展开 + 无界 65+ 域来源核验 + ASAN/TSAN 通过，待合入 `main` |
 
 ---
 
 ## 三、待办队列（`0.10` 路线，沿用 `G1`–`G10` 编号）
 
-### 第二阶段 — 收尾与 `v0.10.0` 发版
+### 第二阶段 — ZUI 深化、`serial @w {}` 集成与 `v0.10.0` 发版
 
 | 编号 | 事项 | 规划分支 | 核心范围 |
 | --- | --- | --- | --- |
-| **G9.8 / G10.8** | ZUI 接入 `serial @w {}`、Rust 对照与 `v0.10.0` 发版 | `feat/010-zui-e2e-and-release` | 合并 `#258`、`#259` 后用 `serial @w {}` 简化 ZUI 事件循环 + Rust 对照基准 + 签发 `v0.10.0` |
+| **G9.8 / G10.8** | ZUI 接入 `serial @w {}`、组件扩展、Rust 对照与 `v0.10.0` 发版 | `feat/010-zui-e2e-and-release` | `#259` 合入后将 `serial @w {}` 接入 ZUI 真实事件循环 + 扩大组件/布局/绘制适配 + Rust 对照基准与编译成本评估 + 签发 `v0.10.0` |
 
 ### 第三阶段 — 编译性能专项
 
 | 编号 | 事项 | 规划分支 | 核心范围 |
 | --- | --- | --- | --- |
-| **G10.9** | 细粒度增量失效 | `perf/010-incremental-export-isolation` | 拆分 `incremental.rs` `global_coherence_fp` 为 per-trait/per-type 粒度；隔离导出内联体与普通实现体，压降私有改动跨模块失效 |
+| **G10.9** | 细粒度增量失效 | `perf/010-incremental-export-isolation` | 拆分 `incremental.rs` `global_coherence_fp` 为 per-trait/per-type 粒度；统一 `domain_borrow_deps` 与模块导出指纹；隔离导出内联体与普通实现体 |
 | **G10.10** | 泛型代码共享与预算特化 | `perf/010-generic-sharing-and-spec` | 布局/合同等价泛型共享（域擦除 + 同布局共享）；预算化 quick-specialize 与 stdlib O3 / 业务 Dev 混合链接对照评测 |
 
 ---
@@ -57,6 +56,7 @@
 
 | 完成项 | 关联域 | PR | 提交 |
 | --- | --- | --- | --- |
+| ZUI 虚拟列表异步搜索应用（无头 + Win32 真实窗口飞行中取消实证、`print.rs` `Fn^`/`Fn~` 回环修复，**G9.8**） | G9 / G1 | [#258](https://github.com/zil-lang/zil/pull/258) | `57a5e6f` |
 | 一等域动态指针 `dyn Trait@p`、动态可调用对象与统一 `ScopeAccessContract`（`G5.5`/`G6.4`） | G5 / G6 / G8 | [#255](https://github.com/zil-lang/zil/pull/255) | `688e055` |
 | `F.Output` 投影、受限跨包 Implied Bounds、三层方法级 `dyn` 兼容与 `std.cmp` 容器刷新（`G2.6`/`G5.4`/`G9.7`） | G2 / G5 / G9 | [#254](https://github.com/zil-lang/zil/pull/254) | `dc411da` |
 | 严格一元管道、后置 `match` 表达式、`Fn^`/`Fn~`/`Fn` + `var` + 借用转发、`#Trait` 与异步回收/分支挂起摘要加固（`G1.5`/`G2.5`） | G1 / G2 / G8 | [#253](https://github.com/zil-lang/zil/pull/253) | `1b63e36` |
@@ -64,7 +64,6 @@
 | 宿主 `task_spawn` 无锁 Vyukov FIFO 注入器与双令牌热路径优化（`O8`） | G8 / G10 | [#250](https://github.com/zil-lang/zil/pull/250) | `f00517f` |
 | 同步方法增量失效粒度优化、测试收紧与双平台 `v0.9.1` 签发（`V3-A`/`V3-B`） | G10 | [#249](https://github.com/zil-lang/zil/pull/249) | `e454eb9` |
 | `SyncOnly` 待交付结果拒绝与 `TaskGroup` 并发父任务峰值收紧（`P0-N`） | G6 / G8 | [#248](https://github.com/zil-lang/zil/pull/248) | `438aa76` |
-| `Cell` 借用解耦、`SyncOnly`/效果追踪补齐与回归加固（`P0-M2`） | G3 / G8 | [#247](https://github.com/zil-lang/zil/pull/247) | `2d71033` |
 
 ---
 
