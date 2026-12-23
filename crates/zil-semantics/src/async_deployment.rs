@@ -520,6 +520,7 @@ fn is_general_heap_op(op: IntrinsicOp) -> bool {
             | IntrinsicOp::PoolPut
             | IntrinsicOp::AsyncIoWait
             | IntrinsicOp::AsyncIoClose
+            | IntrinsicOp::SerialExecNew
     )
 }
 
@@ -1548,6 +1549,7 @@ pub fn verify_async_deployment(
     let mut uses_bounded_async = false;
     let mut uses_timer = false;
     let mut uses_async_io = false;
+    let mut uses_serial_exec = false;
     let mut has_any_go_spawn = false;
     let mut has_infallible_go_spawn = false;
     let mut has_unbounded_host_try_reserve = false;
@@ -1574,6 +1576,13 @@ pub fn verify_async_deployment(
             }
         }
         for (bi, block) in func.body.blocks.iter().enumerate() {
+            if block
+                .instructions
+                .iter()
+                .any(|inst| matches!(inst.kind, InstructionKind::SerialEnter { .. }))
+            {
+                uses_serial_exec = true;
+            }
             if let Terminator::Call {
                 callee, args, dest, ..
             } = &block.terminator
@@ -1604,6 +1613,9 @@ pub fn verify_async_deployment(
                     Callee::Intrinsic(op) if is_general_heap_op(*op) => {
                         if matches!(op, IntrinsicOp::AsyncIoWait | IntrinsicOp::AsyncIoClose) {
                             uses_async_io = true;
+                        }
+                        if matches!(op, IntrinsicOp::SerialExecNew) {
+                            uses_serial_exec = true;
                         }
                         if policy.no_heap {
                             return Err(AsyncDeploymentViolation {
@@ -1819,7 +1831,7 @@ pub fn verify_async_deployment(
 
     // 3. Compute local self-frame size & alignment for each reachable function (`§10.4.1`).
     // 3. Compute per-function self frame storage layouts matching `stackless.rs`:
-    //    - Suspending functions emit `%__zil_frame_<u> = type { i32, ptr, ptr, <wait_node|i8>, <locals...>, <child_frames...>, <select_states...>, <dyn_slot?> }`
+    //    - Suspending functions emit `%__zil_frame_<u> = type { i32, ptr, ptr, <wait_node|i8>, <locals...>, <child_frames...>, <select_states...>, <dyn_slot?>, <serial_slot?> }`
     //    - Non-suspending functions run on the direct stack (`DIRECT_FRAME_OVERHEAD_BYTES + locals`).
     let fn_uses_wait_node = |func: &zil_ir::body::Function| -> bool {
         func.body.blocks.iter().any(|b| {
@@ -1841,6 +1853,13 @@ pub fn verify_async_deployment(
                     ..
                 }
             )
+        })
+    };
+    let fn_uses_serial_exec = |func: &zil_ir::body::Function| -> bool {
+        func.body.blocks.iter().any(|b| {
+            b.instructions
+                .iter()
+                .any(|inst| matches!(inst.kind, InstructionKind::SerialEnter { .. }))
         })
     };
 
@@ -1875,11 +1894,17 @@ pub fn verify_async_deployment(
                     })?;
                 fields.push(lay);
             }
-            let (sz, al) = layout_pairs(&fields).map_err(|reason| AsyncDeploymentViolation {
-                function: fid,
-                code: "E-ASYNC-RAM-BUDGET",
-                message: format!("frame layout overflow in `{}`: {reason}", func.name),
-            })?;
+            let mut self_fields = fields.clone();
+            if fn_uses_serial_exec(func) {
+                // Matches `stackless.rs`: `serial_slot_field: { ptr, ptr }` (16 bytes, align 8).
+                self_fields.push((16, 8));
+            }
+            let (sz, al) =
+                layout_pairs(&self_fields).map_err(|reason| AsyncDeploymentViolation {
+                    function: fid,
+                    code: "E-ASYNC-RAM-BUDGET",
+                    message: format!("frame layout overflow in `{}`: {reason}", func.name),
+                })?;
             self_base_fields[fi] = fields;
             self_frame_bytes[fi] = sz;
             self_frame_align[fi] = al.max(8);
@@ -2144,6 +2169,10 @@ pub fn verify_async_deployment(
                     | Callee::Foreign(_)
                     | Callee::Intrinsic(_) => {}
                 }
+            }
+            if suspends[fi] && fn_uses_serial_exec(func) {
+                // Matches `stackless.rs`: `serial_slot_field: { ptr, ptr }` (16 bytes, align 8).
+                frame_fields.push((16, 8));
             }
 
             if suspends[fi] && max_child_susp_depth > susp_inline_depth[fi] {
@@ -2812,6 +2841,7 @@ pub fn verify_async_deployment(
         || uses_bounded_async
         || uses_timer
         || uses_async_io
+        || uses_serial_exec
         || live_scopes_bound > 0;
 
     let static_runtime_tables_bytes = if uses_stackless_async {

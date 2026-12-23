@@ -90,7 +90,7 @@ pub(super) fn emit_stackless_async_runtime_defs(
     park::emit_defs(out, linkage, uses_async_io);
     timer::emit_defs(out, linkage, no_heap.is_some());
     pool::emit_defs(out, is_windows, uses_async_io);
-    serial::emit_defs(out, linkage);
+    serial::emit_defs(out, linkage, no_heap.is_some());
     task::emit_defs(out, linkage, uses_bounded_async, no_heap);
     if no_heap.is_none() {
         blocking::emit_defs(out, linkage, is_windows);

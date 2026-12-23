@@ -431,6 +431,10 @@ struct FlowState {
     active_serial: Option<DomainOrigin>,
     ptr_origins: Vec<BTreeSet<DomainOrigin>>,
     borrow_origins: Vec<BTreeSet<DomainOrigin>>,
+    /// Alias/points-to target slots for ordinary references (`&T` / `&mut T` / slices / guards)
+    /// so mutations through `&mut Vec` / `&Cell` / `&mut Pool` / `*r = v` propagate back into
+    /// underlying container slots and reads through references observe subsequent mutations.
+    ref_targets: Vec<BTreeSet<usize>>,
 }
 
 fn union_set_changed(dst: &mut BTreeSet<DomainOrigin>, src: &BTreeSet<DomainOrigin>) -> bool {
@@ -439,6 +443,21 @@ fn union_set_changed(dst: &mut BTreeSet<DomainOrigin>, src: &BTreeSet<DomainOrig
         dst.insert(item);
     }
     dst.len() != before
+}
+
+fn union_usize_set_changed(dst: &mut BTreeSet<usize>, src: &BTreeSet<usize>) -> bool {
+    let before = dst.len();
+    for &item in src {
+        dst.insert(item);
+    }
+    dst.len() != before
+}
+
+fn place_has_deref(place: &Place) -> bool {
+    place
+        .projections
+        .iter()
+        .any(|p| matches!(p, Projection::Deref | Projection::CompactDeref(_)))
 }
 
 fn verify_one_serial_context(
@@ -474,6 +493,42 @@ fn verify_one_serial_context(
         }
     };
 
+    let slot_is_scope_owner = |slot: usize| -> bool {
+        if slot < num_locals {
+            is_scope_owner_ty(&module.tys, body.locals[slot].ty)
+        } else {
+            body.captures
+                .get(slot - num_locals)
+                .is_some_and(|&t| is_scope_owner_ty(&module.tys, t))
+        }
+    };
+
+    let transitive_ref_targets = |st: &FlowState, root: PlaceRoot| -> BTreeSet<usize> {
+        let mut out = BTreeSet::new();
+        let Some(start) = slot_of_root(root) else {
+            return out;
+        };
+        let mut stack: Vec<usize> = st.ref_targets[start].iter().copied().collect();
+        while let Some(t) = stack.pop() {
+            if t < num_slots && out.insert(t) {
+                for &nxt in &st.ref_targets[t] {
+                    if !out.contains(&nxt) {
+                        stack.push(nxt);
+                    }
+                }
+            }
+        }
+        out
+    };
+
+    let slot_and_ref_targets = |st: &FlowState, root: PlaceRoot| -> BTreeSet<usize> {
+        let mut out = transitive_ref_targets(st, root);
+        if let Some(s) = slot_of_root(root) {
+            out.insert(s);
+        }
+        out
+    };
+
     // Map region parameter `r` to scope-owning parameter local(s) whose type carries `Region::Param(r)`.
     let mut region_param_scopes: HashMap<u32, Vec<Local>> = HashMap::new();
     for p in body.params() {
@@ -491,6 +546,7 @@ fn verify_one_serial_context(
     // Build initial entry state.
     let mut init_ptr: Vec<BTreeSet<DomainOrigin>> = vec![BTreeSet::new(); num_slots];
     let init_borrow: Vec<BTreeSet<DomainOrigin>> = vec![BTreeSet::new(); num_slots];
+    let init_ref_targets: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); num_slots];
 
     for (li, decl) in body.locals.iter().enumerate() {
         let l = Local::from_index(li);
@@ -527,6 +583,7 @@ fn verify_one_serial_context(
         },
         ptr_origins: init_ptr,
         borrow_origins: init_borrow,
+        ref_targets: init_ref_targets,
     });
     let mut worklist = vec![0usize];
 
@@ -535,14 +592,53 @@ fn verify_one_serial_context(
         let block = &body.blocks[bi];
 
         let place_ptr_origins = |st: &FlowState, p: &Place| -> BTreeSet<DomainOrigin> {
-            slot_of_root(p.root)
+            let mut out = slot_of_root(p.root)
                 .map(|s| st.ptr_origins[s].clone())
-                .unwrap_or_default()
+                .unwrap_or_default();
+            if place_has_deref(p) {
+                for t in transitive_ref_targets(st, p.root) {
+                    out.extend(st.ptr_origins[t].iter().copied());
+                }
+            }
+            out
         };
         let place_borrow_origins = |st: &FlowState, p: &Place| -> BTreeSet<DomainOrigin> {
-            slot_of_root(p.root)
+            let mut out = slot_of_root(p.root)
                 .map(|s| st.borrow_origins[s].clone())
-                .unwrap_or_default()
+                .unwrap_or_default();
+            if place_has_deref(p) {
+                for t in transitive_ref_targets(st, p.root) {
+                    out.extend(st.borrow_origins[t].iter().copied());
+                }
+            }
+            out
+        };
+        let place_ref_targets = |st: &FlowState, p: &Place| -> BTreeSet<usize> {
+            if place_has_deref(p) {
+                let mut out = BTreeSet::new();
+                for t in transitive_ref_targets(st, p.root) {
+                    out.extend(st.ref_targets[t].iter().copied());
+                }
+                out
+            } else {
+                slot_of_root(p.root)
+                    .map(|s| st.ref_targets[s].clone())
+                    .unwrap_or_default()
+            }
+        };
+        let place_container_ptrs = |st: &FlowState, p: &Place| -> BTreeSet<DomainOrigin> {
+            let mut out = BTreeSet::new();
+            for t in slot_and_ref_targets(st, p.root) {
+                out.extend(st.ptr_origins[t].iter().copied());
+            }
+            out
+        };
+        let place_container_borrows = |st: &FlowState, p: &Place| -> BTreeSet<DomainOrigin> {
+            let mut out = BTreeSet::new();
+            for t in slot_and_ref_targets(st, p.root) {
+                out.extend(st.borrow_origins[t].iter().copied());
+            }
+            out
         };
         let operand_ptr_origins = |st: &FlowState, op: &Operand| -> BTreeSet<DomainOrigin> {
             match op {
@@ -555,6 +651,37 @@ fn verify_one_serial_context(
                 Operand::Copy(p) | Operand::Move(p) => place_borrow_origins(st, p),
                 Operand::Const(_) | Operand::Pooled(_) => BTreeSet::new(),
             }
+        };
+        let operand_ref_targets = |st: &FlowState, op: &Operand| -> BTreeSet<usize> {
+            match op {
+                Operand::Copy(p) | Operand::Move(p) => place_ref_targets(st, p),
+                Operand::Const(_) | Operand::Pooled(_) => BTreeSet::new(),
+            }
+        };
+        let operand_target_slots = |st: &FlowState, op: &Operand| -> BTreeSet<usize> {
+            match op {
+                Operand::Copy(p) | Operand::Move(p) => slot_and_ref_targets(st, p.root),
+                Operand::Const(_) | Operand::Pooled(_) => BTreeSet::new(),
+            }
+        };
+        let operand_container_ptrs = |st: &FlowState, op: &Operand| -> BTreeSet<DomainOrigin> {
+            match op {
+                Operand::Copy(p) | Operand::Move(p) => place_container_ptrs(st, p),
+                Operand::Const(_) | Operand::Pooled(_) => BTreeSet::new(),
+            }
+        };
+        let operand_container_borrows = |st: &FlowState, op: &Operand| -> BTreeSet<DomainOrigin> {
+            match op {
+                Operand::Copy(p) | Operand::Move(p) => place_container_borrows(st, p),
+                Operand::Const(_) | Operand::Pooled(_) => BTreeSet::new(),
+            }
+        };
+        let operand_container_ref_targets = |st: &FlowState, op: &Operand| -> BTreeSet<usize> {
+            let mut out = BTreeSet::new();
+            for t in operand_target_slots(st, op) {
+                out.extend(st.ref_targets[t].iter().copied());
+            }
+            out
         };
 
         for inst in &block.instructions {
@@ -574,6 +701,7 @@ fn verify_one_serial_context(
                 InstructionKind::StorageDead(l) => {
                     if l.index() < num_locals {
                         st.borrow_origins[l.index()].clear();
+                        st.ref_targets[l.index()].clear();
                         if !is_scope_owner_ty(&module.tys, body.locals[l.index()].ty) {
                             st.ptr_origins[l.index()].clear();
                         }
@@ -591,10 +719,16 @@ fn verify_one_serial_context(
                     let dest_ty = type_place(dest, &cx).ok().map(|t| t.ty());
                     let mut new_ptr = BTreeSet::new();
                     let mut new_borrow = BTreeSet::new();
+                    let mut new_refs = BTreeSet::new();
                     match value {
                         Rvalue::Ref { place, .. } | Rvalue::SliceRef { place, .. } => {
                             let base_ptrs = place_ptr_origins(&st, place);
                             let base_borrows = place_borrow_origins(&st, place);
+                            if place_has_deref(place) {
+                                new_refs = transitive_ref_targets(&st, place.root);
+                            } else if let Some(s) = slot_of_root(place.root) {
+                                new_refs.insert(s);
+                            }
                             let is_shared_dyn_fn = dest_ty.is_some_and(|t| {
                                 matches!(
                                     module.tys.get(t),
@@ -646,6 +780,7 @@ fn verify_one_serial_context(
                             if dest_ty.is_some_and(|t| ty_may_carry_ref(module, t)) {
                                 new_borrow = operand_borrow_origins(&st, op);
                             }
+                            new_refs = operand_ref_targets(&st, op);
                         }
                         Rvalue::Aggregate { kind, operands } => {
                             if let AggregateKind::Closure { def, .. } = kind {
@@ -656,7 +791,7 @@ fn verify_one_serial_context(
                                     entry.resize_with(operands.len(), BTreeSet::new);
                                 }
                                 for (i, op) in operands.iter().enumerate() {
-                                    let ops = operand_ptr_origins(&st, op);
+                                    let ops = operand_container_ptrs(&st, op);
                                     entry[i].extend(ops);
                                 }
                             }
@@ -665,21 +800,23 @@ fn verify_one_serial_context(
                             let want_ref = dest_ty.is_some_and(|t| ty_may_carry_ref(module, t));
                             for op in operands {
                                 if want_ptr {
-                                    new_ptr.extend(operand_ptr_origins(&st, op));
+                                    new_ptr.extend(operand_container_ptrs(&st, op));
                                 }
                                 if want_ref {
                                     new_borrow.extend(operand_borrow_origins(&st, op));
                                 }
+                                new_refs.extend(operand_ref_targets(&st, op));
                             }
                         }
                         Rvalue::ErrorUnion { value: op, .. }
                         | Rvalue::UnsizeDyn { operand: op, .. } => {
                             if dest_ty.is_some_and(|t| ty_may_carry_scope_ptr(module, t)) {
-                                new_ptr = operand_ptr_origins(&st, op);
+                                new_ptr = operand_container_ptrs(&st, op);
                             }
                             if dest_ty.is_some_and(|t| ty_may_carry_ref(module, t)) {
                                 new_borrow = operand_borrow_origins(&st, op);
                             }
+                            new_refs = operand_ref_targets(&st, op);
                         }
                         Rvalue::AddrOf { .. }
                         | Rvalue::PtrCast { .. }
@@ -694,7 +831,15 @@ fn verify_one_serial_context(
                         | Rvalue::ForeignFnRef(_)
                         | Rvalue::StaticUtf(_) => {}
                     }
-                    if let PlaceRoot::Local(dl) = dest.root
+                    if place_has_deref(dest) {
+                        for t in transitive_ref_targets(&st, dest.root) {
+                            if !slot_is_scope_owner(t) {
+                                st.ptr_origins[t].extend(new_ptr.iter().copied());
+                            }
+                            st.borrow_origins[t].extend(new_borrow.iter().copied());
+                            st.ref_targets[t].extend(new_refs.iter().copied());
+                        }
+                    } else if let PlaceRoot::Local(dl) = dest.root
                         && dl.index() < num_locals
                     {
                         if dest.projections.is_empty() {
@@ -703,49 +848,84 @@ fn verify_one_serial_context(
                             }
                             st.ptr_origins[dl.index()] = new_ptr;
                             st.borrow_origins[dl.index()] = new_borrow;
+                            st.ref_targets[dl.index()] = new_refs;
                         } else {
                             st.ptr_origins[dl.index()].extend(new_ptr);
                             st.borrow_origins[dl.index()].extend(new_borrow);
+                            st.ref_targets[dl.index()].extend(new_refs);
                         }
                     }
                 }
                 InstructionKind::Replace { place, value, old } => {
                     let old_ptrs = place_ptr_origins(&st, place);
                     let old_borrows = place_borrow_origins(&st, place);
+                    let old_refs = place_ref_targets(&st, place);
                     if old.index() < num_locals {
                         st.ptr_origins[old.index()] = old_ptrs;
                         st.borrow_origins[old.index()] = old_borrows;
+                        st.ref_targets[old.index()] = old_refs;
                     }
-                    if let PlaceRoot::Local(dl) = place.root
+                    let vp = operand_ptr_origins(&st, value);
+                    let vb = operand_borrow_origins(&st, value);
+                    let vr = operand_ref_targets(&st, value);
+                    if place_has_deref(place) {
+                        for t in transitive_ref_targets(&st, place.root) {
+                            if !slot_is_scope_owner(t) {
+                                st.ptr_origins[t].extend(vp.iter().copied());
+                            }
+                            st.borrow_origins[t].extend(vb.iter().copied());
+                            st.ref_targets[t].extend(vr.iter().copied());
+                        }
+                    } else if let PlaceRoot::Local(dl) = place.root
                         && dl.index() < num_locals
                     {
-                        let vp = operand_ptr_origins(&st, value);
-                        let vb = operand_borrow_origins(&st, value);
                         if place.projections.is_empty() {
                             st.ptr_origins[dl.index()] = vp;
                             st.borrow_origins[dl.index()] = vb;
+                            st.ref_targets[dl.index()] = vr;
                         } else {
                             st.ptr_origins[dl.index()].extend(vp);
                             st.borrow_origins[dl.index()].extend(vb);
+                            st.ref_targets[dl.index()].extend(vr);
                         }
                     }
                 }
                 InstructionKind::Swap { left, right } => {
                     let lp = place_ptr_origins(&st, left);
                     let lb = place_borrow_origins(&st, left);
+                    let lr = place_ref_targets(&st, left);
                     let rp = place_ptr_origins(&st, right);
                     let rb = place_borrow_origins(&st, right);
-                    if let PlaceRoot::Local(l) = left.root
+                    let rr = place_ref_targets(&st, right);
+                    if place_has_deref(left) {
+                        for t in transitive_ref_targets(&st, left.root) {
+                            if !slot_is_scope_owner(t) {
+                                st.ptr_origins[t].extend(rp.iter().copied());
+                            }
+                            st.borrow_origins[t].extend(rb.iter().copied());
+                            st.ref_targets[t].extend(rr.iter().copied());
+                        }
+                    } else if let PlaceRoot::Local(l) = left.root
                         && l.index() < num_locals
                     {
                         st.ptr_origins[l.index()].extend(rp);
                         st.borrow_origins[l.index()].extend(rb);
+                        st.ref_targets[l.index()].extend(rr);
                     }
-                    if let PlaceRoot::Local(r) = right.root
+                    if place_has_deref(right) {
+                        for t in transitive_ref_targets(&st, right.root) {
+                            if !slot_is_scope_owner(t) {
+                                st.ptr_origins[t].extend(lp.iter().copied());
+                            }
+                            st.borrow_origins[t].extend(lb.iter().copied());
+                            st.ref_targets[t].extend(lr.iter().copied());
+                        }
+                    } else if let PlaceRoot::Local(r) = right.root
                         && r.index() < num_locals
                     {
                         st.ptr_origins[r.index()].extend(lp);
                         st.borrow_origins[r.index()].extend(lb);
+                        st.ref_targets[r.index()].extend(lr);
                     }
                 }
                 InstructionKind::StorageLive(_)
@@ -761,6 +941,7 @@ fn verify_one_serial_context(
 
         let mut call_dest_ptrs = BTreeSet::new();
         let mut call_dest_borrows = BTreeSet::new();
+        let mut call_dest_refs = BTreeSet::new();
         let mut enqueue_ctx = |next: SerialEntryCtx| {
             if visited.insert(next) {
                 queue.push(next);
@@ -871,7 +1052,7 @@ fn verify_one_serial_context(
                             }
                         }
                         for arg in args {
-                            if operand_borrow_origins(&st, arg).contains(&active) {
+                            if operand_container_borrows(&st, arg).contains(&active) {
                                 return Err((
                                     fid,
                                     "cannot pass borrow of serialized scope domain into a suspending call (`spec/async.md §13.3`)",
@@ -880,7 +1061,7 @@ fn verify_one_serial_context(
                         }
                         match callee {
                             Callee::Closure { closure, .. } => {
-                                if place_borrow_origins(&st, closure).contains(&active) {
+                                if place_container_borrows(&st, closure).contains(&active) {
                                     return Err((
                                         fid,
                                         "cannot invoke suspending closure capturing borrow of serialized scope domain (`spec/async.md §13.3`)",
@@ -888,7 +1069,7 @@ fn verify_one_serial_context(
                                 }
                             }
                             Callee::DynSlot { object, .. } => {
-                                if operand_borrow_origins(&st, object).contains(&active) {
+                                if operand_container_borrows(&st, object).contains(&active) {
                                     return Err((
                                         fid,
                                         "cannot invoke suspending dynamic method on borrow of serialized scope domain (`spec/async.md §13.3`)",
@@ -905,7 +1086,7 @@ fn verify_one_serial_context(
                     // Propagate serialized domain provenance across calls, `go` spawns, and `dyn` dispatch.
                     let mut arg_domain_mask = 0u64;
                     for (ai, arg) in args.iter().enumerate() {
-                        if ai < 64 && operand_ptr_origins(&st, arg).contains(&active) {
+                        if ai < 64 && operand_container_ptrs(&st, arg).contains(&active) {
                             arg_domain_mask |= 1u64 << ai;
                         }
                     }
@@ -956,7 +1137,7 @@ fn verify_one_serial_context(
                                 1
                             };
                             if let Some(arg) = args.get(cidx) {
-                                if operand_borrow_origins(&st, arg).contains(&active) {
+                                if operand_container_borrows(&st, arg).contains(&active) {
                                     return Err((
                                         fid,
                                         "cannot capture borrow of serialized scope domain into a spawned `go` task (`spec/async.md §13.3`)",
@@ -995,11 +1176,11 @@ fn verify_one_serial_context(
                         Callee::DynSlot { object, slot } => {
                             if let Some(dyn_id) = resolve_dyn_id(module, body, object) {
                                 let obj_is_domain =
-                                    operand_ptr_origins(&st, object).contains(&active);
+                                    operand_container_ptrs(&st, object).contains(&active);
                                 let mut dyn_param_mask = if obj_is_domain { 1u64 } else { 0u64 };
                                 for (ai, arg) in args.iter().enumerate() {
                                     if ai + 1 < 64
-                                        && operand_ptr_origins(&st, arg).contains(&active)
+                                        && operand_container_ptrs(&st, arg).contains(&active)
                                     {
                                         dyn_param_mask |= 1u64 << (ai + 1);
                                     }
@@ -1066,8 +1247,10 @@ fn verify_one_serial_context(
                     }
                 }
 
-                // 2. Compute `dest` ptr/borrow origins for the `CallReturn` edge.
+                // 2. Propagate container mutations and compute `dest` origins for `CallReturn`.
                 let dest_ty = type_place(dest, &cx).ok().map(|t| t.ty());
+                let want_ptr = dest_ty.is_some_and(|t| ty_may_carry_scope_ptr(module, t));
+                let want_ref = dest_ty.is_some_and(|t| ty_may_carry_ref(module, t));
                 match callee {
                     Callee::Intrinsic(
                         IntrinsicOp::ScopePlace { .. }
@@ -1079,21 +1262,125 @@ fn verify_one_serial_context(
                         }
                     }
                     Callee::Intrinsic(
-                        IntrinsicOp::VecBorrow { .. }
-                        | IntrinsicOp::VecSlice { .. }
-                        | IntrinsicOp::PoolGet { .. },
+                        IntrinsicOp::VecPush | IntrinsicOp::PoolPut | IntrinsicOp::CellSet,
+                    ) => {
+                        if let (Some(c_arg), Some(v_arg)) = (args.first(), args.get(1)) {
+                            let vp = operand_container_ptrs(&st, v_arg);
+                            let vb = operand_borrow_origins(&st, v_arg);
+                            let vr = operand_ref_targets(&st, v_arg);
+                            for t in operand_target_slots(&st, c_arg) {
+                                if !slot_is_scope_owner(t) {
+                                    st.ptr_origins[t].extend(vp.iter().copied());
+                                }
+                                st.borrow_origins[t].extend(vb.iter().copied());
+                                st.ref_targets[t].extend(vr.iter().copied());
+                            }
+                        }
+                    }
+                    Callee::Intrinsic(IntrinsicOp::VecTryPush) => {
+                        if let (Some(c_arg), Some(v_arg)) = (args.first(), args.get(1)) {
+                            let vp = operand_container_ptrs(&st, v_arg);
+                            let vb = operand_borrow_origins(&st, v_arg);
+                            let vr = operand_ref_targets(&st, v_arg);
+                            for t in operand_target_slots(&st, c_arg) {
+                                if !slot_is_scope_owner(t) {
+                                    st.ptr_origins[t].extend(vp.iter().copied());
+                                }
+                                st.borrow_origins[t].extend(vb.iter().copied());
+                                st.ref_targets[t].extend(vr.iter().copied());
+                            }
+                            if want_ptr {
+                                call_dest_ptrs = vp;
+                            }
+                            if want_ref {
+                                call_dest_borrows = vb;
+                            }
+                            call_dest_refs = vr;
+                        }
+                    }
+                    Callee::Intrinsic(
+                        IntrinsicOp::CellNew | IntrinsicOp::VecIntoIter | IntrinsicOp::MutexCreate,
                     ) => {
                         if let Some(a0) = args.first() {
-                            call_dest_borrows = operand_borrow_origins(&st, a0);
-                            if dest_ty.is_some_and(|t| ty_may_carry_scope_ptr(module, t)) {
-                                call_dest_ptrs = operand_ptr_origins(&st, a0);
+                            if want_ptr {
+                                call_dest_ptrs = operand_container_ptrs(&st, a0);
                             }
+                            if want_ref {
+                                call_dest_borrows = operand_borrow_origins(&st, a0);
+                            }
+                            call_dest_refs = operand_ref_targets(&st, a0);
+                        }
+                    }
+                    Callee::Intrinsic(IntrinsicOp::CellReplace) => {
+                        if let Some(c_arg) = args.first() {
+                            if want_ptr {
+                                call_dest_ptrs = operand_container_ptrs(&st, c_arg);
+                            }
+                            if want_ref {
+                                call_dest_borrows = operand_container_borrows(&st, c_arg);
+                            }
+                            call_dest_refs = operand_container_ref_targets(&st, c_arg);
+                            if let Some(v_arg) = args.get(1) {
+                                let vp = operand_container_ptrs(&st, v_arg);
+                                let vb = operand_borrow_origins(&st, v_arg);
+                                let vr = operand_ref_targets(&st, v_arg);
+                                for t in operand_target_slots(&st, c_arg) {
+                                    if !slot_is_scope_owner(t) {
+                                        st.ptr_origins[t].extend(vp.iter().copied());
+                                    }
+                                    st.borrow_origins[t].extend(vb.iter().copied());
+                                    st.ref_targets[t].extend(vr.iter().copied());
+                                }
+                            }
+                        }
+                    }
+                    Callee::Intrinsic(
+                        IntrinsicOp::CellGet
+                        | IntrinsicOp::VecPop
+                        | IntrinsicOp::PoolRemove
+                        | IntrinsicOp::VecIntoIterNext,
+                    ) => {
+                        if let Some(c_arg) = args.first() {
+                            if want_ptr {
+                                call_dest_ptrs = operand_container_ptrs(&st, c_arg);
+                            }
+                            if want_ref {
+                                call_dest_borrows = operand_container_borrows(&st, c_arg);
+                            }
+                            call_dest_refs = operand_container_ref_targets(&st, c_arg);
+                        }
+                    }
+                    Callee::Intrinsic(
+                        IntrinsicOp::VecBorrow { .. }
+                        | IntrinsicOp::VecSlice { .. }
+                        | IntrinsicOp::PoolGet { .. }
+                        | IntrinsicOp::MutexLock
+                        | IntrinsicOp::MutexValue,
+                    ) => {
+                        if let Some(a0) = args.first() {
+                            call_dest_borrows = operand_container_borrows(&st, a0);
+                            if want_ptr {
+                                call_dest_ptrs = operand_container_ptrs(&st, a0);
+                            }
+                            call_dest_refs = operand_target_slots(&st, a0);
                         }
                     }
                     Callee::Intrinsic(
                         IntrinsicOp::SerialExecNew
                         | IntrinsicOp::TaskScopeNew
                         | IntrinsicOp::ScopeArenaNew { .. }
+                        | IntrinsicOp::ScopeArenaReset
+                        | IntrinsicOp::ScopeMergeCommit { .. }
+                        | IntrinsicOp::ScopeMergeRollback { .. }
+                        | IntrinsicOp::PoolNew
+                        | IntrinsicOp::PoolLen
+                        | IntrinsicOp::VecNew
+                        | IntrinsicOp::VecLen
+                        | IntrinsicOp::VecCapacity
+                        | IntrinsicOp::VecReserve
+                        | IntrinsicOp::VecTruncate
+                        | IntrinsicOp::VecIntoIterLen
+                        | IntrinsicOp::MutexUnlock
                         | IntrinsicOp::GoSpawn
                         | IntrinsicOp::TaskReserveStart
                         | IntrinsicOp::TaskTryReserve
@@ -1121,17 +1408,79 @@ fn verify_one_serial_context(
                     | Callee::DynSlot { .. }
                     | Callee::Foreign(_)
                     | Callee::Intrinsic(_) => {
-                        let want_ptr = dest_ty.is_some_and(|t| ty_may_carry_scope_ptr(module, t));
-                        let want_ref = dest_ty.is_some_and(|t| ty_may_carry_ref(module, t));
+                        // Conservatively propagate container/reference mutations performed by
+                        // helper functions (e.g. `push_handle(handles~, state)` or `set_cell(cell^, state)`).
+                        let mut all_arg_ptrs = BTreeSet::new();
+                        let mut all_arg_borrows = BTreeSet::new();
+                        let mut all_arg_refs = BTreeSet::new();
                         for arg in args {
-                            if want_ptr {
-                                call_dest_ptrs.extend(operand_ptr_origins(&st, arg));
-                            }
-                            if want_ref {
-                                call_dest_borrows.extend(operand_borrow_origins(&st, arg));
-                                call_dest_borrows.extend(operand_ptr_origins(&st, arg));
+                            all_arg_ptrs.extend(operand_container_ptrs(&st, arg));
+                            all_arg_borrows.extend(operand_container_borrows(&st, arg));
+                            all_arg_refs.extend(operand_ref_targets(&st, arg));
+                        }
+                        if let Callee::Closure { closure, .. } = callee {
+                            all_arg_ptrs.extend(place_container_ptrs(&st, closure));
+                            all_arg_borrows.extend(place_container_borrows(&st, closure));
+                            all_arg_refs.extend(place_ref_targets(&st, closure));
+                        } else if let Callee::DynSlot { object, .. } = callee {
+                            all_arg_ptrs.extend(operand_container_ptrs(&st, object));
+                            all_arg_borrows.extend(operand_container_borrows(&st, object));
+                            all_arg_refs.extend(operand_ref_targets(&st, object));
+                        }
+                        if !all_arg_ptrs.is_empty() || !all_arg_borrows.is_empty() {
+                            for arg in args {
+                                let arg_ty = match arg {
+                                    Operand::Copy(p) | Operand::Move(p) => {
+                                        type_place(p, &cx).ok().map(|t| t.ty())
+                                    }
+                                    Operand::Const(_) | Operand::Pooled(_) => None,
+                                };
+                                if let Some(ty) = arg_ty
+                                    && let Some(TyKind::Ref {
+                                        mutability,
+                                        pointee,
+                                        ..
+                                    }) = module.tys.get(ty)
+                                    && !is_arena_ref_ty(&module.tys, ty)
+                                    && !is_scope_owner_ty(&module.tys, *pointee)
+                                {
+                                    let writable = *mutability
+                                        == zil_ir::body::Mutability::Exclusive
+                                        || matches!(
+                                            module.tys.get(*pointee),
+                                            Some(TyKind::Opaque(
+                                                OpaqueTy::Cell { .. } | OpaqueTy::Mutex { .. }
+                                            ))
+                                        );
+                                    if writable {
+                                        let dst_ptr = ty_may_carry_scope_ptr(module, *pointee);
+                                        let dst_ref = ty_may_carry_ref(module, *pointee);
+                                        if dst_ptr || dst_ref {
+                                            for t in operand_target_slots(&st, arg) {
+                                                if dst_ptr && !slot_is_scope_owner(t) {
+                                                    st.ptr_origins[t]
+                                                        .extend(all_arg_ptrs.iter().copied());
+                                                }
+                                                if dst_ref {
+                                                    st.borrow_origins[t]
+                                                        .extend(all_arg_borrows.iter().copied());
+                                                    st.ref_targets[t]
+                                                        .extend(all_arg_refs.iter().copied());
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
+                        if want_ptr {
+                            call_dest_ptrs = all_arg_ptrs.clone();
+                        }
+                        if want_ref {
+                            call_dest_borrows = all_arg_borrows;
+                            call_dest_borrows.extend(all_arg_ptrs);
+                        }
+                        call_dest_refs = all_arg_refs;
                     }
                 }
             }
@@ -1150,18 +1499,30 @@ fn verify_one_serial_context(
             let mut next = st.clone();
             if edge_kind == EdgeKind::CallReturn
                 && let Terminator::Call { dest, .. } = &block.terminator
-                && let PlaceRoot::Local(dl) = dest.root
-                && dl.index() < num_locals
             {
-                if dest.projections.is_empty() {
-                    if is_scope_owner_ty(&module.tys, body.locals[dl.index()].ty) {
-                        call_dest_ptrs.insert(DomainOrigin::ScopeLocal(dl));
+                if place_has_deref(dest) {
+                    for t in transitive_ref_targets(&next, dest.root) {
+                        if !slot_is_scope_owner(t) {
+                            next.ptr_origins[t].extend(call_dest_ptrs.iter().copied());
+                        }
+                        next.borrow_origins[t].extend(call_dest_borrows.iter().copied());
+                        next.ref_targets[t].extend(call_dest_refs.iter().copied());
                     }
-                    next.ptr_origins[dl.index()] = call_dest_ptrs.clone();
-                    next.borrow_origins[dl.index()] = call_dest_borrows.clone();
-                } else {
-                    next.ptr_origins[dl.index()].extend(call_dest_ptrs.iter().copied());
-                    next.borrow_origins[dl.index()].extend(call_dest_borrows.iter().copied());
+                } else if let PlaceRoot::Local(dl) = dest.root
+                    && dl.index() < num_locals
+                {
+                    if dest.projections.is_empty() {
+                        if is_scope_owner_ty(&module.tys, body.locals[dl.index()].ty) {
+                            call_dest_ptrs.insert(DomainOrigin::ScopeLocal(dl));
+                        }
+                        next.ptr_origins[dl.index()] = call_dest_ptrs.clone();
+                        next.borrow_origins[dl.index()] = call_dest_borrows.clone();
+                        next.ref_targets[dl.index()] = call_dest_refs.clone();
+                    } else {
+                        next.ptr_origins[dl.index()].extend(call_dest_ptrs.iter().copied());
+                        next.borrow_origins[dl.index()].extend(call_dest_borrows.iter().copied());
+                        next.ref_targets[dl.index()].extend(call_dest_refs.iter().copied());
+                    }
                 }
             }
 
@@ -1179,6 +1540,11 @@ fn verify_one_serial_context(
                     }
                     for (e, n_set) in existing.borrow_origins.iter_mut().zip(&next.borrow_origins) {
                         if union_set_changed(e, n_set) {
+                            grew = true;
+                        }
+                    }
+                    for (e, n_set) in existing.ref_targets.iter_mut().zip(&next.ref_targets) {
+                        if union_usize_set_changed(e, n_set) {
                             grew = true;
                         }
                     }

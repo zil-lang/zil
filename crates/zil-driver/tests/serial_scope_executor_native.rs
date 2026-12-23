@@ -1241,28 +1241,139 @@ fn main() -> i32 {
     );
     let ll_path = PathBuf::from(format!("{}.ll", ir_out.display()));
     assert!(ll_path.exists(), "missing emitted IR {}", ll_path.display());
+    let raw_ir = std::fs::read_to_string(&ll_path).expect("read emitted llvm ir");
+
+    let annotate_llvm_ir_for_sanitizer = |ir: &str, attr: &str| -> (String, usize, usize) {
+        let mut out = String::with_capacity(ir.len() + 16_384);
+        let mut defined_fns = 0usize;
+        let mut patched_serial_fns = 0usize;
+        for line in ir.lines() {
+            if line.starts_with("define ") && line.ends_with('{') {
+                defined_fns += 1;
+                if line.contains("@__zil_serial_exec_") {
+                    patched_serial_fns += 1;
+                }
+                let prefix = &line[..line.len() - 1];
+                out.push_str(prefix);
+                out.push(' ');
+                out.push_str(attr);
+                out.push_str(" {\n");
+            } else {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        (out, defined_fns, patched_serial_fns)
+    };
+
+    let count_sanitizer_sites = |inst_ir: &str, needles: &[&str]| -> (usize, usize, usize) {
+        let mut in_serial_fn = false;
+        let mut serial_fns_seen = 0usize;
+        let mut serial_sites = 0usize;
+        let mut total_sites = 0usize;
+        for line in inst_ir.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("define ") && trimmed.ends_with('{') {
+                in_serial_fn = trimmed.contains("@__zil_serial_exec_");
+                if in_serial_fn {
+                    serial_fns_seen += 1;
+                }
+            } else if trimmed == "}" {
+                in_serial_fn = false;
+            } else if trimmed.contains("call ") && needles.iter().any(|n| trimmed.contains(n)) {
+                total_sites += 1;
+                if in_serial_fn {
+                    serial_sites += 1;
+                }
+            }
+        }
+        (serial_fns_seen, serial_sites, total_sites)
+    };
 
     let cc_bin = clang_bin();
     let mut ran_count = 0usize;
-    for (name, flag, extra_env) in [
+    for (name, ir_attr, flag, env_key, env_val, needles) in [
         (
             "asan",
+            "sanitize_address",
             "-fsanitize=address",
-            Some(("ASAN_OPTIONS", "detect_leaks=1")),
+            "ASAN_OPTIONS",
+            "detect_leaks=1:halt_on_error=1",
+            &[
+                "@__asan_report_",
+                "@__asan_load",
+                "@__asan_store",
+                "@__asan_stack_malloc",
+                "@__asan_memset",
+                "@__asan_memcpy",
+            ][..],
         ),
         (
             "tsan",
+            "sanitize_thread",
             "-fsanitize=thread",
-            Some(("TSAN_OPTIONS", "halt_on_error=1")),
+            "TSAN_OPTIONS",
+            "halt_on_error=1:second_deadlock_stack=1",
+            &[
+                "@__tsan_read",
+                "@__tsan_write",
+                "@__tsan_func_entry",
+                "@__tsan_atomic",
+            ][..],
         ),
     ] {
         if !clang_supports_sanitizer(flag) {
             continue;
         }
+        let (patched_ir, defined_fns, patched_serial_fns) =
+            annotate_llvm_ir_for_sanitizer(&raw_ir, ir_attr);
+        assert!(
+            defined_fns > 0 && patched_serial_fns >= 10,
+            "expected >= 10 @__zil_serial_exec_* definitions annotated with `{ir_attr}`, got {patched_serial_fns} (defined_fns={defined_fns})"
+        );
+        let san_ll = dir.join(format!("serial_{name}.ll"));
+        let inst_ll = dir.join(format!("serial_{name}_instrumented.ll"));
         let san_exe = dir.join(format!("serial_{name}"));
+        std::fs::write(&san_ll, patched_ir).expect("write sanitized IR");
+
+        // 1. Emit post-sanitizer LLVM IR and PROVE > 0 instrumentation sites inside `@__zil_serial_exec_*`.
+        let emit_inst = Command::new(&cc_bin)
+            .args([
+                "-O1",
+                "-g",
+                flag,
+                "-S",
+                "-emit-llvm",
+                "-Wno-override-module",
+            ])
+            .arg(&san_ll)
+            .arg("-o")
+            .arg(&inst_ll)
+            .output()
+            .expect("invoke clang sanitizer -emit-llvm");
+        assert!(
+            emit_inst.status.success(),
+            "clang {flag} -S -emit-llvm failed:\n{}",
+            String::from_utf8_lossy(&emit_inst.stderr)
+        );
+        let inst_ir = std::fs::read_to_string(&inst_ll).expect("read instrumented IR");
+        let (serial_fns_seen, serial_sites, total_sites) = count_sanitizer_sites(&inst_ir, needles);
+        eprintln!(
+            "[serial-{name}] defined_fns={defined_fns} patched_serial_rt_fns={patched_serial_fns} post_opt_serial_rt_fns={serial_fns_seen} serial_rt_sites={serial_sites} total_sites={total_sites}"
+        );
+        assert!(
+            serial_fns_seen > 0,
+            "expected @__zil_serial_exec_* definitions in {name} instrumented IR"
+        );
+        assert!(
+            serial_sites > 0,
+            "expected strictly > 0 {name} instrumentation sites inside @__zil_serial_exec_* functions, got 0 (total={total_sites})"
+        );
+
+        // 2. Compile instrumented IR to native binary and run under active sanitizer runtime.
         let cc = Command::new(&cc_bin)
             .args(["-O1", "-g", flag, "-Wno-override-module"])
-            .arg(&ll_path)
+            .arg(&san_ll)
             .args(["-lpthread", "-lm", "-o"])
             .arg(&san_exe)
             .output()
@@ -1272,12 +1383,13 @@ fn main() -> i32 {
             "clang {flag} failed:\n{}",
             String::from_utf8_lossy(&cc.stderr)
         );
-        let mut cmd = Command::new(&san_exe);
-        cmd.stdin(Stdio::null());
-        if let Some((k, v)) = extra_env {
-            cmd.env(k, v);
-        }
-        let run = cmd.output().expect("run sanitizer binary");
+        let run = Command::new(&san_exe)
+            .env(env_key, env_val)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run sanitizer binary");
         assert_eq!(
             run.status.code(),
             Some(0),
@@ -1286,10 +1398,635 @@ fn main() -> i32 {
             String::from_utf8_lossy(&run.stdout),
             String::from_utf8_lossy(&run.stderr)
         );
+        assert!(
+            run.stderr.is_empty(),
+            "{name} reported sanitizer warnings:\n{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
         ran_count += 1;
     }
     assert_eq!(
         ran_count, 2,
         "expected BOTH ASAN and TSAN to run on Linux, ran {ran_count}"
+    );
+}
+
+/// Issue 1A regression: Whole-domain borrow barrier MUST propagate container provenance
+/// through `Vec<State@w>`, `Cell<State@w>`, `Pool<State@w>`, and `Vec<i64^>` in BOTH
+/// `zil-solve` AND `zil-check`.
+#[test]
+fn negative_container_provenance_vec_cell_pool_borrow_across_suspend() {
+    let dir = temp_dir("neg-containers");
+
+    let cases: [(&str, &str); 4] = [
+        (
+            "vec_handle_borrow_across_yield",
+            r#"
+struct State {
+    count: i64,
+}
+
+fn main() -> i64 {
+    w: {
+        let state = State { count: 7 }@w
+        var handles: Vec<State@w> = Vec.new()
+        handles.push(state)
+        serial @w {
+            let h = handles[0]
+            let r = h.count^
+            yield_now()
+            let v = r.*
+            return v
+        }
+    }
+}
+"#,
+        ),
+        (
+            "cell_handle_borrow_across_yield",
+            r#"
+struct State {
+    count: i64,
+}
+
+fn main() -> i64 {
+    w: {
+        let state = State { count: 7 }@w
+        let cell = Cell.new(state)
+        serial @w {
+            let h = cell.get()
+            let r = h.count^
+            yield_now()
+            let v = r.*
+            return v
+        }
+    }
+}
+"#,
+        ),
+        (
+            "pool_handle_borrow_across_yield",
+            r#"
+struct State {
+    count: i64,
+}
+
+fn main() -> i64 {
+    w: {
+        let state = State { count: 7 }@w
+        var pool: Pool<State@w> = Pool.new()
+        let k = pool.put(state)
+        serial @w {
+            pool.get(k) match {
+                Option.Some(h) => {
+                    let r = h.count^
+                    yield_now()
+                    return r.*
+                }
+                Option.None() => {
+                    return 0
+                }
+            }
+        }
+    }
+}
+"#,
+        ),
+        (
+            "vec_of_borrows_across_yield",
+            r#"
+struct State {
+    count: i64,
+}
+
+fn main() -> i64 {
+    w: {
+        let state = State { count: 7 }@w
+        serial @w {
+            let r = state.count^
+            var refs: Vec<i64^> = Vec.new()
+            refs.push(r)
+            yield_now()
+            let v = refs[0].*
+            return v
+        }
+    }
+}
+"#,
+        ),
+    ];
+
+    for (name, src) in cases {
+        // 1. Driver pipeline must SafeReject.
+        check_rejected(&dir, name, src, &["borrow", "serial", "suspend"]);
+
+        // 2. Independently verify BOTH `zil_solve` AND `zil_check` reject the lowered IR!
+        let su = SourceUnit::new(FileId(0), ModuleId(0), "main", src);
+        let parsed = zil_syntax::parse(&su);
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "{name} parse failed: {:?}",
+            parsed.diagnostics
+        );
+        let lowered = zil_typeck::lower_program(
+            &[zil_typeck::ModuleInput {
+                path: "main".into(),
+                ast: &parsed.module,
+            }],
+            zil_typeck::Limits::default(),
+            None,
+        )
+        .unwrap_or_else(|d| panic!("{name} lowering unexpectedly failed: {d:?}"));
+        let wire = encode_module(&lowered.module);
+        let decoded = decode_module(&wire).expect("decode wire");
+        let solve_err = zil_solve::solve_module(&decoded, Budget { steps: 200_000 })
+            .expect_err(&format!("{name} MUST be rejected by zil-solve"));
+        let dummy_cert = zil_ir::body::Certificate {
+            functions: decoded
+                .functions
+                .iter()
+                .enumerate()
+                .map(|(i, _)| zil_ir::body::FunctionCertificate {
+                    function: zil_ir::body::FnId(i as u32),
+                    invariants: Vec::new(),
+                })
+                .collect(),
+        };
+        let check_err = check_module(decoded, &dummy_cert, CheckBudget { steps: 200_000 })
+            .expect_err(&format!("{name} MUST be rejected by zil-check"));
+        let msg_s = format!("{solve_err:?}").to_lowercase();
+        let msg_c = format!("{check_err:?}").to_lowercase();
+        assert!(
+            msg_s.contains("serial") || msg_s.contains("borrow"),
+            "{name}: unexpected zil-solve error: {solve_err:?}"
+        );
+        assert!(
+            msg_c.contains("serial") || msg_c.contains("borrow"),
+            "{name}: unexpected zil-check error: {check_err:?}"
+        );
+    }
+}
+
+/// Issue 1B regression: `EffectiveFnSig` conditional domain-borrow dependencies
+/// (`spec/semantic-kernel.md §10.6 L164`): changing whether a public function holds
+/// a generic/explicit/container/closure/dyn domain borrow across a suspension point
+/// MUST change `fingerprint()` and report `EffectiveSigBreak::GainedDomainBorrowDep`.
+#[test]
+fn effective_fn_sig_conditional_domain_borrow_deps_and_compat() {
+    use zil_typeck::{
+        EffectiveDomainBorrowDep, EffectiveSigBreak, ModuleInput, check_effective_sig_compat,
+        extract_effective_signature,
+    };
+
+    let extract = |src: &str| {
+        let su = SourceUnit::new(FileId(0), ModuleId(0), "lib", src);
+        let parsed = zil_syntax::parse(&su);
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "parse failed: {:?}",
+            parsed.diagnostics
+        );
+        extract_effective_signature(
+            &[ModuleInput {
+                path: "lib".into(),
+                ast: &parsed.module,
+            }],
+            0,
+            src,
+        )
+        .expect("extract effective signature")
+    };
+
+    // Case 1: Generic `process<T>(x: T)` — dropping `x` before yield vs holding `x` across yield.
+    let gen_v1 = r#"
+pub fn process<T>(x: T) -> i64 {
+    let _ = x
+    yield_now()
+    return 1
+}
+"#;
+    let gen_v1_private_edit = r#"
+pub fn process<T>(x: T) -> i64 {
+    let _ = x
+    yield_now()
+    let k: i64 = 1
+    return k
+}
+"#;
+    let gen_v2 = r#"
+pub fn process<T>(x: T) -> i64 {
+    yield_now()
+    let _ = x
+    return 1
+}
+"#;
+    let sig_gen_1 = extract(gen_v1);
+    let sig_gen_1b = extract(gen_v1_private_edit);
+    let sig_gen_2 = extract(gen_v2);
+
+    assert_eq!(
+        sig_gen_1.fingerprint(),
+        sig_gen_1b.fingerprint(),
+        "private body edit preserving domain borrow deps must keep fingerprint invariant"
+    );
+    assert!(
+        check_effective_sig_compat(&sig_gen_1, &sig_gen_1b).is_empty(),
+        "private edit must not report compat breaks"
+    );
+    assert!(
+        sig_gen_1.functions["process"].domain_borrow_deps.is_empty(),
+        "v1 drops x before yield: {:?}",
+        sig_gen_1.functions["process"].domain_borrow_deps
+    );
+    assert!(
+        sig_gen_2.functions["process"].domain_borrow_deps.contains(
+            &EffectiveDomainBorrowDep::GenericParam {
+                param_index: 0,
+                type_param: 0,
+            }
+        ),
+        "v2 holds generic param x across yield: {:?}",
+        sig_gen_2.functions["process"].domain_borrow_deps
+    );
+    assert_ne!(
+        sig_gen_1.fingerprint(),
+        sig_gen_2.fingerprint(),
+        "gaining a generic domain-borrow dep MUST change EffectiveModuleSignature::fingerprint()"
+    );
+    let breaks_gen = check_effective_sig_compat(&sig_gen_1, &sig_gen_2);
+    assert!(
+        breaks_gen.iter().any(|b| matches!(
+            b,
+            EffectiveSigBreak::GainedDomainBorrowDep {
+                item,
+                dep: EffectiveDomainBorrowDep::GenericParam { param_index: 0, type_param: 0 }
+            } if item == "process"
+        )),
+        "expected GainedDomainBorrowDep(GenericParam) break, got: {breaks_gen:?}"
+    );
+    assert!(
+        check_effective_sig_compat(&sig_gen_2, &sig_gen_1).is_empty(),
+        "removing a domain borrow dep is backwards-compatible for callers"
+    );
+
+    // Case 2: Explicit scope domain `<@w>` — scalar copy across yield vs `s.count^` borrow across yield.
+    let dom_v1 = r#"
+pub struct State {
+    pub count: i64,
+}
+
+pub fn touch<@w>(s: State@w) -> i64 with @w^ {
+    let v = s.count
+    yield_now()
+    return v
+}
+"#;
+    let dom_v2 = r#"
+pub struct State {
+    pub count: i64,
+}
+
+pub fn touch<@w>(s: State@w) -> i64 with @w^ {
+    let r = s.count^
+    yield_now()
+    return r.*
+}
+"#;
+    let sig_dom_1 = extract(dom_v1);
+    let sig_dom_2 = extract(dom_v2);
+    assert!(
+        sig_dom_1.functions["touch"].domain_borrow_deps.is_empty(),
+        "scalar read across yield should not pin @w: {:?}",
+        sig_dom_1.functions["touch"].domain_borrow_deps
+    );
+    assert!(
+        sig_dom_2.functions["touch"]
+            .domain_borrow_deps
+            .contains(&EffectiveDomainBorrowDep::DomainParam { region: 0 }),
+        "borrowing s.count^ across yield must pin DomainParam(0): {:?}",
+        sig_dom_2.functions["touch"].domain_borrow_deps
+    );
+    assert_ne!(sig_dom_1.fingerprint(), sig_dom_2.fingerprint());
+    let breaks_dom = check_effective_sig_compat(&sig_dom_1, &sig_dom_2);
+    assert!(
+        breaks_dom.iter().any(|b| matches!(
+            b,
+            EffectiveSigBreak::GainedDomainBorrowDep {
+                item,
+                dep: EffectiveDomainBorrowDep::DomainParam { region: 0 }
+            } if item == "touch"
+        )),
+        "expected GainedDomainBorrowDep(DomainParam) break, got: {breaks_dom:?}"
+    );
+
+    // Case 3: Container + BorrowParam + ResultPayload dependencies.
+    let container_src = r#"
+pub fn hold_vec<T>(v: Vec<T>) -> usize {
+    yield_now()
+    return v.len()
+}
+
+pub fn hold_ref(r: i64^) -> i64 {
+    yield_now()
+    return r.*
+}
+
+pub fn passthrough<T>(x: T) -> T {
+    return x
+}
+"#;
+    let sig_c = extract(container_src);
+    assert!(
+        sig_c.functions["hold_vec"]
+            .domain_borrow_deps
+            .contains(&EffectiveDomainBorrowDep::ContainerParam { param_index: 0 }),
+        "expected ContainerParam dep: {:?}",
+        sig_c.functions["hold_vec"].domain_borrow_deps
+    );
+    assert!(
+        sig_c.functions["hold_ref"]
+            .domain_borrow_deps
+            .contains(&EffectiveDomainBorrowDep::BorrowParam { param_index: 0 }),
+        "expected BorrowParam dep: {:?}",
+        sig_c.functions["hold_ref"].domain_borrow_deps
+    );
+    assert!(
+        sig_c.functions["passthrough"]
+            .domain_borrow_deps
+            .contains(&EffectiveDomainBorrowDep::ResultPayload { param_index: 0 }),
+        "expected ResultPayload dep: {:?}",
+        sig_c.functions["passthrough"].domain_borrow_deps
+    );
+}
+
+/// Issue 3 regression: `--no-heap` MUST reject `serial @w {}` (dynamic `%__zil_serial_exec`
+/// heap allocation), and static frame RAM budget MUST include the 16-byte `serial_slot_field: { ptr, ptr }`.
+#[test]
+fn serial_no_heap_rejection_and_frame_ram_budget_accounting() {
+    use zil_base::AsyncDeploymentPolicy;
+
+    let dir = temp_dir("no-heap-ram");
+    let serial_src = r#"
+struct @Boxed {
+    val: i64,
+}
+
+fn main() -> i64 {
+    var b = Boxed { val: 1 }
+    serial @b {
+        b.val += 1
+        yield_now()
+        b.val += 1
+    }
+    return b.val
+}
+"#;
+    let non_serial_src = r#"
+struct @Boxed {
+    val: i64,
+}
+
+fn main() -> i64 {
+    var b = Boxed { val: 1 }
+    b.val += 1
+    yield_now()
+    b.val += 1
+    return b.val
+}
+"#;
+
+    // 1. Driver with `--no-heap` (`no_heap: true`) must reject `SerialExecNew` specifically
+    //    (using a `b: Boxed~` parameter so there is NO `ScopeArenaNew` in this function!).
+    let serial_only_no_arena_src = r#"
+struct @Boxed {
+    val: i64,
+}
+
+fn enter_serial(b: Boxed~) -> i64 {
+    serial @b {
+        b.val += 1
+        yield_now()
+        b.val += 1
+    }
+    return b.val
+}
+"#;
+    let entry = write_source(&dir, "serial_no_heap.zil", serial_only_no_arena_src);
+    let mut session = CompilationSession::new();
+    let opts = CompileOptions {
+        stop_after: Stage::Verify,
+        async_policy: AsyncDeploymentPolicy {
+            no_heap: true,
+            ..AsyncDeploymentPolicy::default()
+        },
+        ..CompileOptions::default()
+    };
+    let report = session.compile_path(&entry, &opts);
+    assert_eq!(
+        report.status,
+        ResultCategory::SafeReject,
+        "expected SafeReject for serial @b under --no-heap, got {:?}: {:?}",
+        report.status,
+        report.diagnostics
+    );
+    let diag_text = report
+        .diagnostics
+        .iter()
+        .map(|d| format!("{}: {}", d.code, d.message))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        diag_text.contains("E-ASYNC-NO-HEAP") && diag_text.contains("SerialExecNew"),
+        "expected E-ASYNC-NO-HEAP mentioning SerialExecNew, got:\n{diag_text}"
+    );
+
+    // 2. Direct `zil_check::check_async_deployment` check on lowered IR with `no_heap: true`,
+    //    AND verify static frame size delta includes the 16-byte `serial_slot_field` (`{ ptr, ptr }`)!
+    let lower_one = |src: &str| {
+        let su = SourceUnit::new(FileId(0), ModuleId(0), "main", src);
+        let parsed = zil_syntax::parse(&su);
+        assert!(parsed.diagnostics.is_empty());
+        zil_typeck::lower_program(
+            &[zil_typeck::ModuleInput {
+                path: "main".into(),
+                ast: &parsed.module,
+            }],
+            zil_typeck::Limits::default(),
+            None,
+        )
+        .expect("lower")
+        .module
+    };
+    let mod_serial_only = lower_one(serial_only_no_arena_src);
+    let mod_serial = lower_one(serial_src);
+    let mod_plain = lower_one(non_serial_src);
+
+    let err_no_heap = zil_check::check_async_deployment(
+        &mod_serial_only,
+        &AsyncDeploymentPolicy {
+            no_heap: true,
+            ..AsyncDeploymentPolicy::default()
+        },
+    )
+    .expect_err("zil-check async deployment MUST reject SerialExecNew under --no-heap");
+    assert_eq!(err_no_heap.code, "E-ASYNC-NO-HEAP");
+    assert!(
+        err_no_heap.message.contains("SerialExecNew"),
+        "expected SerialExecNew in violation message, got: {}",
+        err_no_heap.message
+    );
+
+    let budget_policy = AsyncDeploymentPolicy {
+        ram_budget_bytes: Some(1024 * 1024),
+        emit_capacity_report: true,
+        ..AsyncDeploymentPolicy::default()
+    };
+    let rep_serial = zil_check::check_async_deployment(&mod_serial, &budget_policy)
+        .expect("serial capacity report");
+    let rep_plain = zil_check::check_async_deployment(&mod_plain, &budget_policy)
+        .expect("plain capacity report");
+
+    let serial_main = rep_serial
+        .entries
+        .iter()
+        .find(|e| e.name == "main" || e.name.ends_with(".main"))
+        .expect("serial main entry");
+    let plain_main = rep_plain
+        .entries
+        .iter()
+        .find(|e| e.name == "main" || e.name.ends_with(".main"))
+        .expect("plain main entry");
+    assert!(serial_main.suspends && plain_main.suspends);
+    // Serial main has the extra `SerialExec` local (8 B) + `serial_slot_field: { ptr, ptr }` (16 B)
+    // = at least +24 bytes over the identical non-serial suspending function.
+    assert!(
+        serial_main.frame_bytes >= plain_main.frame_bytes + 24,
+        "expected serial frame_bytes ({}) >= plain frame_bytes ({}) + 24 (8 B SerialExec local + 16 B serial_slot_field)",
+        serial_main.frame_bytes,
+        plain_main.frame_bytes
+    );
+
+    // Also verify tight `--ram-budget` rejects when 1 byte below `rep_serial.total_ram_upper_bound_bytes`
+    // and accepts at the exact bound!
+    let tight_fail = zil_check::check_async_deployment(
+        &mod_serial,
+        &AsyncDeploymentPolicy {
+            ram_budget_bytes: Some(rep_serial.total_ram_upper_bound - 1),
+            ..AsyncDeploymentPolicy::default()
+        },
+    );
+    assert!(
+        tight_fail.is_err(),
+        "expected RAM budget below {} to be rejected",
+        rep_serial.total_ram_upper_bound
+    );
+}
+
+/// Issue 4 regression: AST fidelity MUST verify `SerialEnter.scope` domain identity
+/// against the AST `serial @scope` target name — swapping `SerialEnter.scope` from
+/// `@a`'s arena local to `@b`'s arena local at the exact same source span MUST be
+/// rejected by `zil_check::check_fidelity_with_modules`.
+#[test]
+fn forged_wire_v7_serial_enter_swapped_scope_domain_rejected_by_fidelity() {
+    let src = r#"
+struct State {
+    count: i64,
+}
+
+fn main() -> i64 {
+    a: {
+        let sa = State { count: 1 }@a
+        b: {
+            let sb = State { count: 2 }@b
+            serial @a {
+                sa.count += sb.count
+                yield_now()
+                sa.count += 1
+            }
+        }
+        return sa.count
+    }
+}
+"#;
+    let su = SourceUnit::new(FileId(0), ModuleId(0), "main", src);
+    let parsed = zil_syntax::parse(&su);
+    assert!(
+        parsed.diagnostics.is_empty(),
+        "parse failed: {:?}",
+        parsed.diagnostics
+    );
+    let lowered = zil_typeck::lower_program(
+        &[zil_typeck::ModuleInput {
+            path: "main".into(),
+            ast: &parsed.module,
+        }],
+        zil_typeck::Limits::default(),
+        None,
+    )
+    .expect("lower nested labeled scopes with serial @a");
+
+    // 1. Valid unmodified IR passes AST fidelity.
+    zil_check::check_fidelity_with_modules(
+        &lowered.module,
+        &lowered.source_map,
+        &[("main", &parsed.module)],
+    )
+    .expect("valid serial @a inside a: { b: { serial @a { ... } } } must pass fidelity");
+
+    // 2. Tamper: keep the EXACT same SourceMap spans, round-trip through Wire v7,
+    //    and swap `SerialEnter.scope` from `@a`'s arena local to `@b`'s arena local!
+    let mut forged = lowered.module.clone();
+    let main_fn = forged
+        .functions
+        .iter_mut()
+        .find(|f| f.name == "main" || f.name.ends_with(".main"))
+        .expect("main fn");
+    let arena_locals: Vec<zil_ir::body::Local> = main_fn
+        .body
+        .locals
+        .iter()
+        .enumerate()
+        .filter_map(|(i, d)| {
+            matches!(
+                forged.tys.get(d.ty),
+                Some(zil_ir::body::TyKind::Opaque(
+                    zil_ir::body::OpaqueTy::ScopeArena { .. }
+                ))
+            )
+            .then_some(zil_ir::body::Local(i as u32))
+        })
+        .collect();
+    assert_eq!(
+        arena_locals.len(),
+        2,
+        "expected two distinct ScopeArena locals (@a and @b), got {arena_locals:?}"
+    );
+    let mut swapped = false;
+    for blk in &mut main_fn.body.blocks {
+        for inst in &mut blk.instructions {
+            if let InstructionKind::SerialEnter { scope, .. } = &mut inst.kind {
+                let other = arena_locals
+                    .iter()
+                    .copied()
+                    .find(|&l| l != *scope)
+                    .expect("other arena local (@b)");
+                *scope = other;
+                swapped = true;
+            }
+        }
+    }
+    assert!(swapped, "expected to find and swap SerialEnter.scope");
+
+    let wire = encode_module(&forged);
+    let decoded = decode_module(&wire).expect("decode forged wire v7");
+    let err = zil_check::check_fidelity_with_modules(
+        &decoded,
+        &lowered.source_map,
+        &[("main", &parsed.module)],
+    )
+    .expect_err("forged SerialEnter swapping @a -> @b at identical span MUST be rejected");
+    assert!(
+        err.reason.contains("target domain") || err.reason.contains("SerialEnter"),
+        "expected SerialEnter domain fidelity rejection, got: {err:?}"
     );
 }

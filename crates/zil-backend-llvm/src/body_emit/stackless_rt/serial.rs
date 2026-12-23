@@ -19,7 +19,41 @@ pub(super) fn emit_decls(out: &mut String) {
     out.push_str("declare void @__zil_serial_exec_destroy(ptr)\n");
 }
 
-pub(super) fn emit_defs(out: &mut String, linkage: &str) {
+pub(super) fn emit_defs(out: &mut String, linkage: &str, no_heap: bool) {
+    let new_body = if no_heap {
+        "entry:\n\
+  call void @abort()\n\
+  unreachable\n"
+    } else {
+        "entry:\n\
+  %sz_p = getelementptr %__zil_serial_exec, ptr null, i32 1\n\
+  %sz = ptrtoint ptr %sz_p to i64\n\
+  %exec = call ptr @calloc(i64 1, i64 %sz)\n\
+  %oom = icmp eq ptr %exec, null\n\
+  br i1 %oom, label %fail_oom, label %init\n\
+fail_oom:\n\
+  call void @abort()\n\
+  unreachable\n\
+init:\n\
+  %mu_p = getelementptr inbounds %__zil_serial_exec, ptr %exec, i32 0, i32 0\n\
+  call void @__zil_os_mu_init(ptr %mu_p)\n\
+  ret ptr %exec\n"
+    };
+    let destroy_body = if no_heap {
+        "entry:\n\
+  ret void\n"
+    } else {
+        "entry:\n\
+  %is_null = icmp eq ptr %exec, null\n\
+  br i1 %is_null, label %done, label %do_free\n\
+do_free:\n\
+  %mu_p = getelementptr inbounds %__zil_serial_exec, ptr %exec, i32 0, i32 0\n\
+  call void @__zil_os_mu_destroy(ptr %mu_p)\n\
+  call void @free(ptr %exec)\n\
+  br label %done\n\
+done:\n\
+  ret void\n"
+    };
     let _ = write!(
         out,
         "\n@__zil_tls_cur_serial_exec = internal thread_local global ptr null\n\
@@ -35,20 +69,7 @@ entry:\n\
   ret ptr %prev\n\
 }}\n\
 define {linkage}ptr @__zil_serial_exec_new() {{\n\
-entry:\n\
-  %sz_p = getelementptr %__zil_serial_exec, ptr null, i32 1\n\
-  %sz = ptrtoint ptr %sz_p to i64\n\
-  %exec = call ptr @calloc(i64 1, i64 %sz)\n\
-  %oom = icmp eq ptr %exec, null\n\
-  br i1 %oom, label %fail_oom, label %init\n\
-fail_oom:\n\
-  call void @abort()\n\
-  unreachable\n\
-init:\n\
-  %mu_p = getelementptr inbounds %__zil_serial_exec, ptr %exec, i32 0, i32 0\n\
-  call void @__zil_os_mu_init(ptr %mu_p)\n\
-  ret ptr %exec\n\
-}}\n\
+{new_body}}}\n\
 define {linkage}ptr @__zil_serial_exec_enter(ptr %exec) {{\n\
 entry:\n\
   %mu_p = getelementptr inbounds %__zil_serial_exec, ptr %exec, i32 0, i32 0\n\
@@ -261,16 +282,6 @@ set_free:\n\
   ret void\n\
 }}\n\
 define {linkage}void @__zil_serial_exec_destroy(ptr %exec) {{\n\
-entry:\n\
-  %is_null = icmp eq ptr %exec, null\n\
-  br i1 %is_null, label %done, label %do_free\n\
-do_free:\n\
-  %mu_p = getelementptr inbounds %__zil_serial_exec, ptr %exec, i32 0, i32 0\n\
-  call void @__zil_os_mu_destroy(ptr %mu_p)\n\
-  call void @free(ptr %exec)\n\
-  br label %done\n\
-done:\n\
-  ret void\n\
-}}\n"
+{destroy_body}}}\n"
     );
 }
