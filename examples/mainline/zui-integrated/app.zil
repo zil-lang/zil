@@ -1,8 +1,16 @@
-// Shared ZUI integrated application controller (`IntegratedApp<@app, @w>`)
+// Shared ZUI integrated application controller (`IntegratedApp<@w>`)
 // unifying standard ZUI widgets (`std.ui_widget`, `std.ui_layout`, `std.ui_raster`,
 // `std.ui_input`), cooperative `serial @w {}` concurrency, chunked 10,000-item
-// background search, full software RGBA rasterization, Z-order/clip verification,
-// and real `std.time.monotonic_ns` input-to-paint latency measurement.
+// background search, real row-data binding (`ListViewWidget.bind_rows`),
+// full software RGBA rasterization, Z-order/clip verification, canonical
+// `client_to_logical` scaling, and `std.time.monotonic_ns` latency measurement.
+//
+// Latency measurement tiers (kept strictly distinct across benchmarks/hosts):
+// 1. Headless logical render (zui-vlist parity benchmark): virtual-window/state update only.
+// 2. Headless 600x360 software RGBA rasterization (`main.zil`): widget routing + PaintList +
+//    600x360 software RGBA rasterization (`headless_600x360_raster_p50_us`/`p95_us`).
+// 3. Win32 coalesced input-to-EndPaint (`win32_host.zil`): first pending Win32 input timestamp
+//    through UI dispatch + RGBA->BGRA + StretchDIBits + EndPaint (`coalesced_input_to_endpaint_*`).
 //
 // Zero `Atomic*`, zero `Cell`, zero `Mutex`, and zero `SearchUpdate` channels
 // inside the UI/search domain.
@@ -90,29 +98,34 @@ pub struct Catalog {
     pub items: Vec<CatalogItem>;
 }
 
+pub fn format_catalog_label(id: i64) -> string.String {
+    let cat = i32(id % 4)
+    var label = string.empty()
+    let _ = string.reserve(label~, 24, string_byte_limit())
+    let _ = string.append(label~, "item_", string_byte_limit())
+    append_i64(label~, id)
+    if cat == 0 {
+        let _ = string.append(label~, " [ui]", string_byte_limit())
+    } else if cat == 1 {
+        let _ = string.append(label~, " [net]", string_byte_limit())
+    } else if cat == 2 {
+        let _ = string.append(label~, " [io]", string_byte_limit())
+    } else {
+        let _ = string.append(label~, " [sys]", string_byte_limit())
+    }
+    return label
+}
+
 pub fn build_catalog(count: i64) -> Vec<CatalogItem> {
     var items: Vec<CatalogItem> = Vec.new()
     let _ = items.reserve(count)
     var i: i64 = 0
     while i < count {
         let cat = i32(i % 4)
-        var label = string.empty()
-        let _ = string.reserve(label~, 24, string_byte_limit())
-        let _ = string.append(label~, "item_", string_byte_limit())
-        append_i64(label~, i)
-        if cat == 0 {
-            let _ = string.append(label~, " [ui]", string_byte_limit())
-        } else if cat == 1 {
-            let _ = string.append(label~, " [net]", string_byte_limit())
-        } else if cat == 2 {
-            let _ = string.append(label~, " [io]", string_byte_limit())
-        } else {
-            let _ = string.append(label~, " [sys]", string_byte_limit())
-        }
         items.push(CatalogItem {
             id: i,
             category: cat,
-            label: label,
+            label: format_catalog_label(i),
         })
         i += 1
     }
@@ -227,11 +240,16 @@ pub fn cancel_active_search<@s>(active: Option<Task<@s, bool>>~) {
     }
 }
 
+pub struct SearchChunk {
+    pub ids: Vec<i64>;
+    pub labels: Vec<string.String>;
+}
+
 pub fn run_chunked_search<@w, @a>(
     req: SearchRequest,
     catalog: Catalog@a,
     is_gen_active: (dyn Fn^(u64) -> bool)@w,
-    on_chunk: (dyn Fn^(u64, Vec<i64>, bool) -> bool)@w,
+    on_chunk: (dyn Fn^(u64, SearchChunk, bool) -> bool)@w,
     metrics: SearchMetrics@w,
     chunk_size: i64,
 ) -> bool {
@@ -259,12 +277,14 @@ pub fn run_chunked_search<@w, @a>(
         }
 
         let end = if cursor + step < total { cursor + step } else { total }
-        var batch: Vec<i64> = Vec.new()
+        var batch_ids: Vec<i64> = Vec.new()
+        var batch_labels: Vec<string.String> = Vec.new()
         var idx = cursor
         while idx < end {
             let item = catalog.items.at(idx)
             if matches_predicate(item, query^, only_io) {
-                batch.push(item.id)
+                batch_ids.push(item.id)
+                batch_labels.push(clone_string(item.label^))
             }
             idx += 1
         }
@@ -275,7 +295,11 @@ pub fn run_chunked_search<@w, @a>(
         }
 
         let is_done = end == total
-        if !on_chunk(gen, batch, is_done) {
+        let chunk = SearchChunk {
+            ids: batch_ids,
+            labels: batch_labels,
+        }
+        if !on_chunk(gen, chunk, is_done) {
             aborted = true
             return false
         }
@@ -297,6 +321,7 @@ pub fn run_chunked_search<@w, @a>(
 // ---------------------------------------------------------------------------
 
 pub struct LatencyHistogram {
+    pub enabled: bool;
     pub samples_ns: Vec<u64>;
     pub samples_idle: i64;
     pub samples_during_search: i64;
@@ -305,13 +330,30 @@ pub struct LatencyHistogram {
 impl LatencyHistogram {
     pub fn new() -> LatencyHistogram {
         return LatencyHistogram {
+            enabled: true,
             samples_ns: Vec.new(),
             samples_idle: 0,
             samples_during_search: 0,
         }
     }
 
+    pub fn disabled() -> LatencyHistogram {
+        return LatencyHistogram {
+            enabled: false,
+            samples_ns: Vec.new(),
+            samples_idle: 0,
+            samples_during_search: 0,
+        }
+    }
+
+    pub fn set_enabled(self~, enabled: bool) {
+        self.enabled = enabled
+    }
+
     pub fn record(self~, elapsed_ns: u64, during_search: bool) {
+        if !self.enabled {
+            return
+        }
         self.samples_ns.push(elapsed_ns)
         if during_search {
             self.samples_during_search += 1
@@ -554,6 +596,60 @@ pub fn compute_frame_geometry(width: i64, height: i64) -> FrameGeometry {
     }
 }
 
+// Canonical integer coordinate scaling matching Win32 GDI `StretchDIBits`
+// stretching logical `[0..logical_w) x [0..logical_h)` onto client
+// `[0..client_w) x [0..client_h)`. Guards non-positive spans cleanly.
+fn scale_coord_1d(coord: i64, src_span: i64, dst_span: i64) -> i64 {
+    if src_span <= 0 || dst_span <= 0 {
+        return coord
+    }
+    if src_span == dst_span {
+        return coord
+    }
+    if coord < 0 {
+        return -(((-coord) * dst_span + src_span - 1) / src_span)
+    }
+    let mapped = ((2 * coord + 1) * dst_span) / (2 * src_span)
+    if coord < src_span && mapped >= dst_span {
+        return dst_span - 1
+    }
+    return mapped
+}
+
+pub fn client_to_logical(
+    client_x: i64,
+    client_y: i64,
+    client_w: i64,
+    client_h: i64,
+    logical_w: i64,
+    logical_h: i64,
+) -> (i64, i64) {
+    if client_w <= 0 || client_h <= 0 || logical_w <= 0 || logical_h <= 0 {
+        return (client_x, client_y)
+    }
+    return (
+        scale_coord_1d(client_x, client_w, logical_w),
+        scale_coord_1d(client_y, client_h, logical_h),
+    )
+}
+
+pub fn logical_to_client(
+    logical_x: i64,
+    logical_y: i64,
+    client_w: i64,
+    client_h: i64,
+    logical_w: i64,
+    logical_h: i64,
+) -> (i64, i64) {
+    if client_w <= 0 || client_h <= 0 || logical_w <= 0 || logical_h <= 0 {
+        return (logical_x, logical_y)
+    }
+    return (
+        scale_coord_1d(logical_x, logical_w, client_w),
+        scale_coord_1d(logical_y, logical_h, client_h),
+    )
+}
+
 // Plain `@w`-resident callback flags mutated directly by `(dyn Fn^() -> void)@w`
 // inside `serial @w {}` — zero `Cell`, zero `Mutex`, zero `Atomic*`.
 pub struct ActionBridge {
@@ -594,7 +690,13 @@ fn format_badge_label(searching: bool, match_count: i64) -> string.String {
     return s
 }
 
-pub fn format_title_text(query: string.String^, only_io: bool, searching: bool, match_count: i64) -> string.String {
+pub fn format_title_text(
+    query: string.String^,
+    only_io: bool,
+    searching: bool,
+    match_count: i64,
+    selected_item_id: i64,
+) -> string.String {
     var s = make_string("ZIL ZUI Integrated - ")
     if string.is_empty(query) {
         let _ = string.append(s~, "All", string_byte_limit())
@@ -612,6 +714,10 @@ pub fn format_title_text(query: string.String^, only_io: bool, searching: bool, 
     } else {
         append_i64(s~, match_count)
         let _ = string.append(s~, " matches", string_byte_limit())
+    }
+    if selected_item_id >= 0 {
+        let _ = string.append(s~, ", sel #", string_byte_limit())
+        append_i64(s~, selected_item_id)
     }
     let _ = string.append(s~, ")", string_byte_limit())
     return s
@@ -647,6 +753,7 @@ pub struct IntegratedApp<@w> {
     pub geom: FrameGeometry;
     pub surface: raster.Surface;
     pub matches: Vec<i64>;
+    pub selected_item_id: i64;
     pub query_gen: u64;
     pub searching: bool;
     pub closing: bool;
@@ -692,6 +799,7 @@ impl<@w> IntegratedApp<@w> {
             geom: geom,
             surface: surf,
             matches: matches,
+            selected_item_id: -1,
             query_gen: 0u64,
             searching: false,
             closing: false,
@@ -716,6 +824,13 @@ impl<@w> IntegratedApp<@w> {
 
     pub fn clone_query(self^) -> string.String {
         return clone_string(self.search_input.text^)
+    }
+
+    pub fn clone_row_label(self^, row_idx: i64) -> string.String {
+        return self.list_view.row_label_bytes(row_idx) match {
+            Option.Some(b) => make_string(b),
+            Option.None() => string.empty(),
+        }
     }
 
     pub fn only_io(self^) -> bool {
@@ -750,6 +865,15 @@ impl<@w> IntegratedApp<@w> {
             self.geom.list_view.y + self.geom.list_view.height / 2,
         )
     }
+
+    pub fn list_row_center(self^, row_idx: i64) -> (i64, i64) {
+        let rh = self.list_view.row_height
+        let sy = self.list_view.scroll_offset()
+        return (
+            self.geom.list_view.x + 32,
+            self.geom.list_view.y + row_idx * rh - sy + rh / 2,
+        )
+    }
 }
 
 pub fn apply_layout<@w>(app: IntegratedApp<@w>@w) {
@@ -763,8 +887,21 @@ pub fn apply_layout<@w>(app: IntegratedApp<@w>@w) {
     let _ = app.host.set_widget_clip(id_status_badge(), g.badge_clip)
 }
 
-pub fn init_layout<@w>(app: IntegratedApp<@w>@w) {
-    app.list_view.total_items = app.matches.len()
+pub fn init_layout<@w>(app: IntegratedApp<@w>@w, items: Vec<CatalogItem>^) {
+    let total = items.len()
+    var ids: Vec<i64> = Vec.new()
+    var labels: Vec<string.String> = Vec.new()
+    let _ = ids.reserve(total)
+    let _ = labels.reserve(total)
+    var i: i64 = 0
+    while i < total {
+        let item = items.at(i)
+        ids.push(item.id)
+        labels.push(clone_string(item.label^))
+        i += 1
+    }
+    app.list_view.bind_rows(ids, labels)
+    app.selected_item_id = app.list_view.selected_item_id()
     apply_layout(app)
 }
 
@@ -790,6 +927,89 @@ fn verify_zorder_and_clip_pixels<@w>(app: IntegratedApp<@w>@w) -> bool {
         Option.None() => false,
     }
     return visible_px_ok && clipped_px_ok && hit_vis_ok && hit_clip_ok
+}
+
+fn render_unbound_list_surface(
+    total_items: i64,
+    row_height: i64,
+    scroll_y: i64,
+    selected: i64,
+    rect: layout.Rect,
+    viewport: layout.Rect,
+    surf_w: i64,
+    surf_h: i64,
+) -> raster.Surface {
+    var unbound_surf = make_surface(surf_w, surf_h)
+    let _ = unbound_surf.clear(backdrop_color())
+    cmp_scope: {
+        let unbound_lv = widget.ListViewWidget::<@cmp_scope>.new(
+            id_list_view(),
+            total_items,
+            row_height,
+        )@cmp_scope
+        unbound_lv.scroll_y = scroll_y
+        unbound_lv.selected = selected
+        var cmp_host = widget.WidgetHost::<@cmp_scope>.new()
+        let _ = cmp_host.mount_widget(unbound_lv)
+        let _ = cmp_host.set_widget_bounds(id_list_view(), rect)
+        cmp_host.paint(viewport)
+        let _ = raster.rasterize_paint_list(unbound_surf~, cmp_host.paint_list^)
+        cmp_host.unmount_all()
+    }
+    return unbound_surf
+}
+
+// Verifies that the actual rasterized `app.surface` framebuffer pixels in row 0
+// differ from an identical unbound `ListViewWidget` rendering synthetic `row_0`.
+pub fn bound_list_differs_from_unbound<@w>(app: IntegratedApp<@w>@w) -> bool {
+    if app.list_view.bound_row_count() <= 0 {
+        return false
+    }
+    let rect = app.geom.list_view
+    let unbound_surf = render_unbound_list_surface(
+        app.list_view.total_items,
+        app.list_view.row_height,
+        app.list_view.scroll_y,
+        app.list_view.selected,
+        rect,
+        app.geom.viewport,
+        app.width,
+        app.height,
+    )
+
+    let x0 = rect.x + 4
+    let x1 = if rect.x + 140 < rect.right() { rect.x + 140 } else { rect.right() }
+    let y0 = rect.y + 2
+    let y1 = if rect.y + app.list_view.row_height - 2 < rect.bottom() {
+        rect.y + app.list_view.row_height - 2
+    } else {
+        rect.bottom()
+    }
+    var diff_pixels: i64 = 0
+    var py = y0
+    while py < y1 {
+        var px = x0
+        while px < x1 {
+            let a_ok = app.surface.pixel(px, py)
+            let b_ok = unbound_surf.pixel(px, py)
+            a_ok match {
+                .ok(ca) => {
+                    b_ok match {
+                        .ok(cb) => {
+                            if !ca.eq(cb) {
+                                diff_pixels += 1
+                            }
+                        }
+                        .err(_) => {}
+                    }
+                }
+                .err(_) => {}
+            }
+            px += 1
+        }
+        py += 1
+    }
+    return diff_pixels > 0
 }
 
 pub fn paint_and_rasterize<@w>(app: IntegratedApp<@w>@w) -> u64 {
@@ -853,11 +1073,14 @@ pub fn dispatch_and_paint<@w>(
         app.query_gen += 1u64
         app.matches = Vec.new()
         app.searching = true
-        app.list_view.total_items = 0
+        app.selected_item_id = -1
+        app.list_view.bind_rows(Vec.new(), Vec.new())
         app.list_view.scroll_y = 0
         app.list_view.selected = -1
         let _ = app.host.set_widget_bounds(id_list_view(), app.geom.list_view)
     }
+
+    app.selected_item_id = app.list_view.selected_item_id()
 
     let checksum = paint_and_rasterize(app)
     let t1 = time.monotonic_ns()
@@ -876,7 +1099,7 @@ pub fn dispatch_and_paint<@w>(
 pub fn apply_search_chunk<@w>(
     app: IntegratedApp<@w>@w,
     gen: u64,
-    batch: Vec<i64>,
+    chunk: SearchChunk,
     done: bool,
 ) -> bool {
     if app.closing || gen != app.query_gen {
@@ -884,15 +1107,16 @@ pub fn apply_search_chunk<@w>(
         return false
     }
     var i: i64 = 0
-    while i < batch.len() {
-        let id: i64 = batch.at(i).*
+    while i < chunk.ids.len() {
+        let id: i64 = chunk.ids.at(i).*
         app.matches.push(id)
         i += 1
     }
+    app.list_view.append_bound_rows(chunk.ids, chunk.labels)
     if done {
         app.searching = false
     }
-    app.list_view.total_items = app.matches.len()
+    app.selected_item_id = app.list_view.selected_item_id()
     let _ = app.host.set_widget_bounds(id_list_view(), app.geom.list_view)
     let _ = paint_and_rasterize(app)
     return true

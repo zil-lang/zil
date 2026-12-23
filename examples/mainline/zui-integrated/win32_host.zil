@@ -4,16 +4,21 @@
 // - The main Win32 OS thread owns `HWND` and pumps `GetMessageW` STRICTLY OUTSIDE
 //   `serial @w {}` so OS message waiting NEVER holds the `serial @w` execution token.
 // - A structured `ui_task` owns window scope `w:` and runs `serial @w {}`, driving
-//   `app.IntegratedApp<@app_scope, @w>`, standard `std.ui_widget` widgets
-//   (`TextInputWidget`, `CheckboxWidget`, `ButtonWidget`, `ListViewWidget`, overlaid
+//   `app.IntegratedApp<@w>`, standard `std.ui_widget` widgets (`TextInputWidget`,
+//   `CheckboxWidget`, `ButtonWidget`, `ListViewWidget` with bound row data, overlaid
 //   clipped `StatusBadgeWidget`), `(dyn Fn^)@w` callbacks, software `Surface`
 //   rasterization, and concurrent `go@search_loop` chunked search tasks.
 // - Every frame rasterized into `std.ui_raster.Surface` is published as an immutable
 //   32-bit top-down BGRA DIB packet via coalesced non-blocking `snap_chan` and blitted
 //   directly to the real Win32 window HDC via `gdi32.dll` `StretchDIBits` in `WM_PAINT`.
-// - Measures true end-to-end Win32 input-to-`WM_PAINT`-completion latency
-//   (`std.time.monotonic_ns`) and supports deterministic automated smoke verification
-//   when `ZIL_ZUI_WIN32_SMOKE=1` is set in the environment.
+// - All Win32 client-area pointer events (`WM_MOUSEMOVE`, `WM_LBUTTONDOWN`,
+//   `WM_LBUTTONUP`) are mapped through `app.client_to_logical` to match `StretchDIBits`
+//   scaling even when the client area shrinks below the `420x260` minimum logical size.
+// - Measures Tier-3 Win32 **coalesced input-to-EndPaint latency**
+//   (`coalesced_input_to_endpaint_us`: first pending input timestamp to `EndPaint`
+//   completion, distinct from Tier-1 headless logical render and Tier-2 headless
+//   `600x360` software RGBA rasterization). Latency sample recording is strictly gated
+//   behind `ZIL_ZUI_WIN32_SMOKE=1` so interactive windows never grow memory unboundedly.
 
 import std.env
 import std.io
@@ -129,7 +134,22 @@ fn is_smoke_mode() -> bool {
 }
 
 fn pack_lparam(x: i64, y: i64) -> i64 {
-    return (y << 16) | (x & 65535)
+    return ((y & 65535) << 16) | (x & 65535)
+}
+
+fn unpack_signed_i16(raw: i64) -> i64 {
+    let v = raw & 65535
+    return if v >= 32768 { v - 65536 } else { v }
+}
+
+fn query_client_size(window: c_handle, fallback_w: i64, fallback_h: i64) -> (i64, i64) {
+    var client = WinRect { left: 0, top: 0, right: i32(fallback_w), bottom: i32(fallback_h) }
+    unsafe {
+        let _ = GetClientRect(window, client~)
+    }
+    let cw = if client.right > client.left { i64(client.right - client.left) } else { fallback_w }
+    let ch = if client.bottom > client.top { i64(client.bottom - client.top) } else { fallback_h }
+    return (cw, ch)
 }
 
 struct RegisteredClass { instance: c_handle; class_utf16: Vec<u8> }
@@ -165,12 +185,17 @@ struct Win32FramePacket {
     pub searching: bool;
     pub query_gen: u64;
     pub match_count: i64;
+    pub selected_item_id: i64;
+    pub row0_item_id: i64;
+    pub row0_label: string.String;
     pub list_scroll_y: i64;
     pub zorder_clip_ok: bool;
     pub search_cx: i64;
     pub search_cy: i64;
     pub clear_cx: i64;
     pub clear_cy: i64;
+    pub row0_cx: i64;
+    pub row0_cy: i64;
     pub interleaved_inputs: i64;
     pub tasks_started: i64;
     pub tasks_finished: i64;
@@ -203,9 +228,16 @@ fn publish_win32_frame<@a, @w>(
     input_ts_ns: u64,
 ) {
     let q = ctrl.clone_query()
-    let title = app.format_title_text(q^, ctrl.only_io(), ctrl.searching, ctrl.match_count())
+    let title = app.format_title_text(
+        q^,
+        ctrl.only_io(),
+        ctrl.searching,
+        ctrl.match_count(),
+        ctrl.selected_item_id,
+    )
     let (scx, scy) = ctrl.search_input_center()
     let (ccx, ccy) = ctrl.clear_button_center()
+    let (r0x, r0y) = ctrl.list_row_center(0)
     let packet = Win32FramePacket {
         width: ctrl.width,
         height: ctrl.height,
@@ -217,12 +249,17 @@ fn publish_win32_frame<@a, @w>(
         searching: ctrl.searching,
         query_gen: ctrl.query_gen,
         match_count: ctrl.match_count(),
+        selected_item_id: ctrl.selected_item_id,
+        row0_item_id: ctrl.list_view.row_item_id(0),
+        row0_label: ctrl.clone_row_label(0),
         list_scroll_y: ctrl.list_view.scroll_offset(),
         zorder_clip_ok: ctrl.zorder_clip_ok,
         search_cx: scx,
         search_cy: scy,
         clear_cx: ccx,
         clear_cy: ccy,
+        row0_cx: r0x,
+        row0_cy: r0y,
         interleaved_inputs: ctrl.interleaved_inputs_during_search,
         tasks_started: ctrl.metrics.tasks_started,
         tasks_finished: ctrl.metrics.tasks_finished,
@@ -343,7 +380,12 @@ fn main() -> i32 {
     var final_search_gen: u64 = 0u64
     var saw_final_gen_batch_in_flight = false
     var close_posted = false
-    var win32_latency = app.LatencyHistogram.new()
+    var smoke_selected_item_id: i64 = -1
+    var win32_coalesced_input_to_endpaint = if smoke_mode {
+        app.LatencyHistogram.new()
+    } else {
+        app.LatencyHistogram.disabled()
+    }
 
     let ui_chan = task.Chan::<UiCommand>.new(64i64)
 
@@ -478,20 +520,21 @@ fn main() -> i32 {
                         init_h,
                     )@w
 
+                    ctrl.latency.set_enabled(smoke_mode)
                     let _ = host.mount_widget(search_input)
                     let _ = host.mount_widget(io_filter)
                     let _ = host.mount_widget(clear_button)
                     let _ = host.mount_widget(list_view)
                     let _ = host.mount_widget(status_badge)
-                    app.init_layout(ctrl)
+                    app.init_layout(ctrl, catalog.items^)
                     let _ = app.paint_and_rasterize(ctrl)
                     publish_win32_frame(ctrl, bridge, false, 0u64)
 
                     let is_gen_active: (dyn Fn^(u64) -> bool)@w = (move (gen: u64) -> bool => {
                         return ctrl.is_gen_active(gen)
                     })@w
-                    let on_chunk: (dyn Fn^(u64, Vec<i64>, bool) -> bool)@w = (move (gen: u64, batch: Vec<i64>, done: bool) -> bool => {
-                        let applied = app.apply_search_chunk(ctrl, gen, batch, done)
+                    let on_chunk: (dyn Fn^(u64, app.SearchChunk, bool) -> bool)@w = (move (gen: u64, chunk: app.SearchChunk, done: bool) -> bool => {
+                        let applied = app.apply_search_chunk(ctrl, gen, chunk, done)
                         if applied {
                             publish_win32_frame(ctrl, bridge, !done, 0u64)
                         }
@@ -581,6 +624,8 @@ fn main() -> i32 {
 
             var timer_active = false
             var frame_painted = false
+            var client_w: i64 = init_w
+            var client_h: i64 = init_h
             var pending_input_ts_ns: u64 = 0u64
             var pending_during_search = false
             var smoke_stage: i32 = 0
@@ -629,16 +674,16 @@ fn main() -> i32 {
                     if paint_dib_frame(window.raw, latest_frame^) {
                         painted_frames += 1
                         frame_painted = true
-                        if pending_input_ts_ns > 0u64 {
+                        if smoke_mode && pending_input_ts_ns > 0u64 {
                             let now = time.monotonic_ns()
                             let elapsed = if now >= pending_input_ts_ns { now - pending_input_ts_ns } else { 0u64 }
-                            win32_latency.record(elapsed, pending_during_search)
+                            win32_coalesced_input_to_endpaint.record(elapsed, pending_during_search)
                             pending_input_ts_ns = 0u64
                             pending_during_search = false
                         }
                     }
                 } else if msg == 258 {
-                    let ts = time.monotonic_ns()
+                    let ts = if smoke_mode { time.monotonic_ns() } else { 0u64 }
                     if message.wparam == 8 {
                         pending_cmd = Option.Some(UiCommand.Input(
                             input.InputEvent.KeyDown(input.KeyCode.Backspace(), input.Modifiers.none()),
@@ -656,7 +701,7 @@ fn main() -> i32 {
                         ))
                     }
                 } else if msg == 256 {
-                    let ts = time.monotonic_ns()
+                    let ts = if smoke_mode { time.monotonic_ns() } else { 0u64 }
                     if message.wparam == 27 {
                         should_close = true
                     } else if message.wparam == 9 {
@@ -703,30 +748,45 @@ fn main() -> i32 {
                         forward_default = true
                     }
                 } else if msg == 522 {
-                    let ts = time.monotonic_ns()
+                    // WM_MOUSEWHEEL targets logical list_view_center() inside ui_task (does not use client lparam).
+                    let ts = if smoke_mode { time.monotonic_ns() } else { 0u64 }
                     let raw_delta = (message.wparam >> 16) & 65535
                     let signed_delta = if raw_delta >= 32768 { raw_delta - 65536 } else { raw_delta }
                     let step = if signed_delta > 0 { -72 } else { 72 }
                     pending_cmd = Option.Some(UiCommand.WheelScroll(step, ts))
                 } else if msg == 512 {
-                    let cx = message.lparam & 65535
-                    let cy = (message.lparam >> 16) & 65535
-                    pending_cmd = Option.Some(UiCommand.Input(input.InputEvent.PointerMove(cx, cy), 0u64))
+                    let cx = unpack_signed_i16(message.lparam)
+                    let cy = unpack_signed_i16(message.lparam >> 16)
+                    let (cw, ch) = query_client_size(window.raw, client_w, client_h)
+                    let (lx, ly) = app.client_to_logical(cx, cy, cw, ch, latest_frame.width, latest_frame.height)
+                    pending_cmd = Option.Some(UiCommand.Input(input.InputEvent.PointerMove(lx, ly), 0u64))
                 } else if msg == 513 {
-                    let ts = time.monotonic_ns()
-                    let cx = message.lparam & 65535
-                    let cy = (message.lparam >> 16) & 65535
-                    pending_cmd = Option.Some(UiCommand.Input(input.InputEvent.PointerDown(cx, cy, 0), ts))
+                    let ts = if smoke_mode { time.monotonic_ns() } else { 0u64 }
+                    let cx = unpack_signed_i16(message.lparam)
+                    let cy = unpack_signed_i16(message.lparam >> 16)
+                    let (cw, ch) = query_client_size(window.raw, client_w, client_h)
+                    let (lx, ly) = app.client_to_logical(cx, cy, cw, ch, latest_frame.width, latest_frame.height)
+                    pending_cmd = Option.Some(UiCommand.Input(input.InputEvent.PointerDown(lx, ly, 0), ts))
                 } else if msg == 514 {
-                    let ts = time.monotonic_ns()
-                    let cx = message.lparam & 65535
-                    let cy = (message.lparam >> 16) & 65535
-                    pending_cmd = Option.Some(UiCommand.Input(input.InputEvent.PointerUp(cx, cy, 0), ts))
+                    let ts = if smoke_mode { time.monotonic_ns() } else { 0u64 }
+                    let cx = unpack_signed_i16(message.lparam)
+                    let cy = unpack_signed_i16(message.lparam >> 16)
+                    let (cw, ch) = query_client_size(window.raw, client_w, client_h)
+                    let (lx, ly) = app.client_to_logical(cx, cy, cw, ch, latest_frame.width, latest_frame.height)
+                    pending_cmd = Option.Some(UiCommand.Input(input.InputEvent.PointerUp(lx, ly, 0), ts))
                 } else if msg == 5 {
                     let new_w = message.lparam & 65535
                     let new_h = (message.lparam >> 16) & 65535
+                    if new_w > 0 && new_h > 0 {
+                        client_w = new_w
+                        client_h = new_h
+                    }
                     pending_cmd = Option.Some(UiCommand.Resize(new_w, new_h, 0u64))
                 } else if msg == 32769 {
+                    if message.wparam > 0 && message.lparam > 0 {
+                        client_w = message.wparam
+                        client_h = message.lparam
+                    }
                     pending_cmd = Option.Some(UiCommand.Resize(message.wparam, message.lparam, 0u64))
                 } else if msg == 16 || msg == 32770 {
                     should_close = true
@@ -736,7 +796,7 @@ fn main() -> i32 {
                         bridge.snap_chan.try_recv() match {
                             Option.None() => { break }
                             Option.Some(next_frame) => {
-                                if next_frame.input_ts_ns > 0u64 && pending_input_ts_ns == 0u64 {
+                                if smoke_mode && next_frame.input_ts_ns > 0u64 && pending_input_ts_ns == 0u64 {
                                     pending_input_ts_ns = next_frame.input_ts_ns
                                     pending_during_search = next_frame.searching
                                 }
@@ -766,11 +826,25 @@ fn main() -> i32 {
                             should_close = true
                         } else if smoke_stage == 0 {
                             if frame_painted {
-                                if latest_frame.match_count != 10000 || latest_frame.checksum == 0u64 || !latest_frame.zorder_clip_ok {
+                                // Verify shrunk-window `client_to_logical` scaling (300x200 -> 420x260 Clear center).
+                                let (shrunk_lx, shrunk_ly) = app.client_to_logical(262, 22, 300, 200, 420, 260)
+                                let shrunk_geom = app.compute_frame_geometry(300, 200)
+                                let scaling_ok = shrunk_lx == 367 && shrunk_geom.clear_button.contains(shrunk_lx, shrunk_ly) && !shrunk_geom.clear_button.contains(262, 22)
+                                let row0_init_ok = latest_frame.row0_item_id == 0 && app.string_eq_bytes(latest_frame.row0_label^, "item_0 [ui]")
+                                if !scaling_ok || !row0_init_ok || latest_frame.match_count != 10000 || latest_frame.checksum == 0u64 || !latest_frame.zorder_clip_ok {
                                     exit_code = 31
                                     should_close = true
                                 } else {
-                                    let slp = pack_lparam(latest_frame.search_cx, latest_frame.search_cy)
+                                    let (cw, ch) = query_client_size(window.raw, client_w, client_h)
+                                    let (scx, scy) = app.logical_to_client(
+                                        latest_frame.search_cx,
+                                        latest_frame.search_cy,
+                                        cw,
+                                        ch,
+                                        latest_frame.width,
+                                        latest_frame.height,
+                                    )
+                                    let slp = pack_lparam(scx, scy)
                                     unsafe {
                                         let _ = PostMessageW(window.raw, 513, 0, slp)
                                         let _ = PostMessageW(window.raw, 514, 0, slp)
@@ -790,26 +864,57 @@ fn main() -> i32 {
                             }
                         } else if smoke_stage == 2 {
                             if frame_painted && !latest_frame.searching && latest_frame.query_gen >= 2u64 {
-                                if !app.string_eq_bytes(latest_frame.query^, "42") || latest_frame.match_count != 111 || latest_frame.interleaved_inputs < 1 {
+                                let row0_42_ok = latest_frame.row0_item_id == 42 && app.string_eq_bytes(latest_frame.row0_label^, "item_42 [io]")
+                                if !app.string_eq_bytes(latest_frame.query^, "42") || latest_frame.match_count != 111 || latest_frame.interleaved_inputs < 1 || !row0_42_ok {
                                     exit_code = 33
                                     should_close = true
                                 } else {
-                                    // Tab -> CheckboxWidget, Space -> toggle "Only [io]" filter (gen=3).
+                                    // Click visible row 0 via real WM_LBUTTONDOWN + WM_LBUTTONUP -> must select item ID 42 (NOT 0!).
+                                    let (cw, ch) = query_client_size(window.raw, client_w, client_h)
+                                    let (rcx, rcy) = app.logical_to_client(
+                                        latest_frame.row0_cx,
+                                        latest_frame.row0_cy,
+                                        cw,
+                                        ch,
+                                        latest_frame.width,
+                                        latest_frame.height,
+                                    )
+                                    let rlp = pack_lparam(rcx, rcy)
                                     unsafe {
-                                        let _ = PostMessageW(window.raw, 256, 9, 0)
-                                        let _ = PostMessageW(window.raw, 256, 32, 0)
+                                        let _ = PostMessageW(window.raw, 513, 0, rlp)
+                                        let _ = PostMessageW(window.raw, 514, 0, rlp)
                                     }
-                                    smoke_stage = 3
+                                    smoke_stage = 20
                                 }
+                            }
+                        } else if smoke_stage == 20 {
+                            if frame_painted && latest_frame.selected_item_id == 42 {
+                                smoke_selected_item_id = latest_frame.selected_item_id
+                                // Clicking row 0 focused ListViewWidget; Tab x2 -> TextInput -> CheckboxWidget, Space -> toggle "Only [io]" (gen=3).
+                                unsafe {
+                                    let _ = PostMessageW(window.raw, 256, 9, 0)
+                                    let _ = PostMessageW(window.raw, 256, 9, 0)
+                                    let _ = PostMessageW(window.raw, 256, 32, 0)
+                                }
+                                smoke_stage = 3
                             }
                         } else if smoke_stage == 3 {
                             if frame_painted && !latest_frame.searching && latest_frame.query_gen >= 3u64 {
-                                if !app.string_eq_bytes(latest_frame.query^, "42") || !latest_frame.only_io || latest_frame.match_count != 28 {
+                                if !app.string_eq_bytes(latest_frame.query^, "42") || !latest_frame.only_io || latest_frame.match_count != 28 || latest_frame.row0_item_id != 42 {
                                     exit_code = 34
                                     should_close = true
                                 } else {
                                     // Click "Clear" ButtonWidget via real WM_LBUTTONDOWN + WM_LBUTTONUP (gen=4).
-                                    let clp = pack_lparam(latest_frame.clear_cx, latest_frame.clear_cy)
+                                    let (cw, ch) = query_client_size(window.raw, client_w, client_h)
+                                    let (ccx, ccy) = app.logical_to_client(
+                                        latest_frame.clear_cx,
+                                        latest_frame.clear_cy,
+                                        cw,
+                                        ch,
+                                        latest_frame.width,
+                                        latest_frame.height,
+                                    )
+                                    let clp = pack_lparam(ccx, ccy)
                                     unsafe {
                                         let _ = PostMessageW(window.raw, 513, 0, clp)
                                         let _ = PostMessageW(window.raw, 514, 0, clp)
@@ -837,7 +942,16 @@ fn main() -> i32 {
                                 final_search_gen = latest_frame.query_gen + 1u64
                                 saw_final_gen_batch_in_flight = false
                                 close_posted = false
-                                let slp = pack_lparam(latest_frame.search_cx, latest_frame.search_cy)
+                                let (cw, ch) = query_client_size(window.raw, client_w, client_h)
+                                let (scx, scy) = app.logical_to_client(
+                                    latest_frame.search_cx,
+                                    latest_frame.search_cy,
+                                    cw,
+                                    ch,
+                                    latest_frame.width,
+                                    latest_frame.height,
+                                )
+                                let slp = pack_lparam(scx, scy)
                                 unsafe {
                                     let _ = PostMessageW(window.raw, 513, 0, slp)
                                     let _ = PostMessageW(window.raw, 514, 0, slp)
@@ -904,9 +1018,11 @@ fn main() -> i32 {
         if summary.tasks_cancelled <= pre_close_cancelled { return 86 }
         if summary.tasks_started < 5 { return 87 }
         if painted_frames < 5 { return 88 }
-        let p50 = win32_latency.p50_us()
-        let p95 = win32_latency.p95_us()
-        if win32_latency.count() < 4 || p50 < 0 || p95 < p50 { return 89 }
+        if smoke_selected_item_id != 42 { return 90 }
+        let sample_count = win32_coalesced_input_to_endpaint.count()
+        let p50 = win32_coalesced_input_to_endpaint.p50_us()
+        let p95 = win32_coalesced_input_to_endpaint.p95_us()
+        if sample_count < 4 || p50 < 0 || p95 < p50 { return 89 }
 
         let _ = io.print("ZUI_INTEGRATED_WIN32_OK final_in_flight=1 painted=")
         let _ = io.print_i64(painted_frames)
@@ -920,9 +1036,13 @@ fn main() -> i32 {
         let _ = io.print_i64(summary.mounted)
         let _ = io.print(" unmounted=")
         let _ = io.print_i64(summary.unmounted)
-        let _ = io.print(" p50_us=")
+        let _ = io.print(" selected_item_id=")
+        let _ = io.print_i64(smoke_selected_item_id)
+        let _ = io.print(" coalesced_input_to_endpaint_samples=")
+        let _ = io.print_i64(sample_count)
+        let _ = io.print(" coalesced_input_to_endpaint_p50_us=")
         let _ = io.print_i64(p50)
-        let _ = io.print(" p95_us=")
+        let _ = io.print(" coalesced_input_to_endpaint_p95_us=")
         let _ = io.println_i64(p95)
     }
 

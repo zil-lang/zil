@@ -1,12 +1,17 @@
 // Headless end-to-end integration driver for the ZUI integrated application.
 // Exercises standard ZUI widgets (`TextInputWidget`, `CheckboxWidget`,
 // `ButtonWidget`, `ListViewWidget`, overlaid clipped `StatusBadgeWidget`),
-// `ui_layout.layout_flex`, `serial @w {}` concurrent 10,000-item chunked search,
-// live input interleaving during in-flight search, full `Surface` software
-// rasterization + Z-order/clip pixel verification, real `std.time.monotonic_ns`
-// input-to-paint P50/P95 latency measurement, and deterministic teardown.
+// real row-data binding (`ListViewWidget.bind_rows` + `selected_item_id`),
+// `ui_layout.layout_flex`, canonical `client_to_logical` shrunk-window pointer
+// scaling, `serial @w {}` concurrent 10,000-item chunked search, live input
+// interleaving during in-flight search, full 600x360 `Surface` software RGBA
+// rasterization + Z-order/clip pixel verification, Tier-2 headless 600x360
+// software rasterization latency (`headless_600x360_raster_p50_us`/`p95_us`,
+// distinct from Tier-1 logical-only render and Tier-3 Win32 coalesced
+// input-to-EndPaint latency), and deterministic teardown.
 
 import std.io
+import std.string
 import std.ui_input as input
 import std.ui_widget as widget
 import app
@@ -26,6 +31,10 @@ struct HeadlessReport {
     pub io_second_id: i64;
     pub io_last_id: i64;
     pub matches_after_clear: i64;
+    pub selected_item_id_after_search42: i64;
+    pub bound_label_ok: bool;
+    pub bound_pixels_distinct_ok: bool;
+    pub shrunk_clear_mapping_ok: bool;
     pub interleaved_during_search: i64;
     pub frames_rasterized: i64;
     pub last_checksum: u64;
@@ -44,8 +53,8 @@ struct HeadlessReport {
     pub latency_samples: i64;
     pub latency_idle_samples: i64;
     pub latency_search_samples: i64;
-    pub p50_us: i64;
-    pub p95_us: i64;
+    pub headless_600x360_raster_p50_us: i64;
+    pub headless_600x360_raster_p95_us: i64;
     pub visible_window_bounded: bool;
     pub status_code: i32;
 }
@@ -61,6 +70,10 @@ fn run_headless_scenario() -> HeadlessReport {
         io_second_id: -1,
         io_last_id: -1,
         matches_after_clear: 0,
+        selected_item_id_after_search42: -1,
+        bound_label_ok: false,
+        bound_pixels_distinct_ok: false,
+        shrunk_clear_mapping_ok: false,
         interleaved_during_search: 0,
         frames_rasterized: 0,
         last_checksum: 0u64,
@@ -79,8 +92,8 @@ fn run_headless_scenario() -> HeadlessReport {
         latency_samples: 0,
         latency_idle_samples: 0,
         latency_search_samples: 0,
-        p50_us: 0,
-        p95_us: 0,
+        headless_600x360_raster_p50_us: 0,
+        headless_600x360_raster_p95_us: 0,
         visible_window_bounded: false,
         status_code: 0,
     }
@@ -150,7 +163,7 @@ fn run_headless_scenario() -> HeadlessReport {
                 report.status_code = 1
                 return report
             }
-            app.init_layout(ctrl)
+            app.init_layout(ctrl, catalog.items^)
             let init_sum = app.paint_and_rasterize(ctrl)
             if init_sum == 0u64 || !ctrl.zorder_clip_ok {
                 report.status_code = 2
@@ -160,14 +173,14 @@ fn run_headless_scenario() -> HeadlessReport {
             let is_gen_active: (dyn Fn^(u64) -> bool)@w = (move (gen: u64) -> bool => {
                 return ctrl.is_gen_active(gen)
             })@w
-            let on_chunk: (dyn Fn^(u64, Vec<i64>, bool) -> bool)@w = (move (gen: u64, batch: Vec<i64>, done: bool) -> bool => {
+            let on_chunk: (dyn Fn^(u64, app.SearchChunk, bool) -> bool)@w = (move (gen: u64, chunk: app.SearchChunk, done: bool) -> bool => {
                 if gen == 1u64 {
                     progress.gen_first += 1
                 }
                 if gen == 6u64 {
                     progress.gen_close += 1
                 }
-                return app.apply_search_chunk(ctrl, gen, batch, done)
+                return app.apply_search_chunk(ctrl, gen, chunk, done)
             })@w
 
             serial @w {
@@ -265,9 +278,12 @@ fn run_headless_scenario() -> HeadlessReport {
                         })
 
                         // Explicitly inject a stale gen=1 chunk to verify strict generation filtering.
-                        var stale_batch: Vec<i64> = Vec.new()
-                        stale_batch.push(9999)
-                        if app.apply_search_chunk(ctrl, 1u64, stale_batch, false) {
+                        var stale_ids: Vec<i64> = Vec.new()
+                        var stale_labels: Vec<string.String> = Vec.new()
+                        stale_ids.push(9999)
+                        stale_labels.push(app.format_catalog_label(9999))
+                        let stale_chunk = app.SearchChunk { ids: stale_ids, labels: stale_labels }
+                        if app.apply_search_chunk(ctrl, 1u64, stale_chunk, false) {
                             ctrl.stale_applied += 1
                         }
 
@@ -285,7 +301,33 @@ fn run_headless_scenario() -> HeadlessReport {
                             report.unfiltered_last_id = ctrl.matches.at(report.matches_unfiltered - 1).*
                         }
 
-                        // 5. Tab to CheckboxWidget + Space -> toggle "Only [io]" filter (gen=3).
+                        // Verify ListViewWidget bound real matched rows ("item_42 [io]"), renders pixels
+                        // distinct from unbound `row_0` fallback, and clicking row 0 selects real item ID 42!
+                        let bound_row0_label_ok = list_view.row_label_bytes(0) match {
+                            Option.Some(b) => app.bytes_eq(b, "item_42 [io]"),
+                            Option.None() => false,
+                        }
+                        let bound_row0_str_ok = list_view.row_label(0) match {
+                            Option.Some(s) => app.bytes_eq(string.str_as_bytes(s), "item_42 [io]"),
+                            Option.None() => false,
+                        }
+                        report.bound_label_ok = list_view.bound_row_count() == 111 && list_view.row_item_id(0) == 42 && list_view.row_item_id(1) == 420 && bound_row0_label_ok && bound_row0_str_ok
+                        report.bound_pixels_distinct_ok = app.bound_list_differs_from_unbound(ctrl)
+                        if !report.bound_label_ok || !report.bound_pixels_distinct_ok {
+                            report.status_code = 17
+                            break
+                        }
+                        let (r0x, r0y) = ctrl.list_row_center(0)
+                        let _ = app.dispatch_and_paint(ctrl, input.InputEvent.PointerDown(r0x, r0y, 0), 0u64)
+                        let _ = app.dispatch_and_paint(ctrl, input.InputEvent.PointerUp(r0x, r0y, 0), 0u64)
+                        if list_view.selected_index() != 0 || list_view.selected_item_id() != 42 || ctrl.selected_item_id != 42 {
+                            report.status_code = 18
+                            break
+                        }
+                        report.selected_item_id_after_search42 = ctrl.selected_item_id
+
+                        // 5. Tab from ListViewWidget -> SearchInput -> CheckboxWidget + Space -> toggle "Only [io]" filter (gen=3).
+                        let _ = app.dispatch_and_paint(ctrl, input.InputEvent.KeyDown(input.KeyCode.Tab(), input.Modifiers.none()), 0u64)
                         let _ = app.dispatch_and_paint(ctrl, input.InputEvent.KeyDown(input.KeyCode.Tab(), input.Modifiers.none()), 0u64)
                         if !host.focus.is_focused(app.id_io_filter()) {
                             report.status_code = 11
@@ -320,15 +362,36 @@ fn run_headless_scenario() -> HeadlessReport {
                             report.io_last_id = ctrl.matches.at(report.matches_io_filtered - 1).*
                         }
 
-                        // 6. Click "Clear" ButtonWidget via pointer events -> full reset search (gen=4).
-                        let (cx, cy) = ctrl.clear_button_center()
-                        let _ = app.dispatch_and_paint(ctrl, input.InputEvent.PointerMove(cx, cy), 0u64)
-                        let _ = app.dispatch_and_paint(ctrl, input.InputEvent.PointerDown(cx, cy, 0), 0u64)
-                        let step_clear = app.dispatch_and_paint(ctrl, input.InputEvent.PointerUp(cx, cy, 0), 0u64)
-                        if !step_clear.start_search || io_filter.checked || !app.string_eq_bytes(search_input.text^, "") {
+                        // 6. Shrunk Win32 client-area scaling regression (client 300x200 vs clamped logical 420x260):
+                        //    - Guard zero client dimensions without dividing by zero.
+                        //    - Visual center of "Clear" at client (262, 22) would hit CheckboxWidget if unscaled,
+                        //      but `client_to_logical` maps it to logical (~367, ~29) and triggers Clear (NOT Checkbox)!
+                        let (gzx, gzy) = app.client_to_logical(10, 20, 0, 200, 420, 260)
+                        let (gzx2, gzy2) = app.client_to_logical(10, 20, 300, 0, 420, 260)
+                        if gzx != 10 || gzy != 20 || gzx2 != 10 || gzy2 != 20 {
+                            report.status_code = 19
+                            break
+                        }
+                        let _ = app.resize_and_paint(ctrl, 300, 200)
+                        if ctrl.width != 420 || ctrl.height != 260 {
+                            report.status_code = 19
+                            break
+                        }
+                        let raw_hits_filter_not_clear = ctrl.geom.io_filter.contains(262, 22) && !ctrl.geom.clear_button.contains(262, 22)
+                        let (mapped_cx, mapped_cy) = app.client_to_logical(262, 22, 300, 200, ctrl.width, ctrl.height)
+                        let mapped_hits_clear = mapped_cx == 367 && ctrl.geom.clear_button.contains(mapped_cx, mapped_cy)
+                        let toggle_before_clear = actions.toggle_callbacks
+                        let clear_before_clear = actions.clear_callbacks
+                        let _ = app.dispatch_and_paint(ctrl, input.InputEvent.PointerMove(mapped_cx, mapped_cy), 0u64)
+                        let _ = app.dispatch_and_paint(ctrl, input.InputEvent.PointerDown(mapped_cx, mapped_cy, 0), 0u64)
+                        let step_clear = app.dispatch_and_paint(ctrl, input.InputEvent.PointerUp(mapped_cx, mapped_cy, 0), 0u64)
+                        report.shrunk_clear_mapping_ok = raw_hits_filter_not_clear && mapped_hits_clear && actions.clear_callbacks == clear_before_clear + 1 && actions.toggle_callbacks == toggle_before_clear && step_clear.start_search && !io_filter.checked && app.string_eq_bytes(search_input.text^, "")
+                        if !report.shrunk_clear_mapping_ok {
                             report.status_code = 13
                             break
                         }
+                        // Restore standard 600x360 logical viewport before running full reset search & scroll checks.
+                        let _ = app.resize_and_paint(ctrl, app.default_width(), app.default_height())
                         app.cancel_active_search(active_search~)
                         let req_clear = app.SearchRequest {
                             gen: step_clear.search_gen,
@@ -424,8 +487,8 @@ fn run_headless_scenario() -> HeadlessReport {
             report.latency_samples = ctrl.latency.count()
             report.latency_idle_samples = ctrl.latency.samples_idle
             report.latency_search_samples = ctrl.latency.samples_during_search
-            report.p50_us = ctrl.latency.p50_us()
-            report.p95_us = ctrl.latency.p95_us()
+            report.headless_600x360_raster_p50_us = ctrl.latency.p50_us()
+            report.headless_600x360_raster_p95_us = ctrl.latency.p95_us()
 
             app.unmount_all(ctrl)
             report.mounted = host.lifecycle.mounted
@@ -445,6 +508,8 @@ fn main() -> i32 {
     if r.matches_io_filtered != 28 { return 23 }
     if r.io_first_id != 42 || r.io_second_id != 422 || r.io_last_id != 4298 { return 24 }
     if r.matches_after_clear != 10000 { return 25 }
+    if !r.bound_label_ok || !r.bound_pixels_distinct_ok || r.selected_item_id_after_search42 != 42 { return 36 }
+    if !r.shrunk_clear_mapping_ok { return 37 }
     if r.interleaved_during_search < 3 { return 26 }
     if r.frames_rasterized < 10 || r.last_checksum == 0u64 { return 27 }
     if !r.zorder_clip_ok { return 28 }
@@ -454,7 +519,7 @@ fn main() -> i32 {
     if !r.lifecycle_balanced || r.mounted != 5 || r.unmounted != 5 { return 32 }
     if r.tasks_started < 6 || r.tasks_started != r.tasks_finished || r.tasks_cancelled < 2 { return 33 }
     if r.latency_samples < 10 || r.latency_idle_samples < 3 || r.latency_search_samples < 3 { return 34 }
-    if r.p50_us < 0 || r.p95_us < r.p50_us { return 35 }
+    if r.headless_600x360_raster_p50_us < 0 || r.headless_600x360_raster_p95_us < r.headless_600x360_raster_p50_us { return 35 }
 
     let _ = io.print("ZUI_INTEGRATED_HEADLESS_OK matches_unfiltered=")
     let _ = io.print_i64(r.matches_unfiltered)
@@ -462,14 +527,18 @@ fn main() -> i32 {
     let _ = io.print_i64(r.matches_io_filtered)
     let _ = io.print(" matches_reset=")
     let _ = io.print_i64(r.matches_after_clear)
-    let _ = io.print(" interleaved=")
+    let _ = io.print(" selected_item_id=")
+    let _ = io.print_i64(r.selected_item_id_after_search42)
+    let _ = io.print(" bound_rows_ok=1 shrunk_clear_ok=1 interleaved=")
     let _ = io.print_i64(r.interleaved_during_search)
     let _ = io.print(" frames=")
     let _ = io.print_i64(r.frames_rasterized)
-    let _ = io.print(" p50_us=")
-    let _ = io.print_i64(r.p50_us)
-    let _ = io.print(" p95_us=")
-    let _ = io.print_i64(r.p95_us)
+    let _ = io.print(" headless_600x360_raster_samples=")
+    let _ = io.print_i64(r.latency_samples)
+    let _ = io.print(" headless_600x360_raster_p50_us=")
+    let _ = io.print_i64(r.headless_600x360_raster_p50_us)
+    let _ = io.print(" headless_600x360_raster_p95_us=")
+    let _ = io.print_i64(r.headless_600x360_raster_p95_us)
     let _ = io.print(" mounted=")
     let _ = io.print_i64(r.mounted)
     let _ = io.print(" unmounted=")

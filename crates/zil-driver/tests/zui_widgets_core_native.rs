@@ -1673,3 +1673,152 @@ fn main() -> i32 {
     assert_eq!(build_and_run_dual(&dir, &entry), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn zui_list_view_bound_rows_label_pixels_and_selected_item_id_dual_backend() {
+    let dir = temp_dir("listview-bound-rows");
+    let src = r#"
+import std.string
+import std.ui_input as input
+import std.ui_layout as layout
+import std.ui_raster as raster
+import std.ui_widget as widget
+
+fn bytes_eq(a: [u8]^, b: [u8]^) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    var i: i64 = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn make_str(bytes: [u8]^) -> string.String {
+    string.from_utf8(bytes, 128) match {
+        .ok(s) => { return s }
+        .err(_) => { return string.empty() }
+    }
+}
+
+fn rasterize_host<@w>(host: widget.WidgetHost<@w>^, width: i64, height: i64) -> u64!raster.Error {
+    var surf = raster.Surface.new(width, height)!
+    return raster.rasterize_paint_list(surf~, host.paint_list^)
+}
+
+fn main() -> i32!raster.Error {
+    var unbound_sum: u64 = 0u64
+    var bound_sum: u64 = 0u64
+    var cleared_sum: u64 = 0u64
+
+    w: {
+        let view_rect = layout.Rect.new(0, 0, 240, 96)
+
+        // 1. Unbound ListViewWidget renders fallback "row_0", "row_1", "row_2"
+        //    and selected_item_id() falls back to selected_index().
+        let unbound_list = widget.ListViewWidget::<@w>.new(10, 3, 24)@w
+        var unbound_host = widget.WidgetHost::<@w>.new()
+        let _ = unbound_host.mount_widget(unbound_list)
+        let _ = unbound_host.set_widget_bounds(10, view_rect)
+        unbound_host.paint(view_rect)
+        unbound_sum = rasterize_host(unbound_host^, 240, 96)!
+        unbound_host.unmount_all()
+        if unbound_list.bound_row_count() != 0 || unbound_list.row_item_id(0) != 0 || unbound_list.selected_item_id() != -1 {
+            return 1
+        }
+        unbound_list.row_label(0) match {
+            Option.Some(_) => { return 2 }
+            Option.None() => {}
+        }
+
+        // 2. Bound ListViewWidget renders real bound labels and returns real item IDs.
+        let bound_list = widget.ListViewWidget::<@w>.new(11, 0, 24)@w
+        var ids: Vec<i64> = Vec.new()
+        var labels: Vec<string.String> = Vec.new()
+        ids.push(42)
+        labels.push(make_str("item_42 [io]"))
+        ids.push(420)
+        labels.push(make_str("item_420 [ui]"))
+        bound_list.bind_rows(ids, labels)
+
+        var more_ids: Vec<i64> = Vec.new()
+        var more_labels: Vec<string.String> = Vec.new()
+        more_ids.push(421)
+        more_labels.push(make_str("item_421 [net]"))
+        bound_list.append_bound_rows(more_ids, more_labels)
+
+        if bound_list.bound_row_count() != 3 || bound_list.total_items != 3 {
+            return 3
+        }
+        if bound_list.row_item_id(0) != 42 || bound_list.row_item_id(1) != 420 || bound_list.row_item_id(2) != 421 || bound_list.row_item_id(3) != -1 {
+            return 4
+        }
+        let bytes0_ok = bound_list.row_label_bytes(0) match {
+            Option.Some(b) => bytes_eq(b, "item_42 [io]"),
+            Option.None() => false,
+        }
+        let bytes2_ok = bound_list.row_label_bytes(2) match {
+            Option.Some(b) => bytes_eq(b, "item_421 [net]"),
+            Option.None() => false,
+        }
+        if !bytes0_ok || !bytes2_ok {
+            return 5
+        }
+        let label0_ok = bound_list.row_label(0) match {
+            Option.Some(s) => bytes_eq(string.str_as_bytes(s), "item_42 [io]"),
+            Option.None() => false,
+        }
+        if !label0_ok {
+            return 6
+        }
+
+        var host = widget.WidgetHost::<@w>.new()
+        let _ = host.mount_widget(bound_list)
+        let _ = host.set_widget_bounds(11, view_rect)
+        host.paint(view_rect)
+        bound_sum = rasterize_host(host^, 240, 96)!
+        if bound_sum == 0u64 || bound_sum == unbound_sum {
+            return 7
+        }
+
+        // 3. Clicking row 0 selects index 0, whose real selected_item_id() is 42 (NOT 0!).
+        let _ = host.dispatch_event(input.InputEvent.PointerDown(20, 12, 0))
+        if bound_list.selected_index() != 0 || bound_list.selected_item_id() != 42 {
+            return 8
+        }
+        // ArrowDown moves to row 1 -> real selected_item_id() is 420.
+        let _ = host.dispatch_event(input.InputEvent.KeyDown(input.KeyCode.ArrowDown(), input.Modifiers.none()))
+        if bound_list.selected_index() != 1 || bound_list.selected_item_id() != 420 {
+            return 9
+        }
+
+        // 4. clear_bound_rows() reverts cleanly to unbound fallback rendering ("row_0", ...).
+        bound_list.selected = -1
+        bound_list.focused = false
+        let _ = host.focus.blur()
+        bound_list.clear_bound_rows()
+        if bound_list.bound_row_count() != 0 || bound_list.row_item_id(0) != 0 {
+            return 10
+        }
+        host.paint(view_rect)
+        cleared_sum = rasterize_host(host^, 240, 96)!
+        host.unmount_all()
+        if cleared_sum != unbound_sum {
+            return 11
+        }
+    }
+
+    if unbound_sum == 0u64 || bound_sum == unbound_sum || cleared_sum != unbound_sum {
+        return 12
+    }
+    return 0
+}
+"#;
+    let entry = write_source(&dir, "main.zil", src);
+    assert_eq!(build_and_run_dual(&dir, &entry), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}

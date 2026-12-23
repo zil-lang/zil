@@ -114,7 +114,7 @@ fn zui_integrated_headless_widgets_serial_search_raster_and_latency_dual_backend
             stdout.contains("ZUI_INTEGRATED_HEADLESS_OK "),
             "missing ZUI_INTEGRATED_HEADLESS_OK marker ({label}): {stdout:?}"
         );
-        println!("[{label}] {}", stdout.trim());
+        eprintln!("[{label}] {}", stdout.trim());
         assert_eq!(
             parse_metric(&stdout, "matches_unfiltered"),
             111,
@@ -130,6 +130,21 @@ fn zui_integrated_headless_widgets_serial_search_raster_and_latency_dual_backend
             10000,
             "unexpected reset match count ({label}): {stdout:?}"
         );
+        assert_eq!(
+            parse_metric(&stdout, "selected_item_id"),
+            42,
+            "clicking row 0 after searching \"42\" must select real item ID 42 ({label}): {stdout:?}"
+        );
+        assert_eq!(
+            parse_metric(&stdout, "bound_rows_ok"),
+            1,
+            "expected bound_rows_ok=1 ({label}): {stdout:?}"
+        );
+        assert_eq!(
+            parse_metric(&stdout, "shrunk_clear_ok"),
+            1,
+            "expected shrunk_clear_ok=1 ({label}): {stdout:?}"
+        );
         assert!(
             parse_metric(&stdout, "interleaved") >= 3,
             "expected >= 3 interleaved inputs during active search ({label}): {stdout:?}"
@@ -138,11 +153,12 @@ fn zui_integrated_headless_widgets_serial_search_raster_and_latency_dual_backend
             parse_metric(&stdout, "frames") >= 10,
             "expected >= 10 rasterized frames ({label}): {stdout:?}"
         );
-        let p50 = parse_metric(&stdout, "p50_us");
-        let p95 = parse_metric(&stdout, "p95_us");
+        let samples = parse_metric(&stdout, "headless_600x360_raster_samples");
+        let p50 = parse_metric(&stdout, "headless_600x360_raster_p50_us");
+        let p95 = parse_metric(&stdout, "headless_600x360_raster_p95_us");
         assert!(
-            p50 >= 0 && p95 >= p50,
-            "invalid latency percentiles ({label}): p50={p50} p95={p95} stdout={stdout:?}"
+            samples > 0 && p50 >= 0 && p95 >= p50,
+            "invalid Tier-2 headless 600x360 raster latency percentiles ({label}): samples={samples} p50={p50} p95={p95} stdout={stdout:?}"
         );
         let mounted = parse_metric(&stdout, "mounted");
         let unmounted = parse_metric(&stdout, "unmounted");
@@ -357,8 +373,14 @@ fn zui_integrated_win32_host_builds_links_and_runs_smoke_dual_backend() {
         let finished = parse_metric(&stdout, "finished");
         let mounted = parse_metric(&stdout, "mounted");
         let unmounted = parse_metric(&stdout, "unmounted");
-        let p50 = parse_metric(&stdout, "p50_us");
-        let p95 = parse_metric(&stdout, "p95_us");
+        let selected_item_id = parse_metric(&stdout, "selected_item_id");
+        let sample_count = parse_metric(&stdout, "coalesced_input_to_endpaint_samples");
+        let p50 = parse_metric(&stdout, "coalesced_input_to_endpaint_p50_us");
+        let p95 = parse_metric(&stdout, "coalesced_input_to_endpaint_p95_us");
+        eprintln!(
+            "[{label}] Win32 coalesced_input_to_endpaint: samples={sample_count} p50_us={p50} p95_us={p95} selected_item_id={selected_item_id} raw={}",
+            stdout.trim()
+        );
         assert!(
             painted >= 5,
             "expected painted_frames >= 5 ({label}), got stdout={stdout:?}"
@@ -379,9 +401,13 @@ fn zui_integrated_win32_host_builds_links_and_runs_smoke_dual_backend() {
             mounted, unmounted,
             "expected mounted==unmounted ({label}), got stdout={stdout:?}"
         );
+        assert_eq!(
+            selected_item_id, 42,
+            "expected clicking row 0 after searching \"42\" to select real item ID 42 ({label}), got stdout={stdout:?}"
+        );
         assert!(
-            p50 >= 0 && p95 >= p50,
-            "expected valid win32 input-to-paint latencies ({label}), got stdout={stdout:?}"
+            sample_count > 0 && p50 >= 0 && p95 >= p50,
+            "expected valid win32 coalesced input-to-EndPaint latencies ({label}): samples={sample_count} p50={p50} p95={p95} stdout={stdout:?}"
         );
     }
 
