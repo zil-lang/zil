@@ -8,9 +8,9 @@
 
 - 跨平台 / Linux POSIX 标准库模块：**30** 个（`lib/std/*.zil`）
 - Windows 平台适配模块：**7** 个（`lib/std/windows/*.zil`）
-- 公开类型（`struct` / `package` / `resource` / `enum`）：**114** 个
+- 公开类型（`struct` / `package` / `resource` / `enum`）：**115** 个
 - 公开 Trait：**10** 个
-- 公开函数与方法：**541** 个
+- 公开函数与方法：**547** 个
 
 ## 模块索引
 
@@ -46,7 +46,7 @@
 | 界面与图形基础 | [`std.ui_input`](#std-ui_input) | 7 | 0 | 26 | UI 输入事件、命中测试与焦点管理 |
 | 界面与图形基础 | [`std.ui_layout`](#std-ui_layout) | 8 | 0 | 30 | UI 布局几何、弹性布局与滚动视口计算 |
 | 界面与图形基础 | [`std.ui_raster`](#std-ui_raster) | 5 | 0 | 26 | UI 软件光栅化、裁剪栈与绘制命令缓冲 |
-| 界面与图形基础 | [`std.ui_widget`](#std-ui_widget) | 8 | 1 | 36 | 作用域分配 UI 控件协议、标准控件与 `WidgetHost<@w>` 生命周期管理 |
+| 界面与图形基础 | [`std.ui_widget`](#std-ui_widget) | 9 | 1 | 42 | 作用域分配 UI 控件协议、标准控件与 `WidgetHost<@w>` 生命周期管理 |
 | 其他 | [`std.task`](#std-task) | 7 | 0 | 37 | — |
 
 ### Windows 平台模块（`lib/std/windows/*.zil`）
@@ -907,46 +907,46 @@ UI 布局几何、弹性布局与滚动视口计算。源码：[`lib/std/ui_layo
 - [`L3`](../../lib/std/ui_layout.zil#L3) `pub struct Rect { pub x:i64; pub y:i64; pub width:i64; pub height:i64 }`
 - [`L4`](../../lib/std/ui_layout.zil#L4) `pub struct Track { pub min:i64; pub max:i64; pub flex:bool }`
 - [`L5`](../../lib/std/ui_layout.zil#L5) `pub enum Error { Invalid, Space, Output }`
-- [`L85`](../../lib/std/ui_layout.zil#L85) `pub struct Insets { pub top: i64; pub right: i64; pub bottom: i64; pub left: i64; }`
-- [`L114`](../../lib/std/ui_layout.zil#L114) `pub enum Align { Start, Center, End, Stretch }`
-- [`L115`](../../lib/std/ui_layout.zil#L115) `pub enum FlexAxis { Row, Column }`
-- [`L117`](../../lib/std/ui_layout.zil#L117) `pub struct FlexItem { pub min: i64; pub max: i64; pub grow: i64; pub basis: i64; pub cross_size: i64; }`
-- [`L407`](../../lib/std/ui_layout.zil#L407) `pub struct ScrollViewport { pub viewport: Rect; pub content_height: i64; pub scroll_y: i64; pub max_scroll_y: i64; }`
+- [`L165`](../../lib/std/ui_layout.zil#L165) `pub struct Insets { pub top: i64; pub right: i64; pub bottom: i64; pub left: i64; }`
+- [`L194`](../../lib/std/ui_layout.zil#L194) `pub enum Align { Start, Center, End, Stretch }`
+- [`L195`](../../lib/std/ui_layout.zil#L195) `pub enum FlexAxis { Row, Column }`
+- [`L197`](../../lib/std/ui_layout.zil#L197) `pub struct FlexItem { pub min: i64; pub max: i64; pub grow: i64; pub basis: i64; pub cross_size: i64; }`
+- [`L487`](../../lib/std/ui_layout.zil#L487) `pub struct ScrollViewport { pub viewport: Rect; pub content_height: i64; pub scroll_y: i64; pub max_scroll_y: i64; }`
 
-**方法（`impl Insets`，[`L92`](../../lib/std/ui_layout.zil#L92)）**
+**方法（`impl Insets`，[`L172`](../../lib/std/ui_layout.zil#L172)）**
 
-- [`L93`](../../lib/std/ui_layout.zil#L93) `pub fn zero() -> Insets`
-- [`L97`](../../lib/std/ui_layout.zil#L97) `pub fn all(value: i64) -> Insets`
-- [`L101`](../../lib/std/ui_layout.zil#L101) `pub fn symmetric(horizontal: i64, vertical: i64) -> Insets`
-- [`L105`](../../lib/std/ui_layout.zil#L105) `pub fn new(top: i64, right: i64, bottom: i64, left: i64) -> Insets`
-- [`L109`](../../lib/std/ui_layout.zil#L109) `pub fn is_valid(self^) -> bool`
+- [`L173`](../../lib/std/ui_layout.zil#L173) `pub fn zero() -> Insets`
+- [`L177`](../../lib/std/ui_layout.zil#L177) `pub fn all(value: i64) -> Insets`
+- [`L181`](../../lib/std/ui_layout.zil#L181) `pub fn symmetric(horizontal: i64, vertical: i64) -> Insets`
+- [`L185`](../../lib/std/ui_layout.zil#L185) `pub fn new(top: i64, right: i64, bottom: i64, left: i64) -> Insets`
+- [`L189`](../../lib/std/ui_layout.zil#L189) `pub fn is_valid(self^) -> bool`
 
-**方法（`impl FlexItem`，[`L125`](../../lib/std/ui_layout.zil#L125)）**
+**方法（`impl FlexItem`，[`L205`](../../lib/std/ui_layout.zil#L205)）**
 
-- [`L126`](../../lib/std/ui_layout.zil#L126) `pub fn fixed(size: i64) -> FlexItem`
-- [`L130`](../../lib/std/ui_layout.zil#L130) `pub fn fixed_with_cross(size: i64, cross_size: i64) -> FlexItem`
-- [`L134`](../../lib/std/ui_layout.zil#L134) `pub fn flexible(min: i64, max: i64, grow: i64, basis: i64) -> FlexItem`
-- [`L138`](../../lib/std/ui_layout.zil#L138) `pub fn with_cross(self, cross_size: i64) -> FlexItem`
+- [`L206`](../../lib/std/ui_layout.zil#L206) `pub fn fixed(size: i64) -> FlexItem`
+- [`L210`](../../lib/std/ui_layout.zil#L210) `pub fn fixed_with_cross(size: i64, cross_size: i64) -> FlexItem`
+- [`L214`](../../lib/std/ui_layout.zil#L214) `pub fn flexible(min: i64, max: i64, grow: i64, basis: i64) -> FlexItem`
+- [`L218`](../../lib/std/ui_layout.zil#L218) `pub fn with_cross(self, cross_size: i64) -> FlexItem`
 
-**方法（`impl Rect`，[`L149`](../../lib/std/ui_layout.zil#L149)）**
+**方法（`impl Rect`，[`L229`](../../lib/std/ui_layout.zil#L229)）**
 
-- [`L150`](../../lib/std/ui_layout.zil#L150) `pub fn empty() -> Rect`
-- [`L154`](../../lib/std/ui_layout.zil#L154) `pub fn new(x: i64, y: i64, width: i64, height: i64) -> Rect`
-- [`L158`](../../lib/std/ui_layout.zil#L158) `pub fn is_valid(self^) -> bool`
-- [`L162`](../../lib/std/ui_layout.zil#L162) `pub fn is_empty(self^) -> bool`
-- [`L166`](../../lib/std/ui_layout.zil#L166) `pub fn right(self^) -> i64`
-- [`L170`](../../lib/std/ui_layout.zil#L170) `pub fn bottom(self^) -> i64`
-- [`L174`](../../lib/std/ui_layout.zil#L174) `pub fn contains(self^, x: i64, y: i64) -> bool`
-- [`L178`](../../lib/std/ui_layout.zil#L178) `pub fn intersect(self^, other: Rect) -> Rect!Error`
-- [`L182`](../../lib/std/ui_layout.zil#L182) `pub fn inset(self^, insets: Insets) -> Rect!Error`
+- [`L230`](../../lib/std/ui_layout.zil#L230) `pub fn empty() -> Rect`
+- [`L234`](../../lib/std/ui_layout.zil#L234) `pub fn new(x: i64, y: i64, width: i64, height: i64) -> Rect`
+- [`L238`](../../lib/std/ui_layout.zil#L238) `pub fn is_valid(self^) -> bool`
+- [`L242`](../../lib/std/ui_layout.zil#L242) `pub fn is_empty(self^) -> bool`
+- [`L246`](../../lib/std/ui_layout.zil#L246) `pub fn right(self^) -> i64`
+- [`L250`](../../lib/std/ui_layout.zil#L250) `pub fn bottom(self^) -> i64`
+- [`L254`](../../lib/std/ui_layout.zil#L254) `pub fn contains(self^, x: i64, y: i64) -> bool`
+- [`L258`](../../lib/std/ui_layout.zil#L258) `pub fn intersect(self^, other: Rect) -> Rect!Error`
+- [`L262`](../../lib/std/ui_layout.zil#L262) `pub fn inset(self^, insets: Insets) -> Rect!Error`
 
-**方法（`impl ScrollViewport`，[`L414`](../../lib/std/ui_layout.zil#L414)）**
+**方法（`impl ScrollViewport`，[`L494`](../../lib/std/ui_layout.zil#L494)）**
 
-- [`L415`](../../lib/std/ui_layout.zil#L415) `pub fn new(viewport: Rect, content_height: i64, scroll_y: i64) -> ScrollViewport!Error`
-- [`L429`](../../lib/std/ui_layout.zil#L429) `pub fn scroll_to(self~, y: i64) -> i64`
-- [`L434`](../../lib/std/ui_layout.zil#L434) `pub fn scroll_by(self~, delta_y: i64) -> i64`
-- [`L439`](../../lib/std/ui_layout.zil#L439) `pub fn visible_range(self^, row_height: i64, total_items: i64) -> (i64, i64)`
-- [`L449`](../../lib/std/ui_layout.zil#L449) `pub fn item_rect(self^, index: i64, row_height: i64) -> Rect`
+- [`L495`](../../lib/std/ui_layout.zil#L495) `pub fn new(viewport: Rect, content_height: i64, scroll_y: i64) -> ScrollViewport!Error`
+- [`L509`](../../lib/std/ui_layout.zil#L509) `pub fn scroll_to(self~, y: i64) -> i64`
+- [`L514`](../../lib/std/ui_layout.zil#L514) `pub fn scroll_by(self~, delta_y: i64) -> i64`
+- [`L519`](../../lib/std/ui_layout.zil#L519) `pub fn visible_range(self^, row_height: i64, total_items: i64) -> (i64, i64)`
+- [`L530`](../../lib/std/ui_layout.zil#L530) `pub fn item_rect(self^, index: i64, row_height: i64) -> Rect`
 
 **公开函数**
 
@@ -955,8 +955,8 @@ UI 布局几何、弹性布局与滚动视口计算。源码：[`lib/std/ui_layo
 - [`L14`](../../lib/std/ui_layout.zil#L14) `pub fn intersect(a:Rect,b:Rect)->Rect!Error`
 - [`L76`](../../lib/std/ui_layout.zil#L76) `pub fn row(bounds:Rect,tracks:[Track]^,gap:i64,output:[Rect]~)->void!Error`
 - [`L77`](../../lib/std/ui_layout.zil#L77) `pub fn column(bounds:Rect,tracks:[Track]^,gap:i64,output:[Rect]~)->void!Error`
-- [`L196`](../../lib/std/ui_layout.zil#L196) `pub fn layout_flex( bounds: Rect, axis: FlexAxis, items: [FlexItem]^, gap: i64, main_align: Align, cross_align: Align, output: [Rect]~, ) -> void!Error`
-- [`L459`](../../lib/std/ui_layout.zil#L459) `pub fn compute_scrollbar_thumb( track: Rect, viewport_extent: i64, content_extent: i64, scroll_offset: i64, min_thumb: i64, ) -> Rect!Error`
+- [`L276`](../../lib/std/ui_layout.zil#L276) `pub fn layout_flex( bounds: Rect, axis: FlexAxis, items: [FlexItem]^, gap: i64, main_align: Align, cross_align: Align, output: [Rect]~, ) -> void!Error`
+- [`L540`](../../lib/std/ui_layout.zil#L540) `pub fn compute_scrollbar_thumb( track: Rect, viewport_extent: i64, content_extent: i64, scroll_offset: i64, min_thumb: i64, ) -> Rect!Error`
 
 <a id="std-ui_raster"></a>
 ### `std.ui_raster`
@@ -1023,7 +1023,8 @@ UI 软件光栅化、裁剪栈与绘制命令缓冲。源码：[`lib/std/ui_rast
 - [`L324`](../../lib/std/ui_widget.zil#L324) `pub struct CheckboxWidget<@w> { pub id: i64; pub label: string.String; pub bounds: layout.Rect; pub checked: bool; pub hovered: bool; pub focused: bool; pub mounted: bool; pub toggles: i64; pub on_toggle: Option<(dyn Fn^() -> void)@w>; }`
 - [`L506`](../../lib/std/ui_widget.zil#L506) `pub struct TextInputWidget<@w> { pub id: i64; pub text: string.String; pub cursor: i64; pub byte_limit: i64; pub bounds: layout.Rect; pub focused: bool; pub mounted: bool; pub edits: i64; }`
 - [`L714`](../../lib/std/ui_widget.zil#L714) `pub struct ListViewWidget<@w> { pub id: i64; pub total_items: i64; pub row_height: i64; pub scroll_y: i64; pub selected: i64; pub first_visible: i64; pub last_visible: i64; pub bounds: layout.Rect; pub focused: bool; pub mounted: bool; pub scroll_events: i64; }`
-- [`L966`](../../lib/std/ui_widget.zil#L966) `pub struct WidgetHost<@w> { pub widgets: Vec<dyn UiWidget<@w>@w>; pub focus: input.FocusManager; pub paint_list: raster.PaintList; pub hit_regions: Vec<input.HitRegion>; pub lifecycle: WidgetLifecycle; pub needs_repaint: bool; }`
+- [`L974`](../../lib/std/ui_widget.zil#L974) `pub struct MountedWidgetMeta { pub clip: layout.Rect; pub has_custom_clip: bool; pub has_container_clip: bool; pub z_order: i32; pub has_custom_z: bool; pub enabled: bool; }`
+- [`L983`](../../lib/std/ui_widget.zil#L983) `pub struct WidgetHost<@w> { pub widgets: Vec<dyn UiWidget<@w>@w>; pub widget_meta: Vec<MountedWidgetMeta>; pub focus: input.FocusManager; pub paint_list: raster.PaintList; pub hit_regions: Vec<input.HitRegion>; pub lifecycle: WidgetLifecycle; pub hovered_id: i64; pub captured_id: i64; pub needs_repaint: bool; }`
 
 **公开 Trait**
 
@@ -1084,20 +1085,26 @@ UI 软件光栅化、裁剪栈与绘制命令缓冲。源码：[`lib/std/ui_rast
 - [`L755`](../../lib/std/ui_widget.zil#L755) `pub fn selected_index(self^) -> i64`
 - [`L759`](../../lib/std/ui_widget.zil#L759) `pub fn scroll_offset(self^) -> i64`
 
-**方法（`impl<@w> WidgetHost<@w>`，[`L975`](../../lib/std/ui_widget.zil#L975)）**
+**方法（`impl<@w> WidgetHost<@w>`，[`L995`](../../lib/std/ui_widget.zil#L995)）**
 
-- [`L976`](../../lib/std/ui_widget.zil#L976) `pub fn new() -> WidgetHost<@w>`
-- [`L987`](../../lib/std/ui_widget.zil#L987) `pub fn widget_count(self^) -> i64`
-- [`L991`](../../lib/std/ui_widget.zil#L991) `pub fn mount_widget(self~, widget: dyn UiWidget<@w>@w) -> bool`
-- [`L1004`](../../lib/std/ui_widget.zil#L1004) `pub fn unmount_widget(self~, widget_id: i64) -> bool`
-- [`L1040`](../../lib/std/ui_widget.zil#L1040) `pub fn unmount_all(self~)`
-- [`L1091`](../../lib/std/ui_widget.zil#L1091) `pub fn layout_stack( self~, bounds: layout.Rect, axis: layout.FlexAxis, gap: i64, cross_align: layout.Align, ) -> void!layout.Error`
-- [`L1146`](../../lib/std/ui_widget.zil#L1146) `pub fn layout_flex_items( self~, bounds: layout.Rect, axis: layout.FlexAxis, items: Vec<layout.FlexItem>, gap: i64, main_align: layout.Align, cross_align: layout.Align, ) -> void!layout.Error`
-- [`L1193`](../../lib/std/ui_widget.zil#L1193) `pub fn dispatch_event(self~, event: input.InputEvent) -> bool`
-- [`L1333`](../../lib/std/ui_widget.zil#L1333) `pub fn route_scoped(host: WidgetHost<@w>@w, event: input.InputEvent) -> EventOutcome<@w> with sync`
-- [`L1496`](../../lib/std/ui_widget.zil#L1496) `pub fn dispatch_scoped(host: WidgetHost<@w>@w, event: input.InputEvent) -> bool`
-- [`L1502`](../../lib/std/ui_widget.zil#L1502) `pub fn paint(self~, clip_bounds: layout.Rect)`
-- [`L1516`](../../lib/std/ui_widget.zil#L1516) `pub fn rasterize(self^, surface: raster.Surface~) -> u64!raster.Error`
+- [`L996`](../../lib/std/ui_widget.zil#L996) `pub fn new() -> WidgetHost<@w>`
+- [`L1010`](../../lib/std/ui_widget.zil#L1010) `pub fn widget_count(self^) -> i64`
+- [`L1014`](../../lib/std/ui_widget.zil#L1014) `pub fn mount_widget(self~, widget: dyn UiWidget<@w>@w) -> bool`
+- [`L1043`](../../lib/std/ui_widget.zil#L1043) `pub fn set_widget_clip(self~, widget_id: i64, clip: layout.Rect) -> bool`
+- [`L1058`](../../lib/std/ui_widget.zil#L1058) `pub fn clear_widget_clip(self~, widget_id: i64) -> bool`
+- [`L1075`](../../lib/std/ui_widget.zil#L1075) `pub fn set_widget_enabled(self~, widget_id: i64, enabled: bool) -> bool`
+- [`L1107`](../../lib/std/ui_widget.zil#L1107) `pub fn set_widget_z_index(self~, widget_id: i64, z_index: i32) -> bool`
+- [`L1122`](../../lib/std/ui_widget.zil#L1122) `pub fn set_widget_bounds(self~, widget_id: i64, bounds: layout.Rect) -> bool`
+- [`L1135`](../../lib/std/ui_widget.zil#L1135) `pub fn sync_hit_regions(self~)`
+- [`L1140`](../../lib/std/ui_widget.zil#L1140) `pub fn unmount_widget(self~, widget_id: i64) -> bool`
+- [`L1199`](../../lib/std/ui_widget.zil#L1199) `pub fn unmount_all(self~)`
+- [`L1355`](../../lib/std/ui_widget.zil#L1355) `pub fn layout_stack( self~, bounds: layout.Rect, axis: layout.FlexAxis, gap: i64, cross_align: layout.Align, ) -> void!layout.Error`
+- [`L1420`](../../lib/std/ui_widget.zil#L1420) `pub fn layout_flex_items( self~, bounds: layout.Rect, axis: layout.FlexAxis, items: Vec<layout.FlexItem>, gap: i64, main_align: layout.Align, cross_align: layout.Align, ) -> void!layout.Error`
+- [`L1477`](../../lib/std/ui_widget.zil#L1477) `pub fn dispatch_event(self~, event: input.InputEvent) -> bool`
+- [`L1730`](../../lib/std/ui_widget.zil#L1730) `pub fn route_scoped(host: WidgetHost<@w>@w, event: input.InputEvent) -> EventOutcome<@w> with sync`
+- [`L2018`](../../lib/std/ui_widget.zil#L2018) `pub fn dispatch_scoped(host: WidgetHost<@w>@w, event: input.InputEvent) -> bool`
+- [`L2024`](../../lib/std/ui_widget.zil#L2024) `pub fn paint(self~, clip_bounds: layout.Rect)`
+- [`L2038`](../../lib/std/ui_widget.zil#L2038) `pub fn rasterize(self^, surface: raster.Surface~) -> u64!raster.Error`
 
 **公开函数**
 

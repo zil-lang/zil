@@ -963,12 +963,32 @@ impl<@w> UiWidget<@w> for ListViewWidget<@w> {
 // WidgetHost<@w>
 // ---------------------------------------------------------------------------
 
+fn offscreen_coord() -> i64 with sync {
+    return -2147483649
+}
+
+fn rect_eq(a: layout.Rect, b: layout.Rect) -> bool with sync {
+    return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height
+}
+
+pub struct MountedWidgetMeta {
+    pub clip: layout.Rect;
+    pub has_custom_clip: bool;
+    pub has_container_clip: bool;
+    pub z_order: i32;
+    pub has_custom_z: bool;
+    pub enabled: bool;
+}
+
 pub struct WidgetHost<@w> {
     pub widgets: Vec<dyn UiWidget<@w>@w>;
+    pub widget_meta: Vec<MountedWidgetMeta>;
     pub focus: input.FocusManager;
     pub paint_list: raster.PaintList;
     pub hit_regions: Vec<input.HitRegion>;
     pub lifecycle: WidgetLifecycle;
+    pub hovered_id: i64;
+    pub captured_id: i64;
     pub needs_repaint: bool;
 }
 
@@ -976,10 +996,13 @@ impl<@w> WidgetHost<@w> {
     pub fn new() -> WidgetHost<@w> {
         return WidgetHost {
             widgets: Vec.new(),
+            widget_meta: Vec.new(),
             focus: input.FocusManager.new(),
             paint_list: raster.PaintList.new(),
             hit_regions: Vec.new(),
             lifecycle: WidgetLifecycle.new(),
+            hovered_id: -1,
+            captured_id: -1,
             needs_repaint: true,
         }
     }
@@ -989,52 +1012,188 @@ impl<@w> WidgetHost<@w> {
     }
 
     pub fn mount_widget(self~, widget: dyn UiWidget<@w>@w) -> bool {
-        let did_mount = widget.mount()
-        if did_mount {
-            self.lifecycle.record_mount()
+        let wid = widget.widget_id()
+        if self.find_widget_index(wid) >= 0 {
+            return false
         }
+        let did_mount = widget.mount()
+        if !did_mount {
+            return false
+        }
+        self.lifecycle.record_mount()
+        let b = widget.bounds()
+        let z = i32(self.widgets.len())
         self.widgets.push(widget)
+        self.widget_meta.push(MountedWidgetMeta {
+            clip: b,
+            has_custom_clip: false,
+            has_container_clip: false,
+            z_order: z,
+            has_custom_z: false,
+            enabled: true,
+        })
+        self.hit_regions.push(input.HitRegion.new(wid, b, b, z))
         if widget.is_focusable() {
-            let _ = self.focus.register(widget.widget_id())
+            let _ = self.focus.register(wid)
         }
         self.needs_repaint = true
-        return did_mount
+        return true
+    }
+
+    pub fn set_widget_clip(self~, widget_id: i64, clip: layout.Rect) -> bool {
+        self.sync_meta_from_hit_regions()
+        let idx = self.find_widget_index(widget_id)
+        if idx < 0 {
+            return false
+        }
+        var m = self.widget_meta.at(idx).*
+        m.clip = clip
+        m.has_custom_clip = true
+        self.widget_meta.at_mut(idx).* = m
+        self.rebuild_hit_regions()
+        self.needs_repaint = true
+        return true
+    }
+
+    pub fn clear_widget_clip(self~, widget_id: i64) -> bool {
+        self.sync_meta_from_hit_regions()
+        let idx = self.find_widget_index(widget_id)
+        if idx < 0 {
+            return false
+        }
+        let b = self.widgets.at(idx).*.bounds()
+        var m = self.widget_meta.at(idx).*
+        m.has_custom_clip = false
+        m.has_container_clip = false
+        m.clip = b
+        self.widget_meta.at_mut(idx).* = m
+        self.rebuild_hit_regions()
+        self.needs_repaint = true
+        return true
+    }
+
+    pub fn set_widget_enabled(self~, widget_id: i64, enabled: bool) -> bool {
+        self.sync_meta_from_hit_regions()
+        let idx = self.find_widget_index(widget_id)
+        if idx < 0 {
+            return false
+        }
+        var m = self.widget_meta.at(idx).*
+        m.enabled = enabled
+        self.widget_meta.at_mut(idx).* = m
+        if !enabled {
+            let w = self.widgets.at(idx).*
+            let is_foc = self.focus.is_focused(widget_id)
+            if self.hovered_id == widget_id {
+                let _ = w.handle_event(
+                    input.InputEvent.PointerMove(offscreen_coord(), offscreen_coord()),
+                    is_foc,
+                )
+                self.hovered_id = -1
+            }
+            if self.captured_id == widget_id {
+                let _ = w.handle_event(
+                    input.InputEvent.PointerUp(offscreen_coord(), offscreen_coord(), 0),
+                    is_foc,
+                )
+                self.captured_id = -1
+            }
+        }
+        self.rebuild_hit_regions()
+        self.needs_repaint = true
+        return true
+    }
+
+    pub fn set_widget_z_index(self~, widget_id: i64, z_index: i32) -> bool {
+        self.sync_meta_from_hit_regions()
+        let idx = self.find_widget_index(widget_id)
+        if idx < 0 {
+            return false
+        }
+        var m = self.widget_meta.at(idx).*
+        m.z_order = z_index
+        m.has_custom_z = true
+        self.widget_meta.at_mut(idx).* = m
+        self.rebuild_hit_regions()
+        self.needs_repaint = true
+        return true
+    }
+
+    pub fn set_widget_bounds(self~, widget_id: i64, bounds: layout.Rect) -> bool {
+        self.sync_meta_from_hit_regions()
+        let idx = self.find_widget_index(widget_id)
+        if idx < 0 {
+            return false
+        }
+        let w = self.widgets.at(idx).*
+        w.layout(bounds)
+        self.rebuild_hit_regions()
+        self.needs_repaint = true
+        return true
+    }
+
+    pub fn sync_hit_regions(self~) {
+        self.sync_meta_from_hit_regions()
+        self.rebuild_hit_regions()
     }
 
     pub fn unmount_widget(self~, widget_id: i64) -> bool {
-        var old = replace(self.widgets, Vec.new())
-        var rev: Vec<dyn UiWidget<@w>@w> = Vec.new()
-        while old.len() > 0 {
-            old.pop() match {
-                Option.Some(w) => { rev.push(w) }
+        self.sync_meta_from_hit_regions()
+        let idx = self.find_widget_index(widget_id)
+        if idx < 0 {
+            return false
+        }
+        let target = self.widgets.at(idx).*
+        if target.unmount() {
+            self.lifecycle.record_unmount()
+        }
+        let _ = self.focus.unregister(widget_id)
+        if self.hovered_id == widget_id {
+            self.hovered_id = -1
+        }
+        if self.captured_id == widget_id {
+            self.captured_id = -1
+        }
+        var old_widgets = replace(self.widgets, Vec.new())
+        var old_meta = replace(self.widget_meta, Vec.new())
+        var rev_widgets: Vec<dyn UiWidget<@w>@w> = Vec.new()
+        var rev_meta: Vec<MountedWidgetMeta> = Vec.new()
+        while old_widgets.len() > 0 {
+            old_widgets.pop() match {
+                Option.Some(w) => { rev_widgets.push(w) }
+                Option.None() => { break }
+            }
+            old_meta.pop() match {
+                Option.Some(m) => { rev_meta.push(m) }
                 Option.None() => { break }
             }
         }
-        var found = false
-        var next: Vec<dyn UiWidget<@w>@w> = Vec.new()
-        while rev.len() > 0 {
-            rev.pop() match {
+        var next_widgets: Vec<dyn UiWidget<@w>@w> = Vec.new()
+        var next_meta: Vec<MountedWidgetMeta> = Vec.new()
+        var i: i64 = 0
+        while rev_widgets.len() > 0 {
+            rev_widgets.pop() match {
                 Option.Some(w) => {
-                    if !found && w.widget_id() == widget_id {
-                        if w.unmount() {
-                            self.lifecycle.record_unmount()
+                    rev_meta.pop() match {
+                        Option.Some(m) => {
+                            if i != idx {
+                                next_widgets.push(w)
+                                next_meta.push(m)
+                            }
                         }
-                        let _ = self.focus.unregister(widget_id)
-                        found = true
-                    } else {
-                        next.push(w)
+                        Option.None() => { break }
                     }
                 }
                 Option.None() => { break }
             }
+            i += 1
         }
-        self.widgets = next
-        if found {
-            self.rebuild_hit_regions_preserving_clip()
-            self.sync_focus_flags()
-            self.needs_repaint = true
-        }
-        return found
+        self.widgets = next_widgets
+        self.widget_meta = next_meta
+        self.rebuild_hit_regions()
+        self.sync_focus_flags()
+        self.needs_repaint = true
+        return true
     }
 
     pub fn unmount_all(self~) {
@@ -1048,25 +1207,86 @@ impl<@w> WidgetHost<@w> {
                 Option.None() => { break }
             }
         }
+        self.widget_meta.truncate(0)
         self.focus.clear()
         self.hit_regions.truncate(0)
         self.paint_list.clear()
+        self.hovered_id = -1
+        self.captured_id = -1
         self.needs_repaint = false
     }
 
-    fn rebuild_hit_regions_preserving_clip(self~) {
-        var next: Vec<input.HitRegion> = Vec.new()
+    fn sync_meta_from_hit_regions(self~) with sync {
+        let count = self.widgets.len()
+        if self.hit_regions.len() != count || self.widget_meta.len() != count {
+            return
+        }
         var i: i64 = 0
-        while i < self.widgets.len() {
+        while i < count {
+            let wid = self.widgets.at(i).*.widget_id()
+            let reg = self.hit_regions.at(i).*
+            if reg.widget_id == wid {
+                var m = self.widget_meta.at(i).*
+                var changed = false
+                if reg.enabled != m.enabled {
+                    m.enabled = reg.enabled
+                    changed = true
+                }
+                if reg.z_order != m.z_order {
+                    m.z_order = reg.z_order
+                    m.has_custom_z = true
+                    changed = true
+                }
+                if !rect_eq(reg.clip, m.clip) {
+                    m.clip = reg.clip
+                    m.has_custom_clip = true
+                    changed = true
+                }
+                if changed {
+                    self.widget_meta.at_mut(i).* = m
+                }
+            }
+            i += 1
+        }
+    }
+
+    fn rebuild_hit_regions(self~) with sync {
+        var next: Vec<input.HitRegion> = Vec.new()
+        let count = self.widgets.len()
+        if count > 0 {
+            let _ = next.reserve(count)
+        }
+        var i: i64 = 0
+        while i < count {
             let w = self.widgets.at(i).*
             let b = w.bounds()
-            next.push(input.HitRegion.new(w.widget_id(), b, b, i32(i)))
+            var m = self.widget_meta.at(i).*
+            var clip = b
+            if m.has_custom_clip || m.has_container_clip {
+                clip = m.clip
+            } else {
+                m.clip = b
+            }
+            var z = i32(i)
+            if m.has_custom_z {
+                z = m.z_order
+            } else {
+                m.z_order = z
+            }
+            self.widget_meta.at_mut(i).* = m
+            next.push(input.HitRegion {
+                widget_id: w.widget_id(),
+                bounds: b,
+                clip: clip,
+                z_order: z,
+                enabled: m.enabled,
+            })
             i += 1
         }
         self.hit_regions = next
     }
 
-    fn sync_focus_flags(self~) {
+    fn sync_focus_flags(self~) with sync {
         var i: i64 = 0
         while i < self.widgets.len() {
             let w = self.widgets.at(i).*
@@ -1077,7 +1297,7 @@ impl<@w> WidgetHost<@w> {
         }
     }
 
-    fn find_widget_index(self^, widget_id: i64) -> i64 {
+    fn find_widget_index(self^, widget_id: i64) -> i64 with sync {
         var i: i64 = 0
         while i < self.widgets.len() {
             if self.widgets.at(i).*.widget_id() == widget_id {
@@ -1088,6 +1308,50 @@ impl<@w> WidgetHost<@w> {
         return -1
     }
 
+    fn is_widget_enabled(self^, idx: i64) -> bool with sync {
+        if idx < 0 || idx >= self.widgets.len() {
+            return false
+        }
+        let wid = self.widgets.at(idx).*.widget_id()
+        if idx < self.hit_regions.len() && self.hit_regions.at(idx).*.widget_id == wid {
+            return self.hit_regions.at(idx).*.enabled
+        }
+        if idx < self.widget_meta.len() {
+            return self.widget_meta.at(idx).*.enabled
+        }
+        return true
+    }
+
+    fn is_point_inside_widget_hit_region(self^, idx: i64, x: i64, y: i64) -> bool with sync {
+        if idx < 0 || idx >= self.widgets.len() {
+            return false
+        }
+        let wid = self.widgets.at(idx).*.widget_id()
+        if idx < self.hit_regions.len() && self.hit_regions.at(idx).*.widget_id == wid {
+            let reg = self.hit_regions.at(idx).*
+            if !reg.enabled {
+                return false
+            }
+            return layout.intersect(reg.bounds, reg.clip) match {
+                .ok(effective) => layout.contains(effective, x, y),
+                .err(_) => false,
+            }
+        }
+        if idx < self.widget_meta.len() {
+            let m = self.widget_meta.at(idx).*
+            if !m.enabled {
+                return false
+            }
+            let b = self.widgets.at(idx).*.bounds()
+            let clip = if m.has_custom_clip || m.has_container_clip { m.clip } else { b }
+            return layout.intersect(b, clip) match {
+                .ok(effective) => layout.contains(effective, x, y),
+                .err(_) => false,
+            }
+        }
+        return false
+    }
+
     pub fn layout_stack(
         self~,
         bounds: layout.Rect,
@@ -1095,9 +1359,10 @@ impl<@w> WidgetHost<@w> {
         gap: i64,
         cross_align: layout.Align,
     ) -> void!layout.Error {
+        self.sync_meta_from_hit_regions()
         let count = self.widgets.len()
-        self.hit_regions.truncate(0)
         if count == 0 {
+            self.hit_regions.truncate(0)
             return ()
         }
         let avail = Size { width: bounds.width, height: bounds.height }
@@ -1136,9 +1401,18 @@ impl<@w> WidgetHost<@w> {
             let w = self.widgets.at(i).*
             let r = rects.at(i).*
             w.layout(r)
-            self.hit_regions.push(input.HitRegion.new(w.widget_id(), r, bounds, i32(i)))
+            var m = self.widget_meta.at(i).*
+            if !m.has_custom_clip {
+                m.clip = bounds
+                m.has_container_clip = true
+            }
+            if !m.has_custom_z {
+                m.z_order = i32(i)
+            }
+            self.widget_meta.at_mut(i).* = m
             i += 1
         }
+        self.rebuild_hit_regions()
         self.needs_repaint = true
         return ()
     }
@@ -1152,12 +1426,13 @@ impl<@w> WidgetHost<@w> {
         main_align: layout.Align,
         cross_align: layout.Align,
     ) -> void!layout.Error {
+        self.sync_meta_from_hit_regions()
         let count = self.widgets.len()
         if items.len() != count {
             return layout.Error.Output
         }
-        self.hit_regions.truncate(0)
         if count == 0 {
+            self.hit_regions.truncate(0)
             return ()
         }
         var rects: Vec<layout.Rect> = Vec.new()
@@ -1183,9 +1458,18 @@ impl<@w> WidgetHost<@w> {
             let w = self.widgets.at(i).*
             let r = rects.at(i).*
             w.layout(r)
-            self.hit_regions.push(input.HitRegion.new(w.widget_id(), r, bounds, i32(i)))
+            var m = self.widget_meta.at(i).*
+            if !m.has_custom_clip {
+                m.clip = bounds
+                m.has_container_clip = true
+            }
+            if !m.has_custom_z {
+                m.z_order = i32(i)
+            }
+            self.widget_meta.at_mut(i).* = m
             i += 1
         }
+        self.rebuild_hit_regions()
         self.needs_repaint = true
         return ()
     }
@@ -1204,7 +1488,7 @@ impl<@w> WidgetHost<@w> {
                     self.focus.focused_id() match {
                         Option.Some(fid) => {
                             let idx = self.find_widget_index(fid)
-                            if idx >= 0 {
+                            if idx >= 0 && self.is_widget_enabled(idx) {
                                 let w = self.widgets.at(idx).*
                                 let out = w.handle_event(input.InputEvent.KeyDown(key, mods), true)
                                 if out.handled {
@@ -1221,19 +1505,56 @@ impl<@w> WidgetHost<@w> {
                 }
             }
             input.InputEvent.PointerDown(x, y, button) => {
-                input.hit_test(self.hit_regions.as_slice(), x, y) match {
-                    Option.Some(hit_id) => {
-                        let idx = self.find_widget_index(hit_id)
+                let hit_opt = input.hit_test(self.hit_regions.as_slice(), x, y)
+                let hit_id = hit_opt match {
+                    Option.Some(id) => id,
+                    Option.None() => -1,
+                }
+                if self.captured_id >= 0 && self.captured_id != hit_id {
+                    let prev_cap_idx = self.find_widget_index(self.captured_id)
+                    if prev_cap_idx >= 0 {
+                        let prev_w = self.widgets.at(prev_cap_idx).*
+                        let prev_foc = self.focus.is_focused(self.captured_id)
+                        let cancel_out = prev_w.handle_event(
+                            input.InputEvent.PointerUp(offscreen_coord(), offscreen_coord(), button),
+                            prev_foc,
+                        )
+                        if cancel_out.needs_repaint {
+                            self.needs_repaint = true
+                        }
+                    }
+                }
+                if hit_id != self.hovered_id {
+                    if self.hovered_id >= 0 {
+                        let old_idx = self.find_widget_index(self.hovered_id)
+                        if old_idx >= 0 {
+                            let old_w = self.widgets.at(old_idx).*
+                            let old_foc = self.focus.is_focused(self.hovered_id)
+                            let leave_out = old_w.handle_event(
+                                input.InputEvent.PointerMove(offscreen_coord(), offscreen_coord()),
+                                old_foc,
+                            )
+                            if leave_out.needs_repaint {
+                                self.needs_repaint = true
+                            }
+                        }
+                    }
+                    self.hovered_id = hit_id
+                }
+                self.captured_id = hit_id
+                hit_opt match {
+                    Option.Some(hid) => {
+                        let idx = self.find_widget_index(hid)
                         if idx >= 0 {
                             let w = self.widgets.at(idx).*
                             if w.is_focusable() {
-                                let _ = self.focus.set_focus(hit_id)
+                                let _ = self.focus.set_focus(hid)
                                 self.sync_focus_flags()
                             }
-                            let is_foc = self.focus.is_focused(hit_id)
+                            let is_foc = self.focus.is_focused(hid)
                             let out = w.handle_event(input.InputEvent.PointerDown(x, y, button), is_foc)
                             if out.request_focus && w.is_focusable() {
-                                let _ = self.focus.set_focus(hit_id)
+                                let _ = self.focus.set_focus(hid)
                                 self.sync_focus_flags()
                             }
                             if out.handled {
@@ -1243,6 +1564,9 @@ impl<@w> WidgetHost<@w> {
                                 self.needs_repaint = true
                             }
                             pending_cb = out.deferred_callback
+                        } else {
+                            self.captured_id = -1
+                            self.hovered_id = -1
                         }
                     }
                     Option.None() => {
@@ -1254,37 +1578,110 @@ impl<@w> WidgetHost<@w> {
                 }
             }
             input.InputEvent.PointerMove(x, y) => {
-                var i: i64 = 0
-                while i < self.widgets.len() {
-                    let w = self.widgets.at(i).*
-                    let is_foc = self.focus.is_focused(w.widget_id())
-                    let out = w.handle_event(input.InputEvent.PointerMove(x, y), is_foc)
-                    if out.handled {
-                        handled = true
+                let hit_id = input.hit_test(self.hit_regions.as_slice(), x, y) match {
+                    Option.Some(id) => id,
+                    Option.None() => -1,
+                }
+                if hit_id != self.hovered_id {
+                    if self.hovered_id >= 0 {
+                        let old_idx = self.find_widget_index(self.hovered_id)
+                        if old_idx >= 0 {
+                            let old_w = self.widgets.at(old_idx).*
+                            let old_foc = self.focus.is_focused(self.hovered_id)
+                            let leave_out = old_w.handle_event(
+                                input.InputEvent.PointerMove(offscreen_coord(), offscreen_coord()),
+                                old_foc,
+                            )
+                            if leave_out.handled {
+                                handled = true
+                            }
+                            if leave_out.needs_repaint {
+                                self.needs_repaint = true
+                            }
+                        }
                     }
-                    if out.needs_repaint {
-                        self.needs_repaint = true
+                    self.hovered_id = hit_id
+                }
+                if hit_id >= 0 {
+                    let hit_idx = self.find_widget_index(hit_id)
+                    if hit_idx >= 0 {
+                        let hit_w = self.widgets.at(hit_idx).*
+                        let hit_foc = self.focus.is_focused(hit_id)
+                        let out = hit_w.handle_event(input.InputEvent.PointerMove(x, y), hit_foc)
+                        if out.handled {
+                            handled = true
+                        }
+                        if out.needs_repaint {
+                            self.needs_repaint = true
+                        }
+                    } else {
+                        self.hovered_id = -1
                     }
-                    i += 1
                 }
             }
             input.InputEvent.PointerUp(x, y, button) => {
-                var i: i64 = 0
-                while i < self.widgets.len() {
-                    let w = self.widgets.at(i).*
-                    let is_foc = self.focus.is_focused(w.widget_id())
-                    let out = w.handle_event(input.InputEvent.PointerUp(x, y, button), is_foc)
-                    if out.handled {
-                        handled = true
+                let cap_id = self.captured_id
+                self.captured_id = -1
+                if cap_id >= 0 {
+                    let idx = self.find_widget_index(cap_id)
+                    if idx >= 0 {
+                        let w = self.widgets.at(idx).*
+                        let is_foc = self.focus.is_focused(cap_id)
+                        let up_ev = if self.is_point_inside_widget_hit_region(idx, x, y) {
+                            input.InputEvent.PointerUp(x, y, button)
+                        } else {
+                            input.InputEvent.PointerUp(offscreen_coord(), offscreen_coord(), button)
+                        }
+                        let out = w.handle_event(up_ev, is_foc)
+                        if out.handled {
+                            handled = true
+                        }
+                        if out.needs_repaint {
+                            self.needs_repaint = true
+                        }
+                        if out.request_focus && w.is_focusable() {
+                            let _ = self.focus.set_focus(cap_id)
+                            self.sync_focus_flags()
+                        }
+                        pending_cb = out.deferred_callback
                     }
-                    if out.needs_repaint {
-                        self.needs_repaint = true
+                }
+                let next_hit = input.hit_test(self.hit_regions.as_slice(), x, y) match {
+                    Option.Some(id) => id,
+                    Option.None() => -1,
+                }
+                if next_hit != self.hovered_id {
+                    if self.hovered_id >= 0 {
+                        let old_idx = self.find_widget_index(self.hovered_id)
+                        if old_idx >= 0 {
+                            let old_w = self.widgets.at(old_idx).*
+                            let old_foc = self.focus.is_focused(self.hovered_id)
+                            let leave_out = old_w.handle_event(
+                                input.InputEvent.PointerMove(offscreen_coord(), offscreen_coord()),
+                                old_foc,
+                            )
+                            if leave_out.needs_repaint {
+                                self.needs_repaint = true
+                            }
+                        }
                     }
-                    out.deferred_callback match {
-                        Option.Some(cb) => { pending_cb = Option.Some(cb) }
-                        Option.None() => {}
+                    self.hovered_id = next_hit
+                    if next_hit >= 0 {
+                        let next_idx = self.find_widget_index(next_hit)
+                        if next_idx >= 0 {
+                            let next_w = self.widgets.at(next_idx).*
+                            let next_foc = self.focus.is_focused(next_hit)
+                            let enter_out = next_w.handle_event(
+                                input.InputEvent.PointerMove(x, y),
+                                next_foc,
+                            )
+                            if enter_out.needs_repaint {
+                                self.needs_repaint = true
+                            }
+                        } else {
+                            self.hovered_id = -1
+                        }
                     }
-                    i += 1
                 }
             }
             input.InputEvent.Wheel(x, y, delta_y) => {
@@ -1296,7 +1693,7 @@ impl<@w> WidgetHost<@w> {
                 target match {
                     Option.Some(tid) => {
                         let idx = self.find_widget_index(tid)
-                        if idx >= 0 {
+                        if idx >= 0 && self.is_widget_enabled(idx) {
                             let w = self.widgets.at(idx).*
                             let is_foc = self.focus.is_focused(tid)
                             let out = w.handle_event(input.InputEvent.Wheel(x, y, delta_y), is_foc)
@@ -1347,22 +1744,24 @@ impl<@w> WidgetHost<@w> {
                     host.focus.focused_id() match {
                         Option.Some(fid) => {
                             let idx = host.find_widget_index(fid)
-                            WidgetHost::<@w>.get_widget_scoped(host, idx) match {
-                                Option.Some(w) => {
-                                    let out = w.handle_event(input.InputEvent.KeyDown(key, mods), true)
-                                    if out.handled {
-                                        handled = true
+                            if idx >= 0 && host.is_widget_enabled(idx) {
+                                WidgetHost::<@w>.get_widget_scoped(host, idx) match {
+                                    Option.Some(w) => {
+                                        let out = w.handle_event(input.InputEvent.KeyDown(key, mods), true)
+                                        if out.handled {
+                                            handled = true
+                                        }
+                                        if out.needs_repaint {
+                                            host.needs_repaint = true
+                                            needs_repaint = true
+                                        }
+                                        if out.request_focus {
+                                            request_focus = true
+                                        }
+                                        pending_cb = out.deferred_callback
                                     }
-                                    if out.needs_repaint {
-                                        host.needs_repaint = true
-                                        needs_repaint = true
-                                    }
-                                    if out.request_focus {
-                                        request_focus = true
-                                    }
-                                    pending_cb = out.deferred_callback
+                                    Option.None() => {}
                                 }
-                                Option.None() => {}
                             }
                         }
                         Option.None() => {}
@@ -1370,19 +1769,62 @@ impl<@w> WidgetHost<@w> {
                 }
             }
             input.InputEvent.PointerDown(x, y, button) => {
-                input.hit_test(host.hit_regions.as_slice(), x, y) match {
-                    Option.Some(hit_id) => {
-                        let idx = host.find_widget_index(hit_id)
+                let hit_opt = input.hit_test(host.hit_regions.as_slice(), x, y)
+                let hit_id = hit_opt match {
+                    Option.Some(id) => id,
+                    Option.None() => -1,
+                }
+                if host.captured_id >= 0 && host.captured_id != hit_id {
+                    let prev_cap_idx = host.find_widget_index(host.captured_id)
+                    WidgetHost::<@w>.get_widget_scoped(host, prev_cap_idx) match {
+                        Option.Some(prev_w) => {
+                            let prev_foc = host.focus.is_focused(host.captured_id)
+                            let cancel_out = prev_w.handle_event(
+                                input.InputEvent.PointerUp(offscreen_coord(), offscreen_coord(), button),
+                                prev_foc,
+                            )
+                            if cancel_out.needs_repaint {
+                                host.needs_repaint = true
+                                needs_repaint = true
+                            }
+                        }
+                        Option.None() => {}
+                    }
+                }
+                if hit_id != host.hovered_id {
+                    if host.hovered_id >= 0 {
+                        let old_idx = host.find_widget_index(host.hovered_id)
+                        WidgetHost::<@w>.get_widget_scoped(host, old_idx) match {
+                            Option.Some(old_w) => {
+                                let old_foc = host.focus.is_focused(host.hovered_id)
+                                let leave_out = old_w.handle_event(
+                                    input.InputEvent.PointerMove(offscreen_coord(), offscreen_coord()),
+                                    old_foc,
+                                )
+                                if leave_out.needs_repaint {
+                                    host.needs_repaint = true
+                                    needs_repaint = true
+                                }
+                            }
+                            Option.None() => {}
+                        }
+                    }
+                    host.hovered_id = hit_id
+                }
+                host.captured_id = hit_id
+                hit_opt match {
+                    Option.Some(hid) => {
+                        let idx = host.find_widget_index(hid)
                         WidgetHost::<@w>.get_widget_scoped(host, idx) match {
                             Option.Some(w) => {
                                 if w.is_focusable() {
-                                    let _ = host.focus.set_focus(hit_id)
+                                    let _ = host.focus.set_focus(hid)
                                     host.sync_focus_flags()
                                 }
-                                let is_foc = host.focus.is_focused(hit_id)
+                                let is_foc = host.focus.is_focused(hid)
                                 let out = w.handle_event(input.InputEvent.PointerDown(x, y, button), is_foc)
                                 if out.request_focus && w.is_focusable() {
-                                    let _ = host.focus.set_focus(hit_id)
+                                    let _ = host.focus.set_focus(hid)
                                     host.sync_focus_flags()
                                     request_focus = true
                                 }
@@ -1395,7 +1837,10 @@ impl<@w> WidgetHost<@w> {
                                 }
                                 pending_cb = out.deferred_callback
                             }
-                            Option.None() => {}
+                            Option.None() => {
+                                host.captured_id = -1
+                                host.hovered_id = -1
+                            }
                         }
                     }
                     Option.None() => {
@@ -1408,14 +1853,39 @@ impl<@w> WidgetHost<@w> {
                 }
             }
             input.InputEvent.PointerMove(x, y) => {
-                var i: i64 = 0
-                let count = host.widgets.len()
-                while i < count {
-                    WidgetHost::<@w>.get_widget_scoped(host, i) match {
-                        Option.Some(w) => {
-                            let wid = w.widget_id()
-                            let is_foc = host.focus.is_focused(wid)
-                            let out = w.handle_event(input.InputEvent.PointerMove(x, y), is_foc)
+                let hit_id = input.hit_test(host.hit_regions.as_slice(), x, y) match {
+                    Option.Some(id) => id,
+                    Option.None() => -1,
+                }
+                if hit_id != host.hovered_id {
+                    if host.hovered_id >= 0 {
+                        let old_idx = host.find_widget_index(host.hovered_id)
+                        WidgetHost::<@w>.get_widget_scoped(host, old_idx) match {
+                            Option.Some(old_w) => {
+                                let old_foc = host.focus.is_focused(host.hovered_id)
+                                let leave_out = old_w.handle_event(
+                                    input.InputEvent.PointerMove(offscreen_coord(), offscreen_coord()),
+                                    old_foc,
+                                )
+                                if leave_out.handled {
+                                    handled = true
+                                }
+                                if leave_out.needs_repaint {
+                                    host.needs_repaint = true
+                                    needs_repaint = true
+                                }
+                            }
+                            Option.None() => {}
+                        }
+                    }
+                    host.hovered_id = hit_id
+                }
+                if hit_id >= 0 {
+                    let hit_idx = host.find_widget_index(hit_id)
+                    WidgetHost::<@w>.get_widget_scoped(host, hit_idx) match {
+                        Option.Some(hit_w) => {
+                            let hit_foc = host.focus.is_focused(hit_id)
+                            let out = hit_w.handle_event(input.InputEvent.PointerMove(x, y), hit_foc)
                             if out.handled {
                                 handled = true
                             }
@@ -1424,20 +1894,26 @@ impl<@w> WidgetHost<@w> {
                                 needs_repaint = true
                             }
                         }
-                        Option.None() => {}
+                        Option.None() => {
+                            host.hovered_id = -1
+                        }
                     }
-                    i += 1
                 }
             }
             input.InputEvent.PointerUp(x, y, button) => {
-                var i: i64 = 0
-                let count = host.widgets.len()
-                while i < count {
-                    WidgetHost::<@w>.get_widget_scoped(host, i) match {
+                let cap_id = host.captured_id
+                host.captured_id = -1
+                if cap_id >= 0 {
+                    let idx = host.find_widget_index(cap_id)
+                    WidgetHost::<@w>.get_widget_scoped(host, idx) match {
                         Option.Some(w) => {
-                            let wid = w.widget_id()
-                            let is_foc = host.focus.is_focused(wid)
-                            let out = w.handle_event(input.InputEvent.PointerUp(x, y, button), is_foc)
+                            let is_foc = host.focus.is_focused(cap_id)
+                            let up_ev = if host.is_point_inside_widget_hit_region(idx, x, y) {
+                                input.InputEvent.PointerUp(x, y, button)
+                            } else {
+                                input.InputEvent.PointerUp(offscreen_coord(), offscreen_coord(), button)
+                            }
+                            let out = w.handle_event(up_ev, is_foc)
                             if out.handled {
                                 handled = true
                             }
@@ -1445,14 +1921,58 @@ impl<@w> WidgetHost<@w> {
                                 host.needs_repaint = true
                                 needs_repaint = true
                             }
-                            out.deferred_callback match {
-                                Option.Some(cb) => { pending_cb = Option.Some(cb) }
-                                Option.None() => {}
+                            if out.request_focus && w.is_focusable() {
+                                let _ = host.focus.set_focus(cap_id)
+                                host.sync_focus_flags()
+                                request_focus = true
                             }
+                            pending_cb = out.deferred_callback
                         }
                         Option.None() => {}
                     }
-                    i += 1
+                }
+                let next_hit = input.hit_test(host.hit_regions.as_slice(), x, y) match {
+                    Option.Some(id) => id,
+                    Option.None() => -1,
+                }
+                if next_hit != host.hovered_id {
+                    if host.hovered_id >= 0 {
+                        let old_idx = host.find_widget_index(host.hovered_id)
+                        WidgetHost::<@w>.get_widget_scoped(host, old_idx) match {
+                            Option.Some(old_w) => {
+                                let old_foc = host.focus.is_focused(host.hovered_id)
+                                let leave_out = old_w.handle_event(
+                                    input.InputEvent.PointerMove(offscreen_coord(), offscreen_coord()),
+                                    old_foc,
+                                )
+                                if leave_out.needs_repaint {
+                                    host.needs_repaint = true
+                                    needs_repaint = true
+                                }
+                            }
+                            Option.None() => {}
+                        }
+                    }
+                    host.hovered_id = next_hit
+                    if next_hit >= 0 {
+                        let next_idx = host.find_widget_index(next_hit)
+                        WidgetHost::<@w>.get_widget_scoped(host, next_idx) match {
+                            Option.Some(next_w) => {
+                                let next_foc = host.focus.is_focused(next_hit)
+                                let enter_out = next_w.handle_event(
+                                    input.InputEvent.PointerMove(x, y),
+                                    next_foc,
+                                )
+                                if enter_out.needs_repaint {
+                                    host.needs_repaint = true
+                                    needs_repaint = true
+                                }
+                            }
+                            Option.None() => {
+                                host.hovered_id = -1
+                            }
+                        }
+                    }
                 }
             }
             input.InputEvent.Wheel(x, y, delta_y) => {
@@ -1464,20 +1984,22 @@ impl<@w> WidgetHost<@w> {
                 target match {
                     Option.Some(tid) => {
                         let idx = host.find_widget_index(tid)
-                        WidgetHost::<@w>.get_widget_scoped(host, idx) match {
-                            Option.Some(w) => {
-                                let is_foc = host.focus.is_focused(tid)
-                                let out = w.handle_event(input.InputEvent.Wheel(x, y, delta_y), is_foc)
-                                if out.handled {
-                                    handled = true
+                        if idx >= 0 && host.is_widget_enabled(idx) {
+                            WidgetHost::<@w>.get_widget_scoped(host, idx) match {
+                                Option.Some(w) => {
+                                    let is_foc = host.focus.is_focused(tid)
+                                    let out = w.handle_event(input.InputEvent.Wheel(x, y, delta_y), is_foc)
+                                    if out.handled {
+                                        handled = true
+                                    }
+                                    if out.needs_repaint {
+                                        host.needs_repaint = true
+                                        needs_repaint = true
+                                    }
+                                    pending_cb = out.deferred_callback
                                 }
-                                if out.needs_repaint {
-                                    host.needs_repaint = true
-                                    needs_repaint = true
-                                }
-                                pending_cb = out.deferred_callback
+                                Option.None() => {}
                             }
-                            Option.None() => {}
                         }
                     }
                     Option.None() => {}

@@ -82,6 +82,86 @@ fn clamp_i64(value: i64, lo: i64, hi: i64) -> i64 {
     return value
 }
 
+fn i64_max() -> i64 {
+    return 9223372036854775807
+}
+
+fn sat_add_i64(a: i64, b: i64) -> i64 {
+    let max_v = i64_max()
+    if b > 0 && a > max_v - b {
+        return max_v
+    }
+    let min_v = -9223372036854775807 - 1
+    if b < 0 && a < min_v - b {
+        return min_v
+    }
+    return a + b
+}
+
+// Exact overflow-free floor((a * b) / denom) for nonnegative i64 inputs,
+// saturated to i64::MAX if the true quotient exceeds i64::MAX.
+fn mul_div_nonneg_i64(a: i64, b: i64, denom: i64) -> i64 {
+    if a <= 0 || b <= 0 || denom <= 0 {
+        return 0
+    }
+    let ua = u64(a)
+    let ub = u64(b)
+    let ud = u64(denom)
+    let max_u64 = 18446744073709551615u64
+    let max_i64_u = 9223372036854775807u64
+
+    if ua <= max_u64 / ub {
+        let q = (ua * ub) / ud
+        if q >= max_i64_u {
+            return i64_max()
+        }
+        return i64(q)
+    }
+
+    // Exact 128-bit product (hi * 2^64 + lo) = ua * ub.
+    // Since ua, ub < 2^63, hi < 2^62 and no intermediate sum overflows u64.
+    let mask32 = 4294967295u64
+    let a_lo = ua & mask32
+    let a_hi = ua >> 32u64
+    let b_lo = ub & mask32
+    let b_hi = ub >> 32u64
+
+    let p0 = a_lo * b_lo
+    let p1 = a_lo * b_hi
+    let p2 = a_hi * b_lo
+    let p3 = a_hi * b_hi
+
+    let mid_lo = (p0 >> 32u64) + (p1 & mask32) + (p2 & mask32)
+    let lo = (p0 & mask32) | ((mid_lo & mask32) << 32u64)
+    let hi = p3 + (p1 >> 32u64) + (p2 >> 32u64) + (mid_lo >> 32u64)
+
+    // If hi >= ud, quotient >= 2^64 > i64::MAX.
+    if hi >= ud {
+        return i64_max()
+    }
+
+    // Restoring binary long division of (hi * 2^64 + lo) by ud.
+    // Invariant: rem < ud < 2^63, so (rem << 1) | bit < 2^64 (never overflows).
+    var rem = hi
+    var quot = 0u64
+    var bit: i64 = 63
+    while bit >= 0 {
+        let next_bit = (lo >> u64(bit)) & 1u64
+        rem = (rem << 1u64) | next_bit
+        quot = quot << 1u64
+        if rem >= ud {
+            rem -= ud
+            quot = quot | 1u64
+        }
+        bit -= 1
+    }
+
+    if quot >= max_i64_u {
+        return i64_max()
+    }
+    return i64(quot)
+}
+
 pub struct Insets {
     pub top: i64;
     pub right: i64;
@@ -244,11 +324,11 @@ pub fn layout_flex(
         if item.min > available - total_min {
             return Error.Space
         }
-        total_min += item.min
+        total_min = sat_add_i64(total_min, item.min)
         let raw_base = if item.basis > 0 { item.basis } else { item.min }
         let base = clamp_i64(raw_base, item.min, item.max)
         sizes.push(base)
-        total_base += base
+        total_base = sat_add_i64(total_base, base)
         i += 1
     }
 
@@ -262,7 +342,7 @@ pub fn layout_flex(
                 let cur = sizes.at(i).*
                 let item_slack = cur - items[i].min
                 if item_slack > 0 {
-                    let cut = smaller(excess, smaller(item_slack, (item_slack * initial_excess) / slack))
+                    let cut = smaller(excess, smaller(item_slack, mul_div_nonneg_i64(item_slack, initial_excess, slack)))
                     if cut > 0 {
                         sizes.at_mut(i).* = cur - cut
                         excess -= cut
@@ -289,7 +369,7 @@ pub fn layout_flex(
             while i < count {
                 let item = items[i]
                 if item.grow > 0 && sizes.at(i).* < item.max {
-                    grow_sum += item.grow
+                    grow_sum = sat_add_i64(grow_sum, item.grow)
                 }
                 i += 1
             }
@@ -304,7 +384,7 @@ pub fn layout_flex(
                 let cur = sizes.at(i).*
                 if item.grow > 0 && cur < item.max {
                     let room = item.max - cur
-                    let share = (spare * item.grow) / grow_sum
+                    let share = mul_div_nonneg_i64(spare, item.grow, grow_sum)
                     let add = smaller(room, share)
                     if add > 0 {
                         sizes.at_mut(i).* = cur + add
@@ -338,7 +418,7 @@ pub fn layout_flex(
     var total_used: i64 = 0
     i = 0
     while i < count {
-        total_used += sizes.at(i).*
+        total_used = sat_add_i64(total_used, sizes.at(i).*)
         i += 1
     }
     let leftover = larger(0, available - total_used)
@@ -432,7 +512,7 @@ impl ScrollViewport {
     }
 
     pub fn scroll_by(self~, delta_y: i64) -> i64 {
-        let next = self.scroll_y + delta_y
+        let next = sat_add_i64(self.scroll_y, delta_y)
         return self.scroll_to(next)
     }
 
@@ -441,8 +521,9 @@ impl ScrollViewport {
             return (0, 0)
         }
         let first = clamp_i64(self.scroll_y / row_height, 0, total_items)
-        let end_px = self.scroll_y + self.viewport.height
-        let last = clamp_i64((end_px + row_height - 1) / row_height, first, total_items)
+        let end_px = sat_add_i64(self.scroll_y, self.viewport.height)
+        let end_ceil = sat_add_i64(end_px, row_height - 1)
+        let last = clamp_i64(end_ceil / row_height, first, total_items)
         return (first, last)
     }
 
@@ -471,11 +552,11 @@ pub fn compute_scrollbar_thumb(
     }
     let max_scroll = content_extent - viewport_extent
     let clamped = clamp_i64(scroll_offset, 0, max_scroll)
-    let raw_h = (track.height * viewport_extent) / content_extent
+    let raw_h = mul_div_nonneg_i64(track.height, viewport_extent, content_extent)
     let eff_min = smaller(min_thumb, track.height)
     let thumb_h = clamp_i64(raw_h, eff_min, track.height)
     let travel = track.height - thumb_h
-    let thumb_offset = (travel * clamped) / max_scroll
+    let thumb_offset = mul_div_nonneg_i64(travel, clamped, max_scroll)
     return Rect {
         x: track.x,
         y: track.y + thumb_offset,

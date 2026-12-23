@@ -920,3 +920,320 @@ fn main() -> i32 {
     assert_eq!(build_and_run_dual(&dir, &entry), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn zui_widget_host_rejects_duplicate_mount_and_duplicate_id_dual_backend() {
+    let dir = temp_dir("dup-mount");
+    let src = r#"
+import std.ui_widget as widget
+
+fn main() -> i32 {
+    var final_balanced = false
+    var final_mounted: i64 = 0
+    var final_unmounted: i64 = 0
+
+    w: {
+        let btn1 = widget.ButtonWidget::<@w>.new(1, "Primary")@w
+        let btn_dup_id = widget.ButtonWidget::<@w>.new(1, "DuplicateId")@w
+        let btn_premounted = widget.ButtonWidget::<@w>.new(2, "Premounted")@w
+
+        var host = widget.WidgetHost::<@w>.new()
+
+        // First mount succeeds.
+        if !host.mount_widget(btn1) {
+            return 1
+        }
+        if host.widget_count() != 1 || host.lifecycle.mounted != 1 || host.lifecycle.live() != 1 || !btn1.mounted {
+            return 2
+        }
+
+        // Mounting the exact same widget again must fail without mutating host state.
+        if host.mount_widget(btn1) {
+            return 3
+        }
+        if host.widget_count() != 1 || host.lifecycle.mounted != 1 || host.focus.len() != 1 || host.hit_regions.len() != 1 {
+            return 4
+        }
+
+        // Mounting a different widget with the same widget_id must fail without mounting it or mutating host state.
+        if host.mount_widget(btn_dup_id) {
+            return 5
+        }
+        if btn_dup_id.mounted || host.widget_count() != 1 || host.lifecycle.mounted != 1 || host.hit_regions.len() != 1 {
+            return 6
+        }
+
+        // Mounting a widget whose mount() returns false (already mounted externally) must fail without pushing it.
+        let d_pre: dyn widget.UiWidget<@w>@w = btn_premounted
+        if !d_pre.mount() {
+            return 7
+        }
+        if host.mount_widget(btn_premounted) {
+            return 8
+        }
+        if host.widget_count() != 1 || host.lifecycle.mounted != 1 || host.focus.len() != 1 || host.hit_regions.len() != 1 {
+            return 9
+        }
+        let _ = d_pre.unmount()
+
+        // Unmounting id=1 leaves host empty and lifecycle balanced.
+        if !host.unmount_widget(1) {
+            return 10
+        }
+        if host.widget_count() != 0 || host.hit_regions.len() != 0 || host.focus.len() != 0 || btn1.mounted {
+            return 11
+        }
+        final_balanced = host.lifecycle.is_balanced()
+        final_mounted = host.lifecycle.mounted
+        final_unmounted = host.lifecycle.unmounted
+    }
+
+    if !final_balanced || final_mounted != 1 || final_unmounted != 1 {
+        return 12
+    }
+    return 0
+}
+"#;
+    let entry = write_source(&dir, "main.zil", src);
+    assert_eq!(build_and_run_dual(&dir, &entry), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn zui_widget_host_preserves_clip_enabled_and_routes_hover_capture_release_dual_backend() {
+    let dir = temp_dir("clip-hover-capture");
+    let src = r#"
+import std.ui_input as input
+import std.ui_layout as layout
+import std.ui_widget as widget
+
+fn main() -> i32 {
+    var clicks_a: i64 = 0
+    var clicks_b: i64 = 0
+    var clicks_c: i64 = 0
+    var balanced = false
+
+    w: {
+        let count_a = Cell.new(0i64)@w
+        let count_b = Cell.new(0i64)@w
+        let count_c = Cell.new(0i64)@w
+
+        let cb_a: (dyn Fn^() -> void)@w = (move () => { count_a.set(count_a.get() + 1) })@w
+        let cb_b: (dyn Fn^() -> void)@w = (move () => { count_b.set(count_b.get() + 1) })@w
+        let cb_c: (dyn Fn^() -> void)@w = (move () => { count_c.set(count_c.get() + 1) })@w
+
+        let a = widget.ButtonWidget::<@w>.with_callback(1, "A", cb_a)@w
+        let b = widget.ButtonWidget::<@w>.with_callback(2, "B", cb_b)@w
+        let c = widget.ButtonWidget::<@w>.with_callback(3, "C", cb_c)@w
+        let d = widget.ButtonWidget::<@w>.new(4, "D")@w
+
+        let host = widget.WidgetHost::<@w>.new()@w
+        if !host.mount_widget(a) || !host.mount_widget(b) || !host.mount_widget(c) || !host.mount_widget(d) {
+            return 1
+        }
+
+        // Position overlapping and clipped widgets:
+        // A: bounds [0..100)x[0..40), custom clip [0..50)x[0..40), default z=0
+        // B: bounds [120..200)x[0..40), disabled
+        // C: bounds [25..55)x[0..40), overlaps A on [25..50), higher z_index=10
+        // D: bounds [220..280)x[0..40) (will be unmounted to test metadata preservation)
+        let clip_a = layout.Rect.new(0, 0, 50, 40)
+        if !host.set_widget_bounds(1, layout.Rect.new(0, 0, 100, 40)) { return 2 }
+        if !host.set_widget_clip(1, clip_a) { return 3 }
+        if !host.set_widget_bounds(2, layout.Rect.new(120, 0, 80, 40)) { return 4 }
+        if !host.set_widget_enabled(2, false) { return 5 }
+        if !host.set_widget_bounds(3, layout.Rect.new(25, 0, 30, 40)) { return 6 }
+        if !host.set_widget_z_index(3, 10) { return 7 }
+        if !host.set_widget_bounds(4, layout.Rect.new(220, 0, 60, 40)) { return 8 }
+
+        // Unmount unrelated widget D -> A's custom clip, B's enabled=false, and C's z_index=10 MUST remain intact!
+        if !host.unmount_widget(4) {
+            return 9
+        }
+        if host.widget_count() != 3 || host.hit_regions.len() != 3 {
+            return 10
+        }
+        let reg_a = host.hit_regions.at(0).*
+        let reg_b = host.hit_regions.at(1).*
+        let reg_c = host.hit_regions.at(2).*
+        if reg_a.widget_id != 1 || reg_a.clip.width != 50 || reg_a.clip.height != 40 || !reg_a.enabled {
+            return 11
+        }
+        if reg_b.widget_id != 2 || reg_b.enabled {
+            return 12
+        }
+        if reg_c.widget_id != 3 || reg_c.z_order != 10 || !reg_c.enabled {
+            return 13
+        }
+
+        // PointerMove onto overlapping C/A region (35, 20): ONLY topmost C becomes hovered; occluded A stays unhovered!
+        let _ = host.dispatch_event(input.InputEvent.PointerMove(35, 20))
+        if !c.hovered || a.hovered || b.hovered || host.hovered_id != 3 {
+            return 14
+        }
+
+        // PointerMove onto disabled B (140, 20): C loses hover, B stays unhovered!
+        let _ = host.dispatch_event(input.InputEvent.PointerMove(140, 20))
+        if c.hovered || b.hovered || a.hovered || host.hovered_id != -1 {
+            return 15
+        }
+
+        // PointerDown + PointerUp on disabled B must NOT trigger B.
+        let _ = host.dispatch_event(input.InputEvent.PointerDown(140, 20, 0))
+        let _ = host.dispatch_event(input.InputEvent.PointerUp(140, 20, 0))
+        if b.pressed || b.clicks != 0 || count_b.get() != 0 {
+            return 16
+        }
+
+        // PointerMove onto A's clipped-out region (75, 20) (inside A's bounds, outside clip [0..50)): A stays unhovered!
+        let _ = host.dispatch_event(input.InputEvent.PointerMove(75, 20))
+        if a.hovered || c.hovered || host.hovered_id != -1 {
+            return 17
+        }
+
+        // PointerDown inside A's visible clipped region (10, 20) captures A and sets pressed.
+        let _ = host.dispatch_event(input.InputEvent.PointerDown(10, 20, 0))
+        if !a.pressed || host.captured_id != 1 || c.pressed {
+            return 18
+        }
+
+        // PointerUp inside A's bounds (75, 20) but OUTSIDE A's clip rect [0..50):
+        // clears pressed & capture, does NOT fire click or callback!
+        let _ = host.dispatch_event(input.InputEvent.PointerUp(75, 20, 0))
+        if a.pressed || host.captured_id != -1 || a.clicks != 0 || count_a.get() != 0 {
+            return 19
+        }
+
+        // PointerDown + PointerUp inside A's visible clip rect (10, 20) via dispatch_scoped:
+        // fires click and increments callback count to 1!
+        let _ = widget.WidgetHost::<@w>.dispatch_scoped(host, input.InputEvent.PointerDown(10, 20, 0))
+        if !a.pressed || host.captured_id != 1 {
+            return 20
+        }
+        let _ = widget.WidgetHost::<@w>.dispatch_scoped(host, input.InputEvent.PointerUp(10, 20, 0))
+        if a.pressed || host.captured_id != -1 || a.clicks != 1 || count_a.get() != 1 {
+            return 21
+        }
+
+        // Disabling a currently pressed & hovered widget C cancels press & hover without firing click!
+        let _ = host.dispatch_event(input.InputEvent.PointerMove(35, 20))
+        let _ = host.dispatch_event(input.InputEvent.PointerDown(35, 20, 0))
+        if !c.hovered || !c.pressed || host.captured_id != 3 || host.hovered_id != 3 {
+            return 22
+        }
+        if !host.set_widget_enabled(3, false) {
+            return 23
+        }
+        if c.hovered || c.pressed || host.captured_id != -1 || host.hovered_id != -1 || c.clicks != 0 || count_c.get() != 0 {
+            return 24
+        }
+
+        clicks_a = count_a.get()
+        clicks_b = count_b.get()
+        clicks_c = count_c.get()
+
+        host.unmount_all()
+        balanced = host.lifecycle.is_balanced() && host.lifecycle.mounted == 4
+    }
+
+    if clicks_a != 1 || clicks_b != 0 || clicks_c != 0 || !balanced {
+        return 25
+    }
+    return 0
+}
+"#;
+    let entry = write_source(&dir, "main.zil", src);
+    assert_eq!(build_and_run_dual(&dir, &entry), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn zui_flex_and_scrollbar_overflow_safety_dual_backend() {
+    let dir = temp_dir("flex-scrollbar-overflow");
+    let src = r#"
+import std.ui_layout as layout
+
+fn main() -> i32!layout.Error {
+    // 1. Exact shrink overflow repro: 3 items with basis=2147483647, max=2147483647, min=0 in width=300.
+    // Previously (item_slack * initial_excess) = 2147483647 * 6442450641 > i64::MAX!
+    let huge_shrink = [
+        layout.FlexItem.flexible(0, 2147483647, 0, 2147483647),
+        layout.FlexItem.flexible(0, 2147483647, 0, 2147483647),
+        layout.FlexItem.flexible(0, 2147483647, 0, 2147483647),
+    ]
+    var shrink_out = [layout.Rect.empty(), layout.Rect.empty(), layout.Rect.empty()]
+    layout.layout_flex(
+        layout.Rect.new(0, 0, 300, 40),
+        layout.FlexAxis.Row,
+        huge_shrink[..]^,
+        0,
+        layout.Align.Start,
+        layout.Align.Stretch,
+        shrink_out[..]~,
+    )!
+    if shrink_out[0].width != 100 || shrink_out[1].width != 100 || shrink_out[2].width != 100 {
+        return 1
+    }
+    if shrink_out[0].x != 0 || shrink_out[1].x != 100 || shrink_out[2].x != 200 {
+        return 2
+    }
+
+    // 2. Large grow weights: 3 items with grow=2147483647 in width=300 (spare=300).
+    let huge_grow = [
+        layout.FlexItem.flexible(0, 2147483647, 2147483647, 0),
+        layout.FlexItem.flexible(0, 2147483647, 2147483647, 0),
+        layout.FlexItem.flexible(0, 2147483647, 2147483647, 0),
+    ]
+    var grow_out = [layout.Rect.empty(), layout.Rect.empty(), layout.Rect.empty()]
+    layout.layout_flex(
+        layout.Rect.new(0, 0, 300, 40),
+        layout.FlexAxis.Row,
+        huge_grow[..]^,
+        0,
+        layout.Align.Start,
+        layout.Align.Stretch,
+        grow_out[..]~,
+    )!
+    if grow_out[0].width != 100 || grow_out[1].width != 100 || grow_out[2].width != 100 {
+        return 3
+    }
+
+    // 3. Large grow weights with huge spare (container width=2147483640, grow=2147483647 each):
+    // spare * grow = 2147483640 * 2147483647 ~ 4.6e18 (safe) and 3 items -> 715827880 each.
+    var huge_grow_out = [layout.Rect.empty(), layout.Rect.empty(), layout.Rect.empty()]
+    layout.layout_flex(
+        layout.Rect.new(0, 0, 2147483640, 40),
+        layout.FlexAxis.Row,
+        huge_grow[..]^,
+        0,
+        layout.Align.Start,
+        layout.Align.Stretch,
+        huge_grow_out[..]~,
+    )!
+    if huge_grow_out[0].width != 715827880 || huge_grow_out[1].width != 715827880 || huge_grow_out[2].width != 715827880 {
+        return 4
+    }
+
+    // 4. Scrollbar thumb with large content & scroll_y (2,000,000,000 / 1,500,000,000).
+    let track = layout.Rect.new(0, 0, 12, 500)
+    let thumb1 = layout.compute_scrollbar_thumb(track, 1000, 2000000000, 1500000000, 24)!
+    // travel = 500 - 24 = 476; floor(476 * 1500000000 / 1999999000) = 357
+    if thumb1.height != 24 || thumb1.y != 357 || thumb1.y < track.y || thumb1.bottom() > track.bottom() {
+        return 5
+    }
+
+    // 5. Extreme i64-scale scrollbar math where travel * scroll_y would overflow i64 (~2.14e21 > i64::MAX).
+    let track2 = layout.Rect.new(10, 20, 12, 500)
+    let thumb2 = layout.compute_scrollbar_thumb(track2, 1000, 9000000000000000000, 4500000000000000000, 24)!
+    // travel = 476; floor(476 * 4.5e18 / (9e18 - 1000)) = 238
+    if thumb2.height != 24 || thumb2.y != 258 || thumb2.y < track2.y || thumb2.bottom() > track2.bottom() {
+        return 6
+    }
+
+    return 0
+}
+"#;
+    let entry = write_source(&dir, "main.zil", src);
+    assert_eq!(build_and_run_dual(&dir, &entry), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
