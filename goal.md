@@ -31,9 +31,9 @@
 
 | 编号 | 事项 | 分支 / PR | 当前状态 | 退出条件 |
 | --- | --- | --- | --- | --- |
-| **G10.9** | 细粒度增量失效（去重线性重构） | `perf/010-incremental-export-isolation` · [#267](https://github.com/zil-lang/zil/pull/267) | 🟢 双平台 4/4 CI 全绿（`a36fb61`），待复验合入 | 删除重复 AST 活跃性分析与 $2^d$ 循环递归、线性 `CoherenceIndex` + 保守体哈希、`return pause() + r.*` / 20 层循环 / 优化前后同热编对照通过 |
-| **G9.10** | 保留式 `WidgetHost` 与脏矩形实战接入 | `feat/010-zui-retained-host` · [#268](https://github.com/zil-lang/zil/pull/268) | 🟢 双平台 4/4 CI 全绿（`3df01eb`），待验收合入 | `ZOrderCache`/`DirtyTracker` `paint_dirty`/`Theme`/`Utf8TextBuffer` 接入 `WidgetHost` 与 `zui-integrated`，逐像素等价且端到端提速 |
-| **G10.10** | 域擦除泛型代码共享与 TBAA 别名加固 | `perf/010-generic-sharing-and-spec` · [#269](https://github.com/zil-lang/zil/pull/269) | 🟢 双平台 4/4 CI 全绿（`a471ec3`），待验收合入 | `MonoFnKey` 域等价分区（区分同域别名与异域、分离 Native/u32/u16）+ 域擦除 TBAA + 32 域 A/B 实测 |
+| **G10.9** | 细粒度增量失效（遮蔽/后缀/SCC 记忆化） | `perf/010-incremental-export-isolation` · [#267](https://github.com/zil-lang/zil/pull/267) | 🟢 双平台 4/4 CI 全绿（`ee7e021`），待终审合入 | 私有方法遮蔽 `E-VISIBILITY`、`7u8` 等字面量后缀、Tarjan SCC 记忆化 $O(V+E)$ 摘要与优化前后同热编对照 |
+| **G9.10** | 保留式 `WidgetHost` 与脏矩形实战接入 | `feat/010-zui-retained-host` · [#268](https://github.com/zil-lang/zil/pull/268) | 🟢 双平台 4/4 CI 全绿（`2f4a15d`），待终审合入 | 卸载稳定默认 Z 序、`unmount_all()` 标脏、直接索引 $O(N)$ 绘制、去校验公平纯光栅计时与 7 中间帧像素等价 |
+| **G10.10** | 域擦除泛型代码共享与 TBAA 别名加固 | `perf/010-generic-sharing-and-spec` · [#269](https://github.com/zil-lang/zil/pull/269) | 🟢 双平台 4/4 CI 全绿（`0c3ee63`），待终审合入 | 未知域保守别名、闭包完整继承域上下文与紧凑域句柄、真实 `main@dbdc490` 编译器对照、缓存 ABI v23 |
 
 ---
 
