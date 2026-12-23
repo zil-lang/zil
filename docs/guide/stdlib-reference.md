@@ -10,7 +10,7 @@
 - Windows 平台适配模块：**7** 个（`lib/std/windows/*.zil`）
 - 公开类型（`struct` / `package` / `resource` / `enum`）：**120** 个
 - 公开 Trait：**10** 个
-- 公开函数与方法：**608** 个
+- 公开函数与方法：**625** 个
 
 ## 模块索引
 
@@ -48,7 +48,7 @@
 | 界面与图形基础 | [`std.ui_layout`](#std-ui_layout) | 8 | 0 | 30 | UI 布局几何、弹性布局与滚动视口计算 |
 | 界面与图形基础 | [`std.ui_raster`](#std-ui_raster) | 5 | 0 | 29 | UI 软件光栅化、字形绘制、裁剪栈、脏矩形增量光栅化与绘制命令缓冲 |
 | 界面与图形基础 | [`std.ui_scene`](#std-ui_scene) | 5 | 0 | 40 | 保留式 ZUI 架构原语：`DirtyTracker`、`ZOrderCache`、`Theme` 与 `Utf8TextBuffer` |
-| 界面与图形基础 | [`std.ui_widget`](#std-ui_widget) | 9 | 1 | 50 | 作用域分配 UI 控件协议、标准控件与 `WidgetHost<@w>` 生命周期管理 |
+| 界面与图形基础 | [`std.ui_widget`](#std-ui_widget) | 9 | 1 | 67 | 作用域分配 UI 控件协议、标准控件与 `WidgetHost<@w>` 生命周期管理 |
 | 其他 | [`std.task`](#std-task) | 7 | 0 | 37 | — |
 
 ### Windows 平台模块（`lib/std/windows/*.zil`）
@@ -1104,19 +1104,19 @@ UI 软件光栅化、字形绘制、裁剪栈、脏矩形增量光栅化与绘�
 
 **公开类型（Types / Resources / Packages / Enums）**
 
-- [`L12`](../../lib/std/ui_widget.zil#L12) `pub struct Size { pub width: i64; pub height: i64; }`
-- [`L23`](../../lib/std/ui_widget.zil#L23) `pub struct WidgetLifecycle { pub mounted: i64; pub unmounted: i64; }`
-- [`L50`](../../lib/std/ui_widget.zil#L50) `pub struct EventOutcome<@w> { pub handled: bool; pub needs_repaint: bool; pub request_focus: bool; pub deferred_callback: Option<(dyn Fn^() -> void)@w>; }`
-- [`L144`](../../lib/std/ui_widget.zil#L144) `pub struct ButtonWidget<@w> { pub id: i64; pub label: string.String; pub bounds: layout.Rect; pub hovered: bool; pub pressed: bool; pub focused: bool; pub mounted: bool; pub clicks: i64; pub on_click: Option<(dyn Fn^() -> void)@w>; }`
-- [`L324`](../../lib/std/ui_widget.zil#L324) `pub struct CheckboxWidget<@w> { pub id: i64; pub label: string.String; pub bounds: layout.Rect; pub checked: bool; pub hovered: bool; pub focused: bool; pub mounted: bool; pub toggles: i64; pub on_toggle: Option<(dyn Fn^() -> void)@w>; }`
-- [`L506`](../../lib/std/ui_widget.zil#L506) `pub struct TextInputWidget<@w> { pub id: i64; pub text: string.String; pub cursor: i64; pub byte_limit: i64; pub bounds: layout.Rect; pub focused: bool; pub mounted: bool; pub edits: i64; }`
-- [`L714`](../../lib/std/ui_widget.zil#L714) `pub struct ListViewWidget<@w> { pub id: i64; pub total_items: i64; pub row_height: i64; pub scroll_y: i64; pub selected: i64; pub first_visible: i64; pub last_visible: i64; pub bounds: layout.Rect; pub focused: bool; pub mounted: bool; pub scroll_events: i64; pub bound_ids: Vec<i64>; pub bound_labels: Vec<string.String>; }`
-- [`L1082`](../../lib/std/ui_widget.zil#L1082) `pub struct MountedWidgetMeta { pub clip: layout.Rect; pub has_custom_clip: bool; pub has_container_clip: bool; pub z_order: i32; pub has_custom_z: bool; pub enabled: bool; }`
-- [`L1091`](../../lib/std/ui_widget.zil#L1091) `pub struct WidgetHost<@w> { pub widgets: Vec<dyn UiWidget<@w>@w>; pub widget_meta: Vec<MountedWidgetMeta>; pub focus: input.FocusManager; pub paint_list: raster.PaintList; pub hit_regions: Vec<input.HitRegion>; pub lifecycle: WidgetLifecycle; pub hovered_id: i64; pub captured_id: i64; pub needs_repaint: bool; }`
+- [`L15`](../../lib/std/ui_widget.zil#L15) `pub struct Size { pub width: i64; pub height: i64; }`
+- [`L26`](../../lib/std/ui_widget.zil#L26) `pub struct WidgetLifecycle { pub mounted: i64; pub unmounted: i64; }`
+- [`L53`](../../lib/std/ui_widget.zil#L53) `pub struct EventOutcome<@w> { pub handled: bool; pub needs_repaint: bool; pub request_focus: bool; pub deferred_callback: Option<(dyn Fn^() -> void)@w>; }`
+- [`L147`](../../lib/std/ui_widget.zil#L147) `pub struct ButtonWidget<@w> { pub id: i64; pub label: string.String; pub bounds: layout.Rect; pub hovered: bool; pub pressed: bool; pub focused: bool; pub mounted: bool; pub clicks: i64; pub on_click: Option<(dyn Fn^() -> void)@w>; }`
+- [`L327`](../../lib/std/ui_widget.zil#L327) `pub struct CheckboxWidget<@w> { pub id: i64; pub label: string.String; pub bounds: layout.Rect; pub checked: bool; pub hovered: bool; pub focused: bool; pub mounted: bool; pub toggles: i64; pub on_toggle: Option<(dyn Fn^() -> void)@w>; }`
+- [`L531`](../../lib/std/ui_widget.zil#L531) `pub struct TextInputWidget<@w> { pub id: i64; pub text: string.String; pub buffer: scene.Utf8TextBuffer; pub cursor: i64; pub byte_limit: i64; pub bounds: layout.Rect; pub focused: bool; pub mounted: bool; pub edits: i64; }`
+- [`L838`](../../lib/std/ui_widget.zil#L838) `pub struct ListViewWidget<@w> { pub id: i64; pub total_items: i64; pub row_height: i64; pub scroll_y: i64; pub selected: i64; pub first_visible: i64; pub last_visible: i64; pub bounds: layout.Rect; pub focused: bool; pub mounted: bool; pub scroll_events: i64; pub bound_ids: Vec<i64>; pub bound_labels: Vec<string.String>; }`
+- [`L1206`](../../lib/std/ui_widget.zil#L1206) `pub struct MountedWidgetMeta { pub clip: layout.Rect; pub has_custom_clip: bool; pub has_container_clip: bool; pub z_order: i32; pub has_custom_z: bool; pub enabled: bool; }`
+- [`L1215`](../../lib/std/ui_widget.zil#L1215) `pub struct WidgetHost<@w> { pub widgets: Vec<dyn UiWidget<@w>@w>; pub widget_meta: Vec<MountedWidgetMeta>; pub focus: input.FocusManager; pub paint_list: raster.PaintList; pub hit_regions: Vec<input.HitRegion>; pub lifecycle: WidgetLifecycle; pub hovered_id: i64; pub captured_id: i64; pub needs_repaint: bool; pub z_cache: scene.ZOrderCache; pub dirty: scene.DirtyTracker; }`
 
 **公开 Trait**
 
-- [`L102`](../../lib/std/ui_widget.zil#L102) `pub trait UiWidget<@w>`
+- [`L105`](../../lib/std/ui_widget.zil#L105) `pub trait UiWidget<@w>`
   - `fn widget_id(self^) -> i64 with sync`
   - `fn bounds(self^) -> layout.Rect with sync`
   - `fn is_focusable(self^) -> bool with sync`
@@ -1129,89 +1129,106 @@ UI 软件光栅化、字形绘制、裁剪栈、脏矩形增量光栅化与绘�
   - `fn paint(self^, list: raster.PaintList~, focused: bool) with sync`
   - `fn handle_event(self~, event: input.InputEvent, focused: bool) -> EventOutcome<@w> with sync`
 
-**方法（`impl Size`，[`L17`](../../lib/std/ui_widget.zil#L17)）**
+**方法（`impl Size`，[`L20`](../../lib/std/ui_widget.zil#L20)）**
 
-- [`L18`](../../lib/std/ui_widget.zil#L18) `pub fn new(width: i64, height: i64) -> Size`
+- [`L21`](../../lib/std/ui_widget.zil#L21) `pub fn new(width: i64, height: i64) -> Size`
 
-**方法（`impl WidgetLifecycle`，[`L28`](../../lib/std/ui_widget.zil#L28)）**
+**方法（`impl WidgetLifecycle`，[`L31`](../../lib/std/ui_widget.zil#L31)）**
 
-- [`L29`](../../lib/std/ui_widget.zil#L29) `pub fn new() -> WidgetLifecycle`
-- [`L33`](../../lib/std/ui_widget.zil#L33) `pub fn record_mount(self~)`
-- [`L37`](../../lib/std/ui_widget.zil#L37) `pub fn record_unmount(self~)`
-- [`L41`](../../lib/std/ui_widget.zil#L41) `pub fn live(self^) -> i64`
-- [`L45`](../../lib/std/ui_widget.zil#L45) `pub fn is_balanced(self^) -> bool`
+- [`L32`](../../lib/std/ui_widget.zil#L32) `pub fn new() -> WidgetLifecycle`
+- [`L36`](../../lib/std/ui_widget.zil#L36) `pub fn record_mount(self~)`
+- [`L40`](../../lib/std/ui_widget.zil#L40) `pub fn record_unmount(self~)`
+- [`L44`](../../lib/std/ui_widget.zil#L44) `pub fn live(self^) -> i64`
+- [`L48`](../../lib/std/ui_widget.zil#L48) `pub fn is_balanced(self^) -> bool`
 
-**方法（`impl<@w> EventOutcome<@w>`，[`L57`](../../lib/std/ui_widget.zil#L57)）**
+**方法（`impl<@w> EventOutcome<@w>`，[`L60`](../../lib/std/ui_widget.zil#L60)）**
 
-- [`L58`](../../lib/std/ui_widget.zil#L58) `pub fn ignored() -> EventOutcome<@w>`
-- [`L67`](../../lib/std/ui_widget.zil#L67) `pub fn handled_only(needs_repaint: bool, request_focus: bool) -> EventOutcome<@w>`
-- [`L76`](../../lib/std/ui_widget.zil#L76) `pub fn with_callback( needs_repaint: bool, request_focus: bool, cb: Option<(dyn Fn^() -> void)@w>, ) -> EventOutcome<@w>`
-- [`L89`](../../lib/std/ui_widget.zil#L89) `pub fn run_callback(self) -> bool`
+- [`L61`](../../lib/std/ui_widget.zil#L61) `pub fn ignored() -> EventOutcome<@w>`
+- [`L70`](../../lib/std/ui_widget.zil#L70) `pub fn handled_only(needs_repaint: bool, request_focus: bool) -> EventOutcome<@w>`
+- [`L79`](../../lib/std/ui_widget.zil#L79) `pub fn with_callback( needs_repaint: bool, request_focus: bool, cb: Option<(dyn Fn^() -> void)@w>, ) -> EventOutcome<@w>`
+- [`L92`](../../lib/std/ui_widget.zil#L92) `pub fn run_callback(self) -> bool`
 
-**方法（`impl<@w> ButtonWidget<@w>`，[`L156`](../../lib/std/ui_widget.zil#L156)）**
+**方法（`impl<@w> ButtonWidget<@w>`，[`L159`](../../lib/std/ui_widget.zil#L159)）**
 
-- [`L157`](../../lib/std/ui_widget.zil#L157) `pub fn new(id: i64, label: [u8]^) -> ButtonWidget<@w>`
-- [`L171`](../../lib/std/ui_widget.zil#L171) `pub fn with_callback( id: i64, label: [u8]^, on_click: (dyn Fn^() -> void)@w, ) -> ButtonWidget<@w>`
+- [`L160`](../../lib/std/ui_widget.zil#L160) `pub fn new(id: i64, label: [u8]^) -> ButtonWidget<@w>`
+- [`L174`](../../lib/std/ui_widget.zil#L174) `pub fn with_callback( id: i64, label: [u8]^, on_click: (dyn Fn^() -> void)@w, ) -> ButtonWidget<@w>`
 
-**方法（`impl<@w> CheckboxWidget<@w>`，[`L336`](../../lib/std/ui_widget.zil#L336)）**
+**方法（`impl<@w> CheckboxWidget<@w>`，[`L339`](../../lib/std/ui_widget.zil#L339)）**
 
-- [`L337`](../../lib/std/ui_widget.zil#L337) `pub fn new(id: i64, label: [u8]^, checked: bool) -> CheckboxWidget<@w>`
-- [`L351`](../../lib/std/ui_widget.zil#L351) `pub fn with_callback( id: i64, label: [u8]^, checked: bool, on_toggle: (dyn Fn^() -> void)@w, ) -> CheckboxWidget<@w>`
+- [`L340`](../../lib/std/ui_widget.zil#L340) `pub fn new(id: i64, label: [u8]^, checked: bool) -> CheckboxWidget<@w>`
+- [`L354`](../../lib/std/ui_widget.zil#L354) `pub fn with_callback( id: i64, label: [u8]^, checked: bool, on_toggle: (dyn Fn^() -> void)@w, ) -> CheckboxWidget<@w>`
 
-**方法（`impl<@w> TextInputWidget<@w>`，[`L517`](../../lib/std/ui_widget.zil#L517)）**
+**方法（`impl<@w> TextInputWidget<@w>`，[`L543`](../../lib/std/ui_widget.zil#L543)）**
 
-- [`L518`](../../lib/std/ui_widget.zil#L518) `pub fn new(id: i64, initial: [u8]^, byte_limit: i64) -> TextInputWidget<@w>`
-- [`L534`](../../lib/std/ui_widget.zil#L534) `pub fn text_bytes(self^) -> [u8]^`
-- [`L538`](../../lib/std/ui_widget.zil#L538) `pub fn cursor_pos(self^) -> i64`
-- [`L542`](../../lib/std/ui_widget.zil#L542) `pub fn text_len(self^) -> i64`
+- [`L544`](../../lib/std/ui_widget.zil#L544) `pub fn new(id: i64, initial: [u8]^, byte_limit: i64) -> TextInputWidget<@w>`
+- [`L578`](../../lib/std/ui_widget.zil#L578) `pub fn text_bytes(self^) -> [u8]^`
+- [`L582`](../../lib/std/ui_widget.zil#L582) `pub fn cursor_pos(self^) -> i64`
+- [`L586`](../../lib/std/ui_widget.zil#L586) `pub fn text_len(self^) -> i64`
+- [`L590`](../../lib/std/ui_widget.zil#L590) `pub fn len_chars(self^) -> i64`
+- [`L594`](../../lib/std/ui_widget.zil#L594) `pub fn cursor_byte(self^) -> i64`
+- [`L598`](../../lib/std/ui_widget.zil#L598) `pub fn has_selection(self^) -> bool`
+- [`L602`](../../lib/std/ui_widget.zil#L602) `pub fn insert_text(self~, s: [u8]^) -> bool with sync`
+- [`L619`](../../lib/std/ui_widget.zil#L619) `pub fn backspace(self~) -> bool with sync`
+- [`L628`](../../lib/std/ui_widget.zil#L628) `pub fn delete_forward(self~) -> bool with sync`
+- [`L637`](../../lib/std/ui_widget.zil#L637) `pub fn move_left(self~, extend_selection: bool) -> bool with sync`
+- [`L646`](../../lib/std/ui_widget.zil#L646) `pub fn move_right(self~, extend_selection: bool) -> bool with sync`
+- [`L655`](../../lib/std/ui_widget.zil#L655) `pub fn move_home(self~, extend_selection: bool) with sync`
+- [`L661`](../../lib/std/ui_widget.zil#L661) `pub fn move_end(self~, extend_selection: bool) with sync`
+- [`L667`](../../lib/std/ui_widget.zil#L667) `pub fn select_all(self~) with sync`
+- [`L673`](../../lib/std/ui_widget.zil#L673) `pub fn clear_text(self~) with sync`
 
-**方法（`impl<@w> ListViewWidget<@w>`，[`L730`](../../lib/std/ui_widget.zil#L730)）**
+**方法（`impl<@w> ListViewWidget<@w>`，[`L854`](../../lib/std/ui_widget.zil#L854)）**
 
-- [`L731`](../../lib/std/ui_widget.zil#L731) `pub fn new(id: i64, total_items: i64, row_height: i64) -> ListViewWidget<@w>`
-- [`L751`](../../lib/std/ui_widget.zil#L751) `pub fn bind_rows(self~, ids: Vec<i64>, labels: Vec<string.String>)`
-- [`L770`](../../lib/std/ui_widget.zil#L770) `pub fn append_bound_rows(self~, ids: Vec<i64>, labels: Vec<string.String>)`
-- [`L808`](../../lib/std/ui_widget.zil#L808) `pub fn clear_bound_rows(self~)`
-- [`L813`](../../lib/std/ui_widget.zil#L813) `pub fn bound_row_count(self^) -> i64`
-- [`L819`](../../lib/std/ui_widget.zil#L819) `pub fn row_item_id(self^, row_idx: i64) -> i64`
-- [`L829`](../../lib/std/ui_widget.zil#L829) `pub fn row_label_bytes<@a>(self^a, row_idx: i64) -> Option<[u8]^a>`
-- [`L836`](../../lib/std/ui_widget.zil#L836) `pub fn row_label<@a>(self^a, row_idx: i64) -> Option<string.Str<@a>>`
-- [`L843`](../../lib/std/ui_widget.zil#L843) `pub fn selected_item_id(self^) -> i64`
-- [`L850`](../../lib/std/ui_widget.zil#L850) `pub fn visible_window(self^) -> (i64, i64)`
-- [`L854`](../../lib/std/ui_widget.zil#L854) `pub fn visible_count(self^) -> i64`
-- [`L858`](../../lib/std/ui_widget.zil#L858) `pub fn selected_index(self^) -> i64`
-- [`L862`](../../lib/std/ui_widget.zil#L862) `pub fn scroll_offset(self^) -> i64`
+- [`L855`](../../lib/std/ui_widget.zil#L855) `pub fn new(id: i64, total_items: i64, row_height: i64) -> ListViewWidget<@w>`
+- [`L875`](../../lib/std/ui_widget.zil#L875) `pub fn bind_rows(self~, ids: Vec<i64>, labels: Vec<string.String>)`
+- [`L894`](../../lib/std/ui_widget.zil#L894) `pub fn append_bound_rows(self~, ids: Vec<i64>, labels: Vec<string.String>)`
+- [`L932`](../../lib/std/ui_widget.zil#L932) `pub fn clear_bound_rows(self~)`
+- [`L937`](../../lib/std/ui_widget.zil#L937) `pub fn bound_row_count(self^) -> i64`
+- [`L943`](../../lib/std/ui_widget.zil#L943) `pub fn row_item_id(self^, row_idx: i64) -> i64`
+- [`L953`](../../lib/std/ui_widget.zil#L953) `pub fn row_label_bytes<@a>(self^a, row_idx: i64) -> Option<[u8]^a>`
+- [`L960`](../../lib/std/ui_widget.zil#L960) `pub fn row_label<@a>(self^a, row_idx: i64) -> Option<string.Str<@a>>`
+- [`L967`](../../lib/std/ui_widget.zil#L967) `pub fn selected_item_id(self^) -> i64`
+- [`L974`](../../lib/std/ui_widget.zil#L974) `pub fn visible_window(self^) -> (i64, i64)`
+- [`L978`](../../lib/std/ui_widget.zil#L978) `pub fn visible_count(self^) -> i64`
+- [`L982`](../../lib/std/ui_widget.zil#L982) `pub fn selected_index(self^) -> i64`
+- [`L986`](../../lib/std/ui_widget.zil#L986) `pub fn scroll_offset(self^) -> i64`
 
-**方法（`impl<@w> WidgetHost<@w>`，[`L1103`](../../lib/std/ui_widget.zil#L1103)）**
+**方法（`impl<@w> WidgetHost<@w>`，[`L1229`](../../lib/std/ui_widget.zil#L1229)）**
 
-- [`L1104`](../../lib/std/ui_widget.zil#L1104) `pub fn new() -> WidgetHost<@w>`
-- [`L1118`](../../lib/std/ui_widget.zil#L1118) `pub fn widget_count(self^) -> i64`
-- [`L1126`](../../lib/std/ui_widget.zil#L1126) `pub fn mount_widget(self~, widget: dyn UiWidget<@w>@w) -> bool`
-- [`L1159`](../../lib/std/ui_widget.zil#L1159) `pub fn set_widget_clip(self~, widget_id: i64, clip: layout.Rect) -> bool`
-- [`L1174`](../../lib/std/ui_widget.zil#L1174) `pub fn clear_widget_clip(self~, widget_id: i64) -> bool`
-- [`L1191`](../../lib/std/ui_widget.zil#L1191) `pub fn set_widget_enabled(self~, widget_id: i64, enabled: bool) -> bool`
-- [`L1230`](../../lib/std/ui_widget.zil#L1230) `pub fn set_widget_z_index(self~, widget_id: i64, z_index: i32) -> bool`
-- [`L1245`](../../lib/std/ui_widget.zil#L1245) `pub fn set_widget_bounds(self~, widget_id: i64, bounds: layout.Rect) -> bool`
-- [`L1258`](../../lib/std/ui_widget.zil#L1258) `pub fn sync_hit_regions(self~)`
-- [`L1263`](../../lib/std/ui_widget.zil#L1263) `pub fn unmount_widget(self~, widget_id: i64) -> bool`
-- [`L1322`](../../lib/std/ui_widget.zil#L1322) `pub fn unmount_all(self~)`
-- [`L1545`](../../lib/std/ui_widget.zil#L1545) `pub fn layout_stack( self~, bounds: layout.Rect, axis: layout.FlexAxis, gap: i64, cross_align: layout.Align, ) -> void!layout.Error`
-- [`L1610`](../../lib/std/ui_widget.zil#L1610) `pub fn layout_flex_items( self~, bounds: layout.Rect, axis: layout.FlexAxis, items: Vec<layout.FlexItem>, gap: i64, main_align: layout.Align, cross_align: layout.Align, ) -> void!layout.Error`
-- [`L1667`](../../lib/std/ui_widget.zil#L1667) `pub fn dispatch_event(self~, event: input.InputEvent) -> bool`
-- [`L1921`](../../lib/std/ui_widget.zil#L1921) `pub fn route_scoped(host: WidgetHost<@w>@w, event: input.InputEvent) -> EventOutcome<@w> with sync`
-- [`L2210`](../../lib/std/ui_widget.zil#L2210) `pub fn dispatch_scoped(host: WidgetHost<@w>@w, event: input.InputEvent) -> bool`
-- [`L2216`](../../lib/std/ui_widget.zil#L2216) `pub fn paint(self~, clip_bounds: layout.Rect)`
-- [`L2272`](../../lib/std/ui_widget.zil#L2272) `pub fn rasterize(self^, surface: raster.Surface~) -> u64!raster.Error`
+- [`L1230`](../../lib/std/ui_widget.zil#L1230) `pub fn new() -> WidgetHost<@w>`
+- [`L1246`](../../lib/std/ui_widget.zil#L1246) `pub fn widget_count(self^) -> i64`
+- [`L1250`](../../lib/std/ui_widget.zil#L1250) `pub fn paint_sort_runs(self^) -> i64`
+- [`L1254`](../../lib/std/ui_widget.zil#L1254) `pub fn mark_dirty(self~, r: layout.Rect)`
+- [`L1261`](../../lib/std/ui_widget.zil#L1261) `pub fn mark_all_dirty(self~, width: i64, height: i64)`
+- [`L1268`](../../lib/std/ui_widget.zil#L1268) `pub fn has_dirty(self^) -> bool`
+- [`L1320`](../../lib/std/ui_widget.zil#L1320) `pub fn mount_widget(self~, widget: dyn UiWidget<@w>@w) -> bool`
+- [`L1355`](../../lib/std/ui_widget.zil#L1355) `pub fn set_widget_clip(self~, widget_id: i64, clip: layout.Rect) -> bool`
+- [`L1373`](../../lib/std/ui_widget.zil#L1373) `pub fn clear_widget_clip(self~, widget_id: i64) -> bool`
+- [`L1393`](../../lib/std/ui_widget.zil#L1393) `pub fn set_widget_enabled(self~, widget_id: i64, enabled: bool) -> bool`
+- [`L1435`](../../lib/std/ui_widget.zil#L1435) `pub fn set_widget_z_index(self~, widget_id: i64, z_index: i32) -> bool`
+- [`L1452`](../../lib/std/ui_widget.zil#L1452) `pub fn set_widget_bounds(self~, widget_id: i64, bounds: layout.Rect) -> bool`
+- [`L1471`](../../lib/std/ui_widget.zil#L1471) `pub fn sync_hit_regions(self~)`
+- [`L1476`](../../lib/std/ui_widget.zil#L1476) `pub fn unmount_widget(self~, widget_id: i64) -> bool`
+- [`L1542`](../../lib/std/ui_widget.zil#L1542) `pub fn unmount_all(self~)`
+- [`L1774`](../../lib/std/ui_widget.zil#L1774) `pub fn layout_stack( self~, bounds: layout.Rect, axis: layout.FlexAxis, gap: i64, cross_align: layout.Align, ) -> void!layout.Error`
+- [`L1842`](../../lib/std/ui_widget.zil#L1842) `pub fn layout_flex_items( self~, bounds: layout.Rect, axis: layout.FlexAxis, items: Vec<layout.FlexItem>, gap: i64, main_align: layout.Align, cross_align: layout.Align, ) -> void!layout.Error`
+- [`L1902`](../../lib/std/ui_widget.zil#L1902) `pub fn dispatch_event(self~, event: input.InputEvent) -> bool`
+- [`L2172`](../../lib/std/ui_widget.zil#L2172) `pub fn route_scoped(host: WidgetHost<@w>@w, event: input.InputEvent) -> EventOutcome<@w> with sync`
+- [`L2477`](../../lib/std/ui_widget.zil#L2477) `pub fn dispatch_scoped(host: WidgetHost<@w>@w, event: input.InputEvent) -> bool`
+- [`L2483`](../../lib/std/ui_widget.zil#L2483) `pub fn paint(self~, clip_bounds: layout.Rect)`
+- [`L2515`](../../lib/std/ui_widget.zil#L2515) `pub fn paint_dirty<@s>(self~, surface: raster.Surface~s, bg_color: raster.Color) -> i64`
+- [`L2560`](../../lib/std/ui_widget.zil#L2560) `pub fn rasterize<@s>(self^, surface: raster.Surface~s) -> u64!raster.Error`
 
 **公开函数**
 
-- [`L116`](../../lib/std/ui_widget.zil#L116) `pub fn measure_widget<@w>(widget: #UiWidget<@w>^, available: Size) -> Size with sync`
+- [`L119`](../../lib/std/ui_widget.zil#L119) `pub fn measure_widget<@w>(widget: #UiWidget<@w>^, available: Size) -> Size with sync`
 
 **Trait 实现**
 
-- [`L190`](../../lib/std/ui_widget.zil#L190) `impl<@w> UiWidget<@w> for ButtonWidget<@w>`
-- [`L371`](../../lib/std/ui_widget.zil#L371) `impl<@w> UiWidget<@w> for CheckboxWidget<@w>`
-- [`L581`](../../lib/std/ui_widget.zil#L581) `impl<@w> UiWidget<@w> for TextInputWidget<@w>`
-- [`L901`](../../lib/std/ui_widget.zil#L901) `impl<@w> UiWidget<@w> for ListViewWidget<@w>`
+- [`L193`](../../lib/std/ui_widget.zil#L193) `impl<@w> UiWidget<@w> for ButtonWidget<@w>`
+- [`L374`](../../lib/std/ui_widget.zil#L374) `impl<@w> UiWidget<@w> for CheckboxWidget<@w>`
+- [`L688`](../../lib/std/ui_widget.zil#L688) `impl<@w> UiWidget<@w> for TextInputWidget<@w>`
+- [`L1025`](../../lib/std/ui_widget.zil#L1025) `impl<@w> UiWidget<@w> for ListViewWidget<@w>`
 
 ## 其他核心模块
 

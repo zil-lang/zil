@@ -22,6 +22,7 @@ import std.time
 import std.ui_input as input
 import std.ui_layout as layout
 import std.ui_raster as raster
+import std.ui_scene as scene
 import std.ui_widget as widget
 
 pub fn dataset_size() -> i64 { return 10000 }
@@ -36,15 +37,15 @@ pub fn id_list_view() -> i64 { return 4 }
 pub fn id_status_badge() -> i64 { return 5 }
 
 pub fn backdrop_color() -> raster.Color {
-    return raster.Color.rgb(232u8, 236u8, 242u8)
+    return scene.Theme.dark().bg
 }
 
 pub fn badge_idle_color() -> raster.Color {
-    return raster.Color.rgb(46u8, 160u8, 96u8)
+    return scene.Theme.dark().accent
 }
 
 pub fn badge_busy_color() -> raster.Color {
-    return raster.Color.rgb(240u8, 180u8, 48u8)
+    return scene.Theme.dark().danger
 }
 
 pub fn make_string(bytes: [u8]^) -> string.String {
@@ -529,9 +530,10 @@ impl<@w> widget.UiWidget<@w> for StatusBadgeWidget<@w> {
     }
 
     fn paint(self^, list: raster.PaintList~, _focused: bool) with sync {
-        let bg = if self.searching { badge_busy_color() } else { badge_idle_color() }
-        let border = raster.Color.rgb(24u8, 40u8, 32u8)
-        let fg = raster.Color.rgb(255u8, 255u8, 255u8)
+        let theme = scene.Theme.dark()
+        let bg = if self.searching { theme.danger } else { theme.accent }
+        let border = theme.border
+        let fg = theme.text
         list.fill_rect(self.bounds, bg, false)
         list.stroke_rect(self.bounds, border, 1, false)
         let inner_w = if self.bounds.width > 12 { self.bounds.width - 12 } else { 0 }
@@ -809,6 +811,7 @@ pub struct IntegratedApp<@w> {
     pub status_badge: StatusBadgeWidget<@w>@w;
     pub actions: ActionBridge@w;
     pub metrics: SearchMetrics@w;
+    pub theme: scene.Theme;
     pub width: i64;
     pub height: i64;
     pub geom: FrameGeometry;
@@ -823,6 +826,10 @@ pub struct IntegratedApp<@w> {
     pub stale_applied: i64;
     pub interleaved_inputs_during_search: i64;
     pub frames_rasterized: i64;
+    pub full_frames: i64;
+    pub dirty_frames: i64;
+    pub last_dirty_cmds: i64;
+    pub needs_full_repaint: bool;
     pub last_checksum: u64;
     pub zorder_clip_ok: bool;
     pub latency: LatencyHistogram;
@@ -855,6 +862,7 @@ impl<@w> IntegratedApp<@w> {
             status_badge: status_badge,
             actions: actions,
             metrics: metrics,
+            theme: scene.Theme.dark(),
             width: geom.viewport.width,
             height: geom.viewport.height,
             geom: geom,
@@ -869,6 +877,10 @@ impl<@w> IntegratedApp<@w> {
             stale_applied: 0,
             interleaved_inputs_during_search: 0,
             frames_rasterized: 0,
+            full_frames: 0,
+            dirty_frames: 0,
+            last_dirty_cmds: 0,
+            needs_full_repaint: true,
             last_checksum: 0u64,
             zorder_clip_ok: false,
             latency: LatencyHistogram.new(),
@@ -1073,11 +1085,21 @@ pub fn bound_list_differs_from_unbound<@w>(app: IntegratedApp<@w>@w) -> bool {
     return diff_pixels > 0
 }
 
+fn sync_status_badge<@w>(app: IntegratedApp<@w>@w) {
+    let next_label = format_badge_label(app.searching, app.matches.len())
+    let changed = app.status_badge.searching != app.searching || !bytes_eq(string.as_bytes(app.status_badge.label^), string.as_bytes(next_label^))
+    if changed {
+        app.status_badge.searching = app.searching
+        app.status_badge.label = next_label
+        app.host.mark_dirty(app.geom.badge_clip)
+    }
+}
+
 pub fn paint_and_rasterize<@w>(app: IntegratedApp<@w>@w) -> u64 {
     app.status_badge.searching = app.searching
     app.status_badge.label = format_badge_label(app.searching, app.matches.len())
     app.host.paint(app.geom.viewport)
-    let _ = app.surface.clear(backdrop_color())
+    let _ = app.surface.clear(app.theme.bg)
     let w = app.surface.width
     let h = app.surface.height
     let stride = app.surface.stride
@@ -1091,10 +1113,109 @@ pub fn paint_and_rasterize<@w>(app: IntegratedApp<@w>@w) -> u64 {
         .ok(sum) => sum,
         .err(_) => 0u64,
     }
+    app.needs_full_repaint = false
     app.frames_rasterized += 1
+    app.full_frames += 1
     app.last_checksum = checksum
     app.zorder_clip_ok = verify_zorder_and_clip_pixels(app)
     return checksum
+}
+
+pub fn paint_incremental<@w>(app: IntegratedApp<@w>@w) -> u64 {
+    if app.needs_full_repaint {
+        return paint_and_rasterize(app)
+    }
+    sync_status_badge(app)
+    let executed = app.host.paint_dirty(app.surface~, app.theme.bg)
+    app.last_dirty_cmds = executed
+    app.frames_rasterized += 1
+    app.dirty_frames += 1
+    app.zorder_clip_ok = verify_zorder_and_clip_pixels(app)
+    return app.last_checksum
+}
+
+pub fn verify_dirty_matches_full_surface<@w>(app: IntegratedApp<@w>@w) -> bool {
+    let dirty_sum = app.surface.checksum()
+    var ref_surf = make_surface(app.width, app.height)
+    let _ = ref_surf.clear(app.theme.bg)
+    app.host.paint(app.geom.viewport)
+    let full_sum = raster.rasterize_paint_list(ref_surf~, app.host.paint_list^) match {
+        .ok(sum) => sum,
+        .err(_) => 0u64,
+    }
+    app.last_checksum = dirty_sum
+    return dirty_sum != 0u64 && dirty_sum == full_sum
+}
+
+pub struct FullVsDirtyBench {
+    pub full_p50_us: i64;
+    pub full_p95_us: i64;
+    pub dirty_p50_us: i64;
+    pub dirty_p95_us: i64;
+    pub pixel_match_ok: bool;
+}
+
+// Apples-to-apples 600x360 localized widget update benchmark:
+// toggles hover state on `clear_button` (86x36) across 20 samples on the exact
+// 600x360 surface, comparing full-frame rasterization vs `WidgetHost.paint_dirty`
+// and verifying pixel-for-pixel equality against a full repaint.
+pub fn measure_full_vs_dirty_600x360<@w>(app: IntegratedApp<@w>@w) -> FullVsDirtyBench {
+    let _ = paint_and_rasterize(app)
+    let (bx, by) = app.clear_button_center()
+    var full_hist = LatencyHistogram.new()
+    var dirty_hist = LatencyHistogram.new()
+    var i: i64 = 0
+    while i < 20 {
+        let ev = if (i % 2) == 0 {
+            input.InputEvent.PointerMove(bx, by)
+        } else {
+            input.InputEvent.PointerMove(2, 2)
+        }
+        let tf0 = time.monotonic_ns()
+        let _ = widget.WidgetHost::<@w>.route_scoped(app.host, ev)
+        app.host.paint(app.geom.viewport)
+        let _ = app.surface.clear(app.theme.bg)
+        let w = app.surface.width
+        let h = app.surface.height
+        let stride = app.surface.stride
+        let _ = raster.rasterize_paint_list_into(
+            app.surface.pixels.as_mut_slice(),
+            w,
+            h,
+            stride,
+            app.host.paint_list^,
+        )
+        let tf1 = time.monotonic_ns()
+        let full_ns = if tf1 >= tf0 { tf1 - tf0 } else { 0u64 }
+        full_hist.record_frame(full_ns, false, app.surface.width, app.surface.height)
+        i += 1
+    }
+
+    let _ = paint_and_rasterize(app)
+    i = 0
+    while i < 20 {
+        let ev = if (i % 2) == 0 {
+            input.InputEvent.PointerMove(bx, by)
+        } else {
+            input.InputEvent.PointerMove(2, 2)
+        }
+        let td0 = time.monotonic_ns()
+        let _ = widget.WidgetHost::<@w>.route_scoped(app.host, ev)
+        let _ = app.host.paint_dirty(app.surface~, app.theme.bg)
+        let td1 = time.monotonic_ns()
+        let dirty_ns = if td1 >= td0 { td1 - td0 } else { 0u64 }
+        dirty_hist.record_frame(dirty_ns, false, app.surface.width, app.surface.height)
+        i += 1
+    }
+
+    let pixel_ok = verify_dirty_matches_full_surface(app)
+    return FullVsDirtyBench {
+        full_p50_us: full_hist.p50_us(),
+        full_p95_us: full_hist.p95_us(),
+        dirty_p50_us: dirty_hist.p50_us(),
+        dirty_p95_us: dirty_hist.p95_us(),
+        pixel_match_ok: pixel_ok,
+    }
 }
 
 pub fn dispatch_and_paint<@w>(
@@ -1110,19 +1231,21 @@ pub fn dispatch_and_paint<@w>(
     var start_search = false
     if app.actions.clear_requested {
         app.actions.clear_requested = false
-        string.clear(app.search_input.text~)
-        app.search_input.cursor = 0
-        app.search_input.edits += 1
+        app.search_input.clear_text()
         app.io_filter.checked = false
         app.last_edits = app.search_input.edits
+        app.host.mark_dirty(app.geom.search_box)
+        app.host.mark_dirty(app.geom.io_filter)
         start_search = true
     }
     if app.actions.filter_toggled {
         app.actions.filter_toggled = false
+        app.host.mark_dirty(app.geom.io_filter)
         start_search = true
     }
     if app.search_input.edits != app.last_edits {
         app.last_edits = app.search_input.edits
+        app.host.mark_dirty(app.geom.search_box)
         start_search = true
     }
 
@@ -1138,12 +1261,13 @@ pub fn dispatch_and_paint<@w>(
         app.list_view.bind_rows(Vec.new(), Vec.new())
         app.list_view.scroll_y = 0
         app.list_view.selected = -1
-        let _ = app.host.set_widget_bounds(id_list_view(), app.geom.list_view)
+        app.host.mark_dirty(app.geom.list_view)
+        app.host.mark_dirty(app.geom.badge_clip)
     }
 
     app.selected_item_id = app.list_view.selected_item_id()
 
-    let checksum = paint_and_rasterize(app)
+    let checksum = paint_incremental(app)
     let t1 = time.monotonic_ns()
     let elapsed_ns = if t1 >= t0 { t1 - t0 } else { 0u64 }
     app.latency.record_frame(elapsed_ns, was_searching, app.surface.width, app.surface.height)
@@ -1212,8 +1336,9 @@ pub fn apply_search_chunk<@w>(
         app.searching = false
     }
     app.selected_item_id = app.list_view.selected_item_id()
-    let _ = app.host.set_widget_bounds(id_list_view(), app.geom.list_view)
-    let _ = paint_and_rasterize(app)
+    app.host.mark_dirty(app.geom.list_view)
+    app.host.mark_dirty(app.geom.badge_clip)
+    let _ = paint_incremental(app)
     return true
 }
 
@@ -1229,6 +1354,7 @@ pub fn resize_and_paint<@w>(
         app.height = next_geom.viewport.height
         app.surface = make_surface(app.width, app.height)
     }
+    app.needs_full_repaint = true
     apply_layout(app)
     return paint_and_rasterize(app)
 }

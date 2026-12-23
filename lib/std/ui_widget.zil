@@ -5,9 +5,12 @@
 
 import std.int
 import std.string
+import std.ui_font as font
 import std.ui_input as input
 import std.ui_layout as layout
 import std.ui_raster as raster
+import std.ui_scene as scene
+import std.utf8
 
 pub struct Size {
     pub width: i64;
@@ -503,9 +506,32 @@ impl<@w> UiWidget<@w> for CheckboxWidget<@w> {
 // TextInputWidget<@w>
 // ---------------------------------------------------------------------------
 
+fn count_valid_utf8_bytes(src: [u8]^) -> i64 with sync {
+    let n = src.len()
+    if n <= 0 {
+        return 0
+    }
+    if utf8.is_valid(src) {
+        return n
+    }
+    var i: i64 = 0
+    var valid_len: i64 = 0
+    while i < n {
+        let sc = utf8.decode(src, i)
+        if sc.status == 1 && sc.next > i && sc.next <= n {
+            valid_len += sc.next - i
+            i = sc.next
+        } else {
+            i += 1
+        }
+    }
+    return valid_len
+}
+
 pub struct TextInputWidget<@w> {
     pub id: i64;
     pub text: string.String;
+    pub buffer: scene.Utf8TextBuffer;
     pub cursor: i64;
     pub byte_limit: i64;
     pub bounds: layout.Rect;
@@ -518,10 +544,12 @@ impl<@w> TextInputWidget<@w> {
     pub fn new(id: i64, initial: [u8]^, byte_limit: i64) -> TextInputWidget<@w> {
         let limit = if byte_limit > 0 { byte_limit } else { 256 }
         let s = make_string_or_empty(initial, limit)
-        let cur = string.scalar_len(s^)
+        let buf = scene.Utf8TextBuffer.from_bytes(string.as_bytes(s^))
+        let cur = buf.len_chars()
         return TextInputWidget {
             id: id,
             text: s,
+            buffer: buf,
             cursor: cur,
             byte_limit: limit,
             bounds: layout.Rect.empty(),
@@ -531,8 +559,24 @@ impl<@w> TextInputWidget<@w> {
         }
     }
 
+    fn calc_cursor_scalar(self^) -> i64 with sync {
+        let cb = self.buffer.cursor_byte()
+        let bytes = self.buffer.as_bytes()
+        if cb <= 0 {
+            return 0
+        }
+        return font.count_codepoints(bytes[0..cb]^)
+    }
+
+    fn sync_view(self~) with sync {
+        let next_txt = make_string_or_empty(self.buffer.as_bytes(), self.byte_limit)
+        let next_cur = self.calc_cursor_scalar()
+        self.text = next_txt
+        self.cursor = next_cur
+    }
+
     pub fn text_bytes(self^) -> [u8]^ {
-        return string.as_bytes(self.text^)
+        return self.buffer.as_bytes()
     }
 
     pub fn cursor_pos(self^) -> i64 {
@@ -540,41 +584,104 @@ impl<@w> TextInputWidget<@w> {
     }
 
     pub fn text_len(self^) -> i64 {
-        return string.scalar_len(self.text^)
+        return self.buffer.len_chars()
     }
 
-    fn insert_ascii(self~, ch: u8) -> bool {
+    pub fn len_chars(self^) -> i64 {
+        return self.buffer.len_chars()
+    }
+
+    pub fn cursor_byte(self^) -> i64 {
+        return self.buffer.cursor_byte()
+    }
+
+    pub fn has_selection(self^) -> bool {
+        return self.buffer.has_selection()
+    }
+
+    pub fn insert_text(self~, s: [u8]^) -> bool with sync {
+        let ins_bytes = count_valid_utf8_bytes(s)
+        let cb = self.buffer.cursor_byte()
+        let ab = self.buffer.anchor_byte()
+        let sel_bytes = if cb >= ab { cb - ab } else { ab - cb }
+        if ins_bytes == 0 && sel_bytes == 0 {
+            return false
+        }
+        if self.buffer.len_bytes() - sel_bytes + ins_bytes > self.byte_limit {
+            return false
+        }
+        self.buffer.insert_bytes(s)
+        self.sync_view()
+        self.edits += 1
+        return true
+    }
+
+    pub fn backspace(self~) -> bool with sync {
+        if !self.buffer.backspace() {
+            return false
+        }
+        self.sync_view()
+        self.edits += 1
+        return true
+    }
+
+    pub fn delete_forward(self~) -> bool with sync {
+        if !self.buffer.delete_forward() {
+            return false
+        }
+        self.sync_view()
+        self.edits += 1
+        return true
+    }
+
+    pub fn move_left(self~, extend_selection: bool) -> bool with sync {
+        let old_c = self.buffer.cursor_byte()
+        let old_a = self.buffer.anchor_byte()
+        self.buffer.move_left(extend_selection)
+        let next_cur = self.calc_cursor_scalar()
+        self.cursor = next_cur
+        return self.buffer.cursor_byte() != old_c || self.buffer.anchor_byte() != old_a
+    }
+
+    pub fn move_right(self~, extend_selection: bool) -> bool with sync {
+        let old_c = self.buffer.cursor_byte()
+        let old_a = self.buffer.anchor_byte()
+        self.buffer.move_right(extend_selection)
+        let next_cur = self.calc_cursor_scalar()
+        self.cursor = next_cur
+        return self.buffer.cursor_byte() != old_c || self.buffer.anchor_byte() != old_a
+    }
+
+    pub fn move_home(self~, extend_selection: bool) with sync {
+        self.buffer.move_home(extend_selection)
+        let next_cur = self.calc_cursor_scalar()
+        self.cursor = next_cur
+    }
+
+    pub fn move_end(self~, extend_selection: bool) with sync {
+        self.buffer.move_end(extend_selection)
+        let next_cur = self.calc_cursor_scalar()
+        self.cursor = next_cur
+    }
+
+    pub fn select_all(self~) with sync {
+        self.buffer.select_all()
+        let next_cur = self.calc_cursor_scalar()
+        self.cursor = next_cur
+    }
+
+    pub fn clear_text(self~) with sync {
+        self.buffer.clear()
+        self.sync_view()
+        self.edits += 1
+    }
+
+    fn insert_ascii(self~, ch: u8) -> bool with sync {
         if ch < 32u8 || ch > 126u8 {
             return false
         }
         let buf = [ch]
-        string.replace(self.text~, self.cursor, self.cursor, buf[0..1]^, self.byte_limit) match {
-            .ok(_) => {
-                self.cursor += 1
-                self.edits += 1
-                return true
-            }
-            .err(_) => {
-                return false
-            }
-        }
-    }
-
-    fn delete_before_cursor(self~) -> bool {
-        if self.cursor <= 0 {
-            return false
-        }
-        let empty = [0u8]
-        string.replace(self.text~, self.cursor - 1, self.cursor, empty[0..0]^, self.byte_limit) match {
-            .ok(_) => {
-                self.cursor -= 1
-                self.edits += 1
-                return true
-            }
-            .err(_) => {
-                return false
-            }
-        }
+        return self.insert_text(buf[0..1]^)
     }
 }
 
@@ -637,7 +744,26 @@ impl<@w> UiWidget<@w> for TextInputWidget<@w> {
         list.stroke_rect(self.bounds, border, if is_foc { 2 } else { 1 }, false)
         let inner = inset_or_self(self.bounds, layout.Insets.symmetric(6, 5))
         list.push_clip(inner)
-        list.draw_text_bytes(inner, string.as_bytes(self.text^), raster.Color.rgb(20u8, 24u8, 32u8))
+        if self.buffer.has_selection() && inner.height > 2 {
+            let bytes = self.buffer.as_bytes()
+            let cb = self.buffer.cursor_byte()
+            let ab = self.buffer.anchor_byte()
+            let lo_b = if cb <= ab { cb } else { ab }
+            let hi_b = if cb <= ab { ab } else { cb }
+            let lo_c = font.count_codepoints(bytes[0..lo_b]^)
+            let hi_c = font.count_codepoints(bytes[0..hi_b]^)
+            let sel_w = (hi_c - lo_c) * 6
+            if sel_w > 0 {
+                let sel_rect = layout.Rect {
+                    x: inner.x + lo_c * 6,
+                    y: inner.y + 1,
+                    width: sel_w,
+                    height: inner.height - 2,
+                }
+                list.fill_rect(sel_rect, raster.Color.rgb(186u8, 214u8, 250u8), false)
+            }
+        }
+        list.draw_text_bytes(inner, self.buffer.as_bytes(), raster.Color.rgb(20u8, 24u8, 32u8))
         if is_foc && inner.height > 2 {
             let caret_x = inner.x + self.cursor * 6
             let caret = layout.Rect { x: caret_x, y: inner.y + 1, width: 1, height: inner.height - 2 }
@@ -653,12 +779,12 @@ impl<@w> UiWidget<@w> for TextInputWidget<@w> {
         event match {
             input.InputEvent.PointerDown(x, y, button) => {
                 if button == 0 && self.bounds.contains(x, y) {
-                    self.cursor = string.scalar_len(self.text^)
+                    self.move_end(false)
                     return EventOutcome.handled_only(true, true)
                 }
                 return EventOutcome.ignored()
             }
-            input.InputEvent.KeyDown(key, _) => {
+            input.InputEvent.KeyDown(key, mods) => {
                 if !focused {
                     return EventOutcome.ignored()
                 }
@@ -676,21 +802,19 @@ impl<@w> UiWidget<@w> for TextInputWidget<@w> {
                         return EventOutcome.ignored()
                     }
                     input.KeyCode.Backspace() => {
-                        if self.delete_before_cursor() {
+                        if self.backspace() {
                             return EventOutcome.handled_only(true, false)
                         }
                         return EventOutcome.ignored()
                     }
                     input.KeyCode.ArrowLeft() => {
-                        if self.cursor > 0 {
-                            self.cursor -= 1
+                        if self.move_left(mods.shift) {
                             return EventOutcome.handled_only(true, false)
                         }
                         return EventOutcome.ignored()
                     }
                     input.KeyCode.ArrowRight() => {
-                        if self.cursor < string.scalar_len(self.text^) {
-                            self.cursor += 1
+                        if self.move_right(mods.shift) {
                             return EventOutcome.handled_only(true, false)
                         }
                         return EventOutcome.ignored()
@@ -1098,6 +1222,8 @@ pub struct WidgetHost<@w> {
     pub hovered_id: i64;
     pub captured_id: i64;
     pub needs_repaint: bool;
+    pub z_cache: scene.ZOrderCache;
+    pub dirty: scene.DirtyTracker;
 }
 
 impl<@w> WidgetHost<@w> {
@@ -1112,11 +1238,79 @@ impl<@w> WidgetHost<@w> {
             hovered_id: -1,
             captured_id: -1,
             needs_repaint: true,
+            z_cache: scene.ZOrderCache.new(),
+            dirty: scene.DirtyTracker.new(),
         }
     }
 
     pub fn widget_count(self^) -> i64 {
         return self.widgets.len()
+    }
+
+    pub fn paint_sort_runs(self^) -> i64 {
+        return self.z_cache.sort_runs()
+    }
+
+    pub fn mark_dirty(self~, r: layout.Rect) {
+        self.dirty.mark_dirty(r)
+        if self.dirty.is_dirty() {
+            self.needs_repaint = true
+        }
+    }
+
+    pub fn mark_all_dirty(self~, width: i64, height: i64) {
+        self.dirty.mark_full(width, height)
+        if self.dirty.is_dirty() {
+            self.needs_repaint = true
+        }
+    }
+
+    pub fn has_dirty(self^) -> bool {
+        return self.dirty.is_dirty()
+    }
+
+    fn mark_widget_dirty(self~, idx: i64) with sync {
+        if idx < 0 || idx >= self.widgets.len() {
+            return
+        }
+        let eff = self.effective_widget_clip(idx)
+        if !eff.is_empty() {
+            self.dirty.mark_dirty(eff)
+        } else {
+            let b = self.widgets.at(idx).*.bounds()
+            self.dirty.mark_dirty(b)
+        }
+    }
+
+    fn mark_widget_id_dirty(self~, widget_id: i64) with sync {
+        if widget_id < 0 {
+            return
+        }
+        let idx = self.find_widget_index(widget_id)
+        if idx >= 0 {
+            self.mark_widget_dirty(idx)
+        }
+    }
+
+    fn mark_focus_transition_dirty(self~, prev_focus: Option<i64>) with sync {
+        let next_focus = self.focus.focused_id()
+        let prev_id = prev_focus match {
+            Option.Some(id) => id,
+            Option.None() => -1,
+        }
+        let next_id = next_focus match {
+            Option.Some(id) => id,
+            Option.None() => -1,
+        }
+        if prev_id != next_id {
+            if prev_id >= 0 {
+                self.mark_widget_id_dirty(prev_id)
+            }
+            if next_id >= 0 {
+                self.mark_widget_id_dirty(next_id)
+            }
+            self.needs_repaint = true
+        }
     }
 
     // Mounts a scope-allocated widget into the host.
@@ -1148,10 +1342,12 @@ impl<@w> WidgetHost<@w> {
             enabled: true,
         })
         self.hit_regions.push(input.HitRegion.new(wid, b, b, z))
+        let _ = self.z_cache.register(wid, i64(z))
         let new_idx = self.widgets.len() - 1
         if widget.is_focusable() && self.is_widget_enabled(new_idx) {
             let _ = self.focus.register(wid)
         }
+        self.dirty.mark_dirty(b)
         self.needs_repaint = true
         return true
     }
@@ -1162,11 +1358,14 @@ impl<@w> WidgetHost<@w> {
         if idx < 0 {
             return false
         }
+        let old_eff = self.effective_widget_clip(idx)
         var m = self.widget_meta.at(idx).*
         m.clip = clip
         m.has_custom_clip = true
         self.widget_meta.at_mut(idx).* = m
         self.rebuild_hit_regions()
+        self.dirty.mark_dirty(old_eff)
+        self.mark_widget_dirty(idx)
         self.needs_repaint = true
         return true
     }
@@ -1177,6 +1376,7 @@ impl<@w> WidgetHost<@w> {
         if idx < 0 {
             return false
         }
+        let old_eff = self.effective_widget_clip(idx)
         let b = self.widgets.at(idx).*.bounds()
         var m = self.widget_meta.at(idx).*
         m.has_custom_clip = false
@@ -1184,6 +1384,8 @@ impl<@w> WidgetHost<@w> {
         m.clip = b
         self.widget_meta.at_mut(idx).* = m
         self.rebuild_hit_regions()
+        self.dirty.mark_dirty(old_eff)
+        self.dirty.mark_dirty(b)
         self.needs_repaint = true
         return true
     }
@@ -1217,12 +1419,15 @@ impl<@w> WidgetHost<@w> {
             }
         }
         self.rebuild_hit_regions()
+        let prev_focus = self.focus.focused_id()
         if !enabled {
             let _ = self.focus.unregister(widget_id)
             self.sync_focus_flags()
         } else if !was_enabled {
             self.rebuild_focus_order()
         }
+        self.mark_focus_transition_dirty(prev_focus)
+        self.mark_widget_dirty(idx)
         self.needs_repaint = true
         return true
     }
@@ -1237,7 +1442,9 @@ impl<@w> WidgetHost<@w> {
         m.z_order = z_index
         m.has_custom_z = true
         self.widget_meta.at_mut(idx).* = m
+        let _ = self.z_cache.set_z_order(widget_id, i64(z_index))
         self.rebuild_hit_regions()
+        self.mark_widget_dirty(idx)
         self.needs_repaint = true
         return true
     }
@@ -1249,8 +1456,14 @@ impl<@w> WidgetHost<@w> {
             return false
         }
         let w = self.widgets.at(idx).*
+        let old_bounds = w.bounds()
+        let old_eff = self.effective_widget_clip(idx)
         w.layout(bounds)
         self.rebuild_hit_regions()
+        self.dirty.mark_dirty(old_bounds)
+        self.dirty.mark_dirty(old_eff)
+        self.dirty.mark_dirty(bounds)
+        self.mark_widget_dirty(idx)
         self.needs_repaint = true
         return true
     }
@@ -1267,10 +1480,14 @@ impl<@w> WidgetHost<@w> {
             return false
         }
         let target = self.widgets.at(idx).*
+        let old_bounds = target.bounds()
+        let old_eff = self.effective_widget_clip(idx)
         if target.unmount() {
             self.lifecycle.record_unmount()
         }
+        let prev_focus = self.focus.focused_id()
         let _ = self.focus.unregister(widget_id)
+        let _ = self.z_cache.unregister(widget_id)
         if self.hovered_id == widget_id {
             self.hovered_id = -1
         }
@@ -1315,6 +1532,9 @@ impl<@w> WidgetHost<@w> {
         self.widget_meta = next_meta
         self.rebuild_hit_regions()
         self.sync_focus_flags()
+        self.mark_focus_transition_dirty(prev_focus)
+        self.dirty.mark_dirty(old_bounds)
+        self.dirty.mark_dirty(old_eff)
         self.needs_repaint = true
         return true
     }
@@ -1334,6 +1554,8 @@ impl<@w> WidgetHost<@w> {
         self.focus.clear()
         self.hit_regions.truncate(0)
         self.paint_list.clear()
+        self.z_cache.clear()
+        self.dirty.clear()
         self.hovered_id = -1
         self.captured_id = -1
         self.needs_repaint = false
@@ -1352,6 +1574,7 @@ impl<@w> WidgetHost<@w> {
             if reg.widget_id == wid {
                 var m = self.widget_meta.at(i).*
                 var changed = false
+                let old_eff = self.effective_widget_clip(i)
                 if reg.enabled != m.enabled {
                     m.enabled = reg.enabled
                     changed = true
@@ -1360,6 +1583,7 @@ impl<@w> WidgetHost<@w> {
                 if reg.z_order != m.z_order {
                     m.z_order = reg.z_order
                     m.has_custom_z = true
+                    let _ = self.z_cache.set_z_order(wid, i64(reg.z_order))
                     changed = true
                 }
                 if !rect_eq(reg.clip, m.clip) {
@@ -1369,6 +1593,9 @@ impl<@w> WidgetHost<@w> {
                 }
                 if changed {
                     self.widget_meta.at_mut(i).* = m
+                    self.dirty.mark_dirty(old_eff)
+                    self.mark_widget_dirty(i)
+                    self.needs_repaint = true
                 }
             }
             i += 1
@@ -1387,6 +1614,7 @@ impl<@w> WidgetHost<@w> {
         var i: i64 = 0
         while i < count {
             let w = self.widgets.at(i).*
+            let wid = w.widget_id()
             let b = w.bounds()
             var m = self.widget_meta.at(i).*
             var clip = b
@@ -1402,8 +1630,9 @@ impl<@w> WidgetHost<@w> {
                 m.z_order = z
             }
             self.widget_meta.at_mut(i).* = m
+            let _ = self.z_cache.set_z_order(wid, i64(z))
             next.push(input.HitRegion {
-                widget_id: w.widget_id(),
+                widget_id: wid,
                 bounds: b,
                 clip: clip,
                 z_order: z,
@@ -1589,6 +1818,8 @@ impl<@w> WidgetHost<@w> {
         i = 0
         while i < count {
             let w = self.widgets.at(i).*
+            let old_b = w.bounds()
+            self.dirty.mark_dirty(old_b)
             let r = rects.at(i).*
             w.layout(r)
             var m = self.widget_meta.at(i).*
@@ -1603,6 +1834,7 @@ impl<@w> WidgetHost<@w> {
             i += 1
         }
         self.rebuild_hit_regions()
+        self.dirty.mark_dirty(bounds)
         self.needs_repaint = true
         return ()
     }
@@ -1646,6 +1878,8 @@ impl<@w> WidgetHost<@w> {
         i = 0
         while i < count {
             let w = self.widgets.at(i).*
+            let old_b = w.bounds()
+            self.dirty.mark_dirty(old_b)
             let r = rects.at(i).*
             w.layout(r)
             var m = self.widget_meta.at(i).*
@@ -1660,6 +1894,7 @@ impl<@w> WidgetHost<@w> {
             i += 1
         }
         self.rebuild_hit_regions()
+        self.dirty.mark_dirty(bounds)
         self.needs_repaint = true
         return ()
     }
@@ -1671,8 +1906,10 @@ impl<@w> WidgetHost<@w> {
         event match {
             input.InputEvent.KeyDown(key, mods) => {
                 self.sync_meta_from_hit_regions()
+                let prev_focus = self.focus.focused_id()
                 if self.focus.handle_key(key, mods) {
                     self.sync_focus_flags()
+                    self.mark_focus_transition_dirty(prev_focus)
                     self.needs_repaint = true
                     handled = true
                 } else {
@@ -1686,6 +1923,7 @@ impl<@w> WidgetHost<@w> {
                                     handled = true
                                 }
                                 if out.needs_repaint {
+                                    self.mark_widget_dirty(idx)
                                     self.needs_repaint = true
                                 }
                                 pending_cb = out.deferred_callback
@@ -1696,6 +1934,7 @@ impl<@w> WidgetHost<@w> {
                 }
             }
             input.InputEvent.PointerDown(x, y, button) => {
+                let prev_focus = self.focus.focused_id()
                 let hit_opt = input.hit_test(self.hit_regions.as_slice(), x, y)
                 let hit_id = hit_opt match {
                     Option.Some(id) => id,
@@ -1711,6 +1950,7 @@ impl<@w> WidgetHost<@w> {
                             prev_foc,
                         )
                         if cancel_out.needs_repaint {
+                            self.mark_widget_dirty(prev_cap_idx)
                             self.needs_repaint = true
                         }
                     }
@@ -1726,6 +1966,7 @@ impl<@w> WidgetHost<@w> {
                                 old_foc,
                             )
                             if leave_out.needs_repaint {
+                                self.mark_widget_dirty(old_idx)
                                 self.needs_repaint = true
                             }
                         }
@@ -1752,6 +1993,7 @@ impl<@w> WidgetHost<@w> {
                                 handled = true
                             }
                             if out.needs_repaint {
+                                self.mark_widget_dirty(idx)
                                 self.needs_repaint = true
                             }
                             pending_cb = out.deferred_callback
@@ -1767,6 +2009,7 @@ impl<@w> WidgetHost<@w> {
                         }
                     }
                 }
+                self.mark_focus_transition_dirty(prev_focus)
             }
             input.InputEvent.PointerMove(x, y) => {
                 let hit_id = input.hit_test(self.hit_regions.as_slice(), x, y) match {
@@ -1787,6 +2030,7 @@ impl<@w> WidgetHost<@w> {
                                 handled = true
                             }
                             if leave_out.needs_repaint {
+                                self.mark_widget_dirty(old_idx)
                                 self.needs_repaint = true
                             }
                         }
@@ -1803,6 +2047,7 @@ impl<@w> WidgetHost<@w> {
                             handled = true
                         }
                         if out.needs_repaint {
+                            self.mark_widget_dirty(hit_idx)
                             self.needs_repaint = true
                         }
                     } else {
@@ -1811,6 +2056,7 @@ impl<@w> WidgetHost<@w> {
                 }
             }
             input.InputEvent.PointerUp(x, y, button) => {
+                let prev_focus = self.focus.focused_id()
                 let cap_id = self.captured_id
                 self.captured_id = -1
                 if cap_id >= 0 {
@@ -1828,6 +2074,7 @@ impl<@w> WidgetHost<@w> {
                             handled = true
                         }
                         if out.needs_repaint {
+                            self.mark_widget_dirty(idx)
                             self.needs_repaint = true
                         }
                         if out.request_focus && w.is_focusable() && self.is_widget_enabled(idx) {
@@ -1852,6 +2099,7 @@ impl<@w> WidgetHost<@w> {
                                 old_foc,
                             )
                             if leave_out.needs_repaint {
+                                self.mark_widget_dirty(old_idx)
                                 self.needs_repaint = true
                             }
                         }
@@ -1867,6 +2115,7 @@ impl<@w> WidgetHost<@w> {
                                 next_foc,
                             )
                             if enter_out.needs_repaint {
+                                self.mark_widget_dirty(next_idx)
                                 self.needs_repaint = true
                             }
                         } else {
@@ -1874,6 +2123,7 @@ impl<@w> WidgetHost<@w> {
                         }
                     }
                 }
+                self.mark_focus_transition_dirty(prev_focus)
             }
             input.InputEvent.Wheel(x, y, delta_y) => {
                 var target = input.hit_test(self.hit_regions.as_slice(), x, y)
@@ -1892,6 +2142,7 @@ impl<@w> WidgetHost<@w> {
                                 handled = true
                             }
                             if out.needs_repaint {
+                                self.mark_widget_dirty(idx)
                                 self.needs_repaint = true
                             }
                             pending_cb = out.deferred_callback
@@ -1927,8 +2178,10 @@ impl<@w> WidgetHost<@w> {
         event match {
             input.InputEvent.KeyDown(key, mods) => {
                 host.sync_meta_from_hit_regions()
+                let prev_focus = host.focus.focused_id()
                 if host.focus.handle_key(key, mods) {
                     host.sync_focus_flags()
+                    host.mark_focus_transition_dirty(prev_focus)
                     host.needs_repaint = true
                     needs_repaint = true
                     handled = true
@@ -1944,6 +2197,7 @@ impl<@w> WidgetHost<@w> {
                                             handled = true
                                         }
                                         if out.needs_repaint {
+                                            host.mark_widget_dirty(idx)
                                             host.needs_repaint = true
                                             needs_repaint = true
                                         }
@@ -1961,6 +2215,7 @@ impl<@w> WidgetHost<@w> {
                 }
             }
             input.InputEvent.PointerDown(x, y, button) => {
+                let prev_focus = host.focus.focused_id()
                 let hit_opt = input.hit_test(host.hit_regions.as_slice(), x, y)
                 let hit_id = hit_opt match {
                     Option.Some(id) => id,
@@ -1976,6 +2231,7 @@ impl<@w> WidgetHost<@w> {
                                 prev_foc,
                             )
                             if cancel_out.needs_repaint {
+                                host.mark_widget_dirty(prev_cap_idx)
                                 host.needs_repaint = true
                                 needs_repaint = true
                             }
@@ -1994,6 +2250,7 @@ impl<@w> WidgetHost<@w> {
                                     old_foc,
                                 )
                                 if leave_out.needs_repaint {
+                                    host.mark_widget_dirty(old_idx)
                                     host.needs_repaint = true
                                     needs_repaint = true
                                 }
@@ -2024,6 +2281,7 @@ impl<@w> WidgetHost<@w> {
                                     handled = true
                                 }
                                 if out.needs_repaint {
+                                    host.mark_widget_dirty(idx)
                                     host.needs_repaint = true
                                     needs_repaint = true
                                 }
@@ -2043,6 +2301,7 @@ impl<@w> WidgetHost<@w> {
                         }
                     }
                 }
+                host.mark_focus_transition_dirty(prev_focus)
             }
             input.InputEvent.PointerMove(x, y) => {
                 let hit_id = input.hit_test(host.hit_regions.as_slice(), x, y) match {
@@ -2063,6 +2322,7 @@ impl<@w> WidgetHost<@w> {
                                     handled = true
                                 }
                                 if leave_out.needs_repaint {
+                                    host.mark_widget_dirty(old_idx)
                                     host.needs_repaint = true
                                     needs_repaint = true
                                 }
@@ -2082,6 +2342,7 @@ impl<@w> WidgetHost<@w> {
                                 handled = true
                             }
                             if out.needs_repaint {
+                                host.mark_widget_dirty(hit_idx)
                                 host.needs_repaint = true
                                 needs_repaint = true
                             }
@@ -2093,6 +2354,7 @@ impl<@w> WidgetHost<@w> {
                 }
             }
             input.InputEvent.PointerUp(x, y, button) => {
+                let prev_focus = host.focus.focused_id()
                 let cap_id = host.captured_id
                 host.captured_id = -1
                 if cap_id >= 0 {
@@ -2110,6 +2372,7 @@ impl<@w> WidgetHost<@w> {
                                 handled = true
                             }
                             if out.needs_repaint {
+                                host.mark_widget_dirty(idx)
                                 host.needs_repaint = true
                                 needs_repaint = true
                             }
@@ -2138,6 +2401,7 @@ impl<@w> WidgetHost<@w> {
                                     old_foc,
                                 )
                                 if leave_out.needs_repaint {
+                                    host.mark_widget_dirty(old_idx)
                                     host.needs_repaint = true
                                     needs_repaint = true
                                 }
@@ -2156,6 +2420,7 @@ impl<@w> WidgetHost<@w> {
                                     next_foc,
                                 )
                                 if enter_out.needs_repaint {
+                                    host.mark_widget_dirty(next_idx)
                                     host.needs_repaint = true
                                     needs_repaint = true
                                 }
@@ -2166,6 +2431,7 @@ impl<@w> WidgetHost<@w> {
                         }
                     }
                 }
+                host.mark_focus_transition_dirty(prev_focus)
             }
             input.InputEvent.Wheel(x, y, delta_y) => {
                 var target = input.hit_test(host.hit_regions.as_slice(), x, y)
@@ -2185,6 +2451,7 @@ impl<@w> WidgetHost<@w> {
                                         handled = true
                                     }
                                     if out.needs_repaint {
+                                        host.mark_widget_dirty(idx)
                                         host.needs_repaint = true
                                         needs_repaint = true
                                     }
@@ -2217,59 +2484,80 @@ impl<@w> WidgetHost<@w> {
         self.sync_meta_from_hit_regions()
         self.paint_list.clear()
         self.paint_list.push_clip(clip_bounds)
-        let count = self.widgets.len()
-        var paint_order: Vec<i64> = Vec.new()
-        if count > 0 {
-            let _ = paint_order.reserve(count)
-        }
-        var i: i64 = 0
-        while i < count {
-            paint_order.push(i)
-            i += 1
-        }
-        // Painter's algorithm: ascending by (z_order, mount_index) so lowest z_order
-        // paints first and highest z_order paints last on top (inverse of hit_test).
-        var pos: i64 = 1
-        while pos < count {
-            let key_idx = paint_order.at(pos).*
-            let key_z = self.widget_z_order(key_idx)
-            var j = pos - 1
-            while j >= 0 {
-                let prev_idx = paint_order.at(j).*
-                let prev_z = self.widget_z_order(prev_idx)
-                if prev_z > key_z || (prev_z == key_z && prev_idx > key_idx) {
-                    paint_order.at_mut(j + 1).* = prev_idx
-                    j -= 1
-                } else {
-                    break
-                }
-            }
-            paint_order.at_mut(j + 1).* = key_idx
-            pos += 1
-        }
+        self.z_cache.ensure_sorted()
+        let count = self.z_cache.len()
         var k: i64 = 0
         while k < count {
-            let idx = paint_order.at(k).*
-            let w_clip = self.effective_widget_clip(idx)
-            clip_bounds.intersect(w_clip) match {
-                .ok(eff_clip) => {
-                    if !eff_clip.is_empty() {
-                        let w = self.widgets.at(idx).*
-                        let is_foc = self.focus.is_focused(w.widget_id())
-                        self.paint_list.push_clip(eff_clip)
-                        w.paint(self.paint_list~, is_foc)
-                        self.paint_list.pop_clip()
+            let wid = self.z_cache.hit_order_at(count - 1 - k)
+            let idx = self.find_widget_index(wid)
+            if idx >= 0 {
+                let w_clip = self.effective_widget_clip(idx)
+                clip_bounds.intersect(w_clip) match {
+                    .ok(eff_clip) => {
+                        if !eff_clip.is_empty() {
+                            let w = self.widgets.at(idx).*
+                            let is_foc = self.focus.is_focused(wid)
+                            self.paint_list.push_clip(eff_clip)
+                            w.paint(self.paint_list~, is_foc)
+                            self.paint_list.pop_clip()
+                        }
                     }
+                    .err(_) => {}
                 }
-                .err(_) => {}
+            }
+            k += 1
+        }
+        self.paint_list.pop_clip()
+        self.dirty.clear()
+        self.needs_repaint = false
+    }
+
+    pub fn paint_dirty<@s>(self~, surface: raster.Surface~s, bg_color: raster.Color) -> i64 {
+        self.sync_meta_from_hit_regions()
+        let surf_bounds = surface.bounds()
+        var dirty_rect = layout.Rect.empty()
+        self.dirty.take_clamped(surf_bounds) match {
+            Option.Some(r) => { dirty_rect = r }
+            Option.None() => {
+                self.needs_repaint = false
+                return 0
+            }
+        }
+        self.paint_list.clear()
+        self.paint_list.push_clip(dirty_rect)
+        self.paint_list.fill_rect(dirty_rect, bg_color, false)
+        self.z_cache.ensure_sorted()
+        let count = self.z_cache.len()
+        var k: i64 = 0
+        while k < count {
+            let wid = self.z_cache.hit_order_at(count - 1 - k)
+            let idx = self.find_widget_index(wid)
+            if idx >= 0 {
+                let w_clip = self.effective_widget_clip(idx)
+                dirty_rect.intersect(w_clip) match {
+                    .ok(eff_clip) => {
+                        if !eff_clip.is_empty() {
+                            let w = self.widgets.at(idx).*
+                            let is_foc = self.focus.is_focused(wid)
+                            self.paint_list.push_clip(eff_clip)
+                            w.paint(self.paint_list~, is_foc)
+                            self.paint_list.pop_clip()
+                        }
+                    }
+                    .err(_) => {}
+                }
             }
             k += 1
         }
         self.paint_list.pop_clip()
         self.needs_repaint = false
+        return raster.rasterize_dirty(surface, self.paint_list.commands(), dirty_rect) match {
+            .ok(executed) => executed,
+            .err(_) => 0,
+        }
     }
 
-    pub fn rasterize(self^, surface: raster.Surface~) -> u64!raster.Error {
+    pub fn rasterize<@s>(self^, surface: raster.Surface~s) -> u64!raster.Error {
         return raster.rasterize_paint_list(surface, self.paint_list^)
     }
 }

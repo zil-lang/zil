@@ -64,6 +64,13 @@ struct HeadlessReport {
     pub latency_rejected_wrong_size: i64;
     pub headless_600x360_raster_p50_us: i64;
     pub headless_600x360_raster_p95_us: i64;
+    pub dirty_frames: i64;
+    pub paint_sort_runs: i64;
+    pub dirty_pixel_match_ok: bool;
+    pub full_600x360_raster_p50_us: i64;
+    pub full_600x360_raster_p95_us: i64;
+    pub dirty_600x360_raster_p50_us: i64;
+    pub dirty_600x360_raster_p95_us: i64;
     pub visible_window_bounded: bool;
     pub status_code: i32;
 }
@@ -106,6 +113,13 @@ fn run_headless_scenario() -> HeadlessReport {
         latency_rejected_wrong_size: 0,
         headless_600x360_raster_p50_us: 0,
         headless_600x360_raster_p95_us: 0,
+        dirty_frames: 0,
+        paint_sort_runs: 0,
+        dirty_pixel_match_ok: false,
+        full_600x360_raster_p50_us: 0,
+        full_600x360_raster_p95_us: 0,
+        dirty_600x360_raster_p50_us: 0,
+        dirty_600x360_raster_p95_us: 0,
         visible_window_bounded: false,
         status_code: 0,
     }
@@ -598,6 +612,16 @@ fn run_headless_scenario() -> HeadlessReport {
                         let (vf, vl) = list_view.visible_window()
                         report.visible_window_bounded = list_view.scroll_offset() == 2400 && vf == 100 && (vl - vf) > 0 && (vl - vf) <= 15
 
+                        // Verify accumulated dirty-rect framebuffer matches a full repaint pixel-for-pixel,
+                        // and measure apples-to-apples 600x360 full-vs-dirty localized widget update latency.
+                        let live_dirty_match = app.verify_dirty_matches_full_surface(ctrl)
+                        let fvd = app.measure_full_vs_dirty_600x360(ctrl)
+                        report.dirty_pixel_match_ok = live_dirty_match && fvd.pixel_match_ok
+                        report.full_600x360_raster_p50_us = fvd.full_p50_us
+                        report.full_600x360_raster_p95_us = fvd.full_p95_us
+                        report.dirty_600x360_raster_p50_us = fvd.dirty_p50_us
+                        report.dirty_600x360_raster_p95_us = fvd.dirty_p95_us
+
                         // 7. Start slow `"9"` search (delay=10ms) and cancel mid-flight on close.
                         let _ = app.dispatch_and_paint(ctrl, input.InputEvent.PointerDown(sx, sy, 0), 0u64)
                         let _ = app.dispatch_and_paint(ctrl, input.InputEvent.PointerUp(sx, sy, 0), 0u64)
@@ -637,6 +661,8 @@ fn run_headless_scenario() -> HeadlessReport {
 
             report.interleaved_during_search = ctrl.interleaved_inputs_during_search
             report.frames_rasterized = ctrl.frames_rasterized
+            report.dirty_frames = ctrl.dirty_frames
+            report.paint_sort_runs = host.paint_sort_runs()
             report.last_checksum = ctrl.last_checksum
             report.zorder_clip_ok = ctrl.zorder_clip_ok
             report.badge_clicks = status_badge.clicks
@@ -687,6 +713,7 @@ fn main() -> i32 {
     if r.tasks_started < 6 || r.tasks_started != r.tasks_finished || r.tasks_cancelled < 2 { return 33 }
     if r.latency_samples < 10 || r.latency_idle_samples < 3 || r.latency_search_samples < 3 { return 34 }
     if r.headless_600x360_raster_p50_us < 0 || r.headless_600x360_raster_p95_us < r.headless_600x360_raster_p50_us { return 35 }
+    if !r.dirty_pixel_match_ok || r.dirty_frames < 10 || r.paint_sort_runs != 1 { return 40 }
 
     let _ = io.print("ZUI_INTEGRATED_HEADLESS_OK matches_unfiltered=")
     let _ = io.print_i64(r.matches_unfiltered)
@@ -696,18 +723,30 @@ fn main() -> i32 {
     let _ = io.print_i64(r.matches_after_clear)
     let _ = io.print(" selected_item_id=")
     let _ = io.print_i64(r.selected_item_id_after_search42)
-    let _ = io.print(" bound_rows_ok=1 shrunk_clear_ok=1 resize_race_ok=1 non_600x360_samples=")
+    let _ = io.print(" bound_rows_ok=1 shrunk_clear_ok=1 resize_race_ok=1 dirty_pixel_match_ok=1 non_600x360_samples=")
     let _ = io.print_i64(r.latency_non_600x360_samples)
     let _ = io.print(" interleaved=")
     let _ = io.print_i64(r.interleaved_during_search)
     let _ = io.print(" frames=")
     let _ = io.print_i64(r.frames_rasterized)
+    let _ = io.print(" dirty_frames=")
+    let _ = io.print_i64(r.dirty_frames)
+    let _ = io.print(" paint_sort_runs=")
+    let _ = io.print_i64(r.paint_sort_runs)
     let _ = io.print(" headless_600x360_raster_samples=")
     let _ = io.print_i64(r.latency_samples)
     let _ = io.print(" headless_600x360_raster_p50_us=")
     let _ = io.print_i64(r.headless_600x360_raster_p50_us)
     let _ = io.print(" headless_600x360_raster_p95_us=")
     let _ = io.print_i64(r.headless_600x360_raster_p95_us)
+    let _ = io.print(" full_600x360_raster_p50_us=")
+    let _ = io.print_i64(r.full_600x360_raster_p50_us)
+    let _ = io.print(" full_600x360_raster_p95_us=")
+    let _ = io.print_i64(r.full_600x360_raster_p95_us)
+    let _ = io.print(" dirty_600x360_raster_p50_us=")
+    let _ = io.print_i64(r.dirty_600x360_raster_p50_us)
+    let _ = io.print(" dirty_600x360_raster_p95_us=")
+    let _ = io.print_i64(r.dirty_600x360_raster_p95_us)
     let _ = io.print(" mounted=")
     let _ = io.print_i64(r.mounted)
     let _ = io.print(" unmounted=")
