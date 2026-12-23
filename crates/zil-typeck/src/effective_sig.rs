@@ -787,6 +787,21 @@ pub fn extract_effective_signature(
             &thir_fns,
             &fn_uncond_susp,
         );
+    let target_pub_fns: Vec<usize> = collected
+        .fns
+        .iter()
+        .enumerate()
+        .filter_map(|(fidx, fdecl)| {
+            if fdecl.module == target_mid
+                && fdecl.role == FnRoleSpec::Normal
+                && pub_fn_asts.contains_key(&fdecl.ast.span)
+            {
+                Some(fidx)
+            } else {
+                None
+            }
+        })
+        .collect();
     let domain_borrow_analysis = crate::domain_borrow_deps::ProgramDomainBorrowAnalysis::compute(
         &collected,
         &types,
@@ -794,6 +809,7 @@ pub fn extract_effective_signature(
         &summaries,
         &fn_uncond_susp,
         &cl_may_susp,
+        &target_pub_fns,
     );
 
     let mut functions: BTreeMap<String, EffectiveFnSig> = BTreeMap::new();
@@ -2298,5 +2314,444 @@ fn extract_generic_bound(
         const_ty: g.const_ty.map(|t| format_ty_canonical(t, items, types)),
         callable,
         traits,
+    }
+}
+
+#[cfg(test)]
+mod domain_borrow_bench {
+    use super::*;
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::time::Instant;
+    use zil_base::{FileId, ModuleId, SourceUnit};
+
+    fn repo_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .canonicalize()
+            .expect("canonical repo root")
+    }
+
+    struct LoadedGraph {
+        paths: Vec<String>,
+        sources: Vec<String>,
+        asts: Vec<ast::Module>,
+    }
+
+    fn load_graph_from_files(
+        root_dir: &Path,
+        std_dir: &Path,
+        entries: &[(&str, PathBuf)],
+    ) -> LoadedGraph {
+        let mut idx_by_path: HashMap<String, usize> = HashMap::new();
+        let mut paths: Vec<String> = Vec::new();
+        let mut sources: Vec<String> = Vec::new();
+        let mut asts: Vec<ast::Module> = Vec::new();
+        let mut queue: Vec<(String, PathBuf)> = entries
+            .iter()
+            .map(|(p, f)| ((*p).to_string(), f.clone()))
+            .collect();
+
+        while let Some((mod_path, file_path)) = queue.pop() {
+            if idx_by_path.contains_key(&mod_path) {
+                continue;
+            }
+            let src = std::fs::read_to_string(&file_path)
+                .unwrap_or_else(|e| panic!("read {}: {e}", file_path.display()));
+            let id = paths.len();
+            let su = SourceUnit::new(FileId(id as u32), ModuleId(id as u32), &mod_path, &src);
+            let parsed = zil_syntax::parse(&su);
+            assert!(
+                parsed.diagnostics.is_empty(),
+                "parse failed for {}: {:?}",
+                file_path.display(),
+                parsed.diagnostics
+            );
+            let mut imports = Vec::new();
+            for item in &parsed.module.items {
+                if let ast::ItemKind::Import(imp) = &item.kind {
+                    let segs: Vec<&str> = imp.path.iter().map(String::as_str).collect();
+                    if segs.is_empty() || segs[0] == "meta" {
+                        continue;
+                    }
+                    let joined = segs.join(".");
+                    let resolved = if segs[0] == "std" && segs.len() >= 2 {
+                        let mut p = std_dir.to_path_buf();
+                        for s in &segs[1..] {
+                            p.push(s);
+                        }
+                        p.set_extension("zil");
+                        p
+                    } else {
+                        let mut p = root_dir.to_path_buf();
+                        for s in &segs {
+                            p.push(s);
+                        }
+                        p.set_extension("zil");
+                        p
+                    };
+                    if resolved.exists() {
+                        imports.push((joined, resolved));
+                    }
+                }
+            }
+            idx_by_path.insert(mod_path.clone(), id);
+            paths.push(mod_path);
+            sources.push(src);
+            asts.push(parsed.module);
+            for imp in imports {
+                if !idx_by_path.contains_key(&imp.0) {
+                    queue.push(imp);
+                }
+            }
+        }
+
+        LoadedGraph {
+            paths,
+            sources,
+            asts,
+        }
+    }
+
+    fn load_inline_with_std(std_dir: &Path, mod_path: &str, src: &str) -> LoadedGraph {
+        let su = SourceUnit::new(FileId(0), ModuleId(0), mod_path, src);
+        let parsed = zil_syntax::parse(&su);
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "parse failed for {mod_path}: {:?}",
+            parsed.diagnostics
+        );
+        let mut extra_entries = Vec::new();
+        for item in &parsed.module.items {
+            if let ast::ItemKind::Import(imp) = &item.kind {
+                let segs: Vec<&str> = imp.path.iter().map(String::as_str).collect();
+                if segs.len() >= 2 && segs[0] == "std" {
+                    let mut p = std_dir.to_path_buf();
+                    for s in &segs[1..] {
+                        p.push(s);
+                    }
+                    p.set_extension("zil");
+                    if p.exists() {
+                        extra_entries.push((segs.join("."), p));
+                    }
+                }
+            }
+        }
+        let mut g = LoadedGraph {
+            paths: vec![mod_path.to_string()],
+            sources: vec![src.to_string()],
+            asts: vec![parsed.module],
+        };
+        if !extra_entries.is_empty() {
+            let entry_refs: Vec<(&str, PathBuf)> = extra_entries
+                .iter()
+                .map(|(p, f)| (p.as_str(), f.clone()))
+                .collect();
+            let deps = load_graph_from_files(std_dir, std_dir, &entry_refs);
+            g.paths.extend(deps.paths);
+            g.sources.extend(deps.sources);
+            g.asts.extend(deps.asts);
+        }
+        g
+    }
+
+    fn bench_workload(name: &str, graph: &LoadedGraph, target_path: &str, iters: usize) {
+        let target_idx = graph
+            .paths
+            .iter()
+            .position(|p| p == target_path)
+            .unwrap_or_else(|| panic!("target {target_path} not found in {:?}", graph.paths));
+        let inputs: Vec<ModuleInput<'_>> = graph
+            .paths
+            .iter()
+            .zip(&graph.asts)
+            .map(|(path, ast)| ModuleInput {
+                path: path.clone(),
+                ast,
+            })
+            .collect();
+        let target_src = &graph.sources[target_idx];
+
+        // Warmup run + capture fingerprint & dep count.
+        let sig = extract_effective_signature(&inputs, target_idx, target_src)
+            .unwrap_or_else(|e| panic!("extract_effective_signature failed for {name}: {e:?}"));
+        let fp = sig.fingerprint();
+        let dep_count: usize = sig
+            .functions
+            .values()
+            .map(|f| f.domain_borrow_deps.len())
+            .sum();
+
+        let mut total_ns_sum = 0u128;
+        let mut domain_ns_sum = 0u128;
+        let mut cfg_ns_sum = 0u128;
+        let mut fp_ns_sum = 0u128;
+        let mut last_timing = crate::domain_borrow_deps::DomainAnalysisTiming::default();
+
+        for _ in 0..iters {
+            crate::domain_borrow_deps::LAST_DOMAIN_TIMING.with(|c| {
+                c.set(crate::domain_borrow_deps::DomainAnalysisTiming::default());
+            });
+            let t0 = Instant::now();
+            let s = extract_effective_signature(&inputs, target_idx, target_src)
+                .expect("extract_effective_signature");
+            let dt = t0.elapsed().as_nanos();
+            assert_eq!(s.fingerprint(), fp);
+            let timing = crate::domain_borrow_deps::LAST_DOMAIN_TIMING.with(|c| c.get());
+            total_ns_sum += dt;
+            domain_ns_sum += timing.total_ns;
+            cfg_ns_sum += timing.cfg_build_ns;
+            fp_ns_sum += timing.fixpoint_ns;
+            last_timing = timing;
+        }
+
+        let total_ms = (total_ns_sum as f64) / (iters as f64) / 1e6;
+        let domain_ms = (domain_ns_sum as f64) / (iters as f64) / 1e6;
+        let cfg_ms = (cfg_ns_sum as f64) / (iters as f64) / 1e6;
+        let fp_ms = (fp_ns_sum as f64) / (iters as f64) / 1e6;
+        let share = if total_ms > 0.0 {
+            100.0 * domain_ms / total_ms
+        } else {
+            0.0
+        };
+        let fp_hex = format!("{fp:?}");
+        let fp_short = &fp_hex[..fp_hex.len().min(20)];
+        println!(
+            "{name:<26} | total={total_ms:7.3}ms | domain={domain_ms:7.3}ms ({share:5.1}%) | cfg={cfg_ms:6.3}ms fp={fp_ms:6.3}ms | iters={:2} fns={:3} cfgs={:3} live={:3} | pub_fns={:3} deps={:2} | fp={fp_short}",
+            last_timing.fixpoint_iters,
+            last_timing.total_fns,
+            last_timing.cfgs_built,
+            last_timing.liveness_runs,
+            sig.functions.len(),
+            dep_count,
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_domain_borrow_deps_compile_cost() {
+        let root = repo_root();
+        let std_dir = root.join("lib/std");
+        let zui_dir = root.join("examples/mainline/zui-vlist");
+
+        println!("=== domain_borrow_deps compile-cost benchmark ===");
+
+        // 1. Stdlib heavy modules
+        for (label, mpath, file) in [
+            ("std.iter", "std.iter", std_dir.join("iter.zil")),
+            (
+                "std.pod_hash_map",
+                "std.pod_hash_map",
+                std_dir.join("pod_hash_map.zil"),
+            ),
+            ("std.net", "std.net", std_dir.join("net.zil")),
+            ("std.task", "std.task", std_dir.join("task.zil")),
+        ] {
+            let g = load_graph_from_files(&std_dir, &std_dir, &[(mpath, file)]);
+            bench_workload(label, &g, mpath, 15);
+        }
+
+        // 2. Real app: zui-vlist (all modules in the full module graph)
+        let zui_graph =
+            load_graph_from_files(&zui_dir, &std_dir, &[("main", zui_dir.join("main.zil"))]);
+        for mpath in ["event_loop", "model", "search", "layout"] {
+            bench_workload(&format!("zui-vlist::{mpath}"), &zui_graph, mpath, 15);
+        }
+
+        // 3. Deep 18-layer iterator / generic pipeline stress
+        let iter18_src = r#"
+import std.iter
+
+pub struct RangeIter {
+    pub cur: i64,
+    pub end: i64,
+}
+
+impl iter.Iterator for RangeIter {
+    type Item = i64;
+    fn next(self~) -> Option<i64> {
+        if self.cur < self.end {
+            let v = self.cur
+            self.cur += 1
+            return Option.Some(v)
+        }
+        return Option.None()
+    }
+}
+
+pub fn deep_pipeline_sum(n: i64) -> i64 {
+    let d0 = RangeIter { cur: 0, end: n }
+    let d1 = iter.map(d0, (v: i64) => v + 1)
+    let d2 = iter.map(d1, (v: i64) => v + 1)
+    let d3 = iter.map(d2, (v: i64) => v + 1)
+    let d4 = iter.map(d3, (v: i64) => v + 1)
+    let d5 = iter.map(d4, (v: i64) => v + 1)
+    let d6 = iter.map(d5, (v: i64) => v + 1)
+    let d7 = iter.map(d6, (v: i64) => v + 1)
+    let d8 = iter.map(d7, (v: i64) => v + 1)
+    let d9 = iter.map(d8, (v: i64) => v + 1)
+    let d10 = iter.map(d9, (v: i64) => v + 1)
+    let d11 = iter.map(d10, (v: i64) => v + 1)
+    let d12 = iter.map(d11, (v: i64) => v + 1)
+    let d13 = iter.map(d12, (v: i64) => v + 1)
+    let d14 = iter.map(d13, (v: i64) => v + 1)
+    let d15 = iter.map(d14, (v: i64) => v + 1)
+    let d16 = iter.map(d15, (v: i64) => v + 1)
+    let d17 = iter.map(d16, (v: i64) => v + 1)
+    let d18 = iter.map(d17, (v: i64) => v + 1)
+    var acc: i64 = 0
+    for x in d18 {
+        acc += x
+    }
+    return acc
+}
+
+pub struct State {
+    pub bias: i64,
+}
+
+pub fn deep_pipeline_scoped<@w>(s: State@w, n: i64) -> i64 with @w^ {
+    let d0 = RangeIter { cur: 0, end: n }
+    let d1 = iter.map(d0, (v: i64) => v + 1)
+    let d2 = iter.map(d1, (v: i64) => v + 1)
+    let d3 = iter.map(d2, (v: i64) => v + 1)
+    let d4 = iter.map(d3, (v: i64) => v + 1)
+    let d5 = iter.map(d4, (v: i64) => v + 1)
+    let d6 = iter.map(d5, (v: i64) => v + 1)
+    let d7 = iter.map(d6, (v: i64) => v + 1)
+    let d8 = iter.map(d7, (v: i64) => v + 1)
+    let d9 = iter.map(d8, (v: i64) => v + 1)
+    let d10 = iter.map(d9, (v: i64) => v + 1)
+    let d11 = iter.map(d10, (v: i64) => v + 1)
+    let d12 = iter.map(d11, (v: i64) => v + 1)
+    let d13 = iter.map(d12, (v: i64) => v + 1)
+    let d14 = iter.map(d13, (v: i64) => v + 1)
+    let d15 = iter.map(d14, (v: i64) => v + 1)
+    let d16 = iter.map(d15, (v: i64) => v + 1)
+    let d17 = iter.map(d16, (v: i64) => v + 1)
+    let d18 = iter.map(d17, (v: i64) => v + 1)
+    let r = s.bias^
+    yield_now()
+    var acc: i64 = r.*
+    for x in d18 {
+        acc += x
+    }
+    return acc
+}
+"#;
+        let iter18_g = load_inline_with_std(&std_dir, "iter18_stress", iter18_src);
+        bench_workload("iter18_pipeline_stress", &iter18_g, "iter18_stress", 10);
+
+        // 4. Serial scope functions (unwind/defer/break/continue/try/task_scope + interproc corpus)
+        let serial_corpus = r#"
+pub struct State { pub count: i64, }
+pub struct Err {}
+
+fn pause_ok() -> i64!Err {
+    yield_now()
+    return 1i64
+}
+
+fn pause_err() -> i64!Err {
+    yield_now()
+    return Err {}
+}
+
+fn helper_borrow<@w>(s: State@w) -> i64^ with @w^ {
+    return s.count^
+}
+
+fn helper_crossing<@w>(s: State@w) -> i64 with @w^ {
+    let r = helper_borrow(s)
+    yield_now()
+    return r.*
+}
+
+pub fn natural_borrow<@w>(s: State@w) -> i64 with @w^ {
+    var result: i64 = 0
+    if true {
+        let r = s.count^
+        defer { result = r.* }
+        yield_now()
+    }
+    return result
+}
+
+pub fn natural_scalar<@w>(s: State@w) -> i64 with @w^ {
+    var result: i64 = 0
+    if true {
+        let v = s.count
+        defer { result = v }
+        yield_now()
+    }
+    return result
+}
+
+pub fn break_borrow<@w>(s: State@w) -> i64 with @w^ {
+    var result: i64 = 0
+    loop {
+        let r = s.count^
+        defer { result = r.* }
+        yield_now()
+        break
+    }
+    return result
+}
+
+pub fn continue_borrow<@w>(s: State@w) -> i64 with @w^ {
+    var result: i64 = 0
+    var i: i64 = 0
+    while i < 1 {
+        i += 1
+        let r = s.count^
+        defer { result = r.* }
+        yield_now()
+        continue
+    }
+    return result
+}
+
+pub fn try_borrow<@w>(s: State@w) -> i64!Err with @w^ {
+    var result: i64 = 0
+    if true {
+        let r = s.count^
+        defer { result = r.* }
+        let _ = pause_err()!
+    }
+    return result
+}
+
+pub fn try_scalar<@w>(s: State@w) -> i64!Err with @w^ {
+    var result: i64 = 0
+    if true {
+        let v = s.count
+        defer { result = v }
+        let _ = pause_ok()!
+    }
+    return result
+}
+
+pub fn task_scope_then_defer_borrow<@w>(s: State@w) -> i64 with @w^ {
+    var result: i64 = 0
+    ts: {
+        let r = s.count^
+        defer { result = r.* }
+        let _ = go@ts () => { yield_now() }
+    }
+    return result
+}
+
+pub fn interproc_crossing<@w>(s: State@w) -> i64 with @w^ {
+    return helper_crossing(s)
+}
+
+pub fn generic_pass<T>(x: T) {
+    yield_now()
+    let _ = x
+}
+"#;
+        let serial_g = load_inline_with_std(&std_dir, "serial_corpus", serial_corpus);
+        bench_workload("serial_scope_corpus", &serial_g, "serial_corpus", 30);
     }
 }

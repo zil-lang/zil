@@ -2862,3 +2862,175 @@ pub fn task_scope_then_defer_scalar<@w>(s: State@w) -> i64 with @w^ {
         verify_both_reject(label, &neg_src);
     }
 }
+
+/// Regression for the real failing (`Err`) runtime path of `!` with `defer` unwinding:
+/// - Positive scalar control executes `pause_err()!` (which yields and returns `Err {}`)
+///   natively on both Clang and LLVM-API backends, verifying `Err` propagation and that
+///   `defer` ran exactly once with the expected captured scalar value (`10`).
+/// - Negative borrow control holds `let r = s.count^` into `defer { out.runs += 1; out.seen = r.* }`
+///   across `pause_err()!`, verifying `EffectiveFnSig.domain_borrow_deps` records `@w` and that
+///   driver, `zil-solve`, and `zil-check` all reject calling it inside `serial @w {}`.
+#[test]
+fn try_real_error_path_runs_defer_once_and_rejects_cross_suspend_borrow() {
+    use zil_typeck::{EffectiveDomainBorrowDep, extract_effective_signature};
+
+    let dir = temp_dir("try_real_err_defer");
+
+    let lib_src = r#"
+pub struct State { pub count: i64, }
+pub struct Out { pub runs: i64, pub seen: i64, }
+pub struct Err {}
+
+fn pause_err() -> i64!Err {
+    yield_now()
+    return .err(Err {})
+}
+
+pub fn try_err_scalar<@w>(s: State@w, out: Out@w) -> i64!Err with @w~ {
+    if true {
+        let v = s.count
+        defer {
+            out.runs += 1
+            out.seen = v
+        }
+        let _ = pause_err()!
+        out.runs += 100
+    }
+    return 1i64
+}
+
+pub fn try_err_borrow<@w>(s: State@w, out: Out@w) -> i64!Err with @w~ {
+    if true {
+        let r = s.count^
+        defer {
+            out.runs += 1
+            out.seen = r.*
+        }
+        let _ = pause_err()!
+        out.runs += 100
+    }
+    return 1i64
+}
+"#;
+
+    // 1. Verify EffectiveFnSig.domain_borrow_deps for both functions.
+    let su = SourceUnit::new(FileId(0), ModuleId(0), "mod_try_err", lib_src);
+    let parsed = zil_syntax::parse(&su);
+    assert!(
+        parsed.diagnostics.is_empty(),
+        "parse failed: {:?}",
+        parsed.diagnostics
+    );
+    let sig = extract_effective_signature(
+        &[zil_typeck::ModuleInput {
+            path: "mod_try_err".into(),
+            ast: &parsed.module,
+        }],
+        0,
+        lib_src,
+    )
+    .expect("extract_effective_signature failed");
+    assert!(
+        sig.functions["try_err_scalar"]
+            .domain_borrow_deps
+            .is_empty(),
+        "scalar defer on real Err `!` path must have empty domain_borrow_deps, got: {:?}",
+        sig.functions["try_err_scalar"].domain_borrow_deps
+    );
+    assert_eq!(
+        sig.functions["try_err_borrow"].domain_borrow_deps,
+        vec![EffectiveDomainBorrowDep::DomainParam { region: 0 }],
+        "borrow defer on real Err `!` path must record @w in domain_borrow_deps"
+    );
+
+    // 2. Positive scalar control: execute real Err path natively on both backends inside `serial @w`.
+    let pos_src = format!(
+        "{lib_src}\n\
+        fn main() -> i32 {{\n\
+            w: {{\n\
+                let st = State {{ count: 10 }}@w\n\
+                let out = Out {{ runs: 0, seen: 0 }}@w\n\
+                var got_err: bool = false\n\
+                serial @w {{\n\
+                    go {{\n\
+                        st.count = 99\n\
+                    }}\n\
+                    let res = try_err_scalar(st, out)\n\
+                    res match {{\n\
+                        .ok(_) => {{ return 11 }},\n\
+                        .err(_) => {{ got_err = true }},\n\
+                    }}\n\
+                }}\n\
+                if !got_err {{ return 12 }}\n\
+                if out.runs != 1 {{ return 13 }}\n\
+                if out.seen != 10 {{ return 14 }}\n\
+                if st.count != 99 {{ return 15 }}\n\
+                return 42\n\
+            }}\n\
+        }}\n"
+    );
+    let pos_entry = write_source(&dir, "pos_try_real_err_defer.zil", &pos_src);
+    assert_eq!(build_and_run_dual(&dir, &pos_entry), 42);
+
+    // 3. Negative borrow control: MUST be rejected by driver, `zil-solve`, AND `zil-check`.
+    let neg_src = format!(
+        "{lib_src}\n\
+        fn main() -> i32 {{\n\
+            w: {{\n\
+                let st = State {{ count: 10 }}@w\n\
+                let out = Out {{ runs: 0, seen: 0 }}@w\n\
+                serial @w {{\n\
+                    let _ = try_err_borrow(st, out)\n\
+                }}\n\
+                return 0\n\
+            }}\n\
+        }}\n"
+    );
+    check_rejected(
+        &dir,
+        "neg_try_real_err_borrow",
+        &neg_src,
+        &["cannot hold borrow of serialized scope domain"],
+    );
+    let neg_su = SourceUnit::new(FileId(0), ModuleId(0), "main", &neg_src);
+    let neg_parsed = zil_syntax::parse(&neg_su);
+    assert!(
+        neg_parsed.diagnostics.is_empty(),
+        "neg parse failed: {:?}",
+        neg_parsed.diagnostics
+    );
+    let lowered = zil_typeck::lower_program(
+        &[zil_typeck::ModuleInput {
+            path: "main".into(),
+            ast: &neg_parsed.module,
+        }],
+        zil_typeck::Limits::default(),
+        None,
+    )
+    .expect("lowering neg_try_real_err_borrow unexpectedly failed");
+    let wire = encode_module(&lowered.module);
+    let decoded = decode_module(&wire).expect("decode wire");
+    let solve_err = zil_solve::solve_module(&decoded, Budget { steps: 500_000 })
+        .expect_err("neg_try_real_err_borrow MUST be rejected by zil-solve");
+    let dummy_cert = zil_ir::body::Certificate {
+        functions: decoded
+            .functions
+            .iter()
+            .enumerate()
+            .map(|(i, _)| zil_ir::body::FunctionCertificate {
+                function: zil_ir::body::FnId(i as u32),
+                invariants: Vec::new(),
+            })
+            .collect(),
+    };
+    let check_err = check_module(decoded, &dummy_cert, CheckBudget { steps: 500_000 })
+        .expect_err("neg_try_real_err_borrow MUST be rejected by zil-check");
+    assert!(
+        format!("{solve_err:?}").contains("cannot hold borrow of serialized scope domain"),
+        "expected serial borrow barrier from zil-solve, got: {solve_err:?}"
+    );
+    assert!(
+        format!("{check_err:?}").contains("cannot hold borrow of serialized scope domain"),
+        "expected serial borrow barrier from zil-check, got: {check_err:?}"
+    );
+}

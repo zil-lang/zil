@@ -32,6 +32,21 @@ struct BitSet {
 }
 
 impl BitSet {
+    fn with_words(num_words: usize) -> Self {
+        Self {
+            words: vec![0; num_words],
+        }
+    }
+
+    fn clear(&mut self) {
+        self.words.fill(0);
+    }
+
+    fn copy_from(&mut self, other: &Self) {
+        self.words.clear();
+        self.words.extend_from_slice(&other.words);
+    }
+
     fn insert(&mut self, bit: usize) -> bool {
         let w = bit / 64;
         let mask = 1u64 << (bit % 64);
@@ -48,6 +63,17 @@ impl BitSet {
         if w < self.words.len() {
             self.words[w] &= !(1u64 << (bit % 64));
         }
+    }
+
+    fn pop_first(&mut self) -> Option<usize> {
+        for (wi, word) in self.words.iter_mut().enumerate() {
+            if *word != 0 {
+                let tz = word.trailing_zeros() as usize;
+                *word &= *word - 1;
+                return Some(wi * 64 + tz);
+            }
+        }
+        None
     }
 
     fn union_with(&mut self, other: &Self) -> bool {
@@ -79,6 +105,102 @@ impl BitSet {
             }
         }
         out
+    }
+}
+
+/// Monotone bitset with an inline 64-bit fast path and normalized heap spillover for bits >= 64.
+/// Because bits are never removed, `hi` is `Some(v)` iff at least one bit >= 64 is set and
+/// `v.last()` is always non-zero, making structural equality exact.
+#[derive(Clone, Default, PartialEq, Eq)]
+struct SmallBitSet {
+    lo: u64,
+    hi: Option<Box<BitSet>>,
+}
+
+impl SmallBitSet {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.lo == 0 && self.hi.is_none()
+    }
+
+    #[inline]
+    fn insert(&mut self, bit: usize) -> bool {
+        if bit < 64 {
+            let mask = 1u64 << bit;
+            let changed = (self.lo & mask) == 0;
+            self.lo |= mask;
+            changed
+        } else {
+            self.hi
+                .get_or_insert_with(Default::default)
+                .insert(bit - 64)
+        }
+    }
+
+    #[inline]
+    fn contains(&self, bit: usize) -> bool {
+        if bit < 64 {
+            (self.lo & (1u64 << bit)) != 0
+        } else if let Some(hi) = &self.hi {
+            let w = (bit - 64) / 64;
+            w < hi.words.len() && (hi.words[w] & (1u64 << ((bit - 64) % 64))) != 0
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    fn union_with(&mut self, other: &Self) -> bool {
+        let next_lo = self.lo | other.lo;
+        let mut changed = next_lo != self.lo;
+        self.lo = next_lo;
+        if let Some(src_hi) = &other.hi {
+            let dst_hi = self.hi.get_or_insert_with(Default::default);
+            changed |= dst_hi.union_with(src_hi);
+        }
+        changed
+    }
+
+    #[inline]
+    fn union_u64_and_overflow(&mut self, lo: u64, overflow: Option<&BitSet>) {
+        self.lo |= lo;
+        if let Some(ov) = overflow {
+            for (wi, &word) in ov.words.iter().enumerate() {
+                if word == 0 {
+                    continue;
+                }
+                if wi == 0 {
+                    self.lo |= word;
+                } else {
+                    let dst_hi = self.hi.get_or_insert_with(Default::default);
+                    let hw = wi - 1;
+                    if hw >= dst_hi.words.len() {
+                        dst_hi.words.resize(hw + 1, 0);
+                    }
+                    dst_hi.words[hw] |= word;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn for_each(&self, mut f: impl FnMut(usize)) {
+        let mut rem = self.lo;
+        while rem != 0 {
+            let tz = rem.trailing_zeros() as usize;
+            f(tz);
+            rem &= rem - 1;
+        }
+        if let Some(hi) = &self.hi {
+            for (wi, &word) in hi.words.iter().enumerate() {
+                let mut rem = word;
+                while rem != 0 {
+                    let tz = rem.trailing_zeros() as usize;
+                    f(64 + wi * 64 + tz);
+                    rem &= rem - 1;
+                }
+            }
+        }
     }
 }
 
@@ -320,188 +442,145 @@ fn collect_param_domain_profile(
     seen.pop();
 }
 
-fn thir_ty_may_carry_ref(ty: Ty, items: &Items<'_>, types: &Types) -> bool {
-    let mut seen = Vec::new();
-    thir_ty_may_carry_ref_in(ty, items, types, None, &mut seen)
+/// Per-analysis memoization table for `may_carry_ref` and `may_carry_scope_ptr`,
+/// keyed by canonicalized `Ty(u32)` index.
+///
+/// Only cycle-free results (or top-level queries with empty `seen`) are cached so
+/// recursive ADTs yield results bit-for-bit identical to uncached traversal while
+/// nested generic pipelines (e.g. 18-layer `Map<...>`) resolve in O(1) amortized time.
+#[derive(Default)]
+struct TyCarryCache {
+    /// Entry encoding per `Ty(u32)`:
+    /// - bit 0: `ref` cached
+    /// - bit 1: `ref` value
+    /// - bit 2: `scope_ptr` cached
+    /// - bit 3: `scope_ptr` value
+    entries: Vec<u8>,
 }
 
-fn thir_ty_may_carry_ref_in(
-    ty: Ty,
-    items: &Items<'_>,
-    types: &Types,
-    ty_subst: Option<&[Ty]>,
-    seen: &mut Vec<Ty>,
-) -> bool {
-    let ty = types.shallow(ty);
-    if let TyData::Param(tp) = *types.data(ty)
-        && let Some(subst) = ty_subst
-    {
-        return subst
-            .get(tp as usize)
-            .is_some_and(|&m| thir_ty_may_carry_ref_in(m, items, types, None, seen));
-    }
-    if seen.contains(&ty) {
-        return false;
-    }
-    seen.push(ty);
-    let res = match types.data(ty) {
-        TyData::Ref { .. }
-        | TyData::Param(_)
-        | TyData::SelfParam
-        | TyData::Assoc { .. }
-        | TyData::Closure { .. }
-        | TyData::ImplCallable { .. }
-        | TyData::OpaqueReturn { .. }
-        | TyData::Dyn { .. }
-        | TyData::DynCallable { .. }
-        | TyData::BoxDyn { .. } => true,
-        TyData::Unit
-        | TyData::Bool
-        | TyData::Never
-        | TyData::Int(_)
-        | TyData::Float(_)
-        | TyData::RawPtr { .. }
-        | TyData::FnPtr { .. }
-        | TyData::ScopePtr { .. }
-        | TyData::ConstParam(_)
-        | TyData::ConstU32(_)
-        | TyData::Type
-        | TyData::Var(_)
-        | TyData::Error => false,
-        TyData::Tuple(elems) | TyData::Union(elems) => elems
-            .iter()
-            .any(|&e| thir_ty_may_carry_ref_in(e, items, types, ty_subst, seen)),
-        TyData::Array { element, .. }
-        | TyData::ArrayConst { element, .. }
-        | TyData::Slice(element) => {
-            thir_ty_may_carry_ref_in(*element, items, types, ty_subst, seen)
+impl TyCarryCache {
+    const REF_KNOWN: u8 = 1 << 0;
+    const REF_VAL: u8 = 1 << 1;
+    const PTR_KNOWN: u8 = 1 << 2;
+    const PTR_VAL: u8 = 1 << 3;
+
+    #[inline]
+    fn get_ref(&self, ty: Ty) -> Option<bool> {
+        let b = *self.entries.get(ty.0 as usize)?;
+        if (b & Self::REF_KNOWN) != 0 {
+            Some((b & Self::REF_VAL) != 0)
+        } else {
+            None
         }
-        TyData::ErrorUnion { ok, err } => {
-            thir_ty_may_carry_ref_in(*ok, items, types, ty_subst, seen)
-                || thir_ty_may_carry_ref_in(*err, items, types, ty_subst, seen)
+    }
+
+    #[inline]
+    fn set_ref(&mut self, ty: Ty, val: bool) {
+        let idx = ty.0 as usize;
+        if idx >= self.entries.len() {
+            self.entries.resize(idx + 1, 0);
         }
-        TyData::Adt { adt, args, .. } => {
-            let mapped_args: Vec<Ty> = args
+        let bits = Self::REF_KNOWN | if val { Self::REF_VAL } else { 0 };
+        self.entries[idx] = (self.entries[idx] & !(Self::REF_KNOWN | Self::REF_VAL)) | bits;
+    }
+
+    #[inline]
+    fn get_ptr(&self, ty: Ty) -> Option<bool> {
+        let b = *self.entries.get(ty.0 as usize)?;
+        if (b & Self::PTR_KNOWN) != 0 {
+            Some((b & Self::PTR_VAL) != 0)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn set_ptr(&mut self, ty: Ty, val: bool) {
+        let idx = ty.0 as usize;
+        if idx >= self.entries.len() {
+            self.entries.resize(idx + 1, 0);
+        }
+        let bits = Self::PTR_KNOWN | if val { Self::PTR_VAL } else { 0 };
+        self.entries[idx] = (self.entries[idx] & !(Self::PTR_KNOWN | Self::PTR_VAL)) | bits;
+    }
+
+    fn may_carry_ref(&mut self, ty: Ty, items: &Items<'_>, types: &Types) -> bool {
+        let ty = types.shallow(ty);
+        if let Some(v) = self.get_ref(ty) {
+            return v;
+        }
+        let mut seen = Vec::new();
+        let mut hit_cycle = false;
+        let res = self.may_carry_ref_in(ty, items, types, None, &mut seen, &mut hit_cycle);
+        self.set_ref(ty, res);
+        res
+    }
+
+    fn may_carry_ref_in(
+        &mut self,
+        ty: Ty,
+        items: &Items<'_>,
+        types: &Types,
+        ty_subst: Option<&[Ty]>,
+        seen: &mut Vec<Ty>,
+        hit_cycle: &mut bool,
+    ) -> bool {
+        let ty = types.shallow(ty);
+        if let TyData::Param(tp) = *types.data(ty)
+            && let Some(subst) = ty_subst
+        {
+            return subst
+                .get(tp as usize)
+                .is_some_and(|&m| self.may_carry_ref_in(m, items, types, None, seen, hit_cycle));
+        }
+        if ty_subst.is_none()
+            && let Some(v) = self.get_ref(ty)
+        {
+            return v;
+        }
+        if seen.contains(&ty) {
+            *hit_cycle = true;
+            return false;
+        }
+        seen.push(ty);
+        let mut sub_cycle = false;
+        let res = match types.data(ty) {
+            TyData::Ref { .. }
+            | TyData::Param(_)
+            | TyData::SelfParam
+            | TyData::Assoc { .. }
+            | TyData::Closure { .. }
+            | TyData::ImplCallable { .. }
+            | TyData::OpaqueReturn { .. }
+            | TyData::Dyn { .. }
+            | TyData::DynCallable { .. }
+            | TyData::BoxDyn { .. } => true,
+            TyData::Unit
+            | TyData::Bool
+            | TyData::Never
+            | TyData::Int(_)
+            | TyData::Float(_)
+            | TyData::RawPtr { .. }
+            | TyData::FnPtr { .. }
+            | TyData::ScopePtr { .. }
+            | TyData::ConstParam(_)
+            | TyData::ConstU32(_)
+            | TyData::Type
+            | TyData::Var(_)
+            | TyData::Error => false,
+            TyData::Tuple(elems) | TyData::Union(elems) => elems
                 .iter()
-                .map(|&a| {
-                    let s = types.shallow(a);
-                    if let TyData::Param(tp) = *types.data(s)
-                        && let Some(ts) = ty_subst
-                    {
-                        ts.get(tp as usize).copied().unwrap_or(s)
-                    } else {
-                        s
-                    }
-                })
-                .collect();
-            let def = items.adt(*adt);
-            def.variants.iter().any(|v| {
-                v.fields
-                    .iter()
-                    .any(|f| thir_ty_may_carry_ref_in(f.ty, items, types, Some(&mapped_args), seen))
-            })
-        }
-        TyData::Opaque(op) => match op {
-            OpaqueKind::Vec(inner)
-            | OpaqueKind::VecIntoIter(inner)
-            | OpaqueKind::Pool(inner)
-            | OpaqueKind::Cell(inner)
-            | OpaqueKind::Mutex(inner)
-            | OpaqueKind::MutexGuard(inner)
-            | OpaqueKind::AsyncTask { result: inner, .. }
-            | OpaqueKind::AsyncTaskReservation { result: inner, .. } => {
-                thir_ty_may_carry_ref_in(*inner, items, types, ty_subst, seen)
+                .any(|&e| self.may_carry_ref_in(e, items, types, ty_subst, seen, &mut sub_cycle)),
+            TyData::Array { element, .. }
+            | TyData::ArrayConst { element, .. }
+            | TyData::Slice(element) => {
+                self.may_carry_ref_in(*element, items, types, ty_subst, seen, &mut sub_cycle)
             }
-            OpaqueKind::ForeignHandle
-            | OpaqueKind::CVoid
-            | OpaqueKind::ForeignCallback { .. }
-            | OpaqueKind::SyncCell(_)
-            | OpaqueKind::ScopeArena(_)
-            | OpaqueKind::PoolKey(_)
-            | OpaqueKind::AsyncTaskScope(_)
-            | OpaqueKind::AsyncTaskGroup => false,
-        },
-    };
-    seen.pop();
-    res
-}
-
-fn thir_ty_may_carry_scope_ptr(ty: Ty, items: &Items<'_>, types: &Types) -> bool {
-    let mut seen = Vec::new();
-    thir_ty_may_carry_scope_ptr_in(ty, items, types, None, &mut seen)
-}
-
-fn thir_ty_may_carry_scope_ptr_in(
-    ty: Ty,
-    items: &Items<'_>,
-    types: &Types,
-    ty_subst: Option<&[Ty]>,
-    seen: &mut Vec<Ty>,
-) -> bool {
-    let ty = types.shallow(ty);
-    if let TyData::Param(tp) = *types.data(ty)
-        && let Some(subst) = ty_subst
-    {
-        return subst
-            .get(tp as usize)
-            .is_some_and(|&m| thir_ty_may_carry_scope_ptr_in(m, items, types, None, seen));
-    }
-    if seen.contains(&ty) {
-        return false;
-    }
-    seen.push(ty);
-    let res = match types.data(ty) {
-        TyData::ScopePtr { .. }
-        | TyData::Param(_)
-        | TyData::SelfParam
-        | TyData::Assoc { .. }
-        | TyData::Closure { .. }
-        | TyData::ImplCallable { .. }
-        | TyData::OpaqueReturn { .. }
-        | TyData::Dyn { .. }
-        | TyData::DynCallable { .. }
-        | TyData::BoxDyn { .. } => true,
-        TyData::Ref { pointee, .. } => {
-            thir_ty_may_carry_scope_ptr_in(*pointee, items, types, ty_subst, seen)
-        }
-        TyData::Opaque(op) => match op {
-            OpaqueKind::ScopeArena(_) | OpaqueKind::PoolKey(_) => true,
-            OpaqueKind::Vec(inner)
-            | OpaqueKind::VecIntoIter(inner)
-            | OpaqueKind::Pool(inner)
-            | OpaqueKind::Cell(inner)
-            | OpaqueKind::Mutex(inner)
-            | OpaqueKind::MutexGuard(inner)
-            | OpaqueKind::AsyncTask { result: inner, .. }
-            | OpaqueKind::AsyncTaskReservation { result: inner, .. } => {
-                thir_ty_may_carry_scope_ptr_in(*inner, items, types, ty_subst, seen)
+            TyData::ErrorUnion { ok, err } => {
+                self.may_carry_ref_in(*ok, items, types, ty_subst, seen, &mut sub_cycle)
+                    || self.may_carry_ref_in(*err, items, types, ty_subst, seen, &mut sub_cycle)
             }
-            OpaqueKind::ForeignHandle
-            | OpaqueKind::CVoid
-            | OpaqueKind::ForeignCallback { .. }
-            | OpaqueKind::SyncCell(_)
-            | OpaqueKind::AsyncTaskScope(_)
-            | OpaqueKind::AsyncTaskGroup => false,
-        },
-        TyData::Tuple(elems) | TyData::Union(elems) => elems
-            .iter()
-            .any(|&e| thir_ty_may_carry_scope_ptr_in(e, items, types, ty_subst, seen)),
-        TyData::Array { element, .. }
-        | TyData::ArrayConst { element, .. }
-        | TyData::Slice(element) => {
-            thir_ty_may_carry_scope_ptr_in(*element, items, types, ty_subst, seen)
-        }
-        TyData::ErrorUnion { ok, err } => {
-            thir_ty_may_carry_scope_ptr_in(*ok, items, types, ty_subst, seen)
-                || thir_ty_may_carry_scope_ptr_in(*err, items, types, ty_subst, seen)
-        }
-        TyData::Adt {
-            adt, args, regions, ..
-        } => {
-            let def = items.adt(*adt);
-            if def.scope_addr.is_some() || !regions.is_empty() {
-                true
-            } else {
+            TyData::Adt { adt, args, .. } => {
                 let mapped_args: Vec<Ty> = args
                     .iter()
                     .map(|&a| {
@@ -515,28 +594,194 @@ fn thir_ty_may_carry_scope_ptr_in(
                         }
                     })
                     .collect();
+                let def = items.adt(*adt);
                 def.variants.iter().any(|v| {
                     v.fields.iter().any(|f| {
-                        thir_ty_may_carry_scope_ptr_in(f.ty, items, types, Some(&mapped_args), seen)
+                        self.may_carry_ref_in(
+                            f.ty,
+                            items,
+                            types,
+                            Some(&mapped_args),
+                            seen,
+                            &mut sub_cycle,
+                        )
                     })
                 })
             }
+            TyData::Opaque(op) => match op {
+                OpaqueKind::Vec(inner)
+                | OpaqueKind::VecIntoIter(inner)
+                | OpaqueKind::Pool(inner)
+                | OpaqueKind::Cell(inner)
+                | OpaqueKind::Mutex(inner)
+                | OpaqueKind::MutexGuard(inner)
+                | OpaqueKind::AsyncTask { result: inner, .. }
+                | OpaqueKind::AsyncTaskReservation { result: inner, .. } => {
+                    self.may_carry_ref_in(*inner, items, types, ty_subst, seen, &mut sub_cycle)
+                }
+                OpaqueKind::ForeignHandle
+                | OpaqueKind::CVoid
+                | OpaqueKind::ForeignCallback { .. }
+                | OpaqueKind::SyncCell(_)
+                | OpaqueKind::ScopeArena(_)
+                | OpaqueKind::PoolKey(_)
+                | OpaqueKind::AsyncTaskScope(_)
+                | OpaqueKind::AsyncTaskGroup => false,
+            },
+        };
+        seen.pop();
+        if ty_subst.is_none() && !sub_cycle {
+            self.set_ref(ty, res);
         }
-        TyData::Unit
-        | TyData::Bool
-        | TyData::Never
-        | TyData::Int(_)
-        | TyData::Float(_)
-        | TyData::RawPtr { .. }
-        | TyData::FnPtr { .. }
-        | TyData::ConstParam(_)
-        | TyData::ConstU32(_)
-        | TyData::Type
-        | TyData::Var(_)
-        | TyData::Error => false,
-    };
-    seen.pop();
-    res
+        *hit_cycle |= sub_cycle;
+        res
+    }
+
+    fn may_carry_scope_ptr(&mut self, ty: Ty, items: &Items<'_>, types: &Types) -> bool {
+        let ty = types.shallow(ty);
+        if let Some(v) = self.get_ptr(ty) {
+            return v;
+        }
+        let mut seen = Vec::new();
+        let mut hit_cycle = false;
+        let res = self.may_carry_scope_ptr_in(ty, items, types, None, &mut seen, &mut hit_cycle);
+        self.set_ptr(ty, res);
+        res
+    }
+
+    fn may_carry_scope_ptr_in(
+        &mut self,
+        ty: Ty,
+        items: &Items<'_>,
+        types: &Types,
+        ty_subst: Option<&[Ty]>,
+        seen: &mut Vec<Ty>,
+        hit_cycle: &mut bool,
+    ) -> bool {
+        let ty = types.shallow(ty);
+        if let TyData::Param(tp) = *types.data(ty)
+            && let Some(subst) = ty_subst
+        {
+            return subst.get(tp as usize).is_some_and(|&m| {
+                self.may_carry_scope_ptr_in(m, items, types, None, seen, hit_cycle)
+            });
+        }
+        if ty_subst.is_none()
+            && let Some(v) = self.get_ptr(ty)
+        {
+            return v;
+        }
+        if seen.contains(&ty) {
+            *hit_cycle = true;
+            return false;
+        }
+        seen.push(ty);
+        let mut sub_cycle = false;
+        let res = match types.data(ty) {
+            TyData::ScopePtr { .. }
+            | TyData::Param(_)
+            | TyData::SelfParam
+            | TyData::Assoc { .. }
+            | TyData::Closure { .. }
+            | TyData::ImplCallable { .. }
+            | TyData::OpaqueReturn { .. }
+            | TyData::Dyn { .. }
+            | TyData::DynCallable { .. }
+            | TyData::BoxDyn { .. } => true,
+            TyData::Ref { pointee, .. } => {
+                self.may_carry_scope_ptr_in(*pointee, items, types, ty_subst, seen, &mut sub_cycle)
+            }
+            TyData::Opaque(op) => match op {
+                OpaqueKind::ScopeArena(_) | OpaqueKind::PoolKey(_) => true,
+                OpaqueKind::Vec(inner)
+                | OpaqueKind::VecIntoIter(inner)
+                | OpaqueKind::Pool(inner)
+                | OpaqueKind::Cell(inner)
+                | OpaqueKind::Mutex(inner)
+                | OpaqueKind::MutexGuard(inner)
+                | OpaqueKind::AsyncTask { result: inner, .. }
+                | OpaqueKind::AsyncTaskReservation { result: inner, .. } => self
+                    .may_carry_scope_ptr_in(*inner, items, types, ty_subst, seen, &mut sub_cycle),
+                OpaqueKind::ForeignHandle
+                | OpaqueKind::CVoid
+                | OpaqueKind::ForeignCallback { .. }
+                | OpaqueKind::SyncCell(_)
+                | OpaqueKind::AsyncTaskScope(_)
+                | OpaqueKind::AsyncTaskGroup => false,
+            },
+            TyData::Tuple(elems) | TyData::Union(elems) => elems.iter().any(|&e| {
+                self.may_carry_scope_ptr_in(e, items, types, ty_subst, seen, &mut sub_cycle)
+            }),
+            TyData::Array { element, .. }
+            | TyData::ArrayConst { element, .. }
+            | TyData::Slice(element) => {
+                self.may_carry_scope_ptr_in(*element, items, types, ty_subst, seen, &mut sub_cycle)
+            }
+            TyData::ErrorUnion { ok, err } => {
+                self.may_carry_scope_ptr_in(*ok, items, types, ty_subst, seen, &mut sub_cycle)
+                    || self.may_carry_scope_ptr_in(
+                        *err,
+                        items,
+                        types,
+                        ty_subst,
+                        seen,
+                        &mut sub_cycle,
+                    )
+            }
+            TyData::Adt {
+                adt, args, regions, ..
+            } => {
+                let def = items.adt(*adt);
+                if def.scope_addr.is_some() || !regions.is_empty() {
+                    true
+                } else {
+                    let mapped_args: Vec<Ty> = args
+                        .iter()
+                        .map(|&a| {
+                            let s = types.shallow(a);
+                            if let TyData::Param(tp) = *types.data(s)
+                                && let Some(ts) = ty_subst
+                            {
+                                ts.get(tp as usize).copied().unwrap_or(s)
+                            } else {
+                                s
+                            }
+                        })
+                        .collect();
+                    def.variants.iter().any(|v| {
+                        v.fields.iter().any(|f| {
+                            self.may_carry_scope_ptr_in(
+                                f.ty,
+                                items,
+                                types,
+                                Some(&mapped_args),
+                                seen,
+                                &mut sub_cycle,
+                            )
+                        })
+                    })
+                }
+            }
+            TyData::Unit
+            | TyData::Bool
+            | TyData::Never
+            | TyData::Int(_)
+            | TyData::Float(_)
+            | TyData::RawPtr { .. }
+            | TyData::FnPtr { .. }
+            | TyData::ConstParam(_)
+            | TyData::ConstU32(_)
+            | TyData::Type
+            | TyData::Var(_)
+            | TyData::Error => false,
+        };
+        seen.pop();
+        if ty_subst.is_none() && !sub_cycle {
+            self.set_ptr(ty, res);
+        }
+        *hit_cycle |= sub_cycle;
+        res
+    }
 }
 
 fn thir_ty_is_scope_owner(ty: Ty, items: &Items<'_>, types: &Types) -> bool {
@@ -637,7 +882,12 @@ fn thir_ty_is_shared_dyn_fn_ref(ty: Ty, types: &Types) -> bool {
     )
 }
 
-fn is_writable_ref_arg_ty(ty: Ty, items: &Items<'_>, types: &Types) -> Option<(bool, bool)> {
+fn is_writable_ref_arg_ty(
+    ty: Ty,
+    items: &Items<'_>,
+    types: &Types,
+    ty_cache: &mut TyCarryCache,
+) -> Option<(bool, bool)> {
     let TyData::Ref {
         mutable, pointee, ..
     } = *types.data(types.shallow(ty))
@@ -655,8 +905,8 @@ fn is_writable_ref_arg_ty(ty: Ty, items: &Items<'_>, types: &Types) -> Option<(b
     if !writable {
         return None;
     }
-    let dst_ptr = thir_ty_may_carry_scope_ptr(pointee, items, types);
-    let dst_ref = thir_ty_may_carry_ref(pointee, items, types);
+    let dst_ptr = ty_cache.may_carry_scope_ptr(pointee, items, types);
+    let dst_ref = ty_cache.may_carry_ref(pointee, items, types);
     if dst_ptr || dst_ref {
         Some((dst_ptr, dst_ref))
     } else {
@@ -1061,28 +1311,72 @@ struct MiniBlock {
 struct MiniCfg {
     num_slots: usize,
     blocks: Vec<MiniBlock>,
+    /// Reachable blocks in Reverse Post-Order (optimal for forward dataflow).
+    rpo_order: Vec<usize>,
+    /// Map from block index to RPO rank (`usize::MAX` if unreachable from block 0).
+    rpo_rank: Vec<usize>,
+    /// True iff at least one emitted `MiniOp::Call` has `may_suspend == true`.
+    has_suspend_call: bool,
     /// Precomputed slots live *during* each suspending `MiniOp::Call` (at `(block_idx, op_idx)`),
     /// excluding `call.dst`.
     call_live_during: HashMap<(usize, usize), Vec<MiniSlot>>,
 }
 
 impl MiniCfg {
+    fn compute_rpo(blocks: &[MiniBlock]) -> (Vec<usize>, Vec<usize>) {
+        let n = blocks.len();
+        let mut visited = vec![false; n];
+        let mut postorder = Vec::with_capacity(n);
+        let mut stack: Vec<(usize, usize)> = Vec::new();
+        if n > 0 {
+            visited[0] = true;
+            stack.push((0, 0));
+        }
+        while let Some((u, edge_idx)) = stack.last_mut() {
+            let u_val = *u;
+            let succs = &blocks[u_val].succs;
+            if *edge_idx < succs.len() {
+                let v = succs[*edge_idx];
+                *edge_idx += 1;
+                if v < n && !visited[v] {
+                    visited[v] = true;
+                    stack.push((v, 0));
+                }
+            } else {
+                postorder.push(u_val);
+                stack.pop();
+            }
+        }
+        postorder.reverse();
+        let mut rpo_rank = vec![usize::MAX; n];
+        for (rank, &bb) in postorder.iter().enumerate() {
+            rpo_rank[bb] = rank;
+        }
+        (postorder, rpo_rank)
+    }
+
     fn compute_liveness(&mut self) {
+        if !self.has_suspend_call {
+            return;
+        }
         let n = self.blocks.len();
-        let mut live_in: Vec<BitSet> = vec![BitSet::default(); n];
-        let mut live_out: Vec<BitSet> = vec![BitSet::default(); n];
+        let words = self.num_slots.div_ceil(64);
+        let mut live_in: Vec<BitSet> = vec![BitSet::with_words(words); n];
+        let mut live_out: Vec<BitSet> = vec![BitSet::with_words(words); n];
+        let mut out = BitSet::with_words(words);
+        let mut cur = BitSet::with_words(words);
 
         let mut changed = true;
         while changed {
             changed = false;
-            for bi in (0..n).rev() {
-                let mut out = BitSet::default();
+            for &bi in self.rpo_order.iter().rev() {
+                out.clear();
                 for &succ in &self.blocks[bi].succs {
                     if succ < n {
                         out.union_with(&live_in[succ]);
                     }
                 }
-                let mut cur = out.clone();
+                cur.copy_from(&out);
                 for op in self.blocks[bi].ops.iter().rev() {
                     if let Some(d) = op.strong_def() {
                         cur.remove(d);
@@ -1092,18 +1386,18 @@ impl MiniCfg {
                     });
                 }
                 if live_out[bi] != out {
-                    live_out[bi] = out;
+                    live_out[bi].copy_from(&out);
                 }
                 if live_in[bi] != cur {
-                    live_in[bi] = cur;
+                    live_in[bi].copy_from(&cur);
                     changed = true;
                 }
             }
         }
 
         self.call_live_during.clear();
-        for bi in 0..n {
-            let mut cur = live_out[bi].clone();
+        for &bi in &self.rpo_order {
+            cur.copy_from(&live_out[bi]);
             for (oi, op) in self.blocks[bi].ops.iter().enumerate().rev() {
                 if let MiniOp::Call {
                     dst,
@@ -1158,10 +1452,11 @@ struct MiniLoopFrame {
     frame_depth: usize,
 }
 
-struct MiniCfgBuilder<'a> {
+struct MiniCfgBuilder<'a, 'c> {
     owner_fn: usize,
     items: &'a Items<'a>,
     types: &'a Types,
+    ty_cache: &'c mut TyCarryCache,
     summaries: &'a [ModuleSuspendSummary],
     fn_uncond_susp: &'a [bool],
     cl_may_susp: &'a [Vec<bool>],
@@ -1173,14 +1468,16 @@ struct MiniCfgBuilder<'a> {
     loop_stack: Vec<MiniLoopFrame>,
     frames: Vec<MiniScopeFrame<'a>>,
     in_defer_unwind: bool,
+    has_suspend_call: bool,
 }
 
-impl<'a> MiniCfgBuilder<'a> {
+impl<'a, 'c> MiniCfgBuilder<'a, 'c> {
     #[allow(clippy::too_many_arguments)]
     fn build(
         owner_fn: usize,
         items: &'a Items<'a>,
         types: &'a Types,
+        ty_cache: &'c mut TyCarryCache,
         summaries: &'a [ModuleSuspendSummary],
         fn_uncond_susp: &'a [bool],
         cl_may_susp: &'a [Vec<bool>],
@@ -1192,6 +1489,7 @@ impl<'a> MiniCfgBuilder<'a> {
             owner_fn,
             items,
             types,
+            ty_cache,
             summaries,
             fn_uncond_susp,
             cl_may_susp,
@@ -1203,6 +1501,7 @@ impl<'a> MiniCfgBuilder<'a> {
             loop_stack: Vec::new(),
             frames: Vec::new(),
             in_defer_unwind: false,
+            has_suspend_call: false,
         };
         let tail = b.lower_expr(body);
         if b.cur_bb.is_some() {
@@ -1212,9 +1511,13 @@ impl<'a> MiniCfgBuilder<'a> {
                 b.cur_bb = None;
             }
         }
+        let (rpo_order, rpo_rank) = MiniCfg::compute_rpo(&b.blocks);
         let mut cfg = MiniCfg {
             num_slots: b.next_slot,
             blocks: b.blocks,
+            rpo_order,
+            rpo_rank,
+            has_suspend_call: b.has_suspend_call,
             call_live_during: HashMap::new(),
         };
         cfg.compute_liveness();
@@ -1235,6 +1538,15 @@ impl<'a> MiniCfgBuilder<'a> {
 
     fn emit(&mut self, op: MiniOp) {
         if let Some(bb) = self.cur_bb {
+            if matches!(
+                op,
+                MiniOp::Call {
+                    may_suspend: true,
+                    ..
+                }
+            ) {
+                self.has_suspend_call = true;
+            }
             self.blocks[bb].ops.push(op);
         }
     }
@@ -1494,8 +1806,10 @@ impl<'a> MiniCfgBuilder<'a> {
             PatKind::Binding(lid) => {
                 let dst = lid.0 as usize;
                 let dst_ty = self.slot_ty(dst).unwrap_or(pat.ty);
-                let carry_ptr = thir_ty_may_carry_scope_ptr(dst_ty, self.items, self.types);
-                let carry_borrow = thir_ty_may_carry_ref(dst_ty, self.items, self.types);
+                let carry_ptr = self
+                    .ty_cache
+                    .may_carry_scope_ptr(dst_ty, self.items, self.types);
+                let carry_borrow = self.ty_cache.may_carry_ref(dst_ty, self.items, self.types);
                 self.emit(MiniOp::Assign {
                     dst,
                     rhs: MiniRhs::CopyOrigin {
@@ -1510,6 +1824,9 @@ impl<'a> MiniCfgBuilder<'a> {
             PatKind::RefBinding { local, .. } => {
                 let dst = local.0 as usize;
                 let dst_ty = self.slot_ty(dst).unwrap_or(pat.ty);
+                let carry_ptr = self
+                    .ty_cache
+                    .may_carry_scope_ptr(dst_ty, self.items, self.types);
                 self.emit(MiniOp::Assign {
                     dst,
                     rhs: MiniRhs::BorrowPlace {
@@ -1519,7 +1836,7 @@ impl<'a> MiniCfgBuilder<'a> {
                         base_is_scope_owner: root_is_scope_owner,
                         is_arena_ref: thir_ty_is_arena_ref(dst_ty, self.types),
                         is_shared_dyn_fn: thir_ty_is_shared_dyn_fn_ref(dst_ty, self.types),
-                        carry_ptr: thir_ty_may_carry_scope_ptr(dst_ty, self.items, self.types),
+                        carry_ptr,
                     },
                     strong: true,
                 });
@@ -1543,8 +1860,10 @@ impl<'a> MiniCfgBuilder<'a> {
     }
 
     fn lower_expr(&mut self, expr: &'a Expr) -> MiniSlot {
-        let carry_ptr = thir_ty_may_carry_scope_ptr(expr.ty, self.items, self.types);
-        let carry_borrow = thir_ty_may_carry_ref(expr.ty, self.items, self.types);
+        let carry_ptr = self
+            .ty_cache
+            .may_carry_scope_ptr(expr.ty, self.items, self.types);
+        let carry_borrow = self.ty_cache.may_carry_ref(expr.ty, self.items, self.types);
 
         match &expr.kind {
             ExprKind::Lit(_)
@@ -2122,7 +2441,9 @@ impl<'a> MiniCfgBuilder<'a> {
                 let mut writable_args = Vec::new();
                 for a in args {
                     let s = self.lower_expr(a);
-                    if let Some((dp, dr)) = is_writable_ref_arg_ty(a.ty, self.items, self.types) {
+                    if let Some((dp, dr)) =
+                        is_writable_ref_arg_ty(a.ty, self.items, self.types, self.ty_cache)
+                    {
                         writable_args.push((s, dp, dr));
                     }
                     arg_slots.push(s);
@@ -2168,7 +2489,9 @@ impl<'a> MiniCfgBuilder<'a> {
                 let mut writable_args = Vec::new();
                 for a in args {
                     let s = self.lower_expr(a);
-                    if let Some((dp, dr)) = is_writable_ref_arg_ty(a.ty, self.items, self.types) {
+                    if let Some((dp, dr)) =
+                        is_writable_ref_arg_ty(a.ty, self.items, self.types, self.ty_cache)
+                    {
                         writable_args.push((s, dp, dr));
                     }
                     arg_slots.push(s);
@@ -2207,7 +2530,9 @@ impl<'a> MiniCfgBuilder<'a> {
                 let mut writable_args = Vec::new();
                 for a in args {
                     let s = self.lower_expr(a);
-                    if let Some((dp, dr)) = is_writable_ref_arg_ty(a.ty, self.items, self.types) {
+                    if let Some((dp, dr)) =
+                        is_writable_ref_arg_ty(a.ty, self.items, self.types, self.ty_cache)
+                    {
                         writable_args.push((s, dp, dr));
                     }
                     arg_slots.push(s);
@@ -2238,7 +2563,9 @@ impl<'a> MiniCfgBuilder<'a> {
                 let mut writable_args = Vec::new();
                 for a in args {
                     let s = self.lower_expr(a);
-                    if let Some((dp, dr)) = is_writable_ref_arg_ty(a.ty, self.items, self.types) {
+                    if let Some((dp, dr)) =
+                        is_writable_ref_arg_ty(a.ty, self.items, self.types, self.ty_cache)
+                    {
                         writable_args.push((s, dp, dr));
                     }
                     arg_slots.push(s);
@@ -2264,7 +2591,9 @@ impl<'a> MiniCfgBuilder<'a> {
                 let mut writable_args = Vec::new();
                 for a in args {
                     let s = self.lower_expr(a);
-                    if let Some((dp, dr)) = is_writable_ref_arg_ty(a.ty, self.items, self.types) {
+                    if let Some((dp, dr)) =
+                        is_writable_ref_arg_ty(a.ty, self.items, self.types, self.ty_cache)
+                    {
                         writable_args.push((s, dp, dr));
                     }
                     arg_slots.push(s);
@@ -2658,6 +2987,9 @@ impl<'a> MiniCfgBuilder<'a> {
                     for &(orig_l, guard_l) in &arm.guard_refs {
                         let dst = guard_l.0 as usize;
                         let dst_ty = self.slot_ty(dst);
+                        let g_carry_ptr = dst_ty.is_some_and(|t| {
+                            self.ty_cache.may_carry_scope_ptr(t, self.items, self.types)
+                        });
                         self.emit(MiniOp::Assign {
                             dst,
                             rhs: MiniRhs::BorrowPlace {
@@ -2669,9 +3001,7 @@ impl<'a> MiniCfgBuilder<'a> {
                                     .is_some_and(|t| thir_ty_is_arena_ref(t, self.types)),
                                 is_shared_dyn_fn: dst_ty
                                     .is_some_and(|t| thir_ty_is_shared_dyn_fn_ref(t, self.types)),
-                                carry_ptr: dst_ty.is_some_and(|t| {
-                                    thir_ty_may_carry_scope_ptr(t, self.items, self.types)
-                                }),
+                                carry_ptr: g_carry_ptr,
                             },
                             strong: true,
                         });
@@ -2904,8 +3234,10 @@ impl<'a> MiniCfgBuilder<'a> {
                     });
                 } else {
                     let dst_ty = self.slot_ty(p.root).unwrap_or(place.ty);
-                    let dst_ptr = thir_ty_may_carry_scope_ptr(dst_ty, self.items, self.types);
-                    let dst_ref = thir_ty_may_carry_ref(dst_ty, self.items, self.types);
+                    let dst_ptr = self
+                        .ty_cache
+                        .may_carry_scope_ptr(dst_ty, self.items, self.types);
+                    let dst_ref = self.ty_cache.may_carry_ref(dst_ty, self.items, self.types);
                     self.emit(MiniOp::Assign {
                         dst: p.root,
                         rhs: MiniRhs::CopyOrigin {
@@ -2963,8 +3295,10 @@ impl<'a> MiniCfgBuilder<'a> {
                     });
                 } else {
                     let dst_ty = self.slot_ty(p.root).unwrap_or(place.ty);
-                    let dst_ptr = thir_ty_may_carry_scope_ptr(dst_ty, self.items, self.types);
-                    let dst_ref = thir_ty_may_carry_ref(dst_ty, self.items, self.types);
+                    let dst_ptr = self
+                        .ty_cache
+                        .may_carry_scope_ptr(dst_ty, self.items, self.types);
+                    let dst_ref = self.ty_cache.may_carry_ref(dst_ty, self.items, self.types);
                     self.emit(MiniOp::Assign {
                         dst: p.root,
                         rhs: MiniRhs::CopyOrigin {
@@ -2987,121 +3321,247 @@ impl<'a> MiniCfgBuilder<'a> {
 }
 
 #[derive(Default, Clone, PartialEq, Eq)]
+struct SlotOriginOverflow {
+    ptr_regions: BitSet,
+    ptr_params: BitSet,
+    ptr_captures: BitSet,
+    borrow_regions: BitSet,
+    borrow_from_ptr_params: BitSet,
+    borrow_from_ptr_captures: BitSet,
+    borrow_params: BitSet,
+    borrow_captures: BitSet,
+}
+
+#[derive(Default, Clone, PartialEq, Eq)]
 struct SlotOrigin {
-    ptr_regions: BTreeSet<u32>,
-    ptr_params: BTreeSet<usize>,
-    ptr_captures: BTreeSet<usize>,
-    borrow_regions: BTreeSet<u32>,
-    borrow_from_ptr_params: BTreeSet<usize>,
-    borrow_from_ptr_captures: BTreeSet<usize>,
-    borrow_params: BTreeSet<usize>,
-    borrow_captures: BTreeSet<usize>,
-    ref_targets: BTreeSet<usize>,
+    ptr_regions: u64,
+    ptr_params: u64,
+    ptr_captures: u64,
+    borrow_regions: u64,
+    borrow_from_ptr_params: u64,
+    borrow_from_ptr_captures: u64,
+    borrow_params: u64,
+    borrow_captures: u64,
+    overflow: Option<Box<SlotOriginOverflow>>,
+    ref_targets: SmallBitSet,
 }
 
 impl SlotOrigin {
+    #[inline]
+    fn insert_ptr_region(&mut self, r: u32) {
+        let idx = r as usize;
+        if idx < 64 {
+            self.ptr_regions |= 1u64 << idx;
+        } else {
+            self.overflow
+                .get_or_insert_with(Default::default)
+                .ptr_regions
+                .insert(idx);
+        }
+    }
+
+    #[inline]
+    fn insert_ptr_param(&mut self, p: usize) {
+        if p < 64 {
+            self.ptr_params |= 1u64 << p;
+        } else {
+            self.overflow
+                .get_or_insert_with(Default::default)
+                .ptr_params
+                .insert(p);
+        }
+    }
+
+    #[inline]
+    fn insert_ptr_capture(&mut self, c: usize) {
+        if c < 64 {
+            self.ptr_captures |= 1u64 << c;
+        } else {
+            self.overflow
+                .get_or_insert_with(Default::default)
+                .ptr_captures
+                .insert(c);
+        }
+    }
+
+    #[inline]
+    fn insert_borrow_region(&mut self, r: u32) {
+        let idx = r as usize;
+        if idx < 64 {
+            self.borrow_regions |= 1u64 << idx;
+        } else {
+            self.overflow
+                .get_or_insert_with(Default::default)
+                .borrow_regions
+                .insert(idx);
+        }
+    }
+
+    #[inline]
+    fn insert_borrow_param(&mut self, p: usize) {
+        if p < 64 {
+            self.borrow_params |= 1u64 << p;
+        } else {
+            self.overflow
+                .get_or_insert_with(Default::default)
+                .borrow_params
+                .insert(p);
+        }
+    }
+
+    #[inline]
+    fn insert_borrow_capture(&mut self, c: usize) {
+        if c < 64 {
+            self.borrow_captures |= 1u64 << c;
+        } else {
+            self.overflow
+                .get_or_insert_with(Default::default)
+                .borrow_captures
+                .insert(c);
+        }
+    }
+
+    #[inline]
     fn union_with(&mut self, other: &Self) -> bool {
         let mut changed = false;
-        changed |= extend_changed(&mut self.ptr_regions, &other.ptr_regions);
-        changed |= extend_changed(&mut self.ptr_params, &other.ptr_params);
-        changed |= extend_changed(&mut self.ptr_captures, &other.ptr_captures);
-        changed |= extend_changed(&mut self.borrow_regions, &other.borrow_regions);
-        changed |= extend_changed(
-            &mut self.borrow_from_ptr_params,
-            &other.borrow_from_ptr_params,
-        );
-        changed |= extend_changed(
-            &mut self.borrow_from_ptr_captures,
-            &other.borrow_from_ptr_captures,
-        );
-        changed |= extend_changed(&mut self.borrow_params, &other.borrow_params);
-        changed |= extend_changed(&mut self.borrow_captures, &other.borrow_captures);
-        changed |= extend_changed(&mut self.ref_targets, &other.ref_targets);
+        macro_rules! or_u64 {
+            ($field:ident) => {
+                let next = self.$field | other.$field;
+                if next != self.$field {
+                    self.$field = next;
+                    changed = true;
+                }
+            };
+        }
+        or_u64!(ptr_regions);
+        or_u64!(ptr_params);
+        or_u64!(ptr_captures);
+        or_u64!(borrow_regions);
+        or_u64!(borrow_from_ptr_params);
+        or_u64!(borrow_from_ptr_captures);
+        or_u64!(borrow_params);
+        or_u64!(borrow_captures);
+        if let Some(ov) = &other.overflow {
+            let dst = self.overflow.get_or_insert_with(Default::default);
+            changed |= dst.ptr_regions.union_with(&ov.ptr_regions);
+            changed |= dst.ptr_params.union_with(&ov.ptr_params);
+            changed |= dst.ptr_captures.union_with(&ov.ptr_captures);
+            changed |= dst.borrow_regions.union_with(&ov.borrow_regions);
+            changed |= dst
+                .borrow_from_ptr_params
+                .union_with(&ov.borrow_from_ptr_params);
+            changed |= dst
+                .borrow_from_ptr_captures
+                .union_with(&ov.borrow_from_ptr_captures);
+            changed |= dst.borrow_params.union_with(&ov.borrow_params);
+            changed |= dst.borrow_captures.union_with(&ov.borrow_captures);
+        }
+        changed |= self.ref_targets.union_with(&other.ref_targets);
         changed
     }
 
+    #[inline]
     fn union_ptrs_from(&mut self, other: &Self) {
-        self.ptr_regions.extend(other.ptr_regions.iter().copied());
-        self.ptr_params.extend(other.ptr_params.iter().copied());
-        self.ptr_captures.extend(other.ptr_captures.iter().copied());
+        self.ptr_regions |= other.ptr_regions;
+        self.ptr_params |= other.ptr_params;
+        self.ptr_captures |= other.ptr_captures;
+        if let Some(ov) = &other.overflow {
+            let dst = self.overflow.get_or_insert_with(Default::default);
+            dst.ptr_regions.union_with(&ov.ptr_regions);
+            dst.ptr_params.union_with(&ov.ptr_params);
+            dst.ptr_captures.union_with(&ov.ptr_captures);
+        }
     }
 
+    #[inline]
     fn union_borrows_from(&mut self, other: &Self) {
-        self.borrow_regions
-            .extend(other.borrow_regions.iter().copied());
-        self.borrow_from_ptr_params
-            .extend(other.borrow_from_ptr_params.iter().copied());
-        self.borrow_from_ptr_captures
-            .extend(other.borrow_from_ptr_captures.iter().copied());
-        self.borrow_params
-            .extend(other.borrow_params.iter().copied());
-        self.borrow_captures
-            .extend(other.borrow_captures.iter().copied());
+        self.borrow_regions |= other.borrow_regions;
+        self.borrow_from_ptr_params |= other.borrow_from_ptr_params;
+        self.borrow_from_ptr_captures |= other.borrow_from_ptr_captures;
+        self.borrow_params |= other.borrow_params;
+        self.borrow_captures |= other.borrow_captures;
+        if let Some(ov) = &other.overflow {
+            let dst = self.overflow.get_or_insert_with(Default::default);
+            dst.borrow_regions.union_with(&ov.borrow_regions);
+            dst.borrow_from_ptr_params
+                .union_with(&ov.borrow_from_ptr_params);
+            dst.borrow_from_ptr_captures
+                .union_with(&ov.borrow_from_ptr_captures);
+            dst.borrow_params.union_with(&ov.borrow_params);
+            dst.borrow_captures.union_with(&ov.borrow_captures);
+        }
     }
 
+    #[inline]
     fn promote_ptrs_to_borrows_from(&mut self, other: &Self) {
-        self.borrow_regions
-            .extend(other.ptr_regions.iter().copied());
-        self.borrow_from_ptr_params
-            .extend(other.ptr_params.iter().copied());
-        self.borrow_from_ptr_captures
-            .extend(other.ptr_captures.iter().copied());
+        self.borrow_regions |= other.ptr_regions;
+        self.borrow_from_ptr_params |= other.ptr_params;
+        self.borrow_from_ptr_captures |= other.ptr_captures;
+        if let Some(ov) = &other.overflow {
+            let dst = self.overflow.get_or_insert_with(Default::default);
+            dst.borrow_regions.union_with(&ov.ptr_regions);
+            dst.borrow_from_ptr_params.union_with(&ov.ptr_params);
+            dst.borrow_from_ptr_captures.union_with(&ov.ptr_captures);
+        }
     }
-}
-
-fn extend_changed<T: Ord + Copy>(dst: &mut BTreeSet<T>, src: &BTreeSet<T>) -> bool {
-    let before = dst.len();
-    dst.extend(src.iter().copied());
-    dst.len() != before
 }
 
 #[derive(Default, Clone, PartialEq, Eq)]
 struct BodyDomainSummary {
-    pins_param_ptr_domain: BTreeSet<usize>,
-    pins_param_borrow: BTreeSet<usize>,
-    pins_capture_ptr_domain: BTreeSet<usize>,
-    pins_capture_borrow: BTreeSet<usize>,
+    pins_param_ptr_domain: SmallBitSet,
+    pins_param_borrow: SmallBitSet,
+    pins_capture_ptr_domain: SmallBitSet,
+    pins_capture_borrow: SmallBitSet,
 
-    returns_param_ptr: BTreeSet<usize>,
-    returns_param_borrow_from_ptr: BTreeSet<usize>,
-    returns_param_borrow: BTreeSet<usize>,
-    returns_capture_ptr: BTreeSet<usize>,
-    returns_capture_borrow_from_ptr: BTreeSet<usize>,
-    returns_capture_borrow: BTreeSet<usize>,
+    returns_param_ptr: SmallBitSet,
+    returns_param_borrow_from_ptr: SmallBitSet,
+    returns_param_borrow: SmallBitSet,
+    returns_capture_ptr: SmallBitSet,
+    returns_capture_borrow_from_ptr: SmallBitSet,
+    returns_capture_borrow: SmallBitSet,
 
-    pinned_regions: BTreeSet<u32>,
-    pinned_params: BTreeSet<usize>,
-    returned_regions: BTreeSet<u32>,
-    returned_borrow_from_ptr_params: BTreeSet<usize>,
-    returned_params: BTreeSet<usize>,
+    pinned_regions: SmallBitSet,
+    pinned_params: SmallBitSet,
+    returned_regions: SmallBitSet,
+    returned_borrow_from_ptr_params: SmallBitSet,
+    returned_params: SmallBitSet,
 }
 
-fn transitive_targets(slots: &[SlotOrigin], start: MiniSlot) -> BTreeSet<usize> {
-    let mut out = BTreeSet::new();
-    if start >= slots.len() {
+fn transitive_targets(slots: &[SlotOrigin], start: MiniSlot) -> SmallBitSet {
+    let mut out = SmallBitSet::default();
+    if start >= slots.len() || slots[start].ref_targets.is_empty() {
         return out;
     }
-    let mut stack: Vec<usize> = slots[start].ref_targets.iter().copied().collect();
+    let mut stack: Vec<usize> = Vec::new();
+    slots[start].ref_targets.for_each(|t| stack.push(t));
     while let Some(t) = stack.pop() {
         if t < slots.len() && out.insert(t) {
-            for &nxt in &slots[t].ref_targets {
-                if !out.contains(&nxt) {
+            slots[t].ref_targets.for_each(|nxt| {
+                if !out.contains(nxt) {
                     stack.push(nxt);
                 }
-            }
+            });
         }
     }
     out
 }
 
+#[inline]
 fn gather_container(slots: &[SlotOrigin], root: MiniSlot) -> SlotOrigin {
-    let mut out = slots.get(root).cloned().unwrap_or_default();
-    for t in transitive_targets(slots, root) {
-        out.union_with(&slots[t]);
+    let Some(base) = slots.get(root) else {
+        return SlotOrigin::default();
+    };
+    let mut out = base.clone();
+    if !base.ref_targets.is_empty() {
+        let targets = transitive_targets(slots, root);
+        targets.for_each(|t| {
+            out.union_with(&slots[t]);
+        });
     }
     out
 }
 
+#[inline]
 fn gather_with_deref(slots: &[SlotOrigin], root: MiniSlot, from_deref: bool) -> SlotOrigin {
     if from_deref {
         gather_container(slots, root)
@@ -3110,70 +3570,94 @@ fn gather_with_deref(slots: &[SlotOrigin], root: MiniSlot, from_deref: bool) -> 
     }
 }
 
+#[inline]
 fn pin_origin(sum: &mut BodyDomainSummary, orig: &SlotOrigin) {
+    let ov = orig.overflow.as_deref();
     sum.pinned_regions
-        .extend(orig.borrow_regions.iter().copied());
-    sum.pins_param_ptr_domain
-        .extend(orig.borrow_from_ptr_params.iter().copied());
-    sum.pins_capture_ptr_domain
-        .extend(orig.borrow_from_ptr_captures.iter().copied());
-    sum.pinned_params.extend(orig.borrow_params.iter().copied());
+        .union_u64_and_overflow(orig.borrow_regions, ov.map(|o| &o.borrow_regions));
+    sum.pins_param_ptr_domain.union_u64_and_overflow(
+        orig.borrow_from_ptr_params,
+        ov.map(|o| &o.borrow_from_ptr_params),
+    );
+    sum.pins_capture_ptr_domain.union_u64_and_overflow(
+        orig.borrow_from_ptr_captures,
+        ov.map(|o| &o.borrow_from_ptr_captures),
+    );
+    sum.pinned_params
+        .union_u64_and_overflow(orig.borrow_params, ov.map(|o| &o.borrow_params));
     sum.pins_param_borrow
-        .extend(orig.borrow_params.iter().copied());
+        .union_u64_and_overflow(orig.borrow_params, ov.map(|o| &o.borrow_params));
     sum.pins_capture_borrow
-        .extend(orig.borrow_captures.iter().copied());
+        .union_u64_and_overflow(orig.borrow_captures, ov.map(|o| &o.borrow_captures));
 }
 
+#[inline]
 fn pin_ptr_domain_of(sum: &mut BodyDomainSummary, orig: &SlotOrigin) {
-    sum.pinned_regions.extend(orig.ptr_regions.iter().copied());
+    let ov = orig.overflow.as_deref();
+    sum.pinned_regions
+        .union_u64_and_overflow(orig.ptr_regions, ov.map(|o| &o.ptr_regions));
     sum.pins_param_ptr_domain
-        .extend(orig.ptr_params.iter().copied());
+        .union_u64_and_overflow(orig.ptr_params, ov.map(|o| &o.ptr_params));
     sum.pins_capture_ptr_domain
-        .extend(orig.ptr_captures.iter().copied());
+        .union_u64_and_overflow(orig.ptr_captures, ov.map(|o| &o.ptr_captures));
 }
 
+#[inline]
 fn record_return_origin(sum: &mut BodyDomainSummary, orig: &SlotOrigin) {
+    let ov = orig.overflow.as_deref();
     sum.returns_param_ptr
-        .extend(orig.ptr_params.iter().copied());
+        .union_u64_and_overflow(orig.ptr_params, ov.map(|o| &o.ptr_params));
     sum.returns_capture_ptr
-        .extend(orig.ptr_captures.iter().copied());
-    sum.returns_param_borrow_from_ptr
-        .extend(orig.borrow_from_ptr_params.iter().copied());
-    sum.returns_capture_borrow_from_ptr
-        .extend(orig.borrow_from_ptr_captures.iter().copied());
+        .union_u64_and_overflow(orig.ptr_captures, ov.map(|o| &o.ptr_captures));
+    sum.returns_param_borrow_from_ptr.union_u64_and_overflow(
+        orig.borrow_from_ptr_params,
+        ov.map(|o| &o.borrow_from_ptr_params),
+    );
+    sum.returns_capture_borrow_from_ptr.union_u64_and_overflow(
+        orig.borrow_from_ptr_captures,
+        ov.map(|o| &o.borrow_from_ptr_captures),
+    );
     sum.returns_param_borrow
-        .extend(orig.borrow_params.iter().copied());
+        .union_u64_and_overflow(orig.borrow_params, ov.map(|o| &o.borrow_params));
     sum.returns_capture_borrow
-        .extend(orig.borrow_captures.iter().copied());
+        .union_u64_and_overflow(orig.borrow_captures, ov.map(|o| &o.borrow_captures));
 
     sum.returned_regions
-        .extend(orig.borrow_regions.iter().copied());
-    sum.returned_borrow_from_ptr_params
-        .extend(orig.borrow_from_ptr_params.iter().copied());
+        .union_u64_and_overflow(orig.borrow_regions, ov.map(|o| &o.borrow_regions));
+    sum.returned_borrow_from_ptr_params.union_u64_and_overflow(
+        orig.borrow_from_ptr_params,
+        ov.map(|o| &o.borrow_from_ptr_params),
+    );
     sum.returned_params
-        .extend(orig.borrow_params.iter().copied());
+        .union_u64_and_overflow(orig.borrow_params, ov.map(|o| &o.borrow_params));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn analyze_cfg(
     cfg: &MiniCfg,
-    init_slots: Vec<SlotOrigin>,
+    init_slots: &[SlotOrigin],
     fn_summaries: &[BodyDomainSummary],
     cl_summaries: &[Vec<BodyDomainSummary>],
     thir_present: &[bool],
     fn_closure_caps: &mut HashMap<(usize, usize), Vec<SlotOrigin>>,
+    caps_grew: &mut Vec<(usize, usize)>,
 ) -> BodyDomainSummary {
     let mut sum = BodyDomainSummary::default();
     let n = cfg.blocks.len();
-    if n == 0 {
+    if n == 0 || cfg.rpo_order.is_empty() {
         return sum;
     }
 
     let mut in_states: Vec<Option<Vec<SlotOrigin>>> = vec![None; n];
-    in_states[0] = Some(init_slots);
-    let mut worklist = vec![0usize];
+    in_states[0] = Some(init_slots.to_vec());
+    let mut pending = BitSet::with_words(cfg.rpo_order.len().div_ceil(64));
+    pending.insert(cfg.rpo_rank[0]);
+    let mut st: Vec<SlotOrigin> = Vec::with_capacity(init_slots.len());
+    let mut arg_origs: Vec<SlotOrigin> = Vec::new();
 
-    while let Some(bi) = worklist.pop() {
-        let mut st = in_states[bi].clone().unwrap();
+    while let Some(rank) = pending.pop_first() {
+        let bi = cfg.rpo_order[rank];
+        st.clone_from(in_states[bi].as_ref().unwrap());
         for (oi, op) in cfg.blocks[bi].ops.iter().enumerate() {
             match op {
                 MiniOp::Assign { dst, rhs, strong } => {
@@ -3230,7 +3714,7 @@ fn analyze_cfg(
                             carry_borrow,
                         } => {
                             if let Some(r) = arena_region {
-                                next.ptr_regions.insert(*r);
+                                next.insert_ptr_region(*r);
                             }
                             if let Some(os) = owner_slot
                                 && let Some(oo) = st.get(*os)
@@ -3250,15 +3734,23 @@ fn analyze_cfg(
                             carry_borrow,
                         } => {
                             if let Some(cid) = closure_id {
+                                let is_new = !fn_closure_caps.contains_key(cid);
                                 let entry = fn_closure_caps
                                     .entry(*cid)
                                     .or_insert_with(|| vec![SlotOrigin::default(); srcs.len()]);
+                                let mut entry_changed = is_new;
                                 if entry.len() < srcs.len() {
                                     entry.resize(srcs.len(), SlotOrigin::default());
+                                    entry_changed = true;
                                 }
                                 for (i, &s) in srcs.iter().enumerate() {
                                     let co = gather_container(&st, s);
-                                    entry[i].union_with(&co);
+                                    if entry[i].union_with(&co) {
+                                        entry_changed = true;
+                                    }
+                                }
+                                if entry_changed {
+                                    caps_grew.push(*cid);
                                 }
                             }
                             for &s in srcs {
@@ -3269,7 +3761,7 @@ fn analyze_cfg(
                                 if *carry_borrow {
                                     next.union_borrows_from(&so);
                                 }
-                                next.ref_targets.extend(so.ref_targets.iter().copied());
+                                next.ref_targets.union_with(&so.ref_targets);
                             }
                         }
                         MiniRhs::ContainerRead {
@@ -3303,19 +3795,20 @@ fn analyze_cfg(
                 }
                 MiniOp::DerefWrite { ptr, value } => {
                     let vo = gather_container(&st, *value);
-                    for t in transitive_targets(&st, *ptr) {
+                    let targets = transitive_targets(&st, *ptr);
+                    targets.for_each(|t| {
                         st[t].union_with(&vo);
-                    }
+                    });
                 }
                 MiniOp::ContainerMutate { container, value } => {
                     let vo = gather_container(&st, *value);
                     let mut targets = transitive_targets(&st, *container);
                     targets.insert(*container);
-                    for t in targets {
+                    targets.for_each(|t| {
                         if t < st.len() {
                             st[t].union_with(&vo);
                         }
-                    }
+                    });
                 }
                 MiniOp::Swap {
                     left,
@@ -3326,16 +3819,18 @@ fn analyze_cfg(
                     let lo = gather_with_deref(&st, *left, *left_deref);
                     let ro = gather_with_deref(&st, *right, *right_deref);
                     if *left_deref {
-                        for t in transitive_targets(&st, *left) {
+                        let targets = transitive_targets(&st, *left);
+                        targets.for_each(|t| {
                             st[t].union_with(&ro);
-                        }
+                        });
                     } else if *left < st.len() {
                         st[*left].union_with(&ro);
                     }
                     if *right_deref {
-                        for t in transitive_targets(&st, *right) {
+                        let targets = transitive_targets(&st, *right);
+                        targets.for_each(|t| {
                             st[t].union_with(&lo);
-                        }
+                        });
                     } else if *right < st.len() {
                         st[*right].union_with(&lo);
                     }
@@ -3384,8 +3879,10 @@ fn analyze_cfg(
 
                     // 2. Interprocedural propagation + compute return origins for `dst`.
                     let mut dst_orig = SlotOrigin::default();
-                    let arg_origs: Vec<SlotOrigin> =
-                        args.iter().map(|&a| gather_container(&st, a)).collect();
+                    arg_origs.clear();
+                    for &a in args {
+                        arg_origs.push(gather_container(&st, a));
+                    }
 
                     match kind {
                         MiniCallKind::Direct {
@@ -3396,54 +3893,52 @@ fn analyze_cfg(
                             if thir_present.get(cidx).copied().unwrap_or(false) {
                                 let csum = &fn_summaries[cidx];
                                 if *may_suspend {
-                                    for &pidx in &csum.pins_param_ptr_domain {
+                                    csum.pins_param_ptr_domain.for_each(|pidx| {
                                         if let Some(ao) = arg_origs.get(pidx) {
                                             pin_ptr_domain_of(&mut sum, ao);
                                         }
-                                    }
-                                    for &pidx in &csum.pins_param_borrow {
+                                    });
+                                    csum.pins_param_borrow.for_each(|pidx| {
                                         if let Some(ao) = arg_origs.get(pidx) {
                                             pin_origin(&mut sum, ao);
                                         }
-                                    }
+                                    });
                                     for &(owner, cid) in invoked_closure_args {
                                         if let Some(cl_sum) =
                                             cl_summaries.get(owner).and_then(|v| v.get(cid))
                                             && let Some(caps) = fn_closure_caps.get(&(owner, cid))
                                         {
-                                            for &cap_i in &cl_sum.pins_capture_ptr_domain {
+                                            cl_sum.pins_capture_ptr_domain.for_each(|cap_i| {
                                                 if let Some(co) = caps.get(cap_i) {
                                                     pin_ptr_domain_of(&mut sum, co);
                                                 }
-                                            }
-                                            for &cap_i in &cl_sum.pins_capture_borrow {
+                                            });
+                                            cl_sum.pins_capture_borrow.for_each(|cap_i| {
                                                 if let Some(co) = caps.get(cap_i) {
                                                     pin_origin(&mut sum, co);
                                                 }
-                                            }
+                                            });
                                         }
                                     }
                                 }
-                                for &pidx in &csum.returns_param_ptr {
-                                    if let Some(ao) = arg_origs.get(pidx)
-                                        && *dst_carry_ptr
-                                    {
-                                        dst_orig.union_ptrs_from(ao);
-                                    }
+                                if *dst_carry_ptr {
+                                    csum.returns_param_ptr.for_each(|pidx| {
+                                        if let Some(ao) = arg_origs.get(pidx) {
+                                            dst_orig.union_ptrs_from(ao);
+                                        }
+                                    });
                                 }
-                                for &pidx in &csum.returns_param_borrow_from_ptr {
-                                    if let Some(ao) = arg_origs.get(pidx)
-                                        && *dst_carry_borrow
-                                    {
-                                        dst_orig.promote_ptrs_to_borrows_from(ao);
-                                    }
-                                }
-                                for &pidx in &csum.returns_param_borrow {
-                                    if let Some(ao) = arg_origs.get(pidx)
-                                        && *dst_carry_borrow
-                                    {
-                                        dst_orig.union_borrows_from(ao);
-                                    }
+                                if *dst_carry_borrow {
+                                    csum.returns_param_borrow_from_ptr.for_each(|pidx| {
+                                        if let Some(ao) = arg_origs.get(pidx) {
+                                            dst_orig.promote_ptrs_to_borrows_from(ao);
+                                        }
+                                    });
+                                    csum.returns_param_borrow.for_each(|pidx| {
+                                        if let Some(ao) = arg_origs.get(pidx) {
+                                            dst_orig.union_borrows_from(ao);
+                                        }
+                                    });
                                 }
                             } else {
                                 // Body-less or uninferred callee: conservatively propagate args.
@@ -3464,47 +3959,45 @@ fn analyze_cfg(
                             closure_slot,
                         } => {
                             if let Some(csum) = cl_summaries.get(*owner).and_then(|v| v.get(*id)) {
-                                for &pidx in &csum.pins_param_ptr_domain {
+                                csum.pins_param_ptr_domain.for_each(|pidx| {
                                     if let Some(ao) = arg_origs.get(pidx) {
                                         pin_ptr_domain_of(&mut sum, ao);
                                     }
-                                }
-                                for &pidx in &csum.pins_param_borrow {
+                                });
+                                csum.pins_param_borrow.for_each(|pidx| {
                                     if let Some(ao) = arg_origs.get(pidx) {
                                         pin_origin(&mut sum, ao);
                                     }
-                                }
+                                });
                                 if let Some(caps) = fn_closure_caps.get(&(*owner, *id)) {
-                                    for &cidx in &csum.pins_capture_ptr_domain {
+                                    csum.pins_capture_ptr_domain.for_each(|cidx| {
                                         if let Some(co) = caps.get(cidx) {
                                             pin_ptr_domain_of(&mut sum, co);
                                         }
-                                    }
-                                    for &cidx in &csum.pins_capture_borrow {
+                                    });
+                                    csum.pins_capture_borrow.for_each(|cidx| {
                                         if let Some(co) = caps.get(cidx) {
                                             pin_origin(&mut sum, co);
                                         }
+                                    });
+                                    if *dst_carry_ptr {
+                                        csum.returns_capture_ptr.for_each(|cidx| {
+                                            if let Some(co) = caps.get(cidx) {
+                                                dst_orig.union_ptrs_from(co);
+                                            }
+                                        });
                                     }
-                                    for &cidx in &csum.returns_capture_ptr {
-                                        if let Some(co) = caps.get(cidx)
-                                            && *dst_carry_ptr
-                                        {
-                                            dst_orig.union_ptrs_from(co);
-                                        }
-                                    }
-                                    for &cidx in &csum.returns_capture_borrow_from_ptr {
-                                        if let Some(co) = caps.get(cidx)
-                                            && *dst_carry_borrow
-                                        {
-                                            dst_orig.promote_ptrs_to_borrows_from(co);
-                                        }
-                                    }
-                                    for &cidx in &csum.returns_capture_borrow {
-                                        if let Some(co) = caps.get(cidx)
-                                            && *dst_carry_borrow
-                                        {
-                                            dst_orig.union_borrows_from(co);
-                                        }
+                                    if *dst_carry_borrow {
+                                        csum.returns_capture_borrow_from_ptr.for_each(|cidx| {
+                                            if let Some(co) = caps.get(cidx) {
+                                                dst_orig.promote_ptrs_to_borrows_from(co);
+                                            }
+                                        });
+                                        csum.returns_capture_borrow.for_each(|cidx| {
+                                            if let Some(co) = caps.get(cidx) {
+                                                dst_orig.union_borrows_from(co);
+                                            }
+                                        });
                                     }
                                 } else {
                                     let env = gather_container(&st, *closure_slot);
@@ -3515,26 +4008,24 @@ fn analyze_cfg(
                                         pin_origin(&mut sum, &env);
                                     }
                                 }
-                                for &pidx in &csum.returns_param_ptr {
-                                    if let Some(ao) = arg_origs.get(pidx)
-                                        && *dst_carry_ptr
-                                    {
-                                        dst_orig.union_ptrs_from(ao);
-                                    }
+                                if *dst_carry_ptr {
+                                    csum.returns_param_ptr.for_each(|pidx| {
+                                        if let Some(ao) = arg_origs.get(pidx) {
+                                            dst_orig.union_ptrs_from(ao);
+                                        }
+                                    });
                                 }
-                                for &pidx in &csum.returns_param_borrow_from_ptr {
-                                    if let Some(ao) = arg_origs.get(pidx)
-                                        && *dst_carry_borrow
-                                    {
-                                        dst_orig.promote_ptrs_to_borrows_from(ao);
-                                    }
-                                }
-                                for &pidx in &csum.returns_param_borrow {
-                                    if let Some(ao) = arg_origs.get(pidx)
-                                        && *dst_carry_borrow
-                                    {
-                                        dst_orig.union_borrows_from(ao);
-                                    }
+                                if *dst_carry_borrow {
+                                    csum.returns_param_borrow_from_ptr.for_each(|pidx| {
+                                        if let Some(ao) = arg_origs.get(pidx) {
+                                            dst_orig.promote_ptrs_to_borrows_from(ao);
+                                        }
+                                    });
+                                    csum.returns_param_borrow.for_each(|pidx| {
+                                        if let Some(ao) = arg_origs.get(pidx) {
+                                            dst_orig.union_borrows_from(ao);
+                                        }
+                                    });
                                 }
                             }
                         }
@@ -3583,34 +4074,34 @@ fn analyze_cfg(
                                 pin_origin(&mut sum, co);
                             }
                             if let Some(csum) = cl_summaries.get(*owner).and_then(|v| v.get(*id)) {
-                                for &cidx in &csum.pins_capture_ptr_domain {
+                                csum.pins_capture_ptr_domain.for_each(|cidx| {
                                     if let Some(co) = cap_origs.get(cidx) {
                                         pin_ptr_domain_of(&mut sum, co);
                                     }
-                                }
-                                for &cidx in &csum.pins_capture_borrow {
+                                });
+                                csum.pins_capture_borrow.for_each(|cidx| {
                                     if let Some(co) = cap_origs.get(cidx) {
                                         pin_origin(&mut sum, co);
                                     }
-                                }
-                                for &cidx in &csum.returns_capture_borrow_from_ptr {
+                                });
+                                csum.returns_capture_borrow_from_ptr.for_each(|cidx| {
                                     if let Some(co) = cap_origs.get(cidx) {
                                         pin_ptr_domain_of(&mut sum, co);
                                     }
+                                });
+                                if *dst_carry_ptr {
+                                    csum.returns_capture_ptr.for_each(|cidx| {
+                                        if let Some(co) = cap_origs.get(cidx) {
+                                            dst_orig.union_ptrs_from(co);
+                                        }
+                                    });
                                 }
-                                for &cidx in &csum.returns_capture_ptr {
-                                    if let Some(co) = cap_origs.get(cidx)
-                                        && *dst_carry_ptr
-                                    {
-                                        dst_orig.union_ptrs_from(co);
-                                    }
-                                }
-                                for &cidx in &csum.returns_capture_borrow {
-                                    if let Some(co) = cap_origs.get(cidx)
-                                        && *dst_carry_borrow
-                                    {
-                                        dst_orig.union_borrows_from(co);
-                                    }
+                                if *dst_carry_borrow {
+                                    csum.returns_capture_borrow.for_each(|cidx| {
+                                        if let Some(co) = cap_origs.get(cidx) {
+                                            dst_orig.union_borrows_from(co);
+                                        }
+                                    });
                                 }
                             }
                         }
@@ -3625,7 +4116,7 @@ fn analyze_cfg(
                         for &(wslot, want_ptr, want_ref) in writable_args {
                             let mut targets = transitive_targets(&st, wslot);
                             targets.insert(wslot);
-                            for t in targets {
+                            targets.for_each(|t| {
                                 if t < st.len() {
                                     if want_ptr {
                                         st[t].union_ptrs_from(&combined);
@@ -3634,7 +4125,7 @@ fn analyze_cfg(
                                         st[t].union_borrows_from(&combined);
                                     }
                                 }
-                            }
+                            });
                         }
                     }
 
@@ -3649,10 +4140,14 @@ fn analyze_cfg(
             if succ >= n {
                 continue;
             }
+            let succ_rank = cfg.rpo_rank[succ];
+            if succ_rank == usize::MAX {
+                continue;
+            }
             match &mut in_states[succ] {
                 None => {
                     in_states[succ] = Some(st.clone());
-                    worklist.push(succ);
+                    pending.insert(succ_rank);
                 }
                 Some(existing) => {
                     let mut grew = false;
@@ -3662,7 +4157,7 @@ fn analyze_cfg(
                         }
                     }
                     if grew {
-                        worklist.push(succ);
+                        pending.insert(succ_rank);
                     }
                 }
             }
@@ -3672,11 +4167,266 @@ fn analyze_cfg(
     sum
 }
 
+/// Collects direct function callees and resolved closure owners referenced by a THIR expression.
+fn collect_thir_call_deps(
+    expr: &Expr,
+    types: &Types,
+    out_callees: &mut Vec<usize>,
+    out_closure_owners: &mut Vec<usize>,
+) {
+    match &expr.kind {
+        ExprKind::Lit(_)
+        | ExprKind::ConstGeneric(_)
+        | ExprKind::StaticUtf(_)
+        | ExprKind::Local(_)
+        | ExprKind::Capture(_)
+        | ExprKind::ScopeArenaNew { .. }
+        | ExprKind::ScopeArenaReset { .. }
+        | ExprKind::PoolNew
+        | ExprKind::TaskScopeNew
+        | ExprKind::FnRef { .. }
+        | ExprKind::ForeignRef(_)
+        | ExprKind::ClosureFnRef(_)
+        | ExprKind::Break(_)
+        | ExprKind::Continue(_)
+        | ExprKind::Trap => {}
+        ExprKind::Field { base, .. }
+        | ExprKind::TupleField { base, .. }
+        | ExprKind::Deref(base)
+        | ExprKind::ScopeDeref { ptr: base, .. }
+        | ExprKind::ScopePlace { value: base, .. }
+        | ExprKind::ScopeTryPlace { value: base, .. }
+        | ExprKind::UnsizeDyn { expr: base, .. }
+        | ExprKind::PoolLen { pool: base }
+        | ExprKind::ScopeMerge { body: base, .. }
+        | ExprKind::CellNew { value: base }
+        | ExprKind::CellGet { cell: base }
+        | ExprKind::Borrow { place: base, .. }
+        | ExprKind::AddrOf { place: base, .. }
+        | ExprKind::PtrCast { operand: base }
+        | ExprKind::UnsafeBlock(base)
+        | ExprKind::SyncBlock(base)
+        | ExprKind::SerialBlock { body: base, .. }
+        | ExprKind::TaskWait(base)
+        | ExprKind::TaskCancel(base)
+        | ExprKind::Len(base)
+        | ExprKind::Unary { operand: base, .. }
+        | ExprKind::Convert { operand: base }
+        | ExprKind::ErrorInject { value: base, .. }
+        | ExprKind::UnionInject { value: base }
+        | ExprKind::Try(base)
+        | ExprKind::CtEval(base)
+        | ExprKind::Loop(base) => {
+            collect_thir_call_deps(base, types, out_callees, out_closure_owners);
+        }
+        ExprKind::TaskTryReserve { group, .. } => {
+            if let Some(g) = group {
+                collect_thir_call_deps(g, types, out_callees, out_closure_owners);
+            }
+        }
+        ExprKind::Return(opt) => {
+            if let Some(e) = opt {
+                collect_thir_call_deps(e, types, out_callees, out_closure_owners);
+            }
+        }
+        ExprKind::Index { base: a, index: b }
+        | ExprKind::PoolPut { pool: a, value: b }
+        | ExprKind::PoolGet {
+            pool: a, key: b, ..
+        }
+        | ExprKind::PoolRemove { pool: a, key: b }
+        | ExprKind::CellSet { cell: a, value: b }
+        | ExprKind::CellReplace { cell: a, value: b }
+        | ExprKind::PtrAdd { ptr: a, count: b }
+        | ExprKind::Binary { lhs: a, rhs: b, .. }
+        | ExprKind::Logical { lhs: a, rhs: b, .. }
+        | ExprKind::While { cond: a, body: b }
+        | ExprKind::Assign {
+            place: a, value: b, ..
+        }
+        | ExprKind::Swap { left: a, right: b }
+        | ExprKind::Replace { place: a, value: b } => {
+            collect_thir_call_deps(a, types, out_callees, out_closure_owners);
+            collect_thir_call_deps(b, types, out_callees, out_closure_owners);
+        }
+        ExprKind::SliceBorrow {
+            place, start, end, ..
+        } => {
+            collect_thir_call_deps(place, types, out_callees, out_closure_owners);
+            if let Some(s) = start {
+                collect_thir_call_deps(s, types, out_callees, out_closure_owners);
+            }
+            if let Some(e) = end {
+                collect_thir_call_deps(e, types, out_callees, out_closure_owners);
+            }
+        }
+        ExprKind::ForClose { close_fn, body, .. } => {
+            if let Some(cf) = close_fn {
+                out_callees.push(cf.0 as usize);
+            }
+            collect_thir_call_deps(body, types, out_callees, out_closure_owners);
+        }
+        ExprKind::Go { captures, .. }
+        | ExprKind::Closure { captures, .. }
+        | ExprKind::Adt {
+            fields: captures, ..
+        }
+        | ExprKind::Tuple(captures)
+        | ExprKind::Array(captures)
+        | ExprKind::ForeignCall { args: captures, .. }
+        | ExprKind::Intrinsic { args: captures, .. }
+        | ExprKind::TraitCall { args: captures, .. } => {
+            for e in captures {
+                collect_thir_call_deps(e, types, out_callees, out_closure_owners);
+            }
+        }
+        ExprKind::TaskReserveStart {
+            reservation,
+            captures,
+            ..
+        } => {
+            collect_thir_call_deps(reservation, types, out_callees, out_closure_owners);
+            for e in captures {
+                collect_thir_call_deps(e, types, out_callees, out_closure_owners);
+            }
+        }
+        ExprKind::Select { arms } => {
+            for arm in arms {
+                for c in &arm.captures {
+                    collect_thir_call_deps(c, types, out_callees, out_closure_owners);
+                }
+                collect_thir_call_deps(&arm.handler, types, out_callees, out_closure_owners);
+            }
+        }
+        ExprKind::Call { callee, args, .. } => {
+            out_callees.push(callee.0 as usize);
+            for a in args {
+                if let Some((owner, _)) = resolve_closure_for_suspend(types, a.ty) {
+                    out_closure_owners.push(owner);
+                }
+                collect_thir_call_deps(a, types, out_callees, out_closure_owners);
+            }
+        }
+        ExprKind::ClosureCall { closure, args, .. } => {
+            if let Some((owner, _)) = resolve_closure_for_suspend(types, closure.ty) {
+                out_closure_owners.push(owner);
+            }
+            collect_thir_call_deps(closure, types, out_callees, out_closure_owners);
+            for a in args {
+                collect_thir_call_deps(a, types, out_callees, out_closure_owners);
+            }
+        }
+        ExprKind::IndirectCall { callee: head, args }
+        | ExprKind::DynCall {
+            object: head, args, ..
+        } => {
+            collect_thir_call_deps(head, types, out_callees, out_closure_owners);
+            for a in args {
+                collect_thir_call_deps(a, types, out_callees, out_closure_owners);
+            }
+        }
+        ExprKind::If {
+            cond,
+            then,
+            otherwise,
+        } => {
+            collect_thir_call_deps(cond, types, out_callees, out_closure_owners);
+            collect_thir_call_deps(then, types, out_callees, out_closure_owners);
+            if let Some(o) = otherwise {
+                collect_thir_call_deps(o, types, out_callees, out_closure_owners);
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            collect_thir_call_deps(scrutinee, types, out_callees, out_closure_owners);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_thir_call_deps(g, types, out_callees, out_closure_owners);
+                }
+                collect_thir_call_deps(&arm.body, types, out_callees, out_closure_owners);
+            }
+        }
+        ExprKind::Block(stmts) => {
+            for st in stmts {
+                match st {
+                    Stmt::Let { init: e, .. } | Stmt::Expr(e) | Stmt::Defer(e) => {
+                        collect_thir_call_deps(e, types, out_callees, out_closure_owners);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Identifies a body participating in the interprocedural fixed-point worklist.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum BodyNode {
+    Fn(usize),
+    Closure(usize, usize),
+}
+
 /// Program-wide THIR-backed domain borrow dependency summaries.
 pub(crate) struct ProgramDomainBorrowAnalysis {
     fn_profiles: Vec<Vec<ParamDomainProfile>>,
     fn_summaries: Vec<BodyDomainSummary>,
     thir_present: Vec<bool>,
+}
+
+#[cfg(test)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct DomainAnalysisTiming {
+    pub(crate) total_ns: u128,
+    pub(crate) cfg_build_ns: u128,
+    pub(crate) fixpoint_ns: u128,
+    pub(crate) fixpoint_iters: usize,
+    pub(crate) total_fns: usize,
+    pub(crate) cfgs_built: usize,
+    pub(crate) liveness_runs: usize,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static LAST_DOMAIN_TIMING: std::cell::Cell<DomainAnalysisTiming> =
+        const { std::cell::Cell::new(DomainAnalysisTiming {
+            total_ns: 0,
+            cfg_build_ns: 0,
+            fixpoint_ns: 0,
+            fixpoint_iters: 0,
+            total_fns: 0,
+            cfgs_built: 0,
+            liveness_runs: 0,
+        }) };
+}
+
+fn fn_can_originate_domain_dep(
+    fdecl: &FnDecl<'_>,
+    profiles: &[ParamDomainProfile],
+    items: &Items<'_>,
+    types: &Types,
+    ty_cache: &mut TyCarryCache,
+) -> bool {
+    if !fdecl.region_params.is_empty() {
+        return true;
+    }
+    fdecl.params.iter().zip(profiles).any(|(p, prof)| {
+        prof.may_carry_borrow()
+            || !prof.scope_ptr_regions.is_empty()
+            || ty_cache.may_carry_scope_ptr(p.ty, items, types)
+    })
+}
+
+fn compute_fn_profiles(
+    fdecl: &FnDecl<'_>,
+    items: &Items<'_>,
+    types: &Types,
+) -> Vec<ParamDomainProfile> {
+    let mut profiles = Vec::with_capacity(fdecl.params.len());
+    for p in &fdecl.params {
+        let mut prof = ParamDomainProfile::default();
+        let mut seen = Vec::new();
+        collect_param_domain_profile(p.ty, fdecl, items, types, None, None, &mut prof, &mut seen);
+        profiles.push(prof);
+    }
+    profiles
 }
 
 impl ProgramDomainBorrowAnalysis {
@@ -3687,133 +4437,331 @@ impl ProgramDomainBorrowAnalysis {
         summaries: &[ModuleSuspendSummary],
         fn_uncond_susp: &[bool],
         cl_may_susp: &[Vec<bool>],
+        target_pub_fns: &[usize],
     ) -> Self {
+        #[cfg(test)]
+        let t_total = std::time::Instant::now();
         let num_fns = items.fns.len();
-        let mut fn_profiles: Vec<Vec<ParamDomainProfile>> = Vec::with_capacity(num_fns);
-        let mut thir_present = vec![false; num_fns];
-        let mut fn_cfgs: Vec<Option<(MiniCfg, Vec<SlotOrigin>)>> = Vec::with_capacity(num_fns);
-        let mut cl_cfgs: Vec<Vec<(MiniCfg, Vec<SlotOrigin>)>> = Vec::with_capacity(num_fns);
+        let mut ty_cache = TyCarryCache::default();
+        let mut fn_profiles: Vec<Vec<ParamDomainProfile>> = vec![Vec::new(); num_fns];
+        let mut profile_computed = vec![false; num_fns];
+        // Initialize `thir_present` from `thir_fns` up front so any callee skipped because its
+        // signature cannot originate domain origins still resolves as a known empty summary
+        // rather than triggering the body-less conservative fallback.
+        let thir_present: Vec<bool> = thir_fns.iter().map(Option::is_some).collect();
+        let mut needed_fn = vec![false; num_fns];
+        let mut reach_stack: Vec<usize> = Vec::new();
 
-        for (fi, fdecl) in items.fns.iter().enumerate() {
-            let mut profiles = Vec::with_capacity(fdecl.params.len());
-            for p in &fdecl.params {
-                let mut prof = ParamDomainProfile::default();
-                let mut seen = Vec::new();
-                collect_param_domain_profile(
-                    p.ty, fdecl, items, types, None, None, &mut prof, &mut seen,
-                );
-                profiles.push(prof);
+        #[cfg(test)]
+        let t_cfg = std::time::Instant::now();
+
+        // 1. Seed reachability ONLY from target-module public functions that can actually
+        //    produce a non-empty `EffectiveDomainBorrowDep`.
+        for &fi in target_pub_fns {
+            if fi >= num_fns {
+                continue;
             }
-            if let Some(tf) = &thir_fns[fi] {
-                thir_present[fi] = true;
-                let local_tys: Vec<Ty> = tf.locals.iter().map(|l| l.ty).collect();
-                let cfg = MiniCfgBuilder::build(
+            if !profile_computed[fi] {
+                fn_profiles[fi] = compute_fn_profiles(&items.fns[fi], items, types);
+                profile_computed[fi] = true;
+            }
+            if thir_present[fi]
+                && fn_can_originate_domain_dep(
+                    &items.fns[fi],
+                    &fn_profiles[fi],
+                    items,
+                    types,
+                    &mut ty_cache,
+                )
+                && !needed_fn[fi]
+            {
+                needed_fn[fi] = true;
+                reach_stack.push(fi);
+            }
+        }
+
+        // Fast path: if NO target public function can originate any domain borrow dependency,
+        // skip MiniCfg construction, liveness, and fixed-point propagation entirely.
+        if reach_stack.is_empty() {
+            #[cfg(test)]
+            {
+                let total_ns = t_total.elapsed().as_nanos();
+                LAST_DOMAIN_TIMING.with(|cell| {
+                    cell.set(DomainAnalysisTiming {
+                        total_ns,
+                        cfg_build_ns: t_cfg.elapsed().as_nanos(),
+                        fixpoint_ns: 0,
+                        fixpoint_iters: 0,
+                        total_fns: num_fns,
+                        cfgs_built: 0,
+                        liveness_runs: 0,
+                    });
+                });
+            }
+            return Self {
+                fn_profiles,
+                fn_summaries: vec![BodyDomainSummary::default(); num_fns],
+                thir_present,
+            };
+        }
+
+        // 2. Discover the exact reachable callee & closure-owner subgraph from eligible roots.
+        let mut needed_order: Vec<usize> = Vec::new();
+        let mut callees_scratch: Vec<usize> = Vec::new();
+        let mut cl_owners_scratch: Vec<usize> = Vec::new();
+        while let Some(fi) = reach_stack.pop() {
+            needed_order.push(fi);
+            let Some(tf) = &thir_fns[fi] else {
+                continue;
+            };
+            callees_scratch.clear();
+            cl_owners_scratch.clear();
+            collect_thir_call_deps(
+                &tf.body,
+                types,
+                &mut callees_scratch,
+                &mut cl_owners_scratch,
+            );
+            for cl in &tf.closures {
+                collect_thir_call_deps(
+                    &cl.body,
+                    types,
+                    &mut callees_scratch,
+                    &mut cl_owners_scratch,
+                );
+            }
+            for &callee in &callees_scratch {
+                if callee >= num_fns || needed_fn[callee] || !thir_present[callee] {
+                    continue;
+                }
+                if !profile_computed[callee] {
+                    fn_profiles[callee] = compute_fn_profiles(&items.fns[callee], items, types);
+                    profile_computed[callee] = true;
+                }
+                if fn_can_originate_domain_dep(
+                    &items.fns[callee],
+                    &fn_profiles[callee],
+                    items,
+                    types,
+                    &mut ty_cache,
+                ) {
+                    needed_fn[callee] = true;
+                    reach_stack.push(callee);
+                }
+            }
+            for &owner in &cl_owners_scratch {
+                if owner >= num_fns || needed_fn[owner] || !thir_present[owner] {
+                    continue;
+                }
+                if !profile_computed[owner] {
+                    fn_profiles[owner] = compute_fn_profiles(&items.fns[owner], items, types);
+                    profile_computed[owner] = true;
+                }
+                needed_fn[owner] = true;
+                reach_stack.push(owner);
+            }
+        }
+
+        // 3. Build MiniCFGs ONLY for functions in `needed_order` (and their closures).
+        let mut fn_cfgs: Vec<Option<(MiniCfg, Vec<SlotOrigin>)>> =
+            (0..num_fns).map(|_| None).collect();
+        let mut cl_cfgs: Vec<Vec<(MiniCfg, Vec<SlotOrigin>)>> =
+            (0..num_fns).map(|_| Vec::new()).collect();
+        #[cfg(test)]
+        let mut cfgs_built = 0usize;
+        #[cfg(test)]
+        let mut liveness_runs = 0usize;
+
+        for &fi in &needed_order {
+            let Some(tf) = &thir_fns[fi] else {
+                continue;
+            };
+            let fdecl = &items.fns[fi];
+            let profiles = &fn_profiles[fi];
+            let local_tys: Vec<Ty> = tf.locals.iter().map(|l| l.ty).collect();
+            let cfg = MiniCfgBuilder::build(
+                fi,
+                items,
+                types,
+                &mut ty_cache,
+                summaries,
+                fn_uncond_susp,
+                cl_may_susp,
+                &local_tys,
+                &[],
+                &tf.body,
+            );
+            #[cfg(test)]
+            {
+                cfgs_built += 1;
+                if cfg.has_suspend_call {
+                    liveness_runs += 1;
+                }
+            }
+            let mut init = vec![SlotOrigin::default(); cfg.num_slots];
+            for (pidx, (&lid, prof)) in tf.params.iter().zip(profiles).enumerate() {
+                let slot = lid.0 as usize;
+                if slot < init.len() {
+                    for &r in &prof.scope_ptr_regions {
+                        init[slot].insert_ptr_region(r);
+                    }
+                    let pty = local_tys[slot];
+                    if !prof.scope_ptr_regions.is_empty()
+                        || ty_cache.may_carry_scope_ptr(pty, items, types)
+                    {
+                        init[slot].insert_ptr_param(pidx);
+                    }
+                    for &r in &prof.direct_borrow_regions {
+                        init[slot].insert_borrow_region(r);
+                    }
+                    if prof.may_carry_borrow() {
+                        init[slot].insert_borrow_param(pidx);
+                    }
+                }
+            }
+            fn_cfgs[fi] = Some((cfg, init));
+
+            let mut closures_for_fn = Vec::with_capacity(tf.closures.len());
+            for cl in &tf.closures {
+                let cl_local_tys: Vec<Ty> = cl.locals.iter().map(|l| l.ty).collect();
+                let cl_cfg = MiniCfgBuilder::build(
                     fi,
                     items,
                     types,
+                    &mut ty_cache,
                     summaries,
                     fn_uncond_susp,
                     cl_may_susp,
-                    &local_tys,
-                    &[],
-                    &tf.body,
+                    &cl_local_tys,
+                    &cl.capture_tys,
+                    &cl.body,
                 );
-                let mut init = vec![SlotOrigin::default(); cfg.num_slots];
-                for (pidx, (&lid, prof)) in tf.params.iter().zip(&profiles).enumerate() {
+                #[cfg(test)]
+                {
+                    cfgs_built += 1;
+                    if cl_cfg.has_suspend_call {
+                        liveness_runs += 1;
+                    }
+                }
+                let mut cl_init = vec![SlotOrigin::default(); cl_cfg.num_slots];
+                for (pidx, &lid) in cl.params.iter().enumerate() {
                     let slot = lid.0 as usize;
-                    if slot < init.len() {
-                        init[slot]
-                            .ptr_regions
-                            .extend(prof.scope_ptr_regions.iter().copied());
-                        let pty = local_tys[slot];
+                    if slot < cl_init.len() {
+                        let pty = cl_local_tys[slot];
+                        let mut prof = ParamDomainProfile::default();
+                        let mut seen = Vec::new();
+                        collect_param_domain_profile(
+                            pty, fdecl, items, types, None, None, &mut prof, &mut seen,
+                        );
+                        for &r in &prof.scope_ptr_regions {
+                            cl_init[slot].insert_ptr_region(r);
+                        }
                         if !prof.scope_ptr_regions.is_empty()
-                            || thir_ty_may_carry_scope_ptr(pty, items, types)
+                            || ty_cache.may_carry_scope_ptr(pty, items, types)
                         {
-                            init[slot].ptr_params.insert(pidx);
+                            cl_init[slot].insert_ptr_param(pidx);
                         }
-                        init[slot]
-                            .borrow_regions
-                            .extend(prof.direct_borrow_regions.iter().copied());
+                        for &r in &prof.direct_borrow_regions {
+                            cl_init[slot].insert_borrow_region(r);
+                        }
                         if prof.may_carry_borrow() {
-                            init[slot].borrow_params.insert(pidx);
+                            cl_init[slot].insert_borrow_param(pidx);
                         }
                     }
                 }
-                fn_cfgs.push(Some((cfg, init)));
-
-                let mut closures_for_fn = Vec::with_capacity(tf.closures.len());
-                for cl in &tf.closures {
-                    let cl_local_tys: Vec<Ty> = cl.locals.iter().map(|l| l.ty).collect();
-                    let cl_cfg = MiniCfgBuilder::build(
-                        fi,
-                        items,
-                        types,
-                        summaries,
-                        fn_uncond_susp,
-                        cl_may_susp,
-                        &cl_local_tys,
-                        &cl.capture_tys,
-                        &cl.body,
-                    );
-                    let mut cl_init = vec![SlotOrigin::default(); cl_cfg.num_slots];
-                    for (pidx, &lid) in cl.params.iter().enumerate() {
-                        let slot = lid.0 as usize;
-                        if slot < cl_init.len() {
-                            let pty = cl_local_tys[slot];
-                            let mut prof = ParamDomainProfile::default();
-                            let mut seen = Vec::new();
-                            collect_param_domain_profile(
-                                pty, fdecl, items, types, None, None, &mut prof, &mut seen,
-                            );
-                            cl_init[slot]
-                                .ptr_regions
-                                .extend(prof.scope_ptr_regions.iter().copied());
-                            if !prof.scope_ptr_regions.is_empty()
-                                || thir_ty_may_carry_scope_ptr(pty, items, types)
-                            {
-                                cl_init[slot].ptr_params.insert(pidx);
-                            }
-                            cl_init[slot]
-                                .borrow_regions
-                                .extend(prof.direct_borrow_regions.iter().copied());
-                            if prof.may_carry_borrow() {
-                                cl_init[slot].borrow_params.insert(pidx);
-                            }
+                let cap_base = cl_local_tys.len();
+                for (ci, &cty) in cl.capture_tys.iter().enumerate() {
+                    let slot = cap_base + ci;
+                    if slot < cl_init.len() {
+                        let mut prof = ParamDomainProfile::default();
+                        let mut seen = Vec::new();
+                        collect_param_domain_profile(
+                            cty, fdecl, items, types, None, None, &mut prof, &mut seen,
+                        );
+                        for &r in &prof.scope_ptr_regions {
+                            cl_init[slot].insert_ptr_region(r);
+                        }
+                        if !prof.scope_ptr_regions.is_empty()
+                            || ty_cache.may_carry_scope_ptr(cty, items, types)
+                        {
+                            cl_init[slot].insert_ptr_capture(ci);
+                        }
+                        for &r in &prof.direct_borrow_regions {
+                            cl_init[slot].insert_borrow_region(r);
+                        }
+                        if prof.may_carry_borrow() {
+                            cl_init[slot].insert_borrow_capture(ci);
                         }
                     }
-                    let cap_base = cl_local_tys.len();
-                    for (ci, &cty) in cl.capture_tys.iter().enumerate() {
-                        let slot = cap_base + ci;
-                        if slot < cl_init.len() {
-                            let mut prof = ParamDomainProfile::default();
-                            let mut seen = Vec::new();
-                            collect_param_domain_profile(
-                                cty, fdecl, items, types, None, None, &mut prof, &mut seen,
-                            );
-                            cl_init[slot]
-                                .ptr_regions
-                                .extend(prof.scope_ptr_regions.iter().copied());
-                            if !prof.scope_ptr_regions.is_empty()
-                                || thir_ty_may_carry_scope_ptr(cty, items, types)
-                            {
-                                cl_init[slot].ptr_captures.insert(ci);
-                            }
-                            cl_init[slot]
-                                .borrow_regions
-                                .extend(prof.direct_borrow_regions.iter().copied());
-                            if prof.may_carry_borrow() {
-                                cl_init[slot].borrow_captures.insert(ci);
-                            }
-                        }
-                    }
-                    closures_for_fn.push((cl_cfg, cl_init));
                 }
-                cl_cfgs.push(closures_for_fn);
-            } else {
-                fn_cfgs.push(None);
-                cl_cfgs.push(Vec::new());
+                closures_for_fn.push((cl_cfg, cl_init));
             }
-            fn_profiles.push(profiles);
+            cl_cfgs[fi] = closures_for_fn;
+        }
+        #[cfg(test)]
+        let cfg_build_ns = t_cfg.elapsed().as_nanos();
+
+        // 4. Build reverse dependency edges for demand-driven interprocedural worklist.
+        let mut fn_dependents: Vec<Vec<BodyNode>> = vec![Vec::new(); num_fns];
+        let mut cl_dependents: HashMap<(usize, usize), Vec<BodyNode>> = HashMap::new();
+        let mut cap_dependents: HashMap<(usize, usize), Vec<BodyNode>> = HashMap::new();
+
+        let register_cfg_deps =
+            |node: BodyNode,
+             cfg: &MiniCfg,
+             fn_deps: &mut [Vec<BodyNode>],
+             cl_deps: &mut HashMap<(usize, usize), Vec<BodyNode>>,
+             cap_deps: &mut HashMap<(usize, usize), Vec<BodyNode>>| {
+                for bb in &cfg.blocks {
+                    for op in &bb.ops {
+                        if let MiniOp::Call { kind, .. } = op {
+                            match kind {
+                                MiniCallKind::Direct {
+                                    callee,
+                                    invoked_closure_args,
+                                } => {
+                                    let cidx = callee.0 as usize;
+                                    if cidx < fn_deps.len() {
+                                        fn_deps[cidx].push(node);
+                                    }
+                                    for &cid in invoked_closure_args {
+                                        cl_deps.entry(cid).or_default().push(node);
+                                        cap_deps.entry(cid).or_default().push(node);
+                                    }
+                                }
+                                MiniCallKind::Closure { owner, id, .. } => {
+                                    cl_deps.entry((*owner, *id)).or_default().push(node);
+                                    cap_deps.entry((*owner, *id)).or_default().push(node);
+                                }
+                                MiniCallKind::GoSpawn { owner, id, .. } => {
+                                    cl_deps.entry((*owner, *id)).or_default().push(node);
+                                }
+                                MiniCallKind::UnknownCallable { .. } | MiniCallKind::SuspendOp => {}
+                            }
+                        }
+                    }
+                }
+            };
+
+        for &fi in &needed_order {
+            if let Some((cfg, _)) = &fn_cfgs[fi] {
+                register_cfg_deps(
+                    BodyNode::Fn(fi),
+                    cfg,
+                    &mut fn_dependents,
+                    &mut cl_dependents,
+                    &mut cap_dependents,
+                );
+            }
+            for (ci, (cl_cfg, _)) in cl_cfgs[fi].iter().enumerate() {
+                register_cfg_deps(
+                    BodyNode::Closure(fi, ci),
+                    cl_cfg,
+                    &mut fn_dependents,
+                    &mut cl_dependents,
+                    &mut cap_dependents,
+                );
+            }
         }
 
         let mut fn_summaries = vec![BodyDomainSummary::default(); num_fns];
@@ -3823,41 +4771,122 @@ impl ProgramDomainBorrowAnalysis {
             .collect();
         let mut fn_closure_caps: HashMap<(usize, usize), Vec<SlotOrigin>> = HashMap::new();
 
-        // Monotone interprocedural fixed-point iteration over all functions and closures.
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for fi in 0..num_fns {
-                for ci in 0..cl_cfgs[fi].len() {
+        // 5. Demand-driven monotone interprocedural worklist fixed-point.
+        //    Seed in reverse discovery order (callees / closures first) so most bodies converge
+        //    in a single pass.
+        #[cfg(test)]
+        let t_fp = std::time::Instant::now();
+        #[cfg(test)]
+        let mut fixpoint_evals = 0usize;
+
+        let mut worklist: std::collections::VecDeque<BodyNode> = std::collections::VecDeque::new();
+        let mut in_fn_queue = vec![false; num_fns];
+        let mut in_cl_queue: Vec<Vec<bool>> =
+            cl_cfgs.iter().map(|cs| vec![false; cs.len()]).collect();
+
+        for &fi in needed_order.iter().rev() {
+            for (ci, queued) in in_cl_queue[fi].iter_mut().enumerate() {
+                *queued = true;
+                worklist.push_back(BodyNode::Closure(fi, ci));
+            }
+            if fn_cfgs[fi].is_some() {
+                in_fn_queue[fi] = true;
+                worklist.push_back(BodyNode::Fn(fi));
+            }
+        }
+
+        let enqueue = |node: BodyNode,
+                       worklist: &mut std::collections::VecDeque<BodyNode>,
+                       in_fn_q: &mut [bool],
+                       in_cl_q: &mut [Vec<bool>]| match node {
+            BodyNode::Fn(f) => {
+                if f < in_fn_q.len() && !in_fn_q[f] {
+                    in_fn_q[f] = true;
+                    worklist.push_back(BodyNode::Fn(f));
+                }
+            }
+            BodyNode::Closure(o, c) => {
+                if o < in_cl_q.len() && c < in_cl_q[o].len() && !in_cl_q[o][c] {
+                    in_cl_q[o][c] = true;
+                    worklist.push_back(BodyNode::Closure(o, c));
+                }
+            }
+        };
+
+        let mut caps_grew: Vec<(usize, usize)> = Vec::new();
+        while let Some(node) = worklist.pop_front() {
+            caps_grew.clear();
+            #[cfg(test)]
+            {
+                fixpoint_evals += 1;
+            }
+            match node {
+                BodyNode::Fn(fi) => {
+                    in_fn_queue[fi] = false;
+                    if let Some((cfg, init)) = &fn_cfgs[fi] {
+                        let next = analyze_cfg(
+                            cfg,
+                            init,
+                            &fn_summaries,
+                            &cl_summaries,
+                            &thir_present,
+                            &mut fn_closure_caps,
+                            &mut caps_grew,
+                        );
+                        if fn_summaries[fi] != next {
+                            fn_summaries[fi] = next;
+                            for &dep in &fn_dependents[fi] {
+                                enqueue(dep, &mut worklist, &mut in_fn_queue, &mut in_cl_queue);
+                            }
+                        }
+                    }
+                }
+                BodyNode::Closure(fi, ci) => {
+                    in_cl_queue[fi][ci] = false;
                     let (cfg, init) = &cl_cfgs[fi][ci];
                     let next = analyze_cfg(
                         cfg,
-                        init.clone(),
+                        init,
                         &fn_summaries,
                         &cl_summaries,
                         &thir_present,
                         &mut fn_closure_caps,
+                        &mut caps_grew,
                     );
                     if cl_summaries[fi][ci] != next {
                         cl_summaries[fi][ci] = next;
-                        changed = true;
-                    }
-                }
-                if let Some((cfg, init)) = &fn_cfgs[fi] {
-                    let next = analyze_cfg(
-                        cfg,
-                        init.clone(),
-                        &fn_summaries,
-                        &cl_summaries,
-                        &thir_present,
-                        &mut fn_closure_caps,
-                    );
-                    if fn_summaries[fi] != next {
-                        fn_summaries[fi] = next;
-                        changed = true;
+                        if let Some(deps) = cl_dependents.get(&(fi, ci)) {
+                            for &dep in deps {
+                                enqueue(dep, &mut worklist, &mut in_fn_queue, &mut in_cl_queue);
+                            }
+                        }
                     }
                 }
             }
+            for &cid in &caps_grew {
+                if let Some(deps) = cap_dependents.get(&cid) {
+                    for &dep in deps {
+                        enqueue(dep, &mut worklist, &mut in_fn_queue, &mut in_cl_queue);
+                    }
+                }
+            }
+        }
+
+        #[cfg(test)]
+        {
+            let fixpoint_ns = t_fp.elapsed().as_nanos();
+            let total_ns = t_total.elapsed().as_nanos();
+            LAST_DOMAIN_TIMING.with(|cell| {
+                cell.set(DomainAnalysisTiming {
+                    total_ns,
+                    cfg_build_ns,
+                    fixpoint_ns,
+                    fixpoint_iters: fixpoint_evals,
+                    total_fns: num_fns,
+                    cfgs_built,
+                    liveness_runs,
+                });
+            });
         }
 
         Self {
@@ -3942,32 +4971,34 @@ impl ProgramDomainBorrowAnalysis {
 
         let summary = &self.fn_summaries[fidx];
         let mut out = Vec::new();
-        for &region in &summary.pinned_regions {
-            out.push(EffectiveDomainBorrowDep::DomainParam { region });
-        }
-        for &pidx in &summary.pinned_params {
+        summary.pinned_regions.for_each(|region| {
+            out.push(EffectiveDomainBorrowDep::DomainParam {
+                region: region as u32,
+            });
+        });
+        summary.pinned_params.for_each(|pidx| {
             if let Some(prof) = profiles.get(pidx) {
                 emit_param_deps(pidx, prof, &mut out);
             }
-        }
+        });
         if result_is_opaque {
             let mut ret_params = summary.returned_params.clone();
-            ret_params.extend(summary.returned_borrow_from_ptr_params.iter().copied());
-            for pidx in &ret_params {
+            ret_params.union_with(&summary.returned_borrow_from_ptr_params);
+            ret_params.for_each(|pidx| {
                 out.push(EffectiveDomainBorrowDep::OpaqueReturn {
-                    from_param: Some(*pidx),
+                    from_param: Some(pidx),
                 });
-            }
+            });
             if !summary.returned_regions.is_empty() && ret_params.is_empty() {
                 out.push(EffectiveDomainBorrowDep::OpaqueReturn { from_param: None });
             }
         } else if result_may_carry_borrow {
-            for &pidx in &summary.returned_params {
+            summary.returned_params.for_each(|pidx| {
                 out.push(EffectiveDomainBorrowDep::ResultPayload { param_index: pidx });
-            }
-            for &pidx in &summary.returned_borrow_from_ptr_params {
+            });
+            summary.returned_borrow_from_ptr_params.for_each(|pidx| {
                 out.push(EffectiveDomainBorrowDep::ResultPayload { param_index: pidx });
-            }
+            });
         }
 
         out.sort();
