@@ -19,6 +19,12 @@ import app
 struct ChunkProgress {
     pub gen_first: i64;
     pub gen_close: i64;
+    pub close_gen: u64;
+}
+
+enum QueuedUiOp {
+    Resize(i64, i64);
+    ClientPointer(app.ClientPointerEvent);
 }
 
 struct HeadlessReport {
@@ -35,6 +41,7 @@ struct HeadlessReport {
     pub bound_label_ok: bool;
     pub bound_pixels_distinct_ok: bool;
     pub shrunk_clear_mapping_ok: bool;
+    pub resize_race_ok: bool;
     pub interleaved_during_search: i64;
     pub frames_rasterized: i64;
     pub last_checksum: u64;
@@ -53,6 +60,8 @@ struct HeadlessReport {
     pub latency_samples: i64;
     pub latency_idle_samples: i64;
     pub latency_search_samples: i64;
+    pub latency_non_600x360_samples: i64;
+    pub latency_rejected_wrong_size: i64;
     pub headless_600x360_raster_p50_us: i64;
     pub headless_600x360_raster_p95_us: i64;
     pub visible_window_bounded: bool;
@@ -74,6 +83,7 @@ fn run_headless_scenario() -> HeadlessReport {
         bound_label_ok: false,
         bound_pixels_distinct_ok: false,
         shrunk_clear_mapping_ok: false,
+        resize_race_ok: false,
         interleaved_during_search: 0,
         frames_rasterized: 0,
         last_checksum: 0u64,
@@ -92,6 +102,8 @@ fn run_headless_scenario() -> HeadlessReport {
         latency_samples: 0,
         latency_idle_samples: 0,
         latency_search_samples: 0,
+        latency_non_600x360_samples: 0,
+        latency_rejected_wrong_size: 0,
         headless_600x360_raster_p50_us: 0,
         headless_600x360_raster_p95_us: 0,
         visible_window_bounded: false,
@@ -106,7 +118,7 @@ fn run_headless_scenario() -> HeadlessReport {
         w: {
             let actions = app.ActionBridge.new()@w
             let metrics = app.SearchMetrics.new()@w
-            let progress = ChunkProgress { gen_first: 0, gen_close: 0 }@w
+            let progress = ChunkProgress { gen_first: 0, gen_close: 0, close_gen: 0u64 }@w
 
             let on_toggle_io: (dyn Fn^() -> void)@w = (move () => {
                 actions.filter_toggled = true
@@ -153,6 +165,7 @@ fn run_headless_scenario() -> HeadlessReport {
                 app.default_width(),
                 app.default_height(),
             )@w
+            ctrl.latency.set_required_size(app.default_width(), app.default_height())
 
             let ok1 = host.mount_widget(search_input)
             let ok2 = host.mount_widget(io_filter)
@@ -177,7 +190,7 @@ fn run_headless_scenario() -> HeadlessReport {
                 if gen == 1u64 {
                     progress.gen_first += 1
                 }
-                if gen == 6u64 {
+                if progress.close_gen > 0u64 && gen == progress.close_gen {
                     progress.gen_close += 1
                 }
                 return app.apply_search_chunk(ctrl, gen, chunk, done)
@@ -362,10 +375,10 @@ fn run_headless_scenario() -> HeadlessReport {
                             report.io_last_id = ctrl.matches.at(report.matches_io_filtered - 1).*
                         }
 
-                        // 6. Shrunk Win32 client-area scaling regression (client 300x200 vs clamped logical 420x260):
-                        //    - Guard zero client dimensions without dividing by zero.
-                        //    - Visual center of "Clear" at client (262, 22) would hit CheckboxWidget if unscaled,
-                        //      but `client_to_logical` maps it to logical (~367, ~29) and triggers Clear (NOT Checkbox)!
+                        // 6. Shrunk Win32 client-area scaling & async resize-then-immediate-click
+                        //    regressions: pause 600x360 latency sampling during ALL non-600x360
+                        //    regression checks so `headless_600x360_raster_samples` stays pure 600x360.
+                        ctrl.latency.set_enabled(false)
                         let (gzx, gzy) = app.client_to_logical(10, 20, 0, 200, 420, 260)
                         let (gzx2, gzy2) = app.client_to_logical(10, 20, 300, 0, 420, 260)
                         if gzx != 10 || gzy != 20 || gzx2 != 10 || gzy2 != 20 {
@@ -373,31 +386,180 @@ fn run_headless_scenario() -> HeadlessReport {
                             break
                         }
                         let _ = app.resize_and_paint(ctrl, 300, 200)
-                        if ctrl.width != 420 || ctrl.height != 260 {
+                        if ctrl.width != 420 || ctrl.height != 260 || ctrl.surface.width != 420 || ctrl.surface.height != 260 {
                             report.status_code = 19
                             break
                         }
                         let raw_hits_filter_not_clear = ctrl.geom.io_filter.contains(262, 22) && !ctrl.geom.clear_button.contains(262, 22)
-                        let (mapped_cx, mapped_cy) = app.client_to_logical(262, 22, 300, 200, ctrl.width, ctrl.height)
+                        let (mapped_cx, mapped_cy) = app.client_to_logical(262, 22, 300, 200, ctrl.surface.width, ctrl.surface.height)
                         let mapped_hits_clear = mapped_cx == 367 && ctrl.geom.clear_button.contains(mapped_cx, mapped_cy)
                         let toggle_before_clear = actions.toggle_callbacks
                         let clear_before_clear = actions.clear_callbacks
-                        let _ = app.dispatch_and_paint(ctrl, input.InputEvent.PointerMove(mapped_cx, mapped_cy), 0u64)
-                        let _ = app.dispatch_and_paint(ctrl, input.InputEvent.PointerDown(mapped_cx, mapped_cy, 0), 0u64)
-                        let step_clear = app.dispatch_and_paint(ctrl, input.InputEvent.PointerUp(mapped_cx, mapped_cy, 0), 0u64)
+                        let _ = app.dispatch_client_pointer_and_paint(
+                            ctrl,
+                            app.ClientPointerEvent {
+                                kind: app.ClientPointerKind.Move(),
+                                client_x: 262,
+                                client_y: 22,
+                                client_w: 300,
+                                client_h: 200,
+                            },
+                            0u64,
+                        )
+                        let _ = app.dispatch_client_pointer_and_paint(
+                            ctrl,
+                            app.ClientPointerEvent {
+                                kind: app.ClientPointerKind.Down(0),
+                                client_x: 262,
+                                client_y: 22,
+                                client_w: 300,
+                                client_h: 200,
+                            },
+                            0u64,
+                        )
+                        let step_clear = app.dispatch_client_pointer_and_paint(
+                            ctrl,
+                            app.ClientPointerEvent {
+                                kind: app.ClientPointerKind.Up(0),
+                                client_x: 262,
+                                client_y: 22,
+                                client_w: 300,
+                                client_h: 200,
+                            },
+                            0u64,
+                        )
                         report.shrunk_clear_mapping_ok = raw_hits_filter_not_clear && mapped_hits_clear && actions.clear_callbacks == clear_before_clear + 1 && actions.toggle_callbacks == toggle_before_clear && step_clear.start_search && !io_filter.checked && app.string_eq_bytes(search_input.text^, "")
                         if !report.shrunk_clear_mapping_ok {
                             report.status_code = 13
                             break
                         }
-                        // Restore standard 600x360 logical viewport before running full reset search & scroll checks.
-                        let _ = app.resize_and_paint(ctrl, app.default_width(), app.default_height())
                         app.cancel_active_search(active_search~)
-                        let req_clear = app.SearchRequest {
+                        let req_shrunk_clear = app.SearchRequest {
                             gen: step_clear.search_gen,
                             query: ctrl.clone_query(),
                             only_io: ctrl.only_io(),
                             delay_ms: step_clear.search_delay_ms,
+                        }
+                        active_search = Option.Some(go@search_loop {
+                            return app.run_chunked_search(req_shrunk_clear, catalog, is_gen_active, on_chunk, metrics, 500)
+                        })
+                        while ctrl.searching {
+                            yield_now()
+                        }
+
+                        // 6b. Exact resize-then-immediate-click async coordinate race regression:
+                        //     Window is at 420x260 with query "7" and unchecked [io].
+                        //     Without waiting for a new 600x360 frame (stale snapshot is 420x260),
+                        //     enqueue FIFO [Resize(600, 360), ClientPointer Move/Down/Up(547, 28,
+                        //     client_w=600, client_h=360)]. Converting inside the UI task against
+                        //     `ctrl.surface` (600x360) maps to logical (547, 28) -> triggers "Clear"
+                        //     (clearing query) and does NOT toggle "[io]" checkbox (whereas stale
+                        //     420x260 conversion would map (547, 28) -> (383, 20) inside "[io]").
+                        let (s420x, s420y) = ctrl.search_input_center()
+                        let _ = app.dispatch_and_paint(ctrl, input.InputEvent.PointerDown(s420x, s420y, 0), 0u64)
+                        let _ = app.dispatch_and_paint(ctrl, input.InputEvent.PointerUp(s420x, s420y, 0), 0u64)
+                        let step_seven = app.dispatch_and_paint(
+                            ctrl,
+                            input.InputEvent.KeyDown(input.KeyCode.Char(55u8), input.Modifiers.none()),
+                            0u64,
+                        )
+                        if !step_seven.start_search || !app.string_eq_bytes(search_input.text^, "7") || io_filter.checked {
+                            report.status_code = 20
+                            break
+                        }
+                        app.cancel_active_search(active_search~)
+                        let req_seven = app.SearchRequest {
+                            gen: step_seven.search_gen,
+                            query: ctrl.clone_query(),
+                            only_io: ctrl.only_io(),
+                            delay_ms: step_seven.search_delay_ms,
+                        }
+                        active_search = Option.Some(go@search_loop {
+                            return app.run_chunked_search(req_seven, catalog, is_gen_active, on_chunk, metrics, 500)
+                        })
+                        while ctrl.searching {
+                            yield_now()
+                        }
+
+                        let stale_frame_w = ctrl.surface.width
+                        let stale_frame_h = ctrl.surface.height
+                        let geom_600 = app.compute_frame_geometry(600, 360)
+                        let (stale_lx, stale_ly) = app.client_to_logical(547, 28, 600, 360, stale_frame_w, stale_frame_h)
+                        let stale_would_hit_io = stale_frame_w == 420 && stale_frame_h == 260 && stale_lx == 383 && stale_ly == 20 && geom_600.io_filter.contains(stale_lx, stale_ly) && !geom_600.clear_button.contains(stale_lx, stale_ly)
+
+                        let race_toggle_before = actions.toggle_callbacks
+                        let race_clear_before = actions.clear_callbacks
+                        var race_queue: Vec<QueuedUiOp> = Vec.new()
+                        race_queue.push(QueuedUiOp.Resize(600, 360))
+                        race_queue.push(QueuedUiOp.ClientPointer(app.ClientPointerEvent {
+                            kind: app.ClientPointerKind.Move(),
+                            client_x: 547,
+                            client_y: 28,
+                            client_w: 600,
+                            client_h: 360,
+                        }))
+                        race_queue.push(QueuedUiOp.ClientPointer(app.ClientPointerEvent {
+                            kind: app.ClientPointerKind.Down(0),
+                            client_x: 547,
+                            client_y: 28,
+                            client_w: 600,
+                            client_h: 360,
+                        }))
+                        race_queue.push(QueuedUiOp.ClientPointer(app.ClientPointerEvent {
+                            kind: app.ClientPointerKind.Up(0),
+                            client_x: 547,
+                            client_y: 28,
+                            client_w: 600,
+                            client_h: 360,
+                        }))
+
+                        var race_mapped_exact = false
+                        var race_clear_started = false
+                        var race_clear_gen: u64 = 0u64
+                        var race_clear_delay: u64 = 0u64
+                        var q_idx: i64 = 0
+                        while q_idx < race_queue.len() {
+                            let op = race_queue.at(q_idx).*
+                            op match {
+                                QueuedUiOp.Resize(rw, rh) => {
+                                    let _ = app.resize_and_paint(ctrl, rw, rh)
+                                }
+                                QueuedUiOp.ClientPointer(ptr_ev) => {
+                                    let resolved = app.resolve_client_pointer(ctrl, ptr_ev)
+                                    resolved match {
+                                        input.InputEvent.PointerDown(rlx, rly, _) => {
+                                            if rlx == 547 && rly == 28 {
+                                                race_mapped_exact = true
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                    let step = app.dispatch_client_pointer_and_paint(ctrl, ptr_ev, 0u64)
+                                    if step.start_search {
+                                        race_clear_started = true
+                                        race_clear_gen = step.search_gen
+                                        race_clear_delay = step.search_delay_ms
+                                    }
+                                }
+                            }
+                            q_idx += 1
+                        }
+
+                        report.resize_race_ok = stale_would_hit_io && race_mapped_exact && ctrl.surface.width == 600 && ctrl.surface.height == 360 && race_clear_started && actions.clear_callbacks == race_clear_before + 1 && actions.toggle_callbacks == race_toggle_before && !io_filter.checked && app.string_eq_bytes(search_input.text^, "")
+                        if !report.resize_race_ok {
+                            report.status_code = 20
+                            break
+                        }
+
+                        // Re-enable 600x360 latency sampling now that standard 600x360 viewport is restored.
+                        ctrl.latency.set_enabled(true)
+
+                        app.cancel_active_search(active_search~)
+                        let req_clear = app.SearchRequest {
+                            gen: race_clear_gen,
+                            query: ctrl.clone_query(),
+                            only_io: ctrl.only_io(),
+                            delay_ms: race_clear_delay,
                         }
                         active_search = Option.Some(go@search_loop {
                             return app.run_chunked_search(req_clear, catalog, is_gen_active, on_chunk, metrics, 500)
@@ -407,13 +569,13 @@ fn run_headless_scenario() -> HeadlessReport {
                         }
                         report.matches_after_clear = ctrl.match_count()
 
-                        // Verify Tab+Enter activation on Clear button works too (gen=5).
+                        // Verify Tab+Enter activation on Clear button works too.
                         let step_enter = app.dispatch_and_paint(
                             ctrl,
                             input.InputEvent.KeyDown(input.KeyCode.Enter(), input.Modifiers.none()),
                             0u64,
                         )
-                        if !step_enter.start_search || actions.clear_callbacks < 2 {
+                        if !step_enter.start_search || actions.clear_callbacks < 3 {
                             report.status_code = 14
                             break
                         }
@@ -436,7 +598,7 @@ fn run_headless_scenario() -> HeadlessReport {
                         let (vf, vl) = list_view.visible_window()
                         report.visible_window_bounded = list_view.scroll_offset() == 2400 && vf == 100 && (vl - vf) > 0 && (vl - vf) <= 15
 
-                        // 7. Start slow `"9"` search (gen=6, delay=10ms) and cancel mid-flight on close.
+                        // 7. Start slow `"9"` search (delay=10ms) and cancel mid-flight on close.
                         let _ = app.dispatch_and_paint(ctrl, input.InputEvent.PointerDown(sx, sy, 0), 0u64)
                         let _ = app.dispatch_and_paint(ctrl, input.InputEvent.PointerUp(sx, sy, 0), 0u64)
                         let step_nine = app.dispatch_and_paint(
@@ -444,10 +606,11 @@ fn run_headless_scenario() -> HeadlessReport {
                             input.InputEvent.KeyDown(input.KeyCode.Char(57u8), input.Modifiers.none()),
                             10u64,
                         )
-                        if !step_nine.start_search || step_nine.search_gen != 6u64 {
+                        if !step_nine.start_search {
                             report.status_code = 15
                             break
                         }
+                        progress.close_gen = step_nine.search_gen
                         app.cancel_active_search(active_search~)
                         let req_nine = app.SearchRequest {
                             gen: step_nine.search_gen,
@@ -487,6 +650,8 @@ fn run_headless_scenario() -> HeadlessReport {
             report.latency_samples = ctrl.latency.count()
             report.latency_idle_samples = ctrl.latency.samples_idle
             report.latency_search_samples = ctrl.latency.samples_during_search
+            report.latency_non_600x360_samples = ctrl.latency.non_600x360_samples
+            report.latency_rejected_wrong_size = ctrl.latency.rejected_wrong_size
             report.headless_600x360_raster_p50_us = ctrl.latency.p50_us()
             report.headless_600x360_raster_p95_us = ctrl.latency.p95_us()
 
@@ -510,10 +675,12 @@ fn main() -> i32 {
     if r.matches_after_clear != 10000 { return 25 }
     if !r.bound_label_ok || !r.bound_pixels_distinct_ok || r.selected_item_id_after_search42 != 42 { return 36 }
     if !r.shrunk_clear_mapping_ok { return 37 }
+    if !r.resize_race_ok { return 38 }
+    if r.latency_non_600x360_samples != 0 || r.latency_rejected_wrong_size != 0 { return 39 }
     if r.interleaved_during_search < 3 { return 26 }
     if r.frames_rasterized < 10 || r.last_checksum == 0u64 { return 27 }
     if !r.zorder_clip_ok { return 28 }
-    if r.badge_clicks != 1 || r.toggle_callbacks < 1 || r.clear_callbacks < 2 { return 29 }
+    if r.badge_clicks != 1 || r.toggle_callbacks < 1 || r.clear_callbacks < 3 { return 29 }
     if r.stale_discarded < 1 || r.stale_applied != 0 { return 30 }
     if !r.visible_window_bounded { return 31 }
     if !r.lifecycle_balanced || r.mounted != 5 || r.unmounted != 5 { return 32 }
@@ -529,7 +696,9 @@ fn main() -> i32 {
     let _ = io.print_i64(r.matches_after_clear)
     let _ = io.print(" selected_item_id=")
     let _ = io.print_i64(r.selected_item_id_after_search42)
-    let _ = io.print(" bound_rows_ok=1 shrunk_clear_ok=1 interleaved=")
+    let _ = io.print(" bound_rows_ok=1 shrunk_clear_ok=1 resize_race_ok=1 non_600x360_samples=")
+    let _ = io.print_i64(r.latency_non_600x360_samples)
+    let _ = io.print(" interleaved=")
     let _ = io.print_i64(r.interleaved_during_search)
     let _ = io.print(" frames=")
     let _ = io.print_i64(r.frames_rasterized)

@@ -145,6 +145,16 @@ fn zui_integrated_headless_widgets_serial_search_raster_and_latency_dual_backend
             1,
             "expected shrunk_clear_ok=1 ({label}): {stdout:?}"
         );
+        assert_eq!(
+            parse_metric(&stdout, "resize_race_ok"),
+            1,
+            "expected resize_race_ok=1 ({label}): {stdout:?}"
+        );
+        assert_eq!(
+            parse_metric(&stdout, "non_600x360_samples"),
+            0,
+            "expected zero non-600x360 samples in headless 600x360 latency histogram ({label}): {stdout:?}"
+        );
         assert!(
             parse_metric(&stdout, "interleaved") >= 3,
             "expected >= 3 interleaved inputs during active search ({label}): {stdout:?}"
@@ -366,6 +376,11 @@ fn zui_integrated_win32_host_builds_links_and_runs_smoke_dual_backend() {
         assert!(
             stdout.contains("final_in_flight=1"),
             "expected final_in_flight=1 in win32 smoke output ({label}), got: {stdout:?}"
+        );
+        assert_eq!(
+            parse_metric(&stdout, "resize_race_ok"),
+            1,
+            "expected resize_race_ok=1 in win32 smoke output ({label}), got: {stdout:?}"
         );
         let painted = parse_metric(&stdout, "painted");
         let cancelled = parse_metric(&stdout, "cancelled");

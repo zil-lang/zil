@@ -12,8 +12,11 @@
 //   32-bit top-down BGRA DIB packet via coalesced non-blocking `snap_chan` and blitted
 //   directly to the real Win32 window HDC via `gdi32.dll` `StretchDIBits` in `WM_PAINT`.
 // - All Win32 client-area pointer events (`WM_MOUSEMOVE`, `WM_LBUTTONDOWN`,
-//   `WM_LBUTTONUP`) are mapped through `app.client_to_logical` to match `StretchDIBits`
-//   scaling even when the client area shrinks below the `420x260` minimum logical size.
+//   `WM_LBUTTONUP`) carry raw client coordinates and current client dimensions
+//   `(client_x, client_y, client_w, client_h)` into `serial @w {}` and are mapped
+//   inside the UI task via `app.client_to_logical` against `ctrl.surface`'s own
+//   authoritative dimensions (FIFO-ordered after queued `Resize`), matching
+//   `StretchDIBits` scaling without racing against stale frame snapshots.
 // - Measures Tier-3 Win32 **coalesced input-to-EndPaint latency**
 //   (`coalesced_input_to_endpaint_us`: first pending input timestamp to `EndPaint`
 //   completion, distinct from Tier-1 headless logical render and Tier-2 headless
@@ -169,6 +172,7 @@ impl Drop for OwnedWindow {
 
 enum UiCommand {
     Input(input.InputEvent, u64);
+    ClientPointer(app.ClientPointerEvent, u64);
     WheelScroll(i64, u64);
     Resize(i64, i64, u64);
     CloseWindow;
@@ -196,6 +200,8 @@ struct Win32FramePacket {
     pub clear_cy: i64;
     pub row0_cx: i64;
     pub row0_cy: i64;
+    pub toggle_callbacks: i64;
+    pub clear_callbacks: i64;
     pub interleaved_inputs: i64;
     pub tasks_started: i64;
     pub tasks_finished: i64;
@@ -260,6 +266,8 @@ fn publish_win32_frame<@a, @w>(
         clear_cy: ccy,
         row0_cx: r0x,
         row0_cy: r0y,
+        toggle_callbacks: ctrl.actions.toggle_callbacks,
+        clear_callbacks: ctrl.actions.clear_callbacks,
         interleaved_inputs: ctrl.interleaved_inputs_during_search,
         tasks_started: ctrl.metrics.tasks_started,
         tasks_finished: ctrl.metrics.tasks_finished,
@@ -381,6 +389,10 @@ fn main() -> i32 {
     var saw_final_gen_batch_in_flight = false
     var close_posted = false
     var smoke_selected_item_id: i64 = -1
+    var smoke_resize_race_ok = false
+    var saw_stale_frame_during_race_click = false
+    var race_clear_before: i64 = 0
+    var race_toggle_before: i64 = 0
     var win32_coalesced_input_to_endpaint = if smoke_mode {
         app.LatencyHistogram.new()
     } else {
@@ -452,10 +464,7 @@ fn main() -> i32 {
             window_raw: window.raw,
         }@app_scope
 
-        var client = WinRect { left: 0, top: 0, right: 600, bottom: 360 }
-        unsafe { let _ = GetClientRect(window.raw, client~) }
-        let init_w = if client.right > client.left { i64(client.right - client.left) } else { app.default_width() }
-        let init_h = if client.bottom > client.top { i64(client.bottom - client.top) } else { app.default_height() }
+        let (init_w, init_h) = query_client_size(window.raw, app.default_width(), app.default_height())
 
         ui_host: {
             let ui_task = go@ui_host {
@@ -520,7 +529,7 @@ fn main() -> i32 {
                         init_h,
                     )@w
 
-                    ctrl.latency.set_enabled(smoke_mode)
+                    ctrl.latency.set_enabled(false)
                     let _ = host.mount_widget(search_input)
                     let _ = host.mount_widget(io_filter)
                     let _ = host.mount_widget(clear_button)
@@ -555,6 +564,27 @@ fn main() -> i32 {
                                                     delay_ms = 35u64
                                                 }
                                                 let step = app.dispatch_and_paint(ctrl, ev, delay_ms)
+                                                if step.start_search {
+                                                    app.cancel_active_search(active_search~)
+                                                    let req = app.SearchRequest {
+                                                        gen: step.search_gen,
+                                                        query: ctrl.clone_query(),
+                                                        only_io: ctrl.only_io(),
+                                                        delay_ms: step.search_delay_ms,
+                                                    }
+                                                    let t = go@search_loop {
+                                                        return app.run_chunked_search(req, catalog, is_gen_active, on_chunk, metrics, 500)
+                                                    }
+                                                    active_search = Option.Some(t)
+                                                }
+                                                publish_win32_frame(ctrl, bridge, false, ts_ns)
+                                            }
+                                            UiCommand.ClientPointer(ptr_ev, ts_ns) => {
+                                                var delay_ms: u64 = 0u64
+                                                if smoke_mode && (ctrl.query_gen == 0u64 || ctrl.query_gen >= 4u64) {
+                                                    delay_ms = 35u64
+                                                }
+                                                let step = app.dispatch_client_pointer_and_paint(ctrl, ptr_ev, delay_ms)
                                                 if step.start_search {
                                                     app.cancel_active_search(active_search~)
                                                     let req = app.SearchRequest {
@@ -757,23 +787,47 @@ fn main() -> i32 {
                 } else if msg == 512 {
                     let cx = unpack_signed_i16(message.lparam)
                     let cy = unpack_signed_i16(message.lparam >> 16)
-                    let (cw, ch) = query_client_size(window.raw, client_w, client_h)
-                    let (lx, ly) = app.client_to_logical(cx, cy, cw, ch, latest_frame.width, latest_frame.height)
-                    pending_cmd = Option.Some(UiCommand.Input(input.InputEvent.PointerMove(lx, ly), 0u64))
+                    pending_cmd = Option.Some(UiCommand.ClientPointer(
+                        app.ClientPointerEvent {
+                            kind: app.ClientPointerKind.Move(),
+                            client_x: cx,
+                            client_y: cy,
+                            client_w: client_w,
+                            client_h: client_h,
+                        },
+                        0u64,
+                    ))
                 } else if msg == 513 {
                     let ts = if smoke_mode { time.monotonic_ns() } else { 0u64 }
                     let cx = unpack_signed_i16(message.lparam)
                     let cy = unpack_signed_i16(message.lparam >> 16)
-                    let (cw, ch) = query_client_size(window.raw, client_w, client_h)
-                    let (lx, ly) = app.client_to_logical(cx, cy, cw, ch, latest_frame.width, latest_frame.height)
-                    pending_cmd = Option.Some(UiCommand.Input(input.InputEvent.PointerDown(lx, ly, 0), ts))
+                    if smoke_mode && smoke_stage == 4 && latest_frame.width == 420 && latest_frame.height == 260 && client_w == 600 && client_h == 360 {
+                        saw_stale_frame_during_race_click = true
+                    }
+                    pending_cmd = Option.Some(UiCommand.ClientPointer(
+                        app.ClientPointerEvent {
+                            kind: app.ClientPointerKind.Down(0),
+                            client_x: cx,
+                            client_y: cy,
+                            client_w: client_w,
+                            client_h: client_h,
+                        },
+                        ts,
+                    ))
                 } else if msg == 514 {
                     let ts = if smoke_mode { time.monotonic_ns() } else { 0u64 }
                     let cx = unpack_signed_i16(message.lparam)
                     let cy = unpack_signed_i16(message.lparam >> 16)
-                    let (cw, ch) = query_client_size(window.raw, client_w, client_h)
-                    let (lx, ly) = app.client_to_logical(cx, cy, cw, ch, latest_frame.width, latest_frame.height)
-                    pending_cmd = Option.Some(UiCommand.Input(input.InputEvent.PointerUp(lx, ly, 0), ts))
+                    pending_cmd = Option.Some(UiCommand.ClientPointer(
+                        app.ClientPointerEvent {
+                            kind: app.ClientPointerKind.Up(0),
+                            client_x: cx,
+                            client_y: cy,
+                            client_w: client_w,
+                            client_h: client_h,
+                        },
+                        ts,
+                    ))
                 } else if msg == 5 {
                     let new_w = message.lparam & 65535
                     let new_h = (message.lparam >> 16) & 65535
@@ -835,12 +889,11 @@ fn main() -> i32 {
                                     exit_code = 31
                                     should_close = true
                                 } else {
-                                    let (cw, ch) = query_client_size(window.raw, client_w, client_h)
                                     let (scx, scy) = app.logical_to_client(
                                         latest_frame.search_cx,
                                         latest_frame.search_cy,
-                                        cw,
-                                        ch,
+                                        client_w,
+                                        client_h,
                                         latest_frame.width,
                                         latest_frame.height,
                                     )
@@ -870,12 +923,11 @@ fn main() -> i32 {
                                     should_close = true
                                 } else {
                                     // Click visible row 0 via real WM_LBUTTONDOWN + WM_LBUTTONUP -> must select item ID 42 (NOT 0!).
-                                    let (cw, ch) = query_client_size(window.raw, client_w, client_h)
                                     let (rcx, rcy) = app.logical_to_client(
                                         latest_frame.row0_cx,
                                         latest_frame.row0_cy,
-                                        cw,
-                                        ch,
+                                        client_w,
+                                        client_h,
                                         latest_frame.width,
                                         latest_frame.height,
                                     )
@@ -904,30 +956,42 @@ fn main() -> i32 {
                                     exit_code = 34
                                     should_close = true
                                 } else {
-                                    // Click "Clear" ButtonWidget via real WM_LBUTTONDOWN + WM_LBUTTONUP (gen=4).
-                                    let (cw, ch) = query_client_size(window.raw, client_w, client_h)
-                                    let (ccx, ccy) = app.logical_to_client(
-                                        latest_frame.clear_cx,
-                                        latest_frame.clear_cy,
-                                        cw,
-                                        ch,
-                                        latest_frame.width,
-                                        latest_frame.height,
-                                    )
-                                    let clp = pack_lparam(ccx, ccy)
+                                    // First settle at 420x260 so `latest_frame` is guaranteed 420x260 before testing
+                                    // the live async `WM_SIZE(600, 360)` + immediate `Clear` click race.
+                                    let shrink_lp = pack_lparam(420, 260)
                                     unsafe {
-                                        let _ = PostMessageW(window.raw, 513, 0, clp)
-                                        let _ = PostMessageW(window.raw, 514, 0, clp)
+                                        let _ = PostMessageW(window.raw, 5, 0, shrink_lp)
                                     }
-                                    smoke_stage = 4
+                                    smoke_stage = 30
                                 }
                             }
+                        } else if smoke_stage == 30 {
+                            if frame_painted && latest_frame.width == 420 && latest_frame.height == 260 {
+                                race_clear_before = latest_frame.clear_callbacks
+                                race_toggle_before = latest_frame.toggle_callbacks
+                                saw_stale_frame_during_race_click = false
+                                // Live async resize-race regression: post WM_SIZE(600, 360) IMMEDIATELY followed
+                                // by WM_MOUSEMOVE/WM_LBUTTONDOWN/WM_LBUTTONUP at Clear center (547, 28) WITHOUT
+                                // waiting for a 600x360 frame to return (`latest_frame` is still 420x260).
+                                // UI-task-side conversion must hit "Clear" (gen=4) and must NOT toggle "[io]"!
+                                let resize_lp = pack_lparam(600, 360)
+                                let clear_lp = pack_lparam(547, 28)
+                                unsafe {
+                                    let _ = PostMessageW(window.raw, 5, 0, resize_lp)
+                                    let _ = PostMessageW(window.raw, 512, 0, clear_lp)
+                                    let _ = PostMessageW(window.raw, 513, 0, clear_lp)
+                                    let _ = PostMessageW(window.raw, 514, 0, clear_lp)
+                                }
+                                smoke_stage = 4
+                            }
                         } else if smoke_stage == 4 {
-                            if frame_painted && !latest_frame.searching && latest_frame.query_gen >= 4u64 {
-                                if !app.string_eq_bytes(latest_frame.query^, "") || latest_frame.only_io || latest_frame.match_count != 10000 {
+                            if frame_painted && !latest_frame.searching && latest_frame.query_gen >= 4u64 && latest_frame.width == 600 && latest_frame.height == 360 {
+                                let clear_not_io_ok = saw_stale_frame_during_race_click && latest_frame.clear_callbacks == race_clear_before + 1 && latest_frame.toggle_callbacks == race_toggle_before
+                                if !clear_not_io_ok || !app.string_eq_bytes(latest_frame.query^, "") || latest_frame.only_io || latest_frame.match_count != 10000 {
                                     exit_code = 35
                                     should_close = true
                                 } else {
+                                    smoke_resize_race_ok = true
                                     // Scroll the 10,000-item ListViewWidget with WM_MOUSEWHEEL.
                                     unsafe {
                                         let _ = PostMessageW(window.raw, 522, 65416 << 16, 0)
@@ -942,12 +1006,11 @@ fn main() -> i32 {
                                 final_search_gen = latest_frame.query_gen + 1u64
                                 saw_final_gen_batch_in_flight = false
                                 close_posted = false
-                                let (cw, ch) = query_client_size(window.raw, client_w, client_h)
                                 let (scx, scy) = app.logical_to_client(
                                     latest_frame.search_cx,
                                     latest_frame.search_cy,
-                                    cw,
-                                    ch,
+                                    client_w,
+                                    client_h,
                                     latest_frame.width,
                                     latest_frame.height,
                                 )
@@ -1019,12 +1082,13 @@ fn main() -> i32 {
         if summary.tasks_started < 5 { return 87 }
         if painted_frames < 5 { return 88 }
         if smoke_selected_item_id != 42 { return 90 }
+        if !smoke_resize_race_ok { return 91 }
         let sample_count = win32_coalesced_input_to_endpaint.count()
         let p50 = win32_coalesced_input_to_endpaint.p50_us()
         let p95 = win32_coalesced_input_to_endpaint.p95_us()
         if sample_count < 4 || p50 < 0 || p95 < p50 { return 89 }
 
-        let _ = io.print("ZUI_INTEGRATED_WIN32_OK final_in_flight=1 painted=")
+        let _ = io.print("ZUI_INTEGRATED_WIN32_OK final_in_flight=1 resize_race_ok=1 painted=")
         let _ = io.print_i64(painted_frames)
         let _ = io.print(" cancelled=")
         let _ = io.print_i64(summary.tasks_cancelled)

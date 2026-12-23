@@ -322,27 +322,39 @@ pub fn run_chunked_search<@w, @a>(
 
 pub struct LatencyHistogram {
     pub enabled: bool;
+    pub require_w: i64;
+    pub require_h: i64;
     pub samples_ns: Vec<u64>;
     pub samples_idle: i64;
     pub samples_during_search: i64;
+    pub non_600x360_samples: i64;
+    pub rejected_wrong_size: i64;
 }
 
 impl LatencyHistogram {
     pub fn new() -> LatencyHistogram {
         return LatencyHistogram {
             enabled: true,
+            require_w: 0,
+            require_h: 0,
             samples_ns: Vec.new(),
             samples_idle: 0,
             samples_during_search: 0,
+            non_600x360_samples: 0,
+            rejected_wrong_size: 0,
         }
     }
 
     pub fn disabled() -> LatencyHistogram {
         return LatencyHistogram {
             enabled: false,
+            require_w: 0,
+            require_h: 0,
             samples_ns: Vec.new(),
             samples_idle: 0,
             samples_during_search: 0,
+            non_600x360_samples: 0,
+            rejected_wrong_size: 0,
         }
     }
 
@@ -350,9 +362,39 @@ impl LatencyHistogram {
         self.enabled = enabled
     }
 
+    pub fn set_required_size(self~, width: i64, height: i64) {
+        self.require_w = width
+        self.require_h = height
+    }
+
     pub fn record(self~, elapsed_ns: u64, during_search: bool) {
         if !self.enabled {
             return
+        }
+        self.samples_ns.push(elapsed_ns)
+        if during_search {
+            self.samples_during_search += 1
+        } else {
+            self.samples_idle += 1
+        }
+    }
+
+    pub fn record_frame(
+        self~,
+        elapsed_ns: u64,
+        during_search: bool,
+        surface_w: i64,
+        surface_h: i64,
+    ) {
+        if !self.enabled {
+            return
+        }
+        if self.require_w > 0 && self.require_h > 0 && (surface_w != self.require_w || surface_h != self.require_h) {
+            self.rejected_wrong_size += 1
+            return
+        }
+        if surface_w != default_width() || surface_h != default_height() {
+            self.non_600x360_samples += 1
         }
         self.samples_ns.push(elapsed_ns)
         if during_search {
@@ -648,6 +690,25 @@ pub fn logical_to_client(
         scale_coord_1d(logical_x, logical_w, client_w),
         scale_coord_1d(logical_y, logical_h, client_h),
     )
+}
+
+// Raw OS client-area pointer event paired with the client area dimensions
+// active when the pointer message was queued. Converted to logical widget
+// coordinates strictly inside the `serial @w {}` UI task against `ctrl`'s own
+// authoritative layout/surface dimensions so queued `Resize` + immediate click
+// can never race with stale frame snapshots on the OS message thread.
+pub enum ClientPointerKind {
+    Move;
+    Down(i32);
+    Up(i32);
+}
+
+pub struct ClientPointerEvent {
+    pub kind: ClientPointerKind;
+    pub client_x: i64;
+    pub client_y: i64;
+    pub client_w: i64;
+    pub client_h: i64;
 }
 
 // Plain `@w`-resident callback flags mutated directly by `(dyn Fn^() -> void)@w`
@@ -1085,7 +1146,7 @@ pub fn dispatch_and_paint<@w>(
     let checksum = paint_and_rasterize(app)
     let t1 = time.monotonic_ns()
     let elapsed_ns = if t1 >= t0 { t1 - t0 } else { 0u64 }
-    app.latency.record(elapsed_ns, was_searching)
+    app.latency.record_frame(elapsed_ns, was_searching, app.surface.width, app.surface.height)
 
     return DispatchStep {
         handled: out.handled,
@@ -1094,6 +1155,40 @@ pub fn dispatch_and_paint<@w>(
         search_delay_ms: search_delay_ms,
         checksum: checksum,
     }
+}
+
+pub fn resolve_client_pointer<@w>(
+    app: IntegratedApp<@w>@w,
+    ev: ClientPointerEvent,
+) -> input.InputEvent {
+    let (lx, ly) = client_to_logical(
+        ev.client_x,
+        ev.client_y,
+        ev.client_w,
+        ev.client_h,
+        app.surface.width,
+        app.surface.height,
+    )
+    ev.kind match {
+        ClientPointerKind.Move() => {
+            return input.InputEvent.PointerMove(lx, ly)
+        }
+        ClientPointerKind.Down(button) => {
+            return input.InputEvent.PointerDown(lx, ly, button)
+        }
+        ClientPointerKind.Up(button) => {
+            return input.InputEvent.PointerUp(lx, ly, button)
+        }
+    }
+}
+
+pub fn dispatch_client_pointer_and_paint<@w>(
+    app: IntegratedApp<@w>@w,
+    ev: ClientPointerEvent,
+    search_delay_ms: u64,
+) -> DispatchStep {
+    let logical_ev = resolve_client_pointer(app, ev)
+    return dispatch_and_paint(app, logical_ev, search_delay_ms)
 }
 
 pub fn apply_search_chunk<@w>(
