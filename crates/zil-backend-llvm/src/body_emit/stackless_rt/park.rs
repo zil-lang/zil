@@ -24,8 +24,7 @@ disarm_io:\n\
     let io_chk_target = if uses_async_io { "%chk_io" } else { "%done" };
     let _ = write!(
         out,
-        "\ndeclare void @llvm.x86.sse2.pause()\n\
-@__zil_park_buckets = internal global [64 x %__zil_park_bucket] zeroinitializer, align 64\n\
+        "\n@__zil_park_buckets = internal global [64 x %__zil_park_bucket] zeroinitializer, align 64\n\
 @__zil_tls_fence = internal thread_local global i32 0\n\
 define internal void @__zil_park_lock(ptr %mu) {{\n\
 entry:\n\
@@ -61,8 +60,6 @@ entry:\n\
 }}\n\
 define internal void @__zil_park_unlink_locked(ptr %b, ptr %node) {{\n\
 entry:\n\
-  %in_p = getelementptr inbounds %__zil_wait_node, ptr %node, i32 0, i32 0\n\
-  store atomic i32 0, ptr %in_p release, align 4\n\
   %wc_p = getelementptr inbounds %__zil_park_bucket, ptr %b, i32 0, i32 3\n\
   %__wdec = atomicrmw sub ptr %wc_p, i32 1 release, align 4\n\
   %nx_p = getelementptr inbounds %__zil_wait_node, ptr %node, i32 0, i32 7\n\
@@ -87,10 +84,14 @@ after_pv:\n\
 fix_nx:\n\
   %nx_pv_p = getelementptr inbounds %__zil_wait_node, ptr %nx, i32 0, i32 8\n\
   store ptr %pv, ptr %nx_pv_p\n\
-  ret void\n\
+  br label %publish_unlinked\n\
 fix_tail:\n\
   %tl_p = getelementptr inbounds %__zil_park_bucket, ptr %b, i32 0, i32 2\n\
   store ptr %pv, ptr %tl_p\n\
+  br label %publish_unlinked\n\
+publish_unlinked:\n\
+  %in_p = getelementptr inbounds %__zil_wait_node, ptr %node, i32 0, i32 0\n\
+  store atomic i32 0, ptr %in_p release, align 4\n\
   ret void\n\
 }}\n\
 define {linkage}void @__zil_async_node_disarm(ptr %node) {{\n\
@@ -295,6 +296,7 @@ visit:\n\
 take:\n\
   %wp = getelementptr inbounds %__zil_wait_node, ptr %cur, i32 0, i32 4\n\
   %w = load ptr, ptr %wp\n\
+  call void @__zil_async_waker_pin(ptr %w)\n\
   call void @__zil_park_unlink_locked(ptr %b, ptr %cur)\n\
   %c64 = sext i32 %cnt to i64\n\
   %slot = getelementptr inbounds [256 x ptr], ptr %batch, i64 0, i64 %c64\n\
@@ -325,6 +327,7 @@ do_one:\n\
   %wsl0 = getelementptr inbounds [256 x ptr], ptr %batch, i64 0, i64 0\n\
   %wk0 = load ptr, ptr %wsl0\n\
   call void @__zil_async_waker_wake(ptr %wk0)\n\
+  call void @__zil_async_waker_unpin(ptr %wk0)\n\
   br label %after_batch\n\
 multi_iter:\n\
   %wi = phi i32 [ 0, %wake_loop ], [ %wi_next, %m_adv ]\n\
@@ -378,10 +381,21 @@ m_adv:\n\
   br label %multi_iter\n\
 flush_chain:\n\
   %has_ch = icmp sgt i32 %ch_n, 0\n\
-  br i1 %has_ch, label %do_flush, label %after_batch\n\
+  br i1 %has_ch, label %do_flush, label %unpin_batch\n\
 do_flush:\n\
   call void @__zil_async_pool_enqueue_chain(ptr %ch_hd, ptr %ch_tl, i32 %ch_n)\n\
-  br label %after_batch\n\
+  br label %unpin_batch\n\
+unpin_batch:\n\
+  %ui = phi i32 [ 0, %flush_chain ], [ 0, %do_flush ], [ %ui_next, %unpin_step ]\n\
+  %umore = icmp slt i32 %ui, %total\n\
+  br i1 %umore, label %unpin_step, label %after_batch\n\
+unpin_step:\n\
+  %ui64 = sext i32 %ui to i64\n\
+  %uwsl = getelementptr inbounds [256 x ptr], ptr %batch, i64 0, i64 %ui64\n\
+  %uwk = load ptr, ptr %uwsl\n\
+  call void @__zil_async_waker_unpin(ptr %uwk)\n\
+  %ui_next = add i32 %ui, 1\n\
+  br label %unpin_batch\n\
 after_batch:\n\
   %cont = and i1 %all, %more_batches\n\
   br i1 %cont, label %outer, label %done\n\

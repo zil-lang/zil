@@ -27,11 +27,11 @@ pub struct AsyncDeploymentViolation {
 }
 
 /// Physical `sizeof(%__zil_async_task)` without bounded-group fields (`runtime.rs`).
-pub const ASYNC_TASK_HEADER_NORMAL_BYTES: u64 = 136;
+pub const ASYNC_TASK_HEADER_NORMAL_BYTES: u64 = 144;
 /// 16-byte aligned `%__zil_async_task` prefix offset (`intrinsics_async.rs`).
 pub const ASYNC_TASK_HEADER_NORMAL_ALIGNED_BYTES: u64 = 144;
 /// Physical `sizeof(%__zil_async_task)` with bounded-group fields (`runtime.rs`).
-pub const ASYNC_TASK_HEADER_BOUNDED_BYTES: u64 = 152;
+pub const ASYNC_TASK_HEADER_BOUNDED_BYTES: u64 = 160;
 /// 16-byte aligned bounded `%__zil_async_task` prefix offset (`intrinsics_async.rs`).
 pub const ASYNC_TASK_HEADER_BOUNDED_ALIGNED_BYTES: u64 = 160;
 /// Physical `sizeof(%__zil_async_scope)` (`runtime.rs`).
@@ -39,7 +39,7 @@ pub const ASYNC_SCOPE_BYTES: u64 = 72;
 /// Physical `sizeof(%__zil_async_group)` (`runtime.rs`).
 pub const ASYNC_GROUP_BYTES: u64 = 40;
 /// Physical `sizeof(%__zil_waker)` allocated on stack by `@__zil_async_block_on`.
-pub const ASYNC_WAKER_BYTES: u64 = 40;
+pub const ASYNC_WAKER_BYTES: u64 = 48;
 /// Physical `sizeof(%__zil_wait_node)` embedded in suspending frames (`runtime.rs`).
 pub const ASYNC_WAIT_NODE_BYTES: u64 = 64;
 /// Physical `sizeof(%__zil_timer_shard)` (`runtime.rs`) and shard count (`timer.rs`).

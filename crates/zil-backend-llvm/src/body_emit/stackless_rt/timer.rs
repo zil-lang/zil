@@ -182,7 +182,6 @@ entry:\n\
   %rp = getelementptr inbounds ptr, ptr %data, i64 %idx\n\
   %rem = load ptr, ptr %rp\n\
   %r_hi = getelementptr inbounds %__zil_wait_node, ptr %rem, i32 0, i32 1\n\
-  store atomic i32 -1, ptr %r_hi release, align 4\n\
   %was_last = icmp eq i64 %idx, %nlen\n\
   br i1 %was_last, label %upd_earliest, label %move_last\n\
 move_last:\n\
@@ -199,6 +198,7 @@ move_last:\n\
   br label %upd_earliest\n\
 upd_earliest:\n\
   call void @__zil_timer_update_earliest_locked(ptr %sh)\n\
+  store atomic i32 -1, ptr %r_hi release, align 4\n\
   ret void\n\
 }}\n\
 define internal void @__zil_async_timer_disarm(ptr %node) {{\n\
@@ -305,6 +305,7 @@ chk_root:\n\
 do_pop:\n\
   %wp = getelementptr inbounds %__zil_wait_node, ptr %root, i32 0, i32 4\n\
   %w = load ptr, ptr %wp\n\
+  call void @__zil_async_waker_pin(ptr %w)\n\
   call void @__zil_timer_remove_at_locked(ptr %sh, i64 0)\n\
   %c64 = sext i32 %pcnt to i64\n\
   %slot = getelementptr inbounds ptr, ptr %out_buf, i64 %c64\n\
@@ -640,6 +641,7 @@ chk_due:\n\
 do_pop:\n\
   %wp = getelementptr inbounds %__zil_wait_node, ptr %head, i32 0, i32 4\n\
   %w = load ptr, ptr %wp\n\
+  call void @__zil_async_waker_pin(ptr %w)\n\
   call void @__zil_timer_unlink_node_locked(ptr %sh, ptr %head)\n\
   %c64 = sext i32 %pcnt to i64\n\
   %slot = getelementptr inbounds ptr, ptr %out_buf, i64 %c64\n\
