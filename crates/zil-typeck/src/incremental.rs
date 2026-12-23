@@ -3135,4 +3135,88 @@ pub fn run<@w>(s: lib.State@w) -> i64 with @w^ {
             "entering serial @w inside body must invalidate downstream caller dep_iface_fp"
         );
     }
+
+    #[test]
+    fn builtin_type_self_referential_impl_terminates_and_tracks_coherence() {
+        // Regression test: `impl` on builtin types (`str`, `i64`, `Vec<T>`) whose method
+        // signatures reference the same or mutually-recursive builtin types must terminate
+        // immediately in `CoherenceIndex` BFS while still invalidating consumers of that
+        // builtin trait/method and isolating unrelated consumers.
+        let std_like_v1 = r#"
+pub trait StrExt {
+    fn tag_str(self, other: str) -> str with sync;
+}
+impl StrExt for str {
+    fn tag_str(self, other: str) -> str with sync {
+        return self
+    }
+}
+impl i64 {
+    pub fn pair_sum(self, other: i64) -> i64 {
+        return self + other
+    }
+}
+"#;
+        let std_like_v2 = r#"
+pub trait StrExt {
+    fn tag_str(self, other: str) -> str with sync;
+}
+impl i64 {
+    pub fn pair_sum(self, other: i64) -> i64 {
+        return self + other
+    }
+}
+"#;
+        let str_caller = r#"
+import ext
+pub fn use_str(s: str) -> str {
+    return s.tag_str("hi")
+}
+"#;
+        let bool_peer = r#"
+pub fn flip(b: bool) -> bool {
+    return !b
+}
+"#;
+        let ast_caller = parse_mod(str_caller);
+        let ast_peer = parse_mod(bool_peer);
+        let file_ids = [0u32, 1, 2];
+        let import_edges = vec![vec![2usize], vec![], vec![]];
+
+        let run = |ext_src: &str| {
+            let ast_ext = parse_mod(ext_src);
+            let inputs = vec![
+                ModuleInput {
+                    path: "caller".into(),
+                    ast: &ast_caller,
+                },
+                ModuleInput {
+                    path: "peer".into(),
+                    ast: &ast_peer,
+                },
+                ModuleInput {
+                    path: "ext".into(),
+                    ast: &ast_ext,
+                },
+            ];
+            let text_fps = vec![
+                Fingerprint::of(str_caller.as_bytes()),
+                Fingerprint::of(bool_peer.as_bytes()),
+                Fingerprint::of(ext_src.as_bytes()),
+            ];
+            let texts = [str_caller, bool_peer, ext_src];
+            compute_module_dep_records(&inputs, &file_ids, &text_fps, &texts, &import_edges)
+        };
+
+        let r1 = run(std_like_v1);
+        let r2 = run(std_like_v2);
+        assert_ne!(
+            r1[0].dep_iface_fp, r2[0].dep_iface_fp,
+            "removing impl StrExt for str must invalidate str_caller"
+        );
+        assert_eq!(
+            r1[1].dep_iface_fp, r2[1].dep_iface_fp,
+            "removing impl StrExt for str must NOT invalidate unrelated bool_peer"
+        );
+    }
 }

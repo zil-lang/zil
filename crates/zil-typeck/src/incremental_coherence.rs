@@ -3022,12 +3022,15 @@ impl CoherenceIndex {
                 &mut ref_members,
             );
 
-            let mut visited_items: HashSet<(usize, String)> = HashSet::new();
+            let mut visited_targets: HashSet<ItemTarget> = HashSet::new();
             let mut ref_traits: BTreeSet<CanonKey> = BTreeSet::new();
             let mut ref_types: BTreeSet<CanonKey> = BTreeSet::new();
             let mut queue: Vec<ItemTarget> = direct_targets;
 
             while let Some(tgt) = queue.pop() {
+                if !visited_targets.insert(tgt.clone()) {
+                    continue;
+                }
                 match tgt {
                     ItemTarget::Builtin(name) => {
                         let k = CanonKey::builtin(&name);
@@ -3046,16 +3049,24 @@ impl CoherenceIndex {
                                 if relevant {
                                     if let Some(tk) = tr_opt {
                                         ref_traits.insert(tk.clone());
+                                        if let Some(&tr_mi) = path_to_mod.get(tk.mod_path.as_str())
+                                        {
+                                            let tr_tgt = ItemTarget::Local(tr_mi, tk.name.clone());
+                                            if !visited_targets.contains(&tr_tgt) {
+                                                queue.push(tr_tgt);
+                                            }
+                                        }
                                     }
-                                    queue.extend(extra_refs.iter().cloned());
+                                    for r in extra_refs {
+                                        if !visited_targets.contains(r) {
+                                            queue.push(r.clone());
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                     ItemTarget::Local(tmod, name) => {
-                        if !visited_items.insert((tmod, name.clone())) {
-                            continue;
-                        }
                         let canon = CanonKey::new(modules[tmod].path.as_str(), name.as_str());
                         if mod_infos[tmod].defined_traits.contains(name.as_str())
                             || trait_buckets.contains_key(&canon)
@@ -3068,7 +3079,11 @@ impl CoherenceIndex {
                             ref_types.insert(canon.clone());
                         }
                         if let Some(children) = dep_graph.item_refs.get(&(tmod, name.clone())) {
-                            queue.extend(children.iter().cloned());
+                            for child in children {
+                                if !visited_targets.contains(child) {
+                                    queue.push(child.clone());
+                                }
+                            }
                         }
                         if let Some(impls) = dep_graph.type_impl_refs.get(&canon) {
                             for (tr_opt, mname_opt, extra_refs) in impls {
@@ -3081,10 +3096,17 @@ impl CoherenceIndex {
                                         ref_traits.insert(tk.clone());
                                         if let Some(&tr_mi) = path_to_mod.get(tk.mod_path.as_str())
                                         {
-                                            queue.push(ItemTarget::Local(tr_mi, tk.name.clone()));
+                                            let tr_tgt = ItemTarget::Local(tr_mi, tk.name.clone());
+                                            if !visited_targets.contains(&tr_tgt) {
+                                                queue.push(tr_tgt);
+                                            }
                                         }
                                     }
-                                    queue.extend(extra_refs.iter().cloned());
+                                    for r in extra_refs {
+                                        if !visited_targets.contains(r) {
+                                            queue.push(r.clone());
+                                        }
+                                    }
                                 }
                             }
                         }
