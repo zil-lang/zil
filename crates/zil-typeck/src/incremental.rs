@@ -897,12 +897,14 @@ fn type_ref_is_primitive_scalar(ty: &ast::TypeRef) -> bool {
             type_ref_is_primitive_scalar(inner)
         }
         ast::TypeKind::Tuple(ts) => ts.is_empty(),
+        // Thin function pointers are non-capturing code addresses and cannot carry borrows or
+        // domain handles in their runtime value (any scope in their signature is already caught by
+        // `type_ref_mentions_scope`).
+        ast::TypeKind::Function { .. } | ast::TypeKind::ForeignFunction { .. } => true,
         ast::TypeKind::Ref { .. }
         | ast::TypeKind::ScopePtr { .. }
         | ast::TypeKind::RawPtr { .. }
         | ast::TypeKind::Array { .. }
-        | ast::TypeKind::Function { .. }
-        | ast::TypeKind::ForeignFunction { .. }
         | ast::TypeKind::Optional { .. }
         | ast::TypeKind::ErrorUnion { .. }
         | ast::TypeKind::Union(_)
@@ -938,7 +940,6 @@ fn type_ref_may_carry_borrow(ty: &ast::TypeRef) -> bool {
         | ast::TypeKind::ScopePtr { .. }
         | ast::TypeKind::Dyn { .. }
         | ast::TypeKind::Callable { .. }
-        | ast::TypeKind::Function { .. }
         | ast::TypeKind::ForScope { .. }
         | ast::TypeKind::AnonymousBound(_)
         | ast::TypeKind::MetaEval(_)
@@ -956,7 +957,9 @@ fn type_ref_may_carry_borrow(ty: &ast::TypeRef) -> bool {
         ast::TypeKind::ErrorUnion { ok, err } => {
             type_ref_may_carry_borrow(ok) || type_ref_may_carry_borrow(err)
         }
-        ast::TypeKind::ForeignFunction { .. } | ast::TypeKind::Wildcard => false,
+        ast::TypeKind::Function { .. }
+        | ast::TypeKind::ForeignFunction { .. }
+        | ast::TypeKind::Wildcard => false,
     }
 }
 
