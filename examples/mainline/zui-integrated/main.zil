@@ -344,6 +344,7 @@ fn run_headless_scenario() -> HeadlessReport {
                             report.status_code = 17
                             break
                         }
+                        let mid_match_search42 = app.verify_dirty_matches_full_surface(ctrl)
                         let (r0x, r0y) = ctrl.list_row_center(0)
                         let _ = app.dispatch_and_paint(ctrl, input.InputEvent.PointerDown(r0x, r0y, 0), 0u64)
                         let _ = app.dispatch_and_paint(ctrl, input.InputEvent.PointerUp(r0x, r0y, 0), 0u64)
@@ -369,6 +370,7 @@ fn run_headless_scenario() -> HeadlessReport {
                             report.status_code = 12
                             break
                         }
+                        let mid_match_checkbox = app.verify_dirty_matches_full_surface(ctrl)
                         app.cancel_active_search(active_search~)
                         let req_io = app.SearchRequest {
                             gen: step_io.search_gen,
@@ -388,6 +390,7 @@ fn run_headless_scenario() -> HeadlessReport {
                             report.io_second_id = ctrl.matches.at(1).*
                             report.io_last_id = ctrl.matches.at(report.matches_io_filtered - 1).*
                         }
+                        let mid_match_io_results = app.verify_dirty_matches_full_surface(ctrl)
 
                         // 6. Shrunk Win32 client-area scaling & async resize-then-immediate-click
                         //    regressions: pause 600x360 latency sampling during ALL non-600x360
@@ -582,6 +585,7 @@ fn run_headless_scenario() -> HeadlessReport {
                             yield_now()
                         }
                         report.matches_after_clear = ctrl.match_count()
+                        let mid_match_reset = app.verify_dirty_matches_full_surface(ctrl)
 
                         // Verify Tab+Enter activation on Clear button works too.
                         let step_enter = app.dispatch_and_paint(
@@ -612,11 +616,12 @@ fn run_headless_scenario() -> HeadlessReport {
                         let (vf, vl) = list_view.visible_window()
                         report.visible_window_bounded = list_view.scroll_offset() == 2400 && vf == 100 && (vl - vf) > 0 && (vl - vf) <= 15
 
-                        // Verify accumulated dirty-rect framebuffer matches a full repaint pixel-for-pixel,
-                        // and measure apples-to-apples 600x360 full-vs-dirty localized widget update latency.
-                        let live_dirty_match = app.verify_dirty_matches_full_surface(ctrl)
+                        // Verify accumulated dirty-rect framebuffer matches a full repaint pixel-for-pixel
+                        // across all intermediate changed frames (search, checkbox, filtered results, reset, scroll,
+                        // hover-on, hover-off), and measure fair apples-to-apples 600x360 pure-raster latency.
+                        let mid_match_scroll = app.verify_dirty_matches_full_surface(ctrl)
                         let fvd = app.measure_full_vs_dirty_600x360(ctrl)
-                        report.dirty_pixel_match_ok = live_dirty_match && fvd.pixel_match_ok
+                        report.dirty_pixel_match_ok = mid_match_search42 && mid_match_checkbox && mid_match_io_results && mid_match_reset && mid_match_scroll && fvd.pixel_match_ok
                         report.full_600x360_raster_p50_us = fvd.full_p50_us
                         report.full_600x360_raster_p95_us = fvd.full_p95_us
                         report.dirty_600x360_raster_p50_us = fvd.dirty_p50_us
@@ -663,7 +668,7 @@ fn run_headless_scenario() -> HeadlessReport {
             report.frames_rasterized = ctrl.frames_rasterized
             report.dirty_frames = ctrl.dirty_frames
             report.paint_sort_runs = host.paint_sort_runs()
-            report.last_checksum = ctrl.last_checksum
+            report.last_checksum = app.surface_checksum(ctrl)
             report.zorder_clip_ok = ctrl.zorder_clip_ok
             report.badge_clicks = status_badge.clicks
             report.toggle_callbacks = actions.toggle_callbacks

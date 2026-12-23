@@ -1224,6 +1224,9 @@ pub struct WidgetHost<@w> {
     pub needs_repaint: bool;
     pub z_cache: scene.ZOrderCache;
     pub dirty: scene.DirtyTracker;
+    pub next_default_z: i64;
+    paint_order_indices: Vec<i64>;
+    paint_order_dirty: bool;
 }
 
 impl<@w> WidgetHost<@w> {
@@ -1240,6 +1243,9 @@ impl<@w> WidgetHost<@w> {
             needs_repaint: true,
             z_cache: scene.ZOrderCache.new(),
             dirty: scene.DirtyTracker.new(),
+            next_default_z: 0,
+            paint_order_indices: Vec.new(),
+            paint_order_dirty: false,
         }
     }
 
@@ -1267,6 +1273,52 @@ impl<@w> WidgetHost<@w> {
 
     pub fn has_dirty(self^) -> bool {
         return self.dirty.is_dirty()
+    }
+
+    fn ensure_paint_order(self~) with sync {
+        let count = self.widgets.len()
+        if !self.paint_order_dirty && !self.z_cache.is_dirty() && self.paint_order_indices.len() == count {
+            return
+        }
+        self.z_cache.ensure_sorted()
+        self.paint_order_indices.truncate(0)
+        if count > 0 {
+            let _ = self.paint_order_indices.reserve(count)
+            var i: i64 = 0
+            while i < count {
+                self.paint_order_indices.push(i)
+                i += 1
+            }
+            // In-place Knuth-gap shell sort on direct slot indices ordered by
+            // ascending (z_order, slot_index), matching ZOrderCache (z_order, mount_index)
+            // with zero find_widget_index lookups on steady-state frames.
+            var gap: i64 = 1
+            while gap < count / 3 {
+                gap = gap * 3 + 1
+            }
+            while gap >= 1 {
+                var pos = gap
+                while pos < count {
+                    let key_idx = self.paint_order_indices.at(pos).*
+                    let key_z = self.widget_meta.at(key_idx).*.z_order
+                    var j = pos
+                    while j >= gap {
+                        let prev_idx = self.paint_order_indices.at(j - gap).*
+                        let prev_z = self.widget_meta.at(prev_idx).*.z_order
+                        if key_z < prev_z || (key_z == prev_z && key_idx < prev_idx) {
+                            self.paint_order_indices.at_mut(j).* = prev_idx
+                            j -= gap
+                        } else {
+                            break
+                        }
+                    }
+                    self.paint_order_indices.at_mut(j).* = key_idx
+                    pos += 1
+                }
+                gap = gap / 3
+            }
+        }
+        self.paint_order_dirty = false
     }
 
     fn mark_widget_dirty(self~, idx: i64) with sync {
@@ -1331,7 +1383,9 @@ impl<@w> WidgetHost<@w> {
         }
         self.lifecycle.record_mount()
         let b = widget.bounds()
-        let z = i32(self.widgets.len())
+        let raw_z = self.next_default_z
+        self.next_default_z += 1
+        let z = if raw_z > 2147483647 { 2147483647 } else { i32(raw_z) }
         self.widgets.push(widget)
         self.widget_meta.push(MountedWidgetMeta {
             clip: b,
@@ -1343,6 +1397,7 @@ impl<@w> WidgetHost<@w> {
         })
         self.hit_regions.push(input.HitRegion.new(wid, b, b, z))
         let _ = self.z_cache.register(wid, i64(z))
+        self.paint_order_dirty = true
         let new_idx = self.widgets.len() - 1
         if widget.is_focusable() && self.is_widget_enabled(new_idx) {
             let _ = self.focus.register(wid)
@@ -1439,10 +1494,14 @@ impl<@w> WidgetHost<@w> {
             return false
         }
         var m = self.widget_meta.at(idx).*
+        let z_changed = m.z_order != z_index
         m.z_order = z_index
         m.has_custom_z = true
         self.widget_meta.at_mut(idx).* = m
         let _ = self.z_cache.set_z_order(widget_id, i64(z_index))
+        if z_changed {
+            self.paint_order_dirty = true
+        }
         self.rebuild_hit_regions()
         self.mark_widget_dirty(idx)
         self.needs_repaint = true
@@ -1488,6 +1547,7 @@ impl<@w> WidgetHost<@w> {
         let prev_focus = self.focus.focused_id()
         let _ = self.focus.unregister(widget_id)
         let _ = self.z_cache.unregister(widget_id)
+        self.paint_order_dirty = true
         if self.hovered_id == widget_id {
             self.hovered_id = -1
         }
@@ -1540,6 +1600,15 @@ impl<@w> WidgetHost<@w> {
     }
 
     pub fn unmount_all(self~) {
+        var i: i64 = 0
+        let count = self.widgets.len()
+        while i < count {
+            let b = self.widgets.at(i).*.bounds()
+            let eff = self.effective_widget_clip(i)
+            self.dirty.mark_dirty(b)
+            self.dirty.mark_dirty(eff)
+            i += 1
+        }
         while self.widgets.len() > 0 {
             self.widgets.pop() match {
                 Option.Some(w) => {
@@ -1555,10 +1624,11 @@ impl<@w> WidgetHost<@w> {
         self.hit_regions.truncate(0)
         self.paint_list.clear()
         self.z_cache.clear()
-        self.dirty.clear()
+        self.paint_order_indices.truncate(0)
+        self.paint_order_dirty = false
         self.hovered_id = -1
         self.captured_id = -1
-        self.needs_repaint = false
+        self.needs_repaint = self.dirty.is_dirty()
     }
 
     fn sync_meta_from_hit_regions(self~) with sync {
@@ -1584,6 +1654,7 @@ impl<@w> WidgetHost<@w> {
                     m.z_order = reg.z_order
                     m.has_custom_z = true
                     let _ = self.z_cache.set_z_order(wid, i64(reg.z_order))
+                    self.paint_order_dirty = true
                     changed = true
                 }
                 if !rect_eq(reg.clip, m.clip) {
@@ -1623,12 +1694,7 @@ impl<@w> WidgetHost<@w> {
             } else {
                 m.clip = b
             }
-            var z = i32(i)
-            if m.has_custom_z {
-                z = m.z_order
-            } else {
-                m.z_order = z
-            }
+            let z = m.z_order
             self.widget_meta.at_mut(i).* = m
             let _ = self.z_cache.set_z_order(wid, i64(z))
             next.push(input.HitRegion {
@@ -1680,10 +1746,7 @@ impl<@w> WidgetHost<@w> {
 
     fn widget_z_order(self^, idx: i64) -> i32 with sync {
         if idx >= 0 && idx < self.widget_meta.len() {
-            let m = self.widget_meta.at(idx).*
-            if m.has_custom_z {
-                return m.z_order
-            }
+            return self.widget_meta.at(idx).*.z_order
         }
         return i32(idx)
     }
@@ -1827,9 +1890,6 @@ impl<@w> WidgetHost<@w> {
                 m.clip = bounds
                 m.has_container_clip = true
             }
-            if !m.has_custom_z {
-                m.z_order = i32(i)
-            }
             self.widget_meta.at_mut(i).* = m
             i += 1
         }
@@ -1886,9 +1946,6 @@ impl<@w> WidgetHost<@w> {
             if !m.has_custom_clip {
                 m.clip = bounds
                 m.has_container_clip = true
-            }
-            if !m.has_custom_z {
-                m.z_order = i32(i)
             }
             self.widget_meta.at_mut(i).* = m
             i += 1
@@ -2484,19 +2541,19 @@ impl<@w> WidgetHost<@w> {
         self.sync_meta_from_hit_regions()
         self.paint_list.clear()
         self.paint_list.push_clip(clip_bounds)
-        self.z_cache.ensure_sorted()
-        let count = self.z_cache.len()
+        self.ensure_paint_order()
+        let count = self.paint_order_indices.len()
+        let w_len = self.widgets.len()
         var k: i64 = 0
         while k < count {
-            let wid = self.z_cache.hit_order_at(count - 1 - k)
-            let idx = self.find_widget_index(wid)
-            if idx >= 0 {
+            let idx = self.paint_order_indices.at(k).*
+            if idx >= 0 && idx < w_len {
                 let w_clip = self.effective_widget_clip(idx)
                 clip_bounds.intersect(w_clip) match {
                     .ok(eff_clip) => {
                         if !eff_clip.is_empty() {
                             let w = self.widgets.at(idx).*
-                            let is_foc = self.focus.is_focused(wid)
+                            let is_foc = self.focus.is_focused(w.widget_id())
                             self.paint_list.push_clip(eff_clip)
                             w.paint(self.paint_list~, is_foc)
                             self.paint_list.pop_clip()
@@ -2526,19 +2583,19 @@ impl<@w> WidgetHost<@w> {
         self.paint_list.clear()
         self.paint_list.push_clip(dirty_rect)
         self.paint_list.fill_rect(dirty_rect, bg_color, false)
-        self.z_cache.ensure_sorted()
-        let count = self.z_cache.len()
+        self.ensure_paint_order()
+        let count = self.paint_order_indices.len()
+        let w_len = self.widgets.len()
         var k: i64 = 0
         while k < count {
-            let wid = self.z_cache.hit_order_at(count - 1 - k)
-            let idx = self.find_widget_index(wid)
-            if idx >= 0 {
+            let idx = self.paint_order_indices.at(k).*
+            if idx >= 0 && idx < w_len {
                 let w_clip = self.effective_widget_clip(idx)
                 dirty_rect.intersect(w_clip) match {
                     .ok(eff_clip) => {
                         if !eff_clip.is_empty() {
                             let w = self.widgets.at(idx).*
-                            let is_foc = self.focus.is_focused(wid)
+                            let is_foc = self.focus.is_focused(w.widget_id())
                             self.paint_list.push_clip(eff_clip)
                             w.paint(self.paint_list~, is_foc)
                             self.paint_list.pop_clip()

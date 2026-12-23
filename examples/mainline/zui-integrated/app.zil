@@ -740,6 +740,7 @@ pub struct DispatchStep {
     pub start_search: bool;
     pub search_gen: u64;
     pub search_delay_ms: u64;
+    pub executed_cmds: i64;
     pub checksum: u64;
 }
 
@@ -830,6 +831,7 @@ pub struct IntegratedApp<@w> {
     pub dirty_frames: i64;
     pub last_dirty_cmds: i64;
     pub needs_full_repaint: bool;
+    pub checksum_valid: bool;
     pub last_checksum: u64;
     pub zorder_clip_ok: bool;
     pub latency: LatencyHistogram;
@@ -881,6 +883,7 @@ impl<@w> IntegratedApp<@w> {
             dirty_frames: 0,
             last_dirty_cmds: 0,
             needs_full_repaint: true,
+            checksum_valid: false,
             last_checksum: 0u64,
             zorder_clip_ok: false,
             latency: LatencyHistogram.new(),
@@ -1095,43 +1098,59 @@ fn sync_status_badge<@w>(app: IntegratedApp<@w>@w) {
     }
 }
 
+pub fn surface_checksum<@w>(app: IntegratedApp<@w>@w) -> u64 {
+    if app.checksum_valid {
+        return app.last_checksum
+    }
+    let sum = app.surface.checksum()
+    app.last_checksum = sum
+    app.checksum_valid = true
+    return sum
+}
+
 pub fn paint_and_rasterize<@w>(app: IntegratedApp<@w>@w) -> u64 {
     app.status_badge.searching = app.searching
     app.status_badge.label = format_badge_label(app.searching, app.matches.len())
     app.host.paint(app.geom.viewport)
     let _ = app.surface.clear(app.theme.bg)
-    let w = app.surface.width
-    let h = app.surface.height
-    let stride = app.surface.stride
-    let checksum = raster.rasterize_paint_list_into(
-        app.surface.pixels.as_mut_slice(),
-        w,
-        h,
-        stride,
-        app.host.paint_list^,
-    ) match {
-        .ok(sum) => sum,
-        .err(_) => 0u64,
-    }
+    let _ = raster.rasterize_paint_list_no_checksum(app.surface~, app.host.paint_list^)
     app.needs_full_repaint = false
+    app.checksum_valid = false
+    app.last_checksum = 0u64
     app.frames_rasterized += 1
     app.full_frames += 1
-    app.last_checksum = checksum
     app.zorder_clip_ok = verify_zorder_and_clip_pixels(app)
-    return checksum
+    return surface_checksum(app)
 }
 
-pub fn paint_incremental<@w>(app: IntegratedApp<@w>@w) -> u64 {
+pub fn paint_incremental<@w>(app: IntegratedApp<@w>@w) -> i64 {
     if app.needs_full_repaint {
-        return paint_and_rasterize(app)
+        app.status_badge.searching = app.searching
+        app.status_badge.label = format_badge_label(app.searching, app.matches.len())
+        app.host.paint(app.geom.viewport)
+        let _ = app.surface.clear(app.theme.bg)
+        let executed = raster.rasterize_paint_list_no_checksum(app.surface~, app.host.paint_list^) match {
+            .ok(n) => n,
+            .err(_) => 0,
+        }
+        app.needs_full_repaint = false
+        app.checksum_valid = false
+        app.last_checksum = 0u64
+        app.last_dirty_cmds = executed
+        app.frames_rasterized += 1
+        app.full_frames += 1
+        app.zorder_clip_ok = verify_zorder_and_clip_pixels(app)
+        return executed
     }
     sync_status_badge(app)
     let executed = app.host.paint_dirty(app.surface~, app.theme.bg)
     app.last_dirty_cmds = executed
+    app.checksum_valid = false
+    app.last_checksum = 0u64
     app.frames_rasterized += 1
     app.dirty_frames += 1
     app.zorder_clip_ok = verify_zorder_and_clip_pixels(app)
-    return app.last_checksum
+    return executed
 }
 
 pub fn verify_dirty_matches_full_surface<@w>(app: IntegratedApp<@w>@w) -> bool {
@@ -1144,6 +1163,7 @@ pub fn verify_dirty_matches_full_surface<@w>(app: IntegratedApp<@w>@w) -> bool {
         .err(_) => 0u64,
     }
     app.last_checksum = dirty_sum
+    app.checksum_valid = true
     return dirty_sum != 0u64 && dirty_sum == full_sum
 }
 
@@ -1155,10 +1175,11 @@ pub struct FullVsDirtyBench {
     pub pixel_match_ok: bool;
 }
 
-// Apples-to-apples 600x360 localized widget update benchmark:
+// Fair apples-to-apples 600x360 localized widget update benchmark:
 // toggles hover state on `clear_button` (86x36) across 20 samples on the exact
-// 600x360 surface, comparing full-frame rasterization vs `WidgetHost.paint_dirty`
-// and verifying pixel-for-pixel equality against a full repaint.
+// 600x360 surface, comparing pure full-frame rasterization (`rasterize_paint_list_no_checksum`,
+// NO checksum inside timing) vs `WidgetHost.paint_dirty` (NO checksum inside timing),
+// and verifying pixel-for-pixel equality on BOTH hovered and unhovered frames outside timing.
 pub fn measure_full_vs_dirty_600x360<@w>(app: IntegratedApp<@w>@w) -> FullVsDirtyBench {
     let _ = paint_and_rasterize(app)
     let (bx, by) = app.clear_button_center()
@@ -1175,16 +1196,7 @@ pub fn measure_full_vs_dirty_600x360<@w>(app: IntegratedApp<@w>@w) -> FullVsDirt
         let _ = widget.WidgetHost::<@w>.route_scoped(app.host, ev)
         app.host.paint(app.geom.viewport)
         let _ = app.surface.clear(app.theme.bg)
-        let w = app.surface.width
-        let h = app.surface.height
-        let stride = app.surface.stride
-        let _ = raster.rasterize_paint_list_into(
-            app.surface.pixels.as_mut_slice(),
-            w,
-            h,
-            stride,
-            app.host.paint_list^,
-        )
+        let _ = raster.rasterize_paint_list_no_checksum(app.surface~, app.host.paint_list^)
         let tf1 = time.monotonic_ns()
         let full_ns = if tf1 >= tf0 { tf1 - tf0 } else { 0u64 }
         full_hist.record_frame(full_ns, false, app.surface.width, app.surface.height)
@@ -1192,6 +1204,8 @@ pub fn measure_full_vs_dirty_600x360<@w>(app: IntegratedApp<@w>@w) -> FullVsDirt
     }
 
     let _ = paint_and_rasterize(app)
+    var hover_on_ok = true
+    var hover_off_ok = true
     i = 0
     while i < 20 {
         let ev = if (i % 2) == 0 {
@@ -1205,16 +1219,21 @@ pub fn measure_full_vs_dirty_600x360<@w>(app: IntegratedApp<@w>@w) -> FullVsDirt
         let td1 = time.monotonic_ns()
         let dirty_ns = if td1 >= td0 { td1 - td0 } else { 0u64 }
         dirty_hist.record_frame(dirty_ns, false, app.surface.width, app.surface.height)
+        // Verify pixel-for-pixel equality on intermediate hovered (i==0) and unhovered (i==19) frames outside timing
+        if i == 0 {
+            hover_on_ok = verify_dirty_matches_full_surface(app)
+        } else if i == 19 {
+            hover_off_ok = verify_dirty_matches_full_surface(app)
+        }
         i += 1
     }
 
-    let pixel_ok = verify_dirty_matches_full_surface(app)
     return FullVsDirtyBench {
         full_p50_us: full_hist.p50_us(),
         full_p95_us: full_hist.p95_us(),
         dirty_p50_us: dirty_hist.p50_us(),
         dirty_p95_us: dirty_hist.p95_us(),
-        pixel_match_ok: pixel_ok,
+        pixel_match_ok: hover_on_ok && hover_off_ok,
     }
 }
 
@@ -1267,7 +1286,7 @@ pub fn dispatch_and_paint<@w>(
 
     app.selected_item_id = app.list_view.selected_item_id()
 
-    let checksum = paint_incremental(app)
+    let executed = paint_incremental(app)
     let t1 = time.monotonic_ns()
     let elapsed_ns = if t1 >= t0 { t1 - t0 } else { 0u64 }
     app.latency.record_frame(elapsed_ns, was_searching, app.surface.width, app.surface.height)
@@ -1277,7 +1296,8 @@ pub fn dispatch_and_paint<@w>(
         start_search: start_search,
         search_gen: app.query_gen,
         search_delay_ms: search_delay_ms,
-        checksum: checksum,
+        executed_cmds: executed,
+        checksum: 0u64,
     }
 }
 

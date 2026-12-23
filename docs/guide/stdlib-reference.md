@@ -10,7 +10,7 @@
 - Windows 平台适配模块：**7** 个（`lib/std/windows/*.zil`）
 - 公开类型（`struct` / `package` / `resource` / `enum`）：**120** 个
 - 公开 Trait：**10** 个
-- 公开函数与方法：**625** 个
+- 公开函数与方法：**626** 个
 
 ## 模块索引
 
@@ -46,7 +46,7 @@
 | 界面与图形基础 | [`std.ui_font`](#std-ui_font) | 0 | 0 | 10 | 5x7 可打印 ASCII 点阵字形图集、UTF-8 标量边界步进与零分配文本度量 |
 | 界面与图形基础 | [`std.ui_input`](#std-ui_input) | 7 | 0 | 26 | UI 输入事件、命中测试与焦点管理 |
 | 界面与图形基础 | [`std.ui_layout`](#std-ui_layout) | 8 | 0 | 30 | UI 布局几何、弹性布局与滚动视口计算 |
-| 界面与图形基础 | [`std.ui_raster`](#std-ui_raster) | 5 | 0 | 29 | UI 软件光栅化、字形绘制、裁剪栈、脏矩形增量光栅化与绘制命令缓冲 |
+| 界面与图形基础 | [`std.ui_raster`](#std-ui_raster) | 5 | 0 | 30 | UI 软件光栅化、字形绘制、裁剪栈、脏矩形增量光栅化与绘制命令缓冲 |
 | 界面与图形基础 | [`std.ui_scene`](#std-ui_scene) | 5 | 0 | 40 | 保留式 ZUI 架构原语：`DirtyTracker`、`ZOrderCache`、`Theme` 与 `Utf8TextBuffer` |
 | 界面与图形基础 | [`std.ui_widget`](#std-ui_widget) | 9 | 1 | 67 | 作用域分配 UI 控件协议、标准控件与 `WidgetHost<@w>` 生命周期管理 |
 | 其他 | [`std.task`](#std-task) | 7 | 0 | 37 | — |
@@ -1031,6 +1031,7 @@ UI 软件光栅化、字形绘制、裁剪栈、脏矩形增量光栅化与绘�
 - [`L502`](../../lib/std/ui_raster.zil#L502) `pub fn rasterize_paint_list(surface: Surface~, list: PaintList^) -> u64!Error`
 - [`L512`](../../lib/std/ui_raster.zil#L512) `pub fn rasterize_dirty_into( data: [u8]~, width: i64, height: i64, stride: i64, cmds: [PaintCmd]^, dirty_rect: layout.Rect, ) -> i64!Error`
 - [`L583`](../../lib/std/ui_raster.zil#L583) `pub fn rasterize_dirty( surface: Surface~, cmds: [PaintCmd]^, dirty_rect: layout.Rect, ) -> i64!Error`
+- [`L598`](../../lib/std/ui_raster.zil#L598) `pub fn rasterize_paint_list_no_checksum(surface: Surface~, list: PaintList^) -> i64!Error`
 
 <a id="std-ui_scene"></a>
 ### `std.ui_scene`
@@ -1112,7 +1113,7 @@ UI 软件光栅化、字形绘制、裁剪栈、脏矩形增量光栅化与绘�
 - [`L531`](../../lib/std/ui_widget.zil#L531) `pub struct TextInputWidget<@w> { pub id: i64; pub text: string.String; pub buffer: scene.Utf8TextBuffer; pub cursor: i64; pub byte_limit: i64; pub bounds: layout.Rect; pub focused: bool; pub mounted: bool; pub edits: i64; }`
 - [`L838`](../../lib/std/ui_widget.zil#L838) `pub struct ListViewWidget<@w> { pub id: i64; pub total_items: i64; pub row_height: i64; pub scroll_y: i64; pub selected: i64; pub first_visible: i64; pub last_visible: i64; pub bounds: layout.Rect; pub focused: bool; pub mounted: bool; pub scroll_events: i64; pub bound_ids: Vec<i64>; pub bound_labels: Vec<string.String>; }`
 - [`L1206`](../../lib/std/ui_widget.zil#L1206) `pub struct MountedWidgetMeta { pub clip: layout.Rect; pub has_custom_clip: bool; pub has_container_clip: bool; pub z_order: i32; pub has_custom_z: bool; pub enabled: bool; }`
-- [`L1215`](../../lib/std/ui_widget.zil#L1215) `pub struct WidgetHost<@w> { pub widgets: Vec<dyn UiWidget<@w>@w>; pub widget_meta: Vec<MountedWidgetMeta>; pub focus: input.FocusManager; pub paint_list: raster.PaintList; pub hit_regions: Vec<input.HitRegion>; pub lifecycle: WidgetLifecycle; pub hovered_id: i64; pub captured_id: i64; pub needs_repaint: bool; pub z_cache: scene.ZOrderCache; pub dirty: scene.DirtyTracker; }`
+- [`L1215`](../../lib/std/ui_widget.zil#L1215) `pub struct WidgetHost<@w> { pub widgets: Vec<dyn UiWidget<@w>@w>; pub widget_meta: Vec<MountedWidgetMeta>; pub focus: input.FocusManager; pub paint_list: raster.PaintList; pub hit_regions: Vec<input.HitRegion>; pub lifecycle: WidgetLifecycle; pub hovered_id: i64; pub captured_id: i64; pub needs_repaint: bool; pub z_cache: scene.ZOrderCache; pub dirty: scene.DirtyTracker; pub next_default_z: i64; paint_order_indices: Vec<i64>; paint_order_dirty: bool; }`
 
 **公开 Trait**
 
@@ -1193,31 +1194,31 @@ UI 软件光栅化、字形绘制、裁剪栈、脏矩形增量光栅化与绘�
 - [`L982`](../../lib/std/ui_widget.zil#L982) `pub fn selected_index(self^) -> i64`
 - [`L986`](../../lib/std/ui_widget.zil#L986) `pub fn scroll_offset(self^) -> i64`
 
-**方法（`impl<@w> WidgetHost<@w>`，[`L1229`](../../lib/std/ui_widget.zil#L1229)）**
+**方法（`impl<@w> WidgetHost<@w>`，[`L1232`](../../lib/std/ui_widget.zil#L1232)）**
 
-- [`L1230`](../../lib/std/ui_widget.zil#L1230) `pub fn new() -> WidgetHost<@w>`
-- [`L1246`](../../lib/std/ui_widget.zil#L1246) `pub fn widget_count(self^) -> i64`
-- [`L1250`](../../lib/std/ui_widget.zil#L1250) `pub fn paint_sort_runs(self^) -> i64`
-- [`L1254`](../../lib/std/ui_widget.zil#L1254) `pub fn mark_dirty(self~, r: layout.Rect)`
-- [`L1261`](../../lib/std/ui_widget.zil#L1261) `pub fn mark_all_dirty(self~, width: i64, height: i64)`
-- [`L1268`](../../lib/std/ui_widget.zil#L1268) `pub fn has_dirty(self^) -> bool`
-- [`L1320`](../../lib/std/ui_widget.zil#L1320) `pub fn mount_widget(self~, widget: dyn UiWidget<@w>@w) -> bool`
-- [`L1355`](../../lib/std/ui_widget.zil#L1355) `pub fn set_widget_clip(self~, widget_id: i64, clip: layout.Rect) -> bool`
-- [`L1373`](../../lib/std/ui_widget.zil#L1373) `pub fn clear_widget_clip(self~, widget_id: i64) -> bool`
-- [`L1393`](../../lib/std/ui_widget.zil#L1393) `pub fn set_widget_enabled(self~, widget_id: i64, enabled: bool) -> bool`
-- [`L1435`](../../lib/std/ui_widget.zil#L1435) `pub fn set_widget_z_index(self~, widget_id: i64, z_index: i32) -> bool`
-- [`L1452`](../../lib/std/ui_widget.zil#L1452) `pub fn set_widget_bounds(self~, widget_id: i64, bounds: layout.Rect) -> bool`
-- [`L1471`](../../lib/std/ui_widget.zil#L1471) `pub fn sync_hit_regions(self~)`
-- [`L1476`](../../lib/std/ui_widget.zil#L1476) `pub fn unmount_widget(self~, widget_id: i64) -> bool`
-- [`L1542`](../../lib/std/ui_widget.zil#L1542) `pub fn unmount_all(self~)`
-- [`L1774`](../../lib/std/ui_widget.zil#L1774) `pub fn layout_stack( self~, bounds: layout.Rect, axis: layout.FlexAxis, gap: i64, cross_align: layout.Align, ) -> void!layout.Error`
-- [`L1842`](../../lib/std/ui_widget.zil#L1842) `pub fn layout_flex_items( self~, bounds: layout.Rect, axis: layout.FlexAxis, items: Vec<layout.FlexItem>, gap: i64, main_align: layout.Align, cross_align: layout.Align, ) -> void!layout.Error`
-- [`L1902`](../../lib/std/ui_widget.zil#L1902) `pub fn dispatch_event(self~, event: input.InputEvent) -> bool`
-- [`L2172`](../../lib/std/ui_widget.zil#L2172) `pub fn route_scoped(host: WidgetHost<@w>@w, event: input.InputEvent) -> EventOutcome<@w> with sync`
-- [`L2477`](../../lib/std/ui_widget.zil#L2477) `pub fn dispatch_scoped(host: WidgetHost<@w>@w, event: input.InputEvent) -> bool`
-- [`L2483`](../../lib/std/ui_widget.zil#L2483) `pub fn paint(self~, clip_bounds: layout.Rect)`
-- [`L2515`](../../lib/std/ui_widget.zil#L2515) `pub fn paint_dirty<@s>(self~, surface: raster.Surface~s, bg_color: raster.Color) -> i64`
-- [`L2560`](../../lib/std/ui_widget.zil#L2560) `pub fn rasterize<@s>(self^, surface: raster.Surface~s) -> u64!raster.Error`
+- [`L1233`](../../lib/std/ui_widget.zil#L1233) `pub fn new() -> WidgetHost<@w>`
+- [`L1252`](../../lib/std/ui_widget.zil#L1252) `pub fn widget_count(self^) -> i64`
+- [`L1256`](../../lib/std/ui_widget.zil#L1256) `pub fn paint_sort_runs(self^) -> i64`
+- [`L1260`](../../lib/std/ui_widget.zil#L1260) `pub fn mark_dirty(self~, r: layout.Rect)`
+- [`L1267`](../../lib/std/ui_widget.zil#L1267) `pub fn mark_all_dirty(self~, width: i64, height: i64)`
+- [`L1274`](../../lib/std/ui_widget.zil#L1274) `pub fn has_dirty(self^) -> bool`
+- [`L1372`](../../lib/std/ui_widget.zil#L1372) `pub fn mount_widget(self~, widget: dyn UiWidget<@w>@w) -> bool`
+- [`L1410`](../../lib/std/ui_widget.zil#L1410) `pub fn set_widget_clip(self~, widget_id: i64, clip: layout.Rect) -> bool`
+- [`L1428`](../../lib/std/ui_widget.zil#L1428) `pub fn clear_widget_clip(self~, widget_id: i64) -> bool`
+- [`L1448`](../../lib/std/ui_widget.zil#L1448) `pub fn set_widget_enabled(self~, widget_id: i64, enabled: bool) -> bool`
+- [`L1490`](../../lib/std/ui_widget.zil#L1490) `pub fn set_widget_z_index(self~, widget_id: i64, z_index: i32) -> bool`
+- [`L1511`](../../lib/std/ui_widget.zil#L1511) `pub fn set_widget_bounds(self~, widget_id: i64, bounds: layout.Rect) -> bool`
+- [`L1530`](../../lib/std/ui_widget.zil#L1530) `pub fn sync_hit_regions(self~)`
+- [`L1535`](../../lib/std/ui_widget.zil#L1535) `pub fn unmount_widget(self~, widget_id: i64) -> bool`
+- [`L1602`](../../lib/std/ui_widget.zil#L1602) `pub fn unmount_all(self~)`
+- [`L1837`](../../lib/std/ui_widget.zil#L1837) `pub fn layout_stack( self~, bounds: layout.Rect, axis: layout.FlexAxis, gap: i64, cross_align: layout.Align, ) -> void!layout.Error`
+- [`L1902`](../../lib/std/ui_widget.zil#L1902) `pub fn layout_flex_items( self~, bounds: layout.Rect, axis: layout.FlexAxis, items: Vec<layout.FlexItem>, gap: i64, main_align: layout.Align, cross_align: layout.Align, ) -> void!layout.Error`
+- [`L1959`](../../lib/std/ui_widget.zil#L1959) `pub fn dispatch_event(self~, event: input.InputEvent) -> bool`
+- [`L2229`](../../lib/std/ui_widget.zil#L2229) `pub fn route_scoped(host: WidgetHost<@w>@w, event: input.InputEvent) -> EventOutcome<@w> with sync`
+- [`L2534`](../../lib/std/ui_widget.zil#L2534) `pub fn dispatch_scoped(host: WidgetHost<@w>@w, event: input.InputEvent) -> bool`
+- [`L2540`](../../lib/std/ui_widget.zil#L2540) `pub fn paint(self~, clip_bounds: layout.Rect)`
+- [`L2572`](../../lib/std/ui_widget.zil#L2572) `pub fn paint_dirty<@s>(self~, surface: raster.Surface~s, bg_color: raster.Color) -> i64`
+- [`L2617`](../../lib/std/ui_widget.zil#L2617) `pub fn rasterize<@s>(self^, surface: raster.Surface~s) -> u64!raster.Error`
 
 **公开函数**
 
