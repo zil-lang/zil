@@ -20,6 +20,8 @@ use crate::ModuleInput;
 #[derive(Default)]
 pub(crate) struct ModuleSuspendSummary {
     suspending_fns: HashSet<usize>,
+    /// Functions that directly or transitively enter a `serial @w { ... }` block.
+    serial_fns: HashSet<usize>,
     /// Callable parameter indices transitively invoked by each function (including
     /// through nested closures and intra-/cross-module forwarding).
     invoked_params: HashMap<usize, Vec<usize>>,
@@ -31,6 +33,11 @@ pub(crate) struct ModuleSuspendSummary {
 impl ModuleSuspendSummary {
     pub(crate) fn may_suspend(&self, f: &ast::Function) -> bool {
         self.suspending_fns
+            .contains(&(f as *const ast::Function as usize))
+    }
+
+    pub(crate) fn enters_serial(&self, f: &ast::Function) -> bool {
+        self.serial_fns
             .contains(&(f as *const ast::Function as usize))
     }
 
@@ -126,6 +133,7 @@ struct ArgMeta {
 struct NodeCallInfo<'a> {
     enclosing_fn_with_sync: bool,
     direct_suspend: bool,
+    direct_serial: bool,
     calls: Vec<RecordedCall<'a>>,
     /// `(owner_node, param_index)` pairs directly invoked as callables inside this node.
     direct_invoked_params: Vec<(usize, usize)>,
@@ -873,6 +881,7 @@ fn collect_ast_fn_calls<'a>(
     let info = NodeCallInfo {
         enclosing_fn_with_sync,
         direct_suspend: false,
+        direct_serial: false,
         calls: Vec::new(),
         direct_invoked_params: Vec::new(),
         direct_param_methods: Vec::new(),
@@ -1396,6 +1405,7 @@ impl<'a> CallWalker<'a, '_> {
         self.reg.nodes.push(NodeCallInfo {
             enclosing_fn_with_sync: self.enclosing_fn_with_sync,
             direct_suspend: false,
+            direct_serial: false,
             calls: Vec::new(),
             direct_invoked_params: Vec::new(),
             direct_param_methods: Vec::new(),
@@ -1430,6 +1440,7 @@ impl<'a> CallWalker<'a, '_> {
             NodeCallInfo {
                 enclosing_fn_with_sync: self.enclosing_fn_with_sync,
                 direct_suspend: false,
+                direct_serial: false,
                 calls: Vec::new(),
                 direct_invoked_params: Vec::new(),
                 direct_param_methods: Vec::new(),
@@ -2679,6 +2690,7 @@ impl<'a> CallWalker<'a, '_> {
             }
             ast::ExprKind::SerialBlock { body: block, .. } => {
                 self.info.direct_suspend = true;
+                self.info.direct_serial = true;
                 self.walk_block(block);
             }
             ast::ExprKind::Return(opt) => {
@@ -2818,6 +2830,7 @@ pub(crate) fn compute_program_suspend_summaries(
             .map(|_| NodeCallInfo {
                 enclosing_fn_with_sync: false,
                 direct_suspend: false,
+                direct_serial: false,
                 calls: Vec::new(),
                 direct_invoked_params: Vec::new(),
                 direct_param_methods: Vec::new(),
@@ -2831,6 +2844,7 @@ pub(crate) fn compute_program_suspend_summaries(
             reg.nodes[fn_idx] = NodeCallInfo {
                 enclosing_fn_with_sync: with_sync,
                 direct_suspend: !with_sync,
+                direct_serial: false,
                 calls: Vec::new(),
                 direct_invoked_params: Vec::new(),
                 direct_param_methods: Vec::new(),
@@ -2889,6 +2903,7 @@ pub(crate) fn compute_program_suspend_summaries(
     // `(node, param_idx, method)` enters its worklist at most once.
     let mut activated = vec![false; total_nodes];
     let mut may_suspend = vec![false; total_nodes];
+    let mut enters_serial = vec![false; total_nodes];
     let mut callers_of: Vec<Vec<usize>> = vec![Vec::new(); total_nodes];
     let mut invokes_param: Vec<HashSet<usize>> = vec![HashSet::new(); total_nodes];
     let mut invokes_param_method: Vec<HashSet<(usize, &str)>> = vec![HashSet::new(); total_nodes];
@@ -2907,6 +2922,9 @@ pub(crate) fn compute_program_suspend_summaries(
             let info = &nodes[node_idx];
             if info.direct_suspend {
                 may_suspend[node_idx] = true;
+            }
+            if info.direct_serial {
+                enters_serial[node_idx] = true;
             }
             for &(owner_node, pidx) in &info.direct_invoked_params {
                 if invokes_param[owner_node].insert(pidx) {
@@ -3030,6 +3048,15 @@ pub(crate) fn compute_program_suspend_summaries(
             }
         }
     }
+    let mut serial_worklist: Vec<usize> = (0..total_nodes).filter(|&i| enters_serial[i]).collect();
+    while let Some(callee_idx) = serial_worklist.pop() {
+        for &caller_idx in &callers_of[callee_idx] {
+            if !enters_serial[caller_idx] {
+                enters_serial[caller_idx] = true;
+                serial_worklist.push(caller_idx);
+            }
+        }
+    }
 
     let mut summaries = (0..mod_count)
         .map(|_| ModuleSuspendSummary::default())
@@ -3038,6 +3065,9 @@ pub(crate) fn compute_program_suspend_summaries(
         let key = (f as *const ast::Function) as usize;
         if may_suspend[idx] {
             summaries[mi].suspending_fns.insert(key);
+        }
+        if enters_serial[idx] {
+            summaries[mi].serial_fns.insert(key);
         }
         if !invokes_param[idx].is_empty() {
             let mut params: Vec<usize> = invokes_param[idx].iter().copied().collect();

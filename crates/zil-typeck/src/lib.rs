@@ -14,6 +14,7 @@ mod domain_borrow_deps;
 mod drop_elab;
 mod effective_sig;
 mod incremental;
+mod incremental_coherence;
 mod infer;
 mod items;
 mod literal;
