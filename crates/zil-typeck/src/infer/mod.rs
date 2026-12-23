@@ -2390,9 +2390,21 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         args: &[Ty],
         scope_addrs: &[ScopeAddrSpec],
     ) -> Ty {
+        self.field_ty_full(adt, variant, field, args, &[], scope_addrs)
+    }
+
+    fn field_ty_full(
+        &mut self,
+        adt: AdtRef,
+        variant: u32,
+        field: u32,
+        args: &[Ty],
+        regions: &[Option<u32>],
+        scope_addrs: &[ScopeAddrSpec],
+    ) -> Ty {
         let declared = self.items.adt(adt).variants[variant as usize].fields[field as usize].ty;
-        let erased = self.types.erase_regions(declared);
-        let sub = self.types.subst(erased, args);
+        let with_regions = self.types.subst_regions(declared, regions);
+        let sub = self.types.subst(with_regions, args);
         if scope_addrs.is_empty() {
             sub
         } else {

@@ -2299,8 +2299,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 TyData::Adt {
                     adt,
                     args,
+                    regions,
                     scope_addrs,
-                    ..
                 },
             ) => {
                 let decl = self.items.adt(adt);
@@ -2329,7 +2329,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     );
                     return self.err_expr(span);
                 }
-                let ty = self.field_ty_scoped(adt, 0, field as u32, &args, &scope_addrs);
+                let ty = self.field_ty_full(adt, 0, field as u32, &args, &regions, &scope_addrs);
                 Expr {
                     kind: ExprKind::Field {
                         base: Box::new(base),
