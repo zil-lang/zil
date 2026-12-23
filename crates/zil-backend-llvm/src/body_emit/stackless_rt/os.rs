@@ -55,6 +55,11 @@ entry:\n\
   %rc = call i32 @pthread_mutex_unlock(ptr %mu)\n\
   ret void\n\
 }\n\
+define internal void @__zil_os_mu_destroy(ptr %mu) {\n\
+entry:\n\
+  %rc = call i32 @pthread_mutex_destroy(ptr %mu)\n\
+  ret void\n\
+}\n\
 define internal void @__zil_os_cv_init(ptr %cv) {\n\
 entry:\n\
   %attr = alloca [2 x i64]\n\
@@ -160,6 +165,10 @@ entry:\n\
 define internal void @__zil_os_mu_unlock(ptr %mu) {\n\
 entry:\n\
   call void @ReleaseSRWLockExclusive(ptr %mu)\n\
+  ret void\n\
+}\n\
+define internal void @__zil_os_mu_destroy(ptr %mu) {\n\
+entry:\n\
   ret void\n\
 }\n\
 define internal void @__zil_os_cv_init(ptr %cv) {\n\

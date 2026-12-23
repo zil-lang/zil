@@ -345,6 +345,7 @@ fn collect_expr_islands(e: &Expr, out: &mut Vec<Span>) {
         }
         ExprKind::Merge { body, .. }
         | ExprKind::SyncBlock { block: body }
+        | ExprKind::SerialBlock { body, .. }
         | ExprKind::Block { block: body, .. }
         | ExprKind::MetaBlock(body) => collect_block_islands(body, out),
         ExprKind::Go { body, .. } => match body {

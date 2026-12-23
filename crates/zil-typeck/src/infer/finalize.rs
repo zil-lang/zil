@@ -900,6 +900,7 @@ impl Finalizer<'_, '_> {
             | ExprKind::PtrCast { operand: inner }
             | ExprKind::UnsafeBlock(inner)
             | ExprKind::SyncBlock(inner)
+            | ExprKind::SerialBlock { body: inner, .. }
             | ExprKind::TaskWait(inner)
             | ExprKind::TaskCancel(inner)
             | ExprKind::Len(inner)
@@ -1174,6 +1175,7 @@ pub(super) fn expr_contains_suspend(e: &Expr) -> bool {
         | ExprKind::UnsizeDyn { expr: base, .. }
         | ExprKind::UnsafeBlock(base)
         | ExprKind::SyncBlock(base)
+        | ExprKind::SerialBlock { body: base, .. }
         | ExprKind::Unary { operand: base, .. }
         | ExprKind::Convert { operand: base }
         | ExprKind::Len(base)
@@ -1318,6 +1320,7 @@ pub(super) fn unwrap_local_ref(e: &Expr) -> Option<LocalId> {
         | ExprKind::PtrAdd { .. }
         | ExprKind::UnsafeBlock(_)
         | ExprKind::SyncBlock(_)
+        | ExprKind::SerialBlock { .. }
         | ExprKind::TaskScopeNew
         | ExprKind::Go { .. }
         | ExprKind::TaskWait(_)
@@ -1402,6 +1405,7 @@ pub(super) fn unwrap_local_or_borrow_ref(e: &Expr) -> Option<LocalId> {
         | ExprKind::PtrAdd { .. }
         | ExprKind::UnsafeBlock(_)
         | ExprKind::SyncBlock(_)
+        | ExprKind::SerialBlock { .. }
         | ExprKind::TaskScopeNew
         | ExprKind::Go { .. }
         | ExprKind::TaskWait(_)
@@ -1517,6 +1521,7 @@ pub(super) fn expr_any(e: &Expr, pred: &mut impl FnMut(&Expr) -> bool) -> bool {
         | ExprKind::UnsizeDyn { expr: base, .. }
         | ExprKind::UnsafeBlock(base)
         | ExprKind::SyncBlock(base)
+        | ExprKind::SerialBlock { body: base, .. }
         | ExprKind::TaskWait(base)
         | ExprKind::TaskCancel(base)
         | ExprKind::Unary { operand: base, .. }
@@ -1670,6 +1675,7 @@ pub(super) fn propagate_tainted_locals(
             }
             ExprKind::UnsafeBlock(inner)
             | ExprKind::SyncBlock(inner)
+            | ExprKind::SerialBlock { body: inner, .. }
             | ExprKind::ScopeMerge { body: inner, .. }
             | ExprKind::ForClose { body: inner, .. } => walk(inner, tainted, may_suspend),
             ExprKind::Assign { place, value, .. } | ExprKind::Replace { place, value } => {
@@ -1845,6 +1851,7 @@ pub(super) fn local_is_called(e: &Expr, target: LocalId) -> bool {
         | ExprKind::PtrAdd { .. }
         | ExprKind::UnsafeBlock(_)
         | ExprKind::SyncBlock(_)
+        | ExprKind::SerialBlock { .. }
         | ExprKind::TaskScopeNew
         | ExprKind::Go { .. }
         | ExprKind::TaskWait(_)
@@ -1921,6 +1928,7 @@ pub(super) fn unwrap_capture_ref(e: &Expr) -> Option<u32> {
         | ExprKind::PtrAdd { .. }
         | ExprKind::UnsafeBlock(_)
         | ExprKind::SyncBlock(_)
+        | ExprKind::SerialBlock { .. }
         | ExprKind::TaskScopeNew
         | ExprKind::Go { .. }
         | ExprKind::TaskWait(_)
@@ -2035,6 +2043,7 @@ pub(super) fn expr_declares_local(e: &Expr, target: LocalId) -> bool {
         | ExprKind::ForClose { body: inner, .. }
         | ExprKind::UnsafeBlock(inner)
         | ExprKind::SyncBlock(inner)
+        | ExprKind::SerialBlock { body: inner, .. }
         | ExprKind::TaskWait(inner)
         | ExprKind::TaskCancel(inner)
         | ExprKind::CtEval(inner)
@@ -2336,6 +2345,7 @@ pub(super) fn value_is_consumed(
             | ExprKind::ForClose { body: inner, .. }
             | ExprKind::UnsafeBlock(inner)
             | ExprKind::SyncBlock(inner)
+            | ExprKind::SerialBlock { body: inner, .. }
             | ExprKind::TaskWait(inner)
             | ExprKind::TaskCancel(inner)
             | ExprKind::CtEval(inner)
@@ -2450,7 +2460,12 @@ pub(crate) fn resolve_closure_for_suspend(types: &Types, mut ty: Ty) -> Option<(
     None
 }
 
-fn dyn_call_is_sync_only(items: &Items<'_>, types: &Types, object_ty: Ty, slot: u32) -> bool {
+pub(crate) fn dyn_call_is_sync_only(
+    items: &Items<'_>,
+    types: &Types,
+    object_ty: Ty,
+    slot: u32,
+) -> bool {
     let mut cur = types.shallow(object_ty);
     for _ in 0..4 {
         let data = types.data(cur);
@@ -2622,6 +2637,7 @@ fn expr_suspends_inner(
         | ExprKind::UnsizeDyn { expr: x, .. }
         | ExprKind::UnsafeBlock(x)
         | ExprKind::SyncBlock(x)
+        | ExprKind::SerialBlock { body: x, .. }
         | ExprKind::Len(x)
         | ExprKind::Unary { operand: x, .. }
         | ExprKind::Convert { operand: x }
@@ -2929,6 +2945,7 @@ pub(crate) fn compute_may_suspend_for_cancel_with_seeds(
             | ExprKind::UnsizeDyn { expr: x, .. }
             | ExprKind::UnsafeBlock(x)
             | ExprKind::SyncBlock(x)
+            | ExprKind::SerialBlock { body: x, .. }
             | ExprKind::Len(x)
             | ExprKind::Unary { operand: x, .. }
             | ExprKind::Convert { operand: x }
@@ -3266,6 +3283,7 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
             | ExprKind::UnsizeDyn { expr: x, .. }
             | ExprKind::UnsafeBlock(x)
             | ExprKind::SyncBlock(x)
+            | ExprKind::SerialBlock { body: x, .. }
             | ExprKind::Len(x)
             | ExprKind::Unary { operand: x, .. }
             | ExprKind::Convert { operand: x }
@@ -3387,6 +3405,7 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
             }
             ExprKind::UnsafeBlock(x)
             | ExprKind::SyncBlock(x)
+            | ExprKind::SerialBlock { body: x, .. }
             | ExprKind::ScopeMerge { body: x, .. }
             | ExprKind::ForClose { body: x, .. } => {
                 walk_for_defers(x, items, types, fn_susp, cl_susp, diags)

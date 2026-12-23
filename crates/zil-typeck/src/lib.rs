@@ -10,6 +10,7 @@
 
 mod build;
 mod diag;
+mod domain_borrow_deps;
 mod drop_elab;
 mod effective_sig;
 mod incremental;
@@ -23,9 +24,9 @@ mod ty;
 pub use build::Limits;
 pub use effective_sig::{
     EffectiveAdtSig, EffectiveCallableBound, EffectiveCallableKind, EffectiveCallbackBound,
-    EffectiveFnSig, EffectiveGenericBound, EffectiveModuleSignature, EffectiveReceiverContract,
-    EffectiveScopePerm, EffectiveSigBreak, EffectiveSuspendCondition, EffectiveTraitSig, Variance,
-    check_effective_sig_compat, extract_effective_signature,
+    EffectiveDomainBorrowDep, EffectiveFnSig, EffectiveGenericBound, EffectiveModuleSignature,
+    EffectiveReceiverContract, EffectiveScopePerm, EffectiveSigBreak, EffectiveSuspendCondition,
+    EffectiveTraitSig, Variance, check_effective_sig_compat, extract_effective_signature,
 };
 pub use incremental::{
     IncrementalBaseline, ModuleDepRecord, compute_module_dep_records, compute_reusable_modules,

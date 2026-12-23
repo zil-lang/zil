@@ -128,6 +128,8 @@ pub struct FnCx<'c, 'a, 'e> {
     loop_stack: Vec<Option<String>>,
     defer_depth: u32,
     in_unsafe: u32,
+    in_sync_depth: u32,
+    in_serial_depth: u32,
     meta_yield_stack: Vec<MetaYieldState>,
     /// Stack of active default scopes (`§6.2`): function scope, loop iterations, closures, `struct @S` literals.
     scope_frames: Vec<ScopeFrame>,
@@ -186,6 +188,8 @@ pub fn infer_fn<'a>(
         loop_stack: Vec::new(),
         defer_depth: 0,
         in_unsafe: 0,
+        in_sync_depth: 0,
+        in_serial_depth: 0,
         meta_yield_stack: Vec::new(),
         scope_frames: Vec::new(),
         named_block_scopes: Vec::new(),
@@ -561,10 +565,14 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         }
         let addr = frame.addr;
         let region = frame.region;
+        let arena_name = match &frame.label {
+            Some(lbl) => format!("__scope_arena_local_{lbl}"),
+            None => "__scope_arena_local".to_string(),
+        };
         let arena_ty = self
             .types
             .intern(TyData::Opaque(OpaqueKind::ScopeArena(addr)));
-        let lid = self.declare_hidden("__scope_arena_local", arena_ty, true, span);
+        let lid = self.declare_hidden(&arena_name, arena_ty, true, span);
         let target = ScopeTarget::LocalArena(lid);
         let frame_mut = if is_named_block {
             &mut self.named_block_scopes[frame_idx]

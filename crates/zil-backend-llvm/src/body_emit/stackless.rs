@@ -89,10 +89,19 @@ fn fn_uses_wait_node(func: &Function) -> bool {
     })
 }
 
+fn fn_uses_serial_exec(func: &Function) -> bool {
+    func.body.blocks.iter().any(|b| {
+        b.instructions
+            .iter()
+            .any(|inst| matches!(inst.kind, InstructionKind::SerialEnter { .. }))
+    })
+}
+
 pub(super) struct FnInlineFrameLayout {
     pub(super) frame_ty: String,
     pub(super) uses_wait_node: bool,
     pub(super) dyn_call_slot_field: Option<usize>,
+    pub(super) serial_slot_field: Option<usize>,
     pub(super) inlineable: bool,
     pub(super) call_child_field: HashMap<usize, (usize, FnId)>,
     pub(super) select_state_field: HashMap<usize, (usize, String, Vec<bool>)>,
@@ -501,6 +510,14 @@ pub(super) fn build_unit_inline_frame_plan(
             }
         }
 
+        let serial_slot_field = if fn_uses_serial_exec(func) {
+            let idx = frame_fields.len();
+            frame_fields.push("{ ptr, ptr }".to_string());
+            Some(idx)
+        } else {
+            None
+        };
+
         let frame_ty = format!("%__zil_frame_{sym}");
         let _ = writeln!(
             plan.type_defs,
@@ -513,6 +530,7 @@ pub(super) fn build_unit_inline_frame_plan(
                 frame_ty,
                 uses_wait_node,
                 dyn_call_slot_field,
+                serial_slot_field,
                 inlineable: inlineable.get(&u).copied().unwrap_or(false),
                 call_child_field,
                 select_state_field,
@@ -578,6 +596,14 @@ pub(super) fn compute_stackless_suspends(
             }
             let mut found = false;
             for block in &func.body.blocks {
+                if block
+                    .instructions
+                    .iter()
+                    .any(|inst| matches!(inst.kind, InstructionKind::SerialEnter { .. }))
+                {
+                    found = true;
+                    break;
+                }
                 if let Terminator::Call { callee, .. } = &block.terminator {
                     match callee {
                         Callee::Intrinsic(op) if is_stackless_suspend_intrinsic(*op) => {
@@ -769,6 +795,13 @@ pub(super) fn emit_stackless_function(
         out.push_str("  %dc_dp = getelementptr inbounds { ptr, ptr }, ptr %dc_p, i32 0, i32 1\n");
         out.push_str("  store ptr null, ptr %dc_dp\n");
     }
+    if let Some(sf) = layout.serial_slot_field {
+        let _ = writeln!(
+            out,
+            "  %se_p = getelementptr inbounds {frame_ty}, ptr %__frame, i32 0, i32 {sf}"
+        );
+        out.push_str("  store { ptr, ptr } zeroinitializer, ptr %se_p\n");
+    }
     for (i, &pt) in func.sig.params.iter().enumerate() {
         let lt = llvm_ty(tys, pt)?;
         if lt != "void" {
@@ -908,6 +941,19 @@ pub(super) fn emit_stackless_function(
             "  %__wn_ptr = getelementptr inbounds {frame_ty}, ptr %__frame, i32 0, i32 3"
         );
     }
+    let has_serial_exec = layout.serial_slot_field.is_some();
+    if let Some(sf) = layout.serial_slot_field {
+        let _ = writeln!(
+            out,
+            "  %__se_slot = getelementptr inbounds {frame_ty}, ptr %__frame, i32 0, i32 {sf}"
+        );
+        out.push_str(
+            "  %__se_ptr = getelementptr inbounds { ptr, ptr }, ptr %__se_slot, i32 0, i32 0\n",
+        );
+        out.push_str(
+            "  %__prev_se_ptr = getelementptr inbounds { ptr, ptr }, ptr %__se_slot, i32 0, i32 1\n",
+        );
+    }
     if func.body.closure.is_some() {
         let _ = writeln!(
             out,
@@ -932,6 +978,7 @@ pub(super) fn emit_stackless_function(
             body: &func.body,
             is_windows: cfg.is_windows,
             is_stackless_frame: true,
+            has_serial_exec,
             stackless_suspends: cfg.stackless_suspends,
             closure_to_fn: cfg.closure_to_fn,
             inline_frames: cfg.inline_frames,
@@ -954,6 +1001,21 @@ pub(super) fn emit_stackless_function(
     };
 
     out.push_str(&entry_allocas);
+    if has_serial_exec {
+        out.push_str("  %__se_cur = load ptr, ptr %__se_ptr\n");
+        out.push_str("  %__se_active = icmp ne ptr %__se_cur, null\n");
+        out.push_str(
+            "  br i1 %__se_active, label %__zil_serial_reacquire, label %__zil_serial_dispatch\n",
+        );
+        out.push_str("__zil_serial_reacquire:\n");
+        out.push_str(
+            "  %__se_got = call i1 @__zil_serial_exec_try_acquire_parent(ptr %__se_cur)\n",
+        );
+        out.push_str("  br i1 %__se_got, label %__zil_serial_dispatch, label %__zil_serial_wait\n");
+        out.push_str("__zil_serial_wait:\n");
+        out.push_str("  ret i32 1\n");
+        out.push_str("__zil_serial_dispatch:\n");
+    }
     out.push_str("  %__st = load i32, ptr %__st_ptr\n");
     out.push_str("  switch i32 %__st, label %__zil_bad_state [\n");
     out.push_str("    i32 0, label %bb0\n");
@@ -962,6 +1024,22 @@ pub(super) fn emit_stackless_function(
     }
     out.push_str("  ]\n");
     out.push_str(&body_out);
+    if has_serial_exec {
+        out.push_str("__zil_serial_pending_exit:\n");
+        out.push_str("  %__se_pend = load ptr, ptr %__se_ptr\n");
+        out.push_str("  %__se_pend_act = icmp ne ptr %__se_pend, null\n");
+        out.push_str(
+            "  br i1 %__se_pend_act, label %__zil_serial_pend_rel, label %__zil_serial_pend_ret\n",
+        );
+        out.push_str("__zil_serial_pend_rel:\n");
+        out.push_str("  %__se_pend_prev = load ptr, ptr %__prev_se_ptr\n");
+        out.push_str(
+            "  call void @__zil_serial_exec_suspend_release(ptr %__se_pend, ptr %__se_pend_prev)\n",
+        );
+        out.push_str("  br label %__zil_serial_pend_ret\n");
+        out.push_str("__zil_serial_pend_ret:\n");
+        out.push_str("  ret i32 1\n");
+    }
     out.push_str("__zil_bad_state:\n");
     out.push_str("  call void @abort()\n");
     out.push_str("  unreachable\n");
@@ -1016,7 +1094,7 @@ impl<'a> FnEmitter<'a> {
                 }
                 self.out.push_str("  call void @__zil_async_yield_cur()\n");
                 let _ = writeln!(self.out, "  store i32 {state_id}, ptr %__st_ptr");
-                self.out.push_str("  ret i32 1\n");
+                self.emit_stackless_ret_pending();
                 let _ = writeln!(self.out, "__zil_resume_{state_id}:");
                 if let Some(cbb) = cancel {
                     let c1 = self.fresh();
@@ -1328,7 +1406,7 @@ impl<'a> FnEmitter<'a> {
                 );
                 let _ = writeln!(self.out, "  store ptr {drop_fn}, ptr {dc_dp}");
                 let _ = writeln!(self.out, "  store i32 {state_id}, ptr %__st_ptr");
-                self.out.push_str("  ret i32 1\n");
+                self.emit_stackless_ret_pending();
 
                 let _ = writeln!(self.out, "__zil_dready_{state_id}:");
                 let _ = writeln!(self.out, "  br label %bb{}", target.0);
@@ -1376,7 +1454,7 @@ impl<'a> FnEmitter<'a> {
                 );
 
                 let _ = writeln!(self.out, "__zil_rpend_{state_id}:");
-                self.out.push_str("  ret i32 1\n");
+                self.emit_stackless_ret_pending();
 
                 let _ = writeln!(self.out, "__zil_rready_{state_id}:");
                 let _ = writeln!(self.out, "  call void {rdrop}(ptr {rch})");
@@ -1443,7 +1521,7 @@ impl<'a> FnEmitter<'a> {
             "  switch i32 {pst}, label %__zil_canc_{state_id} [ i32 0, label %__zil_ready_{state_id} i32 1, label %__zil_pend_{state_id} ]"
         );
         let _ = writeln!(self.out, "__zil_pend_{state_id}:");
-        self.out.push_str("  ret i32 1\n");
+        self.emit_stackless_ret_pending();
         let _ = writeln!(self.out, "__zil_ready_{state_id}:");
         if let Some((_, _, callee_uses_wn)) = inline_child {
             if callee_uses_wn {
@@ -1535,7 +1613,7 @@ impl<'a> FnEmitter<'a> {
             "  br i1 {done}, label %__zil_sw_ok_{state_id}, label %__zil_sw_pd_{state_id}"
         );
         let _ = writeln!(self.out, "__zil_sw_pd_{state_id}:");
-        self.out.push_str("  ret i32 1\n");
+        self.emit_stackless_ret_pending();
         let _ = writeln!(self.out, "__zil_sw_ok_{state_id}:");
         self.out.push_str("  store ptr null, ptr %__ch_ptr\n");
         if let Some(cbb) = cancel {
@@ -1605,7 +1683,7 @@ impl<'a> FnEmitter<'a> {
             "  br i1 {is_run}, label %__zil_tw_pd_{state_id}, label %__zil_tw_dn_{state_id}"
         );
         let _ = writeln!(self.out, "__zil_tw_pd_{state_id}:");
-        self.out.push_str("  ret i32 1\n");
+        self.emit_stackless_ret_pending();
 
         let _ = writeln!(self.out, "__zil_tw_dn_{state_id}:");
         self.out.push_str("  store ptr null, ptr %__ch_ptr\n");
@@ -1718,7 +1796,7 @@ impl<'a> FnEmitter<'a> {
             "  br i1 {is_run}, label %__zil_tc_pd_{state_id}, label %__zil_tc_dn_{state_id}"
         );
         let _ = writeln!(self.out, "__zil_tc_pd_{state_id}:");
-        self.out.push_str("  ret i32 1\n");
+        self.emit_stackless_ret_pending();
 
         let _ = writeln!(self.out, "__zil_tc_dn_{state_id}:");
         self.out.push_str("  store ptr null, ptr %__ch_ptr\n");
@@ -2326,7 +2404,7 @@ impl<'a> FnEmitter<'a> {
 
         // End of racing pass: no arm won yet -> suspend (Pending).
         let _ = writeln!(self.out, "__zil_sel_race_end_{state_id}:");
-        self.out.push_str("  ret i32 1\n");
+        self.emit_stackless_ret_pending();
 
         // --- Phase 1 / Phase 2: Drain all running loser arms to quiescence ---
         let any_slot = self.alloc_entry("i1");
@@ -2460,7 +2538,7 @@ impl<'a> FnEmitter<'a> {
             "  br i1 {any_still}, label %__zil_sel_drain_pd_{state_id}, label %__zil_sel_clean_{state_id}_0"
         );
         let _ = writeln!(self.out, "__zil_sel_drain_pd_{state_id}:");
-        self.out.push_str("  ret i32 1\n");
+        self.emit_stackless_ret_pending();
 
         // --- All arms are now quiescent: drop unstarted arm captures & loser results ---
         let ph_end = self.fresh();
@@ -2804,7 +2882,7 @@ entry:\n\
         );
 
         let _ = writeln!(self.out, "__zil_blk_pend_{state_id}:");
-        self.out.push_str("  ret i32 1\n");
+        self.emit_stackless_ret_pending();
 
         let _ = writeln!(self.out, "__zil_blk_done_{state_id}:");
         self.out.push_str("  store ptr null, ptr %__ch_ptr\n");
@@ -2885,7 +2963,7 @@ entry:\n\
         );
         let _ = writeln!(self.out, "__zil_slp_pend_{state_id}:");
         let _ = writeln!(self.out, "  store i32 {state_id}, ptr %__st_ptr");
-        self.out.push_str("  ret i32 1\n");
+        self.emit_stackless_ret_pending();
 
         let _ = writeln!(self.out, "__zil_resume_{state_id}:");
         let r_dl_p = self.fresh();
@@ -2906,7 +2984,7 @@ entry:\n\
             target.0
         );
         let _ = writeln!(self.out, "__zil_slp_rpend_{state_id}:");
-        self.out.push_str("  ret i32 1\n");
+        self.emit_stackless_ret_pending();
 
         let _ = writeln!(self.out, "__zil_slp_canc_{state_id}:");
         self.emit_stackless_cancel_jump(cancel);
@@ -2950,7 +3028,7 @@ entry:\n\
         );
         let _ = writeln!(self.out, "__zil_wi_pend_{state_id}:");
         let _ = writeln!(self.out, "  store i32 {state_id}, ptr %__st_ptr");
-        self.out.push_str("  ret i32 1\n");
+        self.emit_stackless_ret_pending();
 
         let _ = writeln!(self.out, "__zil_resume_{state_id}:");
         self.out
@@ -3010,7 +3088,7 @@ entry:\n\
         );
         let _ = writeln!(self.out, "__zil_wts_pend_{state_id}:");
         let _ = writeln!(self.out, "  store i32 {state_id}, ptr %__st_ptr");
-        self.out.push_str("  ret i32 1\n");
+        self.emit_stackless_ret_pending();
 
         let _ = writeln!(self.out, "__zil_resume_{state_id}:");
         self.out
@@ -3070,7 +3148,7 @@ entry:\n\
         );
         let _ = writeln!(self.out, "__zil_io_pend_{state_id}:");
         let _ = writeln!(self.out, "  store i32 {state_id}, ptr %__st_ptr");
-        self.out.push_str("  ret i32 1\n");
+        self.emit_stackless_ret_pending();
 
         let _ = writeln!(self.out, "__zil_resume_{state_id}:");
         let (d_ptr1, _) = self.emit_place_ptr(dest)?;
@@ -3085,7 +3163,7 @@ entry:\n\
             target.0
         );
         let _ = writeln!(self.out, "__zil_io_rpend_{state_id}:");
-        self.out.push_str("  ret i32 1\n");
+        self.emit_stackless_ret_pending();
 
         let _ = writeln!(self.out, "__zil_io_canc_{state_id}:");
         self.emit_stackless_cancel_jump(cancel);

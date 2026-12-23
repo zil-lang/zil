@@ -168,7 +168,15 @@ wake_pool:\n\
   ret void\n\
 check_pin:\n\
   %is_pin = icmp eq i32 %kind, 1\n\
-  br i1 %is_pin, label %wake_pin, label %wake_root\n\
+  br i1 %is_pin, label %wake_pin, label %check_serial\n\
+check_serial:\n\
+  %is_ser = icmp eq i32 %kind, 3\n\
+  br i1 %is_ser, label %wake_serial, label %wake_root\n\
+wake_serial:\n\
+  %sowp = getelementptr inbounds %__zil_waker, ptr %w, i32 0, i32 3\n\
+  %sexec = load ptr, ptr %sowp\n\
+  call void @__zil_serial_exec_enqueue(ptr %sexec, ptr %w)\n\
+  ret void\n\
 wake_pin:\n\
   %scp = getelementptr inbounds %__zil_waker, ptr %w, i32 0, i32 5\n\
   %sc = load ptr, ptr %scp\n\
@@ -252,7 +260,15 @@ append_tl:\n\
   br label %next\n\
 wake_non_pool:\n\
   %is_pin = icmp eq i32 %kind, 1\n\
-  br i1 %is_pin, label %wake_pin, label %wake_root\n\
+  br i1 %is_pin, label %wake_pin, label %check_serial\n\
+check_serial:\n\
+  %is_ser = icmp eq i32 %kind, 3\n\
+  br i1 %is_ser, label %wake_serial, label %wake_root\n\
+wake_serial:\n\
+  %sowp = getelementptr inbounds %__zil_waker, ptr %w, i32 0, i32 3\n\
+  %sexec = load ptr, ptr %sowp\n\
+  call void @__zil_serial_exec_enqueue(ptr %sexec, ptr %w)\n\
+  br label %next\n\
 wake_pin:\n\
   %scp = getelementptr inbounds %__zil_waker, ptr %w, i32 0, i32 5\n\
   %sc = load ptr, ptr %scp\n\
@@ -283,9 +299,9 @@ wake_root_cv:\n\
   call void @__zil_os_mu_unlock(ptr %mu_p)\n\
   br label %next\n\
 next:\n\
-  %hd_next = phi ptr [ %hd, %body ], [ %hd, %check_run ], [ %hd, %try_run ], [ %w, %set_first ], [ %hd, %append_tl ], [ %hd, %wake_owner ], [ %hd, %wake_root ], [ %hd, %wake_root_cv ]\n\
-  %tl_next = phi ptr [ %tl, %body ], [ %tl, %check_run ], [ %tl, %try_run ], [ %w, %set_first ], [ %w, %append_tl ], [ %tl, %wake_owner ], [ %tl, %wake_root ], [ %tl, %wake_root_cv ]\n\
-  %cn_next = phi i32 [ %cn, %body ], [ %cn, %check_run ], [ %cn, %try_run ], [ 1, %set_first ], [ %cn1, %append_tl ], [ %cn, %wake_owner ], [ %cn, %wake_root ], [ %cn, %wake_root_cv ]\n\
+  %hd_next = phi ptr [ %hd, %body ], [ %hd, %check_run ], [ %hd, %try_run ], [ %w, %set_first ], [ %hd, %append_tl ], [ %hd, %wake_serial ], [ %hd, %wake_owner ], [ %hd, %wake_root ], [ %hd, %wake_root_cv ]\n\
+  %tl_next = phi ptr [ %tl, %body ], [ %tl, %check_run ], [ %tl, %try_run ], [ %w, %set_first ], [ %w, %append_tl ], [ %tl, %wake_serial ], [ %tl, %wake_owner ], [ %tl, %wake_root ], [ %tl, %wake_root_cv ]\n\
+  %cn_next = phi i32 [ %cn, %body ], [ %cn, %check_run ], [ %cn, %try_run ], [ 1, %set_first ], [ %cn1, %append_tl ], [ %cn, %wake_serial ], [ %cn, %wake_owner ], [ %cn, %wake_root ], [ %cn, %wake_root_cv ]\n\
   %i1 = add i32 %i, 1\n\
   br label %loop\n\
 flush:\n\
@@ -354,7 +370,15 @@ append_tl:\n\
   br label %next\n\
 wake_non_pool:\n\
   %is_pin = icmp eq i32 %kind, 1\n\
-  br i1 %is_pin, label %wake_pin, label %wake_root\n\
+  br i1 %is_pin, label %wake_pin, label %check_serial\n\
+check_serial:\n\
+  %is_ser = icmp eq i32 %kind, 3\n\
+  br i1 %is_ser, label %wake_serial, label %wake_root\n\
+wake_serial:\n\
+  %sowp = getelementptr inbounds %__zil_waker, ptr %w, i32 0, i32 3\n\
+  %sexec = load ptr, ptr %sowp\n\
+  call void @__zil_serial_exec_enqueue(ptr %sexec, ptr %w)\n\
+  br label %next\n\
 wake_pin:\n\
   %scp = getelementptr inbounds %__zil_waker, ptr %w, i32 0, i32 5\n\
   %sc = load ptr, ptr %scp\n\
@@ -385,10 +409,10 @@ wake_root_cv:\n\
   call void @__zil_os_mu_unlock(ptr %mu_p)\n\
   br label %next\n\
 next:\n\
-  %fo_next = phi ptr [ %first_out, %body ], [ %first_out, %check_run ], [ %first_out, %try_run ], [ %w, %set_fo ], [ %first_out, %set_first ], [ %first_out, %append_tl ], [ %first_out, %wake_owner ], [ %first_out, %wake_root ], [ %first_out, %wake_root_cv ]\n\
-  %hd_next = phi ptr [ %hd, %body ], [ %hd, %check_run ], [ %hd, %try_run ], [ %hd, %set_fo ], [ %w, %set_first ], [ %hd, %append_tl ], [ %hd, %wake_owner ], [ %hd, %wake_root ], [ %hd, %wake_root_cv ]\n\
-  %tl_next = phi ptr [ %tl, %body ], [ %tl, %check_run ], [ %tl, %try_run ], [ %tl, %set_fo ], [ %w, %set_first ], [ %w, %append_tl ], [ %tl, %wake_owner ], [ %tl, %wake_root ], [ %tl, %wake_root_cv ]\n\
-  %cn_next = phi i32 [ %cn, %body ], [ %cn, %check_run ], [ %cn, %try_run ], [ %cn, %set_fo ], [ 1, %set_first ], [ %cn1, %append_tl ], [ %cn, %wake_owner ], [ %cn, %wake_root ], [ %cn, %wake_root_cv ]\n\
+  %fo_next = phi ptr [ %first_out, %body ], [ %first_out, %check_run ], [ %first_out, %try_run ], [ %w, %set_fo ], [ %first_out, %set_first ], [ %first_out, %append_tl ], [ %first_out, %wake_serial ], [ %first_out, %wake_owner ], [ %first_out, %wake_root ], [ %first_out, %wake_root_cv ]\n\
+  %hd_next = phi ptr [ %hd, %body ], [ %hd, %check_run ], [ %hd, %try_run ], [ %hd, %set_fo ], [ %w, %set_first ], [ %hd, %append_tl ], [ %hd, %wake_serial ], [ %hd, %wake_owner ], [ %hd, %wake_root ], [ %hd, %wake_root_cv ]\n\
+  %tl_next = phi ptr [ %tl, %body ], [ %tl, %check_run ], [ %tl, %try_run ], [ %tl, %set_fo ], [ %w, %set_first ], [ %w, %append_tl ], [ %tl, %wake_serial ], [ %tl, %wake_owner ], [ %tl, %wake_root ], [ %tl, %wake_root_cv ]\n\
+  %cn_next = phi i32 [ %cn, %body ], [ %cn, %check_run ], [ %cn, %try_run ], [ %cn, %set_fo ], [ 1, %set_first ], [ %cn1, %append_tl ], [ %cn, %wake_serial ], [ %cn, %wake_owner ], [ %cn, %wake_root ], [ %cn, %wake_root_cv ]\n\
   %i1 = add i32 %i, 1\n\
   br label %loop\n\
 flush:\n\

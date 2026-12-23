@@ -268,6 +268,7 @@ fn intrinsic_name(op: IntrinsicOp) -> &'static str {
         IntrinsicOp::TaskCancel => "intrinsic TaskCancel",
         IntrinsicOp::SelectRace => "intrinsic SelectRace",
         IntrinsicOp::TryJoin => "intrinsic TryJoin",
+        IntrinsicOp::SerialExecNew => "intrinsic SerialExecNew",
         IntrinsicOp::AsyncIsCancelled => "intrinsic AsyncIsCancelled",
         IntrinsicOp::TaskIsReady => "intrinsic TaskIsReady",
         IntrinsicOp::AsyncBlocking => "intrinsic AsyncBlocking",
@@ -817,7 +818,9 @@ impl<'m> Machine<'m> {
             | InstructionKind::UnsafeEnter
             | InstructionKind::UnsafeExit
             | InstructionKind::SyncEnter
-            | InstructionKind::SyncExit => Ok(()),
+            | InstructionKind::SyncExit
+            | InstructionKind::SerialEnter { .. }
+            | InstructionKind::SerialExit { .. } => Ok(()),
             InstructionKind::RegisterDefer { .. } => {
                 Err(self.unsupported("deferred closure registration"))
             }

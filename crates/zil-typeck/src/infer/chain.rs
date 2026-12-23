@@ -1538,6 +1538,7 @@ pub(super) fn rewrite_loop_continues_with_reset(e: &mut Expr, arena: LocalId, un
             | ExprKind::UnsizeDyn { expr: inner, .. }
             | ExprKind::UnsafeBlock(inner)
             | ExprKind::SyncBlock(inner)
+            | ExprKind::SerialBlock { body: inner, .. }
             | ExprKind::TaskWait(inner)
             | ExprKind::TaskCancel(inner)
             | ExprKind::Len(inner)
@@ -1686,6 +1687,7 @@ pub(super) fn contains_break(e: &Expr) -> bool {
             | ExprKind::UnsizeDyn { expr: inner, .. }
             | ExprKind::UnsafeBlock(inner)
             | ExprKind::SyncBlock(inner)
+            | ExprKind::SerialBlock { body: inner, .. }
             | ExprKind::TaskWait(inner)
             | ExprKind::TaskCancel(inner)
             | ExprKind::Len(inner)

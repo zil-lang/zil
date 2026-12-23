@@ -381,7 +381,9 @@ pub(super) fn eligible_noalias_params(module: &Module, func: &Function) -> Vec<b
                 | InstructionKind::ScopeEnter(_)
                 | InstructionKind::ScopeExit { .. }
                 | InstructionKind::SyncEnter
-                | InstructionKind::SyncExit => {}
+                | InstructionKind::SyncExit
+                | InstructionKind::SerialEnter { .. }
+                | InstructionKind::SerialExit { .. } => {}
             }
         }
         match &block.terminator {

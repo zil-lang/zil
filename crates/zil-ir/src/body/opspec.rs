@@ -323,7 +323,9 @@ impl InstructionKind {
             | InstructionKind::UnsafeEnter
             | InstructionKind::UnsafeExit
             | InstructionKind::SyncEnter
-            | InstructionKind::SyncExit => {}
+            | InstructionKind::SyncExit
+            | InstructionKind::SerialEnter { .. }
+            | InstructionKind::SerialExit { .. } => {}
         }
         out
     }
@@ -343,7 +345,9 @@ impl InstructionKind {
             | InstructionKind::UnsafeEnter
             | InstructionKind::UnsafeExit
             | InstructionKind::SyncEnter
-            | InstructionKind::SyncExit => EffectSet::EMPTY.with(Effect::Scope),
+            | InstructionKind::SyncExit
+            | InstructionKind::SerialEnter { .. }
+            | InstructionKind::SerialExit { .. } => EffectSet::EMPTY.with(Effect::Scope),
             InstructionKind::RegisterDefer { .. } => EffectSet::EMPTY.with(Effect::Scope),
         };
         self.accesses()
@@ -980,9 +984,20 @@ pub fn check_access(access: &Access<'_>, cx: &ConstraintCx<'_>) -> Result<(), Co
         | Projection::ConstIndex(_) => true,
         Projection::Field(_) | Projection::TupleField(_) | Projection::ErrorArm(_) => false,
     });
-    let through_shared = typing.derefs.contains(&DerefBase::SharedRef)
-        || typing.derefs.contains(&DerefBase::RawRead)
-        || capture_kind == Some(ClosureKind::Fn);
+    let last_scope_ptr = typing
+        .derefs
+        .iter()
+        .rposition(|d| matches!(d, DerefBase::ScopePtr(_)));
+    let through_shared = match last_scope_ptr {
+        Some(pos) => typing.derefs[pos + 1..]
+            .iter()
+            .any(|d| matches!(d, DerefBase::SharedRef | DerefBase::RawRead)),
+        None => {
+            typing.derefs.contains(&DerefBase::SharedRef)
+                || typing.derefs.contains(&DerefBase::RawRead)
+                || capture_kind == Some(ClosureKind::Fn)
+        }
+    };
     let owned_root = matches!(
         capture_kind,
         None | Some(ClosureKind::FnOnce) | Some(ClosureKind::FnMut)
@@ -1206,6 +1221,53 @@ pub fn check_instruction(
         | InstructionKind::UnsafeExit
         | InstructionKind::SyncEnter
         | InstructionKind::SyncExit => Ok(()),
+        InstructionKind::SerialEnter { exec, scope } => {
+            let exec_ty = local(*exec)?;
+            if !matches!(
+                cx.body.tys.get(exec_ty),
+                Some(TyKind::Opaque(super::ty::OpaqueTy::SerialExec))
+            ) {
+                return Err(ConstraintError::Operator {
+                    reason: "SerialEnter exec local must have type SerialExec",
+                });
+            }
+            let scope_ty = local(*scope)?;
+            let is_scope_owner = |ty: TyId| -> bool {
+                match cx.body.tys.get(ty) {
+                    Some(TyKind::Opaque(super::ty::OpaqueTy::ScopeArena { .. })) => true,
+                    Some(TyKind::Adt { adt, .. }) => cx
+                        .body
+                        .tys
+                        .get_adt(*adt)
+                        .is_some_and(|def| def.scope_addr.is_some()),
+                    Some(TyKind::ScopePtr { .. }) => true,
+                    _ => false,
+                }
+            };
+            let ok_scope = is_scope_owner(scope_ty)
+                || matches!(
+                    cx.body.tys.get(scope_ty),
+                    Some(TyKind::Ref { pointee, .. }) if is_scope_owner(*pointee)
+                );
+            if !ok_scope {
+                return Err(ConstraintError::Operator {
+                    reason: "SerialEnter scope local must own or reference a scope domain",
+                });
+            }
+            Ok(())
+        }
+        InstructionKind::SerialExit { exec } => {
+            let exec_ty = local(*exec)?;
+            if !matches!(
+                cx.body.tys.get(exec_ty),
+                Some(TyKind::Opaque(super::ty::OpaqueTy::SerialExec))
+            ) {
+                return Err(ConstraintError::Operator {
+                    reason: "SerialExit exec local must have type SerialExec",
+                });
+            }
+            Ok(())
+        }
         InstructionKind::RegisterDefer { closure, .. } => {
             let ty = operand_ty(closure, cx)?;
             if let TyKind::Closure { .. } = cx.body.tys.kind(ty) {
@@ -2829,6 +2891,15 @@ fn intrinsic_sig(
             }
             Ok((vec![*callable_ty], dest_ty))
         }
+        IntrinsicOp::SerialExecNew => {
+            if !found.is_empty() {
+                return Err(bad("async.serial_exec_new takes no arguments"));
+            }
+            if !matches!(tys.get(dest_ty), Some(TyKind::Opaque(OpaqueTy::SerialExec))) {
+                return Err(bad("async.serial_exec_new destination must be SerialExec"));
+            }
+            Ok((Vec::new(), dest_ty))
+        }
         IntrinsicOp::TaskGroupNew => {
             let [cap_ty] = found else {
                 return Err(bad("async.task_group_new takes (i64)"));
@@ -3290,5 +3361,6 @@ pub const fn intrinsic_name(op: IntrinsicOp) -> &'static str {
         IntrinsicOp::AsyncIoWait => "async.io_wait",
         IntrinsicOp::AsyncIoClose => "async.io_close",
         IntrinsicOp::TryJoin => "async.try_join",
+        IntrinsicOp::SerialExecNew => "async.serial_exec_new",
     }
 }

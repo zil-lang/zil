@@ -2230,6 +2230,7 @@ enum FrameCleanup {
     Defer(Expr),
     UnsafeExit,
     SyncExit,
+    SerialExit(Local),
     MergeRollback {
         target: ScopeTarget,
         lane_local: Local,

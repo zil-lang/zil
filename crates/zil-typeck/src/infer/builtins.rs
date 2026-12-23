@@ -1356,7 +1356,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | IntrinsicOp::TaskGroupCapacity
             | IntrinsicOp::TaskGroupAvailable
             | IntrinsicOp::TaskTryReserve
-            | IntrinsicOp::TaskReserveStart => return None,
+            | IntrinsicOp::TaskReserveStart
+            | IntrinsicOp::SerialExecNew => return None,
             IntrinsicOp::SyncLoad
             | IntrinsicOp::SyncStore
             | IntrinsicOp::SyncFetchAdd

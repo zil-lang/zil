@@ -504,9 +504,14 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             ast::ExprKind::Go { scope, body } => self.infer_go(scope.as_ref(), body, span),
             ast::ExprKind::Select { arms } => self.infer_select(arms, None, span),
             ast::ExprKind::SyncBlock { block } => {
+                self.in_sync_depth += 1;
                 let inner = self.block_value(block, None);
+                self.in_sync_depth -= 1;
                 let ty = inner.ty;
                 mk(ExprKind::SyncBlock(Box::new(inner)), ty)
+            }
+            ast::ExprKind::SerialBlock { scope, body } => {
+                self.infer_serial_block(scope, body, None, span)
             }
             ast::ExprKind::Block { label, block } => {
                 if let Some(lbl) = label {
@@ -937,7 +942,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             let move_by_value = !move_capture
                 && !reborrow_mut
                 && (consumed_by_value || (is_fn_once && called_direct));
-            let by_value = move_capture || reborrow_mut || move_by_value;
+            let copy_scope_ptr = !outer_mut && matches!(orig_data, TyData::ScopePtr { .. });
+            let by_value = move_capture || reborrow_mut || move_by_value || copy_scope_ptr;
             let mutable = if by_value {
                 outer_mut
             } else {
@@ -1222,13 +1228,18 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | ast::ExprKind::Go { .. } => self.infer(expr),
             ast::ExprKind::Select { arms } => self.infer_select(arms, Some(expected), expr.span),
             ast::ExprKind::SyncBlock { block } => {
+                self.in_sync_depth += 1;
                 let inner = self.block_value(block, Some(expected));
+                self.in_sync_depth -= 1;
                 let ty = inner.ty;
                 Expr {
                     kind: ExprKind::SyncBlock(Box::new(inner)),
                     ty,
                     span: expr.span,
                 }
+            }
+            ast::ExprKind::SerialBlock { scope, body } => {
+                self.infer_serial_block(scope, body, Some(expected), expr.span)
             }
             ast::ExprKind::Block { .. }
             | ast::ExprKind::Return(_)
@@ -1289,6 +1300,46 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             kind: ExprKind::Block(stmts),
             ty,
             span: b.span,
+        }
+    }
+
+    pub(super) fn infer_serial_block(
+        &mut self,
+        scope: &ast::ScopeRef,
+        body: &ast::Block,
+        expected: Option<Ty>,
+        span: Span,
+    ) -> Expr {
+        if self.in_sync_depth > 0 {
+            self.error(
+                diag::TYPE_MISMATCH,
+                span,
+                "`serial @w` block cannot appear inside `sync { ... }` (`spec/async.md §13`)",
+            );
+        }
+        if self.in_serial_depth > 0 {
+            self.error(
+                diag::TYPE_MISMATCH,
+                span,
+                "nested `serial` blocks are not allowed (`spec/async.md §13.4`)",
+            );
+        }
+        let Some(rs) = self.resolve_scope_target(Some(scope), span) else {
+            return self.err_expr(span);
+        };
+        self.in_serial_depth += 1;
+        self.push_default_task_scope(None);
+        let body_expr = self.block_value(body, expected);
+        let body_expr = self.pop_and_wrap_task_scope(body_expr);
+        self.in_serial_depth -= 1;
+        let ty = body_expr.ty;
+        Expr {
+            kind: ExprKind::SerialBlock {
+                target: rs.target,
+                body: Box::new(body_expr),
+            },
+            ty,
+            span,
         }
     }
 

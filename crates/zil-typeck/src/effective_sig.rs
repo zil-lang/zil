@@ -136,6 +136,34 @@ pub enum EffectiveSuspendCondition {
     },
 }
 
+/// Conditional or explicit domain-borrow dependency across suspension or return
+/// boundaries (`spec/semantic-kernel.md §10.6`, `spec/async.md §13.3`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum EffectiveDomainBorrowDep {
+    /// Explicit scope region parameter `@region` whose borrow is pinned across a suspension point.
+    DomainParam { region: u32 },
+    /// Generic type parameter `type_param` (passed via `param_index`) whose actual value may hold
+    /// a domain borrow live across a suspension/yield boundary.
+    GenericParam {
+        param_index: usize,
+        type_param: usize,
+    },
+    /// Callable / closure parameter whose captures may hold a domain borrow across suspension.
+    ClosureCapture { param_index: usize },
+    /// Container parameter (`Vec`/`Pool`/`Cell`/`Slice`/`Array`/`Mutex`) whose elements may hold
+    /// a domain borrow live across suspension.
+    ContainerParam { param_index: usize },
+    /// Ordinary borrow parameter (`T^`/`T~`) held live across suspension.
+    BorrowParam { param_index: usize },
+    /// Dynamic trait / dynamic callable slot parameter whose erased receiver/captures may hold
+    /// a domain borrow live across suspension.
+    DynSlot { param_index: usize },
+    /// Opaque return (`-> #Trait` / `-> #Fn...`) that may retain a domain borrow across suspension/return.
+    OpaqueReturn { from_param: Option<usize> },
+    /// Return value or error payload that may retain a domain borrow derived from `param_index`.
+    ResultPayload { param_index: usize },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum EffectiveCallableKind {
     /// Consuming `Fn(...)` — least restrictive on callers, least capable on returns.
@@ -182,6 +210,9 @@ pub struct EffectiveFnSig {
     pub may_suspend: bool,
     /// Conditional suspension dependencies on generic parameters (`spec/async.md §3.2`).
     pub suspend_conditions: Vec<EffectiveSuspendCondition>,
+    /// Explicit and conditional domain-borrow dependencies across suspension/return boundaries
+    /// (`spec/semantic-kernel.md §10.6`, `spec/async.md §13.3`).
+    pub domain_borrow_deps: Vec<EffectiveDomainBorrowDep>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -239,6 +270,10 @@ pub enum EffectiveSigBreak {
     GainedSuspendCondition {
         item: String,
         condition: EffectiveSuspendCondition,
+    },
+    GainedDomainBorrowDep {
+        item: String,
+        dep: EffectiveDomainBorrowDep,
     },
     SignatureMismatch {
         item: String,
@@ -429,6 +464,53 @@ impl EffectiveModuleSignature {
                     }
                 }
             }
+            h.update(&(func.domain_borrow_deps.len() as u64).to_le_bytes());
+            for dep in &func.domain_borrow_deps {
+                match dep {
+                    EffectiveDomainBorrowDep::DomainParam { region } => {
+                        h.update(&[0]);
+                        h.update(&region.to_le_bytes());
+                    }
+                    EffectiveDomainBorrowDep::GenericParam {
+                        param_index,
+                        type_param,
+                    } => {
+                        h.update(&[1]);
+                        h.update(&(*param_index as u64).to_le_bytes());
+                        h.update(&(*type_param as u64).to_le_bytes());
+                    }
+                    EffectiveDomainBorrowDep::ClosureCapture { param_index } => {
+                        h.update(&[2]);
+                        h.update(&(*param_index as u64).to_le_bytes());
+                    }
+                    EffectiveDomainBorrowDep::ContainerParam { param_index } => {
+                        h.update(&[3]);
+                        h.update(&(*param_index as u64).to_le_bytes());
+                    }
+                    EffectiveDomainBorrowDep::BorrowParam { param_index } => {
+                        h.update(&[4]);
+                        h.update(&(*param_index as u64).to_le_bytes());
+                    }
+                    EffectiveDomainBorrowDep::DynSlot { param_index } => {
+                        h.update(&[5]);
+                        h.update(&(*param_index as u64).to_le_bytes());
+                    }
+                    EffectiveDomainBorrowDep::OpaqueReturn { from_param } => {
+                        h.update(&[6]);
+                        match from_param {
+                            None => h.update(&[0]),
+                            Some(pi) => {
+                                h.update(&[1]);
+                                h.update(&(*pi as u64).to_le_bytes());
+                            }
+                        }
+                    }
+                    EffectiveDomainBorrowDep::ResultPayload { param_index } => {
+                        h.update(&[7]);
+                        h.update(&(*param_index as u64).to_le_bytes());
+                    }
+                }
+            }
         }
         h.update(&(self.traits.len() as u64).to_le_bytes());
         for tr in self.traits.values() {
@@ -466,8 +548,8 @@ pub fn extract_effective_signature(
     }
     let target = &modules[target_idx];
     let target_mid = ModIdx(target_idx as u32);
-    let mut summaries = compute_program_suspend_summaries(modules);
-    let susp = summaries.swap_remove(target_idx);
+    let summaries = compute_program_suspend_summaries(modules);
+    let susp = &summaries[target_idx];
 
     // Collect public ADT names and public-field sets from the AST so we can scan
     // private fields for sibling borrows of public fields (`§12 L528–L529`).
@@ -674,19 +756,44 @@ pub fn extract_effective_signature(
             .any(|p| matches!(types.data(p.ty), TyData::Type))
             || matches!(types.data(fdecl.result), TyData::Type);
         if !uses_ct {
-            thir_fns[i] = crate::infer::infer_fn(
+            let res = crate::infer::infer_fn(
                 &collected,
                 &mut types,
                 &mut thir_diags,
-                &[],
+                &thir_fns,
                 None,
                 thir_limits,
                 crate::thir::FnRef(i as u32),
             );
+            thir_fns[i] = res;
         }
     }
     let thir_uncond_susp = crate::infer::finalize::compute_thir_unconditional_dyn_suspend(
         &collected, &types, &thir_fns,
+    );
+    let fn_uncond_susp: Vec<bool> = collected
+        .fns
+        .iter()
+        .enumerate()
+        .map(|(i, fdecl)| {
+            summaries[fdecl.module.0 as usize].may_suspend(fdecl.ast)
+                || thir_uncond_susp.get(i).copied().unwrap_or(false)
+        })
+        .collect();
+    let (_thir_fn_may_susp, cl_may_susp) =
+        crate::infer::finalize::compute_may_suspend_for_cancel_with_seeds(
+            &collected,
+            &types,
+            &thir_fns,
+            &fn_uncond_susp,
+        );
+    let domain_borrow_analysis = crate::domain_borrow_deps::ProgramDomainBorrowAnalysis::compute(
+        &collected,
+        &types,
+        &thir_fns,
+        &summaries,
+        &fn_uncond_susp,
+        &cl_may_susp,
     );
 
     let mut functions: BTreeMap<String, EffectiveFnSig> = BTreeMap::new();
@@ -796,7 +903,15 @@ pub fn extract_effective_signature(
         let may_suspend =
             susp.may_suspend(ast_fn) || thir_uncond_susp.get(fidx).copied().unwrap_or(false);
         let suspend_conditions =
-            extract_suspend_conditions(ast_fn, fdecl, &collected, &types, &susp);
+            extract_suspend_conditions(ast_fn, fdecl, &collected, &types, susp);
+        let domain_borrow_deps = domain_borrow_analysis.deps_for_fn(
+            fidx,
+            fdecl,
+            &collected,
+            &types,
+            may_suspend,
+            &suspend_conditions,
+        );
 
         functions.insert(
             short_name.clone(),
@@ -813,6 +928,7 @@ pub fn extract_effective_signature(
                 callback_bounds,
                 may_suspend,
                 suspend_conditions,
+                domain_borrow_deps,
             },
         );
     }
@@ -1135,6 +1251,16 @@ pub fn check_effective_sig_compat(
                         condition: cond.clone(),
                     });
                 }
+            }
+        }
+        // Conditional and explicit domain-borrow dependencies (`spec/semantic-kernel.md §10.6`):
+        // adding a new across-suspend or return domain-borrow dependency breaks `serial @w` callers.
+        for dep in &new_fn.domain_borrow_deps {
+            if !old_fn.domain_borrow_deps.contains(dep) {
+                breaks.push(EffectiveSigBreak::GainedDomainBorrowDep {
+                    item: name.clone(),
+                    dep: dep.clone(),
+                });
             }
         }
         // Receiver contract compatibility: new must not demand more permissions than old.

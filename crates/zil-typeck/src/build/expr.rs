@@ -1170,6 +1170,9 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 self.into(dest, inner);
                 self.exit_frame(span);
             }
+            ExprKind::SerialBlock { target, body } => {
+                self.emit_serial_block(Some(dest), *target, body, span);
+            }
             ExprKind::TaskScopeNew => {
                 let target = self.new_block(span);
                 self.terminate(
@@ -1885,6 +1888,9 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 }
                 self.effect(inner);
                 self.exit_frame(span);
+            }
+            ExprKind::SerialBlock { target, body } => {
+                self.emit_serial_block(None, *target, body, span);
             }
             ExprKind::Block(stmts) => {
                 self.enter_frame();
@@ -2732,6 +2738,71 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             (Lit::Int(v), TyKind::Int(t)) => literal::int_bits(v, *t, POINTER_BITS),
             (Lit::Unit | Lit::Int(_) | Lit::Float(_), _) => 0,
         }
+    }
+
+    pub(super) fn emit_serial_block(
+        &mut self,
+        dest: Option<Place>,
+        target: ScopeTarget,
+        body: &Expr,
+        span: Span,
+    ) {
+        let scope_local = match target {
+            ScopeTarget::LocalArena(lid) => self.local(lid),
+            ScopeTarget::StructLocal { local, .. } => self.local(local),
+            ScopeTarget::ParamArena(r_idx) => {
+                if let Some(&l) = self.param_scope_arenas.get(&r_idx) {
+                    l
+                } else {
+                    self.failed = true;
+                    return;
+                }
+            }
+        };
+        let exec_ty = self
+            .mono
+            .module
+            .tys
+            .intern(TyKind::Opaque(zil_ir::body::OpaqueTy::SerialExec));
+        self.enter_frame();
+        let exec_local = Local::from_index(self.locals.len());
+        self.locals.push(LocalDecl {
+            ty: exec_ty,
+            name: None,
+        });
+        self.push(InstructionKind::StorageLive(exec_local), span);
+        if let Some(f) = self.frames.last_mut() {
+            f.cleanups.push(FrameCleanup::Local(exec_local));
+        }
+        let after_new = self.new_block(span);
+        self.terminate(
+            Terminator::Call {
+                callee: Callee::Intrinsic(IntrinsicOp::SerialExecNew),
+                args: Vec::new(),
+                dest: Place::local(exec_local),
+                target: after_new,
+                cancel: None,
+            },
+            span,
+        );
+        self.cur = after_new;
+        self.push(
+            InstructionKind::SerialEnter {
+                exec: exec_local,
+                scope: scope_local,
+            },
+            span,
+        );
+        if let Some(f) = self.frames.last_mut() {
+            f.cleanups.push(FrameCleanup::SerialExit(exec_local));
+        }
+        self.enter_frame();
+        match dest {
+            Some(d) => self.into(d, body),
+            None => self.effect(body),
+        }
+        self.exit_frame(span);
+        self.exit_frame(span);
     }
 }
 

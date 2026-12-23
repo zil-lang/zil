@@ -55,6 +55,7 @@ pub enum NodeForm {
     Go,
     Select,
     SyncBlock,
+    SerialBlock,
     SyntaxExt,
 
     // Pattern forms (§2.3)
@@ -508,6 +509,16 @@ pub const SYNTAX_TABLE: &[SyntaxEntry] = &[
         legacy_surface: None,
         node_name: "SyncBlock",
         description: "non-suspending block expression",
+        migration_hint: None,
+        fixity: Fixity::Prefix,
+        precedence: 0,
+    },
+    SyntaxEntry {
+        form: NodeForm::SerialBlock,
+        surface: "serial",
+        legacy_surface: None,
+        node_name: "SerialBlock",
+        description: "lexical serial scope executor block expression",
         migration_hint: None,
         fixity: Fixity::Prefix,
         precedence: 0,

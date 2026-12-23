@@ -525,7 +525,7 @@ impl<'a> FnEmitter<'a> {
         let _ = writeln!(self.out, "  store i32 3, ptr {phase_p}");
         let _ = writeln!(self.out, "  br label %__zil_tj_finish_{state_id}");
         let _ = writeln!(self.out, "__zil_tj_pend_{state_id}:");
-        self.out.push_str("  ret i32 1\n");
+        self.emit_stackless_ret_pending();
 
         // --- Phase 1 / Phase 2: Drain all running arms to quiescence ---
         let any_slot = self.alloc_entry("i1");
@@ -655,7 +655,7 @@ impl<'a> FnEmitter<'a> {
             "  br i1 {any_still}, label %__zil_tj_drain_pd_{state_id}, label %__zil_tj_clean_{state_id}_0"
         );
         let _ = writeln!(self.out, "__zil_tj_drain_pd_{state_id}:");
-        self.out.push_str("  ret i32 1\n");
+        self.emit_stackless_ret_pending();
 
         // --- Quiescent cleanup (phase == 1 err or phase == 2 parent cancel) ---
         let ph_clean = self.fresh();

@@ -459,6 +459,9 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     FrameCleanup::SyncExit => {
                         self.push(InstructionKind::SyncExit, span);
                     }
+                    FrameCleanup::SerialExit(exec) => {
+                        self.push(InstructionKind::SerialExit { exec }, span);
+                    }
                     FrameCleanup::MergeRollback { .. } => {}
                     FrameCleanup::ForClose { iter_local, plan } => {
                         self.emit_for_close(iter_local, &plan, remaining_frames, span);
@@ -565,6 +568,9 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     }
                     FrameCleanup::SyncExit => {
                         self.push(InstructionKind::SyncExit, span);
+                    }
+                    FrameCleanup::SerialExit(exec) => {
+                        self.push(InstructionKind::SerialExit { exec }, span);
                     }
                     FrameCleanup::MergeRollback {
                         target,
@@ -1205,6 +1211,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | ExprKind::PtrAdd { .. }
             | ExprKind::UnsafeBlock(_)
             | ExprKind::SyncBlock(_)
+            | ExprKind::SerialBlock { .. }
             | ExprKind::TaskScopeNew
             | ExprKind::Go { .. }
             | ExprKind::TaskWait(_)
@@ -1600,6 +1607,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             | ExprKind::Block(_)
             | ExprKind::UnsafeBlock(_)
             | ExprKind::SyncBlock(_)
+            | ExprKind::SerialBlock { .. }
             | ExprKind::TaskScopeNew
             | ExprKind::Go { .. }
             | ExprKind::TaskWait(_)

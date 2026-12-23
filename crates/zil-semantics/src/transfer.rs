@@ -396,7 +396,9 @@ impl<'a> Kernel<'a> {
             InstructionKind::UnsafeEnter
             | InstructionKind::UnsafeExit
             | InstructionKind::SyncEnter
-            | InstructionKind::SyncExit => {
+            | InstructionKind::SyncExit
+            | InstructionKind::SerialEnter { .. }
+            | InstructionKind::SerialExit { .. } => {
                 self.prune(state, self.live.after(at));
                 return Ok(());
             }
@@ -2615,6 +2617,7 @@ fn intrinsic_rule(op: zil_ir::body::IntrinsicOp) -> Result<(), &'static str> {
         | I::TaskCancel
         | I::SelectRace
         | I::TryJoin
+        | I::SerialExecNew
         | I::AsyncIsCancelled
         | I::TaskIsReady
         | I::AsyncBlocking

@@ -569,6 +569,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | ExprKind::PtrAdd { .. }
             | ExprKind::UnsafeBlock(_)
             | ExprKind::SyncBlock(_)
+            | ExprKind::SerialBlock { .. }
             | ExprKind::TaskScopeNew
             | ExprKind::Go { .. }
             | ExprKind::Select { .. }

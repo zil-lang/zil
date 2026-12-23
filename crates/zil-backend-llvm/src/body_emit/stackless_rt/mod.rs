@@ -23,6 +23,7 @@ mod io_reactor;
 mod os;
 mod park;
 mod pool;
+mod serial;
 mod task;
 mod timer;
 mod waker;
@@ -65,6 +66,7 @@ pub(super) fn emit_stackless_async_runtime_decls(
     out.push_str("declare ptr @__zil_async_blocking_spawn(ptr, ptr, ptr, ptr)\n");
     out.push_str("declare i1 @__zil_async_blocking_poll(ptr, ptr)\n");
     out.push_str("declare void @__zil_async_blocking_finish(ptr, i1)\n");
+    serial::emit_decls(out);
     if uses_bounded_async {
         group::emit_decls(out);
     }
@@ -88,6 +90,7 @@ pub(super) fn emit_stackless_async_runtime_defs(
     park::emit_defs(out, linkage, uses_async_io);
     timer::emit_defs(out, linkage, no_heap.is_some());
     pool::emit_defs(out, is_windows, uses_async_io);
+    serial::emit_defs(out, linkage, no_heap.is_some());
     task::emit_defs(out, linkage, uses_bounded_async, no_heap);
     if no_heap.is_none() {
         blocking::emit_defs(out, linkage, is_windows);

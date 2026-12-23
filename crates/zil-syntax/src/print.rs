@@ -1594,6 +1594,13 @@ impl Printer {
                 self.push(" ");
                 self.block(block);
             }
+            ExprKind::SerialBlock { scope, body } => {
+                self.push(surface(NodeForm::SerialBlock));
+                self.push(" @");
+                self.push(&scope.path.join("."));
+                self.push(" ");
+                self.block(body);
+            }
             ExprKind::Block { label, block } => {
                 if let Some(lbl) = label {
                     self.push(lbl);
@@ -2346,6 +2353,7 @@ fn strip_expr(e: &mut Expr, z: Span) {
         }
         ExprKind::Merge { body, .. }
         | ExprKind::SyncBlock { block: body }
+        | ExprKind::SerialBlock { body, .. }
         | ExprKind::Block { block: body, .. }
         | ExprKind::MetaBlock(body) => strip_block(body, z),
         ExprKind::Go { body, .. } => match body {
