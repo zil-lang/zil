@@ -1,43 +1,37 @@
-// Chunked async search engine using `std.task` (`Chan`, `sleep_ms`, `yield_now`,
-// `is_cancelled()`) with monotonic `query_gen` superseding and cooperative cancellation.
+// Chunked async search engine running inside `serial @w {}` with direct
+// `(dyn Fn^)@w` callbacks, monotonic `query_gen` superseding, and
+// cooperative cancellation (`yield_now`, `sleep_ms`, `is_cancelled()`).
+// Zero `Chan<SearchUpdate>`, zero atomics, and zero locks.
 
 import std.string
 import std.task
 import model
 
-pub struct SearchUpdate {
-    pub gen: u64;
-    pub scanned: i64;
-    pub total: i64;
-    pub done: bool;
-    pub matches: Vec<i64>;
-}
-
 pub struct SearchMetrics {
-    pub tasks_started: AtomicI64;
-    pub tasks_finished: AtomicI64;
-    pub tasks_cancelled: AtomicI64;
+    pub tasks_started: i64;
+    pub tasks_finished: i64;
+    pub tasks_cancelled: i64;
 }
 
 impl SearchMetrics {
     pub fn new() -> SearchMetrics {
         return SearchMetrics {
-            tasks_started: AtomicI64.new(0i64),
-            tasks_finished: AtomicI64.new(0i64),
-            tasks_cancelled: AtomicI64.new(0i64),
+            tasks_started: 0,
+            tasks_finished: 0,
+            tasks_cancelled: 0,
         }
     }
 
     pub fn started(self^) -> i64 {
-        return atomic_load_ordered(self.tasks_started^, MemoryOrder.Acquire)
+        return self.tasks_started
     }
 
     pub fn finished(self^) -> i64 {
-        return atomic_load_ordered(self.tasks_finished^, MemoryOrder.Acquire)
+        return self.tasks_finished
     }
 
     pub fn cancelled(self^) -> i64 {
-        return atomic_load_ordered(self.tasks_cancelled^, MemoryOrder.Acquire)
+        return self.tasks_cancelled
     }
 }
 
@@ -86,46 +80,42 @@ pub fn matches_query(item: model.CatalogItem^, query: string.String^) -> bool {
     return string.str_contains(hay, needle)
 }
 
-fn should_abort(gen: u64, active_gen: AtomicI64^, shutdown_flag: AtomicI32^) -> bool {
-    if is_cancelled() {
-        return true
-    }
-    if atomic_load_ordered(shutdown_flag, MemoryOrder.Acquire) != 0 {
-        return true
-    }
-    let cur = u64(atomic_load_ordered(active_gen, MemoryOrder.Acquire))
-    return cur != gen
+pub struct SearchRequest {
+    pub gen: u64;
+    pub query: string.String;
+    pub delay_ms: u64;
 }
 
-// Scans `items` in chunks of `chunk_size`, yielding cooperatively between chunks so the
-// UI event loop remains responsive and can supersede or cancel in-flight searches.
-// Returns `true` if completed for `gen`, or `false` if cancelled/superseded.
-pub fn run_chunked_search(
-    gen: u64,
-    query: string.String,
-    items: Vec<model.CatalogItem>^,
-    active_gen: AtomicI64^,
-    shutdown_flag: AtomicI32^,
-    out_chan: task.Chan<SearchUpdate>^,
-    metrics: SearchMetrics^,
+// Scans `catalog.items` in chunks of `chunk_size`, releasing the `serial @w` execution token
+// at every `yield_now()` / `sleep_ms()` so UI events stay immediately responsive and
+// can supersede or cancel in-flight searches without channels or atomics.
+// Returns `true` if completed for `req.gen`, or `false` if cancelled/superseded.
+pub fn run_chunked_search<@w, @a>(
+    req: SearchRequest,
+    catalog: model.Catalog@a,
+    is_gen_active: (dyn Fn^(u64) -> bool)@w,
+    on_chunk: (dyn Fn^(u64, Vec<i64>, bool) -> bool)@w,
+    metrics: SearchMetrics@w,
     chunk_size: i64,
-    chunk_delay_ms: u64,
 ) -> bool {
-    let _ = atomic_fetch_add_ordered(metrics.tasks_started^, 1i64, MemoryOrder.AcqRel)
+    let gen = req.gen
+    let query = req.query
+    let chunk_delay_ms = req.delay_ms
+    metrics.tasks_started += 1
     var aborted: bool = false
     defer {
         if aborted || is_cancelled() {
-            let _ = atomic_fetch_add_ordered(metrics.tasks_cancelled^, 1i64, MemoryOrder.AcqRel)
+            metrics.tasks_cancelled += 1
         }
-        let _ = atomic_fetch_add_ordered(metrics.tasks_finished^, 1i64, MemoryOrder.AcqRel)
+        metrics.tasks_finished += 1
     }
 
-    let total = items.len()
+    let total = catalog.items.len()
     let step = if chunk_size > 0 { chunk_size } else { 500 }
     var cursor: i64 = 0
 
     while cursor < total {
-        if should_abort(gen, active_gen, shutdown_flag) {
+        if is_cancelled() || !is_gen_active(gen) {
             aborted = true
             return false
         }
@@ -134,27 +124,20 @@ pub fn run_chunked_search(
         var batch: Vec<i64> = Vec.new()
         var idx = cursor
         while idx < end {
-            let item = items.at(idx)
+            let item = catalog.items.at(idx)
             if matches_query(item, query^) {
                 batch.push(item.id)
             }
             idx += 1
         }
 
-        if should_abort(gen, active_gen, shutdown_flag) {
+        if is_cancelled() || !is_gen_active(gen) {
             aborted = true
             return false
         }
 
         let is_done = end == total
-        let delivered = out_chan.send(SearchUpdate {
-            gen: gen,
-            scanned: end,
-            total: total,
-            done: is_done,
-            matches: batch,
-        })
-        if !delivered {
+        if !on_chunk(gen, batch, is_done) {
             aborted = true
             return false
         }

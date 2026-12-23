@@ -16,6 +16,10 @@ pub struct CatalogItem {
     pub label: string.String;
 }
 
+pub struct Catalog {
+    pub items: Vec<CatalogItem>;
+}
+
 pub fn make_string(bytes: [u8]^) -> string.String {
     string.from_utf8(bytes, string_byte_limit()) match {
         .ok(s) => { return s }
@@ -98,30 +102,32 @@ pub fn build_catalog(count: i64) -> Vec<CatalogItem> {
     return items
 }
 
-// Atomic lifecycle counters proving exact-once destruction of every materialized RowWidget.
+// Lifecycle counters proving exact-once destruction of every materialized RowWidget.
+// Mutated exclusively under `serial @w {}` (and during `w:` teardown after drain),
+// requiring zero atomics or locks.
 pub struct RowCounters {
-    pub created: AtomicI64;
-    pub destroyed: AtomicI64;
+    pub created: i64;
+    pub destroyed: i64;
 }
 
 impl RowCounters {
     pub fn new() -> RowCounters {
         return RowCounters {
-            created: AtomicI64.new(0i64),
-            destroyed: AtomicI64.new(0i64),
+            created: 0,
+            destroyed: 0,
         }
     }
 
     pub fn created_count(self^) -> i64 {
-        return atomic_load_ordered(self.created^, MemoryOrder.Acquire)
+        return self.created
     }
 
     pub fn destroyed_count(self^) -> i64 {
-        return atomic_load_ordered(self.destroyed^, MemoryOrder.Acquire)
+        return self.destroyed
     }
 
     pub fn live_count(self^) -> i64 {
-        return self.created_count() - self.destroyed_count()
+        return self.created - self.destroyed
     }
 }
 
@@ -149,7 +155,7 @@ impl<@c> RowWidget<@c> {
         selected: bool,
         counters: RowCounters@c,
     ) -> RowWidget<@c> {
-        let _ = atomic_fetch_add_ordered(counters.created^, 1i64, MemoryOrder.AcqRel)
+        counters.created += 1
         return RowWidget {
             item_index: item_index,
             match_pos: match_pos,
@@ -161,7 +167,7 @@ impl<@c> RowWidget<@c> {
 
 impl<@c> Drop for RowWidget<@c> {
     fn drop(self~) {
-        let _ = atomic_fetch_add_ordered(self.counters.destroyed^, 1i64, MemoryOrder.AcqRel)
+        self.counters.destroyed += 1
     }
 }
 

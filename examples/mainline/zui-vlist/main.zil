@@ -1,6 +1,6 @@
 // Headless CI driver for the ZIL 0.10 Virtual List with Async Search application.
 // Drives the exact same `event_loop.AppController` + `Viewport<@c>` + `search.zil`
-// async search engine used by `win32_host.zil`, with zero platform GUI headers.
+// `serial @w {}` async search engine used by `win32_host.zil`, with zero platform GUI headers.
 // Exits 0 when every virtualization, multi-char query editing, async search superseding,
 // snapshot rendering, callback dispatch, and mid-search close leak-freedom invariant holds.
 
