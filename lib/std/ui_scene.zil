@@ -19,13 +19,47 @@ fn larger(a: i64, b: i64) -> i64 {
     return b
 }
 
+fn i64_max() -> i64 {
+    return 9223372036854775807
+}
+
+fn i64_min() -> i64 {
+    return -9223372036854775807 - 1
+}
+
+fn sat_add_i64(a: i64, b: i64) -> i64 {
+    let max_v = i64_max()
+    if b > 0 && a > max_v - b {
+        return max_v
+    }
+    let min_v = i64_min()
+    if b < 0 && a < min_v - b {
+        return min_v
+    }
+    return a + b
+}
+
+fn sat_span_i64(lo: i64, hi: i64) -> i64 {
+    if hi <= lo {
+        return 0
+    }
+    let max_v = i64_max()
+    if lo < 0 && hi > max_v + lo {
+        return max_v
+    }
+    return hi - lo
+}
+
 // ---------------------------------------------------------------------------
 // DirtyTracker
 // ---------------------------------------------------------------------------
 
 pub struct DirtyTracker {
     empty: bool;
-    rect: layout.Rect;
+    min_x: i64;
+    min_y: i64;
+    max_x: i64;
+    max_y: i64;
     generation: i64;
 }
 
@@ -33,7 +67,10 @@ impl DirtyTracker {
     pub fn new() -> DirtyTracker {
         return DirtyTracker {
             empty: true,
-            rect: layout.Rect.empty(),
+            min_x: 0,
+            min_y: 0,
+            max_x: 0,
+            max_y: 0,
             generation: 0,
         }
     }
@@ -46,7 +83,12 @@ impl DirtyTracker {
         if self.empty {
             return layout.Rect.empty()
         }
-        return self.rect
+        return layout.Rect {
+            x: self.min_x,
+            y: self.min_y,
+            width: sat_span_i64(self.min_x, self.max_x),
+            height: sat_span_i64(self.min_y, self.max_y),
+        }
     }
 
     pub fn generation(self^) -> i64 {
@@ -55,27 +97,34 @@ impl DirtyTracker {
 
     pub fn clear(self~) {
         self.empty = true
-        self.rect = layout.Rect.empty()
+        self.min_x = 0
+        self.min_y = 0
+        self.max_x = 0
+        self.max_y = 0
     }
 
     pub fn mark_dirty(self~, r: layout.Rect) {
-        if !layout.valid(r) || r.width <= 0 || r.height <= 0 {
+        if r.width <= 0 || r.height <= 0 {
+            return ()
+        }
+        let r_max_x = sat_add_i64(r.x, r.width)
+        let r_max_y = sat_add_i64(r.y, r.height)
+        if r_max_x <= r.x || r_max_y <= r.y {
             return ()
         }
         if self.empty {
-            self.rect = r
+            self.min_x = r.x
+            self.min_y = r.y
+            self.max_x = r_max_x
+            self.max_y = r_max_y
             self.empty = false
             self.generation += 1
             return ()
         }
-        let min_x = smaller(self.rect.x, r.x)
-        let min_y = smaller(self.rect.y, r.y)
-        let max_r = larger(self.rect.x + self.rect.width, r.x + r.width)
-        let max_b = larger(self.rect.y + self.rect.height, r.y + r.height)
-        let max_ext: i64 = 2147483647
-        let w = smaller(max_ext, max_r - min_x)
-        let h = smaller(max_ext, max_b - min_y)
-        self.rect = layout.Rect { x: min_x, y: min_y, width: w, height: h }
+        self.min_x = smaller(self.min_x, r.x)
+        self.min_y = smaller(self.min_y, r.y)
+        self.max_x = larger(self.max_x, r_max_x)
+        self.max_y = larger(self.max_y, r_max_y)
         self.generation += 1
     }
 
@@ -83,12 +132,11 @@ impl DirtyTracker {
         if w <= 0 || h <= 0 {
             return ()
         }
-        let max_ext: i64 = 2147483647
         self.mark_dirty(layout.Rect {
             x: 0,
             y: 0,
-            width: smaller(w, max_ext),
-            height: smaller(h, max_ext),
+            width: w,
+            height: h,
         })
     }
 
@@ -96,7 +144,7 @@ impl DirtyTracker {
         if self.empty {
             return Option.None()
         }
-        let r = self.rect
+        let r = self.dirty_rect()
         self.clear()
         return Option.Some(r)
     }
@@ -105,19 +153,29 @@ impl DirtyTracker {
         if self.empty {
             return Option.None()
         }
-        let r = self.rect
+        let cur_min_x = self.min_x
+        let cur_min_y = self.min_y
+        let cur_max_x = self.max_x
+        let cur_max_y = self.max_y
         self.clear()
-        layout.intersect(r, bounds) match {
-            .ok(clamped) => {
-                if clamped.width > 0 && clamped.height > 0 {
-                    return Option.Some(clamped)
-                }
-                return Option.None()
-            }
-            .err(_) => {
-                return Option.None()
-            }
+        if !layout.valid(bounds) || bounds.width <= 0 || bounds.height <= 0 {
+            return Option.None()
         }
+        let b_max_x = sat_add_i64(bounds.x, bounds.width)
+        let b_max_y = sat_add_i64(bounds.y, bounds.height)
+        let cx0 = larger(cur_min_x, bounds.x)
+        let cy0 = larger(cur_min_y, bounds.y)
+        let cx1 = smaller(cur_max_x, b_max_x)
+        let cy1 = smaller(cur_max_y, b_max_y)
+        if cx1 <= cx0 || cy1 <= cy0 {
+            return Option.None()
+        }
+        return Option.Some(layout.Rect {
+            x: cx0,
+            y: cy0,
+            width: sat_span_i64(cx0, cx1),
+            height: sat_span_i64(cy0, cy1),
+        })
     }
 }
 

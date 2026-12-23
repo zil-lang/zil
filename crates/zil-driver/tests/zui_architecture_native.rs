@@ -760,3 +760,99 @@ fn main() -> i32!raster.Error {
     assert_eq!(build_and_run_dual(&dir, &entry), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn zui_dirty_tracker_extreme_bounds_no_truncation_or_overflow_dual_backend() {
+    let dir = temp_dir("dirty-extreme-bounds");
+    let src = r#"
+import std.ui_layout as layout
+import std.ui_scene as scene
+
+fn main() -> i32 {
+    let surf_bounds = layout.Rect { x: 0, y: 0, width: 600, height: 360 }
+
+    // 1. Exact counterexample: i32::MIN off-screen rect merged with mark_full(600, 360)
+    //    must preserve the entire [0, 600) x [0, 360) dirty region when clamped.
+    var tracker = scene.DirtyTracker.new()
+    tracker.mark_dirty(layout.Rect { x: -2147483648, y: 0, width: 1, height: 10 })
+    tracker.mark_full(600, 360)
+    if !tracker.is_dirty() || tracker.generation() != 2 {
+        return 1
+    }
+    let raw_union = tracker.dirty_rect()
+    if raw_union.x != -2147483648 || raw_union.y != 0 || raw_union.width != 2147484248 || raw_union.height != 360 {
+        return 2
+    }
+    tracker.take_clamped(surf_bounds) match {
+        Option.Some(clamped) => {
+            if clamped.x != 0 || clamped.y != 0 || clamped.width != 600 || clamped.height != 360 {
+                return 3
+            }
+        }
+        Option.None() => {
+            return 4
+        }
+    }
+    if tracker.is_dirty() {
+        return 5
+    }
+
+    // 2. Partial interior merge with negative i32::MIN anchor -> clips cleanly to [0, 300) x [0, 170)
+    tracker.mark_dirty(layout.Rect { x: -2147483648, y: -2147483648, width: 5, height: 5 })
+    tracker.mark_dirty(layout.Rect { x: 100, y: 50, width: 200, height: 120 })
+    tracker.take_clamped(surf_bounds) match {
+        Option.Some(clamped) => {
+            if clamped.x != 0 || clamped.y != 0 || clamped.width != 300 || clamped.height != 170 {
+                return 6
+            }
+        }
+        Option.None() => {
+            return 7
+        }
+    }
+
+    // 3. Extreme i64::MIN / i64::MAX coordinates without signed overflow or negative spans
+    let i64_max: i64 = 9223372036854775807
+    let i64_min: i64 = -9223372036854775807 - 1
+    tracker.mark_dirty(layout.Rect { x: i64_min, y: i64_min, width: 10, height: 10 })
+    tracker.mark_dirty(layout.Rect { x: i64_max - 5, y: i64_max - 5, width: 100, height: 100 })
+    let sat_rect = tracker.dirty_rect()
+    if sat_rect.x != i64_min || sat_rect.y != i64_min || sat_rect.width != i64_max || sat_rect.height != i64_max {
+        return 8
+    }
+    tracker.take_clamped(surf_bounds) match {
+        Option.Some(clamped) => {
+            if clamped.x != 0 || clamped.y != 0 || clamped.width != 600 || clamped.height != 360 {
+                return 9
+            }
+        }
+        Option.None() => {
+            return 10
+        }
+    }
+
+    // 4. Degenerate i64::MAX origin (cannot advance past i64::MAX) is safely ignored
+    tracker.mark_dirty(layout.Rect { x: i64_max, y: 0, width: 10, height: 10 })
+    if tracker.is_dirty() {
+        return 11
+    }
+
+    // 5. Completely off-screen dirty rect clears tracker and returns None from take_clamped
+    tracker.mark_dirty(layout.Rect { x: -1000, y: -500, width: 200, height: 200 })
+    tracker.take_clamped(surf_bounds) match {
+        Option.Some(_) => {
+            return 12
+        }
+        Option.None() => {}
+    }
+    if tracker.is_dirty() {
+        return 13
+    }
+
+    return 0
+}
+"#;
+    let entry = write_source(&dir, "main.zil", src);
+    assert_eq!(build_and_run_dual(&dir, &entry), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
